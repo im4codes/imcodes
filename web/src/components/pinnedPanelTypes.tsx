@@ -165,6 +165,7 @@ function SubSessionContent({ panel, ctx }: { panel: PinnedPanel; ctx: PanelRende
           workdir={liveSub.cwd ?? null}
           serverId={ctx.serverId}
           onPreviewFile={ctx.onPreviewFile}
+          onRevealDirectory={ctx.onRevealDirectory}
           onOpenLocalWebPreview={ctx.onOpenLocalWebPreview}
           onCloudDocClick={ctx.onCloudDocClick}
           onRemoteDesktopClick={ctx.onRemoteDesktopClick}

@@ -2338,4 +2338,72 @@ describe('task mode open-state persistence', () => {
     clearApiKey();
     vi.unstubAllGlobals();
   });
+
+  it('delivers cross-server ask.answer.resolved frames to subscribers and isolates listener errors', async () => {
+    vi.stubGlobal('WebSocket', MockWebSocket as unknown as typeof WebSocket);
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith(GLOBAL_TASK_TICKET_PATH)) {
+        return new Response(JSON.stringify({ ticket: 't-ask' }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response(JSON.stringify({ tasks: [], brains: [], servers: [], stats: null, ts: Date.now() }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }));
+    configureApi('https://hub.example');
+    configureApiKey('tok-ask');
+
+    const store = new GlobalTaskModeStore();
+    const received: unknown[] = [];
+    const badUnsub = store.subscribeAskAnswerResolved(() => {
+      throw new Error('listener boom');
+    });
+    const goodUnsub = store.subscribeAskAnswerResolved((frame) => {
+      received.push(frame);
+    });
+    const release = store.acquire();
+    await new Promise((r) => setTimeout(r, 20));
+    const ws = MockWebSocket.instances[MockWebSocket.instances.length - 1]!;
+    ws.simulateOpen();
+
+    // Missing toolUseId and eventId -> ignored.
+    ws.simulateMessage({
+      type: GLOBAL_TASK_MODE_MSG.ASK_ANSWER_RESOLVED,
+      serverId: 'srv-a',
+      sessionName: 'deck_main_brain',
+      disposition: 'answered',
+      resolvedAt: 1000,
+    });
+    expect(received).toHaveLength(0);
+
+    // Valid cross-server frame delivers even after sibling listener throws.
+    ws.simulateMessage({
+      type: GLOBAL_TASK_MODE_MSG.ASK_ANSWER_RESOLVED,
+      serverId: 'srv-a',
+      sessionName: 'deck_main_brain',
+      toolUseId: 'toolu_cross_1',
+      eventId: 'evt_cross_1',
+      answer: 'Ship it',
+      disposition: 'answered',
+      resolvedAt: 2000,
+    });
+    expect(received).toEqual([{
+      type: GLOBAL_TASK_MODE_MSG.ASK_ANSWER_RESOLVED,
+      serverId: 'srv-a',
+      sessionName: 'deck_main_brain',
+      toolUseId: 'toolu_cross_1',
+      eventId: 'evt_cross_1',
+      answer: 'Ship it',
+      disposition: 'answered',
+      resolvedAt: 2000,
+    }]);
+
+    badUnsub();
+    goodUnsub();
+    release();
+    store.stop();
+    clearApiKey();
+    vi.unstubAllGlobals();
+  });
 });

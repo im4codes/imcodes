@@ -1,5 +1,76 @@
 import { INCOGNITO_TIMELINE_PAYLOAD, isIncognitoSession } from '@shared/session-incognito-types.js';
 import {
+  MCP_EVENT_ANCHOR_TOLERANCE_MS,
+  isDeliverableTurnBoundaryEvent,
+  isQualifiedDeliverableReplyEvent,
+  mergeLoadedTimelineRanges,
+  type LoadedTimelineRange,
+} from '../deliverable-capsule-matching.js';
+
+const loadedRangesByCacheKey = new Map<string, readonly LoadedTimelineRange[]>();
+let nextLoadedRangeAccessSeq = 1;
+
+/**
+ * Strip ephemeral disjoint jump-context fragments before writing timeline
+ * snapshots to localStorage/sessionStorage so a reloaded page never restores
+ * a gap-stitched timeline without its range boundaries.
+ */
+function filterEventsForSnapshot(cacheKey: string, tail: TimelineEvent[]): TimelineEvent[] {
+  const ranges = loadedRangesByCacheKey.get(cacheKey);
+  if (!ranges || ranges.length === 0) return tail;
+  const openTail = ranges.find((r) => r.endTs === Number.POSITIVE_INFINITY);
+  if (!openTail) return [];
+  return tail.filter((ev) => ev.ts >= openTail.startTs);
+}
+
+/**
+ * Keep `loadedRangesByCacheKey` aligned when a live/cached event is ingested
+ * after a disjoint historical jump loaded onto an initially empty cache.
+ */
+function extendLoadedRangesForIngestedEvent(cacheKey: string, eventTs: number): void {
+  const ranges = loadedRangesByCacheKey.get(cacheKey);
+  if (!ranges || ranges.length === 0 || !Number.isFinite(eventTs)) return;
+  if (ranges.some((r) => eventTs >= r.startTs && eventTs <= r.endTs)) return;
+  const hasOpenTail = ranges.some((r) => r.endTs === Number.POSITIVE_INFINITY);
+  if (!hasOpenTail) {
+    const maxFiniteEnd = ranges.reduce((max, r) => Math.max(max, r.endTs), Number.NEGATIVE_INFINITY);
+    if (eventTs > maxFiniteEnd) {
+      loadedRangesByCacheKey.set(
+        cacheKey,
+        mergeLoadedTimelineRanges(ranges, { startTs: eventTs, endTs: Number.POSITIVE_INFINITY }),
+      );
+      return;
+    }
+  }
+  loadedRangesByCacheKey.set(
+    cacheKey,
+    mergeLoadedTimelineRanges(ranges, {
+      startTs: eventTs,
+      endTs: eventTs,
+      accessSeq: nextLoadedRangeAccessSeq++,
+    }),
+  );
+}
+
+/**
+ * Extend tracked contiguous ranges when a real backward history page commits.
+ * Never widens across an unreturned gap or a failed/deferred/canceled page.
+ */
+function recordLoadedContiguousRange(
+  cacheKey: string,
+  range: LoadedTimelineRange,
+  exhaustedOlder: boolean,
+): void {
+  const existing = loadedRangesByCacheKey.get(cacheKey);
+  if (!existing || existing.length === 0) return;
+  const next = mergeLoadedTimelineRanges(existing, range);
+  if (exhaustedOlder && next.length === 1 && next[0]!.endTs === Number.POSITIVE_INFINITY) {
+    loadedRangesByCacheKey.delete(cacheKey);
+    return;
+  }
+  loadedRangesByCacheKey.set(cacheKey, next);
+}
+import {
   clearIncognitoTimelineRegistry,
   isIncognitoTimelineSession,
   scopeIncognitoTimelineCacheKey,
@@ -2001,10 +2072,11 @@ function areTimelineSnapshotTailsSame(left: TimelineEvent[] | undefined, right: 
 function persistTimelineSnapshotTail(cacheKey: string, tail: TimelineEvent[]): void {
   if (isCacheKeyIncognito(cacheKey)) return;
   try {
-    if (tail.length === 0) {
+    const snapshotTail = filterEventsForSnapshot(cacheKey, tail);
+    if (snapshotTail.length === 0) {
       safeLocalStorageRemoveItem(getTimelineSnapshotStorageKey(cacheKey));
       try { sessionStorage.removeItem(getTimelineSnapshotStorageKey(cacheKey)); } catch { /* ignore */ }
-      lastWrittenTimelineSnapshotTails.set(cacheKey, tail);
+      lastWrittenTimelineSnapshotTails.set(cacheKey, snapshotTail);
       return;
     }
     // Quota-aware write. The compact, renderable-only value keeps many session
@@ -2013,7 +2085,7 @@ function persistTimelineSnapshotTail(cacheKey: string, tail: TimelineEvent[]): v
     const storageKey = getTimelineSnapshotStorageKey(cacheKey);
     const sep = cacheKey.indexOf(':');
     const preferredServerId = sep > 0 ? cacheKey.slice(0, sep) : undefined;
-    const serialized = prepareTimelineSnapshotTail(tail);
+    const serialized = prepareTimelineSnapshotTail(snapshotTail);
     let durableWritten = false;
     let windowWritten = false;
     for (let index = 0; index < PERSISTED_SNAPSHOT_SELF_BUDGETS.length; index += 1) {
@@ -2033,7 +2105,7 @@ function persistTimelineSnapshotTail(cacheKey: string, tail: TimelineEvent[]): v
     // write whose tail matches the last recorded one, so remembering a failed
     // write would strand this session without a snapshot until its tail
     // changed again.
-    if (windowWritten && durableWritten) lastWrittenTimelineSnapshotTails.set(cacheKey, tail);
+    if (windowWritten && durableWritten) lastWrittenTimelineSnapshotTails.set(cacheKey, snapshotTail);
   } catch {
     // JSON encode failure only — storage quota is handled above.
   }
@@ -2825,6 +2897,7 @@ export function __resetTimelineCacheForTests(): void {
   timelineCacheEpoch += 1;
   prewarmInFlightByKey.clear();
   prewarmSettledEmptyKeys.clear();
+  loadedRangesByCacheKey.clear();
   signalWriteBatcher.cancel();
   cancelPendingTimelineCacheIngests();
   flushPendingTimelineSnapshotWrites();
@@ -3085,6 +3158,7 @@ export function getCachedTimelineEvents(
 }
 
 export function __setTimelineCacheForTests(cacheKey: string, events: TimelineEvent[]): void {
+  loadedRangesByCacheKey.delete(cacheKey);
   setCachedEvents(cacheKey, events);
   unverifiedLiveEventIdsByCacheKey.delete(cacheKey);
   const derived = deriveVerifiedCursorFromEvents(events);
@@ -3137,6 +3211,7 @@ export function ingestTimelineEventForCache(
   dropPendingTimelineCacheIngest(cacheKey, event.eventId);
   const existing = getCachedEvents(cacheKey) ?? [];
   const merged = mergeTimelineEventsForWindow(existing, [event], retainedTimelineMergeLimit(existing));
+  extendLoadedRangesForIngestedEvent(cacheKey, event.ts);
   if (merged !== existing) setCachedEvents(cacheKey, merged);
   if (persistVerified) {
     persistTimelineEvents(cacheKey, [event]);
@@ -3202,7 +3277,13 @@ export interface UseTimelineResult {
   /** Load a bounded window around a PostgreSQL-pinned message into the local
    * timeline, so ChatView can reveal and scroll to an event older than the
    * current in-memory tail. */
-  loadMessageContext: (eventId: string, eventTs: number) => Promise<boolean>;
+  loadMessageContext: (
+    eventId: string | null,
+    eventTs: number,
+    options?: { shouldCommit?: () => boolean },
+  ) => Promise<boolean>;
+  /** Proven contiguous timestamp ranges when disjoint context windows have been merged. */
+  loadedTimelineRanges?: readonly LoadedTimelineRange[];
 }
 
 export interface UseTimelineOptions {
@@ -3908,6 +3989,7 @@ export function useTimeline(
   const replayRequestIdRef = useRef<string | null>(null);
   const historyRequestIdRef = useRef<string | null>(null);
   const olderRequestIdRef = useRef<string | null>(null);
+  const olderRequestCursorTsRef = useRef<number | null>(null);
   const olderCursorRef = useRef<TimelineCursor | null>(null);
   // Tracks the last newer cursor put on the wire.  A filtered summary page
   // can contain no events while still reporting hasMore; repeating its cursor
@@ -5612,6 +5694,7 @@ export function useTimeline(
   const resetOlderState = useCallback(() => {
     loadingOlderRef.current = false;
     olderRequestIdRef.current = null;
+    olderRequestCursorTsRef.current = null;
     if (olderTimeoutRef.current) { clearTimeout(olderTimeoutRef.current); olderTimeoutRef.current = null; }
     setLoadingOlder(false);
   }, []);
@@ -5653,6 +5736,9 @@ export function useTimeline(
     const reqId = ws.sendTimelinePageRequest(sessionId, cursor, MAX_MEMORY_EVENTS);
     if (reqId) clearCompactedOlderRequestStale(cacheKeyRef.current, reqId);
     olderRequestIdRef.current = reqId;
+    olderRequestCursorTsRef.current = typeof cursor.beforeTs === 'number' && Number.isFinite(cursor.beforeTs)
+      ? cursor.beforeTs
+      : null;
     // Timeout: if response never arrives (packet loss, disconnect), reset after 10s
     if (olderTimeoutRef.current) clearTimeout(olderTimeoutRef.current);
     olderTimeoutRef.current = setTimeout(resetOlderState, 10_000);
@@ -5987,9 +6073,14 @@ export function useTimeline(
     settleOptimisticByTimelineProgress,
   ]);
 
-  const loadMessageContext = useCallback(async (eventId: string, eventTs: number): Promise<boolean> => {
-    if (!serverId || !sessionId || disableHistory || !eventId || !Number.isFinite(eventTs)) return false;
-    if (eventsRef.current.some((event) => event.eventId === eventId)) return true;
+  const loadMessageContext = useCallback(async (
+    eventId: string | null,
+    eventTs: number,
+    options?: { shouldCommit?: () => boolean },
+  ): Promise<boolean> => {
+    const normalizedEventId = typeof eventId === 'string' && eventId.trim().length > 0 ? eventId.trim() : null;
+    if (!serverId || !sessionId || disableHistory || !Number.isFinite(eventTs) || eventTs <= 0) return false;
+    if (normalizedEventId && eventsRef.current.some((event) => event.eventId === normalizedEventId)) return true;
     const requestedKey = cacheKeyRef.current;
     if (!requestedKey) return false;
 
@@ -6005,66 +6096,194 @@ export function useTimeline(
       if (cacheKeyRef.current !== requestedKey || !beforeResult) return false;
       const preceding = beforeResult.events.filter(isTimelineHistoryEvent);
 
-      // The history API returns the newest N events in a range. To obtain the
-      // events immediately after an old pin, grow a bounded time window until
-      // it contains a successor; if the window itself overflows, shrink it
-      // until all rows fit and the ascending response really starts beside the
-      // anchor rather than at the newest edge of a huge conversation.
-      let following: TimelineEvent[] = [];
-      let spanMs = 60_000;
-      let emptyLowerSpanMs = 0;
-      let overflowingUpperSpanMs: number | null = null;
+      // The history API returns the newest N events in a range.
+      let context: TimelineEvent[];
       const newestUsefulTs = Math.max(eventTs + 2, Date.now() + 1);
-      for (let attempt = 0; attempt < 32; attempt += 1) {
-        const beforeTs = Math.min(newestUsefulTs, eventTs + spanMs);
-        const afterResult = await fetchTimelineHistoryHttp(serverId, sessionId, {
-          afterTs: Math.max(0, eventTs - 1),
-          beforeTs,
-          limit: MAX_FORWARD_PAGE_EVENTS,
-          timeoutMs: 12_000,
-          ...accountScopeOpts,
-        });
-        if (cacheKeyRef.current !== requestedKey || !afterResult) break;
-        const inWindow = afterResult.events.filter(isTimelineHistoryEvent);
-        if (afterResult.hasMore) {
-          overflowingUpperSpanMs = spanMs;
-          if (overflowingUpperSpanMs - emptyLowerSpanMs <= 1) break;
-          spanMs = Math.max(
-            emptyLowerSpanMs + 1,
-            Math.floor((emptyLowerSpanMs + overflowingUpperSpanMs) / 2),
-          );
-          continue;
+      if (normalizedEventId) {
+        let following: TimelineEvent[] = [];
+        let spanMs = 60_000;
+        let emptyLowerSpanMs = 0;
+        let overflowingUpperSpanMs: number | null = null;
+        for (let attempt = 0; attempt < 32; attempt += 1) {
+          const beforeTs = Math.min(newestUsefulTs, eventTs + spanMs);
+          const afterResult = await fetchTimelineHistoryHttp(serverId, sessionId, {
+            afterTs: Math.max(0, eventTs - 1),
+            beforeTs,
+            limit: MAX_FORWARD_PAGE_EVENTS,
+            timeoutMs: 12_000,
+            ...accountScopeOpts,
+          });
+          if (cacheKeyRef.current !== requestedKey || !afterResult) break;
+          const inWindow = afterResult.events.filter(isTimelineHistoryEvent);
+          if (afterResult.hasMore) {
+            overflowingUpperSpanMs = spanMs;
+            if (overflowingUpperSpanMs - emptyLowerSpanMs <= 1) break;
+            spanMs = Math.max(
+              emptyLowerSpanMs + 1,
+              Math.floor((emptyLowerSpanMs + overflowingUpperSpanMs) / 2),
+            );
+            continue;
+          }
+          const anchorIndex = inWindow.findIndex((event) => event.eventId === normalizedEventId);
+          following = (anchorIndex >= 0
+            ? inWindow.slice(anchorIndex + 1)
+            : inWindow.filter((event) => event.ts > eventTs))
+            .slice(0, MESSAGE_PIN_LIMITS.CONTEXT_EVENTS_AFTER);
+          if (following.length > 0 || beforeTs >= newestUsefulTs) break;
+          emptyLowerSpanMs = spanMs;
+          if (overflowingUpperSpanMs !== null) {
+            if (overflowingUpperSpanMs - emptyLowerSpanMs <= 1) break;
+            spanMs = Math.floor((emptyLowerSpanMs + overflowingUpperSpanMs) / 2);
+          } else {
+            spanMs = Math.min(
+              newestUsefulTs - eventTs,
+              Math.max(spanMs + 1, spanMs * 8),
+            );
+          }
         }
-        const anchorIndex = inWindow.findIndex((event) => event.eventId === eventId);
-        following = (anchorIndex >= 0
-          ? inWindow.slice(anchorIndex + 1)
-          : inWindow.filter((event) => event.ts > eventTs))
-          .slice(0, MESSAGE_PIN_LIMITS.CONTEXT_EVENTS_AFTER);
-        if (following.length > 0 || beforeTs >= newestUsefulTs) break;
-        emptyLowerSpanMs = spanMs;
-        if (overflowingUpperSpanMs !== null) {
-          if (overflowingUpperSpanMs - emptyLowerSpanMs <= 1) break;
-          spanMs = Math.floor((emptyLowerSpanMs + overflowingUpperSpanMs) / 2);
-        } else {
-          spanMs = Math.min(
-            newestUsefulTs - eventTs,
-            Math.max(spanMs + 1, spanMs * 8),
-          );
+        if (cacheKeyRef.current !== requestedKey) return false;
+        const anchorIndex = preceding.findIndex((event) => event.eventId === normalizedEventId);
+        if (anchorIndex < 0) return false;
+        context = [
+          ...preceding.slice(Math.max(0, anchorIndex - MESSAGE_PIN_LIMITS.CONTEXT_EVENTS_BEFORE), anchorIndex + 1),
+          ...following,
+        ];
+      } else {
+        // Timestamp-only context lookup (new MCP deliverables without sourceEventId):
+        // scan forward across bounded pages past intermediate tool/task-pair events until
+        // either a qualified assistant reply or the next real user.message boundary is found.
+        // Never treat arbitrary tool events as complete and never bridge across gaps to later turns.
+        const MAX_TS_CONTEXT_PAGES = 16;
+        const MAX_TS_CONTEXT_EVENTS = 600;
+        const minCandidateTs = Math.max(0, eventTs - MCP_EVENT_ANCHOR_TOLERANCE_MS);
+        let turnStartIdx = -1;
+        for (let i = preceding.length - 1; i >= 0; i -= 1) {
+          const ev = preceding[i]!;
+          if (isDeliverableTurnBoundaryEvent(ev) && ev.ts <= eventTs) {
+            turnStartIdx = i;
+            break;
+          }
         }
-      }
+        const beforeSliceStart = turnStartIdx >= 0
+          ? Math.min(turnStartIdx, Math.max(0, preceding.length - MESSAGE_PIN_LIMITS.CONTEXT_EVENTS_BEFORE))
+          : Math.max(0, preceding.length - MESSAGE_PIN_LIMITS.CONTEXT_EVENTS_BEFORE);
+        const precedingSlice = preceding.slice(beforeSliceStart);
+        // Check tolerance candidates strictly within the owning turn (after turnStartIdx)
+        // so an earlier turn's reply inside precedingSlice never terminates lookup early.
+        const ownTurnPreceding = turnStartIdx >= 0 ? preceding.slice(turnStartIdx) : precedingSlice;
+        const hasPrecedingQualifiedReply = ownTurnPreceding.some(
+          (ev) => ev.ts >= minCandidateTs && isQualifiedDeliverableReplyEvent(ev),
+        );
 
-      const anchorIndex = preceding.findIndex((event) => event.eventId === eventId);
-      if (anchorIndex < 0) return false;
-      const context = [
-        ...preceding.slice(Math.max(0, anchorIndex - MESSAGE_PIN_LIMITS.CONTEXT_EVENTS_BEFORE), anchorIndex + 1),
-        ...following,
-      ];
+        const collectedFollowing: TimelineEvent[] = [];
+        // Seed with preceding eventIds so an owning user.message at the exact same
+        // millisecond as eventTs is never misread as the NEXT turn boundary.
+        const seenFollowingIds = new Set<string>(preceding.map((ev) => ev.eventId));
+        let foundQualifiedReply = hasPrecedingQualifiedReply;
+        let hitTurnBoundary = false;
+        let hitBudgetCap = false;
+
+        if (!foundQualifiedReply) {
+          let cursorAfterTs = Math.max(0, eventTs - 1);
+          let spanMs = 60_000;
+          let emptyLowerSpanMs = 0;
+          let overflowingUpperSpanMs: number | null = null;
+          for (let req = 0; req < MAX_TS_CONTEXT_PAGES && !hitBudgetCap; req += 1) {
+            const beforeTs = Math.min(newestUsefulTs, cursorAfterTs + spanMs + 1);
+            const afterResult = await fetchTimelineHistoryHttp(serverId, sessionId, {
+              afterTs: cursorAfterTs,
+              beforeTs,
+              limit: MAX_FORWARD_PAGE_EVENTS,
+              timeoutMs: 12_000,
+              ...accountScopeOpts,
+            });
+            if (cacheKeyRef.current !== requestedKey || !afterResult) return false;
+            if (options?.shouldCommit && !options.shouldCommit()) return false;
+            const inWindow = afterResult.events
+              .filter(isTimelineHistoryEvent)
+              .sort((a, b) => a.ts - b.ts);
+            if (afterResult.hasMore) {
+              overflowingUpperSpanMs = spanMs;
+              const pageMinTs = inWindow.length > 0 ? inWindow[0]!.ts : Number.POSITIVE_INFINITY;
+              const directJumpSpan = pageMinTs > cursorAfterTs && pageMinTs - cursorAfterTs < spanMs
+                ? Math.max(1, pageMinTs - cursorAfterTs)
+                : null;
+              if (directJumpSpan !== null && directJumpSpan > emptyLowerSpanMs) {
+                spanMs = directJumpSpan;
+                continue;
+              }
+              if (overflowingUpperSpanMs - emptyLowerSpanMs <= 1) break;
+              spanMs = Math.max(
+                emptyLowerSpanMs + 1,
+                Math.floor((emptyLowerSpanMs + overflowingUpperSpanMs) / 2),
+              );
+              continue;
+            }
+            for (const ev of inWindow) {
+              if (seenFollowingIds.has(ev.eventId)) continue;
+              seenFollowingIds.add(ev.eventId);
+              if (ev.ts < eventTs) continue;
+              if (isDeliverableTurnBoundaryEvent(ev)) {
+                hitTurnBoundary = true;
+                break;
+              }
+              if (collectedFollowing.length >= MAX_TS_CONTEXT_EVENTS) {
+                hitBudgetCap = true;
+                break;
+              }
+              collectedFollowing.push(ev);
+              if (isQualifiedDeliverableReplyEvent(ev)) {
+                foundQualifiedReply = true;
+                break;
+              }
+            }
+            if (foundQualifiedReply || hitTurnBoundary || hitBudgetCap || beforeTs >= newestUsefulTs) break;
+            if (inWindow.length > 0) {
+              // Contiguous non-truncated prefix received: advance cursor immediately and reset span.
+              cursorAfterTs = Math.max(cursorAfterTs, beforeTs - 2);
+              emptyLowerSpanMs = 0;
+              overflowingUpperSpanMs = null;
+              spanMs = Math.min(newestUsefulTs - cursorAfterTs, Math.max(60_000, spanMs * 2));
+            } else if (overflowingUpperSpanMs !== null) {
+              emptyLowerSpanMs = spanMs;
+              if (overflowingUpperSpanMs - emptyLowerSpanMs <= 1) {
+                cursorAfterTs = Math.max(cursorAfterTs, beforeTs - 2);
+                emptyLowerSpanMs = 0;
+                overflowingUpperSpanMs = null;
+                spanMs = 60_000;
+              } else {
+                spanMs = Math.floor((emptyLowerSpanMs + overflowingUpperSpanMs) / 2);
+              }
+            } else {
+              emptyLowerSpanMs = spanMs;
+              spanMs = Math.min(
+                newestUsefulTs - cursorAfterTs,
+                Math.max(spanMs + 1, spanMs * 8),
+              );
+            }
+          }
+        }
+
+        if (cacheKeyRef.current !== requestedKey) return false;
+        if (!foundQualifiedReply || hitBudgetCap) return false;
+
+        const seenIds = new Set<string>();
+        context = [];
+        for (const ev of [...precedingSlice, ...collectedFollowing]) {
+          if (seenIds.has(ev.eventId)) continue;
+          seenIds.add(ev.eventId);
+          context.push(ev);
+        }
+        if (context.length === 0) return false;
+      }
+      if (options?.shouldCommit && !options.shouldCommit()) return false;
       // A normal expanded timeline retains the newest MAX_HISTORY_EVENTS. An
       // old pin can sit before every one of those rows, so a normal bounded
       // merge would immediately trim the just-loaded anchor back out. Keep
       // the recent window plus this one bounded context window; the renderer
       // remains tail-limited and a later pin replaces, rather than endlessly
       // accumulating, older context windows.
+      let contextIsDisjoint = false;
       setEvents((previous) => {
         const maxHistory = getMaxHistoryEvents();
         const shared = getSharedTimelineBase(
@@ -6076,11 +6295,57 @@ export function useTimeline(
           ? shared.slice(shared.length - maxHistory)
           : shared;
         const base = removeReconciledLocalUserMessages(recent, context);
-        const result = mergeTimelineEventsForWindow(base, context, maxHistory + context.length);
-        if (cacheKeyRef.current) setCachedEvents(cacheKeyRef.current, result);
-        return result;
+        const merged = mergeTimelineEventsForWindow(base, context, maxHistory + context.length);
+        const activeKey = cacheKeyRef.current;
+        if (activeKey && context.length > 0) {
+          let contextStartTs = Number.POSITIVE_INFINITY;
+          let contextEndTs = eventTs;
+          for (const ev of context) {
+            if (ev.ts < contextStartTs) contextStartTs = ev.ts;
+            if (ev.ts > contextEndTs) contextEndTs = ev.ts;
+          }
+          const contextRange: LoadedTimelineRange = {
+            startTs: contextStartTs,
+            endTs: contextEndTs,
+            accessSeq: nextLoadedRangeAccessSeq++,
+          };
+          const existingRanges = loadedRangesByCacheKey.get(activeKey);
+          const priorFinite = (existingRanges ?? []).filter((r) => r.endTs !== Number.POSITIVE_INFINITY);
+          let nextRanges: LoadedTimelineRange[];
+          if (existingRanges && existingRanges.length > 0) {
+            nextRanges = mergeLoadedTimelineRanges(existingRanges, contextRange);
+          } else {
+            const tailStartTs = recent[0]?.ts;
+            nextRanges = typeof tailStartTs === 'number' && Number.isFinite(tailStartTs)
+              ? mergeLoadedTimelineRanges([{ startTs: tailStartTs, endTs: Number.POSITIVE_INFINITY }], contextRange)
+              : [contextRange];
+          }
+          contextIsDisjoint = nextRanges.some((r) => r.endTs !== Number.POSITIVE_INFINITY);
+          // Prune ONLY events belonging exclusively to finite fragments actually evicted
+          // by LRU; never drop ordinary history-page rows that were loaded outside a fragment.
+          const evictedRanges = priorFinite.filter(
+            (old) => !nextRanges.some((nr) => nr.startTs <= old.startTs && nr.endTs >= old.endTs),
+          );
+          const syncedEvents = evictedRanges.length > 0
+            ? merged.filter((ev) => {
+              if (nextRanges.some((r) => ev.ts >= r.startTs && ev.ts <= r.endTs)) return true;
+              return !evictedRanges.some((r) => ev.ts >= r.startTs && ev.ts <= r.endTs);
+            })
+            : merged;
+          const surviving = nextRanges.filter((r) => (
+            r.endTs === Number.POSITIVE_INFINITY
+            || syncedEvents.some((ev) => ev.ts >= r.startTs && ev.ts <= r.endTs)
+          ));
+          loadedRangesByCacheKey.set(activeKey, surviving);
+          setCachedEvents(activeKey, syncedEvents, { persistSnapshot: !contextIsDisjoint });
+          return syncedEvents;
+        }
+        if (activeKey) setCachedEvents(activeKey, merged);
+        return merged;
       });
-      idbPutEvents(context);
+      if (!contextIsDisjoint) {
+        idbPutEvents(context);
+      }
       return true;
     } catch {
       return false;
@@ -7942,13 +8207,38 @@ export function useTimeline(
 
         // Handle backward pagination response
         if (msg.requestId && msg.requestId === olderRequestIdRef.current) {
+          const responseCacheKey = cacheKeyRef.current;
+          const requestCursorTs = olderRequestCursorTsRef.current;
+          const responseHasMore = msg.hasMore;
           updateHistoryStep('older', 'done', 'older');
           resetOlderState();
           recordTimelineResponse(msg, 'older');
           const olderCursor = getOlderTimelineCursor(msg);
           if (hasStructuredOlderPage(msg) && olderCursor) olderCursorRef.current = olderCursor;
           if (acceptedEvents.length > 0) {
-            mergeHistoryEventsYielding(acceptedEvents, getMaxHistoryEvents());
+            const markOlderRangeComplete = !shouldPreserveOlderAvailability && responseCacheKey
+              ? () => {
+                if (cacheKeyRef.current !== responseCacheKey) return;
+                let minTs = Number.POSITIVE_INFINITY;
+                let maxTs = Number.NEGATIVE_INFINITY;
+                for (const ev of acceptedEvents) {
+                  if (typeof ev.ts === 'number' && Number.isFinite(ev.ts)) {
+                    if (ev.ts < minTs) minTs = ev.ts;
+                    if (ev.ts > maxTs) maxTs = ev.ts;
+                  }
+                }
+                if (!Number.isFinite(minTs) || !Number.isFinite(maxTs)) return;
+                const exhaustedOlder = responseHasMore === false;
+                const startTs = exhaustedOlder ? 0 : minTs;
+                const endTs = requestCursorTs !== null && requestCursorTs >= maxTs ? requestCursorTs : maxTs;
+                recordLoadedContiguousRange(responseCacheKey, { startTs, endTs }, exhaustedOlder);
+              }
+              : undefined;
+            mergeHistoryEventsYielding(
+              acceptedEvents,
+              getMaxHistoryEvents(),
+              markOlderRangeComplete ? { onComplete: markOlderRangeComplete } : undefined,
+            );
           }
           if (shouldPreserveOlderAvailability) {
             return;
@@ -8593,5 +8883,6 @@ export function useTimeline(
     historyGap,
     forceRefresh,
     loadMessageContext,
+    loadedTimelineRanges: cacheKey ? loadedRangesByCacheKey.get(cacheKey) : undefined,
   };
 }

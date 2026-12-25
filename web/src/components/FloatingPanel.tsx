@@ -28,6 +28,8 @@ interface Props {
   children: ComponentChildren;
   onClose: () => void;
   onMinimize?: (event: MouseEvent) => void;
+  /** Keep mounted with intact geometry while hidden and non-interactive. */
+  minimized?: boolean;
   zIndex?: number;
   onFocus?: () => void;
   onPin?: () => void;
@@ -171,6 +173,7 @@ export function FloatingPanel({
   children,
   onClose,
   onMinimize,
+  minimized = false,
   zIndex = 2000,
   onFocus,
   onPin,
@@ -238,12 +241,24 @@ export function FloatingPanel({
     activeInteractionCleanupRef.current = null;
   }, []);
 
+  useEffect(() => {
+    if (!minimized) return;
+    activeInteractionCleanupRef.current?.();
+    activeInteractionCleanupRef.current = null;
+    setResizingDir(null);
+    const active = typeof document !== 'undefined' ? document.activeElement : null;
+    if (active instanceof HTMLElement && panelElRef.current?.contains(active)) {
+      active.blur();
+    }
+  }, [minimized]);
+
   const clampPos = useCallback((x: number, y: number, w: number, h = geomRef.current.h) => {
     const clamped = clampGeomToViewport({ x, y, w, h }, minW, minH, fitSmallViewport);
     return { x: clamped.x, y: clamped.y };
   }, [fitSmallViewport, minH, minW]);
 
   const startDrag = useCallback((e: MouseEvent) => {
+    if (minimized) return;
     if (isDesktopMaximized) {
       onFocus?.();
       return;
@@ -274,7 +289,7 @@ export function FloatingPanel({
   const onResizeMouseDown = useCallback((dir: ResizeDir) => (e: MouseEvent) => {
     e.stopPropagation();
     e.preventDefault();
-    if (isDesktopMaximized) return;
+    if (minimized || isDesktopMaximized) return;
     activeInteractionCleanupRef.current?.();
     onFocus?.();
     setResizingDir(dir);
@@ -335,6 +350,7 @@ export function FloatingPanel({
   }, [dragHandleSelector, onChromeDoubleClick]);
 
   const onPanelMouseDown = useCallback((event: MouseEvent) => {
+    if (minimized) return;
     const target = event.target as HTMLElement;
     if (target.closest('button, a, input, select, textarea, [role="button"]')) {
       onFocus?.();
@@ -353,8 +369,11 @@ export function FloatingPanel({
     const isCloudDocsShell = id === 'cloud-docs' || Boolean(className?.includes('cloud-docs-floating-panel'));
     return (
       <div
-        className={['floating-panel', 'is-mobile', className].filter(Boolean).join(' ')}
+        ref={panelElRef}
+        className={['floating-panel', 'is-mobile', minimized ? 'is-minimized' : '', className].filter(Boolean).join(' ')}
         data-testid={`floating-panel-${id}`}
+        aria-hidden={minimized ? 'true' : undefined}
+        inert={minimized || undefined}
         style={{
           position: 'fixed',
           inset: 0,
@@ -362,10 +381,11 @@ export function FloatingPanel({
           height: isCloudDocsShell ? 'var(--vvh, 100%)' : 'var(--vvh, var(--imcodes-ui-dvh))',
           maxHeight: isCloudDocsShell ? 'var(--vvh, 100%)' : 'var(--vvh, var(--imcodes-ui-dvh))',
           boxSizing: 'border-box',
-          zIndex: mobileZIndex,
+          zIndex: minimized ? -1 : mobileZIndex,
           background: 'var(--chrome-panel, #12161c)',
           display: 'flex',
           flexDirection: 'column',
+          ...(minimized ? { visibility: 'hidden' as const, opacity: 0, pointerEvents: 'none' as const } : {}),
         }}
       >
         <div className="floating-panel-safe-area" style={{ height: 'max(var(--sat, 0px), var(--safe-area-inset-top, 0px), env(safe-area-inset-top, 0px))', flexShrink: 0, background: 'var(--chrome-panel, #12161c)' }} />
@@ -386,6 +406,30 @@ export function FloatingPanel({
           >
             {title}
           </span>
+          {onMinimize && (
+            <button
+              type="button"
+              onClick={onMinimize}
+              data-testid={`floating-minimize-${id}`}
+              title={t('window.minimize')}
+              aria-label={t('window.minimize')}
+              style={{
+                background: 'none',
+                border: 'none',
+                color: 'var(--light-text-muted, #94a3b8)',
+                cursor: 'pointer',
+                fontSize: 15,
+                lineHeight: 1.1,
+                padding: '2px 6px',
+                minWidth: 28,
+                minHeight: 22,
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                flexShrink: 0,
+              }}
+            >▾</button>
+          )}
           <button
             onClick={onClose}
             title={t('window.close')}
@@ -424,8 +468,10 @@ export function FloatingPanel({
   return (
     <div
       ref={panelElRef}
-      className={['floating-panel', isFullViewportMaximized ? 'is-full-viewport-maximized' : '', resizingDir ? 'is-resizing' : '', className].filter(Boolean).join(' ')}
+      className={['floating-panel', minimized ? 'is-minimized' : '', isFullViewportMaximized ? 'is-full-viewport-maximized' : '', resizingDir ? 'is-resizing' : '', className].filter(Boolean).join(' ')}
       data-testid={`floating-panel-${id}`}
+      aria-hidden={minimized ? 'true' : undefined}
+      inert={minimized || undefined}
       style={{
         position: 'fixed',
         ...(isFullViewportMaximized
@@ -444,7 +490,7 @@ export function FloatingPanel({
               width: displayGeom.w,
               height: displayGeom.h,
             }),
-        zIndex: isFullViewportMaximized ? Math.max(zIndex, 9990) : zIndex,
+        zIndex: minimized ? -1 : (isFullViewportMaximized ? Math.max(zIndex, 9990) : zIndex),
         display: 'flex',
         flexDirection: 'column',
         background: 'var(--chrome-panel, #12161c)',
@@ -463,10 +509,11 @@ export function FloatingPanel({
             : 'var(--light-shadow-lg, 0 12px 40px rgba(0, 0, 0, 0.52), inset 0 1px 0 rgba(255, 255, 255, 0.05))',
         overflow: 'hidden',
         boxSizing: 'border-box',
+        ...(minimized ? { visibility: 'hidden' as const, opacity: 0, pointerEvents: 'none' as const } : {}),
       }}
       // See SubSessionWindow: capture phase so an inner widget that stops
       // propagation cannot make this window unraisable.
-      onPointerDownCapture={() => onFocus?.()}
+      onPointerDownCapture={() => { if (!minimized) onFocus?.(); }}
       onMouseDown={onPanelMouseDown}
       onDblClick={hideTitleBar ? onPanelDoubleClick : undefined}
     >
@@ -523,6 +570,7 @@ export function FloatingPanel({
         <button
           onClick={onMinimize ?? onClose}
           class="subsession-minimize-btn"
+          data-testid={`floating-minimize-${id}`}
           title={t('window.minimize')}
           aria-label={t('window.minimize')}
         >▾</button>

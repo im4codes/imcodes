@@ -34,7 +34,7 @@ import { TASK_PAIR_STATUS_AWAITING_BRAIN_DECISION, TASK_PAIR_TERMINAL_STATUSES, 
 import { taskPairDisplayTitle } from '@shared/task-pair-display.js';
 import { isUserDeletedTimelineEvent } from '../../src/shared/timeline/merge.js';
 import { projectAssistantTextForDisplay, type TimelineEvent } from '../../src/shared/timeline/types.js';
-import { getPendingQuestionKey, type AskQuestionDisposition } from './ask-question-dismiss.js';
+import { getPendingQuestionClosureDisposition, type AskQuestionDisposition } from './ask-question-dismiss.js';
 import { findPendingAsyncQuestions, findTrailingAskQuestion } from './find-pending-question.js';
 import { sendSessionViaHttpOptionalScope, type SessionSendClient } from './session-send-transport.js';
 import type { WsClient } from './ws-client.js';
@@ -74,8 +74,7 @@ function isInlineQuestionClosed(
   toolUseId: string,
   eventId?: string,
 ): boolean {
-  if (!closedQuestions) return false;
-  const disp = closedQuestions.get(getPendingQuestionKey(sessionName, toolUseId, eventId));
+  const disp = getPendingQuestionClosureDisposition(closedQuestions, sessionName, toolUseId, eventId);
   return disp === 'answered' || disp === 'inline_dismissed';
 }
 

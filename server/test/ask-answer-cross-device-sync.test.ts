@@ -22,6 +22,7 @@ import {
   resetLiveActivityPushForTesting,
 } from '../src/services/live-activity-push.js';
 import { WsBridge } from '../src/ws/bridge.js';
+import { globalTaskHub } from '../src/services/global-task-hub.js';
 
 class MockWs extends EventEmitter {
   sent: string[] = [];
@@ -704,5 +705,153 @@ describe('WsBridge cross-device ask.question resolution sync', () => {
       }));
     }
     expect(deviceB.parsedMessages().filter((m) => m.type === ASK_ANSWER_RESOLVED_MSG)).toHaveLength(1);
+  });
+
+  it('broadcasts MCP ask_user tool.result (completed & failed) via globalTaskHub and triggers silent push only for non-private sessions', async () => {
+    const notifySpy = vi.spyOn(globalTaskHub, 'notifyAskAnswerResolved').mockResolvedValue(undefined);
+    const pushMod = await import('../src/routes/push.js');
+    const silentPushSpy = vi.spyOn(pushMod, 'dispatchAskResolvedSilentPush').mockResolvedValue(undefined);
+    try {
+      const { bridge, daemonWs } = await setupAuthenticatedBridge('srv-mcp-sync');
+
+      // 1. Non-private MCP ask_user completes -> globalTaskHub + silent push both triggered.
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: {
+          type: 'ask.question',
+          eventId: 'evt-mcp-pub-1',
+          sessionId: 'deck_pub_brain',
+          ts: 2000,
+          payload: {
+            toolUseId: 'toolu_mcp_pub_1',
+            mcpAskUser: true,
+            questions: [{ question: 'Deploy?', options: [{ label: 'Yes' }] }],
+          },
+        },
+      }));
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: {
+          type: 'tool.result',
+          eventId: 'res-mcp-pub-1',
+          sessionId: 'deck_pub_brain',
+          ts: 2001,
+          payload: { toolCallId: 'toolu_mcp_pub_1', output: 'Yes' },
+        },
+      }));
+      await vi.waitFor(() => expect(notifySpy).toHaveBeenCalledTimes(1));
+      await vi.waitFor(() => expect(silentPushSpy).toHaveBeenCalledTimes(1));
+      expect(notifySpy).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({
+          serverId: 'srv-mcp-sync',
+          ownerUserId: 'user-1',
+          isPrivate: false,
+          item: expect.objectContaining({
+            sessionName: 'deck_pub_brain',
+            toolUseId: 'toolu_mcp_pub_1',
+            eventId: 'evt-mcp-pub-1',
+            answer: 'Yes',
+            disposition: 'answered',
+          }),
+        }),
+      );
+      expect(silentPushSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          userId: 'user-1',
+          serverId: 'srv-mcp-sync',
+          sessionName: 'deck_pub_brain',
+          toolUseId: 'toolu_mcp_pub_1',
+          eventId: 'evt-mcp-pub-1',
+        }),
+        expect.anything(),
+      );
+
+      // 2. Failed MCP ask_user -> disposition: 'dismissed'.
+      notifySpy.mockClear();
+      silentPushSpy.mockClear();
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: {
+          type: 'ask.question',
+          eventId: 'evt-mcp-fail-1',
+          sessionId: 'deck_pub_brain',
+          ts: 2002,
+          payload: {
+            toolUseId: 'toolu_mcp_fail_1',
+            mcpAskUser: true,
+            questions: [{ question: 'Cancel?', options: [{ label: 'No' }] }],
+          },
+        },
+      }));
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: {
+          type: 'tool.result',
+          eventId: 'res-mcp-fail-1',
+          sessionId: 'deck_pub_brain',
+          ts: 2003,
+          payload: { toolCallId: 'toolu_mcp_fail_1', isError: true, output: 'cancelled' },
+        },
+      }));
+      await vi.waitFor(() => expect(notifySpy).toHaveBeenCalledTimes(1));
+      await vi.waitFor(() => expect(silentPushSpy).toHaveBeenCalledTimes(1));
+      expect(notifySpy).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({
+          isPrivate: false,
+          item: expect.objectContaining({
+            toolUseId: 'toolu_mcp_fail_1',
+            disposition: 'dismissed',
+          }),
+        }),
+      );
+
+      // 3. Incognito/private session -> globalTaskHub notified with isPrivate: true, NO silent APNs push.
+      notifySpy.mockClear();
+      silentPushSpy.mockClear();
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: {
+          type: 'ask.question',
+          eventId: 'evt-mcp-priv-1',
+          sessionId: 'deck_priv_brain',
+          ts: 2004,
+          payload: {
+            toolUseId: 'toolu_mcp_priv_1',
+            mcpAskUser: true,
+            incognito: true,
+            questions: [{ question: 'Secret?', options: [{ label: 'OK' }] }],
+          },
+        },
+      }));
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: {
+          type: 'tool.result',
+          eventId: 'res-mcp-priv-1',
+          sessionId: 'deck_priv_brain',
+          ts: 2005,
+          payload: { toolCallId: 'toolu_mcp_priv_1', incognito: true, output: 'OK' },
+        },
+      }));
+      await vi.waitFor(() => expect(notifySpy).toHaveBeenCalledTimes(1));
+      expect(notifySpy).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({
+          isPrivate: true,
+          item: expect.objectContaining({
+            sessionName: 'deck_priv_brain',
+            toolUseId: 'toolu_mcp_priv_1',
+            disposition: 'answered',
+          }),
+        }),
+      );
+      await new Promise((r) => setTimeout(r, 20));
+      expect(silentPushSpy).not.toHaveBeenCalled();
+    } finally {
+      notifySpy.mockRestore();
+      silentPushSpy.mockRestore();
+    }
   });
 });

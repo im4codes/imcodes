@@ -3,7 +3,12 @@
 // (with their text) instead of vanishing behind an already-dismissed card.
 
 import { MSG_COMMAND_ACK, MSG_COMMAND_FAILED } from '@shared/ack-protocol.js';
-import { ASK_ANSWER_ACK_ERRORS, ASK_ANSWER_IN_PROGRESS_FIELD } from '@shared/ask-answer.js';
+import {
+  ASK_ANSWER_ACK_ERRORS,
+  ASK_ANSWER_IN_PROGRESS_FIELD,
+  matchesAskQuestionIdentity,
+} from '@shared/ask-answer.js';
+import { hashAskQuestionEventIdSync, isOversizedAskQuestionEventId } from './ask-question-dismiss.js';
 
 export interface PendingAskAnswer {
   commandId: string;
@@ -103,12 +108,19 @@ export class AskAnswerTracker {
   }
 
   /** Cancel pending optimistic confirmations for a question already resolved elsewhere. */
-  cancelMatchingQuestion(target: { serverId?: string; sessionName: string; toolUseId?: string; eventId?: string }): number {
+  cancelMatchingQuestion(target: {
+    serverId?: string;
+    sessionName: string;
+    toolUseId?: string;
+    eventId?: string;
+    questionEventIdHash?: string;
+  }): number {
     const targetSession = target.sessionName.trim();
     const targetServer = target.serverId?.trim();
     const targetToolId = target.toolUseId?.trim() ?? '';
     const targetEventId = target.eventId?.trim() ?? '';
-    if (!targetSession || (!targetToolId && !targetEventId)) return 0;
+    const targetHash = target.questionEventIdHash?.trim() ?? '';
+    if (!targetSession || (!targetToolId && !targetEventId && !targetHash)) return 0;
     let canceled = 0;
     for (const [commandId, entry] of [...this.pending.entries()]) {
       const a = entry.answer;
@@ -116,13 +128,13 @@ export class AskAnswerTracker {
       if (targetServer && a.serverId && a.serverId !== targetServer) continue;
       const entryToolId = a.toolUseId.trim();
       const entryEventId = a.eventId?.trim() ?? '';
-      let matches = false;
-      if (targetToolId && entryToolId) {
-        matches = targetToolId === entryToolId && (!targetEventId || !entryEventId || targetEventId === entryEventId);
-      } else if (targetEventId && entryEventId) {
-        matches = targetEventId === entryEventId;
-      }
-      if (!matches) continue;
+      const entryHash = !entryToolId && isOversizedAskQuestionEventId(entryEventId)
+        ? hashAskQuestionEventIdSync(entryEventId)
+        : undefined;
+      if (!matchesAskQuestionIdentity(
+        { toolUseId: entryToolId, eventId: entryEventId, questionEventIdHash: entryHash },
+        { toolUseId: targetToolId, eventId: targetEventId, questionEventIdHash: targetHash },
+      )) continue;
       this.drop(commandId);
       canceled += 1;
     }

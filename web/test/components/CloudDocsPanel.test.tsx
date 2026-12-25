@@ -3803,21 +3803,27 @@ describe('CloudDocsPanel', () => {
       listRecentDocumentsApiMock.mockResolvedValue({ items: [] });
 
       const onPreviewActiveChange = vi.fn();
+      const onPreviewTitleChange = vi.fn();
+      const onMinimize = vi.fn();
       const onCloseMobilePanel = vi.fn();
       render(
         <CloudDocsPanel
           initialTab="my_docs"
           onPreviewActiveChange={onPreviewActiveChange}
+          onPreviewTitleChange={onPreviewTitleChange}
+          onMinimize={onMinimize}
           onCloseMobilePanel={onCloseMobilePanel}
         />,
       );
 
       await waitFor(() => expect(screen.getByTestId('cloud-doc-row-doc-mobile-merge')).toBeTruthy());
       expect(onPreviewActiveChange).toHaveBeenCalledWith(false);
+      expect(onPreviewTitleChange).toHaveBeenCalledWith(null);
 
       fireEvent.click(screen.getByTestId('cloud-doc-row-doc-mobile-merge').querySelector('button.cloud-docs-row-main')!);
       await screen.findByTestId('mock-office-preview');
       expect(onPreviewActiveChange).toHaveBeenLastCalledWith(true);
+      expect(onPreviewTitleChange).toHaveBeenLastCalledWith(ownedDoc.name);
 
       const header = screen.getByTestId('cloud-docs-preview-header');
       expect(header.classList.contains('is-mobile-unified')).toBe(true);
@@ -3855,7 +3861,13 @@ describe('CloudDocsPanel', () => {
       expect(screen.getByTestId('cloud-docs-preview-local-fallback')).toBeTruthy();
       expect(screen.getByTestId('cloud-docs-preview-fullscreen')).toBeTruthy();
 
-      fireEvent.click(screen.getByTestId('cloud-docs-preview-close'));
+      const minBtn = screen.getByTestId('cloud-docs-preview-minimize');
+      const closeBtn = screen.getByTestId('cloud-docs-preview-close');
+      expect(Boolean(minBtn.compareDocumentPosition(closeBtn) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+      fireEvent.click(minBtn);
+      expect(onMinimize).toHaveBeenCalledTimes(1);
+
+      fireEvent.click(closeBtn);
       expect(onCloseMobilePanel).toHaveBeenCalledTimes(1);
     } finally {
       Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: origInnerWidth });

@@ -24,6 +24,7 @@ import { MemoryRateLimiter } from '../ws/rate-limiter.js';
 import { SignJWT, importPKCS8 } from 'jose';
 import logger from '../util/logger.js';
 import { mapWithConcurrency } from '../util/concurrency.js';
+import { encodeAskQuestionEventIdFields } from '../util/ask-question-event-id.js';
 import {
   PUSH_RELAY_ATTEMPT_TIMEOUT_MS,
   PUSH_RELAY_DEFAULT_BACKOFF_MS,
@@ -32,13 +33,20 @@ import {
   PUSH_TOKEN_DISPATCH_CONCURRENCY,
 } from '../util/push-relay-config.js';
 import {
+  ASK_ANSWER_RESOLVED_MSG,
+  resolveAskQuestionKey,
+} from '../../../shared/ask-answer.js';
+import {
   APNS_CATEGORY_ASK_QUESTION,
   APNS_CATEGORY_ASK_QUESTION_REPLY,
   APNS_MAX_PAYLOAD_BYTES,
   APNS_PUSH_TYPE_ALERT,
+  APNS_PUSH_TYPE_BACKGROUND,
   APNS_PUSH_TYPE_LIVE_ACTIVITY,
   LIVE_ACTIVITY_APNS_TOPIC_SUFFIX,
   LIVE_ACTIVITY_TOKEN_KIND_UPDATE,
+  PUSH_DATA_QUESTION_EVENT_ID_FIELD,
+  PUSH_DATA_QUESTION_EVENT_ID_HASH_FIELD,
   PUSH_DATA_TYPE_ASK_QUESTION,
   PUSH_DATA_TYPE_DEVICE_BIND,
   PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION,
@@ -1277,16 +1285,36 @@ export async function dispatchPush(
   }
 
   const eventId = resolvePushEventId(payload, targetServerId);
+  const isAskQuestionPush = payload.data?.type === PUSH_DATA_TYPE_ASK_QUESTION;
+  const explicitQuestionEventId = isAskQuestionPush && typeof payload.data?.[PUSH_DATA_QUESTION_EVENT_ID_FIELD] === 'string'
+    ? payload.data[PUSH_DATA_QUESTION_EVENT_ID_FIELD].trim()
+    : '';
+  const explicitQuestionEventIdHash = isAskQuestionPush && typeof payload.data?.[PUSH_DATA_QUESTION_EVENT_ID_HASH_FIELD] === 'string'
+    ? payload.data[PUSH_DATA_QUESTION_EVENT_ID_HASH_FIELD].trim()
+    : '';
+  const legacyDataEventId = isAskQuestionPush && typeof payload.data?.eventId === 'string'
+    ? payload.data.eventId.trim()
+    : '';
+  const encodedQuestionId = isAskQuestionPush
+    ? (explicitQuestionEventId
+      ? encodeAskQuestionEventIdFields(explicitQuestionEventId)
+      : (explicitQuestionEventIdHash
+        ? { questionEventIdHash: explicitQuestionEventIdHash }
+        : encodeAskQuestionEventIdFields(legacyDataEventId || undefined)))
+    : {};
 
   if (wantsDesktop) {
     await taskHub.notifyPushNotification(db, {
       userId: payload.userId,
       eventId,
+      ...(encodedQuestionId.questionEventId ? { questionEventId: encodedQuestionId.questionEventId } : {}),
+      ...(encodedQuestionId.questionEventIdHash ? { questionEventIdHash: encodedQuestionId.questionEventIdHash } : {}),
       title: payload.title,
       body: payload.body,
       ...(payload.type ? { notificationType: payload.type } : {}),
       ...(targetServerId ? { serverId: targetServerId } : {}),
       ...(payload.data?.session ? { session: payload.data.session } : {}),
+      ...(payload.data?.toolUseId ? { toolUseId: payload.data.toolUseId } : {}),
       ...(payload.data?.taskId ? { taskId: payload.data.taskId } : {}),
       ...(payload.data?.type ? { eventType: payload.data.type } : {}),
       ts: Date.now(),
@@ -1303,6 +1331,8 @@ export async function dispatchPush(
     data: {
       ...(payload.data ?? {}),
       ...(payload.data?.eventId ? {} : { eventId }),
+      ...(encodedQuestionId.questionEventId ? { [PUSH_DATA_QUESTION_EVENT_ID_FIELD]: encodedQuestionId.questionEventId } : {}),
+      ...(encodedQuestionId.questionEventIdHash ? { [PUSH_DATA_QUESTION_EVENT_ID_HASH_FIELD]: encodedQuestionId.questionEventIdHash } : {}),
     },
   };
   if (effectivePayload.data?.type === PUSH_DATA_TYPE_ASK_QUESTION) {
@@ -2268,6 +2298,14 @@ export function setApnsHttp2TimeoutMsForTesting(ms: number): void {
   apnsHttp2TimeoutMs = Math.max(5, ms);
 }
 
+let http2ModulePromise: Promise<typeof import('node:http2')> | null = null;
+function loadHttp2(): Promise<typeof import('node:http2')> {
+  if (!http2ModulePromise) {
+    http2ModulePromise = import('node:http2');
+  }
+  return http2ModulePromise;
+}
+
 /** Send APNs HTTP/2 request to a single host with caller-supplied headers and JSON body. */
 async function sendApnsRawToHost(
   host: string,
@@ -2283,7 +2321,7 @@ async function sendApnsRawToHost(
   if (Buffer.byteLength(jsonBody, 'utf8') > APNS_MAX_PAYLOAD_BYTES) {
     throw new PushError('APNs payload exceeds 4096-byte budget', false);
   }
-  const { connect } = await import('node:http2');
+  const { connect } = await loadHttp2();
 
   return new Promise((resolve, reject) => {
     const client = connect(`https://${host}`);
@@ -2433,6 +2471,109 @@ export async function sendApnsLiveActivity(
   await sendApnsWithSandboxFallback(normalizedToken, (host) =>
     sendApnsLiveActivityToHost(host, normalizedToken, validBundleId, livePayload, jwt),
   );
+}
+
+export interface AskResolvedSilentPushParams {
+  userId: string;
+  serverId: string;
+  sessionName: string;
+  toolUseId?: string;
+  eventId?: string;
+  questionEventIdHash?: string;
+  resolvedAt: number;
+}
+
+export async function dispatchAskResolvedSilentPush(
+  params: AskResolvedSilentPushParams,
+  env: Env,
+): Promise<void> {
+  try {
+    const userId = typeof params.userId === 'string' ? params.userId.trim() : '';
+    const serverId = typeof params.serverId === 'string' ? params.serverId.trim() : '';
+    const sessionName = typeof params.sessionName === 'string' ? params.sessionName.trim() : '';
+    const toolUseId = typeof params.toolUseId === 'string' && params.toolUseId.trim()
+      ? params.toolUseId.trim()
+      : undefined;
+    const eventId = typeof params.eventId === 'string' && params.eventId.trim()
+      ? params.eventId.trim()
+      : undefined;
+    const encodedEventId = encodeAskQuestionEventIdFields(eventId);
+    const questionEventIdHash = typeof params.questionEventIdHash === 'string' && params.questionEventIdHash.trim()
+      ? params.questionEventIdHash.trim()
+      : encodedEventId.questionEventIdHash;
+    if (!userId || !serverId || !sessionName || !resolveAskQuestionKey(toolUseId, eventId ?? questionEventIdHash)) return;
+
+    const hasApns = !!(env.APNS_KEY && env.APNS_KEY_ID && env.APNS_TEAM_ID);
+    if (!hasApns || !env.DB) return;
+
+    const rows = await env.DB.query<{ token: string }>(
+      'SELECT token FROM push_tokens WHERE user_id = $1 AND platform = $2',
+      [userId, PUSH_PLATFORM_IOS],
+    );
+    const validTokens = [...new Set(
+      rows
+        .map((r) => (typeof r.token === 'string' ? r.token.trim() : ''))
+        .filter((t) => isValidApnsDeviceToken(t)),
+    )];
+    if (validTokens.length === 0) return;
+
+    const jwt = await getApnsJwt(env);
+    const bundleId = env.APNS_BUNDLE_ID ?? 'app.imcodes';
+    const serverOrigin = normalizeOriginUrl(env.SERVER_URL);
+    const resolvedAt = typeof params.resolvedAt === 'number' && Number.isFinite(params.resolvedAt)
+      ? params.resolvedAt
+      : Date.now();
+    const jsonBody = JSON.stringify({
+      aps: { 'content-available': 1 },
+      type: ASK_ANSWER_RESOLVED_MSG,
+      serverId,
+      session: sessionName,
+      ...(toolUseId ? { toolUseId } : {}),
+      ...(encodedEventId.questionEventId ? {
+        eventId: encodedEventId.questionEventId,
+        [PUSH_DATA_QUESTION_EVENT_ID_FIELD]: encodedEventId.questionEventId,
+      } : {}),
+      ...(questionEventIdHash ? { [PUSH_DATA_QUESTION_EVENT_ID_HASH_FIELD]: questionEventIdHash } : {}),
+      resolvedAt,
+      userId,
+      ...(serverOrigin ? { serverOrigin } : {}),
+    });
+
+    await mapWithConcurrency(
+      validTokens,
+      PUSH_TOKEN_DISPATCH_CONCURRENCY,
+      async (deviceToken) => {
+        try {
+          await sendApnsWithSandboxFallback(deviceToken, (host) =>
+            sendApnsRawToHost(
+              host,
+              deviceToken,
+              jwt,
+              {
+                topic: bundleId,
+                pushType: APNS_PUSH_TYPE_BACKGROUND,
+                priority: '5',
+              },
+              jsonBody,
+            ),
+          );
+        } catch (err) {
+          logger.debug(
+            { token: deviceToken.slice(0, 10) + '...', err: err instanceof Error ? err.message : err },
+            'Ask-resolved silent APNs push failed',
+          );
+          if (err instanceof PushError && err.unregistered) {
+            await env.DB.execute('DELETE FROM push_tokens WHERE token = $1', [deviceToken]).catch(() => {});
+          }
+        }
+      },
+    );
+  } catch (err) {
+    logger.warn(
+      { userId: params.userId, serverId: params.serverId, err: err instanceof Error ? err.message : err },
+      'Ask-resolved silent push dispatch failed',
+    );
+  }
 }
 
 // ── FCM HTTP v1 (Android) ────────────────────────────────────────────────────

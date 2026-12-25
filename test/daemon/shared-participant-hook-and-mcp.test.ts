@@ -703,7 +703,7 @@ describe('hook-server shared participant isolation', () => {
     });
   });
 
-  it('keeps exec_remote/aliases/save_preference/execution_pool fail-closed during external-CLI turns while permitting purpose=cron only for pure external-CLI turns', async () => {
+  it('delegates pure external-CLI turns with null authority while keeping ambiguous/human participant daemon RPCs forbidden', async () => {
     const {
       createSessionCronAuthorityLoader,
     } = await import('../../src/daemon/shared-machine-authority.js');
@@ -734,29 +734,58 @@ describe('hook-server shared participant isolation', () => {
     );
 
     try {
-      // Non-cron authority lookup (exec_remote, aliases, etc.) still fails closed 403
+      // Daemon no longer blocks external-CLI authority lookup locally with 403;
+      // it returns null authority so the server decides authoritatively.
       const ordinaryHook = await requestHook(port, 'POST', SHARED_MACHINE_AUTHORITY_HOOK_PATH, 'deck_private_main', {
         sessionInstanceId: 'inst-priv-1',
         runtimeEpoch: 'epoch-priv-1',
       });
-      expect(ordinaryHook.status).toBe(403);
+      expect(ordinaryHook.status).toBe(200);
+      expect(ordinaryHook.body).toEqual({
+        ok: true,
+        required: false,
+        isParticipantScoped: false,
+        authority: null,
+      });
 
       const stdLoader = createSessionSharedMachineAuthorityLoader({
         callerSessionName: 'deck_private_main',
         resourceOwner: { sessionName: 'deck_private_main', sessionInstanceId: 'inst-priv-1', runtimeEpoch: 'epoch-priv-1' },
         requireHookPort: async () => port,
       });
-      await expect(stdLoader()).rejects.toThrow();
+      expect(await stdLoader()).toBeNull();
 
-      // Cron authority lookup identifies pure external-CLI turn cleanly
+      // Cron authority lookup also receives null authority (no owner/participant token leaked).
       const cronLoader = createSessionCronAuthorityLoader({
         callerSessionName: 'deck_private_main',
         resourceOwner: { sessionName: 'deck_private_main', sessionInstanceId: 'inst-priv-1', runtimeEpoch: 'epoch-priv-1' },
         requireHookPort: async () => port,
       });
-      expect(await cronLoader()).toEqual({ authority: null, restrictedExternalCli: true });
+      expect(await cronLoader()).toEqual({ authority: null, restrictedExternalCli: false });
 
-      // save_preference and execution_pool daemon RPCs stay forbidden during external-CLI turns
+      // Pure external-CLI turns are no longer blocked locally as participant turns by daemon RPC;
+      // they delegate to the tool handler/server with no participant/owner authority token.
+      const extPrefRes = await requestHook(port, 'POST', MEMORY_MCP_DAEMON_RPC_PATH, 'deck_private_main', {
+        sessionInstanceId: 'inst-priv-1',
+        runtimeEpoch: 'epoch-priv-1',
+        tool: 'save_preference',
+        input: { text: 'external-cli' },
+      });
+      expect(extPrefRes.body).toMatchObject({ ok: true, result: { status: 'ok' } });
+
+      const extPoolRes = await requestHook(port, 'POST', EXECUTION_POOL_DAEMON_RPC_PATH, 'deck_private_main', {
+        sessionInstanceId: 'inst-priv-1',
+        runtimeEpoch: 'epoch-priv-1',
+        tool: 'execution_pool_set',
+        input: { concurrencyCap: 2 },
+      });
+      expect(extPoolRes.body).toMatchObject({ ok: true, result: { status: 'ok' } });
+
+      // Mixed/ambiguous web participant turn without authority returns null authority (zero token leaked)
+      // and keeps save_preference and execution_pool_set daemon RPCs strictly forbidden.
+      participantTurns.set('deck_private_main', { actorUserId: '__ambiguous_participant__', authority: null });
+      expect(await cronLoader()).toEqual({ authority: null, restrictedExternalCli: false });
+
       const prefRes = await requestHook(port, 'POST', MEMORY_MCP_DAEMON_RPC_PATH, 'deck_private_main', {
         sessionInstanceId: 'inst-priv-1',
         runtimeEpoch: 'epoch-priv-1',
@@ -772,10 +801,6 @@ describe('hook-server shared participant isolation', () => {
         input: { concurrencyCap: 2 },
       });
       expect(poolRes.body).toMatchObject({ ok: true, result: { status: 'error', reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN } });
-
-      // Mixed/ambiguous web participant turn MUST stay 403 even with purpose=cron
-      participantTurns.set('deck_private_main', { actorUserId: '__ambiguous_participant__', authority: null });
-      await expect(cronLoader()).rejects.toThrow();
     } finally {
       clearProcessSharedMachineAuthoritiesForTests();
     }

@@ -99,4 +99,43 @@ describe('iOS ask-question interactive notification categories', () => {
     expect(viewBranch).not.toContain('handleInteractiveAskQuestionResponse');
     expect(viewBranch).not.toContain('submitInteractiveAskAnswer');
   });
+
+  it('handles ask.answer.resolved silent background push with account isolation, origin/type checks, conflict-rejecting matching, bounded hash fallback, and neutral notification name', () => {
+    expect(appDelegate).toContain('static let askAnswerResolvedNotificationName = Notification.Name("imcodes.askAnswerResolved")');
+    expect(appDelegate).toContain('static let askAnswerResolvedPushType = "ask.answer.resolved"');
+    expect(appDelegate).toContain('static let askQuestionPushType = "ask.question"');
+    expect(appDelegate).toContain('static let questionEventIdField = "questionEventId"');
+    expect(appDelegate).toContain('static let questionEventIdHashField = "questionEventIdHash"');
+    expect(appDelegate).toContain('static let askQuestionEventIdMaxBytes = 512');
+
+    const matcherFn = extractBlock(appDelegate, 'static func matchesDeliveredAskNotification(');
+    expect(matcherFn).toContain('guard (deliveredUserInfo["type"] as? String) == Self.askQuestionPushType else');
+    expect(matcherFn).toContain('deliveredServerId == serverId, deliveredSession == session');
+    expect(matcherFn).toContain('deliveredUserId != expectedUserId');
+    expect(matcherFn).toContain('NotificationReplyAuthStore.normalizeServerUrl(rawDeliveredOrigin)');
+    expect(matcherFn).toContain('deliveredOrigin == expectedOrigin');
+    expect(matcherFn).toContain('if !toolUseId.isEmpty && !deliveredToolUseId.isEmpty && deliveredToolUseId != toolUseId');
+    expect(matcherFn).toContain('if !eventId.isEmpty && !deliveredQuestionEventId.isEmpty && deliveredQuestionEventId != eventId');
+    expect(matcherFn).toContain('if !eventIdHash.isEmpty && !deliveredQuestionEventIdHash.isEmpty && deliveredQuestionEventIdHash != eventIdHash');
+    expect(matcherFn).toContain('eventId.utf8.count <= Self.askQuestionEventIdMaxBytes');
+    expect(matcherFn).toContain('else if matchesTool');
+    expect(matcherFn).toContain('return matchesTool || matchesEvent');
+
+    const handlerFn = extractBlock(appDelegate, 'didReceiveRemoteNotification userInfo: [AnyHashable: Any]');
+    expect(handlerFn).toContain('userInfo["type"] as? String) == Self.askAnswerResolvedPushType');
+    expect(handlerFn).toContain('if !rawOrigin.isEmpty && payloadOrigin == nil');
+    expect(handlerFn).toContain('NotificationReplyAuthStore.load()');
+    expect(handlerFn).toContain('payloadUserId != creds.userId');
+    expect(handlerFn).toContain('payloadOrigin != creds.serverUrl');
+    expect(handlerFn).toContain('expectedOrigin: effectiveExpectedOrigin');
+    expect(handlerFn).toContain('eventIdHash: eventIdHash');
+    expect(handlerFn).toContain('center.removeDeliveredNotifications(withIdentifiers: matchingIds)');
+    expect(handlerFn).toContain('NotificationCenter.default.post(');
+    expect(handlerFn).toContain('Self.askAnswerResolvedNotificationName');
+    expect(handlerFn).toContain('completionHandler(.newData)');
+    expect(handlerFn).toContain('completionHandler(.noData)');
+    // Ensure zero extension-kit symbol coupling inside the neutral silent push handler.
+    expect(handlerFn).not.toContain('ProLiveActivity');
+    expect(handlerFn).not.toContain('canImport');
+  });
 });

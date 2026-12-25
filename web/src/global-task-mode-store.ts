@@ -12,6 +12,7 @@ import {
   type CloudDocLiveOpEvent,
   type CloudDocUpdatedEvent,
   type GlobalTaskAccessScope,
+  type GlobalTaskAskAnswerResolvedFrame,
   type GlobalTaskBrainSummary,
   type GlobalTaskBrainTextEvent,
   type GlobalTaskCompletionStats,
@@ -124,6 +125,7 @@ export interface SendGlobalBrainMessageInput {
 
 export type BrainTextListener = (event: GlobalTaskBrainTextEvent) => void;
 export type NotificationListener = (event: GlobalTaskNotificationEvent) => void;
+export type AskAnswerResolvedListener = (frame: GlobalTaskAskAnswerResolvedFrame) => void;
 export type StoreListener = (state: GlobalTaskModeState) => void;
 
 export interface CloudDocSubscriptionMeta {
@@ -758,6 +760,7 @@ export class GlobalTaskModeStore {
   private listeners = new Set<StoreListener>();
   private brainTextListeners = new Set<BrainTextListener>();
   private notificationListeners = new Set<NotificationListener>();
+  private askAnswerResolvedListeners = new Set<AskAnswerResolvedListener>();
   private cloudDocSubscriptions = new Map<string, Set<{ meta: CloudDocSubscriptionMeta; listener: CloudDocEventListener }>>();
   private pendingCloudDocMeta = new Map<string, CloudDocSubscriptionMeta>();
   private activeCloudDocServerEntry = new Map<string, { meta: CloudDocSubscriptionMeta; listener: CloudDocEventListener }>();
@@ -833,6 +836,13 @@ export class GlobalTaskModeStore {
     this.notificationListeners.add(listener);
     return () => {
       this.notificationListeners.delete(listener);
+    };
+  }
+
+  subscribeAskAnswerResolved(listener: AskAnswerResolvedListener): () => void {
+    this.askAnswerResolvedListeners.add(listener);
+    return () => {
+      this.askAnswerResolvedListeners.delete(listener);
     };
   }
 
@@ -2042,6 +2052,42 @@ export class GlobalTaskModeStore {
       for (const listener of [...this.brainTextListeners]) {
         try {
           listener(event);
+        } catch {
+          // isolate subscriber failures
+        }
+      }
+      return;
+    }
+
+    if (frame.type === GLOBAL_TASK_MODE_MSG.ASK_ANSWER_RESOLVED) {
+      const serverId = typeof frame.serverId === 'string' ? frame.serverId.trim() : '';
+      const sessionName = typeof frame.sessionName === 'string' ? frame.sessionName.trim() : '';
+      const toolUseId = typeof frame.toolUseId === 'string' && frame.toolUseId.trim()
+        ? frame.toolUseId.trim()
+        : undefined;
+      const eventId = typeof frame.eventId === 'string' && frame.eventId.trim()
+        ? frame.eventId.trim()
+        : undefined;
+      const questionEventIdHash = typeof frame.questionEventIdHash === 'string' && frame.questionEventIdHash.trim()
+        ? frame.questionEventIdHash.trim()
+        : undefined;
+      if (!serverId || !sessionName || (!toolUseId && !eventId && !questionEventIdHash)) return;
+      const normalizedFrame: GlobalTaskAskAnswerResolvedFrame = {
+        type: GLOBAL_TASK_MODE_MSG.ASK_ANSWER_RESOLVED,
+        serverId,
+        sessionName,
+        ...(toolUseId ? { toolUseId } : {}),
+        ...(eventId ? { eventId } : {}),
+        ...(questionEventIdHash ? { questionEventIdHash } : {}),
+        ...(typeof frame.answer === 'string' ? { answer: frame.answer } : {}),
+        disposition: frame.disposition === 'dismissed' ? 'dismissed' : 'answered',
+        resolvedAt: typeof frame.resolvedAt === 'number' && Number.isFinite(frame.resolvedAt)
+          ? frame.resolvedAt
+          : Date.now(),
+      };
+      for (const listener of [...this.askAnswerResolvedListeners]) {
+        try {
+          listener(normalizedFrame);
         } catch {
           // isolate subscriber failures
         }

@@ -235,6 +235,7 @@ describe('interactive ask.question push payload & APNs formatting', () => {
       interactive: '1',
       toolUseId: 'toolu_rec_1',
       eventId: 'evt-ask-1',
+      questionEventId: 'evt-ask-1',
       askTs: String(ask1Ts),
       recommendedAnswer: '[Env] Staging (Recommended)',
       recommendedLabel: 'Staging (Recommended)',
@@ -279,6 +280,7 @@ describe('interactive ask.question push payload & APNs formatting', () => {
       interactive: '1',
       toolUseId: 'toolu_partial_2',
       eventId: 'evt-ask-2',
+      questionEventId: 'evt-ask-2',
       askTs: String(ask2Ts),
     });
 
@@ -960,5 +962,136 @@ describe('interactive ask.question push payload & APNs formatting', () => {
     });
     expect(apns0.eventId).toBe(hubEvents[0]!.eventId);
     expect((apns0.aps as Record<string, unknown>)['interruption-level']).toBe('time-sensitive');
+  });
+
+  it('dispatchPush forwards raw questionEventId separately from hashed delivery eventId and keeps full 257-512 char toolUseId', async () => {
+    const { dispatchPush } = await vi.importActual<typeof import('../src/routes/push.js')>('../src/routes/push.js');
+    const fakeDb = {
+      query: vi.fn(async () => [{
+        user_status: 'active',
+        push_enabled_server_ids: ['srv-ask'],
+        push_notification_types: ['waiting_input'],
+        has_live_activity_tokens: false,
+        token: null,
+        platform: null,
+        notification_types: null,
+      }]),
+    };
+    const captured: Array<Record<string, unknown>> = [];
+    const fakeHub = {
+      notifyPushNotification: vi.fn(async (_db: unknown, ev: Record<string, unknown>) => { captured.push(ev); }),
+      notifyPushStream: vi.fn(async () => undefined),
+    };
+    const longEventId = `evt_raw_${'a'.repeat(180)}`;
+    const longToolUseId = `toolu_${'t'.repeat(320)}`;
+
+    // 1. toolUseId-less long eventId (> 128 UTF-8 bytes)
+    await dispatchPush(
+      {
+        userId: 'u-ask',
+        serverId: 'srv-ask',
+        type: 'waiting_input',
+        title: 'Question 1',
+        body: 'Body 1',
+        suppressMobilePush: true,
+        data: {
+          type: 'ask.question',
+          serverId: 'srv-ask',
+          session: 'deck_proj_brain',
+          eventId: longEventId,
+        },
+      },
+      fakeDb as never,
+      { DB: fakeDb } as never,
+      { globalHub: fakeHub as never },
+    );
+
+    // 2. Dual long IDs: long eventId (> 128 bytes) + 326-char toolUseId
+    await dispatchPush(
+      {
+        userId: 'u-ask',
+        serverId: 'srv-ask',
+        type: 'waiting_input',
+        title: 'Question 2',
+        body: 'Body 2',
+        suppressMobilePush: true,
+        data: {
+          type: 'ask.question',
+          serverId: 'srv-ask',
+          session: 'deck_proj_brain',
+          eventId: longEventId,
+          toolUseId: longToolUseId,
+        },
+      },
+      fakeDb as never,
+      { DB: fakeDb } as never,
+      { globalHub: fakeHub as never },
+    );
+
+    expect(captured).toHaveLength(2);
+    expect(String(captured[0]!.eventId)).toMatch(/^evt_[0-9a-f]{32}$/);
+    expect(captured[0]!.questionEventId).toBe(longEventId);
+    expect(captured[0]!.toolUseId).toBeUndefined();
+
+    expect(String(captured[1]!.eventId)).toMatch(/^evt_[0-9a-f]{32}$/);
+    expect(captured[1]!.questionEventId).toBe(longEventId);
+    expect(captured[1]!.toolUseId).toBe(longToolUseId);
+
+    // 3. 1200-byte raw eventId (no toolUseId) and 512-char toolUseId composite eventId (>512 bytes)
+    //    must emit questionEventIdHash (never drop identity or confuse delivery eventId with questionEventId).
+    const raw1200ByteEventId = '题'.repeat(400);
+    const maxToolUseId = `toolu_${'m'.repeat(506)}`; // 512 chars
+    const compositeEventId = `ask:deck_proj_brain:${maxToolUseId}`; // > 512 bytes
+    const { hashAskQuestionEventId } = await import('../src/util/ask-question-event-id.js');
+    captured.length = 0;
+
+    await dispatchPush(
+      {
+        userId: 'u-ask',
+        serverId: 'srv-ask',
+        type: 'waiting_input',
+        title: 'Question 3',
+        body: 'Body 3',
+        suppressMobilePush: true,
+        data: {
+          type: 'ask.question',
+          serverId: 'srv-ask',
+          session: 'deck_proj_brain',
+          questionEventIdHash: hashAskQuestionEventId(raw1200ByteEventId),
+        },
+      },
+      fakeDb as never,
+      { DB: fakeDb } as never,
+      { globalHub: fakeHub as never },
+    );
+    await dispatchPush(
+      {
+        userId: 'u-ask',
+        serverId: 'srv-ask',
+        type: 'waiting_input',
+        title: 'Question 4',
+        body: 'Body 4',
+        suppressMobilePush: true,
+        data: {
+          type: 'ask.question',
+          serverId: 'srv-ask',
+          session: 'deck_proj_brain',
+          eventId: compositeEventId,
+          toolUseId: maxToolUseId,
+        },
+      },
+      fakeDb as never,
+      { DB: fakeDb } as never,
+      { globalHub: fakeHub as never },
+    );
+
+    expect(captured).toHaveLength(2);
+    expect(captured[0]!.questionEventId).toBeUndefined();
+    expect(captured[0]!.questionEventIdHash).toBe(hashAskQuestionEventId(raw1200ByteEventId));
+    expect(captured[0]!.toolUseId).toBeUndefined();
+
+    expect(captured[1]!.questionEventId).toBeUndefined();
+    expect(captured[1]!.questionEventIdHash).toBe(hashAskQuestionEventId(compositeEventId));
+    expect(captured[1]!.toolUseId).toBe(maxToolUseId);
   });
 });

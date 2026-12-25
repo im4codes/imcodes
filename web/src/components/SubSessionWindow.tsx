@@ -16,7 +16,7 @@ import { isIncognitoSession } from '@shared/session-incognito-types.js';
 import { ChatView } from './ChatView.js';
 import type { CollabJumpTarget } from '@shared/cross-server-collab-markers.js';
 import { SubSessionTaskTitle } from './SubSessionTaskTitle.js';
-import { FileBrowser, type FileBrowserPreviewRequest } from './FileBrowser.js';
+import { FileBrowser, type FileBrowserPreviewRequest, type FileBrowserRevealRequest } from './FileBrowser.js';
 import { useNodeGroupsNav } from './node-groups-nav.js';
 import { StableSessionControls as SessionControls } from './StableSessionControls.js';
 import { UsageFooter } from './UsageFooter.js';
@@ -135,6 +135,8 @@ interface Props {
   onLiveSessionStateChange?: (state: SubSession['state']) => void;
   /** Open a file preview in the shared floating preview host. */
   onPreviewFile?: (request: FileBrowserPreviewRequest) => void;
+  /** Open a deliverable file or directory in a standalone file browser window. */
+  onRevealDirectory?: (request: FileBrowserRevealRequest) => void;
   /** Open a loopback URL in the shared local-web-preview host. */
   onOpenLocalWebPreview?: ChatLocalWebPreviewOpenHandler;
   /** Open a Cloud Docs preview by document ID. */
@@ -353,7 +355,7 @@ function saveLocal(id: string, geom: WindowGeometry, viewMode: ViewMode) {
 }
 
 export function SubSessionWindow({
-  sub, ws, connected, active, visible = true, taskPairPanelVisitKey, showTaskPairPanel = true, pairTaskTitle = null, pairRole = null, onPendingQuestion, onReconcilePendingQuestions, onAskAnswer, onViewModeChange, idleFlashToken, onDiff, onHistory, onMinimize, onClosePairSplit, onClose, maximized = false, onToggleMaximized, onRestoreBeforeClose, getMaximizeBounds, desktopLayoutCapable = true, onRestart, onRename, onSettings, onShareSession, onViewRepo, onTransportConfigSaved, onSessionSaved, getLatestSession, onSessionSwitchCommit, onOpenCcPresetManager, onLiveSessionStateChange, onPreviewFile, onOpenLocalWebPreview, onCloudDocClick, onRemoteDesktopClick, onCollabJump, zIndex, onFocus, onChatScrollFn, desktopFileBrowserZIndex, onDesktopFileBrowserOpen, onDesktopFileBrowserFocus, onDesktopFileBrowserClose, onInputRef, onPin, sessions, subSessions, serverId, pendingPrefillText, onPendingPrefillApplied, pendingTaskQuote, onPendingTaskQuoteConsumed, pendingVoiceOpenNonce, onPendingVoiceOpenConsumed, onVersionSensitiveAction, detectedModelHint, inP2p, sharedState, accentColor = DEFAULT_SUBSESSION_ACCENT_COLOR, daemonOnline, onOpenRemoteDesktop, remoteDesktopCanSetUp = true, canManageFileShares = true, accountScope, pendingCollapseOverlay, onPendingCollapseConsumed,
+  sub, ws, connected, active, visible = true, taskPairPanelVisitKey, showTaskPairPanel = true, pairTaskTitle = null, pairRole = null, onPendingQuestion, onReconcilePendingQuestions, onAskAnswer, onViewModeChange, idleFlashToken, onDiff, onHistory, onMinimize, onClosePairSplit, onClose, maximized = false, onToggleMaximized, onRestoreBeforeClose, getMaximizeBounds, desktopLayoutCapable = true, onRestart, onRename, onSettings, onShareSession, onViewRepo, onTransportConfigSaved, onSessionSaved, getLatestSession, onSessionSwitchCommit, onOpenCcPresetManager, onLiveSessionStateChange, onPreviewFile, onRevealDirectory, onOpenLocalWebPreview, onCloudDocClick, onRemoteDesktopClick, onCollabJump, zIndex, onFocus, onChatScrollFn, desktopFileBrowserZIndex, onDesktopFileBrowserOpen, onDesktopFileBrowserFocus, onDesktopFileBrowserClose, onInputRef, onPin, sessions, subSessions, serverId, pendingPrefillText, onPendingPrefillApplied, pendingTaskQuote, onPendingTaskQuoteConsumed, pendingVoiceOpenNonce, onPendingVoiceOpenConsumed, onVersionSensitiveAction, detectedModelHint, inP2p, sharedState, accentColor = DEFAULT_SUBSESSION_ACCENT_COLOR, daemonOnline, onOpenRemoteDesktop, remoteDesktopCanSetUp = true, canManageFileShares = true, accountScope, pendingCollapseOverlay, onPendingCollapseConsumed,
 }: Props) {
   recordPerfRender(visible ? 'SubSessionWindow:visible' : 'SubSessionWindow:hidden');
   const effectiveCanManageFileShares = canManageFileShares && !isShareScopedState(sharedState);
@@ -386,6 +388,7 @@ export function SubSessionWindow({
     loadOlderEvents,
     historyGap,
     loadMessageContext,
+    loadedTimelineRanges,
   } = useTimeline(sub.sessionName, ws, serverId, {
     // Exactly one focused/topmost window owns opportunistic recovery. Other
     // visible windows stay subscribed and cache-warm, but must not all launch
@@ -781,6 +784,7 @@ export function SubSessionWindow({
   // identity on every timeline event, defeating ChatView's memo boundary.
   const stableOnViewRepo = useStableCallback(onViewRepo);
   const stableOnPreviewFile = useStableCallback(onPreviewFile);
+  const stableOnRevealDirectory = useStableCallback(onRevealDirectory);
   const stableOnOpenLocalWebPreview = useStableCallback(onOpenLocalWebPreview);
   const stableOnCloudDocClick = useStableCallback(onCloudDocClick);
   const stableOnRemoteDesktopClick = useStableCallback(onRemoteDesktopClick);
@@ -1377,6 +1381,7 @@ export function SubSessionWindow({
             onLoadOlder={loadOlderEvents}
             historyGap={historyGap}
             onLoadMessageContext={loadMessageContext}
+            loadedTimelineRanges={loadedTimelineRanges}
             sessionId={sub.sessionName}
             incognito={isIncognitoSession(effectiveSub)}
             onForceSync={timelineForceRefresh}
@@ -1385,6 +1390,7 @@ export function SubSessionWindow({
             workdir={sub.cwd ?? null}
             onViewRepo={stableOnViewRepo}
             onPreviewFile={stableOnPreviewFile}
+            onRevealDirectory={onRevealDirectory ? stableOnRevealDirectory : undefined}
             onOpenLocalWebPreview={onOpenLocalWebPreview ? stableOnOpenLocalWebPreview : undefined}
             onCloudDocClick={onCloudDocClick ? stableOnCloudDocClick : undefined}
             onRemoteDesktopClick={onRemoteDesktopClick ? stableOnRemoteDesktopClick : undefined}

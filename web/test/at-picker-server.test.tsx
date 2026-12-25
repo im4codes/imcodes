@@ -90,7 +90,7 @@ vi.mock('../src/components/p2p-combos.js', () => ({
 
 import { AtPicker } from '../src/components/AtPicker.js';
 import { ChatMarkdown } from '../src/components/ChatMarkdown.js';
-import { SessionControls } from '../src/components/SessionControls.js';
+import { SessionControls, readComposerElementText } from '../src/components/SessionControls.js';
 import { splitTextWithCloudDocsAndUrls } from '../src/chat-path-actions.js';
 import { filterCollabServers } from '../src/hooks/useCollabServers.js';
 import { buildServerSendExtra } from '../src/util/server-send.js';
@@ -221,7 +221,7 @@ describe('SessionControls — server marker insertion & resolvedServers send ext
     fireEvent.click(container.querySelector('[data-testid="at-picker-server-srv_mini"]') as HTMLElement);
 
     await waitFor(() => {
-      expect(editor.textContent).toContain('::(srv_mini)-(mini)');
+      expect(readComposerElementText(editor)).toContain('::(srv_mini)-(mini)');
     });
 
     // Wait past the 150ms `atJustClosedRef` guard before pressing Enter to send.
@@ -300,7 +300,7 @@ describe('SessionControls — server marker insertion & resolvedServers send ext
     });
     fireEvent.click(container.querySelector('[data-testid="at-picker-server-srv_mini"]') as HTMLElement);
     await waitFor(() => {
-      expect(editor.textContent).toBe('::(srv_mini)-(mini) ');
+      expect(readComposerElementText(editor)).toBe('::(srv_mini)-(mini) ');
     });
   });
 
@@ -334,7 +334,7 @@ describe('SessionControls — server marker insertion & resolvedServers send ext
     // Clicking the matched server must replace the full pasted span cleanly.
     fireEvent.click(container.querySelector('[data-testid="at-picker-server-srv_mini"]') as HTMLElement);
     await waitFor(() => {
-      expect(editor.textContent).toBe('::(srv_mini)-(mini) ');
+      expect(readComposerElementText(editor)).toBe('::(srv_mini)-(mini) ');
     });
   });
 
@@ -365,11 +365,11 @@ describe('SessionControls — server marker insertion & resolvedServers send ext
       expect(options).toHaveLength(1);
       expect(options[0]!.getAttribute('data-testid')).toBe('at-picker-server-srv_mini');
     });
-    expect(first.editor.textContent).toBe('Please @::(srv_mini)-(mini (prod)) 检查日志');
+    expect(readComposerElementText(first.editor)).toBe('Please @::(srv_mini)-(mini (prod)) 检查日志');
     fireEvent.click(first.container.querySelector('[data-testid="at-picker-server-srv_mini"]') as HTMLElement);
     await waitFor(() => {
-      expect(first.editor.textContent).toContain('Please ::(srv_mini)-(mini)');
-      expect(first.editor.textContent).toContain('检查日志');
+      expect(readComposerElementText(first.editor)).toContain('Please ::(srv_mini)-(mini)');
+      expect(readComposerElementText(first.editor)).toContain('检查日志');
     });
     cleanup();
 
@@ -402,11 +402,11 @@ describe('SessionControls — server marker insertion & resolvedServers send ext
       expect(options).toHaveLength(1);
       expect(options[0]!.getAttribute('data-testid')).toBe('at-picker-server-srv_mini');
     });
-    expect(second.editor.textContent).toBe('Please @ macOS 检查日志');
+    expect(readComposerElementText(second.editor)).toBe('Please @ macOS 检查日志');
     fireEvent.click(second.container.querySelector('[data-testid="at-picker-server-srv_mini"]') as HTMLElement);
     await waitFor(() => {
-      expect(second.editor.textContent).toContain('Please ::(srv_mini)-(mini)');
-      expect(second.editor.textContent).toContain('检查日志');
+      expect(readComposerElementText(second.editor)).toContain('Please ::(srv_mini)-(mini)');
+      expect(readComposerElementText(second.editor)).toContain('检查日志');
     });
   });
 });

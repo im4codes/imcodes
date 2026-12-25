@@ -37,6 +37,10 @@ import {
   buildServerMarker,
   splitTextByServerReferences,
 } from '@shared/server-reference.js';
+import {
+  buildAliasMarker,
+  splitTextByAliasReferences,
+} from '@shared/alias-types.js';
 import { splitTextByHttpUrls } from './link-detection.js';
 import { formatCopyReference } from './util/dom-to-text.js';
 import {
@@ -354,6 +358,111 @@ export function renderChatPathActions(options: ChatPathActionOptions): h.JSX.Ele
   return <ChatPathActions key={key} {...rest} />;
 }
 
+function useCopiedFlag(timeoutMs = 2000): [boolean, (text: string, e: Event) => void] {
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef<number | null>(null);
+  useEffect(() => () => {
+    if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+  }, []);
+  const handleCopy = (text: string, e: Event) => {
+    e.stopPropagation();
+    copyToClipboard(text, () => {
+      setCopied(true);
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+      timerRef.current = window.setTimeout(() => {
+        timerRef.current = null;
+        setCopied(false);
+      }, timeoutMs);
+    });
+  };
+  return [copied, handleCopy];
+}
+
+interface ChatInlineRefTrailingActionsProps {
+  copyText: string;
+  onQuote?: (text: string) => void;
+  labels?: ChatRemoteDesktopActionLabels;
+  copyTestId: string;
+  quoteTestId: string;
+  leadingAction?: ComponentChildren;
+  copied?: boolean;
+  onCopy?: (e: Event) => void;
+}
+
+function ChatInlineRefTrailingActions({
+  copyText,
+  onQuote,
+  labels,
+  copyTestId,
+  quoteTestId,
+  leadingAction,
+  copied: externalCopied,
+  onCopy: externalOnCopy,
+}: ChatInlineRefTrailingActionsProps): h.JSX.Element {
+  const { t } = useTranslation();
+  const [localCopied, triggerLocalCopy] = useCopiedFlag();
+  const copied = externalCopied ?? localCopied;
+  const copyLabel = labels?.copy ?? t('common.copy');
+  const copiedLabel = labels?.copied ?? t('common.copied');
+  const quoteLabel = labels?.quote ?? t('common.quote');
+
+  const handleCopy = (e: Event) => {
+    if (externalOnCopy) {
+      externalOnCopy(e);
+      return;
+    }
+    triggerLocalCopy(copyText, e);
+  };
+
+  const handleQuote = (e: Event) => {
+    if (!onQuote) return;
+    e.stopPropagation();
+    onQuote(copyText);
+  };
+
+  return (
+    <span class="chat-remote-desktop-actions" data-copy-ignore="true">
+      {leadingAction}
+      <button
+        type="button"
+        class={`chat-remote-desktop-action-btn is-copy${copied ? ' is-copied' : ''}`}
+        data-testid={copyTestId}
+        data-copy-ignore="true"
+        title={copied ? copiedLabel : copyLabel}
+        aria-label={copied ? copiedLabel : copyLabel}
+        onClick={handleCopy}
+      >
+        {copied ? (
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="20 6 9 17 4 12" />
+          </svg>
+        ) : (
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="9" y="9" width="11" height="11" rx="2" ry="2" />
+            <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+          </svg>
+        )}
+      </button>
+      {onQuote && (
+        <button
+          type="button"
+          class="chat-remote-desktop-action-btn is-quote"
+          data-testid={quoteTestId}
+          data-copy-ignore="true"
+          title={quoteLabel}
+          aria-label={quoteLabel}
+          onClick={handleQuote}
+        >
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3 21c3 0 7-1 7-8V5c0-1.25-.756-2.017-2-2H4c-1.25 0-2 .75-2 1.972V11c0 1.25.75 2 2 2 1 0 1 0 1 1v1c0 1-1 2-2 2s-1 .008-1 1.031V20c0 1 0 1 1 1z" />
+            <path d="M15 21c3 0 7-1 7-8V5c0-1.25-.757-2.017-2-2h-4c-1.25 0-2 .75-2 1.972V11c0 1.25.75 2 2 2h.75c0 2.25.25 4-2.75 4v3c0 1 0 1 1 1z" />
+          </svg>
+        </button>
+      )}
+    </span>
+  );
+}
+
 export interface ChatCloudDocActionOptions {
   key?: string | number;
   docId: string;
@@ -361,6 +470,8 @@ export interface ChatCloudDocActionOptions {
   kind?: CloudDocTextSegment['kind'];
   code?: boolean;
   onCloudDocClick?: (docId: string) => void;
+  onQuote?: (text: string) => void;
+  labels?: ChatRemoteDesktopActionLabels;
 }
 
 /** Render a clickable Cloud Doc chip or inline reference without local-file download/preview chrome. */
@@ -371,6 +482,8 @@ export function renderCloudDocAction({
   kind = 'id',
   code = false,
   onCloudDocClick,
+  onQuote,
+  labels,
 }: ChatCloudDocActionOptions): h.JSX.Element {
   const labelText = typeof content === 'string' ? content : docId;
   const title = kind === 'quote'
@@ -392,13 +505,14 @@ export function renderCloudDocAction({
 
   if (kind === 'quote') {
     return (
-      <Fragment key={key}>
+      <span key={key} class="chat-remote-desktop-actions-wrap">
         <button
           type="button"
           class="chat-cloud-doc-chip"
           data-testid="chat-cloud-doc-link"
           data-cloud-doc-id={docId}
           data-cloud-doc-kind={kind}
+          data-copy-text={title}
           title={title}
           aria-label={title}
           disabled={!onCloudDocClick}
@@ -423,7 +537,14 @@ export function renderCloudDocAction({
           <span class="chat-cloud-doc-label">{content}</span>
         </button>
         <CloudDocSaveBookmarkButton docId={docId} name={labelText} />
-      </Fragment>
+        <ChatInlineRefTrailingActions
+          copyText={title}
+          onQuote={onQuote}
+          labels={labels}
+          copyTestId="chat-cloud-doc-copy-btn"
+          quoteTestId="chat-cloud-doc-quote-btn"
+        />
+      </span>
     );
   }
 
@@ -494,12 +615,6 @@ function ChatRemoteDesktopActions({
   onRemoteDesktopQuote,
   labels,
 }: ChatRemoteDesktopActionOptions): h.JSX.Element {
-  const [copied, setCopied] = useState(false);
-  const copiedTimerRef = useRef<number | null>(null);
-  useEffect(() => () => {
-    if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
-  }, []);
-
   const { machines, servers, onTerminalClick, terminalLabel, subscribePresence } = useContext(ChatMachinePresenceContext);
   useEffect(() => subscribePresence?.(), [subscribePresence]);
   const machine = resolveMachineReferenceMachine(targetId, machines, servers);
@@ -510,32 +625,11 @@ function ChatRemoteDesktopActions({
     && canOpenRemoteDesktopMachine(machine) && canOpenMachineTerminal(machine));
   const rawLabel = typeof content === 'string' ? content.trim() : '';
   const title = formatMachineComposerReference(targetId, rawLabel);
-  const copyLabel = labels?.copy ?? 'Copy';
-  const copiedLabel = labels?.copied ?? 'Copied!';
-  const quoteLabel = labels?.quote ?? 'Quote';
 
   const handleActivate = (e: Event) => {
     if (!onRemoteDesktopClick) return;
     e.stopPropagation();
     onRemoteDesktopClick(targetId);
-  };
-
-  const handleCopy = (e: Event) => {
-    e.stopPropagation();
-    copyToClipboard(title, () => {
-      setCopied(true);
-      if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
-      copiedTimerRef.current = window.setTimeout(() => {
-        copiedTimerRef.current = null;
-        setCopied(false);
-      }, 2000);
-    });
-  };
-
-  const handleQuote = (e: Event) => {
-    if (!onRemoteDesktopQuote) return;
-    e.stopPropagation();
-    onRemoteDesktopQuote(title);
   };
 
   return (
@@ -558,8 +652,13 @@ function ChatRemoteDesktopActions({
         </svg>
         <span class="chat-remote-desktop-label">{content}</span>
       </button>
-      <span class="chat-remote-desktop-actions" data-copy-ignore="true">
-        {showTerminal && (
+      <ChatInlineRefTrailingActions
+        copyText={title}
+        onQuote={onRemoteDesktopQuote}
+        labels={labels}
+        copyTestId="chat-remote-desktop-copy-btn"
+        quoteTestId="chat-remote-desktop-quote-btn"
+        leadingAction={showTerminal ? (
           <button
             type="button"
             class="chat-remote-desktop-action-btn is-terminal"
@@ -577,44 +676,8 @@ function ChatRemoteDesktopActions({
               <path d="m6 9 3 3-3 3m6 0h5" />
             </svg>
           </button>
-        )}
-        <button
-          type="button"
-          class={`chat-remote-desktop-action-btn is-copy${copied ? ' is-copied' : ''}`}
-          data-testid="chat-remote-desktop-copy-btn"
-          data-copy-ignore="true"
-          title={copied ? copiedLabel : copyLabel}
-          aria-label={copied ? copiedLabel : copyLabel}
-          onClick={handleCopy}
-        >
-          {copied ? (
-            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <polyline points="20 6 9 17 4 12" />
-            </svg>
-          ) : (
-            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <rect x="9" y="9" width="11" height="11" rx="2" ry="2" />
-              <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
-            </svg>
-          )}
-        </button>
-        {onRemoteDesktopQuote && (
-          <button
-            type="button"
-            class="chat-remote-desktop-action-btn is-quote"
-            data-testid="chat-remote-desktop-quote-btn"
-            data-copy-ignore="true"
-            title={quoteLabel}
-            aria-label={quoteLabel}
-            onClick={handleQuote}
-          >
-            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M3 21c3 0 7-1 7-8V5c0-1.25-.756-2.017-2-2H4c-1.25 0-2 .75-2 1.972V11c0 1.25.75 2 2 2 1 0 1 0 1 1v1c0 1-1 2-2 2s-1 .008-1 1.031V20c0 1 0 1 1 1z" />
-              <path d="M15 21c3 0 7-1 7-8V5c0-1.25-.757-2.017-2-2h-4c-1.25 0-2 .75-2 1.972V11c0 1.25.75 2 2 2h.75c0 2.25.25 4-2.75 4v3c0 1 0 1 1 1z" />
-            </svg>
-          </button>
-        )}
-      </span>
+        ) : undefined}
+      />
     </span>
   );
 }
@@ -651,6 +714,7 @@ export function SkillSparkIcon({ class: className }: { class?: string }): h.JSX.
 export interface ChatSkillActionLabels {
   copy?: string;
   copied?: string;
+  quote?: string;
 }
 
 export interface ChatAgentSkillActionOptions {
@@ -658,6 +722,7 @@ export interface ChatAgentSkillActionOptions {
   name: string;
   source?: string;
   raw?: string;
+  onQuote?: (text: string) => void;
   labels?: ChatSkillActionLabels;
 }
 
@@ -665,46 +730,44 @@ function ChatAgentSkillChip({
   name,
   source,
   raw,
+  onQuote,
   labels,
 }: ChatAgentSkillActionOptions): h.JSX.Element {
-  const [copied, setCopied] = useState(false);
-  const copiedTimerRef = useRef<number | null>(null);
-  useEffect(() => () => {
-    if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
-  }, []);
+  const { t } = useTranslation();
+  const [copied, triggerCopy] = useCopiedFlag();
 
   const rawMarker = raw ?? `${AGENT_SKILL_REFERENCE_MARKER}${name}${source ? `@${source}` : ''})`;
-  const copyLabel = labels?.copy ?? 'Copy';
-  const copiedLabel = labels?.copied ?? 'Copied!';
+  const copyLabel = labels?.copy ?? t('common.copy');
+  const copiedLabel = labels?.copied ?? t('common.copied');
   const tooltip = source ? `${name} (${source})` : name;
-
-  const handleCopy = (e: Event) => {
-    e.stopPropagation();
-    copyToClipboard(rawMarker, () => {
-      setCopied(true);
-      if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
-      copiedTimerRef.current = window.setTimeout(() => {
-        copiedTimerRef.current = null;
-        setCopied(false);
-      }, 2000);
-    });
-  };
+  const handleCopy = (e: Event) => triggerCopy(rawMarker, e);
 
   return (
-    <button
-      type="button"
-      class={`chat-skill-chip${copied ? ' is-copied' : ''}`}
-      data-testid="chat-skill-chip"
-      data-skill-name={name}
-      data-skill-source={source}
-      data-copy-text={rawMarker}
-      title={copied ? copiedLabel : `${tooltip} — ${copyLabel}`}
-      aria-label={copied ? copiedLabel : tooltip}
-      onClick={handleCopy}
-    >
-      <SkillSparkIcon class="chat-skill-chip-icon" />
-      <span class="chat-skill-chip-label">{name}</span>
-    </button>
+    <span class="chat-remote-desktop-actions-wrap">
+      <button
+        type="button"
+        class={`chat-skill-chip${copied ? ' is-copied' : ''}`}
+        data-testid="chat-skill-chip"
+        data-skill-name={name}
+        data-skill-source={source}
+        data-copy-text={rawMarker}
+        title={copied ? copiedLabel : `${tooltip} — ${copyLabel}`}
+        aria-label={copied ? copiedLabel : tooltip}
+        onClick={handleCopy}
+      >
+        <SkillSparkIcon class="chat-skill-chip-icon" />
+        <span class="chat-skill-chip-label">{name}</span>
+      </button>
+      <ChatInlineRefTrailingActions
+        copyText={rawMarker}
+        onQuote={onQuote}
+        labels={labels}
+        copyTestId="chat-skill-copy-btn"
+        quoteTestId="chat-skill-quote-btn"
+        copied={copied}
+        onCopy={handleCopy}
+      />
+    </span>
   );
 }
 
@@ -742,6 +805,7 @@ export interface ChatServerRefActionOptions {
   serverId: string;
   label?: string;
   raw?: string;
+  onQuote?: (text: string) => void;
   labels?: ChatSkillActionLabels;
 }
 
@@ -749,47 +813,44 @@ function ChatServerRefChip({
   serverId,
   label,
   raw,
+  onQuote,
   labels,
 }: ChatServerRefActionOptions): h.JSX.Element {
   const { t } = useTranslation();
-  const [copied, setCopied] = useState(false);
-  const copiedTimerRef = useRef<number | null>(null);
-  useEffect(() => () => {
-    if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
-  }, []);
+  const [copied, triggerCopy] = useCopiedFlag();
 
   const displayLabel = label?.trim() || serverId;
   const rawMarker = raw ?? (label ? `${buildServerMarker(serverId)}-(${label})` : buildServerMarker(serverId));
   const copyLabel = labels?.copy ?? t('common.copy');
   const copiedLabel = labels?.copied ?? t('common.copied');
   const tooltip = displayLabel !== serverId ? `${displayLabel} (${serverId})` : serverId;
-
-  const handleCopy = (e: Event) => {
-    e.stopPropagation();
-    copyToClipboard(rawMarker, () => {
-      setCopied(true);
-      if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
-      copiedTimerRef.current = window.setTimeout(() => {
-        copiedTimerRef.current = null;
-        setCopied(false);
-      }, 2000);
-    });
-  };
+  const handleCopy = (e: Event) => triggerCopy(rawMarker, e);
 
   return (
-    <button
-      type="button"
-      class={`chat-server-ref-chip${copied ? ' is-copied' : ''}`}
-      data-testid="chat-server-ref-chip"
-      data-server-id={serverId}
-      data-copy-text={rawMarker}
-      title={copied ? copiedLabel : `${tooltip} — ${copyLabel}`}
-      aria-label={copied ? copiedLabel : tooltip}
-      onClick={handleCopy}
-    >
-      <ServerGlobeIcon class="chat-server-ref-chip-icon" />
-      <span class="chat-server-ref-chip-label">{displayLabel}</span>
-    </button>
+    <span class="chat-remote-desktop-actions-wrap">
+      <button
+        type="button"
+        class={`chat-server-ref-chip${copied ? ' is-copied' : ''}`}
+        data-testid="chat-server-ref-chip"
+        data-server-id={serverId}
+        data-copy-text={rawMarker}
+        title={copied ? copiedLabel : `${tooltip} — ${copyLabel}`}
+        aria-label={copied ? copiedLabel : tooltip}
+        onClick={handleCopy}
+      >
+        <ServerGlobeIcon class="chat-server-ref-chip-icon" />
+        <span class="chat-server-ref-chip-label">{displayLabel}</span>
+      </button>
+      <ChatInlineRefTrailingActions
+        copyText={rawMarker}
+        onQuote={onQuote}
+        labels={labels}
+        copyTestId="chat-server-ref-copy-btn"
+        quoteTestId="chat-server-ref-quote-btn"
+        copied={copied}
+        onCopy={handleCopy}
+      />
+    </span>
   );
 }
 
@@ -799,12 +860,166 @@ export function renderServerRefAction(options: ChatServerRefActionOptions): h.JS
   return <ChatServerRefChip key={key} {...rest} />;
 }
 
+/** Small tag/key icon representing a reusable alias reference (`;;(name)`). */
+export function AliasTagIcon({ class: className }: { class?: string }): h.JSX.Element {
+  return (
+    <svg
+      class={className}
+      width="13"
+      height="13"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.85"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      aria-hidden="true"
+      focusable="false"
+    >
+      <path d="M20.59 13.41 13.42 20.58a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82Z" />
+      <circle cx="7.5" cy="7.5" r="1.5" fill="currentColor" stroke="none" />
+    </svg>
+  );
+}
+
+export interface ChatAliasRefActionOptions {
+  key?: string | number;
+  name: string;
+  raw?: string;
+  onQuote?: (text: string) => void;
+  labels?: ChatSkillActionLabels;
+}
+
+/** Render an alias reference pill showing ONLY the alias name (never its secret value). */
+function ChatAliasRefChip({
+  name,
+  raw,
+  onQuote,
+  labels,
+}: ChatAliasRefActionOptions): h.JSX.Element {
+  const { t } = useTranslation();
+  const [copied, triggerCopy] = useCopiedFlag();
+
+  const rawMarker = raw ?? buildAliasMarker(name);
+  const copyLabel = labels?.copy ?? t('common.copy');
+  const copiedLabel = labels?.copied ?? t('common.copied');
+  const handleCopy = (e: Event) => triggerCopy(rawMarker, e);
+
+  return (
+    <span class="chat-remote-desktop-actions-wrap">
+      <button
+        type="button"
+        class={`chat-alias-ref-chip${copied ? ' is-copied' : ''}`}
+        data-testid="chat-alias-ref-chip"
+        data-alias-name={name}
+        data-copy-text={rawMarker}
+        title={copied ? copiedLabel : `${rawMarker} — ${copyLabel}`}
+        aria-label={copied ? copiedLabel : rawMarker}
+        onClick={handleCopy}
+      >
+        <AliasTagIcon class="chat-alias-ref-chip-icon" />
+        <span class="chat-alias-ref-chip-label">{name}</span>
+      </button>
+      <ChatInlineRefTrailingActions
+        copyText={rawMarker}
+        onQuote={onQuote}
+        labels={labels}
+        copyTestId="chat-alias-ref-copy-btn"
+        quoteTestId="chat-alias-ref-quote-btn"
+        copied={copied}
+        onCopy={handleCopy}
+      />
+    </span>
+  );
+}
+
+/** Render an alias reference pill for `;;(<name>)` markers (name-only, never secret values). */
+export function renderAliasRefAction(options: ChatAliasRefActionOptions): h.JSX.Element {
+  const { key, ...rest } = options;
+  return <ChatAliasRefChip key={key} {...rest} />;
+}
+
 /**
  * Split plain text by Cloud Doc quote tags, Remote Desktop citation tags,
- * agent skill markers (`$$(...)`), HTTP(S) URLs, `cdoc_...` IDs, and filenames
- * paired with `cdoc_...`, delegating only remaining non-URL text chunks to
+ * agent skill markers (`$$(...)`), server references (`::(...)`), alias
+ * references (`;;(...)`), HTTP(S) URLs, `cdoc_...` IDs, and filenames paired
+ * with `cdoc_...`, delegating only remaining non-URL text chunks to
  * `renderPlainText` for local path detection.
  */
+type UrlOrAliasSegment =
+  | { type: 'text'; value: string; start: number; end: number }
+  | { type: 'url'; value: string; href: string; start: number; end: number }
+  | { type: 'alias'; value: string; name: string; start: number; end: number };
+
+/**
+ * Resolve overlaps between detected URLs/bare domains and `;;(alias)` markers
+ * by leftmost start: an outer URL containing `;;(foo)` wins over the alias,
+ * while an alias containing a bare domain like `;;(example.com)` wins over
+ * the inner domain match.
+ */
+function splitTextByUrlsAndAliasReferences(text: string): UrlOrAliasSegment[] {
+  const aliasChunks = splitTextByAliasReferences(text);
+  const aliases = aliasChunks
+    .filter((seg): seg is typeof seg & { name: string } => seg.type === 'alias' && Boolean(seg.name))
+    .map((seg) => ({
+      type: 'alias' as const,
+      value: seg.value,
+      name: seg.name,
+      start: seg.start,
+      end: seg.end,
+    }));
+  const urlChunks = splitTextByHttpUrls(text);
+  if (aliases.length === 0) {
+    return urlChunks.map((chunk) => (
+      chunk.type === 'url'
+        ? { type: 'url' as const, value: chunk.value, href: chunk.href ?? chunk.value, start: chunk.start, end: chunk.start + chunk.value.length }
+        : { type: 'text' as const, value: chunk.value, start: chunk.start, end: chunk.start + chunk.value.length }
+    ));
+  }
+  const urls = urlChunks
+    .filter((chunk) => chunk.type === 'url')
+    .map((chunk) => ({
+      type: 'url' as const,
+      value: chunk.value,
+      href: chunk.href ?? chunk.value,
+      start: chunk.start,
+      end: chunk.start + chunk.value.length,
+    }));
+  if (urls.length === 0) {
+    return aliasChunks.map((seg) => (
+      seg.type === 'alias' && seg.name
+        ? { type: 'alias' as const, value: seg.value, name: seg.name, start: seg.start, end: seg.end }
+        : { type: 'text' as const, value: seg.value, start: seg.start, end: seg.end }
+    ));
+  }
+
+  const out: UrlOrAliasSegment[] = [];
+  let cursor = 0;
+  let u = 0;
+  let a = 0;
+  while (u < urls.length || a < aliases.length) {
+    while (u < urls.length && urls[u]!.start < cursor) u += 1;
+    while (a < aliases.length && aliases[a]!.start < cursor) a += 1;
+    const nextUrl = u < urls.length ? urls[u]! : null;
+    const nextAlias = a < aliases.length ? aliases[a]! : null;
+    if (!nextUrl && !nextAlias) break;
+
+    const pickUrl = nextUrl !== null && (nextAlias === null || nextUrl.start < nextAlias.start);
+    const chosen = pickUrl ? nextUrl : nextAlias!;
+    if (chosen.start > cursor) {
+      out.push({ type: 'text', value: text.slice(cursor, chosen.start), start: cursor, end: chosen.start });
+    }
+    out.push(chosen);
+    cursor = chosen.end;
+    if (pickUrl) u += 1;
+    else a += 1;
+  }
+  if (cursor < text.length) {
+    out.push({ type: 'text', value: text.slice(cursor), start: cursor, end: text.length });
+  }
+  return out;
+}
+
 export function splitTextWithCloudDocsAndUrls(
   text: string,
   options: {
@@ -821,6 +1036,7 @@ export function splitTextWithCloudDocsAndUrls(
   },
 ): h.JSX.Element[] {
   const parts: h.JSX.Element[] = [];
+  const actionLabels = options.skillLabels ?? options.remoteDesktopLabels;
   for (const quoteSeg of splitTextByCloudDocQuoteTags(text)) {
     if (quoteSeg.type === 'cloud_doc' && quoteSeg.docId) {
       parts.push(renderCloudDocAction({
@@ -829,6 +1045,8 @@ export function splitTextWithCloudDocsAndUrls(
         content: quoteSeg.label ?? quoteSeg.value,
         kind: 'quote',
         onCloudDocClick: options.onCloudDocClick,
+        onQuote: options.onRemoteDesktopQuote,
+        labels: actionLabels,
       }));
       continue;
     }
@@ -859,7 +1077,8 @@ export function splitTextWithCloudDocsAndUrls(
             name: skillSeg.name,
             source: skillSeg.source,
             raw: skillSeg.value,
-            labels: options.skillLabels ?? options.remoteDesktopLabels,
+            onQuote: options.onRemoteDesktopQuote,
+            labels: actionLabels,
           }));
           continue;
         }
@@ -872,42 +1091,53 @@ export function splitTextWithCloudDocsAndUrls(
               serverId: serverSeg.serverId,
               label: serverSeg.label,
               raw: serverSeg.value,
-              labels: options.skillLabels ?? options.remoteDesktopLabels,
+              onQuote: options.onRemoteDesktopQuote,
+              labels: actionLabels,
             }));
             continue;
           }
 
-          for (const urlChunk of splitTextByHttpUrls(serverSeg.value)) {
-            const urlBase = serverBase + urlChunk.start;
-          if (urlChunk.type === 'url') {
-            parts.push(
-              <ChatLoopbackLink
-                key={`u${urlBase}`}
-                href={urlChunk.href ?? urlChunk.value}
-                onOpenLocalWebPreview={options.onOpenLocalWebPreview}
-                onUrlClick={options.onUrlClick}
-              >
-                {urlChunk.value}
-              </ChatLoopbackLink>,
-            );
-            continue;
-          }
-
-          for (const idSeg of splitPlainTextByCloudDocIds(urlChunk.value)) {
-            const segBase = urlBase + idSeg.start;
-            if (idSeg.type === 'cloud_doc' && idSeg.docId) {
-              parts.push(renderCloudDocAction({
-                key: `cd${segBase}`,
-                docId: idSeg.docId,
-                content: idSeg.label ?? idSeg.value,
-                kind: idSeg.kind ?? 'id',
-                onCloudDocClick: options.onCloudDocClick,
+          for (const seg of splitTextByUrlsAndAliasReferences(serverSeg.value)) {
+            const segBaseOffset = serverBase + seg.start;
+            if (seg.type === 'url') {
+              parts.push(
+                <ChatLoopbackLink
+                  key={`u${segBaseOffset}`}
+                  href={seg.href}
+                  onOpenLocalWebPreview={options.onOpenLocalWebPreview}
+                  onUrlClick={options.onUrlClick}
+                >
+                  {seg.value}
+                </ChatLoopbackLink>,
+              );
+              continue;
+            }
+            if (seg.type === 'alias') {
+              parts.push(renderAliasRefAction({
+                key: `al${segBaseOffset}`,
+                name: seg.name,
+                raw: seg.value,
+                onQuote: options.onRemoteDesktopQuote,
+                labels: actionLabels,
               }));
-            } else {
-              parts.push(...options.renderPlainText(idSeg.value, segBase));
+              continue;
+            }
+
+            for (const idSeg of splitPlainTextByCloudDocIds(seg.value)) {
+              const segBase = segBaseOffset + idSeg.start;
+              if (idSeg.type === 'cloud_doc' && idSeg.docId) {
+                parts.push(renderCloudDocAction({
+                  key: `cd${segBase}`,
+                  docId: idSeg.docId,
+                  content: idSeg.label ?? idSeg.value,
+                  kind: idSeg.kind ?? 'id',
+                  onCloudDocClick: options.onCloudDocClick,
+                }));
+              } else {
+                parts.push(...options.renderPlainText(idSeg.value, segBase));
+              }
             }
           }
-        }
         }
       }
     }

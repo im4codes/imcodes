@@ -1,4 +1,99 @@
 import { DELIVERABLE_SOURCES, type DeliverableRecord } from '@shared/deliverables.js';
+import { TASK_PAIR_AUTOMATION_KIND } from '@shared/task-pair.js';
+import { parseTaskPairNotification } from '@shared/task-pair-notification.js';
+
+export const MCP_EVENT_ANCHOR_TOLERANCE_MS = 1_500;
+
+export interface LoadedTimelineRange {
+  startTs: number;
+  endTs: number;
+  /** Optional monotonic access sequence for LRU eviction on finite fragments. */
+  accessSeq?: number;
+}
+
+export function findCoveringTimelineRange(
+  ts: number,
+  ranges: readonly LoadedTimelineRange[],
+): LoadedTimelineRange | null {
+  for (const r of ranges) {
+    if (ts >= r.startTs && ts <= r.endTs) return r;
+  }
+  return null;
+}
+
+export function isTimestampCoveredByRanges(
+  ts: number,
+  ranges: readonly LoadedTimelineRange[],
+): boolean {
+  return findCoveringTimelineRange(ts, ranges) !== null;
+}
+
+/**
+ * Merge a newly loaded contiguous range into existing ranges WITHOUT ever
+ * bridging across an unloaded gap. Keeps at most `maxFragments` finite ranges
+ * by LRU access sequence (falling back to newest startTs when accessSeq is omitted)
+ * plus any open-ended recent tail (`endTs === Infinity`).
+ */
+export function mergeLoadedTimelineRanges(
+  existing: readonly LoadedTimelineRange[],
+  added: LoadedTimelineRange,
+  maxFragments = 16,
+): LoadedTimelineRange[] {
+  const combined = [...existing, added]
+    .filter((r) => Number.isFinite(r.startTs) && (Number.isFinite(r.endTs) || r.endTs === Number.POSITIVE_INFINITY) && r.startTs <= r.endTs)
+    .sort((a, b) => a.startTs - b.startTs || a.endTs - b.endTs);
+  const merged: LoadedTimelineRange[] = [];
+  for (const r of combined) {
+    const prev = merged[merged.length - 1];
+    if (prev && r.startTs <= prev.endTs) {
+      prev.endTs = Math.max(prev.endTs, r.endTs);
+      const nextSeq = Math.max(prev.accessSeq ?? -1, r.accessSeq ?? -1);
+      if (nextSeq >= 0) prev.accessSeq = nextSeq;
+    } else {
+      merged.push({
+        startTs: r.startTs,
+        endTs: r.endTs,
+        ...(r.accessSeq !== undefined ? { accessSeq: r.accessSeq } : {}),
+      });
+    }
+  }
+  const openTail = merged.filter((r) => r.endTs === Number.POSITIVE_INFINITY);
+  let finite = merged.filter((r) => r.endTs !== Number.POSITIVE_INFINITY);
+  if (finite.length > maxFragments) {
+    const hasSeq = finite.some((r) => r.accessSeq !== undefined);
+    if (hasSeq) {
+      const keep = new Set(
+        [...finite]
+          .sort((a, b) => (b.accessSeq ?? -1) - (a.accessSeq ?? -1) || b.startTs - a.startTs)
+          .slice(0, maxFragments),
+      );
+      finite = finite.filter((r) => keep.has(r));
+    } else {
+      finite = finite.slice(finite.length - maxFragments);
+    }
+  }
+  return [...finite, ...openTail].sort((a, b) => a.startTs - b.startTs || a.endTs - b.endTs);
+}
+
+export function isDeliverableTurnBoundaryEvent(ev: {
+  type: string;
+  payload?: Record<string, unknown>;
+}): boolean {
+  return ev.type === 'user.message'
+    && !(ev.payload?.automation === true && ev.payload?.automationKind === TASK_PAIR_AUTOMATION_KIND);
+}
+
+export function isQualifiedDeliverableReplyEvent(ev: {
+  type: string;
+  hidden?: boolean;
+  payload?: Record<string, unknown>;
+}): boolean {
+  if (ev.hidden || ev.type !== 'assistant.text') return false;
+  if (ev.payload?.taskPairNotification) return false;
+  const text = typeof ev.payload?.text === 'string' ? ev.payload.text : '';
+  if (parseTaskPairNotification(text)) return false;
+  return text.trim().length > 0 || Boolean(ev.payload?.executionState);
+}
 
 export interface DeliverableTimelineAnchorItem {
   key: string;
@@ -8,6 +103,7 @@ export interface DeliverableTimelineAnchorItem {
   eventType?: string;
   isTaskPairAutomation?: boolean;
   isTaskPairTimelineEvent?: boolean;
+  isTaskPairNotification?: boolean;
   hasLinkedEvents?: boolean;
   ts?: number;
   lastTs?: number;
@@ -25,14 +121,26 @@ export interface DeliverableAnchorResolution {
   eventId?: string;
 }
 
+interface AssistantBlockAnchor {
+  key: string;
+  turnIndex: number;
+  startTs: number;
+  endTs: number;
+  order: number;
+  eventId?: string;
+}
+
 interface TurnBucket {
   index: number;
   startTs: number;
-  assistantBlocks: Array<{ key: string; startTs: number; endTs: number; order: number; eventId?: string }>;
+  assistantBlocks: AssistantBlockAnchor[];
 }
 
 function isRenderableCapsuleHost(item: DeliverableTimelineAnchorItem): boolean {
-  if (item.type === 'assistant-block') return true;
+  if (item.type === 'assistant-block') {
+    // Task-pair notification cards render as TaskPairEventChip rather than AI reply bubbles.
+    return !item.isTaskPairNotification;
+  }
   if (item.type === 'event') {
     if (item.isTaskPairTimelineEvent) return false;
     return true;
@@ -54,6 +162,7 @@ function buildTurnsAndIndices(
   fullEvents?: readonly DeliverableTimelineEventRef[],
 ) {
   const renderableEventIdToKey = new Map<string, string>();
+  const assistantBlockByKey = new Map<string, AssistantBlockAnchor>();
   const eventIdToTurn = new Map<string, number>();
   const eventIdToOrder = new Map<string, number>();
   const turns: TurnBucket[] = [{ index: 0, startTs: 0, assistantBlocks: [] }];
@@ -93,13 +202,16 @@ function buildTurnsAndIndices(
         }
       }
       if (item.type === 'assistant-block') {
-        currentTurn.assistantBlocks.push({
+        const block: AssistantBlockAnchor = {
           key: item.key,
+          turnIndex: currentTurn.index,
           startTs,
           endTs,
           order: itemOrder,
           eventId: item.eventIds?.[0] ?? item.eventId,
-        });
+        };
+        currentTurn.assistantBlocks.push(block);
+        assistantBlockByKey.set(item.key, block);
       }
     }
 
@@ -152,6 +264,7 @@ function buildTurnsAndIndices(
 
   return {
     renderableEventIdToKey,
+    assistantBlockByKey,
     eventIdToTurn,
     eventIdToOrder,
     hiddenEventIdToTurn,
@@ -210,34 +323,38 @@ function findTurnForAnchorTs(turns: readonly TurnBucket[], anchorTs: number): Tu
 function pickFallbackBlockForTimestamp(
   turns: readonly TurnBucket[],
   anchorTs: number,
+  toleranceMs = 0,
+  allowSameTurnFallback = false,
+  coveringRange?: LoadedTimelineRange | null,
 ): { key: string; eventId?: string } | null {
   if (turns.length === 0) return null;
   const turn = findTurnForAnchorTs(turns, anchorTs);
   if (!turn) return null;
 
+  const inRange = (b: AssistantBlockAnchor) => (
+    !coveringRange || (b.endTs >= coveringRange.startTs && b.startTs <= coveringRange.endTs)
+  );
+
   if (turn.assistantBlocks.length > 0) {
-    // First look for an assistant block within this turn that ends at or after anchorTs
-    // (never steal a prior turn that already ended before anchorTs!).
+    // Select the first non-task-pair assistant block in this turn that ends at or after
+    // anchorTs - toleranceMs. New timestamp-only MCP records wait (return null) until a
+    // qualified reply arrives instead of flashing onto an earlier completed message.
+    const minEndTs = toleranceMs > 0 ? Math.max(0, anchorTs - toleranceMs) : anchorTs;
     for (const b of turn.assistantBlocks) {
-      if (b.endTs >= anchorTs) return b;
+      if (inRange(b) && b.endTs >= minEndTs) return b;
     }
-    // If no later block exists in this turn: only attach to a preceding block in this
-    // same turn if it is the last known turn OR the next turn hasn't started yet.
-    const nextTurn = turns[turn.index + 1];
-    if (!nextTurn || nextTurn.startTs > anchorTs) {
+    // Legacy dual-null MCP records (both sourceEventId and sourceEventTs missing from
+    // pre-fix DB rows) keep their same-turn fallback so closed turns never lose capsules.
+    if (allowSameTurnFallback) {
       for (let i = turn.assistantBlocks.length - 1; i >= 0; i -= 1) {
-        if (turn.assistantBlocks[i]!.startTs <= anchorTs) {
-          return turn.assistantBlocks[i]!;
+        const b = turn.assistantBlocks[i]!;
+        if (inRange(b) && b.startTs <= anchorTs) {
+          return b;
         }
       }
     }
   }
 
-  // If the current turn has no user.message separator and anchorTs lies strictly
-  // between prior-turn.endTs (8000) and current-turn.startTs (12000), a block in
-  // the same turn with endTs >= anchorTs already matched above. Wait: if there was
-  // a user.message separator before anchorTs and the new turn has no assistant reply
-  // yet, return null so we do NOT attach the new turn's deliverable to the previous turn.
   return null;
 }
 
@@ -256,13 +373,18 @@ function belongsToSession(
  * Manual bookmarks with an explicit `sourceEventId` only match that exact
  * renderable host (staying pending when scrolled out / unloaded).
  */
+export interface DeliverableMatchOptions {
+  hasOlderEvents?: boolean;
+  coveredRanges?: readonly LoadedTimelineRange[];
+}
+
 export function resolveDeliverableAnchorTarget(
   record: DeliverableRecord,
   items: readonly DeliverableTimelineAnchorItem[],
   serverId: string | null | undefined,
   sessionName: string | null | undefined,
   fullEvents?: readonly DeliverableTimelineEventRef[],
-  options?: { hasOlderEvents?: boolean },
+  options?: DeliverableMatchOptions,
 ): DeliverableAnchorResolution | null {
   if (!belongsToSession(record, serverId, sessionName) || items.length === 0) return null;
   const idx = buildTurnsAndIndices(items, fullEvents);
@@ -272,12 +394,32 @@ export function resolveDeliverableAnchorTarget(
 function resolveSingleWithIndices(
   record: DeliverableRecord,
   idx: ReturnType<typeof buildTurnsAndIndices>,
-  options?: { hasOlderEvents?: boolean },
+  options?: DeliverableMatchOptions,
 ): DeliverableAnchorResolution | null {
   const eid = record.sourceEventId?.trim();
   if (eid) {
     const exactKey = idx.renderableEventIdToKey.get(eid);
-    if (exactKey) return { itemKey: exactKey, eventId: eid };
+    if (exactKey) {
+      // Historical MCP deliverables may have been bound to the prior completed reply
+      // before the current turn's final reply was emitted. Redirect only when there
+      // is a later non-task-pair assistant reply in the same turn active at record time;
+      // otherwise keep the original block so old records never vanish.
+      if (record.source === DELIVERABLE_SOURCES.MCP && Number.isFinite(record.createdAt) && record.createdAt > 0) {
+        const block = idx.assistantBlockByKey.get(exactKey);
+        if (block && block.endTs > 0 && record.createdAt - block.endTs > MCP_EVENT_ANCHOR_TOLERANCE_MS) {
+          const turn = idx.turns[block.turnIndex];
+          const minEndTs = record.createdAt - MCP_EVENT_ANCHOR_TOLERANCE_MS;
+          if (turn) {
+            for (const candidate of turn.assistantBlocks) {
+              if (candidate.order > block.order && candidate.endTs >= minEndTs) {
+                return { itemKey: candidate.key, eventId: candidate.eventId };
+              }
+            }
+          }
+        }
+      }
+      return { itemKey: exactKey, eventId: eid };
+    }
 
     // Manual bookmarks with an explicit sourceEventId must remain pending when
     // the exact message is missing/unloaded instead of attaching to an unrelated turn.
@@ -311,17 +453,29 @@ function resolveSingleWithIndices(
     return null;
   }
 
-  // Fallback for AI deliverables with no sourceEventId at all.
-  const anchorTs = typeof record.sourceEventTs === 'number' && Number.isFinite(record.sourceEventTs) && record.sourceEventTs > 0
-    ? record.sourceEventTs
-    : record.createdAt;
+  // Fallback for AI/MCP deliverables (and manual items) with no sourceEventId at all.
+  const hasExplicitEventTs = typeof record.sourceEventTs === 'number'
+    && Number.isFinite(record.sourceEventTs)
+    && record.sourceEventTs > 0;
+  const anchorTs = hasExplicitEventTs ? record.sourceEventTs! : record.createdAt;
   if (!Number.isFinite(anchorTs) || anchorTs <= 0) return null;
   // Never attach an older deliverable onto the first visible reply when the
   // deliverable predates the loaded/visible window.
   if (idx.earliestWindowTs > 0 && anchorTs < idx.earliestWindowTs && options?.hasOlderEvents !== false) {
     return null;
   }
-  const block = pickFallbackBlockForTimestamp(idx.turns, anchorTs);
+  // When disjoint context fragments have been merged into the timeline, require the
+  // anchor timestamp and its matched reply to sit inside the same proven contiguous range.
+  let coveringRange: LoadedTimelineRange | null = null;
+  if (options?.coveredRanges && options.coveredRanges.length > 0) {
+    coveringRange = findCoveringTimelineRange(anchorTs, options.coveredRanges);
+    if (!coveringRange) return null;
+  }
+  const toleranceMs = record.source === DELIVERABLE_SOURCES.MCP ? MCP_EVENT_ANCHOR_TOLERANCE_MS : 0;
+  // Only legacy dual-null MCP records (neither sourceEventId nor sourceEventTs saved)
+  // may fall back to an earlier reply in the same turn when no newer reply exists.
+  const allowSameTurnFallback = record.source === DELIVERABLE_SOURCES.MCP && !hasExplicitEventTs;
+  const block = pickFallbackBlockForTimestamp(idx.turns, anchorTs, toleranceMs, allowSameTurnFallback, coveringRange);
   return block ? { itemKey: block.key, eventId: block.eventId } : null;
 }
 
@@ -335,7 +489,7 @@ export function matchDeliverablesToTimelineItems(
   serverId: string | null | undefined,
   sessionName: string | null | undefined,
   fullEvents?: readonly DeliverableTimelineEventRef[],
-  options?: { hasOlderEvents?: boolean },
+  options?: DeliverableMatchOptions,
 ): Map<string, DeliverableRecord[]> {
   const result = new Map<string, DeliverableRecord[]>();
   if (deliverables.length === 0 || items.length === 0) return result;
@@ -350,13 +504,15 @@ export function matchDeliverablesToTimelineItems(
     else result.set(key, [record]);
   };
 
-  // Pass 1: exact sourceEventId match on renderable capsule hosts.
+  // Pass 1: exact sourceEventId match on renderable capsule hosts
+  // (sharing resolveSingleWithIndices so historical MCP mis-bind redirection matches jump resolution).
   for (const record of deliverables) {
     if (!belongsToSession(record, serverId, sessionName)) continue;
     const eid = record.sourceEventId?.trim();
     if (!eid) continue;
-    const matchedKey = idx.renderableEventIdToKey.get(eid);
-    if (matchedKey) push(matchedKey, record);
+    if (!idx.renderableEventIdToKey.has(eid)) continue;
+    const resolved = resolveSingleWithIndices(record, idx, options);
+    if (resolved) push(resolved.itemKey, record);
   }
 
   // Pass 2: turn-bounded fallback for AI/MCP deliverables (and manual items without sourceEventId).

@@ -26,12 +26,8 @@ import {
 } from './memory-mcp-caller-context.js';
 import { sameHookCredential } from './hook-session-credential.js';
 import { readSenderParticipantTurn } from './sender-participant-turn.js';
-import {
-  isCliControlExternalTurnBypassable,
-  verifyCliControlExternalTurnBypassable,
-  type CliControlVerifyResult,
-} from './cli-control-state.js';
-import { listSessions } from '../store/session-store.js';
+import { IMCODES_EXTERNAL_CLI_SENDER } from '../../shared/imcodes-send.js';
+import { type CliControlVerifyResult } from './cli-control-state.js';
 import type { SessionResourceOwner } from './session-resource-registry.js';
 import { createSupervisionMcpToolDeps } from './supervision-registry-port.js';
 import { createRemoteMcpExtensionsClient, type RemoteMcpExtensionsClient } from './mcp-extensions-client.js';
@@ -405,19 +401,19 @@ export function createMemoryMcpHttpHandler(options: MemoryMcpHttpHandlerOptions)
 
       const readEffectiveHttpParticipantTurnSync = (sessionName: string) => {
         const turn = readSenderParticipantTurn(sessionName);
-        return isCliControlExternalTurnBypassable(turn, listSessions(), readSenderParticipantTurn) ? null : turn;
-      };
-      const readEffectiveHttpParticipantTurn = async (sessionName: string) => {
-        const turn = readSenderParticipantTurn(sessionName);
         if (!turn) return null;
-        const bypassable = await verifyCliControlExternalTurnBypassable(
-          () => readSenderParticipantTurn(sessionName),
-          listSessions,
-          readSenderParticipantTurn,
-          options.verifyCliControl ? { verifyCliControl: options.verifyCliControl } : undefined,
-        );
-        return bypassable ? null : (readSenderParticipantTurn(sessionName) ?? turn);
+        if (
+          turn.pureExternalCli === true
+          || turn.hasHumanParticipant === false
+          || turn.actorUserId === IMCODES_EXTERNAL_CLI_SENDER
+        ) {
+          return null;
+        }
+        return turn;
       };
+      const readEffectiveHttpParticipantTurn = async (sessionName: string) => (
+        readEffectiveHttpParticipantTurnSync(sessionName)
+      );
 
       const invokeInProcess = async (toolName: MemoryMcpDaemonToolName, input?: unknown): Promise<Record<string, unknown>> => {
         const current = verifyBoundConnection();

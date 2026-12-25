@@ -102,6 +102,17 @@ describe('styles.css regression contracts', () => {
     expect(lightCss).toMatch(/html\[data-theme="light"\] \.chat-view:not\(\.chat-view-preview\) \.chat-skill-chip,\s*html\[data-theme="light"\] \.chat-skill-chip\s*\{[^}]*background-color:\s*#f5f3ff/);
   });
 
+  it('styles .chat-alias-ref-chip consistently in dark and light themes and resets wrap chip margins', () => {
+    const lightCss = readFileSync(resolve(__dirname, '../src/styles-light.css'), 'utf8');
+    const aliasChip = css.match(/\.chat-alias-ref-chip\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(aliasChip).toContain('display: inline-flex');
+    expect(aliasChip).toContain('max-width: 100%');
+    expect(aliasChip).toContain('rgba(245, 158, 11, 0.16)');
+    expect(css).toMatch(/\.chat-alias-ref-chip-label\s*\{[^}]*overflow-wrap:\s*anywhere/);
+    expect(css).toMatch(/\.chat-remote-desktop-actions-wrap > \.chat-alias-ref-chip\s*\{[^}]*margin:\s*0/);
+    expect(lightCss).toMatch(/html\[data-theme="light"\] \.chat-view:not\(\.chat-view-preview\) \.chat-alias-ref-chip,\s*html\[data-theme="light"\] \.chat-alias-ref-chip\s*\{[^}]*background-color:\s*#fffbeb/);
+  });
+
   it('fits the folded section across the mobile grid and gives its active desktop toggle a visible border', () => {
     expect(css).toMatch(/\.server-folded-toggle-wide\s*\{[^}]*grid-column:\s*1\s*\/\s*-1/);
     const foldedMenu = css.match(/\.mobile-server-menu-folded\s*\{[^}]*\}/)?.[0] ?? '';
@@ -4575,5 +4586,80 @@ describe('styles.css regression contracts', () => {
     expect(body).toMatch(/max-height:\s*min\(360px,[^;]*var\(--vvh,\s*var\(--imcodes-ui-dvh\)\)[^;]*var\(--sat,\s*0px\)[^;]*\)\s*!important/);
     expect(body).toMatch(/overflow-y:\s*auto\s*!important/);
     expect(body).toMatch(/z-index:\s*calc\(var\(--mobile-fullscreen-window-z\)\s*\+\s*10\)\s*!important/);
+  });
+
+  it('anchors .deliverables-panel below .chat-titlebar and portals 720px-capped full-height panel on desktop', () => {
+    const css = readFileSync(resolve(__dirname, '../src/styles.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+    const lightCss = readFileSync(resolve(__dirname, '../src/styles-light.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+
+    const barRule = css.match(/\.deliverables-bar\s*\{([^}]*)\}/);
+    expect(barRule).not.toBeNull();
+    expect(barRule![1]).not.toMatch(/position\s*:\s*relative/);
+
+    const triggerRule = css.match(/\.deliverables-trigger\s*\{([^}]*)\}/);
+    expect(triggerRule).not.toBeNull();
+    expect(triggerRule![1]).toMatch(/position\s*:\s*relative/);
+    expect(triggerRule![1]).toMatch(/overflow\s*:\s*visible/);
+
+    const panelRule = css.match(/\.deliverables-panel\s*\{([^}]*)\}/);
+    expect(panelRule).not.toBeNull();
+    expect(panelRule![1]).toMatch(/position\s*:\s*absolute/);
+    expect(panelRule![1]).toMatch(/top\s*:\s*calc\(100%\s*\+\s*4px\)/);
+    expect(panelRule![1]).toMatch(/left\s*:\s*8px/);
+    expect(panelRule![1]).toMatch(/right\s*:\s*8px/);
+    expect(panelRule![1]).toMatch(/max-width\s*:\s*min\(720px,\s*calc\(100%\s*-\s*16px\)\)/);
+    expect(panelRule![1]).not.toMatch(/560px/);
+    expect(panelRule![1]).toMatch(/--deliverables-panel-max-h/);
+
+    // Desktop portaled panel uses fixed positioning below titlebar with 720px cap and sits below modal/overlay layers
+    const portalRule = css.match(/\.deliverables-panel\.is-desktop-portal\s*\{([^}]*)\}/);
+    expect(portalRule).not.toBeNull();
+    expect(portalRule![1]).toMatch(/position\s*:\s*fixed/);
+    expect(portalRule![1]).toMatch(/right\s*:\s*auto/);
+    expect(portalRule![1]).toMatch(/max-width\s*:\s*720px/);
+    expect(portalRule![1]).toMatch(/box-sizing\s*:\s*border-box/);
+    const portalZ = Number(portalRule![1].match(/z-index\s*:\s*(\d+)/)?.[1]);
+    expect(portalZ).toBe(250);
+    expect(portalZ).toBeLessThan(300);
+    expect(portalZ).toBeLessThan(1000);
+    expect(portalZ).toBeLessThan(9999);
+    expect(css).toMatch(/\.deliverables-panel\.is-desktop-portal\s+\.deliverables-item-chip\s*\{[^}]*max-width:\s*320px/);
+
+    const mobileBlocks = extractBalancedAtRuleBlocks(css, /@media\s*\(max-width:\s*640px\)/).join('\n');
+    const mobilePanelRule = mobileBlocks.match(/\.deliverables-panel\s*\{([^}]*)\}/);
+    expect(mobilePanelRule).not.toBeNull();
+    expect(mobilePanelRule![1]).toMatch(/position\s*:\s*absolute/);
+    expect(mobilePanelRule![1]).toMatch(/top\s*:\s*calc\(100%\s*\+\s*4px\)/);
+    expect(mobilePanelRule![1]).not.toMatch(/position\s*:\s*fixed/);
+    expect(mobilePanelRule![1]).not.toMatch(/top\s*:\s*52px/);
+    expect(mobilePanelRule![1]).toMatch(/--deliverables-panel-max-h/);
+
+    // Light mode must not override .deliverables-panel positioning back to fixed/top
+    const lightPanelRule = lightCss.match(/html\[data-theme="light"\]\s+\.deliverables-panel\s*\{([^}]*)\}/);
+    expect(lightPanelRule).not.toBeNull();
+    expect(lightPanelRule![1]).not.toMatch(/position\s*:/);
+    expect(lightPanelRule![1]).not.toMatch(/top\s*:/);
+
+    // Header, tabs, filters, and pagination must not squash under tight heights
+    for (const cls of [
+      '\\.deliverables-panel-head',
+      '\\.deliverables-tabs-row',
+      '\\.deliverables-filters',
+      '\\.deliverables-pagination',
+    ]) {
+      const m = css.match(new RegExp(`(?:^|\\n)${cls}\\s*\\{([^}]*)\\}`));
+      expect(m, cls).not.toBeNull();
+      expect(m![1], cls).toMatch(/flex-shrink\s*:\s*0/);
+    }
+
+    // Compact mode (keyboard / short viewports) keeps single-row tabs & pagination and scrolls middle body
+    expect(css).toMatch(/\.deliverables-scroll-body\s*\{[^}]*flex:\s*1\s+1\s+auto;[^}]*min-height:\s*0;/);
+    expect(css).toMatch(/\.deliverables-panel\.is-compact\s+\.deliverables-scroll-body\s*\{[^}]*overflow-y:\s*auto;/);
+    expect(css).toMatch(/\.deliverables-panel\.is-compact\s+\.deliverables-tabs-row\s*\{[^}]*flex-wrap:\s*nowrap;/);
+    expect(css).toMatch(/\.deliverables-panel\.is-compact\s+\.deliverables-pagination\s*\{[^}]*flex-wrap:\s*nowrap;/);
+
+    // Inline capsule quote button stays compact & themed in both dark and light modes
+    expect(css).toMatch(/\.deliverable-capsule-quote-btn,\s*\.deliverable-capsule-preview-btn\s*\{[^}]*flex:\s*0\s+0\s+auto;/);
+    expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.deliverable-capsule-quote-btn,/);
   });
 });

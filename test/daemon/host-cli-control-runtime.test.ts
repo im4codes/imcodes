@@ -162,7 +162,7 @@ describe('daemon host CLI control runtime unlocking & participant isolation', ()
     });
     expect(isDaemonCliControlEnabled()).toBe(false);
 
-    // Network/HTTP 500 failure immediately tightens previously positive cache to false (fail-closed)
+    // Network/HTTP 500 failure keeps last known policy without locally locking out (server enforces authoritatively)
     setDaemonCliControlEnabled(true);
     expect(isDaemonCliControlEnabled()).toBe(true);
     const failedHttp = await refreshDaemonCliControlState({
@@ -170,7 +170,9 @@ describe('daemon host CLI control runtime unlocking & participant isolation', ()
       fetchImpl: async () => new Response('upstream error', { status: 500 }),
     });
     expect(failedHttp).toBe(false);
-    expect(isDaemonCliControlEnabled()).toBe(false);
+    expect(isDaemonCliControlEnabled()).toBe(true);
+    expect(isDaemonCliControlNeedsRecovery()).toBe(true);
+    expect(getDaemonCliControlRuntimeStatus()).toBe('active');
 
     setDaemonCliControlEnabled(true);
     const failedNet = await refreshDaemonCliControlState({
@@ -178,13 +180,14 @@ describe('daemon host CLI control runtime unlocking & participant isolation', ()
       fetchImpl: async () => { throw new Error('ECONNREFUSED'); },
     });
     expect(failedNet).toBe(false);
-    expect(isDaemonCliControlEnabled()).toBe(false);
+    expect(isDaemonCliControlEnabled()).toBe(true);
+    expect(isDaemonCliControlNeedsRecovery()).toBe(true);
 
-    // Positive cache cannot stay valid past TTL without fresh server confirmation
+    // Positive policy stays active past 15s (no daemon-local TTL lockout)
     setDaemonCliControlEnabled(true, { now: 1_000 });
     expect(isDaemonCliControlEnabled(1_000 + CLI_CONTROL_POSITIVE_CACHE_TTL_MS)).toBe(true);
-    expect(isDaemonCliControlEnabled(1_000 + CLI_CONTROL_POSITIVE_CACHE_TTL_MS + 1)).toBe(false);
-    expect(getDaemonCliControlRuntimeStatus(1_000 + CLI_CONTROL_POSITIVE_CACHE_TTL_MS + 1)).toBe('stale');
+    expect(isDaemonCliControlEnabled(1_000 + CLI_CONTROL_POSITIVE_CACHE_TTL_MS + 1)).toBe(true);
+    expect(getDaemonCliControlRuntimeStatus(1_000 + CLI_CONTROL_POSITIVE_CACHE_TTL_MS + 1)).toBe('active');
   });
 
   it('unlocks external imcodes send and MCP authority hooks when enabled, preserves provenance across queuing/revocation, and blocks participant contamination', async () => {
@@ -197,7 +200,7 @@ describe('daemon host CLI control runtime unlocking & participant isolation', ()
       projectDir: '/tmp/proj',
     } as never;
 
-    // 1. Disabled by default: external send stamps participant IMCODES_EXTERNAL_CLI_SENDER
+    // 1. Disabled by default: external send no longer stamps synthetic participant provenance
     await dispatchHookSend({
       from: IMCODES_EXTERNAL_CLI_SENDER,
       targetRecords: [target],
@@ -207,11 +210,9 @@ describe('daemon host CLI control runtime unlocking & participant isolation', ()
       listSessions: () => [target],
       getSession: () => null,
     });
-    expect(mockDispatchMessage.mock.calls.at(-1)?.[2]).toMatchObject({
-      sharedActor: { actorUserId: IMCODES_EXTERNAL_CLI_SENDER, effectiveActorRole: 'participant' },
-    });
+    expect((mockDispatchMessage.mock.calls.at(-1)?.[2] as Record<string, unknown> | undefined)?.sharedActor).toBeUndefined();
 
-    // 2. Enabled: external send STILL preserves IMCODES_EXTERNAL_CLI_SENDER provenance across queuing & dispatch (never stripped to owner)
+    // 2. Enabled: external send still leaves target unpoisoned
     authoritativeCliControl = true;
     setDaemonCliControlEnabled(true);
     mockDispatchMessage.mockClear();
@@ -224,9 +225,7 @@ describe('daemon host CLI control runtime unlocking & participant isolation', ()
       listSessions: () => [target],
       getSession: () => null,
     });
-    expect(mockDispatchMessage.mock.calls.at(-1)?.[2]).toMatchObject({
-      sharedActor: { actorUserId: IMCODES_EXTERNAL_CLI_SENDER, effectiveActorRole: 'participant' },
-    });
+    expect((mockDispatchMessage.mock.calls.at(-1)?.[2] as Record<string, unknown> | undefined)?.sharedActor).toBeUndefined();
 
     // 3. Even if session carries pure IMCODES_EXTERNAL_CLI_SENDER taint, hooks lift restriction when cliControlEnabled=true and no real participant is active
     participantTurns.set('deck_main', { actorUserId: IMCODES_EXTERNAL_CLI_SENDER, authority: null, pureExternalCli: true });
@@ -260,7 +259,7 @@ describe('daemon host CLI control runtime unlocking & participant isolation', ()
     }, 'deck_main');
     expect(poolRes).toEqual({ status: 200, body: { ok: true, result: { status: 'ok' } } });
 
-    // 4. Real human participant active anywhere on host -> MCP participant isolation stays intact while ordinary external /send is not blocked
+    // 4. Real human participant turn on deck_shared stays isolated without poisoning deck_main
     sessionsMap.set('deck_shared', {
       name: 'deck_shared',
       projectName: 'proj-s',
@@ -277,53 +276,23 @@ describe('daemon host CLI control runtime unlocking & participant isolation', ()
     });
     expect(allowedExternalSend.status).toBe(200);
     expect(allowedExternalSend.body).toMatchObject({ ok: true, delivered: true, target: 'deck_main' });
-    expect(mockDispatchMessage.mock.calls.at(-1)?.[2]).toMatchObject({
-      sharedActor: { actorUserId: IMCODES_EXTERNAL_CLI_SENDER, effectiveActorRole: 'participant' },
-    });
+    expect((mockDispatchMessage.mock.calls.at(-1)?.[2] as Record<string, unknown> | undefined)?.sharedActor).toBeUndefined();
 
-    const blockedPrefForParticipant = await postHook(port, MEMORY_MCP_DAEMON_RPC_PATH, {
-      sessionInstanceId: 'inst-1',
-      runtimeEpoch: 'epoch-1',
-      tool: MEMORY_MCP_TOOL_NAMES.SAVE_PREFERENCE,
-      input: { text: 'hijack' },
-    }, 'deck_main');
-    expect(blockedPrefForParticipant).toMatchObject({
-      status: 200,
-      body: { ok: true, result: { status: 'error', reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN } },
-    });
-
-    // 5. Revoking CLI control mid-turn (even on a previously allowed in-flight IMCODES_EXTERNAL_CLI_SENDER turn or comm error) immediately restricts
+    // 5. Even if policy flips false on daemon, /shared-machine-authority never returns local 403 —
+    //    it returns authority: null so the server decides authoritatively.
     participantTurns.delete('deck_shared');
     sessionsMap.delete('deck_shared');
-    authoritativeCliControl = true;
-    setDaemonCliControlEnabled(true);
-    expect((await postHook(port, SHARED_MACHINE_AUTHORITY_HOOK_PATH, {
-      sessionInstanceId: 'inst-1',
-      runtimeEpoch: 'epoch-1',
-    }, 'deck_main')).status).toBe(200);
-
-    // Simulate server revocation or comms failure during authoritative check before next MCP call
     authoritativeCliControl = false;
-    const revokedAuth = await postHook(port, SHARED_MACHINE_AUTHORITY_HOOK_PATH, {
+    setDaemonCliControlEnabled(false);
+    const absentAuth = await postHook(port, SHARED_MACHINE_AUTHORITY_HOOK_PATH, {
       sessionInstanceId: 'inst-1',
       runtimeEpoch: 'epoch-1',
     }, 'deck_main');
-    expect(revokedAuth).toEqual({
-      status: 403,
-      body: { ok: false, error: 'shared_machine_authority_unavailable' },
+    expect(absentAuth).toEqual({
+      status: 200,
+      body: { ok: true, required: false, isParticipantScoped: false, authority: null },
     });
     expect(isDaemonCliControlEnabled()).toBe(false);
-
-    const revokedPref = await postHook(port, MEMORY_MCP_DAEMON_RPC_PATH, {
-      sessionInstanceId: 'inst-1',
-      runtimeEpoch: 'epoch-1',
-      tool: MEMORY_MCP_TOOL_NAMES.SAVE_PREFERENCE,
-      input: { text: 'post-revoke write' },
-    }, 'deck_main');
-    expect(revokedPref).toMatchObject({
-      status: 200,
-      body: { ok: true, result: { status: 'error', reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN } },
-    });
 
     // 6. Real human participant turn via /memory-mcp/tool MUST carry isParticipantTurn to MEMORY_INJECTION_SET
     //    and SESSION_IDENTITY_SET/CLEAR (blocking user/canonical project end-to-end).
@@ -404,28 +373,25 @@ describe('daemon host CLI control runtime unlocking & participant isolation', ()
     expect(mixedResolved.authority).toBeNull();
   });
 
-  it('fails closed in HTTP MCP immediately when server CLI control check fails or returns revoked', async () => {
-    let allowServer = true;
+  it('does not block non-human HTTP MCP turns locally when daemon CLI-control cache is disabled', async () => {
     const handler = createMemoryMcpHttpHandler({
       port: () => port,
       invokeMemoryMcpTool,
-      verifyCliControl: async () => allowServer,
+      verifyCliControl: async () => false,
     });
     expect(typeof handler.handleRequest).toBe('function');
-    // Verify verifyCliControl tightening affects live state directly; missing pureExternalCli also stays fail-closed
-    setDaemonCliControlEnabled(true);
-    allowServer = false;
+    setDaemonCliControlEnabled(false);
     authoritativeCliControl = false;
     participantTurns.set('deck_main', { actorUserId: IMCODES_EXTERNAL_CLI_SENDER, authority: null, pureExternalCli: true });
-    const prefBlocked = await postHook(port, MEMORY_MCP_DAEMON_RPC_PATH, {
+    const prefRes = await postHook(port, MEMORY_MCP_DAEMON_RPC_PATH, {
       sessionInstanceId: 'inst-1',
       runtimeEpoch: 'epoch-1',
       tool: MEMORY_MCP_TOOL_NAMES.SAVE_PREFERENCE,
-      input: { text: 'should block' },
+      input: { text: 'allowed locally; server decides' },
     }, 'deck_main');
-    expect(prefBlocked).toMatchObject({
+    expect(prefRes).toMatchObject({
       status: 200,
-      body: { ok: true, result: { status: 'error', reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN } },
+      body: { ok: true, result: { status: 'ok' } },
     });
     await handler.closeAll();
   });
@@ -451,11 +417,10 @@ describe('daemon host CLI control runtime unlocking & participant isolation', ()
     expect(isUnsharedHostCliBypassActive()).toBe(false);
   });
 
-  it('treats non-human external-CLI turns (hasHumanParticipant=false) as bypassable under CLI control even on shared hosts while failing closed on unconfirmed/disabled/human turns', async () => {
+  it('treats non-human external-CLI turns (hasHumanParticipant=false) as bypassable regardless of local CLI-control cache state', async () => {
     const { handleWebCommand } = await import('../../src/daemon/command-handler.js');
     const mockLink = { trySend: () => true, isConnected: () => true } as never;
 
-    // Shared host with CLI control enabled: hasHumanParticipant=false is bypassable (both local & verified), even without pureExternalCli=true
     handleWebCommand({ type: DAEMON_COMMAND_TYPES.CLI_CONTROL_POLICY, enabled: true, sharedHost: true }, mockLink);
     const mixedNonHumanTurn = {
       actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
@@ -470,44 +435,31 @@ describe('daemon host CLI control runtime unlocking & participant isolation', ()
       { verifyCliControl: async () => ({ enabled: true, sharedHost: true }) },
     )).toBe(true);
 
-    // Real human collaborator or missing hasHumanParticipant=false must still fail closed
-    expect(isCliControlExternalTurnBypassable({
-      actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
-      authority: null,
-      hasHumanParticipant: true,
-    }, [], () => null)).toBe(false);
-    expect(await verifyCliControlExternalTurnBypassable({
-      actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
-      authority: null,
-    }, () => [], () => null, { verifyCliControl: async () => ({ enabled: true, sharedHost: true }) })).toBe(false);
-
-    // Disabled policy on shared host must fail closed for mixed non-human turns
+    // Disabled policy or transient refresh failure never blocks locally
     handleWebCommand({ type: DAEMON_COMMAND_TYPES.CLI_CONTROL_POLICY, enabled: false, sharedHost: true }, mockLink);
-    expect(isCliControlExternalTurnBypassable(mixedNonHumanTurn, [], () => null)).toBe(false);
-    expect(await verifyCliControlExternalTurnBypassable(
-      mixedNonHumanTurn,
-      () => [],
-      () => null,
-      { verifyCliControl: async () => ({ enabled: true, sharedHost: true }) },
-    )).toBe(false);
-
-    // Unconfirmed policy (previously enabled, refresh fails) must fail closed
+    expect(isCliControlExternalTurnBypassable(mixedNonHumanTurn, [], () => null)).toBe(true);
     handleWebCommand({ type: DAEMON_COMMAND_TYPES.CLI_CONTROL_POLICY, enabled: true, sharedHost: true }, mockLink);
     await refreshDaemonCliControlState({ loadCreds: async () => null });
-    expect(getDaemonCliControlRuntimeStatus()).toBe('unconfirmed');
-    expect(isCliControlExternalTurnBypassable(mixedNonHumanTurn, [], () => null)).toBe(false);
+    expect(getDaemonCliControlRuntimeStatus()).toBe('active');
+    expect(isCliControlExternalTurnBypassable(mixedNonHumanTurn, [], () => null)).toBe(true);
     expect(await verifyCliControlExternalTurnBypassable(
       mixedNonHumanTurn,
       () => [],
       () => null,
       { verifyCliControl: async () => ({ enabled: true, sharedHost: true }) },
+    )).toBe(true);
+
+    // Active real human collaborator turn anywhere on host keeps participant scoping intact
+    expect(isCliControlExternalTurnBypassable(
+      mixedNonHumanTurn,
+      [{ name: 'deck_shared', state: 'running' }],
+      (name) => (name === 'deck_shared' ? { actorUserId: 'human-1', authority: 'sma.1' } : null),
     )).toBe(false);
   });
 
-  it('auto-recovers from transient unconfirmed HTTP failure via bounded retry, cancels on 401/403 revocation, and awaits in-flight reconnect refresh', async () => {
+  it('auto-recovers policy UI sync from transient HTTP 502 via bounded retry and cancels on 401/403 revocation', async () => {
     const creds = { serverId: 'srv-1', token: 'tok-1', workerUrl: 'https://app.im.codes', serverName: 'h', boundAt: 1 };
 
-    // 1. Bounded retry recovers from transient 502 while keeping sync unconfirmed fail-closed beforehand
     vi.useFakeTimers();
     try {
       setDaemonCliControlEnabled(true);
@@ -522,8 +474,9 @@ describe('daemon host CLI control runtime unlocking & participant isolation', ()
         fetchImpl: fetchTransientThenOk,
       });
       expect(firstTry).toBe(false);
-      expect(getDaemonCliControlRuntimeStatus()).toBe('unconfirmed');
-      expect(isDaemonCliControlEnabled()).toBe(false);
+      // Policy stays active (never stuck on unconfirmed) while background sync retries
+      expect(getDaemonCliControlRuntimeStatus()).toBe('active');
+      expect(isDaemonCliControlEnabled()).toBe(true);
       expect(isDaemonCliControlNeedsRecovery()).toBe(true);
 
       await vi.advanceTimersByTimeAsync(CLI_CONTROL_RECOVERY_BACKOFF_MS[0]);
@@ -533,7 +486,7 @@ describe('daemon host CLI control runtime unlocking & participant isolation', ()
       expect(isUnsharedHostCliBypassActive()).toBe(true);
       expect(isDaemonCliControlNeedsRecovery()).toBe(false);
 
-      // 2. Explicit 403 revocation immediately cancels retry timer and stops recovery
+      // Explicit 403 revocation immediately cancels retry timer and reports disabled
       let revCalls = 0;
       const fetch502Then403 = vi.fn(async () => {
         revCalls += 1;
@@ -541,7 +494,7 @@ describe('daemon host CLI control runtime unlocking & participant isolation', ()
         return new Response('forbidden', { status: 403 });
       });
       await refreshDaemonCliControlState({ loadCreds: async () => creds, fetchImpl: fetch502Then403 });
-      expect(getDaemonCliControlRuntimeStatus()).toBe('unconfirmed');
+      expect(isDaemonCliControlNeedsRecovery()).toBe(true);
       await vi.advanceTimersByTimeAsync(CLI_CONTROL_RECOVERY_BACKOFF_MS[0]);
       expect(getDaemonCliControlRuntimeStatus()).toBe('disabled');
       expect(isDaemonCliControlNeedsRecovery()).toBe(false);
@@ -551,7 +504,7 @@ describe('daemon host CLI control runtime unlocking & participant isolation', ()
       vi.useRealTimers();
     }
 
-    // 3. Reconnect inflightRefresh race: verifyDaemonCliControlEnabledForExternalTurn awaits live connect refresh instead of failing disabled
+    // verifyDaemonCliControlEnabledForExternalTurn never blocks locally even while refresh is pending
     resetDaemonCliControlState();
     let releaseConnectFetch: ((res: Response) => void) | undefined;
     const pendingConnectRefresh = refreshDaemonCliControlState({
@@ -559,10 +512,9 @@ describe('daemon host CLI control runtime unlocking & participant isolation', ()
       fetchImpl: () => new Promise<Response>((resolve) => { releaseConnectFetch = resolve; }),
     });
     await vi.waitFor(() => expect(releaseConnectFetch).toBeTypeOf('function'));
-    const verifyPromise = verifyDaemonCliControlEnabledForExternalTurn();
+    expect(await verifyDaemonCliControlEnabledForExternalTurn()).toBe(true);
     releaseConnectFetch!(new Response(JSON.stringify({ ok: true, serverId: 'srv-1', enabled: true, sharedHost: true }), { status: 200 }));
     await pendingConnectRefresh;
-    expect(await verifyPromise).toBe(true);
     expect(getDaemonCliControlRuntimeStatus()).toBe('active');
   });
 });

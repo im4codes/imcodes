@@ -3338,6 +3338,25 @@ html[data-theme="light"] .fb-node:hover {
   color: var(--light-text);
 }
 
+html[data-theme="light"] .fb-node.selected {
+  background: rgba(79, 70, 229, 0.12);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .fb-node.focused {
+  box-shadow: inset 2px 0 0 rgba(79, 70, 229, 0.55);
+}
+
+html[data-theme="light"] .fb-node.is-highlight-target {
+  background: rgba(79, 70, 229, 0.18);
+  color: #1e1b4b;
+  box-shadow: inset 3px 0 0 #4f46e5;
+}
+
+html[data-theme="light"] .fb-node.is-highlight-target .fb-node-name {
+  font-weight: 600;
+}
+
 html[data-theme="light"] .fb-list-toolbar,
 html[data-theme="light"] .fb-list-header,
 html[data-theme="light"] .fb-footer,
@@ -12774,6 +12793,62 @@ html[data-theme="light"] .chat-server-ref-chip-label {
   color: inherit;
 }
 
+html[data-theme="light"] .chat-view:not(.chat-view-preview) .chat-alias-ref-chip,
+html[data-theme="light"] .chat-alias-ref-chip {
+  background-color: #fffbeb;
+  background-image: linear-gradient(170deg, rgba(255, 255, 255, 0.92), rgba(254, 243, 199, 0.86));
+  border-color: rgba(217, 119, 6, 0.36);
+  color: #92400e;
+}
+
+html[data-theme="light"] .chat-view:not(.chat-view-preview) .chat-alias-ref-chip:hover,
+html[data-theme="light"] .chat-alias-ref-chip:hover {
+  background-color: #fef3c7;
+  background-image: none;
+  border-color: rgba(180, 83, 9, 0.62);
+  color: #78350f;
+}
+
+html[data-theme="light"] .chat-view:not(.chat-view-preview) .chat-alias-ref-chip.is-copied,
+html[data-theme="light"] .chat-alias-ref-chip.is-copied {
+  background-color: #d1fae5;
+  background-image: none;
+  border-color: rgba(5, 150, 105, 0.62);
+  color: #065f46;
+}
+
+html[data-theme="light"] .chat-view:not(.chat-view-preview) .chat-alias-ref-chip .chat-alias-ref-chip-icon,
+html[data-theme="light"] .chat-alias-ref-chip .chat-alias-ref-chip-icon {
+  color: #d97706;
+}
+
+html[data-theme="light"] .chat-view:not(.chat-view-preview) .chat-alias-ref-chip.is-copied .chat-alias-ref-chip-icon,
+html[data-theme="light"] .chat-alias-ref-chip.is-copied .chat-alias-ref-chip-icon {
+  color: #047857;
+}
+
+html[data-theme="light"] .chat-alias-ref-chip-label {
+  color: inherit;
+}
+
+html[data-theme="light"] .controls-input .composer-token-chip.chat-cloud-doc-chip {
+  background-color: #f0f9ff;
+  background-image: linear-gradient(170deg, rgba(255, 255, 255, 0.92), rgba(224, 242, 254, 0.86));
+  border-color: rgba(2, 132, 199, 0.36);
+  color: #075985;
+}
+
+html[data-theme="light"] .controls-input .composer-token-chip.chat-cloud-doc-chip .chat-cloud-doc-icon {
+  color: #0284c7;
+}
+
+html[data-theme="light"] .controls-input .composer-token-chip.chat-remote-desktop-chip,
+html[data-theme="light"] .controls-input .composer-token-chip.chat-server-ref-chip,
+html[data-theme="light"] .controls-input .composer-token-chip.chat-skill-chip,
+html[data-theme="light"] .controls-input .composer-token-chip.chat-alias-ref-chip {
+  cursor: default;
+}
+
 /* ── 24. Light Mode Tab Capsules, Badges, Unified Card Corners, Bottom Dock Separation & Resize Handles ── */
 
 /* Tab capsules & badges: crisp inner placement, symmetric 4-corner rounding, and Pro/Android/iOS parity */
@@ -13892,6 +13967,12 @@ html[data-theme="light"] .deliverable-action-btn.is-danger {
   color: #b91c1c;
   border-color: rgba(220, 38, 38, 0.3);
 }
+html[data-theme="light"] .deliverable-capsule-row.is-embedded {
+  border-top-color: rgba(15, 23, 42, 0.12);
+}
+html[data-theme="light"] .chat-user.chat-user-origin-user .deliverable-capsule-row.is-embedded {
+  border-top-color: rgba(2, 132, 199, 0.22);
+}
 html[data-theme="light"] .deliverable-capsule {
   background: rgba(224, 242, 254, 0.9);
   border-color: rgba(2, 132, 199, 0.36);
@@ -13906,6 +13987,7 @@ html[data-theme="light"] .deliverable-capsule-toggle {
 html[data-theme="light"] .deliverable-capsule-meta {
   color: #0369a1;
 }
+html[data-theme="light"] .deliverable-capsule-quote-btn,
 html[data-theme="light"] .deliverable-capsule-preview-btn {
   background: rgba(2, 132, 199, 0.12);
   border-left-color: rgba(2, 132, 199, 0.25);
@@ -13951,4 +14033,26 @@ html[data-theme="light"] .security-alert-dismiss {
 
 html[data-theme="light"] .security-alert-dismiss:hover {
   background: rgba(127, 29, 29, 0.18);
+}
+
+html[data-theme="light"] .minimized-doc-dock-item {
+  background: var(--chrome-panel-2, #ffffff);
+  border-color: var(--light-border);
+  color: var(--light-text);
+  box-shadow: var(--light-shadow-md);
+}
+
+html[data-theme="light"] .minimized-doc-dock-item:hover {
+  background: var(--chrome-panel, #f8fafc);
+  border-color: rgba(37, 99, 235, 0.45);
+}
+
+html[data-theme="light"] .minimized-doc-dock-close {
+  border-left-color: var(--light-border);
+  color: var(--light-text-muted);
+}
+
+html[data-theme="light"] .minimized-doc-dock-close:hover {
+  color: #991b1b;
+  background: rgba(239, 68, 68, 0.12);
 }

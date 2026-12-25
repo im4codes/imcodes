@@ -392,12 +392,178 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
     }
 
     // ── Push Notifications ──────────────────────────────────────────────────
+    static let askAnswerResolvedNotificationName = Notification.Name("imcodes.askAnswerResolved")
+    static let askAnswerResolvedPushType = "ask.answer.resolved"
+    static let askQuestionPushType = "ask.question"
+    static let questionEventIdField = "questionEventId"
+    static let questionEventIdHashField = "questionEventIdHash"
+    static let askQuestionEventIdMaxBytes = 512
+
+    static func matchesDeliveredAskNotification(
+        deliveredUserInfo: [AnyHashable: Any],
+        serverId: String,
+        session: String,
+        toolUseId: String,
+        eventId: String,
+        expectedUserId: String,
+        expectedOrigin: String = "",
+        eventIdHash: String = ""
+    ) -> Bool {
+        guard (deliveredUserInfo["type"] as? String) == Self.askQuestionPushType else {
+            return false
+        }
+        let deliveredServerId = (deliveredUserInfo["serverId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let deliveredSession = (deliveredUserInfo["session"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard deliveredServerId == serverId, deliveredSession == session else { return false }
+
+        let deliveredUserId = (deliveredUserInfo["userId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !expectedUserId.isEmpty && !deliveredUserId.isEmpty && deliveredUserId != expectedUserId {
+            return false
+        }
+
+        let rawDeliveredOrigin = (deliveredUserInfo["serverOrigin"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !expectedOrigin.isEmpty && !rawDeliveredOrigin.isEmpty {
+            guard let deliveredOrigin = NotificationReplyAuthStore.normalizeServerUrl(rawDeliveredOrigin),
+                  deliveredOrigin == expectedOrigin else {
+                return false
+            }
+        }
+
+        let deliveredToolUseId = (deliveredUserInfo["toolUseId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !toolUseId.isEmpty && !deliveredToolUseId.isEmpty && deliveredToolUseId != toolUseId {
+            return false
+        }
+        let matchesTool = !toolUseId.isEmpty && !deliveredToolUseId.isEmpty && deliveredToolUseId == toolUseId
+
+        let deliveredQuestionEventId = (deliveredUserInfo[Self.questionEventIdField] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let deliveredQuestionEventIdHash = (deliveredUserInfo[Self.questionEventIdHashField] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let deliveredLegacyEventId = (deliveredUserInfo["eventId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        let matchesEvent: Bool
+        if !deliveredQuestionEventId.isEmpty || !deliveredQuestionEventIdHash.isEmpty {
+            if !eventId.isEmpty && !deliveredQuestionEventId.isEmpty && deliveredQuestionEventId != eventId {
+                return false
+            }
+            if !eventIdHash.isEmpty && !deliveredQuestionEventIdHash.isEmpty && deliveredQuestionEventIdHash != eventIdHash {
+                return false
+            }
+            if !deliveredQuestionEventIdHash.isEmpty && deliveredQuestionEventId.isEmpty && !eventId.isEmpty && eventIdHash.isEmpty && eventId.utf8.count <= Self.askQuestionEventIdMaxBytes {
+                return false
+            }
+            if !eventIdHash.isEmpty && eventId.isEmpty && !deliveredQuestionEventId.isEmpty && deliveredQuestionEventIdHash.isEmpty && deliveredQuestionEventId.utf8.count <= Self.askQuestionEventIdMaxBytes {
+                return false
+            }
+            matchesEvent = (!eventId.isEmpty && !deliveredQuestionEventId.isEmpty && deliveredQuestionEventId == eventId)
+                || (!eventIdHash.isEmpty && !deliveredQuestionEventIdHash.isEmpty && deliveredQuestionEventIdHash == eventIdHash)
+        } else if matchesTool {
+            // Legacy delivered payload has no explicit original questionEventId; do not let
+            // an injected delivery dedup `eventId` reject a valid `toolUseId` match.
+            matchesEvent = false
+        } else {
+            if !eventId.isEmpty && !deliveredLegacyEventId.isEmpty && deliveredLegacyEventId != eventId {
+                return false
+            }
+            matchesEvent = !eventId.isEmpty && !deliveredLegacyEventId.isEmpty && deliveredLegacyEventId == eventId
+        }
+        return matchesTool || matchesEvent
+    }
+
     func application(_ application: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {
         NotificationCenter.default.post(name: .capacitorDidRegisterForRemoteNotifications, object: deviceToken)
     }
 
     func application(_ application: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: Error) {
         NotificationCenter.default.post(name: .capacitorDidFailToRegisterForRemoteNotifications, object: error)
+    }
+
+    func application(
+        _ application: UIApplication,
+        didReceiveRemoteNotification userInfo: [AnyHashable: Any],
+        fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void
+    ) {
+        guard (userInfo["type"] as? String) == Self.askAnswerResolvedPushType else {
+            completionHandler(.noData)
+            return
+        }
+        let serverId = (userInfo["serverId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let session = (userInfo["session"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let toolUseId = (userInfo["toolUseId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let questionEventId = (userInfo[Self.questionEventIdField] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let legacyEventId = (userInfo["eventId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let eventId = !questionEventId.isEmpty ? questionEventId : legacyEventId
+        let eventIdHash = (userInfo[Self.questionEventIdHashField] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !serverId.isEmpty, !session.isEmpty, (!toolUseId.isEmpty || !eventId.isEmpty || !eventIdHash.isEmpty) else {
+            completionHandler(.noData)
+            return
+        }
+
+        let payloadUserId = (userInfo["userId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let rawOrigin = (userInfo["serverOrigin"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let payloadOrigin = NotificationReplyAuthStore.normalizeServerUrl(rawOrigin.isEmpty ? nil : rawOrigin)
+        if !rawOrigin.isEmpty && payloadOrigin == nil {
+            completionHandler(.noData)
+            return
+        }
+        var effectiveExpectedUserId = payloadUserId
+        var effectiveExpectedOrigin = payloadOrigin ?? ""
+        if let creds = NotificationReplyAuthStore.load() {
+            if !payloadUserId.isEmpty && payloadUserId != creds.userId {
+                completionHandler(.noData)
+                return
+            }
+            if !rawOrigin.isEmpty && payloadOrigin != creds.serverUrl {
+                completionHandler(.noData)
+                return
+            }
+            if effectiveExpectedUserId.isEmpty {
+                effectiveExpectedUserId = creds.userId
+            }
+            if effectiveExpectedOrigin.isEmpty {
+                effectiveExpectedOrigin = creds.serverUrl
+            }
+        }
+
+        var sanitizedInfo: [String: Any] = [
+            "serverId": serverId,
+            "session": session,
+        ]
+        if !toolUseId.isEmpty { sanitizedInfo["toolUseId"] = toolUseId }
+        if !eventId.isEmpty { sanitizedInfo["eventId"] = eventId }
+        if !eventIdHash.isEmpty { sanitizedInfo[Self.questionEventIdHashField] = eventIdHash }
+        if !payloadUserId.isEmpty { sanitizedInfo["userId"] = payloadUserId }
+        if let payloadOrigin { sanitizedInfo["serverOrigin"] = payloadOrigin }
+        if let resolvedAt = userInfo["resolvedAt"] as? NSNumber {
+            sanitizedInfo["resolvedAt"] = resolvedAt.doubleValue
+        }
+
+        let center = UNUserNotificationCenter.current()
+        center.getDeliveredNotifications { notifications in
+            let matchingIds = notifications
+                .filter { notification in
+                    Self.matchesDeliveredAskNotification(
+                        deliveredUserInfo: notification.request.content.userInfo,
+                        serverId: serverId,
+                        session: session,
+                        toolUseId: toolUseId,
+                        eventId: eventId,
+                        expectedUserId: effectiveExpectedUserId,
+                        expectedOrigin: effectiveExpectedOrigin,
+                        eventIdHash: eventIdHash
+                    )
+                }
+                .map { $0.request.identifier }
+            if !matchingIds.isEmpty {
+                center.removeDeliveredNotifications(withIdentifiers: matchingIds)
+            }
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(
+                    name: Self.askAnswerResolvedNotificationName,
+                    object: nil,
+                    userInfo: sanitizedInfo
+                )
+                completionHandler(.newData)
+            }
+        }
     }
 
     func application(_ app: UIApplication, open url: URL, options: [UIApplication.OpenURLOptionsKey: Any] = [:]) -> Bool {

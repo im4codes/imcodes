@@ -329,6 +329,11 @@
     "close": "Close",
     "hide": "Hide"
   },
+  "docDock": {
+    "aria_label": "Minimized documents",
+    "restore_doc": "Restore {{title}}",
+    "close_doc": "Close {{title}}"
+  },
   "appUpdate": {
     "banner_title": "IM.codes has been updated",
     "banner_body": "Refresh to use the latest version. Your sessions will stay available.",
@@ -7263,6 +7268,8 @@
     "download": "Download",
     "revealInFolder": "Reveal in folder",
     "copyPath": "Copy path",
+    "quoteDeliverable": "Quote deliverable",
+    "quoteItem": "Quote item",
     "pin": "Pin",
     "unpin": "Unpin",
     "edit": "Edit",

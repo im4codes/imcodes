@@ -1,6 +1,7 @@
 import type { WorkspaceBounds, WindowGeometry } from './desktop-window-maximize.js';
 import { getFrontmostSubSessionId, type MutableDesktopWindowStack } from './window-stack.js';
 import {
+  CLOUD_DOC_CITATION_PREFIX,
   formatCloudDocCitation,
   sanitizeCloudDocCitationId,
   sanitizeCloudDocQuoteName,
@@ -286,8 +287,8 @@ export interface CloudDocTextSegment {
 }
 
 const CLOUD_DOC_ID_BODY = 'cdoc_[A-Za-z0-9_-]{4,}';
-const CLOUD_DOC_QUOTE_TAG_EXACT_RE = /^\s*\[CloudDoc:\s*([^\]|\n]+?)\s*\|\s*id=([^\]\s]+)\]\s*$/;
-const CLOUD_DOC_QUOTE_TAG_GLOBAL_RE = /\[CloudDoc:\s*([^\]|\n]{1,300}?)\s*\|\s*id=([^\]\s]{1,128})\]/g;
+const CLOUD_DOC_NAME_MAX_CHARS = 300;
+const CLOUD_DOC_ID_MAX_CHARS = 128;
 const CLOUD_DOC_ID_EXACT_RE = new RegExp(`^\\s*(?:id\\s*=\\s*)?(${CLOUD_DOC_ID_BODY})\\s*$`);
 const CLOUD_DOC_ID_GLOBAL_RE = new RegExp(`(?<![A-Za-z0-9_])(?:id\\s*=\\s*)?(${CLOUD_DOC_ID_BODY})(?![A-Za-z0-9_-])`, 'g');
 const CLOUD_DOC_FIRST_ID_RE = new RegExp(`(?<![A-Za-z0-9_])(?:id\\s*=\\s*)?(${CLOUD_DOC_ID_BODY})(?![A-Za-z0-9_-])`);
@@ -296,14 +297,169 @@ const CLOUD_DOC_GAP_OPEN_RE = /^[ \t]*(?:[`*_]+[ \t]*)?[（([【:：,，—-]/;
 const CLOUD_DOC_GAP_DIRECT_ID_RE = /^[ \t]*(?:[`*_]+[ \t]*)?(?:id[ \t]*=[ \t]*)?$/;
 const CLOUD_DOC_GAP_FORBIDDEN_RE = /[\r\n)）\]】。；;！？!?]|\.[A-Za-z0-9]{1,10}(?![A-Za-z0-9])/;
 
+export type CloudDocQuoteScanResult =
+  | { matched: true; end: number; docId: string; name: string; nextScanFrom: number }
+  | { matched: false; nextScanFrom: number };
+
+interface CloudDocWhitespaceCache {
+  start: number;
+  end: number;
+}
+
+function isCloudDocWhitespace(ch: string): boolean {
+  if (ch <= ' ') {
+    return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f' || ch === '\v';
+  }
+  return ch.charCodeAt(0) >= 0x80 && /\s/.test(ch);
+}
+
+function skipCloudDocWhitespace(
+  text: string,
+  pos: number,
+  wsCache?: CloudDocWhitespaceCache,
+): number {
+  let p = pos;
+  if (wsCache && p >= wsCache.start && p < wsCache.end) {
+    return wsCache.end;
+  }
+  while (p < text.length && isCloudDocWhitespace(text[p]!)) {
+    if (wsCache && p >= wsCache.start && p < wsCache.end) {
+      if (pos < wsCache.start) wsCache.start = pos;
+      return wsCache.end;
+    }
+    p += 1;
+  }
+  if (wsCache && p > pos && p - pos >= 16 && p >= wsCache.end) {
+    wsCache.start = pos;
+    wsCache.end = p;
+  }
+  return p;
+}
+
+/**
+ * Scan one `[CloudDoc: <name> | id=<docId>]` quote tag starting at `start` in
+ * strict O(n) linear time with zero regex backtracking. Malformed/unclosed tags
+ * return `matched: false` with a strictly monotonic `nextScanFrom`.
+ */
+export function scanCloudDocQuoteTagAt(
+  text: string,
+  start: number,
+  wsCache?: CloudDocWhitespaceCache,
+): CloudDocQuoteScanResult {
+  if (!text.startsWith(CLOUD_DOC_CITATION_PREFIX, start)) {
+    return { matched: false, nextScanFrom: Math.min(text.length, start + 1) };
+  }
+  const bodyStart = start + CLOUD_DOC_CITATION_PREFIX.length;
+  let firstNestedCandidate = -1;
+  const recordNested = (pos: number): void => {
+    if (
+      firstNestedCandidate === -1
+      && pos > start
+      && text[pos] === '['
+      && text.startsWith(CLOUD_DOC_CITATION_PREFIX, pos)
+    ) {
+      firstNestedCandidate = pos;
+    }
+  };
+  const fail = (fallback: number): CloudDocQuoteScanResult => ({
+    matched: false,
+    nextScanFrom: firstNestedCandidate !== -1 ? firstNestedCandidate : fallback,
+  });
+
+  const p = skipCloudDocWhitespace(text, bodyStart, wsCache);
+  if (p >= text.length) {
+    return { matched: false, nextScanFrom: text.length };
+  }
+  if (text[p] === ']' || text[p] === '|') {
+    return { matched: false, nextScanFrom: p + 1 };
+  }
+
+  const nameStart = p;
+  const nameScanLimit = Math.min(text.length, nameStart + CLOUD_DOC_NAME_MAX_CHARS + 1);
+  let pipeIdx = -1;
+  let i = nameStart;
+  while (i < nameScanLimit) {
+    const ch = text[i]!;
+    if (ch === '|') {
+      pipeIdx = i;
+      break;
+    }
+    if (ch === ']' || ch === '\n') {
+      return { matched: false, nextScanFrom: i + 1 };
+    }
+    recordNested(i);
+    i += 1;
+  }
+  if (pipeIdx === -1) {
+    // Allow trailing whitespace past the 300-char non-whitespace name cap before `|`.
+    i = skipCloudDocWhitespace(text, i, wsCache);
+    if (i < text.length && text[i] === '|') {
+      pipeIdx = i;
+    } else if (i < text.length && (text[i] === ']' || text[i] === '\n')) {
+      return { matched: false, nextScanFrom: i + 1 };
+    } else if (i >= text.length) {
+      return { matched: false, nextScanFrom: text.length };
+    } else {
+      // Preserve any nested candidate (including one whose leading whitespace
+      // runs through `i` and therefore does not count toward name length).
+      // The shared whitespace cache avoids rescanning the same whitespace run.
+      recordNested(i);
+      return fail(Math.max(bodyStart, i));
+    }
+  }
+
+  const name = text.slice(nameStart, pipeIdx).trim();
+  if (!name || name.length > CLOUD_DOC_NAME_MAX_CHARS) {
+    return fail(pipeIdx + 1);
+  }
+
+  const q = skipCloudDocWhitespace(text, pipeIdx + 1, wsCache);
+  if (!text.startsWith('id=', q)) {
+    recordNested(q);
+    return fail(Math.max(pipeIdx + 1, q));
+  }
+
+  const idStart = q + 3;
+  const idScanLimit = Math.min(text.length, idStart + CLOUD_DOC_ID_MAX_CHARS + 1);
+  let closeIdx = -1;
+  let j = idStart;
+  while (j < idScanLimit) {
+    const ch = text[j]!;
+    if (ch === ']') {
+      closeIdx = j;
+      break;
+    }
+    if (isCloudDocWhitespace(ch)) {
+      return fail(j + 1);
+    }
+    recordNested(j);
+    j += 1;
+  }
+  if (closeIdx === -1) {
+    return fail(Math.max(idStart, j));
+  }
+
+  const docId = text.slice(idStart, closeIdx);
+  if (!docId || docId.length > CLOUD_DOC_ID_MAX_CHARS) {
+    return fail(closeIdx + 1);
+  }
+
+  return {
+    matched: true,
+    end: closeIdx + 1,
+    docId,
+    name,
+    nextScanFrom: closeIdx + 1,
+  };
+}
+
 /** Parse an exact `[CloudDoc: <name> | id=<docId>]` quote token. */
 export function parseCloudDocQuoteTag(text: string): { docId: string; name: string } | null {
-  const match = CLOUD_DOC_QUOTE_TAG_EXACT_RE.exec(text);
-  if (!match) return null;
-  const name = match[1]!.trim();
-  const docId = match[2]!.trim();
-  if (!name || !docId) return null;
-  return { docId, name };
+  const trimmed = text.trim();
+  if (!trimmed.startsWith(CLOUD_DOC_CITATION_PREFIX)) return null;
+  const match = scanCloudDocQuoteTagAt(trimmed, 0);
+  if (!match.matched || match.end !== trimmed.length) return null;
+  return { docId: match.docId, name: match.name };
 }
 
 /** Extract an exact `cdoc_...` or `id=cdoc_...` token (trimmed). */
@@ -333,36 +489,41 @@ export function findPairedCloudDocIdInTrailingText(followingText: string): strin
   return idMatch[1]!;
 }
 
-/** Split text by `[CloudDoc: <name> | id=<docId>]` quote tags first (before URL/path parsing). */
+/** Split text by `[CloudDoc: <name> | id=<docId>]` quote tags first (before URL/path parsing) in O(n) linear time. */
 export function splitTextByCloudDocQuoteTags(text: string): CloudDocTextSegment[] {
-  if (!text.includes('[CloudDoc:')) {
-    return text ? [{ type: 'text', value: text, start: 0, end: text.length }] : [];
+  if (!text) return [];
+  if (!text.includes(CLOUD_DOC_CITATION_PREFIX)) {
+    return [{ type: 'text', value: text, start: 0, end: text.length }];
   }
   const segments: CloudDocTextSegment[] = [];
-  let last = 0;
-  CLOUD_DOC_QUOTE_TAG_GLOBAL_RE.lastIndex = 0;
-  let match: RegExpExecArray | null;
-  while ((match = CLOUD_DOC_QUOTE_TAG_GLOBAL_RE.exec(text)) !== null) {
-    const start = match.index;
-    const end = start + match[0].length;
-    if (start > last) {
-      segments.push({ type: 'text', value: text.slice(last, start), start: last, end: start });
+  const wsCache: CloudDocWhitespaceCache = { start: -1, end: -1 };
+  let lastEmit = 0;
+  let scanFrom = 0;
+  while (scanFrom < text.length) {
+    const start = text.indexOf(CLOUD_DOC_CITATION_PREFIX, scanFrom);
+    if (start === -1) break;
+    const match = scanCloudDocQuoteTagAt(text, start, wsCache);
+    if (!match.matched) {
+      scanFrom = match.nextScanFrom;
+      continue;
     }
-    const name = match[1]!.trim();
-    const docId = match[2]!.trim();
+    if (start > lastEmit) {
+      segments.push({ type: 'text', value: text.slice(lastEmit, start), start: lastEmit, end: start });
+    }
     segments.push({
       type: 'cloud_doc',
-      value: match[0],
+      value: text.slice(start, match.end),
       start,
-      end,
-      docId,
-      label: name,
+      end: match.end,
+      docId: match.docId,
+      label: match.name,
       kind: 'quote',
     });
-    last = end;
+    lastEmit = match.end;
+    scanFrom = match.end;
   }
-  if (last < text.length) {
-    segments.push({ type: 'text', value: text.slice(last), start: last, end: text.length });
+  if (lastEmit < text.length) {
+    segments.push({ type: 'text', value: text.slice(lastEmit), start: lastEmit, end: text.length });
   }
   return segments;
 }

@@ -32,7 +32,7 @@ vi.mock('../src/api.js', async (importOriginal) => {
   return { ...orig, apiFetch: (...args: unknown[]) => apiFetchMock(...args) };
 });
 
-import { SessionControls } from '../src/components/SessionControls.js';
+import { SessionControls, readComposerElementText } from '../src/components/SessionControls.js';
 import { __resetAliasesForTests } from '../src/hooks/useAliases.js';
 import { ApiError } from '../src/api.js';
 import { selectQueueDeliveryMode } from './fixtures/delivery-mode.js';
@@ -94,7 +94,7 @@ describe('SessionControls alias send (real useAliases, apiFetch mocked)', () => 
     await waitFor(() => expect(apiFetchMock).toHaveBeenCalled());
 
     typeInto(editor, 'run ;;(deploy) now');
-    await waitFor(() => expect(editor.textContent).toContain(';;(deploy)'));
+    await waitFor(() => expect(readComposerElementText(editor)).toContain(';;(deploy)'));
     fireEvent.keyDown(editor, { key: 'Enter' });
 
     await waitFor(() => expect(ws.sendSessionCommandUrgent).toHaveBeenCalled());
@@ -128,7 +128,7 @@ describe('SessionControls alias send (real useAliases, apiFetch mocked)', () => 
     await waitFor(() => expect(apiFetchMock).toHaveBeenCalled());
 
     typeInto(editor, 'do ;;(deploy)');
-    await waitFor(() => expect(editor.textContent).toContain(';;(deploy)'));
+    await waitFor(() => expect(readComposerElementText(editor)).toContain(';;(deploy)'));
     fireEvent.keyDown(editor, { key: 'Enter' });
 
     await waitFor(() => expect(ws.sendSessionCommandUrgent).toHaveBeenCalled());
@@ -145,7 +145,7 @@ describe('SessionControls alias send (real useAliases, apiFetch mocked)', () => 
     await waitFor(() => expect(apiFetchMock).toHaveBeenCalled());
 
     typeInto(editor, 'run ;;(deploy) now');
-    await waitFor(() => expect(editor.textContent).toContain(';;(deploy)'));
+    await waitFor(() => expect(readComposerElementText(editor)).toContain(';;(deploy)'));
     fireEvent.keyDown(editor, { key: 'Enter' });
 
     // The send is blocked (no literal-marker send with an empty map)...
@@ -195,7 +195,7 @@ describe('SessionControls alias send (real useAliases, apiFetch mocked)', () => 
     // Make the first send fail so the entry lands in the queue as retryable.
     ws.sendSessionCommandUrgent.mockImplementationOnce(() => { throw new Error('socket down'); });
     typeInto(editor, 'run ;;(deploy) now');
-    await waitFor(() => expect(editor.textContent).toContain(';;(deploy)'));
+    await waitFor(() => expect(readComposerElementText(editor)).toContain(';;(deploy)'));
     fireEvent.keyDown(editor, { key: 'Enter' });
 
     const retry = await waitFor(() => {
@@ -233,7 +233,7 @@ describe('SessionControls alias send (real useAliases, apiFetch mocked)', () => 
     ws.send.mockClear();
 
     typeInto(editor, 'now use ;;(deploy)');
-    await waitFor(() => expect(editor.textContent).toContain(';;(deploy)'));
+    await waitFor(() => expect(readComposerElementText(editor)).toContain(';;(deploy)'));
     fireEvent.keyDown(editor, { key: 'Enter' });
 
     // Queue mutations go through ws.send(), not the session-command channel.

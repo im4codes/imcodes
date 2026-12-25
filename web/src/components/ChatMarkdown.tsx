@@ -27,6 +27,7 @@ import { shouldSkipRichTextEnhancement } from '../chat-render-limits.js';
 import { repairStreamingMarkdown, STREAMING_MARKDOWN_REFRESH_MS } from '../streaming-markdown.js';
 import {
   renderAgentSkillAction,
+  renderAliasRefAction,
   renderChatPathActions,
   renderCloudDocAction,
   renderRemoteDesktopAction,
@@ -42,13 +43,22 @@ import {
 } from '@shared/agent-skill-references.js';
 import {
   SERVER_MARKER_PREFIX,
+  parseServerReferenceTag,
   scanServerReferenceAt,
   splitTextByServerReferences,
 } from '@shared/server-reference.js';
 import {
+  ALIAS_MARKER_PREFIX,
+  parseAliasReferenceTag,
+  scanAliasReferenceAt,
+  splitTextByAliasReferences,
+} from '@shared/alias-types.js';
+import { CLOUD_DOC_CITATION_PREFIX } from '@shared/cloud-docs.js';
+import {
   extractCloudDocIdToken,
   findPairedCloudDocIdInTrailingText,
   parseCloudDocQuoteTag,
+  scanCloudDocQuoteTagAt,
   splitTextByCloudDocQuoteTags,
 } from '../cloud-docs-reference.js';
 import {
@@ -288,6 +298,7 @@ function renderToken(
         name: t.name,
         source: t.source,
         raw: t.raw,
+        onQuote: ctx.onRemoteDesktopQuote,
         labels: ctx.remoteDesktopLabels,
       });
     }
@@ -300,6 +311,33 @@ function renderToken(
         serverId: t.serverId,
         label: t.label,
         raw: t.raw,
+        onQuote: ctx.onRemoteDesktopQuote,
+        labels: ctx.remoteDesktopLabels,
+      });
+    }
+
+    case 'cloudDocQuoteRef': {
+      const t = token as unknown as { raw: string; docId: string; label: string };
+      if (inLink) return <span key={key}>{t.raw}</span>;
+      return renderCloudDocAction({
+        key,
+        docId: t.docId,
+        content: t.label,
+        kind: 'quote',
+        onCloudDocClick: ctx.onCloudDocClick,
+        onQuote: ctx.onRemoteDesktopQuote,
+        labels: ctx.remoteDesktopLabels,
+      });
+    }
+
+    case 'aliasRef': {
+      const t = token as unknown as { raw: string; name: string };
+      if (inLink) return <span key={key}>{t.raw}</span>;
+      return renderAliasRefAction({
+        key,
+        name: t.name,
+        raw: t.raw,
+        onQuote: ctx.onRemoteDesktopQuote,
         labels: ctx.remoteDesktopLabels,
       });
     }
@@ -330,6 +368,8 @@ function renderToken(
             content: quoteTag.name,
             kind: 'quote',
             onCloudDocClick: ctx.onCloudDocClick,
+            onQuote: ctx.onRemoteDesktopQuote,
+            labels: ctx.remoteDesktopLabels,
           });
         }
         const rdTag = parseRemoteDesktopCitationTag(t.text) ?? parseMachineReferenceTag(t.text);
@@ -340,6 +380,27 @@ function renderToken(
             content: rdTag.name ?? rdTag.targetId,
             onRemoteDesktopClick: ctx.onRemoteDesktopClick,
             onRemoteDesktopQuote: ctx.onRemoteDesktopQuote,
+            labels: ctx.remoteDesktopLabels,
+          });
+        }
+        const serverTag = parseServerReferenceTag(t.text);
+        if (serverTag) {
+          return renderServerRefAction({
+            key,
+            serverId: serverTag.serverId,
+            label: serverTag.label,
+            raw: t.text.trim(),
+            onQuote: ctx.onRemoteDesktopQuote,
+            labels: ctx.remoteDesktopLabels,
+          });
+        }
+        const aliasTag = parseAliasReferenceTag(t.text);
+        if (aliasTag) {
+          return renderAliasRefAction({
+            key,
+            name: aliasTag.name,
+            raw: aliasTag.raw,
+            onQuote: ctx.onRemoteDesktopQuote,
             labels: ctx.remoteDesktopLabels,
           });
         }
@@ -616,8 +677,10 @@ function splitPathsAndUrlsInternal(
   text: string,
   ctx: RenderContext,
 ): h.JSX.Element[] {
-  const hasCloudDocText = text.includes('cdoc_') || text.includes('[CloudDoc:');
+  const hasCloudDocText = text.includes('cdoc_') || text.includes(CLOUD_DOC_CITATION_PREFIX);
   const hasRemoteDesktopText = text.includes(REMOTE_DESKTOP_CITATION_PREFIX) || text.includes(MACHINE_MARKER_PREFIX);
+  const hasServerRefText = text.includes(SERVER_MARKER_PREFIX);
+  const hasAliasRefText = text.includes(ALIAS_MARKER_PREFIX);
   const hasAnyHandler = Boolean(
     ctx.onPathClick
     || ctx.onUrlClick
@@ -627,7 +690,9 @@ function splitPathsAndUrlsInternal(
     || ctx.onRemoteDesktopClick
     || ctx.trailingCloudDocId
     || hasCloudDocText
-    || hasRemoteDesktopText,
+    || hasRemoteDesktopText
+    || hasServerRefText
+    || hasAliasRefText,
   );
   if (!hasAnyHandler && (!text.includes('.') || !splitTextByHttpUrls(text).some((chunk) => chunk.type === 'url'))) {
     return [<span>{text}</span>];
@@ -637,7 +702,7 @@ function splitPathsAndUrlsInternal(
   // so preserve spaces and Unicode instead of letting the inline regex stop at
   // the first space. Prose containing a path still follows the conservative
   // token scanner below.
-  if (!hasCloudDocText && !hasRemoteDesktopText) {
+  if (!hasCloudDocText && !hasRemoteDesktopText && !hasServerRefText && !hasAliasRefText) {
     const standaloneRaw = text.trim();
     const standaloneMatches = findChatFileReferencesInText(standaloneRaw);
     const standaloneMatch = standaloneMatches.length === 1
@@ -769,7 +834,7 @@ export function __getChatMarkdownCacheSizeForTests(): number {
 // plain text instead of wedging the main thread.
 const MAX_FAILED_INLINE_SCAN_CHARS = 250_000;
 let activeFailedInlineScanBudget = { remaining: MAX_FAILED_INLINE_SCAN_CHARS };
-let activeRemoteDesktopScanFlags = { rdCitation: false, machineRef: false, agentSkillRef: false, serverRef: false };
+let activeRemoteDesktopScanFlags = { cloudDocQuoteRef: false, rdCitation: false, machineRef: false, agentSkillRef: false, serverRef: false, aliasRef: false };
 
 /**
  * Mirrors marked's opening-delimiter guard so O(1) rejections (closing delimiters,
@@ -816,11 +881,12 @@ function isSingleLinePipeToken(value: string): boolean {
 
 function protectCitationPipesInTableLine(line: string): string {
   if (
-    !line.includes('[CloudDoc:')
+    !line.includes(CLOUD_DOC_CITATION_PREFIX)
     && !line.includes(REMOTE_DESKTOP_CITATION_PREFIX)
     && !line.includes(MACHINE_MARKER_PREFIX)
     && !line.includes(AGENT_SKILL_REFERENCE_MARKER)
     && !line.includes(SERVER_MARKER_PREFIX)
+    && !line.includes(ALIAS_MARKER_PREFIX)
   ) {
     return line;
   }
@@ -847,9 +913,17 @@ function protectCitationPipesInTableLine(line: string): string {
           continue;
         }
         for (const serverSeg of splitTextByServerReferences(skillSeg.value)) {
-          out += serverSeg.type === 'server_ref' && isSingleLinePipeToken(serverSeg.value)
-            ? escapeUnescapedPipes(serverSeg.value)
-            : serverSeg.value;
+          if (serverSeg.type === 'server_ref') {
+            out += isSingleLinePipeToken(serverSeg.value)
+              ? escapeUnescapedPipes(serverSeg.value)
+              : serverSeg.value;
+            continue;
+          }
+          for (const aliasSeg of splitTextByAliasReferences(serverSeg.value)) {
+            out += aliasSeg.type === 'alias' && isSingleLinePipeToken(aliasSeg.value)
+              ? escapeUnescapedPipes(aliasSeg.value)
+              : aliasSeg.value;
+          }
         }
       }
     }
@@ -859,11 +933,12 @@ function protectCitationPipesInTableLine(line: string): string {
 
 function protectCitationPipesInTableText(text: string): string {
   if (
-    !text.includes('[CloudDoc:')
+    !text.includes(CLOUD_DOC_CITATION_PREFIX)
     && !text.includes(REMOTE_DESKTOP_CITATION_PREFIX)
     && !text.includes(MACHINE_MARKER_PREFIX)
     && !text.includes(AGENT_SKILL_REFERENCE_MARKER)
     && !text.includes(SERVER_MARKER_PREFIX)
+    && !text.includes(ALIAS_MARKER_PREFIX)
   ) {
     return text;
   }
@@ -1186,6 +1261,50 @@ function matchMathInline(src: string): { raw: string; expr: string; displayMode:
   return null;
 }
 
+function normalizeMarkdownLinkRefKey(raw: string): string {
+  return raw.replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
+/**
+ * Check whether `src` begins with a complete Markdown inline or reference link
+ * so bracketed citation extensions (`[CloudDoc: ...]`, `[RemoteDesktop: ...]`)
+ * let Marked's built-in link rule claim explicit links like `[CloudDoc: a | id=1](url)`.
+ */
+function isMarkdownLinkAtStart(lexer: unknown, src: string): boolean {
+  const ctx = lexer as {
+    state?: { inLink?: boolean };
+    tokenizer?: {
+      rules?: {
+        inline?: {
+          link?: RegExp;
+          reflink?: RegExp;
+          nolink?: RegExp;
+        };
+      };
+    };
+    tokens?: {
+      links?: Record<string, unknown>;
+    };
+  };
+  if (ctx.state?.inLink) return false;
+  const rules = ctx.tokenizer?.rules?.inline;
+  if (!rules) return false;
+  if (rules.link?.exec(src)) return true;
+  const links = ctx.tokens?.links;
+  if (!links) return false;
+  const refCap = rules.reflink?.exec(src);
+  if (refCap) {
+    const refKey = normalizeMarkdownLinkRefKey(refCap[2] || refCap[1] || '');
+    if (refKey && Object.prototype.hasOwnProperty.call(links, refKey)) return true;
+  }
+  const noLinkCap = rules.nolink?.exec(src);
+  if (noLinkCap) {
+    const refKey = normalizeMarkdownLinkRefKey(noLinkCap[2] || noLinkCap[1] || '');
+    if (refKey && Object.prototype.hasOwnProperty.call(links, refKey)) return true;
+  }
+  return false;
+}
+
 const chatMarkdownLexer = new Marked({
   breaks: true,
   gfm: true,
@@ -1302,6 +1421,29 @@ const chatMarkdownLexer = new Marked({
       },
     },
     {
+      name: 'cloudDocQuoteRef',
+      level: 'inline',
+      start(src) {
+        if (!activeRemoteDesktopScanFlags.cloudDocQuoteRef) return undefined;
+        const idx = src.indexOf(CLOUD_DOC_CITATION_PREFIX);
+        return idx === -1 ? undefined : idx;
+      },
+      tokenizer(src) {
+        if (!activeRemoteDesktopScanFlags.cloudDocQuoteRef || !src.startsWith(CLOUD_DOC_CITATION_PREFIX)) {
+          return undefined;
+        }
+        if (isMarkdownLinkAtStart(this.lexer, src)) return undefined;
+        const match = scanCloudDocQuoteTagAt(src, 0);
+        if (!match.matched) return undefined;
+        return {
+          type: 'cloudDocQuoteRef',
+          raw: src.slice(0, match.end),
+          docId: match.docId,
+          label: match.name,
+        };
+      },
+    },
+    {
       name: 'agentSkillRef',
       level: 'inline',
       start(src) {
@@ -1363,6 +1505,27 @@ const chatMarkdownLexer = new Marked({
       },
     },
     {
+      name: 'aliasRef',
+      level: 'inline',
+      start(src) {
+        if (!activeRemoteDesktopScanFlags.aliasRef) return undefined;
+        const idx = src.indexOf(ALIAS_MARKER_PREFIX);
+        return idx === -1 ? undefined : idx;
+      },
+      tokenizer(src) {
+        if (!activeRemoteDesktopScanFlags.aliasRef || !src.startsWith(ALIAS_MARKER_PREFIX)) {
+          return undefined;
+        }
+        const match = scanAliasReferenceAt(src, 0);
+        if (!match.matched) return undefined;
+        return {
+          type: 'aliasRef',
+          raw: src.slice(0, match.end),
+          name: match.name,
+        };
+      },
+    },
+    {
       name: 'remoteDesktopRef',
       level: 'inline',
       start(src) {
@@ -1381,6 +1544,7 @@ const chatMarkdownLexer = new Marked({
       },
       tokenizer(src) {
         if (activeRemoteDesktopScanFlags.rdCitation && src.startsWith(REMOTE_DESKTOP_CITATION_PREFIX)) {
+          if (isMarkdownLinkAtStart(this.lexer, src)) return undefined;
           const match = matchRemoteDesktopCitationAt(src, 0, MACHINE_MARKER_PREFIX);
           if (!match.matched) return undefined;
           return {
@@ -1419,10 +1583,12 @@ function parseMarkdownTokens(text: string, cacheKey?: string): Token[] {
   const previousScanFlags = activeRemoteDesktopScanFlags;
   activeFailedInlineScanBudget = { remaining: MAX_FAILED_INLINE_SCAN_CHARS };
   activeRemoteDesktopScanFlags = {
+    cloudDocQuoteRef: normalized.includes(CLOUD_DOC_CITATION_PREFIX),
     rdCitation: normalized.includes(REMOTE_DESKTOP_CITATION_PREFIX),
     machineRef: normalized.includes(MACHINE_MARKER_PREFIX),
     agentSkillRef: normalized.includes(AGENT_SKILL_REFERENCE_MARKER),
     serverRef: normalized.includes(SERVER_MARKER_PREFIX),
+    aliasRef: normalized.includes(ALIAS_MARKER_PREFIX),
   };
   let tokens: Token[];
   try {

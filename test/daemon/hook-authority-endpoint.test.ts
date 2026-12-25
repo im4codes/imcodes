@@ -997,23 +997,19 @@ describe('hook endpoint authority against a real listener', () => {
       });
       const pendingHookRefresh = refreshOwner('trg_hook_pending_denied');
       while (!releaseHookPendingWs) await new Promise((r) => setTimeout(r, 5));
-      await expect(loadOwnerHook()).rejects.toMatchObject({ statusCode: 403 });
+      // Daemon no longer locks owner turns locally during pending/denied refresh; returns null so server decides.
+      await expect(loadOwnerHook()).resolves.toBeNull();
       releaseHookPendingWs();
       await expect(pendingHookRefresh).resolves.toEqual({ retry: false, reason: 'shared_tree_turn_unverified' });
-      await expect(loadOwnerHook()).rejects.toMatchObject({ statusCode: 403 });
-
-      wsControlMode = 'confirm_absent';
-      // Explicit refusal (`shared_tree_turn_unverified`) does NOT auto-unblock on normal loadOwnerHook()
-      await expect(loadOwnerHook()).rejects.toMatchObject({ statusCode: 403 });
-      // Even across disconnect, explicit refusal remains locked on normal loadOwnerHook()
-      clearAllDaemonTurnAuthoritiesOnDisconnect();
-      await expect(loadOwnerHook()).rejects.toMatchObject({ statusCode: 403 });
-
-      // Explicit new refresh re-probing unshared server succeeds when permitted
-      await expect(refreshOwner('trg_hook_pending_denied')).resolves.toEqual({ retry: true, authority: null });
       await expect(loadOwnerHook()).resolves.toBeNull();
 
-      // Transient outage across disconnect/reconnect automatically recovers on the next normal loadOwnerHook() call
+      wsControlMode = 'confirm_absent';
+      await expect(loadOwnerHook()).resolves.toBeNull();
+      clearAllDaemonTurnAuthoritiesOnDisconnect();
+      expect(readActiveTreeAuthorityForSession(ownerSession)).toBeNull();
+      await expect(loadOwnerHook()).resolves.toBeNull();
+
+      // Transient outage across disconnect/reconnect never locks owner turns locally
       clearProcessSharedMachineAuthoritiesForTests();
       bindProcessSharedMachineCommand(ownerSession, pendingOwnerSession, {
         data: 'run\r',
@@ -1031,19 +1027,14 @@ describe('hook endpoint authority against a real listener', () => {
         ),
       });
       await expect(refreshOwner('trg_hook_transient_dc')).resolves.toEqual({ retry: false, reason: 'ws_disconnected' });
-      // Real disconnect cleanup preserves pending/denied lock with zero raw trg_ tokens in RAM
       clearAllDaemonTurnAuthoritiesOnDisconnect();
-      expect(JSON.stringify(readActiveTreeAuthorityForSession(ownerSession))).not.toContain('trg_');
-      // Still disconnected -> subsequent normal loadOwnerHook() call stays 403
-      await expect(loadOwnerHook()).rejects.toMatchObject({ statusCode: 403 });
+      expect(readActiveTreeAuthorityForSession(ownerSession)).toBeNull();
+      await expect(loadOwnerHook()).resolves.toBeNull();
 
-      // Control plane reconnects -> next normal loadOwnerHook() call automatically revalidates Option 1 and recovers!
       linkGen = 11;
       linkConnected = true;
       await expect(loadOwnerHook()).resolves.toBeNull();
 
-      // Same surviving session transitions to idle (`markTreeSessionIdle`) before disconnect -> lock still persists
-      // and next scheduled/normal wakeup after reconnect automatically revalidates & recovers!
       clearProcessSharedMachineAuthoritiesForTests();
       linkConnected = false;
       linkGen = 12;
@@ -1055,12 +1046,8 @@ describe('hook endpoint authority against a real listener', () => {
       pendingOwnerSession.state = 'idle';
       markTreeSessionIdle(ownerSession);
       clearAllDaemonTurnAuthoritiesOnDisconnect();
-      expect(readActiveTreeAuthorityForSession(ownerSession)).toMatchObject({
-        kind: 'owner',
-        ownerRefreshState: 'denied',
-        ownerRefreshReason: 'ws_disconnected',
-      });
-      await expect(loadOwnerHook()).rejects.toMatchObject({ statusCode: 403 });
+      expect(readActiveTreeAuthorityForSession(ownerSession)).toBeNull();
+      await expect(loadOwnerHook()).resolves.toBeNull();
       linkGen = 13;
       linkConnected = true;
       await expect(loadOwnerHook()).resolves.toBeNull();

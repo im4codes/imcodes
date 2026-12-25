@@ -15,6 +15,7 @@ import {
   type GlobalTaskServerFrame,
 } from '../../shared/global-task-mode.js';
 import { COOKIE_CSRF, COOKIE_SESSION, HEADER_CSRF } from '../../shared/cookie-names.js';
+import { ASK_ANSWER_RESOLVED_MSG, matchesAskQuestionIdentity } from '../../shared/ask-answer.js';
 import { ACCOUNT_SESSION_JWT_TYPE } from '../../shared/auth-token-types.js';
 import { TIMELINE_MESSAGES } from '../../shared/timeline-protocol.js';
 import type { Database } from '../src/db/client.js';
@@ -1458,6 +1459,190 @@ describe('global-task-mode server engine', () => {
     });
     expect(framesFor(userAFrames)).toHaveLength(2);
     expect((userAWs.close as ReturnType<typeof vi.fn>)).toHaveBeenCalledWith(1008, 'account_inactive');
+  });
+
+  it('notifyPushNotification preserves raw questionEventId and exact 512-char toolUseId within PG NOTIFY bounds', async () => {
+    const userAFrames: GlobalTaskServerFrame[] = [];
+    const userAWs = {
+      readyState: WebSocket.OPEN,
+      send: vi.fn((data: string) => { userAFrames.push(JSON.parse(data)); }),
+      on: vi.fn(),
+      once: vi.fn(),
+      close: vi.fn(),
+    } as unknown as WebSocket;
+    await globalTaskHub.handleConnection(userAWs, 'user-a', db);
+    const framesFor = (frames: GlobalTaskServerFrame[]) => frames.slice(1);
+
+    const longRawEventId = `ask_evt_${'é'.repeat(90)}`; // > 128 UTF-8 bytes
+    const longToolUseId = `toolu_${'x'.repeat(300)}`; // 306 chars (> 256, <= 512)
+    memDb.pgNotifies.length = 0;
+
+    await globalTaskHub.notifyPushNotification(db, {
+      userId: 'user-a',
+      eventId: 'evt_hashed_delivery_12345',
+      questionEventId: longRawEventId,
+      title: 'Alpha Box · Question',
+      body: 'Long body '.repeat(450),
+      notificationType: 'waiting_input',
+      serverId: 'srv-a',
+      session: 'deck_proj_brain',
+      toolUseId: longToolUseId,
+      eventType: 'ask.question',
+      ts: 55555,
+    });
+
+    const payload = memDb.pgNotifies.at(-1)!.payload;
+    expect(Buffer.byteLength(payload, 'utf8')).toBeLessThanOrEqual(GLOBAL_TASK_PG_NOTIFY_MAX_BYTES);
+    await globalTaskHub.handleNotifyPayload(payload, db);
+
+    const delivered = framesFor(userAFrames);
+    expect(delivered).toHaveLength(2);
+    for (const frame of delivered) {
+      expect(frame).toMatchObject({
+        type: GLOBAL_TASK_MODE_MSG.NOTIFICATION,
+        event: {
+          eventId: 'evt_hashed_delivery_12345',
+          questionEventId: longRawEventId,
+          toolUseId: longToolUseId,
+          serverId: 'srv-a',
+          session: 'deck_proj_brain',
+          eventType: 'ask.question',
+        },
+      });
+    }
+  });
+
+  it('encodes 1200-byte raw eventId as questionEventIdHash across Hub notification and ask.answer.resolved with exact 512-char toolUseId', async () => {
+    const userAFrames: GlobalTaskServerFrame[] = [];
+    const userAWs = {
+      readyState: WebSocket.OPEN,
+      send: vi.fn((data: string) => { userAFrames.push(JSON.parse(data)); }),
+      on: vi.fn(),
+      once: vi.fn(),
+      close: vi.fn(),
+    } as unknown as WebSocket;
+    await globalTaskHub.handleConnection(userAWs, 'user-a', db);
+
+    const raw1200ByteEventId = '题'.repeat(400); // 400 * 3 bytes = 1200 UTF-8 bytes
+    const maxToolUseId = `t${'u'.repeat(511)}`; // exactly 512 chars
+    expect(Buffer.byteLength(raw1200ByteEventId, 'utf8')).toBe(1200);
+    expect(maxToolUseId.length).toBe(512);
+
+    // 1. Producer notification on pod1 -> PG NOTIFY -> independent receiver pod2.
+    const pod1 = new GlobalTaskHub();
+    (pod1 as unknown as { pgListening: boolean }).pgListening = true;
+    const pod2 = new GlobalTaskHub();
+    const pod2Frames: GlobalTaskServerFrame[] = [];
+    const pod2Ws = {
+      readyState: WebSocket.OPEN,
+      send: vi.fn((data: string) => { pod2Frames.push(JSON.parse(data)); }),
+      on: vi.fn(),
+      once: vi.fn(),
+      close: vi.fn(),
+    } as unknown as WebSocket;
+    await pod2.handleConnection(pod2Ws, 'user-a', db);
+
+    memDb.pgNotifies.length = 0;
+    await pod1.notifyPushNotification(db, {
+      userId: 'user-a',
+      eventId: 'evt_delivery_digest_only',
+      questionEventId: raw1200ByteEventId,
+      title: 'Alpha Box · Question',
+      body: 'Body '.repeat(500),
+      notificationType: 'waiting_input',
+      serverId: 'srv-a',
+      session: 'deck_proj_brain',
+      toolUseId: maxToolUseId,
+      eventType: 'ask.question',
+      ts: 66666,
+    });
+    const notifPayload = memDb.pgNotifies.at(-1)!.payload;
+    expect(Buffer.byteLength(notifPayload, 'utf8')).toBeLessThanOrEqual(GLOBAL_TASK_PG_NOTIFY_MAX_BYTES);
+    pod2Frames.length = 0;
+    await pod2.handleNotifyPayload(notifPayload, db);
+    const notifFrame = pod2Frames.find((f) => f.type === GLOBAL_TASK_MODE_MSG.NOTIFICATION) as Extract<GlobalTaskServerFrame, { type: typeof GLOBAL_TASK_MODE_MSG.NOTIFICATION }>;
+    expect(notifFrame.event.questionEventId).toBeUndefined();
+    expect(notifFrame.event.questionEventIdHash).toMatch(/^qevt_[0-9a-f]{32}$/);
+    expect(notifFrame.event.toolUseId).toBe(maxToolUseId);
+
+    // 2. Resolver frame (1200B eventId-only, no toolUseId) replayed on independent pod2 must preserve questionEventIdHash!
+    memDb.pgNotifies.length = 0;
+    await pod1.notifyAskAnswerResolved(db, {
+      serverId: 'srv-a',
+      ownerUserId: 'user-a',
+      isPrivate: true,
+      item: {
+        sessionName: 'deck_proj_brain',
+        eventId: raw1200ByteEventId,
+        disposition: 'answered',
+        resolvedAt: 66667,
+      },
+    });
+    const resolvedPayload = memDb.pgNotifies.at(-1)!.payload;
+    expect(Buffer.byteLength(resolvedPayload, 'utf8')).toBeLessThanOrEqual(GLOBAL_TASK_PG_NOTIFY_MAX_BYTES);
+    pod2Frames.length = 0;
+    await pod2.handleNotifyPayload(resolvedPayload, db);
+    const resolvedFrame = pod2Frames.find((f) => f.type === ASK_ANSWER_RESOLVED_MSG) as Extract<GlobalTaskServerFrame, { type: typeof ASK_ANSWER_RESOLVED_MSG }>;
+    expect(resolvedFrame.questionEventIdHash).toBe(notifFrame.event.questionEventIdHash);
+    expect(matchesAskQuestionIdentity(
+      { questionEventIdHash: notifFrame.event.questionEventIdHash },
+      { questionEventIdHash: resolvedFrame.questionEventIdHash },
+    )).toBe(true);
+    expect(matchesAskQuestionIdentity(
+      { toolUseId: notifFrame.event.toolUseId, questionEventIdHash: notifFrame.event.questionEventIdHash },
+      { toolUseId: maxToolUseId, questionEventIdHash: 'qevt_00000000000000000000000000000000' },
+    )).toBe(false);
+
+    // 3. 5000-byte raw eventId (overflows PG NOTIFY 4000B even with answer omitted):
+    //    pod1 drops inline eventId and still emits PG NOTIFY with questionEventIdHash; pod2 delivers hash-only frame.
+    const raw5000ByteEventId = '超'.repeat(1700); // 5100 UTF-8 bytes
+    expect(Buffer.byteLength(raw5000ByteEventId, 'utf8')).toBeGreaterThan(GLOBAL_TASK_PG_NOTIFY_MAX_BYTES);
+    memDb.pgNotifies.length = 0;
+    await pod1.notifyPushNotification(db, {
+      userId: 'user-a',
+      eventId: 'evt_delivery_digest_5k',
+      questionEventId: raw5000ByteEventId,
+      title: 'Alpha Box · Huge Question',
+      body: 'Body',
+      notificationType: 'waiting_input',
+      serverId: 'srv-a',
+      session: 'deck_proj_brain',
+      eventType: 'ask.question',
+      ts: 66668,
+    });
+    const notif5kPayload = memDb.pgNotifies.at(-1)!.payload;
+    pod2Frames.length = 0;
+    await pod2.handleNotifyPayload(notif5kPayload, db);
+    const notif5kFrame = pod2Frames.find((f) => f.type === GLOBAL_TASK_MODE_MSG.NOTIFICATION) as Extract<GlobalTaskServerFrame, { type: typeof GLOBAL_TASK_MODE_MSG.NOTIFICATION }>;
+    expect(notif5kFrame.event.questionEventId).toBeUndefined();
+    expect(notif5kFrame.event.questionEventIdHash).toMatch(/^qevt_[0-9a-f]{32}$/);
+
+    memDb.pgNotifies.length = 0;
+    await pod1.notifyAskAnswerResolved(db, {
+      serverId: 'srv-a',
+      ownerUserId: 'user-a',
+      isPrivate: true,
+      item: {
+        sessionName: 'deck_proj_brain',
+        eventId: raw5000ByteEventId,
+        disposition: 'answered',
+        resolvedAt: 66669,
+      },
+    });
+    expect(memDb.pgNotifies).toHaveLength(1);
+    const resolved5kPayload = memDb.pgNotifies[0]!.payload;
+    expect(Buffer.byteLength(resolved5kPayload, 'utf8')).toBeLessThanOrEqual(GLOBAL_TASK_PG_NOTIFY_MAX_BYTES);
+    pod2Frames.length = 0;
+    await pod2.handleNotifyPayload(resolved5kPayload, db);
+    const resolved5kFrame = pod2Frames.find((f) => f.type === ASK_ANSWER_RESOLVED_MSG) as Extract<GlobalTaskServerFrame, { type: typeof ASK_ANSWER_RESOLVED_MSG }>;
+    expect(resolved5kFrame.eventId).toBeUndefined();
+    expect(resolved5kFrame.questionEventIdHash).toBe(notif5kFrame.event.questionEventIdHash);
+    expect(matchesAskQuestionIdentity(
+      { questionEventIdHash: notif5kFrame.event.questionEventIdHash },
+      { questionEventIdHash: resolved5kFrame.questionEventIdHash },
+    )).toBe(true);
+    await pod1.stop();
+    await pod2.stop();
   });
 
   it('round-trips startedAt and endedAt across fleet_snapshot, DB persistence, and legacy null rows', async () => {
@@ -3303,6 +3488,187 @@ describe('global-task-mode server engine', () => {
       (bridge as unknown as { daemonWs: unknown; authenticated: boolean; activeMainSessions: Map<string, unknown> }).daemonWs = null;
       (bridge as unknown as { authenticated: boolean }).authenticated = false;
       (bridge as unknown as { activeMainSessions: Map<string, unknown> }).activeMainSessions.clear();
+    }
+  });
+
+  it('notifyAskAnswerResolved bounds 10KB answers for PG NOTIFY and isolates private and org_oversight recipients', async () => {
+    const hub = new GlobalTaskHub();
+    (hub as unknown as { pgListening: boolean }).pgListening = true;
+
+    const ownerSent: GlobalTaskServerFrame[] = [];
+    const sharedSent: GlobalTaskServerFrame[] = [];
+    const oversightSent: GlobalTaskServerFrame[] = [];
+    const makeSocket = (bucket: GlobalTaskServerFrame[]) => ({
+      readyState: WebSocket.OPEN,
+      send: (raw: string) => { bucket.push(JSON.parse(raw) as GlobalTaskServerFrame); },
+      close: vi.fn(),
+    });
+
+    const clients = (hub as unknown as { clients: Map<unknown, unknown> }).clients;
+    const ownerWs = makeSocket(ownerSent);
+    const sharedWs = makeSocket(sharedSent);
+    const oversightWs = makeSocket(oversightSent);
+    clients.set(ownerWs, {
+      ws: ownerWs,
+      connId: 'c-owner',
+      userId: 'user-owner',
+      db,
+      sessionEpoch: 0,
+      invalidationEpoch: 0,
+      effectiveAclGeneration: 1,
+      latestAclSeq: 1,
+      snapshotSeq: 1,
+      filterRevision: 0,
+      publishedFilterRevision: 0,
+      hasReceivedFilter: true,
+      inFlightSnapshot: null,
+      initialSnapshotSent: true,
+      accessByServer: new Map([['srv-a', { scope: 'full', accessScope: 'owner', shareRole: 'owner' }]]),
+      publishedAccessByServer: new Map([['srv-a', { scope: 'full', accessScope: 'owner', shareRole: 'owner' }]]),
+      mutedServerIds: new Set<string>(),
+      mutedProjectKeys: new Set<string>(),
+      expiryTimer: null,
+      docSubs: new Map(),
+      docSubSeq: new Map(),
+      docSubMutations: new Map(),
+    });
+    clients.set(sharedWs, {
+      ws: sharedWs,
+      connId: 'c-shared',
+      userId: 'user-shared',
+      db,
+      sessionEpoch: 0,
+      invalidationEpoch: 0,
+      effectiveAclGeneration: 1,
+      latestAclSeq: 1,
+      snapshotSeq: 1,
+      filterRevision: 0,
+      publishedFilterRevision: 0,
+      hasReceivedFilter: true,
+      inFlightSnapshot: null,
+      initialSnapshotSent: true,
+      accessByServer: new Map([['srv-a', { scope: 'sessions', accessScope: 'session_share', shareRole: 'participant', allowedBrainSessions: new Set(['deck_pub_brain']), sessionRoles: new Map([['deck_pub_brain', 'participant']]) }]]),
+      publishedAccessByServer: new Map([['srv-a', { scope: 'sessions', accessScope: 'session_share', shareRole: 'participant', allowedBrainSessions: new Set(['deck_pub_brain']), sessionRoles: new Map([['deck_pub_brain', 'participant']]) }]]),
+      mutedServerIds: new Set<string>(),
+      mutedProjectKeys: new Set<string>(),
+      expiryTimer: null,
+      docSubs: new Map(),
+      docSubSeq: new Map(),
+      docSubMutations: new Map(),
+    });
+    clients.set(oversightWs, {
+      ws: oversightWs,
+      connId: 'c-oversight',
+      userId: 'user-oversight',
+      db,
+      sessionEpoch: 0,
+      invalidationEpoch: 0,
+      effectiveAclGeneration: 1,
+      latestAclSeq: 1,
+      snapshotSeq: 1,
+      filterRevision: 0,
+      publishedFilterRevision: 0,
+      hasReceivedFilter: true,
+      inFlightSnapshot: null,
+      initialSnapshotSent: true,
+      accessByServer: new Map([['srv-a', { scope: 'full', accessScope: 'org_oversight', shareRole: 'viewer' }]]),
+      publishedAccessByServer: new Map([['srv-a', { scope: 'full', accessScope: 'org_oversight', shareRole: 'viewer' }]]),
+      mutedServerIds: new Set<string>(),
+      mutedProjectKeys: new Set<string>(),
+      expiryTimer: null,
+      docSubs: new Map(),
+      docSubSeq: new Map(),
+      docSubMutations: new Map(),
+    });
+
+    const spyUserAccess = vi.spyOn(hub as unknown as {
+      collectAuthorizedRecipients: (...args: unknown[]) => Promise<unknown[]>;
+      canDeliverVerifiedRecipient: (...args: unknown[]) => boolean;
+    }, 'collectAuthorizedRecipients').mockResolvedValue([
+      { sub: clients.get(ownerWs), entry: { scope: 'full', accessScope: 'owner', shareRole: 'owner' }, epochKey: '0', invalidationEpoch: 0, effectiveAclGeneration: 1, earliestExpiresAt: null },
+      { sub: clients.get(sharedWs), entry: { scope: 'sessions', accessScope: 'session_share', shareRole: 'participant', sessionRoles: new Map([['deck_pub_brain', 'participant']]) }, epochKey: '0', invalidationEpoch: 0, effectiveAclGeneration: 1, earliestExpiresAt: null },
+      { sub: clients.get(oversightWs), entry: { scope: 'full', accessScope: 'org_oversight', shareRole: 'viewer' }, epochKey: '0', invalidationEpoch: 0, effectiveAclGeneration: 1, earliestExpiresAt: null },
+    ]);
+    const spyCanDeliver = vi.spyOn(hub as unknown as {
+      canDeliverVerifiedRecipient: (...args: unknown[]) => boolean;
+    }, 'canDeliverVerifiedRecipient').mockReturnValue(true);
+
+    // Ensure loadUserAccess returns active owner when verifying isPrivate broadcast.
+    const origQueryOne = db.queryOne;
+    (db as { queryOne: typeof db.queryOne }).queryOne = vi.fn(async (sql: string, params?: unknown[]) => {
+      if (sql.includes('FROM users') && params?.[0] === 'user-owner') {
+        return { id: 'user-owner', status: 'active', role: 'user', disabled_at: null, deleted_at: null, subscription_expires_at: null, force_reauth_at: null };
+      }
+      return origQueryOne(sql, params);
+    });
+
+    try {
+      // 1. Oversized 10KB answer omits `answer` entirely in PG NOTIFY (never emits a truncated answer)
+      //    while keeping all locating metadata intact and strictly <= GLOBAL_TASK_PG_NOTIFY_MAX_BYTES.
+      memDb.pgNotifies.length = 0;
+      const hugeAnswer = '答'.repeat(4000); // > 12KB UTF-8
+      await hub.notifyAskAnswerResolved(db, {
+        serverId: 'srv-a',
+        ownerUserId: 'user-owner',
+        isPrivate: false,
+        item: {
+          sessionName: 'deck_pub_brain',
+          toolUseId: 'toolu_big_1',
+          eventId: 'evt_big_1',
+          answer: hugeAnswer,
+          disposition: 'answered',
+          resolvedAt: 9999,
+        },
+      });
+      expect(memDb.pgNotifies).toHaveLength(1);
+      expect(memDb.pgNotifies[0]!.channel).toBe(GLOBAL_TASK_NOTIFY_CHANNEL);
+      expect(Buffer.byteLength(memDb.pgNotifies[0]!.payload, 'utf8')).toBeLessThanOrEqual(GLOBAL_TASK_PG_NOTIFY_MAX_BYTES);
+      const parsedNotify = JSON.parse(memDb.pgNotifies[0]!.payload) as { item: Record<string, unknown> };
+      expect('answer' in parsedNotify.item).toBe(false);
+
+      // Replaying via handleNotifyPayload reaches owner + direct session_share, NEVER org_oversight without direct share.
+      await hub.handleNotifyPayload(memDb.pgNotifies[0]!.payload, db);
+      expect(ownerSent).toHaveLength(1);
+      expect(sharedSent).toHaveLength(1);
+      expect(oversightSent).toHaveLength(0);
+      expect(ownerSent[0]).toMatchObject({
+        type: ASK_ANSWER_RESOLVED_MSG,
+        serverId: 'srv-a',
+        sessionName: 'deck_pub_brain',
+        toolUseId: 'toolu_big_1',
+        eventId: 'evt_big_1',
+        disposition: 'answered',
+        resolvedAt: 9999,
+      });
+      expect('answer' in (ownerSent[0] as unknown as Record<string, unknown>)).toBe(false);
+
+      // 2. isPrivate=true delivers ONLY to owner, never shared or org_oversight.
+      ownerSent.length = 0;
+      sharedSent.length = 0;
+      oversightSent.length = 0;
+      memDb.pgNotifies.length = 0;
+      await hub.notifyAskAnswerResolved(db, {
+        serverId: 'srv-a',
+        ownerUserId: 'user-owner',
+        isPrivate: true,
+        item: {
+          sessionName: 'deck_priv_brain',
+          toolUseId: 'toolu_priv_1',
+          eventId: 'evt_priv_1',
+          disposition: 'answered',
+          resolvedAt: 10000,
+        },
+      });
+      expect(memDb.pgNotifies).toHaveLength(1);
+      await hub.handleNotifyPayload(memDb.pgNotifies[0]!.payload, db);
+      expect(ownerSent).toHaveLength(1);
+      expect(sharedSent).toHaveLength(0);
+      expect(oversightSent).toHaveLength(0);
+    } finally {
+      spyUserAccess.mockRestore();
+      spyCanDeliver.mockRestore();
+      (db as { queryOne: typeof db.queryOne }).queryOne = origQueryOne;
+      await hub.stop();
     }
   });
 });

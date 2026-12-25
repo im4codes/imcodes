@@ -1215,7 +1215,8 @@ describe('inline ^ controlled-node paste filtering', () => {
       fireEvent.input(input);
       expect(view.container.querySelector('.controls-machine-picker')).toBeTruthy();
       fireEvent.keyDown(input, { key: 'Enter' });
-      expect(input.textContent).toBe(`看看^^(${CONTROLLED_NODE_ID_MAX})-(Offline Node)`);
+      expect(readComposerElementText(input)).toBe(`看看^^(${CONTROLLED_NODE_ID_MAX})-(Offline Node)`);
+      expect(input.querySelector('.composer-token-chip.chat-remote-desktop-chip')).toBeTruthy();
       expect(view.container.querySelector('.controls-machine-picker')).toBeNull();
 
       // CJK-adjacent ASCII `^` opens picker
@@ -1506,7 +1507,8 @@ describe('inline ^ controlled-node paste filtering', () => {
       const skillOpts = document.body.querySelectorAll('[data-skill-name="deploy"]');
       expect(skillOpts).toHaveLength(2);
       fireEvent.click(skillOpts[0]);
-      expect(input.textContent).toBe('run $$(deploy@project/deploy) ');
+      expect(readComposerElementText(input)).toBe('run $$(deploy@project/deploy) ');
+      expect(input.querySelector('.composer-token-chip.chat-skill-chip')).toBeTruthy();
     } finally {
       (document as any).execCommand = origExecCommand;
       apiFetchMock.mockResolvedValue({ data: { history: [], sessionHistory: {}, commands: [], phrases: [] } });
@@ -2136,7 +2138,9 @@ describe('mobile composer focus dual-row quick triggers', () => {
       const pre = document.createRange();
       pre.selectNodeContents(el);
       pre.setEnd(r.startContainer, r.startOffset);
-      return pre.toString().length;
+      const holder = document.createElement('div');
+      holder.appendChild(pre.cloneContents());
+      return readComposerElementText(holder, { preserveEditingLines: true }).length;
     };
     const clickTrigger = (toolbar: Element, key: string) => {
       const btn = toolbar.querySelector<HTMLButtonElement>(`[data-quick-trigger="${key}"]`)!;
@@ -2257,7 +2261,7 @@ describe('mobile composer focus dual-row quick triggers', () => {
         setDraftAndCaret(input, 'Before After', 7);
         clickTrigger(toolbar, tc.trigger);
         await tc.select();
-        expect(input.textContent, tc.name).toBe(tc.expected);
+        expect(readComposerElementText(input), tc.name).toBe(tc.expected);
         expect(readCaret(input), `${tc.name} caret`).toBe(tc.expectedCaret);
       }
 
@@ -2295,7 +2299,7 @@ describe('mobile composer focus dual-row quick triggers', () => {
       fireEvent.input(input);
       await waitFor(() => expect(container.querySelector('[data-skill-name="review"]')).toBeTruthy());
       fireEvent.click(container.querySelector('[data-skill-name="review"]')!);
-      expect(input.textContent).toBe('Budget $100 $$(review@project) ');
+      expect(readComposerElementText(input)).toBe('Budget $100 $$(review@project) ');
 
       setDraftAndCaret(input, 'Mail user@example.com', 21);
       clickTrigger(toolbar, 'at');
@@ -2496,7 +2500,7 @@ describe('mobile composer focus dual-row quick triggers', () => {
         expect(container.querySelector('[data-cloud-doc-id="cdoc_2"]')).toBeNull();
       });
       fireEvent.mouseDown(container.querySelector('[data-cloud-doc-id="cdoc_1"]')!);
-      expect(input.textContent).toBe('Before [CloudDoc: Spec.md | id=cdoc_1] After');
+      expect(readComposerElementText(input)).toBe('Before [CloudDoc: Spec.md | id=cdoc_1] After');
 
       // 4. % task pair live search (mid-draft)
       setDraftAndCaret(input, 'Before After', 7);
@@ -2573,7 +2577,9 @@ describe('mobile composer focus dual-row quick triggers', () => {
       const pre = document.createRange();
       pre.selectNodeContents(el);
       pre.setEnd(r.startContainer, r.startOffset);
-      return pre.toString().length;
+      const holder = document.createElement('div');
+      holder.appendChild(pre.cloneContents());
+      return readComposerElementText(holder, { preserveEditingLines: true }).length;
     };
     const typeCharByChar = (el: HTMLDivElement, chars: string) => {
       for (const ch of chars) {
@@ -2625,7 +2631,7 @@ describe('mobile composer focus dual-row quick triggers', () => {
       setDraftAndCaret(input, input.textContent ?? '', (input.textContent ?? '').length);
       document.dispatchEvent(new Event('selectionchange'));
       fireEvent.mouseDown(container.querySelector('[data-cloud-doc-id="cdoc_1"]')!);
-      expect(input.textContent).toBe('Before [CloudDoc: Spec.md | id=cdoc_1] After');
+      expect(readComposerElementText(input)).toBe('Before [CloudDoc: Spec.md | id=cdoc_1] After');
 
       // P0 #1b: empty query switch after moving caret away cleans bare & cleanly.
       setDraftAndCaret(input, 'Before After', 7);
@@ -2647,7 +2653,7 @@ describe('mobile composer focus dual-row quick triggers', () => {
       await waitFor(() => expect(container.querySelector('[data-cloud-doc-id="cdoc_2"]')).toBeNull());
       window.getSelection()?.removeAllRanges();
       fireEvent.mouseDown(container.querySelector('[data-cloud-doc-id="cdoc_1"]')!);
-      expect(input.textContent).toBe('Before [CloudDoc: Spec.md | id=cdoc_1] After');
+      expect(readComposerElementText(input)).toBe('Before [CloudDoc: Spec.md | id=cdoc_1] After');
 
       // P0 #2: typed /model two-stage preserves suffix for both "/mo| After" and "/mo|After".
       setDraftAndCaret(input, '/mo After', 3);
@@ -2679,21 +2685,21 @@ describe('mobile composer focus dual-row quick triggers', () => {
       typeCharByChar(input, ';dep');
       expect(container.querySelector('[data-alias-name="deploy-key"]')).toBeTruthy();
       fireEvent.mouseDown(container.querySelector('[data-alias-name="deploy-key"]')!);
-      expect(input.textContent).toBe('Before ;;(deploy-key) After ;tail');
+      expect(readComposerElementText(input)).toBe('Before ;;(deploy-key) After ;tail');
 
       // P0 #3c: mid-draft typed ^off replaces ONLY ^off and preserves trailing ^tail.
       setDraftAndCaret(input, 'Before After ^tail', 7);
       typeCharByChar(input, '^off');
       expect(container.querySelector(`[data-machine-node-id="${CONTROLLED_NODE_ID_MAX}"]`)).toBeTruthy();
       fireEvent.mouseDown(container.querySelector(`[data-machine-node-id="${CONTROLLED_NODE_ID_MAX}"]`)!);
-      expect(input.textContent).toBe(`Before ^^(${CONTROLLED_NODE_ID_MAX})-(Offline Node) After ^tail`);
+      expect(readComposerElementText(input)).toBe(`Before ^^(${CONTROLLED_NODE_ID_MAX})-(Offline Node) After ^tail`);
 
       // P0 #3d: mid-draft typed $re replaces ONLY $re and preserves trailing $tail.
       setDraftAndCaret(input, 'Before After $tail', 7);
       typeCharByChar(input, '$re');
       expect(container.querySelector('[data-skill-name="review"]')).toBeTruthy();
       fireEvent.click(container.querySelector('[data-skill-name="review"]')!);
-      expect(input.textContent).toBe('Before $$(review@project) After $tail');
+      expect(readComposerElementText(input)).toBe('Before $$(review@project) After $tail');
 
       // P0 #4a: character-by-character typing email@host.com closes @ picker immediately after '@h'.
       setDraftAndCaret(input, ' ', 0);

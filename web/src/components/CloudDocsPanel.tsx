@@ -79,7 +79,9 @@ export type CloudDocsTypeFilter = 'all' | 'word' | 'cell' | 'slide' | 'pdf';
 export interface CloudDocsPanelProps {
   onClose?: () => void;
   onCloseMobilePanel?: () => void;
+  onMinimize?: () => void;
   onPreviewActiveChange?: (active: boolean) => void;
+  onPreviewTitleChange?: (title: string | null) => void;
   initialTab?: CloudDocsTab;
   standalone?: boolean;
   initialFolderId?: string | null;
@@ -251,6 +253,14 @@ function CloseIcon({ size = 14 }: { size?: number }) {
   return (
     <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
       <path d="M6 6l12 12M18 6 6 18" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+    </svg>
+  );
+}
+
+function MinimizeIcon({ size = 14 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <path d="M6 10l6 6 6-6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
     </svg>
   );
 }
@@ -514,7 +524,9 @@ function resolveNextAiIndexMode(mode: CloudDocAiIndexMode, autoMatched: boolean)
 export function CloudDocsPanel({
   onClose,
   onCloseMobilePanel,
+  onMinimize,
   onPreviewActiveChange,
+  onPreviewTitleChange,
   initialTab = 'recent',
   standalone = false,
   initialFolderId = null,
@@ -636,6 +648,15 @@ export function CloudDocsPanel({
   useEffect(() => () => {
     onPreviewActiveChange?.(false);
   }, [onPreviewActiveChange]);
+  const activePreviewTitle = !isAccountScopeTransitionPending && previewTarget
+    ? (previewTarget.kind === 'cloud_doc' ? previewTarget.name : previewTarget.title)
+    : null;
+  useEffect(() => {
+    onPreviewTitleChange?.(activePreviewTitle);
+  }, [onPreviewTitleChange, activePreviewTitle]);
+  useEffect(() => () => {
+    onPreviewTitleChange?.(null);
+  }, [onPreviewTitleChange]);
   useEffect(() => {
     if (!previewMoreMenuOpen || typeof document === 'undefined') return;
     const handlePointerDown = (e: PointerEvent) => {
@@ -3545,6 +3566,21 @@ export function CloudDocsPanel({
                     </div>
                   )}
                 </div>
+              )}
+              {onMinimize && (
+                <button
+                  type="button"
+                  class="cloud-docs-btn"
+                  data-testid="cloud-docs-preview-minimize"
+                  aria-label={t('window.minimize', 'Minimize')}
+                  title={t('window.minimize', 'Minimize')}
+                  onClick={() => {
+                    setPreviewMoreMenuOpen(false);
+                    onMinimize();
+                  }}
+                >
+                  <MinimizeIcon />
+                </button>
               )}
               {(onCloseMobilePanel || onClose) && (
                 <button

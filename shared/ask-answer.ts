@@ -7,6 +7,8 @@
 // `command.ack` describing the outcome, so a lost / refused answer is never
 // presented to the user as delivered.
 
+import { ASK_QUESTION_EVENT_ID_MAX_BYTES } from './push-notifications.js';
+
 export const ASK_ANSWER_COMMAND = 'ask.answer' as const;
 
 /** Wire command to explicitly cancel an active inline AskUserQuestion card. */
@@ -30,6 +32,44 @@ export function resolveAskQuestionKey(toolUseId?: string, eventId?: string): str
   if (tid) return tid;
   const eid = typeof eventId === 'string' ? eventId.trim() : '';
   return eid ? `event:${eid}` : undefined;
+}
+
+const askQuestionUtf8Encoder = new TextEncoder();
+
+export interface AskQuestionIdentityLike {
+  toolUseId?: string | null;
+  eventId?: string | null;
+  questionEventIdHash?: string | null;
+}
+
+/**
+ * Strict identity matcher for interactive ask.question notifications/banners.
+ * Rejects conflicts when both sides provide comparable `toolUseId`, raw `questionEventId`,
+ * or bounded `questionEventIdHash`, and accepts a single-ID match only when the other ID
+ * is absent on at least one side. Never pass a delivery dedup `eventId` as `eventId`.
+ */
+export function matchesAskQuestionIdentity(
+  candidate: AskQuestionIdentityLike,
+  target: AskQuestionIdentityLike,
+): boolean {
+  const cTool = typeof candidate.toolUseId === 'string' ? candidate.toolUseId.trim() : '';
+  const tTool = typeof target.toolUseId === 'string' ? target.toolUseId.trim() : '';
+  const cEvent = typeof candidate.eventId === 'string' ? candidate.eventId.trim() : '';
+  const tEvent = typeof target.eventId === 'string' ? target.eventId.trim() : '';
+  const cHash = typeof candidate.questionEventIdHash === 'string' ? candidate.questionEventIdHash.trim() : '';
+  const tHash = typeof target.questionEventIdHash === 'string' ? target.questionEventIdHash.trim() : '';
+  if (cTool && tTool && cTool !== tTool) return false;
+  if (cEvent && tEvent && cEvent !== tEvent) return false;
+  if (cHash && tHash && cHash !== tHash) return false;
+  if (cHash && !cEvent && tEvent && !tHash && askQuestionUtf8Encoder.encode(tEvent).length <= ASK_QUESTION_EVENT_ID_MAX_BYTES) {
+    return false;
+  }
+  if (tHash && !tEvent && cEvent && !cHash && askQuestionUtf8Encoder.encode(cEvent).length <= ASK_QUESTION_EVENT_ID_MAX_BYTES) {
+    return false;
+  }
+  const matchesTool = Boolean(cTool && tTool && cTool === tTool);
+  const matchesEvent = Boolean((cEvent && tEvent && cEvent === tEvent) || (cHash && tHash && cHash === tHash));
+  return matchesTool || matchesEvent;
 }
 
 /** Daemon advertises it acks `ask.answer` commands that carry a `commandId`. */
@@ -104,6 +144,7 @@ export interface AskAnswerResolvedItem {
   sessionName: string;
   toolUseId?: string;
   eventId?: string;
+  questionEventIdHash?: string;
   answer?: string;
   disposition: AskQuestionResolvedDisposition;
   resolvedAt: number;

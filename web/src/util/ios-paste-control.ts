@@ -19,9 +19,24 @@ export interface NativePasteSyncParams {
   disabled: boolean;
   /** `'claim'` transfers ownership; `'refresh'` updates active/unowned state without preempting another owner. */
   intent?: NativePasteSyncIntent;
+  /** When `true`, bypasses the local `lastConfirmedKey` dedupe cache (e.g. foreground resume). */
+  force?: boolean;
 }
 
-export type NativePasteSyncBridgePayload = Omit<NativePasteSyncParams, 'intent'>;
+export type NativePasteSyncBridgePayload = Omit<NativePasteSyncParams, 'intent' | 'force'>;
+
+export interface RawNativeOverlayStateEvent {
+  currentOwnerId?: string | null;
+  stateVersion?: number;
+  reason?: 'willResignActive' | 'didEnterBackground' | 'didBecomeActive' | string;
+}
+
+export interface HideIosPasteOverlayOptions {
+  /** Preserve an already-started native paste read across transient blur/resign interruption. */
+  preserveInFlight?: boolean;
+  /** Keep the preferred resume owner when temporarily hidden (e.g. `document.visibilityState === 'hidden'`). */
+  preservePreferredOwner?: boolean;
+}
 
 export interface RawNativePasteEvent {
   ownerId?: string;
@@ -44,13 +59,14 @@ export interface NativePasteControlPluginContract extends Plugin {
     ok?: boolean;
     visible?: boolean;
     supported?: boolean;
+    suspended?: boolean;
     ownerId?: string;
     currentOwnerId?: string | null;
     stateVersion?: number;
     scopeEpoch?: number;
     pasteSeq?: number;
   }>;
-  hideOverlay(options?: { ownerId?: string }): Promise<{
+  hideOverlay(options?: { ownerId?: string; preserveInFlight?: boolean }): Promise<{
     ok?: boolean;
     currentOwnerId?: string | null;
     stateVersion?: number;
@@ -59,15 +75,21 @@ export interface NativePasteControlPluginContract extends Plugin {
     eventName: 'nativePaste',
     listenerFunc: (payload: RawNativePasteEvent) => void,
   ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: 'overlayStateChanged',
+    listenerFunc: (payload: RawNativeOverlayStateEvent) => void,
+  ): Promise<PluginListenerHandle>;
 }
 
 export interface PasteOwnerChangeMeta {
   releasedOwnerId?: string;
+  reason?: string;
 }
 
 interface PasteConsumerEntry {
   onPaste: (event: ParsedNativePasteEvent) => void;
   onOwnerChange: (confirmedOwnerId: string | null, meta?: PasteOwnerChangeMeta) => void;
+  onResyncRequested?: (reason?: string) => void;
 }
 
 const NATIVE_PASTE_CONTROL_PLUGIN_NAME = 'NativePasteControl';
@@ -79,11 +101,16 @@ const DEFAULT_LIGHT_FG = 'rgb(30, 41, 59)';
 let cachedPluginPromise: Promise<NativePasteControlPluginContract | null> | null = null;
 let cachedSupportedPromise: Promise<boolean> | null = null;
 let sharedListenerHandle: PluginListenerHandle | null = null;
+let sharedStateListenerHandle: PluginListenerHandle | null = null;
 let sharedListenerPromise: Promise<boolean> | null = null;
 let sharedListenerReady = false;
 let confirmedOwnerId: string | null = null;
 let pendingOwnerId: string | null = null;
 let nativeMountedOwnerId: string | null = null;
+let preferredResumeOwnerId: string | null = null;
+let nativeLifecycleSuspended = false;
+let stateListenerEpoch = 0;
+let lifecycleTransitionSeq = 0;
 let lastConfirmedKey: string | null = null;
 let globalSyncSeq = 0;
 let nativeBridgeOpSeq = 0;
@@ -226,9 +253,12 @@ async function getNativePasteControlPlugin(): Promise<NativePasteControlPluginCo
       return {
         isSupported: () => raw.isSupported(),
         syncOverlay: (options: NativePasteSyncBridgePayload) => raw.syncOverlay(options),
-        hideOverlay: (options?: { ownerId?: string }) => raw.hideOverlay(options),
-        addListener: (eventName: 'nativePaste', listenerFunc: (payload: RawNativePasteEvent) => void) => (
-          raw.addListener(eventName, listenerFunc)
+        hideOverlay: (options?: { ownerId?: string; preserveInFlight?: boolean }) => raw.hideOverlay(options),
+        addListener: (
+          eventName: 'nativePaste' | 'overlayStateChanged',
+          listenerFunc: ((payload: RawNativePasteEvent) => void) | ((payload: RawNativeOverlayStateEvent) => void),
+        ) => (
+          raw.addListener(eventName as 'nativePaste', listenerFunc as (payload: RawNativePasteEvent) => void)
         ),
       } as NativePasteControlPluginContract;
     } catch {
@@ -245,6 +275,94 @@ function broadcastConfirmedOwner(nextOwnerId: string | null, meta?: PasteOwnerCh
   }
 }
 
+function broadcastResyncRequested(reason?: string): void {
+  for (const consumer of pasteConsumers.values()) {
+    consumer.onResyncRequested?.(reason);
+  }
+}
+
+function getActivePreferredResumeOwnerId(): string | null {
+  if (preferredResumeOwnerId === null) return null;
+  if (pasteConsumers.size === 0 || pasteConsumers.has(preferredResumeOwnerId)) {
+    return preferredResumeOwnerId;
+  }
+  return null;
+}
+
+function handleNativeOverlayStateEvent(raw: unknown): void {
+  if (!raw || typeof raw !== 'object') return;
+  const candidate = raw as RawNativeOverlayStateEvent;
+  const hasVersion = typeof candidate.stateVersion === 'number' && Number.isFinite(candidate.stateVersion);
+  if (hasVersion && (candidate.stateVersion as number) < lastNativeStateVersion) {
+    return;
+  }
+  const ver = hasVersion ? (candidate.stateVersion as number) : undefined;
+  const reason = typeof candidate.reason === 'string' ? candidate.reason : undefined;
+  const hasExplicitOwner = 'currentOwnerId' in candidate;
+  const explicitOwner = typeof candidate.currentOwnerId === 'string' && candidate.currentOwnerId.trim()
+    ? candidate.currentOwnerId.trim()
+    : null;
+
+  if (reason === 'didBecomeActive') {
+    lifecycleTransitionSeq += 1;
+    nativeLifecycleSuspended = false;
+    if (ver !== undefined) {
+      lastNativeStateVersion = ver;
+    }
+    if (hasExplicitOwner && explicitOwner !== null) {
+      preferredResumeOwnerId = explicitOwner;
+    }
+    if (hasExplicitOwner && explicitOwner === null) {
+      const hadState = confirmedOwnerId !== null
+        || pendingOwnerId !== null
+        || nativeMountedOwnerId !== null
+        || lastConfirmedKey !== null;
+      if (hadState) {
+        globalSyncSeq += 1;
+        confirmedOwnerId = null;
+        pendingOwnerId = null;
+        nativeMountedOwnerId = null;
+        lastConfirmedKey = null;
+        broadcastConfirmedOwner(null, { reason });
+      }
+    } else {
+      lastConfirmedKey = null;
+    }
+    broadcastResyncRequested(reason);
+    return;
+  }
+
+  if (hasExplicitOwner && explicitOwner === null) {
+    if (reason === 'willResignActive' || reason === 'didEnterBackground') {
+      lifecycleTransitionSeq += 1;
+      nativeLifecycleSuspended = true;
+      const priorOwner = confirmedOwnerId ?? pendingOwnerId ?? nativeMountedOwnerId;
+      if (priorOwner !== null) {
+        preferredResumeOwnerId = priorOwner;
+      }
+    }
+    const opSeq = ++nativeBridgeOpSeq;
+    settleNativeOverlayResponse(
+      { currentOwnerId: null, stateVersion: ver },
+      { opSeq, kind: 'hide' },
+    );
+    globalSyncSeq += 1;
+    confirmedOwnerId = null;
+    pendingOwnerId = null;
+    lastConfirmedKey = null;
+    broadcastConfirmedOwner(null, reason ? { reason } : undefined);
+    return;
+  }
+
+  if (ver !== undefined && hasExplicitOwner) {
+    const opSeq = ++nativeBridgeOpSeq;
+    settleNativeOverlayResponse(
+      { currentOwnerId: explicitOwner, stateVersion: ver },
+      { opSeq, kind: 'sync', ownerId: explicitOwner ?? undefined, confirmedMount: explicitOwner !== null },
+    );
+  }
+}
+
 async function ensureSharedNativePasteListener(): Promise<boolean> {
   if (sharedListenerReady && sharedListenerHandle) return true;
   if (sharedListenerPromise) return sharedListenerPromise;
@@ -255,6 +373,15 @@ async function ensureSharedNativePasteListener(): Promise<boolean> {
       sharedListenerReady = false;
       return false;
     }
+    let stateHandle: PluginListenerHandle | null = null;
+    try {
+      stateHandle = await plugin.addListener('overlayStateChanged', (raw) => {
+        handleNativeOverlayStateEvent(raw);
+      });
+    } catch {
+      // Older native iOS binaries or mocks may not expose `overlayStateChanged`; keep `nativePaste` functional.
+      stateHandle = null;
+    }
     try {
       const handle = await plugin.addListener('nativePaste', (raw) => {
         const parsed = parseNativePasteEvent(raw);
@@ -263,16 +390,24 @@ async function ensureSharedNativePasteListener(): Promise<boolean> {
       });
       if (pasteConsumers.size === 0) {
         void Promise.resolve(handle.remove()).catch(() => {});
+        if (stateHandle) void Promise.resolve(stateHandle.remove()).catch(() => {});
         sharedListenerHandle = null;
+        sharedStateListenerHandle = null;
         sharedListenerPromise = null;
         sharedListenerReady = false;
+        stateListenerEpoch += 1;
+        lifecycleTransitionSeq += 1;
+        nativeLifecycleSuspended = false;
         return false;
       }
       sharedListenerHandle = handle;
+      sharedStateListenerHandle = stateHandle;
       sharedListenerReady = true;
       return true;
     } catch {
+      if (stateHandle) void Promise.resolve(stateHandle.remove()).catch(() => {});
       sharedListenerHandle = null;
+      sharedStateListenerHandle = null;
       sharedListenerPromise = null;
       sharedListenerReady = false;
       return false;
@@ -288,12 +423,20 @@ export function resetIosPasteControlStateForTests(): void {
   if (sharedListenerHandle) {
     void Promise.resolve(sharedListenerHandle.remove()).catch(() => {});
   }
+  if (sharedStateListenerHandle) {
+    void Promise.resolve(sharedStateListenerHandle.remove()).catch(() => {});
+  }
   sharedListenerHandle = null;
+  sharedStateListenerHandle = null;
   sharedListenerPromise = null;
   sharedListenerReady = false;
   confirmedOwnerId = null;
   pendingOwnerId = null;
   nativeMountedOwnerId = null;
+  preferredResumeOwnerId = null;
+  nativeLifecycleSuspended = false;
+  stateListenerEpoch += 1;
+  lifecycleTransitionSeq += 1;
   lastConfirmedKey = null;
   globalSyncSeq += 1;
   nativeBridgeOpSeq = 0;
@@ -564,7 +707,12 @@ export function registerIosPasteConsumer(
     readyPromise,
     unregister: () => {
       pasteConsumers.delete(ownerId);
-      if (confirmedOwnerId === ownerId || pendingOwnerId === ownerId || nativeMountedOwnerId === ownerId) {
+      if (
+        confirmedOwnerId === ownerId
+        || pendingOwnerId === ownerId
+        || nativeMountedOwnerId === ownerId
+        || preferredResumeOwnerId === ownerId
+      ) {
         void hideIosPasteOverlay(ownerId);
       }
       if (pasteConsumers.size === 0) {
@@ -573,17 +721,34 @@ export function registerIosPasteConsumer(
           sharedListenerHandle = null;
           void Promise.resolve(handle.remove()).catch(() => {});
         }
+        if (sharedStateListenerHandle) {
+          const stateHandle = sharedStateListenerHandle;
+          sharedStateListenerHandle = null;
+          void Promise.resolve(stateHandle.remove()).catch(() => {});
+        }
         sharedListenerPromise = null;
         sharedListenerReady = false;
+        stateListenerEpoch += 1;
+        lifecycleTransitionSeq += 1;
+        nativeLifecycleSuspended = false;
       }
     },
   };
 }
 
+export function isIosPasteLifecycleSuspended(): boolean {
+  return nativeLifecycleSuspended;
+}
+
 export function canSyncIosPasteOverlay(ownerId: string, intent: NativePasteSyncIntent = 'claim'): boolean {
   const trimmed = ownerId.trim();
   if (!trimmed) return false;
+  if (nativeLifecycleSuspended) return false;
   if (intent === 'claim') return true;
+  const preferred = getActivePreferredResumeOwnerId();
+  if (preferred !== null && preferred !== trimmed) {
+    return false;
+  }
   return (confirmedOwnerId === null || confirmedOwnerId === trimmed)
     && (pendingOwnerId === null || pendingOwnerId === trimmed)
     && (nativeMountedOwnerId === null || nativeMountedOwnerId === trimmed);
@@ -604,10 +769,16 @@ export async function syncIosPasteOverlay(params: NativePasteSyncParams): Promis
     return false;
   }
 
+  if (nativeLifecycleSuspended) {
+    return false;
+  }
+
   const intent: NativePasteSyncIntent = params.intent ?? 'claim';
+  const preferredBeforeAwait = getActivePreferredResumeOwnerId();
   if (
     intent === 'refresh'
-    && ((confirmedOwnerId !== null && confirmedOwnerId !== ownerId)
+    && ((preferredBeforeAwait !== null && preferredBeforeAwait !== ownerId)
+      || (confirmedOwnerId !== null && confirmedOwnerId !== ownerId)
       || (pendingOwnerId !== null && pendingOwnerId !== ownerId)
       || (nativeMountedOwnerId !== null && nativeMountedOwnerId !== ownerId))
   ) {
@@ -628,8 +799,9 @@ export async function syncIosPasteOverlay(params: NativePasteSyncParams): Promis
     foregroundColor: params.foregroundColor,
     disabled: params.disabled,
   };
+  const force = params.force === true;
   const key = JSON.stringify(rounded);
-  if (confirmedOwnerId === ownerId && pendingOwnerId === null && lastConfirmedKey === key) {
+  if (!force && confirmedOwnerId === ownerId && pendingOwnerId === null && lastConfirmedKey === key) {
     return true;
   }
 
@@ -643,9 +815,15 @@ export async function syncIosPasteOverlay(params: NativePasteSyncParams): Promis
     return false;
   }
 
+  if (nativeLifecycleSuspended) {
+    return false;
+  }
+
+  const preferredAfterAwait = getActivePreferredResumeOwnerId();
   if (
     intent === 'refresh'
-    && ((confirmedOwnerId !== null && confirmedOwnerId !== ownerId)
+    && ((preferredAfterAwait !== null && preferredAfterAwait !== ownerId)
+      || (confirmedOwnerId !== null && confirmedOwnerId !== ownerId)
       || (pendingOwnerId !== null && pendingOwnerId !== ownerId)
       || (nativeMountedOwnerId !== null && nativeMountedOwnerId !== ownerId))
   ) {
@@ -654,7 +832,12 @@ export async function syncIosPasteOverlay(params: NativePasteSyncParams): Promis
 
   const reqSeq = ++globalSyncSeq;
   const opSeq = ++nativeBridgeOpSeq;
+  const callListenerEpoch = stateListenerEpoch;
+  const callLifecycleSeq = lifecycleTransitionSeq;
   pendingOwnerId = ownerId;
+  if (intent === 'claim') {
+    preferredResumeOwnerId = ownerId;
+  }
   // Clear prior confirmation immediately when transferring ownership away from a previous owner,
   // while preserving `nativeMountedOwnerId` until the new owner actually succeeds in native UIKit.
   if (confirmedOwnerId !== null && confirmedOwnerId !== ownerId) {
@@ -665,7 +848,17 @@ export async function syncIosPasteOverlay(params: NativePasteSyncParams): Promis
 
   try {
     const res = await plugin.syncOverlay(rounded);
+    const hasVer = typeof res?.stateVersion === 'number' && Number.isFinite(res.stateVersion);
+    const isFreshReceipt = !hasVer || (res!.stateVersion as number) >= lastNativeStateVersion;
     const confirmed = Boolean(res && res.ok !== false && res.visible === true);
+    if (
+      res?.suspended === true
+      && isFreshReceipt
+      && callListenerEpoch === stateListenerEpoch
+      && callLifecycleSeq === lifecycleTransitionSeq
+    ) {
+      nativeLifecycleSuspended = true;
+    }
     settleNativeOverlayResponse(res, {
       opSeq,
       kind: 'sync',
@@ -691,10 +884,14 @@ export async function syncIosPasteOverlay(params: NativePasteSyncParams): Promis
     if (!confirmed || (pasteConsumers.size > 0 && !pasteConsumers.has(ownerId))) {
       confirmedOwnerId = null;
       lastConfirmedKey = null;
+      if (res?.suspended !== true && preferredResumeOwnerId === ownerId) {
+        preferredResumeOwnerId = null;
+      }
       broadcastConfirmedOwner(null);
       return false;
     }
     confirmedOwnerId = ownerId;
+    preferredResumeOwnerId = ownerId;
     lastConfirmedKey = key;
     broadcastConfirmedOwner(ownerId);
     return true;
@@ -713,14 +910,20 @@ export async function syncIosPasteOverlay(params: NativePasteSyncParams): Promis
  * Hide the native UIPasteControl overlay. When `ownerId` is provided, hiding only applies
  * if that composer currently owns, has an in-flight sync for, or still holds the mounted native overlay.
  */
-export async function hideIosPasteOverlay(ownerId?: string): Promise<void> {
+export async function hideIosPasteOverlay(
+  ownerId?: string,
+  options?: HideIosPasteOverlayOptions,
+): Promise<void> {
+  const preserveInFlight = options?.preserveInFlight === true;
+  const keepPreferredOwner = preserveInFlight || options?.preservePreferredOwner === true;
   let releasedOwnerId: string | undefined;
   const opSeq = ++nativeBridgeOpSeq;
   if (ownerId !== undefined) {
     const ownsConfirmed = confirmedOwnerId === ownerId;
     const ownsPending = pendingOwnerId === ownerId;
     const ownsMounted = nativeMountedOwnerId === ownerId;
-    if (!ownsConfirmed && !ownsPending && !ownsMounted) {
+    const ownsPreferred = !keepPreferredOwner && preferredResumeOwnerId === ownerId;
+    if (!ownsConfirmed && !ownsPending && !ownsMounted && !ownsPreferred) {
       return;
     }
     releasedOwnerId = ownerId;
@@ -731,36 +934,43 @@ export async function hideIosPasteOverlay(ownerId?: string): Promise<void> {
     lastFallbackHideSeqByOwner.set(ownerId, Math.max(prevClear, opSeq));
     if (ownsPending) pendingOwnerId = null;
     if (ownsMounted) nativeMountedOwnerId = null;
+    if (ownsPreferred) preferredResumeOwnerId = null;
+    const meta = keepPreferredOwner ? undefined : { releasedOwnerId };
     if (ownsConfirmed) {
       confirmedOwnerId = null;
       lastConfirmedKey = null;
-      broadcastConfirmedOwner(null, { releasedOwnerId });
-    } else if (ownsMounted && confirmedOwnerId === null && pendingOwnerId === null) {
-      broadcastConfirmedOwner(null, { releasedOwnerId });
+      broadcastConfirmedOwner(null, meta);
+    } else if ((ownsMounted || ownsPreferred) && confirmedOwnerId === null && pendingOwnerId === null) {
+      broadcastConfirmedOwner(null, meta);
     }
   } else {
     if (
       confirmedOwnerId === null
       && pendingOwnerId === null
       && nativeMountedOwnerId === null
+      && (keepPreferredOwner || preferredResumeOwnerId === null)
       && lastConfirmedKey === null
     ) {
       return;
     }
-    releasedOwnerId = confirmedOwnerId ?? nativeMountedOwnerId ?? pendingOwnerId ?? undefined;
+    releasedOwnerId = confirmedOwnerId ?? nativeMountedOwnerId ?? pendingOwnerId ?? preferredResumeOwnerId ?? undefined;
     globalSyncSeq += 1;
     lastFallbackGlobalHideSeq = Math.max(lastFallbackGlobalHideSeq, opSeq);
     confirmedOwnerId = null;
     pendingOwnerId = null;
     nativeMountedOwnerId = null;
+    if (!keepPreferredOwner) preferredResumeOwnerId = null;
     lastConfirmedKey = null;
-    broadcastConfirmedOwner(null, releasedOwnerId ? { releasedOwnerId } : undefined);
+    broadcastConfirmedOwner(null, !keepPreferredOwner && releasedOwnerId ? { releasedOwnerId } : undefined);
   }
 
   const plugin = await getNativePasteControlPlugin();
   if (!plugin) return;
   try {
-    const hideRes = await plugin.hideOverlay(ownerId !== undefined ? { ownerId } : {});
+    const bridgeOptions: { ownerId?: string; preserveInFlight?: boolean } = {};
+    if (ownerId !== undefined) bridgeOptions.ownerId = ownerId;
+    if (preserveInFlight) bridgeOptions.preserveInFlight = true;
+    const hideRes = await plugin.hideOverlay(bridgeOptions);
     settleNativeOverlayResponse(hideRes, {
       opSeq,
       kind: 'hide',

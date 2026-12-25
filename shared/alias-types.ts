@@ -214,9 +214,12 @@ export interface AliasSendAudit {
   resolvedHash: string;
 }
 
+/** Canonical prefix for an alias quick-reference marker `;;(<name>)`. */
+export const ALIAS_MARKER_PREFIX = ';;(' as const;
+
 /** Build the reference marker a surface inserts into the composer. */
 export function buildAliasMarker(name: string): string {
-  return `;;(${name})`;
+  return `${ALIAS_MARKER_PREFIX}${name})`;
 }
 
 /**
@@ -228,6 +231,114 @@ export const ALIAS_MARKER_REGEX = /;;\(([^()]*)\)/g;
 /** True when the captured marker content is a valid alias name (NFC). */
 export function isValidMarkerName(rawName: string): boolean {
   return validateAliasName(rawName) === null;
+}
+
+export interface AliasReferenceTextSegment {
+  type: 'text' | 'alias';
+  value: string;
+  start: number;
+  end: number;
+  name?: string;
+}
+
+export type AliasReferenceScanResult =
+  | { matched: true; end: number; name: string; nextScanFrom: number }
+  | { matched: false; nextScanFrom: number };
+
+const ALIAS_NAME_MAX_SCAN_UNITS = ALIAS_NAME_MAX * 8;
+
+/**
+ * Scan one `;;(<name>)` alias reference starting at `start` in strict bounded
+ * linear time. Invalid names, nested `(`, newlines, unclosed markers, and
+ * oversized runs return `matched: false` with a monotonic `nextScanFrom`.
+ */
+export function scanAliasReferenceAt(text: string, start: number): AliasReferenceScanResult {
+  if (!text.startsWith(ALIAS_MARKER_PREFIX, start)) {
+    return { matched: false, nextScanFrom: Math.min(text.length, start + 1) };
+  }
+  const bodyStart = start + ALIAS_MARKER_PREFIX.length;
+  const scanEnd = Math.min(text.length, bodyStart + ALIAS_NAME_MAX_SCAN_UNITS + 1);
+  for (let i = bodyStart; i < scanEnd; i += 1) {
+    const ch = text[i]!;
+    if (ch === ')') {
+      const raw = text.slice(bodyStart, i);
+      if (!isValidMarkerName(raw)) {
+        return { matched: false, nextScanFrom: i + 1 };
+      }
+      return { matched: true, end: i + 1, name: nfc(raw), nextScanFrom: i + 1 };
+    }
+    if (ch === '(') {
+      const markerRestart = i - (ALIAS_MARKER_PREFIX.length - 1);
+      if (markerRestart >= bodyStart && text.startsWith(ALIAS_MARKER_PREFIX, markerRestart)) {
+        return { matched: false, nextScanFrom: markerRestart };
+      }
+      return { matched: false, nextScanFrom: i + 1 };
+    }
+    if (ch === '\r' || ch === '\n') {
+      return { matched: false, nextScanFrom: i + 1 };
+    }
+  }
+  if (scanEnd === text.length) {
+    return { matched: false, nextScanFrom: text.length };
+  }
+  return {
+    matched: false,
+    nextScanFrom: Math.max(bodyStart, scanEnd - (ALIAS_MARKER_PREFIX.length - 1)),
+  };
+}
+
+/**
+ * Parse an exact `;;(<name>)` alias reference tag (optionally surrounded by
+ * whitespace). Returns `null` for malformed or trailing-text inputs.
+ */
+export function parseAliasReferenceTag(raw: string): { name: string; raw: string } | null {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith(ALIAS_MARKER_PREFIX)) return null;
+  const match = scanAliasReferenceAt(trimmed, 0);
+  if (!match.matched || match.end !== trimmed.length) return null;
+  return { name: match.name, raw: trimmed };
+}
+
+/**
+ * Split text by valid `;;(<name>)` alias references in strict O(n) linear time
+ * while leaving malformed/unclosed/oversized sequences untouched as text.
+ */
+export function splitTextByAliasReferences(text: string): AliasReferenceTextSegment[] {
+  if (!text) return [];
+  if (!text.includes(ALIAS_MARKER_PREFIX)) {
+    return [{ type: 'text', value: text, start: 0, end: text.length }];
+  }
+
+  const segments: AliasReferenceTextSegment[] = [];
+  let lastEmit = 0;
+  let scanFrom = 0;
+
+  while (scanFrom < text.length) {
+    const start = text.indexOf(ALIAS_MARKER_PREFIX, scanFrom);
+    if (start === -1) break;
+    const match = scanAliasReferenceAt(text, start);
+    if (!match.matched) {
+      scanFrom = match.nextScanFrom;
+      continue;
+    }
+    if (start > lastEmit) {
+      segments.push({ type: 'text', value: text.slice(lastEmit, start), start: lastEmit, end: start });
+    }
+    segments.push({
+      type: 'alias',
+      value: text.slice(start, match.end),
+      start,
+      end: match.end,
+      name: match.name,
+    });
+    lastEmit = match.end;
+    scanFrom = match.end;
+  }
+
+  if (lastEmit < text.length) {
+    segments.push({ type: 'text', value: text.slice(lastEmit), start: lastEmit, end: text.length });
+  }
+  return segments;
 }
 
 /**

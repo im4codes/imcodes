@@ -13,8 +13,9 @@ const { pluginMocks, uploadMocks } = vi.hoisted(() => ({
     supported: true,
     isSupported: vi.fn<() => Promise<{ supported?: boolean }>>(),
     syncOverlay: vi.fn<(opts: Record<string, unknown>) => Promise<{ ok?: boolean; visible?: boolean }>>(),
-    hideOverlay: vi.fn<(opts?: { ownerId?: string }) => Promise<{ ok?: boolean }>>(),
+    hideOverlay: vi.fn<(opts?: { ownerId?: string; preserveInFlight?: boolean }) => Promise<{ ok?: boolean; currentOwnerId?: string | null; stateVersion?: number }>>(),
     listener: null as ((payload: unknown) => void) | null,
+    listeners: new Map<string, (payload: unknown) => void>(),
     removeListener: vi.fn<() => Promise<void>>(),
   },
   uploadMocks: {
@@ -48,8 +49,11 @@ vi.mock('@capacitor/core', () => ({
         isSupported: () => pluginMocks.isSupported(),
         syncOverlay: (opts: Record<string, unknown>) => pluginMocks.syncOverlay(opts),
         hideOverlay: (opts?: { ownerId?: string }) => pluginMocks.hideOverlay(opts),
-        addListener: async (_event: string, fn: (payload: unknown) => void) => {
-          pluginMocks.listener = fn;
+        addListener: async (event: string, fn: (payload: unknown) => void) => {
+          pluginMocks.listeners.set(event, fn);
+          if (event === 'nativePaste') {
+            pluginMocks.listener = fn;
+          }
           return { remove: pluginMocks.removeListener };
         },
       };
@@ -164,6 +168,7 @@ describe('SessionControls iOS native UIPasteControl overlay', () => {
     pluginMocks.syncOverlay.mockReset().mockResolvedValue({ ok: true, visible: true });
     pluginMocks.hideOverlay.mockReset().mockResolvedValue({ ok: true });
     pluginMocks.listener = null;
+    pluginMocks.listeners.clear();
     pluginMocks.removeListener.mockReset().mockResolvedValue(undefined);
     uploadMocks.uploadFileWithDirectFallback.mockReset().mockResolvedValue({
       attachment: { id: 'att-1', name: 'shot.png', size: 10, mimeType: 'image/png' },
@@ -472,7 +477,41 @@ describe('SessionControls iOS native UIPasteControl overlay', () => {
     expect(btnA.getAttribute('data-native-paste-overlay')).toBeNull();
     expect((btnA.querySelector('svg') as SVGElement).style.opacity).toBe('');
     expect((btnB.querySelector('svg') as SVGElement).style.opacity).toBe('0');
-    expect(inputB2).toBeTruthy();
+
+    // Counterexample: while A is mounted in native and B's explicit focusin claim is still pending,
+    // occluding A + resize MUST still dispatch hideOverlay({ ownerId: A }) without cancelling B's claim!
+    dualAOccluded = false;
+    dualBOccluded = false;
+    await act(async () => {
+      inputA.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 40));
+    });
+    await waitFor(() => expect(btnA.getAttribute('data-native-paste-overlay')).toBe('active'));
+    const ownerAId = String(pluginMocks.syncOverlay.mock.calls.at(-1)?.[0]?.ownerId);
+    let resolvePendingBClaim!: (res: { ok: boolean; visible: boolean }) => void;
+    const syncsBeforePendingB = pluginMocks.syncOverlay.mock.calls.length;
+    pluginMocks.syncOverlay.mockImplementationOnce(() => new Promise((r) => {
+      resolvePendingBClaim = r;
+    }));
+    await act(async () => {
+      inputB2.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    await waitFor(() => expect(pluginMocks.syncOverlay.mock.calls.length).toBe(syncsBeforePendingB + 1));
+    pluginMocks.hideOverlay.mockClear();
+    dualAOccluded = true;
+    await act(async () => {
+      window.dispatchEvent(new Event('resize'));
+      await new Promise((r) => setTimeout(r, 40));
+    });
+    await waitFor(() => expect(pluginMocks.hideOverlay).toHaveBeenCalledWith({ ownerId: ownerAId }));
+    // Resolving B's claim still succeeds cleanly
+    await act(async () => {
+      resolvePendingBClaim({ ok: true, visible: true });
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    await waitFor(() => expect(btnB.getAttribute('data-native-paste-overlay')).toBe('active'));
+    expect(btnA.getAttribute('data-native-paste-overlay')).toBeNull();
     dual.unmount();
 
     // Sync failure / visible:false keeps HTML icon visible; subsequent retry recovers
@@ -728,5 +767,307 @@ describe('SessionControls iOS native UIPasteControl overlay', () => {
       expect(last?.y).toBeCloseTo(760, 2);
     });
     view.unmount();
+  });
+
+  it('recovers overlay after willResignActive/didBecomeActive, preserves in-flight paste across transient blur/resign, drops on background, and forces resync for older iOS binaries', async () => {
+    let swiftStateVersion = 0;
+    pluginMocks.syncOverlay.mockImplementation(async (opts) => ({
+      ok: true,
+      visible: true,
+      currentOwnerId: String(opts.ownerId),
+      stateVersion: ++swiftStateVersion,
+    }));
+    pluginMocks.hideOverlay.mockImplementation(async () => ({
+      ok: true,
+      currentOwnerId: null,
+      stateVersion: ++swiftStateVersion,
+    }));
+
+    const view = render(
+      <SessionControls
+        ws={makeWs() as any}
+        serverId="srv-ios-bg"
+        activeSession={makeSession('sess-bg')}
+        quickData={makeQuickData() as any}
+      />,
+    );
+
+    const pasteBtn = screen.getByTestId('composer-paste-btn') as HTMLButtonElement;
+    pasteBtn.getBoundingClientRect = () => new DOMRect(290, 770, 28, 28);
+    Object.defineProperty(document, 'elementFromPoint', {
+      configurable: true,
+      value: () => pasteBtn,
+    });
+
+    await waitFor(() => expect(pasteBtn.getAttribute('data-native-paste-overlay')).toBe('active'));
+    const sync1 = pluginMocks.syncOverlay.mock.calls.at(-1)?.[0] as Record<string, unknown>;
+    const ownerId = String(sync1.ownerId);
+
+    // 1. Native willResignActive hides overlay SVG immediately AND clears dedupe cache,
+    // blocks ordinary layout/resize syncs while suspended, AND preserves an already-started
+    // in-flight paste tap for the exact same session/owner.
+    const callsBeforeResign = pluginMocks.syncOverlay.mock.calls.length;
+    await act(async () => {
+      pluginMocks.listeners.get('overlayStateChanged')?.({
+        currentOwnerId: null,
+        stateVersion: ++swiftStateVersion,
+        reason: 'willResignActive',
+      });
+    });
+    expect(pasteBtn.getAttribute('data-native-paste-overlay')).toBeNull();
+    expect((pasteBtn.querySelector('svg') as SVGElement).style.opacity).toBe('');
+
+    // Ordinary resize while suspended MUST NOT re-mount native overlay!
+    await act(async () => {
+      window.dispatchEvent(new Event('resize'));
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(pluginMocks.syncOverlay.mock.calls.length).toBe(callsBeforeResign);
+    expect(pasteBtn.getAttribute('data-native-paste-overlay')).toBeNull();
+
+    // Transient window.blur also preserves the in-flight paste snapshot and forwards preserveInFlight: true
+    await act(async () => {
+      window.dispatchEvent(new Event('blur'));
+    });
+
+    // In-flight nativePaste from the tap before willResignActive STILL delivers in one tap!
+    // And the post-paste refresh inside handleNativePasteEventRef stays suspended until didBecomeActive!
+    await act(async () => {
+      pluginMocks.listeners.get('nativePaste')?.({
+        ownerId,
+        scopeEpoch: sync1.scopeEpoch,
+        pasteSeq: sync1.pasteSeq,
+        kind: 'text',
+        text: 'in-flight-resign-paste',
+      });
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    const input = screen.getByRole('textbox') as HTMLDivElement;
+    expect(input.textContent).toBe('in-flight-resign-paste');
+    expect(pluginMocks.syncOverlay.mock.calls.length).toBe(callsBeforeResign);
+
+    // 2. Returning via didBecomeActive re-syncs immediately with identical geometry (no resize/mutation/scroll needed)
+    const callsBeforeActive = pluginMocks.syncOverlay.mock.calls.length;
+    await act(async () => {
+      pluginMocks.listeners.get('overlayStateChanged')?.({
+        currentOwnerId: null,
+        stateVersion: ++swiftStateVersion,
+        reason: 'didBecomeActive',
+      });
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    await waitFor(() => expect(pluginMocks.syncOverlay.mock.calls.length).toBeGreaterThan(callsBeforeActive));
+    await waitFor(() => expect(pasteBtn.getAttribute('data-native-paste-overlay')).toBe('active'));
+    expect((pasteBtn.querySelector('svg') as SVGElement).style.opacity).toBe('0');
+
+    // 3. window.blur while active sends preserveInFlight: true and keeps in-flight tap deliverable
+    const sync2 = pluginMocks.syncOverlay.mock.calls.at(-1)?.[0] as Record<string, unknown>;
+    pluginMocks.hideOverlay.mockClear();
+    await act(async () => {
+      window.dispatchEvent(new Event('blur'));
+    });
+    await waitFor(() => expect(pluginMocks.hideOverlay).toHaveBeenCalledWith({
+      ownerId,
+      preserveInFlight: true,
+    }));
+    expect(pasteBtn.getAttribute('data-native-paste-overlay')).toBeNull();
+    await act(async () => {
+      pluginMocks.listeners.get('nativePaste')?.({
+        ownerId,
+        scopeEpoch: sync2.scopeEpoch,
+        pasteSeq: sync2.pasteSeq,
+        kind: 'text',
+        text: '-after-blur',
+      });
+    });
+    expect(input.textContent).toContain('-after-blur');
+
+    // 4. Native didEnterBackground strictly invalidates pending paste (cannot leak after backgrounding)
+    await waitFor(() => expect(pluginMocks.syncOverlay.mock.calls.length).toBeGreaterThan(callsBeforeActive + 1));
+    const sync3 = pluginMocks.syncOverlay.mock.calls.at(-1)?.[0] as Record<string, unknown>;
+    await act(async () => {
+      pluginMocks.listeners.get('overlayStateChanged')?.({
+        currentOwnerId: null,
+        stateVersion: ++swiftStateVersion,
+        reason: 'didEnterBackground',
+      });
+    });
+    expect(pasteBtn.getAttribute('data-native-paste-overlay')).toBeNull();
+    const textBeforeBg = input.textContent;
+    await act(async () => {
+      pluginMocks.listeners.get('nativePaste')?.({
+        ownerId,
+        scopeEpoch: sync3.scopeEpoch,
+        pasteSeq: sync3.pasteSeq,
+        kind: 'text',
+        text: 'leaked-after-bg',
+      });
+    });
+    expect(input.textContent).toBe(textBeforeBg);
+
+    // 5. Backwards compatibility (older iOS binary WITHOUT overlayStateChanged):
+    // Returning via visibilitychange/focus/pageshow MUST force syncOverlay even when dedupe cache thinks it's active!
+    view.unmount();
+    resetIosPasteControlStateForTests();
+    pluginMocks.syncOverlay.mockReset().mockResolvedValue({ ok: true, visible: true });
+    pluginMocks.hideOverlay.mockReset().mockResolvedValue({ ok: true });
+    const legacyView = render(
+      <SessionControls
+        ws={makeWs() as any}
+        serverId="srv-ios-legacy"
+        activeSession={makeSession('sess-legacy')}
+        quickData={makeQuickData() as any}
+      />,
+    );
+    const legacyBtn = screen.getByTestId('composer-paste-btn') as HTMLButtonElement;
+    legacyBtn.getBoundingClientRect = () => new DOMRect(290, 770, 28, 28);
+    Object.defineProperty(document, 'elementFromPoint', {
+      configurable: true,
+      value: () => legacyBtn,
+    });
+    await waitFor(() => expect(pluginMocks.syncOverlay).toHaveBeenCalledTimes(1));
+
+    // Simulate older native app silently hiding on willResignActive (NO event sent to JS, NO window.blur!)
+    await act(async () => {
+      document.dispatchEvent(new Event('visibilitychange'));
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    await waitFor(() => expect(pluginMocks.syncOverlay).toHaveBeenCalledTimes(2));
+
+    await act(async () => {
+      window.dispatchEvent(new Event('focus'));
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    await waitFor(() => expect(pluginMocks.syncOverlay).toHaveBeenCalledTimes(3));
+
+    await act(async () => {
+      window.dispatchEvent(new Event('pageshow'));
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    await waitFor(() => expect(pluginMocks.syncOverlay).toHaveBeenCalledTimes(4));
+    legacyView.unmount();
+
+    // 6. Dual visible composers: willResignActive -> didBecomeActive restores the PREVIOUSLY owning composer (no ping-pong / no steal)
+    resetIosPasteControlStateForTests();
+    let dualVer = 0;
+    pluginMocks.syncOverlay.mockReset().mockImplementation(async (opts) => ({
+      ok: true,
+      visible: true,
+      currentOwnerId: String(opts.ownerId),
+      stateVersion: ++dualVer,
+    }));
+    pluginMocks.hideOverlay.mockReset().mockResolvedValue({ ok: true, currentOwnerId: null, stateVersion: ++dualVer });
+    const dual = render(
+      <div>
+        <SessionControls
+          ws={makeWs() as any}
+          serverId="srv-dual-lc-a"
+          activeSession={makeSession('dual-lc-a')}
+          quickData={makeQuickData() as any}
+        />
+        <SessionControls
+          ws={makeWs() as any}
+          serverId="srv-dual-lc-b"
+          activeSession={makeSession('dual-lc-b')}
+          quickData={makeQuickData() as any}
+        />
+      </div>,
+    );
+    const [dualInputA, dualInputB] = screen.getAllByRole('textbox') as HTMLDivElement[];
+    const [dualBtnA, dualBtnB] = screen.getAllByTestId('composer-paste-btn') as HTMLButtonElement[];
+    let dualBOccluded = false;
+    dualBtnA.getBoundingClientRect = () => new DOMRect(100, 770, 28, 28);
+    dualBtnB.getBoundingClientRect = () => new DOMRect(300, 770, 28, 28);
+    Object.defineProperty(document, 'elementFromPoint', {
+      configurable: true,
+      value: (x: number) => {
+        if (x < 200) return dualBtnA;
+        return dualBOccluded ? null : dualBtnB;
+      },
+    });
+    await waitFor(() => expect(pluginMocks.syncOverlay).toHaveBeenCalledTimes(2));
+    // Explicitly claim the later-registered composer (dualBtnB) via focusin
+    await act(async () => {
+      dualInputB.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    await waitFor(() => expect(dualBtnB.getAttribute('data-native-paste-overlay')).toBe('active'));
+    expect(dualBtnA.getAttribute('data-native-paste-overlay')).toBeNull();
+    const priorDualOwnerId = String(pluginMocks.syncOverlay.mock.calls.at(-1)?.[0]?.ownerId);
+    const syncsBeforeResign = pluginMocks.syncOverlay.mock.calls.length;
+    await act(async () => {
+      pluginMocks.listeners.get('overlayStateChanged')?.({
+        currentOwnerId: null,
+        stateVersion: ++dualVer,
+        reason: 'willResignActive',
+      });
+    });
+    expect(dualBtnA.getAttribute('data-native-paste-overlay')).toBeNull();
+    expect(dualBtnB.getAttribute('data-native-paste-overlay')).toBeNull();
+
+    // Ordinary resize while suspended must NOT re-mount either composer
+    await act(async () => {
+      window.dispatchEvent(new Event('resize'));
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(pluginMocks.syncOverlay.mock.calls.length).toBe(syncsBeforeResign);
+
+    // Realistic iOS transition: document.visibilityState flips to 'hidden' (and resize fires while hidden)
+    // between willResignActive and didBecomeActive, then returns to 'visible' before didBecomeActive.
+    const prevVisibilityDesc = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
+    await act(async () => {
+      document.dispatchEvent(new Event('visibilitychange'));
+      window.dispatchEvent(new Event('resize'));
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(pluginMocks.syncOverlay.mock.calls.length).toBe(syncsBeforeResign);
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' });
+    await act(async () => {
+      document.dispatchEvent(new Event('visibilitychange'));
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(pluginMocks.syncOverlay.mock.calls.length).toBe(syncsBeforeResign);
+
+    await act(async () => {
+      pluginMocks.listeners.get('overlayStateChanged')?.({
+        currentOwnerId: null,
+        stateVersion: ++dualVer,
+        reason: 'didBecomeActive',
+      });
+      await new Promise((r) => setTimeout(r, 150));
+    });
+    if (prevVisibilityDesc) {
+      Object.defineProperty(document, 'visibilityState', prevVisibilityDesc);
+    } else {
+      delete (document as { visibilityState?: unknown }).visibilityState;
+    }
+    // Only ONE syncOverlay call on resume, restoring the EXACT prior owner (dualBtnB) — not the first-registered one!
+    expect(pluginMocks.syncOverlay.mock.calls.length).toBe(syncsBeforeResign + 1);
+    expect(String(pluginMocks.syncOverlay.mock.calls.at(-1)?.[0]?.ownerId)).toBe(priorDualOwnerId);
+    expect(dualBtnB.getAttribute('data-native-paste-overlay')).toBe('active');
+    expect(dualBtnA.getAttribute('data-native-paste-overlay')).toBeNull();
+
+    // Fallback: occlude dualBtnB during resign -> on didBecomeActive, dualBtnB hides/releases and dualBtnA acquires!
+    dualBOccluded = true;
+    const syncsBeforeFallback = pluginMocks.syncOverlay.mock.calls.length;
+    await act(async () => {
+      pluginMocks.listeners.get('overlayStateChanged')?.({
+        currentOwnerId: null,
+        stateVersion: ++dualVer,
+        reason: 'willResignActive',
+      });
+      pluginMocks.listeners.get('overlayStateChanged')?.({
+        currentOwnerId: null,
+        stateVersion: ++dualVer,
+        reason: 'didBecomeActive',
+      });
+      await new Promise((r) => setTimeout(r, 150));
+    });
+    await waitFor(() => expect(dualBtnA.getAttribute('data-native-paste-overlay')).toBe('active'));
+    expect(dualBtnB.getAttribute('data-native-paste-overlay')).toBeNull();
+    expect(pluginMocks.syncOverlay.mock.calls.length).toBe(syncsBeforeFallback + 1);
+    expect(dualInputA).toBeTruthy();
+    dual.unmount();
   });
 });

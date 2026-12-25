@@ -75,7 +75,12 @@ import {
 } from '../mobile-navigation-gestures.js';
 import { h, type ComponentChildren } from 'preact';
 import { useEffect, useLayoutEffect, useRef, useState, useMemo, useCallback, useContext } from 'preact/hooks';
-import { AskQuestionDismissContext, getPendingQuestionKey, hasPendingQuestionIdentity } from '../ask-question-dismiss.js';
+import {
+  AskQuestionDismissContext,
+  getPendingQuestionClosureDisposition,
+  getPendingQuestionKey,
+  hasPendingQuestionIdentity,
+} from '../ask-question-dismiss.js';
 import { useCoalescedFrame } from '../hooks/useCoalescedFrame.js';
 import { memo, createPortal } from 'preact/compat';
 import { useTranslation } from 'react-i18next';
@@ -105,9 +110,7 @@ import { parseUnifiedDiff } from '@shared/unified-diff.js';
 
 import { isHtmlPreviewPath, type HtmlPreviewViewMode } from '@shared/html-preview.js';
 import { canonicalizeChatFilePath } from '@shared/chat-local-path.js';
-import { REMOTE_DESKTOP_CITATION_PREFIX } from '@shared/remote-desktop-reference.js';
-import { MACHINE_MARKER_PREFIX } from '@shared/machine-reference.js';
-import { FileBrowser, type FileBrowserPreviewRequest } from './file-browser-lazy.js';
+import { FileBrowser, type FileBrowserPreviewRequest, type FileBrowserRevealRequest } from './file-browser-lazy.js';
 import { ChatMarkdown } from './ChatMarkdown.js';
 import type { ChatLocalWebPreviewOpenHandler } from './ChatLoopbackLink.js';
 import { AgentTodoList } from './AgentTodoList.js';
@@ -193,7 +196,7 @@ import {
   type ChatPathDownloadHandler,
   type ChatRemoteDesktopActionLabels,
 } from '../chat-path-actions.js';
-import { resolveLocalParentDir } from '@shared/chat-local-path.js';
+import { resolveDeliverableRevealPaths } from '../util/deliverable-file-reveal.js';
 import {
   DELIVERABLE_ITEM_KINDS,
   DELIVERABLE_SOURCES,
@@ -207,10 +210,13 @@ import { useDeliverables } from '../hooks/useDeliverables.js';
 import { DeliverablesBar } from './DeliverablesBar.js';
 import { DeliverableInlineCapsules } from './DeliverableInlineCapsules.js';
 import {
+  isTimestampCoveredByRanges,
   matchDeliverablesToTimelineItems,
   resolveDeliverableAnchorTarget,
+  type LoadedTimelineRange,
 } from '../deliverable-capsule-matching.js';
 import {
+  canJumpToDeliverableSource,
   clearPendingDeliverableSourceJump,
   peekPendingDeliverableSourceJump,
   requestDeliverableOpenRemote,
@@ -219,6 +225,10 @@ import {
   subscribeDeliverableSourceJump,
 } from '../deliverable-navigation.js';
 import { inspectLocalPathMetadata } from '../util/deliverable-file-download.js';
+import {
+  formatDeliverableItemQuote,
+  formatDeliverableQuote,
+} from '../util/deliverable-quote.js';
 import { ChatMachinePresenceContext } from '../chat-machine-presence.js';
 import { FileTypeIcon } from './FileTypeIcon.js';
 import { FontPrefsDropdown, useFontPrefs, DEFAULT_CHAT_FONT } from './FontPrefsDropdown.js';
@@ -258,8 +268,7 @@ import {
   AGENT_DELEGATION_REPLY_TIMELINE_EVENT,
   readAgentDelegationSupervisionTaskProjection,
 } from '@shared/agent-delegation.js';
-import { AGENT_SKILL_REFERENCE_MARKER } from '@shared/agent-skill-references.js';
-import { SERVER_MARKER_PREFIX } from '@shared/server-reference.js';
+import { mayContainInlineReferenceToken } from '../util/inline-reference-tokens.js';
 import { parseTimelineDisplayText } from '../timeline-display-text.js';
 import { isTaskPairAggregateId, TASK_PAIR_AUTOMATION_KIND, TASK_PAIR_HEARTBEAT_AUTOMATION_KIND, TASK_PAIR_TIMELINE_EVENT } from '@shared/task-pair.js';
 import { TaskPairStatusPanelHost } from './TaskPairStatusPanel.js';
@@ -330,8 +339,8 @@ interface Props {
   visible?: boolean;
   /** When provided, clicking file paths opens the shared floating preview host. */
   onPreviewFile?: (request: FileBrowserPreviewRequest) => void;
-  /** Optional mobile directory reveal handler when the inline file panel is hidden. */
-  onRevealDirectory?: (dir: string) => void;
+  /** Optional standalone file browser reveal handler for deliverables. */
+  onRevealDirectory?: (request: FileBrowserRevealRequest) => void;
   /** When provided, clicking Cloud Doc links/chips opens that document in Cloud Docs. */
   onCloudDocClick?: (docId: string) => void;
   /** When provided, clicking Remote Desktop citation chips opens that Remote Desktop window. */
@@ -362,9 +371,17 @@ interface Props {
   /** Retry a failed optimistic send — called with the original commandId and text. */
   onResendFailed?: (commandId: string, text: string) => void;
   /** Load the bounded timeline window around an old PostgreSQL-backed pin. */
-  onLoadMessageContext?: (eventId: string, eventTs: number) => Promise<boolean>;
+  onLoadMessageContext?: (
+    eventId: string | null,
+    eventTs: number,
+    options?: { shouldCommit?: () => boolean },
+  ) => Promise<boolean>;
+  /** Proven contiguous timestamp ranges when disjoint context windows have been merged. */
+  loadedTimelineRanges?: readonly LoadedTimelineRange[];
   /** Compact pinned panels reuse ChatView but intentionally omit message-pin chrome. */
   messagePinsEnabled?: boolean;
+  /** Independently enable deliverables chrome & inline capsules (defaults to messagePinsEnabled). */
+  deliverablesEnabled?: boolean;
   /** Sub-session windows scope the task-pair panel to their own assignments. */
   scopeTaskPairs?: boolean;
   /** Isolated split-executor visit; independent of the canonical session filter. */
@@ -481,6 +498,7 @@ interface AssistantBlockProps {
   providerErrorCode?: string;
   providerErrorAgentId?: AutoLoginCapableAgentType;
   onSignInProvider?: (agentId: AutoLoginCapableAgentType) => void;
+  embeddedDeliverables?: ComponentChildren;
 }
 
 const USER_MESSAGE_COLLAPSE_LINE_LIMIT = 10;
@@ -2380,6 +2398,33 @@ function writeSdkAgentsOpen(next: boolean): void {
  *  and `CSS.escape` isn't polyfilled in jsdom so `querySelector` blows up in
  *  tests. A direct DOM walk with `dataset.eventId` comparison is trivially
  *  fast for the few dozen elements involved. */
+function resolvePresentationDomEventId(
+  item: Pick<ViewItem, 'key' | 'type' | 'event' | 'eventIds' | 'taskPairNotification'>,
+): string {
+  if (item.type === 'assistant-block') {
+    return item.taskPairNotification
+      ? (item.eventIds?.[item.eventIds.length - 1] ?? item.key)
+      : (item.eventIds?.[0] ?? item.key);
+  }
+  return item.event?.eventId ?? item.eventIds?.[0] ?? item.key;
+}
+
+function findTurnStartIndexForTimestamp(
+  events: readonly TimelineEvent[],
+  anchorTs: number,
+): number {
+  let lastAtOrBefore = -1;
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const ev = events[i]!;
+    if (ev.ts > anchorTs) continue;
+    if (lastAtOrBefore < 0) lastAtOrBefore = i;
+    const isTurnBoundary = ev.type === 'user.message'
+      && !(ev.payload?.automation === true && ev.payload?.automationKind === TASK_PAIR_AUTOMATION_KIND);
+    if (isTurnBoundary) return i;
+  }
+  return lastAtOrBefore >= 0 ? lastAtOrBefore : 0;
+}
+
 function findEventElement(root: ParentNode, eventId: string): HTMLElement | null {
   const candidates = root.querySelectorAll('[data-event-id]');
   for (const el of Array.from(candidates)) {
@@ -4011,7 +4056,7 @@ interface DockedPendingAskEntry {
   toolUseIdOverride?: string;
 }
 
-function ChatViewImpl({ events: eventsProp, loading, refreshing = false, historyStatus, loadingOlder, hasOlderHistory = true, historyGap, onLoadOlder, sessionState, sessionId, incognito, sessions, onScrollBottomFn, preview, visible = true, onPreviewFile, onRevealDirectory, onCloudDocClick, onRemoteDesktopClick, onCollabJump, ws, onInsertPath, workdir, onViewRepo, serverId, onOpenLocalWebPreview, readOnlyFiles = false, scopeFilesToSession = false, canManageFileShares = true, scopeTaskPairs = false, taskPairPanelVisitKey, onQuote, onResendFailed, onForceSync, onLoadMessageContext, messagePinsEnabled = false, hideFilePanel = false, hideTaskPairPanel = false, pendingCollapseOverlay, onPendingCollapseConsumed, onAskAnswer, agentType }: Props) {
+function ChatViewImpl({ events: eventsProp, loading, refreshing = false, historyStatus, loadingOlder, hasOlderHistory = true, historyGap, onLoadOlder, sessionState, sessionId, incognito, sessions, onScrollBottomFn, preview, visible = true, onPreviewFile, onRevealDirectory, onCloudDocClick, onRemoteDesktopClick, onCollabJump, ws, onInsertPath, workdir, onViewRepo, serverId, onOpenLocalWebPreview, readOnlyFiles = false, scopeFilesToSession = false, canManageFileShares = true, scopeTaskPairs = false, taskPairPanelVisitKey, onQuote, onResendFailed, onForceSync, onLoadMessageContext, loadedTimelineRanges, messagePinsEnabled = false, deliverablesEnabled: deliverablesEnabledProp, hideFilePanel = false, hideTaskPairPanel = false, pendingCollapseOverlay, onPendingCollapseConsumed, onAskAnswer, agentType }: Props) {
   recordPerfRender('ChatView');
   const { t, i18n } = useTranslation();
   const locale = resolveI18nLocale(i18n);
@@ -4152,7 +4197,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   const pinsEnabled = messagePinsEnabled && !preview && !!serverId && !!sessionId;
   const messagePins = useMessagePins(serverId, sessionId, pinsEnabled);
   const machinePresence = useContext(ChatMachinePresenceContext);
-  const deliverablesEnabled = pinsEnabled;
+  const deliverablesEnabled = (deliverablesEnabledProp ?? messagePinsEnabled) && !preview && !!serverId && !!sessionId;
   const [headerPopover, setHeaderPopover] = useState<'pins' | 'deliverables' | null>(null);
   const [focusDeliverableId, setFocusDeliverableId] = useState<string | null>(null);
   const [deliverableActionNotice, setDeliverableActionNotice] = useState<{ message: string; tone: 'info' | 'error' } | null>(null);
@@ -4182,20 +4227,39 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     });
   }, [deliverablesEnabled, serverId, sessionId, showDeliverableNotice]);
   const [pendingDeliverableLocate, setPendingDeliverableLocate] = useState<{
-    eventId: string;
+    requestId?: string;
+    eventId?: string | null;
     eventTs?: number | null;
     record?: DeliverableRecord;
     deliverableId?: string;
     source?: DeliverableRecord['source'];
     recordCreatedAt?: number;
   } | null>(null);
-  const [filePanelRevealDir, setFilePanelRevealDir] = useState<string | null>(null);
+  const [tsLocateRevision, setTsLocateRevision] = useState(0);
+  const nextLocalDeliverableLocateIdRef = useRef(1);
+  const mountedRef = useRef(true);
+  const activeLocateScopeRef = useRef<{ requestId: string; sessionScope: string } | null>(null);
+  const tsLocateLoadAttemptRef = useRef<{
+    requestId: string;
+    sessionScope: string;
+    status: 'loading' | 'done' | 'failed';
+    promise: Promise<boolean>;
+  } | null>(null);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      activeLocateScopeRef.current = null;
+      tsLocateLoadAttemptRef.current = null;
+    };
+  }, []);
   useEffect(() => {
     setHeaderPopover(null);
     setFocusDeliverableId(null);
     setDeliverableActionNotice(null);
     setPendingDeliverableLocate(null);
-    setFilePanelRevealDir(null);
+    activeLocateScopeRef.current = null;
+    tsLocateLoadAttemptRef.current = null;
   }, [sessionId, serverId]);
   const deliverableRefreshSignal = useMemo(() => {
     if (!deliverablesEnabled) return '';
@@ -5467,7 +5531,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   }, [scopedDismissal, windowEvents, contextSubmittedAnswers, askScopeKey, sessionId]);
   const askAnswerMap = useMemo(
     () => resolveAskQuestionAnswerMap(windowEvents, mergedSubmittedAskAnswers, closedQuestions && sessionId
-      ? (eventId, toolUseId) => closedQuestions.get(getPendingQuestionKey(sessionId, toolUseId, eventId)) === 'inline_dismissed'
+      ? (eventId, toolUseId) => getPendingQuestionClosureDisposition(closedQuestions, sessionId, toolUseId, eventId) === 'inline_dismissed'
       : undefined),
     [windowEvents, mergedSubmittedAskAnswers, closedQuestions, sessionId],
   );
@@ -5527,7 +5591,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       if (seenEventIds.has(ev.eventId)) continue;
       if (tid && seenToolIds.has(tid)) continue;
       const cardKey = getPendingQuestionKey(ev.sessionId || sessionId || '', tid, ev.eventId);
-      const disposition = closedQuestions?.get(cardKey);
+      const disposition = getPendingQuestionClosureDisposition(closedQuestions, ev.sessionId || sessionId || '', tid, ev.eventId);
       if (disposition === 'answered' || disposition === 'inline_dismissed') continue;
       if (
         askAnswerMap.has(ev.eventId)
@@ -5580,7 +5644,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     if (mergedSubmittedAskAnswers[ev.eventId] || (tid && mergedSubmittedAskAnswers[tid])) return false;
     const cardKey = getPendingQuestionKey(ev.sessionId || sessionId || '', tid, ev.eventId);
     if (contextSubmittedAnswers?.has(cardKey)) return false;
-    const disposition = closedQuestions?.get(cardKey);
+    const disposition = getPendingQuestionClosureDisposition(closedQuestions, ev.sessionId || sessionId || '', tid, ev.eventId);
     if (disposition === 'answered' || disposition === 'inline_dismissed') return false;
     return true;
   };
@@ -5817,6 +5881,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         && item.event.payload?.automation === true
         && item.event.payload?.automationKind === TASK_PAIR_AUTOMATION_KIND,
       isTaskPairTimelineEvent: item.event?.type === TASK_PAIR_TIMELINE_EVENT,
+      isTaskPairNotification: Boolean(item.taskPairNotification),
       hasLinkedEvents: Boolean(item.linkedEvents && item.linkedEvents.length > 0),
       ts: item.ts ?? item.event?.ts ?? item.toolEvents?.[0]?.ts,
       lastTs: item.lastTs ?? item.toolEvents?.[item.toolEvents.length - 1]?.ts,
@@ -5847,9 +5912,12 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       serverId,
       sessionId,
       fullDeliverableEventRefs,
-      { hasOlderEvents: hasOlderOutsideWindow || hasOlderHistory },
+      {
+        hasOlderEvents: hasOlderOutsideWindow || hasOlderHistory,
+        coveredRanges: loadedTimelineRanges,
+      },
     );
-  }, [deliverables.sessionDeliverables, deliverablesEnabled, fullDeliverableAnchorItems, fullDeliverableEventRefs, hasOlderHistory, hasOlderOutsideWindow, serverId, sessionId]);
+  }, [deliverables.sessionDeliverables, deliverablesEnabled, fullDeliverableAnchorItems, fullDeliverableEventRefs, hasOlderHistory, hasOlderOutsideWindow, loadedTimelineRanges, serverId, sessionId]);
   const resolveDeliverablePath = useCallback(
     (path: string) => resolvePreviewPath(path, workdir),
     [workdir],
@@ -5955,12 +6023,8 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       return;
     }
     const serverInfo = deliverableServers.find((s) => s.id === targetServerId);
-    if (targetServerId !== serverId && (!serverInfo || serverInfo.online === false)) {
-      showDeliverableNotice(t('deliverables.serverOffline', {
-        server: serverInfo?.name || item.serverName || targetServerId,
-      }), 'error');
-      return;
-    }
+    // Only short-circuit when local presence explicitly knows this server is offline;
+    // unknown IDs may be authorized shared/companion servers resolved by app.tsx.
     if (serverInfo && serverInfo.online === false) {
       showDeliverableNotice(t('deliverables.serverOffline', {
         server: serverInfo.name || item.serverName || targetServerId,
@@ -5983,45 +6047,55 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       return;
     }
     if (mode === 'reveal' || item.kind === DELIVERABLE_ITEM_KINDS.LOCAL_DIR) {
-      const revealDir = item.kind === DELIVERABLE_ITEM_KINDS.LOCAL_DIR
-        ? targetPath
-        : resolveLocalParentDir(targetPath, workdir ?? '~');
-      if (canShowFilePanel) {
-        setFilePanelRevealDir(revealDir);
-        setShowFilePanel(true);
+      const revealBaseDir = rec.projectDir ?? workdir ?? null;
+      const resolved = resolveDeliverableRevealPaths(targetPath, item.kind, revealBaseDir);
+      if (onRevealDirectory) {
         setHeaderPopover(null);
-      } else if (onRevealDirectory) {
-        setHeaderPopover(null);
-        onRevealDirectory(revealDir);
-      } else if (item.kind === DELIVERABLE_ITEM_KINDS.LOCAL_FILE) {
-        openFilePreview(targetPath, false);
+        onRevealDirectory({
+          dir: resolved.dir,
+          highlightPath: resolved.highlightPath,
+          sessionName: sessionId ?? undefined,
+          rootPath: rec.projectDir ?? workdir ?? undefined,
+          serverId: targetServerId,
+          scopeToSessionRoot: scopeFilesToSession,
+          readOnly: readOnlyFiles,
+          canShare: canManageFileShares,
+        });
+      } else if (item.kind !== DELIVERABLE_ITEM_KINDS.LOCAL_DIR) {
+        openFilePreview(resolved.resolvedPath, false);
       } else {
         showDeliverableNotice(t('deliverables.fileMissing'), 'error');
       }
       return;
     }
     openFilePreview(targetPath, false);
-  }, [canShowFilePanel, cloudDocClickHandler, deliverableServers, downloadHandler, onRevealDirectory, openFilePreview, serverId, showDeliverableNotice, t, workdir]);
+  }, [canManageFileShares, cloudDocClickHandler, deliverableServers, downloadHandler, onRevealDirectory, openFilePreview, readOnlyFiles, scopeFilesToSession, serverId, sessionId, showDeliverableNotice, t, workdir]);
   const handleJumpToDeliverableSource = useCallback((rec: DeliverableRecord) => {
-    if (!rec.sourceEventId || !rec.sessionName) return;
+    if (!rec.sessionName) return;
     // Never substitute the current serverId for a deleted/missing server.
     const targetServerId = rec.serverId ?? null;
     if (!targetServerId) {
       showDeliverableNotice(t('deliverables.serverMissing'), 'error');
       return;
     }
+    if (!canJumpToDeliverableSource({ ...rec, serverId: targetServerId })) return;
+    const normalizedEventId = typeof rec.sourceEventId === 'string' && rec.sourceEventId.trim().length > 0
+      ? rec.sourceEventId.trim()
+      : null;
     if (targetServerId !== serverId) {
       const serverInfo = deliverableServers.find((s) => s.id === targetServerId);
-      if (!serverInfo || serverInfo.online === false) {
+      // Only short-circuit when the local presence snapshot explicitly knows this server is offline;
+      // unknown IDs may be authorized shared/companion servers resolved by app.tsx.
+      if (serverInfo && serverInfo.online === false) {
         showDeliverableNotice(t('deliverables.serverOffline', {
-          server: serverInfo?.name || rec.serverName || targetServerId,
+          server: serverInfo.name || rec.serverName || targetServerId,
         }), 'error');
         return;
       }
       requestDeliverableSourceJump({
         serverId: targetServerId,
         sessionName: rec.sessionName,
-        eventId: rec.sourceEventId,
+        eventId: normalizedEventId,
         eventTs: rec.sourceEventTs,
         sourceSessionName: sessionId,
         deliverableId: rec.id,
@@ -6036,7 +6110,8 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       pendingEngageFollowRef.current = false;
       pendingGrowthRepinRef.current = false;
       setPendingDeliverableLocate({
-        eventId: rec.sourceEventId,
+        requestId: `dloc_${nextLocalDeliverableLocateIdRef.current++}`,
+        eventId: normalizedEventId,
         eventTs: rec.sourceEventTs,
         record: rec,
         deliverableId: rec.id,
@@ -6048,7 +6123,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     requestDeliverableSourceJump({
       serverId: targetServerId,
       sessionName: rec.sessionName,
-      eventId: rec.sourceEventId,
+      eventId: normalizedEventId,
       eventTs: rec.sourceEventTs,
       sourceSessionName: sessionId,
       deliverableId: rec.id,
@@ -6060,6 +6135,20 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     setFocusDeliverableId(rec.id);
     setHeaderPopover('deliverables');
   }, []);
+  const deliverableQuoteCtx = useMemo(() => ({
+    currentServerId: serverId,
+    resolveServerName: (id: string) => deliverableServers.find((s) => s.id === id)?.name,
+  }), [deliverableServers, serverId]);
+  const handleQuoteDeliverable = useCallback((rec: DeliverableRecord) => {
+    if (preview || !onQuote) return;
+    const text = formatDeliverableQuote(rec, deliverableQuoteCtx);
+    if (text) onQuote(text);
+  }, [deliverableQuoteCtx, onQuote, preview]);
+  const handleQuoteDeliverableItem = useCallback((item: DeliverableItem, rec: DeliverableRecord) => {
+    if (preview || !onQuote) return;
+    const text = formatDeliverableItemQuote(item, rec, deliverableQuoteCtx);
+    if (text) onQuote(text);
+  }, [deliverableQuoteCtx, onQuote, preview]);
   const renderedRevision = useMemo(
     () => `${getRenderedViewRevision(displayViewItems)}:${nonDeveloperMode ? 'nd' : 'dev'}:${showToolCalls ? 'tools' : 'notools'}`,
     [displayViewItems, nonDeveloperMode, showToolCalls],
@@ -6097,9 +6186,14 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         item.key === eventId || item.event?.eventId === eventId || item.eventIds?.includes(eventId)
       ));
       const presentationKey = presentationItem?.key ?? eventId;
+      // Virtual list rows are keyed by stable presentationKey (`claimRunKey`), while
+      // rendered assistant bubbles carry their current leading event id in `data-event-id`.
+      const domEventId = presentationItem ? resolvePresentationDomEventId(presentationItem) : presentationKey;
       setVirtualRevealKey(presentationKey);
       const root = scrollRef.current;
-      const target = root ? findEventElement(root, presentationKey) : null;
+      const target = root
+        ? (findEventElement(root, domEventId) ?? (domEventId !== presentationKey ? findEventElement(root, presentationKey) : null))
+        : null;
       if (root && target) {
         setVirtualRevealKey(undefined);
         onFound(root, target);
@@ -6173,11 +6267,14 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   }, [pendingPinnedLocate, revealEvent, renderedRevision]);
 
   useEffect(() => {
-    if (!deliverablesEnabled || !sessionId || !serverId) return undefined;
+    // Wait until this kept-alive tab is visible before consuming a pending source jump;
+    // hidden tabs have zero-height virtualizers and must not drop the jump prematurely.
+    if (!deliverablesEnabled || !visible || !sessionId || !serverId) return undefined;
     const handleJump = (req: {
+      requestId?: string;
       serverId: string;
       sessionName: string;
-      eventId: string;
+      eventId?: string | null;
       eventTs?: number | null;
       deliverableId?: string;
       source?: DeliverableRecord['source'];
@@ -6189,7 +6286,8 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         pendingEngageFollowRef.current = false;
         pendingGrowthRepinRef.current = false;
         setPendingDeliverableLocate({
-          eventId: req.eventId,
+          requestId: req.requestId || `dloc_${nextLocalDeliverableLocateIdRef.current++}`,
+          eventId: req.eventId ?? null,
           eventTs: req.eventTs,
           deliverableId: req.deliverableId,
           source: req.source,
@@ -6200,26 +6298,38 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     const pending = peekPendingDeliverableSourceJump();
     if (pending) handleJump(pending);
     return subscribeDeliverableSourceJump(handleJump);
-  }, [deliverablesEnabled, serverId, sessionId]);
+  }, [deliverablesEnabled, serverId, sessionId, visible]);
 
   useEffect(() => {
-    if (!pendingDeliverableLocate) return undefined;
+    if (!pendingDeliverableLocate) {
+      activeLocateScopeRef.current = null;
+      return undefined;
+    }
+    const requestId = pendingDeliverableLocate.requestId
+      ?? pendingDeliverableLocate.eventId
+      ?? `dloc_${nextLocalDeliverableLocateIdRef.current++}`;
+    const sessionScope = `${serverId ?? ''}\u0001${sessionId ?? ''}`;
+    activeLocateScopeRef.current = { requestId, sessionScope };
+    const clearKey = requestId;
+    const normalizedEventId = typeof pendingDeliverableLocate.eventId === 'string' && pendingDeliverableLocate.eventId.trim().length > 0
+      ? pendingDeliverableLocate.eventId.trim()
+      : null;
     const anchorRecord: DeliverableRecord | null = pendingDeliverableLocate.record
-      ?? (pendingDeliverableLocate.source
+      ?? ((pendingDeliverableLocate.source || (!normalizedEventId && pendingDeliverableLocate.eventTs != null))
         ? {
-          id: pendingDeliverableLocate.deliverableId ?? pendingDeliverableLocate.eventId,
+          id: pendingDeliverableLocate.deliverableId ?? normalizedEventId ?? String(pendingDeliverableLocate.eventTs ?? ''),
           serverId: serverId ?? null,
           serverName: null,
           sessionName: sessionId ?? null,
           projectName: null,
           projectDir: workdir ?? null,
-          sourceEventId: pendingDeliverableLocate.eventId,
+          sourceEventId: normalizedEventId,
           sourceEventTs: pendingDeliverableLocate.eventTs ?? null,
           title: '',
           summary: '',
           tags: [],
           dedupKey: null,
-          source: pendingDeliverableLocate.source,
+          source: pendingDeliverableLocate.source ?? DELIVERABLE_SOURCES.MCP,
           pinned: false,
           pinnedAt: null,
           createdAt: pendingDeliverableLocate.recordCreatedAt ?? pendingDeliverableLocate.eventTs ?? 0,
@@ -6239,6 +6349,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
           && item.event.payload?.automation === true
           && item.event.payload?.automationKind === TASK_PAIR_AUTOMATION_KIND,
         isTaskPairTimelineEvent: item.event?.type === TASK_PAIR_TIMELINE_EVENT,
+        isTaskPairNotification: Boolean(item.taskPairNotification),
         hasLinkedEvents: Boolean(item.linkedEvents && item.linkedEvents.length > 0),
         ts: item.ts ?? item.event?.ts ?? item.toolEvents?.[0]?.ts,
         lastTs: item.lastTs ?? item.toolEvents?.[item.toolEvents.length - 1]?.ts,
@@ -6257,22 +6368,129 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         serverId,
         sessionId,
         locateEventRefs,
-        { hasOlderEvents: hasOlderOutsideWindow || hasOlderHistory },
+        {
+          hasOlderEvents: hasOlderOutsideWindow || hasOlderHistory,
+          coveredRanges: loadedTimelineRanges,
+        },
       );
     }
-    const locateKey = anchorTarget?.eventId ?? anchorTarget?.itemKey ?? pendingDeliverableLocate.eventId;
+    const activeLoadForCurrent = tsLocateLoadAttemptRef.current
+      && tsLocateLoadAttemptRef.current.requestId === requestId
+      && tsLocateLoadAttemptRef.current.sessionScope === sessionScope
+      ? tsLocateLoadAttemptRef.current
+      : null;
+    if (!normalizedEventId && activeLoadForCurrent?.status === 'loading') {
+      // Do not prematurely latch onto a fragment merged by another request or
+      // concurrent update while this timestamp-only request's own context load is in flight.
+      return undefined;
+    }
+    const locateKey = anchorTarget?.eventId ?? anchorTarget?.itemKey ?? normalizedEventId;
+    if (!locateKey) {
+      if (loading) return undefined;
+      const anchorTs = pendingDeliverableLocate.eventTs
+        ?? pendingDeliverableLocate.record?.sourceEventTs
+        ?? pendingDeliverableLocate.record?.createdAt
+        ?? null;
+      if (typeof anchorTs !== 'number' || !Number.isFinite(anchorTs) || anchorTs <= 0) {
+        tsLocateLoadAttemptRef.current = null;
+        clearPendingDeliverableSourceJump(clearKey);
+        setPendingDeliverableLocate(null);
+        showDeliverableNotice(t('deliverables.locateFailed'), 'error');
+        return undefined;
+      }
+
+      // First widen the bounded tail derivation window when rawSourceEvents already
+      // contains events at or before anchorTs outside the current derived slice.
+      const anchorCoveredByRanges = !loadedTimelineRanges
+        || loadedTimelineRanges.length === 0
+        || isTimestampCoveredByRanges(anchorTs, loadedTimelineRanges);
+      if (anchorCoveredByRanges && derivedTail.windowStartIndex > 0 && rawSourceEvents.length > 0 && rawSourceEvents[0]!.ts <= anchorTs) {
+        const targetStartIndex = findTurnStartIndexForTimestamp(rawSourceEvents, anchorTs);
+        if (targetStartIndex < derivedTail.windowStartIndex) {
+          const neededTailEvents = rawSourceEvents.length - targetStartIndex;
+          const nextLimit = Math.min(
+            rawSourceEvents.length,
+            Math.max(
+              effectiveRenderLimit + CHAT_RENDER_ITEM_INCREMENT,
+              Math.ceil(neededTailEvents / VIEW_TAIL_EVENTS_PER_ITEM),
+            ),
+          );
+          if (nextLimit > effectiveRenderLimit) {
+            setRenderItemLimit(nextLimit);
+            return undefined;
+          }
+        }
+      }
+
+      // Next, if history may hold the owning turn/reply, fetch timestamp-bounded context once per request.
+      // Bind promise completion strictly to (requestId, sessionScope, mountedRef) rather than effect cleanup
+      // so ordinary streaming rerenders never strand an in-flight locate request.
+      if (onLoadMessageContext && (!anchorCoveredByRanges || hasOlderHistory || rawSourceEvents.length === 0 || rawSourceEvents[0]!.ts > anchorTs)) {
+        const priorAttempt = tsLocateLoadAttemptRef.current;
+        if (!priorAttempt || priorAttempt.requestId !== requestId || priorAttempt.sessionScope !== sessionScope) {
+          const isCurrent = () => (
+            mountedRef.current
+            && activeLocateScopeRef.current?.requestId === requestId
+            && activeLocateScopeRef.current?.sessionScope === sessionScope
+            && tsLocateLoadAttemptRef.current?.requestId === requestId
+            && tsLocateLoadAttemptRef.current?.sessionScope === sessionScope
+          );
+          const finalizeFailure = () => {
+            if (!isCurrent()) return;
+            tsLocateLoadAttemptRef.current = null;
+            activeLocateScopeRef.current = null;
+            clearPendingDeliverableSourceJump(clearKey);
+            setPendingDeliverableLocate((cur) => (cur?.requestId === requestId ? null : cur));
+            showDeliverableNotice(t('deliverables.locateFailed'), 'error');
+          };
+          const promise = Promise.resolve().then(() => onLoadMessageContext(null, anchorTs, { shouldCommit: isCurrent }));
+          tsLocateLoadAttemptRef.current = {
+            requestId,
+            sessionScope,
+            status: 'loading',
+            promise,
+          };
+          void promise.then((loaded) => {
+            if (!isCurrent()) return;
+            if (!loaded) {
+              finalizeFailure();
+              return;
+            }
+            tsLocateLoadAttemptRef.current = {
+              requestId,
+              sessionScope,
+              status: 'done',
+              promise,
+            };
+            setTsLocateRevision((n) => n + 1);
+          }, () => {
+            finalizeFailure();
+          });
+          return undefined;
+        }
+        if (priorAttempt.status === 'loading') return undefined;
+      }
+
+      tsLocateLoadAttemptRef.current = null;
+      activeLocateScopeRef.current = null;
+      clearPendingDeliverableSourceJump(clearKey);
+      setPendingDeliverableLocate((cur) => (cur?.requestId === requestId ? null : cur));
+      showDeliverableNotice(t('deliverables.locateFailed'), 'error');
+      return undefined;
+    }
+    tsLocateLoadAttemptRef.current = null;
     return revealEvent(locateKey, (root, target) => {
       commitExplicitLocateScroll(root, target);
       target.classList.add('chat-pin-located');
       window.setTimeout(() => target.classList.remove('chat-pin-located'), 1_800);
-      clearPendingDeliverableSourceJump(pendingDeliverableLocate.eventId);
-      setPendingDeliverableLocate(null);
+      clearPendingDeliverableSourceJump(clearKey);
+      setPendingDeliverableLocate((cur) => (cur?.requestId === requestId ? null : cur));
     }, () => {
-      clearPendingDeliverableSourceJump(pendingDeliverableLocate.eventId);
-      setPendingDeliverableLocate(null);
+      clearPendingDeliverableSourceJump(clearKey);
+      setPendingDeliverableLocate((cur) => (cur?.requestId === requestId ? null : cur));
       showDeliverableNotice(t('deliverables.locateFailed'), 'error');
     }, pendingDeliverableLocate.eventTs ?? undefined);
-  }, [eventsProp, hasOlderHistory, hasOlderOutsideWindow, pendingDeliverableLocate, revealEvent, renderedRevision, serverId, sessionId, showDeliverableNotice, t, viewItems, workdir]);
+  }, [derivedTail.windowStartIndex, effectiveRenderLimit, eventsProp, hasOlderHistory, hasOlderOutsideWindow, loadedTimelineRanges, loading, onLoadMessageContext, pendingDeliverableLocate, rawSourceEvents, revealEvent, renderedRevision, serverId, sessionId, showDeliverableNotice, t, tsLocateRevision, viewItems, workdir]);
 
   const scrollScopeKey = sessionId ? `${serverId ?? ''}:${sessionId}` : (serverId ?? '');
   const loadOlderSlotShownForScopeRef = useRef<{ scope: string; shown: boolean }>({ scope: scrollScopeKey, shown: false });
@@ -8760,6 +8978,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
                 onPageChange={deliverables.setPage}
                 onOpenItem={handleOpenDeliverableItem}
                 onJumpToSource={handleJumpToDeliverableSource}
+                onQuote={!preview ? onQuote : undefined}
                 onUpdate={deliverables.update}
                 onTogglePin={(rec) => deliverables.togglePin(rec)}
                 onDelete={deliverables.remove}
@@ -9110,9 +9329,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
               return <SupervisionStatusRun key={item.key} item={item} />;
             }
             if (item.type === 'assistant-block') {
-              const blockId = item.taskPairNotification
-                ? (item.eventIds?.[item.eventIds.length - 1] ?? item.key)
-                : (item.eventIds?.[0] ?? item.key);
+              const blockId = resolvePresentationDomEventId(item);
               if (item.taskPairNotification) {
                 return (
                   <TaskPairEventChip
@@ -9141,50 +9358,52 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
                 onSaveDeliverable: (target: ChatDeliverableBookmarkTarget) =>
                   handleSaveDeliverableFromMessage(target, blockId, item.lastTs ?? item.ts),
               } : null;
+              const embeddedBlockDeliverables = blockCapsules && blockCapsules.length > 0 ? (
+                <DeliverableInlineCapsules
+                  deliverables={blockCapsules}
+                  embedded
+                  onOpenItem={handleOpenDeliverableItem}
+                  onTogglePin={(rec) => { void deliverables.togglePin(rec); }}
+                  onOpenInPanel={handleOpenDeliverableInPanel}
+                  onQuoteDeliverable={!preview && onQuote ? handleQuoteDeliverable : undefined}
+                  onQuoteItem={!preview && onQuote ? handleQuoteDeliverableItem : undefined}
+                  mutating={deliverables.mutating}
+                />
+              ) : undefined;
               return (
-                <div key={item.key} class="chat-deliverable-host">
-                  <ChatDeliverableBookmarkContext.Provider value={blockBookmarkCtx}>
-                    <AssistantBlock
-                      // The row key is stable across the run losing its oldest event; the DOM
-                      // marker stays a real, current event id (the run's first or merged card's latest).
-                      eventId={blockId}
-                      text={item.text!}
-                      automation={item.assistantAutomation === true}
-                      streaming={item.assistantStreaming === true}
-                      executionState={item.executionState}
-                      delegationMetadata={item.delegationMetadata}
-                      taskPairNotification={item.taskPairNotification}
-                      taskPairMergedEvents={item.taskPairMergedEvents}
-                      serverId={serverId}
-                      sessions={sessions}
-                      liveAssignmentStatuses={item.delegationMetadata ? liveAssignmentStatuses : undefined}
-                      ts={item.lastTs ?? item.ts ?? 0}
-                      onPathClick={pathClickHandler}
-                      onCloudDocClick={cloudDocClickHandler}
-                      onRemoteDesktopClick={remoteDesktopClickHandler}
-                      onRemoteDesktopQuote={remoteDesktopQuoteHandler}
-                      onUrlClick={urlClickHandler}
-                      onDownload={downloadHandler}
-                      onHtmlPreview={htmlPreviewHandler}
-                      onImagePreview={imagePreviewHandler}
-                      onOpenLocalWebPreview={onOpenLocalWebPreview}
-                      ttsSpeaking={ttsState.status === 'speaking' && ttsState.activeMessageId === blockId}
-                      onToggleSpeak={!preview && ttsSupported ? handleToggleSpeak : undefined}
-                      providerErrorCode={item.providerErrorCode}
-                      providerErrorAgentId={signInAgentId}
-                      onSignInProvider={signInAgentId && ws ? (id) => { ws.startProviderAuth(id, sessionId ?? undefined, 'manual'); } : undefined}
-                    />
-                  </ChatDeliverableBookmarkContext.Provider>
-                  {blockCapsules && blockCapsules.length > 0 && (
-                    <DeliverableInlineCapsules
-                      deliverables={blockCapsules}
-                      onOpenItem={handleOpenDeliverableItem}
-                      onTogglePin={(rec) => { void deliverables.togglePin(rec); }}
-                      onOpenInPanel={handleOpenDeliverableInPanel}
-                      mutating={deliverables.mutating}
-                    />
-                  )}
-                </div>
+                <ChatDeliverableBookmarkContext.Provider key={item.key} value={blockBookmarkCtx}>
+                  <AssistantBlock
+                    // The row key is stable across the run losing its oldest event; the DOM
+                    // marker stays a real, current event id (the run's first or merged card's latest).
+                    eventId={blockId}
+                    text={item.text!}
+                    automation={item.assistantAutomation === true}
+                    streaming={item.assistantStreaming === true}
+                    executionState={item.executionState}
+                    delegationMetadata={item.delegationMetadata}
+                    taskPairNotification={item.taskPairNotification}
+                    taskPairMergedEvents={item.taskPairMergedEvents}
+                    serverId={serverId}
+                    sessions={sessions}
+                    liveAssignmentStatuses={item.delegationMetadata ? liveAssignmentStatuses : undefined}
+                    ts={item.lastTs ?? item.ts ?? 0}
+                    onPathClick={pathClickHandler}
+                    onCloudDocClick={cloudDocClickHandler}
+                    onRemoteDesktopClick={remoteDesktopClickHandler}
+                    onRemoteDesktopQuote={remoteDesktopQuoteHandler}
+                    onUrlClick={urlClickHandler}
+                    onDownload={downloadHandler}
+                    onHtmlPreview={htmlPreviewHandler}
+                    onImagePreview={imagePreviewHandler}
+                    onOpenLocalWebPreview={onOpenLocalWebPreview}
+                    ttsSpeaking={ttsState.status === 'speaking' && ttsState.activeMessageId === blockId}
+                    onToggleSpeak={!preview && ttsSupported ? handleToggleSpeak : undefined}
+                    providerErrorCode={item.providerErrorCode}
+                    providerErrorAgentId={signInAgentId}
+                    onSignInProvider={signInAgentId && ws ? (id) => { ws.startProviderAuth(id, sessionId ?? undefined, 'manual'); } : undefined}
+                    embeddedDeliverables={embeddedBlockDeliverables}
+                  />
+                </ChatDeliverableBookmarkContext.Provider>
               );
             }
             if (item.type === 'tool-group') {
@@ -9219,32 +9438,52 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
                 onSaveDeliverable: (target: ChatDeliverableBookmarkTarget) =>
                   handleSaveDeliverableFromMessage(target, item.event!.eventId, item.event!.ts),
               } : null;
+              const canEmbedInEventBubble = item.event!.type === 'user.message';
+              const eventCapsuleNode = eventCapsules && eventCapsules.length > 0 ? (
+                <DeliverableInlineCapsules
+                  deliverables={eventCapsules}
+                  embedded={canEmbedInEventBubble}
+                  onOpenItem={handleOpenDeliverableItem}
+                  onTogglePin={(rec) => { void deliverables.togglePin(rec); }}
+                  onOpenInPanel={handleOpenDeliverableInPanel}
+                  onQuoteDeliverable={!preview && onQuote ? handleQuoteDeliverable : undefined}
+                  onQuoteItem={!preview && onQuote ? handleQuoteDeliverableItem : undefined}
+                  mutating={deliverables.mutating}
+                />
+              ) : undefined;
               const eventNode = (
                 <ChatDeliverableBookmarkContext.Provider value={eventBookmarkCtx}>
-                  <ChatEvent event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} taskPairMergedEvents={item.taskPairMergedEvents} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onCollabJump={collabJumpHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} onResendFailed={onResendFailed} isPendingAskQuestion={isInlineTimelineAskPending(item.event!)} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} />
+                  <ChatEvent event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} taskPairMergedEvents={item.taskPairMergedEvents} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onCollabJump={collabJumpHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} onResendFailed={onResendFailed} isPendingAskQuestion={isInlineTimelineAskPending(item.event!)} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} embeddedDeliverables={canEmbedInEventBubble ? eventCapsuleNode : undefined} />
                 </ChatDeliverableBookmarkContext.Provider>
               );
-              if (eventCapsules && eventCapsules.length > 0) {
+              if (!canEmbedInEventBubble && eventCapsuleNode) {
                 return (
                   <div key={item.key} class="chat-deliverable-host">
                     {eventNode}
-                    <DeliverableInlineCapsules
-                      deliverables={eventCapsules}
-                      onOpenItem={handleOpenDeliverableItem}
-                      onTogglePin={(rec) => { void deliverables.togglePin(rec); }}
-                      onOpenInPanel={handleOpenDeliverableInPanel}
-                      mutating={deliverables.mutating}
-                    />
+                    {eventCapsuleNode}
                   </div>
                 );
               }
               return (
                 <ChatDeliverableBookmarkContext.Provider key={item.key} value={eventBookmarkCtx}>
-                  <ChatEvent event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} taskPairMergedEvents={item.taskPairMergedEvents} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onCollabJump={collabJumpHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} onResendFailed={onResendFailed} isPendingAskQuestion={isInlineTimelineAskPending(item.event!)} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} />
+                  <ChatEvent event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} taskPairMergedEvents={item.taskPairMergedEvents} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onCollabJump={collabJumpHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} onResendFailed={onResendFailed} isPendingAskQuestion={isInlineTimelineAskPending(item.event!)} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} embeddedDeliverables={canEmbedInEventBubble ? eventCapsuleNode : undefined} />
                 </ChatDeliverableBookmarkContext.Provider>
               );
             }
             const linkedCapsules = deliverablesByItemKey.get(item.key);
+            const canEmbedInLinkedBubble = item.event!.type === 'user.message';
+            const linkedCapsuleNode = linkedCapsules && linkedCapsules.length > 0 ? (
+              <DeliverableInlineCapsules
+                deliverables={linkedCapsules}
+                embedded={canEmbedInLinkedBubble}
+                onOpenItem={handleOpenDeliverableItem}
+                onTogglePin={(rec) => { void deliverables.togglePin(rec); }}
+                onOpenInPanel={handleOpenDeliverableInPanel}
+                onQuoteDeliverable={!preview && onQuote ? handleQuoteDeliverable : undefined}
+                onQuoteItem={!preview && onQuote ? handleQuoteDeliverableItem : undefined}
+                mutating={deliverables.mutating}
+              />
+            ) : undefined;
             const linkedBookmarkCtx = deliverablesEnabled && item.event!.type === 'user.message' ? {
               serverId,
               savedItemKeys: deliverables.savedItemKeys,
@@ -9258,7 +9497,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
             return (
               <div key={item.key} class="chat-linked-event-group">
                 <ChatDeliverableBookmarkContext.Provider value={linkedBookmarkCtx}>
-                  <ChatEvent event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onCollabJump={collabJumpHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} onResendFailed={onResendFailed} isPendingAskQuestion={isInlineTimelineAskPending(item.event!)} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} />
+                  <ChatEvent event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onCollabJump={collabJumpHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} onResendFailed={onResendFailed} isPendingAskQuestion={isInlineTimelineAskPending(item.event!)} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} embeddedDeliverables={canEmbedInLinkedBubble ? linkedCapsuleNode : undefined} />
                 </ChatDeliverableBookmarkContext.Provider>
                 {linkedEventRows()}
               </div>
@@ -9291,15 +9530,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
                       onAskAnswer={handleTimelineAskAnswer}
                     />
                   ))}
-                  {linkedCapsules && linkedCapsules.length > 0 && (
-                    <DeliverableInlineCapsules
-                      deliverables={linkedCapsules}
-                      onOpenItem={handleOpenDeliverableItem}
-                      onTogglePin={(rec) => { void deliverables.togglePin(rec); }}
-                      onOpenInPanel={handleOpenDeliverableInPanel}
-                      mutating={deliverables.mutating}
-                    />
-                  )}
+                  {!canEmbedInLinkedBubble && linkedCapsuleNode}
                 </>
               );
             }
@@ -9549,7 +9780,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
               <button onClick={() => { setShowFilePanel(false); try { localStorage.setItem(panelOpenKey(sessionId), '0'); } catch { /* ignore */ } }} style={{ background: 'none', border: 'none', color: 'var(--light-text-muted, #64748b)', cursor: 'pointer', fontSize: 14, padding: '2px 6px' }}>✕</button>
             </div>
             <FileBrowser
-              key={filePanelRevealDir ? `reveal:${filePanelRevealDir}` : 'default'}
+              key="default"
               ws={ws}
               serverId={serverId}
               sessionName={sessionId ?? undefined}
@@ -9558,7 +9789,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
               canShare={canManageFileShares}
               mode="file-single"
               layout="panel"
-              initialPath={filePanelRevealDir ?? workdir ?? '~'}
+              initialPath={workdir ?? '~'}
               hideFooter
               changesRootPath={workdir ?? undefined}
               refreshTrigger={filePanelRefreshTrigger}
@@ -10392,6 +10623,7 @@ const AssistantBlock = memo(function AssistantBlock({
   providerErrorCode,
   providerErrorAgentId,
   onSignInProvider,
+  embeddedDeliverables,
 }: AssistantBlockProps) {
   const { t } = useTranslation();
   const status = executionState === SUPERVISION_EXECUTION_STATES.WAITING
@@ -10437,6 +10669,7 @@ const AssistantBlock = memo(function AssistantBlock({
           {status.label}
         </span>
       )}
+      {embeddedDeliverables}
       {!statusOnly && (
         <div class="chat-assistant-footer">
           <DelegationClaimBadge metadata={delegationMetadata} liveAssignmentStatuses={liveAssignmentStatuses} messageTs={ts} />
@@ -10922,6 +11155,7 @@ const ChatEvent = memo(function ChatEvent({
   isPendingAskQuestion,
   answeredText,
   onAskAnswer,
+  embeddedDeliverables,
 }: {
   event: TimelineEvent;
   visible?: boolean;
@@ -10945,6 +11179,7 @@ const ChatEvent = memo(function ChatEvent({
   isPendingAskQuestion?: boolean;
   answeredText?: string;
   onAskAnswer?: (toolUseId: string, answer: string, eventId?: string) => boolean | void;
+  embeddedDeliverables?: ComponentChildren;
 }) {
   const { t, i18n } = useTranslation();
   const locale = resolveI18nLocale(i18n);
@@ -10967,6 +11202,7 @@ const ChatEvent = memo(function ChatEvent({
         return (
           <div class={`chat-event chat-user chat-user-cron-run${originClass}`} data-event-id={event.eventId} data-message-origin={origin}>
             <CronRunCard run={cronRun} locale={locale} ts={event.ts} />
+            {embeddedDeliverables}
           </div>
         );
       }
@@ -10981,6 +11217,7 @@ const ChatEvent = memo(function ChatEvent({
               showDetailsLabel={t('chat.supervision_prompt.show_details')}
               hideDetailsLabel={t('chat.supervision_prompt.hide_details')}
             />
+            {embeddedDeliverables}
           </div>
         );
       }
@@ -11004,6 +11241,7 @@ const ChatEvent = memo(function ChatEvent({
               onImagePreview={onImagePreview}
               onOpenLocalWebPreview={onOpenLocalWebPreview}
             />
+            {embeddedDeliverables}
           </div>
         );
       }
@@ -11122,9 +11360,11 @@ const ChatEvent = memo(function ChatEvent({
               isAgent={isAgent}
               compactPathBadge={origin === CHAT_MESSAGE_ORIGINS.USER}
               collapseLeadingQuotes={origin === CHAT_MESSAGE_ORIGINS.USER}
+              beforeFooter={embeddedDeliverables}
               footerRight={timeAndStatus}
             />
           )}
+          {!userText && embeddedDeliverables}
           {!userText && timeAndStatus}
         </div>
       );
@@ -11541,7 +11781,7 @@ const AskQuestionTimelineCard = memo(function AskQuestionTimelineCard({
   const cardKey = getPendingQuestionKey(event.sessionId, toolUseId, event.eventId);
   const contextAnsweredText = scopedDismissal?.submittedAnswers?.get(cardKey)?.trim() ?? '';
   const effectiveAnsweredText = answeredText?.trim() || submittedAnswer?.trim() || contextAnsweredText;
-  const cardDisposition = scopedDismissal?.closedQuestions?.get(cardKey);
+  const cardDisposition = getPendingQuestionClosureDisposition(scopedDismissal?.closedQuestions, event.sessionId, toolUseId, event.eventId);
   const isInlineClosed = cardDisposition === 'answered' || cardDisposition === 'inline_dismissed';
   const isUnansweredDismissal = !effectiveAnsweredText && cardDisposition === 'inline_dismissed';
   const isInteractive = isPending && Boolean(onAskAnswer) && displayQuestions.length > 0
@@ -12144,6 +12384,7 @@ function UserMessageText({
   isAgent,
   compactPathBadge = false,
   collapseLeadingQuotes = false,
+  beforeFooter,
   footerRight,
 }: {
   text: string;
@@ -12160,6 +12401,7 @@ function UserMessageText({
   isAgent?: boolean;
   compactPathBadge?: boolean;
   collapseLeadingQuotes?: boolean;
+  beforeFooter?: ComponentChildren;
   footerRight?: ComponentChildren;
 }) {
   const { t } = useTranslation();
@@ -12348,10 +12590,12 @@ function UserMessageText({
             richContent.nodes
           )}
         </div>
+        {(isAgent || shouldFold) && beforeFooter}
         {foldFooter}
         {trailingReply && <DelegationReplyInstructionCardView card={trailingReply} />}
       </div>
       {/* Keep the non-foldable, non-Agent timestamp/status DOM and height unchanged. */}
+      {!isAgent && !shouldFold && beforeFooter}
       {!isAgent && !shouldFold && footerRight}
     </>
   );
@@ -12490,10 +12734,7 @@ function splitPathsAndUrlsCore(
     hoistImagePreviews = false,
     taggedAttachmentPathsOnly = false,
   } = options;
-  const hasCloudDocText = text.includes('[CloudDoc:') || text.includes('cdoc_');
-  const hasRemoteDesktopText = text.includes(REMOTE_DESKTOP_CITATION_PREFIX) || text.includes(MACHINE_MARKER_PREFIX);
-  const hasAgentSkillText = text.includes(AGENT_SKILL_REFERENCE_MARKER);
-  const hasServerRefText = text.includes(SERVER_MARKER_PREFIX);
+  const hasInlineRefText = mayContainInlineReferenceToken(text) || text.includes('cdoc_');
   if (
     !onPathClick
     && !onUrlClick
@@ -12504,10 +12745,7 @@ function splitPathsAndUrlsCore(
     && !onCloudDocClick
     && !onRemoteDesktopClick
     && !onRemoteDesktopQuote
-    && !hasCloudDocText
-    && !hasRemoteDesktopText
-    && !hasAgentSkillText
-    && !hasServerRefText
+    && !hasInlineRefText
     && !compactPathBadge
   ) {
     const hasProse = text.trim().length > 0;

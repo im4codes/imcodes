@@ -1,6 +1,7 @@
 /**
  * @vitest-environment jsdom
  */
+import { createHash } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/preact';
 import { useContext } from 'preact/hooks';
@@ -17,7 +18,17 @@ import {
 } from '@shared/ask-answer.js';
 import { isCompletedNativeAskToolResultPayload } from '@shared/ask-question-normalize.js';
 import type { GlobalTaskBrainSummary } from '../../shared/global-task-mode.js';
-import { AskQuestionDismissContext, getPendingQuestionKey } from '../src/ask-question-dismiss.js';
+import {
+  AskQuestionDismissContext,
+  buildAskQuestionDismissScope,
+  getPendingQuestionClosureDisposition,
+  getPendingQuestionEventHashKey,
+  getPendingQuestionKey,
+  hashAskQuestionEventIdSync,
+  isPendingQuestionInSet,
+  loadPersistedAskDismissals,
+} from '../src/ask-question-dismiss.js';
+import { AskAnswerTracker } from '../src/ask-answer-tracker.js';
 import {
   findPendingAsyncQuestions,
   findTrailingAskQuestionWithBoundary,
@@ -43,8 +54,11 @@ const {
   prefsStore,
   wsInstances,
   globalTaskSubscribers,
+  globalTaskAskResolvedListeners,
   globalTaskStateRef,
   updateLiveActivitySpy,
+  dismissResolvedAskSpy,
+  closeDesktopAskNotificationSpy,
   dismissCtxRef,
 } = vi.hoisted(() => ({
   apiFetchMock: vi.fn(),
@@ -87,6 +101,7 @@ const {
     emitMessage: (msg: Record<string, unknown>) => void;
   }>,
   globalTaskSubscribers: new Set<(state: unknown) => void>(),
+  globalTaskAskResolvedListeners: new Set<(frame: Record<string, unknown>) => void>(),
   globalTaskStateRef: {
     current: {
       connected: true,
@@ -107,12 +122,16 @@ const {
     },
   },
   updateLiveActivitySpy: vi.fn(async () => undefined),
+  dismissResolvedAskSpy: vi.fn(async () => undefined),
+  closeDesktopAskNotificationSpy: vi.fn(() => 0),
   dismissCtxRef: {
     current: null as {
       closedQuestions: ReadonlyMap<string, string> | undefined;
       submittedAnswers?: ReadonlyMap<string, string>;
+      authoritativeQuestions?: ReadonlySet<string>;
       dismiss?: (sessionName: string, toolUseId: string, eventId: string) => void;
       dismissInline?: (sessionName: string, toolUseId: string, eventId: string) => void;
+      reconcile?: (sessionName: string, snapshot: unknown) => void;
     } | null,
   },
 }));
@@ -165,6 +184,7 @@ vi.mock('@capacitor/core', () => ({
     Plugins: {
       ImcodesPro: {
         updateLiveActivity: updateLiveActivitySpy,
+        dismissResolvedAsk: dismissResolvedAskSpy,
       },
     },
   },
@@ -248,7 +268,19 @@ vi.mock('../src/global-task-mode-store.js', async (importOriginal) => {
         return () => { globalTaskSubscribers.delete(fn); };
       }),
       subscribeNotifications: vi.fn(() => () => undefined),
+      subscribeAskAnswerResolved: vi.fn((fn: (frame: Record<string, unknown>) => void) => {
+        globalTaskAskResolvedListeners.add(fn);
+        return () => { globalTaskAskResolvedListeners.delete(fn); };
+      }),
     },
+  };
+});
+
+vi.mock('../src/desktop-notifications.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/desktop-notifications.js')>();
+  return {
+    ...actual,
+    closeDesktopAskNotification: (...args: unknown[]) => closeDesktopAskNotificationSpy(...args),
   };
 });
 
@@ -414,14 +446,16 @@ vi.mock('../src/components/Sidebar.js', () => ({
 vi.mock('../src/components/SessionTree.js', () => ({ SessionTree: () => null }));
 vi.mock('../src/components/SessionTabs.js', () => ({ SessionTabs: () => null }));
 vi.mock('../src/components/SessionPane.js', () => ({
-  SessionPane: () => {
+  SessionPane: (props: { onReconcilePendingQuestions?: (sessionName: string, snapshot: unknown) => void }) => {
     const ctx = useContext(AskQuestionDismissContext);
     dismissCtxRef.current = ctx
       ? {
           closedQuestions: ctx.closedQuestions,
           submittedAnswers: ctx.submittedAnswers,
+          authoritativeQuestions: ctx.authoritativeQuestions,
           dismiss: ctx.dismiss,
           dismissInline: ctx.dismissInline,
+          reconcile: props.onReconcilePendingQuestions,
         }
       : null;
     return <div data-testid="session-pane" />;
@@ -1202,6 +1236,350 @@ describe('AskQuestion cross-device sync (App, timeline helpers, WsClient)', () =
     await waitFor(() => expect(screen.queryByTestId('ask-card-tu-rem-1')).toBeNull());
     expect(dismissCtxRef.current?.closedQuestions?.get(getPendingQuestionKey('deck_b_brain', 'tu-rem-1', 'evt-rem-1'))).toBe('inline_dismissed');
   });
+
+  it('preserves full answers when cross-pod PG NOTIFY omits answer in both arrival orders', async () => {
+    nativeState.isNative = false;
+    nativeState.platform = 'web';
+    globalTaskAskResolvedListeners.clear();
+
+    render(<App />);
+    await waitFor(() => expect(wsInstances.length).toBeGreaterThan(0));
+    await waitFor(() => expect(globalTaskAskResolvedListeners.size).toBeGreaterThan(0));
+    const activeWs = wsInstances[wsInstances.length - 1]!;
+    const fullAnswer = '答'.repeat(4000); // > 12KB UTF-8, exceeds PG NOTIFY budget
+
+    // Order 1: Same-server full answer arrives first, then cross-pod omitted-answer PG frame arrives.
+    const cardKey1 = getPendingQuestionKey('deck_a_brain', 'toolu_order_1', 'evt_order_1');
+    act(() => {
+      activeWs.emitMessage({
+        type: ASK_ANSWER_RESOLVED_MSG,
+        sessionName: 'deck_a_brain',
+        toolUseId: 'toolu_order_1',
+        eventId: 'evt_order_1',
+        answer: fullAnswer,
+        disposition: 'answered',
+        resolvedAt: 1001,
+      });
+    });
+    await waitFor(() => expect(dismissCtxRef.current?.submittedAnswers?.get(cardKey1)).toBe(fullAnswer));
+
+    act(() => {
+      for (const listener of [...globalTaskAskResolvedListeners]) {
+        listener({
+          type: ASK_ANSWER_RESOLVED_MSG,
+          serverId: 'srv-a',
+          sessionName: 'deck_a_brain',
+          toolUseId: 'toolu_order_1',
+          eventId: 'evt_order_1',
+          disposition: 'answered',
+          resolvedAt: 1002,
+        });
+      }
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(dismissCtxRef.current?.submittedAnswers?.get(cardKey1)).toBe(fullAnswer);
+    expect(dismissCtxRef.current?.closedQuestions?.get(cardKey1)).toBe('answered');
+
+    // Order 2: Cross-pod omitted-answer PG frame arrives first, then same-server full answer arrives.
+    const cardKey2 = getPendingQuestionKey('deck_a_brain', 'toolu_order_2', 'evt_order_2');
+    act(() => {
+      for (const listener of [...globalTaskAskResolvedListeners]) {
+        listener({
+          type: ASK_ANSWER_RESOLVED_MSG,
+          serverId: 'srv-a',
+          sessionName: 'deck_a_brain',
+          toolUseId: 'toolu_order_2',
+          eventId: 'evt_order_2',
+          disposition: 'answered',
+          resolvedAt: 2001,
+        });
+      }
+    });
+    await waitFor(() => expect(dismissCtxRef.current?.closedQuestions?.get(cardKey2)).toBe('answered'));
+
+    act(() => {
+      activeWs.emitMessage({
+        type: ASK_ANSWER_RESOLVED_MSG,
+        sessionName: 'deck_a_brain',
+        toolUseId: 'toolu_order_2',
+        eventId: 'evt_order_2',
+        answer: fullAnswer,
+        disposition: 'answered',
+        resolvedAt: 2002,
+      });
+    });
+    await waitFor(() => expect(dismissCtxRef.current?.submittedAnswers?.get(cardKey2)).toBe(fullAnswer));
+  });
+
+  it('persists primary-account cross-server ask.answer.resolved under the primary account scope while viewing a companion account server', async () => {
+    nativeState.isNative = false;
+    nativeState.platform = 'web';
+    globalTaskAskResolvedListeners.clear();
+    history.replaceState(null, '', '/#/srv-shared-id');
+    localStorage.setItem('rcc_server', 'srv-shared-id');
+
+    fetchAuthAccountsMock.mockResolvedValue({
+      accounts: [
+        { userId: 'user-a', username: 'alice', displayName: 'Alice' },
+        { userId: 'user-b', username: 'bob', displayName: 'Bob' },
+      ],
+      companionAccounts: [
+        { userId: 'user-b', username: 'bob', displayName: 'Bob' },
+      ],
+      maxAccounts: 5,
+    });
+
+    apiFetchMock.mockImplementation(async (path: string, opts?: { accountUserId?: string }) => {
+      if (path === '/api/auth/user/me') {
+        return { id: 'user-a', username: 'alice', display_name: 'Alice', is_admin: false, has_password: true };
+      }
+      if (path.startsWith('/api/watch/sessions')) return { sessions: [] };
+      if (path === '/api/server' && opts?.accountUserId === 'user-b') {
+        return { servers: [{ id: 'srv-shared-id', name: 'Bob Box', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 1 }] };
+      }
+      if (path === '/api/server') {
+        return { servers: [{ id: 'srv-a', name: 'Alice Box', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 1 }] };
+      }
+      if (path === '/api/server/srv-shared-id/sessions') {
+        return {
+          sessions: [{
+            name: 'deck_comp_brain',
+            project_name: 'Companion Brain',
+            role: 'brain',
+            agent_type: 'claude-code-sdk',
+            state: 'running',
+            project_dir: '/work/bob',
+          }],
+        };
+      }
+      return {};
+    });
+
+    render(<App />);
+    await waitFor(() => {
+      expect(wsInstances.some((w) => w.serverId === 'srv-shared-id' && w.accountUserId === 'user-b')).toBe(true);
+    });
+    await waitFor(() => expect(globalTaskAskResolvedListeners.size).toBeGreaterThan(0));
+
+    const companionWs = wsInstances.find((w) => w.serverId === 'srv-shared-id' && w.accountUserId === 'user-b')!;
+    const cardKey = getPendingQuestionKey('deck_comp_brain', 'toolu_same_id', 'evt_same_id');
+    act(() => {
+      companionWs.emitMessage({
+        type: 'timeline.event',
+        event: {
+          type: 'ask.question',
+          eventId: 'evt_same_id',
+          sessionId: 'deck_comp_brain',
+          ts: Date.now(),
+          payload: {
+            toolUseId: 'toolu_same_id',
+            questions: [{ question: 'Companion question?', options: [{ label: 'Yes' }] }],
+          },
+        },
+      });
+    });
+
+    // Primary account A receives ask.answer.resolved for srv-shared-id while user is viewing companion account B.
+    act(() => {
+      for (const listener of [...globalTaskAskResolvedListeners]) {
+        listener({
+          type: ASK_ANSWER_RESOLVED_MSG,
+          serverId: 'srv-shared-id',
+          sessionName: 'deck_comp_brain',
+          toolUseId: 'toolu_same_id',
+          eventId: 'evt_same_id',
+          answer: 'Alice answered',
+          disposition: 'answered',
+          resolvedAt: Date.now(),
+        });
+      }
+    });
+
+    const scopeA = buildAskQuestionDismissScope('user-a', 'srv-shared-id');
+    const scopeB = buildAskQuestionDismissScope('user-b', 'srv-shared-id');
+    await waitFor(() => {
+      expect(loadPersistedAskDismissals(scopeA).get(cardKey)).toBe('answered');
+    });
+    expect(loadPersistedAskDismissals(scopeB).has(cardKey)).toBe(false);
+    expect(dismissCtxRef.current?.closedQuestions?.has(cardKey)).not.toBe(true);
+    expect(dismissCtxRef.current?.submittedAnswers?.has(cardKey)).not.toBe(true);
+  });
+
+  it('dismisses native banner, persists eventHash closure across history replay, and leaves sibling 5KB questions answerable', async () => {
+    nativeState.isNative = true;
+    nativeState.platform = 'ios';
+    clearDeliveredAskNotificationsSpy.mockClear();
+    dismissResolvedAskSpy.mockClear();
+    closeDesktopAskNotificationSpy.mockClear();
+    globalTaskAskResolvedListeners.clear();
+    const prevCapacitor = (globalThis as Record<string, unknown>).Capacitor;
+    (globalThis as Record<string, unknown>).Capacitor = {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          updateLiveActivity: updateLiveActivitySpy,
+          dismissResolvedAsk: dismissResolvedAskSpy,
+        },
+      },
+    };
+    try {
+      const answered5kEventId = '超'.repeat(1700); // 5100 UTF-8 bytes
+      const sibling5kEventId = '留'.repeat(1700); // 5100 UTF-8 bytes (different digest)
+      const expectedHash = `qevt_${createHash('sha256').update(answered5kEventId, 'utf8').digest('hex').slice(0, 32)}`;
+      // Verify shared pure-TS SHA-256 matches node:crypto across CJK, emoji, and ASCII lengths.
+      expect(hashAskQuestionEventIdSync(answered5kEventId)).toBe(expectedHash);
+      expect(hashAskQuestionEventIdSync('🚀'.repeat(200))).toBe(
+        `qevt_${createHash('sha256').update('🚀'.repeat(200), 'utf8').digest('hex').slice(0, 32)}`,
+      );
+      expect(hashAskQuestionEventIdSync('abc')).toBe(
+        `qevt_${createHash('sha256').update('abc', 'utf8').digest('hex').slice(0, 32)}`,
+      );
+
+      render(<App />);
+      await waitFor(() => expect(wsInstances.length).toBeGreaterThan(0));
+      await waitFor(() => expect(globalTaskAskResolvedListeners.size).toBeGreaterThan(0));
+
+      const activeWs = wsInstances[wsInstances.length - 1]!;
+      // Open both the target 5KB question and a sibling 5KB question on background session deck_b_brain
+      // as non-blocking prompts so both cards render simultaneously in the dialog deck.
+      act(() => {
+        activeWs.emitMessage({
+          type: 'timeline.event',
+          event: {
+            type: 'ask.question',
+            eventId: answered5kEventId,
+            sessionId: 'deck_b_brain',
+            ts: Date.now(),
+            payload: { nonBlocking: true, questions: [{ question: 'Answered 5KB?', options: [{ label: 'Yes' }] }] },
+          },
+        });
+        activeWs.emitMessage({
+          type: 'timeline.event',
+          event: {
+            type: 'ask.question',
+            eventId: sibling5kEventId,
+            sessionId: 'deck_b_brain',
+            ts: Date.now() + 1,
+            payload: { nonBlocking: true, questions: [{ question: 'Sibling 5KB?', options: [{ label: 'No' }] }] },
+          },
+        });
+      });
+      await waitFor(() => {
+        expect(screen.queryByTestId(`ask-card-${answered5kEventId}`)).not.toBeNull();
+        expect(screen.queryByTestId(`ask-card-${sibling5kEventId}`)).not.toBeNull();
+      });
+
+      // Hash-only cross-pod ask.answer.resolved arrives (no toolUseId, no inline eventId).
+      act(() => {
+        for (const listener of [...globalTaskAskResolvedListeners]) {
+          listener({
+            type: ASK_ANSWER_RESOLVED_MSG,
+            serverId: 'srv-a',
+            sessionName: 'deck_b_brain',
+            questionEventIdHash: expectedHash,
+            disposition: 'answered',
+            resolvedAt: 77777,
+          });
+        }
+      });
+
+      await waitFor(() => {
+        expect(clearDeliveredAskNotificationsSpy).toHaveBeenCalledWith({
+          serverId: 'srv-a',
+          session: 'deck_b_brain',
+          questionEventIdHash: expectedHash,
+        });
+      });
+      expect(closeDesktopAskNotificationSpy).toHaveBeenCalledWith({
+        serverId: 'srv-a',
+        session: 'deck_b_brain',
+        questionEventIdHash: expectedHash,
+      });
+      expect(dismissResolvedAskSpy).toHaveBeenCalledWith({
+        serverId: 'srv-a',
+        sessionName: 'deck_b_brain',
+        questionEventIdHash: expectedHash,
+        resolvedAt: 77777,
+      });
+
+      // Persisted under `eventHash:<digest>` (never `no-id`) in account+server scope.
+      const scopeA = buildAskQuestionDismissScope('user-a', 'srv-a');
+      const persisted = loadPersistedAskDismissals(scopeA);
+      expect(persisted.get(getPendingQuestionEventHashKey('deck_b_brain', expectedHash))).toBe('answered');
+      expect(persisted.has(getPendingQuestionKey('deck_b_brain', '', undefined))).toBe(false);
+
+      // Replaying target 5KB question from history stays closed; sibling 5KB question stays answerable.
+      expect(getPendingQuestionClosureDisposition(dismissCtxRef.current?.closedQuestions, 'deck_b_brain', '', answered5kEventId)).toBe('answered');
+      expect(getPendingQuestionClosureDisposition(dismissCtxRef.current?.closedQuestions, 'deck_b_brain', '', sibling5kEventId)).toBeUndefined();
+      // Authoritative state is also recorded via eventHash:<digest> so late local failures cannot roll it back.
+      expect(isPendingQuestionInSet(dismissCtxRef.current?.authoritativeQuestions, 'deck_b_brain', '', answered5kEventId)).toBe(true);
+      expect(isPendingQuestionInSet(dismissCtxRef.current?.authoritativeQuestions, 'deck_b_brain', '', sibling5kEventId)).toBe(false);
+      // Sibling question card remains visible/open in UI; answered card is gone.
+      await waitFor(() => expect(screen.queryByTestId(`ask-card-${answered5kEventId}`)).toBeNull());
+      expect(screen.queryByTestId(`ask-card-${sibling5kEventId}`)).not.toBeNull();
+
+      // Actually trigger history rebuild for deck_b_brain containing BOTH oversized eventId-only questions:
+      // answered5kEventId MUST NOT be re-added, while sibling5kEventId remains open and answerable.
+      act(() => {
+        dismissCtxRef.current?.reconcile?.('deck_b_brain', {
+          trailing: null,
+          asyncQuestions: [
+            {
+              toolUseId: '',
+              eventId: answered5kEventId,
+              nonBlocking: true,
+              questions: [{ question: 'Answered 5KB?', options: [{ label: 'Yes' }] }],
+            },
+            {
+              toolUseId: '',
+              eventId: sibling5kEventId,
+              nonBlocking: true,
+              questions: [{ question: 'Sibling 5KB?', options: [{ label: 'No' }] }],
+            },
+          ],
+          seenIdentities: new Set<string>([`event:${answered5kEventId}`, `event:${sibling5kEventId}`]),
+        });
+      });
+      await waitFor(() => expect(screen.queryByTestId(`ask-card-${sibling5kEventId}`)).not.toBeNull());
+      expect(screen.queryByTestId(`ask-card-${answered5kEventId}`)).toBeNull();
+
+      // Hash-only resolution cancels pending local ACK timeout for the matching 5KB question
+      // while leaving a sibling 5KB question's pending ACK tracked.
+      const tracker = new AskAnswerTracker(60_000, () => {});
+      try {
+        tracker.track({
+          commandId: 'cmd-5k-answered',
+          serverId: 'srv-a',
+          sessionName: 'deck_b_brain',
+          toolUseId: '',
+          eventId: answered5kEventId,
+          answer: 'Yes',
+        });
+        tracker.track({
+          commandId: 'cmd-5k-sibling',
+          serverId: 'srv-a',
+          sessionName: 'deck_b_brain',
+          toolUseId: '',
+          eventId: sibling5kEventId,
+          answer: 'No',
+        });
+        expect(tracker.cancelMatchingQuestion({
+          serverId: 'srv-a',
+          sessionName: 'deck_b_brain',
+          questionEventIdHash: expectedHash,
+        })).toBe(1);
+        expect(tracker.cancelMatchingQuestion({
+          serverId: 'srv-a',
+          sessionName: 'deck_b_brain',
+          questionEventIdHash: hashAskQuestionEventIdSync(sibling5kEventId),
+        })).toBe(1);
+      } finally {
+        tracker.dispose();
+      }
+    } finally {
+      (globalThis as Record<string, unknown>).Capacitor = prevCapacitor;
+    }
+  });
 });
 
 describe('find-pending-question & WsClient cross-device helpers', () => {
@@ -1410,6 +1788,97 @@ describe('find-pending-question & WsClient cross-device helpers', () => {
       expect(onSubmit).not.toHaveBeenCalled();
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it('handles cross-server ask.answer.resolved from globalTaskModeStore without clearing the active server same-session question', async () => {
+    nativeState.isNative = true;
+    nativeState.platform = 'ios';
+    clearDeliveredAskNotificationsSpy.mockClear();
+    dismissResolvedAskSpy.mockClear();
+    closeDesktopAskNotificationSpy.mockClear();
+    globalTaskAskResolvedListeners.clear();
+    const prevCapacitor = (globalThis as Record<string, unknown>).Capacitor;
+    (globalThis as Record<string, unknown>).Capacitor = {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          updateLiveActivity: updateLiveActivitySpy,
+          dismissResolvedAsk: dismissResolvedAskSpy,
+        },
+      },
+    };
+    try {
+
+    const { App } = await import('../src/app.js');
+    render(<App />);
+    await waitFor(() => expect(wsInstances.length).toBeGreaterThan(0));
+    await waitFor(() => expect(globalTaskAskResolvedListeners.size).toBeGreaterThan(0));
+
+    // Active server srv-1 has an open ask.question on deck_main_brain with toolUseId toolu_shared.
+    const activeWs = wsInstances[wsInstances.length - 1]!;
+    const activeServerId = activeWs.serverId || 'srv-1';
+    act(() => {
+      activeWs.emitMessage({
+        type: 'timeline.event',
+        event: {
+          type: 'ask.question',
+          eventId: 'evt_srv1_q',
+          sessionId: 'deck_main_brain',
+          ts: Date.now(),
+          payload: {
+            toolUseId: 'toolu_shared',
+            questions: [{ question: 'Srv1 question?', options: [{ label: 'Yes' }] }],
+          },
+        },
+      });
+    });
+
+    // Cross-server ask.answer.resolved arrives for srv-other with the SAME sessionName & toolUseId.
+    act(() => {
+      for (const listener of [...globalTaskAskResolvedListeners]) {
+        listener({
+          type: ASK_ANSWER_RESOLVED_MSG,
+          serverId: 'srv-other',
+          sessionName: 'deck_main_brain',
+          toolUseId: 'toolu_shared',
+          eventId: 'evt_other_q',
+          answer: 'Approved on Mac',
+          disposition: 'answered',
+          resolvedAt: Date.now(),
+        });
+      }
+    });
+
+    await waitFor(() => {
+      expect(clearDeliveredAskNotificationsSpy).toHaveBeenCalledWith({
+        serverId: 'srv-other',
+        session: 'deck_main_brain',
+        toolUseId: 'toolu_shared',
+        eventId: 'evt_other_q',
+      });
+    });
+    expect(dismissResolvedAskSpy).toHaveBeenCalledWith(expect.objectContaining({
+      serverId: 'srv-other',
+      sessionName: 'deck_main_brain',
+      toolUseId: 'toolu_shared',
+      eventId: 'evt_other_q',
+    }));
+    expect(closeDesktopAskNotificationSpy).toHaveBeenCalledWith({
+      serverId: 'srv-other',
+      session: 'deck_main_brain',
+      toolUseId: 'toolu_shared',
+      eventId: 'evt_other_q',
+    });
+
+    // Active server's card (same sessionName & toolUseId) MUST NOT be dismissed.
+    const activeCardKey = getPendingQuestionKey('deck_main_brain', 'toolu_shared', 'evt_srv1_q');
+    expect(dismissCtxRef.current?.closedQuestions?.has(activeCardKey)).not.toBe(true);
+    expect(clearDeliveredAskNotificationsSpy).not.toHaveBeenCalledWith(
+      expect.objectContaining({ serverId: activeServerId }),
+    );
+    } finally {
+      (globalThis as Record<string, unknown>).Capacitor = prevCapacitor;
     }
   });
 });

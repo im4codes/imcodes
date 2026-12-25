@@ -1,5 +1,5 @@
 import type { R2UploadPhase } from '../r2-resumable-upload.js';
-import { useState, useRef, useEffect, useLayoutEffect, useCallback, useMemo, useImperativeHandle } from 'preact/hooks';
+import { useState, useRef, useEffect, useLayoutEffect, useCallback, useContext, useMemo, useImperativeHandle } from 'preact/hooks';
 import { createPortal, forwardRef, memo } from 'preact/compat';
 import { useTranslation } from 'react-i18next';
 import type { ComponentChildren, JSX, RefObject } from 'preact';
@@ -90,6 +90,22 @@ import {
 } from '../voice-notepad.js';
 import { AtPicker } from './AtPicker.js';
 import { SkillSparkIcon } from '../chat-path-actions.js';
+import { ChatMachinePresenceContext } from '../chat-machine-presence.js';
+import { resolveMachineReferenceMachine } from '../remote-desktop-open.js';
+import {
+  COMPOSER_TOKEN_RAW_ATTR,
+  appendComposerSegmentNodes,
+  computeAtomicTokenDeletion,
+  computeTokenCaretJump,
+  expandSelectionToTokenBoundaries,
+  findClosestComposerTokenElement,
+  isComposerTokenElement,
+  needsComposerTokenDomSync,
+  rangeIntersectsComposerToken,
+  renderTextIntoComposerElement,
+  type ComposerMachinePresence,
+  type ComposerTokenRenderOptions,
+} from '../util/composer-inline-tokens.js';
 import { listAgentSkills } from '../api/agent-skills.js';
 import type { AgentSkillEntry } from '@shared/agent-skills.js';
 import {
@@ -2316,6 +2332,21 @@ export function readComposerElementText(
     if (node.nodeType !== Node.ELEMENT_NODE) return;
     const element = node as HTMLElement;
     if (element.dataset?.inlineVoiceRobot === 'true') return;
+    const tokenRaw = element.getAttribute?.(COMPOSER_TOKEN_RAW_ATTR);
+    if (tokenRaw !== null && tokenRaw !== undefined) {
+      if (!preserveEditingLines) {
+        parts.push(tokenRaw);
+        return;
+      }
+      if (pendingBlockBreak && tokenRaw.length > 0) {
+        parts.push('\n');
+        pendingBlockBreak = false;
+        hasContentBeforeBlock = false;
+      }
+      if (tokenRaw.length > 0) hasContentBeforeBlock = true;
+      parts.push(tokenRaw);
+      return;
+    }
     const tag = element.tagName;
     const isBlock = isComposerBlockTag(tag);
     if (tag === 'BR') {
@@ -2357,11 +2388,20 @@ export function readComposerElementText(
   return preserveEditingLines ? raw : raw.replace(/\n+$/g, '');
 }
 
-function setComposerElementText(root: HTMLElement, text: string): void {
-  root.textContent = text.replace(/\r\n?/g, '\n');
+function setComposerElementText(
+  root: HTMLElement,
+  text: string,
+  options?: ComposerTokenRenderOptions,
+): void {
+  renderTextIntoComposerElement(root, text, options);
 }
 
-function measureComposerOffsetAtPoint(root: HTMLElement, targetNode: Node, targetOffset: number): number {
+function measureComposerOffsetAtPoint(
+  root: HTMLElement,
+  targetNode: Node,
+  targetOffset: number,
+  chipBias: 'start' | 'end' = 'end',
+): number {
   let length = 0;
   let pendingBlockBreak = false;
   let hasContentBeforeBlock = false;
@@ -2387,6 +2427,36 @@ function measureComposerOffsetAtPoint(root: HTMLElement, targetNode: Node, targe
     if (node.nodeType !== Node.ELEMENT_NODE) return;
     const element = node as HTMLElement;
     if (element.dataset?.inlineVoiceRobot === 'true') return;
+    const tokenRaw = element.getAttribute?.(COMPOSER_TOKEN_RAW_ATTR);
+    if (tokenRaw !== null && tokenRaw !== undefined) {
+      if (pendingBlockBreak && tokenRaw.length > 0) {
+        length += 1;
+        pendingBlockBreak = false;
+        hasContentBeforeBlock = false;
+      }
+      if (tokenRaw.length > 0) hasContentBeforeBlock = true;
+      if (targetNode === element && targetOffset === 0) {
+        stopped = true;
+        return;
+      }
+      if (targetNode === element && targetOffset >= element.childNodes.length) {
+        length += tokenRaw.length;
+        stopped = true;
+        return;
+      }
+      if (targetNode === element || element.contains(targetNode)) {
+        // Points strictly inside an atomic chip (label text node, icon SVG, etc.):
+        // bias 'start' maps to the chip's start boundary so non-collapsed selections
+        // never drop a partially overlapped chip; bias 'end' maps to the chip's end.
+        if (chipBias === 'end') {
+          length += tokenRaw.length;
+        }
+        stopped = true;
+        return;
+      }
+      length += tokenRaw.length;
+      return;
+    }
     const tag = element.tagName;
     const isBlock = isComposerBlockTag(tag);
     if (tag === 'BR') {
@@ -2439,20 +2509,29 @@ function measureComposerOffsetAtPoint(root: HTMLElement, targetNode: Node, targe
   return length;
 }
 
+function measureComposerRangeOffsets(
+  root: HTMLElement,
+  range: Pick<AbstractRange, 'startContainer' | 'startOffset' | 'endContainer' | 'endOffset'>,
+): { start: number; end: number } | null {
+  if (!root.contains(range.startContainer) || !root.contains(range.endContainer)) {
+    return null;
+  }
+  const isCollapsed = range.startContainer === range.endContainer && range.startOffset === range.endOffset;
+  if (isCollapsed) {
+    const off = measureComposerOffsetAtPoint(root, range.startContainer, range.startOffset, 'end');
+    return { start: off, end: off };
+  }
+  const start = measureComposerOffsetAtPoint(root, range.startContainer, range.startOffset, 'start');
+  const end = measureComposerOffsetAtPoint(root, range.endContainer, range.endOffset, 'end');
+  return start <= end ? { start, end } : { start: end, end: start };
+}
+
 function getComposerSelectionOffsets(root: HTMLElement): { start: number; end: number } | null {
   if (typeof window === 'undefined' || typeof window.getSelection !== 'function') return null;
   const sel = window.getSelection();
   if (!sel || sel.rangeCount === 0) return null;
   try {
-    const range = sel.getRangeAt(0);
-    if (!root.contains(range.startContainer) || !root.contains(range.endContainer)) {
-      return null;
-    }
-    const start = measureComposerOffsetAtPoint(root, range.startContainer, range.startOffset);
-    const end = range.collapsed
-      ? start
-      : measureComposerOffsetAtPoint(root, range.endContainer, range.endOffset);
-    return start <= end ? { start, end } : { start: end, end: start };
+    return measureComposerRangeOffsets(root, sel.getRangeAt(0));
   } catch {
     return null;
   }
@@ -2483,14 +2562,19 @@ function getComposerAnchorAndFocusOffsets(root: HTMLElement): { anchor: number; 
   }
 }
 
+type ComposerOffsetBoundary =
+  | { kind: 'text'; node: Text; offset: number }
+  | { kind: 'before'; node: Node }
+  | { kind: 'after'; node: Node };
+
 function resolveComposerBoundaryAtOffset(
   root: HTMLElement,
   offset: number,
-): { kind: 'text'; node: Text; offset: number } | { kind: 'before'; node: Node } | null {
+): ComposerOffsetBoundary | null {
   let remaining = Math.max(0, offset);
   let pendingBlockBreak = false;
   let hasContentBeforeBlock = false;
-  let resolved: { kind: 'text'; node: Text; offset: number } | { kind: 'before'; node: Node } | null = null;
+  let resolved: ComposerOffsetBoundary | null = null;
 
   const walk = (node: Node): void => {
     if (resolved) return;
@@ -2513,6 +2597,25 @@ function resolveComposerBoundaryAtOffset(
     if (node.nodeType !== Node.ELEMENT_NODE) return;
     const element = node as HTMLElement;
     if (element.dataset?.inlineVoiceRobot === 'true') return;
+    const tokenRaw = element.getAttribute?.(COMPOSER_TOKEN_RAW_ATTR);
+    if (tokenRaw !== null && tokenRaw !== undefined) {
+      if (pendingBlockBreak && tokenRaw.length > 0) {
+        if (remaining > 0) remaining -= 1;
+        pendingBlockBreak = false;
+        hasContentBeforeBlock = false;
+      }
+      if (tokenRaw.length > 0) hasContentBeforeBlock = true;
+      if (remaining === 0) {
+        resolved = { kind: 'before', node: element };
+        return;
+      }
+      if (remaining <= tokenRaw.length) {
+        resolved = { kind: 'after', node: element };
+        return;
+      }
+      remaining -= tokenRaw.length;
+      return;
+    }
     const tag = element.tagName;
     const isBlock = isComposerBlockTag(tag);
     if (tag === 'BR') {
@@ -2566,6 +2669,10 @@ function toComposerDomPoint(root: HTMLElement, offset: number): { node: Node; of
   if (boundary?.kind === 'before' && boundary.node.parentNode) {
     const idx = Array.prototype.indexOf.call(boundary.node.parentNode.childNodes, boundary.node);
     return { node: boundary.node.parentNode, offset: Math.max(0, idx) };
+  }
+  if (boundary?.kind === 'after' && boundary.node.parentNode) {
+    const idx = Array.prototype.indexOf.call(boundary.node.parentNode.childNodes, boundary.node);
+    return { node: boundary.node.parentNode, offset: Math.max(0, idx + 1) };
   }
   return { node: root, offset: root.childNodes.length };
 }
@@ -2637,6 +2744,8 @@ function setComposerSelectionOffsets(root: HTMLElement, start: number, end: numb
       range.setStart(startBoundary.node, startBoundary.offset);
     } else if (startBoundary?.kind === 'before') {
       range.setStartBefore(startBoundary.node);
+    } else if (startBoundary?.kind === 'after') {
+      range.setStartAfter(startBoundary.node);
     } else {
       range.selectNodeContents(root);
       range.collapse(false);
@@ -2652,6 +2761,8 @@ function setComposerSelectionOffsets(root: HTMLElement, start: number, end: numb
         range.setEnd(endBoundary.node, endBoundary.offset);
       } else if (endBoundary?.kind === 'before') {
         range.setEndBefore(endBoundary.node);
+      } else if (endBoundary?.kind === 'after') {
+        range.setEndAfter(endBoundary.node);
       } else {
         range.setEnd(root, root.childNodes.length);
       }
@@ -2817,51 +2928,31 @@ function writeInlineVoiceSegmentDom(
   after: string,
   robotHost: HTMLSpanElement | null,
   restoreCaret: boolean,
+  tokenRenderOptions?: ComposerTokenRenderOptions,
 ): void {
   while (root.firstChild) {
     root.removeChild(root.firstChild);
   }
   const cleanBefore = before.replace(/\r\n?/g, '\n');
   const cleanAfter = after.replace(/\r\n?/g, '\n');
-  let beforeNode: Text | null = null;
   if (robotHost) {
-    if (cleanBefore.length > 0) {
-      beforeNode = document.createTextNode(cleanBefore);
-      root.appendChild(beforeNode);
-    }
+    appendComposerSegmentNodes(root, document, cleanBefore, tokenRenderOptions);
     root.appendChild(robotHost);
-    if (cleanAfter.length > 0) {
-      root.appendChild(document.createTextNode(cleanAfter));
-    }
+    appendComposerSegmentNodes(root, document, cleanAfter, tokenRenderOptions);
   } else {
-    const combined = `${cleanBefore}${cleanAfter}`;
-    if (combined.length > 0) {
-      beforeNode = document.createTextNode(combined);
-      root.appendChild(beforeNode);
-    }
+    appendComposerSegmentNodes(root, document, `${cleanBefore}${cleanAfter}`, tokenRenderOptions);
   }
   if (restoreCaret && typeof window !== 'undefined' && typeof document !== 'undefined') {
-    try {
-      const sel = window.getSelection();
-      if (sel && typeof document.createRange === 'function') {
-        const range = document.createRange();
-        if (beforeNode) {
-          range.setStart(beforeNode, Math.min(cleanBefore.length, beforeNode.data.length));
-        } else {
-          range.setStart(root, 0);
-        }
-        range.collapse(true);
-        sel.removeAllRanges();
-        sel.addRange(range);
-      }
-    } catch {
-      /* ignore */
-    }
+    setComposerCaretOffset(root, cleanBefore.length);
   }
+  const tailBoundary = resolveComposerBoundaryAtOffset(root, cleanBefore.length);
+  const tailNode = robotHost
+    ?? (tailBoundary?.kind === 'text' ? tailBoundary.node : tailBoundary?.node ?? root.lastChild);
+  const tailOffset = tailBoundary?.kind === 'text' ? tailBoundary.offset : 0;
   scrollComposerToInlineVoiceTail(
     root,
-    robotHost ?? beforeNode,
-    beforeNode ? Math.min(cleanBefore.length, beforeNode.data.length) : 0,
+    tailNode,
+    tailOffset,
     cleanAfter.length === 0,
     cleanBefore.length,
   );
@@ -2903,6 +2994,7 @@ function hasVisibleComposerNodeContent(node: Node): boolean {
   if (node.nodeType !== Node.ELEMENT_NODE) return false;
   const element = node as HTMLElement;
   if (element.tagName === 'BR') return true;
+  if (isComposerTokenElement(element)) return true;
   for (let i = 0; i < element.childNodes.length; i += 1) {
     if (hasVisibleComposerNodeContent(element.childNodes[i])) return true;
   }
@@ -2979,6 +3071,14 @@ function hasStructuralLineBreakRelativeToCaret(
     if (node.nodeType !== Node.ELEMENT_NODE) return;
     const element = node as HTMLElement;
     if (element.dataset?.inlineVoiceRobot === 'true') return;
+    if (isComposerTokenElement(element)) {
+      if (pendingBlockBreak) {
+        line += 1;
+        pendingBlockBreak = false;
+      }
+      hasContentBeforeBlock = true;
+      return;
+    }
     const tag = element.tagName;
     if (tag === 'BR') {
       if (pendingBlockBreak) {
@@ -4141,6 +4241,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const inlineVoiceRecognizingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const inlineVoiceRobotHostRef = useRef<HTMLSpanElement | null>(null);
   const programmaticVoiceWriteRef = useRef(false);
+  const composerTokenRenderOptionsRef = useRef<ComposerTokenRenderOptions>({});
   const inlineVoiceSegmentRef = useRef<{
     prefix: string;
     selectedText: string;
@@ -4163,7 +4264,28 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const writeComposerManualText = useCallback((el: HTMLElement | null, text: string) => {
     imeComposingRef.current = false;
     invalidateInlineVoiceRef.current?.();
-    if (el) setComposerElementText(el, text);
+    if (el) setComposerElementText(el, text, composerTokenRenderOptionsRef.current);
+  }, []);
+  const syncComposerTokenDom = useCallback((el: HTMLElement | null): boolean => {
+    if (!el || imeComposingRef.current || programmaticVoiceWriteRef.current || inlineVoiceActiveRef.current) {
+      return false;
+    }
+    const editingText = readComposerElementText(el, { preserveEditingLines: true });
+    const renderOpts = composerTokenRenderOptionsRef.current;
+    if (!needsComposerTokenDomSync(el, editingText, renderOpts)) {
+      return false;
+    }
+    const liveSel = getComposerSelectionOffsets(el);
+    renderTextIntoComposerElement(el, editingText, renderOpts);
+    if (liveSel) {
+      setComposerSelectionOffsets(el, liveSel.start, liveSel.end);
+      lastComposerSelectionRef.current = {
+        start: liveSel.start,
+        end: liveSel.end,
+        textSnapshot: editingText,
+      };
+    }
+    return true;
   }, []);
   const [voiceHoldActive, setVoiceHoldActive] = useState(false);
   const [voiceHoldHudActive, setVoiceHoldHudActive] = useState(false);
@@ -5279,6 +5401,20 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     refetch: refetchMachines,
   } = useMachines();
   const { servers: collabServers, refetch: refetchServers } = useCollabServers();
+  const chatMachinePresence = useContext(ChatMachinePresenceContext);
+  const resolveComposerMachinePresence = useCallback((targetId: string): ComposerMachinePresence => {
+    const serverCandidates = collabServers.map((s) => ({ id: s.serverId, name: s.name, status: s.status }));
+    const directMachine = resolveMachineReferenceMachine(targetId, machineAll, serverCandidates)
+      ?? resolveMachineReferenceMachine(targetId, chatMachinePresence.machines, chatMachinePresence.servers);
+    if (directMachine) return directMachine.online ? 'online' : 'offline';
+    const serverStatus = serverCandidates.find((server) => server.id === targetId)?.status
+      ?? chatMachinePresence.servers.find((server) => server.id === targetId)?.status;
+    return serverStatus === 'online' || serverStatus === 'offline' ? serverStatus : 'unknown';
+  }, [chatMachinePresence.machines, chatMachinePresence.servers, collabServers, machineAll]);
+  composerTokenRenderOptionsRef.current = { resolveMachinePresence: resolveComposerMachinePresence };
+  useEffect(() => {
+    syncComposerTokenDom(divRef.current);
+  }, [resolveComposerMachinePresence, syncComposerTokenDom]);
   const serverFiltered = useMemo(
     () => filterCollabServers(collabServers, serverQuery),
     [collabServers, serverQuery],
@@ -8217,10 +8353,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         if (sel && sel.rangeCount > 0 && el.contains(sel.getRangeAt(0).startContainer)) {
           hasSelectionInside = true;
           try {
-            const preRange = document.createRange();
-            preRange.selectNodeContents(el);
-            preRange.setEnd(sel.getRangeAt(0).startContainer, sel.getRangeAt(0).startOffset);
-            prefixBeforeCaret = preRange.toString();
+            const caretOff = measureComposerOffsetAtPoint(el, sel.getRangeAt(0).startContainer, sel.getRangeAt(0).startOffset);
+            prefixBeforeCaret = readComposerElementText(el, { preserveEditingLines: true }).slice(0, caretOff);
           } catch { /* fall back to full composer text */ }
         }
       }
@@ -8232,6 +8366,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     const leadingSpace = prefixBeforeCaret && !/\s$/.test(prefixBeforeCaret) ? ' ' : '';
     const snippet = `${leadingSpace}${marker} `;
     if (insertPlainTextAtCaret(snippet)) {
+      if (el) syncComposerTokenDom(el);
       const nextText = el ? readComposerElementText(el) : snippet;
       setHasText(!!nextText.trim());
       publishComposerText(nextText);
@@ -8241,7 +8376,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
 
     const fallbackSpace = baseTextForFallback && !/\s$/.test(baseTextForFallback) ? ' ' : '';
     fillInput(`${baseTextForFallback}${fallbackSpace}${marker} `);
-  }, [agentSkills, fillInput, focusComposerForTyping, publishComposerText, syncMobileComposerMetrics]);
+  }, [agentSkills, fillInput, focusComposerForTyping, publishComposerText, syncComposerTokenDom, syncMobileComposerMetrics]);
 
   const mountComposerSkill = useCallback((skill: AgentSkillEntry) => {
     if (participantControlDisabled || isShellLike) return;
@@ -8358,11 +8493,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       focusComposerForTyping({ moveCursorToEnd: true });
     }
     insertAliasMarkerAtCaret(name);
+    if (el) syncComposerTokenDom(el);
     const nextText = el ? readComposerElementText(el) : '';
     setHasText(!!nextText.trim());
     publishComposerText(nextText);
     syncMobileComposerMetrics();
-  }, [applyButtonPickerInsertion, focusComposerForTyping, invalidateInlineMachineIntent, publishComposerText, replaceComposerRange, syncMobileComposerMetrics]);
+  }, [applyButtonPickerInsertion, focusComposerForTyping, invalidateInlineMachineIntent, publishComposerText, replaceComposerRange, syncComposerTokenDom, syncMobileComposerMetrics]);
 
   const insertServerMarker = useCallback((
     server: Pick<CollabServerOption, 'serverId' | 'name'>,
@@ -8519,11 +8655,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       focusComposerForTyping({ moveCursorToEnd: true });
     }
     insertMachineMarkerAtCaret(nodeId, displayName, refOptions);
+    if (el) syncComposerTokenDom(el);
     const nextText = el ? readComposerElementText(el) : '';
     setHasText(!!nextText.trim());
     publishComposerText(nextText);
     syncMobileComposerMetrics();
-  }, [applyButtonPickerInsertion, focusComposerForTyping, publishComposerText, replaceComposerRange, syncMobileComposerMetrics]);
+  }, [applyButtonPickerInsertion, focusComposerForTyping, publishComposerText, replaceComposerRange, syncComposerTokenDom, syncMobileComposerMetrics]);
 
   const insertMachineMarker = useCallback((
     nodeId: string,
@@ -8566,11 +8703,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       focusComposerForTyping({ moveCursorToEnd: true });
     }
     insertPlainTextAtCaret(t('target_machine.agent_host_insert', { name: agentHostName }));
+    if (el) syncComposerTokenDom(el);
     const nextText = el ? readComposerElementText(el) : '';
     setHasText(!!nextText.trim());
     publishComposerText(nextText);
     syncMobileComposerMetrics();
-  }, [applyButtonPickerInsertion, focusComposerForTyping, invalidatePendingLocalNodeActivation, publishComposerText, replaceComposerRange, syncMobileComposerMetrics, t]);
+  }, [applyButtonPickerInsertion, focusComposerForTyping, invalidatePendingLocalNodeActivation, publishComposerText, replaceComposerRange, syncComposerTokenDom, syncMobileComposerMetrics, t]);
 
   const handleOpenMachineRemoteDesktop = useCallback((machine: MachineListItem) => {
     if (!canOpenRemoteDesktopMachine(machine)) return;
@@ -10626,6 +10764,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         seg.suffix,
         options.preserveRobot ? inlineVoiceRobotHostRef.current : null,
         options.restoreCaretInDom && isFocused,
+        composerTokenRenderOptionsRef.current,
       );
       const currentEditingAfterWrite = readComposerElementText(target, { preserveEditingLines: true });
       seg.lastWrittenEditingText = currentEditingAfterWrite;
@@ -13339,6 +13478,81 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     el.scrollTop = el.scrollHeight;
   }, [voiceHoldHudActive, voiceHoldPhase, voiceHoldText]);
 
+  const applyAtomicComposerDeletion = (el: HTMLElement, nextText: string, nextCaret: number) => {
+    invalidateInlineVoiceIfPendingEdit({ onlyIfTextChanged: true });
+    writeComposerManualText(el, nextText);
+    setComposerCaretOffset(el, nextCaret);
+    const normalizedPlain = nextText.replace(/\n+$/g, '');
+    const nextHasText = !!normalizedPlain.trim();
+    hasTextRef.current = nextHasText;
+    setHasText(nextHasText);
+    if (!nextHasText) setInlineVoiceExpanded(false);
+    publishComposerText(normalizedPlain);
+    syncHistoryEditOrDraft(
+      nextText,
+      getNavigableHistory(quickData.data, activeSessionIncognito ? undefined : activeSession?.name),
+    );
+    syncMobileComposerMetrics();
+    lastComposerSelectionRef.current = {
+      start: nextCaret,
+      end: nextCaret,
+      textSnapshot: nextText,
+    };
+    if (sendWarning) clearSendWarning();
+  };
+
+  const handleComposerBeforeInput = (event: Event) => {
+    const ie = event as InputEvent;
+    if (imeComposingRef.current || ie.isComposing === true) return;
+    if (ie.inputType !== 'deleteContentBackward' && ie.inputType !== 'deleteContentForward') return;
+    const el = divRef.current;
+    if (!el) return;
+    const direction: 'backward' | 'forward' = ie.inputType === 'deleteContentForward' ? 'forward' : 'backward';
+    let sel = getComposerSelectionOffsets(el);
+    if (typeof ie.getTargetRanges === 'function') {
+      const targetRanges = ie.getTargetRanges();
+      if (targetRanges && targetRanges.length > 0) {
+        const mapped = measureComposerRangeOffsets(el, targetRanges[0]!);
+        if (mapped) sel = mapped;
+      }
+    }
+    if (!sel) return;
+    const currentText = readComposerElementText(el, { preserveEditingLines: true });
+    const deletion = computeAtomicTokenDeletion(currentText, sel.start, sel.end, direction);
+    if (!deletion) return;
+    ie.preventDefault();
+    applyAtomicComposerDeletion(el, deletion.nextText, deletion.nextCaret);
+  };
+
+  const handleComposerCopyOrCut = (event: Event, isCut: boolean) => {
+    const ce = event as ClipboardEvent;
+    if (isCut && (imeComposingRef.current || (ce as Event & { isComposing?: boolean }).isComposing === true)) {
+      return;
+    }
+    const el = divRef.current;
+    if (!el || typeof window === 'undefined' || typeof window.getSelection !== 'function') return;
+    const sel = window.getSelection();
+    if (!sel || sel.rangeCount === 0) return;
+    const range = sel.getRangeAt(0);
+    if (range.collapsed || !el.contains(range.startContainer) || !el.contains(range.endContainer)) return;
+    if (!rangeIntersectsComposerToken(el, range)) return;
+    const mapped = measureComposerRangeOffsets(el, range);
+    if (!mapped) return;
+    const currentText = readComposerElementText(el, { preserveEditingLines: true });
+    const expanded = expandSelectionToTokenBoundaries(currentText, mapped.start, mapped.end);
+    const raw = currentText.slice(expanded.start, expanded.end);
+    if (ce.clipboardData) {
+      ce.clipboardData.setData('text/plain', raw);
+      ce.preventDefault();
+      if (isCut) {
+        const deletion = computeAtomicTokenDeletion(currentText, mapped.start, mapped.end, 'backward');
+        if (deletion) {
+          applyAtomicComposerDeletion(el, deletion.nextText, deletion.nextCaret);
+        }
+      }
+    }
+  };
+
   const handleKeyDown = (e: KeyboardEvent) => {
     if (imeComposingRef.current && shouldHealImeOnKeyDownEvent(e)) {
       imeComposingRef.current = false;
@@ -13694,6 +13908,45 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           fillInput(historyEditsRef.current.get(next) ?? history[next]);
         }
         return;
+      }
+    }
+
+    if ((e.key === 'Backspace' || e.key === 'Delete') && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      const el = divRef.current;
+      if (el) {
+        const sel = getComposerSelectionOffsets(el);
+        if (sel) {
+          const currentText = readComposerElementText(el, { preserveEditingLines: true });
+          const direction: 'backward' | 'forward' = e.key === 'Delete' ? 'forward' : 'backward';
+          const deletion = computeAtomicTokenDeletion(currentText, sel.start, sel.end, direction);
+          if (deletion) {
+            e.preventDefault();
+            e.stopPropagation();
+            applyAtomicComposerDeletion(el, deletion.nextText, deletion.nextCaret);
+            return;
+          }
+        }
+      }
+    }
+
+    if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      const el = divRef.current;
+      if (el) {
+        const sel = getComposerSelectionOffsets(el);
+        if (sel && sel.start === sel.end) {
+          const currentText = readComposerElementText(el, { preserveEditingLines: true });
+          const nextCaret = computeTokenCaretJump(currentText, sel.start, e.key === 'ArrowLeft' ? 'left' : 'right');
+          if (nextCaret !== null) {
+            e.preventDefault();
+            setComposerCaretOffset(el, nextCaret);
+            lastComposerSelectionRef.current = {
+              start: nextCaret,
+              end: nextCaret,
+              textSnapshot: currentText,
+            };
+            return;
+          }
+        }
       }
     }
   };
@@ -14686,6 +14939,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       machinePasteSuppressRef.current = false;
       cloudDocPasteSuppressRef.current = false;
     });
+    if (inserted && divRef.current) {
+      syncComposerTokenDom(divRef.current);
+    }
     setHasText(!!(divRef.current ? readComposerElementText(divRef.current).trim() : ''));
     if (!inserted) syncMobileComposerMetrics();
   };
@@ -18862,11 +19118,27 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 && (el.textContent?.length ?? 0) > 0
                 && el.getAttribute('contenteditable') === 'true'
               ) {
-                const appliedPreFocus = tapState?.preFocusCaret
-                  ? applyContentEditableCaretTarget(el, tapState.preFocusCaret)
-                  : false;
-                if (!appliedPreFocus) {
-                  placeContentEditableCaretAtPoint(el, clickX, clickY);
+                const clickedChip = findClosestComposerTokenElement(event.target as Node | null, el);
+                if (clickedChip) {
+                  const chipRect = clickedChip.getBoundingClientRect();
+                  const chipStart = measureComposerOffsetAtPoint(el, clickedChip, 0);
+                  const chipRawLen = (clickedChip.getAttribute(COMPOSER_TOKEN_RAW_ATTR) ?? '').length;
+                  const targetOffset = (chipRect.width > 0 && clickX < chipRect.left + chipRect.width / 2)
+                    ? chipStart
+                    : chipStart + chipRawLen;
+                  setComposerCaretOffset(el, targetOffset);
+                  lastComposerSelectionRef.current = {
+                    start: targetOffset,
+                    end: targetOffset,
+                    textSnapshot: readComposerElementText(el, { preserveEditingLines: true }),
+                  };
+                } else {
+                  const appliedPreFocus = tapState?.preFocusCaret
+                    ? applyContentEditableCaretTarget(el, tapState.preFocusCaret)
+                    : false;
+                  if (!appliedPreFocus) {
+                    placeContentEditableCaretAtPoint(el, clickX, clickY);
+                  }
                 }
               }
               const postHoldClickBlocked = !!tapState?.holdActivated || Date.now() < postVoiceHoldClickGuardUntilRef.current;
@@ -18936,6 +19208,14 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               }
               const inputIsComposing = imeComposingRef.current
                 || inputEvent.isComposing === true;
+              if (divRef.current && !inputIsComposing && !programmaticVoiceWriteRef.current && !inlineVoiceActiveRef.current) {
+                if (needsComposerTokenDomSync(divRef.current, editingText, composerTokenRenderOptionsRef.current)) {
+                  renderTextIntoComposerElement(divRef.current, editingText, composerTokenRenderOptionsRef.current);
+                  if (liveSel) {
+                    setComposerSelectionOffsets(divRef.current, liveSel.start, liveSel.end);
+                  }
+                }
+              }
               const suppressQuickPhrase = quickPhraseInputSuppressRef.current;
               quickPhraseInputSuppressRef.current = false;
               const pasteSuppressed = aliasPasteSuppressRef.current;
@@ -19344,6 +19624,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 }
               }
             }}
+            onBeforeInput={handleComposerBeforeInput}
+            onCopy={(e) => handleComposerCopyOrCut(e, false)}
+            onCut={(e) => handleComposerCopyOrCut(e, true)}
             onKeyDown={handleKeyDown}
             onPaste={handlePaste}
             onDragEnter={handleFileDragEnter}

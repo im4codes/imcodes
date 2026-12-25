@@ -1,8 +1,33 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { mkdtemp, writeFile, mkdir, rm } from 'fs/promises';
+import { mkdtemp, writeFile, mkdir, rm, stat, utimes } from 'fs/promises';
 import { readFileSync } from 'fs';
+
+const watchState = vi.hoisted(() => ({
+  dropEvents: false,
+  calls: [] as string[],
+}));
+
+vi.mock('fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('fs/promises')>();
+  return {
+    ...actual,
+    watch: ((filename: string, options?: unknown) => {
+      watchState.calls.push(String(filename));
+      if (!watchState.dropEvents) {
+        return actual.watch(filename, options as Parameters<typeof actual.watch>[1]);
+      }
+      const abortSignal = (options as { signal?: AbortSignal } | undefined)?.signal;
+      return (async function* () {
+        if (abortSignal?.aborted) return;
+        await new Promise<void>((resolve) => {
+          abortSignal?.addEventListener('abort', () => resolve(), { once: true });
+        });
+      })();
+    }) as typeof actual.watch,
+  };
+});
 
 // ── Mock timelineEmitter ──────────────────────────────────────────────────────
 
@@ -18,7 +43,7 @@ vi.mock('../../src/util/logger.js', () => ({
   default: { debug: vi.fn(), warn: vi.fn(), info: vi.fn(), error: vi.fn() },
 }));
 
-import { parseLine, readCwd, startWatching, startWatchingSpecificFile, stopWatching, isWatching, resetParseStateForTests } from '../../src/daemon/codex-watcher.js';
+import { parseLine, readCwd, startWatching, startWatchingSpecificFile, refreshTrackedSession, stopWatching, isWatching, resetParseStateForTests } from '../../src/daemon/codex-watcher.js';
 import { timelineEmitter } from '../../src/daemon/timeline-emitter.js';
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -530,21 +555,73 @@ describe('startWatching — file-based integration', () => {
     await startWatchingSpecificFile('session-int', file1);
 
     // Ensure file2 has a strictly newer mtime (CI filesystems may have low mtime resolution)
-    await new Promise((r) => setTimeout(r, 100));
+    const file1Stat = await stat(file1);
+    const nextMtime = file1Stat.mtimeMs / 1000 + 2;
 
     await writeFile(file2, [
       sessionMetaLine(join(tmpDir, 'proj-a')),
       userMessageLine('followed after rollover'),
     ].join('\n') + '\n');
+    await utimes(file2, nextMtime, nextMtime);
 
     // fs.watch notification can be slow on CI — use a generous timeout
     await waitUntil(() =>
       vi.mocked(timelineEmitter.emit).mock.calls.some(
         (call) => call[0] === 'session-int' && call[1] === 'user.message' && (call[2] as any).text === 'followed after rollover',
       ),
-      8000,
+      15_000,
     );
-  }, 10000);
+  }, 25_000);
+
+  it('switches to a newer same-directory rollout file via refreshTrackedSession without fs.watch events or duplicate watchers', async () => {
+    const uuid = '12345678-1234-1234-1234-123456789def';
+    const otherUuid = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    const projPath = join(tmpDir, 'proj-a');
+    const file1 = join(sessionDir, `rollout-2026-03-13T10-00-00-${uuid}.jsonl`);
+    const wrongUuidFile = join(sessionDir, `rollout-2026-03-13T10-04-00-${otherUuid}.jsonl`);
+    const file2 = join(sessionDir, `rollout-2026-03-13T10-05-00-${uuid}.jsonl`);
+
+    watchState.dropEvents = true;
+    watchState.calls = [];
+    try {
+      await writeFile(file1, [sessionMetaLine(projPath)].join('\n') + '\n');
+      await startWatchingSpecificFile('session-int', file1);
+      expect(watchState.calls).toEqual([sessionDir]);
+
+      const file1Stat = await stat(file1);
+      const wrongMtime = file1Stat.mtimeMs / 1000 + 2;
+      const nextMtime = file1Stat.mtimeMs / 1000 + 4;
+
+      // Newer file with a different UUID in the same directory must be ignored
+      await writeFile(wrongUuidFile, [
+        sessionMetaLine(projPath),
+        userMessageLine('wrong uuid message'),
+      ].join('\n') + '\n');
+      await utimes(wrongUuidFile, wrongMtime, wrongMtime);
+
+      await refreshTrackedSession('session-int');
+      expect(vi.mocked(timelineEmitter.emit).mock.calls.some(
+        (call) => call[0] === 'session-int' && call[1] === 'user.message' && (call[2] as any).text === 'wrong uuid message',
+      )).toBe(false);
+
+      // Newer file with matching UUID must be discovered via polling even with fs.watch silent
+      await writeFile(file2, [
+        sessionMetaLine(projPath),
+        userMessageLine('followed via poll without fs.watch'),
+      ].join('\n') + '\n');
+      await utimes(file2, nextMtime, nextMtime);
+
+      await refreshTrackedSession('session-int');
+      expect(vi.mocked(timelineEmitter.emit).mock.calls.some(
+        (call) => call[0] === 'session-int' && call[1] === 'user.message' && (call[2] as any).text === 'followed via poll without fs.watch',
+      )).toBe(true);
+      // Same-directory rollover must not spawn a duplicate watchDir watcher
+      expect(watchState.calls).toEqual([sessionDir]);
+    } finally {
+      watchState.dropEvents = false;
+      watchState.calls = [];
+    }
+  });
 });
 
 // ── parseLine — function_call / function_call_output (Codex tool calls) ────────

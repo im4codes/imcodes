@@ -27,6 +27,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
+  TASK_PAIR_CHERRY_PICK_FROM_RE,
   TASK_PAIR_EVIDENCE_COMMIT_PREFIX,
   TASK_PAIR_INTEGRATION_MAX_BRANCH_REFS,
   TASK_PAIR_INTEGRATION_MAX_EXTRA_BRANCHES,
@@ -76,7 +77,6 @@ const BATCH_MODE_SSH_COMMAND = 'ssh -o BatchMode=yes';
 const NO_BACKGROUND_MAINTENANCE = ['-c', 'gc.auto=0', '-c', 'maintenance.auto=false', '-c', 'gc.autoDetach=false'] as const;
 const MAX_RANGE_COMMITS = 3_000;
 const RANGE_MAX_BUFFER = 8 * 1024 * 1024;
-const PICKED_FROM_RE = /\(cherry picked from commit ([0-9a-f]{7,64})\)/giu;
 const REF_CACHE_MS = 10 * 60_000;
 const UNKNOWN_CACHE_MS = 30 * 60_000;
 const MAX_CACHE_ENTRIES = 500;
@@ -893,7 +893,7 @@ async function rangeIndex(repoPath: string, from: string, measure: string, tip: 
       const [subject = '', body = ''] = record.split('\x1f');
       const trimmed = subject.trim();
       if (trimmed) value.subjects.add(trimmed);
-      for (const match of body.matchAll(PICKED_FROM_RE)) value.pickedFrom.push(match[1]!.toLowerCase());
+      for (const match of body.matchAll(TASK_PAIR_CHERRY_PICK_FROM_RE)) value.pickedFrom.push(match[1]!.toLowerCase());
     }
   }
   remember(ranges, key, { value, at: now() });
@@ -1055,7 +1055,7 @@ async function computeOverlap(repoPath: string, mergeBase: string, head: string,
     const hash = hashPart.trim().toLowerCase();
     const subject = subjectPart.trim();
     if (!hash) continue;
-    const pickedFrom = [...body.matchAll(PICKED_FROM_RE)].map((match) => match[1]!.toLowerCase());
+    const pickedFrom = [...body.matchAll(TASK_PAIR_CHERRY_PICK_FROM_RE)].map((match) => match[1]!.toLowerCase());
     const own = ownByPatch?.has(hash) === true
       || mine.subjects.has(subject)
       || pickedFrom.some((source) => mine.hashes.some((mineHash) => mineHash.startsWith(source) || source.startsWith(mineHash)));

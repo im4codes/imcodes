@@ -16,7 +16,11 @@ import {
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, relative, resolve } from 'node:path';
-import { TASK_PAIR_WORKTREE_PREFIX } from '../../shared/task-pair.js';
+import {
+  TASK_PAIR_CHERRY_PICK_FROM_RE,
+  TASK_PAIR_EVIDENCE_COMMIT_PREFIX,
+  TASK_PAIR_WORKTREE_PREFIX,
+} from '../../shared/task-pair.js';
 import type { SupervisionRetentionGcResult } from './supervision-retention-gc.js';
 import {
   SUPERVISION_QUARANTINE_GRACE_MS,
@@ -858,6 +862,1357 @@ interface CommonDirPatchIndex {
   patchIdToCommits: Promise<Map<string, string[]> | undefined>;
 }
 
+interface Tier3BranchIndex {
+  subjectFilesKeyToShas: Map<string, string[]>;
+  pickedFromEntries: Array<{ src: string; sha: string }>;
+}
+
+interface CommonDirTier3Index {
+  anchor: string | undefined;
+  index: Promise<Tier3BranchIndex | undefined>;
+}
+
+const TIER3_MAX_RANGE_COMMITS = 3_000;
+const TIER3_MAX_BUFFER_BYTES = 8 * 1024 * 1024;
+const TIER3_MAX_RAW_CACHE_BYTES = 8 * 1024 * 1024;
+const TIER3_MAX_RAW_CACHE_ENTRIES = 1_024;
+const TIER3_TIMEOUT_MS = 10_000;
+
+let tier3MaxCommitsForTests: number | undefined;
+let tier3MaxBufferBytesForTests: number | undefined;
+let tier3MaxRawCacheBytesForTests: number | undefined;
+let tier3MaxRawCacheEntriesForTests: number | undefined;
+let tier3TimeoutMsForTests: number | undefined;
+
+/** Override Tier-3 cherry-pick scan bounds in unit tests; pass undefined to restore defaults. */
+export function setTier3BranchScanLimitsForTests(limits?: {
+  maxCommits?: number;
+  maxBufferBytes?: number;
+  maxRawCacheBytes?: number;
+  maxRawCacheEntries?: number;
+  timeoutMs?: number;
+}): void {
+  tier3MaxCommitsForTests = limits?.maxCommits;
+  tier3MaxBufferBytesForTests = limits?.maxBufferBytes;
+  tier3MaxRawCacheBytesForTests = limits?.maxRawCacheBytes;
+  tier3MaxRawCacheEntriesForTests = limits?.maxRawCacheEntries;
+  tier3TimeoutMsForTests = limits?.timeoutMs;
+}
+
+export interface Tier3RawCacheStats {
+  cachedBytes: number;
+  inFlightBytes: number;
+  peakBytes: number;
+  maxBytes: number;
+  entries: number;
+  evictions: number;
+  budgetRejections: number;
+  hits: number;
+}
+
+/** Read Tier-3 raw-evidence cache accounting stats in unit tests. */
+export function getTier3RawCacheStatsForTests(cache: TaskPairBranchPatchCache): Tier3RawCacheStats {
+  const impl = cache as TaskPairBranchPatchCacheImpl;
+  return impl.tier3RawCache.stats();
+}
+
+interface Tier3RawLease<T> {
+  value: T;
+  release(): void;
+}
+
+interface Tier3RawCacheEntry {
+  value: unknown;
+  bytes: number;
+  refs: number;
+}
+
+interface Tier3RawInFlight {
+  promise: Promise<Tier3RawCacheEntry | undefined>;
+  waiters: number;
+}
+
+class Tier3RawByteCache {
+  private readonly maxBytes: number;
+  private readonly maxEntries: number;
+  private readonly lru = new Map<string, Tier3RawCacheEntry>();
+  private readonly inFlight = new Map<string, Tier3RawInFlight>();
+  private cachedBytes = 0;
+  private inFlightBytes = 0;
+  private peakBytes = 0;
+  private evictions = 0;
+  private budgetRejections = 0;
+  private hits = 0;
+
+  constructor(
+    maxBytes = tier3MaxRawCacheBytesForTests ?? TIER3_MAX_RAW_CACHE_BYTES,
+    maxEntries = tier3MaxRawCacheEntriesForTests ?? TIER3_MAX_RAW_CACHE_ENTRIES,
+  ) {
+    this.maxBytes = Math.max(0, maxBytes);
+    this.maxEntries = Math.max(1, maxEntries);
+  }
+
+  get limitBytes(): number {
+    return this.maxBytes;
+  }
+
+  stats(): Tier3RawCacheStats {
+    return {
+      cachedBytes: this.cachedBytes,
+      inFlightBytes: this.inFlightBytes,
+      peakBytes: this.peakBytes,
+      maxBytes: this.maxBytes,
+      entries: this.lru.size,
+      evictions: this.evictions,
+      budgetRejections: this.budgetRejections,
+      hits: this.hits,
+    };
+  }
+
+  private recordPeak(): void {
+    const total = this.cachedBytes + this.inFlightBytes;
+    if (total > this.peakBytes) this.peakBytes = total;
+  }
+
+  private evictForBytes(needed: number): boolean {
+    if (needed < 0) return false;
+    if (this.cachedBytes + this.inFlightBytes + needed <= this.maxBytes) return true;
+    for (const [key, entry] of this.lru) {
+      if (entry.refs > 0) continue;
+      this.lru.delete(key);
+      this.cachedBytes -= entry.bytes;
+      this.evictions += 1;
+      if (this.cachedBytes + this.inFlightBytes + needed <= this.maxBytes) return true;
+    }
+    return false;
+  }
+
+  private evictForNewSlot(): boolean {
+    if (this.lru.size + this.inFlight.size < this.maxEntries) return true;
+    for (const [key, entry] of this.lru) {
+      if (entry.refs > 0) continue;
+      this.lru.delete(key);
+      this.cachedBytes -= entry.bytes;
+      this.evictions += 1;
+      if (this.lru.size + this.inFlight.size < this.maxEntries) return true;
+    }
+    return false;
+  }
+
+  reserveInFlight(bytes: number): boolean {
+    if (bytes <= 0) return true;
+    if (!this.evictForBytes(bytes)) {
+      this.budgetRejections += 1;
+      return false;
+    }
+    this.inFlightBytes += bytes;
+    this.recordPeak();
+    return true;
+  }
+
+  releaseInFlight(bytes: number): void {
+    if (bytes <= 0) return;
+    this.inFlightBytes = Math.max(0, this.inFlightBytes - bytes);
+  }
+
+  recordBudgetRejection(): void {
+    this.budgetRejections += 1;
+  }
+
+  private makeLease<T>(entry: Tier3RawCacheEntry): Tier3RawLease<T> {
+    let released = false;
+    return {
+      value: entry.value as T,
+      release: () => {
+        if (released) return;
+        released = true;
+        entry.refs = Math.max(0, entry.refs - 1);
+      },
+    };
+  }
+
+  async getOrLoad<T>(
+    key: string,
+    loader: () => Promise<{ value: T; bytes: number } | undefined>,
+  ): Promise<Tier3RawLease<T> | undefined> {
+    const cached = this.lru.get(key);
+    if (cached) {
+      // Promote to MRU.
+      this.lru.delete(key);
+      this.lru.set(key, cached);
+      cached.refs += 1;
+      this.hits += 1;
+      return this.makeLease<T>(cached);
+    }
+
+    const active = this.inFlight.get(key);
+    if (active) {
+      active.waiters += 1;
+      const entry = await active.promise;
+      return entry ? this.makeLease<T>(entry) : undefined;
+    }
+
+    if (!this.evictForNewSlot()) {
+      this.budgetRejections += 1;
+      return undefined;
+    }
+
+    const state: Tier3RawInFlight = { promise: Promise.resolve(undefined), waiters: 1 };
+    this.inFlight.set(key, state);
+    state.promise = (async (): Promise<Tier3RawCacheEntry | undefined> => {
+      try {
+        const loaded = await loader();
+        if (!loaded) return undefined;
+        const entry: Tier3RawCacheEntry = {
+          value: loaded.value,
+          bytes: loaded.bytes,
+          refs: state.waiters,
+        };
+        // Reservation was already counted inside `inFlightBytes`; transfer directly to `cachedBytes`.
+        this.releaseInFlight(loaded.bytes);
+        this.lru.set(key, entry);
+        this.cachedBytes += loaded.bytes;
+        this.recordPeak();
+        return entry;
+      } catch {
+        return undefined;
+      } finally {
+        this.inFlight.delete(key);
+      }
+    })();
+
+    const entry = await state.promise;
+    return entry ? this.makeLease<T>(entry) : undefined;
+  }
+}
+
+interface Tier3CommitMeta {
+  subject: string;
+  isEvidence: boolean;
+  files: string[];
+}
+
+function makeSubjectFilesKey(subject: string, sortedFiles: readonly string[]): string {
+  return `${subject}\0${sortedFiles.join('\0')}`;
+}
+
+function parseNameOnlyLines(raw: string): string[] {
+  const files: string[] = [];
+  for (const line of raw.split('\n')) {
+    const clean = line.endsWith('\r') ? line.slice(0, -1) : line;
+    if (clean.length > 0) files.push(clean);
+  }
+  files.sort();
+  return files;
+}
+
+async function readTier3CommitMetadata(
+  repoPath: string,
+  commits: readonly string[],
+): Promise<Map<string, Tier3CommitMeta> | undefined> {
+  if (commits.length === 0) return new Map();
+  const timeoutMs = tier3TimeoutMsForTests ?? TIER3_TIMEOUT_MS;
+  const maxBuffer = tier3MaxBufferBytesForTests ?? TIER3_MAX_BUFFER_BYTES;
+  const endObserve = observeGitStart('log', ['--no-walk', '--no-renames', '--name-only']);
+  try {
+    const result = await execFileAsync(
+      'git',
+      [
+        '-c', 'core.quotePath=false',
+        'log',
+        '--no-walk',
+        '--no-renames',
+        '--format=%x1e%H%x1f%s%x1d',
+        '--name-only',
+        ...commits,
+      ],
+      { cwd: repoPath, timeout: timeoutMs, maxBuffer, encoding: 'utf8' },
+    );
+    const meta = new Map<string, Tier3CommitMeta>();
+    for (const record of result.stdout.split('\x1e')) {
+      if (!record) continue;
+      const filesSep = record.lastIndexOf('\x1d');
+      if (filesSep < 0) return undefined;
+      const header = record.slice(0, filesSep);
+      const filesRaw = record.slice(filesSep + 1);
+      const subjSep = header.indexOf('\x1f');
+      if (subjSep < 0) return undefined;
+      const sha = header.slice(0, subjSep).trim().toLowerCase();
+      const subject = header.slice(subjSep + 1).trim();
+      if (!sha) continue;
+      meta.set(sha, {
+        subject,
+        isEvidence: subject.toLowerCase().startsWith(TASK_PAIR_EVIDENCE_COMMIT_PREFIX),
+        files: parseNameOnlyLines(filesRaw),
+      });
+    }
+    return meta;
+  } catch {
+    return undefined;
+  } finally {
+    endObserve();
+  }
+}
+
+const DIFF_GIT_PREFIX = Buffer.from('diff --git ');
+const INDEX_PREFIX = Buffer.from('index ');
+const HUNK_PREFIX = Buffer.from('@@ ');
+const BINARY_PATCH_PREFIX = Buffer.from('GIT binary patch');
+const BINARY_DELTA_PREFIX = Buffer.from('delta ');
+const NO_NEWLINE_PREFIX = Buffer.from('\\ No newline at end of file');
+const HUNK_HEADER_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: |$)/u;
+const INDEX_HEADER_RE = /^index ([0-9a-f]+)\.\.([0-9a-f]+)(?: [0-7]+)?$/u;
+const ZERO_OID_RE = /^0+$/u;
+
+interface BufferLineSlice {
+  start: number;
+  end: number;
+  next: number;
+}
+
+interface ParsedTier3Hunk {
+  oldStart: number;
+  oldCount: number;
+  newStart: number;
+  newCount: number;
+  body: Buffer;
+}
+
+interface ParsedTier3FileDiff {
+  headerBytes: Buffer;
+  oldOid?: string;
+  newOid?: string;
+  isBinary: boolean;
+  isBinaryDelta: boolean;
+  binaryBodyBytes?: Buffer;
+  hunks: ParsedTier3Hunk[];
+}
+
+interface ParsedTier3CommitPatch {
+  files: ParsedTier3FileDiff[];
+}
+
+function splitBufferLines(buf: Buffer): BufferLineSlice[] {
+  const lines: BufferLineSlice[] = [];
+  let start = 0;
+  while (start < buf.length) {
+    const nl = buf.indexOf(0x0a, start);
+    if (nl < 0) {
+      lines.push({ start, end: buf.length, next: buf.length });
+      break;
+    }
+    lines.push({ start, end: nl, next: nl + 1 });
+    start = nl + 1;
+  }
+  return lines;
+}
+
+function hasPrefix(buf: Buffer, start: number, end: number, prefix: Buffer): boolean {
+  if (end - start < prefix.length) return false;
+  return buf.subarray(start, start + prefix.length).equals(prefix);
+}
+
+function parseHunkHeader(line: Buffer): { oldStart: number; oldCount: number; newStart: number; newCount: number } | undefined {
+  const text = line.toString('latin1');
+  const match = HUNK_HEADER_RE.exec(text);
+  if (!match) return undefined;
+  const oldStart = Number.parseInt(match[1]!, 10);
+  const oldCount = match[2] === undefined ? 1 : Number.parseInt(match[2], 10);
+  const newStart = Number.parseInt(match[3]!, 10);
+  const newCount = match[4] === undefined ? 1 : Number.parseInt(match[4], 10);
+  if (!Number.isSafeInteger(oldStart) || !Number.isSafeInteger(oldCount)
+    || !Number.isSafeInteger(newStart) || !Number.isSafeInteger(newCount)) {
+    return undefined;
+  }
+  return { oldStart, oldCount, newStart, newCount };
+}
+
+function parseTier3CommitPatch(rawDiff: Buffer): ParsedTier3CommitPatch | undefined {
+  if (rawDiff.length === 0) return undefined;
+  const lines = splitBufferLines(rawDiff);
+  const files: ParsedTier3FileDiff[] = [];
+
+  let current: {
+    headerSlices: Buffer[];
+    oldOid?: string;
+    newOid?: string;
+    isBinary: boolean;
+    isBinaryDelta: boolean;
+    binaryBodyStart?: number;
+    binaryBodyBytes?: Buffer;
+    hunks: ParsedTier3Hunk[];
+    inHeader: boolean;
+    inBinary: boolean;
+  } | undefined;
+
+  let activeHunk: {
+    oldStart: number;
+    oldCount: number;
+    newStart: number;
+    newCount: number;
+    oldRem: number;
+    newRem: number;
+    bodyStart: number;
+  } | undefined;
+
+  const finalizeFile = (endOffset: number) => {
+    if (!current) return;
+    if (current.inBinary && current.binaryBodyStart !== undefined) {
+      current.binaryBodyBytes = rawDiff.subarray(current.binaryBodyStart, endOffset);
+      current.inBinary = false;
+    }
+    files.push({
+      headerBytes: Buffer.concat(current.headerSlices),
+      oldOid: current.oldOid,
+      newOid: current.newOid,
+      isBinary: current.isBinary,
+      isBinaryDelta: current.isBinaryDelta,
+      binaryBodyBytes: current.binaryBodyBytes,
+      hunks: current.hunks,
+    });
+    current = undefined;
+  };
+
+  for (const { start, end, next } of lines) {
+    if (activeHunk) {
+      if (activeHunk.oldRem === 0 && activeHunk.newRem === 0) {
+        if (hasPrefix(rawDiff, start, end, NO_NEWLINE_PREFIX)) {
+          continue;
+        }
+        current!.hunks.push({
+          oldStart: activeHunk.oldStart,
+          oldCount: activeHunk.oldCount,
+          newStart: activeHunk.newStart,
+          newCount: activeHunk.newCount,
+          body: rawDiff.subarray(activeHunk.bodyStart, start),
+        });
+        activeHunk = undefined;
+      } else {
+        const tag = start < end ? rawDiff[start] : -1;
+        if (tag === 0x2d) activeHunk.oldRem -= 1;
+        else if (tag === 0x2b) activeHunk.newRem -= 1;
+        else if (tag === 0x20) {
+          activeHunk.oldRem -= 1;
+          activeHunk.newRem -= 1;
+        } else if (tag === 0x5c) {
+          // `\ No newline at end of file` does not consume hunk line counts.
+        } else {
+          return undefined;
+        }
+        if (activeHunk.oldRem < 0 || activeHunk.newRem < 0) return undefined;
+        continue;
+      }
+    }
+
+    if (current?.inBinary) {
+      if (hasPrefix(rawDiff, start, end, DIFF_GIT_PREFIX)) {
+        finalizeFile(start);
+      } else {
+        if (hasPrefix(rawDiff, start, end, BINARY_DELTA_PREFIX)) {
+          current.isBinaryDelta = true;
+        }
+        continue;
+      }
+    }
+
+    if (hasPrefix(rawDiff, start, end, DIFF_GIT_PREFIX)) {
+      finalizeFile(start);
+      current = {
+        headerSlices: [rawDiff.subarray(start, next)],
+        isBinary: false,
+        isBinaryDelta: false,
+        hunks: [],
+        inHeader: true,
+        inBinary: false,
+      };
+      continue;
+    }
+
+    if (!current) return undefined;
+
+    if (hasPrefix(rawDiff, start, end, BINARY_PATCH_PREFIX)) {
+      current.inHeader = false;
+      current.inBinary = true;
+      current.isBinary = true;
+      current.binaryBodyStart = start;
+      continue;
+    }
+
+    if (hasPrefix(rawDiff, start, end, HUNK_PREFIX)) {
+      const header = parseHunkHeader(rawDiff.subarray(start, end));
+      if (!header) return undefined;
+      current.inHeader = false;
+      activeHunk = {
+        ...header,
+        oldRem: header.oldCount,
+        newRem: header.newCount,
+        bodyStart: next,
+      };
+      continue;
+    }
+
+    if (current.inHeader) {
+      if (hasPrefix(rawDiff, start, end, INDEX_PREFIX)) {
+        const match = INDEX_HEADER_RE.exec(rawDiff.subarray(start, end).toString('latin1'));
+        if (match) {
+          current.oldOid = match[1]!.toLowerCase();
+          current.newOid = match[2]!.toLowerCase();
+          continue;
+        }
+      }
+      current.headerSlices.push(rawDiff.subarray(start, next));
+      continue;
+    }
+
+    return undefined;
+  }
+
+  if (activeHunk) {
+    if (activeHunk.oldRem !== 0 || activeHunk.newRem !== 0) return undefined;
+    current!.hunks.push({
+      oldStart: activeHunk.oldStart,
+      oldCount: activeHunk.oldCount,
+      newStart: activeHunk.newStart,
+      newCount: activeHunk.newCount,
+      body: rawDiff.subarray(activeHunk.bodyStart, rawDiff.length),
+    });
+  }
+  finalizeFile(rawDiff.length);
+  return files.length > 0 ? { files } : undefined;
+}
+
+function normalizeRawBuffer(chunks: Buffer[], totalBytes: number): Buffer {
+  if (totalBytes <= 0 || chunks.length === 0) return Buffer.alloc(0);
+  if (chunks.length === 1) {
+    const only = chunks[0]!;
+    // Trim oversized stream slab allocations so retained slices match accounted byteLength.
+    return only.byteLength >= 4096 && only.buffer.byteLength > only.byteLength
+      ? Buffer.from(only)
+      : only;
+  }
+  const merged = Buffer.concat(chunks, totalBytes);
+  chunks.length = 0;
+  return merged;
+}
+
+function execGitBuffer(
+  repoPath: string,
+  args: readonly string[],
+  observeSubcommand: string,
+  observeArgs: readonly string[],
+  rawCache: Tier3RawByteCache,
+): Promise<{ raw: Buffer; reservedBytes: number } | undefined> {
+  const timeoutMs = tier3TimeoutMsForTests ?? TIER3_TIMEOUT_MS;
+  const maxBuffer = Math.min(tier3MaxBufferBytesForTests ?? TIER3_MAX_BUFFER_BYTES, rawCache.limitBytes);
+  return new Promise((resolvePromise) => {
+    const endObserve = observeGitStart(observeSubcommand, observeArgs);
+    const child = spawn('git', ['-C', repoPath, ...args], { stdio: ['ignore', 'pipe', 'ignore'] });
+    let settled = false;
+    let totalBytes = 0;
+    let reservedBytes = 0;
+    const chunks: Buffer[] = [];
+    const killChild = () => {
+      try { if (!child.killed && child.exitCode === null) child.kill('SIGKILL'); } catch { /* ignore */ }
+    };
+    const onStdoutError = () => { /* ignore errors after destroying stdout on abort */ };
+    const onData = (chunk: Buffer | string) => {
+      if (settled) return;
+      const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
+      totalBytes += buf.byteLength;
+      if (totalBytes > maxBuffer) {
+        if (totalBytes > rawCache.limitBytes) rawCache.recordBudgetRejection();
+        finish(undefined);
+        return;
+      }
+      if (!rawCache.reserveInFlight(buf.byteLength)) {
+        finish(undefined);
+        return;
+      }
+      reservedBytes += buf.byteLength;
+      chunks.push(buf);
+    };
+    const onError = () => {
+      if (settled) return;
+      finish(undefined);
+    };
+    const onClose = (code: number | null) => {
+      if (settled) return;
+      if (code !== 0) {
+        finish(undefined);
+        return;
+      }
+      const raw = normalizeRawBuffer(chunks, totalBytes);
+      finish({ raw, reservedBytes });
+    };
+    const finish = (result: { raw: Buffer; reservedBytes: number } | undefined) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      child.stdout?.off('data', onData);
+      child.off('error', onError);
+      child.off('close', onClose);
+      if (!result) {
+        killChild();
+        try { child.stdout?.destroy(); } catch { /* ignore */ }
+        if (reservedBytes > 0) {
+          rawCache.releaseInFlight(reservedBytes);
+          reservedBytes = 0;
+        }
+      }
+      chunks.length = 0;
+      endObserve();
+      resolvePromise(result);
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      finish(undefined);
+    }, timeoutMs);
+    timer.unref?.();
+    if (!child.stdout) {
+      finish(undefined);
+      return;
+    }
+    child.stdout.on('error', onStdoutError);
+    child.stdout.on('data', onData);
+    child.on('error', onError);
+    child.on('close', onClose);
+  });
+}
+
+async function readParsedTier3CommitPatch(
+  repoPath: string,
+  sha: string,
+  rawCache: Tier3RawByteCache,
+): Promise<Tier3RawLease<ParsedTier3CommitPatch> | undefined> {
+  const key = `p:${sha.toLowerCase()}`;
+  const observeArgs = ['--no-commit-id', '--root', '-p', '--unified=0', '--binary', '--full-index', '--no-renames'];
+  return rawCache.getOrLoad(key, async () => {
+    const res = await execGitBuffer(
+      repoPath,
+      [
+        '-c', 'core.quotePath=false',
+        'diff-tree',
+        '--no-commit-id',
+        '--root',
+        '-p',
+        '--no-renames',
+        '--no-ext-diff',
+        '--no-textconv',
+        '--no-color',
+        '--binary',
+        '--full-index',
+        '--unified=0',
+        sha,
+      ],
+      'diff-tree',
+      observeArgs,
+      rawCache,
+    );
+    if (!res) return undefined;
+    try {
+      const parsed = parseTier3CommitPatch(res.raw);
+      if (!parsed) {
+        rawCache.releaseInFlight(res.reservedBytes);
+        return undefined;
+      }
+      return { value: parsed, bytes: res.reservedBytes };
+    } catch (error) {
+      rawCache.releaseInFlight(res.reservedBytes);
+      throw error;
+    }
+  });
+}
+
+async function readParentBlobDiffHunks(
+  repoPath: string,
+  pOldOid: string,
+  bOldOid: string,
+  rawCache: Tier3RawByteCache,
+): Promise<Tier3RawLease<ParsedTier3Hunk[]> | undefined> {
+  const key = `d:${pOldOid.toLowerCase()}\0${bOldOid.toLowerCase()}`;
+  return rawCache.getOrLoad(key, async () => {
+    const res = await execGitBuffer(
+      repoPath,
+      [
+        '-c', 'core.quotePath=false',
+        'diff',
+        '--no-ext-diff',
+        '--no-textconv',
+        '--no-color',
+        '--no-renames',
+        '--unified=0',
+        pOldOid,
+        bOldOid,
+      ],
+      'diff',
+      ['--unified=0', pOldOid, bOldOid],
+      rawCache,
+    );
+    if (!res) return undefined;
+    try {
+      const parsed = parseTier3CommitPatch(res.raw);
+      if (!parsed || parsed.files.length !== 1) {
+        rawCache.releaseInFlight(res.reservedBytes);
+        return undefined;
+      }
+      const file = parsed.files[0]!;
+      if (file.isBinary || file.hunks.length === 0) {
+        rawCache.releaseInFlight(res.reservedBytes);
+        return undefined;
+      }
+      return { value: file.hunks, bytes: res.reservedBytes };
+    } catch (error) {
+      rawCache.releaseInFlight(res.reservedBytes);
+      throw error;
+    }
+  });
+}
+
+async function readBlobLinesRaw(
+  repoPath: string,
+  oid: string,
+  rawCache: Tier3RawByteCache,
+): Promise<Tier3RawLease<Buffer[]> | undefined> {
+  const key = `b:${oid.toLowerCase()}`;
+  return rawCache.getOrLoad(key, async () => {
+    const res = await execGitBuffer(
+      repoPath,
+      ['cat-file', 'blob', oid],
+      'cat-file',
+      ['blob', oid],
+      rawCache,
+    );
+    if (!res) return undefined;
+    try {
+      const lines = splitBufferLines(res.raw).map(({ start, next }) => res.raw.subarray(start, next));
+      return { value: lines, bytes: res.reservedBytes };
+    } catch (error) {
+      rawCache.releaseInFlight(res.reservedBytes);
+      throw error;
+    }
+  });
+}
+
+function extractAddedHunkLinesRaw(body: Buffer): Buffer[] | undefined {
+  const out: Buffer[] = [];
+  for (const { start, end, next } of splitBufferLines(body)) {
+    if (hasPrefix(body, start, end, NO_NEWLINE_PREFIX)) {
+      if (out.length === 0) return undefined;
+      const last = out[out.length - 1]!;
+      if (last.length > 0 && last[last.length - 1] === 0x0a) {
+        out[out.length - 1] = last.subarray(0, last.length - 1);
+      }
+      continue;
+    }
+    if (start < end && body[start] === 0x2b) {
+      out.push(body.subarray(start + 1, next));
+    }
+  }
+  return out;
+}
+
+function canPureDiffHunkSlideToAmbiguate(
+  hunk: ParsedTier3Hunk,
+  diffHunk: ParsedTier3Hunk,
+  pLines: readonly Buffer[],
+): boolean {
+  if (diffHunk.oldCount === 0 && diffHunk.newCount > 0) {
+    const insLines = extractAddedHunkLinesRaw(diffHunk.body);
+    if (!insLines || insLines.length !== diffHunk.newCount) return true;
+    const k = insLines.length;
+    let lo = diffHunk.oldStart;
+    let hi = diffHunk.oldStart;
+    const rotDown = [...insLines];
+    while (hi < pLines.length && pLines[hi]!.equals(rotDown[0]!)) {
+      rotDown.push(rotDown.shift()!);
+      hi += 1;
+    }
+    const rotUp = [...insLines];
+    while (lo > 0 && pLines[lo - 1]!.equals(rotUp[k - 1]!)) {
+      rotUp.unshift(rotUp.pop()!);
+      lo -= 1;
+    }
+    if (hunk.oldCount === 0) {
+      return !(hi < hunk.oldStart || lo > hunk.oldStart);
+    }
+    const s = hunk.oldStart;
+    const e = hunk.oldStart + hunk.oldCount - 1;
+    return !(hi < s || lo >= e);
+  }
+  if (diffHunk.newCount === 0 && diffHunk.oldCount > 0) {
+    const k = diffHunk.oldCount;
+    let lo = diffHunk.oldStart;
+    let hi = diffHunk.oldStart;
+    while (hi + k - 1 < pLines.length && pLines[hi - 1]!.equals(pLines[hi + k - 1]!)) {
+      hi += 1;
+    }
+    while (lo > 1 && pLines[lo - 2]!.equals(pLines[lo + k - 2]!)) {
+      lo -= 1;
+    }
+    if (hunk.oldCount === 0) {
+      return !(hi + k - 1 < hunk.oldStart || lo > hunk.oldStart + 1);
+    }
+    const s = hunk.oldStart;
+    const e = hunk.oldStart + hunk.oldCount - 1;
+    return !(hi + k - 1 < s || lo > e);
+  }
+  return false;
+}
+
+async function areTier3FileDiffsEquivalent(
+  repoPath: string,
+  pFile: ParsedTier3FileDiff,
+  bFile: ParsedTier3FileDiff,
+  rawCache: Tier3RawByteCache,
+): Promise<boolean> {
+  if (!pFile.headerBytes.equals(bFile.headerBytes)) return false;
+  if (pFile.isBinary !== bFile.isBinary) return false;
+  if (pFile.isBinary) {
+    if (!pFile.binaryBodyBytes || !bFile.binaryBodyBytes) return false;
+    if (!pFile.binaryBodyBytes.equals(bFile.binaryBodyBytes)) return false;
+    if (pFile.isBinaryDelta || bFile.isBinaryDelta) {
+      return pFile.oldOid !== undefined && pFile.oldOid === bFile.oldOid
+        && pFile.newOid !== undefined && pFile.newOid === bFile.newOid;
+    }
+    return true;
+  }
+  if (pFile.hunks.length !== bFile.hunks.length) return false;
+  for (let i = 0; i < pFile.hunks.length; i += 1) {
+    const ph = pFile.hunks[i]!;
+    const bh = bFile.hunks[i]!;
+    if (ph.oldCount !== bh.oldCount || ph.newCount !== bh.newCount) return false;
+    if (!ph.body.equals(bh.body)) return false;
+  }
+  if (pFile.hunks.length === 0) return true;
+
+  if (!pFile.oldOid || !bFile.oldOid) return false;
+  const pCreated = ZERO_OID_RE.test(pFile.oldOid);
+  const bCreated = ZERO_OID_RE.test(bFile.oldOid);
+  const pDeleted = pFile.newOid !== undefined && ZERO_OID_RE.test(pFile.newOid);
+  const bDeleted = bFile.newOid !== undefined && ZERO_OID_RE.test(bFile.newOid);
+  if (pCreated !== bCreated || pDeleted !== bDeleted) return false;
+
+  // Identical parent blob (or create/delete): exact coordinates must match without spawning git diff.
+  if (pCreated || pDeleted || pFile.oldOid === bFile.oldOid) {
+    for (let i = 0; i < pFile.hunks.length; i += 1) {
+      const ph = pFile.hunks[i]!;
+      const bh = bFile.hunks[i]!;
+      if (ph.oldStart !== bh.oldStart || ph.newStart !== bh.newStart) return false;
+    }
+    return true;
+  }
+
+  const parentLease = await readParentBlobDiffHunks(repoPath, pFile.oldOid, bFile.oldOid, rawCache);
+  if (!parentLease) return false;
+  const parentHunks = parentLease.value;
+
+  const hasPureInsertOrDelete = parentHunks.some(
+    (d) => (d.oldCount === 0 && d.newCount > 0) || (d.newCount === 0 && d.oldCount > 0),
+  );
+  let pLinesLease: Tier3RawLease<Buffer[]> | undefined;
+
+  try {
+    for (let i = 0; i < pFile.hunks.length; i += 1) {
+      const ph = pFile.hunks[i]!;
+      const bh = bFile.hunks[i]!;
+      let delta = 0;
+      for (const d of parentHunks) {
+        if (ph.oldCount > 0) {
+          const rangeStart = ph.oldStart;
+          const rangeEnd = ph.oldStart + ph.oldCount - 1;
+          if (d.oldCount > 0) {
+            const dEnd = d.oldStart + d.oldCount - 1;
+            if (dEnd < rangeStart) {
+              delta += d.newCount - d.oldCount;
+            } else if (d.oldStart > rangeEnd) {
+              // strictly after
+            } else {
+              return false;
+            }
+          } else {
+            if (d.oldStart < rangeStart) {
+              delta += d.newCount;
+            } else if (d.oldStart >= rangeEnd) {
+              // strictly after
+            } else {
+              return false;
+            }
+          }
+        } else {
+          const pos = ph.oldStart;
+          if (d.oldCount > 0) {
+            const dEnd = d.oldStart + d.oldCount - 1;
+            if (dEnd < pos) {
+              delta += d.newCount - d.oldCount;
+            } else if (d.oldStart > pos + 1) {
+              // strictly after
+            } else {
+              return false;
+            }
+          } else {
+            if (d.oldStart < pos) {
+              delta += d.newCount;
+            } else if (d.oldStart === pos) {
+              return false;
+            }
+          }
+        }
+      }
+      if (ph.oldStart + delta !== bh.oldStart || ph.newStart + delta !== bh.newStart) {
+        return false;
+      }
+      if (hasPureInsertOrDelete) {
+        if (!pLinesLease) {
+          pLinesLease = await readBlobLinesRaw(repoPath, pFile.oldOid, rawCache);
+          if (!pLinesLease) return false;
+        }
+        for (const d of parentHunks) {
+          if (canPureDiffHunkSlideToAmbiguate(ph, d, pLinesLease.value)) return false;
+        }
+      }
+    }
+    return true;
+  } finally {
+    pLinesLease?.release();
+    parentLease.release();
+  }
+}
+
+async function areTier3CommitPatchesEquivalent(
+  repoPath: string,
+  pairPatch: ParsedTier3CommitPatch,
+  branchPatch: ParsedTier3CommitPatch,
+  rawCache: Tier3RawByteCache,
+): Promise<boolean> {
+  if (pairPatch.files.length !== branchPatch.files.length) return false;
+  for (let i = 0; i < pairPatch.files.length; i += 1) {
+    if (!(await areTier3FileDiffsEquivalent(repoPath, pairPatch.files[i]!, branchPatch.files[i]!, rawCache))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+async function isCommitAncestorOfTip(
+  repoPath: string,
+  sha: string,
+  tip: string,
+  commonDir: string,
+  cache?: TaskPairBranchPatchCacheImpl,
+): Promise<boolean> {
+  const lowerSha = sha.toLowerCase();
+  const lowerTip = tip.toLowerCase();
+  if (lowerSha === lowerTip) return true;
+  const key = `${commonDir}\0${lowerSha}\0${lowerTip}`;
+  if (cache?.tier3AncestorByPair.has(key)) {
+    return (await cache.tier3AncestorByPair.get(key)) === true;
+  }
+  const promise = runGit(repoPath, ['merge-base', '--is-ancestor', lowerSha, lowerTip]).then((res) => res.ok);
+  if (cache) cache.tier3AncestorByPair.set(key, promise);
+  return promise;
+}
+
+async function filterEvidenceOnlyCommits(
+  repoPath: string,
+  remaining: string[],
+): Promise<string[]> {
+  if (remaining.length === 0) return [];
+  const commitMeta = await readTier3CommitMetadata(repoPath, remaining);
+  if (!commitMeta) return remaining;
+  return remaining.filter((hash) => commitMeta.get(hash.toLowerCase())?.isEvidence !== true);
+}
+
+function streamTier3BranchIndex(
+  repoPath: string,
+  snapshotTips: readonly string[],
+  anchor: string | undefined,
+): Promise<Tier3BranchIndex | undefined> {
+  if (snapshotTips.length === 0) {
+    return Promise.resolve({ subjectFilesKeyToShas: new Map(), pickedFromEntries: [] });
+  }
+  const maxCommits = tier3MaxCommitsForTests ?? TIER3_MAX_RANGE_COMMITS;
+  const maxBuffer = tier3MaxBufferBytesForTests ?? TIER3_MAX_BUFFER_BYTES;
+  const timeoutMs = tier3TimeoutMsForTests ?? TIER3_TIMEOUT_MS;
+  return new Promise((resolvePromise) => {
+    const args = [
+      '-c', 'core.quotePath=false',
+      'log',
+      '--stdin',
+      '--no-merges',
+      '--no-renames',
+      // Request one extra record so hitting the limit is detected deterministically and fails safe.
+      `--max-count=${maxCommits + 1}`,
+      '--format=%x1e%H%x1f%s%x1f%b%x1d',
+      '--name-only',
+    ];
+    const endObserve = observeGitStart('log', args);
+    const child = spawn('git', ['-C', repoPath, ...args], { stdio: ['pipe', 'pipe', 'ignore'] });
+    let settled = false;
+    let totalBytes = 0;
+    const chunks: Buffer[] = [];
+    const killChild = () => {
+      try { if (!child.killed && child.exitCode === null) child.kill('SIGKILL'); } catch { /* ignore */ }
+    };
+    const onStdoutError = () => { /* ignore errors after destroying stdout on abort */ };
+    const onData = (chunk: Buffer | string) => {
+      if (settled) return;
+      const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
+      totalBytes += buf.byteLength;
+      if (totalBytes > maxBuffer) {
+        finish(undefined);
+        return;
+      }
+      chunks.push(buf);
+    };
+    const onError = () => {
+      if (settled) return;
+      finish(undefined);
+    };
+    const onClose = (code: number | null) => {
+      if (settled) return;
+      if (code !== 0) {
+        finish(undefined);
+        return;
+      }
+      const stdout = Buffer.concat(chunks).toString('utf8');
+      const subjectFilesKeyToShas = new Map<string, string[]>();
+      const pickedFromEntries: Array<{ src: string; sha: string }> = [];
+      let recordCount = 0;
+      for (const record of stdout.split('\x1e')) {
+        if (!record) continue;
+        recordCount += 1;
+        if (recordCount > maxCommits) {
+          // Branch history exceeded `--max-count`: treat index as truncated and fail safe.
+          finish(undefined);
+          return;
+        }
+        const filesSep = record.lastIndexOf('\x1d');
+        if (filesSep < 0) {
+          finish(undefined);
+          return;
+        }
+        const header = record.slice(0, filesSep);
+        const filesRaw = record.slice(filesSep + 1);
+        const shaSep = header.indexOf('\x1f');
+        if (shaSep < 0) {
+          finish(undefined);
+          return;
+        }
+        const branchSha = header.slice(0, shaSep).trim().toLowerCase();
+        const rest = header.slice(shaSep + 1);
+        const bodySep = rest.indexOf('\x1f');
+        if (bodySep < 0 || !branchSha) {
+          finish(undefined);
+          return;
+        }
+        const subject = rest.slice(0, bodySep).trim();
+        const body = rest.slice(bodySep + 1);
+        for (const match of body.matchAll(TASK_PAIR_CHERRY_PICK_FROM_RE)) {
+          const src = match[1]!.toLowerCase();
+          if (src.length >= 7) pickedFromEntries.push({ src, sha: branchSha });
+        }
+        if (subject.length > 0) {
+          const files = parseNameOnlyLines(filesRaw);
+          if (files.length > 0) {
+            const key = makeSubjectFilesKey(subject, files);
+            const list = subjectFilesKeyToShas.get(key);
+            if (list) list.push(branchSha);
+            else subjectFilesKeyToShas.set(key, [branchSha]);
+          }
+        }
+      }
+      finish({ subjectFilesKeyToShas, pickedFromEntries });
+    };
+    const finish = (result: Tier3BranchIndex | undefined) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      child.stdout?.off('data', onData);
+      child.off('error', onError);
+      child.off('close', onClose);
+      if (!result) {
+        killChild();
+        try { child.stdout?.destroy(); } catch { /* ignore */ }
+        try { child.stdin?.destroy(); } catch { /* ignore */ }
+      }
+      chunks.length = 0;
+      endObserve();
+      resolvePromise(result);
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      finish(undefined);
+    }, timeoutMs);
+    timer.unref?.();
+    if (!child.stdout || !child.stdin) {
+      finish(undefined);
+      return;
+    }
+    child.stdin.on('error', () => { /* ignore EPIPE if child exits early */ });
+    const stdinLines = [...snapshotTips, ...(anchor ? [`^${anchor}`] : [])];
+    child.stdin.end(`${stdinLines.join('\n')}\n`);
+    child.stdout.on('error', onStdoutError);
+    child.stdout.on('data', onData);
+    child.on('error', onError);
+    child.on('close', onClose);
+  });
+}
+
+async function getTier3BranchIndex(
+  repoPath: string,
+  integrationRefs: readonly TaskPairBranchRef[],
+  anchorRevision: string | undefined,
+  cache?: TaskPairBranchPatchCacheImpl,
+): Promise<Tier3BranchIndex | undefined> {
+  const snapshotTips = [...new Set(integrationRefs.map((entry) => entry.tip))];
+  if (snapshotTips.length === 0) {
+    return { subjectFilesKeyToShas: new Map(), pickedFromEntries: [] };
+  }
+  if (!cache) return streamTier3BranchIndex(repoPath, snapshotTips, anchorRevision);
+
+  const commonDir = await resolveGitCommonDir(repoPath, cache);
+  const tipsDigest = computeBranchRefsDigest(integrationRefs);
+  const cacheKey = `${commonDir}\0${tipsDigest}`;
+  const runSerialized = async (): Promise<Tier3BranchIndex | undefined> => {
+    const existing = cache.tier3IndexByCommonDirTips.get(cacheKey);
+    if (existing) {
+      await existing.index;
+      if (existing.anchor === undefined) return existing.index;
+      if (anchorRevision) {
+        const isAncestor = await runGit(repoPath, ['merge-base', '--is-ancestor', existing.anchor, anchorRevision]);
+        if (isAncestor.ok) return existing.index;
+      }
+    }
+    const seededBases: string[] = [];
+    if (anchorRevision) seededBases.push(anchorRevision);
+    if (existing?.anchor) seededBases.push(existing.anchor);
+    const registeredBases = await Promise.all(
+      cache.registeredWorktrees.map(async (item) => (
+        (await resolveGitCommonDir(item.worktreePath, cache)) === commonDir ? item.baseRevision : undefined
+      )),
+    );
+    for (const base of registeredBases) {
+      if (base) seededBases.push(base);
+    }
+    const anchor = anchorRevision === undefined
+      ? undefined
+      : await resolveCommonAnchor(repoPath, seededBases);
+    const indexPromise = streamTier3BranchIndex(repoPath, snapshotTips, anchor);
+    cache.tier3IndexByCommonDirTips.set(cacheKey, { anchor, index: indexPromise });
+    return indexPromise;
+  };
+  const tail = cache.tier3IndexBuildTailByCommonDirTips.get(cacheKey) ?? Promise.resolve();
+  const next = tail.then(runSerialized);
+  cache.tier3IndexBuildTailByCommonDirTips.set(cacheKey, next.then(() => undefined, () => undefined));
+  return next;
+}
+
+async function matchTier3AgainstRefs(
+  repoPath: string,
+  nonEvidenceAll: readonly string[],
+  startingBest: string[],
+  commitMeta: ReadonlyMap<string, Tier3CommitMeta>,
+  targetRefs: readonly TaskPairBranchRef[],
+  branchIndex: Tier3BranchIndex,
+  tier2UniqueByTip: Map<string, Set<string>>,
+  headSha: string,
+  commonDir: string,
+  rawCache: Tier3RawByteCache,
+  cache?: TaskPairBranchPatchCacheImpl,
+): Promise<{ best: string[]; failed: boolean }> {
+  let currentBest = startingBest;
+  const targetRefSet = new Set(targetRefs.map((entry) => entry.ref));
+  const coveredRefsByCommit = new Map<string, Set<string>>();
+  const candidateRefNames = new Set<string>();
+  const refsByName = new Map<string, TaskPairBranchRef[]>();
+  for (const entry of targetRefs) {
+    const list = refsByName.get(entry.ref);
+    if (list) list.push(entry);
+    else refsByName.set(entry.ref, [entry]);
+  }
+
+  for (const hash of nonEvidenceAll) {
+    const lowerHash = hash.toLowerCase();
+    const meta = commitMeta.get(lowerHash);
+    if (!meta) continue;
+    const matchedBranchShas = new Set<string>();
+    for (const entry of branchIndex.pickedFromEntries) {
+      if (entry.src.length >= 7 && (lowerHash.startsWith(entry.src) || entry.src.startsWith(lowerHash))) {
+        matchedBranchShas.add(entry.sha);
+      }
+    }
+    if (meta.subject.length > 0 && meta.files.length > 0) {
+      const shas = branchIndex.subjectFilesKeyToShas.get(makeSubjectFilesKey(meta.subject, meta.files));
+      if (shas && shas.length > 0) {
+        const unverifiedShas = shas.filter((sha) => !matchedBranchShas.has(sha));
+        if (unverifiedShas.length > 0) {
+          const pairLease = await readParsedTier3CommitPatch(repoPath, hash, rawCache);
+          if (pairLease) {
+            try {
+              for (const sha of unverifiedShas) {
+                const branchLease = await readParsedTier3CommitPatch(repoPath, sha, rawCache);
+                if (!branchLease) continue;
+                try {
+                  if (await areTier3CommitPatchesEquivalent(repoPath, pairLease.value, branchLease.value, rawCache)) {
+                    matchedBranchShas.add(sha);
+                  }
+                } finally {
+                  branchLease.release();
+                }
+              }
+            } finally {
+              pairLease.release();
+            }
+          }
+        }
+      }
+    }
+    if (matchedBranchShas.size === 0) continue;
+    const containing = await listBranchesContainingAnyCommit(repoPath, [...matchedBranchShas], cache);
+    if (!containing) return { best: startingBest, failed: true };
+    const validRefs = new Set<string>();
+    for (const ref of containing) {
+      if (!targetRefSet.has(ref)) continue;
+      // Verify against the immutable snapshot tip SHA captured in `targetRefs` (not live ref state)
+      // so a branch moving mid-scan can never splice Tier-2 and Tier-3 coverage from two different tips.
+      const snapshotEntries = refsByName.get(ref) ?? [];
+      let containedInSnapshot = false;
+      for (const snap of snapshotEntries) {
+        for (const matchedSha of matchedBranchShas) {
+          if (await isCommitAncestorOfTip(repoPath, matchedSha, snap.tip, commonDir, cache)) {
+            containedInSnapshot = true;
+            break;
+          }
+        }
+        if (containedInSnapshot) break;
+      }
+      if (containedInSnapshot) {
+        validRefs.add(ref);
+        candidateRefNames.add(ref);
+      }
+    }
+    if (validRefs.size > 0) coveredRefsByCommit.set(hash, validRefs);
+  }
+
+  if (candidateRefNames.size === 0) return { best: currentBest, failed: false };
+
+  // Evaluate single-branch coverage per non-ephemeral ref tip (never union matches across unrelated branches).
+  const candidateRefs = dedupeBranchRefsByTip(targetRefs.filter((entry) => candidateRefNames.has(entry.ref)));
+  for (const entry of [...candidateRefs.primaryRefs, ...candidateRefs.remainingRefs]) {
+    const uncoveredByTier3 = nonEvidenceAll.filter((hash) => !coveredRefsByCommit.get(hash)?.has(entry.ref));
+    if (uncoveredByTier3.length === 0) return { best: [], failed: false };
+    let uniqueSet = tier2UniqueByTip.get(entry.tip);
+    if (!uniqueSet) {
+      const cherry = await CHERRY_SEMAPHORE.run(() => runGit(repoPath, ['cherry', entry.tip, headSha]));
+      if (!cherry.ok) continue;
+      uniqueSet = parseGitCherryUnique(cherry.stdout);
+      tier2UniqueByTip.set(entry.tip, uniqueSet);
+    }
+    const stillMissing = uncoveredByTier3.filter((hash) => uniqueSet!.has(hash));
+    if (stillMissing.length === 0) return { best: [], failed: false };
+    if (stillMissing.length < currentBest.length) currentBest = stillMissing;
+  }
+
+  return { best: currentBest, failed: false };
+}
+
+async function filterTier3IntegratedCommits(
+  repoPath: string,
+  pairCommits: readonly string[],
+  best: string[],
+  integrationRefs: readonly TaskPairBranchRef[],
+  tier2UniqueByTip: Map<string, Set<string>>,
+  baseSha: string,
+  headSha: string,
+  topPrimaryTip: string | undefined,
+  precomputedAnchor: string | undefined,
+  cache?: TaskPairBranchPatchCacheImpl,
+): Promise<string[]> {
+  if (best.length === 0 || integrationRefs.length === 0) return best;
+  const allToRead = [...new Set([...pairCommits, ...best])];
+  const commitMeta = await readTier3CommitMetadata(repoPath, allToRead);
+  if (!commitMeta) return best;
+
+  const isEvidenceHash = (hash: string) => commitMeta.get(hash.toLowerCase())?.isEvidence === true;
+  const nonEvidenceAll = pairCommits.filter((hash) => !isEvidenceHash(hash));
+  if (nonEvidenceAll.length === 0) return [];
+  let currentBest = best.filter((hash) => !isEvidenceHash(hash));
+  if (currentBest.length === 0) return [];
+
+  const anchor = precomputedAnchor !== undefined
+    ? precomputedAnchor
+    : await resolveEffectivePatchAnchor(repoPath, baseSha, headSha, topPrimaryTip);
+  const commonDir = await resolveGitCommonDir(repoPath, cache);
+  const rawCache = cache?.tier3RawCache ?? new Tier3RawByteCache();
+
+  // Stage 1: scan primary integration refs first so unrelated stale branches pushing the combined
+  // commit count past TIER3_MAX_RANGE_COMMITS cannot poison matches already present on origin/dev.
+  const primaryRefNameSet = new Set<string>(PRIMARY_TASK_PAIR_INTEGRATION_REFS);
+  const primaryRefs = integrationRefs.filter((entry) => primaryRefNameSet.has(entry.ref));
+  const hasNonPrimaryRefs = primaryRefs.length < integrationRefs.length;
+
+  const tryMatchRefs = async (
+    targetRefs: readonly TaskPairBranchRef[],
+  ): Promise<{ matched: boolean; best: string[]; failed: boolean }> => {
+    const index = await getTier3BranchIndex(repoPath, targetRefs, anchor, cache);
+    if (!index) return { matched: false, best: currentBest, failed: true };
+    const result = await matchTier3AgainstRefs(
+      repoPath,
+      nonEvidenceAll,
+      currentBest,
+      commitMeta,
+      targetRefs,
+      index,
+      tier2UniqueByTip,
+      headSha,
+      commonDir,
+      rawCache,
+      cache,
+    );
+    return { matched: true, best: result.best, failed: result.failed };
+  };
+
+  let primarySucceeded = false;
+  if (primaryRefs.length > 0) {
+    const grouped = await tryMatchRefs(primaryRefs);
+    if (grouped.matched) {
+      if (grouped.failed) return best;
+      if (grouped.best.length === 0) return [];
+      currentBest = grouped.best;
+      primarySucceeded = true;
+    } else {
+      // Grouped primary scan truncated/failed (e.g. stale local `dev` + healthy `origin/dev`).
+      // Retry each unique primary tip individually in PRIMARY_TASK_PAIR_INTEGRATION_REFS order
+      // so one stale primary branch cannot poison another healthy primary ref.
+      const primaryByRef = new Map<string, TaskPairBranchRef>();
+      for (const entry of primaryRefs) {
+        if (!primaryByRef.has(entry.ref)) primaryByRef.set(entry.ref, entry);
+      }
+      const seenPrimaryTips = new Set<string>();
+      for (const name of PRIMARY_TASK_PAIR_INTEGRATION_REFS) {
+        const entry = primaryByRef.get(name);
+        if (!entry || seenPrimaryTips.has(entry.tip)) continue;
+        seenPrimaryTips.add(entry.tip);
+        const sameTipPrimaryRefs = primaryRefs.filter((ref) => ref.tip === entry.tip);
+        const single = await tryMatchRefs(sameTipPrimaryRefs);
+        if (!single.matched) continue;
+        if (single.failed) return best;
+        if (single.best.length === 0) return [];
+        if (single.best.length < currentBest.length) currentBest = single.best;
+        primarySucceeded = true;
+      }
+    }
+  }
+
+  // Stage 2: fall back to ALL non-ephemeral integrationRefs (preserving every ref name and
+  // snapshot tip, including non-primary aliases sharing a tip with a primary ref) only if
+  // Stage 1 did not cover every non-evidence commit.
+  if (!hasNonPrimaryRefs) return primarySucceeded ? currentBest : best;
+  const fallback = await tryMatchRefs(integrationRefs);
+  if (!fallback.matched || fallback.failed) return primarySucceeded ? currentBest : best;
+  return fallback.best;
+}
+
 class TaskPairBranchPatchCacheImpl implements TaskPairBranchPatchCache {
   readonly commonDirPromises = new Map<string, Promise<string | undefined>>();
   readonly branchRefsByCommonDir = new Map<string, Promise<TaskPairBranchRefListing | undefined>>();
@@ -865,6 +2220,10 @@ class TaskPairBranchPatchCacheImpl implements TaskPairBranchPatchCache {
   readonly containsRefsByCommonDirKey = new Map<string, Promise<Set<string> | undefined>>();
   readonly patchIndexByCommonDir = new Map<string, CommonDirPatchIndex>();
   readonly patchIndexBuildTailByCommonDir = new Map<string, Promise<void>>();
+  readonly tier3IndexByCommonDirTips = new Map<string, CommonDirTier3Index>();
+  readonly tier3IndexBuildTailByCommonDirTips = new Map<string, Promise<void>>();
+  readonly tier3RawCache = new Tier3RawByteCache();
+  readonly tier3AncestorByPair = new Map<string, Promise<boolean>>();
   readonly registeredWorktrees: Array<{ worktreePath: string; baseRevision: string }> = [];
 
   registerWorktreeBase(worktreePath: string, baseRevision: string): void {
@@ -1073,6 +2432,7 @@ async function checkRefsWithCherry(
   hashes: readonly string[],
   initialBest: string[],
   concurrency = 1,
+  uniqueByTip?: Map<string, Set<string>>,
 ): Promise<string[]> {
   let best = initialBest;
   if (refs.length === 0 || best.length === 0) return best;
@@ -1085,6 +2445,7 @@ async function checkRefsWithCherry(
       const cherry = await runLimitedCherry(entry.tip);
       if (!cherry.ok) continue;
       const unique = parseGitCherryUnique(cherry.stdout);
+      uniqueByTip?.set(entry.tip, unique);
       const uniquePairCommits = hashes.filter((hash) => unique.has(hash));
       if (uniquePairCommits.length === 0) return [];
       if (uniquePairCommits.length < best.length) best = uniquePairCommits;
@@ -1101,6 +2462,7 @@ async function checkRefsWithCherry(
       const cherry = await runLimitedCherry(entry.tip);
       if (stopped || !cherry.ok) continue;
       const unique = parseGitCherryUnique(cherry.stdout);
+      uniqueByTip?.set(entry.tip, unique);
       const uniquePairCommits = hashes.filter((hash) => unique.has(hash));
       if (uniquePairCommits.length === 0) {
         best = [];
@@ -1447,26 +2809,55 @@ export async function listTaskPairCommitsNotInAnyBranch(
     // Exclude ephemeral pair-private branches (`refs/heads/pair/*`) from cherry-pick integration targets
     // so sibling active/unmerged pair branches neither count as integrated nor cause O(W * B) cherry scans.
     const integrationRefs = activeListing.refs.filter((entry) => !isEphemeralPairBranchRef(entry.ref));
-    if (integrationRefs.length === 0) return hashes;
+    if (integrationRefs.length === 0) return filterEvidenceOnlyCommits(repoPath, hashes);
 
     const { primaryRefs, remainingRefs } = dedupeBranchRefsByTip(integrationRefs);
     const allDedupedRefs = [...primaryRefs, ...remainingRefs];
+    const topPrimaryTip = primaryRefs[0]?.tip;
+    const tier2UniqueByTip = new Map<string, Set<string>>();
+    const applyTier3 = (pairCommits: readonly string[], remaining: string[], precomputedAnchor?: string) => (
+      remaining.length === 0
+        ? Promise.resolve([])
+        : filterTier3IntegratedCommits(
+            repoPath,
+            pairCommits,
+            remaining,
+            integrationRefs,
+            tier2UniqueByTip,
+            baseSha,
+            headSha,
+            topPrimaryTip,
+            precomputedAnchor,
+            cache,
+          )
+    );
+
     if (allDedupedRefs.length <= 8) {
-      const best = await checkRefsWithCherry(repoPath, headSha, primaryRefs, hashes, hashes, 1);
-      if (best.length === 0 || remainingRefs.length === 0) return best;
-      return checkRefsWithCherry(repoPath, headSha, remainingRefs, hashes, best, CHERRY_FALLBACK_CONCURRENCY);
+      let best = await checkRefsWithCherry(repoPath, headSha, primaryRefs, hashes, hashes, 1, tier2UniqueByTip);
+      if (best.length === 0) return [];
+      if (remainingRefs.length > 0) {
+        best = await checkRefsWithCherry(repoPath, headSha, remainingRefs, hashes, best, CHERRY_FALLBACK_CONCURRENCY, tier2UniqueByTip);
+      }
+      return applyTier3(hashes, best);
     }
 
     const primarySet = new Set(primaryRefs);
-    const fallbackRefs = async (initialBest: string[], refsToCheck: readonly TaskPairBranchRef[]) => {
+    const fallbackRefs = async (
+      pairCommits: readonly string[],
+      initialBest: string[],
+      refsToCheck: readonly TaskPairBranchRef[],
+      precomputedAnchor?: string,
+    ) => {
       const orderedPrimary = refsToCheck.filter((entry) => primarySet.has(entry));
       const orderedRemaining = refsToCheck.filter((entry) => !primarySet.has(entry));
-      const currentBest = await checkRefsWithCherry(repoPath, headSha, orderedPrimary, hashes, initialBest, 1);
-      if (currentBest.length === 0 || orderedRemaining.length === 0) return currentBest;
-      return checkRefsWithCherry(repoPath, headSha, orderedRemaining, hashes, currentBest, CHERRY_FALLBACK_CONCURRENCY);
+      let currentBest = await checkRefsWithCherry(repoPath, headSha, orderedPrimary, hashes, initialBest, 1, tier2UniqueByTip);
+      if (currentBest.length === 0) return [];
+      if (orderedRemaining.length > 0) {
+        currentBest = await checkRefsWithCherry(repoPath, headSha, orderedRemaining, hashes, currentBest, CHERRY_FALLBACK_CONCURRENCY, tier2UniqueByTip);
+      }
+      return applyTier3(pairCommits, currentBest, precomputedAnchor);
     };
 
-    const topPrimaryTip = primaryRefs[0]?.tip;
     const nonMergeResult = await runGit(repoPath, [
       'rev-list',
       '--reverse',
@@ -1474,24 +2865,25 @@ export async function listTaskPairCommitsNotInAnyBranch(
       `${baseSha}..${headSha}`,
       ...(topPrimaryTip ? ['--not', topPrimaryTip] : []),
     ]);
-    if (!nonMergeResult.ok) return fallbackRefs(hashes, allDedupedRefs);
+    if (!nonMergeResult.ok) return fallbackRefs(hashes, hashes, allDedupedRefs);
     const nonMergeHashes = nonMergeResult.stdout.trim().split(/\s+/u).filter(Boolean);
     if (nonMergeHashes.length === 0) return [];
 
     const nonMergeSet = new Set(nonMergeHashes);
-    let best = hashes.filter((hash) => nonMergeSet.has(hash));
+    const pairNonMergeCommits = hashes.filter((hash) => nonMergeSet.has(hash));
+    let best = pairNonMergeCommits;
     let uncheckedRefs = allDedupedRefs;
 
     const effectiveAnchor = await resolveEffectivePatchAnchor(repoPath, baseSha, headSha, topPrimaryTip);
 
     const headPatchIds = await resolveCommitPatchIds(repoPath, best);
     if (!headPatchIds) {
-      return fallbackRefs(best, uncheckedRefs);
+      return fallbackRefs(pairNonMergeCommits, best, uncheckedRefs, effectiveAnchor);
     }
 
     const patchIndex = await getBranchPatchIndex(repoPath, effectiveAnchor, cache);
     if (!patchIndex) {
-      return fallbackRefs(best, uncheckedRefs);
+      return fallbackRefs(pairNonMergeCommits, best, uncheckedRefs, effectiveAnchor);
     }
 
     const collectMatchingBranchShas = (targetHashes: readonly string[]) => {
@@ -1506,31 +2898,32 @@ export async function listTaskPairCommitsNotInAnyBranch(
     };
 
     let matchingBranchShas = collectMatchingBranchShas(best);
-    if (matchingBranchShas.size === 0) return best;
+    if (matchingBranchShas.size === 0) return applyTier3(pairNonMergeCommits, best, effectiveAnchor);
 
     let candidateRefNames = await listBranchesContainingAnyCommit(repoPath, [...matchingBranchShas], cache);
     if (!candidateRefNames) {
-      return fallbackRefs(best, uncheckedRefs);
+      return fallbackRefs(pairNonMergeCommits, best, uncheckedRefs, effectiveAnchor);
     }
     let matchingRefs = uncheckedRefs.filter((entry) => candidateRefNames!.has(entry.ref));
-    if (matchingRefs.length === 0) return best;
+    if (matchingRefs.length === 0) return applyTier3(pairNonMergeCommits, best, effectiveAnchor);
 
     if (matchingRefs.length > 2 && primaryRefs.length > 0 && candidateRefNames.has(primaryRefs[0]!.ref)) {
       const topPrimary = primaryRefs[0]!;
-      best = await checkRefsWithCherry(repoPath, headSha, [topPrimary], hashes, best, 1);
+      best = await checkRefsWithCherry(repoPath, headSha, [topPrimary], hashes, best, 1, tier2UniqueByTip);
       if (best.length === 0) return [];
       uncheckedRefs = uncheckedRefs.filter((entry) => entry.ref !== topPrimary.ref);
       matchingBranchShas = collectMatchingBranchShas(best);
-      if (matchingBranchShas.size === 0) return best;
+      if (matchingBranchShas.size === 0) return applyTier3(pairNonMergeCommits, best, effectiveAnchor);
       candidateRefNames = await listBranchesContainingAnyCommit(repoPath, [...matchingBranchShas], cache);
       if (!candidateRefNames) {
-        return fallbackRefs(best, uncheckedRefs);
+        return fallbackRefs(pairNonMergeCommits, best, uncheckedRefs, effectiveAnchor);
       }
       matchingRefs = uncheckedRefs.filter((entry) => candidateRefNames!.has(entry.ref));
-      if (matchingRefs.length === 0) return best;
+      if (matchingRefs.length === 0) return applyTier3(pairNonMergeCommits, best, effectiveAnchor);
     }
 
-    return checkRefsWithCherry(repoPath, headSha, matchingRefs, hashes, best, CHERRY_FALLBACK_CONCURRENCY);
+    best = await checkRefsWithCherry(repoPath, headSha, matchingRefs, hashes, best, CHERRY_FALLBACK_CONCURRENCY, tier2UniqueByTip);
+    return applyTier3(pairNonMergeCommits, best, effectiveAnchor);
   };
 
   if (!canUseResultCache) {

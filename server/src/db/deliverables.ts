@@ -180,16 +180,20 @@ function resolveCohesiveEventCoordinates(
     const nextEventTs = patch.sourceEventTs !== undefined
       ? (patch.sourceEventTs ?? null)
       : (nextEventId && sameEvent ? toNullableNumber(existing.source_event_ts) : null);
-    return { sourceEventId: nextEventId, sourceEventTs: nextEventId ? nextEventTs : null };
+    return { sourceEventId: nextEventId, sourceEventTs: nextEventTs };
   }
   if (originChanged) {
-    // Switching to another server/session without supplying a matching event clears stale link.
-    return { sourceEventId: null, sourceEventTs: null };
+    // Switching to another server/session without supplying a matching event clears stale link,
+    // while preserving any independent timestamp explicitly supplied for the new origin.
+    return {
+      sourceEventId: null,
+      sourceEventTs: patch.sourceEventTs !== undefined ? (patch.sourceEventTs ?? null) : null,
+    };
   }
   if (patch.sourceEventTs !== undefined) {
     return {
       sourceEventId: existing.source_event_id,
-      sourceEventTs: existing.source_event_id ? (patch.sourceEventTs ?? null) : null,
+      sourceEventTs: patch.sourceEventTs ?? null,
     };
   }
   return {
@@ -570,11 +574,15 @@ export async function recordDeliverable(
       const nextSessionName = input.sessionName !== undefined ? (input.sessionName ?? null) : existing.session_name;
       const nextProjectName = input.projectName !== undefined ? (input.projectName ?? null) : existing.project_name;
       const nextProjectDir = input.projectDir !== undefined ? (input.projectDir ?? null) : existing.project_dir;
+      const replacingWithIndependentTimestamp = input.sourceEventId === undefined
+        && input.sourceEventTs !== undefined
+        && Boolean(input.items && input.items.length > 0)
+        && (input.sourceEventTs ?? null) !== toNullableNumber(existing.source_event_ts);
       const { sourceEventId: nextSourceEventId, sourceEventTs: nextSourceEventTs } =
         resolveCohesiveEventCoordinates(existing, {
           serverId: input.serverId,
           sessionName: input.sessionName,
-          sourceEventId: input.sourceEventId,
+          sourceEventId: replacingWithIndependentTimestamp ? null : input.sourceEventId,
           sourceEventTs: input.sourceEventTs,
         });
 
@@ -719,7 +727,7 @@ export async function recordDeliverable(
     const pinnedAt = pinned ? now : null;
     const source: DeliverableSource = input.source ?? DELIVERABLE_SOURCES.MCP;
     const sourceEventId = input.sourceEventId ?? null;
-    const sourceEventTs = sourceEventId ? (input.sourceEventTs ?? null) : null;
+    const sourceEventTs = input.sourceEventTs ?? null;
 
     if (sourceEventId && (!serverId || !sessionName)) {
       return { status: 'invalid', message: 'sourceEventId requires serverId and sessionName' };

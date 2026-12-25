@@ -661,4 +661,90 @@ describe('FloatingPanel', () => {
     fireEvent.click(screen.getByRole('button', { name: 'window.minimize' }));
     expect(onCloseFallback).toHaveBeenCalledTimes(1);
   });
+
+  it('keeps desktop panel mounted with intact geometry when minimized and blurs focused descendants', () => {
+    const { rerender } = render(
+      <FloatingPanel id="min-desktop" title="Doc Preview" onClose={() => {}} onMinimize={() => {}} zIndex={5060}>
+        <input data-testid="inside-input" />
+      </FloatingPanel>,
+    );
+    const panel = screen.getByTestId('floating-panel-min-desktop') as HTMLElement;
+    const input = screen.getByTestId('inside-input') as HTMLInputElement;
+    const widthBefore = panel.style.width;
+    const heightBefore = panel.style.height;
+    input.focus();
+    expect(document.activeElement).toBe(input);
+
+    rerender(
+      <FloatingPanel id="min-desktop" title="Doc Preview" onClose={() => {}} onMinimize={() => {}} zIndex={5060} minimized>
+        <input data-testid="inside-input" />
+      </FloatingPanel>,
+    );
+
+    // Still mounted with exact dimensions intact (never display:none / 0x0)
+    expect(screen.getByTestId('floating-panel-min-desktop')).toBe(panel);
+    expect(screen.getByTestId('inside-input')).toBe(input);
+    expect(panel.classList.contains('is-minimized')).toBe(true);
+    expect(panel.getAttribute('aria-hidden')).toBe('true');
+    expect(panel.hasAttribute('inert')).toBe(true);
+    expect(panel.style.display).toBe('flex');
+    expect(panel.style.visibility).toBe('hidden');
+    expect(panel.style.opacity).toBe('0');
+    expect(panel.style.pointerEvents).toBe('none');
+    expect(panel.style.zIndex).toBe('-1');
+    expect(panel.style.width).toBe(widthBefore);
+    expect(panel.style.height).toBe(heightBefore);
+    expect(document.activeElement).not.toBe(input);
+
+    rerender(
+      <FloatingPanel id="min-desktop" title="Doc Preview" onClose={() => {}} onMinimize={() => {}} zIndex={5060} minimized={false}>
+        <input data-testid="inside-input" />
+      </FloatingPanel>,
+    );
+    expect(panel.classList.contains('is-minimized')).toBe(false);
+    expect(panel.getAttribute('aria-hidden')).toBeNull();
+    expect(panel.hasAttribute('inert')).toBe(false);
+    expect(panel.style.visibility).not.toBe('hidden');
+    expect(panel.style.zIndex).toBe('5060');
+  });
+
+  it('renders mobile minimize button only when onMinimize is provided and hides non-interactively when minimized', () => {
+    const origUA = navigator.userAgent;
+    Object.defineProperty(navigator, 'userAgent', { configurable: true, value: 'iPhone' });
+    try {
+      const onMinimize = vi.fn();
+      const view = render(
+        <FloatingPanel id="min-mobile" title="Doc.md" onClose={() => {}} onMinimize={onMinimize} zIndex={6500}>
+          <div>mobile-body</div>
+        </FloatingPanel>,
+      );
+      const minBtn = screen.getByTestId('floating-minimize-min-mobile');
+      fireEvent.click(minBtn);
+      expect(onMinimize).toHaveBeenCalledTimes(1);
+
+      view.rerender(
+        <FloatingPanel id="min-mobile" title="Doc.md" onClose={() => {}} onMinimize={onMinimize} zIndex={6500} minimized>
+          <div>mobile-body</div>
+        </FloatingPanel>,
+      );
+      const panel = screen.getByTestId('floating-panel-min-mobile') as HTMLElement;
+      expect(panel.classList.contains('is-minimized')).toBe(true);
+      expect(panel.getAttribute('aria-hidden')).toBe('true');
+      expect(panel.hasAttribute('inert')).toBe(true);
+      expect(panel.style.display).toBe('flex');
+      expect(panel.style.visibility).toBe('hidden');
+      expect(panel.style.pointerEvents).toBe('none');
+      expect(panel.style.zIndex).toBe('-1');
+      view.unmount();
+
+      render(
+        <FloatingPanel id="min-mobile-legacy" title="Legacy" onClose={() => {}}>
+          <div>legacy</div>
+        </FloatingPanel>,
+      );
+      expect(screen.queryByTestId('floating-minimize-min-mobile-legacy')).toBeNull();
+    } finally {
+      Object.defineProperty(navigator, 'userAgent', { configurable: true, value: origUA });
+    }
+  });
 });

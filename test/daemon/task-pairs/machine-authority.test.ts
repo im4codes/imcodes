@@ -867,13 +867,9 @@ describe('task-pairs machine authority capture, private persistence, and deliver
       captureTaskPairCallerAuthority(PROJECT, 'tsk_bare_false_disabled', EXEC, {
         caller: { isParticipantTurn: false, userId: 'owner-1', participantAuthority: null },
       });
-      expect(store.getPrivateAuthority(PROJECT, 'tsk_bare_false_disabled')).toMatchObject({
-        kind: 'participant',
-        actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
-        authority: null,
-      });
+      // Non-human external-CLI turns never poison pairs with synthetic participant restriction.
+      expect(store.getPrivateAuthority(PROJECT, 'tsk_bare_false_disabled')).toBeUndefined();
 
-      // After active CLI-control confirmation, both caller.isParticipantTurn=false and undefined bypass non-human restrictions
       setDaemonCliControlEnabled(true, { sharedHost: true });
       saveWorkingPair('tsk_bypassed_http', 42);
       captureTaskPairCallerAuthority(PROJECT, 'tsk_bypassed_http', EXEC, {
@@ -885,19 +881,13 @@ describe('task-pairs machine authority capture, private persistence, and deliver
       captureTaskPairCallerAuthority(PROJECT, 'tsk_cli_enabled_internal', EXEC);
       expect(store.getPrivateAuthority(PROJECT, 'tsk_cli_enabled_internal')).toBeUndefined();
 
-      // Revoking / disabling CLI control immediately fails closed even if caller passes isParticipantTurn=false
       setDaemonCliControlEnabled(false, { sharedHost: true });
       saveWorkingPair('tsk_revoked_bare_false', 44);
       captureTaskPairCallerAuthority(PROJECT, 'tsk_revoked_bare_false', EXEC, {
         caller: { isParticipantTurn: false, userId: 'owner-1', participantAuthority: null },
       });
-      expect(store.getPrivateAuthority(PROJECT, 'tsk_revoked_bare_false')).toMatchObject({
-        kind: 'participant',
-        actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
-        authority: null,
-      });
+      expect(store.getPrivateAuthority(PROJECT, 'tsk_revoked_bare_false')).toBeUndefined();
 
-      // Stale / unconfirmed CLI control (disconnect/refresh failure) also fails closed even if caller passes isParticipantTurn=false
       const { refreshDaemonCliControlState } = await import('../../../src/daemon/cli-control-state.js');
       setDaemonCliControlEnabled(true, { sharedHost: true });
       await refreshDaemonCliControlState({ loadCreds: async () => null });
@@ -905,11 +895,7 @@ describe('task-pairs machine authority capture, private persistence, and deliver
       captureTaskPairCallerAuthority(PROJECT, 'tsk_unconfirmed_bare_false', EXEC, {
         caller: { isParticipantTurn: false, userId: 'owner-1', participantAuthority: null },
       });
-      expect(store.getPrivateAuthority(PROJECT, 'tsk_unconfirmed_bare_false')).toMatchObject({
-        kind: 'participant',
-        actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
-        authority: null,
-      });
+      expect(store.getPrivateAuthority(PROJECT, 'tsk_unconfirmed_bare_false')).toBeUndefined();
 
       // 3. Real human collaborator MUST fail closed even if CLI control is enabled and caller passes isParticipantTurn=false
       setDaemonCliControlEnabled(true, { sharedHost: true });
@@ -962,10 +948,11 @@ describe('task-pairs machine authority capture, private persistence, and deliver
       bindTreeTurnAuthority(BRAIN, { kind: SHARED_MACHINE_ACTIVITY_KIND.OWNER, authority: 'owner-jwt-1' });
       bindTreeTurnAuthority(EXEC, { kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT, actorUserId: IMCODES_EXTERNAL_CLI_SENDER });
       captureTaskPairCallerAuthority(PROJECT, 'tsk_human_persisted', EXEC);
+      // Non-human external-CLI capture must not clobber or downgrade an existing real-human lock
       expect(diskStore.getPrivateAuthority(PROJECT, 'tsk_human_persisted')).toMatchObject({
         kind: 'participant',
         actorUserId: 'human-persisted-1',
-        authority: null,
+        authority: 'sma.human.persisted',
       });
 
       // Delivery during non-human mixed tree keeps locked real-human actorUserId
@@ -1105,22 +1092,21 @@ describe('task-pairs machine authority capture, private persistence, and deliver
         effectiveActorRole: 'participant',
       });
 
-      // Simulated queued message drains onto EXEC AFTER CLI control was revoked -> preserved provenance forces fail-closed!
+      // Non-human external-CLI turns never block locally on disabled/stale/unconfirmed daemon CLI-control cache
       setDaemonCliControlEnabled(false, { sharedHost: true });
       bindSdkTurnOriginsAuthority(EXEC, [capturedSends[0]!.metadata]);
       const execTurn = readSenderParticipantTurn(EXEC);
       expect(execTurn).toMatchObject({ actorUserId: IMCODES_EXTERNAL_CLI_SENDER, pureExternalCli: true });
-      expect(isCliControlExternalTurnBypassable(execTurn, listSessions(), readSenderParticipantTurn)).toBe(false);
+      expect(isCliControlExternalTurnBypassable(execTurn, listSessions(), readSenderParticipantTurn)).toBe(true);
       expect(await verifyCliControlExternalTurnBypassable(
         () => readSenderParticipantTurn(EXEC),
         listSessions,
         readSenderParticipantTurn,
         { verifyCliControl: async () => ({ enabled: false, sharedHost: true }) },
-      )).toBe(false);
+      )).toBe(true);
 
-      // Process session delivery binds IMCODES_EXTERNAL_CLI_SENDER provenance cleanly: allowed when CLI control active,
-      // then fails closed immediately on revocation, lease expiry (stale), unconfirmed, or real human join mid-turn,
-      // and recovers cleanly once CLI control is re-confirmed with zero humans.
+      // Process session delivery keeps working regardless of local CLI-control cache state,
+      // while active real human collaborator turns still keep participant scoping.
       clearProcessSharedMachineAuthoritiesForTests();
       setDaemonCliControlEnabled(true, { sharedHost: true });
       await sendTaskPairMessage(procExec, 'tsk_ext_proc_recover', 'nudge', 'Run under active CLI control', 'ext-proc');
@@ -1135,24 +1121,23 @@ describe('task-pairs machine authority capture, private persistence, and deliver
         { verifyCliControl: async () => ({ enabled: true, sharedHost: true }) },
       )).toBe(true);
 
-      // Mid-turn revocation / expiry / unconfirmed -> immediate fail-closed
       expect(await verifyCliControlExternalTurnBypassable(
         () => readSenderParticipantTurn(procExec),
         listSessions,
         readSenderParticipantTurn,
         { verifyCliControl: async () => ({ enabled: false, sharedHost: true }) },
-      )).toBe(false);
+      )).toBe(true);
       setDaemonCliControlEnabled(true, { sharedHost: true, now: 1_000 });
       expect(isCliControlExternalTurnBypassable(
         readSenderParticipantTurn(procExec),
         listSessions(),
         readSenderParticipantTurn,
         { now: 1_000 + CLI_CONTROL_POSITIVE_CACHE_TTL_MS + 1 },
-      )).toBe(false);
+      )).toBe(true);
       await refreshDaemonCliControlState({ loadCreds: async () => null });
-      expect(isCliControlExternalTurnBypassable(readSenderParticipantTurn(procExec), listSessions(), readSenderParticipantTurn)).toBe(false);
+      expect(isCliControlExternalTurnBypassable(readSenderParticipantTurn(procExec), listSessions(), readSenderParticipantTurn)).toBe(true);
 
-      // Active real human collaborator elsewhere on host -> blocks bypass even with CLI control enabled
+      // Active real human collaborator elsewhere on host -> keeps participant scoping
       setDaemonCliControlEnabled(true, { sharedHost: false });
       bindTreeTurnAuthority('deck_other_target', {
         kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT,

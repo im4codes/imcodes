@@ -4813,6 +4813,7 @@ describe('ChatView', () => {
 
     // With serverId + messagePinsEnabled + a loaded session deliverable attached to the
     // tail assistant reply, capsules must render AND tail streaming must keep prefix reads at 0.
+    let activeTailTs = 1_700_000_000_000 + 8_000 * 100;
     const originalFetch = globalThis.fetch;
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
@@ -4825,7 +4826,7 @@ describe('ChatView', () => {
           projectName: 'probe',
           projectDir: '/work',
           sourceEventId: null,
-          sourceEventTs: 1_700_000_000_000 + 8_000 * 100,
+          sourceEventTs: activeTailTs,
           title: 'Live Deliverable',
           summary: 'Attached to tail reply',
           tags: ['live'],
@@ -4833,8 +4834,8 @@ describe('ChatView', () => {
           source: 'mcp',
           pinned: false,
           pinnedAt: null,
-          createdAt: 1_700_000_000_000 + 8_000 * 100,
-          updatedAt: 1_700_000_000_000 + 8_000 * 100,
+          createdAt: activeTailTs,
+          updatedAt: activeTailTs,
           items: [{
             id: 'item_stream_1',
             deliverableId: 'del_stream_1',
@@ -4870,6 +4871,7 @@ describe('ChatView', () => {
     try {
       for (const size of [500, 8_000]) {
         let current = makeHistory(size);
+        activeTailTs = current[current.length - 1]!.ts;
         const initialProbe = wrapPrefixProbe(current);
         const view = render(
           <ChatView
@@ -5766,5 +5768,34 @@ describe('ChatView', () => {
       if (origRevokeObjectURL) Object.defineProperty(URL, 'revokeObjectURL', origRevokeObjectURL);
       else delete (URL as unknown as Record<string, unknown>).revokeObjectURL;
     }
+  });
+
+  it('renders alias chip with copy button and no quote button in read-only preview tool rows containing only ;;(alias)', () => {
+    const events = [
+      {
+        eventId: 'preview-alias-tool-1',
+        sessionId: 'deck_preview_alias',
+        ts: 1,
+        seq: 1,
+        epoch: 1,
+        source: 'daemon',
+        confidence: 'authoritative',
+        type: 'tool.result',
+        payload: { output: ';;(prod_key)' },
+      },
+    ];
+    const { container } = render(
+      <ChatView
+        events={events as any}
+        loading={false}
+        sessionId="deck_preview_alias"
+        preview
+      />,
+    );
+    const chip = container.querySelector('.chat-alias-ref-chip');
+    expect(chip).not.toBeNull();
+    expect(chip?.getAttribute('data-copy-text')).toBe(';;(prod_key)');
+    expect(container.querySelector('[data-testid="chat-alias-ref-copy-btn"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="chat-alias-ref-quote-btn"]')).toBeNull();
   });
 });

@@ -14,6 +14,7 @@ import {
   mergeCloudDocQuoteText,
   parseCloudDocQuoteTag,
   resolveCloudDocQuoteTarget,
+  scanCloudDocQuoteTagAt,
   splitPlainTextByCloudDocIds,
   splitTextByCloudDocQuoteTags,
 } from '../src/cloud-docs-reference.js';
@@ -426,5 +427,184 @@ describe('cloud-docs-reference helpers', () => {
         { type: 'text', value: ' 并补充数据。' },
       ]);
     }
+  });
+
+  it('scans unclosed and whitespace-padded [CloudDoc: tags linearly without backtracking', () => {
+    const trailing = '[CloudDoc: ok.md | id=cdoc_ok1]';
+    const unclosedSpaces = `[CloudDoc:${' '.repeat(4000)} tail`;
+    const startedAt = performance.now();
+    const unclosedSegs = splitTextByCloudDocQuoteTags(unclosedSpaces);
+    const elapsedMs = performance.now() - startedAt;
+    expect(elapsedMs).toBeLessThan(200);
+    expect(unclosedSegs).toEqual([
+      { type: 'text', value: unclosedSpaces, start: 0, end: unclosedSpaces.length },
+    ]);
+
+    const nameWithSpacesThenValid = `[CloudDoc: x${' '.repeat(4000)} ${trailing}`;
+    const validSegs = splitTextByCloudDocQuoteTags(nameWithSpacesThenValid);
+    expect(validSegs).toEqual([
+      {
+        type: 'text',
+        value: `[CloudDoc: x${' '.repeat(4000)} `,
+        start: 0,
+        end: `[CloudDoc: x${' '.repeat(4000)} `.length,
+      },
+      {
+        type: 'cloud_doc',
+        value: trailing,
+        start: `[CloudDoc: x${' '.repeat(4000)} `.length,
+        end: nameWithSpacesThenValid.length,
+        docId: 'cdoc_ok1',
+        label: 'ok.md',
+        kind: 'quote',
+      },
+    ]);
+
+    // Filename with `[` and `;;(alias)` and trailing spaces before `|`
+    const trickyName = 'R&D [Draft ;;(prod) 方案.docx';
+    const trickyTag = `[CloudDoc: ${trickyName}   | id=cdoc_tricky1]`;
+    expect(scanCloudDocQuoteTagAt(trickyTag, 0)).toEqual({
+      matched: true,
+      end: trickyTag.length,
+      docId: 'cdoc_tricky1',
+      name: trickyName,
+      nextScanFrom: trickyTag.length,
+    });
+    expect(parseCloudDocQuoteTag(trickyTag)).toEqual({
+      docId: 'cdoc_tricky1',
+      name: trickyName,
+    });
+    expect(splitTextByCloudDocQuoteTags(`看 ${trickyTag} 和 ;;(prod)`)).toMatchObject([
+      { type: 'text', value: '看 ' },
+      { type: 'cloud_doc', docId: 'cdoc_tricky1', label: trickyName, value: trickyTag, kind: 'quote' },
+      { type: 'text', value: ' 和 ;;(prod)' },
+    ]);
+
+    // Trailing whitespace past the 300-char name cap before `|` still matches
+    const longName = 'a'.repeat(295);
+    const paddedLong = `[CloudDoc: ${longName}${' '.repeat(12)}| id=cdoc_long1]`;
+    expect(parseCloudDocQuoteTag(paddedLong)).toEqual({
+      docId: 'cdoc_long1',
+      name: longName,
+    });
+
+    // Valid filenames literally containing `[CloudDoc:` (middle or start) round-trip intact
+    const embeddedPrefixCases = [
+      { rawName: 'ref [CloudDoc: inner.md', docId: 'cdoc_outer1' },
+      { rawName: '[CloudDoc: leading.md', docId: 'cdoc_lead1' },
+    ];
+    for (const tc of embeddedPrefixCases) {
+      const citation = formatCloudDocCitation(tc.rawName, tc.docId);
+      expect(parseCloudDocQuoteTag(citation)).toEqual({
+        docId: tc.docId,
+        name: tc.rawName,
+      });
+      expect(splitTextByCloudDocQuoteTags(`看 ${citation} 结束`)).toEqual([
+        { type: 'text', value: '看 ', start: 0, end: 2 },
+        {
+          type: 'cloud_doc',
+          value: citation,
+          start: 2,
+          end: 2 + citation.length,
+          docId: tc.docId,
+          label: tc.rawName,
+          kind: 'quote',
+        },
+        { type: 'text', value: ' 结束', start: 2 + citation.length, end: 2 + citation.length + 3 },
+      ]);
+    }
+
+    // Overlong unclosed outer `[CloudDoc:` still falls back to a valid nested `[CloudDoc:]`
+    const overlongOuter = `[CloudDoc: ${'a'.repeat(305)} ${trailing}`;
+    expect(splitTextByCloudDocQuoteTags(overlongOuter)).toEqual([
+      { type: 'text', value: `[CloudDoc: ${'a'.repeat(305)} `, start: 0, end: overlongOuter.length - trailing.length },
+      {
+        type: 'cloud_doc',
+        value: trailing,
+        start: overlongOuter.length - trailing.length,
+        end: overlongOuter.length,
+        docId: 'cdoc_ok1',
+        label: 'ok.md',
+        kind: 'quote',
+      },
+    ]);
+
+    // Repeated unclosed prefixes + huge whitespace run stays linear and matches canonical regex semantics
+    const repeatedPureWs = `${'[CloudDoc: '.repeat(100)}${' '.repeat(4000)}${trailing}`;
+    const repPureStart = performance.now();
+    const repPureSegs = splitTextByCloudDocQuoteTags(repeatedPureWs);
+    expect(performance.now() - repPureStart).toBeLessThan(200);
+    expect(repPureSegs).toHaveLength(2);
+    expect(repPureSegs[1]).toMatchObject({
+      type: 'cloud_doc',
+      docId: 'cdoc_ok1',
+      label: '[CloudDoc: ok.md',
+      start: 99 * '[CloudDoc: '.length,
+      end: repeatedPureWs.length,
+    });
+
+    const repeatedUnclosed = `${'[CloudDoc: '.repeat(100)}x${' '.repeat(4000)}${trailing}`;
+    const repStart = performance.now();
+    const repSegs = splitTextByCloudDocQuoteTags(repeatedUnclosed);
+    expect(performance.now() - repStart).toBeLessThan(200);
+    expect(repSegs).toHaveLength(2);
+    expect(repSegs[1]).toMatchObject({ type: 'cloud_doc', docId: 'cdoc_ok1', label: 'ok.md', value: trailing });
+
+    // Unclosed outer prefix followed by a valid tag whose name has long leading whitespace
+    for (const padLen of [512, 1200]) {
+      const paddedValid = `[CloudDoc:${' '.repeat(padLen)}ok.md | id=cdoc_pad${padLen}]`;
+      expect(parseCloudDocQuoteTag(paddedValid)).toEqual({
+        docId: `cdoc_pad${padLen}`,
+        name: 'ok.md',
+      });
+      const withOuter = `[CloudDoc: x ${paddedValid}`;
+      const startMs = performance.now();
+      const segs = splitTextByCloudDocQuoteTags(withOuter);
+      expect(performance.now() - startMs).toBeLessThan(200);
+      expect(segs).toEqual([
+        { type: 'text', value: '[CloudDoc: x ', start: 0, end: '[CloudDoc: x '.length },
+        {
+          type: 'cloud_doc',
+          value: paddedValid,
+          start: '[CloudDoc: x '.length,
+          end: withOuter.length,
+          docId: `cdoc_pad${padLen}`,
+          label: 'ok.md',
+          kind: 'quote',
+        },
+      ]);
+
+      // Multiple unclosed candidates before long-leading-whitespace valid tag
+      const multiOuter = `[CloudDoc: a [CloudDoc: b ${paddedValid}`;
+      const multiSegs = splitTextByCloudDocQuoteTags(multiOuter);
+      expect(multiSegs).toEqual([
+        { type: 'text', value: '[CloudDoc: a [CloudDoc: b ', start: 0, end: '[CloudDoc: a [CloudDoc: b '.length },
+        {
+          type: 'cloud_doc',
+          value: paddedValid,
+          start: '[CloudDoc: a [CloudDoc: b '.length,
+          end: multiOuter.length,
+          docId: `cdoc_pad${padLen}`,
+          label: 'ok.md',
+          kind: 'quote',
+        },
+      ]);
+
+      // Same shape without closing `]` stays plain text in linear time
+      const multiUnclosed = `[CloudDoc: a [CloudDoc: b [CloudDoc:${' '.repeat(padLen)}ok.md | id=cdoc_pad${padLen}`;
+      const unclosedStart = performance.now();
+      expect(splitTextByCloudDocQuoteTags(multiUnclosed)).toEqual([
+        { type: 'text', value: multiUnclosed, start: 0, end: multiUnclosed.length },
+      ]);
+      expect(performance.now() - unclosedStart).toBeLessThan(200);
+    }
+
+    // 100 repeated unclosed prefixes before a long-leading-whitespace valid tag stays linear
+    const manyBeforePadded = `${'[CloudDoc: x '.repeat(100)}[CloudDoc:${' '.repeat(2000)}ok.md | id=cdoc_many1]`;
+    const manyStart = performance.now();
+    const manySegs = splitTextByCloudDocQuoteTags(manyBeforePadded);
+    expect(performance.now() - manyStart).toBeLessThan(200);
+    expect(manySegs).toHaveLength(2);
+    expect(manySegs[1]).toMatchObject({ type: 'cloud_doc', docId: 'cdoc_many1', label: 'ok.md' });
   });
 });

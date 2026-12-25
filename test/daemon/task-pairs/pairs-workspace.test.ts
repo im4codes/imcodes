@@ -498,6 +498,40 @@ describe('pair workspaces', () => {
     for (const id of ['B3', 'B4', 'B8']) expect(existsSync(join(worktrees.get(id)!, `${id}.txt`))).toBe(true);
   }, 120_000);
 
+  it('excludes integration-dismissed pairs from kept reminders and open quota without deleting unmerged worktrees', async () => {
+    const ids = ['D1', 'D2', 'D3', 'D4', 'D5', 'D6', 'D7'];
+    const worktrees = new Map<string, string>();
+    for (const id of ids) {
+      const path = await opened(id);
+      worktrees.set(id, path);
+      writeFileSync(join(path, `${id}.txt`), `unmerged ${id}\n`);
+      git(path, 'add', '-A');
+      git(path, '-c', 'user.email=t@e.invalid', '-c', 'user.name=T', 'commit', '-qm', `unmerged ${id}`);
+      marker(BRAIN, `<!-- IMCODES_TASK DONE ${id} force=true -->`);
+      await endedAt(id);
+    }
+    const at = Math.max(...await Promise.all(ids.map((id) => endedAt(id)))) + TASK_PAIR_WORKSPACE_RETENTION_MS;
+    const kept = (target: string) => sentTo(target, 'brain-workspace-kept');
+
+    // First sweep marks all kept and announces D1..D3 (filling 3 of 6 open slots)
+    await taskPairService.sweepWorkspaces(at, { force: true });
+    expect(kept(BRAIN).map((entry) => entry.id.split(':')[1])).toEqual(['D1', 'D2', 'D3']);
+
+    // Dismiss D1..D6 via Brain `integration=dismiss` — stops reminders & frees all 6 open quota slots
+    for (const id of ['D1', 'D2', 'D3', 'D4', 'D5', 'D6']) {
+      marker(BRAIN, `<!-- IMCODES_TASK DONE ${id} integration=dismiss -->`);
+      expect(pair(id).integrationDismissedAt).toBeDefined();
+    }
+
+    // Next sweep: D4..D6 must NOT emit reminders, D7 IS announced (slot freed!), and dismissed unmerged worktrees remain on disk!
+    await taskPairService.sweepWorkspaces(at + 60 * MINUTE, { force: true });
+    expect(kept(BRAIN).map((entry) => entry.id.split(':')[1])).toEqual(['D1', 'D2', 'D3', 'D7']);
+    for (const id of ['D1', 'D2', 'D3', 'D4', 'D5', 'D6', 'D7']) {
+      expect(pair(id).workspace?.status, id).toBe('kept');
+      expect(existsSync(join(worktrees.get(id)!, `${id}.txt`)), id).toBe(true);
+    }
+  }, 120_000);
+
   it('a notice delivered by the old daemon (whose queue dropped it) is announced again under the current key', async () => {
     const path = await opened('OLD');
     writeFileSync(join(path, 'old.txt'), 'x\n');

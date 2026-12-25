@@ -1,4 +1,6 @@
 import { createContext } from 'preact';
+import { ASK_QUESTION_EVENT_ID_MAX_BYTES } from '@shared/push-notifications.js';
+import { sha256HexSync } from '@shared/sha256.js';
 import { ASK_QUESTION_WAIT_MS } from '@shared/ask-question-timing.js';
 import { safeLocalStorageRemoveItem, safeLocalStorageSetItem } from './local-storage-quota.js';
 
@@ -75,6 +77,72 @@ export function getPendingQuestionKey(sessionName: string, toolUseId: string, ev
   const trimmedEventId = typeof eventId === 'string' ? eventId.trim() : '';
   if (trimmedEventId.length > 0) return `${sessionName}\0event:${trimmedEventId}`;
   return `${sessionName}\0no-id`;
+}
+
+/** Canonical per-session key for an oversized eventId-only question represented by `questionEventIdHash`. */
+export function getPendingQuestionEventHashKey(sessionName: string, questionEventIdHash: string): string {
+  return `${sessionName}\0eventHash:${questionEventIdHash.trim()}`;
+}
+
+const askEventIdHashCache = new Map<string, string>();
+const askEventIdUtf8Encoder = new TextEncoder();
+
+/** Deterministic bounded digest (`qevt_<32hex>`) matching server `hashAskQuestionEventId`. */
+export function hashAskQuestionEventIdSync(rawEventId: string): string {
+  const cached = askEventIdHashCache.get(rawEventId);
+  if (cached) return cached;
+  const digest = `qevt_${sha256HexSync(rawEventId).slice(0, 32)}`;
+  askEventIdHashCache.set(rawEventId, digest);
+  while (askEventIdHashCache.size > 128) {
+    const oldest = askEventIdHashCache.keys().next().value;
+    if (oldest === undefined) break;
+    askEventIdHashCache.delete(oldest);
+  }
+  return digest;
+}
+
+/** True when a raw `eventId` exceeds the inline 512 UTF-8 byte bound and uses `questionEventIdHash`. */
+export function isOversizedAskQuestionEventId(rawEventId: string | undefined): boolean {
+  const trimmed = typeof rawEventId === 'string' ? rawEventId.trim() : '';
+  return trimmed.length > 0 && askEventIdUtf8Encoder.encode(trimmed).length > ASK_QUESTION_EVENT_ID_MAX_BYTES;
+}
+
+/**
+ * Look up a question's closure disposition by direct cardKey, falling back to the
+ * `eventHash:` key only for oversized eventId-only questions (no `toolUseId`, >512 UTF-8 bytes).
+ */
+export function getPendingQuestionClosureDisposition(
+  closedQuestions: ReadonlyMap<string, AskQuestionDisposition> | undefined,
+  sessionName: string,
+  toolUseId: string,
+  eventId?: string,
+): AskQuestionDisposition | undefined {
+  if (!closedQuestions || closedQuestions.size === 0) return undefined;
+  const direct = closedQuestions.get(getPendingQuestionKey(sessionName, toolUseId, eventId));
+  if (direct) return direct;
+  const trimmedToolId = toolUseId.trim();
+  const trimmedEventId = typeof eventId === 'string' ? eventId.trim() : '';
+  if (!trimmedToolId && trimmedEventId && isOversizedAskQuestionEventId(trimmedEventId)) {
+    return closedQuestions.get(getPendingQuestionEventHashKey(sessionName, hashAskQuestionEventIdSync(trimmedEventId)));
+  }
+  return undefined;
+}
+
+/** True when `set` contains the question's direct cardKey or its oversized eventId-only `eventHash:` key. */
+export function isPendingQuestionInSet(
+  set: ReadonlySet<string> | undefined,
+  sessionName: string,
+  toolUseId: string,
+  eventId?: string,
+): boolean {
+  if (!set || set.size === 0) return false;
+  if (set.has(getPendingQuestionKey(sessionName, toolUseId, eventId))) return true;
+  const trimmedToolId = toolUseId.trim();
+  const trimmedEventId = typeof eventId === 'string' ? eventId.trim() : '';
+  if (!trimmedToolId && trimmedEventId && isOversizedAskQuestionEventId(trimmedEventId)) {
+    return set.has(getPendingQuestionEventHashKey(sessionName, hashAskQuestionEventIdSync(trimmedEventId)));
+  }
+  return false;
 }
 
 /** True when a pending question carries a specific toolUseId or eventId suitable for dismiss tracking. */

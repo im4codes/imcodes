@@ -53,8 +53,6 @@ import type { SessionRecord } from '../store/session-store.js';
 import { refreshSessionWatcher } from './watcher-controls.js';
 import { IMCODES_EXTERNAL_CLI_SENDER } from '../../shared/imcodes-send.js';
 import {
-  isCliControlExternalTurnBypassable,
-  verifyCliControlExternalTurnBypassable,
   type CliControlVerifyResult,
 } from './cli-control-state.js';
 import { isDiscoverableInterAgentSession, resolveEffectiveProjectName } from '../../shared/session-scope.js';
@@ -131,15 +129,13 @@ import {
 } from './hook-server-state.js';
 import {
   SHARED_MACHINE_AUTHORITY_ACTOR_KIND,
-  SHARED_MACHINE_AUTHORITY_CRON_PURPOSE,
-  SHARED_MACHINE_AUTHORITY_EXTERNAL_CLI_ACTOR_KIND,
   SHARED_MACHINE_AUTHORITY_HOOK_PATH,
   SHARED_MACHINE_AUTHORITY_REFRESH_HOOK_PATH,
   SHARED_MACHINE_AUTHORITY_STALE_RUNTIME_ERROR,
 } from '../../shared/shared-machine-authority.js';
 import { MCP_ERROR_REASONS } from '../../shared/memory-mcp-errors.js';
 import { isDaemonHostConfirmedShared } from './cli-control-state.js';
-import { AMBIGUOUS_PARTICIPANT_ACTOR, readSenderParticipantTurn } from './sender-participant-turn.js';
+import { readSenderParticipantTurn } from './sender-participant-turn.js';
 import {
   SESSION_IDENTITY_HOOK_TOKEN_HEADER,
   SESSION_IDENTITY_REPORT_HOOK_PATH,
@@ -157,11 +153,9 @@ import {
 } from '../../shared/session-identity.js';
 import { getSessionIdentityReportSender } from './session-identity-local-store.js';
 import {
-  readActiveTreeAuthorityForSession,
   readProcessSharedMachineParticipants,
   refreshOwnerTurnAuthorityForSession,
   resolveSessionEffectiveSharedMachineAuthority,
-  revalidateDeniedOwnerTurnAuthorityForSession,
 } from './shared-machine-authority-context.js';
 
 export { DEFAULT_HOOK_PORT, getActiveHookServerPort };
@@ -461,17 +455,18 @@ function resolveVerifiedHookSender(
 
 async function readEffectiveHookParticipantTurn(
   sessionName: string,
-  verifyCliControl?: () => Promise<CliControlVerifyResult>,
+  _verifyCliControl?: () => Promise<CliControlVerifyResult>,
 ) {
   const turn = readSenderParticipantTurn(sessionName);
   if (!turn) return null;
-  const bypassable = await verifyCliControlExternalTurnBypassable(
-    () => readSenderParticipantTurn(sessionName),
-    listSessions,
-    readSenderParticipantTurn,
-    verifyCliControl ? { verifyCliControl } : undefined,
-  );
-  return bypassable ? null : (readSenderParticipantTurn(sessionName) ?? turn);
+  if (
+    turn.pureExternalCli === true
+    || turn.hasHumanParticipant === false
+    || turn.actorUserId === IMCODES_EXTERNAL_CLI_SENDER
+  ) {
+    return null;
+  }
+  return turn;
 }
 
 function validateHookRuntimeSession(
@@ -488,112 +483,6 @@ function validateHookRuntimeSession(
     return { ok: false, status: 409, error: DAEMON_MEMORY_WORKER_STALE_RUNTIME_ERROR };
   }
   return { ok: true, session };
-}
-
-async function resolveSharedMachineAuthorityWithBypass(params: {
-  sessionName: string;
-  expectedInstanceId: string;
-  expectedRuntimeEpoch: string;
-  verifyCliControl?: () => Promise<CliControlVerifyResult>;
-}) {
-  const initialLive = await resolveLiveSessionSharedMachineAuthority({
-    sessionName: params.sessionName,
-    expectedInstanceId: params.expectedInstanceId,
-    expectedRuntimeEpoch: params.expectedRuntimeEpoch,
-  });
-  if (!initialLive.ok) return { ok: false as const };
-
-  let live = initialLive;
-  let externalCliBypass = false;
-  if (
-    live.resolved.required
-    && !live.resolved.authority
-    && (
-      (live.resolved.actorUserId === IMCODES_EXTERNAL_CLI_SENDER && live.resolved.pureExternalCli === true)
-      || live.resolved.hasHumanParticipant === false
-    )
-  ) {
-    const confirmed = await verifyCliControlExternalTurnBypassable(
-      () => readSenderParticipantTurn(live.session.name),
-      listSessions,
-      readSenderParticipantTurn,
-      params.verifyCliControl ? { verifyCliControl: params.verifyCliControl } : undefined,
-    );
-    const postLive = await resolveLiveSessionSharedMachineAuthority({
-      sessionName: params.sessionName,
-      expectedInstanceId: params.expectedInstanceId,
-      expectedRuntimeEpoch: params.expectedRuntimeEpoch,
-    });
-    if (!postLive.ok) return { ok: false as const };
-    live = postLive;
-    externalCliBypass = confirmed
-      && live.resolved.required
-      && !live.resolved.authority
-      && isCliControlExternalTurnBypassable(
-        {
-          actorUserId: live.resolved.actorUserId,
-          authority: live.resolved.authority,
-          ...(live.resolved.pureExternalCli === true ? { pureExternalCli: true } : {}),
-          ...(live.resolved.hasHumanParticipant === false ? { hasHumanParticipant: false } : {}),
-        },
-        listSessions(),
-        readSenderParticipantTurn,
-      );
-  }
-  return { ok: true as const, session: live.session, resolved: live.resolved, externalCliBypass };
-}
-
-async function resolveSharedMachineAuthorityWithDeniedRevalidation(params: {
-  sessionName: string;
-  expectedInstanceId: string;
-  expectedRuntimeEpoch: string;
-  verifyCliControl?: () => Promise<CliControlVerifyResult>;
-}) {
-  let live = await resolveSharedMachineAuthorityWithBypass(params);
-  if (!live.ok) return live;
-  if (
-    live.resolved.required
-    && !live.resolved.authority
-    && !live.externalCliBypass
-    && !live.resolved.isParticipantScoped
-    && live.resolved.actorKind === SHARED_MACHINE_AUTHORITY_ACTOR_KIND.OWNER
-  ) {
-    const treeState = readActiveTreeAuthorityForSession(live.session.name);
-    if (treeState?.kind === 'owner' && treeState.ownerRefreshState === 'denied') {
-      const { getTransportRuntime } = await import('../agent/session-manager.js');
-      const verifyRuntimeIdentity = () => {
-        const s = getSession(params.sessionName);
-        if (
-          !s
-          || s.state === 'stopped'
-          || s.sessionInstanceId !== params.expectedInstanceId
-          || s.runtimeEpoch !== params.expectedRuntimeEpoch
-        ) {
-          return { ok: false as const };
-        }
-        return {
-          ok: true as const,
-          identity: { sessionInstanceId: s.sessionInstanceId, runtimeEpoch: s.runtimeEpoch },
-          sessionRunning: s.state === 'running',
-          runtime: getTransportRuntime(s.name),
-        };
-      };
-      const revalidated = await revalidateDeniedOwnerTurnAuthorityForSession({
-        sessionName: live.session.name,
-        identity: { sessionInstanceId: params.expectedInstanceId, runtimeEpoch: params.expectedRuntimeEpoch },
-        sessionRunning: live.session.state === 'running',
-        runtime: getTransportRuntime(live.session.name),
-        getRuntime: getTransportRuntime,
-        verifyRuntimeIdentity,
-        ...(params.verifyCliControl ? { verifyCliControl: params.verifyCliControl } : {}),
-      });
-      if (revalidated.retry) {
-        live = await resolveSharedMachineAuthorityWithBypass(params);
-        if (!live.ok) return live;
-      }
-    }
-  }
-  return live;
 }
 
 /**
@@ -1479,7 +1368,7 @@ async function resolveLiveSessionSharedMachineAuthority(params: {
 
 function createDaemonSessionSharedMachineAuthorityLoader(
   caller: McpRuntimeCaller,
-  verifyCliControl?: () => Promise<CliControlVerifyResult>,
+  _verifyCliControl?: () => Promise<CliControlVerifyResult>,
 ): () => Promise<string | null> {
   const sessionName = caller.sessionName?.trim() ?? '';
   const hasCallerRuntimeBinding = caller.sessionInstanceId !== undefined || caller.runtimeEpoch !== undefined;
@@ -1498,33 +1387,15 @@ function createDaemonSessionSharedMachineAuthorityLoader(
     if (!sessionName || !boundInstanceId || !boundRuntimeEpoch) {
       throw new Error('shared_machine_authority_unavailable');
     }
-    const live = await resolveSharedMachineAuthorityWithDeniedRevalidation({
+    const live = await resolveLiveSessionSharedMachineAuthority({
       sessionName,
       expectedInstanceId: boundInstanceId,
       expectedRuntimeEpoch: boundRuntimeEpoch,
-      ...(verifyCliControl ? { verifyCliControl } : {}),
     });
     if (!live.ok) {
       throw new Error('shared_machine_authority_unavailable');
     }
-    const { resolved, externalCliBypass } = live;
-    if (resolved.required && !resolved.authority && !externalCliBypass) {
-      throw new Error('shared_machine_authority_unavailable');
-    }
-    if (caller.isParticipantTurn) {
-      if (
-        (!resolved.isParticipantScoped && !resolved.required)
-        || resolved.actorKind !== SHARED_MACHINE_AUTHORITY_ACTOR_KIND.PARTICIPANT
-        || caller.userId === AMBIGUOUS_PARTICIPANT_ACTOR
-        || caller.userId === IMCODES_EXTERNAL_CLI_SENDER
-        || (resolved.actorUserId && resolved.actorUserId !== caller.userId)
-      ) {
-        throw new Error('shared_machine_authority_unavailable');
-      }
-    } else if ((resolved.isParticipantScoped || resolved.required) && !externalCliBypass) {
-      throw new Error('shared_machine_authority_unavailable');
-    }
-    return resolved.authority ?? null;
+    return live.resolved.authority ?? null;
   };
 }
 
@@ -1597,7 +1468,7 @@ function createDaemonSessionSharedMachineAuthorityRefresher(
         : '');
   return async (usedAuthority: string | null) => {
     if (!sessionName || !boundInstanceId || !boundRuntimeEpoch) {
-      return { retry: false as const, reason: 'shared_machine_authority_unavailable' };
+      return { retry: false as const, reason: SHARED_MACHINE_AUTHORITY_STALE_RUNTIME_ERROR };
     }
     const refreshed = await refreshLiveSessionSharedMachineAuthority({
       sessionName,
@@ -2339,56 +2210,25 @@ export async function startHookServer(
         const body = JSON.parse(await readBody(req, 4096)) as Record<string, unknown>;
         const expectedInstanceId = typeof body.sessionInstanceId === 'string' ? body.sessionInstanceId : '';
         const expectedRuntimeEpoch = typeof body.runtimeEpoch === 'string' ? body.runtimeEpoch : '';
-        const live = await resolveSharedMachineAuthorityWithDeniedRevalidation({
+        const live = await resolveLiveSessionSharedMachineAuthority({
           sessionName: senderSessionName ?? '',
           expectedInstanceId,
           expectedRuntimeEpoch,
-          ...(options.verifyCliControl ? { verifyCliControl: options.verifyCliControl } : {}),
         });
         if (!live.ok) {
           res.writeHead(409, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: false, error: SHARED_MACHINE_AUTHORITY_STALE_RUNTIME_ERROR }));
           return;
         }
-        let { session, resolved, externalCliBypass } = live;
-        if (externalCliBypass) {
+        const { resolved } = live;
+        if (!resolved.authority) {
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: true, required: false, isParticipantScoped: false, authority: null }));
           return;
         }
-        if (resolved.required && !resolved.authority) {
-          const participantTurn = await readEffectiveHookParticipantTurn(session.name, options.verifyCliControl);
-          const postLive = await resolveLiveSessionSharedMachineAuthority({
-            sessionName: senderSessionName ?? '',
-            expectedInstanceId,
-            expectedRuntimeEpoch,
-          });
-          if (!postLive.ok) {
-            res.writeHead(409, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ ok: false, error: SHARED_MACHINE_AUTHORITY_STALE_RUNTIME_ERROR }));
-            return;
-          }
-          resolved = postLive.resolved;
-          if (
-            body.purpose === SHARED_MACHINE_AUTHORITY_CRON_PURPOSE
-            && participantTurn?.actorUserId === IMCODES_EXTERNAL_CLI_SENDER
-          ) {
-            res.writeHead(200, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({
-              ok: true,
-              required: true,
-              actorKind: SHARED_MACHINE_AUTHORITY_EXTERNAL_CLI_ACTOR_KIND,
-              authority: null,
-            }));
-            return;
-          }
-          res.writeHead(403, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ ok: false, error: 'shared_machine_authority_unavailable' }));
-          return;
-        }
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(
-          resolved.required
+          resolved.isParticipantScoped
             ? {
                 ok: true,
                 required: true,
@@ -2397,15 +2237,13 @@ export async function startHookServer(
                 ...(resolved.actorUserId ? { actorUserId: resolved.actorUserId } : {}),
                 authority: resolved.authority,
               }
-            : resolved.authority
-              ? {
-                  ok: true,
-                  required: false,
-                  isParticipantScoped: false,
-                  actorKind: SHARED_MACHINE_AUTHORITY_ACTOR_KIND.OWNER,
-                  authority: resolved.authority,
-                }
-              : { ok: true, required: false, isParticipantScoped: false, authority: null },
+            : {
+                ok: true,
+                required: false,
+                isParticipantScoped: false,
+                actorKind: SHARED_MACHINE_AUTHORITY_ACTOR_KIND.OWNER,
+                authority: resolved.authority,
+              },
         ));
       } catch {
         res.writeHead(400, { 'Content-Type': 'application/json' });

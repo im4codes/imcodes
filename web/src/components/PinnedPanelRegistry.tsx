@@ -15,7 +15,7 @@ import type { TFunction } from 'i18next';
 import type { WsClient } from '../ws-client.js';
 import type { PinnedPanel } from '../app.js';
 import type { SubSession } from '../hooks/useSubSessions.js';
-import type { FileBrowserPreviewRequest, FileBrowserPreviewUpdate } from './FileBrowser.js';
+import type { FileBrowserPreviewRequest, FileBrowserPreviewUpdate, FileBrowserRevealRequest } from './FileBrowser.js';
 import type { SessionContextBootstrapState } from '@shared/session-context-bootstrap.js';
 import type { ChatLocalWebPreviewOpenHandler } from './ChatLoopbackLink.js';
 import type { CollabJumpTarget } from '@shared/cross-server-collab-markers.js';
@@ -32,6 +32,8 @@ export interface PanelRenderContext {
   onCiEvent?: (run: { name: string; status: string; conclusion?: string | null }) => void;
   /** Open a file preview in a large floating window (used by pinned file browser) */
   onPreviewFile?: (request: FileBrowserPreviewRequest) => void;
+  /** Open a deliverable file or directory in a standalone file browser window. */
+  onRevealDirectory?: (request: FileBrowserRevealRequest) => void;
   /** Open a loopback URL in the shared local-web-preview host. */
   onOpenLocalWebPreview?: ChatLocalWebPreviewOpenHandler;
   /** Open a Cloud Docs preview by document ID. */

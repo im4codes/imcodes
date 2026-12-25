@@ -30,7 +30,7 @@ vi.mock('../src/api/agent-skills.js', () => ({
   listAgentSkills: (...args: unknown[]) => listAgentSkillsMock(...args),
 }));
 
-import { SessionControls } from '../src/components/SessionControls.js';
+import { SessionControls, readComposerElementText } from '../src/components/SessionControls.js';
 
 const quickData: UseQuickDataResult = {
   data: { history: [], sessionHistory: {}, commands: [], phrases: [] },
@@ -153,7 +153,7 @@ describe('SessionControls — inline & Cloud Docs search & citation picker', () 
     fireEvent.keyDown(editor, { key: 'Enter' });
     expect(ws.sendSessionCommandUrgent).not.toHaveBeenCalled();
     await waitFor(() => expect(container.querySelector('.controls-cloud-doc-picker')).toBeNull());
-    expect(editor.textContent).toBe('帮我看下[CloudDoc: 技术方案.md | id=doc-plan] ');
+    expect(readComposerElementText(editor)).toBe('帮我看下[CloudDoc: 技术方案.md | id=doc-plan] ');
   });
 
   it('inserts citation on Tab and mousedown click, preserving prefix text', async () => {
@@ -163,13 +163,13 @@ describe('SessionControls — inline & Cloud Docs search & citation picker', () 
 
     fireEvent.keyDown(editor, { key: 'Tab' });
     expect(ws.sendSessionCommandUrgent).not.toHaveBeenCalled();
-    expect(editor.textContent).toBe('看看 [CloudDoc: Meeting Notes.docx | id=doc-notes] ');
+    expect(readComposerElementText(editor)).toBe('看看 [CloudDoc: Meeting Notes.docx | id=doc-notes] ');
     await waitFor(() => expect(container.querySelector('.controls-cloud-doc-picker')).toBeNull());
 
     typeInto(editor, '&方案');
     await waitFor(() => expect(container.querySelector('[data-cloud-doc-id="doc-plan"]')).toBeTruthy());
     fireEvent.mouseDown(container.querySelector('[data-cloud-doc-id="doc-plan"]')!);
-    expect(editor.textContent).toBe('[CloudDoc: 技术方案.md | id=doc-plan] ');
+    expect(readComposerElementText(editor)).toBe('[CloudDoc: 技术方案.md | id=doc-plan] ');
     await waitFor(() => expect(container.querySelector('.controls-cloud-doc-picker')).toBeNull());
   });
 
@@ -289,7 +289,7 @@ describe('SessionControls — inline & Cloud Docs search & citation picker', () 
     });
     fireEvent.keyDown(editor, { key: 'Enter' });
     expect(ws.sendSessionCommandUrgent).not.toHaveBeenCalled();
-    expect(editor.textContent).toBe('[CloudDoc: Meeting Notes.docx | id=doc-notes] ');
+    expect(readComposerElementText(editor)).toBe('[CloudDoc: Meeting Notes.docx | id=doc-notes] ');
 
     // Immediate second Enter within 150ms guard must not accidentally send
     fireEvent.keyDown(editor, { key: 'Enter' });
@@ -412,7 +412,7 @@ describe('SessionControls — inline & Cloud Docs search & citation picker', () 
     await new Promise((r) => setTimeout(r, 95));
     fireEvent.keyDown(editor, { key: 'Enter', isComposing: false, keyCode: 13 });
     expect(ws.sendSessionCommandUrgent).not.toHaveBeenCalled();
-    expect(editor.textContent).toBe('[CloudDoc: 技术方案.md | id=doc-plan] ');
+    expect(readComposerElementText(editor)).toBe('[CloudDoc: 技术方案.md | id=doc-plan] ');
     await waitFor(() => expect(container.querySelector('.controls-cloud-doc-picker')).toBeNull());
 
     // Same WebKit post-compositionend commit guard for Space (isComposing=false, keyCode=32)
@@ -476,7 +476,7 @@ describe('SessionControls — inline & Cloud Docs search & citation picker', () 
     expect(container.textContent).not.toContain('p2p.picker.search_project_files');
     fireEvent.keyDown(editor, { key: 'Enter' });
     expect(ws.sendSessionCommandUrgent).not.toHaveBeenCalled();
-    expect(editor.textContent).toBe('[CloudDoc: spec@v2.md | id=doc-plan] ');
+    expect(readComposerElementText(editor)).toBe('[CloudDoc: spec@v2.md | id=doc-plan] ');
     await waitFor(() => expect(container.querySelector('.controls-cloud-doc-picker')).toBeNull());
     listCloudDocsApiMock.mockResolvedValue(sampleResponse);
     await new Promise((r) => setTimeout(r, 170));
@@ -559,7 +559,7 @@ describe('SessionControls — inline & Cloud Docs search & citation picker', () 
 
     fireEvent.keyDown(editor, { key: 'Enter' });
     expect(ws.sendSessionCommandUrgent).not.toHaveBeenCalled();
-    expect(editor.textContent).toBe('帮我看下[CloudDoc: 技术方案.md | id=doc-plan] ');
+    expect(readComposerElementText(editor)).toBe('帮我看下[CloudDoc: 技术方案.md | id=doc-plan] ');
     await waitFor(() => expect(container.querySelector('.controls-cloud-doc-picker')).toBeNull());
 
     typeInto(editor, '＆＆');
@@ -673,8 +673,8 @@ describe('SessionControls — inline & Cloud Docs search & citation picker', () 
     typeInto(editor, 'run ＄dep');
     await waitFor(() => expect(container.querySelector('.controls-slash-picker')).toBeTruthy());
     fireEvent.keyDown(editor, { key: 'Enter' });
-    expect(editor.textContent).toMatch(/^run \$\$?/);
-    expect(editor.textContent).toContain('deploy-check');
-    expect(editor.textContent).not.toContain('＄dep');
+    expect(readComposerElementText(editor)).toMatch(/^run \$\$?/);
+    expect(readComposerElementText(editor)).toContain('deploy-check');
+    expect(readComposerElementText(editor)).not.toContain('＄dep');
   });
 });

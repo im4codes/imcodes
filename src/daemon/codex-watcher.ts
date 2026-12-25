@@ -3,7 +3,7 @@
  */
 
 import { watch, readdir, stat, open, mkdir, writeFile } from 'fs/promises';
-import { join, basename } from 'path';
+import { join, basename, dirname } from 'path';
 import { homedir } from 'os';
 import { execFileOffMain } from '../util/exec-helper.js';
 import { timelineEmitter } from './timeline-emitter.js';
@@ -139,7 +139,12 @@ async function findLatestRollout(
 async function findLatestMatchingRollout(sessionName: string, projectDir: string, currentUuid: string | null, currentPath: string | null): Promise<string | null> {
   let latestPath: string | null = null;
   let latestMtime = -1;
+  const dirs = new Set<string>();
+  if (currentPath) dirs.add(dirname(currentPath));
   for (const dir of recentCodexSessionDirs()) {
+    dirs.add(dir);
+  }
+  for (const dir of dirs) {
     const found = await findLatestRollout(dir, projectDir, false, sessionName, currentUuid);
     if (!found || found === currentPath) continue;
     try {
@@ -641,7 +646,7 @@ export async function startWatching(sessionName: string, workDir: string, model?
 export async function startWatchingSpecificFile(sessionName: string, filePath: string, model?: string): Promise<WatcherControl> {
   if (watchers.has(sessionName)) stopWatching(sessionName);
   let size = 0; try { size = (await stat(filePath)).size; } catch {}
-  const dir = filePath.substring(0, filePath.lastIndexOf('/'));
+  const dir = dirname(filePath);
   const projectDir = (await readCwd(filePath)) ?? dir;
   const state: WatcherState = {
     workDir: dir,
@@ -834,12 +839,14 @@ async function refreshTrackedSessionInner(sessionName: string, state: WatcherSta
     : null;
   if (latestPath && await checkNewer(latestPath, state.activeFile)) {
     if (state.activeFile) claimedFiles.delete(state.activeFile);
+    const prevDir = state.workDir;
+    const newDir = dirname(latestPath);
     state.activeFile = latestPath;
-    state.workDir = latestPath.substring(0, latestPath.lastIndexOf('/'));
+    state.workDir = newDir;
     state.fileOffset = 0;
     state.pendingPartialLine = '';
     claimedFiles.set(latestPath, sessionName);
-    void watchDir(sessionName, state, state.workDir);
+    if (newDir !== prevDir) void watchDir(sessionName, state, newDir);
   } else if (uuid) {
     for (const dir of recentCodexSessionDirs()) {
       if (dir === state.workDir) continue;
@@ -886,12 +893,14 @@ async function retrackLatestRolloutInner(sessionName: string, state: WatcherStat
   if (!latestPath) return false;
   logger.info({ sessionName, old: state.activeFile, new: latestPath }, 'codex-watcher: retracking latest rollout after no-text turn');
   if (state.activeFile) claimedFiles.delete(state.activeFile);
+  const prevDir = state.workDir;
+  const newDir = dirname(latestPath);
   state.activeFile = latestPath;
-  state.workDir = latestPath.substring(0, latestPath.lastIndexOf('/'));
+  state.workDir = newDir;
   state.fileOffset = 0;
   state.pendingPartialLine = '';
   claimedFiles.set(latestPath, sessionName);
-  void watchDir(sessionName, state, state.workDir);
+  if (newDir !== prevDir) void watchDir(sessionName, state, newDir);
   await drainNewLines(sessionName, state);
   return true;
 }

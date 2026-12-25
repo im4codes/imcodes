@@ -1,3 +1,4 @@
+import { createPortal } from 'preact/compat';
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import {
@@ -11,10 +12,21 @@ import {
   type DeliverableScope,
   type UpdateDeliverableInput,
 } from '@shared/deliverables.js';
-import { formatDeliverableCountSup, subscribeDeliverablesChanged } from '../deliverable-navigation.js';
+import {
+  canJumpToDeliverableSource,
+  formatDeliverableCountSup,
+  subscribeDeliverablesChanged,
+} from '../deliverable-navigation.js';
 import { getDeliverable } from '../api/deliverables.js';
 import { formatByteSize } from '../util/byte-size.js';
 import { copyToClipboard } from '../util/clipboard.js';
+import { getActiveCssZoom, getDomRectToLayoutScale, UI_SCALE_EVENT } from '../ui-scale.js';
+import {
+  formatDeliverableItemQuote,
+  formatDeliverableQuote,
+  isDeliverableItemQuotable,
+  isDeliverableQuotable,
+} from '../util/deliverable-quote.js';
 import { DeliverableItemGlyph } from './DeliverableInlineCapsules.js';
 
 export interface DeliverableServerInfo {
@@ -52,6 +64,7 @@ export interface DeliverablesBarProps {
   onPageChange: (page: number) => void;
   onOpenItem: (item: DeliverableItem, deliverable: DeliverableRecord, mode: 'preview' | 'reveal' | 'download') => void;
   onJumpToSource: (deliverable: DeliverableRecord) => void;
+  onQuote?: (text: string) => void;
   onUpdate: (id: string, patch: UpdateDeliverableInput) => Promise<DeliverableRecord | null>;
   onTogglePin: (deliverable: DeliverableRecord) => void | Promise<DeliverableRecord | null>;
   onDelete: (id: string) => Promise<boolean>;
@@ -61,6 +74,195 @@ export interface DeliverablesBarProps {
 }
 
 const PREVIEW_CHIP_LIMIT = 4;
+const DELIVERABLES_PANEL_COMPACT_MAX_H_PX = 280;
+const DESKTOP_PORTAL_MEDIA_QUERY = '(max-width: 640px)';
+const DESKTOP_PORTAL_SIDE_GUTTER_PX = 8;
+const DESKTOP_PORTAL_TOP_GAP_PX = 4;
+const DESKTOP_PORTAL_BOTTOM_GUTTER_PX = 12;
+const DESKTOP_PANEL_MAX_WIDTH_PX = 720;
+
+interface AnchorCardSnapshot {
+  id: string;
+  offsetFromTop: number;
+}
+
+interface ScrollSnapshot {
+  activeScrollTop: number;
+  wasCompact: boolean;
+  anchorCard: AnchorCardSnapshot | null;
+}
+
+interface PanelInteractionSnapshot extends ScrollSnapshot {
+  focusPath: number[] | null;
+  selectionStart: number | null;
+  selectionEnd: number | null;
+  selectionDirection: 'forward' | 'backward' | 'none' | null;
+}
+
+function getElementPathFromRoot(root: HTMLElement, target: Element): number[] | null {
+  const path: number[] = [];
+  let cur: Element | null = target;
+  while (cur && cur !== root) {
+    const parent: HTMLElement | null = cur.parentElement;
+    if (!parent) return null;
+    const idx = Array.prototype.indexOf.call(parent.children, cur);
+    if (idx < 0) return null;
+    path.push(idx);
+    cur = parent;
+  }
+  return cur === root ? path.reverse() : null;
+}
+
+function resolveElementPath(root: HTMLElement, path: readonly number[]): HTMLElement | null {
+  let cur: Element = root;
+  for (const idx of path) {
+    const next = cur.children.item(idx);
+    if (!next) return null;
+    cur = next;
+  }
+  return cur instanceof HTMLElement ? cur : null;
+}
+
+function getPanelScrollContainers(panel: HTMLElement): {
+  listEl: HTMLElement | null;
+  scrollBodyEl: HTMLElement | null;
+} {
+  return {
+    listEl: panel.querySelector('.deliverables-list') as HTMLElement | null,
+    scrollBodyEl: panel.querySelector('.deliverables-scroll-body') as HTMLElement | null,
+  };
+}
+
+function captureAnchorCard(panel: HTMLElement, scrollEl: HTMLElement): AnchorCardSnapshot | null {
+  const containerRect = scrollEl.getBoundingClientRect();
+  if (containerRect.height <= 0) return null;
+  const rectToLayout = getDomRectToLayoutScale(panel, [scrollEl]);
+  const cards = scrollEl.querySelectorAll('[data-deliverable-id]');
+  for (const card of cards) {
+    const id = card.getAttribute('data-deliverable-id');
+    if (!id) continue;
+    const rect = card.getBoundingClientRect();
+    if (rect.height <= 0) continue;
+    if ((rect.bottom - containerRect.top) / rectToLayout > 1) {
+      return { id, offsetFromTop: (rect.top - containerRect.top) / rectToLayout };
+    }
+  }
+  return null;
+}
+
+function captureScrollSnapshot(panel: HTMLElement, wasCompact: boolean): ScrollSnapshot {
+  const { listEl, scrollBodyEl } = getPanelScrollContainers(panel);
+  const activeEl = wasCompact ? scrollBodyEl : listEl;
+  const activeScrollTop = activeEl ? activeEl.scrollTop : 0;
+  const anchorCard = activeEl && activeScrollTop > 0 ? captureAnchorCard(panel, activeEl) : null;
+  return { activeScrollTop, wasCompact, anchorCard };
+}
+
+function restoreScrollSnapshot(
+  panel: HTMLElement,
+  snapshot: ScrollSnapshot,
+  nowCompact: boolean,
+): void {
+  const { listEl, scrollBodyEl } = getPanelScrollContainers(panel);
+  const targetEl = nowCompact ? scrollBodyEl : listEl;
+  const otherEl = nowCompact ? listEl : scrollBodyEl;
+  if (otherEl && otherEl.scrollTop !== 0) {
+    otherEl.scrollTop = 0;
+  }
+  if (!targetEl) return;
+  const maxScroll = Math.max(0, targetEl.scrollHeight - targetEl.clientHeight);
+  if (snapshot.activeScrollTop <= 0 && !snapshot.anchorCard) {
+    targetEl.scrollTop = 0;
+    return;
+  }
+  if (snapshot.anchorCard && maxScroll > 0) {
+    const card = Array.from(targetEl.querySelectorAll('[data-deliverable-id]'))
+      .find((el) => el.getAttribute('data-deliverable-id') === snapshot.anchorCard!.id);
+    if (card) {
+      const containerRect = targetEl.getBoundingClientRect();
+      const cardRect = card.getBoundingClientRect();
+      if (containerRect.height > 0 && cardRect.height > 0) {
+        const rectToLayout = getDomRectToLayoutScale(panel, [targetEl]);
+        const currentOffsetLayout = (cardRect.top - containerRect.top) / rectToLayout;
+        const deltaLayout = currentOffsetLayout - snapshot.anchorCard.offsetFromTop;
+        const targetTop = Math.round(targetEl.scrollTop + deltaLayout);
+        targetEl.scrollTop = Math.max(0, Math.min(maxScroll, targetTop));
+        return;
+      }
+    }
+  }
+  targetEl.scrollTop = Math.max(0, Math.min(maxScroll, snapshot.activeScrollTop));
+}
+
+function capturePanelInteractionSnapshot(panel: HTMLElement): PanelInteractionSnapshot {
+  const wasCompact = panel.classList.contains('is-compact');
+  const scrollSnapshot = captureScrollSnapshot(panel, wasCompact);
+  const active = panel.ownerDocument?.activeElement;
+  let focusPath: number[] | null = null;
+  let selectionStart: number | null = null;
+  let selectionEnd: number | null = null;
+  let selectionDirection: 'forward' | 'backward' | 'none' | null = null;
+  if (active instanceof Element && panel.contains(active)) {
+    focusPath = getElementPathFromRoot(panel, active);
+    if (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement) {
+      try {
+        selectionStart = active.selectionStart;
+        selectionEnd = active.selectionEnd;
+        selectionDirection = active.selectionDirection;
+      } catch {
+        // Ignore input types that do not support selection ranges (e.g. number).
+      }
+    }
+  }
+  return {
+    ...scrollSnapshot,
+    focusPath,
+    selectionStart,
+    selectionEnd,
+    selectionDirection,
+  };
+}
+
+function restorePanelInteractionSnapshot(
+  panel: HTMLElement,
+  snapshot: PanelInteractionSnapshot,
+): void {
+  const nowCompact = panel.classList.contains('is-compact');
+  restoreScrollSnapshot(panel, snapshot, nowCompact);
+  if (snapshot.focusPath) {
+    const focusEl = resolveElementPath(panel, snapshot.focusPath);
+    if (focusEl) {
+      try {
+        focusEl.focus({ preventScroll: true });
+      } catch {
+        focusEl.focus();
+      }
+      if (
+        (focusEl instanceof HTMLInputElement || focusEl instanceof HTMLTextAreaElement)
+        && snapshot.selectionStart !== null
+        && snapshot.selectionEnd !== null
+      ) {
+        try {
+          focusEl.setSelectionRange(
+            snapshot.selectionStart,
+            snapshot.selectionEnd,
+            snapshot.selectionDirection ?? undefined,
+          );
+        } catch {
+          // Ignore input types that reject setSelectionRange.
+        }
+      }
+    }
+  }
+}
+
+function readIsMobileViewport(): boolean {
+  if (typeof window === 'undefined') return false;
+  if (typeof window.matchMedia === 'function') {
+    return window.matchMedia(DESKTOP_PORTAL_MEDIA_QUERY).matches;
+  }
+  return window.innerWidth <= 640;
+}
 
 export function DeliverablesBar({
   expanded,
@@ -91,6 +293,7 @@ export function DeliverablesBar({
   onPageChange,
   onOpenItem,
   onJumpToSource,
+  onQuote,
   onUpdate,
   onTogglePin,
   onDelete,
@@ -100,6 +303,7 @@ export function DeliverablesBar({
 }: DeliverablesBarProps) {
   const { t, i18n } = useTranslation();
   const barRef = useRef<HTMLElement>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
   const [expandedBundles, setExpandedBundles] = useState<ReadonlySet<string>>(() => new Set());
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editTitle, setEditTitle] = useState('');
@@ -111,7 +315,63 @@ export function DeliverablesBar({
   const [focusedRecord, setFocusedRecord] = useState<DeliverableRecord | null>(null);
   const [focusLoading, setFocusLoading] = useState(false);
   const [focusNotFound, setFocusNotFound] = useState(false);
+  const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() => readIsMobileViewport());
+  const [insideSubcardWindow, setInsideSubcardWindow] = useState<boolean>(false);
+  const isMobileViewportRef = useRef<boolean>(isMobileViewport);
+  const pendingRestoreRef = useRef<PanelInteractionSnapshot | null>(null);
   const focusSeqRef = useRef(0);
+
+  useLayoutEffect(() => {
+    if (!expanded) pendingRestoreRef.current = null;
+  }, [expanded]);
+
+  useLayoutEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const syncViewport = () => {
+      const next = readIsMobileViewport();
+      if (next !== isMobileViewportRef.current) {
+        // Capture scroll, visible item anchor, focus, and input selection BEFORE
+        // the desktop-portal <-> mobile-inline host swap unmounts the old panel DOM.
+        if (panelRef.current && !pendingRestoreRef.current) {
+          pendingRestoreRef.current = capturePanelInteractionSnapshot(panelRef.current);
+        }
+        isMobileViewportRef.current = next;
+        setIsMobileViewport(next);
+      }
+    };
+    syncViewport();
+    const mql = typeof window.matchMedia === 'function'
+      ? window.matchMedia(DESKTOP_PORTAL_MEDIA_QUERY)
+      : null;
+    if (mql) {
+      if (typeof mql.addEventListener === 'function') mql.addEventListener('change', syncViewport);
+      else if (typeof mql.addListener === 'function') mql.addListener(syncViewport);
+    }
+    window.addEventListener('resize', syncViewport);
+    window.addEventListener(UI_SCALE_EVENT, syncViewport);
+    return () => {
+      if (mql) {
+        if (typeof mql.removeEventListener === 'function') mql.removeEventListener('change', syncViewport);
+        else if (typeof mql.removeListener === 'function') mql.removeListener(syncViewport);
+      }
+      window.removeEventListener('resize', syncViewport);
+      window.removeEventListener(UI_SCALE_EVENT, syncViewport);
+    };
+  }, []);
+
+  useLayoutEffect(() => {
+    const inside = Boolean(barRef.current?.closest('.subcard-preview, .subsession-window'));
+    setInsideSubcardWindow((prev) => (prev === inside ? prev : inside));
+  }, [expanded]);
+
+  const effectiveInsideSubcard = barRef.current
+    ? Boolean(barRef.current.closest('.subcard-preview, .subsession-window'))
+    : insideSubcardWindow;
+  const useDesktopPortal = expanded
+    && !isMobileViewport
+    && !effectiveInsideSubcard
+    && typeof document !== 'undefined'
+    && Boolean(document.body);
 
   useEffect(() => {
     setPageJumpInput(String(page));
@@ -140,7 +400,7 @@ export function DeliverablesBar({
       setFocusedRecord(null);
       setFocusLoading(false);
       setFocusNotFound(false);
-      const cardEl = barRef.current?.querySelector(`[data-deliverable-id="${focusDeliverableId}"]`);
+      const cardEl = panelRef.current?.querySelector(`[data-deliverable-id="${focusDeliverableId}"]`);
       if (cardEl && typeof (cardEl as HTMLElement).scrollIntoView === 'function') {
         (cardEl as HTMLElement).scrollIntoView({ block: 'nearest' });
       }
@@ -168,7 +428,21 @@ export function DeliverablesBar({
   useLayoutEffect(() => {
     if (!expanded) return undefined;
     const onClickOutside = (event: MouseEvent) => {
-      if (!barRef.current?.contains(event.target as Node)) onExpandedChange(false);
+      const target = event.target as Node | null;
+      const path = typeof event.composedPath === 'function' ? event.composedPath() : null;
+      const inBar = Boolean(
+        barRef.current && (
+          (target && barRef.current.contains(target))
+          || (path && path.includes(barRef.current))
+        ),
+      );
+      const inPanel = Boolean(
+        panelRef.current && (
+          (target && panelRef.current.contains(target))
+          || (path && path.includes(panelRef.current))
+        ),
+      );
+      if (!inBar && !inPanel) onExpandedChange(false);
     };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
@@ -185,6 +459,181 @@ export function DeliverablesBar({
     };
   }, [confirmDeleteId, editingId, expanded, onExpandedChange]);
 
+  useLayoutEffect(() => {
+    const panel = panelRef.current;
+    if (!expanded || !panel) return undefined;
+
+    const chatPane = barRef.current?.closest('.chat-main, .chat-view-wrap') as HTMLElement | null;
+    const titlebar = barRef.current?.closest('.chat-titlebar') as HTMLElement | null;
+    const clearLayoutStyles = () => {
+      panel.style.removeProperty('top');
+      panel.style.removeProperty('left');
+      panel.style.removeProperty('right');
+      panel.style.removeProperty('width');
+      panel.style.removeProperty('--deliverables-panel-max-h');
+      panel.classList.remove('is-compact');
+    };
+
+    const applyCompactClass = (nextCompact: boolean) => {
+      const prevCompact = panel.classList.contains('is-compact');
+      const compactSwapSnapshot = prevCompact !== nextCompact && !pendingRestoreRef.current
+        ? captureScrollSnapshot(panel, prevCompact)
+        : null;
+      panel.classList.toggle('is-compact', nextCompact);
+      if (compactSwapSnapshot) {
+        restoreScrollSnapshot(panel, compactSwapSnapshot, nextCompact);
+      }
+    };
+
+    const updateLayout = () => {
+      const cssZoom = getActiveCssZoom(panel.ownerDocument);
+      const vv = typeof window !== 'undefined' ? window.visualViewport : null;
+
+      if (useDesktopPortal) {
+        const chatPaneRect = chatPane?.getBoundingClientRect();
+        const titlebarRect = titlebar?.getBoundingClientRect();
+        const barRect = barRef.current?.getBoundingClientRect();
+        const hasChatRect = Boolean(
+          chatPaneRect && (chatPaneRect.width > 0 || chatPaneRect.height > 0 || chatPaneRect.bottom > 0),
+        );
+        const anchorRect = titlebarRect && (titlebarRect.height > 0 || titlebarRect.bottom > 0)
+          ? titlebarRect
+          : (barRect && (barRect.height > 0 || barRect.bottom > 0) ? barRect : null);
+        // Skip in jsdom or hidden layouts where DOM geometry is zero.
+        if (!hasChatRect && !anchorRect) {
+          clearLayoutStyles();
+          return;
+        }
+        const fallbackEls = [chatPane, titlebar].filter(Boolean) as HTMLElement[];
+        const rectToLayout = getDomRectToLayoutScale(panel, fallbackEls.length > 0 ? fallbackEls : undefined);
+        const viewportWidthVisual = vv
+          ? vv.offsetLeft + vv.width
+          : (typeof window !== 'undefined' ? window.innerWidth : 0);
+        const viewportHeightVisual = vv
+          ? vv.offsetTop + vv.height
+          : (typeof window !== 'undefined' ? window.innerHeight : 0);
+        const viewportWidthLayout = viewportWidthVisual / cssZoom;
+        const vvBottomLayout = viewportHeightVisual / cssZoom;
+
+        const panelTopLayout = anchorRect
+          ? Math.max(8, Math.round(anchorRect.bottom / rectToLayout + DESKTOP_PORTAL_TOP_GAP_PX))
+          : 8;
+        const maxRightLayout = Math.max(
+          DESKTOP_PORTAL_SIDE_GUTTER_PX,
+          Math.floor(viewportWidthLayout - DESKTOP_PORTAL_SIDE_GUTTER_PX),
+        );
+        const rawLeftLayout = chatPaneRect && chatPaneRect.width > 0
+          ? chatPaneRect.left / rectToLayout + DESKTOP_PORTAL_SIDE_GUTTER_PX
+          : DESKTOP_PORTAL_SIDE_GUTTER_PX;
+        const rawRightLayout = chatPaneRect && chatPaneRect.width > 0
+          ? chatPaneRect.right / rectToLayout - DESKTOP_PORTAL_SIDE_GUTTER_PX
+          : viewportWidthLayout - DESKTOP_PORTAL_SIDE_GUTTER_PX;
+        const panelLeftLayout = Math.max(
+          DESKTOP_PORTAL_SIDE_GUTTER_PX,
+          Math.min(maxRightLayout, Math.round(rawLeftLayout)),
+        );
+        const panelRightLayout = Math.max(
+          panelLeftLayout,
+          Math.min(maxRightLayout, Math.round(rawRightLayout)),
+        );
+        const maxViewportWidthLayout = Math.max(
+          0,
+          Math.floor(viewportWidthLayout - DESKTOP_PORTAL_SIDE_GUTTER_PX * 2),
+        );
+        const panelWidthLayout = Math.max(
+          0,
+          Math.min(DESKTOP_PANEL_MAX_WIDTH_PX, maxViewportWidthLayout, panelRightLayout - panelLeftLayout),
+        );
+
+        panel.style.top = `${panelTopLayout}px`;
+        panel.style.left = `${panelLeftLayout}px`;
+        panel.style.right = 'auto';
+        panel.style.width = `${panelWidthLayout}px`;
+
+        const rawAvailableLayout = Math.floor(vvBottomLayout - panelTopLayout - DESKTOP_PORTAL_BOTTOM_GUTTER_PX);
+        if (!Number.isFinite(rawAvailableLayout) || rawAvailableLayout <= 0) {
+          panel.style.removeProperty('--deliverables-panel-max-h');
+          applyCompactClass(false);
+          return;
+        }
+        panel.style.setProperty('--deliverables-panel-max-h', `${rawAvailableLayout}px`);
+        applyCompactClass(rawAvailableLayout <= DELIVERABLES_PANEL_COMPACT_MAX_H_PX);
+        return;
+      }
+
+      const containerRect = chatPane?.getBoundingClientRect();
+      const panelRect = panel.getBoundingClientRect();
+      // Skip in jsdom or hidden layouts where DOM geometry is zero.
+      if (!containerRect || (containerRect.height === 0 && containerRect.bottom === 0)) {
+        clearLayoutStyles();
+        return;
+      }
+      const rectToLayout = getDomRectToLayoutScale(panel, chatPane ? [chatPane] : undefined);
+      const panelTopLayout = panelRect.top / rectToLayout;
+      const containerBottomLayout = containerRect.bottom / rectToLayout;
+      const vvBottomVisual = vv
+        ? vv.offsetTop + vv.height
+        : (typeof window !== 'undefined' ? window.innerHeight : containerRect.bottom * (cssZoom / rectToLayout));
+      const vvBottomLayout = vvBottomVisual / cssZoom;
+      const availableBottomLayout = Math.min(containerBottomLayout, vvBottomLayout);
+      const rawAvailableLayout = Math.floor(availableBottomLayout - panelTopLayout - 8);
+      if (rawAvailableLayout <= 0) {
+        panel.style.removeProperty('--deliverables-panel-max-h');
+        applyCompactClass(false);
+        return;
+      }
+      panel.style.setProperty('--deliverables-panel-max-h', `${rawAvailableLayout}px`);
+      applyCompactClass(rawAvailableLayout <= DELIVERABLES_PANEL_COMPACT_MAX_H_PX);
+    };
+
+    const onScroll = (event: Event) => {
+      const target = event.target as Node | null;
+      if (target && panel.contains(target)) return;
+      updateLayout();
+    };
+
+    updateLayout();
+    const pendingSnapshot = pendingRestoreRef.current;
+    if (pendingSnapshot) {
+      pendingRestoreRef.current = null;
+      restorePanelInteractionSnapshot(panel, pendingSnapshot);
+    }
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver === 'function') {
+      ro = new ResizeObserver(updateLayout);
+      if (chatPane) ro.observe(chatPane);
+      if (useDesktopPortal) {
+        if (titlebar) ro.observe(titlebar);
+        if (typeof document !== 'undefined' && document.documentElement) {
+          ro.observe(document.documentElement);
+        }
+      }
+    }
+    const vv = typeof window !== 'undefined' ? window.visualViewport : null;
+    if (typeof window !== 'undefined') {
+      window.addEventListener('resize', updateLayout);
+      window.addEventListener(UI_SCALE_EVENT, updateLayout);
+      if (useDesktopPortal) {
+        window.addEventListener('scroll', onScroll, { capture: true, passive: true });
+      }
+    }
+    vv?.addEventListener('resize', updateLayout);
+    vv?.addEventListener('scroll', updateLayout);
+    return () => {
+      ro?.disconnect();
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('resize', updateLayout);
+        window.removeEventListener(UI_SCALE_EVENT, updateLayout);
+        if (useDesktopPortal) {
+          window.removeEventListener('scroll', onScroll, true);
+        }
+      }
+      vv?.removeEventListener('resize', updateLayout);
+      vv?.removeEventListener('scroll', updateLayout);
+      clearLayoutStyles();
+    };
+  }, [expanded, useDesktopPortal]);
+
   useEffect(() => {
     if (!expanded || !focusDeliverableId) return undefined;
     return subscribeDeliverablesChanged((detail) => {
@@ -197,10 +646,15 @@ export function DeliverablesBar({
     });
   }, [expanded, focusDeliverableId]);
 
-  const supText = formatDeliverableCountSup(counts.total);
+  const badgeCount = currentSessionName ? counts.currentSession : counts.total;
+  const supText = formatDeliverableCountSup(badgeCount);
 
   const serverOnlineMap = new Map<string, { name?: string; online?: boolean }>();
   for (const s of servers) serverOnlineMap.set(s.id, { name: s.name, online: s.online });
+  const quoteCtx = {
+    currentServerId,
+    resolveServerName: (id: string) => serverOnlineMap.get(id)?.name,
+  };
 
   const startEdit = (rec: DeliverableRecord) => {
     setConfirmDeleteId(null);
@@ -258,10 +712,10 @@ export function DeliverablesBar({
   };
 
   const scopeOptions: Array<{ id: DeliverableScope; label: string; disabled: boolean }> = [
-    { id: DELIVERABLE_SCOPES.ALL, label: t('deliverables.scope_all'), disabled: false },
-    { id: DELIVERABLE_SCOPES.SERVER, label: t('deliverables.scope_server'), disabled: !currentServerId },
-    { id: DELIVERABLE_SCOPES.PROJECT, label: t('deliverables.scope_project'), disabled: !currentProjectDir },
     { id: DELIVERABLE_SCOPES.SESSION, label: t('deliverables.scope_session'), disabled: !currentSessionName },
+    { id: DELIVERABLE_SCOPES.PROJECT, label: t('deliverables.scope_project'), disabled: !currentProjectDir },
+    { id: DELIVERABLE_SCOPES.SERVER, label: t('deliverables.scope_server'), disabled: !currentServerId },
+    { id: DELIVERABLE_SCOPES.ALL, label: t('deliverables.scope_all'), disabled: false },
   ];
 
   const filtersActive = query.trim().length > 0 || category !== 'all' || pinnedOnly;
@@ -282,7 +736,8 @@ export function DeliverablesBar({
     const confirmingDelete = confirmDeleteId === rec.id;
     const isFocused = isFocusedSection || focusDeliverableId === rec.id;
     const previewChips = isBundle ? rec.items.slice(0, PREVIEW_CHIP_LIMIT) : [];
-    const canJump = Boolean(rec.sourceEventId && rec.sessionName && rec.serverId);
+    const canJump = canJumpToDeliverableSource(rec);
+    const cardQuotable = isDeliverableQuotable(rec);
     const displayServerName = (isPrimaryLocal ? primaryItem?.serverName : rec.serverName)
       || serverInfo?.name
       || (itemServerId && itemServerId !== currentServerId ? itemServerId : null);
@@ -430,6 +885,8 @@ export function DeliverablesBar({
                     const isLocal = item.kind === DELIVERABLE_ITEM_KINDS.LOCAL_FILE
                       || item.kind === DELIVERABLE_ITEM_KINDS.LOCAL_DIR;
                     const itemMissingServer = isLocal && !item.serverId;
+                    const itemQuotable = isDeliverableItemQuotable(item);
+                    const showLocalBtns = isLocal && !itemMissingServer;
                     return (
                       <li key={item.id} class="deliverable-expanded-item">
                         <button
@@ -454,9 +911,27 @@ export function DeliverablesBar({
                             <span class="deliverable-item-size">{formatByteSize(item.sizeBytes)}</span>
                           )}
                         </button>
-                        {isLocal && !itemMissingServer && (
+                        {(showLocalBtns || Boolean(onQuote)) && (
                           <div class="deliverable-item-btns">
-                            {item.kind === DELIVERABLE_ITEM_KINDS.LOCAL_FILE && (
+                            {onQuote && (
+                              <button
+                                type="button"
+                                class="deliverable-mini-btn"
+                                data-testid="deliverable-item-quote-btn"
+                                disabled={!itemQuotable}
+                                title={t('deliverables.quoteItem')}
+                                aria-label={t('deliverables.quoteItem')}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  if (!itemQuotable) return;
+                                  const text = formatDeliverableItemQuote(item, rec, quoteCtx);
+                                  if (!text) return;
+                                  onQuote(text);
+                                  onExpandedChange(false);
+                                }}
+                              >💬</button>
+                            )}
+                            {showLocalBtns && item.kind === DELIVERABLE_ITEM_KINDS.LOCAL_FILE && (
                               <button
                                 type="button"
                                 class="deliverable-mini-btn"
@@ -465,13 +940,15 @@ export function DeliverablesBar({
                                 onClick={() => onOpenItem(item, rec, 'download')}
                               >⬇</button>
                             )}
-                            <button
-                              type="button"
-                              class="deliverable-mini-btn"
-                              title={t('deliverables.revealInFolder')}
-                              aria-label={t('deliverables.revealInFolder')}
-                              onClick={() => onOpenItem(item, rec, 'reveal')}
-                            >📂</button>
+                            {showLocalBtns && (
+                              <button
+                                type="button"
+                                class="deliverable-mini-btn"
+                                title={t('deliverables.revealInFolder')}
+                                aria-label={t('deliverables.revealInFolder')}
+                                onClick={() => onOpenItem(item, rec, 'reveal')}
+                              >📂</button>
+                            )}
                           </div>
                         )}
                       </li>
@@ -499,6 +976,24 @@ export function DeliverablesBar({
             </div>
 
             <div class="deliverables-card-actions">
+              {onQuote && (
+                <button
+                  type="button"
+                  class="deliverable-action-btn"
+                  data-testid="deliverable-quote-btn"
+                  disabled={!cardQuotable}
+                  title={t('deliverables.quoteDeliverable')}
+                  onClick={() => {
+                    if (!cardQuotable) return;
+                    const text = formatDeliverableQuote(rec, quoteCtx);
+                    if (!text) return;
+                    onQuote(text);
+                    onExpandedChange(false);
+                  }}
+                >
+                  💬 {t('common.quote')}
+                </button>
+              )}
               {canJump && (
                 <button
                   type="button"
@@ -604,38 +1099,16 @@ export function DeliverablesBar({
     );
   };
 
-  return (
-    <section
-      ref={barRef}
-      class={`deliverables-bar${expanded ? ' expanded' : ''}`}
+  const panelNode = expanded ? (
+    <div
+      ref={panelRef}
+      class={`deliverables-panel${useDesktopPortal ? ' is-desktop-portal' : ''}`}
+      data-testid="deliverables-panel"
+      role="dialog"
       aria-label={t('deliverables.title')}
+      onClick={(e) => e.stopPropagation()}
     >
-      <button
-        type="button"
-        class="deliverables-trigger"
-        data-testid="deliverables-trigger"
-        aria-expanded={expanded}
-        aria-label={t('deliverables.summary', { count: counts.total })}
-        title={t('deliverables.summary', { count: counts.total })}
-        onClick={() => onExpandedChange(!expanded)}
-      >
-        <span class="deliverables-trigger-icon" aria-hidden="true">📦</span>
-        {supText && (
-          <sup class="deliverables-count-sup" data-testid="deliverables-count-sup">
-            {supText}
-          </sup>
-        )}
-      </button>
-
-      {expanded && (
-        <div
-          class="deliverables-panel"
-          data-testid="deliverables-panel"
-          role="dialog"
-          aria-label={t('deliverables.title')}
-          onClick={(e) => e.stopPropagation()}
-        >
-          <div class="deliverables-panel-head">
+      <div class="deliverables-panel-head">
             <strong>{t('deliverables.title')}</strong>
             <div class="deliverables-panel-head-actions">
               <button
@@ -682,74 +1155,76 @@ export function DeliverablesBar({
             </button>
           </div>
 
-          <div class="deliverables-filters">
-            <input
-              type="search"
-              value={query}
-              onInput={(e) => onQueryChange((e.currentTarget as HTMLInputElement).value)}
-              placeholder={t('deliverables.searchPlaceholder')}
-              aria-label={t('deliverables.searchLabel')}
-            />
-            <select
-              value={category}
-              onInput={(e) => onCategoryChange((e.currentTarget as HTMLSelectElement).value as DeliverableFilterCategory)}
-              aria-label={t('deliverables.categoryLabel')}
-            >
-              {DELIVERABLE_FILTER_CATEGORY_LIST.map((cat) => (
-                <option key={cat} value={cat}>
-                  {t(`deliverables.cat_${cat}`)}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          {error && (
-            <button type="button" class="deliverables-error" onClick={onDismissError}>
-              {t('deliverables.requestFailed')}
-            </button>
-          )}
-          {actionNotice && (
-            <button type="button" class="deliverables-notice" onClick={onDismissNotice}>
-              {actionNotice}
-            </button>
-          )}
-
-          {focusDeliverableId && !focusedInCurrentPage && (
-            <div class="deliverables-focused-section" data-testid="deliverables-focused-section">
-              <div class="deliverables-focused-head">
-                <span>{t('deliverables.focusCardTitle')}</span>
-                <button
-                  type="button"
-                  class="deliverable-action-btn"
-                  onClick={() => {
-                    setFocusedRecord(null);
-                    setFocusNotFound(false);
-                    onClearFocus?.();
-                  }}
-                >
-                  {t('deliverables.backToList')}
-                </button>
-              </div>
-              {focusLoading && (
-                <div class="deliverables-empty">{t('common.loading')}</div>
-              )}
-              {!focusLoading && focusNotFound && (
-                <div class="deliverables-empty">{t('deliverables.focusNotFound')}</div>
-              )}
-              {!focusLoading && focusedRecord && renderCard(focusedRecord, true)}
+          <div class="deliverables-scroll-body">
+            <div class="deliverables-filters">
+              <input
+                type="search"
+                value={query}
+                onInput={(e) => onQueryChange((e.currentTarget as HTMLInputElement).value)}
+                placeholder={t('deliverables.searchPlaceholder')}
+                aria-label={t('deliverables.searchLabel')}
+              />
+              <select
+                value={category}
+                onInput={(e) => onCategoryChange((e.currentTarget as HTMLSelectElement).value as DeliverableFilterCategory)}
+                aria-label={t('deliverables.categoryLabel')}
+              >
+                {DELIVERABLE_FILTER_CATEGORY_LIST.map((cat) => (
+                  <option key={cat} value={cat}>
+                    {t(`deliverables.cat_${cat}`)}
+                  </option>
+                ))}
+              </select>
             </div>
-          )}
 
-          <div class="deliverables-list">
-            {loading && items.length === 0 ? (
-              <div class="deliverables-empty">{t('common.loading')}</div>
-            ) : items.length === 0 ? (
-              <div class="deliverables-empty">
-                {t(filtersActive ? 'deliverables.noMatches' : 'deliverables.empty')}
-              </div>
-            ) : (
-              items.map((rec) => renderCard(rec))
+            {error && (
+              <button type="button" class="deliverables-error" onClick={onDismissError}>
+                {t('deliverables.requestFailed')}
+              </button>
             )}
+            {actionNotice && (
+              <button type="button" class="deliverables-notice" onClick={onDismissNotice}>
+                {actionNotice}
+              </button>
+            )}
+
+            {focusDeliverableId && !focusedInCurrentPage && (
+              <div class="deliverables-focused-section" data-testid="deliverables-focused-section">
+                <div class="deliverables-focused-head">
+                  <span>{t('deliverables.focusCardTitle')}</span>
+                  <button
+                    type="button"
+                    class="deliverable-action-btn"
+                    onClick={() => {
+                      setFocusedRecord(null);
+                      setFocusNotFound(false);
+                      onClearFocus?.();
+                    }}
+                  >
+                    {t('deliverables.backToList')}
+                  </button>
+                </div>
+                {focusLoading && (
+                  <div class="deliverables-empty">{t('common.loading')}</div>
+                )}
+                {!focusLoading && focusNotFound && (
+                  <div class="deliverables-empty">{t('deliverables.focusNotFound')}</div>
+                )}
+                {!focusLoading && focusedRecord && renderCard(focusedRecord, true)}
+              </div>
+            )}
+
+            <div class="deliverables-list">
+              {loading && items.length === 0 ? (
+                <div class="deliverables-empty">{t('common.loading')}</div>
+              ) : items.length === 0 ? (
+                <div class="deliverables-empty">
+                  {t(filtersActive ? 'deliverables.noMatches' : 'deliverables.empty')}
+                </div>
+              ) : (
+                items.map((rec) => renderCard(rec))
+              )}
+            </div>
           </div>
 
           <div class="deliverables-pagination" data-testid="deliverables-pagination">
@@ -792,9 +1267,34 @@ export function DeliverablesBar({
             <span class="deliverables-total-count">
               {t('deliverables.totalCount', { count: total })}
             </span>
-          </div>
-        </div>
-      )}
+      </div>
+    </div>
+  ) : null;
+
+  return (
+    <section
+      ref={barRef}
+      class={`deliverables-bar${expanded ? ' expanded' : ''}`}
+      aria-label={t('deliverables.title')}
+    >
+      <button
+        type="button"
+        class="deliverables-trigger"
+        data-testid="deliverables-trigger"
+        aria-expanded={expanded}
+        aria-label={t('deliverables.summary', { count: badgeCount })}
+        title={t('deliverables.summary', { count: badgeCount })}
+        onClick={() => onExpandedChange(!expanded)}
+      >
+        <span class="deliverables-trigger-icon" aria-hidden="true">📦</span>
+        {supText && (
+          <sup class="deliverables-count-sup" data-testid="deliverables-count-sup">
+            {supText}
+          </sup>
+        )}
+      </button>
+
+      {useDesktopPortal ? createPortal(panelNode, document.body) : panelNode}
     </section>
   );
 }

@@ -35,7 +35,16 @@ import { ChatDeliverableBookmarkContext } from '../src/chat-path-actions.js';
 import { ChatMarkdown } from '../src/components/ChatMarkdown.js';
 import { localDeliverablePathLookupKey, useDeliverables } from '../src/hooks/useDeliverables.js';
 import { inspectLocalPathMetadata } from '../src/util/deliverable-file-download.js';
+import {
+  formatDeliverableItemQuote,
+  formatDeliverableQuote,
+  isDeliverableItemQuotable,
+  isDeliverableQuotable,
+} from '../src/util/deliverable-quote.js';
 import { ChatView } from '../src/components/ChatView.js';
+import { __resetRunKeysForTests } from '../src/components/chat-run-keys.js';
+import { domNodeToPlainText } from '../src/util/dom-to-text.js';
+import { TASK_PAIR_TIMELINE_EVENT } from '@shared/task-pair.js';
 import type { TimelineEvent, WsClient } from '../src/ws-client.js';
 
 const showToolCallsPref = vi.hoisted(() => ({ value: true }));
@@ -470,18 +479,324 @@ describe('DeliverablesBar', () => {
     onClearFocus: vi.fn(),
   });
 
-  it('hides superscript at 0 and displays 99+ above 99', () => {
+  it('orders scope tabs SESSION-first, defaults badge to currentSession, and falls back to total without sessionName', () => {
     const props = baseProps();
     const view0 = render(h(DeliverablesBar, props));
     expect(view0.queryByTestId('deliverables-count-sup')).toBeNull();
     cleanup();
 
-    const view99 = render(h(DeliverablesBar, { ...props, counts: { total: 99, pinned: 0, currentSession: 0 } }));
+    const viewSessionCount = render(h(DeliverablesBar, {
+      ...props,
+      expanded: true,
+      scope: DELIVERABLE_SCOPES.SESSION,
+      counts: { total: 42, pinned: 1, currentSession: 7 },
+    }));
+    expect(viewSessionCount.getByTestId('deliverables-count-sup').textContent).toBe('7');
+    const tabLabels = viewSessionCount.getAllByRole('tab').map((el) => el.textContent);
+    expect(tabLabels).toEqual([
+      'deliverables.scope_session',
+      'deliverables.scope_project',
+      'deliverables.scope_server',
+      'deliverables.scope_all',
+    ]);
+    expect(viewSessionCount.getAllByRole('tab')[0]!.getAttribute('aria-selected')).toBe('true');
+    cleanup();
+
+    const view99 = render(h(DeliverablesBar, { ...props, counts: { total: 150, pinned: 0, currentSession: 99 } }));
     expect(view99.getByTestId('deliverables-count-sup').textContent).toBe('99');
     cleanup();
 
-    const view100 = render(h(DeliverablesBar, { ...props, counts: { total: 100, pinned: 0, currentSession: 0 } }));
+    const view100 = render(h(DeliverablesBar, { ...props, counts: { total: 150, pinned: 0, currentSession: 100 } }));
     expect(view100.getByTestId('deliverables-count-sup').textContent).toBe('99+');
+    cleanup();
+
+    // Without currentSessionName, badge falls back to counts.total
+    const viewNoSession = render(h(DeliverablesBar, {
+      ...props,
+      currentSessionName: null,
+      counts: { total: 12, pinned: 0, currentSession: 0 },
+    }));
+    expect(viewNoSession.getByTestId('deliverables-count-sup').textContent).toBe('12');
+  });
+
+  it('clamps --deliverables-panel-max-h to the visible .chat-main and visualViewport bounds on mobile, and cleans up on close/unmount', () => {
+    const props = baseProps();
+    const wrapper = document.createElement('div');
+    wrapper.className = 'chat-main';
+    document.body.appendChild(wrapper);
+
+    const origRect = Element.prototype.getBoundingClientRect;
+    const origVV = Object.getOwnPropertyDescriptor(window, 'visualViewport');
+    const origInnerWidth = Object.getOwnPropertyDescriptor(window, 'innerWidth');
+    const vvListeners = new Map<string, Set<EventListener>>();
+    const mockVV = {
+      height: 700,
+      width: 390,
+      offsetTop: 0,
+      offsetLeft: 0,
+      addEventListener: vi.fn((type: string, cb: EventListener) => {
+        if (!vvListeners.has(type)) vvListeners.set(type, new Set());
+        vvListeners.get(type)!.add(cb);
+      }),
+      removeEventListener: vi.fn((type: string, cb: EventListener) => {
+        vvListeners.get(type)?.delete(cb);
+      }),
+    };
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+    Object.defineProperty(window, 'visualViewport', { configurable: true, value: mockVV });
+
+    let containerBottom = 560;
+    Element.prototype.getBoundingClientRect = function mockGetRect() {
+      if (this === wrapper) {
+        return { top: 107, left: 0, right: 390, bottom: containerBottom, width: 390, height: containerBottom - 107, x: 0, y: 107, toJSON: () => {} } as DOMRect;
+      }
+      if ((this as HTMLElement).classList?.contains('deliverables-panel')) {
+        return { top: 147, left: 8, right: 382, bottom: 547, width: 374, height: 400, x: 8, y: 147, toJSON: () => {} } as DOMRect;
+      }
+      return origRect.call(this);
+    };
+
+    try {
+      const view = render(h(DeliverablesBar, { ...props, expanded: true }), { container: wrapper });
+      const panel = view.getByTestId('deliverables-panel') as HTMLElement;
+      expect(panel.classList.contains('is-desktop-portal')).toBe(false);
+      expect(panel.parentElement).not.toBe(document.body);
+      // min(560, 700) - 147 - 8 = 405
+      expect(panel.style.getPropertyValue('--deliverables-panel-max-h')).toBe('405px');
+
+      // Keyboard opens -> visualViewport shrinks to 310px -> clamps tightly and enters compact mode
+      mockVV.height = 310;
+      for (const cb of vvListeners.get('resize') ?? []) cb(new Event('resize'));
+      // min(560, 310) - 147 - 8 = 155
+      expect(panel.style.getPropertyValue('--deliverables-panel-max-h')).toBe('155px');
+      expect(panel.classList.contains('is-compact')).toBe(true);
+
+      // 125% UI zoom (Chromium-scaled visual DOMRects): convert visual px back to layout px (no double-scaling)
+      document.documentElement.style.setProperty('--imcodes-ui-zoom', '1.25');
+      mockVV.height = 700;
+      containerBottom = 700;
+      window.dispatchEvent(new Event('imcodes:uiScaleChanged'));
+      // (700 / 1.25) - (147 / 1.25) - 8 = 560 - 117.6 - 8 = 434.4 -> floor 434px
+      expect(panel.style.getPropertyValue('--deliverables-panel-max-h')).toBe('434px');
+      expect(panel.classList.contains('is-compact')).toBe(false);
+
+      // WebKit-style unzoomed DOMRects (offsetHeight matches rect.height while zoom === 1.25)
+      Object.defineProperty(panel, 'offsetHeight', { configurable: true, value: 400 });
+      mockVV.height = 310;
+      for (const cb of vvListeners.get('resize') ?? []) cb(new Event('resize'));
+      // min(700, 310 / 1.25=248) - 147 - 8 = 93px
+      expect(panel.style.getPropertyValue('--deliverables-panel-max-h')).toBe('93px');
+      expect(panel.classList.contains('is-compact')).toBe(true);
+      document.documentElement.style.removeProperty('--imcodes-ui-zoom');
+
+      // Closing clears the inline CSS variable, compact flag, and removes visualViewport listeners
+      view.rerender(h(DeliverablesBar, { ...props, expanded: false }));
+      expect(panel.style.getPropertyValue('--deliverables-panel-max-h')).toBe('');
+      expect(panel.classList.contains('is-compact')).toBe(false);
+      expect(mockVV.removeEventListener).toHaveBeenCalled();
+
+      view.unmount();
+    } finally {
+      document.documentElement.style.removeProperty('--imcodes-ui-zoom');
+      Element.prototype.getBoundingClientRect = origRect;
+      if (origVV) Object.defineProperty(window, 'visualViewport', origVV);
+      else delete (window as { visualViewport?: unknown }).visualViewport;
+      if (origInnerWidth) Object.defineProperty(window, 'innerWidth', origInnerWidth);
+      wrapper.remove();
+    }
+  });
+
+  it('portals wide full-height panel to document.body on desktop, handles zoom/interactions/resize/subcard isolation', () => {
+    const props = baseProps();
+    const wrapper = document.createElement('div');
+    wrapper.className = 'chat-main';
+    const titlebar = document.createElement('div');
+    titlebar.className = 'chat-titlebar';
+    wrapper.appendChild(titlebar);
+    document.body.appendChild(wrapper);
+
+    const origRect = Element.prototype.getBoundingClientRect;
+    const origVV = Object.getOwnPropertyDescriptor(window, 'visualViewport');
+    const origInnerWidth = Object.getOwnPropertyDescriptor(window, 'innerWidth');
+    const origInnerHeight = Object.getOwnPropertyDescriptor(window, 'innerHeight');
+    const mockVV = {
+      height: 800,
+      width: 1280,
+      offsetTop: 0,
+      offsetLeft: 0,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    };
+    Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 1280 });
+    Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: 800 });
+    Object.defineProperty(window, 'visualViewport', { configurable: true, value: mockVV });
+
+    let chatLeft = 240;
+    let chatRight = 1280;
+    let chatBottom = 720; // smaller than viewport to verify portal is NOT clamped to .chat-main bottom
+    let titlebarBottom = 40;
+    Element.prototype.getBoundingClientRect = function mockGetRect() {
+      if (this === wrapper) {
+        return { top: 0, left: chatLeft, right: chatRight, bottom: chatBottom, width: chatRight - chatLeft, height: chatBottom, x: chatLeft, y: 0, toJSON: () => {} } as DOMRect;
+      }
+      if (this === titlebar) {
+        return { top: 0, left: chatLeft, right: chatRight, bottom: titlebarBottom, width: chatRight - chatLeft, height: titlebarBottom, x: chatLeft, y: 0, toJSON: () => {} } as DOMRect;
+      }
+      if ((this as HTMLElement).classList?.contains('deliverables-panel')) {
+        return { top: titlebarBottom + 4, left: chatLeft + 8, right: chatRight - 8, bottom: 788, width: chatRight - chatLeft - 16, height: 788 - titlebarBottom - 4, x: chatLeft + 8, y: titlebarBottom + 4, toJSON: () => {} } as DOMRect;
+      }
+      return origRect.call(this);
+    };
+
+    try {
+      const view = render(h(DeliverablesBar, { ...props, expanded: true }), {
+        container: titlebar,
+        baseElement: document.body,
+      });
+      let panel = view.getByTestId('deliverables-panel') as HTMLElement;
+      expect(titlebar.querySelector('[data-testid="deliverables-panel"]')).toBeNull();
+      expect(panel.parentElement).toBe(document.body);
+      expect(panel.classList.contains('is-desktop-portal')).toBe(true);
+      expect(panel.style.top).toBe('44px');
+      expect(panel.style.left).toBe('248px');
+      expect(panel.style.right).toBe('auto');
+      // Capped at 720px on wide screens (available chat width is 1024px)
+      expect(panel.style.width).toBe('720px');
+      // 800 - 44 - 12 = 744px (reaches viewport bottom, NOT clamped to chatBottom=720)
+      expect(panel.style.getPropertyValue('--deliverables-panel-max-h')).toBe('744px');
+
+      // Narrower desktop chat pane (520px wide -> 504px available) fits inside pane without overflow
+      chatRight = 760;
+      fireEvent(window, new Event('resize'));
+      expect(panel.style.left).toBe('248px');
+      expect(panel.style.width).toBe('504px');
+      chatRight = 1280;
+
+      // 125% zoom (Chromium-scaled rects): converts visual px back to layout px
+      document.documentElement.style.setProperty('--imcodes-ui-zoom', '1.25');
+      window.dispatchEvent(new Event('imcodes:uiScaleChanged'));
+      // top: round(40/1.25 + 4) = 36, left: round(240/1.25 + 8) = 200, right: round(1280/1.25 - 8) = 1016, available = 816 -> capped at 720
+      // vvBottomLayout = 800 / 1.25 = 640, maxH = floor(640 - 36 - 12) = 592
+      expect(panel.style.top).toBe('36px');
+      expect(panel.style.left).toBe('200px');
+      expect(panel.style.width).toBe('720px');
+      expect(panel.style.getPropertyValue('--deliverables-panel-max-h')).toBe('592px');
+      document.documentElement.style.removeProperty('--imcodes-ui-zoom');
+
+      // Click inside portaled panel keeps it open
+      fireEvent.click(panel.querySelector('.deliverables-panel-head')!);
+      expect(props.onExpandedChange).not.toHaveBeenCalled();
+
+      // Click on a detached node whose composedPath includes the portaled panel keeps it open
+      const detachedChild = document.createElement('button');
+      const pathClick = new MouseEvent('click', { bubbles: true });
+      Object.defineProperty(pathClick, 'composedPath', { value: () => [detachedChild, panel, document.body, document, window] });
+      document.dispatchEvent(pathClick);
+      expect(props.onExpandedChange).not.toHaveBeenCalled();
+
+      // Click outside both trigger and panel closes it
+      const outside = document.createElement('div');
+      document.body.appendChild(outside);
+      fireEvent.click(outside);
+      expect(props.onExpandedChange).toHaveBeenCalledWith(false);
+      outside.remove();
+
+      // Escape closes it
+      props.onExpandedChange.mockClear();
+      fireEvent.keyDown(document, { key: 'Escape' });
+      expect(props.onExpandedChange).toHaveBeenCalledWith(false);
+
+      // Resizing across 640px preserves search input focus, selection, and list scroll position
+      const origScrollHeightDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollHeight');
+      const origClientHeightDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientHeight');
+      Object.defineProperty(HTMLElement.prototype, 'scrollHeight', {
+        configurable: true,
+        get() { return (this as HTMLElement).classList?.contains('deliverables-list') ? 1000 : 0; },
+      });
+      Object.defineProperty(HTMLElement.prototype, 'clientHeight', {
+        configurable: true,
+        get() { return (this as HTMLElement).classList?.contains('deliverables-list') ? 400 : 0; },
+      });
+      try {
+        view.rerender(h(DeliverablesBar, { ...props, query: 'report', expanded: true }));
+        panel = view.getByTestId('deliverables-panel') as HTMLElement;
+        const desktopSearch = panel.querySelector('.deliverables-filters input[type="search"]') as HTMLInputElement;
+        desktopSearch.focus();
+        desktopSearch.setSelectionRange(2, 5);
+        const desktopList = panel.querySelector('.deliverables-list') as HTMLElement;
+        desktopList.scrollTop = 250;
+
+        // Desktop -> mobile
+        chatLeft = 0;
+        chatRight = 390;
+        mockVV.width = 390;
+        Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 390 });
+        fireEvent(window, new Event('resize'));
+        panel = view.getByTestId('deliverables-panel') as HTMLElement;
+        expect(panel.classList.contains('is-desktop-portal')).toBe(false);
+        expect(panel.parentElement).not.toBe(document.body);
+        expect(panel.style.top).toBe('');
+        expect(panel.style.left).toBe('');
+        expect(panel.style.width).toBe('');
+        const mobileSearch = panel.querySelector('.deliverables-filters input[type="search"]') as HTMLInputElement;
+        expect(mobileSearch.value).toBe('report');
+        expect(document.activeElement).toBe(mobileSearch);
+        expect(mobileSearch.selectionStart).toBe(2);
+        expect(mobileSearch.selectionEnd).toBe(5);
+        expect((panel.querySelector('.deliverables-list') as HTMLElement).scrollTop).toBe(250);
+
+        // Mobile -> desktop restores focus, selection, and scroll again
+        chatLeft = 240;
+        chatRight = 1280;
+        mockVV.width = 1280;
+        Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 1280 });
+        fireEvent(window, new Event('resize'));
+        panel = view.getByTestId('deliverables-panel') as HTMLElement;
+        expect(panel.classList.contains('is-desktop-portal')).toBe(true);
+        expect(panel.parentElement).toBe(document.body);
+        const restoredSearch = panel.querySelector('.deliverables-filters input[type="search"]') as HTMLInputElement;
+        expect(restoredSearch.value).toBe('report');
+        expect(document.activeElement).toBe(restoredSearch);
+        expect(restoredSearch.selectionStart).toBe(2);
+        expect(restoredSearch.selectionEnd).toBe(5);
+        expect((panel.querySelector('.deliverables-list') as HTMLElement).scrollTop).toBe(250);
+      } finally {
+        if (origScrollHeightDesc) Object.defineProperty(HTMLElement.prototype, 'scrollHeight', origScrollHeightDesc);
+        else delete (HTMLElement.prototype as { scrollHeight?: unknown }).scrollHeight;
+        if (origClientHeightDesc) Object.defineProperty(HTMLElement.prototype, 'clientHeight', origClientHeightDesc);
+        else delete (HTMLElement.prototype as { clientHeight?: unknown }).clientHeight;
+      }
+
+      // Closing clears inline vars and unmounts cleanly
+      view.rerender(h(DeliverablesBar, { ...props, expanded: false }));
+      expect(view.queryByTestId('deliverables-panel')).toBeNull();
+      view.unmount();
+
+      // Inside .subcard-preview / .subsession-window stays inline even on 1280px desktop
+      chatLeft = 240;
+      chatRight = 1280;
+      mockVV.width = 1280;
+      Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 1280 });
+      for (const hostCls of ['subcard-preview', 'subsession-window']) {
+        const subHost = document.createElement('div');
+        subHost.className = hostCls;
+        document.body.appendChild(subHost);
+        const subView = render(h(DeliverablesBar, { ...props, expanded: true }), { container: subHost });
+        const subPanel = subView.getByTestId('deliverables-panel') as HTMLElement;
+        expect(subPanel.classList.contains('is-desktop-portal'), hostCls).toBe(false);
+        expect(subPanel.parentElement, hostCls).not.toBe(document.body);
+        subView.unmount();
+        subHost.remove();
+      }
+    } finally {
+      document.documentElement.style.removeProperty('--imcodes-ui-zoom');
+      Element.prototype.getBoundingClientRect = origRect;
+      if (origVV) Object.defineProperty(window, 'visualViewport', origVV);
+      else delete (window as { visualViewport?: unknown }).visualViewport;
+      if (origInnerWidth) Object.defineProperty(window, 'innerWidth', origInnerWidth);
+      if (origInnerHeight) Object.defineProperty(window, 'innerHeight', origInnerHeight);
+      wrapper.remove();
+    }
   });
 
   it('fetches and displays focused deliverable when filtered out of current page and disables deleted-server items', async () => {
@@ -709,6 +1024,312 @@ describe('DeliverablesBar', () => {
     fireEvent.click(view.getByText('deliverables.pagePrev'));
     expect(props.onPageChange).toHaveBeenCalledWith(1);
   });
+
+  it('supports quoting whole deliverables and expanded sub-items, disables unsafe URLs, and hides quote controls without onQuote', () => {
+    const localItem = makeItem({
+      id: 'q_local',
+      kind: DELIVERABLE_ITEM_KINDS.LOCAL_FILE,
+      name: 'report.pdf',
+      targetPath: '/out/report.pdf',
+      serverId: 'srv_2',
+      serverName: 'Mac Mini',
+      note: 'Final PDF',
+    });
+    const deletedLocalItem = makeItem({
+      id: 'q_deleted',
+      kind: DELIVERABLE_ITEM_KINDS.LOCAL_FILE,
+      name: 'old.txt',
+      targetPath: '/out/old.txt',
+      serverId: null,
+      serverName: null,
+    });
+    const cloudDocItem = makeItem({
+      id: 'q_doc',
+      kind: DELIVERABLE_ITEM_KINDS.CLOUD_DOC,
+      name: 'Summary.docx',
+      targetPath: null,
+      cloudDocId: 'cdoc_xyz789',
+      mediaCategory: DELIVERABLE_MEDIA_CATEGORIES.CLOUD_DOC,
+    });
+    const safeUrlItem = makeItem({
+      id: 'q_url',
+      kind: DELIVERABLE_ITEM_KINDS.URL,
+      name: 'Docs',
+      targetPath: null,
+      targetUrl: 'https://example.com/docs',
+      mediaCategory: DELIVERABLE_MEDIA_CATEGORIES.URL,
+    });
+    const unsafeUrlItem = makeItem({
+      id: 'q_bad_url',
+      kind: DELIVERABLE_ITEM_KINDS.URL,
+      name: 'Evil Link',
+      targetPath: null,
+      targetUrl: 'javascript:alert(1)',
+      mediaCategory: DELIVERABLE_MEDIA_CATEGORIES.URL,
+    });
+    const bundle = makeDeliverable({
+      id: 'del_quote_bundle',
+      title: 'Release Bundle',
+      summary: 'All outputs',
+      serverId: 'srv_1',
+      items: [localItem, deletedLocalItem, cloudDocItem, safeUrlItem, unsafeUrlItem],
+    });
+    const singleBadUrl = makeDeliverable({
+      id: 'del_quote_bad',
+      title: 'Bad Single',
+      items: [unsafeUrlItem],
+    });
+
+    // Without onQuote, quote buttons are hidden
+    const noQuoteView = render(h(DeliverablesBar, {
+      ...baseProps(),
+      expanded: true,
+      items: [bundle],
+    }));
+    expect(noQuoteView.queryAllByTestId('deliverable-quote-btn')).toHaveLength(0);
+    cleanup();
+
+    const onQuote = vi.fn();
+    const onExpandedChange = vi.fn();
+    const view = render(h(DeliverablesBar, {
+      ...baseProps(),
+      expanded: true,
+      currentServerId: 'srv_1',
+      servers: [
+        { id: 'srv_1', name: 'Local', online: true },
+        { id: 'srv_2', name: 'Mac Mini', online: true },
+      ],
+      items: [bundle, singleBadUrl],
+      onQuote,
+      onExpandedChange,
+    }));
+
+    const cardQuoteBtns = view.getAllByTestId('deliverable-quote-btn') as HTMLButtonElement[];
+    expect(cardQuoteBtns).toHaveLength(2);
+    expect(cardQuoteBtns[0]!.disabled).toBe(false);
+    expect(cardQuoteBtns[1]!.disabled).toBe(true);
+
+    // Whole bundle quote
+    fireEvent.click(cardQuoteBtns[0]!);
+    expect(onQuote).toHaveBeenCalledTimes(1);
+    const wholeText = onQuote.mock.calls[0]![0] as string;
+    expect(wholeText).toContain('Release Bundle');
+    expect(wholeText).toContain('All outputs');
+    expect(wholeText).toContain('[Mac Mini (srv_2)] /out/report.pdf — Final PDF');
+    expect(wholeText).toContain('- /out/old.txt');
+    expect(wholeText).not.toContain('[Local (srv_1)] /out/old.txt');
+    expect(wholeText).toContain('[CloudDoc: Summary.docx | id=cdoc_xyz789]');
+    expect(wholeText).toContain('Docs: https://example.com/docs');
+    expect(wholeText).not.toContain('javascript:');
+    expect(onExpandedChange).toHaveBeenCalledWith(false);
+
+    // Expand bundle and quote individual sub-items
+    fireEvent.click(view.getByText('deliverables.expandAll({"count":5})'));
+    const itemQuoteBtns = view.getAllByTestId('deliverable-item-quote-btn') as HTMLButtonElement[];
+    expect(itemQuoteBtns).toHaveLength(5);
+    expect(itemQuoteBtns[4]!.disabled).toBe(true);
+
+    onQuote.mockClear();
+    onExpandedChange.mockClear();
+    fireEvent.click(itemQuoteBtns[0]!);
+    expect(onQuote).toHaveBeenCalledWith('[Mac Mini (srv_2)] /out/report.pdf — Final PDF');
+    expect(onExpandedChange).toHaveBeenCalledWith(false);
+
+    onQuote.mockClear();
+    onExpandedChange.mockClear();
+    fireEvent.click(itemQuoteBtns[1]!);
+    expect(onQuote).toHaveBeenCalledWith('/out/old.txt');
+    expect(onExpandedChange).toHaveBeenCalledWith(false);
+
+    onQuote.mockClear();
+    onExpandedChange.mockClear();
+    fireEvent.click(itemQuoteBtns[2]!);
+    expect(onQuote).toHaveBeenCalledWith('[CloudDoc: Summary.docx | id=cdoc_xyz789]');
+    expect(onExpandedChange).toHaveBeenCalledWith(false);
+
+    onQuote.mockClear();
+    onExpandedChange.mockClear();
+    fireEvent.click(itemQuoteBtns[3]!);
+    expect(onQuote).toHaveBeenCalledWith('Docs: https://example.com/docs');
+    expect(onExpandedChange).toHaveBeenCalledWith(false);
+
+    // Clicking disabled unsafe URL item quote does nothing
+    onQuote.mockClear();
+    fireEvent.click(itemQuoteBtns[4]!);
+    expect(onQuote).not.toHaveBeenCalled();
+  });
+});
+
+describe('deliverable-quote helpers', () => {
+  it('formats local, cross-server, dir, CloudDoc, safe/unsafe URLs, and sanitizes control characters', () => {
+    const rec = makeDeliverable({
+      id: 'del_fmt',
+      title: 'Q4\nSummary',
+      summary: 'Final\tnumbers',
+      serverId: 'srv_1',
+    });
+    const localSame = makeItem({ id: 'f1', name: 'a.txt', targetPath: '/work/a.txt', serverId: 'srv_1' });
+    const localRemote = makeItem({ id: 'f2', name: 'b.txt', targetPath: '/work/b.txt', serverId: 'srv_2', serverName: null });
+    const localDir = makeItem({ id: 'f3', kind: DELIVERABLE_ITEM_KINDS.LOCAL_DIR, name: 'dist', targetPath: '/work/dist', serverId: 'srv_2', serverName: 'Builder' });
+    const deletedLocal = makeItem({ id: 'f4', name: 'gone.txt', targetPath: '/work/gone.txt', serverId: null, serverName: null });
+    const cloudDoc = makeItem({ id: 'f5', kind: DELIVERABLE_ITEM_KINDS.CLOUD_DOC, name: 'Plan.docx', targetPath: null, cloudDocId: 'cdoc_plan123', note: 'v2' });
+    const safeUrl = makeItem({ id: 'f6', kind: DELIVERABLE_ITEM_KINDS.URL, name: 'Preview', targetPath: null, targetUrl: 'https://example.com/p' });
+    const dataUrl = makeItem({ id: 'f7', kind: DELIVERABLE_ITEM_KINDS.URL, name: 'data:text/html,boom', targetPath: null, targetUrl: 'data:text/html,<script>1</script>' });
+
+    const ctx = { currentServerId: 'srv_1', resolveServerName: (id: string) => (id === 'srv_2' ? 'Build Host' : undefined) };
+    expect(formatDeliverableItemQuote(localSame, rec, ctx)).toBe('/work/a.txt');
+    expect(formatDeliverableItemQuote(localRemote, rec, ctx)).toBe('[Build Host (srv_2)] /work/b.txt');
+    expect(formatDeliverableItemQuote(localDir, rec, ctx)).toBe('[Builder (srv_2)] /work/dist');
+    expect(formatDeliverableItemQuote(deletedLocal, rec, ctx)).toBe('/work/gone.txt');
+    expect(formatDeliverableItemQuote(cloudDoc, rec, ctx)).toBe('[CloudDoc: Plan.docx | id=cdoc_plan123] — v2');
+    expect(formatDeliverableItemQuote(safeUrl, rec, ctx)).toBe('Preview: https://example.com/p');
+    expect(formatDeliverableItemQuote(dataUrl, rec, ctx)).toBe('');
+    expect(isDeliverableItemQuotable(dataUrl)).toBe(false);
+    expect(isDeliverableQuotable(makeDeliverable({ id: 'del_d', items: [dataUrl] }))).toBe(false);
+
+    // Single CloudDoc keeps canonical token intact and sanitizes title/summary newlines
+    const singleDocRec = makeDeliverable({ id: 'del_doc', title: 'Plan.docx', summary: 'One\nline', items: [cloudDoc] });
+    expect(formatDeliverableQuote(singleDocRec, ctx)).toBe('[CloudDoc: Plan.docx | id=cdoc_plan123] — v2\nOne line');
+
+    // Bundle skips unsafe item with unsafe name completely
+    const mixedBundle = makeDeliverable({ id: 'del_mix', title: 'Q4\nSummary', summary: 'Final\tnumbers', items: [localSame, dataUrl, cloudDoc] });
+    expect(formatDeliverableQuote(mixedBundle, ctx)).toBe(
+      'Q4 Summary\nFinal numbers\n- /work/a.txt\n- [CloudDoc: Plan.docx | id=cdoc_plan123] — v2',
+    );
+  });
+
+  it('preserves local paths with internal control characters reversibly and blocks unsafe URL schemes anywhere in display text', () => {
+    const rec = makeDeliverable({ id: 'del_edge', title: 'Preview (javascript:example)', summary: 'Note (vbscript:msgbox(1))', serverId: 'srv_1' });
+
+    // Local paths containing tab, newline, or surrounding quotes round-trip uniquely via JSON.parse
+    const tabPath = '/work/source\tartifact.txt';
+    const plainConcat = '/work/sourceartifact.txt';
+    const newlinePath = '/work/dir\nline2/report.txt';
+    const quotedPath = '"/work/source\\tartifact.txt"';
+
+    const tabQuoted = formatDeliverableItemQuote(
+      makeItem({ id: 'p1', name: 'artifact.txt', targetPath: tabPath, serverId: 'srv_2', serverName: 'srv_b' }),
+      rec,
+      { currentServerId: 'srv_1' },
+    );
+    expect(tabQuoted).toBe(`[srv_b (srv_2)] ${JSON.stringify(tabPath)}`);
+    expect(JSON.parse(tabQuoted.replace(/^\[srv_b \(srv_2\)\] /, ''))).toBe(tabPath);
+    expect(tabQuoted).not.toContain(plainConcat);
+
+    const plainQuoted = formatDeliverableItemQuote(
+      makeItem({ id: 'p2', name: 'sourceartifact.txt', targetPath: plainConcat, serverId: 'srv_2', serverName: 'srv_b' }),
+      rec,
+      { currentServerId: 'srv_1' },
+    );
+    expect(plainQuoted).toBe(`[srv_b (srv_2)] ${plainConcat}`);
+    expect(plainQuoted).not.toBe(tabQuoted);
+
+    const nlQuoted = formatDeliverableItemQuote(
+      makeItem({ id: 'p3', name: 'report.txt', targetPath: newlinePath, serverId: 'srv_2', serverName: null }),
+      rec,
+      { currentServerId: 'srv_1' },
+    );
+    expect(nlQuoted).toBe(`[srv_2] ${JSON.stringify(newlinePath)}`);
+    expect(JSON.parse(nlQuoted.replace(/^\[srv_2\] /, ''))).toBe(newlinePath);
+
+    const literalQuoted = formatDeliverableItemQuote(
+      makeItem({ id: 'p4', name: 'quoted', targetPath: quotedPath, serverId: 'srv_1' }),
+      rec,
+      { currentServerId: 'srv_1' },
+    );
+    expect(literalQuoted).toBe(JSON.stringify(quotedPath));
+    expect(JSON.parse(literalQuoted)).toBe(quotedPath);
+
+    // Unsafe schemes embedded with prefixes, parens, mixed case, or tab/zero-width obfuscation are stripped
+    const safeHttps = 'https://example.test/deliverable';
+    const unsafeDisplayNames = [
+      'Preview (javascript:example)',
+      'Docs [JAVASCRIPT:alert(1)]',
+      'Note (vbscript:msgbox(1))',
+      'Preview (data:text/html,<script>1</script>)',
+      'Preview (DATA:,hello)',
+      'Preview (data:)',
+      'Preview (java\tscript:void(0))',
+      'Preview (javascript\u200b:void(0))',
+    ];
+    for (const badName of unsafeDisplayNames) {
+      const urlItem = makeItem({
+        id: 'u_bad_name',
+        kind: DELIVERABLE_ITEM_KINDS.URL,
+        name: badName,
+        note: 'See (javascript:badnote)',
+        targetPath: null,
+        targetUrl: safeHttps,
+      });
+      expect(formatDeliverableItemQuote(urlItem, rec)).toBe(safeHttps);
+      const singleRec = makeDeliverable({ id: 'del_u', title: badName, summary: 'Click (data:text/html,x)', items: [urlItem] });
+      expect(formatDeliverableQuote(singleRec)).toBe(safeHttps);
+      const bundleRec = makeDeliverable({
+        id: 'del_ub',
+        title: badName,
+        summary: 'Safe summary',
+        items: [makeItem({ id: 'ok1', name: 'a.txt', targetPath: '/work/a.txt', serverId: 'srv_1' }), urlItem],
+      });
+      expect(formatDeliverableQuote(bundleRec)).toBe(`Safe summary\n- /work/a.txt\n- ${safeHttps}`);
+    }
+
+    // Legitimate display names remain intact
+    for (const goodName of ['Data: Q4 Metrics', 'JavaScript Guide', 'metadata:overview', 'API Reference: v2']) {
+      const urlItem = makeItem({
+        id: 'u_ok_name',
+        kind: DELIVERABLE_ITEM_KINDS.URL,
+        name: goodName,
+        targetPath: null,
+        targetUrl: safeHttps,
+      });
+      expect(formatDeliverableItemQuote(urlItem, rec)).toBe(`${goodName}: ${safeHttps}`);
+    }
+
+    // Empty-items deliverable with only unsafe title/summary is not quotable
+    expect(isDeliverableQuotable(makeDeliverable({ id: 'del_empty_bad', title: 'Preview (javascript:example)', summary: '', items: [] }))).toBe(false);
+
+    // URL targets with embedded LF, CR, or TAB (ignored by WHATWG URL parser) are rejected everywhere
+    const controlCharUrls = [
+      'https://example.test/ok\njavascript:alert(1)',
+      'https://example.test/ok\r\njavascript:alert(1)',
+      'https://example.test/ok\tjavascript:alert(1)',
+      'https://example.test/ok\rpath',
+    ];
+    for (const badTarget of controlCharUrls) {
+      const badControlUrlItem = makeItem({
+        id: 'u_ctrl',
+        kind: DELIVERABLE_ITEM_KINDS.URL,
+        name: 'Safe Label',
+        targetPath: null,
+        targetUrl: badTarget,
+      });
+      expect(isDeliverableItemQuotable(badControlUrlItem)).toBe(false);
+      expect(isDeliverableQuotable(makeDeliverable({ id: 'del_u_ctrl', items: [badControlUrlItem] }))).toBe(false);
+      const singleOut = formatDeliverableItemQuote(badControlUrlItem, rec);
+      expect(singleOut).toBe('Safe Label');
+      expect(singleOut).not.toMatch(/[\r\n\t]|javascript:/i);
+      const bundleOut = formatDeliverableQuote(makeDeliverable({
+        id: 'del_u_ctrl_b',
+        title: 'Mixed',
+        summary: '',
+        items: [makeItem({ id: 'ok_f', name: 'a.txt', targetPath: '/work/a.txt', serverId: 'srv_1' }), badControlUrlItem],
+      }));
+      expect(bundleOut).toBe('Mixed\n- /work/a.txt\n- Safe Label');
+      expect(bundleOut).not.toContain('https://example.test/ok');
+      expect(bundleOut).not.toMatch(/javascript:/i);
+    }
+
+    // Normal HTTPS URL remains intact and quotable
+    const validHttpsItem = makeItem({
+      id: 'u_valid',
+      kind: DELIVERABLE_ITEM_KINDS.URL,
+      name: 'Release Notes',
+      targetPath: null,
+      targetUrl: 'https://example.test/releases?v=1#top',
+    });
+    expect(isDeliverableItemQuotable(validHttpsItem)).toBe(true);
+    expect(formatDeliverableItemQuote(validHttpsItem, rec)).toBe('Release Notes: https://example.test/releases?v=1#top');
+  });
 });
 
 describe('DeliverableInlineCapsules', () => {
@@ -753,6 +1374,104 @@ describe('DeliverableInlineCapsules', () => {
 
     fireEvent.click(view.getByText(/deliverables\.collapse/));
     expect(view.queryByTestId('deliverable-expanded-card')).toBeNull();
+  });
+
+  it('supports quoting from collapsed capsules, expanded cards, and per-item rows while stopping propagation', () => {
+    const localItem = makeItem({ id: 'ci_1', name: 'build.zip', targetPath: '/out/build.zip', serverId: 'srv_1' });
+    const cloudDocItem = makeItem({
+      id: 'ci_2',
+      kind: DELIVERABLE_ITEM_KINDS.CLOUD_DOC,
+      name: 'Notes.docx',
+      targetPath: null,
+      cloudDocId: 'cdoc_notes1',
+      mediaCategory: DELIVERABLE_MEDIA_CATEGORIES.CLOUD_DOC,
+    });
+    const safeUrlItem = makeItem({
+      id: 'ci_3',
+      kind: DELIVERABLE_ITEM_KINDS.URL,
+      name: 'Demo',
+      targetPath: null,
+      targetUrl: 'https://example.com/demo',
+      mediaCategory: DELIVERABLE_MEDIA_CATEGORIES.URL,
+    });
+    const badUrlItem = makeItem({
+      id: 'ci_4',
+      kind: DELIVERABLE_ITEM_KINDS.URL,
+      name: 'Bad',
+      targetPath: null,
+      targetUrl: 'javascript:alert(1)',
+      mediaCategory: DELIVERABLE_MEDIA_CATEGORIES.URL,
+    });
+    const bundle = makeDeliverable({
+      id: 'del_cap_q',
+      title: 'Cap Bundle',
+      items: [localItem, cloudDocItem, safeUrlItem, badUrlItem],
+    });
+    const badSingle = makeDeliverable({
+      id: 'del_cap_bad',
+      title: 'Bad Cap',
+      items: [badUrlItem],
+    });
+
+    // Hidden when quote callbacks are omitted (e.g. preview mode)
+    const noQuote = render(h(DeliverableInlineCapsules, {
+      deliverables: [bundle],
+      onOpenItem: vi.fn(),
+      onTogglePin: vi.fn(),
+      onOpenInPanel: vi.fn(),
+    }));
+    expect(noQuote.queryAllByTestId('deliverable-capsule-quote-btn')).toHaveLength(0);
+    cleanup();
+
+    const parentClick = vi.fn();
+    const onQuoteDeliverable = vi.fn();
+    const onQuoteItem = vi.fn();
+    const wrapper = document.createElement('div');
+    wrapper.addEventListener('click', parentClick);
+    document.body.appendChild(wrapper);
+    try {
+      const view = render(h(DeliverableInlineCapsules, {
+        deliverables: [bundle, badSingle],
+        onOpenItem: vi.fn(),
+        onTogglePin: vi.fn(),
+        onOpenInPanel: vi.fn(),
+        onQuoteDeliverable,
+        onQuoteItem,
+      }), { container: wrapper });
+
+      const capQuoteBtns = view.getAllByTestId('deliverable-capsule-quote-btn') as HTMLButtonElement[];
+      expect(capQuoteBtns).toHaveLength(2);
+      expect(capQuoteBtns[0]!.disabled).toBe(false);
+      expect(capQuoteBtns[1]!.disabled).toBe(true);
+
+      fireEvent.click(capQuoteBtns[0]!);
+      expect(onQuoteDeliverable).toHaveBeenCalledWith(bundle);
+      expect(parentClick).not.toHaveBeenCalled();
+      // Should NOT have toggled expanded state
+      expect(view.queryByTestId('deliverable-expanded-card')).toBeNull();
+
+      // Expand and quote whole bundle + sub-items
+      fireEvent.click(view.getAllByTestId('deliverable-capsule')[0]!.querySelector('.deliverable-capsule-toggle')!);
+      const expandedQuoteBtn = view.getByTestId('deliverable-quote-btn') as HTMLButtonElement;
+      onQuoteDeliverable.mockClear();
+      fireEvent.click(expandedQuoteBtn);
+      expect(onQuoteDeliverable).toHaveBeenCalledWith(bundle);
+      expect(parentClick).not.toHaveBeenCalled();
+
+      const itemQuoteBtns = view.getAllByTestId('deliverable-item-quote-btn') as HTMLButtonElement[];
+      expect(itemQuoteBtns).toHaveLength(4);
+      expect(itemQuoteBtns[3]!.disabled).toBe(true);
+      fireEvent.click(itemQuoteBtns[1]!);
+      expect(onQuoteItem).toHaveBeenCalledWith(cloudDocItem, bundle);
+      expect(parentClick).not.toHaveBeenCalled();
+      fireEvent.click(itemQuoteBtns[2]!);
+      expect(onQuoteItem).toHaveBeenCalledWith(safeUrlItem, bundle);
+      onQuoteItem.mockClear();
+      fireEvent.click(itemQuoteBtns[3]!);
+      expect(onQuoteItem).not.toHaveBeenCalled();
+    } finally {
+      wrapper.remove();
+    }
   });
 });
 
@@ -810,7 +1529,7 @@ describe('ChatMarkdown deliverable bookmark action', () => {
 });
 
 describe('useDeliverables hook', () => {
-  it('loads all session pages past 200 items, clamps page after delete, and ignores stale disable/session writes', async () => {
+  it('defaults scope to SESSION (fallback ALL without sessionName), resets scope/page on window switch, loads all session pages past 200 items, clamps page after delete, and ignores stale disable/session writes', async () => {
     apiMocks.listDeliverables.mockImplementation(async (params: { scope?: string; page?: number }) => {
       if (params.scope === DELIVERABLE_SCOPES.SESSION) {
         const p = params.page ?? 1;
@@ -847,13 +1566,14 @@ describe('useDeliverables hook', () => {
     apiMocks.deleteDeliverable.mockResolvedValue(true);
 
     let hookApi!: ReturnType<typeof useDeliverables>;
-    function Harness({ enabled = true, sessionName = 'deck_demo_brain', refreshSignal = 'init' }: {
+    function Harness({ enabled = true, serverId = 'srv_1', sessionName = 'deck_demo_brain', refreshSignal = 'init' }: {
       enabled?: boolean;
-      sessionName?: string;
+      serverId?: string | null;
+      sessionName?: string | null;
       refreshSignal?: string;
     }) {
       hookApi = useDeliverables({
-        serverId: 'srv_1',
+        serverId,
         sessionName,
         projectDir: '/work',
         enabled,
@@ -863,12 +1583,16 @@ describe('useDeliverables hook', () => {
     }
 
     const view = render(h(Harness, {}));
-    await waitFor(() => expect(view.getByTestId('state').textContent).toBe('220:1:2'));
+    // Defaults to SESSION scope when sessionName is set.
+    expect(hookApi.scope).toBe(DELIVERABLE_SCOPES.SESSION);
+    await waitFor(() => expect(view.getByTestId('state').textContent).toBe('220:1:5'));
     // Deleted child sub-item on online parent must NOT pollute savedLocalPaths for parent server.
     expect(hookApi.savedLocalPaths.has(localDeliverablePathLookupKey('srv_1', '/work/deleted-child.pdf'))).toBe(false);
     expect(hookApi.savedLocalPaths.has(localDeliverablePathLookupKey('srv_1', '/work/s_5_0.pdf'))).toBe(true);
 
-    // Move to page 2 and delete last item -> page clamps back to 1.
+    // Switch to ALL scope (2 pages), move to page 2 and delete last item -> page clamps back to 1.
+    hookApi.setScope(DELIVERABLE_SCOPES.ALL);
+    await waitFor(() => expect(view.getByTestId('state').textContent).toBe('220:1:2'));
     hookApi.setPage(2);
     await waitFor(() => expect(view.getByTestId('state').textContent).toBe('220:2:2'));
     await hookApi.remove('panel_p2');
@@ -879,7 +1603,11 @@ describe('useDeliverables hook', () => {
     view.rerender(h(Harness, { refreshSignal: '10|r:evt_tool:ok:0:d:42' }));
     await waitFor(() => expect(apiMocks.listDeliverables.mock.calls.length).toBeGreaterThan(callsBefore), { timeout: 2_000 });
 
-    // Stale record response after session switch must not pollute the new session.
+    // Stale record response after session switch must not pollute the new session,
+    // and scope/page immediately reset to SESSION / 1 on window switch.
+    hookApi.setScope(DELIVERABLE_SCOPES.ALL);
+    hookApi.setPage(2);
+    await waitFor(() => expect(hookApi.scope).toBe(DELIVERABLE_SCOPES.ALL));
     let resolveRecord!: (v: unknown) => void;
     apiMocks.recordDeliverable.mockReturnValueOnce(new Promise((res) => { resolveRecord = res; }));
     const recordPromise = hookApi.record({
@@ -898,10 +1626,16 @@ describe('useDeliverables hook', () => {
       counts: { total: 0, pinned: 0, currentSession: 0 },
     });
     view.rerender(h(Harness, { sessionName: 'deck_other_brain' }));
+    expect(hookApi.scope).toBe(DELIVERABLE_SCOPES.SESSION);
+    expect(hookApi.page).toBe(1);
     await waitFor(() => expect(hookApi.sessionDeliverables).toHaveLength(0));
     resolveRecord({ deliverable: makeDeliverable({ id: 'old_rec', sessionName: 'deck_demo_brain' }), created: true });
     await recordPromise;
     expect(hookApi.sessionDeliverables.some((d) => d.id === 'old_rec')).toBe(false);
+
+    // Without sessionName, scope falls back to ALL.
+    view.rerender(h(Harness, { sessionName: null }));
+    expect(hookApi.scope).toBe(DELIVERABLE_SCOPES.ALL);
 
     // Disable cancels in-flight fetch response.
     let resolveSlow!: (v: unknown) => void;
@@ -919,6 +1653,115 @@ describe('useDeliverables hook', () => {
     await Promise.resolve();
     expect(hookApi.items).toHaveLength(0);
     expect(hookApi.sessionDeliverables).toHaveLength(0);
+  });
+
+  it('isolates scope, filters, page, items, and counts per window generation across A -> B -> A without leaking stale responses', async () => {
+    const deferredByKey: Record<string, Array<(v: unknown) => void>> = {};
+    const calls: Array<{ scope?: string; page?: number; sessionName?: string }> = [];
+    const queueDeferred = (key: string) => new Promise((resolve) => {
+      if (!deferredByKey[key]) deferredByKey[key] = [];
+      deferredByKey[key]!.push(resolve);
+    });
+    const resolveKey = (key: string, value: unknown) => {
+      for (const fn of deferredByKey[key] ?? []) fn(value);
+      deferredByKey[key] = [];
+    };
+
+    apiMocks.listDeliverables.mockImplementation((params: { scope?: string; page?: number; sessionName?: string }) => {
+      calls.push({ scope: params.scope, page: params.page, sessionName: params.sessionName });
+      const key = `${params.sessionName ?? ''}:${params.scope ?? ''}:${params.page ?? 0}`;
+      return queueDeferred(key);
+    });
+
+    let hookApi!: ReturnType<typeof useDeliverables>;
+    function Harness({ sessionName }: { sessionName: string }) {
+      hookApi = useDeliverables({
+        serverId: 'srv_1',
+        sessionName,
+        projectDir: '/work',
+        enabled: true,
+      });
+      return h('div', { 'data-testid': 'win-state' }, `${hookApi.scope}:${hookApi.page}:${hookApi.counts.currentSession}:${hookApi.items.map((i) => i.id).join(',')}`);
+    }
+
+    // 1. Window A starts at SESSION page 1, then user selects ALL page 2 with filters.
+    const view = render(h(Harness, { sessionName: 'deck_win_a' }));
+    await waitFor(() => expect(deferredByKey['deck_win_a:session:1']?.length).toBeGreaterThan(0));
+    resolveKey('deck_win_a:session:1', {
+      items: [makeDeliverable({ id: 'a_s1', sessionName: 'deck_win_a' })],
+      total: 27,
+      page: 1,
+      pageSize: 20,
+      totalPages: 2,
+      counts: { total: 27, pinned: 1, currentSession: 27 },
+    });
+    await waitFor(() => expect(hookApi.counts.currentSession).toBe(27));
+
+    hookApi.setScope(DELIVERABLE_SCOPES.ALL);
+    await waitFor(() => expect(hookApi.scope).toBe(DELIVERABLE_SCOPES.ALL));
+    hookApi.setCategory(DELIVERABLE_MEDIA_CATEGORIES.CODE);
+    hookApi.setPinnedOnly(true);
+    hookApi.setPage(2);
+    await waitFor(() => expect(hookApi.page).toBe(2));
+    await waitFor(() => expect(deferredByKey['deck_win_a:all:2']?.length).toBeGreaterThan(0));
+    resolveKey('deck_win_a:all:2', {
+      items: [makeDeliverable({ id: 'a_all_p2', sessionName: 'deck_win_a' })],
+      total: 27,
+      page: 2,
+      pageSize: 20,
+      totalPages: 2,
+      counts: { total: 27, pinned: 1, currentSession: 27 },
+    });
+    await waitFor(() => expect(hookApi.items.map((i) => i.id)).toEqual(['a_all_p2']));
+
+    // 2. Switch to Window B while B's response is still pending:
+    // scope/page/filters reset immediately and A's items/counts MUST NOT leak.
+    calls.length = 0;
+    view.rerender(h(Harness, { sessionName: 'deck_win_b' }));
+    expect(hookApi.scope).toBe(DELIVERABLE_SCOPES.SESSION);
+    expect(hookApi.page).toBe(1);
+    expect(hookApi.category).toBe('all');
+    expect(hookApi.pinnedOnly).toBe(false);
+    expect(hookApi.items).toHaveLength(0);
+    expect(hookApi.counts).toEqual({ total: 0, pinned: 0, currentSession: 0 });
+    expect(hookApi.loading).toBe(true);
+    await waitFor(() => {
+      expect(calls.some((c) => c.sessionName === 'deck_win_b' && c.scope === DELIVERABLE_SCOPES.SESSION && c.page === 1)).toBe(true);
+    });
+
+    // 3. Switch back to Window A WITHOUT touching B:
+    // A MUST NOT resurrect old ALL page 2 or old items/counts, and delayed B MUST be ignored.
+    view.rerender(h(Harness, { sessionName: 'deck_win_a' }));
+    expect(hookApi.scope).toBe(DELIVERABLE_SCOPES.SESSION);
+    expect(hookApi.page).toBe(1);
+    expect(hookApi.category).toBe('all');
+    expect(hookApi.pinnedOnly).toBe(false);
+    expect(hookApi.items).toHaveLength(0);
+    expect(hookApi.counts).toEqual({ total: 0, pinned: 0, currentSession: 0 });
+
+    resolveKey('deck_win_b:session:1', {
+      items: [makeDeliverable({ id: 'b_stale', sessionName: 'deck_win_b' })],
+      total: 99,
+      page: 1,
+      pageSize: 20,
+      totalPages: 2,
+      counts: { total: 99, pinned: 0, currentSession: 99 },
+    });
+    await Promise.resolve();
+    expect(hookApi.items).toHaveLength(0);
+    expect(hookApi.counts.currentSession).toBe(0);
+
+    await waitFor(() => expect(deferredByKey['deck_win_a:session:1']?.length).toBeGreaterThan(0));
+    resolveKey('deck_win_a:session:1', {
+      items: [makeDeliverable({ id: 'a_fresh', sessionName: 'deck_win_a' })],
+      total: 3,
+      page: 1,
+      pageSize: 20,
+      totalPages: 1,
+      counts: { total: 27, pinned: 1, currentSession: 3 },
+    });
+    await waitFor(() => expect(hookApi.items.map((i) => i.id)).toEqual(['a_fresh']));
+    expect(hookApi.counts.currentSession).toBe(3);
   });
 });
 
@@ -1046,8 +1889,8 @@ describe('ChatView deliverable entry-point integration', () => {
     expect(view.container.querySelector('[data-event-id="evt_a_8000"]')?.classList.contains('chat-pin-located')).toBe(false);
     const capsules = view.container.querySelectorAll('[data-testid="deliverable-capsule"]');
     expect(capsules).toHaveLength(1);
-    expect(view.container.querySelector('[data-event-id="evt_a_8000"]')?.closest('.chat-deliverable-host')?.querySelector('[data-testid="deliverable-capsule"]')).toBeNull();
-    expect(view.container.querySelector('[data-event-id="evt_a_1500"]')?.closest('.chat-deliverable-host')?.querySelector('[data-testid="deliverable-capsule"]')).not.toBeNull();
+    expect(view.container.querySelector('[data-event-id="evt_a_8000"]')?.closest('.chat-event.chat-assistant')?.querySelector('[data-testid="deliverable-capsule"]')).toBeNull();
+    expect(view.container.querySelector('[data-event-id="evt_a_1500"]')?.closest('.chat-event.chat-assistant')?.querySelector('[data-testid="deliverable-capsule"]')).not.toBeNull();
     expect(peekPendingDeliverableSourceJump()).toBeNull();
   });
 
@@ -1163,5 +2006,927 @@ describe('ChatView deliverable entry-point integration', () => {
       const capsule = view.container.querySelector('[data-testid="deliverable-capsule"]');
       expect(capsule?.textContent).toContain('Makefile');
     });
+  });
+
+  it('enables deliverables and inline capsule quoting independently when messagePinsEnabled is false (floating docs chat mode)', async () => {
+    const floatDoc = makeDeliverable({
+      id: 'del_float_1',
+      title: 'Float Spec.docx',
+      serverId: 'srv_1',
+      sessionName: 'deck_float',
+      sourceEventId: 'evt_float_1',
+      sourceEventTs: 20_000,
+      items: [makeItem({
+        id: 'fi_1',
+        kind: DELIVERABLE_ITEM_KINDS.CLOUD_DOC,
+        name: 'Float Spec.docx',
+        targetPath: null,
+        cloudDocId: 'cdoc_float123',
+        mediaCategory: DELIVERABLE_MEDIA_CATEGORIES.CLOUD_DOC,
+      })],
+    });
+    apiMocks.listDeliverables.mockResolvedValue({
+      items: [floatDoc],
+      total: 1,
+      page: 1,
+      pageSize: 50,
+      totalPages: 1,
+      counts: { total: 1, pinned: 0, currentSession: 1 },
+    });
+
+    const onQuote = vi.fn();
+    const events: TimelineEvent[] = [
+      {
+        eventId: 'evt_float_1',
+        type: 'assistant.text',
+        ts: 20_000,
+        epoch: 1,
+        seq: 1,
+        sessionId: 'deck_float',
+        source: 'daemon',
+        confidence: 'high',
+        payload: { text: 'Ready: [CloudDoc: Float Spec.docx | id=cdoc_float123]', streaming: false },
+      },
+    ];
+
+    const view = render(h(ChatView, {
+      events,
+      loading: false,
+      sessionId: 'deck_float',
+      serverId: 'srv_1',
+      workdir: '/project',
+      messagePinsEnabled: false,
+      deliverablesEnabled: true,
+      onQuote,
+    }));
+
+    // Pins stay hidden while deliverables trigger & inline capsule render
+    expect(view.queryByTestId('message-pins-trigger')).toBeNull();
+    expect(view.getByTestId('deliverables-trigger')).toBeTruthy();
+
+    const capQuoteBtn = await waitFor(() => view.getByTestId('deliverable-capsule-quote-btn'));
+    fireEvent.click(capQuoteBtn);
+    expect(onQuote).toHaveBeenCalledWith('[CloudDoc: Float Spec.docx | id=cdoc_float123]\nAll final artifacts');
+
+    // Expand inline capsule and quote from footer
+    onQuote.mockClear();
+    fireEvent.click(view.getByTestId('deliverable-capsule').querySelector('.deliverable-capsule-toggle')!);
+    fireEvent.click(view.getByTestId('deliverable-expanded-card').querySelector('[data-testid="deliverable-quote-btn"]')!);
+    expect(onQuote).toHaveBeenCalledWith('[CloudDoc: Float Spec.docx | id=cdoc_float123]\nAll final artifacts');
+  });
+
+  it('keeps pendingDeliverableSourceJump unconsumed while target ChatView is hidden and locates once visible becomes true', async () => {
+    const events: TimelineEvent[] = [
+      {
+        eventId: 'evt_hidden_src',
+        type: 'assistant.text',
+        ts: 30_000,
+        epoch: 1,
+        seq: 1,
+        sessionId: 'deck_hidden_target',
+        source: 'daemon',
+        confidence: 'high',
+        payload: { text: 'Located deliverable output', streaming: false },
+      },
+    ];
+    apiMocks.listDeliverables.mockResolvedValue({
+      items: [],
+      total: 0,
+      page: 1,
+      pageSize: 20,
+      totalPages: 1,
+      counts: { total: 0, pinned: 0, currentSession: 0 },
+    });
+
+    const view = render(h(ChatView, {
+      events,
+      loading: false,
+      visible: false,
+      sessionId: 'deck_hidden_target',
+      serverId: 'srv_1',
+      workdir: '/project',
+      messagePinsEnabled: true,
+    }));
+
+    const jumpReq = requestDeliverableSourceJump({
+      serverId: 'srv_1',
+      sessionName: 'deck_hidden_target',
+      eventId: 'evt_hidden_src',
+      eventTs: 30_000,
+      deliverableId: 'del_hidden_1',
+      source: DELIVERABLE_SOURCES.MANUAL,
+      recordCreatedAt: 30_500,
+    });
+
+    // While hidden, the pending jump must NOT be consumed or cleared.
+    await new Promise((r) => setTimeout(r, 40));
+    expect(peekPendingDeliverableSourceJump()?.requestId).toBe(jumpReq.requestId);
+    expect(view.container.querySelector('.chat-pin-located')).toBeNull();
+
+    // Once the kept-alive tab becomes visible, it consumes and highlights the source message.
+    view.rerender(h(ChatView, {
+      events,
+      loading: false,
+      visible: true,
+      sessionId: 'deck_hidden_target',
+      serverId: 'srv_1',
+      workdir: '/project',
+      messagePinsEnabled: true,
+    }));
+
+    await waitFor(() => {
+      const target = view.container.querySelector('[data-event-id="evt_hidden_src"]');
+      expect(target?.classList.contains('chat-pin-located')).toBe(true);
+    });
+    expect(peekPendingDeliverableSourceJump()).toBeNull();
+  });
+
+  it('forwards cross-server jump for a serverId absent from local deliverableServers instead of rejecting it as offline', async () => {
+    const sharedRec = makeDeliverable({
+      id: 'del_shared_remote',
+      serverId: 'srv_shared_remote',
+      serverName: 'Partner Box',
+      sessionName: 'deck_shared_b',
+      sourceEventId: 'evt_shared_remote_1',
+      sourceEventTs: 40_000,
+    });
+    apiMocks.listDeliverables.mockResolvedValue({
+      items: [sharedRec],
+      total: 1,
+      page: 1,
+      pageSize: 20,
+      totalPages: 1,
+      counts: { total: 1, pinned: 0, currentSession: 1 },
+    });
+
+    const view = render(h(ChatView, {
+      events: [],
+      loading: false,
+      visible: true,
+      sessionId: 'deck_alpha_brain',
+      serverId: 'srv_local',
+      workdir: '/project',
+      messagePinsEnabled: true,
+    }));
+
+    const trigger = await view.findByTestId('deliverables-trigger');
+    fireEvent.click(trigger);
+    const jumpBtn = await view.findByText('deliverables.jumpToSource');
+    fireEvent.click(jumpBtn);
+
+    await waitFor(() => {
+      expect(peekPendingDeliverableSourceJump()?.serverId).toBe('srv_shared_remote');
+    });
+    expect(peekPendingDeliverableSourceJump()?.sessionName).toBe('deck_shared_b');
+    expect(peekPendingDeliverableSourceJump()?.eventId).toBe('evt_shared_remote_1');
+    expect(view.container.textContent).not.toContain('deliverables.serverOffline');
+  });
+
+  it('skips redundant rerenders on initial disabled mount while still clearing loaded state when toggled off', async () => {
+    const rec = makeDeliverable({
+      id: 'del_toggle_off',
+      serverId: 'srv_1',
+      sessionName: 'deck_demo_brain',
+    });
+    apiMocks.listDeliverables.mockResolvedValue({
+      items: [rec],
+      total: 1,
+      page: 1,
+      pageSize: 20,
+      totalPages: 1,
+      counts: { total: 1, pinned: 0, currentSession: 1 },
+    });
+
+    let renders = 0;
+    let latest: ReturnType<typeof useDeliverables> | null = null;
+    function Harness({ enabled }: { enabled: boolean }) {
+      renders += 1;
+      latest = useDeliverables({ serverId: 'srv_1', sessionName: 'deck_demo_brain', enabled });
+      return h('div', { 'data-testid': 'count' }, String(latest.items.length));
+    }
+
+    const view = render(h(Harness, { enabled: false }));
+    await waitFor(() => expect(apiMocks.listDeliverables).not.toHaveBeenCalled());
+    // Initial mount with enabled=false must NOT trigger a second empty-state reset render.
+    expect(renders).toBe(1);
+    expect(latest!.items).toHaveLength(0);
+    expect(latest!.sessionDeliverables).toHaveLength(0);
+    expect(latest!.counts).toEqual({ total: 0, pinned: 0, currentSession: 0 });
+
+    // Enabling loads real items and counts.
+    view.rerender(h(Harness, { enabled: true }));
+    await waitFor(() => expect(latest!.items).toHaveLength(1));
+    expect(latest!.sessionDeliverables).toHaveLength(1);
+    expect(latest!.counts).toEqual({ total: 1, pinned: 0, currentSession: 1 });
+
+    // Disabling afterwards must still clear items, sessionDeliverables, and counts immediately.
+    view.rerender(h(Harness, { enabled: false }));
+    await waitFor(() => expect(latest!.items).toHaveLength(0));
+    expect(latest!.sessionDeliverables).toHaveLength(0);
+    expect(latest!.counts).toEqual({ total: 0, pinned: 0, currentSession: 0 });
+    expect(latest!.loading).toBe(false);
+    expect(latest!.error).toBeNull();
+  });
+
+  it('embeds mid-turn MCP deliverables (new empty eventId and historical mis-bound eventId) inside the final reply bubble and skips task-pair cards', async () => {
+    const t170118 = 1_735_117_278_000;
+    const t170200 = 1_735_117_320_000;
+    const t170300 = 1_735_117_380_000;
+    const t170400 = 1_735_117_440_000;
+    const t170900 = 1_735_117_740_000;
+    const t170905 = 1_735_117_745_000;
+
+    // Unit check: matching and jump resolution agree identically for both new empty-eventId
+    // and historical mis-bound MCP deliverables, skipping task-pair notification cards.
+    const anchorItems = [
+      { key: 'evt_prev_170118', type: 'assistant-block' as const, eventIds: ['evt_prev_170118'], ts: t170118 - 5_000, lastTs: t170118 },
+      { key: 'evt_tp_1', type: 'assistant-block' as const, eventIds: ['evt_tp_1'], isTaskPairNotification: true, ts: t170200, lastTs: t170200 },
+      { key: 'evt_tp_2', type: 'event' as const, eventId: 'evt_tp_2', eventType: TASK_PAIR_TIMELINE_EVENT, isTaskPairTimelineEvent: true, ts: t170300, lastTs: t170300 },
+      { key: 'evt_tp_3', type: 'assistant-block' as const, eventIds: ['evt_tp_3'], isTaskPairNotification: true, ts: t170400, lastTs: t170400 },
+      { key: 'evt_final_170905', type: 'assistant-block' as const, eventIds: ['evt_final_170905'], ts: t170905, lastTs: t170905 },
+    ];
+    const newMcp = makeDeliverable({
+      id: 'del_new_mcp',
+      title: 'Release APK',
+      source: DELIVERABLE_SOURCES.MCP,
+      sourceEventId: null,
+      sourceEventTs: t170900,
+      createdAt: t170900,
+    });
+    const historicalMisboundMcp = makeDeliverable({
+      id: 'del_hist_mcp',
+      title: 'Changelog PDF',
+      source: DELIVERABLE_SOURCES.MCP,
+      sourceEventId: 'evt_prev_170118',
+      sourceEventTs: t170118,
+      createdAt: t170900,
+    });
+    const manualOnOld = makeDeliverable({
+      id: 'del_manual_old',
+      title: 'Manual Old Bookmark',
+      source: DELIVERABLE_SOURCES.MANUAL,
+      sourceEventId: 'evt_prev_170118',
+      sourceEventTs: t170118,
+      createdAt: t170900,
+    });
+    const mapped = matchDeliverablesToTimelineItems(
+      [newMcp, historicalMisboundMcp, manualOnOld],
+      anchorItems,
+      'srv_1',
+      'deck_demo_brain',
+    );
+    expect(mapped.get('evt_final_170905')?.map((d) => d.id).sort()).toEqual(['del_hist_mcp', 'del_new_mcp']);
+    expect(mapped.get('evt_prev_170118')?.map((d) => d.id)).toEqual(['del_manual_old']);
+    expect(mapped.get('evt_tp_1')).toBeUndefined();
+    expect(mapped.get('evt_tp_2')).toBeUndefined();
+    expect(mapped.get('evt_tp_3')).toBeUndefined();
+    expect(resolveDeliverableAnchorTarget(newMcp, anchorItems, 'srv_1', 'deck_demo_brain')?.eventId).toBe('evt_final_170905');
+    expect(resolveDeliverableAnchorTarget(historicalMisboundMcp, anchorItems, 'srv_1', 'deck_demo_brain')?.eventId).toBe('evt_final_170905');
+    expect(resolveDeliverableAnchorTarget(manualOnOld, anchorItems, 'srv_1', 'deck_demo_brain')?.eventId).toBe('evt_prev_170118');
+
+    // Historical MCP deliverable pointing to a message with NO newer reply stays attached (never vanishes).
+    const loneHistoryItems = anchorItems.slice(0, 1);
+    const loneMapped = matchDeliverablesToTimelineItems([historicalMisboundMcp], loneHistoryItems, 'srv_1', 'deck_demo_brain');
+    expect(loneMapped.get('evt_prev_170118')?.map((d) => d.id)).toEqual(['del_hist_mcp']);
+
+    // Streaming reply immediately carries the mid-turn deliverable without jumping to the prior reply.
+    const streamingItems = [
+      anchorItems[0]!,
+      { key: 'evt_streaming_170905', type: 'assistant-block' as const, eventIds: ['evt_streaming_170905'], ts: t170905, lastTs: t170905 },
+    ];
+    expect(matchDeliverablesToTimelineItems([newMcp], streamingItems, 'srv_1', 'deck_demo_brain').get('evt_streaming_170905')?.map((d) => d.id)).toEqual(['del_new_mcp']);
+
+    // Full ChatView DOM verification (screenshot repro + bubble embedding + copy ignore + no-eventId jump button).
+    apiMocks.listDeliverables.mockResolvedValue({
+      items: [newMcp, historicalMisboundMcp],
+      total: 2,
+      page: 1,
+      pageSize: 20,
+      totalPages: 1,
+      counts: { total: 2, pinned: 0, currentSession: 2 },
+    });
+    const events: TimelineEvent[] = [
+      { eventId: 'evt_u_1', type: 'user.message', ts: t170118 - 10_000, source: 'user', confidence: 'high', payload: { text: 'Ship release' } },
+      { eventId: 'evt_prev_170118', type: 'assistant.text', ts: t170118, source: 'daemon', confidence: 'high', payload: { text: 'Earlier status update' } },
+      { eventId: 'evt_tp_1', type: TASK_PAIR_TIMELINE_EVENT, ts: t170200, source: 'daemon', confidence: 'high', payload: { taskId: 'tsk_1', verb: 'STARTED', title: 'Build APK' } },
+      { eventId: 'evt_tp_2', type: TASK_PAIR_TIMELINE_EVENT, ts: t170300, source: 'daemon', confidence: 'high', payload: { taskId: 'tsk_1', verb: 'PASS', title: 'Build APK' } },
+      { eventId: 'evt_tp_3', type: TASK_PAIR_TIMELINE_EVENT, ts: t170400, source: 'daemon', confidence: 'high', payload: { taskId: 'tsk_1', verb: 'DONE', title: 'Build APK' } },
+      { eventId: 'evt_final_170905', type: 'assistant.text', ts: t170905, source: 'daemon', confidence: 'high', payload: { text: 'Final delivery summary' } },
+    ];
+    const view = render(h(ChatView, {
+      events,
+      loading: false,
+      visible: true,
+      sessionId: 'deck_demo_brain',
+      serverId: 'srv_1',
+      workdir: '/project',
+      messagePinsEnabled: true,
+    }));
+
+    await waitFor(() => expect(view.container.querySelectorAll('[data-testid="deliverable-capsule"]')).toHaveLength(2));
+    const prevBubble = view.container.querySelector('[data-event-id="evt_prev_170118"]') as HTMLElement;
+    const finalBubble = view.container.querySelector('[data-event-id="evt_final_170905"]') as HTMLElement;
+    expect(prevBubble.querySelector('[data-testid="deliverable-capsule"]')).toBeNull();
+    expect(finalBubble.classList.contains('chat-assistant')).toBe(true);
+    const capsuleRow = finalBubble.querySelector('[data-testid="deliverable-capsule-row"]') as HTMLElement;
+    expect(capsuleRow).not.toBeNull();
+    expect(capsuleRow.classList.contains('is-embedded')).toBe(true);
+    expect(finalBubble.contains(capsuleRow)).toBe(true);
+    expect(finalBubble.querySelectorAll('[data-testid="deliverable-capsule"]')).toHaveLength(2);
+    // Copy text ignores embedded deliverable capsule labels/buttons.
+    const copied = domNodeToPlainText(finalBubble);
+    expect(copied).toContain('Final delivery summary');
+    expect(copied).not.toContain('Release APK');
+    expect(copied).not.toContain('Changelog PDF');
+
+    // No-sourceEventId MCP deliverable still exposes the jump button and highlights the final bubble.
+    fireEvent.click(await view.findByTestId('deliverables-trigger'));
+    const cards = await view.findAllByTestId('deliverables-card');
+    const newMcpCard = cards.find((card) => card.getAttribute('data-deliverable-id') === 'del_new_mcp')!;
+    const jumpBtn = Array.from(newMcpCard.querySelectorAll('button')).find((b) => b.textContent?.includes('deliverables.jumpToSource'))!;
+    expect(jumpBtn).toBeTruthy();
+    fireEvent.click(jumpBtn);
+    await waitFor(() => {
+      expect(finalBubble.classList.contains('chat-pin-located')).toBe(true);
+    });
+    expect(peekPendingDeliverableSourceJump()).toBeNull();
+  });
+
+  it('embeds user message deliverables inside .chat-event.chat-user and excludes them from copied text', async () => {
+    const userDeliv = makeDeliverable({
+      id: 'del_user_msg',
+      title: 'User Spec Sheet',
+      source: DELIVERABLE_SOURCES.MANUAL,
+      sourceEventId: 'evt_u_embed',
+      sourceEventTs: 50_000,
+      createdAt: 50_000,
+    });
+    apiMocks.listDeliverables.mockResolvedValue({
+      items: [userDeliv],
+      total: 1,
+      page: 1,
+      pageSize: 20,
+      totalPages: 1,
+      counts: { total: 1, pinned: 0, currentSession: 1 },
+    });
+    const events: TimelineEvent[] = [
+      { eventId: 'evt_u_embed', type: 'user.message', ts: 50_000, source: 'user', confidence: 'high', payload: { text: 'Please review this spec' } },
+    ];
+    const view = render(h(ChatView, {
+      events,
+      loading: false,
+      visible: true,
+      sessionId: 'deck_demo_brain',
+      serverId: 'srv_1',
+      workdir: '/project',
+      messagePinsEnabled: true,
+    }));
+
+    await waitFor(() => expect(view.container.querySelectorAll('[data-testid="deliverable-capsule"]')).toHaveLength(1));
+    const userBubble = view.container.querySelector('[data-event-id="evt_u_embed"]') as HTMLElement;
+    expect(userBubble.classList.contains('chat-user')).toBe(true);
+    const capsuleRow = userBubble.querySelector('[data-testid="deliverable-capsule-row"]') as HTMLElement;
+    expect(capsuleRow).not.toBeNull();
+    expect(capsuleRow.classList.contains('is-embedded')).toBe(true);
+    expect(userBubble.contains(capsuleRow)).toBe(true);
+    const copied = domNodeToPlainText(userBubble);
+    expect(copied).toContain('Please review this spec');
+    expect(copied).not.toContain('User Spec Sheet');
+  });
+
+  it('keeps timestamp-only MCP deliverables unattached until the streaming/final reply appears and honors 1500/1501ms boundary', async () => {
+    const baseItems = [
+      { key: 'u1', type: 'event' as const, eventId: 'evt_u1', eventType: 'user.message', ts: 1_000, lastTs: 1_000 },
+      { key: 'old', type: 'assistant-block' as const, eventIds: ['evt_old'], ts: 2_000, lastTs: 2_000 },
+      { key: 'tp1', type: 'assistant-block' as const, eventIds: ['evt_tp1'], isTaskPairNotification: true, ts: 3_000, lastTs: 3_000 },
+      { key: 'tp2', type: 'assistant-block' as const, eventIds: ['evt_tp2'], isTaskPairNotification: true, ts: 4_000, lastTs: 4_000 },
+      { key: 'tp3', type: 'assistant-block' as const, eventIds: ['evt_tp3'], isTaskPairNotification: true, ts: 5_000, lastTs: 5_000 },
+    ];
+    const mcpA = makeDeliverable({ id: 'd_9000', title: 'Pack A', source: DELIVERABLE_SOURCES.MCP, sourceEventId: null, sourceEventTs: 9_000, createdAt: 9_000 });
+    const mcpB = makeDeliverable({ id: 'd_9200', title: 'Pack B', source: DELIVERABLE_SOURCES.MCP, sourceEventId: null, sourceEventTs: 9_200, createdAt: 9_200 });
+
+    // Before final reply exists: both resolvers return empty/null (never flash on old reply).
+    expect(matchDeliverablesToTimelineItems([mcpA, mcpB], baseItems, 'srv_1', 'deck_demo_brain').size).toBe(0);
+    expect(resolveDeliverableAnchorTarget(mcpA, baseItems, 'srv_1', 'deck_demo_brain')).toBeNull();
+
+    // Exact 1500ms vs 1501ms tolerance boundary.
+    const cand1500 = [
+      ...baseItems,
+      { key: 'b_7500', type: 'assistant-block' as const, eventIds: ['evt_7500'], ts: 7_400, lastTs: 7_500 },
+      { key: 'b_10000', type: 'assistant-block' as const, eventIds: ['evt_10000'], ts: 10_000, lastTs: 10_000 },
+    ];
+    expect(matchDeliverablesToTimelineItems([mcpA], cand1500, 'srv_1', 'deck_demo_brain').get('b_7500')?.map((d) => d.id)).toEqual(['d_9000']);
+    expect(resolveDeliverableAnchorTarget(mcpA, cand1500, 'srv_1', 'deck_demo_brain')?.eventId).toBe('evt_7500');
+
+    const cand1501 = [
+      ...baseItems,
+      { key: 'b_7499', type: 'assistant-block' as const, eventIds: ['evt_7499'], ts: 7_400, lastTs: 7_499 },
+    ];
+    expect(matchDeliverablesToTimelineItems([mcpA], cand1501, 'srv_1', 'deck_demo_brain').size).toBe(0);
+    expect(resolveDeliverableAnchorTarget(mcpA, cand1501, 'srv_1', 'deck_demo_brain')).toBeNull();
+    const cand1501WithFinal = [
+      ...cand1501,
+      { key: 'b_10000', type: 'assistant-block' as const, eventIds: ['evt_10000'], ts: 10_000, lastTs: 10_000 },
+    ];
+    expect(matchDeliverablesToTimelineItems([mcpA], cand1501WithFinal, 'srv_1', 'deck_demo_brain').get('b_10000')?.map((d) => d.id)).toEqual(['d_9000']);
+
+    // Candidate ending at 8500 (within 1500ms of 9000) is selected consistently by both resolvers.
+    const cand8500 = [
+      ...baseItems,
+      { key: 'b_8500', type: 'assistant-block' as const, eventIds: ['evt_8500'], ts: 8_200, lastTs: 8_500 },
+      { key: 'b_10000', type: 'assistant-block' as const, eventIds: ['evt_10000'], ts: 10_000, lastTs: 10_000 },
+    ];
+    expect(matchDeliverablesToTimelineItems([mcpA], cand8500, 'srv_1', 'deck_demo_brain').get('b_8500')?.map((d) => d.id)).toEqual(['d_9000']);
+    expect(resolveDeliverableAnchorTarget(mcpA, cand8500, 'srv_1', 'deck_demo_brain')?.eventId).toBe('evt_8500');
+
+    // 3-stage real ChatView test: (1) old + task cards only -> (2) streaming=true -> (3) completed.
+    apiMocks.listDeliverables.mockResolvedValue({
+      items: [mcpA, mcpB],
+      total: 2,
+      page: 1,
+      pageSize: 20,
+      totalPages: 1,
+      counts: { total: 2, pinned: 0, currentSession: 2 },
+    });
+    const stage1Events: TimelineEvent[] = [
+      { eventId: 'evt_u1', type: 'user.message', ts: 1_000, source: 'user', confidence: 'high', payload: { text: 'Start' } },
+      { eventId: 'evt_old', type: 'assistant.text', ts: 2_000, source: 'daemon', confidence: 'high', payload: { text: 'Old reply' } },
+      { eventId: 'evt_tp1', type: TASK_PAIR_TIMELINE_EVENT, ts: 3_000, source: 'daemon', confidence: 'high', payload: { taskId: 'tsk_s', verb: 'STARTED', title: 'Job' } },
+      { eventId: 'evt_tp2', type: TASK_PAIR_TIMELINE_EVENT, ts: 4_000, source: 'daemon', confidence: 'high', payload: { taskId: 'tsk_s', verb: 'PASS', title: 'Job' } },
+      { eventId: 'evt_tp3', type: TASK_PAIR_TIMELINE_EVENT, ts: 5_000, source: 'daemon', confidence: 'high', payload: { taskId: 'tsk_s', verb: 'DONE', title: 'Job' } },
+    ];
+    const view = render(h(ChatView, {
+      events: stage1Events,
+      loading: false,
+      visible: true,
+      sessionId: 'deck_demo_brain',
+      serverId: 'srv_1',
+      workdir: '/project',
+      messagePinsEnabled: true,
+    }));
+    await waitFor(() => expect(apiMocks.listDeliverables).toHaveBeenCalled());
+    expect(view.container.querySelectorAll('[data-testid="deliverable-capsule"]')).toHaveLength(0);
+    expect(view.container.querySelector('[data-event-id="evt_old"]')?.querySelector('[data-testid="deliverable-capsule"]')).toBeNull();
+
+    // Stage 2: final reply starts streaming.
+    const stage2Events: TimelineEvent[] = [
+      ...stage1Events,
+      { eventId: 'evt_final_stream', type: 'assistant.text', ts: 10_000, source: 'daemon', confidence: 'high', payload: { text: 'Summary partial', streaming: true } },
+    ];
+    view.rerender(h(ChatView, {
+      events: stage2Events,
+      loading: false,
+      visible: true,
+      sessionId: 'deck_demo_brain',
+      serverId: 'srv_1',
+      workdir: '/project',
+      messagePinsEnabled: true,
+    }));
+    await waitFor(() => expect(view.container.querySelectorAll('[data-testid="deliverable-capsule"]')).toHaveLength(2));
+    const streamBubble = view.container.querySelector('[data-event-id="evt_final_stream"]') as HTMLElement;
+    expect(streamBubble.querySelectorAll('[data-testid="deliverable-capsule"]')).toHaveLength(2);
+    expect(view.container.querySelector('[data-event-id="evt_old"]')?.querySelector('[data-testid="deliverable-capsule"]')).toBeNull();
+
+    // Stage 3: final reply completes.
+    const stage3Events: TimelineEvent[] = [
+      ...stage1Events,
+      { eventId: 'evt_final_stream', type: 'assistant.text', ts: 10_000, source: 'daemon', confidence: 'high', payload: { text: 'Summary complete', streaming: false } },
+    ];
+    view.rerender(h(ChatView, {
+      events: stage3Events,
+      loading: false,
+      visible: true,
+      sessionId: 'deck_demo_brain',
+      serverId: 'srv_1',
+      workdir: '/project',
+      messagePinsEnabled: true,
+    }));
+    await waitFor(() => expect(view.container.querySelectorAll('[data-testid="deliverable-capsule"]')).toHaveLength(2));
+    const doneBubble = view.container.querySelector('[data-event-id="evt_final_stream"]') as HTMLElement;
+    expect(doneBubble.querySelectorAll('[data-testid="deliverable-capsule"]')).toHaveLength(2);
+  });
+
+  it('widens derived tail (>336 events), loads history by timestamp, handles no-match and cross-session jumps without sourceEventId', async () => {
+    // 1. >336 raw events already in eventsProp, target turn sits at the beginning outside default tail.
+    const targetRec = makeDeliverable({
+      id: 'del_long_ts',
+      title: 'Old Turn Pack',
+      source: DELIVERABLE_SOURCES.MCP,
+      sourceEventId: null,
+      sourceEventTs: 1_200,
+      createdAt: 1_200,
+    });
+    apiMocks.listDeliverables.mockResolvedValue({
+      items: [targetRec],
+      total: 1,
+      page: 1,
+      pageSize: 20,
+      totalPages: 1,
+      counts: { total: 1, pinned: 0, currentSession: 1 },
+    });
+    const oldTurn: TimelineEvent[] = [
+      { eventId: 'evt_old_u0', type: 'user.message', ts: 1_000, source: 'user', confidence: 'high', payload: { text: 'Old ask' } },
+      { eventId: 'evt_old_final', type: 'assistant.text', ts: 1_500, source: 'daemon', confidence: 'high', payload: { text: 'Old final answer' } },
+    ];
+    const recentNoise: TimelineEvent[] = Array.from({ length: 380 }, (_, idx) => ({
+      eventId: `evt_noise_${idx}`,
+      type: idx % 2 === 0 ? 'user.message' : 'assistant.text',
+      ts: 10_000 + idx * 100,
+      source: idx % 2 === 0 ? 'user' : 'daemon',
+      confidence: 'high',
+      payload: { text: `Noise ${idx}` },
+    }));
+    const longView = render(h(ChatView, {
+      events: [...oldTurn, ...recentNoise],
+      loading: false,
+      visible: true,
+      sessionId: 'deck_demo_brain',
+      serverId: 'srv_1',
+      workdir: '/project',
+      messagePinsEnabled: true,
+      hasOlderHistory: false,
+    }));
+    fireEvent.click(await longView.findByTestId('deliverables-trigger'));
+    const longJumpBtn = await longView.findByText('deliverables.jumpToSource');
+    fireEvent.click(longJumpBtn);
+    await waitFor(() => {
+      const target = longView.container.querySelector('[data-event-id="evt_old_final"]');
+      expect(target?.classList.contains('chat-pin-located')).toBe(true);
+    }, { timeout: 3_000 });
+    expect(longView.container.querySelector('[data-event-id="evt_old_final"]')?.querySelector('[data-testid="deliverable-capsule"]')).not.toBeNull();
+    expect(peekPendingDeliverableSourceJump()).toBeNull();
+    longView.unmount();
+
+    // 2. Truly unloaded history: calls onLoadMessageContext(null, anchorTs) once and locates after merge.
+    const onLoadMessageContext = vi.fn(async (eid: string | null, ts: number) => {
+      expect(eid).toBeNull();
+      expect(ts).toBe(1_200);
+      histView.rerender(h(ChatView, {
+        events: [...oldTurn, ...recentNoise.slice(0, 4)],
+        loading: false,
+        visible: true,
+        sessionId: 'deck_demo_brain',
+        serverId: 'srv_1',
+        workdir: '/project',
+        messagePinsEnabled: true,
+        hasOlderHistory: true,
+        onLoadMessageContext,
+      }));
+      return true;
+    });
+    const histView = render(h(ChatView, {
+      events: recentNoise.slice(0, 4),
+      loading: false,
+      visible: true,
+      sessionId: 'deck_demo_brain',
+      serverId: 'srv_1',
+      workdir: '/project',
+      messagePinsEnabled: true,
+      hasOlderHistory: true,
+      onLoadMessageContext,
+    }));
+    fireEvent.click(await histView.findByTestId('deliverables-trigger'));
+    fireEvent.click(await histView.findByText('deliverables.jumpToSource'));
+    await waitFor(() => expect(onLoadMessageContext).toHaveBeenCalledTimes(1));
+    await waitFor(() => {
+      expect(histView.container.querySelector('[data-event-id="evt_old_final"]')?.classList.contains('chat-pin-located')).toBe(true);
+    }, { timeout: 3_000 });
+    expect(peekPendingDeliverableSourceJump()).toBeNull();
+    histView.unmount();
+
+    // 3. No match on server: clears pending jump and shows locateFailed notice.
+    const failLoad = vi.fn(async () => false);
+    const missView = render(h(ChatView, {
+      events: recentNoise.slice(0, 4),
+      loading: false,
+      visible: true,
+      sessionId: 'deck_demo_brain',
+      serverId: 'srv_1',
+      workdir: '/project',
+      messagePinsEnabled: true,
+      hasOlderHistory: true,
+      onLoadMessageContext: failLoad,
+    }));
+    fireEvent.click(await missView.findByTestId('deliverables-trigger'));
+    fireEvent.click(await missView.findByText('deliverables.jumpToSource'));
+    await waitFor(() => expect(failLoad).toHaveBeenCalledTimes(1));
+    await waitFor(() => {
+      expect(missView.container.textContent).toContain('deliverables.locateFailed');
+    });
+    expect(peekPendingDeliverableSourceJump()).toBeNull();
+    missView.unmount();
+
+    // 4. Cross-session jump request with eventId: null clears by requestId on success.
+    requestDeliverableSourceJump({
+      serverId: 'srv_1',
+      sessionName: 'deck_demo_brain',
+      eventId: null,
+      eventTs: 1_200,
+      deliverableId: 'del_long_ts',
+      source: DELIVERABLE_SOURCES.MCP,
+      recordCreatedAt: 1_200,
+    });
+    const crossView = render(h(ChatView, {
+      events: oldTurn,
+      loading: false,
+      visible: true,
+      sessionId: 'deck_demo_brain',
+      serverId: 'srv_1',
+      workdir: '/project',
+      messagePinsEnabled: true,
+      hasOlderHistory: false,
+    }));
+    await waitFor(() => {
+      expect(crossView.container.querySelector('[data-event-id="evt_old_final"]')?.classList.contains('chat-pin-located')).toBe(true);
+    }, { timeout: 2_000 });
+    expect(peekPendingDeliverableSourceJump()).toBeNull();
+  });
+
+  it('locates and highlights a sliding merged assistant block whose leading event was dropped', async () => {
+    __resetRunKeysForTests();
+    const rec = makeDeliverable({
+      id: 'del_sliding_block',
+      title: 'Sliding Pack',
+      source: DELIVERABLE_SOURCES.MCP,
+      sourceEventId: null,
+      sourceEventTs: 1_005,
+      createdAt: 1_005,
+    });
+    apiMocks.listDeliverables.mockResolvedValue({
+      items: [rec],
+      total: 1,
+      page: 1,
+      pageSize: 20,
+      totalPages: 1,
+      counts: { total: 1, pinned: 0, currentSession: 1 },
+    });
+    const mk = (i: number): TimelineEvent => ({
+      eventId: `e${i}`,
+      type: 'assistant.text',
+      ts: 1_000 + i,
+      source: 'daemon',
+      confidence: 'high',
+      payload: { text: `chunk ${i}` },
+    });
+    const initial = [mk(0), mk(1), mk(2)];
+    const view = render(h(ChatView, {
+      events: initial,
+      loading: false,
+      visible: true,
+      sessionId: 'deck_demo_brain',
+      serverId: 'srv_1',
+      workdir: '/project',
+      messagePinsEnabled: true,
+      hasOlderHistory: false,
+    }));
+    await waitFor(() => expect(view.container.querySelector('[data-event-id="e0"]')).not.toBeNull());
+
+    // Drop oldest event `e0`: claimRunKey keeps item.key='e0', while DOM data-event-id shifts to 'e1'.
+    view.rerender(h(ChatView, {
+      events: [mk(1), mk(2)],
+      loading: false,
+      visible: true,
+      sessionId: 'deck_demo_brain',
+      serverId: 'srv_1',
+      workdir: '/project',
+      messagePinsEnabled: true,
+      hasOlderHistory: false,
+    }));
+    await waitFor(() => {
+      const shifted = view.container.querySelector('[data-event-id="e1"]');
+      expect(shifted?.querySelector('[data-testid="deliverable-capsule"]')).not.toBeNull();
+    });
+
+    fireEvent.click(await view.findByTestId('deliverables-trigger'));
+    fireEvent.click(await view.findByText('deliverables.jumpToSource'));
+    await waitFor(() => {
+      expect(view.container.querySelector('[data-event-id="e1"]')?.classList.contains('chat-pin-located')).toBe(true);
+    }, { timeout: 2_000 });
+    expect(peekPendingDeliverableSourceJump()).toBeNull();
+  });
+
+  it('survives streaming rerenders during timestamp-only context load, supports retries after false/reject, and ignores stale completions', async () => {
+    const recA = makeDeliverable({
+      id: 'del_race_a',
+      title: 'Race Pack A',
+      source: DELIVERABLE_SOURCES.MCP,
+      sourceEventId: null,
+      sourceEventTs: 1_200,
+      createdAt: 1_200,
+    });
+    const recB = makeDeliverable({
+      id: 'del_race_b',
+      title: 'Race Pack B',
+      source: DELIVERABLE_SOURCES.MCP,
+      sourceEventId: null,
+      sourceEventTs: 2_200,
+      createdAt: 2_200,
+    });
+    apiMocks.listDeliverables.mockResolvedValue({
+      items: [recA, recB],
+      total: 2,
+      page: 1,
+      pageSize: 20,
+      totalPages: 1,
+      counts: { total: 2, pinned: 0, currentSession: 2 },
+    });
+
+    const recent: TimelineEvent[] = [
+      { eventId: 'evt_r1', type: 'assistant.text', ts: 20_000, source: 'daemon', confidence: 'high', payload: { text: 'Recent' } },
+    ];
+    const oldTurnB: TimelineEvent[] = [
+      { eventId: 'evt_ub', type: 'user.message', ts: 2_000, source: 'user', confidence: 'high', payload: { text: 'Ask B' } },
+      { eventId: 'evt_fb', type: 'assistant.text', ts: 2_500, source: 'daemon', confidence: 'high', payload: { text: 'Answer B' } },
+    ];
+
+    const pendingCalls: Array<{
+      ts: number;
+      resolve: (v: boolean) => void;
+      reject: (e: unknown) => void;
+    }> = [];
+    const onLoadMessageContext = vi.fn((eid: string | null, ts: number) => {
+      expect(eid).toBeNull();
+      return new Promise<boolean>((resolve, reject) => {
+        pendingCalls.push({ ts, resolve, reject });
+      });
+    });
+
+    const view = render(h(ChatView, {
+      events: recent,
+      loading: false,
+      visible: true,
+      sessionId: 'deck_demo_brain',
+      serverId: 'srv_1',
+      workdir: '/project',
+      messagePinsEnabled: true,
+      hasOlderHistory: true,
+      onLoadMessageContext,
+    }));
+
+    const clickJump = async (delivId: string) => {
+      fireEvent.click(await view.findByTestId('deliverables-trigger'));
+      const cards = await view.findAllByTestId('deliverables-card');
+      const card = cards.find((c) => c.getAttribute('data-deliverable-id') === delivId)!;
+      const btn = Array.from(card.querySelectorAll('button')).find((b) => b.textContent?.includes('deliverables.jumpToSource'))!;
+      fireEvent.click(btn);
+    };
+
+    // 1. Click A, append a streaming message while load is in-flight, then resolve false -> must fail & clear cleanly.
+    await clickJump('del_race_a');
+    await waitFor(() => expect(pendingCalls).toHaveLength(1));
+    view.rerender(h(ChatView, {
+      events: [
+        ...recent,
+        { eventId: 'evt_stream_mid', type: 'assistant.text', ts: 20_500, source: 'daemon', confidence: 'high', payload: { text: 'Streaming...', streaming: true } },
+      ],
+      loading: false,
+      visible: true,
+      sessionId: 'deck_demo_brain',
+      serverId: 'srv_1',
+      workdir: '/project',
+      messagePinsEnabled: true,
+      hasOlderHistory: true,
+      onLoadMessageContext,
+    }));
+    pendingCalls[0]!.resolve(false);
+    await waitFor(() => expect(view.container.textContent).toContain('deliverables.locateFailed'));
+    expect(peekPendingDeliverableSourceJump()).toBeNull();
+
+    // 2. Retry SAME deliverable A -> must issue a fresh request; reject -> must finalize failure cleanly.
+    await clickJump('del_race_a');
+    await waitFor(() => expect(pendingCalls).toHaveLength(2));
+    pendingCalls[1]!.reject(new Error('network_down'));
+    await waitFor(() => expect(onLoadMessageContext).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(peekPendingDeliverableSourceJump()).toBeNull());
+
+    // 3. Start A, replace with B before A settles -> A succeeds FIRST (merging replyA@1500 within 1500ms of B@2200)
+    //    -> B must NOT prematurely highlight A; B must wait for its own load and then highlight evt_fb!
+    await clickJump('del_race_a');
+    await waitFor(() => expect(pendingCalls).toHaveLength(3));
+    await clickJump('del_race_b');
+    await waitFor(() => expect(pendingCalls).toHaveLength(4));
+    expect(pendingCalls[3]!.ts).toBe(2_200);
+    // Simulate A's fragment landing before B resolves: replyA@1500 is inside 2200-1500 tolerance!
+    const oldTurnA: TimelineEvent[] = [
+      { eventId: 'evt_ua', type: 'user.message', ts: 1_000, source: 'user', confidence: 'high', payload: { text: 'Ask A' } },
+      { eventId: 'evt_fa', type: 'assistant.text', ts: 1_500, source: 'daemon', confidence: 'high', payload: { text: 'Answer A' } },
+    ];
+    view.rerender(h(ChatView, {
+      events: [...oldTurnA, ...recent],
+      loading: false,
+      visible: true,
+      sessionId: 'deck_demo_brain',
+      serverId: 'srv_1',
+      workdir: '/project',
+      messagePinsEnabled: true,
+      hasOlderHistory: true,
+      onLoadMessageContext,
+    }));
+    pendingCalls[2]!.resolve(true);
+    await Promise.resolve();
+    expect(view.container.querySelector('[data-event-id="evt_fa"]')?.classList.contains('chat-pin-located')).toBe(false);
+    // Now B completes and highlights evt_fb only.
+    view.rerender(h(ChatView, {
+      events: [...oldTurnA, ...oldTurnB, ...recent],
+      loading: false,
+      visible: true,
+      sessionId: 'deck_demo_brain',
+      serverId: 'srv_1',
+      workdir: '/project',
+      messagePinsEnabled: true,
+      hasOlderHistory: true,
+      onLoadMessageContext,
+    }));
+    pendingCalls[3]!.resolve(true);
+    await waitFor(() => {
+      expect(view.container.querySelector('[data-event-id="evt_fb"]')?.classList.contains('chat-pin-located')).toBe(true);
+    }, { timeout: 2_000 });
+    expect(view.container.querySelector('[data-event-id="evt_fa"]')?.classList.contains('chat-pin-located')).toBe(false);
+    expect(peekPendingDeliverableSourceJump()).toBeNull();
+  });
+
+  it('preserves legacy dual-null MCP records in closed turns while keeping new timestamp-only MCP records unattached', () => {
+    const closedTurn = [
+      { key: 'u0', type: 'event' as const, eventId: 'evt_u0', eventType: 'user.message', ts: 1_000, lastTs: 1_000 },
+      { key: 'b0', type: 'assistant-block' as const, eventIds: ['evt_b0'], ts: 1_900, lastTs: 2_000 },
+      { key: 'u1', type: 'event' as const, eventId: 'evt_u1', eventType: 'user.message', ts: 12_000, lastTs: 12_000 },
+    ];
+    const legacyDualNull = makeDeliverable({
+      id: 'del_legacy_dual_null',
+      source: DELIVERABLE_SOURCES.MCP,
+      sourceEventId: null,
+      sourceEventTs: null,
+      createdAt: 9_000,
+    });
+    const newTsOnly = makeDeliverable({
+      id: 'del_new_ts_only',
+      source: DELIVERABLE_SOURCES.MCP,
+      sourceEventId: null,
+      sourceEventTs: 9_000,
+      createdAt: 9_000,
+    });
+
+    const mapped = matchDeliverablesToTimelineItems(
+      [legacyDualNull, newTsOnly],
+      closedTurn,
+      'srv_1',
+      'deck_demo_brain',
+    );
+    expect(mapped.get('b0')?.map((d) => d.id)).toEqual(['del_legacy_dual_null']);
+    expect(resolveDeliverableAnchorTarget(legacyDualNull, closedTurn, 'srv_1', 'deck_demo_brain')?.eventId).toBe('evt_b0');
+    expect(resolveDeliverableAnchorTarget(newTsOnly, closedTurn, 'srv_1', 'deck_demo_brain')).toBeNull();
+  });
+
+  it('never bridges unloaded gaps when coveredRanges are supplied for disjoint fragments', async () => {
+    const { mergeLoadedTimelineRanges } = await import('../src/deliverable-capsule-matching.js');
+    const ranges = mergeLoadedTimelineRanges(
+      mergeLoadedTimelineRanges([{ startTs: 20_000, endTs: Number.POSITIVE_INFINITY }], { startTs: 1_000, endTs: 1_500 }),
+      { startTs: 2_000, endTs: 2_500 },
+    );
+    expect(ranges).toEqual([
+      { startTs: 1_000, endTs: 1_500 },
+      { startTs: 2_000, endTs: 2_500 },
+      { startTs: 20_000, endTs: Number.POSITIVE_INFINITY },
+    ]);
+
+    const items = [
+      { key: 'ua', type: 'event' as const, eventId: 'ua', eventType: 'user.message', ts: 1_000, lastTs: 1_000 },
+      { key: 'fa', type: 'assistant-block' as const, eventIds: ['fa'], ts: 1_500, lastTs: 1_500 },
+      { key: 'ur', type: 'event' as const, eventId: 'ur', eventType: 'user.message', ts: 20_000, lastTs: 20_000 },
+      { key: 'r', type: 'assistant-block' as const, eventIds: ['r'], ts: 20_100, lastTs: 20_100 },
+    ];
+    const delivA = makeDeliverable({ id: 'dA', source: DELIVERABLE_SOURCES.MCP, sourceEventId: null, sourceEventTs: 1_200, createdAt: 1_200 });
+    const delivB = makeDeliverable({ id: 'dB', source: DELIVERABLE_SOURCES.MCP, sourceEventId: null, sourceEventTs: 2_200, createdAt: 2_200 });
+    const partialRanges = [
+      { startTs: 1_000, endTs: 1_500 },
+      { startTs: 20_000, endTs: Number.POSITIVE_INFINITY },
+    ];
+    const mapped = matchDeliverablesToTimelineItems([delivA, delivB], items, 'srv_1', 'deck_demo_brain', undefined, {
+      hasOlderEvents: true,
+      coveredRanges: partialRanges,
+    });
+    expect(mapped.get('fa')?.map((d) => d.id)).toEqual(['dA']);
+    expect(resolveDeliverableAnchorTarget(delivB, items, 'srv_1', 'deck_demo_brain', undefined, {
+      hasOlderEvents: true,
+      coveredRanges: partialRanges,
+    })).toBeNull();
+
+    // LRU accessSeq eviction keeps a newly loaded 17th older fragment and evicts the oldest-accessed one.
+    let lruRanges = [{ startTs: 100_000, endTs: Number.POSITIVE_INFINITY }];
+    for (let i = 0; i < 16; i += 1) {
+      lruRanges = mergeLoadedTimelineRanges(lruRanges, {
+        startTs: 10_000 + i * 2_000,
+        endTs: 10_500 + i * 2_000,
+        accessSeq: i + 1,
+      });
+    }
+    lruRanges = mergeLoadedTimelineRanges(lruRanges, {
+      startTs: 1_000,
+      endTs: 1_500,
+      accessSeq: 17,
+    });
+    expect(lruRanges.some((r) => r.startTs === 1_000 && r.endTs === 1_500)).toBe(true);
+    expect(lruRanges.some((r) => r.startTs === 10_000 && r.endTs === 10_500)).toBe(false);
+    expect(lruRanges.filter((r) => r.endTs !== Number.POSITIVE_INFINITY)).toHaveLength(16);
   });
 });

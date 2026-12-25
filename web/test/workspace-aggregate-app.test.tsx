@@ -32,6 +32,8 @@ const {
   appUrlListeners,
   watchCommandHandlers,
   taskModeHandlers,
+  chatScrollBottomCalls,
+  sessionRevealCallbacks,
 } = vi.hoisted(() => ({
   nativeState: {
     isNative: false,
@@ -60,6 +62,8 @@ const {
   taskModeHandlers: {
     onJumpToSession: null as null | ((serverId: string, sessionName: string, taskContext?: Record<string, unknown>) => void),
   },
+  chatScrollBottomCalls: [] as Array<{ kind: 'main' | 'sub'; id: string }>,
+  sessionRevealCallbacks: new Map<string, (req: any) => void>(),
 }));
 
 vi.mock('react-i18next', () => {
@@ -228,30 +232,54 @@ vi.mock('../src/components/Sidebar.js', () => ({
 }));
 vi.mock('../src/components/SessionTree.js', () => ({ SessionTree: () => null }));
 vi.mock('../src/components/SessionPane.js', () => ({
-  SessionPane: ({ isActive, session }: any) => (
-    <div data-testid={`session-pane-${session.name}`} data-active={String(Boolean(isActive))} />
-  ),
+  SessionPane: ({ isActive, session, onRevealDirectory }: any) => {
+    if (onRevealDirectory) sessionRevealCallbacks.set(session.name, onRevealDirectory);
+    return <div data-testid={`session-pane-${session.name}`} data-active={String(Boolean(isActive))} />;
+  },
 }));
-vi.mock('../src/components/StableSessionPane.js', () => ({
-  StableSessionPane: ({ isActive, session, pendingPrefillText, pendingTaskQuote }: any) => (
-    <div
-      data-testid={`session-pane-${session.name}`}
-      data-active={String(Boolean(isActive))}
-      data-pending-prefill={pendingPrefillText ?? ''}
-      data-task-quote={pendingTaskQuote?.quote ?? ''}
-    />
-  ),
-}));
-vi.mock('../src/components/StableSubSessionWindow.js', () => ({
-  StableSubSessionWindow: ({ sub, visible, pendingPrefillText, pendingTaskQuote }: any) => (
-    <div
-      data-testid={`subsession-window-${sub.id}`}
-      data-visible={String(Boolean(visible))}
-      data-pending-prefill={pendingPrefillText ?? ''}
-      data-task-quote={pendingTaskQuote?.quote ?? ''}
-    />
-  ),
-}));
+vi.mock('../src/components/StableSessionPane.js', async () => {
+  const { useEffect } = await import('preact/hooks');
+  return {
+    StableSessionPane: ({ isActive, session, pendingPrefillText, pendingTaskQuote, onChatScrollFn, onRevealDirectory }: any) => {
+      useEffect(() => {
+        onChatScrollFn?.(() => {
+          chatScrollBottomCalls.push({ kind: 'main', id: session.name });
+        });
+      }, [onChatScrollFn, session.name]);
+      useEffect(() => {
+        if (onRevealDirectory) sessionRevealCallbacks.set(session.name, onRevealDirectory);
+      }, [onRevealDirectory, session.name]);
+      return (
+        <div
+          data-testid={`session-pane-${session.name}`}
+          data-active={String(Boolean(isActive))}
+          data-pending-prefill={pendingPrefillText ?? ''}
+          data-task-quote={pendingTaskQuote?.quote ?? ''}
+        />
+      );
+    },
+  };
+});
+vi.mock('../src/components/StableSubSessionWindow.js', async () => {
+  const { useEffect } = await import('preact/hooks');
+  return {
+    StableSubSessionWindow: ({ sub, visible, pendingPrefillText, pendingTaskQuote, onChatScrollFn }: any) => {
+      useEffect(() => {
+        onChatScrollFn?.(() => {
+          chatScrollBottomCalls.push({ kind: 'sub', id: sub.id });
+        });
+      }, [onChatScrollFn, sub.id]);
+      return (
+        <div
+          data-testid={`subsession-window-${sub.id}`}
+          data-visible={String(Boolean(visible))}
+          data-pending-prefill={pendingPrefillText ?? ''}
+          data-task-quote={pendingTaskQuote?.quote ?? ''}
+        />
+      );
+    },
+  };
+});
 vi.mock('../src/components/SubSessionBar.js', () => ({
   SUBSESSION_BAR_COLLAPSED_STORAGE_KEY: 'subsession_bar_collapsed',
   SUBSESSION_BAR_COLLAPSED_MIGRATION_KEY: 'rcc_subcard_collapsed_default_v2',
@@ -6028,4 +6056,1034 @@ describe('App Workspace Aggregate integration', () => {
       expect(companionSessionRequests.some((r) => r.expectedUser === 'user-comp-2' && r.auth === 'Bearer tok_comp_2')).toBe(true);
     }, 20_000);
   });
+
+  it('routes deliverable source jumps across sessions, servers, and Aggregate Workspace, and emits offline notice on dead server', async () => {
+    const {
+      __resetDeliverableNavigationForTests,
+      peekPendingDeliverableSourceJump,
+      requestDeliverableSourceJump,
+      subscribeDeliverableActionNotice,
+    } = await import('../src/deliverable-navigation.js');
+    __resetDeliverableNavigationForTests();
+    srv1SessionsState.push(
+      { name: 'deck_alpha_other', project_name: 'alpha-other', role: 'brain', agent_type: 'claude-code', state: 'idle', label: 'Alpha Other' },
+    );
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+    localStorage.setItem('rcc_session_srv-1', 'deck_alpha_brain');
+
+    const { App } = await import('../src/app.js');
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
+    });
+
+    // 1. Offline / missing server jump clears pending jump and emits an error notice.
+    const notices: Array<{ message: string; tone?: string }> = [];
+    const unsubNotice = subscribeDeliverableActionNotice((d) => notices.push({ message: d.message, tone: d.tone }));
+    try {
+      act(() => {
+        requestDeliverableSourceJump({
+          serverId: 'srv-offline-missing',
+          sessionName: 'deck_missing_brain',
+          eventId: 'evt_dead_1',
+        });
+      });
+      await waitFor(() => {
+        expect(notices.some((n) => n.tone === 'error')).toBe(true);
+      });
+      expect(peekPendingDeliverableSourceJump()).toBeNull();
+    } finally {
+      unsubNotice();
+    }
+
+    // 2. Single-server mode same-server jump switches session cleanly and preserves pending jump for target ChatView.
+    act(() => {
+      requestDeliverableSourceJump({
+        serverId: 'srv-1',
+        sessionName: 'deck_alpha_other',
+        eventId: 'evt_alpha_other_1',
+        sourceSessionName: 'deck_alpha_brain',
+      });
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('session-pane-deck_alpha_other').getAttribute('data-active')).toBe('true');
+    });
+    expect(peekPendingDeliverableSourceJump()?.eventId).toBe('evt_alpha_other_1');
+    __resetDeliverableNavigationForTests();
+
+    // 3. Aggregate Workspace mode cross-server jump (srv-1 -> pinned srv-2::deck_beta_brain)
+    // keeps Workspace active, switches to deck_beta_brain, suppresses scrollToBottom across
+    // pre-activation and pendingNav recovery, and preserves pending jump.
+    fireEvent.click(await screen.findByTestId('server-icon-workspace'));
+    await waitFor(() => {
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    chatScrollBottomCalls.length = 0;
+
+    act(() => {
+      requestDeliverableSourceJump({
+        serverId: 'srv-2',
+        sessionName: 'deck_beta_brain',
+        eventId: 'evt_beta_src_1',
+        sourceSessionName: 'deck_alpha_other',
+      });
+    });
+    await waitFor(() => {
+      expect(wsInstances.some((w) => w.serverId === 'srv-2')).toBe(true);
+    });
+    act(() => {
+      wsInstances.findLast((w) => w.serverId === 'srv-2')!.emitMessage({ type: 'session.event', event: 'connected' });
+      wsInstances.findLast((w) => w.serverId === 'srv-2')!.emitMessage({ type: 'session_list', sessions: srv2SessionsState });
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+      expect(screen.getByTestId('session-pane-deck_beta_brain').getAttribute('data-active')).toBe('true');
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    expect(chatScrollBottomCalls.filter((c) => c.id === 'deck_beta_brain')).toHaveLength(0);
+    expect(peekPendingDeliverableSourceJump()?.eventId).toBe('evt_beta_src_1');
+    __resetDeliverableNavigationForTests();
+
+    // 4. Delayed same-server sub-session arrival (not in subSessions yet when jump fires)
+    // must keep scrollToBottom: false through pendingNav retry and open the sub-session window.
+    chatScrollBottomCalls.length = 0;
+    act(() => {
+      requestDeliverableSourceJump({
+        serverId: 'srv-2',
+        sessionName: 'deck_sub_beta_late',
+        eventId: 'evt_beta_sub_src_1',
+        sourceSessionName: 'deck_beta_brain',
+      });
+    });
+    // Hydrate late sub-session via the real daemon WS subsession.created event.
+    act(() => {
+      wsInstances.findLast((w) => w.serverId === 'srv-2')!.emitMessage({
+        type: 'subsession.created',
+        id: 'beta_late',
+        sessionName: 'deck_sub_beta_late',
+        sessionType: 'codex-sdk',
+        runtimeType: 'transport',
+        providerId: 'codex-sdk',
+        cwd: '/tmp/beta',
+        label: 'Beta Late Sub',
+        parentSession: 'deck_beta_brain',
+        state: 'idle',
+      });
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('subsession-window-beta_late').getAttribute('data-visible')).toBe('true');
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    expect(chatScrollBottomCalls.filter((c) => c.id === 'beta_late')).toHaveLength(0);
+    expect(chatScrollBottomCalls.filter((c) => c.id === 'deck_beta_brain')).toHaveLength(0);
+    expect(peekPendingDeliverableSourceJump()?.eventId).toBe('evt_beta_sub_src_1');
+    __resetDeliverableNavigationForTests();
+  }, 20_000);
+
+  it('preserves scrollToBottom: false across awaitingTargetDispatch when aggregate manifest hydration is delayed', async () => {
+    const {
+      __resetDeliverableNavigationForTests,
+      peekPendingDeliverableSourceJump,
+      requestDeliverableSourceJump,
+    } = await import('../src/deliverable-navigation.js');
+    __resetDeliverableNavigationForTests();
+    const baseFetch = fetchMock.getMockImplementation()!;
+    let resolveDelayedPref!: (res: Response) => void;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes(`/api/preferences/${encodeURIComponent(WORKSPACE_AGGREGATE_PREF_KEY)}`)) {
+        return await new Promise<Response>((resolve) => {
+          resolveDelayedPref = resolve;
+        });
+      }
+      return baseFetch(input, init);
+    });
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+    localStorage.setItem('rcc_session_srv-1', 'deck_alpha_brain');
+
+    const { App } = await import('../src/app.js');
+    render(<App />);
+    await waitFor(() => {
+      expect(resolveDelayedPref).toBeTypeOf('function');
+      expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
+    });
+
+    // Enter Workspace mode while the aggregate manifest preference is still unhydrated.
+    const wsBtn = await screen.findByTestId('server-icon-workspace');
+    fireEvent.click(wsBtn);
+    await waitFor(() => {
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+    });
+    chatScrollBottomCalls.length = 0;
+
+    // Trigger cross-server deliverable jump before aggregate manifest hydrates -> hits awaitingTargetDispatch.
+    act(() => {
+      requestDeliverableSourceJump({
+        serverId: 'srv-2',
+        sessionName: 'deck_beta_brain',
+        eventId: 'evt_beta_delayed_agg_1',
+        sourceSessionName: 'deck_alpha_brain',
+      });
+    });
+
+    // Now hydrate aggregate manifest containing srv-1::deck_alpha_brain and srv-2::deck_beta_brain.
+    fetchMock.mockImplementation(baseFetch);
+    act(() => {
+      resolveDelayedPref(makeJsonResponse({
+        value: JSON.stringify({
+          v: {
+            version: 1,
+            items: [
+              { serverId: 'srv-1', sessionName: 'deck_alpha_brain', serverName: 'k1-srv', label: 'Alpha', project: 'alpha', agentType: 'claude-code', addedAt: 1 },
+              { serverId: 'srv-2', sessionName: 'deck_beta_brain', serverName: 'srv-2', label: 'Beta', project: 'beta', agentType: 'codex-sdk', addedAt: 2 },
+            ],
+          },
+          t: Date.now(),
+        }),
+      }));
+    });
+    await waitFor(() => {
+      expect(wsInstances.some((w) => w.serverId === 'srv-2')).toBe(true);
+    });
+    act(() => {
+      wsInstances.findLast((w) => w.serverId === 'srv-2')!.emitMessage({ type: 'session.event', event: 'connected' });
+      wsInstances.findLast((w) => w.serverId === 'srv-2')!.emitMessage({ type: 'session_list', sessions: srv2SessionsState });
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+      expect(screen.getByTestId('session-pane-deck_beta_brain').getAttribute('data-active')).toBe('true');
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    expect(chatScrollBottomCalls.filter((c) => c.id === 'deck_beta_brain')).toHaveLength(0);
+    expect(peekPendingDeliverableSourceJump()?.eventId).toBe('evt_beta_delayed_agg_1');
+    __resetDeliverableNavigationForTests();
+  }, 20_000);
+
+  it('routes deliverable source jumps to authorized online shared main and sub-session targets without offline error or scrollToBottom, while rejecting explicitly offline shared servers', async () => {
+    const {
+      __resetDeliverableNavigationForTests,
+      peekPendingDeliverableSourceJump,
+      requestDeliverableSourceJump,
+      subscribeDeliverableActionNotice,
+    } = await import('../src/deliverable-navigation.js');
+    __resetDeliverableNavigationForTests();
+    const now = Date.now();
+    sharedEntriesState.push(
+      {
+        id: 'entry-shared-b',
+        shareId: 'sh-shared-b',
+        role: 'participant',
+        status: 'active',
+        serverId: 'srv-shared',
+        serverName: 'Partner Box',
+        target: { kind: 'main', sessionName: 'deck_shared_b' },
+        targetLabel: 'Shared B',
+        serverStatus: 'active',
+        lastHeartbeatAt: now,
+      },
+      {
+        id: 'entry-shared-sub',
+        shareId: 'sh-shared-sub',
+        role: 'participant',
+        status: 'active',
+        serverId: 'srv-shared',
+        serverName: 'Partner Box',
+        target: { kind: 'subsession', subSessionId: 'shchild1' },
+        parentSessionName: 'deck_shared_b',
+        targetLabel: 'Shared Child',
+        serverStatus: 'active',
+        lastHeartbeatAt: now,
+      },
+      {
+        id: 'entry-shared-offline',
+        shareId: 'sh-shared-offline',
+        role: 'participant',
+        status: 'active',
+        serverId: 'srv-shared-off',
+        serverName: 'Offline Partner',
+        target: { kind: 'main', sessionName: 'deck_shared_off' },
+        targetLabel: 'Shared Off',
+        serverStatus: 'offline',
+        lastHeartbeatAt: now - 300_000,
+      },
+    );
+    const origFetch = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/shares/open')) {
+        const body = init?.body ? JSON.parse(String(init.body)) as { target: Record<string, unknown> } : { target: {} };
+        const target = body.target;
+        if (target.kind === 'subsession' && target.subSessionId === 'shchild1') {
+          openedShareTargets.push(target);
+          return makeJsonResponse({
+            server: { id: 'srv-shared', name: 'Partner Box', status: 'active', lastHeartbeatAt: now },
+            target: { serverId: 'srv-shared', kind: 'subsession', subSessionId: 'shchild1' },
+            coverage: { effectiveRole: 'participant', historyCutoffAt: 0, nextCoverageRecheckAt: null, coveringShareIds: ['entry-shared-sub'] },
+            sessions: [{ sessionName: 'deck_shared_b', title: 'Shared B', state: 'idle', agentType: 'claude-code' }],
+            subSessions: [{
+              subSessionId: 'shchild1',
+              sessionName: 'deck_sub_shchild1',
+              parentSessionName: 'deck_shared_b',
+              title: 'Shared Child',
+              state: 'idle',
+              agentType: 'claude-code',
+              runtimeType: 'transport',
+            }],
+          });
+        }
+      }
+      return origFetch(input, init);
+    });
+    serverPrefs.set(WORKSPACE_AGGREGATE_PREF_KEY, JSON.stringify({
+      v: {
+        version: 1,
+        items: [
+          { serverId: 'srv-1', sessionName: 'deck_alpha_brain', serverName: 'k1-srv', label: 'Alpha', project: 'alpha', agentType: 'claude-code', addedAt: 1 },
+          { serverId: 'srv-shared', sessionName: 'deck_shared_b', serverName: 'Partner Box', label: 'Shared B', project: 'shared-b', agentType: 'claude-code', addedAt: 2 },
+          { serverId: 'srv-deleted-stale', sessionName: 'deck_deleted_stale', serverName: 'Deleted Box', label: 'Deleted Stale', project: 'deleted', agentType: 'claude-code', addedAt: 3 },
+        ],
+      },
+      t: now,
+    }));
+
+    const { App } = await import('../src/app.js');
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
+    });
+
+    fireEvent.click(await screen.findByTestId('server-icon-workspace'));
+    await waitFor(() => {
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+      expect(screen.getByTestId('workspace-tab-server-srv-shared::deck_shared_b')).toBeTruthy();
+    });
+    chatScrollBottomCalls.length = 0;
+
+    const notices: Array<{ message: string; tone?: string }> = [];
+    const unsubNotice = subscribeDeliverableActionNotice((d) => notices.push({ message: d.message, tone: d.tone }));
+    try {
+      // 1. Authorized online shared main Workspace tab (not opened yet).
+      act(() => {
+        requestDeliverableSourceJump({
+          serverId: 'srv-shared',
+          sessionName: 'deck_shared_b',
+          eventId: 'evt_shared_main_1',
+          sourceSessionName: 'deck_alpha_brain',
+        });
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId('session-pane-deck_shared_b').getAttribute('data-active')).toBe('true');
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      expect(openedShareTargets).toContainEqual({ kind: 'main', serverId: 'srv-shared', sessionName: 'deck_shared_b' });
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+      expect(notices).toHaveLength(0);
+      expect(chatScrollBottomCalls.filter((c) => c.id === 'deck_shared_b')).toHaveLength(0);
+      expect(peekPendingDeliverableSourceJump()?.eventId).toBe('evt_shared_main_1');
+      __resetDeliverableNavigationForTests();
+
+      // 2. Direct authorized online shared sub-session (not opened yet).
+      chatScrollBottomCalls.length = 0;
+      act(() => {
+        requestDeliverableSourceJump({
+          serverId: 'srv-shared',
+          sessionName: 'deck_sub_shchild1',
+          eventId: 'evt_shared_sub_1',
+          sourceSessionName: 'deck_shared_b',
+        });
+      });
+      await waitFor(() => {
+        expect(openedShareTargets.some((t) => t.kind === 'subsession' && t.subSessionId === 'shchild1')).toBe(true);
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId('subsession-window-shchild1').getAttribute('data-visible')).toBe('true');
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      expect(openedShareTargets.some((t) => t.kind === 'subsession' && t.subSessionId === 'shchild1')).toBe(true);
+      expect(notices).toHaveLength(0);
+      expect(chatScrollBottomCalls.filter((c) => c.id === 'shchild1')).toHaveLength(0);
+      expect(chatScrollBottomCalls.filter((c) => c.id === 'deck_shared_b')).toHaveLength(0);
+      expect(peekPendingDeliverableSourceJump()?.eventId).toBe('evt_shared_sub_1');
+      __resetDeliverableNavigationForTests();
+
+      // 3. Explicitly offline shared server emits offline notice without calling /api/shares/open.
+      const opensBeforeOffline = openedShareTargets.length;
+      act(() => {
+        requestDeliverableSourceJump({
+          serverId: 'srv-shared-off',
+          sessionName: 'deck_shared_off',
+          eventId: 'evt_shared_off_1',
+        });
+      });
+      await waitFor(() => {
+        expect(notices.some((n) => n.tone === 'error')).toBe(true);
+      });
+      expect(openedShareTargets).toHaveLength(opensBeforeOffline);
+      expect(peekPendingDeliverableSourceJump()).toBeNull();
+
+      // 4. Deleted server still pinned as a stale Workspace tab must emit deliverable error
+      // notice and clear pending jump by requestId instead of stalling on waiting/share-missing.
+      notices.length = 0;
+      const opensBeforeDeleted = openedShareTargets.length;
+      act(() => {
+        requestDeliverableSourceJump({
+          serverId: 'srv-deleted-stale',
+          sessionName: 'deck_deleted_stale',
+          eventId: 'evt_deleted_stale_1',
+        });
+      });
+      await waitFor(() => {
+        expect(notices.some((n) => n.tone === 'error')).toBe(true);
+      });
+      expect(openedShareTargets).toHaveLength(opensBeforeDeleted);
+      expect(peekPendingDeliverableSourceJump()).toBeNull();
+    } finally {
+      unsubNotice();
+    }
+  }, 20_000);
+
+  it('routes cross-server deliverable file reveals through /api/shares/open for first-visit shared sub-sessions, resolves relative paths from sub cwd, and rejects offline/deleted servers', async () => {
+    const {
+      __resetDeliverableNavigationForTests,
+      peekPendingDeliverableOpenRemote,
+      requestDeliverableOpenRemote,
+      subscribeDeliverableActionNotice,
+    } = await import('../src/deliverable-navigation.js');
+    const { DELIVERABLE_ITEM_KINDS, DELIVERABLE_MEDIA_CATEGORIES, DELIVERABLE_SOURCES } = await import('@shared/deliverables.js');
+    __resetDeliverableNavigationForTests();
+    const now = Date.now();
+    sharedEntriesState.push(
+      {
+        id: 'entry-reveal-sub',
+        shareId: 'sh-reveal-sub',
+        role: 'viewer',
+        status: 'active',
+        serverId: 'srv-shared-reveal',
+        serverName: 'Shared Reveal Box',
+        target: { kind: 'subsession', subSessionId: 'rvchild1' },
+        parentSessionName: 'deck_shared_main',
+        targetLabel: 'Reveal Child',
+        serverStatus: 'active',
+        lastHeartbeatAt: now,
+      },
+      {
+        id: 'entry-reveal-off',
+        shareId: 'sh-reveal-off',
+        role: 'participant',
+        status: 'active',
+        serverId: 'srv-shared-reveal-off',
+        serverName: 'Offline Reveal Box',
+        target: { kind: 'main', sessionName: 'deck_shared_off' },
+        targetLabel: 'Offline Main',
+        serverStatus: 'offline',
+        lastHeartbeatAt: now - 300_000,
+      },
+    );
+    const origFetch = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/shares/open')) {
+        const body = init?.body ? JSON.parse(String(init.body)) as { target: Record<string, unknown> } : { target: {} };
+        const target = body.target;
+        if (target.kind === 'subsession' && target.subSessionId === 'rvchild1') {
+          openedShareTargets.push(target);
+          return makeJsonResponse({
+            server: { id: 'srv-shared-reveal', name: 'Shared Reveal Box', status: 'active', lastHeartbeatAt: now },
+            target: { serverId: 'srv-shared-reveal', kind: 'subsession', subSessionId: 'rvchild1' },
+            coverage: { effectiveRole: 'viewer', historyCutoffAt: 0, nextCoverageRecheckAt: null, coveringShareIds: ['entry-reveal-sub'] },
+            sessions: [{ sessionName: 'deck_shared_main', title: 'Shared Main', state: 'idle', agentType: 'claude-code', projectDir: '/shared-main' }],
+            subSessions: [{
+              subSessionId: 'rvchild1',
+              sessionName: 'deck_sub_rvchild1',
+              parentSessionName: 'deck_shared_main',
+              title: 'Reveal Child',
+              state: 'idle',
+              agentType: 'claude-code',
+              runtimeType: 'transport',
+              cwd: '/shared-sub-cwd',
+            }],
+          });
+        }
+      }
+      return origFetch(input, init);
+    });
+
+    const { App } = await import('../src/app.js');
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
+    });
+
+    const notices: Array<{ message: string; tone?: string }> = [];
+    const unsubNotice = subscribeDeliverableActionNotice((d) => notices.push({ message: d.message, tone: d.tone }));
+    try {
+      const makeRec = (sid: string, sess: string, path: string, projectDir: string | null = null) => ({
+        id: `d_${sid}`,
+        serverId: sid,
+        serverName: sid,
+        sessionName: sess,
+        projectName: 'p',
+        projectDir,
+        sourceEventId: null,
+        sourceEventTs: now,
+        title: 'Pack',
+        summary: '',
+        tags: [],
+        dedupKey: null,
+        source: DELIVERABLE_SOURCES.MANUAL,
+        pinned: false,
+        pinnedAt: null,
+        createdAt: now,
+        updatedAt: now,
+        items: [{
+          id: `i_${sid}`,
+          deliverableId: `d_${sid}`,
+          sortOrder: 0,
+          kind: DELIVERABLE_ITEM_KINDS.LOCAL_FILE,
+          name: 'out.txt',
+          note: '',
+          serverId: sid,
+          serverName: sid,
+          targetPath: path,
+          cloudDocId: null,
+          targetUrl: null,
+          mediaCategory: DELIVERABLE_MEDIA_CATEGORIES.OTHER,
+          mimeType: 'text/plain',
+          sizeBytes: 10,
+          createdAt: now,
+        }],
+      });
+
+      // 1. Offline shared server -> error notice, no /api/shares/open call, pending cleared.
+      act(() => {
+        const rec = makeRec('srv-shared-reveal-off', 'deck_shared_off', 'out.txt');
+        requestDeliverableOpenRemote({ serverId: 'srv-shared-reveal-off', item: rec.items[0]!, deliverable: rec, mode: 'reveal' });
+      });
+      await waitFor(() => {
+        expect(notices.some((n) => n.tone === 'error')).toBe(true);
+      });
+      expect(openedShareTargets).toHaveLength(0);
+      expect(peekPendingDeliverableOpenRemote()).toBeNull();
+
+      // 2. Deleted unknown server -> error notice, no /api/shares/open call, pending cleared.
+      notices.length = 0;
+      act(() => {
+        const rec = makeRec('srv-deleted-missing', 'deck_missing', 'out.txt');
+        requestDeliverableOpenRemote({ serverId: 'srv-deleted-missing', item: rec.items[0]!, deliverable: rec, mode: 'reveal' });
+      });
+      await waitFor(() => {
+        expect(notices.some((n) => n.tone === 'error')).toBe(true);
+      });
+      expect(openedShareTargets).toHaveLength(0);
+      expect(peekPendingDeliverableOpenRemote()).toBeNull();
+
+      // 3. First-visit shared sub-session (NOT in owned servers list) -> opens via /api/shares/open
+      // and opens the standalone deliverable file browser window after hydrating.
+      notices.length = 0;
+      act(() => {
+        const rec = makeRec('srv-shared-reveal', 'deck_sub_rvchild1', 'sub/out.txt');
+        requestDeliverableOpenRemote({ serverId: 'srv-shared-reveal', item: rec.items[0]!, deliverable: rec, mode: 'reveal' });
+      });
+      await waitFor(() => {
+        expect(openedShareTargets).toEqual([{ serverId: 'srv-shared-reveal', kind: 'subsession', subSessionId: 'rvchild1' }]);
+      });
+      await waitFor(() => {
+        const panel = screen.getByTestId('floating-panel-deliverable-filebrowser');
+        expect(panel).toBeTruthy();
+        expect(panel.textContent).toContain('out.txt');
+      }, { timeout: 5_000 });
+      expect(notices).toEqual([]);
+      expect(peekPendingDeliverableOpenRemote()).toBeNull();
+    } finally {
+      unsubNotice();
+      __resetDeliverableNavigationForTests();
+    }
+  }, 20_000);
+
+  it('cancels an in-flight cross-server deliverable reveal when the user manually switches to server C (srv-2) so stale B never hijacks navigation back', async () => {
+    const {
+      __resetDeliverableNavigationForTests,
+      peekPendingDeliverableOpenRemote,
+      requestDeliverableOpenRemote,
+    } = await import('../src/deliverable-navigation.js');
+    const { DELIVERABLE_ITEM_KINDS, DELIVERABLE_MEDIA_CATEGORIES, DELIVERABLE_SOURCES } = await import('@shared/deliverables.js');
+    __resetDeliverableNavigationForTests();
+    const now = Date.now();
+    // srv-1 (A) and srv-2 (C, label "mini" / deck_beta_brain) are already owned in this fixture;
+    // register shared server B with a delayed /api/shares/open response.
+    sharedEntriesState.push({
+      id: 'entry-delayed-b',
+      shareId: 'sh-delayed-b',
+      role: 'participant',
+      status: 'active',
+      serverId: 'srv-delayed-b',
+      serverName: 'Delayed B',
+      target: { kind: 'main', sessionName: 'deck_delayed_b' },
+      targetLabel: 'Delayed B',
+      serverStatus: 'active',
+      lastHeartbeatAt: now,
+    });
+    let resolveDelayedB: ((res: Response) => void) | null = null;
+    let bOpenCalls = 0;
+    const origFetch = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/shares/open')) {
+        const body = init?.body ? JSON.parse(String(init.body)) as { target: { serverId?: string } } : { target: {} };
+        if (body.target.serverId === 'srv-delayed-b') {
+          bOpenCalls += 1;
+          return new Promise<Response>((resolve) => {
+            resolveDelayedB = resolve;
+          });
+        }
+      }
+      return origFetch(input, init);
+    });
+
+    const { App } = await import('../src/app.js');
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
+    });
+
+    // 1. Trigger reveal for shared server B (stays in-flight waiting on /api/shares/open).
+    act(() => {
+      const rec = {
+        id: 'd_delayed_b',
+        serverId: 'srv-delayed-b',
+        serverName: 'Delayed B',
+        sessionName: 'deck_delayed_b',
+        projectName: 'b',
+        projectDir: '/b',
+        sourceEventId: null,
+        sourceEventTs: now,
+        title: 'B Pack',
+        summary: '',
+        tags: [],
+        dedupKey: null,
+        source: DELIVERABLE_SOURCES.MANUAL,
+        pinned: false,
+        pinnedAt: null,
+        createdAt: now,
+        updatedAt: now,
+        items: [{
+          id: 'i_b',
+          deliverableId: 'd_delayed_b',
+          sortOrder: 0,
+          kind: DELIVERABLE_ITEM_KINDS.LOCAL_FILE,
+          name: 'b.txt',
+          note: '',
+          serverId: 'srv-delayed-b',
+          serverName: 'Delayed B',
+          targetPath: '/b/b.txt',
+          cloudDocId: null,
+          targetUrl: null,
+          mediaCategory: DELIVERABLE_MEDIA_CATEGORIES.OTHER,
+          mimeType: 'text/plain',
+          sizeBytes: 10,
+          createdAt: now,
+        }],
+      };
+      requestDeliverableOpenRemote({ serverId: 'srv-delayed-b', item: rec.items[0]!, deliverable: rec, mode: 'reveal' });
+    });
+    await waitFor(() => {
+      expect(bOpenCalls).toBe(1);
+    });
+
+    // 2. Manually switch to Server C (srv-2 "mini") while B's /api/shares/open is still pending.
+    fireEvent.click(await screen.findByLabelText('mini'));
+    await waitFor(() => {
+      expect(screen.getByLabelText('mini').getAttribute('aria-pressed')).toBe('true');
+      expect(screen.getByTestId('session-pane-deck_decoy_brain').getAttribute('data-active')).toBe('true');
+    });
+    expect(peekPendingDeliverableOpenRemote()).toBeNull();
+
+    // 3. Resolve the delayed B share response -> srv-2 MUST remain active, NO reveal window for B, NO re-dispatch!
+    act(() => {
+      resolveDelayedB?.(makeJsonResponse({
+        server: { id: 'srv-delayed-b', name: 'Delayed B', status: 'active', lastHeartbeatAt: now },
+        target: { serverId: 'srv-delayed-b', kind: 'main', sessionName: 'deck_delayed_b' },
+        coverage: { effectiveRole: 'participant', historyCutoffAt: 0, nextCoverageRecheckAt: null, coveringShareIds: ['entry-delayed-b'] },
+        sessions: [{ sessionName: 'deck_delayed_b', title: 'Delayed B', state: 'idle', agentType: 'claude-code', projectDir: '/b' }],
+        subSessions: [],
+      }));
+    });
+    await new Promise((r) => setTimeout(r, 150));
+    expect(screen.getByLabelText('mini').getAttribute('aria-pressed')).toBe('true');
+    expect(screen.getByTestId('session-pane-deck_decoy_brain').getAttribute('data-active')).toBe('true');
+    expect(screen.queryByTestId('floating-panel-deliverable-filebrowser')).toBeNull();
+    expect(bOpenCalls).toBe(1);
+    __resetDeliverableNavigationForTests();
+  }, 20_000);
+
+  it('cancels an in-flight cross-server deliverable reveal when a newer local deliverable reveal is clicked on server A', async () => {
+    const {
+      __resetDeliverableNavigationForTests,
+      peekPendingDeliverableOpenRemote,
+      requestDeliverableOpenRemote,
+    } = await import('../src/deliverable-navigation.js');
+    const { DELIVERABLE_ITEM_KINDS, DELIVERABLE_MEDIA_CATEGORIES, DELIVERABLE_SOURCES } = await import('@shared/deliverables.js');
+    __resetDeliverableNavigationForTests();
+    sessionRevealCallbacks.clear();
+    const now = Date.now();
+    sharedEntriesState.push({
+      id: 'entry-delayed-local-race',
+      shareId: 'sh-delayed-local-race',
+      role: 'participant',
+      status: 'active',
+      serverId: 'srv-delayed-race',
+      serverName: 'Delayed B',
+      target: { kind: 'main', sessionName: 'deck_delayed_race' },
+      targetLabel: 'Delayed B',
+      serverStatus: 'active',
+      lastHeartbeatAt: now,
+    });
+    let resolveDelayedB: ((res: Response) => void) | null = null;
+    let delayedBSignal: AbortSignal | undefined;
+    let bOpenCalls = 0;
+    const origFetch = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/shares/open')) {
+        const body = init?.body ? JSON.parse(String(init.body)) as { target: { serverId?: string } } : { target: {} };
+        if (body.target.serverId === 'srv-delayed-race') {
+          bOpenCalls += 1;
+          delayedBSignal = init?.signal ?? undefined;
+          return new Promise<Response>((resolve) => {
+            resolveDelayedB = resolve;
+          });
+        }
+      }
+      return origFetch(input, init);
+    });
+
+    const { App } = await import('../src/app.js');
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
+      expect(sessionRevealCallbacks.has('deck_alpha_brain')).toBe(true);
+    });
+
+    // 1. Trigger delayed cross-server reveal for shared server B.
+    act(() => {
+      const rec = {
+        id: 'd_race_b',
+        serverId: 'srv-delayed-race',
+        serverName: 'Delayed B',
+        sessionName: 'deck_delayed_race',
+        projectName: 'b',
+        projectDir: '/b',
+        sourceEventId: null,
+        sourceEventTs: now,
+        title: 'B Pack',
+        summary: '',
+        tags: [],
+        dedupKey: null,
+        source: DELIVERABLE_SOURCES.MANUAL,
+        pinned: false,
+        pinnedAt: null,
+        createdAt: now,
+        updatedAt: now,
+        items: [{
+          id: 'i_race_b',
+          deliverableId: 'd_race_b',
+          sortOrder: 0,
+          kind: DELIVERABLE_ITEM_KINDS.LOCAL_FILE,
+          name: 'b.txt',
+          note: '',
+          serverId: 'srv-delayed-race',
+          serverName: 'Delayed B',
+          targetPath: '/b/b.txt',
+          cloudDocId: null,
+          targetUrl: null,
+          mediaCategory: DELIVERABLE_MEDIA_CATEGORIES.OTHER,
+          mimeType: 'text/plain',
+          sizeBytes: 10,
+          createdAt: now,
+        }],
+      };
+      requestDeliverableOpenRemote({ serverId: 'srv-delayed-race', item: rec.items[0]!, deliverable: rec, mode: 'reveal' });
+    });
+    await waitFor(() => {
+      expect(bOpenCalls).toBe(1);
+    });
+
+    // 2. Before B responds, click a newer local deliverable reveal on server A.
+    act(() => {
+      sessionRevealCallbacks.get('deck_alpha_brain')!({
+        dir: '/alpha',
+        highlightPath: '/alpha/newest.txt',
+        sessionName: 'deck_alpha_brain',
+        rootPath: '/alpha',
+        serverId: 'srv-1',
+      });
+    });
+    await waitFor(() => {
+      const panel = screen.getByTestId('floating-panel-deliverable-filebrowser');
+      expect(panel.textContent).toContain('newest.txt');
+    });
+    expect(peekPendingDeliverableOpenRemote()).toBeNull();
+    expect(delayedBSignal?.aborted).toBe(true);
+
+    // 3. Even if the delayed B response resolves ignoring AbortSignal, server A and newest.txt MUST win!
+    act(() => {
+      resolveDelayedB?.(makeJsonResponse({
+        server: { id: 'srv-delayed-race', name: 'Delayed B', status: 'active', lastHeartbeatAt: now },
+        target: { serverId: 'srv-delayed-race', kind: 'main', sessionName: 'deck_delayed_race' },
+        coverage: { effectiveRole: 'participant', historyCutoffAt: 0, nextCoverageRecheckAt: null, coveringShareIds: ['entry-delayed-local-race'] },
+        sessions: [{ sessionName: 'deck_delayed_race', title: 'Delayed B', state: 'idle', agentType: 'claude-code', projectDir: '/b' }],
+        subSessions: [],
+      }));
+    });
+    await new Promise((r) => setTimeout(r, 150));
+    expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
+    const panel = screen.getByTestId('floating-panel-deliverable-filebrowser');
+    expect(panel.textContent).toContain('newest.txt');
+    expect(panel.textContent).not.toContain('b.txt');
+    expect(bOpenCalls).toBe(1);
+    __resetDeliverableNavigationForTests();
+  }, 20_000);
+
+  it('cancels the second shared-open continuation after parent-session probe when a newer local deliverable reveal is clicked on server A', async () => {
+    const {
+      __resetDeliverableNavigationForTests,
+      peekPendingDeliverableOpenRemote,
+      requestDeliverableOpenRemote,
+    } = await import('../src/deliverable-navigation.js');
+    const { DELIVERABLE_ITEM_KINDS, DELIVERABLE_MEDIA_CATEGORIES, DELIVERABLE_SOURCES } = await import('@shared/deliverables.js');
+    __resetDeliverableNavigationForTests();
+    sessionRevealCallbacks.clear();
+    const now = Date.now();
+    // Server B ONLY has a parent main-session share grant covering target sub-session `deck_sub_probechild`.
+    sharedEntriesState.push({
+      id: 'entry-probe-parent-b',
+      shareId: 'sh-probe-parent-b',
+      role: 'participant',
+      status: 'active',
+      serverId: 'srv-probe-b',
+      serverName: 'Probe B',
+      target: { kind: 'main', sessionName: 'deck_probe_parent' },
+      targetLabel: 'Probe Parent',
+      serverStatus: 'active',
+      lastHeartbeatAt: now,
+    });
+    let resolveSecondOpen: ((res: Response) => void) | null = null;
+    let secondOpenSignal: AbortSignal | undefined;
+    let bOpenCalls = 0;
+    const origFetch = fetchMock.getMockImplementation()!;
+    const probePayload = {
+      server: { id: 'srv-probe-b', name: 'Probe B', status: 'active', lastHeartbeatAt: now },
+      target: { serverId: 'srv-probe-b', kind: 'main', sessionName: 'deck_probe_parent' },
+      coverage: { effectiveRole: 'participant', historyCutoffAt: 0, nextCoverageRecheckAt: null, coveringShareIds: ['entry-probe-parent-b'] },
+      sessions: [{ sessionName: 'deck_probe_parent', title: 'Probe Parent', state: 'idle', agentType: 'claude-code', projectDir: '/pb' }],
+      subSessions: [{
+        id: 'probechild',
+        subSessionId: 'probechild',
+        sessionName: 'deck_sub_probechild',
+        parentSessionName: 'deck_probe_parent',
+        title: 'Probe Child',
+        state: 'idle',
+        agentType: 'claude-code',
+        cwd: '/pb/sub',
+      }],
+    };
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/shares/open')) {
+        const body = init?.body ? JSON.parse(String(init.body)) as { target: { serverId?: string } } : { target: {} };
+        if (body.target.serverId === 'srv-probe-b') {
+          bOpenCalls += 1;
+          if (bOpenCalls === 1) {
+            // 1st call: parent-session probe resolves immediately with the matching sub-session.
+            return makeJsonResponse(probePayload);
+          }
+          // 2nd call: follow-up handleOpenSharedEntry stays delayed in flight!
+          secondOpenSignal = init?.signal ?? undefined;
+          return new Promise<Response>((resolve) => {
+            resolveSecondOpen = resolve;
+          });
+        }
+      }
+      return origFetch(input, init);
+    });
+
+    const { App } = await import('../src/app.js');
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
+      expect(sessionRevealCallbacks.has('deck_alpha_brain')).toBe(true);
+    });
+
+    // 1. Trigger cross-server reveal for sub-session on server B (only parent grant exists).
+    act(() => {
+      const rec = {
+        id: 'd_probe_b',
+        serverId: 'srv-probe-b',
+        serverName: 'Probe B',
+        sessionName: 'deck_sub_probechild',
+        projectName: 'pb',
+        projectDir: '/pb/sub',
+        sourceEventId: null,
+        sourceEventTs: now,
+        title: 'Probe B Pack',
+        summary: '',
+        tags: [],
+        dedupKey: null,
+        source: DELIVERABLE_SOURCES.MANUAL,
+        pinned: false,
+        pinnedAt: null,
+        createdAt: now,
+        updatedAt: now,
+        items: [{
+          id: 'i_probe_b',
+          deliverableId: 'd_probe_b',
+          sortOrder: 0,
+          kind: DELIVERABLE_ITEM_KINDS.LOCAL_FILE,
+          name: 'probe.txt',
+          note: '',
+          serverId: 'srv-probe-b',
+          serverName: 'Probe B',
+          targetPath: '/pb/sub/probe.txt',
+          cloudDocId: null,
+          targetUrl: null,
+          mediaCategory: DELIVERABLE_MEDIA_CATEGORIES.OTHER,
+          mimeType: 'text/plain',
+          sizeBytes: 10,
+          createdAt: now,
+        }],
+      };
+      requestDeliverableOpenRemote({ serverId: 'srv-probe-b', item: rec.items[0]!, deliverable: rec, mode: 'reveal' });
+    });
+
+    // Wait until the 1st probe finished AND the 2nd follow-up handleOpenSharedEntry is in flight.
+    await waitFor(() => {
+      expect(bOpenCalls).toBe(2);
+    });
+
+    // 2. While the 2nd shared-open is still in flight, click a local deliverable reveal on server A.
+    act(() => {
+      sessionRevealCallbacks.get('deck_alpha_brain')!({
+        dir: '/alpha',
+        highlightPath: '/alpha/newest.txt',
+        sessionName: 'deck_alpha_brain',
+        rootPath: '/alpha',
+        serverId: 'srv-1',
+      });
+    });
+    await waitFor(() => {
+      const panel = screen.getByTestId('floating-panel-deliverable-filebrowser');
+      expect(panel.textContent).toContain('newest.txt');
+    });
+    expect(peekPendingDeliverableOpenRemote()).toBeNull();
+    expect(secondOpenSignal?.aborted).toBe(true);
+
+    // 3. Even if the delayed 2nd response resolves ignoring AbortSignal, server A and newest.txt MUST stay intact!
+    act(() => {
+      resolveSecondOpen?.(makeJsonResponse(probePayload));
+    });
+    await new Promise((r) => setTimeout(r, 150));
+    expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
+    const panel = screen.getByTestId('floating-panel-deliverable-filebrowser');
+    expect(panel.textContent).toContain('newest.txt');
+    expect(panel.textContent).not.toContain('probe.txt');
+    expect(bOpenCalls).toBe(2);
+    __resetDeliverableNavigationForTests();
+  }, 20_000);
+
+  it('preserves forward-slash UNC //server/share dir in cross-server deliverable reveal when projectDir and session cwd are missing', async () => {
+    const {
+      __resetDeliverableNavigationForTests,
+      peekPendingDeliverableOpenRemote,
+      requestDeliverableOpenRemote,
+    } = await import('../src/deliverable-navigation.js');
+    const { DELIVERABLE_ITEM_KINDS, DELIVERABLE_MEDIA_CATEGORIES, DELIVERABLE_SOURCES } = await import('@shared/deliverables.js');
+    __resetDeliverableNavigationForTests();
+    const now = Date.now();
+    sharedEntriesState.push({
+      id: 'entry-unc-missing-base',
+      shareId: 'sh-unc-missing-base',
+      role: 'participant',
+      status: 'active',
+      serverId: 'srv-unc-win',
+      serverName: 'Win UNC',
+      target: { kind: 'main', sessionName: 'deck_unc_win' },
+      targetLabel: 'Win UNC',
+      serverStatus: 'active',
+      lastHeartbeatAt: now,
+    });
+    const origFetch = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/shares/open')) {
+        const body = init?.body ? JSON.parse(String(init.body)) as { target: { serverId?: string } } : { target: {} };
+        if (body.target.serverId === 'srv-unc-win') {
+          return makeJsonResponse({
+            server: { id: 'srv-unc-win', name: 'Win UNC', status: 'active', lastHeartbeatAt: now },
+            target: { serverId: 'srv-unc-win', kind: 'main', sessionName: 'deck_unc_win' },
+            coverage: { effectiveRole: 'participant', historyCutoffAt: 0, nextCoverageRecheckAt: null, coveringShareIds: ['entry-unc-missing-base'] },
+            // Explicitly omit projectDir so app.tsx falls through with no directory base.
+            sessions: [{ sessionName: 'deck_unc_win', title: 'Win UNC', state: 'idle', agentType: 'claude-code' }],
+            subSessions: [],
+          });
+        }
+      }
+      return origFetch(input, init);
+    });
+
+    const { App } = await import('../src/app.js');
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
+    });
+
+    act(() => {
+      const rec = {
+        id: 'd_unc_missing',
+        serverId: 'srv-unc-win',
+        serverName: 'Win UNC',
+        sessionName: 'deck_unc_win',
+        projectName: 'win',
+        projectDir: null,
+        sourceEventId: null,
+        sourceEventTs: now,
+        title: 'Win UNC Pack',
+        summary: '',
+        tags: [],
+        dedupKey: null,
+        source: DELIVERABLE_SOURCES.MANUAL,
+        pinned: false,
+        pinnedAt: null,
+        createdAt: now,
+        updatedAt: now,
+        items: [{
+          id: 'i_unc_missing',
+          deliverableId: 'd_unc_missing',
+          sortOrder: 0,
+          kind: DELIVERABLE_ITEM_KINDS.LOCAL_FILE,
+          name: 'file.txt',
+          note: '',
+          serverId: 'srv-unc-win',
+          serverName: 'Win UNC',
+          targetPath: '//srv/share/sub/file.txt',
+          cloudDocId: null,
+          targetUrl: null,
+          mediaCategory: DELIVERABLE_MEDIA_CATEGORIES.OTHER,
+          mimeType: 'text/plain',
+          sizeBytes: 10,
+          createdAt: now,
+        }],
+      };
+      requestDeliverableOpenRemote({ serverId: 'srv-unc-win', item: rec.items[0]!, deliverable: rec, mode: 'reveal' });
+    });
+
+    await waitFor(() => {
+      const panel = screen.getByTestId('floating-panel-deliverable-filebrowser');
+      expect(panel).toBeTruthy();
+      expect(panel.textContent).toContain('//srv/share/sub');
+    }, { timeout: 5_000 });
+    expect(peekPendingDeliverableOpenRemote()).toBeNull();
+    __resetDeliverableNavigationForTests();
+  }, 20_000);
 });
