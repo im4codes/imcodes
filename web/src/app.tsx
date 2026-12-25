@@ -17093,7 +17093,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         const destUnified = unifiedServersNavRef.current.find((s) => s.id === req.serverId);
         const destOwned = serversRef.current.find((s) => s.id === req.serverId);
         const destStatus = destUnified?.status ?? destOwned?.status;
-        const knownExternal = isKnownExternalTargetServerNavRef.current(req.serverId, req.sessionName);
+        // Check real inventories and active non-denied share grants only; stale pinned
+        // Workspace Aggregate tabs must NOT keep a deleted server looking alive here.
+        const hasActiveShareGrant = sharedEntriesRef.current.some(
+          (entry) => entry.serverId === req.serverId
+            && entry.status === 'active'
+            && !deniedSharedEntryIdsRef.current.has(entry.id),
+        );
         if (destStatus === 'offline') {
           clearPendingDeliverableSourceJump(req.requestId);
           emitDeliverableActionNotice({
@@ -17106,7 +17112,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           });
           return;
         }
-        if (!destUnified && !destOwned && !knownExternal && serversLoadedRef.current && sharedEntriesLoadedRef.current) {
+        if (!destUnified && !destOwned && !hasActiveShareGrant && serversLoadedRef.current && sharedEntriesLoadedRef.current) {
           clearPendingDeliverableSourceJump(req.requestId);
           emitDeliverableActionNotice({
             message: trans('deliverables.serverOffline', {

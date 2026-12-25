@@ -6336,6 +6336,7 @@ describe('App Workspace Aggregate integration', () => {
         items: [
           { serverId: 'srv-1', sessionName: 'deck_alpha_brain', serverName: 'k1-srv', label: 'Alpha', project: 'alpha', agentType: 'claude-code', addedAt: 1 },
           { serverId: 'srv-shared', sessionName: 'deck_shared_b', serverName: 'Partner Box', label: 'Shared B', project: 'shared-b', agentType: 'claude-code', addedAt: 2 },
+          { serverId: 'srv-deleted-stale', sessionName: 'deck_deleted_stale', serverName: 'Deleted Box', label: 'Deleted Stale', project: 'deleted', agentType: 'claude-code', addedAt: 3 },
         ],
       },
       t: now,
@@ -6414,6 +6415,23 @@ describe('App Workspace Aggregate integration', () => {
         expect(notices.some((n) => n.tone === 'error')).toBe(true);
       });
       expect(openedShareTargets).toHaveLength(opensBeforeOffline);
+      expect(peekPendingDeliverableSourceJump()).toBeNull();
+
+      // 4. Deleted server still pinned as a stale Workspace tab must emit deliverable error
+      // notice and clear pending jump by requestId instead of stalling on waiting/share-missing.
+      notices.length = 0;
+      const opensBeforeDeleted = openedShareTargets.length;
+      act(() => {
+        requestDeliverableSourceJump({
+          serverId: 'srv-deleted-stale',
+          sessionName: 'deck_deleted_stale',
+          eventId: 'evt_deleted_stale_1',
+        });
+      });
+      await waitFor(() => {
+        expect(notices.some((n) => n.tone === 'error')).toBe(true);
+      });
+      expect(openedShareTargets).toHaveLength(opensBeforeDeleted);
       expect(peekPendingDeliverableSourceJump()).toBeNull();
     } finally {
       unsubNotice();
