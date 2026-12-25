@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Database } from '../src/db/client.js';
-import { Database as RealDatabase } from '../src/db/client.js';
+import { Database as RealDatabase, DatabaseExecuteTimeoutError } from '../src/db/client.js';
 import { MACHINE_ACTION, MACHINE_DENIAL_REASON } from '../../shared/machine-access-policy.js';
 import {
   MACHINE_EXEC_AUDIT_MAX_BATCH_SIZE,
@@ -1163,7 +1163,7 @@ describe('machine_exec_audit async batch buffer', () => {
     });
 
     // Wait across 2 timeouts (+ server-window cooldowns) and 3rd healthy retry.
-    await new Promise((r) => setTimeout(r, 260));
+    await new Promise((r) => setTimeout(r, 280));
     await flushMachineExecAuditBuffer(pooledDb);
     expect(destroyedClients).toBe(2);
     expect(maxActiveClients).toBe(1);
@@ -1172,5 +1172,82 @@ describe('machine_exec_audit async batch buffer', () => {
     expect(activeQueries).toBe(0);
     expect([...persisted.keys()].sort()).toEqual(['pool-1', 'pool-2']);
     expect(getMachineExecAuditBufferStats(pooledDb).queued).toBe(0);
+  });
+
+  it('computes positive cooldown at disconnect time under default timeout ratio and on post-send connection errors', async () => {
+    let connectCalls = 0;
+    let mode: 'hang' | 'conn_error' | 'ok' = 'hang';
+    const fakePool = {
+      connect: async () => {
+        connectCalls += 1;
+        let rejectQuery: ((err: Error) => void) | null = null;
+        return {
+          connection: {
+            stream: {
+              destroy: (err?: Error) => {
+                rejectQuery?.(err ?? new Error('stream_destroyed'));
+              },
+            },
+          },
+          query: async (sql: string) => {
+            if (/^\s*(SET|RESET)\s+statement_timeout/i.test(sql)) {
+              return { rowCount: 0 };
+            }
+            if (mode === 'hang') {
+              return await new Promise<never>((_resolve, reject) => { rejectQuery = reject; });
+            }
+            if (mode === 'conn_error') {
+              throw new Error('Connection terminated unexpectedly');
+            }
+            return { rowCount: 1 };
+          },
+          release: () => {},
+        };
+      },
+    };
+    const db = new RealDatabase(fakePool as never, fakePool as never, false);
+
+    // 1) Default ratio (no explicit statementTimeoutMs): client timeout 100ms, server timeout 60ms.
+    //    Cooldown MUST be positive at the moment timeout returns (NOT computed at query start!).
+    let timeoutErr: unknown;
+    try {
+      await db.executeWithTimeout('INSERT INTO t VALUES (1)', [], 100);
+    } catch (err) {
+      timeoutErr = err;
+    }
+    expect(timeoutErr).toBeInstanceOf(DatabaseExecuteTimeoutError);
+    const te = timeoutErr as DatabaseExecuteTimeoutError;
+    expect(te.serverConfirmedCanceled).toBe(false);
+    expect((te.retryNotBeforeMs ?? 0) - Date.now()).toBeGreaterThan(0);
+    expect(connectCalls).toBe(1);
+
+    // Immediate retry must be rejected by cooldown WITHOUT borrowing a second client.
+    await expect(db.executeWithTimeout('INSERT INTO t VALUES (2)', [], 100)).rejects.toThrow(/db_execute_cooldown_/);
+    expect(connectCalls).toBe(1);
+
+    await new Promise((r) => setTimeout(r, Math.max(0, (te.retryNotBeforeMs ?? 0) - Date.now() + 20)));
+
+    // 2) Post-send connection error (before client timer fires) enforces the same cooldown.
+    mode = 'conn_error';
+    let connErr: unknown;
+    try {
+      await db.executeWithTimeout('INSERT INTO t VALUES (3)', [], 100);
+    } catch (err) {
+      connErr = err;
+    }
+    expect(connErr).toBeInstanceOf(DatabaseExecuteTimeoutError);
+    const ce = connErr as DatabaseExecuteTimeoutError;
+    expect(ce.serverConfirmedCanceled).toBe(false);
+    expect((ce.retryNotBeforeMs ?? 0) - Date.now()).toBeGreaterThan(0);
+    expect(connectCalls).toBe(2);
+
+    await expect(db.executeWithTimeout('INSERT INTO t VALUES (4)', [], 100)).rejects.toThrow(/db_execute_cooldown_/);
+    expect(connectCalls).toBe(2);
+
+    // 3) After cooldown elapses, healthy write borrows a client and succeeds.
+    await new Promise((r) => setTimeout(r, Math.max(0, (ce.retryNotBeforeMs ?? 0) - Date.now() + 20)));
+    mode = 'ok';
+    await expect(db.executeWithTimeout('INSERT INTO t VALUES (5)', [], 100)).resolves.toEqual({ changes: 1 });
+    expect(connectCalls).toBe(3);
   });
 });

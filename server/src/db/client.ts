@@ -32,6 +32,18 @@ export class DatabaseExecuteTimeoutError extends Error {
   }
 }
 
+function isConfirmedPostgresSqlError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const code = (err as { code?: unknown }).code;
+  if (typeof code !== 'string' || !/^[0-9A-Z]{5}$/.test(code)) return false;
+  // Connection exceptions (08*) and server shutdown/crash (57P0*) do not confirm
+  // that the backend stopped executing the in-flight statement.
+  if (code.startsWith('08') || code === '57P01' || code === '57P02' || code === '57P03') {
+    return false;
+  }
+  return true;
+}
+
 export interface DatabaseExecuteTimeoutOptions {
   /** Server-side PostgreSQL `statement_timeout` (defaults to `Math.floor(timeoutMs * 0.6)`). */
   statementTimeoutMs?: number;
@@ -221,22 +233,25 @@ export class Database {
       queryPromise.catch(() => {});
       const remainingMs = Math.max(1, deadline - Date.now());
       let timer: ReturnType<typeof setTimeout> | null = null;
-      const retryNotBeforeMs = markUnconfirmedOnTimeout
-        ? Date.now() + serverStatementTimeoutMs + 50
-        : undefined;
-      const timeoutErr = new DatabaseExecuteTimeoutError(
-        `${label}_${effectiveTimeoutMs}ms`,
-        {
-          serverConfirmedCanceled: !markUnconfirmedOnTimeout,
-          ...(retryNotBeforeMs !== undefined ? { retryNotBeforeMs } : {}),
-        },
-      );
       try {
         return await Promise.race([
           queryPromise,
           new Promise<never>((_resolve, reject) => {
             timer = setTimeout(() => {
               timer = null;
+              // Compute cooldown at disconnect-detection time (NOT query-start time)
+              // so even when serverStatementTimeoutMs < client timeout, retries wait
+              // for a fresh conservative server window before borrowing another client.
+              const retryNotBeforeMs = markUnconfirmedOnTimeout
+                ? Date.now() + serverStatementTimeoutMs + 50
+                : undefined;
+              const timeoutErr = new DatabaseExecuteTimeoutError(
+                `${label}_${effectiveTimeoutMs}ms`,
+                {
+                  serverConfirmedCanceled: !markUnconfirmedOnTimeout,
+                  ...(retryNotBeforeMs !== undefined ? { retryNotBeforeMs } : {}),
+                },
+              );
               if (markUnconfirmedOnTimeout) {
                 unconfirmedTimeout = true;
                 this.unconfirmedWriteDeadlineMs = Math.max(
@@ -256,6 +271,7 @@ export class Database {
     };
 
     let activeQueryPromise: Promise<unknown> | null = null;
+    let querySent = false;
     try {
       // Configure server-side statement_timeout on the dedicated physical client so
       // PostgreSQL itself cancels the query before the client socket deadline fires.
@@ -265,15 +281,36 @@ export class Database {
       statementTimeoutApplied = true;
 
       const queryPromise = client.query(sql, params);
+      querySent = true;
       activeQueryPromise = queryPromise;
       const result = await runBounded(queryPromise, 'db_execute_timeout', true);
       return { changes: result.rowCount ?? 0 };
     } catch (err) {
+      if (err instanceof DatabaseExecuteTimeoutError) {
+        throw err;
+      }
       if (err && typeof err === 'object' && (err as { code?: unknown }).code === '57014') {
         throw new DatabaseExecuteTimeoutError(`db_execute_timeout_${effectiveTimeoutMs}ms`, {
           serverConfirmedCanceled: true,
           cause: err,
         });
+      }
+      if (querySent && !isConfirmedPostgresSqlError(err)) {
+        const retryNotBeforeMs = Date.now() + serverStatementTimeoutMs + 50;
+        this.unconfirmedWriteDeadlineMs = Math.max(
+          this.unconfirmedWriteDeadlineMs,
+          retryNotBeforeMs,
+        );
+        const wrappedErr = new DatabaseExecuteTimeoutError(
+          err instanceof Error ? err.message : String(err),
+          {
+            serverConfirmedCanceled: false,
+            retryNotBeforeMs,
+            cause: err,
+          },
+        );
+        destroyClient(wrappedErr);
+        throw wrappedErr;
       }
       throw err;
     } finally {
