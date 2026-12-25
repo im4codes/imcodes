@@ -108,18 +108,21 @@ describe('agent-process-resource OOM isolation & per-site provider spawn coverag
       ).toEqual([]);
       totalProtectedSpawns += codeOnly.match(/\bspawnWithLinuxOomProtection\s*\(/gu)?.length ?? 0;
     }
-    // 13 direct provider spawn sites + muse-code-sdk spawnFn + qoder-sdk spawnQoderCLIProcess + 2 codex-runtime-config probes.
-    expect(totalProtectedSpawns).toBeGreaterThanOrEqual(17);
+    // 13 direct provider spawn sites + muse-code-sdk spawnFn + 2 codex-runtime-config probes.
+    // (qoder-sdk wraps `pathToQoderCLIExecutable` via `ensureLinuxOomWrapperExecutable`, checked below.)
+    expect(totalProtectedSpawns).toBeGreaterThanOrEqual(16);
 
     // Explicitly verify SDK-launched local Agent providers hook into pre-exec OOM protection.
     const museCode = stripComments(readFileSync(join(providersDir, 'muse-code-sdk.ts'), 'utf8'));
     expect(museCode).toMatch(/spawnMspConnection\s*\([\s\S]*?spawnFn\s*:[\s\S]*?spawnWithLinuxOomProtection\s*\(/u);
 
     const qoderCode = stripComments(readFileSync(join(providersDir, 'qoder-sdk.ts'), 'utf8'));
-    expect(qoderCode).toMatch(/options\.spawnQoderCLIProcess\s*=\s*\([\s\S]*?spawnWithLinuxOomProtection\s*\(/u);
+    expect(qoderCode).not.toMatch(/options\.spawnQoderCLIProcess\s*=/u);
+    expect(qoderCode).toMatch(/options\.pathToQoderCLIExecutable\s*=\s*ensureLinuxOomWrapperExecutable\s*\(/u);
 
     const copilotConfig = stripComments(readFileSync(join(repoRoot, 'src/agent/copilot-runtime-config.ts'), 'utf8'));
     expect(copilotConfig).toMatch(/function buildCopilotClientOptions[\s\S]*?ensureLinuxOomWrapperExecutable\s*\(/u);
+    expect(copilotConfig).not.toMatch(/function buildCopilotClientOptions[\s\S]*?process\.env\[COPILOT_CLI_PATH_ENV\]/u);
   });
 
   it('keeps Rust edge PTY shell (400) strictly below agent workloads (700) and exec_remote (800)', () => {

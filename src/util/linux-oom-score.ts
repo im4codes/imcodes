@@ -7,15 +7,18 @@ import {
   type SpawnOptionsWithoutStdio,
 } from 'node:child_process';
 import {
+  accessSync,
   chmodSync,
-  existsSync,
+  constants as fsConstants,
   mkdirSync,
   readFileSync,
   renameSync,
+  statSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { join } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { imcodesStateDir } from './imcodes-state-dir.js';
 
 /**
@@ -52,6 +55,8 @@ export interface LinuxOomWrapOptions {
   platform?: NodeJS.Platform;
   targetScore?: number;
   procPath?: string;
+  cwd?: string | URL;
+  env?: NodeJS.ProcessEnv;
 }
 
 export interface LinuxOomWrapperExecutableOptions extends LinuxOomWrapOptions {
@@ -61,6 +66,51 @@ export interface LinuxOomWrapperExecutableOptions extends LinuxOomWrapOptions {
 
 const PROC_OOM_SCORE_RE = /^-?\d+$/u;
 const DEFAULT_PROC_OOM_PATH = '/proc/self/oom_score_adj';
+const NODE_SCRIPT_EXT_RE = /\.(?:js|mjs|tsx?|jsx)$/u;
+
+function resolveCwdString(cwd?: string | URL): string {
+  if (typeof cwd === 'string' && cwd.length > 0) return cwd;
+  if (cwd instanceof URL) return fileURLToPath(cwd);
+  return process.cwd();
+}
+
+function isExecutableFile(candidate: string): boolean {
+  try {
+    if (!statSync(candidate).isFile()) return false;
+    accessSync(candidate, fsConstants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Resolve a POSIX executable against the child's `cwd` and `env.PATH` (NOT daemon cwd).
+ * Returns the resolved absolute path when runnable, or `null` when missing/non-executable
+ * so callers can fall back to native `spawn()` and preserve `ENOENT`/`EACCES`.
+ */
+function resolveRunnableLinuxExecutable(
+  command: string,
+  cwd?: string | URL,
+  env?: NodeJS.ProcessEnv,
+): string | null {
+  if (!command) return null;
+  const baseCwd = resolveCwdString(cwd);
+  if (command.includes('/')) {
+    const resolved = isAbsolute(command) ? command : resolve(baseCwd, command);
+    return isExecutableFile(resolved) ? resolved : null;
+  }
+  const pathValue = env && Object.prototype.hasOwnProperty.call(env, 'PATH')
+    ? (env.PATH ?? '')
+    : (process.env.PATH ?? '');
+  if (!pathValue) return null;
+  for (const segment of pathValue.split(':')) {
+    const dir = segment === '' ? baseCwd : (isAbsolute(segment) ? segment : resolve(baseCwd, segment));
+    const candidate = join(dir, command);
+    if (isExecutableFile(candidate)) return candidate;
+  }
+  return null;
+}
 
 function isValidTargetScore(targetScore: number): boolean {
   return typeof targetScore === 'number' && Number.isInteger(targetScore) && targetScore >= 0 && targetScore <= 1000;
@@ -112,7 +162,10 @@ export function wrapLinuxAgentCommand(
   if (platform !== 'linux' || !isValidTargetScore(targetScore)) {
     return { command, args: [...args], wrapped: false };
   }
-  if (command.includes('/') && !existsSync(command)) {
+  // Pre-resolve using the child's cwd and env.PATH so relative paths like `./agent`
+  // existing only in `options.cwd` are protected, while missing bare or explicit
+  // commands stay unwrapped and emit native Node `ENOENT`/`EACCES`.
+  if (!resolveRunnableLinuxExecutable(command, options?.cwd, options?.env)) {
     return { command, args: [...args], wrapped: false };
   }
   return {
@@ -155,14 +208,19 @@ export function spawnWithLinuxOomProtection(
   spawnFn: typeof spawn = spawn,
   oomOptions?: LinuxOomWrapOptions,
 ): ChildProcess {
-  const wrapped = wrapLinuxAgentCommand(command, args, oomOptions);
+  const wrapped = wrapLinuxAgentCommand(command, args, {
+    cwd: options.cwd,
+    env: options.env,
+    ...oomOptions,
+  });
   return spawnFn(wrapped.command, wrapped.args, options);
 }
 
 /**
- * For SDKs that accept only a CLI executable path (not a custom `spawnFn`, e.g. Copilot),
- * materialize and reuse a content-addressed POSIX `/bin/sh` wrapper on Linux that raises
- * `/proc/self/oom_score_adj` before `exec`ing the target executable (or `node <target>.js`).
+ * For SDKs that accept only a CLI executable path (not a custom `spawnFn`, e.g. Copilot
+ * and Qoder's shared daemon), materialize and reuse a content-addressed POSIX `/bin/sh`
+ * wrapper on Linux that raises `/proc/self/oom_score_adj` before `exec`ing the target
+ * executable (or `node <target>` for JS/TS script entrypoints).
  * Fail-open: returns `targetPath` unchanged off Linux, when missing, or on fs errors.
  */
 export function ensureLinuxOomWrapperExecutable(
@@ -174,23 +232,31 @@ export function ensureLinuxOomWrapperExecutable(
   if (platform !== 'linux' || !isValidTargetScore(targetScore) || !targetPath.trim()) {
     return targetPath;
   }
-  if (targetPath.includes('/') && !existsSync(targetPath)) {
+  const resolvedTarget = NODE_SCRIPT_EXT_RE.test(targetPath)
+    ? (targetPath.includes('/')
+      ? (isAbsolute(targetPath) ? targetPath : resolve(resolveCwdString(options?.cwd), targetPath))
+      : targetPath)
+    : resolveRunnableLinuxExecutable(targetPath, options?.cwd, options?.env);
+  if (!resolvedTarget) return targetPath;
+  try {
+    if (!statSync(resolvedTarget).isFile()) return targetPath;
+  } catch {
     return targetPath;
   }
   const nodeExecPath = options?.nodeExecPath ?? process.execPath;
-  const execLine = targetPath.endsWith('.js')
-    ? `exec ${shellSingleQuote(nodeExecPath)} ${shellSingleQuote(targetPath)} "$@"`
-    : `exec ${shellSingleQuote(targetPath)} "$@"`;
+  const execLine = NODE_SCRIPT_EXT_RE.test(resolvedTarget)
+    ? `exec ${shellSingleQuote(nodeExecPath)} ${shellSingleQuote(resolvedTarget)} "$@"`
+    : `exec ${shellSingleQuote(resolvedTarget)} "$@"`;
   const script = `#!/bin/sh\n${buildLinuxOomAdjustBody(String(targetScore), options?.procPath)}\n${execLine}\n`;
   const digest = createHash('sha256').update(script).digest('hex').slice(0, 16);
   const wrapperDir = options?.wrapperDir ?? join(imcodesStateDir(), 'oom-wrappers');
   const wrapperPath = join(wrapperDir, `oom-${targetScore}-${digest}.sh`);
 
   try {
-    if (existsSync(wrapperPath)) {
+    try {
       const existing = readFileSync(wrapperPath, 'utf8');
       if (existing === script) return wrapperPath;
-    }
+    } catch { /* create below */ }
     mkdirSync(wrapperDir, { recursive: true, mode: 0o700 });
     const tmpPath = `${wrapperPath}.${process.pid}.${Date.now()}.tmp`;
     try {

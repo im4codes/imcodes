@@ -279,10 +279,100 @@ describe('linux-oom-score', () => {
     expect(jsRes.code).toBe(0);
     expect(JSON.parse(jsRes.stdout)).toEqual({ score: '700\n', arg: 'hello-js' });
 
-    // buildCopilotClientOptions wraps explicitBinaryPath on Linux and preserves it on darwin.
+    // buildCopilotClientOptions wraps explicitBinaryPath on Linux, preserves it on darwin,
+    // and never re-reads an invalid/relative COPILOT_CLI_PATH from process.env.
     const linuxOpts = buildCopilotClientOptions({}, binPath, { platform: 'linux', wrapperDir, procPath: procFile });
     expect((linuxOpts.runtime as { path?: string }).path).toBe(w1);
     const darwinOpts = buildCopilotClientOptions({}, binPath, { platform: 'darwin', wrapperDir, procPath: procFile });
     expect((darwinOpts.runtime as { path?: string }).path).toBe(binPath);
+
+    const prevCopilotEnv = process.env.COPILOT_CLI_PATH;
+    try {
+      for (const badEnv of ['/nonexistent/copilot-cli', './relative/copilot-cli']) {
+        process.env.COPILOT_CLI_PATH = badEnv;
+        expect(buildCopilotClientOptions({}, undefined, { platform: 'linux', wrapperDir, procPath: procFile }))
+          .toEqual({ mode: 'coding-agent' });
+      }
+    } finally {
+      if (prevCopilotEnv === undefined) delete process.env.COPILOT_CLI_PATH;
+      else process.env.COPILOT_CLI_PATH = prevCopilotEnv;
+    }
+
+    // Qoder `.mjs` script entrypoint wrapped through nodeExecPath so the wrapper ends in `.sh`
+    // and executes pre-exec OOM adjustment before the SDK-launched script runs.
+    const mjsPath = join(dir, 'qoder-cli.mjs');
+    writeFileSync(
+      mjsPath,
+      'import fs from "node:fs"; process.stdout.write(JSON.stringify({score:fs.readFileSync(process.argv[2],"utf8"),arg:process.argv[3]}));\n',
+      'utf8',
+    );
+    const mjsWrapper = ensureLinuxOomWrapperExecutable(mjsPath, { platform: 'linux', wrapperDir, procPath: procFile });
+    expect(mjsWrapper.endsWith('.sh')).toBe(true);
+    writeFileSync(procFile, '200\n', 'utf8');
+    const mjsRes = await runAndWait(spawn(mjsWrapper, [procFile, 'hello-mjs'], { stdio: ['ignore', 'pipe', 'pipe'] }));
+    expect(mjsRes.code).toBe(0);
+    expect(JSON.parse(mjsRes.stdout)).toEqual({ score: '700\n', arg: 'hello-mjs' });
+  });
+
+  it('resolves relative paths against options.cwd and bare commands against options.env.PATH while preserving native ENOENT', async () => {
+    const dir = makeTempDir('imcodes-oom-cwd-path-');
+    const childCwd = join(dir, 'child-cwd');
+    const fakeBinDir = join(dir, 'fake-bin');
+    const procFile = join(dir, 'oom_score_adj');
+    const observedFile = join(dir, 'observed.txt');
+    const { mkdirSync } = await import('node:fs');
+    mkdirSync(childCwd, { recursive: true });
+    mkdirSync(fakeBinDir, { recursive: true });
+
+    // 1. Relative executable existing ONLY in options.cwd (not daemon cwd) MUST be wrapped and raise to 700.
+    const relScript = join(childCwd, 'actual-agent');
+    writeFileSync(relScript, '#!/bin/sh\n/bin/cat "$1" > "$2"\n', 'utf8');
+    chmodSync(relScript, 0o700);
+    writeFileSync(procFile, '200\n', 'utf8');
+    const relChild = spawnWithLinuxOomProtection(
+      './actual-agent',
+      [procFile, observedFile],
+      { cwd: childCwd, stdio: ['ignore', 'pipe', 'pipe'] },
+      spawn,
+      { platform: 'linux', procPath: procFile, targetScore: 700 },
+    );
+    expect((await runAndWait(relChild)).code).toBe(0);
+    expect(readFileSync(observedFile, 'utf8')).toBe('700\n');
+
+    // 2. Bare executable found in options.env.PATH MUST be wrapped and raise to 700.
+    const bareBin = join(fakeBinDir, 'fake-oom-agent');
+    writeFileSync(bareBin, '#!/bin/sh\n/bin/cat "$1" > "$2"\n', 'utf8');
+    chmodSync(bareBin, 0o700);
+    writeFileSync(procFile, '200\n', 'utf8');
+    const bareChild = spawnWithLinuxOomProtection(
+      'fake-oom-agent',
+      [procFile, observedFile],
+      { env: { PATH: fakeBinDir }, stdio: ['ignore', 'pipe', 'pipe'] },
+      spawn,
+      { platform: 'linux', procPath: procFile, targetScore: 700 },
+    );
+    expect((await runAndWait(bareChild)).code).toBe(0);
+    expect(readFileSync(observedFile, 'utf8')).toBe('700\n');
+
+    // 3. Explicit empty PATH does NOT fall back to process.env.PATH.
+    expect(wrapLinuxAgentCommand('sh', ['-c', 'true'], { platform: 'linux', env: { PATH: '' } }))
+      .toEqual({ command: 'sh', args: ['-c', 'true'], wrapped: false });
+
+    // 4. Missing bare command stays unwrapped and emits native Node ENOENT error (not exit 127).
+    const missingCmd = 'imcodes-nonexistent-oom-bare-cmd';
+    expect(wrapLinuxAgentCommand(missingCmd, [], { platform: 'linux', env: { PATH: fakeBinDir } }))
+      .toEqual({ command: missingCmd, args: [], wrapped: false });
+    const spawnErr = await new Promise<NodeJS.ErrnoException | null>((resolve) => {
+      const child = spawnWithLinuxOomProtection(
+        missingCmd,
+        [],
+        { env: { PATH: fakeBinDir }, stdio: ['ignore', 'pipe', 'pipe'] },
+        spawn,
+        { platform: 'linux', procPath: procFile, targetScore: 700 },
+      );
+      child.once('error', (err) => resolve(err as NodeJS.ErrnoException));
+      child.once('exit', () => resolve(null));
+    });
+    expect(spawnErr?.code).toBe('ENOENT');
   });
 });

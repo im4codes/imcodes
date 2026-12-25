@@ -154,9 +154,10 @@ export function buildCopilotClientOptions(
   explicitBinaryPath?: string,
   oomOptions?: LinuxOomWrapperExecutableOptions,
 ): CopilotClientOptions {
-  const candidatePath = explicitBinaryPath || process.env[COPILOT_CLI_PATH_ENV]?.trim() || undefined;
-  if (!candidatePath) return { mode: 'coding-agent' };
-  const launchPath = ensureLinuxOomWrapperExecutable(candidatePath, oomOptions);
+  // Only wrap a binary path already validated and resolved by the caller so invalid/relative
+  // COPILOT_CLI_PATH values never bypass resolveCopilotExplicitBinaryPathSync() or break built-in fallback.
+  if (!explicitBinaryPath) return { mode: 'coding-agent' };
+  const launchPath = ensureLinuxOomWrapperExecutable(explicitBinaryPath, oomOptions);
   return {
     mode: 'coding-agent',
     runtime: (sdk.RuntimeConnection?.forSpawnedStdio
