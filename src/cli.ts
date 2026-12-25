@@ -61,6 +61,15 @@ process.on('warning', (warning) => {
 });
 
 import { sendCommandText, validateSendCommandRequest } from '../shared/send-command-mode.js';
+import {
+  SEND_CALLBACK_CLI_FLAGS,
+  SEND_CALLBACK_ERRORS,
+  SEND_CALLBACK_LIMITS,
+  parseCallbackHeaderEntry,
+  parseCallbackMetaJson,
+  validateSendCallbackRequest,
+  type SendCallbackConfig,
+} from '../shared/send-callback.js';
 import { Argument, Command } from 'commander';
 // These modules are imported lazily to avoid eager tmux backend detection on Windows.
 // Commands like `bind` don't need tmux/conpty and shouldn't crash when node-pty is missing.
@@ -77,6 +86,7 @@ import { printDirectSendResult, printSendResult } from './cli/send-output.js';
 import { runAuditReplyCommand } from './cli/audit-reply.js';
 import { postToHookServer } from './cli/hook-client.js';
 import { runSendCommand } from './cli/send-command.js';
+import { resolveCallbackDocInput, runSendCallback } from './cli/send-callback.js';
 import { resolveLiveHookPort } from './daemon/hook-port.js';
 import { MACOS_LAUNCH_MIGRATION_MODE } from '../shared/macos-daemon-launch.js';
 import {
@@ -732,8 +742,13 @@ program
   .option('--reply', 'Route the target response back automatically; no polling needed')
   .option('--no-reply', 'Disable automatic reply instruction (default)')
   .option('--command', 'Command mode: deliver exactly the given text (trimmed) with no sender line, context, files, reply instruction or task/pair binding. Not combinable with --reply or --files. `/stop` stops the target. Command mode uses the daemon hook only: it never falls back to direct tmux input, and fails non-zero if the hook cannot be used.')
+  .option(`${SEND_CALLBACK_CLI_FLAGS.URL} <url>`, 'Register an async HTTP(S) webhook POST callback with the final reply (external callers/scripts; distinct from --reply). Uses the daemon hook only and never falls back to direct tmux.')
+  .option(`${SEND_CALLBACK_CLI_FLAGS.META} <json>`, 'Arbitrary JSON object echoed in --callback webhook payload and/or shown with --callback-doc')
+  .option(`${SEND_CALLBACK_CLI_FLAGS.DOC} <text-or-file>`, 'Inline callback instructions/API contract or local UTF-8 file path (@path forces strict file read; max 16KB). Standalone or combined with --callback.')
+  .option(`${SEND_CALLBACK_CLI_FLAGS.HEADER} <name:value>`, 'Custom HTTP header for --callback POST (repeatable, max 8)', (val: string, prev: string[] = []) => [...prev, val], [])
+  .option(`${SEND_CALLBACK_CLI_FLAGS.TIMEOUT} <seconds>`, `Timeout in seconds waiting for callback reply (${SEND_CALLBACK_LIMITS.MIN_TIMEOUT_SEC}-${SEND_CALLBACK_LIMITS.MAX_TIMEOUT_SEC}, default ${SEND_CALLBACK_LIMITS.DEFAULT_TIMEOUT_SEC})`)
   .option('--force', 'Allow sending to an exact active session outside your project (use only with a sufficient reason)')
-  .action(async (target: string | undefined, messageParts: string[] | undefined, opts: { files?: string; all?: boolean; type?: string; list?: boolean; reply?: boolean; command?: boolean; force?: boolean }) => {
+  .action(async (target: string | undefined, messageParts: string[] | undefined, opts: { files?: string; all?: boolean; type?: string; list?: boolean; reply?: boolean; command?: boolean; callback?: string; callbackMeta?: string; callbackDoc?: string; callbackHeader?: string[]; callbackTimeout?: string; force?: boolean }) => {
     const { detectSenderSession } = await import('./util/detect-session.js');
 
     // ── --list mode: show available siblings ───────────────────────────────
@@ -819,7 +834,12 @@ program
     // rules the daemon enforces. A command has no files, no reply channel and no
     // wrapper, and goes to its own hook path so an older daemon refuses it.
     if (opts.command) {
-      const invalid = validateSendCommandRequest({ message, reply: opts.reply, files });
+      const hasAnyCallbackFlag = opts.callback !== undefined
+        || opts.callbackDoc !== undefined
+        || opts.callbackMeta !== undefined
+        || (opts.callbackHeader?.length ?? 0) > 0
+        || opts.callbackTimeout !== undefined;
+      const invalid = validateSendCommandRequest({ message, reply: opts.reply, files, callback: hasAnyCallbackFlag ? true : undefined });
       if (invalid) {
         console.error(`Error: ${invalid}`);
         process.exit(1);
@@ -834,6 +854,88 @@ program
         type: opts.type,
         target: resolvedTarget,
         force: opts.force,
+      });
+      return;
+    }
+
+    // Dual-mode external callback (`--callback` webhook + `--callback-meta` +
+    // standalone or combined `--callback-doc`): strict validation + dedicated hook path
+    // so older daemons fail closed with HTTP 404.
+    const rawCallbackHeaders = opts.callbackHeader ?? [];
+    if (opts.callback === undefined && rawCallbackHeaders.length > 0) {
+      console.error(`Error: ${SEND_CALLBACK_ERRORS.HEADER_WITHOUT_URL}`);
+      process.exit(1);
+    }
+    if (opts.callback === undefined && opts.callbackTimeout !== undefined) {
+      console.error(`Error: ${SEND_CALLBACK_ERRORS.TIMEOUT_WITHOUT_URL}`);
+      process.exit(1);
+    }
+    if (opts.callback === undefined && opts.callbackDoc === undefined && opts.callbackMeta !== undefined) {
+      console.error(`Error: ${SEND_CALLBACK_ERRORS.META_WITHOUT_TARGET}`);
+      process.exit(1);
+    }
+    if (opts.callback !== undefined || opts.callbackDoc !== undefined) {
+      const parsedHeaders: Record<string, string> = {};
+      for (const raw of rawCallbackHeaders) {
+        const parsed = parseCallbackHeaderEntry(raw);
+        if (!parsed.ok) {
+          console.error(`Error: ${parsed.error}`);
+          process.exit(1);
+        }
+        parsedHeaders[parsed.name] = parsed.value;
+      }
+      let parsedMeta: Record<string, unknown> | undefined;
+      if (opts.callbackMeta !== undefined) {
+        const metaRes = parseCallbackMetaJson(opts.callbackMeta);
+        if (!metaRes.ok) {
+          console.error(`Error: ${metaRes.error}`);
+          process.exit(1);
+        }
+        parsedMeta = metaRes.meta;
+      }
+      let resolvedDoc: string | undefined;
+      if (opts.callbackDoc !== undefined) {
+        const docRes = resolveCallbackDocInput(opts.callbackDoc);
+        if (!docRes.ok) {
+          console.error(`Error: ${docRes.error}`);
+          process.exit(1);
+        }
+        resolvedDoc = docRes.doc;
+      }
+      let timeoutSec: number | undefined;
+      if (opts.callbackTimeout !== undefined) {
+        if (!/^\d+$/.test(opts.callbackTimeout.trim())) {
+          console.error(`Error: ${SEND_CALLBACK_ERRORS.INVALID_TIMEOUT}`);
+          process.exit(1);
+        }
+        timeoutSec = Number.parseInt(opts.callbackTimeout.trim(), 10);
+      }
+      const callbackConfig: SendCallbackConfig = {
+        ...(opts.callback !== undefined ? { url: opts.callback } : {}),
+        ...(parsedMeta !== undefined ? { meta: parsedMeta } : {}),
+        ...(resolvedDoc !== undefined ? { doc: resolvedDoc } : {}),
+        ...(Object.keys(parsedHeaders).length > 0 ? { headers: parsedHeaders } : {}),
+        ...(timeoutSec !== undefined ? { timeoutSec } : {}),
+      };
+      const invalidCb = validateSendCallbackRequest({
+        callback: callbackConfig,
+        reply: opts.reply,
+        command: opts.command,
+        message,
+      });
+      if (invalidCb) {
+        console.error(`Error: ${invalidCb}`);
+        process.exit(1);
+      }
+      const cbTo = opts.all ? '*' : opts.type ?? resolvedTarget!;
+      await runSendCallback({
+        hookPort: await resolveLiveHookPort(),
+        from: async () => (await detectSenderSession().catch(() => '')) || IMCODES_EXTERNAL_CLI_SENDER,
+        to: cbTo,
+        message,
+        ...(files ? { files } : {}),
+        ...(opts.force ? { force: true } : {}),
+        callback: callbackConfig,
       });
       return;
     }

@@ -75,10 +75,13 @@ export function sendCommandFailureMessage(kind: SendCommandFailureKind, detail?:
   }
 }
 
+import { SEND_CALLBACK_ERRORS } from './send-callback.js';
+
 export interface SendCommandModeRequest {
   message?: unknown;
   reply?: unknown;
   files?: unknown;
+  callback?: unknown;
   /** Any of task/audit/identity/clone supplied alongside the command. */
   hasSendMetadata?: boolean;
 }
@@ -96,6 +99,7 @@ export interface SendCommandModeRequest {
 export function validateSendCommandRequest(request: SendCommandModeRequest): string | null {
   if (typeof request.message !== 'string' || request.message.trim().length === 0) return SEND_COMMAND_ERRORS.EMPTY;
   if (request.reply === true) return SEND_COMMAND_ERRORS.WITH_REPLY;
+  if (request.callback !== undefined) return SEND_CALLBACK_ERRORS.WITH_COMMAND;
   if (Array.isArray(request.files) && request.files.length > 0) return SEND_COMMAND_ERRORS.WITH_FILES;
   if (request.hasSendMetadata === true) return SEND_COMMAND_ERRORS.WITH_METADATA;
   return null;

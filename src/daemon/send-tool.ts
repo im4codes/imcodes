@@ -552,6 +552,12 @@ export interface HookSendDispatchInput {
   reply?: boolean;
   /** Command mode (shared/send-command-mode.ts): deliver exactly `message.trim()`, nothing else. */
   command?: boolean;
+  /** External AI callback contract (`--callback-doc`), never carrying `callback.headers`. */
+  callbackDoc?: string;
+  /** Optional caller metadata (`--callback-meta`) displayed with `callbackDoc`. */
+  callbackMeta?: Record<string, unknown>;
+  /** True when a deterministic webhook POST is also configured. */
+  hasCallbackWebhook?: boolean;
   /** Internal MCP path only: prefer native append, retain FIFO fallback. */
   deliveryMode?: MemoryMcpSendDeliveryMode;
   /** Emergency steering: auto-stop busy targets that cannot append. */
@@ -6157,6 +6163,9 @@ export async function dispatchHookSend(input: HookSendDispatchInput, deps?: Send
       replyTo: input.reply ? canonicalCallerSessionName : null,
       ...(replyAuthority ? { replyAuthority: replyAuthority.authority } : {}),
       ...(input.command ? { command: true } : {}),
+      ...(input.callbackDoc ? { callbackDoc: input.callbackDoc } : {}),
+      ...(input.callbackMeta !== undefined ? { callbackMeta: input.callbackMeta } : {}),
+      ...(input.hasCallbackWebhook ? { hasCallbackWebhook: true } : {}),
     });
     try {
       const actorOption = callerRecord

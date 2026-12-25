@@ -8,6 +8,7 @@ import {
   isSessionModelSwitchCommandText,
 } from '../../shared/session-control-commands.js';
 import { createHash } from 'node:crypto';
+import { formatSendCallbackDocBlock } from '../../shared/send-callback.js';
 import { sendCommandText } from '../../shared/send-command-mode.js';
 import { readSenderOwnerMachineAuthority, readSenderParticipantTurn } from './sender-participant-turn.js';
 import {
@@ -147,6 +148,12 @@ type BuildSessionDispatchMessageInput = {
   contextStatus?: DelegationContextStatus;
   /** Command mode: deliver `message.trim()` and nothing else (shared/send-command-mode.ts). */
   command?: boolean;
+  /** External AI callback contract instructions (`--callback-doc`). Never carries `callback.headers`. */
+  callbackDoc?: string;
+  /** Optional caller metadata (`--callback-meta`) displayed alongside `callbackDoc`. */
+  callbackMeta?: Record<string, unknown>;
+  /** True when a deterministic daemon webhook POST is also registered for this turn. */
+  hasCallbackWebhook?: boolean;
 };
 
 /**
@@ -196,6 +203,13 @@ export function buildSessionDispatchMessage(
     result += `\n\n${buildAgentDelegationReplyInstruction(options.replyTo, options.replyAuthority, {
       taskPairEngine: isPairsEngineSession(options.replyTo),
     })}`;
+  }
+  if (options.callbackDoc?.trim()) {
+    const safeDoc = neutralizeAgentDelegationEnvelopeMarkers(options.callbackDoc.trim());
+    const safeMeta = options.callbackMeta !== undefined
+      ? (JSON.parse(neutralizeAgentDelegationEnvelopeMarkers(JSON.stringify(options.callbackMeta))) as Record<string, unknown>)
+      : undefined;
+    result += `\n\n${formatSendCallbackDocBlock(safeDoc, safeMeta, options.hasCallbackWebhook)}`;
   }
   return result;
 }

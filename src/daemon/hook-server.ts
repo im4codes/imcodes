@@ -137,6 +137,17 @@ import { MCP_ERROR_REASONS } from '../../shared/memory-mcp-errors.js';
 import { isDaemonHostConfirmedShared } from './cli-control-state.js';
 import { readSenderParticipantTurn } from './sender-participant-turn.js';
 import {
+  SEND_CALLBACK_ERRORS,
+  SEND_CALLBACK_HOOK_PATH,
+  validateSendCallbackRequest,
+  type SendCallbackConfig,
+} from '../../shared/send-callback.js';
+import {
+  canRegisterSendCallbackWatchers,
+  clearSendCallbackWatchers,
+  registerSendCallbackWatcher,
+} from './send-callback.js';
+import {
   SESSION_IDENTITY_HOOK_TOKEN_HEADER,
   SESSION_IDENTITY_REPORT_HOOK_PATH,
   SESSION_IDENTITY_REPORT_MAX_BODY_BYTES,
@@ -812,6 +823,7 @@ export function getQueue(target: string): QueuedMessage[] {
 export function clearQueues(): void {
   messageQueue.clear();
   rateLimiter.clear();
+  clearSendCallbackWatchers();
   for (const bucket of lifecycleLimiter.values()) if (bucket.timer) clearTimeout(bucket.timer);
   lifecycleLimiter.clear();
   lifecycleIdempotency.clear();
@@ -830,6 +842,8 @@ interface SendRequest {
   force?: boolean;
   /** Only meaningful on SEND_COMMAND_HOOK_PATH; rejected on `/send` (see handleSend). */
   command?: boolean;
+  /** Only meaningful on SEND_CALLBACK_HOOK_PATH; rejected on `/send` (see handleSend). */
+  callback?: SendCallbackConfig;
   deliveryMode?: MemoryMcpSendDeliveryMode;
   emergency?: boolean;
   enmergency?: boolean;
@@ -860,6 +874,7 @@ async function handleSend(
   body: SendRequest,
   commandMode = false,
   headers: http.IncomingHttpHeaders = {},
+  callbackMode = false,
 ): Promise<{ status: number; body: Record<string, unknown> }> {
   const { from, to, message, depth = 0 } = body;
 
@@ -869,14 +884,28 @@ async function handleSend(
   if (!commandMode && body.command !== undefined) {
     return { status: 400, body: { ok: false, error: `command mode requires ${SEND_COMMAND_HOOK_PATH}` } };
   }
+  // Same fail-closed version-skew contract for external webhook callbacks.
+  if (!callbackMode && body.callback !== undefined) {
+    return { status: 400, body: { ok: false, error: SEND_CALLBACK_ERRORS.REQUIRES_DEDICATED_PATH } };
+  }
   if (commandMode) {
     const invalid = validateSendCommandRequest({
       message,
       reply: body.reply,
       files: body.files,
+      callback: body.callback,
       hasSendMetadata: body.supervision !== undefined || body.messageId !== undefined,
     });
     if (invalid) return { status: 400, body: { ok: false, error: invalid } };
+  }
+  if (callbackMode) {
+    const invalidCb = validateSendCallbackRequest({
+      callback: body.callback,
+      reply: body.reply,
+      command: commandMode || body.command === true,
+      message,
+    });
+    if (invalidCb) return { status: 400, body: { ok: false, error: invalidCb } };
   }
 
   // Validate required fields
@@ -910,12 +939,30 @@ async function handleSend(
   const allSessions = listSessions();
   const senderAuth = resolveVerifiedHookSender(from, headers, allSessions);
   if (senderAuth.kind === 'credential_rejected') {
-    warnHookCredentialRejected(commandMode ? SEND_COMMAND_HOOK_PATH : '/send', from, headers);
+    warnHookCredentialRejected(
+      callbackMode ? SEND_CALLBACK_HOOK_PATH : commandMode ? SEND_COMMAND_HOOK_PATH : '/send',
+      from,
+      headers,
+    );
     return { status: 403, body: { ok: false, error: HOOK_SESSION_CREDENTIAL_ERROR } };
   }
   const senderRecord = senderAuth.kind === 'verified' ? senderAuth.session : null;
 
   const canonicalFrom = senderRecord ? senderRecord.name : from;
+  const hasCallbackWebhook = callbackMode && typeof body.callback?.url === 'string' && body.callback.url.length > 0;
+  const hasCallbackDoc = callbackMode && typeof body.callback?.doc === 'string' && body.callback.doc.trim().length > 0;
+  // Security boundary: shared-session participant turns cannot ask the host
+  // daemon to POST arbitrary LAN/external URLs via --callback.
+  if (hasCallbackWebhook && senderRecord) {
+    const participantTurn = readSenderParticipantTurn(canonicalFrom);
+    if (
+      participantTurn
+      && participantTurn.hasHumanParticipant !== false
+      && participantTurn.actorUserId !== IMCODES_EXTERNAL_CLI_SENDER
+    ) {
+      return { status: 403, body: { ok: false, error: SEND_CALLBACK_ERRORS.FORBIDDEN_PARTICIPANT } };
+    }
+  }
   const resolvedSenderArg: SessionRecord | null | 'ambiguous' = senderAuth.kind === 'verified'
     ? senderAuth.session
     : senderAuth.ambiguous
@@ -975,6 +1022,12 @@ async function handleSend(
     };
   }
 
+  // Enforce callback watcher capacity BEFORE dispatch so callers get a clean 429
+  // without sending an untracked message. Doc-only sends consume zero watcher slots.
+  if (hasCallbackWebhook && !canRegisterSendCallbackWatchers(result.targets.length)) {
+    return { status: 429, body: { ok: false, error: SEND_CALLBACK_ERRORS.CAPACITY_EXCEEDED } };
+  }
+
   // Ordinary messages retain abuse protection. Urgent /stop was handled above
   // on the priority path and must never consume or wait on this bucket.
   if (!checkRateLimit(canonicalFrom)) {
@@ -985,6 +1038,7 @@ async function handleSend(
   recordSend(canonicalFrom);
 
   const projectRoot = senderRecord ? senderRecord.projectDir : null;
+  const callbackStartTs = hasCallbackWebhook ? Date.now() : 0;
   let dispatch;
   try {
     dispatch = await dispatchHookSend({
@@ -997,6 +1051,9 @@ async function handleSend(
       reply: body.reply === true,
       ...(body.emergency === true || body.enmergency === true || body.enmergacy === true ? { emergency: true } : {}),
       ...(commandMode ? { command: true } : {}),
+      ...(hasCallbackDoc && body.callback?.doc ? { callbackDoc: body.callback.doc } : {}),
+      ...(hasCallbackDoc && body.callback?.meta !== undefined ? { callbackMeta: body.callback.meta } : {}),
+      ...(hasCallbackDoc && hasCallbackWebhook ? { hasCallbackWebhook: true } : {}),
       ...(body.deliveryMode ? { deliveryMode: body.deliveryMode } : {}),
       ...(body.supervision ? { supervision: body.supervision } : {}),
       ...(body.messageId ? { messageId: body.messageId } : {}),
@@ -1004,6 +1061,29 @@ async function handleSend(
   } catch (err) {
     return { status: 400, body: { ok: false, error: (err as Error).message } };
   }
+
+  // Synchronously register one non-blocking callback watcher per accepted target (webhook mode only).
+  let callbackRegistered = false;
+  if (hasCallbackWebhook && body.callback && dispatch.messages.length > 0) {
+    const labelByTarget = new Map(result.targets.map((t) => [t.name, t.label]));
+    for (const item of dispatch.messages) {
+      if (!item.messageId) continue;
+      registerSendCallbackWatcher({
+        callback: body.callback,
+        dispatchId: dispatch.dispatchId,
+        messageId: item.messageId,
+        session: item.target,
+        ...(labelByTarget.get(item.target) ? { label: labelByTarget.get(item.target) } : {}),
+        initialStatus: item.status === 'queued' ? 'queued' : 'delivered',
+        startTs: callbackStartTs,
+      });
+      callbackRegistered = true;
+    }
+  }
+  const callbackFlags = {
+    ...(callbackRegistered ? { callbackRegistered: true } : {}),
+    ...(hasCallbackDoc ? { callbackDocAttached: true } : {}),
+  };
 
   if (result.targets.length === 1) {
     const target = result.targets[0].name;
@@ -1017,6 +1097,7 @@ async function handleSend(
           target,
           dispatchId: dispatch.dispatchId,
           messageId,
+          ...callbackFlags,
           ...(dispatch.messages[0]?.delegationId ? { delegationId: dispatch.messages[0].delegationId } : {}),
         },
       };
@@ -1030,6 +1111,7 @@ async function handleSend(
           target,
           dispatchId: dispatch.dispatchId,
           messageId,
+          ...callbackFlags,
           ...(dispatch.messages[0]?.delegationId ? { delegationId: dispatch.messages[0].delegationId } : {}),
         },
       };
@@ -1046,6 +1128,7 @@ async function handleSend(
       queued: dispatch.queued,
       dispatchId: dispatch.dispatchId,
       messages: dispatch.messages,
+      ...callbackFlags,
       ...(dispatch.errors.length > 0 ? { errors: dispatch.errors } : {}),
     },
   };
@@ -2434,7 +2517,7 @@ export async function startHookServer(
       return;
     }
 
-    if (url === '/send' || url === SEND_COMMAND_HOOK_PATH) {
+    if (url === '/send' || url === SEND_COMMAND_HOOK_PATH || url === SEND_CALLBACK_HOOK_PATH) {
       // Content-Type validation for /send
       const contentType = req.headers['content-type'] ?? '';
       if (!contentType.includes('application/json')) {
@@ -2451,6 +2534,7 @@ export async function startHookServer(
           parsed,
           url === SEND_COMMAND_HOOK_PATH,
           req.headers,
+          url === SEND_CALLBACK_HOOK_PATH,
         );
         const retryAfterMs = result.status === 429 && typeof result.body.retryAfterMs === 'number' ? result.body.retryAfterMs : undefined;
         res.writeHead(result.status, {
@@ -3041,10 +3125,14 @@ export async function startHookServer(
     });
   };
 
-  serverCloseCleanups.set(server, () => closeMemoryMcpHttp());
+  serverCloseCleanups.set(server, async () => {
+    clearSendCallbackWatchers();
+    await closeMemoryMcpHttp();
+  });
   server.on('close', () => {
     clearLiveHookServerPort(server);
     if (!rebinding && (!options.rebindOnListenerLoss || intentionallyClosing.has(server))) {
+      clearSendCallbackWatchers();
       void closeMemoryMcpHttp();
     }
   });
