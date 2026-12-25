@@ -4947,4 +4947,30 @@ done
       ),
     ).toBeNull();
   });
+
+  it('maps macOS unsupportedTool(screenshot) and cgWindowNotFound(-10005) to actionable errors', () => {
+    const shotErr = normalizeComputerUseErrorForTest(
+      'screenshot',
+      'unsupportedTool("screenshot")',
+      'darwin',
+    );
+    expect(shotErr.error).toContain('macos_screenshot_unsupported_by_helper');
+    expect(shotErr.error).not.toContain('unsupportedTool');
+
+    const cgErr = normalizeComputerUseErrorForTest(
+      'get_app_state',
+      'Apple event error -10005: cgWindowNotFound',
+      'darwin',
+    );
+    expect(cgErr.error).toContain('macos_target_app_ax_disabled');
+    expect(cgErr.error).toContain('browser_*');
+
+    // Non-macOS keeps original message unchanged.
+    const linuxErr = normalizeComputerUseErrorForTest(
+      'screenshot',
+      'unsupportedTool("screenshot")',
+      'linux',
+    );
+    expect(linuxErr.error).toBe('unsupportedTool("screenshot")');
+  });
 });

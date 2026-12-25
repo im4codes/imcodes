@@ -21,6 +21,8 @@ interface Props {
   resolvePinText?: (pin: MessagePin) => string;
   onUnpin: (pin: MessagePin) => void;
   onDismissError?: () => void;
+  expanded?: boolean;
+  onExpandedChange?: (next: boolean) => void;
 }
 export function MessagePinsBar({
   pins,
@@ -37,10 +39,18 @@ export function MessagePinsBar({
   resolvePinText,
   onUnpin,
   onDismissError,
+  expanded: controlledExpanded,
+  onExpandedChange,
 }: Props) {
   const { t, i18n } = useTranslation();
   const barRef = useRef<HTMLElement>(null);
-  const [expanded, setExpanded] = useState(false);
+  const [uncontrolledExpanded, setUncontrolledExpanded] = useState(false);
+  const expanded = controlledExpanded ?? uncontrolledExpanded;
+  const setExpanded = (value: boolean | ((prev: boolean) => boolean)) => {
+    const next = typeof value === 'function' ? value(expanded) : value;
+    if (controlledExpanded === undefined) setUncontrolledExpanded(next);
+    onExpandedChange?.(next);
+  };
   const [previewPin, setPreviewPin] = useState<MessagePin | null>(null);
   const [tab, setTab] = useState<'current' | 'all'>('current');
   const [query, setQuery] = useState('');

@@ -21,6 +21,8 @@ export const APP_CSP_DIRECTIVES: Readonly<Record<string, readonly string[]>> = O
   'frame-ancestors': ["'none'"],
 });
 
+export const APP_PERMISSIONS_POLICY = 'camera=(self), microphone=(self), geolocation=()';
+
 export function buildAppContentSecurityPolicy(
   directives: Readonly<Record<string, readonly string[]>> = APP_CSP_DIRECTIVES,
 ): string {

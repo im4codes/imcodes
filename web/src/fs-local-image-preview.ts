@@ -2,6 +2,7 @@ import type { ChatLocalImagePreviewResult } from './components/ChatLocalImagePre
 import type { WsClient } from './ws-client.js';
 import { buildAttachmentDownloadUrl } from './api.js';
 import { pathBasename } from './util/path-utils.js';
+import { resolveFilePreviewVersionFromResponse } from '../../shared/file-preview-version.js';
 
 export interface LoadFsLocalImagePreviewOptions {
   sessionName?: string;
@@ -16,8 +17,22 @@ export interface LoadFsLocalImagePreviewOptions {
   serverId?: string;
   /** Resolve an assistant-authored reference daemon-side before reading. */
   chatFileReference?: boolean;
+  /** Optional `${size}:${floor(mtimeMs)}` fingerprint for zero-byte conditional validation. */
+  cachedVersion?: string;
   /** Injectable for tests; defaults to the authenticated attachment URL builder. */
   buildDownloadUrl?: (serverId: string, downloadId: string, sessionName?: string) => Promise<string>;
+}
+
+export interface LoadFsLocalImagePreviewResult extends ChatLocalImagePreviewResult {
+  notModified?: boolean;
+  size?: number;
+  mtimeMs?: number;
+}
+
+function makePreviewError(message: string, code?: string): Error & { code?: string } {
+  const err = new Error(message) as Error & { code?: string };
+  if (code) err.code = code;
+  return err;
 }
 
 /** Read a local image through the existing scoped daemon file-preview channel. */
@@ -25,7 +40,7 @@ export function loadFsLocalImagePreview(
   ws: WsClient,
   path: string,
   options: LoadFsLocalImagePreviewOptions = {},
-): Promise<ChatLocalImagePreviewResult> {
+): Promise<LoadFsLocalImagePreviewResult> {
   return new Promise((resolve, reject) => {
     let requestId: string | null = null;
     let settled = false;
@@ -41,6 +56,31 @@ export function loadFsLocalImagePreview(
 
     unsubscribe = ws.onMessage((message) => {
       if (message.type !== 'fs.read_response' || requestId === null || message.requestId !== requestId) return;
+      const versionMeta = message as {
+        notModified?: boolean;
+        fileVersion?: unknown;
+        size?: unknown;
+        mtimeMs?: unknown;
+        mtime?: unknown;
+        error?: unknown;
+      };
+      const fileVersion = resolveFilePreviewVersionFromResponse(versionMeta);
+      const size = typeof versionMeta.size === 'number' ? versionMeta.size : undefined;
+      const mtimeMs = typeof versionMeta.mtimeMs === 'number'
+        ? versionMeta.mtimeMs
+        : (typeof versionMeta.mtime === 'number' ? versionMeta.mtime : undefined);
+
+      if (message.status === 'ok' && versionMeta.notModified === true) {
+        finish(() => resolve({
+          dataUrl: '',
+          alt: pathBasename(path),
+          notModified: true,
+          ...(fileVersion ? { fileVersion } : {}),
+          ...(size !== undefined ? { size } : {}),
+          ...(mtimeMs !== undefined ? { mtimeMs } : {}),
+        }));
+        return;
+      }
       if (
         message.status === 'ok'
         && message.encoding === 'base64'
@@ -52,6 +92,9 @@ export function loadFsLocalImagePreview(
         finish(() => resolve({
           dataUrl: `data:${message.mimeType};base64,${message.content}`,
           alt: pathBasename(path),
+          ...(fileVersion ? { fileVersion } : {}),
+          ...(size !== undefined ? { size } : {}),
+          ...(mtimeMs !== undefined ? { mtimeMs } : {}),
         }));
         return;
       }
@@ -72,21 +115,33 @@ export function loadFsLocalImagePreview(
         const serverId = options.serverId;
         finish(() => {
           build(serverId, downloadId, options.sessionName)
-            .then((dataUrl) => resolve({ dataUrl, alt: pathBasename(path) }))
-            .catch(() => reject(new Error(options.errorMessage ?? 'file_preview_failed')));
+            .then((dataUrl) => resolve({
+              dataUrl,
+              alt: pathBasename(path),
+              ...(fileVersion ? { fileVersion } : {}),
+              ...(size !== undefined ? { size } : {}),
+              ...(mtimeMs !== undefined ? { mtimeMs } : {}),
+            }))
+            .catch(() => reject(makePreviewError(options.errorMessage ?? 'file_preview_failed')));
         });
         return;
       }
-      finish(() => reject(new Error(options.errorMessage ?? 'file_preview_failed')));
+      const errCode = typeof versionMeta.error === 'string' ? versionMeta.error : undefined;
+      finish(() => reject(makePreviewError(options.errorMessage ?? 'file_preview_failed', errCode)));
     });
 
     timer = setTimeout(() => {
-      finish(() => reject(new Error(options.timeoutMessage ?? 'file_preview_timeout')));
+      finish(() => reject(makePreviewError(options.timeoutMessage ?? 'file_preview_timeout', 'timeout')));
     }, options.timeoutMs ?? 22_000);
 
     try {
-      requestId = options.chatFileReference
-        ? ws.fsReadFile(path, options.sessionName, { chatFileReference: true })
+      const readOptions = {
+        ...(options.chatFileReference ? { chatFileReference: true } : {}),
+        ...(options.cachedVersion ? { cachedVersion: options.cachedVersion } : {}),
+      };
+      const hasOptions = Object.keys(readOptions).length > 0;
+      requestId = hasOptions
+        ? ws.fsReadFile(path, options.sessionName, readOptions)
         : options.sessionName
           ? ws.fsReadFile(path, options.sessionName)
           : ws.fsReadFile(path);

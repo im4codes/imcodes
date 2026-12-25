@@ -3760,6 +3760,13 @@ function actionableComputerUseError(
   if (platform === 'darwin' && text.includes('signed_macos_open_computer_use_helper_authenticity_failed')) {
     return 'Desktop app control is unavailable because the packaged Open Computer Use app failed signature verification. Reinstall or repair the signed IM.codes package; no unverified helper was executed.';
   }
+  if (platform === 'darwin' && tool === 'screenshot' && /unsupportedTool\s*\(\s*["']?screenshot["']?\s*\)|unknown[_ ]tool.*screenshot/i.test(text)) {
+    return 'macos_screenshot_unsupported_by_helper: OpenComputerUse MCP on macOS does not provide a screenshot tool. Upgrade or route screenshot requests through the verified aiDesk.to edge helper (aidesk-agent --aidesk-cu-server).';
+  }
+  if (platform === 'darwin' && (tool === 'get_app_state' || tool === COMPUTER_USE_ACCESSIBILITY_TREE_TOOL)
+    && (/cgWindowNotFound/i.test(text) || /Apple event error -10005/i.test(text))) {
+    return `${text} (hint: on macOS this often indicates macos_target_app_ax_disabled — Accessibility is granted, but the target app itself returned kAXErrorAPIDisabled/-25211, commonly after an on-disk auto-update while running. Restart the target app, use browser_* CDP for Chrome/Edge, or use screenshot + coordinate actions.)`;
+  }
   return text;
 }
 

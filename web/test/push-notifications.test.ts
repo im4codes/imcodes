@@ -79,6 +79,39 @@ describe('push notification badge reset', () => {
     });
   });
 
+  it('navigates to the target session on IMCODES_VIEW_QUESTION and safely ignores missing coordinates', async () => {
+    const navigate = vi.fn();
+    window.addEventListener('deck:navigate', navigate);
+    try {
+      const { initPushNotifications } = await import('../src/push-notifications.js');
+      await initPushNotifications('api-key', 'https://app.im.codes');
+
+      pushListeners.pushNotificationActionPerformed?.({
+        actionId: 'IMCODES_VIEW_QUESTION',
+        notification: {
+          data: { serverId: 'srv-9', session: 'deck_proj_brain' },
+        },
+      });
+      expect(navigate).toHaveBeenCalledTimes(1);
+      expect((navigate.mock.calls[0]?.[0] as CustomEvent).detail).toEqual({
+        serverId: 'srv-9',
+        session: 'deck_proj_brain',
+        preferWorkspaceAggregate: true,
+      });
+
+      // Legacy notification or payload missing serverId/session should open cleanly without throwing or navigating.
+      expect(() => {
+        pushListeners.pushNotificationActionPerformed?.({
+          actionId: 'IMCODES_VIEW_QUESTION',
+          notification: { data: {} },
+        });
+      }).not.toThrow();
+      expect(navigate).toHaveBeenCalledTimes(1);
+    } finally {
+      window.removeEventListener('deck:navigate', navigate);
+    }
+  });
+
   it('is a safe no-op for the Android without-FCM build', async () => {
     (globalThis as Record<string, unknown>).__PUSH_FCM__ = false;
     (globalThis as Record<string, unknown>).Capacitor = {

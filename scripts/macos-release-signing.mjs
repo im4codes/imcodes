@@ -40,6 +40,167 @@ export const MACOS_RELEASE_SIGNING_TOOLS = Object.freeze({
   ditto: '/usr/bin/ditto',
 });
 
+export function isMacosAppleDoubleEntryName(name) {
+  if (typeof name !== 'string' || name.length === 0) return false;
+  return name.startsWith('._') || name === '__MACOSX';
+}
+
+/**
+ * Matches macOS metadata / AppleDouble entries that pollute app bundles and caches:
+ * AppleDouble (`._*`), Finder metadata (`.DS_Store`), and Finder zip wrapper (`__MACOSX`).
+ * Deliberately does NOT match legitimate dotfiles such as `.bin`, `.npmignore`, `.env`, `.keep`.
+ */
+export function isMacosMetadataEntryName(name) {
+  return isMacosAppleDoubleEntryName(name) || name === '.DS_Store';
+}
+
+function isRealDirectoryViaLstat(absPath) {
+  try {
+    const st = lstatSync(absPath);
+    return !st.isSymbolicLink() && st.isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Single shared iterative walker over `rootDir` that never follows symlinks.
+ * Safe for 60,000+ entry `.app` bundles, `DT_UNKNOWN` filesystems, and non-directory paths.
+ */
+function walkMacosMetadataEntries(rootDir, { appleDoubleOnly = false, maxResults = Infinity, onMatch } = {}) {
+  if (!rootDir || !existsSync(rootDir) || maxResults <= 0) return [];
+  if (!isRealDirectoryViaLstat(rootDir)) return [];
+  const matches = appleDoubleOnly ? isMacosAppleDoubleEntryName : isMacosMetadataEntryName;
+  const visited = [];
+  const stack = [{ absDir: resolve(rootDir), relPrefix: '' }];
+  while (stack.length > 0 && visited.length < maxResults) {
+    const { absDir, relPrefix } = stack.pop();
+    let entries;
+    try {
+      entries = readdirSync(absDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      const absPath = join(absDir, entry.name);
+      const relPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+      if (matches(entry.name)) {
+        onMatch?.(absPath, relPath);
+        visited.push(relPath);
+        if (visited.length >= maxResults) break;
+        continue;
+      }
+      if (entry.isSymbolicLink()) continue;
+      if (entry.isDirectory() || (!entry.isFile() && isRealDirectoryViaLstat(absPath))) {
+        stack.push({ absDir: absPath, relPrefix: relPath });
+      }
+    }
+  }
+  return visited.sort();
+}
+
+/**
+ * Iteratively find macOS metadata entries under `rootDir` without following symlinks.
+ */
+export function findMacosMetadataFiles(rootDir, { appleDoubleOnly = false, maxResults = 50 } = {}) {
+  return walkMacosMetadataEntries(rootDir, { appleDoubleOnly, maxResults });
+}
+
+/**
+ * Iteratively remove all `._*`, `.DS_Store`, and `__MACOSX` entries under `rootDir`
+ * without ever following symlinks or deleting symlink targets.
+ */
+export function stripMacosMetadataFiles(rootDir) {
+  return walkMacosMetadataEntries(rootDir, {
+    appleDoubleOnly: false,
+    maxResults: Infinity,
+    onMatch: (absPath) => {
+      rmSync(absPath, { recursive: true, force: true });
+    },
+  });
+}
+
+const NOTARY_FLAG_VALUE_RE = /(^|\s)(--key|--key-id|--issuer)(?:=|\s+)(\S+)/giu;
+const PEM_PRIVATE_KEY_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/gu;
+
+function sanitizeNotaryText(text, secrets = []) {
+  let out = redactSecretValues(text, secrets);
+  out = out.replace(PEM_PRIVATE_KEY_RE, '[REDACTED_PRIVATE_KEY]');
+  out = out.replace(NOTARY_FLAG_VALUE_RE, '$1$2 [REDACTED]');
+  return out;
+}
+
+function summarizeNotaryLogFailure(logError, secrets = []) {
+  const statusLabel = logError?.status ?? logError?.signal ?? logError?.code;
+  const stderrText = streamText(logError?.stderr)?.trim();
+  const rawMessage = logError instanceof Error ? logError.message : String(logError);
+  const strippedMessage = rawMessage.replace(/^Command failed:[^\n]*(?:\n|$)/u, '').trim();
+  const detail = stderrText || strippedMessage;
+  const safeDetail = sanitizeNotaryText(detail, secrets).replace(/\s+/gu, ' ').trim();
+  if (statusLabel !== undefined && safeDetail) {
+    return `(${statusLabel}) ${safeDetail}`.slice(0, 300);
+  }
+  if (safeDetail) return safeDetail.slice(0, 300);
+  if (statusLabel !== undefined) return `exit ${statusLabel}`;
+  return 'unknown error';
+}
+
+/**
+ * Format `xcrun notarytool log <submissionId>` output into a bounded, credential-free summary.
+ */
+export function formatNotarizationLogSummary(rawLog, { maxIssues = 10, maxChars = 4000, redactValues = [] } = {}) {
+  const finalize = (text) => {
+    const safe = sanitizeNotaryText(text, redactValues).trim();
+    if (!safe) return '';
+    if (safe.length <= maxChars) return safe;
+    return `${safe.slice(0, Math.max(0, maxChars - 16))}... [truncated]`;
+  };
+  if (rawLog === null || rawLog === undefined) return '';
+  let parsed = null;
+  if (typeof rawLog === 'object') {
+    parsed = rawLog;
+  } else {
+    const trimmed = String(rawLog).trim();
+    if (!trimmed) return '';
+    try {
+      const candidate = JSON.parse(trimmed);
+      if (candidate !== null && typeof candidate === 'object') {
+        parsed = candidate;
+      } else {
+        return finalize(trimmed);
+      }
+    } catch {
+      return finalize(trimmed);
+    }
+  }
+
+  const lines = [];
+  const headerParts = [];
+  if (parsed.status !== undefined) headerParts.push(`status=${String(parsed.status)}`);
+  if (typeof parsed.statusSummary === 'string' && parsed.statusSummary.trim()) {
+    headerParts.push(`summary=${parsed.statusSummary.trim()}`);
+  }
+  if (headerParts.length > 0) {
+    lines.push(`Notary log: ${headerParts.join(' ')}`);
+  }
+  if (Array.isArray(parsed.issues) && parsed.issues.length > 0) {
+    const limit = Math.max(0, maxIssues);
+    for (const issue of parsed.issues.slice(0, limit)) {
+      if (!issue || typeof issue !== 'object') continue;
+      const severity = issue.severity ? `[${String(issue.severity)}]` : '[issue]';
+      const arch = issue.architecture ? ` (${String(issue.architecture)})` : '';
+      const path = issue.path ? ` ${String(issue.path)}:` : '';
+      const message = issue.message ? ` ${String(issue.message)}` : '';
+      const docUrl = issue.docUrl ? ` (${String(issue.docUrl)})` : '';
+      lines.push(`- ${severity}${arch}${path}${message}${docUrl}`);
+    }
+    if (parsed.issues.length > limit) {
+      lines.push(`... and ${parsed.issues.length - limit} more issue(s)`);
+    }
+  }
+  return finalize(lines.join('\n'));
+}
+
 const SHA1_RE = /^[A-F0-9]{40}$/;
 const TEAM_ID_RE = /^[A-Z0-9]{10}$/;
 const IDENTITY_LINE_RE = /^\s*\d+\)\s+([A-F0-9]{40})\s+"([^"]+)"\s*$/gmu;
@@ -127,7 +288,10 @@ export function parseNotarizationSubmission(raw) {
     throw new Error('notarytool submission is missing an id');
   }
   if (status !== 'Accepted') {
-    throw new Error(`notarization was not accepted: status=${String(status)} submissionId=${submissionId}`);
+    const error = new Error(`notarization was not accepted: status=${String(status)} submissionId=${submissionId}`);
+    error.submissionId = submissionId;
+    error.notaryStatus = status;
+    throw error;
   }
   return Object.freeze({ submissionId, status });
 }
@@ -976,6 +1140,17 @@ function isRetryableNotarizationTransportError(error) {
 
 function* notarizationSubmissionSteps(input) {
   const { direct, uploadPath, attempts, dittoArgs, submitArgs } = prepareNotarizationSubmission(input);
+  const { artifactPath, apiKeyPath, apiKeyId, apiIssuer } = input;
+  if (!direct && existsSync(artifactPath) && isRealDirectoryViaLstat(artifactPath)) {
+    const offending = findMacosMetadataFiles(artifactPath, { appleDoubleOnly: true });
+    if (offending.length > 0) {
+      throw new Error(
+        `Refusing to notarize ${artifactPath}: bundle contains ${offending.length} macOS AppleDouble/metadata `
+        + `entr${offending.length === 1 ? 'y' : 'ies'} (ditto -x -k absorbs ._* files and breaks CodeResources): `
+        + `${offending.slice(0, 10).join(', ')}`,
+      );
+    }
+  }
   try {
     if (!direct) {
       // `--keepParent` so the archive contains the bundle, not its contents.
@@ -996,9 +1171,39 @@ function* notarizationSubmissionSteps(input) {
     for (let attempt = 1; attempt <= attempts; attempt += 1) {
       try {
         const output = yield { type: 'run', tool: MACOS_RELEASE_SIGNING_TOOLS.xcrun, args: submitArgs };
-        return parseNotarizationSubmission(output);
+        try {
+          return parseNotarizationSubmission(output);
+        } catch (parseError) {
+          if (parseError && typeof parseError.submissionId === 'string' && parseError.submissionId.length > 0) {
+            const notarySecrets = [apiKeyPath, apiKeyId, apiIssuer];
+            const logArgs = [
+              'notarytool', 'log', parseError.submissionId,
+              '--key', apiKeyPath,
+              '--key-id', apiKeyId,
+              '--issuer', apiIssuer,
+            ];
+            let summary = '';
+            try {
+              const rawLog = yield { type: 'log', tool: MACOS_RELEASE_SIGNING_TOOLS.xcrun, args: logArgs };
+              summary = formatNotarizationLogSummary(rawLog, { redactValues: notarySecrets });
+            } catch (logError) {
+              const safeLogMsg = summarizeNotaryLogFailure(logError, notarySecrets);
+              process.stderr.write(`[macOS notary] failed to fetch notarytool log for ${parseError.submissionId}: ${safeLogMsg}\n`);
+            }
+            if (summary) {
+              process.stderr.write(`[macOS notary] rejection details for ${parseError.submissionId}:\n${summary}\n`);
+              const enriched = new Error(`${parseError.message}\n${summary}`);
+              enriched.submissionId = parseError.submissionId;
+              enriched.notaryStatus = parseError.notaryStatus;
+              throw enriched;
+            }
+          }
+          throw parseError;
+        }
       } catch (error) {
-        if (attempt === attempts || !isRetryableNotarizationTransportError(error)) throw error;
+        if (attempt === attempts || Boolean(error?.submissionId) || !isRetryableNotarizationTransportError(error)) {
+          throw error;
+        }
         lastError = error;
       }
     }

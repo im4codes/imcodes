@@ -41,6 +41,10 @@ export const TCP_TUNNEL_CLIENT_HEADER_BYTES = 5;
 export const TCP_TUNNEL_DAEMON_HEADER_BYTES = 6;
 export const LOCAL_PREVIEW_HISTORY_MAX = 10;
 
+export const TCP_TUNNEL_STICKY_MIN_PORT = 1024;
+export const TCP_TUNNEL_PRIVILEGED_PORT_OFFSET = 10000;
+export const TCP_TUNNEL_MAX_PREFERRED_PORTS = 16;
+
 export const TCP_TUNNEL_LIMITS = {
   MIN_PORT: 1,
   MAX_PORT: 65535,
@@ -92,6 +96,52 @@ export function isValidTcpTunnelPort(port: unknown): port is number {
     && port >= TCP_TUNNEL_LIMITS.MIN_PORT
     && port <= TCP_TUNNEL_LIMITS.MAX_PORT
   );
+}
+
+export function isStickyTcpTunnelPort(port: unknown): port is number {
+  return (
+    typeof port === 'number'
+    && Number.isInteger(port)
+    && port >= TCP_TUNNEL_STICKY_MIN_PORT
+    && port <= TCP_TUNNEL_LIMITS.MAX_PORT
+  );
+}
+
+/**
+ * Filter candidate local loopback ports to unique integers in 1024..65535,
+ * preserving caller order and capping at TCP_TUNNEL_MAX_PREFERRED_PORTS.
+ */
+export function sanitizePreferredLocalTunnelPorts(raw: unknown): number[] {
+  if (!Array.isArray(raw)) return [];
+  const out: number[] = [];
+  const seen = new Set<number>();
+  for (const item of raw) {
+    if (!isStickyTcpTunnelPort(item) || seen.has(item)) continue;
+    seen.add(item);
+    out.push(item);
+    if (out.length >= TCP_TUNNEL_MAX_PREFERRED_PORTS) break;
+  }
+  return out;
+}
+
+/**
+ * Derive ordered non-privileged local loopback port candidates for `targetPort`:
+ * use `targetPort` directly when in 1024..65535 (or `targetPort + 10000` for
+ * privileged ports 1..1023), incrementing sequentially up to 16 candidates
+ * (clamped at 65535) so occupied ports step up +1 instead of hashing/drifting.
+ */
+export function derivePreferredLocalTunnelPorts(targetPort: number): number[] {
+  if (!isValidTcpTunnelPort(targetPort)) return [];
+  const basePort = targetPort >= TCP_TUNNEL_STICKY_MIN_PORT
+    ? targetPort
+    : targetPort + TCP_TUNNEL_PRIVILEGED_PORT_OFFSET;
+  const out: number[] = [];
+  for (let i = 0; i < TCP_TUNNEL_MAX_PREFERRED_PORTS; i += 1) {
+    const candidate = basePort + i;
+    if (candidate > TCP_TUNNEL_LIMITS.MAX_PORT) break;
+    out.push(candidate);
+  }
+  return out;
 }
 
 export function parseTcpTunnelPort(input: unknown): number | null {

@@ -43,7 +43,7 @@ import {
 } from '../util/haptics.js';
 import { WEB_UNLOCK_COALESCE_MS } from '@shared/scale-limits.js';
 import { isPreviewHandleRefreshableFailure } from '@shared/direct-file-transfer.js';
-import { forgetAttachmentPreview, getAttachmentPreview } from '../attachment-preview-cache.js';
+import { forgetAttachmentPreview, getAttachmentPreview, getAttachmentPreviewMeta } from '../attachment-preview-cache.js';
 import { CopiedIcon, CopyIcon, QuoteIcon } from './ActionIcons.js';
 import { ConfirmButton } from './ConfirmButton.js';
 import { isAutoLoginCapableAgentType, type AutoLoginCapableAgentType } from '@shared/provider-auth.js';
@@ -167,9 +167,11 @@ import {
   __clearChatLocalImagePreviewCacheForTests,
   buildChatImageCacheKey,
   getCachedChatLocalImagePreview,
-  invalidateChatLocalImagePreview,
+  getSubscribedChatImagePathsForScope,
   markChatLocalImagePreviewLoaded,
   peekCachedChatLocalImagePreview,
+  revalidateCachedChatLocalImagePreview,
+  subscribeChatLocalImagePreview,
 } from '../chat-image-preview-cache.js';
 import {
   ChatLocalImagePreview,
@@ -186,9 +188,38 @@ import {
   isLocalChatPath,
   renderChatPathActions,
   splitTextWithCloudDocsAndUrls,
+  ChatDeliverableBookmarkContext,
+  type ChatDeliverableBookmarkTarget,
   type ChatPathDownloadHandler,
   type ChatRemoteDesktopActionLabels,
 } from '../chat-path-actions.js';
+import { resolveLocalParentDir } from '@shared/chat-local-path.js';
+import {
+  DELIVERABLE_ITEM_KINDS,
+  DELIVERABLE_SOURCES,
+  classifyDeliverableMediaCategory,
+  computeDeliverableSingleDedupKey,
+  isSafeDeliverableUrl,
+  type DeliverableItem,
+  type DeliverableRecord,
+} from '@shared/deliverables.js';
+import { useDeliverables } from '../hooks/useDeliverables.js';
+import { DeliverablesBar } from './DeliverablesBar.js';
+import { DeliverableInlineCapsules } from './DeliverableInlineCapsules.js';
+import {
+  matchDeliverablesToTimelineItems,
+  resolveDeliverableAnchorTarget,
+} from '../deliverable-capsule-matching.js';
+import {
+  clearPendingDeliverableSourceJump,
+  peekPendingDeliverableSourceJump,
+  requestDeliverableOpenRemote,
+  requestDeliverableSourceJump,
+  subscribeDeliverableActionNotice,
+  subscribeDeliverableSourceJump,
+} from '../deliverable-navigation.js';
+import { inspectLocalPathMetadata } from '../util/deliverable-file-download.js';
+import { ChatMachinePresenceContext } from '../chat-machine-presence.js';
 import { FileTypeIcon } from './FileTypeIcon.js';
 import { FontPrefsDropdown, useFontPrefs, DEFAULT_CHAT_FONT } from './FontPrefsDropdown.js';
 import { APP_THEME_MODE, RESOLVED_APP_THEME } from '@shared/theme.js';
@@ -299,6 +330,8 @@ interface Props {
   visible?: boolean;
   /** When provided, clicking file paths opens the shared floating preview host. */
   onPreviewFile?: (request: FileBrowserPreviewRequest) => void;
+  /** Optional mobile directory reveal handler when the inline file panel is hidden. */
+  onRevealDirectory?: (dir: string) => void;
   /** When provided, clicking Cloud Doc links/chips opens that document in Cloud Docs. */
   onCloudDocClick?: (docId: string) => void;
   /** When provided, clicking Remote Desktop citation chips opens that Remote Desktop window. */
@@ -3978,7 +4011,7 @@ interface DockedPendingAskEntry {
   toolUseIdOverride?: string;
 }
 
-function ChatViewImpl({ events: eventsProp, loading, refreshing = false, historyStatus, loadingOlder, hasOlderHistory = true, historyGap, onLoadOlder, sessionState, sessionId, incognito, sessions, onScrollBottomFn, preview, visible = true, onPreviewFile, onCloudDocClick, onRemoteDesktopClick, onCollabJump, ws, onInsertPath, workdir, onViewRepo, serverId, onOpenLocalWebPreview, readOnlyFiles = false, scopeFilesToSession = false, canManageFileShares = true, scopeTaskPairs = false, taskPairPanelVisitKey, onQuote, onResendFailed, onForceSync, onLoadMessageContext, messagePinsEnabled = false, hideFilePanel = false, hideTaskPairPanel = false, pendingCollapseOverlay, onPendingCollapseConsumed, onAskAnswer, agentType }: Props) {
+function ChatViewImpl({ events: eventsProp, loading, refreshing = false, historyStatus, loadingOlder, hasOlderHistory = true, historyGap, onLoadOlder, sessionState, sessionId, incognito, sessions, onScrollBottomFn, preview, visible = true, onPreviewFile, onRevealDirectory, onCloudDocClick, onRemoteDesktopClick, onCollabJump, ws, onInsertPath, workdir, onViewRepo, serverId, onOpenLocalWebPreview, readOnlyFiles = false, scopeFilesToSession = false, canManageFileShares = true, scopeTaskPairs = false, taskPairPanelVisitKey, onQuote, onResendFailed, onForceSync, onLoadMessageContext, messagePinsEnabled = false, hideFilePanel = false, hideTaskPairPanel = false, pendingCollapseOverlay, onPendingCollapseConsumed, onAskAnswer, agentType }: Props) {
   recordPerfRender('ChatView');
   const { t, i18n } = useTranslation();
   const locale = resolveI18nLocale(i18n);
@@ -4118,6 +4151,97 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   }, [sessionId, preview]);
   const pinsEnabled = messagePinsEnabled && !preview && !!serverId && !!sessionId;
   const messagePins = useMessagePins(serverId, sessionId, pinsEnabled);
+  const machinePresence = useContext(ChatMachinePresenceContext);
+  const deliverablesEnabled = pinsEnabled;
+  const [headerPopover, setHeaderPopover] = useState<'pins' | 'deliverables' | null>(null);
+  const [focusDeliverableId, setFocusDeliverableId] = useState<string | null>(null);
+  const [deliverableActionNotice, setDeliverableActionNotice] = useState<{ message: string; tone: 'info' | 'error' } | null>(null);
+  const deliverableNoticeTimerRef = useRef<number | null>(null);
+  const showDeliverableNotice = useCallback((message: string, tone: 'info' | 'error' = 'info') => {
+    if (deliverableNoticeTimerRef.current !== null) {
+      window.clearTimeout(deliverableNoticeTimerRef.current);
+      deliverableNoticeTimerRef.current = null;
+    }
+    setDeliverableActionNotice({ message, tone });
+    if (tone === 'info') {
+      deliverableNoticeTimerRef.current = window.setTimeout(() => {
+        deliverableNoticeTimerRef.current = null;
+        setDeliverableActionNotice((prev) => (prev?.message === message ? null : prev));
+      }, 2_600);
+    }
+  }, []);
+  useEffect(() => () => {
+    if (deliverableNoticeTimerRef.current !== null) window.clearTimeout(deliverableNoticeTimerRef.current);
+  }, []);
+  useEffect(() => {
+    if (!deliverablesEnabled) return undefined;
+    return subscribeDeliverableActionNotice((detail) => {
+      if (detail.serverId && detail.serverId !== serverId) return;
+      if (detail.sessionName && detail.sessionName !== sessionId) return;
+      showDeliverableNotice(detail.message, detail.tone ?? 'error');
+    });
+  }, [deliverablesEnabled, serverId, sessionId, showDeliverableNotice]);
+  const [pendingDeliverableLocate, setPendingDeliverableLocate] = useState<{
+    eventId: string;
+    eventTs?: number | null;
+    record?: DeliverableRecord;
+    deliverableId?: string;
+    source?: DeliverableRecord['source'];
+    recordCreatedAt?: number;
+  } | null>(null);
+  const [filePanelRevealDir, setFilePanelRevealDir] = useState<string | null>(null);
+  useEffect(() => {
+    setHeaderPopover(null);
+    setFocusDeliverableId(null);
+    setDeliverableActionNotice(null);
+    setPendingDeliverableLocate(null);
+    setFilePanelRevealDir(null);
+  }, [sessionId, serverId]);
+  const deliverableRefreshSignal = useMemo(() => {
+    if (!deliverablesEnabled) return '';
+    const list = eventsProp;
+    const start = Math.max(0, list.length - 40);
+    const parts: string[] = [String(list.length)];
+    for (let i = start; i < list.length; i += 1) {
+      const ev = list[i]!;
+      if (ev.type === 'tool.result') {
+        const p = ev.payload ?? {};
+        const status = typeof p.status === 'string' ? p.status : '';
+        const isErr = p.isError === true || p.error ? '1' : '0';
+        const output = typeof p.output === 'string'
+          ? p.output.length
+          : (typeof p.result === 'string' ? p.result.length : (typeof p.text === 'string' ? p.text.length : 0));
+        const pending = p.pending === true || p.streaming === true ? 'p' : 'd';
+        parts.push(`r:${ev.eventId}:${status}:${isErr}:${pending}:${output}`);
+      } else if (ev.type === 'assistant.text') {
+        const p = ev.payload ?? {};
+        if (!p.streaming && !p.pending) {
+          const textLen = typeof p.text === 'string' ? p.text.length : 0;
+          parts.push(`a:${ev.eventId}:${textLen}`);
+        }
+      }
+    }
+    return parts.join('|');
+  }, [deliverablesEnabled, eventsProp]);
+  const deliverables = useDeliverables({
+    serverId,
+    sessionName: sessionId,
+    projectDir: workdir ?? null,
+    enabled: deliverablesEnabled,
+    refreshSignal: deliverableRefreshSignal,
+  });
+  const deliverableServers = useMemo(() => {
+    const map = new Map<string, { id: string; name?: string; online?: boolean }>();
+    for (const s of machinePresence.servers) {
+      map.set(s.id, { id: s.id, name: s.name, online: s.status !== 'offline' });
+    }
+    for (const m of machinePresence.machines) {
+      if (!map.has(m.serverId)) {
+        map.set(m.serverId, { id: m.serverId, name: m.displayName, online: m.online });
+      }
+    }
+    return Array.from(map.values());
+  }, [machinePresence.machines, machinePresence.servers]);
 
   const [ttsState, setTtsState] = useState<TtsPlaybackState>(() => getTtsState());
   const [ttsAutoRead, setTtsAutoRead] = useState<boolean>(() => getTtsAutoReadEnabled());
@@ -4496,6 +4620,23 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   // and the chat thumbnail vanished while FileBrowser (the other copy) kept
   // working. There is now one shared loader, so a contract change cannot fix one
   // surface and silently break the other.
+  const attachmentGraceTimersRef = useRef<Map<string, { timer: ReturnType<typeof setTimeout>; scope: string }>>(new Map());
+  const clearAttachmentGraceTimer = useCallback((path: string) => {
+    const entry = attachmentGraceTimersRef.current.get(path);
+    if (entry !== undefined) {
+      clearTimeout(entry.timer);
+      attachmentGraceTimersRef.current.delete(path);
+    }
+  }, []);
+  const clearAttachmentGraceTimersForScope = useCallback((scope: string) => {
+    for (const [path, entry] of [...attachmentGraceTimersRef.current.entries()]) {
+      if (entry.scope === scope) {
+        clearTimeout(entry.timer);
+        attachmentGraceTimersRef.current.delete(path);
+      }
+    }
+  }, []);
+
   const handleImagePreview = useMemo<ChatLocalImagePreviewLoader>(() => {
     const cacheScope = isIncognitoChat
       ? `incognito:${serverId ?? 'local'}:${sessionId ?? 'unknown'}`
@@ -4504,6 +4645,8 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       ? `${cacheScope}:cwd:${workdir ?? ''}`
       : (serverId ? `${cacheScope}:cwd:${workdir ?? ''}` : cacheScope);
     const resolveKey = (path: string) => buildChatImageCacheKey(cacheScope, path, workdir);
+    const ATTACHMENT_PREVIEW_REVALIDATE_AFTER_MS = 10_000;
+    const persist = !isIncognitoChat;
     const loader: ChatLocalImagePreviewLoader = (path: string) => {
       const cacheKey = resolveKey(path);
       const localPreviewUrl = getAttachmentPreview(path);
@@ -4512,8 +4655,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
           dataUrl: localPreviewUrl,
           alt: path.split(/[/\\]/).pop() || path,
           onLoadFailed: () => {
-            forgetAttachmentPreview(path);
-            invalidateChatLocalImagePreview(cacheKey);
+            forgetAttachmentPreview(path, localPreviewUrl);
           },
         });
       }
@@ -4530,16 +4672,11 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
             timeoutMs: 30_000,
             errorMessage: t('file_browser.preview_error'),
             timeoutMessage: t('upload.download_timeout'),
-          }).then((result) => ({
-            ...result,
-            // Evict on a real <img> failure so the retry calls fsReadFile again for a
-            // fresh handle instead of replaying a dead URL.
-            onLoadFailed: () => invalidateChatLocalImagePreview(cacheKey),
-          }));
+          });
         },
         Date.now(),
         {
-          persist: !isIncognitoChat,
+          persist,
           materializeStream: true,
         },
       );
@@ -4548,27 +4685,321 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     loader.peek = (path: string) => {
       const localPreviewUrl = getAttachmentPreview(path);
       if (localPreviewUrl) {
-        const cacheKey = resolveKey(path);
         return {
           result: {
             dataUrl: localPreviewUrl,
             alt: path.split(/[/\\]/).pop() || path,
             onLoadFailed: () => {
-              forgetAttachmentPreview(path);
-              invalidateChatLocalImagePreview(cacheKey);
+              forgetAttachmentPreview(path, localPreviewUrl);
             },
           },
           isMaterialized: true,
           loaded: true,
         };
       }
-      return peekCachedChatLocalImagePreview(resolveKey(path), Date.now(), { persist: !isIncognitoChat });
+      return peekCachedChatLocalImagePreview(resolveKey(path), Date.now(), { persist });
     };
     loader.markLoaded = (path: string) => {
       markChatLocalImagePreviewLoaded(resolveKey(path));
     };
+    loader.revalidate = (path: string, opts?: { force?: boolean }) => {
+      if (!ws || typeof ws.fsReadFile !== 'function' || typeof ws.onMessage !== 'function') {
+        return Promise.resolve({ status: 'error' });
+      }
+      const now = Date.now();
+      const attachmentMeta = getAttachmentPreviewMeta(path);
+      // Avoid redundant round-trips for freshly uploaded composer attachments
+      // unless explicitly forced (e.g. new message, foreground return, or manual retry)
+      // or aged. Schedule one follow-up check when the grace window expires if still mounted.
+      if (attachmentMeta && !opts?.force) {
+        const elapsed = now - attachmentMeta.createdAt;
+        if (elapsed < ATTACHMENT_PREVIEW_REVALIDATE_AFTER_MS) {
+          const existingTimer = attachmentGraceTimersRef.current.get(path);
+          if (!existingTimer || existingTimer.scope !== scopeKey) {
+            if (existingTimer) clearTimeout(existingTimer.timer);
+            const delay = Math.max(0, ATTACHMENT_PREVIEW_REVALIDATE_AFTER_MS - elapsed);
+            const timer = setTimeout(() => {
+              const live = attachmentGraceTimersRef.current.get(path);
+              if (live?.timer === timer) attachmentGraceTimersRef.current.delete(path);
+              const subscribed = getSubscribedChatImagePathsForScope(cacheScope);
+              if (!subscribed.includes(path)) return;
+              void loader.revalidate?.(path);
+            }, delay);
+            attachmentGraceTimersRef.current.set(path, { timer, scope: scopeKey });
+          }
+          return Promise.resolve({ status: 'skipped_cooldown' });
+        }
+      }
+      clearAttachmentGraceTimer(path);
+      const cacheKey = resolveKey(path);
+      const capturedAttachmentUrl = attachmentMeta?.url;
+      return revalidateCachedChatLocalImagePreview(
+        cacheKey,
+        (cachedVersion) => loadFsLocalImagePreview(ws, path, {
+          sessionName: fileScopeSessionName,
+          serverId: serverId ?? undefined,
+          chatFileReference: true,
+          cachedVersion,
+          timeoutMs: 30_000,
+          errorMessage: t('file_browser.preview_error'),
+          timeoutMessage: t('upload.download_timeout'),
+        }),
+        now,
+        {
+          force: opts?.force,
+          persist,
+          materializeStream: true,
+          hasVisibleFallback: Boolean(capturedAttachmentUrl),
+          onReplaced: capturedAttachmentUrl
+            ? () => { forgetAttachmentPreview(path, capturedAttachmentUrl); }
+            : undefined,
+          onDeleted: capturedAttachmentUrl
+            ? () => { forgetAttachmentPreview(path, capturedAttachmentUrl); }
+            : undefined,
+        },
+      );
+    };
+    loader.subscribe = (path: string, listener) => (
+      subscribeChatLocalImagePreview(resolveKey(path), listener)
+    );
     return loader;
-  }, [fileScopeSessionName, isIncognitoChat, serverId, sessionId, t, workdir, ws]);
+  }, [clearAttachmentGraceTimer, fileScopeSessionName, isIncognitoChat, serverId, sessionId, t, workdir, ws]);
+
+  // Coalesced foreground resume revalidation for currently mounted local images
+  // (covers tab switches, app resume, and window focus without polling).
+  const lastResumeImageRevalidateAtRef = useRef(0);
+  useEffect(() => {
+    const cacheScope = isIncognitoChat
+      ? `incognito:${serverId ?? 'local'}:${sessionId ?? 'unknown'}`
+      : (serverId ? `server:${serverId}` : `session:${sessionId ?? 'unknown'}`);
+    const onForegroundResume = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      const now = Date.now();
+      if (now - lastResumeImageRevalidateAtRef.current < 1_500) return;
+      const subscribedPaths = getSubscribedChatImagePathsForScope(cacheScope);
+      if (subscribedPaths.length === 0) return;
+      lastResumeImageRevalidateAtRef.current = now;
+      for (const targetPath of subscribedPaths) {
+        void handleImagePreview.revalidate?.(targetPath, { force: true });
+      }
+    };
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onForegroundResume);
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('focus', onForegroundResume);
+      window.addEventListener('pageshow', onForegroundResume);
+    }
+    return () => {
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onForegroundResume);
+      }
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('focus', onForegroundResume);
+        window.removeEventListener('pageshow', onForegroundResume);
+      }
+    };
+  }, [handleImagePreview, isIncognitoChat, serverId, sessionId]);
+
+  // Clean up only the departing scope's upload grace timers on scope switch or unmount,
+  // never wiping timers freshly registered by child effects in the active scope.
+  useEffect(() => {
+    const scope = handleImagePreview.scopeKey ?? '';
+    return () => {
+      clearAttachmentGraceTimersForScope(scope);
+    };
+  }, [clearAttachmentGraceTimersForScope, handleImagePreview.scopeKey]);
+
+  // Force-revalidate currently mounted local image previews whenever a new
+  // message (completed assistant.text or appended user.message with text/attachments)
+  // references the same path or basename, ignoring prepended history pagination.
+  // Scans strictly from the tail and tracked active streams in O(1) for streaming
+  // updates and prepends so large virtualized chats never touch prefix slots.
+  const seenMessageEventKeysRef = useRef<Set<string> | null>(null);
+  const activeStreamingEventIndicesRef = useRef<Map<string, number>>(new Map());
+  const lastSeenTailEventIdRef = useRef<string | null>(null);
+  const lastSeenEventsLenRef = useRef(0);
+  const maxSeenEventTsRef = useRef(0);
+  const priorImagePathsRef = useRef<Set<string>>(new Set());
+  const lastAssistantScopeRef = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    const extractAttachmentPaths = (payload: Record<string, unknown> | undefined): string[] => {
+      const list = payload?.attachments;
+      if (!Array.isArray(list)) return [];
+      const out: string[] = [];
+      for (const item of list) {
+        const daemonPath = (item as { daemonPath?: unknown } | null)?.daemonPath;
+        if (typeof daemonPath === 'string' && daemonPath.length > 0) out.push(daemonPath);
+      }
+      return out;
+    };
+
+    const scope = handleImagePreview.scopeKey ?? '';
+    const cacheScope = isIncognitoChat
+      ? `incognito:${serverId ?? 'local'}:${sessionId ?? 'unknown'}`
+      : (serverId ? `server:${serverId}` : `session:${sessionId ?? 'unknown'}`);
+
+    if (lastAssistantScopeRef.current !== scope) {
+      lastAssistantScopeRef.current = scope;
+      const seen = new Set<string>();
+      const streaming = new Map<string, number>();
+      const priorPaths = new Set<string>(getSubscribedChatImagePathsForScope(cacheScope));
+      let maxTs = 0;
+      const len = events.length;
+      for (let i = 0; i < len; i += 1) {
+        const ev = events[i];
+        if (typeof ev.ts === 'number' && ev.ts > maxTs) maxTs = ev.ts;
+        const payload = ev.payload as Record<string, unknown> | undefined;
+        if (ev.type === 'assistant.text') {
+          if (payload?.streaming) {
+            streaming.set(ev.eventId, i);
+          } else {
+            seen.add(ev.eventId);
+          }
+        } else if (ev.type === 'user.message') {
+          seen.add(ev.eventId);
+          for (const p of extractAttachmentPaths(payload)) priorPaths.add(p);
+        }
+      }
+      seenMessageEventKeysRef.current = seen;
+      activeStreamingEventIndicesRef.current = streaming;
+      priorImagePathsRef.current = priorPaths;
+      lastSeenTailEventIdRef.current = len > 0 ? events[len - 1].eventId : null;
+      lastSeenEventsLenRef.current = len;
+      maxSeenEventTsRef.current = maxTs;
+      return;
+    }
+
+    const len = events.length;
+    if (len === 0) {
+      activeStreamingEventIndicesRef.current.clear();
+      lastSeenTailEventIdRef.current = null;
+      lastSeenEventsLenRef.current = 0;
+      return;
+    }
+
+    const seen = seenMessageEventKeysRef.current ?? (seenMessageEventKeysRef.current = new Set());
+    const streaming = activeStreamingEventIndicesRef.current;
+    const priorPaths = priorImagePathsRef.current;
+    const prevTailId = lastSeenTailEventIdRef.current;
+    const prevLen = lastSeenEventsLenRef.current;
+    const subscribedPaths = getSubscribedChatImagePathsForScope(cacheScope);
+    const now = Date.now();
+    const toRevalidate = new Set<string>();
+
+    const inspectNewEvent = (ev: typeof events[number], isStreamingCompletion: boolean) => {
+      if (ev.type !== 'assistant.text' && ev.type !== 'user.message') return;
+      const payload = ev.payload as Record<string, unknown> | undefined;
+      if (ev.type === 'assistant.text' && payload?.streaming) return;
+      if (seen.has(ev.eventId)) return;
+      seen.add(ev.eventId);
+      if (typeof ev.ts === 'number' && ev.ts > maxSeenEventTsRef.current) {
+        maxSeenEventTsRef.current = ev.ts;
+      }
+      const attachmentPaths = ev.type === 'user.message' ? extractAttachmentPaths(payload) : [];
+      if (subscribedPaths.length > 0 && (isStreamingCompletion || ev.type === 'assistant.text' || ev.type === 'user.message')) {
+        const text = typeof payload?.text === 'string' ? payload.text : '';
+        for (const candidate of subscribedPaths) {
+          const base = candidate.split(/[/\\]/).pop() || candidate;
+          const matchesText = text.length > 0 && (text.includes(candidate) || (base.length >= 3 && text.includes(base)));
+          const matchesAttachment = attachmentPaths.includes(candidate);
+          if (!matchesText && !matchesAttachment) continue;
+          if (ev.type === 'user.message') {
+            const attachmentMeta = getAttachmentPreviewMeta(candidate);
+            const isFreshFirstUpload = !priorPaths.has(candidate)
+              && Boolean(attachmentMeta)
+              && now - (attachmentMeta?.createdAt ?? now) < 10_000;
+            if (isFreshFirstUpload) continue;
+          }
+          toRevalidate.add(candidate);
+        }
+      }
+      for (const p of attachmentPaths) priorPaths.add(p);
+    };
+
+    const tailEv = events[len - 1];
+    let foundTailIdx = -1;
+    if (prevTailId !== null && tailEv.eventId === prevTailId) {
+      foundTailIdx = len - 1;
+    } else if (prevTailId !== null) {
+      const scanFloor = Math.max(0, len - 64);
+      for (let i = len - 1; i >= scanFloor; i -= 1) {
+        if (events[i].eventId === prevTailId) {
+          foundTailIdx = i;
+          break;
+        }
+      }
+    }
+
+    // Check every tracked active streaming event in BOTH tail-unchanged and tail-changed paths,
+    // compensating for prepended history shifts without scanning unrelated prefix slots.
+    const lengthShift = foundTailIdx >= 0
+      ? (len - 1 - foundTailIdx >= 0 ? len - prevLen : 0)
+      : len - prevLen;
+    const findTrackedStreamingEvent = (evId: string, lastIdx: number): number => {
+      if (lastIdx >= 0 && lastIdx < len && events[lastIdx]?.eventId === evId) return lastIdx;
+      const shiftedIdx = lastIdx + lengthShift;
+      if (shiftedIdx >= 0 && shiftedIdx < len && events[shiftedIdx]?.eventId === evId) return shiftedIdx;
+      if (foundTailIdx >= 0) {
+        // Compute exact shift from matched previous tail position when available.
+        const exactShift = foundTailIdx - (prevLen - 1);
+        const exactIdx = lastIdx + exactShift;
+        if (exactIdx >= 0 && exactIdx < len && events[exactIdx]?.eventId === evId) return exactIdx;
+      }
+      const scanFloor = Math.max(0, len - 64);
+      for (let i = len - 1; i >= scanFloor; i -= 1) {
+        if (events[i].eventId === evId) return i;
+      }
+      return -1;
+    };
+
+    for (const [evId, idx] of [...streaming.entries()]) {
+      const resolvedIdx = findTrackedStreamingEvent(evId, idx);
+      if (resolvedIdx < 0) {
+        streaming.delete(evId);
+        continue;
+      }
+      const candidate = events[resolvedIdx];
+      if (candidate.type === 'assistant.text' && (candidate.payload as { streaming?: boolean } | undefined)?.streaming) {
+        streaming.set(evId, resolvedIdx);
+      } else {
+        streaming.delete(evId);
+        inspectNewEvent(candidate, true);
+      }
+    }
+
+    if (prevTailId !== null && tailEv.eventId === prevTailId) {
+      if (tailEv.type === 'assistant.text' && (tailEv.payload as { streaming?: boolean } | undefined)?.streaming) {
+        streaming.set(tailEv.eventId, len - 1);
+      }
+    } else {
+      const startIdx = foundTailIdx >= 0 ? foundTailIdx + 1 : Math.max(0, len - 64);
+      const prevMaxTs = maxSeenEventTsRef.current;
+      for (let i = startIdx; i < len; i += 1) {
+        const ev = events[i];
+        const payload = ev.payload as Record<string, unknown> | undefined;
+        if (ev.type === 'assistant.text' && payload?.streaming) {
+          streaming.set(ev.eventId, i);
+          continue;
+        }
+        const evTs = typeof ev.ts === 'number' ? ev.ts : 0;
+        const wasStreaming = streaming.delete(ev.eventId);
+        if (foundTailIdx >= 0 || wasStreaming || evTs > prevMaxTs) {
+          inspectNewEvent(ev, wasStreaming);
+        }
+      }
+    }
+    lastSeenTailEventIdRef.current = tailEv.eventId;
+    lastSeenEventsLenRef.current = len;
+
+    for (const candidate of subscribedPaths) {
+      priorPaths.add(candidate);
+    }
+
+    for (const targetPath of toRevalidate) {
+      void handleImagePreview.revalidate?.(targetPath, { force: true });
+    }
+  }, [events, handleImagePreview, isIncognitoChat, serverId, sessionId]);
 
   const handleDownload = useCallback<ChatPathDownloadHandler>(async (path: string) => {
     if (!serverId || !ws) throw new Error(t('upload.daemon_offline'));
@@ -5372,6 +5803,263 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     () => insertHistoryGapMarker(visibleScrollViewItems, historyGapPlacement, { key: HISTORY_GAP_MARKER_KEY, type: 'history-gap' }) as ViewItem[],
     [visibleScrollViewItems, historyGapPlacement],
   );
+  const fullDeliverableAnchorItems = useMemo(() => {
+    if (!deliverablesEnabled || deliverables.sessionDeliverables.length === 0) {
+      return [];
+    }
+    return viewItems.map((item) => ({
+      key: item.key,
+      type: item.type,
+      eventId: item.event?.eventId,
+      eventIds: item.eventIds ?? item.toolEvents?.map((te) => te.eventId),
+      eventType: item.event?.type,
+      isTaskPairAutomation: item.event?.type === 'user.message'
+        && item.event.payload?.automation === true
+        && item.event.payload?.automationKind === TASK_PAIR_AUTOMATION_KIND,
+      isTaskPairTimelineEvent: item.event?.type === TASK_PAIR_TIMELINE_EVENT,
+      hasLinkedEvents: Boolean(item.linkedEvents && item.linkedEvents.length > 0),
+      ts: item.ts ?? item.event?.ts ?? item.toolEvents?.[0]?.ts,
+      lastTs: item.lastTs ?? item.toolEvents?.[item.toolEvents.length - 1]?.ts,
+    }));
+  }, [deliverables.sessionDeliverables.length, deliverablesEnabled, viewItems]);
+  // Use the bounded `windowEvents` slice (already maintained by `buildViewItemsTail`)
+  // so tail streaming updates never read prefix slots even when session deliverables exist.
+  const fullDeliverableEventRefs = useMemo(() => {
+    if (!deliverablesEnabled || deliverables.sessionDeliverables.length === 0) {
+      return [];
+    }
+    return windowEvents.map((ev) => ({
+      eventId: ev.eventId,
+      type: ev.type,
+      ts: ev.ts,
+      isTaskPairAutomation: ev.type === 'user.message'
+        && ev.payload?.automation === true
+        && ev.payload?.automationKind === TASK_PAIR_AUTOMATION_KIND,
+    }));
+  }, [deliverables.sessionDeliverables.length, deliverablesEnabled, windowEvents]);
+  const deliverablesByItemKey = useMemo(() => {
+    if (!deliverablesEnabled || deliverables.sessionDeliverables.length === 0) {
+      return new Map<string, DeliverableRecord[]>();
+    }
+    return matchDeliverablesToTimelineItems(
+      deliverables.sessionDeliverables,
+      fullDeliverableAnchorItems,
+      serverId,
+      sessionId,
+      fullDeliverableEventRefs,
+      { hasOlderEvents: hasOlderOutsideWindow || hasOlderHistory },
+    );
+  }, [deliverables.sessionDeliverables, deliverablesEnabled, fullDeliverableAnchorItems, fullDeliverableEventRefs, hasOlderHistory, hasOlderOutsideWindow, serverId, sessionId]);
+  const resolveDeliverablePath = useCallback(
+    (path: string) => resolvePreviewPath(path, workdir),
+    [workdir],
+  );
+  const handleSaveDeliverableFromMessage = useCallback(async (
+    target: ChatDeliverableBookmarkTarget,
+    sourceEventId: string | undefined,
+    sourceEventTs: number | undefined,
+  ) => {
+    if (!deliverablesEnabled || !serverId || !sessionId) return;
+    const isLocal = target.kind === 'local_auto'
+      || target.kind === DELIVERABLE_ITEM_KINDS.LOCAL_FILE
+      || target.kind === DELIVERABLE_ITEM_KINDS.LOCAL_DIR;
+    let resolvedKind: DeliverableItem['kind'] = target.kind === DELIVERABLE_ITEM_KINDS.CLOUD_DOC
+      ? DELIVERABLE_ITEM_KINDS.CLOUD_DOC
+      : DELIVERABLE_ITEM_KINDS.LOCAL_FILE;
+    let resolvedPath: string | undefined;
+    let resolvedSizeBytes: number | undefined;
+    if (isLocal) {
+      if (!target.targetPath) {
+        showDeliverableNotice(t('deliverables.fileMissing'), 'error');
+        return;
+      }
+      resolvedPath = resolvePreviewPath(target.targetPath, workdir);
+      if (!ws) {
+        showDeliverableNotice(t('deliverables.serverOffline', { server: serverId }), 'error');
+        return;
+      }
+      try {
+        const meta = await inspectLocalPathMetadata(ws, resolvedPath, fileScopeSessionName);
+        if (!meta.exists) {
+          showDeliverableNotice(t('deliverables.fileMissing'), 'error');
+          return;
+        }
+        resolvedKind = meta.isDir ? DELIVERABLE_ITEM_KINDS.LOCAL_DIR : DELIVERABLE_ITEM_KINDS.LOCAL_FILE;
+        resolvedPath = meta.resolvedPath || resolvedPath;
+        resolvedSizeBytes = meta.sizeBytes;
+      } catch {
+        showDeliverableNotice(t('deliverables.saveStatFailed'), 'error');
+        return;
+      }
+    }
+    const itemInput = {
+      kind: resolvedKind,
+      name: target.name,
+      serverId,
+      ...(isLocal && resolvedPath ? { targetPath: resolvedPath } : {}),
+      ...(isLocal && typeof resolvedSizeBytes === 'number' ? { sizeBytes: resolvedSizeBytes } : {}),
+      ...(resolvedKind === DELIVERABLE_ITEM_KINDS.CLOUD_DOC && target.cloudDocId
+        ? { cloudDocId: target.cloudDocId }
+        : {}),
+      mediaCategory: classifyDeliverableMediaCategory(resolvedKind, resolvedPath ?? target.name),
+    };
+    const dedupKey = computeDeliverableSingleDedupKey(itemInput, serverId);
+    const saved = await deliverables.record({
+      title: target.name,
+      ...(dedupKey ? { dedupKey } : {}),
+      source: DELIVERABLE_SOURCES.MANUAL,
+      serverId,
+      sessionName: sessionId,
+      ...(workdir ? { projectDir: workdir } : {}),
+      ...(sourceEventId ? { sourceEventId } : {}),
+      ...(typeof sourceEventTs === 'number' && Number.isFinite(sourceEventTs) && sourceEventTs > 0
+        ? { sourceEventTs: Math.floor(sourceEventTs) }
+        : {}),
+      items: [itemInput],
+    });
+    if (saved) {
+      showDeliverableNotice(t('deliverables.savedToast', { title: saved.title }), 'info');
+    } else {
+      showDeliverableNotice(t('deliverables.requestFailed'), 'error');
+    }
+  }, [deliverables, deliverablesEnabled, fileScopeSessionName, serverId, sessionId, showDeliverableNotice, t, workdir, ws]);
+  const handleOpenDeliverableItem = useCallback((
+    item: DeliverableItem,
+    rec: DeliverableRecord,
+    mode: 'preview' | 'reveal' | 'download',
+  ) => {
+    if (item.kind === DELIVERABLE_ITEM_KINDS.URL) {
+      const url = item.targetUrl?.trim() ?? '';
+      if (!isSafeDeliverableUrl(url)) {
+        showDeliverableNotice(t('deliverables.invalidUrl'), 'error');
+        return;
+      }
+      window.open(url, '_blank', 'noopener,noreferrer');
+      return;
+    }
+    if (item.kind === DELIVERABLE_ITEM_KINDS.CLOUD_DOC) {
+      if (item.cloudDocId) cloudDocClickHandler?.(item.cloudDocId);
+      return;
+    }
+    const targetPath = item.targetPath?.trim();
+    if (!targetPath) {
+      showDeliverableNotice(t('deliverables.fileMissing'), 'error');
+      return;
+    }
+    // Use the local item's own persisted serverId exclusively; never substitute
+    // the parent deliverable's serverId or the current serverId when a sub-item's
+    // machine was deleted.
+    const targetServerId = item.serverId ?? null;
+    if (!targetServerId) {
+      showDeliverableNotice(t('deliverables.serverMissing'), 'error');
+      return;
+    }
+    const serverInfo = deliverableServers.find((s) => s.id === targetServerId);
+    if (targetServerId !== serverId && (!serverInfo || serverInfo.online === false)) {
+      showDeliverableNotice(t('deliverables.serverOffline', {
+        server: serverInfo?.name || item.serverName || targetServerId,
+      }), 'error');
+      return;
+    }
+    if (serverInfo && serverInfo.online === false) {
+      showDeliverableNotice(t('deliverables.serverOffline', {
+        server: serverInfo.name || item.serverName || targetServerId,
+      }), 'error');
+      return;
+    }
+    if (serverId && targetServerId !== serverId) {
+      setHeaderPopover(null);
+      requestDeliverableOpenRemote({ serverId: targetServerId, item, deliverable: rec, mode });
+      return;
+    }
+    if (mode === 'download' && item.kind === DELIVERABLE_ITEM_KINDS.LOCAL_FILE) {
+      if (!downloadHandler) {
+        showDeliverableNotice(t('deliverables.serverOffline', { server: serverInfo?.name || rec.serverName || targetServerId }), 'error');
+        return;
+      }
+      void Promise.resolve(downloadHandler(targetPath)).catch((err) => {
+        showDeliverableNotice(err instanceof Error && err.message ? err.message : t('deliverables.downloadFailed'), 'error');
+      });
+      return;
+    }
+    if (mode === 'reveal' || item.kind === DELIVERABLE_ITEM_KINDS.LOCAL_DIR) {
+      const revealDir = item.kind === DELIVERABLE_ITEM_KINDS.LOCAL_DIR
+        ? targetPath
+        : resolveLocalParentDir(targetPath, workdir ?? '~');
+      if (canShowFilePanel) {
+        setFilePanelRevealDir(revealDir);
+        setShowFilePanel(true);
+        setHeaderPopover(null);
+      } else if (onRevealDirectory) {
+        setHeaderPopover(null);
+        onRevealDirectory(revealDir);
+      } else if (item.kind === DELIVERABLE_ITEM_KINDS.LOCAL_FILE) {
+        openFilePreview(targetPath, false);
+      } else {
+        showDeliverableNotice(t('deliverables.fileMissing'), 'error');
+      }
+      return;
+    }
+    openFilePreview(targetPath, false);
+  }, [canShowFilePanel, cloudDocClickHandler, deliverableServers, downloadHandler, onRevealDirectory, openFilePreview, serverId, showDeliverableNotice, t, workdir]);
+  const handleJumpToDeliverableSource = useCallback((rec: DeliverableRecord) => {
+    if (!rec.sourceEventId || !rec.sessionName) return;
+    // Never substitute the current serverId for a deleted/missing server.
+    const targetServerId = rec.serverId ?? null;
+    if (!targetServerId) {
+      showDeliverableNotice(t('deliverables.serverMissing'), 'error');
+      return;
+    }
+    if (targetServerId !== serverId) {
+      const serverInfo = deliverableServers.find((s) => s.id === targetServerId);
+      if (!serverInfo || serverInfo.online === false) {
+        showDeliverableNotice(t('deliverables.serverOffline', {
+          server: serverInfo?.name || rec.serverName || targetServerId,
+        }), 'error');
+        return;
+      }
+      requestDeliverableSourceJump({
+        serverId: targetServerId,
+        sessionName: rec.sessionName,
+        eventId: rec.sourceEventId,
+        eventTs: rec.sourceEventTs,
+        sourceSessionName: sessionId,
+        deliverableId: rec.id,
+        source: rec.source,
+        recordCreatedAt: rec.createdAt,
+      });
+      return;
+    }
+    if (rec.sessionName === sessionId) {
+      invalidateKeyboardTransition();
+      pendingVisibleScrollToBottomRef.current = false;
+      pendingEngageFollowRef.current = false;
+      pendingGrowthRepinRef.current = false;
+      setPendingDeliverableLocate({
+        eventId: rec.sourceEventId,
+        eventTs: rec.sourceEventTs,
+        record: rec,
+        deliverableId: rec.id,
+        source: rec.source,
+        recordCreatedAt: rec.createdAt,
+      });
+      return;
+    }
+    requestDeliverableSourceJump({
+      serverId: targetServerId,
+      sessionName: rec.sessionName,
+      eventId: rec.sourceEventId,
+      eventTs: rec.sourceEventTs,
+      sourceSessionName: sessionId,
+      deliverableId: rec.id,
+      source: rec.source,
+      recordCreatedAt: rec.createdAt,
+    });
+  }, [deliverableServers, invalidateKeyboardTransition, serverId, sessionId, showDeliverableNotice, t]);
+  const handleOpenDeliverableInPanel = useCallback((rec: DeliverableRecord) => {
+    setFocusDeliverableId(rec.id);
+    setHeaderPopover('deliverables');
+  }, []);
   const renderedRevision = useMemo(
     () => `${getRenderedViewRevision(displayViewItems)}:${nonDeveloperMode ? 'nd' : 'dev'}:${showToolCalls ? 'tools' : 'notools'}`,
     [displayViewItems, nonDeveloperMode, showToolCalls],
@@ -5483,6 +6171,108 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       setPinnedLocateError(true);
     }, pendingPinnedLocate.eventTs);
   }, [pendingPinnedLocate, revealEvent, renderedRevision]);
+
+  useEffect(() => {
+    if (!deliverablesEnabled || !sessionId || !serverId) return undefined;
+    const handleJump = (req: {
+      serverId: string;
+      sessionName: string;
+      eventId: string;
+      eventTs?: number | null;
+      deliverableId?: string;
+      source?: DeliverableRecord['source'];
+      recordCreatedAt?: number;
+    }) => {
+      if (req.serverId === serverId && req.sessionName === sessionId) {
+        invalidateKeyboardTransition();
+        pendingVisibleScrollToBottomRef.current = false;
+        pendingEngageFollowRef.current = false;
+        pendingGrowthRepinRef.current = false;
+        setPendingDeliverableLocate({
+          eventId: req.eventId,
+          eventTs: req.eventTs,
+          deliverableId: req.deliverableId,
+          source: req.source,
+          recordCreatedAt: req.recordCreatedAt,
+        });
+      }
+    };
+    const pending = peekPendingDeliverableSourceJump();
+    if (pending) handleJump(pending);
+    return subscribeDeliverableSourceJump(handleJump);
+  }, [deliverablesEnabled, serverId, sessionId]);
+
+  useEffect(() => {
+    if (!pendingDeliverableLocate) return undefined;
+    const anchorRecord: DeliverableRecord | null = pendingDeliverableLocate.record
+      ?? (pendingDeliverableLocate.source
+        ? {
+          id: pendingDeliverableLocate.deliverableId ?? pendingDeliverableLocate.eventId,
+          serverId: serverId ?? null,
+          serverName: null,
+          sessionName: sessionId ?? null,
+          projectName: null,
+          projectDir: workdir ?? null,
+          sourceEventId: pendingDeliverableLocate.eventId,
+          sourceEventTs: pendingDeliverableLocate.eventTs ?? null,
+          title: '',
+          summary: '',
+          tags: [],
+          dedupKey: null,
+          source: pendingDeliverableLocate.source,
+          pinned: false,
+          pinnedAt: null,
+          createdAt: pendingDeliverableLocate.recordCreatedAt ?? pendingDeliverableLocate.eventTs ?? 0,
+          updatedAt: pendingDeliverableLocate.recordCreatedAt ?? pendingDeliverableLocate.eventTs ?? 0,
+          items: [],
+        }
+        : null);
+    let anchorTarget = null;
+    if (anchorRecord) {
+      const locateItems = viewItems.map((item) => ({
+        key: item.key,
+        type: item.type,
+        eventId: item.event?.eventId,
+        eventIds: item.eventIds ?? item.toolEvents?.map((te) => te.eventId),
+        eventType: item.event?.type,
+        isTaskPairAutomation: item.event?.type === 'user.message'
+          && item.event.payload?.automation === true
+          && item.event.payload?.automationKind === TASK_PAIR_AUTOMATION_KIND,
+        isTaskPairTimelineEvent: item.event?.type === TASK_PAIR_TIMELINE_EVENT,
+        hasLinkedEvents: Boolean(item.linkedEvents && item.linkedEvents.length > 0),
+        ts: item.ts ?? item.event?.ts ?? item.toolEvents?.[0]?.ts,
+        lastTs: item.lastTs ?? item.toolEvents?.[item.toolEvents.length - 1]?.ts,
+      }));
+      const locateEventRefs = eventsProp.map((ev) => ({
+        eventId: ev.eventId,
+        type: ev.type,
+        ts: ev.ts,
+        isTaskPairAutomation: ev.type === 'user.message'
+          && ev.payload?.automation === true
+          && ev.payload?.automationKind === TASK_PAIR_AUTOMATION_KIND,
+      }));
+      anchorTarget = resolveDeliverableAnchorTarget(
+        anchorRecord,
+        locateItems,
+        serverId,
+        sessionId,
+        locateEventRefs,
+        { hasOlderEvents: hasOlderOutsideWindow || hasOlderHistory },
+      );
+    }
+    const locateKey = anchorTarget?.eventId ?? anchorTarget?.itemKey ?? pendingDeliverableLocate.eventId;
+    return revealEvent(locateKey, (root, target) => {
+      commitExplicitLocateScroll(root, target);
+      target.classList.add('chat-pin-located');
+      window.setTimeout(() => target.classList.remove('chat-pin-located'), 1_800);
+      clearPendingDeliverableSourceJump(pendingDeliverableLocate.eventId);
+      setPendingDeliverableLocate(null);
+    }, () => {
+      clearPendingDeliverableSourceJump(pendingDeliverableLocate.eventId);
+      setPendingDeliverableLocate(null);
+      showDeliverableNotice(t('deliverables.locateFailed'), 'error');
+    }, pendingDeliverableLocate.eventTs ?? undefined);
+  }, [eventsProp, hasOlderHistory, hasOlderOutsideWindow, pendingDeliverableLocate, revealEvent, renderedRevision, serverId, sessionId, showDeliverableNotice, t, viewItems, workdir]);
 
   const scrollScopeKey = sessionId ? `${serverId ?? ''}:${sessionId}` : (serverId ?? '');
   const loadOlderSlotShownForScopeRef = useRef<{ scope: string; shown: boolean }>({ scope: scrollScopeKey, shown: false });
@@ -7925,6 +8715,8 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
                 mutating={messagePins.mutating}
                 error={messagePins.error}
                 locateError={pinnedLocateError}
+                expanded={headerPopover === 'pins'}
+                onExpandedChange={(next) => setHeaderPopover(next ? 'pins' : (prev) => (prev === 'pins' ? null : prev))}
                 onLocate={(pin) => { void locatePinnedMessage(pin); }}
                 onQuote={onQuote}
                 previewMode={messagePinPreviewMode}
@@ -7936,6 +8728,44 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
                   messagePins.clearError();
                   setPinnedLocateError(false);
                 }}
+              />
+            )}
+            {deliverablesEnabled && sessionId && (
+              <DeliverablesBar
+                expanded={headerPopover === 'deliverables'}
+                onExpandedChange={(next) => setHeaderPopover(next ? 'deliverables' : (prev) => (prev === 'deliverables' ? null : prev))}
+                items={deliverables.items}
+                total={deliverables.total}
+                page={deliverables.page}
+                totalPages={deliverables.totalPages}
+                counts={deliverables.counts}
+                scope={deliverables.scope}
+                category={deliverables.category}
+                pinnedOnly={deliverables.pinnedOnly}
+                query={deliverables.query}
+                loading={deliverables.loading}
+                mutating={deliverables.mutating}
+                error={deliverables.error}
+                actionNotice={deliverableActionNotice?.message ?? null}
+                currentServerId={serverId}
+                currentProjectDir={workdir ?? null}
+                currentSessionName={sessionId}
+                servers={deliverableServers}
+                focusDeliverableId={focusDeliverableId}
+                onClearFocus={() => setFocusDeliverableId(null)}
+                onScopeChange={deliverables.setScope}
+                onCategoryChange={deliverables.setCategory}
+                onPinnedOnlyChange={deliverables.setPinnedOnly}
+                onQueryChange={deliverables.setQuery}
+                onPageChange={deliverables.setPage}
+                onOpenItem={handleOpenDeliverableItem}
+                onJumpToSource={handleJumpToDeliverableSource}
+                onUpdate={deliverables.update}
+                onTogglePin={(rec) => deliverables.togglePin(rec)}
+                onDelete={deliverables.remove}
+                onRefresh={() => { void deliverables.refresh(); }}
+                onDismissError={deliverables.clearError}
+                onDismissNotice={() => setDeliverableActionNotice(null)}
               />
             )}
             {!nonDeveloperMode && sessionId && (
@@ -8006,6 +8836,22 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
                 )}
               </div>
             )}
+          </div>
+        )}
+        {deliverablesEnabled && deliverableActionNotice && (
+          <div
+            class={`deliverables-chat-toast${deliverableActionNotice.tone === 'error' ? ' is-error' : ''}`}
+            data-testid="deliverables-chat-toast"
+            role={deliverableActionNotice.tone === 'error' ? 'alert' : 'status'}
+          >
+            <span>{deliverableActionNotice.message}</span>
+            <button
+              type="button"
+              aria-label={t('common.close')}
+              onClick={() => setDeliverableActionNotice(null)}
+            >
+              ✕
+            </button>
           </div>
         )}
         {!!sessionId && !hideTaskPairPanel && (
@@ -8284,38 +9130,61 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
               const signInAgentId = !readOnlyFiles && !scopeFilesToSession && ws && isAutoLoginCapableAgentType(resolvedSignInAgent)
                 ? resolvedSignInAgent
                 : undefined;
+              const blockCapsules = deliverablesByItemKey.get(item.key);
+              const blockBookmarkCtx = deliverablesEnabled && !item.assistantStreaming ? {
+                serverId,
+                savedItemKeys: deliverables.savedItemKeys,
+                savedLocalPaths: deliverables.savedLocalPaths,
+                resolvePath: resolveDeliverablePath,
+                saveLabel: t('deliverables.saveToDeliverables'),
+                savedLabel: t('deliverables.savedToDeliverables'),
+                onSaveDeliverable: (target: ChatDeliverableBookmarkTarget) =>
+                  handleSaveDeliverableFromMessage(target, blockId, item.lastTs ?? item.ts),
+              } : null;
               return (
-                <AssistantBlock
-                  key={item.key}
-                  // The row key is stable across the run losing its oldest event; the DOM
-                  // marker stays a real, current event id (the run's first or merged card's latest).
-                  eventId={blockId}
-                  text={item.text!}
-                  automation={item.assistantAutomation === true}
-                  streaming={item.assistantStreaming === true}
-                  executionState={item.executionState}
-                  delegationMetadata={item.delegationMetadata}
-                  taskPairNotification={item.taskPairNotification}
-                  taskPairMergedEvents={item.taskPairMergedEvents}
-                  serverId={serverId}
-                  sessions={sessions}
-                  liveAssignmentStatuses={item.delegationMetadata ? liveAssignmentStatuses : undefined}
-                  ts={item.lastTs ?? item.ts ?? 0}
-                  onPathClick={pathClickHandler}
-                  onCloudDocClick={cloudDocClickHandler}
-                  onRemoteDesktopClick={remoteDesktopClickHandler}
-                  onRemoteDesktopQuote={remoteDesktopQuoteHandler}
-                  onUrlClick={urlClickHandler}
-                  onDownload={downloadHandler}
-                  onHtmlPreview={htmlPreviewHandler}
-                  onImagePreview={imagePreviewHandler}
-                  onOpenLocalWebPreview={onOpenLocalWebPreview}
-                  ttsSpeaking={ttsState.status === 'speaking' && ttsState.activeMessageId === blockId}
-                  onToggleSpeak={!preview && ttsSupported ? handleToggleSpeak : undefined}
-                  providerErrorCode={item.providerErrorCode}
-                  providerErrorAgentId={signInAgentId}
-                  onSignInProvider={signInAgentId && ws ? (id) => { ws.startProviderAuth(id, sessionId ?? undefined, 'manual'); } : undefined}
-                />
+                <div key={item.key} class="chat-deliverable-host">
+                  <ChatDeliverableBookmarkContext.Provider value={blockBookmarkCtx}>
+                    <AssistantBlock
+                      // The row key is stable across the run losing its oldest event; the DOM
+                      // marker stays a real, current event id (the run's first or merged card's latest).
+                      eventId={blockId}
+                      text={item.text!}
+                      automation={item.assistantAutomation === true}
+                      streaming={item.assistantStreaming === true}
+                      executionState={item.executionState}
+                      delegationMetadata={item.delegationMetadata}
+                      taskPairNotification={item.taskPairNotification}
+                      taskPairMergedEvents={item.taskPairMergedEvents}
+                      serverId={serverId}
+                      sessions={sessions}
+                      liveAssignmentStatuses={item.delegationMetadata ? liveAssignmentStatuses : undefined}
+                      ts={item.lastTs ?? item.ts ?? 0}
+                      onPathClick={pathClickHandler}
+                      onCloudDocClick={cloudDocClickHandler}
+                      onRemoteDesktopClick={remoteDesktopClickHandler}
+                      onRemoteDesktopQuote={remoteDesktopQuoteHandler}
+                      onUrlClick={urlClickHandler}
+                      onDownload={downloadHandler}
+                      onHtmlPreview={htmlPreviewHandler}
+                      onImagePreview={imagePreviewHandler}
+                      onOpenLocalWebPreview={onOpenLocalWebPreview}
+                      ttsSpeaking={ttsState.status === 'speaking' && ttsState.activeMessageId === blockId}
+                      onToggleSpeak={!preview && ttsSupported ? handleToggleSpeak : undefined}
+                      providerErrorCode={item.providerErrorCode}
+                      providerErrorAgentId={signInAgentId}
+                      onSignInProvider={signInAgentId && ws ? (id) => { ws.startProviderAuth(id, sessionId ?? undefined, 'manual'); } : undefined}
+                    />
+                  </ChatDeliverableBookmarkContext.Provider>
+                  {blockCapsules && blockCapsules.length > 0 && (
+                    <DeliverableInlineCapsules
+                      deliverables={blockCapsules}
+                      onOpenItem={handleOpenDeliverableItem}
+                      onTogglePin={(rec) => { void deliverables.togglePin(rec); }}
+                      onOpenInPanel={handleOpenDeliverableInPanel}
+                      mutating={deliverables.mutating}
+                    />
+                  )}
+                </div>
               );
             }
             if (item.type === 'tool-group') {
@@ -8339,38 +9208,101 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
                   />
                 );
               }
-              return <ChatEvent key={item.key} event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} taskPairMergedEvents={item.taskPairMergedEvents} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onCollabJump={collabJumpHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} onResendFailed={onResendFailed} isPendingAskQuestion={isInlineTimelineAskPending(item.event!)} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} />;
+              const eventCapsules = deliverablesByItemKey.get(item.key);
+              const eventBookmarkCtx = deliverablesEnabled && item.event!.type === 'user.message' ? {
+                serverId,
+                savedItemKeys: deliverables.savedItemKeys,
+                savedLocalPaths: deliverables.savedLocalPaths,
+                resolvePath: resolveDeliverablePath,
+                saveLabel: t('deliverables.saveToDeliverables'),
+                savedLabel: t('deliverables.savedToDeliverables'),
+                onSaveDeliverable: (target: ChatDeliverableBookmarkTarget) =>
+                  handleSaveDeliverableFromMessage(target, item.event!.eventId, item.event!.ts),
+              } : null;
+              const eventNode = (
+                <ChatDeliverableBookmarkContext.Provider value={eventBookmarkCtx}>
+                  <ChatEvent event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} taskPairMergedEvents={item.taskPairMergedEvents} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onCollabJump={collabJumpHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} onResendFailed={onResendFailed} isPendingAskQuestion={isInlineTimelineAskPending(item.event!)} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} />
+                </ChatDeliverableBookmarkContext.Provider>
+              );
+              if (eventCapsules && eventCapsules.length > 0) {
+                return (
+                  <div key={item.key} class="chat-deliverable-host">
+                    {eventNode}
+                    <DeliverableInlineCapsules
+                      deliverables={eventCapsules}
+                      onOpenItem={handleOpenDeliverableItem}
+                      onTogglePin={(rec) => { void deliverables.togglePin(rec); }}
+                      onOpenInPanel={handleOpenDeliverableInPanel}
+                      mutating={deliverables.mutating}
+                    />
+                  </div>
+                );
+              }
+              return (
+                <ChatDeliverableBookmarkContext.Provider key={item.key} value={eventBookmarkCtx}>
+                  <ChatEvent event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} taskPairMergedEvents={item.taskPairMergedEvents} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onCollabJump={collabJumpHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} onResendFailed={onResendFailed} isPendingAskQuestion={isInlineTimelineAskPending(item.event!)} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} />
+                </ChatDeliverableBookmarkContext.Provider>
+              );
             }
+            const linkedCapsules = deliverablesByItemKey.get(item.key);
+            const linkedBookmarkCtx = deliverablesEnabled && item.event!.type === 'user.message' ? {
+              serverId,
+              savedItemKeys: deliverables.savedItemKeys,
+              savedLocalPaths: deliverables.savedLocalPaths,
+              resolvePath: resolveDeliverablePath,
+              saveLabel: t('deliverables.saveToDeliverables'),
+              savedLabel: t('deliverables.savedToDeliverables'),
+              onSaveDeliverable: (target: ChatDeliverableBookmarkTarget) =>
+                handleSaveDeliverableFromMessage(target, item.event!.eventId, item.event!.ts),
+            } : null;
             return (
               <div key={item.key} class="chat-linked-event-group">
-                <ChatEvent event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onCollabJump={collabJumpHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} onResendFailed={onResendFailed} isPendingAskQuestion={isInlineTimelineAskPending(item.event!)} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} />
-                {linkedEvents.map((linkedEvent) => (
-                  <ChatEvent
-                    key={linkedEvent.eventId}
-                    event={linkedEvent}
-                    visible={visible}
-                    sessionName={sessionId ?? undefined}
-                    sessions={sessions}
-                    onPathClick={pathClickHandler}
-                    onCloudDocClick={cloudDocClickHandler}
-                    onRemoteDesktopClick={remoteDesktopClickHandler}
-                    onRemoteDesktopQuote={remoteDesktopQuoteHandler}
-                    onCollabJump={collabJumpHandler}
-                    onUrlClick={urlClickHandler}
-                    onFileChangeOpen={fileChangeOpenHandler}
-                    onDownload={downloadHandler}
-                    onHtmlPreview={htmlPreviewHandler}
-                    onImagePreview={imagePreviewHandler}
-                    onOpenLocalWebPreview={onOpenLocalWebPreview}
-                    serverId={serverId}
-                    onResendFailed={onResendFailed}
-                    isPendingAskQuestion={isInlineTimelineAskPending(linkedEvent)}
-                    answeredText={askAnswerMap.get(linkedEvent.eventId)}
-                    onAskAnswer={handleTimelineAskAnswer}
-                  />
-                ))}
+                <ChatDeliverableBookmarkContext.Provider value={linkedBookmarkCtx}>
+                  <ChatEvent event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onCollabJump={collabJumpHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} onResendFailed={onResendFailed} isPendingAskQuestion={isInlineTimelineAskPending(item.event!)} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} />
+                </ChatDeliverableBookmarkContext.Provider>
+                {linkedEventRows()}
               </div>
             );
+            function linkedEventRows() {
+              return (
+                <>
+                  {linkedEvents.map((linkedEvent) => (
+                    <ChatEvent
+                      key={linkedEvent.eventId}
+                      event={linkedEvent}
+                      visible={visible}
+                      sessionName={sessionId ?? undefined}
+                      sessions={sessions}
+                      onPathClick={pathClickHandler}
+                      onCloudDocClick={cloudDocClickHandler}
+                      onRemoteDesktopClick={remoteDesktopClickHandler}
+                      onRemoteDesktopQuote={remoteDesktopQuoteHandler}
+                      onCollabJump={collabJumpHandler}
+                      onUrlClick={urlClickHandler}
+                      onFileChangeOpen={fileChangeOpenHandler}
+                      onDownload={downloadHandler}
+                      onHtmlPreview={htmlPreviewHandler}
+                      onImagePreview={imagePreviewHandler}
+                      onOpenLocalWebPreview={onOpenLocalWebPreview}
+                      serverId={serverId}
+                      onResendFailed={onResendFailed}
+                      isPendingAskQuestion={isInlineTimelineAskPending(linkedEvent)}
+                      answeredText={askAnswerMap.get(linkedEvent.eventId)}
+                      onAskAnswer={handleTimelineAskAnswer}
+                    />
+                  ))}
+                  {linkedCapsules && linkedCapsules.length > 0 && (
+                    <DeliverableInlineCapsules
+                      deliverables={linkedCapsules}
+                      onOpenItem={handleOpenDeliverableItem}
+                      onTogglePin={(rec) => { void deliverables.togglePin(rec); }}
+                      onOpenInPanel={handleOpenDeliverableInPanel}
+                      mutating={deliverables.mutating}
+                    />
+                  )}
+                </>
+              );
+            }
             }}
           />
           {dockedPendingAskEntries.length > 0 && (
@@ -8617,6 +9549,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
               <button onClick={() => { setShowFilePanel(false); try { localStorage.setItem(panelOpenKey(sessionId), '0'); } catch { /* ignore */ } }} style={{ background: 'none', border: 'none', color: 'var(--light-text-muted, #64748b)', cursor: 'pointer', fontSize: 14, padding: '2px 6px' }}>✕</button>
             </div>
             <FileBrowser
+              key={filePanelRevealDir ? `reveal:${filePanelRevealDir}` : 'default'}
               ws={ws}
               serverId={serverId}
               sessionName={sessionId ?? undefined}
@@ -8625,7 +9558,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
               canShare={canManageFileShares}
               mode="file-single"
               layout="panel"
-              initialPath={workdir ?? '~'}
+              initialPath={filePanelRevealDir ?? workdir ?? '~'}
               hideFooter
               changesRootPath={workdir ?? undefined}
               refreshTrigger={filePanelRefreshTrigger}

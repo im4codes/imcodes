@@ -65,3 +65,22 @@ const FS_READ_PREVIEW_REASON_SET: ReadonlySet<string> = new Set(FS_READ_PREVIEW_
 export function isFsReadPreviewReason(value: unknown): value is FsReadPreviewReason {
   return typeof value === 'string' && FS_READ_PREVIEW_REASON_SET.has(value);
 }
+
+const MISSING_FILE_ERROR_PATTERN = /enoent|file[_ -]?not[_ -]?found|not[_ -]?found|no such file/i;
+
+/**
+ * Returns true when an `fs.read` error code, message, or Error object
+ * explicitly indicates the target file or parent directory does not exist.
+ * Transient offline/timeout errors must return false so cached previews stay visible.
+ */
+export function isMissingFileReadError(errOrCode: unknown): boolean {
+  if (typeof errOrCode === 'string') {
+    return errOrCode === FS_READ_ERROR_CODES.PARENT_NOT_FOUND
+      || MISSING_FILE_ERROR_PATTERN.test(errOrCode);
+  }
+  if (!errOrCode || typeof errOrCode !== 'object') return false;
+  const code = String((errOrCode as { code?: unknown }).code ?? '');
+  const message = String((errOrCode as { message?: unknown }).message ?? '');
+  return code === FS_READ_ERROR_CODES.PARENT_NOT_FOUND
+    || MISSING_FILE_ERROR_PATTERN.test(`${code} ${message}`);
+}

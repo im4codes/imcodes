@@ -25,9 +25,8 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { MEMORY_MCP_ENV_KEYS, buildMemoryMcpServerEnv } from '../../shared/memory-mcp-env.js';
-import {
-  MEMORY_MCP_TOOL_NAME_LIST, MEMORY_MCP_TOOL_NAMES,
-} from '../../shared/memory-mcp-contracts.js';
+import { MEMORY_MCP_TOOL_NAME_LIST, MEMORY_MCP_TOOL_NAMES } from '../../shared/memory-mcp-contracts.js';
+import { DELIVERABLE_MCP_TOOL_NAME_LIST } from '../../shared/deliverables.js';
 import { ALIAS_MCP_TOOLS } from '../../shared/alias-types.js';
 import { MESSAGE_PIN_MCP_TOOLS } from '../../shared/message-pins.js';
 import { CAPABILITY_MCP_TOOL_NAMES } from '../../shared/capability-management.js';
@@ -660,6 +659,7 @@ describe('memory MCP stdio server', () => {
         ...MEMORY_MCP_TOOL_NAME_LIST,
         ...Object.values(ALIAS_MCP_TOOLS),
         ...Object.values(MESSAGE_PIN_MCP_TOOLS),
+        ...DELIVERABLE_MCP_TOOL_NAME_LIST,
         ...Object.values(VOICE_HOTWORDS_MCP_TOOLS),
         ...P2P_MCP_TOOL_NAME_LIST,
         ...CAPABILITY_MCP_TOOL_NAMES,

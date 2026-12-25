@@ -527,4 +527,164 @@ describe('static asset cache, landing cache, path traversal guard, and OTA strea
     expect(res.status).toBe(200);
     expect(await res.text()).toBe('<!DOCTYPE html><html><body>custom</body></html>');
   });
+
+  it('serves mp4/gif/webp MIME types uncompressed with Accept-Ranges and HTTP Range 206/416 for cached and streamed assets', async () => {
+    const { buildApp, StaticAssetCache, parseSingleByteRange } = indexMod;
+
+    // Unit checks on parseSingleByteRange edge cases
+    expect(parseSingleByteRange(undefined, 100)).toEqual({ kind: 'none' });
+    expect(parseSingleByteRange('items=0-5', 100)).toEqual({ kind: 'none' });
+    expect(parseSingleByteRange('bytes=0-1, 4-5', 100)).toEqual({ kind: 'none' });
+    expect(parseSingleByteRange('bytes=0-0', 100)).toEqual({ kind: 'range', start: 0, end: 0 });
+    expect(parseSingleByteRange('bytes=0-99999999', 100)).toEqual({ kind: 'range', start: 0, end: 99 });
+    expect(parseSingleByteRange('bytes=10-', 100)).toEqual({ kind: 'range', start: 10, end: 99 });
+    expect(parseSingleByteRange('bytes=-16', 100)).toEqual({ kind: 'range', start: 84, end: 99 });
+    expect(parseSingleByteRange('bytes=-500', 100)).toEqual({ kind: 'range', start: 0, end: 99 });
+    expect(parseSingleByteRange('bytes=100-', 100)).toEqual({ kind: 'unsatisfiable' });
+    expect(parseSingleByteRange('bytes=5-2', 100)).toEqual({ kind: 'unsatisfiable' });
+    expect(parseSingleByteRange('bytes=-0', 100)).toEqual({ kind: 'unsatisfiable' });
+    expect(parseSingleByteRange('bytes=-', 100)).toEqual({ kind: 'unsatisfiable' });
+    expect(parseSingleByteRange('bytes=0-0', 0)).toEqual({ kind: 'unsatisfiable' });
+    expect(parseSingleByteRange('bytes=abc-def', 100)).toEqual({ kind: 'unsatisfiable' });
+
+    // Prepare media files on landingDist (mp4, gif, webp, empty.mp4)
+    mkdirSync(join(landingDist, 'media'), { recursive: true });
+    const mp4Payload = Buffer.from('0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ!!');
+    const gifPayload = Buffer.from('GIF89a' + 'X'.repeat(2048));
+    const webpPayload = Buffer.from('RIFF' + 'W'.repeat(64));
+    writeFileSync(join(landingDist, 'media', 'demo.mp4'), mp4Payload);
+    writeFileSync(join(landingDist, 'media', 'demo.gif'), gifPayload);
+    writeFileSync(join(landingDist, 'media', 'demo.webp'), webpPayload);
+    writeFileSync(join(landingDist, 'media', 'empty.mp4'), Buffer.alloc(0));
+
+    // Also test compressible text asset with Range + Accept-Encoding: gzip (must NOT gzip 206!)
+    const txtPayload = 'imcodes-range-text-'.repeat(120);
+    writeFileSync(join(landingDist, 'notes.txt'), txtPayload, 'utf8');
+
+    const app = buildApp(makeEnv({ LANDING_HOST: 'im.codes' }), {
+      staticCache: new StaticAssetCache({ maxEntries: 16, maxTotalBytes: 1024 * 1024 }),
+    });
+
+    // 1. Full 200 MIME types & no gzip on binary media
+    const mp4Full = await app.request('http://im.codes/media/demo.mp4', {
+      headers: { Host: 'im.codes', 'Accept-Encoding': 'gzip' },
+    });
+    expect(mp4Full.status).toBe(200);
+    expect(mp4Full.headers.get('content-type')).toBe('video/mp4');
+    expect(mp4Full.headers.get('content-encoding')).toBeNull();
+    expect(mp4Full.headers.get('accept-ranges')).toBe('bytes');
+    expect(Buffer.from(await mp4Full.arrayBuffer()).equals(mp4Payload)).toBe(true);
+    const mp4Etag = mp4Full.headers.get('etag')!;
+
+    const gifFull = await app.request('http://im.codes/media/demo.gif', {
+      headers: { Host: 'im.codes', 'Accept-Encoding': 'gzip' },
+    });
+    expect(gifFull.status).toBe(200);
+    expect(gifFull.headers.get('content-type')).toBe('image/gif');
+    expect(gifFull.headers.get('content-encoding')).toBeNull();
+    expect(gifFull.headers.get('accept-ranges')).toBe('bytes');
+
+    const webpFull = await app.request('http://im.codes/media/demo.webp', {
+      headers: { Host: 'im.codes', 'Accept-Encoding': 'gzip' },
+    });
+    expect(webpFull.status).toBe(200);
+    expect(webpFull.headers.get('content-type')).toBe('image/webp');
+    expect(webpFull.headers.get('content-encoding')).toBeNull();
+
+    // 2. If-None-Match 304 non-regression (even when Range header is also sent)
+    const mp4304 = await app.request('http://im.codes/media/demo.mp4', {
+      headers: { Host: 'im.codes', 'If-None-Match': mp4Etag, Range: 'bytes=0-1' },
+    });
+    expect(mp4304.status).toBe(304);
+
+    // 3. Cached 206 byte ranges: 0-0, clamped end, open-ended, suffix
+    const r00 = await app.request('http://im.codes/media/demo.mp4', {
+      headers: { Host: 'im.codes', Range: 'bytes=0-0' },
+    });
+    expect(r00.status).toBe(206);
+    expect(r00.headers.get('content-range')).toBe(`bytes 0-0/${mp4Payload.byteLength}`);
+    expect(r00.headers.get('content-length')).toBe('1');
+    expect(r00.headers.get('accept-ranges')).toBe('bytes');
+    expect(await r00.text()).toBe('0');
+
+    const rClamp = await app.request('http://im.codes/media/demo.mp4', {
+      headers: { Host: 'im.codes', Range: 'bytes=0-99999999' },
+    });
+    expect(rClamp.status).toBe(206);
+    expect(rClamp.headers.get('content-range')).toBe(`bytes 0-${mp4Payload.byteLength - 1}/${mp4Payload.byteLength}`);
+    expect(Buffer.from(await rClamp.arrayBuffer()).equals(mp4Payload)).toBe(true);
+
+    const rOpen = await app.request('http://im.codes/media/demo.mp4', {
+      headers: { Host: 'im.codes', Range: 'bytes=10-' },
+    });
+    expect(rOpen.status).toBe(206);
+    expect(rOpen.headers.get('content-range')).toBe(`bytes 10-${mp4Payload.byteLength - 1}/${mp4Payload.byteLength}`);
+    expect(Buffer.from(await rOpen.arrayBuffer()).equals(mp4Payload.subarray(10))).toBe(true);
+
+    const rSuffix = await app.request('http://im.codes/media/demo.mp4', {
+      headers: { Host: 'im.codes', Range: 'bytes=-16' },
+    });
+    expect(rSuffix.status).toBe(206);
+    expect(rSuffix.headers.get('content-range')).toBe(`bytes ${mp4Payload.byteLength - 16}-${mp4Payload.byteLength - 1}/${mp4Payload.byteLength}`);
+    expect(Buffer.from(await rSuffix.arrayBuffer()).equals(mp4Payload.subarray(mp4Payload.byteLength - 16))).toBe(true);
+
+    // 4. Multi-range falls back cleanly to 200
+    const rMulti = await app.request('http://im.codes/media/demo.mp4', {
+      headers: { Host: 'im.codes', Range: 'bytes=0-2, 5-7' },
+    });
+    expect(rMulti.status).toBe(200);
+    expect(Buffer.from(await rMulti.arrayBuffer()).equals(mp4Payload)).toBe(true);
+
+    // 5. 416 Range Not Satisfiable (out of bounds, inverted, suffix -0, empty file)
+    for (const [path, range, total] of [
+      ['/media/demo.mp4', 'bytes=999999-', mp4Payload.byteLength],
+      ['/media/demo.mp4', 'bytes=5-2', mp4Payload.byteLength],
+      ['/media/demo.mp4', 'bytes=-0', mp4Payload.byteLength],
+      ['/media/empty.mp4', 'bytes=0-0', 0],
+    ] as const) {
+      const res416 = await app.request(`http://im.codes${path}`, {
+        headers: { Host: 'im.codes', Range: range },
+      });
+      expect(res416.status).toBe(416);
+      expect(res416.headers.get('content-range')).toBe(`bytes */${total}`);
+      expect(res416.headers.get('accept-ranges')).toBe('bytes');
+    }
+
+    // 6. Compressible asset requested with Range + Accept-Encoding: gzip must return raw uncompressed 206 bytes
+    const txtRange = await app.request('http://im.codes/notes.txt', {
+      headers: { Host: 'im.codes', 'Accept-Encoding': 'gzip', Range: 'bytes=0-18' },
+    });
+    expect(txtRange.status).toBe(206);
+    expect(txtRange.headers.get('content-encoding')).toBeNull();
+    expect(txtRange.headers.get('content-range')).toBe(`bytes 0-18/${Buffer.byteLength(txtPayload)}`);
+    expect(await txtRange.text()).toBe('imcodes-range-text-');
+
+    // 7. Streamed (uncached, > maxCacheableFileBytes) asset 206 and 416
+    const streamApp = buildApp(makeEnv({ LANDING_HOST: 'im.codes' }), {
+      staticCache: new StaticAssetCache({ maxEntries: 4, maxTotalBytes: 1024, maxCacheableFileBytes: 16 }),
+    });
+    const stream206 = await streamApp.request('http://im.codes/media/demo.mp4', {
+      headers: { Host: 'im.codes', Range: 'bytes=10-19' },
+    });
+    expect(stream206.status).toBe(206);
+    expect(stream206.headers.get('content-type')).toBe('video/mp4');
+    expect(stream206.headers.get('content-range')).toBe(`bytes 10-19/${mp4Payload.byteLength}`);
+    expect(stream206.headers.get('content-length')).toBe('10');
+    expect(stream206.headers.get('accept-ranges')).toBe('bytes');
+    expect(Buffer.from(await stream206.arrayBuffer()).equals(mp4Payload.subarray(10, 20))).toBe(true);
+
+    const streamSuffix = await streamApp.request('http://im.codes/media/demo.mp4', {
+      headers: { Host: 'im.codes', Range: 'bytes=-8' },
+    });
+    expect(streamSuffix.status).toBe(206);
+    expect(streamSuffix.headers.get('content-range')).toBe(`bytes ${mp4Payload.byteLength - 8}-${mp4Payload.byteLength - 1}/${mp4Payload.byteLength}`);
+    expect(Buffer.from(await streamSuffix.arrayBuffer()).equals(mp4Payload.subarray(mp4Payload.byteLength - 8))).toBe(true);
+
+    const stream416 = await streamApp.request('http://im.codes/media/demo.mp4', {
+      headers: { Host: 'im.codes', Range: 'bytes=9999-' },
+    });
+    expect(stream416.status).toBe(416);
+    expect(stream416.headers.get('content-range')).toBe(`bytes */${mp4Payload.byteLength}`);
+    expect(stream416.headers.get('accept-ranges')).toBe('bytes');
+  });
 });

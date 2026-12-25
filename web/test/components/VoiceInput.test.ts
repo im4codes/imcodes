@@ -4853,6 +4853,136 @@ describe('Web Mobile final drain', () => {
     }
   });
 
+  it('does not fall back to local mic on permission errors after remote onCaptureStarted, while non-permission errors still hand off', async () => {
+    const origCap = (globalThis as any).Capacitor;
+    const remoteClient = await import('../../src/remote-voice-client.js');
+    try {
+      (globalThis as any).Capacitor = {
+        getPlatform: () => 'ios',
+        isNativePlatform: () => true,
+        isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+        PluginHeaders: [
+          {
+            name: 'StreamingSpeech',
+            methods: [
+              { name: 'available', rtype: 'promise' },
+              { name: 'checkPermissions', rtype: 'promise' },
+              { name: 'requestPermissions', rtype: 'promise' },
+              { name: 'start', rtype: 'promise' },
+              { name: 'stop', rtype: 'promise' },
+            ],
+          },
+        ],
+      };
+      streamingApi.available.mockResolvedValue({ available: true });
+      speechApi.available.mockResolvedValue({ available: true });
+      VoiceInput.setVoiceRecognitionEngine('builtin');
+      remoteClient.resetRemoteVoiceClientForTesting({
+        primaryDeviceId: 'm3-1',
+        fetchedAt: Date.now(),
+        providers: [{
+          deviceId: 'm3-1',
+          displayName: 'M3',
+          model: 'qwen3-1.7b',
+          modelLabel: 'Qwen3-ASR 1.7B',
+          ready: true,
+          busy: false,
+          shareScope: 'account',
+          providerKind: 'pc_app',
+          isOwnDevice: true,
+        }],
+      });
+
+      const startHeldRemoteSession = async () => {
+        speechApi.start.mockClear();
+        streamingApi.start.mockClear();
+        let capturedOpts: any = null;
+        const stopSpy = vi.fn(async () => {});
+        const spy = vi.spyOn(remoteClient, 'startRemoteVoiceSession').mockImplementationOnce(async (opts: any) => {
+          capturedOpts = opts;
+          const handle = { stop: stopSpy, micReleased: Promise.resolve() };
+          opts.onCaptureStarted?.(handle);
+          return { ok: true, handle };
+        });
+        const onListening = vi.fn();
+        const onError = vi.fn();
+        const started = await VoiceInput.startListening(vi.fn(), onListening, onError);
+        expect(started).toBe(true);
+        expect(VoiceInput.isListening()).toBe(true);
+        expect(onListening).toHaveBeenCalledWith(true);
+        expect(speechApi.start).not.toHaveBeenCalled();
+        expect(streamingApi.start).not.toHaveBeenCalled();
+        return {
+          capturedOpts,
+          onListening,
+          onError,
+          finish: async () => {
+            await VoiceInput.stopListening({ abort: true }).catch(() => {});
+            spy.mockRestore();
+          },
+        };
+      };
+
+      // Case 1: onError with NotAllowedError after captureStarted must NOT hand off to local mic
+      {
+        const s = await startHeldRemoteSession();
+        s.capturedOpts.onError?.('NotAllowedError: Permission denied');
+        await new Promise((r) => setTimeout(r, 0));
+        expect(speechApi.start).not.toHaveBeenCalled();
+        expect(streamingApi.start).not.toHaveBeenCalled();
+        expect(s.onError).toHaveBeenCalledTimes(1);
+        expect(s.onError).toHaveBeenCalledWith('NotAllowedError: Permission denied');
+        expect(VoiceInput.getLastError()).toBe('NotAllowedError: Permission denied');
+        expect(s.onListening).toHaveBeenLastCalledWith(false);
+        await s.finish();
+      }
+
+      // Case 2: onFallback + onError with permission errors after captureStarted must NOT hand off to local mic
+      for (const permError of ['NotAllowedError: Permission denied', 'PermissionDeniedError: Permission denied']) {
+        const s = await startHeldRemoteSession();
+        const handled = s.capturedOpts.onFallback?.(permError, { stoppedByCaller: false });
+        expect(handled).toBe(false);
+        await new Promise((r) => setTimeout(r, 0));
+        expect(speechApi.start).not.toHaveBeenCalled();
+        expect(streamingApi.start).not.toHaveBeenCalled();
+        s.capturedOpts.onError?.(permError);
+        expect(s.onError).toHaveBeenCalledTimes(1);
+        expect(s.onError).toHaveBeenCalledWith(permError);
+        expect(VoiceInput.getLastError()).toBe(permError);
+        expect(s.onListening).toHaveBeenLastCalledWith(false);
+        await s.finish();
+      }
+
+      // Positive control A: non-permission onError after captureStarted DOES hand off to local mic
+      {
+        const s = await startHeldRemoteSession();
+        s.capturedOpts.onError?.('provider_offline');
+        await waitFor(() => {
+          expect(speechApi.start.mock.calls.length + streamingApi.start.mock.calls.length).toBeGreaterThan(0);
+        });
+        expect(s.onError).not.toHaveBeenCalledWith('provider_offline');
+        await s.finish();
+      }
+
+      // Positive control B: non-permission onFallback after captureStarted DOES hand off to local mic
+      {
+        const s = await startHeldRemoteSession();
+        const handled = s.capturedOpts.onFallback?.('provider_offline', { stoppedByCaller: false });
+        expect(handled).toBe(true);
+        await waitFor(() => {
+          expect(speechApi.start.mock.calls.length + streamingApi.start.mock.calls.length).toBeGreaterThan(0);
+        });
+        await s.finish();
+      }
+    } finally {
+      await VoiceInput.stopListening({ abort: true }).catch(() => {});
+      remoteClient.resetRemoteVoiceClientForTesting();
+      vi.restoreAllMocks();
+      VoiceInput.setVoiceRecognitionEngine('builtin');
+      (globalThis as any).Capacitor = origCap;
+    }
+  });
+
   it('prevents a superseded self-primary async startListening route from resuming or stealing active capture', async () => {
     const remoteClient = await import('../../src/remote-voice-client.js');
     const providerMod = await import('../../src/remote-voice-provider.js');
@@ -5425,5 +5555,611 @@ describe('Web Mobile final drain', () => {
       qsSpy.mockRestore();
       (globalThis as any).Capacitor = origCap;
     }
+  });
+
+  describe('PC App remote voice getUserMedia permission handling', () => {
+    function setupPcAppBridge(overrides: Partial<Record<string, any>> = {}) {
+      let sub: ((ev: any) => void) | null = null;
+      const voice = {
+        isNativeSpeechSupported: vi.fn(() => true),
+        getPermissions: vi.fn(async () => ({
+          mic: 'granted',
+          speech: 'granted',
+          platform: 'darwin',
+          nativeSpeechAvailable: true,
+        })),
+        requestPermissions: vi.fn(async () => ({
+          mic: 'granted',
+          speech: 'granted',
+          platform: 'darwin',
+          nativeSpeechAvailable: true,
+        })),
+        openPrivacySettings: vi.fn(async () => true),
+        startListening: vi.fn(async () => {
+          sub?.({ type: 'start' });
+          return { ok: true };
+        }),
+        stopListening: vi.fn(async () => {
+          sub?.({ type: 'end' });
+        }),
+        subscribe: (listener: (ev: any) => void) => {
+          sub = listener;
+          return () => {
+            if (sub === listener) sub = null;
+          };
+        },
+        ...overrides,
+      };
+      (globalThis as any).__IMCODES_PC_APP__ = {
+        platform: 'darwin',
+        isElectron: true,
+        voice,
+      };
+      return { voice, emit: (ev: any) => sub?.(ev) };
+    }
+
+    function seedRemoteProvider(remoteClient: typeof import('../../src/remote-voice-client.js')) {
+      remoteClient.resetRemoteVoiceClientForTesting({
+        primaryDeviceId: 'm3-1',
+        fetchedAt: Date.now(),
+        providers: [{
+          deviceId: 'm3-1',
+          displayName: 'M3',
+          model: 'qwen3-1.7b',
+          modelLabel: 'Qwen3-ASR 1.7B',
+          ready: true,
+          busy: false,
+          shareScope: 'account',
+          providerKind: 'pc_app',
+          isOwnDevice: true,
+        }],
+      });
+    }
+
+    it('falls back seamlessly to PC App native speech without permission error when OS mic is granted but Web getUserMedia throws NotAllowedError', async () => {
+      const origCap = (globalThis as any).Capacitor;
+      const remoteClient = await import('../../src/remote-voice-client.js');
+      try {
+        delete (globalThis as any).Capacitor;
+        const pcApp = setupPcAppBridge();
+        seedRemoteProvider(remoteClient);
+
+        // Case A: remote onError('NotAllowedError: Permission denied') followed by { ok: false, reason } (dedup check!)
+        const remoteSpy1 = vi.spyOn(remoteClient, 'startRemoteVoiceSession').mockImplementationOnce(async (opts: any) => {
+          opts.onError?.('NotAllowedError: Permission denied');
+          return { ok: false, cancelled: false, reason: 'NotAllowedError: Permission denied' };
+        });
+        const onError1 = vi.fn();
+        const started1 = await VoiceInput.startListening(vi.fn(), vi.fn(), onError1);
+        expect(started1).toBe(true);
+        expect(pcApp.voice.getPermissions).toHaveBeenCalled();
+        expect(pcApp.voice.requestPermissions).not.toHaveBeenCalled();
+        expect(pcApp.voice.startListening).toHaveBeenCalledTimes(1);
+        expect(onError1).not.toHaveBeenCalled();
+        expect(VoiceInput.getPcAppPermissionDeniedTarget()).toBeNull();
+        await VoiceInput.stopListening({ abort: true });
+        remoteSpy1.mockRestore();
+
+        // Case B: post-ready onError after onCaptureStarted followed by { ok: true, handle } stops dying remote handle and falls back once
+        pcApp.voice.getPermissions.mockClear();
+        pcApp.voice.startListening.mockClear();
+        const remoteStop = vi.fn(async () => {});
+        const remoteSpy2 = vi.spyOn(remoteClient, 'startRemoteVoiceSession').mockImplementationOnce(async (opts: any) => {
+          const handle = { stop: remoteStop, micReleased: Promise.resolve() };
+          opts.onCaptureStarted?.(handle);
+          opts.onError?.('NotAllowedError: Permission denied');
+          return { ok: true, handle };
+        });
+        const onError2 = vi.fn();
+        const started2 = await VoiceInput.startListening(vi.fn(), vi.fn(), onError2);
+        expect(started2).toBe(true);
+        expect(remoteStop).toHaveBeenCalledWith(true);
+        expect(pcApp.voice.getPermissions).toHaveBeenCalled();
+        expect(pcApp.voice.startListening).toHaveBeenCalledTimes(1);
+        expect(onError2).not.toHaveBeenCalled();
+        await VoiceInput.stopListening({ abort: true });
+        remoteSpy2.mockRestore();
+
+        // Case C: !res.ok with NotAllowedError without prior onError (e.g. pre-ready failure)
+        pcApp.voice.getPermissions.mockClear();
+        pcApp.voice.startListening.mockClear();
+        const remoteSpy3 = vi.spyOn(remoteClient, 'startRemoteVoiceSession').mockResolvedValueOnce({
+          ok: false,
+          cancelled: false,
+          reason: 'NotAllowedError: Permission denied',
+        });
+        const onError3 = vi.fn();
+        const started3 = await VoiceInput.startListening(vi.fn(), vi.fn(), onError3);
+        expect(started3).toBe(true);
+        expect(pcApp.voice.getPermissions).toHaveBeenCalled();
+        expect(pcApp.voice.startListening).toHaveBeenCalledTimes(1);
+        expect(onError3).not.toHaveBeenCalled();
+        await VoiceInput.stopListening({ abort: true });
+        remoteSpy3.mockRestore();
+      } finally {
+        await VoiceInput.stopListening({ abort: true }).catch(() => {});
+        remoteClient.resetRemoteVoiceClientForTesting();
+        VoiceInput.clearPcAppPermissionDeniedTarget();
+        delete (globalThis as any).__IMCODES_PC_APP__;
+        (globalThis as any).Capacitor = origCap;
+        vi.restoreAllMocks();
+      }
+    });
+
+    it('auto-prompts requestPermissions once when OS mic is not-determined: starts native on grant, reports permission_denied on deny', async () => {
+      const origCap = (globalThis as any).Capacitor;
+      const remoteClient = await import('../../src/remote-voice-client.js');
+      try {
+        delete (globalThis as any).Capacitor;
+        seedRemoteProvider(remoteClient);
+
+        // Subcase 1: user grants system prompt -> starts PC App native speech with zero error
+        let grantPerms = {
+          mic: 'not-determined',
+          speech: 'granted',
+          platform: 'darwin',
+          nativeSpeechAvailable: true,
+        };
+        const pcAppGrant = setupPcAppBridge({
+          getPermissions: vi.fn(async () => grantPerms),
+          requestPermissions: vi.fn(async () => {
+            grantPerms = { ...grantPerms, mic: 'granted' };
+            return grantPerms;
+          }),
+        });
+        const spy1 = vi.spyOn(remoteClient, 'startRemoteVoiceSession').mockImplementationOnce(async (opts: any) => {
+          opts.onError?.('NotAllowedError: Permission denied');
+          return { ok: false, cancelled: false, reason: 'NotAllowedError: Permission denied' };
+        });
+        const onError1 = vi.fn();
+        const started1 = await VoiceInput.startListening(vi.fn(), vi.fn(), onError1);
+        expect(started1).toBe(true);
+        expect(pcAppGrant.voice.requestPermissions).toHaveBeenCalledTimes(1);
+        expect(pcAppGrant.voice.startListening).toHaveBeenCalledTimes(1);
+        expect(onError1).not.toHaveBeenCalled();
+        expect(VoiceInput.getPcAppPermissionDeniedTarget()).toBeNull();
+        await VoiceInput.stopListening({ abort: true });
+        spy1.mockRestore();
+
+        // Subcase 2: user denies system prompt -> reports permission_denied, sets denied target='mic', never starts native speech
+        const pcAppDeny = setupPcAppBridge({
+          getPermissions: vi.fn(async () => ({
+            mic: 'not-determined',
+            speech: 'granted',
+            platform: 'darwin',
+            nativeSpeechAvailable: true,
+          })),
+          requestPermissions: vi.fn(async () => ({
+            mic: 'denied',
+            speech: 'granted',
+            platform: 'darwin',
+            nativeSpeechAvailable: true,
+          })),
+        });
+        const spy2 = vi.spyOn(remoteClient, 'startRemoteVoiceSession').mockImplementationOnce(async (opts: any) => {
+          opts.onError?.('NotAllowedError: Permission denied');
+          return { ok: false, cancelled: false, reason: 'NotAllowedError: Permission denied' };
+        });
+        const onError2 = vi.fn();
+        const started2 = await VoiceInput.startListening(vi.fn(), vi.fn(), onError2);
+        expect(started2).toBe(false);
+        expect(pcAppDeny.voice.requestPermissions).toHaveBeenCalledTimes(1);
+        expect(pcAppDeny.voice.startListening).not.toHaveBeenCalled();
+        expect(onError2).toHaveBeenCalledTimes(1);
+        expect(onError2).toHaveBeenCalledWith('permission_denied');
+        expect(VoiceInput.getPcAppPermissionDeniedTarget()).toBe('mic');
+        spy2.mockRestore();
+      } finally {
+        await VoiceInput.stopListening({ abort: true }).catch(() => {});
+        remoteClient.resetRemoteVoiceClientForTesting();
+        VoiceInput.clearPcAppPermissionDeniedTarget();
+        delete (globalThis as any).__IMCODES_PC_APP__;
+        (globalThis as any).Capacitor = origCap;
+        vi.restoreAllMocks();
+      }
+    });
+
+    it('never falls back on real OS mic denied/restricted and treats Windows/Linux unknown mic safely without denied misclassification', async () => {
+      const origCap = (globalThis as any).Capacitor;
+      const remoteClient = await import('../../src/remote-voice-client.js');
+      try {
+        delete (globalThis as any).Capacitor;
+        seedRemoteProvider(remoteClient);
+
+        for (const micState of ['denied', 'restricted'] as const) {
+          const pcApp = setupPcAppBridge({
+            getPermissions: vi.fn(async () => ({
+              mic: micState,
+              speech: 'granted',
+              platform: 'darwin',
+              nativeSpeechAvailable: true,
+            })),
+          });
+          const spy = vi.spyOn(remoteClient, 'startRemoteVoiceSession').mockImplementationOnce(async (opts: any) => {
+            opts.onError?.('NotAllowedError: Permission denied');
+            return { ok: false, cancelled: false, reason: 'NotAllowedError: Permission denied' };
+          });
+          const onError = vi.fn();
+          const started = await VoiceInput.startListening(vi.fn(), vi.fn(), onError);
+          expect(started).toBe(false);
+          expect(pcApp.voice.requestPermissions).not.toHaveBeenCalled();
+          expect(pcApp.voice.startListening).not.toHaveBeenCalled();
+          expect(onError).toHaveBeenCalledTimes(1);
+          expect(onError).toHaveBeenCalledWith('permission_denied');
+          expect(VoiceInput.getPcAppPermissionDeniedTarget()).toBe('mic');
+          spy.mockRestore();
+        }
+
+        // Windows/Linux: mic='unknown', speech='unavailable' must NOT misclassify as denied or loop requestPermissions
+        VoiceInput.clearPcAppPermissionDeniedTarget();
+        const pcAppWin = setupPcAppBridge({
+          isNativeSpeechSupported: vi.fn(() => false),
+          getPermissions: vi.fn(async () => ({
+            mic: 'unknown',
+            speech: 'unavailable',
+            platform: 'win32',
+            nativeSpeechAvailable: false,
+          })),
+        });
+        const winSpy = vi.spyOn(remoteClient, 'startRemoteVoiceSession').mockImplementationOnce(async (opts: any) => {
+          opts.onError?.('NotAllowedError: Permission denied');
+          return { ok: false, cancelled: false, reason: 'NotAllowedError: Permission denied' };
+        });
+        const winErr = vi.fn();
+        const winStarted = await VoiceInput.startListening(vi.fn(), vi.fn(), winErr);
+        expect(winStarted).toBe(false);
+        expect(pcAppWin.voice.requestPermissions).not.toHaveBeenCalled();
+        expect(pcAppWin.voice.startListening).not.toHaveBeenCalled();
+        expect(winErr).toHaveBeenCalledTimes(1);
+        expect(winErr).toHaveBeenCalledWith('NotAllowedError: Permission denied');
+        expect(VoiceInput.getPcAppPermissionDeniedTarget()).toBeNull();
+        winSpy.mockRestore();
+      } finally {
+        await VoiceInput.stopListening({ abort: true }).catch(() => {});
+        remoteClient.resetRemoteVoiceClientForTesting();
+        VoiceInput.clearPcAppPermissionDeniedTarget();
+        delete (globalThis as any).__IMCODES_PC_APP__;
+        (globalThis as any).Capacitor = origCap;
+        vi.restoreAllMocks();
+      }
+    });
+
+    it('never ghost-starts native speech if stopListening({ abort: true }) runs while async permission check or prompt is pending', async () => {
+      const origCap = (globalThis as any).Capacitor;
+      const remoteClient = await import('../../src/remote-voice-client.js');
+      try {
+        delete (globalThis as any).Capacitor;
+        seedRemoteProvider(remoteClient);
+
+        // Subcase 1: abort during getPermissions()
+        const permsGate = deferred<any>();
+        const pcApp1 = setupPcAppBridge({
+          getPermissions: vi.fn(() => permsGate.promise),
+        });
+        const spy1 = vi.spyOn(remoteClient, 'startRemoteVoiceSession').mockImplementationOnce(async (opts: any) => {
+          opts.onError?.('NotAllowedError: Permission denied');
+          return { ok: false, cancelled: false, reason: 'NotAllowedError: Permission denied' };
+        });
+        const onError1 = vi.fn();
+        const startP1 = VoiceInput.startListening(vi.fn(), vi.fn(), onError1);
+        await waitFor(() => expect(pcApp1.voice.getPermissions).toHaveBeenCalledTimes(1));
+        await VoiceInput.stopListening({ abort: true });
+        permsGate.resolve({ mic: 'granted', speech: 'granted', platform: 'darwin', nativeSpeechAvailable: true });
+        const result1 = await startP1;
+        expect(result1).toBe(false);
+        expect(pcApp1.voice.startListening).not.toHaveBeenCalled();
+        expect(onError1).not.toHaveBeenCalled();
+        spy1.mockRestore();
+
+        // Subcase 2: abort during requestPermissions()
+        const reqGate = deferred<any>();
+        const pcApp2 = setupPcAppBridge({
+          getPermissions: vi.fn(async () => ({
+            mic: 'not-determined',
+            speech: 'granted',
+            platform: 'darwin',
+            nativeSpeechAvailable: true,
+          })),
+          requestPermissions: vi.fn(() => reqGate.promise),
+        });
+        const spy2 = vi.spyOn(remoteClient, 'startRemoteVoiceSession').mockImplementationOnce(async (opts: any) => {
+          opts.onError?.('NotAllowedError: Permission denied');
+          return { ok: false, cancelled: false, reason: 'NotAllowedError: Permission denied' };
+        });
+        const onError2 = vi.fn();
+        const startP2 = VoiceInput.startListening(vi.fn(), vi.fn(), onError2);
+        await waitFor(() => expect(pcApp2.voice.requestPermissions).toHaveBeenCalledTimes(1));
+        await VoiceInput.stopListening({ abort: true });
+        reqGate.resolve({ mic: 'granted', speech: 'granted', platform: 'darwin', nativeSpeechAvailable: true });
+        const result2 = await startP2;
+        expect(result2).toBe(false);
+        expect(pcApp2.voice.startListening).not.toHaveBeenCalled();
+        expect(onError2).not.toHaveBeenCalled();
+        spy2.mockRestore();
+      } finally {
+        await VoiceInput.stopListening({ abort: true }).catch(() => {});
+        remoteClient.resetRemoteVoiceClientForTesting();
+        VoiceInput.clearPcAppPermissionDeniedTarget();
+        delete (globalThis as any).__IMCODES_PC_APP__;
+        (globalThis as any).Capacitor = origCap;
+        vi.restoreAllMocks();
+      }
+    });
+
+    it('does not fall back to local mic when non-PC-App remote pre-ready start resolves { ok: false, reason: NotAllowedError } without prior onError', async () => {
+      const origCap = (globalThis as any).Capacitor;
+      const origSR = (globalThis as any).SpeechRecognition;
+      const remoteClient = await import('../../src/remote-voice-client.js');
+      try {
+        delete (globalThis as any).__IMCODES_PC_APP__;
+        seedRemoteProvider(remoteClient);
+
+        // Subcase 1: Capacitor native mobile (no PC App bridge), pre-ready { ok: false, reason } without onError
+        (globalThis as any).Capacitor = {
+          getPlatform: () => 'ios',
+          isNativePlatform: () => true,
+          isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+        };
+        VoiceInput.setVoiceRecognitionEngine('builtin');
+        speechApi.start.mockClear();
+        streamingApi.start.mockClear();
+        const spyNative = vi.spyOn(remoteClient, 'startRemoteVoiceSession').mockResolvedValueOnce({
+          ok: false,
+          cancelled: false,
+          reason: 'NotAllowedError: Permission denied',
+        });
+        const onErrNative = vi.fn();
+        const onListenNative = vi.fn();
+        const startedNative = await VoiceInput.startListening(vi.fn(), onListenNative, onErrNative);
+        expect(startedNative).toBe(false);
+        expect(speechApi.start).not.toHaveBeenCalled();
+        expect(streamingApi.start).not.toHaveBeenCalled();
+        expect(onErrNative).toHaveBeenCalledTimes(1);
+        expect(onErrNative).toHaveBeenCalledWith('NotAllowedError: Permission denied');
+        expect(VoiceInput.getLastError()).toBe('NotAllowedError: Permission denied');
+        spyNative.mockRestore();
+
+        // Subcase 2: Pure web browser (no Capacitor, no PC App bridge), pre-ready { ok: false, reason } without onError
+        delete (globalThis as any).Capacitor;
+        const webStartSpy = vi.fn();
+        (globalThis as any).SpeechRecognition = class MockWebSpeech {
+          lang = '';
+          continuous = false;
+          interimResults = false;
+          start = webStartSpy;
+          stop = vi.fn();
+          abort = vi.fn();
+          addEventListener = vi.fn();
+          removeEventListener = vi.fn();
+        };
+        const spyWeb = vi.spyOn(remoteClient, 'startRemoteVoiceSession').mockResolvedValueOnce({
+          ok: false,
+          cancelled: false,
+          reason: 'NotAllowedError: Permission denied',
+        });
+        const onErrWeb = vi.fn();
+        const startedWeb = await VoiceInput.startListening(vi.fn(), vi.fn(), onErrWeb);
+        expect(startedWeb).toBe(false);
+        expect(webStartSpy).not.toHaveBeenCalled();
+        expect(onErrWeb).toHaveBeenCalledTimes(1);
+        expect(onErrWeb).toHaveBeenCalledWith('NotAllowedError: Permission denied');
+        expect(VoiceInput.getLastError()).toBe('NotAllowedError: Permission denied');
+        spyWeb.mockRestore();
+      } finally {
+        await VoiceInput.stopListening({ abort: true }).catch(() => {});
+        remoteClient.resetRemoteVoiceClientForTesting();
+        delete (globalThis as any).__IMCODES_PC_APP__;
+        (globalThis as any).Capacitor = origCap;
+        if (origSR === undefined) delete (globalThis as any).SpeechRecognition;
+        else (globalThis as any).SpeechRecognition = origSR;
+        vi.restoreAllMocks();
+      }
+    });
+
+    it('never ghost-starts native speech if stopListening({ abort: false }) runs during fatalPrimeBeforeRoute or remote permission check', async () => {
+      const origCap = (globalThis as any).Capacitor;
+      const remoteClient = await import('../../src/remote-voice-client.js');
+      try {
+        delete (globalThis as any).Capacitor;
+        seedRemoteProvider(remoteClient);
+
+        // Subcase 1: fatalPrimeBeforeRoute waiting on getPermissions() + normal release (abort: false)
+        const permsGate = deferred<any>();
+        const pcApp1 = setupPcAppBridge({
+          getPermissions: vi.fn(() => permsGate.promise),
+        });
+        const primeSpy1 = vi.spyOn(remoteClient, 'primeRemoteVoiceCapture').mockImplementationOnce((opts: any) => {
+          opts.onError?.('NotAllowedError: Permission denied', true);
+          return { ownerToken: Symbol('prime1') } as any;
+        });
+        const remoteSpy1 = vi.spyOn(remoteClient, 'startRemoteVoiceSession');
+        const onError1 = vi.fn();
+        const startP1 = VoiceInput.startListening(vi.fn(), vi.fn(), onError1);
+        await waitFor(() => expect(pcApp1.voice.getPermissions).toHaveBeenCalledTimes(1));
+        const stopP1 = VoiceInput.stopListening({ abort: false });
+        permsGate.resolve({ mic: 'granted', speech: 'granted', platform: 'darwin', nativeSpeechAvailable: true });
+        const [result1] = await Promise.all([startP1, stopP1]);
+        expect(result1).toBe(false);
+        expect(remoteSpy1).not.toHaveBeenCalled();
+        expect(pcApp1.voice.startListening).not.toHaveBeenCalled();
+        expect(onError1).not.toHaveBeenCalled();
+        primeSpy1.mockRestore();
+        remoteSpy1.mockRestore();
+
+        // Subcase 2: fatalPrimeBeforeRoute waiting on requestPermissions() + normal release (abort: false)
+        const reqGate = deferred<any>();
+        const pcApp2 = setupPcAppBridge({
+          getPermissions: vi.fn(async () => ({
+            mic: 'not-determined',
+            speech: 'granted',
+            platform: 'darwin',
+            nativeSpeechAvailable: true,
+          })),
+          requestPermissions: vi.fn(() => reqGate.promise),
+        });
+        const primeSpy2 = vi.spyOn(remoteClient, 'primeRemoteVoiceCapture').mockImplementationOnce((opts: any) => {
+          opts.onError?.('NotAllowedError: Permission denied', true);
+          return { ownerToken: Symbol('prime2') } as any;
+        });
+        const remoteSpy2 = vi.spyOn(remoteClient, 'startRemoteVoiceSession');
+        const onError2 = vi.fn();
+        const startP2 = VoiceInput.startListening(vi.fn(), vi.fn(), onError2);
+        await waitFor(() => expect(pcApp2.voice.requestPermissions).toHaveBeenCalledTimes(1));
+        const stopP2 = VoiceInput.stopListening({ abort: false });
+        reqGate.resolve({ mic: 'granted', speech: 'granted', platform: 'darwin', nativeSpeechAvailable: true });
+        const [result2] = await Promise.all([startP2, stopP2]);
+        expect(result2).toBe(false);
+        expect(remoteSpy2).not.toHaveBeenCalled();
+        expect(pcApp2.voice.startListening).not.toHaveBeenCalled();
+        expect(onError2).not.toHaveBeenCalled();
+        primeSpy2.mockRestore();
+        remoteSpy2.mockRestore();
+
+        // Subcase 3: remote onError waiting on getPermissions() + normal release (abort: false)
+        const remoteGate = deferred<any>();
+        const pcApp3 = setupPcAppBridge({
+          getPermissions: vi.fn(() => remoteGate.promise),
+        });
+        const remoteSpy3 = vi.spyOn(remoteClient, 'startRemoteVoiceSession').mockImplementationOnce(async (opts: any) => {
+          opts.onError?.('NotAllowedError: Permission denied');
+          return { ok: false, cancelled: false, reason: 'NotAllowedError: Permission denied' };
+        });
+        const onError3 = vi.fn();
+        const startP3 = VoiceInput.startListening(vi.fn(), vi.fn(), onError3);
+        await waitFor(() => expect(pcApp3.voice.getPermissions).toHaveBeenCalledTimes(1));
+        const stopP3 = VoiceInput.stopListening({ abort: false });
+        remoteGate.resolve({ mic: 'granted', speech: 'granted', platform: 'darwin', nativeSpeechAvailable: true });
+        const [result3] = await Promise.all([startP3, stopP3]);
+        expect(result3).toBe(false);
+        expect(pcApp3.voice.startListening).not.toHaveBeenCalled();
+        expect(onError3).not.toHaveBeenCalled();
+        remoteSpy3.mockRestore();
+      } finally {
+        await VoiceInput.stopListening({ abort: true }).catch(() => {});
+        remoteClient.resetRemoteVoiceClientForTesting();
+        VoiceInput.clearPcAppPermissionDeniedTarget();
+        delete (globalThis as any).__IMCODES_PC_APP__;
+        (globalThis as any).Capacitor = origCap;
+        vi.restoreAllMocks();
+      }
+    });
+
+    it('never runs local PCM finalization on permission error after normal release (both without and with PC App bridge), while provider_offline still finalizes buffered PCM', async () => {
+      const origCap = (globalThis as any).Capacitor;
+      const origTranscribe = (streamingApi as any).transcribePcm;
+      const remoteClient = await import('../../src/remote-voice-client.js');
+      try {
+        const buffered = new Int16Array([1200, -1200, 900, -900]);
+        seedRemoteProvider(remoteClient);
+
+        // Subcase 1: Capacitor iOS (no PC App bridge), normal release + buffered PCM + NotAllowedError -> 0 transcribePcm, reports original error
+        delete (globalThis as any).__IMCODES_PC_APP__;
+        (globalThis as any).Capacitor = {
+          getPlatform: () => 'ios',
+          isNativePlatform: () => true,
+          isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+          PluginHeaders: [{
+            name: 'StreamingSpeech',
+            methods: [
+              { name: 'available', rtype: 'promise' },
+              { name: 'checkPermissions', rtype: 'promise' },
+              { name: 'requestPermissions', rtype: 'promise' },
+              { name: 'start', rtype: 'promise' },
+              { name: 'stop', rtype: 'promise' },
+              { name: 'transcribePcm', rtype: 'promise' },
+            ],
+          }],
+        };
+        VoiceInput.setVoiceRecognitionEngine('builtin');
+        const transcribeSpy = vi.fn(async () => ({ text: 'recovered text' }));
+        (streamingApi as any).transcribePcm = transcribeSpy;
+        speechApi.start.mockClear();
+        streamingApi.start.mockClear();
+
+        let resolveFail1!: (v: any) => void;
+        const spy1 = vi.spyOn(remoteClient, 'startRemoteVoiceSession').mockImplementationOnce(
+          () => new Promise((res) => { resolveFail1 = res; }),
+        );
+        const onErr1 = vi.fn();
+        const sP1 = VoiceInput.startListening(vi.fn(), vi.fn(), onErr1);
+        await vi.waitFor(() => expect(spy1).toHaveBeenCalledTimes(1));
+        const stP1 = VoiceInput.stopListening({ abort: false });
+        resolveFail1({ ok: false, cancelled: false, reason: 'NotAllowedError: Permission denied', bufferedPcm: buffered });
+        const [res1] = await Promise.all([sP1, stP1]);
+        expect(res1).toBe(false);
+        expect(transcribeSpy).not.toHaveBeenCalled();
+        expect(speechApi.start).not.toHaveBeenCalled();
+        expect(streamingApi.start).not.toHaveBeenCalled();
+        expect(onErr1).toHaveBeenCalledTimes(1);
+        expect(onErr1).toHaveBeenCalledWith('NotAllowedError: Permission denied');
+        expect(VoiceInput.getLastError()).toBe('NotAllowedError: Permission denied');
+        spy1.mockRestore();
+
+        // Subcase 2: PC App bridge present (mic granted), normal release + buffered PCM + NotAllowedError -> 0 native start, 0 requestPermissions, reports original error
+        delete (globalThis as any).Capacitor;
+        const pcApp = setupPcAppBridge({
+          supportsPcmFinalize: true,
+          finalizePcmListening: vi.fn(async () => ({ ok: true })),
+        });
+        let resolveFail2!: (v: any) => void;
+        const spy2 = vi.spyOn(remoteClient, 'startRemoteVoiceSession').mockImplementationOnce(
+          () => new Promise((res) => { resolveFail2 = res; }),
+        );
+        const onErr2 = vi.fn();
+        const sP2 = VoiceInput.startListening(vi.fn(), vi.fn(), onErr2);
+        await vi.waitFor(() => expect(spy2).toHaveBeenCalledTimes(1));
+        const stP2 = VoiceInput.stopListening({ abort: false });
+        resolveFail2({ ok: false, cancelled: false, reason: 'NotAllowedError: Permission denied', bufferedPcm: buffered });
+        const [res2] = await Promise.all([sP2, stP2]);
+        expect(res2).toBe(false);
+        expect(pcApp.voice.requestPermissions).not.toHaveBeenCalled();
+        expect(pcApp.voice.startListening).not.toHaveBeenCalled();
+        expect(pcApp.voice.finalizePcmListening).not.toHaveBeenCalled();
+        expect(onErr2).toHaveBeenCalledTimes(1);
+        expect(onErr2).toHaveBeenCalledWith('NotAllowedError: Permission denied');
+        spy2.mockRestore();
+
+        // Positive control: non-permission provider_offline after normal release STILL finalizes buffered PCM
+        delete (globalThis as any).__IMCODES_PC_APP__;
+        (globalThis as any).Capacitor = {
+          getPlatform: () => 'ios',
+          isNativePlatform: () => true,
+          isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+          PluginHeaders: [{
+            name: 'StreamingSpeech',
+            methods: [
+              { name: 'available', rtype: 'promise' },
+              { name: 'checkPermissions', rtype: 'promise' },
+              { name: 'requestPermissions', rtype: 'promise' },
+              { name: 'start', rtype: 'promise' },
+              { name: 'stop', rtype: 'promise' },
+              { name: 'transcribePcm', rtype: 'promise' },
+            ],
+          }],
+        };
+        transcribeSpy.mockClear();
+        let resolveFail3!: (v: any) => void;
+        const spy3 = vi.spyOn(remoteClient, 'startRemoteVoiceSession').mockImplementationOnce(
+          () => new Promise((res) => { resolveFail3 = res; }),
+        );
+        const onRes3 = vi.fn();
+        const sP3 = VoiceInput.startListening(onRes3, vi.fn(), vi.fn());
+        await vi.waitFor(() => expect(spy3).toHaveBeenCalledTimes(1));
+        const stP3 = VoiceInput.stopListening({ abort: false });
+        resolveFail3({ ok: false, cancelled: false, reason: 'provider_offline', bufferedPcm: buffered });
+        await Promise.all([sP3, stP3]);
+        expect(transcribeSpy).toHaveBeenCalledTimes(1);
+        spy3.mockRestore();
+      } finally {
+        await VoiceInput.stopListening({ abort: true }).catch(() => {});
+        remoteClient.resetRemoteVoiceClientForTesting();
+        VoiceInput.clearPcAppPermissionDeniedTarget();
+        delete (globalThis as any).__IMCODES_PC_APP__;
+        (globalThis as any).Capacitor = origCap;
+        if (origTranscribe === undefined) delete (streamingApi as any).transcribePcm;
+        else (streamingApi as any).transcribePcm = origTranscribe;
+        vi.restoreAllMocks();
+      }
+    });
   });
 });

@@ -41,6 +41,7 @@ import {
   type MemoryMcpToolDeps,
 } from './memory-mcp-tools.js';
 import { registerMessagePinMcpTools, type MessagePinMcpToolDeps } from './message-pin-mcp-tools.js';
+import { registerDeliverableMcpTools, type DeliverableMcpToolDeps } from './deliverable-mcp-tools.js';
 import { registerVoiceHotwordsMcpTools, type VoiceHotwordsMcpToolDeps } from './voice-hotwords-mcp-tools.js';
 import { registerSupervisionMcpTools, type SupervisionMcpToolDeps } from './supervision-mcp-tools.js';
 import { createSupervisionMcpToolDeps } from './supervision-registry-port.js';
@@ -581,7 +582,7 @@ function installDispatchIdentityGate(
   }) as typeof server.registerTool;
 }
 
-type ExactStoreMcpToolDeps = MessagePinMcpToolDeps & AliasMcpToolDeps & VoiceHotwordsMcpToolDeps;
+type ExactStoreMcpToolDeps = MessagePinMcpToolDeps & AliasMcpToolDeps & VoiceHotwordsMcpToolDeps & DeliverableMcpToolDeps;
 
 export function createMemoryMcpServer(
   caller: McpRuntimeCaller,
@@ -635,6 +636,7 @@ export function createMemoryMcpServer(
   };
   for (const [name, tool] of registerAliasMcpTools(server, caller, effectiveExactStoreToolDeps)) registered.set(name, tool);
   for (const [name, tool] of registerMessagePinMcpTools(server, caller, effectiveExactStoreToolDeps)) registered.set(name, tool);
+  for (const [name, tool] of registerDeliverableMcpTools(server, caller, effectiveExactStoreToolDeps)) registered.set(name, tool);
   for (const [name, tool] of registerVoiceHotwordsMcpTools(server, caller, effectiveExactStoreToolDeps)) registered.set(name, tool);
   // Supervision registry: exact server-backed operations, same separation as
   // alias/message-pin tools -- outside the fuzzy-memory contract + firewall.

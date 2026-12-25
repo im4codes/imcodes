@@ -700,4 +700,212 @@ describe('PC App inline voice dictation and quick permission grant', () => {
       resetVoiceHotwordsScopeForTesting();
     }
   });
+
+  it('classifies NotAllowedError: Permission denied as a voice permission error without false positives and shows inline permission banner', async () => {
+    for (const positive of [
+      'permission_denied',
+      'not-allowed',
+      'NotAllowedError: Permission denied',
+      'NotAllowedError',
+      'PermissionDeniedError',
+      'Permission denied',
+      'permission  denied',
+    ]) {
+      expect(VoiceInput.isVoicePermissionErrorText(positive), positive).toBe(true);
+    }
+    for (const negative of [
+      '',
+      null,
+      undefined,
+      'network',
+      'timeout',
+      'device_not_found',
+      'NotFoundError',
+      'NotReadableError',
+      'provider_busy',
+      'mic_unavailable',
+      'auth_scope_changed',
+    ]) {
+      expect(VoiceInput.isVoicePermissionErrorText(negative), String(negative)).toBe(false);
+    }
+
+    const openPrivacySettings = vi.fn(async () => true);
+    const fake = createFakePcAppBridge({
+      getPermissions: vi.fn(async () => ({
+        mic: 'granted' as const,
+        speech: 'granted' as const,
+        platform: 'darwin',
+        nativeSpeechAvailable: true,
+      })),
+      requestPermissions: vi.fn(async () => ({
+        mic: 'granted' as const,
+        speech: 'granted' as const,
+        platform: 'darwin',
+        nativeSpeechAvailable: true,
+      })),
+      openPrivacySettings,
+    });
+    (globalThis as any).__IMCODES_PC_APP__ = fake.bridge;
+
+    const { container } = render(
+      <SessionControls
+        ws={makeWs()}
+        activeSession={{
+          name: 'deck_app_brain',
+          project: 'app',
+          role: 'brain',
+          state: 'idle',
+          projectDir: '/work/app',
+          agentType: 'claude-code',
+        } as never}
+        quickData={quickData}
+        serverId="srv1"
+        sessions={[]}
+        subSessions={[]}
+        onSend={vi.fn()}
+      />,
+    );
+
+    const micBtn = container.querySelector('button[data-voice-trigger="desktop"]') as HTMLButtonElement;
+    fireEvent.click(micBtn);
+    await waitFor(() => {
+      expect(fake.bridge.voice!.startListening).toHaveBeenCalledTimes(1);
+    });
+
+    // Simulate Blink/Permissions-Policy returning "NotAllowedError: Permission denied".
+    fake.emit({ type: 'error', message: 'NotAllowedError: Permission denied' });
+
+    const banner = await screen.findByTestId('inline-voice-permission-banner');
+    expect(banner.textContent).toContain('voice.mic_permission_failed');
+    expect(container.textContent).not.toContain('NotAllowedError: Permission denied');
+    await VoiceInput.stopListening({ abort: true });
+  });
+
+  it('opens Privacy Settings directly instead of looping startListening when permissions are already granted on quick-grant click', async () => {
+    const openPrivacySettings = vi.fn(async () => true);
+    const requestPermissions = vi.fn(async () => ({
+      mic: 'granted' as const,
+      speech: 'granted' as const,
+      platform: 'darwin',
+      nativeSpeechAvailable: true,
+    }));
+    const startListening = vi.fn(async () => ({ ok: true }));
+    const fake = createFakePcAppBridge({
+      getPermissions: vi.fn(async () => ({
+        mic: 'granted' as const,
+        speech: 'granted' as const,
+        platform: 'darwin',
+        nativeSpeechAvailable: true,
+      })),
+      requestPermissions,
+      openPrivacySettings,
+      startListening,
+    });
+    (globalThis as any).__IMCODES_PC_APP__ = fake.bridge;
+
+    const { container } = render(
+      <SessionControls
+        ws={makeWs()}
+        activeSession={{
+          name: 'deck_app_brain',
+          project: 'app',
+          role: 'brain',
+          state: 'idle',
+          projectDir: '/work/app',
+          agentType: 'claude-code',
+        } as never}
+        quickData={quickData}
+        serverId="srv1"
+        sessions={[]}
+        subSessions={[]}
+        onSend={vi.fn()}
+      />,
+    );
+
+    const micBtn = container.querySelector('button[data-voice-trigger="desktop"]') as HTMLButtonElement;
+    fireEvent.click(micBtn);
+    await waitFor(() => expect(startListening).toHaveBeenCalledTimes(1));
+
+    // Surface the permission banner (e.g. policy block reported by shell/proxy).
+    fake.emit({ type: 'error', message: 'NotAllowedError: Permission denied' });
+    await screen.findByTestId('inline-voice-permission-banner');
+
+    // Clicking the grant button when permissions are already granted must open Privacy Settings without retrying startListening.
+    startListening.mockClear();
+    fireEvent.click(screen.getByTestId('inline-voice-grant-btn'));
+    await waitFor(() => {
+      expect(openPrivacySettings).toHaveBeenCalledWith('microphone');
+    });
+    expect(requestPermissions).not.toHaveBeenCalled();
+    expect(startListening).not.toHaveBeenCalled();
+  });
+
+  it('prompts once and restarts inline voice when permissions transition from not-determined to granted on quick-grant click', async () => {
+    const openPrivacySettings = vi.fn(async () => true);
+    let currentPerms: {
+      mic: 'not-determined' | 'granted' | 'denied';
+      speech: 'granted';
+      platform: string;
+      nativeSpeechAvailable: boolean;
+    } = {
+      mic: 'not-determined',
+      speech: 'granted',
+      platform: 'darwin',
+      nativeSpeechAvailable: true,
+    };
+    const getPermissions = vi.fn(async () => currentPerms);
+    const requestPermissions = vi.fn()
+      .mockImplementationOnce(async () => {
+        currentPerms = { ...currentPerms, mic: 'not-determined' };
+        return { ...currentPerms, mic: 'denied' as const };
+      })
+      .mockImplementationOnce(async () => {
+        currentPerms = { ...currentPerms, mic: 'granted' };
+        return currentPerms;
+      });
+    const startListening = vi.fn(async () => ({ ok: true }));
+    const fake = createFakePcAppBridge({
+      getPermissions,
+      requestPermissions,
+      openPrivacySettings,
+      startListening,
+    });
+    (globalThis as any).__IMCODES_PC_APP__ = fake.bridge;
+
+    const { container } = render(
+      <SessionControls
+        ws={makeWs()}
+        activeSession={{
+          name: 'deck_app_brain',
+          project: 'app',
+          role: 'brain',
+          state: 'idle',
+          projectDir: '/work/app',
+          agentType: 'claude-code',
+        } as never}
+        quickData={quickData}
+        serverId="srv1"
+        sessions={[]}
+        subSessions={[]}
+        onSend={vi.fn()}
+      />,
+    );
+
+    const micBtn = container.querySelector('button[data-voice-trigger="desktop"]') as HTMLButtonElement;
+    fireEvent.click(micBtn);
+    await screen.findByTestId('inline-voice-permission-banner');
+
+    // Now simulate clicking the banner button while permission is still not-determined and user grants it.
+    requestPermissions.mockClear();
+    startListening.mockClear();
+    fireEvent.click(screen.getByTestId('inline-voice-grant-btn'));
+    await waitFor(() => {
+      expect(requestPermissions).toHaveBeenCalledTimes(1);
+    });
+    await waitFor(() => {
+      expect(startListening).toHaveBeenCalledTimes(1);
+    });
+    expect(openPrivacySettings).not.toHaveBeenCalled();
+    expect(screen.queryByTestId('inline-voice-permission-banner')).toBeNull();
+  });
 });

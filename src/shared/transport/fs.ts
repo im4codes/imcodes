@@ -140,8 +140,14 @@ export interface FsReadResponse extends FsBaseResponse {
   downloadId?: string;
   /** File's last modified time in milliseconds (for conflict detection). */
   mtime?: number;
-  /** File size in bytes when the daemon returns stream/download metadata. */
+  /** Canonical file modification time in milliseconds (matches `formatFilePreviewVersion`). */
+  mtimeMs?: number;
+  /** File size in bytes when the daemon returns stream/download/version metadata. */
   size?: number;
+  /** Deterministic `${size}:${floor(mtimeMs)}` version fingerprint for conditional cache validation. */
+  fileVersion?: string;
+  /** True when the caller's `cachedVersion` matched the file on disk (no bytes read, no handle created). */
+  notModified?: boolean;
   /** Redacted daemon-side candidate labels for a chat file reference. */
   attemptedLocations?: string[];
   /** Number of bounded filename-search matches; newest mtime is selected. */

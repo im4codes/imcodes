@@ -18,6 +18,7 @@ import {
   SUPERVISION_BRAIN_REVISION_RESET_ACTION,
   SUPERVISION_BRAIN_REVISION_RESET_FORBID,
 } from '../../shared/supervision-config.js';
+import { TASK_PAIR_LOCAL_PREVIEW_FAST_PATH_EXCEPTION } from '../../shared/task-pair.js';
 import { CODEX_MODEL_IDS } from '../../src/shared/models/options.js';
 import {
   SUPERVISION_PROMPT_ENTRYPOINTS,
@@ -120,6 +121,7 @@ describe('supervision prompt custom-instructions merge', () => {
           'no_reply_capable_subsession_ready_or_queueable',
           'nondelegable_brain_identity_same_object_coordination_or_recovery',
           'pure_read_only_localization_or_immediate_safe_containment',
+          TASK_PAIR_LOCAL_PREVIEW_FAST_PATH_EXCEPTION,
         ],
         exceptionReason: 'required',
         // Brain-only authority is a duty, not just a permission: the exception

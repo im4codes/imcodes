@@ -154,8 +154,12 @@ export interface SessionPaneProps {
   onCollabJump?: (target: CollabJumpTarget) => void;
   /** Mobile: whether the file browser overlay is open. */
   mobileFileBrowserOpen?: boolean;
+  /** Mobile: optional starting directory when revealing a deliverable folder. */
+  mobileFileBrowserInitialPath?: string | null;
   /** Mobile: called when the file browser overlay requests close. */
   onMobileFileBrowserClose?: () => void;
+  /** Mobile: reveal a specific directory in the file browser overlay. */
+  onRevealDirectory?: (dir: string) => void;
   /** Open Controlled Nodes management (forwarded to SessionControls -> FileBrowser -> DocShareDialog). */
   onOpenNodeGroups?: () => void;
   /** Text to prefill into the input when a navigation action carries a quote. */
@@ -235,7 +239,9 @@ export function SessionPane({
   onRemoteDesktopClick,
   onCollabJump,
   mobileFileBrowserOpen,
+  mobileFileBrowserInitialPath,
   onMobileFileBrowserClose,
+  onRevealDirectory,
   onOpenNodeGroups,
   pendingPrefillText,
   onPendingPrefillApplied,
@@ -614,6 +620,7 @@ export function SessionPane({
           workdir={session.projectDir}
           onViewRepo={onViewRepo}
           onPreviewFile={onPreviewFile}
+          onRevealDirectory={onRevealDirectory}
           onOpenLocalWebPreview={onOpenLocalWebPreview}
           onCloudDocClick={onCloudDocClick}
           onRemoteDesktopClick={onRemoteDesktopClick}
@@ -736,6 +743,7 @@ export function SessionPane({
           transportTimelineEvents={timelineEvents}
           keyboardActive={keyboardActive ?? isActive}
           mobileFileBrowserOpen={mobileFileBrowserOpen}
+          mobileFileBrowserInitialPath={mobileFileBrowserInitialPath}
           onMobileFileBrowserClose={onMobileFileBrowserClose}
           onOpenNodeGroups={onOpenNodeGroups}
           sessions={sessions}

@@ -90,6 +90,8 @@ import {
   sendApnsLiveActivity,
   sendApnsWithSandboxFallback,
   setApnsHttp2TimeoutMsForTesting,
+  signPushReplyBinding,
+  verifyPushReplyBinding,
 } from '../src/routes/push.js';
 import {
   _setLiveActivityRotationIntervalMsForTests,
@@ -98,6 +100,7 @@ import {
   clearPendingLiveActivityWait,
   dispatchLiveActivityForUser,
   dispatchLiveActivityForPushEvent,
+  onLiveActivityUpdateTokenRegistered,
   recordPendingLiveActivityWait,
   registerLiveActivityBridgeProvider,
   resetLiveActivityPushForTesting,
@@ -115,6 +118,11 @@ import {
   findFirstNonQueuedLiveActivityItem,
   LIVE_ACTIVITY_STAGE_ACTIVE,
   LIVE_ACTIVITY_STAGE_QUEUED,
+  MAX_LIVE_ACTIVITY_PENDING_ASK_ANSWER_LENGTH,
+  MAX_LIVE_ACTIVITY_PENDING_ASK_LABEL_LENGTH,
+  MAX_LIVE_ACTIVITY_PENDING_ASK_QUESTION_LENGTH,
+  MAX_LIVE_ACTIVITY_PENDING_ASK_TITLE_LENGTH,
+  sanitizeLiveActivityPendingAsk,
 } from '../../shared/live-activity.js';
 
 const VALID_TOKEN_64 = 'a1b2c3d4'.repeat(8);
@@ -9043,5 +9051,1916 @@ describe('Live Activity remote push & registration', () => {
       'https://api.push.apple.com',
       'https://api.sandbox.push.apple.com',
     ]);
+  });
+
+  it('guards multi-pod token_register catch-ups and blind destructive end dispatches without losing update tokens', async () => {
+    setLiveActivityDebounceMsForTesting(5);
+    const apnsEnv = {
+      DB: mockDb as unknown as Database,
+      APNS_TEAM_ID: 'TEAM123456',
+      APNS_KEY_ID: 'KEY1234567',
+      APNS_KEY: generateTestApnsKey(),
+      APNS_BUNDLE_ID: 'com.im.codes',
+    };
+    const tokenRow = (overrides: Record<string, unknown> = {}) => [{
+      user_status: 'active',
+      push_enabled_server_ids: ['srv-1'],
+      push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+      push_token_notification_type_lists: [],
+      token: VALID_TOKEN_64,
+      token_kind: 'update',
+      bundle_id: 'com.im.codes',
+      locale: 'en',
+      ...overrides,
+    }];
+    const makeTransport = () => {
+      const events: string[] = [];
+      const transport = {
+        sendApnsLiveActivity: vi.fn(async (_t: string, _b: string, payload: Record<string, unknown>) => {
+          events.push(String((payload.aps as Record<string, unknown>).event));
+        }),
+        relayLiveActivityPush: vi.fn(async () => undefined),
+      };
+      return { events, transport };
+    };
+    const deleteUpdateTokenSql = 'DELETE FROM live_activity_tokens WHERE user_id = $1 AND token = $2 AND token_kind = $3';
+
+    mockDb.execute.mockResolvedValue({ changes: 1 });
+
+    // CE1: POST /api/push/live-activity/register (token_kind='update') hitting a non-holding Pod
+    //      (bridgeProvider attached, onlineEnabledServerCount > 0, localBridgeCount === 0)
+    //      MUST NOT emit event:'end' or delete the freshly registered update token.
+    const ce1Calls = makeFakeHttp2Client([]);
+    currentEnv = {
+      APNS_TEAM_ID: apnsEnv.APNS_TEAM_ID,
+      APNS_KEY_ID: apnsEnv.APNS_KEY_ID,
+      APNS_KEY: apnsEnv.APNS_KEY,
+      APNS_BUNDLE_ID: apnsEnv.APNS_BUNDLE_ID,
+    };
+    registerLiveActivityBridgeProvider({
+      getUserServerSnapshots: () => [],
+      hasActiveMobileSocketForUser: () => false,
+    });
+    mockDb.execute.mockClear();
+    mockDb.query.mockResolvedValueOnce(tokenRow());
+    const regResp = await testApp.request('/api/push/live-activity/register', {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer valid-user-token',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        token: VALID_TOKEN_64,
+        tokenKind: 'update',
+        bundleId: 'com.im.codes',
+      }),
+    });
+    expect(regResp.status).toBe(200);
+    await new Promise((r) => setTimeout(r, 40));
+    expect(ce1Calls).toHaveLength(0);
+    expect(mockDb.execute).not.toHaveBeenCalledWith(deleteUpdateTokenSql, expect.anything());
+
+    mockDb.query.mockResolvedValueOnce(tokenRow());
+    const ce1Direct = await dispatchLiveActivityForUser(mockDb as unknown as Database, apnsEnv, {
+      userId: 'user-ce1',
+      reason: 'token_register',
+      transport: makeTransport().transport,
+    });
+    expect(ce1Direct).toEqual({ dispatched: 0, alertDelivered: false, skipped: 'no_local_bridge_authority' });
+
+    // CE2: onLiveActivityUpdateTokenRegistered (reason:'token_register') with a local bridge:
+    //      - idle (!isActive) MUST skip 'token_register_idle' (never 'end' or delete token)
+    //      - active (isActive) MUST catch up with event:'update'
+    let ce2MainState: 'idle' | 'running' = 'idle';
+    registerLiveActivityBridgeProvider({
+      getUserServerSnapshots: () => [{
+        serverId: 'srv-1',
+        mainSessions: [{ name: 'deck_proj_brain', label: 'Main Brain', agentType: 'claude-code-sdk', state: ce2MainState }],
+        subSessions: [],
+      }],
+      hasActiveMobileSocketForUser: () => false,
+    });
+    const ce2IdleTransport = makeTransport();
+    mockDb.execute.mockClear();
+    mockDb.query.mockResolvedValueOnce(tokenRow());
+    onLiveActivityUpdateTokenRegistered(mockDb as unknown as Database, apnsEnv, 'user-ce2-idle', {
+      transport: ce2IdleTransport.transport,
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    expect(ce2IdleTransport.events).toEqual([]);
+    expect(mockDb.execute).not.toHaveBeenCalledWith(deleteUpdateTokenSql, expect.anything());
+
+    mockDb.query.mockResolvedValueOnce(tokenRow());
+    const ce2IdleDirect = await dispatchLiveActivityForUser(mockDb as unknown as Database, apnsEnv, {
+      userId: 'user-ce2-idle-direct',
+      reason: 'token_register',
+      transport: ce2IdleTransport.transport,
+    });
+    expect(ce2IdleDirect).toEqual({ dispatched: 0, alertDelivered: false, skipped: 'token_register_idle' });
+
+    ce2MainState = 'running';
+    const ce2ActiveTransport = makeTransport();
+    mockDb.query.mockResolvedValueOnce(tokenRow());
+    onLiveActivityUpdateTokenRegistered(mockDb as unknown as Database, apnsEnv, 'user-ce2-active', {
+      transport: ce2ActiveTransport.transport,
+    });
+    await vi.waitFor(() => expect(ce2ActiveTransport.events).toEqual(['update']), { timeout: 1000 });
+
+    // CE2 (null bridgeProvider boundary): token_register when idle still MUST NOT emit 'end'.
+    registerLiveActivityBridgeProvider(null);
+    const ce2NullBridge = makeTransport();
+    mockDb.query.mockResolvedValueOnce(tokenRow());
+    const ce2NullDirect = await dispatchLiveActivityForUser(mockDb as unknown as Database, apnsEnv, {
+      userId: 'user-ce2-null',
+      reason: 'token_register',
+      transport: ce2NullBridge.transport,
+    });
+    expect(ce2NullDirect).toEqual({ dispatched: 0, alertDelivered: false, skipped: 'token_register_idle' });
+    expect(ce2NullBridge.events).toEqual([]);
+
+    // CE3: Normal reason:'state' AND push-event completion when sub-session visibility is ON
+    //      and another enabled online server is unobserved MUST NOT emit 'end' or delete token.
+    registerLiveActivityBridgeProvider({
+      getUserServerSnapshots: () => [{
+        serverId: 'srv-1',
+        mainSessions: [{ name: 'deck_proj_brain', label: 'Main', agentType: 'claude-code-sdk', state: 'idle' }],
+        subSessions: [],
+      }],
+      hasActiveMobileSocketForUser: () => false,
+    });
+    resolveGlobalTaskAccessDetailsForUserMock.mockResolvedValue({
+      accesses: [
+        { server: { id: 'srv-1', name: 'Local', status: 'online' } },
+        { server: { id: 'srv-2', name: 'Remote', status: 'online' } },
+      ],
+      earliestExpiresAt: null,
+    });
+    const ce3Transport = makeTransport();
+    mockDb.execute.mockClear();
+    mockDb.query.mockResolvedValueOnce(tokenRow({
+      push_enabled_server_ids: ['srv-1', 'srv-2'],
+      push_notification_types: [...DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION],
+    }));
+    const ce3State = await dispatchLiveActivityForUser(mockDb as unknown as Database, apnsEnv, {
+      userId: 'user-ce3-state',
+      reason: 'state',
+      transport: ce3Transport.transport,
+    });
+    expect(ce3State).toEqual({ dispatched: 0, alertDelivered: false, skipped: 'remote_bridge_unobservable' });
+
+    mockDb.query.mockResolvedValueOnce(tokenRow({
+      push_enabled_server_ids: ['srv-1', 'srv-2'],
+      push_notification_types: [...DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION],
+    }));
+    const ce3PushEvent = await dispatchLiveActivityForPushEvent(mockDb as unknown as Database, apnsEnv, {
+      userId: 'user-ce3-event',
+      serverId: 'srv-1',
+      type: PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
+      title: 'Done',
+      body: 'Completed',
+      data: { session: 'deck_proj_brain' },
+    }, ce3Transport.transport);
+    expect(ce3PushEvent).toEqual({ dispatched: 0, alertDelivered: false, skipped: 'remote_bridge_unobservable' });
+    expect(ce3Transport.events).toEqual([]);
+    expect(mockDb.execute).not.toHaveBeenCalledWith(deleteUpdateTokenSql, expect.anything());
+
+    // CE4: Normal reason:'state' AND push-event completion on non-holding Pod (onlineEnabledServerCount > 0, localBridgeCount === 0)
+    //      MUST NOT emit 'end' or delete token.
+    registerLiveActivityBridgeProvider({
+      getUserServerSnapshots: () => [],
+      hasActiveMobileSocketForUser: () => false,
+    });
+    const ce4Transport = makeTransport();
+    mockDb.execute.mockClear();
+    mockDb.query.mockResolvedValueOnce(tokenRow({ push_enabled_server_ids: ['srv-1', 'srv-2'] }));
+    const ce4State = await dispatchLiveActivityForUser(mockDb as unknown as Database, apnsEnv, {
+      userId: 'user-ce4-state',
+      reason: 'state',
+      transport: ce4Transport.transport,
+    });
+    expect(ce4State).toEqual({ dispatched: 0, alertDelivered: false, skipped: 'no_local_bridge_authority' });
+
+    mockDb.query.mockResolvedValueOnce(tokenRow({ push_enabled_server_ids: ['srv-1', 'srv-2'] }));
+    const ce4PushEvent = await dispatchLiveActivityForPushEvent(mockDb as unknown as Database, apnsEnv, {
+      userId: 'user-ce4-event',
+      serverId: 'srv-1',
+      type: PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
+      title: 'Done',
+      body: 'Completed',
+      data: { session: 'deck_proj_brain' },
+    }, ce4Transport.transport);
+    expect(ce4PushEvent).toEqual({ dispatched: 0, alertDelivered: false, skipped: 'no_local_bridge_authority' });
+    expect(ce4Transport.events).toEqual([]);
+    expect(mockDb.execute).not.toHaveBeenCalledWith(deleteUpdateTokenSql, expect.anything());
+
+    // Boundary 1: onlineEnabledServerCount === 0 (all servers offline) with bridgeProvider attached MUST still emit 'end'.
+    resolveGlobalTaskAccessDetailsForUserMock.mockResolvedValue({
+      accesses: [{ server: { id: 'srv-1', name: 'Offline', status: 'offline' } }],
+      earliestExpiresAt: null,
+    });
+    listGlobalTaskSnapshotForUserMock.mockResolvedValueOnce({
+      tasks: [],
+      brains: [],
+      servers: [{ id: 'srv-1', name: 'Offline', online: false }],
+      stats: { h24: { completedCount: 0, avgDurationMs: null }, h48: { completedCount: 0, avgDurationMs: null }, w1: { completedCount: 0, avgDurationMs: null }, m1: { completedCount: 0, avgDurationMs: null } },
+      ts: Date.now(),
+    });
+    const offlineTransport = makeTransport();
+    mockDb.query.mockResolvedValueOnce(tokenRow());
+    const offlineEnd = await dispatchLiveActivityForUser(mockDb as unknown as Database, apnsEnv, {
+      userId: 'user-all-offline',
+      reason: 'state',
+      transport: offlineTransport.transport,
+    });
+    expect(offlineEnd).toEqual({ dispatched: 1, alertDelivered: false });
+    expect(offlineTransport.events).toEqual(['end']);
+
+    // Boundary 2: bridgeProvider === null with online server keeps existing 'state' idle end behavior.
+    resolveGlobalTaskAccessDetailsForUserMock.mockResolvedValue({
+      accesses: [{ server: { id: 'srv-1', name: 'Mac Studio', status: 'online' } }],
+      earliestExpiresAt: null,
+    });
+    registerLiveActivityBridgeProvider(null);
+    const nullBridgeTransport = makeTransport();
+    mockDb.query.mockResolvedValueOnce(tokenRow());
+    const nullBridgeEnd = await dispatchLiveActivityForUser(mockDb as unknown as Database, apnsEnv, {
+      userId: 'user-null-bridge-state',
+      reason: 'state',
+      transport: nullBridgeTransport.transport,
+    });
+    expect(nullBridgeEnd).toEqual({ dispatched: 1, alertDelivered: false });
+    expect(nullBridgeTransport.events).toEqual(['end']);
+
+    // Boundary 3: Debounce coalescing — 'state' arriving inside the debounce window after 'token_register'
+    //             upgrades the reason so a genuine local idle transition still emits 'end'.
+    registerLiveActivityBridgeProvider({
+      getUserServerSnapshots: () => [{
+        serverId: 'srv-1',
+        mainSessions: [{ name: 'deck_proj_brain', label: 'Main', agentType: 'claude-code-sdk', state: 'idle' }],
+        subSessions: [],
+      }],
+      hasActiveMobileSocketForUser: () => false,
+    });
+    const coalesceTransport1 = makeTransport();
+    mockDb.query.mockResolvedValueOnce(tokenRow());
+    onLiveActivityUpdateTokenRegistered(mockDb as unknown as Database, apnsEnv, 'user-coalesce-1', {
+      transport: coalesceTransport1.transport,
+    });
+    scheduleLiveActivityStateUpdate(mockDb as unknown as Database, apnsEnv, 'user-coalesce-1', {
+      transport: coalesceTransport1.transport,
+      reason: 'state',
+    });
+    await vi.waitFor(() => expect(coalesceTransport1.events).toEqual(['end']), { timeout: 1000 });
+
+    // And 'token_register' arriving after 'state' does NOT downgrade 'state'.
+    const coalesceTransport2 = makeTransport();
+    mockDb.query.mockResolvedValueOnce(tokenRow());
+    scheduleLiveActivityStateUpdate(mockDb as unknown as Database, apnsEnv, 'user-coalesce-2', {
+      transport: coalesceTransport2.transport,
+      reason: 'state',
+    });
+    onLiveActivityUpdateTokenRegistered(mockDb as unknown as Database, apnsEnv, 'user-coalesce-2', {
+      transport: coalesceTransport2.transport,
+    });
+    await vi.waitFor(() => expect(coalesceTransport2.events).toEqual(['end']), { timeout: 1000 });
+  });
+});
+
+describe('Live Activity pendingAsk lock-screen quick approval', () => {
+  const SIGNING_KEY = 'test-live-activity-pending-ask-signing-key';
+  const SERVER_ORIGIN = 'https://im.codes';
+  const VALID_UPDATE_TOKEN = 'ab'.repeat(32);
+
+  const makeEnv = (overrides: Record<string, unknown> = {}) => ({
+    DB: mockDb,
+    APNS_KEY: 'test-key',
+    APNS_KEY_ID: 'key-1',
+    APNS_TEAM_ID: 'team-1',
+    SERVER_URL: 'https://im.codes/api',
+    JWT_SIGNING_KEY: SIGNING_KEY,
+    ...overrides,
+  }) as any;
+
+  const makeTokenRows = (userId = 'user-ask-1') => ([
+    {
+      user_status: 'active',
+      push_enabled_server_ids: null,
+      push_notification_types: [PUSH_NOTIFICATION_TYPE_WAITING_INPUT],
+      push_token_notification_type_lists: [],
+      token: VALID_UPDATE_TOKEN,
+      token_kind: 'update',
+      bundle_id: 'com.im.codes',
+      locale: 'zh-CN',
+      user_id: userId,
+    },
+  ]);
+
+  const makeTransport = () => {
+    const payloads: Array<Record<string, any>> = [];
+    return {
+      payloads,
+      transport: {
+        sendApnsLiveActivity: vi.fn(async (_token: string, _bundleId: string, livePayload: any) => {
+          payloads.push(livePayload);
+        }),
+        relayLiveActivityPush: vi.fn(async (_url: string, _token: string, _bundleId: string, livePayload: any) => {
+          payloads.push(livePayload);
+        }),
+      },
+    };
+  };
+
+  beforeEach(() => {
+    resetLiveActivityPushForTesting();
+    setLiveActivityDebounceMsForTesting(0);
+    mockDb.query.mockReset();
+    mockDb.execute.mockReset();
+    mockDb.execute.mockResolvedValue({ changes: 1 });
+    listGlobalTaskSnapshotForUserMock.mockReset();
+    resolveGlobalTaskAccessDetailsForUserMock.mockReset();
+    listGlobalTaskSnapshotForUserMock.mockResolvedValue({
+      tasks: [],
+      brains: [
+        { serverId: 'srv-1', serverName: 'Mac Studio', serverOnline: true, sessionName: 'deck_a_brain', projectName: 'App', label: 'Session A', state: 'permission', agentType: 'claude-code-sdk' },
+        { serverId: 'srv-1', serverName: 'Mac Studio', serverOnline: true, sessionName: 'deck_b_brain', projectName: 'Api', label: 'Session B', state: 'permission', agentType: 'codex-sdk' },
+      ],
+      servers: [{ id: 'srv-1', name: 'Mac Studio', online: true }],
+      stats: { h24: { completedCount: 0, avgDurationMs: null }, h48: { completedCount: 0, avgDurationMs: null }, w1: { completedCount: 0, avgDurationMs: null }, m1: { completedCount: 0, avgDurationMs: null } },
+      ts: Date.now(),
+    });
+    resolveGlobalTaskAccessDetailsForUserMock.mockResolvedValue({
+      accesses: [{ server: { id: 'srv-1', name: 'Mac Studio', status: 'online' }, scope: 'full', accessScope: 'owner', shareRole: 'owner' }],
+      earliestExpiresAt: null,
+    });
+  });
+
+  afterEach(() => {
+    WsBridge.disposeAll();
+    registerLiveActivityBridgeProvider(null);
+    resetLiveActivityPushForTesting();
+  });
+
+  it('captures recommendedAnswer/recommendedLabel/title via real WsBridge, signs replyAuth, and clears on answer/cancel/disconnect', async () => {
+    const serverToken = 'daemon-pending-ask-tok';
+    const serverTokenHash = sha256Hex(serverToken);
+    const bridgeDb = {
+      query: vi.fn(async () => []),
+      queryOne: vi.fn(async (sql: string) => {
+        if (sql.includes('FROM servers')) {
+          return {
+            id: 'srv-ask-bridge',
+            user_id: 'user-ask-bridge',
+            name: 'Mac',
+            token_hash: serverTokenHash,
+            owner_status: 'active',
+            node_role: 'full',
+            revoked_at: null,
+            status: 'online',
+          };
+        }
+        return null;
+      }),
+      execute: vi.fn(async () => ({ changes: 1 })),
+      exec: vi.fn(async () => {}),
+      transaction: vi.fn(async <T>(fn: (tx: unknown) => Promise<T>) => fn({})),
+    };
+
+    const bridge = WsBridge.get('srv-ask-bridge');
+    registerLiveActivityBridgeProvider({
+      getUserServerSnapshots: (uid) => (uid === 'user-ask-bridge' ? [bridge.getLiveActivitySessionsSnapshot()] : []),
+      hasActiveMobileSocketForUser: () => false,
+    });
+    resolveGlobalTaskAccessDetailsForUserMock.mockResolvedValue({
+      accesses: [{ server: { id: 'srv-ask-bridge', name: 'Mac', status: 'online' }, scope: 'full', accessScope: 'owner', shareRole: 'owner' }],
+      earliestExpiresAt: null,
+    });
+    listGlobalTaskSnapshotForUserMock.mockResolvedValue({
+      tasks: [],
+      brains: [{ serverId: 'srv-ask-bridge', serverName: 'Mac', serverOnline: true, sessionName: 'deck_ask_brain', projectName: 'App', label: 'Main Brain', state: 'idle', agentType: 'codex-sdk' }],
+      servers: [{ id: 'srv-ask-bridge', name: 'Mac', online: true }],
+      stats: { h24: { completedCount: 0, avgDurationMs: null }, h48: { completedCount: 0, avgDurationMs: null }, w1: { completedCount: 0, avgDurationMs: null }, m1: { completedCount: 0, avgDurationMs: null } },
+      ts: Date.now(),
+    });
+
+    const daemonWs = new (class extends EventEmitter {
+      sent: string[] = [];
+      readyState = 1;
+      send(data: string | Buffer, _opts?: unknown, cb?: () => void) {
+        this.sent.push(typeof data === 'string' ? data : data.toString());
+        cb?.();
+      }
+      close() { this.readyState = 3; this.emit('close'); }
+    })();
+
+    const env = makeEnv({ DB: bridgeDb });
+    bridge.handleDaemonConnection(daemonWs as never, bridgeDb as never, env);
+    daemonWs.emit('message', JSON.stringify({ type: 'auth', serverId: 'srv-ask-bridge', token: serverToken }));
+    await new Promise((r) => setTimeout(r, 25));
+    daemonWs.emit('message', JSON.stringify({
+      type: 'session_list',
+      sessions: [{ name: 'deck_ask_brain', project: 'App', label: 'Main Brain', state: 'idle', agentType: 'codex-sdk' }],
+    }));
+    await new Promise((r) => setTimeout(r, 25));
+
+    daemonWs.emit('message', JSON.stringify({
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        eventId: 'evt-ask-rec-1',
+        sessionId: 'deck_ask_brain',
+        ts: Date.now(),
+        seq: 1,
+        epoch: 1,
+        type: 'ask.question',
+        payload: {
+          toolUseId: 'tool-ask-rec-1',
+          questions: [{
+            header: 'Deploy',
+            question: 'Deploy release to production?',
+            options: [
+              { label: 'Deploy now (Recommended)', description: 'Roll out canary first' },
+              { label: 'Wait', description: 'Hold until tomorrow' },
+            ],
+          }],
+        },
+      },
+    }));
+    await new Promise((r) => setTimeout(r, 25));
+
+    const snap = bridge.getLiveActivitySessionsSnapshot();
+    expect(snap.pendingQuestions).toHaveLength(1);
+    expect(snap.pendingQuestions?.[0]).toMatchObject({
+      serverId: 'srv-ask-bridge',
+      sessionName: 'deck_ask_brain',
+      toolUseId: 'tool-ask-rec-1',
+      recommendedAnswer: '[Deploy] Deploy now (Recommended)',
+      recommendedLabel: 'Deploy now (Recommended)',
+      title: 'Deploy',
+    });
+
+    const t1 = makeTransport();
+    mockDb.query.mockResolvedValueOnce(makeTokenRows('user-ask-bridge'));
+    const res1 = await dispatchLiveActivityForUser(mockDb as unknown as Database, env, {
+      userId: 'user-ask-bridge',
+      transport: t1.transport,
+    });
+    expect(res1.dispatched).toBe(1);
+    const state1 = t1.payloads[0]!.aps['content-state'];
+    expect(state1.pendingAsk).toMatchObject({
+      serverId: 'srv-ask-bridge',
+      sessionName: 'deck_ask_brain',
+      toolUseId: 'tool-ask-rec-1',
+      userId: 'user-ask-bridge',
+      serverOrigin: SERVER_ORIGIN,
+      recommendedAnswer: '[Deploy] Deploy now (Recommended)',
+      recommendedLabel: 'Deploy now (Recommended)',
+      question: 'Deploy release to production?',
+      title: 'Main Brain',
+    });
+    const verified = verifyPushReplyBinding(state1.pendingAsk.replyAuth, SIGNING_KEY, {
+      userId: 'user-ask-bridge',
+      serverId: 'srv-ask-bridge',
+      session: 'deck_ask_brain',
+      toolUseId: 'tool-ask-rec-1',
+      serverOrigin: SERVER_ORIGIN,
+    });
+    expect(verified.ok).toBe(true);
+
+    // Resolving via tool.result clears pendingAsk immediately on the next snapshot
+    daemonWs.emit('message', JSON.stringify({
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        eventId: 'evt-ask-res-1',
+        sessionId: 'deck_ask_brain',
+        ts: Date.now(),
+        seq: 2,
+        epoch: 1,
+        type: 'tool.result',
+        payload: { toolUseId: 'tool-ask-rec-1', result: 'ok' },
+      },
+    }));
+    await new Promise((r) => setTimeout(r, 25));
+    expect(bridge.getLiveActivitySessionsSnapshot().pendingQuestions).toEqual([]);
+
+    const t2 = makeTransport();
+    mockDb.query.mockResolvedValueOnce(makeTokenRows('user-ask-bridge'));
+    await dispatchLiveActivityForUser(mockDb as unknown as Database, env, {
+      userId: 'user-ask-bridge',
+      transport: t2.transport,
+    });
+    expect(t2.payloads[0]!.aps['content-state'].pendingAsk).toBeUndefined();
+
+    // New ask followed by daemon disconnect also clears pendingAsk completely
+    daemonWs.emit('message', JSON.stringify({
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        eventId: 'evt-ask-rec-2',
+        sessionId: 'deck_ask_brain',
+        ts: Date.now(),
+        seq: 3,
+        epoch: 1,
+        type: 'ask.question',
+        payload: {
+          toolUseId: 'tool-ask-rec-2',
+          questions: [{
+            header: 'Restart',
+            question: 'Restart worker?',
+            options: [{ label: 'Yes (Recommended)' }],
+          }],
+        },
+      },
+    }));
+    await new Promise((r) => setTimeout(r, 25));
+    expect(bridge.getLiveActivitySessionsSnapshot().pendingQuestions).toHaveLength(1);
+    daemonWs.close();
+    await new Promise((r) => setTimeout(r, 25));
+    expect(bridge.getLiveActivitySessionsSnapshot().pendingQuestions).toEqual([]);
+  });
+
+  it('never mismatches pendingAsk across multiple concurrent waiting sessions', async () => {
+    // Session A is the primary urgentPrompt WITHOUT recommendedAnswer;
+    // Session B has recommendedAnswer -> MUST NOT attach Session B's pendingAsk.
+    registerLiveActivityBridgeProvider({
+      getUserServerSnapshots: () => [{
+        serverId: 'srv-1',
+        mainSessions: [
+          { name: 'deck_a_brain', label: 'Session A', agentType: 'claude-code-sdk', state: 'permission' },
+          { name: 'deck_b_brain', label: 'Session B', agentType: 'codex-sdk', state: 'permission' },
+        ],
+        subSessions: [],
+        pendingQuestions: [
+          {
+            serverId: 'srv-1',
+            sessionName: 'deck_a_brain',
+            toolUseId: 'tool-a',
+            questions: [{ header: 'Confirm', question: 'Session A question without recommendation?' }],
+          },
+          {
+            serverId: 'srv-1',
+            sessionName: 'deck_b_brain',
+            toolUseId: 'tool-b',
+            recommendedAnswer: 'Restart',
+            recommendedLabel: 'Restart',
+            title: 'Session B',
+            questions: [{ header: 'Restart', question: 'Session B question with recommendation?' }],
+          },
+        ],
+      }],
+      hasActiveMobileSocketForUser: () => false,
+    });
+
+    const tNoMismatch = makeTransport();
+    mockDb.query.mockResolvedValueOnce(makeTokenRows());
+    await dispatchLiveActivityForUser(mockDb as unknown as Database, makeEnv(), {
+      userId: 'user-ask-1',
+      transport: tNoMismatch.transport,
+    });
+    const stateA = tNoMismatch.payloads[0]!.aps['content-state'];
+    expect(stateA.urgentPrompt).toContain('Session A');
+    expect(stateA.pendingAsk).toBeUndefined();
+
+    // Reverse: Session A has recommendedAnswer -> pendingAsk strictly matches Session A.
+    registerLiveActivityBridgeProvider({
+      getUserServerSnapshots: () => [{
+        serverId: 'srv-1',
+        mainSessions: [
+          { name: 'deck_a_brain', label: 'Session A', agentType: 'claude-code-sdk', state: 'permission' },
+          { name: 'deck_b_brain', label: 'Session B', agentType: 'codex-sdk', state: 'permission' },
+        ],
+        subSessions: [],
+        pendingQuestions: [
+          {
+            serverId: 'srv-1',
+            sessionName: 'deck_a_brain',
+            toolUseId: 'tool-a',
+            recommendedAnswer: 'Approve',
+            recommendedLabel: 'Approve',
+            title: 'Session A',
+            questions: [{ header: 'Confirm', question: 'Session A question with recommendation?' }],
+          },
+          {
+            serverId: 'srv-1',
+            sessionName: 'deck_b_brain',
+            toolUseId: 'tool-b',
+            recommendedAnswer: 'Other',
+            recommendedLabel: 'Other',
+            title: 'Session B',
+            questions: [{ header: 'Other', question: 'Session B question?' }],
+          },
+        ],
+      }],
+      hasActiveMobileSocketForUser: () => false,
+    });
+
+    const tMatchA = makeTransport();
+    mockDb.query.mockResolvedValueOnce(makeTokenRows());
+    await dispatchLiveActivityForUser(mockDb as unknown as Database, makeEnv(), {
+      userId: 'user-ask-1',
+      transport: tMatchA.transport,
+    });
+    const stateMatchA = tMatchA.payloads[0]!.aps['content-state'];
+    expect(stateMatchA.urgentPrompt).toContain('Session A');
+    expect(stateMatchA.pendingAsk?.sessionName).toBe('deck_a_brain');
+    expect(stateMatchA.pendingAsk?.toolUseId).toBe('tool-a');
+    expect(stateMatchA.pendingAsk?.recommendedAnswer).toBe('Approve');
+  });
+
+  it('fails closed when signing key, server origin, toolUseId, recommendedAnswer, authorization, or tenant match is missing', async () => {
+    const baseSnapshot = {
+      serverId: 'srv-1',
+      mainSessions: [{ name: 'deck_a_brain', label: 'Session A', agentType: 'claude-code-sdk', state: 'permission' }],
+      subSessions: [],
+      pendingQuestions: [{
+        serverId: 'srv-1',
+        sessionName: 'deck_a_brain',
+        toolUseId: 'tool-a',
+        recommendedAnswer: 'Approve',
+        recommendedLabel: 'Approve',
+        questions: [{ header: 'Confirm', question: 'Approve?' }],
+      }],
+    };
+
+    registerLiveActivityBridgeProvider({
+      getUserServerSnapshots: () => [baseSnapshot],
+      hasActiveMobileSocketForUser: () => false,
+    });
+
+    // Missing JWT_SIGNING_KEY
+    const tNoKey = makeTransport();
+    mockDb.query.mockResolvedValueOnce(makeTokenRows());
+    await dispatchLiveActivityForUser(mockDb as unknown as Database, makeEnv({ JWT_SIGNING_KEY: '' }), {
+      userId: 'user-ask-1',
+      transport: tNoKey.transport,
+    });
+    expect(tNoKey.payloads[0]!.aps['content-state'].pendingAsk).toBeUndefined();
+
+    // Missing/invalid SERVER_URL
+    const tBadUrl = makeTransport();
+    mockDb.query.mockResolvedValueOnce(makeTokenRows('user-ask-bad-url'));
+    await dispatchLiveActivityForUser(mockDb as unknown as Database, makeEnv({ SERVER_URL: 'not-a-valid-url' }), {
+      userId: 'user-ask-bad-url',
+      transport: tBadUrl.transport,
+    });
+    expect(tBadUrl.payloads[0]!.aps['content-state'].pendingAsk).toBeUndefined();
+
+    // Unauthorized shared session scope
+    resolveGlobalTaskAccessDetailsForUserMock.mockResolvedValueOnce({
+      accesses: [{ server: { id: 'srv-1', name: 'Mac Studio', status: 'online' }, scope: 'sessions', allowedBrainSessions: new Set(['deck_other_brain']) }],
+      earliestExpiresAt: null,
+    });
+    const tUnauth = makeTransport();
+    mockDb.query.mockResolvedValueOnce(makeTokenRows('user-ask-unauth'));
+    await dispatchLiveActivityForUser(mockDb as unknown as Database, makeEnv(), {
+      userId: 'user-ask-unauth',
+      transport: tUnauth.transport,
+    });
+    expect(tUnauth.payloads[0]?.aps['content-state'].pendingAsk).toBeUndefined();
+
+    // Missing toolUseId and overlong recommendedAnswer (>120 chars, never truncated)
+    registerLiveActivityBridgeProvider({
+      getUserServerSnapshots: () => [{
+        ...baseSnapshot,
+        pendingQuestions: [{
+          serverId: 'srv-1',
+          sessionName: 'deck_a_brain',
+          recommendedAnswer: 'Approve',
+          questions: [{ header: 'Confirm', question: 'Missing toolUseId?' }],
+        }],
+      }],
+      hasActiveMobileSocketForUser: () => false,
+    });
+    const tNoTool = makeTransport();
+    mockDb.query.mockResolvedValueOnce(makeTokenRows('user-ask-no-tool'));
+    await dispatchLiveActivityForUser(mockDb as unknown as Database, makeEnv(), {
+      userId: 'user-ask-no-tool',
+      transport: tNoTool.transport,
+    });
+    expect(tNoTool.payloads[0]!.aps['content-state'].pendingAsk).toBeUndefined();
+
+    registerLiveActivityBridgeProvider({
+      getUserServerSnapshots: () => [{
+        ...baseSnapshot,
+        pendingQuestions: [{
+          serverId: 'srv-1',
+          sessionName: 'deck_a_brain',
+          toolUseId: 'tool-long',
+          recommendedAnswer: 'x'.repeat(MAX_LIVE_ACTIVITY_PENDING_ASK_ANSWER_LENGTH + 1),
+          questions: [{ header: 'Confirm', question: 'Overlong answer?' }],
+        }],
+      }],
+      hasActiveMobileSocketForUser: () => false,
+    });
+    const tLongAns = makeTransport();
+    mockDb.query.mockResolvedValueOnce(makeTokenRows('user-ask-long-ans'));
+    await dispatchLiveActivityForUser(mockDb as unknown as Database, makeEnv(), {
+      userId: 'user-ask-long-ans',
+      transport: tLongAns.transport,
+    });
+    expect(tLongAns.payloads[0]!.aps['content-state'].pendingAsk).toBeUndefined();
+
+    // Immediate pushEvent with cross-tenant userId mismatch MUST NOT emit pendingAsk
+    registerLiveActivityBridgeProvider(null);
+    const otherUserAuth = signPushReplyBinding(SIGNING_KEY, {
+      userId: 'other-user',
+      serverId: 'srv-1',
+      session: 'deck_a_brain',
+      toolUseId: 'tool-push-1',
+      serverOrigin: SERVER_ORIGIN,
+    });
+    const tCrossTenant = makeTransport();
+    mockDb.query.mockResolvedValueOnce(makeTokenRows('user-ask-1'));
+    await dispatchLiveActivityForPushEvent(
+      mockDb as unknown as Database,
+      makeEnv(),
+      {
+        userId: 'user-ask-1',
+        serverId: 'srv-1',
+        type: PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
+        title: 'Session A',
+        body: 'Approve deploy?',
+        data: {
+          type: PUSH_DATA_TYPE_ASK_QUESTION,
+          session: 'deck_a_brain',
+          toolUseId: 'tool-push-1',
+          recommendedAnswer: 'Yes',
+          recommendedLabel: 'Yes',
+          userId: 'other-user',
+          serverOrigin: SERVER_ORIGIN,
+          replyAuth: otherUserAuth,
+        },
+      },
+      tCrossTenant.transport,
+    );
+    expect(tCrossTenant.payloads[0]!.aps['content-state'].pendingAsk).toBeUndefined();
+
+    // Immediate pushEvent for matching authorized user reuses verified replyAuth cleanly
+    resetLiveActivityPushForTesting();
+    setLiveActivityDebounceMsForTesting(0);
+    const ownAuth = signPushReplyBinding(SIGNING_KEY, {
+      userId: 'user-ask-1',
+      serverId: 'srv-1',
+      session: 'deck_a_brain',
+      toolUseId: 'tool-push-2',
+      serverOrigin: SERVER_ORIGIN,
+    });
+    const tSameTenant = makeTransport();
+    mockDb.query.mockResolvedValueOnce(makeTokenRows('user-ask-1'));
+    await dispatchLiveActivityForPushEvent(
+      mockDb as unknown as Database,
+      makeEnv(),
+      {
+        userId: 'user-ask-1',
+        serverId: 'srv-1',
+        type: PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
+        title: 'Session A',
+        body: 'Approve deploy?',
+        data: {
+          type: PUSH_DATA_TYPE_ASK_QUESTION,
+          session: 'deck_a_brain',
+          toolUseId: 'tool-push-2',
+          recommendedAnswer: 'Yes',
+          recommendedLabel: 'Yes',
+          userId: 'user-ask-1',
+          serverOrigin: SERVER_ORIGIN,
+          replyAuth: ownAuth,
+        },
+      },
+      tSameTenant.transport,
+    );
+    const matchedAsk = tSameTenant.payloads[0]!.aps['content-state'].pendingAsk;
+    expect(matchedAsk).toMatchObject({
+      serverId: 'srv-1',
+      sessionName: 'deck_a_brain',
+      toolUseId: 'tool-push-2',
+      userId: 'user-ask-1',
+      serverOrigin: SERVER_ORIGIN,
+      replyAuth: ownAuth,
+      recommendedAnswer: 'Yes',
+      recommendedLabel: 'Yes',
+    });
+  });
+
+  it('enforces 4096-byte APNs budget trimming order, drops pendingAsk only as fallback, and strips it on end events', () => {
+    const baseAsk = {
+      serverId: 'srv-1',
+      sessionName: 'deck_a_brain',
+      toolUseId: 'tool-budget-1',
+      userId: 'user-123',
+      serverOrigin: SERVER_ORIGIN,
+      replyAuth: `${Date.now()}.${'a'.repeat(32)}`,
+      recommendedAnswer: '同意推荐方案',
+      recommendedLabel: '推荐标签'.repeat(20),
+      question: '这是一个非常长的待确认问题说明文字用于验证预算裁剪顺序'.repeat(6),
+      title: '这是一个很长的任务标题用于验证预算裁剪顺序'.repeat(5),
+    };
+
+    // sanitizeLiveActivityPendingAsk bounds optional display fields and rejects invalid/overlong answer without truncating
+    const sanitized = sanitizeLiveActivityPendingAsk(baseAsk);
+    expect(sanitized).toBeDefined();
+    expect(sanitized!.recommendedAnswer).toBe('同意推荐方案');
+    expect(sanitized!.recommendedLabel!.length).toBeLessThanOrEqual(MAX_LIVE_ACTIVITY_PENDING_ASK_LABEL_LENGTH);
+    expect(sanitized!.question!.length).toBeLessThanOrEqual(MAX_LIVE_ACTIVITY_PENDING_ASK_QUESTION_LENGTH);
+    expect(sanitized!.title!.length).toBeLessThanOrEqual(MAX_LIVE_ACTIVITY_PENDING_ASK_TITLE_LENGTH);
+    expect(sanitizeLiveActivityPendingAsk({ ...baseAsk, serverOrigin: 'javascript:alert(1)' })).toBeUndefined();
+    expect(sanitizeLiveActivityPendingAsk({ ...baseAsk, recommendedAnswer: 'a'.repeat(MAX_LIVE_ACTIVITY_PENDING_ASK_ANSWER_LENGTH + 1) })).toBeUndefined();
+
+    // End events never carry pendingAsk
+    const endPayload = buildLiveActivityApnsPayload({
+      aps: {
+        timestamp: 1_700_000_000,
+        event: 'end',
+        'content-state': {
+          runningCount: 0,
+          waitingCount: 0,
+          pendingAsk: baseAsk,
+          updatedAt: 1_700_000_000_000,
+        },
+      },
+    });
+    expect(endPayload.aps['content-state'].pendingAsk).toBeUndefined();
+
+    // Extreme payload: 8 max-length CJK activeItems + max-length CJK pendingAsk MUST stay <= 4096 UTF-8 bytes
+    const heavyItems = Array.from({ length: 8 }, (_, idx) => ({
+      key: `session:srv-1:deck_heavy_${idx}`,
+      label: `重负载会话标签${idx}`.repeat(6),
+      badge: 'cc',
+      colorHex: '#7c3aed',
+      state: idx === 0 ? ('waiting' as const) : ('running' as const),
+      stage: idx === 0 ? ('waiting' as const) : ('working' as const),
+      round: 1,
+      startedAt: 1_700_000_000_000 + idx * 1000,
+      detail: '中文详情内容用于测试极限体积预算保护'.repeat(10),
+      serverId: 'srv-1',
+      serverName: '北京高性能主机节点名称一二三四五六七八'.repeat(2),
+      sessionName: `deck_heavy_session_name_${idx}`,
+    }));
+
+    const extremePayload = buildLiveActivityApnsPayload({
+      aps: {
+        timestamp: 1_700_000_000,
+        event: 'update',
+        'content-state': {
+          runningCount: 7,
+          waitingCount: 1,
+          totalCount: 8,
+          featuredIndex: 0,
+          activeLabel: '主窗口标签'.repeat(20),
+          urgentPrompt: '紧急提示文本'.repeat(40),
+          pendingAsk: {
+            ...baseAsk,
+            recommendedAnswer: '批准执行'.repeat(30),
+          },
+          locale: 'zh-CN',
+          activeItems: heavyItems,
+          updatedAt: 1_700_000_000_000,
+        },
+      },
+    });
+    const extremeBytes = Buffer.byteLength(JSON.stringify(extremePayload), 'utf8');
+    expect(extremeBytes).toBeLessThanOrEqual(APNS_MAX_PAYLOAD_BYTES);
+    // Because 8 heavy CJK items exceed 4096 even with optional fields trimmed, pendingAsk is safely dropped
+    // rather than truncating recommendedAnswer or overflowing APNs limits.
+    expect(extremePayload.aps['content-state'].pendingAsk).toBeUndefined();
+    expect(extremePayload.aps['content-state'].runningCount).toBe(7);
+    expect(extremePayload.aps['content-state'].waitingCount).toBe(1);
+
+    // Moderate overflow: trims pendingAsk.question first while keeping exact recommendedAnswer intact
+    const moderateItems = heavyItems.slice(0, 5).map((item, idx) => ({
+      ...item,
+      label: `会话${idx}`,
+      detail: '简短运行状态说明'.repeat(6),
+      serverName: '主机1',
+      sessionName: `deck_m_${idx}`,
+    }));
+    const moderatePayload = buildLiveActivityApnsPayload({
+      aps: {
+        timestamp: 1_700_000_000,
+        event: 'update',
+        'content-state': {
+          runningCount: 4,
+          waitingCount: 1,
+          featuredIndex: 0,
+          pendingAsk: {
+            ...baseAsk,
+            recommendedAnswer: '批准发布',
+            recommendedLabel: '批准发布选项',
+            title: '生产发布确认',
+            question: '这是一个非常长的待确认问题说明文字用于验证优先裁剪问题字段而不是删除推荐答案'.repeat(8),
+          },
+          activeItems: moderateItems,
+          updatedAt: 1_700_000_000_000,
+        },
+      },
+    });
+    expect(Buffer.byteLength(JSON.stringify(moderatePayload), 'utf8')).toBeLessThanOrEqual(APNS_MAX_PAYLOAD_BYTES);
+    expect(moderatePayload.aps['content-state'].pendingAsk?.recommendedAnswer).toBe('批准发布');
+  });
+
+  it('enforces exact byte-verified budget trimming order: question -> recommendedLabel -> title -> non-pinned detail -> drop pendingAsk', () => {
+    const makeOversizedFixture = (overrides: {
+      question?: string;
+      recommendedLabel?: string;
+      title?: string;
+      nonPinnedDetail?: string;
+      pinnedDetail?: string;
+      itemCount?: number;
+    }) => {
+      const count = overrides.itemCount ?? 8;
+      const items = Array.from({ length: count }, (_, idx) => ({
+        key: `session:srv-1:deck_b_${idx}`,
+        label: `SessionLabel${idx}_`.repeat(3).slice(0, 46),
+        badge: 'cc',
+        colorHex: '#7c3aed',
+        state: idx === 0 ? ('waiting' as const) : ('running' as const),
+        stage: idx === 0 ? ('waiting' as const) : ('working' as const),
+        round: 1,
+        startedAt: 1_700_000_000_000 + idx * 1000,
+        detail: idx === 0
+          ? (overrides.pinnedDetail ?? 'PINNED_DETAIL_KEEP')
+          : (overrides.nonPinnedDetail ?? `detail_${idx}_` + 'x'.repeat(100)),
+        serverId: 'srv-1',
+        serverName: 'NodeServer1234567890123456',
+        sessionName: `deck_b_${idx}`,
+      }));
+      const ask = {
+        serverId: 'srv-1',
+        sessionName: 'deck_b_0',
+        toolUseId: 'tool-order-1',
+        userId: 'user-123',
+        serverOrigin: SERVER_ORIGIN,
+        replyAuth: `${Date.now()}.${'b'.repeat(32)}`,
+        recommendedAnswer: 'EXACT_APPROVED_ANSWER',
+        ...(overrides.recommendedLabel ? { recommendedLabel: overrides.recommendedLabel } : {}),
+        ...(overrides.question ? { question: overrides.question } : {}),
+        ...(overrides.title ? { title: overrides.title } : {}),
+      };
+      return {
+        aps: {
+          timestamp: 1_700_000_000,
+          event: 'update' as const,
+          'content-state': {
+            runningCount: count - 1,
+            waitingCount: 1,
+            totalCount: count,
+            featuredIndex: 0,
+            activeItems: items,
+            pendingAsk: ask,
+            updatedAt: 1_700_000_000_000,
+          },
+        },
+      };
+    };
+    const byteSize = (obj: unknown) => Buffer.byteLength(JSON.stringify(obj), 'utf8');
+    // Build a base payload that sits just under 4096 bytes using 3-byte CJK chars in details
+    // so adding only `question` / `recommendedLabel` / `title` / small extra detail crosses 4096 bytes.
+    const tuneDetailForBudget = (
+      opts: { title?: string; recommendedLabel?: string; question?: string; pinnedDetail: string },
+      headroomBytes: number,
+    ): string => {
+      const targetMax = APNS_MAX_PAYLOAD_BYTES - headroomBytes;
+      let lo = 0;
+      let hi = 120;
+      while (lo < hi) {
+        const mid = Math.ceil((lo + hi) / 2);
+        const probe = makeOversizedFixture({ ...opts, nonPinnedDetail: '详'.repeat(mid) });
+        if (byteSize(probe) <= targetMax) lo = mid;
+        else hi = mid - 1;
+      }
+      return '详'.repeat(lo);
+    };
+
+    // Step 0a: Adding question pushes strictly past 4096 -> ONLY question is trimmed; label, title, answer, and all details stay intact.
+    const detail0a = tuneDetailForBudget(
+      { pinnedDetail: '置'.repeat(100), title: 't'.repeat(70), recommendedLabel: 'l'.repeat(60) },
+      120,
+    );
+    const step0aInput = makeOversizedFixture({
+      nonPinnedDetail: detail0a,
+      pinnedDetail: '置'.repeat(100),
+      title: 't'.repeat(70),
+      recommendedLabel: 'l'.repeat(60),
+      question: '中'.repeat(155),
+    });
+    expect(byteSize(step0aInput)).toBeGreaterThan(APNS_MAX_PAYLOAD_BYTES);
+    const step0aOut = buildLiveActivityApnsPayload(step0aInput);
+    expect(byteSize(step0aOut)).toBeLessThanOrEqual(APNS_MAX_PAYLOAD_BYTES);
+    expect(step0aOut.aps['content-state'].pendingAsk?.recommendedAnswer).toBe('EXACT_APPROVED_ANSWER');
+    expect(step0aOut.aps['content-state'].pendingAsk?.recommendedLabel).toBe('l'.repeat(60));
+    expect(step0aOut.aps['content-state'].pendingAsk?.title).toBe('t'.repeat(70));
+    expect((step0aOut.aps['content-state'].pendingAsk?.question ?? '').length).toBeLessThan(155);
+    expect(step0aOut.aps['content-state'].activeItems?.[7]?.detail).toBe(detail0a);
+
+    // Step 0b: With no question, adding recommendedLabel pushes strictly past 4096 -> ONLY label trimmed; title, answer, details intact.
+    const detail0b = tuneDetailForBudget(
+      { pinnedDetail: '置'.repeat(100), title: 't'.repeat(70) },
+      80,
+    );
+    const step0bInput = makeOversizedFixture({
+      nonPinnedDetail: detail0b,
+      pinnedDetail: '置'.repeat(100),
+      title: 't'.repeat(70),
+      recommendedLabel: '标'.repeat(60),
+    });
+    expect(byteSize(step0bInput)).toBeGreaterThan(APNS_MAX_PAYLOAD_BYTES);
+    const step0bOut = buildLiveActivityApnsPayload(step0bInput);
+    expect(byteSize(step0bOut)).toBeLessThanOrEqual(APNS_MAX_PAYLOAD_BYTES);
+    expect(step0bOut.aps['content-state'].pendingAsk?.recommendedAnswer).toBe('EXACT_APPROVED_ANSWER');
+    expect(step0bOut.aps['content-state'].pendingAsk?.title).toBe('t'.repeat(70));
+    expect((step0bOut.aps['content-state'].pendingAsk?.recommendedLabel ?? '').length).toBeLessThan(60);
+    expect(step0bOut.aps['content-state'].activeItems?.[7]?.detail).toBe(detail0b);
+
+    // Step 0c: With no question/label, adding title pushes strictly past 4096 -> ONLY title trimmed; answer and details intact.
+    const detail0c = tuneDetailForBudget({ pinnedDetail: '置'.repeat(100) }, 80);
+    const step0cInput = makeOversizedFixture({
+      nonPinnedDetail: detail0c,
+      pinnedDetail: '置'.repeat(100),
+      title: '题'.repeat(75),
+    });
+    expect(byteSize(step0cInput)).toBeGreaterThan(APNS_MAX_PAYLOAD_BYTES);
+    const step0cOut = buildLiveActivityApnsPayload(step0cInput);
+    expect(byteSize(step0cOut)).toBeLessThanOrEqual(APNS_MAX_PAYLOAD_BYTES);
+    expect(step0cOut.aps['content-state'].pendingAsk?.recommendedAnswer).toBe('EXACT_APPROVED_ANSWER');
+    expect((step0cOut.aps['content-state'].pendingAsk?.title ?? '').length).toBeLessThan(75);
+    expect(step0cOut.aps['content-state'].activeItems?.[7]?.detail).toBe(detail0c);
+
+    // Step 1a: With no question/label/title, slight overflow trims non-pinned tail detail while keeping pinned item detail and exact answer intact.
+    const overDetail1a = '详'.repeat(Math.min(120, detail0c.length + 10));
+    const step1aInput = makeOversizedFixture({
+      nonPinnedDetail: overDetail1a,
+      pinnedDetail: '置'.repeat(100),
+    });
+    expect(byteSize(step1aInput)).toBeGreaterThan(APNS_MAX_PAYLOAD_BYTES);
+    const step1aOut = buildLiveActivityApnsPayload(step1aInput);
+    expect(byteSize(step1aOut)).toBeLessThanOrEqual(APNS_MAX_PAYLOAD_BYTES);
+    expect(step1aOut.aps['content-state'].pendingAsk?.recommendedAnswer).toBe('EXACT_APPROVED_ANSWER');
+    expect(step1aOut.aps['content-state'].activeItems?.[0]?.detail).toBe('置'.repeat(100));
+    expect((step1aOut.aps['content-state'].activeItems?.[7]?.detail ?? '').length).toBeLessThan(overDetail1a.length);
+  });
+
+  it('only signs pendingAsk for owners and participant-role sessions (blocks viewer, mixed-role viewer, and ambiguous roles)', async () => {
+    const snapshot = {
+      serverId: 'srv-1',
+      mainSessions: [
+        { name: 'deck_a_brain', label: 'Session A', agentType: 'claude-code-sdk', state: 'permission' },
+        { name: 'deck_b_brain', label: 'Session B', agentType: 'codex-sdk', state: 'permission' },
+      ],
+      subSessions: [
+        { sessionName: 'deck_sub_manual1', label: 'Manual Sub', type: 'codex-sdk', state: 'permission', parentSession: 'deck_a_brain' },
+      ],
+      pendingQuestions: [
+        {
+          serverId: 'srv-1',
+          sessionName: 'deck_a_brain',
+          toolUseId: 'tid-a',
+          recommendedAnswer: 'Approve A',
+          recommendedLabel: 'Approve A',
+          questions: [{ header: 'A', question: 'Approve A?' }],
+        },
+      ],
+    };
+    registerLiveActivityBridgeProvider({
+      getUserServerSnapshots: () => [snapshot],
+      hasActiveMobileSocketForUser: () => false,
+    });
+
+    const cases: Array<{ label: string; access: any; expectAsk: boolean }> = [
+      {
+        label: 'owner',
+        access: { server: { id: 'srv-1', name: 'Mac', status: 'online' }, scope: 'full', accessScope: 'owner', shareRole: 'owner' },
+        expectAsk: true,
+      },
+      {
+        label: 'full-participant',
+        access: { server: { id: 'srv-1', name: 'Mac', status: 'online' }, scope: 'full', accessScope: 'server_share', shareRole: 'participant' },
+        expectAsk: true,
+      },
+      {
+        label: 'full-viewer',
+        access: { server: { id: 'srv-1', name: 'Mac', status: 'online' }, scope: 'full', accessScope: 'server_share', shareRole: 'viewer' },
+        expectAsk: false,
+      },
+      {
+        label: 'full-viewer-with-session-participant-override',
+        access: {
+          server: { id: 'srv-1', name: 'Mac', status: 'online' },
+          scope: 'full',
+          accessScope: 'server_share',
+          shareRole: 'viewer',
+          sessionRoles: new Map([['deck_a_brain', 'participant']]),
+        },
+        expectAsk: true,
+      },
+      {
+        label: 'session-viewer',
+        access: {
+          server: { id: 'srv-1', name: 'Mac', status: 'online' },
+          scope: 'sessions',
+          accessScope: 'session_share',
+          shareRole: 'viewer',
+          allowedBrainSessions: new Set(['deck_a_brain']),
+          sessionRoles: new Map([['deck_a_brain', 'viewer']]),
+        },
+        expectAsk: false,
+      },
+      {
+        label: 'session-mixed-target-viewer',
+        access: {
+          server: { id: 'srv-1', name: 'Mac', status: 'online' },
+          scope: 'sessions',
+          accessScope: 'session_share',
+          shareRole: 'participant',
+          allowedBrainSessions: new Set(['deck_a_brain', 'deck_b_brain']),
+          sessionRoles: new Map([['deck_a_brain', 'viewer'], ['deck_b_brain', 'participant']]),
+        },
+        expectAsk: false,
+      },
+      {
+        label: 'session-mixed-target-participant',
+        access: {
+          server: { id: 'srv-1', name: 'Mac', status: 'online' },
+          scope: 'sessions',
+          accessScope: 'session_share',
+          shareRole: 'participant',
+          allowedBrainSessions: new Set(['deck_a_brain', 'deck_b_brain']),
+          sessionRoles: new Map([['deck_a_brain', 'participant'], ['deck_b_brain', 'viewer']]),
+        },
+        expectAsk: true,
+      },
+      {
+        label: 'session-missing-session-role-ambiguous',
+        access: {
+          server: { id: 'srv-1', name: 'Mac', status: 'online' },
+          scope: 'sessions',
+          accessScope: 'session_share',
+          shareRole: 'participant',
+          allowedBrainSessions: new Set(['deck_a_brain']),
+          sessionRoles: new Map(),
+        },
+        expectAsk: false,
+      },
+      {
+        label: 'missing-role-ambiguous',
+        access: { server: { id: 'srv-1', name: 'Mac', status: 'online' } },
+        expectAsk: false,
+      },
+    ];
+
+    for (const tc of cases) {
+      resetLiveActivityPushForTesting();
+      setLiveActivityDebounceMsForTesting(0);
+      registerLiveActivityBridgeProvider({
+        getUserServerSnapshots: () => [snapshot],
+        hasActiveMobileSocketForUser: () => false,
+      });
+      resolveGlobalTaskAccessDetailsForUserMock.mockResolvedValueOnce({
+        accesses: [tc.access],
+        earliestExpiresAt: null,
+      });
+      const t = makeTransport();
+      mockDb.query.mockResolvedValueOnce(makeTokenRows(`user-role-${tc.label}`));
+      await dispatchLiveActivityForUser(mockDb as unknown as Database, makeEnv(), {
+        userId: `user-role-${tc.label}`,
+        transport: t.transport,
+      });
+      const ask = t.payloads[0]?.aps['content-state'].pendingAsk;
+      if (tc.expectAsk) {
+        expect(ask?.toolUseId, tc.label).toBe('tid-a');
+      } else {
+        expect(ask, tc.label).toBeUndefined();
+      }
+    }
+
+    // Sub-session inherits parent role: viewer parent -> blocked, participant parent -> allowed
+    const subSnapshot = {
+      serverId: 'srv-1',
+      mainSessions: [{ name: 'deck_a_brain', label: 'Session A', agentType: 'claude-code-sdk', state: 'idle' }],
+      subSessions: [
+        { sessionName: 'deck_sub_manual1', label: 'Manual Sub', type: 'codex-sdk', state: 'permission', parentSession: 'deck_a_brain' },
+      ],
+      pendingQuestions: [{
+        serverId: 'srv-1',
+        sessionName: 'deck_sub_manual1',
+        toolUseId: 'tid-sub-1',
+        recommendedAnswer: 'Approve Sub',
+        recommendedLabel: 'Approve Sub',
+        questions: [{ header: 'Sub', question: 'Approve sub?' }],
+      }],
+    };
+    for (const [label, parentRole, expected] of [
+      ['sub-parent-viewer', 'viewer', false],
+      ['sub-parent-participant', 'participant', true],
+    ] as const) {
+      resetLiveActivityPushForTesting();
+      setLiveActivityDebounceMsForTesting(0);
+      registerLiveActivityBridgeProvider({
+        getUserServerSnapshots: () => [subSnapshot],
+        hasActiveMobileSocketForUser: () => false,
+      });
+      resolveGlobalTaskAccessDetailsForUserMock.mockResolvedValueOnce({
+        accesses: [{
+          server: { id: 'srv-1', name: 'Mac', status: 'online' },
+          scope: 'sessions',
+          accessScope: 'session_share',
+          shareRole: parentRole,
+          allowedBrainSessions: new Set(['deck_a_brain']),
+          sessionRoles: new Map([['deck_a_brain', parentRole]]),
+        }],
+        earliestExpiresAt: null,
+      });
+      const t = makeTransport();
+      mockDb.query.mockResolvedValueOnce([{
+        ...makeTokenRows(`user-${label}`)[0]!,
+        push_notification_types: [PUSH_NOTIFICATION_TYPE_WAITING_INPUT, PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION],
+      }]);
+      await dispatchLiveActivityForUser(mockDb as unknown as Database, makeEnv(), {
+        userId: `user-${label}`,
+        transport: t.transport,
+      });
+      if (expected) {
+        expect(t.payloads[0]?.aps['content-state'].pendingAsk?.toolUseId, label).toBe('tid-sub-1');
+      } else {
+        expect(t.payloads[0]?.aps['content-state'].pendingAsk, label).toBeUndefined();
+      }
+    }
+  });
+
+  it('prevents secondary pushEvent hijacking, rotation drift, top-question-missing-detail borrow, cross-server collision, and >8-item overflow mismatch', async () => {
+    // 1. A & B waiting; secondary pushEvent for B MUST NOT override A's urgentPrompt/label/featuredIndex/pendingAsk
+    registerLiveActivityBridgeProvider({
+      getUserServerSnapshots: () => [{
+        serverId: 'srv-1',
+        mainSessions: [
+          { name: 'deck_a_brain', label: 'Session A', agentType: 'claude-code-sdk', state: 'permission' },
+          { name: 'deck_b_brain', label: 'Session B', agentType: 'codex-sdk', state: 'permission' },
+        ],
+        subSessions: [],
+        pendingQuestions: [
+          {
+            serverId: 'srv-1',
+            sessionName: 'deck_a_brain',
+            toolUseId: 'tid-a',
+            recommendedAnswer: 'Approve A',
+            recommendedLabel: 'Approve A',
+            questions: [{ header: 'A', question: 'Approve A?' }],
+          },
+          {
+            serverId: 'srv-1',
+            sessionName: 'deck_b_brain',
+            toolUseId: 'tid-b',
+            recommendedAnswer: 'Approve B',
+            recommendedLabel: 'Approve B',
+            questions: [{ header: 'B', question: 'Approve B?' }],
+          },
+        ],
+      }],
+      hasActiveMobileSocketForUser: () => false,
+    });
+    const tSecondaryPush = makeTransport();
+    mockDb.query.mockResolvedValueOnce(makeTokenRows('user-sec-push'));
+    await dispatchLiveActivityForPushEvent(
+      mockDb as unknown as Database,
+      makeEnv(),
+      {
+        userId: 'user-sec-push',
+        serverId: 'srv-1',
+        type: PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
+        title: 'Session B',
+        body: 'Approve B?',
+        data: {
+          type: PUSH_DATA_TYPE_ASK_QUESTION,
+          session: 'deck_b_brain',
+          toolUseId: 'tid-b',
+          recommendedAnswer: 'Approve B',
+          recommendedLabel: 'Approve B',
+          userId: 'user-sec-push',
+          serverOrigin: SERVER_ORIGIN,
+        },
+      },
+      tSecondaryPush.transport,
+    );
+    const st1 = tSecondaryPush.payloads[0]!.aps['content-state'];
+    expect(st1.activeLabel).toBe('Session A');
+    expect(st1.urgentPrompt).toBe('Approve A?');
+    expect(st1.activeItems[st1.featuredIndex ?? 0]?.sessionName).toBe('deck_a_brain');
+    expect(st1.pendingAsk?.sessionName).toBe('deck_a_brain');
+    expect(st1.pendingAsk?.toolUseId).toBe('tid-a');
+
+    // 2. Rotation must pin featuredIndex to active pendingAsk item (never rotate onto Session B while approving A)
+    const tRot = makeTransport();
+    mockDb.query.mockResolvedValueOnce(makeTokenRows('user-sec-push'));
+    await dispatchLiveActivityForUser(mockDb as unknown as Database, makeEnv(), {
+      userId: 'user-sec-push',
+      reason: 'rotation',
+      transport: tRot.transport,
+    });
+    // Because A is still pinned, digest deduplicates cleanly (no drifted featuredIndex push)
+    expect(tRot.payloads).toHaveLength(0);
+
+    // 3. First question item has NO detail/header; second has detail + recommendation -> MUST NOT borrow second
+    resetLiveActivityPushForTesting();
+    setLiveActivityDebounceMsForTesting(0);
+    registerLiveActivityBridgeProvider({
+      getUserServerSnapshots: () => [{
+        serverId: 'srv-1',
+        mainSessions: [
+          { name: 'deck_a_brain', label: 'Session A', agentType: 'claude-code-sdk', state: 'permission' },
+          { name: 'deck_b_brain', label: 'Session B', agentType: 'codex-sdk', state: 'permission' },
+        ],
+        subSessions: [],
+        pendingQuestions: [
+          { serverId: 'srv-1', sessionName: 'deck_a_brain', toolUseId: 'tid-empty' },
+          {
+            serverId: 'srv-1',
+            sessionName: 'deck_b_brain',
+            toolUseId: 'tid-b',
+            recommendedAnswer: 'Approve B',
+            questions: [{ header: 'B', question: 'Approve B?' }],
+          },
+        ],
+      }],
+      hasActiveMobileSocketForUser: () => false,
+    });
+    const tNoBorrow = makeTransport();
+    mockDb.query.mockResolvedValueOnce(makeTokenRows('user-no-borrow'));
+    await dispatchLiveActivityForUser(mockDb as unknown as Database, makeEnv(), {
+      userId: 'user-no-borrow',
+      transport: tNoBorrow.transport,
+    });
+    expect(tNoBorrow.payloads[0]!.aps['content-state'].pendingAsk).toBeUndefined();
+
+    // 4. Cross-server same sessionName ('deck_same'): srv-1 (no rec) vs srv-2 (with rec) -> no cross-server collision
+    resetLiveActivityPushForTesting();
+    setLiveActivityDebounceMsForTesting(0);
+    resolveGlobalTaskAccessDetailsForUserMock.mockResolvedValue({
+      accesses: [
+        { server: { id: 'srv-1', name: 'One', status: 'online' }, scope: 'full', accessScope: 'owner', shareRole: 'owner' },
+        { server: { id: 'srv-2', name: 'Two', status: 'online' }, scope: 'full', accessScope: 'owner', shareRole: 'owner' },
+      ],
+      earliestExpiresAt: null,
+    });
+    registerLiveActivityBridgeProvider({
+      getUserServerSnapshots: () => [
+        {
+          serverId: 'srv-1',
+          mainSessions: [{ name: 'deck_same', label: 'One Brain', agentType: 'claude-code-sdk', state: 'permission' }],
+          subSessions: [],
+          pendingQuestions: [{
+            serverId: 'srv-1',
+            sessionName: 'deck_same',
+            toolUseId: 'tid-srv1',
+            questions: [{ header: 'One', question: 'One question?' }],
+          }],
+        },
+        {
+          serverId: 'srv-2',
+          mainSessions: [{ name: 'deck_same', label: 'Two Brain', agentType: 'codex-sdk', state: 'permission' }],
+          subSessions: [],
+          pendingQuestions: [{
+            serverId: 'srv-2',
+            sessionName: 'deck_same',
+            toolUseId: 'tid-srv2',
+            recommendedAnswer: 'Approve Two',
+            questions: [{ header: 'Two', question: 'Two question?' }],
+          }],
+        },
+      ],
+      hasActiveMobileSocketForUser: () => false,
+    });
+    const tCrossSrv = makeTransport();
+    mockDb.query.mockResolvedValueOnce(makeTokenRows('user-cross-srv'));
+    await dispatchLiveActivityForUser(mockDb as unknown as Database, makeEnv(), {
+      userId: 'user-cross-srv',
+      transport: tCrossSrv.transport,
+    });
+    expect(tCrossSrv.payloads[0]!.aps['content-state'].pendingAsk).toBeUndefined();
+
+    // 5. >8 active items: 8 earlier waiting questions push the 9th question (with rec) off activeItems -> pendingAsk omitted
+    resetLiveActivityPushForTesting();
+    setLiveActivityDebounceMsForTesting(0);
+    resolveGlobalTaskAccessDetailsForUserMock.mockResolvedValue({
+      accesses: [{ server: { id: 'srv-1', name: 'Mac Studio', status: 'online' }, scope: 'full', accessScope: 'owner', shareRole: 'owner' }],
+      earliestExpiresAt: null,
+    });
+    registerLiveActivityBridgeProvider({
+      getUserServerSnapshots: () => [{
+        serverId: 'srv-1',
+        mainSessions: Array.from({ length: 9 }, (_, idx) => ({
+          name: `deck_q_${idx}`,
+          label: `Q ${idx}`,
+          agentType: 'claude-code-sdk',
+          state: 'permission',
+        })),
+        subSessions: [],
+        pendingQuestions: [
+          ...Array.from({ length: 8 }, (_, idx) => ({
+            serverId: 'srv-1',
+            sessionName: `deck_q_${idx}`,
+            toolUseId: `tid-q-${idx}`,
+            questions: [{ header: `H${idx}`, question: `Earlier question ${idx}?` }],
+          })),
+          {
+            serverId: 'srv-1',
+            sessionName: 'deck_q_8',
+            toolUseId: 'tid-overflow',
+            recommendedAnswer: 'Approve',
+            questions: [{ header: 'Overflow', question: 'Pushed past 8?' }],
+          },
+        ],
+      }],
+      hasActiveMobileSocketForUser: () => false,
+    });
+    const tOverflow = makeTransport();
+    mockDb.query.mockResolvedValueOnce(makeTokenRows('user-overflow-8'));
+    await dispatchLiveActivityForUser(mockDb as unknown as Database, makeEnv(), {
+      userId: 'user-overflow-8',
+      transport: tOverflow.transport,
+    });
+    expect(tOverflow.payloads[0]!.aps['content-state'].activeItems).toHaveLength(8);
+    expect(tOverflow.payloads[0]!.aps['content-state'].pendingAsk).toBeUndefined();
+  });
+
+  it('deduplicates identical Live Activity state despite rotating replyAuth iatMs, and immediately dispatches on toolUseId change or clear', async () => {
+    const makeSnap = (pendingQuestions: any[]) => ({
+      serverId: 'srv-1',
+      mainSessions: [{ name: 'deck_a_brain', label: 'Session A', agentType: 'claude-code-sdk', state: 'permission' }],
+      subSessions: [],
+      pendingQuestions,
+    });
+    const q1 = [{
+      serverId: 'srv-1',
+      sessionName: 'deck_a_brain',
+      toolUseId: 'tid-dedup-1',
+      recommendedAnswer: 'Approve',
+      recommendedLabel: 'Approve',
+      questions: [{ header: 'Confirm', question: 'Dedup test?' }],
+    }];
+    const q2 = [{
+      serverId: 'srv-1',
+      sessionName: 'deck_a_brain',
+      toolUseId: 'tid-dedup-2',
+      recommendedAnswer: 'Approve',
+      recommendedLabel: 'Approve',
+      questions: [{ header: 'Confirm', question: 'Dedup test?' }],
+    }];
+
+    registerLiveActivityBridgeProvider({
+      getUserServerSnapshots: () => [makeSnap(q1)],
+      hasActiveMobileSocketForUser: () => false,
+    });
+    const t = makeTransport();
+    const baseMs = 1_750_000_000_000;
+    mockDb.query.mockResolvedValueOnce(makeTokenRows('user-dedup'));
+    const r1 = await dispatchLiveActivityForUser(mockDb as unknown as Database, makeEnv(), {
+      userId: 'user-dedup',
+      nowMs: baseMs + 100,
+      transport: t.transport,
+    });
+    expect(r1.dispatched).toBe(1);
+
+    mockDb.query.mockResolvedValueOnce(makeTokenRows('user-dedup'));
+    const r2 = await dispatchLiveActivityForUser(mockDb as unknown as Database, makeEnv(), {
+      userId: 'user-dedup',
+      nowMs: baseMs + 200,
+      transport: t.transport,
+    });
+    expect(r2).toEqual({ dispatched: 0, alertDelivered: false, skipped: 'unchanged' });
+
+    // Switching toolUseId must dispatch immediately
+    registerLiveActivityBridgeProvider({
+      getUserServerSnapshots: () => [makeSnap(q2)],
+      hasActiveMobileSocketForUser: () => false,
+    });
+    mockDb.query.mockResolvedValueOnce(makeTokenRows('user-dedup'));
+    const r3 = await dispatchLiveActivityForUser(mockDb as unknown as Database, makeEnv(), {
+      userId: 'user-dedup',
+      nowMs: baseMs + 300,
+      transport: t.transport,
+    });
+    expect(r3.dispatched).toBe(1);
+    expect(t.payloads[1]!.aps['content-state'].pendingAsk?.toolUseId).toBe('tid-dedup-2');
+
+    // Clearing pendingAsk must dispatch immediately
+    registerLiveActivityBridgeProvider({
+      getUserServerSnapshots: () => [makeSnap([])],
+      hasActiveMobileSocketForUser: () => false,
+    });
+    mockDb.query.mockResolvedValueOnce(makeTokenRows('user-dedup'));
+    const r4 = await dispatchLiveActivityForUser(mockDb as unknown as Database, makeEnv(), {
+      userId: 'user-dedup',
+      nowMs: baseMs + 400,
+      transport: t.transport,
+    });
+    expect(r4.dispatched).toBe(1);
+    expect(t.payloads[2]!.aps['content-state'].pendingAsk).toBeUndefined();
+  });
+
+  it('purges incognito waits from both WsBridge and unresolvedWaitByServerSession and rejects non-string/invalid raw toolUseId via real WsBridge', async () => {
+    const serverToken = 'daemon-incognito-toolid-tok';
+    const bridgeDb = {
+      query: vi.fn(async () => []),
+      queryOne: vi.fn(async (sql: string) => {
+        if (sql.includes('FROM servers')) {
+          return {
+            id: 'srv-priv-la',
+            user_id: 'user-priv-la',
+            name: 'Mac',
+            token_hash: sha256Hex(serverToken),
+            owner_status: 'active',
+            node_role: 'full',
+            revoked_at: null,
+            status: 'online',
+          };
+        }
+        return null;
+      }),
+      execute: vi.fn(async () => ({ changes: 1 })),
+      exec: vi.fn(async () => {}),
+      transaction: vi.fn(async <T>(fn: (tx: unknown) => Promise<T>) => fn({})),
+    };
+    const bridge = WsBridge.get('srv-priv-la');
+    registerLiveActivityBridgeProvider({
+      getUserServerSnapshots: (uid) => (uid === 'user-priv-la' ? [bridge.getLiveActivitySessionsSnapshot()] : []),
+      hasActiveMobileSocketForUser: () => false,
+    });
+    resolveGlobalTaskAccessDetailsForUserMock.mockResolvedValue({
+      accesses: [{ server: { id: 'srv-priv-la', name: 'Mac', status: 'online' }, scope: 'full', accessScope: 'owner', shareRole: 'owner' }],
+      earliestExpiresAt: null,
+    });
+    listGlobalTaskSnapshotForUserMock.mockResolvedValue({
+      tasks: [],
+      brains: [{ serverId: 'srv-priv-la', serverName: 'Mac', serverOnline: true, sessionName: 'deck_priv_brain', projectName: 'App', label: 'Priv Brain', state: 'idle', agentType: 'codex-sdk' }],
+      servers: [{ id: 'srv-priv-la', name: 'Mac', online: true }],
+      stats: { h24: { completedCount: 0, avgDurationMs: null }, h48: { completedCount: 0, avgDurationMs: null }, w1: { completedCount: 0, avgDurationMs: null }, m1: { completedCount: 0, avgDurationMs: null } },
+      ts: Date.now(),
+    });
+    const daemonWs = new (class extends EventEmitter {
+      readyState = 1;
+      send(_data: string | Buffer, _opts?: unknown, cb?: () => void) { cb?.(); }
+      close() { this.readyState = 3; this.emit('close'); }
+    })();
+    bridge.handleDaemonConnection(daemonWs as never, bridgeDb as never, makeEnv({ DB: bridgeDb }));
+    daemonWs.emit('message', JSON.stringify({ type: 'auth', serverId: 'srv-priv-la', token: serverToken }));
+    await new Promise((r) => setTimeout(r, 25));
+    daemonWs.emit('message', JSON.stringify({
+      type: 'session_list',
+      sessions: [{ name: 'deck_priv_brain', project: 'App', label: 'Priv Brain', state: 'idle', agentType: 'codex-sdk' }],
+    }));
+    await new Promise((r) => setTimeout(r, 25));
+
+    // 1. Public ask.question enters both bridge and service cache
+    daemonWs.emit('message', JSON.stringify({
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        eventId: 'evt-priv-1',
+        sessionId: 'deck_priv_brain',
+        ts: Date.now(),
+        seq: 1,
+        epoch: 1,
+        type: 'ask.question',
+        payload: {
+          toolUseId: 'tool-priv-1',
+          questions: [{ header: 'Secret', question: 'Hide me?', options: [{ label: 'Yes (Recommended)' }] }],
+        },
+      },
+    }));
+    await new Promise((r) => setTimeout(r, 25));
+    expect(bridge.getLiveActivitySessionsSnapshot().pendingQuestions).toHaveLength(1);
+
+    // 2. Marking session incognito via session_list clears BOTH bridge AND unresolvedWaitByServerSession (no backfill)
+    daemonWs.emit('message', JSON.stringify({
+      type: 'session_list',
+      sessions: [{ name: 'deck_priv_brain', project: 'App', label: 'Priv Brain', state: 'idle', agentType: 'codex-sdk', incognito: true }],
+    }));
+    await new Promise((r) => setTimeout(r, 25));
+    expect(bridge.getLiveActivitySessionsSnapshot().pendingQuestions).toEqual([]);
+    const tHidden = makeTransport();
+    mockDb.query.mockResolvedValueOnce(makeTokenRows('user-priv-la'));
+    await dispatchLiveActivityForUser(mockDb as unknown as Database, makeEnv(), {
+      userId: 'user-priv-la',
+      transport: tHidden.transport,
+    });
+    expect(tHidden.payloads[0]!.aps['content-state'].pendingAsk).toBeUndefined();
+
+    // 3. Restoring session to non-incognito does NOT resurrect the old wait
+    daemonWs.emit('message', JSON.stringify({
+      type: 'session_list',
+      sessions: [{ name: 'deck_priv_brain', project: 'App', label: 'Priv Brain', state: 'idle', agentType: 'codex-sdk', incognito: false }],
+    }));
+    await new Promise((r) => setTimeout(r, 25));
+    expect(bridge.getLiveActivitySessionsSnapshot().pendingQuestions).toEqual([]);
+    const tRestored = makeTransport();
+    mockDb.query.mockResolvedValueOnce(makeTokenRows('user-priv-la'));
+    await dispatchLiveActivityForUser(mockDb as unknown as Database, makeEnv(), {
+      userId: 'user-priv-la',
+      transport: tRestored.transport,
+    });
+    expect(tRestored.payloads[0]?.aps['content-state'].pendingAsk).toBeUndefined();
+
+    // 4. Invalid raw payload.toolUseId values (object, boolean, number, whitespace, 513 chars) MUST NOT be eligible for signing
+    let seq = 2;
+    for (const badId of [{}, true, 123, '   ', 'x'.repeat(513)]) {
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: {
+          eventId: `evt-bad-${seq}`,
+          sessionId: 'deck_priv_brain',
+          ts: Date.now(),
+          seq,
+          epoch: 1,
+          type: 'ask.question',
+          payload: {
+            toolUseId: badId,
+            questions: [{ header: 'Bad', question: 'Should not sign?', options: [{ label: 'Yes (Recommended)' }] }],
+          },
+        },
+      }));
+      seq += 1;
+      await new Promise((r) => setTimeout(r, 15));
+      expect(bridge.getLiveActivitySessionsSnapshot().pendingQuestions?.[0]?.toolUseId).toBeUndefined();
+      expect(bridge.getLiveActivitySessionsSnapshot().pendingQuestions?.[0]?.recommendedAnswer).toBeUndefined();
+      const tBad = makeTransport();
+      mockDb.query.mockResolvedValueOnce(makeTokenRows('user-priv-la'));
+      await dispatchLiveActivityForUser(mockDb as unknown as Database, makeEnv(), {
+        userId: 'user-priv-la',
+        transport: tBad.transport,
+      });
+      expect(tBad.payloads[0]?.aps['content-state'].pendingAsk).toBeUndefined();
+    }
+
+    // 5. Boundary valid 512-char string toolUseId IS accepted
+    const boundaryId = 'y'.repeat(512);
+    daemonWs.emit('message', JSON.stringify({
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        eventId: `evt-boundary-${seq}`,
+        sessionId: 'deck_priv_brain',
+        ts: Date.now(),
+        seq,
+        epoch: 1,
+        type: 'ask.question',
+        payload: {
+          toolUseId: boundaryId,
+          questions: [{ header: 'OK', question: 'Boundary length ok?', options: [{ label: 'Yes (Recommended)' }] }],
+        },
+      },
+    }));
+    await new Promise((r) => setTimeout(r, 25));
+    expect(bridge.getLiveActivitySessionsSnapshot().pendingQuestions?.[0]?.toolUseId).toBe(boundaryId);
+    const tBoundary = makeTransport();
+    mockDb.query.mockResolvedValueOnce(makeTokenRows('user-priv-la'));
+    await dispatchLiveActivityForUser(mockDb as unknown as Database, makeEnv(), {
+      userId: 'user-priv-la',
+      transport: tBoundary.transport,
+    });
+    expect(tBoundary.payloads[0]!.aps['content-state'].pendingAsk?.toolUseId).toBe(boundaryId);
+  });
+
+  it('hides and purges associated manual sub-session waits when parent becomes incognito without permanently marking child incognito', async () => {
+    const serverToken = 'daemon-parent-incognito-tok';
+    const bridgeDb = {
+      query: vi.fn(async () => []),
+      queryOne: vi.fn(async (sql: string) => {
+        if (sql.includes('FROM servers')) {
+          return {
+            id: 'srv-parent-priv',
+            user_id: 'user-parent-priv',
+            name: 'Mac',
+            token_hash: sha256Hex(serverToken),
+            owner_status: 'active',
+            node_role: 'full',
+            revoked_at: null,
+            status: 'online',
+          };
+        }
+        return null;
+      }),
+      execute: vi.fn(async () => ({ changes: 1 })),
+      exec: vi.fn(async () => {}),
+      transaction: vi.fn(async <T>(fn: (tx: unknown) => Promise<T>) => fn({})),
+    };
+    const bridge = WsBridge.get('srv-parent-priv');
+    registerLiveActivityBridgeProvider({
+      getUserServerSnapshots: (uid) => (uid === 'user-parent-priv' ? [bridge.getLiveActivitySessionsSnapshot()] : []),
+      hasActiveMobileSocketForUser: () => false,
+    });
+    resolveGlobalTaskAccessDetailsForUserMock.mockResolvedValue({
+      accesses: [{ server: { id: 'srv-parent-priv', name: 'Mac', status: 'online' }, scope: 'full', accessScope: 'owner', shareRole: 'owner' }],
+      earliestExpiresAt: null,
+    });
+    listGlobalTaskSnapshotForUserMock.mockResolvedValue({
+      tasks: [],
+      brains: [
+        { serverId: 'srv-parent-priv', serverName: 'Mac', serverOnline: true, sessionName: 'deck_priv_parent', projectName: 'Priv', label: 'Priv Parent', state: 'idle', agentType: 'codex-sdk' },
+        { serverId: 'srv-parent-priv', serverName: 'Mac', serverOnline: true, sessionName: 'deck_pub_parent', projectName: 'Pub', label: 'Pub Parent', state: 'idle', agentType: 'claude-code-sdk' },
+      ],
+      servers: [{ id: 'srv-parent-priv', name: 'Mac', online: true }],
+      stats: { h24: { completedCount: 0, avgDurationMs: null }, h48: { completedCount: 0, avgDurationMs: null }, w1: { completedCount: 0, avgDurationMs: null }, m1: { completedCount: 0, avgDurationMs: null } },
+      ts: Date.now(),
+    });
+    const makeSubTokenRows = () => [{
+      ...makeTokenRows('user-parent-priv')[0]!,
+      push_notification_types: [PUSH_NOTIFICATION_TYPE_WAITING_INPUT, PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION],
+    }];
+
+    const daemonWs = new (class extends EventEmitter {
+      readyState = 1;
+      send(_data: string | Buffer, _opts?: unknown, cb?: () => void) { cb?.(); }
+      close() { this.readyState = 3; this.emit('close'); }
+    })();
+    bridge.handleDaemonConnection(daemonWs as never, bridgeDb as never, makeEnv({ DB: bridgeDb }));
+    daemonWs.emit('message', JSON.stringify({ type: 'auth', serverId: 'srv-parent-priv', token: serverToken }));
+    await new Promise((r) => setTimeout(r, 25));
+    daemonWs.emit('message', JSON.stringify({
+      type: 'session_list',
+      sessions: [
+        { name: 'deck_priv_parent', project: 'Priv', label: 'Priv Parent', state: 'idle', agentType: 'codex-sdk' },
+        { name: 'deck_pub_parent', project: 'Pub', label: 'Pub Parent', state: 'idle', agentType: 'claude-code-sdk' },
+      ],
+    }));
+    daemonWs.emit('message', JSON.stringify({
+      type: 'subsession.sync',
+      id: 'manual_sub_real',
+      label: 'Manual Sub',
+      parentSession: 'deck_priv_parent',
+      sessionType: 'codex-sdk',
+      state: 'permission',
+    }));
+    await new Promise((r) => setTimeout(r, 25));
+
+    // 1. Sub-session gets ask.question while parent is public -> visible & signed
+    daemonWs.emit('message', JSON.stringify({
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        eventId: 'evt-sub-priv-1',
+        sessionId: 'deck_sub_manual_sub_real',
+        ts: Date.now(),
+        seq: 1,
+        epoch: 1,
+        type: 'ask.question',
+        payload: {
+          toolUseId: 'tool-sub-priv-1',
+          questions: [{ header: 'SubPriv', question: 'Hide child question?', options: [{ label: 'Yes (Recommended)' }] }],
+        },
+      },
+    }));
+    await new Promise((r) => setTimeout(r, 25));
+    const snapBefore = bridge.getLiveActivitySessionsSnapshot();
+    expect(snapBefore.subSessions.map((s) => s.sessionName)).toContain('deck_sub_manual_sub_real');
+    expect(snapBefore.pendingQuestions?.map((q) => q.sessionName)).toContain('deck_sub_manual_sub_real');
+
+    const tBefore = makeTransport();
+    mockDb.query.mockResolvedValueOnce(makeSubTokenRows());
+    await dispatchLiveActivityForUser(mockDb as unknown as Database, makeEnv(), {
+      userId: 'user-parent-priv',
+      transport: tBefore.transport,
+    });
+    expect(tBefore.payloads[0]!.aps['content-state'].pendingAsk?.sessionName).toBe('deck_sub_manual_sub_real');
+    expect(tBefore.payloads[0]!.aps['content-state'].pendingAsk?.toolUseId).toBe('tool-sub-priv-1');
+
+    // 2. Mark parent incognito -> child removed from subSessions & pendingQuestions, added to effective incognitoSessionNames, no backfill
+    daemonWs.emit('message', JSON.stringify({
+      type: 'session_list',
+      sessions: [
+        { name: 'deck_priv_parent', project: 'Priv', label: 'Priv Parent', state: 'idle', agentType: 'codex-sdk', incognito: true },
+        { name: 'deck_pub_parent', project: 'Pub', label: 'Pub Parent', state: 'idle', agentType: 'claude-code-sdk' },
+      ],
+    }));
+    await new Promise((r) => setTimeout(r, 25));
+    const snapHidden = bridge.getLiveActivitySessionsSnapshot();
+    expect(snapHidden.subSessions).toEqual([]);
+    expect(snapHidden.pendingQuestions).toEqual([]);
+    expect(snapHidden.incognitoSessionNames).toContain('deck_priv_parent');
+    expect(snapHidden.incognitoSessionNames).toContain('deck_sub_manual_sub_real');
+
+    const tHidden = makeTransport();
+    mockDb.query.mockResolvedValueOnce(makeSubTokenRows());
+    await dispatchLiveActivityForUser(mockDb as unknown as Database, makeEnv(), {
+      userId: 'user-parent-priv',
+      transport: tHidden.transport,
+    });
+    expect(tHidden.payloads[0]!.aps['content-state'].urgentPrompt).toBeUndefined();
+    expect(tHidden.payloads[0]!.aps['content-state'].pendingAsk).toBeUndefined();
+
+    // 3. New question on child while parent is incognito is never captured or projected
+    daemonWs.emit('message', JSON.stringify({
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        eventId: 'evt-sub-priv-2',
+        sessionId: 'deck_sub_manual_sub_real',
+        ts: Date.now(),
+        seq: 2,
+        epoch: 1,
+        type: 'ask.question',
+        payload: {
+          toolUseId: 'tool-sub-priv-2',
+          questions: [{ header: 'SubPriv', question: 'Must stay hidden?', options: [{ label: 'Yes (Recommended)' }] }],
+        },
+      },
+    }));
+    await new Promise((r) => setTimeout(r, 25));
+    expect(bridge.getLiveActivitySessionsSnapshot().pendingQuestions).toEqual([]);
+
+    // 4. Unrelated public session keeps its own question & pendingAsk intact while parent is incognito
+    daemonWs.emit('message', JSON.stringify({
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        eventId: 'evt-pub-ok-1',
+        sessionId: 'deck_pub_parent',
+        ts: Date.now(),
+        seq: 1,
+        epoch: 1,
+        type: 'ask.question',
+        payload: {
+          toolUseId: 'tool-pub-ok-1',
+          questions: [{ header: 'Pub', question: 'Keep public question?', options: [{ label: 'Go (Recommended)' }] }],
+        },
+      },
+    }));
+    await new Promise((r) => setTimeout(r, 25));
+    const tPub = makeTransport();
+    mockDb.query.mockResolvedValueOnce(makeSubTokenRows());
+    await dispatchLiveActivityForUser(mockDb as unknown as Database, makeEnv(), {
+      userId: 'user-parent-priv',
+      transport: tPub.transport,
+    });
+    expect(tPub.payloads[0]!.aps['content-state'].pendingAsk?.sessionName).toBe('deck_pub_parent');
+    expect(tPub.payloads[0]!.aps['content-state'].pendingAsk?.toolUseId).toBe('tool-pub-ok-1');
+
+    // 5. Restoring parent to public does NOT resurrect old child waits, and allows NEW questions on child
+    daemonWs.emit('message', JSON.stringify({
+      type: 'session_list',
+      sessions: [
+        { name: 'deck_priv_parent', project: 'Priv', label: 'Priv Parent', state: 'idle', agentType: 'codex-sdk', incognito: false },
+        { name: 'deck_pub_parent', project: 'Pub', label: 'Pub Parent', state: 'idle', agentType: 'claude-code-sdk' },
+      ],
+    }));
+    await new Promise((r) => setTimeout(r, 25));
+    const snapRestored = bridge.getLiveActivitySessionsSnapshot();
+    expect(snapRestored.pendingQuestions?.map((q) => q.sessionName)).toEqual(['deck_pub_parent']);
+    expect(snapRestored.incognitoSessionNames).toBeUndefined();
+
+    // Child is NOT permanently marked incognito -> a new question after parent becomes public IS captured
+    daemonWs.emit('message', JSON.stringify({
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        eventId: 'evt-sub-after-3',
+        sessionId: 'deck_sub_manual_sub_real',
+        ts: Date.now(),
+        seq: 3,
+        epoch: 1,
+        type: 'ask.question',
+        payload: {
+          toolUseId: 'tool-sub-after-3',
+          questions: [{ header: 'After', question: 'New public child question?', options: [{ label: 'Yes (Recommended)' }] }],
+        },
+      },
+    }));
+    await new Promise((r) => setTimeout(r, 25));
+    expect(bridge.getLiveActivitySessionsSnapshot().pendingQuestions?.map((q) => q.sessionName)).toContain('deck_sub_manual_sub_real');
+
+    // 6. Reparenting that child under an incognito parent via subsession.sync clears its wait immediately
+    daemonWs.emit('message', JSON.stringify({
+      type: 'session_list',
+      sessions: [
+        { name: 'deck_priv_parent', project: 'Priv', label: 'Priv Parent', state: 'idle', agentType: 'codex-sdk', incognito: true },
+        { name: 'deck_pub_parent', project: 'Pub', label: 'Pub Parent', state: 'idle', agentType: 'claude-code-sdk' },
+      ],
+    }));
+    daemonWs.emit('message', JSON.stringify({
+      type: 'subsession.sync',
+      id: 'manual_sub_reparent',
+      label: 'Moved Sub',
+      parentSession: 'deck_pub_parent',
+      sessionType: 'codex-sdk',
+      state: 'permission',
+    }));
+    await new Promise((r) => setTimeout(r, 20));
+    daemonWs.emit('message', JSON.stringify({
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        eventId: 'evt-sub-move-1',
+        sessionId: 'deck_sub_manual_sub_reparent',
+        ts: Date.now(),
+        seq: 1,
+        epoch: 1,
+        type: 'ask.question',
+        payload: {
+          toolUseId: 'tool-sub-move-1',
+          questions: [{ header: 'Moved', question: 'Before reparent?', options: [{ label: 'Yes (Recommended)' }] }],
+        },
+      },
+    }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(bridge.getLiveActivitySessionsSnapshot().pendingQuestions?.map((q) => q.sessionName)).toContain('deck_sub_manual_sub_reparent');
+    daemonWs.emit('message', JSON.stringify({
+      type: 'subsession.sync',
+      id: 'manual_sub_reparent',
+      label: 'Moved Sub',
+      parentSession: 'deck_priv_parent',
+      sessionType: 'codex-sdk',
+      state: 'permission',
+    }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(bridge.getLiveActivitySessionsSnapshot().pendingQuestions?.map((q) => q.sessionName)).not.toContain('deck_sub_manual_sub_reparent');
+    expect(bridge.getLiveActivitySessionsSnapshot().incognitoSessionNames).toContain('deck_sub_manual_sub_reparent');
   });
 });

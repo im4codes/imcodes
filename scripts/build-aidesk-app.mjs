@@ -238,6 +238,7 @@ export function machoMinimumSystemVersion(path) {
 /** The agent's translation units and frameworks: written once, in aidesk-agent-build.json, so no second compile command can miss one. */
 export const AIDESK_AGENT_SOURCES = Object.freeze([...agentBuild.sources]);
 export const AIDESK_AGENT_FRAMEWORKS = Object.freeze([...agentBuild.frameworks]);
+export const AIDESK_AGENT_WEAK_FRAMEWORKS = Object.freeze([...(agentBuild.weakFrameworks ?? [])]);
 
 /**
  * The `clang++` arguments that build the agent. The release build and the tests that compile the agent themselves both use this, so a
@@ -260,6 +261,8 @@ export function aideskAgentCompileArgs({ arch, minimumSystemVersion, outPath, op
     ...AIDESK_AGENT_SOURCES.map((file) => join(source, file)),
     // Signature checks on helpers launched from the node's component store need Security.
     ...AIDESK_AGENT_FRAMEWORKS.flatMap((framework) => ['-framework', framework]),
+    // Weak-link optional newer frameworks (e.g. ScreenCaptureKit) so macOS 12.0–12.2 launches cleanly.
+    ...AIDESK_AGENT_WEAK_FRAMEWORKS.flatMap((framework) => ['-weak_framework', framework]),
     '-o', outPath,
   ];
 }

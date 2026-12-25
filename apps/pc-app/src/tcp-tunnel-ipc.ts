@@ -23,6 +23,9 @@ export const PC_APP_TCP_TUNNEL_MAX_TUNNELS = 32;
 export const PC_APP_TCP_TUNNEL_MAX_WS_BUFFERED_BYTES = 2 * 1024 * 1024;
 export const PC_APP_TCP_TUNNEL_MAX_WS_HARD_CAP_BYTES = 4 * 1024 * 1024;
 export const PC_APP_TCP_TUNNEL_MAX_SOCKET_WRITE_QUEUE_BYTES = 4 * 1024 * 1024;
+export const PC_APP_TCP_TUNNEL_STICKY_MIN_PORT = 1024;
+export const PC_APP_TCP_TUNNEL_MAX_PORT = 65535;
+export const PC_APP_TCP_TUNNEL_MAX_PREFERRED_PORTS = 16;
 const WS_CONNECT_TIMEOUT_MS = 10_000;
 const HALF_CLOSE_DRAIN_TIMEOUT_MS = 30_000;
 const BACKPRESSURE_RESUME_BYTES = Math.floor(PC_APP_TCP_TUNNEL_MAX_WS_BUFFERED_BYTES / 2);
@@ -222,6 +225,88 @@ interface LocalSocketEntry {
   closed: boolean;
 }
 
+function sanitizePreferredPorts(raw: unknown): number[] {
+  if (!Array.isArray(raw)) return [];
+  const out: number[] = [];
+  const seen = new Set<number>();
+  for (const item of raw) {
+    if (
+      typeof item !== 'number'
+      || !Number.isInteger(item)
+      || item < PC_APP_TCP_TUNNEL_STICKY_MIN_PORT
+      || item > PC_APP_TCP_TUNNEL_MAX_PORT
+      || seen.has(item)
+    ) {
+      continue;
+    }
+    seen.add(item);
+    out.push(item);
+    if (out.length >= PC_APP_TCP_TUNNEL_MAX_PREFERRED_PORTS) break;
+  }
+  return out;
+}
+
+async function bindLoopbackServer(
+  preferredPorts: number[],
+  shouldAbort: () => boolean,
+): Promise<{ server: net.Server; localPort: number }> {
+  const candidates = [...preferredPorts, 0];
+  let lastError: Error | null = null;
+  for (const port of candidates) {
+    if (shouldAbort()) {
+      throw new Error('tunnel_aborted');
+    }
+    const server = net.createServer({ allowHalfOpen: true });
+    try {
+      const localPort = await new Promise<number>((resolve, reject) => {
+        let settled = false;
+        const onError = (err: Error) => {
+          if (settled) return;
+          settled = true;
+          reject(err);
+        };
+        server.once('error', onError);
+        server.listen({ host: '127.0.0.1', port }, () => {
+          server.removeListener('error', onError);
+          if (settled) return;
+          const addr = server.address();
+          if (!addr || typeof addr === 'string' || addr.port <= 0) {
+            settled = true;
+            reject(new Error('loopback_listen_failed'));
+            return;
+          }
+          settled = true;
+          resolve(addr.port);
+        });
+      });
+      if (shouldAbort()) {
+        await new Promise<void>((resolve) => {
+          try {
+            server.close(() => resolve());
+          } catch {
+            resolve();
+          }
+        });
+        throw new Error('tunnel_aborted');
+      }
+      return { server, localPort };
+    } catch (err) {
+      lastError = err instanceof Error ? err : new Error(String(err));
+      await new Promise<void>((resolve) => {
+        try {
+          server.close(() => resolve());
+        } catch {
+          resolve();
+        }
+      });
+      if (lastError.message === 'tunnel_aborted' || port === 0) {
+        throw lastError;
+      }
+    }
+  }
+  throw lastError ?? new Error('loopback_listen_failed');
+}
+
 interface ActiveTunnel {
   tunnelId: string;
   state: 'pending' | 'active';
@@ -229,7 +314,7 @@ interface ActiveTunnel {
   openGeneration: number;
   openOrigin: string;
   openSender: unknown;
-  server: net.Server;
+  server: net.Server | null;
   ws: TcpTunnelWebSocketLike | null;
   sockets: Map<number, LocalSocketEntry>;
   nextConnId: number;
@@ -405,6 +490,10 @@ export function createPcAppTcpTunnelController(
     }
 
     await new Promise<void>((resolve) => {
+      if (!tunnel.server) {
+        resolve();
+        return;
+      }
       try {
         (tunnel.server as { closeAllConnections?: () => void }).closeAllConnections?.();
         tunnel.server.close(() => resolve());
@@ -489,8 +578,11 @@ export function createPcAppTcpTunnelController(
       throw new Error('invalid_tunnel_ws_url');
     }
 
+    const rawPreferredPorts =
+      request && typeof request === 'object' ? (request as { preferredPorts?: unknown }).preferredPorts : undefined;
+    const preferredPorts = sanitizePreferredPorts(rawPreferredPorts);
+
     const tunnelId = randomUUID();
-    const server = net.createServer({ allowHalfOpen: true });
     const openGeneration = navigationGeneration;
     const tunnel: ActiveTunnel = {
       tunnelId,
@@ -499,14 +591,14 @@ export function createPcAppTcpTunnelController(
       openGeneration,
       openOrigin: activeOrigin,
       openSender: event.sender,
-      server,
+      server: null,
       ws: null,
       sockets: new Map(),
       nextConnId: 1,
       closed: false,
     };
 
-    // Register BEFORE creating WS / calling server.listen so closeAll / dispose / capacity
+    // Register BEFORE creating WS / binding so closeAll / dispose / capacity
     // see pending handshakes synchronously.
     tunnels.set(tunnelId, tunnel);
 
@@ -554,15 +646,16 @@ export function createPcAppTcpTunnelController(
         resolve(tunnel.localPort);
       };
 
-      server.on('error', (err) => {
-        if (!settled) {
-          fail(err instanceof Error ? err : new Error(String(err)));
-        } else {
-          void teardownTunnel(tunnelId, 'loopback_server_error', true);
-        }
-      });
+      const wireServerHandlers = (server: net.Server) => {
+        server.on('error', (err) => {
+          if (!settled) {
+            fail(err instanceof Error ? err : new Error(String(err)));
+          } else {
+            void teardownTunnel(tunnelId, 'loopback_server_error', true);
+          }
+        });
 
-      server.on('connection', (socket) => {
+        server.on('connection', (socket) => {
         if (
           tunnel.closed
           || tunnel.state !== 'active'
@@ -684,6 +777,7 @@ export function createPcAppTcpTunnelController(
           abortLocalSocketEntry(tunnel, entry, true);
         });
       });
+      };
 
       const handleIncomingParsed = (parsed: { op: number; connId: number; payload: Uint8Array }) => {
         if (parsed.op === PC_APP_TCP_TUNNEL_OP.PING) {
@@ -798,29 +892,27 @@ export function createPcAppTcpTunnelController(
         },
       });
 
-      try {
-        server.listen({ host: '127.0.0.1', port: 0 }, () => {
-          const addr = server.address();
-          if (!addr || typeof addr === 'string' || addr.port <= 0) {
-            fail(new Error('loopback_listen_failed'));
-            return;
+      void bindLoopbackServer(
+        preferredPorts,
+        () => settled || tunnel.closed || disposed || navigationGeneration !== openGeneration,
+      ).then(({ server, localPort }) => {
+        if (settled || tunnel.closed || disposed || navigationGeneration !== openGeneration) {
+          try {
+            server.close();
+          } catch {
+            // ignore
           }
-          if (tunnel.closed || disposed || navigationGeneration !== openGeneration) {
-            try {
-              server.close();
-            } catch {
-              // ignore
-            }
-            fail(new Error('tunnel_aborted'));
-            return;
-          }
-          tunnel.localPort = addr.port;
-          serverReady = true;
-          succeedIfReady();
-        });
-      } catch (err) {
+          fail(new Error('tunnel_aborted'));
+          return;
+        }
+        tunnel.server = server;
+        tunnel.localPort = localPort;
+        wireServerHandlers(server);
+        serverReady = true;
+        succeedIfReady();
+      }).catch((err) => {
         fail(err instanceof Error ? err : new Error(String(err)));
-      }
+      });
     }).catch(async (err) => {
       await teardownTunnel(tunnelId, err instanceof Error ? err.message : 'open_failed', false);
       throw err;

@@ -7,6 +7,7 @@ import { NATIVE_COMPILE_TEST_TIMEOUT_MS } from './support/native-exec.js';
 
 import {
   AIDESK_AGENT_FRAMEWORKS,
+  AIDESK_AGENT_WEAK_FRAMEWORKS,
   AIDESK_AGENT_SOURCES,
   AIDESK_APP_NAME,
   AIDESK_ARCHITECTURES,
@@ -367,6 +368,12 @@ describe('the aiDesk agent has one list of sources', () => {
     for (const framework of AIDESK_AGENT_FRAMEWORKS) {
       expect(args.slice(args.indexOf('-framework')).join(' ')).toContain(`-framework ${framework}`);
     }
+    for (const weakFramework of AIDESK_AGENT_WEAK_FRAMEWORKS) {
+      expect(args.join(' ')).toContain(`-weak_framework ${weakFramework}`);
+      expect(args.join(' ')).not.toContain(`-framework ${weakFramework}`);
+    }
+    expect(AIDESK_AGENT_FRAMEWORKS).toContain('ImageIO');
+    expect(AIDESK_AGENT_WEAK_FRAMEWORKS).toContain('ScreenCaptureKit');
     expect(args.slice(-2)).toEqual(['-o', '/out/agent']);
   });
 

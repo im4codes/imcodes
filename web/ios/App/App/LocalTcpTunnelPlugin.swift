@@ -4,8 +4,9 @@ import Network
 import UIKit
 
 /// Native Capacitor L4 TCP loopback tunnel plugin for iOS.
-/// Binds a loopback-only NWListener on 127.0.0.1:0 and multiplexes raw TCP
-/// connections over a binary WebSocket matching shared/local-tcp-tunnel.ts:
+/// Binds a loopback-only NWListener on 127.0.0.1 (trying optional sticky preferredPorts
+/// before falling back to ephemeral port 0) and multiplexes raw TCP connections over a
+/// binary WebSocket matching shared/local-tcp-tunnel.ts:
 ///   [op: u8][connId: u32be][payload...]
 @objc(LocalTcpTunnelPlugin)
 public class LocalTcpTunnelPlugin: CAPPlugin, CAPBridgedPlugin {
@@ -109,6 +110,9 @@ public class LocalTcpTunnelPlugin: CAPPlugin, CAPBridgedPlugin {
             return
         }
 
+        let rawPreferredPorts = call.getArray("preferredPorts") ?? []
+        let preferredPorts = LocalTcpTunnelSession.sanitizePreferredPorts(rawPreferredPorts)
+
         let tunnelId = UUID().uuidString.lowercased()
         let session: LocalTcpTunnelSession
 
@@ -130,7 +134,8 @@ public class LocalTcpTunnelPlugin: CAPPlugin, CAPBridgedPlugin {
         }
         session = LocalTcpTunnelSession(
             tunnelId: tunnelId,
-            wsUrl: validatedUrl
+            wsUrl: validatedUrl,
+            preferredPorts: preferredPorts
         ) { [weak self] closedTunnelId, reason in
             self?.handleUnexpectedTunnelClosed(tunnelId: closedTunnelId, reason: reason)
         }
@@ -290,7 +295,45 @@ private final class LocalTcpTunnelSession: NSObject {
     static let maxClientFrameBytes = headerBytes + maxChunkBytes
     static let maxStreamsPerSession = 64
     static let maxSocketWriteQueueBytes = 4 * 1024 * 1024
+    static let stickyMinPort = 1024
+    static let maxPort = 65535
+    static let maxPreferredPorts = 16
     static let connectTimeoutSeconds: TimeInterval = 10.0
+
+    static func sanitizePreferredPorts(_ raw: [Any]) -> [UInt16] {
+        var result: [UInt16] = []
+        var seen = Set<UInt16>()
+        for item in raw {
+            let number: NSNumber
+            if let num = item as? NSNumber {
+                number = num
+            } else if let intVal = item as? Int {
+                number = NSNumber(value: intVal)
+            } else {
+                continue
+            }
+            if CFGetTypeID(number) == CFBooleanGetTypeID() {
+                continue
+            }
+            let doubleVal = number.doubleValue
+            if !doubleVal.isFinite || floor(doubleVal) != doubleVal {
+                continue
+            }
+            if doubleVal < Double(stickyMinPort) || doubleVal > Double(maxPort) {
+                continue
+            }
+            let port = UInt16(doubleVal)
+            if seen.contains(port) {
+                continue
+            }
+            seen.insert(port)
+            result.append(port)
+            if result.count >= maxPreferredPorts {
+                break
+            }
+        }
+        return result
+    }
     static let halfCloseDrainTimeoutSeconds: TimeInterval = 30.0
     static let pingIntervalSeconds: TimeInterval = 30.0
 
@@ -357,6 +400,9 @@ private final class LocalTcpTunnelSession: NSObject {
 
     let tunnelId: String
     private let wsUrl: URL
+    private let preferredPorts: [UInt16]
+    private var candidatePorts: [UInt16] = [0]
+    private var candidateIndex = 0
     private let onUnexpectedClosed: (String, String) -> Void
     private let queue: DispatchQueue
 
@@ -394,10 +440,13 @@ private final class LocalTcpTunnelSession: NSObject {
     init(
         tunnelId: String,
         wsUrl: URL,
+        preferredPorts: [UInt16] = [],
         onUnexpectedClosed: @escaping (String, String) -> Void
     ) {
         self.tunnelId = tunnelId
         self.wsUrl = wsUrl
+        self.preferredPorts = preferredPorts
+        self.candidatePorts = preferredPorts + [0]
         self.onUnexpectedClosed = onUnexpectedClosed
         self.queue = DispatchQueue(label: "com.im.codes.LocalTcpTunnel.\(tunnelId)")
         super.init()
@@ -487,53 +536,9 @@ private final class LocalTcpTunnelSession: NSObject {
                 return
             }
 
-            let tcpOptions = NWProtocolTCP.Options()
-            tcpOptions.noDelay = true
-            let params = NWParameters(tls: nil, tcp: tcpOptions)
-            params.allowLocalEndpointReuse = true
-            params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
-
-            let listener: NWListener
-            do {
-                listener = try NWListener(using: params)
-            } catch {
-                self.closeOnQueue(reason: "loopback_bind_failed", notifyUnexpected: false)
-                completion(.failure(error))
-                return
-            }
-
-            self.listener = listener
+            self.candidatePorts = self.preferredPorts + [0]
+            self.candidateIndex = 0
             self.openCompletion = completion
-
-            listener.stateUpdateHandler = { [weak self, weak listener] state in
-                guard let self = self else { return }
-                switch state {
-                case .ready:
-                    if let port = listener?.port?.rawValue, port > 0 {
-                        self.boundPort = port
-                        self.listenerReady = true
-                        self.completePendingOpenIfReady()
-                    } else {
-                        self.failPendingOpen(TunnelSessionError.message("loopback_port_unavailable"))
-                    }
-                case .failed(let error):
-                    if self.openedSuccessfully {
-                        self.closeOnQueue(reason: "loopback_server_error", notifyUnexpected: true)
-                    } else {
-                        self.failPendingOpen(error)
-                    }
-                case .cancelled:
-                    if self.openedSuccessfully && !self._isClosed {
-                        self.closeOnQueue(reason: "loopback_server_closed", notifyUnexpected: true)
-                    }
-                default:
-                    break
-                }
-            }
-
-            listener.newConnectionHandler = { [weak self] connection in
-                self?.handleIncomingConnection(connection)
-            }
 
             let timeoutItem = DispatchWorkItem { [weak self] in
                 self?.failPendingOpen(TunnelSessionError.message("tunnel_connect_timeout"))
@@ -549,10 +554,103 @@ private final class LocalTcpTunnelSession: NSObject {
             self.urlSession = session
             self.wsTask = wsTask
 
-            listener.start(queue: self.queue)
+            self.startNextCandidateListener()
             wsTask.resume()
             self.receiveNextWsMessage()
         }
+    }
+
+    private func resetListenerStateAndCancel(_ listener: NWListener?) {
+        self.listenerReady = false
+        self.boundPort = 0
+        if let listener = listener {
+            listener.stateUpdateHandler = nil
+            listener.newConnectionHandler = nil
+            listener.cancel()
+            if self.listener === listener {
+                self.listener = nil
+            }
+        }
+    }
+
+    private func startNextCandidateListener(lastError: Error? = nil) {
+        self.listenerReady = false
+        self.boundPort = 0
+        guard !self._isClosed, !self.openedSuccessfully else {
+            return
+        }
+        guard self.candidateIndex < self.candidatePorts.count else {
+            self.failPendingOpen(lastError ?? TunnelSessionError.message("loopback_bind_failed"))
+            return
+        }
+
+        let candidate = self.candidatePorts[self.candidateIndex]
+        self.candidateIndex += 1
+
+        let tcpOptions = NWProtocolTCP.Options()
+        tcpOptions.noDelay = true
+        let params = NWParameters(tls: nil, tcp: tcpOptions)
+        params.allowLocalEndpointReuse = true
+        let endpointPort: NWEndpoint.Port = (candidate == 0)
+            ? .any
+            : (NWEndpoint.Port(rawValue: candidate) ?? .any)
+        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: endpointPort)
+
+        let listener: NWListener
+        do {
+            listener = try NWListener(using: params)
+        } catch {
+            if candidate != 0 && self.candidateIndex < self.candidatePorts.count {
+                self.startNextCandidateListener(lastError: error)
+            } else {
+                self.failPendingOpen(error)
+            }
+            return
+        }
+
+        self.listener = listener
+
+        listener.stateUpdateHandler = { [weak self, weak listener] state in
+            guard let self = self, let listener = listener, self.listener === listener else { return }
+            switch state {
+            case .ready:
+                if let port = listener.port?.rawValue, port > 0 {
+                    self.boundPort = port
+                    self.listenerReady = true
+                    self.completePendingOpenIfReady()
+                } else if candidate != 0 && self.candidateIndex < self.candidatePorts.count {
+                    self.resetListenerStateAndCancel(listener)
+                    self.startNextCandidateListener(lastError: TunnelSessionError.message("loopback_port_unavailable"))
+                } else {
+                    self.failPendingOpen(TunnelSessionError.message("loopback_port_unavailable"))
+                }
+            case .failed(let error):
+                if self.openedSuccessfully {
+                    self.closeOnQueue(reason: "loopback_server_error", notifyUnexpected: true)
+                } else if candidate != 0 && self.candidateIndex < self.candidatePorts.count {
+                    self.resetListenerStateAndCancel(listener)
+                    self.startNextCandidateListener(lastError: error)
+                } else {
+                    self.failPendingOpen(error)
+                }
+            case .cancelled:
+                if self.openedSuccessfully && !self._isClosed {
+                    self.closeOnQueue(reason: "loopback_server_closed", notifyUnexpected: true)
+                }
+            default:
+                break
+            }
+        }
+
+        listener.newConnectionHandler = { [weak self, weak listener] connection in
+            guard let self = self, let listener = listener, self.listener === listener else {
+                connection.forceCancel()
+                return
+            }
+            self.handleIncomingConnection(connection)
+        }
+
+        listener.start(queue: self.queue)
     }
 
     func close(reason: String, notifyUnexpected: Bool, completion: (() -> Void)? = nil) {
@@ -566,7 +664,7 @@ private final class LocalTcpTunnelSession: NSObject {
     }
 
     private func completePendingOpenIfReady() {
-        guard !self.isClosed, self.listenerReady, self.wsReady, self.boundPort > 0 else {
+        guard !self.isClosed, self.listener != nil, self.listenerReady, self.wsReady, self.boundPort > 0 else {
             return
         }
         guard let completion = self.openCompletion else {
@@ -954,10 +1052,7 @@ private final class LocalTcpTunnelSession: NSObject {
         }
         streams.removeAll()
 
-        listener?.stateUpdateHandler = nil
-        listener?.newConnectionHandler = nil
-        listener?.cancel()
-        listener = nil
+        resetListenerStateAndCancel(listener)
 
         let task = wsTask
         wsTask = nil

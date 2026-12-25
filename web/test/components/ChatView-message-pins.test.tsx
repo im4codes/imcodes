@@ -161,14 +161,16 @@ describe('ChatView message pin action', () => {
     );
     const titlebar = container.querySelector('.chat-titlebar');
     const trigger = screen.getByTestId('message-pins-trigger');
+    const deliverablesTrigger = screen.getByTestId('deliverables-trigger');
     const usageButton = screen.getByLabelText('sessionUsage.open');
     expect(titlebar).not.toBeNull();
-    expect(titlebar!.children).toHaveLength(5);
+    expect(titlebar!.children).toHaveLength(6);
     expect(titlebar!.children[0]?.querySelector('[aria-label="Aa"]')).toBeTruthy();
     expect(titlebar!.children[1]?.classList.contains('chat-theme-toggle-btn')).toBe(true);
     expect(titlebar!.children[2]?.querySelector('.session-repo-branch-summary')).toBeTruthy();
     expect(titlebar!.children[3]).toBe(trigger.closest('.message-pins-bar'));
-    expect(titlebar!.children[4]).toBe(usageButton);
+    expect(titlebar!.children[4]).toBe(deliverablesTrigger.closest('.deliverables-bar'));
+    expect(titlebar!.children[5]).toBe(usageButton);
     expect(usageButton.classList.contains('chat-session-usage-btn')).toBe(true);
     expect(usageButton.getAttribute('title')).toBe('sessionUsage.open');
     expect(trigger.textContent).toBe('📌0/0');

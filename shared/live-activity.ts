@@ -7,6 +7,8 @@ import { HERMES_AGENT_PROVIDER_ID } from './hermes-agent.js';
 import { TRAE_CLI_PROVIDER_ID } from './trae-cli.js';
 import { DOUBAO_CLI_PROVIDER_ID } from './doubao-cli.js';
 import {
+  ASK_QUESTION_PUSH_RECOMMENDED_ANSWER_MAX_BYTES,
+  ASK_QUESTION_PUSH_TOOL_USE_ID_MAX_CHARS,
   isSubSessionName,
   LIVE_ACTIVITY_STAGE_WORKING,
   LIVE_ACTIVITY_STAGE_AUDITING,
@@ -19,6 +21,7 @@ import {
   VALID_LIVE_ACTIVITY_STAGES,
   type LiveActivityStage,
   type LiveActivityItem,
+  type LiveActivityPendingAsk,
   type LiveActivityContentState,
   type PushNotificationType,
 } from './push-notifications.js';
@@ -88,6 +91,10 @@ export const MAX_LIVE_ACTIVITY_SERVER_NAME_LENGTH = 32;
 export const MAX_LIVE_ACTIVITY_ID_LENGTH = 160;
 export const MAX_LIVE_ACTIVITY_LABEL_LENGTH = 80;
 export const MAX_LIVE_ACTIVITY_URGENT_PROMPT_LENGTH = 200;
+export const MAX_LIVE_ACTIVITY_PENDING_ASK_ANSWER_LENGTH = 120;
+export const MAX_LIVE_ACTIVITY_PENDING_ASK_LABEL_LENGTH = 64;
+export const MAX_LIVE_ACTIVITY_PENDING_ASK_QUESTION_LENGTH = 160;
+export const MAX_LIVE_ACTIVITY_PENDING_ASK_TITLE_LENGTH = 80;
 
 export {
   LIVE_ACTIVITY_STAGE_WORKING,
@@ -99,8 +106,67 @@ export {
   VALID_LIVE_ACTIVITY_STAGES,
   type LiveActivityStage,
   type LiveActivityItem,
+  type LiveActivityPendingAsk,
   type LiveActivityContentState,
 };
+
+const liveActivityUtf8Encoder = new TextEncoder();
+
+/**
+ * Validate and normalize a Live Activity `pendingAsk` payload.
+ * Never truncates `recommendedAnswer`: if the answer exceeds length or byte
+ * limits, returns `undefined` so a partial/corrupted answer is never submitted.
+ */
+export function sanitizeLiveActivityPendingAsk(raw: unknown): LiveActivityPendingAsk | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const serverId = typeof obj.serverId === 'string' ? obj.serverId.trim() : '';
+  const sessionName = typeof obj.sessionName === 'string' ? obj.sessionName.trim() : '';
+  const toolUseId = typeof obj.toolUseId === 'string' ? obj.toolUseId.trim() : '';
+  const userId = typeof obj.userId === 'string' ? obj.userId.trim() : '';
+  const rawOrigin = typeof obj.serverOrigin === 'string' ? obj.serverOrigin.trim() : '';
+  const replyAuth = typeof obj.replyAuth === 'string' ? obj.replyAuth.trim() : '';
+  const recommendedAnswer = typeof obj.recommendedAnswer === 'string' ? obj.recommendedAnswer.trim() : '';
+  if (!serverId || !sessionName || !toolUseId || !userId || !rawOrigin || !replyAuth || !recommendedAnswer) {
+    return undefined;
+  }
+  if (toolUseId.length > ASK_QUESTION_PUSH_TOOL_USE_ID_MAX_CHARS) return undefined;
+  if (
+    recommendedAnswer.length > MAX_LIVE_ACTIVITY_PENDING_ASK_ANSWER_LENGTH
+    || liveActivityUtf8Encoder.encode(recommendedAnswer).length > ASK_QUESTION_PUSH_RECOMMENDED_ANSWER_MAX_BYTES
+  ) {
+    return undefined;
+  }
+  let serverOrigin: string;
+  try {
+    const parsed = new URL(rawOrigin);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return undefined;
+    serverOrigin = parsed.origin;
+  } catch {
+    return undefined;
+  }
+  const recommendedLabel = typeof obj.recommendedLabel === 'string' && obj.recommendedLabel.trim()
+    ? sliceUtf16Safe(obj.recommendedLabel.replace(/\s+/g, ' ').trim(), MAX_LIVE_ACTIVITY_PENDING_ASK_LABEL_LENGTH)
+    : undefined;
+  const question = typeof obj.question === 'string' && obj.question.trim()
+    ? sliceUtf16Safe(obj.question.replace(/\s+/g, ' ').trim(), MAX_LIVE_ACTIVITY_PENDING_ASK_QUESTION_LENGTH)
+    : undefined;
+  const title = typeof obj.title === 'string' && obj.title.trim()
+    ? sliceUtf16Safe(obj.title.replace(/\s+/g, ' ').trim(), MAX_LIVE_ACTIVITY_PENDING_ASK_TITLE_LENGTH)
+    : undefined;
+  return {
+    serverId,
+    sessionName,
+    toolUseId,
+    userId,
+    serverOrigin,
+    replyAuth,
+    recommendedAnswer,
+    ...(recommendedLabel ? { recommendedLabel } : {}),
+    ...(question ? { question } : {}),
+    ...(title ? { title } : {}),
+  };
+}
 
 /**
  * Normalize an optional non-negative Live Activity counter (for example 24h `completedCount`),
@@ -144,6 +210,10 @@ export interface LiveActivityPendingQuestionLike {
   sessionName: string;
   suppressedAuto?: boolean;
   questions?: ReadonlyArray<{ header?: string | null; question?: string | null }>;
+  toolUseId?: string | null;
+  recommendedAnswer?: string | null;
+  recommendedLabel?: string | null;
+  title?: string | null;
 }
 
 export interface LiveActivityActiveBrainLike {
@@ -688,6 +758,12 @@ export interface LiveActivityProjectionResult {
   attentionDetail?: string;
   /** User-actionable prompt text from pending questions or permission waits only (never rework/internal task states). */
   urgentPrompt?: string;
+  /** Identifies the exact session/source that produced `urgentPrompt` so `pendingAsk` never mismatches another session. */
+  urgentPromptTarget?: {
+    serverId?: string;
+    sessionName: string;
+    kind: 'question' | 'permission';
+  };
 }
 
 /**
@@ -933,7 +1009,9 @@ export function buildLiveActivityProjection(
 
   let waitingSessionCount = 0;
   let firstQuestionDetail: string | undefined;
+  let firstQuestionTarget: { serverId?: string; sessionName: string } | undefined;
   let firstPermissionDetail: string | undefined;
+  let firstPermissionTarget: { serverId?: string; sessionName: string } | undefined;
   for (const q of params.pendingQuestions) {
     if (!q.sessionName) continue;
     const scopedServerId = cleanLiveActivityItemId(q.serverId) ?? cleanLiveActivityItemId(selectedServerId);
@@ -970,6 +1048,10 @@ export function buildLiveActivityProjection(
       );
       if (!firstQuestionDetail && questionPromptDetail) {
         firstQuestionDetail = questionPromptDetail;
+        firstQuestionTarget = {
+          ...(scopedServerId ? { serverId: scopedServerId } : {}),
+          sessionName: q.sessionName,
+        };
       }
       const serverName = resolveServerName(q.serverName ?? main.serverName, scopedServerId);
       fullItems.push(
@@ -989,6 +1071,10 @@ export function buildLiveActivityProjection(
     }
     if (!firstQuestionDetail && legacyQuestionDetail) {
       firstQuestionDetail = legacyQuestionDetail;
+      firstQuestionTarget = {
+        ...(scopedServerId ? { serverId: scopedServerId } : {}),
+        sessionName: q.sessionName,
+      };
     }
     const sub = lookupSub(q.sessionName, scopedServerId);
     const serverName = resolveServerName(q.serverName ?? sub?.serverName, scopedServerId);
@@ -1027,6 +1113,10 @@ export function buildLiveActivityProjection(
     const permissionPromptDetail = formatLiveActivityMainDetail(session.detail, session.detailKind, undefined, options?.locale);
     if (!firstPermissionDetail && permissionPromptDetail) {
       firstPermissionDetail = permissionPromptDetail;
+      firstPermissionTarget = {
+        ...(scopedServerId ? { serverId: scopedServerId } : {}),
+        sessionName: session.name,
+      };
     }
     const startedAt = normalizeLiveActivityEpochMs(session.startedAt);
     const serverName = resolveServerName(session.serverName, scopedServerId);
@@ -1162,6 +1252,11 @@ export function buildLiveActivityProjection(
     )?.detail
     ?? firstQuestionDetail;
   const urgentPrompt = firstQuestionDetail ?? firstPermissionDetail;
+  const urgentPromptTarget = firstQuestionDetail && firstQuestionTarget
+    ? { ...firstQuestionTarget, kind: 'question' as const }
+    : (firstPermissionDetail && firstPermissionTarget
+        ? { ...firstPermissionTarget, kind: 'permission' as const }
+        : undefined);
 
   return {
     activeItems: fullItems.slice(0, MAX_LIVE_ACTIVITY_ACTIVE_ITEMS),
@@ -1177,6 +1272,7 @@ export function buildLiveActivityProjection(
     ...(attentionItem ? { attentionItem } : {}),
     ...(attentionDetail ? { attentionDetail } : {}),
     ...(urgentPrompt ? { urgentPrompt } : {}),
+    ...(urgentPromptTarget ? { urgentPromptTarget } : {}),
   };
 }
 

@@ -199,7 +199,7 @@ import { attachmentDownloadId } from '../attachment-refs.js';
 import { formatTransferBytes, formatTransferDuration } from '../util/transfer-format.js';
 import { DIRECT_FILE_TRANSFER_ERROR } from '@shared/direct-file-transfer.js';
 import { SUBSESSION_CREATED_BATCH_MSG } from '@shared/scale-limits.js';
-import { getPcAppBridge, isAndroidDevice, isNativeMacDesktop, isPcAppInlineVoiceSupported, type PcAppLocalNodeStatus, type PcAppVoiceInputDevice } from '../native-platform.js';
+import { getPcAppBridge, isAndroidDevice, isNativeMacDesktop, isPcAppInlineVoiceSupported, isPcAppVoicePermissionsGranted, type PcAppLocalNodeStatus, type PcAppVoiceInputDevice } from '../native-platform.js';
 import { setBackgroundTransferKeepAliveLabels } from '../background-transfer-keepalive.js';
 import { getUploadBackgroundEpoch, isUploadEnvironmentSuspended, subscribeToNativeUploadResume } from '../upload-suspend-wait.js';
 import {
@@ -1124,6 +1124,8 @@ interface Props {
   timelineSettledQueuedIds?: ReadonlySet<string>;
   /** Mobile: open full-screen file browser overlay. */
   mobileFileBrowserOpen?: boolean;
+  /** Mobile: optional starting directory when revealing a deliverable folder. */
+  mobileFileBrowserInitialPath?: string | null;
   onMobileFileBrowserClose?: () => void;
   /** Open Controlled Nodes management (passed through to FileBrowser / DocShareDialog). */
   onOpenNodeGroups?: () => void;
@@ -4040,7 +4042,7 @@ const ComposerDesktopVoiceTrigger = memo(function ComposerDesktopVoiceTrigger({
   );
 });
 
-export function SessionControls({ ws, activeSession, connected: connectedProp, inputRef, onAfterAction, onErrorToast, onSuccessToast, onOpenTaskConsole, onStopProject, onRenameSession, onSettings, onOpenVoiceHotwordsSettings, onShareSession, sessionPinned = false, stopBlockedByPinned = false, onToggleSessionPin, subSessionId, sessionDisplayName, quickData, detectedModel, hideShortcuts, hideWorkflowControls = false, onSend, onRemoveOptimisticMessage, onSendFailed, onSubRestart, onSubNew, onSubStop, activeThinking = false, activeTransportTurn = false, transportTimelineEvents, timelineSettledQueuedIds: timelineSettledQueuedIdsProp, mobileFileBrowserOpen, onMobileFileBrowserClose, onOpenNodeGroups, sessions, subSessions, serverId, serverName, onOpenRemoteDesktop, fileDropTargetRef, quotes, onRemoveQuote, taskQuote, onRemoveTaskQuote, pendingPrefillText, onPendingPrefillApplied, pendingSharedUpload, onPendingSharedUploadConsumed, pendingVoiceOpenNonce, onPendingVoiceOpenConsumed, compact, keyboardActive, onQuickOpenChange, onOverlayOpenChange, onTransportConfigSaved, onSessionSaved, getLatestSession, onSessionSwitchCommit, onOpenCcPresetManager, onVersionSensitiveAction, onComposerTextChange, canManageFileShares = true }: Props) {
+export function SessionControls({ ws, activeSession, connected: connectedProp, inputRef, onAfterAction, onErrorToast, onSuccessToast, onOpenTaskConsole, onStopProject, onRenameSession, onSettings, onOpenVoiceHotwordsSettings, onShareSession, sessionPinned = false, stopBlockedByPinned = false, onToggleSessionPin, subSessionId, sessionDisplayName, quickData, detectedModel, hideShortcuts, hideWorkflowControls = false, onSend, onRemoveOptimisticMessage, onSendFailed, onSubRestart, onSubNew, onSubStop, activeThinking = false, activeTransportTurn = false, transportTimelineEvents, timelineSettledQueuedIds: timelineSettledQueuedIdsProp, mobileFileBrowserOpen, mobileFileBrowserInitialPath, onMobileFileBrowserClose, onOpenNodeGroups, sessions, subSessions, serverId, serverName, onOpenRemoteDesktop, fileDropTargetRef, quotes, onRemoveQuote, taskQuote, onRemoveTaskQuote, pendingPrefillText, onPendingPrefillApplied, pendingSharedUpload, onPendingSharedUploadConsumed, pendingVoiceOpenNonce, onPendingVoiceOpenConsumed, compact, keyboardActive, onQuickOpenChange, onOverlayOpenChange, onTransportConfigSaved, onSessionSaved, getLatestSession, onSessionSwitchCommit, onOpenCcPresetManager, onVersionSensitiveAction, onComposerTextChange, canManageFileShares = true }: Props) {
   const latestActiveSessionRef = useRef<SessionInfo | null | undefined>(activeSession);
   latestActiveSessionRef.current = activeSession;
   const resolveLiveSession = useCallback(
@@ -11181,7 +11183,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           restoreCaret: typeof document !== 'undefined' && document.activeElement === divRef.current,
         });
         const trimmedErr = err?.trim() ?? '';
-        if (trimmedErr && /permission_denied|not-allowed/i.test(trimmedErr)) {
+        if (trimmedErr && VoiceInput.isVoicePermissionErrorText(trimmedErr)) {
           setInlineVoicePermissionTarget(VoiceInput.getPcAppPermissionDeniedTarget?.() ?? 'mic');
         } else if (trimmedErr) {
           showSendWarning(formatInlineVoiceError(trimmedErr, t));
@@ -11254,16 +11256,33 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const handleQuickGrantVoicePermission = useCallback(async () => {
     const bridge = getPcAppBridge();
     if (!bridge?.voice) return;
-    const perms = await bridge.voice.requestPermissions?.().catch(() => null);
-    if (perms && perms.mic === 'granted' && (perms.speech === 'granted' || perms.speech === 'unavailable')) {
-      setInlineVoicePermissionTarget(null);
-      VoiceInput.clearPcAppPermissionDeniedTarget?.();
-      startInlineVoice();
+    const before = typeof bridge.voice.getPermissions === 'function'
+      ? await bridge.voice.getPermissions().catch(() => null)
+      : null;
+    const canPrompt = Boolean(
+      before && (before.mic === 'not-determined' || before.speech === 'not-determined'),
+    );
+    if (canPrompt) {
+      const after = await bridge.voice.requestPermissions?.().catch(() => null);
+      if (isPcAppVoicePermissionsGranted(after)) {
+        setInlineVoicePermissionTarget(null);
+        VoiceInput.clearPcAppPermissionDeniedTarget?.();
+        startInlineVoice();
+        return;
+      }
+      const target: 'microphone' | 'speech' = after?.mic !== 'granted'
+        ? 'microphone'
+        : (inlineVoicePermissionTarget === 'speech' || (after?.speech !== 'granted' && after?.speech !== 'unavailable')
+            ? 'speech'
+            : 'microphone');
+      await bridge.voice.openPrivacySettings?.(target).catch(() => false);
       return;
     }
-    const target: 'microphone' | 'speech' = perms?.mic !== 'granted'
-      ? 'microphone'
-      : (inlineVoicePermissionTarget === 'speech' || perms?.speech !== 'granted' ? 'speech' : 'microphone');
+    const target: 'microphone' | 'speech' = before?.mic !== 'granted'
+      ? (inlineVoicePermissionTarget === 'speech' ? 'speech' : 'microphone')
+      : (inlineVoicePermissionTarget === 'speech' || (before?.speech !== 'granted' && before?.speech !== 'unavailable')
+          ? 'speech'
+          : 'microphone');
     await bridge.voice.openPrivacySettings?.(target).catch(() => false);
   }, [inlineVoicePermissionTarget, startInlineVoice]);
 
@@ -15941,6 +15960,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           <button class="fb-close" onClick={onMobileFileBrowserClose}>✕</button>
         </div>
           <FileBrowser
+            key={mobileFileBrowserInitialPath ? `mobile-reveal:${mobileFileBrowserInitialPath}` : 'mobile-default'}
             ws={ws}
             serverId={serverId}
             sessionName={activeSession.name}
@@ -15949,7 +15969,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             canShare={canManageFileShares && !isShareScopedSession}
             mode="file-multi"
           layout="panel"
-          initialPath={activeSession.projectDir ?? '~'}
+          initialPath={mobileFileBrowserInitialPath ?? activeSession.projectDir ?? '~'}
           changesRootPath={activeSession.projectDir ?? undefined}
           hideFooter={false}
           onConfirm={(paths) => {

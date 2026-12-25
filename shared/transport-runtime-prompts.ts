@@ -123,5 +123,5 @@ export function buildGeneratedImageReportingPrompt(): string {
  * outside user-authored prompt caps.
  */
 export function buildFilePathReportingPrompt(): string {
-  return `${buildFileOutputContract()}\n${buildCloudDocOutputContract()}\n${buildRemoteDesktopOutputContract()}`;
+  return `${buildFileOutputContract()}\n${buildCloudDocOutputContract()}\n${buildRemoteDesktopOutputContract()}\nCall record_deliverable for final user-facing videos, docs, images, bundles, or cloud docs (skip temp/intermediate code files).`;
 }

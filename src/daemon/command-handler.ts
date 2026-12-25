@@ -14346,6 +14346,9 @@ async function handleFsRead(cmd: Record<string, unknown>, serverLink: ServerLink
           return;
         }
       }
+      const cachedVersion = typeof cmd.cachedVersion === 'string' && cmd.cachedVersion.length > 0
+        ? cmd.cachedVersion
+        : undefined;
       const previewUpload = allowExactRegisteredUpload ? metadata?.registeredUploadPreview : undefined;
       const send = (message: FsReadResponse) => serverLink.send(isChatFileReference ? {
         ...message,
@@ -14354,8 +14357,13 @@ async function handleFsRead(cmd: Record<string, unknown>, serverLink: ServerLink
         ...(metadata?.attemptedLocations ? { attemptedLocations: metadata.attemptedLocations } : {}),
         resolutionMatchCount: metadata?.matchCount ?? 1,
       } : message);
-      if (previewUpload) getDefaultPreviewReadCoordinator().handle(realPath, requestId, send, previewUpload);
-      else getDefaultPreviewReadCoordinator().handle(realPath, requestId, send);
+      if (cachedVersion !== undefined) {
+        getDefaultPreviewReadCoordinator().handle(realPath, requestId, send, previewUpload, cachedVersion);
+      } else if (previewUpload) {
+        getDefaultPreviewReadCoordinator().handle(realPath, requestId, send, previewUpload);
+      } else {
+        getDefaultPreviewReadCoordinator().handle(realPath, requestId, send);
+      }
     };
     void deliverResolvedRead();
   };

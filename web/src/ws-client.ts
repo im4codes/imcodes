@@ -2504,7 +2504,7 @@ export class WsClient {
   }
 
   /** Request a file's content from the daemon. Returns the requestId for matching the response. */
-  fsReadFile(path: string, sessionName?: string, options?: { chatFileReference?: boolean }): string {
+  fsReadFile(path: string, sessionName?: string, options?: { chatFileReference?: boolean; cachedVersion?: string }): string {
     const requestId = crypto.randomUUID();
     this.send({
       type: 'fs.read',
@@ -2512,6 +2512,7 @@ export class WsClient {
       requestId,
       ...(sessionName ? { sessionName } : {}),
       ...(options?.chatFileReference ? { chatFileReference: true } : {}),
+      ...(options?.cachedVersion ? { cachedVersion: options.cachedVersion } : {}),
     });
     return requestId;
   }

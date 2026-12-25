@@ -169,4 +169,59 @@ describe('loadFsLocalImagePreview', () => {
     await rejection;
     expect(harness.handlers.size).toBe(0);
   });
+
+  it('forwards cachedVersion and resolves zero-byte notModified responses with fileVersion', async () => {
+    const harness = createWsHarness();
+    const promise = loadFsLocalImagePreview(harness.ws, '/repo/docs/image.png', {
+      sessionName: 'deck_project_brain',
+      chatFileReference: true,
+      cachedVersion: '100:1000',
+    });
+    expect(harness.fsReadFile).toHaveBeenCalledWith('/repo/docs/image.png', 'deck_project_brain', {
+      chatFileReference: true,
+      cachedVersion: '100:1000',
+    });
+    const requestId = harness.fsReadFile.mock.results[0].value;
+    harness.emit(imageResponse(requestId, {
+      encoding: undefined,
+      content: undefined,
+      mimeType: undefined,
+      notModified: true,
+      size: 100,
+      mtimeMs: 1000.9,
+      fileVersion: '100:1000',
+    }));
+
+    await expect(promise).resolves.toEqual({
+      dataUrl: '',
+      alt: 'image.png',
+      notModified: true,
+      size: 100,
+      mtimeMs: 1000.9,
+      fileVersion: '100:1000',
+    });
+  });
+
+  it('computes fileVersion fallback from legacy size + mtime responses and attaches error.code', async () => {
+    const harness = createWsHarness();
+    const okPromise = loadFsLocalImagePreview(harness.ws, '/repo/docs/image.png');
+    const req1 = harness.fsReadFile.mock.results[0].value;
+    harness.emit(imageResponse(req1, { size: 42, mtime: 5000.8 }));
+    await expect(okPromise).resolves.toMatchObject({
+      dataUrl: 'data:image/png;base64,cG5n',
+      size: 42,
+      mtimeMs: 5000.8,
+      fileVersion: '42:5000',
+    });
+
+    const errPromise = loadFsLocalImagePreview(harness.ws, '/repo/docs/missing.png', {
+      errorMessage: 'preview failed',
+    });
+    const req2 = harness.fsReadFile.mock.results[1].value;
+    harness.emit(imageResponse(req2, { status: 'error', error: 'ENOENT' }));
+    await expect(errPromise).rejects.toMatchObject({
+      message: 'preview failed',
+      code: 'ENOENT',
+    });
+  });
 });

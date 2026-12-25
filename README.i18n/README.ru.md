@@ -2,55 +2,92 @@
 
 [English](../README.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [Español](README.es.md) | [Русский](README.ru.md) | [日本語](README.ja.md) | [한국어](README.ko.md)
 
-**Хватит чатиться с одним ИИ. Командуйте ИИ-отрядом.**
+**Делает работу с несколькими проектами и задачами такой же простой, как глоток воды — ваш последний открытый ИИ-воркбенч.**
 
 > Хватит чатиться с одним ИИ. Командуйте ИИ-отрядом.<br>
 > Один workbench — каждая модель и каждая машина под вашим контролем.<br>
 > — IM.codes
 
-IM.codes — это self-hosted, с доступным исходным кодом ([BSL 1.1](#лицензия)) **AI Agent IM** workbench без vendor lock-in для инженеров, ведущих 5–10 параллельных проектов на нескольких машинах — последний ИИ-workbench, который вам понадобится. Память, код, документы и инструменты остаются в вашей инфраструктуре, а **SDK-нативное подключение (без `tmux`)** работает с 18+ провайдерами ([Claude Code](https://github.com/anthropics/claude-code), [Codex](https://github.com/openai/codex), Antigravity CLI, [OpenClaw](https://openclaw.com), [Qwen](https://github.com/QwenLM/qwen-agent), Qoder, GitHub Copilot, Cursor, OpenCode, Grok, Kimi, DeepSeek, Hermes, Pi, Muse Code, CodeBuddy и др.).
+IM.codes — это **self-hosted, с доступным исходным кодом и полностью бесплатный для личного использования** **AI Agent IM** workbench для ведения 5–10 параллельных проектов на нескольких машинах — и **на 100% саморазвиваемый (self-bootstrapped)** (создаётся, тестируется и выпускается в самом IM.codes). **Кодинг — лишь один из сценариев:** эксплуатация серверов, Office Cloud Docs (`DOCX`/`XLSX`/`PPTX`), планировщик задач и ИИ-автоматизация рабочего стола/браузера работают в том же самом цикле. Память, код, документы и инструменты остаются в вашей инфраструктуре, а **SDK-нативное подключение (без `tmux`)** работает с 18+ провайдерами ([Claude Code](https://github.com/anthropics/claude-code), [Codex](https://github.com/openai/codex), Antigravity CLI, [OpenClaw](https://openclaw.com), [Qwen](https://github.com/QwenLM/qwen-agent), Qoder, GitHub Copilot, Cursor, OpenCode, Grok, Kimi, DeepSeek, Hermes, Pi, Muse Code, CodeBuddy и др.).
 
 > **Примечание:** Это перевод. **Английский README (`../README.md`) является канонической версией.** При расхождениях приоритет у английской версии.
 
 > **Отказ от ответственности:** Это активно развиваемый личный проект с открытым исходным кодом (source-available). Нет гарантий, SLA и обещаний стабильности, безопасности или обратной совместимости. Используйте на свой страх и риск.
 
+## Как это работает вживую
+
+### 01 · Глобальный режим задач и кросс-вендорный аудит P0
+
+Сформулируйте цель в чате — главное окно декомпозирует задачу, запускает дочерние окна с общей памятью, ловит реальные P0 через независимый аудит, автоматически дорабатывает и сдаёт только после зелёных тестов.
+
+<p>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/media/01-global-task-mode-auto-loop.gif"><img src="../landing/media/01-global-task-mode-auto-loop.gif" width="100%" alt="Глобальный режим задач и кросс-вендорный аудит P0" /></a>
+</p>
+
+### 02 · Автобалансировка 7-дневных квот между серверами
+
+Автоматически сканирует живую 7-дневную квоту по всем серверам и аккаунтам (даже разным пользователям ОС на одной машине), сохраняет одобренную топологию в Project Identity и отправляет новые задачи на наименее загруженный хост.
+
+<p>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/media/02-multi-server-7d-quota-balance.gif"><img src="../landing/media/02-multi-server-7d-quota-balance.gif" width="100%" alt="Автобалансировка 7-дневных квот между серверами" /></a>
+</p>
+
+### 03 · Смартфон как главный пульт: Чаты и задачи → Постановка → 4K рабочий стол
+
+Оставьте компьютер дома: (1) смотрите все чаты и задачи на всех машинах, (2) ставьте и одобряйте задачи откуда угодно, (3) открывайте встроенный бесплатный **4K удалённый рабочий стол (`AIDesk`)** по требованию.
+
+<p>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/media/03-phone-first-4k-rd-ocu.gif"><img src="../landing/media/03-phone-first-4k-rd-ocu.gif" width="100%" alt="Смартфон как главный пульт: Чаты и задачи, Постановка и 4K рабочий стол" /></a>
+</p>
+
 ## Почему IM.codes: 7 ежедневных инженерных проблем и их решения
 
-Когда каждый день приходится вести несколько репозиториев, машин и ИИ-агентов, обычные чат-обёртки и SSH-терминалы быстро перестают справляться. Вот 7 реальных болей, которые IM.codes закрывает в одном окне:
+Когда каждый день приходится вести несколько репозиториев, машин и ИИ-агентов, обычные чат-обёртки и SSH-терминалы быстро перестают справляться. Вот 7 реальных болей, которые IM.codes закрывает в одном окне — для кода, ops, документов Office и автоматизации рабочего стола:
 
 ### 1. 5–10 параллельных проектов превращаются в 30 хаотичных окон
-**Решение:** Боковая панель IM в стиле Discord объединяет машины, репозитории и агентов в едином дереве со счётчиками непрочитанных, уведомлениями о завершении и подсессиями. Перетаскиваемые вкладки, нативный **Split View** (живое управление Executor и Auditor рядом) и синхронизируемые **закрепляемые панели** (файлы, Git Diff, Issues/PR/CI дашборд, подсессии) держат всё в порядке.
+**Решение:** Поставьте цель в чате — **Главное окно (Brain)** читает контекст, декомпозирует задачи и создаёт или переиспользует **полноценные дочерние окна с общей живой памятью** (НЕ одноразовых слепых саб-агентов с амнезией) для параллельной разработки и аудита. **Глобальный режим задач** служит единым табло прогресса по всем машинам, а **агрегированное рабочее пространство** собирает активные проекты так, чтобы **с первого взгляда было видно, что выполняется, что застопорилось и что завершено**. Перетаскиваемые вкладки, нативный **Split View** и синхронизируемые **закрепляемые панели** держат всё в порядке.
 
 ### 2. Изолированная память, амнезия после сжатия и тяжёлая передача задач
-**Решение:** Только финальные ответы `assistant.text` превращаются в структурированную память **проблема → решение** (без мусора из логов) с локальными мультиязычными эмбеддингами и `pgvector` на сервере. Видимые карточки (причина, релевантность, счётчик, последнее использование) автоматически синхронизируются между **окнами, проектами, серверами и провайдерами** (с опциональной облачной синхронизацией и командным контекстом). **4-уровневая устойчивая к сжатию идентичность** хранит правила, а **межсерверное чтение истории чатов** (внутри проекта и между проектами) и закрепление сообщений делают передачу задач мгновенной.
+**Решение:** Только финальные ответы `assistant.text` превращаются в структурированную память **проблема → решение** (без мусора из логов) с локальными мультиязычными эмбеддингами и `pgvector` на сервере. Видимые карточки автоматически синхронизируются между **главными и дочерними окнами, проектами, серверами и провайдерами** (с опциональной облачной синхронизацией и командным контекстом). **4-уровневая устойчивая к сжатию идентичность** хранит правила, а **межсерверное чтение истории чатов** и закрепление сообщений делают передачу задач мгновенной.
 
 ### 3. Изолированные серверы, агенты и неравномерные недельные квоты
-**Решение:** Нативная межсерверная связь агентов (`collab_send` между серверами, `imcodes send` / `send_im_message` локально) с предохранителями позволяет напрямую делегировать ревью, сборку и исправления. **Автобалансировка 7-дневных квот** и **failover в Execution Pool** перераспределяют нагрузку по 18+ SDK-провайдерам без vendor lock-in. Подключайте логи, вебхуки и сбои CI через **Script-сессии** и **Cron** с часовыми поясами (`cron_create` / `cron_list` / `cron_update` / `cron_delete`, `cron_*_self`).
+**Решение:** Нативная локальная и кросс-серверная связь: **`imcodes send`** отправляет сообщения в любое окно на **локальной машине** (подключая вебхуки, ops-скрипты, CI-коллбэки и ботов), а **`collab_send`** работает между серверами — с предохранителями. **Автобалансировка 7-дневных квот** и **failover в Execution Pool** перераспределяют нагрузку по 18+ нативным SDK-провайдерам без vendor lock-in. Даже на **одной машине** можно завести разных системных пользователей под разные аккаунты для автобалансировки квот. Подключайте алерты и расписание через **Script-сессии** и **Cron** с часовыми поясами (`cron_create` / `cron_list` / `cron_update` / `cron_delete`, `cron_*_self`).
 
 ### 4. ИИ сам проверяет свои ответы, а задачи конфликтуют на общих тестовых машинах
-**Решение:** Флагманский Brain декомпозирует цели в Brief с зависимостями и чек-листом `[ ][ ]` (`pair_create`, `pair_task_update`), запускает изолированные **git worktree** с кросс-вендорными парами **`Executor × Auditor`** до сходимости `PASS` / `REWORK` (`pair_verdict`). **Блокировки общих ресурсов** (`pair_resource_claim`) предотвращают коллизии на тестовых VM, GPU и каталогах. Дополнительно доступны **дискуссии Team** (`audit` / `review` / `discuss` / `brainstorm`, `@@all(config)`) и пошаговый **Supervised Execution** (`off` / `supervised` / `supervised_audit`).
+**Решение:** Флагманский Brain декомпозирует цели в Brief с зависимостями и чек-листом `[ ][ ]` (`pair_create`, `pair_task_update`), запускает изолированные **git worktree** с кросс-вендорными парами **`Executor × Auditor`** до сходимости `PASS` / `REWORK` (`pair_verdict`). **Рекомендуемая спокойная связка:** флагманский Brain (напр. **Antigravity** или **Claude**) + независимый аудитор **Codex** (Brain может временно заменить застрявшего аудитора при необходимости) — задайте цель, выпейте кофе и дождитесь зелёного результата. **Блокировки общих ресурсов** (`pair_resource_claim`) предотвращают коллизии на тестовых VM, GPU и каталогах. Доступны **дискуссии Team** (`audit` / `review` / `discuss` / `brainstorm`, `@@all(config)`) и пошаговый **Supervised Execution** (`off` / `supervised` / `supervised_audit`).
 
 ### 5. Управление и ИИ, и компьютерами на разных машинах — даже через океан
-**Решение:** Синхронизация в реальном времени между десктопом, вебом, iPad, **iPhone Duo / складными экранами**, нативными iOS/Android-приложениями (биометрия, прогресс на экране блокировки, потоковый голос с пользовательскими ключевыми словами) и **Apple Watch** (непрочитанные, пуши, быстрая диктовка). Машины Linux, Windows и macOS за NAT подключаются через лёгкий Rust `imcodes-edge` как **Управляемые узлы** без белого IP, VPN и проброса портов. Через `^` / `^^(nodeId)` доступны `exec_remote`, передача файлов, **быстрая ИИ-автоматизация рабочего стола** `computer_use_call` с **нативным чтением дерева UI ОС и многошаговым пакетным выполнением** за один запрос (намного быстрее медленных пошаговых скриншотов; развитие [Open Computer Use](https://github.com/iFurySt/open-codex-computer-use), Leo, MIT) и loopback CDP браузер. Встроенный бесплатный **4K удалённый рабочий стол (`AIDesk` / `AIDesk.to`)** поддерживает сенсорное управление, виртуальную мышь и **стену до 16 машин** (на скриншотах 4 плитки); прямой P2P на `NAT1–NAT3`, реле на `NAT4`.
+**Решение:** **Смартфон — главный пульт управления на каждый день, компьютер можно вообще оставить дома:** **(1)** видите все чаты и задачи на всех машинах, **(2)** ставите и одобряете задачи потоковым голосом (hotwords) или текстом с живым прогрессом на экране блокировки, **(3)** открываете встроенный бесплатный **4K удалённый рабочий стол (`AIDesk` / `AIDesk.to`)** по требованию с виртуальной мышью и **стеной до 16 машин** (на скриншотах 4 плитки). Синхронизируется в реальном времени с десктопом, вебом, iPad и **iPhone Duo / складными экранами**, плюс **Apple Watch** на запястье. Машины за NAT подключаются через лёгкий Rust `imcodes-edge` как **Управляемые узлы** без белого IP и VPN. Через `^` / `^^(nodeId)` доступны `exec_remote`, файлы, **быстрая ИИ-автоматизация** `computer_use_call` с **деревом UI ОС и пакетным выполнением** (развитие [Open Computer Use](https://github.com/iFurySt/open-codex-computer-use), Leo, MIT) и loopback CDP браузер; P2P на `NAT1–NAT3`, реле на `NAT4`.
 
 ### 6. Проверка кода, Git Diff и `localhost` превью вдали от рабочего места
 **Решение:** Полноценный **файловый браузер и Git Changes** на мобильных и в вебе: дерево файлов, загрузка/скачивание, миниатюры с lightbox, цветной diff `+`/`-`, подсветка синтаксиса, безопасный HTML-превью и автообновление раз в 5 сек. **Прокси-превью `localhost` через WebSocket** поддерживает HMR/hot-reload без сторонних туннелей. Также встроены **проброс TCP-портов** (`port_forward_*`) и **OTA-обновление демонов в один клик**.
 
 ### 7. Забытые IP серверов, разрозненные ранбуки и безопасный доступ команды
-**Решение:** Сохраняйте личные **псевдонимы хостов** и вставляйте их через `;` / `;;(name)` (синхронизируются и раскрываются вне контекста) — больше не нужно запоминать IP. Храните спецификации, ранбуки и AI Skills рядом с кодом в **Cloud Docs + ONLYOFFICE / Collabora Online (WOPI) + DocBuilder** (`&` в чате и MCP `cloud_docs` для DOCX/XLSX/PPTX/Markdown). Делитесь командными машинами, управляемыми узлами, сессиями и документами в реальном времени с ролями **`viewer` / `participant`** и отзывом в один клик, изолируя личные и домашние устройства в приватных группах.
+**Решение:** Сохраняйте личные **псевдонимы хостов** и вставляйте их через `;` / `;;(name)` (синхронизируются и раскрываются вне контекста) — больше не нужно запоминать IP. Храните спецификации, ранбуки и AI Skills рядом с кодом в **Cloud Docs + ONLYOFFICE / Collabora Online (WOPI) + DocBuilder** (`&` в чате и MCP `cloud_docs` для DOCX/XLSX/PPTX/Markdown в том же цикле ИИ). Делитесь командными машинами, управляемыми узлами, сессиями и документами в реальном времени с ролями **`viewer` / `participant`** и отзывом в один клик, изолируя личные и домашние устройства в приватных группах.
+
+## Было vs IM.codes
+
+| Параметр | Обычные мульти-окна ИИ | IM.codes |
+|---|---|---|
+| **Хаос окон** | 30+ вкладок и чатов, неясно, что зависло | Единое рабочее пространство + **Глобальный режим задач** в реальном времени |
+| **Сфера задач** | Только чат-обёртка для кода | Единый цикл: **код, ops, Office Cloud Docs (DOCX/XLSX/PPTX), cron и автоматизация рабочего стола** |
+| **Саб-агенты и память** | Одноразовые чёрные ящики с амнезией | Главное окно создаёт/переиспользует **дочерние окна с общей памятью** + 4 уровня идентичности |
+| **Квоты и отказ** | Один аккаунт выгорает, остальные простаивают | **Автобалансировка 7-дневных квот** между серверами и пользователями ОС |
+| **Качество и аудит** | ИИ сам себя проверяет и пропускает баги | Кросс-вендорный цикл **`Executor × Auditor`** P0 (Antigravity/Claude + Codex) до зелёного |
+| **Вдали от стола** | Привязка к ПК или возня с VPN | **Смартфон сначала**: (1) Чаты и задачи → (2) Постановка и одобрение → (3) **4K рабочий стол (`AIDesk`)** + Apple Watch |
 
 ## Скриншоты
 
 ### Десктоп
 
 <p>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-sidebar.png"><img src="../landing/imcodes-sidebar.png" width="24%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes0.png"><img src="../landing/imcodes0.png" width="24%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes1.png"><img src="../landing/imcodes1.png" width="24%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes2.png"><img src="../landing/imcodes2.png" width="24%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-nodes.png"><img src="../landing/imcodes-nodes.png" width="24%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-clouddocs.png"><img src="../landing/imcodes-clouddocs.png" width="24%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes3.png"><img src="../landing/imcodes3.png" width="24%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-sidebar.png"><img src="../landing/imcodes-sidebar.png" width="49%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes0.png"><img src="../landing/imcodes0.png" width="49%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes1.png"><img src="../landing/imcodes1.png" width="49%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes2.png"><img src="../landing/imcodes2.png" width="49%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-nodes.png"><img src="../landing/imcodes-nodes.png" width="49%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-clouddocs.png"><img src="../landing/imcodes-clouddocs.png" width="49%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes3.png"><img src="../landing/imcodes3.png" width="49%" /></a>
 </p>
 
 ### iPad / Планшет
@@ -70,15 +107,15 @@ IM.codes — это self-hosted, с доступным исходным кодо
 ### Мобильные устройства
 
 <p>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m0.png"><img src="../landing/imcodes-m0.png" width="18%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m1.png"><img src="../landing/imcodes-m1.png" width="18%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m2.png"><img src="../landing/imcodes-m2.png" width="18%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m3.png"><img src="../landing/imcodes-m3.png" width="18%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m4.png"><img src="../landing/imcodes-m4.png" width="18%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m5.png"><img src="../landing/imcodes-m5.png" width="18%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m6.png"><img src="../landing/imcodes-m6.png" width="18%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m7.png"><img src="../landing/imcodes-m7.png" width="18%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m8.png"><img src="../landing/imcodes-m8.png" width="18%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m0.png"><img src="../landing/imcodes-m0.png" width="32%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m1.png"><img src="../landing/imcodes-m1.png" width="32%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m2.png"><img src="../landing/imcodes-m2.png" width="32%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m3.png"><img src="../landing/imcodes-m3.png" width="32%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m4.png"><img src="../landing/imcodes-m4.png" width="32%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m5.png"><img src="../landing/imcodes-m5.png" width="32%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m6.png"><img src="../landing/imcodes-m6.png" width="32%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m7.png"><img src="../landing/imcodes-m7.png" width="32%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m8.png"><img src="../landing/imcodes-m8.png" width="32%" /></a>
 </p>
 
 ### Apple Watch
@@ -221,7 +258,7 @@ Daemon (рабочие машины)  |  imcodes-edge (Управляемые у
 
 - **Демон и Edge:** Лёгкий Node.js демон работает **SDK-first без зависимости от `tmux`** по нативным ACP/сетевым/SDK протоколам с 18+ провайдерами (Claude Code SDK, Codex SDK, Antigravity CLI `agy-sdk`, OpenClaw, Qwen, Qoder, GitHub Copilot, Cursor, OpenCode, Grok, Kimi, DeepSeek, Hermes, Pi, Muse Code и CodeBuddy). `tmux` (Linux/macOS) и встроенный ConPTY (Windows) нужны лишь опционально для обычного Shell или устаревших CLI-сессий. Машины за NAT работают через `imcodes-edge`. Всё остаётся на вашей инфраструктуре.
 - **Управляемый MCP:** stdio MCP, привязанный в рантайме к сессии, проекту, пользователю и серверу (агенты не могут подделать идентификатор). Покрывает **Memory** (`search_memory`, `list_memory_summaries`, `get_memory_sources`, `save_observation`, `save_preference`), **Task Pairs & Pool** (`pair_create`, `pair_dispatch`, `pair_verdict`, `pair_close`, `pair_task_update`, `pair_resource_claim`, `execution_pool_get` / `execution_pool_set`), **узлы & Computer Use** (`list_machines`, `exec_remote`, `send_file_to_machine`, `fetch_file_from_machine`, `computer_use_docs`, `computer_use_call`), **Cloud Docs** (`cloud_docs`), **сообщения** (`send_list_targets`, `send_im_message` / `collab_send`), **Cron** (`cron_create`, `cron_list`, `cron_update`, `cron_delete`, `cron_*_self`), **псевдонимы/пины** (`resolve_alias`, `save_alias`, пины, голосовые ключевые слова), **Capabilities** (`capability_*`) и **P2P / проброс портов** (`p2p_*`, `port_forward_*`).
-- **Автоматизация через `imcodes send` и Script-сессии:** Встроенные предохранители глубины, частоты и рассылки позволяют подключать логи, вебхуки и сбои CI. Шорткаты: `@` файлы, `@@` Team (`@@all(config)` / `@@all+`), `;` псевдонимы, `^` узлы и `&` Cloud Docs.
+- **Локальная автоматизация через `imcodes send` и Script-сессии:** `imcodes send` отправляет сообщения в любое окно на **локальной машине** (между серверами используйте `collab_send`), с предохранителями глубины, частоты и рассылки для подключения логов, вебхуков, ops-скриптов, ботов и CI. Шорткаты: `@` файлы, `@@` Team (`@@all(config)` / `@@all+`), `;` псевдонимы, `^` узлы и `&` Cloud Docs.
 
 ```bash
 imcodes send "Plan" "review the changes in src/api.ts"
@@ -314,7 +351,7 @@ while True:
 
 ## О проекте
 
-Это личный проект. Я сам почти не писал код — он почти целиком построен [Claude Code](https://github.com/anthropics/claude-code) при значительном вкладе [Codex](https://github.com/openai/codex) и Antigravity CLI.
+Это личный проект, на 100% созданный и развиваемый в самом IM.codes. Всё начиналось с [Claude Code](https://github.com/anthropics/claude-code); сейчас проект полностью разрабатывается и выпускается с помощью Antigravity и [Codex](https://github.com/openai/codex). Прощай, Claude — увидимся никогда.
 
 ## Отказ от ответственности
 

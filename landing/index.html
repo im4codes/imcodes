@@ -3,8 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
 <title>IM.codes — Stop chatting with one AI. Command an AI Force.</title>
-<meta name="description" content="IM.codes: self-hosted, SDK-native, zero-lock-in AI Agent IM workbench (BSL 1.1). Run 5–10 parallel projects across machines with synced memory &amp; chat history, cross-vendor Task Pairs, behind-NAT Controlled Nodes, free 4K Remote Desktop (AIDesk / AIDesk.to), Cloud Docs, and optional AIKVM (~$15 AIKVMbox).">
+<meta name="description" content="IM.codes: self-hosted, SDK-native, zero-lock-in AI Agent IM workbench. Run 5–10 parallel projects across machines with synced memory &amp; chat history, cross-vendor Task Pairs, behind-NAT Controlled Nodes, free 4K Remote Desktop (AIDesk / AIDesk.to), Cloud Docs, and optional AIKVM (~$15 AIKVMbox).">
 <style>
 :root {
   --nd-bg: #080b10;
@@ -36,10 +37,20 @@
 }
 * { margin: 0; padding: 0; box-sizing: border-box; }
 html {
+  color-scheme: dark;
+  background: var(--nd-bg);
+  scrollbar-width: thin;
+  scrollbar-color: rgba(148, 163, 184, 0.28) transparent;
   scroll-behavior: smooth;
   scroll-padding-top: var(--topbar-h, 190px);
   scroll-padding-block-start: var(--topbar-h, 190px);
   -webkit-text-size-adjust: 100%;
+}
+html::-webkit-scrollbar, body::-webkit-scrollbar { width: 8px; height: 8px; }
+html::-webkit-scrollbar-track, body::-webkit-scrollbar-track { background: transparent; }
+html::-webkit-scrollbar-thumb, body::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.28);
+  border-radius: 999px;
 }
 section[id] { scroll-margin-top: var(--topbar-h, 190px); }
 body {
@@ -76,7 +87,7 @@ code, pre, .mono { font-family: var(--mono); }
   background: linear-gradient(90deg, transparent, rgba(56, 189, 248, 0.85), rgba(129, 140, 248, 0.9), rgba(56, 189, 248, 0.85), transparent);
 }
 .topbar {
-  max-width: 1120px;
+  max-width: min(1480px, 94vw);
   margin: 0 auto;
   padding: 12px 24px;
   display: flex;
@@ -170,7 +181,7 @@ code, pre, .mono { font-family: var(--mono); }
 }
 
 .container {
-  max-width: 1120px;
+  max-width: min(1480px, 94vw);
   margin: 0 auto;
   padding: 34px 24px 84px;
 }
@@ -201,8 +212,8 @@ code, pre, .mono { font-family: var(--mono); }
 }
 .hero-grid {
   display: grid;
-  grid-template-columns: minmax(0, 1.28fr) minmax(0, 0.92fr);
-  gap: 26px;
+  grid-template-columns: minmax(0, 1.04fr) minmax(0, 1.16fr);
+  gap: 28px;
   align-items: center;
 }
 .hero-main { min-width: 0; }
@@ -571,11 +582,90 @@ h2 {
   display: grid;
   gap: 10px;
 }
-.shots-grid.desktop { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.shots-grid.desktop { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .shots-grid.tablet { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .shots-grid.duo { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-.shots-grid.mobile { grid-template-columns: repeat(5, minmax(0, 1fr)); }
-.shots-grid.watch { grid-template-columns: repeat(3, minmax(0, 1fr)); max-width: 560px; }
+.shots-grid.mobile { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.shots-grid.watch { grid-template-columns: repeat(3, minmax(0, 1fr)); max-width: 640px; }
+.desktop-shot-stage {
+  border-radius: 16px;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: #060910;
+  cursor: zoom-in;
+  position: relative;
+  display: block;
+}
+.desktop-shot-stage img {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+.desktop-shot-stage-bar {
+  padding: 12px 18px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  background: rgba(15, 23, 42, 0.92);
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  font-size: 13.5px;
+  color: #e2e8f0;
+}
+.desktop-shot-stage-hint {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--chrome-accent);
+  white-space: nowrap;
+}
+.desktop-shot-strip {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 12px;
+}
+@media (max-width: 980px) {
+  .desktop-shot-strip { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
+@media (max-width: 600px) {
+  .desktop-shot-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+.desktop-shot-thumb {
+  appearance: none;
+  text-align: left;
+  padding: 0;
+  border-radius: 10px;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(17, 21, 29, 0.92);
+  cursor: pointer;
+  color: var(--fg-muted);
+  transition: border-color 0.15s, transform 0.15s, box-shadow 0.15s;
+}
+.desktop-shot-thumb:hover {
+  border-color: rgba(255, 255, 255, 0.32);
+  color: #fff;
+}
+.desktop-shot-thumb.active {
+  border-color: rgba(56, 189, 248, 0.72);
+  box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.32);
+  color: #f8fafc;
+}
+.desktop-shot-thumb img {
+  width: 100%;
+  aspect-ratio: 16 / 10;
+  object-fit: cover;
+  display: block;
+}
+.desktop-shot-thumb span {
+  display: block;
+  padding: 6px 8px;
+  font-family: var(--mono);
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .shot-card {
   display: flex;
   flex-direction: column;
@@ -871,8 +961,8 @@ footer {
 }
 .lightbox.open { display: flex; }
 .lightbox img {
-  max-width: 90vw;
-  max-height: 80vh;
+  max-width: 96vw;
+  max-height: 90vh;
   border-radius: 14px;
   border: 1px solid rgba(255, 255, 255, 0.22);
   box-shadow: 0 8px 44px rgba(0, 0, 0, 0.7);
@@ -1012,7 +1102,7 @@ footer {
 }
 .aikvm-bench-grid {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 10px;
   margin-top: 14px;
 }
@@ -1110,6 +1200,148 @@ footer {
   .shots-grid.watch { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .cta-btn, .cta-btn.primary { width: 100%; }
 }
+
+/* Preview Upgrades: Full-Width Interactive Demo Stage + 6-Row Comparison Table */
+.demo-tabs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 16px;
+}
+@media (max-width: 720px) {
+  .demo-tabs { grid-template-columns: 1fr; }
+}
+.demo-tab {
+  position: relative;
+  overflow: hidden;
+  text-align: left;
+  padding: 13px 16px 15px;
+  border-radius: 14px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--fg-muted);
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s, transform 0.15s;
+  font-family: var(--sans);
+}
+.demo-tab-progress {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  height: 2.5px;
+  width: 0%;
+  background: linear-gradient(90deg, #38bdf8, #34d399);
+  opacity: 0;
+  transition: width 0.15s linear, opacity 0.15s ease;
+}
+.demo-tab.active .demo-tab-progress {
+  opacity: 1;
+}
+.demo-tab:hover {
+  border-color: rgba(56, 189, 248, 0.45);
+  background: rgba(56, 189, 248, 0.08);
+}
+.demo-tab.active {
+  border-color: rgba(56, 189, 248, 0.75);
+  background: linear-gradient(155deg, rgba(56, 189, 248, 0.18), rgba(129, 140, 248, 0.10));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 8px 24px rgba(0, 0, 0, 0.28);
+}
+.demo-tab-kicker {
+  display: block;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--chrome-accent);
+  margin-bottom: 4px;
+}
+.demo-tab-title {
+  display: block;
+  font-size: 14px;
+  font-weight: 700;
+  color: #f8fafc;
+  line-height: 1.35;
+}
+.demo-stage {
+  margin-top: 14px;
+  background: var(--nd-glass);
+  border-radius: 20px;
+  overflow: hidden;
+  box-shadow: var(--nd-glass-edge), 0 22px 54px rgba(0, 0, 0, 0.5);
+}
+.demo-stage-video {
+  position: relative;
+  background: #05080f;
+  aspect-ratio: 16 / 9;
+  width: 100%;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.10);
+}
+.demo-stage-video video {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+.demo-stage-bar {
+  padding: 14px 20px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+.demo-stage-desc {
+  font-size: 13.5px;
+  color: #cbd5e1;
+  line-height: 1.55;
+  flex: 1;
+  min-width: 240px;
+}
+.compare-wrap {
+  margin-top: 16px;
+  background: var(--nd-glass);
+  border-radius: 20px;
+  overflow: hidden;
+  box-shadow: var(--nd-glass-edge), 0 18px 44px rgba(0, 0, 0, 0.42);
+}
+.compare-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13.5px;
+}
+.compare-table th {
+  text-align: left;
+  padding: 13px 16px;
+  background: rgba(56, 189, 248, 0.12);
+  color: #f8fafc;
+  font-weight: 700;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.14);
+}
+.compare-table td {
+  padding: 13px 16px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  vertical-align: top;
+  line-height: 1.55;
+}
+.compare-table tr:last-child td { border-bottom: 0; }
+.compare-table td:first-child {
+  font-weight: 700;
+  color: #f8fafc;
+  white-space: nowrap;
+}
+.compare-table td:nth-child(2) { color: var(--fg-muted); }
+.compare-table td:nth-child(3) { color: #e2e8f0; }
+@media (max-width: 720px) {
+  .compare-table, .compare-table tbody, .compare-table tr, .compare-table td { display: block; width: 100%; }
+  .compare-table thead { display: none; }
+  .compare-table tr { padding: 12px 14px; border-bottom: 1px solid rgba(255, 255, 255, 0.1); }
+  .compare-table td { padding: 4px 0; border: 0; white-space: normal; }
+  .compare-table td:first-child { color: var(--chrome-accent); font-size: 14px; margin-bottom: 4px; }
+  .compare-table td:nth-child(2)::before { content: "Before: "; font-weight: 600; color: #94a3b8; }
+  .compare-table td:nth-child(3)::before { content: "IM.codes: "; font-weight: 600; color: #34d399; }
+}
+@media (max-width: 768px), (pointer: coarse) {
+  html, body { scrollbar-width: none; }
+  html::-webkit-scrollbar, body::-webkit-scrollbar { display: none; width: 0; height: 0; }
+}
 </style>
 </head>
 <body>
@@ -1149,23 +1381,23 @@ footer {
     <div class="hero-main">
       <div class="hero-badges">
         <span class="status-pill pill-active" data-i18n="badge_force">IM.codes · AI Agent IM Workbench</span>
-        <span class="status-pill pill-pass" data-i18n="badge_lockin">Self-Hosted · SDK-Native · BSL 1.1</span>
-        <span class="status-pill pill-audit" data-i18n="badge_pair">18+ SDK Agents · AIDesk 4K · Cloud Docs</span>
+        <span class="status-pill pill-pass" data-i18n="badge_lockin">Self-Hosted · Source-Available · Free for Personal Use</span>
+        <span class="status-pill pill-audit" data-i18n="badge_pair">18+ SDK-native Agents · AIDesk 4K · Cloud Docs</span>
       </div>
-      <div class="tagline" data-i18n="tagline">The last AI workbench you'll ever need — built as a daily driver for 5–10 parallel projects across machines.</div>
+      <div class="tagline" data-i18n="tagline">Making multi-project, multi-task coding &amp; work effortless — the last open-source AI workbench you'll ever need.</div>
       <blockquote class="hero-couplet">
         <span data-i18n="couplet_l1">Stop chatting with one AI. Command an AI Force.</span>
         <span class="couplet-sub" data-i18n="couplet_l2">One workbench — every model, every machine, under your command.</span>
         <cite>— IM.codes</cite>
       </blockquote>
-      <p class="lead" data-i18n="hero_intro"><strong>IM.codes</strong> is a self-hosted, SDK-native, source-available (<a href="#license-info" style="color:inherit;text-decoration:underline;">BSL 1.1</a>) <strong>AI Agent IM workbench</strong> built for developers running 5–10 parallel projects across servers. Connect 18+ native SDK/transport agents with cross-machine synced memory &amp; chat history, isolated cross-vendor Task Pairs, behind-NAT Controlled Nodes, built-in free <strong>4K Remote Desktop (AIDesk / AIDesk.to)</strong>, and Cloud Docs — with zero vendor lock-in.</p>
+      <p class="lead" data-i18n="hero_intro"><strong>100% self-bootstrapped</strong>, source-available, and self-hosted — completely free for personal use. <strong>Coding is just one workflow</strong> — server ops, Office Cloud Docs (DOCX/XLSX/PPTX), scheduled jobs, and AI desktop/browser automation run on the exact same loop. State your goal, grab coffee or step away, and let memory-sharing sub-windows decompose, code, cross-audit, test on real remote machines, and ship — all from desktop or your phone.</p>
       <div class="hero-stats">
         <div class="hero-stat" data-i18n="hero_stat_1"><strong>18+ SDK Agents · Zero Lock-In</strong>Swap models &amp; balance 7-day quotas</div>
         <div class="hero-stat" data-i18n="hero_stat_2"><strong>Synced Memory &amp; Chat</strong>Across windows, projects &amp; servers</div>
         <div class="hero-stat" data-i18n="hero_stat_3"><strong>AI + 4K Remote Desktop</strong>AIDesk.to · Nodes · Mobile &amp; Watch</div>
       </div>
       <div class="sovereignty-bar" data-i18n="sovereignty_note">
-        <strong>Self-hosted, source-available (<a href="#license-info" style="color:inherit;text-decoration:underline;">BSL 1.1</a>), zero vendor lock-in</strong> — your memory, code, docs, and tools stay on your own infrastructure, and you can swap any AI model or provider freely (see <a href="#license-info" style="color:inherit;text-decoration:underline;">license terms</a>).
+        <strong>Self-hosted, source-available, completely free for personal use, zero vendor lock-in</strong> — your memory, code, docs, and tools stay on your own infrastructure, and you can swap any AI model or provider freely.
       </div>
       <div class="hero-ctas">
         <a class="cta-btn primary" id="hero-primary-cta" href="#download" data-i18n="cta_download">Download Desktop</a>
@@ -1191,6 +1423,32 @@ footer {
   <strong>Self-hosting is strongly recommended.</strong> <code>app.im.codes</code> is a shared test instance with no uptime guarantees — it may be rate-limited, targeted, or unavailable. This is a personal project with no commercial support. For anything beyond evaluation, deploy on your own infrastructure.
 </section>
 
+<section id="live-demos">
+  <h2><span data-i18n="h_live_demos">see it in action</span></h2>
+  <div class="demo-tabs" role="tablist">
+    <button type="button" class="demo-tab active" data-demo-idx="0" onclick="selectDemo(0)">
+      <span class="demo-tab-kicker" data-i18n="demo1_kicker">01 · Global Task Mode &amp; P0 Audit</span>
+      <span class="demo-tab-title" data-i18n="demo1_title">Say what you want — watch work self-converge</span><span class="demo-tab-progress"></span>
+    </button>
+    <button type="button" class="demo-tab" data-demo-idx="1" onclick="selectDemo(1)">
+      <span class="demo-tab-kicker" data-i18n="demo2_kicker">02 · 7-Day Quota Auto-Balance</span>
+      <span class="demo-tab-title" data-i18n="demo2_title">Configure once, route to lowest 7d usage forever</span><span class="demo-tab-progress"></span>
+    </button>
+    <button type="button" class="demo-tab" data-demo-idx="2" onclick="selectDemo(2)">
+      <span class="demo-tab-kicker" data-i18n="demo3_kicker">03 · Phone-First Command Center</span>
+      <span class="demo-tab-title" data-i18n="demo3_title">Chats &amp; tasks first, dispatch second, 4K desktop on demand</span><span class="demo-tab-progress"></span>
+    </button>
+  </div>
+  <div class="demo-stage">
+    <div class="demo-stage-video">
+      <video id="demo-main-video" src="media/01-global-task-mode-auto-loop.mp4" autoplay muted playsinline controls preload="auto"></video>
+    </div>
+    <div class="demo-stage-bar">
+      <div class="demo-stage-desc" id="demo-main-desc" data-i18n="demo1_desc">Main window breaks work into isolated sub-windows; Global Task Mode tracks every machine at a glance as cross-vendor audit catches P0 bugs, forces rework, and clears 4/4 green.</div>
+    </div>
+  </div>
+</section>
+
 <section id="pillars">
   <h2><span data-i18n="h_pillars">7 daily engineering pain points → solved</span></h2>
   <div class="pillars-grid">
@@ -1205,8 +1463,8 @@ footer {
       <div class="pain-line" data-i18n="p1_pain"><strong>Pain:</strong> Running 5–10 projects across servers scatters dozens of terminal tabs and AI chats — you constantly lose track of what is blocked, finished, or still waiting on you.</div>
       <p class="pillar-desc" data-i18n="p1_desc">IM.codes replaces window chaos with a single Discord-style multi-server IM workspace built for parallel AI execution.</p>
       <ul class="pillar-points">
-        <li data-i18n="p1_1">Multi-server icon sidebar, session tree, unread badges, and idle flash show every live project and agent at a glance.</li>
-        <li data-i18n="p1_2">Spawn threaded sub-sessions on the fly and use native Split View to steer Executor &amp; Auditor live side by side.</li>
+        <li data-i18n="p1_1"><strong>Aggregated Workbench + Memory-Sharing Sub-Windows:</strong> pull projects from one office PC or multiple servers into one unified view. State your goal in chat and the <strong>Main Window (Brain)</strong> reads context, decomposes tasks, and <strong>spawns/reuses first-class Sub-Windows</strong> for parallel dev &amp; audit — all sharing live memory, never amnesiac throwaway black-box sub-agents.</li>
+        <li data-i18n="p1_2"><strong>Global Task Mode:</strong> one real-time progress board across all machines &amp; projects so you see at a glance what's running, blocked by P0 audit, awaiting approval, or done — plus Split View whenever you want to steer live.</li>
         <li data-i18n="p1_3">Pin Files, Git Diffs, Repo Issues/PRs/CI, or any window to the sidebar — synced across desktop, web, tablet, and phone.</li>
       </ul>
     </article>
@@ -1221,7 +1479,7 @@ footer {
       </div>
       <div class="pain-line" data-i18n="p2_pain"><strong>Pain:</strong> Every new window, context compaction, model switch, or machine jump wipes hard-won context — forcing you to repeat the same rules and fixes.</div>
       <ul class="pillar-points">
-        <li data-i18n="p2_1">Self-hosted multilingual memory (local embeddings + pgvector) syncs solved problem→solution summaries automatically across <strong>windows, projects, servers, and model providers</strong>, with visible timeline injection cards.</li>
+        <li data-i18n="p2_1"><strong>Shared memory across all main &amp; sub-windows (zero blank-slate sub-agents):</strong> self-hosted multilingual memory (local embeddings + pgvector) distills solved problem→solution conclusions and syncs automatically across <strong>main/sub-windows, projects, servers, and model providers</strong> with visible recall cards.</li>
         <li data-i18n="p2_2"><strong>4-tier compaction-proof persistent identities</strong> (user / project / pair / session) keep hard rules intact across resets and provider swaps.</li>
         <li data-i18n="p2_3"><strong>Cross-machine chat history reading</strong> (same project or across projects) gives instant context sync and seamless task handoff, plus message pinning.</li>
       </ul>
@@ -1237,8 +1495,8 @@ footer {
       </div>
       <div class="pain-line" data-i18n="p3_pain"><strong>Pain:</strong> One account hits its weekly cap while another sits idle, and agents on different machines cannot coordinate or react to alerts without manual copy-paste.</div>
       <ul class="pillar-points">
-        <li data-i18n="p3_1">Direct cross-server agent messaging (<code>collab_send</code> / <code>imcodes send</code>) and automatic <strong>7-day quota balancing</strong> across accounts with Execution Pool failover across 18+ native SDK/transport providers (zero vendor lock-in).</li>
-        <li data-i18n="p3_2">Script sessions and built-in timezone-aware Cron automate alerts, webhooks, and CI follow-ups with execution history jump-to-session.</li>
+        <li data-i18n="p3_1">Direct cross-server agent messaging (<code>collab_send</code> / <code>imcodes send</code>) and automatic <strong>7-day quota balancing</strong> across accounts — even on a single machine, bind separate OS users signed into different accounts as independent server nodes to balance quotas seamlessly — with Execution Pool failover across 18+ native SDK/transport providers (zero vendor lock-in).</li>
+        <li data-i18n="p3_2"><strong>One-line <code>imcodes send</code> connects anything locally:</strong> any enrolled Windows/macOS/Linux host can run <code>imcodes send</code> to message or dispatch to any local AI window — wiring ops alerts, CI webhooks, scripts, or Slack/WeChat/Lark/DingTalk bots into Script sessions &amp; timezone-aware Cron in minutes.</li>
       </ul>
     </article>
 
@@ -1253,7 +1511,7 @@ footer {
       <div class="pain-line" data-i18n="p4_pain"><strong>Pain:</strong> A single AI declares victory with bugs left behind, edits collide in one checkout, and parallel tasks stomp on the same test VM or GPU.</div>
       <ul class="pillar-points">
         <li data-i18n="p4_1">Isolated git worktrees run paired cross-vendor <strong>Executor × Auditor</strong> loops (<code>PASS</code> / <code>REWORK</code> until tests &amp; CI go green), with shared resource locks (<code>pair_resource_claim</code>) preventing test-VM/GPU collisions.</li>
-        <li data-i18n="p4_2">Primary &amp; economy <strong>Execution Pools</strong>, multi-agent Team discussions, and turn-level <strong>supervised execution</strong> (<code>Off</code> / <code>Supervised</code> / <code>Supervised + audit</code>) keep long SDK-native runs verified instead of blindly trusted.</li>
+        <li data-i18n="p4_2"><strong>Battle-tested starter pairing:</strong> run <strong>Antigravity</strong> (or <strong>Claude</strong> if unbanned) as Brain + <strong>Codex</strong> as independent Auditor — and authorize Brain to temporarily kick &amp; swap an auditor from the Execution Pool if overly defensive safety refusals stall an authorized task. Plus Team discussions and turn-level supervised execution.</li>
       </ul>
     </article>
 
@@ -1267,7 +1525,7 @@ footer {
       </div>
       <div class="pain-line" data-i18n="p5_pain"><strong>Pain:</strong> Remote desktops charge per seat, throttle speed, or fail behind NAT — and trap you at your desk when AI needs to touch real GUIs, browsers, or phones.</div>
       <ul class="pillar-points">
-        <li data-i18n="p5_1">Real-time sync across Desktop, Web, iPad, iPhone Duo/Foldable, native iOS/Android apps (Lock-Screen progress, streaming voice with custom hotwords), and Apple Watch wrist dispatch.</li>
+        <li data-i18n="p5_1"><strong>Phone-first command center (3 clear priorities):</strong> ① See every chat &amp; task across all machines (with Lock-Screen live updates) → ② Dispatch work by voice/text &amp; tap to approve → ③ Open built-in free 4K Remote Desktop on demand — synced with Desktop, Web, iPad, Foldables &amp; Apple Watch so you can truly leave your laptop behind.</li>
         <li data-i18n="p5_2">Behind-NAT Rust Controlled Nodes (<code>imcodes-edge</code>, zero public IP/VPN) for scoped <code>exec_remote</code>, file transfer, and fast <strong>native UI-tree inspection + multi-step batch desktop automation</strong> (<code>computer_use_call</code>, far faster than slow single-step screenshot clicking; building on <a href="https://github.com/iFurySt/open-codex-computer-use">Open Computer Use</a>, Leo, MIT) plus CDP browser control.</li>
         <li data-i18n="p5_3">Built-in free <strong>4K Remote Desktop (AIDesk / AIDesk.to)</strong> across Windows, macOS &amp; Linux with up to a <strong>16-host Desktop Wall</strong>, mobile touch/virtual mouse, and instant human takeover.</li>
       </ul>
@@ -1306,18 +1564,72 @@ footer {
   </div>
 </section>
 
+<section id="compare">
+  <h2><span data-i18n="h_compare">at a glance · traditional multi-window AI vs IM.codes</span></h2>
+  <div class="compare-wrap">
+    <table class="compare-table">
+      <thead>
+        <tr>
+          <th data-i18n="cmp_h1">Dimension</th>
+          <th data-i18n="cmp_h2">Traditional Multi-Window AI</th>
+          <th data-i18n="cmp_h3">IM.codes Open-Source Workbench</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td data-i18n="cmp_r1_k">Parallel Projects</td>
+          <td data-i18n="cmp_r1_o">30 terminal tabs, or amnesiac black-box sub-agents dispatched blind</td>
+          <td data-i18n="cmp_r1_n">Main window decomposes + spawns/reuses memory-sharing sub-windows; Global Task Mode tracks all progress on one screen</td>
+        </tr>
+        <tr>
+          <td data-i18n="cmp_r2_k">Memory &amp; Rules</td>
+          <td data-i18n="cmp_r2_o">Siloed per window/machine; context compaction wipes rules clean</td>
+          <td data-i18n="cmp_r2_n">Shared semantic memory across all main/sub-windows, machines &amp; providers + 4-tier compaction-proof identity</td>
+        </tr>
+        <tr>
+          <td data-i18n="cmp_r3_k">Vendors &amp; Quotas</td>
+          <td data-i18n="cmp_r3_o">Single-vendor lock-in; one throttle or ban stalls everything</td>
+          <td data-i18n="cmp_r3_n">18+ SDK-native providers + automatic same-vendor multi-account <code>7d</code> quota balancing</td>
+        </tr>
+        <tr>
+          <td data-i18n="cmp_r4_k">Quality &amp; Delivery</td>
+          <td data-i18n="cmp_r4_o">One model grades its own work and breaks CI/prod at 2 AM</td>
+          <td data-i18n="cmp_r4_n">Isolated worktrees + cross-vendor blocking P0 audits + resource-locked real-device testing</td>
+        </tr>
+        <tr>
+          <td data-i18n="cmp_r5_k">Away From Desk</td>
+          <td data-i18n="cmp_r5_o">Work stalls, or haul a laptop &amp; wrestle VPNs</td>
+          <td data-i18n="cmp_r5_n">Phone shows all chats/tasks, dispatches &amp; approves + built-in tunnel-free 4K remote desktop &amp; AI control</td>
+        </tr>
+        <tr>
+          <td data-i18n="cmp_r6_k">Scope &amp; Automation</td>
+          <td data-i18n="cmp_r6_o">Stuck inside one coding terminal; hard to integrate externally</td>
+          <td data-i18n="cmp_r6_n">Coding, ops, Word/Excel/PPT Cloud Docs &amp; desktop automation; <code>imcodes send</code> wires alerts, webhooks &amp; bots locally</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
 <section id="screenshots">
   <h2><span data-i18n="h_screenshots">screenshots</span></h2>
   <div class="screenshots-group">
     <div class="shots-label"><span data-i18n="shots_desktop">Desktop (AI Force Workbench · 4K Remote Desktop · Controlled Nodes · Cloud Docs)</span><span>7</span></div>
-    <div class="shots-grid desktop">
-      <a class="shot-card" href="#" onclick="openLightbox(0);return false"><img src="imcodes-sidebar.png" alt="AI Force Workbench &amp; Multi-Server Sidebar" loading="lazy" /><div class="shot-cap">AI Force Workbench</div></a>
-      <a class="shot-card" href="#" onclick="openLightbox(1);return false"><img src="imcodes0.png" alt="Cross-Vendor Task Pair Split View" loading="lazy" /><div class="shot-cap">Task Pair Split View</div></a>
-      <a class="shot-card" href="#" onclick="openLightbox(2);return false"><img src="imcodes1.png" alt="Global Task Mode across 6 Servers" loading="lazy" /><div class="shot-cap">Global Task Mode</div></a>
-      <a class="shot-card" href="#" onclick="openLightbox(3);return false"><img src="imcodes2.png" alt="4K Multi-OS Remote Desktop" loading="lazy" /><div class="shot-cap">4K Multi-OS Remote Desktop</div></a>
-      <a class="shot-card" href="#" onclick="openLightbox(4);return false"><img src="imcodes-nodes.png" alt="Controlled Nodes &amp; AI Computer Use" loading="lazy" /><div class="shot-cap">Controlled Nodes &amp; OCU</div></a>
-      <a class="shot-card" href="#" onclick="openLightbox(5);return false"><img src="imcodes-clouddocs.png" alt="Cloud Docs &amp; Real-Time Node Collaboration" loading="lazy" /><div class="shot-cap">Cloud Docs &amp; Collaboration</div></a>
-      <a class="shot-card" href="#" onclick="openLightbox(6);return false"><img src="imcodes3.png" alt="Git Diff &amp; Local Web Preview" loading="lazy" /><div class="shot-cap">Git Diff &amp; Preview</div></a>
+    <a class="desktop-shot-stage" id="desktop-shot-stage" href="#" onclick="openLightbox(window.__desktopShotIdx || 0);return false">
+      <img id="desktop-shot-main-img" src="imcodes-sidebar.png" alt="AI Force Workbench &amp; Multi-Server Sidebar" />
+      <div class="desktop-shot-stage-bar">
+        <span id="desktop-shot-main-cap" data-i18n="dshot_cap_0">Desktop · AI Force Workbench &amp; Multi-Server Sidebar</span>
+        <span class="desktop-shot-stage-hint">Click to zoom 100% ↗</span>
+      </div>
+    </a>
+    <div class="desktop-shot-strip" role="tablist">
+      <button type="button" class="desktop-shot-thumb active" data-shot-idx="0" onclick="selectDesktopShot(0)"><img src="imcodes-sidebar.png" alt="AI Force Workbench" loading="lazy" /><span>01 Workbench</span></button>
+      <button type="button" class="desktop-shot-thumb" data-shot-idx="1" onclick="selectDesktopShot(1)"><img src="imcodes0.png" alt="Task Pair Split View" loading="lazy" /><span>02 Split View</span></button>
+      <button type="button" class="desktop-shot-thumb" data-shot-idx="2" onclick="selectDesktopShot(2)"><img src="imcodes1.png" alt="Global Task Mode" loading="lazy" /><span>03 Task Mode</span></button>
+      <button type="button" class="desktop-shot-thumb" data-shot-idx="3" onclick="selectDesktopShot(3)"><img src="imcodes2.png" alt="4K Remote Desktop" loading="lazy" /><span>04 4K Desktop</span></button>
+      <button type="button" class="desktop-shot-thumb" data-shot-idx="4" onclick="selectDesktopShot(4)"><img src="imcodes-nodes.png" alt="Controlled Nodes &amp; OCU" loading="lazy" /><span>05 Nodes &amp; OCU</span></button>
+      <button type="button" class="desktop-shot-thumb" data-shot-idx="5" onclick="selectDesktopShot(5)"><img src="imcodes-clouddocs.png" alt="Cloud Docs" loading="lazy" /><span>06 Cloud Docs</span></button>
+      <button type="button" class="desktop-shot-thumb" data-shot-idx="6" onclick="selectDesktopShot(6)"><img src="imcodes3.png" alt="Git Diff &amp; Preview" loading="lazy" /><span>07 Git &amp; Preview</span></button>
     </div>
   </div>
 
@@ -1673,11 +1985,9 @@ OPENCLAW_GATEWAY_TOKEN=... imcodes connect openclaw</div>
   <h2><span data-i18n="h_about">about</span></h2>
   <div class="panel">
     <p style="color:var(--fg-muted); font-size:13.5px;" data-i18n="about_text">
-      Personal project. Built almost entirely by
-      <a href="https://github.com/anthropics/claude-code">Claude Code</a>,
-      with contributions from
-      <a href="https://github.com/openai/codex">Codex</a> and
-      Antigravity CLI.
+      Personal project. Started out with Claude Code in the early days; now built and shipped with
+      Antigravity and <a href="https://github.com/openai/codex">Codex</a>.
+      Bye, Claude — see you never.
     </p>
   </div>
 </section>
@@ -1692,7 +2002,7 @@ OPENCLAW_GATEWAY_TOKEN=... imcodes connect openclaw</div>
 </section>
 
 <footer>
-  <span><a href="https://github.com/im4codes/imcodes/blob/master/LICENSE">BSL 1.1</a> &middot; <a href="https://github.com/im4codes/imcodes/blob/master/COMMERCIAL-LICENSE.md">commercial</a> &middot; <a href="https://github.com/im4codes/imcodes/blob/master/THIRD_PARTY_NOTICES.md">notices</a> &middot; <a href="https://github.com/im4codes/imcodes">source</a> &middot; <a href="privacy.html">privacy</a> &middot; <a href="terms.html">terms</a> &middot; <a href="support.html">support</a></span>
+  <span><a href="https://github.com/im4codes/imcodes/blob/master/LICENSE" data-i18n="footer_license">license</a> &middot; <a href="https://github.com/im4codes/imcodes/blob/master/COMMERCIAL-LICENSE.md">commercial</a> &middot; <a href="https://github.com/im4codes/imcodes/blob/master/THIRD_PARTY_NOTICES.md">notices</a> &middot; <a href="https://github.com/im4codes/imcodes">source</a> &middot; <a href="privacy.html">privacy</a> &middot; <a href="terms.html">terms</a> &middot; <a href="support.html">support</a></span>
   <span><a href="https://app.im.codes">app.im.codes</a></span>
 </footer>
 
@@ -1709,10 +2019,42 @@ OPENCLAW_GATEWAY_TOKEN=... imcodes connect openclaw</div>
 <script>
 const I18N = {
   "zh-CN": {
+    "h_live_demos": "实战演示",
+    "demo1_kicker": "01 · 全局任务模式与 P0 强制互审",
+    "demo1_title": "只需说出目标，其余全自动收敛闭环",
+    "demo1_desc": "主窗口拆解任务并复用记忆互通子窗口；全局任务看板一屏盯清进度，异厂商审计拦截 P0 返工直至 4/4 全绿。",
+    "demo2_kicker": "02 · 同厂商多账号 7 天额度自动均衡",
+    "demo2_title": "一次写入项目身份，后续自动挑最闲节点",
+    "demo2_desc": "一句话扫描多机 7d/5h 额度写入项目身份，后续直接派活自动路由给用量最低的节点，不浪费任何订阅额度。",
+    "demo3_kicker": "03 · 手机端核心三步曲",
+    "demo3_title": "先看全部对话与任务，随时派活审批，按需开 4K 远桌",
+    "demo3_desc": "真正脱离电脑工作：手机同步全部机器对话与任务、一键派活审批，需要时直接打开内置免费 4K 远程桌面。",
+    "h_compare": "一张表看懂 · 从「人工监工」到「AI 总控台」的代差",
+    "cmp_h1": "维度",
+    "cmp_h2": "传统多窗口 AI 用法",
+    "cmp_h3": "IM.codes 开源总控工作台",
+    "cmp_r1_k": "多项目并行",
+    "cmp_r1_o": "双屏挤满 30 个黑窗，或拉起失忆黑盒子代理盲目派活",
+    "cmp_r1_n": "主窗口拆解 + 按需建立复用记忆互通子窗口并行开发/审计，全局看板一屏盯进度",
+    "cmp_r2_k": "记忆与规范",
+    "cmp_r2_o": "跨窗跨机断层，上下文一压缩就失忆",
+    "cmp_r2_n": "所有主/子窗口跨机跨厂商记忆互通 + 四级永不压缩持久化身份",
+    "cmp_r3_k": "多厂商与额度",
+    "cmp_r3_o": "单厂商绑定，主力号限流/封号全线停摆",
+    "cmp_r3_n": "18+ SDK 原生混用 + 同厂商多账号 <code>7d</code> 额度自动均衡",
+    "cmp_r4_k": "质量与验收",
+    "cmp_r4_o": "单模型自写自夸，合入后 CI 飘红炸线上",
+    "cmp_r4_n": "隔离 Worktree + 异厂商 P0 强制互审 + 远程真机实测自动交付",
+    "cmp_r5_k": "离开工位后",
+    "cmp_r5_o": "要么停摆，要么背电脑连 VPN 四处救火",
+    "cmp_r5_n": "手机看对话任务、派活审批 + 内置免公网 4K 远桌与 AI 控机",
+    "cmp_r6_k": "工作与扩展边界",
+    "cmp_r6_o": "局限在单个终端里写代码，难以对接外部系统",
+    "cmp_r6_n": "写代码、运维、Word/Excel/PPT 协作与桌面自动化通吃；<code>imcodes send</code> 本机一行接告警、回调与微信/飞书/钉钉机器人",
     "page_title": "IM.codes — 别再只和单个 AI 聊天，指挥一整支 AI 军团",
     "nav_shots": "截图",
     "nav_download": "下载",
-    "sovereignty_note": "<strong>自托管、源码可用（<a href=\"#license-info\" style=\"color:inherit;text-decoration:underline;\">BSL 1.1</a>）、零厂商绑定</strong> —— 记忆、代码、文档与工具都在自己手里，任何模型与供应商随时自由切换（详见<a href=\"#license-info\" style=\"color:inherit;text-decoration:underline;\">许可证条款</a>）。",
+    "sovereignty_note": "<strong>自托管、源码公开、个人完全免费、零厂商绑定</strong> —— 记忆、代码、文档与工具全部留在自己手里，任何模型与供应商随时自由切换。",
     "copy_hint": "点击复制",
     "cta_download": "下载桌面版",
     "cta_all_downloads": "App 与全部平台",
@@ -1773,7 +2115,7 @@ const I18N = {
     "h_agents": "支持的代理",
     "h_reqs": "系统要求",
     "h_about": "关于",
-    "about_text": "个人项目。几乎完全由 <a href=\"https://github.com/anthropics/claude-code\">Claude Code</a> 构建，<a href=\"https://github.com/openai/codex\">Codex</a> 和 Antigravity CLI 也有重要贡献。",
+    "about_text": "个人项目。最初是用 Claude Code 起步的，现在由 Antigravity 和 <a href=\"https://github.com/openai/codex\">Codex</a> 持续构建与发布。再见了 Claude，永远不见。",
     "aikvm_badge_hw": "约 $15 AIKVMbox",
     "aikvm_badge_60hz": "最高 60Hz 采集 · WebRTC P2P/TURN",
     "aikvm_badge_bios": "7.5 MB 单文件",
@@ -1815,15 +2157,23 @@ const I18N = {
     "aidesk_cta_repo": "AIDesk 展示仓库",
     "disclaimer": "IM.codes 是一个独立的源码可用（source-available）项目，与 Anthropic、OpenAI、Google、阿里巴巴、OpenClaw 或任何其他被提及的公司无任何关联、认可或赞助关系。所有产品名称和商标均为其各自所有者的财产。",
     "license_note": "<strong>许可证（<a href=\"https://github.com/im4codes/imcodes/blob/master/LICENSE\">Business Source License 1.1 / BSL 1.1</a> — <a href=\"https://github.com/im4codes/imcodes/blob/master/COMMERCIAL-LICENSE.md\">商业授权说明</a> | <a href=\"https://github.com/im4codes/imcodes/blob/master/THIRD_PARTY_NOTICES.md\">第三方组件声明</a>）：</strong><br>&bull; <strong>非生产使用与个人生产使用：</strong> 在保留版权/协议声明及遵守商标限制的前提下，非生产环境评估/测试、复制、修改与合规再分发对任意规模组织均免费；自然人在个人设备/服务器上用于个人开发、学习、研究或个人自托管的个人使用永久免费（非组织集中部署或跨团队共享，且不用于第三方托管/SaaS/白标商业服务），不受雇主规模限制。<br>&bull; <strong>小型团队内部生产使用：</strong> 仅当按法律实体、所有关联公司/子公司及所有部署实例<strong>合并计算</strong>同时满足活跃用户/席位 <code>&lt;= 5 人</code>且组织总人数 <code>&lt;= 50 人</code>时，内部生产使用才属于附加使用授权的免费范围。<br>&bull; <strong>超出附加授权范围（需商业授权）：</strong> 在开源转换日前，合计超过任一阈值（如 <code>6/50</code> 或 <code>5/51</code>）的内部生产使用，或向第三方提供托管服务、多租户 SaaS、白标转售的生产使用（即使只有 1 人），均<strong>不属于</strong>附加生产使用授权范围，请联系 <code>support@im.codes</code> 获取商业授权。<br>&bull; <strong>开源转换：</strong> 每个版本公开发布满 4 年后自动转为 <a href=\"https://www.apache.org/licenses/LICENSE-2.0\">Apache License 2.0</a>（本版本转换日期为 <code>2030-11-26</code>）。",
+    "dshot_cap_0": "桌面端 · AI 军团工作台与多服务器侧边栏",
+    "dshot_cap_1": "桌面端 · 跨厂商结对任务并列视图",
+    "dshot_cap_2": "桌面端 · 全局任务模式（31 个任务 · 6 台服务器）",
+    "dshot_cap_3": "桌面端 · 4K 跨系统远程桌面",
+    "dshot_cap_4": "桌面端 · 受控节点与 AI 操控电脑",
+    "dshot_cap_5": "桌面端 · 云文档与实时节点协作",
+    "dshot_cap_6": "桌面端 · Git Diff 与本地 Web 预览",
+    "footer_license": "许可证",
     "nav_pillars": "痛点与解法",
     "nav_aikvm": "AIKVM",
     "badge_force": "IM.codes · AI Agent IM 工作台",
-    "badge_lockin": "自托管 · SDK 原生 · BSL 1.1",
+    "badge_lockin": "自托管 · 源码公开 · 个人免费",
     "badge_pair": "18+ SDK 智能体 · AIDesk 4K · 云文档",
-    "tagline": "你需要的最后一个 AI 工作台 —— 专为跨多台机器并行 5–10 个项目打造。",
+    "tagline": "让多项目多任务编程和工作像喝水一样简单：你的最后一个 AI 开源工作台。",
     "couplet_l1": "别再只和单个 AI 聊天，指挥一整支 AI 军团。",
     "couplet_l2": "一个工作台 —— 所有模型、所有机器，尽在你的掌控。",
-    "hero_intro": "<strong>IM.codes</strong> 是一个自托管、SDK 原生、源码可用（<a href=\"#license-info\" style=\"color:inherit;text-decoration:underline;\">BSL 1.1</a>）的 <strong>AI Agent IM 工作台</strong>，专为同时推进 5–10 个项目的开发者打造。原生直连 18+ 款 SDK/传输层智能体，整合跨机同步记忆与聊天记录、隔离的跨厂商结对任务、内网受控节点、内置免费 <strong>4K 远程桌面（AIDesk / AIDesk.to）</strong>与云文档，零厂商绑定。",
+    "hero_intro": "<strong>完全自举</strong>的开源自托管 AI 总控台（源码公开，个人完全免费）。<strong>写代码只是其中一环</strong>——跨机运维、Word/Excel/PPT 云文档协作、定时调度与 AI 桌面/浏览器自动化全部用同一套流程跑通。说清目标即可放心离席，吃着火锅唱着歌，让多项目自动拆解、互审、真机实测并交付。",
     "hero_stat_1": "<strong>18+ SDK 智能体 · 零绑定</strong>自由换模，自动均摊 7 天额度",
     "hero_stat_2": "<strong>记忆与对话跨机同步</strong>跨窗口、跨项目、跨服务器",
     "hero_stat_3": "<strong>AI + 4K 远程桌面</strong>AIDesk.to · 受控节点 · 手机手表",
@@ -1834,29 +2184,29 @@ const I18N = {
     "p1_badge": "统一 AI Agent IM 工作台",
     "p1_pain": "<strong>痛点：</strong>多机并行 5–10 个项目时，几十个终端标签和聊天窗散落各处，根本分不清谁卡住了、谁做完了、谁在等你。",
     "p1_desc": "IM.codes 用类 Discord 的多服务器 IM 工作台取代混乱窗口，让多项目并行一目了然。",
-    "p1_1": "多服务器图标侧栏、会话树、未读角标与空闲闪烁，所有项目与智能体状态一眼掌控。",
-    "p1_2": "随时拉起子会话，原生<strong>并列查看</strong>左右实时指挥执行者与审计者。",
+    "p1_1": "<strong>跨服务器聚合工作台 + 记忆互通子窗口：</strong>哪怕只有一台办公电脑，也能把所有并行项目收进同一视图。对话里说出目标后，<strong>主窗口（主控 Brain）</strong>先通读上下文拆解任务，再<strong>按需建立并复用一等子窗口</strong>并行开发与审计——可随时围观插话、全窗口记忆互通，绝非拉起一无所知的失忆黑盒 sub-agent 盲目派活。",
+    "p1_2": "<strong>全局任务模式：</strong>把所有机器、所有项目下正在执行、审计中、被 P0 打回返工和待拍板的任务统一收进一张实时进度看板，谁在跑、谁卡住、谁干完一眼看清；需要介入时随时切入分屏盯盘。",
     "p1_3": "文件树、Git Diff、仓库 Issue/PR/CI 或任意窗口可钉选到侧栏，桌面/网页/平板/手机实时同步。",
     "p2_title": "记忆割裂、压缩失忆、跨机交接痛苦",
     "p2_badge": "同步记忆 · 四级身份",
     "p2_pain": "<strong>痛点：</strong>每开新窗、上下文压缩、换模型或换机器都会丢背景，同样的规则与坑被迫反复讲。",
-    "p2_1": "自托管多语言记忆（本地嵌入 + pgvector）自动跨<strong>窗口、项目、服务器与模型厂商</strong>同步「问题→方案」摘要，并在时间线展示透明注入卡片。",
+    "p2_1": "<strong>所有主/子窗口记忆天然互通，告别失忆黑盒子代理：</strong>自托管多语种结构化记忆（本地向量 + pgvector）只提炼「问题 → 解法」结论，在<strong>主/子窗口、项目、服务器与不同模型厂商</strong>之间自动同步并展示召回卡片。",
     "p2_2": "<strong>四级抗压缩持久身份</strong>（用户 / 项目 / 结对 / 会话），压缩、重启与换模型都不丢铁律。",
     "p2_3": "支持<strong>跨机器读取聊天记录</strong>（同项目或跨项目），秒级对齐上下文、无缝交接任务，并支持消息置顶。",
     "p3_title": "多服务器与智能体各自孤岛、周额度冷热不均",
     "p3_badge": "跨服协作 · 7 天额度均衡",
     "p3_pain": "<strong>痛点：</strong>一个账号周额度刷爆，另一个却闲着；不同机器上的智能体互不通信，只能靠人肉复制粘贴传话。",
-    "p3_1": "跨服务器直发协作消息（<code>collab_send</code> / <code>imcodes send</code>），按 <strong>7 天额度</strong>跨账号自动均摊，执行池在 18+ 原生 SDK/传输间自动故障转移（零绑定）。",
-    "p3_2": "脚本会话与内置时区感知 Cron 自动承接告警、Webhook 与 CI 跟进，执行历史一键跳回会话。",
+    "p3_1": "跨服务器直发协作消息（<code>collab_send</code> / <code>imcodes send</code>），按 <strong>7 天额度</strong>跨账号自动均摊——即使只有一台机器，也可以开多个系统用户登录不同账号，当作不同服务器节点自动平衡额度——执行池在 18+ 原生 SDK 间无缝切换（零绑定）。",
+    "p3_2": "<strong>一行 <code>imcodes send</code> 本机打通万物：</strong>每台接入的 Win/macOS/Linux 电脑都可通过 <code>imcodes send</code> 直接向本机任意 AI 窗口发消息派活，几分钟接入运维告警、CI 回调、自写脚本与微信 / 飞书 / 钉钉机器人，配合 Script 会话与时区感知 Cron 创造无限可能。",
     "p4_title": "AI 自己批改自己作业、多任务在共享机器撞车",
     "p4_badge": "执行者 × 审计者 · Worktree",
     "p4_pain": "<strong>痛点：</strong>单个 AI 自说自话报完成却藏着 Bug，同一工作区改冲突，两个任务还会同时抢占同一台测试机或 GPU。",
     "p4_1": "独立 Git Worktree 运行跨厂商 <strong>Executor × Auditor</strong> 结对（<code>PASS</code> / <code>REWORK</code> 直到测试与 CI 全绿），配合共享资源锁（<code>pair_resource_claim</code>）防止测试机/GPU 撞车。",
-    "p4_2": "支持主力/经济<strong>执行池</strong>、多智能体 Team 讨论及回合级<strong>监督执行</strong>（<code>关闭</code> / <code>监督</code> / <code>监督 + 审计</code>），让 SDK 原生长时间运行先复核再交付。",
+    "p4_2": "<strong>一线实战配搭推荐：</strong>推荐用 <strong>Antigravity</strong>（或未封号的 <strong>Claude</strong>）做主控 Brain，<strong>Codex</strong> 负责独立审计兜底——遇到 Codex 因过度保守安全理由罢工，还可授权主控临时踢掉换节点顶上；同时支持多 Agent 团队讨论与监督执行。",
     "p5_title": "跨机同时控 AI 与电脑 —— 隔着太平洋也能干活",
     "p5_badge": "AIDesk 4K · 内网受控节点",
     "p5_pain": "<strong>痛点：</strong>远桌软件按席位收费、限速或内网连不通；AI 需要操作真实桌面、浏览器或手机时又把人锁死在工位前。",
-    "p5_1": "桌面、网页、iPad、iPhone Duo/折叠屏、原生 iOS/Android App（锁屏进度条、自定义热词流式语音）与 Apple Watch 抬手派活全端实时同步。",
+    "p5_1": "<strong>手机就是随身总控台（三顺位全打通）：</strong>① 一眼看清所有机器的对话与任务（含 iOS 锁屏实时进度）→ ② 随时语音/文字派活与一键审批 → ③ 按需打开内置免费 4K 远程桌面——与桌面端、Web、iPad、折叠屏及 Apple Watch 实时同步，真正脱离电脑工作。",
     "p5_2": "Rust 内网受控节点（<code>imcodes-edge</code>，免公网 IP/VPN）提供受限 <code>exec_remote</code>、文件传输，以及<strong>原生 UI 树读取 + 多步批量桌面操控</strong>（<code>computer_use_call</code>，远快于老式单步截屏点击；基于 <a href=\"https://github.com/iFurySt/open-codex-computer-use\">Open Computer Use</a>，Leo，MIT 演进）与 CDP 浏览器自动化。",
     "p5_3": "内置免费 <strong>4K 远程桌面（AIDesk / AIDesk.to）</strong>，覆盖 Windows/macOS/Linux，最多支持 <strong>16 台远桌墙</strong>、手机触控与虚拟鼠标，人类随时一键接管。",
     "p6_title": "人不在电脑前，查代码、看 Diff 与预览 localhost 太麻烦",
@@ -1879,10 +2229,42 @@ const I18N = {
     "aikvm_opt_note": "<strong>可选硬件扩展：</strong>使用 IM.codes 与 AIDesk 4K 远程桌面完全不需要购买任何硬件。仅当你希望实现带外 BIOS 恢复、虚拟 ISO 挂载或物理 ATX 开关机时，再选配 ~$15 的 AIKVMbox。"
   },
   "zh-TW": {
+    "h_live_demos": "實戰演示",
+    "demo1_kicker": "01 · 全域任務模式與 P0 強制互審",
+    "demo1_title": "只需說出目標，其餘全自動收斂閉環",
+    "demo1_desc": "主視窗拆解任務並複用記憶互通子視窗；全域任務看板一屏盯清進度，異廠商審計攔截 P0 返工直至 4/4 全綠。",
+    "demo2_kicker": "02 · 同廠商多帳號 7 天額度自動均衡",
+    "demo2_title": "一次寫入專案身份，後續自動挑最閒節點",
+    "demo2_desc": "一句話掃描多機 7d/5h 額度寫入專案身份，後續直接派工自動路由給用量最低的節點，不浪費任何訂閱額度。",
+    "demo3_kicker": "03 · 手機端核心三部曲",
+    "demo3_title": "先看全部對話與任務，隨時派工審批，按需開 4K 遠桌",
+    "demo3_desc": "真正脫離電腦工作：手機同步全部機器對話與任務、一鍵派工審批，需要時直接打開內建免費 4K 遠端桌面。",
+    "h_compare": "一張表看懂 · 從「人工監工」到「AI 總控台」的代差",
+    "cmp_h1": "維度",
+    "cmp_h2": "傳統多視窗 AI 用法",
+    "cmp_h3": "IM.codes 開源總控工作台",
+    "cmp_r1_k": "多專案並行",
+    "cmp_r1_o": "雙螢幕擠滿 30 個黑窗，或拉起失憶黑盒子代理盲目派工",
+    "cmp_r1_n": "主視窗拆解 + 按需建立複用記憶互通子視窗並行開發/審計，全域看板一屏盯進度",
+    "cmp_r2_k": "記憶與規範",
+    "cmp_r2_o": "跨窗跨機斷層，上下文一壓縮就失憶",
+    "cmp_r2_n": "所有主/子視窗跨機跨廠商記憶互通 + 四級永不壓縮持久化身份",
+    "cmp_r3_k": "多廠商與額度",
+    "cmp_r3_o": "單廠商綁定，主力帳號限流/封鎖全線停擺",
+    "cmp_r3_n": "18+ SDK 原生混用 + 同廠商多帳號 <code>7d</code> 額度自動均衡",
+    "cmp_r4_k": "品質與驗收",
+    "cmp_r4_o": "單模型自寫自誇，合入後 CI 飄紅炸線上",
+    "cmp_r4_n": "隔離 Worktree + 異廠商 P0 強制互審 + 遠端真機實測自動交付",
+    "cmp_r5_k": "離開工位後",
+    "cmp_r5_o": "要麼停擺，要麼背電腦連 VPN 四處救火",
+    "cmp_r5_n": "手機看對話任務、派工審批 + 內建免公網 4K 遠桌與 AI 控機",
+    "cmp_r6_k": "工作與擴充邊界",
+    "cmp_r6_o": "侷限在單個終端機裡寫程式，難以對接外部系統",
+    "cmp_r6_n": "寫程式、維運、Word/Excel/PPT 協作與桌面自動化通吃；<code>imcodes send</code> 本機一行接告警、回呼與機器人",
     "page_title": "IM.codes — 別再只和單一 AI 聊天，指揮一整支 AI 軍團",
     "nav_shots": "截圖",
     "nav_download": "下載",
-    "sovereignty_note": "<strong>自託管、源碼可用（<a href=\"#license-info\" style=\"color:inherit;text-decoration:underline;\">BSL 1.1</a>）、零廠商綁定</strong> —— 記憶、程式碼、文件與工具都在自己手裡，任何模型與供應商隨時自由切換（詳見<a href=\"#license-info\" style=\"color:inherit;text-decoration:underline;\">授權條款</a>）。",
+    "sovereignty_note": "<strong>自託管、源碼可用、零廠商綁定</strong> —— 記憶、程式碼、文件與工具都在自己手裡，任何模型與供應商隨時自由切換（詳見<a href=\"#license-info\" style=\"color:inherit;text-decoration:underline;\">授權條款</a>）。",
     "copy_hint": "點擊複製",
     "cta_download": "下載桌面版",
     "cta_all_downloads": "App 與全部平台",
@@ -1943,7 +2325,7 @@ const I18N = {
     "h_agents": "支援的代理",
     "h_reqs": "系統需求",
     "h_about": "關於",
-    "about_text": "個人專案。幾乎完全由 <a href=\"https://github.com/anthropics/claude-code\">Claude Code</a> 建構，<a href=\"https://github.com/openai/codex\">Codex</a> 和 Antigravity CLI 也有重要貢獻。",
+    "about_text": "個人專案。最初是用 Claude Code 起步的，現在由 Antigravity 和 <a href=\"https://github.com/openai/codex\">Codex</a> 持續建置與發布。再見了 Claude，永遠不見。",
     "aikvm_badge_hw": "約 $15 AIKVMbox",
     "aikvm_badge_60hz": "最高 60Hz 擷取 · WebRTC P2P/TURN",
     "aikvm_badge_bios": "7.5 MB 單檔",
@@ -1985,15 +2367,23 @@ const I18N = {
     "aidesk_cta_repo": "AIDesk 展示倉庫",
     "disclaimer": "IM.codes 是一個獨立的源碼可用（source-available）專案，與 Anthropic、OpenAI、Google、阿里巴巴、OpenClaw 或任何其他被提及的公司無任何關聯、認可或贊助關係。所有產品名稱和商標均為其各自擁有者的財產。",
     "license_note": "<strong>授權條款（<a href=\"https://github.com/im4codes/imcodes/blob/master/LICENSE\">Business Source License 1.1 / BSL 1.1</a> — <a href=\"https://github.com/im4codes/imcodes/blob/master/COMMERCIAL-LICENSE.md\">商業授權說明</a> | <a href=\"https://github.com/im4codes/imcodes/blob/master/THIRD_PARTY_NOTICES.md\">第三方元件聲明</a>）：</strong><br>&bull; <strong>非生產使用與個人生產使用：</strong> 在保留版權/授權聲明並遵守商標限制的前提下，非生產環境評估/測試、複製、修改與合規再分發對任意規模組織均免費；自然人在個人裝置/伺服器上用於個人開發、學習、研究或個人自託管的個人使用永久免費（非組織集中部署或跨團隊共享，且不用於第三方託管/SaaS/白標商業服務），不受雇主規模限制。<br>&bull; <strong>小型團隊內部生產使用：</strong> 僅當按法律實體、所有關聯企業/子公司及所有部署實例<strong>合併計算</strong>同時滿足活躍使用者/席位 <code>&lt;= 5 人</code>且組織總人數 <code>&lt;= 50 人</code>時，內部生產使用才屬於附加使用授權的免費範圍。<br>&bull; <strong>超出附加授權範圍（需商業授權）：</strong> 在開源轉換日前，合計超過任一門檻（如 <code>6/50</code> 或 <code>5/51</code>）的內部生產使用，或向第三方提供託管服務、多租戶 SaaS、白標轉售的生產使用（即使僅有 1 人），均<strong>不屬於</strong>附加生產使用授權範圍，請聯繫 <code>support@im.codes</code> 取得商業授權。<br>&bull; <strong>開源轉換：</strong> 每個版本公開發布滿 4 年後自動轉為 <a href=\"https://www.apache.org/licenses/LICENSE-2.0\">Apache License 2.0</a>（本版本轉換日期為 <code>2030-11-26</code>）。",
+    "dshot_cap_0": "桌面端 · AI 軍團工作台與多伺服器側邊欄",
+    "dshot_cap_1": "桌面端 · 跨廠商結對任務並列檢視",
+    "dshot_cap_2": "桌面端 · 全域任務模式（31 個任務 · 6 台伺服器）",
+    "dshot_cap_3": "桌面端 · 4K 跨系統遠端桌面",
+    "dshot_cap_4": "桌面端 · 受控節點與 AI 操控電腦",
+    "dshot_cap_5": "桌面端 · 雲端文件與即時節點協作",
+    "dshot_cap_6": "桌面端 · Git Diff 與本機 Web 預覽",
+    "footer_license": "授權條款",
     "nav_pillars": "痛點與解法",
     "nav_aikvm": "AIKVM",
     "badge_force": "IM.codes · AI Agent IM 工作台",
-    "badge_lockin": "自託管 · SDK 原生 · BSL 1.1",
+    "badge_lockin": "自託管 · 原始碼公開 · 個人免費",
     "badge_pair": "18+ SDK 代理 · AIDesk 4K · 雲文件",
     "tagline": "你需要的最後一個 AI 工作台 —— 專為跨多台機器並行 5–10 個專案打造。",
     "couplet_l1": "別再只和單一 AI 聊天，指揮一整支 AI 軍團。",
     "couplet_l2": "一個工作台 —— 所有模型、所有機器，盡在你的掌控。",
-    "hero_intro": "<strong>IM.codes</strong> 是一個自託管、SDK 原生、原始碼可用（<a href=\"#license-info\" style=\"color:inherit;text-decoration:underline;\">BSL 1.1</a>）的 <strong>AI Agent IM 工作台</strong>，專為同時推進 5–10 個專案的開發者打造。原生直連 18+ 款 SDK/傳輸層代理，整合跨機同步記憶與聊天紀錄、隔離的跨廠商結對任務、內網受控節點、內建免費 <strong>4K 遠端桌面（AIDesk / AIDesk.to）</strong>與雲文件，零廠商綁定。",
+    "hero_intro": "<strong>IM.codes</strong> 是一個自託管、SDK 原生、原始碼可用的 <strong>AI Agent IM 工作台</strong>，專為同時推進 5–10 個專案的開發者打造。原生直連 18+ 款 SDK/傳輸層代理，整合跨機同步記憶與聊天紀錄、隔離的跨廠商結對任務、內網受控節點、內建免費 <strong>4K 遠端桌面（AIDesk / AIDesk.to）</strong>與雲文件，零廠商綁定。",
     "hero_stat_1": "<strong>18+ SDK 代理 · 零綁定</strong>自由換模，自動均攤 7 天額度",
     "hero_stat_2": "<strong>記憶與對話跨機同步</strong>跨視窗、跨專案、跨伺服器",
     "hero_stat_3": "<strong>AI + 4K 遠端桌面</strong>AIDesk.to · 受控節點 · 手機手錶",
@@ -2004,7 +2394,7 @@ const I18N = {
     "p1_badge": "統一 AI Agent IM 工作台",
     "p1_pain": "<strong>痛點：</strong>多機並行 5–10 個專案時，幾十個終端分頁與聊天窗散落各處，分不清誰卡住了、誰完成了、誰在等你。",
     "p1_desc": "IM.codes 用類 Discord 的多伺服器 IM 工作台取代混亂視窗，讓多專案並行一目了然。",
-    "p1_1": "多伺服器圖示側欄、會話樹、未讀角標與閒置閃爍，所有專案與代理狀態一眼掌控。",
+    "p1_1": "<strong>跨伺服器聚合工作台</strong>：不管連著多少台伺服器，把所有常用專案與任務視窗直接聚合到同一檢視秒切派活，搭配多服側欄，誰在跑、誰卡住、誰做完一眼看清。",
     "p1_2": "隨時開啟子會話，原生<strong>並列檢視</strong>左右即時指揮執行者與稽核者。",
     "p1_3": "檔案樹、Git Diff、儲存庫 Issue/PR/CI 或任意視窗皆可釘選到側欄，桌面/網頁/平板/手機即時同步。",
     "p2_title": "記憶割裂、壓縮失憶、跨機交接痛苦",
@@ -2016,7 +2406,7 @@ const I18N = {
     "p3_title": "多伺服器與代理各自孤島、週額度冷熱不均",
     "p3_badge": "跨服協作 · 7 天額度均衡",
     "p3_pain": "<strong>痛點：</strong>一個帳號週額度用盡，另一個卻閒置；不同機器上的代理無法協作，只能靠手動複製貼上。",
-    "p3_1": "跨伺服器直發協作訊息（<code>collab_send</code> / <code>imcodes send</code>），依 <strong>7 天額度</strong>跨帳號自動均攤，執行池於 18+ 原生 SDK/傳輸間自動容錯轉移（零綁定）。",
+    "p3_1": "跨伺服器直發協作訊息（<code>collab_send</code> / <code>imcodes send</code>），依 <strong>7 天額度</strong>跨帳號自動均攤——即使只有一台機器，也可開多個系統使用者登入不同帳號，當作不同伺服器節點自動平衡額度——執行池於 18+ 原生 SDK 間無縫切換（零綁定）。",
     "p3_2": "腳本會話與內建時區感知 Cron 自動處理告警、Webhook 與 CI 追蹤，執行紀錄可一鍵跳回會話。",
     "p4_title": "AI 自己批改作業、多任務在共用機器撞車",
     "p4_badge": "執行者 × 稽核者 · Worktree",
@@ -2026,7 +2416,7 @@ const I18N = {
     "p5_title": "跨機同時控 AI 與電腦 —— 隔著太平洋也能幹活",
     "p5_badge": "AIDesk 4K · 內網受控節點",
     "p5_pain": "<strong>痛點：</strong>遠端桌面依席位收費、限速或內網連不通；AI 需要操作真實桌面、瀏覽器或手機時又把人綁在座位上。",
-    "p5_1": "桌面、網頁、iPad、iPhone Duo/摺疊機、原生 iOS/Android App（鎖屏進度條、自訂熱詞串流語音）與 Apple Watch 抬手派工全端即時同步。",
+    "p5_1": "<strong>手機就是日常工作的核心，完全可以脫離電腦</strong>——原生 iOS/Android App 隨時語音（自訂熱詞串流語音）或文字派工、審批拍板、盯即時進度（鎖定畫面同步更新）、看 diff / 預覽 localhost、接管 4K 遠端桌面，與桌面/網頁/iPad/iPhone Duo/摺疊機全端即時同步，連 Apple Watch 也能抬手派工。",
     "p5_2": "Rust 內網受控節點（<code>imcodes-edge</code>，免公網 IP/VPN）提供受限 <code>exec_remote</code>、檔案傳輸，以及<strong>原生 UI 樹讀取 + 多步批次桌面操控</strong>（<code>computer_use_call</code>，遠快於傳統單步截圖點擊；基於 <a href=\"https://github.com/iFurySt/open-codex-computer-use\">Open Computer Use</a>，Leo，MIT 演進）與 CDP 瀏覽器自動化。",
     "p5_3": "內建免費 <strong>4K 遠端桌面（AIDesk / AIDesk.to）</strong>，支援 Windows/macOS/Linux、最多 <strong>16 台遠桌牆</strong>、手機觸控與虛擬滑鼠，人類隨時一鍵接管。",
     "p6_title": "不在電腦前，查程式碼、看 Diff 與預覽 localhost 太麻煩",
@@ -2049,10 +2439,42 @@ const I18N = {
     "aikvm_opt_note": "<strong>可選硬體擴充：</strong>使用 IM.codes 與 AIDesk 4K 遠端桌面無需任何額外硬體。僅在需要頻外 BIOS 修復、虛擬 ISO 掛載或實體 ATX 開關機時，再選配約 $15 的 AIKVMbox。"
   },
   "ja": {
+    "h_live_demos": "実戦デモ",
+    "demo1_kicker": "01 · グローバルタスクモード & P0 強制相互監査",
+    "demo1_title": "目標を伝えるだけ — 自動で収束して完了へ",
+    "demo1_desc": "メインウィンドウがタスクを分解しメモリ共有サブウィンドウを再利用。全体ボードで進捗を一望し、クロスベンダー監査が P0 を捕捉して 4/4 オールグリーンまで収束します。",
+    "demo2_kicker": "02 · 同一ベンダー複数アカウントの 7 日間クォータ自動均衡",
+    "demo2_title": "一度プロジェクトアイデンティティへ保存すれば、常に最も空いたノードへ自動配分",
+    "demo2_desc": "一言で複数マシンの 7d/5h クォータをスキャンして保存。以後のタスクは自動的に使用率の低いノードへルーティングされます。",
+    "demo3_kicker": "03 · スマホ主軸の 3 ステップ",
+    "demo3_title": "全会話とタスクを一望 → いつでも指示・承認 → 必要時のみ 4K リモートデスクトップ",
+    "demo3_desc": "PC を持ち歩かずに完結：スマホで全マシンの会話・タスク確認と指示・承認を行い、必要なときだけ内蔵の無料 4K リモートデスクトップを開けます。",
+    "h_compare": "ひと目で比較 · 従来のマルチウィンドウ AI vs IM.codes",
+    "cmp_h1": "項目",
+    "cmp_h2": "従来のマルチウィンドウ AI",
+    "cmp_h3": "IM.codes 統合ワークベンチ",
+    "cmp_r1_k": "並列プロジェクト",
+    "cmp_r1_o": "30 個の端末タブ、または記憶喪失のブラックボックス代理へ盲目指示",
+    "cmp_r1_n": "メインウィンドウが分解し記憶共有サブウィンドウを再利用。全体ボードで 1 画面監視",
+    "cmp_r2_k": "メモリと規約",
+    "cmp_r2_o": "ウィンドウ・マシン間で断絶し、圧縮で規約を忘れる",
+    "cmp_r2_n": "全メイン/サブ間でクロスサーバー・クロスベンダー記憶共有 + 4 層圧縮耐性アイデンティティ",
+    "cmp_r3_k": "ベンダーとクォータ",
+    "cmp_r3_o": "単一ベンダー依存で制限到達時に全停止",
+    "cmp_r3_n": "18+ SDK ネイティブ混用 + 同一ベンダー複数アカウントの <code>7d</code> 自動分散",
+    "cmp_r4_k": "品質と検証",
+    "cmp_r4_o": "単一モデルの自己採点で CI や本番が壊れる",
+    "cmp_r4_n": "隔離 Worktree + クロスベンダー P0 ブロッキング監査 + リモート実機検証",
+    "cmp_r5_k": "外出時",
+    "cmp_r5_o": "作業停止か、PC を抱えて VPN 接続で対応",
+    "cmp_r5_n": "スマホで全会話/タスク・指示・承認 + 内蔵トンネル不要 4K 遠隔デスクトップ",
+    "cmp_r6_k": "業務と拡張範囲",
+    "cmp_r6_o": "単一のコーディング端末内に閉じ、外部連携が困難",
+    "cmp_r6_n": "開発・運用・Word/Excel/PPT 協業・デスクトップ自動化に対応。<code>imcodes send</code> 1 行でアラートや Bot と連携",
     "page_title": "IM.codes — 1つの AI とチャットする時代は終わり。AI 軍団を指揮せよ。",
     "nav_shots": "スクリーンショット",
     "nav_download": "ダウンロード",
-    "sovereignty_note": "<strong>セルフホスト・ソース公開（<a href=\"#license-info\" style=\"color:inherit;text-decoration:underline;\">BSL 1.1</a>）・ベンダーロックインなし</strong> —— メモリ、コード、ドキュメントはすべて自分のインフラに残り、任意のモデルやプロバイダーを切り替えられます（詳細は<a href=\"#license-info\" style=\"color:inherit;text-decoration:underline;\">ライセンス条項</a>）。",
+    "sovereignty_note": "<strong>セルフホスト・ソース公開・ベンダーロックインなし</strong> —— メモリ、コード、ドキュメントはすべて自分のインフラに残り、任意のモデルやプロバイダーを切り替えられます（詳細は<a href=\"#license-info\" style=\"color:inherit;text-decoration:underline;\">ライセンス条項</a>）。",
     "copy_hint": "クリックでコピー",
     "cta_download": "デスクトップ版をダウンロード",
     "cta_all_downloads": "アプリ & 全プラットフォーム",
@@ -2113,7 +2535,7 @@ const I18N = {
     "h_agents": "対応エージェント",
     "h_reqs": "要件",
     "h_about": "概要",
-    "about_text": "個人プロジェクト。ほぼ全てを <a href=\"https://github.com/anthropics/claude-code\">Claude Code</a> が構築、<a href=\"https://github.com/openai/codex\">Codex</a> と Antigravity CLI も重要な貢献。",
+    "about_text": "個人プロジェクトです。初期は Claude Code で始めましたが、現在は Antigravity と <a href=\"https://github.com/openai/codex\">Codex</a> で開発・リリースしています。さよなら Claude、二度と会うことはないでしょう。",
     "aikvm_badge_hw": "約 $15 AIKVMbox",
     "aikvm_badge_60hz": "最大 60Hz キャプチャ · WebRTC P2P/TURN",
     "aikvm_badge_bios": "7.5 MB 単一バイナリ",
@@ -2155,15 +2577,23 @@ const I18N = {
     "aidesk_cta_repo": "AIDesk ショーケース",
     "disclaimer": "IM.codes は独立したソース公開（source-available）プロジェクトであり、Anthropic、OpenAI、Google、Alibaba、OpenClaw、またはその他の言及された企業との提携、承認、スポンサーシップはありません。すべての製品名および商標は各所有者に帰属します。",
     "license_note": "<strong>ライセンス（<a href=\"https://github.com/im4codes/imcodes/blob/master/LICENSE\">Business Source License 1.1 / BSL 1.1</a> — <a href=\"https://github.com/im4codes/imcodes/blob/master/COMMERCIAL-LICENSE.md\">商用ライセンス案内</a> | <a href=\"https://github.com/im4codes/imcodes/blob/master/THIRD_PARTY_NOTICES.md\">サードパーティ表記</a>）：</strong><br>&bull; <strong>非本番利用および個人本番利用:</strong> 著作権・ライセンス表示と商標規定を遵守する限り、非本番環境での評価・テスト・複製・改変・再配布は組織規模を問わず無料です。自然人が個人端末・個人サーバーで個人開発・学習・研究・個人セルフホストのために利用する場合は雇用主の規模に関わらず永続的に無料です（組織による集中配備・共有および第三者向けホスティング/SaaS/ホワイトラベル商用提供を除く）。<br>&bull; <strong>小規模チームの本番利用:</strong> 法人・関連会社および全インスタンスを<strong>合算</strong>し、アクティブユーザー <code>&lt;= 5 名</code> <strong>かつ</strong> 組織総人員 <code>&lt;= 50 名</code>の両方を満たす場合に限り、内部本番利用が追加利用許諾の無料対象となります。<br>&bull; <strong>追加利用許諾の対象外（商用ライセンス必須）:</strong> 移行日前において上記上限を超える内部本番利用（例: <code>6/50</code> や <code>5/51</code>）、または人数を問わず（1 名でも）ホスティング・マネージド・マルチテナント SaaS やホワイトラベル商用提供の本番利用は追加利用許諾の対象外となり、<code>support@im.codes</code> での商用ライセンス取得が必要です。<br>&bull; <strong>移行日:</strong> 各バージョンの公開から 4 年後（本リリースは <code>2030-11-26</code>）に <a href=\"https://www.apache.org/licenses/LICENSE-2.0\">Apache License 2.0</a> へ移行します。",
+    "dshot_cap_0": "デスクトップ · AI フォース・ワークベンチ＆マルチサーバーサイドバー",
+    "dshot_cap_1": "デスクトップ · 異ベンダー Pair タスク分割ビュー",
+    "dshot_cap_2": "デスクトップ · グローバルタスクモード（31 タスク · 6 サーバー）",
+    "dshot_cap_3": "デスクトップ · 4K マルチ OS リモートデスクトップ",
+    "dshot_cap_4": "デスクトップ · 管理ノード＆AI PC 操作",
+    "dshot_cap_5": "デスクトップ · クラウドドキュメント＆リアルタイム共同編集",
+    "dshot_cap_6": "デスクトップ · Git Diff＆ローカル Web プレビュー",
+    "footer_license": "ライセンス",
     "nav_pillars": "課題と解決策",
     "nav_aikvm": "AIKVM",
     "badge_force": "IM.codes · AI Agent IM ワークベンチ",
-    "badge_lockin": "セルフホスト · SDK ネイティブ · BSL 1.1",
+    "badge_lockin": "セルフホスト · ソース公開 · 個人無料",
     "badge_pair": "18+ SDK エージェント · AIDesk 4K · クラウド文書",
     "tagline": "最後に選ぶ AI ワークベンチ —— 複数マシンで 5〜10 プロジェクトを並列運用するための日常環境。",
     "couplet_l1": "1つの AI とチャットする時代は終わり。AI 軍団を指揮せよ。",
     "couplet_l2": "1つのワークベンチ —— すべてのモデル、すべてのマシンをあなたの指揮下に。",
-    "hero_intro": "<strong>IM.codes</strong> は、複数サーバーで 5〜10 個のプロジェクトを並列運用する開発者向けのセルフホスト・SDK ネイティブ・ソース公開（<a href=\"#license-info\" style=\"color:inherit;text-decoration:underline;\">BSL 1.1</a>）<strong>AI Agent IM ワークベンチ</strong>です。18 以上のネイティブ SDK/トランスポートエージェント、マシン間同期メモリ＆チャット履歴、隔離されたクロスベンダー Task Pair、NAT 内制御ノード、無料 <strong>4K リモートデスクトップ（AIDesk / AIDesk.to）</strong>、クラウド文書を 1 つに統合します。",
+    "hero_intro": "<strong>IM.codes</strong> は、複数サーバーで 5〜10 個のプロジェクトを並列運用する開発者向けのセルフホスト・SDK ネイティブ・ソース公開<strong>AI Agent IM ワークベンチ</strong>です。18 以上のネイティブ SDK/トランスポートエージェント、マシン間同期メモリ＆チャット履歴、隔離されたクロスベンダー Task Pair、NAT 内制御ノード、無料 <strong>4K リモートデスクトップ（AIDesk / AIDesk.to）</strong>、クラウド文書を 1 つに統合します。",
     "hero_stat_1": "<strong>18+ SDK エージェント · 自由切替</strong>モデル切替と 7 日枠の自動均衡",
     "hero_stat_2": "<strong>メモリ＆履歴を完全同期</strong>ウィンドウ・PJ・サーバー横断",
     "hero_stat_3": "<strong>AI + 4K リモートデスクトップ</strong>AIDesk.to · ノード · モバイル＆Watch",
@@ -2174,7 +2604,7 @@ const I18N = {
     "p1_badge": "統合 AI Agent IM ワークベンチ",
     "p1_pain": "<strong>課題：</strong>複数サーバーで 5〜10 プロジェクトを同時に回すと端末タブとチャット窓が増殖し、何が詰まり何が終わったか見失います。",
     "p1_desc": "Discord 風のマルチサーバー IM 画面で、すべての並列プロジェクトを一望できます。",
-    "p1_1": "サーバー切替サイドバー、セッションツリー、未読バッジ、アイドル点滅で状態を即座に把握。",
+    "p1_1": "<strong>サーバー横断アグリゲートワークベンチ</strong>：接続台数に関係なくよく使うプロジェクトとタスク窓口を 1 画面に集約して即切替・即指示。サイドバー付きで、実行中・ブロック中・完了が一目でわかります。",
     "p1_2": "サブセッションを即起動し、ネイティブ分割ビューで Executor と Auditor を左右に並べてリアルタイム操縦。",
     "p1_3": "ファイル・Git Diff・Issue/PR/CI・任意パネルをサイドバーにピン留めし、全端末で同期。",
     "p2_title": "記憶の分断、圧縮による忘却、マシン引継ぎの手間",
@@ -2186,7 +2616,7 @@ const I18N = {
     "p3_title": "孤立したサーバー・エージェントと偏る週間クォータ",
     "p3_badge": "クロスサーバー · 7日枠バランス",
     "p3_pain": "<strong>課題：</strong>あるアカウントは週間上限に到達し別の枠は余るのに、別マシンのエージェント同士は連携できずコピペ中継に追われます。",
-    "p3_1": "サーバー間直接メッセージ（<code>collab_send</code> / <code>imcodes send</code>）と <strong>7 日クォータの自動平準化</strong>、18+ ネイティブ SDK/トランスポート間の Execution Pool フェイルオーバーを搭載。",
+    "p3_1": "サーバー間直接メッセージ（<code>collab_send</code> / <code>imcodes send</code>）と <strong>7 日クォータの自動平準化</strong>（1 台のマシンでも別 OS ユーザーで複数アカウントにログインすれば独立サーバーとして自動分散可能）、18+ ネイティブ SDK 間の Execution Pool フェイルオーバーを搭載。",
     "p3_2": "Script セッションとタイムゾーン対応 Cron でアラート・Webhook・CI フォローを自動化し、履歴からセッションへ即ジャンプ。",
     "p4_title": "AI の自己採点と共有テスト機での衝突",
     "p4_badge": "Executor × Auditor · Worktree",
@@ -2196,7 +2626,7 @@ const I18N = {
     "p5_title": "AI と PC をマシン横断・海外からも同時操作",
     "p5_badge": "AIDesk 4K · NAT内制御ノード",
     "p5_pain": "<strong>課題：</strong>リモートデスクトップは席課金・帯域制限・NAT 越え失敗が多く、GUI・ブラウザ・実機スマホ操作のたびに机に縛られます。",
-    "p5_1": "デスクトップ / Web / iPad / iPhone Duo / iOS・Android ネイティブ（ロック画面進捗、カスタムホットワード音声認識）/ Apple Watch がリアルタイム同期。",
+    "p5_1": "<strong>スマホこそが日々の司令塔。PC を持ち歩かなくても完結します。</strong>ネイティブ iOS/Android アプリから音声（カスタムホットワード対応ストリーミング音声）やテキストでタスク指示・承認判断・進捗監視（ロック画面にも同期）・diff/localhost 確認・4K リモートデスクトップ操作まで可能。デスクトップ / Web / iPad / iPhone Duo・折りたたみとリアルタイム同期し、Apple Watch でも手首から指示できます。",
     "p5_2": "NAT 内 Rust 制御ノード（<code>imcodes-edge</code>、パブリック IP/VPN 不要）で <code>exec_remote</code>、ファイル転送、高速な<strong>ネイティブ UI ツリー解析＋マルチステップ一括デスクトップ操作</strong>（<code>computer_use_call</code>、遅い単発スクショ操作を大幅高速化；<a href=\"https://github.com/iFurySt/open-codex-computer-use\">Open Computer Use</a>、Leo、MIT を基盤に拡張）＆CDP ブラウザ自動化を実行。",
     "p5_3": "無料の <strong>4K リモートデスクトップ（AIDesk / AIDesk.to）</strong>を内蔵。最大 <strong>16 台のデスクトップウォール</strong>、モバイル仮想マウス、いつでも人間が即座に引き継ぎ可能。",
     "p6_title": "離席中のコード確認・Git Diff・localhost プレビュー",
@@ -2219,10 +2649,42 @@ const I18N = {
     "aikvm_opt_note": "<strong>オプション拡張：</strong>IM.codes と AIDesk 4K リモートデスクトップに追加ハードウェアは不要です。BIOS レベル復旧・仮想 ISO・ATX 電源制御が必要な場合のみ、約 $15 の AIKVMbox を組み合わせてください。"
   },
   "ko": {
+    "h_live_demos": "실전 데모",
+    "demo1_kicker": "01 · 글로벌 태스크 모드 & P0 강제 교차 감사",
+    "demo1_title": "목표만 말하면 — 자동으로 수렴해 마무리됩니다",
+    "demo1_desc": "메인 창이 작업을 분해하고 메모리 공유 서브 창을 재사용하며, 글로벌 보드에서 한눈에 진행을 확인하고 크로스 벤더 감사가 P0를 잡아 4/4 올그린까지 수렴시킵니다.",
+    "demo2_kicker": "02 · 동일 벤더 다중 계정 7일 쿼터 자동 균형",
+    "demo2_title": "프로젝트 아이덴티티에 한 번 저장하면 가장 여유로운 노드로 자동 라우팅",
+    "demo2_desc": "한마디로 여러 머신의 7d/5h 쿼터를 스캔해 저장하면, 이후 병렬 작업은 사용률이 가장 낮은 노드로 자동 배분됩니다.",
+    "demo3_kicker": "03 · 스마트폰 중심 3단계",
+    "demo3_title": "모든 대화·작업 확인 → 언제든 지시·승인 → 필요할 때 4K 원격 데스크톱",
+    "demo3_desc": "PC 없이도 완벽히 업무 처리: 스마트폰으로 모든 머신의 대화와 작업을 확인하고 지시·승인하며, 필요 시 내장 무료 4K 원격 데스크톱을 바로 엽니다.",
+    "h_compare": "한눈에 비교 · 기존 다중 창 AI vs IM.codes",
+    "cmp_h1": "구분",
+    "cmp_h2": "기존 다중 창 AI 방식",
+    "cmp_h3": "IM.codes 통합 워크벤치",
+    "cmp_r1_k": "병렬 프로젝트",
+    "cmp_r1_o": "터미널 탭 30개 또는 기억을 잃는 블랙박스 서브 에이전트에 맹목 위임",
+    "cmp_r1_n": "메인 창 분해 + 메모리 공유 서브 창 재사용, 글로벌 보드에서 한 화면 추적",
+    "cmp_r2_k": "메모리와 규칙",
+    "cmp_r2_o": "창/머신 간 단절, 압축 한 번에 규칙 망각",
+    "cmp_r2_n": "모든 메인/서브 창·머신·공급자 간 메모리 공유 + 4계층 압축 방지 아이덴티티",
+    "cmp_r3_k": "벤더와 쿼터",
+    "cmp_r3_o": "단일 벤더 종속, 한도 도달 시 전체 작업 중단",
+    "cmp_r3_n": "18+ SDK 네이티브 혼합 + 동일 벤더 다중 계정 <code>7d</code> 자동 분산",
+    "cmp_r4_k": "품질과 검증",
+    "cmp_r4_o": "단일 모델 셀프 채점으로 CI/운영 장애 발생",
+    "cmp_r4_n": "격리 Worktree + 크로스 벤더 P0 차단 감사 + 원격 실기기 검증",
+    "cmp_r5_k": "자리 비운 뒤",
+    "cmp_r5_o": "작업 멈춤, 또는 노트북 들고 VPN 연결해 긴급 대응",
+    "cmp_r5_n": "스마트폰에서 대화·작업·지시·승인 + 내장 터널 없는 4K 원격 데스크톱",
+    "cmp_r6_k": "업무·확장 범위",
+    "cmp_r6_o": "단일 코딩 터미널에 갇혀 외부 시스템 연동이 어려움",
+    "cmp_r6_n": "코딩·운영·Word/Excel/PPT 협업·데스크톱 자동화 통합; <code>imcodes send</code> 한 줄로 알림·웹훅·봇 연결",
     "page_title": "IM.codes — 하나의 AI와 대화하지 마세요. AI 군단을 지휘하세요.",
     "nav_shots": "스크린샷",
     "nav_download": "다운로드",
-    "sovereignty_note": "<strong>셀프 호스팅, 소스 공개(<a href=\"#license-info\" style=\"color:inherit;text-decoration:underline;\">BSL 1.1</a>), 벤더 종속 없음</strong> — 메모리, 코드, 문서는 모두 내 인프라에 남으며 어떤 모델과 공급자든 자유롭게 전환할 수 있습니다(<a href=\"#license-info\" style=\"color:inherit;text-decoration:underline;\">라이선스 안내</a>).",
+    "sovereignty_note": "<strong>셀프 호스팅, 소스 공개, 벤더 종속 없음</strong> — 메모리, 코드, 문서는 모두 내 인프라에 남으며 어떤 모델과 공급자든 자유롭게 전환할 수 있습니다(<a href=\"#license-info\" style=\"color:inherit;text-decoration:underline;\">라이선스 안내</a>).",
     "copy_hint": "클릭하여 복사",
     "cta_download": "데스크톱 다운로드",
     "cta_all_downloads": "앱 & 전체 플랫폼",
@@ -2283,7 +2745,7 @@ const I18N = {
     "h_agents": "지원 에이전트",
     "h_reqs": "요구사항",
     "h_about": "소개",
-    "about_text": "개인 프로젝트. 거의 전적으로 <a href=\"https://github.com/anthropics/claude-code\">Claude Code</a>가 구축, <a href=\"https://github.com/openai/codex\">Codex</a>와 Antigravity CLI도 중요한 기여.",
+    "about_text": "개인 프로젝트입니다. 처음에는 Claude Code로 시작했지만, 지금은 Antigravity와 <a href=\"https://github.com/openai/codex\">Codex</a>로 개발하고 배포합니다. 잘 가, Claude — 다신 보지 말자.",
     "aikvm_badge_hw": "약 $15 AIKVMbox",
     "aikvm_badge_60hz": "최대 60Hz 캡처 · WebRTC P2P/TURN",
     "aikvm_badge_bios": "7.5 MB 단일 바이너리",
@@ -2325,15 +2787,23 @@ const I18N = {
     "aidesk_cta_repo": "AIDesk 쇼케이스 저장소",
     "disclaimer": "IM.codes는 독립적인 소스 공개(source-available) 프로젝트로, Anthropic, OpenAI, Google, Alibaba, OpenClaw 또는 언급된 다른 회사와 제휴, 보증 또는 후원 관계가 없습니다. 모든 제품 이름과 상표는 각 소유자의 자산입니다.",
     "license_note": "<strong>라이선스(<a href=\"https://github.com/im4codes/imcodes/blob/master/LICENSE\">Business Source License 1.1 / BSL 1.1</a> — <a href=\"https://github.com/im4codes/imcodes/blob/master/COMMERCIAL-LICENSE.md\">상용 라이선스 안내</a> | <a href=\"https://github.com/im4codes/imcodes/blob/master/THIRD_PARTY_NOTICES.md\">서드파티 고지</a>):</strong><br>&bull; <strong>비프로덕션 및 개인 프로덕션 사용:</strong> 저작권·라이선스 고지와 상표 제한을 준수하는 범위의 비프로덕션 평가·테스트·복제·수정·재배포는 조직 규모와 무관하게 무료입니다. 개인이 본인 기기/서버에서 개인 개발·학습·연구·개인 셀프호스팅 목적으로 사용하는 경우 소속 회사 규모와 관계없이 영구 무료입니다(조직의 중앙 배포/사내 공유 및 제3자 호스팅/SaaS/화이트라벨 상용 서비스 제외).<br>&bull; <strong>소규모 팀 내부 프로덕션 사용:</strong> 법인·관계사 및 모든 배포 인스턴스를 <strong>합산</strong>하여 활성 사용자/시트 <code>&lt;= 5명</code> <strong>및</strong> 전체 조직 인원 <code>&lt;= 50명</code>을 모두 충족하는 경우에만 추가 사용 허가 무료 범위에 포함됩니다.<br>&bull; <strong>추가 사용 허가 제외(상용 라이선스 필요):</strong> 전환일 이전에는 합산 기준 초과 내부 프로덕션 사용(예: <code>6/50</code> 또는 <code>5/51</code>)이나 인원 규모와 무관한(1인 포함) 호스팅·멀티테넌트 SaaS·화이트라벨 상용 서비스 프로덕션 사용은 추가 사용 허가 대상에서 제외되며 <code>support@im.codes</code>로 상용 라이선스가 필요합니다.<br>&bull; <strong>전환일:</strong> 각 버전 공개 후 4년 뒤(본 릴리스는 <code>2030-11-26</code>) <a href=\"https://www.apache.org/licenses/LICENSE-2.0\">Apache License 2.0</a>으로 전환됩니다.",
+    "dshot_cap_0": "데스크톱 · AI 포스 워크벤치 및 멀티 서버 사이드바",
+    "dshot_cap_1": "데스크톱 · 크로스 벤더 Pair 작업 분할 보기",
+    "dshot_cap_2": "데스크톱 · 글로벌 작업 모드 (31개 작업 · 6대 서버)",
+    "dshot_cap_3": "데스크톱 · 4K 멀티 OS 원격 데스크톱",
+    "dshot_cap_4": "데스크톱 · 관리 노드 및 AI 컴퓨터 제어",
+    "dshot_cap_5": "데스크톱 · 클라우드 문서 및 실시간 노드 협업",
+    "dshot_cap_6": "데스크톱 · Git Diff 및 로컬 웹 미리보기",
+    "footer_license": "라이선스",
     "nav_pillars": "문제와 해결책",
     "nav_aikvm": "AIKVM",
     "badge_force": "IM.codes · AI Agent IM 워크벤치",
-    "badge_lockin": "셀프 호스팅 · SDK 네이티브 · BSL 1.1",
+    "badge_lockin": "셀프 호스팅 · 소스 공개 · 개인 무료",
     "badge_pair": "18+ SDK 에이전트 · AIDesk 4K · 클라우드 문서",
     "tagline": "당신에게 필요한 마지막 AI 워크벤치 — 여러 머신에서 5–10개 프로젝트를 병렬 운영하는 데일리 드라이버.",
     "couplet_l1": "하나의 AI와 대화하지 마세요. AI 군단을 지휘하세요.",
     "couplet_l2": "하나의 워크벤치 — 모든 모델, 모든 머신을 당신의 지휘 아래.",
-    "hero_intro": "<strong>IM.codes</strong>는 여러 서버에서 5–10개 병렬 프로젝트를 운영하는 개발자를 위한 셀프 호스팅 SDK 네이티브 소스 공개(<a href=\"#license-info\" style=\"color:inherit;text-decoration:underline;\">BSL 1.1</a>) <strong>AI Agent IM 워크벤치</strong>입니다. 18+ 네이티브 SDK/트랜스포트 에이전트, 머신 간 동기화 메모리 및 채팅 기록, 격리된 크로스 벤더 Task Pair, NAT 내부 제어 노드, 무료 <strong>4K 원격 데스크톱(AIDesk / AIDesk.to)</strong>, 클라우드 문서를 하나로 통합합니다.",
+    "hero_intro": "<strong>IM.codes</strong>는 여러 서버에서 5–10개 병렬 프로젝트를 운영하는 개발자를 위한 셀프 호스팅 SDK 네이티브 소스 공개 <strong>AI Agent IM 워크벤치</strong>입니다. 18+ 네이티브 SDK/트랜스포트 에이전트, 머신 간 동기화 메모리 및 채팅 기록, 격리된 크로스 벤더 Task Pair, NAT 내부 제어 노드, 무료 <strong>4K 원격 데스크톱(AIDesk / AIDesk.to)</strong>, 클라우드 문서를 하나로 통합합니다.",
     "hero_stat_1": "<strong>18+ SDK 에이전트 · 자유 전환</strong>모델 교체 및 7일 할당량 자동 균형",
     "hero_stat_2": "<strong>메모리·대화 자동 동기화</strong>창·프로젝트·서버 간 공유",
     "hero_stat_3": "<strong>AI + 4K 원격 데스크톱</strong>AIDesk.to · 노드 · 모바일 &amp; Watch",
@@ -2344,7 +2814,7 @@ const I18N = {
     "p1_badge": "통합 AI Agent IM 워크벤치",
     "p1_pain": "<strong>문제:</strong> 여러 서버에서 5–10개 프로젝트를 동시에 돌리면 수십 개의 터미널 탭과 AI 채팅이 흩어져 무엇이 막혔고 끝났는지 놓치게 됩니다.",
     "p1_desc": "Discord 스타일 멀티 서버 IM 워크스페이스로 모든 병렬 작업을 한눈에 관리합니다.",
-    "p1_1": "멀티 서버 아이콘 사이드바, 세션 트리, 읽지 않은 배지, 유휴 깜박임으로 모든 에이전트 상태를 즉시 파악.",
+    "p1_1": "<strong>크로스 서버 통합 워크벤치</strong>: 연결된 서버 수와 무관하게 자주 쓰는 프로젝트와 작업 창을 한 화면에 모아 즉시 전환·작업 지시하며, 다중 서버 사이드바로 실행 중·막힘·완료를 한눈에 확인합니다.",
     "p1_2": "하위 세션을 즉시 생성하고 기본 분할 뷰에서 Executor와 Auditor를 나란히 실시간 조종.",
     "p1_3": "파일, Git Diff, Issue/PR/CI 및 원하는 창을 사이드바에 고정해 모든 기기에서 동기화.",
     "p2_title": "분절된 메모리, 압축 망각, 번거로운 머신 인수인계",
@@ -2356,7 +2826,7 @@ const I18N = {
     "p3_title": "고립된 서버·에이전트와 불균형한 주간 할당량",
     "p3_badge": "크로스 서버 · 7일 할당량 균형",
     "p3_pain": "<strong>문제:</strong> 한 계정은 주간 한도에 도달했는데 다른 계정은 남아돌고, 다른 머신의 에이전트들은 서로 협업하지 못해 사람이 복붙해야 합니다.",
-    "p3_1": "서버 간 직접 메시징(<code>collab_send</code> / <code>imcodes send</code>), <strong>7일 할당량 자동 균형</strong>, 18+ 네이티브 SDK/트랜스포트 간 Execution Pool 자동 장애 조치.",
+    "p3_1": "서버 간 직접 메시징(<code>collab_send</code> / <code>imcodes send</code>), <strong>7일 할당량 자동 균형</strong>(머신 1대에서도 여러 OS 사용자로 다른 계정에 로그인해 별도 서버 노드처럼 쿼터를 자동 분산 가능), 18+ 네이티브 SDK 간 Execution Pool 자동 장애 조치.",
     "p3_2": "스크립트 세션과 시간대 인식 Cron으로 알림·웹훅·CI 후속 작업을 자동화하고 실행 기록에서 세션으로 즉시 이동.",
     "p4_title": "AI가 스스로 채점하고 공유 테스트 머신에서 충돌",
     "p4_badge": "Executor × Auditor · Worktree",
@@ -2366,7 +2836,7 @@ const I18N = {
     "p5_title": "머신과 태평양을 넘어 AI와 컴퓨터를 동시에 제어",
     "p5_badge": "AIDesk 4K · NAT 내부 노드",
     "p5_pain": "<strong>문제:</strong> 원격 데스크톱은 좌석 과금·속도 제한·NAT 실패가 잦고, AI가 실제 GUI·브라우저·폰을 다뤄야 할 때 책상에 묶이게 됩니다.",
-    "p5_1": "데스크톱, 웹, iPad, iPhone Duo/폴더블, 네이티브 iOS/Android 앱(잠금 화면 진행률, 사용자 정의 핫워드 음성) 및 Apple Watch 실시간 동기화.",
+    "p5_1": "<strong>스마트폰이 곧 일상 업무의 핵심 컨트롤 센터입니다 — PC 없이도 완벽히 일할 수 있습니다.</strong> 네이티브 iOS/Android 앱에서 음성(사용자 정의 핫워드 스트리밍 음성)이나 텍스트로 작업 지시, 승인 결정, 실시간 진행 확인(잠금 화면 동기화), diff/localhost 리뷰, 4K 원격 데스크톱 제어까지 모두 가능하며 데스크톱·웹·iPad·iPhone Duo/폴더블과 실시간 동기화되고 Apple Watch로도 손목에서 바로 지시할 수 있습니다.",
     "p5_2": "NAT 내부 Rust 제어 노드(<code>imcodes-edge</code>, 공인 IP/VPN 불필요)로 <code>exec_remote</code>, 파일 전송, 고속 <strong>네이티브 UI 트리 탐색 + 다단계 일괄(배치) 데스크톱 자동화</strong>(<code>computer_use_call</code>, 느린 단일 스크린샷 클릭 대비 대폭 고속화; <a href=\"https://github.com/iFurySt/open-codex-computer-use\">Open Computer Use</a>, Leo, MIT 기반 고도화) 및 CDP 브라우저 제어.",
     "p5_3": "무료 <strong>4K 원격 데스크톱(AIDesk / AIDesk.to)</strong> 내장, Windows/macOS/Linux 지원, 최대 <strong>16대 데스크톱 월</strong>, 모바일 가상 마우스 및 즉시 수동 제어 전환.",
     "p6_title": "자리 밖에서 코드·Git Diff·localhost 미리보기 확인",
@@ -2389,10 +2859,42 @@ const I18N = {
     "aikvm_opt_note": "<strong>선택형 하드웨어 확장:</strong> IM.codes 및 AIDesk 4K 원격 데스크톱 사용에는 별도 하드웨어가 필요하지 않습니다. BIOS 복구, 가상 ISO 마운트, 물리적 ATX 전원 제어가 필요한 경우에만 약 $15의 AIKVMbox를 추가하세요."
   },
   "es": {
+    "h_live_demos": "míralo en acción",
+    "demo1_kicker": "01 · Modo de Tareas Global y auditoría P0 obligatoria",
+    "demo1_title": "Di qué quieres — observa cómo converge automáticamente",
+    "demo1_desc": "La ventana principal divide el trabajo en sub-ventanas que comparten memoria; el tablero global supervisa cada equipo mientras la auditoría cruzada detecta P0, exige correcciones y llega a 4/4 en verde.",
+    "demo2_kicker": "02 · Balanceo automático de cuota de 7 días",
+    "demo2_title": "Configúralo una vez y enruta siempre al nodo con menor uso 7d",
+    "demo2_desc": "Escanea las cuotas 7d/5h de tus servidores en Project Identity una sola vez — las tareas paralelas se enrutan automáticamente a las máquinas más libres.",
+    "demo3_kicker": "03 · Flujo móvil primero",
+    "demo3_title": "Chats y tareas primero, despacho segundo, escritorio 4K bajo demanda",
+    "demo3_desc": "Deja el portátil atrás: revisa cada chat y tarea entre máquinas, despacha o aprueba con un toque y abre el escritorio remoto 4K gratuito integrado cuando lo necesites.",
+    "h_compare": "de un vistazo · IA tradicional multiventana vs IM.codes",
+    "cmp_h1": "Dimensión",
+    "cmp_h2": "IA tradicional multiventana",
+    "cmp_h3": "IM.codes Workbench",
+    "cmp_r1_k": "Proyectos paralelos",
+    "cmp_r1_o": "30 pestañas de terminal o sub-agentes opacos sin memoria lanzados a ciegas",
+    "cmp_r1_n": "La ventana principal descompone y reutiliza sub-ventanas con memoria compartida en un tablero global",
+    "cmp_r2_k": "Memoria y reglas",
+    "cmp_r2_o": "Aislado por ventana/máquina; la compactación borra las reglas",
+    "cmp_r2_n": "Memoria semántica compartida entre ventanas, equipos y proveedores + identidad persistente de 4 niveles",
+    "cmp_r3_k": "Proveedores y cuotas",
+    "cmp_r3_o": "Dependencia de un solo proveedor; un límite detiene todo",
+    "cmp_r3_n": "18+ proveedores SDK nativos + balanceo automático de cuota <code>7d</code> entre cuentas",
+    "cmp_r4_k": "Calidad y entrega",
+    "cmp_r4_o": "Un modelo se autoevalúa y rompe CI o producción",
+    "cmp_r4_n": "Worktrees aislados + auditoría cruzada P0 bloqueante + pruebas reales con bloqueo de recursos",
+    "cmp_r5_k": "Lejos del escritorio",
+    "cmp_r5_o": "El trabajo se detiene o toca cargar portátil y VPN",
+    "cmp_r5_n": "El teléfono muestra todos los chats y tareas, despacha y aprueba + escritorio 4K sin túneles",
+    "cmp_r6_k": "Alcance y automatización",
+    "cmp_r6_o": "Encerrado en una terminal de código; difícil integrar afuera",
+    "cmp_r6_n": "Código, ops, Word/Excel/PPT Cloud Docs y automatización de escritorio; <code>imcodes send</code> conecta alertas y bots",
     "page_title": "IM.codes — Deja de chatear con una sola IA. Dirige una Fuerza IA.",
     "nav_shots": "Capturas",
     "nav_download": "Descargar",
-    "sovereignty_note": "<strong>Autoalojado, de código disponible (<a href=\"#license-info\" style=\"color:inherit;text-decoration:underline;\">BSL 1.1</a>) y sin vendor lock-in</strong> — tu memoria, código, documentos y herramientas permanecen bajo tu control y puedes cambiar de modelo libremente (ver <a href=\"#license-info\" style=\"color:inherit;text-decoration:underline;\">licencia</a>).",
+    "sovereignty_note": "<strong>Autoalojado, de código disponible  y sin vendor lock-in</strong> — tu memoria, código, documentos y herramientas permanecen bajo tu control y puedes cambiar de modelo libremente (ver <a href=\"#license-info\" style=\"color:inherit;text-decoration:underline;\">licencia</a>).",
     "copy_hint": "clic para copiar",
     "cta_download": "Descargar escritorio",
     "cta_all_downloads": "Apps y plataformas",
@@ -2453,7 +2955,7 @@ const I18N = {
     "h_agents": "agentes compatibles",
     "h_reqs": "requisitos",
     "h_about": "acerca de",
-    "about_text": "Proyecto personal. Construido casi en su totalidad por <a href=\"https://github.com/anthropics/claude-code\">Claude Code</a>, con contribuciones de <a href=\"https://github.com/openai/codex\">Codex</a> y Antigravity CLI.",
+    "about_text": "Proyecto personal. Empezó con Claude Code al principio; hoy se construye y publica con Antigravity y <a href=\"https://github.com/openai/codex\">Codex</a>. Adiós, Claude — hasta nunca.",
     "aikvm_badge_hw": "AIKVMbox ~$15",
     "aikvm_badge_60hz": "Captura hasta 60Hz · WebRTC P2P/TURN",
     "aikvm_badge_bios": "Binario estático de 7.5 MB",
@@ -2495,15 +2997,23 @@ const I18N = {
     "aidesk_cta_repo": "Repo AIDesk",
     "disclaimer": "IM.codes es un proyecto independiente de código disponible (source-available) y no está afiliado, respaldado ni patrocinado por Anthropic, OpenAI, Google, Alibaba, OpenClaw ni ninguna otra empresa mencionada. Todos los nombres de productos y marcas son propiedad de sus respectivos dueños.",
     "license_note": "<strong>Licencia (<a href=\"https://github.com/im4codes/imcodes/blob/master/LICENSE\">Business Source License 1.1 / BSL 1.1</a> — <a href=\"https://github.com/im4codes/imcodes/blob/master/COMMERCIAL-LICENSE.md\">Guía de licencia comercial</a> | <a href=\"https://github.com/im4codes/imcodes/blob/master/THIRD_PARTY_NOTICES.md\">Avisos de terceros</a>):</strong><br>&bull; <strong>Uso no productivo y uso personal en producción:</strong> El uso no productivo (evaluación, pruebas, desarrollo), la copia, modificación y redistribución conforme manteniendo avisos de derechos y marcas son gratuitos para cualquier tamaño de organización bajo BSL 1.1; el uso personal en producción por personas físicas para desarrollo personal, aprendizaje, investigación o autoalojamiento personal en sus propios dispositivos o servidores (no desplegado centralmente ni compartido en una organización, ni para servicios comerciales alojados/SaaS/marca blanca a terceros) es gratuito permanentemente, sin importar el tamaño del empleador.<br>&bull; <strong>Equipos pequeños en producción interna:</strong> Cubierto gratis bajo la Concesión de Uso Adicional solo si se cumplen <strong>ambas</strong> condiciones <strong>agregadas entre entidad legal, filiales y todas las instancias</strong>: <code>&lt;= 5</code> usuarios activos/asientos <strong>y</strong> <code>&lt;= 50</code> personas en toda la organización.<br>&bull; <strong>Fuera de la Concesión Adicional (licencia comercial):</strong> Antes de la fecha de cambio, el uso en producción que supere cualquier límite agregado (<code>6/50</code> o <code>5/51</code>), así como el uso en producción para servicios alojados/gestionados, SaaS multi-tenant o reventa de marca blanca (incluso por 1 persona), queda fuera de la Concesión de Uso Adicional y requiere licencia comercial vía <code>support@im.codes</code>.<br>&bull; <strong>Fecha de cambio:</strong> Se convierte a <a href=\"https://www.apache.org/licenses/LICENSE-2.0\">Apache License 2.0</a> 4 años después de la publicación de cada versión (<code>2030-11-26</code> para esta versión).",
+    "dshot_cap_0": "Escritorio · Workbench Fuerza IA y barra lateral multiservidor",
+    "dshot_cap_1": "Escritorio · Vista dividida de Pair entre proveedores",
+    "dshot_cap_2": "Escritorio · Modo Global de Tareas (31 tareas · 6 servidores)",
+    "dshot_cap_3": "Escritorio · Escritorio remoto 4K multi-SO",
+    "dshot_cap_4": "Escritorio · Nodos controlados y uso de equipo por IA",
+    "dshot_cap_5": "Escritorio · Cloud Docs y colaboración en tiempo real",
+    "dshot_cap_6": "Escritorio · Git Diff y vista previa web local",
+    "footer_license": "licencia",
     "nav_pillars": "Problemas",
     "nav_aikvm": "AIKVM",
     "badge_force": "IM.codes · Workbench IM de Agentes IA",
-    "badge_lockin": "Autoalojado · SDK Nativo · BSL 1.1",
+    "badge_lockin": "Autoalojado · Código disponible · Gratis personal",
     "badge_pair": "18+ Agentes SDK · AIDesk 4K · Cloud Docs",
     "tagline": "El último workbench de IA que necesitarás — diseñado para operar 5–10 proyectos en paralelo entre máquinas.",
     "couplet_l1": "Deja de chatear con una sola IA. Dirige una Fuerza IA.",
     "couplet_l2": "Un solo workbench — cada modelo y cada máquina bajo tu mando.",
-    "hero_intro": "<strong>IM.codes</strong> es un <strong>workbench IM de agentes IA</strong> autoalojado, SDK nativo y de código fuente disponible (<a href=\"#license-info\" style=\"color:inherit;text-decoration:underline;\">BSL 1.1</a>) creado para quienes llevan 5–10 proyectos paralelos entre servidores. Conecta 18+ agentes SDK/transporte nativos con memoria e historial sincronizados entre máquinas, Task Pairs multi-proveedor aislados, nodos detrás de NAT, <strong>Escritorio Remoto 4K gratuito (AIDesk / AIDesk.to)</strong> y Cloud Docs sin dependencia de proveedor.",
+    "hero_intro": "<strong>IM.codes</strong> es un <strong>workbench IM de agentes IA</strong> autoalojado, SDK nativo y de código fuente disponible  creado para quienes llevan 5–10 proyectos paralelos entre servidores. Conecta 18+ agentes SDK/transporte nativos con memoria e historial sincronizados entre máquinas, Task Pairs multi-proveedor aislados, nodos detrás de NAT, <strong>Escritorio Remoto 4K gratuito (AIDesk / AIDesk.to)</strong> y Cloud Docs sin dependencia de proveedor.",
     "hero_stat_1": "<strong>18+ Agentes SDK · Sin Lock-In</strong>Cambia modelos y equilibra cuotas de 7 días",
     "hero_stat_2": "<strong>Memoria e historial sincronizados</strong>Entre ventanas, proyectos y servidores",
     "hero_stat_3": "<strong>IA + Escritorio Remoto 4K</strong>AIDesk.to · Nodos · Móvil y Watch",
@@ -2514,7 +3024,7 @@ const I18N = {
     "p1_badge": "Workbench IM Unificado",
     "p1_pain": "<strong>Problema:</strong> Ejecutar 5–10 proyectos entre servidores dispersa decenas de pestañas y chats — pierdes de vista qué está bloqueado, terminado o esperándote.",
     "p1_desc": "IM.codes sustituye el caos por un espacio IM multiservidor estilo Discord diseñado para ejecución paralela.",
-    "p1_1": "Barra lateral de servidores, árbol de sesiones, contadores de no leídos y aviso de inactividad en tiempo real.",
+    "p1_1": "<strong>Espacio de trabajo agregado multiservidor</strong>: reúne tus proyectos y ventanas de tareas frecuentes desde cualquier número de servidores en una sola vista para cambiar y asignar tareas al instante, con barra lateral para ver de un vistazo qué está ejecutándose, bloqueado o terminado.",
     "p1_2": "Crea subsesiones al instante y usa Vista Dividida nativa para dirigir Executor y Auditor lado a lado.",
     "p1_3": "Fija Archivos, Git Diffs, Issues/PRs/CI o cualquier ventana en la barra lateral, sincronizada en todos tus dispositivos.",
     "p2_title": "Memoria aislada, amnesia al compactar y traspasos dolorosos",
@@ -2526,7 +3036,7 @@ const I18N = {
     "p3_title": "Servidores y agentes aislados con cuotas semanales desiguales",
     "p3_badge": "Multiservidor · Cuota de 7 días",
     "p3_pain": "<strong>Problema:</strong> Una cuenta agota su límite semanal mientras otra sigue libre, y los agentes en distintas máquinas no se coordinan sin copiar y pegar.",
-    "p3_1": "Mensajería directa entre servidores (<code>collab_send</code> / <code>imcodes send</code>), <strong>balanceo automático de cuotas de 7 días</strong> y failover del Execution Pool entre 18+ transportes SDK nativos.",
+    "p3_1": "Mensajería directa entre servidores (<code>collab_send</code> / <code>imcodes send</code>), <strong>balanceo automático de cuotas de 7 días</strong> (incluso en una sola máquina usando distintos usuarios del SO con varias cuentas como nodos independientes) y failover del Execution Pool entre 18+ transportes SDK nativos.",
     "p3_2": "Sesiones Script y Cron con zona horaria para alertas, webhooks y seguimiento de CI con salto directo a cada sesión.",
     "p4_title": "La IA se califica sola y las tareas chocan en máquinas compartidas",
     "p4_badge": "Executor × Auditor · Worktrees",
@@ -2536,7 +3046,7 @@ const I18N = {
     "p5_title": "Controla IA y ordenadores entre máquinas — incluso al otro lado del Pacífico",
     "p5_badge": "AIDesk 4K · Nodos tras NAT",
     "p5_pain": "<strong>Problema:</strong> Los escritorios remotos cobran por puesto, limitan velocidad o fallan tras NAT, y te atan al escritorio cuando la IA necesita operar GUIs o navegadores reales.",
-    "p5_1": "Sincronización en vivo en Desktop, Web, iPad, iPhone Duo, apps nativas iOS/Android (progreso en pantalla bloqueada, voz con hotwords) y Apple Watch.",
+    "p5_1": "<strong>Tu teléfono es el centro de mando diario: puedes olvidarte por completo del ordenador.</strong> Las apps nativas iOS/Android permiten asignar tareas por voz (hotwords personalizados en streaming) o texto, aprobar decisiones, seguir el progreso en vivo (con pantalla bloqueada sincronizada), revisar diffs/localhost y controlar escritorios 4K — sincronizado en tiempo real con Desktop, Web, iPad e iPhone Duo/Plegable, e incluso Apple Watch permite despachar desde la muñeca.",
     "p5_2": "Nodos Controlados en Rust tras NAT (<code>imcodes-edge</code>, sin IP pública/VPN) para <code>exec_remote</code>, archivos y rápida <strong>inspección nativa del árbol UI + automatización de escritorio por lotes multipaso</strong> (<code>computer_use_call</code>, mucho más veloz que clics por captura paso a paso; evolucionado desde <a href=\"https://github.com/iFurySt/open-codex-computer-use\">Open Computer Use</a>, Leo, MIT) y control CDP de navegador.",
     "p5_3": "<strong>Escritorio Remoto 4K gratuito (AIDesk / AIDesk.to)</strong> integrado en Windows/macOS/Linux con muro de hasta <strong>16 equipos</strong>, ratón virtual móvil y control humano inmediato.",
     "p6_title": "Revisar código, diffs de Git y vistas localhost lejos del escritorio",
@@ -2559,10 +3069,42 @@ const I18N = {
     "aikvm_opt_note": "<strong>Complemento opcional:</strong> No necesitas ningún hardware para usar IM.codes ni AIDesk 4K Remote Desktop. Añade un AIKVMbox de ~$15 solo si requieres recuperación BIOS fuera de banda, ISO virtual o control físico ATX."
   },
   "ru": {
+    "h_live_demos": "в действии",
+    "demo1_kicker": "01 · Глобальный режим задач и обязательный аудит P0",
+    "demo1_title": "Просто опишите цель — работа сама сойдётся до результата",
+    "demo1_desc": "Главное окно разбивает задачу на под-окна с общей памятью; глобальная доска показывает все машины сразу, а кросс-вендорный аудит ловит P0, требует доработки и доводит до 4/4 зелёных.",
+    "demo2_kicker": "02 · Автобалансировка 7-дневной квоты",
+    "demo2_title": "Настройте один раз — задачи всегда идут на самый свободный узел",
+    "demo2_desc": "Одной фразой просканируйте квоты 7d/5h и сохраните в Project Identity — параллельные задачи будут автоматически уходить на машины с минимальной загрузкой.",
+    "demo3_kicker": "03 · Телефон как главный пульт",
+    "demo3_title": "Сначала все чаты и задачи, затем постановка и одобрение, 4K-рабочий стол по требованию",
+    "demo3_desc": "Оставьте ноутбук дома: смотрите все чаты и задачи со всех серверов, ставьте и одобряйте задачи одним нажатием и открывайте встроенный бесплатный 4K-рабочий стол при необходимости.",
+    "h_compare": "наглядно · обычный ИИ в куче окон vs IM.codes",
+    "cmp_h1": "Критерий",
+    "cmp_h2": "Обычный ИИ в нескольких окнах",
+    "cmp_h3": "IM.codes Workbench",
+    "cmp_r1_k": "Параллельные проекты",
+    "cmp_r1_o": "30 вкладок терминала или слепые субагенты-чёрные ящики без памяти",
+    "cmp_r1_n": "Главное окно декомпозирует и переиспользует под-окна с общей памятью на единой доске",
+    "cmp_r2_k": "Память и правила",
+    "cmp_r2_o": "Изоляция по окнам и машинам; сжатие контекста стирает правила",
+    "cmp_r2_n": "Общая семантическая память между окнами, машинами и провайдерами + 4-уровневая идентичность",
+    "cmp_r3_k": "Провайдеры и квоты",
+    "cmp_r3_o": "Привязка к одному вендору; один лимит останавливает всё",
+    "cmp_r3_n": "18+ нативных SDK-провайдеров + автобалансировка квот <code>7d</code> между аккаунтами",
+    "cmp_r4_k": "Качество и приёмка",
+    "cmp_r4_o": "Одна модель сама себя хвалит и ломает CI/продакшен",
+    "cmp_r4_n": "Изолированные worktree + кросс-вендорный аудит с блокировкой P0 + проверки на реальных устройствах",
+    "cmp_r5_k": "Вдали от стола",
+    "cmp_r5_o": "Работа встаёт или приходится таскать ноутбук и VPN",
+    "cmp_r5_n": "В телефоне все чаты и задачи, постановка и одобрение + встроенный 4K-рабочий стол без туннелей",
+    "cmp_r6_k": "Масштаб и автоматизация",
+    "cmp_r6_o": "Ограничено одним терминалом с кодом; тяжело интегрировать",
+    "cmp_r6_n": "Код, ops, Word/Excel/PPT Cloud Docs и автоматизация рабочего стола; <code>imcodes send</code> подключает алерты и ботов",
     "page_title": "IM.codes — Хватит общаться с одним ИИ. Командуйте армией ИИ.",
     "nav_shots": "Скриншоты",
     "nav_download": "Скачать",
-    "sovereignty_note": "<strong>Self-hosted, с доступным исходным кодом (<a href=\"#license-info\" style=\"color:inherit;text-decoration:underline;\">BSL 1.1</a>), без vendor lock-in</strong> — память, код, документы и инструменты остаются в вашей инфраструктуре, а любую модель можно свободно заменить (см. <a href=\"#license-info\" style=\"color:inherit;text-decoration:underline;\">условия лицензии</a>).",
+    "sovereignty_note": "<strong>Self-hosted, с доступным исходным кодом , без vendor lock-in</strong> — память, код, документы и инструменты остаются в вашей инфраструктуре, а любую модель можно свободно заменить (см. <a href=\"#license-info\" style=\"color:inherit;text-decoration:underline;\">условия лицензии</a>).",
     "copy_hint": "нажмите для копирования",
     "cta_download": "Скачать для ПК",
     "cta_all_downloads": "Все платформы и моб. приложения",
@@ -2623,7 +3165,7 @@ const I18N = {
     "h_agents": "поддерживаемые агенты",
     "h_reqs": "требования",
     "h_about": "о проекте",
-    "about_text": "Личный проект. Почти полностью создан <a href=\"https://github.com/anthropics/claude-code\">Claude Code</a>, со значительным вкладом <a href=\"https://github.com/openai/codex\">Codex</a> и Antigravity CLI.",
+    "about_text": "Личный проект. Начинался на Claude Code, а сейчас полностью развивается и выпускается с Antigravity и <a href=\"https://github.com/openai/codex\">Codex</a>. Прощай, Claude — увидимся никогда.",
     "aikvm_badge_hw": "AIKVMbox ~$15",
     "aikvm_badge_60hz": "Захват до 60Hz · WebRTC P2P/TURN",
     "aikvm_badge_bios": "Статический файл 7.5 MB",
@@ -2665,15 +3207,23 @@ const I18N = {
     "aidesk_cta_repo": "Репозиторий AIDesk",
     "disclaimer": "IM.codes — независимый проект с доступным исходным кодом (source-available), не связанный с Anthropic, OpenAI, Google, Alibaba, OpenClaw или любой другой упомянутой компанией. Все названия продуктов и товарные знаки являются собственностью их владельцев.",
     "license_note": "<strong>Лицензия (<a href=\"https://github.com/im4codes/imcodes/blob/master/LICENSE\">Business Source License 1.1 / BSL 1.1</a> — <a href=\"https://github.com/im4codes/imcodes/blob/master/COMMERCIAL-LICENSE.md\">Коммерческое лицензирование</a> | <a href=\"https://github.com/im4codes/imcodes/blob/master/THIRD_PARTY_NOTICES.md\">Уведомления о сторонних компонентах</a>):</strong><br>&bull; <strong>Непродуктивное и личное продуктивное использование:</strong> Непродуктивное использование (оценка, тестирование, разработка), копирование, модификация и соблюдающее лицензию распространение с сохранением уведомлений об авторском праве и товарных знаках бесплатны для организаций любого размера по BSL 1.1; личное продуктивное использование физическими лицами для личной разработки, обучения, исследований или личного self-hosting на своих устройствах/серверах (без централизованного развёртывания/совместного использования в организации и без оказания коммерческих услуг хостинга/SaaS/white-label третьим лицам) бессрочно бесплатно независимо от размера работодателя.<br>&bull; <strong>Малые команды (внутренний production):</strong> Бесплатно по дополнительному разрешению только при одновременном соблюдении <strong>обоих</strong> лимитов <strong>в сумме по юридическому лицу, аффилированным компаниям и всем развёрнутым инстансам</strong>: <code>&lt;= 5</code> активных пользователей/мест <strong>и</strong> общая численность организации <code>&lt;= 50</code> человек.<br>&bull; <strong>Вне дополнительного разрешения (коммерческая лицензия):</strong> До даты перехода использование в production сверх любого из порогов (например, <code>6/50</code> или <code>5/51</code>), а также использование в production для коммерческого хостинга, managed-услуг, multi-tenant SaaS или white-label перепродажи (даже одним человеком) исключены из дополнительного разрешения и требуют коммерческой лицензии (<code>support@im.codes</code>).<br>&bull; <strong>Дата перехода:</strong> Переходит под <a href=\"https://www.apache.org/licenses/LICENSE-2.0\">Apache License 2.0</a> через 4 года после публикации каждой версии (<code>2030-11-26</code> для данного релиза).",
+    "dshot_cap_0": "Десктоп · Рабочее место ИИ-отряда и панель серверов",
+    "dshot_cap_1": "Десктоп · Разделённый вид Pair разных поставщиков",
+    "dshot_cap_2": "Десктоп · Глобальный режим задач (31 задача · 6 серверов)",
+    "dshot_cap_3": "Десктоп · 4K удалённый рабочий стол (все ОС)",
+    "dshot_cap_4": "Десктоп · Управляемые узлы и управление ПК через ИИ",
+    "dshot_cap_5": "Десктоп · Cloud Docs и совместная работа в реальном времени",
+    "dshot_cap_6": "Десктоп · Git Diff и локальный веб-предпросмотр",
+    "footer_license": "лицензия",
     "nav_pillars": "Боли и решения",
     "nav_aikvm": "AIKVM",
     "badge_force": "IM.codes · IM-воркбенч для ИИ-агентов",
-    "badge_lockin": "Self-Hosted · SDK-native · BSL 1.1",
+    "badge_lockin": "Self-Hosted · Исходный код · Бесплатно лично",
     "badge_pair": "18+ SDK-агентов · AIDesk 4K · Cloud Docs",
     "tagline": "Последний ИИ-воркбенч, который вам понадобится — для 5–10 параллельных проектов на разных машинах.",
     "couplet_l1": "Хватит общаться с одним ИИ. Командуйте армией ИИ.",
     "couplet_l2": "Один воркбенч — все модели и все машины под вашим командованием.",
-    "hero_intro": "<strong>IM.codes</strong> — self-hosted, SDK-native <strong>IM-воркбенч для ИИ-агентов</strong> с доступным исходным кодом (<a href=\"#license-info\" style=\"color:inherit;text-decoration:underline;\">BSL 1.1</a>) для разработчиков, ведущих 5–10 параллельных проектов на нескольких серверах. Подключает 18+ нативных SDK/транспорт-агентов с общей памятью и историей чатов, изолированными кросс-вендорными Task Pairs, узлами за NAT, бесплатным <strong>4K удалённым столом (AIDesk / AIDesk.to)</strong> и Cloud Docs без привязки к поставщику.",
+    "hero_intro": "<strong>IM.codes</strong> — self-hosted, SDK-native <strong>IM-воркбенч для ИИ-агентов</strong> с доступным исходным кодом  для разработчиков, ведущих 5–10 параллельных проектов на нескольких серверах. Подключает 18+ нативных SDK/транспорт-агентов с общей памятью и историей чатов, изолированными кросс-вендорными Task Pairs, узлами за NAT, бесплатным <strong>4K удалённым столом (AIDesk / AIDesk.to)</strong> и Cloud Docs без привязки к поставщику.",
     "hero_stat_1": "<strong>18+ SDK-агентов · Без Lock-In</strong>Смена моделей и баланс 7-дневных квот",
     "hero_stat_2": "<strong>Общая память и история</strong>Между окнами, проектами и серверами",
     "hero_stat_3": "<strong>ИИ + 4K рабочий стол</strong>AIDesk.to · Узлы · Смартфон и Watch",
@@ -2684,7 +3234,7 @@ const I18N = {
     "p1_badge": "Единый AI Agent IM",
     "p1_pain": "<strong>Боль:</strong> При ведении 5–10 проектов на серверах десятки вкладок терминала и чатов распадаются — вы теряете из виду, что заблокировано, готово или ждёт вас.",
     "p1_desc": "IM.codes заменяет хаос единым многосерверным IM-воркбенчем в стиле Discord для параллельной работы.",
-    "p1_1": "Иконочный сайдбар серверов, дерево сессий, счётчики непрочитанных и подсветка простоя показывают статус всех проектов.",
+    "p1_1": "<strong>Единое агрегированное рабочее пространство</strong>: соберите активные проекты и окна задач со всех серверов в одном окне для мгновенного переключения и постановки задач, а с боковой панелью с первого взгляда видно, что выполняется, что застопорилось и что завершено.",
     "p1_2": "Мгновенно запускайте подсессии и используйте нативный Split View для управления Executor и Auditor бок о бок.",
     "p1_3": "Закрепляйте файлы, Git Diff, Issues/PRs/CI и любые окна в сайдбаре с синхронизацией на всех устройствах.",
     "p2_title": "Разорванная память, амнезия при сжатии и тяжёлые передачи",
@@ -2696,7 +3246,7 @@ const I18N = {
     "p3_title": "Изолированные серверы, агенты и перекос недельных квот",
     "p3_badge": "Кросс-сервер · Квоты за 7 дней",
     "p3_pain": "<strong>Боль:</strong> Один аккаунт упирается в недельный лимит, пока другой простаивает, а агенты на разных машинах не умеют координироваться без копипаста.",
-    "p3_1": "Прямые кросс-серверные сообщения (<code>collab_send</code> / <code>imcodes send</code>), автоматическая <strong>балансировка 7-дневных квот</strong> и failover Execution Pool между 18+ нативными SDK-транспортами.",
+    "p3_1": "Прямые кросс-серверные сообщения (<code>collab_send</code> / <code>imcodes send</code>), автоматическая <strong>балансировка 7-дневных квот</strong> (даже на одной машине через разных системных пользователей с разными аккаунтами как отдельные серверные узлы) и failover Execution Pool между 18+ нативными SDK-транспортами.",
     "p3_2": "Script-сессии и Cron с учётом часового пояса для алертов, вебхуков и CI-контроля с переходом в сессию из истории.",
     "p4_title": "ИИ сам проверяет свою работу, задачи сталкиваются на общих машинах",
     "p4_badge": "Executor × Auditor · Worktree",
@@ -2706,7 +3256,7 @@ const I18N = {
     "p5_title": "Управляйте ИИ и компьютерами между машинами — хоть через океан",
     "p5_badge": "AIDesk 4K · Узлы за NAT",
     "p5_pain": "<strong>Боль:</strong> Удалённые рабочие столы берут плату за места, режут скорость или ломаются за NAT — и привязывают к столу, когда ИИ нужны реальные GUI, браузеры или смартфоны.",
-    "p5_1": "Синхронизация в реальном времени между Desktop, Web, iPad, iPhone Duo, нативными iOS/Android (прогресс на экране блокировки, голос с hotwords) и Apple Watch.",
+    "p5_1": "<strong>Смартфон — главный пульт управления на каждый день, компьютер можно вообще оставить дома.</strong> Нативные приложения iOS/Android позволяют ставить задачи голосом (потоковое распознавание с hotwords) или текстом, одобрять решения, следить за живым прогрессом (с обновлением на экране блокировки), проверять diff/localhost и перехватывать 4K-рабочий стол — всё синхронизируется в реальном времени с Desktop, Web, iPad и iPhone Duo/складными экранами, а с Apple Watch можно даже ставить задачи прямо с запястья.",
     "p5_2": "Rust-узлы за NAT (<code>imcodes-edge</code>, без белого IP/VPN) для <code>exec_remote</code>, передачи файлов и быстрой <strong>нативной инспекции дерева UI + многошаговой пакетной автоматизации рабочего стола</strong> (<code>computer_use_call</code>, намного быстрее медленных пошаговых скриншотов; развитие <a href=\"https://github.com/iFurySt/open-codex-computer-use\">Open Computer Use</a>, Leo, MIT) и управления браузером по CDP.",
     "p5_3": "Встроенный бесплатный <strong>4K удалённый рабочий стол (AIDesk / AIDesk.to)</strong> для Windows/macOS/Linux со стеной до <strong>16 хостов</strong>, виртуальной мышью на телефоне и мгновенным перехватом управления.",
     "p6_title": "Проверка кода, Git Diff и превью localhost вдали от стола",
@@ -2940,11 +3490,13 @@ function applyLang() {
   } else if (_enTitle) {
     document.title = _enTitle;
   }
+  if (typeof window.__syncDemoLang === 'function') window.__syncDemoLang(currentLang);
   applyPlatformRecommendation();
   syncScrollPadding();
 }
 
 window.__IMCODES_LANDING__ = {
+  getLang: function () { return currentLang; },
   I18N,
   PLATFORM_I18N,
   SUPPORTED,
@@ -3038,6 +3590,102 @@ document.addEventListener('keydown', function(e) {
   else if (e.key === 'ArrowLeft') navLightbox(-1);
   else if (e.key === 'ArrowRight') navLightbox(1);
 });
+</script>
+
+<script>
+(function () {
+  var DEMO_SOURCES = [
+    { src: 'media/01-global-task-mode-auto-loop.mp4', descKey: 'demo1_desc', fallback: 'Main window breaks work into isolated sub-windows; Global Task Mode tracks every machine at a glance as cross-vendor audit catches P0 bugs, forces rework, and clears 4/4 green.' },
+    { src: 'media/02-multi-server-7d-quota-balance.mp4', descKey: 'demo2_desc', fallback: 'Scan peer servers into Project Identity once — parallel tasks automatically route to the lowest 7-day quota nodes without wasting idle subscriptions.' },
+    { src: 'media/03-phone-first-4k-rd-ocu.mp4', descKey: 'demo3_desc', fallback: 'Leave your laptop behind: check every chat and task across machines, dispatch or approve in one tap, and open built-in free 4K Remote Desktop whenever needed.' }
+  ];
+  function resolveDesktopShotCaption(idx, lang) {
+    var item = LB_IMAGES[idx];
+    if (!item) return '';
+    var targetLang = lang || (window.__IMCODES_LANDING__ && window.__IMCODES_LANDING__.getLang && window.__IMCODES_LANDING__.getLang()) || 'en';
+    var dict = (targetLang !== 'en' && window.__IMCODES_LANDING__ && window.__IMCODES_LANDING__.I18N && window.__IMCODES_LANDING__.I18N[targetLang]) || null;
+    var key = 'dshot_cap_' + idx;
+    return (dict && dict[key]) || item.caption;
+  }
+  function renderDesktopShot(idx, lang) {
+    if (idx < 0 || idx > 6) return;
+    window.__desktopShotIdx = idx;
+    var item = LB_IMAGES[idx];
+    var img = document.getElementById('desktop-shot-main-img');
+    var cap = document.getElementById('desktop-shot-main-cap');
+    var caption = resolveDesktopShotCaption(idx, lang);
+    if (img && item) { img.src = item.src; img.alt = caption; }
+    if (cap && item) {
+      cap.setAttribute('data-i18n', 'dshot_cap_' + idx);
+      cap.textContent = caption;
+    }
+    document.querySelectorAll('.desktop-shot-thumb').forEach(function (btn, i) {
+      btn.classList.toggle('active', i === idx);
+    });
+  }
+  window.__desktopShotIdx = 0;
+  window.selectDesktopShot = function (idx) {
+    renderDesktopShot(idx);
+  };
+  var currentDemoIdx = 0;
+  function updateProgress(pct) {
+    document.querySelectorAll('.demo-tab').forEach(function (btn, i) {
+      var bar = btn.querySelector('.demo-tab-progress');
+      if (bar) bar.style.width = i === currentDemoIdx ? (pct + '%') : '0%';
+    });
+  }
+  window.selectDemo = function (idx) {
+    currentDemoIdx = ((idx % DEMO_SOURCES.length) + DEMO_SOURCES.length) % DEMO_SOURCES.length;
+    var item = DEMO_SOURCES[currentDemoIdx];
+    var v = document.getElementById('demo-main-video');
+    if (v) {
+      if (v.getAttribute('src') !== item.src) {
+        v.setAttribute('src', item.src);
+        v.load();
+      } else {
+        v.currentTime = 0;
+      }
+      try {
+        var playPromise = v.play();
+        if (playPromise && typeof playPromise.catch === 'function') {
+          playPromise.catch(function () {});
+        }
+      } catch (_e) {}
+    }
+    var descEl = document.getElementById('demo-main-desc');
+    if (descEl) {
+      descEl.setAttribute('data-i18n', item.descKey);
+      var lang = (window.__IMCODES_LANDING__ && window.__IMCODES_LANDING__.getLang && window.__IMCODES_LANDING__.getLang()) || 'en';
+      var dict = (window.__IMCODES_LANDING__ && window.__IMCODES_LANDING__.I18N && window.__IMCODES_LANDING__.I18N[lang]) || null;
+      descEl.textContent = (dict && dict[item.descKey]) || item.fallback;
+    }
+    document.querySelectorAll('.demo-tab').forEach(function (btn, i) {
+      btn.classList.toggle('active', i === currentDemoIdx);
+    });
+    updateProgress(0);
+  };
+  window.__syncDemoLang = function (lang) {
+    var item = DEMO_SOURCES[currentDemoIdx];
+    var descEl = document.getElementById('demo-main-desc');
+    if (descEl && item) {
+      descEl.setAttribute('data-i18n', item.descKey);
+      var dict = (window.__IMCODES_LANDING__ && window.__IMCODES_LANDING__.I18N && window.__IMCODES_LANDING__.I18N[lang]) || null;
+      descEl.textContent = (dict && dict[item.descKey]) || item.fallback;
+    }
+    renderDesktopShot(window.__desktopShotIdx || 0, lang);
+  };
+  var videoEl = document.getElementById('demo-main-video');
+  if (videoEl) {
+    videoEl.addEventListener('ended', function () {
+      window.selectDemo(currentDemoIdx + 1);
+    });
+    videoEl.addEventListener('timeupdate', function () {
+      if (videoEl.duration && isFinite(videoEl.duration)) {
+        updateProgress(Math.min(100, (videoEl.currentTime / videoEl.duration) * 100));
+      }
+    });
+  }
+})();
 </script>
 </body>
 </html>

@@ -57,6 +57,7 @@ import type { PluginListenerHandle } from '@capacitor/core';
 import {
   getPcAppBridge,
   isPcAppInlineVoiceSupported,
+  isPcAppVoicePermissionsGranted,
   type PcAppBridge,
   type PcAppSpeechModelChoice,
   type PcAppVoiceEvent,
@@ -304,7 +305,7 @@ function createPcAppSpeechRecognition(bridge: PcAppBridge): Omit<NativeSpeechRec
 
   const mapPerms = (perms?: { mic?: string; speech?: string } | null): 'granted' | 'denied' | 'prompt' => {
     if (!perms) return 'denied';
-    if (perms.mic === 'granted' && perms.speech === 'granted') {
+    if (isPcAppVoicePermissionsGranted(perms as { mic: any; speech: any })) {
       _pcAppDeniedTarget = null;
       return 'granted';
     }
@@ -322,6 +323,17 @@ function createPcAppSpeechRecognition(bridge: PcAppBridge): Omit<NativeSpeechRec
       return { speechRecognition: mapPerms(perms) };
     },
     requestPermissions: async () => {
+      if (typeof voice.getPermissions === 'function') {
+        const existing = await voice.getPermissions().catch(() => null);
+        if (existing && isPcAppVoicePermissionsGranted(existing)) {
+          _pcAppDeniedTarget = null;
+          return { speechRecognition: 'granted', prompted: false };
+        }
+        if (existing && existing.mic !== 'not-determined' && existing.speech !== 'not-determined') {
+          const mapped = mapPerms(existing);
+          return { speechRecognition: mapped === 'granted' ? 'granted' : 'denied', prompted: false };
+        }
+      }
       const perms = await voice.requestPermissions?.();
       const mapped = mapPerms(perms);
       return { speechRecognition: mapped === 'granted' ? 'granted' : 'denied' };
@@ -5441,12 +5453,114 @@ export async function startListening(
       return finalizeAbortedEagerBeforeRoute();
     }
 
+    let pcAppPermAutoPrompted = false;
+    const canUsePcAppRemotePermissionBridge = (): boolean => (
+      !isCapacitorNative()
+      && Boolean(getPcAppBridge()?.voice)
+    );
+    const resolvePcAppPermissionOutcome = async (
+      isStillValid: () => boolean,
+    ): Promise<'fallback_local' | 'report_denied' | 'report_original' | 'aborted'> => {
+      const voiceBridge = getPcAppBridge()?.voice;
+      if (!voiceBridge || isCapacitorNative()) return 'report_original';
+      if (typeof voiceBridge.getPermissions !== 'function') return 'report_original';
+      let perms = await voiceBridge.getPermissions().catch(() => null);
+      if (!isStillValid()) return 'aborted';
+      if (!perms) return 'report_original';
+      if (perms.mic === 'unknown') return 'report_original';
+      if (perms.mic === 'denied' || perms.mic === 'restricted') {
+        _pcAppDeniedTarget = 'mic';
+        return 'report_denied';
+      }
+      if (perms.mic === 'not-determined') {
+        if (pcAppPermAutoPrompted || typeof voiceBridge.requestPermissions !== 'function') {
+          return 'report_original';
+        }
+        pcAppPermAutoPrompted = true;
+        perms = await voiceBridge.requestPermissions().catch(() => null);
+        if (!isStillValid()) return 'aborted';
+        if (!perms) return 'report_original';
+        if (perms.mic === 'unknown') return 'report_original';
+        if (perms.mic === 'denied' || perms.mic === 'restricted') {
+          _pcAppDeniedTarget = 'mic';
+          return 'report_denied';
+        }
+        if (perms.mic !== 'granted') {
+          return 'report_original';
+        }
+      }
+      // perms.mic === 'granted': Web getUserMedia was likely blocked by shell/proxy Permissions-Policy.
+      if (perms.speech === 'denied' || perms.speech === 'restricted') {
+        _pcAppDeniedTarget = 'speech';
+        return 'report_denied';
+      }
+      _pcAppDeniedTarget = null;
+      if (isPcAppNativeSpeech() && isLocalAvailable() && isVoiceHotwordsScopeValid(sessionCtx.scope)) {
+        return 'fallback_local';
+      }
+      return 'report_original';
+    };
+
     const fatalPrimeBeforeRoute =
       eager.failedReason
       && (eager.failedPermission || /^native_raw_pcm_capture_failed:/i.test(eager.failedReason))
         ? eager.failedReason
         : null;
     if (fatalPrimeBeforeRoute) {
+      if (isVoicePermissionErrorText(fatalPrimeBeforeRoute) && canUsePcAppRemotePermissionBridge()) {
+        const isPrimePermRecoveryValid = (): boolean => (
+          !eager.aborted
+          && !eager.releasedToSend
+          && !shouldAbortEagerBeforeRoute()
+          && !isStartIntentSuperseded(startIntent, startFreshEpoch, sessionCtx.scope)
+          && isVoiceHotwordsScopeValid(sessionCtx.scope)
+        );
+        if (!isPrimePermRecoveryValid()) {
+          return finalizeAbortedEagerBeforeRoute();
+        }
+        const outcome = await resolvePcAppPermissionOutcome(isPrimePermRecoveryValid);
+        if (outcome === 'aborted' || !isPrimePermRecoveryValid()) {
+          return finalizeAbortedEagerBeforeRoute();
+        }
+        if (outcome === 'fallback_local') {
+          if (_pendingRemoteStart === eager) _pendingRemoteStart = null;
+          cancelRemoteVoiceCapturePrime(eager.primeOwnerToken);
+          const handoffPromise = launchLocalFallbackHandoff({
+            reason: 'web_mic_policy_blocked',
+            hadNotified: Boolean(eager.listeningNotified),
+            isFallback: true,
+            latencyAttemptToken: eager.latencyAttemptToken,
+          });
+          eager.resolveHandoff();
+          eager.resolveDone();
+          return handoffPromise ?? false;
+        }
+        const finalPrimeErr = outcome === 'report_denied' ? 'permission_denied' : fatalPrimeBeforeRoute;
+        if (_pendingRemoteStart === eager) _pendingRemoteStart = null;
+        cancelVoiceLatencyAttempt(eager.latencyAttemptToken);
+        cancelRemoteVoiceCapturePrime(eager.primeOwnerToken);
+        if (eager.listeningNotified) {
+          eager.listeningNotified = false;
+          clearListeningIfNoNewerCapture(startIntent, startFreshEpoch);
+          eager.onListeningChange?.(false);
+        }
+        if (
+          startIntent === _latestStartIntent
+          && startFreshEpoch === _freshStartEpoch
+          && !_activeOwner
+          && !_listening
+          && !_pendingStart
+          && !_activeRemoteSession
+          && !_pendingRemoteStart
+        ) {
+          setActiveVoiceService(null);
+        }
+        _lastError = finalPrimeErr;
+        (onError ?? _onError)?.(finalPrimeErr);
+        eager.resolveHandoff();
+        eager.resolveDone();
+        return false;
+      }
       if (_pendingRemoteStart === eager) _pendingRemoteStart = null;
       cancelVoiceLatencyAttempt(eager.latencyAttemptToken);
       cancelRemoteVoiceCapturePrime(eager.primeOwnerToken);
@@ -5530,6 +5644,105 @@ export async function startListening(
           remoteGeneration: generation,
           latencyAttemptToken: owner.latencyAttemptToken,
         }) !== null;
+      };
+      let pcAppPermHandled = false;
+      let pcAppPermResolution: Promise<boolean> | null = null;
+      const handlePcAppRemotePermissionError = (errCode: string, fromOnError: boolean): Promise<boolean> => {
+        if (pcAppPermResolution) return pcAppPermResolution;
+        pcAppPermHandled = true;
+        const isStillValid = () => (
+          !eager.aborted
+          && !eager.releasedToSend
+          && !owner.normalStopRequested
+          && !owner.retired
+          && isOwnerCurrent(owner)
+          && !isStartIntentSuperseded(startIntent, startFreshEpoch, sessionCtx.scope)
+          && isVoiceHotwordsScopeValid(sessionCtx.scope)
+        );
+        pcAppPermResolution = (async (): Promise<boolean> => {
+          const dyingRemote = _activeRemoteSession?.generation === generation
+            ? _activeRemoteSession.handle
+            : null;
+          if (dyingRemote) {
+            _activeRemoteSession = null;
+            void dyingRemote.stop(true);
+          }
+          if (!isStillValid()) {
+            if (_pendingRemoteStart === eager) _pendingRemoteStart = null;
+            owner.resolvePreReadyWait?.();
+            if (_activeRemoteSession?.generation === generation) {
+              _activeRemoteSession = null;
+              _generation++;
+            }
+            setOwnerListening(owner, false);
+            if (!owner.retired && isOwnerCurrent(owner)) {
+              retireOwner(owner, true, false);
+            }
+            eager.resolveHandoff();
+            eager.resolveDone();
+            return false;
+          }
+          const outcome = await resolvePcAppPermissionOutcome(isStillValid);
+          if (outcome === 'aborted' || !isStillValid()) {
+            if (_pendingRemoteStart === eager) _pendingRemoteStart = null;
+            owner.resolvePreReadyWait?.();
+            if (_activeRemoteSession?.generation === generation) {
+              _activeRemoteSession = null;
+              _generation++;
+            }
+            setOwnerListening(owner, false);
+            if (!owner.retired && isOwnerCurrent(owner)) {
+              retireOwner(owner, true, false);
+            }
+            eager.resolveHandoff();
+            eager.resolveDone();
+            return false;
+          }
+          if (outcome === 'fallback_local') {
+            if (_pendingRemoteStart === eager) _pendingRemoteStart = null;
+            owner.resolvePreReadyWait?.();
+            const hadNotified = Boolean(eager.listeningNotified || owner.notifiedListening);
+            const preFallbackText = owner.lastNonEmptyText ?? owner.lastTrustedRealText ?? '';
+            const handoffPromise = launchLocalFallbackHandoff({
+              reason: 'web_mic_policy_blocked',
+              hadNotified,
+              isFallback: true,
+              preFallbackText,
+              retireRemoteOwner: owner,
+              remoteGeneration: generation,
+              latencyAttemptToken: owner.latencyAttemptToken,
+            });
+            eager.resolveHandoff();
+            eager.resolveDone();
+            if (!handoffPromise) {
+              _listening = false;
+              retireOwner(owner, true, false);
+              if (hadNotified) {
+                clearListeningIfNoNewerCapture(startIntent, startFreshEpoch);
+                onListeningChange?.(false);
+              }
+              return false;
+            }
+            return handoffPromise;
+          }
+          if (_pendingRemoteStart === eager) _pendingRemoteStart = null;
+          owner.resolvePreReadyWait?.();
+          if (_activeRemoteSession?.generation === generation) {
+            _activeRemoteSession = null;
+          }
+          _generation++;
+          const finalErr = outcome === 'report_denied' ? 'permission_denied' : errCode;
+          reportOwnerError(owner, finalErr);
+          setOwnerListening(owner, false);
+          retireOwner(owner);
+          eager.resolveHandoff();
+          eager.resolveDone();
+          return false;
+        })();
+        if (fromOnError) {
+          void pcAppPermResolution.catch(() => {});
+        }
+        return pcAppPermResolution;
       };
       const initialStartPayload = buildRemoteStartPayload();
       const res = fatalPrimeBeforeSession
@@ -5621,11 +5834,16 @@ export async function startListening(
             }
           },
           onError: (code) => {
+            if (pcAppPermHandled) return;
             if (
               _activeRemoteSession?.generation === generation
               || (generation === _generation && isOwnerCurrent(owner))
             ) {
-              const isPermissionOrAuthErr = /permission_denied|not-allowed|auth_scope_changed/i.test(code);
+              if (isVoicePermissionErrorText(code) && canUsePcAppRemotePermissionBridge()) {
+                void handlePcAppRemotePermissionError(code, true);
+                return;
+              }
+              const isPermissionOrAuthErr = isVoicePermissionErrorText(code) || /auth_scope_changed/i.test(code);
               const isHardwareCaptureFatal = /^native_raw_pcm_capture_failed:/i.test(code);
               const canMidHoldHandoff = captureStarted
                 && !owner.normalStopRequested
@@ -5653,7 +5871,8 @@ export async function startListening(
             if (
               !isVoiceHotwordsScopeValid(sessionCtx.scope)
               || isHardwareCaptureFatal
-              || /permission_denied|not-allowed|notallowederror|permissiondeniederror|auth_scope_changed/i.test(reason)
+              || isVoicePermissionErrorText(reason)
+              || /auth_scope_changed/i.test(reason)
             ) {
               return false;
             }
@@ -5692,6 +5911,13 @@ export async function startListening(
         _pendingRemoteAbort = null;
       }
       syncTtsVoiceSuppression();
+
+      if (pcAppPermResolution) {
+        if (res.ok) {
+          void res.handle.stop(true);
+        }
+        return pcAppPermResolution;
+      }
 
       if (
         (eager.releasedToSend || owner.normalStopRequested)
@@ -5762,6 +5988,30 @@ export async function startListening(
       if (activeRemote?.generation === generation) {
         _activeRemoteSession = null;
         _generation++;
+      }
+      if (isVoicePermissionErrorText(res.reason)) {
+        if (_pendingRemoteStart === eager) _pendingRemoteStart = null;
+        owner.resolvePreReadyWait?.();
+        const isReleased = Boolean(eager.releasedToSend || owner.normalStopRequested);
+        if (!isReleased && canUsePcAppRemotePermissionBridge()) {
+          return handlePcAppRemotePermissionError(res.reason || 'permission_denied', false);
+        }
+        const hadNotifiedListening = Boolean(eager.listeningNotified || owner.notifiedListening);
+        const msg = res.reason || 'permission_denied';
+        _listening = false;
+        syncTtsVoiceSuppression();
+        if (!eager.aborted) {
+          reportOwnerError(owner, msg);
+        }
+        if (hadNotifiedListening) {
+          setOwnerListening(owner, false);
+        }
+        if (!isReleased || (!captureStarted && !_pendingRemoteStop)) {
+          retireOwner(owner, true, false);
+        }
+        eager.resolveHandoff();
+        eager.resolveDone();
+        return false;
       }
       if (eager.releasedToSend || owner.normalStopRequested) {
         _listening = false;
@@ -6704,6 +6954,19 @@ export function onModelLoading(cb: ((loading: boolean, variant?: string) => void
 /** Register a callback for recognition / permission / startup errors. */
 export function onRecognitionError(cb: ((error: string) => void) | null): void {
   _onError = cb;
+}
+
+const VOICE_PERMISSION_ERROR_RE = /permission_denied|not-allowed|notallowederror|permissiondeniederror|permission\s+denied/i;
+
+/**
+ * True when an error code or message from browser/Electron/native voice capture
+ * represents a microphone or speech permission denial (e.g. `NotAllowedError: Permission denied`).
+ */
+export function isVoicePermissionErrorText(raw: string | null | undefined): boolean {
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  return VOICE_PERMISSION_ERROR_RE.test(trimmed);
 }
 
 export function getLastError(): string | null {

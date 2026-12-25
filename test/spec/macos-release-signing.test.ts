@@ -9,12 +9,18 @@ import {
   buildNotarizationRecord,
   buildSecurityFindIdentityArgs,
   buildUnstapledNotarizationRecord,
+  findMacosMetadataFiles,
+  formatNotarizationLogSummary,
   importSigningIdentity,
+  isMacosAppleDoubleEntryName,
+  isMacosMetadataEntryName,
   isTransientCodesignTimestampFailure,
   MACOS_CODESIGN_TIMESTAMP_RETRY_DELAYS_SECONDS,
   MACOS_RELEASE_SIGNING_TOOLS,
   macosArtifactCanBeSubmittedDirectly,
   macosArtifactSupportsStapling,
+  notarizeAndStaple,
+  notarizeExecutable,
   notarizeExecutableAsync,
   parseKeychainSearchList,
   parseNotarizationSubmission,
@@ -24,6 +30,7 @@ import {
   resolveMacosReleaseKeychainPath,
   runCodesignWithTimestampRetry,
   selectDeveloperIdSigningIdentity,
+  stripMacosMetadataFiles,
   withKeychainSearchListLock,
 } from '../../scripts/macos-release-signing.mjs';
 import { readSource } from '../helpers/read-source.js';
@@ -778,31 +785,55 @@ describe('notarizeExecutableAsync', () => {
       expect(accepted.submissionId).toBe('sub-async-2');
       expect(removedRetry).toEqual([`${binaryPath}.notarize.zip`]);
 
-      let failCalls = 0;
+      let failSubmitCalls = 0;
+      let failLogCalls = 0;
       const removedFail: string[] = [];
-      await expect(
-        notarizeExecutableAsync(
-          {
-            artifactPath: binaryPath,
-            apiKeyPath: '/tmp/key.p8',
-            apiKeyId: 'KEY1234567',
-            apiIssuer: '00000000-0000-0000-0000-000000000000',
-            submissionAttempts: 3,
-          },
-          {
-            runAsync: async (tool: string) => {
-              if (tool.endsWith('ditto')) return '';
-              failCalls += 1;
-              return JSON.stringify({ id: 'sub-bad', status: 'Invalid' });
+      const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+      try {
+        await expect(
+          notarizeExecutableAsync(
+            {
+              artifactPath: binaryPath,
+              apiKeyPath: '/tmp/key.p8',
+              apiKeyId: 'KEY1234567',
+              apiIssuer: '00000000-0000-0000-0000-000000000000',
+              submissionAttempts: 3,
             },
-            rm: async (path: string) => {
-              removedFail.push(path);
+            {
+              runAsync: async (tool: string, args: string[]) => {
+                if (tool.endsWith('ditto')) return '';
+                if (args[0] === 'notarytool' && args[1] === 'log') {
+                  failLogCalls += 1;
+                  expect(args[2]).toBe('sub-bad');
+                  return JSON.stringify({
+                    status: 'Invalid',
+                    statusSummary: 'Archive contains critical validation errors',
+                    issues: [
+                      {
+                        severity: 'error',
+                        architecture: 'arm64',
+                        path: 'IM.codes.app/Contents/MacOS/IM.codes',
+                        message: 'The signature of the binary is invalid. The request timed out',
+                      },
+                    ],
+                  });
+                }
+                failSubmitCalls += 1;
+                return JSON.stringify({ id: 'sub-bad', status: 'Invalid' });
+              },
+              rm: async (path: string) => {
+                removedFail.push(path);
+              },
             },
-          },
-        ),
-      ).rejects.toThrow(/notarization was not accepted/u);
-      expect(failCalls).toBe(1);
-      expect(removedFail).toEqual([`${binaryPath}.notarize.zip`]);
+          ),
+        ).rejects.toThrow(/notarization was not accepted: status=Invalid submissionId=sub-bad[\s\S]*The signature of the binary is invalid/u);
+        expect(failSubmitCalls).toBe(1);
+        expect(failLogCalls).toBe(1);
+        expect(removedFail).toEqual([`${binaryPath}.notarize.zip`]);
+        expect(stderrSpy.mock.calls.map(([c]) => String(c)).join('')).toContain('The signature of the binary is invalid');
+      } finally {
+        stderrSpy.mockRestore();
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -1789,5 +1820,368 @@ describe('concurrent macOS signing keychain isolation', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('macOS AppleDouble/metadata defense and automatic notarytool log summary', () => {
+  it('classifies AppleDouble/metadata names accurately without matching legitimate dotfiles', () => {
+    for (const bad of ['._foo', '._ncurses-MIT.txt', '._73', '.DS_Store', '__MACOSX']) {
+      expect(isMacosMetadataEntryName(bad), bad).toBe(true);
+    }
+    for (const bad of ['._foo', '._ncurses-MIT.txt', '__MACOSX']) {
+      expect(isMacosAppleDoubleEntryName(bad), bad).toBe(true);
+    }
+    expect(isMacosAppleDoubleEntryName('.DS_Store')).toBe(false);
+
+    for (const good of ['.bin', '.npmignore', '.npmrc', '.gitignore', '.eslintrc', '.keep', '.env', '.package-lock.json', '.github']) {
+      expect(isMacosMetadataEntryName(good), good).toBe(false);
+      expect(isMacosAppleDoubleEntryName(good), good).toBe(false);
+    }
+  });
+
+  it('finds and strips metadata iteratively without following symlinks or deleting legitimate dotfiles', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'imcodes-macos-meta-'));
+    const externalDir = mkdtempSync(join(tmpdir(), 'imcodes-macos-meta-ext-'));
+    try {
+      const appDir = join(dir, 'IM.codes.app');
+      mkdirSync(join(appDir, 'Contents', 'Resources', 'licenses'), { recursive: true });
+      mkdirSync(join(appDir, 'Contents', 'Resources', 'terminfo', '73'), { recursive: true });
+      mkdirSync(join(appDir, 'Contents', 'Resources', 'node_modules', '.bin'), { recursive: true });
+      mkdirSync(join(appDir, 'Contents', 'Resources', '__MACOSX', 'sub'), { recursive: true });
+
+      writeFileSync(join(appDir, 'Contents', 'Resources', 'licenses', '._ncurses-MIT.txt'), 'appledouble');
+      writeFileSync(join(appDir, 'Contents', 'Resources', 'licenses', 'ncurses-MIT.txt'), 'license');
+      writeFileSync(join(appDir, 'Contents', 'Resources', 'terminfo', '73', '._screen'), 'appledouble');
+      writeFileSync(join(appDir, 'Contents', 'Resources', 'terminfo', '73', 'screen'), 'terminfo');
+      writeFileSync(join(appDir, 'Contents', 'Resources', '.DS_Store'), 'dsstore');
+      writeFileSync(join(appDir, 'Contents', 'Resources', '__MACOSX', 'sub', '._inside'), 'inside');
+      writeFileSync(join(appDir, 'Contents', 'Resources', 'node_modules', '.bin', 'cli'), 'cli');
+      writeFileSync(join(appDir, 'Contents', 'Resources', '.npmignore'), '');
+      writeFileSync(join(appDir, 'Contents', 'Resources', '.env'), 'K=V');
+
+      // External symlink target containing ._external must NOT be traversed or deleted.
+      writeFileSync(join(externalDir, '._external'), 'keep');
+      writeFileSync(join(externalDir, 'real.txt'), 'keep');
+      symlinkSync(externalDir, join(appDir, 'Contents', 'Resources', 'ext-link'));
+      // Dangling symlink with normal name stays intact.
+      symlinkSync(join(dir, 'missing-target'), join(appDir, 'Contents', 'Resources', 'dangling-link'));
+      // Symlink whose own name is ._link is removed without touching externalDir.
+      symlinkSync(externalDir, join(appDir, 'Contents', 'Resources', '._link'));
+
+      // Non-directory and missing paths are safe no-ops.
+      const singleFile = join(dir, 'worker-bin');
+      writeFileSync(singleFile, 'bin');
+      expect(findMacosMetadataFiles(singleFile)).toEqual([]);
+      expect(stripMacosMetadataFiles(singleFile)).toEqual([]);
+      expect(findMacosMetadataFiles(join(dir, 'nonexistent'))).toEqual([]);
+
+      // Bounded maxResults stops early.
+      expect(findMacosMetadataFiles(appDir, { maxResults: 2 })).toHaveLength(2);
+
+      // AppleDouble-only omits .DS_Store.
+      const appleDoubleFound = findMacosMetadataFiles(appDir, { appleDoubleOnly: true });
+      expect(appleDoubleFound).toEqual([
+        'Contents/Resources/._link',
+        'Contents/Resources/__MACOSX',
+        'Contents/Resources/licenses/._ncurses-MIT.txt',
+        'Contents/Resources/terminfo/73/._screen',
+      ]);
+
+      // Full strip removes all metadata and preserves dotfiles & symlink targets.
+      const removed = stripMacosMetadataFiles(appDir);
+      expect(removed).toEqual([
+        'Contents/Resources/.DS_Store',
+        'Contents/Resources/._link',
+        'Contents/Resources/__MACOSX',
+        'Contents/Resources/licenses/._ncurses-MIT.txt',
+        'Contents/Resources/terminfo/73/._screen',
+      ]);
+      expect(findMacosMetadataFiles(appDir)).toEqual([]);
+      expect(existsSync(join(appDir, 'Contents', 'Resources', 'licenses', 'ncurses-MIT.txt'))).toBe(true);
+      expect(existsSync(join(appDir, 'Contents', 'Resources', 'terminfo', '73', 'screen'))).toBe(true);
+      expect(existsSync(join(appDir, 'Contents', 'Resources', 'node_modules', '.bin', 'cli'))).toBe(true);
+      expect(existsSync(join(appDir, 'Contents', 'Resources', '.npmignore'))).toBe(true);
+      expect(existsSync(join(appDir, 'Contents', 'Resources', '.env'))).toBe(true);
+      expect(existsSync(join(externalDir, '._external'))).toBe(true);
+      expect(existsSync(join(externalDir, 'real.txt'))).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(externalDir, { recursive: true, force: true });
+    }
+  });
+
+  it('formats notarytool log JSON and non-JSON summaries with bounded issues and length', () => {
+    const jsonLog = JSON.stringify({
+      status: 'Invalid',
+      statusSummary: 'Archive contains critical validation errors',
+      issues: Array.from({ length: 12 }, (_, idx) => ({
+        severity: 'error',
+        architecture: idx % 2 === 0 ? 'arm64' : 'x86_64',
+        path: `IM.codes.app/Contents/MacOS/IM.codes#${idx}`,
+        message: 'The signature of the binary is invalid.',
+      })),
+    });
+    const summary = formatNotarizationLogSummary(jsonLog, { maxIssues: 3 });
+    expect(summary).toContain('status=Invalid');
+    expect(summary).toContain('Archive contains critical validation errors');
+    expect(summary).toContain('IM.codes#0');
+    expect(summary).toContain('IM.codes#2');
+    expect(summary).not.toContain('IM.codes#3');
+    expect(summary).toContain('... and 9 more issue(s)');
+
+    const hugeText = `plain error ${'x'.repeat(500)}`;
+    const truncated = formatNotarizationLogSummary(hugeText, { maxChars: 120 });
+    expect(truncated.length).toBeLessThanOrEqual(120);
+    expect(truncated).toContain('[truncated]');
+    expect(formatNotarizationLogSummary('')).toBe('');
+  });
+
+  it('refuses to notarize a .app containing ._* / __MACOSX before ditto/upload and swallows log failures without hiding the rejection', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'imcodes-prenotarize-'));
+    try {
+      const appDir = join(dir, 'IM.codes.app');
+      mkdirSync(join(appDir, 'Contents', 'Resources', 'licenses'), { recursive: true });
+      writeFileSync(join(appDir, 'Contents', 'Resources', 'licenses', '._ncurses-MIT.txt'), 'appledouble');
+      const runAsync = vi.fn(async () => '');
+      const rm = vi.fn(async () => {});
+
+      expect(() => notarizeAndStaple({
+        artifactPath: appDir,
+        apiKeyPath: '/tmp/key.p8',
+        apiKeyId: 'KEY1234567',
+        apiIssuer: '00000000-0000-0000-0000-000000000000',
+      })).toThrow(/Refusing to notarize[\s\S]*\._ncurses-MIT\.txt/u);
+
+      // Sync notarizeExecutable rejects non-staplable path with log fetch error swallowed & credentials redacted.
+      const binaryPath = join(dir, 'worker-bin');
+      writeFileSync(binaryPath, 'binary');
+      const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+      try {
+        await expect(notarizeExecutableAsync(
+          {
+            artifactPath: binaryPath,
+            apiKeyPath: '/tmp/key.p8',
+            apiKeyId: 'SECRET_KEY_ID',
+            apiIssuer: 'SECRET_ISSUER_ID',
+            submissionAttempts: 3,
+          },
+          {
+            runAsync: async (tool: string, args: string[]) => {
+              runAsync(tool, args);
+              if (tool.endsWith('ditto')) return '';
+              if (args[0] === 'notarytool' && args[1] === 'log') {
+                throw new Error('log failed with SECRET_KEY_ID and SECRET_ISSUER_ID');
+              }
+              return JSON.stringify({ id: 'sub-log-fail', status: 'Invalid' });
+            },
+            rm,
+          },
+        )).rejects.toThrow('notarization was not accepted: status=Invalid submissionId=sub-log-fail');
+
+        const stderrText = stderrSpy.mock.calls.map(([c]) => String(c)).join('');
+        expect(stderrText).toContain('failed to fetch notarytool log for sub-log-fail');
+        expect(stderrText).not.toContain('SECRET_KEY_ID');
+        expect(stderrText).not.toContain('SECRET_ISSUER_ID');
+        expect(rm).toHaveBeenCalledWith(`${binaryPath}.notarize.zip`);
+        expect(typeof notarizeExecutable).toBe('function');
+      } finally {
+        stderrSpy.mockRestore();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('automatically fetches notarytool log once on sync notarizeExecutable / notarizeAndStaple rejection without retrying submit', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'imcodes-sync-notary-log-'));
+    const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    const seenCalls: Array<{ tool: string; args: string[] }> = [];
+    try {
+      const actualChildProcess = await vi.importActual<typeof import('node:child_process')>('node:child_process');
+      vi.resetModules();
+      vi.doMock('node:child_process', () => ({
+        ...actualChildProcess,
+        execFileSync: (tool: string, args: string[]) => {
+          seenCalls.push({ tool, args });
+          if (tool.endsWith('ditto')) return '';
+          if (args[0] === 'notarytool' && args[1] === 'log') {
+            return JSON.stringify({
+              status: 'Invalid',
+              statusSummary: 'Archive contains critical validation errors',
+              issues: [{
+                severity: 'error',
+                architecture: 'x86_64',
+                path: 'IM.codes.app/Contents/MacOS/IM.codes',
+                message: 'The signature of the binary is invalid.',
+              }],
+            });
+          }
+          if (args[0] === 'notarytool' && args[1] === 'submit') {
+            return JSON.stringify({ id: 'sub-sync-bad', status: 'Invalid' });
+          }
+          return '';
+        },
+      }));
+      const fresh = await import('../../scripts/macos-release-signing.mjs');
+      const binaryPath = join(dir, 'worker-sync');
+      writeFileSync(binaryPath, 'binary-bytes');
+      writeFileSync(`${binaryPath}.notarize.zip`, 'zip-bytes');
+
+      expect(() => fresh.notarizeExecutable({
+        artifactPath: binaryPath,
+        apiKeyPath: '/tmp/key.p8',
+        apiKeyId: 'KEY1234567',
+        apiIssuer: '00000000-0000-0000-0000-000000000000',
+        submissionAttempts: 3,
+      })).toThrow(/notarization was not accepted: status=Invalid submissionId=sub-sync-bad[\s\S]*The signature of the binary is invalid/u);
+
+      const submitCalls = seenCalls.filter((c) => c.args[0] === 'notarytool' && c.args[1] === 'submit');
+      const logCalls = seenCalls.filter((c) => c.args[0] === 'notarytool' && c.args[1] === 'log');
+      expect(submitCalls).toHaveLength(1);
+      expect(logCalls).toHaveLength(1);
+      expect(logCalls[0]!.args[2]).toBe('sub-sync-bad');
+      expect(existsSync(`${binaryPath}.notarize.zip`)).toBe(false);
+      expect(stderrSpy.mock.calls.map(([c]) => String(c)).join('')).toContain('The signature of the binary is invalid');
+    } finally {
+      vi.doUnmock('node:child_process');
+      vi.resetModules();
+      stderrSpy.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('redacts synthetic apiKeyPath, apiKeyId, apiIssuer, flag values, and PEM blocks across JSON, non-JSON, and log-failure diagnostics (sync + async)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'imcodes-notary-redact-'));
+    const synthKeyPath = '/tmp/synth-secrets/imcodes-synth-notary.p8';
+    const synthKeyId = 'SYNTHKEY99';
+    const synthIssuer = '11111111-2222-3333-4444-555555555555';
+    const synthPem = '-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEH\n-----END PRIVATE KEY-----';
+    const binaryPath = join(dir, 'worker-redact');
+    writeFileSync(binaryPath, 'binary-bytes');
+
+    const assertNoSecrets = (text: string, label: string) => {
+      expect(text, label).not.toContain(synthKeyPath);
+      expect(text, label).not.toContain(synthKeyId);
+      expect(text, label).not.toContain(synthIssuer);
+      expect(text, label).not.toContain('MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEH');
+      expect(text, label).not.toContain('/other/secret.p8');
+    };
+
+    const scenarios: Array<{
+      label: string;
+      logImpl: () => string;
+      expectMessageContains: string;
+    }> = [
+      {
+        label: 'JSON issue containing credentials and PEM',
+        logImpl: () => JSON.stringify({
+          status: 'Invalid',
+          statusSummary: `failed for ${synthKeyId} issuer=${synthIssuer} key=${synthKeyPath}`,
+          issues: [{
+            severity: 'error',
+            architecture: 'arm64',
+            path: `IM.codes.app/Contents/MacOS/IM.codes`,
+            message: `Invalid sig; key=${synthKeyPath} id=${synthKeyId} issuer=${synthIssuer} ${synthPem}`,
+          }],
+        }),
+        expectMessageContains: 'Invalid sig;',
+      },
+      {
+        label: 'non-JSON stdout containing credentials, CLI flags, and PEM',
+        logImpl: () => `error from --key /other/secret.p8 --key-id ${synthKeyId} --issuer ${synthIssuer} path=${synthKeyPath}\n${synthPem}`,
+        expectMessageContains: 'error from --key [REDACTED]',
+      },
+      {
+        label: 'log runner throws execFile Command failed error with argv and key path',
+        logImpl: () => {
+          const err = new Error(
+            `Command failed: /usr/bin/xcrun notarytool log sub-redact --key ${synthKeyPath} --key-id ${synthKeyId} --issuer ${synthIssuer}\nauth failed for ${synthKeyPath}`,
+          ) as Error & { status?: number; stderr?: string };
+          err.status = 1;
+          err.stderr = `unauthorized --key ${synthKeyPath} ${synthKeyId} ${synthIssuer}`;
+          throw err;
+        },
+        expectMessageContains: 'notarization was not accepted: status=Invalid submissionId=sub-redact',
+      },
+    ];
+
+    for (const scenario of scenarios) {
+      // Async path
+      const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+      let thrown: Error | undefined;
+      try {
+        await notarizeExecutableAsync(
+          {
+            artifactPath: binaryPath,
+            apiKeyPath: synthKeyPath,
+            apiKeyId: synthKeyId,
+            apiIssuer: synthIssuer,
+            submissionAttempts: 3,
+          },
+          {
+            runAsync: async (tool: string, args: string[]) => {
+              if (tool.endsWith('ditto')) return '';
+              if (args[0] === 'notarytool' && args[1] === 'log') return scenario.logImpl();
+              return JSON.stringify({ id: 'sub-redact', status: 'Invalid' });
+            },
+            rm: async () => {},
+          },
+        );
+      } catch (err) {
+        thrown = err as Error;
+      } finally {
+        const stderrText = stderrSpy.mock.calls.map(([c]) => String(c)).join('');
+        stderrSpy.mockRestore();
+        expect(thrown, scenario.label).toBeDefined();
+        expect(thrown!.message, scenario.label).toContain('notarization was not accepted: status=Invalid submissionId=sub-redact');
+        expect(thrown!.message, scenario.label).toContain(scenario.expectMessageContains.startsWith('notarization') ? 'sub-redact' : scenario.expectMessageContains);
+        assertNoSecrets(thrown!.message, `${scenario.label} (async error)`);
+        assertNoSecrets(stderrText, `${scenario.label} (async stderr)`);
+        if (scenario.label.includes('Command failed')) {
+          expect(stderrText).toContain('failed to fetch notarytool log for sub-redact');
+          expect(stderrText).not.toContain('Command failed:');
+        }
+      }
+
+      // Sync path
+      const syncStderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+      let syncThrown: Error | undefined;
+      try {
+        const actualChildProcess = await vi.importActual<typeof import('node:child_process')>('node:child_process');
+        vi.resetModules();
+        vi.doMock('node:child_process', () => ({
+          ...actualChildProcess,
+          execFileSync: (tool: string, args: string[]) => {
+            if (tool.endsWith('ditto')) return '';
+            if (args[0] === 'notarytool' && args[1] === 'log') return scenario.logImpl();
+            if (args[0] === 'notarytool' && args[1] === 'submit') {
+              return JSON.stringify({ id: 'sub-redact', status: 'Invalid' });
+            }
+            return '';
+          },
+        }));
+        const fresh = await import('../../scripts/macos-release-signing.mjs');
+        fresh.notarizeExecutable({
+          artifactPath: binaryPath,
+          apiKeyPath: synthKeyPath,
+          apiKeyId: synthKeyId,
+          apiIssuer: synthIssuer,
+          submissionAttempts: 3,
+        });
+      } catch (err) {
+        syncThrown = err as Error;
+      } finally {
+        const syncStderrText = syncStderrSpy.mock.calls.map(([c]) => String(c)).join('');
+        syncStderrSpy.mockRestore();
+        vi.doUnmock('node:child_process');
+        vi.resetModules();
+        expect(syncThrown, `${scenario.label} (sync)`).toBeDefined();
+        expect(syncThrown!.message, `${scenario.label} (sync)`).toContain('notarization was not accepted: status=Invalid submissionId=sub-redact');
+        assertNoSecrets(syncThrown!.message, `${scenario.label} (sync error)`);
+        assertNoSecrets(syncStderrText, `${scenario.label} (sync stderr)`);
+      }
+    }
+
+    rmSync(dir, { recursive: true, force: true });
   });
 });

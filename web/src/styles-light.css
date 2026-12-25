@@ -12064,6 +12064,10 @@ html[data-theme="light"] .chat-titlebar:has(.message-pins-panel, .chat-tts-setti
   z-index: 60;
 }
 
+html[data-theme="light"] .chat-titlebar:has(.deliverables-panel) {
+  z-index: 60;
+}
+
 html[data-theme="light"] .chat-titlebar:has(> .task-pair-status-panel.is-mobile.is-fullscreen:not(.is-collapsed)) {
   isolation: auto;
   z-index: auto;
@@ -12071,6 +12075,10 @@ html[data-theme="light"] .chat-titlebar:has(> .task-pair-status-panel.is-mobile.
 
 html[data-theme="light"] .chat-view-wrap:has(> .chat-main > .chat-titlebar > .task-pair-status-panel:not(.is-collapsed):not(.is-fullscreen)) > .chat-top-actions,
 html[data-theme="light"] .chat-view-wrap:has(> .chat-main > .chat-titlebar :is(.message-pins-panel, .chat-tts-settings-popover, .font-prefs-popover)) > .chat-top-actions {
+  z-index: 61;
+}
+
+html[data-theme="light"] .chat-view-wrap:has(> .chat-main > .chat-titlebar .deliverables-panel) > .chat-top-actions {
   z-index: 61;
 }
 
@@ -13753,6 +13761,172 @@ html[data-theme="light"] .kvm-msd-url-row select {
 
 html[data-theme="light"] .kvm-error-note {
   color: #b91c1c;
+}
+
+html[data-theme="light"] .deliverables-trigger {
+  color: #0369a1;
+  background: rgba(2, 132, 199, 0.1);
+  border-color: rgba(2, 132, 199, 0.3);
+}
+html[data-theme="light"] .deliverables-trigger:hover,
+html[data-theme="light"] .deliverables-bar.expanded .deliverables-trigger {
+  background: rgba(2, 132, 199, 0.18);
+  border-color: rgba(2, 132, 199, 0.52);
+}
+html[data-theme="light"] .deliverables-count-sup {
+  background: #0284c7;
+  color: #ffffff;
+  border-color: #ffffff;
+}
+html[data-theme="light"] .deliverables-panel {
+  background: rgba(255, 255, 255, 0.98);
+  border-color: rgba(2, 132, 199, 0.28);
+  color: #0f172a;
+  box-shadow: 0 18px 40px rgba(15, 23, 42, 0.16);
+}
+html[data-theme="light"] .deliverables-panel-head,
+html[data-theme="light"] .deliverables-pagination {
+  border-color: rgba(15, 23, 42, 0.1);
+}
+html[data-theme="light"] .deliverables-tabs button,
+html[data-theme="light"] .deliverables-pinned-toggle,
+html[data-theme="light"] .deliverables-mini-btn,
+html[data-theme="light"] .deliverable-mini-btn,
+html[data-theme="light"] .deliverable-action-btn,
+html[data-theme="light"] .deliverables-pagination button {
+  background: rgba(15, 23, 42, 0.04);
+  border-color: rgba(15, 23, 42, 0.14);
+  color: #334155;
+}
+html[data-theme="light"] .deliverables-tabs button.active {
+  background: rgba(2, 132, 199, 0.14);
+  border-color: rgba(2, 132, 199, 0.42);
+  color: #0369a1;
+}
+html[data-theme="light"] .deliverables-pinned-toggle.active {
+  background: #fef3c7;
+  border-color: rgba(217, 119, 6, 0.45);
+  color: #92400e;
+}
+html[data-theme="light"] .deliverables-filters input,
+html[data-theme="light"] .deliverables-filters select,
+html[data-theme="light"] .deliverables-edit-form input,
+html[data-theme="light"] .deliverables-edit-form textarea,
+html[data-theme="light"] .deliverables-page-status input {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.2);
+  color: #0f172a;
+}
+html[data-theme="light"] .deliverables-card {
+  background: #f8fafc;
+  border-color: rgba(15, 23, 42, 0.12);
+}
+html[data-theme="light"] .deliverables-card.is-pinned {
+  background: #fffbeb;
+  border-color: rgba(217, 119, 6, 0.42);
+}
+html[data-theme="light"] .deliverables-card-title-btn,
+html[data-theme="light"] .deliverable-item-open {
+  color: #0f172a;
+}
+html[data-theme="light"] .deliverables-card-summary,
+html[data-theme="light"] .deliverable-expanded-summary {
+  color: #334155;
+}
+html[data-theme="light"] .deliverables-card-meta,
+html[data-theme="light"] .deliverable-item-note,
+html[data-theme="light"] .deliverable-item-size,
+html[data-theme="light"] .deliverables-empty,
+html[data-theme="light"] .deliverables-pagination {
+  color: #475569;
+}
+html[data-theme="light"] .deliverables-item-chip {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.16);
+  color: #0f172a;
+}
+html[data-theme="light"] .deliverable-count-badge {
+  background: rgba(2, 132, 199, 0.14);
+  color: #0369a1;
+}
+html[data-theme="light"] .deliverables-server-badge {
+  background: rgba(15, 23, 42, 0.08);
+  color: #334155;
+}
+html[data-theme="light"] .deliverables-offline-badge {
+  background: #fee2e2;
+  color: #b91c1c;
+}
+html[data-theme="light"] .deliverable-tag {
+  background: rgba(2, 132, 199, 0.1);
+  color: #0369a1;
+}
+html[data-theme="light"] .deliverables-error {
+  background: #fef2f2;
+  border-color: rgba(220, 38, 38, 0.35);
+  color: #991b1b;
+}
+html[data-theme="light"] .deliverables-notice {
+  background: #e0f2fe;
+  border-color: rgba(2, 132, 199, 0.35);
+  color: #0369a1;
+}
+html[data-theme="light"] .deliverables-focused-section {
+  border-bottom-color: rgba(15, 23, 42, 0.12);
+}
+html[data-theme="light"] .deliverables-focused-head {
+  color: #0369a1;
+}
+html[data-theme="light"] .deliverables-chat-toast {
+  background: #e0f2fe;
+  border-color: rgba(2, 132, 199, 0.42);
+  color: #0369a1;
+  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.14);
+}
+html[data-theme="light"] .deliverables-chat-toast.is-error {
+  background: #fef2f2;
+  border-color: rgba(220, 38, 38, 0.42);
+  color: #991b1b;
+}
+html[data-theme="light"] .deliverable-action-btn.is-danger {
+  color: #b91c1c;
+  border-color: rgba(220, 38, 38, 0.3);
+}
+html[data-theme="light"] .deliverable-capsule {
+  background: rgba(224, 242, 254, 0.9);
+  border-color: rgba(2, 132, 199, 0.36);
+}
+html[data-theme="light"] .deliverable-capsule.is-pinned {
+  background: #fef3c7;
+  border-color: rgba(217, 119, 6, 0.45);
+}
+html[data-theme="light"] .deliverable-capsule-toggle {
+  color: #0f172a;
+}
+html[data-theme="light"] .deliverable-capsule-meta {
+  color: #0369a1;
+}
+html[data-theme="light"] .deliverable-capsule-preview-btn {
+  background: rgba(2, 132, 199, 0.12);
+  border-left-color: rgba(2, 132, 199, 0.25);
+  color: #0369a1;
+}
+html[data-theme="light"] .deliverable-expanded-card {
+  background: #ffffff;
+  border-color: rgba(2, 132, 199, 0.36);
+  color: #0f172a;
+}
+html[data-theme="light"] .deliverable-expanded-item {
+  background: #f1f5f9;
+}
+html[data-theme="light"] .deliverable-url-glyph {
+  color: #0284c7;
+}
+html[data-theme="light"] .chat-deliverable-save-btn {
+  color: #64748b;
+}
+html[data-theme="light"] .chat-deliverable-save-btn.is-saved {
+  color: #d97706;
 }
 
 html[data-theme="light"] .security-alert-banner {

@@ -2,55 +2,92 @@
 
 [English](../README.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [Español](README.es.md) | [Русский](README.ru.md) | [日本語](README.ja.md) | [한국어](README.ko.md)
 
-**Deja de chatear con una sola IA. Dirige una AI Force.**
+**Haz que programar y trabajar en múltiples proyectos y tareas sea tan fácil como respirar — el último workbench de IA de código disponible que necesitarás.**
 
 > Deja de chatear con una sola IA. Dirige una AI Force.<br>
 > Un solo workbench: cada modelo y cada máquina bajo tu mando.<br>
 > — IM.codes
 
-IM.codes es un workbench **AI Agent IM** autoalojado, de código disponible ([BSL 1.1](#licencia)) y sin vendor lock-in, pensado para ingenieros que llevan 5–10 proyectos en paralelo en varias máquinas — el último workbench de IA que necesitarás. Tu memoria, código, documentos y herramientas permanecen en tu propia infraestructura y se ejecuta de forma **SDK nativa (sin necesidad de `tmux`)** con más de 18 proveedores ([Claude Code](https://github.com/anthropics/claude-code), [Codex](https://github.com/openai/codex), Antigravity CLI, [OpenClaw](https://openclaw.com), [Qwen](https://github.com/QwenLM/qwen-agent), Qoder, GitHub Copilot, Cursor, OpenCode, Grok, Kimi, DeepSeek, Hermes, Pi, Muse Code, CodeBuddy y más).
+IM.codes es un workbench **AI Agent IM** **autoalojado, de código disponible y completamente gratuito para uso personal**, diseñado para gestionar 5–10 proyectos en paralelo en varias máquinas — y **100% autoimpulsado** (construido, probado y entregado con el propio IM.codes). **Programar es solo un flujo más:** operaciones de servidores, Office Cloud Docs (`DOCX`/`XLSX`/`PPTX`), tareas programadas y automatización IA de escritorio/navegador corren en el mismo ciclo. Tu memoria, código, documentos y herramientas permanecen en tu propia infraestructura y se ejecuta de forma **SDK nativa (sin necesidad de `tmux`)** con más de 18 proveedores ([Claude Code](https://github.com/anthropics/claude-code), [Codex](https://github.com/openai/codex), Antigravity CLI, [OpenClaw](https://openclaw.com), [Qwen](https://github.com/QwenLM/qwen-agent), Qoder, GitHub Copilot, Cursor, OpenCode, Grok, Kimi, DeepSeek, Hermes, Pi, Muse Code, CodeBuddy y más).
 
 > **Nota:** Este archivo es una traducción. **El README en inglés (`../README.md`) es la versión canónica.** Si hay alguna diferencia, prevalece la versión en inglés.
 
 > **Descargo:** Este es un proyecto personal de código disponible en desarrollo activo. No hay garantías, SLA ni promesas de estabilidad, seguridad o compatibilidad hacia atrás. Úsalo bajo tu propio riesgo.
 
+## Míralo en acción
+
+### 01 · Modo de Tareas Global y auditoría P0 multi-proveedor
+
+Describe tu objetivo en el chat: la ventana principal descompone el trabajo, lanza sub-ventanas que comparten memoria en paralelo, detecta errores P0 reales mediante auditoría cruzada y solo entrega cuando pruebas y checks están en verde.
+
+<p>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/media/01-global-task-mode-auto-loop.gif"><img src="../landing/media/01-global-task-mode-auto-loop.gif" width="100%" alt="Modo de Tareas Global y auditoría P0 multi-proveedor" /></a>
+</p>
+
+### 02 · Balanceo automático de cuota de 7 días entre servidores
+
+Escanea automáticamente la cuota real de 7 días entre tus servidores y cuentas (incluso varios usuarios del SO en un mismo equipo), registra la topología aprobada en la Identidad de Proyecto y envía tareas nuevas al host con menor carga.
+
+<p>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/media/02-multi-server-7d-quota-balance.gif"><img src="../landing/media/02-multi-server-7d-quota-balance.gif" width="100%" alt="Balanceo automático de cuota de 7 días entre servidores" /></a>
+</p>
+
+### 03 · Centro de mando móvil: Chats y tareas → Asignar → Escritorio Remoto 4K
+
+Olvídate del escritorio: (1) revisa todos los chats y tareas de cada máquina, (2) asigna y aprueba desde cualquier lugar y (3) abre **Escritorio Remoto 4K gratuito (`AIDesk`)** bajo demanda cuando necesites tocar una GUI real.
+
+<p>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/media/03-phone-first-4k-rd-ocu.gif"><img src="../landing/media/03-phone-first-4k-rd-ocu.gif" width="100%" alt="Centro de mando móvil: Chats y tareas, Asignar y Escritorio Remoto 4K" /></a>
+</p>
+
 ## Por qué IM.codes: 7 problemas reales de ingeniería resueltos
 
-Cuando gestionas varios repositorios, máquinas y agentes de IA cada día, los wrappers de chat y las terminales SSH colapsan rápido. Estos son los 7 dolores reales que IM.codes resuelve en un solo workbench:
+Cuando gestionas varios repositorios, máquinas y agentes de IA cada día, los wrappers de chat y las terminales SSH colapsan rápido. Estos son los 7 dolores reales que IM.codes resuelve en un solo workbench — para código, ops, documentos Office y automatización de escritorio:
 
 ### 1. 5–10 proyectos en paralelo se convierten en 30 ventanas caóticas
-**Solución:** Una barra lateral IM estilo Discord agrupa cada máquina, repo y agente en un árbol jerárquico con contadores de no leídos, avisos de finalización y sub-sesiones en hilo. Pestañas arrastrables, **Split View** nativo (controla Executor y Auditor en paralelo) y **paneles anclables** sincronizados entre dispositivos (explorador de archivos, Git Diff, panel de Issues/PR/CI y sub-sesiones) mantienen todo bajo control.
+**Solución:** Indica tu meta en el chat: tu **Ventana Principal (Brain)** lee el contexto, descompone tareas y crea o reutiliza **sub-ventanas de primera clase que comparten memoria en vivo** (NO sub-agentes efímeros de caja negra con amnesia) para desarrollo y auditoría en paralelo. El **Modo de Tareas Global** actúa como panel de progreso y supervisión entre máquinas, mientras el **espacio de trabajo agregado multiservidor** reúne todos tus proyectos para **ver de un vistazo qué está ejecutándose, bloqueado o terminado**. Pestañas arrastrables, **Split View** nativo y **paneles anclables** sincronizados mantienen todo ordenado.
 
 ### 2. Memoria aislada, amnesia tras compactación y traspasos dolorosos
-**Solución:** Solo la salida final `assistant.text` se convierte en memoria estructurada **problema → solución** (sin ruido de logs), indexada con embeddings locales multilingües y `pgvector` en servidor, con tarjetas visibles (motivo, relevancia, contador y último uso) sincronizadas entre **ventanas, proyectos, servidores y proveedores** (con sincronización cloud opcional y contexto compartido por workspace). **Identidades persistentes en 4 niveles resistentes a compactación** protegen tus reglas, mientras la **lectura de historial entre máquinas** (mismo proyecto o distintos proyectos) y el fijado de mensajes agilizan cada traspaso.
+**Solución:** Solo la salida final `assistant.text` se convierte en memoria estructurada **problema → solución** (sin ruido de logs), indexada con embeddings locales multilingües y `pgvector` en servidor, con tarjetas visibles (motivo, relevancia, contador y último uso) sincronizadas entre **ventanas principales, sub-ventanas, proyectos, servidores y proveedores** (con sincronización cloud opcional y contexto compartido por workspace). **Identidades persistentes en 4 niveles resistentes a compactación** protegen tus reglas, mientras la **lectura de historial entre máquinas** y el fijado de mensajes agilizan cada traspaso.
 
 ### 3. Servidores aislados, agentes sueltos y cuotas semanales desiguales
-**Solución:** Mensajería nativa entre servidores (`collab_send` entre servidores, `imcodes send` / `send_im_message` en local) con disyuntores de seguridad para delegar revisiones, builds y arreglos directamente entre agentes. El **balanceo automático de cuota de 7 días** y el **failover del Execution Pool** reparten el trabajo entre 18+ proveedores SDK cuando aparecen límites. Conecta logs, webhooks y fallos de CI mediante **sesiones Script** y **Cron** con zona horaria (`cron_create` / `cron_list` / `cron_update` / `cron_delete`, `cron_*_self`).
+**Solución:** Mensajería nativa local y remota: usa **`imcodes send`** para despachar a cualquier ventana de la **máquina local** (conectando webhooks, scripts de ops, callbacks CI y bots de chat sin rodeos), y **`collab_send`** entre servidores — con disyuntores de seguridad. El **balanceo automático de cuota de 7 días** y el **failover del Execution Pool** reparten el trabajo entre 18+ proveedores SDK nativos. Incluso en **una sola máquina**, puedes iniciar sesión con distintos usuarios del SO y diferentes cuentas para equilibrar cuotas. Conecta alertas y tareas periódicas mediante **sesiones Script** y **Cron** con zona horaria (`cron_create` / `cron_list` / `cron_update` / `cron_delete`, `cron_*_self`).
 
 ### 4. Una IA calificándose a sí misma y choques en máquinas de prueba compartidas
-**Solución:** Un Brain insignia descompone objetivos en Briefs con dependencias y checklists `[ ][ ]` (`pair_create`, `pair_task_update`), despachando **git worktrees** aislados con pares multi-proveedor **`Executor × Auditor`** hasta converger con veredictos `PASS` / `REWORK` (`pair_verdict`). Los **bloqueos de recursos compartidos** (`pair_resource_claim`) evitan colisiones en VMs, GPUs o directorios. Suma **discusiones Team** (`audit` / `review` / `discuss` / `brainstorm`, `@@all(config)`) y **Ejecución Supervisada** por turno (`off` / `supervised` / `supervised_audit`).
+**Solución:** Un Brain insignia descompone objetivos en Briefs con dependencias y checklists `[ ][ ]` (`pair_create`, `pair_task_update`), despachando **git worktrees** aislados con pares multi-proveedor **`Executor × Auditor`** hasta converger con veredictos `PASS` / `REWORK` (`pair_verdict`). **Configuración recomendada relajada:** Brain insignia (p. ej. **Antigravity** o **Claude**) + auditor independiente **Codex** (pudiendo el Brain reemplazar o pausar un auditor atascado si hace falta) — da la meta, tómate un café y deja que converja solo. Los **bloqueos de recursos compartidos** (`pair_resource_claim`) evitan colisiones en VMs, GPUs o directorios. Suma **discusiones Team** (`audit` / `review` / `discuss` / `brainstorm`, `@@all(config)`) y **Ejecución Supervisada** por turno (`off` / `supervised` / `supervised_audit`).
 
 ### 5. Controlar IA y ordenadores en varias máquinas, incluso al otro lado del Pacífico
-**Solución:** Continuidad en tiempo real entre escritorio, web, iPad, **iPhone Duo / Plegable**, apps nativas iOS/Android (biometría, progreso en pantalla de bloqueo, voz en streaming con hotwords personalizados) y **Apple Watch** (no leídos, notificaciones y dictado rápido). Equipos Linux, Windows y macOS detrás de NAT se registran con `imcodes-edge` (Rust) como **Nodos Controlados** sin IP pública, VPN ni puertos abiertos. Usa `^` / `^^(nodeId)` para `exec_remote`, transferencia de archivos, **automatización rápida de escritorio IA** vía `computer_use_call` con **inspección nativa del árbol UI del SO y acciones por lotes multipaso** en un solo viaje (mucho más veloz que clics por captura paso a paso; evolucionado desde [Open Computer Use](https://github.com/iFurySt/open-codex-computer-use) de Leo, MIT) y navegador CDP loopback. Abre **Escritorio Remoto 4K integrado (`AIDesk` / `AIDesk.to`)** con soporte táctil, ratón virtual y **Muro Desktop de hasta 16 equipos** (demo de 4 mosaicos); P2P directo para `NAT1–NAT3` y relé automático para `NAT4`.
+**Solución:** **Tu teléfono es el centro de mando diario: puedes olvidarte por completo del ordenador:** **(1)** ve todos los chats y tareas de cada máquina de un vistazo, **(2)** asigna tareas y aprueba por voz en streaming (hotwords personalizados) o texto con progreso en pantalla de bloqueo, y **(3)** abre **Escritorio Remoto 4K gratuito (`AIDesk` / `AIDesk.to`)** bajo demanda con soporte táctil, ratón virtual y **Muro Desktop de hasta 16 equipos** (demo de 4 mosaicos). Todo se sincroniza en tiempo real con escritorio, web, iPad e **iPhone Duo / Plegable**, con **Apple Watch** como compañero de muñeca para no leídos, alertas y dictado rápido. Equipos detrás de NAT se registran con `imcodes-edge` (Rust) como **Nodos Controlados** sin IP pública ni VPN. Usa `^` / `^^(nodeId)` para `exec_remote`, archivos, **automatización rápida IA** `computer_use_call` con **árbol UI nativo y lotes multipaso** (evolucionado desde [Open Computer Use](https://github.com/iFurySt/open-codex-computer-use) de Leo, MIT) y navegador CDP loopback; P2P directo para `NAT1–NAT3` y relé automático para `NAT4`.
 
 ### 6. Revisar código, diffs de Git y vistas previas `localhost` lejos del escritorio
 **Solución:** **Explorador de archivos y cambios Git** completo en móvil y web con árbol, subida/bajada, miniaturas en lightbox, diffs en color `+`/`-`, resaltado de sintaxis, vista HTML segura y refresco cada 5 s. La **vista previa `localhost` por túnel WebSocket** soporta HMR/hot-reload sin túneles externos. Incluye **reenvío de puertos TCP** (`port_forward_*`) y **actualizaciones OTA del daemon en un clic** para toda la flota.
 
 ### 7. Olvidar IPs de servidores, runbooks dispersos y riesgo al compartir con el equipo
-**Solución:** Guarda **alias privados de hosts** e insértalos con `;` / `;;(name)` (sincronizados y resueltos fuera de banda) para no memorizar IPs nunca más. Centraliza especificaciones, runbooks y AI Skills junto al código con **Cloud Docs + ONLYOFFICE / Collabora Online (WOPI) + DocBuilder** (`&` en el chat y herramienta MCP `cloud_docs` para DOCX/XLSX/PPTX/Markdown). Comparte equipos de desarrollo del equipo, Nodos Controlados, sesiones y documentos en tiempo real con roles **`viewer` / `participant`** y revocación en un clic, manteniendo los equipos personales aislados en grupos privados.
+**Solución:** Guarda **alias privados de hosts** e insértalos con `;` / `;;(name)` (sincronizados y resueltos fuera de banda) para no memorizar IPs nunca más. Centraliza especificaciones, runbooks y AI Skills junto al código con **Cloud Docs + ONLYOFFICE / Collabora Online (WOPI) + DocBuilder** (`&` en el chat y herramienta MCP `cloud_docs` para DOCX/XLSX/PPTX/Markdown dentro del mismo ciclo IA). Comparte equipos de desarrollo del equipo, Nodos Controlados, sesiones y documentos en tiempo real con roles **`viewer` / `participant`** y revocación en un clic, manteniendo los equipos personales aislados en grupos privados.
+
+## Antes vs IM.codes
+
+| Dimensión | Múltiples ventanas IA tradicionales | IM.codes |
+|---|---|---|
+| **Caos de ventanas** | 30+ pestañas y chats sueltos sin saber qué está bloqueado | Espacio agregado unificado + **Modo de Tareas Global** en vivo |
+| **Alcance** | Solo wrapper de chat para programar | Un ciclo para **código, ops, Office Cloud Docs (DOCX/XLSX/PPTX), cron y escritorio** |
+| **Sub-agentes y memoria** | Sub-agentes efímeros de caja negra con amnesia | Ventana principal crea/reutiliza **sub-ventanas con memoria compartida** + identidad de 4 niveles |
+| **Cuotas y failover** | Una cuenta se agota mientras otra sigue libre | **Balanceo automático de 7 días** entre servidores y usuarios del SO |
+| **Calidad y auditoría** | Una IA se autoevalúa y cuela errores | Ciclo **`Executor × Auditor`** P0 multi-proveedor (Antigravity/Claude + Codex) hasta verde |
+| **Fuera del escritorio** | Atado al escritorio o peleando con VPNs | **Móvil primero**: (1) Chats y tareas → (2) Asignar y aprobar → (3) **4K Remoto (`AIDesk`)** + Apple Watch |
 
 ## Capturas de pantalla
 
 ### Escritorio
 
 <p>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-sidebar.png"><img src="../landing/imcodes-sidebar.png" width="24%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes0.png"><img src="../landing/imcodes0.png" width="24%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes1.png"><img src="../landing/imcodes1.png" width="24%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes2.png"><img src="../landing/imcodes2.png" width="24%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-nodes.png"><img src="../landing/imcodes-nodes.png" width="24%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-clouddocs.png"><img src="../landing/imcodes-clouddocs.png" width="24%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes3.png"><img src="../landing/imcodes3.png" width="24%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-sidebar.png"><img src="../landing/imcodes-sidebar.png" width="49%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes0.png"><img src="../landing/imcodes0.png" width="49%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes1.png"><img src="../landing/imcodes1.png" width="49%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes2.png"><img src="../landing/imcodes2.png" width="49%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-nodes.png"><img src="../landing/imcodes-nodes.png" width="49%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-clouddocs.png"><img src="../landing/imcodes-clouddocs.png" width="49%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes3.png"><img src="../landing/imcodes3.png" width="49%" /></a>
 </p>
 
 ### iPad / Tablet
@@ -70,15 +107,15 @@ Cuando gestionas varios repositorios, máquinas y agentes de IA cada día, los w
 ### Móvil
 
 <p>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m0.png"><img src="../landing/imcodes-m0.png" width="18%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m1.png"><img src="../landing/imcodes-m1.png" width="18%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m2.png"><img src="../landing/imcodes-m2.png" width="18%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m3.png"><img src="../landing/imcodes-m3.png" width="18%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m4.png"><img src="../landing/imcodes-m4.png" width="18%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m5.png"><img src="../landing/imcodes-m5.png" width="18%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m6.png"><img src="../landing/imcodes-m6.png" width="18%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m7.png"><img src="../landing/imcodes-m7.png" width="18%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m8.png"><img src="../landing/imcodes-m8.png" width="18%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m0.png"><img src="../landing/imcodes-m0.png" width="32%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m1.png"><img src="../landing/imcodes-m1.png" width="32%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m2.png"><img src="../landing/imcodes-m2.png" width="32%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m3.png"><img src="../landing/imcodes-m3.png" width="32%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m4.png"><img src="../landing/imcodes-m4.png" width="32%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m5.png"><img src="../landing/imcodes-m5.png" width="32%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m6.png"><img src="../landing/imcodes-m6.png" width="32%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m7.png"><img src="../landing/imcodes-m7.png" width="32%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m8.png"><img src="../landing/imcodes-m8.png" width="32%" /></a>
 </p>
 
 ### Apple Watch
@@ -221,7 +258,7 @@ Agentes IA (Claude Code / Codex / Antigravity CLI / OpenClaw / Qwen / Cursor / C
 
 - **Daemon y Edge:** El daemon Node.js es **SDK-first** con **cero dependencia de `tmux`** sobre protocolos nativos ACP/red/SDK para 18+ proveedores (Claude Code SDK, Codex SDK, Antigravity CLI `agy-sdk`, OpenClaw, Qwen, Qoder, GitHub Copilot, Cursor, OpenCode, Grok, Kimi, DeepSeek, Hermes, Pi, Muse Code y CodeBuddy). `tmux` (Linux/macOS) y ConPTY integrado (Windows) son opcionales únicamente para sesiones Shell puras o CLI heredadas. Las máquinas tras NAT ejecutan `imcodes-edge`. Todo permanece en tu infraestructura.
 - **Superficie MCP gestionada:** stdio MCP acotado en tiempo de ejecución a la sesión, proyecto, usuario y servidor (los agentes no pueden suplantar identidad). Cubre **Memory** (`search_memory`, `list_memory_summaries`, `get_memory_sources`, `save_observation`, `save_preference`), **Task Pairs y Pool** (`pair_create`, `pair_dispatch`, `pair_verdict`, `pair_close`, `pair_task_update`, `pair_resource_claim`, `execution_pool_get` / `execution_pool_set`), **Nodos y Computer Use** (`list_machines`, `exec_remote`, `send_file_to_machine`, `fetch_file_from_machine`, `computer_use_docs`, `computer_use_call`), **Cloud Docs** (`cloud_docs`), **mensajería** (`send_list_targets`, `send_im_message` / `collab_send`), **Cron** (`cron_create`, `cron_list`, `cron_update`, `cron_delete`, `cron_*_self`), **alias/pins** (`resolve_alias`, `save_alias`, pins, hotwords de voz), **Capabilities** (`capability_*`) y **P2P / reenvío de puertos** (`p2p_*`, `port_forward_*`).
-- **Automatización con `imcodes send` y sesiones Script:** Disyuntores de profundidad, tasa y broadcast integrados para conectar logs, webhooks y alertas CI. Atajos: `@` archivos, `@@` Team (`@@all(config)` / `@@all+`), `;` alias, `^` Nodos Controlados y `&` Cloud Docs.
+- **Automatización local con `imcodes send` y sesiones Script:** `imcodes send` envía mensajes a cualquier ventana de la **máquina local** (usa `collab_send` entre servidores), con disyuntores de profundidad, tasa y broadcast integrados para conectar logs, webhooks, scripts de ops, bots y alertas CI. Atajos: `@` archivos, `@@` Team (`@@all(config)` / `@@all+`), `;` alias, `^` Nodos Controlados y `&` Cloud Docs.
 
 ```bash
 imcodes send "Plan" "review the changes in src/api.ts"
@@ -314,7 +351,7 @@ Cuando un equipo está apagado, bloqueado o necesita reinstalación desde BIOS, 
 
 ## Acerca de
 
-Este es un proyecto personal. Yo prácticamente no escribí código: fue construido casi por completo por [Claude Code](https://github.com/anthropics/claude-code), con contribuciones importantes de [Codex](https://github.com/openai/codex) y Antigravity CLI.
+Este es un proyecto personal, 100% autoimpulsado con el propio IM.codes. Empezó con [Claude Code](https://github.com/anthropics/claude-code) en sus inicios; hoy se desarrolla y entrega por completo con Antigravity y [Codex](https://github.com/openai/codex). Adiós, Claude — hasta nunca.
 
 ## Descargo de responsabilidad
 

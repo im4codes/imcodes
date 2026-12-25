@@ -43,7 +43,13 @@ vi.mock('react-i18next', () => ({
   useTranslation: () => ({ t: (k: string) => k, i18n: { language: 'en', changeLanguage: vi.fn() } }),
 }));
 
-vi.mock('../../src/components/VoiceInput.js', () => voiceState);
+vi.mock('../../src/components/VoiceInput.js', async () => {
+  const actual = await vi.importActual<typeof import('../../src/components/VoiceInput.js')>('../../src/components/VoiceInput.js');
+  return {
+    ...voiceState,
+    isVoicePermissionErrorText: actual.isVoicePermissionErrorText,
+  };
+});
 
 vi.mock('../../src/native-platform.js', async () => {
   const actual = await vi.importActual<typeof import('../../src/native-platform.js')>('../../src/native-platform.js');

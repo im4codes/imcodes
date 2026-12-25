@@ -9,7 +9,7 @@ import { afterEach, describe, it, expect, vi, beforeEach } from 'vitest';
 import { buildApp } from '../src/index.js';
 import type { Env } from '../src/env.js';
 import type { Database } from '../src/db/client.js';
-import { buildAppContentSecurityPolicy } from '../../shared/app-content-security-policy.js';
+import { APP_PERMISSIONS_POLICY, buildAppContentSecurityPolicy } from '../../shared/app-content-security-policy.js';
 import { COOKIE_SESSION } from '../../shared/cookie-names.js';
 import { EXPECTED_USER_ID_HEADER } from '../../shared/http-header-names.js';
 import { AUTH_IDENTITY_ERRORS } from '../../shared/auth-identity.js';
@@ -585,7 +585,7 @@ describe('Security headers on HTML responses', () => {
     expect(res.headers.get('X-Frame-Options')).toBe('DENY');
     expect(res.headers.get('X-Content-Type-Options')).toBe('nosniff');
     expect(res.headers.get('Referrer-Policy')).toBe('no-referrer');
-    expect(res.headers.get('Permissions-Policy')).toBe('camera=(), microphone=(), geolocation=()');
+    expect(res.headers.get('Permissions-Policy')).toBe(APP_PERMISSIONS_POLICY);
     expect(res.headers.get('Content-Security-Policy')).toBe(buildAppContentSecurityPolicy());
   });
 

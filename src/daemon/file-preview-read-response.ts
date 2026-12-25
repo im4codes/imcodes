@@ -1,4 +1,5 @@
 import { FS_READ_ERROR_CODES } from '../../shared/fs-read-error-codes.js';
+import { formatFilePreviewVersion } from '../../shared/file-preview-version.js';
 import { asValidatedRealPath } from './file-preview-path-policy.js';
 import { createProjectFileHandleFromValidatedPath, type RegisteredUploadPreview } from './file-transfer-handler.js';
 import type {
@@ -18,8 +19,26 @@ export interface PreviewReadPublicTerminal {
   size?: number;
   downloadId?: string;
   mtime?: number;
+  mtimeMs?: number;
+  fileVersion?: string;
+  notModified?: boolean;
   error?: string;
   previewReason?: string;
+}
+
+function versionFields(size: number, mtimeMs: number): {
+  size: number;
+  mtime: number;
+  mtimeMs: number;
+  fileVersion?: string;
+} {
+  const fileVersion = formatFilePreviewVersion(size, mtimeMs);
+  return {
+    size,
+    mtime: mtimeMs,
+    mtimeMs,
+    ...(fileVersion ? { fileVersion } : {}),
+  };
 }
 
 function createHandle(
@@ -88,9 +107,8 @@ export function assemblePreflightTerminal(args: {
     status: 'ok',
     mimeType: preflight.classification.mimeType,
     previewMode: 'stream',
-    size: preflight.size,
     downloadId,
-    mtime: preflight.mtimeMs,
+    ...versionFields(preflight.size, preflight.mtimeMs),
   };
 }
 
@@ -133,9 +151,8 @@ export function assembleSnapshotTerminal(args: {
       status: 'ok',
       mimeType: payload.mimeType,
       previewMode: 'stream',
-      size: payload.size,
       downloadId,
-      mtime: snapshot.mtimeMs,
+      ...versionFields(payload.size, snapshot.mtimeMs),
     };
   }
   if (payload.mode === 'base64') {
@@ -148,7 +165,7 @@ export function assembleSnapshotTerminal(args: {
       encoding: 'base64',
       mimeType: payload.mimeType,
       downloadId,
-      mtime: snapshot.mtimeMs,
+      ...versionFields(snapshot.size, snapshot.mtimeMs),
     };
   }
   return {
@@ -158,6 +175,6 @@ export function assembleSnapshotTerminal(args: {
     status: 'ok',
     content: payload.content,
     downloadId,
-    mtime: snapshot.mtimeMs,
+    ...versionFields(snapshot.size, snapshot.mtimeMs),
   };
 }

@@ -5168,4 +5168,99 @@ exit 0
     expect(seen[2]).toEqual(['--verify', '--deep', '--strict', '/tmp/My.app']);
     expect(seen[3]).toEqual(['--force', '--timestamp', '--sign', sha1, '/tmp/My.app']);
   });
+
+  it('strips AppleDouble/metadata across darwin staging, afterPack (all darwin archs), and sets COPYFILE_DISABLE in build-pc-app.yml', async () => {
+    const work = mkdtempSync(join(tmpdir(), 'imcodes-appledouble-defense-'));
+    try {
+      // 1. stagePcAppResources (darwin) strips ._* / .DS_Store / __MACOSX from daemon-runtime while keeping legitimate dotfiles.
+      const fakeNodeExe = join(work, 'imcodes');
+      writeFileSync(fakeNodeExe, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+      const tmuxDir = join(work, 'tmux');
+      mkdirSync(join(tmuxDir, 'bin'), { recursive: true });
+      mkdirSync(join(tmuxDir, 'licenses'), { recursive: true });
+      writeFileSync(join(tmuxDir, 'bin', 'tmux'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+      for (const term of ['screen', 'tmux-256color', 'xterm-256color']) {
+        const sub = term.charCodeAt(0).toString(16).padStart(2, '0');
+        mkdirSync(join(tmuxDir, 'terminfo', sub), { recursive: true });
+        writeFileSync(join(tmuxDir, 'terminfo', sub, term), Buffer.from([0x1a, 0x01, 0x00, 0x00]));
+      }
+      for (const lic of ['libevent-BSD-3-Clause.txt', 'ncurses-MIT.txt', 'tmux-ISC.txt']) {
+        writeFileSync(join(tmuxDir, 'licenses', lic), lic);
+      }
+
+      const runtimeDir = join(work, 'rt-darwin');
+      mkdirSync(join(runtimeDir, 'bin'), { recursive: true });
+      mkdirSync(join(runtimeDir, 'package', 'dist', 'src'), { recursive: true });
+      writeFileSync(join(runtimeDir, 'package', 'package.json'), '{"name":"imcodes","version":"0.1.0"}\n');
+      writeFileSync(join(runtimeDir, 'package', 'dist', 'src', 'index.js'), '// entry\n');
+      writeFileSync(join(runtimeDir, 'bin', 'node'), '#!/bin/sh\necho node-arm64\n', { mode: 0o755 });
+      writeFileSync(join(runtimeDir, 'bin', 'imcodes'), '#!/bin/sh\necho 0.1.0\n', { mode: 0o755 });
+      writeFileSync(join(runtimeDir, '._stale'), 'appledouble');
+      writeFileSync(join(runtimeDir, '.DS_Store'), 'dsstore');
+      mkdirSync(join(runtimeDir, '__MACOSX'), { recursive: true });
+      writeFileSync(join(runtimeDir, '__MACOSX', '._junk'), 'junk');
+      mkdirSync(join(runtimeDir, 'package', 'node_modules', '.bin'), { recursive: true });
+      writeFileSync(join(runtimeDir, 'package', 'node_modules', '.bin', 'tool'), 'tool');
+      writeFileSync(join(runtimeDir, 'package', '.npmignore'), '');
+
+      const stageDir = join(work, 'stage-darwin');
+      stagePcAppResources({
+        platform: 'darwin',
+        nodeExePath: fakeNodeExe,
+        tmuxDir,
+        daemonRuntimeDir: runtimeDir,
+        requireDaemonRuntime: true,
+        stageDir,
+        hostPlatform: 'darwin',
+      });
+      expect(existsSync(join(stageDir, 'daemon-runtime', '._stale'))).toBe(false);
+      expect(existsSync(join(stageDir, 'daemon-runtime', '.DS_Store'))).toBe(false);
+      expect(existsSync(join(stageDir, 'daemon-runtime', '__MACOSX'))).toBe(false);
+      expect(existsSync(join(stageDir, 'daemon-runtime', 'package', 'node_modules', '.bin', 'tool'))).toBe(true);
+      expect(existsSync(join(stageDir, 'daemon-runtime', 'package', '.npmignore'))).toBe(true);
+
+      // 2. afterPack strips metadata on BOTH arm64 (arch 3) and universal (arch 4) darwin bundles.
+      const { default: afterPack } = await import('../../apps/pc-app/scripts/after-pack.mjs');
+      const prevStageEnv = process.env.IMCODES_PC_APP_MAC_STAGE_DIR;
+      process.env.IMCODES_PC_APP_MAC_STAGE_DIR = stageDir;
+      try {
+        for (const arch of [3, 4]) {
+          const outDir = join(work, `out-arch-${arch}`);
+          const resDir = join(outDir, 'IM.codes.app', 'Contents', 'Resources');
+          mkdirSync(join(resDir, 'licenses'), { recursive: true });
+          mkdirSync(join(resDir, 'node_modules', '.bin'), { recursive: true });
+          mkdirSync(join(resDir, '__MACOSX'), { recursive: true });
+          writeFileSync(join(resDir, 'licenses', '._ncurses-MIT.txt'), 'appledouble');
+          writeFileSync(join(resDir, '.DS_Store'), 'dsstore');
+          writeFileSync(join(resDir, '__MACOSX', '._junk'), 'junk');
+          writeFileSync(join(resDir, 'node_modules', '.bin', 'ok'), 'ok');
+          writeFileSync(join(resDir, '.npmignore'), '');
+
+          await afterPack({
+            electronPlatformName: 'darwin',
+            arch,
+            appOutDir: outDir,
+            packager: { appInfo: { productFilename: 'IM.codes' } },
+          });
+
+          expect(existsSync(join(resDir, 'licenses', '._ncurses-MIT.txt'))).toBe(false);
+          expect(existsSync(join(resDir, '.DS_Store'))).toBe(false);
+          expect(existsSync(join(resDir, '__MACOSX'))).toBe(false);
+          expect(existsSync(join(resDir, 'node_modules', '.bin', 'ok'))).toBe(true);
+          expect(existsSync(join(resDir, '.npmignore'))).toBe(true);
+        }
+      } finally {
+        if (prevStageEnv === undefined) delete process.env.IMCODES_PC_APP_MAC_STAGE_DIR;
+        else process.env.IMCODES_PC_APP_MAC_STAGE_DIR = prevStageEnv;
+      }
+
+      // 3. .github/workflows/build-pc-app.yml build-macos job sets COPYFILE_DISABLE: '1'.
+      const wf = parseYaml(readFileSync('.github/workflows/build-pc-app.yml', 'utf8')) as {
+        jobs: Record<string, { env?: Record<string, unknown> }>;
+      };
+      expect(wf.jobs['build-macos']?.env?.COPYFILE_DISABLE).toBe('1');
+    } finally {
+      rmSync(work, { recursive: true, force: true });
+    }
+  });
 });

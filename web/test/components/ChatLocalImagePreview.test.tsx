@@ -222,4 +222,92 @@ describe('ChatLocalImagePreview streamed load lifecycle (tsk_5rf R2)', () => {
     unmount();
     expect(document.querySelector('[role="dialog"].fb-lightbox')).toBeNull();
   });
+
+  it('live-updates mounted thumbnail and open ImageLightbox on cache update, and closes on deleted event', async () => {
+    const listeners = new Set<(event: { kind: 'updated'; result: { dataUrl: string; alt?: string }; isMaterialized: boolean } | { kind: 'deleted' }) => void>();
+    const revalidate = vi.fn(async () => ({ status: 'not_modified' }));
+    const loader = Object.assign(
+      vi.fn(async () => ({ dataUrl: 'data:image/png;base64,OLD=', alt: 'chart.png' })),
+      {
+        peek: () => ({
+          result: { dataUrl: 'data:image/png;base64,OLD=', alt: 'chart.png' },
+          isMaterialized: true,
+          loaded: true,
+        }),
+        revalidate,
+        subscribe: (_p: string, cb: (event: any) => void) => {
+          listeners.add(cb);
+          return () => listeners.delete(cb);
+        },
+        scopeKey: 'live-update-scope',
+      },
+    );
+
+    const { container } = render(<ChatLocalImagePreview path="/repo/chart.png" loadImagePreview={loader} />);
+    const thumb = container.querySelector('img') as HTMLImageElement;
+    expect(thumb.getAttribute('src')).toBe('data:image/png;base64,OLD=');
+    // Peek hit still triggers lightweight background revalidation
+    expect(revalidate).toHaveBeenCalledWith('/repo/chart.png');
+
+    // Open lightbox
+    fireEvent.click(thumb);
+    await waitFor(() => expect(document.querySelector('.fb-lightbox img')?.getAttribute('src')).toBe('data:image/png;base64,OLD='));
+
+    // Disk file replaced -> update broadcast updates BOTH thumbnail and open lightbox in place
+    for (const cb of listeners) {
+      cb({ kind: 'updated', result: { dataUrl: 'data:image/png;base64,NEW=', alt: 'chart.png' }, isMaterialized: true });
+    }
+    await waitFor(() => {
+      expect(container.querySelector('img')?.getAttribute('src')).toBe('data:image/png;base64,NEW=');
+      expect(document.querySelector('.fb-lightbox img')?.getAttribute('src')).toBe('data:image/png;base64,NEW=');
+    });
+
+    // Disk file deleted -> error card shown and lightbox closed
+    for (const cb of listeners) {
+      cb({ kind: 'deleted' });
+    }
+    await waitFor(() => {
+      expect(container.querySelector('.chat-local-image-preview-error')).not.toBeNull();
+      expect(document.querySelector('.fb-lightbox')).toBeNull();
+    });
+  });
+
+  it('ignores late initial load resolution/rejection after a broadcast already delivered a newer image, and ignores stale img.onError', async () => {
+    let resolveLoad!: (v: { dataUrl: string; alt?: string }) => void;
+    const listeners = new Set<(event: any) => void>();
+    const loader = Object.assign(
+      vi.fn(() => new Promise<{ dataUrl: string; alt?: string }>((resolve) => {
+        resolveLoad = resolve;
+      })),
+      {
+        subscribe: (_p: string, cb: (event: any) => void) => {
+          listeners.add(cb);
+          return () => listeners.delete(cb);
+        },
+        scopeKey: 'late-load-scope',
+      },
+    );
+
+    const { container } = render(<ChatLocalImagePreview path="/repo/race.png" loadImagePreview={loader} />);
+
+    // Broadcast newer image v2 BEFORE the initial load() resolves
+    for (const cb of listeners) {
+      cb({ kind: 'updated', result: { dataUrl: 'data:image/png;base64,V2=', alt: 'race.png' }, isMaterialized: true });
+    }
+    await waitFor(() => expect(container.querySelector('img')?.getAttribute('src')).toBe('data:image/png;base64,V2='));
+
+    // Now the stale initial load resolves with v1 -> MUST be ignored
+    resolveLoad({ dataUrl: 'data:image/png;base64,V1=', alt: 'race.png' });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(container.querySelector('img')?.getAttribute('src')).toBe('data:image/png;base64,V2=');
+
+    // A stale img.onError whose src does not match the current preview MUST be ignored
+    const img = container.querySelector('img') as HTMLImageElement;
+    const origGetAttribute = img.getAttribute.bind(img);
+    img.getAttribute = (name: string) => (name === 'src' ? 'data:image/png;base64,V1=' : origGetAttribute(name));
+    fireEvent.error(img);
+    expect(container.querySelector('.chat-local-image-preview-error')).toBeNull();
+    img.getAttribute = origGetAttribute;
+    expect(container.querySelector('img')?.getAttribute('src')).toBe('data:image/png;base64,V2=');
+  });
 });

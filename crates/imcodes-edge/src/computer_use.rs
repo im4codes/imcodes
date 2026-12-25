@@ -39,6 +39,9 @@ pub const COMPUTER_USE_SHELL_MAX_TIMEOUT_MS: u64 = 3_600_000;
 pub const COMPUTER_USE_SHELL_CONCURRENCY_LIMIT: usize = 8;
 pub const COMPUTER_USE_MAX_ARGUMENT_BYTES: usize = 256 * 1024;
 pub const COMPUTER_USE_MAX_TEXT_BYTES: usize = 256 * 1024;
+const MACOS_TARGET_APP_AX_DISABLED_CODE: &str = "macos_target_app_ax_disabled";
+const MACOS_SCREENSHOT_UNSUPPORTED_HELPER_CODE: &str = "macos_screenshot_unsupported_by_helper";
+
 pub const COMPUTER_USE_MAX_IMAGE_BASE64_BYTES: usize = 2 * 1024 * 1024;
 pub const COMPUTER_USE_MAX_ERROR_BYTES: usize = 8 * 1024;
 pub const SHELL_SESSION1_OUTPUT_MAX_BYTES: usize = 96 * 1024;
@@ -887,7 +890,11 @@ fn diff_screen_samples(
     }
 }
 
-fn build_wait_screenshot_args(args: &Map<String, Value>, force_jpeg_if_unset: bool) -> Map<String, Value> {
+fn build_wait_screenshot_args_for_platform(
+    args: &Map<String, Value>,
+    force_jpeg_if_unset: bool,
+    crop_region_in_helper: bool,
+) -> Map<String, Value> {
     let mut out = Map::new();
     // Internal capture always requests includeImage so normalize_ocu_result retains bytes for diffing;
     // run_wait_for_screen_change_with strips images from its own return value unless the caller opted in.
@@ -897,10 +904,20 @@ fn build_wait_screenshot_args(args: &Map<String, Value>, force_jpeg_if_unset: bo
             out.insert(key.to_string(), v.clone());
         }
     }
+    if crop_region_in_helper {
+        if let Some(region) = args.get("region") {
+            out.insert("region".to_string(), region.clone());
+        }
+    }
     if force_jpeg_if_unset && !out.contains_key("imageFormat") {
         out.insert("imageFormat".to_string(), json!("jpeg"));
     }
     out
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn build_wait_screenshot_args(args: &Map<String, Value>, force_jpeg_if_unset: bool) -> Map<String, Value> {
+    build_wait_screenshot_args_for_platform(args, force_jpeg_if_unset, false)
 }
 
 fn strip_image_items(mut payload: ComputerUseResultPayload) -> ComputerUseResultPayload {
@@ -964,11 +981,42 @@ enum WaitScreenSleepAbort {
     BackendLost(&'static str),
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 async fn run_wait_for_screen_change_with<FCapture, FutCapture, FWaitLost, FutWaitLost, FIsLost>(
     args: &Map<String, Value>,
     deadline: Instant,
     cancel_rx: &mut watch::Receiver<u64>,
     force_jpeg_if_unset: bool,
+    capture_fn: FCapture,
+    is_lost_fn: FIsLost,
+    wait_lost_fn: FWaitLost,
+) -> ComputerUseResultPayload
+where
+    FCapture: FnMut(Map<String, Value>, Instant) -> FutCapture,
+    FutCapture: std::future::Future<Output = ComputerUseResultPayload>,
+    FIsLost: Fn() -> bool,
+    FWaitLost: Fn() -> FutWaitLost,
+    FutWaitLost: std::future::Future<Output = ()>,
+{
+    run_wait_for_screen_change_with_options(
+        args,
+        deadline,
+        cancel_rx,
+        force_jpeg_if_unset,
+        false,
+        capture_fn,
+        is_lost_fn,
+        wait_lost_fn,
+    )
+    .await
+}
+
+async fn run_wait_for_screen_change_with_options<FCapture, FutCapture, FWaitLost, FutWaitLost, FIsLost>(
+    args: &Map<String, Value>,
+    deadline: Instant,
+    cancel_rx: &mut watch::Receiver<u64>,
+    force_jpeg_if_unset: bool,
+    crop_region_in_helper: bool,
     mut capture_fn: FCapture,
     is_lost_fn: FIsLost,
     wait_lost_fn: FWaitLost,
@@ -1005,7 +1053,12 @@ where
         },
     };
     let needs_pixel_diff = region.is_some() || threshold > 0.0;
-    let capture_args = build_wait_screenshot_args(args, force_jpeg_if_unset && needs_pixel_diff);
+    let capture_args = build_wait_screenshot_args_for_platform(
+        args,
+        force_jpeg_if_unset && needs_pixel_diff,
+        crop_region_in_helper,
+    );
+    let sample_region = if crop_region_in_helper { None } else { region };
     let wait_deadline = std::cmp::min(deadline, started + Duration::from_millis(wait_timeout_ms));
 
     if cancel_rx.has_changed().unwrap_or(false) {
@@ -1057,7 +1110,7 @@ where
         Ok(v) => v,
         Err(code) => return ComputerUseResultPayload::failure(code, false),
     };
-    let baseline_sample = match sample_screen_frame(&base_bytes, region, threshold) {
+    let baseline_sample = match sample_screen_frame(&base_bytes, sample_region, threshold) {
         Ok(s) => s,
         Err(code) => return ComputerUseResultPayload::failure(code, false),
     };
@@ -1160,7 +1213,7 @@ where
             Ok(v) => v,
             Err(code) => return ComputerUseResultPayload::failure(code, false),
         };
-        let next_sample = match sample_screen_frame(&next_bytes, region, threshold) {
+        let next_sample = match sample_screen_frame(&next_bytes, sample_region, threshold) {
             Ok(s) => s,
             Err(code) => return ComputerUseResultPayload::failure(code, false),
         };
@@ -1896,6 +1949,24 @@ fn validate_computer_use_arguments(
                 return Err("invalid_region".to_string());
             }
         }
+    } else if tool == "screenshot" {
+        if let Some(v) = args.get("app") {
+            if !v.as_str().is_some_and(|s| !s.trim().is_empty()) {
+                return Err("invalid_arguments".to_string());
+            }
+        }
+        for key in ["display", "screen"] {
+            if let Some(v) = args.get(key) {
+                if v.as_u64().is_none() {
+                    return Err("invalid_display".to_string());
+                }
+            }
+        }
+        if let Some(v) = args.get("region") {
+            if parse_screen_region(v).is_none() {
+                return Err("invalid_region".to_string());
+            }
+        }
     }
 
     Ok(())
@@ -2266,6 +2337,176 @@ impl ComputerUseManager {
         .await;
     }
 
+    async fn try_fast_screenshot(
+        &self,
+        args: &Map<String, Value>,
+        deadline: Instant,
+        cancel_rx: &mut watch::Receiver<u64>,
+    ) -> Option<ComputerUseResultPayload> {
+        #[cfg(test)]
+        {
+            let hook = macos_native_screenshot_test_hook_slot().lock().unwrap().clone();
+            if let Some(hook) = hook {
+                if cancel_rx.has_changed().unwrap_or(false) {
+                    return Some(ComputerUseResultPayload::failure("authority_revoked", false));
+                }
+                if remaining_until(deadline).is_zero() {
+                    return Some(ComputerUseResultPayload::failure("deadline_exceeded", true));
+                }
+                return Some(hook(args));
+            }
+            let _ = (args, deadline, cancel_rx);
+            return None;
+        }
+        #[cfg(all(target_os = "macos", not(test)))]
+        {
+            if cancel_rx.has_changed().unwrap_or(false) {
+                return Some(ComputerUseResultPayload::failure("authority_revoked", false));
+            }
+            if Instant::now() >= deadline {
+                return Some(ComputerUseResultPayload::failure("deadline_exceeded", true));
+            }
+            let Some(bin) = self.resolve_macos_native_ocu_binary_for_manager() else {
+                return Some(ComputerUseResultPayload::failure(
+                    "macos_screenshot_unavailable: verified aiDesk helper not found",
+                    false,
+                ));
+            };
+            if !is_macos_aidesk_ocu_binary(&bin) {
+                return Some(ComputerUseResultPayload::failure(
+                    "macos_screenshot_unavailable: verified aiDesk helper not found",
+                    false,
+                ));
+            }
+            let rem_ms = remaining_until(deadline).as_millis().max(1) as u64;
+            let mut req = Map::new();
+            req.insert("op".to_string(), json!("screenshot"));
+            req.insert("timeoutMs".to_string(), json!(rem_ms));
+            if let Some(app) = optional_nonempty_str(args, "app") {
+                req.insert("app".to_string(), json!(app));
+            }
+            if let Some(d) = args.get("display").or_else(|| args.get("screen")) {
+                req.insert("display".to_string(), d.clone());
+            }
+            if let Some(region) = args.get("region") {
+                req.insert("region".to_string(), region.clone());
+            }
+            if let Some(fmt) = args.get("imageFormat").and_then(|v| v.as_str()) {
+                // aidesk-cu-server encodes jpeg/png via ImageIO; map webp to jpeg before post-processing.
+                let mapped_fmt = if fmt.eq_ignore_ascii_case("webp") { "jpeg" } else { fmt };
+                req.insert("imageFormat".to_string(), json!(mapped_fmt));
+            }
+            if let Some(q) = args.get("imageQuality") {
+                req.insert("imageQuality".to_string(), q.clone());
+            }
+            if let Some(mw) = args.get("imageMaxWidth") {
+                req.insert("imageMaxWidth".to_string(), mw.clone());
+            }
+            match AideskCuServerClient::request_with_state_and_instance(
+                &self.aidesk_cu_client,
+                &bin,
+                req,
+                deadline,
+                cancel_rx,
+            )
+            .await
+            {
+                Ok((_instance_id, val)) => Some(
+                    finalize_native_screenshot_response(&val, args, deadline, cancel_rx).await,
+                ),
+                Err(e) if e == "aidesk_cu_server_op_unsupported" || e == "unknown_op" => {
+                    Some(ComputerUseResultPayload::failure(
+                        format!(
+                            "{MACOS_SCREENSHOT_UNSUPPORTED_HELPER_CODE}: installed aiDesk helper does not support native screenshot; upgrade aiDesk helper"
+                        ),
+                        false,
+                    ))
+                }
+                Err(e) if e == "authority_revoked" => {
+                    Some(ComputerUseResultPayload::failure("authority_revoked", false))
+                }
+                Err(e) if e == "deadline_exceeded" => {
+                    Some(ComputerUseResultPayload::failure("deadline_exceeded", true))
+                }
+                Err(e) => Some(ComputerUseResultPayload::failure(
+                    format!("macos_screenshot_failed: {e}"),
+                    false,
+                )),
+            }
+        }
+        #[cfg(not(any(all(target_os = "macos", not(test)), test)))]
+        {
+            let _ = (args, deadline, cancel_rx);
+            None
+        }
+    }
+
+    async fn recover_macos_cg_window_not_found(
+        &self,
+        owner_key: &str,
+        args: &Map<String, Value>,
+        win_fast_slot: Option<WinFastInputSlot<'_>>,
+        ocu_payload: &ComputerUseResultPayload,
+        deadline: Instant,
+        cancel_rx: &mut watch::Receiver<u64>,
+    ) -> Option<ComputerUseResultPayload> {
+        #[cfg(not(any(target_os = "macos", test)))]
+        {
+            let _ = (owner_key, args, win_fast_slot, ocu_payload, deadline, cancel_rx);
+            return None;
+        }
+        #[cfg(any(target_os = "macos", test))]
+        {
+            let err_text = ocu_payload
+                .error
+                .as_deref()
+                .or_else(|| {
+                    ocu_payload
+                        .content
+                        .iter()
+                        .find_map(|item| item.get("text").and_then(|v| v.as_str()))
+                })
+                .unwrap_or("");
+            if !is_cg_window_not_found_error(err_text) {
+                return None;
+            }
+            // Strip image switches so try_fast_app_state actually performs the AX probe.
+            let mut probe_args = args.clone();
+            probe_args.remove("includeImage");
+            probe_args.remove("returnStateAfter");
+            probe_args.remove("returnSnapshotAfter");
+            let ax_err = match self
+                .try_fast_app_state(owner_key, &probe_args, win_fast_slot, deadline, cancel_rx)
+                .await
+            {
+                Err((e, false)) if e.contains(MACOS_TARGET_APP_AX_DISABLED_CODE) => e,
+                Err((e, timed_out))
+                    if e == "authority_revoked" || e == "deadline_exceeded" || timed_out =>
+                {
+                    return Some(ComputerUseResultPayload::failure(e, timed_out));
+                }
+                _ => return None,
+            };
+            let include_img = args.get("includeImage").and_then(|v| v.as_bool()) == Some(true)
+                || parse_return_state_after(args, "none").unwrap_or("none") == "snapshot";
+            if !include_img {
+                return Some(compose_cg_window_not_found_recovery(&ax_err, false, None));
+            }
+            let mut shot = self.try_fast_screenshot(args, deadline, cancel_rx).await;
+            if shot.as_ref().is_some_and(|p| {
+                !p.ok && p.error.as_deref().is_some_and(|e| e.contains("window_not_found"))
+            }) && args.contains_key("app")
+            {
+                let mut screen_args = args.clone();
+                screen_args.remove("app");
+                shot = self
+                    .try_fast_screenshot(&screen_args, deadline, cancel_rx)
+                    .await;
+            }
+            Some(compose_cg_window_not_found_recovery(&ax_err, true, shot))
+        }
+    }
+
     async fn try_fast_list_apps(
         &self,
         deadline: Instant,
@@ -2577,6 +2818,16 @@ impl ComputerUseManager {
                                     || val.get("code").and_then(|v| v.as_str()) == Some("deadline_exceeded")
                                 {
                                     return Err(("deadline_exceeded".to_string(), true));
+                                } else if val.get("code").and_then(|v| v.as_str())
+                                    == Some(MACOS_TARGET_APP_AX_DISABLED_CODE)
+                                {
+                                    return Err((
+                                        format_aidesk_cu_server_ax_disabled_error(
+                                            &val,
+                                            req_app.as_deref(),
+                                        ),
+                                        false,
+                                    ));
                                 }
                             }
                             Err(e) if e == "authority_revoked" => {
@@ -3852,11 +4103,12 @@ impl ComputerUseManager {
                 };
             if req.tool == COMPUTER_USE_WAIT_FOR_SCREEN_CHANGE_TOOL {
                 let cancel_poll = cancel_rx.clone();
-                run_wait_for_screen_change_with(
+                run_wait_for_screen_change_with_options(
                     &req.arguments,
                     guard_deadline,
                     &mut cancel_rx,
                     true,
+                    cfg!(target_os = "macos"),
                     |capture_args, cap_deadline| {
                         let cancel_c = cancel_poll.clone();
                         let owner_key = req.owner_key.clone();
@@ -4071,6 +4323,10 @@ impl ComputerUseManager {
         let mut effective_args = args.clone();
         if tool == "list_apps" {
             if let Some(payload) = self.try_fast_list_apps(deadline, &mut cancel_rx).await {
+                return payload;
+            }
+        } else if tool == "screenshot" {
+            if let Some(payload) = self.try_fast_screenshot(args, deadline, &mut cancel_rx).await {
                 return payload;
             }
         } else if matches!(tool, "accessibility_tree" | "get_app_state") {
@@ -4395,6 +4651,21 @@ impl ComputerUseManager {
             }
             Ok((raw, None)) => {
                 let mut payload = normalize_ocu_result(tool, args, &raw);
+                if helper_tool == "get_app_state" && !payload.ok {
+                    if let Some(recovered) = self
+                        .recover_macos_cg_window_not_found(
+                            owner_key,
+                            args,
+                            win_fast_slot,
+                            &payload,
+                            deadline,
+                            &mut cancel_rx,
+                        )
+                        .await
+                    {
+                        return recovered;
+                    }
+                }
                 compress_desktop_images_if_needed(&mut payload, args, deadline, &mut cancel_rx).await;
                 payload
             }
@@ -4403,7 +4674,28 @@ impl ComputerUseManager {
                     broken.close_with_reason("client_broken").await;
                 }
                 let timed_out = e.contains("timeout");
-                ComputerUseResultPayload::failure(e, timed_out)
+                let err_payload = ComputerUseResultPayload::failure(e.clone(), timed_out);
+                if helper_tool == "get_app_state"
+                    && !timed_out
+                    && e != "authority_revoked"
+                    && !cancel_rx.has_changed().unwrap_or(false)
+                    && !remaining_until(deadline).is_zero()
+                {
+                    if let Some(recovered) = self
+                        .recover_macos_cg_window_not_found(
+                            owner_key,
+                            args,
+                            win_fast_slot,
+                            &err_payload,
+                            deadline,
+                            &mut cancel_rx,
+                        )
+                        .await
+                    {
+                        return recovered;
+                    }
+                }
+                err_payload
             }
         }
     }
@@ -14880,6 +15172,24 @@ fn macos_short_ax_role(raw: Option<&str>) -> String {
 }
 
 #[cfg(target_os = "macos")]
+fn macos_largest_visible_window_id(details: &[MacosWindowDetail], pid: i64) -> Option<u32> {
+    details
+        .iter()
+        .filter(|d| {
+            d.bounds.pid == pid
+                && is_macos_interactive_app_window_layer(d.bounds.layer)
+                && d.bounds.width > 0.0
+                && d.bounds.height > 0.0
+        })
+        .max_by(|a, b| {
+            let area_a = a.bounds.width * a.bounds.height;
+            let area_b = b.bounds.width * b.bounds.height;
+            area_a.total_cmp(&area_b)
+        })
+        .map(|d| d.window_id)
+}
+
+#[cfg(target_os = "macos")]
 fn macos_native_ax_tree_blocking(
     req_app: Option<&str>,
     max_nodes: usize,
@@ -14956,6 +15266,7 @@ fn macos_native_ax_tree_blocking(
     .ok_or_else(|| NativeAxRunError::Fallback("ax_app_create_failed".to_string()))?;
 
     ax_check_budget(deadline, cancel_flag)?;
+    let mut app_vals_err: i32 = macos_cgevent::K_AX_ERROR_SUCCESS;
     let (focused_win, focused_el, main_win, all_windows, app_menu_bar, app_extras_menu_bar, app_children) = unsafe {
         ax_set_remaining_timeout(app_ax.as_ptr(), deadline);
         let k_fw = cf_string("AXFocusedWindow");
@@ -14997,6 +15308,7 @@ fn macos_native_ax_tree_blocking(
                     0,
                     &mut raw_vals,
                 );
+                app_vals_err = rc;
                 if let Some(vals) = CfOwned::from_retained(raw_vals) {
                     if rc == macos_cgevent::K_AX_ERROR_SUCCESS {
                         let cnt = macos_cgevent::CFArrayGetCount(vals.as_ptr());
@@ -15030,6 +15342,18 @@ fn macos_native_ax_tree_blocking(
         (fw_out, fe_out, mw_out, ws_out, mb_out, emb_out, ch_out)
     };
     ax_check_budget(deadline, cancel_flag)?;
+    if app_vals_err == macos_cgevent::K_AX_ERROR_API_DISABLED {
+        let trusted = unsafe { macos_cgevent::AXIsProcessTrusted() != 0 };
+        let win_id = macos_largest_visible_window_id(&details, pid);
+        return Err(classify_macos_ax_api_disabled(
+            trusted,
+            &resolved_app,
+            app_id.as_deref(),
+            pid,
+            win_id,
+            proc_path.is_none(),
+        ));
+    }
 
     let mut candidates: Vec<(CfOwned, bool, AxWindowPriorityTier)> = Vec::new();
     let push_candidate = |list: &mut Vec<(CfOwned, bool, AxWindowPriorityTier)>,
@@ -15266,7 +15590,16 @@ fn macos_native_ax_tree_blocking(
             // Re-check cancel & deadline immediately after blocking Mach IPC (never publish tail/expired trees).
             ax_check_budget(deadline, cancel_flag)?;
             if ax_err == macos_cgevent::K_AX_ERROR_API_DISABLED {
-                return Err(NativeAxRunError::Fallback("macos_ax_untrusted".to_string()));
+                let trusted = unsafe { macos_cgevent::AXIsProcessTrusted() != 0 };
+                let win_id = macos_largest_visible_window_id(&details, pid);
+                return Err(classify_macos_ax_api_disabled(
+                    trusted,
+                    &resolved_app,
+                    app_id.as_deref(),
+                    pid,
+                    win_id,
+                    proc_path.is_none(),
+                ));
             }
             if ax_err != macos_cgevent::K_AX_ERROR_SUCCESS {
                 return Ok(None);
@@ -23286,6 +23619,8 @@ type WindowsFgTestFn = Arc<dyn Fn() -> Result<Option<ForegroundContext>, String>
 #[cfg(test)]
 type MacosNativeAxTestFn = Arc<dyn Fn(Option<&str>, usize, usize) -> TestNativeAxResult + Send + Sync>;
 #[cfg(test)]
+type MacosNativeScreenshotTestFn = Arc<dyn Fn(&Map<String, Value>) -> ComputerUseResultPayload + Send + Sync>;
+#[cfg(test)]
 type MacosNativeElemActionTestFn = Arc<
     dyn Fn(i64, u64, usize, &str, Option<&str>) -> Result<Option<(f64, f64)>, String> + Send + Sync,
 >;
@@ -23327,6 +23662,10 @@ static TEST_WINDOWS_FG_HOOK: OnceLock<std::sync::Mutex<Option<WindowsFgTestFn>>>
 static TEST_MACOS_NATIVE_AX_HOOK: OnceLock<std::sync::Mutex<Option<MacosNativeAxTestFn>>> =
     OnceLock::new();
 #[cfg(test)]
+static TEST_MACOS_NATIVE_SCREENSHOT_HOOK: OnceLock<
+    std::sync::Mutex<Option<MacosNativeScreenshotTestFn>>,
+> = OnceLock::new();
+#[cfg(test)]
 static TEST_MACOS_NATIVE_ELEM_ACTION_HOOK: OnceLock<
     std::sync::Mutex<Option<MacosNativeElemActionTestFn>>,
 > = OnceLock::new();
@@ -23346,6 +23685,11 @@ fn windows_fg_test_hook_slot() -> &'static std::sync::Mutex<Option<WindowsFgTest
 #[cfg(test)]
 fn macos_native_ax_test_hook_slot() -> &'static std::sync::Mutex<Option<MacosNativeAxTestFn>> {
     TEST_MACOS_NATIVE_AX_HOOK.get_or_init(|| std::sync::Mutex::new(None))
+}
+#[cfg(test)]
+fn macos_native_screenshot_test_hook_slot(
+) -> &'static std::sync::Mutex<Option<MacosNativeScreenshotTestFn>> {
+    TEST_MACOS_NATIVE_SCREENSHOT_HOOK.get_or_init(|| std::sync::Mutex::new(None))
 }
 #[cfg(test)]
 fn macos_native_elem_action_test_hook_slot(
@@ -23414,6 +23758,22 @@ impl MacosNativeAxTestHookGuard {
 impl Drop for MacosNativeAxTestHookGuard {
     fn drop(&mut self) {
         *macos_native_ax_test_hook_slot().lock().unwrap() = None;
+    }
+}
+
+#[cfg(test)]
+struct MacosNativeScreenshotTestHookGuard;
+#[cfg(test)]
+impl MacosNativeScreenshotTestHookGuard {
+    fn install(handler: MacosNativeScreenshotTestFn) -> Self {
+        *macos_native_screenshot_test_hook_slot().lock().unwrap() = Some(handler);
+        Self
+    }
+}
+#[cfg(test)]
+impl Drop for MacosNativeScreenshotTestHookGuard {
+    fn drop(&mut self) {
+        *macos_native_screenshot_test_hook_slot().lock().unwrap() = None;
     }
 }
 
@@ -23565,6 +23925,195 @@ async fn try_direct_keyboard_type_text(
             DirectInputOutcome::Fallback("direct_keyboard_unsupported_platform".to_string())
         }
     }
+}
+
+fn format_macos_target_app_ax_disabled(
+    app: &str,
+    app_id: Option<&str>,
+    pid: i64,
+    window_id: Option<u32>,
+    proc_path_unavailable: bool,
+    detail: Option<&str>,
+) -> String {
+    let win_opt = window_id.filter(|w| *w > 0);
+    if let Some(d) = detail.map(str::trim).filter(|s| !s.is_empty()) {
+        let mut msg = if d.contains(MACOS_TARGET_APP_AX_DISABLED_CODE) {
+            d.to_string()
+        } else {
+            format!("{MACOS_TARGET_APP_AX_DISABLED_CODE}: {d}")
+        };
+        if let Some(w) = win_opt {
+            let needle = format!("windowId={w}");
+            if !msg.contains(&needle) {
+                msg.push_str(&format!(" ({needle})"));
+            }
+        }
+        return msg;
+    }
+    let label = if !app.trim().is_empty() {
+        app.trim()
+    } else {
+        app_id.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("target app")
+    };
+    let win_suffix = win_opt
+        .map(|w| format!(", windowId={w}"))
+        .unwrap_or_default();
+    let cause = if proc_path_unavailable {
+        "and its running executable path is unavailable (likely auto-updated on disk while running)"
+    } else {
+        "(likely app/tccd mismatch after on-disk update or Secure Input active)"
+    };
+    format!(
+        "{MACOS_TARGET_APP_AX_DISABLED_CODE}: Accessibility permission is granted, but target app '{label}' (pid={pid}{win_suffix}) returned kAXErrorAPIDisabled (-25211) {cause}. Restart the app, use browser_* CDP for Chrome/Edge, or use screenshot + coordinate actions."
+    )
+}
+
+fn format_aidesk_cu_server_ax_disabled_error(val: &Value, req_app: Option<&str>) -> String {
+    let app = val
+        .get("app")
+        .and_then(|v| v.as_str())
+        .or(req_app)
+        .unwrap_or("target app");
+    let app_id = val.get("appId").and_then(|v| v.as_str());
+    let pid = val.get("pid").and_then(|v| v.as_i64()).unwrap_or(0);
+    let win_id = val
+        .get("windowId")
+        .and_then(|v| v.as_u64())
+        .and_then(|v| u32::try_from(v).ok());
+    let proc_path_unavailable = val
+        .get("procPathUnavailable")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let detail = val.get("detail").and_then(|v| v.as_str());
+    format_macos_target_app_ax_disabled(app, app_id, pid, win_id, proc_path_unavailable, detail)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn classify_macos_ax_api_disabled(
+    process_trusted: bool,
+    app: &str,
+    app_id: Option<&str>,
+    pid: i64,
+    window_id: Option<u32>,
+    proc_path_unavailable: bool,
+) -> NativeAxRunError {
+    if !process_trusted {
+        return NativeAxRunError::Fallback("macos_ax_untrusted".to_string());
+    }
+    NativeAxRunError::Fatal {
+        error: format_macos_target_app_ax_disabled(
+            app,
+            app_id,
+            pid,
+            window_id,
+            proc_path_unavailable,
+            None,
+        ),
+        timed_out: false,
+        cancelled: false,
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_cg_window_not_found_error(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("cgwindownotfound")
+        || (lower.contains("-10005") && lower.contains("apple event"))
+        || (lower.contains("-10005") && lower.contains("window"))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn payload_has_nonempty_image(payload: &ComputerUseResultPayload) -> bool {
+    payload.content.iter().any(|item| {
+        item.get("type").and_then(|v| v.as_str()) == Some("image")
+            && item
+                .get("data")
+                .and_then(|v| v.as_str())
+                .is_some_and(|d| !d.is_empty())
+    })
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn compose_cg_window_not_found_recovery(
+    ax_err: &str,
+    include_img: bool,
+    shot: Option<ComputerUseResultPayload>,
+) -> ComputerUseResultPayload {
+    if !include_img {
+        return ComputerUseResultPayload::failure(ax_err.to_string(), false);
+    }
+    if let Some(shot_payload) = shot {
+        if shot_payload.ok && payload_has_nonempty_image(&shot_payload) {
+            let mut content = Vec::with_capacity(1 + shot_payload.content.len());
+            content.push(json!({ "type": "text", "text": ax_err }));
+            content.extend(shot_payload.content);
+            return ComputerUseResultPayload::success(content, shot_payload.truncated);
+        }
+        if !shot_payload.ok
+            && (shot_payload.timed_out
+                || matches!(
+                    shot_payload.error.as_deref(),
+                    Some("authority_revoked") | Some("deadline_exceeded")
+                ))
+        {
+            return shot_payload;
+        }
+    }
+    ComputerUseResultPayload::failure(ax_err.to_string(), false)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn map_aidesk_screenshot_response(val: &Value) -> Result<ComputerUseResultPayload, (String, bool)> {
+    if val.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+        let Some(data) = val
+            .get("data")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        else {
+            return Err(("screenshot_capture_failed".to_string(), false));
+        };
+        let mime = val
+            .get("mimeType")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("image/jpeg");
+        return Ok(ComputerUseResultPayload::success(
+            vec![json!({
+                "type": "image",
+                "data": data,
+                "mimeType": mime,
+            })],
+            false,
+        ));
+    }
+    let code = val.get("code").and_then(|v| v.as_str()).unwrap_or("screenshot_capture_failed");
+    let timed_out =
+        val.get("timedOut").and_then(|v| v.as_bool()) == Some(true) || code == "deadline_exceeded";
+    if matches!(code, "unknown_op" | "aidesk_cu_server_op_unsupported") {
+        return Err((
+            format!(
+                "{MACOS_SCREENSHOT_UNSUPPORTED_HELPER_CODE}: installed aiDesk helper does not support native screenshot; upgrade aiDesk helper"
+            ),
+            false,
+        ));
+    }
+    if timed_out {
+        return Err(("deadline_exceeded".to_string(), true));
+    }
+    if code == "authority_revoked" {
+        return Err(("authority_revoked".to_string(), false));
+    }
+    let detail = val
+        .get("detail")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let msg = match detail {
+        Some(d) if d.contains(code) => d.to_string(),
+        Some(d) => format!("{code}: {d}"),
+        None => code.to_string(),
+    };
+    Err((msg, false))
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -25030,7 +25579,7 @@ async fn run_bounded_transcode_command(
 
 enum DesktopCompressOutcome {
     Encoded { data: String, mime: String, truncated: bool },
-    DroppedTruncated,
+    Dropped { reason: TranscodeAbortReason },
     UnsupportedKeepSmall,
 }
 
@@ -25152,23 +25701,26 @@ async fn transcode_image_with_tool_in_scratch(
     deadline: Instant,
     cancel_rx: &mut watch::Receiver<u64>,
 ) -> DesktopCompressOutcome {
+    if cancel_rx.has_changed().unwrap_or(false) {
+        return DesktopCompressOutcome::Dropped { reason: TranscodeAbortReason::Canceled };
+    }
     if remaining_until(deadline).is_zero() {
-        return DesktopCompressOutcome::DroppedTruncated;
+        return DesktopCompressOutcome::Dropped { reason: TranscodeAbortReason::TimedOut };
     }
     let scratch_guard = TempScratchDirGuard::new(scratch);
     if tokio::fs::create_dir_all(scratch_guard.path()).await.is_err() {
-        return DesktopCompressOutcome::DroppedTruncated;
+        return DesktopCompressOutcome::Dropped { reason: TranscodeAbortReason::Failed };
     }
     let in_path = scratch_guard.path().join("in.img");
     let outcome = if tokio::fs::write(&in_path, raw_bytes).await.is_err() {
-        DesktopCompressOutcome::DroppedTruncated
+        DesktopCompressOutcome::Dropped { reason: TranscodeAbortReason::Failed }
     } else {
         let mut probe_cmd = tokio::process::Command::new(tool_path);
         probe_cmd.arg("-g").arg("pixelWidth").arg(&in_path);
         let probe_res = run_bounded_transcode_command(probe_cmd, None, deadline, cancel_rx).await;
         match probe_res {
-            Err(TranscodeAbortReason::TimedOut | TranscodeAbortReason::Canceled) => {
-                DesktopCompressOutcome::DroppedTruncated
+            Err(reason @ (TranscodeAbortReason::TimedOut | TranscodeAbortReason::Canceled)) => {
+                DesktopCompressOutcome::Dropped { reason }
             }
             _ => {
                 let width_probe = probe_res
@@ -25199,8 +25751,8 @@ async fn transcode_image_with_tool_in_scratch(
                     }
                     cmd.arg(&in_path).arg("--out").arg(&out_path);
                     match run_bounded_transcode_command(cmd, None, deadline, cancel_rx).await {
-                        Err(TranscodeAbortReason::TimedOut | TranscodeAbortReason::Canceled) => {
-                            final_out = Some(DesktopCompressOutcome::DroppedTruncated);
+                        Err(reason @ (TranscodeAbortReason::TimedOut | TranscodeAbortReason::Canceled)) => {
+                            final_out = Some(DesktopCompressOutcome::Dropped { reason });
                             break;
                         }
                         Ok(o) if o.status.success() => {
@@ -25220,7 +25772,7 @@ async fn transcode_image_with_tool_in_scratch(
                     }
                     used_fallback = true;
                 }
-                final_out.unwrap_or(DesktopCompressOutcome::DroppedTruncated)
+                final_out.unwrap_or(DesktopCompressOutcome::Dropped { reason: TranscodeAbortReason::Failed })
             }
         }
     };
@@ -25245,7 +25797,7 @@ async fn compress_desktop_image_b64(
     }
     if BASE64_STANDARD.decode(data).is_err() {
         return if data.len() > COMPUTER_USE_MAX_IMAGE_BASE64_BYTES {
-            DesktopCompressOutcome::DroppedTruncated
+            DesktopCompressOutcome::Dropped { reason: TranscodeAbortReason::Failed }
         } else {
             DesktopCompressOutcome::UnsupportedKeepSmall
         };
@@ -25262,7 +25814,7 @@ async fn compress_desktop_image_b64(
     {
         let raw_bytes = match BASE64_STANDARD.decode(data) {
             Ok(b) => b,
-            Err(_) => return DesktopCompressOutcome::DroppedTruncated,
+            Err(_) => return DesktopCompressOutcome::Dropped { reason: TranscodeAbortReason::Failed },
         };
         let scratch = std::env::temp_dir().join(format!("imcodes-ocu-img-{}", uuid::Uuid::new_v4()));
         return transcode_image_with_tool_in_scratch(
@@ -25281,8 +25833,11 @@ async fn compress_desktop_image_b64(
 
     #[cfg(target_os = "windows")]
     {
+        if cancel_rx.has_changed().unwrap_or(false) {
+            return DesktopCompressOutcome::Dropped { reason: TranscodeAbortReason::Canceled };
+        }
         if remaining_until(deadline).is_zero() {
-            return DesktopCompressOutcome::DroppedTruncated;
+            return DesktopCompressOutcome::Dropped { reason: TranscodeAbortReason::TimedOut };
         }
         let payload = json!({
             "data": data,
@@ -25312,9 +25867,10 @@ async fn compress_desktop_image_b64(
                         }
                     }
                 }
-                return DesktopCompressOutcome::DroppedTruncated;
+                return DesktopCompressOutcome::Dropped { reason: TranscodeAbortReason::Failed };
             }
-            _ => return DesktopCompressOutcome::DroppedTruncated,
+            Err(reason) => return DesktopCompressOutcome::Dropped { reason },
+            _ => return DesktopCompressOutcome::Dropped { reason: TranscodeAbortReason::Failed },
         }
     }
 
@@ -25343,7 +25899,7 @@ async fn compress_desktop_images_if_needed(
                     next_content.push(json!({ "type": "image", "data": out_data, "mimeType": out_mime }));
                     continue;
                 }
-                DesktopCompressOutcome::DroppedTruncated => {
+                DesktopCompressOutcome::Dropped { .. } => {
                     payload.truncated = true;
                     continue;
                 }
@@ -25368,6 +25924,157 @@ async fn compress_desktop_images_if_needed(
         next_content.push(item);
     }
     payload.content = next_content;
+}
+
+#[cfg(any(target_os = "macos", test))]
+async fn finalize_screenshot_payload_with<F, Fut>(
+    payload: &mut ComputerUseResultPayload,
+    args: &Map<String, Value>,
+    already_encoded_by_helper: bool,
+    mut compress_fn: F,
+) -> Result<(), (String, bool)>
+where
+    F: FnMut(String, String) -> Fut,
+    Fut: std::future::Future<Output = DesktopCompressOutcome>,
+{
+    let requested_fmt = optional_nonempty_str(args, "imageFormat");
+    let mut next_content = Vec::with_capacity(payload.content.len());
+    let mut valid_images = 0usize;
+    for item in payload.content.drain(..) {
+        if item.get("type").and_then(|v| v.as_str()) == Some("image") {
+            let data = item.get("data").and_then(|v| v.as_str()).unwrap_or("");
+            let mime = item.get("mimeType").and_then(|v| v.as_str()).unwrap_or("image/jpeg");
+            let within_limit = !data.is_empty() && data.len() <= COMPUTER_USE_MAX_IMAGE_BASE64_BYTES;
+            let expected_helper_mime = match requested_fmt {
+                Some(f) if f.eq_ignore_ascii_case("png") => "image/png",
+                Some(f) if f.eq_ignore_ascii_case("jpeg") || f.eq_ignore_ascii_case("jpg") || f.eq_ignore_ascii_case("webp") => "image/jpeg",
+                Some(_) => mime,
+                None => "image/jpeg",
+            };
+            // Native helper already encoded with ImageIO using requested format/quality/maxWidth.
+            // Keep it directly when it fits within COMPUTER_USE_MAX_IMAGE_BASE64_BYTES.
+            if already_encoded_by_helper && within_limit && mime == expected_helper_mime {
+                if requested_fmt.is_some_and(|f| f.eq_ignore_ascii_case("webp")) {
+                    payload.truncated = true;
+                }
+                valid_images += 1;
+                next_content.push(item);
+                continue;
+            }
+            let was_oversize = data.len() > COMPUTER_USE_MAX_IMAGE_BASE64_BYTES;
+            match compress_fn(data.to_string(), mime.to_string()).await {
+                DesktopCompressOutcome::Encoded {
+                    data: out_data,
+                    mime: out_mime,
+                    truncated,
+                } => {
+                    if out_data.is_empty() || out_data.len() > COMPUTER_USE_MAX_IMAGE_BASE64_BYTES {
+                        return Err((
+                            format!(
+                                "screenshot_too_large: exceeds max {COMPUTER_USE_MAX_IMAGE_BASE64_BYTES} base64 bytes"
+                            ),
+                            false,
+                        ));
+                    }
+                    payload.truncated |= truncated;
+                    valid_images += 1;
+                    next_content.push(json!({ "type": "image", "data": out_data, "mimeType": out_mime }));
+                    continue;
+                }
+                DesktopCompressOutcome::Dropped {
+                    reason: TranscodeAbortReason::Canceled,
+                } => {
+                    return Err(("authority_revoked".to_string(), false));
+                }
+                DesktopCompressOutcome::Dropped {
+                    reason: TranscodeAbortReason::TimedOut,
+                } => {
+                    return Err(("deadline_exceeded".to_string(), true));
+                }
+                DesktopCompressOutcome::Dropped {
+                    reason: TranscodeAbortReason::Failed,
+                } => {
+                    let msg = if was_oversize {
+                        format!(
+                            "screenshot_too_large: exceeds max {COMPUTER_USE_MAX_IMAGE_BASE64_BYTES} base64 bytes"
+                        )
+                    } else {
+                        "screenshot_compress_failed".to_string()
+                    };
+                    return Err((msg, false));
+                }
+                DesktopCompressOutcome::UnsupportedKeepSmall => {
+                    if data.is_empty() {
+                        return Err(("screenshot_capture_failed".to_string(), false));
+                    }
+                    if was_oversize {
+                        return Err((
+                            format!(
+                                "screenshot_too_large: exceeds max {COMPUTER_USE_MAX_IMAGE_BASE64_BYTES} base64 bytes"
+                            ),
+                            false,
+                        ));
+                    }
+                    if let Some(fmt) = requested_fmt {
+                        let expected_mime = match fmt {
+                            "png" => "image/png",
+                            "webp" => "image/webp",
+                            _ => "image/jpeg",
+                        };
+                        if mime != expected_mime {
+                            payload.truncated = true;
+                        }
+                    }
+                    valid_images += 1;
+                    next_content.push(item);
+                    continue;
+                }
+            }
+        }
+        next_content.push(item);
+    }
+    payload.content = next_content;
+    if valid_images == 0 {
+        return Err(("screenshot_capture_failed".to_string(), false));
+    }
+    Ok(())
+}
+
+#[cfg(any(all(target_os = "macos", not(test)), test))]
+async fn finalize_native_screenshot_response(
+    val: &Value,
+    args: &Map<String, Value>,
+    deadline: Instant,
+    cancel_rx: &mut watch::Receiver<u64>,
+) -> ComputerUseResultPayload {
+    if cancel_rx.has_changed().unwrap_or(false) {
+        return ComputerUseResultPayload::failure("authority_revoked", false);
+    }
+    if remaining_until(deadline).is_zero() {
+        return ComputerUseResultPayload::failure("deadline_exceeded", true);
+    }
+    match map_aidesk_screenshot_response(val) {
+        Ok(mut payload) => {
+            let cancel_base = cancel_rx.clone();
+            if let Err((err, timed_out)) = finalize_screenshot_payload_with(
+                &mut payload,
+                args,
+                true,
+                |data, mime| {
+                    let mut rx = cancel_base.clone();
+                    async move {
+                        compress_desktop_image_b64(&data, &mime, args, deadline, &mut rx).await
+                    }
+                },
+            )
+            .await
+            {
+                return ComputerUseResultPayload::failure(err, timed_out);
+            }
+            payload
+        }
+        Err((msg, timed_out)) => ComputerUseResultPayload::failure(msg, timed_out),
+    }
 }
 
 fn normalize_ocu_result(
@@ -46649,5 +47356,650 @@ SCREEN=0
                 ocu_tools.lock().unwrap()
             );
         }
+    }
+
+    #[test]
+    fn macos_ax_api_disabled_distinguishes_untrusted_from_target_app_disabled() {
+        // True negative: process untrusted must still report macos_ax_untrusted.
+        match classify_macos_ax_api_disabled(
+            false,
+            "Microsoft Edge",
+            Some("com.microsoft.edgemac"),
+            28774,
+            Some(912),
+            true,
+        ) {
+            NativeAxRunError::Fallback(code) => assert_eq!(code, "macos_ax_untrusted"),
+            other => panic!("expected Fallback(macos_ax_untrusted), got {other:?}"),
+        }
+
+        // Trusted process + target app -25211 must return Fatal(macos_target_app_ax_disabled) with actionable hints.
+        match classify_macos_ax_api_disabled(
+            true,
+            "Microsoft Edge",
+            Some("com.microsoft.edgemac"),
+            28774,
+            Some(912),
+            true,
+        ) {
+            NativeAxRunError::Fatal {
+                error,
+                timed_out,
+                cancelled,
+            } => {
+                assert!(!timed_out);
+                assert!(!cancelled);
+                assert!(error.contains(MACOS_TARGET_APP_AX_DISABLED_CODE), "{error}");
+                assert!(error.contains("Microsoft Edge"), "{error}");
+                assert!(error.contains("pid=28774"), "{error}");
+                assert!(error.contains("windowId=912"), "{error}");
+                assert!(error.contains("auto-updated"), "{error}");
+                assert!(error.contains("browser_*"), "{error}");
+            }
+            other => panic!("expected Fatal(macos_target_app_ax_disabled), got {other:?}"),
+        }
+
+        // Helper JSON with detail vs missing detail both preserve actionable code AND windowId.
+        let with_detail = format_aidesk_cu_server_ax_disabled_error(
+            &json!({
+                "ok": false,
+                "code": "macos_target_app_ax_disabled",
+                "app": "iTerm2",
+                "pid": 29342,
+                "windowId": 912,
+                "detail": "custom detail without code or window"
+            }),
+            Some("iTerm2"),
+        );
+        assert!(with_detail.starts_with(MACOS_TARGET_APP_AX_DISABLED_CODE), "{with_detail}");
+        assert!(with_detail.contains("custom detail without code or window"), "{with_detail}");
+        assert!(with_detail.contains("windowId=912"), "{with_detail}");
+
+        // Real legacy helper JSON shape: detail has app+pid+code+suggestions, windowId only in JSON field.
+        let real_helper_shape = format_aidesk_cu_server_ax_disabled_error(
+            &json!({
+                "ok": false,
+                "code": "macos_target_app_ax_disabled",
+                "app": "Microsoft Edge",
+                "appId": "com.microsoft.edgemac",
+                "pid": 28774,
+                "windowId": 4512,
+                "procPathUnavailable": true,
+                "detail": "macos_target_app_ax_disabled: Accessibility permission is granted, but target app 'Microsoft Edge' (pid=28774) returned kAXErrorAPIDisabled (-25211) and its running executable path is unavailable. Restart the app, use browser_* CDP for Chrome/Edge, or use screenshot + coordinate actions."
+            }),
+            Some("Microsoft Edge"),
+        );
+        assert!(real_helper_shape.contains("Microsoft Edge"), "{real_helper_shape}");
+        assert!(real_helper_shape.contains("pid=28774"), "{real_helper_shape}");
+        assert!(real_helper_shape.contains("windowId=4512"), "{real_helper_shape}");
+        assert!(real_helper_shape.contains("browser_*"), "{real_helper_shape}");
+
+        let without_detail = format_aidesk_cu_server_ax_disabled_error(
+            &json!({
+                "ok": false,
+                "code": "macos_target_app_ax_disabled",
+                "pid": 28774,
+                "windowId": 55,
+                "procPathUnavailable": true
+            }),
+            Some("Microsoft Edge"),
+        );
+        assert!(without_detail.contains(MACOS_TARGET_APP_AX_DISABLED_CODE), "{without_detail}");
+        assert!(without_detail.contains("Microsoft Edge"), "{without_detail}");
+        assert!(without_detail.contains("pid=28774"), "{without_detail}");
+        assert!(without_detail.contains("windowId=55"), "{without_detail}");
+    }
+
+    #[tokio::test]
+    async fn macos_cg_window_not_found_recovery_end_to_end_via_run_ocu_tool() {
+        let _env_guard = TEST_OCU_ENV_LOCK.lock().await;
+        let ax_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let shot_apps: Arc<std::sync::Mutex<Vec<Option<String>>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        let ax_disabled_msg = format_macos_target_app_ax_disabled(
+            "Microsoft Edge",
+            Some("com.microsoft.edgemac"),
+            28774,
+            Some(912),
+            true,
+            None,
+        );
+
+        let mgr = ComputerUseManager::new();
+        let owner = "test_owner_cg_recovery";
+
+        // 1. includeImage=true + tool isError cgWindowNotFound -> strips image flags, runs AX probe, captures app screenshot
+        {
+            ax_calls.store(0, std::sync::atomic::Ordering::SeqCst);
+            shot_apps.lock().unwrap().clear();
+            let ax_c = Arc::clone(&ax_calls);
+            let ax_msg = ax_disabled_msg.clone();
+            let _ax_g = MacosNativeAxTestHookGuard::install(Arc::new(move |_app, _n, _d| {
+                ax_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                TestNativeAxResult::Fatal {
+                    error: ax_msg.clone(),
+                    timed_out: false,
+                }
+            }));
+            let sa = Arc::clone(&shot_apps);
+            let _sh_g = MacosNativeScreenshotTestHookGuard::install(Arc::new(move |args| {
+                sa.lock()
+                    .unwrap()
+                    .push(args.get("app").and_then(|v| v.as_str()).map(str::to_string));
+                ComputerUseResultPayload::success(
+                    vec![json!({ "type": "image", "data": "QUJD", "mimeType": "image/jpeg" })],
+                    false,
+                )
+            }));
+            let _ocu_g = OcuCallTestHookGuard::install(Arc::new(|_tool, _args| {
+                Ok(json!({
+                    "isError": true,
+                    "content": [{ "type": "text", "text": "Apple event error -10005: cgWindowNotFound" }]
+                }))
+            }));
+            let args: Map<String, Value> = serde_json::from_value(json!({
+                "app": "Microsoft Edge",
+                "includeImage": true
+            }))
+            .unwrap();
+            let (_tx, rx) = watch::channel(0u64);
+            let res = mgr
+                .run_ocu_tool("get_app_state", &args, owner, Instant::now() + Duration::from_secs(5), rx)
+                .await;
+            assert!(res.ok, "expected ok=true recovery, got {res:?}");
+            assert_eq!(ax_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(*shot_apps.lock().unwrap(), vec![Some("Microsoft Edge".to_string())]);
+            assert_eq!(res.content.len(), 2);
+            assert!(res.content[0]["text"].as_str().unwrap().contains("windowId=912"));
+            assert_eq!(res.content[1]["data"], "QUJD");
+        }
+
+        // 2. returnStateAfter="snapshot" + JSON-RPC error + app window_not_found -> falls back to full screen
+        {
+            ax_calls.store(0, std::sync::atomic::Ordering::SeqCst);
+            shot_apps.lock().unwrap().clear();
+            let ax_c = Arc::clone(&ax_calls);
+            let ax_msg = ax_disabled_msg.clone();
+            let _ax_g = MacosNativeAxTestHookGuard::install(Arc::new(move |_app, _n, _d| {
+                ax_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                TestNativeAxResult::Fatal {
+                    error: ax_msg.clone(),
+                    timed_out: false,
+                }
+            }));
+            let sa = Arc::clone(&shot_apps);
+            let _sh_g = MacosNativeScreenshotTestHookGuard::install(Arc::new(move |args| {
+                let app_arg = args.get("app").and_then(|v| v.as_str()).map(str::to_string);
+                sa.lock().unwrap().push(app_arg.clone());
+                if app_arg.is_some() {
+                    ComputerUseResultPayload::failure("window_not_found", false)
+                } else {
+                    ComputerUseResultPayload::success(
+                        vec![json!({ "type": "image", "data": "WFlZ", "mimeType": "image/jpeg" })],
+                        false,
+                    )
+                }
+            }));
+            let _ocu_g = OcuCallTestHookGuard::install(Arc::new(|_tool, _args| {
+                Err("Apple event error -10005: cgWindowNotFound".to_string())
+            }));
+            let args: Map<String, Value> = serde_json::from_value(json!({
+                "app": "Microsoft Edge",
+                "returnStateAfter": "snapshot"
+            }))
+            .unwrap();
+            let (_tx, rx) = watch::channel(0u64);
+            let res = mgr
+                .run_ocu_tool("get_app_state", &args, owner, Instant::now() + Duration::from_secs(5), rx)
+                .await;
+            assert!(res.ok, "expected ok=true full-screen fallback, got {res:?}");
+            assert_eq!(ax_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(
+                *shot_apps.lock().unwrap(),
+                vec![Some("Microsoft Edge".to_string()), None]
+            );
+            assert_eq!(res.content[1]["data"], "WFlZ");
+        }
+
+        // 3. Healthy app -> recovery never runs, OCU result returned directly
+        {
+            ax_calls.store(0, std::sync::atomic::Ordering::SeqCst);
+            shot_apps.lock().unwrap().clear();
+            let ax_c = Arc::clone(&ax_calls);
+            let _ax_g = MacosNativeAxTestHookGuard::install(Arc::new(move |_app, _n, _d| {
+                ax_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                TestNativeAxResult::Fallback("should_not_run".to_string())
+            }));
+            let sa = Arc::clone(&shot_apps);
+            let _sh_g = MacosNativeScreenshotTestHookGuard::install(Arc::new(move |_args| {
+                sa.lock().unwrap().push(None);
+                ComputerUseResultPayload::failure("should_not_run", false)
+            }));
+            let _ocu_g = OcuCallTestHookGuard::install(Arc::new(|_tool, _args| {
+                Ok(json!({
+                    "content": [{ "type": "text", "text": "App: Notes\nWindow: Notes" }]
+                }))
+            }));
+            let args: Map<String, Value> = serde_json::from_value(json!({
+                "app": "Notes",
+                "includeImage": true
+            }))
+            .unwrap();
+            let (_tx, rx) = watch::channel(0u64);
+            let res = mgr
+                .run_ocu_tool("get_app_state", &args, owner, Instant::now() + Duration::from_secs(5), rx)
+                .await;
+            assert!(res.ok);
+            assert_eq!(ax_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert!(shot_apps.lock().unwrap().is_empty());
+        }
+
+        // 4. Screenshot ok=true with empty content, screen recording denied, cancel, and timeout handling
+        {
+            let empty_ok = ComputerUseResultPayload::success(vec![], false);
+            let r_empty = compose_cg_window_not_found_recovery(&ax_disabled_msg, true, Some(empty_ok));
+            assert!(!r_empty.ok);
+            assert_eq!(r_empty.error.as_deref(), Some(ax_disabled_msg.as_str()));
+
+            let denied = ComputerUseResultPayload::failure("macos_screen_recording_denied", false);
+            let r_denied = compose_cg_window_not_found_recovery(&ax_disabled_msg, true, Some(denied));
+            assert!(!r_denied.ok);
+            assert_eq!(r_denied.error.as_deref(), Some(ax_disabled_msg.as_str()));
+
+            let cancelled = ComputerUseResultPayload::failure("authority_revoked", false);
+            let r_canc = compose_cg_window_not_found_recovery(&ax_disabled_msg, true, Some(cancelled));
+            assert!(!r_canc.ok);
+            assert_eq!(r_canc.error.as_deref(), Some("authority_revoked"));
+
+            let timed_out = ComputerUseResultPayload::failure("deadline_exceeded", true);
+            let r_to = compose_cg_window_not_found_recovery(&ax_disabled_msg, true, Some(timed_out));
+            assert!(!r_to.ok);
+            assert!(r_to.timed_out);
+            assert_eq!(r_to.error.as_deref(), Some("deadline_exceeded"));
+        }
+    }
+
+    #[tokio::test]
+    async fn macos_screenshot_finalize_rejects_empty_and_preserves_abort_reasons() {
+        let args = Map::new();
+        let comp_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        // Already-encoded small helper image returns directly without calling compressor.
+        let mut ok_p = ComputerUseResultPayload::success(
+            vec![json!({ "type": "image", "data": "QUJD", "mimeType": "image/jpeg" })],
+            false,
+        );
+        let cc = Arc::clone(&comp_calls);
+        let res = finalize_screenshot_payload_with(&mut ok_p, &args, true, |_, _| {
+            cc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async { DesktopCompressOutcome::Dropped { reason: TranscodeAbortReason::Failed } }
+        })
+        .await;
+        assert!(res.is_ok());
+        assert_eq!(comp_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(ok_p.content.len(), 1);
+
+        // Oversize image + compression failure -> explicit screenshot_too_large error (never ok=true empty).
+        let oversize = "A".repeat(COMPUTER_USE_MAX_IMAGE_BASE64_BYTES + 16);
+        let mut ov_p = ComputerUseResultPayload::success(
+            vec![json!({ "type": "image", "data": oversize, "mimeType": "image/jpeg" })],
+            false,
+        );
+        let err = finalize_screenshot_payload_with(&mut ov_p, &args, true, |_, _| async {
+            DesktopCompressOutcome::Dropped { reason: TranscodeAbortReason::Failed }
+        })
+        .await
+        .unwrap_err();
+        assert!(!err.1);
+        assert!(err.0.starts_with("screenshot_too_large"), "{err:?}");
+
+        // Compression cancel & timeout propagate explicitly.
+        let mut canc_p = ComputerUseResultPayload::success(
+            vec![json!({ "type": "image", "data": "QUJD", "mimeType": "image/png" })],
+            false,
+        );
+        let canc_err = finalize_screenshot_payload_with(&mut canc_p, &args, true, |_, _| async {
+            DesktopCompressOutcome::Dropped { reason: TranscodeAbortReason::Canceled }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(canc_err, ("authority_revoked".to_string(), false));
+
+        let mut to_p = ComputerUseResultPayload::success(
+            vec![json!({ "type": "image", "data": "QUJD", "mimeType": "image/png" })],
+            false,
+        );
+        let to_err = finalize_screenshot_payload_with(&mut to_p, &args, true, |_, _| async {
+            DesktopCompressOutcome::Dropped { reason: TranscodeAbortReason::TimedOut }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(to_err, ("deadline_exceeded".to_string(), true));
+
+        // Empty payload content fails instead of returning ok=true.
+        let mut empty_p = ComputerUseResultPayload::success(vec![], false);
+        let empty_err = finalize_screenshot_payload_with(&mut empty_p, &args, true, |_, _| async {
+            DesktopCompressOutcome::UnsupportedKeepSmall
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(empty_err, ("screenshot_capture_failed".to_string(), false));
+
+        // Direct production wrapper check: pre-cancelled receiver must not be lost by clone().
+        let (tx, mut pre_canc_rx) = watch::channel(0u64);
+        let _ = tx.send(1);
+        let ok_val = json!({
+            "ok": true,
+            "mimeType": "image/jpeg",
+            "data": "QUJD"
+        });
+        let pre_canc_res = finalize_native_screenshot_response(
+            &ok_val,
+            &args,
+            Instant::now() + Duration::from_secs(5),
+            &mut pre_canc_rx,
+        )
+        .await;
+        assert!(!pre_canc_res.ok);
+        assert_eq!(pre_canc_res.error.as_deref(), Some("authority_revoked"));
+
+        // Direct production wrapper check: valid helper image succeeds cleanly.
+        let (_tx2, mut ok_rx) = watch::channel(0u64);
+        let ok_res = finalize_native_screenshot_response(
+            &ok_val,
+            &args,
+            Instant::now() + Duration::from_secs(5),
+            &mut ok_rx,
+        )
+        .await;
+        assert!(ok_res.ok, "{ok_res:?}");
+        assert_eq!(ok_res.content.len(), 1);
+        assert_eq!(ok_res.content[0]["data"], "QUJD");
+
+        // Direct production wrapper check: oversize image fails closed instead of ok=true empty.
+        let ov_val = json!({
+            "ok": true,
+            "mimeType": "image/jpeg",
+            "data": "A".repeat(COMPUTER_USE_MAX_IMAGE_BASE64_BYTES + 16)
+        });
+        let ov_res = finalize_native_screenshot_response(
+            &ov_val,
+            &args,
+            Instant::now() + Duration::from_secs(5),
+            &mut ok_rx,
+        )
+        .await;
+        assert!(!ov_res.ok, "{ov_res:?}");
+        assert!(
+            ov_res.error.as_deref().is_some_and(|e| e.starts_with("screenshot_too_large")),
+            "{ov_res:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn macos_wait_for_screen_change_forwards_region_and_avoids_double_crop() {
+        // Minimal solid-color 16x16 PNG helper via decode_png_8bit-compatible uncompressed zlib block.
+        fn make_solid_png_16x16(r: u8, g: u8, b: u8) -> Vec<u8> {
+            fn crc32(data: &[u8]) -> u32 {
+                let mut c = 0xffff_ffffu32;
+                for &byte in data {
+                    c ^= byte as u32;
+                    for _ in 0..8 {
+                        c = if c & 1 != 0 { 0xedb8_8320 ^ (c >> 1) } else { c >> 1 };
+                    }
+                }
+                !c
+            }
+            fn adler32(data: &[u8]) -> u32 {
+                let mut a = 1u32;
+                let mut b = 0u32;
+                for &byte in data {
+                    a = (a + byte as u32) % 65521;
+                    b = (b + a) % 65521;
+                }
+                (b << 16) | a
+            }
+            fn push_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+                out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+                out.extend_from_slice(kind);
+                out.extend_from_slice(data);
+                let mut crc_buf = Vec::with_capacity(4 + data.len());
+                crc_buf.extend_from_slice(kind);
+                crc_buf.extend_from_slice(data);
+                out.extend_from_slice(&crc32(&crc_buf).to_be_bytes());
+            }
+            let mut png = Vec::from(*b"\x89PNG\r\n\x1a\n");
+            let mut ihdr = Vec::new();
+            ihdr.extend_from_slice(&16u32.to_be_bytes());
+            ihdr.extend_from_slice(&16u32.to_be_bytes());
+            ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+            push_chunk(&mut png, b"IHDR", &ihdr);
+            let mut raw = Vec::with_capacity(16 * (1 + 16 * 3));
+            for _ in 0..16 {
+                raw.push(0);
+                for _ in 0..16 {
+                    raw.extend_from_slice(&[r, g, b]);
+                }
+            }
+            let len = raw.len() as u16;
+            let mut z = vec![0x78, 0x01, 0x01];
+            z.extend_from_slice(&len.to_le_bytes());
+            z.extend_from_slice(&(!len).to_le_bytes());
+            z.extend_from_slice(&raw);
+            z.extend_from_slice(&adler32(&raw).to_be_bytes());
+            push_chunk(&mut png, b"IDAT", &z);
+            push_chunk(&mut png, b"IEND", &[]);
+            png
+        }
+
+        let dark_crop = BASE64_STANDARD.encode(make_solid_png_16x16(10, 20, 30));
+        let bright_crop = BASE64_STANDARD.encode(make_solid_png_16x16(240, 240, 240));
+        // Right-edge region on a 1920px-wide screen (would be region_out_of_bounds on 1280px downscaled image).
+        let args: Map<String, Value> = serde_json::from_value(json!({
+            "region": { "x": 1600, "y": 100, "width": 100, "height": 100 },
+            "timeoutMs": 600,
+            "pollIntervalMs": 120,
+            "includeImage": true
+        }))
+        .unwrap();
+
+        // Non-macOS helper mode does NOT forward region.
+        let non_mac_args = build_wait_screenshot_args_for_platform(&args, true, false);
+        assert!(!non_mac_args.contains_key("region"));
+        // macOS helper mode DOES forward region for native full-res crop before scaling.
+        let mac_args = build_wait_screenshot_args_for_platform(&args, true, true);
+        assert_eq!(mac_args.get("region"), args.get("region"));
+
+        // Outside-region change: cropped frames stay identical -> changed=false, timedOut=true
+        let (_tx, mut rx) = watch::channel(0u64);
+        let d_static = dark_crop.clone();
+        let static_res = run_wait_for_screen_change_with_options(
+            &args,
+            Instant::now() + Duration::from_secs(5),
+            &mut rx,
+            true,
+            true,
+            move |cap_args, _| {
+                assert_eq!(cap_args.get("region").and_then(|v| v.get("x")).and_then(|v| v.as_u64()), Some(1600));
+                let frame = d_static.clone();
+                async move {
+                    ComputerUseResultPayload::success(
+                        vec![json!({ "type": "image", "data": frame, "mimeType": "image/png" })],
+                        false,
+                    )
+                }
+            },
+            || false,
+            || std::future::pending::<()>(),
+        )
+        .await;
+        assert!(static_res.ok, "{static_res:?}");
+        let static_body: Value = serde_json::from_str(static_res.content[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(static_body["changed"], false);
+        assert_eq!(static_body["timedOut"], true);
+
+        // Inside-region change -> changed=true, includes returned image
+        let poll = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let poll_ref = Arc::clone(&poll);
+        let d_base = dark_crop.clone();
+        let b_next = bright_crop.clone();
+        let changed_res = run_wait_for_screen_change_with_options(
+            &args,
+            Instant::now() + Duration::from_secs(5),
+            &mut rx,
+            true,
+            true,
+            move |cap_args, _| {
+                assert_eq!(cap_args.get("region").and_then(|v| v.get("x")).and_then(|v| v.as_u64()), Some(1600));
+                let n = poll_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let frame = if n == 0 { d_base.clone() } else { b_next.clone() };
+                async move {
+                    ComputerUseResultPayload::success(
+                        vec![json!({ "type": "image", "data": frame, "mimeType": "image/png" })],
+                        false,
+                    )
+                }
+            },
+            || false,
+            || std::future::pending::<()>(),
+        )
+        .await;
+        assert!(changed_res.ok, "{changed_res:?}");
+        let changed_body: Value = serde_json::from_str(changed_res.content[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(changed_body["changed"], true);
+        assert_eq!(changed_body["timedOut"], false);
+        assert!(changed_res.content.iter().any(|i| i["type"] == "image" && i["data"] == bright_crop));
+    }
+
+    #[test]
+    fn macos_screenshot_argument_validation_and_response_mapping() {
+        // Valid screenshot args
+        let ok_args: Map<String, Value> = serde_json::from_value(json!({
+            "app": "Microsoft Edge",
+            "display": 0,
+            "imageFormat": "png",
+            "imageQuality": 85,
+            "imageMaxWidth": 1280,
+            "region": { "x": 10, "y": 20, "width": 400, "height": 300 }
+        }))
+        .unwrap();
+        assert_eq!(validate_computer_use_arguments("screenshot", &ok_args), Ok(()));
+        assert_eq!(validate_computer_use_arguments("screenshot", &Map::new()), Ok(()));
+
+        // Fail-closed invalid cases
+        for (bad, expected_err) in [
+            (json!({ "app": "  " }), "invalid_arguments"),
+            (json!({ "display": -1 }), "invalid_display"),
+            (json!({ "screen": "main" }), "invalid_display"),
+            (json!({ "region": { "x": 0, "y": 0, "width": 0, "height": 10 } }), "invalid_region"),
+            (json!({ "region": { "x": -5, "y": 0, "width": 10, "height": 10 } }), "invalid_region"),
+            (json!({ "region": { "x": 0, "y": 0, "width": 10, "height": 10, "extra": 1 } }), "invalid_region"),
+            (json!({ "imageFormat": "bmp" }), "invalid_imageFormat"),
+        ] {
+            let map: Map<String, Value> = serde_json::from_value(bad.clone()).unwrap();
+            assert_eq!(
+                validate_computer_use_arguments("screenshot", &map),
+                Err(expected_err.to_string()),
+                "bad={bad}"
+            );
+        }
+
+        // Response mapping: success
+        let ok_resp = map_aidesk_screenshot_response(&json!({
+            "ok": true,
+            "mimeType": "image/jpeg",
+            "data": "AQID",
+            "width": 1920,
+            "height": 999
+        }))
+        .unwrap();
+        assert!(ok_resp.ok);
+        assert_eq!(ok_resp.content.len(), 1);
+        assert_eq!(ok_resp.content[0]["type"], "image");
+        assert_eq!(ok_resp.content[0]["data"], "AQID");
+        assert_eq!(ok_resp.content[0]["mimeType"], "image/jpeg");
+
+        // Response mapping: legacy helper unknown_op / op_unsupported must NOT leak unsupportedTool("screenshot")
+        for legacy_code in ["unknown_op", "aidesk_cu_server_op_unsupported"] {
+            let err = map_aidesk_screenshot_response(&json!({
+                "ok": false,
+                "code": legacy_code
+            }))
+            .unwrap_err();
+            assert!(!err.1);
+            assert!(err.0.contains(MACOS_SCREENSHOT_UNSUPPORTED_HELPER_CODE), "{err:?}");
+            assert!(!err.0.contains("unsupportedTool"), "{err:?}");
+        }
+
+        // Explicit errors preserved cleanly
+        let denied = map_aidesk_screenshot_response(&json!({
+            "ok": false,
+            "code": "macos_screen_recording_denied",
+            "detail": "Screen Recording permission is not granted."
+        }))
+        .unwrap_err();
+        assert!(!denied.1);
+        assert!(denied.0.contains("macos_screen_recording_denied"), "{denied:?}");
+
+        let timed_out = map_aidesk_screenshot_response(&json!({
+            "ok": false,
+            "code": "deadline_exceeded",
+            "timedOut": true
+        }))
+        .unwrap_err();
+        assert_eq!(timed_out, ("deadline_exceeded".to_string(), true));
+
+        let empty_img = map_aidesk_screenshot_response(&json!({
+            "ok": true,
+            "mimeType": "image/png",
+            "data": ""
+        }))
+        .unwrap_err();
+        assert_eq!(empty_img, ("screenshot_capture_failed".to_string(), false));
+    }
+
+    #[test]
+    fn macos_cg_window_not_found_detection_and_recovery_composition() {
+        assert!(is_cg_window_not_found_error("Apple event error -10005: cgWindowNotFound"));
+        assert!(is_cg_window_not_found_error("cgWindowNotFound"));
+        assert!(is_cg_window_not_found_error("Apple event error -10005"));
+        assert!(!is_cg_window_not_found_error("window_not_found"));
+        assert!(!is_cg_window_not_found_error("macos_ax_untrusted"));
+        assert!(!is_cg_window_not_found_error("deadline_exceeded"));
+
+        let ax_err = "macos_target_app_ax_disabled: restart Edge";
+        let no_img = compose_cg_window_not_found_recovery(ax_err, false, None);
+        assert!(!no_img.ok);
+        assert_eq!(no_img.error.as_deref(), Some(ax_err));
+
+        let shot_ok = ComputerUseResultPayload::success(
+            vec![json!({ "type": "image", "data": "QUJD", "mimeType": "image/jpeg" })],
+            false,
+        );
+        let recovered = compose_cg_window_not_found_recovery(ax_err, true, Some(shot_ok));
+        assert!(recovered.ok);
+        assert_eq!(recovered.content.len(), 2);
+        assert_eq!(recovered.content[0]["type"], "text");
+        assert_eq!(recovered.content[0]["text"], ax_err);
+        assert_eq!(recovered.content[1]["type"], "image");
+        assert_eq!(recovered.content[1]["data"], "QUJD");
+
+        let shot_fail = ComputerUseResultPayload::failure("macos_screen_recording_denied", false);
+        let fallback_err = compose_cg_window_not_found_recovery(ax_err, true, Some(shot_fail));
+        assert!(!fallback_err.ok);
+        assert_eq!(fallback_err.error.as_deref(), Some(ax_err));
+    }
+
+    #[test]
+    fn aidesk_unsupported_screenshot_op_does_not_poison_other_ops() {
+        let mut tracker = AideskUnsupportedOpsCache::default();
+        let sig = Some((PathBuf::from("/tmp/aidesk-agent"), 1000u64, 1234u64));
+        tracker.sync_signature(sig.clone());
+        tracker.mark_op_unsupported(sig.clone(), "screenshot");
+        assert!(tracker.is_op_unsupported(sig.clone(), "screenshot"));
+        assert!(!tracker.is_op_unsupported(sig.clone(), "ax_tree"));
+        assert!(!tracker.is_op_unsupported(sig.clone(), "foreground"));
+        assert!(!tracker.is_op_unsupported(sig, "click"));
     }
 }

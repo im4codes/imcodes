@@ -2,55 +2,92 @@
 
 [English](../README.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [Español](README.es.md) | [Русский](README.ru.md) | [日本語](README.ja.md) | [한국어](README.ko.md)
 
-**AI 하나와 채팅하는 시대는 끝. AI 군단을 지휘하세요.**
+**멀티 프로젝트·멀티 태스크 코딩과 업무를 숨 쉬듯 가볍게 — 마지막으로 선택할 오픈소스 AI 워크벤치.**
 
 > AI 하나와 채팅하는 시대는 끝. AI 군단을 지휘하세요.<br>
 > 하나의 워크벤치에서 모든 모델과 모든 머신을 당신의 지휘 아래에.<br>
 > — IM.codes
 
-IM.codes는 여러 머신에서 5–10개 프로젝트를 병렬로 운영하는 엔지니어를 위한 셀프 호스팅·소스 공개([BSL 1.1](#라이선스))·벤더 종속 없는 **AI Agent IM** 워크벤치입니다. 메모리, 코드, 문서, 도구는 모두 내 인프라에 남으며 **SDK 네이티브(`tmux` 불필요)** 방식으로 18개 이상의 공급자([Claude Code](https://github.com/anthropics/claude-code), [Codex](https://github.com/openai/codex), Antigravity CLI, [OpenClaw](https://openclaw.com), [Qwen](https://github.com/QwenLM/qwen-agent), Qoder, GitHub Copilot, Cursor, OpenCode, Grok, Kimi, DeepSeek, Hermes, Pi, Muse Code, CodeBuddy 등)를 자유롭게 조합하거나 교체할 수 있습니다.
+IM.codes는 여러 머신에서 5–10개 프로젝트를 병렬로 운영하기 위한 **셀프 호스팅·소스 공개·개인 사용 완전 무료** **AI Agent IM** 워크벤치입니다. 또한 **100% 셀프 부트스트랩**(IM.codes 자체로 개발·테스트·배포)으로 운영됩니다. **코딩은 하나의 워크플로일 뿐입니다.** 서버 운영, Office 클라우드 문서(`DOCX`/`XLSX`/`PPTX`), 예약 작업, AI 데스크톱/브라우저 자동화가 모두 같은 루프에서 동작합니다. 메모리, 코드, 문서, 도구는 모두 내 인프라에 남으며 **SDK 네이티브(`tmux` 불필요)** 방식으로 18개 이상의 공급자([Claude Code](https://github.com/anthropics/claude-code), [Codex](https://github.com/openai/codex), Antigravity CLI, [OpenClaw](https://openclaw.com), [Qwen](https://github.com/QwenLM/qwen-agent), Qoder, GitHub Copilot, Cursor, OpenCode, Grok, Kimi, DeepSeek, Hermes, Pi, Muse Code, CodeBuddy 등)를 자유롭게 조합하거나 교체할 수 있습니다.
 
 > **안내:** 이 문서는 한국어 번역본입니다. **영문 README(`../README.md`)가 정본입니다.** 차이가 있는 경우 영문판이 우선합니다.
 
 > **면책 조항:** 활발히 개발 중인 개인 소스 공개 프로젝트입니다. 보증이나 SLA가 없으며 안정성, 보안, 하위 호환성을 보장하지 않습니다. 사용에 따른 책임은 본인에게 있습니다.
 
+## 실제 동작 보기
+
+### 01 · 글로벌 태스크 모드 & 크로스 벤더 P0 감사 루프
+
+채팅에서 목표를 한 줄로 말하면 메인 창이 작업을 분해하고 메모리 공유 서브 창을 병렬 실행합니다. 크로스 벤더 감사로 실제 P0 이슈를 잡아 자동 재작업하고, 모든 검증이 통과된 뒤에만 완료합니다.
+
+<p>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/media/01-global-task-mode-auto-loop.gif"><img src="../landing/media/01-global-task-mode-auto-loop.gif" width="100%" alt="글로벌 태스크 모드 & 크로스 벤더 P0 감사 루프" /></a>
+</p>
+
+### 02 · 멀티 서버 7일 쿼터 자동 균형 분산
+
+연결된 서버와 계정(한 머신의 여러 OS 사용자 포함)의 실시간 7일 쿼터를 자동 스캔하고, 승인된 토폴로지를 Project Identity에 기록해 가장 여유로운 호스트로 작업을 자동 분배합니다.
+
+<p>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/media/02-multi-server-7d-quota-balance.gif"><img src="../landing/media/02-multi-server-7d-quota-balance.gif" width="100%" alt="멀티 서버 7일 쿼터 자동 균형 분산" /></a>
+</p>
+
+### 03 · 모바일 우선 컨트롤 센터: 대화·작업 → 지시·승인 → 4K 원격 데스크톱
+
+자리를 완전히 비워도: (1) 모든 머신의 대화·작업을 한눈에 확인, (2) 어디서나 지시와 승인, (3) 실제 GUI가 필요할 때만 내장 무료 **4K 원격 데스크톱(`AIDesk`)**을 즉시 열 수 있습니다.
+
+<p>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/media/03-phone-first-4k-rd-ocu.gif"><img src="../landing/media/03-phone-first-4k-rd-ocu.gif" width="100%" alt="모바일 우선 컨트롤 센터: 대화·작업, 지시·승인, 4K 원격 데스크톱" /></a>
+</p>
+
 ## 왜 IM.codes인가: 매일 겪는 7가지 엔지니어링 페인 포인트 해결
 
-매일 여러 저장소와 머신, AI 코딩 에이전트를 동시에 다루면 채팅 래퍼와 SSH 터미널은 금방 무너집니다. IM.codes는 다음 7가지 핵심 문제를 한 워크벤치에서 해결합니다.
+매일 여러 저장소와 머신, AI 에이전트를 동시에 다루면 채팅 래퍼와 SSH 터미널은 금방 무너집니다. IM.codes는 코딩·운영·Office 문서·데스크톱 자동화를 아우르며 다음 7가지 문제를 한 워크벤치에서 해결합니다:
 
 ### 1. 병렬 프로젝트 5–10개가 뒤엉킨 터미널·채팅 창 30개로 폭발
-**해결책:** Discord 스타일 다중 서버 IM 사이드바가 모든 머신, 저장소, 에이전트를 계층 트리로 묶어 읽지 않은 배지, 유휴 깜빡임 알림, 스레드형 서브 세션을 제공합니다. 드래그 탭, 네이티브 **Split View**(Executor와 Auditor를 나란히 실시간 조종), 기기 간 동기화되는 **고정 가능 패널**(파일 브라우저, Git Diff, Issues/PR/CI 대시보드, 서브 세션)로 깔끔하게 유지하세요.
+**해결책:** 채팅에서 목표를 말하면 **메인 창(Brain)**이 맥락을 읽고 작업을 분해해 **실시간 메모리를 공유하는 1급 서브 창**(기억을 잃는 일회용 블랙박스 sub-agent가 아님)을 생성·재사용하여 병렬 개발과 감사를 진행합니다. **글로벌 태스크 모드**가 전 머신 실시간 진행 보드 역할을 하며, **크로스 서버 통합 워크벤치**로 **실행 중·막힘·완료를 한눈에 확인**할 수 있습니다. 드래그 탭, 네이티브 **Split View**, 동기화 고정 패널로 깔끔하게 유지하세요.
 
 ### 2. 단절된 메모리, 압축 건망증, 고통스러운 머신 간 인수인계
-**해결책:** 최종 `assistant.text`만 구조화된 **문제 → 해결책** 메모리로 추출하고(로그 스팸 제외), 로컬 다국어 임베딩과 서버 `pgvector`로 자동 회상하여 회상 이유·점수·횟수·최근 사용 시각을 카드로 표시합니다. **창·프로젝트·서버·모델 공급자 간 자동 동기화**(선택적 클라우드 동기화 및 워크스페이스 공유 컨텍스트)와 **4계층 압축 방지 영구 아이덴티티**로 규칙을 지키고, **크로스 머신 채팅 기록 열람**(동일/다른 프로젝트)과 메시지 고정으로 끊김 없이 인수인계합니다.
+**해결책:** 최종 `assistant.text`만 구조화된 **문제 → 해결책** 메모리로 추출하고(로그 스팸 제외), 로컬 다국어 임베딩과 서버 `pgvector`로 자동 회상합니다. **메인/서브 창·프로젝트·서버·모델 공급자 간 자동 동기화**(선택적 클라우드 동기화 및 워크스페이스 공유 컨텍스트)와 **4계층 압축 방지 영구 아이덴티티**, **크로스 머신 채팅 기록 열람**, 메시지 고정으로 끊김 없이 인수인계합니다.
 
 ### 3. 고립된 서버와 에이전트, 불균형한 7일 쿼터
-**해결책:** 서킷 브레이커가 내장된 네이티브 서버 간 에이전트 메시징(서버 간 `collab_send`, 동일 서버 `imcodes send` / `send_im_message`)으로 에이전트끼리 리뷰·빌드·수정을 직접 위임합니다. **7일 쿼터 자동 분산**과 **Execution Pool 페일오버**가 한도 도달 시 18개 이상의 SDK/공급자로 작업을 자동 분산합니다. **Script 세션**과 시간대 지원 **Cron**(`cron_create` / `cron_list` / `cron_update` / `cron_delete`, `cron_*_self`)으로 로그·웹훅·CI 실패를 에이전트에 바로 연결합니다.
+**해결책:** 로컬과 원격을 네이티브 통합: **`imcodes send`**는 **로컬 머신**의 임의 창으로 직접 메시지를 보내(웹훅·운영 스크립트·CI 콜백·챗봇 연동), 서버 간 통신에는 **`collab_send`**를 사용합니다(서킷 브레이커 내장). **7일 쿼터 자동 분산**과 **Execution Pool 페일오버**가 18개 이상의 네이티브 SDK로 자동 분산하며, **머신 1대**에서도 여러 OS 사용자로 다른 계정에 로그인해 분산할 수 있습니다. **Script 세션**과 시간대 지원 **Cron**(`cron_create` / `cron_list` / `cron_update` / `cron_delete`, `cron_*_self`)도 기본 제공됩니다.
 
 ### 4. AI의 셀프 채점과 공유 테스트 머신 충돌
-**해결책:** 플래그십 Brain이 목표를 의존성 브리프와 번호 체크리스트(`[ ][ ]`, `pair_create`, `pair_task_update`)로 분해하고, 격리된 **git worktree**에서 크로스 벤더 **`Executor × Auditor`** 페어가 테스트와 CI가 통과할 때까지 구조화된 `PASS` / `REWORK`(`pair_verdict`)로 수렴합니다. **공유 리소스 락**(`pair_resource_claim`)으로 테스트 VM·GPU·디렉터리 충돌을 막으며, **Team 토론**(`audit` / `review` / `discuss` / `brainstorm`, `@@all(config)`) 및 턴 단위 **감독 실행**(`off` / `supervised` / `supervised_audit`)도 제공합니다.
+**해결책:** 플래그십 Brain이 목표를 의존성 브리프와 번호 체크리스트(`[ ][ ]`, `pair_create`, `pair_task_update`)로 분해하고, 격리된 **git worktree**에서 크로스 벤더 **`Executor × Auditor`** 페어가 테스트와 CI가 통과할 때까지 `PASS` / `REWORK`(`pair_verdict`)로 수렴합니다. **추천 편안한 조합:** 플래그십 Brain(**Antigravity** 또는 **Claude**) + 독립 감사 **Codex**(과도하게 보수적이라 막히면 Brain이 임시 교체 가능) — 목표를 말하고 커피 한 잔 하면 자동으로 수렴됩니다. **공유 리소스 락**(`pair_resource_claim`), **Team 토론**(`audit` / `review` / `discuss` / `brainstorm`, `@@all(config)`), **감독 실행**(`off` / `supervised` / `supervised_audit`)도 제공합니다.
 
 ### 5. 태평양 건너편에서도 여러 머신의 AI와 PC를 동시에 제어
-**해결책:** 데스크톱, 웹, iPad, **iPhone Duo / 폴더블** 듀얼 스크린, 네이티브 iOS/Android(생체 인증, 잠금 화면 진행률, 사용자 정의 핫워드 스트리밍 음성), **Apple Watch**(미읽음 수, 푸시 알림, 손목 음성 지시)에서 실시간 동기화됩니다. NAT 뒤 Linux/Windows/macOS는 경량 Rust `imcodes-edge`로 **제어 노드**로 등록(공인 IP·VPN·포트포워딩 불필요). `^` / `^^(nodeId)`로 `exec_remote`, 파일 전송, `computer_use_call` **고속 AI 데스크톱 자동화**(**OS 네이티브 UI 트리 탐색 + 다단계 일괄(배치) 실행**으로 업그레이드되어 느린 단일 스크린샷 클릭보다 훨씬 빠름; Leo의 [Open Computer Use](https://github.com/iFurySt/open-codex-computer-use), MIT 기반 고도화), 루프백 CDP 브라우저 자동화를 실행하고, 내장 무료 **4K 원격 데스크톱(`AIDesk` / `AIDesk.to`)**으로 터치 조작·가상 마우스·**최대 16대** 데스크톱 월(스크린샷은 4분할)을 사용하세요. `NAT1–NAT3`는 직접 P2P, `NAT4`는 릴레이 폴백을 사용합니다.
+**해결책:** **스마트폰이 곧 일상 업무의 핵심 컨트롤 센터입니다 — PC 없이도 완벽히 일할 수 있습니다:** **(1)** 모든 머신의 대화·작업을 한눈에 확인, **(2)** 커스텀 핫워드 스트리밍 음성 또는 텍스트로 지시·승인(잠금 화면 동기화), **(3)** 필요할 때만 내장 무료 **4K 원격 데스크톱(`AIDesk` / `AIDesk.to`)**을 열어 터치·가상 마우스·**최대 16대** 데스크톱 월을 사용하세요. 데스크톱, 웹, iPad, **iPhone Duo / 폴더블**과 실시간 동기화되며 **Apple Watch**에서도 미읽음·알림·음성 지시가 가능합니다. NAT 뒤 머신은 경량 Rust `imcodes-edge`로 **제어 노드** 등록(공인 IP·VPN 불필요). `^` / `^^(nodeId)`로 `exec_remote`, 파일 전송, `computer_use_call`(**OS 네이티브 UI 트리 + 다단계 일괄 실행**; Leo의 [Open Computer Use](https://github.com/iFurySt/open-codex-computer-use), MIT 기반), CDP 브라우저 자동화를 실행합니다(`NAT1–NAT3` 직결 P2P, `NAT4` 릴레이).
 
 ### 6. 자리 비우면 코드, Git Diff, `localhost` 미리보기를 볼 수 없음
 **해결책:** 모바일·웹 **파일 브라우저 & Git 변경**이 트리 탐색, 업로드/다운로드, 인라인 이미지 라이트박스, 컬러 `+추가`/`-삭제` diff, 구문 강조, 안전한 HTML 미리보기, 5초 자동 새로고침을 제공합니다. **WebSocket 터널 `localhost` 실시간 미리보기**는 외부 터널 없이 HMR/핫 리로드를 지원하며, **TCP 포트 포워딩**(`port_forward_*`)과 **원클릭 전체 OTA 데몬 업그레이드**도 내장되어 있습니다.
 
 ### 7. 서버 IP 암기, 흩어진 런북, 안전한 팀 공유의 어려움
-**해결책:** 소유자 전용 **프라이빗 호스트 별칭**을 `;` / `;;(name)`로 삽입(기기 간 동기화·대역 외 해석)해 IP를 외울 필요가 없습니다. 내장 **Cloud Docs + ONLYOFFICE / Collabora Online (WOPI) + DocBuilder**(`&` 피커, `cloud_docs` MCP)로 사양서·런북·AI Skills를 코드 옆에 보관하고 DOCX/XLSX/PPTX/Markdown을 공동 편집·변환합니다. 팀 개발 PC, 제어 노드, 라이브 세션, Cloud Docs는 **`viewer` / `participant`** 역할과 원클릭 회수로 안전하게 공유하고, 프라이빗 그룹으로 개인/가족 기기를 격리합니다.
+**해결책:** 소유자 전용 **프라이빗 호스트 별칭**을 `;` / `;;(name)`로 삽입(기기 간 동기화·대역 외 해석)해 IP를 외울 필요가 없습니다. 내장 **Cloud Docs + ONLYOFFICE / Collabora Online (WOPI) + DocBuilder**(`&` 피커, `cloud_docs` MCP)로 사양서·런북·AI Skills를 코드와 동일한 AI 루프 위에서 관리하고 DOCX/XLSX/PPTX/Markdown을 공동 편집·변환합니다. 팀 개발 PC, 제어 노드, 라이브 세션, Cloud Docs는 **`viewer` / `participant`** 역할과 원클릭 회수로 안전하게 공유하고, 프라이빗 그룹으로 개인/가족 기기를 격리합니다.
+
+## 기존 방식 vs IM.codes
+
+| 비교 항목 | 기존 멀티 윈도우 AI | IM.codes |
+|---|---|---|
+| **창 혼잡도** | 30+ 탭과 채팅이 흩어져 막힌 곳 파악 불가 | 통합 워크벤치 + 전 머신 **글로벌 태스크 모드** 라이브 보드 |
+| **업무 범위** | 코딩 전용 채팅 래퍼 | 단일 루프로 **코딩·운영·Office 문서(DOCX/XLSX/PPTX)·Cron·데스크톱 자동화** |
+| **서브 에이전트** | 기억 상실 일회용 블랙박스 | 메인 창이 생성/재사용하는 **메모리 공유 1급 서브 창** + 4계층 아이덴티티 |
+| **쿼터·장애** | 한 계정 소진 시 멈춤, 다른 머신은 유휴 | **7일 쿼터 자동 분산** (한 머신의 여러 OS 사용자 포함) |
+| **품질·감사** | AI 셀프 채점으로 버그 유입 | 크로스 벤더 **`Executor × Auditor`** P0 루프(Antigravity/Claude + Codex) |
+| **외근·이동 중** | 책상에 묶이거나 VPN·유료 원격툴 씨름 | **모바일 우선**: (1) 대화·작업 → (2) 지시·승인 → (3) 무료 **4K 원격(`AIDesk`)** + Apple Watch |
 
 ## 스크린샷
 
 ### 데스크톱
 
 <p>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-sidebar.png"><img src="../landing/imcodes-sidebar.png" width="24%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes0.png"><img src="../landing/imcodes0.png" width="24%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes1.png"><img src="../landing/imcodes1.png" width="24%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes2.png"><img src="../landing/imcodes2.png" width="24%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-nodes.png"><img src="../landing/imcodes-nodes.png" width="24%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-clouddocs.png"><img src="../landing/imcodes-clouddocs.png" width="24%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes3.png"><img src="../landing/imcodes3.png" width="24%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-sidebar.png"><img src="../landing/imcodes-sidebar.png" width="49%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes0.png"><img src="../landing/imcodes0.png" width="49%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes1.png"><img src="../landing/imcodes1.png" width="49%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes2.png"><img src="../landing/imcodes2.png" width="49%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-nodes.png"><img src="../landing/imcodes-nodes.png" width="49%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-clouddocs.png"><img src="../landing/imcodes-clouddocs.png" width="49%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes3.png"><img src="../landing/imcodes3.png" width="49%" /></a>
 </p>
 
 ### iPad / 태블릿
@@ -70,15 +107,15 @@ IM.codes는 여러 머신에서 5–10개 프로젝트를 병렬로 운영하는
 ### 모바일
 
 <p>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m0.png"><img src="../landing/imcodes-m0.png" width="18%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m1.png"><img src="../landing/imcodes-m1.png" width="18%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m2.png"><img src="../landing/imcodes-m2.png" width="18%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m3.png"><img src="../landing/imcodes-m3.png" width="18%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m4.png"><img src="../landing/imcodes-m4.png" width="18%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m5.png"><img src="../landing/imcodes-m5.png" width="18%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m6.png"><img src="../landing/imcodes-m6.png" width="18%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m7.png"><img src="../landing/imcodes-m7.png" width="18%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m8.png"><img src="../landing/imcodes-m8.png" width="18%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m0.png"><img src="../landing/imcodes-m0.png" width="32%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m1.png"><img src="../landing/imcodes-m1.png" width="32%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m2.png"><img src="../landing/imcodes-m2.png" width="32%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m3.png"><img src="../landing/imcodes-m3.png" width="32%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m4.png"><img src="../landing/imcodes-m4.png" width="32%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m5.png"><img src="../landing/imcodes-m5.png" width="32%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m6.png"><img src="../landing/imcodes-m6.png" width="32%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m7.png"><img src="../landing/imcodes-m7.png" width="32%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m8.png"><img src="../landing/imcodes-m8.png" width="32%" /></a>
 </p>
 
 ### Apple Watch
@@ -221,7 +258,7 @@ AI 에이전트 (Claude Code / Codex / Antigravity CLI / OpenClaw / Qwen / Curso
 
 - **데몬 및 엣지:** 개발 머신의 경량 Node.js 데몬은 **SDK 우선** 네이티브 ACP/네트워크/SDK 프로토콜로 18개 이상의 공급자(Claude Code SDK, Codex SDK, Antigravity CLI `agy-sdk`, OpenClaw, Qwen, Qoder, GitHub Copilot, Cursor, OpenCode, Grok, Kimi, DeepSeek, Hermes, Pi, Muse Code, CodeBuddy)에 **`tmux` 없이** 연결됩니다. `tmux`(Linux/macOS) 및 내장 ConPTY(Windows)는 원시 Shell 또는 레거시 CLI 세션에서만 선택적으로 쓰입니다. NAT 뒤 머신은 `imcodes-edge`로 구동되며 모든 데이터는 내 인프라에 남습니다.
 - **관리형 MCP 도구 표면:** 런타임에 세션·프로젝트·사용자·서버 ID에 바인딩되는 stdio MCP를 제공합니다(에이전트 위조 불가). 도구군은 **Memory**(`search_memory`, `list_memory_summaries`, `get_memory_sources`, `save_observation`, `save_preference`), **Task Pairs & Pool**(`pair_create`, `pair_dispatch`, `pair_verdict`, `pair_close`, `pair_task_update`, `pair_resource_claim`, `execution_pool_get` / `execution_pool_set`), **제어 노드 & Computer Use**(`list_machines`, `exec_remote`, `send_file_to_machine`, `fetch_file_from_machine`, `computer_use_docs`, `computer_use_call`), **Cloud Docs**(`cloud_docs`), **메시징**(`send_list_targets`, `send_im_message` / `collab_send`), **Cron**(`cron_create`, `cron_list`, `cron_update`, `cron_delete`, `cron_*_self`), **별칭/고정**(`resolve_alias`, `save_alias`, 고정, 음성 핫워드), **Capabilities**(`capability_*`), **P2P / 포트 포워딩**(`p2p_*`, `port_forward_*`)입니다.
-- **에이전트 간 통신 & 스크립트 자동화(`imcodes send`):** 깊이·빈도·브로드캐스트 회로 차단기가 내장되어 로그·웹훅·CI 알림을 에이전트에 연결합니다(`@` 파일, `@@` Team 토론, `@@all(config)` / `@@all+`, `;` 별칭, `^` 제어 노드, `&` Cloud Docs).
+- **로컬 자동화(`imcodes send`):** `imcodes send`는 **로컬 머신**의 임의 창으로 직접 전송합니다(서버 간은 `collab_send`). 깊이·빈도·브로드캐스트 회로 차단기가 내장되어 로그·웹훅·운영 스크립트·챗봇·CI 알림을 에이전트에 연결합니다(`@` 파일, `@@` Team 토론, `@@all(config)` / `@@all+`, `;` 별칭, `^` 제어 노드, `&` Cloud Docs).
 
 ```bash
 imcodes send "Plan" "review the changes in src/api.ts"
@@ -314,7 +351,7 @@ English, 简体中文, 繁體中文, Español, Русский, 日本語, 한국
 
 ## 프로젝트 소개
 
-개인 프로젝트입니다. 저는 코드를 거의 직접 작성하지 않았으며, 대부분 [Claude Code](https://github.com/anthropics/claude-code)가 구축했고 [Codex](https://github.com/openai/codex)와 Antigravity CLI도 크게 기여했습니다.
+개인 프로젝트이며 100% IM.codes 자체로 셀프 부트스트랩되고 있습니다. 초기에는 [Claude Code](https://github.com/anthropics/claude-code)로 시작했지만, 지금은 전적으로 Antigravity와 [Codex](https://github.com/openai/codex)로 개발하고 배포합니다. 잘 가, Claude — 다시는 보지 말자.
 
 ## 면책 조항
 

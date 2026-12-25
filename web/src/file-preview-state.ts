@@ -37,12 +37,14 @@ export function filePreviewStatesEqual(a: FileBrowserPreviewState, b: FileBrowse
         && a.content === b.content
         && a.diff === b.diff
         && a.diffHtml === b.diffHtml
-        && a.downloadId === b.downloadId;
+        && a.downloadId === b.downloadId
+        && a.fileVersion === b.fileVersion;
     case 'image':
       return b.status === 'image'
         && a.path === b.path
         && a.dataUrl === b.dataUrl
-        && a.downloadId === b.downloadId;
+        && a.downloadId === b.downloadId
+        && a.fileVersion === b.fileVersion;
     case 'office':
       return b.status === 'office'
         && a.path === b.path
