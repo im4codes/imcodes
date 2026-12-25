@@ -66,6 +66,7 @@ export interface LinuxOomWrapperExecutableOptions extends LinuxOomWrapOptions {
 
 const PROC_OOM_SCORE_RE = /^-?\d+$/u;
 const DEFAULT_PROC_OOM_PATH = '/proc/self/oom_score_adj';
+const DEFAULT_UNIX_PATH = '/usr/bin:/bin';
 const NODE_SCRIPT_EXT_RE = /\.(?:js|mjs|tsx?|jsx)$/u;
 
 function resolveCwdString(cwd?: string | URL): string {
@@ -100,14 +101,14 @@ function resolveRunnableLinuxExecutable(
     const resolved = isAbsolute(command) ? command : resolve(baseCwd, command);
     return isExecutableFile(resolved) ? resolved : null;
   }
-  // Match Node.js / libuv Unix PATH lookup strictly:
-  // - `env === undefined`: inherit daemon `process.env.PATH`
-  // - `env !== undefined` with missing/undefined `PATH`: do NOT fall back to daemon PATH (ENOENT)
-  // - `PATH === ''`: single empty segment resolves against child `cwd` (POSIX execvp)
-  const pathValue = env === undefined
+  // Match Node.js / libuv Unix PATH lookup (POSIX execvp) strictly:
+  // - `env === undefined`: inherit daemon `process.env.PATH` (or `/usr/bin:/bin` if unset)
+  // - `env !== undefined` with missing/undefined `PATH`: default to `/usr/bin:/bin` (never daemon PATH)
+  // - `PATH === ''`: single empty segment resolves against child `cwd`
+  const rawPathValue = env === undefined
     ? process.env.PATH
     : (Object.prototype.hasOwnProperty.call(env, 'PATH') ? env.PATH : undefined);
-  if (pathValue === undefined) return null;
+  const pathValue = rawPathValue === undefined ? DEFAULT_UNIX_PATH : rawPathValue;
   for (const segment of pathValue.split(':')) {
     const dir = segment === '' ? baseCwd : (isAbsolute(segment) ? segment : resolve(baseCwd, segment));
     const candidate = join(dir, command);
@@ -223,6 +224,69 @@ export function spawnWithLinuxOomProtection(
   return spawnFn(wrapped.command, wrapped.args, options);
 }
 
+function writeContentAddressedOomFile(
+  content: string,
+  prefix: string,
+  ext: string,
+  targetScore: number,
+  mode: number,
+  wrapperDir?: string,
+): string | undefined {
+  const digest = createHash('sha256').update(content).digest('hex').slice(0, 16);
+  const dir = wrapperDir ?? join(imcodesStateDir(), 'oom-wrappers');
+  const filePath = join(dir, `${prefix}-${targetScore}-${digest}${ext}`);
+  try {
+    try {
+      const existing = readFileSync(filePath, 'utf8');
+      if (existing === content) return filePath;
+    } catch { /* create below */ }
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+    try {
+      writeFileSync(tmpPath, content, { encoding: 'utf8', mode });
+      chmodSync(tmpPath, mode);
+      renameSync(tmpPath, filePath);
+    } catch (error) {
+      try { unlinkSync(tmpPath); } catch { /* ignore cleanup failure */ }
+      throw error;
+    }
+    return filePath;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Materialize and reuse a content-addressed CommonJS `--require` preload script on Linux
+ * that raises `/proc/self/oom_score_adj` monotonically and fail-open before the target
+ * Node script runs (used by SDK options like Qoder WorkerTransport `executableArgs`).
+ * Returns `undefined` off Linux, on invalid targetScore, or on fs errors.
+ */
+export function ensureLinuxOomPreloadScript(
+  options?: Pick<LinuxOomWrapperExecutableOptions, 'platform' | 'targetScore' | 'procPath' | 'wrapperDir'>,
+): string | undefined {
+  const platform = options?.platform ?? process.platform;
+  const targetScore = options?.targetScore ?? LINUX_AGENT_CHILD_OOM_SCORE_ADJ;
+  if (platform !== 'linux' || !isValidTargetScore(targetScore)) {
+    return undefined;
+  }
+  const procPath = options?.procPath ?? DEFAULT_PROC_OOM_PATH;
+  const script = `'use strict';\n`
+    + `try {\n`
+    + `  const fs = require('node:fs');\n`
+    + `  const p = ${JSON.stringify(procPath)};\n`
+    + `  const target = ${targetScore};\n`
+    + `  const raw = fs.readFileSync(p, 'utf8').trim();\n`
+    + `  if (/^-?\\d+$/.test(raw)) {\n`
+    + `    const cur = Number.parseInt(raw, 10);\n`
+    + `    if (Number.isSafeInteger(cur) && cur >= -1000 && cur <= 1000 && cur < target) {\n`
+    + `      fs.writeFileSync(p, target + '\\n', 'utf8');\n`
+    + `    }\n`
+    + `  }\n`
+    + `} catch {}\n`;
+  return writeContentAddressedOomFile(script, 'oom-preload', '.cjs', targetScore, 0o600, options?.wrapperDir);
+}
+
 /**
  * For SDKs that accept only a CLI executable path (not a custom `spawnFn`, e.g. Copilot
  * and Qoder's shared daemon), materialize and reuse a content-addressed POSIX `/bin/sh`
@@ -255,29 +319,7 @@ export function ensureLinuxOomWrapperExecutable(
     ? `exec ${shellSingleQuote(nodeExecPath)} ${shellSingleQuote(resolvedTarget)} "$@"`
     : `exec ${shellSingleQuote(resolvedTarget)} "$@"`;
   const script = `#!/bin/sh\n${buildLinuxOomAdjustBody(String(targetScore), options?.procPath)}\n${execLine}\n`;
-  const digest = createHash('sha256').update(script).digest('hex').slice(0, 16);
-  const wrapperDir = options?.wrapperDir ?? join(imcodesStateDir(), 'oom-wrappers');
-  const wrapperPath = join(wrapperDir, `oom-${targetScore}-${digest}.sh`);
-
-  try {
-    try {
-      const existing = readFileSync(wrapperPath, 'utf8');
-      if (existing === script) return wrapperPath;
-    } catch { /* create below */ }
-    mkdirSync(wrapperDir, { recursive: true, mode: 0o700 });
-    const tmpPath = `${wrapperPath}.${process.pid}.${Date.now()}.tmp`;
-    try {
-      writeFileSync(tmpPath, script, { encoding: 'utf8', mode: 0o700 });
-      chmodSync(tmpPath, 0o700);
-      renameSync(tmpPath, wrapperPath);
-    } catch (error) {
-      try { unlinkSync(tmpPath); } catch { /* ignore cleanup failure */ }
-      throw error;
-    }
-    return wrapperPath;
-  } catch {
-    return targetPath;
-  }
+  return writeContentAddressedOomFile(script, 'oom', '.sh', targetScore, 0o700, options?.wrapperDir) ?? targetPath;
 }
 
 /**

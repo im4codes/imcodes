@@ -1,5 +1,9 @@
 import { confirmPromiseStop } from '../provider-stop-confirmation.js';
-import { ensureLinuxOomWrapperExecutable, type LinuxOomWrapperExecutableOptions } from '../../util/linux-oom-score.js';
+import {
+  ensureLinuxOomPreloadScript,
+  ensureLinuxOomWrapperExecutable,
+  type LinuxOomWrapperExecutableOptions,
+} from '../../util/linux-oom-score.js';
 import { randomUUID } from 'node:crypto';
 
 import type {
@@ -1161,11 +1165,12 @@ export class QoderSdkProvider implements TransportProvider, InteractiveQuestionA
         ...(state.config.pathToQoderWorkerRuntime ? { pathToQoderWorkerRuntime: state.config.pathToQoderWorkerRuntime } : {}),
         closeGraceMs: state.config.closeGraceMs,
       });
-      // In worker mode, pinned @qoder-ai/qoder-agent-sdk `Eo` spawns `options.executable ?? process.execPath`.
-      // Wrap the Node interpreter on Linux so the worker daemon and its forked tools inherit 700.
-      const wrappedNode = ensureLinuxOomWrapperExecutable(process.execPath, oomWrapOptions);
-      // Runtime `Eo` accepts any executable path (`e ?? process.execPath`); `.d.ts` narrows to runtime aliases.
-      if (wrappedNode !== process.execPath) options.executable = wrappedNode as QoderOptions['executable'];
+      // In worker mode, pinned @qoder-ai/qoder-agent-sdk `Eo` spawns `process.execPath`
+      // with `[...(options.executableArgs ?? []), runtimePath, ...]`. Inject a Linux CJS
+      // `--require` preload so the worker daemon and its forked tools inherit 700 while
+      // keeping `options.executable` strictly within the SDK's public `Options` contract.
+      const preloadPath = ensureLinuxOomPreloadScript(oomWrapOptions);
+      if (preloadPath) options.executableArgs = ['--require', preloadPath];
     } else {
       // Pinned @qoder-ai/qoder-agent-sdk routes `sdk.query()` through the shared daemon,
       // which ignores `spawnQoderCLIProcess` and launches `pathToQoderCLIExecutable` via `Eo`/`Nt.spawn`.

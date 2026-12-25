@@ -367,11 +367,33 @@ describe('linux-oom-score', () => {
     expect((await runAndWait(emptyPathChild)).code).toBe(0);
     expect(readFileSync(observedFile, 'utf8')).toBe('700\n');
 
-    // 4. Explicit `env: {}` (PATH omitted) does NOT fall back to daemon process.env.PATH —
-    // stays unwrapped and emits native Node ENOENT even when daemon PATH contains the binary.
+    // 4. Explicit `env: {}` (PATH omitted):
+    //    - Uses Unix default `/usr/bin:/bin`, so bare `sh` IS wrapped and raises to 700.
+    //    - Does NOT fall back to daemon process.env.PATH, so daemon-only binaries emit ENOENT.
     const prevPath = process.env.PATH;
     try {
       process.env.PATH = fakeBinDir;
+      writeFileSync(procFile, '200\n', 'utf8');
+      const wrappedDefaultSh = wrapLinuxAgentCommand('sh', ['-c', 'cat "$1" > "$2"', '_', procFile, observedFile], {
+        platform: 'linux',
+        cwd: dir,
+        env: {},
+        procPath: procFile,
+        targetScore: 700,
+      });
+      expect(wrappedDefaultSh.wrapped).toBe(true);
+      expect(wrappedDefaultSh.args[3]).toBe('700');
+      expect(['/bin/sh', '/usr/bin/sh']).toContain(wrappedDefaultSh.args[4]);
+      const defaultShChild = spawnWithLinuxOomProtection(
+        'sh',
+        ['-c', 'cat "$1" > "$2"', '_', procFile, observedFile],
+        { cwd: dir, env: {}, stdio: ['ignore', 'pipe', 'pipe'] },
+        spawn,
+        { platform: 'linux', procPath: procFile, targetScore: 700 },
+      );
+      expect((await runAndWait(defaultShChild)).code).toBe(0);
+      expect(readFileSync(observedFile, 'utf8')).toBe('700\n');
+
       expect(wrapLinuxAgentCommand('fake-oom-agent', [], { platform: 'linux', cwd: dir, env: {} }))
         .toEqual({ command: 'fake-oom-agent', args: [], wrapped: false });
       const omittedPathErr = await new Promise<NodeJS.ErrnoException | null>((resolve) => {

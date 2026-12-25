@@ -2523,7 +2523,8 @@ describe('Qoder SDK readiness and streaming fixtures', () => {
       expect(await runSpawn(wrappedCli, [procFile, observedFile])).toBe(0);
       expect(fs.readFileSync(observedFile, 'utf8')).toBe('700\n');
 
-      // Worker mode: `options.executable` (Node interpreter) is wrapped and raises to 700 before worker runs.
+      // Worker mode: `options.executable` stays undefined (strictly within SDK Options contract)
+      // and `options.executableArgs` injects a Linux CJS `--require` preload that raises to 700 before worker runs.
       sdkMock.state.calls = [];
       sdkMock.state.workerPresent = true;
       const pWorker = await makeProvider();
@@ -2535,13 +2536,18 @@ describe('Qoder SDK readiness and streaming fixtures', () => {
       sdkMock.state.scripts.push([{ type: 'result', subtype: 'success', result: 'ok', uuid: 'qd-oom-work' }]);
       await pWorker.send(sWork, 'hello worker');
       await vi.waitFor(() => expect(sdkMock.state.calls).toHaveLength(1));
-      const wrappedNode = sdkMock.state.calls[0]!.options.executable!;
-      expect(wrappedNode).toBeTruthy();
-      expect(wrappedNode).not.toBe(process.execPath);
-      expect(wrappedNode.endsWith('.sh')).toBe(true);
+      const workerOptions = sdkMock.state.calls[0]!.options;
+      expect(workerOptions.executable).toBeUndefined();
+      expect(workerOptions.executableArgs).toHaveLength(2);
+      expect(workerOptions.executableArgs![0]).toBe('--require');
+      expect(workerOptions.executableArgs![1]!.endsWith('.cjs')).toBe(true);
       fs.writeFileSync(procFile, '200\n', 'utf8');
-      expect(await runSpawn(wrappedNode, [fakeWorker, procFile, observedFile])).toBe(0);
+      expect(await runSpawn(process.execPath, [...workerOptions.executableArgs!, fakeWorker, procFile, observedFile])).toBe(0);
       expect(fs.readFileSync(observedFile, 'utf8')).toBe('700\n');
+      // Never lowers a higher existing score (e.g. 800 inside exec_remote).
+      fs.writeFileSync(procFile, '800\n', 'utf8');
+      expect(await runSpawn(process.execPath, [...workerOptions.executableArgs!, fakeWorker, procFile, observedFile])).toBe(0);
+      expect(fs.readFileSync(observedFile, 'utf8')).toBe('800\n');
     } finally {
       __setQoderOomWrapperOptionsForTests(undefined);
       if (origPat === undefined) delete process.env.QODER_PERSONAL_ACCESS_TOKEN;
