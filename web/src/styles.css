@@ -43478,3 +43478,147 @@ html.pro-unlocked .layout.layout-mobile .tab-bar.is-workspace-aggregate .tab.act
   border-color: rgba(var(--agg-server-rgb), 0.80);
   box-shadow: none;
 }
+
+/* Minimized FloatingPanel keeps its live box geometry intact (no 0x0 iframe resize reset)
+   while staying completely invisible and non-interactive. */
+.floating-panel.is-minimized {
+  visibility: hidden !important;
+  opacity: 0 !important;
+  pointer-events: none !important;
+  z-index: -1 !important;
+}
+
+.floating-panel.is-minimized .cloud-docs-modal-backdrop,
+.floating-panel.is-minimized .office-preview-embedded.is-fullscreen {
+  visibility: hidden !important;
+  pointer-events: none !important;
+}
+
+/* Right-edge vertical dock for minimized document previews (Cloud Docs & file previews). */
+.minimized-doc-dock {
+  position: fixed;
+  right: max(6px, var(--sar, 0px), env(safe-area-inset-right, 0px));
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 10018;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+  max-height: calc(var(--vvh, var(--imcodes-ui-dvh, 100dvh)) - max(96px, calc(var(--sat, 0px) + var(--sab, 0px) + 72px)));
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  padding: 4px 0;
+  pointer-events: none;
+  box-sizing: border-box;
+}
+
+.minimized-doc-dock-item {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  max-width: min(204px, calc(var(--imcodes-ui-vw, 100vw) - 28px));
+  background: var(--chrome-panel-2, #181c22);
+  border: 1px solid var(--chrome-line, rgba(255, 255, 255, 0.14));
+  border-radius: 9px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.44), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  color: #e2e8f0;
+  overflow: hidden;
+  pointer-events: auto;
+  transition: border-color 140ms ease, background-color 140ms ease, box-shadow 140ms ease;
+}
+
+.minimized-doc-dock-item:hover {
+  border-color: rgba(56, 189, 248, 0.56);
+  background: #1e2631;
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.52), 0 0 12px rgba(34, 211, 238, 0.14);
+}
+
+.minimized-doc-dock-item.is-cloud_doc .minimized-doc-dock-icon {
+  color: #60a5fa;
+}
+
+.minimized-doc-dock-item.is-file .minimized-doc-dock-icon {
+  color: var(--chrome-accent, #22d3ee);
+}
+
+.minimized-doc-dock-restore {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 6px 4px 6px 9px;
+  background: none;
+  border: 0;
+  color: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.25;
+  text-align: left;
+  cursor: pointer;
+}
+
+.minimized-doc-dock-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.minimized-doc-dock-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.minimized-doc-dock-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 24px;
+  height: 28px;
+  padding: 0;
+  background: none;
+  border: 0;
+  border-left: 1px solid var(--chrome-line-soft, rgba(255, 255, 255, 0.08));
+  color: #94a3b8;
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.minimized-doc-dock-close:hover {
+  color: #f8fafc;
+  background: rgba(239, 68, 68, 0.22);
+}
+
+.minimized-doc-dock-restore:focus-visible,
+.minimized-doc-dock-close:focus-visible {
+  outline: 2px solid var(--chrome-accent, #22d3ee);
+  outline-offset: -2px;
+}
+
+@media (max-width: 768px) {
+  .minimized-doc-dock {
+    right: max(4px, var(--sar, 0px), env(safe-area-inset-right, 0px));
+    max-height: calc(var(--vvh, var(--imcodes-ui-dvh, 100dvh)) - max(120px, calc(var(--sat, 0px) + var(--sab, 0px) + 96px)));
+  }
+
+  .minimized-doc-dock-item {
+    max-width: min(168px, calc(var(--imcodes-ui-vw, 100vw) - 20px));
+  }
+
+  .minimized-doc-dock-restore {
+    padding: 6px 4px 6px 8px;
+    font-size: 11.5px;
+  }
+
+  .minimized-doc-dock-close {
+    width: 24px;
+    height: 28px;
+  }
+}

@@ -329,6 +329,11 @@
     "close": "Cerrar",
     "hide": "Ocultar"
   },
+  "docDock": {
+    "aria_label": "Documentos minimizados",
+    "restore_doc": "Restaurar {{title}}",
+    "close_doc": "Cerrar {{title}}"
+  },
   "appUpdate": {
     "banner_title": "IM.codes se ha actualizado",
     "banner_body": "Actualiza para usar la versión más reciente. Tus sesiones seguirán disponibles.",

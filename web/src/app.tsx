@@ -338,11 +338,17 @@ import { DesktopWindowMaximizeButton } from './components/DesktopWindowMaximizeB
 import { useSharedGitChangesCount, requestSharedChangesCount, clearSharedChangesCache } from './git-status-store.js';
 import { clearFileBrowserCache } from './file-browser-cache.js';
 import { clearRepoPageCache } from './repo-page-cache.js';
+import { MinimizedDocDock, type MinimizedDocDockItem } from './components/MinimizedDocDock.js';
 import {
-  applyFilePreviewRequestUpdate,
+  applyFilePreviewEntryUpdate,
+  closeFilePreviewEntry,
+  minimizeFilePreviewEntry,
   normalizePreviewViewMode,
+  openOrRestoreFilePreviewEntry,
+  restoreFilePreviewEntry,
   updateFilePreviewCache,
   type FilePreviewCache,
+  type RetainedFilePreviewEntry,
 } from './file-preview-state.js';
 import { StartSubSessionDialog } from './components/StartSubSessionDialog.js';
 import { CloneSessionGroupDialog } from './components/CloneSessionGroupDialog.js';
@@ -2598,12 +2604,18 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     : taskModeEntrySummary.activeCount;
   const showCloudDocsRef = useRef(showCloudDocs);
   showCloudDocsRef.current = showCloudDocs;
+  const [cloudDocsMinimized, setCloudDocsMinimized] = useState(false);
+  const cloudDocsMinimizedRef = useRef(cloudDocsMinimized);
+  cloudDocsMinimizedRef.current = cloudDocsMinimized;
+  const [cloudDocsPreviewTitle, setCloudDocsPreviewTitle] = useState<string | null>(null);
   const [cloudDocsRequest, setCloudDocsRequest] = useState<{ docId: string; seq: number } | null>(null);
   const cloudDocsRequestSeqRef = useRef(0);
   useEffect(() => {
     if (!showCloudDocs) {
       setCloudDocsRequest(null);
       setCloudDocsPreviewActive(false);
+      setCloudDocsMinimized(false);
+      setCloudDocsPreviewTitle(null);
     }
   }, [showCloudDocs]);
   const [desktopCloudDocsMaximized, setDesktopCloudDocsMaximized] = useState(false);
@@ -6875,16 +6887,23 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (stackRef.current!.bringToFront(id)) bumpStack();
   }, []);
 
+  const minimizeActiveRemoteSurfacesForCloudDocsRef = useRef<(() => void) | null>(null);
+
   const openCloudDocPreview = useCallback((docId: string) => {
     const trimmed = docId.trim();
     if (!trimmed) return;
+    minimizeActiveRemoteSurfacesForCloudDocsRef.current?.();
     setCloudDocsRequest({ docId: trimmed, seq: ++cloudDocsRequestSeqRef.current });
     setShowCloudDocs(true);
-    bringDesktopWindowToFront(DESKTOP_WINDOW_IDS.cloudDocs);
-  }, [bringDesktopWindowToFront]);
+    setCloudDocsMinimized(false);
+    ensureDesktopWindow(DESKTOP_WINDOW_IDS.cloudDocs, {
+      kind: DESKTOP_WINDOW_KINDS.cloudDocs,
+      serverId: selectedServerId ?? undefined,
+    }, { bringToFront: true });
+  }, [ensureDesktopWindow, selectedServerId]);
 
-  const focusFilePreviewWindow = useCallback(() => {
-    ensureDesktopWindow(DESKTOP_WINDOW_IDS.filePreview, {
+  const focusFilePreviewWindow = useCallback((windowId: string = DESKTOP_WINDOW_IDS.filePreview) => {
+    ensureDesktopWindow(windowId, {
       kind: DESKTOP_WINDOW_KINDS.filePreview,
       serverId: selectedServerId ?? undefined,
     }, { bringToFront: true });
@@ -6978,8 +6997,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const repoPanelDesktopWindowId = getRepoDesktopWindowId(repoPanelParentSubId);
   const repoPanelStackServerId = repoPanelTarget?.parentServerId ?? selectedServerId ?? undefined;
   const [repoFocusLatestAction, setRepoFocusLatestAction] = useState<{ token: number; failedJobName?: string; failedStepName?: string } | null>(null);
-  /** Floating file preview request opened from file panels and chat file links. */
-  const [previewFileRequest, setPreviewFileRequest] = useState<FileBrowserPreviewRequest | null>(null);
+  /** Floating file previews (active + minimized retained in right-edge dock). */
+  const [filePreviews, setFilePreviews] = useState<RetainedFilePreviewEntry[]>([]);
+  const filePreviewsRef = useRef<RetainedFilePreviewEntry[]>(filePreviews);
+  filePreviewsRef.current = filePreviews;
+  const filePreviewMountSeqRef = useRef(0);
+  const prevActiveFilePreviewWindowIdsRef = useRef<Set<string>>(new Set());
   const [previewFileCache, setPreviewFileCache] = useState<FilePreviewCache>({});
   const [repoContexts, setRepoContexts] = useState<Map<string, any>>(new Map());
   const repoContextsRef = useRef(repoContexts);
@@ -8858,18 +8881,24 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   }, [showSharedContextDiagnostics, selectedServerId, ensureDesktopWindow, removeDesktopWindow]);
 
   useEffect(() => {
-    if (previewFileRequest) {
-      ensureDesktopWindow(DESKTOP_WINDOW_IDS.filePreview, {
-        kind: DESKTOP_WINDOW_KINDS.filePreview,
-        serverId: selectedServerId ?? undefined,
-      }, { bringToFront: true });
-    } else {
-      removeDesktopWindow(DESKTOP_WINDOW_IDS.filePreview);
+    const activeIds = new Set(filePreviews.filter((e) => !e.minimized).map((e) => e.windowId));
+    for (const prevId of prevActiveFilePreviewWindowIdsRef.current) {
+      if (!activeIds.has(prevId)) removeDesktopWindow(prevId);
     }
-  }, [previewFileRequest, selectedServerId, ensureDesktopWindow, removeDesktopWindow]);
+    for (const entry of filePreviews) {
+      if (entry.minimized) continue;
+      if (!prevActiveFilePreviewWindowIdsRef.current.has(entry.windowId)) {
+        ensureDesktopWindow(entry.windowId, {
+          kind: DESKTOP_WINDOW_KINDS.filePreview,
+          serverId: selectedServerId ?? undefined,
+        }, { bringToFront: true });
+      }
+    }
+    prevActiveFilePreviewWindowIdsRef.current = activeIds;
+  }, [filePreviews, selectedServerId, ensureDesktopWindow, removeDesktopWindow]);
 
   useEffect(() => {
-    if (showCloudDocs) {
+    if (showCloudDocs && !cloudDocsMinimized) {
       ensureDesktopWindow(DESKTOP_WINDOW_IDS.cloudDocs, {
         kind: DESKTOP_WINDOW_KINDS.cloudDocs,
         serverId: selectedServerId ?? undefined,
@@ -8877,7 +8906,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     } else {
       removeDesktopWindow(DESKTOP_WINDOW_IDS.cloudDocs);
     }
-  }, [showCloudDocs, selectedServerId, ensureDesktopWindow, removeDesktopWindow]);
+  }, [showCloudDocs, cloudDocsMinimized, selectedServerId, ensureDesktopWindow, removeDesktopWindow]);
 
   // The tab the user last chose on purpose, and whether they have chosen one at
   // all since this document loaded. Only an explicit choice is remembered per
@@ -10312,7 +10341,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setShareDialogTarget(null);
     setSettingsTarget(null);
     setCloneSessionTarget(null);
-    setPreviewFileRequest(null);
+    for (const entry of filePreviewsRef.current) {
+      removeDesktopWindow(entry.windowId);
+    }
+    setFilePreviews([]);
     setPreviewFileCache({});
     setShowRepoPage(false);
     setRepoPanelTarget(null);
@@ -12782,27 +12814,103 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     )));
   }, [setPinnedPanels]);
 
+  const closeCloudDocs = useCallback(() => {
+    setShowCloudDocs(false);
+    setCloudDocsMinimized(false);
+    setCloudDocsPreviewTitle(null);
+    removeDesktopWindow(DESKTOP_WINDOW_IDS.cloudDocs);
+  }, [removeDesktopWindow]);
+
+  const minimizeCloudDocs = useCallback(() => {
+    if (!showCloudDocsRef.current) return;
+    setCloudDocsMinimized(true);
+    removeDesktopWindow(DESKTOP_WINDOW_IDS.cloudDocs);
+  }, [removeDesktopWindow]);
+
+  const minimizeActiveRemoteSurfacesForCloudDocs = useCallback(() => {
+    if (!isMobileRef.current) return;
+    setRemoteDesktopWorkspaceMinimized((prev) => (remoteDesktopWorkspaceRef.current.open && !prev ? true : prev));
+    setRemoteDesktopWallMinimized((prev) => (remoteDesktopWallOpenRef.current && !prev ? true : prev));
+  }, []);
+  minimizeActiveRemoteSurfacesForCloudDocsRef.current = minimizeActiveRemoteSurfacesForCloudDocs;
+
+  const restoreCloudDocs = useCallback(() => {
+    minimizeActiveRemoteSurfacesForCloudDocs();
+    setShowCloudDocs(true);
+    setCloudDocsMinimized(false);
+    ensureDesktopWindow(DESKTOP_WINDOW_IDS.cloudDocs, {
+      kind: DESKTOP_WINDOW_KINDS.cloudDocs,
+      serverId: selectedServerId ?? undefined,
+    }, { bringToFront: true });
+  }, [ensureDesktopWindow, minimizeActiveRemoteSurfacesForCloudDocs, selectedServerId]);
+
   const handlePreviewFileRequest = useCallback((request: FileBrowserPreviewRequest) => {
     const featureLabel = trans('picker.files');
     if (appUpdateRequiredRef.current) {
       showAppUpdateBlocker(featureLabel);
       return;
     }
-    focusFilePreviewWindow();
     const cached = previewFileCache[request.path];
     const previewViewMode = normalizePreviewViewMode(request.previewViewMode ?? cached?.previewViewMode);
-    setPreviewFileRequest({
+    const normalizedRequest = {
       ...request,
       preview: request.preview ?? cached?.preview,
       preferDiff: previewViewMode === 'diff' ? (request.preferDiff ?? cached?.preferDiff) : false,
       previewViewMode,
+    };
+    const result = openOrRestoreFilePreviewEntry(filePreviewsRef.current, {
+      serverId: selectedServerId,
+      request: normalizedRequest,
+      initialPath: getFilePreviewInitialPath(normalizedRequest),
+      mountSeq: ++filePreviewMountSeqRef.current,
+      now: Date.now(),
+      baseWindowId: DESKTOP_WINDOW_IDS.filePreview,
+      preserveExistingOnRestore: request.preview === undefined && request.preferDiff === undefined && request.previewViewMode === undefined,
     });
+    filePreviewsRef.current = result.entries;
+    setFilePreviews(result.entries);
+    focusFilePreviewWindow(result.target.windowId);
     void checkForAppUpdate({ blocking: true, featureLabel });
-  }, [checkForAppUpdate, focusFilePreviewWindow, previewFileCache, showAppUpdateBlocker, trans]);
+  }, [checkForAppUpdate, focusFilePreviewWindow, previewFileCache, selectedServerId, showAppUpdateBlocker, trans]);
+
+  const minimizeFilePreview = useCallback((key: string) => {
+    const prev = filePreviewsRef.current;
+    const { entries, evicted } = minimizeFilePreviewEntry(prev, key, Date.now());
+    if (entries === prev) return;
+    const target = prev.find((e) => e.key === key);
+    if (target) removeDesktopWindow(target.windowId);
+    for (const ev of evicted) removeDesktopWindow(ev.windowId);
+    filePreviewsRef.current = entries;
+    setFilePreviews(entries);
+  }, [removeDesktopWindow]);
+
+  const restoreFilePreview = useCallback((key: string) => {
+    const { entries, target } = restoreFilePreviewEntry(filePreviewsRef.current, key, Date.now());
+    if (!target) return;
+    filePreviewsRef.current = entries;
+    setFilePreviews(entries);
+    focusFilePreviewWindow(target.windowId);
+  }, [focusFilePreviewWindow]);
+
+  const closeFilePreview = useCallback((key: string) => {
+    const { entries, removed } = closeFilePreviewEntry(filePreviewsRef.current, key);
+    if (!removed) return;
+    removeDesktopWindow(removed.windowId);
+    filePreviewsRef.current = entries;
+    setFilePreviews(entries);
+  }, [removeDesktopWindow]);
 
   const handlePreviewStateChange = useCallback((update: FileBrowserPreviewUpdate) => {
     setPreviewFileCache((prev) => updateFilePreviewCache(prev, update));
-    setPreviewFileRequest((prev) => applyFilePreviewRequestUpdate(prev, update));
+    setFilePreviews((prev) => {
+      const target = prev.find((e) => !e.minimized && e.request.path === update.path);
+      return target ? applyFilePreviewEntryUpdate(prev, target.key, update) : prev;
+    });
+  }, []);
+
+  const handleRetainedPreviewStateChange = useCallback((key: string, update: FileBrowserPreviewUpdate) => {
+    setPreviewFileCache((prev) => updateFilePreviewCache(prev, update));
+    setFilePreviews((prev) => applyFilePreviewEntryUpdate(prev, key, update));
   }, []);
 
   /** Generic unpin: remove from pinnedPanels + reopen the source floating window. */
@@ -13020,6 +13128,45 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const remoteMinimizedDockZIndex = enterpriseOverlayActive || isMobile || effectiveControlledNodesZIndex >= 10000
     ? Math.min(19990, Math.max(10020, effectiveControlledNodesZIndex + 20))
     : undefined;
+  const minimizedDocDockItems = useMemo<MinimizedDocDockItem[]>(() => {
+    const items: MinimizedDocDockItem[] = [];
+    if (showCloudDocs && cloudDocsMinimized) {
+      const title = cloudDocsPreviewTitle?.trim() || trans('cloud_docs.title', 'Cloud Docs');
+      items.push({
+        key: 'cloud-docs',
+        kind: 'cloud_doc',
+        title,
+        fullLabel: title,
+        onRestore: restoreCloudDocs,
+        onClose: closeCloudDocs,
+      });
+    }
+    const minimizedFiles = filePreviews
+      .filter((entry) => entry.minimized)
+      .sort((a, b) => (a.minimizedAt ?? 0) - (b.minimizedAt ?? 0));
+    for (const entry of minimizedFiles) {
+      const fileName = entry.request.path.split(/[/\\]/).pop() || entry.request.path || 'Preview';
+      items.push({
+        key: `file:${entry.key}`,
+        kind: 'file',
+        title: fileName,
+        fullLabel: entry.request.path,
+        onRestore: () => restoreFilePreview(entry.key),
+        onClose: () => closeFilePreview(entry.key),
+      });
+    }
+    return items;
+  }, [
+    showCloudDocs,
+    cloudDocsMinimized,
+    cloudDocsPreviewTitle,
+    filePreviews,
+    trans,
+    restoreCloudDocs,
+    closeCloudDocs,
+    restoreFilePreview,
+    closeFilePreview,
+  ]);
 
   const mobileRemoteSurfaceActive = isMobile
     && ((remoteDesktopWorkspace.open && !remoteDesktopWorkspaceMinimized)
@@ -15724,6 +15871,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setShowEnterpriseConsole(false);
     setShowDiscussionsPage(false);
     setShowCloudDocs(false);
+    setCloudDocsMinimized(false);
+    setCloudDocsPreviewTitle(null);
+    for (const entry of filePreviewsRef.current) {
+      removeDesktopWindow(entry.windowId);
+    }
+    setFilePreviews([]);
+    setPreviewFileCache({});
     setMobileSidebarOpen(false);
     setAddAccountMode(false);
     lastExplicitAggIntentRef.current = null;
@@ -17093,7 +17247,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setShowMobileFileBrowser(false);
     setShowSharedContextManagement(false);
     setShowSharedContextDiagnostics(false);
-    setShowCloudDocs(false);
+    if (!cloudDocsMinimizedRef.current) {
+      setShowCloudDocs(false);
+      setCloudDocsPreviewTitle(null);
+    }
     closeMobileServerMenu();
     setShowNewUserGuidePrompt(false);
     setGuidePromptSnoozed(true);
@@ -17102,7 +17259,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setGuideTargetMode(null);
     onboardingRoleOpGenRef.current += 1;
     setShowDesktopFileBrowser(false);
-    setPreviewFileRequest(null);
+    setFilePreviews((prev) => {
+      const removed = prev.filter((e) => !e.minimized);
+      if (removed.length === 0) return prev;
+      for (const e of removed) removeDesktopWindow(e.windowId);
+      return prev.filter((e) => e.minimized);
+    });
     setRemoteDesktopWorkspaceMinimized((prev) => (remoteDesktopWorkspaceRef.current.open && !prev ? true : prev));
     setRemoteDesktopWallMinimized((prev) => (remoteDesktopWallOpenRef.current && !prev ? true : prev));
   }, [closeControlledNodes]);
@@ -19999,7 +20161,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     || (showEnterpriseConsole && canAccessEnterpriseConsole)
     || showSharedContextManagement
     || showControlledNodes
-    || showCloudDocs
+    || (showCloudDocs && !cloudDocsMinimized)
     || showTaskMode
     || showSharedContextDiagnostics
     || showDiscussionsPage
@@ -20014,10 +20176,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     || pendingQuestions.length > 0
     || pendingSharedPayload !== null
     || appUpdateNotice?.required === true;
+  const hasActiveFilePreview = filePreviews.some((entry) => !entry.minimized);
   const hasBlockingComposerOverlay = featureAnnouncementBlocked
     || showDesktopFileBrowser
     || showMobileFileBrowser
-    || previewFileRequest !== null
+    || hasActiveFilePreview
     || renameRequest !== null
     || (remoteDesktopWorkspace.open && !remoteDesktopWorkspaceMinimized)
     || (remoteDesktopWallOpen && !remoteDesktopWallMinimized)
@@ -20072,7 +20235,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     || (showEnterpriseConsole && canAccessEnterpriseConsole)
     || showSharedContextManagement
     || showControlledNodes
-    || showCloudDocs
+    || (showCloudDocs && !cloudDocsMinimized)
     || showSharedContextDiagnostics
     || showDiscussionsPage
     || (remoteDesktopWorkspace.open && !remoteDesktopWorkspaceMinimized)
@@ -20306,12 +20469,20 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setShowDiscussionsPage(false);
     setDiscussionInitialId(null);
     setShowRepoPage(false);
-    setPreviewFileRequest(null);
+    setFilePreviews((prev) => {
+      const removed = prev.filter((e) => !e.minimized);
+      if (removed.length === 0) return prev;
+      for (const e of removed) removeDesktopWindow(e.windowId);
+      return prev.filter((e) => e.minimized);
+    });
     setShowCronManager(false);
     setShowCcPresetManager(false);
     setShowSharedContextManagement(false);
     closeControlledNodes();
-    setShowCloudDocs(false);
+    if (!cloudDocsMinimizedRef.current) {
+      setShowCloudDocs(false);
+      setCloudDocsPreviewTitle(null);
+    }
     setShowSharedContextDiagnostics(false);
     setShowDownloadsModal(false);
     setShowSettingsPage(false);
@@ -20335,7 +20506,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setShowWorkspacePicker(false);
     dismissAppLevelNavigationOverlays();
     closeControlledNodes();
-    setShowCloudDocs(false);
+    if (!cloudDocsMinimizedRef.current) {
+      setShowCloudDocs(false);
+      setCloudDocsPreviewTitle(null);
+    }
     setShowTaskMode(false);
     setRemoteDesktopGuestAccess(null);
     if (remoteDesktopWorkspaceOpenRef.current && !remoteDesktopWorkspaceMinimizedRef.current) {
@@ -20367,7 +20541,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setShowAdminPage(false);
     setShowSharedContextManagement(false);
     closeControlledNodes();
-    setShowCloudDocs(false);
+    if (!cloudDocsMinimizedRef.current) {
+      setShowCloudDocs(false);
+      setCloudDocsPreviewTitle(null);
+    }
     setShowSharedContextDiagnostics(false);
     setShowDiscussionsPage(false);
     if (remoteDesktopWorkspaceOpenRef.current && !remoteDesktopWorkspaceMinimizedRef.current) {
@@ -23599,7 +23776,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const hasBlockingTaskModePinchOverlay = showTaskMode
     ? (
       pendingQuestions.length > 0
-      || previewFileRequest !== null
+      || hasActiveFilePreview
       || (remoteDesktopWorkspace.open && !remoteDesktopWorkspaceMinimized)
       || (remoteDesktopWallOpen && !remoteDesktopWallMinimized)
     )
@@ -23876,7 +24053,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       subSessions: subSessionsRef.current,
       activeSession: activeSessionRef.current,
       isMobile: isMobileRef.current,
-      showCloudDocs: showCloudDocsRef.current,
+      showCloudDocs: showCloudDocsRef.current && !cloudDocsMinimizedRef.current,
       getInputElement: (sessionName) => inputRefsMap.current.get(sessionName) ?? null,
       getWorkspaceBounds: getDesktopMaximizeBounds,
       bringSubToFront,
@@ -24713,10 +24890,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 class="btn desktop-cloud-docs-marquee-btn"
                 data-testid="desktop-cloud-docs-btn"
                 data-onboarding="cloud-docs"
-                onClick={() => setShowCloudDocs((prev) => !prev)}
+                onClick={() => {
+                  if (showCloudDocs && !cloudDocsMinimized) closeCloudDocs();
+                  else restoreCloudDocs();
+                }}
                 title={trans('cloud_docs.title', 'Cloud Docs')}
                 aria-label={trans('cloud_docs.title', 'Cloud Docs')}
-                aria-pressed={showCloudDocs}
+                aria-pressed={showCloudDocs && !cloudDocsMinimized}
               >
                 <CloudDocsGlyphIcon size={17} />
               </button>
@@ -25174,8 +25354,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   data-onboarding="cloud-docs"
                   title={trans('cloud_docs.title', 'Cloud Docs')}
                   aria-label={trans('cloud_docs.title', 'Cloud Docs')}
-                  onClick={() => setShowCloudDocs((prev) => !prev)}
-                  aria-pressed={showCloudDocs}
+                  onClick={() => {
+                    if (showCloudDocs && !cloudDocsMinimized) closeCloudDocs();
+                    else restoreCloudDocs();
+                  }}
+                  aria-pressed={showCloudDocs && !cloudDocsMinimized}
                 >
                   <CloudDocsGlyphIcon size={17} />
                 </button>
@@ -26281,41 +26464,44 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
        *  breathing room for any future intermediate tier. Desktop keeps the
        *  5060 fallback while the higher managed desktop stack lifecycle takes
        *  over within one tick. */}
-      {previewFileRequest && wsRef.current && (
+      {wsRef.current && filePreviews.map((entry) => (
         <FloatingPanel
-          id="file-preview"
-          title={previewFileRequest.path.split(/[/\\]/).pop() ?? 'Preview'}
-          onClose={() => setPreviewFileRequest(null)}
+          key={entry.mountKey}
+          id={entry.windowId}
+          title={entry.request.path.split(/[/\\]/).pop() ?? 'Preview'}
+          minimized={entry.minimized}
+          onMinimize={() => minimizeFilePreview(entry.key)}
+          onClose={() => closeFilePreview(entry.key)}
           defaultW={700}
           defaultH={500}
-          zIndex={getDesktopWindowZIndex(DESKTOP_WINDOW_IDS.filePreview, isMobile ? 6500 : 5060)}
-          onFocus={() => bringDesktopWindowToFront(DESKTOP_WINDOW_IDS.filePreview)}
+          zIndex={getDesktopWindowZIndex(entry.windowId, isMobile ? 6500 : 5060)}
+          onFocus={() => bringDesktopWindowToFront(entry.windowId)}
         >
           <FileBrowser
-            key={previewFileRequest.rootPath ?? getFilePreviewInitialPath(previewFileRequest)}
-            ws={wsRef.current}
-            serverId={selectedServerId ?? undefined}
-            sessionName={previewFileRequest.sessionName ?? activeSession ?? undefined}
+            key={entry.mountKey}
+            ws={wsRef.current!}
+            serverId={entry.serverId || selectedServerId || undefined}
+            sessionName={entry.request.sessionName ?? activeSession ?? undefined}
             scopeToSessionRoot={isTabShare}
             readOnly={mainSharedAccessRole === 'viewer'}
             canShare={canManageServerFileShares}
             mode="file-single"
             layout="panel"
-            initialPath={getFilePreviewInitialPath(previewFileRequest)}
-            changesRootPath={previewFileRequest.rootPath}
-            initialPreview={previewFileRequest.preview ?? previewFileCache[previewFileRequest.path]?.preview}
-            autoPreviewPath={previewFileRequest.path}
-            autoPreviewPreferDiff={!!previewFileRequest.preferDiff}
-            initialPreviewViewMode={normalizePreviewViewMode(previewFileRequest.previewViewMode ?? previewFileCache[previewFileRequest.path]?.previewViewMode)}
-            skipAutoPreviewIfLoading={!!previewFileRequest.sourcePreviewLive}
+            initialPath={entry.initialPath}
+            changesRootPath={entry.request.rootPath}
+            initialPreview={entry.request.preview ?? previewFileCache[entry.request.path]?.preview}
+            autoPreviewPath={entry.request.path}
+            autoPreviewPreferDiff={!!entry.request.preferDiff}
+            initialPreviewViewMode={normalizePreviewViewMode(entry.request.previewViewMode ?? previewFileCache[entry.request.path]?.previewViewMode)}
+            skipAutoPreviewIfLoading={!!entry.request.sourcePreviewLive}
             hideFooter
-            onPreviewStateChange={handlePreviewStateChange}
+            onPreviewStateChange={(update) => handleRetainedPreviewStateChange(entry.key, update)}
             onConfirm={() => {}}
-            onClose={() => setPreviewFileRequest(null)}
+            onClose={() => closeFilePreview(entry.key)}
             onOpenNodeGroups={openControlledNodes}
           />
         </FloatingPanel>
-      )}
+      ))}
 
       {showDownloadsModal && (
         <ClientDownloadsModal
@@ -26546,11 +26732,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           />
         </FloatingPanel>
       )}
-      {showCloudDocs && !mobileRemoteSurfaceActive && (
+      {showCloudDocs && (!mobileRemoteSurfaceActive || cloudDocsMinimized) && (
         <FloatingPanel
           id={DESKTOP_WINDOW_IDS.cloudDocs}
-          title={trans('cloud_docs.title', 'Cloud Docs')}
-          onClose={() => setShowCloudDocs(false)}
+          title={cloudDocsPreviewTitle?.trim() || trans('cloud_docs.title', 'Cloud Docs')}
+          minimized={cloudDocsMinimized}
+          onMinimize={minimizeCloudDocs}
+          onClose={closeCloudDocs}
           defaultW={1080}
           defaultH={760}
           minW={420}
@@ -26560,7 +26748,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           zIndex={getDesktopWindowZIndex(DESKTOP_WINDOW_IDS.cloudDocs, isMobile ? 6520 : 5102)}
           onFocus={() => bringDesktopWindowToFront(DESKTOP_WINDOW_IDS.cloudDocs)}
           onOpenNewWindow={!isMobile ? () => {
-            if (openCloudDocsWindow()) setShowCloudDocs(false);
+            if (openCloudDocsWindow()) closeCloudDocs();
           } : undefined}
           openNewWindowTooltip={trans('cloud_docs.open_new_window', 'Open in new window')}
           enableMaximize
@@ -26581,11 +26769,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             companionAccounts={companionAccounts}
             primaryAccount={auth && primaryAccountBadge ? { userId: auth.userId, badge: primaryAccountBadge } : null}
             onPreviewActiveChange={setCloudDocsPreviewActive}
-            onCloseMobilePanel={isMobile ? () => setShowCloudDocs(false) : undefined}
+            onPreviewTitleChange={setCloudDocsPreviewTitle}
+            onMinimize={minimizeCloudDocs}
+            onCloseMobilePanel={isMobile ? closeCloudDocs : undefined}
           />
           </Suspense>
         </FloatingPanel>
       )}
+      <MinimizedDocDock items={minimizedDocDockItems} zIndex={remoteMinimizedDockZIndex} />
 
       {machineTerminalState.tabs.length > 0 && (
         <Suspense fallback={null}>

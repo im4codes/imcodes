@@ -14015,3 +14015,25 @@ html[data-theme="light"] .security-alert-dismiss {
 html[data-theme="light"] .security-alert-dismiss:hover {
   background: rgba(127, 29, 29, 0.18);
 }
+
+html[data-theme="light"] .minimized-doc-dock-item {
+  background: var(--chrome-panel-2, #ffffff);
+  border-color: var(--light-border);
+  color: var(--light-text);
+  box-shadow: var(--light-shadow-md);
+}
+
+html[data-theme="light"] .minimized-doc-dock-item:hover {
+  background: var(--chrome-panel, #f8fafc);
+  border-color: rgba(37, 99, 235, 0.45);
+}
+
+html[data-theme="light"] .minimized-doc-dock-close {
+  border-left-color: var(--light-border);
+  color: var(--light-text-muted);
+}
+
+html[data-theme="light"] .minimized-doc-dock-close:hover {
+  color: #991b1b;
+  background: rgba(239, 68, 68, 0.12);
+}

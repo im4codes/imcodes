@@ -1707,12 +1707,18 @@ vi.mock('../src/components/ServerContextMenu.js', async (importOriginal) => ({
   ),
 }));
 vi.mock('../src/components/FloatingPanel.js', () => ({
-  FloatingPanel: ({ children, id, className, zIndex, onClose, onFocus, onPin, onToggleMaximized }: any) => (
-    <div className={['floating-panel', className].filter(Boolean).join(' ')} data-testid={`floating-panel-${id}`} style={{ zIndex }}>
+  FloatingPanel: ({ children, id, className, zIndex, minimized, onMinimize, onClose, onFocus, onPin, onToggleMaximized }: any) => (
+    <div
+      className={['floating-panel', minimized ? 'is-minimized' : '', className].filter(Boolean).join(' ')}
+      data-testid={`floating-panel-${id}`}
+      data-minimized={minimized ? 'true' : 'false'}
+      style={{ zIndex }}
+    >
       floating-panel
       <button onClick={onFocus}>floating-focus</button>
       <button onClick={onPin}>floating-pin</button>
       <button onClick={onToggleMaximized}>floating-toggle-max</button>
+      {onMinimize && <button data-testid={`floating-mock-min-${id}`} onClick={onMinimize}>floating-minimize</button>}
       <button onClick={onClose}>floating-close</button>
       {children}
     </div>
@@ -31221,4 +31227,69 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       view.unmount();
     }
   }, 20_000);
+
+  it('minimizes CloudDocs and file preview to the right-edge dock, restores them intact, and clears both on account switch', async () => {
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+
+    const { App } = await importApp();
+    const view = render(<App />);
+    try {
+      const desktopCloudBtn = await screen.findByTestId('desktop-cloud-docs-btn');
+
+      // Open CloudDocs and minimize it to the right-edge dock
+      fireEvent.click(desktopCloudBtn);
+      const cloudPanel = await screen.findByTestId('floating-panel-cloud-docs');
+      expect(cloudPanel.getAttribute('data-minimized')).toBe('false');
+      expect(screen.queryByTestId('minimized-doc-dock')).toBeNull();
+
+      fireEvent.click(screen.getByTestId('floating-mock-min-cloud-docs'));
+      await waitFor(() => {
+        expect(screen.getByTestId('floating-panel-cloud-docs').getAttribute('data-minimized')).toBe('true');
+      });
+      expect(screen.getByTestId('floating-panel-cloud-docs')).toBe(cloudPanel);
+      expect(desktopCloudBtn.getAttribute('aria-pressed')).toBe('false');
+      expect(screen.getByTestId('minimized-doc-dock')).toBeTruthy();
+      expect(screen.getByTestId('minimized-doc-dock-item-cloud-docs')).toBeTruthy();
+
+      // Open a file preview while CloudDocs stays minimized in the dock, then minimize it too
+      fireEvent.click(screen.getAllByText('pane-preview-upload')[0]);
+      const filePanel = await screen.findByTestId('floating-panel-file-preview');
+      expect(filePanel.getAttribute('data-minimized')).toBe('false');
+      expect(screen.getByTestId('minimized-doc-dock-item-cloud-docs')).toBeTruthy();
+
+      fireEvent.click(screen.getByTestId('floating-mock-min-file-preview'));
+      await waitFor(() => {
+        expect(screen.getByTestId('floating-panel-file-preview').getAttribute('data-minimized')).toBe('true');
+      });
+      expect(screen.getByTestId('minimized-doc-dock').querySelectorAll('.minimized-doc-dock-item')).toHaveLength(2);
+
+      // Restore CloudDocs from the dock — preserves the exact same mounted panel instance
+      fireEvent.click(screen.getByTestId('minimized-doc-dock-restore-cloud-docs'));
+      await waitFor(() => {
+        expect(screen.getByTestId('floating-panel-cloud-docs').getAttribute('data-minimized')).toBe('false');
+      });
+      expect(screen.getByTestId('floating-panel-cloud-docs')).toBe(cloudPanel);
+      expect(desktopCloudBtn.getAttribute('aria-pressed')).toBe('true');
+      expect(screen.getByTestId('minimized-doc-dock').querySelectorAll('.minimized-doc-dock-item')).toHaveLength(1);
+
+      // Minimize CloudDocs again, then switch accounts -> ALL minimized previews cleared cleanly
+      fireEvent.click(screen.getByTestId('floating-mock-min-cloud-docs'));
+      await waitFor(() => {
+        expect(screen.getByTestId('minimized-doc-dock').querySelectorAll('.minimized-doc-dock-item')).toHaveLength(2);
+      });
+
+      await act(async () => {
+        window.dispatchEvent(new Event('imcodes:account-changed'));
+      });
+      await waitFor(() => {
+        expect(screen.queryByTestId('minimized-doc-dock')).toBeNull();
+        expect(screen.queryByTestId('floating-panel-cloud-docs')).toBeNull();
+        expect(screen.queryByTestId('floating-panel-file-preview')).toBeNull();
+      });
+    } finally {
+      view.unmount();
+    }
+  }, 15_000);
 });

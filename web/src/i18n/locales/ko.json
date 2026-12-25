@@ -329,6 +329,11 @@
     "close": "닫기",
     "hide": "숨기기"
   },
+  "docDock": {
+    "aria_label": "최소화된 문서",
+    "restore_doc": "{{title}} 복원",
+    "close_doc": "{{title}} 닫기"
+  },
   "appUpdate": {
     "banner_title": "IM.codes가 업데이트되었습니다",
     "banner_body": "최신 버전을 사용하려면 새로고침하세요. 세션은 계속 사용할 수 있습니다.",

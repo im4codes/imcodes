@@ -329,6 +329,11 @@
     "close": "关闭",
     "hide": "隐藏"
   },
+  "docDock": {
+    "aria_label": "已最小化的文档",
+    "restore_doc": "恢复 {{title}}",
+    "close_doc": "关闭 {{title}}"
+  },
   "appUpdate": {
     "banner_title": "IM.codes 已更新",
     "banner_body": "刷新后即可使用最新版本。你的会话仍会保留。",

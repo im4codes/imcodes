@@ -329,6 +329,11 @@
     "close": "閉じる",
     "hide": "隠す"
   },
+  "docDock": {
+    "aria_label": "最小化されたドキュメント",
+    "restore_doc": "{{title}} を復元",
+    "close_doc": "{{title}} を閉じる"
+  },
   "appUpdate": {
     "banner_title": "IM.codes が更新されました",
     "banner_body": "最新バージョンを使うには更新してください。セッションは引き続き利用できます。",
