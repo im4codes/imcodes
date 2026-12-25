@@ -96,6 +96,10 @@ import { randomHex, hashPassword, verifyPassword, encryptSecret, decryptSecret }
 import { validatePasswordComplexity } from '../../shared/password-rules.js';
 import { checkAuthLockout, recordAuthFailure } from './security/lockout.js';
 import { cleanupAuditLog } from './security/audit.js';
+import {
+  flushAllMachineExecAuditBuffers,
+  MACHINE_EXEC_AUDIT_SHUTDOWN_TIMEOUT_MS,
+} from './security/machine-exec-audit.js';
 import { getEmailConfigStatus, sendEmail } from './services/email.js';
 import {
   authRoutes,
@@ -2555,6 +2559,14 @@ async function main() {
       wopiHttpServer: wopiHttpServer as unknown as DrainableHttpServer | null,
       wss,
     });
+    try {
+      await flushAllMachineExecAuditBuffers({
+        includePending: true,
+        timeoutMs: MACHINE_EXEC_AUDIT_SHUTDOWN_TIMEOUT_MS,
+      });
+    } catch (err) {
+      logger.warn({ err }, 'Machine exec audit buffer flush failed (non-fatal)');
+    }
     try {
       await db.close();
     } catch (err) {

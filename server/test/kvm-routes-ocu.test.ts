@@ -76,6 +76,8 @@ vi.mock('../src/security/machine-exec-audit.js', () => ({
   recordMachineActionAuthorized: mockRecordAuthorized,
   recordMachineActionDenial: mockRecordDenial,
   updateMachineExecAuditResult: mockUpdateAuditResult,
+  stageMachineExecAuditIntent: mockRecordAuthorized,
+  settleMachineExecAuditIntent: mockUpdateAuditResult,
 }));
 
 import { createKvmRoutes } from '../src/routes/kvm.js';

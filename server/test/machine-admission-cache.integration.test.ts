@@ -15,6 +15,10 @@ import { teamRoutes } from '../src/routes/team.js';
 import { signJwt } from '../src/security/crypto.js';
 import { resetMachineActionGateForTests } from '../src/security/machine-action-gate.js';
 import {
+  createMachineExecAuditIntentWithEpoch,
+  flushMachineExecAuditBuffer,
+} from '../src/security/machine-exec-audit.js';
+import {
   getMachineAdmissionCacheStats,
   invalidateMachineAdmissionCache,
 } from '../src/share/machine-admission-cache.js';
@@ -25,9 +29,9 @@ const sha256 = (value: string) => createHash('sha256').update(value).digest('hex
 
 function instrumentDb(db: Database): {
   db: Database;
-  counts: { queries: number; independentAuthRoutingSelects: number; auditWrites: number };
+  counts: { queries: number; independentAuthRoutingSelects: number; epochReads: number; auditWrites: number };
 } {
-  const counts = { queries: 0, independentAuthRoutingSelects: 0, auditWrites: 0 };
+  const counts = { queries: 0, independentAuthRoutingSelects: 0, epochReads: 0, auditWrites: 0 };
   const origQuery = db.query.bind(db);
   const origQueryOne = db.queryOne.bind(db);
   const origExecute = db.execute.bind(db);
@@ -36,6 +40,8 @@ function instrumentDb(db: Database): {
     const lower = sql.toLowerCase();
     if (lower.includes('machine_exec_audit') || lower.includes('record_machine_exec_intent_with_epochs')) {
       counts.auditWrites += 1;
+    } else if (lower.includes('from machine_admission_epochs')) {
+      counts.epochReads += 1;
     } else if (lower.includes('select') || lower.includes('from servers') || lower.includes('from team_members')) {
       counts.independentAuthRoutingSelects += 1;
     }
@@ -157,7 +163,9 @@ describe('machine-admission-cache (real PostgreSQL 18)', () => {
     const coldReads = podB.counts.independentAuthRoutingSelects;
     expect(coldReads).toBeGreaterThan(0);
 
+    await flushMachineExecAuditBuffer(podB.db);
     podB.counts.independentAuthRoutingSelects = 0;
+    podB.counts.epochReads = 0;
     podB.counts.auditWrites = 0;
     for (let i = 2; i <= 10; i++) {
       const res = await appB.request(`/api/machine/exec?serverId=${nodeId}`, {
@@ -166,8 +174,10 @@ describe('machine-admission-cache (real PostgreSQL 18)', () => {
       expect(res.status).toBe(200);
     }
     expect(podB.counts.independentAuthRoutingSelects).toBe(0);
-    expect(podB.counts.auditWrites).toBe(18);
-    console.info(`[PG18 measured] coldReads=${coldReads}, steadyIndependentAuthRoutingSelects=${podB.counts.independentAuthRoutingSelects}, steadyAuditWrites=${podB.counts.auditWrites}`);
+    expect(podB.counts.auditWrites).toBe(0);
+    await flushMachineExecAuditBuffer(podB.db);
+    expect(podB.counts.auditWrites).toBe(1);
+    console.info(`[PG18 measured] coldReads=${coldReads}, steadyIndependentAuthRoutingSelects=${podB.counts.independentAuthRoutingSelects}, steadyEpochReads=${podB.counts.epochReads}, flushedBatchAuditWrites=${podB.counts.auditWrites}`);
 
     // 2. Heartbeat / status update does NOT fire servers trigger (zero epoch churn!).
     const epochBeforeHb = await dbA.queryOne<{ epoch: string }>(
@@ -452,8 +462,13 @@ describe('machine-admission-cache (real PostgreSQL 18)', () => {
         throw new Error('timed_out_waiting_for_advisory_lock_waiter');
       };
 
-      // 1) Control case: A holds lock without revoking, commits -> B succeeds (200), dispatch delta = 1.
+      // 1) Control case: A holds lock without revoking, commits -> direct SQL intent helper returns unchanged epoch,
+      //    and async buffered route succeeds (200) with dispatch delta = 1.
       const beforeCtrl = dispatchB.n;
+      const epochCtrlBefore = await dbB.queryOne<{ epoch: string }>(
+        `SELECT COALESCE(SUM(epoch), 0)::text AS epoch FROM machine_admission_epochs WHERE scope_key = ANY($1::text[])`,
+        [['__global__', `server:${tgtId}`]],
+      );
       let releaseCtrl!: () => void;
       let ctrlLockAcquired!: () => void;
       const ctrlAcquired = new Promise<void>((resolve) => { ctrlLockAcquired = resolve; });
@@ -464,18 +479,29 @@ describe('machine-admission-cache (real PostgreSQL 18)', () => {
         await ctrlHeld;
       });
       await ctrlAcquired;
-      const reqCtrl = appB.request(`/api/machine/exec?serverId=${nodeId}`, {
-        method: 'POST', headers: srcHdrs, body: JSON.stringify({ command: 'echo ctrl-allow' }),
-      });
+      const ctrlIntent = createMachineExecAuditIntentWithEpoch(dbB, {
+        correlationId: `cid_ctrl_${hex(6)}`,
+        userId,
+        sourceServerId: srcId,
+        targetServerId: tgtId,
+        commandSha256: sha256('echo ctrl-allow'),
+        commandLength: 15,
+        shell: 'sh',
+        now: Date.now(),
+      }, ['__global__', `server:${tgtId}`], ['__global__', `server:${srcId}`]);
       await waitForBlocked();
       releaseCtrl();
       await txCtrl;
-      expect((await reqCtrl).status).toBe(200);
+      const ctrlEpochs = await ctrlIntent;
+      expect(Number(ctrlEpochs.admissionEpoch ?? 0)).toBe(Number(epochCtrlBefore?.epoch ?? 0));
+      const reqCtrl = await appB.request(`/api/machine/exec?serverId=${nodeId}`, {
+        method: 'POST', headers: srcHdrs, body: JSON.stringify({ command: 'echo ctrl-allow' }),
+      });
+      expect(reqCtrl.status).toBe(200);
       expect(dispatchB.n).toBe(beforeCtrl + 1);
 
-      // 2) Revoke-while-blocked case: A holds lock, Pod B blocks inside BEFORE INSERT trigger (confirmed via pg_locks),
-      //    A disables exec_enabled and commits (releasing lock) -> Pod B's post-INSERT SELECT inside VOLATILE function
-      //    MUST observe the new epoch and reject 403 `not_dispatched` with dispatch delta = 0!
+      // 2) Revoke-while-blocked case (direct SQL VOLATILE function): A holds lock, helper blocks inside BEFORE INSERT trigger,
+      //    A disables exec_enabled and commits -> post-INSERT SELECT inside VOLATILE function observes the new epoch.
       const beforeRev = dispatchB.n;
       let releaseRev!: () => void;
       let lockAcquired!: () => void;
@@ -488,13 +514,30 @@ describe('machine-admission-cache (real PostgreSQL 18)', () => {
         await tx.execute(`UPDATE servers SET exec_enabled = false WHERE id = $1`, [tgtId]);
       });
       await revAcquired;
-      const reqRev = appB.request(`/api/machine/exec?serverId=${nodeId}`, {
-        method: 'POST', headers: srcHdrs, body: JSON.stringify({ command: 'echo must-block-delayed' }),
-      });
+      const epochBefore = await dbB.queryOne<{ epoch: string }>(
+        `SELECT COALESCE(SUM(epoch), 0)::text AS epoch FROM machine_admission_epochs WHERE scope_key = ANY($1::text[])`,
+        [['__global__', `server:${tgtId}`]],
+      );
+      const intentPromise = createMachineExecAuditIntentWithEpoch(dbB, {
+        correlationId: `cid_blk_${hex(6)}`,
+        userId,
+        sourceServerId: srcId,
+        targetServerId: tgtId,
+        commandSha256: sha256('echo must-block-delayed'),
+        commandLength: 24,
+        shell: 'sh',
+        now: Date.now(),
+      }, ['__global__', `server:${tgtId}`], ['__global__', `server:${srcId}`]);
       await waitForBlocked();
       releaseRev();
       await txRev;
-      const resRev = await reqRev;
+      const postInsertEpochs = await intentPromise;
+      expect(Number(postInsertEpochs.admissionEpoch ?? 0)).toBeGreaterThan(Number(epochBefore?.epoch ?? 0));
+
+      // 3) Async buffered route still catches revocation committed via Pod A before its read-only epoch read.
+      const resRev = await appB.request(`/api/machine/exec?serverId=${nodeId}`, {
+        method: 'POST', headers: srcHdrs, body: JSON.stringify({ command: 'echo must-block-delayed' }),
+      });
       expect(resRev.status).toBe(403);
       expect(await resRev.json()).toMatchObject({ outcome: 'not_dispatched', reason: 'exec_disabled' });
       expect(dispatchB.n).toBe(beforeRev);

@@ -1,0 +1,548 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { Database } from '../src/db/client.js';
+import { MACHINE_ACTION, MACHINE_DENIAL_REASON } from '../../shared/machine-access-policy.js';
+import {
+  MACHINE_EXEC_AUDIT_MAX_BATCH_SIZE,
+  configureMachineExecAuditBufferForTests,
+  flushAllMachineExecAuditBuffers,
+  flushMachineExecAuditBuffer,
+  getMachineExecAuditBufferStats,
+  listMachineActionAudit,
+  recordMachineActionAuthorized,
+  recordMachineActionDenial,
+  resetMachineExecAuditBuffersForTests,
+  settleMachineExecAuditIntent,
+  stageMachineExecAuditIntent,
+} from '../src/security/machine-exec-audit.js';
+import { machineExecAuditIntentStore } from '../src/routes/machine-exec.js';
+
+interface RecordedExecute {
+  sql: string;
+  params: unknown[];
+}
+
+function sha(tag: string): string {
+  return tag.padEnd(64, 'a').slice(0, 64);
+}
+
+function createFakeDb(opts?: {
+  onExecute?: (sql: string, params: unknown[]) => Promise<{ changes: number }>;
+  onQuery?: (sql: string, params: unknown[]) => Promise<unknown[]>;
+  onQueryOne?: (sql: string, params: unknown[]) => Promise<unknown | null>;
+}) {
+  const executes: RecordedExecute[] = [];
+  const queries: RecordedExecute[] = [];
+  const rowsByCorrelation = new Map<string, Record<string, unknown>>();
+
+  const db = {
+    async execute(sql: string, params: unknown[] = []) {
+      executes.push({ sql, params });
+      if (opts?.onExecute) {
+        return opts.onExecute(sql, params);
+      }
+      if (/INSERT INTO machine_exec_audit/i.test(sql)) {
+        const colsPerRow = 18;
+        const rowCount = params.length / colsPerRow;
+        for (let i = 0; i < rowCount; i += 1) {
+          const base = i * colsPerRow;
+          const correlationId = String(params[base]);
+          const nextOutcome = String(params[base + 7]);
+          const prev = rowsByCorrelation.get(correlationId);
+          if (prev && nextOutcome === 'pending' && prev.outcome !== 'pending') {
+            continue;
+          }
+          rowsByCorrelation.set(correlationId, {
+            correlation_id: correlationId,
+            user_id: params[base + 1],
+            source_server_id: params[base + 2],
+            target_server_id: params[base + 3],
+            command_sha256: params[base + 4],
+            command_length: params[base + 5],
+            shell: params[base + 6],
+            outcome: nextOutcome,
+            exit_code: params[base + 8],
+            timed_out: params[base + 9],
+            duration_ms: params[base + 10],
+            created_at: params[base + 11],
+            updated_at: params[base + 12],
+            action: params[base + 13],
+            decision: params[base + 14],
+            reason: params[base + 15],
+            delegated_actor_user_id: params[base + 16],
+            access_source: params[base + 17],
+          });
+        }
+        return { changes: rowCount };
+      }
+      return { changes: 0 };
+    },
+    async query(sql: string, params: unknown[] = []) {
+      queries.push({ sql, params });
+      if (opts?.onQuery) return opts.onQuery(sql, params);
+      if (/FROM machine_exec_audit/i.test(sql)) {
+        const targetServerId = params[0];
+        const before = params[1] as number | null;
+        const decision = params[2] as string | null;
+        const limit = Number(params[3] ?? 50);
+        return [...rowsByCorrelation.values()]
+          .filter((r) => r.target_server_id === targetServerId)
+          .filter((r) => before === null || Number(r.created_at) < before)
+          .filter((r) => decision === null || r.decision === decision)
+          .sort((a, b) => Number(b.created_at) - Number(a.created_at) || String(b.correlation_id).localeCompare(String(a.correlation_id)))
+          .slice(0, limit);
+      }
+      return [];
+    },
+    async queryOne(sql: string, params: unknown[] = []) {
+      queries.push({ sql, params });
+      if (opts?.onQueryOne) return opts.onQueryOne(sql, params);
+      return null;
+    },
+  } as unknown as Database;
+
+  return { db, executes, queries, rowsByCorrelation };
+}
+
+afterEach(() => {
+  resetMachineExecAuditBuffersForTests();
+  vi.useRealTimers();
+});
+
+describe('machine_exec_audit async batch buffer', () => {
+  it('coalesces stage + settle into one row, performs zero sync hot-path PG writes, and batches 250 mixed actions into 3 multi-row INSERTs', async () => {
+    const fake = createFakeDb();
+    configureMachineExecAuditBufferForTests(fake.db, {
+      maxBatchSize: MACHINE_EXEC_AUDIT_MAX_BATCH_SIZE,
+      flushIntervalMs: 60_000,
+    });
+
+    const total = 250;
+    for (let i = 0; i < total; i += 1) {
+      const now = 1_700_000_000_000 + i;
+      const cid = `cid_${String(i).padStart(4, '0')}`;
+      if (i % 4 === 0) {
+        stageMachineExecAuditIntent(fake.db, {
+          correlationId: cid,
+          userId: 'owner-1',
+          sourceServerId: 'src-1',
+          targetServerId: 'tgt-1',
+          commandSha256: sha(`exec_${i}_`),
+          commandLength: 17,
+          shell: 'bash',
+          now,
+          action: MACHINE_ACTION.EXEC,
+          delegatedActorUserId: 'participant-1',
+          accessSource: 'share',
+        });
+        expect(settleMachineExecAuditIntent(fake.db, cid, {
+          outcome: 'completed',
+          exitCode: 0,
+          timedOut: false,
+          durationMs: 42,
+          now: now + 5,
+        })).toBe(true);
+      } else if (i % 4 === 1) {
+        await recordMachineActionAuthorized(fake.db, {
+          correlationId: cid,
+          userId: 'owner-1',
+          sourceServerId: 'src-1',
+          targetServerId: 'tgt-1',
+          commandSha256: sha(`file_${i}_`),
+          commandLength: 24,
+          shell: MACHINE_ACTION.FILE_SEND,
+          now,
+          action: MACHINE_ACTION.FILE_SEND,
+          accessSource: 'owner',
+        });
+      } else if (i % 4 === 2) {
+        stageMachineExecAuditIntent(fake.db, {
+          correlationId: cid,
+          userId: 'owner-1',
+          sourceServerId: 'src-1',
+          targetServerId: 'tgt-1',
+          commandSha256: sha(`gui_${i}_`),
+          commandLength: 11,
+          shell: MACHINE_ACTION.GUI_INPUT,
+          now,
+          action: MACHINE_ACTION.GUI_INPUT,
+          accessSource: 'owner',
+        });
+        expect(settleMachineExecAuditIntent(fake.db, cid, {
+          outcome: 'node_timeout',
+          exitCode: null,
+          timedOut: true,
+          durationMs: 5000,
+          now: now + 5000,
+        })).toBe(true);
+      } else {
+        expect(await recordMachineActionDenial(fake.db, {
+          correlationId: cid,
+          userId: 'stranger-1',
+          sourceServerId: 'src-2',
+          targetServerId: 'tgt-1',
+          action: MACHINE_ACTION.EXEC,
+          reason: MACHINE_DENIAL_REASON.NO_ACCESS,
+          commandSha256: sha(`deny_${i}_`),
+          commandLength: 9,
+          delegatedActorUserId: 'participant-2',
+          accessSource: null,
+          now,
+        })).toBe(true);
+      }
+    }
+
+    // Wait for triggered background flushes (100 at #100, 100 at #200).
+    await flushMachineExecAuditBuffer(fake.db);
+
+    expect(fake.executes.length).toBe(3);
+    expect(fake.executes.every((e) => /INSERT INTO machine_exec_audit/i.test(e.sql))).toBe(true);
+    expect(fake.executes.some((e) => /\bUPDATE\s+machine_exec_audit\b/i.test(e.sql) && !/DO UPDATE/i.test(e.sql))).toBe(false);
+    // Max params per batch is 100 * 18 = 1800, far below PG 65535 limit.
+    for (const exec of fake.executes) {
+      expect(exec.params.length).toBeLessThanOrEqual(100 * 18);
+    }
+    expect(fake.rowsByCorrelation.size).toBe(total);
+    expect(fake.rowsByCorrelation.get('cid_0000')).toMatchObject({
+      outcome: 'completed',
+      exit_code: 0,
+      timed_out: false,
+      duration_ms: 42,
+      action: MACHINE_ACTION.EXEC,
+      decision: 'allowed',
+      delegated_actor_user_id: 'participant-1',
+      access_source: 'share',
+    });
+    expect(fake.rowsByCorrelation.get('cid_0001')).toMatchObject({
+      outcome: 'authorized',
+      decision: 'allowed',
+      action: MACHINE_ACTION.FILE_SEND,
+    });
+    expect(fake.rowsByCorrelation.get('cid_0002')).toMatchObject({
+      outcome: 'node_timeout',
+      timed_out: true,
+      duration_ms: 5000,
+    });
+    expect(fake.rowsByCorrelation.get('cid_0003')).toMatchObject({
+      outcome: 'denied',
+      decision: 'denied',
+      reason: MACHINE_DENIAL_REASON.NO_ACCESS,
+      delegated_actor_user_id: 'participant-2',
+    });
+    expect(settleMachineExecAuditIntent(fake.db, 'does-not-exist', {
+      outcome: 'completed',
+      exitCode: 0,
+      timedOut: false,
+      durationMs: 1,
+      now: Date.now(),
+    })).toBe(false);
+  });
+
+  it('auto-flushes on listMachineActionAudit for read-your-writes consistency and keeps SELECT working even if flush fails', async () => {
+    const fake = createFakeDb();
+    configureMachineExecAuditBufferForTests(fake.db, { flushIntervalMs: 60_000 });
+
+    stageMachineExecAuditIntent(fake.db, {
+      correlationId: 'cid-ryw',
+      userId: 'owner-1',
+      sourceServerId: 'src-1',
+      targetServerId: 'tgt-ryw',
+      commandSha256: sha('ryw_'),
+      commandLength: 10,
+      shell: 'sh',
+      now: 1000,
+    });
+    settleMachineExecAuditIntent(fake.db, 'cid-ryw', {
+      outcome: 'completed',
+      exitCode: 0,
+      timedOut: false,
+      durationMs: 12,
+      now: 1012,
+    });
+    // Still buffered, zero DB writes yet.
+    expect(fake.executes.length).toBe(0);
+
+    const rows = await listMachineActionAudit(fake.db, 'tgt-ryw', { limit: 10 });
+    expect(fake.executes.length).toBe(1);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      correlationId: 'cid-ryw',
+      outcome: 'completed',
+      decision: 'allowed',
+      commandSha256: sha('ryw_'),
+    });
+
+    // Simulate PG outage on next write: listMachineActionAudit must still execute SELECT cleanly.
+    const failingFake = createFakeDb({
+      onExecute: async () => { throw new Error('pg_down'); },
+      onQuery: async () => [{
+        correlation_id: 'old-row',
+        action: 'exec',
+        decision: 'allowed',
+        reason: null,
+        outcome: 'completed',
+        user_id: 'owner-1',
+        delegated_actor_user_id: null,
+        source_server_id: 'src-1',
+        access_source: 'owner',
+        command_sha256: sha('old_'),
+        command_length: 5,
+        created_at: 999,
+      }],
+    });
+    configureMachineExecAuditBufferForTests(failingFake.db, { flushIntervalMs: 60_000 });
+    await recordMachineActionAuthorized(failingFake.db, {
+      correlationId: 'cid-fail-ryw',
+      userId: 'owner-1',
+      sourceServerId: 'src-1',
+      targetServerId: 'tgt-ryw',
+      commandSha256: sha('fail_'),
+      commandLength: 5,
+      shell: 'exec',
+      now: 2000,
+    });
+    const history = await listMachineActionAudit(failingFake.db, 'tgt-ryw', { limit: 10 });
+    expect(history).toHaveLength(1);
+    expect(history[0]?.correlationId).toBe('old-row');
+    expect(getMachineExecAuditBufferStats(failingFake.db)).toMatchObject({
+      queued: 1,
+      failedFlushCount: 1,
+    });
+  });
+
+  it('flushes both completed rows and in-flight pending intents during shutdown, then upgrades pending -> completed on late settle', async () => {
+    const fake1 = createFakeDb();
+    const fake2 = createFakeDb();
+    configureMachineExecAuditBufferForTests(fake1.db, { flushIntervalMs: 60_000 });
+    configureMachineExecAuditBufferForTests(fake2.db, { flushIntervalMs: 60_000 });
+
+    stageMachineExecAuditIntent(fake1.db, {
+      correlationId: 'cid-inflight',
+      userId: 'owner-1',
+      sourceServerId: 'src-1',
+      targetServerId: 'tgt-1',
+      commandSha256: sha('inflight_'),
+      commandLength: 12,
+      shell: 'sh',
+      now: 1000,
+    });
+    await recordMachineActionAuthorized(fake2.db, {
+      correlationId: 'cid-db2',
+      userId: 'owner-2',
+      sourceServerId: 'src-2',
+      targetServerId: 'tgt-2',
+      commandSha256: sha('db2_'),
+      commandLength: 8,
+      shell: MACHINE_ACTION.FILE_FETCH,
+      now: 1001,
+      action: MACHINE_ACTION.FILE_FETCH,
+    });
+
+    await flushAllMachineExecAuditBuffers({ includePending: true, timeoutMs: 2_000 });
+
+    expect(fake1.rowsByCorrelation.get('cid-inflight')?.outcome).toBe('pending');
+    expect(fake2.rowsByCorrelation.get('cid-db2')?.outcome).toBe('authorized');
+
+    // Late settle after shutdown snapshot must still upgrade the same correlation_id to completed.
+    expect(settleMachineExecAuditIntent(fake1.db, 'cid-inflight', {
+      outcome: 'completed',
+      exitCode: 0,
+      timedOut: false,
+      durationMs: 300,
+      now: 1300,
+    })).toBe(true);
+    await flushMachineExecAuditBuffer(fake1.db);
+    expect(fake1.rowsByCorrelation.get('cid-inflight')).toMatchObject({
+      outcome: 'completed',
+      exit_code: 0,
+      duration_ms: 300,
+    });
+    // Completely isolated across DB instances.
+    expect(fake1.rowsByCorrelation.has('cid-db2')).toBe(false);
+    expect(fake2.rowsByCorrelation.has('cid-inflight')).toBe(false);
+  });
+
+  it('bounds shutdown flush with timeoutMs when PG hangs', async () => {
+    const hanging = createFakeDb({
+      onExecute: () => new Promise(() => { /* intentionally never resolves */ }),
+    });
+    configureMachineExecAuditBufferForTests(hanging.db, { flushIntervalMs: 60_000 });
+    await recordMachineActionAuthorized(hanging.db, {
+      correlationId: 'cid-hang',
+      userId: 'owner-1',
+      sourceServerId: 'src-1',
+      targetServerId: 'tgt-1',
+      commandSha256: sha('hang_'),
+      commandLength: 4,
+      shell: 'exec',
+      now: 1000,
+    });
+    const started = Date.now();
+    await flushAllMachineExecAuditBuffers({ includePending: true, timeoutMs: 80 });
+    expect(Date.now() - started).toBeLessThan(1_000);
+  });
+
+  it('bounds queue and pending memory under PG outage, drops oldest on overflow, retains failed batches, and recovers cleanly', async () => {
+    let fail = true;
+    const fake = createFakeDb({
+      onExecute: async (sql, params) => {
+        if (fail) throw new Error('pg_unavailable');
+        const colsPerRow = 18;
+        const rowCount = params.length / colsPerRow;
+        for (let i = 0; i < rowCount; i += 1) {
+          fake.rowsByCorrelation.set(String(params[i * colsPerRow]), { outcome: params[i * colsPerRow + 7] });
+        }
+        return { changes: rowCount };
+      },
+    });
+    configureMachineExecAuditBufferForTests(fake.db, {
+      maxBatchSize: 5,
+      maxBufferSize: 6,
+      maxPendingIntents: 3,
+      flushIntervalMs: 60_000,
+    });
+
+    // Overflow pendingIntents (3 max): oldest pending intent spills into queue cleanly.
+    for (let i = 0; i < 4; i += 1) {
+      stageMachineExecAuditIntent(fake.db, {
+        correlationId: `pend_${i}`,
+        userId: 'u',
+        sourceServerId: 's',
+        targetServerId: 't',
+        commandSha256: sha(`p_${i}_`),
+        commandLength: 1,
+        shell: 'sh',
+        now: 1000 + i,
+      });
+    }
+    expect(getMachineExecAuditBufferStats(fake.db).pending).toBe(3);
+
+    // Enqueue 8 more completed rows while PG is down -> capped at maxBufferSize=6.
+    for (let i = 0; i < 8; i += 1) {
+      await recordMachineActionAuthorized(fake.db, {
+        correlationId: `q_${i}`,
+        userId: 'u',
+        sourceServerId: 's',
+        targetServerId: 't',
+        commandSha256: sha(`q_${i}_`),
+        commandLength: 1,
+        shell: 'exec',
+        now: 2000 + i,
+      });
+    }
+    await flushMachineExecAuditBuffer(fake.db);
+    const statsDown = getMachineExecAuditBufferStats(fake.db);
+    expect(statsDown.queued).toBeLessThanOrEqual(6);
+    expect(statsDown.dropped).toBeGreaterThan(0);
+    expect(statsDown.failedFlushCount).toBeGreaterThan(0);
+
+    // PG recovers -> retained batch flushes cleanly.
+    fail = false;
+    await flushMachineExecAuditBuffer(fake.db);
+    expect(getMachineExecAuditBufferStats(fake.db).queued).toBe(0);
+    expect(fake.rowsByCorrelation.size).toBeGreaterThan(0);
+    expect(fake.rowsByCorrelation.has('q_7')).toBe(true);
+  });
+
+  it('deduplicates duplicate correlation_ids within the same multi-row batch and prevents pending from overwriting terminal', async () => {
+    const fake = createFakeDb();
+    configureMachineExecAuditBufferForTests(fake.db, { flushIntervalMs: 60_000 });
+    await recordMachineActionAuthorized(fake.db, {
+      correlationId: 'dup-1',
+      userId: 'u',
+      sourceServerId: 's',
+      targetServerId: 't',
+      commandSha256: sha('dup_'),
+      commandLength: 3,
+      shell: 'exec',
+      now: 100,
+    });
+    // Enqueue a stale pending snapshot with same correlation_id in the same batch.
+    stageMachineExecAuditIntent(fake.db, {
+      correlationId: 'dup-1',
+      userId: 'u',
+      sourceServerId: 's',
+      targetServerId: 't',
+      commandSha256: sha('dup_'),
+      commandLength: 3,
+      shell: 'exec',
+      now: 90,
+    });
+    await flushMachineExecAuditBuffer(fake.db, { includePending: true });
+    expect(fake.executes).toHaveLength(1);
+    expect(fake.executes[0]!.params.length).toBe(18);
+    expect(fake.rowsByCorrelation.get('dup-1')?.outcome).toBe('authorized');
+  });
+
+  it('uses an unref() timer for periodic background flushes', async () => {
+    const sample = setTimeout(() => {}, 10_000);
+    const unrefSpy = vi.spyOn(Object.getPrototypeOf(sample), 'unref');
+    clearTimeout(sample);
+    try {
+      const fake = createFakeDb();
+      configureMachineExecAuditBufferForTests(fake.db, {
+        maxBatchSize: 100,
+        flushIntervalMs: 80,
+      });
+      await recordMachineActionAuthorized(fake.db, {
+        correlationId: 'timer-1',
+        userId: 'u',
+        sourceServerId: 's',
+        targetServerId: 't',
+        commandSha256: sha('timer_'),
+        commandLength: 4,
+        shell: 'exec',
+        now: 1000,
+      });
+      expect(fake.executes).toHaveLength(0);
+      expect(unrefSpy).toHaveBeenCalled();
+      await new Promise((resolve) => setTimeout(resolve, 160));
+      expect(fake.executes).toHaveLength(1);
+      expect(fake.rowsByCorrelation.get('timer-1')?.outcome).toBe('authorized');
+    } finally {
+      unrefSpy.mockRestore();
+    }
+  });
+
+  it('machineExecAuditIntentStore performs zero PG writes on record/settle while returning live admission/auth epochs', async () => {
+    const fake = createFakeDb({
+      onQueryOne: async (_sql, params) => {
+        const keys = params[0] as string[];
+        return { epoch: keys.includes('server:src-1') ? 7 : 3 };
+      },
+    });
+    configureMachineExecAuditBufferForTests(fake.db, { flushIntervalMs: 60_000 });
+
+    const epochs = await machineExecAuditIntentStore.record(fake.db, {
+      correlationId: 'exec-store-1',
+      userId: 'owner-1',
+      sourceServerId: 'src-1',
+      targetServerId: 'tgt-1',
+      shell: 'bash',
+      commandSha256: sha('cmd_'),
+      commandLengthBytes: 15,
+      accessSource: 'owner',
+      admissionScopeKeys: ['__global__', 'server:tgt-1'],
+      authScopeKeys: ['__global__', 'server:src-1'],
+    });
+    expect(epochs).toEqual({ admissionEpoch: 3, authEpoch: 7 });
+    // ZERO PG writes during record!
+    expect(fake.executes).toHaveLength(0);
+
+    await machineExecAuditIntentStore.settle(fake.db, 'exec-store-1', 'completed', {
+      exitCode: 0,
+      timedOut: false,
+      durationMs: 25,
+    });
+    // Still ZERO sync PG writes during settle!
+    expect(fake.executes).toHaveLength(0);
+
+    await flushMachineExecAuditBuffer(fake.db);
+    expect(fake.executes).toHaveLength(1);
+    expect(fake.rowsByCorrelation.get('exec-store-1')).toMatchObject({
+      outcome: 'completed',
+      exit_code: 0,
+      duration_ms: 25,
+      command_sha256: sha('cmd_'),
+    });
+  });
+});

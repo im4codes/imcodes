@@ -17,6 +17,7 @@ import { createMachineComputerUseRoutes, type ComputerUseDispatcher } from '../s
 import { admitMachineAction, issueSharedMachineAuthority } from '../src/share/shared-machine-authority.js';
 import { listControlledMachines, machinesRoutes } from '../src/routes/machines.js';
 import { resetMachineActionGateForTests } from '../src/security/machine-action-gate.js';
+import { flushMachineExecAuditBuffer } from '../src/security/machine-exec-audit.js';
 import { daemonPodRebalancer } from '../src/ws/daemon-pod-rebalance.js';
 import { SHARED_MACHINE_AUTHORITY_HEADER, SHARED_MACHINE_AUTHORITY_TYPE } from '../../shared/shared-machine-authority.js';
 import { MACHINE_ACTION, type MachineAction } from '../../shared/machine-access-policy.js';
@@ -439,6 +440,7 @@ describe('the exec switch and the kill switch', () => {
       });
       expect(response.status).toBe(403);
       expect(execCalls).toBe(0);
+      await flushMachineExecAuditBuffer(db);
       const audit = await db.queryOne<{ outcome: string }>(
         `SELECT outcome FROM machine_exec_audit WHERE target_server_id = $1 ORDER BY created_at DESC LIMIT 1`, [nodeId]);
       expect(audit?.outcome).toBe('not_dispatched');
@@ -455,6 +457,7 @@ describe('audit and rate limit', () => {
     await call('/api/machine/exec', actors.gMember!, { command: secretCommand });
     await call('/api/machine/exec', actors.pNo!, { command: secretCommand });
     await call('/api/machine/exec', actors.owner!, { command: secretCommand });
+    await flushMachineExecAuditBuffer(db);
     const rows = await db.query<Record<string, unknown>>(
       `SELECT * FROM machine_exec_audit WHERE target_server_id = $1 AND command_sha256 = $2 ORDER BY created_at`, [nodeId, sha(secretCommand)]);
     expect(rows.map((r) => [r.user_id, r.decision, r.reason ?? null, r.action])).toEqual([
@@ -483,6 +486,7 @@ describe('audit and rate limit', () => {
       if (response.status === 429) { limited += 1; expect(response.headers.get('retry-after')).toBeTruthy(); }
     }
     expect(limited).toBeGreaterThan(0);
+    await flushMachineExecAuditBuffer(db);
     const audited = await db.queryOne<{ n: string }>(
       `SELECT count(*) AS n FROM machine_exec_audit WHERE target_server_id = $1 AND reason = 'rate_limited'`, [nodeId]);
     expect(Number(audited!.n)).toBeGreaterThan(0);

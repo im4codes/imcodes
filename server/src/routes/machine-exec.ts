@@ -3,10 +3,7 @@ import { randomBytes, createHash } from 'node:crypto';
 import type { Env } from '../env.js';
 import type { Database } from '../db/client.js';
 import { resolveAuthCached, resolveAuthOutcomeFresh } from '../security/authorization.js';
-import {
-  createMachineExecAuditIntentWithEpoch,
-  updateMachineExecAuditResult,
-} from '../security/machine-exec-audit.js';
+import { settleMachineExecAuditIntent, stageMachineExecAuditIntent } from '../security/machine-exec-audit.js';
 import logger from '../util/logger.js';
 import { WsBridge } from '../ws/bridge.js';
 import { daemonPodRebalancer } from '../ws/daemon-pod-rebalance.js';
@@ -1101,16 +1098,13 @@ export function createMachineExecRoutes(
 }
 
 /**
- * Production intent store — the durable `machine_exec_audit` row IS the single
- * semantic audit record for an exec. `record` (fail-closed, throws) runs before
- * the socket send; `settle` updates the SAME correlation row with the truthful
- * outcome (a missing row on update is surfaced so the route logs it, but never
- * turns an already-dispatched command into a retry-safe 5xx).
+ * Production intent store — stages pending intent in memory (zero synchronous PG writes)
+ * and reads the live DB admission/auth epochs read-only to preserve cross-Pod revocation checks.
+ * `settle` merges the terminal outcome into one complete row queued for async batched INSERT.
  */
 export const machineExecAuditIntentStore: ExecIntentStore = {
-  record: (db, intent) => createMachineExecAuditIntentWithEpoch(
-    db,
-    {
+  record: async (db, intent) => {
+    stageMachineExecAuditIntent(db, {
       correlationId: intent.correlationId,
       userId: intent.userId,
       sourceServerId: intent.sourceServerId,
@@ -1122,17 +1116,28 @@ export const machineExecAuditIntentStore: ExecIntentStore = {
       action: MACHINE_ACTION.EXEC,
       ...(intent.delegatedActorUserId ? { delegatedActorUserId: intent.delegatedActorUserId } : {}),
       accessSource: intent.accessSource ?? null,
-    },
-    intent.admissionScopeKeys ?? scopeKeysForAdmissionCheck({
+    });
+    const admissionScopeKeys = intent.admissionScopeKeys ?? scopeKeysForAdmissionCheck({
       sourceServerId: intent.sourceServerId,
       targetServerId: intent.targetServerId,
       userId: intent.userId,
       delegatedActorUserId: intent.delegatedActorUserId,
-    }),
-    intent.authScopeKeys ?? [MACHINE_ADMISSION_DB_GLOBAL_SCOPE, `server:${intent.sourceServerId}`],
-  ),
+    });
+    if (admissionScopeKeys.length === 0) {
+      return { admissionEpoch: null, authEpoch: null };
+    }
+    const authScopeKeys = intent.authScopeKeys ?? [MACHINE_ADMISSION_DB_GLOBAL_SCOPE, `server:${intent.sourceServerId}`];
+    const [admissionEpoch, authEpoch] = await Promise.all([
+      readDbAdmissionEpoch(db, admissionScopeKeys),
+      readDbAdmissionEpoch(db, authScopeKeys),
+    ]);
+    return {
+      admissionEpoch: admissionEpoch === undefined ? undefined : admissionEpoch,
+      authEpoch: authEpoch === undefined ? undefined : authEpoch,
+    };
+  },
   settle: async (db, correlationId, outcome, result) => {
-    const updated = await updateMachineExecAuditResult(db, correlationId, {
+    const updated = settleMachineExecAuditIntent(db, correlationId, {
       outcome,
       exitCode: result.exitCode,
       timedOut: result.timedOut,

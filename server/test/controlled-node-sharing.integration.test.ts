@@ -12,6 +12,7 @@ import { createServer, createUser } from '../src/db/queries.js';
 import { createOrUpdateShare, setServerShareExecGrant } from '../src/db/tab-sharing.js';
 import { issueSharedMachineAuthorityForSession } from '../src/share/shared-machine-authority.js';
 import { invalidateMachineAdmissionCache } from '../src/share/machine-admission-cache.js';
+import { flushMachineExecAuditBuffer } from '../src/security/machine-exec-audit.js';
 import { machinesRoutes } from '../src/routes/machines.js';
 import { createMachineExecRoutes, machineExecAuditIntentStore } from '../src/routes/machine-exec.js';
 import { createMachineComputerUseRoutes } from '../src/routes/machine-computer-use.js';
@@ -1274,6 +1275,7 @@ describe('a shared-session participant reaches only the machines shared with the
       result: { requestId: 'exec', ok: true, exitCode: 0, stdout: 'ok', stderr: '', durationMs: 1 },
     }), machineExecAuditIntentStore));
     expect((await exec(audited as never, t.delegated, t.participantShared)).status).toBe(200);
+    await flushMachineExecAuditBuffer(db);
     const participantAllowed = await db.queryOne<{ user_id: string; delegated_actor_user_id: string | null; decision: string }>(
       `SELECT user_id, delegated_actor_user_id, decision FROM machine_exec_audit
        WHERE source_server_id = $1 AND target_server_id = $2 AND decision = 'allowed'
@@ -1290,6 +1292,7 @@ describe('a shared-session participant reaches only the machines shared with the
     expect(participantAudit).toEqual({ reason: null, outcome: 'completed' });
     // An unshared owner turn is audited as the owner (allowed), with no delegated actor.
     expect((await exec(audited as never, t.ownerTurn, t.participantShared)).status).toBe(200);
+    await flushMachineExecAuditBuffer(db);
     const allowed = await db.queryOne<{ user_id: string; delegated_actor_user_id: string | null; decision: string }>(
       `SELECT user_id, delegated_actor_user_id, decision FROM machine_exec_audit
         WHERE source_server_id = $1 AND target_server_id = $2 AND decision = 'allowed'`,
@@ -1298,6 +1301,7 @@ describe('a shared-session participant reaches only the machines shared with the
     expect(allowed).toEqual({ user_id: t.ownerId, delegated_actor_user_id: null, decision: 'allowed' });
     // A target that is not shared with the participant at all is refused as no_access, and that is audited too.
     expect((await exec(audited as never, t.delegated, t.unshared)).status).toBe(403);
+    await flushMachineExecAuditBuffer(db);
     expect(await db.queryOne<{ reason: string }>('SELECT reason FROM machine_exec_audit WHERE target_server_id = $1', [t.unshared]))
       .toEqual({ reason: 'no_access' });
   });

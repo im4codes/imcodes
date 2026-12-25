@@ -33,9 +33,9 @@ import {
 import { admitMachineAction } from '../share/shared-machine-authority.js';
 import { describeActionPayload, gateMachineAction } from '../security/machine-action-gate.js';
 import {
-  recordMachineActionAuthorized,
   recordMachineActionDenial,
-  updateMachineExecAuditResult,
+  settleMachineExecAuditIntent,
+  stageMachineExecAuditIntent,
   type MachineExecAuditResult,
 } from '../security/machine-exec-audit.js';
 import { logAudit } from '../security/audit.js';
@@ -98,14 +98,14 @@ export function computerUseRelayDeadlineMs(frame: Pick<ComputerUseFrame, 'tool' 
   return nodeTimeout + DEFAULT_RELAY_DEADLINE_BUFFER_MS;
 }
 
-async function settleExecAuditResultSafe(
+function settleExecAuditResultSafe(
   db: Database,
   targetServerId: string,
   correlationId: string,
   result: MachineExecAuditResult,
-): Promise<void> {
+): void {
   try {
-    const updated = await updateMachineExecAuditResult(db, correlationId, result);
+    const updated = settleMachineExecAuditIntent(db, correlationId, result);
     if (!updated) {
       logger.warn(
         { serverId: targetServerId, correlationId, outcome: result.outcome },
@@ -264,47 +264,44 @@ export function createMachineComputerUseRoutes(dispatcher?: ComputerUseDispatche
     }
     const requiresExecuteAudit = machineActionRequiresExecute(action);
     if (requiresExecuteAudit) {
-      // Recorded BEFORE it runs and fail closed, like exec: an action that cannot be audited does not run.
-      try {
-        await recordMachineActionAuthorized(c.env.DB, {
-          correlationId,
-          userId: auth.userId,
-          sourceServerId,
-          targetServerId: targetId,
-          ...payloadSummary,
-          shell: action,
-          now,
-          action,
-          ...(operational.delegatedActorUserId ? { delegatedActorUserId: operational.delegatedActorUserId } : {}),
-          accessSource: operational.target.access_source,
-        });
-      } catch (err) {
-        logger.error({ serverId: targetId, err }, 'Refusing computer use — durable audit could not be persisted');
-        return c.json(pre(COMPUTER_USE_HTTP_REASON.TARGET_UNAVAILABLE), 503);
-      }
-      // Kill switch: access is read again immediately before the dispatch.
-      const recheck = await admitMachineAction(c.env.DB, { ...admissionInput, now: Date.now() });
-      if (!recheck.ok) {
-        await settleExecAuditResultSafe(c.env.DB, targetId, correlationId, {
-          outcome: 'not_dispatched',
-          exitCode: null,
-          timedOut: false,
-          durationMs: 0,
-          now: Date.now(),
-        });
-        await recordActionDenialSafe(c.env.DB, {
-          correlationId: randomBytes(16).toString('hex'),
-          userId: auth.userId,
-          sourceServerId,
-          targetServerId: targetId,
-          action,
-          reason: recheck.reason,
-          ...payloadSummary,
-          ...(operational.delegatedActorUserId ? { delegatedActorUserId: operational.delegatedActorUserId } : {}),
-          accessSource: operational.target.access_source,
-          now: Date.now(),
-        });
-        if (isUnlockScreen) {
+      // Stage intent in memory (zero synchronous PG writes); settled into a single
+      // coalesced row for async batch insert on every exit, error, or completion path.
+      stageMachineExecAuditIntent(c.env.DB, {
+        correlationId,
+        userId: auth.userId,
+        sourceServerId,
+        targetServerId: targetId,
+        ...payloadSummary,
+        shell: action,
+        now,
+        action,
+        ...(operational.delegatedActorUserId ? { delegatedActorUserId: operational.delegatedActorUserId } : {}),
+        accessSource: operational.target.access_source,
+      });
+      // For sensitive unlock_screen actions, keep the authoritative pre-dispatch recheck
+      // (non-unlock actions have zero async gap between gateMachineAction and dispatch).
+      if (isUnlockScreen) {
+        const recheck = await admitMachineAction(c.env.DB, { ...admissionInput, now: Date.now() });
+        if (!recheck.ok) {
+          settleExecAuditResultSafe(c.env.DB, targetId, correlationId, {
+            outcome: 'not_dispatched',
+            exitCode: null,
+            timedOut: false,
+            durationMs: 0,
+            now: Date.now(),
+          });
+          await recordActionDenialSafe(c.env.DB, {
+            correlationId: randomBytes(16).toString('hex'),
+            userId: auth.userId,
+            sourceServerId,
+            targetServerId: targetId,
+            action,
+            reason: recheck.reason,
+            ...payloadSummary,
+            ...(operational.delegatedActorUserId ? { delegatedActorUserId: operational.delegatedActorUserId } : {}),
+            accessSource: operational.target.access_source,
+            now: Date.now(),
+          });
           const ip = (c.get('clientIp' as never) as string | undefined) ?? 'unknown';
           logAudit({
             userId: auth.userId,
@@ -312,17 +309,15 @@ export function createMachineComputerUseRoutes(dispatcher?: ComputerUseDispatche
             ip,
             details: { sourceServerId, targetServerId: targetId, reason: recheck.reason },
           }, c.env.DB).catch(() => {});
+          if (recheck.reason === MACHINE_DENIAL_REASON.TURN_AUTHORITY_INVALIDATED) {
+            c.header(AUTHORITY_DENIAL_HEADER, TURN_AUTHORITY_INVALIDATED_REASON);
+          }
+          return c.json(pre(recheck.reason === MACHINE_DENIAL_REASON.EXEC_DISABLED
+            ? COMPUTER_USE_HTTP_REASON.EXEC_DISABLED
+            : recheck.reason === MACHINE_DENIAL_REASON.TURN_AUTHORITY_INVALIDATED
+              ? COMPUTER_USE_HTTP_REASON.SCOPED_AUTH
+              : COMPUTER_USE_HTTP_REASON.TARGET_FORBIDDEN), 403);
         }
-        if (recheck.reason === MACHINE_DENIAL_REASON.TURN_AUTHORITY_INVALIDATED) {
-          c.header(AUTHORITY_DENIAL_HEADER, TURN_AUTHORITY_INVALIDATED_REASON);
-        }
-        return c.json(pre(recheck.reason === MACHINE_DENIAL_REASON.EXEC_DISABLED
-          ? COMPUTER_USE_HTTP_REASON.EXEC_DISABLED
-          : recheck.reason === MACHINE_DENIAL_REASON.TURN_AUTHORITY_INVALIDATED
-            ? COMPUTER_USE_HTTP_REASON.SCOPED_AUTH
-            : COMPUTER_USE_HTTP_REASON.TARGET_FORBIDDEN), 403);
-      }
-      if (isUnlockScreen) {
         const recheckHostAllowed = await isHostCliControlAutoUnlockEnabled(c.env.DB, sourceServerId);
         if (!recheckHostAllowed) {
           return denyUnlockScreen('host_auto_unlock_revoked', true);

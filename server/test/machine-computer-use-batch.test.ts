@@ -28,10 +28,16 @@ import {
   redactComputerUsePayloadForAudit,
   resetMachineActionGateForTests,
 } from '../src/security/machine-action-gate.js';
+import {
+  flushMachineExecAuditBuffer,
+  getMachineExecAuditBufferStats,
+  resetMachineExecAuditBuffersForTests,
+} from '../src/security/machine-exec-audit.js';
 
 describe('machine computer use OCU 2.0 gate & audit redaction', () => {
   beforeEach(() => {
     resetMachineActionGateForTests();
+    resetMachineExecAuditBuffersForTests();
     vi.clearAllMocks();
   });
 
@@ -158,15 +164,21 @@ describe('machine computer use OCU 2.0 gate & audit redaction', () => {
     });
     expect(r2.status).toBe(200);
 
-    expect(mockAdmitMachineAction).toHaveBeenCalledTimes(4);
+    // In-memory staging removes the post-gate async PG gap for non-unlock tools (1 admit per action).
+    expect(mockAdmitMachineAction).toHaveBeenCalledTimes(2);
     for (const call of mockAdmitMachineAction.mock.calls as Array<[unknown, { action: string }]>) {
       expect(call[1].action).toBe(MACHINE_ACTION.GUI_INPUT);
     }
 
+    // Zero synchronous PG writes on the hot path; coalesced rows are flushed together as 1 batched INSERT.
+    expect(auditParams.length).toBe(0);
+    await flushMachineExecAuditBuffer(mockDb);
+
     const serializedAudit = JSON.stringify(auditParams);
-    expect(insertSqlParams.length).toBe(2);
-    expect(updateSqlParams.length).toBe(2);
-    expect(auditParams.length).toBe(4);
+    expect(insertSqlParams.length).toBe(1);
+    expect(insertSqlParams[0]?.length).toBe(2 * 18);
+    expect(updateSqlParams.length).toBe(0);
+    expect(auditParams.length).toBe(1);
     expect(serializedAudit).not.toContain(desktopSecret);
     expect(serializedAudit).not.toContain(browserSecret);
     expect(serializedAudit).toContain(MACHINE_ACTION.GUI_INPUT);
@@ -183,7 +195,9 @@ describe('machine computer use OCU 2.0 gate & audit redaction', () => {
       }),
     });
     expect(r3.status).toBe(400);
-    expect(insertSqlParams.length).toBe(2);
-    expect(auditParams.length).toBe(4);
+    expect(getMachineExecAuditBufferStats(mockDb)).toMatchObject({ queued: 0, pending: 0 });
+    await flushMachineExecAuditBuffer(mockDb);
+    expect(insertSqlParams.length).toBe(1);
+    expect(auditParams.length).toBe(1);
   });
 });

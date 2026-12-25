@@ -65,6 +65,8 @@ vi.mock('../src/security/machine-exec-audit.js', () => ({
   recordMachineActionAuthorized: mockRecordAuthorized,
   recordMachineActionDenial: mockRecordDenial,
   updateMachineExecAuditResult: mockUpdateAuditResult,
+  stageMachineExecAuditIntent: mockRecordAuthorized,
+  settleMachineExecAuditIntent: mockUpdateAuditResult,
 }));
 
 vi.mock('../src/security/audit.js', () => ({
@@ -451,9 +453,9 @@ describe('POST /machine/computer-use unlock_screen triple gate & critical push',
       );
       expect(mockNotifyMcpAutoUnlock).not.toHaveBeenCalled();
 
-      // 4. updateMachineExecAuditResult returns false -> logs warning safely without breaking response
+      // 4. settleMachineExecAuditIntent returns false -> logs warning safely without breaking response
       vi.clearAllMocks();
-      mockUpdateAuditResult.mockResolvedValueOnce(false);
+      mockUpdateAuditResult.mockReturnValueOnce(false);
       const resWarn = await app.request('/?serverId=srv_target_1', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
