@@ -1528,9 +1528,22 @@ describe('global-task-mode server engine', () => {
     expect(Buffer.byteLength(raw1200ByteEventId, 'utf8')).toBe(1200);
     expect(maxToolUseId.length).toBe(512);
 
-    // 1. Producer notification: drops inline questionEventId, keeps 37-byte questionEventIdHash + exact 512-char toolUseId.
+    // 1. Producer notification on pod1 -> PG NOTIFY -> independent receiver pod2.
+    const pod1 = new GlobalTaskHub();
+    (pod1 as unknown as { pgListening: boolean }).pgListening = true;
+    const pod2 = new GlobalTaskHub();
+    const pod2Frames: GlobalTaskServerFrame[] = [];
+    const pod2Ws = {
+      readyState: WebSocket.OPEN,
+      send: vi.fn((data: string) => { pod2Frames.push(JSON.parse(data)); }),
+      on: vi.fn(),
+      once: vi.fn(),
+      close: vi.fn(),
+    } as unknown as WebSocket;
+    await pod2.handleConnection(pod2Ws, 'user-a', db);
+
     memDb.pgNotifies.length = 0;
-    await globalTaskHub.notifyPushNotification(db, {
+    await pod1.notifyPushNotification(db, {
       userId: 'user-a',
       eventId: 'evt_delivery_digest_only',
       questionEventId: raw1200ByteEventId,
@@ -1545,21 +1558,21 @@ describe('global-task-mode server engine', () => {
     });
     const notifPayload = memDb.pgNotifies.at(-1)!.payload;
     expect(Buffer.byteLength(notifPayload, 'utf8')).toBeLessThanOrEqual(GLOBAL_TASK_PG_NOTIFY_MAX_BYTES);
-    await globalTaskHub.handleNotifyPayload(notifPayload, db);
-    const notifFrame = userAFrames.find((f) => f.type === GLOBAL_TASK_MODE_MSG.NOTIFICATION) as Extract<GlobalTaskServerFrame, { type: typeof GLOBAL_TASK_MODE_MSG.NOTIFICATION }>;
+    pod2Frames.length = 0;
+    await pod2.handleNotifyPayload(notifPayload, db);
+    const notifFrame = pod2Frames.find((f) => f.type === GLOBAL_TASK_MODE_MSG.NOTIFICATION) as Extract<GlobalTaskServerFrame, { type: typeof GLOBAL_TASK_MODE_MSG.NOTIFICATION }>;
     expect(notifFrame.event.questionEventId).toBeUndefined();
     expect(notifFrame.event.questionEventIdHash).toMatch(/^qevt_[0-9a-f]{32}$/);
     expect(notifFrame.event.toolUseId).toBe(maxToolUseId);
 
-    // 2. Resolver frame: emits the exact same questionEventIdHash so both dual-ID and eventId-only match cleanly.
+    // 2. Resolver frame (1200B eventId-only, no toolUseId) replayed on independent pod2 must preserve questionEventIdHash!
     memDb.pgNotifies.length = 0;
-    await globalTaskHub.notifyAskAnswerResolved(db, {
+    await pod1.notifyAskAnswerResolved(db, {
       serverId: 'srv-a',
       ownerUserId: 'user-a',
       isPrivate: true,
       item: {
         sessionName: 'deck_proj_brain',
-        toolUseId: maxToolUseId,
         eventId: raw1200ByteEventId,
         disposition: 'answered',
         resolvedAt: 66667,
@@ -1567,23 +1580,69 @@ describe('global-task-mode server engine', () => {
     });
     const resolvedPayload = memDb.pgNotifies.at(-1)!.payload;
     expect(Buffer.byteLength(resolvedPayload, 'utf8')).toBeLessThanOrEqual(GLOBAL_TASK_PG_NOTIFY_MAX_BYTES);
-    await globalTaskHub.handleNotifyPayload(resolvedPayload, db);
-    const resolvedFrame = userAFrames.find((f) => f.type === ASK_ANSWER_RESOLVED_MSG) as Extract<GlobalTaskServerFrame, { type: typeof ASK_ANSWER_RESOLVED_MSG }>;
+    pod2Frames.length = 0;
+    await pod2.handleNotifyPayload(resolvedPayload, db);
+    const resolvedFrame = pod2Frames.find((f) => f.type === ASK_ANSWER_RESOLVED_MSG) as Extract<GlobalTaskServerFrame, { type: typeof ASK_ANSWER_RESOLVED_MSG }>;
     expect(resolvedFrame.questionEventIdHash).toBe(notifFrame.event.questionEventIdHash);
-
-    // Dual-ID matches; conflicting hash rejects; eventId-only (no toolUseId) matches via hash.
-    expect(matchesAskQuestionIdentity(
-      { toolUseId: notifFrame.event.toolUseId, questionEventIdHash: notifFrame.event.questionEventIdHash },
-      { toolUseId: resolvedFrame.toolUseId, eventId: resolvedFrame.eventId, questionEventIdHash: resolvedFrame.questionEventIdHash },
-    )).toBe(true);
-    expect(matchesAskQuestionIdentity(
-      { toolUseId: notifFrame.event.toolUseId, questionEventIdHash: notifFrame.event.questionEventIdHash },
-      { toolUseId: resolvedFrame.toolUseId, questionEventIdHash: 'qevt_00000000000000000000000000000000' },
-    )).toBe(false);
     expect(matchesAskQuestionIdentity(
       { questionEventIdHash: notifFrame.event.questionEventIdHash },
       { questionEventIdHash: resolvedFrame.questionEventIdHash },
     )).toBe(true);
+    expect(matchesAskQuestionIdentity(
+      { toolUseId: notifFrame.event.toolUseId, questionEventIdHash: notifFrame.event.questionEventIdHash },
+      { toolUseId: maxToolUseId, questionEventIdHash: 'qevt_00000000000000000000000000000000' },
+    )).toBe(false);
+
+    // 3. 5000-byte raw eventId (overflows PG NOTIFY 4000B even with answer omitted):
+    //    pod1 drops inline eventId and still emits PG NOTIFY with questionEventIdHash; pod2 delivers hash-only frame.
+    const raw5000ByteEventId = '超'.repeat(1700); // 5100 UTF-8 bytes
+    expect(Buffer.byteLength(raw5000ByteEventId, 'utf8')).toBeGreaterThan(GLOBAL_TASK_PG_NOTIFY_MAX_BYTES);
+    memDb.pgNotifies.length = 0;
+    await pod1.notifyPushNotification(db, {
+      userId: 'user-a',
+      eventId: 'evt_delivery_digest_5k',
+      questionEventId: raw5000ByteEventId,
+      title: 'Alpha Box · Huge Question',
+      body: 'Body',
+      notificationType: 'waiting_input',
+      serverId: 'srv-a',
+      session: 'deck_proj_brain',
+      eventType: 'ask.question',
+      ts: 66668,
+    });
+    const notif5kPayload = memDb.pgNotifies.at(-1)!.payload;
+    pod2Frames.length = 0;
+    await pod2.handleNotifyPayload(notif5kPayload, db);
+    const notif5kFrame = pod2Frames.find((f) => f.type === GLOBAL_TASK_MODE_MSG.NOTIFICATION) as Extract<GlobalTaskServerFrame, { type: typeof GLOBAL_TASK_MODE_MSG.NOTIFICATION }>;
+    expect(notif5kFrame.event.questionEventId).toBeUndefined();
+    expect(notif5kFrame.event.questionEventIdHash).toMatch(/^qevt_[0-9a-f]{32}$/);
+
+    memDb.pgNotifies.length = 0;
+    await pod1.notifyAskAnswerResolved(db, {
+      serverId: 'srv-a',
+      ownerUserId: 'user-a',
+      isPrivate: true,
+      item: {
+        sessionName: 'deck_proj_brain',
+        eventId: raw5000ByteEventId,
+        disposition: 'answered',
+        resolvedAt: 66669,
+      },
+    });
+    expect(memDb.pgNotifies).toHaveLength(1);
+    const resolved5kPayload = memDb.pgNotifies[0]!.payload;
+    expect(Buffer.byteLength(resolved5kPayload, 'utf8')).toBeLessThanOrEqual(GLOBAL_TASK_PG_NOTIFY_MAX_BYTES);
+    pod2Frames.length = 0;
+    await pod2.handleNotifyPayload(resolved5kPayload, db);
+    const resolved5kFrame = pod2Frames.find((f) => f.type === ASK_ANSWER_RESOLVED_MSG) as Extract<GlobalTaskServerFrame, { type: typeof ASK_ANSWER_RESOLVED_MSG }>;
+    expect(resolved5kFrame.eventId).toBeUndefined();
+    expect(resolved5kFrame.questionEventIdHash).toBe(notif5kFrame.event.questionEventIdHash);
+    expect(matchesAskQuestionIdentity(
+      { questionEventIdHash: notif5kFrame.event.questionEventIdHash },
+      { questionEventIdHash: resolved5kFrame.questionEventIdHash },
+    )).toBe(true);
+    await pod1.stop();
+    await pod2.stop();
   });
 
   it('round-trips startedAt and endedAt across fleet_snapshot, DB persistence, and legacy null rows', async () => {

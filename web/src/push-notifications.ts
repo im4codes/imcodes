@@ -1904,7 +1904,8 @@ export async function clearDeliveredAskQuestionNotifications(
   const session = typeof options.session === 'string' ? options.session.trim() : '';
   if (!serverId || !session) return 0;
   const hasSingleId = (typeof options.toolUseId === 'string' && options.toolUseId.trim().length > 0)
-    || (typeof options.eventId === 'string' && options.eventId.trim().length > 0);
+    || (typeof options.eventId === 'string' && options.eventId.trim().length > 0)
+    || (typeof options.questionEventIdHash === 'string' && options.questionEventIdHash.trim().length > 0);
   const hasKnownIds = Boolean(
     (options.toolUseIds && options.toolUseIds.size > 0)
     || (options.eventIds && options.eventIds.size > 0),

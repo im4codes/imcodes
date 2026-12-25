@@ -1394,6 +1394,50 @@ describe('AskQuestion cross-device sync (App, timeline helpers, WsClient)', () =
     expect(dismissCtxRef.current?.closedQuestions?.has(cardKey)).not.toBe(true);
     expect(dismissCtxRef.current?.submittedAnswers?.has(cardKey)).not.toBe(true);
   });
+
+  it('clears desktop and foreground notifications for hash-only ask.answer.resolved without writing a no-id cardKey', async () => {
+    nativeState.isNative = true;
+    nativeState.platform = 'ios';
+    clearDeliveredAskNotificationsSpy.mockClear();
+    dismissResolvedAskSpy.mockClear();
+    closeDesktopAskNotificationSpy.mockClear();
+    globalTaskAskResolvedListeners.clear();
+
+    render(<App />);
+    await waitFor(() => expect(globalTaskAskResolvedListeners.size).toBeGreaterThan(0));
+
+    const hashOnly = 'qevt_1234567890abcdef1234567890abcdef';
+    act(() => {
+      for (const listener of [...globalTaskAskResolvedListeners]) {
+        listener({
+          type: ASK_ANSWER_RESOLVED_MSG,
+          serverId: 'srv-a',
+          sessionName: 'deck_a_brain',
+          questionEventIdHash: hashOnly,
+          disposition: 'answered',
+          resolvedAt: Date.now(),
+        });
+      }
+    });
+
+    await waitFor(() => {
+      expect(clearDeliveredAskNotificationsSpy).toHaveBeenCalledWith({
+        serverId: 'srv-a',
+        session: 'deck_a_brain',
+        questionEventIdHash: hashOnly,
+      });
+    });
+    expect(closeDesktopAskNotificationSpy).toHaveBeenCalledWith({
+      serverId: 'srv-a',
+      session: 'deck_a_brain',
+      questionEventIdHash: hashOnly,
+    });
+    expect(dismissResolvedAskSpy).not.toHaveBeenCalled();
+
+    const noIdCardKey = getPendingQuestionKey('deck_a_brain', '', undefined);
+    expect(dismissCtxRef.current?.closedQuestions?.has(noIdCardKey)).not.toBe(true);
+    expect(loadPersistedAskDismissals(buildAskQuestionDismissScope('user-a', 'srv-a')).has(noIdCardKey)).toBe(false);
+  });
 });
 
 describe('find-pending-question & WsClient cross-device helpers', () => {

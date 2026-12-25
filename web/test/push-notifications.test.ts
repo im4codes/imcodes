@@ -2431,4 +2431,43 @@ describe('clearDeliveredAskQuestionNotifications', () => {
     await init3;
     expect(isPushSupported()).toBe(false);
   });
+
+  it('clearDeliveredAskQuestionNotifications removes matching delivered notification for hash-only requests without inline eventId/toolUseId', async () => {
+    (globalThis as Record<string, unknown>).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+    };
+    const hashA = 'qevt_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    const hashB = 'qevt_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+    const matchingItem = {
+      id: 'n-match',
+      data: {
+        type: 'ask.question',
+        serverId: 'srv-a',
+        session: 'deck_proj_brain',
+        questionEventIdHash: hashA,
+      },
+    };
+    const otherItem = {
+      id: 'n-other',
+      data: {
+        type: 'ask.question',
+        serverId: 'srv-a',
+        session: 'deck_proj_brain',
+        questionEventIdHash: hashB,
+      },
+    };
+    pushGetDeliveredNotificationsMock.mockReset().mockResolvedValue({ notifications: [matchingItem, otherItem] });
+    pushRemoveDeliveredNotificationsMock.mockReset().mockResolvedValue(undefined);
+
+    const { clearDeliveredAskQuestionNotifications } = await import('../src/push-notifications.js');
+    const removedCount = await clearDeliveredAskQuestionNotifications({
+      serverId: 'srv-a',
+      session: 'deck_proj_brain',
+      questionEventIdHash: hashA,
+    });
+    expect(removedCount).toBe(1);
+    expect(pushGetDeliveredNotificationsMock).toHaveBeenCalledTimes(1);
+    expect(pushRemoveDeliveredNotificationsMock).toHaveBeenCalledWith({ notifications: [matchingItem] });
+  });
 });

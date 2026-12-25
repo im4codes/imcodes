@@ -2304,7 +2304,12 @@ export class GlobalTaskHub {
     const eventId = typeof input.item?.eventId === 'string' && input.item.eventId.trim()
       ? input.item.eventId.trim()
       : undefined;
-    if (!serverId || !sessionName || !resolveAskQuestionKey(toolUseId, eventId)) return;
+    const encodedEventId = encodeAskQuestionEventIdFields(eventId);
+    const inputQuestionEventIdHash = typeof input.item?.questionEventIdHash === 'string' && input.item.questionEventIdHash.trim()
+      ? input.item.questionEventIdHash.trim()
+      : undefined;
+    const questionEventIdHash = inputQuestionEventIdHash ?? encodedEventId.questionEventIdHash;
+    if (!serverId || !sessionName || !resolveAskQuestionKey(toolUseId, eventId ?? questionEventIdHash)) return;
 
     const ownerUserId = typeof input.ownerUserId === 'string' && input.ownerUserId.trim()
       ? input.ownerUserId.trim()
@@ -2318,13 +2323,6 @@ export class GlobalTaskHub {
       ? input.item.answer
       : undefined;
 
-    const rawEventId = typeof input.item.eventId === 'string' && input.item.eventId.trim()
-      ? input.item.eventId.trim()
-      : undefined;
-    const encodedEventId = encodeAskQuestionEventIdFields(rawEventId);
-    const questionEventIdHash = typeof input.item.questionEventIdHash === 'string' && input.item.questionEventIdHash.trim()
-      ? input.item.questionEventIdHash.trim()
-      : encodedEventId.questionEventIdHash;
     const baseItem: AskAnswerResolvedItem = {
       sessionName,
       ...(toolUseId ? { toolUseId } : {}),
@@ -2355,6 +2353,20 @@ export class GlobalTaskHub {
       // Omit `answer` entirely while keeping all locating metadata intact.
       notifyEnvelope = baseEnvelope;
       notifyJson = JSON.stringify(baseEnvelope);
+    }
+    if (
+      utf8Encoder.encode(notifyJson).length > GLOBAL_TASK_PG_NOTIFY_MAX_BYTES
+      && baseItem.eventId
+      && questionEventIdHash
+    ) {
+      // When the raw eventId itself overflows PG NOTIFY even without `answer`, drop inline `eventId`
+      // and keep the bounded 37-byte `questionEventIdHash` so cross-pod cleanup still fires.
+      const { eventId: _oversizedEventId, ...compactBaseItem } = baseItem;
+      notifyEnvelope = {
+        ...baseEnvelope,
+        item: { ...compactBaseItem, questionEventIdHash },
+      };
+      notifyJson = JSON.stringify(notifyEnvelope);
     }
 
     const activeDb = db ?? this.db ?? null;
@@ -2595,7 +2607,11 @@ export class GlobalTaskHub {
       const eventId = typeof parsed.item.eventId === 'string' && parsed.item.eventId.trim()
         ? parsed.item.eventId.trim()
         : undefined;
-      if (!sessionName || !resolveAskQuestionKey(toolUseId, eventId)) return;
+      const encodedEventId = encodeAskQuestionEventIdFields(eventId);
+      const questionEventIdHash = typeof parsed.item.questionEventIdHash === 'string' && parsed.item.questionEventIdHash.trim()
+        ? parsed.item.questionEventIdHash.trim()
+        : encodedEventId.questionEventIdHash;
+      if (!sessionName || !resolveAskQuestionKey(toolUseId, eventId ?? questionEventIdHash)) return;
       await this.broadcastAskAnswerResolved({
         kind: 'ask_answer_resolved',
         serverId: parsed.serverId,
@@ -2607,6 +2623,7 @@ export class GlobalTaskHub {
           sessionName,
           ...(toolUseId ? { toolUseId } : {}),
           ...(eventId ? { eventId } : {}),
+          ...(questionEventIdHash ? { questionEventIdHash } : {}),
           ...(typeof parsed.item.answer === 'string' && parsed.item.answer.length > 0
             ? { answer: parsed.item.answer }
             : {}),
