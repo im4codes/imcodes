@@ -144,6 +144,22 @@ describe('classifyCompressionError — model-unavailable CONFIG_ERROR is permane
     expect(classifyCompressionError(toolParamUnsupported)).toEqual({ retryable: true, code: 'transient' });
     expect(isModelUnavailableForFallback(toolParamUnsupported)).toBe(false);
 
+    // Structured model-unavailable errors with dotted/quoted/slashed model IDs MUST classify as model errors.
+    expect(classifyCompressionError({ code: 'CONFIG_ERROR', message: 'Model gemini-3.8-flash-low is unavailable' }))
+      .toEqual({ retryable: false, code: 'model' });
+    expect(classifyCompressionError({ code: 'CONFIG_ERROR', message: 'Model gpt-5.4-mini is unavailable' }))
+      .toEqual({ retryable: false, code: 'model' });
+    expect(classifyCompressionError({ code: 'CONFIG_ERROR', message: "Model 'opencode/big-pickle.v2' is not found" }))
+      .toEqual({ retryable: false, code: 'model' });
+    expect(classifyCompressionError({ code: 'CONFIG_ERROR', message: 'Model "claude-3.5-sonnet" is not supported' }))
+      .toEqual({ retryable: false, code: 'model' });
+    expect(classifyCompressionError({ code: 'model_not_found', message: 'There is an issue with the selected model' }))
+      .toEqual({ retryable: false, code: 'model' });
+    expect(classifyCompressionError({ code: 'authentication_failed', message: 'Please sign in' }))
+      .toEqual({ retryable: false, code: 'auth' });
+    expect(classifyCompressionError({ code: 'rate_limit', message: 'Slow down' }))
+      .toEqual({ retryable: false, code: 'quota' });
+
     // Structured ProviderError objects (without Error wrapper) must classify accurately.
     expect(classifyCompressionError({ code: 'AUTH_FAILED', message: 'Antigravity authentication is required.' }))
       .toEqual({ retryable: false, code: 'auth' });

@@ -794,4 +794,164 @@ describe('summary-compressor — agy-sdk model-unavailable bounded fallback', ()
     expect(queryMock).toHaveBeenCalledTimes(1);
     expect(ensureProviderConnectedMock).not.toHaveBeenCalled();
   });
+
+  it('auditor: handles Claude stream-yielded assistant.error and result.is_error without returning diagnostic text as summary', async () => {
+    const { compressWithSdk, resetFailureTracking } = await import('../../src/context/summary-compressor.js');
+
+    // 1. assistant.error = 'model_not_found' + result.is_error = true -> swaps once via supportedModels() and succeeds
+    resetFailureTracking();
+    queryMock.mockReset();
+    let call1 = 0;
+    queryMock.mockImplementation((arg: { options?: { model?: string } }) => {
+      call1 += 1;
+      const isFirst = call1 === 1;
+      expect(arg.options?.model).toBe(isFirst ? 'claude-retired-1' : 'claude-haiku-4-5');
+      const gen = (async function* () {
+        if (isFirst) {
+          yield {
+            type: 'assistant',
+            error: 'model_not_found',
+            message: { content: [{ type: 'text', text: 'There is an issue with the selected model.' }] },
+          };
+          yield { type: 'result', subtype: 'error_during_execution', is_error: true, errors: [] };
+          return;
+        }
+        yield {
+          type: 'assistant',
+          message: { content: [{ type: 'text', text: '## Problem\nNormal summary mentioning model_not_found.' }] },
+        };
+        yield { type: 'result', subtype: 'success', is_error: false };
+      })() as AsyncGenerator<unknown> & { close: () => void; supportedModels: () => Promise<Array<{ value: string }>> };
+      gen.close = vi.fn();
+      gen.supportedModels = vi.fn().mockResolvedValue([
+        { value: 'claude-opus-4-7' },
+        { value: 'claude-haiku-4-5' },
+      ]);
+      return gen;
+    });
+
+    const recoveredFromAssistantErr = await compressWithSdk({
+      events: makeEvents('claude-stream-model-not-found'),
+      modelConfig: {
+        modelSelectionMode: 'manual',
+        primaryContextBackend: 'claude-code-sdk',
+        primaryContextModel: 'claude-retired-1',
+      } as ContextModelConfig,
+    });
+    expect(recoveredFromAssistantErr.fromSdk).toBe(true);
+    expect(recoveredFromAssistantErr.model).toBe('claude-haiku-4-5');
+    expect(recoveredFromAssistantErr.summary).toContain('Normal summary mentioning model_not_found');
+    expect(queryMock).toHaveBeenCalledTimes(2);
+
+    // 2. assistant.error = 'authentication_failed' + result.is_error = true -> auth error, 1 attempt, no supportedModels()
+    resetFailureTracking();
+    queryMock.mockReset();
+    const authSupportedModels = vi.fn();
+    queryMock.mockImplementation(() => {
+      const gen = (async function* () {
+        yield {
+          type: 'assistant',
+          error: 'authentication_failed',
+          message: { content: [{ type: 'text', text: 'Invalid API key · Please run /login' }] },
+        };
+        yield { type: 'result', subtype: 'error_during_execution', is_error: true, errors: [] };
+      })() as AsyncGenerator<unknown> & { close: () => void; supportedModels: () => Promise<Array<{ value: string }>> };
+      gen.close = vi.fn();
+      gen.supportedModels = authSupportedModels;
+      return gen;
+    });
+
+    const authFail = await compressWithSdk({
+      events: makeEvents('claude-stream-auth-failed'),
+      modelConfig: {
+        modelSelectionMode: 'manual',
+        primaryContextBackend: 'claude-code-sdk',
+        primaryContextModel: 'claude-retired-1',
+      } as ContextModelConfig,
+    });
+    expect(authFail.fromSdk).toBe(false);
+    expect(authFail.errorCode).toBe('auth');
+    expect(queryMock).toHaveBeenCalledTimes(1);
+    expect(authSupportedModels).not.toHaveBeenCalled();
+
+    // 3. result.is_error = true with errors: ['model not found: claude-retired-1'] only -> single fallback, not 3x empty_response
+    resetFailureTracking();
+    queryMock.mockReset();
+    let call3 = 0;
+    queryMock.mockImplementation((arg: { options?: { model?: string } }) => {
+      call3 += 1;
+      const isFirst = call3 === 1;
+      expect(arg.options?.model).toBe(isFirst ? 'claude-retired-1' : 'claude-haiku-4-5');
+      const gen = (async function* () {
+        if (isFirst) {
+          yield {
+            type: 'result',
+            subtype: 'error_during_execution',
+            is_error: true,
+            errors: ['model not found: claude-retired-1'],
+          };
+          return;
+        }
+        yield {
+          type: 'assistant',
+          message: { content: [{ type: 'text', text: '## Problem\nRecovered from result error.' }] },
+        };
+        yield { type: 'result', subtype: 'success', is_error: false };
+      })() as AsyncGenerator<unknown> & { close: () => void; supportedModels: () => Promise<Array<{ value: string }>> };
+      gen.close = vi.fn();
+      gen.supportedModels = vi.fn().mockResolvedValue([
+        { value: 'claude-opus-4-7' },
+        { value: 'claude-haiku-4-5' },
+      ]);
+      return gen;
+    });
+
+    const recoveredFromResultErr = await compressWithSdk({
+      events: makeEvents('claude-result-is-error'),
+      modelConfig: {
+        modelSelectionMode: 'manual',
+        primaryContextBackend: 'claude-code-sdk',
+        primaryContextModel: 'claude-retired-1',
+      } as ContextModelConfig,
+    });
+    expect(recoveredFromResultErr.fromSdk).toBe(true);
+    expect(recoveredFromResultErr.model).toBe('claude-haiku-4-5');
+    expect(queryMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('auditor: dotted model ID CONFIG_ERROR (gemini-3.8-flash-low, gpt-5.4-mini) triggers single live fallback', async () => {
+    const { compressWithSdk, resetFailureTracking, shutdownCompressionProvider } = await import('../../src/context/summary-compressor.js');
+
+    for (const badModel of ['gemini-3.8-flash-low', 'gpt-5.4-mini']) {
+      resetFailureTracking();
+      await shutdownCompressionProvider();
+      const fake = createFakeProvider({
+        cachedCatalog: null,
+        liveCatalog: {
+          models: [{ id: DEFAULT_AGY_CONTEXT_MODEL }],
+          defaultModel: DEFAULT_AGY_CONTEXT_MODEL,
+          isAuthenticated: true,
+          modelCatalogSource: 'live',
+        },
+      });
+      fake.send.mockImplementation(async (sid: string) => {
+        if (fake.sessionModels.get(sid) === badModel) {
+          throw { code: 'CONFIG_ERROR', message: `Model ${badModel} is unavailable` };
+        }
+        queueMicrotask(() => fake.emitComplete(sid, '## Problem\nDotted ID recovered.'));
+      });
+      ensureProviderConnectedMock.mockResolvedValue(fake.provider);
+
+      const res = await compressWithSdk({
+        events: makeEvents(`dotted-${badModel}`),
+        modelConfig: {
+          primaryContextBackend: 'agy-sdk',
+          primaryContextModel: badModel,
+        } as ContextModelConfig,
+      });
+      expect(res.fromSdk).toBe(true);
+      expect(res.model).toBe(DEFAULT_AGY_CONTEXT_MODEL);
+      expect(fake.listModels).toHaveBeenCalledTimes(1);
+    }
+  });
 });

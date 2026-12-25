@@ -610,7 +610,6 @@ export class ClaudeCodeSdkProvider implements TransportProvider, InteractiveQues
     return {
       models: models.map((id) => ({ id })),
       defaultModel: models.includes(DEFAULT_CLAUDE_CODE_MODEL_ID) ? DEFAULT_CLAUDE_CODE_MODEL_ID : models[0],
-      modelCatalogSource: 'static-fallback',
       isAuthenticated: auth.authenticated && auth.reusable,
       ...(!(auth.authenticated && auth.reusable) ? { error: `Claude local auth unavailable: ${auth.reason ?? 'unknown reason'}` } : {}),
       ...(cfg.planLabel ? {} : {}), // planLabel lives in session-info, not model list

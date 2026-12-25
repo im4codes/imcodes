@@ -235,6 +235,11 @@ function classifyCompressionError(err: unknown): CompressionErrorClassification 
   if (
     errCode === 'auth_failed'
     || errCode === 'auth_error'
+    || errCode === 'authentication_failed'
+    || errCode === 'oauth_org_not_allowed'
+    || errCode === 'account_on_hold'
+    || errCode === 'verification_required'
+    || errCode === 'cloud_credential_error'
     || errCode === 'unauthorized'
     || errCode === 'forbidden'
     || msg.includes('invalid api key')
@@ -260,6 +265,8 @@ function classifyCompressionError(err: unknown): CompressionErrorClassification 
   }
   if (
     errCode === 'rate_limited'
+    || errCode === 'rate_limit'
+    || errCode === 'billing_error'
     || errCode === 'quota_exceeded'
     || errCode === 'quota_error'
     || combined.includes('quota')
@@ -313,6 +320,7 @@ function classifyCompressionError(err: unknown): CompressionErrorClassification 
   }
   if (
     combined.includes('compression_proxy_unavailable')
+    || errCode === 'model_not_found'
     || msg.includes('model not found')
     || msg.includes('model is not found')
     || msg.includes('model is unavailable')
@@ -325,6 +333,7 @@ function classifyCompressionError(err: unknown): CompressionErrorClassification 
     || msg.includes('unknown model')
     || msg.includes('no such model')
     || (msg.includes('does not exist') && /\bmodel\b/.test(msg))
+    || /\bmodel\s+['"`]?[a-z0-9][a-z0-9._/:@-]{0,127}['"`]?\s+(?:is\s+)?(?:unavailable|not available|not supported|unsupported|invalid|unknown|not found|retired|deprecated|does not exist)\b/.test(msg)
     || /\bselected\s+.+\s+model\s+(?:is\s+)?(?:unavailable|not supported|unsupported|invalid|not found)\b/.test(msg)
     || /\bmodel\b[^.\n]{0,32}\b(?:unavailable|not available|not supported|unsupported|invalid|unknown|not found|retired|deprecated)\b/.test(msg)
   ) {
@@ -1451,6 +1460,8 @@ async function sendViaSdkQuery(
   delete process.env.CLAUDECODE;
   try {
     let result = '';
+    let assistantError: { code: string; detail: string } | undefined;
+    let resultError: { code: string; detail: string } | undefined;
     const pathToClaudeCodeExecutable = resolveClaudeCodePathForSdk();
     stream = query({
       prompt: systemPrompt + '\n\n' + prompt,
@@ -1465,20 +1476,50 @@ async function sendViaSdkQuery(
       },
     }) as ClaudeSdkQueryStream;
     for await (const msg of stream) {
-      if (typeof msg === 'object' && msg && 'type' in msg && msg.type === 'assistant') {
-        const content = (msg as { message?: { content?: unknown } }).message?.content;
+      if (typeof msg !== 'object' || !msg || !('type' in msg)) continue;
+      if (msg.type === 'assistant') {
+        const assistantMsg = msg as { error?: unknown; message?: { content?: unknown } };
+        const content = assistantMsg.message?.content;
+        let chunk = '';
         if (Array.isArray(content)) {
           for (const block of content) {
             if (typeof block === 'object' && block && 'type' in block && block.type === 'text' && 'text' in block) {
-              result += String(block.text);
+              chunk += String(block.text);
             }
           }
         } else if (typeof content === 'string') {
-          result += content;
+          chunk += content;
+        }
+        const rawErr = typeof assistantMsg.error === 'string' ? assistantMsg.error.trim() : '';
+        if (rawErr && rawErr !== 'max_output_tokens') {
+          assistantError = { code: rawErr, detail: chunk.trim() || rawErr };
+          continue;
+        }
+        result += chunk;
+      } else if (msg.type === 'result') {
+        const resMsg = msg as { is_error?: unknown; subtype?: unknown; errors?: unknown };
+        const isErrorResult = resMsg.is_error === true
+          || (typeof resMsg.subtype === 'string' && resMsg.subtype.startsWith('error_'));
+        if (isErrorResult) {
+          const errorsList = Array.isArray(resMsg.errors)
+            ? resMsg.errors.filter((entry): entry is string => typeof entry === 'string' && entry.trim().length > 0)
+            : [];
+          const subtypeCode = typeof resMsg.subtype === 'string' && resMsg.subtype.trim()
+            ? resMsg.subtype.trim()
+            : 'sdk_error';
+          resultError = {
+            code: assistantError?.code ?? subtypeCode,
+            detail: errorsList.join('; ') || assistantError?.detail || 'Claude SDK query failed',
+          };
         }
       }
     }
     if (timedOut) throw new Error(`Compression timed out after ${compressionTimeoutMs}ms`);
+    if (assistantError || resultError) {
+      const errorCode = assistantError?.code ?? resultError?.code ?? 'sdk_error';
+      const errorDetail = resultError?.detail || assistantError?.detail || 'Claude SDK query failed';
+      throw Object.assign(new Error(errorDetail), { code: errorCode });
+    }
     if (!result.trim()) throw new Error('SDK returned empty response');
     return result.trim();
   } catch (err) {
