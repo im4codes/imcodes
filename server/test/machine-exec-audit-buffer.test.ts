@@ -1250,4 +1250,130 @@ describe('machine_exec_audit async batch buffer', () => {
     await expect(db.executeWithTimeout('INSERT INTO t VALUES (5)', [], 100)).resolves.toEqual({ changes: 1 });
     expect(connectCalls).toBe(3);
   });
+
+  it('waits out a retry cooldown that fits inside shutdown budget before closing the DB (auditor counterexample)', async () => {
+    const events: string[] = [];
+    const persisted = new Map<string, string>();
+    let attempt = 0;
+    const fakePool = {
+      connect: async () => ({
+        connection: { stream: { destroy: () => {} } },
+        query: async (sql: string, params: unknown[] = []) => {
+          if (/^\s*(SET|RESET)\s+statement_timeout/i.test(sql)) {
+            return { rowCount: 0 };
+          }
+          attempt += 1;
+          if (attempt === 1) {
+            events.push('write_conn_drop');
+            throw new Error('Connection terminated unexpectedly');
+          }
+          events.push('write_ok');
+          const rowCount = params.length / 18;
+          for (let i = 0; i < rowCount; i += 1) {
+            persisted.set(String(params[i * 18]), String(params[i * 18 + 7]));
+          }
+          return { rowCount };
+        },
+        release: () => {},
+      }),
+      end: async () => {
+        events.push('db_close');
+      },
+    };
+    const pooledDb = new RealDatabase(fakePool as never, fakePool as never, false);
+    configureMachineExecAuditBufferForTests(pooledDb, {
+      maxBatchSize: 10,
+      flushIntervalMs: 60_000,
+      // default serverStatementTimeoutMs = 72ms, cooldown = 122ms (< 1000ms shutdown budget)
+      writeAttemptTimeoutMs: 120,
+    });
+
+    await recordMachineActionAuthorized(pooledDb, {
+      correlationId: 'sd-done-1',
+      userId: 'u',
+      sourceServerId: 's',
+      targetServerId: 't',
+      commandSha256: sha('sdd_'),
+      commandLength: 2,
+      shell: 'exec',
+      now: 1000,
+    });
+    // First flush fails with unconfirmed post-send disconnect -> sets ~122ms cooldown.
+    await flushMachineExecAuditBuffer(pooledDb);
+    expect(persisted.size).toBe(0);
+    expect(attempt).toBe(1);
+
+    // Stage an in-flight pending intent before shutdown.
+    stageMachineExecAuditIntent(pooledDb, {
+      correlationId: 'sd-pend-1',
+      userId: 'u',
+      sourceServerId: 's',
+      targetServerId: 't',
+      commandSha256: sha('sdp_'),
+      commandLength: 2,
+      shell: 'sh',
+      now: 1001,
+    });
+
+    const shutdownStarted = Date.now();
+    await shutdownMachineExecAuditAndDatabase(pooledDb, {
+      auditTimeoutMs: 1_000,
+      dbCloseTimeoutMs: 500,
+    });
+    expect(Date.now() - shutdownStarted).toBeLessThan(600);
+
+    expect(persisted.get('sd-done-1')).toBe('authorized');
+    expect(persisted.get('sd-pend-1')).toBe('pending');
+    expect(getMachineExecAuditBufferStats(pooledDb)).toMatchObject({ queued: 0 });
+    expect(events).toEqual(['write_conn_drop', 'write_ok', 'write_ok', 'db_close']);
+  });
+
+  it('does not wait past shutdown budget when retry cooldown exceeds auditTimeoutMs', async () => {
+    let closed = false;
+    let attempts = 0;
+    const fakePool = {
+      connect: async () => ({
+        connection: { stream: { destroy: () => {} } },
+        query: async (sql: string) => {
+          if (/^\s*(SET|RESET)\s+statement_timeout/i.test(sql)) {
+            return { rowCount: 0 };
+          }
+          attempts += 1;
+          throw new Error('Connection terminated unexpectedly');
+        },
+        release: () => {},
+      }),
+      end: async () => {
+        closed = true;
+      },
+    };
+    const pooledDb = new RealDatabase(fakePool as never, fakePool as never, false);
+    configureMachineExecAuditBufferForTests(pooledDb, {
+      maxBatchSize: 10,
+      flushIntervalMs: 60_000,
+      // serverStatementTimeoutMs = 3_000ms -> cooldown = 3_050ms (> 80ms shutdown budget)
+      writeAttemptTimeoutMs: 5_000,
+    });
+    await recordMachineActionAuthorized(pooledDb, {
+      correlationId: 'sd-long-cool',
+      userId: 'u',
+      sourceServerId: 's',
+      targetServerId: 't',
+      commandSha256: sha('sdl_'),
+      commandLength: 2,
+      shell: 'exec',
+      now: 1000,
+    });
+    await flushMachineExecAuditBuffer(pooledDb);
+    expect(attempts).toBe(1);
+
+    const started = Date.now();
+    await shutdownMachineExecAuditAndDatabase(pooledDb, {
+      auditTimeoutMs: 80,
+      dbCloseTimeoutMs: 200,
+    });
+    expect(Date.now() - started).toBeLessThan(500);
+    expect(attempts).toBe(1);
+    expect(closed).toBe(true);
+  });
 });

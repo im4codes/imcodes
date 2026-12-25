@@ -772,7 +772,10 @@ class AuditWriteBuffer {
     return flushFailed;
   }
 
-  flush(options?: { includePending?: boolean; timeoutMs?: number }): Promise<void> {
+  flush(options?: { includePending?: boolean; timeoutMs?: number; waitForCooldown?: boolean }): Promise<void> {
+    if (options?.waitForCooldown) {
+      return this.flushWithCooldownBudget(options);
+    }
     const includePending = Boolean(options?.includePending);
     this.sweepStalePending(Date.now());
     if (this.activeUnboundedWrite !== null) {
@@ -798,6 +801,83 @@ class AuditWriteBuffer {
       this.startFlushRunner();
     }
     return this.waitForCurrentFlush(options?.timeoutMs);
+  }
+
+  /**
+   * Shutdown-safe flush: waits out any retry cooldown that fits inside the remaining
+   * budget, then drains queued + pending rows via the same single-flight runner before
+   * returning so `db.close()` never tears down the pool prematurely. If the cooldown
+   * exceeds the budget or a non-cooldown failure occurs, exits cleanly within deadline.
+   */
+  private async flushWithCooldownBudget(options: {
+    includePending?: boolean;
+    timeoutMs?: number;
+  }): Promise<void> {
+    const includePending = Boolean(options.includePending);
+    const timeoutMs = options.timeoutMs ?? MACHINE_EXEC_AUDIT_SHUTDOWN_TIMEOUT_MS;
+    const deadline = Date.now() + Math.max(0, timeoutMs);
+
+    while (this.dbRef.deref()) {
+      this.sweepStalePending(Date.now());
+      const hasWork = this.queue.length > 0 || (includePending && this.pendingIntents.size > 0);
+      if (!hasWork && this.inFlightFlush === null && this.activeUnboundedWrite === null) {
+        this.clearTimer();
+        return;
+      }
+
+      if (this.activeUnboundedWrite !== null) {
+        const remaining = Math.max(0, deadline - Date.now());
+        if (remaining === 0) return;
+        await this.waitForCurrentFlush(remaining);
+        if (this.activeUnboundedWrite !== null) return;
+        continue;
+      }
+
+      if (this.inFlightFlush !== null) {
+        const remaining = Math.max(0, deadline - Date.now());
+        if (remaining === 0) return;
+        await this.waitForCurrentFlush(remaining);
+        if (this.inFlightFlush !== null) return;
+        continue;
+      }
+
+      const now = Date.now();
+      if (now < this.retryNotBeforeMs) {
+        const remainingCooldown = this.retryNotBeforeMs - now;
+        const remainingBudget = deadline - now;
+        if (remainingCooldown >= remainingBudget) {
+          this.scheduleTimer();
+          return;
+        }
+        await new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, remainingCooldown);
+          t.unref?.();
+        });
+        continue;
+      }
+
+      const remaining = Math.max(0, deadline - Date.now());
+      if (remaining === 0) return;
+      const failedBefore = this.failedFlushCount;
+      this.upgradeRequestedMode('all', includePending);
+      this.startFlushRunner();
+      await this.waitForCurrentFlush(remaining);
+      if (this.inFlightFlush !== null) return;
+
+      const stillHasWork = this.queue.length > 0;
+      if (this.failedFlushCount === failedBefore) {
+        // Runner completed without error (both queued rows and the pending snapshot
+        // were flushed when includePending=true). Exit immediately unless new settled
+        // rows were enqueued right as the runner finished.
+        if (!stillHasWork) return;
+        continue;
+      }
+      // Retry inside shutdown only if the failure set a cooldown that fits in remaining budget.
+      if (this.retryNotBeforeMs > Date.now() && this.retryNotBeforeMs <= deadline) {
+        continue;
+      }
+      return;
+    }
   }
 
   clearForTests(): void {
@@ -879,7 +959,7 @@ export function settleMachineExecAuditIntent(
 /** Flush queued (and optionally in-flight pending) audit rows for a single `Database`. Never rejects. */
 export function flushMachineExecAuditBuffer(
   db: Database,
-  options?: { includePending?: boolean; timeoutMs?: number },
+  options?: { includePending?: boolean; timeoutMs?: number; waitForCooldown?: boolean },
 ): Promise<void> {
   const buf = buffersByDb.get(db);
   if (!buf) return Promise.resolve();
@@ -899,7 +979,7 @@ export async function flushAllMachineExecAuditBuffers(
       activeBufferRefs.delete(ref);
       continue;
     }
-    tasks.push(buf.flush({ includePending }));
+    tasks.push(buf.flush({ includePending, timeoutMs, waitForCooldown: true }));
   }
   if (tasks.length === 0) return;
   await waitWithOptionalTimeout(
