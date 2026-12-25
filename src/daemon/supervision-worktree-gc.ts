@@ -1411,57 +1411,71 @@ function execGitBuffer(
     let totalBytes = 0;
     let reservedBytes = 0;
     const chunks: Buffer[] = [];
-    const finish = (result: { raw: Buffer; reservedBytes: number } | undefined) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      endObserve();
-      if (!result && reservedBytes > 0) {
-        rawCache.releaseInFlight(reservedBytes);
-        reservedBytes = 0;
-      }
-      chunks.length = 0;
-      resolvePromise(result);
-    };
     const killChild = () => {
       try { if (!child.killed && child.exitCode === null) child.kill('SIGKILL'); } catch { /* ignore */ }
     };
-    const timer = setTimeout(() => {
-      killChild();
-      finish(undefined);
-    }, timeoutMs);
-    timer.unref?.();
-    if (!child.stdout) {
-      killChild();
-      finish(undefined);
-      return;
-    }
-    child.stdout.on('data', (chunk: Buffer | string) => {
+    const onStdoutError = () => { /* ignore errors after destroying stdout on abort */ };
+    const onData = (chunk: Buffer | string) => {
+      if (settled) return;
       const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
       totalBytes += buf.byteLength;
       if (totalBytes > maxBuffer) {
         if (totalBytes > rawCache.limitBytes) rawCache.recordBudgetRejection();
-        killChild();
         finish(undefined);
         return;
       }
       if (!rawCache.reserveInFlight(buf.byteLength)) {
-        killChild();
         finish(undefined);
         return;
       }
       reservedBytes += buf.byteLength;
       chunks.push(buf);
-    });
-    child.on('error', () => { killChild(); finish(undefined); });
-    child.on('close', (code) => {
+    };
+    const onError = () => {
+      if (settled) return;
+      finish(undefined);
+    };
+    const onClose = (code: number | null) => {
+      if (settled) return;
       if (code !== 0) {
         finish(undefined);
         return;
       }
       const raw = normalizeRawBuffer(chunks, totalBytes);
       finish({ raw, reservedBytes });
-    });
+    };
+    const finish = (result: { raw: Buffer; reservedBytes: number } | undefined) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      child.stdout?.off('data', onData);
+      child.off('error', onError);
+      child.off('close', onClose);
+      if (!result) {
+        killChild();
+        try { child.stdout?.destroy(); } catch { /* ignore */ }
+        if (reservedBytes > 0) {
+          rawCache.releaseInFlight(reservedBytes);
+          reservedBytes = 0;
+        }
+      }
+      chunks.length = 0;
+      endObserve();
+      resolvePromise(result);
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      finish(undefined);
+    }, timeoutMs);
+    timer.unref?.();
+    if (!child.stdout) {
+      finish(undefined);
+      return;
+    }
+    child.stdout.on('error', onStdoutError);
+    child.stdout.on('data', onData);
+    child.on('error', onError);
+    child.on('close', onClose);
   });
 }
 
@@ -1495,12 +1509,17 @@ async function readParsedTier3CommitPatch(
       rawCache,
     );
     if (!res) return undefined;
-    const parsed = parseTier3CommitPatch(res.raw);
-    if (!parsed) {
+    try {
+      const parsed = parseTier3CommitPatch(res.raw);
+      if (!parsed) {
+        rawCache.releaseInFlight(res.reservedBytes);
+        return undefined;
+      }
+      return { value: parsed, bytes: res.reservedBytes };
+    } catch (error) {
       rawCache.releaseInFlight(res.reservedBytes);
-      return undefined;
+      throw error;
     }
-    return { value: parsed, bytes: res.reservedBytes };
   });
 }
 
@@ -1530,17 +1549,22 @@ async function readParentBlobDiffHunks(
       rawCache,
     );
     if (!res) return undefined;
-    const parsed = parseTier3CommitPatch(res.raw);
-    if (!parsed || parsed.files.length !== 1) {
+    try {
+      const parsed = parseTier3CommitPatch(res.raw);
+      if (!parsed || parsed.files.length !== 1) {
+        rawCache.releaseInFlight(res.reservedBytes);
+        return undefined;
+      }
+      const file = parsed.files[0]!;
+      if (file.isBinary || file.hunks.length === 0) {
+        rawCache.releaseInFlight(res.reservedBytes);
+        return undefined;
+      }
+      return { value: file.hunks, bytes: res.reservedBytes };
+    } catch (error) {
       rawCache.releaseInFlight(res.reservedBytes);
-      return undefined;
+      throw error;
     }
-    const file = parsed.files[0]!;
-    if (file.isBinary || file.hunks.length === 0) {
-      rawCache.releaseInFlight(res.reservedBytes);
-      return undefined;
-    }
-    return { value: file.hunks, bytes: res.reservedBytes };
   });
 }
 
@@ -1559,8 +1583,13 @@ async function readBlobLinesRaw(
       rawCache,
     );
     if (!res) return undefined;
-    const lines = splitBufferLines(res.raw).map(({ start, next }) => res.raw.subarray(start, next));
-    return { value: lines, bytes: res.reservedBytes };
+    try {
+      const lines = splitBufferLines(res.raw).map(({ start, next }) => res.raw.subarray(start, next));
+      return { value: lines, bytes: res.reservedBytes };
+    } catch (error) {
+      rawCache.releaseInFlight(res.reservedBytes);
+      throw error;
+    }
   });
 }
 
@@ -1821,41 +1850,26 @@ function streamTier3BranchIndex(
     let settled = false;
     let totalBytes = 0;
     const chunks: Buffer[] = [];
-    const finish = (result: Tier3BranchIndex | undefined) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      endObserve();
-      resolvePromise(result);
-    };
     const killChild = () => {
       try { if (!child.killed && child.exitCode === null) child.kill('SIGKILL'); } catch { /* ignore */ }
     };
-    const timer = setTimeout(() => {
-      killChild();
-      finish(undefined);
-    }, timeoutMs);
-    timer.unref?.();
-    if (!child.stdout || !child.stdin) {
-      killChild();
-      finish(undefined);
-      return;
-    }
-    child.stdin.on('error', () => { /* ignore EPIPE if child exits early */ });
-    const stdinLines = [...snapshotTips, ...(anchor ? [`^${anchor}`] : [])];
-    child.stdin.end(`${stdinLines.join('\n')}\n`);
-    child.stdout.on('data', (chunk: Buffer | string) => {
+    const onStdoutError = () => { /* ignore errors after destroying stdout on abort */ };
+    const onData = (chunk: Buffer | string) => {
+      if (settled) return;
       const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
       totalBytes += buf.byteLength;
       if (totalBytes > maxBuffer) {
-        killChild();
         finish(undefined);
         return;
       }
       chunks.push(buf);
-    });
-    child.on('error', () => { killChild(); finish(undefined); });
-    child.on('close', (code) => {
+    };
+    const onError = () => {
+      if (settled) return;
+      finish(undefined);
+    };
+    const onClose = (code: number | null) => {
+      if (settled) return;
       if (code !== 0) {
         finish(undefined);
         return;
@@ -1908,7 +1922,39 @@ function streamTier3BranchIndex(
         }
       }
       finish({ subjectFilesKeyToShas, pickedFromEntries });
-    });
+    };
+    const finish = (result: Tier3BranchIndex | undefined) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      child.stdout?.off('data', onData);
+      child.off('error', onError);
+      child.off('close', onClose);
+      if (!result) {
+        killChild();
+        try { child.stdout?.destroy(); } catch { /* ignore */ }
+        try { child.stdin?.destroy(); } catch { /* ignore */ }
+      }
+      chunks.length = 0;
+      endObserve();
+      resolvePromise(result);
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      finish(undefined);
+    }, timeoutMs);
+    timer.unref?.();
+    if (!child.stdout || !child.stdin) {
+      finish(undefined);
+      return;
+    }
+    child.stdin.on('error', () => { /* ignore EPIPE if child exits early */ });
+    const stdinLines = [...snapshotTips, ...(anchor ? [`^${anchor}`] : [])];
+    child.stdin.end(`${stdinLines.join('\n')}\n`);
+    child.stdout.on('error', onStdoutError);
+    child.stdout.on('data', onData);
+    child.on('error', onError);
+    child.on('close', onClose);
   });
 }
 

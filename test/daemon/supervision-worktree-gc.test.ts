@@ -2478,6 +2478,73 @@ describe('bounded supervision worktree GC', () => {
     expect(tinyStats.peakBytes).toBeLessThanOrEqual(200);
     expect(tinyStats.inFlightBytes).toBe(0);
     expect(tinyStats.budgetRejections).toBeGreaterThan(0);
+
+    // 4. Over-budget abort with queued stdout data/close events MUST release all inFlightBytes
+    // so subsequent candidates using the same sweep cache can still match shifted-context cherry-picks.
+    const abortRoot = await makeRoot('supervision-tier3-abort-');
+    const abortRepo = join(abortRoot, 'repo');
+    await mkdir(abortRepo, { recursive: true });
+    const agit = (args: string[], cwd = abortRepo) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+    agit(['init', '-q', '-b', 'dev']);
+    agit(['config', 'user.email', 'gc@example.test']);
+    agit(['config', 'user.name', 'GC Test']);
+    const makeSized = (sizeBytes: number, prefix: string) => {
+      const lineLen = 100;
+      const count = Math.ceil(sizeBytes / lineLen);
+      return Array.from({ length: count }, (_, i) => `${prefix}_${String(i).padStart(5, '0')}_`.padEnd(lineLen - 1, 'z')).join('\n') + '\n';
+    };
+    await writeFile(join(abortRepo, 'large.txt'), makeSized(150 * 1024, 'base'));
+    agit(['add', 'large.txt']);
+    agit(['commit', '-q', '-m', 'large seed']);
+    const aBase = agit(['rev-parse', 'HEAD']);
+
+    const wtAbortPair = join(abortRoot, 'wtAbortPair');
+    agit(['worktree', 'add', '--detach', '-q', wtAbortPair, aBase]);
+    await writeFile(join(wtAbortPair, 'large.txt'), makeSized(150 * 1024, 'pair'));
+    agit(['add', 'large.txt'], wtAbortPair);
+    agit(['commit', '-q', '-m', 'Update large file'], wtAbortPair);
+    const cAbortPair = agit(['rev-parse', 'HEAD'], wtAbortPair);
+
+    await writeFile(join(abortRepo, 'large.txt'), makeSized(350 * 1024, 'dev'));
+    agit(['add', 'large.txt']);
+    agit(['commit', '-q', '-m', 'Update large file']);
+
+    // Also add a small real shifted-context cherry-pick in the same repo.
+    const aSmall = 'small.txt';
+    await writeFile(join(abortRepo, aSmall), Array.from({ length: 20 }, (_, i) => `row ${i}`).join('\n') + '\n');
+    agit(['add', aSmall]);
+    agit(['commit', '-q', '-m', 'small seed']);
+    const aSmallBase = agit(['rev-parse', 'HEAD']);
+    const wtSmallMatch = join(abortRoot, 'wtSmallMatch');
+    agit(['worktree', 'add', '--detach', '-q', wtSmallMatch, aSmallBase]);
+    await writeFile(join(wtSmallMatch, aSmall), Array.from({ length: 20 }, (_, i) => (i === 10 ? 'row 10 merged' : `row ${i}`)).join('\n') + '\n');
+    agit(['add', aSmall], wtSmallMatch);
+    agit(['commit', '-q', '-m', 'Merge small edit'], wtSmallMatch);
+    const cSmallMatch = agit(['rev-parse', 'HEAD'], wtSmallMatch);
+    await writeFile(join(abortRepo, aSmall), Array.from({ length: 20 }, (_, i) => (i === 8 || i === 9 ? `row ${i} shifted` : `row ${i}`)).join('\n') + '\n');
+    agit(['add', aSmall]);
+    agit(['commit', '-q', '-m', 'Shift small context']);
+    await writeFile(join(abortRepo, aSmall), Array.from({ length: 20 }, (_, i) => (i === 8 || i === 9 ? `row ${i} shifted` : i === 10 ? 'row 10 merged' : `row ${i}`)).join('\n') + '\n');
+    agit(['add', aSmall]);
+    agit(['commit', '-q', '-m', 'Merge small edit']);
+    expect(agit(['cherry', 'dev', cSmallMatch])).toMatch(/^\+\s+/u);
+
+    for (const budget of [350 * 1024, 390 * 1024]) {
+      setTier3BranchScanLimitsForTests({ maxRawCacheBytes: budget });
+      const abortCache = createTaskPairBranchPatchCache();
+      resetTaskPairCommitCacheForTests();
+      expect(await listTaskPairCommitsNotInAnyBranch(wtAbortPair, aBase, { cache: abortCache })).toEqual([cAbortPair]);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      const abortStats = getTier3RawCacheStatsForTests(abortCache);
+      expect(abortStats.inFlightBytes).toBe(0);
+      expect(abortStats.cachedBytes).toBeLessThanOrEqual(budget);
+      expect(abortStats.peakBytes).toBeLessThanOrEqual(budget);
+      // Same cache must still have quota to recognize the real shifted-context cherry-pick.
+      expect(await listTaskPairCommitsNotInAnyBranch(wtSmallMatch, aSmallBase, { cache: abortCache })).toEqual([]);
+      const afterStats = getTier3RawCacheStatsForTests(abortCache);
+      expect(afterStats.inFlightBytes).toBe(0);
+      expect(afterStats.peakBytes).toBeLessThanOrEqual(budget);
+    }
     setTier3BranchScanLimitsForTests(undefined);
   });
 
