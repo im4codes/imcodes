@@ -36,6 +36,7 @@ interface TrackedDesktopAskNotification {
   session: string;
   toolUseId?: string;
   questionEventId?: string;
+  questionEventIdHash?: string;
   eventId?: string;
   createdAt: number;
 }
@@ -225,21 +226,34 @@ export function closeDesktopAskNotification(target: {
   session?: string | null;
   toolUseId?: string | null;
   eventId?: string | null;
+  questionEventIdHash?: string | null;
 }): number {
   const serverId = typeof target.serverId === 'string' ? target.serverId.trim() : '';
   const session = typeof target.session === 'string' ? target.session.trim() : '';
   const toolUseId = typeof target.toolUseId === 'string' ? target.toolUseId.trim() : '';
   const eventId = typeof target.eventId === 'string' ? target.eventId.trim() : '';
-  if (!serverId || !session || (!toolUseId && !eventId)) return 0;
+  const questionEventIdHash = typeof target.questionEventIdHash === 'string' ? target.questionEventIdHash.trim() : '';
+  if (!serverId || !session || (!toolUseId && !eventId && !questionEventIdHash)) return 0;
 
   pruneActiveAskNotifications(Date.now());
   let closed = 0;
   for (const [key, entry] of [...activeAskNotifications.entries()]) {
     if (entry.serverId !== serverId || entry.session !== session) continue;
-    const entryQuestionEventId = entry.questionEventId ?? entry.eventId;
+    const hasExplicitQuestionEventId = Boolean(entry.questionEventId || entry.questionEventIdHash);
+    // Never pass delivery dedup `entry.eventId` into conflict matching when an explicit
+    // question identity or valid `toolUseId` is available.
+    const candidate = hasExplicitQuestionEventId
+      ? {
+          toolUseId: entry.toolUseId,
+          eventId: entry.questionEventId,
+          questionEventIdHash: entry.questionEventIdHash,
+        }
+      : (entry.toolUseId && toolUseId)
+        ? { toolUseId: entry.toolUseId }
+        : { toolUseId: entry.toolUseId, eventId: entry.eventId };
     if (!matchesAskQuestionIdentity(
-      { toolUseId: entry.toolUseId, eventId: entryQuestionEventId },
-      { toolUseId, eventId },
+      candidate,
+      { toolUseId, eventId, questionEventIdHash },
     )) continue;
     activeAskNotifications.delete(key);
     closed += 1;
@@ -274,10 +288,13 @@ export function showDesktopNotification(
     const trackQuestionEventId = typeof event.questionEventId === 'string' && event.questionEventId.trim()
       ? event.questionEventId.trim()
       : undefined;
+    const trackQuestionEventIdHash = typeof event.questionEventIdHash === 'string' && event.questionEventIdHash.trim()
+      ? event.questionEventIdHash.trim()
+      : undefined;
     const trackEventId = typeof event.eventId === 'string' && event.eventId.trim()
       ? event.eventId.trim()
       : undefined;
-    const trackKey = isAskNotification && trackServerId && trackSession && (trackToolUseId || trackQuestionEventId || trackEventId)
+    const trackKey = isAskNotification && trackServerId && trackSession && (trackToolUseId || trackQuestionEventId || trackQuestionEventIdHash || trackEventId)
       ? event.eventId
       : null;
     if (trackKey) {
@@ -287,6 +304,7 @@ export function showDesktopNotification(
         session: trackSession,
         ...(trackToolUseId ? { toolUseId: trackToolUseId } : {}),
         ...(trackQuestionEventId ? { questionEventId: trackQuestionEventId } : {}),
+        ...(trackQuestionEventIdHash ? { questionEventIdHash: trackQuestionEventIdHash } : {}),
         ...(trackEventId ? { eventId: trackEventId } : {}),
         createdAt: now,
       });

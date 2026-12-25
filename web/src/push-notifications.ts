@@ -18,6 +18,8 @@ import {
   LIVE_ACTIVITY_UNREGISTER_PATH,
   PUSH_DATA_ASK_TS_FIELD,
   PUSH_DATA_NON_BLOCKING_FIELD,
+  PUSH_DATA_QUESTION_EVENT_ID_FIELD,
+  PUSH_DATA_QUESTION_EVENT_ID_HASH_FIELD,
   PUSH_DATA_TYPE_ASK_QUESTION,
   PUSH_PLATFORM_IOS,
   PUSH_PLATFORM_ANDROID_FCM,
@@ -1789,6 +1791,7 @@ export interface ClearDeliveredAskQuestionNotificationsOptions {
   session?: string | null;
   toolUseId?: string | null;
   eventId?: string | null;
+  questionEventIdHash?: string | null;
   toolUseIds?: ReadonlySet<string>;
   eventIds?: ReadonlySet<string>;
   replyTs?: number;
@@ -1831,12 +1834,31 @@ export function matchesDeliveredAskQuestionNotification(
 
   const targetToolUseId = typeof options.toolUseId === 'string' ? options.toolUseId.trim() : '';
   const targetEventId = typeof options.eventId === 'string' ? options.eventId.trim() : '';
+  const targetEventIdHash = typeof options.questionEventIdHash === 'string' ? options.questionEventIdHash.trim() : '';
   const notifToolUseId = typeof data.toolUseId === 'string' ? data.toolUseId.trim() : '';
+  const notifQuestionEventId = typeof data[PUSH_DATA_QUESTION_EVENT_ID_FIELD] === 'string'
+    ? data[PUSH_DATA_QUESTION_EVENT_ID_FIELD].trim()
+    : '';
+  const notifQuestionEventIdHash = typeof data[PUSH_DATA_QUESTION_EVENT_ID_HASH_FIELD] === 'string'
+    ? data[PUSH_DATA_QUESTION_EVENT_ID_HASH_FIELD].trim()
+    : '';
   const notifEventId = typeof data.eventId === 'string' ? data.eventId.trim() : '';
-  if (targetToolUseId || targetEventId) {
+  if (targetToolUseId || targetEventId || targetEventIdHash) {
+    const hasExplicitQuestionEventId = Boolean(notifQuestionEventId || notifQuestionEventIdHash);
+    // Only compare explicit original question IDs (or legacy eventId-only entries without toolUseId).
+    // Never let an injected delivery dedup `data.eventId` reject a valid `toolUseId` match.
+    const candidate = hasExplicitQuestionEventId
+      ? {
+          toolUseId: notifToolUseId,
+          eventId: notifQuestionEventId,
+          questionEventIdHash: notifQuestionEventIdHash,
+        }
+      : (notifToolUseId && targetToolUseId)
+        ? { toolUseId: notifToolUseId }
+        : { toolUseId: notifToolUseId, eventId: notifEventId };
     return matchesAskQuestionIdentity(
-      { toolUseId: notifToolUseId, eventId: notifEventId },
-      { toolUseId: targetToolUseId, eventId: targetEventId },
+      candidate,
+      { toolUseId: targetToolUseId, eventId: targetEventId, questionEventIdHash: targetEventIdHash },
     );
   }
   if (notifToolUseId && options.excludeToolUseIds?.has(notifToolUseId)) {

@@ -2068,13 +2068,17 @@ export class GlobalTaskModeStore {
       const eventId = typeof frame.eventId === 'string' && frame.eventId.trim()
         ? frame.eventId.trim()
         : undefined;
-      if (!serverId || !sessionName || (!toolUseId && !eventId)) return;
+      const questionEventIdHash = typeof frame.questionEventIdHash === 'string' && frame.questionEventIdHash.trim()
+        ? frame.questionEventIdHash.trim()
+        : undefined;
+      if (!serverId || !sessionName || (!toolUseId && !eventId && !questionEventIdHash)) return;
       const normalizedFrame: GlobalTaskAskAnswerResolvedFrame = {
         type: GLOBAL_TASK_MODE_MSG.ASK_ANSWER_RESOLVED,
         serverId,
         sessionName,
         ...(toolUseId ? { toolUseId } : {}),
         ...(eventId ? { eventId } : {}),
+        ...(questionEventIdHash ? { questionEventIdHash } : {}),
         ...(typeof frame.answer === 'string' ? { answer: frame.answer } : {}),
         disposition: frame.disposition === 'dismissed' ? 'dismissed' : 'answered',
         resolvedAt: typeof frame.resolvedAt === 'number' && Number.isFinite(frame.resolvedAt)

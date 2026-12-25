@@ -25,6 +25,7 @@ import {
   showDesktopNotification,
 } from '../src/desktop-notifications.js';
 import {
+  matchesDeliveredAskQuestionNotification,
   resetPushNotificationPreferencesStateForTesting,
   setLocalPushEnabledServers,
   setLocalPushNotificationPreferences,
@@ -514,5 +515,114 @@ describe('desktop-notifications', () => {
       toolUseId: longToolUseId,
     })).toBe(1);
     expect(dual!.close).toHaveBeenCalledTimes(1);
+  });
+
+  it('matches overflowed questionEventIdHash cases and never lets delivery dedup eventId veto toolUseId matches', () => {
+    setLocalPushEnabledServers(['srv-1']);
+    setLocalPushNotificationPreferences([PUSH_NOTIFICATION_TYPE_WAITING_INPUT]);
+
+    const maxToolUseId = `t${'u'.repeat(511)}`; // 512 chars
+    const raw1200ByteEventId = '题'.repeat(400); // 1200 UTF-8 bytes
+    const hashA = 'qevt_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    const hashB = 'qevt_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+
+    // 1. 1200-byte eventId + 512-char toolUseId represented via questionEventIdHash + delivery eventId.
+    const overflowDual = showDesktopNotification({
+      eventId: 'evt_delivery_hash_only_1',
+      questionEventIdHash: hashA,
+      title: 'Srv1 · Overflow Dual',
+      body: 'Approve?',
+      notificationType: PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
+      eventType: PUSH_DATA_TYPE_ASK_QUESTION,
+      serverId: 'srv-1',
+      session: 'deck_proj_brain',
+      toolUseId: maxToolUseId,
+      ts: 300,
+    });
+    expect(overflowDual).toBeTruthy();
+    // Conflicting hash must be rejected even when toolUseId matches.
+    expect(closeDesktopAskNotification({
+      serverId: 'srv-1',
+      session: 'deck_proj_brain',
+      toolUseId: maxToolUseId,
+      questionEventIdHash: hashB,
+    })).toBe(0);
+    // Disjoint length class: short inline eventId without hash must be rejected against hashA.
+    expect(closeDesktopAskNotification({
+      serverId: 'srv-1',
+      session: 'deck_proj_brain',
+      toolUseId: maxToolUseId,
+      eventId: 'evt-short-different',
+    })).toBe(0);
+    expect(overflowDual!.close).not.toHaveBeenCalled();
+    // Matching hash + toolUseId closes cleanly.
+    expect(closeDesktopAskNotification({
+      serverId: 'srv-1',
+      session: 'deck_proj_brain',
+      toolUseId: maxToolUseId,
+      eventId: raw1200ByteEventId,
+      questionEventIdHash: hashA,
+    })).toBe(1);
+    expect(overflowDual!.close).toHaveBeenCalledTimes(1);
+
+    // 2. Legacy delivered notification with no questionEventId/hash (only injected delivery eventId + valid toolUseId).
+    const legacyWithDeliveryId = showDesktopNotification({
+      eventId: 'evt_99999999999999999999999999999999',
+      title: 'Srv1 · Legacy Delivery Id',
+      body: 'Continue?',
+      notificationType: PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
+      eventType: PUSH_DATA_TYPE_ASK_QUESTION,
+      serverId: 'srv-1',
+      session: 'deck_proj_brain',
+      toolUseId: maxToolUseId,
+      ts: 301,
+    });
+    expect(legacyWithDeliveryId).toBeTruthy();
+    expect(closeDesktopAskNotification({
+      serverId: 'srv-1',
+      session: 'deck_proj_brain',
+      toolUseId: maxToolUseId,
+      eventId: `ask:deck_proj_brain:${maxToolUseId}`,
+    })).toBe(1);
+    expect(legacyWithDeliveryId!.close).toHaveBeenCalledTimes(1);
+
+    // 3. eventId-only (no toolUseId) overflow represented solely via questionEventIdHash.
+    const hashOnly = showDesktopNotification({
+      eventId: 'evt_delivery_hash_only_2',
+      questionEventIdHash: hashA,
+      title: 'Srv1 · Hash Only',
+      body: 'Confirm?',
+      notificationType: PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
+      eventType: PUSH_DATA_TYPE_ASK_QUESTION,
+      serverId: 'srv-1',
+      session: 'deck_proj_brain',
+      ts: 302,
+    });
+    expect(hashOnly).toBeTruthy();
+    expect(closeDesktopAskNotification({
+      serverId: 'srv-1',
+      session: 'deck_proj_brain',
+      questionEventIdHash: hashB,
+    })).toBe(0);
+    expect(closeDesktopAskNotification({
+      serverId: 'srv-1',
+      session: 'deck_proj_brain',
+      questionEventIdHash: hashA,
+    })).toBe(1);
+    expect(hashOnly!.close).toHaveBeenCalledTimes(1);
+
+    // 4. Native push matcher mirrors the exact same contract.
+    expect(matchesDeliveredAskQuestionNotification(
+      { data: { type: PUSH_DATA_TYPE_ASK_QUESTION, serverId: 'srv-1', session: 'deck_proj_brain', toolUseId: maxToolUseId, eventId: 'evt_injected_delivery' } },
+      { serverId: 'srv-1', session: 'deck_proj_brain', toolUseId: maxToolUseId, eventId: `ask:deck_proj_brain:${maxToolUseId}` },
+    )).toBe(true);
+    expect(matchesDeliveredAskQuestionNotification(
+      { data: { type: PUSH_DATA_TYPE_ASK_QUESTION, serverId: 'srv-1', session: 'deck_proj_brain', toolUseId: maxToolUseId, questionEventIdHash: hashA } },
+      { serverId: 'srv-1', session: 'deck_proj_brain', toolUseId: maxToolUseId, questionEventIdHash: hashB },
+    )).toBe(false);
+    expect(matchesDeliveredAskQuestionNotification(
+      { data: { type: PUSH_DATA_TYPE_ASK_QUESTION, serverId: 'srv-1', session: 'deck_proj_brain', questionEventIdHash: hashA } },
+      { serverId: 'srv-1', session: 'deck_proj_brain', questionEventIdHash: hashA },
+    )).toBe(true);
   });
 });

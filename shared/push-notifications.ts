@@ -370,6 +370,8 @@ export const PUSH_DATA_TYPE_ASK_QUESTION = 'ask.question' as const;
 export const PUSH_DATA_TYPE_DEVICE_BIND = 'security.device_bind' as const;
 export const PUSH_DATA_ASK_TS_FIELD = 'askTs' as const;
 export const PUSH_DATA_NON_BLOCKING_FIELD = 'nonBlocking' as const;
+export const PUSH_DATA_QUESTION_EVENT_ID_FIELD = 'questionEventId' as const;
+export const PUSH_DATA_QUESTION_EVENT_ID_HASH_FIELD = 'questionEventIdHash' as const;
 export const APNS_CATEGORY_ASK_QUESTION = 'IMCODES_ASK_QUESTION' as const;
 export const APNS_CATEGORY_ASK_QUESTION_REPLY = 'IMCODES_ASK_QUESTION_REPLY' as const;
 export const APNS_ACTION_APPROVE_RECOMMENDED = 'IMCODES_APPROVE_RECOMMENDED' as const;
@@ -378,6 +380,7 @@ export const APNS_ACTION_DIRECT_REPLY = 'IMCODES_DIRECT_REPLY' as const;
 export const ASK_QUESTION_PUSH_RECOMMENDED_ANSWER_MAX_BYTES = 512;
 export const ASK_QUESTION_PUSH_RECOMMENDED_LABEL_MAX_CHARS = 80;
 export const ASK_QUESTION_PUSH_TOOL_USE_ID_MAX_CHARS = 512;
+export const ASK_QUESTION_EVENT_ID_MAX_BYTES = 512;
 export const APNS_MAX_PAYLOAD_BYTES = 4096;
 export const PUSH_REPLY_ACTION_JWT_TYPE = 'ask-reply-action' as const;
 

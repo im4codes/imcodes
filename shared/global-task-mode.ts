@@ -225,8 +225,10 @@ export interface GlobalTaskBrainStateEvent {
 
 export interface GlobalTaskNotificationEvent {
   eventId: string;
-  /** Original unhashed ask.question eventId when `eventId` is hashed for dedup/tag length bounds. */
+  /** Original unhashed ask.question eventId (distinct from delivery dedup `eventId`). */
   questionEventId?: string;
+  /** Bounded SHA-256 prefix hash (`qevt_<32hex>`) when the original ask.question eventId exceeds inline bounds. */
+  questionEventIdHash?: string;
   title: string;
   body: string;
   notificationType?: PushNotificationType;
@@ -346,6 +348,7 @@ export interface GlobalTaskAskAnswerResolvedFrame {
   sessionName: string;
   toolUseId?: string;
   eventId?: string;
+  questionEventIdHash?: string;
   answer?: string;
   disposition: AskQuestionResolvedDisposition;
   resolvedAt: number;

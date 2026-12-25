@@ -592,12 +592,15 @@ import { logAudit } from '../security/audit.js';
 import { pickReadableSessionDisplay } from '../../../shared/session-display.js';
 import { isWorkerSessionName } from '../../../shared/session-scope.js';
 import { isKnownTestSessionLike } from '../../../shared/test-session-guard.js';
+import { encodeAskQuestionEventIdFields } from '../util/ask-question-event-id.js';
 import {
   ASK_QUESTION_PUSH_RECOMMENDED_ANSWER_MAX_BYTES,
   ASK_QUESTION_PUSH_RECOMMENDED_LABEL_MAX_CHARS,
   ASK_QUESTION_PUSH_TOOL_USE_ID_MAX_CHARS,
   PUSH_DATA_ASK_TS_FIELD,
   PUSH_DATA_NON_BLOCKING_FIELD,
+  PUSH_DATA_QUESTION_EVENT_ID_FIELD,
+  PUSH_DATA_QUESTION_EVENT_ID_HASH_FIELD,
   PUSH_TIMELINE_EVENT_MAX_AGE_MS,
   TIMELINE_SUPPRESS_PUSH_FIELD,
   PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
@@ -12893,10 +12896,16 @@ export class WsBridge {
     if (!trackKey) return;
     const cacheKey = `${item.sessionName}\0${trackKey}`;
     const existing = this.resolvedAskQuestions.get(cacheKey);
+    const mergedEventId = item.eventId ?? existing?.item.eventId;
+    const encodedResolvedEventId = encodeAskQuestionEventIdFields(mergedEventId);
+    const mergedQuestionEventIdHash = item.questionEventIdHash
+      ?? existing?.item.questionEventIdHash
+      ?? encodedResolvedEventId.questionEventIdHash;
     const mergedItem: AskAnswerResolvedItem = {
       sessionName: item.sessionName,
       ...(item.toolUseId ?? existing?.item.toolUseId ? { toolUseId: item.toolUseId ?? existing?.item.toolUseId } : {}),
-      ...(item.eventId ?? existing?.item.eventId ? { eventId: item.eventId ?? existing?.item.eventId } : {}),
+      ...(mergedEventId ? { eventId: mergedEventId } : {}),
+      ...(mergedQuestionEventIdHash ? { questionEventIdHash: mergedQuestionEventIdHash } : {}),
       ...(item.answer !== undefined
         ? { answer: item.answer }
         : (existing?.item.answer !== undefined ? { answer: existing.item.answer } : {})),
@@ -12963,6 +12972,7 @@ export class WsBridge {
             sessionName: mergedItem.sessionName,
             ...(mergedItem.toolUseId ? { toolUseId: mergedItem.toolUseId } : {}),
             ...(mergedItem.eventId ? { eventId: mergedItem.eventId } : {}),
+            ...(mergedItem.questionEventIdHash ? { questionEventIdHash: mergedItem.questionEventIdHash } : {}),
             resolvedAt: mergedItem.resolvedAt,
           },
           { ...pushEnv, DB: targetDb },
@@ -25445,7 +25455,7 @@ export class WsBridge {
         const rawToolUseId = typeof msg.toolUseId === 'string' ? msg.toolUseId.trim() : '';
         const hasValidToolUseId = rawToolUseId.length > 0 && rawToolUseId.length <= ASK_QUESTION_PUSH_TOOL_USE_ID_MAX_CHARS;
         const rawEventId = typeof msg.eventId === 'string' ? msg.eventId.trim() : '';
-        const hasValidEventId = rawEventId.length > 0 && rawEventId.length <= ASK_QUESTION_PUSH_TOOL_USE_ID_MAX_CHARS;
+        const encodedQuestionEventId = encodeAskQuestionEventIdFields(rawEventId);
         const normalizedQuestions = normalizeAskQuestionsPayload(
           Array.isArray(msg.questions)
             ? msg.questions
@@ -25462,8 +25472,11 @@ export class WsBridge {
           extraPushData.interactive = '1';
           extraPushData.toolUseId = rawToolUseId;
         }
-        if (hasValidEventId) {
-          extraPushData.eventId = rawEventId;
+        if (encodedQuestionEventId.questionEventId) {
+          extraPushData[PUSH_DATA_QUESTION_EVENT_ID_FIELD] = encodedQuestionEventId.questionEventId;
+          extraPushData.eventId = encodedQuestionEventId.questionEventId;
+        } else if (encodedQuestionEventId.questionEventIdHash) {
+          extraPushData[PUSH_DATA_QUESTION_EVENT_ID_HASH_FIELD] = encodedQuestionEventId.questionEventIdHash;
         }
         const askTs = typeof msg.eventTs === 'number' && Number.isFinite(msg.eventTs)
           ? msg.eventTs

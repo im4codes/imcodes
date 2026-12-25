@@ -23,6 +23,7 @@ import {
   ASK_QUESTION_PUSH_TOOL_USE_ID_MAX_CHARS,
   type PushNotificationType,
 } from '../../../shared/push-notifications.js';
+import { encodeAskQuestionEventIdFields } from '../util/ask-question-event-id.js';
 import {
   ASK_ANSWER_RESOLVED_MSG,
   resolveAskQuestionKey,
@@ -341,6 +342,7 @@ type GlobalTaskNotifyEnvelope =
     userId: string;
     eventId: string;
     questionEventId?: string;
+    questionEventIdHash?: string;
     title: string;
     body: string;
     notificationType?: PushNotificationType;
@@ -411,7 +413,6 @@ const MAX_NOTIFICATION_EVENT_ID_BYTES = 128;
 const MAX_NOTIFICATION_TITLE_CHARS = 200;
 const MAX_NOTIFICATION_DATA_FIELD_CHARS = 256;
 const MAX_NOTIFICATION_ID_FIELD_CHARS = 512;
-const MAX_NOTIFICATION_QUESTION_EVENT_ID_BYTES = 1024;
 const MAX_NOTIFICATION_RECOMMENDED_ANSWER_BYTES = 512;
 const MAX_NOTIFICATION_RECOMMENDED_LABEL_CHARS = 80;
 const EXACT_PUSH_STREAM_DATA_KEYS = new Set([
@@ -2317,10 +2318,18 @@ export class GlobalTaskHub {
       ? input.item.answer
       : undefined;
 
+    const rawEventId = typeof input.item.eventId === 'string' && input.item.eventId.trim()
+      ? input.item.eventId.trim()
+      : undefined;
+    const encodedEventId = encodeAskQuestionEventIdFields(rawEventId);
+    const questionEventIdHash = typeof input.item.questionEventIdHash === 'string' && input.item.questionEventIdHash.trim()
+      ? input.item.questionEventIdHash.trim()
+      : encodedEventId.questionEventIdHash;
     const baseItem: AskAnswerResolvedItem = {
       sessionName,
       ...(toolUseId ? { toolUseId } : {}),
       ...(eventId ? { eventId } : {}),
+      ...(questionEventIdHash ? { questionEventIdHash } : {}),
       disposition,
       resolvedAt,
     };
@@ -2364,6 +2373,7 @@ export class GlobalTaskHub {
       userId: string;
       eventId: string;
       questionEventId?: string;
+      questionEventIdHash?: string;
       title: string;
       body: string;
       notificationType?: PushNotificationType;
@@ -2383,17 +2393,20 @@ export class GlobalTaskHub {
     const exactToolUseId = trimmedToolUseId && trimmedToolUseId.length <= ASK_QUESTION_PUSH_TOOL_USE_ID_MAX_CHARS
       ? trimmedToolUseId
       : undefined;
-    const trimmedQuestionEventId = typeof input.questionEventId === 'string' ? input.questionEventId.trim() : '';
-    const exactQuestionEventId = trimmedQuestionEventId
-      && trimmedQuestionEventId !== boundedEventId
-      && utf8Encoder.encode(trimmedQuestionEventId).length <= MAX_NOTIFICATION_QUESTION_EVENT_ID_BYTES
-      ? trimmedQuestionEventId
-      : undefined;
+    const encodedQuestionEventId = encodeAskQuestionEventIdFields(input.questionEventId);
+    const exactQuestionEventId = encodedQuestionEventId.questionEventId;
+    const trimmedHash = typeof input.questionEventIdHash === 'string' ? input.questionEventIdHash.trim() : '';
+    const exactQuestionEventIdHash = exactQuestionEventId
+      ? undefined
+      : (trimmedHash && trimmedHash.length <= 64
+        ? trimmedHash
+        : encodedQuestionEventId.questionEventIdHash);
     const notifyObj: Extract<GlobalTaskNotifyEnvelope, { kind: 'notification' }> = {
       kind: 'notification' as const,
       userId: input.userId,
       eventId: boundedEventId,
       ...(exactQuestionEventId ? { questionEventId: exactQuestionEventId } : {}),
+      ...(exactQuestionEventIdHash ? { questionEventIdHash: exactQuestionEventIdHash } : {}),
       title: boundedTitle,
       body: input.body ?? '',
       ...(input.notificationType ? { notificationType: input.notificationType } : {}),
@@ -2406,8 +2419,14 @@ export class GlobalTaskHub {
     };
     let boundedJson = serializeBoundedPushEnvelope(notifyObj, GLOBAL_TASK_PG_NOTIFY_MAX_BYTES);
     if (utf8Encoder.encode(boundedJson).length > GLOBAL_TASK_PG_NOTIFY_MAX_BYTES && notifyObj.questionEventId) {
-      const { questionEventId: _droppedQuestionEventId, ...withoutQuestionEventId } = notifyObj;
-      boundedJson = serializeBoundedPushEnvelope(withoutQuestionEventId, GLOBAL_TASK_PG_NOTIFY_MAX_BYTES);
+      // Never drop identity silently when inline questionEventId overflows: fall back to 37-byte hash.
+      const { questionEventId: droppedQuestionEventId, ...withoutQuestionEventId } = notifyObj;
+      const fallbackHash = encodeAskQuestionEventIdFields(droppedQuestionEventId).questionEventIdHash
+        ?? `qevt_${createHash('sha256').update(droppedQuestionEventId, 'utf8').digest('hex').slice(0, 32)}`;
+      boundedJson = serializeBoundedPushEnvelope(
+        { ...withoutQuestionEventId, questionEventIdHash: fallbackHash },
+        GLOBAL_TASK_PG_NOTIFY_MAX_BYTES,
+      );
     }
     if (utf8Encoder.encode(boundedJson).length > GLOBAL_TASK_PG_NOTIFY_MAX_BYTES && notifyObj.toolUseId) {
       const { questionEventId: _droppedQ, toolUseId: _droppedT, ...withoutIds } = notifyObj;
@@ -2420,6 +2439,7 @@ export class GlobalTaskHub {
       await this.broadcastUserNotification(parsed.userId, {
         eventId: parsed.eventId,
         ...(parsed.questionEventId ? { questionEventId: parsed.questionEventId } : {}),
+        ...(parsed.questionEventIdHash ? { questionEventIdHash: parsed.questionEventIdHash } : {}),
         title: parsed.title,
         body: parsed.body,
         ...(parsed.notificationType ? { notificationType: parsed.notificationType } : {}),
@@ -2604,6 +2624,7 @@ export class GlobalTaskHub {
       await this.broadcastUserNotification(parsed.userId, {
         eventId: parsed.eventId,
         ...(parsed.questionEventId ? { questionEventId: parsed.questionEventId } : {}),
+        ...(parsed.questionEventIdHash ? { questionEventIdHash: parsed.questionEventIdHash } : {}),
         title: parsed.title,
         body: typeof parsed.body === 'string' ? parsed.body : '',
         ...(parsed.notificationType ? { notificationType: parsed.notificationType } : {}),
@@ -3467,6 +3488,7 @@ export class GlobalTaskHub {
       sessionName: envelope.item.sessionName,
       ...(envelope.item.toolUseId ? { toolUseId: envelope.item.toolUseId } : {}),
       ...(envelope.item.eventId ? { eventId: envelope.item.eventId } : {}),
+      ...(envelope.item.questionEventIdHash ? { questionEventIdHash: envelope.item.questionEventIdHash } : {}),
       ...(envelope.item.answer !== undefined ? { answer: envelope.item.answer } : {}),
       disposition: envelope.item.disposition,
       resolvedAt: envelope.item.resolvedAt,

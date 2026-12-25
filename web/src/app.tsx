@@ -12150,7 +12150,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (!resolvedServerId || !resolvedSessionName) return;
     const resolvedToolUseId = typeof item.toolUseId === 'string' ? item.toolUseId.trim() : '';
     const resolvedEventId = typeof item.eventId === 'string' ? item.eventId.trim() : '';
-    if (!hasPendingQuestionIdentity(resolvedToolUseId, resolvedEventId || undefined)) return;
+    const resolvedQuestionEventIdHash = typeof item.questionEventIdHash === 'string' ? item.questionEventIdHash.trim() : '';
+    if (!hasPendingQuestionIdentity(resolvedToolUseId, resolvedEventId || undefined) && !resolvedQuestionEventIdHash) return;
     const resolvedAnswer = typeof item.answer === 'string' ? item.answer.trim() : '';
     const disposition = item.disposition === 'dismissed' ? 'dismissed' : 'answered';
     const closureDisposition: AskQuestionDisposition = disposition === 'dismissed' ? 'inline_dismissed' : disposition;
@@ -12169,6 +12170,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       session: resolvedSessionName,
       ...(resolvedToolUseId ? { toolUseId: resolvedToolUseId } : {}),
       ...(resolvedEventId ? { eventId: resolvedEventId } : {}),
+      ...(resolvedQuestionEventIdHash ? { questionEventIdHash: resolvedQuestionEventIdHash } : {}),
     });
     void dismissNativeProResolvedAsk({
       serverId: resolvedServerId,
@@ -12182,6 +12184,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       session: resolvedSessionName,
       ...(resolvedToolUseId ? { toolUseId: resolvedToolUseId } : {}),
       ...(resolvedEventId ? { eventId: resolvedEventId } : {}),
+      ...(resolvedQuestionEventIdHash ? { questionEventIdHash: resolvedQuestionEventIdHash } : {}),
     });
 
     if (disposition === 'answered' && resolvedAnswer) {

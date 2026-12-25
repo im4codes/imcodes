@@ -105,6 +105,7 @@ describe('dispatchAskResolvedSilentPush', () => {
       session: 'deck_proj_brain',
       toolUseId: 'toolu_silent_1',
       eventId: 'evt_silent_1',
+      questionEventId: 'evt_silent_1',
       resolvedAt: 1700000000000,
       userId: 'user-1',
       serverOrigin: 'https://im.codes',
@@ -113,6 +114,29 @@ describe('dispatchAskResolvedSilentPush', () => {
     expect((parsedBody.aps as Record<string, unknown>).sound).toBeUndefined();
     expect((parsedBody.aps as Record<string, unknown>).badge).toBeUndefined();
     expect(deletedTokens).toEqual([validTokenGone]);
+
+    // Oversized 1200-byte raw eventId omits inline eventId/questionEventId and emits bounded questionEventIdHash.
+    requests.length = 0;
+    const raw1200ByteEventId = '题'.repeat(400);
+    const { hashAskQuestionEventId } = await import('../src/util/ask-question-event-id.js');
+    await dispatchAskResolvedSilentPush(
+      {
+        userId: 'user-1',
+        serverId: 'srv-a',
+        sessionName: 'deck_proj_brain',
+        toolUseId: `t${'u'.repeat(511)}`,
+        eventId: raw1200ByteEventId,
+        resolvedAt: 1700000000001,
+      },
+      env,
+    );
+    const overflowOkReq = requests.find((r) => String(r.headers[':path']).endsWith(validTokenOk))!;
+    const overflowBody = JSON.parse(overflowOkReq.body) as Record<string, unknown>;
+    expect(Buffer.byteLength(overflowOkReq.body, 'utf8')).toBeLessThanOrEqual(4096);
+    expect(overflowBody.eventId).toBeUndefined();
+    expect(overflowBody.questionEventId).toBeUndefined();
+    expect(overflowBody.questionEventIdHash).toBe(hashAskQuestionEventId(raw1200ByteEventId));
+    expect(overflowBody.toolUseId).toBe(`t${'u'.repeat(511)}`);
 
     // DB error fails soft without throwing.
     db.query.mockRejectedValueOnce(new Error('db down'));

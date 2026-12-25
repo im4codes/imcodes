@@ -395,6 +395,9 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
     static let askAnswerResolvedNotificationName = Notification.Name("imcodes.askAnswerResolved")
     static let askAnswerResolvedPushType = "ask.answer.resolved"
     static let askQuestionPushType = "ask.question"
+    static let questionEventIdField = "questionEventId"
+    static let questionEventIdHashField = "questionEventIdHash"
+    static let askQuestionEventIdMaxBytes = 512
 
     static func matchesDeliveredAskNotification(
         deliveredUserInfo: [AnyHashable: Any],
@@ -403,7 +406,8 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         toolUseId: String,
         eventId: String,
         expectedUserId: String,
-        expectedOrigin: String = ""
+        expectedOrigin: String = "",
+        eventIdHash: String = ""
     ) -> Bool {
         guard (deliveredUserInfo["type"] as? String) == Self.askQuestionPushType else {
             return false
@@ -426,15 +430,41 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         }
 
         let deliveredToolUseId = (deliveredUserInfo["toolUseId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let deliveredEventId = (deliveredUserInfo["eventId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if !toolUseId.isEmpty && !deliveredToolUseId.isEmpty && deliveredToolUseId != toolUseId {
             return false
         }
-        if !eventId.isEmpty && !deliveredEventId.isEmpty && deliveredEventId != eventId {
-            return false
-        }
         let matchesTool = !toolUseId.isEmpty && !deliveredToolUseId.isEmpty && deliveredToolUseId == toolUseId
-        let matchesEvent = !eventId.isEmpty && !deliveredEventId.isEmpty && deliveredEventId == eventId
+
+        let deliveredQuestionEventId = (deliveredUserInfo[Self.questionEventIdField] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let deliveredQuestionEventIdHash = (deliveredUserInfo[Self.questionEventIdHashField] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let deliveredLegacyEventId = (deliveredUserInfo["eventId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        let matchesEvent: Bool
+        if !deliveredQuestionEventId.isEmpty || !deliveredQuestionEventIdHash.isEmpty {
+            if !eventId.isEmpty && !deliveredQuestionEventId.isEmpty && deliveredQuestionEventId != eventId {
+                return false
+            }
+            if !eventIdHash.isEmpty && !deliveredQuestionEventIdHash.isEmpty && deliveredQuestionEventIdHash != eventIdHash {
+                return false
+            }
+            if !deliveredQuestionEventIdHash.isEmpty && deliveredQuestionEventId.isEmpty && !eventId.isEmpty && eventIdHash.isEmpty && eventId.utf8.count <= Self.askQuestionEventIdMaxBytes {
+                return false
+            }
+            if !eventIdHash.isEmpty && eventId.isEmpty && !deliveredQuestionEventId.isEmpty && deliveredQuestionEventIdHash.isEmpty && deliveredQuestionEventId.utf8.count <= Self.askQuestionEventIdMaxBytes {
+                return false
+            }
+            matchesEvent = (!eventId.isEmpty && !deliveredQuestionEventId.isEmpty && deliveredQuestionEventId == eventId)
+                || (!eventIdHash.isEmpty && !deliveredQuestionEventIdHash.isEmpty && deliveredQuestionEventIdHash == eventIdHash)
+        } else if matchesTool {
+            // Legacy delivered payload has no explicit original questionEventId; do not let
+            // an injected delivery dedup `eventId` reject a valid `toolUseId` match.
+            matchesEvent = false
+        } else {
+            if !eventId.isEmpty && !deliveredLegacyEventId.isEmpty && deliveredLegacyEventId != eventId {
+                return false
+            }
+            matchesEvent = !eventId.isEmpty && !deliveredLegacyEventId.isEmpty && deliveredLegacyEventId == eventId
+        }
         return matchesTool || matchesEvent
     }
 
@@ -458,8 +488,11 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         let serverId = (userInfo["serverId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let session = (userInfo["session"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let toolUseId = (userInfo["toolUseId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let eventId = (userInfo["eventId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard !serverId.isEmpty, !session.isEmpty, (!toolUseId.isEmpty || !eventId.isEmpty) else {
+        let questionEventId = (userInfo[Self.questionEventIdField] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let legacyEventId = (userInfo["eventId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let eventId = !questionEventId.isEmpty ? questionEventId : legacyEventId
+        let eventIdHash = (userInfo[Self.questionEventIdHashField] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !serverId.isEmpty, !session.isEmpty, (!toolUseId.isEmpty || !eventId.isEmpty || !eventIdHash.isEmpty) else {
             completionHandler(.noData)
             return
         }
@@ -496,6 +529,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         ]
         if !toolUseId.isEmpty { sanitizedInfo["toolUseId"] = toolUseId }
         if !eventId.isEmpty { sanitizedInfo["eventId"] = eventId }
+        if !eventIdHash.isEmpty { sanitizedInfo[Self.questionEventIdHashField] = eventIdHash }
         if !payloadUserId.isEmpty { sanitizedInfo["userId"] = payloadUserId }
         if let payloadOrigin { sanitizedInfo["serverOrigin"] = payloadOrigin }
         if let resolvedAt = userInfo["resolvedAt"] as? NSNumber {
@@ -513,7 +547,8 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
                         toolUseId: toolUseId,
                         eventId: eventId,
                         expectedUserId: effectiveExpectedUserId,
-                        expectedOrigin: effectiveExpectedOrigin
+                        expectedOrigin: effectiveExpectedOrigin,
+                        eventIdHash: eventIdHash
                     )
                 }
                 .map { $0.request.identifier }

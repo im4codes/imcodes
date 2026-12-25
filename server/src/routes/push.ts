@@ -24,6 +24,7 @@ import { MemoryRateLimiter } from '../ws/rate-limiter.js';
 import { SignJWT, importPKCS8 } from 'jose';
 import logger from '../util/logger.js';
 import { mapWithConcurrency } from '../util/concurrency.js';
+import { encodeAskQuestionEventIdFields } from '../util/ask-question-event-id.js';
 import {
   PUSH_RELAY_ATTEMPT_TIMEOUT_MS,
   PUSH_RELAY_DEFAULT_BACKOFF_MS,
@@ -44,6 +45,8 @@ import {
   APNS_PUSH_TYPE_LIVE_ACTIVITY,
   LIVE_ACTIVITY_APNS_TOPIC_SUFFIX,
   LIVE_ACTIVITY_TOKEN_KIND_UPDATE,
+  PUSH_DATA_QUESTION_EVENT_ID_FIELD,
+  PUSH_DATA_QUESTION_EVENT_ID_HASH_FIELD,
   PUSH_DATA_TYPE_ASK_QUESTION,
   PUSH_DATA_TYPE_DEVICE_BIND,
   PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION,
@@ -1282,17 +1285,30 @@ export async function dispatchPush(
   }
 
   const eventId = resolvePushEventId(payload, targetServerId);
-  const rawQuestionEventId = payload.data?.type === PUSH_DATA_TYPE_ASK_QUESTION
-    ? (typeof payload.data?.eventId === 'string' && payload.data.eventId.trim()
-      ? payload.data.eventId.trim()
-      : (typeof payload.eventId === 'string' && payload.eventId.trim() ? payload.eventId.trim() : undefined))
-    : undefined;
+  const isAskQuestionPush = payload.data?.type === PUSH_DATA_TYPE_ASK_QUESTION;
+  const explicitQuestionEventId = isAskQuestionPush && typeof payload.data?.[PUSH_DATA_QUESTION_EVENT_ID_FIELD] === 'string'
+    ? payload.data[PUSH_DATA_QUESTION_EVENT_ID_FIELD].trim()
+    : '';
+  const explicitQuestionEventIdHash = isAskQuestionPush && typeof payload.data?.[PUSH_DATA_QUESTION_EVENT_ID_HASH_FIELD] === 'string'
+    ? payload.data[PUSH_DATA_QUESTION_EVENT_ID_HASH_FIELD].trim()
+    : '';
+  const legacyDataEventId = isAskQuestionPush && typeof payload.data?.eventId === 'string'
+    ? payload.data.eventId.trim()
+    : '';
+  const encodedQuestionId = isAskQuestionPush
+    ? (explicitQuestionEventId
+      ? encodeAskQuestionEventIdFields(explicitQuestionEventId)
+      : (explicitQuestionEventIdHash
+        ? { questionEventIdHash: explicitQuestionEventIdHash }
+        : encodeAskQuestionEventIdFields(legacyDataEventId || undefined)))
+    : {};
 
   if (wantsDesktop) {
     await taskHub.notifyPushNotification(db, {
       userId: payload.userId,
       eventId,
-      ...(rawQuestionEventId && rawQuestionEventId !== eventId ? { questionEventId: rawQuestionEventId } : {}),
+      ...(encodedQuestionId.questionEventId ? { questionEventId: encodedQuestionId.questionEventId } : {}),
+      ...(encodedQuestionId.questionEventIdHash ? { questionEventIdHash: encodedQuestionId.questionEventIdHash } : {}),
       title: payload.title,
       body: payload.body,
       ...(payload.type ? { notificationType: payload.type } : {}),
@@ -1315,6 +1331,8 @@ export async function dispatchPush(
     data: {
       ...(payload.data ?? {}),
       ...(payload.data?.eventId ? {} : { eventId }),
+      ...(encodedQuestionId.questionEventId ? { [PUSH_DATA_QUESTION_EVENT_ID_FIELD]: encodedQuestionId.questionEventId } : {}),
+      ...(encodedQuestionId.questionEventIdHash ? { [PUSH_DATA_QUESTION_EVENT_ID_HASH_FIELD]: encodedQuestionId.questionEventIdHash } : {}),
     },
   };
   if (effectivePayload.data?.type === PUSH_DATA_TYPE_ASK_QUESTION) {
@@ -2461,6 +2479,7 @@ export interface AskResolvedSilentPushParams {
   sessionName: string;
   toolUseId?: string;
   eventId?: string;
+  questionEventIdHash?: string;
   resolvedAt: number;
 }
 
@@ -2478,7 +2497,11 @@ export async function dispatchAskResolvedSilentPush(
     const eventId = typeof params.eventId === 'string' && params.eventId.trim()
       ? params.eventId.trim()
       : undefined;
-    if (!userId || !serverId || !sessionName || !resolveAskQuestionKey(toolUseId, eventId)) return;
+    const encodedEventId = encodeAskQuestionEventIdFields(eventId);
+    const questionEventIdHash = typeof params.questionEventIdHash === 'string' && params.questionEventIdHash.trim()
+      ? params.questionEventIdHash.trim()
+      : encodedEventId.questionEventIdHash;
+    if (!userId || !serverId || !sessionName || !resolveAskQuestionKey(toolUseId, eventId ?? questionEventIdHash)) return;
 
     const hasApns = !!(env.APNS_KEY && env.APNS_KEY_ID && env.APNS_TEAM_ID);
     if (!hasApns || !env.DB) return;
@@ -2506,7 +2529,11 @@ export async function dispatchAskResolvedSilentPush(
       serverId,
       session: sessionName,
       ...(toolUseId ? { toolUseId } : {}),
-      ...(eventId ? { eventId } : {}),
+      ...(encodedEventId.questionEventId ? {
+        eventId: encodedEventId.questionEventId,
+        [PUSH_DATA_QUESTION_EVENT_ID_FIELD]: encodedEventId.questionEventId,
+      } : {}),
+      ...(questionEventIdHash ? { [PUSH_DATA_QUESTION_EVENT_ID_HASH_FIELD]: questionEventIdHash } : {}),
       resolvedAt,
       userId,
       ...(serverOrigin ? { serverOrigin } : {}),
