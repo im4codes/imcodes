@@ -4813,6 +4813,7 @@ describe('ChatView', () => {
 
     // With serverId + messagePinsEnabled + a loaded session deliverable attached to the
     // tail assistant reply, capsules must render AND tail streaming must keep prefix reads at 0.
+    let activeTailTs = 1_700_000_000_000 + 8_000 * 100;
     const originalFetch = globalThis.fetch;
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
@@ -4825,7 +4826,7 @@ describe('ChatView', () => {
           projectName: 'probe',
           projectDir: '/work',
           sourceEventId: null,
-          sourceEventTs: 1_700_000_000_000 + 8_000 * 100,
+          sourceEventTs: activeTailTs,
           title: 'Live Deliverable',
           summary: 'Attached to tail reply',
           tags: ['live'],
@@ -4833,8 +4834,8 @@ describe('ChatView', () => {
           source: 'mcp',
           pinned: false,
           pinnedAt: null,
-          createdAt: 1_700_000_000_000 + 8_000 * 100,
-          updatedAt: 1_700_000_000_000 + 8_000 * 100,
+          createdAt: activeTailTs,
+          updatedAt: activeTailTs,
           items: [{
             id: 'item_stream_1',
             deliverableId: 'del_stream_1',
@@ -4870,6 +4871,7 @@ describe('ChatView', () => {
     try {
       for (const size of [500, 8_000]) {
         let current = makeHistory(size);
+        activeTailTs = current[current.length - 1]!.ts;
         const initialProbe = wrapPrefixProbe(current);
         const view = render(
           <ChatView

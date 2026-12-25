@@ -230,34 +230,23 @@ function findTurnForAnchorTs(turns: readonly TurnBucket[], anchorTs: number): Tu
 function pickFallbackBlockForTimestamp(
   turns: readonly TurnBucket[],
   anchorTs: number,
+  toleranceMs = 0,
 ): { key: string; eventId?: string } | null {
   if (turns.length === 0) return null;
   const turn = findTurnForAnchorTs(turns, anchorTs);
   if (!turn) return null;
 
   if (turn.assistantBlocks.length > 0) {
-    // First look for an assistant block within this turn that ends at or after anchorTs
-    // (never steal a prior turn that already ended before anchorTs!).
+    // Select the first non-task-pair assistant block in this turn that ends at or after
+    // anchorTs - toleranceMs. If no qualified reply has arrived yet, return null so
+    // timestamp-only MCP deliverables wait for the upcoming reply instead of flashing
+    // onto an earlier completed message.
+    const minEndTs = toleranceMs > 0 ? Math.max(0, anchorTs - toleranceMs) : anchorTs;
     for (const b of turn.assistantBlocks) {
-      if (b.endTs >= anchorTs) return b;
-    }
-    // If no later block exists in this turn: only attach to a preceding block in this
-    // same turn if it is the last known turn OR the next turn hasn't started yet.
-    const nextTurn = turns[turn.index + 1];
-    if (!nextTurn || nextTurn.startTs > anchorTs) {
-      for (let i = turn.assistantBlocks.length - 1; i >= 0; i -= 1) {
-        if (turn.assistantBlocks[i]!.startTs <= anchorTs) {
-          return turn.assistantBlocks[i]!;
-        }
-      }
+      if (b.endTs >= minEndTs) return b;
     }
   }
 
-  // If the current turn has no user.message separator and anchorTs lies strictly
-  // between prior-turn.endTs (8000) and current-turn.startTs (12000), a block in
-  // the same turn with endTs >= anchorTs already matched above. Wait: if there was
-  // a user.message separator before anchorTs and the new turn has no assistant reply
-  // yet, return null so we do NOT attach the new turn's deliverable to the previous turn.
   return null;
 }
 
@@ -351,7 +340,7 @@ function resolveSingleWithIndices(
     return null;
   }
 
-  // Fallback for AI deliverables with no sourceEventId at all.
+  // Fallback for AI/MCP deliverables (and manual items) with no sourceEventId at all.
   const anchorTs = typeof record.sourceEventTs === 'number' && Number.isFinite(record.sourceEventTs) && record.sourceEventTs > 0
     ? record.sourceEventTs
     : record.createdAt;
@@ -361,7 +350,8 @@ function resolveSingleWithIndices(
   if (idx.earliestWindowTs > 0 && anchorTs < idx.earliestWindowTs && options?.hasOlderEvents !== false) {
     return null;
   }
-  const block = pickFallbackBlockForTimestamp(idx.turns, anchorTs);
+  const toleranceMs = record.source === DELIVERABLE_SOURCES.MCP ? MCP_EVENT_ANCHOR_TOLERANCE_MS : 0;
+  const block = pickFallbackBlockForTimestamp(idx.turns, anchorTs, toleranceMs);
   return block ? { itemKey: block.key, eventId: block.eventId } : null;
 }
 

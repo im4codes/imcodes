@@ -369,7 +369,7 @@ interface Props {
   /** Retry a failed optimistic send — called with the original commandId and text. */
   onResendFailed?: (commandId: string, text: string) => void;
   /** Load the bounded timeline window around an old PostgreSQL-backed pin. */
-  onLoadMessageContext?: (eventId: string, eventTs: number) => Promise<boolean>;
+  onLoadMessageContext?: (eventId: string | null, eventTs: number) => Promise<boolean>;
   /** Compact pinned panels reuse ChatView but intentionally omit message-pin chrome. */
   messagePinsEnabled?: boolean;
   /** Independently enable deliverables chrome & inline capsules (defaults to messagePinsEnabled). */
@@ -2390,6 +2390,33 @@ function writeSdkAgentsOpen(next: boolean): void {
  *  and `CSS.escape` isn't polyfilled in jsdom so `querySelector` blows up in
  *  tests. A direct DOM walk with `dataset.eventId` comparison is trivially
  *  fast for the few dozen elements involved. */
+function resolvePresentationDomEventId(
+  item: Pick<ViewItem, 'key' | 'type' | 'event' | 'eventIds' | 'taskPairNotification'>,
+): string {
+  if (item.type === 'assistant-block') {
+    return item.taskPairNotification
+      ? (item.eventIds?.[item.eventIds.length - 1] ?? item.key)
+      : (item.eventIds?.[0] ?? item.key);
+  }
+  return item.event?.eventId ?? item.eventIds?.[0] ?? item.key;
+}
+
+function findTurnStartIndexForTimestamp(
+  events: readonly TimelineEvent[],
+  anchorTs: number,
+): number {
+  let lastAtOrBefore = -1;
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const ev = events[i]!;
+    if (ev.ts > anchorTs) continue;
+    if (lastAtOrBefore < 0) lastAtOrBefore = i;
+    const isTurnBoundary = ev.type === 'user.message'
+      && !(ev.payload?.automation === true && ev.payload?.automationKind === TASK_PAIR_AUTOMATION_KIND);
+    if (isTurnBoundary) return i;
+  }
+  return lastAtOrBefore >= 0 ? lastAtOrBefore : 0;
+}
+
 function findEventElement(root: ParentNode, eventId: string): HTMLElement | null {
   const candidates = root.querySelectorAll('[data-event-id]');
   for (const el of Array.from(candidates)) {
@@ -4200,12 +4227,15 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     source?: DeliverableRecord['source'];
     recordCreatedAt?: number;
   } | null>(null);
+  const [tsLocateRevision, setTsLocateRevision] = useState(0);
+  const tsLocateLoadAttemptRef = useRef<{ key: string; status: 'loading' | 'done' | 'failed' } | null>(null);
   const [filePanelRevealDir, setFilePanelRevealDir] = useState<string | null>(null);
   useEffect(() => {
     setHeaderPopover(null);
     setFocusDeliverableId(null);
     setDeliverableActionNotice(null);
     setPendingDeliverableLocate(null);
+    tsLocateLoadAttemptRef.current = null;
     setFilePanelRevealDir(null);
   }, [sessionId, serverId]);
   const deliverableRefreshSignal = useMemo(() => {
@@ -6129,9 +6159,14 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         item.key === eventId || item.event?.eventId === eventId || item.eventIds?.includes(eventId)
       ));
       const presentationKey = presentationItem?.key ?? eventId;
+      // Virtual list rows are keyed by stable presentationKey (`claimRunKey`), while
+      // rendered assistant bubbles carry their current leading event id in `data-event-id`.
+      const domEventId = presentationItem ? resolvePresentationDomEventId(presentationItem) : presentationKey;
       setVirtualRevealKey(presentationKey);
       const root = scrollRef.current;
-      const target = root ? findEventElement(root, presentationKey) : null;
+      const target = root
+        ? (findEventElement(root, domEventId) ?? (domEventId !== presentationKey ? findEventElement(root, presentationKey) : null))
+        : null;
       if (root && target) {
         setVirtualRevealKey(undefined);
         onFound(root, target);
@@ -6304,11 +6339,77 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     const locateKey = anchorTarget?.eventId ?? anchorTarget?.itemKey ?? normalizedEventId;
     if (!locateKey) {
       if (loading) return undefined;
+      const anchorTs = pendingDeliverableLocate.eventTs
+        ?? pendingDeliverableLocate.record?.sourceEventTs
+        ?? pendingDeliverableLocate.record?.createdAt
+        ?? null;
+      if (typeof anchorTs !== 'number' || !Number.isFinite(anchorTs) || anchorTs <= 0) {
+        tsLocateLoadAttemptRef.current = null;
+        clearPendingDeliverableSourceJump(clearKey);
+        setPendingDeliverableLocate(null);
+        showDeliverableNotice(t('deliverables.locateFailed'), 'error');
+        return undefined;
+      }
+
+      // First widen the bounded tail derivation window when rawSourceEvents already
+      // contains events at or before anchorTs outside the current derived slice.
+      if (derivedTail.windowStartIndex > 0 && rawSourceEvents.length > 0 && rawSourceEvents[0]!.ts <= anchorTs) {
+        const targetStartIndex = findTurnStartIndexForTimestamp(rawSourceEvents, anchorTs);
+        if (targetStartIndex < derivedTail.windowStartIndex) {
+          const neededTailEvents = rawSourceEvents.length - targetStartIndex;
+          const nextLimit = Math.min(
+            rawSourceEvents.length,
+            Math.max(
+              effectiveRenderLimit + CHAT_RENDER_ITEM_INCREMENT,
+              Math.ceil(neededTailEvents / VIEW_TAIL_EVENTS_PER_ITEM),
+            ),
+          );
+          if (nextLimit > effectiveRenderLimit) {
+            setRenderItemLimit(nextLimit);
+            return undefined;
+          }
+        }
+      }
+
+      // Next, if history may hold the owning turn/reply, fetch timestamp-bounded context once per request.
+      const requestScopeKey = `${serverId ?? ''}\u0001${sessionId ?? ''}\u0001${clearKey ?? ''}\u0001${anchorTs}`;
+      if (onLoadMessageContext && (hasOlderHistory || rawSourceEvents.length === 0 || rawSourceEvents[0]!.ts > anchorTs)) {
+        const priorAttempt = tsLocateLoadAttemptRef.current;
+        if (!priorAttempt || priorAttempt.key !== requestScopeKey) {
+          tsLocateLoadAttemptRef.current = { key: requestScopeKey, status: 'loading' };
+          let cancelled = false;
+          void onLoadMessageContext(null, anchorTs).then((loaded) => {
+            if (cancelled || tsLocateLoadAttemptRef.current?.key !== requestScopeKey) return;
+            if (!loaded) {
+              tsLocateLoadAttemptRef.current = { key: requestScopeKey, status: 'failed' };
+              clearPendingDeliverableSourceJump(clearKey);
+              setPendingDeliverableLocate(null);
+              showDeliverableNotice(t('deliverables.locateFailed'), 'error');
+              return;
+            }
+            tsLocateLoadAttemptRef.current = { key: requestScopeKey, status: 'done' };
+            setTsLocateRevision((n) => n + 1);
+          }).catch(() => {
+            if (cancelled || tsLocateLoadAttemptRef.current?.key !== requestScopeKey) return;
+            tsLocateLoadAttemptRef.current = { key: requestScopeKey, status: 'failed' };
+            clearPendingDeliverableSourceJump(clearKey);
+            setPendingDeliverableLocate(null);
+            showDeliverableNotice(t('deliverables.locateFailed'), 'error');
+          });
+          return () => {
+            cancelled = true;
+          };
+        }
+        if (priorAttempt.status === 'loading') return undefined;
+      }
+
+      tsLocateLoadAttemptRef.current = null;
       clearPendingDeliverableSourceJump(clearKey);
       setPendingDeliverableLocate(null);
       showDeliverableNotice(t('deliverables.locateFailed'), 'error');
       return undefined;
     }
+    tsLocateLoadAttemptRef.current = null;
     return revealEvent(locateKey, (root, target) => {
       commitExplicitLocateScroll(root, target);
       target.classList.add('chat-pin-located');
@@ -6320,7 +6421,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       setPendingDeliverableLocate(null);
       showDeliverableNotice(t('deliverables.locateFailed'), 'error');
     }, pendingDeliverableLocate.eventTs ?? undefined);
-  }, [eventsProp, hasOlderHistory, hasOlderOutsideWindow, loading, pendingDeliverableLocate, revealEvent, renderedRevision, serverId, sessionId, showDeliverableNotice, t, viewItems, workdir]);
+  }, [derivedTail.windowStartIndex, effectiveRenderLimit, eventsProp, hasOlderHistory, hasOlderOutsideWindow, loading, onLoadMessageContext, pendingDeliverableLocate, rawSourceEvents, revealEvent, renderedRevision, serverId, sessionId, showDeliverableNotice, t, tsLocateRevision, viewItems, workdir]);
 
   const scrollScopeKey = sessionId ? `${serverId ?? ''}:${sessionId}` : (serverId ?? '');
   const loadOlderSlotShownForScopeRef = useRef<{ scope: string; shown: boolean }>({ scope: scrollScopeKey, shown: false });
@@ -9159,9 +9260,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
               return <SupervisionStatusRun key={item.key} item={item} />;
             }
             if (item.type === 'assistant-block') {
-              const blockId = item.taskPairNotification
-                ? (item.eventIds?.[item.eventIds.length - 1] ?? item.key)
-                : (item.eventIds?.[0] ?? item.key);
+              const blockId = resolvePresentationDomEventId(item);
               if (item.taskPairNotification) {
                 return (
                   <TaskPairEventChip

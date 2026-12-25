@@ -42,6 +42,7 @@ import {
   isDeliverableQuotable,
 } from '../src/util/deliverable-quote.js';
 import { ChatView } from '../src/components/ChatView.js';
+import { __resetRunKeysForTests } from '../src/components/chat-run-keys.js';
 import { domNodeToPlainText } from '../src/util/dom-to-text.js';
 import { TASK_PAIR_TIMELINE_EVENT } from '@shared/task-pair.js';
 import type { TimelineEvent, WsClient } from '../src/ws-client.js';
@@ -2391,5 +2392,316 @@ describe('ChatView deliverable entry-point integration', () => {
     const copied = domNodeToPlainText(userBubble);
     expect(copied).toContain('Please review this spec');
     expect(copied).not.toContain('User Spec Sheet');
+  });
+
+  it('keeps timestamp-only MCP deliverables unattached until the streaming/final reply appears and honors 1500/1501ms boundary', async () => {
+    const baseItems = [
+      { key: 'u1', type: 'event' as const, eventId: 'evt_u1', eventType: 'user.message', ts: 1_000, lastTs: 1_000 },
+      { key: 'old', type: 'assistant-block' as const, eventIds: ['evt_old'], ts: 2_000, lastTs: 2_000 },
+      { key: 'tp1', type: 'assistant-block' as const, eventIds: ['evt_tp1'], isTaskPairNotification: true, ts: 3_000, lastTs: 3_000 },
+      { key: 'tp2', type: 'assistant-block' as const, eventIds: ['evt_tp2'], isTaskPairNotification: true, ts: 4_000, lastTs: 4_000 },
+      { key: 'tp3', type: 'assistant-block' as const, eventIds: ['evt_tp3'], isTaskPairNotification: true, ts: 5_000, lastTs: 5_000 },
+    ];
+    const mcpA = makeDeliverable({ id: 'd_9000', title: 'Pack A', source: DELIVERABLE_SOURCES.MCP, sourceEventId: null, sourceEventTs: 9_000, createdAt: 9_000 });
+    const mcpB = makeDeliverable({ id: 'd_9200', title: 'Pack B', source: DELIVERABLE_SOURCES.MCP, sourceEventId: null, sourceEventTs: 9_200, createdAt: 9_200 });
+
+    // Before final reply exists: both resolvers return empty/null (never flash on old reply).
+    expect(matchDeliverablesToTimelineItems([mcpA, mcpB], baseItems, 'srv_1', 'deck_demo_brain').size).toBe(0);
+    expect(resolveDeliverableAnchorTarget(mcpA, baseItems, 'srv_1', 'deck_demo_brain')).toBeNull();
+
+    // Exact 1500ms vs 1501ms tolerance boundary.
+    const cand1500 = [
+      ...baseItems,
+      { key: 'b_7500', type: 'assistant-block' as const, eventIds: ['evt_7500'], ts: 7_400, lastTs: 7_500 },
+      { key: 'b_10000', type: 'assistant-block' as const, eventIds: ['evt_10000'], ts: 10_000, lastTs: 10_000 },
+    ];
+    expect(matchDeliverablesToTimelineItems([mcpA], cand1500, 'srv_1', 'deck_demo_brain').get('b_7500')?.map((d) => d.id)).toEqual(['d_9000']);
+    expect(resolveDeliverableAnchorTarget(mcpA, cand1500, 'srv_1', 'deck_demo_brain')?.eventId).toBe('evt_7500');
+
+    const cand1501 = [
+      ...baseItems,
+      { key: 'b_7499', type: 'assistant-block' as const, eventIds: ['evt_7499'], ts: 7_400, lastTs: 7_499 },
+    ];
+    expect(matchDeliverablesToTimelineItems([mcpA], cand1501, 'srv_1', 'deck_demo_brain').size).toBe(0);
+    expect(resolveDeliverableAnchorTarget(mcpA, cand1501, 'srv_1', 'deck_demo_brain')).toBeNull();
+    const cand1501WithFinal = [
+      ...cand1501,
+      { key: 'b_10000', type: 'assistant-block' as const, eventIds: ['evt_10000'], ts: 10_000, lastTs: 10_000 },
+    ];
+    expect(matchDeliverablesToTimelineItems([mcpA], cand1501WithFinal, 'srv_1', 'deck_demo_brain').get('b_10000')?.map((d) => d.id)).toEqual(['d_9000']);
+
+    // Candidate ending at 8500 (within 1500ms of 9000) is selected consistently by both resolvers.
+    const cand8500 = [
+      ...baseItems,
+      { key: 'b_8500', type: 'assistant-block' as const, eventIds: ['evt_8500'], ts: 8_200, lastTs: 8_500 },
+      { key: 'b_10000', type: 'assistant-block' as const, eventIds: ['evt_10000'], ts: 10_000, lastTs: 10_000 },
+    ];
+    expect(matchDeliverablesToTimelineItems([mcpA], cand8500, 'srv_1', 'deck_demo_brain').get('b_8500')?.map((d) => d.id)).toEqual(['d_9000']);
+    expect(resolveDeliverableAnchorTarget(mcpA, cand8500, 'srv_1', 'deck_demo_brain')?.eventId).toBe('evt_8500');
+
+    // 3-stage real ChatView test: (1) old + task cards only -> (2) streaming=true -> (3) completed.
+    apiMocks.listDeliverables.mockResolvedValue({
+      items: [mcpA, mcpB],
+      total: 2,
+      page: 1,
+      pageSize: 20,
+      totalPages: 1,
+      counts: { total: 2, pinned: 0, currentSession: 2 },
+    });
+    const stage1Events: TimelineEvent[] = [
+      { eventId: 'evt_u1', type: 'user.message', ts: 1_000, source: 'user', confidence: 'high', payload: { text: 'Start' } },
+      { eventId: 'evt_old', type: 'assistant.text', ts: 2_000, source: 'daemon', confidence: 'high', payload: { text: 'Old reply' } },
+      { eventId: 'evt_tp1', type: TASK_PAIR_TIMELINE_EVENT, ts: 3_000, source: 'daemon', confidence: 'high', payload: { taskId: 'tsk_s', verb: 'STARTED', title: 'Job' } },
+      { eventId: 'evt_tp2', type: TASK_PAIR_TIMELINE_EVENT, ts: 4_000, source: 'daemon', confidence: 'high', payload: { taskId: 'tsk_s', verb: 'PASS', title: 'Job' } },
+      { eventId: 'evt_tp3', type: TASK_PAIR_TIMELINE_EVENT, ts: 5_000, source: 'daemon', confidence: 'high', payload: { taskId: 'tsk_s', verb: 'DONE', title: 'Job' } },
+    ];
+    const view = render(h(ChatView, {
+      events: stage1Events,
+      loading: false,
+      visible: true,
+      sessionId: 'deck_demo_brain',
+      serverId: 'srv_1',
+      workdir: '/project',
+      messagePinsEnabled: true,
+    }));
+    await waitFor(() => expect(apiMocks.listDeliverables).toHaveBeenCalled());
+    expect(view.container.querySelectorAll('[data-testid="deliverable-capsule"]')).toHaveLength(0);
+    expect(view.container.querySelector('[data-event-id="evt_old"]')?.querySelector('[data-testid="deliverable-capsule"]')).toBeNull();
+
+    // Stage 2: final reply starts streaming.
+    const stage2Events: TimelineEvent[] = [
+      ...stage1Events,
+      { eventId: 'evt_final_stream', type: 'assistant.text', ts: 10_000, source: 'daemon', confidence: 'high', payload: { text: 'Summary partial', streaming: true } },
+    ];
+    view.rerender(h(ChatView, {
+      events: stage2Events,
+      loading: false,
+      visible: true,
+      sessionId: 'deck_demo_brain',
+      serverId: 'srv_1',
+      workdir: '/project',
+      messagePinsEnabled: true,
+    }));
+    await waitFor(() => expect(view.container.querySelectorAll('[data-testid="deliverable-capsule"]')).toHaveLength(2));
+    const streamBubble = view.container.querySelector('[data-event-id="evt_final_stream"]') as HTMLElement;
+    expect(streamBubble.querySelectorAll('[data-testid="deliverable-capsule"]')).toHaveLength(2);
+    expect(view.container.querySelector('[data-event-id="evt_old"]')?.querySelector('[data-testid="deliverable-capsule"]')).toBeNull();
+
+    // Stage 3: final reply completes.
+    const stage3Events: TimelineEvent[] = [
+      ...stage1Events,
+      { eventId: 'evt_final_stream', type: 'assistant.text', ts: 10_000, source: 'daemon', confidence: 'high', payload: { text: 'Summary complete', streaming: false } },
+    ];
+    view.rerender(h(ChatView, {
+      events: stage3Events,
+      loading: false,
+      visible: true,
+      sessionId: 'deck_demo_brain',
+      serverId: 'srv_1',
+      workdir: '/project',
+      messagePinsEnabled: true,
+    }));
+    await waitFor(() => expect(view.container.querySelectorAll('[data-testid="deliverable-capsule"]')).toHaveLength(2));
+    const doneBubble = view.container.querySelector('[data-event-id="evt_final_stream"]') as HTMLElement;
+    expect(doneBubble.querySelectorAll('[data-testid="deliverable-capsule"]')).toHaveLength(2);
+  });
+
+  it('widens derived tail (>336 events), loads history by timestamp, handles no-match and cross-session jumps without sourceEventId', async () => {
+    // 1. >336 raw events already in eventsProp, target turn sits at the beginning outside default tail.
+    const targetRec = makeDeliverable({
+      id: 'del_long_ts',
+      title: 'Old Turn Pack',
+      source: DELIVERABLE_SOURCES.MCP,
+      sourceEventId: null,
+      sourceEventTs: 1_200,
+      createdAt: 1_200,
+    });
+    apiMocks.listDeliverables.mockResolvedValue({
+      items: [targetRec],
+      total: 1,
+      page: 1,
+      pageSize: 20,
+      totalPages: 1,
+      counts: { total: 1, pinned: 0, currentSession: 1 },
+    });
+    const oldTurn: TimelineEvent[] = [
+      { eventId: 'evt_old_u0', type: 'user.message', ts: 1_000, source: 'user', confidence: 'high', payload: { text: 'Old ask' } },
+      { eventId: 'evt_old_final', type: 'assistant.text', ts: 1_500, source: 'daemon', confidence: 'high', payload: { text: 'Old final answer' } },
+    ];
+    const recentNoise: TimelineEvent[] = Array.from({ length: 380 }, (_, idx) => ({
+      eventId: `evt_noise_${idx}`,
+      type: idx % 2 === 0 ? 'user.message' : 'assistant.text',
+      ts: 10_000 + idx * 100,
+      source: idx % 2 === 0 ? 'user' : 'daemon',
+      confidence: 'high',
+      payload: { text: `Noise ${idx}` },
+    }));
+    const longView = render(h(ChatView, {
+      events: [...oldTurn, ...recentNoise],
+      loading: false,
+      visible: true,
+      sessionId: 'deck_demo_brain',
+      serverId: 'srv_1',
+      workdir: '/project',
+      messagePinsEnabled: true,
+      hasOlderHistory: false,
+    }));
+    fireEvent.click(await longView.findByTestId('deliverables-trigger'));
+    const longJumpBtn = await longView.findByText('deliverables.jumpToSource');
+    fireEvent.click(longJumpBtn);
+    await waitFor(() => {
+      const target = longView.container.querySelector('[data-event-id="evt_old_final"]');
+      expect(target?.classList.contains('chat-pin-located')).toBe(true);
+    }, { timeout: 3_000 });
+    expect(longView.container.querySelector('[data-event-id="evt_old_final"]')?.querySelector('[data-testid="deliverable-capsule"]')).not.toBeNull();
+    expect(peekPendingDeliverableSourceJump()).toBeNull();
+    longView.unmount();
+
+    // 2. Truly unloaded history: calls onLoadMessageContext(null, anchorTs) once and locates after merge.
+    const onLoadMessageContext = vi.fn(async (eid: string | null, ts: number) => {
+      expect(eid).toBeNull();
+      expect(ts).toBe(1_200);
+      histView.rerender(h(ChatView, {
+        events: [...oldTurn, ...recentNoise.slice(0, 4)],
+        loading: false,
+        visible: true,
+        sessionId: 'deck_demo_brain',
+        serverId: 'srv_1',
+        workdir: '/project',
+        messagePinsEnabled: true,
+        hasOlderHistory: true,
+        onLoadMessageContext,
+      }));
+      return true;
+    });
+    const histView = render(h(ChatView, {
+      events: recentNoise.slice(0, 4),
+      loading: false,
+      visible: true,
+      sessionId: 'deck_demo_brain',
+      serverId: 'srv_1',
+      workdir: '/project',
+      messagePinsEnabled: true,
+      hasOlderHistory: true,
+      onLoadMessageContext,
+    }));
+    fireEvent.click(await histView.findByTestId('deliverables-trigger'));
+    fireEvent.click(await histView.findByText('deliverables.jumpToSource'));
+    await waitFor(() => expect(onLoadMessageContext).toHaveBeenCalledTimes(1));
+    await waitFor(() => {
+      expect(histView.container.querySelector('[data-event-id="evt_old_final"]')?.classList.contains('chat-pin-located')).toBe(true);
+    }, { timeout: 3_000 });
+    expect(peekPendingDeliverableSourceJump()).toBeNull();
+    histView.unmount();
+
+    // 3. No match on server: clears pending jump and shows locateFailed notice.
+    const failLoad = vi.fn(async () => false);
+    const missView = render(h(ChatView, {
+      events: recentNoise.slice(0, 4),
+      loading: false,
+      visible: true,
+      sessionId: 'deck_demo_brain',
+      serverId: 'srv_1',
+      workdir: '/project',
+      messagePinsEnabled: true,
+      hasOlderHistory: true,
+      onLoadMessageContext: failLoad,
+    }));
+    fireEvent.click(await missView.findByTestId('deliverables-trigger'));
+    fireEvent.click(await missView.findByText('deliverables.jumpToSource'));
+    await waitFor(() => expect(failLoad).toHaveBeenCalledTimes(1));
+    await waitFor(() => {
+      expect(missView.container.textContent).toContain('deliverables.locateFailed');
+    });
+    expect(peekPendingDeliverableSourceJump()).toBeNull();
+    missView.unmount();
+
+    // 4. Cross-session jump request with eventId: null clears by requestId on success.
+    requestDeliverableSourceJump({
+      serverId: 'srv_1',
+      sessionName: 'deck_demo_brain',
+      eventId: null,
+      eventTs: 1_200,
+      deliverableId: 'del_long_ts',
+      source: DELIVERABLE_SOURCES.MCP,
+      recordCreatedAt: 1_200,
+    });
+    const crossView = render(h(ChatView, {
+      events: oldTurn,
+      loading: false,
+      visible: true,
+      sessionId: 'deck_demo_brain',
+      serverId: 'srv_1',
+      workdir: '/project',
+      messagePinsEnabled: true,
+      hasOlderHistory: false,
+    }));
+    await waitFor(() => {
+      expect(crossView.container.querySelector('[data-event-id="evt_old_final"]')?.classList.contains('chat-pin-located')).toBe(true);
+    }, { timeout: 2_000 });
+    expect(peekPendingDeliverableSourceJump()).toBeNull();
+  });
+
+  it('locates and highlights a sliding merged assistant block whose leading event was dropped', async () => {
+    __resetRunKeysForTests();
+    const rec = makeDeliverable({
+      id: 'del_sliding_block',
+      title: 'Sliding Pack',
+      source: DELIVERABLE_SOURCES.MCP,
+      sourceEventId: null,
+      sourceEventTs: 1_005,
+      createdAt: 1_005,
+    });
+    apiMocks.listDeliverables.mockResolvedValue({
+      items: [rec],
+      total: 1,
+      page: 1,
+      pageSize: 20,
+      totalPages: 1,
+      counts: { total: 1, pinned: 0, currentSession: 1 },
+    });
+    const mk = (i: number): TimelineEvent => ({
+      eventId: `e${i}`,
+      type: 'assistant.text',
+      ts: 1_000 + i,
+      source: 'daemon',
+      confidence: 'high',
+      payload: { text: `chunk ${i}` },
+    });
+    const initial = [mk(0), mk(1), mk(2)];
+    const view = render(h(ChatView, {
+      events: initial,
+      loading: false,
+      visible: true,
+      sessionId: 'deck_demo_brain',
+      serverId: 'srv_1',
+      workdir: '/project',
+      messagePinsEnabled: true,
+      hasOlderHistory: false,
+    }));
+    await waitFor(() => expect(view.container.querySelector('[data-event-id="e0"]')).not.toBeNull());
+
+    // Drop oldest event `e0`: claimRunKey keeps item.key='e0', while DOM data-event-id shifts to 'e1'.
+    view.rerender(h(ChatView, {
+      events: [mk(1), mk(2)],
+      loading: false,
+      visible: true,
+      sessionId: 'deck_demo_brain',
+      serverId: 'srv_1',
+      workdir: '/project',
+      messagePinsEnabled: true,
+      hasOlderHistory: false,
+    }));
+    await waitFor(() => {
+      const shifted = view.container.querySelector('[data-event-id="e1"]');
+      expect(shifted?.querySelector('[data-testid="deliverable-capsule"]')).not.toBeNull();
+    });
+
+    fireEvent.click(await view.findByTestId('deliverables-trigger'));
+    fireEvent.click(await view.findByText('deliverables.jumpToSource'));
+    await waitFor(() => {
+      expect(view.container.querySelector('[data-event-id="e1"]')?.classList.contains('chat-pin-located')).toBe(true);
+    }, { timeout: 2_000 });
+    expect(peekPendingDeliverableSourceJump()).toBeNull();
   });
 });

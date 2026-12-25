@@ -1,4 +1,5 @@
 import { INCOGNITO_TIMELINE_PAYLOAD, isIncognitoSession } from '@shared/session-incognito-types.js';
+import { TASK_PAIR_AUTOMATION_KIND } from '@shared/task-pair.js';
 import {
   clearIncognitoTimelineRegistry,
   isIncognitoTimelineSession,
@@ -3202,7 +3203,7 @@ export interface UseTimelineResult {
   /** Load a bounded window around a PostgreSQL-pinned message into the local
    * timeline, so ChatView can reveal and scroll to an event older than the
    * current in-memory tail. */
-  loadMessageContext: (eventId: string, eventTs: number) => Promise<boolean>;
+  loadMessageContext: (eventId: string | null, eventTs: number) => Promise<boolean>;
 }
 
 export interface UseTimelineOptions {
@@ -5987,9 +5988,10 @@ export function useTimeline(
     settleOptimisticByTimelineProgress,
   ]);
 
-  const loadMessageContext = useCallback(async (eventId: string, eventTs: number): Promise<boolean> => {
-    if (!serverId || !sessionId || disableHistory || !eventId || !Number.isFinite(eventTs)) return false;
-    if (eventsRef.current.some((event) => event.eventId === eventId)) return true;
+  const loadMessageContext = useCallback(async (eventId: string | null, eventTs: number): Promise<boolean> => {
+    const normalizedEventId = typeof eventId === 'string' && eventId.trim().length > 0 ? eventId.trim() : null;
+    if (!serverId || !sessionId || disableHistory || !Number.isFinite(eventTs) || eventTs <= 0) return false;
+    if (normalizedEventId && eventsRef.current.some((event) => event.eventId === normalizedEventId)) return true;
     const requestedKey = cacheKeyRef.current;
     if (!requestedKey) return false;
 
@@ -6035,10 +6037,12 @@ export function useTimeline(
           );
           continue;
         }
-        const anchorIndex = inWindow.findIndex((event) => event.eventId === eventId);
+        const anchorIndex = normalizedEventId
+          ? inWindow.findIndex((event) => event.eventId === normalizedEventId)
+          : -1;
         following = (anchorIndex >= 0
           ? inWindow.slice(anchorIndex + 1)
-          : inWindow.filter((event) => event.ts > eventTs))
+          : inWindow.filter((event) => (normalizedEventId ? event.ts > eventTs : event.ts >= eventTs)))
           .slice(0, MESSAGE_PIN_LIMITS.CONTEXT_EVENTS_AFTER);
         if (following.length > 0 || beforeTs >= newestUsefulTs) break;
         emptyLowerSpanMs = spanMs;
@@ -6053,12 +6057,44 @@ export function useTimeline(
         }
       }
 
-      const anchorIndex = preceding.findIndex((event) => event.eventId === eventId);
-      if (anchorIndex < 0) return false;
-      const context = [
-        ...preceding.slice(Math.max(0, anchorIndex - MESSAGE_PIN_LIMITS.CONTEXT_EVENTS_BEFORE), anchorIndex + 1),
-        ...following,
-      ];
+      if (cacheKeyRef.current !== requestedKey) return false;
+      let context: TimelineEvent[];
+      if (normalizedEventId) {
+        const anchorIndex = preceding.findIndex((event) => event.eventId === normalizedEventId);
+        if (anchorIndex < 0) return false;
+        context = [
+          ...preceding.slice(Math.max(0, anchorIndex - MESSAGE_PIN_LIMITS.CONTEXT_EVENTS_BEFORE), anchorIndex + 1),
+          ...following,
+        ];
+      } else {
+        // Timestamp-only context lookup (e.g. new MCP deliverables without sourceEventId):
+        // include the owning turn boundary (latest non-automation user.message <= eventTs)
+        // plus any candidate events near eventTs and following replies, deduplicated by eventId.
+        const minCandidateTs = Math.max(0, eventTs - 1_500);
+        const hasNearPreceding = preceding.some((ev) => ev.ts >= minCandidateTs);
+        if (!hasNearPreceding && following.length === 0) return false;
+        let turnStartIdx = -1;
+        for (let i = preceding.length - 1; i >= 0; i -= 1) {
+          const ev = preceding[i]!;
+          const isTurnBoundary = ev.type === 'user.message'
+            && !(ev.payload?.automation === true && ev.payload?.automationKind === TASK_PAIR_AUTOMATION_KIND);
+          if (isTurnBoundary && ev.ts <= eventTs) {
+            turnStartIdx = i;
+            break;
+          }
+        }
+        const beforeSliceStart = turnStartIdx >= 0
+          ? Math.min(turnStartIdx, Math.max(0, preceding.length - MESSAGE_PIN_LIMITS.CONTEXT_EVENTS_BEFORE))
+          : Math.max(0, preceding.length - MESSAGE_PIN_LIMITS.CONTEXT_EVENTS_BEFORE);
+        const seenIds = new Set<string>();
+        context = [];
+        for (const ev of [...preceding.slice(beforeSliceStart), ...following]) {
+          if (seenIds.has(ev.eventId)) continue;
+          seenIds.add(ev.eventId);
+          context.push(ev);
+        }
+        if (context.length === 0) return false;
+      }
       // A normal expanded timeline retains the newest MAX_HISTORY_EVENTS. An
       // old pin can sit before every one of those rows, so a normal bounded
       // merge would immediately trim the just-loaded anchor back out. Keep

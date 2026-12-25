@@ -163,4 +163,54 @@ describe('useTimeline pinned-message context loading', () => {
     await waitFor(() => expect(screen.getByTestId('events').textContent).toContain('dense-anchor|dense-successor'));
     expect(fetchHistoryMock.mock.calls.length).toBeLessThan(10);
   });
+
+  it('loads turn boundary and following reply by timestamp when eventId is null, and returns false when nothing matches', async () => {
+    const sessionName = 'deck_pin_ts_only';
+    fetchHistoryMock.mockImplementation(async (
+      _serverId: string,
+      _sessionName: string,
+      options: { afterTs?: number; beforeTs?: number },
+    ) => {
+      if (options.afterTs === undefined) {
+        if ((options.beforeTs ?? 0) === 50_001) {
+          return { events: [event('far-old', 1_000, 'way earlier', sessionName)], hasMore: false };
+        }
+        return {
+          events: [
+            { ...event('turn-user', 9_000, 'ship it', sessionName), type: 'user.message' as const },
+            event('turn-old-reply', 9_200, 'earlier note', sessionName),
+          ],
+          hasMore: false,
+        };
+      }
+      if ((options.afterTs ?? 0) === 49_999) {
+        return { events: [], hasMore: false };
+      }
+      return {
+        events: [
+          event('turn-final', 10_500, 'final summary', sessionName),
+        ],
+        hasMore: false,
+      };
+    });
+
+    let timeline: ReturnType<typeof useTimeline> | null = null;
+    function Probe() {
+      timeline = useTimeline(sessionName, null, 'srv-pin-context', { isActiveSession: false });
+      return <div data-testid="events">{timeline.events.map((item) => item.eventId).join('|')}</div>;
+    }
+    render(<Probe />);
+
+    await act(async () => {
+      await expect(timeline!.loadMessageContext(null, 50_000)).resolves.toBe(false);
+    });
+    await act(async () => {
+      await expect(timeline!.loadMessageContext(null, 10_000)).resolves.toBe(true);
+    });
+    await waitFor(() => {
+      const ids = screen.getByTestId('events').textContent ?? '';
+      expect(ids).toContain('turn-user');
+      expect(ids).toContain('turn-final');
+    });
+  });
 });
