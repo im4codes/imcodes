@@ -38,7 +38,7 @@ const TEST_HTML = `<!doctype html>
 </html>`;
 
 describe('ChatView titlebar theme toggle & branch chip narrow-width layout in Chromium', () => {
-  it('keeps Aa, icon theme toggle, branch chip/icon, pins, usage, TTS, top actions, and collapsed task strip non-overlapping across 320px-1024px', { timeout: 90_000 }, async () => {
+  it('keeps Aa, icon theme toggle, branch chip/icon, pins, usage, TTS, top actions, and collapsed task strip non-overlapping across 320px-1024px', { timeout: 120_000 }, async () => {
     const require = createRequire(import.meta.url);
     const { chromium } = require('playwright') as typeof import('playwright');
     const executablePath = resolveChromiumExecutable(chromium);
@@ -836,6 +836,141 @@ describe('ChatView titlebar theme toggle & branch chip narrow-width layout in Ch
             expect(restoredReport.isCompact, `${tc.label} kb restore: exits compact mode`).toBe(false);
             expect(restoredReport.pagination!.bottom, `${tc.label} kb restore: pagination inside panel`).toBeLessThanOrEqual(restoredReport.panel!.bottom + 0.5);
           }
+        } finally {
+          await context.close();
+        }
+      }
+      // Bidirectional 640px breakpoint transition preserves search filter, focus, selection,
+      // and visible scroll item across desktop-portal <-> mobile-inline <-> compact scroll containers.
+      {
+        const context = await browser.newContext({ viewport: { width: 720, height: 620 } });
+        try {
+          const page = await context.newPage();
+          await page.route('https://imcodes.test/**', (route) =>
+            route.fulfill({ contentType: 'text/html', body: htmlWithStyles }),
+          );
+          await page.goto('https://imcodes.test/');
+          await page.addScriptTag({ content: bundleCode });
+          await page.evaluate((arg) => {
+            localStorage.setItem(arg.storageKey, arg.theme);
+            document.documentElement.dataset.theme = arg.theme;
+            (window as any).__useRealDeliverablesI18n = true;
+            (window as any).__fixtureDeliverableItems = arg.items;
+            (window as any).__fixtureDeliverableCount = arg.items.length;
+            (window as any).__fixtureDeliverableTotalPages = 1;
+            (window as any).__mountTitlebarTest({
+              mobile: false,
+              branch: 'dev',
+              events: [{ eventId: 'm1', type: 'assistant.text', ts: 1700000000000, payload: { text: 'hello' } }],
+            });
+          }, {
+            storageKey: APP_THEME_STORAGE_KEY,
+            theme: APP_THEME_MODE.DARK,
+            items: sampleItems,
+          });
+
+          await page.waitForSelector('[data-testid="deliverables-trigger"]', { timeout: 5_000 });
+          await page.click('[data-testid="deliverables-trigger"]');
+          await page.waitForSelector('[data-testid="deliverables-panel"]', { timeout: 5_000 });
+          await page.waitForSelector('[data-testid="deliverables-card"]', { timeout: 5_000 });
+
+          const searchSel = '[data-testid="deliverables-panel"] .deliverables-filters input[type="search"]';
+          await page.click(searchSel);
+          await page.fill(searchSel, 'report');
+          await page.evaluate((sel) => {
+            const input = document.querySelector(sel) as HTMLInputElement;
+            input.focus();
+            input.setSelectionRange(2, 5);
+            const list = document.querySelector('[data-testid="deliverables-panel"] .deliverables-list') as HTMLElement;
+            list.scrollTop = 250;
+          }, searchSel);
+          await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+
+          const readState = () => page.evaluate(() => {
+            const panel = document.querySelector('[data-testid="deliverables-panel"]') as HTMLElement | null;
+            if (!panel) return null;
+            const input = panel.querySelector('.deliverables-filters input[type="search"]') as HTMLInputElement;
+            const list = panel.querySelector('.deliverables-list') as HTMLElement;
+            const scrollBody = panel.querySelector('.deliverables-scroll-body') as HTMLElement;
+            const compact = panel.classList.contains('is-compact');
+            const activeScrollEl = compact ? scrollBody : list;
+            const containerRect = activeScrollEl.getBoundingClientRect();
+            let topVisibleId: string | null = null;
+            for (const card of activeScrollEl.querySelectorAll('[data-deliverable-id]')) {
+              const r = card.getBoundingClientRect();
+              if (r.height > 0 && r.bottom > containerRect.top + 1) {
+                topVisibleId = card.getAttribute('data-deliverable-id');
+                break;
+              }
+            }
+            return {
+              isDesktopPortal: panel.classList.contains('is-desktop-portal'),
+              position: getComputedStyle(panel).position,
+              isCompact: compact,
+              query: input.value,
+              searchFocused: document.activeElement === input,
+              selectionStart: input.selectionStart,
+              selectionEnd: input.selectionEnd,
+              listScrollTop: list.scrollTop,
+              bodyScrollTop: scrollBody.scrollTop,
+              topVisibleId,
+            };
+          });
+
+          const before = await readState();
+          expect(before).not.toBeNull();
+          expect(before!.isDesktopPortal).toBe(true);
+          expect(before!.isCompact).toBe(false);
+          expect(before!.query).toBe('report');
+          expect(before!.searchFocused).toBe(true);
+          expect(before!.selectionStart).toBe(2);
+          expect(before!.selectionEnd).toBe(5);
+          expect(before!.listScrollTop).toBeGreaterThanOrEqual(200);
+          expect(before!.topVisibleId).not.toBeNull();
+
+          // Desktop portal (720x620) -> mobile inline (620x620)
+          await page.setViewportSize({ width: 620, height: 620 });
+          await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+          const afterMobile = await readState();
+          expect(afterMobile).not.toBeNull();
+          expect(afterMobile!.isDesktopPortal).toBe(false);
+          expect(afterMobile!.position).toBe('absolute');
+          expect(afterMobile!.query).toBe('report');
+          expect(afterMobile!.searchFocused).toBe(true);
+          expect(afterMobile!.selectionStart).toBe(2);
+          expect(afterMobile!.selectionEnd).toBe(5);
+          expect(Math.abs(afterMobile!.listScrollTop - before!.listScrollTop)).toBeLessThanOrEqual(2);
+          expect(afterMobile!.topVisibleId).toBe(before!.topVisibleId);
+
+          // Mobile inline normal (620x620) -> mobile inline compact (620x300, scroll container swaps to .deliverables-scroll-body)
+          await page.setViewportSize({ width: 620, height: 300 });
+          await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+          const afterCompact = await readState();
+          expect(afterCompact).not.toBeNull();
+          expect(afterCompact!.isCompact).toBe(true);
+          expect(afterCompact!.query).toBe('report');
+          expect(afterCompact!.searchFocused).toBe(true);
+          expect(afterCompact!.bodyScrollTop).toBeGreaterThan(0);
+          expect(afterCompact!.topVisibleId).toBe(before!.topVisibleId);
+
+          // Mobile compact (620x300) -> desktop portal normal (720x620)
+          await page.setViewportSize({ width: 720, height: 620 });
+          await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+          const afterDesktop = await readState();
+          expect(afterDesktop).not.toBeNull();
+          expect(afterDesktop!.isDesktopPortal).toBe(true);
+          expect(afterDesktop!.position).toBe('fixed');
+          expect(afterDesktop!.isCompact).toBe(false);
+          expect(afterDesktop!.query).toBe('report');
+          expect(afterDesktop!.searchFocused).toBe(true);
+          expect(afterDesktop!.selectionStart).toBe(2);
+          expect(afterDesktop!.selectionEnd).toBe(5);
+          expect(afterDesktop!.listScrollTop).toBeGreaterThan(0);
+          expect(afterDesktop!.topVisibleId).toBe(before!.topVisibleId);
+
+          // Closing via Escape cleanly removes panel
+          await page.keyboard.press('Escape');
+          await page.waitForSelector('[data-testid="deliverables-panel"]', { state: 'detached', timeout: 5_000 });
         } finally {
           await context.close();
         }

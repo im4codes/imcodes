@@ -70,6 +70,178 @@ const DESKTOP_PORTAL_TOP_GAP_PX = 4;
 const DESKTOP_PORTAL_BOTTOM_GUTTER_PX = 12;
 const DESKTOP_PANEL_MAX_WIDTH_PX = 720;
 
+interface AnchorCardSnapshot {
+  id: string;
+  offsetFromTop: number;
+}
+
+interface ScrollSnapshot {
+  activeScrollTop: number;
+  wasCompact: boolean;
+  anchorCard: AnchorCardSnapshot | null;
+}
+
+interface PanelInteractionSnapshot extends ScrollSnapshot {
+  focusPath: number[] | null;
+  selectionStart: number | null;
+  selectionEnd: number | null;
+  selectionDirection: 'forward' | 'backward' | 'none' | null;
+}
+
+function getElementPathFromRoot(root: HTMLElement, target: Element): number[] | null {
+  const path: number[] = [];
+  let cur: Element | null = target;
+  while (cur && cur !== root) {
+    const parent: HTMLElement | null = cur.parentElement;
+    if (!parent) return null;
+    const idx = Array.prototype.indexOf.call(parent.children, cur);
+    if (idx < 0) return null;
+    path.push(idx);
+    cur = parent;
+  }
+  return cur === root ? path.reverse() : null;
+}
+
+function resolveElementPath(root: HTMLElement, path: readonly number[]): HTMLElement | null {
+  let cur: Element = root;
+  for (const idx of path) {
+    const next = cur.children.item(idx);
+    if (!next) return null;
+    cur = next;
+  }
+  return cur instanceof HTMLElement ? cur : null;
+}
+
+function getPanelScrollContainers(panel: HTMLElement): {
+  listEl: HTMLElement | null;
+  scrollBodyEl: HTMLElement | null;
+} {
+  return {
+    listEl: panel.querySelector('.deliverables-list') as HTMLElement | null,
+    scrollBodyEl: panel.querySelector('.deliverables-scroll-body') as HTMLElement | null,
+  };
+}
+
+function captureAnchorCard(scrollEl: HTMLElement): AnchorCardSnapshot | null {
+  const containerRect = scrollEl.getBoundingClientRect();
+  if (containerRect.height <= 0) return null;
+  const cards = scrollEl.querySelectorAll('[data-deliverable-id]');
+  for (const card of cards) {
+    const id = card.getAttribute('data-deliverable-id');
+    if (!id) continue;
+    const rect = card.getBoundingClientRect();
+    if (rect.height <= 0) continue;
+    if (rect.bottom > containerRect.top + 1) {
+      return { id, offsetFromTop: rect.top - containerRect.top };
+    }
+  }
+  return null;
+}
+
+function captureScrollSnapshot(panel: HTMLElement, wasCompact: boolean): ScrollSnapshot {
+  const { listEl, scrollBodyEl } = getPanelScrollContainers(panel);
+  const activeEl = wasCompact ? scrollBodyEl : listEl;
+  const activeScrollTop = activeEl ? activeEl.scrollTop : 0;
+  const anchorCard = activeEl && activeScrollTop > 0 ? captureAnchorCard(activeEl) : null;
+  return { activeScrollTop, wasCompact, anchorCard };
+}
+
+function restoreScrollSnapshot(
+  panel: HTMLElement,
+  snapshot: ScrollSnapshot,
+  nowCompact: boolean,
+): void {
+  const { listEl, scrollBodyEl } = getPanelScrollContainers(panel);
+  const targetEl = nowCompact ? scrollBodyEl : listEl;
+  const otherEl = nowCompact ? listEl : scrollBodyEl;
+  if (otherEl && otherEl.scrollTop !== 0) {
+    otherEl.scrollTop = 0;
+  }
+  if (!targetEl) return;
+  const maxScroll = Math.max(0, targetEl.scrollHeight - targetEl.clientHeight);
+  if (snapshot.activeScrollTop <= 0 && !snapshot.anchorCard) {
+    targetEl.scrollTop = 0;
+    return;
+  }
+  if (snapshot.anchorCard && maxScroll > 0) {
+    const card = Array.from(targetEl.querySelectorAll('[data-deliverable-id]'))
+      .find((el) => el.getAttribute('data-deliverable-id') === snapshot.anchorCard!.id);
+    if (card) {
+      const containerRect = targetEl.getBoundingClientRect();
+      const cardRect = card.getBoundingClientRect();
+      if (containerRect.height > 0 && cardRect.height > 0) {
+        const delta = cardRect.top - containerRect.top - snapshot.anchorCard.offsetFromTop;
+        const targetTop = Math.round(targetEl.scrollTop + delta);
+        targetEl.scrollTop = Math.max(0, Math.min(maxScroll, targetTop));
+        return;
+      }
+    }
+  }
+  targetEl.scrollTop = Math.max(0, Math.min(maxScroll, snapshot.activeScrollTop));
+}
+
+function capturePanelInteractionSnapshot(panel: HTMLElement): PanelInteractionSnapshot {
+  const wasCompact = panel.classList.contains('is-compact');
+  const scrollSnapshot = captureScrollSnapshot(panel, wasCompact);
+  const active = panel.ownerDocument?.activeElement;
+  let focusPath: number[] | null = null;
+  let selectionStart: number | null = null;
+  let selectionEnd: number | null = null;
+  let selectionDirection: 'forward' | 'backward' | 'none' | null = null;
+  if (active instanceof Element && panel.contains(active)) {
+    focusPath = getElementPathFromRoot(panel, active);
+    if (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement) {
+      try {
+        selectionStart = active.selectionStart;
+        selectionEnd = active.selectionEnd;
+        selectionDirection = active.selectionDirection;
+      } catch {
+        // Ignore input types that do not support selection ranges (e.g. number).
+      }
+    }
+  }
+  return {
+    ...scrollSnapshot,
+    focusPath,
+    selectionStart,
+    selectionEnd,
+    selectionDirection,
+  };
+}
+
+function restorePanelInteractionSnapshot(
+  panel: HTMLElement,
+  snapshot: PanelInteractionSnapshot,
+): void {
+  const nowCompact = panel.classList.contains('is-compact');
+  restoreScrollSnapshot(panel, snapshot, nowCompact);
+  if (snapshot.focusPath) {
+    const focusEl = resolveElementPath(panel, snapshot.focusPath);
+    if (focusEl) {
+      try {
+        focusEl.focus({ preventScroll: true });
+      } catch {
+        focusEl.focus();
+      }
+      if (
+        (focusEl instanceof HTMLInputElement || focusEl instanceof HTMLTextAreaElement)
+        && snapshot.selectionStart !== null
+        && snapshot.selectionEnd !== null
+      ) {
+        try {
+          focusEl.setSelectionRange(
+            snapshot.selectionStart,
+            snapshot.selectionEnd,
+            snapshot.selectionDirection ?? undefined,
+          );
+        } catch {
+          // Ignore input types that reject setSelectionRange.
+        }
+      }
+    }
+  }
+}
+
 function readIsMobileViewport(): boolean {
   if (typeof window === 'undefined') return false;
   if (typeof window.matchMedia === 'function') {
@@ -130,13 +302,27 @@ export function DeliverablesBar({
   const [focusNotFound, setFocusNotFound] = useState(false);
   const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() => readIsMobileViewport());
   const [insideSubcardWindow, setInsideSubcardWindow] = useState<boolean>(false);
+  const isMobileViewportRef = useRef<boolean>(isMobileViewport);
+  const pendingRestoreRef = useRef<PanelInteractionSnapshot | null>(null);
   const focusSeqRef = useRef(0);
+
+  useLayoutEffect(() => {
+    if (!expanded) pendingRestoreRef.current = null;
+  }, [expanded]);
 
   useLayoutEffect(() => {
     if (typeof window === 'undefined') return undefined;
     const syncViewport = () => {
       const next = readIsMobileViewport();
-      setIsMobileViewport((prev) => (prev === next ? prev : next));
+      if (next !== isMobileViewportRef.current) {
+        // Capture scroll, visible item anchor, focus, and input selection BEFORE
+        // the desktop-portal <-> mobile-inline host swap unmounts the old panel DOM.
+        if (panelRef.current && !pendingRestoreRef.current) {
+          pendingRestoreRef.current = capturePanelInteractionSnapshot(panelRef.current);
+        }
+        isMobileViewportRef.current = next;
+        setIsMobileViewport(next);
+      }
     };
     syncViewport();
     const mql = typeof window.matchMedia === 'function'
@@ -273,6 +459,17 @@ export function DeliverablesBar({
       panel.classList.remove('is-compact');
     };
 
+    const applyCompactClass = (nextCompact: boolean) => {
+      const prevCompact = panel.classList.contains('is-compact');
+      const compactSwapSnapshot = prevCompact !== nextCompact && !pendingRestoreRef.current
+        ? captureScrollSnapshot(panel, prevCompact)
+        : null;
+      panel.classList.toggle('is-compact', nextCompact);
+      if (compactSwapSnapshot) {
+        restoreScrollSnapshot(panel, compactSwapSnapshot, nextCompact);
+      }
+    };
+
     const updateLayout = () => {
       const cssZoom = getActiveCssZoom(panel.ownerDocument);
       const vv = typeof window !== 'undefined' ? window.visualViewport : null;
@@ -341,11 +538,11 @@ export function DeliverablesBar({
         const rawAvailableLayout = Math.floor(vvBottomLayout - panelTopLayout - DESKTOP_PORTAL_BOTTOM_GUTTER_PX);
         if (!Number.isFinite(rawAvailableLayout) || rawAvailableLayout <= 0) {
           panel.style.removeProperty('--deliverables-panel-max-h');
-          panel.classList.remove('is-compact');
+          applyCompactClass(false);
           return;
         }
         panel.style.setProperty('--deliverables-panel-max-h', `${rawAvailableLayout}px`);
-        panel.classList.toggle('is-compact', rawAvailableLayout <= DELIVERABLES_PANEL_COMPACT_MAX_H_PX);
+        applyCompactClass(rawAvailableLayout <= DELIVERABLES_PANEL_COMPACT_MAX_H_PX);
         return;
       }
 
@@ -367,11 +564,11 @@ export function DeliverablesBar({
       const rawAvailableLayout = Math.floor(availableBottomLayout - panelTopLayout - 8);
       if (rawAvailableLayout <= 0) {
         panel.style.removeProperty('--deliverables-panel-max-h');
-        panel.classList.remove('is-compact');
+        applyCompactClass(false);
         return;
       }
       panel.style.setProperty('--deliverables-panel-max-h', `${rawAvailableLayout}px`);
-      panel.classList.toggle('is-compact', rawAvailableLayout <= DELIVERABLES_PANEL_COMPACT_MAX_H_PX);
+      applyCompactClass(rawAvailableLayout <= DELIVERABLES_PANEL_COMPACT_MAX_H_PX);
     };
 
     const onScroll = (event: Event) => {
@@ -381,6 +578,11 @@ export function DeliverablesBar({
     };
 
     updateLayout();
+    const pendingSnapshot = pendingRestoreRef.current;
+    if (pendingSnapshot) {
+      pendingRestoreRef.current = null;
+      restorePanelInteractionSnapshot(panel, pendingSnapshot);
+    }
     let ro: ResizeObserver | null = null;
     if (typeof ResizeObserver === 'function') {
       ro = new ResizeObserver(updateLayout);

@@ -671,18 +671,66 @@ describe('DeliverablesBar', () => {
       fireEvent.keyDown(document, { key: 'Escape' });
       expect(props.onExpandedChange).toHaveBeenCalledWith(false);
 
-      // Resizing across 640px switches cleanly to mobile inline and clears portal inline styles
-      chatLeft = 0;
-      chatRight = 390;
-      mockVV.width = 390;
-      Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 390 });
-      fireEvent(window, new Event('resize'));
-      panel = view.getByTestId('deliverables-panel') as HTMLElement;
-      expect(panel.classList.contains('is-desktop-portal')).toBe(false);
-      expect(panel.parentElement).not.toBe(document.body);
-      expect(panel.style.top).toBe('');
-      expect(panel.style.left).toBe('');
-      expect(panel.style.width).toBe('');
+      // Resizing across 640px preserves search input focus, selection, and list scroll position
+      const origScrollHeightDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollHeight');
+      const origClientHeightDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientHeight');
+      Object.defineProperty(HTMLElement.prototype, 'scrollHeight', {
+        configurable: true,
+        get() { return (this as HTMLElement).classList?.contains('deliverables-list') ? 1000 : 0; },
+      });
+      Object.defineProperty(HTMLElement.prototype, 'clientHeight', {
+        configurable: true,
+        get() { return (this as HTMLElement).classList?.contains('deliverables-list') ? 400 : 0; },
+      });
+      try {
+        view.rerender(h(DeliverablesBar, { ...props, query: 'report', expanded: true }));
+        panel = view.getByTestId('deliverables-panel') as HTMLElement;
+        const desktopSearch = panel.querySelector('.deliverables-filters input[type="search"]') as HTMLInputElement;
+        desktopSearch.focus();
+        desktopSearch.setSelectionRange(2, 5);
+        const desktopList = panel.querySelector('.deliverables-list') as HTMLElement;
+        desktopList.scrollTop = 250;
+
+        // Desktop -> mobile
+        chatLeft = 0;
+        chatRight = 390;
+        mockVV.width = 390;
+        Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 390 });
+        fireEvent(window, new Event('resize'));
+        panel = view.getByTestId('deliverables-panel') as HTMLElement;
+        expect(panel.classList.contains('is-desktop-portal')).toBe(false);
+        expect(panel.parentElement).not.toBe(document.body);
+        expect(panel.style.top).toBe('');
+        expect(panel.style.left).toBe('');
+        expect(panel.style.width).toBe('');
+        const mobileSearch = panel.querySelector('.deliverables-filters input[type="search"]') as HTMLInputElement;
+        expect(mobileSearch.value).toBe('report');
+        expect(document.activeElement).toBe(mobileSearch);
+        expect(mobileSearch.selectionStart).toBe(2);
+        expect(mobileSearch.selectionEnd).toBe(5);
+        expect((panel.querySelector('.deliverables-list') as HTMLElement).scrollTop).toBe(250);
+
+        // Mobile -> desktop restores focus, selection, and scroll again
+        chatLeft = 240;
+        chatRight = 1280;
+        mockVV.width = 1280;
+        Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 1280 });
+        fireEvent(window, new Event('resize'));
+        panel = view.getByTestId('deliverables-panel') as HTMLElement;
+        expect(panel.classList.contains('is-desktop-portal')).toBe(true);
+        expect(panel.parentElement).toBe(document.body);
+        const restoredSearch = panel.querySelector('.deliverables-filters input[type="search"]') as HTMLInputElement;
+        expect(restoredSearch.value).toBe('report');
+        expect(document.activeElement).toBe(restoredSearch);
+        expect(restoredSearch.selectionStart).toBe(2);
+        expect(restoredSearch.selectionEnd).toBe(5);
+        expect((panel.querySelector('.deliverables-list') as HTMLElement).scrollTop).toBe(250);
+      } finally {
+        if (origScrollHeightDesc) Object.defineProperty(HTMLElement.prototype, 'scrollHeight', origScrollHeightDesc);
+        else delete (HTMLElement.prototype as { scrollHeight?: unknown }).scrollHeight;
+        if (origClientHeightDesc) Object.defineProperty(HTMLElement.prototype, 'clientHeight', origClientHeightDesc);
+        else delete (HTMLElement.prototype as { clientHeight?: unknown }).clientHeight;
+      }
 
       // Closing clears inline vars and unmounts cleanly
       view.rerender(h(DeliverablesBar, { ...props, expanded: false }));
