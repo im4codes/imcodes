@@ -22397,7 +22397,7 @@ export class WsBridge {
         return;
       }
       const limits = this.getTcpTunnelLimits();
-      const resumeAt = Math.floor(this.getDownlinkHighWaterBytes(limits) / 2);
+      const resumeAt = Math.max(1, Math.floor(this.getDownlinkHighWaterBytes(limits) / 2));
       const buffered = typeof session.ws.bufferedAmount === 'number' ? session.ws.bufferedAmount : 0;
       if (buffered < resumeAt) {
         session.pausedDownlink = false;
@@ -22422,6 +22422,11 @@ export class WsBridge {
           this.scheduleTcpTunnelDownlinkResume(session);
         }
         return;
+      }
+      if (session.pausedDownlink) {
+        for (const streamId of session.connToStream.values()) {
+          this.pauseTcpTunnelDownlinkStream(session, streamId);
+        }
       }
       this.scheduleTcpTunnelDownlinkResume(session);
     }, 20);
@@ -22689,7 +22694,7 @@ export class WsBridge {
       session.uplinkDrainTimer = null;
       if (session.closed) return;
       const limits = this.getTcpTunnelLimits();
-      const resumeAt = Math.floor(limits.bridgeWsHighWaterBytes / 2);
+      const resumeAt = Math.max(1, Math.floor(limits.bridgeWsHighWaterBytes / 2));
       const daemonBuffered = this.daemonWs && typeof this.daemonWs.bufferedAmount === 'number'
         ? this.daemonWs.bufferedAmount
         : 0;

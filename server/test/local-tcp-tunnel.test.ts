@@ -1742,4 +1742,219 @@ describe('local TCP tunnel server routes & WS multiplexer', () => {
     expect(legacySession.pausedDownlink).toBe(false);
     expect(legacySession.pausedDownlinkStreamIds.size).toBe(0);
   });
+
+  it('retries unsent downlink PAUSE from drain timer after daemon control saturation without new DATA and isolates healthy sessions', async () => {
+    const store = createTunnelTestDb();
+    const bridge = new WsBridge('srv-dl-retry', store.db);
+    cleanups.push(() => bridge.dispose());
+
+    const highWater = 100;
+    const hardCap = 1024;
+    bridge.setTcpTunnelLimitsForTests({
+      bridgeWsHighWaterBytes: highWater,
+      bridgeWsHardCapBytes: hardCap,
+      idleTimeoutMs: 30_000,
+      maxLifetimeMs: 60_000,
+    });
+
+    const daemonSent: Array<{ op: number; streamId: number }> = [];
+    const daemonFakeWs = {
+      readyState: WebSocket.OPEN,
+      bufferedAmount: 0,
+      send: (d: Buffer) => {
+        const parsed = parseDaemonTcpTunnelFrame(d);
+        if (parsed) daemonSent.push({ op: parsed.op, streamId: parsed.streamId });
+      },
+      on: () => {},
+      close: () => {},
+    } as unknown as WebSocket & { bufferedAmount: number };
+
+    const bPriv = bridge as unknown as {
+      daemonWs: WebSocket | null;
+      authenticated: boolean;
+      daemonGeneration: number;
+      handleDaemonTcpTunnelFrame: (d: Buffer) => void;
+      tcpTunnelSessions: Set<{
+        ws: WebSocket;
+        pausedDownlink: boolean;
+        pausedDownlinkStreamIds: Set<number>;
+        connToStream: Map<number, number>;
+      }>;
+    };
+    bPriv.daemonWs = daemonFakeWs;
+    bPriv.authenticated = true;
+    bPriv.daemonGeneration = 1;
+
+    const makeClient = () => {
+      const handlers: Record<string, Array<(...args: unknown[]) => void>> = {};
+      const ws = {
+        readyState: WebSocket.OPEN,
+        bufferedAmount: 0,
+        on(ev: string, fn: (...args: unknown[]) => void) {
+          (handlers[ev] ??= []).push(fn);
+        },
+        send(d: Buffer) {
+          const parsed = parseClientTcpTunnelFrame(d);
+          if (parsed?.op === TCP_TUNNEL_OP.DATA) {
+            ws.bufferedAmount += parsed.payload.byteLength;
+          }
+        },
+        close() {
+          ws.readyState = WebSocket.CLOSED;
+        },
+      } as unknown as WebSocket & { bufferedAmount: number };
+      return {
+        ws,
+        emitOpen(connId: number) {
+          for (const fn of handlers['message'] ?? []) {
+            fn(Buffer.from(packClientTcpTunnelFrame(connId, TCP_TUNNEL_OP.OPEN)), true);
+          }
+        },
+      };
+    };
+
+    const slow = makeClient();
+    const healthy = makeClient();
+    bridge.registerTcpTunnelSession(slow.ws, 'u-owner', 3000, 0);
+    bridge.registerTcpTunnelSession(healthy.ws, 'u-member', 3000, 0);
+    const slowSession = [...bPriv.tcpTunnelSessions].find((s) => s.ws === slow.ws)!;
+    const healthySession = [...bPriv.tcpTunnelSessions].find((s) => s.ws === healthy.ws)!;
+
+    slow.emitOpen(1);
+    slow.emitOpen(2);
+    healthy.emitOpen(1);
+    const s1 = slowSession.connToStream.get(1)!;
+    const s2 = slowSession.connToStream.get(2)!;
+    const h1 = healthySession.connToStream.get(1)!;
+    bPriv.handleDaemonTcpTunnelFrame(Buffer.from(packDaemonTcpTunnelFrame(s1, TCP_TUNNEL_OP.OPENED)));
+    bPriv.handleDaemonTcpTunnelFrame(Buffer.from(packDaemonTcpTunnelFrame(h1, TCP_TUNNEL_OP.OPENED)));
+
+    // Saturate daemon control link so initial PAUSE on DATA and PAUSE on OPENED both return 'saturated'
+    daemonFakeWs.bufferedAmount = hardCap;
+    bPriv.handleDaemonTcpTunnelFrame(
+      Buffer.from(packDaemonTcpTunnelFrame(s1, TCP_TUNNEL_OP.DATA, Buffer.alloc(120, 0x41))),
+    );
+    bPriv.handleDaemonTcpTunnelFrame(Buffer.from(packDaemonTcpTunnelFrame(s2, TCP_TUNNEL_OP.OPENED)));
+
+    expect(slowSession.pausedDownlink).toBe(true);
+    expect(slowSession.pausedDownlinkStreamIds.size).toBe(0);
+    expect(daemonSent.some((f) => f.op === TCP_TUNNEL_OP.PAUSE)).toBe(false);
+
+    // Daemon control link drains with NO new DATA arriving on slow session
+    daemonFakeWs.bufferedAmount = 0;
+    await new Promise((r) => setTimeout(r, 35));
+
+    expect(slowSession.pausedDownlinkStreamIds.has(s1)).toBe(true);
+    expect(slowSession.pausedDownlinkStreamIds.has(s2)).toBe(true);
+    expect(daemonSent.filter((f) => f.op === TCP_TUNNEL_OP.PAUSE && f.streamId === s1).length).toBe(1);
+    expect(daemonSent.filter((f) => f.op === TCP_TUNNEL_OP.PAUSE && f.streamId === s2).length).toBe(1);
+    expect(daemonSent.some((f) => f.op === TCP_TUNNEL_OP.PAUSE && f.streamId === h1)).toBe(false);
+
+    // Slow client drains -> RESUME sent for both paused streams
+    slow.ws.bufferedAmount = 0;
+    await new Promise((r) => setTimeout(r, 35));
+
+    expect(slowSession.pausedDownlink).toBe(false);
+    expect(slowSession.pausedDownlinkStreamIds.size).toBe(0);
+    expect(daemonSent.filter((f) => f.op === TCP_TUNNEL_OP.RESUME && f.streamId === s1).length).toBe(1);
+    expect(daemonSent.filter((f) => f.op === TCP_TUNNEL_OP.RESUME && f.streamId === s2).length).toBe(1);
+  });
+
+  it('resumes paused downlink and uplink streams when bufferedAmount drains to 0 at minimum highWater=1', async () => {
+    const store = createTunnelTestDb();
+    const bridge = new WsBridge('srv-dl-min-hw', store.db);
+    cleanups.push(() => bridge.dispose());
+
+    bridge.setTcpTunnelLimitsForTests({
+      bridgeWsHighWaterBytes: 1,
+      bridgeWsHardCapBytes: 128,
+      idleTimeoutMs: 30_000,
+      maxLifetimeMs: 60_000,
+    });
+
+    const daemonSent: Array<{ op: number; streamId: number }> = [];
+    const daemonFakeWs = {
+      readyState: WebSocket.OPEN,
+      bufferedAmount: 0,
+      send: (d: Buffer) => {
+        const parsed = parseDaemonTcpTunnelFrame(d);
+        if (parsed) daemonSent.push({ op: parsed.op, streamId: parsed.streamId });
+      },
+      on: () => {},
+      close: () => {},
+    } as unknown as WebSocket & { bufferedAmount: number };
+
+    const bPriv = bridge as unknown as {
+      daemonWs: WebSocket | null;
+      authenticated: boolean;
+      daemonGeneration: number;
+      handleDaemonTcpTunnelFrame: (d: Buffer) => void;
+      tcpTunnelSessions: Set<{
+        ws: WebSocket;
+        pausedUplink: boolean;
+        pausedDownlink: boolean;
+        pausedDownlinkStreamIds: Set<number>;
+        connToStream: Map<number, number>;
+      }>;
+    };
+    bPriv.daemonWs = daemonFakeWs;
+    bPriv.authenticated = true;
+    bPriv.daemonGeneration = 1;
+
+    const handlers: Record<string, Array<(...args: unknown[]) => void>> = {};
+    const clientFakeWs = {
+      readyState: WebSocket.OPEN,
+      bufferedAmount: 0,
+      paused: false,
+      pause() {
+        this.paused = true;
+      },
+      resume() {
+        this.paused = false;
+      },
+      on(ev: string, fn: (...args: unknown[]) => void) {
+        (handlers[ev] ??= []).push(fn);
+      },
+      send(d: Buffer) {
+        const parsed = parseClientTcpTunnelFrame(d);
+        if (parsed?.op === TCP_TUNNEL_OP.DATA) {
+          clientFakeWs.bufferedAmount += parsed.payload.byteLength;
+        }
+      },
+      close() {
+        clientFakeWs.readyState = WebSocket.CLOSED;
+      },
+    } as unknown as WebSocket & { bufferedAmount: number; paused: boolean };
+
+    bridge.registerTcpTunnelSession(clientFakeWs, 'u-owner', 3000, 0);
+    const session = [...bPriv.tcpTunnelSessions][0]!;
+
+    // Trigger uplink pause at daemon bufferedAmount=1 (minimum highWater=1)
+    daemonFakeWs.bufferedAmount = 1;
+    for (const fn of handlers['message'] ?? []) {
+      fn(Buffer.from(packClientTcpTunnelFrame(1, TCP_TUNNEL_OP.OPEN)), true);
+    }
+    expect(session.pausedUplink).toBe(true);
+    const streamId = session.connToStream.get(1)!;
+    bPriv.handleDaemonTcpTunnelFrame(Buffer.from(packDaemonTcpTunnelFrame(streamId, TCP_TUNNEL_OP.OPENED)));
+
+    // Trigger downlink pause at client bufferedAmount >= 1
+    bPriv.handleDaemonTcpTunnelFrame(
+      Buffer.from(packDaemonTcpTunnelFrame(streamId, TCP_TUNNEL_OP.DATA, Buffer.from('hi'))),
+    );
+    expect(session.pausedDownlink).toBe(true);
+    expect(session.pausedDownlinkStreamIds.has(streamId)).toBe(true);
+    expect(daemonSent.filter((f) => f.op === TCP_TUNNEL_OP.PAUSE && f.streamId === streamId).length).toBe(1);
+
+    // Drain both to 0 -> both uplink and downlink MUST resume cleanly (must not stall on buffered < 0)
+    daemonFakeWs.bufferedAmount = 0;
+    clientFakeWs.bufferedAmount = 0;
+    await new Promise((r) => setTimeout(r, 35));
+
+    expect(session.pausedUplink).toBe(false);
+    expect(clientFakeWs.paused).toBe(false);
+    expect(session.pausedDownlink).toBe(false);
+    expect(session.pausedDownlinkStreamIds.size).toBe(0);
+    expect(daemonSent.filter((f) => f.op === TCP_TUNNEL_OP.RESUME && f.streamId === streamId).length).toBe(1);
+  });
 });
