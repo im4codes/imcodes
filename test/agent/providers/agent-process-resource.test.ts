@@ -119,6 +119,7 @@ describe('agent-process-resource OOM isolation & per-site provider spawn coverag
     const qoderCode = stripComments(readFileSync(join(providersDir, 'qoder-sdk.ts'), 'utf8'));
     expect(qoderCode).not.toMatch(/options\.spawnQoderCLIProcess\s*=/u);
     expect(qoderCode).toMatch(/options\.pathToQoderCLIExecutable\s*=\s*ensureLinuxOomWrapperExecutable\s*\(/u);
+    expect(qoderCode).toMatch(/ensureLinuxOomWrapperExecutable\s*\(\s*process\.execPath[\s\S]*?options\.executable\s*=/u);
 
     const copilotConfig = stripComments(readFileSync(join(repoRoot, 'src/agent/copilot-runtime-config.ts'), 'utf8'));
     expect(copilotConfig).toMatch(/function buildCopilotClientOptions[\s\S]*?ensureLinuxOomWrapperExecutable\s*\(/u);

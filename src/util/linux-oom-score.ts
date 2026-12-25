@@ -100,10 +100,14 @@ function resolveRunnableLinuxExecutable(
     const resolved = isAbsolute(command) ? command : resolve(baseCwd, command);
     return isExecutableFile(resolved) ? resolved : null;
   }
-  const pathValue = env && Object.prototype.hasOwnProperty.call(env, 'PATH')
-    ? (env.PATH ?? '')
-    : (process.env.PATH ?? '');
-  if (!pathValue) return null;
+  // Match Node.js / libuv Unix PATH lookup strictly:
+  // - `env === undefined`: inherit daemon `process.env.PATH`
+  // - `env !== undefined` with missing/undefined `PATH`: do NOT fall back to daemon PATH (ENOENT)
+  // - `PATH === ''`: single empty segment resolves against child `cwd` (POSIX execvp)
+  const pathValue = env === undefined
+    ? process.env.PATH
+    : (Object.prototype.hasOwnProperty.call(env, 'PATH') ? env.PATH : undefined);
+  if (pathValue === undefined) return null;
   for (const segment of pathValue.split(':')) {
     const dir = segment === '' ? baseCwd : (isAbsolute(segment) ? segment : resolve(baseCwd, segment));
     const candidate = join(dir, command);
@@ -163,9 +167,12 @@ export function wrapLinuxAgentCommand(
     return { command, args: [...args], wrapped: false };
   }
   // Pre-resolve using the child's cwd and env.PATH so relative paths like `./agent`
-  // existing only in `options.cwd` are protected, while missing bare or explicit
-  // commands stay unwrapped and emit native Node `ENOENT`/`EACCES`.
-  if (!resolveRunnableLinuxExecutable(command, options?.cwd, options?.env)) {
+  // existing only in `options.cwd` and `env: { PATH: '' }` are protected, while missing
+  // bare or explicit commands (including `env: {}` without PATH) stay unwrapped and emit
+  // native Node `ENOENT`/`EACCES`. Pass the exact resolved path to `exec` so `/bin/sh`
+  // never performs a second PATH lookup that could disagree with Node.
+  const resolved = resolveRunnableLinuxExecutable(command, options?.cwd, options?.env);
+  if (!resolved) {
     return { command, args: [...args], wrapped: false };
   }
   return {
@@ -175,7 +182,7 @@ export function wrapLinuxAgentCommand(
       buildLinuxOomWrapperScript(options?.procPath),
       'imcodes-oom-wrap',
       String(targetScore),
-      command,
+      resolved,
       ...args,
     ],
     wrapped: true,

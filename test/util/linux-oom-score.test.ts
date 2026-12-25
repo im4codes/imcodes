@@ -354,11 +354,56 @@ describe('linux-oom-score', () => {
     expect((await runAndWait(bareChild)).code).toBe(0);
     expect(readFileSync(observedFile, 'utf8')).toBe('700\n');
 
-    // 3. Explicit empty PATH does NOT fall back to process.env.PATH.
-    expect(wrapLinuxAgentCommand('sh', ['-c', 'true'], { platform: 'linux', env: { PATH: '' } }))
-      .toEqual({ command: 'sh', args: ['-c', 'true'], wrapped: false });
+    // 3. Explicit empty PATH (`PATH: ''`) resolves empty segment against child cwd (POSIX execvp)
+    // and MUST be wrapped and raise to 700 (not skipped!).
+    writeFileSync(procFile, '200\n', 'utf8');
+    const emptyPathChild = spawnWithLinuxOomProtection(
+      'actual-agent',
+      [procFile, observedFile],
+      { cwd: childCwd, env: { PATH: '' }, stdio: ['ignore', 'pipe', 'pipe'] },
+      spawn,
+      { platform: 'linux', procPath: procFile, targetScore: 700 },
+    );
+    expect((await runAndWait(emptyPathChild)).code).toBe(0);
+    expect(readFileSync(observedFile, 'utf8')).toBe('700\n');
 
-    // 4. Missing bare command stays unwrapped and emits native Node ENOENT error (not exit 127).
+    // 4. Explicit `env: {}` (PATH omitted) does NOT fall back to daemon process.env.PATH —
+    // stays unwrapped and emits native Node ENOENT even when daemon PATH contains the binary.
+    const prevPath = process.env.PATH;
+    try {
+      process.env.PATH = fakeBinDir;
+      expect(wrapLinuxAgentCommand('fake-oom-agent', [], { platform: 'linux', cwd: dir, env: {} }))
+        .toEqual({ command: 'fake-oom-agent', args: [], wrapped: false });
+      const omittedPathErr = await new Promise<NodeJS.ErrnoException | null>((resolve) => {
+        const child = spawnWithLinuxOomProtection(
+          'fake-oom-agent',
+          [],
+          { cwd: dir, env: {}, stdio: ['ignore', 'pipe', 'pipe'] },
+          spawn,
+          { platform: 'linux', procPath: procFile, targetScore: 700 },
+        );
+        child.once('error', (err) => resolve(err as NodeJS.ErrnoException));
+        child.once('exit', () => resolve(null));
+      });
+      expect(omittedPathErr?.code).toBe('ENOENT');
+
+      // With `env: undefined`, inherits daemon process.env.PATH -> wrapped and raises to 700.
+      writeFileSync(procFile, '200\n', 'utf8');
+      const inheritedChild = spawnWithLinuxOomProtection(
+        'fake-oom-agent',
+        [procFile, observedFile],
+        { cwd: dir, stdio: ['ignore', 'pipe', 'pipe'] },
+        spawn,
+        { platform: 'linux', procPath: procFile, targetScore: 700 },
+      );
+      expect((await runAndWait(inheritedChild)).code).toBe(0);
+      expect(readFileSync(observedFile, 'utf8')).toBe('700\n');
+    } finally {
+      if (prevPath === undefined) delete process.env.PATH;
+      else process.env.PATH = prevPath;
+    }
+
+    // 5. Missing bare command stays unwrapped and emits native Node ENOENT error (not exit 127).
     const missingCmd = 'imcodes-nonexistent-oom-bare-cmd';
     expect(wrapLinuxAgentCommand(missingCmd, [], { platform: 'linux', env: { PATH: fakeBinDir } }))
       .toEqual({ command: missingCmd, args: [], wrapped: false });

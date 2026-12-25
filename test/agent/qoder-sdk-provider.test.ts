@@ -2473,4 +2473,80 @@ describe('Qoder SDK readiness and streaming fixtures', () => {
       fs.rmSync(tmpHome, { recursive: true, force: true });
     }
   });
+
+  it('wraps both process-mode pathToQoderCLIExecutable and worker-mode executable with Linux pre-exec OOM protection', async () => {
+    const { spawn } = await import('node:child_process');
+    const os = await import('node:os');
+    const path = await import('node:path');
+    const fs = await import('node:fs');
+    const { __setQoderOomWrapperOptionsForTests } = await import('../../src/agent/providers/qoder-sdk.js');
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qoder-oom-modes-'));
+    const wrapperDir = path.join(tmpDir, 'wrappers');
+    const procFile = path.join(tmpDir, 'oom_score_adj');
+    const observedFile = path.join(tmpDir, 'observed.txt');
+    const fakeCli = path.join(tmpDir, 'fake-qodercli');
+    const fakeWorker = path.join(tmpDir, 'fake-worker.js');
+    fs.writeFileSync(fakeCli, '#!/bin/sh\n/bin/cat "$1" > "$2"\n', 'utf8');
+    fs.chmodSync(fakeCli, 0o700);
+    fs.writeFileSync(
+      fakeWorker,
+      'const fs = require("node:fs"); fs.writeFileSync(process.argv[3], fs.readFileSync(process.argv[2], "utf8"));\n',
+      'utf8',
+    );
+
+    const runSpawn = (cmd: string, args: string[]) => new Promise<number | null>((resolve) => {
+      const child = spawn(cmd, args, { stdio: 'ignore' });
+      child.once('close', (code) => resolve(code));
+    });
+
+    const origPat = process.env.QODER_PERSONAL_ACCESS_TOKEN;
+    process.env.QODER_PERSONAL_ACCESS_TOKEN = 'pat_process_secret';
+    try {
+      __setQoderOomWrapperOptionsForTests({ platform: 'linux', wrapperDir, procPath: procFile });
+
+      // Process mode: `options.pathToQoderCLIExecutable` is wrapped and raises to 700 before first read.
+      const pProcess = await makeProvider();
+      const sProc = await pProcess.createSession({
+        sessionKey: 'qoder-oom-proc',
+        cwd: tmpDir,
+        settings: { pathToQoderCLIExecutable: fakeCli, useWorkerRuntime: false },
+      });
+      sdkMock.state.scripts.push([{ type: 'result', subtype: 'success', result: 'ok', uuid: 'qd-oom-proc' }]);
+      await pProcess.send(sProc, 'hello process');
+      await vi.waitFor(() => expect(sdkMock.state.calls).toHaveLength(1));
+      const wrappedCli = sdkMock.state.calls[0]!.options.pathToQoderCLIExecutable!;
+      expect(wrappedCli).toBeTruthy();
+      expect(wrappedCli).not.toBe(fakeCli);
+      expect(wrappedCli.endsWith('.sh')).toBe(true);
+      fs.writeFileSync(procFile, '200\n', 'utf8');
+      expect(await runSpawn(wrappedCli, [procFile, observedFile])).toBe(0);
+      expect(fs.readFileSync(observedFile, 'utf8')).toBe('700\n');
+
+      // Worker mode: `options.executable` (Node interpreter) is wrapped and raises to 700 before worker runs.
+      sdkMock.state.calls = [];
+      sdkMock.state.workerPresent = true;
+      const pWorker = await makeProvider();
+      const sWork = await pWorker.createSession({
+        sessionKey: 'qoder-oom-worker',
+        cwd: tmpDir,
+        settings: { useWorkerRuntime: true, pathToQoderWorkerRuntime: fakeWorker },
+      });
+      sdkMock.state.scripts.push([{ type: 'result', subtype: 'success', result: 'ok', uuid: 'qd-oom-work' }]);
+      await pWorker.send(sWork, 'hello worker');
+      await vi.waitFor(() => expect(sdkMock.state.calls).toHaveLength(1));
+      const wrappedNode = sdkMock.state.calls[0]!.options.executable!;
+      expect(wrappedNode).toBeTruthy();
+      expect(wrappedNode).not.toBe(process.execPath);
+      expect(wrappedNode.endsWith('.sh')).toBe(true);
+      fs.writeFileSync(procFile, '200\n', 'utf8');
+      expect(await runSpawn(wrappedNode, [fakeWorker, procFile, observedFile])).toBe(0);
+      expect(fs.readFileSync(observedFile, 'utf8')).toBe('700\n');
+    } finally {
+      __setQoderOomWrapperOptionsForTests(undefined);
+      if (origPat === undefined) delete process.env.QODER_PERSONAL_ACCESS_TOKEN;
+      else process.env.QODER_PERSONAL_ACCESS_TOKEN = origPat;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
