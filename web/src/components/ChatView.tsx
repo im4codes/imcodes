@@ -75,7 +75,12 @@ import {
 } from '../mobile-navigation-gestures.js';
 import { h, type ComponentChildren } from 'preact';
 import { useEffect, useLayoutEffect, useRef, useState, useMemo, useCallback, useContext } from 'preact/hooks';
-import { AskQuestionDismissContext, getPendingQuestionKey, hasPendingQuestionIdentity } from '../ask-question-dismiss.js';
+import {
+  AskQuestionDismissContext,
+  getPendingQuestionClosureDisposition,
+  getPendingQuestionKey,
+  hasPendingQuestionIdentity,
+} from '../ask-question-dismiss.js';
 import { useCoalescedFrame } from '../hooks/useCoalescedFrame.js';
 import { memo, createPortal } from 'preact/compat';
 import { useTranslation } from 'react-i18next';
@@ -5473,7 +5478,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   }, [scopedDismissal, windowEvents, contextSubmittedAnswers, askScopeKey, sessionId]);
   const askAnswerMap = useMemo(
     () => resolveAskQuestionAnswerMap(windowEvents, mergedSubmittedAskAnswers, closedQuestions && sessionId
-      ? (eventId, toolUseId) => closedQuestions.get(getPendingQuestionKey(sessionId, toolUseId, eventId)) === 'inline_dismissed'
+      ? (eventId, toolUseId) => getPendingQuestionClosureDisposition(closedQuestions, sessionId, toolUseId, eventId) === 'inline_dismissed'
       : undefined),
     [windowEvents, mergedSubmittedAskAnswers, closedQuestions, sessionId],
   );
@@ -5533,7 +5538,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       if (seenEventIds.has(ev.eventId)) continue;
       if (tid && seenToolIds.has(tid)) continue;
       const cardKey = getPendingQuestionKey(ev.sessionId || sessionId || '', tid, ev.eventId);
-      const disposition = closedQuestions?.get(cardKey);
+      const disposition = getPendingQuestionClosureDisposition(closedQuestions, ev.sessionId || sessionId || '', tid, ev.eventId);
       if (disposition === 'answered' || disposition === 'inline_dismissed') continue;
       if (
         askAnswerMap.has(ev.eventId)
@@ -5586,7 +5591,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     if (mergedSubmittedAskAnswers[ev.eventId] || (tid && mergedSubmittedAskAnswers[tid])) return false;
     const cardKey = getPendingQuestionKey(ev.sessionId || sessionId || '', tid, ev.eventId);
     if (contextSubmittedAnswers?.has(cardKey)) return false;
-    const disposition = closedQuestions?.get(cardKey);
+    const disposition = getPendingQuestionClosureDisposition(closedQuestions, ev.sessionId || sessionId || '', tid, ev.eventId);
     if (disposition === 'answered' || disposition === 'inline_dismissed') return false;
     return true;
   };
@@ -11572,7 +11577,7 @@ const AskQuestionTimelineCard = memo(function AskQuestionTimelineCard({
   const cardKey = getPendingQuestionKey(event.sessionId, toolUseId, event.eventId);
   const contextAnsweredText = scopedDismissal?.submittedAnswers?.get(cardKey)?.trim() ?? '';
   const effectiveAnsweredText = answeredText?.trim() || submittedAnswer?.trim() || contextAnsweredText;
-  const cardDisposition = scopedDismissal?.closedQuestions?.get(cardKey);
+  const cardDisposition = getPendingQuestionClosureDisposition(scopedDismissal?.closedQuestions, event.sessionId, toolUseId, event.eventId);
   const isInlineClosed = cardDisposition === 'answered' || cardDisposition === 'inline_dismissed';
   const isUnansweredDismissal = !effectiveAnsweredText && cardDisposition === 'inline_dismissed';
   const isInteractive = isPending && Boolean(onAskAnswer) && displayQuestions.length > 0

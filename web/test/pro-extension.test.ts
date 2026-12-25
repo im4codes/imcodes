@@ -3682,6 +3682,21 @@ describe('summarizeTaskSummaryViaNativePro', () => {
       resolvedAt: 12345,
     });
 
+    // Hash-only call forwards `questionEventIdHash` without requiring inline eventId/toolUseId.
+    dismissSpy.mockClear();
+    await dismissNativeProResolvedAsk({
+      serverId: 'srv-a',
+      sessionName: 'deck_main_brain',
+      questionEventIdHash: ' qevt_1234567890abcdef1234567890abcdef ',
+      resolvedAt: 12346,
+    });
+    expect(dismissSpy).toHaveBeenCalledWith({
+      serverId: 'srv-a',
+      sessionName: 'deck_main_brain',
+      questionEventIdHash: 'qevt_1234567890abcdef1234567890abcdef',
+      resolvedAt: 12346,
+    });
+
     // Throwing plugin fails soft.
     dismissSpy.mockRejectedValueOnce(new Error('plugin error'));
     await expect(

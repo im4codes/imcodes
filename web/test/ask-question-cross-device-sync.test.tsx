@@ -1,6 +1,7 @@
 /**
  * @vitest-environment jsdom
  */
+import { createHash } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/preact';
 import { useContext } from 'preact/hooks';
@@ -20,7 +21,10 @@ import type { GlobalTaskBrainSummary } from '../../shared/global-task-mode.js';
 import {
   AskQuestionDismissContext,
   buildAskQuestionDismissScope,
+  getPendingQuestionClosureDisposition,
+  getPendingQuestionEventHashKey,
   getPendingQuestionKey,
+  hashAskQuestionEventIdSync,
   loadPersistedAskDismissals,
 } from '../src/ask-question-dismiss.js';
 import {
@@ -1395,48 +1399,118 @@ describe('AskQuestion cross-device sync (App, timeline helpers, WsClient)', () =
     expect(dismissCtxRef.current?.submittedAnswers?.has(cardKey)).not.toBe(true);
   });
 
-  it('clears desktop and foreground notifications for hash-only ask.answer.resolved without writing a no-id cardKey', async () => {
+  it('dismisses native banner, persists eventHash closure across history replay, and leaves sibling 5KB questions answerable', async () => {
     nativeState.isNative = true;
     nativeState.platform = 'ios';
     clearDeliveredAskNotificationsSpy.mockClear();
     dismissResolvedAskSpy.mockClear();
     closeDesktopAskNotificationSpy.mockClear();
     globalTaskAskResolvedListeners.clear();
+    const prevCapacitor = (globalThis as Record<string, unknown>).Capacitor;
+    (globalThis as Record<string, unknown>).Capacitor = {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          updateLiveActivity: updateLiveActivitySpy,
+          dismissResolvedAsk: dismissResolvedAskSpy,
+        },
+      },
+    };
+    try {
+      const answered5kEventId = '超'.repeat(1700); // 5100 UTF-8 bytes
+      const sibling5kEventId = '留'.repeat(1700); // 5100 UTF-8 bytes (different digest)
+      const expectedHash = `qevt_${createHash('sha256').update(answered5kEventId, 'utf8').digest('hex').slice(0, 32)}`;
+      // Verify shared pure-TS SHA-256 matches node:crypto across CJK, emoji, and ASCII lengths.
+      expect(hashAskQuestionEventIdSync(answered5kEventId)).toBe(expectedHash);
+      expect(hashAskQuestionEventIdSync('🚀'.repeat(200))).toBe(
+        `qevt_${createHash('sha256').update('🚀'.repeat(200), 'utf8').digest('hex').slice(0, 32)}`,
+      );
+      expect(hashAskQuestionEventIdSync('abc')).toBe(
+        `qevt_${createHash('sha256').update('abc', 'utf8').digest('hex').slice(0, 32)}`,
+      );
 
-    render(<App />);
-    await waitFor(() => expect(globalTaskAskResolvedListeners.size).toBeGreaterThan(0));
+      render(<App />);
+      await waitFor(() => expect(wsInstances.length).toBeGreaterThan(0));
+      await waitFor(() => expect(globalTaskAskResolvedListeners.size).toBeGreaterThan(0));
 
-    const hashOnly = 'qevt_1234567890abcdef1234567890abcdef';
-    act(() => {
-      for (const listener of [...globalTaskAskResolvedListeners]) {
-        listener({
-          type: ASK_ANSWER_RESOLVED_MSG,
-          serverId: 'srv-a',
-          sessionName: 'deck_a_brain',
-          questionEventIdHash: hashOnly,
-          disposition: 'answered',
-          resolvedAt: Date.now(),
+      const activeWs = wsInstances[wsInstances.length - 1]!;
+      // Open both the target 5KB question and a sibling 5KB question on background session deck_b_brain
+      // as non-blocking prompts so both cards render simultaneously in the dialog deck.
+      act(() => {
+        activeWs.emitMessage({
+          type: 'timeline.event',
+          event: {
+            type: 'ask.question',
+            eventId: answered5kEventId,
+            sessionId: 'deck_b_brain',
+            ts: Date.now(),
+            payload: { nonBlocking: true, questions: [{ question: 'Answered 5KB?', options: [{ label: 'Yes' }] }] },
+          },
         });
-      }
-    });
-
-    await waitFor(() => {
-      expect(clearDeliveredAskNotificationsSpy).toHaveBeenCalledWith({
-        serverId: 'srv-a',
-        session: 'deck_a_brain',
-        questionEventIdHash: hashOnly,
+        activeWs.emitMessage({
+          type: 'timeline.event',
+          event: {
+            type: 'ask.question',
+            eventId: sibling5kEventId,
+            sessionId: 'deck_b_brain',
+            ts: Date.now() + 1,
+            payload: { nonBlocking: true, questions: [{ question: 'Sibling 5KB?', options: [{ label: 'No' }] }] },
+          },
+        });
       });
-    });
-    expect(closeDesktopAskNotificationSpy).toHaveBeenCalledWith({
-      serverId: 'srv-a',
-      session: 'deck_a_brain',
-      questionEventIdHash: hashOnly,
-    });
-    expect(dismissResolvedAskSpy).not.toHaveBeenCalled();
+      await waitFor(() => {
+        expect(screen.queryByTestId(`ask-card-${answered5kEventId}`)).not.toBeNull();
+        expect(screen.queryByTestId(`ask-card-${sibling5kEventId}`)).not.toBeNull();
+      });
 
-    const noIdCardKey = getPendingQuestionKey('deck_a_brain', '', undefined);
-    expect(dismissCtxRef.current?.closedQuestions?.has(noIdCardKey)).not.toBe(true);
-    expect(loadPersistedAskDismissals(buildAskQuestionDismissScope('user-a', 'srv-a')).has(noIdCardKey)).toBe(false);
+      // Hash-only cross-pod ask.answer.resolved arrives (no toolUseId, no inline eventId).
+      act(() => {
+        for (const listener of [...globalTaskAskResolvedListeners]) {
+          listener({
+            type: ASK_ANSWER_RESOLVED_MSG,
+            serverId: 'srv-a',
+            sessionName: 'deck_b_brain',
+            questionEventIdHash: expectedHash,
+            disposition: 'answered',
+            resolvedAt: 77777,
+          });
+        }
+      });
+
+      await waitFor(() => {
+        expect(clearDeliveredAskNotificationsSpy).toHaveBeenCalledWith({
+          serverId: 'srv-a',
+          session: 'deck_b_brain',
+          questionEventIdHash: expectedHash,
+        });
+      });
+      expect(closeDesktopAskNotificationSpy).toHaveBeenCalledWith({
+        serverId: 'srv-a',
+        session: 'deck_b_brain',
+        questionEventIdHash: expectedHash,
+      });
+      expect(dismissResolvedAskSpy).toHaveBeenCalledWith({
+        serverId: 'srv-a',
+        sessionName: 'deck_b_brain',
+        questionEventIdHash: expectedHash,
+        resolvedAt: 77777,
+      });
+
+      // Persisted under `eventHash:<digest>` (never `no-id`) in account+server scope.
+      const scopeA = buildAskQuestionDismissScope('user-a', 'srv-a');
+      const persisted = loadPersistedAskDismissals(scopeA);
+      expect(persisted.get(getPendingQuestionEventHashKey('deck_b_brain', expectedHash))).toBe('answered');
+      expect(persisted.has(getPendingQuestionKey('deck_b_brain', '', undefined))).toBe(false);
+
+      // Replaying target 5KB question from history stays closed; sibling 5KB question stays answerable.
+      expect(getPendingQuestionClosureDisposition(dismissCtxRef.current?.closedQuestions, 'deck_b_brain', '', answered5kEventId)).toBe('answered');
+      expect(getPendingQuestionClosureDisposition(dismissCtxRef.current?.closedQuestions, 'deck_b_brain', '', sibling5kEventId)).toBeUndefined();
+      // Sibling question card remains visible/open in UI; answered card is gone.
+      await waitFor(() => expect(screen.queryByTestId(`ask-card-${answered5kEventId}`)).toBeNull());
+      expect(screen.queryByTestId(`ask-card-${sibling5kEventId}`)).not.toBeNull();
+    } finally {
+      (globalThis as Record<string, unknown>).Capacitor = prevCapacitor;
+    }
   });
 });
 

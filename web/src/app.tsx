@@ -354,8 +354,12 @@ import {
   AskQuestionDismissContext,
   buildAskQuestionDismissScope,
   clearPersistedAskDismissals,
+  getPendingQuestionClosureDisposition,
+  getPendingQuestionEventHashKey,
   getPendingQuestionKey,
   hasPendingQuestionIdentity,
+  hashAskQuestionEventIdSync,
+  isOversizedAskQuestionEventId,
   loadPersistedAskDismissals,
   loadPersistedBlockingAskSuppressions,
   persistAskQuestionDismissal,
@@ -12156,6 +12160,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const resolvedAnswer = typeof item.answer === 'string' ? item.answer.trim() : '';
     const disposition = item.disposition === 'dismissed' ? 'dismissed' : 'answered';
     const closureDisposition: AskQuestionDisposition = disposition === 'dismissed' ? 'inline_dismissed' : disposition;
+    const effectiveAccountUserId = accountUserIdOverride !== undefined
+      ? accountUserIdOverride
+      : activeAskAccountUserIdRef.current;
+    const isCurrentTarget = resolvedServerId === (selectedServerIdRef.current ?? '')
+      && (effectiveAccountUserId ?? null) === (activeAskAccountUserIdRef.current ?? null);
 
     void clearDeliveredAskQuestionNotifications({
       serverId: resolvedServerId,
@@ -12164,6 +12173,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       ...(resolvedEventId ? { eventId: resolvedEventId } : {}),
       ...(resolvedQuestionEventIdHash ? { questionEventIdHash: resolvedQuestionEventIdHash } : {}),
     });
+    void dismissNativeProResolvedAsk({
+      serverId: resolvedServerId,
+      sessionName: resolvedSessionName,
+      ...(resolvedToolUseId ? { toolUseId: resolvedToolUseId } : {}),
+      ...(resolvedEventId ? { eventId: resolvedEventId } : {}),
+      ...(resolvedQuestionEventIdHash ? { questionEventIdHash: resolvedQuestionEventIdHash } : {}),
+      ...(typeof item.resolvedAt === 'number' && Number.isFinite(item.resolvedAt) ? { resolvedAt: item.resolvedAt } : {}),
+    });
     closeDesktopAskNotification({
       serverId: resolvedServerId,
       session: resolvedSessionName,
@@ -12171,27 +12188,53 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       ...(resolvedEventId ? { eventId: resolvedEventId } : {}),
       ...(resolvedQuestionEventIdHash ? { questionEventIdHash: resolvedQuestionEventIdHash } : {}),
     });
+
     // Hash-only resolved frames (when oversized inline eventId was omitted for PG NOTIFY bounds)
-    // clear delivered/desktop notifications without writing a `no-id` cardKey into question state.
-    if (!hasInlineIdentity) return;
+    // persist closure under `eventHash:<digest>` in the target account+server scope and dismiss
+    // only matching oversized eventId-only open cards without writing a `no-id` cardKey.
+    if (!hasInlineIdentity) {
+      const hashCardKey = getPendingQuestionEventHashKey(resolvedSessionName, resolvedQuestionEventIdHash);
+      recordQuestionClosures(
+        resolvedSessionName,
+        [hashCardKey],
+        closureDisposition,
+        false,
+        resolvedServerId,
+        effectiveAccountUserId,
+      );
+      if (isCurrentTarget) {
+        setPendingQuestions((prev) => {
+          let changed = false;
+          const next: PendingQuestion[] = [];
+          for (const pq of prev) {
+            if (
+              pq.sessionName === resolvedSessionName
+              && pq.toolUseId.trim().length === 0
+              && isOversizedAskQuestionEventId(pq.eventId)
+              && hashAskQuestionEventIdSync(pq.eventId!.trim()) === resolvedQuestionEventIdHash
+            ) {
+              changed = true;
+              const pqKey = getPendingQuestionKey(pq.sessionName, pq.toolUseId, pq.eventId);
+              historyPendingKeysRef.current.delete(pqKey);
+              pendingQuestionAtMapRef.current.delete(pqKey);
+              pendingQuestionEventTsMapRef.current.delete(pqKey);
+              askQuestionMetaByKeyRef.current.delete(pqKey);
+              pendingNotificationClearsRef.current.delete(JSON.stringify([resolvedServerId, resolvedSessionName, pqKey]));
+              continue;
+            }
+            next.push(pq);
+          }
+          return changed ? next : prev;
+        });
+      }
+      return;
+    }
 
     const cardKey = getPendingQuestionKey(resolvedSessionName, resolvedToolUseId, resolvedEventId || undefined);
-    const effectiveAccountUserId = accountUserIdOverride !== undefined
-      ? accountUserIdOverride
-      : activeAskAccountUserIdRef.current;
-    const isCurrentTarget = resolvedServerId === (selectedServerIdRef.current ?? '')
-      && (effectiveAccountUserId ?? null) === (activeAskAccountUserIdRef.current ?? null);
 
     if (isCurrentTarget) {
       pendingNotificationClearsRef.current.delete(JSON.stringify([resolvedServerId, resolvedSessionName, cardKey]));
     }
-    void dismissNativeProResolvedAsk({
-      serverId: resolvedServerId,
-      sessionName: resolvedSessionName,
-      ...(resolvedToolUseId ? { toolUseId: resolvedToolUseId } : {}),
-      ...(resolvedEventId ? { eventId: resolvedEventId } : {}),
-      ...(typeof item.resolvedAt === 'number' && Number.isFinite(item.resolvedAt) ? { resolvedAt: item.resolvedAt } : {}),
-    });
 
     if (disposition === 'answered' && resolvedAnswer) {
       recordSubmittedQuestionAnswer(
@@ -12339,7 +12382,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (typeof q.toolUseId !== 'string') return;
     const eventId = typeof q.eventId === 'string' && q.eventId.trim().length > 0 ? q.eventId.trim() : undefined;
     const cardKey = getPendingQuestionKey(sessionName, q.toolUseId, eventId);
-    if (getDismissedQuestionsForServer(selectedServerIdRef.current)?.has(cardKey)) return;
+    if (getPendingQuestionClosureDisposition(getDismissedQuestionsForServer(selectedServerIdRef.current), sessionName, q.toolUseId, eventId)) return;
     if (isLiveSuppressedAskKey(selectedServerIdRef.current, sessionName, q.toolUseId, eventId)) return;
     if (isAskQuestionSessionVisible(sessionName, askQuestionUiStateRef.current)) return;
     setPendingQuestions((prev) => {
@@ -12439,7 +12482,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const nowReconcile = Date.now();
     const latestIdleTs = snapshot.latestIdleTs ?? null;
     for (const [cardKey, q] of desiredByKey) {
-      if (dismissedMap?.has(cardKey)) continue;
+      const qEventId = typeof q.eventId === 'string' && q.eventId.trim().length > 0 ? q.eventId.trim() : undefined;
+      if (getPendingQuestionClosureDisposition(dismissedMap, sessionName, q.toolUseId, qEventId)) continue;
       if (q.nonBlocking) {
         clearBlockingSuppression(selectedServerIdRef.current, cardKey);
       } else if (blockingSuppressedSet?.has(cardKey)) {
@@ -12487,7 +12531,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         }
         const pqKey = getPendingQuestionKey(pq.sessionName, pq.toolUseId, pq.eventId);
         const trimmedToolId = pq.toolUseId.trim();
-        const isDismissed = Boolean(dismissedMap?.has(pqKey));
+        const isDismissed = Boolean(getPendingQuestionClosureDisposition(dismissedMap, pq.sessionName, pq.toolUseId, pq.eventId));
         const isLiveSuppressed = isLiveSuppressedAskKey(activeServerId, pq.sessionName, pq.toolUseId, pq.eventId);
         const inDesired = desiredByKey.has(pqKey);
         const fromHistory = historyPendingKeysRef.current.has(pqKey);
@@ -13966,7 +14010,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             clearBlockingSuppression(targetServerId, cardKey);
           }
           const isDismissed = Boolean(
-            getDismissedQuestionsForServer(targetServerId)?.has(cardKey)
+            getPendingQuestionClosureDisposition(getDismissedQuestionsForServer(targetServerId), event.sessionId, toolUseId, eventId)
             || (!nonBlockingAsk && getBlockingSuppressedForServer(targetServerId)?.has(cardKey)),
           );
           const suppressAskPopup = isStaleLiveAskQuestionEvent(event);

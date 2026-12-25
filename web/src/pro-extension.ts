@@ -193,6 +193,7 @@ export interface NativeProPluginContract {
     sessionName: string;
     toolUseId?: string;
     eventId?: string;
+    questionEventIdHash?: string;
     resolvedAt?: number;
   }) => Promise<void>;
   getLiveActivityPreferences?: () => Promise<{ mainSessionsOnly?: boolean }>;
@@ -231,6 +232,7 @@ export async function dismissNativeProResolvedAsk(args: {
   sessionName: string;
   toolUseId?: string;
   eventId?: string;
+  questionEventIdHash?: string;
   resolvedAt?: number;
 }): Promise<void> {
   const serverId = typeof args.serverId === 'string' ? args.serverId.trim() : '';
@@ -241,7 +243,10 @@ export async function dismissNativeProResolvedAsk(args: {
   const eventId = typeof args.eventId === 'string' && args.eventId.trim()
     ? args.eventId.trim()
     : undefined;
-  if (!serverId || !sessionName || (!toolUseId && !eventId)) return;
+  const questionEventIdHash = typeof args.questionEventIdHash === 'string' && args.questionEventIdHash.trim()
+    ? args.questionEventIdHash.trim()
+    : undefined;
+  if (!serverId || !sessionName || (!toolUseId && !eventId && !questionEventIdHash)) return;
   const plugin = getNativeProPlugin();
   if (!plugin || typeof plugin.dismissResolvedAsk !== 'function') return;
   try {
@@ -250,6 +255,7 @@ export async function dismissNativeProResolvedAsk(args: {
       sessionName,
       ...(toolUseId ? { toolUseId } : {}),
       ...(eventId ? { eventId } : {}),
+      ...(questionEventIdHash ? { questionEventIdHash } : {}),
       ...(typeof args.resolvedAt === 'number' && Number.isFinite(args.resolvedAt) ? { resolvedAt: args.resolvedAt } : {}),
     });
   } catch {
