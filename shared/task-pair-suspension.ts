@@ -34,6 +34,7 @@ export interface TaskPairScheduling {
   resumeRetryAt?: number;
   failureNotified?: boolean;
   baseConflictNotified?: boolean;
+  baseConflictRetryAt?: number;
   /** Resolved full commit SHA of a single linear unintegrated upstream tip. */
   resolvedDependencyBase?: string;
   /** Upstream source references captured when dependencies cleared. */

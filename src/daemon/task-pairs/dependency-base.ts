@@ -21,6 +21,7 @@ const FULL_COMMIT_SHA_RE = /^[0-9a-f]{40}$/;
 
 export interface DependencyBaseGitDeps {
   isGitWorkTree?: (repoRoot: string) => Promise<boolean>;
+  probeGitWorkTree?: (repoRoot: string) => Promise<'git' | 'not_git' | 'error'>;
   resolveCommit?: (repoRoot: string, ref: string) => Promise<string | undefined>;
   isAncestor?: (repoRoot: string, ancestor: string, descendant: string) => Promise<boolean | undefined>;
 }
@@ -29,7 +30,7 @@ export interface DependencyPairLike {
   state: Pick<
     TaskPairState,
     'taskId' | 'title' | 'workspaceKind' | 'workspace' | 'material' | 'integrationDismissedAt'
-  >;
+  > & { passRound?: number };
 }
 
 export type DependencyBaseResolution =
@@ -41,17 +42,30 @@ export type DependencyBaseResolution =
     sources: TaskPairDependencySource[];
   };
 
-export function isGitWorkTreeAt(root: string): Promise<boolean> {
+export function probeGitWorkTree(root: string): Promise<'git' | 'not_git' | 'error'> {
   return new Promise((resolvePromise) => {
     execFile(
       'git',
       ['-C', root, 'rev-parse', '--is-inside-work-tree'],
       { timeout: GIT_PROBE_TIMEOUT_MS, windowsHide: true },
-      (error, stdout) => {
-        resolvePromise(!error && String(stdout ?? '').trim() === 'true');
+      (error, stdout, stderr) => {
+        if (!error) {
+          resolvePromise(String(stdout ?? '').trim() === 'true' ? 'git' : 'not_git');
+          return;
+        }
+        const errText = `${String(stderr ?? '')} ${error.message ?? ''}`;
+        if (/not a git repository/i.test(errText)) {
+          resolvePromise('not_git');
+          return;
+        }
+        resolvePromise('error');
       },
     );
   });
+}
+
+export function isGitWorkTreeAt(root: string): Promise<boolean> {
+  return probeGitWorkTree(root).then((state) => state === 'git');
 }
 
 /**
@@ -118,8 +132,15 @@ export async function validateExplicitBaseCommit(
   if (!repoRoot) {
     return { ok: false, detail: 'project directory is unknown; cannot verify baseCommit' };
   }
-  const checkGit = gitDeps.isGitWorkTree ?? isGitWorkTreeAt;
-  if (!(await checkGit(repoRoot))) {
+  const probe = gitDeps.probeGitWorkTree
+    ? await gitDeps.probeGitWorkTree(repoRoot)
+    : gitDeps.isGitWorkTree
+      ? ((await gitDeps.isGitWorkTree(repoRoot)) ? 'git' : 'not_git')
+      : await probeGitWorkTree(repoRoot);
+  if (probe === 'error') {
+    return { ok: false, detail: `could not probe git repository state in ${repoRoot}` };
+  }
+  if (probe !== 'git') {
     return { ok: false, detail: `project directory is not a git repository: ${repoRoot}` };
   }
   const resolveCommit = gitDeps.resolveCommit ?? resolveGitCommit;
@@ -193,13 +214,7 @@ export async function resolveDependencyBase(input: {
     codeCandidates.push({ taskId: state.taskId, title, rawHead, worktree });
   }
 
-  if (codeCandidates.length === 0) {
-    return { ok: true, base: undefined, sources };
-  }
-
-  const checkGit = gitDeps.isGitWorkTree ?? isGitWorkTreeAt;
-  const hasGitRepo = Boolean(projectRoot && await checkGit(projectRoot));
-  if (!hasGitRepo || !projectRoot) {
+  if (!requireSingleBase) {
     for (const candidate of codeCandidates) {
       sources.push({
         taskId: candidate.taskId,
@@ -208,8 +223,60 @@ export async function resolveDependencyBase(input: {
         ...(candidate.worktree ? { worktree: candidate.worktree } : {}),
       });
     }
-    if (!requireSingleBase) {
-      return { ok: true, base: undefined, sources };
+    return { ok: true, base: undefined, sources };
+  }
+
+  // If a non-dismissed code worktree dependency actually passed audit but has
+  // no recorded commit head, fail closed instead of silently branching from HEAD.
+  for (const dep of deps) {
+    const state = dep.state;
+    if (state.integrationDismissedAt !== undefined) continue;
+    const rawHead = state.material?.head ?? state.workspace?.lastHead;
+    if (isCodeWorktreeDependency(state) && !rawHead && state.passRound !== undefined) {
+      return {
+        ok: false,
+        reason: 'missing_commit',
+        detail: `upstream ${state.taskId} passed as a code worktree but has no recorded commit head; refusing to fall back silently to an older HEAD`,
+        sources,
+      };
+    }
+  }
+
+  if (codeCandidates.length === 0) {
+    return { ok: true, base: undefined, sources };
+  }
+
+  const probe = !projectRoot
+    ? 'not_git'
+    : gitDeps.probeGitWorkTree
+      ? await gitDeps.probeGitWorkTree(projectRoot)
+      : gitDeps.isGitWorkTree
+        ? ((await gitDeps.isGitWorkTree(projectRoot)) ? 'git' : 'not_git')
+        : await probeGitWorkTree(projectRoot);
+  if (probe === 'error') {
+    for (const candidate of codeCandidates) {
+      sources.push({
+        taskId: candidate.taskId,
+        ...(candidate.title ? { title: candidate.title } : {}),
+        head: candidate.rawHead,
+        ...(candidate.worktree ? { worktree: candidate.worktree } : {}),
+      });
+    }
+    return {
+      ok: false,
+      reason: 'ancestry_error',
+      detail: `could not probe git repository state in ${projectRoot}; refusing to fall back silently to an older HEAD`,
+      sources,
+    };
+  }
+  if (probe !== 'git' || !projectRoot) {
+    for (const candidate of codeCandidates) {
+      sources.push({
+        taskId: candidate.taskId,
+        ...(candidate.title ? { title: candidate.title } : {}),
+        head: candidate.rawHead,
+        ...(candidate.worktree ? { worktree: candidate.worktree } : {}),
+      });
     }
     // Non-git project: do not run git ancestry checks or block.
     return { ok: true, base: undefined, sources };

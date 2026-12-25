@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import {
   TASK_PAIR_WORKSPACE_NONE,
   TASK_PAIR_WORKSPACE_RULES,
@@ -13,6 +13,11 @@ import {
   readPairScheduling,
   TASK_PAIR_DEPENDENCY_BLOCKED_REASON,
 } from '../../shared/task-pair-suspension.js';
+import {
+  isKnownTestProjectDir,
+  isKnownTestProjectName,
+  isKnownTestSessionName,
+} from '../../shared/test-session-guard.js';
 import {
   resolveDependencyBase,
   validateExplicitBaseCommit,
@@ -29,7 +34,19 @@ import {
 import { pausePair, resumePair } from '../../src/daemon/task-pairs/suspension.js';
 import { getTaskPairStore, setTaskPairStoreForTests, TaskPairStore } from '../../src/daemon/task-pairs/store.js';
 import { TaskPairAutomation } from '../../src/daemon/task-pairs/scheduler.js';
+import {
+  encodePairWake,
+  pairWakeAllowed,
+  queuedPairWakeAllowed,
+} from '../../src/daemon/task-pairs/wake-authority.js';
 import * as delivery from '../../src/daemon/task-pairs/delivery.js';
+import { listTaskPairCommitsNotInAnyBranch } from '../../src/daemon/supervision-worktree-gc.js';
+import { taskPairMessageIdPrefix } from '../../src/daemon/task-pairs/delivery.js';
+
+const TEST_PROJECT = 'e2e_stack';
+const TEST_BRAIN = 'deck_e2e_stack_brain';
+const TEST_EXEC = 'deck_e2e_stack_w1';
+const TEST_AUD = 'deck_e2e_stack_w2';
 
 function git(cwd: string, ...args: string[]): string {
   return execFileSync('git', ['-C', cwd, ...args], {
@@ -46,7 +63,7 @@ function git(cwd: string, ...args: string[]): string {
 }
 
 function makeTempDir(prefix: string): string {
-  return mkdtempSync(join(tmpdir(), `imcodes-test-${prefix}-`));
+  return mkdtempSync(join(tmpdir(), `imcodes-e2e-stack-${prefix}-`));
 }
 
 function initRepo(dir: string): { devHead: string } {
@@ -71,9 +88,9 @@ function makeCommitOnDetached(repo: string, parent: string, file: string, conten
 function makePair(overrides: Partial<TaskPairState> & Pick<TaskPairState, 'taskId' | 'status'>): TaskPairState {
   const now = Date.now();
   return {
-    brain: 'deck_teststack_brain',
-    executor: 'deck_teststack_w1',
-    auditor: 'deck_teststack_w2',
+    brain: TEST_BRAIN,
+    executor: TEST_EXEC,
+    auditor: TEST_AUD,
     round: 1,
     blocking: ['P0'],
     flags: [],
@@ -94,10 +111,12 @@ describe('task-pairs stacked worktree dependency base resolution', () => {
     cleanupDirs.push(dbDir);
     testStore = new TaskPairStore(join(dbDir, 'pairs.sqlite'));
     setTaskPairStoreForTests(testStore);
+    delivery.setTaskPairDeliveryDepsForTests(undefined);
     vi.restoreAllMocks();
   });
 
   afterEach(() => {
+    delivery.setTaskPairDeliveryDepsForTests(undefined);
     setTaskPairWorkspaceDepsForTests(undefined);
     setTaskPairStoreForTests(undefined);
     testStore = undefined;
@@ -105,6 +124,16 @@ describe('task-pairs stacked worktree dependency base resolution', () => {
       const dir = cleanupDirs.pop();
       if (dir) rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('uses test-session-guard compliant project, session, and temp directory names', () => {
+    const dir = makeTempDir('guard-check');
+    cleanupDirs.push(dir);
+    expect(isKnownTestProjectName(TEST_PROJECT)).toBe(true);
+    expect(isKnownTestSessionName(TEST_BRAIN)).toBe(true);
+    expect(isKnownTestSessionName(TEST_EXEC)).toBe(true);
+    expect(isKnownTestSessionName(TEST_AUD)).toBe(true);
+    expect(isKnownTestProjectDir(dir)).toBe(true);
   });
 
   it('auto-stacks downstream worktree onto unintegrated upstream head (incident counterexample)', async () => {
@@ -154,7 +183,7 @@ describe('task-pairs stacked worktree dependency base resolution', () => {
       },
     });
     const env = { ...process.env, IMCODES_STATE_DIR: stateDir };
-    const provision = await provisionTaskPairWorkspace('teststack', pairB, {
+    const provision = await provisionTaskPairWorkspace(TEST_PROJECT, pairB, {
       env,
       projectRootOf: () => repo,
     });
@@ -167,7 +196,6 @@ describe('task-pairs stacked worktree dependency base resolution', () => {
     expect(existsSync(join(provision.path, 'upstream-a.txt'))).toBe(true);
     expect(readFileSync(join(provision.path, 'upstream-a.txt'), 'utf8')).toBe('from A\n');
 
-    // Commit B's own incremental work and confirm READY_FOR_AUDIT diff is strictly A.head..B.head.
     writeFileSync(join(provision.path, 'downstream-b.txt'), 'from B\n');
     git(provision.path, 'add', 'downstream-b.txt');
     git(provision.path, 'commit', '-m', 'feat: downstream B');
@@ -182,7 +210,6 @@ describe('task-pairs stacked worktree dependency base resolution', () => {
     expect(material.head).toBe(headB);
     expect(git(provision.path, 'diff', '--name-only', `${material.base}..${material.head}`)).toBe('downstream-b.txt');
 
-    // Dispatch trailer explicitly documents the stacked base.
     const trailer = buildDispatchTrailer({
       ...pairB,
       workspace: { kind: 'worktree', path: provision.path, base: provision.base, lastHead: headA, createdAt: 4, status: 'active' },
@@ -246,7 +273,7 @@ describe('task-pairs stacked worktree dependency base resolution', () => {
     });
   });
 
-  it('blocks diverged unintegrated upstreams in scheduler with deduplicated Brain notice, then unlocks after merge', async () => {
+  it('allows base-conflict notice ONLY for Brain matching epoch through real wake-authority guard and delivers once in scheduler', async () => {
     const repo = makeTempDir('diverged');
     const stateDir = makeTempDir('diverged-state');
     cleanupDirs.push(repo, stateDir);
@@ -260,80 +287,391 @@ describe('task-pairs stacked worktree dependency base resolution', () => {
     });
 
     const store = getTaskPairStore();
-    store.savePair('teststack', makePair({
+    store.savePair(TEST_PROJECT, makePair({
       taskId: 'tsk_a1',
       status: 'done',
       workspace: { kind: 'worktree', path: join(stateDir, 'wt-a1'), base: devHead, lastHead: headA1, createdAt: 1, status: 'ended' },
       material: { head: headA1, base: devHead, at: 1 },
     }));
-    store.savePair('teststack', makePair({
+    store.savePair(TEST_PROJECT, makePair({
       taskId: 'tsk_a2',
       status: 'done',
       workspace: { kind: 'worktree', path: join(stateDir, 'wt-a2'), base: devHead, lastHead: headA2, createdAt: 2, status: 'ended' },
       material: { head: headA2, base: devHead, at: 2 },
     }));
-    store.savePair('teststack', makePair({
+    store.savePair(TEST_PROJECT, makePair({
       taskId: 'tsk_b',
       status: 'queued',
-      scheduling: { epoch: 1, manual: false, dependsOn: ['tsk_a1', 'tsk_a2'], since: 3, writer: 'deck_teststack_brain' },
+      scheduling: { epoch: 1, manual: false, dependsOn: ['tsk_a1', 'tsk_a2'], since: 3, writer: TEST_BRAIN },
     }));
 
-    const sent: Array<{ target: string; taskId: string; reason: string; text: string }> = [];
-    vi.spyOn(delivery, 'sendTaskPairMessage').mockImplementation(async (target, taskId, reason, text) => {
-      sent.push({ target, taskId, reason, text });
-      return 'sent';
+    // Direct wake-authority assertions (Brain allowed on matching epoch; workers and stale epochs blocked).
+    const binding = [{ project: TEST_PROJECT, taskId: 'tsk_b', epoch: 1 }];
+    expect(pairWakeAllowed(binding, TASK_PAIR_DEPENDENCY_BLOCKED_REASON, TEST_BRAIN)).toBe(true);
+    expect(pairWakeAllowed(binding, TASK_PAIR_DEPENDENCY_BLOCKED_REASON, TEST_EXEC)).toBe(false);
+    expect(pairWakeAllowed(binding, TASK_PAIR_DEPENDENCY_BLOCKED_REASON, TEST_AUD)).toBe(false);
+    expect(pairWakeAllowed([{ project: TEST_PROJECT, taskId: 'tsk_b', epoch: 0 }], TASK_PAIR_DEPENDENCY_BLOCKED_REASON, TEST_BRAIN)).toBe(false);
+
+    const queuedId = `${taskPairMessageIdPrefix('tsk_b', TASK_PAIR_DEPENDENCY_BLOCKED_REASON, 'epoch-1-base-conflict')}${encodePairWake(binding, TASK_PAIR_DEPENDENCY_BLOCKED_REASON, 'epoch-1-base-conflict')}abc`;
+    expect(queuedPairWakeAllowed(TEST_BRAIN, queuedId)).toBe(true);
+    expect(queuedPairWakeAllowed(TEST_EXEC, queuedId)).toBe(false);
+
+    // Go through the REAL sendTaskPairMessage + pairWakeAllowed path!
+    const sent: Array<{ target: string; text: string; messageId: string }> = [];
+    delivery.setTaskPairDeliveryDepsForTests({
+      send: async (target, text, messageId) => {
+        sent.push({ target, text, messageId });
+      },
     });
 
     const automation = new TaskPairAutomation();
     await automation.reconcileSuspensions();
     await automation.reconcileSuspensions(); // second tick must NOT duplicate Brain notice
 
-    const afterBlocked = store.getPair('teststack', 'tsk_b')!.state;
+    const afterBlocked = store.getPair(TEST_PROJECT, 'tsk_b')!.state;
     expect(afterBlocked.scheduling?.dependsOn).toEqual(['tsk_a1', 'tsk_a2']);
     expect(afterBlocked.scheduling?.baseConflictNotified).toBe(true);
-    const conflictNotices = sent.filter((m) => m.reason === TASK_PAIR_DEPENDENCY_BLOCKED_REASON);
-    expect(conflictNotices).toHaveLength(1);
-    expect(conflictNotices[0]?.text).toContain('tsk_a1');
-    expect(conflictNotices[0]?.text).toContain('tsk_a2');
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.target).toBe(TEST_BRAIN);
+    expect(sent[0]?.messageId).toContain(TASK_PAIR_DEPENDENCY_BLOCKED_REASON);
+    expect(sent[0]?.text).toContain('tsk_a1');
+    expect(sent[0]?.text).toContain('tsk_a2');
 
     // Integrate A1 into dev -> only A2 remains unintegrated -> auto-stacks onto A2!
     git(repo, 'merge', '--no-ff', '-m', 'merge A1', headA1);
     await automation.reconcileSuspensions();
 
-    const afterUnblocked = store.getPair('teststack', 'tsk_b')!.state;
+    const afterUnblocked = store.getPair(TEST_PROJECT, 'tsk_b')!.state;
     expect(afterUnblocked.scheduling?.dependsOn).toEqual([]);
     expect(afterUnblocked.scheduling?.resolvedDependencyBase).toBe(headA2);
     expect(afterUnblocked.scheduling?.baseConflictNotified).toBeUndefined();
+    expect(afterUnblocked.scheduling?.baseConflictRetryAt).toBeUndefined();
   });
 
-  it('fails closed when an upstream commit object is missing from the repository', async () => {
-    const repo = makeTempDir('missing-obj');
-    cleanupDirs.push(repo);
-    initRepo(repo);
+  it('reverts baseConflictNotified and retries after backoff when blocked-dependency delivery fails', async () => {
+    const repo = makeTempDir('notify-retry');
+    const stateDir = makeTempDir('notify-retry-state');
+    cleanupDirs.push(repo, stateDir);
+    const { devHead } = initRepo(repo);
     const ghostSha = 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef';
 
-    const resolved = await resolveDependencyBase({
+    setTaskPairWorkspaceDepsForTests({
+      env: { ...process.env, IMCODES_STATE_DIR: stateDir },
+      projectRootOf: () => repo,
+    });
+
+    const store = getTaskPairStore();
+    store.savePair(TEST_PROJECT, makePair({
+      taskId: 'tsk_ghost',
+      status: 'done',
+      material: { head: ghostSha, base: devHead, at: 1 },
+    }));
+    store.savePair(TEST_PROJECT, makePair({
+      taskId: 'tsk_wait',
+      status: 'queued',
+      scheduling: { epoch: 2, manual: false, dependsOn: ['tsk_ghost'], since: 2, writer: TEST_BRAIN },
+    }));
+
+    let nowMs = 1_000_000;
+    let attempts = 0;
+    delivery.setTaskPairDeliveryDepsForTests({
+      send: async () => {
+        attempts += 1;
+        if (attempts === 1) throw new Error('transport down');
+      },
+    });
+
+    const automation = new TaskPairAutomation({ now: () => nowMs });
+    await automation.reconcileSuspensions();
+
+    const afterFail = store.getPair(TEST_PROJECT, 'tsk_wait')!.state.scheduling!;
+    expect(attempts).toBe(1);
+    expect(afterFail.baseConflictNotified).toBeUndefined();
+    expect(afterFail.baseConflictRetryAt).toBeGreaterThan(nowMs);
+
+    // Before backoff expires, do not retry tightly.
+    await automation.reconcileSuspensions();
+    expect(attempts).toBe(1);
+
+    // After backoff expires, retry succeeds and marks notified.
+    nowMs = afterFail.baseConflictRetryAt! + 1;
+    await automation.reconcileSuspensions();
+    const afterRetry = store.getPair(TEST_PROJECT, 'tsk_wait')!.state.scheduling!;
+    expect(attempts).toBe(2);
+    expect(afterRetry.baseConflictNotified).toBe(true);
+    expect(afterRetry.baseConflictRetryAt).toBeUndefined();
+  });
+
+  it('re-verifies live dependencies at first-time worktree creation and fails closed on missing bases or probe errors', async () => {
+    const repo = makeTempDir('reverify');
+    const stateDir = makeTempDir('reverify-state');
+    cleanupDirs.push(repo, stateDir);
+    const { devHead } = initRepo(repo);
+    const headA = makeCommitOnDetached(repo, devHead, 'a.txt', 'from A\n', 'feat: A');
+    const env = { ...process.env, IMCODES_STATE_DIR: stateDir };
+    const store = getTaskPairStore();
+
+    // Case 1: upstream merged AFTER unlock, BEFORE first provision -> branch from current dev HEAD (not stale headA).
+    store.savePair(TEST_PROJECT, makePair({
+      taskId: 'tsk_merge_after',
+      status: 'done',
+      workspace: { kind: 'worktree', path: join(stateDir, 'wt-merge'), base: devHead, lastHead: headA, createdAt: 1, status: 'ended' },
+      material: { head: headA, base: devHead, at: 1 },
+    }));
+    git(repo, 'merge', '--no-ff', '-m', 'merge A post-unlock', headA);
+    const mergedDevHead = git(repo, 'rev-parse', 'HEAD');
+
+    const pairMerged = makePair({
+      taskId: 'tsk_after_merge',
+      status: 'queued',
+      scheduling: {
+        epoch: 1,
+        manual: false,
+        dependsOn: [],
+        since: 2,
+        writer: 'daemon',
+        resolvedDependencyBase: headA,
+        resolvedDependencySources: [{ taskId: 'tsk_merge_after', head: headA, integrated: false }],
+      },
+    });
+    const provMerged = await provisionTaskPairWorkspace(TEST_PROJECT, pairMerged, { env, projectRootOf: () => repo });
+    expect(provMerged.ok).toBe(true);
+    if (provMerged.ok) {
+      expect(provMerged.source).toBe('default');
+      expect(provMerged.base).toBe(mergedDevHead);
+    }
+
+    // Case 2: upstream was integrated at unlock, then repo switched branch where headA is NOT an ancestor -> re-stack onto headA.
+    git(repo, 'checkout', '-b', 'other-branch', devHead);
+    const pairBranchSwitch = makePair({
+      taskId: 'tsk_after_switch',
+      status: 'queued',
+      scheduling: {
+        epoch: 1,
+        manual: false,
+        dependsOn: [],
+        since: 3,
+        writer: 'daemon',
+        resolvedDependencySources: [{ taskId: 'tsk_merge_after', head: headA, integrated: true }],
+      },
+    });
+    const provSwitched = await provisionTaskPairWorkspace(TEST_PROJECT, pairBranchSwitch, { env, projectRootOf: () => repo });
+    expect(provSwitched.ok).toBe(true);
+    if (provSwitched.ok) {
+      expect(provSwitched.source).toBe('dependencyBase');
+      expect(provSwitched.base).toBe(headA);
+      expect(existsSync(join(provSwitched.path, 'a.txt'))).toBe(true);
+    }
+
+    // Case 3: upstream dismissed AFTER unlock -> branch from current HEAD (not headA).
+    store.savePair(TEST_PROJECT, makePair({
+      taskId: 'tsk_dismiss_after',
+      status: 'done',
+      integrationDismissedAt: Date.now(),
+      workspace: { kind: 'worktree', path: join(stateDir, 'wt-dismiss'), base: devHead, lastHead: headA, createdAt: 1, status: 'ended' },
+      material: { head: headA, base: devHead, at: 1 },
+    }));
+    const pairDismissed = makePair({
+      taskId: 'tsk_after_dismiss',
+      status: 'queued',
+      scheduling: {
+        epoch: 1,
+        manual: false,
+        dependsOn: [],
+        since: 4,
+        writer: 'daemon',
+        resolvedDependencyBase: headA,
+        resolvedDependencySources: [{ taskId: 'tsk_dismiss_after', head: headA, integrated: false }],
+      },
+    });
+    const provDismissed = await provisionTaskPairWorkspace(TEST_PROJECT, pairDismissed, { env, projectRootOf: () => repo });
+    expect(provDismissed.ok).toBe(true);
+    if (provDismissed.ok) {
+      expect(provDismissed.source).toBe('default');
+      expect(provDismissed.base).toBe(devHead);
+    }
+
+    // Case 4: missing requestedBaseCommit fails closed (never falls back to HEAD or task dir).
+    const ghostSha = '0123456789abcdef0123456789abcdef01234567';
+    const provBadRequested = await provisionTaskPairWorkspace(
+      TEST_PROJECT,
+      makePair({ taskId: 'tsk_bad_req', status: 'queued', requestedBaseCommit: ghostSha }),
+      { env, projectRootOf: () => repo },
+    );
+    expect(provBadRequested).toMatchObject({ ok: false, dependencyBlocked: true });
+
+    // Case 5: missing resolvedDependencyBase (no sources) fails closed.
+    const provBadDep = await provisionTaskPairWorkspace(
+      TEST_PROJECT,
+      makePair({
+        taskId: 'tsk_bad_dep',
+        status: 'queued',
+        scheduling: { epoch: 1, manual: false, dependsOn: [], since: 5, writer: 'daemon', resolvedDependencyBase: ghostSha },
+      }),
+      { env, projectRootOf: () => repo },
+    );
+    expect(provBadDep).toMatchObject({ ok: false, dependencyBlocked: true });
+
+    // Case 6: transient git probe error fails closed instead of pretending non-git.
+    const probeErrorRes = await resolveDependencyBase({
       projectRoot: repo,
-      deps: [{ state: makePair({ taskId: 'tsk_ghost', status: 'done', material: { head: ghostSha, at: 1 } }) }],
+      deps: [{ state: makePair({ taskId: 'tsk_probe', status: 'done', material: { head: headA, base: devHead, at: 1 } }) }],
+      requireSingleBase: true,
+      gitDeps: { probeGitWorkTree: async () => 'error' },
+    });
+    expect(probeErrorRes.ok).toBe(false);
+    if (!probeErrorRes.ok) expect(probeErrorRes.reason).toBe('ancestry_error');
+
+    // Case 7: passed code worktree upstream missing recorded head fails closed.
+    const missingHeadRes = await resolveDependencyBase({
+      projectRoot: repo,
+      deps: [{
+        state: makePair({
+          taskId: 'tsk_no_head',
+          status: 'done',
+          passRound: 1,
+          workspace: { kind: 'worktree', path: join(stateDir, 'wt-no-head'), base: devHead, createdAt: 1, status: 'ended' },
+        }),
+      }],
       requireSingleBase: true,
     });
-    expect(resolved.ok).toBe(false);
-    if (resolved.ok) return;
-    expect(resolved.reason).toBe('missing_commit');
-    expect(resolved.detail).toContain('tsk_ghost');
+    expect(missingHeadRes.ok).toBe(false);
+    if (!missingHeadRes.ok) expect(missingHeadRes.reason).toBe('missing_commit');
+  });
+
+  it('keeps pair queued and sends deduplicated Brain notice through real wake guard when runQueue hits dependencyBlocked', async () => {
+    const repo = makeTempDir('runqueue-blocked');
+    const stateDir = makeTempDir('runqueue-blocked-state');
+    cleanupDirs.push(repo, stateDir);
+    initRepo(repo);
+    const ghostSha = '0123456789abcdef0123456789abcdef01234567';
+
+    setTaskPairWorkspaceDepsForTests({
+      env: { ...process.env, IMCODES_STATE_DIR: stateDir },
+      projectRootOf: () => repo,
+    });
+
+    const store = getTaskPairStore();
+    store.savePair(TEST_PROJECT, makePair({
+      taskId: 'tsk_rq_blocked',
+      status: 'queued',
+      requestedBaseCommit: ghostSha,
+    }));
+
+    const sent: Array<{ target: string; text: string; messageId: string }> = [];
+    delivery.setTaskPairDeliveryDepsForTests({
+      send: async (target, text, messageId) => {
+        sent.push({ target, text, messageId });
+      },
+    });
+
+    const automation = new TaskPairAutomation({
+      isBusy: () => false,
+    });
+    await automation.runQueue(TEST_PROJECT, TEST_BRAIN);
+    await automation.runQueue(TEST_PROJECT, TEST_BRAIN);
+
+    const after = store.getPair(TEST_PROJECT, 'tsk_rq_blocked')!.state;
+    expect(after.status).toBe('queued');
+    expect(after.workspace).toBeUndefined();
+    expect(after.scheduling?.baseConflictNotified).toBe(true);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.target).toBe(TEST_BRAIN);
+    expect(sent[0]?.messageId).toContain(TASK_PAIR_DEPENDENCY_BLOCKED_REASON);
+    expect(sent[0]?.text).toContain(ghostSha);
+  });
+
+  it('preserves workspace.base and GC metadata.baseRevision when rebuilding a missing stacked worktree from lastHead or materialHead', async () => {
+    const repo = makeTempDir('rebuild-stacked');
+    const stateDir = makeTempDir('rebuild-stacked-state');
+    cleanupDirs.push(repo, stateDir);
+    const { devHead } = initRepo(repo);
+    const headA = makeCommitOnDetached(repo, devHead, 'upstream-a.txt', 'from A\n', 'feat: upstream A');
+    const env = { ...process.env, IMCODES_STATE_DIR: stateDir };
+
+    const basePair = makePair({
+      taskId: 'tsk_rebuild',
+      status: 'working',
+      scheduling: {
+        epoch: 1,
+        manual: false,
+        dependsOn: [],
+        since: 1,
+        writer: 'daemon',
+        resolvedDependencyBase: headA,
+        resolvedDependencySources: [{ taskId: 'tsk_a', head: headA, integrated: false }],
+      },
+    });
+    const initial = await provisionTaskPairWorkspace(TEST_PROJECT, basePair, { env, projectRootOf: () => repo });
+    expect(initial.ok).toBe(true);
+    if (!initial.ok) return;
+    expect(initial.base).toBe(headA);
+
+    writeFileSync(join(initial.path, 'downstream-b.txt'), 'from B\n');
+    git(initial.path, 'add', 'downstream-b.txt');
+    git(initial.path, 'commit', '-m', 'feat: downstream B');
+    const headB = git(initial.path, 'rev-parse', 'HEAD');
+
+    // Delete the worktree directory on disk, simulating a missing workspace.
+    rmSync(initial.path, { recursive: true, force: true });
+    expect(existsSync(initial.path)).toBe(false);
+
+    // Rebuild from lastHead: checkout must be headB, while base and metadata.baseRevision stay headA!
+    const rebuiltFromLastHead = await provisionTaskPairWorkspace(TEST_PROJECT, {
+      ...basePair,
+      workspace: { kind: 'worktree', path: initial.path, base: headA, lastHead: headB, createdAt: 1, status: 'active' },
+    }, { env, projectRootOf: () => repo });
+    expect(rebuiltFromLastHead.ok).toBe(true);
+    if (!rebuiltFromLastHead.ok) return;
+    expect(rebuiltFromLastHead.source).toBe('lastHead');
+    expect(git(rebuiltFromLastHead.path, 'rev-parse', 'HEAD')).toBe(headB);
+    expect(rebuiltFromLastHead.base).toBe(headA);
+    const meta1 = JSON.parse(readFileSync(join(dirname(rebuiltFromLastHead.path), 'metadata.json'), 'utf8')) as { baseRevision: string };
+    expect(meta1.baseRevision).toBe(headA);
+
+    const material = await resolveTaskPairMaterial({
+      ...basePair,
+      workspace: { kind: 'worktree', path: rebuiltFromLastHead.path, base: rebuiltFromLastHead.base, lastHead: headB, createdAt: 2, status: 'active' },
+    });
+    expect(material.base).toBe(headA);
+    expect(material.head).toBe(headB);
+    expect(git(rebuiltFromLastHead.path, 'diff', '--name-only', `${material.base}..${material.head}`)).toBe('downstream-b.txt');
+
+    // GC keeps B while unintegrated and clears it once merged into dev.
+    const unintegratedBefore = await listTaskPairCommitsNotInAnyBranch(rebuiltFromLastHead.path, meta1.baseRevision);
+    expect(unintegratedBefore).toEqual([headB]);
+    git(repo, 'merge', '--no-ff', '-m', 'merge B', headB);
+    const unintegratedAfter = await listTaskPairCommitsNotInAnyBranch(rebuiltFromLastHead.path, meta1.baseRevision);
+    expect(unintegratedAfter).toEqual([]);
+
+    // Also verify rebuild from materialHead (no lastHead) preserves original base headA.
+    rmSync(rebuiltFromLastHead.path, { recursive: true, force: true });
+    const rebuiltFromMaterial = await provisionTaskPairWorkspace(TEST_PROJECT, {
+      ...basePair,
+      workspace: { kind: 'worktree', path: rebuiltFromLastHead.path, base: headA, createdAt: 1, status: 'active' },
+      material: { worktree: rebuiltFromLastHead.path, head: headB, base: headA, at: 2 },
+    }, { env, projectRootOf: () => repo });
+    expect(rebuiltFromMaterial.ok).toBe(true);
+    if (!rebuiltFromMaterial.ok) return;
+    expect(rebuiltFromMaterial.source).toBe('materialHead');
+    expect(rebuiltFromMaterial.base).toBe(headA);
+    expect(git(rebuiltFromMaterial.path, 'rev-parse', 'HEAD')).toBe(headB);
+    const meta2 = JSON.parse(readFileSync(join(dirname(rebuiltFromMaterial.path), 'metadata.json'), 'utf8')) as { baseRevision: string };
+    expect(meta2.baseRevision).toBe(headA);
   });
 
   it('validates explicit baseCommit securely (rejects flags, non-hex, missing commits) and provisions stacked worktree', async () => {
     const repo = makeTempDir('explicit-base');
     const stateDir = makeTempDir('explicit-base-state');
-    cleanupDirs.push(repo, stateDir);
+    const nonGit = makeTempDir('explicit-non-git');
+    cleanupDirs.push(repo, stateDir, nonGit);
     const { devHead } = initRepo(repo);
     const featureSha = makeCommitOnDetached(repo, devHead, 'feature.txt', 'hello\n', 'feat: explicit base');
 
     expect(await validateExplicitBaseCommit(repo, '--upload-pack=evil')).toMatchObject({ ok: false });
     expect(await validateExplicitBaseCommit(repo, 'not-a-sha')).toMatchObject({ ok: false });
     expect(await validateExplicitBaseCommit(repo, '0123456789abcdef0123456789abcdef01234567')).toMatchObject({ ok: false });
-    expect(await validateExplicitBaseCommit(makeTempDir('non-git-dir'), featureSha)).toMatchObject({ ok: false });
+    expect(await validateExplicitBaseCommit(nonGit, featureSha)).toMatchObject({ ok: false });
 
     const shortOk = await validateExplicitBaseCommit(repo, featureSha.slice(0, 12));
     expect(shortOk).toEqual({ ok: true, commit: featureSha });
@@ -343,7 +681,7 @@ describe('task-pairs stacked worktree dependency base resolution', () => {
       status: 'queued',
       requestedBaseCommit: featureSha,
     });
-    const provision = await provisionTaskPairWorkspace('teststack', pair, {
+    const provision = await provisionTaskPairWorkspace(TEST_PROJECT, pair, {
       env: { ...process.env, IMCODES_STATE_DIR: stateDir },
       projectRootOf: () => repo,
     });
@@ -354,29 +692,78 @@ describe('task-pairs stacked worktree dependency base resolution', () => {
     expect(existsSync(join(provision.path, 'feature.txt'))).toBe(true);
   });
 
-  it('attaches upstream worktree and head references to workspace=dir and workspace=none dispatch briefs', async () => {
+  it('runs zero git commands for workspace=dir/none and preserves all non-dismissed upstream refs in dispatch briefs', async () => {
     const repo = makeTempDir('dir-none-refs');
     cleanupDirs.push(repo);
     const { devHead } = initRepo(repo);
     const headA = makeCommitOnDetached(repo, devHead, 'a.txt', 'a\n', 'feat: A');
+    const headB = makeCommitOnDetached(repo, devHead, 'b.txt', 'b\n', 'feat: B');
     const wtA = join(repo, 'fake-wt-a');
+    const wtB = join(repo, 'fake-wt-b');
+
+    const probeSpy = vi.fn(async () => 'git' as const);
+    const isGitSpy = vi.fn(async () => true);
+    const resolveSpy = vi.fn(async () => headA);
+    const ancestorSpy = vi.fn(async () => false);
 
     const resolved = await resolveDependencyBase({
       projectRoot: repo,
-      deps: [{
-        state: makePair({
-          taskId: 'tsk_a',
-          status: 'done',
-          workspace: { kind: 'worktree', path: wtA, base: devHead, lastHead: headA, createdAt: 1, status: 'ended' },
-          material: { worktree: wtA, head: headA, base: devHead, at: 1 },
-        }),
-      }],
+      deps: [
+        {
+          state: makePair({
+            taskId: 'tsk_a',
+            status: 'done',
+            workspace: { kind: 'worktree', path: wtA, base: devHead, lastHead: headA, createdAt: 1, status: 'ended' },
+            material: { worktree: wtA, head: headA, base: devHead, at: 1 },
+          }),
+        },
+        {
+          state: makePair({
+            taskId: 'tsk_b',
+            status: 'done',
+            workspace: { kind: 'worktree', path: wtB, base: devHead, lastHead: headB, createdAt: 2, status: 'ended' },
+            material: { worktree: wtB, head: headB, base: devHead, at: 2 },
+          }),
+        },
+        {
+          state: makePair({
+            taskId: 'tsk_dismissed',
+            status: 'done',
+            integrationDismissedAt: Date.now(),
+            workspace: { kind: 'worktree', path: join(repo, 'wt-dis'), base: devHead, lastHead: headB, createdAt: 3, status: 'ended' },
+          }),
+        },
+      ],
       requireSingleBase: false,
+      gitDeps: {
+        probeGitWorkTree: probeSpy,
+        isGitWorkTree: isGitSpy,
+        resolveCommit: resolveSpy,
+        isAncestor: ancestorSpy,
+      },
     });
     expect(resolved.ok).toBe(true);
     if (!resolved.ok) return;
     expect(resolved.base).toBeUndefined();
+    expect(probeSpy).not.toHaveBeenCalled();
+    expect(isGitSpy).not.toHaveBeenCalled();
+    expect(resolveSpy).not.toHaveBeenCalled();
+    expect(ancestorSpy).not.toHaveBeenCalled();
+    expect(resolved.sources).toEqual(expect.arrayContaining([
+      expect.objectContaining({ taskId: 'tsk_a', head: headA, worktree: wtA }),
+      expect.objectContaining({ taskId: 'tsk_b', head: headB, worktree: wtB }),
+      expect.objectContaining({ taskId: 'tsk_dismissed', dismissed: true }),
+    ]));
+    expect(resolved.sources).toHaveLength(3);
+    expect(resolved.sources.find((s) => s.taskId === 'tsk_a')?.integrated).toBeUndefined();
 
+    // Mixed sources (one integrated:false, one unverified undefined, one dismissed):
+    // must keep BOTH non-dismissed references and omit dismissed.
+    const mixedSources = [
+      { taskId: 'tsk_a', head: headA, worktree: wtA, integrated: false },
+      { taskId: 'tsk_b', head: headB, worktree: wtB },
+      { taskId: 'tsk_dismissed', head: headB, worktree: join(repo, 'wt-dis'), dismissed: true },
+    ];
     const nonePair = makePair({
       taskId: 'tsk_verify',
       status: 'working',
@@ -388,12 +775,14 @@ describe('task-pairs stacked worktree dependency base resolution', () => {
         dependsOn: [],
         since: 1,
         writer: 'daemon',
-        resolvedDependencySources: resolved.sources,
+        resolvedDependencySources: mixedSources,
       },
     });
     const brief = buildExecutorPairBrief(nonePair);
     expect(brief).toContain('Upstream references:');
     expect(brief).toContain(`tsk_a (head=${headA}, worktree=${wtA}, unintegrated)`);
+    expect(brief).toContain(`tsk_b (head=${headB}, worktree=${wtB})`);
+    expect(brief).not.toContain('tsk_dismissed');
 
     const dirPair = makePair({
       taskId: 'tsk_dir',
@@ -406,10 +795,13 @@ describe('task-pairs stacked worktree dependency base resolution', () => {
         dependsOn: [],
         since: 1,
         writer: 'daemon',
-        resolvedDependencySources: resolved.sources,
+        resolvedDependencySources: mixedSources,
       },
     });
-    expect(buildDispatchTrailer(dirPair)).toContain(`tsk_a (head=${headA}, worktree=${wtA}, unintegrated)`);
+    const trailer = buildDispatchTrailer(dirPair);
+    expect(trailer).toContain(`tsk_a (head=${headA}, worktree=${wtA}, unintegrated)`);
+    expect(trailer).toContain(`tsk_b (head=${headB}, worktree=${wtB})`);
+    expect(trailer).not.toContain('tsk_dismissed');
   });
 
   it('skips git ancestry checks for non-git projects and preserves scheduling metadata across manual pause/resume and wire projection', async () => {
@@ -442,9 +834,8 @@ describe('task-pairs stacked worktree dependency base resolution', () => {
     expect(restored?.resolvedDependencyBase).toBe('a'.repeat(40));
     expect(restored?.resolvedDependencySources).toEqual([{ taskId: 'tsk_a', head: 'a'.repeat(40), worktree: '/wt/a', integrated: false }]);
 
-    // Manual pause + resume preserves resolved stacked metadata.
     const store = getTaskPairStore();
-    store.savePair('teststack', makePair({
+    store.savePair(TEST_PROJECT, makePair({
       taskId: 'tsk_pause',
       status: 'working',
       scheduling: {
@@ -455,15 +846,18 @@ describe('task-pairs stacked worktree dependency base resolution', () => {
         writer: 'daemon',
         resolvedDependencyBase: 'b'.repeat(40),
         resolvedDependencySources: [{ taskId: 'tsk_u', head: 'b'.repeat(40), integrated: false }],
+        baseConflictNotified: true,
+        baseConflictRetryAt: 99999,
       },
     }));
-    const paused = pausePair('teststack', 'tsk_pause', 'deck_teststack_brain', 'manual', undefined, 'hold');
+    const paused = pausePair(TEST_PROJECT, 'tsk_pause', TEST_BRAIN, 'manual', undefined, 'hold');
     expect(paused.state.scheduling?.resolvedDependencyBase).toBe('b'.repeat(40));
-    const resumed = resumePair('teststack', 'tsk_pause', 'deck_teststack_brain');
+    expect(paused.state.scheduling?.baseConflictNotified).toBe(true);
+    expect(paused.state.scheduling?.baseConflictRetryAt).toBe(99999);
+    const resumed = resumePair(TEST_PROJECT, 'tsk_pause', TEST_BRAIN);
     expect(resumed.state.scheduling?.resolvedDependencyBase).toBe('b'.repeat(40));
     expect(resumed.state.scheduling?.resolvedDependencySources).toEqual([{ taskId: 'tsk_u', head: 'b'.repeat(40), integrated: false }]);
 
-    // Contract explicitly documents stacked worktree & release freeze rules.
     expect(TASK_PAIR_WORKSPACE_RULES).toContain('stacked worktree');
     expect(TASK_PAIR_WORKSPACE_RULES).toContain('release freeze');
     expect(TASK_PAIR_WORKSPACE_RULES).toContain('baseCommit');

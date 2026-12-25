@@ -882,9 +882,7 @@ function upstreamDependencyNote(pair: TaskPairState): string {
   if (pair.workspaceKind === TASK_PAIR_WORKSPACE_NONE || pair.workspaceKind === 'dir' || workspace?.kind === 'dir') {
     const useful = sources.filter((src) => !src.dismissed && (src.head || src.worktree));
     if (useful.length === 0) return '';
-    const unintegrated = useful.filter((src) => src.integrated === false);
-    const chosen = unintegrated.length > 0 ? unintegrated : useful;
-    const summary = chosen.map((src) => {
+    const summary = useful.map((src) => {
       const parts = [
         src.head ? `head=${src.head}` : undefined,
         src.worktree ? `worktree=${src.worktree}` : undefined,

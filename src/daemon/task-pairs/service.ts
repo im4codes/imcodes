@@ -2465,7 +2465,7 @@ export class TaskPairService {
     overrides: { executor?: string; auditor?: string } = {},
   ): Promise<
     | { ok: true; workspace?: TaskPairWorkspace; created?: boolean; nonGit?: TaskPairNonGitInfo; brainNotice?: string }
-    | { ok: false; detail: string }
+    | { ok: false; detail: string; dependencyBlocked?: boolean }
   > {
     const store = getTaskPairStore();
     const current = store.getPair(project, taskId)?.state;
@@ -2501,7 +2501,11 @@ export class TaskPairService {
     }));
     if (!provision.ok) {
       logger.warn({ taskId, detail: provision.detail }, 'task-pair: executor workspace not created');
-      return { ok: false, detail: provision.detail };
+      return {
+        ok: false,
+        detail: provision.detail,
+        ...('dependencyBlocked' in provision && provision.dependencyBlocked ? { dependencyBlocked: true } : {}),
+      };
     }
     return {
       ok: true,

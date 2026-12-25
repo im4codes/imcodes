@@ -54,7 +54,14 @@ import {
   type TaskPairBranchPatchCache,
 } from '../supervision-worktree-gc.js';
 import { imcodesStateDir } from '../../util/imcodes-state-dir.js';
-import { isGitWorkTreeAt as isGitWorkTree, resolveGitCommit as resolveCommit } from './dependency-base.js';
+import {
+  isGitAncestor,
+  isGitWorkTreeAt as isGitWorkTree,
+  resolveDependencyBase,
+  resolveGitCommit as resolveCommit,
+  type DependencyPairLike,
+} from './dependency-base.js';
+import { getTaskPairStore } from './store.js';
 
 export function gitBranch(repoPath: string): Promise<string | undefined> {
   return new Promise((resolve) => execFile('git', ['-C', repoPath, 'symbolic-ref', '--short', '-q', 'HEAD'], { timeout: GIT_PROBE_TIMEOUT_MS }, (error, stdout) => {
@@ -88,11 +95,20 @@ function pruneStaleWorktreeRegistration(projectRoot: string, worktreePath: strin
 
 export type TaskPairWorkspaceRevisionSource = 'branch' | 'lastHead' | 'materialHead' | 'base' | 'requestedBase' | 'dependencyBase' | 'default' | 'directory' | 'clone';
 
-interface ResolvedWorkspaceRevision {
-  revision: string;
-  source: TaskPairWorkspaceRevisionSource;
-  branch?: string;
-}
+type WorkspaceRevisionLookup =
+  | {
+    ok: true;
+    revision: string;
+    /** Incremental diff/GC base when rebuilding an existing worktree at a newer head. */
+    incrementalBase?: string;
+    source: TaskPairWorkspaceRevisionSource;
+    branch?: string;
+  }
+  | {
+    ok: false;
+    reason: 'empty_repo' | 'base_missing' | 'dependency_conflict';
+    detail: string;
+  };
 
 /**
  * Where a rebuilt (or freshly provisioned) workspace's worktree starts from,
@@ -100,45 +116,133 @@ interface ResolvedWorkspaceRevision {
  * detached, so further commits continue its history), then the most
  * recently observed head, then the material relay's head, then the
  * recorded/dispatched base, then an explicit `pair_create.baseCommit`, then
- * an auto-resolved linear unintegrated dependency base, then the project's
- * default branch (its own current HEAD). A fresh pair has no `workspace` yet,
- * so branch/lastHead are simply skipped -- the same order still applies.
+ * live re-verification of resolved dependency sources (or `resolvedDependencyBase`),
+ * then the project's default branch (its own current HEAD).
+ *
+ * When rebuilding from `branch`, `lastHead`, or `materialHead`, `incrementalBase`
+ * preserves the original base so `workspace.base` and GC `metadata.baseRevision`
+ * never collapse to the downstream head. Missing explicit/dependency bases fail
+ * closed instead of silently falling back to `HEAD`.
  */
 async function resolveWorkspaceRebuildRevision(
+  project: string,
   projectRoot: string,
   pair: TaskPairState,
-): Promise<ResolvedWorkspaceRevision | undefined> {
+): Promise<WorkspaceRevisionLookup> {
+  const existingBaseRef = pair.workspace?.base
+    ?? pair.material?.base
+    ?? pair.requestedBaseCommit
+    ?? pair.scheduling?.resolvedDependencyBase;
+  const resolveExistingBase = async (): Promise<string | undefined> => {
+    if (!existingBaseRef) return undefined;
+    return (await resolveCommit(projectRoot, existingBaseRef)) ?? existingBaseRef;
+  };
+
   const branch = pair.workspace?.branch;
   if (branch) {
     const revision = await resolveCommit(projectRoot, `refs/heads/${branch}`);
-    if (revision) return { revision, source: 'branch', branch };
+    if (revision) {
+      return { ok: true, revision, incrementalBase: await resolveExistingBase(), source: 'branch', branch };
+    }
   }
   const lastHead = pair.workspace?.lastHead;
   if (lastHead) {
     const revision = await resolveCommit(projectRoot, lastHead);
-    if (revision) return { revision, source: 'lastHead' };
+    if (revision) {
+      return { ok: true, revision, incrementalBase: await resolveExistingBase(), source: 'lastHead' };
+    }
   }
   const materialHead = pair.material?.head;
   if (materialHead) {
     const revision = await resolveCommit(projectRoot, materialHead);
-    if (revision) return { revision, source: 'materialHead' };
+    if (revision) {
+      return { ok: true, revision, incrementalBase: await resolveExistingBase(), source: 'materialHead' };
+    }
   }
   const base = pair.workspace?.base ?? pair.material?.base;
   if (base) {
     const revision = await resolveCommit(projectRoot, base);
-    if (revision) return { revision, source: 'base' };
+    if (revision) return { ok: true, revision, source: 'base' };
   }
   if (pair.requestedBaseCommit) {
     const revision = await resolveCommit(projectRoot, pair.requestedBaseCommit);
-    if (revision) return { revision, source: 'requestedBase' };
+    if (!revision) {
+      return {
+        ok: false,
+        reason: 'base_missing',
+        detail: `requested baseCommit "${pair.requestedBaseCommit}" is missing or invalid in ${projectRoot}; refusing to fall back silently to HEAD`,
+      };
+    }
+    return { ok: true, revision, source: 'requestedBase' };
   }
-  const depBase = pair.scheduling?.resolvedDependencyBase;
-  if (depBase) {
-    const revision = await resolveCommit(projectRoot, depBase);
-    if (revision) return { revision, source: 'dependencyBase' };
+  const recordedSources = pair.scheduling?.resolvedDependencySources ?? [];
+  const recordedDepBase = pair.scheduling?.resolvedDependencyBase;
+  if (recordedSources.length > 0) {
+    const store = getTaskPairStore();
+    const liveDeps: DependencyPairLike[] = recordedSources.map((src) => {
+      const live = store.getPair(project, src.taskId);
+      if (live) return live;
+      return {
+        state: {
+          taskId: src.taskId,
+          ...(src.title ? { title: src.title } : {}),
+          workspace: src.worktree
+            ? { kind: 'worktree', path: src.worktree, ...(src.head ? { lastHead: src.head } : {}), createdAt: 0, status: 'ended' }
+            : undefined,
+          material: src.head ? { head: src.head, at: 0 } : undefined,
+          integrationDismissedAt: src.dismissed ? 1 : undefined,
+        },
+      };
+    });
+    const rechecked = await resolveDependencyBase({
+      projectRoot,
+      deps: liveDeps,
+      requireSingleBase: true,
+    });
+    if (!rechecked.ok) {
+      return {
+        ok: false,
+        reason: 'dependency_conflict',
+        detail: rechecked.detail,
+      };
+    }
+    if (rechecked.base) {
+      return { ok: true, revision: rechecked.base, source: 'dependencyBase' };
+    }
+    const revision = await resolveCommit(projectRoot, 'HEAD');
+    return revision
+      ? { ok: true, revision, source: 'default' }
+      : { ok: false, reason: 'empty_repo', detail: 'repository has no commits' };
+  }
+  if (recordedDepBase) {
+    const revision = await resolveCommit(projectRoot, recordedDepBase);
+    if (!revision) {
+      return {
+        ok: false,
+        reason: 'base_missing',
+        detail: `resolved dependency base "${recordedDepBase}" is missing from ${projectRoot}; refusing to fall back silently to HEAD`,
+      };
+    }
+    const integrated = await isGitAncestor(projectRoot, revision, 'HEAD');
+    if (integrated === undefined) {
+      return {
+        ok: false,
+        reason: 'dependency_conflict',
+        detail: `could not verify whether resolved dependency base "${recordedDepBase}" is an ancestor of HEAD in ${projectRoot}`,
+      };
+    }
+    if (integrated) {
+      const headRevision = await resolveCommit(projectRoot, 'HEAD');
+      return headRevision
+        ? { ok: true, revision: headRevision, source: 'default' }
+        : { ok: false, reason: 'empty_repo', detail: 'repository has no commits' };
+    }
+    return { ok: true, revision, source: 'dependencyBase' };
   }
   const revision = await resolveCommit(projectRoot, 'HEAD');
-  return revision ? { revision, source: 'default' } : undefined;
+  return revision
+    ? { ok: true, revision, source: 'default' }
+    : { ok: false, reason: 'empty_repo', detail: 'repository has no commits' };
 }
 
 
@@ -172,7 +276,7 @@ export type TaskPairWorkspaceProvision =
     /** For Brain, once: the project was turned into a local repository. */
     brainNotice?: string;
   }
-  | { ok: false; detail: string };
+  | { ok: false; detail: string; dependencyBlocked?: boolean };
 
 export type TaskPairWorkspaceRelease =
   | { action: 'removed' }
@@ -365,21 +469,28 @@ export async function provisionTaskPairWorkspace(
     }
   }
   const assignmentId = taskPairWorktreeName(pair.taskId);
-  const resolved = await resolveWorkspaceRebuildRevision(projectRoot, pair);
-  // A git repo without a commit has nothing to branch from: a task directory still works.
-  if (!resolved) return provisionTaskDir(project, pair, deps.env);
+  const resolved = await resolveWorkspaceRebuildRevision(project, projectRoot, pair);
+  if (!resolved.ok) {
+    // Only a git repo with zero commits falls back to a task directory; missing
+    // explicit/dependency bases and dependency conflicts MUST fail closed.
+    if (resolved.reason === 'empty_repo') return provisionTaskDir(project, pair, deps.env);
+    return { ok: false, detail: resolved.detail, dependencyBlocked: true };
+  }
   const repoPath = resolveSupervisionAssignmentWorktree({ sessionName: pair.executor, assignmentId, env: deps.env });
   if (!(await lstat(repoPath).catch(() => undefined))) await pruneStaleWorktreeRegistration(projectRoot, repoPath);
   const result = await ensureSupervisionAssignmentWorktree({
     projectRoot, sessionName: pair.executor, assignmentId, baseRevision: resolved.revision, worktreePath: repoPath, env: deps.env,
   });
   if (!result.ok) return { ok: false, detail: `${result.reason}: ${result.detail}` };
+  // Preserve the original incremental base when rebuilding an existing worktree
+  // from its own branch or latest head so diffs and GC never collapse to HEAD..HEAD.
+  const baseRevision = resolved.incrementalBase ?? result.baseRevision;
   // Registration with the worktree GC: the same metadata legacy worktrees carry.
   const metadata: SupervisionWorktreeMetadata = {
     taskId: pair.taskId,
     assignmentId,
     sessionName: pair.executor,
-    baseRevision: result.baseRevision,
+    baseRevision,
     repoPath: result.worktreePath,
     createdAt: new Date().toISOString(),
   };
@@ -392,7 +503,7 @@ export async function provisionTaskPairWorkspace(
   if (resolved.source === 'branch' && resolved.branch) await checkoutExistingBranch(result.worktreePath, resolved.branch);
   const branch = await gitBranch(result.worktreePath);
   return {
-    ok: true, kind: 'worktree', path: result.worktreePath, base: result.baseRevision, source: resolved.source, ...(branch ? { branch } : {}),
+    ok: true, kind: 'worktree', path: result.worktreePath, base: baseRevision, source: resolved.source, ...(branch ? { branch } : {}),
     ...(nonGit ? { nonGit } : {}), ...(brainNotice ? { brainNotice } : {}),
   };
 }

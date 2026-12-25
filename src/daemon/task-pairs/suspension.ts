@@ -74,6 +74,7 @@ export function pausePair(project: string, taskId: string, writer: string, mode:
     ...(mode === 'manual' && prev?.resolvedDependencyBase ? { resolvedDependencyBase: prev.resolvedDependencyBase } : {}),
     ...(mode === 'manual' && prev?.resolvedDependencySources?.length ? { resolvedDependencySources: prev.resolvedDependencySources } : {}),
     ...(mode === 'manual' && prev?.baseConflictNotified ? { baseConflictNotified: prev.baseConflictNotified } : {}),
+    ...(mode === 'manual' && prev?.baseConflictRetryAt !== undefined ? { baseConflictRetryAt: prev.baseConflictRetryAt } : {}),
   };
   const saved = store.patchScheduling(project, taskId, prev, next, now, { releaseResourceClaimsAt: now });
   if (!saved) throw new Error('pair changed; retry pause');
