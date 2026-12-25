@@ -225,6 +225,8 @@ export interface GlobalTaskBrainStateEvent {
 
 export interface GlobalTaskNotificationEvent {
   eventId: string;
+  /** Original unhashed ask.question eventId when `eventId` is hashed for dedup/tag length bounds. */
+  questionEventId?: string;
   title: string;
   body: string;
   notificationType?: PushNotificationType;

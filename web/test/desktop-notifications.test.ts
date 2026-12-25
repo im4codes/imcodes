@@ -446,4 +446,73 @@ describe('desktop-notifications', () => {
     expect(q2!.close).toHaveBeenCalledTimes(1);
     expect(qOtherServer!.close).not.toHaveBeenCalled();
   });
+
+  it('matches raw questionEventId and long toolUseId while rejecting conflicting IDs', () => {
+    setLocalPushEnabledServers(['srv-1']);
+    setLocalPushNotificationPreferences([PUSH_NOTIFICATION_TYPE_WAITING_INPUT]);
+
+    const longRawEventId = `evt_raw_${'q'.repeat(180)}`;
+    const longToolUseId = `toolu_${'t'.repeat(320)}`;
+    const hashedTag = 'evt_0123456789abcdef0123456789abcdef';
+
+    // 1. toolUseId-less notification with hashed delivery eventId + raw questionEventId.
+    const rawOnly = showDesktopNotification({
+      eventId: hashedTag,
+      questionEventId: longRawEventId,
+      title: 'Srv1 · Raw EventId',
+      body: 'Wait?',
+      notificationType: PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
+      eventType: PUSH_DATA_TYPE_ASK_QUESTION,
+      serverId: 'srv-1',
+      session: 'deck_proj_brain',
+      ts: 200,
+    });
+    expect(rawOnly).toBeTruthy();
+    // Conflict on toolUseId? No, rawOnly has no toolUseId so valid single-ID eventId match succeeds.
+    expect(closeDesktopAskNotification({
+      serverId: 'srv-1',
+      session: 'deck_proj_brain',
+      eventId: longRawEventId,
+    })).toBe(1);
+    expect(rawOnly!.close).toHaveBeenCalledTimes(1);
+
+    // 2. Dual long IDs: reject conflict when same eventId has different toolUseId,
+    //    reject conflict when same toolUseId has different eventId, then close on exact match.
+    const dual = showDesktopNotification({
+      eventId: 'evt_dual_hashed',
+      questionEventId: `${longRawEventId}_dual`,
+      title: 'Srv1 · Dual Long IDs',
+      body: 'Approve?',
+      notificationType: PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
+      eventType: PUSH_DATA_TYPE_ASK_QUESTION,
+      serverId: 'srv-1',
+      session: 'deck_proj_brain',
+      toolUseId: longToolUseId,
+      ts: 201,
+    });
+    expect(dual).toBeTruthy();
+    expect(closeDesktopAskNotification({
+      serverId: 'srv-1',
+      session: 'deck_proj_brain',
+      eventId: `${longRawEventId}_dual`,
+      toolUseId: `${longToolUseId}_different`,
+    })).toBe(0);
+    expect(dual!.close).not.toHaveBeenCalled();
+
+    expect(closeDesktopAskNotification({
+      serverId: 'srv-1',
+      session: 'deck_proj_brain',
+      eventId: `${longRawEventId}_other`,
+      toolUseId: longToolUseId,
+    })).toBe(0);
+    expect(dual!.close).not.toHaveBeenCalled();
+
+    // Valid single-ID fallback (resolver omits eventId) still matches full 326-char toolUseId.
+    expect(closeDesktopAskNotification({
+      serverId: 'srv-1',
+      session: 'deck_proj_brain',
+      toolUseId: longToolUseId,
+    })).toBe(1);
+    expect(dual!.close).toHaveBeenCalledTimes(1);
+  });
 });

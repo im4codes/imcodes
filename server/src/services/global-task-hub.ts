@@ -19,7 +19,10 @@ import {
   type GlobalTaskSummaryRow,
   type ServerDocUpdatedEvent,
 } from '../../../shared/global-task-mode.js';
-import type { PushNotificationType } from '../../../shared/push-notifications.js';
+import {
+  ASK_QUESTION_PUSH_TOOL_USE_ID_MAX_CHARS,
+  type PushNotificationType,
+} from '../../../shared/push-notifications.js';
 import {
   ASK_ANSWER_RESOLVED_MSG,
   resolveAskQuestionKey,
@@ -337,6 +340,7 @@ type GlobalTaskNotifyEnvelope =
     kind: 'notification';
     userId: string;
     eventId: string;
+    questionEventId?: string;
     title: string;
     body: string;
     notificationType?: PushNotificationType;
@@ -407,6 +411,7 @@ const MAX_NOTIFICATION_EVENT_ID_BYTES = 128;
 const MAX_NOTIFICATION_TITLE_CHARS = 200;
 const MAX_NOTIFICATION_DATA_FIELD_CHARS = 256;
 const MAX_NOTIFICATION_ID_FIELD_CHARS = 512;
+const MAX_NOTIFICATION_QUESTION_EVENT_ID_BYTES = 1024;
 const MAX_NOTIFICATION_RECOMMENDED_ANSWER_BYTES = 512;
 const MAX_NOTIFICATION_RECOMMENDED_LABEL_CHARS = 80;
 const EXACT_PUSH_STREAM_DATA_KEYS = new Set([
@@ -2337,34 +2342,10 @@ export class GlobalTaskHub {
     };
     let notifyJson = JSON.stringify(notifyEnvelope);
     if (utf8Encoder.encode(notifyJson).length > GLOBAL_TASK_PG_NOTIFY_MAX_BYTES) {
-      if (rawAnswer !== undefined) {
-        const boundedAnswerJson = serializeBoundedPgNotifyPayload(
-          { ...baseEnvelope, answer: rawAnswer },
-          'answer',
-          GLOBAL_TASK_PG_NOTIFY_MAX_BYTES,
-        );
-        try {
-          const parsedAnswer = JSON.parse(boundedAnswerJson) as { answer?: string };
-          const boundedAnswer = typeof parsedAnswer.answer === 'string' && parsedAnswer.answer.length > 0
-            ? parsedAnswer.answer
-            : undefined;
-          notifyEnvelope = {
-            ...baseEnvelope,
-            item: {
-              ...baseItem,
-              ...(boundedAnswer !== undefined ? { answer: boundedAnswer } : {}),
-            },
-          };
-          notifyJson = JSON.stringify(notifyEnvelope);
-        } catch {
-          notifyEnvelope = baseEnvelope;
-          notifyJson = JSON.stringify(baseEnvelope);
-        }
-      }
-      if (utf8Encoder.encode(notifyJson).length > GLOBAL_TASK_PG_NOTIFY_MAX_BYTES) {
-        notifyEnvelope = baseEnvelope;
-        notifyJson = JSON.stringify(baseEnvelope);
-      }
+      // Never emit a truncated answer over PG NOTIFY (it could overwrite a full same-server answer).
+      // Omit `answer` entirely while keeping all locating metadata intact.
+      notifyEnvelope = baseEnvelope;
+      notifyJson = JSON.stringify(baseEnvelope);
     }
 
     const activeDb = db ?? this.db ?? null;
@@ -2382,6 +2363,7 @@ export class GlobalTaskHub {
     input: {
       userId: string;
       eventId: string;
+      questionEventId?: string;
       title: string;
       body: string;
       notificationType?: PushNotificationType;
@@ -2397,27 +2379,47 @@ export class GlobalTaskHub {
     const activeDb = db ?? this.db ?? null;
     const boundedTitle = truncateGlobalBrainText(input.title, MAX_NOTIFICATION_TITLE_CHARS) || 'Notification';
     const boundedEventId = boundNotificationEventId(input.eventId);
-    const notifyObj = {
+    const trimmedToolUseId = typeof input.toolUseId === 'string' ? input.toolUseId.trim() : '';
+    const exactToolUseId = trimmedToolUseId && trimmedToolUseId.length <= ASK_QUESTION_PUSH_TOOL_USE_ID_MAX_CHARS
+      ? trimmedToolUseId
+      : undefined;
+    const trimmedQuestionEventId = typeof input.questionEventId === 'string' ? input.questionEventId.trim() : '';
+    const exactQuestionEventId = trimmedQuestionEventId
+      && trimmedQuestionEventId !== boundedEventId
+      && utf8Encoder.encode(trimmedQuestionEventId).length <= MAX_NOTIFICATION_QUESTION_EVENT_ID_BYTES
+      ? trimmedQuestionEventId
+      : undefined;
+    const notifyObj: Extract<GlobalTaskNotifyEnvelope, { kind: 'notification' }> = {
       kind: 'notification' as const,
       userId: input.userId,
       eventId: boundedEventId,
+      ...(exactQuestionEventId ? { questionEventId: exactQuestionEventId } : {}),
       title: boundedTitle,
       body: input.body ?? '',
       ...(input.notificationType ? { notificationType: input.notificationType } : {}),
       ...(input.serverId ? { serverId: truncateGlobalBrainText(input.serverId, MAX_NOTIFICATION_DATA_FIELD_CHARS) } : {}),
       ...(input.session ? { session: truncateGlobalBrainText(input.session, MAX_NOTIFICATION_DATA_FIELD_CHARS) } : {}),
-      ...(input.toolUseId ? { toolUseId: truncateGlobalBrainText(input.toolUseId, MAX_NOTIFICATION_DATA_FIELD_CHARS) } : {}),
+      ...(exactToolUseId ? { toolUseId: exactToolUseId } : {}),
       ...(input.taskId ? { taskId: truncateGlobalBrainText(input.taskId, MAX_NOTIFICATION_DATA_FIELD_CHARS) } : {}),
       ...(input.eventType ? { eventType: truncateGlobalBrainText(input.eventType, MAX_NOTIFICATION_DATA_FIELD_CHARS) } : {}),
       ts: Number(input.ts ?? Date.now()) || Date.now(),
     };
-    const boundedJson = serializeBoundedPushEnvelope(notifyObj, GLOBAL_TASK_PG_NOTIFY_MAX_BYTES);
+    let boundedJson = serializeBoundedPushEnvelope(notifyObj, GLOBAL_TASK_PG_NOTIFY_MAX_BYTES);
+    if (utf8Encoder.encode(boundedJson).length > GLOBAL_TASK_PG_NOTIFY_MAX_BYTES && notifyObj.questionEventId) {
+      const { questionEventId: _droppedQuestionEventId, ...withoutQuestionEventId } = notifyObj;
+      boundedJson = serializeBoundedPushEnvelope(withoutQuestionEventId, GLOBAL_TASK_PG_NOTIFY_MAX_BYTES);
+    }
+    if (utf8Encoder.encode(boundedJson).length > GLOBAL_TASK_PG_NOTIFY_MAX_BYTES && notifyObj.toolUseId) {
+      const { questionEventId: _droppedQ, toolUseId: _droppedT, ...withoutIds } = notifyObj;
+      boundedJson = serializeBoundedPushEnvelope(withoutIds, GLOBAL_TASK_PG_NOTIFY_MAX_BYTES);
+    }
     await emitGlobalTaskPgNotify(activeDb, boundedJson);
 
     if (!this.pgListening) {
       const parsed = JSON.parse(boundedJson) as Extract<GlobalTaskNotifyEnvelope, { kind: 'notification' }>;
       await this.broadcastUserNotification(parsed.userId, {
         eventId: parsed.eventId,
+        ...(parsed.questionEventId ? { questionEventId: parsed.questionEventId } : {}),
         title: parsed.title,
         body: parsed.body,
         ...(parsed.notificationType ? { notificationType: parsed.notificationType } : {}),
@@ -2601,6 +2603,7 @@ export class GlobalTaskHub {
       if (!parsed.userId || !parsed.eventId || !parsed.title) return;
       await this.broadcastUserNotification(parsed.userId, {
         eventId: parsed.eventId,
+        ...(parsed.questionEventId ? { questionEventId: parsed.questionEventId } : {}),
         title: parsed.title,
         body: typeof parsed.body === 'string' ? parsed.body : '',
         ...(parsed.notificationType ? { notificationType: parsed.notificationType } : {}),

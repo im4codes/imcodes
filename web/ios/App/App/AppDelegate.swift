@@ -394,6 +394,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
     // ── Push Notifications ──────────────────────────────────────────────────
     static let askAnswerResolvedNotificationName = Notification.Name("imcodes.askAnswerResolved")
     static let askAnswerResolvedPushType = "ask.answer.resolved"
+    static let askQuestionPushType = "ask.question"
 
     static func matchesDeliveredAskNotification(
         deliveredUserInfo: [AnyHashable: Any],
@@ -401,8 +402,12 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         session: String,
         toolUseId: String,
         eventId: String,
-        expectedUserId: String
+        expectedUserId: String,
+        expectedOrigin: String = ""
     ) -> Bool {
+        guard (deliveredUserInfo["type"] as? String) == Self.askQuestionPushType else {
+            return false
+        }
         let deliveredServerId = (deliveredUserInfo["serverId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let deliveredSession = (deliveredUserInfo["session"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard deliveredServerId == serverId, deliveredSession == session else { return false }
@@ -412,8 +417,22 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
             return false
         }
 
+        let rawDeliveredOrigin = (deliveredUserInfo["serverOrigin"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !expectedOrigin.isEmpty && !rawDeliveredOrigin.isEmpty {
+            guard let deliveredOrigin = NotificationReplyAuthStore.normalizeServerUrl(rawDeliveredOrigin),
+                  deliveredOrigin == expectedOrigin else {
+                return false
+            }
+        }
+
         let deliveredToolUseId = (deliveredUserInfo["toolUseId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let deliveredEventId = (deliveredUserInfo["eventId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !toolUseId.isEmpty && !deliveredToolUseId.isEmpty && deliveredToolUseId != toolUseId {
+            return false
+        }
+        if !eventId.isEmpty && !deliveredEventId.isEmpty && deliveredEventId != eventId {
+            return false
+        }
         let matchesTool = !toolUseId.isEmpty && !deliveredToolUseId.isEmpty && deliveredToolUseId == toolUseId
         let matchesEvent = !eventId.isEmpty && !deliveredEventId.isEmpty && deliveredEventId == eventId
         return matchesTool || matchesEvent
@@ -448,7 +467,12 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         let payloadUserId = (userInfo["userId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let rawOrigin = (userInfo["serverOrigin"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let payloadOrigin = NotificationReplyAuthStore.normalizeServerUrl(rawOrigin.isEmpty ? nil : rawOrigin)
+        if !rawOrigin.isEmpty && payloadOrigin == nil {
+            completionHandler(.noData)
+            return
+        }
         var effectiveExpectedUserId = payloadUserId
+        var effectiveExpectedOrigin = payloadOrigin ?? ""
         if let creds = NotificationReplyAuthStore.load() {
             if !payloadUserId.isEmpty && payloadUserId != creds.userId {
                 completionHandler(.noData)
@@ -460,6 +484,9 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
             }
             if effectiveExpectedUserId.isEmpty {
                 effectiveExpectedUserId = creds.userId
+            }
+            if effectiveExpectedOrigin.isEmpty {
+                effectiveExpectedOrigin = creds.serverUrl
             }
         }
 
@@ -485,7 +512,8 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
                         session: session,
                         toolUseId: toolUseId,
                         eventId: eventId,
-                        expectedUserId: effectiveExpectedUserId
+                        expectedUserId: effectiveExpectedUserId,
+                        expectedOrigin: effectiveExpectedOrigin
                     )
                 }
                 .map { $0.request.identifier }

@@ -372,6 +372,7 @@ import {
   ASK_ANSWER_ACK_WAIT_MS,
   ASK_ANSWER_RESOLVED_MSG,
   ASK_ANSWER_RESOLVED_SNAPSHOT_MSG,
+  matchesAskQuestionIdentity,
   type AskAnswerResolvedItem,
 } from '@shared/ask-answer.js';
 import {
@@ -7987,8 +7988,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     toolUseId: string,
     eventId: string | undefined,
     deferRevUpdate = false,
+    accountUserIdOverride?: string | null,
   ): void => {
-    const scope = buildAskQuestionDismissScope(activeAskAccountUserIdRef.current, serverId);
+    const resolvedAccountUserId = accountUserIdOverride !== undefined
+      ? accountUserIdOverride
+      : activeAskAccountUserIdRef.current;
+    const scope = buildAskQuestionDismissScope(resolvedAccountUserId, serverId);
     if (!scope || !hasPendingQuestionIdentity(toolUseId, eventId)) return;
     const cardKey = getPendingQuestionKey(sessionName, toolUseId, eventId);
     const existing = authoritativeQuestionsRef.current.get(scope);
@@ -11865,18 +11870,23 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     disposition: AskQuestionDisposition,
     deferRevUpdate = false,
     serverIdOverride?: string | null,
+    accountUserIdOverride?: string | null,
   ): { map: ReadonlyMap<string, AskQuestionDisposition> | undefined; changed: boolean } => {
     const serverId = serverIdOverride !== undefined
       ? (serverIdOverride ?? '')
       : (selectedServerIdRef.current ?? '');
-    const isCurrentServer = serverId === (selectedServerIdRef.current ?? '');
-    const scope = buildAskQuestionDismissScope(activeAskAccountUserIdRef.current, serverId);
+    const resolvedAccountUserId = accountUserIdOverride !== undefined
+      ? accountUserIdOverride
+      : activeAskAccountUserIdRef.current;
+    const isCurrentServer = serverId === (selectedServerIdRef.current ?? '')
+      && (resolvedAccountUserId ?? null) === (activeAskAccountUserIdRef.current ?? null);
+    const scope = buildAskQuestionDismissScope(resolvedAccountUserId, serverId);
     const isIncognito = Boolean(serverId && isIncognitoTimelineSession(serverId, sessionName))
       || (isCurrentServer && (
         subSessionsRef.current.some((s) => s.sessionName === sessionName && s.incognito === true)
         || sessionsRef.current.some((s) => s.name === sessionName && s.incognito === true)
       ));
-    const base = getDismissedQuestionsForServer(serverId);
+    const base = getDismissedQuestionsForServer(serverId, resolvedAccountUserId);
     let workingMap = base;
     let changed = false;
     for (const key of keys) {
@@ -11912,8 +11922,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     answer: string,
     deferRevUpdate = false,
     authoritative = false,
+    accountUserIdOverride?: string | null,
   ): void => {
-    const scope = buildAskQuestionDismissScope(activeAskAccountUserIdRef.current, serverId);
+    const resolvedAccountUserId = accountUserIdOverride !== undefined
+      ? accountUserIdOverride
+      : activeAskAccountUserIdRef.current;
+    const scope = buildAskQuestionDismissScope(resolvedAccountUserId, serverId);
     const trimmed = answer.trim();
     if (!scope || !trimmed || !hasPendingQuestionIdentity(toolUseId, eventId)) return;
     const cardKey = getPendingQuestionKey(sessionName, toolUseId, eventId);
@@ -12129,6 +12143,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const applyResolvedAskQuestion = useCallback((
     targetServerId: string | null | undefined,
     item: AskAnswerResolvedItem,
+    accountUserIdOverride?: string | null,
   ): void => {
     const resolvedServerId = typeof targetServerId === 'string' ? targetServerId.trim() : '';
     const resolvedSessionName = typeof item.sessionName === 'string' ? item.sessionName.trim() : '';
@@ -12140,8 +12155,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const disposition = item.disposition === 'dismissed' ? 'dismissed' : 'answered';
     const closureDisposition: AskQuestionDisposition = disposition === 'dismissed' ? 'inline_dismissed' : disposition;
     const cardKey = getPendingQuestionKey(resolvedSessionName, resolvedToolUseId, resolvedEventId || undefined);
+    const effectiveAccountUserId = accountUserIdOverride !== undefined
+      ? accountUserIdOverride
+      : activeAskAccountUserIdRef.current;
+    const isCurrentTarget = resolvedServerId === (selectedServerIdRef.current ?? '')
+      && (effectiveAccountUserId ?? null) === (activeAskAccountUserIdRef.current ?? null);
 
-    pendingNotificationClearsRef.current.delete(JSON.stringify([resolvedServerId, resolvedSessionName, cardKey]));
+    if (isCurrentTarget) {
+      pendingNotificationClearsRef.current.delete(JSON.stringify([resolvedServerId, resolvedSessionName, cardKey]));
+    }
     void clearDeliveredAskQuestionNotifications({
       serverId: resolvedServerId,
       session: resolvedSessionName,
@@ -12171,6 +12193,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         resolvedAnswer,
         true,
         true,
+        effectiveAccountUserId,
       );
     } else {
       markAuthoritativeQuestion(
@@ -12179,10 +12202,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         resolvedToolUseId,
         resolvedEventId || undefined,
         true,
+        effectiveAccountUserId,
       );
     }
 
-    if (resolvedServerId === selectedServerIdRef.current) {
+    if (isCurrentTarget) {
       askAnswerTrackerRef.current?.cancelMatchingQuestion({
         serverId: resolvedServerId,
         sessionName: resolvedSessionName,
@@ -12192,11 +12216,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       setAskAnswerFailure((prev) => {
         if (!prev || prev.sessionName !== resolvedSessionName) return prev;
         if (prev.serverId && prev.serverId !== resolvedServerId) return prev;
-        const prevToolId = prev.toolUseId.trim();
-        const prevEventId = prev.eventId?.trim() ?? '';
-        const matchesTool = Boolean(resolvedToolUseId && prevToolId && resolvedToolUseId === prevToolId);
-        const matchesEvent = Boolean(resolvedEventId && prevEventId && resolvedEventId === prevEventId);
-        return (matchesTool || matchesEvent) ? null : prev;
+        return matchesAskQuestionIdentity(
+          { toolUseId: prev.toolUseId, eventId: prev.eventId },
+          { toolUseId: resolvedToolUseId, eventId: resolvedEventId },
+        ) ? null : prev;
       });
       dismissPendingQuestionCard(
         resolvedSessionName,
@@ -12205,7 +12228,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         closureDisposition,
       );
     } else {
-      recordQuestionClosures(resolvedSessionName, [cardKey], closureDisposition, false, resolvedServerId);
+      recordQuestionClosures(
+        resolvedSessionName,
+        [cardKey],
+        closureDisposition,
+        false,
+        resolvedServerId,
+        effectiveAccountUserId,
+      );
     }
   }, [dismissPendingQuestionCard, markAuthoritativeQuestion, recordQuestionClosures, recordSubmittedQuestionAnswer]);
 
@@ -12214,8 +12244,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
   useEffect(() => {
     if (!auth) return;
+    const sourceAccountUserId = auth.userId ?? null;
     return globalTaskModeStore.subscribeAskAnswerResolved((frame) => {
-      applyResolvedAskQuestionRef.current(frame.serverId, frame);
+      applyResolvedAskQuestionRef.current(frame.serverId, frame, sourceAccountUserId);
     });
   }, [auth]);
 
@@ -13122,8 +13153,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       });
     }
 
+    const targetAccountUserId = selectedServerAccountUserId ?? auth.userId ?? null;
     const applyResolvedAskQuestionFromRemote = (item: AskAnswerResolvedItem): void => {
-      applyResolvedAskQuestionRef.current(targetServerId, item);
+      applyResolvedAskQuestionRef.current(targetServerId, item, targetAccountUserId);
     };
 
     const unsub = ws.onMessage((msg) => {
@@ -21229,7 +21261,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   ]);
 
   useEffect(() => {
-    if (!auth || (!aggregateViewActive && !showWorkspacePicker && !isNative())) return;
+    const keepStreamAliveForNonProNative = isNative() && !hasNativeProPlugin() && !isPcAppStatusTickerSupported();
+    if (!auth || (!aggregateViewActive && !showWorkspacePicker && !keepStreamAliveForNonProNative)) return;
     return globalTaskModeStore.acquire();
   }, [auth, aggregateViewActive, showWorkspacePicker]);
 

@@ -1282,11 +1282,17 @@ export async function dispatchPush(
   }
 
   const eventId = resolvePushEventId(payload, targetServerId);
+  const rawQuestionEventId = payload.data?.type === PUSH_DATA_TYPE_ASK_QUESTION
+    ? (typeof payload.data?.eventId === 'string' && payload.data.eventId.trim()
+      ? payload.data.eventId.trim()
+      : (typeof payload.eventId === 'string' && payload.eventId.trim() ? payload.eventId.trim() : undefined))
+    : undefined;
 
   if (wantsDesktop) {
     await taskHub.notifyPushNotification(db, {
       userId: payload.userId,
       eventId,
+      ...(rawQuestionEventId && rawQuestionEventId !== eventId ? { questionEventId: rawQuestionEventId } : {}),
       title: payload.title,
       body: payload.body,
       ...(payload.type ? { notificationType: payload.type } : {}),

@@ -17,7 +17,12 @@ import {
 } from '@shared/ask-answer.js';
 import { isCompletedNativeAskToolResultPayload } from '@shared/ask-question-normalize.js';
 import type { GlobalTaskBrainSummary } from '../../shared/global-task-mode.js';
-import { AskQuestionDismissContext, getPendingQuestionKey } from '../src/ask-question-dismiss.js';
+import {
+  AskQuestionDismissContext,
+  buildAskQuestionDismissScope,
+  getPendingQuestionKey,
+  loadPersistedAskDismissals,
+} from '../src/ask-question-dismiss.js';
 import {
   findPendingAsyncQuestions,
   findTrailingAskQuestionWithBoundary,
@@ -1220,6 +1225,174 @@ describe('AskQuestion cross-device sync (App, timeline helpers, WsClient)', () =
     });
     await waitFor(() => expect(screen.queryByTestId('ask-card-tu-rem-1')).toBeNull());
     expect(dismissCtxRef.current?.closedQuestions?.get(getPendingQuestionKey('deck_b_brain', 'tu-rem-1', 'evt-rem-1'))).toBe('inline_dismissed');
+  });
+
+  it('preserves full answers when cross-pod PG NOTIFY omits answer in both arrival orders', async () => {
+    nativeState.isNative = false;
+    nativeState.platform = 'web';
+    globalTaskAskResolvedListeners.clear();
+
+    render(<App />);
+    await waitFor(() => expect(wsInstances.length).toBeGreaterThan(0));
+    await waitFor(() => expect(globalTaskAskResolvedListeners.size).toBeGreaterThan(0));
+    const activeWs = wsInstances[wsInstances.length - 1]!;
+    const fullAnswer = '答'.repeat(4000); // > 12KB UTF-8, exceeds PG NOTIFY budget
+
+    // Order 1: Same-server full answer arrives first, then cross-pod omitted-answer PG frame arrives.
+    const cardKey1 = getPendingQuestionKey('deck_a_brain', 'toolu_order_1', 'evt_order_1');
+    act(() => {
+      activeWs.emitMessage({
+        type: ASK_ANSWER_RESOLVED_MSG,
+        sessionName: 'deck_a_brain',
+        toolUseId: 'toolu_order_1',
+        eventId: 'evt_order_1',
+        answer: fullAnswer,
+        disposition: 'answered',
+        resolvedAt: 1001,
+      });
+    });
+    await waitFor(() => expect(dismissCtxRef.current?.submittedAnswers?.get(cardKey1)).toBe(fullAnswer));
+
+    act(() => {
+      for (const listener of [...globalTaskAskResolvedListeners]) {
+        listener({
+          type: ASK_ANSWER_RESOLVED_MSG,
+          serverId: 'srv-a',
+          sessionName: 'deck_a_brain',
+          toolUseId: 'toolu_order_1',
+          eventId: 'evt_order_1',
+          disposition: 'answered',
+          resolvedAt: 1002,
+        });
+      }
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(dismissCtxRef.current?.submittedAnswers?.get(cardKey1)).toBe(fullAnswer);
+    expect(dismissCtxRef.current?.closedQuestions?.get(cardKey1)).toBe('answered');
+
+    // Order 2: Cross-pod omitted-answer PG frame arrives first, then same-server full answer arrives.
+    const cardKey2 = getPendingQuestionKey('deck_a_brain', 'toolu_order_2', 'evt_order_2');
+    act(() => {
+      for (const listener of [...globalTaskAskResolvedListeners]) {
+        listener({
+          type: ASK_ANSWER_RESOLVED_MSG,
+          serverId: 'srv-a',
+          sessionName: 'deck_a_brain',
+          toolUseId: 'toolu_order_2',
+          eventId: 'evt_order_2',
+          disposition: 'answered',
+          resolvedAt: 2001,
+        });
+      }
+    });
+    await waitFor(() => expect(dismissCtxRef.current?.closedQuestions?.get(cardKey2)).toBe('answered'));
+
+    act(() => {
+      activeWs.emitMessage({
+        type: ASK_ANSWER_RESOLVED_MSG,
+        sessionName: 'deck_a_brain',
+        toolUseId: 'toolu_order_2',
+        eventId: 'evt_order_2',
+        answer: fullAnswer,
+        disposition: 'answered',
+        resolvedAt: 2002,
+      });
+    });
+    await waitFor(() => expect(dismissCtxRef.current?.submittedAnswers?.get(cardKey2)).toBe(fullAnswer));
+  });
+
+  it('persists primary-account cross-server ask.answer.resolved under the primary account scope while viewing a companion account server', async () => {
+    nativeState.isNative = false;
+    nativeState.platform = 'web';
+    globalTaskAskResolvedListeners.clear();
+    history.replaceState(null, '', '/#/srv-shared-id');
+    localStorage.setItem('rcc_server', 'srv-shared-id');
+
+    fetchAuthAccountsMock.mockResolvedValue({
+      accounts: [
+        { userId: 'user-a', username: 'alice', displayName: 'Alice' },
+        { userId: 'user-b', username: 'bob', displayName: 'Bob' },
+      ],
+      companionAccounts: [
+        { userId: 'user-b', username: 'bob', displayName: 'Bob' },
+      ],
+      maxAccounts: 5,
+    });
+
+    apiFetchMock.mockImplementation(async (path: string, opts?: { accountUserId?: string }) => {
+      if (path === '/api/auth/user/me') {
+        return { id: 'user-a', username: 'alice', display_name: 'Alice', is_admin: false, has_password: true };
+      }
+      if (path.startsWith('/api/watch/sessions')) return { sessions: [] };
+      if (path === '/api/server' && opts?.accountUserId === 'user-b') {
+        return { servers: [{ id: 'srv-shared-id', name: 'Bob Box', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 1 }] };
+      }
+      if (path === '/api/server') {
+        return { servers: [{ id: 'srv-a', name: 'Alice Box', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 1 }] };
+      }
+      if (path === '/api/server/srv-shared-id/sessions') {
+        return {
+          sessions: [{
+            name: 'deck_comp_brain',
+            project_name: 'Companion Brain',
+            role: 'brain',
+            agent_type: 'claude-code-sdk',
+            state: 'running',
+            project_dir: '/work/bob',
+          }],
+        };
+      }
+      return {};
+    });
+
+    render(<App />);
+    await waitFor(() => {
+      expect(wsInstances.some((w) => w.serverId === 'srv-shared-id' && w.accountUserId === 'user-b')).toBe(true);
+    });
+    await waitFor(() => expect(globalTaskAskResolvedListeners.size).toBeGreaterThan(0));
+
+    const companionWs = wsInstances.find((w) => w.serverId === 'srv-shared-id' && w.accountUserId === 'user-b')!;
+    const cardKey = getPendingQuestionKey('deck_comp_brain', 'toolu_same_id', 'evt_same_id');
+    act(() => {
+      companionWs.emitMessage({
+        type: 'timeline.event',
+        event: {
+          type: 'ask.question',
+          eventId: 'evt_same_id',
+          sessionId: 'deck_comp_brain',
+          ts: Date.now(),
+          payload: {
+            toolUseId: 'toolu_same_id',
+            questions: [{ question: 'Companion question?', options: [{ label: 'Yes' }] }],
+          },
+        },
+      });
+    });
+
+    // Primary account A receives ask.answer.resolved for srv-shared-id while user is viewing companion account B.
+    act(() => {
+      for (const listener of [...globalTaskAskResolvedListeners]) {
+        listener({
+          type: ASK_ANSWER_RESOLVED_MSG,
+          serverId: 'srv-shared-id',
+          sessionName: 'deck_comp_brain',
+          toolUseId: 'toolu_same_id',
+          eventId: 'evt_same_id',
+          answer: 'Alice answered',
+          disposition: 'answered',
+          resolvedAt: Date.now(),
+        });
+      }
+    });
+
+    const scopeA = buildAskQuestionDismissScope('user-a', 'srv-shared-id');
+    const scopeB = buildAskQuestionDismissScope('user-b', 'srv-shared-id');
+    await waitFor(() => {
+      expect(loadPersistedAskDismissals(scopeA).get(cardKey)).toBe('answered');
+    });
+    expect(loadPersistedAskDismissals(scopeB).has(cardKey)).toBe(false);
+    expect(dismissCtxRef.current?.closedQuestions?.has(cardKey)).not.toBe(true);
+    expect(dismissCtxRef.current?.submittedAnswers?.has(cardKey)).not.toBe(true);
   });
 });
 

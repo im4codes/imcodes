@@ -1,3 +1,4 @@
+import { matchesAskQuestionIdentity } from '@shared/ask-answer.js';
 import type { GlobalTaskNotificationEvent } from '@shared/global-task-mode.js';
 import {
   PUSH_DATA_TYPE_ASK_QUESTION,
@@ -34,6 +35,7 @@ interface TrackedDesktopAskNotification {
   serverId: string;
   session: string;
   toolUseId?: string;
+  questionEventId?: string;
   eventId?: string;
   createdAt: number;
 }
@@ -234,9 +236,11 @@ export function closeDesktopAskNotification(target: {
   let closed = 0;
   for (const [key, entry] of [...activeAskNotifications.entries()]) {
     if (entry.serverId !== serverId || entry.session !== session) continue;
-    const matchesTool = Boolean(toolUseId && entry.toolUseId && entry.toolUseId === toolUseId);
-    const matchesEvent = Boolean(eventId && entry.eventId && entry.eventId === eventId);
-    if (!matchesTool && !matchesEvent) continue;
+    const entryQuestionEventId = entry.questionEventId ?? entry.eventId;
+    if (!matchesAskQuestionIdentity(
+      { toolUseId: entry.toolUseId, eventId: entryQuestionEventId },
+      { toolUseId, eventId },
+    )) continue;
     activeAskNotifications.delete(key);
     closed += 1;
     try { entry.notification.close?.(); } catch { /* ignore */ }
@@ -267,10 +271,13 @@ export function showDesktopNotification(
     const trackToolUseId = typeof event.toolUseId === 'string' && event.toolUseId.trim()
       ? event.toolUseId.trim()
       : undefined;
+    const trackQuestionEventId = typeof event.questionEventId === 'string' && event.questionEventId.trim()
+      ? event.questionEventId.trim()
+      : undefined;
     const trackEventId = typeof event.eventId === 'string' && event.eventId.trim()
       ? event.eventId.trim()
       : undefined;
-    const trackKey = isAskNotification && trackServerId && trackSession && (trackToolUseId || trackEventId)
+    const trackKey = isAskNotification && trackServerId && trackSession && (trackToolUseId || trackQuestionEventId || trackEventId)
       ? event.eventId
       : null;
     if (trackKey) {
@@ -279,6 +286,7 @@ export function showDesktopNotification(
         serverId: trackServerId,
         session: trackSession,
         ...(trackToolUseId ? { toolUseId: trackToolUseId } : {}),
+        ...(trackQuestionEventId ? { questionEventId: trackQuestionEventId } : {}),
         ...(trackEventId ? { eventId: trackEventId } : {}),
         createdAt: now,
       });

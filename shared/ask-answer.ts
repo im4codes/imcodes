@@ -32,6 +32,26 @@ export function resolveAskQuestionKey(toolUseId?: string, eventId?: string): str
   return eid ? `event:${eid}` : undefined;
 }
 
+/**
+ * Strict identity matcher for interactive ask.question notifications/banners.
+ * Rejects conflicts when both sides provide `toolUseId` or both provide `eventId`,
+ * and accepts a single-ID match only when the other ID is absent on at least one side.
+ */
+export function matchesAskQuestionIdentity(
+  candidate: { toolUseId?: string | null; eventId?: string | null },
+  target: { toolUseId?: string | null; eventId?: string | null },
+): boolean {
+  const cTool = typeof candidate.toolUseId === 'string' ? candidate.toolUseId.trim() : '';
+  const tTool = typeof target.toolUseId === 'string' ? target.toolUseId.trim() : '';
+  const cEvent = typeof candidate.eventId === 'string' ? candidate.eventId.trim() : '';
+  const tEvent = typeof target.eventId === 'string' ? target.eventId.trim() : '';
+  if (cTool && tTool && cTool !== tTool) return false;
+  if (cEvent && tEvent && cEvent !== tEvent) return false;
+  const matchesTool = Boolean(cTool && tTool && cTool === tTool);
+  const matchesEvent = Boolean(cEvent && tEvent && cEvent === tEvent);
+  return matchesTool || matchesEvent;
+}
+
 /** Daemon advertises it acks `ask.answer` commands that carry a `commandId`. */
 export const ASK_ANSWER_ACK_CAPABILITY_V1 = 'ask-answer-ack:v1' as const;
 

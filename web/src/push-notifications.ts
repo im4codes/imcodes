@@ -31,6 +31,7 @@ import {
   type PushPlatform,
   type PushNotificationType,
 } from '@shared/push-notifications.js';
+import { matchesAskQuestionIdentity } from '@shared/ask-answer.js';
 import { isCodexAsyncQuestionId } from '@shared/codex-user-input.js';
 import { emitSecurityAlertFromNativePush } from './security-alert-events.js';
 
@@ -1833,15 +1834,10 @@ export function matchesDeliveredAskQuestionNotification(
   const notifToolUseId = typeof data.toolUseId === 'string' ? data.toolUseId.trim() : '';
   const notifEventId = typeof data.eventId === 'string' ? data.eventId.trim() : '';
   if (targetToolUseId || targetEventId) {
-    if (targetToolUseId && notifToolUseId) {
-      if (notifToolUseId !== targetToolUseId) return false;
-      if (targetEventId && notifEventId && notifEventId !== targetEventId) return false;
-      return true;
-    }
-    if (targetEventId && notifEventId) {
-      return notifEventId === targetEventId;
-    }
-    return false;
+    return matchesAskQuestionIdentity(
+      { toolUseId: notifToolUseId, eventId: notifEventId },
+      { toolUseId: targetToolUseId, eventId: targetEventId },
+    );
   }
   if (notifToolUseId && options.excludeToolUseIds?.has(notifToolUseId)) {
     return false;

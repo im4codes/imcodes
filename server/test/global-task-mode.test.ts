@@ -1461,6 +1461,57 @@ describe('global-task-mode server engine', () => {
     expect((userAWs.close as ReturnType<typeof vi.fn>)).toHaveBeenCalledWith(1008, 'account_inactive');
   });
 
+  it('notifyPushNotification preserves raw questionEventId and exact 512-char toolUseId within PG NOTIFY bounds', async () => {
+    const userAFrames: GlobalTaskServerFrame[] = [];
+    const userAWs = {
+      readyState: WebSocket.OPEN,
+      send: vi.fn((data: string) => { userAFrames.push(JSON.parse(data)); }),
+      on: vi.fn(),
+      once: vi.fn(),
+      close: vi.fn(),
+    } as unknown as WebSocket;
+    await globalTaskHub.handleConnection(userAWs, 'user-a', db);
+    const framesFor = (frames: GlobalTaskServerFrame[]) => frames.slice(1);
+
+    const longRawEventId = `ask_evt_${'é'.repeat(90)}`; // > 128 UTF-8 bytes
+    const longToolUseId = `toolu_${'x'.repeat(300)}`; // 306 chars (> 256, <= 512)
+    memDb.pgNotifies.length = 0;
+
+    await globalTaskHub.notifyPushNotification(db, {
+      userId: 'user-a',
+      eventId: 'evt_hashed_delivery_12345',
+      questionEventId: longRawEventId,
+      title: 'Alpha Box · Question',
+      body: 'Long body '.repeat(450),
+      notificationType: 'waiting_input',
+      serverId: 'srv-a',
+      session: 'deck_proj_brain',
+      toolUseId: longToolUseId,
+      eventType: 'ask.question',
+      ts: 55555,
+    });
+
+    const payload = memDb.pgNotifies.at(-1)!.payload;
+    expect(Buffer.byteLength(payload, 'utf8')).toBeLessThanOrEqual(GLOBAL_TASK_PG_NOTIFY_MAX_BYTES);
+    await globalTaskHub.handleNotifyPayload(payload, db);
+
+    const delivered = framesFor(userAFrames);
+    expect(delivered).toHaveLength(2);
+    for (const frame of delivered) {
+      expect(frame).toMatchObject({
+        type: GLOBAL_TASK_MODE_MSG.NOTIFICATION,
+        event: {
+          eventId: 'evt_hashed_delivery_12345',
+          questionEventId: longRawEventId,
+          toolUseId: longToolUseId,
+          serverId: 'srv-a',
+          session: 'deck_proj_brain',
+          eventType: 'ask.question',
+        },
+      });
+    }
+  });
+
   it('round-trips startedAt and endedAt across fleet_snapshot, DB persistence, and legacy null rows', async () => {
     const now = Date.now();
     memDb.servers.set('srv-time', {
@@ -3419,7 +3470,8 @@ describe('global-task-mode server engine', () => {
     });
 
     try {
-      // 1. Oversized 10KB answer is bounded strictly <= GLOBAL_TASK_PG_NOTIFY_MAX_BYTES without losing IDs.
+      // 1. Oversized 10KB answer omits `answer` entirely in PG NOTIFY (never emits a truncated answer)
+      //    while keeping all locating metadata intact and strictly <= GLOBAL_TASK_PG_NOTIFY_MAX_BYTES.
       memDb.pgNotifies.length = 0;
       const hugeAnswer = '答'.repeat(4000); // > 12KB UTF-8
       await hub.notifyAskAnswerResolved(db, {
@@ -3438,6 +3490,8 @@ describe('global-task-mode server engine', () => {
       expect(memDb.pgNotifies).toHaveLength(1);
       expect(memDb.pgNotifies[0]!.channel).toBe(GLOBAL_TASK_NOTIFY_CHANNEL);
       expect(Buffer.byteLength(memDb.pgNotifies[0]!.payload, 'utf8')).toBeLessThanOrEqual(GLOBAL_TASK_PG_NOTIFY_MAX_BYTES);
+      const parsedNotify = JSON.parse(memDb.pgNotifies[0]!.payload) as { item: Record<string, unknown> };
+      expect('answer' in parsedNotify.item).toBe(false);
 
       // Replaying via handleNotifyPayload reaches owner + direct session_share, NEVER org_oversight without direct share.
       await hub.handleNotifyPayload(memDb.pgNotifies[0]!.payload, db);
@@ -3453,6 +3507,7 @@ describe('global-task-mode server engine', () => {
         disposition: 'answered',
         resolvedAt: 9999,
       });
+      expect('answer' in (ownerSent[0] as unknown as Record<string, unknown>)).toBe(false);
 
       // 2. isPrivate=true delivers ONLY to owner, never shared or org_oversight.
       ownerSent.length = 0;
