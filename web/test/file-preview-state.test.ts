@@ -477,6 +477,72 @@ describe('multi-preview retention and minimized dock state helpers', () => {
     expect(reopenB.target.key).toBe(openA.target.key);
   });
 
+  it('prefers restoring the minimized original B instance when active A navigates to B (same-identity collision)', () => {
+    const openA = openOrRestoreFilePreviewEntry([], {
+      serverId: 'srv-1',
+      request: {
+        path: '/repo/a.html',
+        sessionName: 's1',
+        rootPath: '/repo',
+        previewViewMode: 'source',
+        preview: { status: 'ok', path: '/repo/a.html', content: 'A source' },
+      },
+      initialPath: '/repo',
+      mountSeq: 1,
+      now: 100,
+    });
+    const openB = openOrRestoreFilePreviewEntry(openA.entries, {
+      serverId: 'srv-1',
+      request: {
+        path: '/repo/b.html',
+        sessionName: 's1',
+        rootPath: '/repo',
+        previewViewMode: 'html-render',
+        preview: { status: 'ok', path: '/repo/b.html', content: '<h1>B rendered</h1>' },
+      },
+      initialPath: '/repo',
+      mountSeq: 2,
+      now: 200,
+    });
+    // Minimize B (window file-preview-2, html-render)
+    let entries = minimizeFilePreviewEntry(openB.entries, openB.target.key, 300).entries;
+    // Active A (window file-preview, source) navigates in-window to B
+    entries = applyFilePreviewEntryUpdate(entries, openA.target.key, {
+      path: '/repo/b.html',
+      preferDiff: false,
+      previewViewMode: 'source',
+      preview: { status: 'loading', path: '/repo/b.html' },
+    });
+    entries = applyFilePreviewEntryUpdate(entries, openA.target.key, {
+      path: '/repo/b.html',
+      preferDiff: false,
+      previewViewMode: 'source',
+      preview: { status: 'ok', path: '/repo/b.html', content: 'B source in A' },
+    });
+
+    // Reopening B from chat must restore the minimized original B instance (file-preview-2, html-render)
+    const reopenB = openOrRestoreFilePreviewEntry(entries, {
+      serverId: 'srv-1',
+      request: {
+        path: '/repo/b.html',
+        sessionName: 's1',
+        rootPath: '/repo',
+        preferDiff: false,
+        previewViewMode: 'source',
+        preview: { status: 'loading', path: '/repo/b.html' },
+      },
+      initialPath: '/repo',
+      mountSeq: 3,
+      now: 400,
+    });
+    expect(reopenB.reused).toBe(true);
+    expect(reopenB.target.windowId).toBe('file-preview-2');
+    expect(reopenB.target.key).toBe(openB.target.key);
+    expect(reopenB.target.minimized).toBe(false);
+    expect(reopenB.target.request.previewViewMode).toBe('html-render');
+    expect(reopenB.target.request.preview).toEqual({ status: 'ok', path: '/repo/b.html', content: '<h1>B rendered</h1>' });
+  });
+
   it('isolates cache keys and entry updates for same absolute path across different sessions', () => {
     const k1 = buildFilePreviewCacheKey('srv-1', 's1', '/repo', '/repo/same.ts');
     const k2 = buildFilePreviewCacheKey('srv-1', 's2', '/repo', '/repo/same.ts');

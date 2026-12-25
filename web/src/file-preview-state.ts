@@ -227,7 +227,10 @@ export function openOrRestoreFilePreviewEntry(
   const key = buildFilePreviewKey(serverId, input.request);
   // Match strictly against each entry's CURRENT request identity so an instance
   // that navigated A -> B inside the same window never hijacks a reopen of A.
-  const existing = prev.find((e) => buildFilePreviewKey(e.serverId, e.request) === key);
+  // When in-window navigation creates a same-identity collision with a minimized
+  // retained preview, prefer restoring the minimized instance and its saved mode.
+  const matchingEntries = prev.filter((e) => buildFilePreviewKey(e.serverId, e.request) === key);
+  const existing = matchingEntries.find((e) => e.minimized) ?? matchingEntries[0];
   if (existing) {
     // Restoring a minimized entry preserves its live mode/content even when the
     // caller (e.g. a plain ChatView path click) passes default source/loading values.
