@@ -3,7 +3,11 @@ import { randomBytes, createHash } from 'node:crypto';
 import type { Env } from '../env.js';
 import type { Database } from '../db/client.js';
 import { resolveAuthCached, resolveAuthOutcomeFresh } from '../security/authorization.js';
-import { settleMachineExecAuditIntent, stageMachineExecAuditIntent } from '../security/machine-exec-audit.js';
+import {
+  settleMachineExecAuditIntent,
+  stageMachineExecAuditIntent,
+  type MachineExecAuditHandle,
+} from '../security/machine-exec-audit.js';
 import logger from '../util/logger.js';
 import { WsBridge } from '../ws/bridge.js';
 import { daemonPodRebalancer } from '../ws/daemon-pod-rebalance.js';
@@ -154,13 +158,13 @@ export interface ExecIntentStore {
     admissionScopeKeys?: readonly string[];
     /** Source-auth scope keys checked atomically in the same INSERT ... RETURNING when supported by the DB. */
     authScopeKeys?: readonly string[];
-  }): Promise<void | { admissionEpoch?: number | null; authEpoch?: number | null }>;
+  }): Promise<void | { admissionEpoch?: number | null; authEpoch?: number | null; auditHandle?: unknown }>;
   /** Update the SAME `correlationId` record with the truthful terminal outcome after dispatch. */
   settle(db: Database, correlationId: string, outcome: RemoteExecOutcome, result: {
     exitCode: number | null;
     timedOut: boolean;
     durationMs: number;
-  }): Promise<void>;
+  }, auditHandle?: unknown): Promise<void>;
 }
 
 /** Default dispatcher: live WsBridge push + per-pod pending-RPC (bound to connection generation). */
@@ -308,13 +312,14 @@ async function settleRefusedIntent(
   correlationId: string,
   targetId: string,
   logLabel: string,
+  auditHandle?: unknown,
 ): Promise<void> {
   if (!intentStore) return;
   await intentStore.settle(db, correlationId, 'not_dispatched', {
     exitCode: null,
     timedOut: false,
     durationMs: 0,
-  }).catch((err) => logger.error({ serverId: targetId, correlationId, err }, logLabel));
+  }, auditHandle).catch((err) => logger.error({ serverId: targetId, correlationId, err }, logLabel));
 }
 
 async function verifyAdmissionAfterIntent(
@@ -343,6 +348,7 @@ async function verifyAdmissionAfterIntent(
     intentAdmissionEpoch: number | null | undefined;
     intentAuthEpoch: number | null | undefined;
     intentStore?: ExecIntentStore;
+    intentAuditHandle?: unknown;
     correlationId: string;
     targetId: string;
     logLabel: string;
@@ -443,19 +449,19 @@ async function verifyAdmissionAfterIntent(
       || freshAuth.auth.serverId !== params.sourceServerId
       || freshAuth.auth.userId !== params.userId
     ) {
-      await settleRefusedIntent(c.env.DB, params.intentStore, params.correlationId, params.targetId, params.logLabel);
+      await settleRefusedIntent(c.env.DB, params.intentStore, params.correlationId, params.targetId, params.logLabel, params.intentAuditHandle);
       return { ok: false, reason: 'scoped_auth', error: 'source_auth_invalidated' };
     }
 
     const freshTargetId = await resolveMachineTargetServerIdFresh(c.env.DB, params.targetReference);
     if (!freshTargetId || freshTargetId !== params.targetId || freshTargetId === params.sourceServerId) {
-      await settleRefusedIntent(c.env.DB, params.intentStore, params.correlationId, params.targetId, params.logLabel);
+      await settleRefusedIntent(c.env.DB, params.intentStore, params.correlationId, params.targetId, params.logLabel, params.intentAuditHandle);
       return { ok: false, reason: 'target_forbidden', error: 'target_changed_or_revoked' };
     }
 
     const recheck = await admitMachineActionFresh(c.env.DB, { ...params.admissionInput, now: attemptNow });
     if (!recheck.ok) {
-      await settleRefusedIntent(c.env.DB, params.intentStore, params.correlationId, params.targetId, params.logLabel);
+      await settleRefusedIntent(c.env.DB, params.intentStore, params.correlationId, params.targetId, params.logLabel, params.intentAuditHandle);
       if (recheck.reason === MACHINE_DENIAL_REASON.TURN_AUTHORITY_INVALIDATED) {
         c.header(AUTHORITY_DENIAL_HEADER, TURN_AUTHORITY_INVALIDATED_REASON);
       }
@@ -503,7 +509,7 @@ async function verifyAdmissionAfterIntent(
       || (recheckTargetExp !== undefined && recheckTargetExp <= postRecheckNow)
       || (recheckAuthExp !== undefined && recheckAuthExp <= postRecheckNow)
     ) {
-      await settleRefusedIntent(c.env.DB, params.intentStore, params.correlationId, params.targetId, params.logLabel);
+      await settleRefusedIntent(c.env.DB, params.intentStore, params.correlationId, params.targetId, params.logLabel, params.intentAuditHandle);
       if (!recheckTokenLive) {
         c.header(AUTHORITY_DENIAL_HEADER, TURN_AUTHORITY_INVALIDATED_REASON);
         return { ok: false, reason: 'scoped_auth', error: 'turn_authority_expired' };
@@ -513,7 +519,7 @@ async function verifyAdmissionAfterIntent(
     return { ok: true };
   }
 
-  await settleRefusedIntent(c.env.DB, params.intentStore, params.correlationId, params.targetId, params.logLabel);
+  await settleRefusedIntent(c.env.DB, params.intentStore, params.correlationId, params.targetId, params.logLabel, params.intentAuditHandle);
   return { ok: false, reason: 'target_forbidden', error: 'admission_changed_during_recheck' };
 }
 
@@ -648,6 +654,7 @@ export function createMachineExecRoutes(
     // itself truthful evidence of an indeterminate exec).
     let intentAdmissionEpoch: number | null | undefined;
     let intentAuthEpoch: number | null | undefined;
+    let intentAuditHandle: unknown;
     if (intentStore) {
       try {
         const recorded = await intentStore.record(c.env.DB, {
@@ -660,6 +667,7 @@ export function createMachineExecRoutes(
         });
         intentAdmissionEpoch = recorded?.admissionEpoch;
         intentAuthEpoch = recorded?.authEpoch;
+        intentAuditHandle = recorded?.auditHandle;
       } catch (err) {
         logger.error({ serverId: targetId, err }, 'Refusing exec — durable intent could not be persisted');
         return c.json(preDispatchEnvelope('intent_unavailable'), 503);
@@ -682,12 +690,13 @@ export function createMachineExecRoutes(
         intentAdmissionEpoch,
         intentAuthEpoch,
         intentStore,
+        intentAuditHandle,
         correlationId,
         targetId,
         logLabel: 'Failed to settle a refused exec intent',
       });
     } catch (err) {
-      await settleRefusedIntent(c.env.DB, intentStore, correlationId, targetId, 'Failed to settle an errored exec intent');
+      await settleRefusedIntent(c.env.DB, intentStore, correlationId, targetId, 'Failed to settle an errored exec intent', intentAuditHandle);
       if (err instanceof MachineAdmissionCacheOverloadedError) {
         return c.json(preDispatchEnvelope('target_unavailable'), 503);
       }
@@ -747,7 +756,7 @@ export function createMachineExecRoutes(
           exitCode: result?.exitCode ?? null,
           timedOut: result?.timedOut ?? false,
           durationMs: result?.durationMs ?? 0,
-        }).catch((err) => logger.error({ serverId: targetId, correlationId, err }, 'Failed to settle exec intent'));
+        }, intentAuditHandle).catch((err) => logger.error({ serverId: targetId, correlationId, err }, 'Failed to settle exec intent'));
       }
       // NOTE: no separate `logAudit('machine.exec')` here — the durable
       // `machine_exec_audit` row (record → settle) is the single semantic record.
@@ -1104,7 +1113,7 @@ export function createMachineExecRoutes(
  */
 export const machineExecAuditIntentStore: ExecIntentStore = {
   record: async (db, intent) => {
-    stageMachineExecAuditIntent(db, {
+    const auditHandle = stageMachineExecAuditIntent(db, {
       correlationId: intent.correlationId,
       userId: intent.userId,
       sourceServerId: intent.sourceServerId,
@@ -1124,7 +1133,7 @@ export const machineExecAuditIntentStore: ExecIntentStore = {
       delegatedActorUserId: intent.delegatedActorUserId,
     });
     if (admissionScopeKeys.length === 0) {
-      return { admissionEpoch: null, authEpoch: null };
+      return { admissionEpoch: null, authEpoch: null, auditHandle };
     }
     const authScopeKeys = intent.authScopeKeys ?? [MACHINE_ADMISSION_DB_GLOBAL_SCOPE, `server:${intent.sourceServerId}`];
     const [admissionEpoch, authEpoch] = await Promise.all([
@@ -1134,16 +1143,17 @@ export const machineExecAuditIntentStore: ExecIntentStore = {
     return {
       admissionEpoch: admissionEpoch === undefined ? undefined : admissionEpoch,
       authEpoch: authEpoch === undefined ? undefined : authEpoch,
+      auditHandle,
     };
   },
-  settle: async (db, correlationId, outcome, result) => {
+  settle: async (db, correlationId, outcome, result, auditHandle) => {
     const updated = settleMachineExecAuditIntent(db, correlationId, {
       outcome,
       exitCode: result.exitCode,
       timedOut: result.timedOut,
       durationMs: result.durationMs,
       now: Date.now(),
-    });
+    }, auditHandle as MachineExecAuditHandle | undefined);
     if (!updated) throw new Error('machine_exec_audit_result_not_updated');
   },
 };

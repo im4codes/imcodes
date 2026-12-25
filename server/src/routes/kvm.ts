@@ -217,7 +217,7 @@ export function createKvmRoutes(deps: KvmRoutesDeps = {}) {
     }
 
     const correlationId = randomBytes(16).toString('hex');
-    stageMachineExecAuditIntent(c.env.DB as Database, {
+    const auditHandle = stageMachineExecAuditIntent(c.env.DB as Database, {
       correlationId,
       userId: caller.userId,
       sourceServerId: caller.sourceServerId ?? MACHINE_INTERACTIVE_SOURCE,
@@ -230,64 +230,74 @@ export function createKvmRoutes(deps: KvmRoutesDeps = {}) {
       accessSource: gate.admission.target.access_source,
     });
 
-    const bridge = getBridge(targetId);
-    if (!bridge.isDaemonConnected()) {
-      daemonPodRebalancer.requestDaemonRebalance(targetId, c.env.DB);
-      settleMachineExecAuditIntent(c.env.DB, correlationId, {
-        outcome: 'not_dispatched',
+    let dispatched = false;
+    let settled = false;
+    let startedAt = Date.now();
+    const settleOnce = (
+      outcome: 'not_dispatched' | 'dispatched_no_result' | 'completed' | 'spawn_error',
+      timedOut: boolean,
+      durationMs: number,
+    ) => {
+      if (settled) return;
+      settled = true;
+      const resPayload = {
+        outcome,
         exitCode: null,
-        timedOut: false,
-        durationMs: 0,
+        timedOut,
+        durationMs,
         now: Date.now(),
-      });
-      return c.json({ ok: false, error: KVM_ERROR.OFFLINE }, 503);
-    }
-    const generation = bridge.daemonConnectionGeneration();
-    const liveCapabilities = bridge.getKvmStateSnapshot()?.capabilities
-      ?? bridge.getDaemonControlledCapabilities?.();
-    const requiredSubCap = msgType === KVM_MSG.MSD ? KVM_CAPABILITY.MSD : KVM_CAPABILITY.ATX;
-    const capabilityAllowed = liveCapabilities
-      ? hasKvmMessageCapability(liveCapabilities, validated.value)
-      : (bridge.hasDaemonCapability(KVM_CAPABILITY.AIKVM) && bridge.hasDaemonCapability(requiredSubCap));
-    if (!capabilityAllowed) {
-      settleMachineExecAuditIntent(c.env.DB, correlationId, {
-        outcome: 'not_dispatched',
-        exitCode: null,
-        timedOut: false,
-        durationMs: 0,
-        now: Date.now(),
-      });
-      return c.json({ ok: false, error: KVM_ERROR.KVM_UNAVAILABLE }, 503);
-    }
+      };
+      if (auditHandle !== undefined) {
+        settleMachineExecAuditIntent(c.env.DB, correlationId, resPayload, auditHandle);
+      } else {
+        settleMachineExecAuditIntent(c.env.DB, correlationId, resPayload);
+      }
+    };
 
-    const startedAt = Date.now();
-    const reply = await bridge.dispatchKvmRequest(validated.value, generation);
-    if (!reply) {
-      settleMachineExecAuditIntent(c.env.DB, correlationId, {
-        outcome: 'dispatched_no_result',
-        exitCode: null,
-        timedOut: true,
-        durationMs: Date.now() - startedAt,
-        now: Date.now(),
-      });
-      return c.json({ ok: false, error: KVM_ERROR.TIMEOUT }, 504);
-    }
+    try {
+      const bridge = getBridge(targetId);
+      if (!bridge.isDaemonConnected()) {
+        daemonPodRebalancer.requestDaemonRebalance(targetId, c.env.DB);
+        settleOnce('not_dispatched', false, 0);
+        return c.json({ ok: false, error: KVM_ERROR.OFFLINE }, 503);
+      }
+      const generation = bridge.daemonConnectionGeneration();
+      const liveCapabilities = bridge.getKvmStateSnapshot()?.capabilities
+        ?? bridge.getDaemonControlledCapabilities?.();
+      const requiredSubCap = msgType === KVM_MSG.MSD ? KVM_CAPABILITY.MSD : KVM_CAPABILITY.ATX;
+      const capabilityAllowed = liveCapabilities
+        ? hasKvmMessageCapability(liveCapabilities, validated.value)
+        : (bridge.hasDaemonCapability(KVM_CAPABILITY.AIKVM) && bridge.hasDaemonCapability(requiredSubCap));
+      if (!capabilityAllowed) {
+        settleOnce('not_dispatched', false, 0);
+        return c.json({ ok: false, error: KVM_ERROR.KVM_UNAVAILABLE }, 503);
+      }
 
-    settleMachineExecAuditIntent(c.env.DB, correlationId, {
-      outcome: reply.ok ? 'completed' : 'spawn_error',
-      exitCode: null,
-      timedOut: false,
-      durationMs: Date.now() - startedAt,
-      now: Date.now(),
-    });
+      startedAt = Date.now();
+      dispatched = true;
+      const reply = await bridge.dispatchKvmRequest(validated.value, generation);
+      if (!reply) {
+        settleOnce('dispatched_no_result', true, Date.now() - startedAt);
+        return c.json({ ok: false, error: KVM_ERROR.TIMEOUT }, 504);
+      }
 
-    if (!reply.ok && reply.error === KVM_ERROR.KVM_UNAVAILABLE) {
-      return c.json(reply, 503);
+      settleOnce(reply.ok ? 'completed' : 'spawn_error', false, Date.now() - startedAt);
+
+      if (!reply.ok && reply.error === KVM_ERROR.KVM_UNAVAILABLE) {
+        return c.json(reply, 503);
+      }
+      if (!reply.ok && reply.error === KVM_ERROR.RATE_LIMITED) {
+        return c.json(reply, 429);
+      }
+      return c.json(reply);
+    } catch (err) {
+      settleOnce(
+        dispatched ? 'dispatched_no_result' : 'not_dispatched',
+        false,
+        dispatched ? Math.max(0, Date.now() - startedAt) : 0,
+      );
+      throw err;
     }
-    if (!reply.ok && reply.error === KVM_ERROR.RATE_LIMITED) {
-      return c.json(reply, 429);
-    }
-    return c.json(reply);
   };
 
   routes.post('/msd', (c) => handleControl(c, KVM_MSG.MSD));

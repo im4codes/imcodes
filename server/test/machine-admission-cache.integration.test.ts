@@ -17,6 +17,8 @@ import { resetMachineActionGateForTests } from '../src/security/machine-action-g
 import {
   createMachineExecAuditIntentWithEpoch,
   flushMachineExecAuditBuffer,
+  getMachineExecAuditBufferStats,
+  recordMachineActionAuthorized,
 } from '../src/security/machine-exec-audit.js';
 import {
   getMachineAdmissionCacheStats,
@@ -545,5 +547,49 @@ describe('machine-admission-cache (real PostgreSQL 18)', () => {
       await dbA.execute(`DROP TRIGGER IF EXISTS trg_test_block_intent_insert ON machine_exec_audit`);
       await dbA.execute(`DROP FUNCTION IF EXISTS test_block_intent_insert()`);
     }
+  });
+
+  it('R2 P0-3: isolates deleted-user FK violation (23503) in PG18 batch so healthy user audit rows persist', async () => {
+    const healthyUser = `uh_${hex(4)}`;
+    const deletedUser = `ud_${hex(4)}`;
+    const healthyCid = `cid_ok_${hex(6)}`;
+    const deletedCid = `cid_del_${hex(6)}`;
+    const srcId = `src_${hex(4)}`;
+    const tgtId = `tgt_${hex(4)}`;
+
+    await createUser(dbA, healthyUser);
+    await createUser(dbA, deletedUser);
+    await dbA.execute('DELETE FROM users WHERE id = $1', [deletedUser]);
+
+    await flushMachineExecAuditBuffer(dbA);
+    await recordMachineActionAuthorized(dbA, {
+      correlationId: deletedCid,
+      userId: deletedUser,
+      sourceServerId: srcId,
+      targetServerId: tgtId,
+      commandSha256: sha256('deleted-user-cmd'),
+      commandLength: 16,
+      shell: 'exec',
+      now: Date.now(),
+    });
+    await recordMachineActionAuthorized(dbA, {
+      correlationId: healthyCid,
+      userId: healthyUser,
+      sourceServerId: srcId,
+      targetServerId: tgtId,
+      commandSha256: sha256('healthy-user-cmd'),
+      commandLength: 16,
+      shell: 'exec',
+      now: Date.now(),
+    });
+    await flushMachineExecAuditBuffer(dbA);
+
+    const rows = await dbA.query<{ correlation_id: string; user_id: string }>(
+      `SELECT correlation_id, user_id FROM machine_exec_audit WHERE correlation_id = ANY($1::text[])`,
+      [[deletedCid, healthyCid]],
+    );
+    expect(rows).toEqual([{ correlation_id: healthyCid, user_id: healthyUser }]);
+    expect(getMachineExecAuditBufferStats(dbA).poisonDropped).toBeGreaterThanOrEqual(1);
+    expect(getMachineExecAuditBufferStats(dbA).queued).toBe(0);
   });
 });

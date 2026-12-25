@@ -8,8 +8,19 @@ export const MACHINE_EXEC_AUDIT_FLUSH_INTERVAL_MS = 1_000;
 export const MACHINE_EXEC_AUDIT_MAX_BUFFER_SIZE = 10_000;
 export const MACHINE_EXEC_AUDIT_MAX_PENDING_INTENTS = 10_000;
 export const MACHINE_EXEC_AUDIT_PENDING_STALE_MS = 15 * 60 * 1_000;
+export const MACHINE_EXEC_AUDIT_READ_FLUSH_TIMEOUT_MS = 1_500;
 export const MACHINE_EXEC_AUDIT_SHUTDOWN_TIMEOUT_MS = 5_000;
 const AUDIT_FLUSH_WARN_INTERVAL_MS = 30_000;
+const PENDING_SWEEP_MAX_INTERVAL_MS = 60_000;
+const DETERMINISTIC_ROW_PG_ERROR_CODES = new Set([
+  '23503', // foreign_key_violation (e.g. deleted user_id)
+  '23502', // not_null_violation
+  '23514', // check_violation
+  '22P02', // invalid_text_representation
+  '22001', // string_data_right_truncation
+  '22003', // numeric_value_out_of_range
+  '22007', // invalid_datetime_format
+]);
 
 export interface MachineExecAuditIntent {
   correlationId: string;
@@ -73,21 +84,79 @@ interface BufferedAuditRow {
   accessSource: string | null;
 }
 
+export interface MachineExecAuditHandle {
+  readonly correlationId: string;
+  readonly row: BufferedAuditRow;
+}
+
 export interface MachineExecAuditBufferConfig {
   maxBatchSize?: number;
   flushIntervalMs?: number;
   maxBufferSize?: number;
   maxPendingIntents?: number;
   pendingStaleMs?: number;
+  readFlushTimeoutMs?: number;
 }
 
 export interface MachineExecAuditBufferStats {
   queued: number;
   pending: number;
   dropped: number;
+  poisonDropped: number;
   flushCount: number;
   failedFlushCount: number;
   lastFlushError: string | null;
+}
+
+function getDeterministicRowPgErrorCode(err: unknown): string | null {
+  if (!err || typeof err !== 'object') return null;
+  const code = (err as { code?: unknown }).code;
+  if (typeof code === 'string' && DETERMINISTIC_ROW_PG_ERROR_CODES.has(code)) return code;
+  const cause = (err as { cause?: unknown }).cause;
+  if (cause && typeof cause === 'object') {
+    const causeCode = (cause as { code?: unknown }).code;
+    if (typeof causeCode === 'string' && DETERMINISTIC_ROW_PG_ERROR_CODES.has(causeCode)) return causeCode;
+  }
+  return null;
+}
+
+class BatchFlushTransientError extends Error {
+  constructor(
+    readonly causeError: unknown,
+    readonly remainingRows: BufferedAuditRow[],
+  ) {
+    super(causeError instanceof Error ? causeError.message : String(causeError));
+  }
+}
+
+async function waitWithOptionalTimeout(
+  promise: Promise<void>,
+  timeoutMs: number | undefined,
+  onTimeout?: () => void,
+): Promise<boolean> {
+  if (timeoutMs === undefined || !Number.isFinite(timeoutMs) || timeoutMs < 0) {
+    await promise;
+    return true;
+  }
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let timedOut = false;
+  try {
+    await Promise.race([
+      promise,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(() => {
+          timer = null;
+          timedOut = true;
+          onTimeout?.();
+          resolve();
+        }, timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+    return !timedOut;
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
 }
 
 const AUDIT_INSERT_COLUMNS = `(correlation_id, user_id, source_server_id, target_server_id,
@@ -184,8 +253,12 @@ class AuditWriteBuffer {
   private readonly pendingIntents = new Map<string, PendingAuditEntry>();
   private queue: BufferedAuditRow[] = [];
   private timer: ReturnType<typeof setTimeout> | null = null;
+  private pendingSweepTimer: ReturnType<typeof setTimeout> | null = null;
   private inFlightFlush: Promise<void> | null = null;
+  private requestedFlushMode: 'none' | 'full_batches' | 'all' = 'none';
+  private requestedIncludePending = false;
   private droppedCount = 0;
+  private poisonDroppedCount = 0;
   private flushCount = 0;
   private failedFlushCount = 0;
   private lastFlushError: string | null = null;
@@ -196,6 +269,7 @@ class AuditWriteBuffer {
   private maxBufferSize: number;
   private maxPendingIntents: number;
   private pendingStaleMs: number;
+  private readFlushTimeoutMs: number;
 
   constructor(db: Database, config?: MachineExecAuditBufferConfig) {
     this.dbRef = new WeakRef(db);
@@ -204,6 +278,7 @@ class AuditWriteBuffer {
     this.maxBufferSize = config?.maxBufferSize ?? MACHINE_EXEC_AUDIT_MAX_BUFFER_SIZE;
     this.maxPendingIntents = config?.maxPendingIntents ?? MACHINE_EXEC_AUDIT_MAX_PENDING_INTENTS;
     this.pendingStaleMs = config?.pendingStaleMs ?? MACHINE_EXEC_AUDIT_PENDING_STALE_MS;
+    this.readFlushTimeoutMs = config?.readFlushTimeoutMs ?? MACHINE_EXEC_AUDIT_READ_FLUSH_TIMEOUT_MS;
   }
 
   configure(config: MachineExecAuditBufferConfig): void {
@@ -211,7 +286,18 @@ class AuditWriteBuffer {
     if (config.flushIntervalMs !== undefined) this.flushIntervalMs = Math.max(1, config.flushIntervalMs);
     if (config.maxBufferSize !== undefined) this.maxBufferSize = Math.max(1, config.maxBufferSize);
     if (config.maxPendingIntents !== undefined) this.maxPendingIntents = Math.max(1, config.maxPendingIntents);
-    if (config.pendingStaleMs !== undefined) this.pendingStaleMs = Math.max(1, config.pendingStaleMs);
+    if (config.pendingStaleMs !== undefined) {
+      this.pendingStaleMs = Math.max(1, config.pendingStaleMs);
+      if (this.pendingIntents.size > 0) {
+        this.clearPendingSweepTimer();
+        this.schedulePendingSweepTimer();
+      }
+    }
+    if (config.readFlushTimeoutMs !== undefined) this.readFlushTimeoutMs = Math.max(1, config.readFlushTimeoutMs);
+  }
+
+  getReadFlushTimeoutMs(): number {
+    return this.readFlushTimeoutMs;
   }
 
   stats(): MachineExecAuditBufferStats {
@@ -219,6 +305,7 @@ class AuditWriteBuffer {
       queued: this.queue.length,
       pending: this.pendingIntents.size,
       dropped: this.droppedCount,
+      poisonDropped: this.poisonDroppedCount,
       flushCount: this.flushCount,
       failedFlushCount: this.failedFlushCount,
       lastFlushError: this.lastFlushError,
@@ -229,15 +316,16 @@ class AuditWriteBuffer {
     const now = Date.now();
     if (now - this.lastWarnAt < AUDIT_FLUSH_WARN_INTERVAL_MS) return;
     this.lastWarnAt = now;
-    logger.warn({ ...meta, queued: this.queue.length, pending: this.pendingIntents.size, dropped: this.droppedCount }, message);
+    logger.warn({ ...meta, queued: this.queue.length, pending: this.pendingIntents.size, dropped: this.droppedCount, poisonDropped: this.poisonDroppedCount }, message);
   }
 
   private scheduleTimer(): void {
     if (this.timer !== null || this.queue.length === 0) return;
     this.timer = setTimeout(() => {
       this.timer = null;
-      this.sweepStalePending(Date.now());
-      void this.flush({ includePending: false, onlyFullBatches: false });
+      if (this.sweepStalePending(Date.now()) > 0 || this.queue.length > 0) {
+        this.requestBackgroundFlush('all');
+      }
     }, this.flushIntervalMs);
     this.timer.unref?.();
   }
@@ -249,6 +337,29 @@ class AuditWriteBuffer {
     }
   }
 
+  private schedulePendingSweepTimer(): void {
+    if (this.pendingSweepTimer !== null || this.pendingIntents.size === 0) return;
+    const delayMs = Math.max(1, Math.min(this.pendingStaleMs, PENDING_SWEEP_MAX_INTERVAL_MS));
+    this.pendingSweepTimer = setTimeout(() => {
+      this.pendingSweepTimer = null;
+      const moved = this.sweepStalePending(Date.now());
+      if (moved > 0) {
+        this.requestBackgroundFlush('all');
+      }
+      if (this.pendingIntents.size > 0) {
+        this.schedulePendingSweepTimer();
+      }
+    }, delayMs);
+    this.pendingSweepTimer.unref?.();
+  }
+
+  private clearPendingSweepTimer(): void {
+    if (this.pendingSweepTimer !== null) {
+      clearTimeout(this.pendingSweepTimer);
+      this.pendingSweepTimer = null;
+    }
+  }
+
   private trimQueueToMax(): void {
     if (this.queue.length <= this.maxBufferSize) return;
     const excess = this.queue.length - this.maxBufferSize;
@@ -257,37 +368,62 @@ class AuditWriteBuffer {
     this.warnThrottled('Machine exec audit buffer full; dropped oldest queued rows', { excess });
   }
 
-  private sweepStalePending(now: number): void {
-    if (this.pendingIntents.size === 0) return;
+  /** Move stale pending intents into the queue without re-entering flush(). Returns moved count. */
+  private sweepStalePending(now: number): number {
+    if (this.pendingIntents.size === 0) return 0;
+    let moved = 0;
     for (const [correlationId, entry] of this.pendingIntents) {
       if (now - entry.stagedAt >= this.pendingStaleMs) {
         this.pendingIntents.delete(correlationId);
-        this.enqueueRow(entry.row);
+        this.queue.push(entry.row);
+        moved += 1;
       }
     }
+    if (moved > 0) this.trimQueueToMax();
+    if (this.pendingIntents.size === 0) this.clearPendingSweepTimer();
+    return moved;
   }
 
-  stagePending(row: BufferedAuditRow): void {
+  stagePending(row: BufferedAuditRow): MachineExecAuditHandle {
     const stagedAt = Date.now();
+    let evicted = 0;
     if (this.pendingIntents.size >= this.maxPendingIntents) {
-      this.sweepStalePending(stagedAt);
+      evicted += this.sweepStalePending(stagedAt);
       while (this.pendingIntents.size >= this.maxPendingIntents) {
         const oldestKey = this.pendingIntents.keys().next().value;
         if (oldestKey === undefined) break;
         const oldest = this.pendingIntents.get(oldestKey)!;
         this.pendingIntents.delete(oldestKey);
-        this.enqueueRow(oldest.row);
+        this.queue.push(oldest.row);
+        evicted += 1;
         this.warnThrottled('Machine exec audit pending intent map full; flushed oldest pending intent to queue');
+      }
+      if (evicted > 0) {
+        this.trimQueueToMax();
+        if (this.queue.length >= this.maxBatchSize) {
+          this.requestBackgroundFlush('full_batches');
+        } else {
+          this.scheduleTimer();
+        }
       }
     }
     this.pendingIntents.set(row.correlationId, { row, stagedAt });
+    this.schedulePendingSweepTimer();
+    return { correlationId: row.correlationId, row };
   }
 
-  settlePending(correlationId: string, result: MachineExecAuditResult): boolean {
+  settlePending(
+    correlationId: string,
+    result: MachineExecAuditResult,
+    handle?: MachineExecAuditHandle,
+  ): boolean {
     const entry = this.pendingIntents.get(correlationId);
-    if (!entry) return false;
-    const staged = entry.row;
-    this.pendingIntents.delete(correlationId);
+    const staged = entry?.row ?? (handle?.correlationId === correlationId ? handle.row : undefined);
+    if (!staged) return false;
+    if (entry) {
+      this.pendingIntents.delete(correlationId);
+      if (this.pendingIntents.size === 0) this.clearPendingSweepTimer();
+    }
     this.enqueueRow({
       ...staged,
       outcome: result.outcome,
@@ -303,12 +439,72 @@ class AuditWriteBuffer {
     this.queue.push(row);
     this.trimQueueToMax();
     if (this.queue.length >= this.maxBatchSize) {
-      this.clearTimer();
-      void this.flush({ includePending: false, onlyFullBatches: true });
+      this.requestBackgroundFlush('full_batches');
     } else {
       this.scheduleTimer();
     }
     return true;
+  }
+
+  private upgradeRequestedMode(mode: 'full_batches' | 'all', includePending: boolean): void {
+    if (mode === 'all') {
+      this.requestedFlushMode = 'all';
+    } else if (this.requestedFlushMode === 'none') {
+      this.requestedFlushMode = 'full_batches';
+    }
+    if (includePending) this.requestedIncludePending = true;
+  }
+
+  /** Request a background drain with O(1) state and zero per-caller Promise callbacks. */
+  private requestBackgroundFlush(mode: 'full_batches' | 'all'): void {
+    this.upgradeRequestedMode(mode, false);
+    if (this.inFlightFlush !== null) return;
+    this.startFlushRunner();
+  }
+
+  private startFlushRunner(): void {
+    this.clearTimer();
+    let resolveRunner!: () => void;
+    // Assign inFlightFlush synchronously BEFORE any drain/sweep code runs so re-entry is impossible.
+    this.inFlightFlush = new Promise<void>((resolve) => {
+      resolveRunner = resolve;
+    });
+    void this.runFlushLoop()
+      .catch((err) => {
+        this.failedFlushCount += 1;
+        this.lastFlushError = err instanceof Error ? err.message : String(err);
+        this.warnThrottled('Unexpected machine exec audit flush failure', { error: this.lastFlushError });
+      })
+      .finally(() => {
+        this.inFlightFlush = null;
+        if (this.queue.length > 0) {
+          this.scheduleTimer();
+        } else {
+          this.clearTimer();
+        }
+        if (this.pendingIntents.size > 0) {
+          this.schedulePendingSweepTimer();
+        } else {
+          this.clearPendingSweepTimer();
+        }
+        resolveRunner();
+      });
+  }
+
+  private async runFlushLoop(): Promise<void> {
+    while (this.requestedFlushMode !== 'none' || this.requestedIncludePending) {
+      const mode = this.requestedFlushMode === 'none' ? 'all' : this.requestedFlushMode;
+      const includePending = this.requestedIncludePending;
+      this.requestedFlushMode = 'none';
+      this.requestedIncludePending = false;
+      const flushFailed = await this.drain(includePending, mode === 'full_batches');
+      if (flushFailed) {
+        // Stop draining on transient DB failure; timer schedules a bounded retry later.
+        this.requestedFlushMode = 'none';
+        this.requestedIncludePending = false;
+        break;
+      }
+    }
   }
 
   private restoreFailedBatch(batch: BufferedAuditRow[]): void {
@@ -328,6 +524,53 @@ class AuditWriteBuffer {
     this.trimQueueToMax();
   }
 
+  /**
+   * Flush a batch with binary-split poison-row isolation on deterministic PG row-constraint errors
+   * (e.g. 23503 foreign_key_violation after user deletion) so healthy rows always persist.
+   */
+  private async flushBatchWithPoisonIsolation(
+    db: Database,
+    batch: BufferedAuditRow[],
+    flushedTerminalIds: Set<string>,
+  ): Promise<void> {
+    const deduped = dedupeBatchRows(batch);
+    if (deduped.length === 0) return;
+    const stack: BufferedAuditRow[][] = [deduped];
+    while (stack.length > 0) {
+      const chunk = stack.pop()!;
+      if (chunk.length === 0) continue;
+      try {
+        await flushAuditRowsBatch(db, chunk);
+        this.flushCount += 1;
+        this.lastFlushError = null;
+        for (const row of chunk) {
+          if (row.outcome !== 'pending') flushedTerminalIds.add(row.correlationId);
+        }
+      } catch (err) {
+        const pgCode = getDeterministicRowPgErrorCode(err);
+        if (!pgCode) {
+          const remaining = [...chunk];
+          while (stack.length > 0) remaining.push(...stack.pop()!);
+          throw new BatchFlushTransientError(err, remaining);
+        }
+        if (chunk.length === 1) {
+          this.droppedCount += 1;
+          this.poisonDroppedCount += 1;
+          this.lastFlushError = err instanceof Error ? err.message : String(err);
+          this.warnThrottled('Dropped poison machine exec audit row on deterministic PG constraint error', {
+            pgCode,
+            correlationId: chunk[0]!.correlationId,
+            targetServerId: chunk[0]!.targetServerId,
+          });
+          continue;
+        }
+        const mid = Math.floor(chunk.length / 2);
+        stack.push(chunk.slice(mid));
+        stack.push(chunk.slice(0, mid));
+      }
+    }
+  }
+
   private async drainQueue(
     db: Database,
     onlyFullBatches: boolean,
@@ -336,16 +579,13 @@ class AuditWriteBuffer {
     while (onlyFullBatches ? this.queue.length >= this.maxBatchSize : this.queue.length > 0) {
       const batch = this.queue.splice(0, this.maxBatchSize);
       try {
-        await flushAuditRowsBatch(db, batch);
-        this.flushCount += 1;
-        this.lastFlushError = null;
-        for (const row of batch) {
-          if (row.outcome !== 'pending') flushedTerminalIds.add(row.correlationId);
-        }
+        await this.flushBatchWithPoisonIsolation(db, batch, flushedTerminalIds);
       } catch (err) {
+        const cause = err instanceof BatchFlushTransientError ? err.causeError : err;
+        const toRestore = err instanceof BatchFlushTransientError ? err.remainingRows : batch;
         this.failedFlushCount += 1;
-        this.lastFlushError = err instanceof Error ? err.message : String(err);
-        this.restoreFailedBatch(batch);
+        this.lastFlushError = cause instanceof Error ? cause.message : String(cause);
+        this.restoreFailedBatch(toRestore);
         this.warnThrottled('Machine exec audit batch flush failed; retained batch for retry', { error: this.lastFlushError });
         return true;
       }
@@ -353,13 +593,14 @@ class AuditWriteBuffer {
     return false;
   }
 
-  private async drain(includePending: boolean, onlyFullBatches: boolean): Promise<void> {
+  private async drain(includePending: boolean, onlyFullBatches: boolean): Promise<boolean> {
     const db = this.dbRef.deref();
     if (!db) {
       this.clearTimer();
+      this.clearPendingSweepTimer();
       this.queue = [];
       this.pendingIntents.clear();
-      return;
+      return false;
     }
 
     this.sweepStalePending(Date.now());
@@ -377,12 +618,11 @@ class AuditWriteBuffer {
       for (let i = 0; i < pendingSnapshot.length; i += this.maxBatchSize) {
         const batch = pendingSnapshot.slice(i, i + this.maxBatchSize);
         try {
-          await flushAuditRowsBatch(db, batch);
-          this.flushCount += 1;
-          this.lastFlushError = null;
+          await this.flushBatchWithPoisonIsolation(db, batch, flushedTerminalIds);
         } catch (err) {
+          const cause = err instanceof BatchFlushTransientError ? err.causeError : err;
           this.failedFlushCount += 1;
-          this.lastFlushError = err instanceof Error ? err.message : String(err);
+          this.lastFlushError = cause instanceof Error ? cause.message : String(cause);
           this.warnThrottled('Machine exec audit pending snapshot flush failed', { error: this.lastFlushError });
           flushFailed = true;
           break;
@@ -394,54 +634,35 @@ class AuditWriteBuffer {
       }
     }
 
-    if (this.queue.length > 0) {
-      this.scheduleTimer();
-    } else {
-      this.clearTimer();
-    }
+    return flushFailed;
   }
 
-  flush(options?: { includePending?: boolean; onlyFullBatches?: boolean }): Promise<void> {
+  flush(options?: { includePending?: boolean; timeoutMs?: number }): Promise<void> {
     const includePending = Boolean(options?.includePending);
-    const onlyFullBatches = Boolean(options?.onlyFullBatches);
-    const needsQueueDrain = onlyFullBatches ? this.queue.length >= this.maxBatchSize : this.queue.length > 0;
-    const needsPendingDrain = includePending && this.pendingIntents.size > 0;
-    if (!this.inFlightFlush) {
-      if (!needsQueueDrain && !needsPendingDrain) {
-        if (this.queue.length > 0) this.scheduleTimer();
-        else this.clearTimer();
-        return Promise.resolve();
+    this.sweepStalePending(Date.now());
+    if (this.queue.length === 0 && (!includePending || this.pendingIntents.size === 0)) {
+      if (this.inFlightFlush) {
+        return waitWithOptionalTimeout(this.inFlightFlush, options?.timeoutMs).then(() => undefined);
       }
       this.clearTimer();
-      this.inFlightFlush = this.drain(includePending, onlyFullBatches)
-        .catch((err) => {
-          this.failedFlushCount += 1;
-          this.lastFlushError = err instanceof Error ? err.message : String(err);
-          this.warnThrottled('Unexpected machine exec audit flush failure', { error: this.lastFlushError });
-        })
-        .finally(() => {
-          this.inFlightFlush = null;
-        });
-      return this.inFlightFlush;
+      return Promise.resolve();
     }
-    // Serialize behind the active flush, then run one follow-up pass only if items remain and the active flush did not fail.
-    const priorFailedCount = this.failedFlushCount;
-    return this.inFlightFlush.then(() => {
-      if (this.failedFlushCount > priorFailedCount) return;
-      const moreQueue = onlyFullBatches ? this.queue.length >= this.maxBatchSize : this.queue.length > 0;
-      const morePending = includePending && this.pendingIntents.size > 0;
-      if (moreQueue || morePending) {
-        return this.flush({ includePending, onlyFullBatches });
-      }
-      return undefined;
-    });
+    this.upgradeRequestedMode('all', includePending);
+    if (this.inFlightFlush === null) {
+      this.startFlushRunner();
+    }
+    return waitWithOptionalTimeout(this.inFlightFlush!, options?.timeoutMs).then(() => undefined);
   }
 
   clearForTests(): void {
     this.clearTimer();
+    this.clearPendingSweepTimer();
+    this.requestedFlushMode = 'none';
+    this.requestedIncludePending = false;
     this.queue = [];
     this.pendingIntents.clear();
     this.droppedCount = 0;
+    this.poisonDroppedCount = 0;
     this.flushCount = 0;
     this.failedFlushCount = 0;
     this.lastFlushError = null;
@@ -452,9 +673,16 @@ class AuditWriteBuffer {
 const buffersByDb = new WeakMap<Database, AuditWriteBuffer>();
 const activeBufferRefs = new Set<WeakRef<AuditWriteBuffer>>();
 
+function pruneDeadBufferRefs(): void {
+  for (const ref of activeBufferRefs) {
+    if (!ref.deref()) activeBufferRefs.delete(ref);
+  }
+}
+
 function getOrCreateAuditBuffer(db: Database): AuditWriteBuffer {
   let buf = buffersByDb.get(db);
   if (!buf) {
+    pruneDeadBufferRefs();
     buf = new AuditWriteBuffer(db);
     buffersByDb.set(db, buf);
     activeBufferRefs.add(new WeakRef(buf));
@@ -462,10 +690,10 @@ function getOrCreateAuditBuffer(db: Database): AuditWriteBuffer {
   return buf;
 }
 
-/** Stage an in-flight execute-class intent in memory (zero PG writes until settled or shutdown). */
-export function stageMachineExecAuditIntent(db: Database, intent: MachineExecAuditIntent): void {
+/** Stage an in-flight execute-class intent in memory (zero PG writes until settled, stale, or shutdown). */
+export function stageMachineExecAuditIntent(db: Database, intent: MachineExecAuditIntent): MachineExecAuditHandle {
   const buf = getOrCreateAuditBuffer(db);
-  buf.stagePending({
+  return buf.stagePending({
     correlationId: intent.correlationId,
     userId: intent.userId,
     sourceServerId: intent.sourceServerId,
@@ -487,21 +715,21 @@ export function stageMachineExecAuditIntent(db: Database, intent: MachineExecAud
   });
 }
 
-/** Coalesce a staged pending intent with its terminal result and enqueue one row for async batch insert. */
+/** Coalesce a staged pending intent (or retained redacted handle after sweep/eviction) with its terminal result. */
 export function settleMachineExecAuditIntent(
   db: Database,
   correlationId: string,
   result: MachineExecAuditResult,
+  handle?: MachineExecAuditHandle,
 ): boolean {
-  const buf = buffersByDb.get(db);
-  if (!buf) return false;
-  return buf.settlePending(correlationId, result);
+  const buf = getOrCreateAuditBuffer(db);
+  return buf.settlePending(correlationId, result, handle);
 }
 
 /** Flush queued (and optionally in-flight pending) audit rows for a single `Database`. Never rejects. */
 export function flushMachineExecAuditBuffer(
   db: Database,
-  options?: { includePending?: boolean },
+  options?: { includePending?: boolean; timeoutMs?: number },
 ): Promise<void> {
   const buf = buffersByDb.get(db);
   if (!buf) return Promise.resolve();
@@ -524,30 +752,53 @@ export async function flushAllMachineExecAuditBuffers(
     tasks.push(buf.flush({ includePending }));
   }
   if (tasks.length === 0) return;
-  let timer: ReturnType<typeof setTimeout> | null = null;
+  await waitWithOptionalTimeout(
+    Promise.allSettled(tasks).then(() => undefined),
+    timeoutMs,
+    () => logger.warn({ timeoutMs, bufferCount: tasks.length }, 'Timed out waiting for machine exec audit buffer flush during shutdown'),
+  );
+}
+
+/** Bound `db.close()` (`pool.end()`) so a wedged write socket can never block graceful shutdown indefinitely. */
+export async function closeDatabaseWithTimeout(
+  db: { close(): Promise<void> },
+  timeoutMs: number = MACHINE_EXEC_AUDIT_SHUTDOWN_TIMEOUT_MS,
+): Promise<boolean> {
+  const closePromise = Promise.resolve().then(() => db.close()).catch((err) => {
+    logger.warn({ err }, 'Database shutdown failed (non-fatal)');
+  });
+  return waitWithOptionalTimeout(
+    closePromise,
+    timeoutMs,
+    () => logger.warn({ timeoutMs }, 'Timed out waiting for database pool close during shutdown'),
+  );
+}
+
+/** Graceful shutdown helper: flush all audit buffers with timeout, then close DB with timeout. */
+export async function shutdownMachineExecAuditAndDatabase(
+  db: { close(): Promise<void> },
+  options?: { auditTimeoutMs?: number; dbCloseTimeoutMs?: number },
+): Promise<void> {
+  const auditTimeoutMs = options?.auditTimeoutMs ?? MACHINE_EXEC_AUDIT_SHUTDOWN_TIMEOUT_MS;
+  const dbCloseTimeoutMs = options?.dbCloseTimeoutMs ?? MACHINE_EXEC_AUDIT_SHUTDOWN_TIMEOUT_MS;
   try {
-    await Promise.race([
-      Promise.allSettled(tasks).then(() => undefined),
-      new Promise<void>((resolve) => {
-        timer = setTimeout(() => {
-          timer = null;
-          logger.warn({ timeoutMs, bufferCount: tasks.length }, 'Timed out waiting for machine exec audit buffer flush during shutdown');
-          resolve();
-        }, timeoutMs);
-        timer.unref?.();
-      }),
-    ]);
-  } finally {
-    if (timer !== null) clearTimeout(timer);
+    await flushAllMachineExecAuditBuffers({ includePending: true, timeoutMs: auditTimeoutMs });
+  } catch (err) {
+    logger.warn({ err }, 'Machine exec audit buffer flush failed (non-fatal)');
   }
+  await closeDatabaseWithTimeout(db, dbCloseTimeoutMs);
 }
 
 export function getMachineExecAuditBufferStats(db: Database): MachineExecAuditBufferStats {
   const buf = buffersByDb.get(db);
   if (!buf) {
-    return { queued: 0, pending: 0, dropped: 0, flushCount: 0, failedFlushCount: 0, lastFlushError: null };
+    return { queued: 0, pending: 0, dropped: 0, poisonDropped: 0, flushCount: 0, failedFlushCount: 0, lastFlushError: null };
   }
   return buf.stats();
+}
+
+export function getMachineExecAuditBufferRegistrySizeForTests(): number {
+  return activeBufferRefs.size;
 }
 
 export function configureMachineExecAuditBufferForTests(
@@ -762,7 +1013,10 @@ export async function listMachineActionAudit(
   targetServerId: string,
   options: { limit: number; before?: number; decision?: 'allowed' | 'denied' },
 ): Promise<MachineActionAuditView[]> {
-  await flushMachineExecAuditBuffer(db);
+  const buf = buffersByDb.get(db);
+  if (buf) {
+    await flushMachineExecAuditBuffer(db, { timeoutMs: buf.getReadFlushTimeoutMs() });
+  }
   const rows = await db.query<{
     correlation_id: string; action: string; decision: string; reason: string | null; outcome: string; user_id: string;
     delegated_actor_user_id: string | null; source_server_id: string | null; access_source: string | null;

@@ -3,15 +3,18 @@ import type { Database } from '../src/db/client.js';
 import { MACHINE_ACTION, MACHINE_DENIAL_REASON } from '../../shared/machine-access-policy.js';
 import {
   MACHINE_EXEC_AUDIT_MAX_BATCH_SIZE,
+  closeDatabaseWithTimeout,
   configureMachineExecAuditBufferForTests,
   flushAllMachineExecAuditBuffers,
   flushMachineExecAuditBuffer,
+  getMachineExecAuditBufferRegistrySizeForTests,
   getMachineExecAuditBufferStats,
   listMachineActionAudit,
   recordMachineActionAuthorized,
   recordMachineActionDenial,
   resetMachineExecAuditBuffersForTests,
   settleMachineExecAuditIntent,
+  shutdownMachineExecAuditAndDatabase,
   stageMachineExecAuditIntent,
 } from '../src/security/machine-exec-audit.js';
 import { machineExecAuditIntentStore } from '../src/routes/machine-exec.js';
@@ -512,7 +515,7 @@ describe('machine_exec_audit async batch buffer', () => {
     });
     configureMachineExecAuditBufferForTests(fake.db, { flushIntervalMs: 60_000 });
 
-    const epochs = await machineExecAuditIntentStore.record(fake.db, {
+    const recorded = await machineExecAuditIntentStore.record(fake.db, {
       correlationId: 'exec-store-1',
       userId: 'owner-1',
       sourceServerId: 'src-1',
@@ -524,7 +527,8 @@ describe('machine_exec_audit async batch buffer', () => {
       admissionScopeKeys: ['__global__', 'server:tgt-1'],
       authScopeKeys: ['__global__', 'server:src-1'],
     });
-    expect(epochs).toEqual({ admissionEpoch: 3, authEpoch: 7 });
+    expect(recorded).toMatchObject({ admissionEpoch: 3, authEpoch: 7 });
+    expect(recorded?.auditHandle).toBeDefined();
     // ZERO PG writes during record!
     expect(fake.executes).toHaveLength(0);
 
@@ -532,7 +536,7 @@ describe('machine_exec_audit async batch buffer', () => {
       exitCode: 0,
       timedOut: false,
       durationMs: 25,
-    });
+    }, recorded?.auditHandle);
     // Still ZERO sync PG writes during settle!
     expect(fake.executes).toHaveLength(0);
 
@@ -544,5 +548,368 @@ describe('machine_exec_audit async batch buffer', () => {
       duration_ms: 25,
       command_sha256: sha('cmd_'),
     });
+  });
+
+  it('keeps single-flight execute, bounded queue, and O(1) waiters under hanging write + 250 enqueues', async () => {
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    let callIdx = 0;
+    const fake = createFakeDb({
+      onExecute: async (_sql, params) => {
+        callIdx += 1;
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        try {
+          if (callIdx === 1) await firstGate;
+          const rowCount = params.length / 18;
+          for (let i = 0; i < rowCount; i += 1) {
+            fake.rowsByCorrelation.set(String(params[i * 18]), { outcome: params[i * 18 + 7] });
+          }
+          return { changes: rowCount };
+        } finally {
+          inFlight -= 1;
+        }
+      },
+    });
+    configureMachineExecAuditBufferForTests(fake.db, {
+      maxBatchSize: 2,
+      maxBufferSize: 4,
+      flushIntervalMs: 60_000,
+    });
+
+    for (let i = 0; i < 250; i += 1) {
+      await recordMachineActionAuthorized(fake.db, {
+        correlationId: `hang_${i}`,
+        userId: 'u',
+        sourceServerId: 's',
+        targetServerId: 't',
+        commandSha256: sha(`h_${i}_`),
+        commandLength: 1,
+        shell: 'exec',
+        now: 1000 + i,
+      });
+    }
+    expect(maxInFlight).toBe(1);
+    expect(fake.executes).toHaveLength(1);
+    expect(getMachineExecAuditBufferStats(fake.db).queued).toBe(4);
+
+    releaseFirst();
+    await flushMachineExecAuditBuffer(fake.db);
+    expect(maxInFlight).toBe(1);
+    expect(getMachineExecAuditBufferStats(fake.db).queued).toBe(0);
+    // 2 rows in first hung batch + 4 retained newest rows = 6 total flushed.
+    expect(fake.rowsByCorrelation.size).toBe(6);
+  });
+
+  it('prevents re-entrant concurrent executes when sweeping stale pending intents during flush', async () => {
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const resolvers: Array<() => void> = [];
+    const fake = createFakeDb({
+      onExecute: async (_sql, params) => {
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        await new Promise<void>((resolve) => { resolvers.push(resolve); });
+        try {
+          const rowCount = params.length / 18;
+          for (let i = 0; i < rowCount; i += 1) {
+            fake.rowsByCorrelation.set(String(params[i * 18]), { outcome: params[i * 18 + 7] });
+          }
+          return { changes: rowCount };
+        } finally {
+          inFlight -= 1;
+        }
+      },
+    });
+    configureMachineExecAuditBufferForTests(fake.db, {
+      maxBatchSize: 2,
+      maxBufferSize: 100,
+      pendingStaleMs: 30,
+      flushIntervalMs: 60_000,
+    });
+
+    for (let i = 0; i < 8; i += 1) {
+      stageMachineExecAuditIntent(fake.db, {
+        correlationId: `stale_${i}`,
+        userId: 'u',
+        sourceServerId: 's',
+        targetServerId: 't',
+        commandSha256: sha(`st_${i}_`),
+        commandLength: 1,
+        shell: 'sh',
+        now: 1000 + i,
+      });
+    }
+    await new Promise((r) => setTimeout(r, 120));
+    expect(maxInFlight).toBe(1);
+    for (let i = 0; i < 2; i += 1) {
+      await recordMachineActionAuthorized(fake.db, {
+        correlationId: `fresh_${i}`,
+        userId: 'u',
+        sourceServerId: 's',
+        targetServerId: 't',
+        commandSha256: sha(`fr_${i}_`),
+        commandLength: 1,
+        shell: 'exec',
+        now: 2000 + i,
+      });
+    }
+    expect(maxInFlight).toBe(1);
+    // Drain every serialized batch.
+    const flushPromise = flushMachineExecAuditBuffer(fake.db);
+    const drainTimer = setInterval(() => {
+      while (resolvers.length > 0) resolvers.shift()!();
+    }, 5);
+    try {
+      await flushPromise;
+    } finally {
+      clearInterval(drainTimer);
+    }
+    expect(maxInFlight).toBe(1);
+    expect(fake.rowsByCorrelation.size).toBe(10);
+  });
+
+  it('still settles long-running pending intents via retained handle after stale sweep timer AND capacity eviction', async () => {
+    const fake = createFakeDb();
+    configureMachineExecAuditBufferForTests(fake.db, {
+      maxBatchSize: 10,
+      maxPendingIntents: 2,
+      pendingStaleMs: 40,
+      flushIntervalMs: 60_000,
+    });
+
+    const handleEvicted = stageMachineExecAuditIntent(fake.db, {
+      correlationId: 'long-evicted',
+      userId: 'u',
+      sourceServerId: 's',
+      targetServerId: 't',
+      commandSha256: sha('ev_'),
+      commandLength: 4,
+      shell: 'bash',
+      now: 1000,
+    });
+    const handleSwept = stageMachineExecAuditIntent(fake.db, {
+      correlationId: 'long-swept',
+      userId: 'u',
+      sourceServerId: 's',
+      targetServerId: 't',
+      commandSha256: sha('sw_'),
+      commandLength: 4,
+      shell: 'bash',
+      now: 1001,
+    });
+    // Evict `long-evicted` via capacity (maxPendingIntents=2).
+    const handleThird = stageMachineExecAuditIntent(fake.db, {
+      correlationId: 'long-third',
+      userId: 'u',
+      sourceServerId: 's',
+      targetServerId: 't',
+      commandSha256: sha('th_'),
+      commandLength: 4,
+      shell: 'bash',
+      now: 1002,
+    });
+
+    // Wait for standalone pending-sweep timer (ZERO completed traffic!) to flush stale pending rows.
+    await new Promise((r) => setTimeout(r, 120));
+    expect(fake.rowsByCorrelation.get('long-evicted')?.outcome).toBe('pending');
+    expect(fake.rowsByCorrelation.get('long-swept')?.outcome).toBe('pending');
+    expect(fake.rowsByCorrelation.get('long-third')?.outcome).toBe('pending');
+
+    // Long-running requests finish later: handle still upgrades pending -> terminal!
+    expect(settleMachineExecAuditIntent(fake.db, 'long-evicted', {
+      outcome: 'completed',
+      exitCode: 0,
+      timedOut: false,
+      durationMs: 2_000_000,
+      now: 2_001_000,
+    }, handleEvicted)).toBe(true);
+    expect(settleMachineExecAuditIntent(fake.db, 'long-swept', {
+      outcome: 'node_timeout',
+      exitCode: null,
+      timedOut: true,
+      durationMs: 3_600_000,
+      now: 3_601_000,
+    }, handleSwept)).toBe(true);
+    expect(settleMachineExecAuditIntent(fake.db, 'long-third', {
+      outcome: 'spawn_error',
+      exitCode: null,
+      timedOut: false,
+      durationMs: 500,
+      now: 1_500,
+    }, handleThird)).toBe(true);
+
+    await flushMachineExecAuditBuffer(fake.db);
+    expect(fake.rowsByCorrelation.get('long-evicted')).toMatchObject({ outcome: 'completed', exit_code: 0 });
+    expect(fake.rowsByCorrelation.get('long-swept')).toMatchObject({ outcome: 'node_timeout', timed_out: true });
+    expect(fake.rowsByCorrelation.get('long-third')).toMatchObject({ outcome: 'spawn_error' });
+  });
+
+  it('isolates deterministic PG constraint errors (23503) via bisection so healthy rows still persist', async () => {
+    const fake = createFakeDb({
+      onExecute: async (_sql, params) => {
+        const colsPerRow = 18;
+        const rowCount = params.length / colsPerRow;
+        for (let i = 0; i < rowCount; i += 1) {
+          if (params[i * colsPerRow + 1] === 'deleted-user') {
+            const err = new Error('insert or update on table "machine_exec_audit" violates foreign key constraint') as Error & { code: string };
+            err.code = '23503';
+            throw err;
+          }
+        }
+        for (let i = 0; i < rowCount; i += 1) {
+          fake.rowsByCorrelation.set(String(params[i * colsPerRow]), { outcome: params[i * colsPerRow + 7] });
+        }
+        return { changes: rowCount };
+      },
+    });
+    configureMachineExecAuditBufferForTests(fake.db, { maxBatchSize: 10, flushIntervalMs: 60_000 });
+
+    for (const [cid, uid] of [['ok-1', 'healthy-a'], ['bad-1', 'deleted-user'], ['ok-2', 'healthy-b'], ['ok-3', 'healthy-c']]) {
+      await recordMachineActionAuthorized(fake.db, {
+        correlationId: cid!,
+        userId: uid!,
+        sourceServerId: 's',
+        targetServerId: 't',
+        commandSha256: sha(`${cid}_`),
+        commandLength: 2,
+        shell: 'exec',
+        now: 1000,
+      });
+    }
+    await flushMachineExecAuditBuffer(fake.db);
+    expect([...fake.rowsByCorrelation.keys()].sort()).toEqual(['ok-1', 'ok-2', 'ok-3']);
+    expect(getMachineExecAuditBufferStats(fake.db)).toMatchObject({
+      queued: 0,
+      dropped: 1,
+      poisonDropped: 1,
+    });
+  });
+
+  it('retains remaining healthy rows if a transient error strikes mid-bisection', async () => {
+    let transientFired = false;
+    const fake = createFakeDb({
+      onExecute: async (_sql, params) => {
+        const colsPerRow = 18;
+        const rowCount = params.length / colsPerRow;
+        const users = Array.from({ length: rowCount }, (_, i) => String(params[i * colsPerRow + 1]));
+        if (users.includes('deleted-user') && rowCount > 1) {
+          const err = new Error('fk violation') as Error & { code: string };
+          err.code = '23503';
+          throw err;
+        }
+        if (users.includes('healthy-b') && !transientFired) {
+          transientFired = true;
+          throw new Error('connection reset');
+        }
+        if (users.includes('deleted-user')) {
+          const err = new Error('fk violation') as Error & { code: string };
+          err.code = '23503';
+          throw err;
+        }
+        for (let i = 0; i < rowCount; i += 1) {
+          fake.rowsByCorrelation.set(String(params[i * colsPerRow]), { outcome: params[i * colsPerRow + 7] });
+        }
+        return { changes: rowCount };
+      },
+    });
+    configureMachineExecAuditBufferForTests(fake.db, { maxBatchSize: 10, flushIntervalMs: 60_000 });
+    for (const [cid, uid] of [['ok-1', 'healthy-a'], ['bad-1', 'deleted-user'], ['ok-2', 'healthy-b']]) {
+      await recordMachineActionAuthorized(fake.db, {
+        correlationId: cid!,
+        userId: uid!,
+        sourceServerId: 's',
+        targetServerId: 't',
+        commandSha256: sha(`${cid}_`),
+        commandLength: 2,
+        shell: 'exec',
+        now: 1000,
+      });
+    }
+    await flushMachineExecAuditBuffer(fake.db);
+    // Transient error happened during right-half after left-half persisted; healthy-b + bad-1 are retained for retry.
+    expect(fake.rowsByCorrelation.has('ok-1')).toBe(true);
+    expect(getMachineExecAuditBufferStats(fake.db).queued).toBeGreaterThanOrEqual(1);
+    await flushMachineExecAuditBuffer(fake.db);
+    expect([...fake.rowsByCorrelation.keys()].sort()).toEqual(['ok-1', 'ok-2']);
+    expect(getMachineExecAuditBufferStats(fake.db).poisonDropped).toBe(1);
+  });
+
+  it('bounds listMachineActionAudit flush wait when write hangs while read connection is healthy', async () => {
+    const fake = createFakeDb({
+      onExecute: () => new Promise(() => { /* write socket wedged */ }),
+      onQuery: async () => [{
+        correlation_id: 'hist-1',
+        action: MACHINE_ACTION.EXEC,
+        decision: 'allowed',
+        reason: null,
+        outcome: 'completed',
+        user_id: 'owner-1',
+        delegated_actor_user_id: null,
+        source_server_id: 'src-1',
+        access_source: 'owner',
+        command_sha256: sha('hist_'),
+        command_length: 4,
+        created_at: 1000,
+      }],
+    });
+    configureMachineExecAuditBufferForTests(fake.db, {
+      flushIntervalMs: 60_000,
+      readFlushTimeoutMs: 60,
+    });
+    await recordMachineActionAuthorized(fake.db, {
+      correlationId: 'stuck-write',
+      userId: 'owner-1',
+      sourceServerId: 'src-1',
+      targetServerId: 'tgt-1',
+      commandSha256: sha('stuck_'),
+      commandLength: 5,
+      shell: 'exec',
+      now: 2000,
+    });
+    const started = Date.now();
+    const rows = await listMachineActionAudit(fake.db, 'tgt-1', { limit: 10 });
+    expect(Date.now() - started).toBeLessThan(1_000);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.correlationId).toBe('hist-1');
+  });
+
+  it('bounds graceful shutdown even when BOTH audit flush AND db.close() hang', async () => {
+    const hanging = createFakeDb({
+      onExecute: () => new Promise(() => { /* wedged write */ }),
+    });
+    const hangingDb = Object.assign(hanging.db, {
+      close: () => new Promise<void>(() => { /* pool.end() waiting on wedged socket */ }),
+    });
+    configureMachineExecAuditBufferForTests(hangingDb, { flushIntervalMs: 60_000 });
+    await recordMachineActionAuthorized(hangingDb, {
+      correlationId: 'shutdown-stuck',
+      userId: 'owner-1',
+      sourceServerId: 'src-1',
+      targetServerId: 'tgt-1',
+      commandSha256: sha('sd_'),
+      commandLength: 3,
+      shell: 'exec',
+      now: 1000,
+    });
+    const started = Date.now();
+    await shutdownMachineExecAuditAndDatabase(hangingDb, {
+      auditTimeoutMs: 50,
+      dbCloseTimeoutMs: 50,
+    });
+    expect(Date.now() - started).toBeLessThan(1_000);
+    expect(await closeDatabaseWithTimeout({ close: async () => {} }, 100)).toBe(true);
+  });
+
+  it('prunes collected WeakRefs from activeBufferRefs when new buffers are created', () => {
+    expect(getMachineExecAuditBufferRegistrySizeForTests()).toBeGreaterThanOrEqual(0);
+    const fake1 = createFakeDb();
+    configureMachineExecAuditBufferForTests(fake1.db, { flushIntervalMs: 60_000 });
+    expect(getMachineExecAuditBufferRegistrySizeForTests()).toBe(1);
+    const fake2 = createFakeDb();
+    configureMachineExecAuditBufferForTests(fake2.db, { flushIntervalMs: 60_000 });
+    expect(getMachineExecAuditBufferRegistrySizeForTests()).toBe(2);
   });
 });

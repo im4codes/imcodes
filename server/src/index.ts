@@ -97,8 +97,8 @@ import { validatePasswordComplexity } from '../../shared/password-rules.js';
 import { checkAuthLockout, recordAuthFailure } from './security/lockout.js';
 import { cleanupAuditLog } from './security/audit.js';
 import {
-  flushAllMachineExecAuditBuffers,
   MACHINE_EXEC_AUDIT_SHUTDOWN_TIMEOUT_MS,
+  shutdownMachineExecAuditAndDatabase,
 } from './security/machine-exec-audit.js';
 import { getEmailConfigStatus, sendEmail } from './services/email.js';
 import {
@@ -2559,19 +2559,10 @@ async function main() {
       wopiHttpServer: wopiHttpServer as unknown as DrainableHttpServer | null,
       wss,
     });
-    try {
-      await flushAllMachineExecAuditBuffers({
-        includePending: true,
-        timeoutMs: MACHINE_EXEC_AUDIT_SHUTDOWN_TIMEOUT_MS,
-      });
-    } catch (err) {
-      logger.warn({ err }, 'Machine exec audit buffer flush failed (non-fatal)');
-    }
-    try {
-      await db.close();
-    } catch (err) {
-      logger.warn({ err }, 'Database shutdown failed (non-fatal)');
-    }
+    await shutdownMachineExecAuditAndDatabase(db, {
+      auditTimeoutMs: MACHINE_EXEC_AUDIT_SHUTDOWN_TIMEOUT_MS,
+      dbCloseTimeoutMs: MACHINE_EXEC_AUDIT_SHUTDOWN_TIMEOUT_MS,
+    });
     process.exit(0);
   };
   process.once('SIGTERM', () => void shutdown('SIGTERM'));
