@@ -111,27 +111,26 @@
   }
   var lang = pickLang();
   var hash = window.location.hash || '';
-  var target = (window.location.protocol === 'file:' ? './' : '/guide/') + lang + '.html' + hash;
-  window.location.replace(target);
+  window.location.replace('./' + lang + '.html' + hash);
 })();
 </script>
 </head>
 <body>
   <main class="card">
-    <a class="brand" href="../index.html"><img src="/im.png" alt="IM.codes">IM<span>.codes</span></a>
+    <a class="brand" href="../index.html"><img src="../im.png" alt="IM.codes">IM<span>.codes</span></a>
     <h1>Complete User Guide</h1>
     <p>Choose your language to read all 12 chapters covering installation, desktop &amp; headless binding, Controlled Nodes, BYOK, Execution Pools, Task Pairs, Aggregated Workspace, 4K AI Desk, AIKVM, Cron, Cloud Docs, and Mobile.</p>
     <div class="grid">
-      <a class="lang-card" href="/guide/en.html"><span class="lang-name">English</span><span class="lang-sub">Complete User Guide</span></a>
-      <a class="lang-card" href="/guide/zh-CN.html"><span class="lang-name">简体中文</span><span class="lang-sub">完整使用手册（12 章）</span></a>
-      <a class="lang-card" href="/guide/zh-TW.html"><span class="lang-name">繁體中文</span><span class="lang-sub">完整使用手冊（12 章）</span></a>
-      <a class="lang-card" href="/guide/ja.html"><span class="lang-name">日本語</span><span class="lang-sub">完全ユーザーガイド（全 12 章）</span></a>
-      <a class="lang-card" href="/guide/ko.html"><span class="lang-name">한국어</span><span class="lang-sub">완전 사용 가이드 (12장)</span></a>
-      <a class="lang-card" href="/guide/es.html"><span class="lang-name">Español</span><span class="lang-sub">Guía completa (12 capítulos)</span></a>
-      <a class="lang-card" href="/guide/ru.html"><span class="lang-name">Русский</span><span class="lang-sub">Полное руководство (12 глав)</span></a>
+      <a class="lang-card" href="./en.html"><span class="lang-name">English</span><span class="lang-sub">Complete User Guide</span></a>
+      <a class="lang-card" href="./zh-CN.html"><span class="lang-name">简体中文</span><span class="lang-sub">完整使用手册（12 章）</span></a>
+      <a class="lang-card" href="./zh-TW.html"><span class="lang-name">繁體中文</span><span class="lang-sub">完整使用手冊（12 章）</span></a>
+      <a class="lang-card" href="./ja.html"><span class="lang-name">日本語</span><span class="lang-sub">完全ユーザーガイド（全 12 章）</span></a>
+      <a class="lang-card" href="./ko.html"><span class="lang-name">한국어</span><span class="lang-sub">완전 사용 가이드 (12장)</span></a>
+      <a class="lang-card" href="./es.html"><span class="lang-name">Español</span><span class="lang-sub">Guía completa (12 capítulos)</span></a>
+      <a class="lang-card" href="./ru.html"><span class="lang-name">Русский</span><span class="lang-sub">Полное руководство (12 глав)</span></a>
     </div>
     <div class="footer">
-      <a href="/">← IM.codes Home</a>
+      <a href="../index.html">← IM.codes Home</a>
       <a href="https://github.com/im4codes/imcodes">GitHub</a>
       <a href="https://app.im.codes">app.im.codes</a>
     </div>
