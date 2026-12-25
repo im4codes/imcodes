@@ -215,6 +215,14 @@ export function useIosNativePasteOverlay<TOwnerSnapshot>({
       void hideIosPasteOverlay(ownerId);
     };
 
+    const hideForDocumentHidden = () => {
+      cancelPendingSync();
+      nativePasteSeqRef.current += 1;
+      syncedSnapshotRef.current = null;
+      setOverlayActiveSafe(false);
+      void hideIosPasteOverlay(ownerId, { preservePreferredOwner: true });
+    };
+
     const onWindowBlur = () => {
       cancelPendingSync();
       setOverlayActiveSafe(false);
@@ -232,12 +240,16 @@ export function useIosNativePasteOverlay<TOwnerSnapshot>({
         hideNow();
         return;
       }
-      const check = isElementTopmostForPasteOverlay(btn);
-      if (!check.visible || !check.rect) {
-        hideNow();
+      if (document.visibilityState === 'hidden') {
+        hideForDocumentHidden();
         return;
       }
       if (!canSyncIosPasteOverlay(ownerId, intent)) {
+        return;
+      }
+      const check = isElementTopmostForPasteOverlay(btn);
+      if (!check.visible || !check.rect) {
+        hideNow();
         return;
       }
       const colors = resolveOpaqueButtonColors(btn);
@@ -282,7 +294,7 @@ export function useIosNativePasteOverlay<TOwnerSnapshot>({
     scheduleSyncRef.current = (opts) => scheduleSync('refresh', opts?.force === true);
 
     const onVisibilityChange = () => {
-      if (document.visibilityState === 'hidden') hideNow();
+      if (document.visibilityState === 'hidden') hideForDocumentHidden();
       else scheduleForceRefreshSync();
     };
 

@@ -812,6 +812,93 @@ describe('ios-paste-control utility', () => {
     regB.unregister();
   });
 
+  it('recovers after all consumers unmount during suspension and missed didBecomeActive, while still locking on active suspended probe and ignoring stale suspend receipts', async () => {
+    setCapacitorEnv({ native: true, platform: 'ios' });
+    let ver = 0;
+    pluginMocks.syncOverlay.mockImplementation(async (opts) => ({
+      ok: true,
+      visible: true,
+      currentOwnerId: String(opts.ownerId),
+      stateVersion: ++ver,
+    }));
+    pluginMocks.hideOverlay.mockImplementation(async () => ({
+      ok: true,
+      currentOwnerId: null,
+      stateVersion: ++ver,
+    }));
+
+    // 1. Consumer A confirms, then receives didEnterBackground (nativeLifecycleSuspended = true)
+    const regA = registerIosPasteConsumer('owner-old', {
+      onPaste: () => {},
+      onOwnerChange: () => {},
+    });
+    expect(await regA.readyPromise).toBe(true);
+    expect(await syncIosPasteOverlay({ ownerId: 'owner-old', ...BASE_SYNC, intent: 'claim' })).toBe(true);
+
+    // Start an in-flight sync from old consumer that will later resolve with stale suspended: true
+    let resolveStaleSuspend!: (val: { ok: boolean; visible: boolean; suspended: boolean; currentOwnerId: null }) => void;
+    pluginMocks.syncOverlay.mockImplementationOnce(() => new Promise((r) => { resolveStaleSuspend = r; }));
+    const staleOldSync = syncIosPasteOverlay({ ownerId: 'owner-old', ...BASE_SYNC, x: 120, intent: 'claim' });
+    await vi.waitFor(() => expect(resolveStaleSuspend).toBeTypeOf('function'));
+
+    pluginMocks.listeners.get('overlayStateChanged')?.({
+      currentOwnerId: null,
+      stateVersion: ++ver,
+      reason: 'didEnterBackground',
+    });
+    expect(canSyncIosPasteOverlay('owner-old', 'refresh')).toBe(false);
+
+    // 2. Last consumer unmounts during suspension (tears down state listener); didBecomeActive fires during the gap (missed!)
+    regA.unregister();
+
+    // 3. New consumer registers after returning to foreground -> allowed to probe native Swift!
+    const regB = registerIosPasteConsumer('owner-new', {
+      onPaste: () => {},
+      onOwnerChange: () => {},
+    });
+    expect(await regB.readyPromise).toBe(true);
+    expect(canSyncIosPasteOverlay('owner-new', 'refresh')).toBe(true);
+
+    // Old consumer's stale suspended:true receipt (no stateVersion) MUST NOT re-lock new subscription
+    resolveStaleSuspend({ ok: true, visible: false, suspended: true, currentOwnerId: null });
+    expect(await staleOldSync).toBe(false);
+    expect(canSyncIosPasteOverlay('owner-new', 'refresh')).toBe(true);
+
+    // Force refresh mounts cleanly when native reports active
+    const syncCallsBeforeNew = pluginMocks.syncOverlay.mock.calls.length;
+    expect(await syncIosPasteOverlay({ ownerId: 'owner-new', ...BASE_SYNC, intent: 'refresh', force: true })).toBe(true);
+    expect(pluginMocks.syncOverlay).toHaveBeenCalledTimes(syncCallsBeforeNew + 1);
+
+    // 4. If native IS still in background when new consumer probes, Swift replies suspended:true and locks JS again
+    regB.unregister();
+    const regC = registerIosPasteConsumer('owner-still-bg', {
+      onPaste: () => {},
+      onOwnerChange: () => {},
+    });
+    expect(await regC.readyPromise).toBe(true);
+    pluginMocks.syncOverlay.mockResolvedValueOnce({
+      ok: true,
+      visible: false,
+      suspended: true,
+      currentOwnerId: null,
+      stateVersion: ++ver,
+    });
+    expect(await syncIosPasteOverlay({ ownerId: 'owner-still-bg', ...BASE_SYNC, intent: 'refresh', force: true })).toBe(false);
+    expect(canSyncIosPasteOverlay('owner-still-bg', 'refresh')).toBe(false);
+    const syncCallsWhileBg = pluginMocks.syncOverlay.mock.calls.length;
+    expect(await syncIosPasteOverlay({ ownerId: 'owner-still-bg', ...BASE_SYNC, intent: 'refresh' })).toBe(false);
+    expect(pluginMocks.syncOverlay).toHaveBeenCalledTimes(syncCallsWhileBg);
+
+    // Resume lifts suspension again
+    pluginMocks.listeners.get('overlayStateChanged')?.({
+      currentOwnerId: null,
+      stateVersion: ++ver,
+      reason: 'didBecomeActive',
+    });
+    expect(canSyncIosPasteOverlay('owner-still-bg', 'refresh')).toBe(true);
+    regC.unregister();
+  });
+
   it('resolves translucent CSS button colors into opaque RGB values over theme ancestor', () => {
     const parent = document.createElement('div');
     parent.style.backgroundColor = 'rgb(15, 23, 42)';

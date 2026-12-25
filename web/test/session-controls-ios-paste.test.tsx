@@ -978,6 +978,23 @@ describe('SessionControls iOS native UIPasteControl overlay', () => {
     });
     expect(pluginMocks.syncOverlay.mock.calls.length).toBe(syncsBeforeResign);
 
+    // Realistic iOS transition: document.visibilityState flips to 'hidden' (and resize fires while hidden)
+    // between willResignActive and didBecomeActive, then returns to 'visible' before didBecomeActive.
+    const prevVisibilityDesc = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
+    await act(async () => {
+      document.dispatchEvent(new Event('visibilitychange'));
+      window.dispatchEvent(new Event('resize'));
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(pluginMocks.syncOverlay.mock.calls.length).toBe(syncsBeforeResign);
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' });
+    await act(async () => {
+      document.dispatchEvent(new Event('visibilitychange'));
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(pluginMocks.syncOverlay.mock.calls.length).toBe(syncsBeforeResign);
+
     await act(async () => {
       pluginMocks.listeners.get('overlayStateChanged')?.({
         currentOwnerId: null,
@@ -986,6 +1003,11 @@ describe('SessionControls iOS native UIPasteControl overlay', () => {
       });
       await new Promise((r) => setTimeout(r, 150));
     });
+    if (prevVisibilityDesc) {
+      Object.defineProperty(document, 'visibilityState', prevVisibilityDesc);
+    } else {
+      delete (document as { visibilityState?: unknown }).visibilityState;
+    }
     // Only ONE syncOverlay call on resume, restoring the EXACT prior owner (dualBtnB) — not the first-registered one!
     expect(pluginMocks.syncOverlay.mock.calls.length).toBe(syncsBeforeResign + 1);
     expect(String(pluginMocks.syncOverlay.mock.calls.at(-1)?.[0]?.ownerId)).toBe(priorDualOwnerId);
