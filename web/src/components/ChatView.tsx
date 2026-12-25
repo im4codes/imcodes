@@ -369,7 +369,11 @@ interface Props {
   /** Retry a failed optimistic send — called with the original commandId and text. */
   onResendFailed?: (commandId: string, text: string) => void;
   /** Load the bounded timeline window around an old PostgreSQL-backed pin. */
-  onLoadMessageContext?: (eventId: string | null, eventTs: number) => Promise<boolean>;
+  onLoadMessageContext?: (
+    eventId: string | null,
+    eventTs: number,
+    options?: { shouldCommit?: () => boolean },
+  ) => Promise<boolean>;
   /** Compact pinned panels reuse ChatView but intentionally omit message-pin chrome. */
   messagePinsEnabled?: boolean;
   /** Independently enable deliverables chrome & inline capsules (defaults to messagePinsEnabled). */
@@ -6362,6 +6366,16 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         { hasOlderEvents: hasOlderOutsideWindow || hasOlderHistory },
       );
     }
+    const activeLoadForCurrent = tsLocateLoadAttemptRef.current
+      && tsLocateLoadAttemptRef.current.requestId === requestId
+      && tsLocateLoadAttemptRef.current.sessionScope === sessionScope
+      ? tsLocateLoadAttemptRef.current
+      : null;
+    if (!normalizedEventId && activeLoadForCurrent?.status === 'loading') {
+      // Do not prematurely latch onto a fragment merged by another request or
+      // concurrent update while this timestamp-only request's own context load is in flight.
+      return undefined;
+    }
     const locateKey = anchorTarget?.eventId ?? anchorTarget?.itemKey ?? normalizedEventId;
     if (!locateKey) {
       if (loading) return undefined;
@@ -6418,7 +6432,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
             setPendingDeliverableLocate((cur) => (cur?.requestId === requestId ? null : cur));
             showDeliverableNotice(t('deliverables.locateFailed'), 'error');
           };
-          const promise = Promise.resolve().then(() => onLoadMessageContext(null, anchorTs));
+          const promise = Promise.resolve().then(() => onLoadMessageContext(null, anchorTs, { shouldCommit: isCurrent }));
           tsLocateLoadAttemptRef.current = {
             requestId,
             sessionScope,

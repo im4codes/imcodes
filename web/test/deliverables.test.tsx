@@ -2799,16 +2799,35 @@ describe('ChatView deliverable entry-point integration', () => {
     await waitFor(() => expect(onLoadMessageContext).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(peekPendingDeliverableSourceJump()).toBeNull());
 
-    // 3. Start A, replace with B before A settles -> A settling false must NOT clear B; B locates cleanly.
+    // 3. Start A, replace with B before A settles -> A succeeds FIRST (merging replyA@1500 within 1500ms of B@2200)
+    //    -> B must NOT prematurely highlight A; B must wait for its own load and then highlight evt_fb!
     await clickJump('del_race_a');
     await waitFor(() => expect(pendingCalls).toHaveLength(3));
     await clickJump('del_race_b');
     await waitFor(() => expect(pendingCalls).toHaveLength(4));
     expect(pendingCalls[3]!.ts).toBe(2_200);
-    pendingCalls[2]!.resolve(false);
-    // B must still resolve and highlight evt_fb when its own load succeeds.
+    // Simulate A's fragment landing before B resolves: replyA@1500 is inside 2200-1500 tolerance!
+    const oldTurnA: TimelineEvent[] = [
+      { eventId: 'evt_ua', type: 'user.message', ts: 1_000, source: 'user', confidence: 'high', payload: { text: 'Ask A' } },
+      { eventId: 'evt_fa', type: 'assistant.text', ts: 1_500, source: 'daemon', confidence: 'high', payload: { text: 'Answer A' } },
+    ];
     view.rerender(h(ChatView, {
-      events: [...oldTurnB, ...recent],
+      events: [...oldTurnA, ...recent],
+      loading: false,
+      visible: true,
+      sessionId: 'deck_demo_brain',
+      serverId: 'srv_1',
+      workdir: '/project',
+      messagePinsEnabled: true,
+      hasOlderHistory: true,
+      onLoadMessageContext,
+    }));
+    pendingCalls[2]!.resolve(true);
+    await Promise.resolve();
+    expect(view.container.querySelector('[data-event-id="evt_fa"]')?.classList.contains('chat-pin-located')).toBe(false);
+    // Now B completes and highlights evt_fb only.
+    view.rerender(h(ChatView, {
+      events: [...oldTurnA, ...oldTurnB, ...recent],
       loading: false,
       visible: true,
       sessionId: 'deck_demo_brain',
@@ -2822,6 +2841,7 @@ describe('ChatView deliverable entry-point integration', () => {
     await waitFor(() => {
       expect(view.container.querySelector('[data-event-id="evt_fb"]')?.classList.contains('chat-pin-located')).toBe(true);
     }, { timeout: 2_000 });
+    expect(view.container.querySelector('[data-event-id="evt_fa"]')?.classList.contains('chat-pin-located')).toBe(false);
     expect(peekPendingDeliverableSourceJump()).toBeNull();
   });
 

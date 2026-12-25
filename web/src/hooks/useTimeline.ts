@@ -3207,7 +3207,11 @@ export interface UseTimelineResult {
   /** Load a bounded window around a PostgreSQL-pinned message into the local
    * timeline, so ChatView can reveal and scroll to an event older than the
    * current in-memory tail. */
-  loadMessageContext: (eventId: string | null, eventTs: number) => Promise<boolean>;
+  loadMessageContext: (
+    eventId: string | null,
+    eventTs: number,
+    options?: { shouldCommit?: () => boolean },
+  ) => Promise<boolean>;
 }
 
 export interface UseTimelineOptions {
@@ -5992,7 +5996,11 @@ export function useTimeline(
     settleOptimisticByTimelineProgress,
   ]);
 
-  const loadMessageContext = useCallback(async (eventId: string | null, eventTs: number): Promise<boolean> => {
+  const loadMessageContext = useCallback(async (
+    eventId: string | null,
+    eventTs: number,
+    options?: { shouldCommit?: () => boolean },
+  ): Promise<boolean> => {
     const normalizedEventId = typeof eventId === 'string' && eventId.trim().length > 0 ? eventId.trim() : null;
     if (!serverId || !sessionId || disableHistory || !Number.isFinite(eventTs) || eventTs <= 0) return false;
     if (normalizedEventId && eventsRef.current.some((event) => event.eventId === normalizedEventId)) return true;
@@ -6083,21 +6091,27 @@ export function useTimeline(
           ? Math.min(turnStartIdx, Math.max(0, preceding.length - MESSAGE_PIN_LIMITS.CONTEXT_EVENTS_BEFORE))
           : Math.max(0, preceding.length - MESSAGE_PIN_LIMITS.CONTEXT_EVENTS_BEFORE);
         const precedingSlice = preceding.slice(beforeSliceStart);
-        const hasPrecedingQualifiedReply = precedingSlice.some(
+        // Check tolerance candidates strictly within the owning turn (after turnStartIdx)
+        // so an earlier turn's reply inside precedingSlice never terminates lookup early.
+        const ownTurnPreceding = turnStartIdx >= 0 ? preceding.slice(turnStartIdx) : precedingSlice;
+        const hasPrecedingQualifiedReply = ownTurnPreceding.some(
           (ev) => ev.ts >= minCandidateTs && isQualifiedDeliverableReplyEvent(ev),
         );
 
         const collectedFollowing: TimelineEvent[] = [];
-        const seenFollowingIds = new Set<string>();
+        // Seed with preceding eventIds so an owning user.message at the exact same
+        // millisecond as eventTs is never misread as the NEXT turn boundary.
+        const seenFollowingIds = new Set<string>(preceding.map((ev) => ev.eventId));
         let foundQualifiedReply = hasPrecedingQualifiedReply;
         let hitTurnBoundary = false;
+        let hitBudgetCap = false;
 
         if (!foundQualifiedReply) {
           let cursorAfterTs = Math.max(0, eventTs - 1);
           let spanMs = 60_000;
           let emptyLowerSpanMs = 0;
           let overflowingUpperSpanMs: number | null = null;
-          for (let req = 0; req < MAX_TS_CONTEXT_PAGES && collectedFollowing.length < MAX_TS_CONTEXT_EVENTS; req += 1) {
+          for (let req = 0; req < MAX_TS_CONTEXT_PAGES && !hitBudgetCap; req += 1) {
             const beforeTs = Math.min(newestUsefulTs, cursorAfterTs + spanMs + 1);
             const afterResult = await fetchTimelineHistoryHttp(serverId, sessionId, {
               afterTs: cursorAfterTs,
@@ -6107,11 +6121,20 @@ export function useTimeline(
               ...accountScopeOpts,
             });
             if (cacheKeyRef.current !== requestedKey || !afterResult) return false;
+            if (options?.shouldCommit && !options.shouldCommit()) return false;
             const inWindow = afterResult.events
               .filter(isTimelineHistoryEvent)
               .sort((a, b) => a.ts - b.ts);
             if (afterResult.hasMore) {
               overflowingUpperSpanMs = spanMs;
+              const pageMinTs = inWindow.length > 0 ? inWindow[0]!.ts : Number.POSITIVE_INFINITY;
+              const directJumpSpan = pageMinTs > cursorAfterTs && pageMinTs - cursorAfterTs < spanMs
+                ? Math.max(1, pageMinTs - cursorAfterTs)
+                : null;
+              if (directJumpSpan !== null && directJumpSpan > emptyLowerSpanMs) {
+                spanMs = directJumpSpan;
+                continue;
+              }
               if (overflowingUpperSpanMs - emptyLowerSpanMs <= 1) break;
               spanMs = Math.max(
                 emptyLowerSpanMs + 1,
@@ -6127,19 +6150,26 @@ export function useTimeline(
                 hitTurnBoundary = true;
                 break;
               }
-              if (collectedFollowing.length < MAX_TS_CONTEXT_EVENTS) {
-                collectedFollowing.push(ev);
+              if (collectedFollowing.length >= MAX_TS_CONTEXT_EVENTS) {
+                hitBudgetCap = true;
+                break;
               }
+              collectedFollowing.push(ev);
               if (isQualifiedDeliverableReplyEvent(ev)) {
                 foundQualifiedReply = true;
                 break;
               }
             }
-            if (foundQualifiedReply || hitTurnBoundary || beforeTs >= newestUsefulTs) break;
-            if (overflowingUpperSpanMs !== null) {
+            if (foundQualifiedReply || hitTurnBoundary || hitBudgetCap || beforeTs >= newestUsefulTs) break;
+            if (inWindow.length > 0) {
+              // Contiguous non-truncated prefix received: advance cursor immediately and reset span.
+              cursorAfterTs = Math.max(cursorAfterTs, beforeTs - 2);
+              emptyLowerSpanMs = 0;
+              overflowingUpperSpanMs = null;
+              spanMs = Math.min(newestUsefulTs - cursorAfterTs, Math.max(60_000, spanMs * 2));
+            } else if (overflowingUpperSpanMs !== null) {
               emptyLowerSpanMs = spanMs;
               if (overflowingUpperSpanMs - emptyLowerSpanMs <= 1) {
-                // Advance past the dense slice we just consumed rather than stalling.
                 cursorAfterTs = Math.max(cursorAfterTs, beforeTs - 2);
                 emptyLowerSpanMs = 0;
                 overflowingUpperSpanMs = null;
@@ -6147,10 +6177,6 @@ export function useTimeline(
               } else {
                 spanMs = Math.floor((emptyLowerSpanMs + overflowingUpperSpanMs) / 2);
               }
-            } else if (inWindow.length > 0) {
-              cursorAfterTs = Math.max(cursorAfterTs, beforeTs - 2);
-              emptyLowerSpanMs = 0;
-              spanMs = Math.min(newestUsefulTs - cursorAfterTs, Math.max(60_000, spanMs * 2));
             } else {
               emptyLowerSpanMs = spanMs;
               spanMs = Math.min(
@@ -6162,7 +6188,7 @@ export function useTimeline(
         }
 
         if (cacheKeyRef.current !== requestedKey) return false;
-        if (!foundQualifiedReply) return false;
+        if (!foundQualifiedReply || hitBudgetCap) return false;
 
         const seenIds = new Set<string>();
         context = [];
@@ -6173,6 +6199,7 @@ export function useTimeline(
         }
         if (context.length === 0) return false;
       }
+      if (options?.shouldCommit && !options.shouldCommit()) return false;
       // A normal expanded timeline retains the newest MAX_HISTORY_EVENTS. An
       // old pin can sit before every one of those rows, so a normal bounded
       // merge would immediately trim the just-loaded anchor back out. Keep
