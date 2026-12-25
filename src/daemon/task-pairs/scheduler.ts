@@ -60,7 +60,7 @@ import {
 import { TaskPairWriteConflictError, getTaskPairStore, type StoredTaskPair, type TaskPairLiveness } from './store.js';
 import { emitSchedulingTimelineEvent } from './suspension.js';
 import { resolveDependencyBase } from './dependency-base.js';
-import { taskPairProjectRoot } from './workspace.js';
+import { queuedWorktreeNeedsBaseReverify, taskPairProjectRoot } from './workspace.js';
 import { taskPairDecisionRevision, isTaskPairMissingExplanation, taskPairMissingExplanationKey } from './decision-context.js';
 import { isPairsEngineProject, projectBrainSession, projectOfSession, resolveTaskPairMaxConcurrency } from './engine.js';
 import { getCachedNonDeveloperMode } from '../supervisor-defaults-cache.js';
@@ -2665,7 +2665,7 @@ export class TaskPairAutomation implements TaskPairScheduler {
       // retrying cleanly on failure) without ever exposing a working-without-
       // workspace state.
       const needsAsyncWorkspace = pair.workspaceKind !== TASK_PAIR_WORKSPACE_NONE
-        && (!pair.workspace || pair.workspace.status !== 'active');
+        && (!pair.workspace || pair.workspace.status !== 'active' || queuedWorktreeNeedsBaseReverify(pair));
       let prepared: Awaited<ReturnType<typeof taskPairService.prepareWorkspace>> = { ok: true, workspace: pair.workspace };
       if (needsAsyncWorkspace) {
         prepared = await taskPairService.prepareWorkspace(project, pair.taskId, { executor, auditor });

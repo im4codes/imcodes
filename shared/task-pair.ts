@@ -1879,6 +1879,8 @@ export interface TaskPairWorkspace {
   workingDir?: string;
   /** Base commit (worktrees only). */
   base?: string;
+  /** True while an uncommitted freshly-created worktree still awaits re-verification before DISPATCH. */
+  pendingDispatchReverify?: boolean;
   /** Branch name when the workspace has one. */
   branch?: string;
   /** Most recently observed commit, refreshed by markers/heartbeats. */

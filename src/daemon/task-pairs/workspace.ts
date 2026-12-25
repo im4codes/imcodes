@@ -36,6 +36,7 @@ import {
   TASK_PAIR_WORKS_DIR,
   TASK_PAIR_WORKS_ROOT_ENV,
   TASK_PAIR_WORKTREE_PREFIX,
+  sameTaskPairCommit,
   type TaskPairNonGitInfo,
   type TaskPairState,
   type TaskPairWorkspaceKind,
@@ -365,6 +366,20 @@ function defaultProjectRoot(pair: TaskPairState): string | undefined {
 }
 
 /** The project directory of a pair: where kept deliverables go. */
+/**
+ * True when a queued, not-yet-dispatched worktree still needs live dependency/base
+ * re-verification (either marked `pendingDispatchReverify`, or its recorded base
+ * no longer matches the pair's `requestedBaseCommit` / `resolvedDependencyBase`).
+ */
+export function queuedWorktreeNeedsBaseReverify(pair: TaskPairState): boolean {
+  if (pair.status !== 'queued' || pair.workspace?.kind !== 'worktree' || pair.workspace.status !== 'active') return false;
+  if (pair.workspace.pendingDispatchReverify === true) return true;
+  if (pair.requestedBaseCommit && (!pair.workspace.base || !sameTaskPairCommit(pair.workspace.base, pair.requestedBaseCommit))) return true;
+  const depBase = pair.scheduling?.resolvedDependencyBase;
+  if (depBase && (!pair.workspace.base || !sameTaskPairCommit(pair.workspace.base, depBase))) return true;
+  return false;
+}
+
 export function taskPairProjectRoot(pair: TaskPairState, deps: TaskPairWorkspaceDeps = testDeps ?? {}): string | undefined {
   return (deps.projectRootOf ?? defaultProjectRoot)(pair);
 }
@@ -458,8 +473,10 @@ export async function provisionTaskPairWorkspace(
       ? { ...scratch, nonGit: pair.workspace.nonGit, workingDir: pair.workspace.nonGit.projectRoot }
       : { ...scratch, nonGit: pair.workspace.nonGit };
   }
+  const isPendingReverify = queuedWorktreeNeedsBaseReverify(pair);
   const requiresGitBase = Boolean(
-    pair.requestedBaseCommit
+    isPendingReverify
+    || pair.requestedBaseCommit
     || pair.scheduling?.resolvedDependencyBase
     || pair.scheduling?.resolvedDependencySources?.some((src) => !src.dismissed && (src.worktree || src.head)),
   );
@@ -509,10 +526,13 @@ export async function provisionTaskPairWorkspace(
     }
   }
   const assignmentId = taskPairWorktreeName(pair.taskId);
+  const revisionPair: TaskPairState = isPendingReverify
+    ? { ...pair, workspace: undefined, material: undefined }
+    : pair;
   const resolved = await resolveWorkspaceRebuildRevision(
     project,
     projectRoot,
-    pair,
+    revisionPair,
     deps.probeGitWorkTree ? { probeGitWorkTree: deps.probeGitWorkTree } : undefined,
   );
   if (!resolved.ok) {
@@ -522,6 +542,62 @@ export async function provisionTaskPairWorkspace(
     return { ok: false, detail: resolved.detail, dependencyBlocked: true };
   }
   const repoPath = resolveSupervisionAssignmentWorktree({ sessionName: pair.executor, assignmentId, env: deps.env });
+  // For an undelivered worktree created before a pause or dependency change,
+  // either reuse it in place (clean and already at the newly verified base) or
+  // safely remove and recreate it (clean, unlocked, zero extra commits). Never
+  // discard local edits, untracked files, or commits.
+  if (isPendingReverify && pair.workspace) {
+    const existingWt = pair.workspace.path;
+    const existingPresent = await lstat(existingWt).catch(() => undefined);
+    if (existingPresent) {
+      const inspection = deps.inspectGit
+        ? await deps.inspectGit(existingWt)
+        : await inspectSupervisionGitWorktree(existingWt, {
+          cache: deps.branchPatchCache,
+          skipRemoteCheck: true,
+        });
+      if (!inspection.ok || inspection.locked || inspection.dirty || inspection.untracked) {
+        return {
+          ok: false,
+          detail: `pending worktree ${existingWt} has local changes, is locked, or is unreadable; refusing to replace it for updated base ${resolved.revision}`,
+          dependencyBlocked: true,
+        };
+      }
+      const existingHead = await resolveCommit(existingWt, 'HEAD');
+      const existingBase = pair.workspace.base ? await resolveCommit(projectRoot, pair.workspace.base) : undefined;
+      if (existingWt === repoPath && existingHead === resolved.revision && existingBase === resolved.revision) {
+        const branch = await gitBranch(existingWt);
+        return {
+          ok: true,
+          kind: 'worktree',
+          path: existingWt,
+          base: resolved.revision,
+          source: resolved.source,
+          ...(branch ? { branch } : {}),
+          ...(nonGit ? { nonGit } : {}),
+          ...(brainNotice ? { brainNotice } : {}),
+          ...(resolved.dependencyUpdate ? { dependencyUpdate: resolved.dependencyUpdate } : {}),
+        };
+      }
+      if (!existingHead || !existingBase || existingHead !== existingBase) {
+        return {
+          ok: false,
+          detail: `pending worktree ${existingWt} has commits beyond its original base; refusing to replace it for updated base ${resolved.revision}`,
+          dependencyBlocked: true,
+        };
+      }
+      if (!(await removeRegisteredGitWorktree(inspection, existingWt))) {
+        return {
+          ok: false,
+          detail: `could not safely remove stale pending worktree ${existingWt} before re-provisioning at ${resolved.revision}`,
+          dependencyBlocked: true,
+        };
+      }
+      await rm(dirname(existingWt), { recursive: true, force: true }).catch(() => undefined);
+    } else {
+      await pruneStaleWorktreeRegistration(projectRoot, existingWt);
+    }
+  }
   if (!(await lstat(repoPath).catch(() => undefined))) await pruneStaleWorktreeRegistration(projectRoot, repoPath);
   const result = await ensureSupervisionAssignmentWorktree({
     projectRoot, sessionName: pair.executor, assignmentId, baseRevision: resolved.revision, worktreePath: repoPath, env: deps.env,

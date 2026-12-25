@@ -125,6 +125,7 @@ import {
   gitBranch as gitBranchOf,
   listTaskPairSiblingWorktrees,
   provisionTaskPairWorkspace,
+  queuedWorktreeNeedsBaseReverify,
   releaseTaskPairWorkspace,
   rehomeTaskPairWorkspace,
   type TaskPairDependencyUpdate,
@@ -1190,7 +1191,9 @@ export class TaskPairService {
         && transition.toStatus !== undefined
         && !isTerminalTaskPairStatus(transition.toStatus);
       const workspace = transition.pair.workspace;
-      const applyPreparedWorkspace = Boolean(input.preparedWorkspace && (!workspace || workspace.status === 'removed'));
+      const applyPreparedWorkspace = Boolean(
+        input.preparedWorkspace && (!workspace || workspace.status === 'removed' || queuedWorktreeNeedsBaseReverify(transition.pair.status === 'working' && existing ? existing.state : transition.pair)),
+      );
       const withPrepared = applyPreparedWorkspace
         ? { ...transition.pair, workspace: input.preparedWorkspace! }
         : transition.pair;
@@ -2506,17 +2509,20 @@ export class TaskPairService {
       return { ok: true, workspace: undefined };
     }
     if (candidate.workspace && candidate.workspace.status !== 'removed') {
-      if (candidate.workspace.status === 'active') {
+      const needsReverify = queuedWorktreeNeedsBaseReverify(candidate);
+      if (candidate.workspace.status === 'active' && !needsReverify) {
         return { ok: true, workspace: candidate.workspace };
       }
-      const workspace: TaskPairWorkspace = { ...candidate.workspace, status: 'active' };
-      delete workspace.endedAt;
-      delete workspace.keptReason;
-      delete workspace.strippedAt;
-      return {
-        ok: true,
-        workspace,
-      };
+      if (!needsReverify) {
+        const workspace: TaskPairWorkspace = { ...candidate.workspace, status: 'active' };
+        delete workspace.endedAt;
+        delete workspace.keptReason;
+        delete workspace.strippedAt;
+        return {
+          ok: true,
+          workspace,
+        };
+      }
     }
     await this.checkDiskPressure(Date.now(), { force: true, waitMs: DISK_PREFLIGHT_WAIT_MS }).catch(() => undefined);
     const provision = await provisionTaskPairWorkspace(project, candidate).catch((error: unknown) => ({
@@ -2565,7 +2571,7 @@ export class TaskPairService {
   reconcileUncommittedWorkspace(
     project: string,
     taskId: string,
-    prepared: { ok: true; workspace?: TaskPairWorkspace; created?: boolean },
+    prepared: { ok: true; workspace?: TaskPairWorkspace; created?: boolean; dependencyUpdate?: TaskPairDependencyUpdate },
     now: number,
   ): void {
     if (!prepared.created || !prepared.workspace) return;
@@ -2583,12 +2589,36 @@ export class TaskPairService {
             { project, taskId, existingPath: existing.path, uncommittedPath: prepared.workspace.path },
             'task-pair: uncommitted workspace differs from already-adopted workspace; leaving both untouched',
           );
+          return;
+        }
+        if (existing.pendingDispatchReverify && isTerminalTaskPairStatus(fresh.state.status)) {
+          try {
+            store.savePair(
+              project,
+              { ...fresh.state, workspace: { ...existing, status: 'ended', endedAt: now, pendingDispatchReverify: undefined } },
+              { expectedRevision: fresh.revision },
+            );
+            return;
+          } catch {
+            continue;
+          }
         }
         return;
       }
+      const needsReverify = prepared.workspace.kind === 'worktree' && Boolean(
+        prepared.dependencyUpdate
+        || fresh.state.requestedBaseCommit
+        || fresh.state.scheduling?.dependsOn.length
+        || fresh.state.scheduling?.resolvedDependencyBase
+        || fresh.state.scheduling?.resolvedDependencySources?.length,
+      );
       const workspace: TaskPairWorkspace = isTerminalTaskPairStatus(fresh.state.status)
-        ? { ...prepared.workspace, status: 'ended', endedAt: now }
-        : { ...prepared.workspace, status: 'active' };
+        ? { ...prepared.workspace, status: 'ended', endedAt: now, pendingDispatchReverify: undefined }
+        : {
+            ...prepared.workspace,
+            status: 'active',
+            ...(needsReverify ? { pendingDispatchReverify: true } : {}),
+          };
       try {
         store.savePair(project, { ...fresh.state, workspace }, { expectedRevision: fresh.revision });
         return;

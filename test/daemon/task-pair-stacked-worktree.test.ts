@@ -784,6 +784,217 @@ describe('task-pairs stacked worktree dependency base resolution', () => {
     }
   });
 
+  it('preserves dependencyUpdate and re-verifies pending worktree after manual pause during prepareWorkspace', async () => {
+    const repo = makeTempDir('intr-manual');
+    const stateDir = makeTempDir('intr-manual-state');
+    cleanupDirs.push(repo, stateDir);
+    const { devHead } = initRepo(repo);
+    const headA = makeCommitOnDetached(repo, devHead, 'a.txt', 'from A\n', 'feat: A');
+    const env = { ...process.env, IMCODES_STATE_DIR: stateDir };
+
+    const store = getTaskPairStore();
+    store.savePair(TEST_PROJECT, makePair({
+      taskId: 'tsk_intr_up',
+      title: 'Upstream A',
+      status: 'done',
+      workspace: { kind: 'worktree', path: join(stateDir, 'wt-intr-up'), base: devHead, lastHead: headA, createdAt: 1, status: 'ended' },
+      material: { head: headA, base: devHead, at: 1 },
+    }));
+    store.savePair(TEST_PROJECT, makePair({
+      taskId: 'tsk_intr_man',
+      title: 'Interrupted manual',
+      status: 'queued',
+      brief: 'Build on A after manual pause',
+      scheduling: {
+        epoch: 1,
+        manual: false,
+        dependsOn: [],
+        since: 2,
+        writer: 'daemon',
+        resolvedDependencySources: [{ taskId: 'tsk_intr_up', title: 'Upstream A', head: headA, integrated: true }],
+      },
+    }));
+
+    let pausedOnce = false;
+    setTaskPairWorkspaceDepsForTests({
+      env,
+      projectRootOf: () => repo,
+      probeGitWorkTree: async () => {
+        if (!pausedOnce) {
+          pausedOnce = true;
+          pausePair(TEST_PROJECT, 'tsk_intr_man', TEST_BRAIN, 'manual', undefined, 'hold');
+        }
+        return 'git';
+      },
+    });
+
+    const sent: Array<{ target: string; text: string; messageId: string }> = [];
+    delivery.setTaskPairDeliveryDepsForTests({
+      send: async (target, text, messageId) => {
+        sent.push({ target, text, messageId });
+      },
+    });
+
+    const automation = new TaskPairAutomation({ isBusy: () => false });
+    await automation.runQueue(TEST_PROJECT, TEST_BRAIN);
+
+    const mid = store.getPair(TEST_PROJECT, 'tsk_intr_man')!.state;
+    expect(mid.status).toBe('queued');
+    expect(mid.scheduling?.manual).toBe(true);
+    expect(mid.workspace?.pendingDispatchReverify).toBe(true);
+    expect(mid.workspace?.base).toBe(headA);
+
+    resumePair(TEST_PROJECT, 'tsk_intr_man', TEST_BRAIN);
+    await automation.reconcileSuspensions();
+
+    const after = store.getPair(TEST_PROJECT, 'tsk_intr_man')!.state;
+    expect(after.status).toBe('working');
+    expect(after.workspace?.pendingDispatchReverify).toBeUndefined();
+    expect(after.workspace?.base).toBe(headA);
+    expect(git(after.workspace!.path, 'rev-parse', 'HEAD')).toBe(headA);
+    expect(after.scheduling?.resolvedDependencyBase).toBe(headA);
+    expect(after.scheduling?.resolvedDependencySources).toEqual([
+      expect.objectContaining({ taskId: 'tsk_intr_up', head: headA, integrated: false }),
+    ]);
+    const execMsg = sent.find((m) => m.target === TEST_EXEC && m.messageId.includes(':dispatch:'));
+    expect(execMsg?.text).toContain(`Workspace stacked on upstream tsk_intr_up (${headA.slice(0, 12)}); base=${headA}.`);
+  });
+
+  it('replaces clean pending worktree when dependencies change during prepareWorkspace and refuses to discard dirty edits', async () => {
+    const repo = makeTempDir('intr-dep');
+    const stateDir = makeTempDir('intr-dep-state');
+    cleanupDirs.push(repo, stateDir);
+    const { devHead } = initRepo(repo);
+    const headA = makeCommitOnDetached(repo, devHead, 'a.txt', 'from A\n', 'feat: A');
+    const headC = makeCommitOnDetached(repo, headA, 'c.txt', 'from C\n', 'feat: C');
+    const env = { ...process.env, IMCODES_STATE_DIR: stateDir };
+
+    const store = getTaskPairStore();
+    store.savePair(TEST_PROJECT, makePair({
+      taskId: 'tsk_intr_a',
+      title: 'Upstream A',
+      status: 'done',
+      workspace: { kind: 'worktree', path: join(stateDir, 'wt-intr-a'), base: devHead, lastHead: headA, createdAt: 1, status: 'ended' },
+      material: { head: headA, base: devHead, at: 1 },
+    }));
+    store.savePair(TEST_PROJECT, makePair({
+      taskId: 'tsk_intr_c',
+      title: 'Successor C',
+      status: 'working',
+      executor: 'deck_e2e_stack_w5',
+      auditor: 'deck_e2e_stack_w6',
+      workspace: { kind: 'worktree', path: join(stateDir, 'wt-intr-c'), base: headA, lastHead: headC, createdAt: 2, status: 'active' },
+    }));
+    store.savePair(TEST_PROJECT, makePair({
+      taskId: 'tsk_intr_dep',
+      title: 'Interrupted dep change',
+      status: 'queued',
+      brief: 'Build on latest upstream',
+      scheduling: {
+        epoch: 1,
+        manual: false,
+        dependsOn: [],
+        since: 3,
+        writer: 'daemon',
+        resolvedDependencyBase: headA,
+        resolvedDependencySources: [{ taskId: 'tsk_intr_a', title: 'Upstream A', head: headA, integrated: false }],
+      },
+    }));
+
+    let repointed = false;
+    setTaskPairWorkspaceDepsForTests({
+      env,
+      projectRootOf: () => repo,
+      probeGitWorkTree: async () => {
+        if (!repointed) {
+          repointed = true;
+          pausePair(TEST_PROJECT, 'tsk_intr_dep', TEST_BRAIN, 'dependencies', ['tsk_intr_c'], 'switch to C');
+        }
+        return 'git';
+      },
+    });
+
+    const sent: Array<{ target: string; text: string; messageId: string }> = [];
+    delivery.setTaskPairDeliveryDepsForTests({
+      send: async (target, text, messageId) => {
+        sent.push({ target, text, messageId });
+      },
+    });
+
+    const automation = new TaskPairAutomation({ isBusy: () => false });
+    await automation.runQueue(TEST_PROJECT, TEST_BRAIN);
+
+    const mid = store.getPair(TEST_PROJECT, 'tsk_intr_dep')!.state;
+    expect(mid.status).toBe('queued');
+    expect(mid.scheduling?.dependsOn).toEqual(['tsk_intr_c']);
+    expect(mid.workspace?.pendingDispatchReverify).toBe(true);
+    expect(mid.workspace?.base).toBe(headA);
+
+    // Finish C, then reconcileSuspensions -> unlocks B with C and replaces the clean pending A worktree with C!
+    const upCStored = store.getPair(TEST_PROJECT, 'tsk_intr_c')!;
+    const upC = upCStored.state;
+    store.savePair(TEST_PROJECT, {
+      ...upC,
+      status: 'done',
+      material: { head: headC, base: headA, at: 4 },
+      workspace: { ...upC.workspace!, status: 'ended', lastHead: headC },
+    }, { expectedRevision: upCStored.revision });
+    await automation.reconcileSuspensions();
+
+    const after = store.getPair(TEST_PROJECT, 'tsk_intr_dep')!.state;
+    expect(after.status).toBe('working');
+    expect(after.workspace?.pendingDispatchReverify).toBeUndefined();
+    expect(after.workspace?.base).toBe(headC);
+    expect(git(after.workspace!.path, 'rev-parse', 'HEAD')).toBe(headC);
+    expect(existsSync(join(after.workspace!.path, 'c.txt'))).toBe(true);
+    const meta = JSON.parse(readFileSync(join(dirname(after.workspace!.path), 'metadata.json'), 'utf8')) as { baseRevision: string };
+    expect(meta.baseRevision).toBe(headC);
+    expect(after.scheduling?.resolvedDependencyBase).toBe(headC);
+    expect(after.scheduling?.resolvedDependencySources).toEqual([
+      expect.objectContaining({ taskId: 'tsk_intr_c', head: headC, integrated: false }),
+    ]);
+    const execMsg = sent.find((m) => m.target === TEST_EXEC && m.messageId.includes(':dispatch:'));
+    expect(execMsg?.text).toContain(`Workspace stacked on upstream tsk_intr_c (${headC.slice(0, 12)}); base=${headC}.`);
+
+    // Safety check: dirty pending worktree MUST NOT be replaced or wiped.
+    const dirtyPair = makePair({
+      taskId: 'tsk_dirty_pending',
+      status: 'queued',
+      executor: 'deck_e2e_stack_w7',
+      auditor: 'deck_e2e_stack_w8',
+      scheduling: {
+        epoch: 1,
+        manual: false,
+        dependsOn: [],
+        since: 5,
+        writer: 'daemon',
+        resolvedDependencyBase: headA,
+        resolvedDependencySources: [{ taskId: 'tsk_intr_a', head: headA, integrated: false }],
+      },
+    });
+    const dirtyProv = await provisionTaskPairWorkspace(TEST_PROJECT, dirtyPair, { env, projectRootOf: () => repo });
+    expect(dirtyProv.ok).toBe(true);
+    if (!dirtyProv.ok) return;
+    const dirtyFile = join(dirtyProv.path, 'keep-me.txt');
+    writeFileSync(dirtyFile, 'do not lose\n');
+    store.savePair(TEST_PROJECT, {
+      ...dirtyPair,
+      workspace: { kind: 'worktree', path: dirtyProv.path, base: headA, createdAt: 5, status: 'active', pendingDispatchReverify: true },
+      scheduling: {
+        ...dirtyPair.scheduling!,
+        resolvedDependencyBase: headC,
+        resolvedDependencySources: [{ taskId: 'tsk_intr_c', head: headC, integrated: false }],
+      },
+    });
+
+    await automation.runQueue(TEST_PROJECT, TEST_BRAIN);
+    const dirtyAfter = store.getPair(TEST_PROJECT, 'tsk_dirty_pending')!.state;
+    expect(dirtyAfter.status).toBe('queued');
+    expect(dirtyAfter.workspace?.pendingDispatchReverify).toBe(true);
+    expect(readFileSync(dirtyFile, 'utf8')).toBe('do not lose\n');
+    expect(sent.some((m) => m.target === TEST_BRAIN && m.messageId.includes('tsk_dirty_pending') && m.messageId.includes(TASK_PAIR_DEPENDENCY_BLOCKED_REASON))).toBe(true);
+  });
+
   it('keeps pair queued and sends deduplicated Brain notice through real wake guard when runQueue hits dependencyBlocked', async () => {
     const repo = makeTempDir('runqueue-blocked');
     const stateDir = makeTempDir('runqueue-blocked-state');
