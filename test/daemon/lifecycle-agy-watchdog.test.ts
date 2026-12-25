@@ -25,6 +25,7 @@ const timelineEmitMock = vi.hoisted(() => vi.fn());
 const sessionRecordsRef = vi.hoisted(() => new Map<string, any>());
 const handoffSessionConversationMock = vi.hoisted(() => vi.fn());
 const stopGenRef = vi.hoisted(() => ({ value: 0 }));
+const resetTokenRef = vi.hoisted(() => ({ value: 1 }));
 
 vi.mock('../../src/daemon/timeline-store.js', () => ({
   timelineStore: {
@@ -63,6 +64,7 @@ vi.mock('../../src/daemon/command-handler.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../src/daemon/command-handler.js')>()),
   handoffSessionConversation: handoffSessionConversationMock,
   getSessionHandoffStopGeneration: () => stopGenRef.value,
+  isSessionResetTokenCurrent: (_name: string, token?: number) => token === undefined || token === resetTokenRef.value,
 }));
 
 const {
@@ -199,6 +201,7 @@ describe('agy stale active-turn watchdog', () => {
     resetAgyWatchdogStateForTests();
     sessionRecordsRef.clear();
     stopGenRef.value = 0;
+    resetTokenRef.value = 1;
     handoffSessionConversationMock.mockReset();
     handoffSessionConversationMock.mockResolvedValue(undefined);
     timelineEmitMock.mockReset();
@@ -1416,5 +1419,274 @@ describe('agy stale active-turn watchdog', () => {
       undefined,
       expect.objectContaining({ messageOrigin: CHAT_MESSAGE_ORIGINS.SYSTEM }),
     );
+  });
+
+  it('binds pending continuation retries to resetToken, runtimeEpoch, and targetRuntime so manual /clear or idle /handoff cannot be woken by stale watchdog retries', async () => {
+    const t0 = 1_701_000_000_000;
+    const baseRec = {
+      name: config.sessionKey,
+      projectName: 'agy_watchdog',
+      role: 'brain',
+      agentType: 'agy-sdk',
+      runtimeType: 'transport',
+      state: 'running',
+      projectDir: '/tmp/agy-wd',
+      sessionInstanceId: 'inst-bind-1',
+      runtimeEpoch: 'ep-1',
+    };
+    const makeIdle = () => ({
+      sending: false,
+      pendingCount: 0,
+      getDiagnosticSnapshot: () => ({
+        status: 'idle',
+        sending: false,
+        pendingCount: 0,
+        pendingVersion: 0,
+        activeDispatchCount: 0,
+        stalePendingRecoveryActive: false,
+        providerSessionBound: true,
+        lastActivityAt: t0,
+        lastActivityAgeMs: 0,
+        lastProviderOutputAt: t0,
+        lastProviderOutputAgeMs: 0,
+        providerOutputSilenceMs: 0,
+        unacknowledgedActiveAppendCount: 0,
+        oldestUnacknowledgedActiveAppendAt: null,
+        activityGeneration: 'session:bind:0',
+        blockingWorkCount: 0,
+        backgroundWorkCount: 0,
+        activeToolCount: 0,
+        busyReasons: [],
+      }),
+      send: vi.fn(() => 'sent' as const),
+      cancel: vi.fn(async () => undefined),
+    });
+    const makeStalled = (gen: string) => ({
+      getDiagnosticSnapshot: () => ({
+        status: 'streaming',
+        sending: true,
+        pendingCount: 0,
+        pendingVersion: 1,
+        activeDispatchCount: 1,
+        stalePendingRecoveryActive: false,
+        providerSessionBound: true,
+        lastActivityAt: t0,
+        lastActivityAgeMs: 720_000,
+        lastProviderOutputAt: t0,
+        lastProviderOutputAgeMs: 720_000,
+        providerOutputSilenceMs: 720_000,
+        unacknowledgedActiveAppendCount: 0,
+        oldestUnacknowledgedActiveAppendAt: null,
+        activityGeneration: gen,
+        blockingWorkCount: 0,
+        backgroundWorkCount: 0,
+        activeToolCount: 0,
+        busyReasons: [],
+      }),
+      requeueUnacknowledgedActiveAppendsFront: () => [],
+      send: vi.fn(() => 'sent' as const),
+      cancel: vi.fn(async () => undefined),
+    });
+
+    // 1) Manual /clear allocates new resetToken + rotates runtimeEpoch + swaps runtime (stopGeneration UNCHANGED) -> NO stale continue!
+    sessionRecordsRef.set(config.sessionKey, baseRec);
+    resetTokenRef.value = 10;
+    const oldTarget1 = makeIdle();
+    const afterClearRt = makeIdle();
+    runtimeRef.current = makeStalled('session:bind:1') as unknown as TransportSessionRuntime;
+    handoffSessionConversationMock.mockImplementationOnce(async (_r, _l, _t, opts) => {
+      sessionRecordsRef.set(config.sessionKey, { ...baseRec, runtimeEpoch: 'ep-1-new' });
+      runtimeRef.current = oldTarget1 as unknown as TransportSessionRuntime;
+      opts?.onOutcome?.({
+        status: 'continuation_failed',
+        error: new Error('send boom'),
+        resetToken: 10,
+        targetRuntimeEpoch: 'ep-1-new',
+        targetRuntime: oldTarget1,
+      });
+    });
+    expect(await recoverAgyStalledSession({ name: config.sessionKey, agentType: 'agy-sdk' }, t0)).toBe(false);
+
+    // User runs manual /clear (same sessionInstanceId, same stopGeneration, new resetToken & runtimeEpoch & runtime).
+    resetTokenRef.value = 11;
+    sessionRecordsRef.set(config.sessionKey, { ...baseRec, runtimeEpoch: 'ep-clear-2' });
+    runtimeRef.current = afterClearRt as unknown as TransportSessionRuntime;
+    expect(await recoverAgyStalledSession({ name: config.sessionKey, agentType: 'agy-sdk' }, t0 + 60_000)).toBe(false);
+    expect(afterClearRt.send).not.toHaveBeenCalled();
+    expect(oldTarget1.send).not.toHaveBeenCalled();
+
+    // 2) Epoch rotation alone (even if token mock stays unchanged) -> NO stale continue!
+    resetAgyWatchdogStateForTests();
+    resetTokenRef.value = 20;
+    sessionRecordsRef.set(config.sessionKey, baseRec);
+    const oldTarget2 = makeIdle();
+    const afterHandoffRt = makeIdle();
+    runtimeRef.current = makeStalled('session:bind:2') as unknown as TransportSessionRuntime;
+    handoffSessionConversationMock.mockImplementationOnce(async (_r, _l, _t, opts) => {
+      runtimeRef.current = oldTarget2 as unknown as TransportSessionRuntime;
+      opts?.onOutcome?.({
+        status: 'continuation_failed',
+        error: new Error('send boom'),
+        resetToken: 20,
+        targetRuntimeEpoch: 'ep-1',
+        targetRuntime: oldTarget2,
+      });
+    });
+    expect(await recoverAgyStalledSession({ name: config.sessionKey, agentType: 'agy-sdk' }, t0)).toBe(false);
+    sessionRecordsRef.set(config.sessionKey, { ...baseRec, runtimeEpoch: 'ep-manual-handoff' });
+    runtimeRef.current = afterHandoffRt as unknown as TransportSessionRuntime;
+    expect(await recoverAgyStalledSession({ name: config.sessionKey, agentType: 'agy-sdk' }, t0 + 60_000)).toBe(false);
+    expect(afterHandoffRt.send).not.toHaveBeenCalled();
+
+    // 3) Same resetToken + runtimeEpoch + targetRuntime object -> retries continuation once!
+    resetAgyWatchdogStateForTests();
+    resetTokenRef.value = 30;
+    sessionRecordsRef.set(config.sessionKey, baseRec);
+    const stableTarget = makeIdle();
+    runtimeRef.current = makeStalled('session:bind:3') as unknown as TransportSessionRuntime;
+    handoffSessionConversationMock.mockImplementationOnce(async (_r, _l, _t, opts) => {
+      runtimeRef.current = stableTarget as unknown as TransportSessionRuntime;
+      opts?.onOutcome?.({
+        status: 'continuation_failed',
+        error: new Error('send boom'),
+        resetToken: 30,
+        targetRuntimeEpoch: 'ep-1',
+        targetRuntime: stableTarget,
+      });
+    });
+    expect(await recoverAgyStalledSession({ name: config.sessionKey, agentType: 'agy-sdk' }, t0)).toBe(false);
+    expect(await recoverAgyStalledSession({ name: config.sessionKey, agentType: 'agy-sdk' }, t0 + 60_000)).toBe(true);
+    expect(stableTarget.send).toHaveBeenCalledTimes(1);
+  });
+
+  it('clears exhausted pending recoveries, clears stale relaunch when runtime reappears, and transitions missing-runtime continuation to relaunch', async () => {
+    const t0 = 1_701_050_000_000;
+    const baseRec = {
+      name: config.sessionKey,
+      projectName: 'agy_watchdog',
+      role: 'brain',
+      agentType: 'agy-sdk',
+      runtimeType: 'transport',
+      state: 'running',
+      projectDir: '/tmp/agy-wd',
+      sessionInstanceId: 'inst-term-1',
+      runtimeEpoch: 'ep-term-1',
+    };
+    const makeStalled = (gen: string) => ({
+      getDiagnosticSnapshot: () => ({
+        status: 'streaming',
+        sending: true,
+        pendingCount: 0,
+        pendingVersion: 1,
+        activeDispatchCount: 1,
+        stalePendingRecoveryActive: false,
+        providerSessionBound: true,
+        lastActivityAt: t0,
+        lastActivityAgeMs: 720_000,
+        lastProviderOutputAt: t0,
+        lastProviderOutputAgeMs: 720_000,
+        providerOutputSilenceMs: 720_000,
+        unacknowledgedActiveAppendCount: 0,
+        oldestUnacknowledgedActiveAppendAt: null,
+        activityGeneration: gen,
+        blockingWorkCount: 0,
+        backgroundWorkCount: 0,
+        activeToolCount: 0,
+        busyReasons: [],
+      }),
+      requeueUnacknowledgedActiveAppendsFront: () => [],
+      send: vi.fn(() => 'sent' as const),
+      cancel: vi.fn(async () => undefined),
+    });
+
+    // 1) failed_post_teardown exhausts 3 attempts -> pending cleared so a subsequent live runtime stalling is NOT blocked forever!
+    sessionRecordsRef.set(config.sessionKey, baseRec);
+    resetTokenRef.value = 1;
+    runtimeRef.current = makeStalled('session:term:1') as unknown as TransportSessionRuntime;
+    handoffSessionConversationMock
+      .mockImplementationOnce(async (_r, _l, _t, opts) => {
+        runtimeRef.current = undefined;
+        opts?.onOutcome?.({ status: 'failed_post_teardown', error: new Error('fail-1'), resetToken: 1 });
+      })
+      .mockImplementationOnce(async (_r, _l, _t, opts) => {
+        resetTokenRef.value = 2;
+        opts?.onOutcome?.({ status: 'failed_post_teardown', error: new Error('fail-2'), resetToken: 2 });
+      })
+      .mockImplementationOnce(async (_r, _l, _t, opts) => {
+        resetTokenRef.value = 3;
+        opts?.onOutcome?.({ status: 'failed_post_teardown', error: new Error('fail-3'), resetToken: 3 });
+      });
+
+    expect(await recoverAgyStalledSession({ name: config.sessionKey, agentType: 'agy-sdk' }, t0)).toBe(false);
+    expect(await recoverAgyStalledSession({ name: config.sessionKey, agentType: 'agy-sdk' }, t0 + 60_000)).toBe(false);
+    expect(await recoverAgyStalledSession({ name: config.sessionKey, agentType: 'agy-sdk' }, t0 + 120_000)).toBe(false);
+    expect(handoffSessionConversationMock).toHaveBeenCalledTimes(3);
+
+    // Later, a fresh runtime appears for the same sessionInstanceId and stalls -> normal watchdog proceeds unobstructed!
+    const recoveredRt = makeStalled('session:term:new-1');
+    runtimeRef.current = recoveredRt as unknown as TransportSessionRuntime;
+    handoffSessionConversationMock.mockImplementationOnce(async (_r, _l, _t, opts) => {
+      opts?.onOutcome?.({ status: 'completed' });
+    });
+    expect(await recoverAgyStalledSession({ name: config.sessionKey, agentType: 'agy-sdk' }, t0 + 31 * 60_000)).toBe(true);
+    expect(handoffSessionConversationMock).toHaveBeenCalledTimes(4);
+
+    // 2) Pending relaunch cleared immediately when a live runtime reappears externally -> normal stall detection recovers it!
+    resetAgyWatchdogStateForTests();
+    resetTokenRef.value = 4;
+    sessionRecordsRef.set(config.sessionKey, baseRec);
+    runtimeRef.current = makeStalled('session:term:2') as unknown as TransportSessionRuntime;
+    handoffSessionConversationMock.mockImplementationOnce(async (_r, _l, _t, opts) => {
+      runtimeRef.current = undefined;
+      opts?.onOutcome?.({ status: 'failed_post_teardown', error: new Error('init-fail'), resetToken: 4 });
+    });
+    expect(await recoverAgyStalledSession({ name: config.sessionKey, agentType: 'agy-sdk' }, t0)).toBe(false);
+
+    // External recovery brings up a new runtime for the same instance which stalls past threshold.
+    const externalRt = makeStalled('session:term:ext-1');
+    runtimeRef.current = externalRt as unknown as TransportSessionRuntime;
+    handoffSessionConversationMock.mockImplementationOnce(async (_r, _l, _t, opts) => {
+      opts?.onOutcome?.({ status: 'completed' });
+    });
+    // Even inside the 60s pending cooldown, reappeared runtime clears pending relaunch and runs normal watchdog!
+    expect(await recoverAgyStalledSession({ name: config.sessionKey, agentType: 'agy-sdk' }, t0 + 6 * 60_000)).toBe(true);
+    expect(handoffSessionConversationMock).toHaveBeenCalledTimes(6);
+
+    // 3) continuation_failed whose runtime disappears before next tick transitions to relaunch (inheriting attempts & cooldown) and succeeds!
+    resetAgyWatchdogStateForTests();
+    resetTokenRef.value = 5;
+    sessionRecordsRef.set(config.sessionKey, baseRec);
+    const vanishedTarget = {
+      sending: false,
+      pendingCount: 0,
+      send: vi.fn(() => 'sent' as const),
+      cancel: vi.fn(async () => undefined),
+    };
+    runtimeRef.current = makeStalled('session:term:3') as unknown as TransportSessionRuntime;
+    handoffSessionConversationMock
+      .mockImplementationOnce(async (_r, _l, _t, opts) => {
+        runtimeRef.current = vanishedTarget as unknown as TransportSessionRuntime;
+        opts?.onOutcome?.({
+          status: 'continuation_failed',
+          error: new Error('runtime dropped'),
+          resetToken: 5,
+          targetRuntimeEpoch: 'ep-term-1',
+          targetRuntime: vanishedTarget,
+        });
+      })
+      .mockImplementationOnce(async (_r, _l, _t, opts) => {
+        runtimeRef.current = makeStalled('session:term:rebuilt-1') as unknown as TransportSessionRuntime;
+        opts?.onOutcome?.({ status: 'completed' });
+      });
+
+    expect(await recoverAgyStalledSession({ name: config.sessionKey, agentType: 'agy-sdk' }, t0)).toBe(false);
+    // Runtime vanished before next tick.
+    runtimeRef.current = undefined;
+    // Still respects inherited 60s cooldown.
+    expect(await recoverAgyStalledSession({ name: config.sessionKey, agentType: 'agy-sdk' }, t0 + 30_000)).toBe(false);
+    expect(handoffSessionConversationMock).toHaveBeenCalledTimes(7);
+    // After cooldown, transitions continuation -> relaunch and rebuilds cleanly!
+    expect(await recoverAgyStalledSession({ name: config.sessionKey, agentType: 'agy-sdk' }, t0 + 60_000)).toBe(true);
+    expect(handoffSessionConversationMock).toHaveBeenCalledTimes(8);
   });
 });

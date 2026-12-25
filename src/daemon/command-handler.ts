@@ -1905,7 +1905,12 @@ async function dispatchHandoffAutoContinuation(opts: {
     if (isTransport) {
       const runtime = getTransportRuntime(sessionName);
       if (!runtime) {
-        throw new Error(`Transport runtime unavailable after handoff for ${sessionName}`);
+        logger.warn({ sessionName }, 'Transport runtime unavailable after handoff; requesting post-teardown relaunch recovery');
+        return {
+          status: 'failed_post_teardown',
+          error: new Error(`Transport runtime unavailable after handoff for ${sessionName}`),
+          resetToken: expectedResetToken,
+        };
       }
       timelineEmitter.emit(
         sessionName,
@@ -1965,7 +1970,18 @@ async function dispatchHandoffAutoContinuation(opts: {
   } catch (err) {
     logger.warn({ sessionName, err }, 'Auto-continuation after active /handoff failed; settling session idle');
     settleTerminalStateIfOwnerCurrent();
-    return { status: 'continuation_failed', error: err };
+    const liveRuntime = isTransport ? getTransportRuntime(sessionName) : undefined;
+    if (isTransport && !liveRuntime) {
+      return { status: 'failed_post_teardown', error: err, resetToken: expectedResetToken };
+    }
+    const targetRuntimeEpoch = getSession(sessionName)?.runtimeEpoch;
+    return {
+      status: 'continuation_failed',
+      error: err,
+      resetToken: expectedResetToken,
+      ...(targetRuntimeEpoch !== undefined ? { targetRuntimeEpoch } : {}),
+      ...(liveRuntime ? { targetRuntime: liveRuntime } : {}),
+    };
   } finally {
     if (serverLink && isSessionResetOwnerCurrent(sessionName, expectedInstanceId, expectedResetToken)) {
       await syncSessionMetadataAfterChange(sessionName, serverLink);
@@ -2050,9 +2066,15 @@ export async function clearTransportConversation(
 export type WatchdogHandoffOutcome =
   | { status: 'completed' }
   | { status: 'aborted' }
-  | { status: 'failed_pre_teardown'; error: unknown }
-  | { status: 'failed_post_teardown'; error: unknown }
-  | { status: 'continuation_failed'; error: unknown };
+  | { status: 'failed_pre_teardown'; error: unknown; resetToken?: number }
+  | { status: 'failed_post_teardown'; error: unknown; resetToken?: number }
+  | {
+      status: 'continuation_failed';
+      error: unknown;
+      resetToken?: number;
+      targetRuntimeEpoch?: string;
+      targetRuntime?: object;
+    };
 
 export interface HandoffSessionConversationOptions {
   /** Force automatic continuation after handoff even if the session settled idle before relaunch or the handoff pack build yielded empty/failed. */
@@ -2175,6 +2197,7 @@ export async function handoffSessionConversation(
       options.onOutcome({
         status: queueTracker.tornDown ? 'failed_post_teardown' : 'failed_pre_teardown',
         error: err,
+        resetToken: token,
       });
       return;
     }

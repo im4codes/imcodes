@@ -1571,7 +1571,7 @@ describe('process session /clear handling', () => {
     });
     expect(outcomes5).toEqual([expect.objectContaining({ status: 'failed_post_teardown' })]);
 
-    // 6) New runtime.send throws -> reports continuation_failed (never completed!).
+    // 6) New runtime.send throws -> reports continuation_failed WITH resetToken, targetRuntimeEpoch, and targetRuntime.
     const throwingNewRuntime = {
       ...lateActiveNewRuntime,
       send: vi.fn(() => { throw new Error('send boom'); }),
@@ -1587,6 +1587,28 @@ describe('process session /clear handling', () => {
       cancelOrigin: PROVIDER_CANCEL_ORIGINS.STALE_WATCHDOG,
       onOutcome: (o) => outcomes6.push(o),
     });
-    expect(outcomes6).toEqual([expect.objectContaining({ status: 'continuation_failed' })]);
+    expect(outcomes6).toEqual([expect.objectContaining({
+      status: 'continuation_failed',
+      resetToken: expect.any(Number),
+      targetRuntimeEpoch: rec.runtimeEpoch,
+      targetRuntime: throwingNewRuntime,
+    })]);
+
+    // 7) New transport runtime missing when dispatching continuation -> reports failed_post_teardown WITH resetToken (not continuation_failed).
+    relaunchSessionWithSettingsMock.mockImplementationOnce(async () => {
+      getTransportRuntimeMock.mockReturnValue(undefined);
+    });
+    getTransportRuntimeMock.mockReturnValue(emptyOldRuntime);
+    const outcomes7: unknown[] = [];
+    await handoffSessionConversation(rec as any, serverLink as any, undefined, {
+      forceAutoContinue: true,
+      preservePendingMessages: true,
+      cancelOrigin: PROVIDER_CANCEL_ORIGINS.STALE_WATCHDOG,
+      onOutcome: (o) => outcomes7.push(o),
+    });
+    expect(outcomes7).toEqual([expect.objectContaining({
+      status: 'failed_post_teardown',
+      resetToken: expect.any(Number),
+    })]);
   });
 });
