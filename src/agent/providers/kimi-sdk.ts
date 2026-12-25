@@ -80,6 +80,7 @@ const AGY_EMITTED_TEXT_STEP_LIMIT = 512;
  */
 
 import { gateChildStream } from '../../util/event-loop-backpressure.js';
+import { raiseLinuxChildOomScoreAdjForChild } from '../../util/linux-oom-score.js';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import fs, { realpathSync, statSync } from 'node:fs';
 import { once } from 'node:events';
@@ -3645,6 +3646,7 @@ export class KimiSdkProvider implements TransportProvider {
       ...(prepared.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
       windowsHide: true,
     });
+    raiseLinuxChildOomScoreAdjForChild(child);
     transport.child = child;
     const childMetaWrite = isolatedFor?.incognitoEnv && typeof child.pid === 'number' && child.pid > 0
       ? isolatedFor.incognitoEnv.registerChildProcess(child.pid, process.platform !== 'win32')

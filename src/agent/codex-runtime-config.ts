@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { CODEX_MODEL_IDS, selectLatestCodexSolModel } from '../shared/models/options.js';
 import { getCodexHome } from '../util/codex-rollout-path.js';
 import { killProcessTree } from '../util/kill-process-tree.js';
+import { raiseLinuxChildOomScoreAdjForChild } from '../util/linux-oom-score.js';
 import type { ProviderQuotaMeta } from '../../shared/provider-quota.js';
 import { formatProviderQuotaLabel } from '../../shared/provider-quota.js';
 import { isMeaningfulCodexCreditsPayload } from '../../shared/codex-credit-history.js';
@@ -191,6 +192,7 @@ export async function callCodexAppServerMethod<T>(
       stdio: ['pipe', 'pipe', 'pipe'],
       env: process.env,
     });
+    raiseLinuxChildOomScoreAdjForChild(child);
 
     let settled = false;
     let stdoutBuffer = '';
@@ -282,6 +284,7 @@ async function readCodexModelsViaAppServer(): Promise<CodexModelInfo[] | undefin
       stdio: ['pipe', 'pipe', 'pipe'],
       env: process.env,
     });
+    raiseLinuxChildOomScoreAdjForChild(child);
 
     let settled = false;
     let stdoutBuffer = '';

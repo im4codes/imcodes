@@ -1,6 +1,7 @@
 import { AgySubagentTracker, stableJson } from '../agy-subagents.js';
 import { AgyCompactionWatermark } from '../agy-compaction-watermark.js';
 import { spawn, type ChildProcess } from 'node:child_process';
+import { raiseLinuxChildOomScoreAdjForChild } from '../../util/linux-oom-score.js';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import readline from 'node:readline';
@@ -691,6 +692,7 @@ export class AgySdkProvider implements TransportProvider {
       // Own process group so killProcessTree can reap agy's tool subprocesses.
       detached: process.platform !== 'win32',
     });
+    raiseLinuxChildOomScoreAdjForChild(child);
     state.child = child;
     state.childModel = state.model;
     state.stderrTail = '';

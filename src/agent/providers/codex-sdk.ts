@@ -32,6 +32,7 @@ import { TextDecoder } from 'node:util';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import readline, { type Interface as ReadlineInterface } from 'node:readline';
 import { killProcessTree } from '../../util/kill-process-tree.js';
+import { raiseLinuxChildOomScoreAdjForChild } from '../../util/linux-oom-score.js';
 import type {
   TransportProvider,
   ProviderCapabilities,
@@ -4274,6 +4275,7 @@ export class CodexSdkProvider implements TransportProvider {
       env: spawnEnv,
       windowsHide: true,
     });
+    raiseLinuxChildOomScoreAdjForChild(child);
     channel.generation += 1;
     channel.child = child;
     channel.rl = readline.createInterface({ input: gateChildStream(child.stdout) });

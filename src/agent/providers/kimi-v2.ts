@@ -7,6 +7,7 @@
  * (`agy-acp`, `grok-sdk`, `codebuddy`, `hermes-acp`) remain 100% untouched.
  */
 import { spawn, type ChildProcess } from 'node:child_process';
+import { raiseLinuxChildOomScoreAdjForChild } from '../../util/linux-oom-score.js';
 import { createHash } from 'node:crypto';
 import {
   chmodSync,
@@ -1278,6 +1279,7 @@ export class KimiV2Provider implements TransportProvider {
           ...(prepared.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
           windowsHide: true,
         });
+        raiseLinuxChildOomScoreAdjForChild(child);
         spawnedChild = child;
         entry.child = child;
 
