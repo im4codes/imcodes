@@ -8,6 +8,7 @@ const pluginMocks = vi.hoisted(() => ({
   syncOverlay: vi.fn<(opts: Record<string, unknown>) => Promise<{
     ok?: boolean;
     visible?: boolean;
+    suspended?: boolean;
     currentOwnerId?: string | null;
     stateVersion?: number;
   }>>(),
@@ -615,20 +616,63 @@ describe('ios-paste-control utility', () => {
     expect(pluginMocks.syncOverlay).toHaveBeenCalledTimes(1);
 
     // Fresh willResignActive (stateVersion=6) clears confirmedOwnerId + dedupe cache without releasedOwnerId
+    // AND suspends ordinary syncs until didBecomeActive!
     pluginMocks.listeners.get('overlayStateChanged')?.({
       currentOwnerId: null,
       stateVersion: 6,
       reason: 'willResignActive',
     });
     expect(ownerChanges.at(-1)).toEqual({ owner: null, reason: 'willResignActive', released: undefined });
+    expect(canSyncIosPasteOverlay('composer-lc', 'refresh')).toBe(false);
+    expect(await syncIosPasteOverlay({ ownerId: 'composer-lc', ...BASE_SYNC, intent: 'refresh' })).toBe(false);
+    expect(await syncIosPasteOverlay({ ownerId: 'composer-lc', ...BASE_SYNC, intent: 'claim' })).toBe(false);
+    expect(pluginMocks.syncOverlay).toHaveBeenCalledTimes(1);
 
-    // Next sync with identical geometry DOES call plugin.syncOverlay (no stale cache short-circuit!)
+    // Late/stray didBecomeActive with stale stateVersion < 6 is ignored and stays suspended
+    pluginMocks.listeners.get('overlayStateChanged')?.({
+      currentOwnerId: null,
+      stateVersion: 5,
+      reason: 'didBecomeActive',
+    });
+    expect(canSyncIosPasteOverlay('composer-lc', 'refresh')).toBe(false);
+    expect(resyncs).toHaveLength(0);
+
+    // Valid didBecomeActive (stateVersion=6) lifts suspension; next sync with identical geometry DOES call plugin.syncOverlay
+    pluginMocks.listeners.get('overlayStateChanged')?.({
+      currentOwnerId: null,
+      stateVersion: 6,
+      reason: 'didBecomeActive',
+    });
+    expect(resyncs).toEqual(['didBecomeActive']);
+    expect(canSyncIosPasteOverlay('composer-lc', 'refresh')).toBe(true);
+    resyncs.length = 0;
+
     pluginMocks.syncOverlay.mockResolvedValueOnce({ ok: true, visible: true, currentOwnerId: 'composer-lc', stateVersion: 7 });
     expect(await syncIosPasteOverlay({ ownerId: 'composer-lc', ...BASE_SYNC, intent: 'refresh' })).toBe(true);
     expect(pluginMocks.syncOverlay).toHaveBeenCalledTimes(2);
     expect(ownerChanges.at(-1)?.owner).toBe('composer-lc');
 
-    // Stale didBecomeActive (stateVersion < 7) is ignored and triggers NO resync
+    // Native suspended:true receipt also pauses ordinary syncs until didBecomeActive, while stale suspended receipt is ignored
+    pluginMocks.syncOverlay.mockResolvedValueOnce({ ok: true, visible: false, suspended: true, currentOwnerId: null, stateVersion: 8 });
+    expect(await syncIosPasteOverlay({ ownerId: 'composer-lc', ...BASE_SYNC, intent: 'refresh', force: true })).toBe(false);
+    expect(canSyncIosPasteOverlay('composer-lc', 'refresh')).toBe(false);
+    expect(await syncIosPasteOverlay({ ownerId: 'composer-lc', ...BASE_SYNC, intent: 'refresh' })).toBe(false);
+    expect(pluginMocks.syncOverlay).toHaveBeenCalledTimes(3);
+
+    // Resume via didBecomeActive (stateVersion=9), verify stale suspended receipt cannot re-suspend
+    pluginMocks.listeners.get('overlayStateChanged')?.({
+      currentOwnerId: null,
+      stateVersion: 9,
+      reason: 'didBecomeActive',
+    });
+    expect(canSyncIosPasteOverlay('composer-lc', 'refresh')).toBe(true);
+    expect(resyncs).toEqual(['didBecomeActive']);
+    pluginMocks.syncOverlay.mockResolvedValueOnce({ ok: true, visible: true, currentOwnerId: 'composer-lc', stateVersion: 10 });
+    expect(await syncIosPasteOverlay({ ownerId: 'composer-lc', ...BASE_SYNC, intent: 'refresh', force: true })).toBe(true);
+    expect(pluginMocks.syncOverlay).toHaveBeenCalledTimes(4);
+    resyncs.length = 0;
+
+    // Stale didBecomeActive (stateVersion < 10) is ignored and triggers NO resync
     pluginMocks.listeners.get('overlayStateChanged')?.({
       currentOwnerId: null,
       stateVersion: 6,
@@ -640,24 +684,24 @@ describe('ios-paste-control utility', () => {
     // Current didBecomeActive with currentOwnerId=null clears stale state and requests resync
     pluginMocks.listeners.get('overlayStateChanged')?.({
       currentOwnerId: null,
-      stateVersion: 7,
+      stateVersion: 10,
       reason: 'didBecomeActive',
     });
     expect(resyncs).toEqual(['didBecomeActive']);
     expect(ownerChanges.at(-1)?.owner).toBeNull();
 
     // force: true bypasses dedupe cache even while confirmed, and strips force/intent from bridge payload
-    pluginMocks.syncOverlay.mockResolvedValueOnce({ ok: true, visible: true, currentOwnerId: 'composer-lc', stateVersion: 8 });
+    pluginMocks.syncOverlay.mockResolvedValueOnce({ ok: true, visible: true, currentOwnerId: 'composer-lc', stateVersion: 11 });
     expect(await syncIosPasteOverlay({ ownerId: 'composer-lc', ...BASE_SYNC, intent: 'refresh', force: true })).toBe(true);
-    pluginMocks.syncOverlay.mockResolvedValueOnce({ ok: true, visible: true, currentOwnerId: 'composer-lc', stateVersion: 9 });
+    pluginMocks.syncOverlay.mockResolvedValueOnce({ ok: true, visible: true, currentOwnerId: 'composer-lc', stateVersion: 12 });
     expect(await syncIosPasteOverlay({ ownerId: 'composer-lc', ...BASE_SYNC, intent: 'refresh', force: true })).toBe(true);
-    expect(pluginMocks.syncOverlay).toHaveBeenCalledTimes(4);
+    expect(pluginMocks.syncOverlay).toHaveBeenCalledTimes(6);
     const lastBridgeArg = pluginMocks.syncOverlay.mock.calls.at(-1)?.[0] ?? {};
     expect('force' in lastBridgeArg).toBe(false);
     expect('intent' in lastBridgeArg).toBe(false);
 
     // preserveInFlight forwards option and does NOT emit releasedOwnerId
-    pluginMocks.hideOverlay.mockResolvedValueOnce({ ok: true, currentOwnerId: null, stateVersion: 10 });
+    pluginMocks.hideOverlay.mockResolvedValueOnce({ ok: true, currentOwnerId: null, stateVersion: 13 });
     await hideIosPasteOverlay('composer-lc', { preserveInFlight: true });
     expect(pluginMocks.hideOverlay).toHaveBeenCalledWith({ ownerId: 'composer-lc', preserveInFlight: true });
     expect(ownerChanges.at(-1)).toEqual({ owner: null, reason: undefined, released: undefined });
@@ -685,6 +729,87 @@ describe('ios-paste-control utility', () => {
     });
     expect(receivedCompat).toHaveLength(1);
     compatReg.unregister();
+  });
+
+  it('restores the previously focused eligible owner on willResignActive -> didBecomeActive and falls back when ineligible', async () => {
+    setCapacitorEnv({ native: true, platform: 'ios' });
+    let ver = 0;
+    pluginMocks.syncOverlay.mockImplementation(async (opts) => ({
+      ok: true,
+      visible: true,
+      currentOwnerId: String(opts.ownerId),
+      stateVersion: ++ver,
+    }));
+    pluginMocks.hideOverlay.mockImplementation(async () => ({
+      ok: true,
+      currentOwnerId: null,
+      stateVersion: ++ver,
+    }));
+
+    const eventsA: Array<{ owner: string | null; released?: string }> = [];
+    const eventsB: Array<{ owner: string | null; released?: string }> = [];
+    const regA = registerIosPasteConsumer('owner-first', {
+      onPaste: () => {},
+      onOwnerChange: (owner, meta) => eventsA.push({ owner, released: meta?.releasedOwnerId }),
+    });
+    const regB = registerIosPasteConsumer('owner-second', {
+      onPaste: () => {},
+      onOwnerChange: (owner, meta) => eventsB.push({ owner, released: meta?.releasedOwnerId }),
+    });
+    expect(await regA.readyPromise).toBe(true);
+    expect(await regB.readyPromise).toBe(true);
+
+    // Later-registered owner explicitly claims ownership
+    expect(await syncIosPasteOverlay({ ownerId: 'owner-second', ...BASE_SYNC, x: 200, intent: 'claim' })).toBe(true);
+    expect(pluginMocks.syncOverlay).toHaveBeenCalledTimes(1);
+
+    // willResignActive suspends and clears confirmed owner while remembering preferredResumeOwnerId='owner-second'
+    pluginMocks.listeners.get('overlayStateChanged')?.({
+      currentOwnerId: null,
+      stateVersion: ++ver,
+      reason: 'willResignActive',
+    });
+    expect(canSyncIosPasteOverlay('owner-first', 'refresh')).toBe(false);
+    expect(canSyncIosPasteOverlay('owner-second', 'refresh')).toBe(false);
+
+    // didBecomeActive lifts suspension; non-preempting refresh from earlier-registered owner MUST be blocked!
+    pluginMocks.listeners.get('overlayStateChanged')?.({
+      currentOwnerId: null,
+      stateVersion: ++ver,
+      reason: 'didBecomeActive',
+    });
+    expect(canSyncIosPasteOverlay('owner-first', 'refresh')).toBe(false);
+    expect(canSyncIosPasteOverlay('owner-second', 'refresh')).toBe(true);
+
+    expect(await syncIosPasteOverlay({ ownerId: 'owner-first', ...BASE_SYNC, x: 50, intent: 'refresh', force: true })).toBe(false);
+    expect(pluginMocks.syncOverlay).toHaveBeenCalledTimes(1);
+
+    // Previously owning 'owner-second' restores cleanly!
+    expect(await syncIosPasteOverlay({ ownerId: 'owner-second', ...BASE_SYNC, x: 200, intent: 'refresh', force: true })).toBe(true);
+    expect(pluginMocks.syncOverlay).toHaveBeenCalledTimes(2);
+    expect(pluginMocks.syncOverlay.mock.calls.at(-1)?.[0]?.ownerId).toBe('owner-second');
+
+    // Fallback: if 'owner-second' becomes ineligible after resign (calls hideIosPasteOverlay), preferred owner clears
+    // and broadcasts releasedOwnerId so 'owner-first' can acquire on resume!
+    pluginMocks.listeners.get('overlayStateChanged')?.({
+      currentOwnerId: null,
+      stateVersion: ++ver,
+      reason: 'willResignActive',
+    });
+    await hideIosPasteOverlay('owner-second');
+    expect(eventsA.at(-1)?.released).toBe('owner-second');
+
+    pluginMocks.listeners.get('overlayStateChanged')?.({
+      currentOwnerId: null,
+      stateVersion: ++ver,
+      reason: 'didBecomeActive',
+    });
+    expect(canSyncIosPasteOverlay('owner-first', 'refresh')).toBe(true);
+    expect(await syncIosPasteOverlay({ ownerId: 'owner-first', ...BASE_SYNC, x: 50, intent: 'refresh', force: true })).toBe(true);
+    expect(pluginMocks.syncOverlay.mock.calls.at(-1)?.[0]?.ownerId).toBe('owner-first');
+
+    regA.unregister();
+    regB.unregister();
   });
 
   it('resolves translucent CSS button colors into opaque RGB values over theme ancestor', () => {

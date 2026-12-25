@@ -944,16 +944,25 @@ public class NativePasteControlPlugin: CAPPlugin, CAPBridgedPlugin {
     private var overlayView: UIView?
     private var currentOwnerId: String?
     private var stateVersion: Int = 0
+    private var isAppSuspended: Bool = false
     private var lifecycleTokens: [NSObjectProtocol] = []
 
     override public init() {
         super.init()
+        if Thread.isMainThread {
+            isAppSuspended = UIApplication.shared.applicationState != .active
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.isAppSuspended = UIApplication.shared.applicationState != .active
+            }
+        }
         let center = NotificationCenter.default
         let resignToken = center.addObserver(
             forName: UIApplication.willResignActiveNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
+            self?.isAppSuspended = true
             self?.hideOverlayOnMain(ownerId: nil, preserveInFlight: true, emitReason: "willResignActive")
         }
         let bgToken = center.addObserver(
@@ -961,6 +970,7 @@ public class NativePasteControlPlugin: CAPPlugin, CAPBridgedPlugin {
             object: nil,
             queue: .main
         ) { [weak self] _ in
+            self?.isAppSuspended = true
             self?.hideOverlayOnMain(ownerId: nil, preserveInFlight: false, emitReason: "didEnterBackground")
         }
         let activeToken = center.addObserver(
@@ -1029,6 +1039,11 @@ public class NativePasteControlPlugin: CAPPlugin, CAPBridgedPlugin {
                   webView.window != nil else {
                 self.hideOverlayOnMain(ownerId: ownerId)
                 self.resolveOverlayState(call, extra: ["ok": true, "visible": false])
+                return
+            }
+
+            if self.isAppSuspended || UIApplication.shared.applicationState != .active {
+                self.resolveOverlayState(call, extra: ["ok": true, "visible": false, "suspended": true])
                 return
             }
 
@@ -1114,6 +1129,8 @@ public class NativePasteControlPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     private func handleDidBecomeActiveOnMain() {
+        isAppSuspended = false
+        stateVersion += 1
         emitOverlayStateChanged(reason: "didBecomeActive")
     }
 

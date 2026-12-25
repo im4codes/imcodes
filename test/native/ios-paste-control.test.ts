@@ -54,6 +54,9 @@ describe('iOS NativePasteControlPlugin contract', () => {
     expect(pluginSrc).toContain('emitReason: "willResignActive"');
     expect(pluginSrc).toContain('emitReason: "didEnterBackground"');
     expect(pluginSrc).toContain('handleDidBecomeActiveOnMain()');
+    expect(pluginSrc).toContain('isAppSuspended');
+    expect(pluginSrc).toContain('UIApplication.shared.applicationState != .active');
+    expect(pluginSrc).toContain('"suspended": true');
     expect(pluginSrc).toContain('preserveInFlight');
     expect(pluginSrc).toContain('inFlightTapGeneration');
     expect(pluginSrc).toContain('hiddenForResignActive');
