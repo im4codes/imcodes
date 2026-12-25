@@ -912,4 +912,127 @@ describe('machine_exec_audit async batch buffer', () => {
     configureMachineExecAuditBufferForTests(fake2.db, { flushIntervalMs: 60_000 });
     expect(getMachineExecAuditBufferRegistrySizeForTests()).toBe(2);
   });
+
+  it('keeps dedupe set strictly bounded at 0 during normal continuous draining of 50+ replenished rows', async () => {
+    let replenished = 0;
+    const fake = createFakeDb({
+      onExecute: async (_sql, params) => {
+        const colsPerRow = 18;
+        const rowCount = params.length / colsPerRow;
+        for (let i = 0; i < rowCount; i += 1) {
+          fake.rowsByCorrelation.set(String(params[i * colsPerRow]), { outcome: params[i * colsPerRow + 7] });
+        }
+        if (replenished < 50) {
+          replenished += 1;
+          void recordMachineActionAuthorized(fake.db, {
+            correlationId: `replenish_${replenished}`,
+            userId: 'u',
+            sourceServerId: 's',
+            targetServerId: 't',
+            commandSha256: sha(`rep_${replenished}_`),
+            commandLength: 2,
+            shell: 'exec',
+            now: 2000 + replenished,
+          });
+        }
+        return { changes: rowCount };
+      },
+    });
+    configureMachineExecAuditBufferForTests(fake.db, {
+      maxBatchSize: 2,
+      maxBufferSize: 4,
+      flushIntervalMs: 60_000,
+    });
+    for (let i = 0; i < 4; i += 1) {
+      await recordMachineActionAuthorized(fake.db, {
+        correlationId: `seed_${i}`,
+        userId: 'u',
+        sourceServerId: 's',
+        targetServerId: 't',
+        commandSha256: sha(`seed_${i}_`),
+        commandLength: 2,
+        shell: 'exec',
+        now: 1000 + i,
+      });
+    }
+    await flushMachineExecAuditBuffer(fake.db);
+    expect(fake.rowsByCorrelation.size).toBe(54);
+    expect(getMachineExecAuditBufferStats(fake.db).lastFlushedTerminalIdsSize).toBe(0);
+  });
+
+  it('keeps zero leaked waiters across 50 sequential read timeouts and recovers after hung write times out', async () => {
+    let hang = true;
+    const fake = createFakeDb({
+      onExecute: async (_sql, params) => {
+        if (hang) {
+          return new Promise(() => { /* wedged TCP socket */ });
+        }
+        const colsPerRow = 18;
+        const rowCount = params.length / colsPerRow;
+        for (let i = 0; i < rowCount; i += 1) {
+          fake.rowsByCorrelation.set(String(params[i * colsPerRow]), { outcome: params[i * colsPerRow + 7] });
+        }
+        return { changes: rowCount };
+      },
+      onQuery: async () => [{
+        correlation_id: 'hist-ok',
+        action: MACHINE_ACTION.EXEC,
+        decision: 'allowed',
+        reason: null,
+        outcome: 'completed',
+        user_id: 'owner-1',
+        delegated_actor_user_id: null,
+        source_server_id: 'src-1',
+        access_source: 'owner',
+        command_sha256: sha('hist_'),
+        command_length: 4,
+        created_at: 1000,
+      }],
+    });
+    configureMachineExecAuditBufferForTests(fake.db, {
+      flushIntervalMs: 60_000,
+      readFlushTimeoutMs: 5,
+      writeAttemptTimeoutMs: 400,
+    });
+    await recordMachineActionAuthorized(fake.db, {
+      correlationId: 'stuck-1',
+      userId: 'owner-1',
+      sourceServerId: 'src-1',
+      targetServerId: 'tgt-1',
+      commandSha256: sha('s1_'),
+      commandLength: 3,
+      shell: 'exec',
+      now: 2000,
+    });
+    await recordMachineActionAuthorized(fake.db, {
+      correlationId: 'stuck-2',
+      userId: 'owner-1',
+      sourceServerId: 'src-1',
+      targetServerId: 'tgt-1',
+      commandSha256: sha('s2_'),
+      commandLength: 3,
+      shell: 'exec',
+      now: 2001,
+    });
+
+    // Trigger runner once, then execute 50 sequential read queries that all time out waiting.
+    const timedOutRead = await listMachineActionAudit(fake.db, 'tgt-1', { limit: 5 });
+    expect(timedOutRead).toHaveLength(1);
+    for (let i = 0; i < 49; i += 1) {
+      const rows = await listMachineActionAudit(fake.db, 'tgt-1', { limit: 5 });
+      expect(rows).toHaveLength(1);
+      expect(getMachineExecAuditBufferStats(fake.db).activeWaiters).toBe(0);
+    }
+
+    // Wait for writeAttemptTimeoutMs to abort the hung attempt and verify DB recovery persists retained rows.
+    await new Promise((r) => setTimeout(r, 200));
+    hang = false;
+    await flushMachineExecAuditBuffer(fake.db);
+    expect([...fake.rowsByCorrelation.keys()].sort()).toEqual(['stuck-1', 'stuck-2']);
+    expect(getMachineExecAuditBufferStats(fake.db)).toMatchObject({
+      queued: 0,
+      activeWaiters: 0,
+    });
+    expect(getMachineExecAuditBufferStats(fake.db).failedFlushCount).toBeGreaterThanOrEqual(1);
+  });
 });

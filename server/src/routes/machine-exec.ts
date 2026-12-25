@@ -805,7 +805,7 @@ export function createMachineExecRoutes(
     payloadText: string,
     shellLabel: string,
   ): Promise<
-    | { ok: true; targetId: string }
+    | { ok: true; targetId: string; auditHandle?: unknown }
     | { ok: false; response: Response }
   > {
     let auth: Awaited<ReturnType<typeof resolveAuthCached>>;
@@ -899,6 +899,7 @@ export function createMachineExecRoutes(
 
     let intentAdmissionEpoch: number | null | undefined;
     let intentAuthEpoch: number | null | undefined;
+    let intentAuditHandle: unknown;
     if (intentStore) {
       try {
         const recorded = await intentStore.record(c.env.DB, {
@@ -916,6 +917,7 @@ export function createMachineExecRoutes(
         });
         intentAdmissionEpoch = recorded?.admissionEpoch;
         intentAuthEpoch = recorded?.authEpoch;
+        intentAuditHandle = recorded?.auditHandle;
       } catch (err) {
         logger.error({ serverId: targetId, err }, 'Refusing exec control — durable intent could not be persisted');
         return { ok: false, response: c.json({ ok: false, reason: 'intent_unavailable', error: 'intent_unavailable' }, 503) };
@@ -937,12 +939,13 @@ export function createMachineExecRoutes(
         intentAdmissionEpoch,
         intentAuthEpoch,
         intentStore,
+        intentAuditHandle,
         correlationId,
         targetId,
         logLabel: 'Failed to settle refused exec control intent',
       });
     } catch (err) {
-      await settleRefusedIntent(c.env.DB, intentStore, correlationId, targetId, 'Failed to settle errored exec control intent');
+      await settleRefusedIntent(c.env.DB, intentStore, correlationId, targetId, 'Failed to settle errored exec control intent', intentAuditHandle);
       if (err instanceof MachineAdmissionCacheOverloadedError) {
         return { ok: false, response: c.json({ ok: false, reason: 'target_unavailable', error: 'busy' }, 503) };
       }
@@ -952,7 +955,9 @@ export function createMachineExecRoutes(
       return { ok: false, response: c.json({ ok: false, reason: recheckOutcome.reason, error: recheckOutcome.error }, 403) };
     }
 
-    return { ok: true, targetId };
+    return intentAuditHandle !== undefined
+      ? { ok: true, targetId, auditHandle: intentAuditHandle }
+      : { ok: true, targetId };
   }
 
   async function settleControlIntent(
@@ -961,13 +966,18 @@ export function createMachineExecRoutes(
     correlationId: string,
     outcome: RemoteExecOutcome,
     durationMs: number,
+    auditHandle?: unknown,
   ): Promise<void> {
     if (!intentStore) return;
-    await intentStore.settle(db, correlationId, outcome, {
+    const result = {
       exitCode: outcome === 'completed' ? 0 : null,
       timedOut: false,
       durationMs,
-    }).catch((err) => logger.error({ serverId: targetId, correlationId, err }, 'Failed to settle exec control intent'));
+    };
+    const settlePromise = auditHandle !== undefined
+      ? intentStore.settle(db, correlationId, outcome, result, auditHandle)
+      : intentStore.settle(db, correlationId, outcome, result);
+    await settlePromise.catch((err) => logger.error({ serverId: targetId, correlationId, err }, 'Failed to settle exec control intent'));
   }
 
   routes.post('/list', async (c) => {
@@ -1007,11 +1017,11 @@ export function createMachineExecRoutes(
     }
     const durationMs = Math.max(0, Date.now() - startedAt);
     if (!dispatch.online) {
-      await settleControlIntent(c.env.DB, admitted.targetId, correlationId, 'not_dispatched', durationMs);
+      await settleControlIntent(c.env.DB, admitted.targetId, correlationId, 'not_dispatched', durationMs, admitted.auditHandle);
       return c.json({ ok: false, reason: 'target_unavailable', error: 'target machine is offline' }, 503);
     }
     if (!dispatch.result) {
-      await settleControlIntent(c.env.DB, admitted.targetId, correlationId, 'dispatched_no_result', durationMs);
+      await settleControlIntent(c.env.DB, admitted.targetId, correlationId, 'dispatched_no_result', durationMs, admitted.auditHandle);
       return c.json({ ok: false, reason: 'relay_deadline', error: 'timed out waiting for target machine response' }, 504);
     }
     const normalized = validateMachineExecListResultFrame({
@@ -1027,14 +1037,14 @@ export function createMachineExecRoutes(
       ...(dispatch.result.error !== undefined ? { error: dispatch.result.error } : {}),
     });
     if (!normalized.ok) {
-      await settleControlIntent(c.env.DB, admitted.targetId, correlationId, 'dispatched_no_result', durationMs);
+      await settleControlIntent(c.env.DB, admitted.targetId, correlationId, 'dispatched_no_result', durationMs, admitted.auditHandle);
       return c.json({ ok: false, reason: 'invalid_result', error: normalized.error }, 502);
     }
     if (!normalized.value.ok) {
-      await settleControlIntent(c.env.DB, admitted.targetId, correlationId, 'spawn_error', durationMs);
+      await settleControlIntent(c.env.DB, admitted.targetId, correlationId, 'spawn_error', durationMs, admitted.auditHandle);
       return c.json({ ok: false, reason: 'spawn_error', error: normalized.value.error ?? 'list_failed' }, 502);
     }
-    await settleControlIntent(c.env.DB, admitted.targetId, correlationId, 'completed', durationMs);
+    await settleControlIntent(c.env.DB, admitted.targetId, correlationId, 'completed', durationMs, admitted.auditHandle);
     const { correlationId: _cid, ...payload } = normalized.value;
     return c.json(payload);
   });
@@ -1071,11 +1081,11 @@ export function createMachineExecRoutes(
     }
     const durationMs = Math.max(0, Date.now() - startedAt);
     if (!dispatch.online) {
-      await settleControlIntent(c.env.DB, admitted.targetId, correlationId, 'not_dispatched', durationMs);
+      await settleControlIntent(c.env.DB, admitted.targetId, correlationId, 'not_dispatched', durationMs, admitted.auditHandle);
       return c.json({ ok: false, reason: 'target_unavailable', error: 'target machine is offline' }, 503);
     }
     if (!dispatch.result) {
-      await settleControlIntent(c.env.DB, admitted.targetId, correlationId, 'dispatched_no_result', durationMs);
+      await settleControlIntent(c.env.DB, admitted.targetId, correlationId, 'dispatched_no_result', durationMs, admitted.auditHandle);
       return c.json({ ok: false, reason: 'relay_deadline', error: 'timed out waiting for target machine response' }, 504);
     }
     const normalized = validateMachineExecStopResultFrame({
@@ -1087,18 +1097,18 @@ export function createMachineExecRoutes(
       ...(dispatch.result.error !== undefined ? { error: dispatch.result.error } : {}),
     });
     if (!normalized.ok) {
-      await settleControlIntent(c.env.DB, admitted.targetId, correlationId, 'dispatched_no_result', durationMs);
+      await settleControlIntent(c.env.DB, admitted.targetId, correlationId, 'dispatched_no_result', durationMs, admitted.auditHandle);
       return c.json({ ok: false, reason: 'invalid_result', error: normalized.error }, 502);
     }
     if (!normalized.value.ok) {
-      await settleControlIntent(c.env.DB, admitted.targetId, correlationId, 'spawn_error', durationMs);
+      await settleControlIntent(c.env.DB, admitted.targetId, correlationId, 'spawn_error', durationMs, admitted.auditHandle);
       const isBadTarget = normalized.value.error === 'invalid_workload_target' || normalized.value.error === 'missing_workload';
       return c.json(
         { ok: false, reason: isBadTarget ? 'invalid_request' : 'spawn_error', error: normalized.value.error ?? 'stop_failed' },
         isBadTarget ? 400 : 502,
       );
     }
-    await settleControlIntent(c.env.DB, admitted.targetId, correlationId, 'completed', durationMs);
+    await settleControlIntent(c.env.DB, admitted.targetId, correlationId, 'completed', durationMs, admitted.auditHandle);
     const { correlationId: _cid, ...payload } = normalized.value;
     return c.json(payload);
   });

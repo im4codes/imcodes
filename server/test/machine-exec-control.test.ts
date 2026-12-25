@@ -13,7 +13,12 @@ import { execRemoteList, execRemoteStop } from '../../src/daemon/machine-exec-cl
 import type { Database } from '../src/db/client.js';
 import type { Env } from '../src/env.js';
 import { buildApp } from '../src/index.js';
-import { createMachineExecRoutes, type ExecIntentStore } from '../src/routes/machine-exec.js';
+import { createMachineExecRoutes, machineExecAuditIntentStore, type ExecIntentStore } from '../src/routes/machine-exec.js';
+import {
+  configureMachineExecAuditBufferForTests,
+  flushMachineExecAuditBuffer,
+  resetMachineExecAuditBuffersForTests,
+} from '../src/security/machine-exec-audit.js';
 import { resetMachineActionGateForTests } from '../src/security/machine-action-gate.js';
 import * as sharedMachineAuthority from '../src/share/shared-machine-authority.js';
 import { WsBridge } from '../src/ws/bridge.js';
@@ -345,5 +350,130 @@ describe('machine exec list & stop routes + WsBridge round-trip', () => {
     expect(stopOk).toEqual({ ok: true, stopped: ['imcodes-exec-run-1.scope'], notFound: [] });
     expect(recorded.map((r) => r.shell)).toEqual(['control_list', 'control_list', 'control_stop']);
     expect(settled.map((s) => s.outcome)).toEqual(['not_dispatched', 'completed', 'completed']);
+  });
+
+  it('retains auditHandle through admitControlRequest so evicted /list and /stop intents still upgrade pending -> terminal', async () => {
+    resetMachineExecAuditBuffersForTests();
+    const rowsByCorrelation = new Map<string, { shell: string; outcome: string }>();
+    const sourceId = 'ctl-src-evict';
+    const targetId = 'ctl-tgt-evict';
+    const baseDb = makeControlDb({
+      sourceServerId: sourceId,
+      sourceTokenHash: sha256(daemonToken),
+      targetServerId: targetId,
+    });
+    const trackingDb = Object.assign(Object.create(baseDb), {
+      execute: async (sql: string, params: unknown[] = []) => {
+        if (/INSERT INTO machine_exec_audit/i.test(sql)) {
+          const colsPerRow = 18;
+          const rowCount = params.length / colsPerRow;
+          for (let i = 0; i < rowCount; i += 1) {
+            const cid = String(params[i * colsPerRow]);
+            const nextOutcome = String(params[i * colsPerRow + 7]);
+            const prev = rowsByCorrelation.get(cid);
+            if (prev && nextOutcome === 'pending' && prev.outcome !== 'pending') continue;
+            rowsByCorrelation.set(cid, {
+              shell: String(params[i * colsPerRow + 6]),
+              outcome: nextOutcome,
+            });
+          }
+          return { changes: rowCount };
+        }
+        return { changes: 0 };
+      },
+    }) as Database;
+    configureMachineExecAuditBufferForTests(trackingDb, {
+      maxBatchSize: 10,
+      maxPendingIntents: 1,
+      flushIntervalMs: 60_000,
+    });
+    const admittedTarget = {
+      ok: true,
+      target: {
+        id: targetId,
+        user_id: 'user-1',
+        access_source: 'owner',
+        exec_enabled: true,
+        access_expires_at: null,
+      },
+    } as never;
+    const admitSpy = vi.spyOn(sharedMachineAuthority, 'admitMachineActionCached').mockResolvedValue(admittedTarget);
+    const admitFreshSpy = vi.spyOn(sharedMachineAuthority, 'admitMachineActionFresh').mockResolvedValue(admittedTarget);
+    let releaseList!: () => void;
+    let listStarted!: () => void;
+    let didStartList = false;
+    const listStartedPromise = new Promise<void>((resolve) => { listStarted = resolve; });
+    const listGate = new Promise<void>((resolve) => { releaseList = resolve; });
+    const app = new Hono<{ Bindings: Env }>();
+    app.use('*', async (c, next) => {
+      c.env = {
+        DB: trackingDb,
+        JWT_SIGNING_KEY: 'test-jwt-signing-key-padding-32bytes',
+        BOT_ENCRYPTION_KEY: 'a'.repeat(32),
+        TRUSTED_PROXIES: '',
+        SERVER_URL: 'http://localhost',
+      } as unknown as Env;
+      await next();
+    });
+    app.route('/api/machine/exec', createMachineExecRoutes(undefined, machineExecAuditIntentStore, {
+      list: async (_t, frame) => {
+        didStartList = true;
+        listStarted();
+        await listGate;
+        return {
+          online: true,
+          result: {
+            type: DAEMON_MSG.MACHINE_EXEC_LIST_RESULT,
+            correlationId: frame.correlationId,
+            ok: true,
+            workloads: [],
+          },
+        };
+      },
+      stop: async () => ({ online: false }),
+    }));
+
+    try {
+      const reqHeaders = {
+        'X-Server-Id': sourceId,
+        authorization: `Bearer ${daemonToken}`,
+        'content-type': 'application/json',
+      };
+      const listReq = app.request(`/api/machine/exec/list?serverId=${targetId}`, {
+        method: 'POST',
+        headers: reqHeaders,
+        body: '{}',
+      });
+      await Promise.race([
+        listStartedPromise,
+        listReq.then(async (res) => {
+          if (!didStartList) throw new Error(`list request exited early with ${res.status}: ${await res.text()}`);
+        }),
+      ]);
+      // Second control request (/stop) evicts delayed /list from pendingIntents (maxPendingIntents=1).
+      const stopRes = await app.request(`/api/machine/exec/stop?serverId=${targetId}`, {
+        method: 'POST',
+        headers: reqHeaders,
+        body: JSON.stringify({ all: true }),
+      });
+      expect(stopRes.status).toBe(503);
+      await flushMachineExecAuditBuffer(trackingDb);
+      const listEntryBefore = [...rowsByCorrelation.values()].find((r) => r.shell === 'control_list');
+      expect(listEntryBefore?.outcome).toBe('pending');
+
+      releaseList();
+      const listRes = await listReq;
+      expect(listRes.status).toBe(200);
+      await flushMachineExecAuditBuffer(trackingDb);
+      const outcomes = [...rowsByCorrelation.values()].sort((a, b) => a.shell.localeCompare(b.shell));
+      expect(outcomes).toEqual([
+        { shell: 'control_list', outcome: 'completed' },
+        { shell: 'control_stop', outcome: 'not_dispatched' },
+      ]);
+    } finally {
+      admitSpy.mockRestore();
+      admitFreshSpy.mockRestore();
+      resetMachineExecAuditBuffersForTests();
+    }
   });
 });
