@@ -2,13 +2,15 @@
 
 [English](README.md) | [简体中文](README.i18n/README.zh-CN.md) | [繁體中文](README.i18n/README.zh-TW.md) | [Español](README.i18n/README.es.md) | [Русский](README.i18n/README.ru.md) | [日本語](README.i18n/README.ja.md) | [한국어](README.i18n/README.ko.md)
 
-**Making multi-project, multi-task coding & work effortless — the last open-source AI workbench you'll ever need.**
+📖 **[Full Online User Guide →](https://im.codes/guide/en.html)**
+
+**Managing dozens of tasks, projects, and AIs should be as easy as breathing.**
 
 > Stop chatting with one AI. Command an AI Force.<br>
 > One workbench — every model, every machine, under your command.<br>
 > — IM.codes
 
-IM.codes is a **self-hosted, source-available, completely free for personal use** **AI Agent IM** workbench built as a daily driver for running 5–10 parallel projects across machines — and **100% self-bootstrapped** (built, tested, and shipped using IM.codes itself). **Coding is just one workflow:** server ops, Office Cloud Docs (`DOCX`/`XLSX`/`PPTX`), scheduled jobs, and AI desktop/browser automation all run on the exact same loop. Your memory, code, docs, and tools stay on your own infrastructure, running **SDK-native** with zero `tmux` dependency across 18+ providers ([Claude Code](https://github.com/anthropics/claude-code), [Codex](https://github.com/openai/codex), Antigravity CLI, [OpenClaw](https://openclaw.com), [Qwen](https://github.com/QwenLM/qwen-agent), Qoder, GitHub Copilot, Cursor, OpenCode, Grok, Kimi, DeepSeek, Hermes, Pi, Muse Code, CodeBuddy, and more).
+IM.codes is a **self-hosted, source-available, completely free for personal use** **AI Agent IM** workbench built as a daily driver for running 5–10 parallel projects across machines — and **100% self-bootstrapped** (built, tested, and shipped using IM.codes itself). **Coding is just one workflow:** server ops, Office Cloud Docs (`DOCX`/`XLSX`/`PPTX`), scheduled jobs, and AI desktop/browser automation all run on the exact same loop. Your memory, code, docs, and tools stay on your own infrastructure, connecting directly via **native SDK and ACP protocols** across 18+ mainstream AI engines ([Claude Code](https://github.com/anthropics/claude-code), [Codex](https://github.com/openai/codex), Antigravity CLI, [Qwen](https://github.com/QwenLM/qwen-agent), Qoder, GitHub Copilot, Cursor, OpenCode, Grok, Kimi, DeepSeek, Hermes, Pi, Muse Code, CodeBuddy, and more).
 
 > **Disclaimer:** This is an actively developed personal source-available project. There are no warranties, no SLA, and no guarantees of stability, security, or backward compatibility. Use at your own risk.
 
@@ -46,16 +48,16 @@ When you juggle multiple repos, machines, and AI coding agents every day, chat w
 **Solution:** State your goal once in chat — your **Main Window (Brain)** reads context, decomposes tasks, and spawns or reuses **first-class, memory-sharing Sub-Windows** (NOT amnesiac throwaway black-box sub-agents) for parallel execution and audit. **Global Task Mode** acts as the live progress and oversight board across all machines, while a **cross-server Aggregated Workbench** pulls your active projects into one view so you can **see at a glance what's running, blocked, or done**. Draggable tabs, native **Split View** (steer Executor and Auditor live side by side), and server-synced **pinnable panels** (file browser, Git Diff, live Issues/PRs/CI repository dashboard, sub-session chat) keep every project organized across devices.
 
 ### 2. Siloed memory, compaction amnesia, and painful machine/session handoffs
-**Solution:** IM.codes turns finished work (`assistant.text` only — never log spam) into structured **problem → solution** memory indexed with multilingual local embeddings and server-side `pgvector`, surfacing visible recall cards (why recalled, relevance score, recall count, last-used time) automatically across **Main Windows, Sub-Windows, projects, servers, and model providers** — with optional user-scoped cloud sync and workspace-scoped shared context. **4-tier compaction-proof persistent identities** keep hard rules intact when threads compact. Agents can also read **cross-machine chat history** (within the same project or across projects) for instant sync and seamless handoffs, and pin key messages so critical decisions never scroll away.
+**Solution:** IM.codes turns finished work (`assistant.text` only — never log spam) into structured **problem → solution** memory indexed with multilingual local embeddings and server-side `pgvector`, surfacing visible recall cards (why recalled, relevance score, recall count, last-used time) automatically across **Main Windows, Sub-Windows, projects, servers, and model providers** — with optional user-scoped cloud sync and workspace-scoped shared context. **4-tier system-level persistent identities** (user / project / session / pair — never compacted or ignored) keep hard rules intact; we recommend one focused Main Window per project. Switch cleanly with **`/handoff`** (faster than compaction), import **BYOK** configs in one click, and install MCP servers directly in chat or Skills via `npx skills add`. Agents can also read **cross-machine chat history** (within the same project or across projects) for instant sync and seamless handoffs, and pin key messages so critical decisions never scroll away.
 
 ### 3. Isolated servers, agents, and uneven weekly quotas
-**Solution:** Native messaging connects both local and remote workflows: use **`imcodes send`** to dispatch to any window on the **local machine** (wiring webhooks, ops scripts, CI callbacks, and chat bots cleanly), and **`collab_send`** across servers — with guarded circuit breakers so agents delegate reviews, builds, and fixes directly to each other. **Automatic 7-day quota balancing** and configurable **Execution Pool failover** spread work across accounts and 18+ native SDK providers when limits hit — zero vendor lock-in. Even on a **single machine**, you can sign separate OS users into different accounts and bind each as an independent server node to balance quotas seamlessly. Pair with **Script sessions** and built-in timezone-aware **Cron** scheduling (`cron_create` / `cron_list` / `cron_update` / `cron_delete`, plus `cron_*_self`).
+**Solution:** Native messaging connects both local and remote workflows: use **`imcodes send`** to dispatch to any window on the **local machine** with `--callback` / `--callback-meta` / `--callback-doc` for async external webhooks (`--reply` is strictly for internal managed sessions), and **`collab_send`** across servers — with guarded circuit breakers so agents delegate reviews, builds, and fixes directly to each other. **Automatic 7-day quota balancing** and configurable **Execution Pool failover** spread work across accounts and 18+ native SDK providers when limits hit — zero vendor lock-in. Even on a **single machine**, you can sign separate OS users into different accounts and bind each as an independent server node to balance quotas seamlessly. Pair with **Script sessions** and built-in timezone-aware **Cron** scheduling (`cron_create` / `cron_list` / `cron_update` / `cron_delete`, plus `cron_*_self`): agents can create/close patrol jobs autonomously and attach supervision heartbeats to multi-stage work so you can dispatch and go to sleep.
 
 ### 4. AI grading its own homework and colliding on shared test machines
-**Solution:** A flagship Brain decomposes goals into dependent Briefs and numbered `[ ][ ]` checklists (`pair_create`, `pair_task_update`), dispatching isolated **git worktrees** with paired cross-vendor **`Executor × Auditor`** loops that converge on structured `PASS` / `REWORK` verdicts (`pair_verdict`) until tests and CI pass. **Recommended relaxed setup:** run a flagship Brain (e.g. **Antigravity** or **Claude**) paired with a cross-vendor **Codex** auditor (with Brain able to kick or swap an over-defensive stalled auditor when needed) — state the goal, grab a coffee, and let it converge automatically. **Shared resource locks** (`pair_resource_claim`) stop agents from colliding on test VMs, GPUs, or directories. Add multi-agent **Team discussions** (`audit` / `review` / `discuss` / `brainstorm`, `@@all(config)`) and turn-level **Supervised Execution** (`off`, `supervised`, `supervised_audit`) for extra control.
+**Solution:** A flagship Brain decomposes goals into dependent Briefs and numbered `[ ][ ]` checklists (`pair_create`, `pair_task_update`), dispatching isolated **git worktrees** with paired cross-vendor **`Executor × Auditor`** loops that converge on structured `PASS` / `REWORK` verdicts (`pair_verdict`) until tests and CI pass. **Recommended relaxed setup:** run a flagship Brain (e.g. **Antigravity** or **Claude**) paired with a cross-vendor **Codex** auditor (with Brain able to kick or swap an over-defensive stalled auditor when needed) — state the goal, grab a coffee, and let it converge automatically. **Shared resource locks** (`pair_resource_claim`) stop agents from colliding on test VMs, GPUs, or directories. Use **Pair** for small-to-medium tasks, **OpenSpec** spec-driven workflows for long-horizon projects, and multi-model **Team** roundtable discussions (`audit` / `review` / `discuss` / `brainstorm`, `@@all(config)`) for gnarly blockers — plus turn-level **Supervised Execution** (`off`, `supervised`, `supervised_audit`).
 
 ### 5. Controlling both AI and computers across machines — even across the Pacific
-**Solution:** **Your phone is the core daily command center — you can leave your computer behind completely:** **(1)** see all chats & tasks across every machine at a glance, **(2)** dispatch tasks & approve decisions by streaming voice (custom hotwords) or text with live Lock-Screen progress updates, and **(3)** open built-in free **4K Remote Desktop (`AIDesk` / `AIDesk.to`)** on demand with touch navigation, virtual mouse, and a Multi-Host **Desktop Wall (up to 16 hosts**, 4-tile split shown). Everything syncs in real time across Desktop, Web, iPad, and **iPhone Duo / Foldable** dual-screen span, with **Apple Watch** as a wrist companion for unread counts, push alerts, and quick voice dispatch. Behind-NAT Linux, Windows, and macOS machines enroll via the lightweight Rust edge binary (`imcodes-edge`) as **Controlled Nodes** — no public IP, VPN, or port forwarding. Target any node with `^` / `^^(nodeId)` for scoped `exec_remote`, direct/relay file transfer, **fast AI desktop automation** via `computer_use_call` with **native OS UI-tree inspection and multi-step batch actions** in a single round-trip (far faster than slow single-step screenshot clicking; building on [Open Computer Use](https://github.com/iFurySt/open-codex-computer-use) by Leo, MIT), and loopback CDP browser automation. Direct P2P handles `NAT1–NAT3` networks; relay fallback covers `NAT4`.
+**Solution:** **Your phone has full desktop feature parity and is your core daily command center — you can leave your computer behind completely:** **(1)** see all chats & tasks across every machine at a glance, **(2)** dispatch tasks & approve decisions by streaming voice (custom hotwords) or text with **iOS Lock-Screen pull-down Approve Recommended**, and **(3)** open built-in free **4K Remote Desktop (`AIDesk` / `AIDesk.to`)** on demand with touch navigation, virtual mouse, and a Multi-Host **Desktop Wall (up to 16 hosts**, 4-tile split shown). Everything syncs in real time across Desktop, Web, iPad, and **iPhone Duo / Foldable** dual-screen span, with **Apple Watch** as a wrist companion for unread counts, push alerts, and quick voice dispatch. Behind-NAT Linux, Windows, and macOS machines enroll via the lightweight Rust edge binary (`imcodes-edge`) as **Controlled Nodes** — no public IP, VPN, or port forwarding. Target any node with `^` / `^^(nodeId)` for scoped `exec_remote`, direct/relay file transfer, **fast AI desktop automation** via `computer_use_call` with **native OS UI-tree inspection and multi-step batch actions** in a single round-trip (far faster than slow single-step screenshot clicking; building on [Open Computer Use](https://github.com/iFurySt/open-codex-computer-use) by Leo, MIT), and loopback CDP browser automation. Direct P2P handles `NAT1–NAT3` networks; relay fallback covers `NAT4`.
 
 ### 6. Checking code, Git diffs, and `localhost` previews away from your desk
 **Solution:** Full mobile and web **File Browser & Git Changes** with tree view, upload/download, inline image lightbox thumbnails, color `+additions`/`-deletions` Git diffs, syntax-highlighted preview, rendered HTML quick preview, and 5-second auto-refresh. Preview any dev server via **WebSocket-tunneled `localhost` live preview** with full HMR/hot-reload — no public URL or third-party tunnel. Add **TCP port forwarding** (`port_forward_*`) and **one-click fleet OTA daemon upgrades** across one machine or your entire fleet.
@@ -147,13 +149,14 @@ curl -fsSL https://im.codes/install.sh | bash
 
 > **Self-hosting is strongly recommended.** The shared instance at `app.im.codes` is for testing only — it comes with no uptime guarantees, may be rate-limited, and could be targeted. This is a personal project with no commercial support. For anything beyond evaluation, deploy the server on your own infrastructure.
 
-Use [app.im.codes](https://app.im.codes) for evaluation, or self-host for anything real.
+1. **Desktop computers (macOS / Windows / Linux):** Download and sign in to the **Desktop App** from [Download](#download) — it automatically binds your local machine as a worker node with zero CLI commands.
+2. **Headless Linux / remote servers:** Install the CLI and run:
 
 ```bash
 imcodes bind https://app.im.codes/bind/<api-key>
 ```
 
-This binds your machine, starts the daemon, registers it as a system service, and brings the machine into the web/mobile dashboard.
+This binds the server, starts the daemon as a system service, and brings it into your web/mobile dashboard. See the [Full Online User Guide](https://im.codes/guide/en.html) for step-by-step walkthroughs.
 
 ## Self-Host
 
@@ -190,39 +193,9 @@ The generated `docker-compose.yml` already uses `pgvector/pgvector:pg18` for Pos
 
 Login at `https://your-domain` with `admin` and the printed password. Bind your dev machine with `imcodes bind`.
 
-## OpenClaw Connect
-
-If OpenClaw is running locally, connect IM.codes to the OpenClaw gateway on the daemon machine:
-
-```bash
-imcodes connect openclaw
-```
-
-What this does:
-
-- connects to `ws://127.0.0.1:18789` by default
-- reuses the OpenClaw gateway token automatically from `~/.openclaw/openclaw.json`
-- syncs OpenClaw sessions and child sessions into IM.codes so they appear as transport-backed sessions/sub-sessions
-- saves the IM.codes-side connection config to `~/.imcodes/openclaw.json`
-- restarts the daemon so OpenClaw transport sessions can reconnect automatically
-
-Common variants:
-
-```bash
-imcodes connect openclaw --url ws://127.0.0.1:18789
-OPENCLAW_GATEWAY_TOKEN=... imcodes connect openclaw
-imcodes connect openclaw --url wss://gateway.example.com
-```
-
-Notes:
-
-- remote non-TLS `ws://` URLs require `--insecure`
-- use `imcodes disconnect openclaw` to remove the saved config and drop the connection
-- this flow has only been tested on macOS
-
 ## Windows
 
-Windows is natively supported with no WSL required. SDK-backed sessions run directly with zero terminal-multiplexer dependency, and built-in [ConPTY](https://devblogs.microsoft.com/commandline/windows-command-line-introducing-the-windows-pseudo-console-conpty/) (Windows 10+) is optionally available for raw Shell or legacy CLI sessions.
+Windows is natively supported with no WSL required. Connect directly over native SDK and ACP protocols across 18+ mainstream AI engines — ready out of the box with no extra terminal setup.
 
 ### Install & Bind (Windows)
 
@@ -278,22 +251,29 @@ You (browser / desktop / mobile / Apple Watch)
 Server (self-hosted + pgvector + Cloud Docs)
         ↓ WebSocket
 Daemon (dev machines)  |  imcodes-edge (behind-NAT Controlled Nodes / optional AIKVMbox)
-        ↓ native SDK / ACP / transport / managed MCP (optional tmux / ConPTY for raw Shell or legacy CLI)
-AI Agents (Claude Code / Codex / Antigravity CLI / OpenClaw / Qwen / Cursor / Copilot / OpenCode & more)
+        ↓ native SDK / ACP protocols / managed MCP
+AI Agents (Claude Code / Codex / Antigravity CLI / Qwen / Cursor / Copilot / OpenCode & more)
         ↔ imcodes send / collab_send (agent-to-agent & cross-server)
 ```
 
-- **Daemon & Edge:** Dev machines run the lightweight Node.js daemon, connecting **SDK-first** over native ACP, network, and SDK transports with **zero `tmux` dependency** across 18+ providers (Claude Code SDK, Codex SDK, Antigravity CLI `agy-sdk`, OpenClaw, Qwen, Qoder, GitHub Copilot, Cursor, OpenCode, Grok, Kimi, DeepSeek, Hermes, Pi, Muse Code, and CodeBuddy). `tmux` (Linux/macOS) and built-in ConPTY (Windows) are only optional for raw Shell or legacy CLI sessions. Behind-NAT machines run `imcodes-edge` for scoped exec, file transfer, Computer Use, and 4K Remote Desktop. Everything stays on your infrastructure.
+- **Daemon & Edge:** Dev machines run the lightweight Node.js daemon, connecting directly over **native SDK and ACP protocols** across 18+ mainstream AI engines (Claude Code SDK, Codex SDK, Antigravity CLI `agy-sdk`, Qwen, Qoder, GitHub Copilot, Cursor, OpenCode, Grok, Kimi, DeepSeek, Hermes, Pi, Muse Code, and CodeBuddy) — ready out of the box. Behind-NAT machines run `imcodes-edge` for scoped exec, file transfer, Computer Use, and 4K Remote Desktop. Everything stays on your infrastructure.
 - **Managed MCP Tool Surface:** Runtime-bound stdio MCP exposed to supported SDK/ACP providers — agents cannot forge session, project, user, or server identity. Tool families cover **Memory** (`search_memory`, `list_memory_summaries`, `get_memory_sources`, `save_observation`, `save_preference`), **Task Pairs & Pool** (`pair_create`, `pair_dispatch`, `pair_verdict`, `pair_close`, `pair_task_update`, `pair_resource_claim`, `execution_pool_get` / `execution_pool_set`), **Machines & Computer Use** (`list_machines`, `exec_remote`, `send_file_to_machine`, `fetch_file_from_machine`, `computer_use_docs`, `computer_use_call`), **Cloud Docs** (`cloud_docs`), **Messaging** (`send_list_targets`, `send_im_message` / `collab_send`), **Cron** (`cron_create`, `cron_list`, `cron_update`, `cron_delete`, `cron_*_self`), **Aliases & Pins** (`resolve_alias`, `save_alias`, pins, voice hotwords), **Capabilities** (`capability_*`), and **P2P / Port Forward** (`p2p_*`, `port_forward_*`). The UI reports per-provider readiness and redacted recent tool calls.
 - **Agent-to-Agent & Script Automation (`imcodes send`):** Call `imcodes send` from any agent or `script` session to dispatch directly to any window on the **local machine** (use `collab_send` across servers) — wiring logs, webhooks, ops scripts, chat bots, and CI alerts straight into agents (with built-in depth limits, rate limiting, and broadcast caps). Use `@` for project files, `@@` for Team dispatch (`@@all(config)` / `@@all+`), `;` for private aliases, `^` for Controlled Nodes, and `&` for Cloud Docs.
 
 ```bash
-# Direct agent-to-agent dispatch & CI webhook trigger
+# Internal managed session-to-session dispatch (--reply requires IMCODES_SESSION)
 imcodes send "Plan" "review the changes in src/api.ts"
 imcodes send "Cx" "run tests" --reply
 imcodes send --all "migration complete, check your end"
-imcodes send "Claude" "tests failed on main, check CI log at /tmp/ci.log and fix" --reply
+
+# External systems (GitHub PR/Issue, CI alerts, chat bots) — async webhook callback
+imcodes send "Claude" "CI failed on main — check /tmp/ci.log and fix" \
+  --callback https://hooks.example.com/imcodes-result \
+  --callback-meta '{"pr":42,"repo":"app"}' \
+  --callback-doc @/etc/imcodes/ci-callback-api.md
 ```
+
+> **Tip:** `--reply` is strictly for internal managed sessions (requires `IMCODES_SESSION`). For external callers, use `--callback <url>`, `--callback-meta <json>`, and `--callback-doc <text-or-@file>`. For high-frequency callback API docs, store them in a session identity file so prompt caching saves tokens.
 
 ```python
 # monitor.py — watch a log file inside a script session, trigger agent on errors
@@ -319,7 +299,7 @@ while True:
 - Not another AI IDE
 - Not just a chat wrapper
 - Not just a remote terminal client
-- Not a replacement for Claude Code, Codex, Antigravity CLI, OpenClaw, or Qwen
+- Not a replacement for Claude Code, Codex, Antigravity CLI, or Qwen
 - It is the messaging, memory, review, and control layer around them
 
 ## Optional Hardware Add-On: AIKVM (~$15 AIKVMbox)
@@ -374,8 +354,8 @@ Need bare-metal power control, BIOS access, or OS re-installation when software 
 
 - macOS, Linux, or Windows (no WSL required; run `irm https://im.codes/install.ps1 | iex`, fallback `npm install -g imcodes`)
 - Node.js >= 22
-- **No `tmux` required for SDK-native sessions.** Optional terminal multiplexer only for raw Shell or legacy CLI sessions: [tmux](https://github.com/tmux/tmux) on Linux/macOS, or built-in ConPTY on Windows 10+.
-- At least one AI coding agent (SDK-native preferred): [Claude Code](https://github.com/anthropics/claude-code), [Codex](https://github.com/openai/codex), Antigravity CLI, [OpenClaw](https://openclaw.com), [Qwen](https://github.com/QwenLM/qwen-agent), Qoder, GitHub Copilot, Cursor, OpenCode, Grok, Kimi, DeepSeek, Hermes, Pi, Muse Code, or CodeBuddy
+- **Pure native SDK & ACP protocol connections** across 18+ mainstream AI engines — ready out of the box with no terminal multiplexer setup.
+- At least one AI agent: [Claude Code](https://github.com/anthropics/claude-code), [Codex](https://github.com/openai/codex), Antigravity CLI, [Qwen](https://github.com/QwenLM/qwen-agent), Qoder, GitHub Copilot, Cursor, OpenCode, Grok, Kimi, DeepSeek, Hermes, Pi, Muse Code, or CodeBuddy
 
 ## About
 
@@ -383,7 +363,7 @@ This is a personal project, 100% self-bootstrapped with IM.codes itself. It star
 
 ## Disclaimer
 
-IM.codes is an independent source-available project and is not affiliated with, endorsed by, or sponsored by Anthropic, OpenAI, Google, Alibaba, OpenClaw, or any other company whose products are mentioned. All product names, trademarks, and registered trademarks are the property of their respective owners.
+IM.codes is an independent source-available project and is not affiliated with, endorsed by, or sponsored by Anthropic, OpenAI, Google, Alibaba, or any other company whose products are mentioned. All product names, trademarks, and registered trademarks are the property of their respective owners.
 
 ## License
 

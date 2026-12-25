@@ -2,13 +2,15 @@
 
 [English](../README.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [Español](README.es.md) | [Русский](README.ru.md) | [日本語](README.ja.md) | [한국어](README.ko.md)
 
-**멀티 프로젝트·멀티 태스크 코딩과 업무를 숨 쉬듯 가볍게 — 마지막으로 선택할 오픈소스 AI 워크벤치.**
+📖 **[전체 온라인 사용 가이드 →](https://im.codes/guide/ko.html)**
+
+**수십 개의 작업, 프로젝트, AI를 다루는 일은 숨 쉬는 것처럼 쉬워야 합니다.**
 
 > AI 하나와 채팅하는 시대는 끝. AI 군단을 지휘하세요.<br>
 > 하나의 워크벤치에서 모든 모델과 모든 머신을 당신의 지휘 아래에.<br>
 > — IM.codes
 
-IM.codes는 여러 머신에서 5–10개 프로젝트를 병렬로 운영하기 위한 **셀프 호스팅·소스 공개·개인 사용 완전 무료** **AI Agent IM** 워크벤치입니다. 또한 **100% 셀프 부트스트랩**(IM.codes 자체로 개발·테스트·배포)으로 운영됩니다. **코딩은 하나의 워크플로일 뿐입니다.** 서버 운영, Office 클라우드 문서(`DOCX`/`XLSX`/`PPTX`), 예약 작업, AI 데스크톱/브라우저 자동화가 모두 같은 루프에서 동작합니다. 메모리, 코드, 문서, 도구는 모두 내 인프라에 남으며 **SDK 네이티브(`tmux` 불필요)** 방식으로 18개 이상의 공급자([Claude Code](https://github.com/anthropics/claude-code), [Codex](https://github.com/openai/codex), Antigravity CLI, [OpenClaw](https://openclaw.com), [Qwen](https://github.com/QwenLM/qwen-agent), Qoder, GitHub Copilot, Cursor, OpenCode, Grok, Kimi, DeepSeek, Hermes, Pi, Muse Code, CodeBuddy 등)를 자유롭게 조합하거나 교체할 수 있습니다.
+IM.codes는 여러 머신에서 5–10개 프로젝트를 병렬로 운영하기 위한 **셀프 호스팅·소스 공개·개인 사용 완전 무료** **AI Agent IM** 워크벤치입니다. 또한 **100% 셀프 부트스트랩**(IM.codes 자체로 개발·테스트·배포)으로 운영됩니다. **코딩은 하나의 워크플로일 뿐입니다.** 서버 운영, Office 클라우드 문서(`DOCX`/`XLSX`/`PPTX`), 예약 작업, AI 데스크톱/브라우저 자동화가 모두 같은 루프에서 동작합니다. 메모리, 코드, 문서, 도구는 모두 내 인프라에 남으며 **네이티브 SDK 및 ACP 프로토콜 직결** 방식으로 18개 이상의 주요 AI 엔진([Claude Code](https://github.com/anthropics/claude-code), [Codex](https://github.com/openai/codex), Antigravity CLI, [Qwen](https://github.com/QwenLM/qwen-agent), Qoder, GitHub Copilot, Cursor, OpenCode, Grok, Kimi, DeepSeek, Hermes, Pi, Muse Code, CodeBuddy 등)를 자유롭게 조합하거나 교체할 수 있습니다.
 
 > **안내:** 이 문서는 한국어 번역본입니다. **영문 README(`../README.md`)가 정본입니다.** 차이가 있는 경우 영문판이 우선합니다.
 
@@ -48,16 +50,16 @@ IM.codes는 여러 머신에서 5–10개 프로젝트를 병렬로 운영하기
 **해결책:** 채팅에서 목표를 말하면 **메인 창(Brain)**이 맥락을 읽고 작업을 분해해 **실시간 메모리를 공유하는 1급 서브 창**(기억을 잃는 일회용 블랙박스 sub-agent가 아님)을 생성·재사용하여 병렬 개발과 감사를 진행합니다. **글로벌 태스크 모드**가 전 머신 실시간 진행 보드 역할을 하며, **크로스 서버 통합 워크벤치**로 **실행 중·막힘·완료를 한눈에 확인**할 수 있습니다. 드래그 탭, 네이티브 **Split View**, 동기화 고정 패널로 깔끔하게 유지하세요.
 
 ### 2. 단절된 메모리, 압축 건망증, 고통스러운 머신 간 인수인계
-**해결책:** 최종 `assistant.text`만 구조화된 **문제 → 해결책** 메모리로 추출하고(로그 스팸 제외), 로컬 다국어 임베딩과 서버 `pgvector`로 자동 회상합니다. **메인/서브 창·프로젝트·서버·모델 공급자 간 자동 동기화**(선택적 클라우드 동기화 및 워크스페이스 공유 컨텍스트)와 **4계층 압축 방지 영구 아이덴티티**, **크로스 머신 채팅 기록 열람**, 메시지 고정으로 끊김 없이 인수인계합니다.
+**해결책:** 최종 `assistant.text`만 구조화된 **문제 → 해결책** 메모리로 추출하고(로그 스팸 제외), 로컬 다국어 임베딩과 서버 `pgvector`로 자동 회상합니다. **메인/서브 창·프로젝트·서버·모델 공급자 간 자동 동기화**(선택적 클라우드 동기화 및 워크스페이스 공유 컨텍스트)와 **4계층 시스템급 영구 아이덴티티**(사용자 / 프로젝트 / 세션 / 페어 — 압축되거나 무시되지 않음, 프로젝트당 메인 창 1개 운영 권장), 압축보다 빠른 **`/handoff`**, **BYOK 원클릭 가져오기**, 채팅형 MCP 설치 및 `npx skills add`, **크로스 머신 채팅 기록 열람**, 메시지 고정으로 끊김 없이 인수인계합니다.
 
 ### 3. 고립된 서버와 에이전트, 불균형한 7일 쿼터
-**해결책:** 로컬과 원격을 네이티브 통합: **`imcodes send`**는 **로컬 머신**의 임의 창으로 직접 메시지를 보내(웹훅·운영 스크립트·CI 콜백·챗봇 연동), 서버 간 통신에는 **`collab_send`**를 사용합니다(서킷 브레이커 내장). **7일 쿼터 자동 분산**과 **Execution Pool 페일오버**가 18개 이상의 네이티브 SDK로 자동 분산하며, **머신 1대**에서도 여러 OS 사용자로 다른 계정에 로그인해 분산할 수 있습니다. **Script 세션**과 시간대 지원 **Cron**(`cron_create` / `cron_list` / `cron_update` / `cron_delete`, `cron_*_self`)도 기본 제공됩니다.
+**해결책:** 로컬과 원격을 네이티브 통합: **`imcodes send`**는 **로컬 머신**의 임의 창으로 메시지를 보내며 `--callback` / `--callback-meta` / `--callback-doc`으로 외부 비동기 콜백을 지원합니다(`--reply`는 내부 관리 세션 전용). 서버 간 통신에는 **`collab_send`**를 사용합니다(서킷 브레이커 내장). **7일 쿼터 자동 분산**과 **Execution Pool 페일오버**가 18개 이상의 네이티브 SDK로 자동 분산하며, **머신 1대**에서도 여러 OS 사용자로 다른 계정에 로그인해 분산할 수 있습니다. **Script 세션**과 자율 **Cron**(`cron_create` / `cron_list` / `cron_update` / `cron_delete`, `cron_*_self`) 감독 하트비트로 작업을 걸고 편히 쉴 수 있습니다.
 
 ### 4. AI의 셀프 채점과 공유 테스트 머신 충돌
-**해결책:** 플래그십 Brain이 목표를 의존성 브리프와 번호 체크리스트(`[ ][ ]`, `pair_create`, `pair_task_update`)로 분해하고, 격리된 **git worktree**에서 크로스 벤더 **`Executor × Auditor`** 페어가 테스트와 CI가 통과할 때까지 `PASS` / `REWORK`(`pair_verdict`)로 수렴합니다. **추천 편안한 조합:** 플래그십 Brain(**Antigravity** 또는 **Claude**) + 독립 감사 **Codex**(과도하게 보수적이라 막히면 Brain이 임시 교체 가능) — 목표를 말하고 커피 한 잔 하면 자동으로 수렴됩니다. **공유 리소스 락**(`pair_resource_claim`), **Team 토론**(`audit` / `review` / `discuss` / `brainstorm`, `@@all(config)`), **감독 실행**(`off` / `supervised` / `supervised_audit`)도 제공합니다.
+**해결책:** 플래그십 Brain이 목표를 의존성 브리프와 번호 체크리스트(`[ ][ ]`, `pair_create`, `pair_task_update`)로 분해하고, 격리된 **git worktree**에서 크로스 벤더 **`Executor × Auditor`** 페어가 테스트와 CI가 통과할 때까지 `PASS` / `REWORK`(`pair_verdict`)로 수렴합니다. **추천 편안한 조합:** 플래그십 Brain(**Antigravity** 또는 **Claude**) + 독립 감사 **Codex**(과도하게 보수적이라 막히면 Brain이 임시 교체 가능) — 목표를 말하고 커피 한 잔 하면 자동으로 수렴됩니다. **공유 리소스 락**(`pair_resource_claim`), 중소 작업은 **Pair**, 장기 대형 프로젝트는 **OpenSpec** 사양 주도 워크플로, 까다로운 문제는 멀티 모델 **Team** 원탁 토론(`audit` / `review` / `discuss` / `brainstorm`, `@@all(config)`) 및 **감독 실행**(`off` / `supervised` / `supervised_audit`)을 제공합니다.
 
 ### 5. 태평양 건너편에서도 여러 머신의 AI와 PC를 동시에 제어
-**해결책:** **스마트폰이 곧 일상 업무의 핵심 컨트롤 센터입니다 — PC 없이도 완벽히 일할 수 있습니다:** **(1)** 모든 머신의 대화·작업을 한눈에 확인, **(2)** 커스텀 핫워드 스트리밍 음성 또는 텍스트로 지시·승인(잠금 화면 동기화), **(3)** 필요할 때만 내장 무료 **4K 원격 데스크톱(`AIDesk` / `AIDesk.to`)**을 열어 터치·가상 마우스·**최대 16대** 데스크톱 월을 사용하세요. 데스크톱, 웹, iPad, **iPhone Duo / 폴더블**과 실시간 동기화되며 **Apple Watch**에서도 미읽음·알림·음성 지시가 가능합니다. NAT 뒤 머신은 경량 Rust `imcodes-edge`로 **제어 노드** 등록(공인 IP·VPN 불필요). `^` / `^^(nodeId)`로 `exec_remote`, 파일 전송, `computer_use_call`(**OS 네이티브 UI 트리 + 다단계 일괄 실행**; Leo의 [Open Computer Use](https://github.com/iFurySt/open-codex-computer-use), MIT 기반), CDP 브라우저 자동화를 실행합니다(`NAT1–NAT3` 직결 P2P, `NAT4` 릴레이).
+**해결책:** **데스크톱의 모든 기능을 스마트폰에 그대로 — PC 없이도 완벽히 일할 수 있습니다:** **(1)** 모든 머신의 대화·작업을 한눈에 확인, **(2)** 음성/텍스트 지시 및 **iOS 잠금 화면 내리기 ‘권장 승인’**, **(3)** 필요할 때만 내장 무료 **4K 원격 데스크톱(`AIDesk` / `AIDesk.to`)**을 열어 터치·가상 마우스·**최대 16대** 데스크톱 월을 사용하세요. 데스크톱, 웹, iPad, **iPhone Duo / 폴더블**과 실시간 동기화되며 **Apple Watch**에서도 미읽음·알림·음성 지시가 가능합니다. NAT 뒤 머신은 경량 Rust `imcodes-edge`로 **제어 노드** 등록(공인 IP·VPN 불필요). `^` / `^^(nodeId)`로 `exec_remote`, 파일 전송, `computer_use_call`(**OS 네이티브 UI 트리 + 다단계 일괄 실행**; Leo의 [Open Computer Use](https://github.com/iFurySt/open-codex-computer-use), MIT 기반), CDP 브라우저 자동화를 실행합니다(`NAT1–NAT3` 직결 P2P, `NAT4` 릴레이).
 
 ### 6. 자리 비우면 코드, Git Diff, `localhost` 미리보기를 볼 수 없음
 **해결책:** 모바일·웹 **파일 브라우저 & Git 변경**이 트리 탐색, 업로드/다운로드, 인라인 이미지 라이트박스, 컬러 `+추가`/`-삭제` diff, 구문 강조, 안전한 HTML 미리보기, 5초 자동 새로고침을 제공합니다. **WebSocket 터널 `localhost` 실시간 미리보기**는 외부 터널 없이 HMR/핫 리로드를 지원하며, **TCP 포트 포워딩**(`port_forward_*`)과 **원클릭 전체 OTA 데몬 업그레이드**도 내장되어 있습니다.
@@ -149,13 +151,14 @@ curl -fsSL https://im.codes/install.sh | bash
 
 > **셀프 호스팅을 강력히 권장합니다.** 공유 인스턴스 `app.im.codes`는 테스트 전용으로 가동률 보장이 없으며 속도 제한이나 공격 대상이 될 수 있습니다. 실제 운영은 자체 인프라에 배포하세요.
 
-평가용으로 [app.im.codes](https://app.im.codes)를 사용할 수 있습니다.
+1. **데스크톱 PC(macOS / Windows / Linux):** **데스크톱 앱**을 설치해 로그인하면 CLI 명령 없이 로컬 머신이 자동 바인딩됩니다.
+2. **헤드리스 Linux 서버:** CLI 설치 후 다음을 실행하세요:
 
 ```bash
 imcodes bind https://app.im.codes/bind/<api-key>
 ```
 
-머신을 연결하고 데몬을 시스템 서비스로 등록해 웹/모바일 대시보드에 나타납니다.
+머신을 연결하고 데몬을 시스템 서비스로 등록해 웹/모바일 대시보드에 나타납니다. 자세한 내용은 [사용 가이드](https://im.codes/guide/ko.html)를 확인하세요.
 
 ## 셀프 호스팅
 
@@ -186,29 +189,9 @@ docker compose up -d
 
 생성된 `docker-compose.yml`은 기본으로 `pgvector/pgvector:pg18`을 사용합니다. `https://your-domain`에 `admin`으로 로그인한 뒤 `imcodes bind`로 개발 머신을 연결하세요.
 
-## OpenClaw 연결
-
-로컬에 OpenClaw가 실행 중이면 데몬 머신에서 OpenClaw 게이트웨이에 연결할 수 있습니다:
-
-```bash
-imcodes connect openclaw
-```
-
-- 기본값으로 `ws://127.0.0.1:18789`에 연결하고 `~/.openclaw/openclaw.json` 토큰 재사용
-- OpenClaw 세션 및 하위 세션을 IM.codes로 동기화
-- `~/.imcodes/openclaw.json` 저장 및 데몬 자동 재시작
-
-```bash
-imcodes connect openclaw --url ws://127.0.0.1:18789
-OPENCLAW_GATEWAY_TOKEN=... imcodes connect openclaw
-imcodes connect openclaw --url wss://gateway.example.com
-```
-
-비 TLS 원격 `ws://` 주소는 `--insecure`가 필요합니다. 해제하려면 `imcodes disconnect openclaw`를 실행하세요. 현재 macOS에서만 검증되었습니다.
-
 ## Windows
 
-Windows는 WSL 없이 네이티브로 지원됩니다. SDK 세션은 터미널 멀티플렉서 없이 바로 동작하며, Windows 10+ 내장 [ConPTY](https://devblogs.microsoft.com/commandline/windows-command-line-introducing-the-windows-pseudo-console-conpty/)는 원시 Shell 또는 레거시 CLI 세션용 선택 사항으로 제공됩니다.
+Windows는 WSL 없이 네이티브로 지원됩니다. 18개 이상의 주요 AI 엔진에 네이티브 SDK 및 ACP 프로토콜로 바로 연결됩니다.
 
 ### 설치 및 바인딩 (Windows)
 
@@ -251,21 +234,29 @@ setx PATH "<npm-prefix-path>;%PATH%"
 Server (셀프 호스팅 + pgvector + Cloud Docs)
         ↓ WebSocket
 Daemon (개발 머신)  |  imcodes-edge (NAT 뒤 제어 노드 / 선택형 AIKVMbox)
-        ↓ 네이티브 SDK / ACP / transport / 관리형 MCP (원시 Shell·구형 CLI만 tmux / ConPTY 선택)
-AI 에이전트 (Claude Code / Codex / Antigravity CLI / OpenClaw / Qwen / Cursor / Copilot / OpenCode 등)
+        ↓ 네이티브 SDK / ACP 프로토콜 / 관리형 MCP
+AI 에이전트 (Claude Code / Codex / Antigravity CLI / Qwen / Cursor / Copilot / OpenCode 등)
         ↔ imcodes send / collab_send (에이전트 간 및 서버 간 통신)
 ```
 
-- **데몬 및 엣지:** 개발 머신의 경량 Node.js 데몬은 **SDK 우선** 네이티브 ACP/네트워크/SDK 프로토콜로 18개 이상의 공급자(Claude Code SDK, Codex SDK, Antigravity CLI `agy-sdk`, OpenClaw, Qwen, Qoder, GitHub Copilot, Cursor, OpenCode, Grok, Kimi, DeepSeek, Hermes, Pi, Muse Code, CodeBuddy)에 **`tmux` 없이** 연결됩니다. `tmux`(Linux/macOS) 및 내장 ConPTY(Windows)는 원시 Shell 또는 레거시 CLI 세션에서만 선택적으로 쓰입니다. NAT 뒤 머신은 `imcodes-edge`로 구동되며 모든 데이터는 내 인프라에 남습니다.
+- **데몬 및 엣지:** 개발 머신의 경량 Node.js 데몬은 **네이티브 SDK 및 ACP 프로토콜**로 18개 이상의 주요 AI 엔진(Claude Code SDK, Codex SDK, Antigravity CLI `agy-sdk`, Qwen, Qoder, GitHub Copilot, Cursor, OpenCode, Grok, Kimi, DeepSeek, Hermes, Pi, Muse Code, CodeBuddy)에 바로 연결됩니다. NAT 뒤 머신은 `imcodes-edge`로 구동되며 모든 데이터는 내 인프라에 남습니다.
 - **관리형 MCP 도구 표면:** 런타임에 세션·프로젝트·사용자·서버 ID에 바인딩되는 stdio MCP를 제공합니다(에이전트 위조 불가). 도구군은 **Memory**(`search_memory`, `list_memory_summaries`, `get_memory_sources`, `save_observation`, `save_preference`), **Task Pairs & Pool**(`pair_create`, `pair_dispatch`, `pair_verdict`, `pair_close`, `pair_task_update`, `pair_resource_claim`, `execution_pool_get` / `execution_pool_set`), **제어 노드 & Computer Use**(`list_machines`, `exec_remote`, `send_file_to_machine`, `fetch_file_from_machine`, `computer_use_docs`, `computer_use_call`), **Cloud Docs**(`cloud_docs`), **메시징**(`send_list_targets`, `send_im_message` / `collab_send`), **Cron**(`cron_create`, `cron_list`, `cron_update`, `cron_delete`, `cron_*_self`), **별칭/고정**(`resolve_alias`, `save_alias`, 고정, 음성 핫워드), **Capabilities**(`capability_*`), **P2P / 포트 포워딩**(`p2p_*`, `port_forward_*`)입니다.
 - **로컬 자동화(`imcodes send`):** `imcodes send`는 **로컬 머신**의 임의 창으로 직접 전송합니다(서버 간은 `collab_send`). 깊이·빈도·브로드캐스트 회로 차단기가 내장되어 로그·웹훅·운영 스크립트·챗봇·CI 알림을 에이전트에 연결합니다(`@` 파일, `@@` Team 토론, `@@all(config)` / `@@all+`, `;` 별칭, `^` 제어 노드, `&` Cloud Docs).
 
 ```bash
+# 내부 관리 세션 간(--reply는 IMCODES_SESSION 필요)
 imcodes send "Plan" "review the changes in src/api.ts"
 imcodes send "Cx" "run tests" --reply
 imcodes send --all "migration complete, check your end"
-imcodes send "Claude" "tests failed on main, check CI log at /tmp/ci.log and fix" --reply
+
+# 외부 시스템(GitHub PR/Issue, CI 알림, 챗봇) 비동기 웹훅 콜백
+imcodes send "Claude" "CI failed on main — check /tmp/ci.log and fix" \
+  --callback https://hooks.example.com/imcodes-result \
+  --callback-meta '{"pr":42,"repo":"app"}' \
+  --callback-doc @/etc/imcodes/ci-callback-api.md
 ```
+
+> **팁:** `--reply`는 내부 관리 세션 전용입니다. 외부 콜백에는 `--callback <url>`, `--callback-meta <json>`, `--callback-doc <텍스트 또는 @파일>`을 사용하세요. 자주 쓰는 콜백 API 문서는 세션 아이덴티티 파일에 저장하면 프롬프트 캐시로 토큰을 절약할 수 있습니다.
 
 ```python
 # monitor.py — script 세션에서 로그를 감시해 오류 시 에이전트 호출
@@ -291,7 +282,7 @@ English, 简体中文, 繁體中文, Español, Русский, 日本語, 한국
 - 또 다른 AI IDE가 아닙니다
 - 단순 채팅 래퍼가 아닙니다
 - 단순 원격 터미널 클라이언트가 아닙니다
-- Claude Code, Codex, Antigravity CLI, OpenClaw, Qwen을 대체하지 않습니다
+- Claude Code, Codex, Antigravity CLI, Qwen을 대체하지 않습니다
 - 그 위에서 동작하는 메시징·메모리·리뷰·제어 레이어입니다
 
 ## 선택형 하드웨어 확장: AIKVM (약 $15 AIKVMbox)
@@ -346,8 +337,8 @@ English, 简体中文, 繁體中文, Español, Русский, 日本語, 한국
 
 - macOS, Linux 또는 Windows (WSL 불필요: `irm https://im.codes/install.ps1 | iex`, 대체 `npm install -g imcodes`)
 - Node.js >= 22
-- **SDK 네이티브 세션은 `tmux` 불필요.** 원시 Shell 또는 레거시 CLI 세션을 사용할 때만 Linux/macOS는 [tmux](https://github.com/tmux/tmux), Windows 10+는 내장 ConPTY를 선택적으로 사용합니다.
-- 최소 1개 AI 코딩 에이전트(SDK 네이티브 권장): [Claude Code](https://github.com/anthropics/claude-code), [Codex](https://github.com/openai/codex), Antigravity CLI, [OpenClaw](https://openclaw.com), [Qwen](https://github.com/QwenLM/qwen-agent), Qoder, GitHub Copilot, Cursor, OpenCode, Grok, Kimi, DeepSeek, Hermes, Pi, Muse Code, 또는 CodeBuddy
+- **네이티브 SDK 및 ACP 프로토콜 직결**로 18개 이상의 주요 AI 엔진을 별도 터미널 멀티플렉서 없이 바로 사용합니다.
+- 최소 1개 AI 에이전트: [Claude Code](https://github.com/anthropics/claude-code), [Codex](https://github.com/openai/codex), Antigravity CLI, [Qwen](https://github.com/QwenLM/qwen-agent), Qoder, GitHub Copilot, Cursor, OpenCode, Grok, Kimi, DeepSeek, Hermes, Pi, Muse Code, 또는 CodeBuddy
 
 ## 프로젝트 소개
 
@@ -355,7 +346,7 @@ English, 简体中文, 繁體中文, Español, Русский, 日本語, 한국
 
 ## 면책 조항
 
-IM.codes는 독립적인 소스 공개(source-available) 프로젝트이며 Anthropic, OpenAI, Google, Alibaba, OpenClaw 또는 본문에 언급된 어떤 회사와도 제휴, 보증 또는 후원 관계가 없습니다. 모든 제품명과 상표는 각 소유자의 자산입니다.
+IM.codes는 독립적인 소스 공개(source-available) 프로젝트이며 Anthropic, OpenAI, Google, Alibaba 또는 본문에 언급된 어떤 회사와도 제휴, 보증 또는 후원 관계가 없습니다. 모든 제품명과 상표는 각 소유자의 자산입니다.
 
 ## 라이선스
 

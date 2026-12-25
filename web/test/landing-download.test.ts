@@ -86,6 +86,8 @@ describe('landing/index.html Liquid Glass UI, IM.codes pain-point narrative & de
     // Windows is no longer experimental & retired OpenSpec Auto Deliver is not promoted (all 7 languages)
     expect(landingHtml).not.toMatch(/experimental|试验性|試驗性|实验性|實驗性|実験的|실험적|экспериментал/i);
     expect(landingHtml).not.toMatch(/openspec|auto[\s-]?deliver/i);
+    // Removed runtimes & retired slogan stay zero across all 7 languages
+    expect(landingHtml).not.toMatch(/openclaw|tmux|conpty|effortless|claude-code-cli-sdk/i);
     // Pain 1 drops unfamiliar unread-badge / idle-flash jargon & Pain 5 centers phone-first computer-free control
     expect(landingHtml).not.toMatch(/未读红点|未讀紅點|unread badges|idle flash|未读角标|未讀角標|空闲闪烁|空閒閃爍|未読バッジ|アイドル点滅|미읽음 배지|읽지 않은 배지|유휴 깜빡임/i);
 
@@ -225,10 +227,16 @@ describe('landing/index.html Liquid Glass UI, IM.codes pain-point narrative & de
     expect(aikvmText).toContain('7.5 MB');
     expect(aikvmText).toContain('zero GPL/AGPL source code is copied');
 
-    // SDK-first positioning in Requirements (tmux/ConPTY optional only)
+    // Pure SDK-native & ACP positioning in Requirements (zero tmux/ConPTY references)
     const reqText = doc.querySelector('[data-i18n="req_mux"]')?.textContent ?? '';
     expect(reqText).toContain('SDK-native');
-    expect(reqText).toContain('optional');
+    expect(reqText).toContain('ACP');
+    expect(reqText).not.toMatch(/tmux|conpty/i);
+
+    // User Guide linked from nav, hero CTAs, and footer
+    expect(doc.querySelector('.nav-links a[href="guide/index.html"][data-i18n="nav_guide"]')).toBeTruthy();
+    expect(doc.querySelector('.hero-ctas a[href="guide/index.html"][data-i18n="nav_guide"]')).toBeTruthy();
+    expect(doc.querySelector('footer a[href="guide/index.html"][data-i18n="nav_guide"]')).toBeTruthy();
 
     dom.window.close();
   });
@@ -387,6 +395,7 @@ describe('landing/index.html Liquid Glass UI, IM.codes pain-point narrative & de
       expect(dict.demo2_desc).toBeTruthy();
       expect(dict.demo3_desc).toBeTruthy();
       expect(dict.footer_license).toBeTruthy();
+      expect(dict.nav_guide, `missing I18N["${lang}"]["nav_guide"]`).toBeTruthy();
       for (let i = 0; i <= 6; i++) {
         expect(dict[`dshot_cap_${i}`], `missing I18N["${lang}"]["dshot_cap_${i}"]`).toBeTruthy();
       }
