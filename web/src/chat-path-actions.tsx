@@ -1023,37 +1023,37 @@ export function splitTextWithCloudDocsAndUrls(
             continue;
           }
 
-          for (const aliasSeg of splitTextByAliasReferences(serverSeg.value)) {
-            const aliasBase = serverBase + aliasSeg.start;
-            if (aliasSeg.type === 'alias' && aliasSeg.name) {
-              parts.push(renderAliasRefAction({
-                key: `al${aliasBase}`,
-                name: aliasSeg.name,
-                raw: aliasSeg.value,
-                onQuote: options.onRemoteDesktopQuote,
-                labels: actionLabels,
-              }));
+          for (const urlChunk of splitTextByHttpUrls(serverSeg.value)) {
+            const urlBase = serverBase + urlChunk.start;
+            if (urlChunk.type === 'url') {
+              parts.push(
+                <ChatLoopbackLink
+                  key={`u${urlBase}`}
+                  href={urlChunk.href ?? urlChunk.value}
+                  onOpenLocalWebPreview={options.onOpenLocalWebPreview}
+                  onUrlClick={options.onUrlClick}
+                >
+                  {urlChunk.value}
+                </ChatLoopbackLink>,
+              );
               continue;
             }
 
-            for (const urlChunk of splitTextByHttpUrls(aliasSeg.value)) {
-              const urlBase = aliasBase + urlChunk.start;
-              if (urlChunk.type === 'url') {
-                parts.push(
-                  <ChatLoopbackLink
-                    key={`u${urlBase}`}
-                    href={urlChunk.href ?? urlChunk.value}
-                    onOpenLocalWebPreview={options.onOpenLocalWebPreview}
-                    onUrlClick={options.onUrlClick}
-                  >
-                    {urlChunk.value}
-                  </ChatLoopbackLink>,
-                );
+            for (const aliasSeg of splitTextByAliasReferences(urlChunk.value)) {
+              const aliasBase = urlBase + aliasSeg.start;
+              if (aliasSeg.type === 'alias' && aliasSeg.name) {
+                parts.push(renderAliasRefAction({
+                  key: `al${aliasBase}`,
+                  name: aliasSeg.name,
+                  raw: aliasSeg.value,
+                  onQuote: options.onRemoteDesktopQuote,
+                  labels: actionLabels,
+                }));
                 continue;
               }
 
-              for (const idSeg of splitPlainTextByCloudDocIds(urlChunk.value)) {
-                const segBase = urlBase + idSeg.start;
+              for (const idSeg of splitPlainTextByCloudDocIds(aliasSeg.value)) {
+                const segBase = aliasBase + idSeg.start;
                 if (idSeg.type === 'cloud_doc' && idSeg.docId) {
                   parts.push(renderCloudDocAction({
                     key: `cd${segBase}`,

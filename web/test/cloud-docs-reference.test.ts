@@ -14,6 +14,7 @@ import {
   mergeCloudDocQuoteText,
   parseCloudDocQuoteTag,
   resolveCloudDocQuoteTarget,
+  scanCloudDocQuoteTagAt,
   splitPlainTextByCloudDocIds,
   splitTextByCloudDocQuoteTags,
 } from '../src/cloud-docs-reference.js';
@@ -426,5 +427,65 @@ describe('cloud-docs-reference helpers', () => {
         { type: 'text', value: ' 并补充数据。' },
       ]);
     }
+  });
+
+  it('scans unclosed and whitespace-padded [CloudDoc: tags linearly without backtracking', () => {
+    const trailing = '[CloudDoc: ok.md | id=cdoc_ok1]';
+    const unclosedSpaces = `[CloudDoc:${' '.repeat(4000)} tail`;
+    const startedAt = performance.now();
+    const unclosedSegs = splitTextByCloudDocQuoteTags(unclosedSpaces);
+    const elapsedMs = performance.now() - startedAt;
+    expect(elapsedMs).toBeLessThan(200);
+    expect(unclosedSegs).toEqual([
+      { type: 'text', value: unclosedSpaces, start: 0, end: unclosedSpaces.length },
+    ]);
+
+    const nameWithSpacesThenValid = `[CloudDoc: x${' '.repeat(4000)} ${trailing}`;
+    const validSegs = splitTextByCloudDocQuoteTags(nameWithSpacesThenValid);
+    expect(validSegs).toEqual([
+      {
+        type: 'text',
+        value: `[CloudDoc: x${' '.repeat(4000)} `,
+        start: 0,
+        end: `[CloudDoc: x${' '.repeat(4000)} `.length,
+      },
+      {
+        type: 'cloud_doc',
+        value: trailing,
+        start: `[CloudDoc: x${' '.repeat(4000)} `.length,
+        end: nameWithSpacesThenValid.length,
+        docId: 'cdoc_ok1',
+        label: 'ok.md',
+        kind: 'quote',
+      },
+    ]);
+
+    // Filename with `[` and `;;(alias)` and trailing spaces before `|`
+    const trickyName = 'R&D [Draft ;;(prod) 方案.docx';
+    const trickyTag = `[CloudDoc: ${trickyName}   | id=cdoc_tricky1]`;
+    expect(scanCloudDocQuoteTagAt(trickyTag, 0)).toEqual({
+      matched: true,
+      end: trickyTag.length,
+      docId: 'cdoc_tricky1',
+      name: trickyName,
+      nextScanFrom: trickyTag.length,
+    });
+    expect(parseCloudDocQuoteTag(trickyTag)).toEqual({
+      docId: 'cdoc_tricky1',
+      name: trickyName,
+    });
+    expect(splitTextByCloudDocQuoteTags(`看 ${trickyTag} 和 ;;(prod)`)).toMatchObject([
+      { type: 'text', value: '看 ' },
+      { type: 'cloud_doc', docId: 'cdoc_tricky1', label: trickyName, value: trickyTag, kind: 'quote' },
+      { type: 'text', value: ' 和 ;;(prod)' },
+    ]);
+
+    // Trailing whitespace past the 300-char name cap before `|` still matches
+    const longName = 'a'.repeat(295);
+    const paddedLong = `[CloudDoc: ${longName}${' '.repeat(12)}| id=cdoc_long1]`;
+    expect(parseCloudDocQuoteTag(paddedLong)).toEqual({
+      docId: 'cdoc_long1',
+      name: longName,
+    });
   });
 });

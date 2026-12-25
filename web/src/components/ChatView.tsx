@@ -110,8 +110,6 @@ import { parseUnifiedDiff } from '@shared/unified-diff.js';
 
 import { isHtmlPreviewPath, type HtmlPreviewViewMode } from '@shared/html-preview.js';
 import { canonicalizeChatFilePath } from '@shared/chat-local-path.js';
-import { REMOTE_DESKTOP_CITATION_PREFIX } from '@shared/remote-desktop-reference.js';
-import { MACHINE_MARKER_PREFIX } from '@shared/machine-reference.js';
 import { FileBrowser, type FileBrowserPreviewRequest } from './file-browser-lazy.js';
 import { ChatMarkdown } from './ChatMarkdown.js';
 import type { ChatLocalWebPreviewOpenHandler } from './ChatLoopbackLink.js';
@@ -267,8 +265,7 @@ import {
   AGENT_DELEGATION_REPLY_TIMELINE_EVENT,
   readAgentDelegationSupervisionTaskProjection,
 } from '@shared/agent-delegation.js';
-import { AGENT_SKILL_REFERENCE_MARKER } from '@shared/agent-skill-references.js';
-import { SERVER_MARKER_PREFIX } from '@shared/server-reference.js';
+import { mayContainInlineReferenceToken } from '../util/inline-reference-tokens.js';
 import { parseTimelineDisplayText } from '../timeline-display-text.js';
 import { isTaskPairAggregateId, TASK_PAIR_AUTOMATION_KIND, TASK_PAIR_HEARTBEAT_AUTOMATION_KIND, TASK_PAIR_TIMELINE_EVENT } from '@shared/task-pair.js';
 import { TaskPairStatusPanelHost } from './TaskPairStatusPanel.js';
@@ -12526,10 +12523,7 @@ function splitPathsAndUrlsCore(
     hoistImagePreviews = false,
     taggedAttachmentPathsOnly = false,
   } = options;
-  const hasCloudDocText = text.includes('[CloudDoc:') || text.includes('cdoc_');
-  const hasRemoteDesktopText = text.includes(REMOTE_DESKTOP_CITATION_PREFIX) || text.includes(MACHINE_MARKER_PREFIX);
-  const hasAgentSkillText = text.includes(AGENT_SKILL_REFERENCE_MARKER);
-  const hasServerRefText = text.includes(SERVER_MARKER_PREFIX);
+  const hasInlineRefText = mayContainInlineReferenceToken(text) || text.includes('cdoc_');
   if (
     !onPathClick
     && !onUrlClick
@@ -12540,10 +12534,7 @@ function splitPathsAndUrlsCore(
     && !onCloudDocClick
     && !onRemoteDesktopClick
     && !onRemoteDesktopQuote
-    && !hasCloudDocText
-    && !hasRemoteDesktopText
-    && !hasAgentSkillText
-    && !hasServerRefText
+    && !hasInlineRefText
     && !compactPathBadge
   ) {
     const hasProse = text.trim().length > 0;

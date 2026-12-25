@@ -5767,4 +5767,33 @@ describe('ChatView', () => {
       else delete (URL as unknown as Record<string, unknown>).revokeObjectURL;
     }
   });
+
+  it('renders alias chip with copy button and no quote button in read-only preview tool rows containing only ;;(alias)', () => {
+    const events = [
+      {
+        eventId: 'preview-alias-tool-1',
+        sessionId: 'deck_preview_alias',
+        ts: 1,
+        seq: 1,
+        epoch: 1,
+        source: 'daemon',
+        confidence: 'authoritative',
+        type: 'tool.result',
+        payload: { output: ';;(prod_key)' },
+      },
+    ];
+    const { container } = render(
+      <ChatView
+        events={events as any}
+        loading={false}
+        sessionId="deck_preview_alias"
+        preview
+      />,
+    );
+    const chip = container.querySelector('.chat-alias-ref-chip');
+    expect(chip).not.toBeNull();
+    expect(chip?.getAttribute('data-copy-text')).toBe(';;(prod_key)');
+    expect(container.querySelector('[data-testid="chat-alias-ref-copy-btn"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="chat-alias-ref-quote-btn"]')).toBeNull();
+  });
 });

@@ -17,7 +17,8 @@ vi.mock('react-i18next', () => ({
 
 import { ChatMarkdown } from '../../src/components/ChatMarkdown';
 import { ChatMachinePresenceProvider } from '../../src/chat-machine-presence.js';
-import { renderRemoteDesktopAction } from '../../src/chat-path-actions.js';
+import { renderRemoteDesktopAction, splitTextWithCloudDocsAndUrls } from '../../src/chat-path-actions.js';
+import { formatCloudDocCitation } from '@shared/cloud-docs.js';
 import * as machinesApi from '../../src/api/machines.js';
 import { MACHINE_TERMINAL_CAPABILITY } from '@shared/machine-terminal.js';
 import { REMOTE_DESKTOP_CAPABILITY } from '@shared/remote-desktop.js';
@@ -2295,5 +2296,60 @@ describe('inline emStrong/del scan budget', () => {
         value: originalClipboard,
       });
     }
+  });
+
+  it('keeps HTTP URLs and CloudDoc filenames containing ;;(alias) intact while still rendering standalone alias chips', () => {
+    const url = 'https://example.com/a/;;(foo)/bar';
+    const docCitation = formatCloudDocCitation('report;;(prod).xlsx', 'cdoc_1');
+    const onRemoteDesktopQuote = vi.fn();
+
+    // 1. Plain-text helper: URL containing ;;(foo) stays intact; standalone ;;(bar) still renders as alias chip.
+    const plainNodes = splitTextWithCloudDocsAndUrls(`visit ${url} and ;;(bar)`, {
+      onUrlClick: () => {},
+      onRemoteDesktopQuote,
+      renderPlainText: (chunk, offset) => [<span key={`t${offset}`}>{chunk}</span>],
+    });
+    const plainResult = render(<div>{plainNodes}</div>);
+    const plainLink = plainResult.container.querySelector('a.chat-external-link');
+    expect(plainLink?.textContent).toBe(url);
+    expect(plainLink?.getAttribute('href')).toBe(url);
+    const plainAliases = Array.from(plainResult.container.querySelectorAll('.chat-alias-ref-chip'));
+    expect(plainAliases).toHaveLength(1);
+    expect(plainAliases[0]?.getAttribute('data-copy-text')).toBe(';;(bar)');
+
+    // 2. ChatMarkdown: URL and CloudDoc citation stay intact; standalone ;;(bar) and ;;(prod) render as alias chips.
+    const { container } = render(
+      <ChatMarkdown
+        text={`visit ${url} and ;;(bar) plus ${docCitation} and ;;(prod)`}
+        onUrlClick={() => {}}
+        onCloudDocClick={() => {}}
+        onRemoteDesktopQuote={onRemoteDesktopQuote}
+      />,
+    );
+    const mdLink = container.querySelector('a');
+    expect(mdLink?.getAttribute('href')).toBe(url);
+    expect(mdLink?.textContent).toBe(url);
+
+    const cloudChips = Array.from(container.querySelectorAll('[data-testid="chat-cloud-doc-link"]'));
+    expect(cloudChips).toHaveLength(1);
+    expect(cloudChips[0]?.getAttribute('data-copy-text')).toBe(docCitation);
+    expect(cloudChips[0]?.textContent).toContain('report;;(prod).xlsx');
+    expect(container.querySelector('[data-testid="chat-cloud-doc-copy-btn"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="chat-cloud-doc-quote-btn"]')).not.toBeNull();
+
+    const aliasChips = Array.from(container.querySelectorAll('.chat-alias-ref-chip'));
+    expect(aliasChips.map((el) => el.getAttribute('data-copy-text'))).toEqual([';;(bar)', ';;(prod)']);
+
+    // 3. GFM table cell with CloudDoc containing ;;(prod) stays intact alongside standalone alias
+    const tableResult = render(
+      <ChatMarkdown
+        text={`| doc | alias |\n| --- | --- |\n| ${docCitation} | ;;(prod) |`}
+        onCloudDocClick={() => {}}
+        onRemoteDesktopQuote={onRemoteDesktopQuote}
+      />,
+    );
+    expect(tableResult.container.querySelectorAll('tbody tr')).toHaveLength(1);
+    expect(tableResult.container.querySelector('[data-testid="chat-cloud-doc-link"]')?.getAttribute('data-copy-text')).toBe(docCitation);
+    expect(tableResult.container.querySelectorAll('.chat-alias-ref-chip')).toHaveLength(1);
   });
 });

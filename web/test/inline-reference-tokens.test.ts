@@ -113,4 +113,29 @@ describe('inline-reference-tokens unified scanner', () => {
       end: 42,
     });
   });
+
+  it('handles unclosed [CloudDoc: with 4000 spaces in linear time and preserves trailing valid tokens', () => {
+    const valid = '[CloudDoc: ok.md | id=cdoc_ok1]';
+    const prefix = `[CloudDoc:${' '.repeat(4000)} `;
+    const text = `${prefix}${valid}`;
+
+    const startedAt = performance.now();
+    const segs = splitInlineReferenceTokens(text);
+    const elapsedMs = performance.now() - startedAt;
+    expect(elapsedMs).toBeLessThan(200);
+    expect(segs).toEqual([
+      { type: 'text', raw: prefix, start: 0, end: prefix.length },
+      {
+        type: 'token',
+        kind: 'cloud_doc',
+        raw: valid,
+        label: 'ok.md',
+        id: 'cdoc_ok1',
+        start: prefix.length,
+        end: text.length,
+      },
+    ]);
+    expect(findInlineReferenceTokenAtOffset(text, text.length, 'backward')?.raw).toBe(valid);
+    expect(findInlineReferenceTokenAtOffset(text, 100, 'inside')).toBeNull();
+  });
 });

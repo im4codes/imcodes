@@ -58,6 +58,7 @@ import {
   extractCloudDocIdToken,
   findPairedCloudDocIdInTrailingText,
   parseCloudDocQuoteTag,
+  scanCloudDocQuoteTagAt,
   splitTextByCloudDocQuoteTags,
 } from '../cloud-docs-reference.js';
 import {
@@ -310,6 +311,20 @@ function renderToken(
         serverId: t.serverId,
         label: t.label,
         raw: t.raw,
+        onQuote: ctx.onRemoteDesktopQuote,
+        labels: ctx.remoteDesktopLabels,
+      });
+    }
+
+    case 'cloudDocQuoteRef': {
+      const t = token as unknown as { raw: string; docId: string; label: string };
+      if (inLink) return <span key={key}>{t.raw}</span>;
+      return renderCloudDocAction({
+        key,
+        docId: t.docId,
+        content: t.label,
+        kind: 'quote',
+        onCloudDocClick: ctx.onCloudDocClick,
         onQuote: ctx.onRemoteDesktopQuote,
         labels: ctx.remoteDesktopLabels,
       });
@@ -819,7 +834,7 @@ export function __getChatMarkdownCacheSizeForTests(): number {
 // plain text instead of wedging the main thread.
 const MAX_FAILED_INLINE_SCAN_CHARS = 250_000;
 let activeFailedInlineScanBudget = { remaining: MAX_FAILED_INLINE_SCAN_CHARS };
-let activeRemoteDesktopScanFlags = { rdCitation: false, machineRef: false, agentSkillRef: false, serverRef: false, aliasRef: false };
+let activeRemoteDesktopScanFlags = { cloudDocQuoteRef: false, rdCitation: false, machineRef: false, agentSkillRef: false, serverRef: false, aliasRef: false };
 
 /**
  * Mirrors marked's opening-delimiter guard so O(1) rejections (closing delimiters,
@@ -1362,6 +1377,28 @@ const chatMarkdownLexer = new Marked({
       },
     },
     {
+      name: 'cloudDocQuoteRef',
+      level: 'inline',
+      start(src) {
+        if (!activeRemoteDesktopScanFlags.cloudDocQuoteRef) return undefined;
+        const idx = src.indexOf(CLOUD_DOC_CITATION_PREFIX);
+        return idx === -1 ? undefined : idx;
+      },
+      tokenizer(src) {
+        if (!activeRemoteDesktopScanFlags.cloudDocQuoteRef || !src.startsWith(CLOUD_DOC_CITATION_PREFIX)) {
+          return undefined;
+        }
+        const match = scanCloudDocQuoteTagAt(src, 0);
+        if (!match.matched) return undefined;
+        return {
+          type: 'cloudDocQuoteRef',
+          raw: src.slice(0, match.end),
+          docId: match.docId,
+          label: match.name,
+        };
+      },
+    },
+    {
       name: 'agentSkillRef',
       level: 'inline',
       start(src) {
@@ -1500,6 +1537,7 @@ function parseMarkdownTokens(text: string, cacheKey?: string): Token[] {
   const previousScanFlags = activeRemoteDesktopScanFlags;
   activeFailedInlineScanBudget = { remaining: MAX_FAILED_INLINE_SCAN_CHARS };
   activeRemoteDesktopScanFlags = {
+    cloudDocQuoteRef: normalized.includes(CLOUD_DOC_CITATION_PREFIX),
     rdCitation: normalized.includes(REMOTE_DESKTOP_CITATION_PREFIX),
     machineRef: normalized.includes(MACHINE_MARKER_PREFIX),
     agentSkillRef: normalized.includes(AGENT_SKILL_REFERENCE_MARKER),
