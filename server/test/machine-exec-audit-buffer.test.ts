@@ -1105,7 +1105,10 @@ describe('machine_exec_audit async batch buffer', () => {
               },
             },
           },
-          query: async (_sql: string, params: unknown[] = []) => {
+          query: async (sql: string, params: unknown[] = []) => {
+            if (/^\s*(SET|RESET)\s+statement_timeout/i.test(sql)) {
+              return { rowCount: 0 };
+            }
             activeQueries += 1;
             maxActiveQueries = Math.max(maxActiveQueries, activeQueries);
             try {
@@ -1159,8 +1162,8 @@ describe('machine_exec_audit async batch buffer', () => {
       now: 1001,
     });
 
-    // Wait across 2 timeouts + 3rd healthy retry.
-    await new Promise((r) => setTimeout(r, 120));
+    // Wait across 2 timeouts (+ server-window cooldowns) and 3rd healthy retry.
+    await new Promise((r) => setTimeout(r, 260));
     await flushMachineExecAuditBuffer(pooledDb);
     expect(destroyedClients).toBe(2);
     expect(maxActiveClients).toBe(1);

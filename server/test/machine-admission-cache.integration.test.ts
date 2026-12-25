@@ -2,7 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { Hono } from 'hono';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { NODE_ROLE } from '../../shared/remote-exec.js';
-import { createDatabase, type Database } from '../src/db/client.js';
+import { createDatabase, DatabaseExecuteTimeoutError, type Database } from '../src/db/client.js';
 import { runMigrations } from '../src/db/migrate.js';
 import { createServer, createUser } from '../src/db/queries.js';
 import type { Env } from '../src/env.js';
@@ -596,5 +596,79 @@ describe('machine-admission-cache (real PostgreSQL 18)', () => {
     expect(rows).toEqual([{ correlation_id: healthyCid, user_id: healthyUser }]);
     expect(getMachineExecAuditBufferStats(dbA).poisonDropped).toBeGreaterThanOrEqual(1);
     expect(getMachineExecAuditBufferStats(dbA).queued).toBe(0);
+  });
+
+  it('R4 P0: cancels slow INSERT server-side before retry with zero pg_stat_activity overlap and enforces cooldown on unconfirmed disconnect', async () => {
+    const tbl = `r4_audit_overlap_${hex(4)}`;
+    const writerDb = createDatabase(process.env.TEST_DATABASE_URL!, { max: 1 });
+    await dbA.execute(`CREATE TABLE ${tbl} (id text PRIMARY KEY)`);
+    try {
+      // 1) Normal executeWithTimeout: server-side statement_timeout (72ms < 120ms) cancels slow INSERT.
+      let firstErr: unknown;
+      try {
+        await writerDb.executeWithTimeout(
+          `INSERT INTO ${tbl} (id) SELECT $1 FROM pg_sleep(1.5)`,
+          ['slow-1'],
+          120,
+        );
+      } catch (err) {
+        firstErr = err;
+      }
+      expect(firstErr).toBeInstanceOf(DatabaseExecuteTimeoutError);
+      expect((firstErr as DatabaseExecuteTimeoutError).serverConfirmedCanceled).toBe(true);
+
+      // Immediately after timeout returns, PostgreSQL MUST have 0 active INSERTs on this table.
+      const activeAfterCancel = await dbA.queryOne<{ n: string }>(
+        `SELECT count(*)::text AS n FROM pg_stat_activity
+          WHERE state = 'active' AND pid <> pg_backend_pid() AND query LIKE $1`,
+        [`%INSERT INTO ${tbl}%`],
+      );
+      expect(Number(activeAfterCancel?.n ?? '0')).toBe(0);
+
+      // Next healthy write succeeds cleanly without overlapping.
+      await writerDb.executeWithTimeout(
+        `INSERT INTO ${tbl} (id) VALUES ($1)`,
+        ['fast-2'],
+        500,
+      );
+
+      // Even after 1.6s (longer than pg_sleep(1.5)), the canceled INSERT never committed.
+      await new Promise((r) => setTimeout(r, 1_600));
+      const committed = await dbA.query<{ id: string }>(`SELECT id FROM ${tbl} ORDER BY id`);
+      expect(committed.map((r) => r.id)).toEqual(['fast-2']);
+
+      // 2) Forced unconfirmed client disconnect: enforces server-deadline cooldown before next retry.
+      let unconfErr: unknown;
+      try {
+        await writerDb.executeWithTimeout(
+          `INSERT INTO ${tbl} (id) SELECT $1 FROM pg_sleep(0.3)`,
+          ['unc-1'],
+          40,
+          { statementTimeoutMs: 250 },
+        );
+      } catch (err) {
+        unconfErr = err;
+      }
+      expect(unconfErr).toBeInstanceOf(DatabaseExecuteTimeoutError);
+      expect((unconfErr as DatabaseExecuteTimeoutError).serverConfirmedCanceled).toBe(false);
+      const retryAfter = (unconfErr as DatabaseExecuteTimeoutError).retryNotBeforeMs!;
+      expect(retryAfter).toBeGreaterThan(Date.now());
+
+      // Immediate retry refuses to overlap while the old server-side window is still active.
+      await expect(
+        writerDb.executeWithTimeout(`INSERT INTO ${tbl} (id) VALUES ($1)`, ['blocked-overlap'], 500),
+      ).rejects.toThrow(/db_execute_cooldown_/);
+
+      // After cooldown expires, healthy writes resume cleanly.
+      const waitMs = Math.max(0, retryAfter - Date.now() + 20);
+      await new Promise((r) => setTimeout(r, waitMs));
+      await writerDb.executeWithTimeout(`INSERT INTO ${tbl} (id) VALUES ($1)`, ['after-cool-3'], 500);
+      const finalIds = (await dbA.query<{ id: string }>(`SELECT id FROM ${tbl} ORDER BY id`)).map((r) => r.id);
+      expect(finalIds).toContain('fast-2');
+      expect(finalIds).toContain('after-cool-3');
+    } finally {
+      await writerDb.close().catch(() => {});
+      await dbA.execute(`DROP TABLE IF EXISTS ${tbl}`);
+    }
   });
 });

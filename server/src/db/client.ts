@@ -15,6 +15,28 @@ export const DEFAULT_DB_POOL_CONNECTION_TIMEOUT_MS = 5_000;
 export const DEFAULT_DB_POOL_IDLE_TIMEOUT_MS = 30_000;
 export const DEFAULT_DB_STATEMENT_TIMEOUT_MS = 15_000;
 
+export class DatabaseExecuteTimeoutError extends Error {
+  readonly serverConfirmedCanceled: boolean;
+  readonly retryNotBeforeMs?: number;
+
+  constructor(
+    message: string,
+    options: { serverConfirmedCanceled: boolean; retryNotBeforeMs?: number; cause?: unknown },
+  ) {
+    super(message, options.cause !== undefined ? { cause: options.cause } : undefined);
+    this.name = 'DatabaseExecuteTimeoutError';
+    this.serverConfirmedCanceled = options.serverConfirmedCanceled;
+    if (options.retryNotBeforeMs !== undefined) {
+      this.retryNotBeforeMs = options.retryNotBeforeMs;
+    }
+  }
+}
+
+export interface DatabaseExecuteTimeoutOptions {
+  /** Server-side PostgreSQL `statement_timeout` (defaults to `Math.floor(timeoutMs * 0.6)`). */
+  statementTimeoutMs?: number;
+}
+
 export interface DatabasePoolOptions {
   max?: number;
   connectionTimeoutMillis?: number;
@@ -72,6 +94,7 @@ export interface DatabaseConnectionOptions {
  */
 export class Database {
   private inTransaction = false;
+  private unconfirmedWriteDeadlineMs = 0;
 
   constructor(
     private queryable: Queryable,
@@ -109,22 +132,45 @@ export class Database {
 
   /**
    * Execute a single statement on a dedicated borrowed PoolClient with a strict
-   * wall-clock deadline covering both connection acquisition and query execution.
-   * On timeout, destroys the underlying physical socket and releases the client
-   * with the timeout error so pool slots are reclaimed immediately and retries
-   * never stack wedged queries.
+   * server-side `statement_timeout` (shorter than the client deadline) plus a
+   * wall-clock client deadline covering connection acquisition, setup, and query.
+   *
+   * - When PostgreSQL cancels the statement with `57014`, the backend is confirmed
+   *   idle and the pooled client is reset and returned cleanly.
+   * - When the client deadline fires before `57014` arrives (e.g. wedged TCP socket),
+   *   the physical socket is destroyed immediately and a cooldown deadline covering the
+   *   remaining server-side `statement_timeout` window is enforced before the next
+   *   call on this `Database` so retries cannot overlap still-running SQL on PostgreSQL.
    */
   async executeWithTimeout(
     sql: string,
     params: unknown[] = [],
     timeoutMs: number,
+    options?: DatabaseExecuteTimeoutOptions,
   ): Promise<{ changes: number }> {
     if (!this.pool) {
       return this.execute(sql, params);
     }
-    const effectiveTimeoutMs = Math.max(1, timeoutMs);
-    const deadline = Date.now() + effectiveTimeoutMs;
-    const connectTimeoutErr = new Error(`db_connect_timeout_${effectiveTimeoutMs}ms`);
+    const effectiveTimeoutMs = Math.max(1, Math.trunc(timeoutMs));
+    const nowStart = Date.now();
+    if (nowStart < this.unconfirmedWriteDeadlineMs) {
+      throw new DatabaseExecuteTimeoutError(
+        `db_execute_cooldown_${this.unconfirmedWriteDeadlineMs - nowStart}ms`,
+        {
+          serverConfirmedCanceled: false,
+          retryNotBeforeMs: this.unconfirmedWriteDeadlineMs,
+        },
+      );
+    }
+    const serverStatementTimeoutMs = Math.max(
+      1,
+      Math.trunc(options?.statementTimeoutMs ?? Math.max(1, Math.floor(effectiveTimeoutMs * 0.6))),
+    );
+    const deadline = nowStart + effectiveTimeoutMs;
+    const connectTimeoutErr = new DatabaseExecuteTimeoutError(
+      `db_connect_timeout_${effectiveTimeoutMs}ms`,
+      { serverConfirmedCanceled: true },
+    );
     const client = await new Promise<pg.PoolClient>((resolve, reject) => {
       let settled = false;
       const timer = setTimeout(() => {
@@ -153,6 +199,8 @@ export class Database {
     });
 
     let released = false;
+    let statementTimeoutApplied = false;
+    let unconfirmedTimeout = false;
     const destroyClient = (err: Error) => {
       if (released) return;
       released = true;
@@ -169,35 +217,101 @@ export class Database {
       }
     };
 
-    const remainingMs = Math.max(1, deadline - Date.now());
-    const queryPromise = client.query(sql, params);
-    queryPromise.catch(() => {});
-    let queryTimer: ReturnType<typeof setTimeout> | null = null;
-    let queryTimedOut = false;
-    const executeTimeoutErr = new Error(`db_execute_timeout_${effectiveTimeoutMs}ms`);
-    try {
-      const result = await Promise.race([
-        queryPromise,
-        new Promise<never>((_resolve, reject) => {
-          queryTimer = setTimeout(() => {
-            queryTimedOut = true;
-            queryTimer = null;
-            destroyClient(executeTimeoutErr);
-            reject(executeTimeoutErr);
-          }, remainingMs);
-          queryTimer.unref?.();
-        }),
-      ]);
-      return { changes: result.rowCount ?? 0 };
-    } finally {
-      if (queryTimer !== null) clearTimeout(queryTimer);
-      if (!released) {
-        released = true;
-        client.release();
+    const runBounded = async <T>(queryPromise: Promise<T>, label: string, markUnconfirmedOnTimeout: boolean): Promise<T> => {
+      queryPromise.catch(() => {});
+      const remainingMs = Math.max(1, deadline - Date.now());
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const retryNotBeforeMs = markUnconfirmedOnTimeout
+        ? Date.now() + serverStatementTimeoutMs + 50
+        : undefined;
+      const timeoutErr = new DatabaseExecuteTimeoutError(
+        `${label}_${effectiveTimeoutMs}ms`,
+        {
+          serverConfirmedCanceled: !markUnconfirmedOnTimeout,
+          ...(retryNotBeforeMs !== undefined ? { retryNotBeforeMs } : {}),
+        },
+      );
+      try {
+        return await Promise.race([
+          queryPromise,
+          new Promise<never>((_resolve, reject) => {
+            timer = setTimeout(() => {
+              timer = null;
+              if (markUnconfirmedOnTimeout) {
+                unconfirmedTimeout = true;
+                this.unconfirmedWriteDeadlineMs = Math.max(
+                  this.unconfirmedWriteDeadlineMs,
+                  retryNotBeforeMs!,
+                );
+              }
+              destroyClient(timeoutErr);
+              reject(timeoutErr);
+            }, remainingMs);
+            timer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (timer !== null) clearTimeout(timer);
       }
-      if (queryTimedOut) {
+    };
+
+    let activeQueryPromise: Promise<unknown> | null = null;
+    try {
+      // Configure server-side statement_timeout on the dedicated physical client so
+      // PostgreSQL itself cancels the query before the client socket deadline fires.
+      const setPromise = client.query(`SET statement_timeout = ${serverStatementTimeoutMs}`);
+      activeQueryPromise = setPromise;
+      await runBounded(setPromise, 'db_set_timeout', false);
+      statementTimeoutApplied = true;
+
+      const queryPromise = client.query(sql, params);
+      activeQueryPromise = queryPromise;
+      const result = await runBounded(queryPromise, 'db_execute_timeout', true);
+      return { changes: result.rowCount ?? 0 };
+    } catch (err) {
+      if (err && typeof err === 'object' && (err as { code?: unknown }).code === '57014') {
+        throw new DatabaseExecuteTimeoutError(`db_execute_timeout_${effectiveTimeoutMs}ms`, {
+          serverConfirmedCanceled: true,
+          cause: err,
+        });
+      }
+      throw err;
+    } finally {
+      if (!released) {
+        if (statementTimeoutApplied) {
+          let resetFailed: Error | undefined;
+          try {
+            const resetPromise = client.query('RESET statement_timeout');
+            resetPromise.catch(() => {});
+            const resetRemainingMs = Math.max(50, Math.min(250, deadline - Date.now() + 100));
+            let resetTimer: ReturnType<typeof setTimeout> | null = null;
+            try {
+              await Promise.race([
+                resetPromise,
+                new Promise<never>((_resolve, reject) => {
+                  resetTimer = setTimeout(() => {
+                    resetTimer = null;
+                    reject(new Error('db_reset_statement_timeout_expired'));
+                  }, resetRemainingMs);
+                  resetTimer.unref?.();
+                }),
+              ]);
+            } finally {
+              if (resetTimer !== null) clearTimeout(resetTimer);
+            }
+          } catch (resetErr) {
+            resetFailed = resetErr instanceof Error ? resetErr : new Error(String(resetErr));
+          }
+          released = true;
+          client.release(resetFailed);
+        } else {
+          released = true;
+          client.release();
+        }
+      }
+      if (unconfirmedTimeout && activeQueryPromise) {
         await Promise.race([
-          queryPromise.catch(() => {}),
+          activeQueryPromise.catch(() => {}),
           new Promise<void>((resolve) => {
             const t = setTimeout(resolve, 250);
             t.unref?.();

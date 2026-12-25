@@ -296,6 +296,7 @@ class AuditWriteBuffer {
   private pendingSweepTimer: ReturnType<typeof setTimeout> | null = null;
   private inFlightFlush: Promise<void> | null = null;
   private activeUnboundedWrite: Promise<void> | null = null;
+  private retryNotBeforeMs = 0;
   private readonly flushWaiters = new Set<() => void>();
   private lastFlushedTerminalIdsSize = 0;
   private requestedFlushMode: 'none' | 'full_batches' | 'all' = 'none';
@@ -369,13 +370,19 @@ class AuditWriteBuffer {
 
   private scheduleTimer(): void {
     if (this.timer !== null || this.queue.length === 0 || this.activeUnboundedWrite !== null) return;
+    const cooldownRemainingMs = Math.max(0, this.retryNotBeforeMs - Date.now());
+    const delayMs = Math.max(this.flushIntervalMs, cooldownRemainingMs);
     this.timer = setTimeout(() => {
       this.timer = null;
       if (this.activeUnboundedWrite !== null) return;
+      if (Date.now() < this.retryNotBeforeMs) {
+        this.scheduleTimer();
+        return;
+      }
       if (this.sweepStalePending(Date.now()) > 0 || this.queue.length > 0) {
         this.requestBackgroundFlush('all');
       }
-    }, this.flushIntervalMs);
+    }, delayMs);
     this.timer.unref?.();
   }
 
@@ -508,6 +515,10 @@ class AuditWriteBuffer {
   private requestBackgroundFlush(mode: 'full_batches' | 'all'): void {
     this.upgradeRequestedMode(mode, false);
     if (this.inFlightFlush !== null || this.activeUnboundedWrite !== null) return;
+    if (Date.now() < this.retryNotBeforeMs) {
+      this.scheduleTimer();
+      return;
+    }
     this.startFlushRunner();
   }
 
@@ -698,6 +709,12 @@ class AuditWriteBuffer {
       } catch (err) {
         const cause = err instanceof BatchFlushTransientError ? err.causeError : err;
         const toRestore = err instanceof BatchFlushTransientError ? err.remainingRows : batch;
+        const retryNotBeforeMs = cause && typeof cause === 'object'
+          ? (cause as { retryNotBeforeMs?: unknown }).retryNotBeforeMs
+          : undefined;
+        if (typeof retryNotBeforeMs === 'number' && Number.isFinite(retryNotBeforeMs)) {
+          this.retryNotBeforeMs = Math.max(this.retryNotBeforeMs, retryNotBeforeMs);
+        }
         this.failedFlushCount += 1;
         this.lastFlushError = cause instanceof Error ? cause.message : String(cause);
         this.restoreFailedBatch(toRestore);
@@ -763,6 +780,12 @@ class AuditWriteBuffer {
       // waiter (zero listener leak) instead of stacking another overlapping db.execute() call.
       return this.waitForCurrentFlush(options?.timeoutMs);
     }
+    if (Date.now() < this.retryNotBeforeMs) {
+      // An unconfirmed socket-destroy timeout is cooling down for the server-side
+      // statement_timeout window; schedule retry after cooldown instead of overlapping.
+      this.scheduleTimer();
+      return Promise.resolve();
+    }
     if (this.queue.length === 0 && (!includePending || this.pendingIntents.size === 0)) {
       if (this.inFlightFlush) {
         return this.waitForCurrentFlush(options?.timeoutMs);
@@ -782,6 +805,7 @@ class AuditWriteBuffer {
     this.clearPendingSweepTimer();
     this.notifyFlushWaiters();
     this.activeUnboundedWrite = null;
+    this.retryNotBeforeMs = 0;
     this.requestedFlushMode = 'none';
     this.requestedIncludePending = false;
     this.lastFlushedTerminalIdsSize = 0;
