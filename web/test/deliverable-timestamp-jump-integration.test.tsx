@@ -222,4 +222,226 @@ describe('Deliverable timestamp-only jump integration (real useTimeline + ChatVi
     expect(Array.from(fbAfterB.querySelectorAll('[data-testid="deliverable-capsule"]')).map((el) => el.getAttribute('data-deliverable-id'))).toEqual(['del_B']);
     expect(peekPendingDeliverableSourceJump()).toBeNull();
   });
+
+  it('never restores gap-stitched fragments after snapshot reset and extends ranges when new events arrive on an initially empty cache', async () => {
+    // 1. Reload / snapshot restore isolation (separate sessionName).
+    const sReload = 'deck_seq_reload_brain';
+    const reloadHistory: TimelineEvent[] = [
+      makeEvent('r_userA', 'user.message', 1_000, 'Question A', sReload),
+      makeEvent('r_fa', 'assistant.text', 1_500, 'Answer A', sReload),
+      makeEvent('r_userB', 'user.message', 2_000, 'Question B', sReload),
+      makeEvent('r_fb', 'assistant.text', 2_500, 'Answer B', sReload),
+      makeEvent('r_userRecent', 'user.message', 20_000, 'Recent ask', sReload),
+      makeEvent('r_recent', 'assistant.text', 20_100, 'Recent reply', sReload),
+    ];
+    ingestTimelineEventForCache(reloadHistory[4]!, serverId);
+    ingestTimelineEventForCache(reloadHistory[5]!, serverId);
+    fetchHistoryMock.mockImplementation(async (
+      _sid: string,
+      _sess: string,
+      options: { afterTs?: number; beforeTs?: number },
+    ) => {
+      const before = options.beforeTs ?? Number.POSITIVE_INFINITY;
+      const rows = options.afterTs === undefined
+        ? reloadHistory.filter((ev) => ev.ts < before)
+        : reloadHistory.filter((ev) => ev.ts > options.afterTs! && ev.ts < before);
+      return { events: rows, hasMore: false };
+    });
+    const rDelivA = makeDeliverable('r_del_A', 'Pack A', 1_200, serverId, sReload);
+    const rDelivB = makeDeliverable('r_del_B', 'Pack B', 2_200, serverId, sReload);
+    apiMocks.listDeliverables.mockResolvedValue({
+      items: [rDelivA, rDelivB],
+      total: 2,
+      page: 1,
+      pageSize: 20,
+      totalPages: 1,
+      counts: { total: 2, pinned: 0, currentSession: 2 },
+    });
+    function ReloadHarness() {
+      const timeline = useTimeline(sReload, null, serverId, { isActiveSession: false });
+      return h(ChatView, {
+        events: timeline.events,
+        loading: timeline.loading,
+        visible: true,
+        sessionId: sReload,
+        serverId,
+        workdir: '/project',
+        hasOlderHistory: true,
+        onLoadMessageContext: timeline.loadMessageContext,
+        loadedTimelineRanges: timeline.loadedTimelineRanges,
+        messagePinsEnabled: true,
+      });
+    }
+    const clickJumpIn = async (v: ReturnType<typeof render>, delivId: string) => {
+      fireEvent.click(await v.findByTestId('deliverables-trigger'));
+      const cards = await v.findAllByTestId('deliverables-card');
+      const card = cards.find((c) => c.getAttribute('data-deliverable-id') === delivId)!;
+      const btn = Array.from(card.querySelectorAll('button')).find((b) => b.textContent?.includes('deliverables.jumpToSource'))!;
+      fireEvent.click(btn);
+    };
+    const v1 = render(h(ReloadHarness, {}));
+    await clickJumpIn(v1, 'r_del_A');
+    await waitFor(() => {
+      expect(v1.container.querySelector('[data-event-id="r_fa"]')?.classList.contains('chat-pin-located')).toBe(true);
+    }, { timeout: 2_000 });
+    v1.unmount();
+
+    // Flush snapshot & wipe memory cache (simulate page reload).
+    __resetTimelineCacheForTests();
+    const v1Reloaded = render(h(ReloadHarness, {}));
+    await waitFor(() => expect(v1Reloaded.container.querySelector('[data-event-id="r_recent"]')).not.toBeNull());
+    // Disjoint r_fa must NOT be persisted into snapshot, and r_del_B must NOT bind to r_fa.
+    expect(v1Reloaded.container.querySelector('[data-event-id="r_fa"]')).toBeNull();
+    expect(v1Reloaded.container.querySelectorAll('[data-testid="deliverable-capsule"]')).toHaveLength(0);
+    v1Reloaded.unmount();
+
+    // 2. Empty initial cache -> click A -> unmount -> ingest B -> remount (separate sessionName).
+    __resetTimelineCacheForTests();
+    fetchHistoryMock.mockReset();
+    const sEmpty = 'deck_seq_empty_brain';
+    const emptyHistory: TimelineEvent[] = [
+      makeEvent('e_userA', 'user.message', 1_000, 'Question A', sEmpty),
+      makeEvent('e_fa', 'assistant.text', 1_500, 'Answer A', sEmpty),
+    ];
+    fetchHistoryMock.mockImplementation(async (
+      _sid: string,
+      _sess: string,
+      options: { afterTs?: number; beforeTs?: number },
+    ) => {
+      const before = options.beforeTs ?? Number.POSITIVE_INFINITY;
+      const rows = options.afterTs === undefined
+        ? emptyHistory.filter((ev) => ev.ts < before)
+        : emptyHistory.filter((ev) => ev.ts > options.afterTs! && ev.ts < before);
+      return { events: rows, hasMore: false };
+    });
+    const eDelivA = makeDeliverable('e_del_A', 'Pack A', 1_200, serverId, sEmpty);
+    const eDelivB = makeDeliverable('e_del_B', 'Pack B', 2_200, serverId, sEmpty);
+    apiMocks.listDeliverables.mockResolvedValue({
+      items: [eDelivA, eDelivB],
+      total: 2,
+      page: 1,
+      pageSize: 20,
+      totalPages: 1,
+      counts: { total: 2, pinned: 0, currentSession: 2 },
+    });
+    function EmptyHarness() {
+      const timeline = useTimeline(sEmpty, null, serverId, { isActiveSession: false });
+      return h(ChatView, {
+        events: timeline.events,
+        loading: timeline.loading,
+        visible: true,
+        sessionId: sEmpty,
+        serverId,
+        workdir: '/project',
+        hasOlderHistory: true,
+        onLoadMessageContext: timeline.loadMessageContext,
+        loadedTimelineRanges: timeline.loadedTimelineRanges,
+        messagePinsEnabled: true,
+      });
+    }
+    const v2 = render(h(EmptyHarness, {}));
+    await clickJumpIn(v2, 'e_del_A');
+    await waitFor(() => {
+      expect(v2.container.querySelector('[data-event-id="e_fa"]')?.classList.contains('chat-pin-located')).toBe(true);
+    }, { timeout: 2_000 });
+    v2.unmount();
+
+    ingestTimelineEventForCache(makeEvent('e_userB', 'user.message', 2_000, 'Question B', sEmpty), serverId);
+    ingestTimelineEventForCache(makeEvent('e_fb', 'assistant.text', 2_500, 'Answer B', sEmpty), serverId);
+    const v2Remount = render(h(EmptyHarness, {}));
+    await waitFor(() => {
+      const fb = v2Remount.container.querySelector('[data-event-id="e_fb"]');
+      expect(fb?.querySelectorAll('[data-testid="deliverable-capsule"]')).toHaveLength(1);
+    }, { timeout: 2_000 });
+    expect(Array.from(v2Remount.container.querySelector('[data-event-id="e_fa"]')!.querySelectorAll('[data-testid="deliverable-capsule"]')).map((el) => el.getAttribute('data-deliverable-id'))).toEqual(['e_del_A']);
+    expect(Array.from(v2Remount.container.querySelector('[data-event-id="e_fb"]')!.querySelectorAll('[data-testid="deliverable-capsule"]')).map((el) => el.getAttribute('data-deliverable-id'))).toEqual(['e_del_B']);
+    v2Remount.unmount();
+  });
+
+  it('retains a 17th older disjoint fragment via LRU eviction and prunes evicted fragment events', async () => {
+    const sLru = 'deck_seq_lru_brain';
+    const tailEvents: TimelineEvent[] = [
+      makeEvent('l_userRecent', 'user.message', 200_000, 'Recent ask', sLru),
+      makeEvent('l_recent', 'assistant.text', 200_100, 'Recent reply', sLru),
+    ];
+    ingestTimelineEventForCache(tailEvents[0]!, serverId);
+    ingestTimelineEventForCache(tailEvents[1]!, serverId);
+
+    // 17th older fragment sitting BEFORE all 16 previously loaded fragments.
+    const oldestTarget: TimelineEvent[] = [
+      makeEvent('l_u_oldest', 'user.message', 1_000, 'Oldest U', sLru),
+      makeEvent('l_a_oldest', 'assistant.text', 1_500, 'Oldest A', sLru),
+    ];
+    const allFragments: Array<{ start: number; end: number; events: TimelineEvent[] }> = [
+      { start: 1_000, end: 1_500, events: oldestTarget },
+    ];
+    for (let i = 0; i < 16; i += 1) {
+      const baseTs = 10_000 + i * 2_000;
+      allFragments.push({
+        start: baseTs,
+        end: baseTs + 500,
+        events: [
+          makeEvent(`l_u_${i}`, 'user.message', baseTs, `U ${i}`, sLru),
+          makeEvent(`l_a_${i}`, 'assistant.text', baseTs + 500, `A ${i}`, sLru),
+        ],
+      });
+    }
+    // Simulate each jump loading a truly disjoint history window separated by unloaded gaps.
+    fetchHistoryMock.mockImplementation(async (
+      _sid: string,
+      _sess: string,
+      options: { afterTs?: number; beforeTs?: number },
+    ) => {
+      const targetTs = options.afterTs !== undefined ? options.afterTs + 1 : (options.beforeTs ?? 0) - 1;
+      const owner = allFragments.find((f) => targetTs >= f.start && targetTs <= f.end);
+      const pool = owner ? owner.events : [];
+      const before = options.beforeTs ?? Number.POSITIVE_INFINITY;
+      const rows = options.afterTs === undefined
+        ? pool.filter((ev) => ev.ts < before)
+        : pool.filter((ev) => ev.ts > options.afterTs! && ev.ts < before);
+      return { events: rows, hasMore: false };
+    });
+
+    const delivOldest = makeDeliverable('l_del_oldest', 'Oldest Pack', 1_200, serverId, sLru);
+    apiMocks.listDeliverables.mockResolvedValue({
+      items: [delivOldest],
+      total: 1,
+      page: 1,
+      pageSize: 20,
+      totalPages: 1,
+      counts: { total: 1, pinned: 0, currentSession: 1 },
+    });
+
+    let tl: ReturnType<typeof useTimeline> | null = null;
+    function LruHarness() {
+      tl = useTimeline(sLru, null, serverId, { isActiveSession: false });
+      return h(ChatView, {
+        events: tl.events,
+        loading: tl.loading,
+        visible: true,
+        sessionId: sLru,
+        serverId,
+        workdir: '/project',
+        hasOlderHistory: true,
+        onLoadMessageContext: tl.loadMessageContext,
+        loadedTimelineRanges: tl.loadedTimelineRanges,
+        messagePinsEnabled: true,
+      });
+    }
+    const v = render(h(LruHarness, {}));
+    for (let i = 0; i < 16; i += 1) {
+      await tl!.loadMessageContext(null, 10_200 + i * 2_000);
+    }
+
+    // Now click the 17th older fragment at 1200 -> must stay retained and highlight l_a_oldest!
+    fireEvent.click(await v.findByTestId('deliverables-trigger'));
+    fireEvent.click(await v.findByText('deliverables.jumpToSource'));
+    await waitFor(() => {
+      expect(v.container.querySelector('[data-event-id="l_a_oldest"]')?.classList.contains('chat-pin-located')).toBe(true);
+    }, { timeout: 2_000 });
+    expect(v.container.querySelector('[data-event-id="l_a_oldest"]')?.querySelector('[data-testid="deliverable-capsule"]')).not.toBeNull();
+    // Least-recently-used fragment #0 (10_000..10_500) must have been evicted alongside its events.
+    expect(tl!.events.some((ev) => ev.eventId === 'l_a_0')).toBe(false);
+    expect(tl!.loadedTimelineRanges?.some((r) => r.startTs === 1_000 && r.endTs === 1_500)).toBe(true);
+  });
 });

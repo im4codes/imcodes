@@ -8,6 +8,49 @@ import {
 } from '../deliverable-capsule-matching.js';
 
 const loadedRangesByCacheKey = new Map<string, readonly LoadedTimelineRange[]>();
+let nextLoadedRangeAccessSeq = 1;
+
+/**
+ * Strip ephemeral disjoint jump-context fragments before writing timeline
+ * snapshots to localStorage/sessionStorage so a reloaded page never restores
+ * a gap-stitched timeline without its range boundaries.
+ */
+function filterEventsForSnapshot(cacheKey: string, tail: TimelineEvent[]): TimelineEvent[] {
+  const ranges = loadedRangesByCacheKey.get(cacheKey);
+  if (!ranges || ranges.length === 0) return tail;
+  const openTail = ranges.find((r) => r.endTs === Number.POSITIVE_INFINITY);
+  if (!openTail) return [];
+  return tail.filter((ev) => ev.ts >= openTail.startTs);
+}
+
+/**
+ * Keep `loadedRangesByCacheKey` aligned when a live/cached event is ingested
+ * after a disjoint historical jump loaded onto an initially empty cache.
+ */
+function extendLoadedRangesForIngestedEvent(cacheKey: string, eventTs: number): void {
+  const ranges = loadedRangesByCacheKey.get(cacheKey);
+  if (!ranges || ranges.length === 0 || !Number.isFinite(eventTs)) return;
+  if (ranges.some((r) => eventTs >= r.startTs && eventTs <= r.endTs)) return;
+  const hasOpenTail = ranges.some((r) => r.endTs === Number.POSITIVE_INFINITY);
+  if (!hasOpenTail) {
+    const maxFiniteEnd = ranges.reduce((max, r) => Math.max(max, r.endTs), Number.NEGATIVE_INFINITY);
+    if (eventTs > maxFiniteEnd) {
+      loadedRangesByCacheKey.set(
+        cacheKey,
+        mergeLoadedTimelineRanges(ranges, { startTs: eventTs, endTs: Number.POSITIVE_INFINITY }),
+      );
+      return;
+    }
+  }
+  loadedRangesByCacheKey.set(
+    cacheKey,
+    mergeLoadedTimelineRanges(ranges, {
+      startTs: eventTs,
+      endTs: eventTs,
+      accessSeq: nextLoadedRangeAccessSeq++,
+    }),
+  );
+}
 import {
   clearIncognitoTimelineRegistry,
   isIncognitoTimelineSession,
@@ -2010,10 +2053,11 @@ function areTimelineSnapshotTailsSame(left: TimelineEvent[] | undefined, right: 
 function persistTimelineSnapshotTail(cacheKey: string, tail: TimelineEvent[]): void {
   if (isCacheKeyIncognito(cacheKey)) return;
   try {
-    if (tail.length === 0) {
+    const snapshotTail = filterEventsForSnapshot(cacheKey, tail);
+    if (snapshotTail.length === 0) {
       safeLocalStorageRemoveItem(getTimelineSnapshotStorageKey(cacheKey));
       try { sessionStorage.removeItem(getTimelineSnapshotStorageKey(cacheKey)); } catch { /* ignore */ }
-      lastWrittenTimelineSnapshotTails.set(cacheKey, tail);
+      lastWrittenTimelineSnapshotTails.set(cacheKey, snapshotTail);
       return;
     }
     // Quota-aware write. The compact, renderable-only value keeps many session
@@ -2022,7 +2066,7 @@ function persistTimelineSnapshotTail(cacheKey: string, tail: TimelineEvent[]): v
     const storageKey = getTimelineSnapshotStorageKey(cacheKey);
     const sep = cacheKey.indexOf(':');
     const preferredServerId = sep > 0 ? cacheKey.slice(0, sep) : undefined;
-    const serialized = prepareTimelineSnapshotTail(tail);
+    const serialized = prepareTimelineSnapshotTail(snapshotTail);
     let durableWritten = false;
     let windowWritten = false;
     for (let index = 0; index < PERSISTED_SNAPSHOT_SELF_BUDGETS.length; index += 1) {
@@ -2042,7 +2086,7 @@ function persistTimelineSnapshotTail(cacheKey: string, tail: TimelineEvent[]): v
     // write whose tail matches the last recorded one, so remembering a failed
     // write would strand this session without a snapshot until its tail
     // changed again.
-    if (windowWritten && durableWritten) lastWrittenTimelineSnapshotTails.set(cacheKey, tail);
+    if (windowWritten && durableWritten) lastWrittenTimelineSnapshotTails.set(cacheKey, snapshotTail);
   } catch {
     // JSON encode failure only — storage quota is handled above.
   }
@@ -3095,6 +3139,7 @@ export function getCachedTimelineEvents(
 }
 
 export function __setTimelineCacheForTests(cacheKey: string, events: TimelineEvent[]): void {
+  loadedRangesByCacheKey.delete(cacheKey);
   setCachedEvents(cacheKey, events);
   unverifiedLiveEventIdsByCacheKey.delete(cacheKey);
   const derived = deriveVerifiedCursorFromEvents(events);
@@ -3147,6 +3192,7 @@ export function ingestTimelineEventForCache(
   dropPendingTimelineCacheIngest(cacheKey, event.eventId);
   const existing = getCachedEvents(cacheKey) ?? [];
   const merged = mergeTimelineEventsForWindow(existing, [event], retainedTimelineMergeLimit(existing));
+  extendLoadedRangesForIngestedEvent(cacheKey, event.ts);
   if (merged !== existing) setCachedEvents(cacheKey, merged);
   if (persistVerified) {
     persistTimelineEvents(cacheKey, [event]);
@@ -6213,6 +6259,7 @@ export function useTimeline(
       // the recent window plus this one bounded context window; the renderer
       // remains tail-limited and a later pin replaces, rather than endlessly
       // accumulating, older context windows.
+      let contextIsDisjoint = false;
       setEvents((previous) => {
         const maxHistory = getMaxHistoryEvents();
         const shared = getSharedTimelineBase(
@@ -6224,38 +6271,49 @@ export function useTimeline(
           ? shared.slice(shared.length - maxHistory)
           : shared;
         const base = removeReconciledLocalUserMessages(recent, context);
-        const result = mergeTimelineEventsForWindow(base, context, maxHistory + context.length);
+        const merged = mergeTimelineEventsForWindow(base, context, maxHistory + context.length);
         const activeKey = cacheKeyRef.current;
-        if (activeKey) {
-          setCachedEvents(activeKey, result);
-          if (context.length > 0) {
-            let contextStartTs = Number.POSITIVE_INFINITY;
-            let contextEndTs = eventTs;
-            for (const ev of context) {
-              if (ev.ts < contextStartTs) contextStartTs = ev.ts;
-              if (ev.ts > contextEndTs) contextEndTs = ev.ts;
-            }
-            const contextRange: LoadedTimelineRange = { startTs: contextStartTs, endTs: contextEndTs };
-            const existingRanges = loadedRangesByCacheKey.get(activeKey);
-            let nextRanges: LoadedTimelineRange[];
-            if (existingRanges && existingRanges.length > 0) {
-              nextRanges = mergeLoadedTimelineRanges(existingRanges, contextRange);
-            } else {
-              const tailStartTs = recent[0]?.ts;
-              nextRanges = typeof tailStartTs === 'number' && Number.isFinite(tailStartTs)
-                ? mergeLoadedTimelineRanges([{ startTs: tailStartTs, endTs: Number.POSITIVE_INFINITY }], contextRange)
-                : [contextRange];
-            }
-            const surviving = nextRanges.filter((r) => (
-              r.endTs === Number.POSITIVE_INFINITY
-              || result.some((ev) => ev.ts >= r.startTs && ev.ts <= r.endTs)
-            ));
-            loadedRangesByCacheKey.set(activeKey, surviving);
+        if (activeKey && context.length > 0) {
+          let contextStartTs = Number.POSITIVE_INFINITY;
+          let contextEndTs = eventTs;
+          for (const ev of context) {
+            if (ev.ts < contextStartTs) contextStartTs = ev.ts;
+            if (ev.ts > contextEndTs) contextEndTs = ev.ts;
           }
+          const contextRange: LoadedTimelineRange = {
+            startTs: contextStartTs,
+            endTs: contextEndTs,
+            accessSeq: nextLoadedRangeAccessSeq++,
+          };
+          const existingRanges = loadedRangesByCacheKey.get(activeKey);
+          let nextRanges: LoadedTimelineRange[];
+          if (existingRanges && existingRanges.length > 0) {
+            nextRanges = mergeLoadedTimelineRanges(existingRanges, contextRange);
+          } else {
+            const tailStartTs = recent[0]?.ts;
+            nextRanges = typeof tailStartTs === 'number' && Number.isFinite(tailStartTs)
+              ? mergeLoadedTimelineRanges([{ startTs: tailStartTs, endTs: Number.POSITIVE_INFINITY }], contextRange)
+              : [contextRange];
+          }
+          contextIsDisjoint = nextRanges.some((r) => r.endTs !== Number.POSITIVE_INFINITY);
+          // Prune events that belonged only to evicted finite fragments so memory matches ranges.
+          const syncedEvents = contextIsDisjoint
+            ? merged.filter((ev) => nextRanges.some((r) => ev.ts >= r.startTs && ev.ts <= r.endTs))
+            : merged;
+          const surviving = nextRanges.filter((r) => (
+            r.endTs === Number.POSITIVE_INFINITY
+            || syncedEvents.some((ev) => ev.ts >= r.startTs && ev.ts <= r.endTs)
+          ));
+          loadedRangesByCacheKey.set(activeKey, surviving);
+          setCachedEvents(activeKey, syncedEvents, { persistSnapshot: !contextIsDisjoint });
+          return syncedEvents;
         }
-        return result;
+        if (activeKey) setCachedEvents(activeKey, merged);
+        return merged;
       });
-      idbPutEvents(context);
+      if (!contextIsDisjoint) {
+        idbPutEvents(context);
+      }
       return true;
     } catch {
       return false;

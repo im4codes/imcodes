@@ -2910,5 +2910,23 @@ describe('ChatView deliverable entry-point integration', () => {
       hasOlderEvents: true,
       coveredRanges: partialRanges,
     })).toBeNull();
+
+    // LRU accessSeq eviction keeps a newly loaded 17th older fragment and evicts the oldest-accessed one.
+    let lruRanges = [{ startTs: 100_000, endTs: Number.POSITIVE_INFINITY }];
+    for (let i = 0; i < 16; i += 1) {
+      lruRanges = mergeLoadedTimelineRanges(lruRanges, {
+        startTs: 10_000 + i * 2_000,
+        endTs: 10_500 + i * 2_000,
+        accessSeq: i + 1,
+      });
+    }
+    lruRanges = mergeLoadedTimelineRanges(lruRanges, {
+      startTs: 1_000,
+      endTs: 1_500,
+      accessSeq: 17,
+    });
+    expect(lruRanges.some((r) => r.startTs === 1_000 && r.endTs === 1_500)).toBe(true);
+    expect(lruRanges.some((r) => r.startTs === 10_000 && r.endTs === 10_500)).toBe(false);
+    expect(lruRanges.filter((r) => r.endTs !== Number.POSITIVE_INFINITY)).toHaveLength(16);
   });
 });

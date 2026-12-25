@@ -7,6 +7,8 @@ export const MCP_EVENT_ANCHOR_TOLERANCE_MS = 1_500;
 export interface LoadedTimelineRange {
   startTs: number;
   endTs: number;
+  /** Optional monotonic access sequence for LRU eviction on finite fragments. */
+  accessSeq?: number;
 }
 
 export function findCoveringTimelineRange(
@@ -29,6 +31,7 @@ export function isTimestampCoveredByRanges(
 /**
  * Merge a newly loaded contiguous range into existing ranges WITHOUT ever
  * bridging across an unloaded gap. Keeps at most `maxFragments` finite ranges
+ * by LRU access sequence (falling back to newest startTs when accessSeq is omitted)
  * plus any open-ended recent tail (`endTs === Infinity`).
  */
 export function mergeLoadedTimelineRanges(
@@ -44,14 +47,32 @@ export function mergeLoadedTimelineRanges(
     const prev = merged[merged.length - 1];
     if (prev && r.startTs <= prev.endTs) {
       prev.endTs = Math.max(prev.endTs, r.endTs);
+      const nextSeq = Math.max(prev.accessSeq ?? -1, r.accessSeq ?? -1);
+      if (nextSeq >= 0) prev.accessSeq = nextSeq;
     } else {
-      merged.push({ startTs: r.startTs, endTs: r.endTs });
+      merged.push({
+        startTs: r.startTs,
+        endTs: r.endTs,
+        ...(r.accessSeq !== undefined ? { accessSeq: r.accessSeq } : {}),
+      });
     }
   }
   const openTail = merged.filter((r) => r.endTs === Number.POSITIVE_INFINITY);
-  const finite = merged.filter((r) => r.endTs !== Number.POSITIVE_INFINITY);
-  const cappedFinite = finite.length > maxFragments ? finite.slice(finite.length - maxFragments) : finite;
-  return [...cappedFinite, ...openTail];
+  let finite = merged.filter((r) => r.endTs !== Number.POSITIVE_INFINITY);
+  if (finite.length > maxFragments) {
+    const hasSeq = finite.some((r) => r.accessSeq !== undefined);
+    if (hasSeq) {
+      const keep = new Set(
+        [...finite]
+          .sort((a, b) => (b.accessSeq ?? -1) - (a.accessSeq ?? -1) || b.startTs - a.startTs)
+          .slice(0, maxFragments),
+      );
+      finite = finite.filter((r) => keep.has(r));
+    } else {
+      finite = finite.slice(finite.length - maxFragments);
+    }
+  }
+  return [...finite, ...openTail].sort((a, b) => a.startTs - b.startTs || a.endTs - b.endTs);
 }
 
 export function isDeliverableTurnBoundaryEvent(ev: {
