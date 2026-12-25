@@ -60,6 +60,8 @@ export interface ActiveWatcher {
 
 export interface PreparedWatcher extends ActiveWatcher {
   confirm(initialStatus: 'delivered' | 'queued'): void;
+  markDelivered(): void;
+  markFailed(reason?: string): void;
 }
 
 export interface SendCallbackReservation {
@@ -230,6 +232,7 @@ function createWatcher(
 
   let phase: WatcherPhase = initialPhase;
   let attemptStartTs = input.startTs ?? nowFn();
+  let processDeliveredAtTs: number | null = null;
   let turnActivityObserved = false;
   let latestAssistantText = '';
   let terminalAssistantText = '';
@@ -395,11 +398,41 @@ function createWatcher(
       const sawOwnDelivery = buffered.some(
         (e) => e.type === 'transport.queue.delivery' && e.payload.clientMessageId === input.messageId,
       );
-      phase = initialStatus === 'queued' || sawOwnDelivery ? 'waiting_queue' : 'active';
+      if (initialStatus === 'queued' && processDeliveredAtTs !== null) {
+        phase = 'active';
+        attemptStartTs = processDeliveredAtTs;
+        turnActivityObserved = false;
+        latestAssistantText = '';
+        terminalAssistantText = '';
+        providerErrorObserved = false;
+        otherMessageOwnsTurn = false;
+      } else {
+        phase = initialStatus === 'queued' || sawOwnDelivery ? 'waiting_queue' : 'active';
+      }
       for (const e of buffered) {
         if (settled) break;
         processEvent(e);
       }
+    },
+    markDelivered() {
+      if (settled) return;
+      if (phase === 'preparing') {
+        processDeliveredAtTs = nowFn();
+        return;
+      }
+      if (phase === 'waiting_queue') {
+        phase = 'active';
+        attemptStartTs = nowFn();
+        turnActivityObserved = false;
+        latestAssistantText = '';
+        terminalAssistantText = '';
+        providerErrorObserved = false;
+        otherMessageOwnsTurn = false;
+      }
+    },
+    markFailed(reason?: string) {
+      if (settled) return;
+      settle(SEND_CALLBACK_STATUSES.ERROR, reason ?? 'queued process message aborted before delivery');
     },
   };
 

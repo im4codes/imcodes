@@ -821,6 +821,123 @@ describe('hook-server /send-callback end-to-end', () => {
     expect(failedRes.body.callbackRegistered).toBeUndefined();
     expect(getActiveSendCallbackWatcherCount()).toBe(SEND_CALLBACK_LIMITS.MAX_ACTIVE_WATCHERS - 1);
   });
+
+  it('tracks busy process-session queued webhook via onTyped/onAborted without transport.queue.delivery', async () => {
+    const proc = makeSession({
+      name: 'deck_sub_cbproc',
+      role: 'p1',
+      label: 'P1',
+      parentSession: 'deck_cb_brain',
+      agentType: 'claude-code',
+      runtimeType: 'process',
+      state: 'running',
+    });
+    const withProc = [...all, proc];
+    getSessionMock.mockImplementation((name: string) => withProc.find((s) => s.name === name) ?? null);
+    listSessionsMock.mockReturnValue(withProc);
+
+    const captured: Array<{ deliveryMode?: string; onTyped?: () => void; onAborted?: () => void }> = [];
+    sendProcessMock.mockImplementation(async (_name: string, _msg: string, opts?: { deliveryMode?: string; onTyped?: () => void; onAborted?: () => void }) => {
+      captured.push(opts ?? {});
+      return 'queued';
+    });
+
+    // 1) Queued -> old turn finishes -> drain calls onTyped -> new turn replies
+    const r1 = await postJson(port, SEND_CALLBACK_HOOK_PATH, {
+      from: IMCODES_EXTERNAL_CLI_SENDER,
+      to: 'deck_sub_cbproc',
+      message: 'queued-ok',
+      callback: { url: receiver.url, meta: { case: 'typed' } },
+    });
+    expect(r1.status).toBe(200);
+    expect(r1.body.queued).toBe(true);
+    expect(r1.body.callbackRegistered).toBe(true);
+    expect(captured[0]?.deliveryMode).toBe('queue');
+    expect(typeof captured[0]?.onTyped).toBe('function');
+    expect(typeof captured[0]?.onAborted).toBe('function');
+
+    // Old running turn finishes — MUST NOT trigger queued callback!
+    const t0 = Date.now() + 10;
+    for (const h of Array.from(timelineHandlers)) {
+      h({ seq: 1, ts: t0, source: 'daemon', confidence: 'high', sessionId: 'deck_sub_cbproc', type: 'assistant.text', payload: { text: 'OLD TURN', streaming: false } });
+      h({ seq: 2, ts: t0 + 1, source: 'daemon', confidence: 'high', sessionId: 'deck_sub_cbproc', type: 'session.state', payload: { state: 'idle' } });
+    }
+    await new Promise((r) => setTimeout(r, 20));
+    expect(receiver.received).toHaveLength(0);
+
+    // Process automation queue drains and writes PTY (no transport.queue.delivery event!)
+    captured[0].onTyped!();
+    const t1 = Date.now() + 10;
+    for (const h of Array.from(timelineHandlers)) {
+      h({ seq: 3, ts: t1, source: 'daemon', confidence: 'high', sessionId: 'deck_sub_cbproc', type: 'assistant.text', payload: { text: 'PROC-REPLY', streaming: false } });
+      h({ seq: 4, ts: t1 + 1, source: 'daemon', confidence: 'high', sessionId: 'deck_sub_cbproc', type: 'session.state', payload: { state: 'idle' } });
+    }
+    await vi.waitFor(() => expect(receiver.received).toHaveLength(1));
+    expect(receiver.received[0].body.status).toBe(SEND_CALLBACK_STATUSES.COMPLETED);
+    expect(receiver.received[0].body.reply).toBe('PROC-REPLY');
+    expect(receiver.received[0].body.meta).toEqual({ case: 'typed' });
+
+    // 2) Queued -> drain aborts -> settles immediately with error and frees slot
+    const r2 = await postJson(port, SEND_CALLBACK_HOOK_PATH, {
+      from: IMCODES_EXTERNAL_CLI_SENDER,
+      to: 'deck_sub_cbproc',
+      message: 'queued-abort',
+      callback: { url: receiver.url, meta: { case: 'aborted' } },
+    });
+    expect(r2.status).toBe(200);
+    expect(r2.body.queued).toBe(true);
+    captured[1].onAborted!();
+    await vi.waitFor(() => expect(receiver.received).toHaveLength(2));
+    expect(receiver.received[1].body.status).toBe(SEND_CALLBACK_STATUSES.ERROR);
+    expect(receiver.received[1].body.meta).toEqual({ case: 'aborted' });
+    expect(getActiveSendCallbackWatcherCount()).toBe(0);
+  });
+
+  it('rejects aborted and capacity_exhausted webhook dispatches from success receipts and frees slots', async () => {
+    // Single target returning 'aborted' -> HTTP 500, no callbackRegistered, 0 active watchers
+    getTransportRuntimeMock.mockReturnValue({
+      providerSessionId: 'p1',
+      send: vi.fn().mockReturnValue('aborted'),
+      appendExternalMessageToActiveTurn: vi.fn(),
+      getStatus: vi.fn().mockReturnValue('idle'),
+    });
+    const singleAbort = await postJson(port, SEND_CALLBACK_HOOK_PATH, {
+      from: IMCODES_EXTERNAL_CLI_SENDER,
+      to: 'deck_sub_cbw1',
+      message: 'will-abort',
+      callback: { url: receiver.url },
+    });
+    expect(singleAbort.status).toBe(500);
+    expect(singleAbort.body.ok).toBe(false);
+    expect(singleAbort.body.callbackRegistered).toBeUndefined();
+    expect(String(singleAbort.body.error)).toContain('aborted');
+    expect(getActiveSendCallbackWatcherCount()).toBe(0);
+
+    // Mixed broadcast: 1st accepted ('sent'), 2nd rejected ('capacity_exhausted')
+    let callIdx = 0;
+    getTransportRuntimeMock.mockReturnValue({
+      providerSessionId: 'p1',
+      send: vi.fn(() => {
+        callIdx += 1;
+        return callIdx === 1 ? 'sent' : 'capacity_exhausted';
+      }),
+      appendExternalMessageToActiveTurn: vi.fn(),
+      getStatus: vi.fn().mockReturnValue('idle'),
+    });
+    const mixed = await postJson(port, SEND_CALLBACK_HOOK_PATH, {
+      from: 'deck_cb_brain',
+      to: '*',
+      message: 'mixed-broadcast',
+      callback: { url: receiver.url },
+    }, { [HOOK_SESSION_CREDENTIAL_HEADER]: 'cb-hook-cred' });
+    expect(mixed.status).toBe(200);
+    expect(mixed.body.ok).toBe(false);
+    expect(mixed.body.callbackRegistered).toBe(true);
+    expect(mixed.body.delivered).toEqual(['deck_sub_cbw1']);
+    expect((mixed.body.messages as Array<{ target: string }>).map((m) => m.target)).toEqual(['deck_sub_cbw1']);
+    expect((mixed.body.errors as string[]).some((e) => e.includes('capacity_exhausted'))).toBe(true);
+    expect(getActiveSendCallbackWatcherCount()).toBe(1);
+  });
 });
 
 describe('CLI runSendCallback, resolveCallbackDocInput & printSendResult', () => {

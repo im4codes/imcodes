@@ -7810,19 +7810,26 @@ export async function drainProcessAutomationQueue(sessionName: string): Promise<
   const record = getSession(sessionName);
   if (!record) {
     processAutomationQueues.delete(sessionName);
+    for (const item of queue) {
+      item.options?.onAborted?.();
+    }
     return;
   }
   if (record.state === 'stopped') return;
 
   processAutomationDrainInFlight.add(sessionName);
+  let currentNext: { text: string; options?: Parameters<typeof sendProcessSessionMessage>[3] } | null = null;
   try {
     while (queue.length > 0) {
       const next = queue.shift()!;
+      currentNext = next;
       if (next.options?.beforeTyping && !next.options.beforeTyping()) {
         next.options.onAborted?.();
+        currentNext = null;
         continue;
       }
       const delivered = await sendProcessSessionMessage(sessionName, next.text, [], next.options);
+      currentNext = null;
       if (!delivered) {
         next.options?.onAborted?.();
         continue;
@@ -7830,6 +7837,7 @@ export async function drainProcessAutomationQueue(sessionName: string): Promise<
       break; // Deliver one queued turn per idle transition.
     }
   } catch (err) {
+    currentNext?.options?.onAborted?.();
     logger.warn({ err, sessionName }, 'Failed to deliver queued process automation message');
   } finally {
     processAutomationDrainInFlight.delete(sessionName);

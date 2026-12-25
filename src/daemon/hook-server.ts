@@ -1056,7 +1056,7 @@ async function handleSend(
       ...(commandMode ? { command: true } : {}),
       ...(hasCallbackDoc && body.callback?.doc ? { callbackDoc: body.callback.doc } : {}),
       ...(hasCallbackDoc && body.callback?.meta !== undefined ? { callbackMeta: body.callback.meta } : {}),
-      ...(hasCallbackDoc && hasCallbackWebhook ? { hasCallbackWebhook: true } : {}),
+      ...(hasCallbackWebhook ? { hasCallbackWebhook: true } : {}),
       // Force deterministic serial queue delivery for webhook callbacks so turns are never
       // merged via APPEND into an unrelated active turn.
       ...(hasCallbackWebhook
@@ -1078,6 +1078,10 @@ async function handleSend(
                 startTs: now,
               });
               preparedWatchers.set(messageId, handle);
+              return {
+                onProcessDelivered: () => handle.markDelivered(),
+                onProcessAborted: () => handle.markFailed('queued process message aborted before delivery'),
+              };
             },
             onTargetDispatchResult: ({ messageId, status }) => {
               const handle = preparedWatchers.get(messageId);

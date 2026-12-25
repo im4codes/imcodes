@@ -129,6 +129,10 @@ export interface SessionDispatchMessageOptions {
   onProcessPreWriteRollback?: () => void;
   /** Process-session pre-typing dedup guard rechecked under the delivery lock. */
   isAlreadyCommitted?: () => boolean;
+  /** Fired when a process-session message (immediate or queued drain) is actually typed into the PTY. */
+  onProcessDelivered?: () => void;
+  /** Fired when a queued process-session message aborts/fails before delivery. */
+  onProcessAborted?: () => void;
 }
 
 export type SessionDispatchOptions = SessionDispatchMessageOptions;
@@ -696,15 +700,17 @@ export async function dispatchSessionMessage(
       : {}),
     ...(options.onBeforeProcessWrite ? { onBeforePtyWrite: options.onBeforeProcessWrite } : {}),
     ...(options.onProcessPreWriteRollback ? { onPreWriteError: options.onProcessPreWriteRollback } : {}),
+    ...(options.onProcessAborted ? { onAborted: options.onProcessAborted } : {}),
     ...(options.suppressTimeline ? { suppressTimeline: true as const } : {}),
     ...processDeliveryMode,
     ...userMessageMetadata,
     ...processCommandMode,
-    ...((processAuthorityBinding || (options.onDurableReceipt && !options.onBeforeProcessWrite))
+    ...((processAuthorityBinding || (options.onDurableReceipt && !options.onBeforeProcessWrite) || options.onProcessDelivered)
       ? {
           onTyped: () => {
             processAuthorityBinding?.typed();
             if (!options.onBeforeProcessWrite) options.onDurableReceipt?.();
+            options.onProcessDelivered?.();
           },
         }
       : {}),

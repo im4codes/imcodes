@@ -564,7 +564,10 @@ export interface HookSendDispatchInput {
     dispatchId: SendDispatchId;
     messageId: SendMessageId;
     now: number;
-  }) => void;
+  }) => void | {
+    onProcessDelivered?: () => void;
+    onProcessAborted?: () => void;
+  };
   /** Synchronous post-dispatch admission outcome hook for each target. */
   onTargetDispatchResult?: (info: {
     target: SessionRecord;
@@ -6196,7 +6199,7 @@ export async function dispatchHookSend(input: HookSendDispatchInput, deps?: Send
             now,
           )
         : buildExternalCliSharedActorOption(input.from, target, messageId, now);
-      input.onBeforeTargetDispatch?.({ target, dispatchId, messageId, now });
+      const dispatchHooks = input.onBeforeTargetDispatch?.({ target, dispatchId, messageId, now });
       const result = await d.dispatchMessage(target, message, {
         dispatchId,
         messageId,
@@ -6206,11 +6209,17 @@ export async function dispatchHookSend(input: HookSendDispatchInput, deps?: Send
         ...(input.command ? { command: true as const } : {}),
         ...(input.emergency ? { emergency: true } : {}),
         ...(deps?.cancelSession ? { cancelSession: deps.cancelSession } : {}),
+        ...(dispatchHooks?.onProcessDelivered ? { onProcessDelivered: dispatchHooks.onProcessDelivered } : {}),
+        ...(dispatchHooks?.onProcessAborted ? { onProcessAborted: dispatchHooks.onProcessAborted } : {}),
         ...actorOption,
       });
       const finalStatus = result === 'queued' ? 'queued' : 'delivered';
       const callbackStatus = result === 'aborted' || result === 'capacity_exhausted' ? 'failed' : finalStatus;
       input.onTargetDispatchResult?.({ target, dispatchId, messageId, status: callbackStatus });
+      if (callbackStatus === 'failed' && input.hasCallbackWebhook) {
+        errors.push(`${target.name}: dispatch ${result}`);
+        continue;
+      }
       if (finalStatus === 'queued') queued.push(target.name);
       else delivered.push(target.name);
       messages.push({
