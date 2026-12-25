@@ -2011,7 +2011,9 @@ describe('bounded supervision worktree GC', () => {
     setTaskPairGitObserverForTests(undefined);
     resetTaskPairCommitCacheForTests();
     expect(await listTaskPairCommitsNotInAnyBranch(wtSameFile, base)).toEqual([cPairOnly]);
+  });
 
+  it('fails safe on Tier-3 max-count truncation, prevents mid-scan branch-tip splicing, and filters evidence without branches', async () => {
     // 12. Hitting --max-count limit when the matching commit is the LATEST commit on dev MUST fail safe and retain
     const truncRoot = await makeRoot('supervision-tier3-trunc-');
     const truncRepo = join(truncRoot, 'repo');
