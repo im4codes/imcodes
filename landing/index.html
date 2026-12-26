@@ -1497,7 +1497,7 @@ footer {
       </div>
       <div class="pain-line" data-i18n="p3_pain"><strong>Pain:</strong> One account hits its weekly cap while another sits idle, and agents on different machines cannot coordinate or react to alerts without manual copy-paste.</div>
       <ul class="pillar-points">
-        <li data-i18n="p3_1">Direct cross-server agent messaging (<code>collab_send</code> / <code>imcodes send</code>) and automatic <strong>7-day quota balancing</strong> across accounts — even on a single machine, bind separate OS users signed into different accounts as independent server nodes to balance quotas seamlessly — with Execution Pool failover across 18+ native SDK/transport providers (swap any provider like switching gas stations, zero vendor lock-in).</li>
+        <li data-i18n="p3_1">Direct cross-server agent messaging (<code>collab_send</code> / <code>imcodes send</code>) and automatic <strong>7-day quota balancing</strong> across accounts — even on a single machine, bind separate OS users signed into different accounts as independent server nodes to balance quotas seamlessly — with Execution Pool failover across 18+ native SDK/transport providers (swap any provider like switching gas stations, zero vendor lock-in, keeping <strong>Remote Computer Use (RCU)</strong> live 24/7 across your machines).</li>
         <li data-i18n="p3_2"><strong>One-line <code>imcodes send --callback</code> connects external systems:</strong> trigger any local AI window from GitHub PRs/Issues, CI alerts, or chat bots with <code>--callback &lt;url&gt;</code> / <code>--callback-meta</code> / <code>--callback-doc</code> for async callbacks (<code>--reply</code> is for internal managed sessions). Pair with <strong>autonomous Cron</strong> heartbeats that keep multi-stage work supervised so you can dispatch and go to sleep.</li>
       </ul>
     </article>
@@ -2173,7 +2173,7 @@ const I18N = {
     "p3_title": "多服务器与智能体各自孤岛、周额度冷热不均",
     "p3_badge": "跨服协作 · 7 天额度均衡",
     "p3_pain": "<strong>痛点：</strong>一个账号周额度刷爆，另一个却闲着；不同机器上的智能体互不通信，只能靠人肉复制粘贴传话。",
-    "p3_1": "跨服务器直发协作消息（<code>collab_send</code> / <code>imcodes send</code>），按 <strong>7 天额度</strong>跨账号自动均摊——即使只有一台机器，也可以开多个系统用户登录不同账号，当作不同服务器节点自动平衡额度——执行池在 18+ 原生 SDK 间一键切换，像换加油站一样容易（零厂商锁定）。",
+    "p3_1": "跨服务器直发协作消息（<code>collab_send</code> / <code>imcodes send</code>），按 <strong>7 天额度</strong>跨账号自动均摊——即使只有一台机器，也可以开多个系统用户登录不同账号，当作不同服务器节点自动平衡额度——执行池在 18+ 原生 SDK 间一键切换，像换加油站一样容易（零厂商锁定），并让 <strong>Remote Computer Use (RCU)</strong> 跨机 24×7 不断线运行。",
     "p3_2": "<strong>一行 <code>imcodes send --callback</code> 外部接入：</strong>通过 <code>--callback &lt;url&gt;</code> / <code>--callback-meta</code> / <code>--callback-doc</code> 把 GitHub PR/Issue、CI 告警和机器人转为实时 AI 任务并异步回传（<code>--reply</code> 仅用于内部受管会话）。配合<strong>自主定时 Cron</strong> 挂监督心跳防卡壳，发完任务即可放心去睡觉。",
     "p4_title": "AI 自己批改自己作业、多任务在共享机器撞车",
     "p4_badge": "执行者 × 审计者 · Worktree",
@@ -2377,7 +2377,7 @@ const I18N = {
     "p3_title": "多伺服器與代理各自孤島、週額度冷熱不均",
     "p3_badge": "跨服協作 · 7 天額度均衡",
     "p3_pain": "<strong>痛點：</strong>一個帳號週額度用盡，另一個卻閒置；不同機器上的代理無法協作，只能靠手動複製貼上。",
-    "p3_1": "跨伺服器直發協作訊息（<code>collab_send</code> / <code>imcodes send</code>），依 <strong>7 天額度</strong>跨帳號自動均攤——即使只有一台機器，也可開多個系統使用者登入不同帳號，當作不同伺服器節點自動平衡額度——執行池於 18+ 原生 SDK 間一鍵切換，像換加油站一樣容易（零廠商鎖定）。",
+    "p3_1": "跨伺服器直發協作訊息（<code>collab_send</code> / <code>imcodes send</code>），依 <strong>7 天額度</strong>跨帳號自動均攤——即使只有一台機器，也可開多個系統使用者登入不同帳號，當作不同伺服器節點自動平衡額度——執行池於 18+ 原生 SDK 間一鍵切換，像換加油站一樣容易（零廠商鎖定），並讓 <strong>Remote Computer Use (RCU)</strong> 跨機 24×7 不斷線運行。",
     "p3_2": "<strong>一行 <code>imcodes send --callback</code> 外部接入：</strong>透過 <code>--callback &lt;url&gt;</code> / <code>--callback-meta</code> / <code>--callback-doc</code> 把 GitHub PR/Issue、CI 告警與機器人轉為即時 AI 任務並異步回傳（<code>--reply</code> 僅供內部受管會話使用）。搭配<strong>自主排程 Cron</strong> 掛監督心跳防卡殼，派完任務即可安心休息。",
     "p4_title": "AI 自己批改作業、多任務在共用機器撞車",
     "p4_badge": "執行者 × 稽核者 · Worktree",
@@ -2581,7 +2581,7 @@ const I18N = {
     "p3_title": "孤立したサーバー・エージェントと偏る週間クォータ",
     "p3_badge": "クロスサーバー · 7日枠バランス",
     "p3_pain": "<strong>課題：</strong>あるアカウントは週間上限に到達し別の枠は余るのに、別マシンのエージェント同士は連携できずコピペ中継に追われます。",
-    "p3_1": "サーバー間直接メッセージ（<code>collab_send</code> / <code>imcodes send</code>）と <strong>7 日クォータの自動平準化</strong>（1 台のマシンでも別 OS ユーザーで複数アカウントにログインすれば独立サーバーとして自動分散可能）、18+ ネイティブ SDK 間でガソリンスタンドのように切替可能な Execution Pool を搭載。",
+    "p3_1": "サーバー間直接メッセージ（<code>collab_send</code> / <code>imcodes send</code>）と <strong>7 日クォータの自動平準化</strong>（1 台のマシンでも別 OS ユーザーで複数アカウントにログインすれば独立サーバーとして自動分散可能）、18+ ネイティブ SDK 間でガソリンスタンドのように切替可能な Execution Pool と 24×7 継続の <strong>Remote Computer Use (RCU)</strong> を搭載。",
     "p3_2": "<strong><code>imcodes send --callback</code> で外部連携：</strong><code>--callback &lt;url&gt;</code> / <code>--callback-meta</code> / <code>--callback-doc</code> で GitHub PR/Issue・CI 通知・ボットから非同期コールバック付きタスクを起動（<code>--reply</code> は内部管理セッション専用）。<strong>自律 Cron</strong> の監視ハートビートで長丁場も安心して任せられます。",
     "p4_title": "AI の自己採点と共有テスト機での衝突",
     "p4_badge": "Executor × Auditor · Worktree",
@@ -2785,7 +2785,7 @@ const I18N = {
     "p3_title": "고립된 서버·에이전트와 불균형한 주간 할당량",
     "p3_badge": "크로스 서버 · 7일 할당량 균형",
     "p3_pain": "<strong>문제:</strong> 한 계정은 주간 한도에 도달했는데 다른 계정은 남아돌고, 다른 머신의 에이전트들은 서로 협업하지 못해 사람이 복붙해야 합니다.",
-    "p3_1": "직접 서버 간 메시징(<code>collab_send</code> / <code>imcodes send</code>), <strong>7일 할당량 자동 균형</strong>(머신 1대에서도 여러 OS 사용자로 다른 계정에 로그인해 별도 서버 노드처럼 쿼터를 자동 분산 가능), 주유소 바꾸듯 즉시 교체되는 18+ 네이티브 SDK 간 Execution Pool 장애 조치.",
+    "p3_1": "직접 서버 간 메시징(<code>collab_send</code> / <code>imcodes send</code>), <strong>7일 할당량 자동 균형</strong>(머신 1대에서도 여러 OS 사용자로 다른 계정에 로그인해 별도 서버 노드처럼 쿼터를 자동 분산 가능), 주유소 바꾸듯 즉시 교체되는 18+ 네이티브 SDK 간 Execution Pool 장애 조치 및 24×7 <strong>Remote Computer Use (RCU)</strong> 상시 제어.",
     "p3_2": "<strong><code>imcodes send --callback</code> 외부 연동:</strong> <code>--callback &lt;url&gt;</code> / <code>--callback-meta</code> / <code>--callback-doc</code>로 GitHub PR/Issue·CI 알림·챗봇을 비동기 콜백 작업으로 연결(<code>--reply</code>는 내부 관리 세션 전용). <strong>자율 Cron</strong> 감독 하트비트로 작업을 걸고 편히 쉴 수 있습니다.",
     "p4_title": "AI가 스스로 채점하고 공유 테스트 머신에서 충돌",
     "p4_badge": "Executor × Auditor · Worktree",
@@ -2989,7 +2989,7 @@ const I18N = {
     "p3_title": "Servidores y agentes aislados con cuotas semanales desiguales",
     "p3_badge": "Multiservidor · Cuota de 7 días",
     "p3_pain": "<strong>Problema:</strong> Una cuenta agota su límite semanal mientras otra sigue libre, y los agentes en distintas máquinas no se coordinan sin copiar y pegar.",
-    "p3_1": "Mensajería directa entre servidores (<code>collab_send</code> / <code>imcodes send</code>), <strong>balanceo automático de cuotas de 7 días</strong> (incluso en una sola máquina usando distintos usuarios del SO con varias cuentas como nodos independientes) y failover del Execution Pool entre 18+ transportes SDK nativos (cambia de proveedor tan fácil como de gasolinera).",
+    "p3_1": "Mensajería directa entre servidores (<code>collab_send</code> / <code>imcodes send</code>), <strong>balanceo automático de cuotas de 7 días</strong> (incluso en una sola máquina usando distintos usuarios del SO con varias cuentas como nodos independientes) y failover del Execution Pool entre 18+ transportes SDK nativos (cambia de proveedor tan fácil como de gasolinera y mantén <strong>Remote Computer Use (RCU)</strong> activo 24×7).",
     "p3_2": "<strong><code>imcodes send --callback</code> para sistemas externos:</strong> conecta PRs/Issues de GitHub, alertas CI y bots con <code>--callback &lt;url&gt;</code> / <code>--callback-meta</code> / <code>--callback-doc</code> (<code>--reply</code> es solo para sesiones internas). Añade <strong>Cron autónomo</strong> con latido de supervisión para lanzar tareas y descansar tranquilo.",
     "p4_title": "La IA se califica sola y las tareas chocan en máquinas compartidas",
     "p4_badge": "Executor × Auditor · Worktrees",
@@ -3193,7 +3193,7 @@ const I18N = {
     "p3_title": "Изолированные серверы, агенты и перекос недельных квот",
     "p3_badge": "Кросс-сервер · Квоты за 7 дней",
     "p3_pain": "<strong>Боль:</strong> Один аккаунт упирается в недельный лимит, пока другой простаивает, а агенты на разных машинах не умеют координироваться без копипаста.",
-    "p3_1": "Прямые кросс-серверные сообщения (<code>collab_send</code> / <code>imcodes send</code>), автоматическая <strong>балансировка 7-дневных квот</strong> (даже на одной машине через разных системных пользователей с разными аккаунтами как отдельные серверные узлы) и failover Execution Pool между 18+ нативными SDK-транспортами (смена провайдера легко, как заправка).",
+    "p3_1": "Прямые кросс-серверные сообщения (<code>collab_send</code> / <code>imcodes send</code>), автоматическая <strong>балансировка 7-дневных квот</strong> (даже на одной машине через разных системных пользователей с разными аккаунтами как отдельные серверные узлы) и failover Execution Pool между 18+ нативными SDK-транспортами (смена провайдера легко, как заправка, с непрерывным <strong>Remote Computer Use (RCU)</strong> 24×7).",
     "p3_2": "<strong><code>imcodes send --callback</code> для внешних систем:</strong> подключайте GitHub PR/Issue, CI-алерты и ботов через <code>--callback &lt;url&gt;</code> / <code>--callback-meta</code> / <code>--callback-doc</code> (<code>--reply</code> — только для внутренних сессий). Плюс <strong>автономный Cron</strong> с пульсом наблюдения: поставили задачу — и можно спокойно спать.",
     "p4_title": "ИИ сам проверяет свою работу, задачи сталкиваются на общих машинах",
     "p4_badge": "Executor × Auditor · Worktree",

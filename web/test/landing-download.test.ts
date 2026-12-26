@@ -615,14 +615,30 @@ describe('landing/index.html Liquid Glass UI, IM.codes pain-point narrative & de
     expect(heroText).toContain('RCU');
     expect(heroText.toLowerCase()).toContain('gas station');
     expect(heroText).toContain('24/7 AI robot');
+    const pain3Text = doc.querySelectorAll('#pillars .pillar-card')[2]?.textContent ?? '';
+    expect(pain3Text).toContain('Remote Computer Use');
+    expect(pain3Text).toContain('RCU');
     const pain5Text = doc.querySelectorAll('#pillars .pillar-card')[4]?.textContent ?? '';
     expect(pain5Text).toContain('Remote Computer Use');
     expect(pain5Text).toContain('RCU');
     expect(doc.querySelector('#pillars a[href="https://github.com/im4codes/remote-computer-use"]')).toBeTruthy();
     expect(doc.querySelector('#aikvm a[href="https://github.com/im4codes/remote-computer-use"][data-i18n="rcu_cta_repo"]')).toBeTruthy();
+    // Verify all 6 non-English I18N dicts highlight RCU in Hero, Demo 03, Pain #3, Pain #5, and arch_desc
+    const landingApi = (dom.window as unknown as {
+      __IMCODES_LANDING__: {
+        I18N: Record<string, Record<string, string>>;
+      };
+    }).__IMCODES_LANDING__;
+    for (const lang of ['zh-CN', 'zh-TW', 'ja', 'ko', 'es', 'ru']) {
+      const dict = landingApi.I18N[lang];
+      for (const k of ['hero_intro', 'demo3_kicker', 'p3_1', 'p5_2', 'arch_desc']) {
+        expect(dict[k], `I18N.${lang}.${k} missing Remote Computer Use`).toContain('Remote Computer Use');
+        expect(dict[k], `I18N.${lang}.${k} missing RCU`).toContain('RCU');
+      }
+    }
     dom.window.close();
 
-    // 2. All 7 READMEs: no OCU outside preserved .gif filename; every README highlights Remote Computer Use + RCU + repo link
+    // 2. All 7 READMEs: no OCU outside preserved .gif filename; every required section highlights Remote Computer Use + RCU
     const readmeFiles = [
       'README.md',
       'README.i18n/README.zh-CN.md',
@@ -635,9 +651,31 @@ describe('landing/index.html Liquid Glass UI, IM.codes pain-point narrative & de
     for (const rel of readmeFiles) {
       const content = readFileSync(resolve(repoRoot, rel), 'utf8');
       expect(content.replaceAll('03-phone-first-4k-rd-ocu.gif', ''), `${rel} still contains OCU`).not.toMatch(/\bOCU\b/);
-      expect(content, `${rel} missing Remote Computer Use`).toContain('Remote Computer Use');
-      expect(content, `${rel} missing RCU`).toContain('RCU');
       expect(content, `${rel} missing remote-computer-use repo link`).toContain('https://github.com/im4codes/remote-computer-use');
+
+      const intro = content.split('\n## ')[0] ?? '';
+      expect(intro, `${rel} intro missing Remote Computer Use`).toContain('Remote Computer Use');
+      expect(intro, `${rel} intro missing RCU`).toContain('RCU');
+
+      const demo3Match = content.match(/\n### (?:03 · |3\. )[\s\S]*?(?=\n## )/);
+      expect(demo3Match?.[0], `${rel} Demo 03 missing Remote Computer Use`).toContain('Remote Computer Use');
+      expect(demo3Match?.[0], `${rel} Demo 03 missing RCU`).toContain('RCU');
+
+      const pain3Idx = content.lastIndexOf('\n### 3. ');
+      const pain4Idx = content.indexOf('\n### 4. ', pain3Idx);
+      const pain3 = pain3Idx >= 0 && pain4Idx > pain3Idx ? content.slice(pain3Idx, pain4Idx) : '';
+      expect(pain3, `${rel} Pain #3 missing Remote Computer Use`).toContain('Remote Computer Use');
+      expect(pain3, `${rel} Pain #3 missing RCU`).toContain('RCU');
+
+      const pain5Idx = content.indexOf('\n### 5. ');
+      const pain6Idx = content.indexOf('\n### 6. ', pain5Idx);
+      const pain5 = pain5Idx >= 0 && pain6Idx > pain5Idx ? content.slice(pain5Idx, pain6Idx) : '';
+      expect(pain5, `${rel} Pain #5 missing Remote Computer Use`).toContain('Remote Computer Use');
+      expect(pain5, `${rel} Pain #5 missing RCU`).toContain('RCU');
+
+      const compareMatch = content.match(/\n\|[^\n]+\|\n\|[\s-:|]+\|\n(?:\|[^\n]+\|\n){6}/);
+      expect(compareMatch?.[0], `${rel} compare table missing Remote Computer Use`).toContain('Remote Computer Use');
+      expect(compareMatch?.[0], `${rel} compare table missing RCU`).toContain('RCU');
     }
 
     // 3. All 7 web/src/i18n/locales/*.json: valid JSON and zero OCU
