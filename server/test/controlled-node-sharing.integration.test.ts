@@ -1176,7 +1176,11 @@ describe('a shared-session participant reaches only the machines shared with the
       SELECT id || 'share',id,$1,'viewer',$2,$3,$3 FROM servers WHERE user_id=$2 AND display_name='AAA viewer'`, [t.participantId,peer,Date.now()]);
     const bounded = await listControlledMachines(db,t.ownerId,Date.now(),t.participantId);
     expect(bounded.overLimit).toBe(true); expect(bounded.machines).toHaveLength(MACHINE_LIST_MAX_ITEMS);
-    expect((await t.app.request('/api/machines',{headers:t.delegated})).status).toBe(413);
+    const overRes = await t.app.request('/api/machines',{headers:t.delegated});
+    expect(overRes.status).toBe(200);
+    const overBody = await overRes.json() as { machines: unknown[] };
+    expect(Object.keys(overBody)).toEqual(['machines']);
+    expect(overBody.machines).toHaveLength(MACHINE_LIST_MAX_ITEMS);
     await db.execute('DELETE FROM machine_groups WHERE team_id=$1',[group]);
     expect((await listControlledMachines(db,t.ownerId,Date.now(),t.participantId)).overLimit).toBe(false);
     const stranger = `scale-none-${hex(4)}`; await createUser(db,stranger);

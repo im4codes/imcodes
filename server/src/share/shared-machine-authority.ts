@@ -995,6 +995,7 @@ export async function listActorOperableMachineAccess(
   now: number,
   limit: number,
   sourceServerId?: string,
+  options?: { includeLeaseCandidates?: boolean; statusOnlineOnly?: boolean; afterServerId?: string },
 ) {
   const rows = await listAccessibleControlledMachines(
     db,
@@ -1002,7 +1003,12 @@ export async function listActorOperableMachineAccess(
     now,
     limit,
     true,
-    sourceServerId ? { excludePrivateOnSourceServerId: sourceServerId } : undefined,
+    {
+      ...(sourceServerId ? { excludePrivateOnSourceServerId: sourceServerId } : {}),
+      includeLeaseCandidates: options?.includeLeaseCandidates,
+      statusOnlineOnly: options?.statusOnlineOnly,
+      afterServerId: options?.afterServerId,
+    },
   );
   return new Map(rows.filter((row) => canOperateControlledMachine(row.access_role)).map((row) => [row.id, row]));
 }

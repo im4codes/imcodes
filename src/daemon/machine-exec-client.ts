@@ -29,7 +29,8 @@ import {
   MACHINE_EXEC_HTTP_STREAM_MAX_BYTES,
   MACHINE_LIST_INCLUDE_CAPABILITIES_QUERY,
   MACHINE_LIST_INCLUDE_CAPABILITIES_VALUE,
-  MACHINE_LIST_MAX_ITEMS,
+  MACHINE_LIST_MAX_ITEMS_QUERY,
+  resolveMachineListMaxItems,
   NODE_ROLE,
   REMOTE_EXEC_DEFAULT_TIMEOUT_MS,
   REMOTE_EXEC_MAX_TIMEOUT_MS,
@@ -621,8 +622,13 @@ export function formatTurnAuthorityInvalidationMessage(
   return `${prefix} (${hint})`;
 }
 
-/** List responses are small JSON; bound independently of the exec output envelope. */
+/** List responses are small JSON; bounded independently of the exec output envelope and scaled with maxItems. */
 export const MAX_LIST_RESPONSE_BYTES = 1_000_000;
+
+/** Scale the list response byte cap proportionally when IMCODES_MACHINE_LIST_MAX_ITEMS exceeds the default. */
+export function resolveMachineListMaxResponseBytes(maxItems = resolveMachineListMaxItems()): number {
+  return Math.max(MAX_LIST_RESPONSE_BYTES, maxItems * 4_096);
+}
 
 export function authHeaders(sourceServerId: string, sourceToken: string, sharedMachineAuthority?: string): Record<string, string> {
   return {
@@ -878,12 +884,13 @@ export async function listMachines(opts: {
   if (opts.signal?.aborted) {
     throw new MachineControlPlaneError('transport', 'machines API request aborted');
   }
+  const maxItems = resolveMachineListMaxItems();
   const doFetch = opts.fetchImpl ?? fetch;
   const base = opts.serverUrl.replace(/\/+$/, '');
   let res: Response;
   try {
     res = await doFetch(
-      `${base}/api/machines?serverId=${encodeURIComponent(opts.sourceServerId)}&${MACHINE_LIST_INCLUDE_CAPABILITIES_QUERY}=${MACHINE_LIST_INCLUDE_CAPABILITIES_VALUE}`,
+      `${base}/api/machines?serverId=${encodeURIComponent(opts.sourceServerId)}&${MACHINE_LIST_INCLUDE_CAPABILITIES_QUERY}=${MACHINE_LIST_INCLUDE_CAPABILITIES_VALUE}&${MACHINE_LIST_MAX_ITEMS_QUERY}=${maxItems}`,
       {
       headers: authHeaders(opts.sourceServerId, opts.sourceToken, opts.sharedMachineAuthority),
       ...(opts.signal ? { signal: opts.signal } : {}),
@@ -918,7 +925,7 @@ export async function listMachines(opts: {
       details,
     );
   }
-  const text = await readBoundedText(res, MAX_LIST_RESPONSE_BYTES);
+  const text = await readBoundedText(res, resolveMachineListMaxResponseBytes(maxItems));
   if (text === null) throw new MachineControlPlaneError('malformed', 'machines API response exceeded byte cap or was unreadable');
   let data: unknown;
   try { data = JSON.parse(text); } catch { throw new MachineControlPlaneError('malformed', 'machines API response was not valid JSON'); }
@@ -928,7 +935,7 @@ export async function listMachines(opts: {
   }
   const machines = (data as { machines?: unknown }).machines;
   if (!Array.isArray(machines)) throw new MachineControlPlaneError('malformed', 'machines API response had no machines array');
-  if (machines.length > MACHINE_LIST_MAX_ITEMS) throw new MachineControlPlaneError('malformed', `machines API returned more than ${MACHINE_LIST_MAX_ITEMS} items`);
+  if (machines.length > maxItems) throw new MachineControlPlaneError('malformed', `machines API returned more than ${maxItems} items`);
   if (!machines.every(isValidMachineListItem)) throw new MachineControlPlaneError('malformed', 'machines API returned an item failing strict validation');
   const items = machines as MachineListItem[];
   // Access-scoped list already excludes unauthorized targets. Keep online

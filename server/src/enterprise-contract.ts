@@ -484,6 +484,11 @@ export interface EnterpriseWsUpgradeContext {
   reject: (status: 400 | 401 | 403 | 404 | 429 | 500 | 503) => boolean;
 }
 
+export interface EnterpriseAccountMachineListLimitContext {
+  userId: string;
+  defaultMaxItems: number;
+}
+
 export interface EnterpriseServerPlugin {
   readonly name: string;
   readonly schemaCompat: EnterpriseSchemaCompat;
@@ -681,6 +686,10 @@ export interface EnterpriseServerPlugin {
     db: Database,
     event: EnterpriseIceRelayLifecycleEvent,
   ) => Promise<void> | void;
+  resolveAccountMachineListLimit?: (
+    db: Database,
+    ctx: EnterpriseAccountMachineListLimitContext,
+  ) => Promise<number | null | undefined>;
   registerRoutes: (app: Hono<{ Bindings: Env; Variables: any }>, deps: EnterpriseHostDeps) => void;
 }
 

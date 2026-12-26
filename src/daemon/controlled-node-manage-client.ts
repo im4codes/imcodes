@@ -1,6 +1,6 @@
 import { daemonApiUrl } from '../../shared/daemon-token-routes.js';
 import {
-  MACHINE_LIST_MAX_ITEMS,
+  resolveMachineListMaxItems,
 } from '../../shared/remote-exec.js';
 import {
   authHeaders,
@@ -8,7 +8,7 @@ import {
   formatAllowlistedDiagnosticCode,
   formatRemoteControlGuidanceMessage,
   MachineControlPlaneError,
-  MAX_LIST_RESPONSE_BYTES,
+  resolveMachineListMaxResponseBytes,
   parseControlPlaneHttpError,
   readBoundedText,
   sanitizeDiagnosticText,
@@ -98,7 +98,7 @@ async function requestControlPlaneJson<T>(opts: ControlledNodeManageAuthOpts & {
     );
   }
 
-  const text = await readBoundedText(res, MAX_LIST_RESPONSE_BYTES);
+  const text = await readBoundedText(res, resolveMachineListMaxResponseBytes());
   if (text === null) {
     throw new MachineControlPlaneError('malformed', `${opts.label} API response exceeded byte cap or was unreadable`);
   }
@@ -161,7 +161,7 @@ export async function listMachineGroups(
     label: 'team',
     parse: (data) => {
       if (!isPlainRecord(data) || !Array.isArray(data.teams)) return null;
-      if (data.teams.length > MACHINE_LIST_MAX_ITEMS) return null;
+      if (data.teams.length > resolveMachineListMaxItems()) return null;
       const groups: MachineGroupSummary[] = [];
       for (const entry of data.teams) {
         if (!isPlainRecord(entry) || typeof entry.id !== 'string' || entry.id.length === 0 || typeof entry.name !== 'string') {

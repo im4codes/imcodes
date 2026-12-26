@@ -138,6 +138,7 @@ import {
   REMOTE_EXEC_MAX_TIMEOUT_MS,
   REMOTE_EXEC_WORKLOAD_STATES,
   MACHINE_LIST_MAX_ITEMS,
+  resolveMachineListMaxItems,
   isValidExecWorkloadTarget,
   type ExecWorkloadSummary,
   defaultRemoteExecShellForOs,
@@ -887,7 +888,18 @@ const machineSummaryShape = {
 } as const;
 
 const machineSummaryRuntimeSchema: z.ZodType<MachineSummaryForTool> = z.strictObject(machineSummaryShape);
-const machineListDependencyResultSchema = z.array(machineSummaryRuntimeSchema).max(MACHINE_LIST_MAX_ITEMS);
+const machineListDependencyResultSchema = z.array(machineSummaryRuntimeSchema).superRefine((items, ctx) => {
+  const maxItems = resolveMachineListMaxItems();
+  if (items.length > maxItems) {
+    ctx.addIssue({
+      code: 'too_big',
+      origin: 'array',
+      maximum: maxItems,
+      inclusive: true,
+      message: `Too big: expected array to have <=${maxItems} items`,
+    });
+  }
+});
 
 const boundedUtf8String = (maxBytes: number) => z.string().refine(
   (value) => utf8ByteLength(value) <= maxBytes,
@@ -9237,7 +9249,12 @@ export function registerMemoryMcpTools(
   // FULL-only machine tools, so its daemon.hello / tools/list excludes them (10.12).
   for (const name of advertisedMcpToolNames(deps.nodeRole ?? NODE_ROLE.FULL)) {
     const contract = MEMORY_MCP_TOOL_CONTRACTS[name];
-    const outputSchema = machineToolOutputSchemas[name];
+    const outputSchema = name === MEMORY_MCP_TOOL_NAMES.LIST_MACHINES
+      ? z.strictObject({
+          status: z.literal('ok'),
+          machines: z.array(machineSummaryRuntimeSchema).max(resolveMachineListMaxItems()),
+        })
+      : machineToolOutputSchemas[name];
     registered.set(name, server.registerTool(name, {
       description: contract.description,
       inputSchema: schemas[name],

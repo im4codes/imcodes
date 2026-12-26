@@ -12,6 +12,7 @@ import type {
   CreateEnterprisePlugin,
   DistributedRateLimiter,
   EnterpriseAccountBindingLimitContext,
+  EnterpriseAccountMachineListLimitContext,
   EnterpriseIceRelayLifecycleEvent,
   EnterpriseIceServerAuthorityContext,
   EnterprisePolicyDecision,
@@ -23,7 +24,7 @@ import type {
 import type { TurnIceServerAuthority } from './ws/turn-credentials.js';
 import type { GlobalTaskSummaryRow } from '../../shared/global-task-mode.js';
 import logger from './util/logger.js';
-import { NODE_ROLE } from '../../shared/remote-exec.js';
+import { MACHINE_LIST_MAX_ITEMS_HARD_CAP, NODE_ROLE } from '../../shared/remote-exec.js';
 import { isLiteralPluginDaemonTokenPath } from '../../shared/daemon-token-routes.js';
 
 const VALID_PLUGIN_DAEMON_TOKEN_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
@@ -196,6 +197,27 @@ export async function notifyEnterpriseIceRelayEvent(
       },
       'Enterprise onIceRelayEvent failed',
     );
+  }
+}
+
+export async function resolveEnterpriseAccountMachineListLimit(
+  db: Database,
+  ctx: EnterpriseAccountMachineListLimitContext,
+): Promise<number> {
+  const hook = loadedEnterprisePlugin?.resolveAccountMachineListLimit;
+  if (!hook) return ctx.defaultMaxItems;
+  try {
+    const resolved = await hook(db, ctx);
+    if (typeof resolved !== 'number' || !Number.isSafeInteger(resolved) || resolved <= 0) {
+      return ctx.defaultMaxItems;
+    }
+    return Math.min(resolved, MACHINE_LIST_MAX_ITEMS_HARD_CAP);
+  } catch (err) {
+    logger.warn(
+      { err, userId: ctx.userId },
+      'Enterprise resolveAccountMachineListLimit failed; falling back to default machine list limit',
+    );
+    return ctx.defaultMaxItems;
   }
 }
 
