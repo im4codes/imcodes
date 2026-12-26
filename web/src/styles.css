@@ -13188,7 +13188,7 @@ html.mobile-nav-gesture-active .chat-view {
 .subcard-size-input { width: 56px; background: rgba(12, 16, 22, 0.88); border: 1px solid rgba(255, 255, 255, 0.14); border-radius: 4px; color: #e2e8f0; padding: 2px 6px; font-size: 12px; font-family: inherit; outline: none; }
 .subcard-size-input:focus { border-color: #3b82f6; }
 .subcard-toolbar-label { font-size: 11px; color: #64748b; }
-.daemon-stats-inline { font-size: 11px; margin-left: 8px; white-space: nowrap; contain: layout style paint; transform: translateZ(0); }
+.daemon-stats-inline { font-size: 11px; margin-left: 8px; white-space: nowrap; font-variant-numeric: tabular-nums; contain: layout style paint; transform: translateZ(0); }
 .daemon-stats-inline-tech {
   display: inline-flex;
   align-items: center;
@@ -13261,7 +13261,7 @@ html.mobile-nav-gesture-active .chat-view {
 .daemon-stat-cpu.danger { color: #f87171; text-shadow: 0 0 9px rgba(248,113,113,0.32); }
 .daemon-stat-mem { color: #60a5fa; text-shadow: 0 0 9px rgba(96,165,250,0.28); }
 .daemon-stat-load { color: #c084fc; text-shadow: 0 0 9px rgba(192,132,252,0.32); }
-.daemon-local-clock { color: #67e8f9; font-variant-numeric: tabular-nums; white-space: nowrap; display: inline-flex; align-items: baseline; gap: 0; padding-left: 2px; text-shadow: 0 0 10px rgba(34,211,238,0.38); contain: layout style paint; transform: translateZ(0); }
+.daemon-local-clock { color: #67e8f9; font-variant-numeric: tabular-nums; white-space: nowrap; display: inline-flex; align-items: center; justify-content: flex-start; gap: 0; box-sizing: border-box; width: 12.4em; height: 1.35em; line-height: 1.05; overflow: hidden; padding-left: 2px; text-shadow: 0 0 10px rgba(34,211,238,0.38); contain: strict; transform: translateZ(0); }
 .daemon-local-clock-date,
 .daemon-local-clock-time { display: inline-flex; align-items: baseline; gap: 0; }
 .daemon-local-clock-space { white-space: pre; width: 0.5em; }
@@ -13278,7 +13278,9 @@ html.mobile-nav-gesture-active .chat-view {
 @media (max-width: 640px) {
   .daemon-stats-inline-tech { max-width: calc(var(--imcodes-ui-vw, 100vw) - 92px); padding: 2px 5px; gap: 2px; }
   .daemon-stats-mobile .daemon-stat-version { max-width: 76px; overflow: hidden; text-overflow: ellipsis; }
-  .daemon-stats-mobile .daemon-local-clock { max-width: 54px; overflow: hidden; }
+  .daemon-stats-mobile .daemon-local-clock { width: 5.6em; max-width: 5.6em; overflow: hidden; }
+  .daemon-stats-mobile .daemon-local-clock .daemon-local-clock-date,
+  .daemon-stats-mobile .daemon-local-clock .daemon-local-clock-space { display: none; }
 }
 .daemon-details-backdrop {
   position: fixed;
@@ -13883,6 +13885,7 @@ html.mobile-nav-gesture-active .chat-view {
   font-size: 9px;
   line-height: 1;
   padding-left: 0;
+  justify-content: center;
   flex-shrink: 0;
   gap: 0;
 }
@@ -13902,6 +13905,9 @@ html.mobile-nav-gesture-active .chat-view {
   text-overflow: ellipsis;
 }
 @media (max-width: 430px) {
+  .subcard-mobile-footer-status-inline .subcard-mobile-footer-clock {
+    width: 5.6em;
+  }
   .subcard-mobile-footer-status-inline .subcard-mobile-footer-clock .daemon-local-clock-date,
   .subcard-mobile-footer-status-inline .subcard-mobile-footer-clock .daemon-local-clock-space {
     display: none;

@@ -4674,9 +4674,12 @@ describe('styles.css regression contracts', () => {
   });
 
   it('isolates daemon-local-clock, hides closed mobile-sidebar-overlay visibility, and eliminates overlap layers without losing visible animations', () => {
-    // 1. DaemonLocalClock isolated to its own layer without invisible filter: blur
+    // 1. DaemonLocalClock isolated to its own layer with contain: strict without invisible filter: blur
     const clockRule = cssWithoutComments.match(/\.daemon-local-clock\s*\{[^}]*\}/)?.[0] ?? '';
-    expect(clockRule).toMatch(/contain:\s*layout\s+style\s+paint/);
+    expect(clockRule).toMatch(/contain:\s*strict/);
+    expect(clockRule).toMatch(/font-variant-numeric:\s*tabular-nums/);
+    expect(clockRule).toMatch(/width:\s*\d+(?:\.\d+)?em/);
+    expect(clockRule).toMatch(/height:\s*\d+(?:\.\d+)?em/);
     expect(clockRule).toMatch(/transform:\s*translateZ\(0\)/);
     const clockDigitRule = cssWithoutComments.match(/\.daemon-local-clock-digit\s*\{[^}]*\}/)?.[0] ?? '';
     expect(clockDigitRule).toMatch(/animation:\s*daemon-clock-tick\s+0\.28s/);
