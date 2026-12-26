@@ -579,6 +579,14 @@ export function SessionPane({
     try { ws.sendSnapshotRequest(sessionName); } catch { /* ignore */ }
   }, [terminalVisible, connected, ws, sessionName]);
 
+  useEffect(() => {
+    if (isActive) return;
+    const activeEl = document.activeElement as HTMLElement | null;
+    if (activeEl && fileDropTargetRef.current?.contains(activeEl)) {
+      activeEl.blur();
+    }
+  }, [isActive]);
+
 
   return (
     <div

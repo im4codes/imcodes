@@ -542,6 +542,7 @@ vi.mock('../src/hooks/useSubSessions.js', () => ({
         hydrateShared,
         restart: vi.fn(),
         rename: vi.fn(),
+        seedServerSnapshot: vi.fn(),
         updateLocal: updateSubLocalMock,
       };
     }
@@ -556,6 +557,7 @@ vi.mock('../src/hooks/useSubSessions.js', () => ({
       rename: (...args: any[]) => (
         useSubSessionsState.renameMock ? useSubSessionsState.renameMock(...(args as [string, string])) : undefined
       ),
+      seedServerSnapshot: vi.fn(),
       updateLocal: updateSubLocalMock,
     };
   },
@@ -687,7 +689,8 @@ vi.mock('../src/hooks/useTimeline.js', () => ({
   requestActiveTimelineRefresh: vi.fn(),
   dispatchActiveTimelineRefresh: vi.fn(),
   requestActiveTimelineRefreshAfterUserAction: vi.fn(),
-  prewarmTimelineCacheFromDb: vi.fn().mockResolvedValue(0),
+  prewarmTimelineCacheFromDb: vi.fn(() => Promise.resolve(0)),
+  prewarmTimelineSeedsFromHttp: vi.fn(() => Promise.resolve(0)),
   flushPendingTimelineSnapshotWrites: vi.fn(),
   hasSynchronousTimelineSeed: vi.fn(() => false),
   shouldPrehydrateBeforeServerSwitch: vi.fn(() => false),
@@ -1055,7 +1058,12 @@ vi.mock('../src/components/SessionPane.js', () => ({
     onInputRefLatest.current = onInputRef;
     useEffect(() => {
       if (isActive) onInputRefLatest.current?.(composerRef.current);
-      else onInputRefLatest.current?.(null);
+      else {
+        onInputRefLatest.current?.(null);
+        if (composerRef.current && document.activeElement === composerRef.current) {
+          composerRef.current.blur();
+        }
+      }
       return () => onInputRefLatest.current?.(null);
     }, [isActive]);
     const onChatScrollFnLatest = useRef(onChatScrollFn);
@@ -30898,7 +30906,13 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
         resolveSrv2Sessions({ sessions: srv2Sessions });
       });
       expect(document.activeElement).toBe(backToAlpha);
-      expect(screen.queryByTestId('pane-composer-deck_gamma_brain')).toBeNull();
+      // In Aggregate Workspace, previously visited srv-2/gamma stays mounted as an inactive resident pane
+      // and late B resolution must never activate it or steal focus from C.
+      expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-is-active')).toBe('true');
+      const gammaPaneAfterRace = screen.queryByTestId('session-pane-deck_gamma_brain');
+      if (gammaPaneAfterRace) {
+        expect(gammaPaneAfterRace.getAttribute('data-is-active')).toBe('false');
+      }
     } finally {
       syncedPrefs.enabled = false;
       view.unmount();
@@ -31110,8 +31124,12 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       const slowGamma = await screen.findByTestId('pane-composer-deck_gamma_brain');
       await waitFor(() => expect(document.activeElement).toBe(slowGamma));
 
-      // (b) Pressing Tab after >2500ms while target is still pending mount cancels deferred focus,
+      // (b) Pressing Tab after >2500ms while a cold (unmounted) target is still pending mount cancels deferred focus,
       //     and subsequent explicit switch still focuses normally
+      fireEvent.click(screen.getByText('server-select-srv-1'));
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'i', code: 'KeyI', altKey: true, bubbles: true, cancelable: true }));
+      });
       act(() => {
         window.dispatchEvent(new KeyboardEvent('keydown', { key: '1', code: 'Digit1', ctrlKey: true, bubbles: true, cancelable: true }));
       });

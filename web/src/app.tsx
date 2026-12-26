@@ -17358,7 +17358,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     });
     if (hotPoolEntry?.snapshot.subSessionsLoaded) {
       staleSubSessionsSnapshotRef.current = null;
-      seedSubSessionsSnapshot(serverId, hotPoolEntry.snapshot.subSessions);
+      seedSubSessionsSnapshot?.(serverId, hotPoolEntry.snapshot.subSessions);
     }
     const navigableSwitchNames = initialSwitchSessions
       .filter(isNavigableMainSession)
@@ -21742,7 +21742,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         });
       };
       const seedsReadyPromise = timelineTargets.length > 0
-        ? prewarmTimelineCacheFromDb(timelineTargets, { limit: maxPrewarmTargets }).finally(() => {
+        ? Promise.resolve(prewarmTimelineCacheFromDb(timelineTargets, { limit: maxPrewarmTargets })).finally(() => {
             if (cancelled || !aggregateViewActiveRef.current) return;
             const seedTargets = timelineTargets.map((target) => {
               const acct = ownedServerIdsRef.current.has(target.serverId)
