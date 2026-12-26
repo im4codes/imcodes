@@ -42,7 +42,7 @@ const HEAVY = new Set<string>(TASK_PAIR_HEAVY_DIR_NAMES);
 
 function git(repoPath: string, args: string[]): Promise<string | undefined> {
   return new Promise((resolvePromise) => {
-    execFile('git', ['--literal-pathspecs', '-C', repoPath, ...args], {
+    execFile('git', ['--no-optional-locks', '--literal-pathspecs', '-C', repoPath, ...args], {
       timeout: GIT_TIMEOUT_MS, maxBuffer: GIT_MAX_BUFFER, windowsHide: true,
     }, (error, stdout) => resolvePromise(error ? undefined : String(stdout ?? '')));
   });
@@ -215,8 +215,13 @@ async function relaxTreePermissions(absolutePath: string): Promise<void> {
  * relaxes read-only permissions (never following symlinks) and retries once.
  */
 export async function removeTree(absolutePath: string): Promise<void> {
-  const info = await lstat(absolutePath).catch(() => undefined);
-  if (!info) return;
+  let info: Awaited<ReturnType<typeof lstat>>;
+  try {
+    info = await lstat(absolutePath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return;
+    throw error;
+  }
   if (info.isSymbolicLink() || info.isFile()) {
     await unlink(absolutePath);
     return;
@@ -259,7 +264,9 @@ export interface StripDeps {
   tracked?: typeof trackedUnder;
   remove?: (absolutePath: string) => Promise<void>;
   /** Asked before every removal: false stops the strip (the pair was reopened or changed). */
-  stillEligible?: () => boolean;
+  stillEligible?: () => boolean | Promise<boolean>;
+  /** Optional override checking whether a live process has cwd inside `path`. */
+  hasProcessInside?: (path: string) => Promise<boolean>;
   /** Absolute paths that must survive, and everything above or below them (a deliverable not yet copied). */
   keepPaths?: readonly string[];
 }
@@ -300,7 +307,7 @@ export async function stripHeavyIgnoredDirs(repoPath: string, deps: StripDeps = 
   const root = await realpath(repoPath).catch(() => undefined);
   if (!root) return result;
   for (const rel of candidates) {
-    if (deps.stillEligible && !deps.stillEligible()) { result.aborted = true; return result; }
+    if (deps.stillEligible && !(await deps.stillEligible())) { result.aborted = true; return result; }
     const absolute = toAbsoluteCandidate(repoPath, rel);
     if (!absolute) { result.skipped.push({ path: rel, reason: 'outside_worktree' }); continue; }
     if ((deps.keepPaths ?? []).some((keep) => overlaps(absolute, keep))) { result.skipped.push({ path: rel, reason: 'kept_path' }); continue; }
@@ -343,7 +350,7 @@ export async function stripHeavyNamedDirs(rootPath: string, deps: Pick<StripDeps
     }
   }
   for (const rel of candidates) {
-    if (deps.stillEligible && !deps.stillEligible()) { result.aborted = true; return result; }
+    if (deps.stillEligible && !(await deps.stillEligible())) { result.aborted = true; return result; }
     const absolute = toAbsoluteCandidate(root, rel);
     if (!absolute) { result.skipped.push({ path: rel, reason: 'outside_worktree' }); continue; }
     if ((deps.keepPaths ?? []).some((keep) => overlaps(absolute, keep))) { result.skipped.push({ path: rel, reason: 'kept_path' }); continue; }

@@ -20,6 +20,8 @@ import { refreshPairIdentityForParticipants } from './pair-identity-refresh.js';
 import { taskPairBriefRevision } from '../supervision-console-pair-projection.js';
 import { projectPairScheduling, type TaskPairScheduling } from '../../../shared/task-pair-suspension.js';
 import { isReservedTrustedDelegationAttrKey } from '../../../shared/enterprise-delegation.js';
+import { resolveEffectiveProjectName } from '../../../shared/session-scope.js';
+import { findProcessesInsidePaths } from '../worktrees-migration.js';
 import { buildDependencyCompletedIds, buildDependencyTitleRecord } from '../../../shared/task-pair-display.js';
 import { TASK_PAIR_TITLE_ACCESS_MAX_USERS, TASK_PAIR_TITLE_ACCESS_VERSION, taskPairTitleWireAccess, isTaskPairTitleAccess } from '../../../shared/task-pair-title-access.js';
 /**
@@ -2889,6 +2891,7 @@ export class TaskPairService {
   }
 
   #lastSweepAt = 0;
+  #sweepTail: Promise<void> = Promise.resolve();
 
   /** The retention event itself, so a restart cannot re-arm a delivered notice and a later pair/retention event cannot inherit its suppression. */
   #workspaceKeptKey(pair: TaskPairState, reason: string): string {
@@ -2997,6 +3000,12 @@ export class TaskPairService {
   async sweepWorkspaces(now: number, options: { force?: boolean; announceKept?: boolean } = {}): Promise<void> {
     if (!options.force && now - this.#lastSweepAt < 60 * 60_000) return;
     this.#lastSweepAt = now;
+    const run = this.#sweepTail.then(() => this.#runSweepWorkspaces(now, options));
+    this.#sweepTail = run.then(() => undefined, () => undefined);
+    await run;
+  }
+
+  async #runSweepWorkspaces(now: number, options: { force?: boolean; announceKept?: boolean } = {}): Promise<void> {
     const store = getTaskPairStore();
     this.#track(this.#resumeNonGitFinishes().catch((error: unknown) => logger.warn({ err: error }, 'task-pair: non-git finish retry failed')));
     // Pairs that ended before stripping existed, or whose strip failed or was
@@ -3040,6 +3049,11 @@ export class TaskPairService {
     // continue to be reclaimed automatically.
     if (!options.force) {
       const gcProjects = new Set<string>(endedCandidates.map((stored) => stored.project));
+      const allSessions = listSessions();
+      for (const session of allSessions) {
+        const name = resolveEffectiveProjectName(session, allSessions);
+        if (name) gcProjects.add(name);
+      }
       if (gcProjects.size > 0) {
         try {
           const { getSupervisionTaskRegistry } = await import('../supervision-state-store.js');
@@ -3243,6 +3257,9 @@ export class TaskPairService {
     };
     try {
       const deps = taskPairHygieneDeps();
+      const hasProcess = deps.hasProcessInside
+        ?? (async (targetPath: string) => (await findProcessesInsidePaths([targetPath])).length > 0);
+      if (await hasProcess(workspace.path)) return false;
       const output = pair.output?.path;
       const keepPaths = [...(deps.keepPaths ?? []), ...(output ? [isAbsolute(output) ? output : resolvePath(workspace.path, output)] : [])];
       // A git worktree strips what git reports as ignored; a plain task directory has no ignore list, so only directories

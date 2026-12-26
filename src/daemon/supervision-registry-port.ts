@@ -369,6 +369,34 @@ function resolveWorktreeRegistryReference(assignmentId: string, expectedTaskId?:
   }
 }
 
+async function resolveSessionCommonDirs(
+  predicate: (session: SessionRecord, allSessions: SessionRecord[]) => boolean,
+): Promise<ReadonlySet<string>> {
+  const result = new Set<string>();
+  const allSessions = listSessions();
+  const dirs = new Set(
+    allSessions
+      .filter((session) => predicate(session, allSessions) && session.projectDir)
+      .map((session) => session.projectDir),
+  );
+  for (const dir of dirs) {
+    const commonDir = await new Promise<string | undefined>((resolvePromise) => {
+      execFile(
+        'git',
+        ['--no-optional-locks', '-C', dir, 'rev-parse', '--path-format=absolute', '--git-common-dir'],
+        { timeout: 10_000, windowsHide: true },
+        (error, stdout) => {
+          const value = String(stdout ?? '').trim();
+          resolvePromise(!error && value ? value : undefined);
+        },
+      );
+    });
+    if (!commonDir) continue;
+    result.add(await realpath(commonDir).catch(() => commonDir));
+  }
+  return result;
+}
+
 export function createSupervisionWorktreeGcDeps(): SupervisionWorktreeGcDeps {
   const sessions = listSessions();
   return {
@@ -395,32 +423,12 @@ export function createSupervisionWorktreeGcDeps(): SupervisionWorktreeGcDeps {
         return { available: false };
       }
     },
-    resolveAllowedCommonDirs: async (projectName) => {
-      const allowed = new Set<string>();
-      const allSessions = listSessions();
-      const dirs = new Set(
-        allSessions
-          .filter((session) => resolveEffectiveProjectName(session, allSessions) === projectName && session.projectDir)
-          .map((session) => session.projectDir),
-      );
-      for (const dir of dirs) {
-        const commonDir = await new Promise<string | undefined>((resolvePromise) => {
-          execFile(
-            'git',
-            ['-C', dir, 'rev-parse', '--path-format=absolute', '--git-common-dir'],
-            { timeout: 10_000, windowsHide: true },
-            (error, stdout) => {
-              const value = String(stdout ?? '').trim();
-              resolvePromise(!error && value ? value : undefined);
-            },
-          );
-        });
-        if (!commonDir) continue;
-        const canonical = await realpath(commonDir).catch(() => commonDir);
-        allowed.add(canonical);
-      }
-      return allowed;
-    },
+    resolveAllowedCommonDirs: async (projectName) => resolveSessionCommonDirs(
+      (session, all) => resolveEffectiveProjectName(session, all) === projectName,
+    ),
+    resolveForeignCommonDirs: async (projectName) => resolveSessionCommonDirs(
+      (session, all) => resolveEffectiveProjectName(session, all) !== projectName,
+    ),
     isForeignProjectSession: (sessionName, projectName) => {
       const allSessions = listSessions();
       const session = allSessions.find((entry) => entry.name === sessionName);

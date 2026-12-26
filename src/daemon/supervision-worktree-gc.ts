@@ -246,7 +246,9 @@ export interface SupervisionWorktreeGcDeps {
   resolveTaskPairWorktree?: (input: { taskId: string; repoPath: string }) => Promise<TaskPairWorktreeReference> | TaskPairWorktreeReference;
   /** Canonical git commonDirs owned by `projectName` (orphan pair reclamation refuses any other repo). */
   resolveAllowedCommonDirs?: (projectName: string) => Promise<ReadonlySet<string>> | ReadonlySet<string>;
-  /** True when `sessionName` is registered to a different project (protects empty pair shells without repo/). */
+  /** Canonical git commonDirs owned by ANY OTHER registered project (rejects ambiguous shared-repo orphans). */
+  resolveForeignCommonDirs?: (projectName: string) => Promise<ReadonlySet<string>> | ReadonlySet<string>;
+  /** True when `sessionName` is registered to a different project (protects orphan pair repos and empty shells). */
   isForeignProjectSession?: (sessionName: string, projectName: string) => Promise<boolean> | boolean;
   /** True when a live process has its working directory inside `path`. */
   hasProcessInside?: (path: string) => Promise<boolean>;
@@ -604,7 +606,7 @@ export async function inspectSupervisionGitWorktree(
   const cache = options?.cache instanceof TaskPairBranchPatchCacheImpl ? options.cache : undefined;
   const [inside, statusResult, commonResult] = await Promise.all([
     runGit(repoPath, ['rev-parse', '--is-inside-work-tree']),
-    runGit(repoPath, ['status', '--porcelain=v2', '--untracked-files=normal']),
+    runGit(repoPath, ['--no-optional-locks', 'status', '--porcelain=v2', '--untracked-files=normal']),
     runGit(repoPath, ['rev-parse', '--path-format=absolute', '--git-common-dir']),
   ]);
   if (!inside.ok || inside.stdout.trim() !== 'true') {
@@ -1876,7 +1878,9 @@ function streamTier3BranchIndex(
       '--format=%x1e%H%x1f%s%x1f%b%x1d',
       '--name-only',
     ];
-    const endObserve = observeGitStart('log', args);
+    const stdinLines = [...snapshotTips, ...(anchor ? [`^${anchor}`] : [])];
+    const stdinInput = `${stdinLines.join('\n')}\n`;
+    const endObserve = observeGitStart('log', args, stdinInput);
     const child = spawn('git', ['-C', repoPath, ...args], { stdio: ['pipe', 'pipe', 'ignore'] });
     let settled = false;
     let totalBytes = 0;
@@ -1980,8 +1984,7 @@ function streamTier3BranchIndex(
       return;
     }
     child.stdin.on('error', () => { /* ignore EPIPE if child exits early */ });
-    const stdinLines = [...snapshotTips, ...(anchor ? [`^${anchor}`] : [])];
-    child.stdin.end(`${stdinLines.join('\n')}\n`);
+    child.stdin.end(stdinInput);
     child.stdout.on('error', onStdoutError);
     child.stdout.on('data', onData);
     child.on('error', onError);
@@ -2004,7 +2007,24 @@ async function getTier3BranchIndex(
   const commonDir = await resolveGitCommonDir(repoPath, cache);
   const tipsDigest = computeBranchRefsDigest(integrationRefs);
   const cacheKey = `${commonDir}\0${tipsDigest}`;
+  const getLocalTier3 = (anchorRev: string): Promise<Tier3BranchIndex | undefined> => {
+    const localKey = `${cacheKey}\0${anchorRev}`;
+    let promise = cache.tier3IndexByCommonDirTipsAnchor.get(localKey);
+    if (!promise) {
+      promise = streamTier3BranchIndex(repoPath, snapshotTips, anchorRev).then((res) => {
+        if (res === undefined) {
+          let failed = cache.failedTier3AnchorsByKey.get(cacheKey);
+          if (!failed) { failed = new Set(); cache.failedTier3AnchorsByKey.set(cacheKey, failed); }
+          failed.add(anchorRev);
+        }
+        return res;
+      });
+      cache.tier3IndexByCommonDirTipsAnchor.set(localKey, promise);
+    }
+    return promise;
+  };
   const runSerialized = async (): Promise<Tier3BranchIndex | undefined> => {
+    const failedAnchors = cache.failedTier3AnchorsByKey.get(cacheKey);
     const existing = cache.tier3IndexByCommonDirTips.get(cacheKey);
     if (existing) {
       const existingResult = await existing.index;
@@ -2017,8 +2037,7 @@ async function getTier3BranchIndex(
       } else if (existing.anchor === anchorRevision) {
         return undefined;
       } else if (anchorRevision !== undefined) {
-        // Prior pooled anchor overflowed; retry strictly with this worktree's own anchor without poisoning the cache.
-        return streamTier3BranchIndex(repoPath, snapshotTips, anchorRevision);
+        return getLocalTier3(anchorRevision);
       }
     }
     const seededBases: string[] = [];
@@ -2035,16 +2054,25 @@ async function getTier3BranchIndex(
     const anchor = anchorRevision === undefined
       ? undefined
       : await resolveCommonAnchor(repoPath, seededBases);
-    const indexPromise = streamTier3BranchIndex(repoPath, snapshotTips, anchor);
-    const resolved = await indexPromise;
+    const anchorToken = anchor ?? '__none__';
+    if (failedAnchors?.has(anchorToken)) {
+      if (anchor !== anchorRevision && anchorRevision !== undefined) {
+        return getLocalTier3(anchorRevision);
+      }
+      return undefined;
+    }
+    const resolved = await streamTier3BranchIndex(repoPath, snapshotTips, anchor);
     if (resolved !== undefined) {
       cache.tier3IndexByCommonDirTips.set(cacheKey, { anchor, index: Promise.resolve(resolved) });
       return resolved;
     }
+    // Remember this overflowing pooled anchor for the entire batch so subsequent
+    // worktrees skip the failing scan immediately and fall back to their own anchor.
+    let failed = cache.failedTier3AnchorsByKey.get(cacheKey);
+    if (!failed) { failed = new Set(); cache.failedTier3AnchorsByKey.set(cacheKey, failed); }
+    failed.add(anchorToken);
     if (anchor !== anchorRevision && anchorRevision !== undefined) {
-      // Pooled anchor overflowed the range limit; fall back to this worktree's own anchor
-      // without storing undefined in the shared cache to poison newer worktrees.
-      return streamTier3BranchIndex(repoPath, snapshotTips, anchorRevision);
+      return getLocalTier3(anchorRevision);
     }
     return undefined;
   };
@@ -2266,8 +2294,12 @@ class TaskPairBranchPatchCacheImpl implements TaskPairBranchPatchCache {
   readonly worktreeBlocksByCommonDir = new Map<string, Promise<Map<string, string> | undefined>>();
   readonly containsRefsByCommonDirKey = new Map<string, Promise<Set<string> | undefined>>();
   readonly patchIndexByCommonDir = new Map<string, CommonDirPatchIndex>();
+  readonly patchIndexByCommonDirAnchor = new Map<string, Promise<Map<string, string[]> | undefined>>();
+  readonly failedPatchAnchorsByCommonDir = new Map<string, Set<string>>();
   readonly patchIndexBuildTailByCommonDir = new Map<string, Promise<void>>();
   readonly tier3IndexByCommonDirTips = new Map<string, CommonDirTier3Index>();
+  readonly tier3IndexByCommonDirTipsAnchor = new Map<string, Promise<Tier3BranchIndex | undefined>>();
+  readonly failedTier3AnchorsByKey = new Map<string, Set<string>>();
   readonly tier3IndexBuildTailByCommonDirTips = new Map<string, Promise<void>>();
   readonly tier3RawCache = new Tier3RawByteCache();
   readonly tier3AncestorByPair = new Map<string, Promise<boolean>>();
@@ -2617,7 +2649,24 @@ async function getBranchPatchIndex(
   if (!cache) return buildForAnchor(anchorRevision);
 
   const commonDir = await resolveGitCommonDir(repoPath, cache);
+  const getLocalPatch = (anchorRev: string): Promise<Map<string, string[]> | undefined> => {
+    const localKey = `${commonDir}\0${anchorRev}`;
+    let promise = cache.patchIndexByCommonDirAnchor.get(localKey);
+    if (!promise) {
+      promise = buildForAnchor(anchorRev).then((res) => {
+        if (res === undefined) {
+          let failed = cache.failedPatchAnchorsByCommonDir.get(commonDir);
+          if (!failed) { failed = new Set(); cache.failedPatchAnchorsByCommonDir.set(commonDir, failed); }
+          failed.add(anchorRev);
+        }
+        return res;
+      });
+      cache.patchIndexByCommonDirAnchor.set(localKey, promise);
+    }
+    return promise;
+  };
   const runSerialized = async (): Promise<Map<string, string[]> | undefined> => {
+    const failedAnchors = cache.failedPatchAnchorsByCommonDir.get(commonDir);
     const existing = cache.patchIndexByCommonDir.get(commonDir);
     if (existing) {
       await existing.ready;
@@ -2631,7 +2680,7 @@ async function getBranchPatchIndex(
       } else if (existing.anchor === anchorRevision) {
         return undefined;
       } else if (anchorRevision !== undefined) {
-        return buildForAnchor(anchorRevision);
+        return getLocalPatch(anchorRevision);
       }
     }
 
@@ -2649,6 +2698,13 @@ async function getBranchPatchIndex(
     const anchor = anchorRevision === undefined
       ? undefined
       : await resolveCommonAnchor(repoPath, seededBases);
+    const anchorToken = anchor ?? '__none__';
+    if (failedAnchors?.has(anchorToken)) {
+      if (anchor !== anchorRevision && anchorRevision !== undefined) {
+        return getLocalPatch(anchorRevision);
+      }
+      return undefined;
+    }
     const resolved = await buildForAnchor(anchor);
     if (resolved !== undefined) {
       const entry: CommonDirPatchIndex = {
@@ -2659,8 +2715,11 @@ async function getBranchPatchIndex(
       cache.patchIndexByCommonDir.set(commonDir, entry);
       return resolved;
     }
+    let failed = cache.failedPatchAnchorsByCommonDir.get(commonDir);
+    if (!failed) { failed = new Set(); cache.failedPatchAnchorsByCommonDir.set(commonDir, failed); }
+    failed.add(anchorToken);
     if (anchor !== anchorRevision && anchorRevision !== undefined) {
-      return buildForAnchor(anchorRevision);
+      return getLocalPatch(anchorRevision);
     }
     return undefined;
   };
@@ -2874,33 +2933,40 @@ async function isWholeRangeSquashIntegrated(
     return false;
   };
 
-  // 1) Whole-range cherry-pick trailer referencing `headSha` (full or >= 7 char prefix).
-  const lowerHead = headSha.toLowerCase();
-  const primaryRefNameSet = new Set<string>(PRIMARY_TASK_PAIR_INTEGRATION_REFS);
-  const primaryRefs = integrationRefs.filter((entry) => primaryRefNameSet.has(entry.ref));
-  const tier3Index = (primaryRefs.length > 0
-    ? await getTier3BranchIndex(repoPath, primaryRefs, anchor, cache)
-    : undefined)
-    ?? await getTier3BranchIndex(repoPath, integrationRefs, anchor, cache);
-  if (tier3Index) {
-    const trailerShas = [...new Set(
-      tier3Index.pickedFromEntries
+  // 1) Compute non-empty net diff patch-id of `baseSha..headSha` FIRST.
+  // Both trailer-based and patch-id-based squash matching require the matched
+  // branch commit to cover the ENTIRE range (matching `netPatchId`), so a single
+  // `git cherry-pick -x HEAD` onto a branch missing earlier commits NEVER fools GC.
+  const netPatchId = await computeRangeNetPatchId(repoPath, baseSha, headSha);
+  if (!netPatchId) return false;
+
+  const matchingTrailerShas = async (targetRefs: readonly TaskPairBranchRef[]): Promise<string[]> => {
+    const idx = await getTier3BranchIndex(repoPath, targetRefs, anchor, cache);
+    if (!idx) return [];
+    const lowerHead = headSha.toLowerCase();
+    return [...new Set(
+      idx.pickedFromEntries
         .filter((entry) => entry.src.length >= 7 && (lowerHead.startsWith(entry.src) || entry.src.startsWith(lowerHead)))
         .map((entry) => entry.sha),
     )];
-    if (await hasSnapshotCommitInSingleBranch(trailerShas)) return true;
+  };
+  const verifyFullRangeCommitShas = async (candidateShas: readonly string[]): Promise<boolean> => {
+    if (candidateShas.length === 0) return false;
+    const candidatePatchIds = await resolveCommitPatchIds(repoPath, candidateShas);
+    if (!candidatePatchIds) return false;
+    const covering = candidateShas.filter((sha) => candidatePatchIds.get(sha)?.toLowerCase() === netPatchId);
+    return hasSnapshotCommitInSingleBranch(covering);
+  };
+
+  // Trailer-indexed lookup: verifies the commit carrying `(cherry picked from commit <headSha>)`
+  // actually covers the full `baseSha..headSha` net diff on a single non-ephemeral branch snapshot.
+  const primaryRefNameSet = new Set<string>(PRIMARY_TASK_PAIR_INTEGRATION_REFS);
+  const primaryRefs = integrationRefs.filter((entry) => primaryRefNameSet.has(entry.ref));
+  if (primaryRefs.length > 0 && await verifyFullRangeCommitShas(await matchingTrailerShas(primaryRefs))) {
+    return true;
   }
-  // If primary index existed and didn't cover non-primary refs, check all integrationRefs too.
-  if (primaryRefs.length > 0 && primaryRefs.length < integrationRefs.length) {
-    const fullIndex = await getTier3BranchIndex(repoPath, integrationRefs, anchor, cache);
-    if (fullIndex) {
-      const trailerShas = [...new Set(
-        fullIndex.pickedFromEntries
-          .filter((entry) => entry.src.length >= 7 && (lowerHead.startsWith(entry.src) || entry.src.startsWith(lowerHead)))
-          .map((entry) => entry.sha),
-      )];
-      if (await hasSnapshotCommitInSingleBranch(trailerShas)) return true;
-    }
+  if (primaryRefs.length < integrationRefs.length && await verifyFullRangeCommitShas(await matchingTrailerShas(integrationRefs))) {
+    return true;
   }
 
   // 2) Whole-range non-empty net diff `patch-id --stable` match on a single non-ephemeral branch snapshot.
@@ -2914,8 +2980,6 @@ async function isWholeRangeSquashIntegrated(
   };
   if (remainingCommits.some((sha) => !isNonEmpty(sha))) return false;
   if (pairCommits.filter(isNonEmpty).length < 2) return false;
-  const netPatchId = await computeRangeNetPatchId(repoPath, baseSha, headSha);
-  if (!netPatchId) return false;
   const patchIndex = await getBranchPatchIndex(repoPath, anchor, cache);
   if (!patchIndex) return false;
   const matchingShas = patchIndex.get(netPatchId);
@@ -3603,13 +3667,13 @@ async function evaluateTaskPairCandidate(
     if (!observedAt || (deps.now?.() ?? Date.now()) - observedAt < graceMs) {
       return retain(SUPERVISION_WORKTREE_GC_REASONS.UNKNOWN_OWNER, taskId, 'pair_orphan_grace');
     }
+    if (deps.isForeignProjectSession && await deps.isForeignProjectSession(parsed.metadata.sessionName, projectName)) {
+      return retain(SUPERVISION_WORKTREE_GC_REASONS.PROJECT_MISMATCH, taskId, 'pair_orphan_session');
+    }
     if (await hasProcess(candidate.candidatePath)) {
       return retain(SUPERVISION_WORKTREE_GC_REASONS.ACTIVE_REFERENCE, taskId, 'pair_orphan_process');
     }
     if (!candidateRepoPath) {
-      if (deps.isForeignProjectSession && await deps.isForeignProjectSession(parsed.metadata.sessionName, projectName)) {
-        return retain(SUPERVISION_WORKTREE_GC_REASONS.PROJECT_MISMATCH, taskId, 'pair_orphan_session');
-      }
       const contentReason = await inspectCandidateContents(candidate.candidatePath, false).catch(() => SUPERVISION_WORKTREE_GC_REASONS.INVALID_LAYOUT);
       if (contentReason) return retain(contentReason, taskId, 'pair_orphan_shell');
       return { entry: deleteEntry('pair_orphan_shell'), metadataText: parsed.text, repoMissing: true, orphan: true };
@@ -3619,7 +3683,8 @@ async function evaluateTaskPairCandidate(
       ? await deps.inspectGit(candidate.repoPath)
       : await inspectSupervisionGitWorktree(candidate.repoPath, { cache: branchPatchCache, skipRemoteCheck: true });
     if (!inspection.ok) return retain(inspection.reason ?? SUPERVISION_WORKTREE_GC_REASONS.GIT_UNAVAILABLE, taskId);
-    // Cross-project safety redline: orphan pair_* with repo/ must prove its git commonDir belongs to projectName.
+    // Cross-project safety redline: orphan pair_* with repo/ must prove its git commonDir belongs
+    // exclusively to projectName (never unresolvable, never shared ambiguously with another registered project).
     if (!deps.resolveAllowedCommonDirs || !inspection.commonDir) {
       return retain(SUPERVISION_WORKTREE_GC_REASONS.PROJECT_MISMATCH, taskId, 'pair_orphan_unknown_repo');
     }
@@ -3628,26 +3693,21 @@ async function evaluateTaskPairCandidate(
     if (!allowedCommonDirs.has(canonicalCommonDir)) {
       return retain(SUPERVISION_WORKTREE_GC_REASONS.PROJECT_MISMATCH, taskId, 'pair_orphan_foreign_repo');
     }
+    if (deps.resolveForeignCommonDirs) {
+      const foreignCommonDirs = await deps.resolveForeignCommonDirs(projectName);
+      if (foreignCommonDirs.has(canonicalCommonDir)) {
+        return retain(SUPERVISION_WORKTREE_GC_REASONS.PROJECT_MISMATCH, taskId, 'pair_orphan_shared_repo');
+      }
+    }
     if (inspection.locked) return retain(SUPERVISION_WORKTREE_GC_REASONS.GIT_LOCKED, taskId);
     if (inspection.dirty) return retain(SUPERVISION_WORKTREE_GC_REASONS.DIRTY, taskId, 'pair_orphan');
+    let hasOnlySymlinks = false;
     if (inspection.untracked) {
       const symlinkCheck = await hasOnlyStrippableHeavySymlinks(candidate.repoPath);
       if (!symlinkCheck?.allStrippable || symlinkCheck.paths.length === 0) {
         return retain(SUPERVISION_WORKTREE_GC_REASONS.UNTRACKED, taskId, 'pair_orphan');
       }
-      if (allowStrip) {
-        const stripped = await stripHeavyIgnoredDirs(candidate.repoPath);
-        if (!stripped.ok || stripped.aborted || stripped.skipped.some((entry) => entry.reason === 'error')) {
-          return retain(SUPERVISION_WORKTREE_GC_REASONS.UNTRACKED, taskId, 'pair_orphan');
-        }
-        inspection = deps.inspectGit
-          ? await deps.inspectGit(candidate.repoPath)
-          : await inspectSupervisionGitWorktree(candidate.repoPath, { cache: branchPatchCache, skipRemoteCheck: true });
-        if (!inspection.ok) return retain(inspection.reason ?? SUPERVISION_WORKTREE_GC_REASONS.GIT_UNAVAILABLE, taskId);
-        if (inspection.locked) return retain(SUPERVISION_WORKTREE_GC_REASONS.GIT_LOCKED, taskId);
-        if (inspection.dirty) return retain(SUPERVISION_WORKTREE_GC_REASONS.DIRTY, taskId, 'pair_orphan');
-        if (inspection.untracked) return retain(SUPERVISION_WORKTREE_GC_REASONS.UNTRACKED, taskId, 'pair_orphan');
-      }
+      hasOnlySymlinks = true;
     }
     const notInAnyBranch = deps.countTaskPairCommitsNotInAnyBranch
       ? await deps.countTaskPairCommitsNotInAnyBranch(candidate.repoPath, parsed.metadata.baseRevision)
@@ -3657,6 +3717,21 @@ async function evaluateTaskPairCandidate(
     if (notInAnyBranch === undefined || notInAnyBranch > 0) {
       return retain(SUPERVISION_WORKTREE_GC_REASONS.UNPUSHED_BRANCH, taskId, 'pair_orphan');
     }
+    if (hasOnlySymlinks && allowStrip) {
+      const stillEligible = () => taskPairRemovalStillAuthorized(parsed.metadata, candidate.assignmentId, projectName, deps, true);
+      if (!(await stillEligible())) return retain(SUPERVISION_WORKTREE_GC_REASONS.ACTIVE_REFERENCE, taskId, 'pair_orphan_changed');
+      const stripped = await stripHeavyIgnoredDirs(candidate.repoPath, { stillEligible });
+      if (!stripped.ok || stripped.aborted || stripped.skipped.some((entry) => entry.reason === 'error')) {
+        return retain(SUPERVISION_WORKTREE_GC_REASONS.UNTRACKED, taskId, 'pair_orphan');
+      }
+      inspection = deps.inspectGit
+        ? await deps.inspectGit(candidate.repoPath)
+        : await inspectSupervisionGitWorktree(candidate.repoPath, { cache: branchPatchCache, skipRemoteCheck: true });
+      if (!inspection.ok) return retain(inspection.reason ?? SUPERVISION_WORKTREE_GC_REASONS.GIT_UNAVAILABLE, taskId);
+      if (inspection.locked) return retain(SUPERVISION_WORKTREE_GC_REASONS.GIT_LOCKED, taskId);
+      if (inspection.dirty) return retain(SUPERVISION_WORKTREE_GC_REASONS.DIRTY, taskId, 'pair_orphan');
+      if (inspection.untracked) return retain(SUPERVISION_WORKTREE_GC_REASONS.UNTRACKED, taskId, 'pair_orphan');
+    }
     return { entry: deleteEntry('pair_orphan'), metadataText: parsed.text, inspection, orphan: true };
   }
 
@@ -3664,6 +3739,9 @@ async function evaluateTaskPairCandidate(
   if (!reference.terminal) return retain(SUPERVISION_WORKTREE_GC_REASONS.ACTIVE_REFERENCE, taskId, 'pair_open');
   // An ended pair keeps its worktree for the retention period.
   if (!reference.retentionElapsed) return retain(SUPERVISION_WORKTREE_GC_REASONS.ACTIVE_REFERENCE, taskId, 'pair_retention');
+  if (await hasProcess(candidate.candidatePath)) {
+    return retain(SUPERVISION_WORKTREE_GC_REASONS.ACTIVE_REFERENCE, taskId, 'pair_active_process');
+  }
   if (!candidateRepoPath) return { entry: deleteEntry('pair_shell_without_repo'), metadataText: parsed.text, repoMissing: true };
   deps.onScanOperation?.('git');
   let inspection = deps.inspectGit
@@ -3672,37 +3750,36 @@ async function evaluateTaskPairCandidate(
   if (!inspection.ok) return retain(inspection.reason ?? SUPERVISION_WORKTREE_GC_REASONS.GIT_UNAVAILABLE, taskId);
   if (inspection.locked) return retain(SUPERVISION_WORKTREE_GC_REASONS.GIT_LOCKED, taskId);
   if (inspection.dirty) return retain(SUPERVISION_WORKTREE_GC_REASONS.DIRTY, taskId, 'pair_kept');
+  let hasOnlySymlinks = false;
   if (inspection.untracked) {
     const symlinkCheck = await hasOnlyStrippableHeavySymlinks(candidate.repoPath);
     if (!symlinkCheck?.allStrippable || symlinkCheck.paths.length === 0) {
       return retain(SUPERVISION_WORKTREE_GC_REASONS.UNTRACKED, taskId, 'pair_kept');
     }
-    if (allowStrip) {
-      const stripped = await stripHeavyIgnoredDirs(candidate.repoPath);
-      if (!stripped.ok || stripped.aborted || stripped.skipped.some((entry) => entry.reason === 'error')) {
-        return retain(SUPERVISION_WORKTREE_GC_REASONS.UNTRACKED, taskId, 'pair_kept');
-      }
-      inspection = deps.inspectGit
-        ? await deps.inspectGit(candidate.repoPath)
-        : await inspectSupervisionGitWorktree(candidate.repoPath, { cache: branchPatchCache, skipRemoteCheck: true });
-      if (!inspection.ok) return retain(inspection.reason ?? SUPERVISION_WORKTREE_GC_REASONS.GIT_UNAVAILABLE, taskId);
-      if (inspection.locked) return retain(SUPERVISION_WORKTREE_GC_REASONS.GIT_LOCKED, taskId);
-      if (inspection.dirty) return retain(SUPERVISION_WORKTREE_GC_REASONS.DIRTY, taskId, 'pair_kept');
-      if (inspection.untracked) return retain(SUPERVISION_WORKTREE_GC_REASONS.UNTRACKED, taskId, 'pair_kept');
-    }
+    hasOnlySymlinks = true;
   }
   const notInAnyBranch = deps.countTaskPairCommitsNotInAnyBranch
     ? await deps.countTaskPairCommitsNotInAnyBranch(candidate.repoPath, parsed.metadata.baseRevision)
     : deps.countTaskPairCommitsNotInDev
       ? await deps.countTaskPairCommitsNotInDev(candidate.repoPath, parsed.metadata.baseRevision)
       : await countTaskPairCommitsNotInAnyBranch(candidate.repoPath, parsed.metadata.baseRevision, { cache: branchPatchCache });
-  if (notInAnyBranch === undefined || notInAnyBranch > 0) {
-    if (!reference.skipUnpushed) {
-      return retain(SUPERVISION_WORKTREE_GC_REASONS.UNPUSHED_BRANCH, taskId, 'pair_kept');
+  if ((notInAnyBranch === undefined || notInAnyBranch > 0) && !reference.skipUnpushed) {
+    return retain(SUPERVISION_WORKTREE_GC_REASONS.UNPUSHED_BRANCH, taskId, 'pair_kept');
+  }
+  if (hasOnlySymlinks && allowStrip) {
+    const stillEligible = () => taskPairRemovalStillAuthorized(parsed.metadata, candidate.assignmentId, projectName, deps, false);
+    if (!(await stillEligible())) return retain(SUPERVISION_WORKTREE_GC_REASONS.ACTIVE_REFERENCE, taskId, 'pair_changed');
+    const stripped = await stripHeavyIgnoredDirs(candidate.repoPath, { stillEligible });
+    if (!stripped.ok || stripped.aborted || stripped.skipped.some((entry) => entry.reason === 'error')) {
+      return retain(SUPERVISION_WORKTREE_GC_REASONS.UNTRACKED, taskId, 'pair_kept');
     }
-    if (await hasProcess(candidate.repoPath)) {
-      return retain(SUPERVISION_WORKTREE_GC_REASONS.ACTIVE_REFERENCE, taskId, 'pair_active_process');
-    }
+    inspection = deps.inspectGit
+      ? await deps.inspectGit(candidate.repoPath)
+      : await inspectSupervisionGitWorktree(candidate.repoPath, { cache: branchPatchCache, skipRemoteCheck: true });
+    if (!inspection.ok) return retain(inspection.reason ?? SUPERVISION_WORKTREE_GC_REASONS.GIT_UNAVAILABLE, taskId);
+    if (inspection.locked) return retain(SUPERVISION_WORKTREE_GC_REASONS.GIT_LOCKED, taskId);
+    if (inspection.dirty) return retain(SUPERVISION_WORKTREE_GC_REASONS.DIRTY, taskId, 'pair_kept');
+    if (inspection.untracked) return retain(SUPERVISION_WORKTREE_GC_REASONS.UNTRACKED, taskId, 'pair_kept');
   }
   return { entry: deleteEntry('pair_ended'), metadataText: parsed.text, inspection };
 }

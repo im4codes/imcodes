@@ -708,14 +708,27 @@ export async function releaseTaskPairWorkspace(
   if (workspace.kind === 'dir') {
     const allowed = allowWorkspaceRemoval(deps);
     if (typeof allowed === 'boolean' ? !allowed : !(await allowed)) return { action: 'skipped' };
+    if (await (deps.hasProcessInside ?? defaultHasProcessInside)(workspace.path)) {
+      return { action: 'kept', reason: 'active_process' };
+    }
     if (deps.dryRun) return { action: 'removed' };
     await removeTree(workspace.path);
     return { action: 'removed' };
   }
   const repoPath = workspace.path;
   const assignmentRoot = dirname(repoPath);
-  const repoStat = await lstat(repoPath).catch(() => undefined);
+  let repoStat: Awaited<ReturnType<typeof lstat>> | undefined;
+  try {
+    repoStat = await lstat(repoPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error;
+  }
   if (!repoStat) {
+    const allowed = allowWorkspaceRemoval(deps);
+    if (typeof allowed === 'boolean' ? !allowed : !(await allowed)) return { action: 'skipped' };
+    if (await (deps.hasProcessInside ?? defaultHasProcessInside)(assignmentRoot)) {
+      return { action: 'kept', reason: 'active_process' };
+    }
     if (!deps.dryRun) {
       await removeTree(assignmentRoot);
       await removeEmptySessionParentDir(assignmentRoot);
@@ -732,24 +745,16 @@ export async function releaseTaskPairWorkspace(
   if (!inspection.ok) return { action: 'kept', reason: 'unreadable' };
   if (inspection.locked) return { action: 'kept', reason: 'locked' };
   if (inspection.dirty) return { action: 'kept', reason: 'dirty' };
+  let hasOnlySymlinks = false;
+  let keepPaths: string[] = [];
   if (inspection.untracked) {
     const output = pair.output?.path;
-    const keepPaths = output ? [isAbsolute(output) ? output : resolve(repoPath, output)] : [];
+    keepPaths = output ? [isAbsolute(output) ? output : resolve(repoPath, output)] : [];
     const symlinkCheck = await hasOnlyStrippableHeavySymlinks(repoPath, { keepPaths });
     if (!symlinkCheck?.allStrippable || symlinkCheck.paths.length === 0) {
       return { action: 'kept', reason: 'untracked' };
     }
-    if (!deps.dryRun) {
-      const stripResult = await stripHeavyIgnoredDirs(repoPath, { keepPaths });
-      if (!stripResult.ok || stripResult.aborted || stripResult.skipped.some((entry) => entry.reason === 'error')) {
-        return { action: 'kept', reason: 'untracked' };
-      }
-      inspection = await inspectOnce();
-      if (!inspection.ok) return { action: 'kept', reason: 'unreadable' };
-      if (inspection.locked) return { action: 'kept', reason: 'locked' };
-      if (inspection.dirty) return { action: 'kept', reason: 'dirty' };
-      if (inspection.untracked) return { action: 'kept', reason: 'untracked' };
-    }
+    hasOnlySymlinks = true;
   }
   // Commits the executor made that Brain has not integrated into any branch
   // would be lost. A cherry-picked equivalent in any branch is safe to remove.
@@ -771,12 +776,32 @@ export async function releaseTaskPairWorkspace(
   if (notInAnyBranch === undefined || notInAnyBranch > 0) {
     const skipUnpushed = taskPairCanSkipUnpushedOnCleanup(pair, deps.now ?? Date.now());
     if (!skipUnpushed) return { action: 'kept', reason: 'unpushed' };
-    if (await (deps.hasProcessInside ?? defaultHasProcessInside)(repoPath)) {
-      return { action: 'kept', reason: 'active_process' };
-    }
+  }
+  // Active-process check applies ALWAYS (even when notInAnyBranch === 0) before any strip or delete.
+  if (await (deps.hasProcessInside ?? defaultHasProcessInside)(repoPath)) {
+    return { action: 'kept', reason: 'active_process' };
   }
   if (!(await removalAllowed(deps))) return { action: 'skipped' };
   if (deps.dryRun) return { action: 'removed' };
+  if (hasOnlySymlinks) {
+    const stripResult = await stripHeavyIgnoredDirs(repoPath, {
+      keepPaths,
+      stillEligible: () => allowWorkspaceRemoval(deps),
+    });
+    if (stripResult.aborted) return { action: 'skipped' };
+    if (!stripResult.ok || stripResult.skipped.some((entry) => entry.reason === 'error')) {
+      return { action: 'kept', reason: 'untracked' };
+    }
+    inspection = await inspectOnce();
+    if (!inspection.ok) return { action: 'kept', reason: 'unreadable' };
+    if (inspection.locked) return { action: 'kept', reason: 'locked' };
+    if (inspection.dirty) return { action: 'kept', reason: 'dirty' };
+    if (inspection.untracked) return { action: 'kept', reason: 'untracked' };
+    if (await (deps.hasProcessInside ?? defaultHasProcessInside)(repoPath)) {
+      return { action: 'kept', reason: 'active_process' };
+    }
+    if (!(await removalAllowed(deps))) return { action: 'skipped' };
+  }
   if (!(await removeRegisteredGitWorktree(inspection, repoPath))) return { action: 'kept', reason: 'unreadable' };
   await removeTree(assignmentRoot);
   await removeEmptySessionParentDir(assignmentRoot);

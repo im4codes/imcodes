@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import {
   chmodSync,
@@ -8,12 +9,13 @@ import {
   readFileSync,
   rmSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   TASK_PAIR_CLONE_EXCLUDE_DIR_NAMES,
   TASK_PAIR_HEAVY_DIR_NAMES,
@@ -23,6 +25,12 @@ import {
   taskPairWorkspaceRetentionMs,
   type TaskPairState,
 } from '../../../shared/task-pair.js';
+import { removeSession, upsertSession, type SessionRecord } from '../../../src/store/session-store.js';
+import { createSupervisionWorktreeGcDeps } from '../../../src/daemon/supervision-registry-port.js';
+import { getSupervisionTaskRegistry } from '../../../src/daemon/supervision-state-store.js';
+import { TaskPairStore, setTaskPairStoreForTests } from '../../../src/daemon/task-pairs/store.js';
+import { taskPairService } from '../../../src/daemon/task-pairs/service.js';
+import { putTaskPairFixture } from '../../helpers/task-pair-fixture.js';
 import {
   hasOnlyStrippableHeavySymlinks,
   removeEmptySessionParentDir,
@@ -37,6 +45,7 @@ import {
   listTaskPairCommitsNotInAnyBranch,
   resetTaskPairCommitCacheForTests,
   runSupervisionWorktreeGc,
+  setTaskPairGitObserverForTests,
   setTier3BranchScanLimitsForTests,
 } from '../../../src/daemon/supervision-worktree-gc.js';
 
@@ -103,6 +112,7 @@ describe('worktree cleanup optimizations (tsk_11b7d74558)', () => {
   });
 
   afterEach(() => {
+    setTaskPairGitObserverForTests(undefined);
     resetTaskPairCommitCacheForTests();
     setTier3BranchScanLimitsForTests(undefined);
     rmSync(root, { recursive: true, force: true });
@@ -147,9 +157,16 @@ describe('worktree cleanup optimizations (tsk_11b7d74558)', () => {
     expect(existsSync(join(wt, 'dist', 'tracked.txt'))).toBe(true);
     expect(lstatSync(join(wt, 'my_link')).isSymbolicLink()).toBe(true);
 
-    // Re-add only heavy symlinks and verify dryRun release does NOT unlink them on disk.
+    // Re-add only heavy symlinks, touch tracked file mtime, and verify dryRun leaves BOTH symlinks AND .git/index unchanged.
     rmSync(join(wt, 'my_link'));
     symlinkSync(externalDeps, join(wt, 'node_modules'));
+    const gitDir = git(wt, 'rev-parse', '--path-format=absolute', '--git-dir');
+    const indexPath = join(gitDir, 'index');
+    const trackedFile = join(wt, 'app.txt');
+    const future = new Date(Date.now() + 60_000);
+    utimesSync(trackedFile, future, future);
+    const indexHashBefore = createHash('sha256').update(readFileSync(indexPath)).digest('hex');
+
     const pair = makePair({
       workspace: {
         kind: 'worktree',
@@ -166,6 +183,38 @@ describe('worktree cleanup optimizations (tsk_11b7d74558)', () => {
     const dry = await releaseTaskPairWorkspace(pair, { dryRun: true });
     expect(dry).toEqual({ action: 'removed' });
     expect(lstatSync(join(wt, 'node_modules')).isSymbolicLink()).toBe(true);
+    expect(createHash('sha256').update(readFileSync(indexPath)).digest('hex')).toBe(indexHashBefore);
+
+    const gcDry = await runSupervisionWorktreeGc({
+      projectName: 'proj-a',
+      mode: 'dryRun',
+      worktreesRoot: join(root, 'wt'),
+    }, {
+      resolveRegistryReference: () => ({ available: true }),
+      resolveTaskPairWorktree: () => ({ available: true, found: true, projectName: 'proj-a', terminal: true, retentionElapsed: true }),
+      protectedPaths: [],
+      hasProcessInside: async () => false,
+    });
+    expect(gcDry.deleted).toBe(0);
+    expect(lstatSync(join(wt, 'node_modules')).isSymbolicLink()).toBe(true);
+    expect(createHash('sha256').update(readFileSync(indexPath)).digest('hex')).toBe(indexHashBefore);
+
+    // Losing ownership right before strip must NOT unlink the symlink!
+    let checks = 0;
+    const aborted = await releaseTaskPairWorkspace(pair, {
+      dryRun: false,
+      hasProcessInside: async () => false,
+      beforeRemove: () => {
+        checks += 1;
+        return checks === 1 ? true : false;
+      },
+    });
+    expect(aborted).toEqual({ action: 'skipped' });
+    expect(lstatSync(join(wt, 'node_modules')).isSymbolicLink()).toBe(true);
+
+    // Active process on an already-integrated worktree MUST block removal!
+    expect(await releaseTaskPairWorkspace(pair, { dryRun: false, hasProcessInside: async () => true })).toEqual({ action: 'kept', reason: 'active_process' });
+    expect(lstatSync(join(wt, 'node_modules')).isSymbolicLink()).toBe(true);
 
     // Adding a real untracked source file must block both dryRun and real release.
     writeFileSync(join(wt, 'unsaved.ts'), 'export const x = 1;\n');
@@ -173,7 +222,7 @@ describe('worktree cleanup optimizations (tsk_11b7d74558)', () => {
     rmSync(join(wt, 'unsaved.ts'));
 
     // Real release unlinks symlink, removes worktree, and cleans empty deck_wgc_exec parent.
-    const real = await releaseTaskPairWorkspace(pair, { dryRun: false });
+    const real = await releaseTaskPairWorkspace(pair, { dryRun: false, hasProcessInside: async () => false });
     expect(real).toEqual({ action: 'removed' });
     expect(existsSync(wtParent)).toBe(false);
     expect(existsSync(dirname(wtParent))).toBe(false);
@@ -200,13 +249,34 @@ describe('worktree cleanup optimizations (tsk_11b7d74558)', () => {
     const repo = join(root, 'squash-repo');
     const base = initRepo(repo);
 
-    // Case A: Multi-commit branch squash-merged via (cherry picked from commit <head>) trailer.
+    // Case A: True multi-commit squash-merge with matching net diff AND (cherry picked from commit <head>) trailer.
     const wtA = join(root, 'wt-squash-trailer');
     git(repo, 'worktree', 'add', '--detach', wtA, base);
     commitFile(wtA, 'a.txt', 'a1\n', 'part 1');
     const headA = commitFile(wtA, 'b.txt', 'b1\n', 'part 2');
-    commitFile(repo, 'squash-a.txt', 'squashed-via-trailer\n', `squash A\n\n(cherry picked from commit ${headA})`);
+    writeFileSync(join(repo, 'a.txt'), 'a1\n');
+    writeFileSync(join(repo, 'b.txt'), 'b1\n');
+    git(repo, 'add', 'a.txt', 'b.txt');
+    git(repo, 'commit', '-qm', `squash A\n\n(cherry picked from commit ${headA})`);
     expect(await listTaskPairCommitsNotInAnyBranch(wtA, base)).toEqual([]);
+
+    // Case A2 (COUNTEREXAMPLE): only HEAD (commit b) cherry-picked with -x while earlier commit a is MISSING -> MUST stay unintegrated!
+    const wtA2 = join(root, 'wt-only-head-picked');
+    git(repo, 'worktree', 'add', '--detach', wtA2, base);
+    commitFile(wtA2, 'only-a.txt', 'missing-a\n', 'commit a');
+    const headA2 = commitFile(wtA2, 'only-b.txt', 'picked-b\n', 'commit b');
+    git(repo, 'cherry-pick', '-x', headA2);
+    const missingA2 = await listTaskPairCommitsNotInAnyBranch(wtA2, base);
+    expect(missingA2 && missingA2.length).toBeGreaterThan(0);
+
+    // Case A3 (COUNTEREXAMPLE): unrelated commit body carrying (cherry picked from commit <head>) trailer -> MUST stay unintegrated!
+    const wtA3 = join(root, 'wt-unrelated-trailer');
+    git(repo, 'worktree', 'add', '--detach', wtA3, base);
+    commitFile(wtA3, 'real-a.txt', 'real-a\n', 'real a');
+    const headA3 = commitFile(wtA3, 'real-b.txt', 'real-b\n', 'real b');
+    commitFile(repo, 'unrelated-trailer.txt', 'nope\n', `unrelated\n\n(cherry picked from commit ${headA3})`);
+    const missingA3 = await listTaskPairCommitsNotInAnyBranch(wtA3, base);
+    expect(missingA3 && missingA3.length).toBeGreaterThan(0);
 
     // Case B: Multi-commit branch squash-merged with identical net diff (no trailer).
     const wtB = join(root, 'wt-squash-net');
@@ -278,24 +348,51 @@ describe('worktree cleanup optimizations (tsk_11b7d74558)', () => {
     const recentBase = git(repo, 'rev-parse', 'HEAD');
 
     const wtOld = join(root, 'wt-old');
-    const wtNew = join(root, 'wt-new');
+    const wtNew1 = join(root, 'wt-new-1');
+    const wtNew2 = join(root, 'wt-new-2');
     git(repo, 'worktree', 'add', '--detach', wtOld, oldBase);
-    git(repo, 'worktree', 'add', '--detach', wtNew, recentBase);
+    git(repo, 'worktree', 'add', '--detach', wtNew1, recentBase);
+    git(repo, 'worktree', 'add', '--detach', wtNew2, recentBase);
     commitFile(wtOld, 'old.txt', 'old\n', 'old unmerged');
-    commitFile(wtNew, 'new.txt', 'new\n', 'new feat');
-    // Integrate new feat onto dev with concurrent EOF shift (needs Tier-3!) and low maxRangeCommits=4.
+    commitFile(wtNew1, 'app.txt', 'line1\nline2\nline3\nnew-1\n', 'new feat 1');
+    commitFile(wtNew2, 'app.txt', 'line1\nline2\nline3\nnew-2\n', 'new feat 2');
+    // Shift dev with a concurrent EOF append so BOTH wtNew1 and wtNew2 genuinely need Tier-3!
     commitFile(repo, 'app.txt', 'line1\nline2\nline3\nshift\n', 'shift dev');
-    commitFile(repo, 'new.txt', 'new\n', 'new feat');
+    commitFile(repo, 'app.txt', 'line1\nline2\nline3\nshift\nnew-1\n', 'new feat 1');
+    commitFile(repo, 'app.txt', 'line1\nline2\nline3\nshift\nnew-1\nnew-2\n', 'new feat 2');
 
+    // Add enough branches so the fast index path (>8 refs) is actually exercised and pooled anchor overflows maxRangeCommits=4.
+    for (let i = 0; i < 9; i += 1) {
+      git(repo, 'branch', `extra/b${i}`, recentBase);
+    }
+
+    const logCalls: Array<{ cmd: string; stdin: string }> = [];
+    setTaskPairGitObserverForTests((event) => {
+      if (event.phase === 'start' && (event.subcommand === 'log' || event.args.includes('--use-mailmap'))) {
+        logCalls.push({ cmd: event.args.join(' '), stdin: event.stdin ?? '' });
+      }
+    });
     setTier3BranchScanLimitsForTests({ maxRangeCommits: 4 });
     const cache = createTaskPairBranchPatchCache();
     cache.registerWorktreeBase(wtOld, oldBase);
-    cache.registerWorktreeBase(wtNew, recentBase);
+    cache.registerWorktreeBase(wtNew1, recentBase);
+    cache.registerWorktreeBase(wtNew2, recentBase);
 
     const oldMissing = await listTaskPairCommitsNotInAnyBranch(wtOld, oldBase, { cache });
     expect(oldMissing && oldMissing.length).toBeGreaterThan(0);
-    // Newer worktree must NOT be poisoned by wtOld overflowing pooled commonAnchor.
-    expect(await listTaskPairCommitsNotInAnyBranch(wtNew, recentBase, { cache })).toEqual([]);
+    // Overflowing pooled Tier-3 anchor scan (`^<oldBase>`) ran at most once per distinct ref set (primary + all).
+    const scansAfterOld = logCalls.filter(
+      (call) => call.cmd.includes('--max-count=') && call.stdin.includes(`^${oldBase}`),
+    ).length;
+    expect(scansAfterOld).toBe(2);
+    // Neither newer worktree is poisoned by wtOld overflowing pooled commonAnchor.
+    expect(await listTaskPairCommitsNotInAnyBranch(wtNew1, recentBase, { cache })).toEqual([]);
+    expect(await listTaskPairCommitsNotInAnyBranch(wtNew2, recentBase, { cache })).toEqual([]);
+    // Neither newer worktree may re-scan the already-failed pooled `^<oldBase>` anchor.
+    const scansAfterNew = logCalls.filter(
+      (call) => call.cmd.includes('--max-count=') && call.stdin.includes(`^${oldBase}`),
+    ).length;
+    expect(scansAfterNew).toBe(scansAfterOld);
   });
 
   it('4. skips unpushed for dismissed immediately and cancelled after 48h while enforcing dirty/active_process guards', async () => {
@@ -355,6 +452,18 @@ describe('worktree cleanup optimizations (tsk_11b7d74558)', () => {
     chmodSync(roFile, 0o400);
     chmodSync(nested, 0o500);
     await removeTree(roDir);
+    if (process.getuid?.() !== 0) {
+      const blockedParent = join(root, 'eacces-parent');
+      const blockedChild = join(blockedParent, 'child');
+      mkdirSync(blockedChild, { recursive: true });
+      chmodSync(blockedParent, 0o000);
+      try {
+        await expect(removeTree(blockedChild)).rejects.toMatchObject({ code: 'EACCES' });
+      } finally {
+        chmodSync(blockedParent, 0o700);
+      }
+      expect(existsSync(blockedChild)).toBe(true);
+    }
     expect(existsSync(roDir)).toBe(false);
   });
 
@@ -402,6 +511,7 @@ describe('worktree cleanup optimizations (tsk_11b7d74558)', () => {
       resolveRegistryReference: () => ({ available: true }),
       resolveTaskPairWorktree: () => ({ available: true, found: false }),
       resolveAllowedCommonDirs: () => new Set([commonA]),
+      resolveForeignCommonDirs: () => new Set(),
       isForeignProjectSession: (session) => session === 'deck_exec_b',
       hasProcessInside: async () => false,
     });
@@ -430,5 +540,217 @@ describe('worktree cleanup optimizations (tsk_11b7d74558)', () => {
       expect(content).not.toContain('web/artifacts');
       expect(content).not.toContain('.pair-');
     }
+  });
+
+  it('8. production createSupervisionWorktreeGcDeps isolates shared commonDir and foreign repo/ orphan sessions', async () => {
+    const sharedRepo = join(root, 'shared-repo');
+    const foreignRepo = join(root, 'foreign-repo');
+    const baseShared = initRepo(sharedRepo);
+    const baseForeign = initRepo(foreignRepo);
+    const wtRoot = join(root, 'prod-wt');
+    const oldIso = new Date(Date.now() - TASK_PAIR_WORKSPACE_RETENTION_MS - 3600_000).toISOString();
+
+    const makeSession = (name: string, projectName: string, projectDir: string): SessionRecord => ({
+      name,
+      projectName,
+      role: 'brain',
+      agentType: 'codex-sdk',
+      projectDir,
+      state: 'idle',
+      restarts: 0,
+      restartTimestamps: [],
+      createdAt: 1,
+      updatedAt: 2,
+    } as SessionRecord);
+
+    const sNames = ['deck_wgc_px_brain', 'deck_wgc_py_brain', 'deck_wgc_pz_brain'];
+    upsertSession(makeSession(sNames[0]!, 'proj-wgc-x', sharedRepo));
+    upsertSession(makeSession(sNames[1]!, 'proj-wgc-y', sharedRepo));
+    upsertSession(makeSession(sNames[2]!, 'proj-wgc-z', foreignRepo));
+
+    const makeOrphan = (session: string, id: string, repo: string, base: string) => {
+      const assignmentDir = join(wtRoot, 'imcodes', session, id);
+      const repoDir = join(assignmentDir, 'repo');
+      mkdirSync(dirname(assignmentDir), { recursive: true });
+      git(repo, 'worktree', 'add', '--detach', repoDir, base);
+      writeFileSync(join(assignmentDir, 'metadata.json'), JSON.stringify({
+        taskId: id.replace(/^pair_/, ''),
+        assignmentId: id,
+        sessionName: session,
+        baseRevision: base,
+        repoPath: repoDir,
+        createdAt: oldIso,
+      }));
+      return assignmentDir;
+    };
+
+    const sharedOrphan = makeOrphan(sNames[0]!, 'pair_tsk_shared', sharedRepo, baseShared);
+    const foreignSessionOrphan = makeOrphan(sNames[1]!, 'pair_tsk_fsess', sharedRepo, baseShared);
+    const foreignRepoOrphan = makeOrphan(sNames[0]!, 'pair_tsk_frepo', foreignRepo, baseForeign);
+
+    try {
+      const prodDeps = createSupervisionWorktreeGcDeps();
+      const res = await runSupervisionWorktreeGc({
+        projectName: 'proj-wgc-x',
+        mode: 'apply',
+        worktreesRoot: wtRoot,
+        limit: 10,
+      }, {
+        ...prodDeps,
+        resolveTaskPairWorktree: () => ({ available: true, found: false }),
+        hasProcessInside: async () => false,
+      });
+
+      expect(res.deleted).toBe(0);
+      expect(existsSync(sharedOrphan)).toBe(true);
+      expect(existsSync(foreignSessionOrphan)).toBe(true);
+      expect(existsSync(foreignRepoOrphan)).toBe(true);
+      expect(res.entries.find((e) => e.assignmentId === 'pair_tsk_shared')).toMatchObject({
+        action: 'retain',
+        reason: SUPERVISION_WORKTREE_GC_REASONS.PROJECT_MISMATCH,
+        detail: 'pair_orphan_shared_repo',
+      });
+      expect(res.entries.find((e) => e.assignmentId === 'pair_tsk_fsess')).toMatchObject({
+        action: 'retain',
+        reason: SUPERVISION_WORKTREE_GC_REASONS.PROJECT_MISMATCH,
+        detail: 'pair_orphan_session',
+      });
+      expect(res.entries.find((e) => e.assignmentId === 'pair_tsk_frepo')).toMatchObject({
+        action: 'retain',
+        reason: SUPERVISION_WORKTREE_GC_REASONS.PROJECT_MISMATCH,
+        detail: 'pair_orphan_foreign_repo',
+      });
+    } finally {
+      for (const name of sNames) removeSession(name);
+    }
+  });
+
+  it('9. sweepWorkspaces wakes periodic worktree GC for registered session projects even with zero ended pairs', async () => {
+    const store = new TaskPairStore(join(root, 'empty-pairs.sqlite'));
+    setTaskPairStoreForTests(store);
+    const sessName = 'deck_wgc_wake_brain';
+    upsertSession({
+      name: sessName,
+      projectName: 'proj-wgc-wake',
+      role: 'brain',
+      agentType: 'codex-sdk',
+      projectDir: root,
+      state: 'idle',
+      restarts: 0,
+      restartTimestamps: [],
+      createdAt: 1,
+      updatedAt: 2,
+    } as SessionRecord);
+    const registry = getSupervisionTaskRegistry();
+    const spy = vi.spyOn(registry, 'requestWorktreeGc').mockImplementation(() => {});
+    try {
+      const now = Date.now() + 2 * 60 * 60_000;
+      await taskPairService.sweepWorkspaces(now);
+      expect(spy).toHaveBeenCalledWith('proj-wgc-wake', now);
+    } finally {
+      spy.mockRestore();
+      removeSession(sessName);
+      setTaskPairStoreForTests(undefined);
+    }
+  });
+
+  it('10. gcWorkspaces reports failed with EACCES detail and leaves workspace status non-removed', async () => {
+    if (process.getuid?.() === 0) return;
+    const store = new TaskPairStore(join(root, 'eacces-pairs.sqlite'));
+    setTaskPairStoreForTests(store);
+    const blockedParent = join(root, 'gc-eacces-parent');
+    const blockedDir = join(blockedParent, 'pair-dir');
+    mkdirSync(blockedDir, { recursive: true });
+    const now = Date.now();
+    const pair = makePair({
+      taskId: 'tsk_gc_eacces',
+      project: 'proj-gc-eacces',
+      brain: 'deck_gc_eacces_brain',
+      status: 'done',
+      workspace: {
+        kind: 'dir',
+        path: blockedDir,
+        createdAt: now - 10_000,
+        status: 'ended',
+        endedAt: now - 10_000,
+      },
+    });
+    putTaskPairFixture(store, 'proj-gc-eacces', pair);
+    chmodSync(blockedParent, 0o000);
+    try {
+      const entries = await taskPairService.gcWorkspaces('proj-gc-eacces', 'deck_gc_eacces_brain', {
+        dryRun: false,
+        minAgeMs: 0,
+        now,
+      });
+      expect(entries).toHaveLength(1);
+      expect(entries[0]).toMatchObject({ action: 'failed' });
+      expect(entries[0]?.detail).toMatch(/EACCES/u);
+      expect(store.getPair('proj-gc-eacces', 'tsk_gc_eacces')?.state.workspace?.status).not.toBe('removed');
+    } finally {
+      chmodSync(blockedParent, 0o700);
+      setTaskPairStoreForTests(undefined);
+    }
+  });
+
+  it('11. runSupervisionWorktreeGc apply mode blocks heavy symlink unlink on active process or ownership loss', async () => {
+    const repo = join(root, 'gc-apply-repo');
+    const base = initRepo(repo, 'node_modules/\n');
+    const wtRoot = join(root, 'gc-apply-wt');
+    const assignmentDir = join(wtRoot, 'imcodes', 'deck_wgc_exec', 'pair_tsk_apply_guard');
+    const wt = join(assignmentDir, 'repo');
+    mkdirSync(dirname(assignmentDir), { recursive: true });
+    git(repo, 'worktree', 'add', '--detach', wt, base);
+    const ext = join(root, 'gc-apply-ext');
+    mkdirSync(ext, { recursive: true });
+    writeFileSync(join(ext, 'keep.txt'), 'ok');
+    symlinkSync(ext, join(wt, 'node_modules'));
+    writeFileSync(join(assignmentDir, 'metadata.json'), JSON.stringify({
+      taskId: 'tsk_apply_guard',
+      assignmentId: 'pair_tsk_apply_guard',
+      sessionName: 'deck_wgc_exec',
+      baseRevision: base,
+      repoPath: wt,
+      createdAt: new Date(Date.now() - TASK_PAIR_WORKSPACE_RETENTION_MS - 3600_000).toISOString(),
+    }));
+
+    // (a) Active process on integrated pair worktree with heavy symlink MUST NOT unlink.
+    const activeRes = await runSupervisionWorktreeGc({
+      projectName: 'proj-a',
+      mode: 'apply',
+      worktreesRoot: wtRoot,
+    }, {
+      protectedPaths: [],
+      resolveRegistryReference: () => ({ available: true }),
+      resolveTaskPairWorktree: () => ({ available: true, found: true, projectName: 'proj-a', terminal: true, retentionElapsed: true }),
+      hasProcessInside: async () => true,
+    });
+    expect(activeRes.deleted).toBe(0);
+    expect(activeRes.entries[0]).toMatchObject({ action: 'retain', reason: SUPERVISION_WORKTREE_GC_REASONS.ACTIVE_REFERENCE, detail: 'pair_active_process' });
+    expect(lstatSync(join(wt, 'node_modules')).isSymbolicLink()).toBe(true);
+
+    // (b) Ownership lost right before strip MUST NOT unlink.
+    let lookups = 0;
+    const lostRes = await runSupervisionWorktreeGc({
+      projectName: 'proj-a',
+      mode: 'apply',
+      worktreesRoot: wtRoot,
+    }, {
+      protectedPaths: [],
+      resolveRegistryReference: () => ({ available: true }),
+      resolveTaskPairWorktree: () => {
+        lookups += 1;
+        // Lookup 1: initial plan pass; Lookup 2: revalidate pass; Lookup 3: stillEligible right before strip.
+        return lookups < 3
+          ? { available: true, found: true, projectName: 'proj-a', terminal: true, retentionElapsed: true }
+          : { available: true, found: true, projectName: 'proj-a', terminal: false, retentionElapsed: false };
+      },
+      hasProcessInside: async () => false,
+    });
+    expect(lookups).toBe(3);
+    expect(lostRes.deleted).toBe(0);
+    expect(lostRes.entries[0]).toMatchObject({ action: 'retain', reason: SUPERVISION_WORKTREE_GC_REASONS.ACTIVE_REFERENCE, detail: 'pair_changed' });
+    expect(lstatSync(join(wt, 'node_modules')).isSymbolicLink()).toBe(true);
+    expect(readFileSync(join(ext, 'keep.txt'), 'utf8')).toBe('ok');
   });
 });
