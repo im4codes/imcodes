@@ -66,11 +66,11 @@ export function enableSystemdUserLinger(options: EnableSystemdUserLingerOptions 
 
   const execFile = options.execFileSync ?? execFileSync;
   try {
-    execFile('loginctl', ['enable-linger', user], { stdio: 'ignore' });
+    execFile('loginctl', ['enable-linger', user], { stdio: 'ignore', timeout: 5_000 });
     return { ok: true, user, method: 'loginctl', error: null };
   } catch (loginctlError) {
     try {
-      execFile('sudo', ['-n', 'loginctl', 'enable-linger', user], { stdio: 'ignore' });
+      execFile('sudo', ['-n', 'loginctl', 'enable-linger', user], { stdio: 'ignore', timeout: 5_000 });
       return { ok: true, user, method: 'sudo-loginctl', error: null };
     } catch (sudoError) {
       return {

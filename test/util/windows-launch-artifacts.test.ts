@@ -783,8 +783,8 @@ describe('ensureWindowsDaemonKeepaliveOnStartup', () => {
     expect(missingLauncher.installTask).toHaveBeenCalledWith(samplePaths, false);
 
     const missingStartup = makeDeps('missing', { hasStartup: true, hasLauncher: true });
-    expect(ensureWindowsDaemonKeepaliveOnStartup(missingStartup.deps)).toEqual({ action: 'skipped', status: 'missing', reason: 'startup' });
-    expect(missingStartup.installTask).not.toHaveBeenCalled();
+    expect(ensureWindowsDaemonKeepaliveOnStartup(missingStartup.deps)).toEqual({ action: 'created', status: 'missing' });
+    expect(missingStartup.installTask).toHaveBeenCalledWith(samplePaths, false);
 
     const missingNone = makeDeps('missing');
     expect(ensureWindowsDaemonKeepaliveOnStartup(missingNone.deps)).toEqual({ action: 'skipped', status: 'missing', reason: 'no-managed-launcher' });

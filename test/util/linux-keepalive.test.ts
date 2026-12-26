@@ -7,12 +7,16 @@ vi.mock('node:os', async (importOriginal) => ({
   ...(await importOriginal<typeof import('node:os')>()),
   homedir: () => '/home/tester',
 }));
+
 import {
   LINUX_KEEPALIVE_CRON_LINE,
   LINUX_KEEPALIVE_CRON_MARKER,
   LINUX_USER_SERVICE_DROPIN_CONTENT,
   LINUX_USER_SERVICE_DROPIN_NAME,
+  LINUX_USER_SERVICE_DROPIN_PENDING_FILE,
+  buildLinuxKeepaliveCronLine,
   ensureLinuxDaemonKeepalive,
+  isManagedKeepaliveCronLine,
   reconcileKeepaliveCrontab,
 } from '../../src/util/linux-keepalive.js';
 import {
@@ -22,10 +26,12 @@ import {
 
 const REPO_ROOT = resolve(fileURLToPath(import.meta.url), '..', '..', '..');
 const HOME = '/home/tester';
+const STATE_HOME = join(HOME, '.imcodes');
 const UNIT_DIR = join(HOME, '.config', 'systemd', 'user');
 const UNIT_PATH = join(UNIT_DIR, 'imcodes.service');
 const DROPIN_PATH = `/etc/systemd/system/user@1000.service.d/${LINUX_USER_SERVICE_DROPIN_NAME}`;
 const ROOT_DROPIN_PATH = `/etc/systemd/system/user@0.service.d/${LINUX_USER_SERVICE_DROPIN_NAME}`;
+const PENDING_RELOAD_PATH = join(STATE_HOME, LINUX_USER_SERVICE_DROPIN_PENDING_FILE);
 const MANAGED_UNIT = [
   '[Unit]',
   'Description=IM.codes Daemon',
@@ -43,6 +49,8 @@ interface MockState {
   lingerValue: string;
   crontabText: string | 'NO_CRONTAB' | 'ERROR';
   sudoFails: boolean;
+  failDaemonReload: boolean;
+  writeDropinBeforeReloadFail: boolean;
 }
 
 function makeHarness(overrides: Partial<MockState> = {}) {
@@ -54,6 +62,8 @@ function makeHarness(overrides: Partial<MockState> = {}) {
     lingerValue: overrides.lingerValue ?? 'no',
     crontabText: overrides.crontabText ?? 'NO_CRONTAB',
     sudoFails: overrides.sudoFails ?? false,
+    failDaemonReload: overrides.failDaemonReload ?? false,
+    writeDropinBeforeReloadFail: overrides.writeDropinBeforeReloadFail ?? false,
   };
 
   let recoveryInstalled = false;
@@ -67,20 +77,25 @@ function makeHarness(overrides: Partial<MockState> = {}) {
       const unit = args[2]!;
       const value = state.enabledMap[unit] ?? '';
       if (value === 'disabled' || value === 'masked' || value === 'masked-runtime') {
-        const err = Object.assign(new Error(`unit ${value}`), { stdout: `${value}\n` });
-        throw err;
+        throw Object.assign(new Error(`unit ${value}`), { stdout: `${value}\n` });
       }
       return `${value}\n`;
+    }
+    if (file === 'systemctl' && args[0] === 'daemon-reload') {
+      if (state.failDaemonReload) throw new Error('daemon-reload failed');
+      return '';
     }
     if (file === 'loginctl' && args[0] === 'show-user') {
       return `${state.lingerValue}\n`;
     }
     if (file === 'sudo') {
-      if (state.sudoFails) throw new Error('sudo: a password is required');
-      // Mirror drop-in write from argv `[ -n, sh, -c, script, _, dir, content, path ]`.
       if (args[2] === '-c' && typeof args[6] === 'string' && typeof args[7] === 'string') {
+        if (state.writeDropinBeforeReloadFail) state.files.set(args[7], args[6]);
+        if (state.sudoFails || state.failDaemonReload) throw new Error('sudo failed');
         state.files.set(args[7], args[6]);
+        return '';
       }
+      if (state.sudoFails || state.failDaemonReload) throw new Error('sudo failed');
       return '';
     }
     if (file === 'crontab' && args[0] === '-l') {
@@ -101,7 +116,7 @@ function makeHarness(overrides: Partial<MockState> = {}) {
 
   const baseOptions = {
     platform: 'linux' as const,
-    env: { HOME, USER: 'tester', IMCODES_DEFAULT_HOME: HOME, IMCODES_HOME: join(HOME, '.imcodes') },
+    env: { HOME, USER: 'tester', IMCODES_DEFAULT_HOME: HOME, IMCODES_HOME: STATE_HOME },
     uid: 1000,
     user: 'tester',
     nodePath: '/usr/local/bin/node',
@@ -113,6 +128,7 @@ function makeHarness(overrides: Partial<MockState> = {}) {
       return value;
     },
     writeFileSync: (p: string, content: string) => { state.files.set(p, content); },
+    removeFileSync: (p: string) => { state.files.delete(p); },
     mkdirSync: () => {},
     existsSync: (p: string) => state.files.has(p),
     isSymlink: (p: string) => state.symlinks.has(p),
@@ -141,35 +157,45 @@ describe('reconcileKeepaliveCrontab', () => {
     const added = reconcileKeepaliveCrontab(existing);
     expect(added.changed).toBe(true);
     expect(added.next).toBe(`${existing}${LINUX_KEEPALIVE_CRON_LINE}\n`);
-
-    // Second pass is strictly idempotent.
     expect(reconcileKeepaliveCrontab(added.next)).toEqual({ next: added.next, changed: false });
   });
 
-  it('replaces a drifted marker line and drops duplicate markers', () => {
-    const drifted = [
-      '0 1 * * * /bin/true',
-      `*/5 * * * * echo old ${LINUX_KEEPALIVE_CRON_MARKER}`,
-      `*/1 * * * * echo dup ${LINUX_KEEPALIVE_CRON_MARKER}`,
-      '0 2 * * * /bin/echo keep',
-      '',
-    ].join('\n');
-    const reconciled = reconcileKeepaliveCrontab(drifted);
+  it('replaces only genuine managed lines and never clobbers comments, substrings, or user commands', () => {
+    const oldManaged = `*/5 * * * * XDG_RUNTIME_DIR="/run/user/$(id -u)" echo old ${LINUX_KEEPALIVE_CRON_MARKER}`;
+    const dupManaged = `*/1 * * * * XDG_RUNTIME_DIR="/run/user/$(id -u)" echo dup ${LINUX_KEEPALIVE_CRON_MARKER}`;
+    const userComment = `# reminder about ${LINUX_KEEPALIVE_CRON_MARKER}`;
+    const similarSubstring = "0 5 * * * /bin/echo '# imcodes-keepalive-status'";
+    const userCommandSameTrailer = `0 6 * * * /bin/echo custom ${LINUX_KEEPALIVE_CRON_MARKER}`;
+    const input = [userComment, similarSubstring, userCommandSameTrailer, oldManaged, dupManaged, ''].join('\n');
+
+    expect(isManagedKeepaliveCronLine(userComment)).toBe(false);
+    expect(isManagedKeepaliveCronLine(similarSubstring)).toBe(false);
+    expect(isManagedKeepaliveCronLine(userCommandSameTrailer)).toBe(false);
+    expect(isManagedKeepaliveCronLine(oldManaged)).toBe(true);
+
+    const reconciled = reconcileKeepaliveCrontab(input);
     expect(reconciled.changed).toBe(true);
     expect(reconciled.next).toBe([
-      '0 1 * * * /bin/true',
+      userComment,
+      similarSubstring,
+      userCommandSameTrailer,
       LINUX_KEEPALIVE_CRON_LINE,
-      '0 2 * * * /bin/echo keep',
       '',
     ].join('\n'));
     expect(reconcileKeepaliveCrontab(reconciled.next).changed).toBe(false);
   });
 
-  it('contains no unescaped % (special in POSIX crontab) and never overrides inactive stops', () => {
-    expect(LINUX_KEEPALIVE_CRON_LINE).not.toContain('%');
-    expect(LINUX_KEEPALIVE_CRON_LINE).toContain('ActiveState --value 2>/dev/null)" = "failed"');
-    expect(LINUX_KEEPALIVE_CRON_LINE).toContain(LINUX_KEEPALIVE_CRON_MARKER);
-    expect(LINUX_KEEPALIVE_CRON_LINE).not.toContain('inactive');
+  it('revives dead user manager, delegates to guarded recover-service, revives enabled timer, and avoids %', () => {
+    const line = buildLinuxKeepaliveCronLine({
+      nodePath: '/usr/local/bin/node',
+      entryPath: '/opt/imcodes/dist/src/index.js',
+    });
+    expect(line).not.toContain('%');
+    expect(line).toContain('systemctl start "user@$u.service"');
+    expect(line).toContain('sudo -n systemctl start "user@$u.service"');
+    expect(line).toContain("'\\''/usr/local/bin/node'\\'' '\\''/opt/imcodes/dist/src/index.js'\\'' recover-service");
+    expect(line).toContain('elif [ "$ts" = "inactive" ]; then systemctl --user start imcodes-recovery.timer');
+    expect(line.endsWith(` ${LINUX_KEEPALIVE_CRON_MARKER}`)).toBe(true);
   });
 });
 
@@ -199,8 +225,12 @@ describe('ensureLinuxDaemonKeepalive', () => {
     expect(ensureLinuxDaemonKeepalive(masked.baseOptions)).toMatchObject({ skipped: true, reason: 'service-masked' });
   });
 
-  it('backfills all five layers idempotently and skips sudo/crontab rewrites once present', () => {
+  it('backfills all five layers idempotently and skips sudo/crontab rewrites once applied', () => {
     const h = makeHarness();
+    const expectedCron = buildLinuxKeepaliveCronLine({
+      nodePath: h.baseOptions.nodePath,
+      entryPath: h.baseOptions.entryPath,
+    });
     const first = ensureLinuxDaemonKeepalive(h.baseOptions);
     expect(first).toEqual({
       skipped: false,
@@ -214,9 +244,8 @@ describe('ensureLinuxDaemonKeepalive', () => {
     expect(h.recoveryInstalled).toBe(true);
     expect(h.lingerCalls).toBe(1);
     expect(h.state.files.get(DROPIN_PATH)).toBe(LINUX_USER_SERVICE_DROPIN_CONTENT);
-    expect(h.state.crontabText).toBe(`${LINUX_KEEPALIVE_CRON_LINE}\n`);
+    expect(h.state.crontabText).toBe(`${expectedCron}\n`);
 
-    // Second run with linger=yes, drop-in present, crontab matching: zero sudo, zero enable-linger, zero crontab write!
     h.state.lingerValue = 'yes';
     h.state.calls.length = 0;
     const second = ensureLinuxDaemonKeepalive(h.baseOptions);
@@ -229,6 +258,25 @@ describe('ensureLinuxDaemonKeepalive', () => {
     expect(h.lingerCalls).toBe(1);
     expect(h.state.calls.some((c) => c.file === 'sudo')).toBe(false);
     expect(h.state.calls.some((c) => c.file === 'crontab' && c.args[0] === '-')).toBe(false);
+  });
+
+  it('tracks pending daemon-reload separately so a write+reload-failure is retried instead of reporting already-present', () => {
+    const h = makeHarness({ writeDropinBeforeReloadFail: true, failDaemonReload: true });
+    expect(ensureLinuxDaemonKeepalive(h.baseOptions).dropinStatus).toBe('failed');
+    expect(h.state.files.get(DROPIN_PATH)).toBe(LINUX_USER_SERVICE_DROPIN_CONTENT);
+    expect(h.state.files.has(PENDING_RELOAD_PATH)).toBe(true);
+
+    // Next run sees pending marker and retries `sudo -n systemctl daemon-reload`.
+    h.state.failDaemonReload = false;
+    h.state.calls.length = 0;
+    expect(ensureLinuxDaemonKeepalive(h.baseOptions).dropinStatus).toBe('installed');
+    expect(h.state.files.has(PENDING_RELOAD_PATH)).toBe(false);
+    expect(h.state.calls.some((c) => c.file === 'sudo' && c.args.join(' ') === '-n systemctl daemon-reload')).toBe(true);
+
+    // Third run is zero-sudo fast path again.
+    h.state.calls.length = 0;
+    expect(ensureLinuxDaemonKeepalive(h.baseOptions).dropinStatus).toBe('already-present');
+    expect(h.state.calls.some((c) => c.file === 'sudo')).toBe(false);
   });
 
   it('writes drop-in directly as root (no sudo) and degrades cleanly when sudo/crontab fail', () => {
@@ -248,13 +296,16 @@ describe('ensureLinuxDaemonKeepalive', () => {
     });
   });
 
-  it('respects explicitly disabled or masked recovery units without reinstalling them', () => {
+  it('respects explicitly disabled or masked recovery units while still backfilling independent layers', () => {
     const timerPath = join(UNIT_DIR, RECOVERY_TIMER_UNIT);
     const disabledTimer = makeHarness({
       files: new Map([[UNIT_PATH, MANAGED_UNIT], [timerPath, '[Timer]\n']]),
       enabledMap: { 'imcodes.service': 'enabled', [RECOVERY_TIMER_UNIT]: 'disabled' },
     });
-    expect(ensureLinuxDaemonKeepalive(disabledTimer.baseOptions).recoveryStatus).toBe('disabled');
+    const res = ensureLinuxDaemonKeepalive(disabledTimer.baseOptions);
+    expect(res.recoveryStatus).toBe('disabled');
+    expect(res.dropinStatus).toBe('installed');
+    expect(res.crontabStatus).toBe('updated');
     expect(disabledTimer.recoveryInstalled).toBe(false);
 
     const maskedService = makeHarness({

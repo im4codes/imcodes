@@ -150,9 +150,14 @@ describe('shipped recovery trigger', () => {
     expect(ops).toEqual(['reset-failed', 'restart']);
 
     const inactiveOutcome = await runShippedServiceRecovery(overrides({
-      readUnit: () => ({ activeState: 'inactive', subState: 'dead', mainPid: 0 }),
+      readUnit: () => ({ activeState: 'inactive', subState: 'dead', mainPid: 0, unitFileState: 'enabled' }),
     }), 'linux');
     expect(inactiveOutcome).toEqual({ action: 'none', reason: 'unit-not-active:inactive' });
+
+    const disabledFailed = await runShippedServiceRecovery(overrides({
+      readUnit: () => ({ activeState: 'failed', subState: 'failed', mainPid: 0, result: 'start-limit-hit', unitFileState: 'disabled' }),
+    }), 'linux');
+    expect(disabledFailed).toEqual({ action: 'none', reason: 'unit-disabled:disabled' });
   });
 
   it('does nothing when unit state cannot be read', async () => {

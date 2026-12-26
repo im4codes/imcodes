@@ -53,9 +53,9 @@ export function defaultRecoveryUnitDeps(): RecoveryUnitDeps {
     isTimerEnabled: () => {
       try {
         return ['enabled', 'enabled-runtime', 'static'].includes(execFileSync('systemctl', ['--user', 'is-enabled', RECOVERY_TIMER_UNIT], {
-          encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+          encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5_000,
         }).trim()) && execFileSync('systemctl', ['--user', 'is-active', RECOVERY_TIMER_UNIT], {
-          encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+          encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5_000,
         }).trim() === 'active';
       } catch {
         return false;
@@ -64,7 +64,7 @@ export function defaultRecoveryUnitDeps(): RecoveryUnitDeps {
     needsDaemonReload: () => [RECOVERY_SERVICE_UNIT, RECOVERY_TIMER_UNIT].some((unit) => {
       try {
         return execFileSync('systemctl', ['--user', 'show', unit, '-p', 'NeedDaemonReload', '--value'], {
-          encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+          encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5_000,
         }).trim() === 'yes';
       } catch {
         return false;
@@ -75,7 +75,7 @@ export function defaultRecoveryUnitDeps(): RecoveryUnitDeps {
       // daemon-reload/enable actually failed. Callers already surface install
       // failures; swallowing this error would leave the production wedge
       // silently unfixed.
-      execFileSync('systemctl', ['--user', ...args], { stdio: 'ignore' });
+      execFileSync('systemctl', ['--user', ...args], { stdio: 'ignore', timeout: 5_000 });
     },
   };
 }

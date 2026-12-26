@@ -978,25 +978,31 @@ export async function startup(): Promise<DaemonContext> {
   recordDaemonStart({ version: DAEMON_VERSION });
 
   if (process.platform === 'linux' && !process.env.VITEST && process.env.NODE_ENV !== 'test') {
-    try {
-      const keepalive = ensureLinuxDaemonKeepalive();
-      if (!keepalive.skipped) {
-        logger.info({ keepalive }, 'Reconciled Linux daemon keepalive on startup');
+    // Run off the startup critical path so slow OS/systemd/sudo/crontab calls never
+    // delay config loading or authority-socket readiness.
+    setImmediate(() => {
+      try {
+        const keepalive = ensureLinuxDaemonKeepalive();
+        if (!keepalive.skipped) {
+          logger.info({ keepalive }, 'Reconciled Linux daemon keepalive in background');
+        }
+      } catch (err) {
+        logger.warn({ err }, 'Failed to reconcile Linux daemon keepalive on startup (non-fatal)');
       }
-    } catch (err) {
-      logger.warn({ err }, 'Failed to reconcile Linux daemon keepalive on startup (non-fatal)');
-    }
+    }).unref();
   } else if (process.platform === 'win32' && !process.env.VITEST && process.env.NODE_ENV !== 'test') {
-    try {
-      const keepalive = ensureWindowsDaemonKeepaliveOnStartup();
-      if (keepalive.action === 'created' || keepalive.action === 'repaired') {
-        logger.info({ keepalive }, 'Reconciled Windows daemon keepalive on startup');
-      } else if (keepalive.action === 'repair_failed') {
-        logger.warn({ keepalive }, 'Failed to reconcile Windows daemon keepalive on startup (non-fatal)');
+    setImmediate(() => {
+      try {
+        const keepalive = ensureWindowsDaemonKeepaliveOnStartup();
+        if (keepalive.action === 'created' || keepalive.action === 'repaired') {
+          logger.info({ keepalive }, 'Reconciled Windows daemon keepalive in background');
+        } else if (keepalive.action === 'repair_failed') {
+          logger.warn({ keepalive }, 'Failed to reconcile Windows daemon keepalive on startup (non-fatal)');
+        }
+      } catch (err) {
+        logger.warn({ err }, 'Failed to reconcile Windows daemon keepalive on startup (non-fatal)');
       }
-    } catch (err) {
-      logger.warn({ err }, 'Failed to reconcile Windows daemon keepalive on startup (non-fatal)');
-    }
+    }).unref();
   }
 
   const config = await loadConfig();

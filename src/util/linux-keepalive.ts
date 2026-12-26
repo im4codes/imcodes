@@ -8,10 +8,11 @@
  *   B. External false-active / failed-unit recovery units (`imcodes-recovery.service`/`.timer`)
  *   C. `loginctl enable-linger` (only when not already `yes`)
  *   D. Outside-of-`user@<uid>.service` Layer 1: `/etc/systemd/system/user@<uid>.service.d/imcodes-keepalive.conf`
- *      (zero `sudo` calls when already matching; best-effort root / `sudo -n` otherwise)
+ *      (zero `sudo` calls when already applied; tracks pending `daemon-reload` separately from write)
  *   E. Outside-of-`user@<uid>.service` Layer 2: single marked user `crontab` watchdog line
- *      (`# imcodes-keepalive`), preserving all existing user entries and never overriding
- *      an explicit `systemctl --user stop` or `disable`.
+ *      (`# imcodes-keepalive`), preserving all user entries, reviving a dead user manager via
+ *      `systemctl start user@<uid>.service` (direct or `sudo -n`), calling guarded `recover-service`,
+ *      and reviving enabled `imcodes-recovery.timer` if stopped or failed.
  */
 import { execFileSync, type ExecFileSyncOptions } from 'node:child_process';
 import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -31,26 +32,60 @@ import {
 
 export const LINUX_KEEPALIVE_CRON_MARKER = '# imcodes-keepalive';
 export const LINUX_USER_SERVICE_DROPIN_NAME = 'imcodes-keepalive.conf';
+export const LINUX_USER_SERVICE_DROPIN_PENDING_FILE = 'keepalive-dropin-pending-reload';
 export const LINUX_USER_SERVICE_DROPIN_CONTENT = '[Service]\nRestart=always\nRestartSec=5\n';
 
+const MANAGED_CRON_PREFIX_RE = /^\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+XDG_RUNTIME_DIR="\/run\/user\//u;
+
+function shSingleQuote(value: string): string {
+  return `'${value.replace(/'/gu, "'\\''")}'`;
+}
+
 /**
- * Cron line executed outside `user@<uid>.service` so `pam_systemd` revives a
- * dead user manager and systemd restarts `default.target`. Only resets/starts
- * units that are explicitly enabled AND in `ActiveState=failed`, never
- * overriding intentional `inactive`/`deactivating` stops or `disabled` units.
+ * Build the user crontab watchdog line.
+ * - Executes outside `user@<uid>.service`.
+ * - If `/run/user/$uid/bus` is gone, attempts non-interactive revival of `user@<uid>.service`
+ *   (directly when root, else via `sudo -n`) and waits up to 3s for the bus socket.
+ * - Delegates `imcodes.service` recovery to guarded `recover-service` (respecting `UnitFileState`,
+ *   `authoritySocketReachable()`, post-probe re-validation, cooldown stamp, and `failed:pending` retry).
+ * - Revives `imcodes-recovery.timer` only when explicitly enabled (`enabled|enabled-runtime|static`)
+ *   and `inactive` or `failed` (never overriding `disabled`/`masked`).
  */
-export const LINUX_KEEPALIVE_CRON_LINE =
-  '*/2 * * * * XDG_RUNTIME_DIR="/run/user/$(id -u)" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u)/bus" '
-  + "sh -c 's=$(systemctl --user is-enabled imcodes.service 2>/dev/null); "
-  + 'case "$s" in enabled|enabled-runtime|static) '
-  + 'if [ "$(systemctl --user show imcodes.service -p ActiveState --value 2>/dev/null)" = "failed" ]; then '
-  + 'systemctl --user reset-failed imcodes.service >/dev/null 2>&1; '
-  + 'systemctl --user start imcodes.service >/dev/null 2>&1; fi;; esac; '
-  + 't=$(systemctl --user is-enabled imcodes-recovery.timer 2>/dev/null); '
-  + 'case "$t" in enabled|enabled-runtime|static) '
-  + 'if [ "$(systemctl --user show imcodes-recovery.timer -p ActiveState --value 2>/dev/null)" = "failed" ]; then '
-  + 'systemctl --user reset-failed imcodes-recovery.timer >/dev/null 2>&1; '
-  + `systemctl --user start imcodes-recovery.timer >/dev/null 2>&1; fi;; esac' >/dev/null 2>&1 ${LINUX_KEEPALIVE_CRON_MARKER}`;
+export function buildLinuxKeepaliveCronLine(input?: { nodePath?: string; entryPath?: string }): string {
+  const recoverCmd = input?.nodePath && input?.entryPath
+    ? `${shSingleQuote(input.nodePath)} ${shSingleQuote(input.entryPath)} recover-service >/dev/null 2>&1 || true; `
+    : '';
+  // Note: POSIX crontab treats unescaped `%` as newline — keep body strictly `%`-free.
+  const body = 'u=$(id -u); bus="/run/user/$u/bus"; '
+    + 'if [ ! -S "$bus" ]; then '
+    + 'if [ "$u" = "0" ]; then systemctl start "user@$u.service" >/dev/null 2>&1 || true; '
+    + 'elif command -v sudo >/dev/null 2>&1; then sudo -n systemctl start "user@$u.service" >/dev/null 2>&1 || true; fi; '
+    + 'i=0; while [ ! -S "$bus" ] && [ "$i" -lt 3 ]; do sleep 1; i=$((i+1)); done; fi; '
+    + 'if [ ! -S "$bus" ]; then exit 0; fi; '
+    + recoverCmd
+    + 't=$(systemctl --user is-enabled imcodes-recovery.timer 2>/dev/null); '
+    + 'case "$t" in enabled|enabled-runtime|static) '
+    + 'ts=$(systemctl --user show imcodes-recovery.timer -p ActiveState --value 2>/dev/null); '
+    + 'if [ "$ts" = "failed" ]; then systemctl --user reset-failed imcodes-recovery.timer >/dev/null 2>&1; '
+    + 'systemctl --user start imcodes-recovery.timer >/dev/null 2>&1; '
+    + 'elif [ "$ts" = "inactive" ]; then systemctl --user start imcodes-recovery.timer >/dev/null 2>&1; fi;; esac';
+  return `*/2 * * * * XDG_RUNTIME_DIR="/run/user/$(id -u)" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u)/bus" sh -c ${shSingleQuote(body)} >/dev/null 2>&1 ${LINUX_KEEPALIVE_CRON_MARKER}`;
+}
+
+export const LINUX_KEEPALIVE_CRON_LINE = buildLinuxKeepaliveCronLine();
+
+/**
+ * Strictly identify a cron line managed by IM.codes keepalive.
+ * Never matches user comments, substrings like `# imcodes-keepalive-status`,
+ * or unrelated user commands that merely happen to carry the trailing comment.
+ */
+export function isManagedKeepaliveCronLine(line: string): boolean {
+  const trimmedRight = line.replace(/[ \t\r]+$/u, '');
+  const trimmed = trimmedRight.trimStart();
+  if (!trimmed || trimmed.startsWith('#')) return false;
+  if (!trimmedRight.endsWith(` ${LINUX_KEEPALIVE_CRON_MARKER}`)) return false;
+  return MANAGED_CRON_PREFIX_RE.test(trimmed);
+}
 
 export interface KeepaliveCrontabReconcileResult {
   next: string;
@@ -59,8 +94,8 @@ export interface KeepaliveCrontabReconcileResult {
 
 /**
  * Pure crontab reconciler: preserves every non-managed line verbatim, replaces
- * a drifted `# imcodes-keepalive` entry in place, removes duplicate marker lines,
- * and returns `changed: false` when the exact line is already present once.
+ * a drifted managed `# imcodes-keepalive` entry in place, removes duplicate
+ * managed lines, and returns `changed: false` when the exact line is already present once.
  */
 export function reconcileKeepaliveCrontab(
   existing: string | null | undefined,
@@ -77,14 +112,14 @@ export function reconcileKeepaliveCrontab(
   const output: string[] = [];
 
   for (const line of rawLines) {
-    if (line.includes(LINUX_KEEPALIVE_CRON_MARKER)) {
+    if (isManagedKeepaliveCronLine(line)) {
       markerCount++;
       if (!replaced) {
         replaced = true;
         exactMatch = line === desiredLine;
         output.push(desiredLine);
       }
-      // Drop any duplicate marker lines.
+      // Drop duplicate managed lines.
       continue;
     }
     output.push(line);
@@ -123,6 +158,7 @@ export interface EnsureLinuxDaemonKeepaliveOptions {
   recoveryDeps?: RecoveryUnitDeps;
   readFileSync?: (path: string) => string;
   writeFileSync?: (path: string, content: string) => void;
+  removeFileSync?: (path: string) => void;
   mkdirSync?: (path: string) => void;
   existsSync?: (path: string) => boolean;
   isSymlink?: (path: string) => boolean;
@@ -217,6 +253,9 @@ export function ensureLinuxDaemonKeepalive(
   }
 
   const readFile = options.readFileSync ?? ((path: string) => readFileSync(path, 'utf8'));
+  const writeFile = options.writeFileSync ?? ((path: string, content: string) => atomicWriteFile(path, content, 0o644));
+  const removeFile = options.removeFileSync ?? ((path: string) => { try { unlinkSync(path); } catch { /* already absent */ } });
+  const makeDir = options.mkdirSync ?? ((path: string) => mkdirSync(path, { recursive: true }));
   const fileExists = options.existsSync ?? ((path: string) => existsSync(path));
   const checkSymlink = options.isSymlink ?? ((path: string) => {
     try { return lstatSync(path).isSymbolicLink(); } catch { return false; }
@@ -246,6 +285,9 @@ export function ensureLinuxDaemonKeepalive(
     return { ...result, skipped: true, reason: 'service-masked' };
   }
 
+  const entryPath = options.entryPath ?? defaultDaemonEntryPath();
+  const nodePath = options.nodePath ?? process.execPath;
+
   // Step A: Repair installed imcodes.service (Restart=always, RestartSec=5, OOMPolicy=continue, etc.).
   if (!options.skipUnitRepair) {
     try {
@@ -263,7 +305,7 @@ export function ensureLinuxDaemonKeepalive(
     }
   }
 
-  // Step B: Backfill/repair imcodes-recovery.service + imcodes-recovery.timer.
+  // Step B: Backfill/repair imcodes-recovery.service + imcodes-recovery.timer independently.
   if (!options.skipRecovery) {
     const unitDir = dirname(unitPath);
     const recoveryServicePath = join(unitDir, RECOVERY_SERVICE_UNIT);
@@ -280,23 +322,19 @@ export function ensureLinuxDaemonKeepalive(
       result.recoveryStatus = 'masked';
     } else if (fileExists(recoveryTimerPath) && timerEnabled === 'disabled') {
       result.recoveryStatus = 'disabled';
-    } else {
-      const entryPath = options.entryPath ?? defaultDaemonEntryPath();
-      const nodePath = options.nodePath ?? process.execPath;
-      if (entryPath && nodePath) {
-        try {
-          (options.installRecovery ?? installRecoveryUnits)(
-            renderRecoveryExecStart(nodePath, entryPath),
-            options.recoveryDeps,
-            { upgrade: true },
-          );
-          result.recoveryStatus = 'ok';
-        } catch {
-          result.recoveryStatus = 'failed';
-        }
-      } else {
-        result.recoveryStatus = 'skipped';
+    } else if (entryPath && nodePath) {
+      try {
+        (options.installRecovery ?? installRecoveryUnits)(
+          renderRecoveryExecStart(nodePath, entryPath),
+          options.recoveryDeps,
+          { upgrade: true },
+        );
+        result.recoveryStatus = 'ok';
+      } catch {
+        result.recoveryStatus = 'failed';
       }
+    } else {
+      result.recoveryStatus = 'skipped';
     }
   }
 
@@ -338,48 +376,73 @@ export function ensureLinuxDaemonKeepalive(
   }
 
   // Step D: Outside-of-user@<uid>.service Layer 1 — system drop-in.
+  // Tracks pending `daemon-reload` separately from file write so a transient reload
+  // failure is retried on the next run instead of falsely reporting `already-present`.
   if (!options.skipDropin && typeof uid === 'number' && Number.isInteger(uid) && uid >= 0) {
     const dropinDir = `/etc/systemd/system/user@${uid}.service.d`;
     const dropinPath = join(dropinDir, LINUX_USER_SERVICE_DROPIN_NAME);
+    const pendingReloadPath = join(service.stateHome, LINUX_USER_SERVICE_DROPIN_PENDING_FILE);
     let existingDropin: string | null = null;
     try {
       existingDropin = readFile(dropinPath);
     } catch {
       existingDropin = null;
     }
-    if (existingDropin === LINUX_USER_SERVICE_DROPIN_CONTENT) {
+    const contentMatches = existingDropin === LINUX_USER_SERVICE_DROPIN_CONTENT;
+    const pendingReload = fileExists(pendingReloadPath);
+
+    if (contentMatches && !pendingReload) {
       result.dropinStatus = 'already-present';
     } else if (uid === 0) {
+      let wrote = contentMatches;
       try {
-        (options.mkdirSync ?? ((path: string) => mkdirSync(path, { recursive: true })))(dropinDir);
-        (options.writeFileSync ?? ((path: string, content: string) => atomicWriteFile(path, content, 0o644)))(
-          dropinPath,
-          LINUX_USER_SERVICE_DROPIN_CONTENT,
-        );
+        if (!contentMatches) {
+          makeDir(dropinDir);
+          writeFile(dropinPath, LINUX_USER_SERVICE_DROPIN_CONTENT);
+          wrote = true;
+        }
         execFile('systemctl', ['daemon-reload'], { stdio: 'ignore', timeout: 5_000 });
+        if (pendingReload) removeFile(pendingReloadPath);
         result.dropinStatus = 'installed';
       } catch {
+        if (wrote) {
+          try {
+            makeDir(service.stateHome);
+            writeFile(pendingReloadPath, `${Date.now()}\n`);
+          } catch { /* non-fatal */ }
+        }
         result.dropinStatus = 'failed';
       }
     } else {
       try {
-        execFile(
-          'sudo',
-          [
-            '-n',
-            'sh',
-            '-c',
-            'mkdir -p "$1" && printf "%s" "$2" > "$3" && systemctl daemon-reload',
-            'imcodes-keepalive-dropin',
-            dropinDir,
-            LINUX_USER_SERVICE_DROPIN_CONTENT,
-            dropinPath,
-          ],
-          { stdio: 'ignore', timeout: 10_000 },
-        );
+        if (contentMatches && pendingReload) {
+          execFile('sudo', ['-n', 'systemctl', 'daemon-reload'], { stdio: 'ignore', timeout: 10_000 });
+        } else {
+          execFile(
+            'sudo',
+            [
+              '-n',
+              'sh',
+              '-c',
+              'mkdir -p "$1" && printf "%s" "$2" > "$3" && systemctl daemon-reload',
+              'imcodes-keepalive-dropin',
+              dropinDir,
+              LINUX_USER_SERVICE_DROPIN_CONTENT,
+              dropinPath,
+            ],
+            { stdio: 'ignore', timeout: 10_000 },
+          );
+        }
+        if (pendingReload) removeFile(pendingReloadPath);
         result.dropinStatus = 'installed';
       } catch {
-        // Passwordless sudo unavailable (common for non-root users) — non-fatal.
+        // Record pending reload if the file landed before reload failed.
+        try {
+          if (readFile(dropinPath) === LINUX_USER_SERVICE_DROPIN_CONTENT) {
+            makeDir(service.stateHome);
+            writeFile(pendingReloadPath, `${Date.now()}\n`);
+          }
+        } catch { /* non-fatal */ }
         result.dropinStatus = 'failed';
       }
     }
@@ -387,6 +450,11 @@ export function ensureLinuxDaemonKeepalive(
 
   // Step E: Outside-of-user@<uid>.service Layer 2 — non-root user crontab watchdog.
   if (!options.skipCrontab) {
+    const desiredCronLine = buildLinuxKeepaliveCronLine({
+      ...(nodePath && entryPath && !nodePath.includes('%') && !entryPath.includes('%')
+        ? { nodePath, entryPath }
+        : {}),
+    });
     let existingCrontab: string | null = null;
     let canUpdateCrontab = false;
     try {
@@ -405,7 +473,7 @@ export function ensureLinuxDaemonKeepalive(
       }
     }
     if (canUpdateCrontab) {
-      const reconciled = reconcileKeepaliveCrontab(existingCrontab, LINUX_KEEPALIVE_CRON_LINE);
+      const reconciled = reconcileKeepaliveCrontab(existingCrontab, desiredCronLine);
       if (!reconciled.changed) {
         result.crontabStatus = 'already-present';
       } else {

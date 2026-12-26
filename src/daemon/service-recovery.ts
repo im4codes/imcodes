@@ -31,6 +31,7 @@ export interface SystemdUnitView {
   subState: string;
   mainPid: number;
   result?: string;
+  unitFileState?: string;
 }
 
 export interface ServiceRecoveryDeps {
@@ -72,38 +73,79 @@ export interface ServiceRecoveryStamp {
   startToken: string;
 }
 
+const DISABLED_UNIT_FILE_STATES = new Set(['disabled', 'masked', 'masked-runtime']);
+const FAILED_PENDING_TOKEN = 'failed:pending';
+
+function isDisabledOrMasked(unit: SystemdUnitView): boolean {
+  return unit.unitFileState !== undefined && DISABLED_UNIT_FILE_STATES.has(unit.unitFileState);
+}
+
 /**
- * Detect and repair a falsely-active unit exactly once.
+ * Detect and repair a falsely-active or failed (e.g. `start-limit-hit`) unit.
  *
- * Returns `none` for every state that is not provably the false-active one,
- * including any indeterminate liveness. Performs at most one `restartUnit()`
- * call and never polls for the unit to come back.
+ * Returns `none` for every state that is not provably recoverable, including
+ * disabled/masked units, manual stops (`inactive`/`deactivating`), and any
+ * state change observed after the async `authoritySocketReachable()` probe.
+ * Performs at most one `restartUnit()` call and never polls for the unit to come back.
  */
 export async function recoverFalseActiveDaemonService(
   deps: ServiceRecoveryDeps,
 ): Promise<ServiceRecoveryOutcome> {
   const unit = deps.readUnit();
   if (!unit) return { action: 'none', reason: 'unit-state-unavailable' };
-  if (unit.activeState === 'failed') {
+  if (isDisabledOrMasked(unit)) {
+    return { action: 'none', reason: `unit-disabled:${unit.unitFileState}` };
+  }
+
+  const previous = deps.readRecoveryStamp();
+  const isPendingFailedRetry = unit.activeState === 'inactive'
+    && unit.subState === 'dead'
+    && unit.mainPid === 0
+    && previous?.pid === 0
+    && previous.startToken === FAILED_PENDING_TOKEN;
+
+  if (unit.activeState === 'failed' || isPendingFailedRetry) {
     // systemd stops retrying after StartLimitBurst (e.g. Result=start-limit-hit)
-    // and leaves the unit `failed` indefinitely. Unlike `inactive`/`deactivating`
-    // (an intentional stop), `failed` is always an error state — reset and restart
-    // under the shared cooldown and authority-socket safety checks.
-    const previous = deps.readRecoveryStamp();
+    // and leaves the unit `failed` indefinitely. Unlike ordinary `inactive`/
+    // `deactivating` (an intentional stop), `failed` — or a prior recovery whose
+    // `reset-failed` succeeded before a transient `restart` failure left the unit
+    // `inactive` with `failed:pending` — must be retried under cooldown,
+    // enablement, and authority-socket safety checks.
     if (previous && deps.now() - previous.attemptedAt < RECOVERY_MIN_INTERVAL_MS) {
       return { action: 'none', reason: 'recovery-attempted-recently' };
     }
     if (await deps.authoritySocketReachable()) {
       return { action: 'none', reason: 'authority-socket-reachable' };
     }
-    const unitResult = unit.result?.trim() || unit.subState?.trim() || 'unknown';
-    deps.writeRecoveryStamp({
-      attemptedAt: deps.now(),
-      pid: 0,
-      startToken: `failed:${unitResult}`,
-    });
-    deps.resetFailedUnit?.();
-    deps.restartUnit();
+    // Re-read after the async socket probe so a manual stop/disable that landed
+    // during probing is never overridden.
+    const refreshed = deps.readUnit();
+    if (!refreshed) return { action: 'none', reason: 'unit-state-unavailable' };
+    if (isDisabledOrMasked(refreshed)) {
+      return { action: 'none', reason: `unit-disabled:${refreshed.unitFileState}` };
+    }
+    const stillEligible = refreshed.activeState === 'failed'
+      || (isPendingFailedRetry
+        && refreshed.activeState === 'inactive'
+        && refreshed.subState === 'dead'
+        && refreshed.mainPid === 0);
+    if (!stillEligible) {
+      return { action: 'none', reason: `unit-state-changed:${refreshed.activeState}` };
+    }
+    const unitResult = refreshed.result?.trim() || refreshed.subState?.trim() || 'unknown';
+    const attemptedAt = deps.now();
+    // Persist pending BEFORE reset-failed so a transient restart failure after
+    // reset-failed leaves the next tick able to retry cleanly.
+    deps.writeRecoveryStamp({ attemptedAt, pid: 0, startToken: FAILED_PENDING_TOKEN });
+    try {
+      if (refreshed.activeState === 'failed') {
+        deps.resetFailedUnit?.();
+      }
+      deps.restartUnit();
+    } catch {
+      return { action: 'none', reason: 'restart-failed' };
+    }
+    deps.writeRecoveryStamp({ attemptedAt, pid: 0, startToken: `failed:${unitResult}` });
     return {
       action: 'recovered',
       zombieMainPid: 0,
@@ -111,7 +153,7 @@ export async function recoverFalseActiveDaemonService(
       clearedLockArtifacts: false,
       restarted: true,
       recoveryReason: 'failed-unit',
-      ...(unit.result ? { unitResult: unit.result } : {}),
+      ...(refreshed.result ? { unitResult: refreshed.result } : {}),
     };
   }
   if (unit.activeState !== 'active') {
@@ -130,7 +172,6 @@ export async function recoverFalseActiveDaemonService(
     return { action: 'none', reason: `main-pid-not-reaped:${detail}` };
   }
 
-  const previous = deps.readRecoveryStamp();
   if (previous?.pid === unit.mainPid && previous.startToken === liveness.startToken) {
     // A failed restart must not make the timer attack the same zombie forever.
     // The next genuine daemon incarnation has a different PID or start token.
@@ -144,6 +185,15 @@ export async function recoverFalseActiveDaemonService(
     // Something is still serving daemon authority; tearing the cgroup down here
     // would kill a working daemon.
     return { action: 'none', reason: 'authority-socket-reachable' };
+  }
+  // Re-verify unit state and owner after the async socket probe.
+  const refreshed = deps.readUnit();
+  if (!refreshed) return { action: 'none', reason: 'unit-state-unavailable' };
+  if (isDisabledOrMasked(refreshed)) {
+    return { action: 'none', reason: `unit-disabled:${refreshed.unitFileState}` };
+  }
+  if (refreshed.activeState !== 'active' || refreshed.mainPid !== unit.mainPid) {
+    return { action: 'none', reason: `unit-state-changed:${refreshed.activeState}` };
   }
 
   // Terminate only the exact residual members of this unit's cgroup, never this

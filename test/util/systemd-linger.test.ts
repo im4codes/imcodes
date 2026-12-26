@@ -16,7 +16,7 @@ describe('systemd linger helper', () => {
     });
 
     expect(result).toMatchObject({ ok: true, user: 'ai', method: 'loginctl' });
-    expect(execFileSync).toHaveBeenCalledWith('loginctl', ['enable-linger', 'ai'], { stdio: 'ignore' });
+    expect(execFileSync).toHaveBeenCalledWith('loginctl', ['enable-linger', 'ai'], { stdio: 'ignore', timeout: 5000 });
     expect(execFileSync).toHaveBeenCalledTimes(1);
   });
 
@@ -32,8 +32,8 @@ describe('systemd linger helper', () => {
     });
 
     expect(result).toMatchObject({ ok: true, user: 'ai', method: 'sudo-loginctl' });
-    expect(execFileSync).toHaveBeenNthCalledWith(1, 'loginctl', ['enable-linger', 'ai'], { stdio: 'ignore' });
-    expect(execFileSync).toHaveBeenNthCalledWith(2, 'sudo', ['-n', 'loginctl', 'enable-linger', 'ai'], { stdio: 'ignore' });
+    expect(execFileSync).toHaveBeenNthCalledWith(1, 'loginctl', ['enable-linger', 'ai'], { stdio: 'ignore', timeout: 5000 });
+    expect(execFileSync).toHaveBeenNthCalledWith(2, 'sudo', ['-n', 'loginctl', 'enable-linger', 'ai'], { stdio: 'ignore', timeout: 5000 });
   });
 
   it('targets the sudo caller when the process is running as root', () => {
@@ -59,8 +59,8 @@ describe('systemd linger helper', () => {
     });
 
     expect(result).toMatchObject({ ok: false, user: 'ai', method: null });
-    expect(execFileSync).toHaveBeenNthCalledWith(1, 'loginctl', ['enable-linger', 'ai'], { stdio: 'ignore' });
-    expect(execFileSync).toHaveBeenNthCalledWith(2, 'sudo', ['-n', 'loginctl', 'enable-linger', 'ai'], { stdio: 'ignore' });
+    expect(execFileSync).toHaveBeenNthCalledWith(1, 'loginctl', ['enable-linger', 'ai'], { stdio: 'ignore', timeout: 5000 });
+    expect(execFileSync).toHaveBeenNthCalledWith(2, 'sudo', ['-n', 'loginctl', 'enable-linger', 'ai'], { stdio: 'ignore', timeout: 5000 });
     expect(formatSystemdLingerFailureMessage(result.user)).toContain('passwordless sudo');
     expect(formatSystemdLingerFailureMessage(result.user)).toContain('sudo loginctl enable-linger ai');
   });

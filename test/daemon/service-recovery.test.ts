@@ -197,6 +197,76 @@ describe('false-active daemon service recovery', () => {
     expect(h.restarts).toBe(1);
   });
 
+  it('never recovers a disabled or masked failed unit, nor one manually stopped during socket probing', async () => {
+    for (const unitFileState of ['disabled', 'masked', 'masked-runtime']) {
+      const h = harness({
+        unit: { activeState: 'failed', subState: 'failed', mainPid: 0, result: 'start-limit-hit', unitFileState },
+      });
+      expect(await recoverFalseActiveDaemonService(h.deps)).toEqual({
+        action: 'none',
+        reason: `unit-disabled:${unitFileState}`,
+      });
+      expect(h.restarts).toBe(0);
+      expect(h.stamp.value).toBeNull();
+    }
+
+    // Manual stop lands during async authoritySocketReachable() probe.
+    let reads = 0;
+    const race = harness();
+    race.deps.readUnit = () => {
+      reads++;
+      return reads === 1
+        ? { activeState: 'failed', subState: 'failed', mainPid: 0, result: 'start-limit-hit', unitFileState: 'enabled' }
+        : { activeState: 'inactive', subState: 'dead', mainPid: 0, result: 'success', unitFileState: 'enabled' };
+    };
+    const resets: number[] = [];
+    race.deps.resetFailedUnit = () => { resets.push(1); };
+    expect(await recoverFalseActiveDaemonService(race.deps)).toEqual({
+      action: 'none',
+      reason: 'unit-state-changed:inactive',
+    });
+    expect(resets).toHaveLength(0);
+    expect(race.restarts).toBe(0);
+    expect(race.stamp.value).toBeNull();
+  });
+
+  it('retries restart on the next tick when reset-failed succeeded but restart transiently failed', async () => {
+    let activeState = 'failed';
+    let shouldFailRestart = true;
+    let clock = 10_000_000;
+    const ops: string[] = [];
+    const h = harness();
+    h.deps.now = () => clock;
+    h.deps.readUnit = () => ({
+      activeState,
+      subState: activeState === 'failed' ? 'failed' : 'dead',
+      mainPid: 0,
+      result: activeState === 'failed' ? 'start-limit-hit' : 'success',
+      unitFileState: 'enabled',
+    });
+    h.deps.resetFailedUnit = () => {
+      ops.push('reset-failed');
+      activeState = 'inactive';
+    };
+    h.deps.restartUnit = () => {
+      ops.push('restart');
+      if (shouldFailRestart) throw new Error('systemd temporarily unavailable');
+      activeState = 'active';
+    };
+
+    expect(await recoverFalseActiveDaemonService(h.deps)).toEqual({ action: 'none', reason: 'restart-failed' });
+    expect(activeState).toBe('inactive');
+    expect(h.stamp.value).toEqual({ attemptedAt: clock, pid: 0, startToken: 'failed:pending' });
+
+    // Next tick after cooldown retries restart cleanly (without repeating reset-failed).
+    clock += RECOVERY_MIN_INTERVAL_MS + 1;
+    shouldFailRestart = false;
+    const second = await recoverFalseActiveDaemonService(h.deps);
+    expect(second).toMatchObject({ action: 'recovered', restarted: true, recoveryReason: 'failed-unit' });
+    expect(ops).toEqual(['reset-failed', 'restart', 'restart']);
+    expect(h.stamp.value).toEqual({ attemptedAt: clock, pid: 0, startToken: 'failed:success' });
+  });
+
   it('does nothing when the unit reports no main process', async () => {
     const h = harness({ unit: { activeState: 'active', subState: 'running', mainPid: 0 } });
     expect(await recoverFalseActiveDaemonService(h.deps))

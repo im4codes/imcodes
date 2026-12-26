@@ -528,9 +528,9 @@ export function ensureWindowsDaemonKeepaliveOnStartup(
         ? { action: 'repaired', status: inspection.status }
         : { action: 'repair_failed', status: inspection.status };
     case 'missing':
-      if ((deps.hasManagedStartup ?? hasManagedWindowsStartup)(home, (deps.defaultHome ?? resolveWindowsDefaultHome)(), name)) {
-        return { action: 'skipped', status: inspection.status, reason: 'startup' };
-      }
+      // Even when a legacy Startup shortcut exists, register the durable scheduled
+      // task (without overwriting or killing the live watchdog; the daemon mutex
+      // guarantees single instance).
       if ((deps.hasManagedLauncher ?? hasManagedWindowsLauncher)(home)) {
         return (deps.installTask ?? installWindowsScheduledTask)(paths, false)
           ? { action: 'created', status: inspection.status }

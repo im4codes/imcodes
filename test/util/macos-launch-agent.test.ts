@@ -350,5 +350,22 @@ describe('ensureMacosLaunchAgentKeepAlive', () => {
     writeFileSync(plistPath, foreign);
     expect(ensureMacosLaunchAgentKeepAlive(plistPath)).toEqual({ changed: false, reason: 'disabled_or_unmanaged' });
     expect(readFileSync(plistPath, 'utf8')).toBe(foreign);
+
+    // Nested KeepAlive / RunAtLoad / Disabled keys inside EnvironmentVariables must NOT
+    // be mistaken for top-level LaunchAgent keys.
+    const nested = missingBoth.replace(
+      '</dict>\n</plist>',
+      '  <key>EnvironmentVariables</key>\n  <dict>\n    <key>KeepAlive</key>\n    <true/>\n    <key>RunAtLoad</key>\n    <true/>\n    <key>Disabled</key>\n    <true/>\n  </dict>\n</dict>\n</plist>',
+    );
+    writeFileSync(plistPath, nested);
+    expect(ensureMacosLaunchAgentKeepAlive(plistPath)).toEqual({
+      changed: true,
+      reason: 'rewritten',
+      addedKeys: ['RunAtLoad', 'KeepAlive'],
+    });
+    const patchedNested = readFileSync(plistPath, 'utf8');
+    expect(patchedNested.match(/<key>KeepAlive<\/key>/g)).toHaveLength(2);
+    expect(patchedNested.match(/<key>RunAtLoad<\/key>/g)).toHaveLength(2);
+    expect(ensureMacosLaunchAgentKeepAlive(plistPath)).toEqual({ changed: false, reason: 'unchanged' });
   });
 });

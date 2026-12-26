@@ -765,31 +765,30 @@ repair_recovery_timer() {
     log "[recovery] daemon service explicitly disabled — skipping recovery repair"
     return 0
   fi
-  # Existing explicitly disabled timers must stay disabled. Missing timers
-  # are the pre-recovery installations we are allowed to repair.
+  RECOVERY_UTIL="$GLOBAL_ROOT/imcodes/dist/src/util"
+  RECOVERY_SKIP=0
+  # Existing explicitly disabled timers must stay disabled (other keepalive layers
+  # still run independently below). Missing timers are repaired.
   if [ -f "$HOME/.config/systemd/user/${RECOVERY_TIMER_UNIT}" ] && [ "$(systemctl --user is-enabled ${RECOVERY_TIMER_UNIT} 2>/dev/null)" = "disabled" ]; then
     log "[recovery] timer explicitly disabled — skipping recovery repair"
-    return 0
+    RECOVERY_SKIP=1
   fi
-  RECOVERY_UTIL="$GLOBAL_ROOT/imcodes/dist/src/util"
-  if [ ! -f "$RECOVERY_UTIL/systemd-recovery-install.js" ] || [ ! -f "$RECOVERY_UTIL/systemd-unit.js" ] || [ ! -f "$NEW_IMCODES_SCRIPT" ]; then
-    log "[recovery] live package does not ship the recovery installer — skipping"
-    return 0
-  fi
-  if ! "$NODE" "$NEW_IMCODES_SCRIPT" recover-service --help >> "$LOG" 2>&1; then
-    log "[recovery] live package does not support recover-service — skipping"
-    return 0
-  fi
-  if "$NODE" --input-type=module -e '
-    import { pathToFileURL } from "node:url";
-    const [util, node, entry] = process.argv.slice(1);
-    const { installRecoveryUnits } = await import(pathToFileURL(util + "/systemd-recovery-install.js").href);
-    const { renderRecoveryExecStart } = await import(pathToFileURL(util + "/systemd-unit.js").href);
-    installRecoveryUnits(renderRecoveryExecStart(node, entry), undefined, { upgrade: true });
-  ' "$RECOVERY_UTIL" "$NODE" "$NEW_IMCODES_SCRIPT" >> "$LOG" 2>&1; then
-    log "[recovery] recovery timer installation/repair OK"
-  else
-    log "[recovery] recovery timer installation/repair FAILED (non-fatal); retry on next upgrade"
+  if [ "$RECOVERY_SKIP" = "0" ]; then
+    if [ ! -f "$RECOVERY_UTIL/systemd-recovery-install.js" ] || [ ! -f "$RECOVERY_UTIL/systemd-unit.js" ] || [ ! -f "$NEW_IMCODES_SCRIPT" ]; then
+      log "[recovery] live package does not ship the recovery installer — skipping"
+    elif ! "$NODE" "$NEW_IMCODES_SCRIPT" recover-service --help >> "$LOG" 2>&1; then
+      log "[recovery] live package does not support recover-service — skipping"
+    elif "$NODE" --input-type=module -e '
+      import { pathToFileURL } from "node:url";
+      const [util, node, entry] = process.argv.slice(1);
+      const { installRecoveryUnits } = await import(pathToFileURL(util + "/systemd-recovery-install.js").href);
+      const { renderRecoveryExecStart } = await import(pathToFileURL(util + "/systemd-unit.js").href);
+      installRecoveryUnits(renderRecoveryExecStart(node, entry), undefined, { upgrade: true });
+    ' "$RECOVERY_UTIL" "$NODE" "$NEW_IMCODES_SCRIPT" >> "$LOG" 2>&1; then
+      log "[recovery] recovery timer installation/repair OK"
+    else
+      log "[recovery] recovery timer installation/repair FAILED (non-fatal); retry on next upgrade"
+    fi
   fi
   if [ -f "$RECOVERY_UTIL/linux-keepalive.js" ]; then
     if "$NODE" --input-type=module -e '

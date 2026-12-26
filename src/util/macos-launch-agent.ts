@@ -40,7 +40,59 @@ function extractPlistStringValue(xml: string, key: string): string | undefined {
     ?.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&');
 }
 
+/**
+ * Inspect top-level keys of the plist root `<dict>` only (ignoring identically
+ * named keys nested inside `EnvironmentVariables` or other sub-dictionaries).
+ */
+function inspectRootPlistDict(xml: string): {
+  closingIndex: number;
+  keys: Map<string, string>;
+} | null {
+  const tokenRe = /<dict\s*\/>|<dict\b[^>]*>|<\/dict>|<key>([\s\S]*?)<\/key>|<true\s*\/>|<false\s*\/>|<string>[\s\S]*?<\/string>|<integer>[\s\S]*?<\/integer>|<real>[\s\S]*?<\/real>|<array\b[^>]*>|<\/array>|<array\s*\/>/gu;
+  let depth = 0;
+  let rootOpened = false;
+  let pendingKey: string | undefined;
+  const keys = new Map<string, string>();
+  let match: RegExpExecArray | null;
+  while ((match = tokenRe.exec(xml)) !== null) {
+    const token = match[0];
+    if (token === '<dict/>' || /^<dict\s*\/>$/u.test(token)) {
+      if (depth === 1 && pendingKey !== undefined) {
+        keys.set(pendingKey, 'dict');
+        pendingKey = undefined;
+      }
+      continue;
+    }
+    if (/^<dict\b/u.test(token)) {
+      if (depth === 1 && pendingKey !== undefined) {
+        keys.set(pendingKey, 'dict');
+        pendingKey = undefined;
+      }
+      depth++;
+      rootOpened = true;
+      continue;
+    }
+    if (token === '</dict>') {
+      if (depth === 1 && rootOpened) {
+        return { closingIndex: match.index, keys };
+      }
+      if (depth > 0) depth--;
+      continue;
+    }
+    if (depth !== 1) continue;
+    if (token.startsWith('<key>')) {
+      pendingKey = match[1]!.trim();
+    } else if (pendingKey !== undefined) {
+      keys.set(pendingKey, token);
+      pendingKey = undefined;
+    }
+  }
+  return null;
+}
+
 function isManagedMacosLaunchAgentXml(xml: string, expectedLabel?: string): boolean {
+  const rootDict = inspectRootPlistDict(xml);
+  if (!rootDict) return false;
   const label = extractPlistStringValue(xml, 'Label');
   if (!label) return false;
   if (expectedLabel !== undefined) {
@@ -48,7 +100,8 @@ function isManagedMacosLaunchAgentXml(xml: string, expectedLabel?: string): bool
   } else if (label !== 'cc.imcodes.daemon' && label !== 'imcodes.daemon' && !label.startsWith('imcodes.daemon.')) {
     return false;
   }
-  if (/<key>Disabled<\/key>\s*<true\s*\/>/.test(xml)) return false;
+  const disabledValue = rootDict.keys.get('Disabled');
+  if (disabledValue !== undefined && /^<true\s*\/>$/u.test(disabledValue)) return false;
   const args = parsePlistProgramArguments(xml);
   if (!args || args.length < 3) return false;
   const configuredProgram = extractPlistStringValue(xml, 'Program');
@@ -307,18 +360,18 @@ export function ensureMacosLaunchAgentKeepAlive(
   if (!isManagedMacosLaunchAgentXml(xml)) {
     return { changed: false, reason: 'disabled_or_unmanaged' };
   }
+  const rootDict = inspectRootPlistDict(xml);
+  if (!rootDict) {
+    return { changed: false, reason: 'disabled_or_unmanaged' };
+  }
   const missing: string[] = [];
-  if (!/<key>\s*RunAtLoad\s*<\/key>/u.test(xml)) missing.push('RunAtLoad');
-  if (!/<key>\s*KeepAlive\s*<\/key>/u.test(xml)) missing.push('KeepAlive');
+  if (!rootDict.keys.has('RunAtLoad')) missing.push('RunAtLoad');
+  if (!rootDict.keys.has('KeepAlive')) missing.push('KeepAlive');
   if (missing.length === 0) {
     return { changed: false, reason: 'unchanged' };
   }
-  const closingMatch = /(<\/dict>\s*<\/plist>)/u.exec(xml);
-  if (!closingMatch) {
-    return { changed: false, reason: 'disabled_or_unmanaged' };
-  }
   const snippet = missing.map((key) => `  <key>${key}</key>\n  <true/>\n`).join('');
-  const rewritten = xml.slice(0, closingMatch.index) + snippet + xml.slice(closingMatch.index);
+  const rewritten = xml.slice(0, rootDict.closingIndex) + snippet + xml.slice(rootDict.closingIndex);
   try {
     const backup = `${plistPath}${MACOS_LAUNCH_BACKUP_SUFFIX}`;
     if (!existsSync(backup)) copyFileSync(plistPath, backup);

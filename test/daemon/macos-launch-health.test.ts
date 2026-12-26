@@ -125,6 +125,29 @@ describe('runMacosLaunchHealth', () => {
     expect(probe).toHaveBeenCalledTimes(1);
   });
 
+  it('binds a running legacy cc.imcodes.daemon launch agent and backfills KeepAlive/RunAtLoad without self-bootout', async () => {
+    const { node, entry } = installPackage();
+    const legacyPlist = join(home, 'Library', 'LaunchAgents', 'cc.imcodes.daemon.plist');
+    writeFileSync(
+      legacyPlist,
+      `<plist><dict><key>Label</key><string>cc.imcodes.daemon</string><key>ProgramArguments</key><array><string>${node}</string><string>${entry}</string><string>start</string><string>--foreground</string></array></dict></plist>`,
+    );
+    const restart = vi.fn();
+    const probe = vi.fn(async () => record());
+    const result = await runMacosLaunchHealth({
+      platform: 'darwin',
+      env: { HOME: home, XPC_SERVICE_NAME: 'cc.imcodes.daemon' },
+      restart,
+      record: probe,
+      selectPlist: () => legacyPlist,
+    });
+    expect(result.migrated).toBe(false);
+    expect(restart).not.toHaveBeenCalled();
+    const updated = readFileSync(legacyPlist, 'utf8');
+    expect(updated).toContain('<key>RunAtLoad</key>\n  <true/>');
+    expect(updated).toContain('<key>KeepAlive</key>\n  <true/>');
+  });
+
   it('warns once with the next step when access is denied, or when only the running tmux server is behind; silent when granted', async () => {
     const env = { HOME: home } as NodeJS.ProcessEnv;
     await runMacosLaunchHealth({ platform: 'darwin', env, record: async () => record({ daemon: MACOS_FDA_STATE.DENIED }) });
