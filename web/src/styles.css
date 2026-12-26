@@ -13295,7 +13295,7 @@ html.mobile-nav-gesture-active .chat-view {
 .daemon-stat-cpu.danger { color: #f87171; text-shadow: 0 0 9px rgba(248,113,113,0.32); }
 .daemon-stat-mem { color: #60a5fa; text-shadow: 0 0 9px rgba(96,165,250,0.28); }
 .daemon-stat-load { color: #c084fc; text-shadow: 0 0 9px rgba(192,132,252,0.32); }
-.daemon-local-clock { color: #67e8f9; font-variant-numeric: tabular-nums; white-space: nowrap; display: inline-flex; align-items: center; justify-content: flex-start; gap: 0; box-sizing: border-box; width: 12.4em; height: 1.35em; line-height: 1.05; overflow: hidden; padding-left: 2px; text-shadow: 0 0 10px rgba(34,211,238,0.38); contain: strict; transform: translateZ(0); }
+.daemon-local-clock { color: #67e8f9; font-variant-numeric: tabular-nums; white-space: nowrap; display: inline-flex; align-items: center; justify-content: flex-start; gap: 0; flex: 0 0 auto; box-sizing: border-box; width: 12.4em; height: 1.35em; line-height: 1.05; overflow: hidden; padding-left: 2px; text-shadow: 0 0 10px rgba(34,211,238,0.38); contain: strict; transform: translateZ(0); }
 .daemon-local-clock-date,
 .daemon-local-clock-time { display: inline-flex; align-items: baseline; gap: 0; }
 .daemon-local-clock-space { white-space: pre; width: 0.5em; }
@@ -13339,6 +13339,31 @@ html.mobile-nav-gesture-active .chat-view {
   }
   .daemon-stats-inline-tech {
     max-width: min(calc(100cqi - 24px), 820px);
+  }
+}
+@container subcard-bar-desktop (max-width: 740px) {
+  .daemon-stats-inline {
+    flex-wrap: wrap;
+    align-content: center;
+    row-gap: 2px;
+    width: calc(100cqi - 24px);
+    height: 3.6em;
+    white-space: normal;
+  }
+  .daemon-stats-inline.daemon-stats-compact {
+    height: 2.25em;
+  }
+}
+@container subcard-bar-desktop (max-width: 500px) {
+  .daemon-stats-inline,
+  .daemon-stats-inline.daemon-stats-compact {
+    height: 3.9em;
+  }
+}
+@container subcard-bar-desktop (max-width: 390px) {
+  .daemon-stats-inline,
+  .daemon-stats-inline.daemon-stats-compact {
+    height: 5.3em;
   }
 }
 @container subcard-bar-mobile (max-width: 430px) {
