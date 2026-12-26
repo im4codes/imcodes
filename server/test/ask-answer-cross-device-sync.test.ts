@@ -13,6 +13,7 @@ import {
   ASK_CANCEL_OUTCOME_FIELD,
   type AskAnswerResolvedItem,
 } from '../../shared/ask-answer.js';
+import { CRON_CONTROL_PROTOCOL } from '../../shared/cron-types.js';
 import { P2P_MSG } from '../../shared/p2p-messages.js';
 import { TIMELINE_MESSAGES } from '../../shared/timeline-protocol.js';
 import { sha256Hex } from '../src/security/crypto.js';
@@ -846,6 +847,266 @@ describe('WsBridge cross-device ask.question resolution sync', () => {
             disposition: 'answered',
           }),
         }),
+      );
+      await new Promise((r) => setTimeout(r, 20));
+      expect(silentPushSpy).not.toHaveBeenCalled();
+    } finally {
+      notifySpy.mockRestore();
+      silentPushSpy.mockRestore();
+    }
+  });
+
+  it('resolves blocking ask.question on ordinary human user.message with ts > askEventTs, ignores stale/non-human/async/idle/private-push cases, and isolates newer asks', async () => {
+    const notifySpy = vi.spyOn(globalTaskHub, 'notifyAskAnswerResolved').mockResolvedValue(undefined);
+    const pushMod = await import('../src/routes/push.js');
+    const silentPushSpy = vi.spyOn(pushMod, 'dispatchAskResolvedSilentPush').mockResolvedValue(undefined);
+    try {
+      const { bridge, daemonWs, db } = await setupAuthenticatedBridge('srv-ordinary-reply');
+      const ownerWs = new MockWs();
+      const shareWs = new MockWs();
+      bridge.handleBrowserConnection(ownerWs as never, 'user-1', db as never, false);
+      const bridgeAny = bridge as unknown as {
+        browserShareStates: Map<unknown, unknown>;
+        pendingLiveActivityQuestions: Map<string, Record<string, unknown>>;
+      };
+      bridgeAny.browserShareStates.set(shareWs, {
+        userId: 'share-guest',
+        target: { kind: 'main', serverId: 'srv-ordinary-reply', project: 'pub' },
+        coveredSessionNames: ['deck_pub_brain', 'deck_priv_brain'],
+        snapshot: {
+          target: { kind: 'main', serverId: 'srv-ordinary-reply', project: 'pub' },
+          effectiveRole: 'viewer',
+          coveredSessionNames: ['deck_pub_brain', 'deck_priv_brain'],
+          serverId: 'srv-ordinary-reply',
+        },
+        expiresAt: Date.now() + 60_000,
+        lastCheckedAt: Date.now(),
+        shareId: 'sh-ord-1',
+      });
+      bridge.handleBrowserConnection(shareWs as never, 'share-guest', db as never, false);
+
+      const emitEvent = (event: Record<string, unknown>) => {
+        daemonWs.emit('message', JSON.stringify({
+          type: TIMELINE_MESSAGES.EVENT,
+          event,
+        }));
+      };
+
+      const baseTs = Date.now();
+      // Seed: 1 blocking ask (Q1 at baseTs+100), 1 nonBlocking ask, 1 codex-async ask, 1 mcp_fallback ask, 1 missing-ts blocking ask, 1 newer blocking ask (Q2 at baseTs+300).
+      emitEvent({
+        type: 'ask.question',
+        eventId: 'evt-q1',
+        sessionId: 'deck_pub_brain',
+        ts: baseTs + 100,
+        payload: { toolUseId: 'toolu_q1', questions: [{ question: 'Deploy Q1?', options: [{ label: 'Yes' }] }] },
+      });
+      emitEvent({
+        type: 'ask.question',
+        eventId: 'evt-async-flag',
+        sessionId: 'deck_pub_brain',
+        ts: baseTs + 101,
+        payload: { toolUseId: 'toolu_async_flag', nonBlocking: true, questions: [{ question: 'Async flag?' }] },
+      });
+      emitEvent({
+        type: 'ask.question',
+        eventId: 'evt-codex-async',
+        sessionId: 'deck_pub_brain',
+        ts: baseTs + 102,
+        payload: { toolUseId: 'codex-async-question:abc', questions: [{ question: 'Codex async?' }] },
+      });
+      emitEvent({
+        type: 'tool.call',
+        eventId: 'evt-mcp-fb',
+        sessionId: 'deck_pub_brain',
+        ts: baseTs + 103,
+        payload: {
+          tool: 'mcp_imcodes-memory_ask_user',
+          toolCallId: 'toolu_mcp_fb',
+          input: { questions: [{ question: 'Fallback async?' }] },
+        },
+      });
+      emitEvent({
+        type: 'ask.question',
+        eventId: 'evt-no-ts',
+        sessionId: 'deck_pub_brain',
+        payload: { toolUseId: 'toolu_no_ts', questions: [{ question: 'No ts?' }] },
+      });
+      emitEvent({
+        type: 'ask.question',
+        eventId: 'evt-q2-newer',
+        sessionId: 'deck_pub_brain',
+        ts: baseTs + 300,
+        payload: { toolUseId: 'toolu_q2_newer', questions: [{ question: 'Newer Q2?' }] },
+      });
+      recordPendingLiveActivityWait('srv-ordinary-reply', 'deck_pub_brain', {
+        question: 'Newer Q2?',
+        waitToken: 'evt:evt-q2-newer',
+        toolUseId: 'toolu_q2_newer',
+        eventId: 'evt-q2-newer',
+      });
+
+      // Negative cases that MUST NOT emit ask.answer.resolved:
+      // 1. Out-of-order user.message (ts < askEventTs and ts === askEventTs)
+      emitEvent({ type: 'user.message', eventId: 'u-old', sessionId: 'deck_pub_brain', ts: baseTs + 99, payload: { text: 'old' } });
+      emitEvent({ type: 'user.message', eventId: 'u-eq', sessionId: 'deck_pub_brain', ts: baseTs + 100, payload: { text: 'equal' } });
+      // 2. Missing ts on user.message
+      emitEvent({ type: 'user.message', eventId: 'u-nots', sessionId: 'deck_pub_brain', payload: { text: 'no ts' } });
+      // 3. Blank text
+      emitEvent({ type: 'user.message', eventId: 'u-blank', sessionId: 'deck_pub_brain', ts: baseTs + 200, payload: { text: '   ' } });
+      // 4. Non-human origins (system, agent, automation, cron wrapper, delegation sender)
+      emitEvent({ type: 'user.message', eventId: 'u-sys', sessionId: 'deck_pub_brain', ts: baseTs + 201, payload: { text: 'sys', messageOrigin: 'system' } });
+      emitEvent({ type: 'user.message', eventId: 'u-agt', sessionId: 'deck_pub_brain', ts: baseTs + 202, payload: { text: 'agent', messageOrigin: 'agent' } });
+      emitEvent({ type: 'user.message', eventId: 'u-auto', sessionId: 'deck_pub_brain', ts: baseTs + 203, payload: { text: 'auto', automation: true } });
+      emitEvent({ type: 'user.message', eventId: 'u-cron', sessionId: 'deck_pub_brain', ts: baseTs + 204, payload: { text: `${CRON_CONTROL_PROTOCOL.OPEN_TAG}id="cron-1">tick${CRON_CONTROL_PROTOCOL.CLOSE_TAG}` } });
+      // 5. session.idle must NOT broadcast ask.answer.resolved
+      emitEvent({ type: 'session.state', eventId: 'st-idle', sessionId: 'deck_pub_brain', ts: baseTs + 205, payload: { state: 'idle' } });
+
+      expect(ownerWs.parsedMessages().filter((m) => m.type === ASK_ANSWER_RESOLVED_MSG)).toHaveLength(0);
+      expect(notifySpy).not.toHaveBeenCalled();
+      expect(silentPushSpy).not.toHaveBeenCalled();
+
+      // Re-emit Q2 after session.idle so both bridge.pendingLiveActivityQuestions and the wait store hold Q2 at baseTs + 300.
+      emitEvent({
+        type: 'ask.question',
+        eventId: 'evt-q2-newer',
+        sessionId: 'deck_pub_brain',
+        ts: baseTs + 300,
+        payload: { toolUseId: 'toolu_q2_newer', questions: [{ question: 'Newer Q2?' }] },
+      });
+      recordPendingLiveActivityWait('srv-ordinary-reply', 'deck_pub_brain', {
+        question: 'Newer Q2?',
+        waitToken: 'evt:evt-q2-newer',
+        toolUseId: 'toolu_q2_newer',
+        eventId: 'evt-q2-newer',
+      });
+
+      // Positive case: ordinary human reply at baseTs + 250 resolves ONLY Q1 (not async asks, not missing-ts ask, not newer Q2).
+      emitEvent({
+        type: 'user.message',
+        eventId: 'u-human-q1',
+        sessionId: 'deck_pub_brain',
+        ts: baseTs + 250,
+        payload: { text: 'go ahead with option A' },
+      });
+
+      const resolvedAfterQ1 = ownerWs.parsedMessages().filter((m) => m.type === ASK_ANSWER_RESOLVED_MSG);
+      expect(resolvedAfterQ1).toEqual([
+        expect.objectContaining({
+          sessionName: 'deck_pub_brain',
+          toolUseId: 'toolu_q1',
+          eventId: 'evt-q1',
+          answer: 'go ahead with option A',
+          disposition: 'answered',
+        }),
+      ]);
+      await vi.waitFor(() => expect(notifySpy).toHaveBeenCalledTimes(1));
+      await vi.waitFor(() => expect(silentPushSpy).toHaveBeenCalledTimes(1));
+      expect(silentPushSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          userId: 'user-1',
+          serverId: 'srv-ordinary-reply',
+          sessionName: 'deck_pub_brain',
+          toolUseId: 'toolu_q1',
+          eventId: 'evt-q1',
+        }),
+        expect.anything(),
+      );
+      // Newer Q2 Live Activity wait stays intact!
+      expect(bridge.getLiveActivitySessionsSnapshot().pendingQuestions).toEqual([
+        expect.objectContaining({
+          sessionName: 'deck_pub_brain',
+          waitToken: 'evt:evt-q2-newer',
+        }),
+      ]);
+
+      // Subsequent human reply at baseTs + 260 does NOT re-broadcast already-resolved Q1 or touch Q2.
+      emitEvent({
+        type: 'user.message',
+        eventId: 'u-human-repeat',
+        sessionId: 'deck_pub_brain',
+        ts: baseTs + 260,
+        payload: { text: 'one more note' },
+      });
+      expect(ownerWs.parsedMessages().filter((m) => m.type === ASK_ANSWER_RESOLVED_MSG)).toHaveLength(1);
+
+      // Human reply at baseTs + 350 resolves Q2 AND clears Q2's pending Live Activity wait.
+      emitEvent({
+        type: 'user.message',
+        eventId: 'u-human-q2',
+        sessionId: 'deck_pub_brain',
+        ts: baseTs + 350,
+        payload: { text: 'yes for Q2' },
+      });
+      expect(ownerWs.parsedMessages().filter((m) => m.type === ASK_ANSWER_RESOLVED_MSG)).toHaveLength(2);
+      expect(ownerWs.parsedMessages().filter((m) => m.type === ASK_ANSWER_RESOLVED_MSG)[1]).toMatchObject({
+        toolUseId: 'toolu_q2_newer',
+        eventId: 'evt-q2-newer',
+        answer: 'yes for Q2',
+        disposition: 'answered',
+      });
+      expect(bridge.getLiveActivitySessionsSnapshot().pendingQuestions).toEqual([]);
+
+      // Fallback path: entry exists only in pendingLiveActivityQuestions (not knownAskQuestionsBySession).
+      bridgeAny.pendingLiveActivityQuestions.set('deck_la_only', {
+        sessionName: 'deck_la_only',
+        toolUseId: 'toolu_la_only',
+        eventId: 'evt-la-only',
+        eventTs: baseTs + 400,
+        waitToken: 'evt:evt-la-only',
+        updatedAt: Date.now(),
+      });
+      emitEvent({
+        type: 'user.message',
+        eventId: 'u-la-only',
+        sessionId: 'deck_la_only',
+        ts: baseTs + 450,
+        payload: { text: 'answered via normal chat' },
+      });
+      expect(ownerWs.parsedMessages().filter((m) => m.type === ASK_ANSWER_RESOLVED_MSG && m.sessionName === 'deck_la_only')).toEqual([
+        expect.objectContaining({
+          sessionName: 'deck_la_only',
+          toolUseId: 'toolu_la_only',
+          eventId: 'evt-la-only',
+          answer: 'answered via normal chat',
+          disposition: 'answered',
+        }),
+      ]);
+      expect(bridgeAny.pendingLiveActivityQuestions.has('deck_la_only')).toBe(false);
+      await vi.waitFor(() => expect(silentPushSpy).toHaveBeenCalledTimes(3));
+
+      // Private/incognito session: owner gets resolved event, share socket does NOT, globalTaskHub gets isPrivate=true, silent push NEVER called.
+      notifySpy.mockClear();
+      silentPushSpy.mockClear();
+      shareWs.sent = [];
+      emitEvent({
+        type: 'ask.question',
+        eventId: 'evt-priv-ord',
+        sessionId: 'deck_priv_brain',
+        ts: baseTs + 500,
+        payload: { toolUseId: 'toolu_priv_ord', incognito: true, questions: [{ question: 'Private?' }] },
+      });
+      emitEvent({
+        type: 'user.message',
+        eventId: 'u-priv-ord',
+        sessionId: 'deck_priv_brain',
+        ts: baseTs + 550,
+        payload: { text: 'private reply', incognito: true },
+      });
+      expect(ownerWs.parsedMessages().filter((m) => m.type === ASK_ANSWER_RESOLVED_MSG && m.sessionName === 'deck_priv_brain')).toEqual([
+        expect.objectContaining({
+          sessionName: 'deck_priv_brain',
+          toolUseId: 'toolu_priv_ord',
+          eventId: 'evt-priv-ord',
+          answer: 'private reply',
+          disposition: 'answered',
+        }),
+      ]);
+      expect(shareWs.parsedMessages().filter((m) => m.type === ASK_ANSWER_RESOLVED_MSG)).toHaveLength(0);
+      await vi.waitFor(() => expect(notifySpy).toHaveBeenCalledTimes(1));
+      expect(notifySpy).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ isPrivate: true }),
       );
       await new Promise((r) => setTimeout(r, 20));
       expect(silentPushSpy).not.toHaveBeenCalled();

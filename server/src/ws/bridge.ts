@@ -622,10 +622,12 @@ import {
   isCompletedNativeAskToolResultPayload,
   isFailedToolResultPayload,
   isMcpSurfacedAskResultPayload,
+  isNonBlockingAskQuestion,
   normalizeAskQuestionsPayload,
   readAnsweredNativeAskToolResultText,
   resolveAskQuestionEventToolUseId,
 } from '../../../shared/ask-question-normalize.js';
+import { isHumanUserMessage } from '../../../shared/chat-message-origin.js';
 import { isCodexAsyncQuestionId } from '../../../shared/codex-user-input.js';
 import {
   TASK_PAIR_NO_AUDITOR,
@@ -4167,6 +4169,7 @@ export class WsBridge {
     approvalToolUseId?: string;
     eventId?: string;
     eventTs?: number;
+    nonBlocking?: boolean;
     recommendedAnswer?: string;
     recommendedLabel?: string;
     title?: string;
@@ -4191,6 +4194,8 @@ export class WsBridge {
     askKind: 'native' | 'mcp' | 'mcp_fallback';
     toolUseId?: string;
     eventId?: string;
+    eventTs?: number;
+    nonBlocking?: boolean;
     updatedAt: number;
   }>>();
   private readonly resolvedAskQuestions = new Map<string, {
@@ -12799,10 +12804,16 @@ export class WsBridge {
       sessionMap = new Map();
       this.knownAskQuestionsBySession.set(sessionName, sessionMap);
     }
+    const eventTs = typeof rawEvent.ts === 'number' && Number.isFinite(rawEvent.ts) ? rawEvent.ts : undefined;
+    const nonBlocking = askKind === 'mcp_fallback'
+      || isNonBlockingAskQuestion({ type, payload })
+      || (type === 'ask.question' && isCodexAsyncQuestionId(toolUseId));
     sessionMap.set(trackKey, {
       askKind,
       ...(toolUseId ? { toolUseId } : {}),
       ...(eventId ? { eventId } : {}),
+      ...(eventTs !== undefined ? { eventTs } : {}),
+      ...(nonBlocking ? { nonBlocking: true } : {}),
       updatedAt: Date.now(),
     });
     while (sessionMap.size > 64) {
@@ -12835,7 +12846,61 @@ export class WsBridge {
       const askQuestionEventId = typeof payload.askQuestionEventId === 'string' && payload.askQuestionEventId.trim()
         ? payload.askQuestionEventId.trim()
         : undefined;
-      if (!askToolUseId && !askQuestionEventId) return;
+      if (!askToolUseId && !askQuestionEventId) {
+        if (rawEvent.hidden === true || rawEvent.summary === true) return;
+        if (!isHumanUserMessage({ type, payload })) return;
+        const answer = typeof payload.text === 'string' && payload.text.trim().length > 0 ? payload.text : undefined;
+        if (!answer) return;
+        const evTs = typeof rawEvent.ts === 'number' && Number.isFinite(rawEvent.ts) ? rawEvent.ts : undefined;
+        if (evTs === undefined) return;
+        const resolvedAt = Date.now();
+        const sessionMap = this.knownAskQuestionsBySession.get(sessionName);
+        const matchedKeys = new Set<string>();
+        const targets: Array<{ toolUseId?: string; eventId?: string }> = [];
+        if (sessionMap) {
+          for (const [trackKey, known] of sessionMap.entries()) {
+            if (known.nonBlocking) continue;
+            if (known.eventTs === undefined || evTs <= known.eventTs) continue;
+            if (this.resolvedAskQuestions.has(`${sessionName}\0${trackKey}`)) continue;
+            matchedKeys.add(trackKey);
+            targets.push({
+              ...(known.toolUseId ? { toolUseId: known.toolUseId } : {}),
+              ...(known.eventId ? { eventId: known.eventId } : {}),
+            });
+          }
+        }
+        const pendingLa = this.pendingLiveActivityQuestions.get(sessionName);
+        if (
+          pendingLa
+          && !pendingLa.nonBlocking
+          && pendingLa.eventTs !== undefined
+          && evTs > pendingLa.eventTs
+        ) {
+          const pendingKey = this.askQuestionTrackingKey(pendingLa.toolUseId, pendingLa.eventId);
+          const knownPending = pendingKey ? sessionMap?.get(pendingKey) : undefined;
+          if (
+            pendingKey
+            && !matchedKeys.has(pendingKey)
+            && !knownPending?.nonBlocking
+            && !this.resolvedAskQuestions.has(`${sessionName}\0${pendingKey}`)
+          ) {
+            targets.push({
+              ...(pendingLa.toolUseId ? { toolUseId: pendingLa.toolUseId } : {}),
+              ...(pendingLa.eventId ? { eventId: pendingLa.eventId } : {}),
+            });
+          }
+        }
+        for (const target of targets) {
+          this.recordAndBroadcastAskAnswerResolved({
+            sessionName,
+            ...target,
+            answer,
+            disposition: 'answered',
+            resolvedAt,
+          }, isPrivate);
+        }
+        return;
+      }
       const known = askToolUseId
         ? this.knownAskQuestionsBySession.get(sessionName)?.get(askToolUseId)
         : (askQuestionEventId
@@ -14340,6 +14405,7 @@ export class WsBridge {
           const payload = rawEvent.payload as Record<string, unknown> | undefined;
           const commandId = typeof payload?.commandId === 'string' ? payload.commandId : '';
           if (commandId) this.clearInflightOnAuthoritativeEcho(commandId);
+          this.resolveAskQuestionFromTimelineEvent(sessionId, rawEvent, isPrivate);
           const askToolUseId = typeof payload?.askToolUseId === 'string' && payload.askToolUseId.trim()
             ? payload.askToolUseId.trim()
             : '';
@@ -14354,7 +14420,6 @@ export class WsBridge {
               this.maybeScheduleLiveActivityUpdate();
             }
           }
-          this.resolveAskQuestionFromTimelineEvent(sessionId, rawEvent, isPrivate);
         }
         if (rawEvent.type === 'tool.result') {
           this.resolveAskQuestionFromTimelineEvent(sessionId, rawEvent, isPrivate);
@@ -14421,6 +14486,8 @@ export class WsBridge {
               ? sliceUtf16Safe(rawAskTitle.trim(), MAX_LIVE_ACTIVITY_PENDING_ASK_TITLE_LENGTH)
               : undefined;
             const waitToken = this.resolveAskQuestionWaitToken(rawEvent, payload);
+            const isNonBlocking = isNonBlockingAskQuestion({ type: 'ask.question', payload })
+              || isCodexAsyncQuestionId(askToolUseId);
             this.pendingLiveActivityQuestions.set(sessionId, {
               sessionName: sessionId,
               ...(header ? { header } : {}),
@@ -14430,6 +14497,7 @@ export class WsBridge {
               ...(!suppressedAuto && approvalToolUseId ? { approvalToolUseId } : {}),
               ...(askEventId ? { eventId: askEventId } : {}),
               ...(eventTs !== undefined && Number.isFinite(eventTs) ? { eventTs } : {}),
+              ...(isNonBlocking ? { nonBlocking: true } : {}),
               ...(recommendedAnswer ? { recommendedAnswer } : {}),
               ...(recommendedLabel ? { recommendedLabel } : {}),
               ...(askTitle ? { title: askTitle } : {}),
