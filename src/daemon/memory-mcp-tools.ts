@@ -8767,7 +8767,7 @@ const schemas = {
       CRON_COMPLETION_POLICY.UNTIL_COMPLETE,
     ]).optional(),
     preCheck: z.object({
-      script: z.string().describe('Shell/PowerShell script (may call imcodes exec <nodeId> -- <cmd>).'),
+      script: z.string().describe('Shell/PowerShell script (may call imcodes exec <nodeId> -- <cmd>, file, port-forward, rcu, or Python from imcodes import Imcodes).'),
       cwd: z.string().optional(),
       timeoutMs: z.number().int().min(1000).max(900000).optional().describe('1000..900000 (default 60000).'),
       asyncCallback: z.boolean().optional().describe('Exit 0 after launching; POST JSON result to $IMCODES_CRON_CALLBACK_URL with Bearer $IMCODES_CRON_CALLBACK_TOKEN.'),

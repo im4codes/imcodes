@@ -127,6 +127,18 @@ describe('memory MCP bootstrap catalog', () => {
     expect(cronCreateSelfCatalog?.inputSchema?.properties?.preCheck?.description).toContain('{{logFile}}');
     expect(cronCreateSelfCatalog?.inputSchema?.properties?.preCheck?.description).toContain('deterministic/structured');
     expect(cronCreateSelfCatalog?.inputSchema?.properties?.preCheck?.properties?.script?.description).toContain('imcodes exec <nodeId> -- <cmd>');
+    expect(cronCreateSelfCatalog?.inputSchema?.properties?.preCheck?.properties?.script?.description).toContain('from imcodes import Imcodes');
+    const findStatic = (name: string) => catalog.static_full.find((entry) => entry.name === name) as { description?: string } | undefined;
+    expect(findStatic(MEMORY_MCP_TOOL_NAMES.LIST_MACHINES)?.description).toContain('`imcodes machines --json`');
+    expect(findStatic(MEMORY_MCP_TOOL_NAMES.EXEC_REMOTE)?.description).toContain('`imcodes exec <nodeId> -- <cmd>`');
+    expect(findStatic(MEMORY_MCP_TOOL_NAMES.EXEC_REMOTE)?.description).toContain('`Imcodes().exec(...)`');
+    expect(findStatic(MEMORY_MCP_TOOL_NAMES.SEND_FILE_TO_MACHINE)?.description).toContain('`imcodes file send <nodeId> <src>`');
+    expect(findStatic(MEMORY_MCP_TOOL_NAMES.FETCH_FILE_FROM_MACHINE)?.description).toContain('`imcodes file fetch <nodeId> <src> <dst>`');
+    expect(findStatic(MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_OPEN)?.description).toContain('`imcodes port-forward open`');
+    expect(findStatic(MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_OPEN)?.description).toContain('`with Imcodes().port_forward(...)`');
+    expect(findStatic(MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_LIST)?.description).toContain('`imcodes port-forward list`');
+    expect(findStatic(MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_CLOSE)?.description).toContain('`imcodes port-forward close`');
+    expect(findStatic(MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_CALL)?.description).toContain('`imcodes rcu <nodeId> <action>`');
     expect(cronCreateSelfCatalog?.inputSchema?.properties?.preCheck?.properties?.timeoutMs?.description).toContain('900000');
     expect(cronCreateSelfCatalog?.inputSchema?.properties?.preCheck?.properties?.asyncCallback?.description).toContain('$IMCODES_CRON_CALLBACK_URL');
     const cronUpdateSelfCatalog = catalog.static_full.find((entry) => entry.name === MEMORY_MCP_TOOL_NAMES.CRON_UPDATE_SELF) as {

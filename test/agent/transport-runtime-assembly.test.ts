@@ -136,7 +136,21 @@ describe('buildProviderContextPayload', () => {
         },
       });
       expect(payload.sessionSystemText).toContain(CRON_SCRIPT_FIRST_SYSTEM_GUIDANCE);
-      expect(payload.sessionSystemText).toContain('imcodes exec <nodeId> -- <command>');
+      expect(payload.sessionSystemText).toContain('`machines --json`');
+      expect(payload.sessionSystemText).toContain('`exec <nodeId> [--shell] [--timeout <ms>] [--stdin] [--json] -- <cmd>`');
+      expect(payload.sessionSystemText).toContain('(exit/124/125/1)');
+      expect(payload.sessionSystemText).toContain('`file send|fetch`');
+      expect(payload.sessionSystemText).toContain('`port-forward open|list|close`');
+      expect(payload.sessionSystemText).toContain('`rcu <nodeId> <tool>`');
+      expect(payload.sessionSystemText).toContain('`shell_session1 -- <cmd>`');
+      expect(payload.sessionSystemText).toContain('$IMCODES_BIN');
+      expect(payload.sessionSystemText).toContain('from imcodes import Imcodes');
+      expect(payload.sessionSystemText).toContain('$IMCODES_PYTHON_SDK');
+      expect(payload.sessionSystemText).toContain('PYTHONPATH');
+      expect(payload.sessionSystemText).toContain('with im.port_forward(...)');
+      expect(payload.sessionSystemText).toContain('exec_many(...)');
+      expect(payload.sessionSystemText).toContain('imcodes/sdk');
+      expect(payload.sessionSystemText).toContain('$IMCODES_TS_SDK');
       expect(payload.sessionSystemText).toContain('asyncCallback: true');
       expect(payload.sessionSystemText).toContain('{{logFile}}');
       expect(payload.sessionSystemText).toContain('No triggerOn match skips AI (0 tokens)');
@@ -152,8 +166,8 @@ describe('buildProviderContextPayload', () => {
     });
     expect(suppressed.systemText).toBe(CRON_CONTROL_TRUSTED_SYSTEM_CLAUSE);
     expect(suppressed.systemText).not.toContain(CRON_SCRIPT_FIRST_SYSTEM_GUIDANCE);
-    expect(CRON_SCRIPT_FIRST_SYSTEM_GUIDANCE.length).toBeGreaterThanOrEqual(450);
-    expect(CRON_SCRIPT_FIRST_SYSTEM_GUIDANCE.length).toBeLessThanOrEqual(660);
+    expect(CRON_SCRIPT_FIRST_SYSTEM_GUIDANCE.length).toBeGreaterThanOrEqual(700);
+    expect(CRON_SCRIPT_FIRST_SYSTEM_GUIDANCE.length).toBeLessThanOrEqual(960);
   });
 
   it('places a newly registered IM.codes contract in session system text, not turn or user text', () => {
