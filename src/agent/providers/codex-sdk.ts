@@ -27,6 +27,7 @@ import { constants as fsConstants, watch, type FSWatcher } from 'node:fs';
 import { homedir } from 'node:os';
 import { extname, join, resolve, sep } from 'node:path';
 import { getCodexHome, recentCodexSessionDirs, findCodexRolloutPathByUuid } from '../../util/codex-rollout-path.js';
+import { statRegularFile } from '../../daemon/regular-file-watch.js';
 import { codexRolloutIndex } from '../../util/codex-rollout-index.js';
 import { TextDecoder } from 'node:util';
 import { type ChildProcessWithoutNullStreams } from 'node:child_process';
@@ -5777,11 +5778,37 @@ export class CodexSdkProvider implements TransportProvider {
       try {
         const providerEnv = (this.config?.env as Record<string, string> | undefined) ?? {};
         const env = mergeProcessEnv(process.env, providerEnv, state.env ?? {});
-        const rolloutPath = state.rawChecklistRolloutPath ?? await findCodexRolloutPathByUuid(state.threadId!, { env });
+        let rolloutPath: string | null = state.rawChecklistRolloutPath ?? null;
+        if (rolloutPath) {
+          const cachedStat = await statRegularFile(rolloutPath);
+          const afterCacheCheck = this.sessions.get(sessionId);
+          if (!afterCacheCheck || afterCacheCheck.rolloutAuthorityTurnId !== turnId) return;
+          if (!cachedStat) {
+            // Cached path is gone or non-regular (e.g. replaced with a directory): clear cache and re-resolve.
+            if (afterCacheCheck.rawChecklistRolloutPath === rolloutPath) {
+              afterCacheCheck.rawChecklistRolloutPath = undefined;
+            }
+            rolloutPath = null;
+          }
+        }
+        if (!rolloutPath) {
+          rolloutPath = await findCodexRolloutPathByUuid(state.threadId!, { env });
+          const afterResolve = this.sessions.get(sessionId);
+          if (!afterResolve || afterResolve.rolloutAuthorityTurnId !== turnId) return;
+          if (!rolloutPath) return;
+          const resolvedStat = await statRegularFile(rolloutPath);
+          const afterStat = this.sessions.get(sessionId);
+          if (!afterStat || afterStat.rolloutAuthorityTurnId !== turnId) return;
+          if (!resolvedStat) {
+            if (afterStat.rawChecklistRolloutPath === rolloutPath) {
+              afterStat.rawChecklistRolloutPath = undefined;
+            }
+            return;
+          }
+        }
         const latest = this.sessions.get(sessionId);
         // Turn rolled over or session gone while resolving the path.
         if (!latest || latest.rolloutAuthorityTurnId !== turnId) return;
-        if (!rolloutPath) return; // file not resolvable yet; a later activity re-arms
         latest.rawChecklistRolloutPath = rolloutPath;
         let watcher: FSWatcher;
         try {

@@ -326,12 +326,9 @@ describe('Darwin zero directory fs.watch(dir) contract', () => {
 
   it('rotates on Darwin poll past a claimed newer sibling (JSONL) and across removed same-dir/cross-dir rollouts (Codex)', async () => {
     const fakeHome = join(root, 'fake-home');
-    const projWorkDir = join(root, 'project-a');
+    const projWorkDir = join(root, 'proj.with_dot');
     const codexHome = join(fakeHome, '.codex');
-    const claudeProjKey = projWorkDir.replace(/[^a-zA-Z0-9]/g, '-');
-    const claudeProjDir = join(fakeHome, '.claude', 'projects', claudeProjKey);
     mkdirSync(projWorkDir, { recursive: true });
-    mkdirSync(claudeProjDir, { recursive: true });
 
     const yesterday = new Date(Date.now() - 86_400_000);
     const today = new Date();
@@ -345,12 +342,15 @@ describe('Darwin zero directory fs.watch(dir) contract', () => {
     setPlatform('darwin');
 
     const {
+      claudeProjectDir,
       startWatching: startJsonl,
       refreshTrackedSession: refreshJsonl,
       reserveSessionFile,
       activeFileForTests,
       stopWatching: stopJsonl,
     } = await import('../../src/daemon/jsonl-watcher.js');
+    const claudeProjDir = claudeProjectDir(projWorkDir);
+    mkdirSync(claudeProjDir, { recursive: true });
     const {
       startWatchingSpecificFile,
       refreshTrackedSession: refreshCodex,
@@ -424,10 +424,107 @@ describe('Darwin zero directory fs.watch(dir) contract', () => {
       expect(await isCandidateNewerRegularFile(crossDirFile, join(root, 'nonexistent.jsonl'))).toBe(true);
       expect(await isCandidateNewerRegularFile(crossDirFile, join(crossDirFile, 'child.jsonl'))).toBe(false);
       expect(await isCandidateNewerRegularFile(claudeProjDir, null)).toBe(false);
+
+      // Codex: empty file A -> metadata later -> same-dir B with same UUID & cwd.
+      const emptyUuid = 'eeee5555-5555-5555-5555-555555555555';
+      const emptyA = join(codexDirToday, `rollout-2026-12-26T08-00-00-${emptyUuid}.jsonl`);
+      const sameDirB = join(codexDirToday, `rollout-2026-12-26T09-00-00-${emptyUuid}.jsonl`);
+      writeFileSync(emptyA, '');
+      const beforeEmpty = watchState.calls.length;
+      await startWatchingSpecificFile('deck_darwin_empty_codex', emptyA);
+      const sigEmptyA = watchState.calls[beforeEmpty].signal!;
+      writeFileSync(emptyA, codexSessionMetaLine(projWorkDir));
+      writeFileSync(sameDirB, codexSessionMetaLine(projWorkDir) + codexUserLine('empty-to-same-dir-b'));
+      utimesSync(emptyA, nowSec - 20, nowSec - 20);
+      utimesSync(sameDirB, nowSec - 5, nowSec - 5);
+      await refreshCodex('deck_darwin_empty_codex');
+      expect(sigEmptyA.aborted).toBe(true);
+      expect(emitSpy.mock.calls.some((c) => c[0] === 'deck_darwin_empty_codex' && (c[2] as any)?.text === 'empty-to-same-dir-b')).toBe(true);
+
+      // Deleted A -> cross-dir .old backup and wrong-cwd rollout must be ignored; valid B later is adopted.
+      const twoDaysAgo = new Date(Date.now() - 2 * 86_400_000);
+      const codexDirTwoDaysAgo = dateSessionDir(codexHome, twoDaysAgo);
+      mkdirSync(codexDirTwoDaysAgo, { recursive: true });
+      unlinkSync(sameDirB);
+      const backupOld = join(codexDirTwoDaysAgo, `rollout-2026-12-26T10-00-00-${emptyUuid}.jsonl.old`);
+      const wrongCwd = join(codexDirTwoDaysAgo, `rollout-2026-12-26T10-30-00-${emptyUuid}.jsonl`);
+      writeFileSync(backupOld, codexSessionMetaLine(projWorkDir) + codexUserLine('must-not-read-old'));
+      writeFileSync(wrongCwd, codexSessionMetaLine(join(root, 'other-project')) + codexUserLine('must-not-read-wrong-cwd'));
+      await refreshCodex('deck_darwin_empty_codex');
+      expect(emitSpy.mock.calls.some((c) => c[0] === 'deck_darwin_empty_codex' && (c[2] as any)?.text === 'must-not-read-old')).toBe(false);
+      expect(emitSpy.mock.calls.some((c) => c[0] === 'deck_darwin_empty_codex' && (c[2] as any)?.text === 'must-not-read-wrong-cwd')).toBe(false);
+
+      const validCrossB = join(codexDirYesterday, `rollout-2026-12-26T11-00-00-${emptyUuid}.jsonl`);
+      writeFileSync(validCrossB, codexSessionMetaLine(projWorkDir) + codexUserLine('valid-cross-after-junk'));
+      await refreshCodex('deck_darwin_empty_codex');
+      expect(emitSpy.mock.calls.some((c) => c[0] === 'deck_darwin_empty_codex' && (c[2] as any)?.text === 'valid-cross-after-junk')).toBe(true);
     } finally {
       stopJsonl('deck_darwin_rot_jsonl');
       stopJsonl('deck_other_session');
       stopCodex('deck_darwin_rot_codex');
+      stopCodex('deck_darwin_empty_codex');
+    }
+  });
+
+  it('findCodexRolloutPathByUuid and CodexSdkProvider never pass directories to Darwin watch', async () => {
+    const fakeCodexHome = join(root, 'sdk-codex-home');
+    const dayDir = dateSessionDir(fakeCodexHome, new Date());
+    mkdirSync(dayDir, { recursive: true });
+    const threadId = 'ffff6666-6666-6666-6666-666666666666';
+    const rolloutPath = join(dayDir, `rollout-2026-12-26T12-00-00-${threadId}.jsonl`);
+    mkdirSync(rolloutPath, { recursive: true });
+
+    const { findCodexRolloutPathByUuid } = await import('../../src/util/codex-rollout-path.js');
+    expect(await findCodexRolloutPathByUuid(threadId, { codexHome: fakeCodexHome })).toBeNull();
+
+    setPlatform('darwin');
+    const { CodexSdkProvider } = await import('../../src/agent/providers/codex-sdk.js');
+    const provider = new CodexSdkProvider();
+    const state: any = {
+      sessionId: 'sdk-darwin-test',
+      threadId,
+      env: { CODEX_HOME: fakeCodexHome },
+      incognito: false,
+      cancelled: false,
+      runningCompact: false,
+      completedTurnIds: new Set(),
+      terminatedTurnIds: new Set(),
+      completedCompactTurnIds: new Set(),
+      terminatedCompactTurnIds: new Set(),
+      rawChecklistRolloutPath: undefined,
+      rolloutAuthorityWatcher: undefined,
+      rolloutAuthorityWatchPath: undefined,
+      rolloutAuthorityTurnId: undefined,
+      rolloutAuthorityArmInFlight: false,
+    };
+    (provider as any).sessions.set('sdk-darwin-test', state);
+
+    try {
+      // Case 1: uncached directory matching rollout name -> never watched.
+      (provider as any).armRolloutAuthorityWatch('sdk-darwin-test', state, 'turn-1');
+      await new Promise((r) => setTimeout(r, 40));
+      expect(watchState.calls).toEqual([]);
+      expect(state.rawChecklistRolloutPath).toBeUndefined();
+
+      // Case 2: cached rawChecklistRolloutPath replaced by directory -> cleared, never watched.
+      state.rawChecklistRolloutPath = rolloutPath;
+      state.rolloutAuthorityTurnId = undefined;
+      (provider as any).armRolloutAuthorityWatch('sdk-darwin-test', state, 'turn-2');
+      await new Promise((r) => setTimeout(r, 40));
+      expect(watchState.calls).toEqual([]);
+      expect(state.rawChecklistRolloutPath).toBeUndefined();
+
+      // Case 3: restored to regular file -> resolves and binds exactly 1 regular-file watch.
+      rmSync(rolloutPath, { recursive: true, force: true });
+      writeFileSync(rolloutPath, codexSessionMetaLine(root));
+      expect(await findCodexRolloutPathByUuid(threadId, { codexHome: fakeCodexHome })).toBe(rolloutPath);
+      state.rolloutAuthorityTurnId = undefined;
+      (provider as any).armRolloutAuthorityWatch('sdk-darwin-test', state, 'turn-3');
+      await vi.waitFor(() => expect(watchState.calls).toHaveLength(1), { timeout: 2000 });
+      expect(watchState.calls.filter((c) => c.isDir)).toEqual([]);
+      expect(watchState.calls[0].path).toBe(rolloutPath);
+    } finally {
+      (provider as any).disarmRolloutAuthorityWatch(state);
     }
   });
 

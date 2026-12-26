@@ -110,11 +110,12 @@ export async function readCwd(filePath: string): Promise<string | null> {
 
 async function findLatestRollout(
   dir: string,
-  workDir: string,
+  workDir: string | null,
   excludeClaimed = true,
   sessionName?: string,
   requiredUuid?: string | null,
 ): Promise<string | null> {
+  if (!workDir && !requiredUuid) return null;
   let entries: string[];
   try { entries = await readdir(dir); } catch { return null; }
 
@@ -133,41 +134,45 @@ async function findLatestRollout(
       const candidateUuid = extractUuidFromPath(fpath);
       if (candidateUuid !== requiredUuid) continue;
     }
-    const cwd = await readCwd(fpath);
-    if (!cwd || normalizePath(cwd) !== normalizePath(workDir)) continue;
-    try {
-      const s = await stat(fpath);
-      if (!s.isFile()) continue;
-      if (s.mtimeMs > latestMtime) {
-        latestMtime = s.mtimeMs;
-        latestPath = fpath;
-      }
-    } catch {
-      continue;
+    const s = await statRegularFile(fpath);
+    if (!s) continue;
+    if (workDir) {
+      const cwd = await readCwd(fpath);
+      if (!cwd || normalizePath(cwd) !== normalizePath(workDir)) continue;
+    }
+    if (s.mtimeMs > latestMtime) {
+      latestMtime = s.mtimeMs;
+      latestPath = fpath;
     }
   }
   return latestPath;
 }
 
-async function findLatestMatchingRollout(sessionName: string, projectDir: string, currentUuid: string | null, currentPath: string | null): Promise<string | null> {
+async function findLatestMatchingRollout(
+  sessionName: string,
+  projectDir: string | null,
+  currentUuid: string | null,
+  currentPath: string | null,
+  currentWorkDir?: string | null,
+): Promise<string | null> {
+  if (!projectDir && !currentUuid) return null;
   let latestPath: string | null = null;
   let latestMtime = -1;
   const dirs = new Set<string>();
   if (currentPath) dirs.add(dirname(currentPath));
+  if (currentWorkDir) dirs.add(currentWorkDir);
   for (const dir of recentCodexSessionDirs()) {
     dirs.add(dir);
   }
   for (const dir of dirs) {
     const found = await findLatestRollout(dir, projectDir, false, sessionName, currentUuid);
     if (!found || found === currentPath) continue;
-    try {
-      const s = await stat(found);
-      if (!s.isFile()) continue;
-      if (s.mtimeMs > latestMtime) {
-        latestMtime = s.mtimeMs;
-        latestPath = found;
-      }
-    } catch {}
+    const s = await statRegularFile(found);
+    if (!s) continue;
+    if (s.mtimeMs > latestMtime) {
+      latestMtime = s.mtimeMs;
+      latestPath = found;
+    }
   }
   return latestPath;
 }
@@ -671,7 +676,9 @@ export async function startWatchingSpecificFile(sessionName: string, filePath: s
   const s = await statRegularFile(filePath);
   const size = s ? s.size : 0;
   const dir = dirname(filePath);
-  const projectDir = (s ? await readCwd(filePath) : null) ?? dir;
+  // Keep projectDir empty when cwd metadata is not readable yet so drainNewLines backfills it
+  // instead of permanently poisoning projectDir with the sessions date directory.
+  const projectDir = (s && s.size > 0 ? await readCwd(filePath) : null) ?? '';
   const state: WatcherState = {
     workDir: dir,
     projectDir,
@@ -879,8 +886,14 @@ async function refreshTrackedSessionInner(sessionName: string, state: WatcherSta
   await drainNewLines(sessionName, state);
   state._lastRotationCheck = Date.now();
   const uuid = state.activeFile ? extractUuidFromPath(state.activeFile) : null;
-  const latestPath = state.projectDir
-    ? await findLatestMatchingRollout(sessionName, state.projectDir, uuid, state.activeFile)
+  const latestPath = (state.projectDir || uuid)
+    ? await findLatestMatchingRollout(
+        sessionName,
+        state.projectDir || null,
+        uuid,
+        state.activeFile,
+        state.workDir || null,
+      )
     : null;
   if (latestPath && await checkNewer(latestPath, state.activeFile)) {
     if (state.activeFile) claimedFiles.delete(state.activeFile);
@@ -890,40 +903,14 @@ async function refreshTrackedSessionInner(sessionName: string, state: WatcherSta
     state.activeFile = latestPath;
     state.activeFileIdentity = undefined;
     state.workDir = newDir;
+    if (!state.projectDir) {
+      state.projectDir = (await readCwd(latestPath)) ?? '';
+    }
     state.fileOffset = 0;
     state.pendingPartialLine = '';
     claimedFiles.set(latestPath, sessionName);
     if (process.platform !== 'darwin' && newDir !== prevDir) {
       void watchDir(sessionName, state, newDir);
-    }
-  } else if (uuid) {
-    for (const dir of recentCodexSessionDirs()) {
-      if (dir === state.workDir) continue;
-      try {
-        const entries = await readdir(dir);
-        let switched = false;
-        for (const match of entries) {
-          if (!match.includes(uuid)) continue;
-          const newPath = join(dir, match);
-          if (isFileClaimedByOther(sessionName, newPath)) continue;
-          if (await checkNewer(newPath, state.activeFile)) {
-            if (state.activeFile) claimedFiles.delete(state.activeFile);
-            stopRegularFileWatch(state.fileWatch);
-            state.activeFile = newPath;
-            state.activeFileIdentity = undefined;
-            state.workDir = dir;
-            state.fileOffset = 0;
-            state.pendingPartialLine = '';
-            claimedFiles.set(newPath, sessionName);
-            if (process.platform !== 'darwin') {
-              void watchDir(sessionName, state, dir);
-            }
-            switched = true;
-            break;
-          }
-        }
-        if (switched) break;
-      } catch { continue; }
     }
   }
   await drainNewLines(sessionName, state);
@@ -1090,6 +1077,12 @@ async function drainNewLines(sessionName: string, state: WatcherState): Promise<
       state.pendingPartialLine = '';
     }
     state.activeFileIdentity = nextIdentity;
+    if (!state.projectDir && s.size > 0) {
+      const discoveredCwd = await readCwd(targetPath);
+      if (discoveredCwd && !state.stopped && state.activeFile === targetPath) {
+        state.projectDir = discoveredCwd;
+      }
+    }
     if (process.platform === 'darwin') {
       void ensureDarwinFileWatch(sessionName, state, targetPath, nextIdentity);
     }
