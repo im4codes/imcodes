@@ -1134,10 +1134,12 @@ describe('FloatingPanel minimize iframe offload & fast resume', () => {
 
   it('refreshes ONLYOFFICE document key on restore after terminal docVersion save while reusing key on same-version save', async () => {
     const createdKeys: string[] = [];
+    let latestEvents: { onRequestRefreshFile?: () => void } | null = null;
     class FakeDocEditor {
       constructor(_id: string, cfg: Record<string, unknown>) {
         const doc = cfg.document as { key?: string } | undefined;
         createdKeys.push(doc?.key ?? '');
+        latestEvents = (cfg.events as typeof latestEvents) ?? null;
       }
       destroyEditor = vi.fn();
     }
@@ -1146,6 +1148,8 @@ describe('FloatingPanel minimize iframe offload & fast resume', () => {
     };
 
     let configFetches = 0;
+    let serverDocVersion = 1;
+    let serverSaveSeq = 0;
     const makePayload = (key: string, docVersion: number) => ({
       enabled: true,
       engine: 'onlyoffice' as const,
@@ -1163,11 +1167,11 @@ describe('FloatingPanel minimize iframe offload & fast resume', () => {
       const url = String(input);
       if (url.includes('/onlyoffice/config')) {
         configFetches += 1;
-        const payload = makePayload(configFetches === 1 ? 'key-v1' : 'key-v2', configFetches === 1 ? 1 : 2);
+        const payload = makePayload(`key-v${serverDocVersion}`, serverDocVersion);
         return { ok: true, status: 200, text: async () => JSON.stringify(payload), json: async () => payload };
       }
       if (url.includes('doc-state')) {
-        const body = { docVersion: configFetches === 1 ? 1 : 2, saveSeq: 0, contentSha256: 'sha-1' };
+        const body = { docVersion: serverDocVersion, saveSeq: serverSaveSeq, contentSha256: `sha-${serverDocVersion}-${serverSaveSeq}` };
         return { ok: true, status: 200, text: async () => JSON.stringify(body), json: async () => body };
       }
       return { ok: false, status: 404, text: async () => '' };
@@ -1198,40 +1202,38 @@ describe('FloatingPanel minimize iframe offload & fast resume', () => {
       docVersion: 1,
       saveSeq: 0,
     });
-    await waitFor(() => expect(mocks.cloudDocSubHandlers.has('cdoc_oo_ver')).toBe(true));
-
-    // Wait for initial state fetch to record configBaseDocVersionRef=1
     await new Promise((r) => setTimeout(r, 20));
 
     // 1. Minimize -> same-version forcesave (docVersion=1, saveSeq=1) from own key-v1 -> restore reuses key-v1 (0 refetch)
     view.rerender(renderPanel(true));
     await waitFor(() => expect(view.getByTestId('office-preview-offloaded')).not.toBeNull());
+    serverSaveSeq = 1;
     listener!({
       type: GLOBAL_TASK_MODE_MSG.CLOUD_DOC_UPDATED,
       docId: 'cdoc_oo_ver',
       docVersion: 1,
       saveSeq: 1,
-      contentSha256: 'sha-1b',
+      contentSha256: 'sha-1-1',
       originEditorSessionKey: 'key-v1',
     });
     view.rerender(renderPanel(false));
     await waitFor(() => expect(createdKeys).toEqual(['key-v1', 'key-v1']));
     expect(configFetches).toBe(1);
 
-    // 2. Minimize -> terminal save (docVersion=2, saveSeq=1) with own originEditorSessionKey='key-v1' -> restore MUST refetch key-v2
+    // 2. Minimize -> terminal save completes on server (docVersion=2) WITHOUT delivering WS CLOUD_DOC_UPDATED ->
+    //    restore checks fetchCloudDocState, sees v2 > v1, and refreshes config for key-v2.
     view.rerender(renderPanel(true));
     await waitFor(() => expect(view.getByTestId('office-preview-offloaded')).not.toBeNull());
-    listener!({
-      type: GLOBAL_TASK_MODE_MSG.CLOUD_DOC_UPDATED,
-      docId: 'cdoc_oo_ver',
-      docVersion: 2,
-      saveSeq: 1,
-      contentSha256: 'sha-1b',
-      originEditorSessionKey: 'key-v1',
-    });
+    serverDocVersion = 2;
     view.rerender(renderPanel(false));
     await waitFor(() => expect(createdKeys).toEqual(['key-v1', 'key-v1', 'key-v2']));
     expect(configFetches).toBe(2);
+
+    // 3. If a terminal save races between doc-state check and mount, ONLYOFFICE onRequestRefreshFile refreshes config.
+    serverDocVersion = 3;
+    latestEvents?.onRequestRefreshFile?.();
+    await waitFor(() => expect(createdKeys).toEqual(['key-v1', 'key-v1', 'key-v2', 'key-v3']));
+    expect(configFetches).toBe(3);
   });
 
   it('refreshes ONLYOFFICE key when first version ACK arrives after minimize or remote activeKey changes, while reusing unchanged remote activeKey', async () => {

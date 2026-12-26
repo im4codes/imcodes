@@ -746,6 +746,7 @@ function OnlyOfficeEditorSlot({
   onOnlyOfficeOpened,
   onEditorReady,
   onEditorStateChange,
+  onRequestRefreshFile,
   saveCollaboraOnReleaseRef,
   requestCollaboraSaveRef,
   canCaptureViewportRef,
@@ -768,6 +769,7 @@ function OnlyOfficeEditorSlot({
   onOnlyOfficeOpened?: (info: { mode: 'view' | 'edit'; fileType?: string }) => void;
   onEditorReady?: () => void;
   onEditorStateChange?: (modified: boolean, engine: 'onlyoffice' | 'collabora') => void;
+  onRequestRefreshFile?: () => void;
   saveCollaboraOnReleaseRef: { current: ((editorSessionToken: string) => boolean) | null };
   requestCollaboraSaveRef?: { current: ((opts?: { dontSaveIfUnmodified?: boolean }) => Promise<boolean>) | null };
   canCaptureViewportRef?: { current: (() => boolean) | null };
@@ -801,6 +803,8 @@ function OnlyOfficeEditorSlot({
   onEditorReadyRef.current = onEditorReady;
   const onEditorStateChangeRef = useRef(onEditorStateChange);
   onEditorStateChangeRef.current = onEditorStateChange;
+  const onRequestRefreshFileRef = useRef(onRequestRefreshFile);
+  onRequestRefreshFileRef.current = onRequestRefreshFile;
   const onEditorGenerationChangeRef = useRef(onEditorGenerationChange);
   onEditorGenerationChangeRef.current = onEditorGenerationChange;
   const allocateEditorGenerationRef = useRef(allocateEditorGeneration);
@@ -1788,6 +1792,9 @@ function OnlyOfficeEditorSlot({
         const prevOnDocumentStateChange = typeof existingEvents.onDocumentStateChange === 'function'
           ? (existingEvents.onDocumentStateChange as (...args: unknown[]) => unknown)
           : undefined;
+        const prevOnRequestRefreshFile = typeof existingEvents.onRequestRefreshFile === 'function'
+          ? (existingEvents.onRequestRefreshFile as (...args: unknown[]) => unknown)
+          : undefined;
         const prevOnError = typeof existingEvents.onError === 'function'
           ? (existingEvents.onError as (...args: unknown[]) => unknown)
           : undefined;
@@ -1844,6 +1851,13 @@ function OnlyOfficeEditorSlot({
                   ? evt
                   : Boolean(evt && typeof evt === 'object' ? evt.data : evt);
                 onEditorStateChangeRef.current?.(modified, 'onlyoffice');
+              }
+              return existingResult;
+            },
+            onRequestRefreshFile: (...args: unknown[]) => {
+              const existingResult = prevOnRequestRefreshFile?.(...args);
+              if (!isStaleInstance() && isActiveRef.current) {
+                onRequestRefreshFileRef.current?.();
               }
               return existingResult;
             },
@@ -2006,6 +2020,7 @@ function OnlyOfficeEmbeddedEditor({
   onOnlyOfficeOpened,
   onEditorReady,
   onEditorStateChange,
+  onRequestRefreshFile,
   saveCollaboraOnReleaseRef,
   requestCollaboraSaveRef,
   canCaptureViewportRef,
@@ -2041,6 +2056,7 @@ function OnlyOfficeEmbeddedEditor({
   onOnlyOfficeOpened?: (info: { mode: 'view' | 'edit'; fileType?: string }) => void;
   onEditorReady?: () => void;
   onEditorStateChange?: (modified: boolean, engine: 'onlyoffice' | 'collabora') => void;
+  onRequestRefreshFile?: () => void;
   saveCollaboraOnReleaseRef: { current: ((editorSessionToken: string) => boolean) | null };
   requestCollaboraSaveRef?: { current: ((opts?: { dontSaveIfUnmodified?: boolean }) => Promise<boolean>) | null };
   canCaptureViewportRef?: { current: (() => boolean) | null };
@@ -2450,6 +2466,7 @@ function OnlyOfficeEmbeddedEditor({
                 onOnlyOfficeOpened={onOnlyOfficeOpened}
                 onEditorReady={onEditorReady}
                 onEditorStateChange={onEditorStateChange}
+                onRequestRefreshFile={onRequestRefreshFile}
                 saveCollaboraOnReleaseRef={saveCollaboraOnReleaseRef}
                 requestCollaboraSaveRef={requestCollaboraSaveRef}
                 canCaptureViewportRef={canCaptureViewportRef}
@@ -2873,14 +2890,46 @@ function OfficePreviewDocument({
       }
       setOffloadReady(false);
     };
-    if (isOnlyOfficeSlot && !cloudDocId && serverId && !ooState.forceLocal) {
+    if (isOnlyOfficeSlot && !ooState.forceLocal && (cloudDocId || serverId)) {
       const restoreGen = offloadGenRef.current;
+      const restoreSlotKey = currentSlot.slotKey;
+      const isCurrentRestore = () => (
+        restoreGen === offloadGenRef.current
+        && !isOffloadedRef.current
+        && activeSlotRef.current?.slotKey === restoreSlotKey
+      );
+      if (cloudDocId) {
+        void fetchCloudDocState(cloudDocId, { accountUserId })
+          .then((state) => {
+            if (!isCurrentRestore()) return;
+            loadedRevisionRef.current = {
+              ...loadedRevisionRef.current,
+              docVersion: state.docVersion,
+              saveSeq: state.saveSeq,
+              contentSha256: state.contentSha256,
+            };
+            if (
+              typeof configBaseDocVersionRef.current === 'number'
+              && typeof state.docVersion === 'number'
+              && state.docVersion === configBaseDocVersionRef.current
+            ) {
+              finishRestore();
+              return;
+            }
+            setOoRetryKey((k) => k + 1);
+          })
+          .catch(() => {
+            if (!isCurrentRestore()) return;
+            setOoRetryKey((k) => k + 1);
+          });
+        return;
+      }
       void fetchServerDocState(
-        { serverId, path, shareToken, deviceToken, sessionName },
+        { serverId: serverId!, path, shareToken, deviceToken, sessionName },
         { accountUserId },
       )
         .then((state) => {
-          if (restoreGen !== offloadGenRef.current || isOffloadedRef.current) return;
+          if (!isCurrentRestore()) return;
           loadedRevisionRef.current = {
             ...loadedRevisionRef.current,
             contentSha256: state.contentSha256,
@@ -2893,7 +2942,7 @@ function OfficePreviewDocument({
           setOoRetryKey((k) => k + 1);
         })
         .catch(() => {
-          if (restoreGen !== offloadGenRef.current || isOffloadedRef.current) return;
+          if (!isCurrentRestore()) return;
           setOoRetryKey((k) => k + 1);
         });
       return;
@@ -3813,6 +3862,7 @@ function OfficePreviewDocument({
             }
           }
         }}
+        onRequestRefreshFile={hasRemoteTarget ? triggerReloadLatest : undefined}
         saveCollaboraOnReleaseRef={saveCollaboraOnReleaseRef}
         requestCollaboraSaveRef={requestCollaboraSaveRef}
         canCaptureViewportRef={canCaptureViewportRef}
