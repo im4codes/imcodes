@@ -12,7 +12,7 @@
 
 IM.codes 是一座**自託管、源碼公開、個人完全免費**、零廠商綁定的 **AI Agent IM** 工作台——而且整個產品就是用它自己 **100% 自舉**開發和營運出來的。
 
-**寫程式只是其中一條工作流。** 同一套 **AI 軍團 + 全域任務模式 + 跨機協作 + 遠端控制 + 雲端文件** 閉環，也直接支撐著**多伺服器維運、Office 雲端文件（`DOCX` / `XLSX` / `PPTX`）、定時排程任務、桌面與瀏覽器自動化**。所有記憶、程式碼、文件與工具全部留在你自己的基礎設施中，透過**原生 SDK 與 ACP 協定直連**，開箱即用支援 18+ 主流 AI 引擎自由混用與切換（[Claude Code](https://github.com/anthropics/claude-code)、[Codex](https://github.com/openai/codex)、Antigravity CLI、[Qwen](https://github.com/QwenLM/qwen-agent)、Qoder、GitHub Copilot、Cursor、OpenCode、Grok、Kimi、DeepSeek、Hermes、Pi、Muse Code、CodeBuddy 等）。
+**寫程式只是其中一條工作流。** 同一套 **AI 軍團 + 全域任務模式 + 跨機協作 + 遠端控制 + 雲端文件** 閉環，也直接支撐著**多伺服器維運、Office 雲端文件（`DOCX` / `XLSX` / `PPTX`）、定時排程任務以及 `Remote Computer Use（RCU 遠端 AI 控機）`**。**中立自託管、零廠商鎖定：** 記憶、規範、文件與工具全部留在你自己手裡——任意 AI 廠商一鍵切換就像**換加油站一樣容易**，封號或換更強模型零損失接續。任意一台閒置小電腦或廉價雲主機都能做成 **24×7 AI 機器人**——只要在地球上有網路，給其他裝置裝上**受控節點**即可透過 **Remote Computer Use (RCU)** 隨時遠端控制。透過**原生 SDK 與 ACP 協定直連**，開箱即用支援 18+ 主流 AI 引擎自由混用與切換（[Claude Code](https://github.com/anthropics/claude-code)、[Codex](https://github.com/openai/codex)、Antigravity CLI、[Qwen](https://github.com/QwenLM/qwen-agent)、Qoder、GitHub Copilot、Cursor、OpenCode、Grok、Kimi、DeepSeek、Hermes、Pi、Muse Code、CodeBuddy 等）。
 
 > **說明：** 本文件是繁體中文翻譯版。**英文 README（`../README.md`）是規範版本。** 若內容有出入，以英文版為準。
 
@@ -28,7 +28,7 @@ IM.codes 是一座**自託管、源碼公開、個人完全免費**、零廠商�
 
 <a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/media/02-multi-server-7d-quota-balance.gif"><img src="../landing/media/02-multi-server-7d-quota-balance.gif" alt="多伺服器 7 天額度自動均衡與跨機派活" width="100%" /></a>
 
-### 3. 手機優先遙控：4K 遠端桌面與高速桌面操作
+### 3. 手機優先遙控：4K 遠端桌面與 Remote Computer Use (RCU)
 
 <a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/media/03-phone-first-4k-rd-ocu.gif"><img src="../landing/media/03-phone-first-4k-rd-ocu.gif" alt="手機優先遙控、4K 遠端桌面與高速桌面操作" width="100%" /></a>
 
@@ -43,13 +43,13 @@ IM.codes 是一座**自託管、源碼公開、個人完全免費**、零廠商�
 **解法：** 不同於一次性、用完即忘的拋棄式內建子 Agent，IM.codes 由 **主視窗（Main Window）** 派發可持久化、共用記憶、支援完整對話歷史與雙向互動的一等公民 **子視窗（Sub-Window）**。系統只將最終 `assistant.text` 提煉為結構化 **問題 → 解決方案** 記憶（拒絕噪音日誌），搭配本地多語言向量與伺服器端 `pgvector` 自動召回，並以可見記憶卡片（召回原因、相關度、召回次數、最近使用時間）自動同步至**跨視窗、跨專案、跨伺服器與跨模型供應商**——可選個人雲端同步與工作區級共享上下文。**四級系統級規範身份提示詞**（使用者 / 專案 / 會話 / 任務對，不壓縮、不可忽略），推薦「一個主對話專注一個專案」。支援 **`/handoff`** 秒清上下文無縫交接（比壓縮更快）、**BYOK 一鍵匯入**、對話式安裝 MCP 與 `npx skills add`。Agent 還能直接讀取**跨機聊天紀錄**（支援同專案或跨專案）實現秒級同步與無縫交接，搭配訊息釘選鎖定關鍵決策。
 
 ### 3. 伺服器、Agent 彼此孤立，7 天額度分配不均
-**解法：** 原生跨服 Agent 通訊（**本機視窗用 `imcodes send` CLI**，支援 `--callback` / `--callback-meta` / `--callback-doc` 異步回傳外部系統，`--reply` 僅供內部受管會話；**跨伺服器派活統一走 `collab_send`**）內建熔斷保護，讓不同機器上的 Agent 直接互派評審、建置與修復任務。**7 天額度自動均衡**與可設定的**執行池故障切換**會在觸發限額時自動把任務分流至 18+ 原生 SDK 接入中的其他帳號與模型——徹底告別廠商鎖定；**即使只有一台機器**，也可以開多個系統使用者登入不同帳號，當作多個獨立伺服器節點自動平衡額度。透過 **Script 會話**與內建時區感知 **Cron** 排程任務（`cron_create` / `cron_list` / `cron_update` / `cron_delete` 及 `cron_*_self`），AI 可自主建立/關閉巡檢任務並掛上監督心跳防卡殼，派完任務即可安心休息。
+**解法：** 原生跨服 Agent 通訊（**本機視窗用 `imcodes send` CLI**，支援 `--callback` / `--callback-meta` / `--callback-doc` 異步回傳外部系統，`--reply` 僅供內部受管會話；**跨伺服器派活統一走 `collab_send`**）內建熔斷保護，讓不同機器上的 Agent 直接互派評審、建置與修復任務。**7 天額度自動均衡**與可設定的**執行池故障切換**會在觸發限額時自動把任務分流至 18+ 原生 SDK 接入中的其他帳號與模型——任意廠商一鍵切換像換加油站一樣容易，徹底告別單一廠商鎖定；**即使只有一台機器**，也可以開多個系統使用者登入不同帳號，當作多個獨立伺服器節點自動平衡額度。透過 **Script 會話**與內建時區感知 **Cron** 排程任務（`cron_create` / `cron_list` / `cron_update` / `cron_delete` 及 `cron_*_self`），AI 可自主建立/關閉巡檢任務並掛上監督心跳防卡殼，派完任務即可安心休息。
 
 ### 4. AI 自己批改自己作業，以及多任務在共享測試機上互相踩踏
 **解法：** 推薦省心組合：**Antigravity / Claude 擔任 Brain 主控規劃與決策，Codex 擔任獨立 Auditor 負責挑刺與驗收**——若某位審查者過度保守卡住流程，隨時可臨時切換或替換成其他模型頂上。旗艦 Brain 將目標拆解為有相依關係的簡報與編號 `[ ][ ]` 清單（`pair_create`、`pair_task_update`），在隔離的 **git worktree** 中派發跨廠商 **`Executor × Auditor`** 配對循環，依結構化 `PASS` / `REWORK` 裁決（`pair_verdict`）收斂至測試與 CI 全綠。**共享資源鎖**（`pair_resource_claim`）徹底避免多任務搶佔同一台測試機、GPU 或目錄。中小型任務用 **Pair**，長週期大工程支援 **OpenSpec** 規格驅動，難題可啟動多模型 **Team** 圓桌討論（`audit` / `review` / `discuss` / `brainstorm`，`@@all(config)`），並支援輪次級**監督執行**（`off` / `supervised` / `supervised_audit`）。
 
 ### 5. 跨機甚至跨太平洋同時控制 AI 與電腦
-**解法：** **手機擁有桌面端全部完整功能，就是日常工作的核心，完全可以脫離電腦**——原生 iOS/Android App（生物辨識登入、支援自訂熱詞的串流語音）採手機優先 **3 步優先順序**：**① 一眼看清任務狀態 → ② 即時語音或文字派工 → ③ 一鍵審批拍板與遠端接管**（支援 **iOS 鎖定畫面下拉一鍵「批准推薦」**），與桌面、Web、iPad、**iPhone Duo / 摺疊螢幕**雙螢幕跨展全端即時同步，連 **Apple Watch** 也能查看狀態、收推播提醒並抬手語音派活。內網 Linux、Windows、macOS 機器透過輕量級 Rust 邊緣端（`imcodes-edge`）註冊為**受控節點**——無需公網 IP、VPN 或連接埠轉發。在任意對話輸入 `^` / `^^(nodeId)` 即可執行受限 `exec_remote`、直連/中繼檔案傳輸、**高速 AI 桌面操控** `computer_use_call`——已升級支援**原生系統 UI 樹讀取與多步批次動作**一次下發執行（遠快於傳統單步截圖點擊；基於 Leo 的 [Open Computer Use](https://github.com/iFurySt/open-codex-computer-use) MIT 演進）以及迴環 CDP 瀏覽器自動化。瀏覽器或手機端直接開啟內建免費 **4K 遠端桌面（`AIDesk` / `AIDesk.to`）**，支援觸控手勢、虛擬滑鼠與**最多 16 台**多機桌面牆（截圖展示 4 宮格）。`NAT1–NAT3` 優先直連 P2P，`NAT4` 自動回退中繼。
+**解法：** **手機擁有桌面端全部完整功能，就是日常工作的核心，完全可以脫離電腦**——原生 iOS/Android App（生物辨識登入、支援自訂熱詞的串流語音）採手機優先 **3 步優先順序**：**① 一眼看清任務狀態 → ② 即時語音或文字派工 → ③ 一鍵審批拍板與遠端接管**（支援 **iOS 鎖定畫面下拉一鍵「批准推薦」**），與桌面、Web、iPad、**iPhone Duo / 摺疊螢幕**雙螢幕跨展全端即時同步，連 **Apple Watch** 也能查看狀態、收推播提醒並抬手語音派活。內網 Linux、Windows、macOS 機器透過輕量級 Rust 邊緣端（`imcodes-edge`）註冊為**受控節點**——無需公網 IP、VPN 或連接埠轉發。在任意對話輸入 `^` / `^^(nodeId)` 即可執行受限 `exec_remote`、直連/中繼檔案傳輸、**`Remote Computer Use（RCU 遠端 AI 控機）`** `computer_use_call`——已升級支援**原生系統 UI 樹讀取與多步批次動作**一次下發執行（遠快於傳統單步截圖點擊；基於 Leo 的 [Open Computer Use](https://github.com/iFurySt/open-codex-computer-use) MIT 演進）以及迴環 CDP 瀏覽器自動化。瀏覽器或手機端直接開啟內建免費 **4K 遠端桌面（`AIDesk` / `AIDesk.to`）**，支援觸控手勢、虛擬滑鼠與**最多 16 台**多機桌面牆（截圖展示 4 宮格）。`NAT1–NAT3` 優先直連 P2P，`NAT4` 自動回退中繼。
 
 ### 6. 離開電腦後沒法看程式碼、Git Diff 和 `localhost` 即時預覽
 **解法：** 手機與 Web 端內建完整**檔案瀏覽器與 Git 變更**，支援目錄樹、上傳/下載、聊天內本地圖片縮圖與全螢幕燈箱、彩色 `+新增`/`-刪除` Git Diff、語法高亮預覽、HTML 安全渲染預覽及 5 秒自動更新。透過 **WebSocket 通道 `localhost` 即時預覽**（支援 HMR 熱重載）在任意裝置直接預覽本地開發伺服器——無需公網網域或第三方穿透工具。內建 **TCP 連接埠轉發**（`port_forward_*`）與**一鍵全群 OTA 守護行程升級**。
@@ -65,7 +65,7 @@ IM.codes 是一座**自託管、源碼公開、個人完全免費**、零廠商�
 | **記憶與規則持久性** | 對話壓縮就失憶，換視窗/換模型得重頭貼規則 | 跨機/跨專案/跨廠商 **問題 → 解決方案** 記憶 + **四層抗壓縮持久身份** |
 | **多機通訊與額度利用** | 機器與帳號各自孤立，一台限額另一台空轉 | **本機 `imcodes send` CLI + 跨機 `collab_send`**、**7 天額度自動均衡**、單機多系統使用者拆帳 |
 | **品質把關與並行隔離** | AI 自己批改自己作業，多任務在共享測試機互踩 | 隔離 worktree **`Executor × Auditor`** 循環（推薦 Antigravity/Claude Brain + Codex 審計，可隨時替換）+ 共享資源鎖 |
-| **行動端與遠端控制** | 離電腦就失明，得靠額外遠桌與公網穿透 | 手機優先 3 步閉環 + **Apple Watch**、受控節點、免費 **4K 遠端桌面**、高速桌面操作與 `localhost` 預覽 |
+| **行動端與遠端控制** | 離電腦就失明，得靠額外遠桌與公網穿透 | 手機優先 3 步閉環 + **Apple Watch**、受控節點、免費 **4K 遠端桌面**、**Remote Computer Use (RCU)** 與 `localhost` 預覽 |
 | **文件與非寫程式工作流** | 寫程式、維運與 Office 文件割裂在 5 套工具裡 | **雲端文件（DOCX / XLSX / PPTX）**、Cron、維運告警與寫程式共用同一套 AI 軍團閉環 |
 
 ## 介面截圖

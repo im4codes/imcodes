@@ -10,7 +10,7 @@
 > 하나의 워크벤치에서 모든 모델과 모든 머신을 당신의 지휘 아래에.<br>
 > — IM.codes
 
-IM.codes는 여러 머신에서 5–10개 프로젝트를 병렬로 운영하기 위한 **셀프 호스팅·소스 공개·개인 사용 완전 무료** **AI Agent IM** 워크벤치입니다. 또한 **100% 셀프 부트스트랩**(IM.codes 자체로 개발·테스트·배포)으로 운영됩니다. **코딩은 하나의 워크플로일 뿐입니다.** 서버 운영, Office 클라우드 문서(`DOCX`/`XLSX`/`PPTX`), 예약 작업, AI 데스크톱/브라우저 자동화가 모두 같은 루프에서 동작합니다. 메모리, 코드, 문서, 도구는 모두 내 인프라에 남으며 **네이티브 SDK 및 ACP 프로토콜 직결** 방식으로 18개 이상의 주요 AI 엔진([Claude Code](https://github.com/anthropics/claude-code), [Codex](https://github.com/openai/codex), Antigravity CLI, [Qwen](https://github.com/QwenLM/qwen-agent), Qoder, GitHub Copilot, Cursor, OpenCode, Grok, Kimi, DeepSeek, Hermes, Pi, Muse Code, CodeBuddy 등)를 자유롭게 조합하거나 교체할 수 있습니다.
+IM.codes는 여러 머신에서 5–10개 프로젝트를 병렬로 운영하기 위한 **셀프 호스팅·소스 공개·개인 사용 완전 무료** **AI Agent IM** 워크벤치입니다. 또한 **100% 셀프 부트스트랩**(IM.codes 자체로 개발·테스트·배포)으로 운영됩니다. **코딩은 하나의 워크플로일 뿐입니다.** 서버 운영, Office 클라우드 문서(`DOCX`/`XLSX`/`PPTX`), 예약 작업, **`Remote Computer Use (RCU)`**가 모두 같은 루프에서 동작합니다. **중립·벤더 락인 제로:** 메모리, 규칙, 문서, 도구가 내 인프라에 남아 있어 AI 공급자를 **주유소 바꾸듯 원클릭으로 교체**할 수 있습니다. 미니 PC나 저렴한 VPS를 **24×7 AI 로봇**으로 만들고, 지구 어디에 있든 대상 기기에 **제어 노드**만 설치하면 **Remote Computer Use (RCU)**로 원격 제어할 수 있습니다. **네이티브 SDK 및 ACP 프로토콜 직결** 방식으로 18개 이상의 주요 AI 엔진([Claude Code](https://github.com/anthropics/claude-code), [Codex](https://github.com/openai/codex), Antigravity CLI, [Qwen](https://github.com/QwenLM/qwen-agent), Qoder, GitHub Copilot, Cursor, OpenCode, Grok, Kimi, DeepSeek, Hermes, Pi, Muse Code, CodeBuddy 등)를 자유롭게 조합하거나 교체할 수 있습니다.
 
 > **안내:** 이 문서는 한국어 번역본입니다. **영문 README(`../README.md`)가 정본입니다.** 차이가 있는 경우 영문판이 우선합니다.
 
@@ -34,9 +34,9 @@ IM.codes는 여러 머신에서 5–10개 프로젝트를 병렬로 운영하기
 <a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/media/02-multi-server-7d-quota-balance.gif"><img src="../landing/media/02-multi-server-7d-quota-balance.gif" width="100%" alt="멀티 서버 7일 쿼터 자동 균형 분산" /></a>
 </p>
 
-### 03 · 모바일 우선 컨트롤 센터: 대화·작업 → 지시·승인 → 4K 원격 데스크톱
+### 03 · 모바일 우선 컨트롤 센터: 대화·작업 → Remote Computer Use (RCU) → 4K 원격 데스크톱
 
-자리를 완전히 비워도: (1) 모든 머신의 대화·작업을 한눈에 확인, (2) 어디서나 지시와 승인, (3) 실제 GUI가 필요할 때만 내장 무료 **4K 원격 데스크톱(`AIDesk`)**을 즉시 열 수 있습니다.
+자리를 완전히 비워도: (1) 모든 머신의 대화·작업을 한눈에 확인, (2) 어디서나 지시와 **Remote Computer Use (RCU)** 실행, (3) 실제 GUI가 필요할 때만 내장 무료 **4K 원격 데스크톱(`AIDesk`)**을 즉시 열 수 있습니다.
 
 <p>
 <a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/media/03-phone-first-4k-rd-ocu.gif"><img src="../landing/media/03-phone-first-4k-rd-ocu.gif" width="100%" alt="모바일 우선 컨트롤 센터: 대화·작업, 지시·승인, 4K 원격 데스크톱" /></a>
@@ -53,13 +53,13 @@ IM.codes는 여러 머신에서 5–10개 프로젝트를 병렬로 운영하기
 **해결책:** 최종 `assistant.text`만 구조화된 **문제 → 해결책** 메모리로 추출하고(로그 스팸 제외), 로컬 다국어 임베딩과 서버 `pgvector`로 자동 회상합니다. **메인/서브 창·프로젝트·서버·모델 공급자 간 자동 동기화**(선택적 클라우드 동기화 및 워크스페이스 공유 컨텍스트)와 **4계층 시스템급 영구 아이덴티티**(사용자 / 프로젝트 / 세션 / 페어 — 압축되거나 무시되지 않음, 프로젝트당 메인 창 1개 운영 권장), 압축보다 빠른 **`/handoff`**, **BYOK 원클릭 가져오기**, 채팅형 MCP 설치 및 `npx skills add`, **크로스 머신 채팅 기록 열람**, 메시지 고정으로 끊김 없이 인수인계합니다.
 
 ### 3. 고립된 서버와 에이전트, 불균형한 7일 쿼터
-**해결책:** 로컬과 원격을 네이티브 통합: **`imcodes send`**는 **로컬 머신**의 임의 창으로 메시지를 보내며 `--callback` / `--callback-meta` / `--callback-doc`으로 외부 비동기 콜백을 지원합니다(`--reply`는 내부 관리 세션 전용). 서버 간 통신에는 **`collab_send`**를 사용합니다(서킷 브레이커 내장). **7일 쿼터 자동 분산**과 **Execution Pool 페일오버**가 18개 이상의 네이티브 SDK로 자동 분산하며, **머신 1대**에서도 여러 OS 사용자로 다른 계정에 로그인해 분산할 수 있습니다. **Script 세션**과 자율 **Cron**(`cron_create` / `cron_list` / `cron_update` / `cron_delete`, `cron_*_self`) 감독 하트비트로 작업을 걸고 편히 쉴 수 있습니다.
+**해결책:** 로컬과 원격을 네이티브 통합: **`imcodes send`**는 **로컬 머신**의 임의 창으로 메시지를 보내며 `--callback` / `--callback-meta` / `--callback-doc`으로 외부 비동기 콜백을 지원합니다(`--reply`는 내부 관리 세션 전용). 서버 간 통신에는 **`collab_send`**를 사용합니다(서킷 브레이커 내장). **7일 쿼터 자동 분산**과 **Execution Pool 페일오버**가 18개 이상의 네이티브 SDK로 자동 분산하며(주유소 바꾸듯 공급자 즉시 교체, 락인 제로), **머신 1대**에서도 여러 OS 사용자로 다른 계정에 로그인해 분산할 수 있습니다. **Script 세션**과 자율 **Cron**(`cron_create` / `cron_list` / `cron_update` / `cron_delete`, `cron_*_self`) 감독 하트비트로 작업을 걸고 편히 쉴 수 있습니다.
 
 ### 4. AI의 셀프 채점과 공유 테스트 머신 충돌
 **해결책:** 플래그십 Brain이 목표를 의존성 브리프와 번호 체크리스트(`[ ][ ]`, `pair_create`, `pair_task_update`)로 분해하고, 격리된 **git worktree**에서 크로스 벤더 **`Executor × Auditor`** 페어가 테스트와 CI가 통과할 때까지 `PASS` / `REWORK`(`pair_verdict`)로 수렴합니다. **추천 편안한 조합:** 플래그십 Brain(**Antigravity** 또는 **Claude**) + 독립 감사 **Codex**(과도하게 보수적이라 막히면 Brain이 임시 교체 가능) — 목표를 말하고 커피 한 잔 하면 자동으로 수렴됩니다. **공유 리소스 락**(`pair_resource_claim`), 중소 작업은 **Pair**, 장기 대형 프로젝트는 **OpenSpec** 사양 주도 워크플로, 까다로운 문제는 멀티 모델 **Team** 원탁 토론(`audit` / `review` / `discuss` / `brainstorm`, `@@all(config)`) 및 **감독 실행**(`off` / `supervised` / `supervised_audit`)을 제공합니다.
 
 ### 5. 태평양 건너편에서도 여러 머신의 AI와 PC를 동시에 제어
-**해결책:** **데스크톱의 모든 기능을 스마트폰에 그대로 — PC 없이도 완벽히 일할 수 있습니다:** **(1)** 모든 머신의 대화·작업을 한눈에 확인, **(2)** 음성/텍스트 지시 및 **iOS 잠금 화면 내리기 ‘권장 승인’**, **(3)** 필요할 때만 내장 무료 **4K 원격 데스크톱(`AIDesk` / `AIDesk.to`)**을 열어 터치·가상 마우스·**최대 16대** 데스크톱 월을 사용하세요. 데스크톱, 웹, iPad, **iPhone Duo / 폴더블**과 실시간 동기화되며 **Apple Watch**에서도 미읽음·알림·음성 지시가 가능합니다. NAT 뒤 머신은 경량 Rust `imcodes-edge`로 **제어 노드** 등록(공인 IP·VPN 불필요). `^` / `^^(nodeId)`로 `exec_remote`, 파일 전송, `computer_use_call`(**OS 네이티브 UI 트리 + 다단계 일괄 실행**; Leo의 [Open Computer Use](https://github.com/iFurySt/open-codex-computer-use), MIT 기반), CDP 브라우저 자동화를 실행합니다(`NAT1–NAT3` 직결 P2P, `NAT4` 릴레이).
+**해결책:** **데스크톱의 모든 기능을 스마트폰에 그대로 — PC 없이도 완벽히 일할 수 있습니다:** **(1)** 모든 머신의 대화·작업을 한눈에 확인, **(2)** 음성/텍스트 지시 및 **iOS 잠금 화면 내리기 ‘권장 승인’**, **(3)** 필요할 때만 내장 무료 **4K 원격 데스크톱(`AIDesk` / `AIDesk.to`)**을 열어 터치·가상 마우스·**최대 16대** 데스크톱 월을 사용하세요. 데스크톱, 웹, iPad, **iPhone Duo / 폴더블**과 실시간 동기화되며 **Apple Watch**에서도 미읽음·알림·음성 지시가 가능합니다. NAT 뒤 머신은 경량 Rust `imcodes-edge`로 **제어 노드** 등록(공인 IP·VPN 불필요). `^` / `^^(nodeId)`로 `exec_remote`, 파일 전송, **`Remote Computer Use (RCU)`** `computer_use_call`(**OS 네이티브 UI 트리 + 다단계 일괄 실행**; Leo의 [Open Computer Use](https://github.com/iFurySt/open-codex-computer-use), MIT 기반), CDP 브라우저 자동화를 실행합니다(`NAT1–NAT3` 직결 P2P, `NAT4` 릴레이).
 
 ### 6. 자리 비우면 코드, Git Diff, `localhost` 미리보기를 볼 수 없음
 **해결책:** 모바일·웹 **파일 브라우저 & Git 변경**이 트리 탐색, 업로드/다운로드, 인라인 이미지 라이트박스, 컬러 `+추가`/`-삭제` diff, 구문 강조, 안전한 HTML 미리보기, 5초 자동 새로고침을 제공합니다. **WebSocket 터널 `localhost` 실시간 미리보기**는 외부 터널 없이 HMR/핫 리로드를 지원하며, **TCP 포트 포워딩**(`port_forward_*`)과 **원클릭 전체 OTA 데몬 업그레이드**도 내장되어 있습니다.
@@ -76,7 +76,7 @@ IM.codes는 여러 머신에서 5–10개 프로젝트를 병렬로 운영하기
 | **서브 에이전트** | 기억 상실 일회용 블랙박스 | 메인 창이 생성/재사용하는 **메모리 공유 1급 서브 창** + 4계층 아이덴티티 |
 | **쿼터·장애** | 한 계정 소진 시 멈춤, 다른 머신은 유휴 | **7일 쿼터 자동 분산** (한 머신의 여러 OS 사용자 포함) |
 | **품질·감사** | AI 셀프 채점으로 버그 유입 | 크로스 벤더 **`Executor × Auditor`** P0 루프(Antigravity/Claude + Codex) |
-| **외근·이동 중** | 책상에 묶이거나 VPN·유료 원격툴 씨름 | **모바일 우선**: (1) 대화·작업 → (2) 지시·승인 → (3) 무료 **4K 원격(`AIDesk`)** + Apple Watch |
+| **외근·이동 중** | 책상에 묶이거나 VPN·유료 원격툴 씨름 | **모바일 우선**: (1) 대화·작업 → (2) 지시·승인 → (3) 무료 **4K 원격(`AIDesk`)** + **Remote Computer Use (RCU)** + Apple Watch |
 
 ## 스크린샷
 

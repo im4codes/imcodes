@@ -6498,10 +6498,10 @@
         "tip_3": "Desactiva o revoca tokens de nodos al instante desde Ajustes."
       },
       "remoteDesktopOcu": {
-        "pill": "Escritorio y OCU",
-        "title": "Escritorio remoto y OCU",
+        "pill": "Escritorio y RCU",
+        "title": "Escritorio remoto y RCU (Remote Computer Use)",
         "tagline": "Automatización de GUI/navegador y control manual inmediato.",
-        "summary": "Los agentes operan interfaces y navegadores CDP mediante OCU, mientras tú puedes supervisar o tomar el control desde Escritorio remoto y el muro multi-nodo.",
+        "summary": "Los agentes operan interfaces y navegadores CDP mediante Remote Computer Use (RCU), mientras tú puedes supervisar o tomar el control desde Escritorio remoto y el muro multi-nodo.",
         "tip_1": "Alterna entre modo Solo ver y modo Control cuando lo necesites.",
         "tip_2": "Usa instantáneas CDP en navegador para inspeccionar el DOM rápido.",
         "tip_3": "Mantén activas las alertas de seguridad de escritorio remoto."

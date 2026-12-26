@@ -12,7 +12,7 @@
 
 IM.codes は、**セルフホスト・ソース公開・個人利用は完全無料**、ベンダーロックインなしの **AI Agent IM** ワークベンチです。しかもこのプロダクト自体が、IM.codes 自身によって **100% セルフブートストラップ**で開発・運用されています。
 
-**コーディングは数あるワークフローのひとつにすぎません。** 同じ **AI 部隊・グローバルタスクモード・クロスサーバー連携・リモート制御・Cloud Docs** のループ上で、**サーバー運用、Office クラウド文書（`DOCX` / `XLSX` / `PPTX`）、定期 Cron ジョブ、デスクトップ / ブラウザ自動化**までそのまま動きます。メモリ、コード、ドキュメント、ツールはすべて自分のインフラに残り、**ネイティブ SDK / ACP プロトコル直結**で 18 以上の主要 AI エンジン（[Claude Code](https://github.com/anthropics/claude-code)、[Codex](https://github.com/openai/codex)、Antigravity CLI、[Qwen](https://github.com/QwenLM/qwen-agent)、Qoder、GitHub Copilot、Cursor、OpenCode、Grok、Kimi、DeepSeek、Hermes、Pi、Muse Code、CodeBuddy など）を自由に切り替えられます。
+**コーディングは数あるワークフローのひとつにすぎません。** 同じ **AI 部隊・グローバルタスクモード・クロスサーバー連携・リモート制御・Cloud Docs** のループ上で、**サーバー運用、Office クラウド文書（`DOCX` / `XLSX` / `PPTX`）、定期 Cron ジョブ、`Remote Computer Use (RCU)`** までそのまま動きます。**中立・ベンダーロックインゼロ：** メモリ・ルール・文書・ツールは自分のインフラに残り、AI プロバイダーは**ガソリンスタンドを変えるようにワンクリックで切替可能**。使っていないミニ PC や安価な VPS が **24×7 AI ロボット**になり、地球上のどこにあっても対象端末に**管理ノード**を入れれば **Remote Computer Use (RCU)** で遠隔操作できます。**ネイティブ SDK / ACP プロトコル直結**で 18 以上の主要 AI エンジン（[Claude Code](https://github.com/anthropics/claude-code)、[Codex](https://github.com/openai/codex)、Antigravity CLI、[Qwen](https://github.com/QwenLM/qwen-agent)、Qoder、GitHub Copilot、Cursor、OpenCode、Grok、Kimi、DeepSeek、Hermes、Pi、Muse Code、CodeBuddy など）を自由に切り替えられます。
 
 > **注記:** 本ファイルは日本語翻訳版です。**英語 README（`../README.md`）が正本です。** 差異がある場合は英語版が優先されます。
 
@@ -28,7 +28,7 @@ IM.codes は、**セルフホスト・ソース公開・個人利用は完全無
 
 <a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/media/02-multi-server-7d-quota-balance.gif"><img src="../landing/media/02-multi-server-7d-quota-balance.gif" alt="マルチサーバー 7 日間クォータ自動分散とクロス機ディスパッチ" width="100%" /></a>
 
-### 3. スマホ優先の遠隔操縦：4K リモートデスクトップと高速デスクトップ操作
+### 3. スマホ優先の遠隔操縦：4K リモートデスクトップと Remote Computer Use (RCU)
 
 <a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/media/03-phone-first-4k-rd-ocu.gif"><img src="../landing/media/03-phone-first-4k-rd-ocu.gif" alt="スマホ優先の遠隔操縦、4K リモートデスクトップと高速デスクトップ操作" width="100%" /></a>
 
@@ -43,13 +43,13 @@ IM.codes は、**セルフホスト・ソース公開・個人利用は完全無
 **解決策:** 記憶を捨てて消える使い捨ての内蔵サブエージェントとは異なり、IM.codes では **メインウィンドウ（Main Window）** が記憶を共有し永続履歴と双方向対話を持つファーストクラスの **サブウィンドウ（Sub-Window）** を起動します。最終出力 `assistant.text` のみを構造化された**課題 → 解決策**メモリとして抽出し（ノイズログは除外）、ローカル多言語埋め込みとサーバー側 `pgvector` で自動想起します。想起理由・スコア・利用回数・最終利用日時を可視カードで表示し、**ウィンドウ・プロジェクト・サーバー・モデルプロバイダーを横断して自動同期**（任意のクラウド同期・ワークスペース共有コンテキスト対応）。**4 階層のシステム級アイデンティティ**（ユーザー / プロジェクト / セッション / ペア、圧縮も無視もされないルール）と「1 プロジェクト 1 メイン窓口」を推奨。圧縮より速い **`/handoff`**、**BYOK ワンクリック取込**、チャットからの MCP 導入と `npx skills add` に対応し、**クロスサーバーのチャット履歴参照**（同一プロジェクト/別プロジェクト）とメッセージのピン留めにより引き継ぎも一瞬です。
 
 ### 3. サーバーとエージェントの孤立、偏った 7 日間クォータ
-**解決策:** サーキットブレーカー付きのネイティブ通信（**ローカルマシン向けは `imcodes send` CLI**、`--callback` / `--callback-meta` / `--callback-doc` で外部非同期コールバック対応、`--reply` は内部管理セッション専用。**サーバー間連携は `collab_send`**）により、エージェント同士が直接レビューや修正を依頼できます。**7 日間クォータ自動分散**と **Execution Pool フェイルオーバー**が、制限到達時に 18 以上のネイティブ SDK へ自動で振り分けます。**1 台のマシン**でも複数の OS ユーザーで別アカウントにログインすれば、独立した複数サーバーとしてクォータを自動分散できます。**Script セッション**と自律 **Cron**（`cron_create` / `cron_list` / `cron_update` / `cron_delete`、`cron_*_self`）で監視ハートビートを自動付与し、タスクを投げたまま安心して休めます。
+**解決策:** サーキットブレーカー付きのネイティブ通信（**ローカルマシン向けは `imcodes send` CLI**、`--callback` / `--callback-meta` / `--callback-doc` で外部非同期コールバック対応、`--reply` は内部管理セッション専用。**サーバー間連携は `collab_send`**）により、エージェント同士が直接レビューや修正を依頼できます。**7 日間クォータ自動分散**と **Execution Pool フェイルオーバー**が、制限到達時に 18 以上のネイティブ SDK へ自動で振り分けます（ガソリンスタンド感覚でプロバイダーを即座に切替可能）。**1 台のマシン**でも複数の OS ユーザーで別アカウントにログインすれば、独立した複数サーバーとしてクォータを自動分散できます。**Script セッション**と自律 **Cron**（`cron_create` / `cron_list` / `cron_update` / `cron_delete`、`cron_*_self`）で監視ハートビートを自動付与し、タスクを投げたまま安心して休めます。
 
 ### 4. AI が自分の課題を自己採点し、共有テスト機で衝突する
 **解決策:** おすすめの手軽な構成は、**Antigravity / Claude を Brain（司令塔）に据え、Codex を独立 Auditor（監査役）に置く組み合わせ**です。もし監査側が過度に保守的になって進行を止めた場合は、いつでも一時的に別モデルへ交代・差し替えできます。旗艦 Brain が目標を依存関係付きブリーフと番号付き `[ ][ ]` チェックリスト（`pair_create`、`pair_task_update`）に分解し、隔離された **git worktree** 上でクロスベンダーの **`Executor × Auditor`** ペアがテストと CI が通るまで `PASS` / `REWORK`（`pair_verdict`）で収束します。**共有リソースロック**（`pair_resource_claim`）が検証 VM・GPU・ディレクトリの衝突を防止。中小タスクは **Pair**、長期大規模開発は **OpenSpec** 仕様駆動、難題は複数モデルの **Team** 円卓議論（`audit` / `review` / `discuss` / `brainstorm`、`@@all(config)`）とターン単位の**監視実行**（`off` / `supervised` / `supervised_audit`）に対応。
 
 ### 5. 太平洋を挟んでも、複数マシンの AI と PC を同時に操縦したい
-**解決策:** **スマホにデスクトップの全機能をそのまま搭載。PC を持ち歩かなくても完結します。**ネイティブ iOS/Android アプリはスマホ優先の **3 ステップ導線**を採用：**① 一目で状況把握 → ② 音声やテキストで即座に指示 → ③ iOS ロック画面の引き下げ「推奨を承認」＆リモート引き継ぎ**。デスクトップ、Web、iPad、**iPhone Duo / 折りたたみ**2 画面とリアルタイム同期し、**Apple Watch** でも状態確認・プッシュ通知・手首からの音声指示ができます。NAT 配下の Linux / Windows / macOS は軽量 Rust バイナリ `imcodes-edge` で**管理ノード**として登録（パブリック IP・VPN・ポート開放不要）。`^` / `^^(nodeId)` からスコープ付き `exec_remote`、ファイル転送、`computer_use_call` による**高速 AI デスクトップ操作**（**OS ネイティブ UI ツリー解析＋マルチステップ一括実行**へ進化し、遅い単発スクショ操作を大幅高速化；Leo 氏の [Open Computer Use](https://github.com/iFurySt/open-codex-computer-use)、MIT を基盤に拡張）、ループバック CDP ブラウザ自動化を実行可能。内蔵の無料 **4K リモートデスクトップ（`AIDesk` / `AIDesk.to`）** では、タッチ操作・仮想マウス・**最大 16 台**のデスクトップウォール（スクショは 4 分割）を利用でき、`NAT1–NAT3` は直接 P2P、`NAT4` はリレーへ自動フォールバックします。
+**解決策:** **スマホにデスクトップの全機能をそのまま搭載。PC を持ち歩かなくても完結します。**ネイティブ iOS/Android アプリはスマホ優先の **3 ステップ導線**を採用：**① 一目で状況把握 → ② 音声やテキストで即座に指示 → ③ iOS ロック画面の引き下げ「推奨を承認」＆リモート引き継ぎ**。デスクトップ、Web、iPad、**iPhone Duo / 折りたたみ**2 画面とリアルタイム同期し、**Apple Watch** でも状態確認・プッシュ通知・手首からの音声指示ができます。NAT 配下の Linux / Windows / macOS は軽量 Rust バイナリ `imcodes-edge` で**管理ノード**として登録（パブリック IP・VPN・ポート開放不要）。`^` / `^^(nodeId)` からスコープ付き `exec_remote`、ファイル転送、`computer_use_call` による **`Remote Computer Use (RCU)`**（**OS ネイティブ UI ツリー解析＋マルチステップ一括実行**へ進化し、遅い単発スクショ操作を大幅高速化；Leo 氏の [Open Computer Use](https://github.com/iFurySt/open-codex-computer-use)、MIT を基盤に拡張）、ループバック CDP ブラウザ自動化を実行可能。内蔵の無料 **4K リモートデスクトップ（`AIDesk` / `AIDesk.to`）** では、タッチ操作・仮想マウス・**最大 16 台**のデスクトップウォール（スクショは 4 分割）を利用でき、`NAT1–NAT3` は直接 P2P、`NAT4` はリレーへ自動フォールバックします。
 
 ### 6. 外出先からコード・Git Diff・`localhost` プレビューを確認できない
 **解決策:** モバイルと Web の**ファイルブラウザ & Git 変更**はツリー表示、アップロード/ダウンロード、チャット内の画像サムネイル・ライトボックス、カラーの `+追加`/`-削除` diff、シンタックスハイライト、HTML 安全プレビュー、5 秒自動更新に対応。**WebSocket トンネル経由の `localhost` ライブプレビュー**は HMR/ホットリロードに対応し、外部トンネル不要です。**TCP ポートフォワーディング**（`port_forward_*`）と**ワンクリック一括 OTA 更新**も備えます。
@@ -65,7 +65,7 @@ IM.codes は、**セルフホスト・ソース公開・個人利用は完全無
 | **記憶とルールの持続性** | 圧縮のたびに忘れ、窓やモデルを変えるたび再説明 | クロス機/クロスプロジェクト/クロスベンダーの**課題 → 解決策**メモリ＋**4 層圧縮耐性アイデンティティ** |
 | **マルチ機連携とクォータ** | マシンもアカウントも孤立し、片方が制限中にもう片方が遊休 | **ローカル `imcodes send` CLI＋クロスサーバー `collab_send`**、**7 日間クォータ自動分散**、1 台で複数 OS ユーザー運用 |
 | **品質保証と並列分離** | AI が自己採点し、共有テスト機で互いに上書き衝突 | 隔離 worktree の **`Executor × Auditor`** ループ（Antigravity/Claude Brain + Codex 監査、一時差し替え可）＋共有リソースロック |
-| **モバイルと遠隔制御** | 外出先では手詰まり、別ツールの遠隔操作や公開ポートが必須 | スマホ優先 3 ステップ＋**Apple Watch**、管理ノード、無料 **4K リモートデスクトップ**、高速操作、`localhost` プレビュー |
+| **モバイルと遠隔制御** | 外出先では手詰まり、別ツールの遠隔操作や公開ポートが必須 | スマホ優先 3 ステップ＋**Apple Watch**、管理ノード、無料 **4K リモートデスクトップ**、**Remote Computer Use (RCU)**、`localhost` プレビュー |
 | **文書と非コード業務** | 開発・運用・Office 文書が別々のツールに分断 | **Cloud Docs（DOCX/XLSX/PPTX）**、Cron、運用アラートを開発と同じ AI 部隊ループで統一 |
 
 ## スクリーンショット

@@ -6498,10 +6498,10 @@
         "tip_3": "Disable or revoke any node token immediately from Controlled Nodes."
       },
       "remoteDesktopOcu": {
-        "pill": "Desktop & OCU",
-        "title": "Remote Desktop & Browser OCU",
+        "pill": "Desktop & RCU",
+        "title": "Remote Desktop & RCU (Remote Computer Use)",
         "tagline": "Operate Windows desktops, multi-node Wall, and headless browsers.",
-        "summary": "Agents automate GUIs and CDP browsers via Open Computer Use (`OCU`), while you can inspect or take over desktops via Remote Desktop and Wall.",
+        "summary": "Agents automate GUIs and CDP browsers via Remote Computer Use (`RCU`, building on Open Computer Use), while you can inspect or take over desktops via Remote Desktop and Wall.",
         "tip_1": "Switch between View mode and interactive Control mode anytime.",
         "tip_2": "Prefer CDP browser snapshots for fast DOM inspection.",
         "tip_3": "Keep Remote Desktop security alerts enabled in push settings."

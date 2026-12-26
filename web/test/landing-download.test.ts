@@ -598,4 +598,52 @@ describe('landing/index.html Liquid Glass UI, IM.codes pain-point narrative & de
 
     dom.window.close();
   });
+
+  it('uses RCU (Remote Computer Use) instead of OCU across landing/index.html, all 7 READMEs, and all 7 web locale JSON files', () => {
+    const repoRoot = resolve(__dirname, '../..');
+    // 1. landing/index.html: no visible OCU outside preserved media filename; Hero & Pain #5 highlight RCU
+    const landingWithoutMedia = landingHtml.replaceAll('03-phone-first-4k-rd-ocu.mp4', '');
+    expect(landingWithoutMedia).not.toMatch(/\bOCU\b/);
+
+    const dom = bootLanding({
+      userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36',
+      platform: 'Linux x86_64',
+    });
+    const doc = dom.window.document;
+    const heroText = doc.querySelector('.hero')?.textContent ?? '';
+    expect(heroText).toContain('Remote Computer Use');
+    expect(heroText).toContain('RCU');
+    expect(heroText.toLowerCase()).toContain('gas station');
+    expect(heroText).toContain('24/7 AI robot');
+    const pain5Text = doc.querySelectorAll('#pillars .pillar-card')[4]?.textContent ?? '';
+    expect(pain5Text).toContain('Remote Computer Use');
+    expect(pain5Text).toContain('RCU');
+    dom.window.close();
+
+    // 2. All 7 READMEs: no OCU outside preserved .gif filename; every README highlights Remote Computer Use + RCU
+    const readmeFiles = [
+      'README.md',
+      'README.i18n/README.zh-CN.md',
+      'README.i18n/README.zh-TW.md',
+      'README.i18n/README.es.md',
+      'README.i18n/README.ru.md',
+      'README.i18n/README.ja.md',
+      'README.i18n/README.ko.md',
+    ];
+    for (const rel of readmeFiles) {
+      const content = readFileSync(resolve(repoRoot, rel), 'utf8');
+      expect(content.replaceAll('03-phone-first-4k-rd-ocu.gif', ''), `${rel} still contains OCU`).not.toMatch(/\bOCU\b/);
+      expect(content, `${rel} missing Remote Computer Use`).toContain('Remote Computer Use');
+      expect(content, `${rel} missing RCU`).toContain('RCU');
+    }
+
+    // 3. All 7 web/src/i18n/locales/*.json: valid JSON and zero OCU
+    const localeFiles = ['en', 'zh-CN', 'zh-TW', 'es', 'ru', 'ja', 'ko'];
+    for (const loc of localeFiles) {
+      const rel = `web/src/i18n/locales/${loc}.json`;
+      const raw = readFileSync(resolve(repoRoot, rel), 'utf8');
+      JSON.parse(raw);
+      expect(raw, `${rel} still contains OCU`).not.toMatch(/\bOCU\b/);
+    }
+  });
 });

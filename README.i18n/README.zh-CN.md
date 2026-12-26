@@ -10,7 +10,7 @@
 > 一个工作台，所有模型与机器尽在掌握。<br>
 > — IM.codes
 
-IM.codes 是一座**自托管、源码公开、个人使用完全免费**的 **AI Agent IM** 工作台，专为同时推进 5–10 个并行项目、管理多台机器打造——并且 **100% 自举研发**（由 IM.codes 自己构建、测试并持续交付）。**编程只是其中一个工作流：** 服务器运维、Office 云文档（`DOCX`/`XLSX`/`PPTX`）、定时任务以及 AI 桌面/浏览器自动化全部跑在同一个闭环里。记忆、代码、文档与工具全部留在你自己的基础设施里，通过**原生 SDK 与 ACP 协议直连**，开箱即用支持 18+ 主流 AI 引擎自由混用与切换（[Claude Code](https://github.com/anthropics/claude-code)、[Codex](https://github.com/openai/codex)、Antigravity CLI、[Qwen](https://github.com/QwenLM/qwen-agent)、Qoder、GitHub Copilot、Cursor、OpenCode、Grok、Kimi、DeepSeek、Hermes、Pi、Muse Code、CodeBuddy 等）。
+IM.codes 是一座**自托管、源码公开、个人使用完全免费**的 **AI Agent IM** 工作台，专为同时推进 5–10 个并行项目、管理多台机器打造——并且 **100% 自举研发**（由 IM.codes 自己构建、测试并持续交付）。**编程只是其中一个工作流：** 服务器运维、Office 云文档（`DOCX`/`XLSX`/`PPTX`）、定时任务以及 **`Remote Computer Use（RCU 远程 AI 控机）`** 全部跑在同一个闭环里。**中立自部署、零厂商锁定：** 记忆、规范、文档与工具全部留在你自己手里——任意 AI 厂商一键切换就像**换加油站一样容易**，封号或换更强模型零损失接续。手头任意一台闲置小电脑或廉价云主机都能做成 **24×7 AI 机器人**——只要在地球上有网，给其他设备装上**受控节点**即可通过 **Remote Computer Use (RCU)** 随时远程控制。通过**原生 SDK 与 ACP 协议直连**，开箱即用支持 18+ 主流 AI 引擎自由混用与切换（[Claude Code](https://github.com/anthropics/claude-code)、[Codex](https://github.com/openai/codex)、Antigravity CLI、[Qwen](https://github.com/QwenLM/qwen-agent)、Qoder、GitHub Copilot、Cursor、OpenCode、Grok、Kimi、DeepSeek、Hermes、Pi、Muse Code、CodeBuddy 等）。
 
 > **说明：** 本文件是简体中文翻译版。**英文 README（`../README.md`）是规范版本。** 若内容有出入，以英文版为准。
 
@@ -34,9 +34,9 @@ IM.codes 是一座**自托管、源码公开、个人使用完全免费**的 **A
 <a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/media/02-multi-server-7d-quota-balance.gif"><img src="../landing/media/02-multi-server-7d-quota-balance.gif" width="100%" alt="多服务器 7 天额度自动均衡" /></a>
 </p>
 
-### 03 · 手机优先指挥中心：看对话与任务 → 派活审批 → 按需开 4K 远桌
+### 03 · 手机优先指挥中心：看对话与任务 → Remote Computer Use (RCU) → 4K 远桌
 
-彻底摆脱工位束缚：(1) 一眼看完所有机器上的全部对话与任务，(2) 随时随地派活与审批拍板，(3) 需要人工操作真机界面时按需拉起内建免费 4K 远程桌面（`AIDesk`）。
+彻底摆脱工位束缚：(1) 一眼看完所有机器上的全部对话与任务，(2) 随时随地派活并调用 **Remote Computer Use（RCU 远程 AI 控机）**，(3) 需要人工操作真机界面时按需拉起内建免费 4K 远程桌面（`AIDesk`）。
 
 <p>
 <a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/media/03-phone-first-4k-rd-ocu.gif"><img src="../landing/media/03-phone-first-4k-rd-ocu.gif" width="100%" alt="手机优先指挥中心：看对话与任务、派活审批、4K 远程桌面" /></a>
@@ -53,13 +53,13 @@ IM.codes 是一座**自托管、源码公开、个人使用完全免费**的 **A
 **解法：** IM.codes 只将最终 `assistant.text` 提炼为结构化 **问题 → 解决方案** 记忆（拒绝噪音日志），配合本地多语言向量与服务端 `pgvector` 自动召回，并以可见记忆卡片（召回原因、相关度、召回次数、最近使用时间）自动同步到**主窗口、子窗口、跨项目、跨服务器与跨模型供应商**——可选个人云端同步与工作区级共享上下文。**四级系统级规范身份提示词**（用户 / 项目 / 会话 / 任务对，不压缩、不可忽略），推荐“一个主对话专注一个项目”。支持 **`/handoff`** 秒清上下文无缝交接（比压缩更快）、**BYOK 一键导入**、对话式安装 MCP 与 `npx skills add`。Agent 还能直接读取**跨机聊天记录**（支持同项目或跨项目）实现秒级同步与无缝交接，配合消息置顶锁定关键决策。
 
 ### 3. 服务器、Agent 彼此孤立，7 天额度分配不均
-**解法：** 原生打通本机与跨服协作：**`imcodes send`** 用于向**本机**任意窗口派发消息，支持 `--callback` / `--callback-meta` / `--callback-doc` 异步回调外部系统（`--reply` 仅用于内部受管会话），跨服务器通信则通过 **`collab_send`** 完成——内置熔断保护，让不同机器上的 Agent 直接互派评审、构建与修复任务。**7 天额度自动均衡**与可配置的**执行池故障切换**会在触发限额时自动把任务分流到 18+ 原生 SDK 接入中的其他账号与模型——彻底告别厂商锁定；**即使只有一台机器**，也可以开多个系统用户登录不同账号，当作多个独立服务器节点自动平衡额度。配合 **Script 会话**与内建时区感知 **Cron** 定时任务（`cron_create` / `cron_list` / `cron_update` / `cron_delete` 及 `cron_*_self`）：AI 可自主创建/关闭巡检任务，多阶段长任务自动挂监督心跳防卡壳，发完任务即可放心去睡觉。
+**解法：** 原生打通本机与跨服协作：**`imcodes send`** 用于向**本机**任意窗口派发消息，支持 `--callback` / `--callback-meta` / `--callback-doc` 异步回调外部系统（`--reply` 仅用于内部受管会话），跨服务器通信则通过 **`collab_send`** 完成——内置熔断保护，让不同机器上的 Agent 直接互派评审、构建与修复任务。**7 天额度自动均衡**与可配置的**执行池故障切换**会在触发限额时自动把任务分流到 18+ 原生 SDK 接入中的其他账号与模型——任意厂商一键切换像换加油站一样容易，彻底告别单一厂商锁定；**即使只有一台机器**，也可以开多个系统用户登录不同账号，当作多个独立服务器节点自动平衡额度。配合 **Script 会话**与内建时区感知 **Cron** 定时任务（`cron_create` / `cron_list` / `cron_update` / `cron_delete` 及 `cron_*_self`）：AI 可自主创建/关闭巡检任务，多阶段长任务自动挂监督心跳防卡壳，发完任务即可放心去睡觉。
 
 ### 4. AI 自己批改自己作业，以及多任务在共享测试机上互相踩踏
 **解法：** 旗舰 Brain 将目标拆解为有依赖关系的简报与编号 `[ ][ ]` 清单（`pair_create`、`pair_task_update`），在隔离的 **git worktree** 中派发跨厂商 **`Executor × Auditor`** 配对循环，按结构化 `PASS` / `REWORK` 裁决（`pair_verdict`）收敛至测试与 CI 全绿。**推荐省心组合：** 主控 Brain 用旗舰模型（如 **Antigravity** 或 **Claude**），搭配跨厂商 **Codex** 独立审计（遇到过度保守卡住时 Brain 可临时换下/踢掉重派）——说完目标喝杯咖啡，让任务自动收敛交付。**共享资源锁**（`pair_resource_claim`）彻底避免多任务抢占同一台测试机、GPU 或目录。中小任务用 **Pair**，长周期大工程支持 **OpenSpec** 规格驱动，极难卡壳可用多模型 **Team** 圆桌讨论（`audit` / `review` / `discuss` / `brainstorm`，`@@all(config)`），并支持轮次级**监督执行**（`off` / `supervised` / `supervised_audit`）。
 
 ### 5. 跨机甚至跨太平洋同时控制 AI 与电脑
-**解法：** **手机拥有桌面端全部完整功能，就是日常工作的核心，完全可以脱离电脑：** **(1)** 一眼看清所有机器上的全部对话与任务，**(2)** 随时通过自定义热词流式语音或文字派活与审批拍板（支持 **iOS 锁屏通知下拉一键「批准推荐」**），**(3)** 需要操作真机画面时按需拉起内建免费 **4K 远程桌面（`AIDesk` / `AIDesk.to`）**，支持触控手势、虚拟鼠标与**最多 16 台**多机桌面墙（截图展示 4 宫格）。与桌面、Web、iPad、**iPhone Duo / 折叠屏**双屏跨展全端实时同步，连 **Apple Watch** 也能作为腕上搭档查看未读数、收推送提醒并抬手语音派活。内网 Linux、Windows、macOS 机器通过轻量级 Rust 边缘端（`imcodes-edge`）注册为**受控节点**——无需公网 IP、VPN 或端口转发。在任意对话输入 `^` / `^^(nodeId)` 即可执行受限 `exec_remote`、直连/中继文件传输、**高速 AI 桌面操控** `computer_use_call`——已升级支持**原生系统 UI 树读取与多步批量动作**一次下发执行（远快于传统单步截屏点击；基于 Leo 的 [Open Computer Use](https://github.com/iFurySt/open-codex-computer-use) MIT 演进）以及回环 CDP 浏览器自动化。`NAT1–NAT3` 优先直连 P2P，`NAT4` 自动回退中继。
+**解法：** **手机拥有桌面端全部完整功能，就是日常工作的核心，完全可以脱离电脑：** **(1)** 一眼看清所有机器上的全部对话与任务，**(2)** 随时通过自定义热词流式语音或文字派活与审批拍板（支持 **iOS 锁屏通知下拉一键「批准推荐」**），**(3)** 需要操作真机画面时按需拉起内建免费 **4K 远程桌面（`AIDesk` / `AIDesk.to`）**，支持触控手势、虚拟鼠标与**最多 16 台**多机桌面墙（截图展示 4 宫格）。与桌面、Web、iPad、**iPhone Duo / 折叠屏**双屏跨展全端实时同步，连 **Apple Watch** 也能作为腕上搭档查看未读数、收推送提醒并抬手语音派活。内网 Linux、Windows、macOS 机器通过轻量级 Rust 边缘端（`imcodes-edge`）注册为**受控节点**——无需公网 IP、VPN 或端口转发。在任意对话输入 `^` / `^^(nodeId)` 即可执行受限 `exec_remote`、直连/中继文件传输、**`Remote Computer Use（RCU 远程 AI 控机）`** `computer_use_call`——已升级支持**原生系统 UI 树读取与多步批量动作**一次下发执行（远快于传统单步截屏点击；基于 Leo 的 [Open Computer Use](https://github.com/iFurySt/open-codex-computer-use) MIT 演进）以及回环 CDP 浏览器自动化。`NAT1–NAT3` 优先直连 P2P，`NAT4` 自动回退中继。
 
 ### 6. 离开电脑后没法看代码、Git Diff 和 `localhost` 实时预览
 **解法：** 手机与 Web 端内置完整**文件浏览器与 Git 变更**，支持目录树、上传/下载、聊天内本地图片缩略图与全屏灯箱、彩色 `+新增`/`-删除` Git Diff、语法高亮预览、HTML 安全渲染预览及 5 秒自动刷新。通过 **WebSocket 隧道 `localhost` 实时预览**（支持 HMR 热更新）在任意设备直接预览本地开发服务——无需公网域名或第三方穿透工具。内置 **TCP 端口转发**（`port_forward_*`）与**一键全群 OTA 守护进程升级**。
@@ -76,7 +76,7 @@ IM.codes 是一座**自托管、源码公开、个人使用完全免费**的 **A
 | **子窗口与记忆** | 失忆的一次性黑盒 sub-agent | 主窗口创建/复用**共享实时记忆的一等子窗口** + 四层抗压缩持久身份 |
 | **额度与容灾** | 单账号刷爆周额度，其他机器闲着 | 多服多账号 **7 天额度自动均衡**（甚至单机多系统用户自动分摊） |
 | **质量与审计** | 单个 AI 自说自话报完成，留下一堆 Bug | 跨厂商 **`Executor × Auditor`** P0 返工闭环（如 Antigravity/Claude 主控 + Codex 审计）全绿交付 |
-| **离座协同** | 人被锁死在工位前，或折腾 VPN 与付费远桌 | **手机优先**：(1) 对话与任务 → (2) 派活审批 → (3) 按需开免费 **4K 远桌（`AIDesk`）** + Apple Watch |
+| **离座协同** | 人被锁死在工位前，或折腾 VPN 与付费远桌 | **手机优先**：(1) 对话与任务 → (2) 派活审批 → (3) 按需开免费 **4K 远桌（`AIDesk`）** + **Remote Computer Use (RCU)** + Apple Watch |
 
 ## 界面截图
 
