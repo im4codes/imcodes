@@ -492,7 +492,7 @@ html.native-ios-mac .chat-dl-btn {
 .tab-bar::before { content: ''; position: absolute; inset: 0 0 auto; height: 1px; background: linear-gradient(90deg, rgba(34,211,238,0.12), rgba(34,211,238,0.88) 28%, rgba(52,211,153,0.78) 56%, rgba(167,139,250,0.68) 82%, rgba(34,211,238,0.12)); opacity: 0.92; pointer-events: none; }
 .tab-bar::after { content: ''; position: absolute; inset: 0; background: repeating-linear-gradient(90deg, transparent 0 24px, rgba(56,189,248,0.05) 24px 25px); pointer-events: none; opacity: 0.85; }
 .tab-bar::-webkit-scrollbar { display: none; }
-.tab-wrap { display: flex; align-items: stretch; transition: transform 0.15s; position: relative; z-index: 1; }
+.tab-wrap { display: flex; align-items: stretch; transition: transform 0.15s; position: relative; z-index: 1; isolation: isolate; }
 .tab-wrap[draggable="true"] { cursor: grab; }
 .tab-wrap.tab-drop-target { border-left: 2px solid var(--chrome-accent); filter: drop-shadow(0 0 8px rgba(34,211,238,0.45)); }
 .tab-wrap.tab-drop-target-after { border-right: 2px solid var(--chrome-accent); filter: drop-shadow(0 0 8px rgba(34,211,238,0.45)); }
@@ -957,12 +957,15 @@ html.pro-unlocked .controls-auto-dictate-toast.is-enabled .queue-append-success-
   box-shadow: 0 -8px 22px rgba(0,0,0,0.28), inset 0 1px 0 rgba(255,255,255,0.04);
   flex-shrink: 0;
 }
-@keyframes scan-sweep { 0% { transform: translate3d(-100%, 0, 0); } 100% { transform: translate3d(267%, 0, 0); } }
+@keyframes scan-sweep { 0% { transform: translate3d(0, 0, 0) scaleX(0.05); opacity: 0; } 20% { transform: translate3d(0, 0, 0) scaleX(1); opacity: 1; } 80% { transform: translate3d(66.66%, 0, 0) scaleX(1); opacity: 1; } 100% { transform: translate3d(161.66%, 0, 0) scaleX(0.05); opacity: 0; } }
 /* Stack the composer above the task-pair status panel (z-index 12 in
    .chat-view-wrap): its upward-opening menus (model, audit, OpenSpec…) live
-   inside .shortcuts-row's own z-index:1 context and were drawn under the panel. */
-.controls-wrapper { position: relative; z-index: 13; }
-.controls-wrapper::before { content: ''; position: absolute; top: -1px; left: 0; width: 60%; height: 2px; transform: translate3d(-100%, 0, 0); background: linear-gradient(90deg, transparent, #00e5ff, #818cf8, #00e5ff, transparent); z-index: 2; opacity: 0; transition: opacity 0.3s ease-out; }
+   inside .shortcuts-row's own z-index:1 context and were drawn under the panel.
+   Keep overflow-x visible so inline menus (.menu-dropdown-p2p, .session-actions-menu,
+   .menu-dropdown-auto) are never clipped inside narrow floating sub-session windows;
+   scan-sweep stays strictly inside [0%, 100%] via bounded translate3d + scaleX. */
+.controls-wrapper { position: relative; z-index: 13; isolation: isolate; }
+.controls-wrapper::before { content: ''; position: absolute; top: 0; left: 0; width: 60%; height: 2px; transform-origin: left center; transform: translate3d(0, 0, 0) scaleX(0.05); background: linear-gradient(90deg, transparent, #00e5ff, #818cf8, #00e5ff, transparent); z-index: 2; opacity: 0; transition: opacity 0.3s ease-out; pointer-events: none; }
 .controls-wrapper::after { content: ''; position: absolute; inset: 0; background: repeating-linear-gradient(90deg, transparent 0 22px, rgba(125,211,252,0.025) 22px 23px); opacity: 0.55; pointer-events: none; }
 .controls-wrapper-running::before { contain: layout style paint; will-change: transform; animation: scan-sweep 3s linear infinite; opacity: 1; }
 @media (prefers-reduced-motion: reduce) {
@@ -9668,8 +9671,8 @@ html.pro-unlocked .login-brand-logo {
 }
 
 /* Mobile sidebar overlay — always mounted, shown/hidden via .open class */
-.mobile-sidebar-overlay { position: fixed; inset: 0; width: var(--imcodes-ui-vw, 100%); height: var(--vvh, var(--imcodes-ui-dvh)); overflow: hidden; z-index: var(--mobile-fullscreen-window-z); background: rgba(0,0,0,0); pointer-events: none; transition: background 0.25s ease; }
-.mobile-sidebar-overlay.open { pointer-events: auto; background: rgba(0,0,0,0.5); }
+.mobile-sidebar-overlay { position: fixed; inset: 0; width: var(--imcodes-ui-vw, 100%); height: var(--vvh, var(--imcodes-ui-dvh)); overflow: hidden; z-index: var(--mobile-fullscreen-window-z); background: rgba(0,0,0,0); pointer-events: none; visibility: hidden; transition: background 0.25s ease, visibility 0s linear 0.25s; }
+.mobile-sidebar-overlay.open { pointer-events: auto; background: rgba(0,0,0,0.5); visibility: visible; transition: background 0.25s ease, visibility 0s; }
 .mobile-sidebar-panel { position: absolute; top: 0; left: 0; width: 88%; max-width: calc(360px / var(--imcodes-ui-zoom-shrink, 1)); height: var(--vvh, var(--imcodes-ui-dvh)); overflow: hidden; visibility: hidden; box-shadow: none; padding-left: var(--sal); background: linear-gradient(180deg, rgba(16, 20, 26, 0.98) 0%, rgba(8, 11, 16, 0.99) 100%); border-right: 1px solid rgba(255, 255, 255, 0.11); display: flex; flex-direction: column; transform: translateX(-100%); transition: transform 0.25s cubic-bezier(0.4,0,0.2,1), visibility 0s linear 0.25s; }
 .layout-mobile-expanded .mobile-sidebar-panel { width: min(calc(340px / var(--imcodes-ui-zoom-shrink, 1)), calc(44vw / var(--imcodes-ui-zoom-shrink, 1))); max-width: calc(360px / var(--imcodes-ui-zoom-shrink, 1)); }
 .mobile-sidebar-overlay.open .mobile-sidebar-panel { transform: translateX(0); visibility: visible; box-shadow: 8px 0 28px rgba(0,0,0,0.48); transition: transform 0.25s cubic-bezier(0.4,0,0.2,1), visibility 0s; }
@@ -12181,6 +12184,8 @@ html.pro-unlocked .login-brand-logo {
   height: 26px;
   padding: 0 7px;
   overflow: hidden;
+  isolation: isolate;
+  contain: layout style paint;
   border: 1px solid rgba(34, 211, 238, 0.22);
   border-radius: 6px;
   background: linear-gradient(100deg, rgba(8, 47, 73, 0.58), rgba(15, 23, 42, 0.82) 62%, rgba(30, 41, 59, 0.72));
@@ -12208,7 +12213,7 @@ html.pro-unlocked .login-brand-logo {
   box-shadow: inset 0 1px 0 rgba(125, 211, 252, 0.11), 0 0 10px rgba(34, 211, 238, 0.08);
 }
 .chat-tool-activity:focus-visible { outline: 1px solid #67e8f9; outline-offset: 2px; }
-.chat-tool-activity.is-running::before { animation: chat-tool-activity-scan 2.4s ease-in-out infinite; }
+.chat-tool-activity.is-running::before { will-change: transform; contain: strict; animation: chat-tool-activity-scan 2.4s ease-in-out infinite; }
 .chat-tool-activity.has-error { border-color: rgba(248, 113, 113, 0.34); }
 .chat-tool-activity.chat-tool-activity-nondev,
 .chat-tool-activity.chat-tool-activity-nondev:hover {
@@ -12232,7 +12237,7 @@ html.pro-unlocked .login-brand-logo {
   box-shadow: 0 0 7px rgba(34, 211, 238, 0.62);
   transform: rotate(45deg);
 }
-.chat-tool-activity.is-running .chat-tool-activity-core { animation: chat-tool-activity-core 1.25s ease-in-out infinite; }
+.chat-tool-activity.is-running .chat-tool-activity-core { will-change: opacity; contain: strict; animation: chat-tool-activity-core 1.25s ease-in-out infinite; }
 .chat-tool-activity.has-error .chat-tool-activity-core { border-color: #fb7185; background: rgba(225, 29, 72, 0.48); box-shadow: 0 0 7px rgba(251, 113, 133, 0.52); }
 .chat-tool-activity-label { color: #a5f3fc; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; font-size: 10px; line-height: 1; }
 .chat-tool-activity-total {
@@ -13249,16 +13254,16 @@ html.mobile-nav-gesture-active .chat-view {
 .daemon-stat-cpu.danger { color: #f87171; text-shadow: 0 0 9px rgba(248,113,113,0.32); }
 .daemon-stat-mem { color: #60a5fa; text-shadow: 0 0 9px rgba(96,165,250,0.28); }
 .daemon-stat-load { color: #c084fc; text-shadow: 0 0 9px rgba(192,132,252,0.32); }
-.daemon-local-clock { color: #67e8f9; font-variant-numeric: tabular-nums; white-space: nowrap; display: inline-flex; align-items: baseline; gap: 0; padding-left: 2px; text-shadow: 0 0 10px rgba(34,211,238,0.38); }
+.daemon-local-clock { color: #67e8f9; font-variant-numeric: tabular-nums; white-space: nowrap; display: inline-flex; align-items: baseline; gap: 0; padding-left: 2px; text-shadow: 0 0 10px rgba(34,211,238,0.38); contain: layout style paint; transform: translateZ(0); }
 .daemon-local-clock-date,
 .daemon-local-clock-time { display: inline-flex; align-items: baseline; gap: 0; }
 .daemon-local-clock-space { white-space: pre; width: 0.5em; }
 .daemon-local-clock-digit { display: inline-block; min-width: 0.62em; text-align: center; animation: daemon-clock-tick 0.28s cubic-bezier(0.2, 0.85, 0.25, 1); }
 .daemon-local-clock-separator { color: #38bdf8; opacity: 0.72; }
 @keyframes daemon-clock-tick {
-  0% { opacity: 0; transform: translateY(-0.55em) scale(0.92); filter: blur(1px); }
-  55% { opacity: 1; transform: translateY(0.08em) scale(1.04); filter: blur(0); }
-  100% { opacity: 1; transform: translateY(0) scale(1); filter: blur(0); }
+  0% { opacity: 0; transform: translateY(-0.55em) scale(0.92); }
+  55% { opacity: 1; transform: translateY(0.08em) scale(1.04); }
+  100% { opacity: 1; transform: translateY(0) scale(1); }
 }
 @media (prefers-reduced-motion: reduce) {
   .daemon-local-clock-digit { animation: none; }

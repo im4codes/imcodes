@@ -4671,4 +4671,60 @@ describe('styles.css regression contracts', () => {
     expect(cssWithoutComments).toMatch(/\.mobile-sidebar-overlay:not\(\.open\)\s+\.mobile-sidebar-panel\s+\*\s*\{\s*animation-play-state:\s*paused;\s*\}/);
     expect(cssWithoutComments).toMatch(/\.chat-tool-activity-last-name\s*\{[^}]*flex:\s*0\s+1\s+auto;[^}]*min-width:\s*0;[^}]*max-width:\s*100%;[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis/);
   });
+
+  it('isolates daemon-local-clock, hides closed mobile-sidebar-overlay visibility, and eliminates overlap layers without losing visible animations', () => {
+    // 1. DaemonLocalClock isolated to its own layer without invisible filter: blur
+    const clockRule = cssWithoutComments.match(/\.daemon-local-clock\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(clockRule).toMatch(/contain:\s*layout\s+style\s+paint/);
+    expect(clockRule).toMatch(/transform:\s*translateZ\(0\)/);
+    const clockDigitRule = cssWithoutComments.match(/\.daemon-local-clock-digit\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(clockDigitRule).toMatch(/animation:\s*daemon-clock-tick\s+0\.28s/);
+    expect(clockDigitRule).not.toMatch(/animation:\s*none|steps\(/);
+    const clockKeyframe = cssWithoutComments.match(/@keyframes\s+daemon-clock-tick\s*\{[\s\S]*?\n\}/)?.[0] ?? '';
+    expect(clockKeyframe).toContain('opacity');
+    expect(clockKeyframe).toContain('transform');
+    expect(clockKeyframe).not.toMatch(/filter:\s*blur/);
+
+    // 2. Closed mobile-sidebar-overlay hides visibility after the 0.25s close transition
+    const sidebarOverlayRule = cssWithoutComments.match(/\.mobile-sidebar-overlay\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(sidebarOverlayRule).toMatch(/visibility:\s*hidden/);
+    expect(sidebarOverlayRule).toMatch(/transition:\s*background\s+0\.25s\s+ease,\s*visibility\s+0s\s+linear\s+0\.25s/);
+    const sidebarOverlayOpenRule = cssWithoutComments.match(/\.mobile-sidebar-overlay\.open\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(sidebarOverlayOpenRule).toMatch(/visibility:\s*visible/);
+    expect(sidebarOverlayOpenRule).toMatch(/transition:\s*background\s+0\.25s\s+ease,\s*visibility\s+0s/);
+
+    // 3. chat-tool-activity, controls-wrapper / scan-sweep, and tab-wrap isolation (zero badge/menu clipping)
+    const toolActivityRule = cssWithoutComments.match(/\.chat-tool-activity\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(toolActivityRule).toMatch(/isolation:\s*isolate/);
+    expect(toolActivityRule).toMatch(/contain:\s*layout\s+style\s+paint/);
+    const toolActivityRunningBefore = cssWithoutComments.match(/\.chat-tool-activity\.is-running::before\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(toolActivityRunningBefore).toMatch(/will-change:\s*transform/);
+    expect(toolActivityRunningBefore).toMatch(/contain:\s*strict/);
+    expect(toolActivityRunningBefore).toMatch(/animation:\s*chat-tool-activity-scan/);
+    const toolActivityRunningCore = cssWithoutComments.match(/\.chat-tool-activity\.is-running\s+\.chat-tool-activity-core\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(toolActivityRunningCore).toMatch(/will-change:\s*opacity/);
+    expect(toolActivityRunningCore).toMatch(/contain:\s*strict/);
+    expect(toolActivityRunningCore).toMatch(/animation:\s*chat-tool-activity-core/);
+
+    const controlsWrapperPosRule = cssWithoutComments.match(/\.controls-wrapper\s*\{[^}]*position:\s*relative[^}]*\}/)?.[0] ?? '';
+    expect(controlsWrapperPosRule).toMatch(/isolation:\s*isolate/);
+    // Keep overflow-x unclipped so inline popups inside narrow floating sub-session windows are never cropped.
+    expect(controlsWrapperPosRule).not.toMatch(/overflow-x:\s*clip|overflow:\s*hidden|contain:\s*paint/);
+    const controlsWrapperBefore = cssWithoutComments.match(/\.controls-wrapper::before\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(controlsWrapperBefore).toMatch(/top:\s*0;/);
+    expect(controlsWrapperBefore).not.toMatch(/top:\s*-1px/);
+    expect(controlsWrapperBefore).toMatch(/transform-origin:\s*left\s+center/);
+    const scanSweepKeyframe = cssWithoutComments.match(/@keyframes\s+scan-sweep\s*\{[^\n]+\}/)?.[0] ?? '';
+    expect(scanSweepKeyframe).toContain('translate3d(0, 0, 0) scaleX(0.05)');
+    expect(scanSweepKeyframe).toContain('translate3d(66.66%, 0, 0) scaleX(1)');
+    expect(scanSweepKeyframe).toContain('translate3d(161.66%, 0, 0) scaleX(0.05)');
+    expect(scanSweepKeyframe).not.toContain('translate3d(-100%');
+    expect(scanSweepKeyframe).not.toContain('translate3d(267%');
+
+    const tabWrapRule = cssWithoutComments.match(/\.tab-wrap\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(tabWrapRule).toMatch(/isolation:\s*isolate/);
+    const tabRule = cssWithoutComments.match(/\.tab\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(tabRule).toMatch(/overflow:\s*visible/);
+    expect(tabRule).not.toMatch(/contain:\s*paint|overflow:\s*hidden/);
+  });
 });
