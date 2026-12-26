@@ -1,5 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createWatchProjectionStore, type WatchApplicationContext } from '../src/watch-projection.js';
+import {
+  createWatchProjectionStore,
+  sameWatchSessionRow,
+  type WatchApplicationContext,
+  type WatchSessionRow,
+} from '../src/watch-projection.js';
 import { brainKey } from '../src/global-task-mode-store.js';
 import { AGY_SDK_PROVIDER_ID } from '../../shared/agy-agent.js';
 
@@ -2479,5 +2484,142 @@ describe('watch projection store', () => {
       localStorage.removeItem('rcc_sync_tab_pinned');
       vi.useRealTimers();
     }
+  });
+
+  it('triggers zero JSON.stringify calls on repeated 200-session updates with unchanged queue snapshots and detects deep mutations', async () => {
+    const syncSnapshot = vi.fn(async (_snapshot: WatchApplicationContext) => {});
+    const store = createWatchProjectionStore({
+      now: () => 20_000,
+      debounceMs: 10,
+      syncSnapshot,
+    });
+    const stringifySpy = vi.spyOn(JSON, 'stringify');
+    try {
+      // Pin a subset so Watch includes queue-bearing rows (>5 main sessions filters to pinned mains).
+      localStorage.setItem('rcc_sync_tab_pinned', JSON.stringify(['deck_load_0', 'deck_load_5', 'deck_load_10']));
+      const server = { id: 'srv-200', name: 'LoadHost', baseUrl: 'https://load.example' };
+      const sessions = Array.from({ length: 200 }, (_, i) => ({
+        name: `deck_load_${i}`,
+        project: `Project ${i}`,
+        role: 'brain',
+        agentType: 'codex-sdk',
+        state: 'idle',
+        queueEpoch: 'ep-1',
+        queueAuthorityId: 'auth-1',
+        transportPendingMessageVersion: 1,
+        transportPendingMessageEntries: i < 20
+          ? [{ clientMessageId: `m-${i}`, text: `pending ${i}`, status: 'queued', commandId: `c-${i}` }]
+          : [],
+      }));
+
+      store.updateFromSessionListWithSubs(server, sessions, []);
+      await vi.advanceTimersByTimeAsync(20);
+      expect(syncSnapshot).toHaveBeenCalledTimes(1);
+
+      // Repeated unchanged sync of 200 sessions (including sessions with queue snapshots):
+      // 0 JSON.stringify calls and 0 redundant maybePush() calls.
+      stringifySpy.mockClear();
+      syncSnapshot.mockClear();
+      store.updateFromSessionListWithSubs(server, sessions, []);
+      store.updateFromSessionListWithSubs(server, sessions, []);
+      await vi.advanceTimersByTimeAsync(50);
+      expect(stringifySpy).not.toHaveBeenCalled();
+      expect(syncSnapshot).not.toHaveBeenCalled();
+
+      // Genuine queue payload change on one session pushes exactly once without updateRowQueueProjection JSON.stringify
+      const mutated = sessions.map((s, i) => (i === 5
+        ? {
+            ...s,
+            transportPendingMessageVersion: 2,
+            transportPendingMessageEntries: [
+              { clientMessageId: 'm-5', text: 'pending 5 updated', status: 'queued', commandId: 'c-5' },
+            ],
+          }
+        : s));
+      store.updateFromSessionListWithSubs(server, mutated, []);
+      await vi.advanceTimersByTimeAsync(20);
+      expect(syncSnapshot).toHaveBeenCalledTimes(1);
+      const updatedRow = syncSnapshot.mock.calls[0]?.[0]?.sessions.find((s) => s.sessionName === 'deck_load_5');
+      expect(updatedRow?.transportPendingMessageEntries?.[0]?.text).toBe('pending 5 updated');
+      expect(updatedRow?.transportPendingMessageVersion).toBe(2);
+    } finally {
+      store.dispose();
+      stringifySpy.mockRestore();
+    }
+  });
+
+  it('sameWatchSessionRow detects every scalar, presence, and nested queue/receipt mutation', () => {
+    const base: WatchSessionRow = {
+      serverId: 'srv-1',
+      sessionName: 'deck_a',
+      title: 'Alpha',
+      state: 'idle',
+      agentBadge: 'cx',
+      isSubSession: false,
+      queueEpoch: 'ep-1',
+      queueAuthorityId: 'auth-1',
+      transportPendingMessageVersion: 1,
+      transportPendingMessageEntries: [{ clientMessageId: 'm1', text: 'hi', status: 'queued', commandId: 'c1' }],
+      failedMessageEntries: [],
+      transportQueueReceipts: [{ commandId: 'c1', status: 'accepted' }],
+      commandReceipts: [{ commandId: 'c1', status: 'delivered', reason: 'ok' }],
+    };
+
+    const clone: WatchSessionRow = {
+      ...base,
+      transportPendingMessageEntries: [{ clientMessageId: 'm1', text: 'hi', status: 'queued', commandId: 'c1' }],
+      failedMessageEntries: [],
+      transportQueueReceipts: [{ commandId: 'c1', status: 'accepted' }],
+      commandReceipts: [{ commandId: 'c1', status: 'delivered', reason: 'ok' }],
+    };
+    expect(sameWatchSessionRow(base, clone)).toBe(true);
+
+    // Scalar & metadata changes
+    expect(sameWatchSessionRow(base, { ...clone, state: 'working' })).toBe(false);
+    expect(sameWatchSessionRow(base, { ...clone, title: 'Beta' })).toBe(false);
+    expect(sameWatchSessionRow(base, { ...clone, parentTitle: 'Parent' })).toBe(false);
+    expect(sameWatchSessionRow(base, { ...clone, queueEpoch: 'ep-2' })).toBe(false);
+    expect(sameWatchSessionRow(base, { ...clone, queueAuthorityId: 'auth-2' })).toBe(false);
+    expect(sameWatchSessionRow(base, { ...clone, transportPendingMessageVersion: 2 })).toBe(false);
+
+    // Empty array vs undefined vs absent key
+    expect(sameWatchSessionRow(base, { ...clone, failedMessageEntries: undefined })).toBe(false);
+    const { failedMessageEntries: _omit, ...withoutFailed } = clone;
+    expect(sameWatchSessionRow(base, withoutFailed)).toBe(false);
+    expect(sameWatchSessionRow({ ...clone, failedMessageEntries: undefined }, withoutFailed)).toBe(false);
+
+    // Same-length deep field mutations inside entries and receipts
+    expect(sameWatchSessionRow(base, {
+      ...clone,
+      transportPendingMessageEntries: [{ clientMessageId: 'm1', text: 'changed', status: 'queued', commandId: 'c1' }],
+    })).toBe(false);
+    expect(sameWatchSessionRow(base, {
+      ...clone,
+      transportPendingMessageEntries: [{ clientMessageId: 'm1', text: 'hi', status: 'sending', commandId: 'c1' }],
+    })).toBe(false);
+    expect(sameWatchSessionRow(base, {
+      ...clone,
+      transportPendingMessageEntries: [{ clientMessageId: 'm1', text: 'hi', status: 'queued', commandId: 'c2' }],
+    })).toBe(false);
+    expect(sameWatchSessionRow(base, {
+      ...clone,
+      transportPendingMessageEntries: [{ clientMessageId: 'm2', text: 'hi', status: 'queued', commandId: 'c1' }],
+    })).toBe(false);
+    expect(sameWatchSessionRow(base, {
+      ...clone,
+      failedMessageEntries: [{ clientMessageId: 'f1', text: 'boom', status: 'failed' }],
+    })).toBe(false);
+    expect(sameWatchSessionRow(base, {
+      ...clone,
+      transportQueueReceipts: [{ commandId: 'c1', status: 'rejected' }],
+    })).toBe(false);
+    expect(sameWatchSessionRow(base, {
+      ...clone,
+      commandReceipts: [{ commandId: 'c1', status: 'delivered', reason: 'different' }],
+    })).toBe(false);
+    expect(sameWatchSessionRow(base, {
+      ...clone,
+      commandReceipts: [{ commandId: 'c1', status: 'delivered' }],
+    })).toBe(false);
   });
 });

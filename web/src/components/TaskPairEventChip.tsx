@@ -286,7 +286,7 @@ export function TaskPairEventChip({
   const title = isAggregate
     ? t('taskPair.card_aggregate_title')
     : taskPairDisplayTitle(event.title, taskId, resolvedBrief ?? (event as Record<string, unknown>).brief) ?? t('taskPair.card_untitled');
-  const shouldFormatPayload = expanded && payloadOpen;
+  const shouldFormatPayload = expanded;
   const payloadJson = useMemo(() => {
     if (!shouldFormatPayload) return '{}';
     const displayPayload = {
@@ -794,7 +794,7 @@ export function TaskPairEventChip({
           onToggle={(ev) => setPayloadOpen((ev.currentTarget as HTMLDetailsElement).open)}
         >
           <summary class="task-pair-card-payload-label" data-copy-ignore="true">{t('taskPair.card_payload')}</summary>
-          {payloadOpen && <pre>{payloadJson}</pre>}
+          {expanded && <pre>{payloadJson}</pre>}
         </details>
         <div class="task-pair-card-bottom-actions">
           <button

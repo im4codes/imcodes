@@ -16,7 +16,7 @@ describe('TaskPairEventChip lazy payload serialization', () => {
     vi.restoreAllMocks();
   });
 
-  it('skips JSON.stringify(payload, null, 2) while collapsed and formats exact redacted payload when details opens', () => {
+  it('skips JSON.stringify(payload, null, 2) while collapsed, renders <pre> on expand, and memoizes across parent rerenders', () => {
     const stringifySpy = vi.spyOn(JSON, 'stringify');
     const largePayload: Record<string, unknown> = {
       taskId: 'tsk_secret_id',
@@ -28,7 +28,7 @@ describe('TaskPairEventChip lazy payload serialization', () => {
       noticeText: 'All checks passed with big payload ' + 'x'.repeat(2048),
     };
 
-    const { container } = render(
+    const { container, rerender } = render(
       <TaskPairEventChip
         eventId="evt-1"
         payload={largePayload}
@@ -36,13 +36,14 @@ describe('TaskPairEventChip lazy payload serialization', () => {
       />,
     );
 
-    const hasPrettyStringify = () =>
-      stringifySpy.mock.calls.some((args) => args.length >= 3 && args[2] === 2);
+    const prettyStringifyCount = () =>
+      stringifySpy.mock.calls.filter((args) => args.length >= 3 && args[2] === 2).length;
 
-    // Collapsed chip: zero pretty JSON.stringify
-    expect(hasPrettyStringify()).toBe(false);
+    // Collapsed chip: zero pretty JSON.stringify and no <pre>
+    expect(prettyStringifyCount()).toBe(0);
+    expect(container.querySelector('details.task-pair-card-payload pre')).toBeNull();
 
-    // Expand chip card while leaving raw payload <details> closed: still zero pretty JSON.stringify
+    // Expanding the chip immediately renders <pre> with exact redacted payload (compatible with existing tests)
     const toggleBtn = container.querySelector('button.task-pair-card-toggle, button[aria-expanded]') as HTMLButtonElement | null;
     expect(toggleBtn).not.toBeNull();
     act(() => {
@@ -50,19 +51,28 @@ describe('TaskPairEventChip lazy payload serialization', () => {
     });
     const detailsEl = container.querySelector('details.task-pair-card-payload') as HTMLDetailsElement | null;
     expect(detailsEl).not.toBeNull();
-    expect(detailsEl!.open).toBe(false);
-    expect(hasPrettyStringify()).toBe(false);
-
-    // Opening <details> triggers lazy JSON.stringify and renders redacted payload
-    act(() => {
-      detailsEl!.open = true;
-      fireEvent(detailsEl!, new Event('toggle'));
-    });
-    expect(hasPrettyStringify()).toBe(true);
+    expect(prettyStringifyCount()).toBe(1);
     const preText = detailsEl!.querySelector('pre')?.textContent ?? '';
     expect(preText).toContain('Fix thermal regression');
     expect(preText).not.toContain('sk-should-redact');
     expect(preText).toContain('•••');
     expect(preText).not.toContain('tsk_secret_id');
+
+    // Unrelated parent rerender while expanded must NOT re-run JSON.stringify(payload, null, 2)
+    rerender(
+      <TaskPairEventChip
+        eventId="evt-1"
+        payload={largePayload}
+        timestamp={1_700_000_000_000}
+      />,
+    );
+    expect(prettyStringifyCount()).toBe(1);
+
+    // Toggling <details> open/closed also reuses the memoized payloadJson
+    act(() => {
+      detailsEl!.open = true;
+      fireEvent(detailsEl!, new Event('toggle'));
+    });
+    expect(prettyStringifyCount()).toBe(1);
   });
 });

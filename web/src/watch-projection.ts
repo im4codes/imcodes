@@ -470,6 +470,120 @@ function watchReceiptsFromQueue(state: TransportQueueReducerState): WatchQueueRe
   return receipts.length > 0 ? receipts : undefined;
 }
 
+function hasQueueFields(row: WatchSessionRow): boolean {
+  return 'queueEpoch' in row
+    || 'queueAuthorityId' in row
+    || 'transportPendingMessageVersion' in row
+    || 'transportPendingMessageEntries' in row
+    || 'failedMessageEntries' in row
+    || 'transportQueueReceipts' in row
+    || 'commandReceipts' in row;
+}
+
+function sameOptionalProp<T>(a: T, b: T, key: keyof T): boolean {
+  const va = a[key];
+  const vb = b[key];
+  if (va !== vb) return false;
+  return va !== undefined || (key in (a as object)) === (key in (b as object));
+}
+
+function sameWatchQueueEntries(
+  a?: readonly WatchQueueEntry[],
+  b?: readonly WatchQueueEntry[],
+  hasA?: boolean,
+  hasB?: boolean,
+): boolean {
+  if (a === b) return a !== undefined || hasA === hasB;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const ea = a[i]!;
+    const eb = b[i]!;
+    if (
+      ea.clientMessageId !== eb.clientMessageId
+      || ea.text !== eb.text
+      || ea.status !== eb.status
+      || ea.commandId !== eb.commandId
+      || (ea.commandId === undefined && ('commandId' in ea) !== ('commandId' in eb))
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function sameWatchQueueReceipts(
+  a?: readonly WatchQueueReceipt[],
+  b?: readonly WatchQueueReceipt[],
+  hasA?: boolean,
+  hasB?: boolean,
+): boolean {
+  if (a === b) return a !== undefined || hasA === hasB;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const ra = a[i]!;
+    const rb = b[i]!;
+    if (
+      ra.commandId !== rb.commandId
+      || ra.status !== rb.status
+      || ra.reason !== rb.reason
+      || (ra.reason === undefined && ('reason' in ra) !== ('reason' in rb))
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function sameWatchSessionRow(a: WatchSessionRow, b: WatchSessionRow): boolean {
+  if (a === b) return true;
+  if (
+    a.serverId !== b.serverId
+    || a.sessionName !== b.sessionName
+    || a.title !== b.title
+    || a.state !== b.state
+    || a.agentBadge !== b.agentBadge
+    || a.isSubSession !== b.isSubSession
+    || !sameOptionalProp(a, b, 'parentTitle')
+    || !sameOptionalProp(a, b, 'parentSessionName')
+    || !sameOptionalProp(a, b, 'activeModel')
+    || !sameOptionalProp(a, b, 'requestedModel')
+    || !sameOptionalProp(a, b, 'isPinned')
+    || !sameOptionalProp(a, b, 'previewText')
+    || !sameOptionalProp(a, b, 'previewUpdatedAt')
+    || !sameOptionalProp(a, b, 'isAiSummary')
+    || !sameOptionalProp(a, b, 'aiSummarySourceUpdatedAt')
+    || !sameOptionalProp(a, b, 'queueEpoch')
+    || !sameOptionalProp(a, b, 'queueAuthorityId')
+    || !sameOptionalProp(a, b, 'transportPendingMessageVersion')
+  ) {
+    return false;
+  }
+  return sameWatchQueueEntries(
+    a.transportPendingMessageEntries,
+    b.transportPendingMessageEntries,
+    'transportPendingMessageEntries' in a,
+    'transportPendingMessageEntries' in b,
+  )
+    && sameWatchQueueEntries(
+      a.failedMessageEntries,
+      b.failedMessageEntries,
+      'failedMessageEntries' in a,
+      'failedMessageEntries' in b,
+    )
+    && sameWatchQueueReceipts(
+      a.transportQueueReceipts,
+      b.transportQueueReceipts,
+      'transportQueueReceipts' in a,
+      'transportQueueReceipts' in b,
+    )
+    && sameWatchQueueReceipts(
+      a.commandReceipts,
+      b.commandReceipts,
+      'commandReceipts' in a,
+      'commandReceipts' in b,
+    );
+}
+
 function withoutQueueFields(row: WatchSessionRow): WatchSessionRow {
   const next = { ...row };
   delete next.queueEpoch;
@@ -558,7 +672,7 @@ function sameSessionMaps(a: ReadonlyMap<string, WatchSessionRow>, b: ReadonlyMap
   if (a.size !== b.size) return false;
   for (const [key, rowA] of a) {
     const rowB = b.get(key);
-    if (!rowB || !shallowEqualRecord(rowA, rowB)) return false;
+    if (!rowB || !sameWatchSessionRow(rowA, rowB)) return false;
   }
   return true;
 }
@@ -857,7 +971,7 @@ export class WatchProjectionStore {
   private getCurrentPrefSignature(): string {
     const orderRaw = this.readCachedPrefEntry('rcc_sync_tab_order').raw;
     const pinnedRaw = this.readCachedPrefEntry('rcc_sync_tab_pinned').raw;
-    return JSON.stringify([orderRaw, pinnedRaw]);
+    return `${orderRaw === null ? 'N' : `S${orderRaw.length}:${orderRaw}`}|${pinnedRaw === null ? 'N' : `S${pinnedRaw.length}:${pinnedRaw}`}`;
   }
 
   setServers(servers: WatchServerRow[]): void {
@@ -971,7 +1085,7 @@ export class WatchProjectionStore {
       } else {
         this.incognitoSessions.delete(raw.name);
       }
-      this.applyQueueEventFromRecord(raw.name, raw as unknown as Record<string, unknown>, 'watch-session-list');
+      this.applyQueueEventFromRecord(raw.name, raw as unknown as Record<string, unknown>, 'watch-session-list', false);
       const row = this.buildSessionRow(server.id, raw);
       nextParents.set(row.sessionName, raw.parentSession ?? null);
       const preview = this.previewBySession.get(row.sessionName);
@@ -985,7 +1099,7 @@ export class WatchProjectionStore {
 
     // Sub-sessions from app state (daemon filters them from session_list)
     for (const sub of subs) {
-      this.applyQueueEventFromRecord(sub.sessionName, sub as unknown as Record<string, unknown>, 'watch-subsession-list');
+      this.applyQueueEventFromRecord(sub.sessionName, sub as unknown as Record<string, unknown>, 'watch-subsession-list', false);
       const row = this.buildSubSessionRow(server.id, sub);
       nextParents.set(row.sessionName, sub.parentSession ?? null);
       const preview = this.previewBySession.get(row.sessionName);
@@ -1968,7 +2082,12 @@ export class WatchProjectionStore {
     return this.updateRowQueueProjection(event.sessionId);
   }
 
-  private applyQueueEventFromRecord(sessionName: string, value: Record<string, unknown>, source: string): boolean {
+  private applyQueueEventFromRecord(
+    sessionName: string,
+    value: Record<string, unknown>,
+    source: string,
+    projectRow = true,
+  ): boolean {
     const recordGeneration = normalizeActivityGeneration(value.activityGeneration as ActivityGenerationLike);
     const currentGeneration = this.activityGenerationBySession.get(sessionName);
     if (isOlderActivityGeneration(value.activityGeneration as ActivityGenerationLike, currentGeneration)) return false;
@@ -1985,7 +2104,7 @@ export class WatchProjectionStore {
       settledIds,
     );
     this.queueStateBySession.set(sessionName, withSettled);
-    return this.updateRowQueueProjection(sessionName);
+    return projectRow ? this.updateRowQueueProjection(sessionName) : true;
   }
 
   private applyQueueEvent(event: QueueEvent): boolean {
@@ -2050,6 +2169,9 @@ export class WatchProjectionStore {
   private withQueueProjection(row: WatchSessionRow): WatchSessionRow {
     const queueState = this.queueStateBySession.get(row.sessionName);
     const commandReceipts = this.commandReceiptsBySession.get(row.sessionName);
+    if (!queueState && (!commandReceipts || commandReceipts.size === 0)) {
+      return hasQueueFields(row) ? withoutQueueFields(row) : row;
+    }
     const queueReceipts = queueState ? watchReceiptsFromQueue(queueState) : undefined;
     const baseRow: WatchSessionRow = {
       ...withoutQueueFields(row),
@@ -2078,8 +2200,19 @@ export class WatchProjectionStore {
     const row = this.sessionsByName.get(sessionName);
     if (!row) return false;
     const baseState = this.baseStateBySession.get(sessionName) ?? row.state;
-    const nextRow = this.withQueueProjection({ ...row, state: this.effectiveStateForSession(sessionName, baseState) });
-    if (JSON.stringify(row) === JSON.stringify(nextRow)) return false;
+    const effectiveState = this.effectiveStateForSession(sessionName, baseState);
+    const queueState = this.queueStateBySession.get(sessionName);
+    const commandReceipts = this.commandReceiptsBySession.get(sessionName);
+    if (
+      !queueState
+      && (!commandReceipts || commandReceipts.size === 0)
+      && !hasQueueFields(row)
+      && effectiveState === row.state
+    ) {
+      return false;
+    }
+    const nextRow = this.withQueueProjection(row.state === effectiveState ? row : { ...row, state: effectiveState });
+    if (sameWatchSessionRow(row, nextRow)) return false;
     this.sessionsByName.set(sessionName, nextRow);
     this.maybePush();
     return true;
