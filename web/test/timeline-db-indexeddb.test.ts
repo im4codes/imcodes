@@ -919,5 +919,111 @@ describe('TimelineDB — timeout heartbeat, wedged stall abort & recovery', () =
     const intact = await db.getRecentEvents('srv1:keep', { limit: 10 });
     expect(intact.map((e) => e.eventId)).toEqual(['blocked-1']);
   });
+
+  it('recovers retained events when a real second IDB connection blocks deleteDatabase briefly then closes (queued delete fires after onblocked)', async () => {
+    const db = new TimelineDB();
+    await db.open();
+    await db.putEvents([
+      ev('retained', 'srv1:keep', 1000),
+      { ...ev('retained-sig', 'srv1:keep', 2000), type: 'session.state' },
+    ]);
+
+    // Hold a REAL second connection open against `imcodes-timeline`, closing 20ms after versionchange.
+    const secondConn = await new Promise<IDBDatabase>((resolve, reject) => {
+      const req = indexedDB.open('imcodes-timeline', 2);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    const closedAfterBlock = new Promise<void>((resolve) => {
+      secondConn.onversionchange = () => {
+        setTimeout(() => {
+          secondConn.close();
+          resolve();
+        }, 20);
+      };
+    });
+
+    // Shrink the timeout via fake request? No — trigger real onblocked with real queued deleteDatabase!
+    const origDelete = indexedDB.deleteDatabase.bind(indexedDB);
+    indexedDB.deleteDatabase = ((name: string) => {
+      const req = origDelete(name);
+      // Simulate IDB_OPEN_TIMEOUT_MS firing while delete is briefly blocked — the REAL deleteDatabase
+      // request remains queued and WILL delete `imcodes-timeline` once secondConn closes 20ms later!
+      return req;
+    }) as typeof indexedDB.deleteDatabase;
+
+    let res: Awaited<ReturnType<TimelineDB['compactIfBloated']>>;
+    try {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        const p = db.compactIfBloated({ force: true });
+        await vi.advanceTimersByTimeAsync(IDB_OPEN_TIMEOUT_MS + 50);
+        res = await p;
+      } finally {
+        vi.useRealTimers();
+      }
+      await closedAfterBlock;
+      await new Promise((r) => setTimeout(r, 40));
+    } finally {
+      indexedDB.deleteDatabase = origDelete;
+    }
+
+    expect(res.compacted).toBe(false);
+    // SAME instance must recover retained events & signals even though the queued delete fired after timeout!
+    const recovered = await db.getRecentEvents('srv1:keep', { limit: 10 });
+    expect(recovered.map((e) => e.eventId)).toEqual(['retained', 'retained-sig']);
+  });
+
+  it('recovers retained events on the SAME TimelineDB instance when restore put throws QuotaExceededError', async () => {
+    const db = new TimelineDB();
+    await db.open();
+    await db.putEvents([
+      ev('retained', 'srv1:keep', 1000),
+      { ...ev('retained-sig', 'srv1:keep', 2000), type: 'session.state' },
+    ]);
+
+    const originalPut = IDBObjectStore.prototype.put;
+    let failOnce = true;
+    IDBObjectStore.prototype.put = function failingRestorePut(value: unknown, key?: IDBValidKey) {
+      if (failOnce && this.transaction.db.name === 'imcodes-timeline' && this.name === 'events') {
+        failOnce = false;
+        throw new DOMException('Quota exceeded', 'QuotaExceededError');
+      }
+      return originalPut.call(this, value, key);
+    };
+
+    try {
+      await expect(db.compactIfBloated({ force: true })).rejects.toThrow();
+    } finally {
+      IDBObjectStore.prototype.put = originalPut;
+    }
+
+    // Read directly from the SAME `db` instance (no restart!): must NOT return [] from a published empty db!
+    const sameInstance = await db.getRecentEvents('srv1:keep', { limit: 10 });
+    expect(sameInstance.map((e) => e.eventId)).toEqual(['retained', 'retained-sig']);
+  });
+
+  it('serializes concurrent same-ID updates across TimelineDB instances so compaction never overwrites a newer update', async () => {
+    const dbA = new TimelineDB();
+    const dbB = new TimelineDB();
+    await dbA.open();
+    await dbB.open();
+    await dbA.putEvents([ev('same-id', 'srv1:keep', 1000)]);
+
+    const updatedEvent = {
+      ...ev('same-id', 'srv1:keep', 1000),
+      payload: { text: 'updated-concurrently' },
+    } as TimelineEvent;
+
+    const [compactRes] = await Promise.all([
+      dbA.compactIfBloated({ force: true }),
+      dbB.putEvents([updatedEvent]),
+    ]);
+    expect(typeof compactRes.compacted).toBe('boolean');
+
+    const rows = await dbA.getRecentEvents('srv1:keep', { limit: 10 });
+    expect(rows.map((e) => e.eventId)).toEqual(['same-id']);
+    expect(rows[0]?.payload).toEqual({ text: 'updated-concurrently' });
+  });
 });
 

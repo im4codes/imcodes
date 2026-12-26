@@ -95,18 +95,39 @@ export function ensureJsdomStorage(prop: 'localStorage' | 'sessionStorage'): voi
 export function ensureJsdomWebLocks(): void {
   if (typeof navigator === 'undefined') return;
   if (navigator.locks && typeof navigator.locks.request === 'function') return;
+  const heldExclusive = new Set<string>();
+  const sharedCounts = new Map<string, number>();
   const tails = new Map<string, Promise<void>>();
   const locks = {
     request: async <T>(
       name: string,
-      optionsOrCb: { signal?: AbortSignal; ifAvailable?: boolean } | ((lock: { name: string; mode: string }) => Promise<T>),
-      maybeCb?: (lock: { name: string; mode: string }) => Promise<T>,
+      optionsOrCb: { signal?: AbortSignal; ifAvailable?: boolean; mode?: 'shared' | 'exclusive' } | ((lock: { name: string; mode: string } | null) => Promise<T>),
+      maybeCb?: (lock: { name: string; mode: string } | null) => Promise<T>,
     ): Promise<T> => {
       const options = typeof optionsOrCb === 'function' ? undefined : optionsOrCb;
       const callback = typeof optionsOrCb === 'function' ? optionsOrCb : maybeCb!;
+      const mode = options?.mode ?? 'exclusive';
       const signal = options?.signal;
       if (signal?.aborted) {
         throw new DOMException('Aborted', 'AbortError');
+      }
+      if (options?.ifAvailable) {
+        const busy = mode === 'exclusive'
+          ? heldExclusive.has(name) || (sharedCounts.get(name) ?? 0) > 0
+          : heldExclusive.has(name);
+        if (busy) {
+          return await callback(null);
+        }
+      }
+      if (mode === 'shared' && !heldExclusive.has(name)) {
+        sharedCounts.set(name, (sharedCounts.get(name) ?? 0) + 1);
+        try {
+          return await callback({ name, mode: 'shared' });
+        } finally {
+          const nextCount = (sharedCounts.get(name) ?? 1) - 1;
+          if (nextCount <= 0) sharedCounts.delete(name);
+          else sharedCounts.set(name, nextCount);
+        }
       }
       const prev = tails.get(name) ?? Promise.resolve();
       let release!: () => void;
@@ -124,8 +145,16 @@ export function ensureJsdomWebLocks(): void {
             resolve();
           });
         });
-        return await callback({ name, mode: 'exclusive' });
+        if (mode === 'exclusive') heldExclusive.add(name);
+        else sharedCounts.set(name, (sharedCounts.get(name) ?? 0) + 1);
+        return await callback({ name, mode });
       } finally {
+        if (mode === 'exclusive') heldExclusive.delete(name);
+        else {
+          const nextCount = (sharedCounts.get(name) ?? 1) - 1;
+          if (nextCount <= 0) sharedCounts.delete(name);
+          else sharedCounts.set(name, nextCount);
+        }
         release();
         if (tails.get(name) === next) {
           tails.delete(name);

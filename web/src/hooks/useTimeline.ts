@@ -2284,12 +2284,15 @@ function mixStringHash(hash: number, value: string): number {
   return h;
 }
 
-const SNAPSHOT_HASH_MAX_DEPTH = 6;
+const SNAPSHOT_HASH_MAX_DEPTH = 32;
+const SNAPSHOT_HASH_MAX_NODES = 4_096;
 
 /**
  * Computes a bounded dual-FNV-1a hash over `value`. Returns `null` whenever a
- * nested object exceeds `SNAPSHOT_HASH_MAX_DEPTH` or contains a cycle so the
- * caller NEVER treats two unhashed deep objects as equal.
+ * nested object exceeds `SNAPSHOT_HASH_MAX_DEPTH` (32), `SNAPSHOT_HASH_MAX_NODES`
+ * (4,096), or contains a cycle so the caller NEVER treats two unhashed objects
+ * as equal while keeping normal deep tool payloads (depth 6-31) completely free
+ * of `JSON.stringify` on unchanged refreshes.
  */
 function mixSnapshotValue(
   h1: number,
@@ -2297,6 +2300,7 @@ function mixSnapshotValue(
   value: unknown,
   depth: number,
   seen: Set<object>,
+  budget: { nodes: number },
 ): [number, number] | null {
   if (value === null) return [Math.imul(h1 ^ 0x51, 16777619), Math.imul(h2 ^ 0x19, 2246822507)];
   const t = typeof value;
@@ -2313,7 +2317,8 @@ function mixSnapshotValue(
   }
   if (t !== 'object') return [h1, h2];
   const obj = value as object;
-  if (depth >= SNAPSHOT_HASH_MAX_DEPTH || seen.has(obj)) {
+  budget.nodes += 1;
+  if (depth >= SNAPSHOT_HASH_MAX_DEPTH || budget.nodes > SNAPSHOT_HASH_MAX_NODES || seen.has(obj)) {
     return null;
   }
   seen.add(obj);
@@ -2323,7 +2328,7 @@ function mixSnapshotValue(
     if (Array.isArray(obj)) {
       a = Math.imul(a ^ obj.length ^ 0x61, 16777619);
       for (let i = 0; i < obj.length; i += 1) {
-        const next = mixSnapshotValue(a, b, obj[i], depth + 1, seen);
+        const next = mixSnapshotValue(a, b, obj[i], depth + 1, seen, budget);
         if (next === null) return null;
         [a, b] = next;
         a = Math.imul(a ^ i, 16777619);
@@ -2338,7 +2343,7 @@ function mixSnapshotValue(
         if (v === undefined) continue;
         a = mixStringHash(a, k);
         b = mixStringHash(b ^ 0x7e, k);
-        const next = mixSnapshotValue(a, b, v, depth + 1, seen);
+        const next = mixSnapshotValue(a, b, v, depth + 1, seen, budget);
         if (next === null) return null;
         [a, b] = next;
       }
@@ -2402,13 +2407,14 @@ function computeTimelineSnapshotFingerprint(tail: readonly TimelineEvent[]): str
   let h1 = 2166136261;
   let h2 = 2246822507;
   const seen = new Set<object>();
+  const budget = { nodes: 0 };
   for (let i = 0; i < tail.length; i += 1) {
     const ev = tail[i]!;
     h1 = mixStringHash(h1, ev.eventId);
     h2 = mixStringHash(h2, ev.type);
     h1 ^= (ev.ts | 0) ^ Math.imul(ev.seq | 0, 31) ^ Math.imul(ev.epoch | 0, 131);
     h1 = Math.imul(h1, 16777619);
-    const next = mixSnapshotValue(h1, h2, ev.payload, 0, seen);
+    const next = mixSnapshotValue(h1, h2, ev.payload, 0, seen, budget);
     if (next === null) return null;
     [h1, h2] = next;
     h1 ^= 0x9e3779b9;

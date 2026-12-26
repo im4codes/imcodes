@@ -7398,12 +7398,21 @@ describe('useTimeline window-isolated cache bounds', () => {
         __flushTimelineSnapshotsBeforeFreezeForTests();
         expect(localStorage.getItem(storageKey)).toContain('val_aaaa');
 
-        // Identical deep content with new object refs -> full serialized hash skips redundant write!
+        // Identical deep content (depth 7) with new object refs -> ZERO JSON.stringify AND ZERO setItem!
+        const strSpy = vi.spyOn(JSON, 'stringify');
         lsSetSpy.mockClear();
+        strSpy.mockClear();
         ingestTimelineEventForCache(makeDeepTool('val_aaaa'), serverId);
         await vi.advanceTimersByTimeAsync(1_000);
         __flushTimelineSnapshotsBeforeFreezeForTests();
         expect(lsSetSpy.mock.calls.filter(([k]) => k === storageKey)).toHaveLength(0);
+        const serializedToolCalls = strSpy.mock.calls.filter(([arg]) => {
+          if (!arg || typeof arg !== 'object') return false;
+          const rec = arg as Record<string, unknown>;
+          return rec.eventId === 'fp-deep-tool' || rec.tool === 'exec' || rec.type === 'tool.call';
+        });
+        expect(serializedToolCalls).toHaveLength(0);
+        strSpy.mockRestore();
 
         // Mutated depth-7 leaf of identical length -> MUST persist updated detail!
         lsSetSpy.mockClear();
@@ -7412,6 +7421,33 @@ describe('useTimeline window-isolated cache bounds', () => {
         __flushTimelineSnapshotsBeforeFreezeForTests();
         expect(lsSetSpy.mock.calls.filter(([k]) => k === storageKey).length).toBeGreaterThanOrEqual(1);
         expect(localStorage.getItem(storageKey)).toContain('val_bbbb');
+
+        // Extreme depth (34 > SNAPSHOT_HASH_MAX_DEPTH=32) still falls back safely and NEVER swallows mutations!
+        const makeUltraDeep = (leaf: string) => {
+          let cur: Record<string, unknown> = { leaf };
+          for (let d = 0; d < 34; d += 1) cur = { n: cur };
+          return {
+            eventId: 'fp-ultra-deep',
+            sessionId,
+            ts: 5000,
+            epoch: 1,
+            seq: 5,
+            source: 'daemon',
+            confidence: 'high',
+            type: 'tool.call',
+            payload: { tool: 'deep', input: cur },
+          } as unknown as TimelineEvent;
+        };
+        ingestTimelineEventForCache(makeUltraDeep('ultra_1111'), serverId);
+        await vi.advanceTimersByTimeAsync(1_000);
+        __flushTimelineSnapshotsBeforeFreezeForTests();
+        expect(localStorage.getItem(storageKey)).toContain('ultra_1111');
+        lsSetSpy.mockClear();
+        ingestTimelineEventForCache(makeUltraDeep('ultra_2222'), serverId);
+        await vi.advanceTimersByTimeAsync(1_000);
+        __flushTimelineSnapshotsBeforeFreezeForTests();
+        expect(lsSetSpy.mock.calls.filter(([k]) => k === storageKey).length).toBeGreaterThanOrEqual(1);
+        expect(localStorage.getItem(storageKey)).toContain('ultra_2222');
       } finally {
         vi.useRealTimers();
       }
