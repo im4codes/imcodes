@@ -263,7 +263,7 @@ fi
 #     the user manager is unavailable.
 #   - stdout/stderr go to a log so we can inspect failures.
 #   - `&` + `disown` releases it from the current shell's job table.
-LOG="${TMPDIR:-/tmp}/imcodes-restart-daemon.log"
+LOG="${TMPDIR:-/tmp}/imcodes-restart-daemon-$(id -u).log"
 echo "Detaching restart; logs: $LOG"
 
 if [[ "$(uname -s)" == "Linux" ]]; then

@@ -10,7 +10,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import logger from '../util/logger.js';
 import { resolvePosixDaemonServicePaths } from '../util/posix-daemon-service.js';
-import { ensureMacosLaunchAgentTarget, restartMacosLaunchAgentDetached, MACOS_LAUNCH_ENSURE_REASON } from '../util/macos-launch-agent.js';
+import { ensureMacosLaunchAgentKeepAlive, ensureMacosLaunchAgentTarget, restartMacosLaunchAgentDetached, MACOS_LAUNCH_ENSURE_REASON } from '../util/macos-launch-agent.js';
 import { recordMacosFdaStatus } from '../util/macos-full-disk-access.js';
 import { MACOS_LAUNCH_MIGRATION_MODE } from '../../shared/macos-daemon-launch.js';
 import { MACOS_FDA_PANE_STATE, MACOS_FDA_STATE } from '../../shared/macos-full-disk-access.js';
@@ -48,6 +48,10 @@ export async function runMacosLaunchHealth(deps: MacosLaunchHealthDeps = {}): Pr
     const last = readMarkerAt(markerPath);
     if (last === undefined || now() - last >= MACOS_LAUNCH_MIGRATION_MIN_SPACING_MS) {
       const result = ensureMacosLaunchAgentTarget({ plistPath: service.launchAgentPath, mode: MACOS_LAUNCH_MIGRATION_MODE.STARTUP });
+      const keepAliveResult = ensureMacosLaunchAgentKeepAlive(service.launchAgentPath);
+      if (keepAliveResult.changed) {
+        logger.info({ addedKeys: keepAliveResult.addedKeys, plist: service.launchAgentPath }, 'Backfilled KeepAlive/RunAtLoad on macOS launch agent plist (applied on next load; no self-bootout)');
+      }
       if (result.changed) {
         try {
           mkdirSync(service.stateHome, { recursive: true });

@@ -35,7 +35,33 @@ function readLaunchAgentXml(path: string): string {
   return execFileSync('/usr/bin/plutil', ['-convert', 'xml1', '-o', '-', path], { encoding: 'utf8', timeout: 3000 });
 }
 
-/** Identify an existing enrolled launch agent before editing or restarting it.
+function extractPlistStringValue(xml: string, key: string): string | undefined {
+  return new RegExp('<key>\\s*' + key + '\\s*</key>\\s*<string>([^<]*)</string>').exec(xml)?.[1]
+    ?.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&');
+}
+
+function isManagedMacosLaunchAgentXml(xml: string, expectedLabel?: string): boolean {
+  const label = extractPlistStringValue(xml, 'Label');
+  if (!label) return false;
+  if (expectedLabel !== undefined) {
+    if (label !== expectedLabel) return false;
+  } else if (label !== 'cc.imcodes.daemon' && label !== 'imcodes.daemon' && !label.startsWith('imcodes.daemon.')) {
+    return false;
+  }
+  if (/<key>Disabled<\/key>\s*<true\s*\/>/.test(xml)) return false;
+  const args = parsePlistProgramArguments(xml);
+  if (!args || args.length < 3) return false;
+  const configuredProgram = extractPlistStringValue(xml, 'Program');
+  if (configuredProgram && configuredProgram !== args[0]) return false;
+  const script = basename(args[0]!) === basename(MACOS_DAEMON_LAUNCH.PREFLIGHT_RELATIVE);
+  const node = /^node([0-9._-].*)?$/.test(basename(args[0]!)) && readHead(args[0]!) !== '#!';
+  const target = realOrSelf(script ? args[0]! : args[1]!);
+  if ((!script && !node) || !/\/(?:imcodes|daemon-runtime\/(?:current|releases\/[^/]+)\/package)\/(?:dist\/src\/index\.js|bin\/imcodes-launch\.(?:mjs|sh))$/.test(target)) return false;
+  return args[script ? 1 : 2] === 'start' && args.includes('--foreground');
+}
+
+/**
+ * Identify an existing enrolled launch agent before editing or restarting it.
  * A matching label alone (including a registered job with a missing plist) is
  * not ownership evidence. Never reconstruct a deleted plist from that label.
  */
@@ -62,27 +88,15 @@ export function selectManagedMacosLaunchAgent(input: {
     } catch { return false; }
   });
   const owned: string[] = [];
-  const stringValue = (xml: string, key: string) =>
-    new RegExp('<key>\\s*' + key + '\\s*</key>\\s*<string>([^<]*)</string>').exec(xml)?.[1]
-      ?.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&');
   for (const label of labels) {
     const path = join(dir, label + '.plist');
     let xml: string;
     try { if (!lstatSync(path).isFile()) continue; xml = readLaunchAgentXml(path); } catch { continue; }
-    if (stringValue(xml, 'Label') !== label || /<key>Disabled<\/key>\s*<true\s*\/>/.test(xml)) continue;
-    const configuredHome = stringValue(xml, 'HOME');
+    if (!isManagedMacosLaunchAgentXml(xml, label)) continue;
+    const configuredHome = extractPlistStringValue(xml, 'HOME');
     if (configuredHome && realOrSelf(resolve(configuredHome)) !== realOrSelf(resolve(home))) continue;
-    const configuredState = stringValue(xml, 'IMCODES_HOME');
+    const configuredState = extractPlistStringValue(xml, 'IMCODES_HOME');
     if (configuredState ? realOrSelf(resolve(configuredState)) !== realOrSelf(resolve(stateDir)) : service.scoped) continue;
-    const args = parsePlistProgramArguments(xml);
-    if (!args || args.length < 3) continue;
-    const configuredProgram = stringValue(xml, 'Program');
-    if (configuredProgram && configuredProgram !== args[0]) continue;
-    const script = basename(args[0]!) === basename(MACOS_DAEMON_LAUNCH.PREFLIGHT_RELATIVE);
-    const node = /^node([0-9._-].*)?$/.test(basename(args[0]!)) && readHead(args[0]!) !== '#!';
-    const target = realOrSelf(script ? args[0]! : args[1]!);
-    if ((!script && !node) || !/\/(?:imcodes|daemon-runtime\/(?:current|releases\/[^/]+)\/package)\/(?:dist\/src\/index\.js|bin\/imcodes-launch\.(?:mjs|sh))$/.test(target)) continue;
-    if (args[script ? 1 : 2] !== 'start' || !args.includes('--foreground')) continue;
     if (registered(label, path)) owned.push(path);
   }
   // Ambiguous concurrent registrations are not safe to take over.
@@ -272,6 +286,49 @@ export function ensureMacosLaunchAgentTarget(options: {
     return { changed: false, reason: MACOS_LAUNCH_ENSURE_REASON.WRITE_FAILED, from: args, to: planned };
   }
   return { changed: true, reason: MACOS_LAUNCH_ENSURE_REASON.REWRITTEN, from: args, to: planned };
+}
+
+/**
+ * Backfill missing `<key>KeepAlive</key><true/>` and `<key>RunAtLoad</key><true/>`
+ * entries on an existing managed, non-disabled IM.codes LaunchAgent plist.
+ * Leaves symlinks, disabled plists, unmanaged/custom plists, and plists that
+ * already declare both keys untouched byte-for-byte.
+ */
+export function ensureMacosLaunchAgentKeepAlive(
+  plistPath: string,
+): { changed: boolean; reason: 'no_plist' | 'disabled_or_unmanaged' | 'unchanged' | 'rewritten' | 'write_failed'; addedKeys?: string[] } {
+  let xml: string;
+  try {
+    if (!lstatSync(plistPath).isFile()) return { changed: false, reason: 'no_plist' };
+    xml = readLaunchAgentXml(plistPath);
+  } catch {
+    return { changed: false, reason: 'no_plist' };
+  }
+  if (!isManagedMacosLaunchAgentXml(xml)) {
+    return { changed: false, reason: 'disabled_or_unmanaged' };
+  }
+  const missing: string[] = [];
+  if (!/<key>\s*RunAtLoad\s*<\/key>/u.test(xml)) missing.push('RunAtLoad');
+  if (!/<key>\s*KeepAlive\s*<\/key>/u.test(xml)) missing.push('KeepAlive');
+  if (missing.length === 0) {
+    return { changed: false, reason: 'unchanged' };
+  }
+  const closingMatch = /(<\/dict>\s*<\/plist>)/u.exec(xml);
+  if (!closingMatch) {
+    return { changed: false, reason: 'disabled_or_unmanaged' };
+  }
+  const snippet = missing.map((key) => `  <key>${key}</key>\n  <true/>\n`).join('');
+  const rewritten = xml.slice(0, closingMatch.index) + snippet + xml.slice(closingMatch.index);
+  try {
+    const backup = `${plistPath}${MACOS_LAUNCH_BACKUP_SUFFIX}`;
+    if (!existsSync(backup)) copyFileSync(plistPath, backup);
+    const temp = `${plistPath}.${process.pid}.tmp`;
+    writeFileSync(temp, rewritten, 'utf8');
+    renameSync(temp, plistPath);
+  } catch {
+    return { changed: false, reason: 'write_failed', addedKeys: missing };
+  }
+  return { changed: true, reason: 'rewritten', addedKeys: missing };
 }
 
 /**

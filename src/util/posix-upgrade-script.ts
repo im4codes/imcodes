@@ -791,6 +791,18 @@ repair_recovery_timer() {
   else
     log "[recovery] recovery timer installation/repair FAILED (non-fatal); retry on next upgrade"
   fi
+  if [ -f "$RECOVERY_UTIL/linux-keepalive.js" ]; then
+    if "$NODE" --input-type=module -e '
+      import { pathToFileURL } from "node:url";
+      const [util, node, entry] = process.argv.slice(1);
+      const { ensureLinuxDaemonKeepalive } = await import(pathToFileURL(util + "/linux-keepalive.js").href);
+      ensureLinuxDaemonKeepalive({ nodePath: node, entryPath: entry, skipRecovery: true });
+    ' "$RECOVERY_UTIL" "$NODE" "$NEW_IMCODES_SCRIPT" >> "$LOG" 2>&1; then
+      log "[keepalive] linux keepalive backfill OK"
+    else
+      log "[keepalive] linux keepalive backfill FAILED (non-fatal)"
+    fi
+  fi
 }
 
 

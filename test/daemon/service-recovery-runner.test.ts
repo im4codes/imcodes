@@ -134,11 +134,25 @@ describe('shipped recovery trigger', () => {
     expect(restarts).toBe(0);
   });
 
-  it('defers to systemd when the unit is already not active', async () => {
-    const outcome = await runShippedServiceRecovery(overrides({
-      readUnit: () => ({ activeState: 'failed', subState: 'failed', mainPid: 0 }),
+  it('recovers a failed (start-limit-hit) unit via reset-failed + restart, while leaving inactive stopped', async () => {
+    const ops: string[] = [];
+    const failedOutcome = await runShippedServiceRecovery(overrides({
+      readUnit: () => ({ activeState: 'failed', subState: 'failed', mainPid: 0, result: 'start-limit-hit' }),
+      resetFailedUnit: () => { ops.push('reset-failed'); },
+      restartUnit: () => { ops.push('restart'); },
     }), 'linux');
-    expect(outcome).toEqual({ action: 'none', reason: 'unit-not-active:failed' });
+    expect(failedOutcome).toMatchObject({
+      action: 'recovered',
+      restarted: true,
+      recoveryReason: 'failed-unit',
+      unitResult: 'start-limit-hit',
+    });
+    expect(ops).toEqual(['reset-failed', 'restart']);
+
+    const inactiveOutcome = await runShippedServiceRecovery(overrides({
+      readUnit: () => ({ activeState: 'inactive', subState: 'dead', mainPid: 0 }),
+    }), 'linux');
+    expect(inactiveOutcome).toEqual({ action: 'none', reason: 'unit-not-active:inactive' });
   });
 
   it('does nothing when unit state cannot be read', async () => {

@@ -30,6 +30,7 @@ export interface SystemdUnitView {
   activeState: string;
   subState: string;
   mainPid: number;
+  result?: string;
 }
 
 export interface ServiceRecoveryDeps {
@@ -43,6 +44,8 @@ export interface ServiceRecoveryDeps {
   signalPid: (pid: number, signal: 'SIGTERM' | 'SIGKILL') => void;
   readLockMetadata: () => InstanceLockMetadata | null;
   removeLockArtifacts: () => void;
+  /** Optional hook to clear systemd's failed/start-limit-hit state before restarting. */
+  resetFailedUnit?: () => void;
   restartUnit: () => void;
   readRecoveryStamp: () => ServiceRecoveryStamp | null;
   writeRecoveryStamp: (stamp: ServiceRecoveryStamp) => void;
@@ -59,6 +62,8 @@ export type ServiceRecoveryOutcome =
     terminatedPids: number[];
     clearedLockArtifacts: boolean;
     restarted: true;
+    recoveryReason?: 'false-active' | 'failed-unit';
+    unitResult?: string;
   };
 
 export interface ServiceRecoveryStamp {
@@ -79,8 +84,38 @@ export async function recoverFalseActiveDaemonService(
 ): Promise<ServiceRecoveryOutcome> {
   const unit = deps.readUnit();
   if (!unit) return { action: 'none', reason: 'unit-state-unavailable' };
+  if (unit.activeState === 'failed') {
+    // systemd stops retrying after StartLimitBurst (e.g. Result=start-limit-hit)
+    // and leaves the unit `failed` indefinitely. Unlike `inactive`/`deactivating`
+    // (an intentional stop), `failed` is always an error state — reset and restart
+    // under the shared cooldown and authority-socket safety checks.
+    const previous = deps.readRecoveryStamp();
+    if (previous && deps.now() - previous.attemptedAt < RECOVERY_MIN_INTERVAL_MS) {
+      return { action: 'none', reason: 'recovery-attempted-recently' };
+    }
+    if (await deps.authoritySocketReachable()) {
+      return { action: 'none', reason: 'authority-socket-reachable' };
+    }
+    const unitResult = unit.result?.trim() || unit.subState?.trim() || 'unknown';
+    deps.writeRecoveryStamp({
+      attemptedAt: deps.now(),
+      pid: 0,
+      startToken: `failed:${unitResult}`,
+    });
+    deps.resetFailedUnit?.();
+    deps.restartUnit();
+    return {
+      action: 'recovered',
+      zombieMainPid: 0,
+      terminatedPids: [],
+      clearedLockArtifacts: false,
+      restarted: true,
+      recoveryReason: 'failed-unit',
+      ...(unit.result ? { unitResult: unit.result } : {}),
+    };
+  }
   if (unit.activeState !== 'active') {
-    // systemd already considers the unit down, so its own Restart= applies.
+    // Respect intentional stops (`inactive`/`deactivating`) and in-progress transitions.
     return { action: 'none', reason: `unit-not-active:${unit.activeState}` };
   }
   if (!Number.isSafeInteger(unit.mainPid) || unit.mainPid <= 0) {
@@ -158,9 +193,12 @@ export function readRecoveryStamp(path = RECOVERY_STAMP_PATH): ServiceRecoverySt
         : null;
     }
     const parsed = JSON.parse(raw) as Partial<ServiceRecoveryStamp>;
+    const validFailedSentinel = parsed.pid === 0
+      && typeof parsed.startToken === 'string' && parsed.startToken.startsWith('failed:');
+    const validOwner = Number.isSafeInteger(parsed.pid) && Number(parsed.pid) > 0
+      && typeof parsed.startToken === 'string' && parsed.startToken.length > 0;
     return Number.isSafeInteger(parsed.attemptedAt) && Number(parsed.attemptedAt) > 0
-      && Number.isSafeInteger(parsed.pid) && Number(parsed.pid) > 0
-      && typeof parsed.startToken === 'string' && parsed.startToken.length > 0
+      && (validOwner || validFailedSentinel)
       ? parsed as ServiceRecoveryStamp
       : null;
   } catch {

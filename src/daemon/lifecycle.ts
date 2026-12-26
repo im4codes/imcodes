@@ -96,7 +96,8 @@ import { augmentEnvWithBundledNodeToolchain } from '../util/bundled-npm.js';
 import { registerMemoryProbe } from './memory-probes.js';
 import { DAEMON_MEMORY_GUARD_EXIT_CODE, DAEMON_MEMORY_GUARD_HARD_EXIT_MS } from '../../shared/daemon-memory-guard.js';
 import { recordDaemonStart } from '../util/daemon-status.js';
-import { repairInstalledSystemdServiceUnit } from '../util/systemd-unit-repair.js';
+import { ensureLinuxDaemonKeepalive } from '../util/linux-keepalive.js';
+import { ensureWindowsDaemonKeepaliveOnStartup } from '../util/windows-launch-artifacts.js';
 import { installDaemonRuntimeDiagnosticsProvider } from './runtime-diagnostics.js';
 import { P2P_TERMINAL_RUN_STATUSES } from '../../shared/p2p-status.js';
 import { pickReadableSessionDisplay } from '../../shared/session-display.js';
@@ -978,12 +979,23 @@ export async function startup(): Promise<DaemonContext> {
 
   if (process.platform === 'linux' && !process.env.VITEST && process.env.NODE_ENV !== 'test') {
     try {
-      const unitRepair = repairInstalledSystemdServiceUnit();
-      if (unitRepair.changed) {
-        logger.info({ unitPath: unitRepair.unitPath }, 'Repaired installed systemd unit with OOMPolicy=continue');
+      const keepalive = ensureLinuxDaemonKeepalive();
+      if (!keepalive.skipped) {
+        logger.info({ keepalive }, 'Reconciled Linux daemon keepalive on startup');
       }
     } catch (err) {
-      logger.warn({ err }, 'Failed to repair installed systemd unit on startup (non-fatal)');
+      logger.warn({ err }, 'Failed to reconcile Linux daemon keepalive on startup (non-fatal)');
+    }
+  } else if (process.platform === 'win32' && !process.env.VITEST && process.env.NODE_ENV !== 'test') {
+    try {
+      const keepalive = ensureWindowsDaemonKeepaliveOnStartup();
+      if (keepalive.action === 'created' || keepalive.action === 'repaired') {
+        logger.info({ keepalive }, 'Reconciled Windows daemon keepalive on startup');
+      } else if (keepalive.action === 'repair_failed') {
+        logger.warn({ keepalive }, 'Failed to reconcile Windows daemon keepalive on startup (non-fatal)');
+      }
+    } catch (err) {
+      logger.warn({ err }, 'Failed to reconcile Windows daemon keepalive on startup (non-fatal)');
     }
   }
 

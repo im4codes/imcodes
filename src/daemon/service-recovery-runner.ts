@@ -43,10 +43,12 @@ function systemctlShow(property: string): string {
 function readUnitView(): SystemdUnitView | null {
   const activeState = systemctlShow('ActiveState');
   if (!activeState) return null;
+  const result = systemctlShow('Result');
   return {
     activeState,
     subState: systemctlShow('SubState'),
     mainPid: Number.parseInt(systemctlShow('MainPID'), 10) || 0,
+    ...(result ? { result } : {}),
   };
 }
 
@@ -83,6 +85,9 @@ export function buildShippedRecoveryDeps(
     signalPid: (pid, signal) => { try { process.kill(pid, signal); } catch { /* already gone */ } },
     readLockMetadata: () => readInstanceLockMetadata(),
     removeLockArtifacts: () => removeInstanceLockArtifacts(),
+    resetFailedUnit: () => {
+      execFileSync('systemctl', ['--user', 'reset-failed', DAEMON_UNIT], { stdio: 'ignore' });
+    },
     restartUnit: () => {
       execFileSync('systemctl', ['--user', 'restart', DAEMON_UNIT], { stdio: 'ignore' });
     },

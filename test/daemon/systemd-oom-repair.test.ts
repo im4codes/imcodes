@@ -7,6 +7,8 @@ import { fileURLToPath } from 'node:url';
 import {
   SYSTEMD_DAEMON_KILL_MODE,
   SYSTEMD_DAEMON_OOM_POLICY,
+  SYSTEMD_DAEMON_RESTART,
+  SYSTEMD_DAEMON_RESTART_SEC,
   SYSTEMD_DAEMON_SEND_SIGKILL,
   SYSTEMD_DAEMON_TIMEOUT_STOP_SEC,
   isManagedImcodesSystemdUnit,
@@ -93,6 +95,9 @@ describe('systemd unit OOMPolicy=continue patching & ownership', () => {
       '',
       '[Service]',
       'ExecStart = /opt/imcodes/bin/imcodes-launch.sh start',
+      'Restart = on-failure',
+      'Restart = no',
+      'RestartSec = 30',
       'KillMode = process',
       'OOMPolicy=continue',
       'OOMPolicy = stop',
@@ -108,6 +113,11 @@ describe('systemd unit OOMPolicy=continue patching & ownership', () => {
     const once = patchSystemdServiceUnit(shadowed, { ensureForeground: true });
     const serviceSection = once.slice(once.indexOf('[Service]'), once.indexOf('[Install]'));
     expect(serviceSection).toContain('ExecStart=/opt/imcodes/bin/imcodes-launch.sh start --foreground');
+    expect(serviceSection.match(/^Restart=/gm)).toHaveLength(1);
+    expect(serviceSection).toContain(SYSTEMD_DAEMON_RESTART);
+    expect(serviceSection.match(/^RestartSec=/gm)).toHaveLength(1);
+    expect(serviceSection).toContain(SYSTEMD_DAEMON_RESTART_SEC);
+    expect(serviceSection).not.toContain('on-failure');
     expect(serviceSection.match(/OOMPolicy/g)).toHaveLength(1);
     expect(serviceSection).toContain(SYSTEMD_DAEMON_OOM_POLICY);
     expect(serviceSection).not.toContain('stop');

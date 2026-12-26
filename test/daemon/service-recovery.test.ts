@@ -148,13 +148,53 @@ describe('false-active daemon service recovery', () => {
     expect(h.restarts).toBe(0);
   });
 
-  it('defers to systemd when the unit is not active', async () => {
-    for (const activeState of ['inactive', 'failed', 'activating']) {
+  it('leaves intentional stop and non-failed inactive states untouched', async () => {
+    for (const activeState of ['inactive', 'deactivating', 'activating']) {
       const h = harness({ unit: { activeState, subState: 'dead', mainPid: 1483961 } });
       const outcome = await recoverFalseActiveDaemonService(h.deps);
       expect(outcome).toEqual({ action: 'none', reason: `unit-not-active:${activeState}` });
       expect(h.restarts).toBe(0);
     }
+  });
+
+  it('recovers a failed (start-limit-hit) unit by resetting failed state before restarting, with cooldown and socket guard', async () => {
+    const order: string[] = [];
+    const h = harness({
+      unit: { activeState: 'failed', subState: 'failed', mainPid: 0, result: 'start-limit-hit' },
+    });
+    h.deps.resetFailedUnit = () => { order.push('reset-failed'); };
+    const origRestart = h.deps.restartUnit;
+    h.deps.restartUnit = () => { order.push('restart'); origRestart(); };
+
+    const outcome = await recoverFalseActiveDaemonService(h.deps);
+    expect(outcome).toEqual({
+      action: 'recovered',
+      zombieMainPid: 0,
+      terminatedPids: [],
+      clearedLockArtifacts: false,
+      restarted: true,
+      recoveryReason: 'failed-unit',
+      unitResult: 'start-limit-hit',
+    });
+    expect(order).toEqual(['reset-failed', 'restart']);
+    expect(h.stamp.value).toMatchObject({ pid: 0, startToken: 'failed:start-limit-hit' });
+
+    // Cooldown prevents restart storm on repeated timer ticks.
+    h.deps.now = () => 10_000_000 + RECOVERY_MIN_INTERVAL_MS - 1;
+    expect(await recoverFalseActiveDaemonService(h.deps)).toEqual({
+      action: 'none',
+      reason: 'recovery-attempted-recently',
+    });
+    expect(h.restarts).toBe(1);
+
+    // Authority socket reachable blocks restart even after cooldown elapses.
+    h.deps.now = () => 10_000_000 + RECOVERY_MIN_INTERVAL_MS + 1;
+    h.deps.authoritySocketReachable = async () => true;
+    expect(await recoverFalseActiveDaemonService(h.deps)).toEqual({
+      action: 'none',
+      reason: 'authority-socket-reachable',
+    });
+    expect(h.restarts).toBe(1);
   });
 
   it('does nothing when the unit reports no main process', async () => {
@@ -244,6 +284,11 @@ describe('false-active daemon service recovery', () => {
       const stamp = { attemptedAt: 10_000_000, pid: 1483961, startToken: 'linux:45316174' };
       writeRecoveryStamp(stamp, path);
       expect(readRecoveryStamp(path)).toEqual(stamp);
+      const failedStamp = { attemptedAt: 10_001_000, pid: 0, startToken: 'failed:start-limit-hit' };
+      writeRecoveryStamp(failedStamp, path);
+      expect(readRecoveryStamp(path)).toEqual(failedStamp);
+      writeFileSync(path, JSON.stringify({ attemptedAt: 10_001_000, pid: 0, startToken: 'bogus' }));
+      expect(readRecoveryStamp(path)).toBeNull();
       writeFileSync(path, '9000000\n');
       expect(readRecoveryStamp(path)).toEqual({ attemptedAt: 9_000_000, pid: 0, startToken: '' });
       writeFileSync(path, '{broken');

@@ -54,9 +54,10 @@ describe('Linux unit templates', () => {
     expect(serviceSection(relativePath)).toContain('${renderSystemdTerminalDiagnostics()}');
   });
 
-  it.each(INSTALLERS)('%s still declares a restart policy and spacing', (relativePath) => {
+  it.each(INSTALLERS)('%s declares Restart=always and RestartSec=5', (relativePath) => {
     const service = serviceSection(relativePath);
-    expect(service).toMatch(/Restart=(always|on-failure)/);
+    expect(service).toContain('Restart=always');
+    expect(service).not.toContain('Restart=on-failure');
     expect(service).toContain('RestartSec=5');
   });
 
