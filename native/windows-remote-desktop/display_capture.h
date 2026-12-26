@@ -157,6 +157,12 @@ struct DisplayInfo {
   // inferred from a vendor/GPU name and therefore cannot select an unrelated
   // third-party virtual-display adapter.
   bool imcodes_virtual = false;
+  // Set for verified same-user local external display sources backed by a
+  // named DXGI shared texture and a same-user Named Pipe input channel.
+  bool external_source = false;
+  std::string external_source_id;
+  uint32_t external_pid = 0;
+  bool external_use_keyed_mutex = true;
   LUID adapter_luid{};
   UINT output_index = 0;
   /**
@@ -354,6 +360,7 @@ class DxgiDesktopSource : public webrtc::VideoTrackSource {
   bool InitializeDuplication();
   void ResetDuplication();
   void CaptureLoop();
+  void ExternalCaptureLoop();
   bool CaptureOne(
       CaptureWaitPolicy wait_policy = CaptureWaitPolicy::kReuseLastFrame);
   bool ReuseLastFrameAfterWait();
@@ -375,6 +382,7 @@ class DxgiDesktopSource : public webrtc::VideoTrackSource {
   webrtc::VideoBroadcaster broadcaster_;
   std::mutex state_mutex_;
   std::atomic<bool> running_{false};
+  HANDLE external_stop_event_ = nullptr;
   std::atomic<int> target_fps_{30};
   std::thread capture_thread_;
   std::mutex first_frame_mutex_;

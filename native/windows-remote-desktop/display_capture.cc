@@ -3,6 +3,7 @@
 #include "third_party/imcodes_remote_desktop/brand_logo_generated.h"
 
 #include <d3d11.h>
+#include <d3d11_1.h>
 #include <d3d11_4.h>
 #include <dxgi1_2.h>
 #include <shellscalingapi.h>
@@ -22,6 +23,7 @@
 #include "libyuv/rotate.h"
 #include "rtc_base/logging.h"
 #include "system_wrappers/include/clock.h"
+#include "third_party/imcodes_remote_desktop/external_display_source.h"
 #include "third_party/imcodes_remote_desktop/json_protocol.h"
 #include "third_party/imcodes_remote_desktop/worker_policy.h"
 
@@ -487,10 +489,38 @@ std::vector<DisplayInfo> EnumerateDisplays() {
                        return left.desktop_rect.top < right.desktop_rect.top;
                      return left.desktop_rect.left < right.desktop_rect.left;
                    });
+  if (displays.size() < kMaxDisplays) {
+    const std::vector<ExternalDisplayDescriptor> external_displays =
+        DiscoverExternalDisplays();
+    for (const ExternalDisplayDescriptor& desc : external_displays) {
+      if (displays.size() >= kMaxDisplays) break;
+      DisplayInfo info;
+      info.id = desc.display_id;
+      info.label = desc.label;
+      info.desktop_rect = {0, 0, desc.width, desc.height};
+      info.width = desc.width;
+      info.height = desc.height;
+      info.rotation_degrees = 0;
+      info.dpi_scale = desc.dpi_scale;
+      info.primary = false;
+      info.available = true;
+      info.imcodes_virtual = false;
+      info.external_source = true;
+      info.external_source_id = desc.source_id;
+      info.external_pid = desc.pid;
+      info.external_use_keyed_mutex = desc.use_keyed_mutex;
+      info.modes = {{desc.width, desc.height}};
+      displays.push_back(std::move(info));
+    }
+  }
   return displays;
 }
 
 std::string DisplaySourceKey(const DisplayInfo& display) {
+  if (display.external_source) {
+    return std::string(kExternalDisplaySourceKeyPrefix) +
+           display.external_source_id;
+  }
   std::ostringstream key;
   key << display.id << ':' << display.desktop_rect.left << ':'
       << display.desktop_rect.top << ':' << display.desktop_rect.right << ':'
@@ -593,13 +623,21 @@ DxgiDesktopSource::~DxgiDesktopSource() {
 void DxgiDesktopSource::Start() {
   bool expected = false;
   if (!running_.compare_exchange_strong(expected, true)) return;
+  if (display_.external_source) {
+    external_stop_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  }
   capture_thread_ = std::thread([this] { CaptureLoop(); });
 }
 
 void DxgiDesktopSource::Stop() {
   if (!running_.exchange(false)) return;
+  if (external_stop_event_) SetEvent(external_stop_event_);
   first_frame_condition_.notify_all();
   if (capture_thread_.joinable()) capture_thread_.join();
+  if (external_stop_event_) {
+    CloseHandle(external_stop_event_);
+    external_stop_event_ = nullptr;
+  }
   std::lock_guard<std::mutex> lock(state_mutex_);
   ResetDuplication();
 }
@@ -742,6 +780,10 @@ void DxgiDesktopSource::SetTargetFps(int fps) {
 }
 
 void DxgiDesktopSource::CaptureLoop() {
+  if (display_.external_source) {
+    ExternalCaptureLoop();
+    return;
+  }
   SetThreadDescription(GetCurrentThread(), L"IM.codes DXGI capture");
   CoInitializeEx(nullptr, COINIT_MULTITHREADED);
   ScopedHighResolutionTimer high_res_timer(1);
@@ -830,6 +872,291 @@ void DxgiDesktopSource::CaptureLoop() {
       next_frame = now;
     }
   }
+  CoUninitialize();
+}
+
+void DxgiDesktopSource::ExternalCaptureLoop() {
+  SetThreadDescription(GetCurrentThread(),
+                       L"IM.codes external display capture");
+  CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+  ScopedHighResolutionTimer high_res_timer(1);
+
+  if (!IsValidExternalDisplaySourceId(display_.external_source_id)) {
+    CoUninitialize();
+    return;
+  }
+  const std::wstring texture_name =
+      DeriveExternalDisplayTextureName(display_.external_source_id);
+  const std::wstring event_name =
+      DeriveExternalDisplayEventName(display_.external_source_id);
+
+  Microsoft::WRL::ComPtr<ID3D11Device1> device1;
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> shared_texture;
+  Microsoft::WRL::ComPtr<IDXGIKeyedMutex> keyed_mutex;
+  HANDLE frame_event = nullptr;
+  auto next_retry = std::chrono::steady_clock::now();
+  auto next_pid_check = next_retry;
+
+  auto reset_external = [&]() {
+    keyed_mutex.Reset();
+    shared_texture.Reset();
+    device1.Reset();
+    if (frame_event) {
+      CloseHandle(frame_event);
+      frame_event = nullptr;
+    }
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    ResetDuplication();
+  };
+
+  auto ensure_external = [&]() -> bool {
+    if (device_ && context_ && device1 && shared_texture &&
+        (!display_.external_use_keyed_mutex || keyed_mutex)) {
+      return true;
+    }
+    reset_external();
+    if (display_.external_pid != 0 &&
+        !VerifySameUserProcessAlive(display_.external_pid)) {
+      return false;
+    }
+    const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1,
+                                        D3D_FEATURE_LEVEL_11_0,
+                                        D3D_FEATURE_LEVEL_10_1,
+                                        D3D_FEATURE_LEVEL_10_0};
+    D3D_FEATURE_LEVEL selected_level{};
+    Microsoft::WRL::ComPtr<ID3D11Device> local_device;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> local_context;
+    HRESULT hr = D3D11CreateDevice(
+        nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, ARRAYSIZE(levels),
+        D3D11_SDK_VERSION, &local_device, &selected_level, &local_context);
+    if (FAILED(hr)) {
+      last_dxgi_hr_.store(static_cast<int32_t>(hr));
+      return false;
+    }
+    Microsoft::WRL::ComPtr<ID3D11Device1> local_device1;
+    hr = local_device.As(&local_device1);
+    if (FAILED(hr)) {
+      last_dxgi_hr_.store(static_cast<int32_t>(hr));
+      return false;
+    }
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> local_shared;
+    hr = local_device1->OpenSharedResourceByName(
+        texture_name.c_str(), DXGI_SHARED_RESOURCE_READ,
+        IID_PPV_ARGS(&local_shared));
+    last_dxgi_hr_.store(static_cast<int32_t>(hr));
+    if (FAILED(hr) || !local_shared) return false;
+    D3D11_TEXTURE2D_DESC desc{};
+    local_shared->GetDesc(&desc);
+    if (desc.Width < static_cast<UINT>(kExternalDisplayMinWidth) ||
+        desc.Width > static_cast<UINT>(kExternalDisplayMaxWidth) ||
+        desc.Height < static_cast<UINT>(kExternalDisplayMinHeight) ||
+        desc.Height > static_cast<UINT>(kExternalDisplayMaxHeight) ||
+        desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM) {
+      return false;
+    }
+    Microsoft::WRL::ComPtr<IDXGIKeyedMutex> local_mutex;
+    if (display_.external_use_keyed_mutex) {
+      hr = local_shared.As(&local_mutex);
+      if (FAILED(hr) || !local_mutex) {
+        last_dxgi_hr_.store(static_cast<int32_t>(hr));
+        return false;
+      }
+    }
+    HANDLE local_event = OpenEventW(SYNCHRONIZE, FALSE, event_name.c_str());
+    {
+      std::lock_guard<std::mutex> lock(state_mutex_);
+      device_ = std::move(local_device);
+      context_ = std::move(local_context);
+      duplication_multithread_protected_ =
+          EnsureD3D11MultithreadProtected(context_.Get());
+    }
+    device1 = std::move(local_device1);
+    shared_texture = std::move(local_shared);
+    keyed_mutex = std::move(local_mutex);
+    frame_event = local_event;
+    return true;
+  };
+
+  auto sleep_with_stop = [&](DWORD wait_ms) {
+    if (external_stop_event_) {
+      WaitForSingleObject(external_stop_event_, wait_ms);
+    } else {
+      std::this_thread::sleep_for(std::chrono::milliseconds(wait_ms));
+    }
+  };
+
+  while (running_.load()) {
+    const auto now = std::chrono::steady_clock::now();
+    if (display_.external_pid != 0 && now >= next_pid_check) {
+      next_pid_check = now + std::chrono::milliseconds(500);
+      if (!VerifySameUserProcessAlive(display_.external_pid)) {
+        reset_external();
+        sleep_with_stop(50);
+        continue;
+      }
+    }
+    if (!shared_texture) {
+      if (now < next_retry) {
+        sleep_with_stop(25);
+        continue;
+      }
+      if (!ensure_external()) {
+        ++capture_failures_;
+        ++dropped_frames_;
+        next_retry = std::chrono::steady_clock::now() +
+                     std::chrono::milliseconds(100);
+        sleep_with_stop(25);
+        continue;
+      }
+    }
+
+    const int target_fps =
+        std::clamp(target_fps_.load(std::memory_order_relaxed), 5, 240);
+    const DWORD wait_ms =
+        static_cast<DWORD>(std::clamp(1000 / target_fps, 4, 200));
+    if (frame_event) {
+      DWORD wait_result = WAIT_TIMEOUT;
+      if (external_stop_event_) {
+        HANDLE wait_handles[2] = {external_stop_event_, frame_event};
+        wait_result =
+            WaitForMultipleObjects(2, wait_handles, FALSE, wait_ms);
+        if (wait_result == WAIT_OBJECT_0) break;
+      } else {
+        wait_result = WaitForSingleObject(frame_event, wait_ms);
+      }
+      if (wait_result == WAIT_TIMEOUT) {
+        ReuseLastFrameAfterWait();
+        continue;
+      }
+      if (wait_result != WAIT_OBJECT_0 + (external_stop_event_ ? 1 : 0)) {
+        reset_external();
+        ++capture_failures_;
+        ++dropped_frames_;
+        continue;
+      }
+    } else {
+      sleep_with_stop(wait_ms);
+    }
+    if (!running_.load()) break;
+
+    D3D11TexturePool::AcquiredSlot acquired_slot;
+    D3D11_TEXTURE2D_DESC desc{};
+    Microsoft::WRL::ComPtr<ID3D11Device> local_device;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> local_context;
+    std::shared_ptr<D3D11TexturePool> local_pool;
+    bool mt_protected = false;
+    {
+      std::lock_guard<std::mutex> lock(state_mutex_);
+      local_device = device_;
+      local_context = context_;
+      mt_protected = duplication_multithread_protected_;
+      if (!texture_pool_) texture_pool_ = std::make_shared<D3D11TexturePool>();
+      local_pool = texture_pool_;
+    }
+    if (!local_device || !local_context || !local_pool) {
+      reset_external();
+      continue;
+    }
+    if (local_pool->IsSaturatedForDevice(local_device.Get())) {
+      last_capture_saturated_ = true;
+      ++dropped_frames_;
+      continue;
+    }
+
+    struct KeyedMutexGuard {
+      IDXGIKeyedMutex* mutex = nullptr;
+      bool locked = false;
+      ~KeyedMutexGuard() {
+        if (locked && mutex) mutex->ReleaseSync(0);
+      }
+    } mutex_guard{keyed_mutex.Get()};
+
+    if (display_.external_use_keyed_mutex) {
+      if (!keyed_mutex) {
+        reset_external();
+        continue;
+      }
+      const HRESULT lock_hr =
+          keyed_mutex->AcquireSync(0, kExternalDisplayKeyedMutexTimeoutMs);
+      if (lock_hr == WAIT_TIMEOUT) {
+        continue;
+      }
+      if (lock_hr == WAIT_ABANDONED || FAILED(lock_hr)) {
+        last_dxgi_hr_.store(static_cast<int32_t>(lock_hr));
+        reset_external();
+        ++capture_failures_;
+        ++dropped_frames_;
+        next_retry = std::chrono::steady_clock::now() +
+                     std::chrono::milliseconds(100);
+        continue;
+      }
+      mutex_guard.locked = true;
+    }
+
+    shared_texture->GetDesc(&desc);
+    if (desc.Width < static_cast<UINT>(kExternalDisplayMinWidth) ||
+        desc.Width > static_cast<UINT>(kExternalDisplayMaxWidth) ||
+        desc.Height < static_cast<UINT>(kExternalDisplayMinHeight) ||
+        desc.Height > static_cast<UINT>(kExternalDisplayMaxHeight) ||
+        desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM) {
+      reset_external();
+      ++capture_failures_;
+      ++dropped_frames_;
+      continue;
+    }
+    acquired_slot =
+        local_pool->Acquire(local_device.Get(), desc.Width, desc.Height);
+    if (!acquired_slot.texture) {
+      ++dropped_frames_;
+      continue;
+    }
+    local_context->CopyResource(acquired_slot.texture.Get(),
+                                shared_texture.Get());
+    if (!display_.external_use_keyed_mutex) {
+      local_context->Flush();
+    }
+    // Release keyed mutex before broadcasting / encoding.
+    if (mutex_guard.locked) {
+      keyed_mutex->ReleaseSync(0);
+      mutex_guard.locked = false;
+    }
+
+    surface_width_ = desc.Width;
+    surface_height_ = desc.Height;
+    if (!mt_protected) {
+      mt_protected = EnsureD3D11MultithreadProtected(local_context.Get());
+      std::lock_guard<std::mutex> lock(state_mutex_);
+      duplication_multithread_protected_ = mt_protected;
+    }
+    if (!mt_protected) {
+      auto cpu_i420 = local_pool->ReadbackToI420(
+          local_device.Get(), local_context.Get(), acquired_slot.texture.Get(),
+          static_cast<int>(desc.Width), static_cast<int>(desc.Height), 0);
+      local_pool->ReleaseSlot(acquired_slot.slot_index,
+                              acquired_slot.generation);
+      if (!cpu_i420) {
+        ++dropped_frames_;
+        continue;
+      }
+      StoreAndBroadcastFrame(cpu_i420);
+      continue;
+    }
+
+    auto native_buffer = D3D11TextureVideoFrameBuffer::Create(
+        std::move(local_device), std::move(local_context),
+        std::move(acquired_slot.texture), static_cast<int>(desc.Width),
+        static_cast<int>(desc.Height), 0, std::move(local_pool),
+        acquired_slot.slot_index, acquired_slot.generation);
+    if (!native_buffer) {
+      ++dropped_frames_;
+      continue;
+    }
+    StoreAndBroadcastFrame(native_buffer);
+    ++native_dxgi_frames_;
+  }
+
+  reset_external();
   CoUninitialize();
 }
 

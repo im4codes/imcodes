@@ -139,7 +139,7 @@ $CompileArguments = @(
 ) + $Imsvc + $Defines + $IncludeArguments
 
 $ProductionSources = @(
-  'display_capture.cc', 'display_preferences.cc', 'input_injector.cc',
+  'display_capture.cc', 'display_preferences.cc', 'external_display_source.cc', 'input_injector.cc',
   'common\data_channel_payload.cc',
   'common\input_ledger.cc',
   'common\json_protocol.cc', 'common\value_types.cc',
@@ -152,12 +152,16 @@ $ProductionSources = @(
 $Tests = [ordered]@{
   display_capture_unittests = @(
     'common\json_protocol.cc', 'common\value_types.cc', 'display_capture.cc',
-    'display_capture_unittest.cc', 'worker_policy.cc'
+    'display_capture_unittest.cc', 'external_display_source.cc', 'worker_policy.cc'
+  )
+  external_display_source_unittests = @(
+    'common\json_protocol.cc', 'external_display_source.cc',
+    'external_display_source_unittest.cc'
   )
   quality_ladder_unittests = @('common\quality_ladder.cc', 'quality_ladder_unittest.cc')
   input_injector_unittests = @(
     'common\input_ledger.cc', 'common\json_protocol.cc', 'common\value_types.cc', 'display_preferences.cc',
-    'display_capture.cc', 'input_injector.cc', 'input_injector_unittest.cc',
+    'display_capture.cc', 'external_display_source.cc', 'input_injector.cc', 'input_injector_unittest.cc',
     'windows_platform_adapters.cc', 'worker_policy.cc'
   )
   json_protocol_unittests = @('common\json_protocol.cc', 'json_protocol_unittest.cc')
@@ -167,7 +171,7 @@ $Tests = [ordered]@{
   )
   windows_platform_adapters_unittests = @(
     'common\input_ledger.cc', 'common\json_protocol.cc', 'common\value_types.cc', 'display_preferences.cc',
-    'display_capture.cc', 'input_injector.cc', 'windows_platform_adapters.cc',
+    'display_capture.cc', 'external_display_source.cc', 'input_injector.cc', 'windows_platform_adapters.cc',
     'windows_platform_adapters_unittest.cc', 'worker_policy.cc'
   )
   privacy_ipc_unittests = @('common\json_protocol.cc', 'privacy_ipc.cc', 'privacy_ipc_unittest.cc')
@@ -180,7 +184,7 @@ $Tests = [ordered]@{
   peer_session_unittests = @(
     'common\data_channel_payload.cc', 'common\input_ledger.cc', 'common\json_protocol.cc', 'common\quality_ladder.cc',
     'common\transport_session_core.cc', 'common\value_types.cc',
-    'display_capture.cc', 'display_preferences.cc', 'input_injector.cc',
+    'display_capture.cc', 'display_preferences.cc', 'external_display_source.cc', 'input_injector.cc',
     'mf_h264_encoder.cc', 'peer_session.cc', 'peer_session_unittest.cc',
     'windows_platform_adapters.cc', 'worker_policy.cc'
   )
