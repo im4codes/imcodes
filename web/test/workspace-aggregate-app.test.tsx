@@ -7998,4 +7998,147 @@ describe('App Workspace Aggregate integration', () => {
 
     resolveReturn?.(makeJsonResponse({ subSessions: [] }));
   }, 20_000);
+
+  it('pins parked owned /sub-sessions HTTP reconcile to primary account even while a companion share of the same serverId is active (Round 5 P0 #2)', async () => {
+    const now = Date.now();
+    panePropsByKey.clear();
+    srv1SessionsState.splice(0, srv1SessionsState.length, {
+      name: 'deck_cd_brain', project_name: 'cd', role: 'brain', agent_type: 'codex-sdk', runtime_type: 'transport', state: 'idle', label: 'CD',
+    });
+    srv2SessionsState.splice(0, srv2SessionsState.length, {
+      name: 'deck_cd_brain', project_name: 'cd', role: 'brain', agent_type: 'codex-sdk', runtime_type: 'transport', state: 'idle', label: 'CD',
+    });
+    writeCachedServerSessions('srv-1', [{ name: 'deck_cd_brain', project: 'cd', role: 'brain', agentType: 'codex-sdk', runtimeType: 'transport', state: 'idle', label: 'CD' }]);
+    writeCachedServerSessions('srv-2', [{ name: 'deck_cd_brain', project: 'cd', role: 'brain', agentType: 'codex-sdk', runtimeType: 'transport', state: 'idle', label: 'CD' }]);
+    sharedEntriesState.splice(0, sharedEntriesState.length, {
+      id: 'entry-overlap-reconcile',
+      serverId: 'srv-1',
+      serverName: 'k1-srv-comp',
+      accountUserId: 'user-comp-2',
+      accountBadge: 'Comp',
+      target: { kind: 'main', serverId: 'srv-1', sessionName: 'deck_shared_comp' },
+      targetLabel: 'Shared Comp',
+      effectiveRole: 'participant',
+      status: 'active',
+      createdAt: now,
+    });
+    serverPrefs.set(WORKSPACE_AGGREGATE_PREF_KEY, JSON.stringify({
+      v: {
+        version: 1,
+        items: [
+          { serverId: 'srv-1', sessionName: 'deck_cd_brain', serverName: 'k1-srv', project: 'cd', label: 'CD', agentType: 'codex-sdk', addedAt: 1 },
+          { serverId: 'srv-2', sessionName: 'deck_cd_brain', serverName: 'mini', project: 'cd', label: 'CD', agentType: 'codex-sdk', addedAt: 2 },
+        ],
+        lastTarget: { serverId: 'srv-1', sessionName: 'deck_cd_brain' },
+      },
+      t: now,
+    }));
+
+    const parkedSubRequests: Array<{ expectedUser: string | null; auth: string | null }> = [];
+    let recordParkedRequests = false;
+    const baseFetch = fetchMock.getMockImplementation();
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const headers = new Headers(init?.headers);
+      const expectedUser = headers.get('X-IMCodes-Expected-User-Id');
+      if (url.endsWith('/api/auth/accounts')) {
+        return makeJsonResponse({
+          accounts: [],
+          companionAccounts: [{ userId: 'user-comp-2', username: 'companion', displayName: 'Companion', source: 'plugin' }],
+        });
+      }
+      if (url.endsWith('/api/auth/companion-tokens')) {
+        return makeJsonResponse({
+          tokens: {
+            'user-comp-2': { userId: 'user-comp-2', token: 'tok_comp_2', expiresAt: now + 300_000, source: 'plugin' },
+          },
+        });
+      }
+      if (url.endsWith('/api/server') && expectedUser === 'user-comp-2') {
+        return makeJsonResponse({
+          servers: [{ id: 'srv-1', name: 'k1-srv-comp', status: 'online', lastHeartbeatAt: now, createdAt: now }],
+        });
+      }
+      if (url.endsWith('/api/shares')) {
+        return makeJsonResponse({ entries: expectedUser === 'user-comp-2' ? sharedEntriesState : [] });
+      }
+      if (url.endsWith('/api/shares/open')) {
+        return makeJsonResponse({
+          server: { id: 'srv-1', name: 'k1-srv-comp', status: 'active', lastHeartbeatAt: now },
+          target: { kind: 'main', serverId: 'srv-1', sessionName: 'deck_shared_comp' },
+          coverage: {
+            effectiveRole: 'participant',
+            historyCutoffAt: 0,
+            nextCoverageRecheckAt: null,
+            coveringShareIds: ['entry-overlap-reconcile'],
+            primaryShareId: 'entry-overlap-reconcile',
+            authorizedAt: now,
+          },
+          sessions: [{ sessionName: 'deck_shared_comp', title: 'Shared Comp', state: 'idle', agentType: 'codex-sdk' }],
+          subSessions: [],
+        });
+      }
+      if (url.includes('/api/server/srv-1/sub-sessions')) {
+        if (recordParkedRequests) {
+          parkedSubRequests.push({ expectedUser, auth: headers.get('Authorization') });
+        }
+        return makeJsonResponse({
+          subSessions: expectedUser === 'user-comp-2'
+            ? [{ id: 'sub-comp-only', server_id: 'srv-1', type: 'codex-sdk', shell_bin: null, runtime_type: 'transport', provider_id: 'codex-sdk', provider_session_id: null, cwd: '/c', label: 'Comp Only', closed_at: null, created_at: now, updated_at: now, cc_session_id: null, gemini_session_id: null, parent_session: 'deck_shared_comp', description: null, cc_preset_id: null, requested_model: null, active_model: null }]
+            : [{ id: 'sub-owned-only', server_id: 'srv-1', type: 'codex-sdk', shell_bin: null, runtime_type: 'transport', provider_id: 'codex-sdk', provider_session_id: null, cwd: '/o', label: 'Owned Only', closed_at: null, created_at: now, updated_at: now, cc_session_id: null, gemini_session_id: null, parent_session: 'deck_cd_brain', description: null, cc_preset_id: null, requested_model: null, active_model: null }],
+        });
+      }
+      return baseFetch ? baseFetch(input, init) : makeJsonResponse({});
+    });
+
+    const { App } = await import('../src/app.js');
+    const view = render(<App />);
+
+    await waitFor(() => expect(screen.getByTestId('server-icon-workspace')).toBeTruthy());
+    fireEvent.click(screen.getByTestId('server-icon-workspace'));
+
+    await waitFor(() => expect(wsInstances.some((w) => w.serverId === 'srv-1' && !w.shareTarget)).toBe(true));
+    const wsOwned = wsInstances.find((w) => w.serverId === 'srv-1' && !w.shareTarget)!;
+    act(() => {
+      wsOwned.connected = true;
+      wsOwned.emitMessage({ type: 'session.event', event: 'connected', session: '', state: 'idle', reason: 'socket_open' });
+      wsOwned.emitMessage({ type: 'session_list', daemonVersion: '1.0.0', sessions: srv1SessionsState });
+    });
+    await waitFor(() => {
+      expect(panePropsByKey.get('srv-1:deck_cd_brain')?.subSessions.some((s) => s.sessionName === 'deck_sub_sub-owned-only')).toBe(true);
+    });
+
+    // Switch to srv-2 so primary owned srv-1 is parked in aggregateWsPool
+    fireEvent.click(screen.getByTestId('workspace-tab-server-srv-2::deck_cd_brain').closest('[role="tab"]')!);
+    await waitFor(() => expect(wsInstances.some((w) => w.serverId === 'srv-2')).toBe(true));
+    const ws2 = wsInstances.find((w) => w.serverId === 'srv-2')!;
+    act(() => {
+      ws2.connected = true;
+      ws2.emitMessage({ type: 'session.event', event: 'connected', session: '', state: 'idle', reason: 'socket_open' });
+      ws2.emitMessage({ type: 'session_list', daemonVersion: '1.0.0', sessions: srv2SessionsState });
+    });
+    await waitFor(() => {
+      expect(view.container.querySelector('[data-testid="session-pane-deck_cd_brain"][data-server-id="srv-2"]')?.getAttribute('data-active')).toBe('true');
+    });
+
+    // Directly set active server account scope to companion on overlapping srv-1 (simulating active companion share)
+    const { setSelectedServerAccountScope } = await import('../src/api.js');
+    const { aggregateWsPool } = await import('../src/aggregate-ws-pool.js');
+    setSelectedServerAccountScope({ serverId: 'srv-1', accountUserId: 'user-comp-2' });
+
+    // Trigger parked primary owned srv-1 reconnect while companion scope is active on srv-1
+    recordParkedRequests = true;
+    act(() => {
+      wsOwned.emitMessage({ type: 'session.event', event: 'connected', session: '', state: 'idle', reason: 'reconnect' });
+    });
+    await waitFor(() => {
+      expect(parkedSubRequests.length).toBeGreaterThanOrEqual(1);
+    });
+    expect(parkedSubRequests.every((r) => r.expectedUser !== 'user-comp-2' && r.auth !== 'Bearer tok_comp_2')).toBe(true);
+    await waitFor(() => {
+      const ownedEntry = aggregateWsPool.getKeys().map((k) => aggregateWsPool.get(k)).find((e) => e?.ws === wsOwned);
+      expect(ownedEntry?.snapshot.subSessions.map((s) => s.id)).toEqual(['sub-owned-only']);
+    });
+    setSelectedServerAccountScope(null);
+  }, 20_000);
 });

@@ -17143,6 +17143,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     poolKey: string,
     serverId: string,
     expectedAuth: { userId: string; baseUrl: string },
+    accountUserId: string | null,
     extraGuard?: () => boolean,
   ) => {
     const refresh = () => {
@@ -17150,7 +17151,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       if (authRef.current.userId !== expectedAuth.userId || authRef.current.baseUrl !== expectedAuth.baseUrl) return;
       if (extraGuard && !extraGuard()) return;
       void aggregateWsPool.refreshParkedSubSessions(poolKey, {
-        load: () => listSubSessions(serverId),
+        load: () => listSubSessions(serverId, { accountUserId }),
         mergeItem: mergeLoadedSubSession,
         isStillValid: () => (
           Boolean(aggregateViewActiveRef.current && authRef.current)
@@ -17234,7 +17235,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           maxEntries: getAggregateWsPoolMax(isMobilePoolRuntime),
           snapshotPatch: leavingSnapshotPatch,
         });
-        attachBackgroundSubSessionRefresher(leavingPoolKey, leavingServerIdForPool, activeAuth);
+        attachBackgroundSubSessionRefresher(leavingPoolKey, leavingServerIdForPool, activeAuth, leavingAcct);
         if (wsOwnerRef.current?.ws === wsRef.current) {
           wsOwnerRef.current = { ...wsOwnerRef.current, poolKey: leavingPoolKey };
         }
@@ -21698,8 +21699,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
     if (prewarmServers.length === 0 && timelineTargets.length === 0) return;
     let cancelled = false;
+    let seedsSettled = false;
     const timers: ReturnType<typeof setTimeout>[] = [];
+    const registeredReadyKeys = new Set<string>();
     const abortController = typeof AbortController === 'function' ? new AbortController() : null;
+    const cleanupReadyListeners = () => {
+      for (const readyKey of registeredReadyKeys) {
+        aggregateWsPool.setBackgroundReadyListener(readyKey, null);
+      }
+      registeredReadyKeys.clear();
+    };
     const start = () => {
       if (cancelled) return;
       const maxResidentPanes = getAggregatePaneResidentMax(isMobilePoolRuntime);
@@ -21709,6 +21718,29 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         if (!ownedServerIdsRef.current.has(tab.serverId) && !companionServerIdsRef.current.has(tab.serverId)) continue;
         validResidentKeys.add(buildPaneSessionKey(tab.serverId, tab.sessionName));
       }
+      const tryPreMount = (
+        serverId: string,
+        key: string,
+        candidatesForServer: ReadonlyArray<{ serverId: string; sessionName: string }>,
+      ) => {
+        if (cancelled || !seedsSettled || !aggregateViewActiveRef.current || !authRef.current) return;
+        if (authRef.current.userId !== auth.userId || authRef.current.baseUrl !== auth.baseUrl) return;
+        if (!aggregateWsPool.hasUsableHotSnapshot(key)) return;
+        const currentEntry = aggregateWsPool.get(key);
+        if (!currentEntry) return;
+        const catalog = currentEntry.snapshot.sessions.length > 0
+          ? currentEntry.snapshot.sessions
+          : (workspaceCachedSessions.get(serverId) ?? []);
+        const resolvable = candidatesForServer.filter((cand) => catalog.some((item) => item.name === cand.sessionName));
+        if (resolvable.length === 0) return;
+        aggregateWsPool.setBackgroundReadyListener(key, null);
+        registeredReadyKeys.delete(key);
+        setAggregateResidentPanes((prev) => {
+          const next = prewarmAggregateResidentPanes(prev, resolvable, validResidentKeys, maxResidentPanes);
+          aggregateResidentPanesRef.current = next;
+          return next;
+        });
+      };
       const seedsReadyPromise = timelineTargets.length > 0
         ? prewarmTimelineCacheFromDb(timelineTargets, { limit: maxPrewarmTargets }).finally(() => {
             if (cancelled || !aggregateViewActiveRef.current) return;
@@ -21725,6 +21757,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             });
           })
         : Promise.resolve();
+      void seedsReadyPromise.finally(() => {
+        if (cancelled) return;
+        seedsSettled = true;
+      });
 
       prewarmServers.forEach((entry, idx) => {
         const timer = setTimeout(() => {
@@ -21744,7 +21780,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             }),
           });
           if (poolEntry) {
-            const refresh = attachBackgroundSubSessionRefresher(key, entry.serverId, auth, () => !cancelled);
+            const refresh = attachBackgroundSubSessionRefresher(key, entry.serverId, auth, entry.accountUserId, () => !cancelled);
             if (!poolEntry.snapshot.subSessionsLoaded) {
               refresh();
             }
@@ -21752,15 +21788,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               .filter((target) => target.serverId === entry.serverId)
               .map((target) => ({ serverId: target.serverId, sessionName: target.sessionId }));
             if (candidatesForServer.length > 0) {
+              registeredReadyKeys.add(key);
+              aggregateWsPool.setBackgroundReadyListener(key, () => {
+                tryPreMount(entry.serverId, key, candidatesForServer);
+              });
               void seedsReadyPromise.finally(() => {
-                if (cancelled || !aggregateViewActiveRef.current || !authRef.current) return;
-                if (authRef.current.userId !== auth.userId || authRef.current.baseUrl !== auth.baseUrl) return;
-                if (!aggregateWsPool.hasUsableHotSnapshot(key)) return;
-                setAggregateResidentPanes((prev) => {
-                  const next = prewarmAggregateResidentPanes(prev, candidatesForServer, validResidentKeys, maxResidentPanes);
-                  aggregateResidentPanesRef.current = next;
-                  return next;
-                });
+                tryPreMount(entry.serverId, key, candidatesForServer);
               });
             }
           }
@@ -21773,6 +21806,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       const idleId = window.requestIdleCallback(start, { timeout: 1_500 });
       return () => {
         cancelled = true;
+        cleanupReadyListeners();
         abortController?.abort();
         window.cancelIdleCallback?.(idleId);
         for (const t of timers) clearTimeout(t);
@@ -21782,10 +21816,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     timers.push(startTimer);
     return () => {
       cancelled = true;
+      cleanupReadyListeners();
       abortController?.abort();
       for (const t of timers) clearTimeout(t);
     };
-  }, [auth, aggregateViewActive, resolvedAggregateTabs, selectedServerId]);
+  }, [auth, aggregateViewActive, resolvedAggregateTabs, selectedServerId, attachBackgroundSubSessionRefresher]);
 
   // Bounded LRU resident cross-server `<SessionPane>` pool for aggregate workbench.
   useEffect(() => {

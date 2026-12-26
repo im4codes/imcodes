@@ -74,6 +74,7 @@ export interface AggregateWsPoolEntry<T extends AggregatePooledWsLike = Aggregat
   snapshot: AggregateServerSnapshot;
   parkedUnsub: (() => void) | null;
   onBackgroundRefreshSubSessions: (() => void) | null;
+  onBackgroundReady: (() => void) | null;
   subSessionRefreshId: number;
   inFlightSubSessionEvents: Map<number, ServerMessage[]>;
 }
@@ -311,6 +312,9 @@ function applyBackgroundMessageToSnapshot<T extends AggregatePooledWsLike>(
       if (entry.onBackgroundRefreshSubSessions) {
         try { entry.onBackgroundRefreshSubSessions(); } catch { /* best-effort */ }
       }
+      if (entry.onBackgroundReady) {
+        try { entry.onBackgroundReady(); } catch { /* best-effort */ }
+      }
       return;
     }
     if (msg.event === 'disconnected') {
@@ -380,6 +384,9 @@ function applyBackgroundMessageToSnapshot<T extends AggregatePooledWsLike>(
       confirmedMainNames: null,
     };
     snap.updatedAt = Date.now();
+    if (entry.onBackgroundReady) {
+      try { entry.onBackgroundReady(); } catch { /* best-effort */ }
+    }
     return;
   }
 
@@ -451,6 +458,7 @@ export class AggregateWsPool<T extends AggregatePooledWsLike = AggregatePooledWs
   }
 
   private detachParkedListeners(entry: AggregateWsPoolEntry<T>): void {
+    entry.onBackgroundReady = null;
     entry.subSessionRefreshId += 1;
     entry.inFlightSubSessionEvents.clear();
     if (entry.parkedUnsub) {
@@ -519,6 +527,7 @@ export class AggregateWsPool<T extends AggregatePooledWsLike = AggregatePooledWs
       snapshot: createEmptySnapshot(params.serverId, params.accountScopeKey, targetToken, ws.connected),
       parkedUnsub: null,
       onBackgroundRefreshSubSessions: null,
+      onBackgroundReady: null,
       subSessionRefreshId: 0,
       inFlightSubSessionEvents: new Map(),
     };
@@ -575,6 +584,7 @@ export class AggregateWsPool<T extends AggregatePooledWsLike = AggregatePooledWs
         : baseSnapshot,
       parkedUnsub: null,
       onBackgroundRefreshSubSessions: null,
+      onBackgroundReady: null,
       subSessionRefreshId: 0,
       inFlightSubSessionEvents: new Map(),
     };
@@ -633,6 +643,7 @@ export class AggregateWsPool<T extends AggregatePooledWsLike = AggregatePooledWs
       snapshot: createEmptySnapshot(params.serverId, params.accountScopeKey, targetToken, ws.connected),
       parkedUnsub: null,
       onBackgroundRefreshSubSessions: null,
+      onBackgroundReady: null,
       subSessionRefreshId: 0,
       inFlightSubSessionEvents: new Map(),
     };
@@ -661,6 +672,12 @@ export class AggregateWsPool<T extends AggregatePooledWsLike = AggregatePooledWs
     const entry = this.entries.get(key);
     if (!entry) return;
     entry.onBackgroundRefreshSubSessions = refresher;
+  }
+
+  setBackgroundReadyListener(key: string, listener: (() => void) | null): void {
+    const entry = this.entries.get(key);
+    if (!entry) return;
+    entry.onBackgroundReady = listener;
   }
 
   /**

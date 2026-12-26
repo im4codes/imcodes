@@ -22,6 +22,7 @@ import {
 import { MSG_DAEMON_ONLINE, MSG_DAEMON_OFFLINE } from '@shared/ack-protocol.js';
 import { DAEMON_MSG } from '@shared/daemon-events.js';
 import { SUBSESSION_CREATED_BATCH_MSG } from '@shared/scale-limits.js';
+import { mergeLoadedSubSession, type SubSessionData } from '../src/hooks/useSubSessions.js';
 import type { ServerMessage } from '../src/ws-client.js';
 
 function createMockWs(serverId: string, initialConnected = true) {
@@ -646,5 +647,94 @@ describe('AggregateWsPool', () => {
     expect(warmed.map((i) => i.key)).toEqual([k('s2', 'a'), k('s3', 'a'), k('s1', 'a')]);
     // At capacity: returns exact same reference
     expect(prewarmAggregateResidentPanes(warmed, [{ serverId: 's4', sessionName: 'a' }], valid, 3)).toBe(warmed);
+  });
+
+  it('refreshParkedSubSessions preserves existing activityGeneration with real mergeLoadedSubSession so replayed stale WS events stay rejected (Round 5 P0 #3)', async () => {
+    const key = buildAggregateWsPoolKey(acct, 'srv-gen', null);
+    const { ws } = pool.acquire({ key, serverId: 'srv-gen', accountScopeKey: acct, maxEntries: 6, create: () => createMockWs('srv-gen', true) });
+    pool.park(key, {
+      daemonOnline: true,
+      sessionsLoaded: true,
+      subSessionsLoaded: true,
+      subSessions: [{
+        id: 'sub-gen',
+        serverId: 'srv-gen',
+        type: 'codex-sdk',
+        sessionName: 'deck_sub_sub-gen',
+        runtimeType: 'transport',
+        providerId: 'codex-sdk',
+        providerSessionId: null,
+        shellBin: null,
+        cwd: '/a',
+        label: 'Gen Test',
+        closedAt: null,
+        ccSessionId: null,
+        geminiSessionId: null,
+        ccPresetId: null,
+        parentSession: 'deck_cd_brain',
+        description: null,
+        createdAt: 1,
+        updatedAt: 1,
+        state: 'running',
+        activityGeneration: { scope: 'session', sessionName: 'deck_sub_sub-gen', generation: 2 },
+      }],
+    }, 6);
+
+    let resolveHttp!: (rows: SubSessionData[]) => void;
+    const refreshPromise = pool.refreshParkedSubSessions(key, {
+      load: () => new Promise((r) => { resolveHttp = r; }),
+      mergeItem: mergeLoadedSubSession,
+    });
+
+    // Lower generation (gen 1) idle arrives while HTTP GET is in flight -> rejected live AND MUST stay rejected on replay
+    ws.emitMessage({
+      type: 'subsession.sync',
+      id: 'sub-gen',
+      state: 'idle',
+      activityGeneration: { scope: 'session', sessionName: 'deck_sub_sub-gen', generation: 1 },
+    } as unknown as ServerMessage);
+
+    // REST row carries no activityGeneration and no state
+    resolveHttp([{
+      id: 'sub-gen',
+      serverId: 'srv-gen',
+      type: 'codex-sdk',
+      runtimeType: 'transport',
+      providerId: 'codex-sdk',
+      providerSessionId: null,
+      shellBin: null,
+      cwd: '/a',
+      label: 'Gen Test',
+      closedAt: null,
+      ccSessionId: null,
+      geminiSessionId: null,
+      ccPresetId: null,
+      parentSession: 'deck_cd_brain',
+      description: null,
+      createdAt: 1,
+      updatedAt: 2,
+    }]);
+    await expect(refreshPromise).resolves.toBe(true);
+
+    const after = pool.getSnapshot(key)?.subSessions.find((s) => s.id === 'sub-gen');
+    expect(after?.state).toBe('running');
+    expect(after?.activityGeneration).toEqual({ scope: 'session', sessionName: 'deck_sub_sub-gen', generation: 2 });
+  });
+
+  it('fires onBackgroundReady on parked connected/session_list and clears it on acquire/evict', () => {
+    const key = buildAggregateWsPoolKey(acct, 'srv-ready', null);
+    const onReady = vi.fn();
+    const { ws } = pool.acquire({ key, serverId: 'srv-ready', accountScopeKey: acct, maxEntries: 6, create: () => createMockWs('srv-ready', false) });
+    pool.park(key, undefined, 6);
+    pool.setBackgroundReadyListener(key, onReady);
+
+    ws.emitMessage({ type: 'session.event', event: 'connected', session: '', state: 'idle' } as ServerMessage);
+    ws.emitMessage({ type: 'session_list', daemonVersion: '1.0.0', sessions: [] } as unknown as ServerMessage);
+    expect(onReady).toHaveBeenCalledTimes(2);
+
+    // Re-acquiring clears the ready listener cleanly
+    pool.acquire({ key, serverId: 'srv-ready', accountScopeKey: acct, maxEntries: 6, create: () => createMockWs('srv-ready', true) });
+    ws.emitMessage({ type: 'session.event', event: 'connected', session: '', state: 'idle' } as ServerMessage);
+    expect(onReady).toHaveBeenCalledTimes(2);
   });
 });

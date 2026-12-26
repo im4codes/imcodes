@@ -99,6 +99,8 @@ export function mergeLoadedSubSession(s: SubSessionData, existing?: SubSession):
   return {
     ...base,
     state: existing.state !== 'unknown' ? existing.state : base.state,
+    ...(existing.activityGeneration !== undefined ? { activityGeneration: existing.activityGeneration } : {}),
+    ...(existing.authoritativeIdleAt !== undefined ? { authoritativeIdleAt: existing.authoritativeIdleAt } : {}),
     transportPendingMessages: existing.transportPendingMessages ?? base.transportPendingMessages,
     transportPendingMessageEntries: existing.transportPendingMessageEntries ?? base.transportPendingMessageEntries,
     queueEpoch: existing.queueEpoch ?? base.queueEpoch,

@@ -43,8 +43,7 @@ function buildTimelineEvents(serverId: string, sessionName: string, tag: string,
   return events;
 }
 
-describe('aggregate cross-server tab switch (real built Web App in Chromium)', () => {
-  it('hot-switches same-name deck_cd_brain across servers with 0 new tickets/WS, identical ChatView DOM, preserved scrollTop/drafts, <50ms in-browser switch vs same-server baseline, and 0 transition flashes', { timeout: 60000 }, async () => {
+async function runAggregateSwitchScenario(options: { wsUpgradeDelayMs: number }) {
     const require = createRequire(import.meta.url);
     const { chromium } = require('playwright') as typeof import('playwright');
     const executablePath = resolveChromiumExecutable(chromium);
@@ -248,7 +247,24 @@ describe('aggregate cross-server tab switch (real built Web App in Chromium)', (
       state: s.state,
       label: s.label,
     }));
-    const wss = new WebSocketServer({ server: httpServer });
+    const wss = new WebSocketServer({ noServer: true });
+    httpServer.on('upgrade', (req, socket, head) => {
+      const urlObj = new URL(req.url ?? '/', 'http://127.0.0.1');
+      const match = urlObj.pathname.match(/^\/api\/server\/([^/]+)\/ws$/);
+      const serverId = match?.[1] ?? 'unknown';
+      const delayMs = serverId === 'srv-2' ? options.wsUpgradeDelayMs : 0;
+      const accept = () => {
+        if (socket.destroyed) return;
+        wss.handleUpgrade(req, socket, head, (ws) => {
+          wss.emit('connection', ws, req);
+        });
+      };
+      if (delayMs > 0) {
+        setTimeout(accept, delayMs);
+      } else {
+        accept();
+      }
+    });
     wss.on('connection', (socket, req) => {
       const urlObj = new URL(req.url ?? '/', 'http://127.0.0.1');
       const match = urlObj.pathname.match(/^\/api\/server\/([^/]+)\/ws$/);
@@ -659,6 +675,7 @@ describe('aggregate cross-server tab switch (real built Web App in Chromium)', (
       const srv1UnsubCount = (wsMessagesByServer.get('srv-1') ?? []).filter((m) => m.type === 'chat.unsubscribe' || (m.type === 'transport.unsubscribe')).length;
       const srv2SubCount = (wsMessagesByServer.get('srv-2') ?? []).filter((m) => m.type === 'chat.subscribe' || (m.type === 'transport.subscribe')).length;
       console.log(JSON.stringify({
+        wsUpgradeDelayMs: options.wsUpgradeDelayMs,
         realAppSwitchMetrics: {
           sameServerDomCommitMs: Number((sameServerMeasure.domCommitMs as number).toFixed(2)),
           sameServerFirstPaintRafMs: Number((sameServerMeasure.firstPaintMs as number).toFixed(2)),
@@ -690,5 +707,14 @@ describe('aggregate cross-server tab switch (real built Web App in Chromium)', (
       wss.close();
       await new Promise<void>((resolveClose) => httpServer.close(() => resolveClose()));
     }
+}
+
+describe('aggregate cross-server tab switch (real built Web App in Chromium)', () => {
+  it('hot-switches same-name deck_cd_brain across servers with 0 new tickets/WS, identical ChatView DOM, preserved scrollTop/drafts, <50ms in-browser switch vs same-server baseline, and 0 transition flashes', { timeout: 60000 }, async () => {
+    await runAggregateSwitchScenario({ wsUpgradeDelayMs: 0 });
+  });
+
+  it('pre-mounts target pane even when Timeline seed finishes before delayed srv-2 WS upgrade (1600ms) (Round 5 P0 #1)', { timeout: 60000 }, async () => {
+    await runAggregateSwitchScenario({ wsUpgradeDelayMs: 1600 });
   });
 });
