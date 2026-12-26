@@ -27,7 +27,6 @@
  */
 import { execFileOffMainCallback as execFile } from '../../util/exec-helper.js';
 import { cp, lstat, mkdir, readFile, readdir, realpath, rm, rmdir, stat, writeFile } from 'node:fs/promises';
-import { rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { findProcessesInsidePaths } from '../worktrees-migration.js';
@@ -37,10 +36,17 @@ import {
   TASK_PAIR_WORKS_ROOT_ENV,
   TASK_PAIR_WORKTREE_PREFIX,
   sameTaskPairCommit,
+  taskPairCanSkipUnpushedOnCleanup,
   type TaskPairNonGitInfo,
   type TaskPairState,
   type TaskPairWorkspaceKind,
 } from '../../../shared/task-pair.js';
+import {
+  hasOnlyStrippableHeavySymlinks,
+  removeEmptySessionParentDir,
+  removeTree,
+  stripHeavyIgnoredDirs,
+} from './workspace-hygiene.js';
 import { isSessionBusy } from './pool.js';
 import { resolveSupervisionAssignmentWorktree, resolveSupervisionWorktreesRoot } from '../supervision-worktree-inspector.js';
 import { initProjectRepo, isImcodesInitRepo, nonGitRootRefusal } from './git-init.js';
@@ -302,7 +308,7 @@ export type TaskPairWorkspaceRelease =
   | { action: 'absent' }
   /** The pair changed while release was in flight; nothing was removed. */
   | { action: 'skipped' }
-  | { action: 'kept'; reason: 'dirty' | 'untracked' | 'unpushed' | 'locked' | 'unreadable' | 'unapplied' };
+  | { action: 'kept'; reason: 'dirty' | 'untracked' | 'unpushed' | 'locked' | 'unreadable' | 'unapplied' | 'active_process' };
 
 export type TaskPairOutputCopy =
   | { ok: true; dest: string }
@@ -336,6 +342,8 @@ export interface TaskPairWorkspaceDeps {
   hasProcessInside?: (path: string) => Promise<boolean>;
   /** Optional override for the 3-state git worktree probe (used by tests). */
   probeGitWorkTree?: (repoRoot: string) => Promise<'git' | 'not_git' | 'error'>;
+  /** Release: override current time (tests checking cancelled grace window). */
+  now?: number;
   /** Release: decide exactly as a real release would (same checks, same answer) but remove nothing; `removed` then means "would be removed". */
   dryRun?: boolean;
 }
@@ -701,29 +709,48 @@ export async function releaseTaskPairWorkspace(
     const allowed = allowWorkspaceRemoval(deps);
     if (typeof allowed === 'boolean' ? !allowed : !(await allowed)) return { action: 'skipped' };
     if (deps.dryRun) return { action: 'removed' };
-    // A plain task directory has no git bookkeeping to settle.  Delete it
-    // synchronously after the ownership check so a reopen cannot interleave
-    // between the check and the filesystem mutation.
-    rmSync(workspace.path, { recursive: true, force: true });
+    await removeTree(workspace.path);
     return { action: 'removed' };
   }
   const repoPath = workspace.path;
   const assignmentRoot = dirname(repoPath);
   const repoStat = await lstat(repoPath).catch(() => undefined);
   if (!repoStat) {
-    if (!deps.dryRun) await rm(assignmentRoot, { recursive: true, force: true });
+    if (!deps.dryRun) {
+      await removeTree(assignmentRoot);
+      await removeEmptySessionParentDir(assignmentRoot);
+    }
     return { action: 'removed' };
   }
-  const inspection = deps.inspectGit
-    ? await deps.inspectGit(repoPath)
-    : await inspectSupervisionGitWorktree(repoPath, {
+  const inspectOnce = () => deps.inspectGit
+    ? deps.inspectGit(repoPath)
+    : inspectSupervisionGitWorktree(repoPath, {
       cache: deps.branchPatchCache,
       skipRemoteCheck: true,
     });
+  let inspection = await inspectOnce();
   if (!inspection.ok) return { action: 'kept', reason: 'unreadable' };
   if (inspection.locked) return { action: 'kept', reason: 'locked' };
   if (inspection.dirty) return { action: 'kept', reason: 'dirty' };
-  if (inspection.untracked) return { action: 'kept', reason: 'untracked' };
+  if (inspection.untracked) {
+    const output = pair.output?.path;
+    const keepPaths = output ? [isAbsolute(output) ? output : resolve(repoPath, output)] : [];
+    const symlinkCheck = await hasOnlyStrippableHeavySymlinks(repoPath, { keepPaths });
+    if (!symlinkCheck?.allStrippable || symlinkCheck.paths.length === 0) {
+      return { action: 'kept', reason: 'untracked' };
+    }
+    if (!deps.dryRun) {
+      const stripResult = await stripHeavyIgnoredDirs(repoPath, { keepPaths });
+      if (!stripResult.ok || stripResult.aborted || stripResult.skipped.some((entry) => entry.reason === 'error')) {
+        return { action: 'kept', reason: 'untracked' };
+      }
+      inspection = await inspectOnce();
+      if (!inspection.ok) return { action: 'kept', reason: 'unreadable' };
+      if (inspection.locked) return { action: 'kept', reason: 'locked' };
+      if (inspection.dirty) return { action: 'kept', reason: 'dirty' };
+      if (inspection.untracked) return { action: 'kept', reason: 'untracked' };
+    }
+  }
   // Commits the executor made that Brain has not integrated into any branch
   // would be lost. A cherry-picked equivalent in any branch is safe to remove.
   // A repo IM.codes made has no dev/origin: the pair's commits stay reachable on their branch after the worktree goes, and a
@@ -741,11 +768,18 @@ export async function releaseTaskPairWorkspace(
             : countTaskPairCommitsNotInAnyBranch(repoPath, workspace.base, deps.branchPatchCache ? { cache: deps.branchPatchCache } : undefined)
       )
       : undefined;
-  if (notInAnyBranch === undefined || notInAnyBranch > 0) return { action: 'kept', reason: 'unpushed' };
+  if (notInAnyBranch === undefined || notInAnyBranch > 0) {
+    const skipUnpushed = taskPairCanSkipUnpushedOnCleanup(pair, deps.now ?? Date.now());
+    if (!skipUnpushed) return { action: 'kept', reason: 'unpushed' };
+    if (await (deps.hasProcessInside ?? defaultHasProcessInside)(repoPath)) {
+      return { action: 'kept', reason: 'active_process' };
+    }
+  }
   if (!(await removalAllowed(deps))) return { action: 'skipped' };
   if (deps.dryRun) return { action: 'removed' };
   if (!(await removeRegisteredGitWorktree(inspection, repoPath))) return { action: 'kept', reason: 'unreadable' };
-  await rm(assignmentRoot, { recursive: true, force: true });
+  await removeTree(assignmentRoot);
+  await removeEmptySessionParentDir(assignmentRoot);
   return { action: 'removed' };
 }
 

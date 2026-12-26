@@ -8,8 +8,10 @@
  * surface, but every call answered `unavailable: supervision registry not
  * bound` -- a feature that looked present and was permanently inert.
  */
+import { realpath } from 'node:fs/promises';
+import { execFileOffMainCallback as execFile } from '../util/exec-helper.js';
 import { getTaskPairStore } from './task-pairs/store.js';
-import { isTerminalTaskPairStatus, taskPairWorkspaceRetentionMs } from '../../shared/task-pair.js';
+import { isTerminalTaskPairStatus, taskPairCanSkipUnpushedOnCleanup, taskPairWorkspaceRetentionMs } from '../../shared/task-pair.js';
 import { getSupervisionTaskRegistry, SUPERVISION_REVISION_AUTHORITATIVE_INTENTS } from './supervision-state-store.js';
 import { listSessions, type SessionRecord } from '../store/session-store.js';
 import { resolveEffectiveProjectName } from '../../shared/session-scope.js';
@@ -381,15 +383,49 @@ export function createSupervisionWorktreeGcDeps(): SupervisionWorktreeGcDeps {
         const owner = getTaskPairStore().findPairsByTaskId(taskId)
           .find((pair) => pair.state.workspace?.kind === 'worktree' && pair.state.workspace.path === repoPath);
         if (!owner) return { available: true, found: false };
+        const now = Date.now();
         const terminal = isTerminalTaskPairStatus(owner.state.status);
         const endedAt = owner.state.workspace?.endedAt ?? owner.state.updatedAt;
         return {
           available: true, found: true, projectName: owner.project, terminal,
-          retentionElapsed: terminal && Date.now() - endedAt >= taskPairWorkspaceRetentionMs(owner.state),
+          retentionElapsed: terminal && now - endedAt >= taskPairWorkspaceRetentionMs(owner.state),
+          skipUnpushed: terminal && taskPairCanSkipUnpushedOnCleanup(owner.state, now),
         };
       } catch {
         return { available: false };
       }
+    },
+    resolveAllowedCommonDirs: async (projectName) => {
+      const allowed = new Set<string>();
+      const allSessions = listSessions();
+      const dirs = new Set(
+        allSessions
+          .filter((session) => resolveEffectiveProjectName(session, allSessions) === projectName && session.projectDir)
+          .map((session) => session.projectDir),
+      );
+      for (const dir of dirs) {
+        const commonDir = await new Promise<string | undefined>((resolvePromise) => {
+          execFile(
+            'git',
+            ['-C', dir, 'rev-parse', '--path-format=absolute', '--git-common-dir'],
+            { timeout: 10_000, windowsHide: true },
+            (error, stdout) => {
+              const value = String(stdout ?? '').trim();
+              resolvePromise(!error && value ? value : undefined);
+            },
+          );
+        });
+        if (!commonDir) continue;
+        const canonical = await realpath(commonDir).catch(() => commonDir);
+        allowed.add(canonical);
+      }
+      return allowed;
+    },
+    isForeignProjectSession: (sessionName, projectName) => {
+      const allSessions = listSessions();
+      const session = allSessions.find((entry) => entry.name === sessionName);
+      if (!session) return false;
+      return resolveEffectiveProjectName(session, allSessions) !== projectName;
     },
     // Protect only paths that are actually in use as a session workspace.
     // Persistent sessions are normally `idle`; protecting every assignment

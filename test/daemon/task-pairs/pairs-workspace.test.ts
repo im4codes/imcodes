@@ -523,13 +523,16 @@ describe('pair workspaces', () => {
       expect(pair(id).integrationDismissedAt).toBeDefined();
     }
 
-    // Next sweep: D4..D6 must NOT emit reminders, D7 IS announced (slot freed!), and dismissed unmerged worktrees remain on disk!
+    // Next sweep: D4..D6 must NOT emit reminders, D7 IS announced (slot freed!), and dismissed clean worktrees are removed!
+    await taskPairService.waitForIdle();
     await taskPairService.sweepWorkspaces(at + 60 * MINUTE, { force: true });
     expect(kept(BRAIN).map((entry) => entry.id.split(':')[1])).toEqual(['D1', 'D2', 'D3', 'D7']);
-    for (const id of ['D1', 'D2', 'D3', 'D4', 'D5', 'D6', 'D7']) {
-      expect(pair(id).workspace?.status, id).toBe('kept');
-      expect(existsSync(join(worktrees.get(id)!, `${id}.txt`)), id).toBe(true);
+    for (const id of ['D1', 'D2', 'D3', 'D4', 'D5', 'D6']) {
+      expect(pair(id).workspace?.status, id).toBe('removed');
+      expect(existsSync(join(worktrees.get(id)!, `${id}.txt`)), id).toBe(false);
     }
+    expect(pair('D7').workspace?.status, 'D7').toBe('kept');
+    expect(existsSync(join(worktrees.get('D7')!, 'D7.txt')), 'D7').toBe(true);
   }, 120_000);
 
   it('a notice delivered by the old daemon (whose queue dropped it) is announced again under the current key', async () => {

@@ -234,11 +234,32 @@ export const TASK_PAIR_DONE_WORKSPACE_RETENTION_MS = 0;
 export function taskPairWorkspaceRetentionMs(
   pair: Pick<TaskPairState, 'status' | 'workspace'>,
   doneWorktreeRetentionMs = TASK_PAIR_DONE_WORKSPACE_RETENTION_MS,
+  options?: { explicitMinAgeMs?: number },
 ): number {
+  if (options?.explicitMinAgeMs !== undefined) return Math.max(0, options.explicitMinAgeMs);
   if (pair.status === 'cancelled') return 0;
   const workspace = pair.workspace;
   if (workspace?.kind === 'worktree' && !workspace.nonGit) return doneWorktreeRetentionMs;
   return Math.max(doneWorktreeRetentionMs, TASK_PAIR_WORKSPACE_RETENTION_MS);
+}
+
+/**
+ * Whether a terminal pair may skip the unintegrated-commits check during workspace cleanup.
+ * - Explicitly dismissed integration (`integration=dismiss`): immediately eligible.
+ * - Cancelled pair: eligible after the grace period (default 48h) with no bundle backup.
+ * Active-process, lock, dirty, untracked, and non-git unapplied guards still apply.
+ */
+export function taskPairCanSkipUnpushedOnCleanup(
+  pair: Pick<TaskPairState, 'status' | 'integrationDismissedAt' | 'workspace' | 'updatedAt'>,
+  now: number,
+  cancelledGraceMs = TASK_PAIR_WORKSPACE_RETENTION_MS,
+): boolean {
+  if (pair.integrationDismissedAt !== undefined) return true;
+  if (pair.status === 'cancelled') {
+    const endedAt = pair.workspace?.endedAt ?? pair.updatedAt;
+    return now - endedAt >= cancelledGraceMs;
+  }
+  return false;
 }
 
 /**
@@ -546,7 +567,14 @@ export const TASK_PAIR_INTEGRATION_DISMISSED_EFFECT = 'integration_dismissed' as
 export const TASK_PAIR_HEAVY_DIR_NAMES = [
   'node_modules', 'dist', 'build', '.build', '.vite', '.turbo', '.next', '.nuxt', '.parcel-cache',
   'coverage', 'cmake-build-debug', 'cmake-build-release',
+  'target', '.venv', 'venv', '__pycache__', '.gradle', '.mypy_cache', '.pytest_cache', '.tox',
 ] as const;
+/**
+ * Bumped whenever heavy stripping rules expand (e.g. v2: added build caches
+ * and untracked heavy symlinks). Ended workspaces whose `stripVersion` is
+ * missing or lower are re-stripped once automatically.
+ */
+export const TASK_PAIR_HEAVY_STRIP_VERSION = 2 as const;
 /**
  * A pair on a project that is NOT a git repository (owner 2026-09-30: "设备有安装git的 你可以创建git项目的", earlier "不是git就直接改",
  * "支持cow的可以复制", and "几十g的你也复制吧 这个不太合适！" -- never a real full copy). The mode is chosen once, at pair start, and kept:
@@ -576,10 +604,7 @@ export const TASK_PAIR_GIT_INIT_ENABLE_ENV = 'IMCODES_PAIR_GIT_INIT' as const;
 export const TASK_PAIR_GITIGNORE_BLOCK_START = '# >>> IM.codes (auto: non-git project) >>>' as const;
 export const TASK_PAIR_GITIGNORE_BLOCK_END = '# <<< IM.codes <<<' as const;
 /** Directory names left out of a COW clone (rebuildable weight; not cloned, not compared, not copied back). */
-export const TASK_PAIR_CLONE_EXCLUDE_DIR_NAMES = [
-  ...TASK_PAIR_HEAVY_DIR_NAMES,
-  '.venv', 'venv', '__pycache__', 'target', '.gradle', '.mypy_cache', '.pytest_cache', '.tox',
-] as const;
+export const TASK_PAIR_CLONE_EXCLUDE_DIR_NAMES = [...TASK_PAIR_HEAVY_DIR_NAMES] as const;
 /** Directory inside a COW task directory holding the base manifest (never part of a comparison). */
 export const TASK_PAIR_COW_MANIFEST_DIR = '.imcodes-cow' as const;
 /** Directory inside a COW task directory holding the apply-back journal and the pre-apply backups. */
@@ -1904,6 +1929,8 @@ export interface TaskPairWorkspace {
    * reinstalls what it needs.
    */
   strippedAt?: number;
+  /** Strip rules version applied when `strippedAt` was recorded. */
+  stripVersion?: number;
   /**
    * Paths this worktree lived at before an executor change moved it. A READY
    * or audit material that still names one resolves to `path`

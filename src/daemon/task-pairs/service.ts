@@ -53,7 +53,9 @@ import {
   TASK_PAIR_MATERIAL_EVENT_VERB,
   TASK_PAIR_MATERIAL_HELD_EFFECT,
   TASK_PAIR_DUPLICATE_READY_EFFECT,
+  TASK_PAIR_HEAVY_STRIP_VERSION,
   TASK_PAIR_IDEMPOTENT_STARTED_EFFECT,
+  TASK_PAIR_INTEGRATION_DISMISSED_EFFECT,
   TASK_PAIR_TITLE_EVENT_VERB,
   TASK_PAIR_WORKSPACE_EFFECTS,
   TASK_PAIR_WORKSPACE_NONE,
@@ -189,8 +191,10 @@ export interface TaskPairWorkspaceGcEntry {
   path: string;
   endedAt: number;
   action: 'would_remove' | 'removed' | 'kept' | 'too_recent' | 'absent' | 'skipped' | 'failed';
-  /** Why a workspace was kept (dirty, untracked, unpushed, locked, unreadable, unapplied). */
+  /** Why a workspace was kept (dirty, untracked, unpushed, locked, unreadable, unapplied, active_process). */
   reason?: string;
+  /** Concise error detail when `action === 'failed'`. */
+  detail?: string;
 }
 
 /** Intents that need the pool, the heartbeat or the queue (see scheduler.ts). */
@@ -1200,7 +1204,7 @@ export class TaskPairService {
       const pairToSave = reopensWorkspace && workspace
         ? {
             ...withPrepared,
-            workspace: { ...workspace, status: 'active' as const, endedAt: undefined, keptReason: undefined, strippedAt: undefined },
+            workspace: { ...workspace, status: 'active' as const, endedAt: undefined, keptReason: undefined, strippedAt: undefined, stripVersion: undefined },
           }
         : withPrepared;
       stored = store.savePair(input.project, redirectMaterialToCurrentWorkspace(pairToSave), {
@@ -1279,6 +1283,16 @@ export class TaskPairService {
         now,
       }) ?? stored;
       if (transition.pair) transition.pair = stored.state;
+    }
+    if (stored && transition.effect === TASK_PAIR_INTEGRATION_DISMISSED_EFFECT && stored.state.workspace) {
+      const dismissedTaskId = stored.state.taskId;
+      this.#track((async () => {
+        await this.#stripClosedWorkspace(input.project, dismissedTaskId);
+        const latest = store.getPair(input.project, dismissedTaskId);
+        if (!latest?.state.workspace || !isTerminalTaskPairStatus(latest.state.status)) return;
+        const releaseAt = Date.now();
+        await this.#releaseEndedWorkspace(latest, releaseAt, taskPairWorkspaceRetentionMs(latest.state), false);
+      })().catch((error: unknown) => logger.warn({ err: error, taskId: dismissedTaskId }, 'task-pair: dismiss cleanup failed')));
     }
     this.#emitEvent(input, taskId ?? input.marker.taskId, role, transition, stored?.state ?? existing?.state);
     const holdsAutoPickAuditor = input.suppressAutoPickAuditor
@@ -2518,6 +2532,7 @@ export class TaskPairService {
         delete workspace.endedAt;
         delete workspace.keptReason;
         delete workspace.strippedAt;
+        delete workspace.stripVersion;
         return {
           ok: true,
           workspace,
@@ -2639,12 +2654,12 @@ export class TaskPairService {
       if (!fresh || isTerminalTaskPairStatus(fresh.state.status)) return fresh?.state;
       const existing = fresh.state.workspace;
       if (!existing || existing.status === 'active') return fresh.state;
-      const { endedAt: _endedAt, keptReason: _keptReason, strippedAt: _strippedAt, ...workspace } = existing;
+      const { endedAt: _endedAt, keptReason: _keptReason, strippedAt: _strippedAt, stripVersion: _stripVersion, ...workspace } = existing;
       // A reopen starts a fresh retention window; the next terminal transition
       // must not inherit the previous terminal timestamp or keep reason.
       const reopened: TaskPairState = {
         ...fresh.state,
-        workspace: { ...workspace, status: 'active', endedAt: undefined, keptReason: undefined, strippedAt: undefined },
+        workspace: { ...workspace, status: 'active', endedAt: undefined, keptReason: undefined, strippedAt: undefined, stripVersion: undefined },
       };
       store.savePair(project, reopened, { expectedRevision: fresh.revision });
       return reopened;
@@ -3020,6 +3035,21 @@ export class TaskPairService {
         logger.warn({ err: error }, 'task-pair: kept-workspace announcement failed');
       }
     }
+    // Periodic backstop: wake the supervision worktree GC scheduler for ended-pair projects
+    // even when no pair ever hit `firstKeep`, so legacy `asg_*` and orphan `pair_*` shells
+    // continue to be reclaimed automatically.
+    if (!options.force) {
+      const gcProjects = new Set<string>(endedCandidates.map((stored) => stored.project));
+      if (gcProjects.size > 0) {
+        try {
+          const { getSupervisionTaskRegistry } = await import('../supervision-state-store.js');
+          const registry = getSupervisionTaskRegistry();
+          for (const project of gcProjects) registry.requestWorktreeGc(project, now);
+        } catch (error) {
+          logger.debug({ err: error }, 'task-pair: periodic worktree gc wake skipped');
+        }
+      }
+    }
   }
 
   /**
@@ -3039,6 +3069,7 @@ export class TaskPairService {
     const workspace = pair.workspace;
     if (!workspace || !isTerminalTaskPairStatus(pair.status)) return undefined;
     const releaseDeps = {
+      now,
       ...(dryRun ? { dryRun: true } : {}),
       ...(branchPatchCache ? { branchPatchCache } : {}),
       beforeRemove: () => {
@@ -3106,7 +3137,7 @@ export class TaskPairService {
       const workspace = pair.workspace!;
       const endedAt = workspace.endedAt ?? pair.updatedAt;
       const base = { taskId: pair.taskId, title: pair.title ?? null, status: pair.status, kind: workspace.kind, path: workspace.path, endedAt };
-      const retentionMs = taskPairWorkspaceRetentionMs(pair, options.minAgeMs);
+      const retentionMs = taskPairWorkspaceRetentionMs(pair, options.minAgeMs, { explicitMinAgeMs: options.minAgeMs });
       if (now - endedAt < retentionMs) return { ...base, action: 'too_recent' };
       try {
         const outcome = await this.#releaseEndedWorkspace(stored, now, retentionMs, options.dryRun, branchPatchCache);
@@ -3117,7 +3148,8 @@ export class TaskPairService {
           : { ...base, action: released.action === 'removed' ? (options.dryRun ? 'would_remove' : 'removed') : released.action };
       } catch (error) {
         logger.warn({ err: error, taskId: pair.taskId }, 'task-pair: workspace gc failed');
-        return { ...base, action: 'failed' };
+        const detail = (error instanceof Error ? error.message : String(error)).replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 200);
+        return { ...base, action: 'failed', ...(detail ? { detail } : {}) };
       }
     };
     if (!options.dryRun || candidates.length <= 1) {
@@ -3174,7 +3206,8 @@ export class TaskPairService {
     const run = (async () => {
       const store = getTaskPairStore();
       for (const stored of store.listEndedWorkspacePairs()) {
-        if (stored.state.workspace?.strippedAt !== undefined) continue;
+        const ws = stored.state.workspace;
+        if (ws?.strippedAt !== undefined && (ws.stripVersion ?? 0) >= TASK_PAIR_HEAVY_STRIP_VERSION) continue;
         await this.#stripClosedWorkspace(stored.project, stored.state.taskId);
       }
     })().catch((error: unknown) => logger.warn({ err: error }, 'task-pair: workspace strip backlog failed'))
@@ -3197,7 +3230,7 @@ export class TaskPairService {
     const workspace = pair?.workspace;
     if (!pair || !workspace || (workspace.kind !== 'worktree' && workspace.kind !== 'dir') || !isTerminalTaskPairStatus(pair.status)) return false;
     if (workspace.status !== 'ended' && workspace.status !== 'kept') return false;
-    if (workspace.strippedAt !== undefined) return false;
+    if (workspace.strippedAt !== undefined && (workspace.stripVersion ?? 0) >= TASK_PAIR_HEAVY_STRIP_VERSION) return false;
     const endedAt = workspace.endedAt;
     const stillEligible = (): boolean => {
       const currentStored = store.getPair(project, taskId);
@@ -3206,7 +3239,7 @@ export class TaskPairService {
         && isTerminalTaskPairStatus(current.status)
         && (current.workspace.status === 'ended' || current.workspace.status === 'kept')
         && current.workspace.endedAt === endedAt
-        && current.workspace.strippedAt === undefined);
+        && (current.workspace.strippedAt === undefined || (current.workspace.stripVersion ?? 0) < TASK_PAIR_HEAVY_STRIP_VERSION));
     };
     try {
       const deps = taskPairHygieneDeps();
@@ -3223,7 +3256,11 @@ export class TaskPairService {
       const latestStored = store.getPair(project, taskId);
       const latest = latestStored?.state;
       if (!latest?.workspace) return false;
-      store.savePair(project, { ...latest, workspace: { ...latest.workspace, strippedAt: Date.now() } }, { expectedRevision: latestStored?.revision });
+      store.savePair(
+        project,
+        { ...latest, workspace: { ...latest.workspace, strippedAt: Date.now(), stripVersion: TASK_PAIR_HEAVY_STRIP_VERSION } },
+        { expectedRevision: latestStored?.revision },
+      );
       if (result.removed.length > 0) logger.info({ taskId, removed: result.removed.length }, 'task-pair: stripped finished workspace');
       return true;
     } catch (error) {
@@ -3275,7 +3312,8 @@ export class TaskPairService {
     }
     // Finished pairs only, oldest first. Their eligibility is re-checked per directory.
     const closed = store.listEndedWorkspacePairs()
-      .filter((stored) => (stored.state.workspace?.kind === 'worktree' || stored.state.workspace?.kind === 'dir') && stored.state.workspace.strippedAt === undefined)
+      .filter((stored) => (stored.state.workspace?.kind === 'worktree' || stored.state.workspace?.kind === 'dir')
+        && (stored.state.workspace.strippedAt === undefined || (stored.state.workspace.stripVersion ?? 0) < TASK_PAIR_HEAVY_STRIP_VERSION))
       .sort((a, b) => (a.state.workspace?.endedAt ?? a.state.updatedAt) - (b.state.workspace?.endedAt ?? b.state.updatedAt));
     let after = before;
     const strippedBrains = new Set<string>();

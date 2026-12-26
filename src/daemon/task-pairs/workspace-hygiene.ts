@@ -20,8 +20,8 @@
  * scheduler can reclaim closed pairs oldest-first before the volume fills.
  */
 import { execFileOffMainCallback as execFile } from '../../util/exec-helper.js';
-import { lstat, readdir, realpath, rm, statfs, unlink } from 'node:fs/promises';
-import path, { dirname, isAbsolute, sep } from 'node:path';
+import { chmod, lstat, readdir, realpath, rm, rmdir, statfs, unlink } from 'node:fs/promises';
+import path, { basename, dirname, isAbsolute, relative, sep } from 'node:path';
 import {
   TASK_PAIR_DISK_CRITICAL_FREE_BYTES,
   TASK_PAIR_DISK_CRITICAL_FREE_FRACTION,
@@ -54,6 +54,93 @@ export async function listIgnoredEntries(repoPath: string): Promise<string[] | u
   return out === undefined ? undefined : out.split('\0').filter(Boolean);
 }
 
+/** Untracked, non-ignored entries git lists for the worktree (directories collapsed to `dir/`). */
+export async function listUntrackedEntries(repoPath: string): Promise<string[] | undefined> {
+  const out = await git(repoPath, ['ls-files', '-z', '--others', '--exclude-standard', '--directory']);
+  return out === undefined ? undefined : out.split('\0').filter(Boolean);
+}
+
+/** Untracked entries reported by `git status --porcelain=v2 -z --untracked-files=normal` (trailing slashes stripped). */
+export async function listStatusUntrackedPaths(repoPath: string): Promise<string[] | undefined> {
+  const out = await git(repoPath, ['status', '--porcelain=v2', '-z', '--untracked-files=normal']);
+  if (out === undefined) return undefined;
+  const entries = out.split('\0').filter(Boolean);
+  const paths: string[] = [];
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i]!;
+    if (entry.startsWith('? ')) {
+      const normalized = entry.slice(2).replace(/\/+$/, '');
+      if (normalized) paths.push(normalized);
+    } else if (entry.startsWith('2 ')) {
+      // Rename/copy v2 records emit the original path as the next NUL token.
+      i += 1;
+    }
+  }
+  return paths;
+}
+
+function isHeavyCandidatePath(entry: string): string | undefined {
+  const normalized = entry.replace(/\/+$/, '');
+  if (!normalized || isAbsolute(normalized) || normalized.split('/').includes('..')) return undefined;
+  return HEAVY.has(normalized.split('/').at(-1)!) ? normalized : undefined;
+}
+
+async function filterExistingSymlinks(repoPath: string, candidates: readonly string[]): Promise<string[]> {
+  const links: string[] = [];
+  for (const rel of candidates) {
+    const absolute = toAbsoluteCandidate(repoPath, rel);
+    if (!absolute) continue;
+    const info = await lstat(absolute).catch(() => undefined);
+    if (info?.isSymbolicLink()) links.push(rel);
+  }
+  return links;
+}
+
+/** Repo-relative paths of untracked symlinks whose basename is in TASK_PAIR_HEAVY_DIR_NAMES and hold no tracked files. */
+export async function listUntrackedHeavySymlinkPaths(
+  repoPath: string,
+  deps: { listUntracked?: typeof listUntrackedEntries; tracked?: typeof trackedUnder } = {},
+): Promise<string[] | undefined> {
+  const untracked = await (deps.listUntracked ?? listUntrackedEntries)(repoPath);
+  if (!untracked) return undefined;
+  const raw = [...new Set(untracked.map(isHeavyCandidatePath).filter((v): v is string => v !== undefined))];
+  if (raw.length === 0) return [];
+  const symlinks = await filterExistingSymlinks(repoPath, raw);
+  if (symlinks.length === 0) return [];
+  const holders = await (deps.tracked ?? trackedUnder)(repoPath, symlinks);
+  if (!holders) return undefined;
+  return symlinks.filter((entry) => !holders.has(entry));
+}
+
+/**
+ * True when every untracked status entry in `repoPath` is a strippable heavy symlink
+ * (not overlapping `keepPaths`). Pure read-only check suitable for `dryRun`.
+ */
+export async function hasOnlyStrippableHeavySymlinks(
+  repoPath: string,
+  options: { keepPaths?: readonly string[] } = {},
+): Promise<{ allStrippable: boolean; paths: string[] } | undefined> {
+  const [statusUntracked, heavySymlinks] = await Promise.all([
+    listStatusUntrackedPaths(repoPath),
+    listUntrackedHeavySymlinkPaths(repoPath),
+  ]);
+  if (!statusUntracked || !heavySymlinks) return undefined;
+  if (statusUntracked.length === 0) return { allStrippable: true, paths: [] };
+  const root = await realpath(repoPath).catch(() => undefined);
+  if (!root) return undefined;
+  const allowed = new Set(heavySymlinks);
+  const keepPaths = options.keepPaths ?? [];
+  for (const rel of statusUntracked) {
+    if (!allowed.has(rel)) return { allStrippable: false, paths: [] };
+    const absolute = toAbsoluteCandidate(repoPath, rel);
+    if (!absolute) return { allStrippable: false, paths: [] };
+    if (keepPaths.some((keep) => overlaps(absolute, keep))) return { allStrippable: false, paths: [] };
+    const parent = await realpath(dirname(absolute)).catch(() => undefined);
+    if (!parent || (parent !== root && !parent.startsWith(`${root}${sep}`))) return { allStrippable: false, paths: [] };
+  }
+  return { allStrippable: true, paths: statusUntracked };
+}
+
 /** Which of the given repo-relative paths contain a tracked file. */
 export async function trackedUnder(repoPath: string, paths: readonly string[]): Promise<Set<string> | undefined> {
   const holders = new Set<string>();
@@ -68,19 +155,27 @@ export async function trackedUnder(repoPath: string, paths: readonly string[]): 
   return holders;
 }
 
-/** Repo-relative, slash-separated paths of the heavy ignored directories (or symlinks) in a worktree. */
+/** Repo-relative, slash-separated paths of the heavy ignored directories (or untracked heavy symlinks) in a worktree. */
 export async function listStrippablePaths(
   repoPath: string,
-  deps: { listIgnored?: typeof listIgnoredEntries; tracked?: typeof trackedUnder } = {},
+  deps: { listIgnored?: typeof listIgnoredEntries; listUntracked?: typeof listUntrackedEntries; tracked?: typeof trackedUnder } = {},
 ): Promise<string[] | undefined> {
   const ignored = await (deps.listIgnored ?? listIgnoredEntries)(repoPath);
   if (!ignored) return undefined;
-  const candidates = ignored
-    .map((entry) => entry.replace(/\/+$/, ''))
-    .filter((entry) => {
-      if (!entry || isAbsolute(entry) || entry.split('/').includes('..')) return false;
-      return HEAVY.has(entry.split('/').at(-1)!);
-    });
+  const ignoredCandidates = ignored
+    .map(isHeavyCandidatePath)
+    .filter((entry): entry is string => entry !== undefined);
+  // Only scan untracked entries when explicitly supplied or using the real git default,
+  // so unit tests injecting only `listIgnored` never invoke git unexpectedly.
+  const untracked = deps.listUntracked
+    ? await deps.listUntracked(repoPath)
+    : (deps.listIgnored ? [] : await listUntrackedEntries(repoPath));
+  if (!untracked) return undefined;
+  const untrackedRaw = untracked
+    .map(isHeavyCandidatePath)
+    .filter((entry): entry is string => entry !== undefined);
+  const untrackedSymlinks = untrackedRaw.length > 0 ? await filterExistingSymlinks(repoPath, untrackedRaw) : [];
+  const candidates = [...new Set([...ignoredCandidates, ...untrackedSymlinks])];
   if (candidates.length === 0) return [];
   const holders = await (deps.tracked ?? trackedUnder)(repoPath, candidates);
   // Fail closed: if git cannot say whether a candidate holds tracked files, remove nothing.
@@ -88,16 +183,36 @@ export async function listStrippablePaths(
   return candidates.filter((entry) => !holders.has(entry));
 }
 
-function execRemove(path: string): Promise<boolean> {
+function execRemove(targetPath: string): Promise<boolean> {
   return new Promise((resolvePromise) => {
-    execFile('rm', ['-rf', '--', path], { timeout: REMOVE_TIMEOUT_MS }, (error) => resolvePromise(!error));
+    execFile('rm', ['-rf', '--', targetPath], { timeout: REMOVE_TIMEOUT_MS }, (error) => resolvePromise(!error));
   });
+}
+
+/** Relax read-only bits inside a directory tree without ever following symlinks. */
+async function relaxTreePermissions(absolutePath: string): Promise<void> {
+  const stack: string[] = [absolutePath];
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    const info = await lstat(current).catch(() => undefined);
+    if (!info || info.isSymbolicLink()) continue;
+    if (info.isDirectory()) {
+      if ((info.mode & 0o700) !== 0o700) {
+        await chmod(current, (info.mode & 0o777) | 0o700).catch(() => {});
+      }
+      const entries = await readdir(current).catch(() => []);
+      for (const name of entries) stack.push(path.join(current, name));
+    } else if (info.isFile() && (info.mode & 0o200) === 0) {
+      await chmod(current, (info.mode & 0o777) | 0o600).catch(() => {});
+    }
+  }
 }
 
 /**
  * Remove one directory tree without touching the main thread: `rm -rf` in a
  * child process where it exists, libuv's thread pool otherwise (Windows).
- * Never follows a symlink; a symlink is only unlinked.
+ * Never follows a symlink; a symlink is only unlinked. On EACCES/EPERM,
+ * relaxes read-only permissions (never following symlinks) and retries once.
  */
 export async function removeTree(absolutePath: string): Promise<void> {
   const info = await lstat(absolutePath).catch(() => undefined);
@@ -108,11 +223,39 @@ export async function removeTree(absolutePath: string): Promise<void> {
   }
   if (!info.isDirectory()) return;
   if (process.platform !== 'win32' && await execRemove(absolutePath)) return;
-  await rm(absolutePath, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+  try {
+    await rm(absolutePath, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code !== 'EACCES' && code !== 'EPERM') throw error;
+    await relaxTreePermissions(absolutePath);
+    await rm(absolutePath, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+  }
+}
+
+/**
+ * Best-effort cleanup of an empty `deck_*` session parent directory left behind
+ * after removing a `pair_*` or `asg_*` assignment directory. Never removes the
+ * worktrees root, namespace directory, or any non-`deck_*` directory.
+ */
+export async function removeEmptySessionParentDir(assignmentDir: string, worktreesRoot?: string): Promise<boolean> {
+  const parent = dirname(assignmentDir);
+  if (!basename(parent).startsWith('deck_')) return false;
+  if (worktreesRoot) {
+    const rel = relative(path.resolve(worktreesRoot), path.resolve(parent));
+    if (!rel || rel.startsWith('..') || isAbsolute(rel)) return false;
+  }
+  try {
+    await rmdir(parent);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export interface StripDeps {
   listIgnored?: typeof listIgnoredEntries;
+  listUntracked?: typeof listUntrackedEntries;
   tracked?: typeof trackedUnder;
   remove?: (absolutePath: string) => Promise<void>;
   /** Asked before every removal: false stops the strip (the pair was reopened or changed). */
@@ -151,7 +294,7 @@ function overlaps(a: string, b: string): boolean {
 /** Strip a worktree's rebuildable ignored directories. Commits, tracked files and uncommitted work are never touched. */
 export async function stripHeavyIgnoredDirs(repoPath: string, deps: StripDeps = {}): Promise<StripResult> {
   const result: StripResult = { ok: false, removed: [], skipped: [], aborted: false };
-  const candidates = await listStrippablePaths(repoPath, { listIgnored: deps.listIgnored, tracked: deps.tracked });
+  const candidates = await listStrippablePaths(repoPath, { listIgnored: deps.listIgnored, listUntracked: deps.listUntracked, tracked: deps.tracked });
   if (!candidates) return result;
   result.ok = true;
   const root = await realpath(repoPath).catch(() => undefined);

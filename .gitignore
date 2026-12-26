@@ -74,6 +74,7 @@ apps/pc-app/release/
 web/dist-fixtures/
 web/test-results/
 web/playwright-report/
+web/artifacts/
 
 deliverable/
 
