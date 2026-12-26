@@ -296,10 +296,21 @@ const BLOCKING_ESCAPE_OVERLAY_SELECTOR = [
   '[aria-modal="true"]',
 ].join(', ');
 
-function isInsideSelectorInEvent(event: Event, selector: string, excludeMinimizedPanel = false): boolean {
+function isOwnHostOverlay(el: Element, barEl: HTMLElement | null, panelEl: HTMLElement | null): boolean {
+  if (barEl && el.contains(barEl)) return true;
+  if (panelEl && el.contains(panelEl)) return true;
+  return false;
+}
+
+function isInsideSelectorInEvent(
+  event: Event,
+  selector: string,
+  opts?: { excludeMinimizedPanel?: boolean; barEl?: HTMLElement | null; panelEl?: HTMLElement | null },
+): boolean {
   const matches = (el: Element): boolean => {
     if (!el.matches(selector)) return false;
-    if (excludeMinimizedPanel && el.closest('.floating-panel.is-minimized')) return false;
+    if (opts?.excludeMinimizedPanel && el.closest('.floating-panel.is-minimized')) return false;
+    if (isOwnHostOverlay(el, opts?.barEl ?? null, opts?.panelEl ?? null)) return false;
     return true;
   };
   const path = typeof event.composedPath === 'function' ? event.composedPath() : null;
@@ -308,18 +319,28 @@ function isInsideSelectorInEvent(event: Event, selector: string, excludeMinimize
       if (node instanceof Element && matches(node)) return true;
     }
   }
-  const target = event.target;
-  if (target instanceof Element) {
-    const closest = target.closest(selector);
-    if (closest && matches(closest)) return true;
+  let cur: Element | null = event.target instanceof Element ? event.target : null;
+  while (cur) {
+    if (matches(cur)) return true;
+    cur = cur.parentElement;
   }
   return false;
 }
 
-function hasBlockingEscapeOverlay(event: KeyboardEvent): boolean {
-  if (isInsideSelectorInEvent(event, BLOCKING_ESCAPE_OVERLAY_SELECTOR, true)) return true;
+function hasBlockingEscapeOverlay(
+  event: KeyboardEvent,
+  barEl: HTMLElement | null,
+  panelEl: HTMLElement | null,
+): boolean {
+  if (isInsideSelectorInEvent(event, BLOCKING_ESCAPE_OVERLAY_SELECTOR, {
+    excludeMinimizedPanel: true,
+    barEl,
+    panelEl,
+  })) {
+    return true;
+  }
   return Array.from(document.querySelectorAll(BLOCKING_ESCAPE_OVERLAY_SELECTOR)).some(
-    (el) => !el.closest('.floating-panel.is-minimized'),
+    (el) => !el.closest('.floating-panel.is-minimized') && !isOwnHostOverlay(el, barEl, panelEl),
   );
 }
 
@@ -501,13 +522,16 @@ export function DeliverablesBar({
           || (path && path.includes(panelRef.current))
         ),
       );
-      if (!inBar && !inPanel && !isInsideSelectorInEvent(event, FOREGROUND_OVERLAY_SELECTOR)) {
+      if (!inBar && !inPanel && !isInsideSelectorInEvent(event, FOREGROUND_OVERLAY_SELECTOR, {
+        barEl: barRef.current,
+        panelEl: panelRef.current,
+      })) {
         onExpandedChange(false);
       }
     };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
-        if (hasBlockingEscapeOverlay(event)) return;
+        if (hasBlockingEscapeOverlay(event, barRef.current, panelRef.current)) return;
         if (editingId) setEditingId(null);
         else if (confirmDeleteId) setConfirmDeleteId(null);
         else onExpandedChange(false);

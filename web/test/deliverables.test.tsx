@@ -3334,17 +3334,25 @@ describe('DeliverablesBar foreground overlay interaction & Escape guards', () =>
       fireEvent.click(bodyEl);
       expect(onExpandedChange, `${c.label} inner click`).not.toHaveBeenCalled();
 
-      // 2. Clicking close button that synchronously unmounts the entire overlay before
-      //    click bubbles to document still keeps deliverables expanded via composedPath()
+      // 2. Clicking close button that synchronously detaches BOTH the button and the overlay root
+      //    before click bubbles to document: target.closest() is null at document phase, so only the
+      //    native composedPath() keeps DeliverablesBar expanded.
+      let closestAtDocument: Element | null | undefined;
+      const docProbe = (ev: MouseEvent) => {
+        const t = ev.target;
+        closestAtDocument = t instanceof Element
+          ? t.closest('.floating-panel, [data-testid="deliverable-file-browser-window"], [data-testid="minimized-doc-dock"], .fb-lightbox, [role="dialog"]')
+          : null;
+      };
+      document.addEventListener('click', docProbe, { once: true });
       closeBtn.addEventListener('click', () => {
+        closeBtn.remove();
         root.remove();
       });
-      const detachClick = new MouseEvent('click', { bubbles: true });
-      Object.defineProperty(detachClick, 'composedPath', {
-        value: () => [closeBtn, root, document.body, document, window],
-      });
-      closeBtn.dispatchEvent(detachClick);
-      expect(document.body.contains(root), `${c.label} detached`).toBe(false);
+      closeBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      expect(document.body.contains(root), `${c.label} root detached`).toBe(false);
+      expect(closeBtn.parentElement, `${c.label} button detached`).toBeNull();
+      expect(closestAtDocument, `${c.label} closest() at document`).toBeNull();
       expect(onExpandedChange, `${c.label} synchronous close`).not.toHaveBeenCalled();
     }
 
@@ -3397,5 +3405,77 @@ describe('DeliverablesBar foreground overlay interaction & Escape guards', () =>
     fireEvent.keyDown(document, { key: 'Escape' });
     expect(onExpandedChange).toHaveBeenCalledTimes(1);
     expect(onExpandedChange).toHaveBeenCalledWith(false);
+  });
+
+  it('excludes own host FloatingPanel and role=dialog in nested mini-chat while still respecting independent preview overlays', () => {
+    const onExpandedChange = vi.fn();
+    const hostPanel = document.createElement('div');
+    hostPanel.className = 'floating-panel';
+    const hostDialog = document.createElement('div');
+    hostDialog.setAttribute('role', 'dialog');
+    hostDialog.className = 'cloud-docs-mini-chat';
+    const mountPoint = document.createElement('div');
+    const msgArea = document.createElement('div');
+    msgArea.className = 'chat-msg-area';
+    hostDialog.append(mountPoint, msgArea);
+    hostPanel.appendChild(hostDialog);
+    document.body.appendChild(hostPanel);
+
+    const view = render(
+      h(DeliverablesBar, makeOverlayBarProps({
+        items: [makeDeliverable({ id: 'del_mini_1', title: 'Mini Chat Item' })],
+        onExpandedChange,
+      })),
+      { container: mountPoint },
+    );
+
+    try {
+      // 1. Clicking ordinary message area inside own host dialog/FloatingPanel MUST close DeliverablesBar
+      fireEvent.click(msgArea);
+      expect(onExpandedChange).toHaveBeenCalledTimes(1);
+      expect(onExpandedChange).toHaveBeenCalledWith(false);
+
+      // 2. Pressing Escape with only own host dialog/FloatingPanel open MUST close DeliverablesBar
+      onExpandedChange.mockClear();
+      fireEvent.keyDown(document, { key: 'Escape' });
+      expect(onExpandedChange).toHaveBeenCalledTimes(1);
+      expect(onExpandedChange).toHaveBeenCalledWith(false);
+
+      // 3. Opening an independent preview FloatingPanel keeps DeliverablesBar expanded on inner click & Escape
+      onExpandedChange.mockClear();
+      const previewPanel = document.createElement('div');
+      previewPanel.className = 'floating-panel preview-independent';
+      const previewBody = document.createElement('div');
+      previewPanel.appendChild(previewBody);
+      document.body.appendChild(previewPanel);
+      try {
+        fireEvent.click(previewBody);
+        expect(onExpandedChange).not.toHaveBeenCalled();
+        fireEvent.keyDown(document, { key: 'Escape' });
+        expect(onExpandedChange).not.toHaveBeenCalled();
+      } finally {
+        previewPanel.remove();
+      }
+
+      // 4. Independent preview nested inside the host dialog also keeps DeliverablesBar expanded
+      onExpandedChange.mockClear();
+      const nestedPreview = document.createElement('div');
+      nestedPreview.setAttribute('role', 'dialog');
+      nestedPreview.className = 'nested-independent-preview';
+      const nestedPreviewBody = document.createElement('div');
+      nestedPreview.appendChild(nestedPreviewBody);
+      hostDialog.appendChild(nestedPreview);
+      try {
+        fireEvent.click(nestedPreviewBody);
+        expect(onExpandedChange).not.toHaveBeenCalled();
+        fireEvent.keyDown(document, { key: 'Escape' });
+        expect(onExpandedChange).not.toHaveBeenCalled();
+      } finally {
+        nestedPreview.remove();
+      }
+    } finally {
+      view.unmount();
+      hostPanel.remove();
+    }
   });
 });
