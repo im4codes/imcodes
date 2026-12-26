@@ -173,7 +173,7 @@ describe('Foldable & iPhone Duo responsive behavior', () => {
 
   it('guards mobile sidebar toggle and supervision console mutual exclusion on expanded viewports in app.tsx', () => {
     const app = readFileSync(join(REPO_WEB_DIR, 'src/app.tsx'), 'utf8');
-    expect(app).toContain('const toggleMobileSidebar = useCallback(');
+    expect(app).toMatch(/const toggleMobileSidebar = (?:useCallback|useStableCallback)\(/);
     expect(app).toContain('if (next && isExpandedMobile && showSupervisionTaskConsole)');
     expect(app).toContain('onClick={toggleMobileSidebar}');
   });

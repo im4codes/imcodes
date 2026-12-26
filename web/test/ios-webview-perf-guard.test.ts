@@ -11,6 +11,8 @@ const APP_TSX = readFileSync(resolve(WEB_DIR, 'src/app.tsx'), 'utf8');
 const SERVER_ONLINE_TS = readFileSync(resolve(WEB_DIR, 'src/server-online-state.ts'), 'utf8');
 const WATCH_PROJECTION_TS = readFileSync(resolve(WEB_DIR, 'src/watch-projection.ts'), 'utf8');
 const PASTE_OVERLAY_TS = readFileSync(resolve(WEB_DIR, 'src/hooks/useIosNativePasteOverlay.ts'), 'utf8');
+const USE_STABLE_CALLBACK_TS = readFileSync(resolve(WEB_DIR, 'src/hooks/useStableCallback.ts'), 'utf8');
+const REPO_PAGE_TSX = readFileSync(resolve(WEB_DIR, 'src/pages/RepoPage.tsx'), 'utf8');
 
 interface CssBlock {
   selector: string;
@@ -656,7 +658,7 @@ describe('iOS WKWebView render & animation isolation guard', () => {
       validateHotPathSourceGuards({ ...baseSources, serverOnlineTs: serverWithoutTouchThrottle }),
     ).toEqual(expect.arrayContaining([expect.stringContaining('touchServerHeartbeat must enforce')]));
 
-    // Real app.tsx: removing SERVER_HEARTBEAT_TOUCH_MIN_INTERVAL_MS from touchServerHeartbeat must fail
+  // Real app.tsx: removing SERVER_HEARTBEAT_TOUCH_MIN_INTERVAL_MS from touchServerHeartbeat must fail
     const appWithoutHeartbeatThrottle = APP_TSX.replace(
       'touchServerHeartbeat(prev, targetServerId, Date.now(), SERVER_HEARTBEAT_TOUCH_MIN_INTERVAL_MS)',
       'touchServerHeartbeat(prev, targetServerId, Date.now())',
@@ -665,5 +667,52 @@ describe('iOS WKWebView render & animation isolation guard', () => {
     expect(
       validateHotPathSourceGuards({ ...baseSources, appTsx: appWithoutHeartbeatThrottle }),
     ).toEqual(expect.arrayContaining([expect.stringContaining('touchServerHeartbeat')]));
+  });
+
+  it('enforces latency isolation, tabular-nums preservation, busy-tab GPU promotion, chat scroll isolation, closure-chain guards, and hidden mobile sidebar unmount', () => {
+    const blocks = parseCssBlocks(STYLES_CSS);
+
+    // .mobile-server-latency: strict containment + compositor layer + tabular-nums + em bounds
+    const latencyBodies = findRuleBodies(blocks, '.mobile-server-latency');
+    expect(getDeclarationValues(latencyBodies, 'contain').some(isStrictContain)).toBe(true);
+    expect(getDeclarationValues(latencyBodies, 'transform').some((v) => /translateZ\s*\(\s*0(?:px)?\s*\)|translate3d\s*\(/i.test(v))).toBe(true);
+    expect(getDeclarationValues(latencyBodies, 'font-variant-numeric').some((v) => /\btabular-nums\b/i.test(v))).toBe(true);
+    expect(getDeclarationValues(latencyBodies, 'overflow').some((v) => /\bhidden\b/i.test(v))).toBe(true);
+    expect(getDeclarationValues(latencyBodies, 'width').some((v) => (parseLengthInEm(v) ?? 0) >= 5)).toBe(true);
+    expect(getDeclarationValues(latencyBodies, 'height').some((v) => (parseLengthInEm(v) ?? 0) >= 1.2)).toBe(true);
+
+    // .daemon-stats-trigger: must restore tabular-nums after font: inherit shorthand
+    const triggerBodies = findRuleBodies(blocks, '.daemon-stats-trigger');
+    expect(getDeclarationValues(triggerBodies, 'font-variant-numeric').some((v) => /\btabular-nums\b/i.test(v))).toBe(true);
+
+    // .tab.busy::after: GPU promotion without stripping animation
+    const busyTabBodies = findRuleBodies(blocks, '.tab.busy::after');
+    expect(getDeclarationValues(busyTabBodies, 'transform').some((v) => /translateZ\s*\(\s*0(?:px)?\s*\)|translate3d\s*\(/i.test(v))).toBe(true);
+    expect(getDeclarationValues(busyTabBodies, 'animation').some((v) => /tab-busy-marquee/i.test(v) && !/\bnone\b/i.test(v))).toBe(true);
+
+    // .chat-scroll-region: stacking isolation to prevent .chat-virtual-item overlap promotion
+    const scrollRegionBodies = findRuleBodies(blocks, '.chat-scroll-region');
+    expect(getDeclarationValues(scrollRegionBodies, 'isolation').some((v) => /\bisolate\b/i.test(v))).toBe(true);
+
+    // .session-live-status-text: tabular-nums to stop digit jitter
+    const liveStatusBodies = findRuleBodies(blocks, '.session-live-status-text');
+    expect(getDeclarationValues(liveStatusBodies, 'font-variant-numeric').some((v) => /\btabular-nums\b/i.test(v))).toBe(true);
+
+    // useStableCallback: module-scope invoker factory (no inline useCallback inside hook)
+    const hookCode = stripJsComments(USE_STABLE_CALLBACK_TS);
+    expect(hookCode).toMatch(/function\s+makeStableInvoker\b/);
+    const hookExport = hookCode.slice(hookCode.indexOf('export function useStableCallback'));
+    expect(hookExport).not.toMatch(/\buseCallback\s*\(/);
+
+    // App.tsx: latencyMs must not live in App() root useState, and hidden mobile sidebar panels unmount after close
+    const appCode = stripJsComments(APP_TSX);
+    expect(appCode).not.toMatch(/const\s*\[\s*latencyMs\s*,\s*setLatencyMs\s*\]\s*=\s*useState/);
+    expect(appCode).toMatch(/setServerLatencyMs\s*\(/);
+    expect(appCode).toMatch(/const\s*\[\s*mobileSidebarPanelsMounted\s*,\s*setMobileSidebarPanelsMounted\s*\]\s*=\s*useState/);
+    expect(appCode).toMatch(/mobileSidebarOpen\s*\|\|\s*mobileSidebarPanelsMounted[\s\S]{0,40}renderSidebarPinnedPanels\s*\(\s*closeSidebar\s*\)/);
+
+    // RepoPage.tsx: hidden tab skips background CI polling
+    const repoCode = stripJsComments(REPO_PAGE_TSX);
+    expect(repoCode).toMatch(/document\.visibilityState\s*===\s*['"]hidden['"]\s*\)\s*return\s*;\s*silentRefreshTab\s*\(\s*['"]actions['"]\s*\)/);
   });
 });

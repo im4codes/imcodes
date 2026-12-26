@@ -892,6 +892,8 @@ import {
   useDaemonStats,
   type DaemonStatsMeta,
 } from './daemon-stats-store.js';
+import { setServerLatencyMs } from './server-latency-store.js';
+import { useStableCallback } from './hooks/useStableCallback.js';
 import { MSG_DAEMON_ONLINE, MSG_DAEMON_OFFLINE, MSG_COMMAND_FAILED } from '@shared/ack-protocol.js';
 import { SHARE_CANCEL_FAILED_EVENT, notifyShareCancelFailure, shareCancelFailureReasonKey, takeTrackedShareCancel, type ShareCancelFailure } from './share-cancel-feedback.js';
 import {
@@ -1794,6 +1796,22 @@ function hasStoredWebAuth(): boolean {
   }
 }
 
+function getPcVoiceTimelineEvents(srvId: string, sName: string) {
+  return peekTimelineStore(scopeIncognitoTimelineCacheKey(srvId, sName))?.events ?? [];
+}
+
+function makePcVoiceTargetResolver(
+  paramsRef: { current: Parameters<typeof resolveGlobalVoiceActiveTarget>[0] | null },
+): () => GlobalVoiceActiveTarget | null {
+  return () => (paramsRef.current ? resolveGlobalVoiceActiveTarget(paramsRef.current) : null);
+}
+
+function makePcStatusPayloadResolver(
+  paramsRef: { current: Parameters<typeof resolvePcAppDesktopStatusPayload>[0] | null },
+): () => PcAppActiveTargetIpcPayload {
+  return () => (paramsRef.current ? resolvePcAppDesktopStatusPayload(paramsRef.current) : null);
+}
+
 export function App() {
   const [accountRemountKey, setAccountRemountKey] = useState(0);
   const [externalDocShareToken, setExternalDocShareToken] = useState<string | null>(() =>
@@ -2256,7 +2274,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     && !initialExplicitHashRef.current.serverId
       ? lastAggregateTargetRef.current
       : null;
-  const clearAuthState = useCallback(async (
+  const clearAuthState = useStableCallback(async (
     reason?: string,
     options?: {
       preserveSharedNavigation?: boolean;
@@ -2521,7 +2539,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     } finally {
       releaseCleanupGate();
     }
-  }, [holdAuthCredentialCleanupGate]);
+  });
 
   // Native: server URL state and readiness flag
   const [cachedNativeUrl] = useState(() => {
@@ -2548,7 +2566,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (nativeUiReady && splashDone) document.getElementById('splash')?.remove();
   }, [nativeUiReady, splashDone]);
 
-  const connectNativeServer = useCallback(async (url: string) => {
+  const connectNativeServer = useStableCallback(async (url: string) => {
     const releaseCleanupGate = holdAuthCredentialCleanupGate();
     const attempt = beginAuthAttempt();
     nativeResolvedServerUrlRef.current = url;
@@ -2607,7 +2625,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       attempt.finish();
       releaseCleanupGate();
     }
-  }, [beginAuthAttempt, holdAuthCredentialCleanupGate, releaseNativeStartupRequests]);
+  });
 
   const [servers, setServers] = useState<ServerInfo[]>([]);
   const serversRef = useRef<ServerInfo[]>(servers);
@@ -2922,6 +2940,29 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const [presenceTick, setPresenceTick] = useState(0);
   const [openingSharedEntryId, setOpeningSharedEntryId] = useState<string | null>(null);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+  const [mobileSidebarPanelsMounted, setMobileSidebarPanelsMounted] = useState(false);
+  const mobileSidebarUnmountTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    if (mobileSidebarOpen) {
+      if (mobileSidebarUnmountTimerRef.current !== null) {
+        clearTimeout(mobileSidebarUnmountTimerRef.current);
+        mobileSidebarUnmountTimerRef.current = null;
+      }
+      setMobileSidebarPanelsMounted(true);
+      return undefined;
+    }
+    if (!mobileSidebarPanelsMounted) return undefined;
+    mobileSidebarUnmountTimerRef.current = setTimeout(() => {
+      mobileSidebarUnmountTimerRef.current = null;
+      setMobileSidebarPanelsMounted(false);
+    }, 280);
+    return () => {
+      if (mobileSidebarUnmountTimerRef.current !== null) {
+        clearTimeout(mobileSidebarUnmountTimerRef.current);
+        mobileSidebarUnmountTimerRef.current = null;
+      }
+    };
+  }, [mobileSidebarOpen, mobileSidebarPanelsMounted]);
   const [mobileFoldedOpen, setMobileFoldedOpen] = useState(false);
   const closeMobileServerMenu = useCallback(() => {
     setShowMobileServerMenu(false);
@@ -3303,9 +3344,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     pendingProRouteRef.current = next;
     setPendingProRoute(next);
   }, []);
-  const consumePendingProVoice = useCallback((nonce: number) => {
+  const consumePendingProVoice = useStableCallback((nonce: number) => {
     updatePendingProVoice((prev) => (prev?.nonce === nonce ? null : prev));
-  }, [updatePendingProVoice]);
+  });
   const navigateToTargetServerAndSessionRef = useRef<
     (
       targetServerId?: string | null,
@@ -3777,7 +3818,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       : null;
     return { trustReady, allowedHosts, currentOrigin, apiOrigin };
   }, []);
-  const consumePendingExternalDeepLink = useCallback((expectedSeq?: number) => {
+  const consumePendingExternalDeepLink = useStableCallback((expectedSeq?: number) => {
     const next = expectedSeq === undefined
       ? []
       : pendingExternalDeepLinksRef.current.filter((entry) => entry.seq > expectedSeq);
@@ -3785,7 +3826,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       clearPendingWebDeepLink();
     }
     updatePendingExternalDeepLinks(next);
-  }, [updatePendingExternalDeepLinks]);
+  });
   const initialExternalHrefCheckedRef = useRef(false);
   useEffect(() => {
     const shouldCheckHref = !initialExternalHrefCheckedRef.current;
@@ -4893,7 +4934,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     ) ?? {}
   ), []);
 
-  const confirmRenameServer = useCallback(async (server: ServerInfo, name: string) => {
+  const confirmRenameServer = useStableCallback(async (server: ServerInfo, name: string) => {
     const authGeneration = authMutationGenerationRef.current;
     await apiFetch(`/api/server/${server.id}/name`, {
       method: 'PATCH',
@@ -4907,9 +4948,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       safeCriticalLocalStorageSetItem('rcc_server_name', name, { preferredServerId: server.id });
     }
     setRenameServerTarget((current) => current === server ? null : current);
-  }, [serverAccountScope]);
+  });
 
-  const confirmUpdateServerRemark = useCallback(async (server: ServerInfo, remark: string | null) => {
+  const confirmUpdateServerRemark = useStableCallback(async (server: ServerInfo, remark: string | null) => {
     const authGeneration = authMutationGenerationRef.current;
     const saved = await updateServerRemark(server.id, remark, serverAccountScope(server));
     if (!appMountedRef.current || authGeneration !== authMutationGenerationRef.current) return;
@@ -4920,13 +4961,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     companionServersRef.current = applyRemark(companionServersRef.current);
     setServers((prev) => applyRemark(prev));
     setRemarkServerTarget((current) => current === server ? null : current);
-  }, [serverAccountScope]);
+  });
 
   const handleUpgradeDaemon = useCallback(async (server: ServerInfo) => {
     setDaemonUpgradeConfirmTarget(server);
   }, []);
 
-  const performDaemonUpgrade = useCallback(async (server: ServerInfo) => {
+  const performDaemonUpgrade = useStableCallback(async (server: ServerInfo) => {
     setDaemonUpgradeRequests((previous) => ({ ...previous, [server.id]: { phase: 'requesting' } }));
     try {
       await apiFetch(`/api/server/${server.id}/upgrade`, {
@@ -4938,13 +4979,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     } catch {
       setDaemonUpgradeRequests((previous) => ({ ...previous, [server.id]: { phase: 'failed', message: trans('server.upgrade_failed') } }));
     }
-  }, [serverAccountScope, trans]);
+  });
 
   const handleUpgradeAll = useCallback(async () => {
     setDaemonUpgradeConfirmTarget('all');
   }, []);
 
-  const confirmDaemonUpgrade = useCallback(async () => {
+  const confirmDaemonUpgrade = useStableCallback(async () => {
     const target = daemonUpgradeConfirmTarget;
     setDaemonUpgradeConfirmTarget(null);
     if (!target) return;
@@ -4976,7 +5017,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       return;
     }
     await performDaemonUpgrade(target);
-  }, [daemonUpgradeConfirmTarget, performDaemonUpgrade, serverAccountScope, servers, trans]);
+  });
 
   const [toasts, setToasts] = useState<AppToast[]>([]);
   const showSuccessToast = useCallback((title: string) => {
@@ -4990,7 +5031,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setTimeout(() => setToasts((prev) => prev.filter((toast) => toast.id !== id)), 5000);
   }, []);
 
-  const handleDeleteServer = useCallback(async (server: ServerInfo) => {
+  const handleDeleteServer = useStableCallback(async (server: ServerInfo) => {
     try {
       await apiFetch(`/api/server/${server.id}`, {
         method: 'DELETE',
@@ -5018,7 +5059,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       const message = err instanceof Error ? err.message : String(err);
       showErrorToast(trans('server.delete_error', { error: message }));
     }
-  }, [selectedServerId, serverAccountScope, showErrorToast, trans]);
+  });
 
   const mergeSharedEntryList = useCallback((
     primaryEntries: readonly SharedEntrySummary[],
@@ -5066,7 +5107,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const serverInventoryVersionRef = useRef(0);
   const [serverInventoryMeta, setServerInventoryMeta] = useState<{ version: number; requestStartedAt?: number }>({ version: 0 });
 
-  const applyServerInventory = useCallback((incoming: ServerInfo[], options?: { requestStartedAt?: number }) => {
+  const applyServerInventory = useStableCallback((incoming: ServerInfo[], options?: { requestStartedAt?: number }) => {
     // Authoritative ownership, kept apart from `servers` on purpose.
     // `handleOpenSharedEntry` merges the shared server into `servers` so the
     // rest of the UI can render it, which makes that array a MIXED inventory:
@@ -5115,7 +5156,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     rebuildMergedServers(options);
     const nextVersion = ++serverInventoryVersionRef.current;
     setServerInventoryMeta({ version: nextVersion, requestStartedAt: options?.requestStartedAt });
-  }, [rebuildMergedServers]);
+  });
 
   const serverLoadSeqRef = useRef(0);
   const serverLoadAppliedSeqRef = useRef(0);
@@ -5764,7 +5805,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       || (ownedSessions?.some((s) => s.name === sessionName && s.incognito === true) ?? false)
       || (incognitoMainSessionsByServerRef.current.get(serverId)?.some((s) => s.name === sessionName) ?? false);
   }, []);
-  const writeSafeHashState = useCallback((
+  const writeSafeHashState = useStableCallback((
     serverId: string | null,
     sessionName: string | null,
     sharedEntryId: string | null = null,
@@ -5773,7 +5814,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       ? null
       : sessionName;
     writeHashState(serverId, safeSession, sharedEntryId);
-  }, [isIncognitoMainSessionName]);
+  });
   const [sharedActiveDispatchIds, setSharedActiveDispatchIds] = useState<Map<string, string>>(() => new Map());
   const [pendingDaemonModelSwitches, setPendingDaemonModelSwitches] = useState<Map<string, PendingDaemonModelSwitch>>(() => new Map());
   const effectiveMainSessions = useMemo(
@@ -5937,7 +5978,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   // flashes "Daemon Offline" even though the daemon is back before the grace
   // window expires and the user's turn never fails.
   const daemonOfflineGraceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const [latencyMs, setLatencyMs] = useState<number | null>(null);
   const [idleAlerts, setIdleAlerts] = useState<Set<string>>(new Set());
   const idleAlertTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const clearIdleAlertTimer = useCallback((sessionName: string) => {
@@ -5951,7 +5991,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     for (const timer of idleAlertTimersRef.current.values()) clearTimeout(timer);
     idleAlertTimersRef.current.clear();
   }, []);
-  const dismissIdleAlerts = useCallback((names: readonly (string | null | undefined)[]) => {
+  const dismissIdleAlerts = useStableCallback((names: readonly (string | null | undefined)[]) => {
     const targets: string[] = [];
     for (const raw of names) {
       if (!raw) continue;
@@ -5970,8 +6010,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       }
       return changed && next ? next : prev;
     });
-  }, [clearIdleAlertTimer]);
-  const triggerIdleAlert = useCallback((sessionName: string) => {
+  });
+  const triggerIdleAlert = useStableCallback((sessionName: string) => {
     clearIdleAlertTimer(sessionName);
     setIdleAlerts((prev) => (prev.has(sessionName) ? prev : new Set([...prev, sessionName])));
     // An already-active session only pulses for the active alert duration
@@ -5989,7 +6029,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       }, 3100);
       idleAlertTimersRef.current.set(sessionName, timer);
     }
-  }, [clearIdleAlertTimer]);
+  });
   useEffect(() => () => clearAllIdleAlertTimers(), [clearAllIdleAlertTimers]);
   const [idleFlashTokens, setIdleFlashTokens] = useState<Map<string, number>>(() => new Map());
   const lastUpgradeBlockedToastRef = useRef<DaemonUpgradeBlockedToastState | null>(null);
@@ -6066,14 +6106,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       if (appBuildCheckRef.current.inFlight === request) appBuildCheckRef.current.inFlight = null;
     }
   }, [loadedWebBuildId, markAppUpdateRequired]);
-  const showAppUpdateBlocker = useCallback((featureLabel?: string, reason: AppUpdateReason = 'version_sensitive_feature') => {
+  const showAppUpdateBlocker = useStableCallback((featureLabel?: string, reason: AppUpdateReason = 'version_sensitive_feature') => {
     markAppUpdateRequired({
       reason,
       loadedBuildId: loadedWebBuildId,
       blocking: true,
       featureLabel,
     }, { promoteExistingOnly: !nonOtaRequiredRef.current });
-  }, [loadedWebBuildId, markAppUpdateRequired]);
+  });
   const runVersionSensitiveAction = useCallback((featureLabel: string, action: () => void) => {
     if (appUpdateRequiredRef.current) {
       showAppUpdateBlocker(featureLabel);
@@ -6083,7 +6123,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       if (!blocked) action();
     });
   }, [checkForAppUpdate, showAppUpdateBlocker]);
-  const reloadForAppUpdate = useCallback(async () => {
+  const reloadForAppUpdate = useStableCallback(async () => {
     syncTaskModeOpenPersistence(showTaskMode);
     try {
       sessionStorage.setItem(RELOAD_INTENT_STORAGE_KEY, JSON.stringify({
@@ -6129,7 +6169,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       return;
     }
     window.location.reload();
-  }, [activeSession, appUpdateNotice?.featureLabel, appUpdateNotice?.otaReady, appUpdateNotice?.reason, selectedServerId, showTaskMode]);
+  });
   useEffect(() => {
     const pcWebBundle = getPcAppBridge()?.webBundle;
     if (!pcWebBundle) return;
@@ -6251,7 +6291,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const resubscribeTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
 
   // Rename = update main-session label in D1 + local sessions state
-  const handleRenameSession = useCallback(async (sessionName: string, nextLabel: string | null) => {
+  const handleRenameSession = useStableCallback(async (sessionName: string, nextLabel: string | null) => {
     if (!selectedServerId) return;
     const previousLabel = sessions.find((s) => s.name === sessionName)?.label ?? null;
     setSessions((prev) => prev.map((s) => (
@@ -6264,7 +6304,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         s.name === sessionName ? { ...s, label: previousLabel } : s
       )));
     }
-  }, [selectedServerId, sessions]);
+  });
 
   // IDs of currently-open (non-minimized) sub-session windows.
   // Persisted per main session in localStorage so open state survives
@@ -6396,7 +6436,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     // transient render writing the previous tab's state under the new key.
     persistMaximizedSubIds(maximizedSubIds);
   }, [maximizedSubIds, persistMaximizedSubIds]);
-  const setOpenSubIds = useCallback((
+  const setOpenSubIds = useStableCallback((
     updater: Set<string> | ((prev: Set<string>) => Set<string>),
     options?: {
       retainPrevious?: boolean;
@@ -6459,7 +6499,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       return updated;
     });
     setOpenSubIdsRaw(next);
-  }, [persistOpenSubIds]);
+  });
 
   useEffect(() => {
     const pruneHiddenRetained = (maxHiddenToKeep = 0) => {
@@ -6552,21 +6592,21 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   );
   const [pinnedSubSessionArr, setPinnedSubSessionArr] = useSyncedPreference<string[]>('subsession_pinned', [], 0);
   const pinnedSubSessionIds = useMemo(() => new Set(pinnedSubSessionArr), [pinnedSubSessionArr]);
-  const togglePinnedSubSession = useCallback((id: string) => {
+  const togglePinnedSubSession = useStableCallback((id: string) => {
     setPinnedSubSessionArr((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id); else next.add(id);
       return [...next];
     });
-  }, [setPinnedSubSessionArr]);
-  const togglePinnedTab = useCallback((name: string) => {
+  });
+  const togglePinnedTab = useStableCallback((name: string) => {
     setPinnedTabsArr((prev) => {
       const set = new Set(prev);
       if (set.has(name)) set.delete(name);
       else set.add(name);
       return [...set];
     });
-  }, [setPinnedTabsArr]);
+  });
   // Server navigation order and pin priority are user preferences, so they
   // follow the same cross-device sync path as session tabs. Scope the browser
   // cache by user to avoid briefly showing another account's arrangement.
@@ -6704,15 +6744,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setAggregateViewActiveState(nextActive);
   }, [auth?.userId, serverPreferenceScope, workspaceAggregateItems.length]);
 
-  const handleToggleWorkspaceAggregate = useCallback((input: WorkspaceAggregateItemInput) => {
+  const handleToggleWorkspaceAggregate = useStableCallback((input: WorkspaceAggregateItemInput) => {
     setWorkspaceAggregateRawPref((prev) => {
       const normalized = normalizeWorkspaceAggregatePreference(prev);
       const result = toggleWorkspaceAggregateItem(normalized.items, input);
       return { version: 1, items: result.items };
     });
-  }, [setWorkspaceAggregateRawPref]);
+  });
 
-  const handleReorderWorkspaceAggregate = useCallback((fromTabId: string, toTabId: string, insertAfter: boolean) => {
+  const handleReorderWorkspaceAggregate = useStableCallback((fromTabId: string, toTabId: string, insertAfter: boolean) => {
     const fromKey = decodeWorkspaceAggregateTabId(fromTabId);
     const toKey = decodeWorkspaceAggregateTabId(toTabId);
     if (!fromKey || !toKey) return;
@@ -6723,7 +6763,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         items: reorderWorkspaceAggregateItems(normalized.items, fromKey, toKey, insertAfter),
       };
     });
-  }, [setWorkspaceAggregateRawPref]);
+  });
   useEffect(() => {
     if (!auth) return;
     watchProjectionStore.setServers(orderedServers.map((server) => ({
@@ -6853,23 +6893,23 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     // Filter pins only for rendering, never persist that projection as intent.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [servers, serversLoaded, serversSynced, serverOrder, serverOrderHydrated, serverPinnedHydrated]);
-  const toggleServerPinned = useCallback((serverId: string) => {
+  const toggleServerPinned = useStableCallback((serverId: string) => {
     if (foldedServerIds.has(serverId)) {
       setServerFolded((previous) => setServerListMembership(previous, serverId, false));
       setServerPinned((previous) => setServerListMembership(previous, serverId, true));
       return;
     }
     setServerPinned((previous) => toggleServerPin(previous, serverId));
-  }, [foldedServerIds, setServerFolded, setServerPinned]);
-  const toggleServerFolded = useCallback((serverId: string) => {
+  });
+  const toggleServerFolded = useStableCallback((serverId: string) => {
     const fold = !foldedServerIds.has(serverId);
     setServerFolded((previous) => setServerListMembership(previous, serverId, fold));
     if (fold) {
       setServerPinned((previous) => setServerListMembership(previous, serverId, false));
     }
-  }, [foldedServerIds, setServerFolded, setServerPinned]);
+  });
   const toggleFoldedOpen = () => setFoldedOpen((previous) => previous !== true);
-  const openUnifiedServerContextMenu = useCallback((item: UnifiedServerItem, x: number, y: number) => {
+  const openUnifiedServerContextMenu = useStableCallback((item: UnifiedServerItem, x: number, y: number) => {
     const matched = item.server || servers.find((srv) => srv.id === item.id && ownedServerIdsRef.current.has(srv.id));
     if (matched) {
       setServerCtxMenu({ server: matched as ServerInfo, x, y });
@@ -6887,7 +6927,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       x,
       y,
     });
-  }, [servers]);
+  });
   const accessiblePushServerIds = useMemo(
     () => sanitizePushEnabledServerIds([
       ...servers.filter((s) => ownedServerIdsRef.current.has(s.id)).map((s) => s.id),
@@ -6899,7 +6939,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     () => new Set(resolveEffectivePushEnabledServerIds(pushEnabledServers, accessiblePushServerIds)),
     [pushEnabledServers, accessiblePushServerIds],
   );
-  const handleToggleServerPushMute = useCallback(async (serverId: string) => {
+  const handleToggleServerPushMute = useStableCallback(async (serverId: string) => {
     if (!ownedServerIdsRef.current.has(serverId)) return;
     const prevRaw = pushEnabledServersRef.current;
     const currentEffective = resolveEffectivePushEnabledServerIds(prevRaw, accessiblePushServerIds);
@@ -6910,9 +6950,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (!ok) {
       showErrorToast(trans('server.push_preferences_save_failed'));
     }
-  }, [accessiblePushServerIds, showErrorToast, trans]);
+  });
   const activeNewDevicePushPrompt = newDevicePushPrompts[0] ?? null;
-  const handleRespondToNewDevicePushPrompt = useCallback(async (mode: 'enable' | 'mute' | 'dismiss') => {
+  const handleRespondToNewDevicePushPrompt = useStableCallback(async (mode: 'enable' | 'mute' | 'dismiss') => {
     const prompt = newDevicePushPrompts[0];
     if (!prompt || newDevicePushSavingRef.current) return;
     const shouldEnable = mode === 'enable';
@@ -6937,7 +6977,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       newDevicePushSavingRef.current = false;
       setNewDevicePushSaving(false);
     }
-  }, [newDevicePushPrompts, showErrorToast, trans]);
+  });
   const [newUserGuidePref, setNewUserGuidePref] = useSyncedPreference<NewUserGuidePref>('new_user_guide', DEFAULT_NEW_USER_GUIDE_PREF, 0);
   const [teamDiscussionGuidePref, setTeamDiscussionGuidePref] = useSyncedPreference<TeamDiscussionGuidePref>('team_discussion_guide', DEFAULT_TEAM_DISCUSSION_GUIDE_PREF, 0);
   const [featureAnnouncementsPending, setFeatureAnnouncementsPending] = useState(true);
@@ -7038,7 +7078,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   }, []);
 
   /** Idempotent register; raises if `bringToFront` is requested. Bumps version only on real change. */
-  const ensureDesktopWindow = useCallback((id: string, meta: DesktopWindowMeta, opts?: { bringToFront?: boolean }) => {
+  const ensureDesktopWindow = useStableCallback((id: string, meta: DesktopWindowMeta, opts?: { bringToFront?: boolean }) => {
     if (!canUseWindowStackForSurface(meta)) return;
     const stack = stackRef.current!;
     let changed = stack.ensureWindow(id, meta);
@@ -7046,7 +7086,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       if (stack.bringToFront(id)) changed = true;
     }
     if (changed) bumpStack();
-  }, [canUseWindowStackForSurface]);
+  });
 
   const openLocalWebPreviewFromChat = useCallback<ChatLocalWebPreviewOpenHandler>(({ port, path }) => {
     setLocalWebPreviewPort(String(port));
@@ -7083,20 +7123,20 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     }, { bringToFront: true });
   }, [ensureDesktopWindow, selectedServerId]);
 
-  const focusFilePreviewWindow = useCallback((windowId: string = DESKTOP_WINDOW_IDS.filePreview) => {
+  const focusFilePreviewWindow = useStableCallback((windowId: string = DESKTOP_WINDOW_IDS.filePreview) => {
     ensureDesktopWindow(windowId, {
       kind: DESKTOP_WINDOW_KINDS.filePreview,
       serverId: selectedServerId ?? undefined,
     }, { bringToFront: true });
-  }, [ensureDesktopWindow, selectedServerId]);
+  });
 
   /** Remove a window (and its children). Bumps only if anything was actually removed. */
-  const removeDesktopWindow = useCallback((id: string) => {
+  const removeDesktopWindow = useStableCallback((id: string) => {
     if (stackRef.current!.removeWindow(id)) {
       bumpStack();
       recomputeFocusedSubId();
     }
-  }, [recomputeFocusedSubId]);
+  });
 
   /**
    * Read effective z-index. Cheap and called during render. Consumers must
@@ -7237,19 +7277,19 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     }
     rawSetter(next);
   }, []);
-  const setShowDownloadsModal = useCallback((next: boolean) => updateAppLevelOverlay('downloads', setShowDownloadsModalRaw, next), [updateAppLevelOverlay]);
-  const setShowSettingsPage = useCallback((next: boolean) => updateAppLevelOverlay('settings', setShowSettingsPageRaw, next), [updateAppLevelOverlay]);
-  const setShowUsageSummaryPage = useCallback((next: boolean) => updateAppLevelOverlay('usageSummary', setShowUsageSummaryPageRaw, next), [updateAppLevelOverlay]);
-  const setShowAdminPage = useCallback((next: boolean) => updateAppLevelOverlay('admin', setShowAdminPageRaw, next), [updateAppLevelOverlay]);
-  const setShowEnterpriseConsole = useCallback((next: boolean) => updateAppLevelOverlay('enterprise', setShowEnterpriseConsoleRaw, next), [updateAppLevelOverlay]);
-  const dismissAppLevelNavigationOverlays = useCallback(() => {
+  const setShowDownloadsModal = useStableCallback((next: boolean) => updateAppLevelOverlay('downloads', setShowDownloadsModalRaw, next));
+  const setShowSettingsPage = useStableCallback((next: boolean) => updateAppLevelOverlay('settings', setShowSettingsPageRaw, next));
+  const setShowUsageSummaryPage = useStableCallback((next: boolean) => updateAppLevelOverlay('usageSummary', setShowUsageSummaryPageRaw, next));
+  const setShowAdminPage = useStableCallback((next: boolean) => updateAppLevelOverlay('admin', setShowAdminPageRaw, next));
+  const setShowEnterpriseConsole = useStableCallback((next: boolean) => updateAppLevelOverlay('enterprise', setShowEnterpriseConsoleRaw, next));
+  const dismissAppLevelNavigationOverlays = useStableCallback(() => {
     setShowDownloadsModal(false);
     setShowSettingsPage(false);
     setSettingsFocusTarget(null);
     setShowUsageSummaryPage(false);
     setShowAdminPage(false);
     setShowEnterpriseConsole(false);
-  }, [setShowAdminPage, setShowDownloadsModal, setShowEnterpriseConsole, setShowSettingsPage, setShowUsageSummaryPage]);
+  });
   const openCcPresetManager = useCallback(() => setShowCcPresetManager(true), []);
   const [showSharedContextManagement, setShowSharedContextManagement] = useState(false);
   const [controlledNodesDeepLink, setControlledNodesDeepLink] = useState<{
@@ -7286,7 +7326,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const [userHasPasswordKnown, setUserHasPasswordKnown] = useState<boolean | null>(null);
   const [userHasPasskey, setUserHasPasskey] = useState<boolean | null>(null);
 
-  const openControlledNodesWithOptions = useCallback((options?: OpenControlledNodesOptions) => {
+  const openControlledNodesWithOptions = useStableCallback((options?: OpenControlledNodesOptions) => {
     setShowMobileFileBrowser(false);
     setControlledNodesDeepLink(null);
     controlledNodesOnCloseRef.current = options?.onClose;
@@ -7298,11 +7338,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     }, { bringToFront: true });
     showControlledNodesRef.current = true;
     setShowControlledNodes(true);
-  }, [ensureDesktopWindow, selectedServerId]);
+  });
 
-  const openControlledNodes = useCallback(() => {
+  const openControlledNodes = useStableCallback(() => {
     openControlledNodesWithOptions();
-  }, [openControlledNodesWithOptions]);
+  });
 
   const closeControlledNodes = useCallback(() => {
     const shouldInvokeCallback = showControlledNodesRef.current && showEnterpriseConsoleRef.current;
@@ -7400,7 +7440,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     });
   }, [auth?.userId, machineTerminalMinimized, machineTerminalState]);
 
-  const openMachineTerminal = useCallback((machine: MachineListItem) => {
+  const openMachineTerminal = useStableCallback((machine: MachineListItem) => {
     if (!canOpenMachineTerminal(machine)) return;
     const accountScope = resolveMachineTerminalAccountScope(machine.accountUserId, auth?.userId ?? null);
     setMachineTerminalState((prev) => {
@@ -7425,9 +7465,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     ensureDesktopWindow(DESKTOP_WINDOW_IDS.machineTerminal, {
       kind: DESKTOP_WINDOW_KINDS.machineTerminal,
     }, { bringToFront: true });
-  }, [auth?.userId, ensureDesktopWindow]);
+  });
 
-  const openRemoteDesktop = useCallback((machine: MachineListItem) => {
+  const openRemoteDesktop = useStableCallback((machine: MachineListItem) => {
     const hostKey = remoteDesktopHostKey(machine);
     if (
       hostKey
@@ -7446,15 +7486,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     ensureDesktopWindow(REMOTE_DESKTOP_WORKSPACE_WINDOW_ID, {
       kind: DESKTOP_WINDOW_KINDS.remoteDesktop,
     }, { bringToFront: true });
-  }, [ensureDesktopWindow]);
+  });
 
-  const openRemoteDesktopWall = useCallback(() => {
+  const openRemoteDesktopWall = useStableCallback(() => {
     setRemoteDesktopWallOpen(true);
     setRemoteDesktopWallMinimized(false);
     ensureDesktopWindow(DESKTOP_WINDOW_IDS.remoteDesktopWall, {
       kind: DESKTOP_WINDOW_KINDS.remoteDesktopWall,
     }, { bringToFront: true });
-  }, [ensureDesktopWindow]);
+  });
 
   const openRemoteDesktopById = useCallback((initialPublicNodeId?: string) => {
     setRemoteDesktopGuestAccess({
@@ -7462,7 +7502,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     });
   }, []);
 
-  const handleOpenRemoteDesktopRef = useCallback((targetId: string, terminalOnly = false) => {
+  const handleOpenRemoteDesktopRef = useStableCallback((targetId: string, terminalOnly = false) => {
     void openRemoteDesktopReference(targetId, {
       workspace: remoteDesktopWorkspaceRef.current,
       machines: [],
@@ -7483,13 +7523,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         );
       },
     });
-  }, [openControlledNodes, openRemoteDesktop, openMachineTerminal, openRemoteDesktopById, selectedServerId, showErrorToast, trans]);
+  });
 
-  const handleOpenMachineTerminalRef = useCallback((targetId: string) => {
+  const handleOpenMachineTerminalRef = useStableCallback((targetId: string) => {
     handleOpenRemoteDesktopRef(targetId, true);
-  }, [handleOpenRemoteDesktopRef]);
+  });
 
-  const handleCiteMachineIntoComposer = useCallback((machine: MachineListItem) => {
+  const handleCiteMachineIntoComposer = useStableCallback((machine: MachineListItem) => {
     if (!machine.nodeId) return;
     const marker = buildMachineComposerReference(machine.nodeId, machine.displayName, {
       capabilities: machine.capabilities,
@@ -7501,13 +7541,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     }
     const existing = inputEl.textContent?.trim() ?? '';
     appendContentEditableTextPreservingNewlines(inputEl, existing ? ` ${marker} ` : `${marker} `);
-  }, [activeSession, showSuccessToast, trans]);
+  });
 
-  const handleCopyMachineDirectLink = useCallback((machine: MachineListItem) => {
+  const handleCopyMachineDirectLink = useStableCallback((machine: MachineListItem) => {
     showSuccessToast(trans('controlled_nodes.link_copied', { name: machine.displayName }));
-  }, [showSuccessToast, trans]);
+  });
 
-  const closeRemoteDesktopWall = useCallback((hostKeys: readonly string[]) => {
+  const closeRemoteDesktopWall = useStableCallback((hostKeys: readonly string[]) => {
     const retained = new Set(remoteDesktopWorkspace.orderedHostKeys);
     for (const hostKey of hostKeys) {
       if (!retained.has(hostKey)) {
@@ -7517,12 +7557,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setRemoteDesktopWallOpen(false);
     setRemoteDesktopWallMinimized(false);
     removeDesktopWindow(DESKTOP_WINDOW_IDS.remoteDesktopWall);
-  }, [remoteDesktopConnectionManager, remoteDesktopWorkspace.orderedHostKeys, removeDesktopWindow]);
+  });
 
-  const openRemoteDesktopWallStandalone = useCallback(() => {
+  const openRemoteDesktopWallStandalone = useStableCallback(() => {
     if (!openRemoteDesktopWallWindow()) return;
     closeRemoteDesktopWall(remoteDesktopWallHostKeys);
-  }, [closeRemoteDesktopWall, remoteDesktopWallHostKeys]);
+  });
 
   useEffect(() => {
     if (auth) return;
@@ -7592,7 +7632,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   }, []);
 
   const prevLoadedCompanionIdsRef = useRef<Set<string>>(new Set());
-  const loadCompanionWorkspaces = useCallback(async (companionsList: CompanionAccountInfo[]) => {
+  const loadCompanionWorkspaces = useStableCallback(async (companionsList: CompanionAccountInfo[]) => {
     const seq = ++companionLoadSeqRef.current;
     const startAuthGen = authMutationGenerationRef.current;
     const expectedUserId = authRef.current?.userId ?? null;
@@ -7705,7 +7745,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       }
     }
     setSharedEntries(mergedShares);
-  }, [mergeSharedEntryList, rebuildMergedServers, resolveCompanionAccountBadge]);
+  });
 
   const refreshSavedAccounts = useCallback(async () => {
     const startAuthGen = authMutationGenerationRef.current;
@@ -7801,7 +7841,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     };
   }, [refreshSavedAccounts]);
 
-  const applySyncedMeProfile = useCallback((
+  const applySyncedMeProfile = useStableCallback((
     me: MeResponse,
     expectedGen: number,
     expectedUserId: string,
@@ -7874,10 +7914,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     } else {
       void refreshSavedAccounts();
     }
-  }, [clearMeProfileRetryTimer, refreshSavedAccounts]);
+  });
   applySyncedMeProfileRef.current = applySyncedMeProfile;
 
-  const syncCurrentUserMe = useCallback((mode: 'mount' | 'recovery' | 'ws_connected'): (() => void) | undefined => {
+  const syncCurrentUserMe = useStableCallback((mode: 'mount' | 'recovery' | 'ws_connected'): (() => void) | undefined => {
     const activeAuth = authRef.current;
     if (!activeAuth || (isNative() && !nativeReadyRef.current)) return undefined;
     let localCancelled = false;
@@ -7989,7 +8029,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         meProfileSyncRef.current = { ...meProfileSyncRef.current, inFlight: false };
       }
     };
-  }, [applySyncedMeProfile, clearAuthState, clearMeProfileRetryTimer]);
+  });
   syncCurrentUserMeRef.current = syncCurrentUserMe;
 
   useEffect(() => () => {
@@ -8161,7 +8201,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const scope = buildAskQuestionDismissScope(activeAskAccountUserIdRef.current, serverId) ?? '';
     return `${scope}\0${cardKey}`;
   }, []);
-  const markSuppressedLiveAskKey = useCallback((
+  const markSuppressedLiveAskKey = useStableCallback((
     serverId: string | null | undefined,
     cardKey: string,
   ) => {
@@ -8173,8 +8213,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       const oldest = set.values().next().value;
       if (oldest !== undefined) set.delete(oldest);
     }
-  }, [getSuppressedLiveAskKey]);
-  const isLiveSuppressedAskKey = useCallback((
+  });
+  const isLiveSuppressedAskKey = useStableCallback((
     serverId: string | null | undefined,
     sessionName: string,
     toolUseId: string,
@@ -8183,7 +8223,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (!hasPendingQuestionIdentity(toolUseId, eventId)) return false;
     const cardKey = getPendingQuestionKey(sessionName, toolUseId, eventId);
     return suppressedLiveAskKeysRef.current.has(getSuppressedLiveAskKey(serverId, cardKey));
-  }, [getSuppressedLiveAskKey]);
+  });
   // Answers sent to the daemon but not yet confirmed, and the one (if any) that
   // turned out refused/lost — shown with the user's text so it is never silent.
   const [askAnswerFailure, setAskAnswerFailure] = useState<AskAnswerFailure | null>(null);
@@ -8405,7 +8445,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     };
   }, []);
 
-  const bringSubToFront = useCallback((id: string) => {
+  const bringSubToFront = useStableCallback((id: string) => {
     if (isMobileRef.current) return;
     for (const openId of openSubIdsRef.current) {
       if (openId === id) continue;
@@ -8416,7 +8456,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     // explicitly so the highlight/active-window state can't lag or be reassigned
     // by the stack-sync churn that follows an open.
     activateSubId(id);
-  }, [activateSubId, ensureDesktopWindow, getSubSessionDesktopWindowMeta]);
+  });
 
   const setSubSessionMaximized = useCallback((id: string, maximized: boolean) => {
     setMaximizedSubIds((prev) => {
@@ -8429,15 +8469,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     });
   }, []);
 
-  const clearSubSessionMaximized = useCallback((id: string) => {
+  const clearSubSessionMaximized = useStableCallback((id: string) => {
     setSubSessionMaximized(id, false);
-  }, [setSubSessionMaximized]);
+  });
 
   const isPinnedPanelForServer = useCallback((panel: PinnedPanel, serverId: string | null | undefined): boolean => (
     hasPinnedPanelServerProvenance(panel, serverId)
   ), []);
 
-  const isSubSessionPinnedPanel = useCallback((id: string): boolean => {
+  const isSubSessionPinnedPanel = useStableCallback((id: string): boolean => {
     const sub = subSessionsRef.current.find((candidate) => candidate.id === id);
     if (!sub) return false;
     const targetServerId = sub.serverId ?? selectedServerIdRef.current;
@@ -8446,9 +8486,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       && panel.props?.sessionName === sub.sessionName
       && isPinnedPanelForServer(panel, targetServerId)
     ));
-  }, [isPinnedPanelForServer, pinnedPanels]);
+  });
 
-  const unpinSubSessionPanel = useCallback((id: string): boolean => {
+  const unpinSubSessionPanel = useStableCallback((id: string): boolean => {
     const sub = subSessionsRef.current.find((candidate) => candidate.id === id);
     if (!sub) return false;
     const targetServerId = sub.serverId ?? selectedServerIdRef.current;
@@ -8463,9 +8503,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       return removed ? next : prev;
     });
     return removed;
-  }, [isPinnedPanelForServer, setPinnedPanels]);
+  });
 
-  const minimizeSubSessionWindow = useCallback((id: string) => {
+  const minimizeSubSessionWindow = useStableCallback((id: string) => {
     clearSubSessionMaximized(id);
     setOpenSubIds((prev) => {
       if (!prev.has(id)) return prev;
@@ -8485,7 +8525,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       (window as Window & { __imcodesActiveSplitTaskId?: string | null }).__imcodesActiveSplitTaskId = null;
       window.dispatchEvent(new CustomEvent('deck:pair-split-state', { detail: { activeTaskId: null } }));
     }
-  }, [clearSubSessionMaximized, removeDesktopWindow, setOpenSubIds]);
+  });
 
   const handleOpenSharedEntryLatestRef = useRef<((
     entry: SharedEntrySummary,
@@ -8494,7 +8534,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const switchToOwnedServerInAppRef = useRef<((serverId: string, serverName?: string | null) => void) | null>(null);
   const mergedSubSessionsRef = useRef<readonly SubSession[]>([]);
 
-  const cancelInFlightSharedOpen = useCallback((opts: {
+  const cancelInFlightSharedOpen = useStableCallback((opts: {
     preserveSharedRoute: boolean;
     sessionName?: string | null;
   }) => {
@@ -8538,9 +8578,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       setSharedHashRestorePending(false);
       writeSafeHashState(nextRoute.serverId, nextRoute.sessionName, nextRoute.sharedEntryId);
     }
-  }, [isIncognitoMainSessionName, writeSafeHashState]);
+  });
 
-  const cancelMismatchedWorkspaceSharedOpen = useCallback((
+  const cancelMismatchedWorkspaceSharedOpen = useStableCallback((
     expectedEntryId?: string | null,
     expectedSessionName?: string | null,
   ) => {
@@ -8562,9 +8602,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (sharedOpenAbortRef.current || sharedOpenIntentRef.current) {
       cancelInFlightSharedOpen({ preserveSharedRoute: true });
     }
-  }, [cancelInFlightSharedOpen]);
+  });
 
-  const routeSubSessionOpenIfRestricted = useCallback((
+  const routeSubSessionOpenIfRestricted = useStableCallback((
     id: string,
     layout: 'normal' | 'maximized',
   ): boolean => {
@@ -8605,9 +8645,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       sessionName: activeSessionRef.current,
     });
     return false;
-  }, [cancelInFlightSharedOpen]);
+  });
 
-  const openSubSessionMaximized = useCallback((id: string) => {
+  const openSubSessionMaximized = useStableCallback((id: string) => {
     if (routeSubSessionOpenIfRestricted(id, 'maximized')) return;
     markSubSessionsManuallyOpened(id);
     if (isMobileRef.current) {
@@ -8621,7 +8661,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       return new Set([...prev, id]);
     }, { manualIds: [id] });
     bringSubToFront(id);
-  }, [bringSubToFront, markSubSessionsManuallyOpened, routeSubSessionOpenIfRestricted, setOpenSubIds, setSubSessionMaximized, unpinSubSessionPanel]);
+  });
 
   // Per-session chat scroll functions — registered by SessionPane and SubSessionWindow.
   type ChatScrollCallback = (opts?: { passive?: boolean }) => boolean | void;
@@ -8646,12 +8686,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     }
   }, []);
 
-  const clearPendingMainChatScroll = useCallback((onlyIfName?: string) => {
+  const clearPendingMainChatScroll = useStableCallback((onlyIfName?: string) => {
     if (!onlyIfName || pendingChatScrollSessionRef.current === onlyIfName) {
       pendingChatScrollSessionRef.current = null;
       cancelMainChatScrollRafs();
     }
-  }, [cancelMainChatScrollRafs]);
+  });
 
   const cancelSubChatScrollRafs = useCallback((id?: string) => {
     if (id !== undefined) {
@@ -8673,7 +8713,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     settleSubScrollRafsRef.current.clear();
   }, []);
 
-  const clearPendingSubChatScroll = useCallback((id?: string) => {
+  const clearPendingSubChatScroll = useStableCallback((id?: string) => {
     if (id !== undefined) {
       pendingSubScrollIdsRef.current.delete(id);
       cancelSubChatScrollRafs(id);
@@ -8681,7 +8721,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     }
     pendingSubScrollIdsRef.current.clear();
     cancelSubChatScrollRafs();
-  }, [cancelSubChatScrollRafs]);
+  });
 
   useEffect(() => () => {
     cancelMainChatScrollRafs();
@@ -8740,7 +8780,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     return true;
   }, []);
 
-  const scheduleMainChatScrollToBottom = useCallback((name: string) => {
+  const scheduleMainChatScrollToBottom = useStableCallback((name: string) => {
     cancelMainChatScrollRafs();
     pendingChatScrollSessionRef.current = name;
     const tryScroll = (remainingRetries: number) => {
@@ -8757,9 +8797,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       });
     };
     tryScroll(8);
-  }, [cancelMainChatScrollRafs, runRegisteredMainChatScroll]);
+  });
 
-  const scheduleSubChatScrollToBottom = useCallback((id: string) => {
+  const scheduleSubChatScrollToBottom = useStableCallback((id: string) => {
     cancelSubChatScrollRafs(id);
     pendingSubScrollIdsRef.current.add(id);
     const tryScroll = (remainingRetries: number) => {
@@ -8777,9 +8817,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       pendingSubScrollRafsRef.current.set(id, rafId);
     };
     tryScroll(8);
-  }, [cancelSubChatScrollRafs, runRegisteredSubChatScroll]);
+  });
 
-  const maximizeOpenSubSession = useCallback((id: string) => {
+  const maximizeOpenSubSession = useStableCallback((id: string) => {
     if (routeSubSessionOpenIfRestricted(id, 'maximized')) return;
     if (isMobileRef.current) return;
     markSubSessionsManuallyOpened(id);
@@ -8788,16 +8828,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setOpenSubIds((prev) => (prev.has(id) ? prev : new Set([...prev, id])), { manualIds: [id] });
     bringSubToFront(id);
     scheduleSubChatScrollToBottom(id);
-  }, [bringSubToFront, markSubSessionsManuallyOpened, routeSubSessionOpenIfRestricted, scheduleSubChatScrollToBottom, setOpenSubIds, setSubSessionMaximized, unpinSubSessionPanel]);
+  });
 
-  const restoreSubSession = useCallback((id: string) => {
+  const restoreSubSession = useStableCallback((id: string) => {
     markSubSessionsManuallyOpened(id);
     clearSubSessionMaximized(id);
     bringSubToFront(id);
     scheduleSubChatScrollToBottom(id);
-  }, [bringSubToFront, clearSubSessionMaximized, markSubSessionsManuallyOpened, scheduleSubChatScrollToBottom]);
+  });
 
-  const openSubSessionWindow = useCallback((id: string, opts?: { scrollToBottom?: boolean }) => {
+  const openSubSessionWindow = useStableCallback((id: string, opts?: { scrollToBottom?: boolean }) => {
     markSubSessionsManuallyOpened(id);
     clearSubSessionMaximized(id);
 
@@ -8819,9 +8859,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     } else {
       clearPendingSubChatScroll(id);
     }
-  }, [bringSubToFront, clearPendingSubChatScroll, clearSubSessionMaximized, markSubSessionsManuallyOpened, scheduleSubChatScrollToBottom, setOpenSubIds, unpinSubSessionPanel]);
+  });
 
-  const toggleSubSession = useCallback((id: string) => {
+  const toggleSubSession = useStableCallback((id: string) => {
     if (routeSubSessionOpenIfRestricted(id, 'normal')) return;
     markSubSessionsManuallyOpened(id);
 
@@ -8861,15 +8901,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       setOpenSubIds(next);
       removeDesktopWindow(DESKTOP_WINDOW_IDS.subSession(id));
     }
-  }, [
-    bringSubToFront,
-    clearSubSessionMaximized,
-    isSubSessionPinnedPanel,
-    removeDesktopWindow,
-    scheduleSubChatScrollToBottom,
-    setOpenSubIds,
-    unpinSubSessionPanel,
-  ]);
+  });
 
   const activeSessionRef = useRef(activeSession);
   activeSessionRef.current = activeSession;
@@ -8886,7 +8918,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     serversRef,
   });
 
-  const closeAllSubSessionWindows = useCallback(() => {
+  const closeAllSubSessionWindows = useStableCallback(() => {
     setMaximizedSubIds(new Set());
     // This is a presentation collapse (active-tab click / toolbar arrow), not
     // termination. Keep the ChatView instances retained so expanding the same
@@ -8907,9 +8939,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       (window as Window & { __imcodesActiveSplitTaskId?: string | null }).__imcodesActiveSplitTaskId = null;
       window.dispatchEvent(new CustomEvent('deck:pair-split-state', { detail: { activeTaskId: null } }));
     }
-  }, [bumpStack, recomputeFocusedSubId, setOpenSubIds]);
+  });
 
-  const restoreQuickClosedSubSessionWindows = useCallback((ids: string[]) => {
+  const restoreQuickClosedSubSessionWindows = useStableCallback((ids: string[]) => {
     if (isMobileRef.current || ids.length === 0) return;
     const availableIds: string[] = [];
     const seen = new Set<string>();
@@ -8944,13 +8976,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (frontId) {
       ensureDesktopWindow(DESKTOP_WINDOW_IDS.subSession(frontId), getSubSessionDesktopWindowMeta(frontId), { bringToFront: true });
     }
-  }, [
-    ensureDesktopWindow,
-    getSubSessionDesktopWindowMeta,
-    setMaximizedSubIds,
-    setOpenSubIds,
-    unpinSubSessionPanel,
-  ]);
+  });
 
   // ── Desktop window stack ↔ visibility-boolean sync ──────────────────────────
   // For each managed singleton floating window, mirror its show-boolean into
@@ -9157,7 +9183,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
    * never recorded as "the user's last tab", so a fallback cannot replace the
    * memory of what the user really had open.
    */
-  const setActiveSession = useCallback((
+  const setActiveSession = useStableCallback((
     name: string | null,
     opts?: {
       keepSubWindows?: boolean;
@@ -9278,7 +9304,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         }
       }
     }
-  }, [clearPendingMainChatScroll, clearPendingSubChatScroll, dismissIdleAlerts, isIncognitoMainSessionName, scheduleMainChatScrollToBottom, scheduleSubChatScrollToBottom, selectedServerId, setOpenSubIds]);
+  });
 
   type PendingNavigationTarget = {
     serverId?: string;
@@ -9323,7 +9349,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   cancelPendingNativeProNavRef.current = () => {
     updatePendingNav((prev) => (prev?.nativeProOrigin ? null : prev));
   };
-  const cancelDeliverableOpenRemoteIntent = useCallback((requestId?: string) => {
+  const cancelDeliverableOpenRemoteIntent = useStableCallback((requestId?: string) => {
     const binding = dispatchedDeliverableOpenRemoteRef.current;
     if (requestId && binding && binding.requestId !== requestId) {
       clearPendingDeliverableOpenRemote(requestId);
@@ -9363,7 +9389,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       }
       updatePendingNav((prev) => (prev?.navSeq === binding.pendingNavSeq ? null : prev));
     }
-  }, [updatePendingNav]);
+  });
   // Keeps the active deliverable reveal intent bound to the latest generation/seq
   // allocated when a queued or probed reveal navigation continues asynchronously.
   const syncBoundDeliverableRevealNav = useCallback((
@@ -9384,7 +9410,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     };
   }, []);
 
-  const clearFailedPendingSharedNav = useCallback((
+  const clearFailedPendingSharedNav = useStableCallback((
     failedEntryId: string | undefined,
     expectedServerId?: string,
     expectedNavSeq?: number,
@@ -9404,7 +9430,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     } else if (failedOrigin?.kind === 'voice') {
       updatePendingProVoice((prev) => (prev?.nonce === failedOrigin.nonce ? null : prev));
     }
-  }, [updatePendingNav, updatePendingProVoice]);
+  });
 
   const getKnownSubSessionsForServer = useCallback((serverId: string): readonly SubSession[] => (
     serverId === selectedServerIdRef.current
@@ -9412,7 +9438,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       : [...(visitedSharedSubSessionsByServerRef.current.get(serverId)?.values() ?? [])]
   ), []);
 
-  const doesSharedEntryCoverNavTarget = useCallback((
+  const doesSharedEntryCoverNavTarget = useStableCallback((
     candidate: SharedEntrySummary,
     serverId: string,
     targetSession: string | null | undefined,
@@ -9445,9 +9471,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       return candidate.target.sessionName === targetSession;
     }
     return false;
-  }, [getKnownSubSessionsForServer, resolveNavigationSubSession]);
+  });
 
-  const migratePendingSharedNavEntry = useCallback((params: {
+  const migratePendingSharedNavEntry = useStableCallback((params: {
     navSeq?: number;
     expectedFromEntryId?: string;
     toEntry: SharedEntrySummary;
@@ -9471,7 +9497,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       return { ...prev, requiredSharedEntryId: params.toEntry.id };
     });
     return true;
-  }, [updatePendingNav]);
+  });
 
   const persistServerTabSnapshot = useCallback((
     serverId: string | null | undefined,
@@ -9529,7 +9555,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     );
   }, []);
 
-  const persistActiveSessionBeforeLeave = useCallback((
+  const persistActiveSessionBeforeLeave = useStableCallback((
     leavingServerId: string | null | undefined,
     currentSession: string | null | undefined,
     outgoingShareTarget: ShareTarget | null | undefined,
@@ -9551,7 +9577,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       return;
     }
     persistServerTabSnapshot(leavingServerId, currentSession, outgoingShareTarget);
-  }, [isIncognitoMainSessionName, isUnconfirmedFallbackActive, persistServerTabSnapshot]);
+  });
 
   const isNativeProOriginActive = useCallback((origin: NativeProOrigin): boolean => {
     const currentAuthUserId = authRef.current?.userId ?? null;
@@ -9564,7 +9590,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     return pendingProVoiceRef.current?.nonce === origin.nonce;
   }, []);
 
-  const enterWorkspaceAggregateState = useCallback((match: WorkspaceAggregateSessionMatch) => {
+  const enterWorkspaceAggregateState = useStableCallback((match: WorkspaceAggregateSessionMatch) => {
     if (!aggregateViewActiveRef.current) {
       persistActiveSessionBeforeLeave(
         selectedServerIdRef.current,
@@ -9575,9 +9601,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setAggregateViewActive(true);
     setWorkspaceFailedTarget(null);
     setRememberedAggregateTarget({ serverId: match.serverId, sessionName: match.mainSessionName });
-  }, [persistActiveSessionBeforeLeave, setAggregateViewActive, setRememberedAggregateTarget, setWorkspaceFailedTarget]);
+  });
 
-  const probeAndOpenSharedSubSession = useCallback(async (params: {
+  const probeAndOpenSharedSubSession = useStableCallback(async (params: {
     serverId: string;
     session: string;
     preferWorkspaceAggregate: boolean;
@@ -9746,9 +9772,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       showErrorToast(trans('workspace.session_missing'));
     }
     return 'denied';
-  }, [clearFailedPendingSharedNav, enterWorkspaceAggregateState, isNativeProOriginActive, showErrorToast, syncBoundDeliverableRevealNav, trans, updatePendingNav]);
+  });
 
-  const recordExplicitMainSessionChoice = useCallback((serverId: string | null | undefined, name: string) => {
+  const recordExplicitMainSessionChoice = useStableCallback((serverId: string | null | undefined, name: string) => {
     rememberIntentRef.current = name;
     if (serverId) explicitSelectionServerRef.current = serverId;
     fallbackRestoredSessionRef.current = null;
@@ -9759,11 +9785,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     }
     incognitoActiveSessionByServerRef.current.delete(serverId);
     persistServerTabSnapshot(serverId, name, selectedShareTargetRef.current);
-  }, [isIncognitoMainSessionName, persistServerTabSnapshot]);
+  });
 
-  const shouldRestoreUnconfirmedOrEmptyTab = useCallback((serverId: string | null | undefined): boolean => (
+  const shouldRestoreUnconfirmedOrEmptyTab = useStableCallback((serverId: string | null | undefined): boolean => (
     Boolean(serverId) && (!activeSessionRef.current || isUnconfirmedFallbackActive(serverId))
-  ), [isUnconfirmedFallbackActive]);
+  ));
 
   const restoreLastTabRef = useRef<(serverId: string, navigableNames: readonly string[]) => string | null>(() => null);
   restoreLastTabRef.current = (serverId, navigableNames) => {
@@ -9836,14 +9862,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     return preferred;
   };
 
-  const claimExplicitSessionNavigation = useCallback((name: string) => {
+  const claimExplicitSessionNavigation = useStableCallback((name: string) => {
     const keepsSharedRoute = !selectedShareTarget
       || selectedShareTarget.kind !== 'main'
       || selectedShareTarget.sessionName === name;
     cancelInFlightSharedOpen({ preserveSharedRoute: keepsSharedRoute, sessionName: name });
-  }, [cancelInFlightSharedOpen, selectedShareTarget]);
+  });
 
-  const selectMainSessionTab = useCallback((
+  const selectMainSessionTab = useStableCallback((
     name: string,
     options?: { preserveAutoFocusState?: boolean; focusGuardAlreadyArmed?: boolean },
   ) => {
@@ -9949,9 +9975,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       setActiveSession(name);
     }
     dismissIdleAlerts([name]);
-  }, [cancelInFlightSharedOpen, claimExplicitSessionNavigation, closeAllSubSessionWindows, dismissIdleAlerts, recordExplicitMainSessionChoice, scheduleMainChatScrollToBottom, setActiveSession]);
+  });
 
-  const selectSubSessionFromTree = useCallback((sub: SubSession) => {
+  const selectSubSessionFromTree = useStableCallback((sub: SubSession) => {
     const serverId = selectedServerIdRef.current;
     if (serverId && isActiveRestrictedSharedServer({
       serverId,
@@ -9985,7 +10011,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     }
     armServerSwitchFocusGuardRef.current({ subId: sub.id });
     openSubSessionWindow(sub.id);
-  }, [claimExplicitSessionNavigation, openSubSessionWindow, routeSubSessionOpenIfRestricted, setActiveSession]);
+  });
 
   useEffect(() => {
     // Do not let a persisted/hash-selected tab survive once the current
@@ -10251,7 +10277,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
   // App owns the optimistic launch state and mints the requestId so the
   // pending card is inserted BEFORE the (synchronously-throwing) send.
-  const handleStartDiscussion = useCallback((payload: {
+  const handleStartDiscussion = useStableCallback((payload: {
     topic: string;
     cwd: string;
     participants: Array<{ agentType: string; model?: string; roleId: string; roleLabel?: string; rolePrompt?: string; sessionName?: string }>;
@@ -10288,7 +10314,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       pushDiscussionFailureToast('discussion.start_failed_offline');
     }
     setShowDiscussionDialog(false);
-  }, [pushDiscussionFailureToast]);
+  });
   const [daemonStatsMeta, setDaemonStatsMeta] = useState<DaemonStatsMeta | null>(null);
   const resetDaemonStats = useCallback(() => {
     setDaemonStatsSnapshot(null);
@@ -10565,8 +10591,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     return states;
   }, [managedSharedSessionStateByName, managedSharedStateByTarget, mergedSubSessions, selectedServerId, selectedServerSharedOutState, sharedActiveDispatchIds]);
 
-  const computeSharedSubSessionStates = useCallback((mode: 'connection' | 'navigation') => (
-    buildSharedServerSubSessionStates({
+  const managedSharedSubSessionStateById = useMemo(
+    () => buildSharedServerSubSessionStates({
       serverId: selectedServerId,
       isOwnedServer: Boolean(selectedServerId && (ownedServerIdsRef.current.has(selectedServerId) || companionServerIdsRef.current.has(selectedServerId))),
       activeTarget: selectedShareTarget,
@@ -10577,20 +10603,28 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       subSessions: mergedSubSessions,
       baseStates: managedSharedSubSessionBaseStates,
       activeDispatchIds: sharedActiveDispatchIds,
-      mode,
-    })
-  ), [deniedSharedEntryIds, managedSharedSubSessionBaseStates, mergedSubSessions, scopedAuthorizedSubIds, selectedServerId, selectedShareCoverageRole, selectedShareTarget, sharedActiveDispatchIds, sharedEntries]);
-
-  const managedSharedSubSessionStateById = useMemo(
-    () => computeSharedSubSessionStates('connection'),
-    [computeSharedSubSessionStates],
+      mode: 'connection',
+    }),
+    [deniedSharedEntryIds, managedSharedSubSessionBaseStates, mergedSubSessions, scopedAuthorizedSubIds, selectedServerId, selectedShareCoverageRole, selectedShareTarget, sharedActiveDispatchIds, sharedEntries],
   );
   const managedSharedSubSessionNavStateById = useMemo(
-    () => computeSharedSubSessionStates('navigation'),
-    [computeSharedSubSessionStates],
+    () => buildSharedServerSubSessionStates({
+      serverId: selectedServerId,
+      isOwnedServer: Boolean(selectedServerId && (ownedServerIdsRef.current.has(selectedServerId) || companionServerIdsRef.current.has(selectedServerId))),
+      activeTarget: selectedShareTarget,
+      activeCoverageRole: selectedShareCoverageRole,
+      authorizedScopedSubIds: scopedAuthorizedSubIds,
+      sharedEntries,
+      excludedEntryIds: deniedSharedEntryIds,
+      subSessions: mergedSubSessions,
+      baseStates: managedSharedSubSessionBaseStates,
+      activeDispatchIds: sharedActiveDispatchIds,
+      mode: 'navigation',
+    }),
+    [deniedSharedEntryIds, managedSharedSubSessionBaseStates, mergedSubSessions, scopedAuthorizedSubIds, selectedServerId, selectedShareCoverageRole, selectedShareTarget, sharedActiveDispatchIds, sharedEntries],
   );
 
-  const resetServerScopedOverlaysAndTargets = useCallback((preservePendingNavForServerId?: string | null) => {
+  const resetServerScopedOverlaysAndTargets = useStableCallback((preservePendingNavForServerId?: string | null) => {
     askAnswerTrackerRef.current?.dispose();
     if (!preservePendingNavForServerId) {
       dismissedQuestionsRef.current.clear();
@@ -10670,9 +10704,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       setPendingTaskPanelCollapse(null);
     }
     setPendingPrefills({});
-  }, [cancelDeliverableOpenRemoteIntent, updatePendingNav]);
+  });
 
-  const exitRevokedSharedServer = useCallback(() => {
+  const exitRevokedSharedServer = useStableCallback(() => {
     const returnTarget = sharedReturnServer && ownedServerIdsRef.current.has(sharedReturnServer.id)
       ? sharedReturnServer
       : null;
@@ -10729,13 +10763,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setDaemonOnline(false);
     setConnected(false);
     setConnecting(false);
-    setLatencyMs(null);
+    setServerLatencyMs(null);
     setActiveSession(null, { remember: false, keepSubWindows: true });
     cancelDowngradedFallbackRecovery();
     writeHashState(null, null, null);
-  }, [cancelDowngradedFallbackRecovery, resetServerScopedOverlaysAndTargets, setActiveSession, sharedReturnServer]);
+  });
 
-  const handleOpenSharedEntry = useCallback(async (
+  const handleOpenSharedEntry = useStableCallback(async (
     entry: SharedEntrySummary,
     options?: HandleOpenSharedEntryOptions,
   ): Promise<SharedOpenResultStatus> => {
@@ -11602,10 +11636,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         setOpeningSharedEntryId(null);
       }
     }
-  }, [bringSubToFront, clearFailedPendingSharedNav, clearPendingMainChatScroll, clearPendingSubChatScroll, clearSubSessionMaximized, dismissAppLevelNavigationOverlays, doesSharedEntryCoverNavTarget, exitRevokedSharedServer, getKnownSubSessionsForServer, hydrateSharedSubSessions, migratePendingSharedNavEntry, persistActiveSessionBeforeLeave, probeAndOpenSharedSubSession, refreshSharedEntries, resetServerScopedOverlaysAndTargets, resolvedSelectedServerName, resolveNavigationSubSession, scheduleSubChatScrollToBottom, selectedServerId, selectedShareTarget, servers, setActiveSession, setOpenSubIds, setSubSessionMaximized, sharedReturnServer, trans, unpinSubSessionPanel]);
+  });
   handleOpenSharedEntryLatestRef.current = handleOpenSharedEntry;
 
-  const openSharedServerEntryPreferringLast = useCallback((
+  const openSharedServerEntryPreferringLast = useStableCallback((
     entry: SharedEntrySummary,
     options?: { dismissOverlaysOnOpen?: boolean },
   ) => {
@@ -11626,7 +11660,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       fallbackEntry: plan?.fallbackEntry,
       ...(options?.dismissOverlaysOnOpen ? { dismissOverlaysOnOpen: true } : {}),
     });
-  }, [handleOpenSharedEntry]);
+  });
 
   useEffect(() => {
     if (!selectedServerId || ownedServerIdsRef.current.has(selectedServerId)) return;
@@ -11897,7 +11931,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     sharedEntriesSuccessSeq,
   ]);
 
-  const closeSubSessionAndClearMaximized = useCallback((id: string) => {
+  const closeSubSessionAndClearMaximized = useStableCallback((id: string) => {
     clearSubSessionMaximized(id);
     // Manual user close: remove this sub-session from any in-memory open/maximized incognito window state.
     if (selectedServerId) {
@@ -11929,7 +11963,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       window.dispatchEvent(new CustomEvent('deck:pair-split-state', { detail: { activeTaskId: null } }));
     }
     closeSubSession(id);
-  }, [clearSubSessionMaximized, closeSubSession, removeDesktopWindow, selectedServerId, setOpenSubIds]);
+  });
 
   const defaultShellPref = usePref<string>(PREF_KEY_DEFAULT_SHELL, { parse: parseString });
   // Weekly (7d) quota opt-in (per-user pref → all servers). Tell the daemon
@@ -12202,7 +12236,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     }
   }, []);
 
-  const recordQuestionClosures = useCallback((
+  const recordQuestionClosures = useStableCallback((
     sessionName: string,
     keys: ReadonlyArray<string>,
     disposition: AskQuestionDisposition,
@@ -12250,7 +12284,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       }
     }
     return { map: workingMap, changed };
-  }, [getDismissedQuestionsForServer]);
+  });
 
   const recordSubmittedQuestionAnswer = useCallback((
     serverId: string | null | undefined,
@@ -12304,7 +12338,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     }
   }, []);
 
-  const rollbackAnsweredQuestion = useCallback((
+  const rollbackAnsweredQuestion = useStableCallback((
     serverId: string | null | undefined,
     sessionName: string,
     toolUseId: string,
@@ -12333,7 +12367,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (changed) {
       setDismissedQuestionsRev((rev) => rev + 1);
     }
-  }, [getDismissedQuestionsForServer]);
+  });
   rollbackAnsweredQuestionRef.current = (failure) => {
     rollbackAnsweredQuestion(
       failure.serverId ?? selectedServerIdRef.current,
@@ -12378,7 +12412,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     removePersistedBlockingAskSuppression(scope, cardKey);
   }, []);
 
-  const dismissPendingQuestionCard = useCallback((
+  const dismissPendingQuestionCard = useStableCallback((
     sessionName: string,
     toolUseId: string,
     eventId?: string,
@@ -12476,9 +12510,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       }
       return changed ? next : prev;
     });
-  }, [recordQuestionClosures]);
+  });
 
-  const applyResolvedAskQuestion = useCallback((
+  const applyResolvedAskQuestion = useStableCallback((
     targetServerId: string | null | undefined,
     item: AskAnswerResolvedItem,
     accountUserIdOverride?: string | null,
@@ -12649,7 +12683,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         effectiveAccountUserId,
       );
     }
-  }, [dismissPendingQuestionCard, markAuthoritativeQuestion, recordQuestionClosures, recordSubmittedQuestionAnswer]);
+  });
 
   const applyResolvedAskQuestionRef = useRef(applyResolvedAskQuestion);
   applyResolvedAskQuestionRef.current = applyResolvedAskQuestion;
@@ -12662,7 +12696,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     });
   }, [auth]);
 
-  const cancelPendingQuestion = useCallback((
+  const cancelPendingQuestion = useStableCallback((
     sessionName: string,
     toolUseId: string,
     eventId?: string,
@@ -12678,9 +12712,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       });
     }
     dismissPendingQuestionCard(sessionName, toolUseId, eventId, 'inline_dismissed');
-  }, [dismissPendingQuestionCard]);
+  });
 
-  const submitAskQuestionAnswer = useCallback((sessionName: string, toolUseId: string, answer: string, eventId?: string): boolean => {
+  const submitAskQuestionAnswer = useStableCallback((sessionName: string, toolUseId: string, answer: string, eventId?: string): boolean => {
     const ws = wsRef.current;
     ws?.setPendingAskAnswerEventId?.(eventId);
     const sent = ws?.askAnswer(
@@ -12715,7 +12749,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     // cleanup until accepted ACK, authoritative user.message, or tool.result.
     dismissPendingQuestionCard(sessionName, toolUseId, eventId, 'answered', { skipNativeNotificationCleanup: true });
     return true;
-  }, [dismissPendingQuestionCard, recordSubmittedQuestionAnswer]);
+  });
 
   // Re-surface still-pending questions in the DEDICATED dialog from timeline
   // history — `pendingQuestions` is otherwise only set from live WS events, so a
@@ -12723,7 +12757,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   // lost. A session view calls this with the trailing ask.question it finds.
   // Only surfaces one that isn't already showing for that session, hasn't been
   // answered/dismissed, and isn't already visible inline in the active session's chat timeline.
-  const surfaceAskQuestionFromHistory = useCallback((sessionName: string, q: TrailingAskQuestion | null) => {
+  const surfaceAskQuestionFromHistory = useStableCallback((sessionName: string, q: TrailingAskQuestion | null) => {
     if (!q) {
       setPendingQuestions((prev) => {
         const next = prev.filter((pq) => {
@@ -12763,9 +12797,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         },
       ];
     });
-  }, [getDismissedQuestionsForServer]);
+  });
 
-  const reconcilePendingQuestionsFromHistory = useCallback((sessionName: string, snapshot: HistoryAskQuestionSnapshot) => {
+  const reconcilePendingQuestionsFromHistory = useStableCallback((sessionName: string, snapshot: HistoryAskQuestionSnapshot) => {
     const desiredList = [
       ...(snapshot.trailing ? [snapshot.trailing] : []),
       ...snapshot.asyncQuestions,
@@ -12983,7 +13017,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
       return changed ? next : prev;
     });
-  }, [clearBlockingSuppression, getBlockingSuppressedForServer, getDismissedQuestionsForServer, recordQuestionClosures, upsertAskQuestionMeta]);
+  });
 
   const visibleSubSessionStackKey = useMemo(
     () => visibleSubSessions
@@ -13108,24 +13142,24 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     });
   }, [selectedServerId, setPinnedPanels]);
 
-  const updatePinnedPanelProps = useCallback((panelId: string, props: Record<string, unknown>) => {
+  const updatePinnedPanelProps = useStableCallback((panelId: string, props: Record<string, unknown>) => {
     setPinnedPanels((prev) => prev.map((panel) => (
       panel.id === panelId ? { ...panel, props } : panel
     )));
-  }, [setPinnedPanels]);
+  });
 
-  const closeCloudDocs = useCallback(() => {
+  const closeCloudDocs = useStableCallback(() => {
     setShowCloudDocs(false);
     setCloudDocsMinimized(false);
     setCloudDocsPreviewTitle(null);
     removeDesktopWindow(DESKTOP_WINDOW_IDS.cloudDocs);
-  }, [removeDesktopWindow]);
+  });
 
-  const minimizeCloudDocs = useCallback(() => {
+  const minimizeCloudDocs = useStableCallback(() => {
     if (!showCloudDocsRef.current) return;
     setCloudDocsMinimized(true);
     removeDesktopWindow(DESKTOP_WINDOW_IDS.cloudDocs);
-  }, [removeDesktopWindow]);
+  });
 
   const minimizeActiveRemoteSurfacesForCloudDocs = useCallback(() => {
     if (!isMobileRef.current) return;
@@ -13135,7 +13169,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   }, []);
   minimizeActiveRemoteSurfacesForCloudDocsRef.current = minimizeActiveRemoteSurfacesForCloudDocs;
 
-  const restoreCloudDocs = useCallback(() => {
+  const restoreCloudDocs = useStableCallback(() => {
     minimizeActiveRemoteSurfacesForCloudDocs();
     setShowCloudDocs(true);
     setCloudDocsMinimized(false);
@@ -13143,9 +13177,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       kind: DESKTOP_WINDOW_KINDS.cloudDocs,
       serverId: selectedServerId ?? undefined,
     }, { bringToFront: true });
-  }, [ensureDesktopWindow, minimizeActiveRemoteSurfacesForCloudDocs, selectedServerId]);
+  });
 
-  const commitRevealDirectory = useCallback((request: FileBrowserRevealRequest) => {
+  const commitRevealDirectory = useStableCallback((request: FileBrowserRevealRequest) => {
     deliverableFileRevealNonceRef.current += 1;
     const nonce = deliverableFileRevealNonceRef.current;
     const targetServerId = request.serverId ?? selectedServerIdRef.current ?? undefined;
@@ -13162,16 +13196,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         serverId: targetServerId,
       }, { bringToFront: true });
     }
-  }, [ensureDesktopWindow]);
+  });
 
-  const handleRevealDirectory = useCallback((request: FileBrowserRevealRequest) => {
+  const handleRevealDirectory = useStableCallback((request: FileBrowserRevealRequest) => {
     // A newer local reveal supersedes any in-flight cross-server deliverable reveal intent
     // and cancels its bound shared-open / pendingNav so a late response can never overwrite it.
     cancelDeliverableOpenRemoteIntent();
     commitRevealDirectory(request);
-  }, [cancelDeliverableOpenRemoteIntent, commitRevealDirectory]);
+  });
 
-  const handlePreviewFileRequest = useCallback((
+  const handlePreviewFileRequest = useStableCallback((
     request: FileBrowserPreviewRequest,
     options?: { revealSourceNonce?: number | null },
   ) => {
@@ -13207,9 +13241,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setFilePreviews(result.entries);
     focusFilePreviewWindow(result.target.windowId);
     void checkForAppUpdate({ blocking: true, featureLabel });
-  }, [checkForAppUpdate, focusFilePreviewWindow, previewFileCache, selectedServerId, showAppUpdateBlocker, trans]);
+  });
 
-  const minimizeFilePreview = useCallback((key: string) => {
+  const minimizeFilePreview = useStableCallback((key: string) => {
     const prev = filePreviewsRef.current;
     const { entries, evicted } = minimizeFilePreviewEntry(prev, key, Date.now());
     if (entries === prev) return;
@@ -13222,18 +13256,18 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setPreviewFromReveal((cur) => (cur && (cur.key === key || evicted.some((ev) => ev.key === cur.key)) ? null : cur));
     filePreviewsRef.current = entries;
     setFilePreviews(entries);
-  }, [removeDesktopWindow]);
+  });
 
-  const restoreFilePreview = useCallback((key: string) => {
+  const restoreFilePreview = useStableCallback((key: string) => {
     const { entries, target } = restoreFilePreviewEntry(filePreviewsRef.current, key, Date.now());
     if (!target) return;
     setPreviewFromReveal((cur) => (cur && cur.key === key ? null : cur));
     filePreviewsRef.current = entries;
     setFilePreviews(entries);
     focusFilePreviewWindow(target.windowId);
-  }, [focusFilePreviewWindow]);
+  });
 
-  const closeFilePreview = useCallback((key: string) => {
+  const closeFilePreview = useStableCallback((key: string) => {
     const { entries, removed } = closeFilePreviewEntry(filePreviewsRef.current, key);
     if (!removed) return;
     removeDesktopWindow(removed.windowId);
@@ -13241,12 +13275,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setPreviewFromReveal((cur) => (cur && cur.key === key ? null : cur));
     filePreviewsRef.current = entries;
     setFilePreviews(entries);
-  }, [removeDesktopWindow]);
+  });
 
-  const handlePreviewStateChange = useCallback((update: FileBrowserPreviewUpdate) => {
+  const handlePreviewStateChange = useStableCallback((update: FileBrowserPreviewUpdate) => {
     const cacheKey = buildFilePreviewCacheKey(selectedServerId, activeSession, undefined, update.path);
     setPreviewFileCache((prev) => updateFilePreviewCache(prev, update, cacheKey));
-  }, [activeSession, selectedServerId]);
+  });
 
   const handleRetainedPreviewStateChange = useCallback((key: string, update: FileBrowserPreviewUpdate) => {
     const entry = filePreviewsRef.current.find((e) => e.key === key);
@@ -13257,17 +13291,17 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setFilePreviews((prev) => applyFilePreviewEntryUpdate(prev, key, update));
   }, []);
 
-  const getRetainedPreviewStateChangeHandler = useCallback((key: string) => {
+  const getRetainedPreviewStateChangeHandler = useStableCallback((key: string) => {
     let handler = retainedPreviewChangeHandlersRef.current.get(key);
     if (!handler) {
       handler = (update: FileBrowserPreviewUpdate) => handleRetainedPreviewStateChange(key, update);
       retainedPreviewChangeHandlersRef.current.set(key, handler);
     }
     return handler;
-  }, [handleRetainedPreviewStateChange]);
+  });
 
   /** Generic unpin: remove from pinnedPanels + reopen the source floating window. */
-  const unpinPanel = useCallback((panel: PinnedPanel) => {
+  const unpinPanel = useStableCallback((panel: PinnedPanel) => {
     const removePanel = () => setPinnedPanels((prev) => prev.filter((p) => p.id !== panel.id));
     const sessionsLoading = !sessionsLoaded && Boolean(selectedServerId);
     // Reopen source window based on type
@@ -13359,7 +13393,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         }
       }
     }
-  }, [activeSession, bringSubToFront, isPinnedPanelForServer, runVersionSensitiveAction, selectedServerId, selectedShareTarget, sessions, sessionsLoaded, setPinnedPanels, subSessions, trans]);
+  });
 
   const isMobile = isMobileDevice();
   isMobileRef.current = isMobile;
@@ -13426,14 +13460,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       vv?.removeEventListener('resize', syncDesktopSidebar);
     };
   }, [isMobile, setOpenSubIds]);
-  const toggleMobileSidebar = useCallback(() => {
+  const toggleMobileSidebar = useStableCallback(() => {
     const next = !mobileSidebarOpen;
     if (next && isExpandedMobile && showSupervisionTaskConsole) {
       closeSupervisionTaskConsole();
     }
     setMobileSidebarOpen(next);
     setMobileFoldedOpen(false);
-  }, [mobileSidebarOpen, isExpandedMobile, showSupervisionTaskConsole, closeSupervisionTaskConsole]);
+  });
 
   const prevShowSupervisionTaskConsoleRef = useRef(showSupervisionTaskConsole);
   useEffect(() => {
@@ -13468,12 +13502,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     [discussions, nonDeveloperMode, selectedShareCoverageRole, selectedShareTarget],
   );
   const enterpriseOverlayActive = Boolean(showEnterpriseConsole && canAccessEnterpriseConsole);
-  const getRemoteOverlayWindowZIndex = useCallback((id: string, fallback: number): number => {
+  const getRemoteOverlayWindowZIndex = useStableCallback((id: string, fallback: number): number => {
     const z = getDesktopWindowZIndex(id, fallback);
     // Keep Enterprise-opened AI Desk, terminal, and Remote Desktop surfaces strictly
     // above the zIndex=9999 Enterprise Console overlay while preserving relative stack order.
     return enterpriseOverlayActive ? z + 5000 : z;
-  }, [enterpriseOverlayActive, getDesktopWindowZIndex]);
+  });
   const controlledNodesZIndex = getRemoteOverlayWindowZIndex(DESKTOP_WINDOW_IDS.controlledNodes, 5100);
   const effectiveControlledNodesZIndex = isMobile
     ? resolveMobileFloatingPanelZIndex(controlledNodesZIndex)
@@ -13582,7 +13616,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const isTransportSession = activeRuntimeType === 'transport';
   const effectiveDefault: ViewMode = isTransportSession ? 'chat' : defaultViewMode;
   const viewMode: ViewMode = isTransportSession ? 'chat' : ((activeSession && viewModes[activeSession]) ? viewModes[activeSession] : effectiveDefault);
-  const toggleViewMode = useCallback(() => {
+  const toggleViewMode = useStableCallback(() => {
     if (!activeSession) return;
     setViewModes((prev) => {
       const current = prev[activeSession] ?? defaultViewMode;
@@ -13602,13 +13636,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       }
       return updated;
     });
-  }, [activeSession, defaultViewMode]);
+  });
 
-  const focusTerminal = useCallback(() => {
+  const focusTerminal = useStableCallback(() => {
     if (!activeSession) return;
     termFitFnsRef.current.get(activeSession)?.();
     if (!isMobile) termFocusFnsRef.current.get(activeSession)?.();
-  }, [activeSession, isMobile]);
+  });
 
   // Provider status (hoisted to app level so it's always listening — dialogs mount later)
   const { isProviderConnected, getRemoteSessions, refreshSessions } = useProviderStatus(wsRef.current);
@@ -15581,7 +15615,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
     ws.onLatency((ms) => {
       if (isStaleSocket()) return;
-      setLatencyMs(ms);
+      setServerLatencyMs(ms);
     });
     ws.onPongLiveness?.(() => {
       if (isStaleSocket()) return;
@@ -15745,7 +15779,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       setConnected(false);
       setConnecting(false);
       setDaemonOnline(false);
-      setLatencyMs(null);
+      setServerLatencyMs(null);
       resetDaemonStats();
       if (sessionListRetryRef.current) { clearTimeout(sessionListRetryRef.current); sessionListRetryRef.current = null; }
       if (daemonOfflineGraceTimerRef.current) { clearTimeout(daemonOfflineGraceTimerRef.current); daemonOfflineGraceTimerRef.current = null; }
@@ -16051,7 +16085,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setMobileFoldedOpen(false);
   }, []);
 
-  const resetVolatileSessionState = useCallback(() => {
+  const resetVolatileSessionState = useStableCallback(() => {
     authMutationGenerationRef.current += 1;
     syncAppVoiceClientIdentity(null);
     clearMeProfileRetryTimer();
@@ -16089,7 +16123,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setConnected(false);
     setConnecting(false);
     setDaemonOnline(false);
-    setLatencyMs(null);
+    setServerLatencyMs(null);
     resetDaemonStats();
     clearServerTabState();
     safeLocalStorageRemoveItem('rcc_auth');
@@ -16244,7 +16278,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     lastExplicitAggIntentRef.current = null;
     clearPendingWebDeepLink();
     updatePendingExternalDeepLinks([]);
-  }, [setActiveSession, setOpenSubIds, updatePendingExternalDeepLinks]);
+  });
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -16264,7 +16298,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     return () => window.removeEventListener('imcodes:account-changed', onAccountChanged);
   }, [onRemountAccountRoot, resetVolatileSessionState]);
 
-  const handleLogout = useCallback(async () => {
+  const handleLogout = useStableCallback(async () => {
     const activeUserId = authRef.current?.userId ?? null;
     const activeApiKey = getApiKey();
     const credentialServerUrl = authRef.current?.baseUrl ?? auth?.baseUrl ?? nativeServerUrlRef.current ?? nativeServerUrl;
@@ -16372,9 +16406,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     } finally {
       releaseCleanupGate();
     }
-  }, [auth?.baseUrl, holdAuthCredentialCleanupGate, nativeServerUrl, refreshSavedAccounts, resetVolatileSessionState, trans]);
+  });
 
-  const handleSwitchAccount = useCallback(async (targetUserId: string) => {
+  const handleSwitchAccount = useStableCallback(async (targetUserId: string) => {
     setAccountSwitchError(null);
     setSwitchingUserId(targetUserId);
     stopProactiveRefresh();
@@ -16508,9 +16542,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       attempt.finish();
       setSwitchingUserId(null);
     }
-  }, [beginAuthAttempt, onRemountAccountRoot, refreshSavedAccounts, releaseNativeStartupRequests, resetVolatileSessionState, trans]);
+  });
 
-  const handleSignOutAccount = useCallback(async (targetUserId: string) => {
+  const handleSignOutAccount = useStableCallback(async (targetUserId: string) => {
     const activeUserId = authRef.current?.userId ?? null;
     if (activeUserId && targetUserId === activeUserId) {
       await handleLogout();
@@ -16530,9 +16564,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       await logoutAuthAccount({ userId: targetUserId }).catch(() => {});
     }
     await refreshSavedAccounts();
-  }, [handleLogout, refreshSavedAccounts]);
+  });
 
-  const handleSignOutAll = useCallback(async () => {
+  const handleSignOutAll = useStableCallback(async () => {
     const targetServerUrl = authRef.current?.baseUrl ?? nativeServerUrlRef.current;
     const activeUserId = authRef.current?.userId ?? null;
     const activeApiKey = getApiKey();
@@ -16616,11 +16650,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     } finally {
       releaseCleanupGate();
     }
-  }, [holdAuthCredentialCleanupGate, onRemountAccountRoot, resetVolatileSessionState, trans]);
+  });
 
-  const prepareWebAddAccountReload = useCallback(() => {
+  const prepareWebAddAccountReload = useStableCallback(() => {
     resetVolatileSessionState();
-  }, [resetVolatileSessionState]);
+  });
 
   const handleAddAccount = useCallback(() => {
     setAccountSwitchError(null);
@@ -16632,7 +16666,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   // Native only: suspend the current server locally and return to the picker.
   // Stored credentials remain isolated under that server URL, so selecting it
   // again can restore the session after a fresh /me authority check.
-  const handleChangeServer = useCallback(async () => {
+  const handleChangeServer = useStableCallback(async () => {
     closeMobileServerMenu();
     sharedOpenAbortRef.current?.abort();
     sharedOpenAbortRef.current = null;
@@ -16671,12 +16705,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     } finally {
       releaseCleanupGate();
     }
-  }, [auth?.baseUrl, clearAuthState, holdAuthCredentialCleanupGate, nativeServerUrl]);
+  });
 
   const lastNavIntentKeyRef = useRef<string | null>(null);
   const lastAutoFocusedRef = useRef<{ key: string; element: HTMLDivElement } | null>(null);
 
-  const resetServerScopedStateForSwitch = useCallback((
+  const resetServerScopedStateForSwitch = useStableCallback((
     nextServerId?: string | null,
     options?: { restoreCachedOwnedSessions?: boolean; prefetchedSessions?: SessionInfo[] },
   ): SessionInfo[] => {
@@ -16755,7 +16789,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setDaemonOnline(false);
     setConnected(false);
     setConnecting(true);
-    setLatencyMs(null);
+    setServerLatencyMs(null);
     const prevOwnerServerId = repoContextsOwnerServerIdRef.current ?? selectedServerIdRef.current;
     if (prevOwnerServerId && repoContextsRef.current.size > 0) {
       repoContextsByServerRef.current.delete(prevOwnerServerId);
@@ -16776,12 +16810,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     repoContextsOwnerServerIdRef.current = nextServerId ?? null;
     setManagedSharesState({ serverId: nextServerId ?? null, loaded: false, shares: [] });
     return initialSwitchSessions;
-  }, [resetServerScopedOverlaysAndTargets, setActiveSession]);
+  });
 
   const ownedSwitchIntentGenRef = useRef(0);
   const ownedSwitchInFlightRef = useRef<{ key: string; gen: number } | null>(null);
 
-  const commitOwnedServerSwitch = useCallback((
+  const commitOwnedServerSwitch = useStableCallback((
     serverId: string,
     serverName?: string | null,
     options?: {
@@ -16918,9 +16952,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     } else {
       writeSafeHashState(serverId, null, null);
     }
-  }, [isIncognitoMainSessionName, persistActiveSessionBeforeLeave, prewarmServerTimeline, resetServerScopedStateForSwitch, setActiveSession, writeSafeHashState]);
+  });
 
-  const switchToOwnedServerInApp = useCallback((
+  const switchToOwnedServerInApp = useStableCallback((
     serverId: string,
     serverName?: string | null,
     options?: { targetSessionName?: string; preserveAggregateView?: boolean; skipLeavePersist?: boolean; scrollToBottom?: boolean },
@@ -16928,7 +16962,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     ownedSwitchIntentGenRef.current += 1;
     ownedSwitchInFlightRef.current = null;
     commitOwnedServerSwitch(serverId, serverName, options);
-  }, [commitOwnedServerSwitch]);
+  });
   switchToOwnedServerInAppRef.current = switchToOwnedServerInApp;
 
   const handleSelectServer = useCallback(async (
@@ -17058,7 +17092,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   }, [dismissAppLevelNavigationOverlays, manualDashboard, recordExplicitMainSessionChoice, selectedShareTarget, selectedSharedEntryId, setActiveSession, setAggregateViewActive, switchToOwnedServerInApp, writeSafeHashState]);
   handleSelectServerRef.current = handleSelectServer;
 
-  const handleSelectServerForShare = useCallback((
+  const handleSelectServerForShare = useStableCallback((
     serverId: string,
     options?: { targetSessionName?: string; preserveAggregateView?: boolean },
   ) => {
@@ -17075,7 +17109,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     autoEntryRunRef.current++;
     pendingSharedUploadLaunchRef.current = null;
     switchToOwnedServerInApp(serverId, serverName, options);
-  }, [servers, switchToOwnedServerInApp]);
+  });
 
   const getPendingSharedUploadLaunchKey = (upload: PendingSharedSessionUpload): string => (
     `${upload.id}\0${upload.preserveAggregateView ? 'ws' : 'srv'}\0${upload.serverId}\0${upload.sessionName}`
@@ -17087,7 +17121,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     }
   }, []);
 
-  const handleDismissSharedPayload = useCallback((payloadId: string) => {
+  const handleDismissSharedPayload = useStableCallback((payloadId: string) => {
     const dismissed = pendingSharedPayloads.find((item) => item.id === payloadId);
     if (dismissed?.files.length) {
       void releaseSharedFilesForFiles(dismissed.files);
@@ -17095,7 +17129,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     clearPendingSharedUploadLaunch(payloadId);
     setShareTargetSourceState((prev) => (prev?.payloadId === payloadId ? null : prev));
     setPendingSharedPayloads((prev) => prev.filter((item) => item.id !== payloadId));
-  }, [clearPendingSharedUploadLaunch, pendingSharedPayloads]);
+  });
 
   const recoverFailedWorkspaceSharedUpload = useCallback((
     failedUpload: PendingSharedSessionUpload,
@@ -17134,7 +17168,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     || target.sessionName !== opts.activeSession
   );
 
-  const handleConfirmShareTargetSession = useCallback((targetServerId: string, targetSessionName: string) => {
+  const handleConfirmShareTargetSession = useStableCallback((targetServerId: string, targetSessionName: string) => {
     if (!pendingSharedPayload || !targetServerId || !targetSessionName) return;
     const payload = pendingSharedPayload;
     const nextUpload: PendingSharedSessionUpload = {
@@ -17162,9 +17196,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         selectMainSessionTab(targetSessionName);
       }
     }
-  }, [clearPendingSharedUploadLaunch, handleSelectServer, pendingSharedPayload, pendingSharedUploads.length, selectMainSessionTab, servers, showTaskMode]);
+  });
 
-  const handleConfirmShareTargetWorkspaceTab = useCallback((tab: ResolvedWorkspaceAggregateTab) => {
+  const handleConfirmShareTargetWorkspaceTab = useStableCallback((tab: ResolvedWorkspaceAggregateTab) => {
     if (!pendingSharedPayload || pendingSharedPayload.error) return;
     const hasContent = pendingSharedPayload.files.length > 0 || Boolean(pendingSharedPayload.text && pendingSharedPayload.text.trim());
     if (!hasContent) return;
@@ -17200,14 +17234,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         selectAggregateTabRef.current(safeTab, { preserveAutoFocusState: true });
       }
     }
-  }, [clearPendingSharedUploadLaunch, pendingSharedPayload, pendingSharedUploads.length, showTaskMode]);
+  });
 
-  const handlePendingSharedUploadConsumed = useCallback((id: string) => {
+  const handlePendingSharedUploadConsumed = useStableCallback((id: string) => {
     clearPendingSharedUploadLaunch(id);
     setPendingSharedUploads((prev) => prev.filter((item) => item.id !== id));
-  }, [clearPendingSharedUploadLaunch]);
+  });
 
-  const handleUnifiedServerSelect = useCallback((item: UnifiedServerItem) => {
+  const handleUnifiedServerSelect = useStableCallback((item: UnifiedServerItem) => {
     if (item.isSharedIn) {
       if (item.sharedEntry) {
         void openSharedServerEntryPreferringLast(item.sharedEntry, { dismissOverlaysOnOpen: true });
@@ -17215,7 +17249,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       return;
     }
     handleSelectServer(item.id, item.name);
-  }, [handleSelectServer, openSharedServerEntryPreferringLast]);
+  });
 
   const selectedServerIsSharedIn = useMemo(() => {
     if (!selectedServerId) return false;
@@ -17598,7 +17632,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
   const [pendingPrefills, setPendingPrefills] = useState<Record<string, string>>({});
 
-  const dismissNotificationBlockingViews = useCallback(() => {
+  const dismissNotificationBlockingViews = useStableCallback(() => {
     setManualDashboard(false);
     setShowTaskMode(false);
     setShowSupervisionTaskConsole(false);
@@ -17637,12 +17671,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     });
     setRemoteDesktopWorkspaceMinimized((prev) => (remoteDesktopWorkspaceRef.current.open && !prev ? true : prev));
     setRemoteDesktopWallMinimized((prev) => (remoteDesktopWallOpenRef.current && !prev ? true : prev));
-  }, [closeControlledNodes]);
+  });
   dismissNotificationBlockingViewsRef.current = dismissNotificationBlockingViews;
 
   // Helper: navigate to a session (main or sub) without reload.
   // For sub-sessions, if sub-session data isn't loaded yet, queues a pending nav.
-  const navigateToSession = useCallback((
+  const navigateToSession = useStableCallback((
     session: string,
     quote?: string,
     options?: {
@@ -17758,7 +17792,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       clearPendingTaskPanelCollapse(resolvedCollapseTarget?.nonce);
       setPendingTaskPanelCollapse((prev) => (resolvedCollapseTarget && prev?.nonce === resolvedCollapseTarget.nonce ? null : (resolvedCollapseTarget ? prev : null)));
     }
-  }, [closeAllSubSessionWindows, openSubSessionWindow, resolveNavigationSubSession, setActiveSession, updatePendingNav]);
+  });
 
   const navigateToSessionRef = useRef(navigateToSession);
   navigateToSessionRef.current = navigateToSession;
@@ -19082,7 +19116,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   ]);
   navigateToTargetServerAndSessionRef.current = navigateToTargetServerAndSession;
 
-  const handleCollabJump = useCallback((target: CollabJumpTarget) => {
+  const handleCollabJump = useStableCallback((target: CollabJumpTarget) => {
     dispatchCollabJump(target, {
       servers: serversRef.current,
       navigateToTargetServerAndSession,
@@ -19090,7 +19124,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         showErrorToast(trans('collab.card.server_unavailable', { server }));
       },
     });
-  }, [navigateToTargetServerAndSession, showErrorToast, trans]);
+  });
 
   // Deferred cold-start resolution for native Pro widget taps (task server switch, session target, or label lookup).
   useEffect(() => {
@@ -19763,7 +19797,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     updatePendingProVoice,
   ]);
 
-  const handleJumpToGlobalTaskSession = useCallback((
+  const handleJumpToGlobalTaskSession = useStableCallback((
     targetServerId: string,
     targetSessionName: string,
     taskContext?: GlobalTaskJumpContext,
@@ -19806,9 +19840,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       undefined,
       { preferWorkspaceAggregate: true },
     );
-  }, [dismissNotificationBlockingViews, i18n?.language, i18n?.resolvedLanguage, navigateToTargetServerAndSession]);
+  });
 
-  const handlePairSplit = useCallback((detail: {
+  const handlePairSplit = useStableCallback((detail: {
     taskId: string;
     title?: string;
     executor: string;
@@ -19915,17 +19949,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setActiveSplitPairTaskId(taskId);
     (window as Window & { __imcodesActiveSplitTaskId?: string | null }).__imcodesActiveSplitTaskId = taskId;
     window.dispatchEvent(new CustomEvent('deck:pair-split-state', { detail: { activeTaskId: taskId } }));
-  }, [
-    activateSubId,
-    clearSubSessionMaximized,
-    ensureDesktopWindow,
-    getDesktopMaximizeBounds,
-    getSubSessionDesktopWindowMeta,
-    minimizeSubSessionWindow,
-    setActiveSession,
-    setOpenSubIds,
-    unpinSubSessionPanel,
-  ]);
+  });
 
   useEffect(() => {
     const pairSplitHandler = (e: Event) => {
@@ -19975,7 +19999,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     return () => window.removeEventListener('resize', onResize);
   }, [getDesktopMaximizeBounds, isMobile]);
 
-  const handleBackToDashboard = useCallback(() => {
+  const handleBackToDashboard = useStableCallback(() => {
     const wasAggregateView = aggregateViewActiveRef.current;
     dismissAppLevelNavigationOverlays();
     bumpWorkspaceExternalSyncEpoch();
@@ -20058,14 +20082,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setActiveSession(null, { remember: false, keepSubWindows: true });
     setRequestedDashboardTab(null);
     closeMobileServerMenu();
-  }, [closeMobileServerMenu, dismissAppLevelNavigationOverlays, persistActiveSessionBeforeLeave, resetServerScopedOverlaysAndTargets, setActiveSession]);
+  });
 
   const canStopProjectForCurrentShare = !selectedShareTarget || (
     selectedShareTarget.kind === 'server'
     && (selectedShareCoverageRole ?? sessions.find((session) => session.name === activeSession)?.sharedState?.effectiveRole ?? 'viewer') === 'participant'
   );
 
-  const handleStopProject = useCallback((project: string) => {
+  const handleStopProject = useStableCallback((project: string) => {
     if (!wsRef.current) return;
     // A concrete tab share never owns the whole project lifecycle. Whole-
     // server participants are the explicit owner-equivalent exception.
@@ -20089,7 +20113,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     ));
     wsRef.current.sendSessionCommand('stop', { project });
     requestActiveTimelineRefreshAfterUserAction();
-  }, [canStopProjectForCurrentShare, pinnedTabs, selectedServerId, sessions, showErrorToast, trans]);
+  });
 
   const handleRestartProject = useCallback((project: string, fresh?: boolean) => {
     wsRef.current?.sendSessionCommand('restart', { project, ...(fresh ? { fresh: true } : {}) });
@@ -20132,7 +20156,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     });
   }, [activeSessionInfo?.name, activeSessionInfo?.project, auth?.userId, canViewTaskConsole, selectedServerId]);
 
-  const handleCommitNativeLogin = useCallback(async (
+  const handleCommitNativeLogin = useStableCallback(async (
     submission: NativeLoginSubmission,
     parentAttempt?: { isCurrent: () => boolean; finish: () => void },
   ) => {
@@ -20242,15 +20266,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     } finally {
       ownedAttempt?.finish();
     }
-  }, [
-    addAccountMode,
-    beginAuthAttempt,
-    onRemountAccountRoot,
-    refreshSavedAccounts,
-    releaseNativeStartupRequests,
-    resetVolatileSessionState,
-    trans,
-  ]);
+  });
 
   const handleAppLoginSuccess = (
     userId: string,
@@ -20403,15 +20419,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const canCreateSubSession = !selectedShareTarget
     || mainSharedAccessRole === 'participant';
 
-  const resolveRepoProjectDir = useCallback((sessionId?: string | null) => {
+  const resolveRepoProjectDir = useStableCallback((sessionId?: string | null) => {
     if (!sessionId) return activeSessionInfo?.projectDir ?? undefined;
     const mainSession = sessions.find((s) => s.name === sessionId);
     if (mainSession?.projectDir) return mainSession.projectDir;
     const subSession = subSessions.find((s) => s.sessionName === sessionId);
     return subSession?.cwd ?? activeSessionInfo?.projectDir ?? undefined;
-  }, [activeSessionInfo?.projectDir, sessions, subSessions]);
+  });
 
-  const openRepoPage = useCallback((target?: { sessionId?: string | null; projectDir?: string | null; initialTab?: RepoPageTabKey; parentSubId?: string | null }) => {
+  const openRepoPage = useStableCallback((target?: { sessionId?: string | null; projectDir?: string | null; initialTab?: RepoPageTabKey; parentSubId?: string | null }) => {
     runVersionSensitiveAction(trans('repo.info_title', { defaultValue: 'Repository information' }), () => {
       const sessionId = target?.sessionId ?? activeSession ?? null;
       const projectDir = isTabShare
@@ -20454,7 +20470,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       }
       setShowRepoPage(true);
     });
-  }, [activeSession, ensureDesktopWindow, isTabShare, removeDesktopWindow, repoPanelTarget?.parentSubId, resolveRepoProjectDir, runVersionSensitiveAction, selectedServerId, subSessions, trans]);
+  });
 
   const { sessionId: repoPanelSessionId, projectDir: repoPanelProjectDir } = resolveFloatingRepoPanelScope({
     repoPanelTarget,
@@ -20561,7 +20577,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       bodyKeys: ['onboarding.steps.settings.body_1'],
     },
   ], []);
-  const handleSelectOnboardingRole = useCallback((role: OnboardingRole) => {
+  const handleSelectOnboardingRole = useStableCallback((role: OnboardingRole) => {
     void Promise.resolve(
       setNonDeveloperMode(role === NON_DEVELOPER_MODE_PREF_VALUES.NON_DEVELOPER),
     ).catch(() => undefined);
@@ -20613,7 +20629,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         });
       },
     });
-  }, [isDocCollaborator, setNonDeveloperMode]);
+  });
   const handleReplayNewUserGuide = useCallback(() => {
     setShowSettingsPage(false);
     setSettingsFocusTarget(null);
@@ -20884,7 +20900,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     armServerSwitchFocusGuardRef.current({ subId: null });
     setSubQuickFocusTick((prev) => prev + 1);
   }, []);
-  const toggleCurrentServerRemoteDesktop = useCallback(async (eventTarget: EventTarget | null) => {
+  const toggleCurrentServerRemoteDesktop = useStableCallback(async (eventTarget: EventTarget | null) => {
     if (isMobileRef.current) return;
     const targetEl = eventTarget instanceof Element ? eventTarget : null;
     const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
@@ -20962,10 +20978,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       return;
     }
     openRemoteDesktop(resolution.target);
-  }, [minimizeRemoteDesktopSurface, openRemoteDesktop, showErrorToast, trans]);
+  });
   const toggleCurrentServerRemoteDesktopRef = useRef(toggleCurrentServerRemoteDesktop);
   toggleCurrentServerRemoteDesktopRef.current = toggleCurrentServerRemoteDesktop;
-  const returnToMainWindow = useCallback(() => {
+  const returnToMainWindow = useStableCallback(() => {
     if (isMobileRef.current) return;
     armServerSwitchFocusGuardRef.current({ subId: null });
     if (typeof document !== 'undefined' && document.fullscreenElement && typeof document.exitFullscreen === 'function') {
@@ -21017,10 +21033,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       scheduleMainChatScrollToBottom(activeSessionRef.current);
     }
     setSubQuickFocusTick((prev) => prev + 1);
-  }, [closeControlledNodes, scheduleMainChatScrollToBottom]);
+  });
   const returnToMainWindowRef = useRef(returnToMainWindow);
   returnToMainWindowRef.current = returnToMainWindow;
-  const openDashboardTab = useCallback((
+  const openDashboardTab = useStableCallback((
     tab: DashboardTab,
     options?: { focusServerId?: string | null },
   ) => {
@@ -21047,14 +21063,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       nonce: requestedDashboardTabNonceRef.current,
       focusServerId: options?.focusServerId ?? null,
     });
-  }, [closeControlledNodes, closeSidebar, dismissAppLevelNavigationOverlays, handleBackToDashboard]);
-  const handleOpenApiKeys = useCallback(() => {
+  });
+  const handleOpenApiKeys = useStableCallback(() => {
     openDashboardTab('keys');
-  }, [openDashboardTab]);
-  const handleOpenBindServer = useCallback(() => {
+  });
+  const handleOpenBindServer = useStableCallback(() => {
     openDashboardTab('devices');
-  }, [openDashboardTab]);
-  const jumpToAskQuestionSession = useCallback((sessionName: string) => {
+  });
+  const jumpToAskQuestionSession = useStableCallback((sessionName: string) => {
     setManualDashboard(false);
     setShowTaskMode(false);
     setShowRepoPage(false);
@@ -21119,16 +21135,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       const next = prev.filter((pq) => pq.sessionName !== sessionName);
       return next.length === prev.length ? prev : next;
     });
-  }, [
-    isPinnedPanelForServer,
-    navigateToSession,
-    openSubSessionWindow,
-    pinnedPanels,
-    selectMainSessionTab,
-    selectedServerId,
-    setActiveSession,
-    updatePinnedPanelProps,
-  ]);
+  });
   hasBlockingComposerOverlayRef.current = hasBlockingComposerOverlay;
   hasBlockingNavigationOverlayRef.current = hasBlockingNavigationOverlay;
   const hasBlockingMobileGestureOverlayRef = useRef(false);
@@ -21192,7 +21199,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   }, []);
   isWorkspaceSharedServerNavRef.current = isWorkspaceSharedServer;
 
-  const invalidateWorkspacePendingForTarget = useCallback((serverId: string, sessionName: string) => {
+  const invalidateWorkspacePendingForTarget = useStableCallback((serverId: string, sessionName: string) => {
     workspaceAutoAttemptBlockedRef.current.delete(workspaceAggregateItemKey(serverId, sessionName));
     const inFlight = workspaceOpenInFlightRef.current;
     if (inFlight && inFlight.serverId === serverId && inFlight.sessionName === sessionName) {
@@ -21228,9 +21235,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setPendingWorkspaceDiscoveryTarget((prev) => (
       prev && prev.serverId === serverId && prev.sessionName === sessionName ? null : prev
     ));
-  }, [setPendingWorkspaceDiscoveryTarget, setWorkspaceFailedTarget]);
+  });
 
-  const isWorkspaceTabPendingDiscoveryOrSync = useCallback((tab: ResolvedWorkspaceAggregateTab | undefined): boolean => {
+  const isWorkspaceTabPendingDiscoveryOrSync = useStableCallback((tab: ResolvedWorkspaceAggregateTab | undefined): boolean => {
     if (!tab) return false;
     if (awaitingInitialServerSyncRef.current) return true;
     return shouldHoldWorkspaceAggregateTargetForDiscovery({
@@ -21241,9 +21248,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       blockedTargetKeys: workspaceAutoAttemptBlockedRef.current,
       failedTarget: workspaceFailedTargetRef.current,
     });
-  }, [isWorkspaceSharedServer]);
+  });
 
-  const openWorkspaceSharedTarget = useCallback((
+  const openWorkspaceSharedTarget = useStableCallback((
     entry: SharedEntrySummary,
     serverId: string,
     sessionName: string,
@@ -21392,7 +21399,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         workspaceOpenInFlightRef.current = null;
       }
     });
-  }, [clearFailedPendingSharedNav]);
+  });
   openWorkspaceSharedTargetRef.current = openWorkspaceSharedTarget;
 
   const selectAggregateTab = useCallback((
@@ -21718,7 +21725,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     workspaceFailedTarget,
   ]);
 
-  const enterWorkspaceAggregateView = useCallback(() => {
+  const enterWorkspaceAggregateView = useStableCallback(() => {
     const wasAggregateView = aggregateViewActiveRef.current;
     setMobileSidebarOpen(false);
     dismissAppLevelNavigationOverlays();
@@ -21833,9 +21840,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (target && !target.serverMissing) {
       selectAggregateTabRef.current(target);
     }
-  }, [closeMobileServerMenu, dismissAppLevelNavigationOverlays, isWorkspaceSharedServer, isWorkspaceTabPendingDiscoveryOrSync, loadServers, setAggregateViewActive, setPendingWorkspaceDiscoveryTarget, setRememberedAggregateTarget, setWorkspaceFailedTarget]);
+  });
 
-  const handleRemoveWorkspaceAggregateTab = useCallback((tab: ResolvedWorkspaceAggregateTab) => {
+  const handleRemoveWorkspaceAggregateTab = useStableCallback((tab: ResolvedWorkspaceAggregateTab) => {
     bumpWorkspaceExternalSyncEpoch();
     invalidateWorkspacePendingForTarget(tab.serverId, tab.sessionName);
     const remaining = removeWorkspaceAggregateItem(workspaceAggregateItemsRef.current, tab.serverId, tab.sessionName);
@@ -21850,9 +21857,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     ) {
       setRememberedAggregateTarget(null);
     }
-  }, [invalidateWorkspacePendingForTarget, setRememberedAggregateTarget, setWorkspaceAggregateRawPref]);
+  });
 
-  const handleJumpToServerFromWorkspace = useCallback((tab: ResolvedWorkspaceAggregateTab) => {
+  const handleJumpToServerFromWorkspace = useStableCallback((tab: ResolvedWorkspaceAggregateTab) => {
     if (tab.serverMissing) return;
     const isSharedServer = tab.isSharedIn || isWorkspaceSharedServer(tab.serverId);
     const resolvedSharedEntry = isSharedServer
@@ -21898,9 +21905,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       targetSessionName: tab.sessionName,
       skipLeavePersist: wasAggregateView,
     });
-  }, [cancelMismatchedWorkspaceSharedOpen, isWorkspaceSharedServer, setAggregateViewActive, showErrorToast, trans]);
+  });
 
-  const handlePickerToggleWorkspaceItem = useCallback((input: WorkspaceAggregateItemInput) => {
+  const handlePickerToggleWorkspaceItem = useStableCallback((input: WorkspaceAggregateItemInput) => {
     const currentItems = workspaceAggregateItemsRef.current;
     const wasEmpty = currentItems.length === 0;
     const next = toggleWorkspaceAggregateItem(currentItems, input);
@@ -21956,9 +21963,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         });
       }
     }
-  }, [invalidateWorkspacePendingForTarget, isWorkspaceSharedServer, openWorkspaceSharedTarget, setRememberedAggregateTarget, setWorkspaceAggregateRawPref, showErrorToast, trans]);
+  });
 
-  const handleRetryWorkspaceDegradedTab = useCallback(async (aggTab: ResolvedWorkspaceAggregateTab) => {
+  const handleRetryWorkspaceDegradedTab = useStableCallback(async (aggTab: ResolvedWorkspaceAggregateTab) => {
     if (aggTab.serverMissing) return;
     const isSharedServer = aggTab.isSharedIn || isWorkspaceSharedServer(aggTab.serverId);
     if (isSharedServer) {
@@ -21978,7 +21985,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       }
     }
     selectAggregateTabRef.current(aggTab);
-  }, [isWorkspaceSharedServer]);
+  });
 
   const hasSelectableSharedEntry = useMemo(
     () => sharedEntries.some((entry) => entry.status === 'active' && !deniedSharedEntryIds.has(entry.id)),
@@ -21993,14 +22000,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     && !hasActiveOwnedOrCompanionServer
     && !hasSelectableSharedEntry;
 
-  const handleOpenWorkspacePicker = useCallback(() => {
+  const handleOpenWorkspacePicker = useStableCallback(() => {
     if (hasNoAvailableServers) {
       setShowWorkspacePicker(false);
       handleOpenBindServer();
       return;
     }
     setShowWorkspacePicker(true);
-  }, [handleOpenBindServer, hasNoAvailableServers]);
+  });
 
   useEffect(() => {
     if (!showWorkspacePicker || !hasNoAvailableServers) return;
@@ -22545,16 +22552,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     activeCancel.cleanup();
   }, []);
 
-  const markNavEpochFocused = useCallback((epochId: number) => {
+  const markNavEpochFocused = useStableCallback((epochId: number) => {
     if (navAutoFocusEpochRef.current.id !== epochId) return;
     navAutoFocusEpochRef.current.hasFocusedTarget = true;
     serverSwitchFocusGuardRef.current?.markFocused?.();
     if (!serverSwitchFocusGuardRef.current) {
       cleanupNavCancelListeners(epochId);
     }
-  }, [cleanupNavCancelListeners]);
+  });
 
-  const cancelServerSwitchFocusGuard = useCallback((options?: {
+  const cancelServerSwitchFocusGuard = useStableCallback((options?: {
     userCancelled?: boolean;
     reassertExpiredOnly?: boolean;
   }) => {
@@ -22575,9 +22582,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (!keepCancelListenersForPendingMount) {
       cleanupNavCancelListeners();
     }
-  }, [cleanupNavCancelListeners]);
+  });
 
-  const armServerSwitchFocusGuard = useCallback((options?: {
+  const armServerSwitchFocusGuard = useStableCallback((options?: {
     exitingDashboard?: boolean;
     serverId?: string | null;
     sessionName?: string | null;
@@ -22764,12 +22771,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         hasFocusedExpected = true;
       },
     };
-  }, [cancelServerSwitchFocusGuard, doesAutoFocusTargetMatchEpoch, markNavEpochFocused]);
+  });
   armServerSwitchFocusGuardRef.current = armServerSwitchFocusGuard;
 
   useEffect(() => () => cancelServerSwitchFocusGuard(), [cancelServerSwitchFocusGuard]);
 
-  const activateServerFromNav = useCallback((
+  const activateServerFromNav = useStableCallback((
     targetServer: UnifiedServerItem,
     shortcutKeycaps: readonly string[],
   ) => {
@@ -22819,7 +22826,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       pendingServerSwitchScrollRef.current = targetServer.id;
       void handleSelectServerNavRef.current(targetServer.id, targetServer.name, { focusGuardAlreadyArmed: true });
     }
-  }, [armServerSwitchFocusGuard]);
+  });
 
   const activateWorkspaceAggregateFromNav = useCallback((
     shortcutKeycaps: readonly string[],
@@ -23548,7 +23555,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
   pendingAutoFocusTargetRef.current = autoFocusTarget;
 
-  const attemptAutoFocusForTarget = useCallback((target: AutoFocusTargetInfo | null): boolean => {
+  const attemptAutoFocusForTarget = useStableCallback((target: AutoFocusTargetInfo | null): boolean => {
     const epoch = navAutoFocusEpochRef.current;
     if (!target || isMobileRef.current || epoch.cancelled) {
       return false;
@@ -23592,7 +23599,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       markNavEpochFocused(epoch.id);
     }
     return focused;
-  }, [cancelServerSwitchFocusGuard, doesAutoFocusTargetMatchEpoch, markNavEpochFocused]);
+  });
   attemptAutoFocusForTargetRef.current = attemptAutoFocusForTarget;
 
   const wasBlockingComposerOverlayRef = useRef(hasBlockingComposerOverlay);
@@ -23608,7 +23615,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     navAutoFocusEpochRef.current.wasBlockedOnStart = false;
   }, [cancelServerSwitchFocusGuard, hasBlockingComposerOverlay]);
 
-  const registerComposerInputRef = useCallback((sessionName: string, el: HTMLDivElement | null, ownerKey?: string) => {
+  const registerComposerInputRef = useStableCallback((sessionName: string, el: HTMLDivElement | null, ownerKey?: string) => {
     if (el) {
       inputRefsMap.current.set(sessionName, el);
       if (ownerKey !== undefined) {
@@ -23629,7 +23636,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       inputRefsMap.current.delete(sessionName);
       inputRefOwnersMap.current.delete(sessionName);
     }
-  }, [attemptAutoFocusForTarget]);
+  });
 
   useEffect(() => {
     if (
@@ -23826,15 +23833,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       subUsages.get(session.sessionName)?.model,
     ),
   })), [detectedModels, subSessions, subUsages]));
-  const handleOpenWorkspacePro = useCallback(() => {
+  const handleOpenWorkspacePro = useStableCallback(() => {
     if (nativeProUnlocked) void openNativeProSettings();
     else void openNativeProPaywall('session_tree');
-  }, [nativeProUnlocked]);
-  const handleOpenMobileDrawerPro = useCallback(() => {
+  });
+  const handleOpenMobileDrawerPro = useStableCallback(() => {
     if (nativeProUnlocked) void openNativeProSettings();
     else void openNativeProPaywall('session_tree');
     closeSidebar();
-  }, [closeSidebar, nativeProUnlocked]);
+  });
   const [sessionSummaries, setSessionSummaries] = useState<ReadonlyMap<string, WatchSessionSummaryEntry>>(
     () => watchProjectionStore.getSessionSummaries?.() ?? new Map(),
   );
@@ -24099,8 +24106,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     return pcStatusMainSessionKey;
   }, [auth, focusedSubId, manualDashboard, openSubIds, pcStatusMainSessionKey, selectedServerId, subSessions]);
 
-  const pcVoiceResolveRef = useRef<() => GlobalVoiceActiveTarget | null>(() => null);
-  const pcStatusPayloadResolveRef = useRef<() => PcAppActiveTargetIpcPayload>(() => null);
+  const pcVoiceTargetParamsRef = useRef<Parameters<typeof resolveGlobalVoiceActiveTarget>[0] | null>(null);
+  const pcStatusPayloadParamsRef = useRef<Parameters<typeof resolvePcAppDesktopStatusPayload>[0] | null>(null);
+  const pcVoiceResolveRef = useRef<() => GlobalVoiceActiveTarget | null>(null as unknown as () => GlobalVoiceActiveTarget | null);
+  if (pcVoiceResolveRef.current === null) {
+    pcVoiceResolveRef.current = makePcVoiceTargetResolver(pcVoiceTargetParamsRef);
+  }
+  const pcStatusPayloadResolveRef = useRef<() => PcAppActiveTargetIpcPayload>(null as unknown as () => PcAppActiveTargetIpcPayload);
+  if (pcStatusPayloadResolveRef.current === null) {
+    pcStatusPayloadResolveRef.current = makePcStatusPayloadResolver(pcStatusPayloadParamsRef);
+  }
   const pcStatusTerminalTombstonesRef = useRef<Map<string, number>>(new Map());
   const pcStatusTombstonesUserRef = useRef<string>('');
   const nextPcTombstoneUser = typeof auth?.userId === 'string' ? auth.userId.trim() : '';
@@ -24108,7 +24123,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     pcStatusTombstonesUserRef.current = nextPcTombstoneUser;
     pcStatusTerminalTombstonesRef.current.clear();
   }
-  const sharedPcVoiceTargetParams = {
+  const nextPcVoiceTargetParams: Parameters<typeof resolveGlobalVoiceActiveTarget>[0] = {
     authenticated: Boolean(auth),
     selectedServerId,
     serverName: selectedServerName ?? (selectedServerId ? liveActivityServerNamesById[selectedServerId] ?? null : null),
@@ -24120,11 +24135,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     subSessions,
     pendingQuestions,
     closedQuestions,
-    getTimelineEvents: (srvId: string, sName: string) => peekTimelineStore(scopeIncognitoTimelineCacheKey(srvId, sName))?.events ?? [],
+    getTimelineEvents: getPcVoiceTimelineEvents,
   };
-  pcVoiceResolveRef.current = () => resolveGlobalVoiceActiveTarget(sharedPcVoiceTargetParams);
-  pcStatusPayloadResolveRef.current = () => resolvePcAppDesktopStatusPayload({
-    ...sharedPcVoiceTargetParams,
+  pcVoiceTargetParamsRef.current = nextPcVoiceTargetParams;
+  pcStatusPayloadParamsRef.current = {
+    ...nextPcVoiceTargetParams,
     userId: auth?.userId ?? null,
     globalTasks: globalTaskSnapshot.allTasks,
     localSnapshot: typeof window !== 'undefined'
@@ -24134,7 +24149,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     terminalTombstones: pcStatusTerminalTombstonesRef.current,
     mutedServerIds: globalTaskSnapshot.mutedServerIds,
     mutedProjectKeys: globalTaskSnapshot.mutedProjectKeys,
-  });
+  };
   const pcVoiceLocaleRef = useRef<string | undefined>(undefined);
   pcVoiceLocaleRef.current = i18n?.resolvedLanguage ?? i18n?.language;
   const lastPcVoicePushKeyRef = useRef<string | null>(null);
@@ -24351,15 +24366,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       taskModeReturnTimerRef.current = null;
     }
   }, []);
-  const handleTaskModePinchStart = useCallback(() => {
+  const handleTaskModePinchStart = useStableCallback(() => {
     suppressSwipeExitClosingForGesture();
     const el = layoutRef.current;
     if (el) clearTaskModeReturnClasses(el);
     if (showTaskModeRef.current) {
       markTaskModeTransitionSettled();
     }
-  }, [suppressSwipeExitClosingForGesture, clearTaskModeReturnClasses, markTaskModeTransitionSettled]);
-  const handleTaskModePinchTrigger = useCallback(() => {
+  });
+  const handleTaskModePinchTrigger = useStableCallback(() => {
     clearSwipeExitClosing();
     lastTaskModeTransitionRef.current = 'pinch';
     setTaskModeEntryKind('pinch');
@@ -24367,16 +24382,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       taskModeTransitionSettledRef.current = false;
       taskModeOverlayRef.current?.classList.remove('is-transition-settled');
     }
-  }, [clearSwipeExitClosing]);
-  const handleTaskModeSwipeStart = useCallback((direction: 'enter' | 'exit') => {
+  });
+  const handleTaskModeSwipeStart = useStableCallback((direction: 'enter' | 'exit') => {
     suppressSwipeExitClosingForGesture();
     const el = layoutRef.current;
     if (el) clearTaskModeReturnClasses(el);
     if (direction === 'exit') {
       markTaskModeTransitionSettled();
     }
-  }, [suppressSwipeExitClosingForGesture, clearTaskModeReturnClasses, markTaskModeTransitionSettled]);
-  const handleTaskModeSwipeTrigger = useCallback((state: SwipeGestureProgress, swipeSign: 1 | -1) => {
+  });
+  const handleTaskModeSwipeTrigger = useStableCallback((state: SwipeGestureProgress, swipeSign: 1 | -1) => {
     lastTaskModeTransitionRef.current = 'swipe';
     const el = layoutRef.current;
     if (state.direction === 'enter') {
@@ -24406,7 +24421,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     } else {
       clearSwipeExitClosing();
     }
-  }, [clearSwipeExitClosing]);
+  });
   const handleTaskModePinchProgress = useCallback((state: PinchGestureProgress | null) => {
     taskModeGestureHudRef.current?.setPinchProgress(state);
   }, []);
@@ -24569,7 +24584,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const visibleOpenWindowIdsRef = useRef(visibleOpenWindowIds);
   visibleOpenWindowIdsRef.current = visibleOpenWindowIds;
 
-  const handleQuoteCloudDoc = useCallback((target: CloudDocQuoteTarget) => {
+  const handleQuoteCloudDoc = useStableCallback((target: CloudDocQuoteTarget) => {
     executeCloudDocQuote({
       target,
       openSubIds: visibleOpenWindowIdsRef.current,
@@ -24599,7 +24614,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         }));
       },
     });
-  }, [bringSubToFront, getDesktopMaximizeBounds]);
+  });
 
   useEffect(() => subscribeCloudDocQuotes(handleQuoteCloudDoc), [handleQuoteCloudDoc]);
 
@@ -24628,7 +24643,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     });
   }, []);
 
-  const openShareDialogForSession = useCallback((session: SessionInfo, subSessionId?: string | null) => {
+  const openShareDialogForSession = useStableCallback((session: SessionInfo, subSessionId?: string | null) => {
     if (!selectedServerId) return;
     const sub = subSessionId
       ? visibleSubSessions.find((item) => item.id === subSessionId || item.sessionName === session.name)
@@ -24646,7 +24661,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         subSessionDisplayName: sub.sessionName,
       } : {}),
     });
-  }, [resolvedSelectedServerName, selectedServerId, visibleSubSessions]);
+  });
   const [subSessionVisualOrderIds, setSubSessionVisualOrderIds] = useState<string[]>([]);
   const handleSubSessionVisualOrderChange = useCallback((ids: string[]) => {
     setSubSessionVisualOrderIds((prev) => {
@@ -25696,7 +25711,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   )}
                   <ServerLatencyIndicator
                     connected={connected}
-                    latencyMs={latencyMs}
                     className="mobile-server-latency"
                   />
                   <span class="mobile-server-btn-chevron" aria-hidden="true">▾</span>
@@ -25863,7 +25877,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               sessions={visibleMainSessions}
               activeSession={activeFailedAggTab?.sessionName ?? activeSession}
               connected={connected}
-              latencyMs={latencyMs}
               idleAlerts={idleAlerts}
               p2pSessionLabels={p2pSessionLabels}
               onAlertDismiss={(name) => dismissIdleAlerts([name])}
@@ -25922,7 +25935,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               <div class="desktop-view-toggle">
                 <ServerLatencyIndicator
                   connected={connected}
-                  latencyMs={latencyMs}
                   className="desktop-server-latency"
                 />
                 <button
@@ -25951,7 +25963,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               <div class="desktop-view-toggle">
                 <ServerLatencyIndicator
                   connected={connected}
-                  latencyMs={latencyMs}
                   className="desktop-server-latency"
                 />
                 {/* Left of the file-manager button, on purpose: remote-desktop
@@ -26780,8 +26791,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   onClick={() => runVersionSensitiveAction(trans('p2p.discussions.title'), () => { setDiscussionInitialId(d.fileId ?? null); setShowDiscussionsPage(true); closeSidebar(); })}
                 />
               ))}
-              {/* Pinned panels — same as desktop sidebar */}
-              {selectedServerId && renderSidebarPinnedPanels(closeSidebar)}
+              {/* Pinned panels — same as desktop sidebar; unmount after 250ms close slide-out */}
+              {selectedServerId && (mobileSidebarOpen || mobileSidebarPanelsMounted) && renderSidebarPinnedPanels(closeSidebar)}
               </ErrorBoundary>
             </div>
             {/* Footer */}

@@ -19113,6 +19113,9 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     localStorage.setItem('rcc_server', 'srv-1');
     localStorage.setItem('rcc_session', 'deck_srv1_brain');
 
+    const latencyStore = await import('../src/server-latency-store.js');
+    latencyStore.setServerLatencyMs(null);
+
     const { App } = await importApp();
     render(<App />);
 
@@ -19121,7 +19124,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     const ws = wsInstances[wsInstances.length - 1];
 
     expect(srvIcon.getAttribute('data-last-heartbeat-at')).toBe(String(staleHeartbeatAt));
-    expect(screen.getByTestId('app-shell-session-tabs').getAttribute('data-latency-ms')).toBe('');
+    expect(latencyStore.getServerLatencyMs()).toBeNull();
 
     // Simulate correlated pong suppressed as an anomalous RTT spike: only onPongLiveness fires.
     await act(async () => {
@@ -19130,14 +19133,14 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
 
     const refreshedHeartbeat = Number(screen.getByTestId('server-icon-srv-1').getAttribute('data-last-heartbeat-at'));
     expect(refreshedHeartbeat).toBeGreaterThan(staleHeartbeatAt);
-    expect(screen.getByTestId('app-shell-session-tabs').getAttribute('data-latency-ms')).toBe('');
+    expect(latencyStore.getServerLatencyMs()).toBeNull();
 
-    // Normal RTT update updates latencyMs without regressing heartbeat
+    // Normal RTT update updates external server-latency-store without regressing heartbeat
     await act(async () => {
       ws.emitLatency(29);
       ws.emitPongLiveness();
     });
-    expect(screen.getByTestId('app-shell-session-tabs').getAttribute('data-latency-ms')).toBe('29');
+    expect(latencyStore.getServerLatencyMs()).toBe(29);
 
     // Explicit daemon.offline must NOT be promoted back online by subsequent pong liveness
     await act(async () => {

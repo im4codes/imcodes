@@ -531,6 +531,7 @@ html.native-ios-mac .chat-dl-btn {
   border-bottom-right-radius: inherit;
   background-image: linear-gradient(90deg, rgba(245,158,11,0.95), rgba(251,191,36,0.95));
   contain: layout style paint;
+  transform: translateZ(0);
   will-change: opacity;
   animation: tab-busy-marquee 1.4s ease-in-out infinite;
 }
@@ -6858,7 +6859,7 @@ html.pro-unlocked .login-brand-logo {
 .mobile-server-btn-icon { width: 24px; height: 24px; border-radius: 8px; display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto; background: rgba(34,211,238,0.12); border: 1px solid rgba(34,211,238,0.18); box-shadow: 0 0 12px rgba(34,211,238,0.16); }
 .mobile-server-btn-name { min-width: 0; flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; letter-spacing: 0; }
 .mobile-server-btn > .share-state-indicator { margin-left: 0; flex: 0 0 auto; }
-.mobile-server-latency { flex: 0 0 auto; white-space: nowrap; display: inline-flex; align-items: center; gap: 3px; font-size: 11px; font-family: monospace; line-height: 1; }
+.mobile-server-latency { flex: 0 0 auto; white-space: nowrap; display: inline-flex; align-items: center; justify-content: flex-end; gap: 3px; width: 6.3em; height: 1.4em; overflow: hidden; font-size: 11px; font-family: monospace; font-variant-numeric: tabular-nums; line-height: 1; contain: strict; transform: translateZ(0); }
 .mobile-server-btn-chevron { width: 24px; height: 24px; border-radius: 8px; display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto; color: #67e8f9; background: rgba(15,23,42,0.52); }
 .mobile-server-actions { display: flex; gap: 5px; align-items: center; flex: 0 0 auto; }
 .mobile-remote-desktop-group { display: inline-flex; align-items: stretch; flex: 0 0 auto; }
@@ -9713,7 +9714,7 @@ html.pro-unlocked .login-brand-logo {
 .chat-view-wrap { flex: 1; min-height: 0; position: relative; overflow: hidden; display: flex; flex-direction: column; }
 .chat-split { flex-direction: row !important; }
 .chat-main { flex: 1; min-width: 0; min-height: 0; position: relative; display: flex; flex-direction: column; overflow: hidden; }
-.chat-scroll-region { position: relative; flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+.chat-scroll-region { position: relative; flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; isolation: isolate; }
 /* Pinned "Last sent" banner — appears only when the original user bubble has
    scrolled off the top of the chat viewport. Sits above the scroll area so it
    doesn't bob with the user's scroll position, only its visibility changes. */
@@ -13208,6 +13209,7 @@ html.mobile-nav-gesture-active .chat-view {
 .daemon-stats-trigger {
   appearance: none;
   font: inherit;
+  font-variant-numeric: tabular-nums;
   text-align: left;
   cursor: pointer;
   transition: border-color 0.14s, background 0.14s, box-shadow 0.14s, color 0.14s;
@@ -14256,7 +14258,7 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
 .session-live-status-emoji.robot { transform: translateY(0.2px); }
 .session-live-status-robot-avatar { width: 16px; height: 16px; min-width: 16px; min-height: 16px; padding: 0; flex: 0 0 auto; object-fit: contain; filter: saturate(1.08) drop-shadow(0 0 4px rgba(34,211,238,0.34)); transform-origin: 50% 50%; }
 .session-live-status-emoji.robot.session-live-status-robot-avatar { transform: translateY(0.2px); }
-.session-live-status-text { color: #818cf8; font-size: 10px; line-height: 1.1; margin-left: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; opacity: 0.92; }
+.session-live-status-text { color: #818cf8; font-size: 10px; line-height: 1.1; margin-left: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; opacity: 0.92; }
 .session-live-status-inline.running .session-live-status-emoji.gear { animation: status-gear-spin 0.8s linear infinite; transform-origin: 50% 50%; }
 .session-live-status-inline.thinking .session-live-status-emoji.thought { font-size: 10px; transform: translateY(-2px) translateX(-1px); opacity: 0.94; animation: status-thought-breathe 1.8s ease-in-out infinite; transform-origin: 50% 100%; }
 .session-live-status-inline.tool .session-live-status-emoji.tool { animation: status-tool-peek 1.15s ease-in-out infinite; transform-origin: 50% 50%; }

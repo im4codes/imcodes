@@ -40,6 +40,7 @@ interface CachedProjection {
 export const SUPERVISION_TASK_CONSOLE_CACHE_STORAGE_KEY = 'rcc_supervision_console_cache_v1';
 export const SUPERVISION_TASK_CONSOLE_CACHE_PERSIST_DEBOUNCE_MS = 1_500;
 export const MAX_CACHED_AUTHORITIES = 48;
+export const MAX_PERSISTED_CACHE_CHARS = 256 * 1024;
 const projections = new Map<string, CachedProjection>();
 let hydratedFromStorage = false;
 let storageOutOfSync = false;
@@ -457,10 +458,22 @@ function persistProjections(): void {
     }
     return;
   }
-  let limit = sorted.length;
+  const cappedEntries: string[] = [];
+  let approxChars = 2; // "[]"
+  for (const entry of sorted) {
+    const serializedEntry = JSON.stringify(entry);
+    const delta = serializedEntry.length + (cappedEntries.length > 0 ? 1 : 0);
+    if (approxChars + delta > MAX_PERSISTED_CACHE_CHARS) break;
+    cappedEntries.push(serializedEntry);
+    approxChars += delta;
+  }
+  let limit = cappedEntries.length;
   while (limit > 0) {
     try {
-      storage.setItem(SUPERVISION_TASK_CONSOLE_CACHE_STORAGE_KEY, JSON.stringify(sorted.slice(0, limit)));
+      storage.setItem(
+        SUPERVISION_TASK_CONSOLE_CACHE_STORAGE_KEY,
+        `[${cappedEntries.slice(0, limit).join(',')}]`,
+      );
       storageOutOfSync = false;
       clearedAuthorities.clear();
       clearedUsers.clear();
