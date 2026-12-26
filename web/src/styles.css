@@ -24330,6 +24330,99 @@ button.quick-agent-delegation-preset.active {
   }
 }
 
+/* Desktop toolbar placement: native HUD segmented control inside
+   .remote-desktop-toolbar-primary. Placed after coarse-pointer and
+   reduced-motion overlay rules so touch-screen / 2-in-1 desktops keep
+   crisp static toolbar geometry matching sibling 28px controls. */
+.remote-desktop-toolbar .remote-desktop-macos-space-switcher.is-toolbar {
+  position: static;
+  z-index: auto;
+  left: auto;
+  bottom: auto;
+  transform: none;
+  display: inline-flex;
+  align-items: stretch;
+  flex: 0 0 auto;
+  gap: 0;
+  height: auto;
+  min-height: 28px;
+  padding: 0;
+  border: 1px solid rgb(148 163 184 / 15%);
+  border-radius: 8px;
+  background: rgb(255 255 255 / 4%);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 5%);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  opacity: 1;
+  overflow: hidden;
+  color: #94a3b8;
+  transition: none;
+}
+
+.remote-desktop-toolbar .remote-desktop-macos-space-switcher.is-toolbar:hover,
+.remote-desktop-toolbar .remote-desktop-macos-space-switcher.is-toolbar:focus-within,
+.remote-desktop-toolbar .remote-desktop-macos-space-switcher.is-toolbar:active {
+  opacity: 1;
+  border-color: rgb(148 163 184 / 15%);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 5%);
+}
+
+.remote-desktop-toolbar .remote-desktop-macos-space-switcher.is-toolbar .remote-desktop-macos-space-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  min-width: 28px;
+  height: auto;
+  min-height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: #94a3b8;
+  transform: none;
+  transition: color .14s ease, background .14s ease, box-shadow .14s ease;
+}
+
+.remote-desktop-toolbar .remote-desktop-macos-space-switcher.is-toolbar .remote-desktop-macos-space-btn:hover:not(:disabled) {
+  color: #e2e8f0;
+  background: rgb(255 255 255 / 6%);
+}
+
+.remote-desktop-toolbar .remote-desktop-macos-space-switcher.is-toolbar .remote-desktop-macos-space-btn:is(:active, .is-key-pressed):not(:disabled) {
+  color: #ecfeff;
+  background:
+    linear-gradient(180deg, rgb(34 211 238 / 24%) 0%, rgb(14 116 144 / 15%) 62%, rgb(8 68 94 / 22%) 100%);
+  box-shadow:
+    inset 0 1px 0 rgb(165 243 252 / 28%),
+    inset 0 -2px 0 rgb(34 211 238 / 80%),
+    inset 0 0 14px rgb(34 211 238 / 12%);
+  transform: none;
+}
+
+.remote-desktop-toolbar .remote-desktop-macos-space-switcher.is-toolbar .remote-desktop-macos-space-btn:focus-visible {
+  outline: 2px solid var(--chrome-accent);
+  outline-offset: -2px;
+}
+
+.remote-desktop-toolbar .remote-desktop-macos-space-switcher.is-toolbar .remote-desktop-macos-space-btn:disabled {
+  opacity: .38;
+  cursor: default;
+}
+
+.remote-desktop-toolbar .remote-desktop-macos-space-switcher.is-toolbar .remote-desktop-macos-space-divider {
+  width: 1px;
+  height: auto;
+  align-self: stretch;
+  background: rgb(148 163 184 / 13%);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .remote-desktop-toolbar .remote-desktop-macos-space-switcher.is-toolbar .remote-desktop-macos-space-btn {
+    transition: none;
+  }
+}
+
 /* Touch mode's draggable cursor: a fingertip-sized ring sitting exactly
    where the remote cursor is. Idle (not touched) it stays transparent so it
    never hides the content underneath; while actually pressed it fills a

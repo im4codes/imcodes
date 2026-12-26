@@ -10156,6 +10156,56 @@ html[data-theme="light"] .remote-desktop-macos-space-divider {
   background: linear-gradient(180deg, transparent, rgb(14 116 144 / 24%), transparent);
 }
 
+html[data-theme="light"] .remote-desktop-toolbar .remote-desktop-macos-space-switcher.is-toolbar {
+  color: var(--light-text-secondary);
+  background: rgba(241, 245, 249, 0.92);
+  border-color: rgba(15, 23, 42, 0.14);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.88);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  opacity: 1;
+}
+
+html[data-theme="light"] .remote-desktop-toolbar .remote-desktop-macos-space-switcher.is-toolbar:hover,
+html[data-theme="light"] .remote-desktop-toolbar .remote-desktop-macos-space-switcher.is-toolbar:focus-within,
+html[data-theme="light"] .remote-desktop-toolbar .remote-desktop-macos-space-switcher.is-toolbar:active {
+  border-color: rgba(15, 23, 42, 0.14);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.88);
+}
+
+html[data-theme="light"] .remote-desktop-toolbar .remote-desktop-macos-space-switcher.is-toolbar .remote-desktop-macos-space-btn {
+  color: var(--light-text-secondary);
+  background: transparent;
+}
+
+html[data-theme="light"] .remote-desktop-toolbar .remote-desktop-macos-space-switcher.is-toolbar .remote-desktop-macos-space-btn:hover:not(:disabled) {
+  background: rgba(15, 23, 42, 0.06);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .remote-desktop-toolbar .remote-desktop-macos-space-switcher.is-toolbar .remote-desktop-macos-space-btn:is(:active, .is-key-pressed):not(:disabled) {
+  background-color: #e0f2fe;
+  background-image: linear-gradient(180deg, rgba(224, 242, 254, 0.96) 0%, rgba(186, 230, 253, 0.86) 100%);
+  color: #075985;
+  box-shadow: inset 0 -2px 0 #0284c7, inset 0 1px 0 rgba(255, 255, 255, 0.92);
+}
+
+html[data-theme="light"] .remote-desktop-toolbar .remote-desktop-macos-space-switcher.is-toolbar .remote-desktop-macos-space-btn:focus-visible {
+  outline-color: #0284c7;
+}
+
+html[data-theme="light"] .remote-desktop-toolbar .remote-desktop-macos-space-switcher.is-toolbar .remote-desktop-macos-space-btn:disabled {
+  background: #eef2f6;
+  background-image: none;
+  color: #475569;
+  box-shadow: none;
+  opacity: 1;
+}
+
+html[data-theme="light"] .remote-desktop-toolbar .remote-desktop-macos-space-switcher.is-toolbar .remote-desktop-macos-space-divider {
+  background: rgba(15, 23, 42, 0.12);
+}
+
 html[data-theme="light"] .remote-desktop-mobile-keyboard-tabs button.is-active,
 html[data-theme="light"] .remote-desktop-combo-bar .remote-desktop-combo-dpad.shortcut-dpad-active,
 html[data-theme="light"] .remote-desktop-mobile-keyboard-head .remote-desktop-mobile-keyboard-tabs .remote-desktop-voice-trigger {
@@ -12315,7 +12365,7 @@ html[data-theme="light"]:not(.native-ios-mac):not(.native-mac-desktop):not([data
   .session-settings-dialog,
   .remote-desktop-mobile-keyboard,
   .remote-desktop-virtual-mouse,
-  .remote-desktop-macos-space-switcher,
+  .remote-desktop-macos-space-switcher:not(.is-toolbar),
   .voice-overlay,
   .voice-hold-hud,
   .voice-hold-hud-card

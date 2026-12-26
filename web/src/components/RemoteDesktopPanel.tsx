@@ -126,7 +126,10 @@ import {
   type MobileKeyboardTab,
 } from './MobileComputerKeyboard.js';
 import { RemoteDesktopVirtualMouseBar } from './RemoteDesktopVirtualMouseBar.js';
-import { RemoteDesktopMacSpaceSwitcher } from './RemoteDesktopMacSpaceSwitcher.js';
+import {
+  REMOTE_DESKTOP_MACOS_SPACE_SWITCHER_PLACEMENT,
+  RemoteDesktopMacSpaceSwitcher,
+} from './RemoteDesktopMacSpaceSwitcher.js';
 import {
   EMPTY_QUICK_DATA,
   QuickInputPanel,
@@ -4387,6 +4390,15 @@ function WebRtcRemoteDesktopPanel({
     snapshot.mode === REMOTE_DESKTOP_ACCESS_MODE.CONTROL ? 1 : 0
   );
   const viewerCount = Math.max(0, (snapshot.viewerCount ?? 1) - controllerCount);
+  const showMacSpaceSwitcher = targetPlatform === 'macos'
+    && currentStreamPresented
+    && !mediaRecovering
+    && snapshot.inputEnabled;
+  const handleSwitchMacSpace = (direction: RemoteDesktopMacosSpaceDirection) => {
+    const client = clientRef.current;
+    if (!client || !snapshot.inputEnabled) return;
+    client.tapChords([remoteDesktopMacosSpaceSwitchChord(direction)]);
+  };
 
   const panelBody = (
       <div
@@ -4502,6 +4514,13 @@ function WebRtcRemoteDesktopPanel({
               </button>
             ))}
           </div>
+          {!mobileDevice && showMacSpaceSwitcher && (
+            <RemoteDesktopMacSpaceSwitcher
+              placement={REMOTE_DESKTOP_MACOS_SPACE_SWITCHER_PLACEMENT.TOOLBAR}
+              inputEnabled={snapshot.inputEnabled}
+              onSwitchSpace={handleSwitchMacSpace}
+            />
+          )}
           <div class="remote-desktop-mode-switch" role="group" aria-label={t('remote_desktop.mode_label')}>
             <button
               type="button"
@@ -5315,15 +5334,11 @@ function WebRtcRemoteDesktopPanel({
               />
             </>
           )}
-          {targetPlatform === 'macos' && currentStreamPresented && !mediaRecovering && snapshot.inputEnabled && !mobileTextOpen && (
+          {mobileDevice && showMacSpaceSwitcher && !mobileTextOpen && (
             <RemoteDesktopMacSpaceSwitcher
               inputEnabled={snapshot.inputEnabled}
               elevated={mobileInputMode === 'mouse'}
-              onSwitchSpace={(direction: RemoteDesktopMacosSpaceDirection) => {
-                const client = clientRef.current;
-                if (!client || !snapshot.inputEnabled) return;
-                client.tapChords([remoteDesktopMacosSpaceSwitchChord(direction)]);
-              }}
+              onSwitchSpace={handleSwitchMacSpace}
             />
           )}
           <button

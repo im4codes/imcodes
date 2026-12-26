@@ -9,7 +9,10 @@ import {
   isPointOverRemoteDesktopOverlay,
   REMOTE_DESKTOP_POINTER_OVERLAY_CLASS,
 } from '../src/remote-desktop-pointer-overlay.js';
-import { RemoteDesktopMacSpaceSwitcher } from '../src/components/RemoteDesktopMacSpaceSwitcher.js';
+import {
+  REMOTE_DESKTOP_MACOS_SPACE_SWITCHER_PLACEMENT,
+  RemoteDesktopMacSpaceSwitcher,
+} from '../src/components/RemoteDesktopMacSpaceSwitcher.js';
 import { MOBILE_KEY_TAP_FLASH_MS } from '../src/components/key-tap-flash.js';
 
 vi.mock('react-i18next', () => ({
@@ -40,7 +43,9 @@ describe('RemoteDesktopMacSpaceSwitcher', () => {
     expect(group.getAttribute('aria-label')).toBe('remote_desktop.macos_space_switcher_label');
     expect(group.classList.contains('remote-desktop-macos-space-switcher')).toBe(true);
     expect(group.classList.contains(REMOTE_DESKTOP_POINTER_OVERLAY_CLASS)).toBe(true);
+    expect(group.classList.contains('is-toolbar')).toBe(false);
     expect(group.classList.contains('is-elevated')).toBe(false);
+    expect(group.getAttribute('data-placement')).toBe(REMOTE_DESKTOP_MACOS_SPACE_SWITCHER_PLACEMENT.OVERLAY);
 
     const prevBtn = group.querySelector('[data-space-direction="prev"]') as HTMLButtonElement;
     const nextBtn = group.querySelector('[data-space-direction="next"]') as HTMLButtonElement;
@@ -98,6 +103,67 @@ describe('RemoteDesktopMacSpaceSwitcher', () => {
     expect(nextBtn.classList.contains('is-key-pressed')).toBe(false);
     fireEvent.click(prevBtn);
     fireEvent.click(nextBtn);
+    expect(onSwitchSpace).toHaveBeenCalledTimes(2);
+  });
+
+  it('supports placement="toolbar", suppresses is-elevated, keeps event isolation and tap flash', () => {
+    vi.useFakeTimers();
+    const onSwitchSpace = vi.fn();
+    const parentClick = vi.fn();
+    const parentMouseDown = vi.fn();
+    const { getByTestId, rerender } = render(
+      <div onClick={parentClick} onMouseDown={parentMouseDown}>
+        <RemoteDesktopMacSpaceSwitcher
+          placement={REMOTE_DESKTOP_MACOS_SPACE_SWITCHER_PLACEMENT.TOOLBAR}
+          inputEnabled={true}
+          elevated={true}
+          onSwitchSpace={onSwitchSpace}
+        />
+      </div>,
+    );
+
+    const group = getByTestId('remote-desktop-macos-space-switcher');
+    expect(group.classList.contains('remote-desktop-macos-space-switcher')).toBe(true);
+    expect(group.classList.contains('is-toolbar')).toBe(true);
+    expect(group.classList.contains('is-elevated')).toBe(false);
+    expect(group.getAttribute('data-placement')).toBe(REMOTE_DESKTOP_MACOS_SPACE_SWITCHER_PLACEMENT.TOOLBAR);
+
+    const prevBtn = group.querySelector('[data-space-direction="prev"]') as HTMLButtonElement;
+    const nextBtn = group.querySelector('[data-space-direction="next"]') as HTMLButtonElement;
+    const mousedown = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
+    prevBtn.dispatchEvent(mousedown);
+    expect(mousedown.defaultPrevented).toBe(true);
+    expect(parentMouseDown).not.toHaveBeenCalled();
+
+    fireEvent.pointerDown(prevBtn);
+    expect(prevBtn.classList.contains('is-key-pressed')).toBe(true);
+    fireEvent.click(prevBtn);
+    expect(onSwitchSpace).toHaveBeenLastCalledWith(REMOTE_DESKTOP_MACOS_SPACE_DIRECTION.PREV);
+    expect(parentClick).not.toHaveBeenCalled();
+
+    act(() => {
+      vi.advanceTimersByTime(MOBILE_KEY_TAP_FLASH_MS + 10);
+    });
+    expect(prevBtn.classList.contains('is-key-pressed')).toBe(false);
+
+    fireEvent.click(nextBtn);
+    expect(onSwitchSpace).toHaveBeenLastCalledWith(REMOTE_DESKTOP_MACOS_SPACE_DIRECTION.NEXT);
+    expect(onSwitchSpace).toHaveBeenCalledTimes(2);
+
+    rerender(
+      <div onClick={parentClick} onMouseDown={parentMouseDown}>
+        <RemoteDesktopMacSpaceSwitcher
+          placement={REMOTE_DESKTOP_MACOS_SPACE_SWITCHER_PLACEMENT.TOOLBAR}
+          inputEnabled={false}
+          elevated={true}
+          onSwitchSpace={onSwitchSpace}
+        />
+      </div>,
+    );
+    expect(prevBtn.disabled).toBe(true);
+    expect(nextBtn.disabled).toBe(true);
+    expect(group.classList.contains('is-elevated')).toBe(false);
+    fireEvent.click(prevBtn);
     expect(onSwitchSpace).toHaveBeenCalledTimes(2);
   });
 
@@ -213,6 +279,15 @@ describe('RemoteDesktopMacSpaceSwitcher', () => {
     expect(lightCss).toContain('html[data-theme="light"] .remote-desktop-macos-space-switcher');
     expect(lightCss).toContain('html[data-theme="light"] .remote-desktop-macos-space-btn:is(:active, .is-key-pressed):not(:disabled)');
 
+    expect(darkCss).toMatch(/\.remote-desktop-toolbar\s+\.remote-desktop-macos-space-switcher\.is-toolbar\s*\{[^}]*position:\s*static/);
+    expect(darkCss).toMatch(/\.remote-desktop-toolbar\s+\.remote-desktop-macos-space-switcher\.is-toolbar\s*\{[^}]*backdrop-filter:\s*none/);
+    expect(darkCss).toMatch(/\.remote-desktop-toolbar\s+\.remote-desktop-macos-space-switcher\.is-toolbar\s*\{[^}]*opacity:\s*1/);
+    expect(darkCss).toMatch(/\.remote-desktop-toolbar\s+\.remote-desktop-macos-space-switcher\.is-toolbar\s*\{[^}]*min-height:\s*28px/);
+    expect(darkCss).toMatch(/\.remote-desktop-toolbar\s+\.remote-desktop-macos-space-switcher\.is-toolbar\s*\{[^}]*border-radius:\s*8px/);
+    expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.remote-desktop-toolbar\s+\.remote-desktop-macos-space-switcher\.is-toolbar\s*\{[^}]*backdrop-filter:\s*none/);
+    expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.remote-desktop-toolbar\s+\.remote-desktop-macos-space-switcher\.is-toolbar\s*\{[^}]*opacity:\s*1/);
+    expect(lightCss).toContain('.remote-desktop-macos-space-switcher:not(.is-toolbar),');
+
     for (const locale of LOCALES) {
       const json = JSON.parse(readFileSync(resolve(WEB_ROOT, `src/i18n/locales/${locale}.json`), 'utf8')) as {
         remote_desktop?: Record<string, string>;
@@ -278,6 +353,127 @@ describe('RemoteDesktopMacSpaceSwitcher', () => {
             metrics.pillRight,
             `theme=${theme} reducedMotion=${reducedMotion} pill must stay left of keyboard trigger`,
           ).toBeLessThan(metrics.kbLeft);
+          await context.close();
+        }
+      }
+    } finally {
+      await browser.close();
+    }
+  });
+
+  it('stays visible, static, crisp, and non-overlapping in the desktop primary toolbar across wide, narrow, and coarse-pointer viewports in real Chromium', async (ctx) => {
+    const { chromium } = await import('playwright-core');
+    const executablePath = chromium.executablePath();
+    if (!executablePath || !existsSync(executablePath)) {
+      ctx.skip();
+      return;
+    }
+    const browser = await chromium.launch({ executablePath, headless: true });
+    try {
+      const darkCss = readFileSync(resolve(WEB_ROOT, 'src/styles.css'), 'utf8');
+      const lightCss = readFileSync(resolve(WEB_ROOT, 'src/styles-light.css'), 'utf8');
+      const cases = [
+        { label: 'wide-desktop', width: 1280, height: 800, hasTouch: false, isMobile: false, narrow: false },
+        { label: 'narrow-desktop', width: 640, height: 700, hasTouch: false, isMobile: false, narrow: true },
+        { label: 'coarse-desktop', width: 1024, height: 768, hasTouch: true, isMobile: true, narrow: false },
+      ] as const;
+
+      for (const theme of ['dark', 'light'] as const) {
+        for (const vc of cases) {
+          const context = await browser.newContext({
+            viewport: { width: vc.width, height: vc.height },
+            hasTouch: vc.hasTouch,
+            isMobile: vc.isMobile,
+          });
+          const page = await context.newPage();
+          await page.setContent(`<!doctype html>
+            <html data-theme="${theme}">
+              <head><style>${darkCss}\n${lightCss}</style></head>
+              <body style="margin:0">
+                <section class="remote-desktop-panel" style="display:flex;flex-direction:column;width:100vw;height:100vh;">
+                  <div class="remote-desktop-toolbar-shell">
+                    <div class="remote-desktop-toolbar">
+                      <div class="remote-desktop-toolbar-primary">
+                        <div class="remote-desktop-display-tabs" role="tablist">
+                          <button type="button" role="tab" aria-selected="true">Display 1</button>
+                        </div>
+                        <div class="remote-desktop-macos-space-switcher remote-desktop-pointer-overlay is-toolbar" data-testid="switcher" data-placement="toolbar" role="group">
+                          <button type="button" class="remote-desktop-macos-space-btn" data-space-direction="prev"></button>
+                          <span class="remote-desktop-macos-space-divider" aria-hidden="true"></span>
+                          <button type="button" class="remote-desktop-macos-space-btn" data-space-direction="next"></button>
+                        </div>
+                        <div class="remote-desktop-mode-switch" role="group">
+                          <button type="button" aria-pressed="false">View</button>
+                          <button type="button" aria-pressed="true">Control</button>
+                        </div>
+                      </div>
+                      <button type="button" class="remote-desktop-tools-trigger" data-testid="tools-trigger">···</button>
+                      <div class="remote-desktop-toolbar-secondary" data-testid="secondary">
+                        <button type="button">Audio</button>
+                      </div>
+                    </div>
+                  </div>
+                  <div class="remote-desktop-stage" data-testid="stage" style="position:relative;flex:1 1 auto;"></div>
+                </section>
+              </body>
+            </html>`);
+
+          const metrics = await page.evaluate(() => {
+            const toolbar = document.querySelector('.remote-desktop-toolbar')!;
+            const toolbarRect = toolbar.getBoundingClientRect();
+            const primary = document.querySelector('.remote-desktop-toolbar-primary')!;
+            const modeSwitch = document.querySelector('.remote-desktop-mode-switch')!;
+            const modeRect = modeSwitch.getBoundingClientRect();
+            const secondary = document.querySelector('[data-testid="secondary"]')!;
+            const toolsTrigger = document.querySelector('[data-testid="tools-trigger"]')!;
+            const stage = document.querySelector('[data-testid="stage"]')!.getBoundingClientRect();
+            const switcher = document.querySelector('[data-testid="switcher"]')!;
+            const switcherRect = switcher.getBoundingClientRect();
+            const btn = switcher.querySelector('.remote-desktop-macos-space-btn')!;
+            const btnRect = btn.getBoundingClientRect();
+            const style = getComputedStyle(switcher);
+            const secondaryStyle = getComputedStyle(secondary);
+            const triggerStyle = getComputedStyle(toolsTrigger);
+            return {
+              inPrimary: primary.contains(switcher),
+              inSecondary: secondary.contains(switcher),
+              position: style.position,
+              opacity: style.opacity,
+              backdropFilter: style.backdropFilter,
+              switcherRect: {
+                top: switcherRect.top,
+                bottom: switcherRect.bottom,
+                left: switcherRect.left,
+                right: switcherRect.right,
+                width: switcherRect.width,
+                height: switcherRect.height,
+              },
+              btnHeight: btnRect.height,
+              modeHeight: modeRect.height,
+              toolbarRect: { top: toolbarRect.top, bottom: toolbarRect.bottom },
+              stageTop: stage.top,
+              secondaryDisplay: secondaryStyle.display,
+              triggerDisplay: triggerStyle.display,
+            };
+          });
+
+          const tag = `theme=${theme} viewport=${vc.label}`;
+          expect(metrics.inPrimary, tag).toBe(true);
+          expect(metrics.inSecondary, tag).toBe(false);
+          expect(metrics.position, tag).toBe('static');
+          expect(metrics.opacity, tag).toBe('1');
+          expect(metrics.backdropFilter, tag).toBe('none');
+          expect(metrics.switcherRect.width, tag).toBeGreaterThan(0);
+          expect(metrics.switcherRect.height, tag).toBeGreaterThan(0);
+          expect(Math.abs(metrics.switcherRect.height - metrics.modeHeight), `${tag} height matches sibling group`).toBeLessThanOrEqual(2);
+          expect(Math.abs(metrics.btnHeight - 28), `${tag} button height stays 28px`).toBeLessThanOrEqual(2);
+          expect(metrics.switcherRect.top, tag).toBeGreaterThanOrEqual(metrics.toolbarRect.top - 1);
+          expect(metrics.switcherRect.bottom, tag).toBeLessThanOrEqual(metrics.toolbarRect.bottom + 1);
+          expect(metrics.switcherRect.bottom, `${tag} must not overlap stage`).toBeLessThanOrEqual(metrics.stageTop + 0.5);
+          if (vc.narrow) {
+            expect(metrics.secondaryDisplay, tag).toBe('none');
+            expect(metrics.triggerDisplay, tag).not.toBe('none');
+          }
           await context.close();
         }
       }
