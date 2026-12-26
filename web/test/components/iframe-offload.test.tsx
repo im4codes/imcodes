@@ -16,6 +16,7 @@ const mocks = vi.hoisted(() => ({
   subscribeLocalTcpTunnelClosed: vi.fn(() => () => {}),
   requestLocalTcpTunnelTicket: vi.fn(async () => ({ ticket: 'tkt', expiresAt: Date.now() + 60_000 })),
   loadOnlyOfficeScript: vi.fn<() => Promise<void>>(),
+  releaseCloudDocEditorSession: vi.fn(async () => {}),
   docxRenderAsync: vi.fn(async (_data: ArrayBuffer, body: HTMLElement) => {
     body.innerHTML = '<p>Cached DOCX body</p>';
   }),
@@ -48,6 +49,7 @@ vi.mock('../../src/api.js', async (importOriginal) => {
     ...actual,
     buildLocalTcpTunnelWsUrl: () => 'wss://im.example/ws/tunnel',
     requestLocalTcpTunnelTicket: (...args: unknown[]) => mocks.requestLocalTcpTunnelTicket(...args),
+    releaseCloudDocEditorSession: (...args: unknown[]) => mocks.releaseCloudDocEditorSession(...args as [string, string, boolean?]),
   };
 });
 
@@ -291,7 +293,7 @@ describe('FloatingPanel minimize iframe offload & fast resume', () => {
     expect(configFetches).toBe(1);
   });
 
-  it('triggers best-effort Collabora Action_Save before offloading dirty iframe and remounts cleanly on restore', async () => {
+  it('awaits Collabora Action_Save_Resp before offloading dirty iframe, keeps write lock if unmounted mid-save, and restores viewport', async () => {
     const submitSpy = vi.spyOn(HTMLFormElement.prototype, 'submit').mockImplementation(() => {});
     const postMessageSpy = vi.fn();
     let configFetches = 0;
@@ -314,6 +316,31 @@ describe('FloatingPanel minimize iframe offload & fast resume', () => {
       collaboraUrl: 'https://im.example.com/collabora/browser/abc/cool.html?WOPISrc=https%3A%2F%2Fim.example.com%2Fapi%2Fwopi%2Ffiles%2Fcd_cdoc_c1',
     };
 
+    const extractLastOpId = (): string | null => {
+      for (let i = postMessageSpy.mock.calls.length - 1; i >= 0; i -= 1) {
+        const raw = postMessageSpy.mock.calls[i]?.[0];
+        if (typeof raw !== 'string') continue;
+        try {
+          const parsed = JSON.parse(raw) as { MessageId?: string; Values?: { ExtendedData?: string } };
+          if (parsed.MessageId === 'Action_Save' && parsed.Values?.ExtendedData) {
+            const match = parsed.Values.ExtendedData.match(/imcodesOpId=([^\s;&]+)/);
+            if (match?.[1]) return match[1];
+          }
+        } catch { /* ignore */ }
+      }
+      return null;
+    };
+
+    const extractLastCaptureReqId = (): string | null => {
+      for (let i = postMessageSpy.mock.calls.length - 1; i >= 0; i -= 1) {
+        const msg = postMessageSpy.mock.calls[i]?.[0] as { type?: string; requestId?: string } | undefined;
+        if (msg?.type === 'imcodes_capture_viewport' && typeof msg.requestId === 'string') {
+          return msg.requestId;
+        }
+      }
+      return null;
+    };
+
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
       if (String(input).includes('/onlyoffice/config')) {
         configFetches += 1;
@@ -330,22 +357,24 @@ describe('FloatingPanel minimize iframe offload & fast resume', () => {
     const { FloatingPanel } = await import('../../src/components/FloatingPanel.js');
     const { default: OfficePreview } = await import('../../src/components/OfficePreview.js');
 
-    const view = render(
-      <FloatingPanel id="cloud-docs" title="Collab.docx" onClose={() => {}} minimized={false}>
+    const renderPanel = (minimized: boolean) => (
+      <FloatingPanel id="cloud-docs" title="Collab.docx" onClose={() => {}} minimized={minimized}>
         <OfficePreview
           cloudDocId="cdoc_c1"
           path="Collab.docx"
           mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
         />
-      </FloatingPanel>,
+      </FloatingPanel>
     );
+
+    const view = render(renderPanel(false));
 
     const iframe = await waitFor(() => view.getByTestId('collabora-wopi-iframe') as HTMLIFrameElement);
     await waitFor(() => expect(submitSpy).toHaveBeenCalledTimes(1));
     const fakeWindow = { postMessage: postMessageSpy } as unknown as Window;
     Object.defineProperty(iframe, 'contentWindow', { configurable: true, value: fakeWindow });
 
-    // Signal Collabora ready & dirty state (after Collabora effect attached listeners)
+    // Signal Collabora ready & dirty state
     window.dispatchEvent(new MessageEvent('message', {
       origin: 'https://im.example.com',
       source: fakeWindow,
@@ -357,36 +386,488 @@ describe('FloatingPanel minimize iframe offload & fast resume', () => {
       data: JSON.stringify({ MessageId: 'Doc_ModifiedStatus', Values: { Modified: true } }),
     }));
 
-    // Minimize -> fires Action_Save before detaching iframe
-    view.rerender(
-      <FloatingPanel id="cloud-docs" title="Collab.docx" onClose={() => {}} minimized={true}>
-        <OfficePreview
-          cloudDocId="cdoc_c1"
-          path="Collab.docx"
-          mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-        />
-      </FloatingPanel>,
-    );
-    expect(view.queryByTestId('collabora-wopi-iframe')).toBeNull();
-    expect(view.getByTestId('office-preview-offloaded')).not.toBeNull();
-    const sentSave = postMessageSpy.mock.calls.some(([msg]) => (
-      typeof msg === 'string' && msg.includes('"Action_Save"')
-    ));
-    expect(sentSave).toBe(true);
+    // 1. Minimize -> sends Action_Save and keeps iframe mounted while save is pending
+    view.rerender(renderPanel(true));
+    await waitFor(() => expect(extractLastOpId()).not.toBeNull());
+    const opId1 = extractLastOpId()!;
+    expect(view.queryByTestId('collabora-wopi-iframe')).not.toBeNull();
+    expect(view.queryByTestId('office-preview-offloaded')).toBeNull();
 
-    // Restore -> remounts Collabora iframe using cached config without refetching
-    view.rerender(
-      <FloatingPanel id="cloud-docs" title="Collab.docx" onClose={() => {}} minimized={false}>
-        <OfficePreview
-          cloudDocId="cdoc_c1"
-          path="Collab.docx"
-          mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-        />
-      </FloatingPanel>,
-    );
-    await waitFor(() => expect(view.getByTestId('collabora-wopi-iframe')).not.toBeNull());
+    // 2. Rapid restore while save is pending -> late Action_Save_Resp(true) must NOT offload restored editor
+    view.rerender(renderPanel(false));
+    window.dispatchEvent(new MessageEvent('message', {
+      origin: 'https://im.example.com',
+      source: fakeWindow,
+      data: JSON.stringify({
+        MessageId: 'Action_Save_Resp',
+        Values: { success: true, ExtendedData: `imcodesOpId=${opId1}` },
+      }),
+    }));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(view.queryByTestId('collabora-wopi-iframe')).not.toBeNull();
+    expect(view.queryByTestId('office-preview-offloaded')).toBeNull();
+    expect(submitSpy).toHaveBeenCalledTimes(1);
+
+    // 3. Re-minimize and reply success=false -> iframe stays mounted (unsaved edits preserved)
+    postMessageSpy.mockClear();
+    view.rerender(renderPanel(true));
+    await waitFor(() => expect(extractLastOpId()).not.toBeNull());
+    const opId2 = extractLastOpId()!;
+    window.dispatchEvent(new MessageEvent('message', {
+      origin: 'https://im.example.com',
+      source: fakeWindow,
+      data: JSON.stringify({
+        MessageId: 'Action_Save_Resp',
+        Values: { success: false, ExtendedData: `imcodesOpId=${opId2}` },
+      }),
+    }));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(view.queryByTestId('collabora-wopi-iframe')).not.toBeNull();
+    expect(view.queryByTestId('office-preview-offloaded')).toBeNull();
+
+    // 4. Restore then minimize again and confirm save success=true -> captures viewport and offloads
+    view.rerender(renderPanel(false));
+    postMessageSpy.mockClear();
+    view.rerender(renderPanel(true));
+    await waitFor(() => expect(extractLastOpId()).not.toBeNull());
+    const opId3 = extractLastOpId()!;
+    window.dispatchEvent(new MessageEvent('message', {
+      origin: 'https://im.example.com',
+      source: fakeWindow,
+      data: JSON.stringify({
+        MessageId: 'Action_Save_Resp',
+        Values: { success: true, ExtendedData: `imcodesOpId=${opId3}` },
+      }),
+    }));
+    await waitFor(() => expect(extractLastCaptureReqId()).not.toBeNull());
+    const captureReqId = extractLastCaptureReqId()!;
+    expect(view.queryByTestId('collabora-wopi-iframe')).not.toBeNull();
+    window.dispatchEvent(new MessageEvent('message', {
+      origin: 'https://im.example.com',
+      source: fakeWindow,
+      data: {
+        type: 'imcodes_viewport_snapshot',
+        requestId: captureReqId,
+        snapshot: { scrollTop: 420, scrollLeft: 0, pageIndex: 3, zoomPercent: 125 },
+      },
+    }));
+    await waitFor(() => expect(view.queryByTestId('collabora-wopi-iframe')).toBeNull());
+    expect(view.getByTestId('office-preview-offloaded')).not.toBeNull();
+
+    // 5. Restore with valid token -> zero config refetch, mounts new iframe, sends imcodes_restore_viewport on ready
+    postMessageSpy.mockClear();
+    view.rerender(renderPanel(false));
+    const restoredIframe = await waitFor(() => view.getByTestId('collabora-wopi-iframe') as HTMLIFrameElement);
     expect(configFetches).toBe(1);
     expect(submitSpy).toHaveBeenCalledTimes(2);
+    const restoredWindow = { postMessage: postMessageSpy } as unknown as Window;
+    Object.defineProperty(restoredIframe, 'contentWindow', { configurable: true, value: restoredWindow });
+    window.dispatchEvent(new MessageEvent('message', {
+      origin: 'https://im.example.com',
+      source: restoredWindow,
+      data: JSON.stringify({ MessageId: 'App_LoadingStatus', Values: { Status: 'Document_Loaded' } }),
+    }));
+    await waitFor(() => {
+      const restoreMsg = postMessageSpy.mock.calls.find(([msg]) => (
+        msg && typeof msg === 'object' && (msg as { type?: string }).type === 'imcodes_restore_viewport'
+      ));
+      expect(restoreMsg).toBeTruthy();
+      expect((restoreMsg?.[0] as { snapshot?: { scrollTop?: number; pageIndex?: number; zoomPercent?: number } }).snapshot).toMatchObject({
+        scrollTop: 420,
+        pageIndex: 3,
+        zoomPercent: 125,
+      });
+    });
+
+    // 6. Unmounting while Collabora save handoff is pending releases session with collaboraSaving=true
+    window.dispatchEvent(new MessageEvent('message', {
+      origin: 'https://im.example.com',
+      source: restoredWindow,
+      data: JSON.stringify({ MessageId: 'Doc_ModifiedStatus', Values: { Modified: true } }),
+    }));
+    postMessageSpy.mockClear();
+    view.rerender(renderPanel(true));
+    await waitFor(() => expect(extractLastOpId()).not.toBeNull());
+    view.unmount();
+    expect(mocks.releaseCloudDocEditorSession).toHaveBeenCalledWith('cdoc_c1', 'sess-collab-1', true);
+  });
+
+  it('awaits Collabora Action_Save_Resp for remote files (serverId) before offloading dirty iframe', async () => {
+    const submitSpy = vi.spyOn(HTMLFormElement.prototype, 'submit').mockImplementation(() => {});
+    const postMessageSpy = vi.fn();
+    const remotePayload = {
+      enabled: true,
+      engine: 'collabora' as const,
+      role: 'editor',
+      allowDownload: true,
+      canManageShare: false,
+      isOwner: false,
+      mode: 'edit' as const,
+      publicUrl: 'https://im.example.com/collabora',
+      fileUrl: '/api/onlyoffice/file/tok',
+      fileType: 'docx',
+      documentType: 'word',
+      wopiSrc: 'https://im.example.com/api/wopi/files/rf_1',
+      wopiAccessToken: 'remote-wopi-1',
+      wopiAccessTokenTtl: Date.now() + 3600_000,
+      collaboraUrl: 'https://im.example.com/collabora/browser/abc/cool.html?WOPISrc=https%3A%2F%2Fim.example.com%2Fapi%2Fwopi%2Ffiles%2Frf_1',
+    };
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).includes('/onlyoffice/config')) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify(remotePayload),
+          json: async () => remotePayload,
+        };
+      }
+      return { ok: false, status: 404, text: async () => '' };
+    }));
+
+    const { FloatingPanel } = await import('../../src/components/FloatingPanel.js');
+    const { default: OfficePreview } = await import('../../src/components/OfficePreview.js');
+
+    const renderPanel = (minimized: boolean) => (
+      <FloatingPanel id="remote-doc" title="Remote.docx" onClose={() => {}} minimized={minimized}>
+        <OfficePreview
+          serverId="srv-1"
+          path="/docs/Remote.docx"
+          mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        />
+      </FloatingPanel>
+    );
+
+    const view = render(renderPanel(false));
+    const iframe = await waitFor(() => view.getByTestId('collabora-wopi-iframe') as HTMLIFrameElement);
+    await waitFor(() => expect(submitSpy).toHaveBeenCalledTimes(1));
+    const fakeWindow = { postMessage: postMessageSpy } as unknown as Window;
+    Object.defineProperty(iframe, 'contentWindow', { configurable: true, value: fakeWindow });
+
+    window.dispatchEvent(new MessageEvent('message', {
+      origin: 'https://im.example.com',
+      source: fakeWindow,
+      data: JSON.stringify({ MessageId: 'App_LoadingStatus', Values: { Status: 'Document_Loaded' } }),
+    }));
+    window.dispatchEvent(new MessageEvent('message', {
+      origin: 'https://im.example.com',
+      source: fakeWindow,
+      data: JSON.stringify({ MessageId: 'Doc_ModifiedStatus', Values: { Modified: true } }),
+    }));
+
+    view.rerender(renderPanel(true));
+    let opId: string | null = null;
+    await waitFor(() => {
+      for (let i = postMessageSpy.mock.calls.length - 1; i >= 0; i -= 1) {
+        const raw = postMessageSpy.mock.calls[i]?.[0];
+        if (typeof raw !== 'string') continue;
+        const parsed = JSON.parse(raw) as { MessageId?: string; Values?: { ExtendedData?: string } };
+        if (parsed.MessageId === 'Action_Save' && parsed.Values?.ExtendedData) {
+          opId = parsed.Values.ExtendedData.match(/imcodesOpId=([^\s;&]+)/)?.[1] ?? null;
+          if (opId) break;
+        }
+      }
+      expect(opId).not.toBeNull();
+    });
+    expect(view.queryByTestId('collabora-wopi-iframe')).not.toBeNull();
+
+    window.dispatchEvent(new MessageEvent('message', {
+      origin: 'https://im.example.com',
+      source: fakeWindow,
+      data: JSON.stringify({
+        MessageId: 'Action_Save_Resp',
+        Values: { success: true, ExtendedData: `imcodesOpId=${opId}` },
+      }),
+    }));
+    await waitFor(() => expect(view.queryByTestId('collabora-wopi-iframe')).toBeNull());
+    expect(view.getByTestId('office-preview-offloaded')).not.toBeNull();
+  });
+
+  it('keeps dirty ONLYOFFICE editor mounted until clean, captures viewport, and restores viewport on active slot remount', async () => {
+    const destroySpy = vi.fn();
+    let capturedEvents: {
+      onDocumentReady?: () => void;
+      onDocumentStateChange?: (evt: { data: boolean }) => void;
+    } | null = null;
+    let instanceCount = 0;
+
+    class FakeDocEditor {
+      constructor(_id: string, cfg: Record<string, unknown>) {
+        instanceCount += 1;
+        capturedEvents = (cfg.events as typeof capturedEvents) ?? null;
+      }
+      destroyEditor = destroySpy;
+    }
+    (window as unknown as { DocsAPI: { DocEditor: typeof FakeDocEditor } }).DocsAPI = {
+      DocEditor: FakeDocEditor,
+    };
+
+    const ooPayload = {
+      enabled: true,
+      engine: 'onlyoffice' as const,
+      mode: 'edit' as const,
+      allowDownload: true,
+      publicUrl: 'https://docs.example.com/onlyoffice',
+      scriptUrl: 'https://docs.example.com/onlyoffice/web-apps/apps/api/documents/api.js',
+      fileUrl: 'https://docs.example.com/sheet.xlsx',
+      config: { document: { fileType: 'xlsx', title: 'Sheet.xlsx', key: 'oo-vp-1' } },
+    };
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).includes('/onlyoffice/config')) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify(ooPayload),
+          json: async () => ooPayload,
+        };
+      }
+      return { ok: false, status: 404, text: async () => '' };
+    }));
+
+    const { FloatingPanel } = await import('../../src/components/FloatingPanel.js');
+    const { default: OfficePreview } = await import('../../src/components/OfficePreview.js');
+
+    const renderPanel = (minimized: boolean) => (
+      <FloatingPanel id="oo-dirty" title="Sheet.xlsx" onClose={() => {}} minimized={minimized}>
+        <OfficePreview
+          cloudDocId="cdoc_oo_dirty"
+          path="Sheet.xlsx"
+          mimeType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        />
+      </FloatingPanel>
+    );
+
+    const view = render(renderPanel(false));
+    await waitFor(() => expect(instanceCount).toBe(1));
+    capturedEvents!.onDocumentReady?.();
+
+    // Attach fake plugin iframe inside slot root for viewport capture/restore
+    const slotRoot = view.getByTestId('office-preview-slot-active');
+    const pluginFrame1 = document.createElement('iframe');
+    const pluginPost1 = vi.fn();
+    const pluginWin1 = { postMessage: pluginPost1 } as unknown as Window;
+    Object.defineProperty(pluginFrame1, 'contentWindow', { configurable: true, value: pluginWin1 });
+    slotRoot.appendChild(pluginFrame1);
+
+    let channelToken1 = '';
+    let editorGen1 = 0;
+    pluginPost1.mockImplementation((msg: { type?: string; channelToken?: string; editorGeneration?: number }) => {
+      if (msg?.type === 'oo_live_bind' && typeof msg.channelToken === 'string') {
+        channelToken1 = msg.channelToken;
+        editorGen1 = msg.editorGeneration ?? 0;
+      }
+    });
+    window.dispatchEvent(new MessageEvent('message', {
+      origin: window.location.origin,
+      source: pluginWin1,
+      data: { type: 'oo_live_hello', documentKey: 'oo-vp-1' },
+    }));
+    expect(channelToken1).not.toBe('');
+    window.dispatchEvent(new MessageEvent('message', {
+      origin: window.location.origin,
+      source: pluginWin1,
+      data: { type: 'oo_live_ready', channelToken: channelToken1, editorGeneration: editorGen1, documentKey: 'oo-vp-1' },
+    }));
+
+    // Mark dirty -> minimize must NOT destroy editor
+    capturedEvents!.onDocumentStateChange?.({ data: true });
+    view.rerender(renderPanel(true));
+    expect(destroySpy).not.toHaveBeenCalled();
+    expect(view.queryByTestId('onlyoffice-editor-holder')).not.toBeNull();
+
+    // Mark clean (changes sent to Document Server) while minimized -> captures viewport & destroys
+    pluginPost1.mockClear();
+    capturedEvents!.onDocumentStateChange?.({ data: false });
+    let captureReqId = '';
+    await waitFor(() => {
+      const capCall = pluginPost1.mock.calls.find(([msg]) => (
+        msg && typeof msg === 'object' && (msg as { type?: string }).type === 'oo_live_capture_viewport'
+      ));
+      expect(capCall).toBeTruthy();
+      captureReqId = (capCall?.[0] as { requestId: string }).requestId;
+    });
+    window.dispatchEvent(new MessageEvent('message', {
+      origin: window.location.origin,
+      source: pluginWin1,
+      data: {
+        type: 'oo_live_viewport_snapshot',
+        channelToken: channelToken1,
+        editorGeneration: editorGen1,
+        requestId: captureReqId,
+        snapshot: { sheetName: 'Q4', cellRef: 'B7', zoomPercent: 140 },
+      },
+    }));
+    await waitFor(() => expect(destroySpy).toHaveBeenCalledTimes(1));
+    expect(view.getByTestId('office-preview-offloaded')).not.toBeNull();
+
+    // Restore -> remounts active slot and restores viewport once plugin is ready
+    view.rerender(renderPanel(false));
+    await waitFor(() => expect(instanceCount).toBe(2));
+    const slotRoot2 = view.getByTestId('office-preview-slot-active');
+    const pluginFrame2 = document.createElement('iframe');
+    const pluginPost2 = vi.fn();
+    const pluginWin2 = { postMessage: pluginPost2 } as unknown as Window;
+    Object.defineProperty(pluginFrame2, 'contentWindow', { configurable: true, value: pluginWin2 });
+    slotRoot2.appendChild(pluginFrame2);
+    let channelToken2 = '';
+    let editorGen2 = 0;
+    pluginPost2.mockImplementation((msg: { type?: string; channelToken?: string; editorGeneration?: number }) => {
+      if (msg?.type === 'oo_live_bind' && typeof msg.channelToken === 'string') {
+        channelToken2 = msg.channelToken;
+        editorGen2 = msg.editorGeneration ?? 0;
+      }
+    });
+    capturedEvents!.onDocumentReady?.();
+    window.dispatchEvent(new MessageEvent('message', {
+      origin: window.location.origin,
+      source: pluginWin2,
+      data: { type: 'oo_live_hello', documentKey: 'oo-vp-1' },
+    }));
+    window.dispatchEvent(new MessageEvent('message', {
+      origin: window.location.origin,
+      source: pluginWin2,
+      data: { type: 'oo_live_ready', channelToken: channelToken2, editorGeneration: editorGen2, documentKey: 'oo-vp-1' },
+    }));
+    await waitFor(() => {
+      const resCall = pluginPost2.mock.calls.find(([msg]) => (
+        msg && typeof msg === 'object' && (msg as { type?: string }).type === 'oo_live_restore_viewport'
+      ));
+      expect(resCall).toBeTruthy();
+      expect((resCall?.[0] as { snapshot?: Record<string, unknown> }).snapshot).toMatchObject({
+        sheetName: 'Q4',
+        cellRef: 'B7',
+        zoomPercent: 140,
+      });
+    });
+  });
+
+  it('refreshes expired Collabora WOPI token before remounting and does not mount if re-minimized mid-refresh', async () => {
+    const submittedTokens: string[] = [];
+    const submitSpy = vi.spyOn(HTMLFormElement.prototype, 'submit').mockImplementation(function (this: HTMLFormElement) {
+      const input = this.querySelector('input[name="access_token"]') as HTMLInputElement | null;
+      submittedTokens.push(input?.value ?? '');
+    });
+
+    const basePayload = {
+      enabled: true,
+      engine: 'collabora' as const,
+      role: 'editor',
+      allowDownload: true,
+      canManageShare: true,
+      isOwner: true,
+      mode: 'edit' as const,
+      publicUrl: 'https://im.example.com/collabora',
+      fileUrl: '/api/cloud-docs/onlyoffice/file/tok',
+      fileType: 'docx',
+      documentType: 'word',
+      editorSessionToken: 'sess-wopi-1',
+      wopiSrc: 'https://im.example.com/api/wopi/files/cd_cdoc_ttl',
+      collaboraUrl: 'https://im.example.com/collabora/browser/abc/cool.html?WOPISrc=https%3A%2F%2Fim.example.com%2Fapi%2Fwopi%2Ffiles%2Fcd_cdoc_ttl',
+    };
+
+    let configFetches = 0;
+    let resolveDelayedFetch: ((payload: Record<string, unknown>) => void) | null = null;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (!String(input).includes('/onlyoffice/config')) {
+        return { ok: false, status: 404, text: async () => '' };
+      }
+      configFetches += 1;
+      if (configFetches === 1) {
+        const payload = { ...basePayload, wopiAccessToken: 'token-1', wopiAccessTokenTtl: Date.now() - 1_000 };
+        return { ok: true, status: 200, text: async () => JSON.stringify(payload), json: async () => payload };
+      }
+      if (configFetches === 2) {
+        const payload = { ...basePayload, wopiAccessToken: 'token-2', wopiAccessTokenTtl: Date.now() + 3600_000, editorSessionToken: 'sess-wopi-2' };
+        return { ok: true, status: 200, text: async () => JSON.stringify(payload), json: async () => payload };
+      }
+      const delayed = await new Promise<Record<string, unknown>>((resolve) => {
+        resolveDelayedFetch = resolve;
+      });
+      return { ok: true, status: 200, text: async () => JSON.stringify(delayed), json: async () => delayed };
+    }));
+
+    const { FloatingPanel } = await import('../../src/components/FloatingPanel.js');
+    const { default: OfficePreview } = await import('../../src/components/OfficePreview.js');
+
+    const renderPanel = (minimized: boolean) => (
+      <FloatingPanel id="cloud-ttl" title="TTL.docx" onClose={() => {}} minimized={minimized}>
+        <OfficePreview
+          cloudDocId="cdoc_ttl"
+          path="TTL.docx"
+          mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        />
+      </FloatingPanel>
+    );
+
+    const view = render(renderPanel(false));
+    await waitFor(() => expect(submitSpy).toHaveBeenCalledTimes(1));
+    expect(submittedTokens).toEqual(['token-1']);
+
+    // Minimize clean doc (not yet ready -> immediate offload)
+    view.rerender(renderPanel(true));
+    await waitFor(() => expect(view.getByTestId('office-preview-offloaded')).not.toBeNull());
+
+    // Restore with expired token-1 -> MUST refresh and submit token-2 (never token-1 again)
+    view.rerender(renderPanel(false));
+    await waitFor(() => expect(submitSpy).toHaveBeenCalledTimes(2));
+    expect(configFetches).toBe(2);
+    expect(submittedTokens).toEqual(['token-1', 'token-2']);
+
+    // Minimize again with valid token-2, then simulate token expiring via mock clock isn't needed:
+    // test valid token-2 restore first -> zero extra config fetch
+    view.rerender(renderPanel(true));
+    await waitFor(() => expect(view.getByTestId('office-preview-offloaded')).not.toBeNull());
+    view.rerender(renderPanel(false));
+    await waitFor(() => expect(submitSpy).toHaveBeenCalledTimes(3));
+    expect(configFetches).toBe(2);
+    expect(submittedTokens).toEqual(['token-1', 'token-2', 'token-2']);
+
+    // Now test re-minimizing while refresh is in flight using a fresh document whose token is already expired
+    view.unmount();
+    configFetches = 2; // next fetch hits delayed branch (configFetches === 3)
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(1_000_000);
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (!String(input).includes('/onlyoffice/config')) {
+        return { ok: false, status: 404, text: async () => '' };
+      }
+      configFetches += 1;
+      if (configFetches === 3) {
+        const payload = { ...basePayload, wopiAccessToken: 'expired-a', wopiAccessTokenTtl: 1_000_000 + 10_000 };
+        return { ok: true, status: 200, text: async () => JSON.stringify(payload), json: async () => payload };
+      }
+      const delayed = await new Promise<Record<string, unknown>>((resolve) => {
+        resolveDelayedFetch = resolve;
+      });
+      return { ok: true, status: 200, text: async () => JSON.stringify(delayed), json: async () => delayed };
+    }));
+    submittedTokens.length = 0;
+    submitSpy.mockClear();
+
+    const view2 = render(renderPanel(false));
+    await waitFor(() => expect(submitSpy).toHaveBeenCalledTimes(1));
+    expect(submittedTokens).toEqual(['expired-a']);
+    view2.rerender(renderPanel(true));
+    await waitFor(() => expect(view2.getByTestId('office-preview-offloaded')).not.toBeNull());
+
+    // Advance clock past TTL skew -> restore triggers delayed fetch
+    nowSpy.mockReturnValue(1_000_000 + 1_000);
+    view2.rerender(renderPanel(false));
+    await waitFor(() => expect(resolveDelayedFetch).not.toBeNull());
+    // Re-minimize while refresh is still in flight
+    view2.rerender(renderPanel(true));
+    resolveDelayedFetch!({ ...basePayload, wopiAccessToken: 'fresh-b', wopiAccessTokenTtl: 1_000_000 + 3600_000 });
+    await waitFor(() => expect(view2.getByTestId('office-preview-offloaded')).not.toBeNull());
+    expect(view2.queryByTestId('collabora-wopi-iframe')).toBeNull();
+    expect(submitSpy).toHaveBeenCalledTimes(1);
+
+    // Final restore mounts cached fresh-b with ZERO extra fetch
+    view2.rerender(renderPanel(false));
+    await waitFor(() => expect(submitSpy).toHaveBeenCalledTimes(2));
+    expect(configFetches).toBe(4);
+    expect(submittedTokens).toEqual(['expired-a', 'fresh-b']);
   });
 
   it('offloads local DOCX fallback iframe on minimize and remounts cached srcDoc without re-parsing', async () => {

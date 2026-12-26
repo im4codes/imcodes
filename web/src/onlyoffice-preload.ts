@@ -187,7 +187,7 @@ function mountOnlyOfficePreloadIframe(publicUrl: string): void {
   container.appendChild(iframe);
 }
 
-function removeManagedDomNodes(): void {
+function removeManagedPreloadIframes(): void {
   if (typeof document === 'undefined') return;
   for (const node of document.querySelectorAll('iframe[data-onlyoffice-preload]')) {
     if (node instanceof HTMLIFrameElement) {
@@ -196,6 +196,11 @@ function removeManagedDomNodes(): void {
       node.remove();
     }
   }
+}
+
+function removeManagedDomNodes(): void {
+  if (typeof document === 'undefined') return;
+  removeManagedPreloadIframes();
   for (const node of document.querySelectorAll(
     'link[data-onlyoffice-preconnect], script[data-onlyoffice-src]',
   )) {
@@ -402,10 +407,8 @@ export function resetOnlyOfficePrewarm(opts?: { clearScriptCache?: boolean; remo
   prewarmPromise = null;
   cachedStatus = null;
   preloadedPublicUrls.clear();
-  if (activePreloadTimer !== null && typeof window !== 'undefined') {
-    window.clearTimeout(activePreloadTimer);
-    activePreloadTimer = null;
-  }
+  offloadPreloadIframe();
+  removeManagedPreloadIframes();
   if (opts?.clearScriptCache !== false) {
     invalidateLoaderState();
   } else {
@@ -414,7 +417,5 @@ export function resetOnlyOfficePrewarm(opts?: { clearScriptCache?: boolean; remo
   }
   if (opts?.removeDomNodes !== false) {
     removeManagedDomNodes();
-  } else {
-    activePreloadIframe = null;
   }
 }

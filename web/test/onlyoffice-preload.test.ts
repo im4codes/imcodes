@@ -148,6 +148,41 @@ describe('onlyoffice-preload', () => {
     expect(fReset.getAttribute('src')).toBe('about:blank');
     expect(document.querySelectorAll('iframe[data-onlyoffice-preload]')).toHaveLength(0);
     expect(vi.getTimerCount()).toBe(0);
+
+    // 4. Hung preload iframe + resetOnlyOfficePrewarm({ removeDomNodes: false }) still offloads
+    //    the iframe and clears timers while preserving preconnect link & script tags, and allows
+    //    the next session to prewarm a fresh preload iframe.
+    delete (window as unknown as { DocsAPI?: unknown }).DocsAPI;
+    const pKeepDom = prewarmOnlyOfficeComponents();
+    await tick();
+    const s4 = document.querySelector('script[data-onlyoffice-src]') as HTMLScriptElement | null;
+    (window as unknown as { DocsAPI: { DocEditor: unknown } }).DocsAPI = { DocEditor: class {} };
+    s4?.onload?.(new Event('load'));
+    await pKeepDom;
+    const fKeepDom = document.querySelector('iframe[data-onlyoffice-preload]') as HTMLIFrameElement;
+    expect(fKeepDom).not.toBeNull();
+    expect(document.querySelectorAll('link[data-onlyoffice-preconnect]')).toHaveLength(1);
+    expect(document.querySelectorAll('script[data-onlyoffice-src]')).toHaveLength(1);
+
+    resetOnlyOfficePrewarm({ clearScriptCache: false, removeDomNodes: false });
+    expect(fKeepDom.getAttribute('src')).toBe('about:blank');
+    expect(document.querySelectorAll('iframe[data-onlyoffice-preload]')).toHaveLength(0);
+    expect(document.querySelectorAll('link[data-onlyoffice-preconnect]')).toHaveLength(1);
+    expect(document.querySelectorAll('script[data-onlyoffice-src]')).toHaveLength(1);
+    expect(vi.getTimerCount()).toBe(0);
+
+    const pNextSession = prewarmOnlyOfficeComponents();
+    await tick();
+    const sNext = document.querySelector('script[data-onlyoffice-src]') as HTMLScriptElement | null;
+    expect(sNext).not.toBeNull();
+    (window as unknown as { DocsAPI: { DocEditor: unknown } }).DocsAPI = { DocEditor: class {} };
+    sNext?.onload?.(new Event('load'));
+    await pNextSession;
+    const fNext = document.querySelector('iframe[data-onlyoffice-preload]') as HTMLIFrameElement | null;
+    expect(fNext).not.toBeNull();
+    expect(fNext).not.toBe(fKeepDom);
+    fNext?.onload?.(new Event('load'));
+    expect(document.querySelectorAll('iframe[data-onlyoffice-preload]')).toHaveLength(0);
   });
 
   it('skips DOM injection cleanly when ONLYOFFICE is disabled', async () => {
