@@ -29,7 +29,7 @@ import { useCloudDocsZoomGuardRef } from '../hooks/useCloudDocsZoomGuardRef.js';
 import { HTML_PREVIEW_SANDBOX } from '@shared/html-preview.js';
 import { normalizeOnlyOfficeClientEditorConfig } from '@shared/onlyoffice-service.js';
 import { createSafeHtmlPreviewDocument } from '../util/html-safe-preview.js';
-import { teardownHostIframes, teardownIframeElement, useHostIframesTeardownRef, useIframeTeardownRef } from '../util/iframe-teardown.js';
+import { OFFSCREEN_HIDE_STYLE, teardownHostIframesWithSettled, teardownIframeElement, useHostIframesTeardownRef, useIframeTeardownRef, useImperativeIframeHost } from '../util/iframe-teardown.js';
 import { useFloatingPanelMinimized } from './floating-panel-context.js';
 
 export { loadOnlyOfficeScript };
@@ -744,6 +744,8 @@ export function resolveCollaboraFormAction(collaboraUrl: string, restorePending:
 function OnlyOfficeEditorSlot({
   slot,
   isActive,
+  isRetiring = false,
+  onRetired,
   mode,
   onFallbackLocal,
   onAutoFallbackLocal,
@@ -767,6 +769,8 @@ function OnlyOfficeEditorSlot({
 }: {
   slot: EditorSlotEntry;
   isActive: boolean;
+  isRetiring?: boolean;
+  onRetired?: () => void;
   mode: 'view' | 'edit';
   onFallbackLocal?: () => void;
   onAutoFallbackLocal?: (reason: string) => void;
@@ -793,14 +797,38 @@ function OnlyOfficeEditorSlot({
   const holderIdRef = useRef(`onlyoffice-editor-${Math.random().toString(36).slice(2, 10)}`);
   const collaboraFrameNameRef = useRef(`collabora-frame-${Math.random().toString(36).slice(2, 10)}`);
   const collaboraIframeRef = useRef<HTMLIFrameElement>(null);
-  const collaboraIframeTeardownRef = useIframeTeardownRef(collaboraIframeRef);
+  const collaboraIframeHostRef = useImperativeIframeHost({
+    name: collaboraFrameNameRef.current,
+    title: t('office_preview.collabora_frame_title', 'Collabora Document Editor'),
+    testId: isRetiring
+      ? 'collabora-wopi-iframe-retiring'
+      : (isActive ? 'collabora-wopi-iframe' : 'collabora-wopi-iframe-staging'),
+    allow: 'clipboard-read; clipboard-write; fullscreen',
+    styleText: 'width:100%;height:100%;border:none;display:block;',
+    externalRef: collaboraIframeRef,
+  });
   const collaboraFormRef = useRef<HTMLFormElement>(null);
   const slotRootRef = useRef<HTMLDivElement | null>(null);
   const slotRootTeardownRef = useHostIframesTeardownRef(slotRootRef);
   const editorInstanceRef = useRef<{ destroyEditor?: () => void } | null>(null);
   const editorGenerationRef = useRef(0);
   const isActiveRef = useRef(isActive);
-  isActiveRef.current = isActive;
+  isActiveRef.current = isActive && !isRetiring;
+  const onRetiredRef = useRef(onRetired);
+  onRetiredRef.current = onRetired;
+  const retiringStartedRef = useRef(false);
+  useEffect(() => {
+    if (!isRetiring || retiringStartedRef.current) return;
+    retiringStartedRef.current = true;
+    const dyingInstance = editorInstanceRef.current;
+    editorInstanceRef.current = null;
+    teardownHostIframesWithSettled(slotRootRef.current, () => {
+      if (dyingInstance?.destroyEditor) {
+        try { dyingInstance.destroyEditor(); } catch { /* ignore */ }
+      }
+      onRetiredRef.current?.();
+    });
+  }, [isRetiring]);
   const readyFiredRef = useRef(false);
   const wasPromotedRef = useRef(isActive);
   const onOnlyOfficeOpenedRef = useRef(onOnlyOfficeOpened);
@@ -1259,7 +1287,7 @@ function OnlyOfficeEditorSlot({
   }, [ooConfig]);
 
   useEffect(() => {
-    if (!isCollabora || scriptError) return;
+    if (!isCollabora || isRetiring || scriptError) return;
     const collaboraUrl = ooConfig.collaboraUrl;
     const accessToken = ooConfig.wopiAccessToken;
     if (!collaboraUrl || !accessToken) return;
@@ -1541,7 +1569,7 @@ function OnlyOfficeEditorSlot({
   }, [isCollabora, scriptError, ooConfig.collaboraUrl, ooConfig.wopiAccessToken, ooConfig.wopiAccessTokenTtl, ooConfig.editorSessionToken, resolvedFileType, retryCount, saveCollaboraOnReleaseRef]);
 
   useEffect(() => {
-    if (isCollabora) return;
+    if (isCollabora || isRetiring) return;
     const generation = allocateEditorGenerationRef.current
       ? allocateEditorGenerationRef.current()
       : (editorGenerationRef.current + 1);
@@ -1784,9 +1812,11 @@ function OnlyOfficeEditorSlot({
           throw new Error('DocsAPI.DocEditor is unavailable');
         }
         if (editorInstanceRef.current?.destroyEditor) {
-          teardownHostIframes(slotRootRef.current);
-          try { editorInstanceRef.current.destroyEditor(); } catch { /* ignore */ }
+          const prevInstance = editorInstanceRef.current;
           editorInstanceRef.current = null;
+          teardownHostIframesWithSettled(slotRootRef.current, () => {
+            try { prevInstance.destroyEditor?.(); } catch { /* ignore */ }
+          });
         }
         const rawConfig = ooConfig.config as unknown as Record<string, unknown>;
         const sanitizedConfig = normalizeOnlyOfficeClientEditorConfig(rawConfig, {
@@ -1890,10 +1920,11 @@ function OnlyOfficeEditorSlot({
         );
         createdInstance = instance;
         if (cancelled || disposed || editorGenerationRef.current !== generation) {
-          teardownHostIframes(slotRootRef.current);
-          if (instance?.destroyEditor) {
-            try { instance.destroyEditor(); } catch { /* ignore */ }
-          }
+          teardownHostIframesWithSettled(slotRootRef.current, () => {
+            if (instance?.destroyEditor) {
+              try { instance.destroyEditor(); } catch { /* ignore */ }
+            }
+          });
           return;
         }
         editorInstanceRef.current = instance;
@@ -1928,11 +1959,13 @@ function OnlyOfficeEditorSlot({
         resolve({ applied: false, reason: 'editor_disposed' });
       }
       pendingOoLiveOpsRef.current.clear();
-      teardownHostIframes(slotRootRef.current);
-      if (editorInstanceRef.current?.destroyEditor) {
-        try { editorInstanceRef.current.destroyEditor(); } catch { /* ignore */ }
-        editorInstanceRef.current = null;
-      }
+      const dyingInstance = editorInstanceRef.current;
+      editorInstanceRef.current = null;
+      teardownHostIframesWithSettled(slotRootRef.current, () => {
+        if (dyingInstance?.destroyEditor) {
+          try { dyingInstance.destroyEditor(); } catch { /* ignore */ }
+        }
+      });
     };
   }, [isCollabora, ooConfig, retryCount]);
 
@@ -1971,28 +2004,25 @@ function OnlyOfficeEditorSlot({
     <div
       ref={slotRootTeardownRef}
       className={`office-preview-editor-slot${isActive ? ' is-active' : ' is-staging'}`}
-      data-testid={isActive ? 'office-preview-slot-active' : 'office-preview-slot-staging'}
+      data-testid={isRetiring
+        ? 'office-preview-slot-retiring'
+        : (isActive ? 'office-preview-slot-active' : 'office-preview-slot-staging')}
       aria-hidden={isActive ? undefined : 'true'}
-      style={{
-        position: 'absolute',
-        inset: 0,
-        width: '100%',
-        height: '100%',
-        zIndex: isActive ? 2 : 1,
-        opacity: isActive ? 1 : 0,
-        pointerEvents: isActive ? 'auto' : 'none',
-      }}
+      style={isRetiring
+        ? { ...OFFSCREEN_HIDE_STYLE, zIndex: -1 }
+        : {
+            position: 'absolute',
+            inset: 0,
+            width: '100%',
+            height: '100%',
+            zIndex: isActive ? 2 : 1,
+            opacity: isActive ? 1 : 0,
+            pointerEvents: isActive ? 'auto' : 'none',
+          }}
     >
       {isCollabora && ooConfig.collaboraUrl && ooConfig.wopiAccessToken ? (
         <div style={{ width: '100%', height: '100%' }}>
-          <iframe
-            ref={collaboraIframeTeardownRef}
-            name={collaboraFrameNameRef.current}
-            title={t('office_preview.collabora_frame_title', 'Collabora Document Editor')}
-            data-testid={isActive ? 'collabora-wopi-iframe' : 'collabora-wopi-iframe-staging'}
-            allow="clipboard-read; clipboard-write; fullscreen"
-            style={{ width: '100%', height: '100%', border: 'none', display: 'block' }}
-          />
+          <div ref={collaboraIframeHostRef} style={{ width: '100%', height: '100%' }} />
           <form
             ref={collaboraFormRef}
             method="POST"
@@ -2015,7 +2045,13 @@ function OnlyOfficeEditorSlot({
           </form>
         </div>
       ) : (
-        <div id={holderIdRef.current} data-testid={isActive ? 'onlyoffice-editor-holder' : 'onlyoffice-editor-holder-staging'} style={{ width: '100%', height: '100%' }} />
+        <div
+          id={holderIdRef.current}
+          data-testid={isRetiring
+            ? 'onlyoffice-editor-holder-retiring'
+            : (isActive ? 'onlyoffice-editor-holder' : 'onlyoffice-editor-holder-staging')}
+          style={{ width: '100%', height: '100%' }}
+        />
       )}
     </div>
   );
@@ -2098,6 +2134,31 @@ function OnlyOfficeEmbeddedEditor({
   const ooConfig = activeSlot.config;
   const editorWrapRef = useRef<HTMLDivElement | null>(null);
   const editorHostRef = useRef<HTMLDivElement | null>(null);
+  const prevLiveSlotsRef = useRef<EditorSlotEntry[]>([]);
+  const retiringSlotsRef = useRef<Map<number, EditorSlotEntry>>(new Map());
+  const [retiredSlotKeys, setRetiredSlotKeys] = useState<Set<number>>(() => new Set());
+  const mountSeqRef = useRef(0);
+  const prevOffloadedRef = useRef(offloaded);
+  if (prevOffloadedRef.current && !offloaded) {
+    mountSeqRef.current += 1;
+  }
+  prevOffloadedRef.current = offloaded;
+  const activeKeyPrefix = mountSeqRef.current * 1_000_000;
+  const liveSlots: Array<{ renderKey: number; slot: EditorSlotEntry; isActive: boolean }> = offloaded
+    ? []
+    : [
+        { renderKey: activeKeyPrefix + activeSlot.slotKey, slot: activeSlot, isActive: true },
+        ...(stagingSlot ? [{ renderKey: activeKeyPrefix + stagingSlot.slotKey, slot: stagingSlot, isActive: false }] : []),
+      ];
+  const liveKeys = new Set(liveSlots.map((item) => item.renderKey));
+  for (const prev of prevLiveSlotsRef.current) {
+    if (!liveKeys.has(prev.slotKey) && !retiringSlotsRef.current.has(prev.slotKey) && !retiredSlotKeys.has(prev.slotKey)) {
+      retiringSlotsRef.current.set(prev.slotKey, prev);
+    }
+  }
+  prevLiveSlotsRef.current = liveSlots.map((item) => ({ ...item.slot, slotKey: item.renderKey }));
+  const retiringEntries = Array.from(retiringSlotsRef.current.entries())
+    .filter(([k]) => !liveKeys.has(k) && !retiredSlotKeys.has(k));
   const embeddedRootRef = useCloudDocsZoomGuardRef<HTMLDivElement>();
   const resolvedDocumentType = ooConfig.documentType ?? ooConfig.config?.documentType;
   const resolvedFileType = ooConfig.fileType ?? ooConfig.config?.document?.fileType;
@@ -2462,56 +2523,67 @@ function OnlyOfficeEmbeddedEditor({
           className="office-preview-editor-host"
           data-testid="onlyoffice-editor-host"
         >
-          {offloaded ? (
+          {offloaded && (
             <div
               data-testid="office-preview-offloaded"
               aria-hidden="true"
               style={{ width: '100%', height: '100%' }}
             />
-          ) : (
-            <>
+          )}
+          {(() => {
+            // Merge retiring and live slots into ONE keyed array sorted by renderKey so
+            // Preact transitions the exact same OnlyOfficeEditorSlot instance to
+            // `isRetiring={true}` without unmounting/remounting or re-submitting forms!
+            const allSlots = [
+              ...retiringEntries.map(([renderKey, retiringSlot]) => ({
+                renderKey,
+                slot: retiringSlot,
+                isActive: false,
+                isRetiring: true,
+              })),
+              ...liveSlots.map((item) => ({
+                ...item,
+                isRetiring: false,
+              })),
+            ].sort((a, b) => a.renderKey - b.renderKey);
+
+            return allSlots.map(({ renderKey, slot: currentSlot, isActive: slotIsActive, isRetiring: slotIsRetiring }) => (
               <OnlyOfficeEditorSlot
-                key={activeSlot.slotKey}
-                slot={activeSlot}
-                isActive={true}
+                key={renderKey}
+                slot={currentSlot}
+                isActive={slotIsActive}
+                isRetiring={slotIsRetiring}
+                onRetired={slotIsRetiring ? () => {
+                  retiringSlotsRef.current.delete(renderKey);
+                  setRetiredSlotKeys((prev) => {
+                    const next = new Set(prev);
+                    next.add(renderKey);
+                    return next;
+                  });
+                } : undefined}
                 mode={mode}
-                onFallbackLocal={onFallbackLocal}
-                onAutoFallbackLocal={onAutoFallbackLocal}
-                onOnlyOfficeOpened={onOnlyOfficeOpened}
-                onEditorReady={onEditorReady}
+                onFallbackLocal={!slotIsRetiring && slotIsActive ? onFallbackLocal : undefined}
+                onAutoFallbackLocal={!slotIsRetiring && slotIsActive ? onAutoFallbackLocal : undefined}
+                onOnlyOfficeOpened={!slotIsRetiring && slotIsActive ? onOnlyOfficeOpened : undefined}
+                onEditorReady={!slotIsRetiring && slotIsActive ? onEditorReady : undefined}
                 onEditorStateChange={onEditorStateChange}
-                onRequestRefreshFile={onRequestRefreshFile}
+                onRequestRefreshFile={!slotIsRetiring && slotIsActive ? onRequestRefreshFile : undefined}
                 saveCollaboraOnReleaseRef={saveCollaboraOnReleaseRef}
-                requestCollaboraSaveRef={requestCollaboraSaveRef}
-                canCaptureViewportRef={canCaptureViewportRef}
-                isEditorReadyRef={isEditorReadyRef}
+                requestCollaboraSaveRef={!slotIsRetiring && slotIsActive ? requestCollaboraSaveRef : undefined}
+                canCaptureViewportRef={!slotIsRetiring && slotIsActive ? canCaptureViewportRef : undefined}
+                isEditorReadyRef={!slotIsRetiring && slotIsActive ? isEditorReadyRef : undefined}
                 allocateEditorGeneration={allocateEditorGeneration}
                 onEditorGenerationChange={onEditorGenerationChange}
-                liveOpHandlerRef={liveOpHandlerRef}
+                liveOpHandlerRef={!slotIsRetiring && slotIsActive ? liveOpHandlerRef : undefined}
                 onSendLiveAck={onSendLiveAck}
                 expectedRoomId={expectedRoomIdProp}
                 expectedMountId={expectedMountId}
-                captureViewportRef={captureViewportRef}
+                captureViewportRef={!slotIsRetiring && slotIsActive ? captureViewportRef : undefined}
+                onStagingReady={!slotIsRetiring && !slotIsActive ? onStagingReady : undefined}
+                onStagingFailed={!slotIsRetiring && !slotIsActive ? onStagingFailed : undefined}
               />
-              {stagingSlot && (
-                <OnlyOfficeEditorSlot
-                  key={stagingSlot.slotKey}
-                  slot={stagingSlot}
-                  isActive={false}
-                  mode={mode}
-                  onEditorStateChange={onEditorStateChange}
-                  saveCollaboraOnReleaseRef={saveCollaboraOnReleaseRef}
-                  allocateEditorGeneration={allocateEditorGeneration}
-                  onEditorGenerationChange={onEditorGenerationChange}
-                  onSendLiveAck={onSendLiveAck}
-                  expectedRoomId={expectedRoomIdProp}
-                  expectedMountId={expectedMountId}
-                  onStagingReady={onStagingReady}
-                  onStagingFailed={onStagingFailed}
-                />
-              )}
-            </>
-          )}
+            ));
+          })()}
         </div>
       </div>
     </div>

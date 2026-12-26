@@ -1,7 +1,7 @@
 /**
  * @vitest-environment jsdom
  */
-import { cleanup, render, waitFor } from '@testing-library/preact';
+import { act, cleanup, render, waitFor } from '@testing-library/preact';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { GLOBAL_TASK_MODE_MSG } from '@shared/global-task-mode.js';
 
@@ -218,16 +218,27 @@ function spyIframeBlankConnected(frame: HTMLIFrameElement): boolean[] {
     const localConnected = spyIframeBlankConnected(frame);
     expect(mocks.openLocalTcpTunnel).toHaveBeenCalledTimes(1);
 
-    // Minimize -> iframe blanked while still connected, then removed, tunnel stays open
+    // Minimize -> offloaded placeholder shown immediately while cross-origin iframe
+    // stays connected & hidden until about:blank commits (or fallback timeout), tunnel stays open.
     view.rerender(
       <FloatingPanel id="local-web" title="Local Preview" onClose={() => {}} minimized={true}>
         <LocalWebPreviewPanel serverId="srv-1" port={3000} path="/dashboard" launchToken={1} />
       </FloatingPanel>,
     );
     expect(localConnected).toEqual([true]);
-    expect(view.container.querySelector('iframe')).toBeNull();
     expect(view.getByTestId('local-web-preview-offloaded')).not.toBeNull();
+    expect(view.container.querySelector('iframe:not([data-imcodes-iframe-teardown-sink])')).toBeNull();
+    expect(frame.isConnected).toBe(true);
+    expect(frame.getAttribute('aria-hidden')).toBe('true');
+    expect(frame.getAttribute('src')).toBe('about:blank');
     expect(mocks.closeLocalTcpTunnel).not.toHaveBeenCalled();
+
+    // Once about:blank finishes loading, the buried frame is cleanly removed.
+    act(() => {
+      frame.dispatchEvent(new Event('load'));
+    });
+    expect(frame.isConnected).toBe(false);
+    expect(view.container.querySelector('iframe')).toBeNull();
 
     // Restore -> remounts same previewUrl without opening a new tunnel
     view.rerender(
@@ -235,7 +246,7 @@ function spyIframeBlankConnected(frame: HTMLIFrameElement): boolean[] {
         <LocalWebPreviewPanel serverId="srv-1" port={3000} path="/dashboard" launchToken={1} />
       </FloatingPanel>,
     );
-    const restored = view.container.querySelector('iframe') as HTMLIFrameElement | null;
+    const restored = view.container.querySelector('iframe:not([data-imcodes-iframe-teardown-sink])') as HTMLIFrameElement | null;
     expect(restored).not.toBeNull();
     expect(restored?.getAttribute('src')).toBe('http://127.0.0.1:45123/dashboard');
     expect(mocks.openLocalTcpTunnel).toHaveBeenCalledTimes(1);
@@ -341,10 +352,16 @@ function spyIframeBlankConnected(frame: HTMLIFrameElement): boolean[] {
     expect(ooConnected.length).toBeGreaterThanOrEqual(1);
     expect(ooConnected.every(Boolean)).toBe(true);
     expect(ooEvents[0]).toBe('blank');
-    expect(ooEvents).toContain('destroy');
-    expect(destroySpy).toHaveBeenCalledTimes(1);
     expect(view.queryByTestId('onlyoffice-editor-holder')).toBeNull();
     expect(view.getByTestId('office-preview-offloaded')).not.toBeNull();
+    // Cross-origin ONLYOFFICE iframe stays connected & hidden until about:blank commits before destroyEditor() runs.
+    expect(ooFrame.isConnected).toBe(true);
+    act(() => {
+      ooFrame.dispatchEvent(new Event('load'));
+    });
+    expect(ooEvents).toContain('destroy');
+    expect(destroySpy).toHaveBeenCalledTimes(1);
+    expect(ooFrame.isConnected).toBe(false);
 
     // Restore -> immediately remounts DocEditor with zero config refetch; then rapidly minimize before async load resolves
     let resolveStaleScript!: () => void;

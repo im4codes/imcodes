@@ -734,12 +734,10 @@ describe('iOS WKWebView render & animation isolation guard', () => {
     ] as const) {
       const code = stripJsComments(src);
       expect(code, `${name} must import iframe-teardown`).toMatch(/from\s+['"]\.\.\/util\/iframe-teardown\.js['"]/);
-      expect(code, `${name} must wire pre-detach teardown ref or host teardown`).toMatch(/\b(?:useIframeTeardownRef|useHostIframesTeardownRef|teardownIframeElement|teardownHostIframes)\s*\(/);
+      expect(code, `${name} must wire pre-detach teardown ref, host teardown, or deferred frame host`).toMatch(/(?:\b(?:useIframeTeardownRef|useHostIframesTeardownRef|useImperativeIframeHost|teardownIframeElement|teardownHostIframes|teardownHostIframesWithSettled)\s*\(|<DeferredCrossOriginFrame\b)/);
     }
     const officeCode = stripJsComments(OFFICE_PREVIEW_TSX);
-    const destroyIdx = officeCode.indexOf('editorInstanceRef.current.destroyEditor();');
-    expect(destroyIdx).toBeGreaterThan(-1);
-    expect(officeCode.slice(Math.max(0, destroyIdx - 160), destroyIdx)).toContain('teardownHostIframes(slotRootRef.current)');
+    expect(officeCode).toMatch(/teardownHostIframesWithSettled\s*\(\s*slotRootRef\.current[\s\S]{0,160}destroyEditor\?\.\(\)/);
 
     // 2. ToolActivitySummary 1Hz ticker leaf isolation + .chat-tool-activity-time strict containment
     const chatCode = stripJsComments(CHAT_VIEW_TSX);
@@ -798,12 +796,17 @@ describe('iOS WKWebView render & animation isolation guard', () => {
     expect(ctxMenuIdx).toBeGreaterThan(tabBarCloseIdx);
     expect(stopOverlayIdx).toBeGreaterThan(tabBarCloseIdx);
 
-    // Deferred cross-origin iframe offscreen burial guards
+    // Deferred cross-origin iframe burial guards (no appendChild reparenting, srcdoc checked before removal)
     const teardownCode = stripJsComments(IFRAME_TEARDOWN_TS);
     expect(teardownCode).toMatch(/new\s+WeakSet\s*<\s*HTMLIFrameElement\s*>/);
     expect(teardownCode).toContain('data-imcodes-iframe-teardown-sink');
-    expect(teardownCode).toContain("sink.appendChild(iframe)");
+    expect(teardownCode).not.toMatch(/sink\.appendChild\s*\(\s*iframe\s*\)/);
+    expect(teardownCode).toContain('candidateSink.moveBefore!(iframe, null)');
     expect(teardownCode).toContain("iframe.src = 'about:blank'");
+    expect(teardownCode).toMatch(/hadSrcdoc\s*=\s*iframe\.hasAttribute\('srcdoc'\)/);
+    expect(teardownCode.indexOf("hasAttribute('srcdoc')")).toBeLessThan(
+      teardownCode.indexOf("removeAttribute('srcdoc')"),
+    );
     expect(teardownCode).toMatch(/position:fixed;left:-9999px;top:-9999px;width:0;height:0;overflow:hidden;visibility:hidden;pointer-events:none;contain:strict;/);
 
     const busyBodies = findRuleBodies(blocks, '.tab.busy');

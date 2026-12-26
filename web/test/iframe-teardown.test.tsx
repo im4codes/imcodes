@@ -4,9 +4,11 @@ import { act, cleanup, render } from '@testing-library/preact';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   CROSS_ORIGIN_IFRAME_TEARDOWN_TIMEOUT_MS,
+  DeferredCrossOriginFrame,
   flushPendingIframeTeardownsForTests,
   OFFSCREEN_IFRAME_TEARDOWN_SINK_ATTR,
   teardownHostIframes,
+  teardownHostIframesWithSettled,
   teardownIframeElement,
   useHostIframesTeardownRef,
   useIframeTeardownRef,
@@ -38,6 +40,31 @@ function spySrcConnectedOnBlank(frame: HTMLIFrameElement): boolean[] {
     },
   });
   return connectedStates;
+}
+
+function installMoveBeforePolyfill(): { calls: Node[]; restore: () => void } {
+  const calls: Node[] = [];
+  const proto = Element.prototype as Element & { moveBefore?: (node: Node, child: Node | null) => void };
+  const hadOwn = Object.prototype.hasOwnProperty.call(proto, 'moveBefore');
+  const prev = proto.moveBefore;
+  Object.defineProperty(proto, 'moveBefore', {
+    configurable: true,
+    writable: true,
+    value(this: Element, node: Node, child: Node | null) {
+      calls.push(node);
+      this.insertBefore(node, child);
+    },
+  });
+  return {
+    calls,
+    restore: () => {
+      if (hadOwn) {
+        Object.defineProperty(proto, 'moveBefore', { configurable: true, writable: true, value: prev });
+      } else {
+        delete proto.moveBefore;
+      }
+    },
+  };
 }
 
 describe('iframe teardown helper & pre-detach cleanup', () => {
@@ -83,6 +110,79 @@ describe('iframe teardown helper & pre-detach cleanup', () => {
     expect(() => teardownIframeElement(undefined)).not.toThrow();
   });
 
+  it('classifies effective srcdoc frames BEFORE removing srcdoc so srcdoc + fallback cross-origin src stays synchronous with zero timers', () => {
+    vi.useFakeTimers();
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const frame = document.createElement('iframe');
+    frame.setAttribute('srcdoc', '<h1>Local Doc</h1>');
+    frame.setAttribute('src', 'https://fallback-cross-origin.example/doc');
+    host.appendChild(frame);
+
+    const deferred = teardownIframeElement(frame);
+    expect(deferred).toBe(false);
+    expect(frame.hasAttribute('srcdoc')).toBe(false);
+    expect(frame.getAttribute('src')).toBe('about:blank');
+    expect(frame.parentNode).toBe(host);
+    expect(frame.hasAttribute(OFFSCREEN_IFRAME_TEARDOWN_SINK_ATTR)).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(document.body.querySelector(`[${OFFSCREEN_IFRAME_TEARDOWN_SINK_ATTR}="1"]`)).toBeNull();
+    host.remove();
+  });
+
+  it('does not defer on non-SecurityError access errors on connected frames', () => {
+    vi.useFakeTimers();
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const frame = document.createElement('iframe');
+    Object.defineProperty(frame, 'contentWindow', {
+      configurable: true,
+      get: () => ({
+        location: {
+          replace: () => {
+            throw new TypeError('Synthetic non-SecurityError');
+          },
+        },
+      }),
+    });
+    host.appendChild(frame);
+
+    const deferred = teardownIframeElement(frame);
+    expect(deferred).toBe(false);
+    expect(frame.getAttribute('src')).toBe('about:blank');
+    expect(vi.getTimerCount()).toBe(0);
+    host.remove();
+  });
+
+  it('defers connected POST-navigated frame (no src, no srcdoc) when location.replace throws SecurityError', () => {
+    vi.useFakeTimers();
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const frame = document.createElement('iframe');
+    Object.defineProperty(frame, 'contentWindow', {
+      configurable: true,
+      get: () => ({
+        location: {
+          replace: () => {
+            throw new DOMException('Blocked cross-origin frame', 'SecurityError');
+          },
+        },
+      }),
+    });
+    host.appendChild(frame);
+
+    const deferred = teardownIframeElement(frame);
+    expect(deferred).toBe(true);
+    expect(frame.getAttribute('src')).toBe('about:blank');
+    expect(frame.isConnected).toBe(true);
+    expect(vi.getTimerCount()).toBe(1);
+
+    vi.advanceTimersByTime(CROSS_ORIGIN_IFRAME_TEARDOWN_TIMEOUT_MS);
+    expect(frame.isConnected).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+    host.remove();
+  });
+
   it('tears down all descendant iframes in a host while ignoring non-iframe nodes', () => {
     const host = document.createElement('div');
     const nonFrame = document.createElement('div');
@@ -118,7 +218,6 @@ describe('iframe teardown helper & pre-detach cleanup', () => {
     expect(frameA.hasAttribute('srcdoc')).toBe(false);
     expect(frameA.getAttribute('src')).toBe('about:blank');
 
-    // Restored frame keeps fresh srcdoc; switching identity tears down frameA2 while connected.
     act(() => {
       rerender(<HtmlSafePreview path="/a.html" content="<h1>A</h1>" offloaded={false} />);
     });
@@ -162,7 +261,6 @@ describe('iframe teardown helper & pre-detach cleanup', () => {
     const injectedConnected = spySrcConnectedOnBlank(injected);
     const directConnected = spySrcConnectedOnBlank(direct);
 
-    // Key change tears down old direct frame while still connected.
     act(() => {
       rerender(<Harness show modeKey="k2" />);
     });
@@ -175,71 +273,117 @@ describe('iframe teardown helper & pre-detach cleanup', () => {
     expect(direct2Connected).toEqual([true]);
   });
 
-  it('parks connected cross-origin HTTP(S) iframes in a hidden 0x0 offscreen sink until about:blank load, strips id/name, and cleans up the empty sink', () => {
+  it('uses moveBefore (never appendChild) to park cross-origin HTTP(S) iframes when supported, strips id/name, and removes empty sink on about:blank load', () => {
+    const moveBeforeSpy = installMoveBeforePolyfill();
+    try {
+      const host = document.createElement('div');
+      document.body.appendChild(host);
+      const frame = document.createElement('iframe');
+      frame.id = 'oo-editor-frame';
+      frame.name = 'oo-frame-name';
+      frame.setAttribute('src', 'https://cross-origin.example/editor');
+      host.appendChild(frame);
+
+      const connectedOnBlank = spySrcConnectedOnBlank(frame);
+      const deferred = teardownIframeElement(frame);
+      expect(deferred).toBe(true);
+      expect(moveBeforeSpy.calls).toEqual([frame]);
+
+      const sink = document.body.querySelector<HTMLDivElement>(
+        `div[${OFFSCREEN_IFRAME_TEARDOWN_SINK_ATTR}="1"]`,
+      );
+      expect(sink).toBeTruthy();
+      expect(sink!.getAttribute('aria-hidden')).toBe('true');
+      expect(sink!.style.width).toBe('0px');
+      expect(sink!.style.height).toBe('0px');
+      expect(sink!.style.visibility).toBe('hidden');
+      expect(sink!.style.pointerEvents).toBe('none');
+      expect(sink!.style.contain).toBe('strict');
+      expect(frame.parentNode).toBe(sink);
+      expect(frame.isConnected).toBe(true);
+      expect(frame.hasAttribute('id')).toBe(false);
+      expect(frame.hasAttribute('name')).toBe(false);
+      expect(frame.getAttribute('src')).toBe('about:blank');
+      expect(connectedOnBlank).toEqual([true]);
+
+      frame.dispatchEvent(new Event('load'));
+      expect(frame.isConnected).toBe(false);
+      expect(document.body.querySelector(`div[${OFFSCREEN_IFRAME_TEARDOWN_SINK_ATTR}="1"]`)).toBeNull();
+      host.remove();
+    } finally {
+      moveBeforeSpy.restore();
+    }
+  });
+
+  it('hides connected cross-origin iframes in-place without appendChild or body sink when moveBefore is unavailable (WebKit fallback)', () => {
+    vi.useFakeTimers();
     const host = document.createElement('div');
     document.body.appendChild(host);
     const frame = document.createElement('iframe');
-    frame.id = 'oo-editor-frame';
-    frame.name = 'oo-frame-name';
-    frame.setAttribute('srcdoc', '<p>old</p>');
-    frame.setAttribute('src', 'https://cross-origin.example/editor');
+    frame.id = 'wk-editor';
+    frame.name = 'wk-name';
+    frame.setAttribute('src', 'https://cross-webkit.example/editor');
     host.appendChild(frame);
 
-    const connectedOnBlank = spySrcConnectedOnBlank(frame);
-    teardownIframeElement(frame);
+    const onSettled = vi.fn();
+    const { count, deferredCount } = teardownHostIframesWithSettled(host, onSettled);
+    expect(count).toBe(1);
+    expect(deferredCount).toBe(1);
+    expect(onSettled).not.toHaveBeenCalled();
 
-    const sink = document.body.querySelector<HTMLDivElement>(
-      `[${OFFSCREEN_IFRAME_TEARDOWN_SINK_ATTR}="1"]`,
-    );
-    expect(sink).toBeTruthy();
-    expect(sink!.getAttribute('aria-hidden')).toBe('true');
-    expect(sink!.style.width).toBe('0px');
-    expect(sink!.style.height).toBe('0px');
-    expect(sink!.style.visibility).toBe('hidden');
-    expect(sink!.style.pointerEvents).toBe('none');
-    expect(sink!.style.contain).toBe('strict');
-    expect(frame.parentNode).toBe(sink);
+    // Must remain inside its original parent (never reparented via appendChild).
+    expect(frame.parentNode).toBe(host);
     expect(frame.isConnected).toBe(true);
+    expect(document.body.querySelector(`div[${OFFSCREEN_IFRAME_TEARDOWN_SINK_ATTR}="1"]`)).toBeNull();
+    expect(frame.getAttribute(OFFSCREEN_IFRAME_TEARDOWN_SINK_ATTR)).toBe('1');
+    expect(frame.getAttribute('aria-hidden')).toBe('true');
+    expect(frame.style.width).toBe('0px');
+    expect(frame.style.height).toBe('0px');
+    expect(frame.style.visibility).toBe('hidden');
     expect(frame.hasAttribute('id')).toBe(false);
     expect(frame.hasAttribute('name')).toBe(false);
-    expect(frame.hasAttribute('srcdoc')).toBe(false);
     expect(frame.getAttribute('src')).toBe('about:blank');
-    expect(connectedOnBlank).toEqual([true]);
 
-    // Committing about:blank removes the iframe and cleans up the empty sink.
     frame.dispatchEvent(new Event('load'));
     expect(frame.isConnected).toBe(false);
-    expect(document.body.querySelector(`[${OFFSCREEN_IFRAME_TEARDOWN_SINK_ATTR}="1"]`)).toBeNull();
+    expect(onSettled).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
     host.remove();
   });
 
   it('unconditionally removes stalled cross-origin iframes after fallback timeout and keeps sink alive until all parked frames finish', () => {
     vi.useFakeTimers();
-    const host = document.createElement('div');
-    document.body.appendChild(host);
-    const f1 = document.createElement('iframe');
-    f1.setAttribute('src', 'https://cross-a.example/doc');
-    const f2 = document.createElement('iframe');
-    f2.setAttribute('src', 'https://cross-b.example/doc');
-    host.append(f1, f2);
+    const moveBeforeSpy = installMoveBeforePolyfill();
+    try {
+      const host = document.createElement('div');
+      document.body.appendChild(host);
+      const f1 = document.createElement('iframe');
+      f1.setAttribute('src', 'https://cross-a.example/doc');
+      const f2 = document.createElement('iframe');
+      f2.setAttribute('src', 'https://cross-b.example/doc');
+      host.append(f1, f2);
 
-    teardownHostIframes(host);
-    const sink = document.body.querySelector(`[${OFFSCREEN_IFRAME_TEARDOWN_SINK_ATTR}="1"]`);
-    expect(sink).toBeTruthy();
-    expect(sink!.childElementCount).toBe(2);
+      const onSettled = vi.fn();
+      teardownHostIframesWithSettled(host, onSettled);
+      const sink = document.body.querySelector(`div[${OFFSCREEN_IFRAME_TEARDOWN_SINK_ATTR}="1"]`);
+      expect(sink).toBeTruthy();
+      expect(sink!.childElementCount).toBe(2);
 
-    // First frame commits load -> sink stays for second frame.
-    f1.dispatchEvent(new Event('load'));
-    expect(f1.isConnected).toBe(false);
-    expect(f2.isConnected).toBe(true);
-    expect(document.body.querySelector(`[${OFFSCREEN_IFRAME_TEARDOWN_SINK_ATTR}="1"]`)).toBe(sink);
+      f1.dispatchEvent(new Event('load'));
+      expect(f1.isConnected).toBe(false);
+      expect(f2.isConnected).toBe(true);
+      expect(onSettled).not.toHaveBeenCalled();
+      expect(document.body.querySelector(`div[${OFFSCREEN_IFRAME_TEARDOWN_SINK_ATTR}="1"]`)).toBe(sink);
 
-    // Stalled second frame is evicted after fallback timeout (<= 1000ms).
-    expect(CROSS_ORIGIN_IFRAME_TEARDOWN_TIMEOUT_MS).toBeLessThanOrEqual(1000);
-    vi.advanceTimersByTime(CROSS_ORIGIN_IFRAME_TEARDOWN_TIMEOUT_MS);
-    expect(f2.isConnected).toBe(false);
-    expect(document.body.querySelector(`[${OFFSCREEN_IFRAME_TEARDOWN_SINK_ATTR}="1"]`)).toBeNull();
-    host.remove();
+      expect(CROSS_ORIGIN_IFRAME_TEARDOWN_TIMEOUT_MS).toBeLessThanOrEqual(1000);
+      vi.advanceTimersByTime(CROSS_ORIGIN_IFRAME_TEARDOWN_TIMEOUT_MS);
+      expect(f2.isConnected).toBe(false);
+      expect(onSettled).toHaveBeenCalledTimes(1);
+      expect(document.body.querySelector(`div[${OFFSCREEN_IFRAME_TEARDOWN_SINK_ATTR}="1"]`)).toBeNull();
+      host.remove();
+    } finally {
+      moveBeforeSpy.restore();
+    }
   });
 
   it('is idempotent on double-teardown (explicit teardownHostIframes followed by callback ref unmount)', () => {
@@ -265,14 +409,11 @@ describe('iframe teardown helper & pre-detach cleanup', () => {
       },
     });
 
-    // First teardown parks frame into offscreen sink.
     expect(teardownHostIframes(host)).toBe(1);
     expect(setSrcCount).toEqual(['about:blank']);
-    // Second explicit call on the same element is a no-op.
     teardownIframeElement(frame);
     expect(setSrcCount).toEqual(['about:blank']);
 
-    // Unmounting host invokes callback ref -> no duplicate teardown or extra timers.
     act(() => { rerender(<Harness show={false} />); });
     expect(setSrcCount).toEqual(['about:blank']);
     expect(vi.getTimerCount()).toBe(1);
@@ -280,7 +421,39 @@ describe('iframe teardown helper & pre-detach cleanup', () => {
     vi.advanceTimersByTime(CROSS_ORIGIN_IFRAME_TEARDOWN_TIMEOUT_MS);
     expect(frame.isConnected).toBe(false);
     expect(vi.getTimerCount()).toBe(0);
-    expect(document.body.querySelector(`[${OFFSCREEN_IFRAME_TEARDOWN_SINK_ATTR}="1"]`)).toBeNull();
+  });
+
+  it('DeferredCrossOriginFrame keeps the exact same iframe element connected & hidden in-place on offload until about:blank commits', () => {
+    const onRetired = vi.fn();
+    const { container, rerender } = render(
+      <DeferredCrossOriginFrame
+        src="https://cross-offload.example/app"
+        active={true}
+        onRetired={onRetired}
+      />,
+    );
+    const frame = container.querySelector('iframe') as HTMLIFrameElement;
+    expect(frame).toBeTruthy();
+
+    act(() => {
+      rerender(
+        <DeferredCrossOriginFrame
+          src="https://cross-offload.example/app"
+          active={false}
+          onRetired={onRetired}
+        />,
+      );
+    });
+    expect(frame.isConnected).toBe(true);
+    expect(frame.getAttribute('aria-hidden')).toBe('true');
+    expect(frame.getAttribute('src')).toBe('about:blank');
+    expect(onRetired).not.toHaveBeenCalled();
+
+    act(() => {
+      frame.dispatchEvent(new Event('load'));
+    });
+    expect(frame.isConnected).toBe(false);
+    expect(onRetired).toHaveBeenCalledTimes(1);
   });
 
   it('keeps connected same-origin/srcdoc iframe teardowns synchronous with zero pending timers', () => {
@@ -292,6 +465,6 @@ describe('iframe teardown helper & pre-detach cleanup', () => {
     expect(frame).toBeTruthy();
     unmount();
     expect(vi.getTimerCount()).toBe(0);
-    expect(document.body.querySelector(`[${OFFSCREEN_IFRAME_TEARDOWN_SINK_ATTR}="1"]`)).toBeNull();
+    expect(document.body.querySelector(`div[${OFFSCREEN_IFRAME_TEARDOWN_SINK_ATTR}="1"]`)).toBeNull();
   });
 });
