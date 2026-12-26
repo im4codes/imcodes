@@ -1103,11 +1103,12 @@ describe('daemon cron preCheck async runner, logs, callback & MCP tools', () => 
     expect(posixCase.PATH).toBe('/usr/bin:/opt/node22/bin');
     expect(posixCase.Path).toBe('/custom/non-path-var');
 
-    // Auto-inject Python SDK into PYTHONPATH + IMCODES_PYTHON_SDK / IMCODES_TS_SDK (POSIX)
+    // Auto-inject Python SDK into PYTHONPATH + IMCODES_PYTHON_SDK / IMCODES_TS_SDK (POSIX file:// URL)
+    // Preserves caller PYTHONPATH verbatim (including leading/trailing spaces & empty cwd entries).
     const posixSdk = buildCronPreCheckSpawnEnv(
       {
         PATH: '/usr/bin',
-        PYTHONPATH: '/existing/pylib',
+        PYTHONPATH: ':/opt/ my lib ::/existing/pylib',
         ownerMachineAuthority: 'secret-owner',
       },
       undefined,
@@ -1115,40 +1116,57 @@ describe('daemon cron preCheck async runner, logs, callback & MCP tools', () => 
         platform: 'linux',
         execPath: '/opt/node22/bin/node',
         pythonSdkDir: '/opt/imcodes/dist/sdk/python',
-        tsSdkPath: '/opt/imcodes/dist/src/sdk/index.js',
+        tsSdkPath: '/opt/im codes/dist/src/sdk/index.js',
         pathExists: (p) => (
           p === '/opt/imcodes/dist/sdk/python/imcodes.py'
-          || p === '/opt/imcodes/dist/src/sdk/index.js'
+          || p === '/opt/im codes/dist/src/sdk/index.js'
         ),
       },
     );
-    expect(posixSdk.PYTHONPATH).toBe('/existing/pylib:/opt/imcodes/dist/sdk/python');
+    expect(posixSdk.PYTHONPATH).toBe(':/opt/ my lib ::/existing/pylib:/opt/imcodes/dist/sdk/python');
     expect(posixSdk.IMCODES_PYTHON_SDK).toBe('/opt/imcodes/dist/sdk/python');
-    expect(posixSdk.IMCODES_TS_SDK).toBe('/opt/imcodes/dist/src/sdk/index.js');
+    expect(posixSdk.IMCODES_TS_SDK).toBe('file:///opt/im%20codes/dist/src/sdk/index.js');
     expect(posixSdk.ownerMachineAuthority).toBeUndefined();
 
-    // Windows case-insensitive PYTHONPATH append + deduplication
+    // Deduplicate without rewriting existing entries when SDK dir is already present
+    const posixDedup = buildCronPreCheckSpawnEnv(
+      {
+        PATH: '/usr/bin',
+        PYTHONPATH: ':/opt/ my lib :/opt/imcodes/dist/sdk/python/',
+      },
+      undefined,
+      {
+        platform: 'linux',
+        execPath: '/opt/node22/bin/node',
+        pythonSdkDir: '/opt/imcodes/dist/sdk/python',
+        tsSdkPath: '',
+        pathExists: (p) => p === '/opt/imcodes/dist/sdk/python/imcodes.py',
+      },
+    );
+    expect(posixDedup.PYTHONPATH).toBe(':/opt/ my lib :/opt/imcodes/dist/sdk/python/');
+
+    // Windows case-insensitive PYTHONPATH append + drive-letter file:// URL (spaces & # encoded)
     const winSdk = buildCronPreCheckSpawnEnv(
       {
         Path: 'C:\\Windows\\System32',
-        PythonPath: 'C:\\PyLibs',
+        PythonPath: 'C:\\Py Libs ;C:\\Another',
       },
       undefined,
       {
         platform: 'win32',
         execPath: 'C:\\Program Files\\nodejs\\node.exe',
         pythonSdkDir: 'C:\\imcodes\\dist\\sdk\\python',
-        tsSdkPath: 'C:\\imcodes\\dist\\src\\sdk\\index.js',
+        tsSdkPath: 'C:\\Program Files\\IM Codes #1\\dist\\src\\sdk\\index.js',
         pathExists: (p) => (
           p === 'C:\\imcodes\\dist\\sdk\\python\\imcodes.py'
-          || p === 'C:\\imcodes\\dist\\src\\sdk\\index.js'
+          || p === 'C:\\Program Files\\IM Codes #1\\dist\\src\\sdk\\index.js'
         ),
       },
     );
     expect(Object.keys(winSdk).filter((k) => k.toLowerCase() === 'pythonpath')).toEqual(['PythonPath']);
-    expect(winSdk.PythonPath).toBe('C:\\PyLibs;C:\\imcodes\\dist\\sdk\\python');
+    expect(winSdk.PythonPath).toBe('C:\\Py Libs ;C:\\Another;C:\\imcodes\\dist\\sdk\\python');
     expect(winSdk.IMCODES_PYTHON_SDK).toBe('C:\\imcodes\\dist\\sdk\\python');
-    expect(winSdk.IMCODES_TS_SDK).toBe('C:\\imcodes\\dist\\src\\sdk\\index.js');
+    expect(winSdk.IMCODES_TS_SDK).toBe('file:///C:/Program%20Files/IM%20Codes%20%231/dist/src/sdk/index.js');
   });
 
   it('spawns real preCheck child with dirname(process.execPath) in PATH and without ownerMachineAuthority', async () => {

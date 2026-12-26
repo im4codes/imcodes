@@ -55,11 +55,23 @@ if cmd == "exec":
         sys.exit(0)
     machine = argv[1]
     body = stdin_data if "--stdin" in argv else (argv[argv.index("--") + 1] if "--" in argv else "")
+    if body == "COMPLETED_124":
+        print(json.dumps({"outcome": "completed", "ok": False, "exitCode": 124, "stdout": "inner-timeout", "stderr": "", "timedOut": False}))
+        sys.exit(124)
+    if body == "COMPLETED_125":
+        print(json.dumps({"outcome": "completed", "ok": False, "exitCode": 125, "stdout": "inner-125", "stderr": "", "timedOut": False}))
+        sys.exit(125)
     if body == "TIMEOUT":
         print(json.dumps({"outcome": "node_timeout", "ok": False, "timedOut": True, "error": "timed out"}))
         sys.exit(124)
     if body == "INDETERMINATE":
         print(json.dumps({"outcome": "dispatched_no_result", "ok": False, "diagnostic": "lost socket"}))
+        sys.exit(125)
+    if body == "NONJSON_124":
+        sys.stderr.write("plain timeout\\n")
+        sys.exit(124)
+    if body == "NONJSON_125":
+        sys.stderr.write("plain indeterminate\\n")
         sys.exit(125)
     if body == "FAIL":
         print(json.dumps({"outcome": "completed", "ok": False, "exitCode": 3, "stdout": "", "stderr": "boom"}))
@@ -116,6 +128,9 @@ if cmd == "rcu":
     if argv[1] == "docs":
         print(json.dumps({"ok": True, "topic": argv[2], "text": "RCU guide text"}))
         sys.exit(0)
+    if "--args" in argv and "EXIT_124" in argv[argv.index("--args") + 1]:
+        print(json.dumps({"ok": True, "outcome": "completed", "result": {"ok": True, "stdout": "inner-124", "exitCode": 124, "timedOut": False}}))
+        sys.exit(124)
     print(json.dumps({"ok": True, "outcome": "completed", "result": {"ok": True, "stdout": "gui-ok", "exitCode": 0}}))
     sys.exit(0)
 
@@ -124,6 +139,12 @@ if cmd == "cloud-docs":
     sys.exit(0)
 
 if cmd == "send":
+    if "--command" in argv and ("--reply" in argv or "--files" in argv):
+        sys.stderr.write("Error: command cannot be combined with reply/files\\n")
+        sys.exit(1)
+    if "--" not in argv:
+        sys.stderr.write("Error: missing -- boundary before send positionals\\n")
+        sys.exit(1)
     print("Sent to deck_proj_brain.\\ndispatchId: dsp_py_1\\nmessageId: msg_py_1")
     sys.exit(0)
 
@@ -164,10 +185,27 @@ assert r_in.ok and r_in.stdout == "4668926325:echo from-stdin"
 r_nonjson = im.exec("4668926325", "NONJSON")
 assert not r_nonjson.ok and r_nonjson.exit_code == 2 and "plain error text" in r_nonjson.stderr
 
-for body, exc_cls in [("TIMEOUT", ImcodesTimeoutError), ("INDETERMINATE", ImcodesIndeterminateError)]:
+# Completed remote exit codes 124/125 MUST NOT be misclassified as timeout/indeterminate
+for body, code in [("COMPLETED_124", 124), ("COMPLETED_125", 125)]:
+    rc = im.exec("4668926325", body)
+    assert rc.outcome == "completed" and not rc.ok and rc.exit_code == code and not rc.timed_out
+    try:
+        im.exec("4668926325", body, check=True)
+        raise AssertionError(f"expected ImcodesCommandError for {body}")
+    except ImcodesCommandError as exc:
+        assert exc.exit_code == code
+    m_res = im.exec_many(["m1"], body)
+    assert m_res["m1"].outcome == "completed" and m_res["m1"].exit_code == code and not m_res["m1"].timed_out
+
+for body, exc_cls in [
+    ("TIMEOUT", ImcodesTimeoutError),
+    ("INDETERMINATE", ImcodesIndeterminateError),
+    ("NONJSON_124", ImcodesTimeoutError),
+    ("NONJSON_125", ImcodesIndeterminateError),
+]:
     try:
         im.exec("4668926325", body)
-        raise AssertionError(f"expected {exc_cls}")
+        raise AssertionError(f"expected {exc_cls} for {body}")
     except exc_cls:
         pass
 
@@ -207,18 +245,42 @@ os.environ.pop("STUB_CLOSE_FAIL", None)
 assert im.port_forward_list() == []
 rcu_res = im.rcu_shell_session1("4668926325", "whoami", timeout_ms=5000, check=True)
 assert rcu_res.ok and rcu_res.result and rcu_res.result["stdout"] == "gui-ok"
+rcu_124 = im.rcu_shell_session1("4668926325", "EXIT_124", timeout_ms=5000, check=True)
+assert rcu_124.ok and rcu_124.outcome == "completed" and rcu_124.exit_code == 124 and not rcu_124.timed_out
 assert im.rcu_docs("overview") == "RCU guide text"
 cd_res = im.cloud_docs("list", "--json")
 assert cd_res.exit_code == 0 and cd_res.data == {"docs": [{"id": "cdoc_1"}]}
-s_res = im.send("deck_proj_brain", "hello", files=["/tmp/a"], reply=True, force=True, command=True)
-assert s_res.ok and s_res.dispatch_id == "dsp_py_1" and s_res.message_id == "msg_py_1"
 
-# Verify double-dash boundary was passed before dashed command -la
+# Separate ordinary reply+files send AND command-mode send (with leading-dash message + -- boundary)
+s_reply = im.send("deck_proj_brain", "--check-this", files=["/tmp/a"], reply=True, force=True)
+assert s_reply.ok and s_reply.dispatch_id == "dsp_py_1" and s_reply.message_id == "msg_py_1"
+s_cmd = im.send("deck_proj_brain", "  /stop  ", force=True, command=True)
+assert s_cmd.ok and s_cmd.dispatch_id == "dsp_py_1"
+
+# Invalid command-mode combinations MUST fail locally before spawning CLI
+for bad_kwargs in [
+    {"command": True, "reply": True},
+    {"command": True, "files": ["/tmp/a"]},
+    {"command": True},
+]:
+    msg_arg = "   " if bad_kwargs == {"command": True} else "/stop"
+    try:
+        im.send("deck_proj_brain", msg_arg, **bad_kwargs)
+        raise AssertionError(f"expected ValueError for {bad_kwargs}")
+    except ValueError:
+        pass
+
+# Verify double-dash boundary was passed before dashed command -la and before send positionals
 with open(os.environ["STUB_LOG"], encoding="utf-8") as fh:
     calls = [json.loads(line) for line in fh]
 exec_dash = next(c for c in calls if c["argv"][:2] == ["exec", "4668926325"] and "-la" in c["argv"])
 assert exec_dash["argv"].index("--") < exec_dash["argv"].index("-la")
 assert "--home" in exec_dash["argv"] and "/scoped/py-home" in exec_dash["argv"]
+
+send_calls = [c for c in calls if c["argv"][0] == "send"]
+assert len(send_calls) == 2
+assert send_calls[0]["argv"].index("--") < send_calls[0]["argv"].index("deck_proj_brain") < send_calls[0]["argv"].index("--check-this")
+assert send_calls[1]["argv"] == ["send", "--force", "--command", "--", "deck_proj_brain", "/stop"]
 
 # Verify port_forward context manager actually issued close both times
 closes = [c for c in calls if c["argv"][:2] == ["port-forward", "close"]]

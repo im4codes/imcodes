@@ -34,6 +34,8 @@ import type {
 import {
   SEND_COMMAND_HOOK_PATH,
   SEND_COMMAND_HOOK_TIMEOUT_MS,
+  sendCommandText,
+  validateSendCommandRequest,
 } from '../../shared/send-command-mode.js';
 import { SHARED_MACHINE_AUTHORITY_ACTOR_KIND } from '../../shared/shared-machine-authority.js';
 import { runCloudDocsCli, type CloudDocsCliResult } from '../cli/cloud-docs.js';
@@ -620,9 +622,10 @@ export class ImcodesClient {
       throw err;
     } finally {
       try {
+        // Never forward the caller's AbortSignal to cleanup: if the caller
+        // aborted while the tunnel was open, close must still run to avoid leaking it.
         await this.portForwardClose({
           tunnelId: tunnel.tunnelId,
-          ...(opts.signal ? { signal: opts.signal } : {}),
         });
       } catch (closeErr) {
         if (!bodyFailed) throw closeErr;
@@ -704,6 +707,23 @@ export class ImcodesClient {
     message: string,
     opts: SdkSendOptions = {},
   ): Promise<SdkSendResult> {
+    if (!target.trim()) {
+      throw new ImcodesSdkError('target is required', { reason: MCP_ERROR_REASONS.VALIDATION_FAILED });
+    }
+    let bodyMessage = message;
+    if (opts.command) {
+      const invalid = validateSendCommandRequest({
+        message,
+        reply: opts.reply,
+        files: opts.files,
+      });
+      if (invalid) {
+        throw new ImcodesSdkError(invalid, { reason: MCP_ERROR_REASONS.VALIDATION_FAILED });
+      }
+      bodyMessage = sendCommandText(message);
+    } else if (!message) {
+      throw new ImcodesSdkError('message is required', { reason: MCP_ERROR_REASONS.VALIDATION_FAILED });
+    }
     const hookPortResolver = this.options.resolveLiveHookPort
       ?? ((home?: string) => resolveLiveHookPort(home ? { home } : undefined));
     const hookPort = await hookPortResolver(imcodesStateDir(this.env));
@@ -723,18 +743,27 @@ export class ImcodesClient {
     const from = detectedFrom || IMCODES_EXTERNAL_CLI_SENDER;
     const poster = this.options.postToHookServer ?? postToHookServer;
     const path = opts.command ? SEND_COMMAND_HOOK_PATH : '/send';
+    const body: Record<string, unknown> = opts.command
+      ? {
+          from,
+          to: target,
+          message: bodyMessage,
+          ...(opts.force ? { force: true } : {}),
+          depth: 0,
+        }
+      : {
+          from,
+          to: target,
+          message: bodyMessage,
+          ...(opts.files && opts.files.length > 0 ? { files: opts.files } : {}),
+          ...(opts.reply ? { reply: true } : {}),
+          ...(opts.force ? { force: true } : {}),
+          depth: 0,
+        };
     const raw = await poster(
       hookPort,
       path,
-      {
-        from,
-        to: target,
-        message,
-        ...(opts.files && opts.files.length > 0 ? { files: opts.files } : {}),
-        ...(opts.reply ? { reply: true } : {}),
-        ...(opts.force ? { force: true } : {}),
-        depth: 0,
-      },
+      body,
       {},
       {
         timeoutMs: SEND_COMMAND_HOOK_TIMEOUT_MS,

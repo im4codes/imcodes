@@ -179,15 +179,44 @@ describe('TypeScript SDK (imcodes/sdk)', () => {
       expect.objectContaining({ env: {} }),
     );
 
-    const sendRes = await client.send('deck_proj_brain', 'hi', { reply: true, command: true });
-    expect(sendRes).toMatchObject({ ok: true, dispatchId: 'dsp_1', messageId: 'msg_1' });
+    // Ordinary reply + files send hits `/send`
+    const replyRes = await client.send('deck_proj_brain', 'hi', { reply: true, files: ['/tmp/a.txt'] });
+    expect(replyRes).toMatchObject({ ok: true, dispatchId: 'dsp_1', messageId: 'msg_1' });
     expect(postToHookServer).toHaveBeenCalledWith(
       51999,
-      SEND_COMMAND_HOOK_PATH,
-      expect.objectContaining({ from: 'deck_proj_w1', to: 'deck_proj_brain', message: 'hi', reply: true }),
+      '/send',
+      expect.objectContaining({
+        from: 'deck_proj_w1',
+        to: 'deck_proj_brain',
+        message: 'hi',
+        reply: true,
+        files: ['/tmp/a.txt'],
+      }),
       {},
       expect.objectContaining({ strictStatus: true }),
     );
+
+    // Command-mode send hits `/send-command` with trimmed text and no reply/files
+    postToHookServer.mockClear();
+    const cmdRes = await client.send('deck_proj_brain', '  /stop  ', { command: true, force: true });
+    expect(cmdRes).toMatchObject({ ok: true, dispatchId: 'dsp_1', messageId: 'msg_1' });
+    expect(postToHookServer).toHaveBeenCalledWith(
+      51999,
+      SEND_COMMAND_HOOK_PATH,
+      { from: 'deck_proj_w1', to: 'deck_proj_brain', message: '/stop', force: true, depth: 0 },
+      {},
+      expect.objectContaining({ strictStatus: true }),
+    );
+
+    // Invalid command-mode combinations fail closed before hitting hook server
+    postToHookServer.mockClear();
+    await expect(client.send('deck_proj_brain', '/stop', { command: true, reply: true }))
+      .rejects.toBeInstanceOf(ImcodesSdkError);
+    await expect(client.send('deck_proj_brain', '/stop', { command: true, files: ['/tmp/a.txt'] }))
+      .rejects.toBeInstanceOf(ImcodesSdkError);
+    await expect(client.send('deck_proj_brain', '   ', { command: true }))
+      .rejects.toBeInstanceOf(ImcodesSdkError);
+    expect(postToHookServer).not.toHaveBeenCalled();
   });
 
   it('throws typed errors on exec check=true and bounds execMany concurrency', async () => {
@@ -263,6 +292,29 @@ describe('TypeScript SDK (imcodes/sdk)', () => {
       }),
     ).rejects.toThrow('original body error');
     expect(portForwardClose).toHaveBeenCalledTimes(2);
+
+    // Aborting caller signal after open succeeds MUST NOT abort cleanup close!
+    const controller = new AbortController();
+    let capturedCloseOpts: { tunnelId?: string; signal?: AbortSignal } | undefined;
+    portForwardClose.mockImplementationOnce(async (opts: { tunnelId?: string; signal?: AbortSignal }) => {
+      capturedCloseOpts = opts;
+      if (opts.signal?.aborted) {
+        throw new Error('cleanup close was aborted!');
+      }
+      return { ok: true as const, closedCount: 1, closedTunnelIds: [sampleTunnel.tunnelId] };
+    });
+    await expect(
+      client.withPortForward(
+        { targetNode: '4668926325', targetPort: 9090, signal: controller.signal },
+        async () => {
+          controller.abort(new Error('caller cancelled'));
+          throw new Error('body cancelled');
+        },
+      ),
+    ).rejects.toThrow('body cancelled');
+    expect(portForwardClose).toHaveBeenCalledTimes(3);
+    expect(capturedCloseOpts?.tunnelId).toBe(sampleTunnel.tunnelId);
+    expect(capturedCloseOpts?.signal).toBeUndefined();
   });
 
   it('enforces managed-session fail-closed authority even when homeDir is overridden', async () => {

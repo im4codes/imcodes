@@ -324,11 +324,30 @@ def _error_from_payload(
         if payload
         else None
     ) or stderr.strip() or fallback
-    if exit_code == 124 or (payload and payload.get("outcome") == "node_timeout"):
+    explicit_outcome = _opt_str(payload, "outcome") if payload else None
+    if explicit_outcome in (
+        "completed",
+        "node_timeout",
+        "spawn_error",
+        "not_dispatched",
+        "dispatched_no_result",
+    ):
+        if explicit_outcome == "node_timeout":
+            return ImcodesTimeoutError(
+                msg, reason=reason, exit_code=exit_code, stderr=stderr, payload=payload
+            )
+        if explicit_outcome == "dispatched_no_result":
+            return ImcodesIndeterminateError(
+                msg, reason=reason, exit_code=exit_code, stderr=stderr, payload=payload
+            )
+        return ImcodesError(
+            msg, reason=reason, exit_code=exit_code, stderr=stderr, payload=payload
+        )
+    if exit_code == 124:
         return ImcodesTimeoutError(
             msg, reason=reason, exit_code=exit_code, stderr=stderr, payload=payload
         )
-    if exit_code == 125 or (payload and payload.get("outcome") == "dispatched_no_result"):
+    if exit_code == 125:
         return ImcodesIndeterminateError(
             msg, reason=reason, exit_code=exit_code, stderr=stderr, payload=payload
         )
@@ -488,18 +507,27 @@ class Imcodes:
             return result
 
         outcome_raw = _opt_str(payload, "outcome")
-        if outcome_raw in (
+        has_explicit_outcome = outcome_raw in (
             "completed",
             "node_timeout",
             "spawn_error",
             "not_dispatched",
             "dispatched_no_result",
-        ):
+        )
+        if has_explicit_outcome:
             outcome: ExecOutcome = outcome_raw  # type: ignore[assignment]
         else:
             outcome = "completed" if proc.returncode == 0 and payload.get("ok") is True else "not_dispatched"
 
-        timed_out = bool(payload.get("timedOut", False) or outcome == "node_timeout" or proc.returncode == 124)
+        # Prefer valid JSON outcome over process returncode so a completed remote
+        # command exiting 124 or 125 is never misclassified as timeout/indeterminate.
+        is_node_timeout = outcome == "node_timeout" or (
+            not has_explicit_outcome and proc.returncode == 124
+        )
+        is_indeterminate = outcome == "dispatched_no_result" or (
+            not has_explicit_outcome and proc.returncode == 125
+        )
+        timed_out = bool(payload.get("timedOut") is True or is_node_timeout)
         raw_exit = _opt_int(payload, "exitCode")
         exit_code = raw_exit if raw_exit is not None else (0 if payload.get("ok") is True and outcome == "completed" else proc.returncode)
         ok = bool(outcome == "completed" and payload.get("ok") is not False and exit_code == 0 and proc.returncode == 0)
@@ -519,7 +547,7 @@ class Imcodes:
             raw=payload,
         )
 
-        if outcome == "node_timeout" or proc.returncode == 124:
+        if is_node_timeout:
             raise ImcodesTimeoutError(
                 result.error or result.diagnostic or f"exec timed out on {machine}",
                 reason=result.reason,
@@ -527,7 +555,7 @@ class Imcodes:
                 stderr=result.stderr or proc.stderr,
                 payload=payload,
             )
-        if outcome == "dispatched_no_result" or proc.returncode == 125:
+        if is_indeterminate:
             raise ImcodesIndeterminateError(
                 result.error or result.diagnostic or f"exec outcome indeterminate on {machine}",
                 reason=result.reason,
@@ -900,10 +928,15 @@ class Imcodes:
 
         raw_result = payload.get("result")
         result_dict = raw_result if isinstance(raw_result, dict) else None
-        outcome = str(payload.get("outcome", "completed" if payload.get("ok") is True else "tool_error"))
+        explicit_outcome = _opt_str(payload, "outcome")
+        outcome = explicit_outcome if explicit_outcome else ("completed" if payload.get("ok") is True else "tool_error")
+        has_explicit_outcome = explicit_outcome is not None
+        is_indeterminate = outcome == "dispatched_no_result" or (
+            not has_explicit_outcome and proc.returncode == 125
+        )
         timed_out = bool(
-            proc.returncode == 124
-            or (result_dict and result_dict.get("timedOut") is True)
+            (result_dict and result_dict.get("timedOut") is True)
+            or (not has_explicit_outcome and proc.returncode == 124)
         )
         exit_code = _opt_int(result_dict, "exitCode") if result_dict else proc.returncode
         ok = bool(payload.get("ok") is True)
@@ -919,7 +952,7 @@ class Imcodes:
             raw=payload,
         )
         if check and not ok:
-            if outcome == "dispatched_no_result" or proc.returncode == 125:
+            if is_indeterminate:
                 raise ImcodesIndeterminateError(
                     rcu_res.error or rcu_res.diagnostic or f"rcu outcome indeterminate on {machine}",
                     reason=rcu_res.reason,
@@ -995,7 +1028,18 @@ class Imcodes:
         force: bool = False,
         command: bool = False,
     ) -> SendResult:
-        args: list[str] = ["send", target, message]
+        if not target.strip():
+            raise ValueError("target must not be empty")
+        if command:
+            if not message.strip():
+                raise ValueError("command requires a non-empty message")
+            if reply:
+                raise ValueError("command cannot be combined with reply")
+            if files:
+                raise ValueError("command cannot be combined with files")
+        elif not message:
+            raise ValueError("message must not be empty")
+        args: list[str] = ["send"]
         if files:
             args.extend(["--files", ",".join(files)])
         if reply:
@@ -1004,6 +1048,7 @@ class Imcodes:
             args.append("--force")
         if command:
             args.append("--command")
+        args.extend(["--", target, message.strip() if command else message])
         proc = self._run(args, include_home=False)
         dispatch_match = _DISPATCH_ID_RE.search(proc.stdout)
         message_match = _MESSAGE_ID_RE.search(proc.stdout)

@@ -7,7 +7,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { chmod, mkdir, readdir, stat, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join, win32 } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import { CHAT_MESSAGE_ORIGINS, USER_MESSAGE_ORIGIN_FIELDS } from '../../shared/chat-message-origin.js';
 import type {
@@ -426,6 +426,36 @@ export interface CronPreCheckSpawnEnvOptions {
 const CRON_EXECUTOR_DIR = dirname(fileURLToPath(import.meta.url));
 
 /**
+ * Convert an absolute file path into a dynamic-`import()`-safe `file://` URL.
+ * Handles Windows drive-letter and UNC paths even when called cross-platform
+ * (Node rejects raw `C:\...` strings with ERR_UNSUPPORTED_ESM_URL_SCHEME).
+ */
+function toEsmFileUrl(filePath: string, isWin: boolean): string {
+  if (/^file:\/\//i.test(filePath)) return filePath;
+  if (!isWin) return pathToFileURL(filePath).href;
+  if (process.platform === 'win32') return pathToFileURL(filePath).href;
+  const slashed = filePath.replace(/\\/g, '/');
+  if (slashed.startsWith('//')) {
+    const rest = slashed.slice(2);
+    const slashIdx = rest.indexOf('/');
+    if (slashIdx < 0) return `file://${rest}`;
+    const host = rest.slice(0, slashIdx);
+    const encoded = rest
+      .slice(slashIdx + 1)
+      .split('/')
+      .map((seg) => encodeURIComponent(seg))
+      .join('/');
+    return `file://${host}/${encoded}`;
+  }
+  const normalized = slashed.startsWith('/') ? slashed : `/${slashed}`;
+  const encoded = normalized
+    .split('/')
+    .map((seg, idx) => (idx === 1 && /^[A-Za-z]:$/.test(seg) ? seg : encodeURIComponent(seg)))
+    .join('/');
+  return `file://${encoded}`;
+}
+
+/**
  * Build a safe spawn environment for cron `preCheck` scripts so `imcodes` CLI
  * is discoverable under systemd / launchd / nvm / bundled daemon-runtime
  * without overwriting caller `PATH` entries or leaking owner authority tokens.
@@ -536,13 +566,16 @@ export function buildCronPreCheckSpawnEnv(
       ];
   const resolvedPySdkDir = pySdkCandidates.find((dir) => pathExists(pathJoin(dir, 'imcodes.py'))) ?? '';
   if (resolvedPySdkDir) {
+    // Preserve caller's PYTHONPATH string verbatim (spaces in dir names and
+    // empty cwd entries like `:/foo` or `/foo::/bar`); only append if absent.
     const existingPyPath = spawnEnv[pythonPathKey] ?? '';
-    const pyEntries = existingPyPath.split(sep).map((p) => p.trim()).filter(Boolean);
-    const seenPy = new Set(pyEntries.map(normalizeEntry));
+    const existingEntries = existingPyPath.length > 0 ? existingPyPath.split(sep) : [];
+    const seenPy = new Set(existingEntries.map(normalizeEntry));
     if (!seenPy.has(normalizeEntry(resolvedPySdkDir))) {
-      pyEntries.push(resolvedPySdkDir);
+      spawnEnv[pythonPathKey] = existingPyPath.length > 0
+        ? `${existingPyPath}${sep}${resolvedPySdkDir}`
+        : resolvedPySdkDir;
     }
-    spawnEnv[pythonPathKey] = pyEntries.join(sep);
     if (!spawnEnv[pythonSdkKey]?.trim()) {
       spawnEnv[pythonSdkKey] = resolvedPySdkDir;
     }
@@ -556,7 +589,7 @@ export function buildCronPreCheckSpawnEnv(
       ];
   const resolvedTsSdkPath = tsSdkCandidates.find((candidate) => pathExists(candidate)) ?? '';
   if (resolvedTsSdkPath && !spawnEnv[tsSdkKey]?.trim()) {
-    spawnEnv[tsSdkKey] = resolvedTsSdkPath;
+    spawnEnv[tsSdkKey] = toEsmFileUrl(resolvedTsSdkPath, isWin);
   }
 
   return spawnEnv;
