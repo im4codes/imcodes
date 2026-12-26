@@ -1649,6 +1649,27 @@ program.command('history').description('Manage local SQLite chat history')
       : 'Saved. A running daemon applies the schedule automatically; otherwise at next start. Cleanup is at server-local 03:00; purged ranges are not restored.' }));
   });
 
+program
+  .command('rcu [args...]')
+  .alias('computer-use')
+  .description('Remote Computer Use (RCU) CLI for desktop/browser/shell_session1 automation (`imcodes rcu docs` for guide)')
+  .helpOption(false)
+  .passThroughOptions()
+  .allowUnknownOption(true)
+  .allowExcessArguments(true)
+  .action(async (args: string[], _opts: Record<string, unknown>, cmd: Command) => {
+    const { runMachineRcuCli } = await import('./cli/machine-rcu.js');
+    const rawArgs = (cmd.parent as { rawArgs?: string[] } | undefined)?.rawArgs;
+    let forwarded = args;
+    if (Array.isArray(rawArgs)) {
+      const idx = rawArgs.findIndex((token) => token === 'rcu' || token === 'computer-use');
+      if (idx >= 0) {
+        forwarded = rawArgs.slice(idx + 1);
+      }
+    }
+    process.exitCode = await runMachineRcuCli(forwarded);
+  });
+
 // ── Memory search CLI ────────────────────────────────────────────────────────
 
 const memoryCmd = program
