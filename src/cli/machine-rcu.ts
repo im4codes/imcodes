@@ -10,9 +10,24 @@ import {
   type ComputerUseDocTopic,
   type ComputerUseToolName,
 } from '../../shared/computer-use.js';
+import {
+  classifyMachineTarget,
+  isLocalComputerUseAlias,
+} from '../../shared/machine-reference.js';
+import {
+  defaultRemoteExecShellForOs,
+  type RemoteExecShell,
+} from '../../shared/remote-exec.js';
 import { SHARED_MACHINE_AUTHORITY_ACTOR_KIND } from '../../shared/shared-machine-authority.js';
 import {
+  classifyAuthorityDenial,
+  listMachines as clientListMachines,
+  MachineControlPlaneError,
+  type MachineListItem,
+} from '../daemon/machine-exec-client.js';
+import {
   createDaemonMachineToolDeps,
+  loadDaemonCredential,
   type DaemonCredential,
   type DaemonMachineToolDepsOverrides,
 } from '../daemon/machine-mcp-deps.js';
@@ -22,6 +37,7 @@ import {
   createSessionTurnAuthorityStateLoader,
   type RefreshSharedMachineAuthorityFn,
 } from '../daemon/shared-machine-authority.js';
+import { shellQuote } from '../util/shell-quote.js';
 
 const COMPUTER_USE_TOOL_SET = new Set<string>(COMPUTER_USE_TOOLS);
 const COMPUTER_USE_DOC_TOPIC_SET = new Set<string>(COMPUTER_USE_DOC_TOPICS);
@@ -32,7 +48,9 @@ const BASE64_FIELD_NAMES = new Set(['data', 'imageBase64', 'screenshot', 'pngBas
 
 export interface MachineRcuCliDeps {
   env?: Record<string, string | undefined>;
-  createDaemonMachineToolDeps?: (overrides?: DaemonMachineToolDepsOverrides) => Pick<MachineToolDeps, 'computerUseCall'>;
+  platform?: NodeJS.Platform;
+  createDaemonMachineToolDeps?: (overrides?: DaemonMachineToolDepsOverrides) => Pick<MachineToolDeps, 'computerUseCall'> & Partial<Pick<MachineToolDeps, 'listMachines'>>;
+  listMachines?: typeof clientListMachines;
   loadCredential?: () => Promise<DaemonCredential | null>;
   loadSharedMachineAuthority?: () => Promise<string | null>;
   refreshSharedMachineAuthority?: RefreshSharedMachineAuthorityFn;
@@ -239,6 +257,44 @@ function parseJsonObjectArguments(raw: string, source: string): { ok: true; valu
   return { ok: true, value: parsed };
 }
 
+function quotePowerShellSingle(value: string): string {
+  // PowerShell treats ASCII ' and Unicode curly single quotes as delimiters inside single-quoted strings.
+  return `'${value.replace(/['\u2018\u2019\u201a\u201b]/g, (ch) => `${ch}${ch}`)}'`;
+}
+
+/**
+ * Serialize `shell_session1` positional command tokens for the target shell.
+ * A single token is treated as a raw command string verbatim (matching `--stdin`);
+ * multiple tokens preserve exact argv boundaries for POSIX `sh`/`bash` or Windows PowerShell.
+ */
+export function formatShellSession1CommandTokens(
+  tokens: readonly string[],
+  shell: RemoteExecShell,
+): string {
+  if (tokens.length === 0) return '';
+  if (tokens.length === 1) return tokens[0]!;
+  if (shell === 'powershell') {
+    return `& ${tokens.map(quotePowerShellSingle).join(' ')}`;
+  }
+  return tokens.map(shellQuote).join(' ');
+}
+
+function localDefaultShell(platform: NodeJS.Platform): RemoteExecShell {
+  return defaultRemoteExecShellForOs(platform === 'win32' ? 'win' : 'linux');
+}
+
+function matchMachineOs<T extends { os?: 'win' | 'mac' | 'linux'; nodeId?: string; refName?: string; name?: string }>(
+  all: readonly T[],
+  machine: string,
+): 'win' | 'mac' | 'linux' | undefined {
+  const target = classifyMachineTarget(machine);
+  if (!target) return undefined;
+  const matches = target.kind === 'node_id'
+    ? all.filter((candidate) => candidate.nodeId === target.value || candidate.name === target.value)
+    : all.filter((candidate) => candidate.refName === target.value);
+  return matches.length === 1 ? matches[0]!.os : undefined;
+}
+
 function normalizeToolName(rawTool: string): string {
   return rawTool === 'shell-session1' ? SHELL_SESSION1_TOOL : rawTool;
 }
@@ -437,6 +493,75 @@ export async function runMachineRcuCli(argv: string[], deps: MachineRcuCliDeps =
     timeoutMs = parsedTimeout;
   }
 
+  const useCustomAuthority = deps.loadSharedMachineAuthority !== undefined
+    || deps.participantTurnRequired !== undefined
+    || deps.isOwnerTurnAuthority !== undefined;
+  const turnAuthorityLoader = useCustomAuthority ? null : createSessionTurnAuthorityStateLoader({ env });
+  const rawLoadSharedMachineAuthority = deps.loadSharedMachineAuthority
+    ?? (async () => (await turnAuthorityLoader!()).authority);
+  let authorityLoaded = false;
+  let cachedAuthority: string | null = null;
+  const loadSharedMachineAuthority = async (): Promise<string | null> => {
+    if (!authorityLoaded) {
+      cachedAuthority = await rawLoadSharedMachineAuthority();
+      authorityLoaded = true;
+    }
+    return cachedAuthority;
+  };
+  const participantTurnRequired = deps.participantTurnRequired
+    ?? (turnAuthorityLoader ? async () => (await turnAuthorityLoader()).isParticipantScoped : undefined);
+  const isOwnerTurnAuthority = deps.isOwnerTurnAuthority
+    ?? (turnAuthorityLoader
+      ? async () => {
+          const state = await turnAuthorityLoader();
+          return !state.isParticipantScoped
+            && (state.authority == null || state.actorKind === SHARED_MACHINE_AUTHORITY_ACTOR_KIND.OWNER);
+        }
+      : undefined);
+  const refreshSharedMachineAuthority = deps.refreshSharedMachineAuthority
+    ?? (useCustomAuthority ? undefined : createSessionSharedMachineAuthorityRefresher({ env }));
+
+  const rawLoadCredential = opts.home
+    ? () => loadCredentialFromHome(opts.home!, readFileFn)
+    : (deps.loadCredential ?? loadDaemonCredential);
+  let credentialLoaded = false;
+  let cachedCredential: DaemonCredential | null = null;
+  const loadCredential = async (): Promise<DaemonCredential | null> => {
+    if (!credentialLoaded) {
+      cachedCredential = await rawLoadCredential();
+      credentialLoaded = true;
+    }
+    return cachedCredential;
+  };
+
+  let cachedListEntry: { authorityKey: string; items: MachineListItem[] } | null = null;
+  const baseListMachines = deps.listMachines ?? clientListMachines;
+  const cachedListMachines: typeof clientListMachines = async (listOpts) => {
+    const authorityKey = listOpts.sharedMachineAuthority ?? '';
+    if (cachedListEntry && cachedListEntry.authorityKey === authorityKey && !listOpts.signal?.aborted) {
+      return cachedListEntry.items;
+    }
+    const items = await baseListMachines(listOpts);
+    cachedListEntry = { authorityKey, items };
+    return items;
+  };
+
+  const machineDepsFactory = deps.createDaemonMachineToolDeps ?? createDaemonMachineToolDeps;
+  const machineDeps = machineDepsFactory({
+    loadCredential,
+    listMachines: cachedListMachines,
+    ...(deps.localComputerUseCall ? { localComputerUseCall: deps.localComputerUseCall } : {}),
+    loadSharedMachineAuthority,
+    ...(refreshSharedMachineAuthority ? { refreshSharedMachineAuthority } : {}),
+    ...(participantTurnRequired ? { participantTurnRequired } : {}),
+    ...(isOwnerTurnAuthority ? { isOwnerTurnAuthority } : {}),
+  });
+
+  if (!machineDeps.computerUseCall) {
+    writeError(stderr, stdout, opts.json, 'computer use transport is unavailable');
+    return 1;
+  }
+
   let toolArgs: Record<string, unknown> = {};
   if (opts.argsJson !== undefined) {
     const res = parseJsonObjectArguments(opts.argsJson, '--args');
@@ -460,7 +585,87 @@ export async function runMachineRcuCli(argv: string[], deps: MachineRcuCliDeps =
     }
     toolArgs = res.value;
   } else if (hasShellPositional) {
-    toolArgs = { command: opts.commandTokens.join(' ') };
+    let targetShell: RemoteExecShell = defaultRemoteExecShellForOs(undefined);
+    if (opts.commandTokens.length > 1) {
+      const localShell = localDefaultShell(deps.platform ?? process.platform);
+      if (isLocalComputerUseAlias(machine)) {
+        targetShell = localShell;
+      } else if (deps.createDaemonMachineToolDeps && !deps.listMachines) {
+        if (machineDeps.listMachines) {
+          try {
+            const summaries = await machineDeps.listMachines({
+              includeOffline: true,
+              ...(deps.signal ? { signal: deps.signal } : {}),
+            });
+            targetShell = defaultRemoteExecShellForOs(matchMachineOs(summaries, machine));
+          } catch (err) {
+            writeError(stderr, stdout, opts.json, err instanceof Error ? err.message : String(err));
+            return 1;
+          }
+        }
+      } else {
+        let creds: DaemonCredential | null;
+        try {
+          creds = await loadCredential();
+        } catch (err) {
+          writeError(stderr, stdout, opts.json, err instanceof Error ? err.message : String(err));
+          return 1;
+        }
+        if (creds?.serverId && machine === creds.serverId) {
+          targetShell = localShell;
+        } else if (creds) {
+          let activeAuthority: string | null;
+          try {
+            activeAuthority = await loadSharedMachineAuthority();
+          } catch (err) {
+            writeError(stderr, stdout, opts.json, err instanceof Error ? err.message : String(err));
+            return 1;
+          }
+          const fetchList = (authority: string | null) => cachedListMachines({
+            serverUrl: creds!.serverUrl,
+            sourceServerId: creds!.serverId,
+            sourceToken: creds!.token,
+            ...(authority ? { sharedMachineAuthority: authority } : {}),
+            includeOffline: true,
+            ...(deps.signal ? { signal: deps.signal } : {}),
+          });
+          let items: MachineListItem[];
+          try {
+            items = await fetchList(activeAuthority);
+          } catch (err) {
+            if (
+              activeAuthority
+              && err instanceof MachineControlPlaneError
+              && err.kind === 'http_status'
+              && err.details?.status === 403
+              && classifyAuthorityDenial(err) === 'confirmed_turn_invalidation'
+              && refreshSharedMachineAuthority
+            ) {
+              const refreshed = await refreshSharedMachineAuthority(activeAuthority);
+              if (refreshed.retry) {
+                cachedAuthority = refreshed.authority;
+                authorityLoaded = true;
+                activeAuthority = refreshed.authority;
+                try {
+                  items = await fetchList(activeAuthority);
+                } catch (retryErr) {
+                  writeError(stderr, stdout, opts.json, retryErr instanceof Error ? retryErr.message : String(retryErr));
+                  return 1;
+                }
+              } else {
+                writeError(stderr, stdout, opts.json, err.message);
+                return 1;
+              }
+            } else {
+              writeError(stderr, stdout, opts.json, err instanceof Error ? err.message : String(err));
+              return 1;
+            }
+          }
+          targetShell = defaultRemoteExecShellForOs(matchMachineOs(items, machine));
+        }
+      }
+    }
+    toolArgs = { command: formatShellSession1CommandTokens(opts.commandTokens, targetShell) };
   } else if (opts.stdin) {
     let stdinCommand: string;
     try {
@@ -484,44 +689,6 @@ export async function runMachineRcuCli(argv: string[], deps: MachineRcuCliDeps =
       opts.json,
       `arguments exceed max size (${serializedArgsBytes} > ${COMPUTER_USE_MAX_ARGUMENT_BYTES} bytes)`,
     );
-    return 1;
-  }
-
-  const useCustomAuthority = deps.loadSharedMachineAuthority !== undefined
-    || deps.participantTurnRequired !== undefined
-    || deps.isOwnerTurnAuthority !== undefined;
-  const turnAuthorityLoader = useCustomAuthority ? null : createSessionTurnAuthorityStateLoader({ env });
-  const loadSharedMachineAuthority = deps.loadSharedMachineAuthority
-    ?? (async () => (await turnAuthorityLoader!()).authority);
-  const participantTurnRequired = deps.participantTurnRequired
-    ?? (turnAuthorityLoader ? async () => (await turnAuthorityLoader()).isParticipantScoped : undefined);
-  const isOwnerTurnAuthority = deps.isOwnerTurnAuthority
-    ?? (turnAuthorityLoader
-      ? async () => {
-          const state = await turnAuthorityLoader();
-          return !state.isParticipantScoped
-            && (state.authority == null || state.actorKind === SHARED_MACHINE_AUTHORITY_ACTOR_KIND.OWNER);
-        }
-      : undefined);
-  const refreshSharedMachineAuthority = deps.refreshSharedMachineAuthority
-    ?? (useCustomAuthority ? undefined : createSessionSharedMachineAuthorityRefresher({ env }));
-
-  const loadCredential = opts.home
-    ? () => loadCredentialFromHome(opts.home!, readFileFn)
-    : deps.loadCredential;
-
-  const machineDepsFactory = deps.createDaemonMachineToolDeps ?? createDaemonMachineToolDeps;
-  const machineDeps = machineDepsFactory({
-    ...(loadCredential ? { loadCredential } : {}),
-    ...(deps.localComputerUseCall ? { localComputerUseCall: deps.localComputerUseCall } : {}),
-    loadSharedMachineAuthority,
-    ...(refreshSharedMachineAuthority ? { refreshSharedMachineAuthority } : {}),
-    ...(participantTurnRequired ? { participantTurnRequired } : {}),
-    ...(isOwnerTurnAuthority ? { isOwnerTurnAuthority } : {}),
-  });
-
-  if (!machineDeps.computerUseCall) {
-    writeError(stderr, stdout, opts.json, 'computer use transport is unavailable');
     return 1;
   }
 

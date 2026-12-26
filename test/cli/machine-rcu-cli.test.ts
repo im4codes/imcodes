@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { describe, expect, it, vi } from 'vitest';
 import {
   COMPUTER_USE_MAX_ARGUMENT_BYTES,
@@ -6,7 +7,8 @@ import {
   computerUseDocs,
 } from '../../shared/computer-use.js';
 import { createProgram } from '../../src/cli.js';
-import { runMachineRcuCli } from '../../src/cli/machine-rcu.js';
+import { formatShellSession1CommandTokens, runMachineRcuCli } from '../../src/cli/machine-rcu.js';
+import { MachineControlPlaneError, type MachineListItem } from '../../src/daemon/machine-exec-client.js';
 import { createDaemonMachineToolDeps } from '../../src/daemon/machine-mcp-deps.js';
 import type { ComputerUseToolResult } from '../../src/daemon/memory-mcp-tools.js';
 
@@ -174,7 +176,7 @@ describe('imcodes rcu CLI (machine-rcu)', () => {
     expect(computerUseCall).toHaveBeenCalledWith({
       machine: '7392041865',
       tool: 'shell_session1',
-      arguments: { command: 'echo hi' },
+      arguments: { command: "'echo' 'hi'" },
       timeoutMs: 300000,
     });
     expect(capPos.out.join('')).toBe('hello out\n');
@@ -196,6 +198,186 @@ describe('imcodes rcu CLI (machine-rcu)', () => {
       tool: 'shell_session1',
       arguments: { command: 'whoami\n' },
     });
+  });
+
+  it('preserves multi-token argument boundaries on POSIX (incl. spaces, empty string, quotes) and keeps single-token/stdin verbatim', async () => {
+    const computerUseCall = vi.fn(async (input): Promise<ComputerUseToolResult> => ({
+      outcome: 'completed',
+      result: {
+        correlationId: 'cid-args',
+        ok: true,
+        tool: input.tool,
+        durationMs: 2,
+        content: [{
+          type: 'text',
+          text: JSON.stringify({ exitCode: 0, stdout: '', stderr: '', timedOut: false, truncated: false }),
+        }],
+      },
+    }));
+
+    // Multi-token positional call through runMachineRcuCli
+    const capMulti = makeCapture();
+    const codeMulti = await runMachineRcuCli(
+      ['7392041865', 'shell_session1', '--', 'printf', '%s', 'two words', '', "it's $HOME"],
+      {
+        ...capMulti,
+        loadSharedMachineAuthority: async () => null,
+        createDaemonMachineToolDeps: () => ({ computerUseCall }),
+      },
+    );
+    expect(codeMulti).toBe(0);
+    const posixCmd = (computerUseCall.mock.calls[0]?.[0]?.arguments as { command: string }).command;
+    expect(posixCmd).toBe("'printf' '%s' 'two words' '' 'it'\\''s $HOME'");
+
+    // Counterexample executed in real sh -lc: proves argv boundaries survive intact
+    if (process.platform !== 'win32') {
+      const probeCmd = formatShellSession1CommandTokens(
+        ['printf', '%s\\0', 'two words', '', "it's $HOME"],
+        'sh',
+      );
+      const out = execFileSync('sh', ['-lc', probeCmd], { encoding: 'utf8' });
+      expect(out.split('\0').slice(0, -1)).toEqual(['two words', '', "it's $HOME"]);
+    }
+
+    // Single raw command string stays verbatim (no extra quoting)
+    const capSingle = makeCapture();
+    const codeSingle = await runMachineRcuCli(
+      ['7392041865', 'shell_session1', '--', 'echo a | wc -c'],
+      {
+        ...capSingle,
+        loadSharedMachineAuthority: async () => null,
+        createDaemonMachineToolDeps: () => ({ computerUseCall }),
+      },
+    );
+    expect(codeSingle).toBe(0);
+    expect(computerUseCall).toHaveBeenLastCalledWith({
+      machine: '7392041865',
+      tool: 'shell_session1',
+      arguments: { command: 'echo a | wc -c' },
+    });
+
+    // Stdin stays verbatim
+    const capStdin = makeCapture();
+    const codeStdin = await runMachineRcuCli(
+      ['7392041865', 'shell_session1', '--stdin'],
+      {
+        ...capStdin,
+        stdin: 'printf "%s\\n" "two words"\n',
+        loadSharedMachineAuthority: async () => null,
+        createDaemonMachineToolDeps: () => ({ computerUseCall }),
+      },
+    );
+    expect(codeStdin).toBe(0);
+    expect(computerUseCall).toHaveBeenLastCalledWith({
+      machine: '7392041865',
+      tool: 'shell_session1',
+      arguments: { command: 'printf "%s\\n" "two words"\n' },
+    });
+  });
+
+  it('selects PowerShell quoting for Windows targets (nodeId, marker, refName, local) and fails closed on listMachines error', async () => {
+    const winMachine: MachineListItem = {
+      serverId: 'srv-win',
+      nodeId: '7392041865',
+      refName: 'win-office',
+      displayName: 'Win Office',
+      os: 'win',
+      online: true,
+      execEnabled: true,
+    };
+    const computerUseCall = vi.fn(async (input): Promise<ComputerUseToolResult> => ({
+      outcome: 'completed',
+      result: {
+        correlationId: 'cid-win',
+        ok: true,
+        tool: input.tool,
+        durationMs: 2,
+        content: [{
+          type: 'text',
+          text: JSON.stringify({ exitCode: 0, stdout: '', stderr: '', timedOut: false, truncated: false }),
+        }],
+      },
+    }));
+    const listMachines = vi.fn(async () => [winMachine]);
+    const creds = { serverUrl: 'https://im.example', serverId: 'srv-src', token: 'tok-1' };
+
+    for (const target of ['7392041865', '^^(7392041865)', 'win-office']) {
+      const cap = makeCapture();
+      const code = await runMachineRcuCli(
+        [target, 'shell_session1', '--', 'Write-Output', 'two words', '', "it's ok", '$env:PATH', 'a\u2019b'],
+        {
+          ...cap,
+          loadCredential: async () => creds,
+          loadSharedMachineAuthority: async () => null,
+          listMachines,
+          createDaemonMachineToolDeps: () => ({ computerUseCall }),
+        },
+      );
+      expect(code, target).toBe(0);
+      expect(computerUseCall).toHaveBeenLastCalledWith({
+        machine: target,
+        tool: 'shell_session1',
+        arguments: { command: "& 'Write-Output' 'two words' '' 'it''s ok' '$env:PATH' 'a\u2019\u2019b'" },
+      });
+    }
+
+    // Single raw PowerShell command string stays verbatim
+    const capSingleWin = makeCapture();
+    const codeSingleWin = await runMachineRcuCli(
+      ['7392041865', 'shell_session1', '--', 'Get-Date; hostname'],
+      {
+        ...capSingleWin,
+        loadCredential: async () => creds,
+        loadSharedMachineAuthority: async () => null,
+        listMachines,
+        createDaemonMachineToolDeps: () => ({ computerUseCall }),
+      },
+    );
+    expect(codeSingleWin).toBe(0);
+    expect(computerUseCall).toHaveBeenLastCalledWith({
+      machine: '7392041865',
+      tool: 'shell_session1',
+      arguments: { command: 'Get-Date; hostname' },
+    });
+
+    // Local target follows local platform without calling listMachines
+    listMachines.mockClear();
+    const capLocalWin = makeCapture();
+    expect(await runMachineRcuCli(
+      ['local', 'shell_session1', '--', 'Write-Output', 'two words', ''],
+      {
+        ...capLocalWin,
+        platform: 'win32',
+        loadSharedMachineAuthority: async () => null,
+        listMachines,
+        createDaemonMachineToolDeps: () => ({ computerUseCall }),
+      },
+    )).toBe(0);
+    expect(listMachines).not.toHaveBeenCalled();
+    expect(computerUseCall).toHaveBeenLastCalledWith({
+      machine: 'local',
+      tool: 'shell_session1',
+      arguments: { command: "& 'Write-Output' 'two words' ''" },
+    });
+
+    // Control-plane error during target OS lookup fails closed without dispatching
+    computerUseCall.mockClear();
+    const capErr = makeCapture();
+    const codeErr = await runMachineRcuCli(
+      ['7392041865', 'shell_session1', '--', 'echo', 'two words'],
+      {
+        ...capErr,
+        loadCredential: async () => creds,
+        loadSharedMachineAuthority: async () => null,
+        listMachines: async () => {
+          throw new MachineControlPlaneError('http_status', 'machines lookup failed (503)', { status: 503 });
+        },
+        createDaemonMachineToolDeps: () => ({ computerUseCall }),
+      },
+    );
+    expect(codeErr).toBe(1);
+    expect(capErr.err.join('')).toContain('machines lookup failed (503)');
+    expect(computerUseCall).not.toHaveBeenCalled();
   });
 
   it('maps timedOut -> 124, dispatched_no_result -> 125, and not_dispatched/tool_error -> 1', async () => {
