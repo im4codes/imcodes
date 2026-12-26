@@ -4,7 +4,7 @@
 
 📖 **[Full Online User Guide →](https://im.codes/guide/en.html)**
 
-**Managing dozens of tasks, projects, and AIs should be as easy as breathing.**
+**Managing dozens of projects, tasks, devices, and AIs should be as easy as breathing.**
 
 > Stop chatting with one AI. Command an AI Force.<br>
 > One workbench — every model, every machine, under your command.<br>

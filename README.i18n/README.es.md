@@ -4,7 +4,7 @@
 
 📖 **[Guía de usuario completa en línea →](https://im.codes/guide/es.html)**
 
-**Gestionar decenas de tareas, proyectos e IAs debería ser tan fácil como respirar.**
+**Gestionar decenas de proyectos, tareas, dispositivos e IAs debería ser tan fácil como respirar.**
 
 > Deja de chatear con una sola IA. Dirige una AI Force.<br>
 > Un solo workbench: cada modelo y cada máquina bajo tu mando.<br>

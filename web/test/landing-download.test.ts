@@ -414,6 +414,20 @@ describe('landing/index.html Liquid Glass UI, IM.codes pain-point narrative & de
       }
     }
 
+    // Verify 4-dimension core slogan ordering across all 7 languages
+    expect(dom.window.document.querySelector('[data-i18n="tagline"]')?.textContent).toBe(
+      'Managing dozens of projects, tasks, devices, and AIs should be as easy as breathing.',
+    );
+    expect(api.I18N['zh-CN'].tagline).toBe('管理多项目、多任务、多设备、多AI，就应该像喝水一样简单！');
+    expect(api.I18N['zh-TW'].tagline).toBe('管理多專案、多任務、多裝置、多AI，就應該像喝水一樣簡單！');
+    expect(api.I18N.ja.tagline).toBe('いくつものプロジェクト、タスク、デバイス、複数の AI を操ることは、呼吸するほど自然で簡単であるべきです。');
+    expect(api.I18N.ko.tagline).toBe('수십 개의 프로젝트, 작업, 기기, AI를 다루는 일은 숨 쉬는 것처럼 쉬워야 합니다.');
+    expect(api.I18N.es.tagline).toBe('Gestionar decenas de proyectos, tareas, dispositivos e IAs debería ser tan fácil como respirar.');
+    expect(api.I18N.ru.tagline).toBe('Управлять десятками проектов, задач, устройств и ИИ должно быть так же просто, как дышать.');
+    for (const lang of api.SUPPORTED.filter((l) => l !== 'en')) {
+      expect(api.I18N[lang].tagline).not.toMatch(/effortless/i);
+    }
+
     const platformKeys = Object.keys(api.PLATFORM_I18N.en);
     for (const lang of api.SUPPORTED) {
       const pdict = api.PLATFORM_I18N[lang];
