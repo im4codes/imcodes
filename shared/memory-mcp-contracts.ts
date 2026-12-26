@@ -1447,7 +1447,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.CRON_CREATE_SELF]: {
     name: MEMORY_MCP_TOOL_NAMES.CRON_CREATE_SELF,
-    description: `Self-wakeup (auto identity). For deterministic/structured tasks (checks, sync, cleanup, fixed remote cmds via imcodes exec), prefer preCheck script-first: 0 tokens on OK, no SILENT needed, wake AI only on anomaly. Min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES}m (>=${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m default; <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m needs shortIntervalReason).`,
+    description: `Preferred self-wakeup for current session; Identity is automatic. For deterministic/structured tasks (checks, sync, cleanup, remote cmds via imcodes exec), prefer preCheck script-first: 0 tokens on OK, no SILENT needed, wake AI only on anomaly. Min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES}m (>=${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m default; <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m needs shortIntervalReason).`,
     inputSchema: objectSchema({
       cronExpr: stringSchema(`Cron expr (min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES}m; >=${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m keepalive default; <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m needs shortIntervalReason).`),
       shortIntervalReason: stringSchema(SHORT_INTERVAL_REASON_DESC),
@@ -1494,7 +1494,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.CRON_CREATE]: {
     name: MEMORY_MCP_TOOL_NAMES.CRON_CREATE,
-    description: `Schedule cross-session send (for deterministic tasks waking only self on anomaly, use cron_create_self + preCheck script-first). Min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES}m; <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m needs shortIntervalReason.`,
+    description: `Schedule cross-session send (for deterministic tasks waking only self on anomaly, use cron_create_self + preCheck script-first). Min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES} minutes; <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m needs shortIntervalReason.`,
     inputSchema: objectSchema({
       name: stringSchema('Job name.'),
       cronExpr: stringSchema(`Cron expr (min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES} minutes; <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m needs shortIntervalReason).`),

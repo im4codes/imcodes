@@ -1232,7 +1232,7 @@
     },
     {
       "name": "cron_create_self",
-      "description": "Self-wakeup (auto identity). For deterministic/structured tasks (checks, sync, cleanup, fixed remote cmds via imcodes exec), prefer preCheck script-first: 0 tokens on OK, no SILENT needed, wake AI only on anomaly. Min 5m (>=20m default; <20m needs shortIntervalReason).",
+      "description": "Preferred self-wakeup for current session; Identity is automatic. For deterministic/structured tasks (checks, sync, cleanup, remote cmds via imcodes exec), prefer preCheck script-first: 0 tokens on OK, no SILENT needed, wake AI only on anomaly. Min 5m (>=20m default; <20m needs shortIntervalReason).",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -1445,7 +1445,7 @@
     },
     {
       "name": "cron_create",
-      "description": "Schedule cross-session send (for deterministic tasks waking only self on anomaly, use cron_create_self + preCheck script-first). Min 5m; <20m needs shortIntervalReason.",
+      "description": "Schedule cross-session send (for deterministic tasks waking only self on anomaly, use cron_create_self + preCheck script-first). Min 5 minutes; <20m needs shortIntervalReason.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -4429,7 +4429,7 @@
     },
     {
       "name": "cron_create_self",
-      "description": "Self-wakeup (auto identity). For deterministic/structured tasks (checks, sync, cleanup, fixed remote cmds via imcodes exec), prefer preCheck script-first: 0 tokens on OK, no SILENT needed, wake AI only on anomaly. Min 5m (>=20m default; <20m needs shortIntervalReason).",
+      "description": "Preferred self-wakeup for current session; Identity is automatic. For deterministic/structured tasks (checks, sync, cleanup, remote cmds via imcodes exec), prefer preCheck script-first: 0 tokens on OK, no SILENT needed, wake AI only on anomaly. Min 5m (>=20m default; <20m needs shortIntervalReason).",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -4642,7 +4642,7 @@
     },
     {
       "name": "cron_create",
-      "description": "Schedule cross-session send (for deterministic tasks waking only self on anomaly, use cron_create_self + preCheck script-first). Min 5m; <20m needs shortIntervalReason.",
+      "description": "Schedule cross-session send (for deterministic tasks waking only self on anomaly, use cron_create_self + preCheck script-first). Min 5 minutes; <20m needs shortIntervalReason.",
       "inputSchema": {
         "type": "object",
         "properties": {
