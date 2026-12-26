@@ -567,9 +567,14 @@ export async function recordDeliverable(
       const nextSummary = input.summary !== undefined ? input.summary : existing.summary;
       const nextTagsJson = input.tags !== undefined ? JSON.stringify(input.tags) : existing.tags_json;
       const nextPinned = input.pinned !== undefined ? input.pinned : Boolean(existing.pinned);
-      const nextPinnedAt = input.pinned !== undefined
-        ? (input.pinned ? (existing.pinned ? toNullableNumber(existing.pinned_at) ?? now : now) : null)
-        : toNullableNumber(existing.pinned_at);
+      const hasItemUpdate = Boolean(input.items && input.items.length > 0);
+      const nextPinnedAt = nextPinned
+        ? (hasItemUpdate
+          ? now
+          : (input.pinned !== undefined
+            ? (existing.pinned ? toNullableNumber(existing.pinned_at) ?? now : now)
+            : toNullableNumber(existing.pinned_at)))
+        : null;
       const nextServerId = input.serverId !== undefined ? (input.serverId ?? null) : existing.server_id;
       const nextSessionName = input.sessionName !== undefined ? (input.sessionName ?? null) : existing.session_name;
       const nextProjectName = input.projectName !== undefined ? (input.projectName ?? null) : existing.project_name;

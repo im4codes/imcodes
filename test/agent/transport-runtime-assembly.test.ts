@@ -566,6 +566,13 @@ describe('buildProviderContextPayload', () => {
       expect(payload.systemText).toContain('"repeatedMentions":"full_token_on_every_occurrence_never_drop_id"');
       expect(payload.systemText).toContain('"afterRename":"use_latest_name_and_keep_same_id"');
       expect(payload.systemText).toContain('"forbidden"');
+      expect(payload.systemText).toContain('MANDATORY: Call record_deliverable BEFORE your final reply in the same turn');
+      expect(payload.systemText).toContain('creating, updating, re-rendering, reworking, or replacing final user-facing deliverables');
+      expect(payload.systemText).toContain('deliverableId/groupKey');
+      expect(payload.systemText).toContain('Brain MUST call it in the main session');
+      const deliverableLine = payload.systemText?.split('\n').find((line) => line.startsWith('MANDATORY: Call record_deliverable'));
+      expect(deliverableLine).toBeTruthy();
+      expect(deliverableLine!.length).toBeLessThanOrEqual(450);
       expect(payload.sessionSystemText).toContain('cross-sdk identity sentinel');
       expect(payload.assembledMessage).toBe('What did we decide about memory recall last week?');
     }

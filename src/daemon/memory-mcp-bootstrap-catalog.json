@@ -1856,7 +1856,7 @@
     },
     {
       "name": "record_deliverable",
-      "description": "Save/update a user deliverable (single file/doc/URL or group) with optional message link.",
+      "description": "MANDATORY before replying on create/update/rework of final user deliverables (file/doc/URL/group); pass deliverableId/groupKey + items to re-anchor reply capsule & order.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -7070,7 +7070,7 @@
     },
     {
       "name": "record_deliverable",
-      "description": "Save/update a user deliverable (single file/doc/URL or group) with optional message link.",
+      "description": "MANDATORY before replying on create/update/rework of final user deliverables (file/doc/URL/group); pass deliverableId/groupKey + items to re-anchor reply capsule & order.",
       "inputSchema": {
         "type": "object",
         "properties": {
