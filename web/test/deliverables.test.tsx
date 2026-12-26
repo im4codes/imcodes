@@ -3092,4 +3092,114 @@ describe('ChatView deliverable entry-point integration', () => {
     await latest!.refresh();
     await waitFor(() => expect(latest?.counts.byCategory).toEqual({ all: 1, video: 1, image: 0 }));
   });
+
+  it('hides stale byCategory while switching filters or on request failure, then shows new counts on retry', async () => {
+    let failPinned = true;
+    apiMocks.listDeliverables.mockImplementation(async (params: {
+      scope?: string;
+      category?: string;
+      pinnedOnly?: boolean;
+      pageSize?: number;
+    }) => {
+      if (params.pageSize === 50 && params.scope === DELIVERABLE_SCOPES.SESSION) {
+        return {
+          items: [],
+          total: 12,
+          page: 1,
+          pageSize: 50,
+          totalPages: 1,
+          counts: { total: 12, pinned: 2, currentSession: 12, byCategory: { all: 12, video: 8 } },
+        };
+      }
+      if (params.pinnedOnly) {
+        if (failPinned) {
+          throw new Error('network_failure');
+        }
+        return {
+          items: [],
+          total: 2,
+          page: 1,
+          pageSize: 20,
+          totalPages: 1,
+          counts: { total: 12, pinned: 2, currentSession: 12, byCategory: { all: 2, video: 1 } },
+        };
+      }
+      return {
+        items: [],
+        total: 12,
+        page: 1,
+        pageSize: 20,
+        totalPages: 1,
+        counts: { total: 12, pinned: 2, currentSession: 12, byCategory: { all: 12, video: 8 } },
+      };
+    });
+
+    let latest: ReturnType<typeof useDeliverables> | null = null;
+    function Harness() {
+      latest = useDeliverables({ serverId: 'srv_1', sessionName: 'deck_demo_brain', projectDir: '/work', enabled: true });
+      return h(DeliverablesBar, {
+        expanded: true,
+        onExpandedChange: vi.fn(),
+        items: latest.items,
+        total: latest.total,
+        page: latest.page,
+        totalPages: latest.totalPages,
+        counts: latest.counts,
+        scope: latest.scope,
+        category: latest.category,
+        pinnedOnly: latest.pinnedOnly,
+        query: latest.query,
+        loading: latest.loading,
+        mutating: latest.mutating,
+        error: latest.error,
+        currentServerId: 'srv_1',
+        currentProjectDir: '/work',
+        currentSessionName: 'deck_demo_brain',
+        onScopeChange: latest.setScope,
+        onCategoryChange: latest.setCategory,
+        onPinnedOnlyChange: latest.setPinnedOnly,
+        onQueryChange: latest.setQuery,
+        onPageChange: latest.setPage,
+        onOpenItem: vi.fn(),
+        onJumpToSource: vi.fn(),
+        onUpdate: latest.update,
+        onTogglePin: latest.togglePin,
+        onDelete: latest.remove,
+        onRefresh: () => void latest?.refresh(),
+        onDismissError: latest.clearError,
+      });
+    }
+
+    const view = render(h(Harness, {}));
+    const select = () => view.getByLabelText('deliverables.categoryLabel') as HTMLSelectElement;
+    const optionTexts = () => Array.from(select().options).map((o) => o.textContent);
+
+    // A succeeds -> shows A counts.
+    await waitFor(() => expect(latest?.counts.byCategory).toEqual({ all: 12, video: 8 }));
+    expect(optionTexts()).toContain('deliverables.cat_all (12)');
+    expect(optionTexts()).toContain('deliverables.cat_video (8)');
+
+    // Switching category keeps the same filter counts visible.
+    latest!.setCategory('video');
+    await waitFor(() => expect(latest?.category).toBe('video'));
+    expect(latest?.counts.byCategory).toEqual({ all: 12, video: 8 });
+    expect(optionTexts()).toContain('deliverables.cat_video (8)');
+
+    // Switch to B (pinnedOnly=true) which fails -> error set and NO stale A counts displayed.
+    latest!.setPinnedOnly(true);
+    await waitFor(() => expect(latest?.error).toBe('network_failure'));
+    expect(latest?.pinnedOnly).toBe(true);
+    expect(latest?.counts.byCategory).toBeUndefined();
+    expect(optionTexts()).toContain('deliverables.cat_all');
+    expect(optionTexts()).toContain('deliverables.cat_video');
+    expect(optionTexts().every((text) => !text?.includes('('))).toBe(true);
+
+    // Retry B succeeds -> shows B counts.
+    failPinned = false;
+    await latest!.refresh();
+    await waitFor(() => expect(latest?.counts.byCategory).toEqual({ all: 2, video: 1 }));
+    expect(latest?.error).toBeNull();
+    expect(optionTexts()).toContain('deliverables.cat_all (2)');
+    expect(optionTexts()).toContain('deliverables.cat_video (1)');
+  });
 });

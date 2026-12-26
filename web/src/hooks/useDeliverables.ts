@@ -97,6 +97,7 @@ interface WindowPanelState {
   total: number;
   totalPages: number;
   counts: DeliverableCountsState;
+  byCategoryKey: string | null;
   loading: boolean;
   error: string | null;
 }
@@ -108,6 +109,7 @@ function createEmptyPanelState(gen: number, loading = false): WindowPanelState {
     total: 0,
     totalPages: 1,
     counts: EMPTY_COUNTS,
+    byCategoryKey: null,
     loading,
     error: null,
   };
@@ -123,6 +125,7 @@ function isEmptyIdlePanelState(prev: WindowPanelState, gen: number): boolean {
     && prev.counts.pinned === 0
     && prev.counts.currentSession === 0
     && prev.counts.byCategory === undefined
+    && prev.byCategoryKey === null
     && prev.loading === false
     && prev.error === null
   );
@@ -274,15 +277,26 @@ export function useDeliverables({
     setPageState({ gen: windowGenRef.current, page: Math.max(1, Math.floor(next)) });
   }, []);
 
+  const effectiveScope: DeliverableScope = (
+    (scope === DELIVERABLE_SCOPES.SERVER && !serverId)
+    || (scope === DELIVERABLE_SCOPES.PROJECT && !projectDir)
+    || (scope === DELIVERABLE_SCOPES.SESSION && !sessionName)
+  ) ? DELIVERABLE_SCOPES.ALL : scope;
+  const categoryCountsKey = JSON.stringify([
+    windowGen,
+    effectiveScope,
+    serverId ?? '',
+    projectDir ?? '',
+    sessionName ?? '',
+    pinnedOnly ? 1 : 0,
+    debouncedQuery,
+  ]);
+
   const fetchPanelList = useCallback(async () => {
     if (!enabled) return;
     const capturedIdentity = identityRef.current;
     const capturedGen = windowGenRef.current;
-    const effectiveScope: DeliverableScope = (
-      (scope === DELIVERABLE_SCOPES.SERVER && !serverId)
-      || (scope === DELIVERABLE_SCOPES.PROJECT && !projectDir)
-      || (scope === DELIVERABLE_SCOPES.SESSION && !sessionName)
-    ) ? DELIVERABLE_SCOPES.ALL : scope;
+    const capturedCountsKey = categoryCountsKey;
 
     const seq = ++listSeqRef.current;
     setPanelState((prev) => (
@@ -310,6 +324,8 @@ export function useDeliverables({
       ) return;
       const nextTotal = typeof res.total === 'number' ? res.total : 0;
       const nextTotalPages = Math.max(1, typeof res.totalPages === 'number' ? res.totalPages : 1);
+      const nextByCategory = normalizeByCategory(res.counts?.byCategory);
+      const nextByCategoryKey = nextByCategory ? capturedCountsKey : null;
       if (page > nextTotalPages) {
         setPanelState((prev) => {
           const base = prev.gen === capturedGen ? prev : createEmptyPanelState(capturedGen, false);
@@ -317,13 +333,14 @@ export function useDeliverables({
             ...base,
             total: nextTotal,
             totalPages: nextTotalPages,
+            byCategoryKey: nextByCategoryKey,
             counts: {
               total: typeof res.counts?.total === 'number' ? res.counts.total : base.counts.total,
               pinned: typeof res.counts?.pinned === 'number' ? res.counts.pinned : base.counts.pinned,
               currentSession: typeof res.counts?.currentSession === 'number'
                 ? res.counts.currentSession
                 : base.counts.currentSession,
-              byCategory: normalizeByCategory(res.counts?.byCategory),
+              byCategory: nextByCategory,
             },
             error: null,
           };
@@ -341,13 +358,14 @@ export function useDeliverables({
           items: nextItems,
           total: nextTotal,
           totalPages: nextTotalPages,
+          byCategoryKey: nextByCategoryKey,
           counts: {
             total: typeof res.counts?.total === 'number' ? res.counts.total : base.counts.total,
             pinned: typeof res.counts?.pinned === 'number' ? res.counts.pinned : base.counts.pinned,
             currentSession: typeof res.counts?.currentSession === 'number'
               ? res.counts.currentSession
               : base.counts.currentSession,
-            byCategory: normalizeByCategory(res.counts?.byCategory),
+            byCategory: nextByCategory,
           },
           loading: false,
           error: null,
@@ -369,7 +387,7 @@ export function useDeliverables({
         };
       });
     }
-  }, [category, debouncedQuery, enabled, page, pageSize, pinnedOnly, projectDir, scope, serverId, sessionName]);
+  }, [category, categoryCountsKey, debouncedQuery, effectiveScope, enabled, page, pageSize, pinnedOnly, projectDir, serverId, sessionName]);
 
   const fetchSessionList = useCallback(async () => {
     const capturedGen = windowGenRef.current;
@@ -730,6 +748,18 @@ export function useDeliverables({
     setPanelState((prev) => (prev.gen === gen ? { ...prev, error: null } : prev));
   }, []);
 
+  const exposedCounts = useMemo<DeliverableCountsState>(() => {
+    const baseCounts = effectivePanel.counts;
+    if (baseCounts.byCategory === undefined || effectivePanel.byCategoryKey === categoryCountsKey) {
+      return baseCounts;
+    }
+    return {
+      total: baseCounts.total,
+      pinned: baseCounts.pinned,
+      currentSession: baseCounts.currentSession,
+    };
+  }, [categoryCountsKey, effectivePanel.byCategoryKey, effectivePanel.counts]);
+
   return {
     items: effectivePanel.items,
     sessionDeliverables,
@@ -739,7 +769,7 @@ export function useDeliverables({
     page,
     pageSize,
     totalPages: effectivePanel.totalPages,
-    counts: effectivePanel.counts,
+    counts: exposedCounts,
     scope,
     category,
     pinnedOnly,
