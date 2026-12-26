@@ -808,6 +808,20 @@ describe('iOS WKWebView render & animation isolation guard', () => {
       teardownCode.indexOf("removeAttribute('srcdoc')"),
     );
     expect(teardownCode).toMatch(/position:fixed;left:-9999px;top:-9999px;width:0;height:0;overflow:hidden;visibility:hidden;pointer-events:none;contain:strict;/);
+    expect(teardownCode).toMatch(/new\s+WeakMap\s*<\s*HTMLIFrameElement,\s*Array<\(\)\s*=>\s*void>\s*>/);
+    expect(teardownCode).toMatch(/let\s+remaining\s*=\s*count\s*;/);
+    expect(teardownCode).toMatch(/win\.location\.href/);
+    expect(teardownCode).toMatch(/win\.location\.origin/);
+    const nonSrcFallback = teardownCode.slice(teardownCode.indexOf("srcKind === 'cross-origin-http'"));
+    expect(nonSrcFallback.indexOf('win.location.href')).toBeGreaterThan(-1);
+    expect(nonSrcFallback.indexOf('win.location.href')).toBeLessThan(
+      nonSrcFallback.indexOf("win.location.replace('about:blank')"),
+    );
+    const appCode = stripJsComments(APP_TSX);
+    expect(appCode).toContain('local-web-preview-retire-host');
+    expect(appCode).toContain('cloud-docs-retire-host');
+    expect(appCode).toContain('useDeferredRetiringItems');
+    expect(appCode).toContain('file-preview-retire-host-');
 
     const busyBodies = findRuleBodies(blocks, '.tab.busy');
     expect(getDeclarationValues(busyBodies, 'isolation').some((v) => /\bisolate\b/i.test(v))).toBe(true);

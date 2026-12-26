@@ -1,4 +1,4 @@
-import { h } from 'preact';
+import { Fragment, h, type ComponentChildren } from 'preact';
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 
 export const OFFSCREEN_IFRAME_TEARDOWN_SINK_ATTR = 'data-imcodes-iframe-teardown-sink';
@@ -25,7 +25,10 @@ type MovableElement = Element & {
 type IframeSrcKind = 'empty' | 'blank' | 'same-origin-http' | 'cross-origin-http' | 'non-http';
 
 const tornDownIframes = new WeakSet<HTMLIFrameElement>();
+const pendingFrameCallbacks = new WeakMap<HTMLIFrameElement, Array<() => void>>();
 const pendingTeardowns = new Set<() => void>();
+
+const LIVE_HOST_WRAPPER_STYLE = { display: 'contents' as const };
 
 export function classifyIframeSrc(rawSrc: string): IframeSrcKind {
   const trimmed = rawSrc.trim();
@@ -102,7 +105,7 @@ function isBlankSrcAttribute(iframe: HTMLIFrameElement): boolean {
 function deferCrossOriginIframeUnload(
   iframe: HTMLIFrameElement,
   options?: { onSettled?: () => void; keepInPlace?: boolean },
-): void {
+): boolean {
   try {
     iframe.removeAttribute('id');
     iframe.removeAttribute('name');
@@ -138,6 +141,10 @@ function deferCrossOriginIframeUnload(
     }
   }
 
+  const callbacks: Array<() => void> = [];
+  if (options?.onSettled) callbacks.push(options.onSettled);
+  pendingFrameCallbacks.set(iframe, callbacks);
+
   let finished = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
 
@@ -149,6 +156,8 @@ function deferCrossOriginIframeUnload(
       clearTimeout(timer);
       timer = null;
     }
+    const waiters = pendingFrameCallbacks.get(iframe) ?? [];
+    pendingFrameCallbacks.delete(iframe);
     try {
       iframe.removeEventListener('load', onLoad);
     } catch {
@@ -162,7 +171,9 @@ function deferCrossOriginIframeUnload(
     if (movedToSink) {
       removeSinkIfEmpty(sink);
     }
-    options?.onSettled?.();
+    for (const cb of waiters) {
+      cb();
+    }
   };
 
   const onLoad = () => {
@@ -185,6 +196,7 @@ function deferCrossOriginIframeUnload(
   } catch {
     finalize();
   }
+  return !finished;
 }
 
 /**
@@ -219,7 +231,16 @@ export function teardownIframeElement(
   iframe: HTMLIFrameElement | null | undefined,
   options?: { onSettled?: () => void; keepInPlace?: boolean },
 ): boolean {
-  if (!iframe || tornDownIframes.has(iframe)) {
+  if (!iframe) {
+    options?.onSettled?.();
+    return false;
+  }
+  if (tornDownIframes.has(iframe)) {
+    const pending = pendingFrameCallbacks.get(iframe);
+    if (pending) {
+      if (options?.onSettled) pending.push(options.onSettled);
+      return true;
+    }
     options?.onSettled?.();
     return false;
   }
@@ -296,29 +317,54 @@ export function teardownIframeElement(
   }
 
   if (srcKind === 'cross-origin-http' && canDefer) {
-    deferCrossOriginIframeUnload(iframe, options);
-    return true;
+    return deferCrossOriginIframeUnload(iframe, options);
   }
 
   let securityBlocked = false;
+  let crossOriginLiveDocument = false;
   try {
     const win = iframe.contentWindow;
-    if (win?.location && typeof win.location.replace === 'function') {
+    if (win?.location) {
       try {
-        win.location.replace('about:blank');
+        // Cross-origin `location.replace()` is permitted by the HTML spec, so
+        // probe `location.href` / `location.origin` BEFORE calling `replace()`
+        // to detect cross-origin POST-navigated iframes (e.g. Collabora) with
+        // no `src` attribute.
+        const liveHref = win.location.href;
+        const liveOrigin = win.location.origin;
+        if (
+          typeof window !== 'undefined'
+          && window.location?.origin
+          && window.location.origin !== 'null'
+          && liveOrigin
+          && liveOrigin !== 'null'
+          && liveOrigin !== window.location.origin
+        ) {
+          crossOriginLiveDocument = true;
+        } else if (liveHref && classifyIframeSrc(liveHref) === 'cross-origin-http') {
+          crossOriginLiveDocument = true;
+        }
       } catch (err) {
         securityBlocked = isSecurityError(err);
+      }
+
+      if (!securityBlocked && !crossOriginLiveDocument && typeof win.location.replace === 'function') {
+        try {
+          win.location.replace('about:blank');
+        } catch (err) {
+          securityBlocked = isSecurityError(err);
+        }
       }
     }
   } catch (err) {
     securityBlocked = isSecurityError(err);
   }
 
-  // Only defer on genuine `SecurityError` for non-same-origin frames (e.g.
-  // POST-navigated cross-origin Collabora iframes with no `src` attribute).
-  if (securityBlocked && canDefer && srcKind !== 'same-origin-http') {
-    deferCrossOriginIframeUnload(iframe, options);
-    return true;
+  // Only defer on genuine cross-origin live documents or `SecurityError` for
+  // non-same-origin frames (e.g. POST-navigated cross-origin Collabora iframes
+  // with no `src` attribute). Unnavigated blank iframes remain synchronous.
+  if ((securityBlocked || crossOriginLiveDocument) && canDefer && srcKind !== 'same-origin-http') {
+    return deferCrossOriginIframeUnload(iframe, options);
   }
 
   try {
@@ -351,8 +397,9 @@ export function teardownHostIframesWithSettled(
     return { count: 0, deferredCount: 0 };
   }
 
-  let remaining = 0;
+  let remaining = count;
   let deferredCount = 0;
+  let loopDone = false;
   let finishedDispatched = false;
   const notifyDone = () => {
     if (finishedDispatched) return;
@@ -362,22 +409,25 @@ export function teardownHostIframesWithSettled(
 
   for (let i = 0; i < count; i += 1) {
     const frame = frames[i] as HTMLIFrameElement;
+    let frameDone = false;
     const deferred = teardownIframeElement(frame, {
       keepInPlace: options?.keepInPlace,
       onSettled: () => {
+        if (frameDone) return;
+        frameDone = true;
         remaining -= 1;
-        if (remaining === 0 && deferredCount > 0) {
+        if (loopDone && remaining === 0) {
           notifyDone();
         }
       },
     });
     if (deferred) {
       deferredCount += 1;
-      remaining += 1;
     }
   }
 
-  if (deferredCount === 0) {
+  loopDone = true;
+  if (remaining === 0) {
     notifyDone();
   }
   return { count, deferredCount };
@@ -625,4 +675,232 @@ export function DeferredCrossOriginFrame(props: DeferredCrossOriginFrameProps) {
       ? { width: '100%', height: '100%' }
       : OFFSCREEN_HIDE_STYLE,
   });
+}
+
+export interface DeferredRetireSlotProps {
+  isRetiring: boolean;
+  onSettled?: () => void;
+  testId?: string;
+  children: ComponentChildren;
+}
+
+/**
+ * Wraps a preview panel host so that flipping `isRetiring` to `true` keeps the
+ * exact same DOM host connected while immediately hiding it offscreen and
+ * setting `inert`/`aria-hidden`, letting cross-origin iframes commit
+ * `about:blank` in-place (required on engines without `moveBefore`) before
+ * the parent unmounts the slot.
+ */
+export function DeferredRetireSlot(props: DeferredRetireSlotProps) {
+  const { isRetiring, onSettled, testId, children } = props;
+  const hostRef = useRef<HTMLDivElement | null>(null);
+  const onSettledRef = useRef(onSettled);
+  onSettledRef.current = onSettled;
+  const startedRef = useRef(false);
+
+  useEffect(() => {
+    const el = hostRef.current;
+    if (!isRetiring) {
+      startedRef.current = false;
+      if (el) {
+        try { el.inert = false; } catch { /* ignore */ }
+      }
+      return;
+    }
+    if (startedRef.current) return;
+    startedRef.current = true;
+    if (el) {
+      try { el.inert = true; } catch { /* ignore */ }
+    }
+    teardownHostIframesWithSettled(
+      el,
+      () => {
+        onSettledRef.current?.();
+      },
+      { keepInPlace: true },
+    );
+  }, [isRetiring]);
+
+  return h('div', {
+    ref: hostRef,
+    'data-testid': isRetiring && testId ? testId : undefined,
+    'aria-hidden': isRetiring ? 'true' : undefined,
+    style: isRetiring ? OFFSCREEN_HIDE_STYLE : LIVE_HOST_WRAPPER_STYLE,
+  }, children);
+}
+
+export interface DeferredCloseHostProps {
+  open: boolean;
+  testId?: string;
+  children: ComponentChildren;
+}
+
+/**
+ * Keeps a single floating preview panel mounted in a hidden retiring slot on
+ * close when `Element.prototype.moveBefore()` is unavailable (e.g. WebKit/iOS
+ * WKWebView), so cross-origin iframes finish committing `about:blank` while
+ * preserving the original `WindowProxy`. Rapid close + reopen mounts the fresh
+ * instance under a new key without disturbing the retiring slot.
+ */
+export function DeferredCloseHost(props: DeferredCloseHostProps) {
+  const { open, testId, children } = props;
+  const liveIdRef = useRef(1);
+  const lastOpenRef = useRef(false);
+  const lastNodeRef = useRef<ComponentChildren>(null);
+  const retiringRef = useRef<Array<{ id: number; node: ComponentChildren }>>([]);
+  const mountedRef = useRef(true);
+  const [, setTick] = useState(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  if (lastOpenRef.current && !open) {
+    const closingId = liveIdRef.current;
+    const closingNode = lastNodeRef.current;
+    if (!hasAtomicMoveBefore() && closingNode != null && !retiringRef.current.some((s) => s.id === closingId)) {
+      retiringRef.current = [...retiringRef.current, { id: closingId, node: closingNode }];
+    }
+    liveIdRef.current += 1;
+    lastNodeRef.current = null;
+  }
+  lastOpenRef.current = open;
+  if (open) {
+    lastNodeRef.current = children;
+  }
+
+  const finishRetire = useCallback((id: number) => {
+    const next = retiringRef.current.filter((s) => s.id !== id);
+    if (next.length === retiringRef.current.length) return;
+    retiringRef.current = next;
+    if (mountedRef.current) {
+      setTick((t) => t + 1);
+    }
+  }, []);
+
+  const slots: Array<{ id: number; isRetiring: boolean; node: ComponentChildren }> = retiringRef.current.map((s) => ({
+    id: s.id,
+    isRetiring: true,
+    node: s.node,
+  }));
+  if (open) {
+    slots.push({ id: liveIdRef.current, isRetiring: false, node: children });
+  }
+  if (slots.length === 0) return null;
+  slots.sort((a, b) => a.id - b.id);
+
+  return h(
+    Fragment,
+    null,
+    slots.map((slot) =>
+      h(
+        DeferredRetireSlot,
+        {
+          key: slot.id,
+          isRetiring: slot.isRetiring,
+          testId: slot.isRetiring ? testId : undefined,
+          onSettled: slot.isRetiring ? () => finishRetire(slot.id) : undefined,
+          children: slot.node,
+        },
+      ),
+    ),
+  );
+}
+
+export interface DeferredRetiringItem<T> {
+  key: string;
+  value: T;
+  isRetiring: boolean;
+  onSettled?: () => void;
+}
+
+/**
+ * Retains removed items from a keyed list in a hidden retiring state when
+ * `Element.prototype.moveBefore()` is unavailable, preserving exact key and
+ * DOM ordering across the live -> retiring transition so cross-origin iframes
+ * stay connected until `about:blank` commits `load` or the bounded timeout.
+ */
+export function useDeferredRetiringItems<T>(
+  items: readonly T[],
+  getKey: (item: T) => string,
+): DeferredRetiringItem<T>[] {
+  const nextOrderRef = useRef(0);
+  const liveOrderRef = useRef(new Map<string, number>());
+  const prevLiveRef = useRef(new Map<string, T>());
+  const retiringRef = useRef(new Map<string, { item: T; order: number }>());
+  const mountedRef = useRef(true);
+  const [, setTick] = useState(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const currentKeys = new Set<string>();
+  const currentLiveMap = new Map<string, T>();
+  for (const item of items) {
+    const key = getKey(item);
+    currentKeys.add(key);
+    currentLiveMap.set(key, item);
+    if (retiringRef.current.has(key)) {
+      retiringRef.current.delete(key);
+    }
+    if (!liveOrderRef.current.has(key)) {
+      liveOrderRef.current.set(key, nextOrderRef.current++);
+    }
+  }
+
+  for (const [prevKey, prevItem] of prevLiveRef.current.entries()) {
+    if (!currentKeys.has(prevKey) && !retiringRef.current.has(prevKey)) {
+      if (!hasAtomicMoveBefore()) {
+        const order = liveOrderRef.current.get(prevKey) ?? nextOrderRef.current++;
+        retiringRef.current.set(prevKey, { item: prevItem, order });
+      } else {
+        liveOrderRef.current.delete(prevKey);
+      }
+    }
+  }
+  prevLiveRef.current = currentLiveMap;
+
+  const finishRetire = useCallback((key: string) => {
+    if (!retiringRef.current.delete(key)) return;
+    if (!prevLiveRef.current.has(key)) {
+      liveOrderRef.current.delete(key);
+    }
+    if (mountedRef.current) {
+      setTick((t) => t + 1);
+    }
+  }, []);
+
+  const merged: Array<{ order: number; entry: DeferredRetiringItem<T> }> = [];
+  for (const [key, { item, order }] of retiringRef.current.entries()) {
+    merged.push({
+      order,
+      entry: {
+        key,
+        value: item,
+        isRetiring: true,
+        onSettled: () => finishRetire(key),
+      },
+    });
+  }
+  for (const item of items) {
+    const key = getKey(item);
+    const order = liveOrderRef.current.get(key) ?? nextOrderRef.current++;
+    merged.push({
+      order,
+      entry: {
+        key,
+        value: item,
+        isRetiring: false,
+      },
+    });
+  }
+  merged.sort((a, b) => a.order - b.order);
+  return merged.map((m) => m.entry);
 }

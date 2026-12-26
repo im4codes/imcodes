@@ -552,6 +552,11 @@ import {
 } from './components/pinnedPanelTypes.js';
 import { LocalWebPreviewPanel } from './components/LocalWebPreviewPanel.js';
 import {
+  DeferredCloseHost,
+  DeferredRetireSlot,
+  useDeferredRetiringItems,
+} from './util/iframe-teardown.js';
+import {
   clearMessagePinNavigation,
   peekPendingMessagePinNavigation,
   subscribeMessagePinNavigation,
@@ -10221,6 +10226,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   }, [aggregateViewActive, auth, manualDashboard, selectedServerId, serverPreferenceScope, servers, serversLoaded, setActiveSession, workspaceAggregateHydrated, writeSafeHashState]);
 
   const wsRef = useRef<WsClient | null>(null);
+  const renderedFilePreviews = useDeferredRetiringItems(
+    wsRef.current ? filePreviews : [],
+    (entry) => entry.mountKey,
+  );
 
   // ── Classic discussion startup feedback (optimistic launch + failure UX) ──
   // requestIds this tab dispatched — gates initiator-only failure toasts.
@@ -26385,39 +26394,44 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             )}
 
             {/* Desktop floating local web preview */}
-            {showDesktopLocalWebPreview && selectedServerId && (
-              <FloatingPanel
-                id={`local-web-preview-${selectedServerId}`}
-                title={trans('localWebPreview.title')}
-                onClose={() => setShowDesktopLocalWebPreview(false)}
-                onPin={
-                  localWebPreviewPort.trim() && /^\d+$/.test(localWebPreviewPort.trim())
-                    ? () => pinPanel(
-                        LOCAL_WEB_PREVIEW_PANEL_TYPE,
-                        { serverId: selectedServerId, port: localWebPreviewPort.trim(), path: normalizeLocalWebPreviewPath(localWebPreviewPath) },
-                        () => setShowDesktopLocalWebPreview(false),
-                      )
-                    : undefined
-                }
-                pinTooltip={trans('sidebar.pin_to_sidebar')}
-                defaultW={860}
-                defaultH={640}
-                zIndex={getDesktopWindowZIndex(DESKTOP_WINDOW_IDS.localWebPreview(selectedServerId), 5030)}
-                onFocus={() => bringDesktopWindowToFront(DESKTOP_WINDOW_IDS.localWebPreview(selectedServerId))}
-              >
-                <LocalWebPreviewPanel
-                  key={selectedServerId}
-                  serverId={selectedServerId}
-                  port={localWebPreviewPort}
-                  path={localWebPreviewPath}
-                  launchToken={localWebPreviewLaunchToken}
-                  onDraftChange={({ port, path }) => {
-                    setLocalWebPreviewPort(port);
-                    setLocalWebPreviewPath(path);
-                  }}
-                />
-              </FloatingPanel>
-            )}
+            <DeferredCloseHost
+              open={Boolean(showDesktopLocalWebPreview && selectedServerId)}
+              testId="local-web-preview-retire-host"
+            >
+              {selectedServerId && (
+                <FloatingPanel
+                  id={`local-web-preview-${selectedServerId}`}
+                  title={trans('localWebPreview.title')}
+                  onClose={() => setShowDesktopLocalWebPreview(false)}
+                  onPin={
+                    localWebPreviewPort.trim() && /^\d+$/.test(localWebPreviewPort.trim())
+                      ? () => pinPanel(
+                          LOCAL_WEB_PREVIEW_PANEL_TYPE,
+                          { serverId: selectedServerId, port: localWebPreviewPort.trim(), path: normalizeLocalWebPreviewPath(localWebPreviewPath) },
+                          () => setShowDesktopLocalWebPreview(false),
+                        )
+                      : undefined
+                  }
+                  pinTooltip={trans('sidebar.pin_to_sidebar')}
+                  defaultW={860}
+                  defaultH={640}
+                  zIndex={getDesktopWindowZIndex(DESKTOP_WINDOW_IDS.localWebPreview(selectedServerId), 5030)}
+                  onFocus={() => bringDesktopWindowToFront(DESKTOP_WINDOW_IDS.localWebPreview(selectedServerId))}
+                >
+                  <LocalWebPreviewPanel
+                    key={selectedServerId}
+                    serverId={selectedServerId}
+                    port={localWebPreviewPort}
+                    path={localWebPreviewPath}
+                    launchToken={localWebPreviewLaunchToken}
+                    onDraftChange={({ port, path }) => {
+                      setLocalWebPreviewPort(port);
+                      setLocalWebPreviewPath(path);
+                    }}
+                  />
+                </FloatingPanel>
+              )}
+            </DeferredCloseHost>
 
             {/* Sub-session bar — hidden on desktop when sidebar is expanded (SessionTree shows sub-sessions there) */}
             {selectedServerId && (
@@ -27008,7 +27022,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
        *  breathing room for any future intermediate tier. Desktop keeps the
        *  5060 fallback while the higher managed desktop stack lifecycle takes
        *  over within one tick. */}
-      {wsRef.current && filePreviews.map((entry) => {
+      {renderedFilePreviews.map((item) => {
+        const entry = item.value;
         const previewCacheKey = buildFilePreviewCacheKey(entry.serverId, entry.request.sessionName, entry.request.rootPath, entry.request.path);
         const cachedEntry = previewFileCache[previewCacheKey];
         const previewTitle = resolveFilePreviewTitle(entry.request.path, trans('fileBrowser.preview'));
@@ -27039,42 +27054,49 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           isMobile,
         );
         return (
-          <FloatingPanel
-            key={entry.mountKey}
-            id={entry.windowId}
-            title={previewTitle}
-            minimized={entry.minimized}
-            onMinimize={() => minimizeFilePreview(entry.key)}
-            onClose={() => closeFilePreview(entry.key)}
-            defaultW={700}
-            defaultH={500}
-            zIndex={previewZIndex}
-            onFocus={() => bringDesktopWindowToFront(entry.windowId)}
+          <DeferredRetireSlot
+            key={item.key}
+            isRetiring={item.isRetiring}
+            onSettled={item.onSettled}
+            testId={`file-preview-retire-host-${entry.windowId}`}
           >
-            <FileBrowser
+            <FloatingPanel
               key={entry.mountKey}
-              ws={wsRef.current!}
-              serverId={entry.serverId || selectedServerId || undefined}
-              sessionName={entry.request.sessionName ?? activeSession ?? undefined}
-              scopeToSessionRoot={isTabShare}
-              readOnly={mainSharedAccessRole === 'viewer'}
-              canShare={canManageServerFileShares}
-              mode="file-single"
-              layout="panel"
-              initialPath={entry.initialPath}
-              changesRootPath={entry.request.rootPath}
-              initialPreview={entry.request.preview ?? cachedEntry?.preview}
-              autoPreviewPath={entry.request.path}
-              autoPreviewPreferDiff={!!entry.request.preferDiff}
-              initialPreviewViewMode={normalizePreviewViewMode(entry.request.previewViewMode ?? cachedEntry?.previewViewMode)}
-              skipAutoPreviewIfLoading={!!entry.request.sourcePreviewLive}
-              hideFooter
-              onPreviewStateChange={getRetainedPreviewStateChangeHandler(entry.key)}
-              onConfirm={() => {}}
+              id={entry.windowId}
+              title={previewTitle}
+              minimized={entry.minimized}
+              onMinimize={() => minimizeFilePreview(entry.key)}
               onClose={() => closeFilePreview(entry.key)}
-              onOpenNodeGroups={openControlledNodes}
-            />
-          </FloatingPanel>
+              defaultW={700}
+              defaultH={500}
+              zIndex={previewZIndex}
+              onFocus={() => bringDesktopWindowToFront(entry.windowId)}
+            >
+              <FileBrowser
+                key={entry.mountKey}
+                ws={wsRef.current!}
+                serverId={entry.serverId || selectedServerId || undefined}
+                sessionName={entry.request.sessionName ?? activeSession ?? undefined}
+                scopeToSessionRoot={isTabShare}
+                readOnly={mainSharedAccessRole === 'viewer'}
+                canShare={canManageServerFileShares}
+                mode="file-single"
+                layout="panel"
+                initialPath={entry.initialPath}
+                changesRootPath={entry.request.rootPath}
+                initialPreview={entry.request.preview ?? cachedEntry?.preview}
+                autoPreviewPath={entry.request.path}
+                autoPreviewPreferDiff={!!entry.request.preferDiff}
+                initialPreviewViewMode={normalizePreviewViewMode(entry.request.previewViewMode ?? cachedEntry?.previewViewMode)}
+                skipAutoPreviewIfLoading={!!entry.request.sourcePreviewLive}
+                hideFooter
+                onPreviewStateChange={getRetainedPreviewStateChangeHandler(entry.key)}
+                onConfirm={() => {}}
+                onClose={() => closeFilePreview(entry.key)}
+                onOpenNodeGroups={openControlledNodes}
+              />
+            </FloatingPanel>
+          </DeferredRetireSlot>
         );
       })}
 
@@ -27307,7 +27329,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           />
         </FloatingPanel>
       )}
-      {showCloudDocs && (!cloudDocsBlockedByMobileRemote || cloudDocsMinimized) && (
+      <DeferredCloseHost
+        open={Boolean(showCloudDocs && (!cloudDocsBlockedByMobileRemote || cloudDocsMinimized))}
+        testId="cloud-docs-retire-host"
+      >
         <FloatingPanel
           id={DESKTOP_WINDOW_IDS.cloudDocs}
           title={cloudDocsPreviewTitle?.trim() || trans('cloud_docs.title', 'Cloud Docs')}
@@ -27350,7 +27375,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           />
           </Suspense>
         </FloatingPanel>
-      )}
+      </DeferredCloseHost>
       <MinimizedDocDock items={minimizedDocDockItems} zIndex={remoteMinimizedDockZIndex} />
 
       {machineTerminalState.tabs.length > 0 && (

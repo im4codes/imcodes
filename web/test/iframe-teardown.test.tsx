@@ -4,12 +4,15 @@ import { act, cleanup, render } from '@testing-library/preact';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   CROSS_ORIGIN_IFRAME_TEARDOWN_TIMEOUT_MS,
+  DeferredCloseHost,
   DeferredCrossOriginFrame,
+  DeferredRetireSlot,
   flushPendingIframeTeardownsForTests,
   OFFSCREEN_IFRAME_TEARDOWN_SINK_ATTR,
   teardownHostIframes,
   teardownHostIframesWithSettled,
   teardownIframeElement,
+  useDeferredRetiringItems,
   useHostIframesTeardownRef,
   useIframeTeardownRef,
 } from '../src/util/iframe-teardown.js';
@@ -466,5 +469,206 @@ describe('iframe teardown helper & pre-detach cleanup', () => {
     unmount();
     expect(vi.getTimerCount()).toBe(0);
     expect(document.body.querySelector(`div[${OFFSCREEN_IFRAME_TEARDOWN_SINK_ATTR}="1"]`)).toBeNull();
+  });
+
+  it('fires onSettled strictly once for mixed sync + cross-origin iframes regardless of DOM order', () => {
+    for (const order of ['sync-first', 'cross-first'] as const) {
+      const host = document.createElement('div');
+      document.body.appendChild(host);
+      const syncFrame = document.createElement('iframe');
+      syncFrame.setAttribute('srcdoc', '<p>sync</p>');
+      const crossFrame = document.createElement('iframe');
+      crossFrame.setAttribute('src', 'https://mixed.example/editor');
+      if (order === 'sync-first') {
+        host.append(syncFrame, crossFrame);
+      } else {
+        host.append(crossFrame, syncFrame);
+      }
+
+      const onSettled = vi.fn();
+      const res = teardownHostIframesWithSettled(host, onSettled, { keepInPlace: true });
+      expect(res).toEqual({ count: 2, deferredCount: 1 });
+      expect(onSettled).not.toHaveBeenCalled();
+
+      crossFrame.dispatchEvent(new Event('load'));
+      expect(onSettled).toHaveBeenCalledTimes(1);
+      expect(crossFrame.isConnected).toBe(false);
+      host.remove();
+    }
+  });
+
+  it('shares the pending settlement notification on repeat teardown while a cross-origin frame is still in-flight', () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const frame = document.createElement('iframe');
+    frame.setAttribute('src', 'https://double.example/editor');
+    host.appendChild(frame);
+
+    const first = vi.fn();
+    const second = vi.fn();
+    expect(teardownIframeElement(frame, { onSettled: first, keepInPlace: true })).toBe(true);
+    expect(teardownIframeElement(frame, { onSettled: second, keepInPlace: true })).toBe(true);
+    expect(first).not.toHaveBeenCalled();
+    expect(second).not.toHaveBeenCalled();
+
+    frame.dispatchEvent(new Event('load'));
+    expect(first).toHaveBeenCalledTimes(1);
+    expect(second).toHaveBeenCalledTimes(1);
+
+    // After settlement completes, subsequent calls invoke synchronously with false.
+    const third = vi.fn();
+    expect(teardownIframeElement(frame, { onSettled: third, keepInPlace: true })).toBe(false);
+    expect(third).toHaveBeenCalledTimes(1);
+    host.remove();
+  });
+
+  it('defers no-src iframe when live location.origin throws SecurityError even if location.replace succeeds', () => {
+    vi.useFakeTimers();
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const frame = document.createElement('iframe');
+    const replaceSpy = vi.fn();
+    const fakeLocation = {
+      replace: replaceSpy,
+      get href(): string {
+        throw new DOMException('Blocked cross-origin frame', 'SecurityError');
+      },
+      get origin(): string {
+        throw new DOMException('Blocked cross-origin frame', 'SecurityError');
+      },
+    };
+    Object.defineProperty(frame, 'contentWindow', {
+      configurable: true,
+      get: () => ({ location: fakeLocation }),
+    });
+    host.appendChild(frame);
+
+    const onSettled = vi.fn();
+    expect(teardownIframeElement(frame, { onSettled, keepInPlace: true })).toBe(true);
+    expect(replaceSpy).not.toHaveBeenCalled();
+    expect(frame.isConnected).toBe(true);
+    expect(onSettled).not.toHaveBeenCalled();
+
+    frame.dispatchEvent(new Event('load'));
+    expect(onSettled).toHaveBeenCalledTimes(1);
+    expect(frame.isConnected).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+    host.remove();
+  });
+
+  it('keeps unnavigated blank no-src iframe synchronous with zero timers', () => {
+    vi.useFakeTimers();
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const frame = document.createElement('iframe');
+    host.appendChild(frame);
+
+    const onSettled = vi.fn();
+    expect(teardownIframeElement(frame, { onSettled, keepInPlace: true })).toBe(false);
+    expect(onSettled).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+    host.remove();
+  });
+
+  it('DeferredCloseHost keeps closing panel hidden in-place without moveBefore and supports rapid reopen', () => {
+    const proto = Element.prototype as Element & { moveBefore?: unknown };
+    const saved = proto.moveBefore;
+    delete proto.moveBefore;
+    try {
+      const { container, rerender } = render(
+        <DeferredCloseHost open={true} testId="retire-host">
+          <div data-testid="panel">
+            <iframe data-testid="panel-frame" src="https://close.example/doc" />
+          </div>
+        </DeferredCloseHost>,
+      );
+      const origPanel = container.querySelector('[data-testid="panel"]')!;
+      const origFrame = container.querySelector('[data-testid="panel-frame"]') as HTMLIFrameElement;
+      const origParent = origFrame.parentNode;
+
+      act(() => {
+        rerender(
+          <DeferredCloseHost open={false} testId="retire-host">
+            <div data-testid="panel" />
+          </DeferredCloseHost>,
+        );
+      });
+      const retiringHost = container.querySelector('[data-testid="retire-host"]') as HTMLElement;
+      expect(retiringHost).toBeTruthy();
+      expect(retiringHost.getAttribute('aria-hidden')).toBe('true');
+      expect(retiringHost.style.visibility).toBe('hidden');
+      expect(origFrame.isConnected).toBe(true);
+      expect(origFrame.parentNode).toBe(origParent);
+      expect(container.querySelector('[data-testid="panel"]')).toBe(origPanel);
+
+      act(() => {
+        rerender(
+          <DeferredCloseHost open={true} testId="retire-host">
+            <div data-testid="panel-reopened">
+              <iframe data-testid="panel-frame-reopened" src="https://close.example/doc-2" />
+            </div>
+          </DeferredCloseHost>,
+        );
+      });
+      expect(origFrame.isConnected).toBe(true);
+      expect(container.querySelector('[data-testid="panel-frame-reopened"]')).toBeTruthy();
+
+      act(() => {
+        origFrame.dispatchEvent(new Event('load'));
+      });
+      expect(origFrame.isConnected).toBe(false);
+      expect(container.querySelector('[data-testid="retire-host"]')).toBeNull();
+      expect(container.querySelector('[data-testid="panel-frame-reopened"]')).toBeTruthy();
+    } finally {
+      if (saved !== undefined) proto.moveBefore = saved;
+    }
+  });
+
+  it('useDeferredRetiringItems keeps removed list entry connected & hidden in-place without moveBefore', () => {
+    const proto = Element.prototype as Element & { moveBefore?: unknown };
+    const saved = proto.moveBefore;
+    delete proto.moveBefore;
+    try {
+      function ListHarness({ items }: { items: Array<{ id: string; src: string }> }) {
+        const rendered = useDeferredRetiringItems(items, (x) => x.id);
+        return (
+          <div>
+            {rendered.map((item) => (
+              <DeferredRetireSlot
+                key={item.key}
+                isRetiring={item.isRetiring}
+                onSettled={item.onSettled}
+                testId={`retire-${item.key}`}
+              >
+                <div data-testid={`slot-${item.key}`}>
+                  <iframe data-testid={`frame-${item.key}`} src={item.value.src} />
+                </div>
+              </DeferredRetireSlot>
+            ))}
+          </div>
+        );
+      }
+
+      const { container, rerender } = render(
+        <ListHarness items={[{ id: 'a', src: 'https://list.example/a' }]} />,
+      );
+      const frameA = container.querySelector('[data-testid="frame-a"]') as HTMLIFrameElement;
+      const parentA = frameA.parentNode;
+
+      act(() => {
+        rerender(<ListHarness items={[]} />);
+      });
+      expect(container.querySelector('[data-testid="retire-a"]')?.getAttribute('aria-hidden')).toBe('true');
+      expect(frameA.isConnected).toBe(true);
+      expect(frameA.parentNode).toBe(parentA);
+
+      act(() => {
+        frameA.dispatchEvent(new Event('load'));
+      });
+      expect(frameA.isConnected).toBe(false);
+      expect(container.querySelector('[data-testid="retire-a"]')).toBeNull();
+    } finally {
+      if (saved !== undefined) proto.moveBefore = saved;
+    }
   });
 });

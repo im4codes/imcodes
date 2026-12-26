@@ -46,7 +46,17 @@ describe('iframe-teardown dual-origin real Chromium WindowProxy preservation', (
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end('<!doctype html><html><body><div id="root"></div></body></html>');
     });
-    crossServer = createServer((_req, res) => {
+    crossServer = createServer((req, res) => {
+      if (req.method === 'POST') {
+        req.resume();
+        req.on('end', () => {
+          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+          res.end(
+            '<!doctype html><html><body>cross-post<script>parent.postMessage({ type: "CROSS_POST_READY" }, "*");</script></body></html>',
+          );
+        });
+        return;
+      }
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end(
         '<!doctype html><html><body>cross<script>parent.postMessage({ type: "CROSS_READY" }, "*");</script></body></html>',
@@ -61,16 +71,24 @@ describe('iframe-teardown dual-origin real Chromium WindowProxy preservation', (
         contents: `
           import { h, render } from 'preact';
           import {
+            DeferredCloseHost,
             DeferredCrossOriginFrame,
+            DeferredRetireSlot,
             OFFSCREEN_IFRAME_TEARDOWN_SINK_ATTR,
             teardownHostIframesWithSettled,
+            teardownIframeElement,
+            useDeferredRetiringItems,
           } from './src/util/iframe-teardown.ts';
           window.__IT = {
             h,
             render,
+            DeferredCloseHost,
             DeferredCrossOriginFrame,
+            DeferredRetireSlot,
             OFFSCREEN_IFRAME_TEARDOWN_SINK_ATTR,
             teardownHostIframesWithSettled,
+            teardownIframeElement,
+            useDeferredRetiringItems,
           };
         `,
         resolveDir: WEB_DIR,
@@ -240,6 +258,283 @@ describe('iframe-teardown dual-origin real Chromium WindowProxy preservation', (
         connectedWhileOffloading: true,
         noBodySink: true,
         cleanedAfterBlank: true,
+      });
+
+      // Case 3: Real close path WITHOUT moveBefore via DeferredCloseHost + rapid reopen
+      const closeNoMoveResult = await page.evaluate(async (remoteUrl: string) => {
+        const proto = Element.prototype as Element & { moveBefore?: unknown };
+        const savedMoveBefore = proto.moveBefore;
+        delete proto.moveBefore;
+        try {
+          const it = (window as unknown as Record<string, any>).__IT;
+          const root = document.getElementById('root')!;
+          const ready = new Promise<void>((resolve) => {
+            const onMsg = (ev: MessageEvent) => {
+              if (ev.data?.type === 'CROSS_READY') {
+                window.removeEventListener('message', onMsg);
+                resolve();
+              }
+            };
+            window.addEventListener('message', onMsg);
+          });
+
+          it.render(
+            it.h(
+              it.DeferredCloseHost,
+              { open: true, testId: 'close-retire' },
+              it.h(
+                'div',
+                { 'data-testid': 'panel-box' },
+                it.h(it.DeferredCrossOriginFrame, { src: remoteUrl, active: true }),
+              ),
+            ),
+            root,
+          );
+          await ready;
+
+          const frame = root.querySelector('iframe') as HTMLIFrameElement;
+          const origWin = frame.contentWindow;
+          const origParent = frame.parentNode;
+          const blankLoaded = new Promise<void>((resolve) => {
+            frame.addEventListener('load', () => {
+              if (frame.getAttribute('src') === 'about:blank') resolve();
+            });
+          });
+
+          // Simulate real floating preview close (open: true -> false)
+          it.render(
+            it.h(it.DeferredCloseHost, { open: false, testId: 'close-retire' }, null),
+            root,
+          );
+          await new Promise((r) => setTimeout(r, 0));
+
+          const retiringEl = root.querySelector('[data-testid="close-retire"]') as HTMLElement | null;
+          const hiddenImmediately = Boolean(
+            retiringEl
+            && retiringEl.getAttribute('aria-hidden') === 'true'
+            && getComputedStyle(retiringEl).visibility === 'hidden'
+            && getComputedStyle(retiringEl).pointerEvents === 'none',
+          );
+          const connectedWhileClosing = frame.isConnected;
+          const sameParentWhileClosing = frame.parentNode === origParent;
+          const sameWinWhileClosing = frame.contentWindow === origWin;
+
+          // Reopen while retiring — fresh panel mounts without destroying old retiring context
+          it.render(
+            it.h(
+              it.DeferredCloseHost,
+              { open: true, testId: 'close-retire' },
+              it.h('div', { 'data-testid': 'panel-reopened' }, 'reopened'),
+            ),
+            root,
+          );
+          await new Promise((r) => setTimeout(r, 0));
+          const reopenedAliveDuringRetire = Boolean(root.querySelector('[data-testid="panel-reopened"]'));
+          const oldStillAliveDuringReopen = frame.isConnected && frame.contentWindow === origWin;
+
+          await blankLoaded;
+          await new Promise((r) => setTimeout(r, 20));
+          const oldCleanedAfterBlank = !frame.isConnected && !root.querySelector('[data-testid="close-retire"]');
+          const reopenedStillAliveAfterBlank = Boolean(root.querySelector('[data-testid="panel-reopened"]'));
+
+          it.render(null, root);
+          return {
+            hiddenImmediately,
+            connectedWhileClosing,
+            sameParentWhileClosing,
+            sameWinWhileClosing,
+            reopenedAliveDuringRetire,
+            oldStillAliveDuringReopen,
+            oldCleanedAfterBlank,
+            reopenedStillAliveAfterBlank,
+          };
+        } finally {
+          if (savedMoveBefore !== undefined) proto.moveBefore = savedMoveBefore;
+        }
+      }, crossUrl);
+
+      expect(closeNoMoveResult).toEqual({
+        hiddenImmediately: true,
+        connectedWhileClosing: true,
+        sameParentWhileClosing: true,
+        sameWinWhileClosing: true,
+        reopenedAliveDuringRetire: true,
+        oldStillAliveDuringReopen: true,
+        oldCleanedAfterBlank: true,
+        reopenedStillAliveAfterBlank: true,
+      });
+
+      // Case 4: Real Collabora-style cross-origin POST form target (no src attribute)
+      const postResult = await page.evaluate(async (remoteUrl: string) => {
+        const proto = Element.prototype as Element & { moveBefore?: unknown };
+        const savedMoveBefore = proto.moveBefore;
+        delete proto.moveBefore;
+        try {
+          const it = (window as unknown as Record<string, any>).__IT;
+
+          // 4a: Unnavigated initial blank no-src iframe MUST stay synchronous.
+          const blankHost = document.createElement('div');
+          const blankFrame = document.createElement('iframe');
+          blankHost.appendChild(blankFrame);
+          document.body.appendChild(blankHost);
+          let blankSettledSync = false;
+          const blankRes = it.teardownHostIframesWithSettled(
+            blankHost,
+            () => { blankSettledSync = true; },
+            { keepInPlace: true },
+          );
+          blankHost.remove();
+
+          // 4b: Cross-origin POST-navigated no-src iframe MUST defer while preserving WindowProxy.
+          const host = document.createElement('div');
+          const frame = document.createElement('iframe');
+          frame.name = 'collab_post_target';
+          const form = document.createElement('form');
+          form.method = 'POST';
+          form.action = remoteUrl;
+          form.target = 'collab_post_target';
+          const tokenInput = document.createElement('input');
+          tokenInput.type = 'hidden';
+          tokenInput.name = 'access_token';
+          tokenInput.value = 'test-token';
+          form.appendChild(tokenInput);
+          host.append(frame, form);
+          document.body.appendChild(host);
+
+          const ready = new Promise<void>((resolve) => {
+            const onMsg = (ev: MessageEvent) => {
+              if (ev.data?.type === 'CROSS_POST_READY') {
+                window.removeEventListener('message', onMsg);
+                resolve();
+              }
+            };
+            window.addEventListener('message', onMsg);
+          });
+          form.submit();
+          await ready;
+
+          const srcAttrBefore = frame.getAttribute('src');
+          const origWin = frame.contentWindow;
+          const blankLoaded = new Promise<void>((resolve) => {
+            frame.addEventListener('load', () => {
+              if (frame.getAttribute('src') === 'about:blank') resolve();
+            });
+          });
+          let postSettledCalls = 0;
+          const postRes = it.teardownHostIframesWithSettled(
+            host,
+            () => { postSettledCalls += 1; },
+            { keepInPlace: true },
+          );
+          const connectedWhilePending = frame.isConnected;
+          const sameWinWhilePending = frame.contentWindow === origWin;
+          const notSettledBeforeBlank = postSettledCalls === 0;
+
+          await blankLoaded;
+          await new Promise((r) => setTimeout(r, 20));
+          const settledOnceAfterBlank = postSettledCalls === 1;
+          const detachedAfterBlank = !frame.isConnected;
+          host.remove();
+
+          return {
+            blankRes,
+            blankSettledSync,
+            srcAttrBefore,
+            postRes,
+            connectedWhilePending,
+            sameWinWhilePending,
+            notSettledBeforeBlank,
+            settledOnceAfterBlank,
+            detachedAfterBlank,
+          };
+        } finally {
+          if (savedMoveBefore !== undefined) proto.moveBefore = savedMoveBefore;
+        }
+      }, crossUrl);
+
+      expect(postResult).toEqual({
+        blankRes: { count: 1, deferredCount: 0 },
+        blankSettledSync: true,
+        srcAttrBefore: null,
+        postRes: { count: 1, deferredCount: 1 },
+        connectedWhilePending: true,
+        sameWinWhilePending: true,
+        notSettledBeforeBlank: true,
+        settledOnceAfterBlank: true,
+        detachedAfterBlank: true,
+      });
+
+      // Case 5: Mixed sync srcdoc + cross-origin HTTP iframe in BOTH orders + repeat in-flight teardown
+      const mixedResult = await page.evaluate(async (remoteUrl: string) => {
+        const proto = Element.prototype as Element & { moveBefore?: unknown };
+        const savedMoveBefore = proto.moveBefore;
+        delete proto.moveBefore;
+        try {
+          const it = (window as unknown as Record<string, any>).__IT;
+          const runOrder = async (order: 'sync-first' | 'cross-first') => {
+            const host = document.createElement('div');
+            const syncFrame = document.createElement('iframe');
+            syncFrame.setAttribute('srcdoc', '<p>sync</p>');
+            const crossFrame = document.createElement('iframe');
+            crossFrame.setAttribute('src', remoteUrl);
+            const ready = new Promise<void>((resolve) => {
+              const onMsg = (ev: MessageEvent) => {
+                if (ev.data?.type === 'CROSS_READY') {
+                  window.removeEventListener('message', onMsg);
+                  resolve();
+                }
+              };
+              window.addEventListener('message', onMsg);
+            });
+            if (order === 'sync-first') host.append(syncFrame, crossFrame);
+            else host.append(crossFrame, syncFrame);
+            document.body.appendChild(host);
+            await ready;
+
+            const blankLoaded = new Promise<void>((resolve) => {
+              crossFrame.addEventListener('load', () => {
+                if (crossFrame.getAttribute('src') === 'about:blank') resolve();
+              });
+            });
+            let settledCalls = 0;
+            let secondCalls = 0;
+            const res = it.teardownHostIframesWithSettled(
+              host,
+              () => { settledCalls += 1; },
+              { keepInPlace: true },
+            );
+            const repeatDeferred = it.teardownIframeElement(crossFrame, {
+              keepInPlace: true,
+              onSettled: () => { secondCalls += 1; },
+            });
+            const beforeLoad = { settledCalls, secondCalls };
+            await blankLoaded;
+            await new Promise((r) => setTimeout(r, 20));
+            host.remove();
+            return { res, repeatDeferred, beforeLoad, afterLoad: { settledCalls, secondCalls } };
+          };
+
+          const syncFirst = await runOrder('sync-first');
+          const crossFirst = await runOrder('cross-first');
+          return { syncFirst, crossFirst };
+        } finally {
+          if (savedMoveBefore !== undefined) proto.moveBefore = savedMoveBefore;
+        }
+      }, crossUrl);
+
+      expect(mixedResult).toEqual({
+        syncFirst: {
+          res: { count: 2, deferredCount: 1 },
+          repeatDeferred: true,
+          beforeLoad: { settledCalls: 0, secondCalls: 0 },
+          afterLoad: { settledCalls: 1, secondCalls: 1 },
+        },
+        crossFirst: {
+          res: { count: 2, deferredCount: 1 },
+          repeatDeferred: true,
+          beforeLoad: { settledCalls: 0, secondCalls: 0 },
+          afterLoad: { settledCalls: 1, secondCalls: 1 },
+        },
       });
     } finally {
       await browser.close();
