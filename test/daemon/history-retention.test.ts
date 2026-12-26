@@ -370,6 +370,7 @@ describe('real SQLite writer retention', () => {
       onSchedule: () => { schedules += 1; },
       debounceMs: 10,
       watchFileIntervalMs: 30,
+      useDirectoryWatch: true,
       fsOps: {
         mkdirSync,
         watch: (() => {
@@ -424,6 +425,7 @@ describe('real SQLite writer retention', () => {
       retryMs: 25,
       onSchedule: vi.fn(),
       onWarn: (err) => warnings.push(err.message),
+      useDirectoryWatch: true,
       fsOps: {
         mkdirSync,
         watch: (() => {
@@ -459,6 +461,7 @@ describe('real SQLite writer retention', () => {
       retryMs: 60_000,
       onSchedule: () => { schedules += 1; },
       debounceMs: 10,
+      useDirectoryWatch: true,
       enableStatBackup: true,
       statBackupIntervalMs: 30,
       fsOps: {
@@ -483,6 +486,58 @@ describe('real SQLite writer retention', () => {
     }
 
     expect(emitter.close).toHaveBeenCalledTimes(1);
+    const stoppedCount = schedules;
+    config(home, 7);
+    await new Promise(resolve => setTimeout(resolve, 120));
+    expect(schedules).toBe(stoppedCount);
+  });
+
+  it('skips fsOps.watch completely when useDirectoryWatch is false and detects create, update, and remove via stat backup', async () => {
+    const home = makeHome();
+    const configPath = join(home, HISTORY_RETENTION.fileName);
+    let schedules = 0;
+    const watchSpy = vi.fn();
+    const watchFileSpy = vi.fn(watchFile);
+
+    const handle = startRetentionSettingsWatcher({
+      configPath,
+      retryMs: 60_000,
+      onSchedule: () => { schedules += 1; },
+      debounceMs: 10,
+      useDirectoryWatch: false,
+      enableStatBackup: false,
+      statBackupIntervalMs: 30,
+      fsOps: {
+        mkdirSync,
+        watch: watchSpy as any,
+        watchFile: watchFileSpy,
+        unwatchFile,
+      },
+    });
+
+    try {
+      expect(watchSpy).not.toHaveBeenCalled();
+      expect(watchFileSpy).not.toHaveBeenCalled();
+      expect(schedules).toBe(1);
+
+      const beforeCreate = schedules;
+      config(home, 3);
+      await vi.waitFor(() => expect(schedules).toBeGreaterThan(beforeCreate), { timeout: 2000 });
+
+      const beforeUpdate = schedules;
+      config(home, 14);
+      await vi.waitFor(() => expect(schedules).toBeGreaterThan(beforeUpdate), { timeout: 2000 });
+
+      const beforeRemove = schedules;
+      rmSync(configPath, { force: true });
+      await vi.waitFor(() => expect(schedules).toBeGreaterThan(beforeRemove), { timeout: 2000 });
+
+      expect(watchSpy).not.toHaveBeenCalled();
+      expect(watchFileSpy).not.toHaveBeenCalled();
+    } finally {
+      handle.stop();
+    }
+
     const stoppedCount = schedules;
     config(home, 7);
     await new Promise(resolve => setTimeout(resolve, 120));

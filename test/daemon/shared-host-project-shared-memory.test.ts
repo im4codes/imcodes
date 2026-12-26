@@ -459,6 +459,8 @@ describe('shared/contributed host project_shared publishing via daemon RPC and H
   beforeAll(async () => {
     testServer = createSharedHostTestServer();
     cloudHttpServer = createServer(getRequestListener(testServer.app.fetch));
+    cloudHttpServer.keepAliveTimeout = 60_000;
+    cloudHttpServer.headersTimeout = 65_000;
     const cloudPort = await listen(cloudHttpServer);
     cloudUrl = `http://127.0.0.1:${cloudPort}`;
   });

@@ -217,6 +217,9 @@ interface WatcherState {
   fileOffset: number; // byte offset — only read lines written after watch start
   abort: AbortController;
   stopped: boolean;
+  /** Per-active-file kqueue watcher used on Darwin (avoids directory FSEventStreamStop stalls). */
+  fileWatchAbort?: AbortController;
+  watchedRegularFile?: string;
   pollTimer?: ReturnType<typeof setInterval>;
   /** Partial line buffer — incomplete last line carried over between drainNewLines calls. */
   pendingPartialLine: string;
@@ -545,6 +548,9 @@ async function activateFile(sessionName: string, state: WatcherState, filePath: 
     state.activeFile = filePath;
     state.fileOffset = 0;
   }
+  if (process.platform === 'darwin' && !state.stopped) {
+    void watchRegularFile(sessionName, state, filePath);
+  }
 }
 
 export async function startWatching(sessionName: string, workDir: string, ccSessionId?: string): Promise<WatcherControl> {
@@ -575,8 +581,13 @@ export async function startWatching(sessionName: string, workDir: string, ccSess
   }
 
   // Poll every 2s (uses pollTick so it can re-acquire a file if the claim changes).
-  state.pollTimer = setInterval(() => { void runSerializedWatcherWork(sessionName, state, () => pollTick(sessionName, state)); }, 2000);
-  void watchDir(sessionName, state);
+  // On Darwin, check rotation every tick because directory fs.watch is disabled (no FSEventStream).
+  state.pollTimer = setInterval(() => {
+    void runSerializedWatcherWork(sessionName, state, () => pollTick(sessionName, state, process.platform === 'darwin'));
+  }, 2000);
+  if (process.platform !== 'darwin') {
+    void watchDir(sessionName, state);
+  }
   return control;
 }
 
@@ -602,6 +613,7 @@ export function stopWatching(sessionName: string): void {
     state.stopped = true;
     state.status = 'stopped';
     state.abort.abort();
+    stopRegularFileWatch(state);
     if (state.pollTimer) clearInterval(state.pollTimer);
     // Clear the slow stat-probe that waits for a delayed JSONL file in the
     // pre-activation path. Left running, it would keep hitting `stat()` on
@@ -733,7 +745,7 @@ function startDrainPoll(sessionName: string, state: WatcherState): void {
   let pollCount = 0;
   state.pollTimer = setInterval(async () => {
     pollCount++;
-    await runSerializedWatcherWork(sessionName, state, () => pollTick(sessionName, state, pollCount % 5 === 0));
+    await runSerializedWatcherWork(sessionName, state, () => pollTick(sessionName, state, process.platform === 'darwin' || pollCount % 5 === 0));
   }, 2000);
 }
 
@@ -777,7 +789,48 @@ async function runSerializedWatcherWork(
   await state.runningWork;
 }
 
+function stopRegularFileWatch(state: WatcherState): void {
+  const prevAbort = state.fileWatchAbort;
+  state.fileWatchAbort = undefined;
+  state.watchedRegularFile = undefined;
+  prevAbort?.abort();
+}
+
+async function watchRegularFile(sessionName: string, state: WatcherState, filePath: string): Promise<void> {
+  if (state.stopped || state.watchedRegularFile === filePath) return;
+  stopRegularFileWatch(state);
+  const fileAbort = new AbortController();
+  state.fileWatchAbort = fileAbort;
+  state.watchedRegularFile = filePath;
+  try {
+    const watcher = watch(filePath, { persistent: false, signal: fileAbort.signal });
+    for await (const _event of watcher as AsyncIterable<FileChangeInfo<string>>) {
+      if (state.stopped || fileAbort.signal.aborted) break;
+      await runSerializedWatcherWork(sessionName, state, async () => {
+        if (state.activeFile === filePath) {
+          await drainNewLines(sessionName, state);
+        }
+      });
+    }
+  } catch (err) {
+    if (!state.stopped && !fileAbort.signal.aborted) {
+      logger.warn({ sessionName, err }, 'jsonl-watcher: regular file watch error');
+    }
+  } finally {
+    if (state.fileWatchAbort === fileAbort) {
+      state.fileWatchAbort = undefined;
+      state.watchedRegularFile = undefined;
+    }
+  }
+}
+
 async function watchFile(sessionName: string, state: WatcherState, filePath: string): Promise<void> {
+  // On Darwin, ANY directory fs.watch(dir) triggers libuv uv__fsevents_init() and can block
+  // close() synchronously in FSEventStreamStop(). Watch only the regular file (kqueue).
+  if (process.platform === 'darwin') {
+    await watchRegularFile(sessionName, state, filePath);
+    return;
+  }
   try {
     const dir = dirname(filePath);
     const watcher = watch(dir, { persistent: false, signal: state.abort.signal });
@@ -818,6 +871,8 @@ async function watchFile(sessionName: string, state: WatcherState, filePath: str
 // ── Internal watcher logic ────────────────────────────────────────────────────
 
 async function watchDir(sessionName: string, state: WatcherState): Promise<void> {
+  // Never call fs.watch(dir) on Darwin (avoids libuv FSEventStreamStop stalls); pollTick handles discovery/rotation.
+  if (process.platform === 'darwin') return;
   // Ensure the directory exists (Claude Code may not have created it yet)
   try {
     await stat(state.projectDir);

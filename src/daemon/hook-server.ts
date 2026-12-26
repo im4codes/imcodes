@@ -3094,6 +3094,9 @@ export async function startHookServer(
       }
     }
   });
+  // Keep idle pooled connections open well past Node's 5s default to avoid undici ECONNRESET races under pauses.
+  server.keepAliveTimeout = 60_000;
+  server.headersTimeout = 65_000;
 
   const bind = options.bindListener ?? tryBind;
   /** Single publication entry point for BOTH startup and rebind, so the seam and
