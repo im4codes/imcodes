@@ -63,6 +63,7 @@ import {
   TASK_PAIR_WORKSPACE_NONE,
   TASK_PAIR_WORKSPACE_REPAIR_STATUSES,
   TASK_PAIR_WORKSPACE_EVENT_VERB,
+  taskPairWorkspaceIsUnapplied,
   taskPairWorkspaceRetentionMs,
   TASK_PAIR_WORKSPACE_KEPT_DIGEST_INTERVAL_MS,
   TASK_PAIR_WORKSPACE_KEPT_DIGEST_MAX_LISTED,
@@ -3008,10 +3009,6 @@ export class TaskPairService {
   async #runSweepWorkspaces(now: number, options: { force?: boolean; announceKept?: boolean } = {}): Promise<void> {
     const store = getTaskPairStore();
     this.#track(this.#resumeNonGitFinishes().catch((error: unknown) => logger.warn({ err: error }, 'task-pair: non-git finish retry failed')));
-    // Pairs that ended before stripping existed, or whose strip failed or was
-    // interrupted by a restart, are stripped now -- in the background: a
-    // backlog of large trees must not hold the heartbeat.
-    this.#stripBacklogInBackground();
     const branchPatchCache = createTaskPairBranchPatchCache();
     const endedCandidates = store.listEndedWorkspacePairs();
     for (const stored of endedCandidates) {
@@ -3044,6 +3041,11 @@ export class TaskPairService {
         logger.warn({ err: error }, 'task-pair: kept-workspace announcement failed');
       }
     }
+    // Pairs that ended before stripping existed, or whose strip failed or was
+    // interrupted by a restart, are stripped now -- in the background, after
+    // this sweep's git inspections finish so our own child git processes never
+    // trip the per-entry active-process check.
+    this.#stripBacklogInBackground();
     // Periodic backstop: wake the supervision worktree GC scheduler for ended-pair projects
     // even when no pair ever hit `firstKeep`, so legacy `asg_*` and orphan `pair_*` shells
     // continue to be reclaimed automatically.
@@ -3245,12 +3247,14 @@ export class TaskPairService {
     if (!pair || !workspace || (workspace.kind !== 'worktree' && workspace.kind !== 'dir') || !isTerminalTaskPairStatus(pair.status)) return false;
     if (workspace.status !== 'ended' && workspace.status !== 'kept') return false;
     if (workspace.strippedAt !== undefined && (workspace.stripVersion ?? 0) >= TASK_PAIR_HEAVY_STRIP_VERSION) return false;
+    if (taskPairWorkspaceIsUnapplied(pair)) return false;
     const endedAt = workspace.endedAt;
-    const stillEligible = (): boolean => {
+    const isStoreEligible = (): boolean => {
       const currentStored = store.getPair(project, taskId);
       const current = currentStored?.state;
       return Boolean(current?.workspace
         && isTerminalTaskPairStatus(current.status)
+        && !taskPairWorkspaceIsUnapplied(current)
         && (current.workspace.status === 'ended' || current.workspace.status === 'kept')
         && current.workspace.endedAt === endedAt
         && (current.workspace.strippedAt === undefined || (current.workspace.stripVersion ?? 0) < TASK_PAIR_HEAVY_STRIP_VERSION));
@@ -3259,7 +3263,13 @@ export class TaskPairService {
       const deps = taskPairHygieneDeps();
       const hasProcess = deps.hasProcessInside
         ?? (async (targetPath: string) => (await findProcessesInsidePaths([targetPath])).length > 0);
-      if (await hasProcess(workspace.path)) return false;
+      // Re-verify active processes AND store eligibility before every single stripped entry.
+      const stillEligible = async (): Promise<boolean> => {
+        if (!isStoreEligible()) return false;
+        if (await hasProcess(workspace.path)) return false;
+        return isStoreEligible();
+      };
+      if (!(await stillEligible())) return false;
       const output = pair.output?.path;
       const keepPaths = [...(deps.keepPaths ?? []), ...(output ? [isAbsolute(output) ? output : resolvePath(workspace.path, output)] : [])];
       // A git worktree strips what git reports as ignored; a plain task directory has no ignore list, so only directories
@@ -3269,7 +3279,7 @@ export class TaskPairService {
         : await stripHeavyIgnoredDirs(workspace.path, { ...deps, stillEligible, keepPaths });
       // Unreadable git state: leave it unstripped so a later sweep retries.
       // A directory that could not be removed leaves the pair unstripped, so the next sweep retries it.
-      if (!result.ok || result.aborted || result.skipped.some((entry) => entry.reason === 'error') || !stillEligible()) return false;
+      if (!result.ok || result.aborted || result.skipped.some((entry) => entry.reason === 'error') || !isStoreEligible()) return false;
       const latestStored = store.getPair(project, taskId);
       const latest = latestStored?.state;
       if (!latest?.workspace) return false;

@@ -171,6 +171,8 @@ export interface TaskPairWorktreeReference {
   retentionElapsed?: boolean;
   /** Dismissed integration or cancelled past grace period: unpushed check may be skipped (other safety guards still apply). */
   skipUnpushed?: boolean;
+  /** Finished non-git (`git_init`/`cow`) workspace whose work has not yet landed back in the project. Never strip or remove. */
+  unapplied?: boolean;
 }
 
 export interface SupervisionWorktreeGitInspection {
@@ -3717,11 +3719,30 @@ async function evaluateTaskPairCandidate(
     if (notInAnyBranch === undefined || notInAnyBranch > 0) {
       return retain(SUPERVISION_WORKTREE_GC_REASONS.UNPUSHED_BRANCH, taskId, 'pair_orphan');
     }
+    const checkOrphanGate = () => checkTaskPairFinalMutableGate(
+      candidate.candidatePath,
+      parsed.metadata,
+      candidate.assignmentId,
+      projectName,
+      deps,
+      true,
+      hasProcess,
+    );
+    const retainForGate = (gate: Exclude<TaskPairMutableGateResult, 'ok'>) => (
+      gate === 'active_process'
+        ? retain(SUPERVISION_WORKTREE_GC_REASONS.ACTIVE_REFERENCE, taskId, 'pair_orphan_process')
+        : retain(SUPERVISION_WORKTREE_GC_REASONS.ACTIVE_REFERENCE, taskId, 'pair_orphan_changed')
+    );
     if (hasOnlySymlinks && allowStrip) {
-      const stillEligible = () => taskPairRemovalStillAuthorized(parsed.metadata, candidate.assignmentId, projectName, deps, true);
-      if (!(await stillEligible())) return retain(SUPERVISION_WORKTREE_GC_REASONS.ACTIVE_REFERENCE, taskId, 'pair_orphan_changed');
+      const lastGate: { value: TaskPairMutableGateResult } = { value: 'ok' };
+      const stillEligible = async () => {
+        lastGate.value = await checkOrphanGate();
+        return lastGate.value === 'ok';
+      };
+      if (!(await stillEligible())) return retainForGate(lastGate.value === 'ok' ? 'unauthorized' : lastGate.value);
       const stripped = await stripHeavyIgnoredDirs(candidate.repoPath, { stillEligible });
-      if (!stripped.ok || stripped.aborted || stripped.skipped.some((entry) => entry.reason === 'error')) {
+      if (stripped.aborted) return retainForGate(lastGate.value === 'ok' ? 'unauthorized' : lastGate.value);
+      if (!stripped.ok || stripped.skipped.some((entry) => entry.reason === 'error')) {
         return retain(SUPERVISION_WORKTREE_GC_REASONS.UNTRACKED, taskId, 'pair_orphan');
       }
       inspection = deps.inspectGit
@@ -3732,6 +3753,8 @@ async function evaluateTaskPairCandidate(
       if (inspection.dirty) return retain(SUPERVISION_WORKTREE_GC_REASONS.DIRTY, taskId, 'pair_orphan');
       if (inspection.untracked) return retain(SUPERVISION_WORKTREE_GC_REASONS.UNTRACKED, taskId, 'pair_orphan');
     }
+    const finalOrphanGate = await checkOrphanGate();
+    if (finalOrphanGate !== 'ok') return retainForGate(finalOrphanGate);
     return { entry: deleteEntry('pair_orphan'), metadataText: parsed.text, inspection, orphan: true };
   }
 
@@ -3739,10 +3762,32 @@ async function evaluateTaskPairCandidate(
   if (!reference.terminal) return retain(SUPERVISION_WORKTREE_GC_REASONS.ACTIVE_REFERENCE, taskId, 'pair_open');
   // An ended pair keeps its worktree for the retention period.
   if (!reference.retentionElapsed) return retain(SUPERVISION_WORKTREE_GC_REASONS.ACTIVE_REFERENCE, taskId, 'pair_retention');
+  // A finished non-git pair whose work has not landed back into the project is never stripped or deleted (not even after dismiss).
+  if (reference.unapplied) return retain(SUPERVISION_WORKTREE_GC_REASONS.UNPUSHED_BRANCH, taskId, 'pair_unapplied');
+  const checkPairGate = () => checkTaskPairFinalMutableGate(
+    candidate.candidatePath,
+    parsed.metadata,
+    candidate.assignmentId,
+    projectName,
+    deps,
+    false,
+    hasProcess,
+  );
+  const retainPairForGate = (gate: Exclude<TaskPairMutableGateResult, 'ok'>) => (
+    gate === 'active_process'
+      ? retain(SUPERVISION_WORKTREE_GC_REASONS.ACTIVE_REFERENCE, taskId, 'pair_active_process')
+      : gate === 'unapplied'
+        ? retain(SUPERVISION_WORKTREE_GC_REASONS.UNPUSHED_BRANCH, taskId, 'pair_unapplied')
+        : retain(SUPERVISION_WORKTREE_GC_REASONS.ACTIVE_REFERENCE, taskId, 'pair_changed')
+  );
   if (await hasProcess(candidate.candidatePath)) {
     return retain(SUPERVISION_WORKTREE_GC_REASONS.ACTIVE_REFERENCE, taskId, 'pair_active_process');
   }
-  if (!candidateRepoPath) return { entry: deleteEntry('pair_shell_without_repo'), metadataText: parsed.text, repoMissing: true };
+  if (!candidateRepoPath) {
+    const shellGate = await checkPairGate();
+    if (shellGate !== 'ok') return retainPairForGate(shellGate);
+    return { entry: deleteEntry('pair_shell_without_repo'), metadataText: parsed.text, repoMissing: true };
+  }
   deps.onScanOperation?.('git');
   let inspection = deps.inspectGit
     ? await deps.inspectGit(candidate.repoPath)
@@ -3767,10 +3812,15 @@ async function evaluateTaskPairCandidate(
     return retain(SUPERVISION_WORKTREE_GC_REASONS.UNPUSHED_BRANCH, taskId, 'pair_kept');
   }
   if (hasOnlySymlinks && allowStrip) {
-    const stillEligible = () => taskPairRemovalStillAuthorized(parsed.metadata, candidate.assignmentId, projectName, deps, false);
-    if (!(await stillEligible())) return retain(SUPERVISION_WORKTREE_GC_REASONS.ACTIVE_REFERENCE, taskId, 'pair_changed');
+    const lastGate: { value: TaskPairMutableGateResult } = { value: 'ok' };
+    const stillEligible = async () => {
+      lastGate.value = await checkPairGate();
+      return lastGate.value === 'ok';
+    };
+    if (!(await stillEligible())) return retainPairForGate(lastGate.value === 'ok' ? 'unauthorized' : lastGate.value);
     const stripped = await stripHeavyIgnoredDirs(candidate.repoPath, { stillEligible });
-    if (!stripped.ok || stripped.aborted || stripped.skipped.some((entry) => entry.reason === 'error')) {
+    if (stripped.aborted) return retainPairForGate(lastGate.value === 'ok' ? 'unauthorized' : lastGate.value);
+    if (!stripped.ok || stripped.skipped.some((entry) => entry.reason === 'error')) {
       return retain(SUPERVISION_WORKTREE_GC_REASONS.UNTRACKED, taskId, 'pair_kept');
     }
     inspection = deps.inspectGit
@@ -3781,6 +3831,8 @@ async function evaluateTaskPairCandidate(
     if (inspection.dirty) return retain(SUPERVISION_WORKTREE_GC_REASONS.DIRTY, taskId, 'pair_kept');
     if (inspection.untracked) return retain(SUPERVISION_WORKTREE_GC_REASONS.UNTRACKED, taskId, 'pair_kept');
   }
+  const finalPairGate = await checkPairGate();
+  if (finalPairGate !== 'ok') return retainPairForGate(finalPairGate);
   return { entry: deleteEntry('pair_ended'), metadataText: parsed.text, inspection };
 }
 
@@ -3854,7 +3906,52 @@ export async function releaseWorktreeRunLock(path: string, runId: string): Promi
 const acquireRunLock = acquireWorktreeRunLock;
 const releaseRunLock = releaseWorktreeRunLock;
 
-/** Apply-time re-check for a pair worktree: its pair still exists (in this project, ended), or is still an allowed orphan. */
+type TaskPairMutableGateResult = 'ok' | 'active_process' | 'unapplied' | 'unauthorized';
+
+/** Apply-time authorization check for a pair worktree (shared across plan, strip, pre-delete, and post-git-remove recovery). */
+async function resolveTaskPairRemovalAuthorization(
+  metadata: SupervisionWorktreeMetadata | undefined,
+  assignmentId: string,
+  projectName: string,
+  deps: SupervisionWorktreeGcDeps,
+  orphan = false,
+): Promise<Exclude<TaskPairMutableGateResult, 'active_process'>> {
+  if (!assignmentId.startsWith(TASK_PAIR_WORKTREE_PREFIX) || !metadata || !deps.resolveTaskPairWorktree) return 'unauthorized';
+  const reference = await Promise.resolve(deps.resolveTaskPairWorktree({ taskId: metadata.taskId, repoPath: metadata.repoPath }))
+    .catch((): TaskPairWorktreeReference => ({ available: false }));
+  if (orphan) {
+    if (!deps.reclaimOrphans || !reference.available || reference.found !== false) return 'unauthorized';
+    if (deps.isForeignProjectSession && await deps.isForeignProjectSession(metadata.sessionName, projectName)) return 'unauthorized';
+    return 'ok';
+  }
+  if (!reference.available || reference.found !== true || reference.terminal !== true
+    || reference.retentionElapsed !== true || reference.projectName !== projectName) return 'unauthorized';
+  if (reference.unapplied === true) return 'unapplied';
+  return 'ok';
+}
+
+/**
+ * Unified final mutable-state gate for pair worktrees: checks active processes FIRST (async),
+ * then re-checks current ownership / retention / unapplied state so a reopen or apply-back
+ * regression occurring during the process scan always blocks mutation.
+ */
+async function checkTaskPairFinalMutableGate(
+  candidatePath: string,
+  metadata: SupervisionWorktreeMetadata | undefined,
+  assignmentId: string,
+  projectName: string,
+  deps: SupervisionWorktreeGcDeps,
+  orphan = false,
+  hasProcessFn?: (targetPath: string) => Promise<boolean>,
+): Promise<TaskPairMutableGateResult> {
+  const hasProcess = hasProcessFn
+    ?? deps.hasProcessInside
+    ?? (async (targetPath: string) => (await findProcessesInsidePaths([targetPath])).length > 0);
+  if (await hasProcess(candidatePath)) return 'active_process';
+  return resolveTaskPairRemovalAuthorization(metadata, assignmentId, projectName, deps, orphan);
+}
+
+/** Apply-time re-check for a pair worktree: its pair still exists (in this project, ended, landed), or is still an allowed orphan. */
 async function taskPairRemovalStillAuthorized(
   metadata: SupervisionWorktreeMetadata | undefined,
   assignmentId: string,
@@ -3862,14 +3959,7 @@ async function taskPairRemovalStillAuthorized(
   deps: SupervisionWorktreeGcDeps,
   orphan = false,
 ): Promise<boolean> {
-  if (!assignmentId.startsWith(TASK_PAIR_WORKTREE_PREFIX) || !metadata || !deps.resolveTaskPairWorktree) return false;
-  const reference = await Promise.resolve(deps.resolveTaskPairWorktree({ taskId: metadata.taskId, repoPath: metadata.repoPath }))
-    .catch((): TaskPairWorktreeReference => ({ available: false }));
-  if (orphan) {
-    return Boolean(deps.reclaimOrphans && reference.available && reference.found === false);
-  }
-  return reference.available && reference.found === true && reference.terminal === true
-    && reference.retentionElapsed === true && reference.projectName === projectName;
+  return (await resolveTaskPairRemovalAuthorization(metadata, assignmentId, projectName, deps, orphan)) === 'ok';
 }
 
 async function postGitRemoveCandidate(
@@ -3928,6 +4018,17 @@ async function postGitRemoveCandidate(
     () => SUPERVISION_WORKTREE_GC_REASONS.UNKNOWN_CONTENT,
   );
   if (contentReason) return false;
+  if (isPairWorktree) {
+    const finalGate = await checkTaskPairFinalMutableGate(
+      candidatePath,
+      parsed?.metadata,
+      journal.assignmentId,
+      projectName,
+      deps,
+      Boolean(journal.orphan),
+    );
+    if (finalGate !== 'ok') return false;
+  }
   const quarantinePath = `${candidatePath}.gc-${journal.runId}`;
   await rename(candidatePath, quarantinePath);
   await utimes(quarantinePath, new Date(), new Date());
@@ -4237,6 +4338,38 @@ export async function runSupervisionWorktreeGc(
         ...(candidate.external ? { external: true } : {}),
         updatedAt: deps.now?.() ?? Date.now(),
       };
+      // Re-verify active processes and current ownership / unapplied state AFTER byte measurement
+      // and backup, immediately before persisting the journal or mutating git / disk.
+      if (candidate.assignmentId.startsWith(TASK_PAIR_WORKTREE_PREFIX)) {
+        const latestParsed = await readMetadata(candidate.candidatePath).catch(() => undefined);
+        const metadataUnchanged = Boolean(latestParsed && latestParsed.text === revalidated.metadataText);
+        const finalGate = metadataUnchanged
+          ? await checkTaskPairFinalMutableGate(
+            candidate.candidatePath,
+            latestParsed!.metadata,
+            candidate.assignmentId,
+            input.projectName,
+            deps,
+            Boolean(revalidated.orphan),
+          )
+          : 'unauthorized';
+        if (finalGate !== 'ok') {
+          entries.push({
+            ...revalidated.entry,
+            action: 'retain',
+            reason: finalGate === 'unapplied'
+              ? SUPERVISION_WORKTREE_GC_REASONS.UNPUSHED_BRANCH
+              : SUPERVISION_WORKTREE_GC_REASONS.ACTIVE_REFERENCE,
+            detail: finalGate === 'active_process'
+              ? (revalidated.orphan ? 'pair_orphan_process' : 'pair_active_process')
+              : finalGate === 'unapplied'
+                ? 'pair_unapplied'
+                : (revalidated.orphan ? 'pair_orphan_changed' : 'pair_changed'),
+          });
+          await (deps.yieldControl ?? nextTurn)();
+          continue;
+        }
+      }
       mutations += 1;
       await writeJsonAtomic(journalPath, journal, runId);
       const removedGit = revalidated.repoMissing || await (deps.removeRegisteredWorktree ?? removeRegisteredGitWorktree)(

@@ -22,6 +22,7 @@ import {
   TASK_PAIR_HEAVY_STRIP_VERSION,
   TASK_PAIR_WORKSPACE_RETENTION_MS,
   taskPairCanSkipUnpushedOnCleanup,
+  taskPairWorkspaceIsUnapplied,
   taskPairWorkspaceRetentionMs,
   type TaskPairState,
 } from '../../../shared/task-pair.js';
@@ -740,17 +741,274 @@ describe('worktree cleanup optimizations (tsk_11b7d74558)', () => {
       resolveRegistryReference: () => ({ available: true }),
       resolveTaskPairWorktree: () => {
         lookups += 1;
-        // Lookup 1: initial plan pass; Lookup 2: revalidate pass; Lookup 3: stillEligible right before strip.
-        return lookups < 3
+        // Lookup 1: plan initial; Lookup 2: plan finalPairGate; Lookup 3: revalidate initial; Lookup 4: stillEligible right before strip.
+        return lookups < 4
           ? { available: true, found: true, projectName: 'proj-a', terminal: true, retentionElapsed: true }
           : { available: true, found: true, projectName: 'proj-a', terminal: false, retentionElapsed: false };
       },
       hasProcessInside: async () => false,
     });
-    expect(lookups).toBe(3);
+    expect(lookups).toBe(4);
     expect(lostRes.deleted).toBe(0);
     expect(lostRes.entries[0]).toMatchObject({ action: 'retain', reason: SUPERVISION_WORKTREE_GC_REASONS.ACTIVE_REFERENCE, detail: 'pair_changed' });
     expect(lstatSync(join(wt, 'node_modules')).isSymbolicLink()).toBe(true);
     expect(readFileSync(join(ext, 'keep.txt'), 'utf8')).toBe('ok');
+  });
+
+  it('12. runSupervisionWorktreeGc blocks deletion when candidate becomes active during commit scan or byte measurement', async () => {
+    const repo = join(root, 'gc-race-repo');
+    const base = initRepo(repo, 'node_modules/\n');
+    const wtRoot = join(root, 'gc-race-wt');
+    const assignmentDir = join(wtRoot, 'imcodes', 'deck_wgc_exec', 'pair_tsk_race');
+    const wt = join(assignmentDir, 'repo');
+    mkdirSync(dirname(assignmentDir), { recursive: true });
+    git(repo, 'worktree', 'add', '--detach', wt, base);
+    writeFileSync(join(assignmentDir, 'metadata.json'), JSON.stringify({
+      taskId: 'tsk_race',
+      assignmentId: 'pair_tsk_race',
+      sessionName: 'deck_wgc_exec',
+      baseRevision: base,
+      repoPath: wt,
+      createdAt: new Date(Date.now() - TASK_PAIR_WORKSPACE_RETENTION_MS - 3600_000).toISOString(),
+    }));
+
+    // (a) Active process appears during the 2nd commit scan (revalidate pass).
+    let activeA = false;
+    let countCalls = 0;
+    let removeCalledA = false;
+    const scanRes = await runSupervisionWorktreeGc({
+      projectName: 'proj-a',
+      mode: 'apply',
+      worktreesRoot: wtRoot,
+    }, {
+      protectedPaths: [],
+      resolveRegistryReference: () => ({ available: true }),
+      resolveTaskPairWorktree: () => ({ available: true, found: true, projectName: 'proj-a', terminal: true, retentionElapsed: true }),
+      countTaskPairCommitsNotInAnyBranch: async () => {
+        countCalls += 1;
+        if (countCalls === 2) activeA = true;
+        return 0;
+      },
+      hasProcessInside: async () => activeA,
+      removeRegisteredWorktree: async () => {
+        removeCalledA = true;
+        return false;
+      },
+    });
+    expect(countCalls).toBe(2);
+    expect(removeCalledA).toBe(false);
+    expect(scanRes.deleted).toBe(0);
+    expect(scanRes.entries[0]).toMatchObject({ action: 'retain', reason: SUPERVISION_WORKTREE_GC_REASONS.ACTIVE_REFERENCE, detail: 'pair_active_process' });
+    expect(existsSync(wt)).toBe(true);
+
+    // (b) Active process appears during measureDirectoryBytes (right before journal/delete).
+    let activeB = false;
+    let removeCalledB = false;
+    const measureRes = await runSupervisionWorktreeGc({
+      projectName: 'proj-a',
+      mode: 'apply',
+      worktreesRoot: wtRoot,
+    }, {
+      protectedPaths: [],
+      resolveRegistryReference: () => ({ available: true }),
+      resolveTaskPairWorktree: () => ({ available: true, found: true, projectName: 'proj-a', terminal: true, retentionElapsed: true }),
+      countTaskPairCommitsNotInAnyBranch: async () => 0,
+      measureDirectoryBytes: async () => {
+        activeB = true;
+        return 123;
+      },
+      hasProcessInside: async () => activeB,
+      removeRegisteredWorktree: async () => {
+        removeCalledB = true;
+        return false;
+      },
+    });
+    expect(removeCalledB).toBe(false);
+    expect(measureRes.deleted).toBe(0);
+    expect(measureRes.entries[0]).toMatchObject({ action: 'retain', reason: SUPERVISION_WORKTREE_GC_REASONS.ACTIVE_REFERENCE, detail: 'pair_active_process' });
+    expect(existsSync(wt)).toBe(true);
+  });
+
+  it('13. releaseTaskPairWorkspace re-checks ownership after async process check for dir and shell, and aborts strip on mid-strip active process', async () => {
+    // (a) dir: owner flips to reopened during async hasProcessInside -> skipped, dir survives.
+    const plainDir = join(root, 'dir-owner-race');
+    mkdirSync(plainDir, { recursive: true });
+    let ownerAllowedDir = true;
+    const dirPair = makePair({
+      taskId: 'tsk_dir_race',
+      workspace: { kind: 'dir', path: plainDir, createdAt: Date.now() - 10_000, status: 'ended', endedAt: Date.now() - 10_000 },
+    });
+    const dirRes = await releaseTaskPairWorkspace(dirPair, {
+      hasProcessInside: async () => {
+        ownerAllowedDir = false;
+        return false;
+      },
+      beforeRemove: () => ownerAllowedDir,
+    });
+    expect(dirRes).toEqual({ action: 'skipped' });
+    expect(existsSync(plainDir)).toBe(true);
+
+    // (b) missing-repo/ shell: owner flips during async hasProcessInside -> skipped, shell survives.
+    const shellRoot = join(root, 'shell-owner-race');
+    mkdirSync(shellRoot, { recursive: true });
+    let ownerAllowedShell = true;
+    const shellPair = makePair({
+      taskId: 'tsk_shell_race',
+      workspace: { kind: 'worktree', path: join(shellRoot, 'repo'), createdAt: Date.now() - 10_000, status: 'ended', endedAt: Date.now() - 10_000 },
+    });
+    const shellRes = await releaseTaskPairWorkspace(shellPair, {
+      hasProcessInside: async () => {
+        ownerAllowedShell = false;
+        return false;
+      },
+      beforeRemove: () => ownerAllowedShell,
+    });
+    expect(shellRes).toEqual({ action: 'skipped' });
+    expect(existsSync(shellRoot)).toBe(true);
+
+    // (c) worktree with two heavy symlinks: process appears mid-strip -> aborts with active_process, second symlink survives.
+    const repo = join(root, 'mid-strip-repo');
+    const base = initRepo(repo, 'node_modules/\n');
+    const wt = join(root, 'mid-strip-wt', 'repo');
+    mkdirSync(dirname(wt), { recursive: true });
+    git(repo, 'worktree', 'add', '--detach', wt, base);
+    commitFile(wt, 'web/index.ts', 'export {};\n', 'track web');
+    git(repo, 'branch', '-f', 'integrated/mid-strip', git(wt, 'rev-parse', 'HEAD'));
+    const ext = join(root, 'mid-strip-ext');
+    mkdirSync(ext, { recursive: true });
+    symlinkSync(ext, join(wt, 'node_modules'));
+    symlinkSync(ext, join(wt, 'web', 'node_modules'));
+    let processChecks = 0;
+    const stripPair = makePair({
+      taskId: 'tsk_mid_strip',
+      workspace: { kind: 'worktree', path: wt, base, createdAt: Date.now() - 10_000, status: 'ended', endedAt: Date.now() - 10_000 },
+    });
+    const midRes = await releaseTaskPairWorkspace(stripPair, {
+      hasProcessInside: async () => {
+        processChecks += 1;
+        // Check 1: initialGate (false); Check 2: first symlink (false); Check 3: second symlink (true -> abort!).
+        return processChecks >= 3;
+      },
+    });
+    expect(midRes).toEqual({ action: 'kept', reason: 'active_process' });
+    expect(processChecks).toBeGreaterThanOrEqual(3);
+    expect(existsSync(wt)).toBe(true);
+    expect(lstatSync(join(wt, 'web', 'node_modules')).isSymbolicLink()).toBe(true);
+  });
+
+  it('14. unapplied non-git git_init/cow done+dismissed worktrees are never stripped or deleted by release or supervision GC past 48h', async () => {
+    const repo = join(root, 'nongit-unapplied-repo');
+    const base = initRepo(repo, 'node_modules/\n');
+    const wtRoot = join(root, 'nongit-unapplied-wt');
+    const assignmentDir = join(wtRoot, 'imcodes', 'deck_wgc_exec', 'pair_tsk_nongit_u');
+    const wt = join(assignmentDir, 'repo');
+    mkdirSync(dirname(assignmentDir), { recursive: true });
+    git(repo, 'worktree', 'add', '--detach', wt, base);
+    commitFile(wt, 'unique-nongit.txt', 'must keep\n', 'unique unapplied commit');
+    const ext = join(root, 'nongit-ext');
+    mkdirSync(ext, { recursive: true });
+    symlinkSync(ext, join(wt, 'node_modules'));
+    const oldEndedAt = Date.now() - TASK_PAIR_WORKSPACE_RETENTION_MS - 3600_000;
+    writeFileSync(join(assignmentDir, 'metadata.json'), JSON.stringify({
+      taskId: 'tsk_nongit_u',
+      assignmentId: 'pair_tsk_nongit_u',
+      sessionName: 'deck_wgc_exec',
+      baseRevision: base,
+      repoPath: wt,
+      createdAt: new Date(oldEndedAt).toISOString(),
+    }));
+
+    const store = new TaskPairStore(join(root, 'nongit-pairs.sqlite'));
+    setTaskPairStoreForTests(store);
+    try {
+      const conflictPair = makePair({
+        taskId: 'tsk_nongit_u',
+        project: 'proj-ng',
+        status: 'done',
+        integrationDismissedAt: oldEndedAt + 1000,
+        workspace: {
+          kind: 'worktree',
+          path: wt,
+          base,
+          createdAt: oldEndedAt - 1000,
+          status: 'ended',
+          endedAt: oldEndedAt,
+          nonGit: { mode: 'git_init', applyBack: { status: 'conflict', at: oldEndedAt } },
+        },
+      });
+      putTaskPairFixture(store, 'proj-ng', conflictPair);
+
+      // Shared predicate & direct release both block unapplied even with dismiss + >48h.
+      expect(taskPairWorkspaceIsUnapplied(conflictPair)).toBe(true);
+      expect(taskPairCanSkipUnpushedOnCleanup(conflictPair, Date.now())).toBe(false);
+      expect(await releaseTaskPairWorkspace(conflictPair, { hasProcessInside: async () => false })).toEqual({ action: 'kept', reason: 'unapplied' });
+
+      // Production registry exposes unapplied: true and skipUnpushed: false.
+      const prodDeps = createSupervisionWorktreeGcDeps();
+      const ref = await prodDeps.resolveTaskPairWorktree!({ taskId: 'tsk_nongit_u', repoPath: wt });
+      expect(ref).toMatchObject({ available: true, found: true, projectName: 'proj-ng', terminal: true, retentionElapsed: true, skipUnpushed: false, unapplied: true });
+
+      const retainedRes = await runSupervisionWorktreeGc({
+        projectName: 'proj-ng',
+        mode: 'apply',
+        worktreesRoot: wtRoot,
+      }, {
+        ...prodDeps,
+        protectedPaths: [],
+        hasProcessInside: async () => false,
+      });
+      expect(retainedRes.deleted).toBe(0);
+      expect(retainedRes.entries[0]).toMatchObject({
+        action: 'retain',
+        reason: SUPERVISION_WORKTREE_GC_REASONS.UNPUSHED_BRANCH,
+        detail: 'pair_unapplied',
+      });
+      expect(lstatSync(join(wt, 'node_modules')).isSymbolicLink()).toBe(true);
+      expect(readFileSync(join(wt, 'unique-nongit.txt'), 'utf8')).toBe('must keep\n');
+
+      // Also verify cow with missing applyBack is treated as unapplied.
+      const cowPair = makePair({
+        taskId: 'tsk_cow_u',
+        project: 'proj-ng',
+        status: 'done',
+        integrationDismissedAt: oldEndedAt + 1000,
+        workspace: {
+          kind: 'dir',
+          path: join(root, 'cow-dir'),
+          createdAt: oldEndedAt - 1000,
+          status: 'ended',
+          endedAt: oldEndedAt,
+          nonGit: { mode: 'cow' },
+        },
+      });
+      expect(taskPairWorkspaceIsUnapplied(cowPair)).toBe(true);
+      expect(taskPairCanSkipUnpushedOnCleanup(cowPair, Date.now())).toBe(false);
+
+      // Positive control: once applyBack is 'applied', dismissed git_init is eligible and reclaimed by supervision GC.
+      putTaskPairFixture(store, 'proj-ng', {
+        ...conflictPair,
+        workspace: {
+          ...conflictPair.workspace!,
+          nonGit: { mode: 'git_init', applyBack: { status: 'applied', at: oldEndedAt + 2000 } },
+        },
+      });
+      const appliedRef = await prodDeps.resolveTaskPairWorktree!({ taskId: 'tsk_nongit_u', repoPath: wt });
+      expect(appliedRef).toMatchObject({ available: true, found: true, skipUnpushed: true });
+      expect(appliedRef.unapplied).toBeUndefined();
+
+      const deletedRes = await runSupervisionWorktreeGc({
+        projectName: 'proj-ng',
+        mode: 'apply',
+        worktreesRoot: wtRoot,
+      }, {
+        ...prodDeps,
+        protectedPaths: [],
+        hasProcessInside: async () => false,
+      });
+      expect(deletedRes.deleted).toBe(1);
+      expect(existsSync(assignmentDir)).toBe(false);
+    } finally {
+      setTaskPairStoreForTests(undefined);
+    }
   });
 });

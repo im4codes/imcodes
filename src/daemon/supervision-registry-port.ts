@@ -11,7 +11,12 @@
 import { realpath } from 'node:fs/promises';
 import { execFileOffMainCallback as execFile } from '../util/exec-helper.js';
 import { getTaskPairStore } from './task-pairs/store.js';
-import { isTerminalTaskPairStatus, taskPairCanSkipUnpushedOnCleanup, taskPairWorkspaceRetentionMs } from '../../shared/task-pair.js';
+import {
+  isTerminalTaskPairStatus,
+  taskPairCanSkipUnpushedOnCleanup,
+  taskPairWorkspaceIsUnapplied,
+  taskPairWorkspaceRetentionMs,
+} from '../../shared/task-pair.js';
 import { getSupervisionTaskRegistry, SUPERVISION_REVISION_AUTHORITATIVE_INTENTS } from './supervision-state-store.js';
 import { listSessions, type SessionRecord } from '../store/session-store.js';
 import { resolveEffectiveProjectName } from '../../shared/session-scope.js';
@@ -413,11 +418,13 @@ export function createSupervisionWorktreeGcDeps(): SupervisionWorktreeGcDeps {
         if (!owner) return { available: true, found: false };
         const now = Date.now();
         const terminal = isTerminalTaskPairStatus(owner.state.status);
+        const unapplied = taskPairWorkspaceIsUnapplied(owner.state);
         const endedAt = owner.state.workspace?.endedAt ?? owner.state.updatedAt;
         return {
           available: true, found: true, projectName: owner.project, terminal,
           retentionElapsed: terminal && now - endedAt >= taskPairWorkspaceRetentionMs(owner.state),
-          skipUnpushed: terminal && taskPairCanSkipUnpushedOnCleanup(owner.state, now),
+          skipUnpushed: terminal && !unapplied && taskPairCanSkipUnpushedOnCleanup(owner.state, now),
+          ...(unapplied ? { unapplied: true } : {}),
         };
       } catch {
         return { available: false };

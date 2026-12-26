@@ -244,7 +244,25 @@ export function taskPairWorkspaceRetentionMs(
 }
 
 /**
+ * Whether a finished non-git pair workspace (`git_init` or `cow`) has NOT yet landed its work
+ * back into the project directory (conflict, failure, or not yet executed). Unapplied work is
+ * never stripped or removed -- not even after `integration=dismiss` or past retention.
+ */
+export function taskPairWorkspaceIsUnapplied(
+  pair: Pick<TaskPairState, 'status' | 'workspace'>,
+): boolean {
+  const workspace = pair.workspace;
+  if (!workspace) return false;
+  const mode = workspace.nonGit?.mode;
+  if (mode !== 'git_init' && mode !== 'cow') return false;
+  if (pair.status !== 'done') return false;
+  const status = workspace.nonGit?.applyBack?.status ?? '';
+  return status !== 'applied' && status !== 'noop' && status !== 'undone';
+}
+
+/**
  * Whether a terminal pair may skip the unintegrated-commits check during workspace cleanup.
+ * - Unapplied non-git `done` workspaces (`git_init`/`cow`): NEVER eligible.
  * - Explicitly dismissed integration (`integration=dismiss`): immediately eligible.
  * - Cancelled pair: eligible after the grace period (default 48h) with no bundle backup.
  * Active-process, lock, dirty, untracked, and non-git unapplied guards still apply.
@@ -254,6 +272,7 @@ export function taskPairCanSkipUnpushedOnCleanup(
   now: number,
   cancelledGraceMs = TASK_PAIR_WORKSPACE_RETENTION_MS,
 ): boolean {
+  if (taskPairWorkspaceIsUnapplied(pair)) return false;
   if (pair.integrationDismissedAt !== undefined) return true;
   if (pair.status === 'cancelled') {
     const endedAt = pair.workspace?.endedAt ?? pair.updatedAt;

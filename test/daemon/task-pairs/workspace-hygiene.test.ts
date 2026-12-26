@@ -535,6 +535,8 @@ describe('workspace hygiene through the pair service', () => {
     });
     const wt = await opened('CR1');
     weigh(wt);
+    // Keep the worktree registered across the forced sweep so we specifically verify strip retry (not full worktree removal).
+    put(join(wt, '.reclaim-fixture'), 'keep this test worktree registered\n');
     marker(BRAIN, '<!-- IMCODES_TASK DONE CR1 force=true -->');
     await vi.waitFor(() => expect(pair('CR1').workspace?.status).toBe('ended'), { timeout: 15_000, interval: 50 });
     await taskPairService.waitForIdle();
@@ -545,6 +547,7 @@ describe('workspace hygiene through the pair service', () => {
     await taskPairService.sweepWorkspaces(Date.now(), { force: true });
     await vi.waitFor(() => expect(pair('CR1').workspace?.strippedAt).toBeTypeOf('number'), { timeout: 15_000, interval: 50 });
     expect(weighed(wt)).toEqual([]);
+    expect(existsSync(join(wt, '.reclaim-fixture'))).toBe(true);
   });
 
   it('the sweep also strips a kept worktree (unsaved work or commits no one merged), leaving that work alone', async () => {
