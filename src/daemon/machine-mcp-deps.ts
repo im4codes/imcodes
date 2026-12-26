@@ -85,8 +85,12 @@ export async function loadDaemonCredential(
   options?: { homeDir?: string; env?: Record<string, string | undefined> },
 ): Promise<DaemonCredential | null> {
   const env = options?.env ?? process.env;
-  const homeDir = resolveImcodesHome({
-    ...(options?.homeDir?.trim() ? { homePath: options.homeDir.trim() } : {}),
+  const explicitHome = options?.homeDir !== undefined && options.homeDir.trim()
+    ? options.homeDir
+    : env.IMCODES_HOME !== undefined && env.IMCODES_HOME.trim()
+      ? env.IMCODES_HOME
+      : '';
+  const homeDir = explicitHome || resolveImcodesHome({
     env: env as NodeJS.ProcessEnv,
   });
   try {
