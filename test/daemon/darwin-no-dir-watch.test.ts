@@ -1,5 +1,14 @@
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import {
+  mkdirSync,
+  mkdtempSync,
+  renameSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -10,32 +19,34 @@ const watchState = vi.hoisted(() => ({
   closed: 0,
 }));
 
+function recordWatch(target: any, options: any, listener?: any) {
+  const targetPath = String(target);
+  let isDir = false;
+  try { isDir = statSync(targetPath).isDirectory(); } catch { /* may not exist */ }
+  watchState.calls.push({ path: targetPath, isDir, signal: options?.signal });
+  if (options?.signal) {
+    options.signal.addEventListener('abort', () => { watchState.aborted += 1; }, { once: true });
+  }
+  if (typeof listener === 'function') {
+    return { close: () => { watchState.closed += 1; } } as any;
+  }
+  return {
+    close: () => { watchState.closed += 1; },
+    on: () => {},
+    async *[Symbol.asyncIterator]() {
+      await new Promise<void>((resolve) => {
+        if (options?.signal?.aborted) { resolve(); return; }
+        options?.signal?.addEventListener('abort', () => resolve(), { once: true });
+      });
+    },
+  } as any;
+}
+
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
   return {
     ...actual,
-    watch: (target: any, options: any, listener?: any) => {
-      const targetPath = String(target);
-      let isDir = false;
-      try { isDir = actual.statSync(targetPath).isDirectory(); } catch { /* may not exist */ }
-      watchState.calls.push({ path: targetPath, isDir, signal: options?.signal });
-      if (options?.signal) {
-        options.signal.addEventListener('abort', () => { watchState.aborted += 1; }, { once: true });
-      }
-      if (typeof listener === 'function') {
-        return { close: () => { watchState.closed += 1; } } as any;
-      }
-      return {
-        close: () => { watchState.closed += 1; },
-        on: () => {},
-        async *[Symbol.asyncIterator]() {
-          await new Promise<void>((resolve) => {
-            if (options?.signal?.aborted) { resolve(); return; }
-            options?.signal?.addEventListener('abort', () => resolve(), { once: true });
-          });
-        },
-      } as any;
-    },
+    watch: (target: any, options: any, listener?: any) => recordWatch(target, options, listener),
   };
 });
 
@@ -43,23 +54,7 @@ vi.mock('fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('fs/promises')>();
   return {
     ...actual,
-    watch: (target: any, options: any) => {
-      const targetPath = String(target);
-      let isDir = false;
-      try { isDir = statSync(targetPath).isDirectory(); } catch { /* may not exist */ }
-      watchState.calls.push({ path: targetPath, isDir, signal: options?.signal });
-      if (options?.signal) {
-        options.signal.addEventListener('abort', () => { watchState.aborted += 1; }, { once: true });
-      }
-      return {
-        async *[Symbol.asyncIterator]() {
-          await new Promise<void>((resolve) => {
-            if (options?.signal?.aborted) { resolve(); return; }
-            options?.signal?.addEventListener('abort', () => resolve(), { once: true });
-          });
-        },
-      } as any;
-    },
+    watch: (target: any, options: any) => recordWatch(target, options),
   };
 });
 
@@ -67,35 +62,36 @@ vi.mock('fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('fs')>();
   return {
     ...actual,
-    watch: (target: any, options: any, listener?: any) => {
-      const targetPath = String(target);
-      let isDir = false;
-      try { isDir = actual.statSync(targetPath).isDirectory(); } catch { /* may not exist */ }
-      watchState.calls.push({ path: targetPath, isDir, signal: options?.signal });
-      if (options?.signal) {
-        options.signal.addEventListener('abort', () => { watchState.aborted += 1; }, { once: true });
-      }
-      if (typeof listener === 'function') {
-        return { close: () => { watchState.closed += 1; } } as any;
-      }
-      return {
-        close: () => { watchState.closed += 1; },
-        on: () => {},
-        async *[Symbol.asyncIterator]() {
-          await new Promise<void>((resolve) => {
-            if (options?.signal?.aborted) { resolve(); return; }
-            options?.signal?.addEventListener('abort', () => resolve(), { once: true });
-          });
-        },
-      } as any;
-    },
+    watch: (target: any, options: any, listener?: any) => recordWatch(target, options, listener),
   };
 });
+
+function claudeUserLine(text: string): string {
+  return JSON.stringify({ type: 'user', message: { role: 'user', content: text } }) + '\n';
+}
+
+function codexSessionMetaLine(cwd: string): string {
+  return JSON.stringify({ type: 'session_meta', payload: { cwd } }) + '\n';
+}
+
+function codexUserLine(text: string): string {
+  return JSON.stringify({ type: 'event_msg', payload: { type: 'user_message', message: text, images: [], local_images: [] } }) + '\n';
+}
+
+function pad2(n: number): string {
+  return String(n).padStart(2, '0');
+}
+
+function dateSessionDir(codexHome: string, date: Date): string {
+  return join(codexHome, 'sessions', String(date.getUTCFullYear()), pad2(date.getUTCMonth() + 1), pad2(date.getUTCDate()));
+}
 
 describe('Darwin zero directory fs.watch(dir) contract', () => {
   let root: string;
   const origPlatform = process.platform;
   const origAclDir = process.env.IMCODES_ACL_EPOCH_DIR;
+  const origHome = process.env.HOME;
+  const origCodexHome = process.env.CODEX_HOME;
 
   const setPlatform = (platform: NodeJS.Platform) => {
     Object.defineProperty(process, 'platform', { value: platform, configurable: true });
@@ -109,9 +105,14 @@ describe('Darwin zero directory fs.watch(dir) contract', () => {
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     setPlatform(origPlatform);
     if (origAclDir === undefined) delete process.env.IMCODES_ACL_EPOCH_DIR;
     else process.env.IMCODES_ACL_EPOCH_DIR = origAclDir;
+    if (origHome === undefined) delete process.env.HOME;
+    else process.env.HOME = origHome;
+    if (origCodexHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = origCodexHome;
     rmSync(root, { recursive: true, force: true });
   });
 
@@ -161,6 +162,273 @@ describe('Darwin zero directory fs.watch(dir) contract', () => {
     await new Promise((r) => setTimeout(r, 30));
     expect(watchState.calls.some((c) => c.path === dir && c.isDir)).toBe(true);
     stopWatching('deck_linux_codex');
+  });
+
+  it('never watches directories at start, during swap-to-dir, or on recovery to regular file on Darwin', async () => {
+    const { startWatchingFile, refreshTrackedSession: refreshJsonl, stopWatching: stopJsonl } =
+      await import('../../src/daemon/jsonl-watcher.js');
+    const { startWatchingSpecificFile, refreshTrackedSession: refreshCodex, stopWatching: stopCodex } =
+      await import('../../src/daemon/codex-watcher.js');
+    const { timelineEmitter } = await import('../../src/daemon/timeline-emitter.js');
+    const emitSpy = vi.spyOn(timelineEmitter, 'emit');
+
+    setPlatform('darwin');
+    const jsonlDirParent = join(root, 'dir-jsonl');
+    const codexDirParent = join(root, 'dir-codex');
+    mkdirSync(jsonlDirParent, { recursive: true });
+    mkdirSync(codexDirParent, { recursive: true });
+    const jsonlDirPath = join(jsonlDirParent, '33333333-3333-3333-3333-333333333333.jsonl');
+    const codexDirPath = join(codexDirParent, 'rollout-2026-12-26T10-00-00-44444444-4444-4444-4444-444444444444.jsonl');
+    mkdirSync(jsonlDirPath, { recursive: true });
+    mkdirSync(codexDirPath, { recursive: true });
+
+    try {
+      await startWatchingFile('deck_darwin_dir_jsonl', jsonlDirPath);
+      await startWatchingSpecificFile('deck_darwin_dir_codex', codexDirPath);
+      await new Promise((r) => setTimeout(r, 20));
+      expect(watchState.calls).toEqual([]);
+
+      // Replace directories with regular files; poll recovers and binds regular-file watches.
+      rmSync(jsonlDirPath, { recursive: true, force: true });
+      rmSync(codexDirPath, { recursive: true, force: true });
+      writeFileSync(jsonlDirPath, claudeUserLine('jsonl-recovered'));
+      writeFileSync(codexDirPath, codexSessionMetaLine(root) + codexUserLine('codex-recovered'));
+
+      await refreshJsonl('deck_darwin_dir_jsonl');
+      await refreshCodex('deck_darwin_dir_codex');
+      await new Promise((r) => setTimeout(r, 20));
+
+      expect(watchState.calls.filter((c) => c.isDir)).toEqual([]);
+      expect(watchState.calls.map((c) => c.path)).toEqual([jsonlDirPath, codexDirPath]);
+      expect(emitSpy.mock.calls.some((c) => c[0] === 'deck_darwin_dir_jsonl' && (c[2] as any)?.text === 'jsonl-recovered')).toBe(true);
+      expect(emitSpy.mock.calls.some((c) => c[0] === 'deck_darwin_dir_codex' && (c[2] as any)?.text === 'codex-recovered')).toBe(true);
+
+      const firstJsonlSignal = watchState.calls[0].signal!;
+      const firstCodexSignal = watchState.calls[1].signal!;
+      expect(firstJsonlSignal.aborted).toBe(false);
+      expect(firstCodexSignal.aborted).toBe(false);
+
+      // Swap live regular files to directories: old watchers must abort with zero dir watch calls.
+      rmSync(jsonlDirPath, { force: true });
+      rmSync(codexDirPath, { force: true });
+      mkdirSync(jsonlDirPath, { recursive: true });
+      mkdirSync(codexDirPath, { recursive: true });
+
+      await refreshJsonl('deck_darwin_dir_jsonl');
+      await refreshCodex('deck_darwin_dir_codex');
+      expect(firstJsonlSignal.aborted).toBe(true);
+      expect(firstCodexSignal.aborted).toBe(true);
+      expect(watchState.calls).toHaveLength(2);
+    } finally {
+      stopJsonl('deck_darwin_dir_jsonl');
+      stopCodex('deck_darwin_dir_codex');
+    }
+  });
+
+  it('rebinds Darwin watchers on same-path inode replacement, delete+rebuild, and ownership conflict without duplicate binds', async () => {
+    const {
+      startWatchingFile,
+      refreshTrackedSession: refreshJsonl,
+      activeFileForTests,
+      stopWatching: stopJsonl,
+    } = await import('../../src/daemon/jsonl-watcher.js');
+    const {
+      startWatchingSpecificFile,
+      refreshTrackedSession: refreshCodex,
+      stopWatching: stopCodex,
+    } = await import('../../src/daemon/codex-watcher.js');
+    const { timelineEmitter } = await import('../../src/daemon/timeline-emitter.js');
+    const emitSpy = vi.spyOn(timelineEmitter, 'emit');
+
+    setPlatform('darwin');
+    const jsonlDir = join(root, 'replace-jsonl');
+    const codexDir = join(root, 'replace-codex');
+    mkdirSync(jsonlDir, { recursive: true });
+    mkdirSync(codexDir, { recursive: true });
+    const jsonlFile = join(jsonlDir, '55555555-5555-5555-5555-555555555555.jsonl');
+    const codexFile = join(codexDir, 'rollout-2026-12-26T10-00-00-66666666-6666-6666-6666-666666666666.jsonl');
+
+    // Start with longer content so a shorter replacement proves offset reset.
+    writeFileSync(jsonlFile, claudeUserLine('x'.repeat(200)));
+    writeFileSync(codexFile, codexSessionMetaLine(root) + codexUserLine('y'.repeat(200)));
+
+    try {
+      await startWatchingFile('deck_darwin_rep_jsonl', jsonlFile);
+      await startWatchingSpecificFile('deck_darwin_rep_codex', codexFile);
+      expect(watchState.calls).toHaveLength(2);
+      const oldJsonlSig = watchState.calls[0].signal!;
+      const oldCodexSig = watchState.calls[1].signal!;
+
+      // Replace both files with new inodes and shorter content.
+      renameSync(jsonlFile, `${jsonlFile}.old`);
+      renameSync(codexFile, `${codexFile}.old`);
+      writeFileSync(jsonlFile, claudeUserLine('new-short-jsonl'));
+      writeFileSync(codexFile, codexUserLine('new-short-codex'));
+
+      await refreshJsonl('deck_darwin_rep_jsonl');
+      await refreshCodex('deck_darwin_rep_codex');
+
+      expect(oldJsonlSig.aborted).toBe(true);
+      expect(oldCodexSig.aborted).toBe(true);
+      expect(watchState.calls).toHaveLength(4);
+      expect(watchState.calls.filter((c) => c.isDir)).toEqual([]);
+      expect(emitSpy.mock.calls.some((c) => c[0] === 'deck_darwin_rep_jsonl' && (c[2] as any)?.text === 'new-short-jsonl')).toBe(true);
+      expect(emitSpy.mock.calls.some((c) => c[0] === 'deck_darwin_rep_codex' && (c[2] as any)?.text === 'new-short-codex')).toBe(true);
+
+      // Repeated refreshes with unchanged inode must NOT rebind.
+      await refreshJsonl('deck_darwin_rep_jsonl');
+      await refreshCodex('deck_darwin_rep_codex');
+      expect(watchState.calls).toHaveLength(4);
+
+      const midJsonlSig = watchState.calls[2].signal!;
+      const midCodexSig = watchState.calls[3].signal!;
+
+      // Delete and rebuild at same path.
+      unlinkSync(jsonlFile);
+      unlinkSync(codexFile);
+      await refreshJsonl('deck_darwin_rep_jsonl');
+      await refreshCodex('deck_darwin_rep_codex');
+      expect(midJsonlSig.aborted).toBe(true);
+      expect(midCodexSig.aborted).toBe(true);
+
+      writeFileSync(jsonlFile, claudeUserLine('rebuilt-jsonl'));
+      writeFileSync(codexFile, codexUserLine('rebuilt-codex'));
+      await refreshJsonl('deck_darwin_rep_jsonl');
+      await refreshCodex('deck_darwin_rep_codex');
+      expect(watchState.calls).toHaveLength(6);
+      expect(emitSpy.mock.calls.some((c) => c[0] === 'deck_darwin_rep_jsonl' && (c[2] as any)?.text === 'rebuilt-jsonl')).toBe(true);
+      expect(emitSpy.mock.calls.some((c) => c[0] === 'deck_darwin_rep_codex' && (c[2] as any)?.text === 'rebuilt-codex')).toBe(true);
+
+      // Ownership conflict releases JSONL activeFile AND aborts old watcher signal.
+      const lastJsonlSig = watchState.calls[4].signal!;
+      stopJsonl('deck_darwin_rep_jsonl');
+      expect(lastJsonlSig.aborted).toBe(true);
+
+      // Ownership conflict: victim tries to watch a file already owned by deck_other_owner;
+      // refresh hits !canClaim in drainNewLines, releases activeFile, and aborts the watcher signal.
+      const stolenFile = join(jsonlDir, '77777777-7777-7777-7777-777777777777.jsonl');
+      writeFileSync(stolenFile, claudeUserLine('stolen-init'));
+      await startWatchingFile('deck_other_owner', stolenFile);
+      const beforeVictimLen = watchState.calls.length;
+      await startWatchingFile('deck_darwin_steal_victim', stolenFile);
+      const victimSig = watchState.calls[beforeVictimLen].signal!;
+      expect(victimSig.aborted).toBe(false);
+      await refreshJsonl('deck_darwin_steal_victim');
+      expect(activeFileForTests('deck_darwin_steal_victim')).toBeNull();
+      expect(victimSig.aborted).toBe(true);
+    } finally {
+      stopJsonl('deck_darwin_rep_jsonl');
+      stopJsonl('deck_darwin_steal_victim');
+      stopJsonl('deck_other_owner');
+      stopCodex('deck_darwin_rep_codex');
+    }
+  });
+
+  it('rotates on Darwin poll past a claimed newer sibling (JSONL) and across removed same-dir/cross-dir rollouts (Codex)', async () => {
+    const fakeHome = join(root, 'fake-home');
+    const projWorkDir = join(root, 'project-a');
+    const codexHome = join(fakeHome, '.codex');
+    const claudeProjKey = projWorkDir.replace(/[^a-zA-Z0-9]/g, '-');
+    const claudeProjDir = join(fakeHome, '.claude', 'projects', claudeProjKey);
+    mkdirSync(projWorkDir, { recursive: true });
+    mkdirSync(claudeProjDir, { recursive: true });
+
+    const yesterday = new Date(Date.now() - 86_400_000);
+    const today = new Date();
+    const codexDirYesterday = dateSessionDir(codexHome, yesterday);
+    const codexDirToday = dateSessionDir(codexHome, today);
+    mkdirSync(codexDirYesterday, { recursive: true });
+    mkdirSync(codexDirToday, { recursive: true });
+
+    process.env.HOME = fakeHome;
+    process.env.CODEX_HOME = codexHome;
+    setPlatform('darwin');
+
+    const {
+      startWatching: startJsonl,
+      refreshTrackedSession: refreshJsonl,
+      reserveSessionFile,
+      activeFileForTests,
+      stopWatching: stopJsonl,
+    } = await import('../../src/daemon/jsonl-watcher.js');
+    const {
+      startWatchingSpecificFile,
+      refreshTrackedSession: refreshCodex,
+      stopWatching: stopCodex,
+    } = await import('../../src/daemon/codex-watcher.js');
+    const { isCandidateNewerRegularFile } = await import('../../src/daemon/regular-file-watch.js');
+    const { timelineEmitter } = await import('../../src/daemon/timeline-emitter.js');
+    const emitSpy = vi.spyOn(timelineEmitter, 'emit');
+
+    // JSONL: A (active), B (newer, adoptable), C (newest, owned by another session).
+    const fileA = join(claudeProjDir, 'aaaa1111-1111-1111-1111-111111111111.jsonl');
+    const fileB = join(claudeProjDir, 'bbbb2222-2222-2222-2222-222222222222.jsonl');
+    const fileC = join(claudeProjDir, 'cccc3333-3333-3333-3333-333333333333.jsonl');
+    const nowSec = Date.now() / 1000;
+    writeFileSync(fileA, claudeUserLine('init-a'));
+    utimesSync(fileA, nowSec - 30, nowSec - 30);
+
+    try {
+      await startJsonl('deck_darwin_rot_jsonl', projWorkDir);
+      expect(activeFileForTests('deck_darwin_rot_jsonl')).toBe(fileA);
+      const sigA = watchState.calls[0].signal!;
+
+      writeFileSync(fileB, claudeUserLine('init-b'));
+      utimesSync(fileB, nowSec - 10, nowSec - 10);
+      writeFileSync(fileC, claudeUserLine('init-c'));
+      utimesSync(fileC, nowSec, nowSec);
+      reserveSessionFile('deck_other_session', 'cccc3333-3333-3333-3333-333333333333');
+
+      await refreshJsonl('deck_darwin_rot_jsonl');
+      expect(activeFileForTests('deck_darwin_rot_jsonl')).toBe(fileB);
+      expect(sigA.aborted).toBe(true);
+
+      // Subsequent append to B is delivered; repeated refresh does not rebind.
+      const callsAfterB = watchState.calls.length;
+      writeFileSync(fileB, claudeUserLine('init-b') + claudeUserLine('after-rotate-b'));
+      await refreshJsonl('deck_darwin_rot_jsonl');
+      await refreshJsonl('deck_darwin_rot_jsonl');
+      expect(emitSpy.mock.calls.some((c) => c[0] === 'deck_darwin_rot_jsonl' && (c[2] as any)?.text === 'after-rotate-b')).toBe(true);
+      expect(watchState.calls).toHaveLength(callsAfterB);
+
+      // Codex: same-dir removed old rollout -> newer rollout with same UUID & cwd.
+      const codexUuid = 'dddd4444-4444-4444-4444-444444444444';
+      const oldSameDir = join(codexDirToday, `rollout-2026-12-25T10-00-00-${codexUuid}.jsonl`);
+      const newSameDir = join(codexDirToday, `rollout-2026-12-26T10-00-00-${codexUuid}.jsonl`);
+      writeFileSync(oldSameDir, codexSessionMetaLine(projWorkDir));
+      const beforeCodex = watchState.calls.length;
+      await startWatchingSpecificFile('deck_darwin_rot_codex', oldSameDir);
+      const sigOldSame = watchState.calls[beforeCodex].signal!;
+
+      unlinkSync(oldSameDir);
+      writeFileSync(newSameDir, codexSessionMetaLine(projWorkDir) + codexUserLine('same-dir-after-delete'));
+      await refreshCodex('deck_darwin_rot_codex');
+      expect(sigOldSame.aborted).toBe(true);
+      expect(watchState.calls.filter((c) => c.isDir)).toEqual([]);
+      expect(emitSpy.mock.calls.some((c) => c[0] === 'deck_darwin_rot_codex' && (c[2] as any)?.text === 'same-dir-after-delete')).toBe(true);
+
+      const callsAfterSameDir = watchState.calls.length;
+      await refreshCodex('deck_darwin_rot_codex');
+      expect(watchState.calls).toHaveLength(callsAfterSameDir);
+
+      // Codex: cross-date-dir removed old rollout -> new rollout in yesterday/today dir with same UUID & cwd.
+      const sigNewSame = watchState.calls[callsAfterSameDir - 1].signal!;
+      unlinkSync(newSameDir);
+      const crossDirFile = join(codexDirYesterday, `rollout-2026-12-26T12-00-00-${codexUuid}.jsonl`);
+      writeFileSync(crossDirFile, codexSessionMetaLine(projWorkDir) + codexUserLine('cross-dir-after-delete'));
+      await refreshCodex('deck_darwin_rot_codex');
+      expect(sigNewSame.aborted).toBe(true);
+      expect(emitSpy.mock.calls.some((c) => c[0] === 'deck_darwin_rot_codex' && (c[2] as any)?.text === 'cross-dir-after-delete')).toBe(true);
+
+      // Verify ENOENT allows takeover while non-ENOENT (ENOTDIR) and directory candidates fail closed.
+      expect(await isCandidateNewerRegularFile(crossDirFile, join(root, 'nonexistent.jsonl'))).toBe(true);
+      expect(await isCandidateNewerRegularFile(crossDirFile, join(crossDirFile, 'child.jsonl'))).toBe(false);
+      expect(await isCandidateNewerRegularFile(claudeProjDir, null)).toBe(false);
+    } finally {
+      stopJsonl('deck_darwin_rot_jsonl');
+      stopJsonl('deck_other_session');
+      stopCodex('deck_darwin_rot_codex');
+    }
   });
 
   it('shared-context-acl-state uses unref polling on Darwin with zero watch(dir) calls and detects external epoch changes', async () => {

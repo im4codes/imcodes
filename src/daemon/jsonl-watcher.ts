@@ -36,6 +36,16 @@ import {
   type ParseLineInput,
 } from './jsonl-parse-core.js';
 import { jsonlParsePool, isJsonlWorkerEnabled } from './jsonl-parse-pool.js';
+import {
+  bindDarwinRegularFileWatch,
+  isCandidateNewerRegularFile,
+  isEnoentError,
+  sameRegularFileIdentity,
+  statRegularFile,
+  stopRegularFileWatch,
+  type RegularFileIdentity,
+  type RegularFileWatchBinding,
+} from './regular-file-watch.js';
 
 // ── Path helpers ──────────────────────────────────────────────────────────────
 
@@ -101,8 +111,7 @@ export function scanForJsonlBySessionId(sessionId: string): string | null {
   for (const d of dirs) {
     const candidate = join(projectsRoot, d, filename);
     try {
-      statSync(candidate);
-      return candidate;
+      if (statSync(candidate).isFile()) return candidate;
     } catch { /* not here */ }
   }
   return null;
@@ -159,8 +168,11 @@ export async function ensureClaudeSessionFile(sessionId: string, cwd: string): P
   return filePath;
 }
 
-/** Find the most recently modified .jsonl file in a directory. */
-async function findLatestJsonl(dir: string): Promise<string | null> {
+/** Find the most recently modified regular .jsonl file in a directory. */
+async function findLatestJsonl(
+  dir: string,
+  filter?: (filePath: string) => boolean,
+): Promise<string | null> {
   let entries: string[];
   try {
     entries = await readdir(dir);
@@ -172,16 +184,17 @@ async function findLatestJsonl(dir: string): Promise<string | null> {
 
   const withStats = await Promise.all(
     jsonls.map(async (f) => {
-      try {
-        const s = await stat(join(dir, f));
-        return { f, mtime: s.mtimeMs };
-      } catch {
-        return { f, mtime: 0 };
-      }
+      const fp = join(dir, f);
+      if (filter && !filter(fp)) return null;
+      const s = await statRegularFile(fp);
+      if (!s) return null;
+      return { fp, mtime: s.mtimeMs };
     }),
   );
-  withStats.sort((a, b) => b.mtime - a.mtime);
-  return join(dir, withStats[0].f);
+  const sorted = withStats
+    .filter((x): x is { fp: string; mtime: number } => x !== null)
+    .sort((a, b) => b.mtime - a.mtime);
+  return sorted[0]?.fp ?? null;
 }
 
 // ── JSONL parsing ─────────────────────────────────────────────────────────────
@@ -218,8 +231,9 @@ interface WatcherState {
   abort: AbortController;
   stopped: boolean;
   /** Per-active-file kqueue watcher used on Darwin (avoids directory FSEventStreamStop stalls). */
-  fileWatchAbort?: AbortController;
-  watchedRegularFile?: string;
+  fileWatch: RegularFileWatchBinding;
+  /** Last observed regular-file identity (`path`, `dev`, `ino`) for replacement/recovery detection. */
+  activeFileIdentity?: RegularFileIdentity;
   pollTimer?: ReturnType<typeof setInterval>;
   /** Partial line buffer — incomplete last line carried over between drainNewLines calls. */
   pendingPartialLine: string;
@@ -540,16 +554,25 @@ async function activateFile(sessionName: string, state: WatcherState, filePath: 
   preClaimFile(sessionName, filePath);
   registerOwnership(sessionName, filePath);
   state.pendingPartialLine = '';
-  try {
-    const s = await stat(filePath);
-    state.activeFile = filePath;
-    state.fileOffset = s.size;
-  } catch {
-    state.activeFile = filePath;
-    state.fileOffset = 0;
+  const prevPath = state.activeFile;
+  if (prevPath !== filePath) {
+    stopRegularFileWatch(state.fileWatch);
+    state.activeFileIdentity = undefined;
   }
-  if (process.platform === 'darwin' && !state.stopped) {
-    void watchRegularFile(sessionName, state, filePath);
+  const s = await statRegularFile(filePath);
+  if (state.stopped) return;
+  if (s) {
+    state.activeFile = filePath;
+    state.activeFileIdentity = { path: filePath, dev: s.dev, ino: s.ino };
+    state.fileOffset = s.size;
+    if (process.platform === 'darwin') {
+      void ensureDarwinFileWatch(sessionName, state, filePath, s);
+    }
+  } else {
+    stopRegularFileWatch(state.fileWatch);
+    state.activeFile = filePath;
+    state.activeFileIdentity = undefined;
+    state.fileOffset = 0;
   }
 }
 
@@ -560,6 +583,7 @@ export async function startWatching(sessionName: string, workDir: string, ccSess
   const state: WatcherState = {
     projectDir, activeFile: null, fileOffset: 0,
     abort: new AbortController(), stopped: false,
+    fileWatch: {},
     pendingPartialLine: '', status: 'waiting_for_file',
     ccSessionId, excludedFileIds: new Set(),
   };
@@ -572,10 +596,12 @@ export async function startWatching(sessionName: string, workDir: string, ccSess
   }
 
   // Bind to the known Claude session transcript when possible.
-  const preferred = ccSessionId ? scanForJsonlBySessionId(ccSessionId) : await findLatestJsonl(projectDir);
+  const preferred = ccSessionId
+    ? scanForJsonlBySessionId(ccSessionId)
+    : await findLatestJsonl(projectDir, (fp) => canAdopt(sessionName, state, fp));
   if (preferred && canAdopt(sessionName, state, preferred)) {
     await activateFile(sessionName, state, preferred);
-    state.status = 'active';
+    state.status = state.activeFileIdentity ? 'active' : 'degraded';
   } else {
     state.status = 'degraded';
   }
@@ -613,7 +639,8 @@ export function stopWatching(sessionName: string): void {
     state.stopped = true;
     state.status = 'stopped';
     state.abort.abort();
-    stopRegularFileWatch(state);
+    stopRegularFileWatch(state.fileWatch);
+    state.activeFileIdentity = undefined;
     if (state.pollTimer) clearInterval(state.pollTimer);
     // Clear the slow stat-probe that waits for a delayed JSONL file in the
     // pre-activation path. Left running, it would keep hitting `stat()` on
@@ -645,6 +672,7 @@ export async function startWatchingFile(sessionName: string, filePath: string, c
   const state: WatcherState = {
     projectDir: dirname(filePath), activeFile: null, fileOffset: 0,
     abort: new AbortController(), stopped: false,
+    fileWatch: {},
     pendingPartialLine: '', status: 'waiting_for_file',
     ccSessionId, excludedFileIds: new Set(),
   };
@@ -702,7 +730,7 @@ export async function startWatchingFile(sessionName: string, filePath: string, c
       );
       try {
         await activateFile(sessionName, state, filePath);
-        state.status = 'active';
+        state.status = state.activeFileIdentity ? 'active' : 'degraded';
         startDrainPoll(sessionName, state);
         void watchFile(sessionName, state, filePath);
       } catch (err) {
@@ -723,7 +751,7 @@ export async function startWatchingFile(sessionName: string, filePath: string, c
   }
 
   await activateFile(sessionName, state, filePath);
-  state.status = 'active';
+  state.status = state.activeFileIdentity ? 'active' : 'degraded';
   startDrainPoll(sessionName, state);
   void watchFile(sessionName, state, filePath);
   return control;
@@ -752,12 +780,16 @@ function startDrainPoll(sessionName: string, state: WatcherState): void {
 async function maybeRotateToLatest(sessionName: string, state: WatcherState): Promise<void> {
   if (!state.activeFile) return;
   try {
-    const latest = await findLatestJsonl(state.projectDir);
-    if (latest && latest !== state.activeFile && canAdopt(sessionName, state, latest)) {
+    const latest = await findLatestJsonl(state.projectDir, (fp) => canAdopt(sessionName, state, fp));
+    if (
+      latest
+      && latest !== state.activeFile
+      && await isCandidateNewerRegularFile(latest, state.activeFile)
+    ) {
       logger.info({ sessionName, oldFile: basename(state.activeFile), newFile: basename(latest) },
         'jsonl-watcher: newer file detected (poll fallback), switching (CC rotation)');
       await activateFile(sessionName, state, latest);
-      state.status = 'active';
+      state.status = state.activeFileIdentity ? 'active' : 'degraded';
     }
   } catch { /* ignore */ }
 }
@@ -789,46 +821,36 @@ async function runSerializedWatcherWork(
   await state.runningWork;
 }
 
-function stopRegularFileWatch(state: WatcherState): void {
-  const prevAbort = state.fileWatchAbort;
-  state.fileWatchAbort = undefined;
-  state.watchedRegularFile = undefined;
-  prevAbort?.abort();
-}
-
-async function watchRegularFile(sessionName: string, state: WatcherState, filePath: string): Promise<void> {
-  if (state.stopped || state.watchedRegularFile === filePath) return;
-  stopRegularFileWatch(state);
-  const fileAbort = new AbortController();
-  state.fileWatchAbort = fileAbort;
-  state.watchedRegularFile = filePath;
-  try {
-    const watcher = watch(filePath, { persistent: false, signal: fileAbort.signal });
-    for await (const _event of watcher as AsyncIterable<FileChangeInfo<string>>) {
-      if (state.stopped || fileAbort.signal.aborted) break;
+function ensureDarwinFileWatch(
+  sessionName: string,
+  state: WatcherState,
+  filePath: string,
+  knownStat?: { dev: number; ino: number } | null,
+): Promise<boolean> {
+  return bindDarwinRegularFileWatch({
+    binding: state.fileWatch,
+    filePath,
+    isStopped: () => state.stopped,
+    isActivePath: (fp) => state.activeFile === fp,
+    onChange: async () => {
       await runSerializedWatcherWork(sessionName, state, async () => {
         if (state.activeFile === filePath) {
           await drainNewLines(sessionName, state);
         }
       });
-    }
-  } catch (err) {
-    if (!state.stopped && !fileAbort.signal.aborted) {
+    },
+    onError: (err) => {
       logger.warn({ sessionName, err }, 'jsonl-watcher: regular file watch error');
-    }
-  } finally {
-    if (state.fileWatchAbort === fileAbort) {
-      state.fileWatchAbort = undefined;
-      state.watchedRegularFile = undefined;
-    }
-  }
+    },
+    knownStat,
+  });
 }
 
 async function watchFile(sessionName: string, state: WatcherState, filePath: string): Promise<void> {
   // On Darwin, ANY directory fs.watch(dir) triggers libuv uv__fsevents_init() and can block
   // close() synchronously in FSEventStreamStop(). Watch only the regular file (kqueue).
   if (process.platform === 'darwin') {
-    await watchRegularFile(sessionName, state, filePath);
+    await ensureDarwinFileWatch(sessionName, state, filePath);
     return;
   }
   try {
@@ -926,15 +948,9 @@ async function watchDir(sessionName: string, state: WatcherState): Promise<void>
   }
 }
 
-/** Returns true if candidate is newer than current (or current is null). */
+/** Returns true if candidate is a newer regular file than current (or current is missing/non-regular). */
 async function checkNewer(candidate: string, current: string | null): Promise<boolean> {
-  if (!current) return true;
-  try {
-    const [cs, curS] = await Promise.all([stat(candidate), stat(current)]);
-    return cs.mtimeMs > curS.mtimeMs;
-  } catch {
-    return false;
-  }
+  return isCandidateNewerRegularFile(candidate, current);
 }
 
 /**
@@ -948,28 +964,20 @@ async function pollTick(sessionName: string, state: WatcherState, checkRotation 
       const preferred = state.ccSessionId ? scanForJsonlBySessionId(state.ccSessionId) : null;
       if (preferred && canAdopt(sessionName, state, preferred)) {
         await activateFile(sessionName, state, preferred);
-        state.status = 'active';
+        state.status = state.activeFileIdentity ? 'active' : 'degraded';
       } else if (!state.ccSessionId) {
-        const entries = await readdir(state.projectDir);
-        const jsonls = entries.filter((e) => e.endsWith('.jsonl'));
-        const withStats = await Promise.all(
-          jsonls.map(async (f) => {
-            const fp = join(state.projectDir, f);
-            if (!canAdopt(sessionName, state, fp)) return null;
-            try { return { fp, mtime: (await stat(fp)).mtimeMs }; } catch { return null; }
-          }),
-        );
-        const best = withStats
-          .filter((x): x is { fp: string; mtime: number } => x !== null)
-          .sort((a, b) => b.mtime - a.mtime)[0];
+        const best = await findLatestJsonl(state.projectDir, (fp) => canAdopt(sessionName, state, fp));
         if (best) {
-          await activateFile(sessionName, state, best.fp);
-          state.status = 'active';
+          await activateFile(sessionName, state, best);
+          state.status = state.activeFileIdentity ? 'active' : 'degraded';
         }
       }
     } catch { /* ignore */ }
     if (!state.activeFile) {
       state.fileOffset = 0;
+      state.pendingPartialLine = '';
+      state.activeFileIdentity = undefined;
+      stopRegularFileWatch(state.fileWatch);
       state.status = 'degraded';
     }
   }
@@ -1008,23 +1016,56 @@ export function activeFileForTests(sessionName: string): string | null {
 
 /** Read any new lines from the active JSONL file since the last offset. */
 async function drainNewLines(sessionName: string, state: WatcherState): Promise<void> {
-  if (!state.activeFile) return;
+  const targetPath = state.activeFile;
+  if (!targetPath) {
+    stopRegularFileWatch(state.fileWatch);
+    state.activeFileIdentity = undefined;
+    return;
+  }
 
   // If another session has claimed our active file, release it so we can re-acquire our own.
   // Proven conflict — permanently exclude this UUID so a later poll can't flip back onto it.
   // Exception: never exclude this watcher's OWN ccSessionId file — a transient
   // conflict on it must stay retryable, not permanently blind this session.
-  if (!canClaim(sessionName, state.activeFile)) {
-    const uuid = fileUuid(state.activeFile);
+  if (!canClaim(sessionName, targetPath)) {
+    const uuid = fileUuid(targetPath);
     if (uuid !== state.ccSessionId) state.excludedFileIds.add(uuid);
+    stopRegularFileWatch(state.fileWatch);
     state.activeFile = null;
+    state.activeFileIdentity = undefined;
+    state.fileOffset = 0;
+    state.pendingPartialLine = '';
     return;
   }
 
   let fh: Awaited<ReturnType<typeof open>> | null = null;
   try {
-    fh = await open(state.activeFile, 'r');
+    fh = await open(targetPath, 'r');
     const fileStat = await fh.stat();
+    if (state.stopped || state.activeFile !== targetPath) return;
+    if (!fileStat.isFile()) {
+      stopRegularFileWatch(state.fileWatch);
+      state.activeFileIdentity = undefined;
+      state.fileOffset = 0;
+      state.pendingPartialLine = '';
+      state.status = 'degraded';
+      return;
+    }
+    const nextIdentity: RegularFileIdentity = {
+      path: targetPath,
+      dev: Number(fileStat.dev),
+      ino: Number(fileStat.ino),
+    };
+    if (state.activeFileIdentity && !sameRegularFileIdentity(state.activeFileIdentity, nextIdentity)) {
+      // Same path replaced with a different inode/device: reset offset and partial buffer.
+      state.fileOffset = 0;
+      state.pendingPartialLine = '';
+    }
+    state.activeFileIdentity = nextIdentity;
+    state.status = 'active';
+    if (process.platform === 'darwin') {
+      void ensureDarwinFileWatch(sessionName, state, targetPath, nextIdentity);
+    }
     if (fileStat.size <= state.fileOffset) return;
 
     const readSize = Math.min(fileStat.size - state.fileOffset, JSONL_DRAIN_MAX_BYTES);
@@ -1085,6 +1126,13 @@ async function drainNewLines(sessionName: string, state: WatcherState): Promise<
       timelineEmitter.emit(em.sessionName, em.type, em.payload, em.metadata);
     }
   } catch (err) {
+    if (isEnoentError(err) && state.activeFile === targetPath) {
+      stopRegularFileWatch(state.fileWatch);
+      state.activeFileIdentity = undefined;
+      state.fileOffset = 0;
+      state.pendingPartialLine = '';
+      if (!state.stopped) state.status = 'degraded';
+    }
     if (!state.stopped) {
       logger.debug({ sessionName, err }, 'jsonl-watcher: drain error');
     }
