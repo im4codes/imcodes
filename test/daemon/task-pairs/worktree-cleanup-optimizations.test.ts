@@ -7,6 +7,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   utimesSync,
@@ -37,6 +38,7 @@ import {
   removeEmptySessionParentDir,
   removeTree,
   stripHeavyIgnoredDirs,
+  trackedUnder,
 } from '../../../src/daemon/task-pairs/workspace-hygiene.js';
 import { releaseTaskPairWorkspace } from '../../../src/daemon/task-pairs/workspace.js';
 import {
@@ -108,7 +110,7 @@ describe('worktree cleanup optimizations (tsk_11b7d74558)', () => {
   let root: string;
 
   beforeEach(() => {
-    root = mkdtempSync(join(tmpdir(), 'imcodes-wgc-opt-'));
+    root = realpathSync(mkdtempSync(join(tmpdir(), 'imcodes-wgc-opt-')));
     resetTaskPairCommitCacheForTests();
     setTier3BranchScanLimitsForTests(undefined);
   });
@@ -1168,6 +1170,50 @@ describe('worktree cleanup optimizations (tsk_11b7d74558)', () => {
     expect(resD.removed).toEqual([]);
     expect(resD.skipped).toContainEqual({ path: 'dist', reason: 'not_ignored' });
     expect(readFileSync(join(repoD, 'dist', 'keep.txt'), 'utf8')).toBe('now unignored');
+
+    // (e) Untracked heavy symlink replaced by regular file during the 2nd trackedUnder call -> skipped type_changed, file & target intact.
+    const repoE = join(root, 'replace-e');
+    initRepo(repoE, 'node_modules/\n');
+    symlinkSync(ext, join(repoE, 'node_modules'));
+    let checksE = 0;
+    const resE = await stripHeavyIgnoredDirs(repoE, {
+      tracked: async (rp, paths) => {
+        checksE += 1;
+        const result = await trackedUnder(rp, paths);
+        if (checksE === 2) {
+          rmSync(join(repoE, 'node_modules'));
+          writeFileSync(join(repoE, 'node_modules'), 'replaced during trackedUnder');
+        }
+        return result;
+      },
+    });
+    expect(checksE).toBe(2);
+    expect(resE.removed).toEqual([]);
+    expect(resE.skipped).toContainEqual({ path: 'node_modules', reason: 'type_changed' });
+    expect(readFileSync(join(repoE, 'node_modules'), 'utf8')).toBe('replaced during trackedUnder');
+    expect(readFileSync(join(ext, 'sentinel.txt'), 'utf8')).toBe('intact');
+
+    // (f) Ignored dist (no trailing slash) replaced by regular file during the 2nd trackedUnder call -> skipped type_changed, file intact.
+    const repoF = join(root, 'replace-f');
+    initRepo(repoF, 'dist\n');
+    mkdirSync(join(repoF, 'dist'), { recursive: true });
+    writeFileSync(join(repoF, 'dist', 'old.js'), 'old');
+    let checksF = 0;
+    const resF = await stripHeavyIgnoredDirs(repoF, {
+      tracked: async (rp, paths) => {
+        checksF += 1;
+        const result = await trackedUnder(rp, paths);
+        if (checksF === 2) {
+          rmSync(join(repoF, 'dist'), { recursive: true, force: true });
+          writeFileSync(join(repoF, 'dist'), 'dist replaced with file');
+        }
+        return result;
+      },
+    });
+    expect(checksF).toBe(2);
+    expect(resF.removed).toEqual([]);
+    expect(resF.skipped).toContainEqual({ path: 'dist', reason: 'type_changed' });
+    expect(readFileSync(join(repoF, 'dist'), 'utf8')).toBe('dist replaced with file');
   });
 
   it('17. quarantined crash recovery keeps directory and journal while a real process cwd is inside, then retries cleanly after exit', async () => {

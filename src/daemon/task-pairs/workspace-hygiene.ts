@@ -160,9 +160,13 @@ export type StrippableCandidateSource = 'ignored' | 'untracked_symlink';
 export interface StrippableCandidate {
   path: string;
   source: StrippableCandidateSource;
+  dev?: number;
+  ino?: number;
+  isSymbolicLink?: boolean;
+  isDirectory?: boolean;
 }
 
-/** Repo-relative candidates preserving whether each entry came from git-ignored dirs or untracked heavy symlinks. */
+/** Repo-relative candidates preserving source and initial identity/type metadata. */
 export async function listStrippableCandidates(
   repoPath: string,
   deps: { listIgnored?: typeof listIgnoredEntries; listUntracked?: typeof listUntrackedEntries; tracked?: typeof trackedUnder } = {},
@@ -192,9 +196,18 @@ export async function listStrippableCandidates(
   const holders = await (deps.tracked ?? trackedUnder)(repoPath, allPaths);
   // Fail closed: if git cannot say whether a candidate holds tracked files, remove nothing.
   if (!holders) return undefined;
-  return allPaths
-    .filter((entry) => !holders.has(entry))
-    .map((entry) => ({ path: entry, source: byPath.get(entry)! }));
+  const result: StrippableCandidate[] = [];
+  for (const entry of allPaths) {
+    if (holders.has(entry)) continue;
+    const absolute = toAbsoluteCandidate(repoPath, entry);
+    const st = absolute ? await lstat(absolute).catch(() => undefined) : undefined;
+    result.push({
+      path: entry,
+      source: byPath.get(entry)!,
+      ...(st ? { dev: st.dev, ino: st.ino, isSymbolicLink: st.isSymbolicLink(), isDirectory: st.isDirectory() } : {}),
+    });
+  }
+  return result;
 }
 
 /** Repo-relative, slash-separated paths of the heavy ignored directories (or untracked heavy symlinks) in a worktree. */
@@ -354,7 +367,8 @@ export async function stripHeavyIgnoredDirs(repoPath: string, deps: StripDeps = 
       result.skipped.push({ path: rel, reason: 'type_changed' });
       continue;
     }
-    // Re-check tracked status and (for ignored entries under real git) ignore eligibility immediately before removal.
+    // Re-check tracked status and (for ignored entries under real git) ignore eligibility BEFORE
+    // the final parent-chain and entry identity/type verification right before removal.
     const trackedNow = await checkTracked(repoPath, [rel]);
     if (!trackedNow || trackedNow.has(rel)) {
       result.skipped.push({ path: rel, reason: 'tracked' });
@@ -369,10 +383,31 @@ export async function stripHeavyIgnoredDirs(repoPath: string, deps: StripDeps = 
         continue;
       }
     }
+    // Final parent-chain realpath and lstat/dev/ino/type verification AFTER all async Git checks,
+    // immediately before unlinking or removing the entry.
+    const finalParent = await realpath(dirname(absolute)).catch(() => undefined);
+    if (!finalParent || (finalParent !== root && !finalParent.startsWith(`${root}${sep}`))) {
+      result.skipped.push({ path: rel, reason: 'symlinked_parent' });
+      continue;
+    }
+    const finalStat = await lstat(absolute).catch(() => undefined);
+    if (!finalStat) { result.skipped.push({ path: rel, reason: 'missing' }); continue; }
+    const sameIdentity = finalStat.dev === entryStat.dev && finalStat.ino === entryStat.ino
+      && (candidate.dev === undefined || finalStat.dev === candidate.dev)
+      && (candidate.ino === undefined || finalStat.ino === candidate.ino);
+    const expectedTypeMatches = candidate.source === 'untracked_symlink'
+      ? finalStat.isSymbolicLink() && HEAVY.has(basename(rel))
+      : (finalStat.isDirectory() || finalStat.isSymbolicLink())
+        && (candidate.isSymbolicLink === undefined || finalStat.isSymbolicLink() === candidate.isSymbolicLink)
+        && (candidate.isDirectory === undefined || finalStat.isDirectory() === candidate.isDirectory);
+    if (!sameIdentity || !expectedTypeMatches) {
+      result.skipped.push({ path: rel, reason: 'type_changed' });
+      continue;
+    }
     try {
       if (deps.remove) {
         await deps.remove(absolute);
-      } else if (candidate.source === 'untracked_symlink' || entryStat.isSymbolicLink()) {
+      } else if (candidate.source === 'untracked_symlink' || finalStat.isSymbolicLink()) {
         // Dedicated symlink unlink path: never recursively deletes a directory or follows a link.
         await unlink(absolute);
       } else {
