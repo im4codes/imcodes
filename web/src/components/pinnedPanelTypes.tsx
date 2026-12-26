@@ -18,7 +18,6 @@ import { UsageFooter } from './UsageFooter.js';
 import { extractLatestUsage } from '../usage-data.js';
 import { getActiveThinkingTs, getActiveStatusText, getTailSessionStateInfo, hasActiveToolCall } from '../thinking-utils.js';
 import { hasActiveTimelineTurn } from '../timeline-running.js';
-import { useNowTicker } from '../hooks/useNowTicker.js';
 import { useTerminalRawHold } from '../hooks/useTerminalRawHold.js';
 import type { PinnedPanel } from '../app.js';
 import type { PanelRenderContext } from './PinnedPanelRegistry.js';
@@ -135,7 +134,6 @@ function SubSessionContent({ panel, ctx }: { panel: PinnedPanel; ctx: PanelRende
     }),
     [activeThinkingTs, activeTimelineTurn, activeToolCall, liveSub?.authoritativeIdleAt, liveSub?.state, timelineLastEventTs, timelineSessionState, timelineSessionStateInfo.ts],
   );
-  const thinkingNow = useNowTicker(!!activeThinkingTs);
 
   if (!liveSub) {
     return <div class="sidebar-pinned-unavailable">{t('sidebar.session_unavailable')}</div>;
@@ -194,7 +192,7 @@ function SubSessionContent({ panel, ctx }: { panel: PinnedPanel; ctx: PanelRende
           statusText={statusText}
           activeToolCall={activeToolCall}
           activeTimelineTurn={activeTimelineTurn}
-          now={thinkingNow}
+          visible={true}
         />
       )}
       {(compactQuotaText || liveSub.planLabel) && (

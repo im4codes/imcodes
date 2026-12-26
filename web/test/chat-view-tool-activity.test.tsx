@@ -37,11 +37,13 @@ vi.mock('../src/api.js', () => ({
   downloadAttachment: vi.fn().mockResolvedValue(undefined),
 }));
 
+const prefState = vi.hoisted(() => ({ showToolCalls: false }));
+
 vi.mock('../src/hooks/usePref.js', () => ({
   parseBooleanish: (raw: unknown) => (raw === true || raw === 'true' ? true : raw === false || raw === 'false' ? false : null),
   usePref: () => ({
-    value: false,
-    rawValue: false,
+    value: prefState.showToolCalls,
+    rawValue: prefState.showToolCalls,
     loaded: true,
     loading: false,
     stale: false,
@@ -52,7 +54,13 @@ vi.mock('../src/hooks/usePref.js', () => ({
   }),
 }));
 
-import { ChatView, formatChatDateTime, __ToolActivityPeekForTests, __setToolActivitySummaryRenderProbeForTests } from '../src/components/ChatView.js';
+import {
+  ChatView,
+  formatChatDateTime,
+  __ToolActivityPeekForTests,
+  __setToolActivitySummaryRenderProbeForTests,
+  __setToolCallRowRenderProbeForTests,
+} from '../src/components/ChatView.js';
 import type { TimelineEvent } from '../src/ws-client.js';
 
 function makeEvent(
@@ -1364,6 +1372,72 @@ describe('ChatView compact tool activity', () => {
       expect(container.querySelector('.chat-tool-activity-stat')).toBe(statEl);
     } finally {
       __setToolActivitySummaryRenderProbeForTests(null);
+      vi.useRealTimers();
+    }
+  });
+
+  it('ticks expanded running ToolCallRow elapsed duration strictly inside LiveToolActivityDuration without re-rendering ToolCallRow and stops when visible=false', async () => {
+    vi.useFakeTimers();
+    prefState.showToolCalls = true;
+    let rowRenderCount = 0;
+    __setToolCallRowRenderProbeForTests(() => {
+      rowRenderCount += 1;
+    });
+    try {
+      const startTs = new Date(2026, 10, 14, 12, 30, 0).getTime();
+      vi.setSystemTime(startTs + 10_000);
+      const runningCall = {
+        ...makeEvent('expanded-live-tick-call', 'tool.call', { tool: 'Bash', input: { command: 'sleep 5' } }, 1),
+        ts: startTs,
+      };
+      const { container, rerender } = render(<ChatView events={[runningCall]} loading={false} visible={true} />);
+      const row = container.querySelector('.chat-tool-command-row') as HTMLElement | null;
+      const durationEl = container.querySelector('.chat-tool-duration') as HTMLElement | null;
+      expect(row).not.toBeNull();
+      expect(durationEl?.textContent).toBe('10s');
+
+      await act(async () => {
+        vi.advanceTimersByTime(2_000);
+      });
+      expect(durationEl?.textContent).toBe('12s');
+      const rendersBeforeTicks = rowRenderCount;
+      expect(rendersBeforeTicks).toBeGreaterThanOrEqual(1);
+
+      const mutations: MutationRecord[] = [];
+      const observer = new MutationObserver((records) => {
+        mutations.push(...records);
+      });
+      observer.observe(row!, { childList: true, characterData: true, attributes: true, subtree: true });
+      observer.takeRecords();
+
+      await act(async () => {
+        vi.advanceTimersByTime(3_000);
+      });
+
+      const drained = observer.takeRecords();
+      observer.disconnect();
+      const allMutations = [...mutations, ...drained];
+
+      expect(durationEl?.textContent).toBe('15s');
+      expect(rowRenderCount).toBe(rendersBeforeTicks);
+      expect(allMutations.length).toBeGreaterThan(0);
+      for (const rec of allMutations) {
+        const owner = rec.target.nodeType === Node.TEXT_NODE ? rec.target.parentElement : rec.target;
+        expect(owner === durationEl || durationEl!.contains(owner)).toBe(true);
+      }
+
+      // Stops ticking when hidden.
+      rerender(<ChatView events={[runningCall]} loading={false} visible={false} />);
+      const frozenText = durationEl?.textContent;
+      const rendersWhenHidden = rowRenderCount;
+      await act(async () => {
+        vi.advanceTimersByTime(4_000);
+      });
+      expect(durationEl?.textContent).toBe(frozenText);
+      expect(rowRenderCount).toBe(rendersWhenHidden);
+    } finally {
+      prefState.showToolCalls = false;
+      __setToolCallRowRenderProbeForTests(null);
       vi.useRealTimers();
     }
   });

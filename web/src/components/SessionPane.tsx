@@ -30,7 +30,6 @@ import { dispatchSessionSend } from '../session-send-transport.js';
 import type { SessionInfo, TerminalDiff } from '../types.js';
 import { extractLatestUsage } from '../usage-data.js';
 import { getLatestTransportActivityDetail } from '../transport-activity-status.js';
-import { useNowTicker } from '../hooks/useNowTicker.js';
 import { useExecutionRouting } from '../hooks/useExecutionRouting.js';
 import { useExecutionCloneLaunch } from '../hooks/useExecutionCloneLaunch.js';
 import { resolveSessionInfoRuntimeType } from '../runtime-type.js';
@@ -452,8 +451,6 @@ export function SessionPane({
   const isAgentlessSession = session.agentType === 'shell' || session.agentType === 'script';
   const shouldShowFooter = !isAgentlessSession;
 
-  const thinkingNow = useNowTicker(!!activeThinkingTs);
-
   // Effective view mode: transport sessions are always chat
   const effectiveRuntimeType = resolveSessionInfoRuntimeType(session);
   const isTransportSession = effectiveRuntimeType === 'transport';
@@ -666,7 +663,7 @@ export function SessionPane({
           pendingUserSend={pendingUserSend}
           transportActivityDetail={transportActivityDetail}
           sessionError={session.error}
-          now={thinkingNow}
+          visible={isActive}
           onRunExecutionClones={handleRunExecutionClones}
           runExecutionClonesBusy={executionCloneLaunchState.phase === 'pending'}
           runExecutionClonesDisabled={

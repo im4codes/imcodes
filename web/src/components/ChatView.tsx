@@ -11038,6 +11038,12 @@ function PeerAuditRoundChip({
   );
 }
 
+let toolCallRowRenderProbe: (() => void) | null = null;
+/** Test-only hook for asserting expanded ToolCallRow does not re-render on 1Hz timer ticks. */
+export function __setToolCallRowRenderProbeForTests(probe: (() => void) | null): void {
+  toolCallRowRenderProbe = probe;
+}
+
 function ToolCallRow({
   event,
   visible,
@@ -11070,6 +11076,7 @@ function ToolCallRow({
   onOpenLocalWebPreview?: ChatLocalWebPreviewOpenHandler;
 }) {
   const { t } = useTranslation();
+  toolCallRowRenderProbe?.();
   const remoteDesktopLabels: ChatRemoteDesktopActionLabels = {
     copy: t('common.copy'),
     copied: t('common.copied'),
@@ -11088,14 +11095,9 @@ function ToolCallRow({
   const endTs = typeof event.payload._resultTs === 'number' && Number.isFinite(event.payload._resultTs)
     ? event.payload._resultTs
     : null;
-  // Tick only while an unmerged call is running and visible: settled historical calls register zero intervals.
-  const nowMs = useNowTicker(visible && running && startTs !== null);
-  const durationMs = startTs !== null
-    ? (running ? Math.max(0, nowMs - startTs) : (endTs !== null ? Math.max(0, endTs - startTs) : null))
-    : null;
-  const durationText = durationMs !== null ? formatToolDuration(durationMs) : null;
+  const fallbackDurationMs = endTs !== null && startTs !== null ? Math.max(0, endTs - startTs) : null;
   const startTimeText = startTs !== null
-    ? formatChatDateTime(startTs, running ? nowMs : Date.now(), locale)
+    ? formatChatDateTime(startTs, Date.now(), locale)
     : null;
   const toolError = toolFailed
     ? (String(event.payload._toolError ?? event.payload.error ?? '') || undefined)
@@ -11154,7 +11156,15 @@ function ToolCallRow({
                     {toolFailed ? '×' : '✓'}
                   </span>
                 )}
-                {durationText !== null && <span class="chat-tool-duration">{durationText}</span>}
+                {startTs !== null && (
+                  <LiveToolActivityDuration
+                    startedAt={startTs}
+                    fallbackDurationMs={fallbackDurationMs}
+                    running={running}
+                    visible={visible}
+                    className="chat-tool-duration"
+                  />
+                )}
                 {startTimeText !== null && <span class="chat-bubble-time" style={{ display: 'inline', margin: 0 }}>{startTimeText}</span>}
               </span>
             </div>

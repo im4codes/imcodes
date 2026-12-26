@@ -601,6 +601,18 @@ function ExpandedSubSessionPlaceholder({ sub, accentColor, sequenceNumber, cardS
   );
 }
 
+let daemonStatsModalRenderProbe: (() => void) | null = null;
+/** Test-only hook for asserting DaemonStatsModal does not re-render on 1Hz clock ticks. */
+export function __setDaemonStatsModalRenderProbeForTests(probe: (() => void) | null): void {
+  daemonStatsModalRenderProbe = probe;
+}
+
+const DaemonModalLocalClock = memo(function DaemonModalLocalClock() {
+  const localClockNow = useNowTicker(true);
+  const localClockText = useMemo(() => formatLocalDateTime(localClockNow), [localClockNow]);
+  return <span class="daemon-details-clock">{localClockText}</span>;
+});
+
 function DaemonStatsModal({
   stats,
   ws,
@@ -614,8 +626,7 @@ function DaemonStatsModal({
   onClose: () => void;
   t: (key: string, vars?: Record<string, unknown>) => string;
 }) {
-  const localClockNow = useNowTicker(true);
-  const localClockText = useMemo(() => formatLocalDateTime(localClockNow), [localClockNow]);
+  daemonStatsModalRenderProbe?.();
   const PROBE_VIEW_STATE = {
     IDLE: 'idle',
     PROBING: 'probing',
@@ -886,7 +897,7 @@ function DaemonStatsModal({
           </div>
           <div class="daemon-details-health-row">
             <span>{t('subsessionBar.daemon_details_local_time')}</span>
-            <span class="daemon-details-clock">{localClockText}</span>
+            <DaemonModalLocalClock />
           </div>
         </div>
       </section>

@@ -17,6 +17,11 @@ const OFFICE_PREVIEW_TSX = readFileSync(resolve(WEB_DIR, 'src/components/OfficeP
 const HTML_SAFE_PREVIEW_TSX = readFileSync(resolve(WEB_DIR, 'src/components/HtmlSafePreview.tsx'), 'utf8');
 const LOCAL_WEB_PREVIEW_TSX = readFileSync(resolve(WEB_DIR, 'src/components/LocalWebPreviewPanel.tsx'), 'utf8');
 const CHAT_VIEW_TSX = readFileSync(resolve(WEB_DIR, 'src/components/ChatView.tsx'), 'utf8');
+const USAGE_FOOTER_TSX = readFileSync(resolve(WEB_DIR, 'src/components/UsageFooter.tsx'), 'utf8');
+const SESSION_PANE_TSX = readFileSync(resolve(WEB_DIR, 'src/components/SessionPane.tsx'), 'utf8');
+const SUB_SESSION_WINDOW_TSX = readFileSync(resolve(WEB_DIR, 'src/components/SubSessionWindow.tsx'), 'utf8');
+const PINNED_PANEL_TYPES_TSX = readFileSync(resolve(WEB_DIR, 'src/components/pinnedPanelTypes.tsx'), 'utf8');
+const SUB_SESSION_BAR_TSX = readFileSync(resolve(WEB_DIR, 'src/components/SubSessionBar.tsx'), 'utf8');
 const SESSION_TABS_TSX = readFileSync(resolve(WEB_DIR, 'src/components/SessionTabs.tsx'), 'utf8');
 const CLOUD_DOCS_PANEL_TSX = readFileSync(resolve(WEB_DIR, 'src/components/CloudDocsPanel.tsx'), 'utf8');
 const IFRAME_TEARDOWN_TS = readFileSync(resolve(WEB_DIR, 'src/util/iframe-teardown.ts'), 'utf8');
@@ -845,5 +850,55 @@ describe('iOS WKWebView render & animation isolation guard', () => {
     expect(APP_DELEGATE_SWIFT).toContain('scrollView.leftEdgeEffect.isHidden = true');
     expect(APP_DELEGATE_SWIFT).toContain('scrollView.rightEdgeEffect.isHidden = true');
     expect(APP_DELEGATE_SWIFT).toContain('guard Self.shouldLockOuterWebViewScroll(isMacDesktop: Self.currentMacHostFlags().isMacDesktop) else');
+  });
+
+  it('keeps 1Hz useNowTicker isolated inside leaf components and out of top-level panes, modals, UsageFooter, and ToolCallRow', () => {
+    const sessionPaneCode = stripJsComments(SESSION_PANE_TSX);
+    const subSessionWindowCode = stripJsComments(SUB_SESSION_WINDOW_TSX);
+    const pinnedPanelTypesCode = stripJsComments(PINNED_PANEL_TYPES_TSX);
+    const subSessionBarCode = stripJsComments(SUB_SESSION_BAR_TSX);
+    const usageFooterCode = stripJsComments(USAGE_FOOTER_TSX);
+    const chatViewCode = stripJsComments(CHAT_VIEW_TSX);
+
+    // Top-level session containers must not subscribe to 1Hz useNowTicker.
+    for (const [name, code] of [
+      ['SessionPane.tsx', sessionPaneCode],
+      ['SubSessionWindow.tsx', subSessionWindowCode],
+      ['pinnedPanelTypes.tsx', pinnedPanelTypesCode],
+    ] as const) {
+      expect(code, `${name} must not call useNowTicker`).not.toMatch(/\buseNowTicker\b/);
+      const footerMatch = code.match(/<UsageFooter\b[\s\S]*?\/>/);
+      expect(footerMatch, `${name} must render <UsageFooter />`).not.toBeNull();
+      expect(footerMatch![0], `${name} <UsageFooter> must pass visible=`).toMatch(/\bvisible\s*=/);
+      expect(footerMatch![0], `${name} <UsageFooter> must not pass 1Hz now=`).not.toMatch(/\bnow\s*=/);
+    }
+
+    // UsageFooter must tick strictly inside LiveThinkingStatusText gated on visible && nowOverride === undefined.
+    const usageFooterBodyStart = usageFooterCode.indexOf('function UsageFooterImpl(');
+    const usageFooterBodyEnd = usageFooterCode.indexOf('export const UsageFooter = memo(');
+    expect(usageFooterBodyStart).toBeGreaterThan(-1);
+    expect(usageFooterBodyEnd).toBeGreaterThan(usageFooterBodyStart);
+    const usageFooterBody = usageFooterCode.slice(usageFooterBodyStart, usageFooterBodyEnd);
+    expect(usageFooterBody).not.toMatch(/\buseNowTicker\s*\(/);
+    expect(usageFooterBody).toContain('<LiveThinkingStatusText');
+    expect(usageFooterCode).toMatch(/useNowTicker\s*\(\s*visible\s*&&\s*nowOverride\s*===\s*undefined\s*\)/);
+
+    // DaemonStatsModal must tick strictly inside DaemonModalLocalClock.
+    const modalStart = subSessionBarCode.indexOf('function DaemonStatsModal(');
+    const modalEnd = subSessionBarCode.indexOf('export function SubSessionBar(');
+    expect(modalStart).toBeGreaterThan(-1);
+    expect(modalEnd).toBeGreaterThan(modalStart);
+    const modalBody = subSessionBarCode.slice(modalStart, modalEnd);
+    expect(modalBody).not.toMatch(/\buseNowTicker\s*\(/);
+    expect(modalBody).toContain('<DaemonModalLocalClock');
+
+    // Expanded ToolCallRow in ChatView must reuse LiveToolActivityDuration instead of calling useNowTicker directly.
+    const toolRowStart = chatViewCode.indexOf('function ToolCallRow(');
+    const toolRowEnd = chatViewCode.indexOf('const ChatEvent = memo(');
+    expect(toolRowStart).toBeGreaterThan(-1);
+    expect(toolRowEnd).toBeGreaterThan(toolRowStart);
+    const toolRowBody = chatViewCode.slice(toolRowStart, toolRowEnd);
+    expect(toolRowBody).not.toMatch(/\buseNowTicker\s*\(/);
+    expect(toolRowBody).toContain('<LiveToolActivityDuration');
   });
 });

@@ -44,7 +44,6 @@ import type { SubSession } from '../hooks/useSubSessions.js';
 import { extractLatestUsage } from '../usage-data.js';
 import { IdleFlashLayer } from './IdleFlashLayer.js';
 import { useIdleFlashPlayback } from '../hooks/useIdleFlashPlayback.js';
-import { useNowTicker } from '../hooks/useNowTicker.js';
 import { useExecutionRouting } from '../hooks/useExecutionRouting.js';
 import { useExecutionCloneLaunch } from '../hooks/useExecutionCloneLaunch.js';
 import { resolveSubSessionRuntimeType } from '../runtime-type.js';
@@ -570,7 +569,6 @@ export function SubSessionWindow({
     });
   }, [markOptimisticFailed, retryOptimisticMessage, serverId, sub.sessionName, ws]);
 
-  const thinkingNow = useNowTicker(!!activeThinkingTs && active);
   const isShell = sub.type === 'shell' || sub.type === 'script';
   /** Transport-backed sessions have no tmux terminal — chat only */
   const effectiveRuntimeType = resolveSubSessionRuntimeType(sub);
@@ -1437,7 +1435,7 @@ export function SubSessionWindow({
           pendingUserSend={pendingUserSend}
           transportActivityDetail={transportActivityDetail}
           sessionError={sessionInfo?.error}
-          now={thinkingNow}
+          visible={Boolean(visible && active)}
           onRunExecutionClones={handleRunExecutionClones}
           runExecutionClonesBusy={executionCloneLaunchState.phase === 'pending'}
           runExecutionClonesDisabled={
