@@ -1082,22 +1082,26 @@ program
 
 program
   .command('port-forward')
-  .description('Manage relay-independent Ed25519 identity & trusted peers for MCP P2P port forwarding')
-  .argument('[args...]', 'Subcommand: identity | trust add <peerServerId> <publicKey> | trust remove <peerServerId> | trust list')
-  .option('--json', 'Output JSON')
-  .allowUnknownOption(false)
-  .action(async (args: string[] = [], opts?: { json?: boolean }) => {
-    const { runPortForwardCliCommand } = await import('./daemon/port-forward-trust-cli.js');
-    const cliArgs = opts?.json ? [...args, '--json'] : args;
-    const stateDir = imcodesStateDir();
-    const code = await runPortForwardCliCommand(cliArgs, {
-      role: 'full',
-      stateDir,
-      credentialPath: join(stateDir, 'server.json'),
-      stdout: (text) => { process.stdout.write(text); },
-      stderr: (text) => { process.stderr.write(text); },
-    });
-    if (code !== 0) process.exit(code);
+  .description('Manage port-forward tunnels (open | list | close) and Ed25519 identity/trusted peers (identity | trust)')
+  .helpOption(false)
+  .passThroughOptions()
+  .allowUnknownOption(true)
+  .allowExcessArguments(true)
+  .argument('[args...]', 'Subcommand: open | list | close | identity | trust add|remove|list')
+  .action(async (args: string[] = [], _opts: Record<string, unknown>, cmd: Command) => {
+    const { runFullPortForwardCli } = await import('./cli/port-forward.js');
+    const rawArgs = (cmd.parent as { rawArgs?: string[] } | undefined)?.rawArgs;
+    let forwarded = args;
+    if (Array.isArray(rawArgs)) {
+      const idx = rawArgs.indexOf('port-forward');
+      if (idx >= 0) {
+        forwarded = rawArgs.slice(idx + 1);
+      }
+    }
+    const result = await runFullPortForwardCli(forwarded);
+    if (result.stdout) process.stdout.write(result.stdout);
+    if (result.stderr) process.stderr.write(result.stderr);
+    process.exitCode = result.exitCode;
   });
 
 program
