@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import type { DaemonStatsView } from '@shared/daemon-stats.js';
 
 export interface DaemonStatsMeta {
@@ -76,18 +76,24 @@ export function sameDaemonStatsMeta(a: DaemonStatsMeta | null, b: DaemonStatsMet
  * Subscribe to the high-frequency daemon stats snapshot.
  * When `enabled` is false (e.g. a closed mobile drawer or hidden desktop sidebar),
  * no listener is registered so heartbeat ticks cause zero re-renders.
- * Flipping `enabled` from false to true immediately syncs the latest snapshot.
+ * When `enabled` is true, the external snapshot is read synchronously during
+ * render so reopening never flashes a stale snapshot from a prior server or tick.
  */
 export function useDaemonStats(enabled = true): DaemonStatsView | null {
-  const [snapshot, setSnapshot] = useState<DaemonStatsView | null>(() => currentSnapshot);
+  const renderedSnapshot = enabled ? currentSnapshot : null;
+  const renderedRef = useRef<DaemonStatsView | null>(renderedSnapshot);
+  renderedRef.current = renderedSnapshot;
+  const [, setTick] = useState(0);
 
   useEffect(() => {
     if (!enabled) return undefined;
-    setSnapshot((prev) => (Object.is(prev, currentSnapshot) ? prev : currentSnapshot));
-    return subscribeDaemonStats(() => {
-      setSnapshot((prev) => (Object.is(prev, currentSnapshot) ? prev : currentSnapshot));
-    });
+    const sync = () => {
+      if (Object.is(renderedRef.current, currentSnapshot)) return;
+      setTick((tick) => tick + 1);
+    };
+    sync();
+    return subscribeDaemonStats(sync);
   }, [enabled]);
 
-  return enabled ? snapshot : null;
+  return renderedSnapshot;
 }

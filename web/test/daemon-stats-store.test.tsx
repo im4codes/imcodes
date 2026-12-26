@@ -57,46 +57,61 @@ describe('daemon-stats-store', () => {
     unsub();
   });
 
-  it('does not re-render disabled subscribers and immediately syncs latest snapshot when enabled', () => {
-    let renderCount = 0;
-    let latestCpu: number | undefined;
+  it('does not re-render disabled subscribers and reads the latest snapshot on the very first enabled render', () => {
+    const renders: Array<{ enabled: boolean; version: string | null; cpu: number | null }> = [];
     function Consumer({ enabled }: { enabled: boolean }) {
-      renderCount += 1;
       const stats = useDaemonStats(enabled);
-      latestCpu = stats?.cpu;
-      return <div data-testid="cpu">{stats ? String(stats.cpu) : 'none'}</div>;
+      renders.push({
+        enabled,
+        version: stats?.daemonVersion ?? null,
+        cpu: stats?.cpu ?? null,
+      });
+      return <div data-testid="cpu">{stats ? `${stats.daemonVersion}:${stats.cpu}` : 'none'}</div>;
     }
 
-    const view = render(<Consumer enabled={false} />);
-    expect(renderCount).toBe(1);
-    expect(latestCpu).toBeUndefined();
+    // Start enabled on srv-1 stats.
+    setDaemonStatsSnapshot(makeStats({ daemonVersion: '1.0.0', cpu: 10 }));
+    const view = render(<Consumer enabled />);
+    expect(renders.at(-1)).toEqual({ enabled: true, version: '1.0.0', cpu: 10 });
+    expect(view.getByTestId('cpu').textContent).toBe('1.0.0:10');
 
-    // Multiple heartbeat ticks while disabled (e.g. closed mobile sidebar): zero re-renders.
+    // Disable (e.g. mobile sidebar closed): zero re-renders on subsequent heartbeats or clear.
+    view.rerender(<Consumer enabled={false} />);
+    const disabledRenderCount = renders.length;
+    expect(renders.at(-1)).toEqual({ enabled: false, version: null, cpu: null });
+
     act(() => {
-      setDaemonStatsSnapshot(makeStats({ cpu: 15 }));
-      setDaemonStatsSnapshot(makeStats({ cpu: 25 }));
-      setDaemonStatsSnapshot(makeStats({ cpu: 35 }));
-    });
-    expect(renderCount).toBe(1);
-    expect(view.getByTestId('cpu').textContent).toBe('none');
-
-    // Enabling immediately pulls the latest snapshot (cpu: 35).
-    view.rerender(<Consumer enabled />);
-    expect(view.getByTestId('cpu').textContent).toBe('35');
-
-    // Live updates now trigger re-renders while enabled.
-    const rendersWhenEnabled = renderCount;
-    act(() => {
-      setDaemonStatsSnapshot(makeStats({ cpu: 55 }));
-    });
-    expect(renderCount).toBe(rendersWhenEnabled + 1);
-    expect(view.getByTestId('cpu').textContent).toBe('55');
-
-    // Clearing (server switch / disconnect / logout) immediately resets to null.
-    act(() => {
+      setDaemonStatsSnapshot(makeStats({ daemonVersion: '1.0.0', cpu: 15 }));
       setDaemonStatsSnapshot(null);
     });
+    expect(renders.length).toBe(disabledRenderCount);
+
+    // Re-enable after clear: very first enabled render MUST see null, never stale srv-1 (1.0.0:10).
+    view.rerender(<Consumer enabled />);
+    expect(renders.slice(disabledRenderCount)).toEqual([{ enabled: true, version: null, cpu: null }]);
     expect(view.getByTestId('cpu').textContent).toBe('none');
+
+    // Disable again, switch to srv-2 stats, then re-enable: very first enabled render MUST see srv-2 immediately.
+    view.rerender(<Consumer enabled={false} />);
+    const beforeSwitchRenderCount = renders.length;
+    act(() => {
+      setDaemonStatsSnapshot(makeStats({ daemonVersion: '2.0.0', cpu: 35 }));
+      setDaemonStatsSnapshot(makeStats({ daemonVersion: '2.0.0', cpu: 42 }));
+    });
+    expect(renders.length).toBe(beforeSwitchRenderCount);
+
+    view.rerender(<Consumer enabled />);
+    expect(renders.slice(beforeSwitchRenderCount)).toEqual([{ enabled: true, version: '2.0.0', cpu: 42 }]);
+    expect(view.getByTestId('cpu').textContent).toBe('2.0.0:42');
+
+    // Live updates while enabled still trigger re-renders immediately.
+    const rendersWhenEnabled = renders.length;
+    act(() => {
+      setDaemonStatsSnapshot(makeStats({ daemonVersion: '2.0.0', cpu: 55 }));
+    });
+    expect(renders.length).toBe(rendersWhenEnabled + 1);
+    expect(renders.at(-1)).toEqual({ enabled: true, version: '2.0.0', cpu: 55 });
+    expect(view.getByTestId('cpu').textContent).toBe('2.0.0:55');
   });
 
   it('extractDaemonStatsMeta and sameDaemonStatsMeta ignore numeric jitter and catch metadata changes', () => {

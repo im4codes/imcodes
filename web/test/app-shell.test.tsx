@@ -5459,6 +5459,138 @@ describe('App shell', () => {
       expect(view.container.querySelector('.daemon-stats-card')).toBeNull();
     }, 30_000);
 
+    it('skips InternalMainApp re-renders on numeric daemon.stats heartbeats while updating leaf stats and metadata changes', async () => {
+      const { options } = await import('preact');
+      seedLogin('srv-1');
+      installApi();
+      const { App } = await importApp();
+      const view = render(<App />);
+
+      await expectActive('deck_alpha_brain');
+      const ws = await getActiveWsClient();
+
+      // Warm up online status, heartbeat timestamp, and daemonStatsMeta.
+      await act(async () => {
+        ws.emit({ type: 'session.event', event: 'connected', session: '', state: 'connected' });
+        ws.emit({
+          type: DAEMON_STATS_MSG,
+          daemonVersion: '2026.5.99',
+          latestDaemonVersion: '2026.5.99',
+          cpu: 12,
+          memUsed: 256,
+          memTotal: 1024,
+          load1: 0.5,
+          load5: 0.4,
+          load15: 0.3,
+          uptime: 120,
+          autoUpgrade: null,
+        });
+      });
+
+      await waitFor(() => {
+        expect(view.container.querySelector('.sidebar-stats')?.textContent).toContain('CPU 12%');
+      });
+      expect(view.container.querySelector('.daemon-upgrade-icon')).toBeNull();
+
+      // Instrument Preact's public diffed hook to count InternalMainApp renders.
+      let rootRenders = 0;
+      const prevDiffed = options.diffed;
+      options.diffed = (vnode) => {
+        if (typeof vnode.type === 'function' && vnode.type.name === 'InternalMainApp') {
+          rootRenders += 1;
+        }
+        prevDiffed?.(vnode);
+      };
+
+      try {
+        // Pure numeric heartbeats within SERVER_HEARTBEAT_TOUCH_MIN_INTERVAL_MS:
+        // root must stay idle while the visible desktop sidebar leaf reflects fresh numbers.
+        await act(async () => {
+          ws.emit({
+            type: DAEMON_STATS_MSG,
+            daemonVersion: '2026.5.99',
+            latestDaemonVersion: '2026.5.99',
+            cpu: 25,
+            memUsed: 512,
+            memTotal: 1024,
+            load1: 1.2,
+            load5: 0.8,
+            load15: 0.5,
+            uptime: 130,
+            autoUpgrade: null,
+          });
+          ws.emit({
+            type: DAEMON_STATS_MSG,
+            daemonVersion: '2026.5.99',
+            latestDaemonVersion: '2026.5.99',
+            cpu: 48,
+            memUsed: 768,
+            memTotal: 1024,
+            load1: 2.4,
+            load5: 1.5,
+            load15: 1.0,
+            uptime: 140,
+            autoUpgrade: null,
+          });
+          ws.emit({
+            type: DAEMON_STATS_MSG,
+            daemonVersion: '2026.5.99',
+            latestDaemonVersion: '2026.5.99',
+            cpu: 77,
+            memUsed: 900,
+            memTotal: 1024,
+            load1: 3.6,
+            load5: 2.2,
+            load15: 1.4,
+            uptime: 150,
+            autoUpgrade: null,
+          });
+        });
+
+        expect(rootRenders).toBe(0);
+        await waitFor(() => {
+          expect(view.container.querySelector('.sidebar-stats')?.textContent).toContain('CPU 77%');
+        });
+
+        // Upgrade metadata change MUST still trigger a root render and refresh DaemonStatusCard.
+        const { CONTROLLED_NODE_UPGRADE_STATUS } = await import('@shared/daemon-upgrade.js');
+        await act(async () => {
+          ws.emit({
+            type: DAEMON_STATS_MSG,
+            daemonVersion: '2026.5.99',
+            latestDaemonVersion: '2026.6.0',
+            cpu: 77,
+            memUsed: 900,
+            memTotal: 1024,
+            load1: 3.6,
+            load5: 2.2,
+            load15: 1.4,
+            uptime: 160,
+            autoUpgrade: {
+              status: CONTROLLED_NODE_UPGRADE_STATUS.DEFERRED,
+              reason: 'p2p_running',
+              targetVersion: '2026.6.0',
+              nextRetryAt: 123_456,
+            },
+          });
+        });
+
+        expect(rootRenders).toBeGreaterThan(0);
+        const upgradeBtn = await waitFor(() => {
+          const btn = view.container.querySelector('.daemon-upgrade-icon');
+          expect(btn).toBeTruthy();
+          return btn!;
+        });
+        fireEvent.click(upgradeBtn);
+        await waitFor(() => {
+          expect(view.container.querySelector('.daemon-status-card-content')?.textContent).toContain('v2026.6.0');
+          expect(view.container.querySelector('.daemon-auto-upgrade-state')).toBeTruthy();
+        });
+      } finally {
+        options.diffed = prevDiffed;
+      }
+    }, 30_000);
+
     it('does not render or flash the desktop vertical rail with zero or unsettled sub-sessions across session and server switches', async () => {
       seedLogin('srv-1');
       useSubSessionsState.loadedServerId = null;
