@@ -28,6 +28,7 @@ vi.mock('../../src/api.js', () => ({
 
 import { SessionTabs } from '../../src/components/SessionTabs.js';
 import type { SessionInfo } from '../../src/types.js';
+import { setMobileSwipePreviewTab } from '../../src/mobile-swipe-tab-preview.js';
 
 const makeSessions = (overrides: Partial<SessionInfo>[] = []): SessionInfo[] =>
   overrides.map((o, i) => ({
@@ -2589,5 +2590,110 @@ describe('SessionTabs', () => {
     expect(onSelect2).toHaveBeenCalledTimes(1);
     expect(onSelect2).toHaveBeenCalledWith('sess_b');
     view2.unmount();
+  });
+
+  it('highlights previewed tab without changing activeSession/aria-selected, scrolls only .tab-bar smoothly without scrollIntoView, handles special tabKeys, and restores scrollLeft on cancel only', () => {
+    const onSelect = vi.fn();
+    const specialKey = 'srv:2/proj"quoted[0]';
+    const sessions = makeSessions([
+      { name: 'sess_a', project: 'alpha', label: 'alpha' },
+      { name: 'sess_b', project: 'beta', label: 'beta' },
+      { name: specialKey, project: 'gamma', label: 'gamma' },
+    ]);
+
+    const view = render(
+      <SessionTabs
+        sessions={sessions}
+        activeSession="sess_a"
+        connected={true}
+        pinned={new Set()}
+        setPinnedArr={vi.fn()}
+        tabOrder={[]}
+        setTabOrder={vi.fn()}
+        onSelect={onSelect}
+        onNew={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const tabBar = view.container.querySelector('.tab-bar') as HTMLDivElement;
+    const tabA = screen.getByRole('tab', { name: /alpha/i });
+    const tabGamma = screen.getByRole('tab', { name: /gamma/i });
+
+    Object.defineProperty(tabBar, 'clientWidth', { configurable: true, value: 200 });
+    Object.defineProperty(tabBar, 'scrollWidth', { configurable: true, value: 800 });
+    tabBar.scrollLeft = 40;
+    const scrollToSpy = vi.fn(({ left }: { left: number }) => {
+      tabBar.scrollLeft = left;
+    });
+    tabBar.scrollTo = scrollToSpy as unknown as typeof tabBar.scrollTo;
+    const scrollIntoViewSpy = vi.fn();
+    Element.prototype.scrollIntoView = scrollIntoViewSpy;
+    const barRectSpy = vi.spyOn(tabBar, 'getBoundingClientRect').mockReturnValue({
+      left: 0, right: 200, top: 0, bottom: 44, width: 200, height: 44, x: 0, y: 0, toJSON: () => ({}),
+    } as DOMRect);
+    const gammaRectSpy = vi.spyOn(tabGamma, 'getBoundingClientRect').mockReturnValue({
+      left: 520, right: 620, top: 0, bottom: 44, width: 100, height: 44, x: 520, y: 0, toJSON: () => ({}),
+    } as DOMRect);
+
+    // 1. Preview out-of-viewport special-char tabKey -> highlights, scrolls tabBar only, does NOT select
+    act(() => {
+      setMobileSwipePreviewTab(specialKey, false);
+    });
+    expect(tabGamma.classList.contains('tab-swipe-preview')).toBe(true);
+    expect(tabGamma.classList.contains('tab-swipe-preview-armed')).toBe(false);
+    expect(tabGamma.getAttribute('data-swipe-preview')).toBe('true');
+    expect(tabGamma.getAttribute('aria-selected')).toBe('false');
+    expect(tabA.getAttribute('aria-selected')).toBe('true');
+    expect(onSelect).not.toHaveBeenCalled();
+    expect(scrollIntoViewSpy).not.toHaveBeenCalled();
+    expect(scrollToSpy).toHaveBeenCalledTimes(1);
+    expect(scrollToSpy).toHaveBeenLastCalledWith({ left: 510, behavior: 'smooth' });
+
+    // 2. Crossing threshold on same target updates armed class without re-measuring or re-scrolling
+    barRectSpy.mockClear();
+    gammaRectSpy.mockClear();
+    act(() => {
+      setMobileSwipePreviewTab(specialKey, true);
+    });
+    expect(tabGamma.classList.contains('tab-swipe-preview-armed')).toBe(true);
+    expect(tabGamma.getAttribute('data-swipe-preview-armed')).toBe('true');
+    expect(barRectSpy).not.toHaveBeenCalled();
+    expect(gammaRectSpy).not.toHaveBeenCalled();
+    expect(scrollToSpy).toHaveBeenCalledTimes(1);
+
+    // 3. Cancel restores saved pre-gesture scrollLeft (40) and clears highlight
+    act(() => {
+      setMobileSwipePreviewTab(null, false);
+    });
+    expect(tabGamma.classList.contains('tab-swipe-preview')).toBe(false);
+    expect(tabGamma.hasAttribute('data-swipe-preview')).toBe(false);
+    expect(scrollToSpy).toHaveBeenCalledTimes(2);
+    expect(scrollToSpy).toHaveBeenLastCalledWith({ left: 40, behavior: 'smooth' });
+
+    // 4. Left-edge overflow preview then commit clears highlight WITHOUT scrolling back
+    gammaRectSpy.mockReturnValue({
+      left: -120, right: -20, top: 0, bottom: 44, width: 100, height: 44, x: -120, y: 0, toJSON: () => ({}),
+    } as DOMRect);
+    tabBar.scrollLeft = 300;
+    scrollToSpy.mockClear();
+    act(() => {
+      setMobileSwipePreviewTab(specialKey, true);
+    });
+    expect(scrollToSpy).toHaveBeenCalledTimes(1);
+    expect(scrollToSpy).toHaveBeenLastCalledWith({ left: 130, behavior: 'smooth' });
+    act(() => {
+      setMobileSwipePreviewTab(null, false, { committed: true });
+    });
+    expect(tabGamma.hasAttribute('data-swipe-preview')).toBe(false);
+    expect(scrollToSpy).toHaveBeenCalledTimes(1);
+
+    // 5. Unmount cleans up active highlight safely
+    act(() => {
+      setMobileSwipePreviewTab(specialKey, false);
+    });
+    expect(tabGamma.getAttribute('data-swipe-preview')).toBe('true');
+    view.unmount();
+    setMobileSwipePreviewTab(null, false);
   });
 });

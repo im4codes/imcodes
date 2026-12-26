@@ -23435,6 +23435,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               name: t.tabId,
               label: t.displayLabel,
               project: t.project,
+              serverName: t.serverName,
             }))
           : orderedTabsNavRef.current,
         activeSession: aggregateViewActiveRef.current && !manualDashboardRef.current
@@ -23456,6 +23457,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           navigateServerByStep(action === 'serverNext' ? step : -step, keycaps, 2);
           return;
         }
+        mobileSwipeHudRef.current?.commitPreviewTab();
         navigateTabByStep(action === 'tabNext' ? step : -step, keycaps, 2);
       },
     });
@@ -28483,6 +28485,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   name: t.tabId,
                   label: t.displayLabel,
                   project: t.project,
+                  serverName: t.serverName,
                 }))
               : orderedVisibleMainSessions,
             activeSession: aggregateViewActive && !manualDashboard

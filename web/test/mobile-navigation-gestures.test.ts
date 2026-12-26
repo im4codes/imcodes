@@ -2,6 +2,27 @@
  * @vitest-environment jsdom
  */
 import { describe, expect, it, vi, afterEach } from 'vitest';
+import { h } from 'preact';
+import { act, cleanup, render } from '@testing-library/preact';
+vi.mock('react-i18next', () => ({
+  useTranslation: () => ({
+    t: (_key: string, opts?: { defaultValue?: string }) => opts?.defaultValue ?? _key,
+  }),
+}));
+
+import {
+  formatMobileSwipeSessionLabel,
+  MobileSwipeHud,
+  MobileSwipeHudOverlay,
+  resolveMobileSwipeTargets,
+  type MobileSwipeHudOverlayHandle,
+} from '../src/components/MobileSwipeHud.js';
+import {
+  getMobileSwipePreviewTab,
+  setMobileSwipePreviewTab,
+  subscribeMobileSwipePreviewTab,
+  resolveMobileSwipePreviewTarget,
+} from '../src/mobile-swipe-tab-preview.js';
 import {
   MOBILE_DIRECT_SWIPE_DEFAULT_THRESHOLD_PX,
   MOBILE_DIRECT_SWIPE_START_PX,
@@ -1203,3 +1224,224 @@ describe('mobile-navigation-gestures', () => {
 function progressEventsArmed(log: Array<MobileNavigationGestureProgress | null>): boolean {
   return Boolean(log.at(-1)?.armed);
 }
+
+describe('Mobile swipe aggregate server labels & tab preview store', () => {
+  afterEach(() => {
+    setMobileSwipePreviewTab(null, false);
+    cleanup();
+  });
+
+  it('appends (serverName) for aggregate workspace tabs without duplicating or polluting single-server labels', () => {
+    expect(formatMobileSwipeSessionLabel('cd', 'server')).toBe('cd (server)');
+    expect(formatMobileSwipeSessionLabel('cd (server)', 'server')).toBe('cd (server)');
+    expect(formatMobileSwipeSessionLabel('cd', null)).toBe('cd');
+    expect(formatMobileSwipeSessionLabel('cd', '   ')).toBe('cd');
+
+    const aggTargets = resolveMobileSwipeTargets({
+      servers: [{ id: 's1', name: 'server' }, { id: 's2', name: 'mini' }],
+      currentServerId: 's1',
+      tabs: [
+        { name: 's1::deck_cd_brain', label: 'cd', project: 'cd', serverName: 'server' },
+        { name: 's2::deck_cd_brain', label: 'cd', project: 'cd', serverName: 'mini' },
+        { name: 's2::deck_cdn-m_brain', label: 'cdn-m', project: 'cdn-m', serverName: 'mini' },
+        { name: 's1::deck_dup_brain', label: 'dup (server)', project: 'dup', serverName: 'server' },
+      ],
+      activeSession: 's1::deck_cd_brain',
+      selectedServerId: 's1',
+      manualDashboard: false,
+      horizontalMaxSteps: 3,
+    });
+    expect(aggTargets.right.map((e) => e.label)).toEqual([
+      'cd (mini)',
+      'cdn-m (mini)',
+      'dup (server)',
+    ]);
+    expect(aggTargets.left.map((e) => e.label)).toEqual([
+      'dup (server)',
+      'cdn-m (mini)',
+      'cd (mini)',
+    ]);
+
+    const singleTargets = resolveMobileSwipeTargets({
+      servers: [{ id: 's1', name: 'server' }],
+      currentServerId: 's1',
+      tabs: [
+        { name: 'deck_cd_brain', label: 'cd', project: 'cd' },
+        { name: 'deck_api_brain', label: 'api', project: 'api' },
+      ],
+      activeSession: 'deck_cd_brain',
+      selectedServerId: 's1',
+      manualDashboard: false,
+    });
+    expect(singleTargets.right[0]?.label).toBe('api');
+    expect(singleTargets.left[0]?.label).toBe('api');
+  });
+
+  it('resolves preview targets across L1/L2/L3 long-press and direct_horizontal, and short-circuits duplicate store updates', () => {
+    const targets = resolveMobileSwipeTargets({
+      servers: [{ id: 's1', name: 'server' }, { id: 's2', name: 'mini' }],
+      currentServerId: 's1',
+      tabs: [
+        { name: 's1::a', label: 'a', serverName: 'server' },
+        { name: 's2::b', label: 'b', serverName: 'mini' },
+        { name: 's2::c', label: 'c', serverName: 'mini' },
+        { name: 's1::d', label: 'd', serverName: 'server' },
+      ],
+      activeSession: 's1::a',
+      selectedServerId: 's1',
+      manualDashboard: false,
+      horizontalMaxSteps: 3,
+    });
+
+    const baseProgress: MobileNavigationGestureProgress = {
+      dx: -90,
+      dy: 0,
+      direction: 'right',
+      action: 'tabNext',
+      distance: 90,
+      threshold: 60,
+      progress: 1,
+      armed: true,
+      step: 2,
+      maxSteps: 3,
+      horizontalMaxSteps: 3,
+      verticalMaxSteps: 5,
+    };
+
+    expect(resolveMobileSwipePreviewTarget(baseProgress, targets)).toEqual({ tabKey: 's2::c', armed: true });
+    expect(resolveMobileSwipePreviewTarget({ ...baseProgress, step: 3 }, targets)).toEqual({ tabKey: 's1::d', armed: true });
+    expect(resolveMobileSwipePreviewTarget({ ...baseProgress, armed: false }, targets)).toEqual({ tabKey: null, armed: false });
+    expect(resolveMobileSwipePreviewTarget({ ...baseProgress, direction: 'up', action: 'serverPrev' }, targets)).toEqual({ tabKey: null, armed: false });
+    expect(resolveMobileSwipePreviewTarget({ ...baseProgress, mode: 'direct_horizontal', swipeAction: 'tabNext', armed: false, step: 1 }, targets)).toEqual({ tabKey: 's2::b', armed: false });
+    expect(resolveMobileSwipePreviewTarget({ ...baseProgress, mode: 'direct_horizontal', swipeAction: 'tabPrev', armed: true, step: 1 }, targets)).toEqual({ tabKey: 's1::d', armed: true });
+
+    const seen: Array<{ tabKey: string | null; armed: boolean; committed: boolean }> = [];
+    const unsub = subscribeMobileSwipePreviewTab((s) => seen.push(s));
+    setMobileSwipePreviewTab('s2::b', false);
+    setMobileSwipePreviewTab('s2::b', false);
+    setMobileSwipePreviewTab('s2::b', false);
+    setMobileSwipePreviewTab('s2::b', true);
+    setMobileSwipePreviewTab('s2::b', true);
+    setMobileSwipePreviewTab(null, false, { committed: true });
+    unsub();
+    expect(seen).toEqual([
+      { tabKey: 's2::b', armed: false, committed: false },
+      { tabKey: 's2::b', armed: true, committed: false },
+      { tabKey: null, armed: false, committed: true },
+    ]);
+  });
+
+  it('renders server brackets in HUD and syncs preview store on direct_horizontal fast-path, commit, cancel, and unmount', () => {
+    const navInputRef = {
+      current: {
+        servers: [{ id: 's1', name: 'server' }, { id: 's2', name: 'mini' }],
+        currentServerId: 's1',
+        tabs: [
+          { name: 's1::cd', label: 'cd', serverName: 'server' },
+          { name: 's2::cd', label: 'cd', serverName: 'mini' },
+          { name: 's2::cdn', label: 'cdn-m', serverName: 'mini' },
+        ],
+        activeSession: 's1::cd',
+        selectedServerId: 's1',
+        manualDashboard: false,
+      },
+    };
+    const targets = resolveMobileSwipeTargets({ ...navInputRef.current, horizontalMaxSteps: 3 });
+
+    const hudView = render(h(MobileSwipeHud, {
+      progress: {
+        dx: -80,
+        dy: 0,
+        direction: 'right',
+        action: 'tabNext',
+        distance: 80,
+        threshold: 60,
+        progress: 1,
+        armed: true,
+        step: 1,
+        maxSteps: 3,
+        horizontalMaxSteps: 3,
+        verticalMaxSteps: 5,
+      },
+      targets,
+    }));
+    expect(hudView.getByTestId('mobile-swipe-hud-dir-target-right').textContent).toBe('cd (mini)');
+    expect(hudView.getByTestId('mobile-swipe-hud-dir-target-left').textContent).toBe('cdn-m (mini)');
+    hudView.unmount();
+
+    const ref: { current: MobileSwipeHudOverlayHandle | null } = { current: null };
+    const overlayView = render(h(MobileSwipeHudOverlay, { ref, navInputRef }));
+
+    act(() => {
+      ref.current?.setProgress({
+        dx: -30,
+        dy: 0,
+        direction: 'right',
+        action: 'tabNext',
+        swipeAction: 'tabNext',
+        mode: 'direct_horizontal',
+        distance: 30,
+        threshold: 60,
+        progress: 0.5,
+        armed: false,
+        step: 1,
+        maxSteps: 1,
+        horizontalMaxSteps: 3,
+        verticalMaxSteps: 5,
+      });
+    });
+    expect(overlayView.getByTestId('mobile-swipe-edge-label').textContent).toBe('cd (mini)');
+    expect(getMobileSwipePreviewTab()).toEqual({ tabKey: 's2::cd', armed: false, committed: false });
+
+    // Ref fast-path update (armed: false -> true) still updates preview store
+    act(() => {
+      ref.current?.setProgress({
+        dx: -80,
+        dy: 0,
+        direction: 'right',
+        action: 'tabNext',
+        swipeAction: 'tabNext',
+        mode: 'direct_horizontal',
+        distance: 80,
+        threshold: 60,
+        progress: 1,
+        armed: true,
+        step: 1,
+        maxSteps: 1,
+        horizontalMaxSteps: 3,
+        verticalMaxSteps: 5,
+      });
+    });
+    expect(getMobileSwipePreviewTab()).toEqual({ tabKey: 's2::cd', armed: true, committed: false });
+
+    // Commit clears with committed=true
+    act(() => {
+      ref.current?.commitPreviewTab();
+      ref.current?.setProgress(null);
+    });
+    expect(getMobileSwipePreviewTab()).toEqual({ tabKey: null, armed: false, committed: true });
+
+    // Start again then unmount clears cleanly
+    act(() => {
+      ref.current?.setProgress({
+        dx: -30,
+        dy: 0,
+        direction: 'right',
+        action: 'tabNext',
+        swipeAction: 'tabNext',
+        mode: 'direct_horizontal',
+        distance: 30,
+        threshold: 60,
+        progress: 0.5,
+        armed: false,
+        step: 1,
+        maxSteps: 1,
+        horizontalMaxSteps: 3,
+        verticalMaxSteps: 5,
+      });
+    });
+    expect(getMobileSwipePreviewTab().tabKey).toBe('s2::cd');
+    overlayView.unmount();
+    expect(getMobileSwipePreviewTab()).toEqual({ tabKey: null, armed: false, committed: false });
+  });
+});

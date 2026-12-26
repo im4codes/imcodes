@@ -17,6 +17,12 @@ import { appendMissingOrderIds, reorderOrderIdsPreservingHidden, sameOrderIds } 
 import { readLegacyTabOrder, sortSessionsByTabOrder } from '../keyboard-shortcuts.js';
 import { triggerHaptic } from '../util/haptics.js';
 import {
+  getMobileSwipePreviewTab,
+  isMobileSwipePreviewActive,
+  subscribeMobileSwipePreviewTab,
+  type MobileSwipePreviewTabState,
+} from '../mobile-swipe-tab-preview.js';
+import {
   formatWorkspaceAggregateServerBadge,
   hasWorkspaceAggregateItem,
   resolveWorkspaceAggregateServerColors,
@@ -440,11 +446,20 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
     }
   }, [renderItems]);
 
+  const previewScrollRestoreUntilRef = useRef(0);
+  const previewStateRef = useRef<{
+    tabKey: string | null;
+    savedScrollLeft: number | null;
+    prevBtn: HTMLButtonElement | null;
+  }>({ tabKey: null, savedScrollLeft: null, prevBtn: null });
+
   useEffect(() => {
     const tabBar = tabBarRef.current;
     if (!tabBar) return;
     const onScroll = () => {
-      saveTabBarScrollLeft(scrollScopeKeyRef.current, tabBar);
+      if (!isMobileSwipePreviewActive() && Date.now() >= previewScrollRestoreUntilRef.current) {
+        saveTabBarScrollLeft(scrollScopeKeyRef.current, tabBar);
+      }
       if (tabBar.scrollLeft !== 0 || !isNavDebugEnabled()) return;
       const idx = renderItems.findIndex((item) => (
         item.aggregateTab
@@ -465,6 +480,120 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
     tabBar.addEventListener('scroll', onScroll, { passive: true });
     return () => tabBar.removeEventListener('scroll', onScroll);
   }, [activeSession, renderItems, workspaceAggregateMode?.activeServerId, workspaceAggregateServerId]);
+
+  useEffect(() => {
+    const findTabButtonByKey = (tabBar: HTMLDivElement, tabKey: string): HTMLButtonElement | null => {
+      for (const child of Array.from(tabBar.children)) {
+        if (child instanceof HTMLElement && child.dataset.tabKey === tabKey) {
+          return child.querySelector<HTMLButtonElement>('[role="tab"]');
+        }
+      }
+      return null;
+    };
+
+    const clearBtnHighlight = (btn: HTMLButtonElement | null) => {
+      if (!btn) return;
+      btn.classList.remove('tab-swipe-preview', 'tab-swipe-preview-armed');
+      btn.removeAttribute('data-swipe-preview');
+      btn.removeAttribute('data-swipe-preview-armed');
+    };
+
+    const clearStaleHighlights = (tabBar: HTMLDivElement) => {
+      for (const el of Array.from(tabBar.querySelectorAll<HTMLButtonElement>('[data-swipe-preview="true"]'))) {
+        clearBtnHighlight(el);
+      }
+    };
+
+    const scrollTabBarTo = (tabBar: HTMLDivElement, left: number) => {
+      const maxScroll = Math.max(0, tabBar.scrollWidth - tabBar.clientWidth);
+      const target = Math.max(0, Math.min(left, maxScroll));
+      if (Math.abs(target - tabBar.scrollLeft) <= 0.5) return;
+      if (typeof tabBar.scrollTo === 'function') {
+        tabBar.scrollTo({ left: target, behavior: 'smooth' });
+      } else {
+        tabBar.scrollLeft = target;
+      }
+    };
+
+    const applyPreview = (preview: MobileSwipePreviewTabState) => {
+      const tabBar = tabBarRef.current;
+      const state = previewStateRef.current;
+      if (!tabBar) {
+        clearBtnHighlight(state.prevBtn);
+        state.tabKey = null;
+        state.savedScrollLeft = null;
+        state.prevBtn = null;
+        return;
+      }
+
+      if (preview.tabKey === null) {
+        clearBtnHighlight(state.prevBtn);
+        clearStaleHighlights(tabBar);
+        if (!preview.committed && state.savedScrollLeft !== null) {
+          previewScrollRestoreUntilRef.current = Date.now() + 600;
+          scrollTabBarTo(tabBar, state.savedScrollLeft);
+        }
+        state.tabKey = null;
+        state.savedScrollLeft = null;
+        state.prevBtn = null;
+        return;
+      }
+
+      const btn = findTabButtonByKey(tabBar, preview.tabKey);
+      if (state.prevBtn && state.prevBtn !== btn) {
+        clearBtnHighlight(state.prevBtn);
+      }
+      if (!btn) {
+        state.prevBtn = null;
+        state.tabKey = preview.tabKey;
+        return;
+      }
+
+      btn.classList.add('tab-swipe-preview');
+      btn.setAttribute('data-swipe-preview', 'true');
+      if (preview.armed) {
+        btn.classList.add('tab-swipe-preview-armed');
+        btn.setAttribute('data-swipe-preview-armed', 'true');
+      } else {
+        btn.classList.remove('tab-swipe-preview-armed');
+        btn.removeAttribute('data-swipe-preview-armed');
+      }
+
+      const enteringPreview = state.savedScrollLeft === null;
+      if (enteringPreview) {
+        state.savedScrollLeft = tabBar.scrollLeft;
+      }
+
+      // Only measure and scroll when the previewed target tab actually changes
+      // (zero getBoundingClientRect/scrollTo churn across 120Hz same-target touchmove).
+      if (state.tabKey !== preview.tabKey) {
+        const barRect = tabBar.getBoundingClientRect();
+        const tabRect = btn.getBoundingClientRect();
+        const edgePad = 12;
+        if (barRect.width > 0 && (tabRect.left < barRect.left + edgePad || tabRect.right > barRect.right - edgePad)) {
+          // Never use Element.scrollIntoView(): on mobile it drags `.chat-main` / document sideways.
+          const desiredCenter = tabBar.scrollLeft + (tabRect.left - barRect.left)
+            - (barRect.width / 2 - tabRect.width / 2);
+          scrollTabBarTo(tabBar, desiredCenter);
+        }
+      }
+
+      state.tabKey = preview.tabKey;
+      state.prevBtn = btn;
+    };
+
+    applyPreview(getMobileSwipePreviewTab());
+    const unsubscribe = subscribeMobileSwipePreviewTab(applyPreview);
+    return () => {
+      unsubscribe();
+      const state = previewStateRef.current;
+      clearBtnHighlight(state.prevBtn);
+      if (tabBarRef.current) clearStaleHighlights(tabBarRef.current);
+      state.tabKey = null;
+      state.savedScrollLeft = null;
+      state.prevBtn = null;
+    };
+  }, []);
 
   useLayoutEffect(() => {
     if (!activeSession && !workspaceAggregateMode) return;
