@@ -1140,6 +1140,7 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
   const menuY = ctx ? Math.min(ctx.y, window.innerHeight - 260) : 0;
 
   return (
+    <>
     <div
       ref={tabBarRef}
       class={`tab-bar${draggingSession ? ' is-tab-dragging' : ''}${workspaceAggregateMode ? ' is-workspace-aggregate' : ''}`}
@@ -1359,6 +1360,7 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
           <button class="tab-add-btn" onClick={onNewSession} title={t('session.new_btn', 'New session')}>＋</button>
         )
       )}
+    </div>
 
       {ctx && (() => {
         if (ctx.aggregateTabId) {
@@ -1649,7 +1651,7 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
           </div>
         </div>
       )}
-    </div>
+    </>
   );
 }
 

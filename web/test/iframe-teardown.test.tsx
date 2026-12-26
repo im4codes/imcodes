@@ -3,6 +3,9 @@ import { h } from 'preact';
 import { act, cleanup, render } from '@testing-library/preact';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  CROSS_ORIGIN_IFRAME_TEARDOWN_TIMEOUT_MS,
+  flushPendingIframeTeardownsForTests,
+  OFFSCREEN_IFRAME_TEARDOWN_SINK_ATTR,
   teardownHostIframes,
   teardownIframeElement,
   useHostIframesTeardownRef,
@@ -39,7 +42,9 @@ function spySrcConnectedOnBlank(frame: HTMLIFrameElement): boolean[] {
 
 describe('iframe teardown helper & pre-detach cleanup', () => {
   afterEach(() => {
+    flushPendingIframeTeardownsForTests();
     cleanup();
+    vi.useRealTimers();
     vi.restoreAllMocks();
   });
 
@@ -168,5 +173,125 @@ describe('iframe teardown helper & pre-detach cleanup', () => {
     unmount();
     expect(injectedConnected).toEqual([true]);
     expect(direct2Connected).toEqual([true]);
+  });
+
+  it('parks connected cross-origin HTTP(S) iframes in a hidden 0x0 offscreen sink until about:blank load, strips id/name, and cleans up the empty sink', () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const frame = document.createElement('iframe');
+    frame.id = 'oo-editor-frame';
+    frame.name = 'oo-frame-name';
+    frame.setAttribute('srcdoc', '<p>old</p>');
+    frame.setAttribute('src', 'https://cross-origin.example/editor');
+    host.appendChild(frame);
+
+    const connectedOnBlank = spySrcConnectedOnBlank(frame);
+    teardownIframeElement(frame);
+
+    const sink = document.body.querySelector<HTMLDivElement>(
+      `[${OFFSCREEN_IFRAME_TEARDOWN_SINK_ATTR}="1"]`,
+    );
+    expect(sink).toBeTruthy();
+    expect(sink!.getAttribute('aria-hidden')).toBe('true');
+    expect(sink!.style.width).toBe('0px');
+    expect(sink!.style.height).toBe('0px');
+    expect(sink!.style.visibility).toBe('hidden');
+    expect(sink!.style.pointerEvents).toBe('none');
+    expect(sink!.style.contain).toBe('strict');
+    expect(frame.parentNode).toBe(sink);
+    expect(frame.isConnected).toBe(true);
+    expect(frame.hasAttribute('id')).toBe(false);
+    expect(frame.hasAttribute('name')).toBe(false);
+    expect(frame.hasAttribute('srcdoc')).toBe(false);
+    expect(frame.getAttribute('src')).toBe('about:blank');
+    expect(connectedOnBlank).toEqual([true]);
+
+    // Committing about:blank removes the iframe and cleans up the empty sink.
+    frame.dispatchEvent(new Event('load'));
+    expect(frame.isConnected).toBe(false);
+    expect(document.body.querySelector(`[${OFFSCREEN_IFRAME_TEARDOWN_SINK_ATTR}="1"]`)).toBeNull();
+    host.remove();
+  });
+
+  it('unconditionally removes stalled cross-origin iframes after fallback timeout and keeps sink alive until all parked frames finish', () => {
+    vi.useFakeTimers();
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const f1 = document.createElement('iframe');
+    f1.setAttribute('src', 'https://cross-a.example/doc');
+    const f2 = document.createElement('iframe');
+    f2.setAttribute('src', 'https://cross-b.example/doc');
+    host.append(f1, f2);
+
+    teardownHostIframes(host);
+    const sink = document.body.querySelector(`[${OFFSCREEN_IFRAME_TEARDOWN_SINK_ATTR}="1"]`);
+    expect(sink).toBeTruthy();
+    expect(sink!.childElementCount).toBe(2);
+
+    // First frame commits load -> sink stays for second frame.
+    f1.dispatchEvent(new Event('load'));
+    expect(f1.isConnected).toBe(false);
+    expect(f2.isConnected).toBe(true);
+    expect(document.body.querySelector(`[${OFFSCREEN_IFRAME_TEARDOWN_SINK_ATTR}="1"]`)).toBe(sink);
+
+    // Stalled second frame is evicted after fallback timeout (<= 1000ms).
+    expect(CROSS_ORIGIN_IFRAME_TEARDOWN_TIMEOUT_MS).toBeLessThanOrEqual(1000);
+    vi.advanceTimersByTime(CROSS_ORIGIN_IFRAME_TEARDOWN_TIMEOUT_MS);
+    expect(f2.isConnected).toBe(false);
+    expect(document.body.querySelector(`[${OFFSCREEN_IFRAME_TEARDOWN_SINK_ATTR}="1"]`)).toBeNull();
+    host.remove();
+  });
+
+  it('is idempotent on double-teardown (explicit teardownHostIframes followed by callback ref unmount)', () => {
+    vi.useFakeTimers();
+    function Harness({ show }: { show: boolean }) {
+      const hostRef = useHostIframesTeardownRef();
+      return show ? <div ref={hostRef} data-testid="oo-host" /> : null;
+    }
+    const { container, rerender } = render(<Harness show />);
+    const host = container.querySelector('[data-testid="oo-host"]')!;
+    const frame = document.createElement('iframe');
+    frame.setAttribute('src', 'https://cross-idem.example/editor');
+    host.appendChild(frame);
+
+    const setSrcCount: string[] = [];
+    const origDesc = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, 'src')!;
+    Object.defineProperty(frame, 'src', {
+      configurable: true,
+      get() { return origDesc.get!.call(this); },
+      set(val: string) {
+        setSrcCount.push(val);
+        origDesc.set!.call(this, val);
+      },
+    });
+
+    // First teardown parks frame into offscreen sink.
+    expect(teardownHostIframes(host)).toBe(1);
+    expect(setSrcCount).toEqual(['about:blank']);
+    // Second explicit call on the same element is a no-op.
+    teardownIframeElement(frame);
+    expect(setSrcCount).toEqual(['about:blank']);
+
+    // Unmounting host invokes callback ref -> no duplicate teardown or extra timers.
+    act(() => { rerender(<Harness show={false} />); });
+    expect(setSrcCount).toEqual(['about:blank']);
+    expect(vi.getTimerCount()).toBe(1);
+
+    vi.advanceTimersByTime(CROSS_ORIGIN_IFRAME_TEARDOWN_TIMEOUT_MS);
+    expect(frame.isConnected).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(document.body.querySelector(`[${OFFSCREEN_IFRAME_TEARDOWN_SINK_ATTR}="1"]`)).toBeNull();
+  });
+
+  it('keeps connected same-origin/srcdoc iframe teardowns synchronous with zero pending timers', () => {
+    vi.useFakeTimers();
+    const { container, unmount } = render(
+      <HtmlSafePreview path="/sync.html" content="<h1>Sync</h1>" offloaded={false} />,
+    );
+    const frame = container.querySelector('iframe.html-safe-preview-frame') as HTMLIFrameElement;
+    expect(frame).toBeTruthy();
+    unmount();
+    expect(vi.getTimerCount()).toBe(0);
+    expect(document.body.querySelector(`[${OFFSCREEN_IFRAME_TEARDOWN_SINK_ATTR}="1"]`)).toBeNull();
   });
 });

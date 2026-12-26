@@ -488,7 +488,7 @@ html.native-ios-mac .chat-dl-btn {
 .daemon-upgrading-spinner { display: inline-block; contain: layout style paint; animation: spin 1.1s linear infinite; }
 
 /* Session tabs */
-.tab-bar { display: flex; align-items: stretch; gap: 4px; padding: 4px 8px 0; background: linear-gradient(180deg, #040811 0%, #091222 58%, #0f1b30 100%); border-top: 1px solid rgba(56,189,248,0.22); border-bottom: 1px solid rgba(56,189,248,0.42); box-shadow: inset 0 2px 6px rgba(2,6,23,0.72), inset 0 -1px 0 rgba(34,211,238,0.20), 0 6px 18px rgba(2,6,23,0.48); overflow-x: auto; flex-shrink: 0; scrollbar-width: none; min-height: 42px; position: relative; }
+.tab-bar { display: flex; align-items: stretch; gap: 4px; padding: 4px 8px 0; background: linear-gradient(180deg, #040811 0%, #091222 58%, #0f1b30 100%); border-top: 1px solid rgba(56,189,248,0.22); border-bottom: 1px solid rgba(56,189,248,0.42); box-shadow: inset 0 2px 6px rgba(2,6,23,0.72), inset 0 -1px 0 rgba(34,211,238,0.20), 0 6px 18px rgba(2,6,23,0.48); overflow-x: auto; flex-shrink: 0; scrollbar-width: none; min-height: 42px; position: relative; contain: layout style paint; isolation: isolate; }
 .tab-bar::before { content: ''; position: absolute; inset: 0 0 auto; height: 1px; background: linear-gradient(90deg, rgba(34,211,238,0.12), rgba(34,211,238,0.88) 28%, rgba(52,211,153,0.78) 56%, rgba(167,139,250,0.68) 82%, rgba(34,211,238,0.12)); opacity: 0.92; pointer-events: none; }
 .tab-bar::after { content: ''; position: absolute; inset: 0; background: repeating-linear-gradient(90deg, transparent 0 24px, rgba(56,189,248,0.05) 24px 25px); pointer-events: none; opacity: 0.85; }
 .tab-bar::-webkit-scrollbar { display: none; }
@@ -9738,7 +9738,7 @@ html.pro-unlocked .login-brand-logo {
   --chat-machine-chip-border: rgba(148, 163, 184, 0.24);
   --chat-machine-chip-bg: rgba(71, 85, 105, 0.18);
   --chat-machine-chip-color: #94a3b8;
-  flex: 1; overflow-y: auto; overflow-x: hidden; overscroll-behavior-x: none; overscroll-behavior-y: contain; touch-action: pan-y; padding: 8px 12px; display: flex; flex-direction: column; gap: 2px; scrollbar-width: thin; scrollbar-color: #6366f1 #1e293b; overflow-anchor: none;
+  flex: 1; overflow-y: auto; overflow-x: hidden; overscroll-behavior-x: none; overscroll-behavior-y: contain; touch-action: pan-y; padding: 8px 12px; display: flex; flex-direction: column; gap: 2px; scrollbar-width: thin; scrollbar-color: #6366f1 #1e293b; overflow-anchor: none; contain: layout style paint; isolation: isolate;
 }
 /* In sub-session cards `.subcard-preview` (parent) owns the scrollbar. If
    `.chat-view` ALSO scrolls (default rule above), every new event triggers
@@ -12181,7 +12181,7 @@ html.pro-unlocked .login-brand-logo {
 .chat-tool-group { display: flex; flex-direction: column; gap: 2px; }
 .chat-tool-group .chat-event { margin: 0; }
 .chat-tool-group-indent { margin-left: 6px; display: flex; flex-direction: column; gap: 2px; }
-.chat-tool-activity-wrap { display: flex; flex-direction: column; align-items: stretch; gap: 2px; margin: 2px 0; min-width: 0; }
+.chat-tool-activity-wrap { display: flex; flex-direction: column; align-items: stretch; gap: 2px; margin: 2px 0; min-width: 0; contain: layout style paint; isolation: isolate; }
 .chat-tool-activity {
   position: relative;
   display: flex;

@@ -17,6 +17,8 @@ const OFFICE_PREVIEW_TSX = readFileSync(resolve(WEB_DIR, 'src/components/OfficeP
 const HTML_SAFE_PREVIEW_TSX = readFileSync(resolve(WEB_DIR, 'src/components/HtmlSafePreview.tsx'), 'utf8');
 const LOCAL_WEB_PREVIEW_TSX = readFileSync(resolve(WEB_DIR, 'src/components/LocalWebPreviewPanel.tsx'), 'utf8');
 const CHAT_VIEW_TSX = readFileSync(resolve(WEB_DIR, 'src/components/ChatView.tsx'), 'utf8');
+const SESSION_TABS_TSX = readFileSync(resolve(WEB_DIR, 'src/components/SessionTabs.tsx'), 'utf8');
+const IFRAME_TEARDOWN_TS = readFileSync(resolve(WEB_DIR, 'src/util/iframe-teardown.ts'), 'utf8');
 const APP_DELEGATE_SWIFT = readFileSync(resolve(WEB_DIR, 'ios/App/App/AppDelegate.swift'), 'utf8');
 
 interface CssBlock {
@@ -781,11 +783,28 @@ describe('iOS WKWebView render & animation isolation guard', () => {
     expect(getDeclarationValues(panelBodies, 'contain').some((v) => /\blayout\b/i.test(v) && /\bstyle\b/i.test(v) && !/\bpaint\b/i.test(v) && !/\bstrict\b/i.test(v))).toBe(true);
     expect(getDeclarationValues(panelBodies, 'isolation').some((v) => /\bisolate\b/i.test(v))).toBe(true);
 
-    for (const sel of ['.mobile-sidebar-body', '.sidebar-pinned-panel']) {
+    for (const sel of ['.mobile-sidebar-body', '.sidebar-pinned-panel', '.chat-view', '.tab-bar', '.chat-tool-activity-wrap']) {
       const bodies = findRuleBodies(blocks, sel);
       expect(getDeclarationValues(bodies, 'contain').some((v) => /\blayout\b/i.test(v) && /\bstyle\b/i.test(v) && /\bpaint\b/i.test(v))).toBe(true);
       expect(getDeclarationValues(bodies, 'isolation').some((v) => /\bisolate\b/i.test(v))).toBe(true);
     }
+
+    // SessionTabs fixed overlays (.tab-context-menu / .ask-dialog-overlay) must render outside .tab-bar
+    const tabsCode = stripJsComments(SESSION_TABS_TSX);
+    const tabBarCloseIdx = tabsCode.indexOf('</div>', tabsCode.indexOf('class="tab-add-btn"'));
+    const ctxMenuIdx = tabsCode.indexOf('class="tab-context-menu"');
+    const stopOverlayIdx = tabsCode.indexOf('class="ask-dialog-overlay"');
+    expect(tabBarCloseIdx).toBeGreaterThan(-1);
+    expect(ctxMenuIdx).toBeGreaterThan(tabBarCloseIdx);
+    expect(stopOverlayIdx).toBeGreaterThan(tabBarCloseIdx);
+
+    // Deferred cross-origin iframe offscreen burial guards
+    const teardownCode = stripJsComments(IFRAME_TEARDOWN_TS);
+    expect(teardownCode).toMatch(/new\s+WeakSet\s*<\s*HTMLIFrameElement\s*>/);
+    expect(teardownCode).toContain('data-imcodes-iframe-teardown-sink');
+    expect(teardownCode).toContain("sink.appendChild(iframe)");
+    expect(teardownCode).toContain("iframe.src = 'about:blank'");
+    expect(teardownCode).toMatch(/position:fixed;left:-9999px;top:-9999px;width:0;height:0;overflow:hidden;visibility:hidden;pointer-events:none;contain:strict;/);
 
     const busyBodies = findRuleBodies(blocks, '.tab.busy');
     expect(getDeclarationValues(busyBodies, 'isolation').some((v) => /\bisolate\b/i.test(v))).toBe(true);

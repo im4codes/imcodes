@@ -564,6 +564,32 @@ describe('SessionTabs', () => {
     expect(screen.getByRole('tablist')).toBeDefined();
   });
 
+  it('renders .tab-context-menu and .ask-dialog-overlay outside .tab-bar so contain never clips fixed overlays', () => {
+    const sessions = makeSessions([{ name: 'session_w1', project: 'proj-1' }]);
+    const { container } = render(
+      <SessionTabs
+        sessions={sessions}
+        activeSession={null}
+        onSelect={vi.fn()}
+        sessionsLoaded={true}
+        {...defaultProps}
+      />,
+    );
+    const tabBar = container.querySelector('.tab-bar');
+    expect(tabBar).toBeTruthy();
+
+    fireEvent.contextMenu(screen.getByRole('tab'), { clientX: 80, clientY: 20 });
+    const menu = container.querySelector('.tab-context-menu');
+    expect(menu).toBeTruthy();
+    expect(tabBar!.contains(menu)).toBe(false);
+
+    // Open the stop confirmation modal and confirm it also lives outside .tab-bar
+    fireEvent.click(screen.getByRole('button', { name: /^Stop$/ }));
+    const overlay = container.querySelector('.ask-dialog-overlay');
+    expect(overlay).toBeTruthy();
+    expect(tabBar!.contains(overlay)).toBe(false);
+  });
+
   it('does not replay a stale idle alert when a running tab becomes inactive', () => {
     const sessions = makeSessions([
       { name: 'session_running', label: 'Running', state: 'running' },
