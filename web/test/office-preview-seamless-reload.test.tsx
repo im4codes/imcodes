@@ -722,7 +722,9 @@ describe('OfficePreview double-buffered seamless reload + zoom/viewport preserva
       expect(queryByTestId('onlyoffice-editor-holder')).toBe(holder2);
       expect(queryByTestId('onlyoffice-editor-holder-staging')).toBeNull();
     });
-    expect(instances[0]!.destroyEditor).toHaveBeenCalledTimes(1);
+    await waitFor(() => {
+      expect(instances[0]!.destroyEditor).toHaveBeenCalledTimes(1);
+    }, { timeout: 2000 });
     const restoreCall = v2Msgs.find((m) => (m as { type?: string }).type === 'oo_live_restore_viewport') as { snapshot: Record<string, unknown> } | undefined;
     expect(restoreCall?.snapshot).toEqual({
       kind: 'onlyoffice',

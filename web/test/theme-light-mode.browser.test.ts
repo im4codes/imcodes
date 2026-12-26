@@ -5679,8 +5679,8 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                   </div>
                   <div class="tab-bar" style="min-height:50px;">
                     <button type="button" class="tab active">Brain</button>
-                    ${tabMenuHtml}
                   </div>
+                  ${tabMenuHtml}
                   <div class="chat-view-wrap" style="flex:1;min-height:0;">
                     <div class="chat-top-actions">
                       <button type="button" class="chat-panel-toggle chat-sync-btn" aria-label="Sync">↻</button>
@@ -5873,6 +5873,11 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
         expect(tabState.afterBg).not.toBe('rgba(0, 0, 0, 0)');
         expect((await checkHit('.tab-context-menu .menu-item')).hitOk).toBe(true);
         expect((await checkHit('.tab-context-menu .menu-item-danger')).hitOk).toBe(true);
+        await page.evaluate((el) => { (el as HTMLStyleElement).disabled = true; }, lightStyleHandle);
+        await waitFrame();
+        expect((await checkHit('.tab-context-menu .menu-item')).hitOk).toBe(true);
+        expect((await checkHit('.tab-context-menu .menu-item-danger')).hitOk).toBe(true);
+        await page.evaluate((el) => { (el as HTMLStyleElement).disabled = false; }, lightStyleHandle);
 
         // 6. Expanded mobile composer remains viewport-anchored above chrome
         await setupDom({ panelMode: 'collapsed', expandedComposer: true });

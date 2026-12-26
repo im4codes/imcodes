@@ -1,5 +1,5 @@
 import { Fragment, h, type ComponentChildren } from 'preact';
-import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 
 export const OFFSCREEN_IFRAME_TEARDOWN_SINK_ATTR = 'data-imcodes-iframe-teardown-sink';
 export const CROSS_ORIGIN_IFRAME_TEARDOWN_TIMEOUT_MS = 600;
@@ -546,9 +546,15 @@ export function useImperativeIframeHost(
     });
   }, []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const iframe = iframeRef.current;
-    if (!iframe || tornDownIframes.has(iframe)) return;
+    if (!iframe) return;
+    if (tornDownIframes.has(iframe)) {
+      if (options.testId !== undefined) {
+        iframe.setAttribute('data-testid', options.testId);
+      }
+      return;
+    }
     applyAttributes(iframe, options);
   }, [
     applyAttributes,

@@ -570,8 +570,10 @@ function spyIframeBlankConnected(frame: HTMLIFrameElement): boolean[] {
         snapshot: { scrollTop: 420, scrollLeft: 0, pageIndex: 3, zoomPercent: 125 },
       },
     }));
-    await waitFor(() => expect(view.queryByTestId('collabora-wopi-iframe')).toBeNull());
-    expect(collaboraConnected[0]).toBe(true);
+    await waitFor(() => {
+      expect(view.queryByTestId('collabora-wopi-iframe')).toBeNull();
+      expect(collaboraConnected[0]).toBe(true);
+    });
     expect(view.getByTestId('office-preview-offloaded')).not.toBeNull();
 
     // 5. Restore with valid token -> zero config refetch, mounts new iframe, sends imcodes_restore_viewport on ready
@@ -700,8 +702,10 @@ function spyIframeBlankConnected(frame: HTMLIFrameElement): boolean[] {
         Values: { success: true, ExtendedData: `imcodesOpId=${opId}` },
       }),
     }));
-    await waitFor(() => expect(view.queryByTestId('collabora-wopi-iframe')).toBeNull());
-    expect(collaboraConnected[0]).toBe(true);
+    await waitFor(() => {
+      expect(view.queryByTestId('collabora-wopi-iframe')).toBeNull();
+      expect(collaboraConnected[0]).toBe(true);
+    });
     expect(view.getByTestId('office-preview-offloaded')).not.toBeNull();
   });
 

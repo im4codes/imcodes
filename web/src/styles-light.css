@@ -11736,7 +11736,14 @@ html[data-theme="light"] .layout.layout-mobile .tab-bar:has(.tab-context-menu),
 html[data-theme="light"].pro-unlocked .layout .tab-bar:has(.tab-context-menu),
 html[data-theme="light"].pro-unlocked .layout.layout-mobile .tab-bar:has(.tab-context-menu),
 html[data-theme="light"][data-native-platform="android"] .tab-bar:has(.tab-context-menu),
-html[data-theme="light"][data-native-platform="android"] .layout .tab-bar:has(.tab-context-menu) {
+html[data-theme="light"][data-native-platform="android"] .layout .tab-bar:has(.tab-context-menu),
+html[data-theme="light"] .tab-bar:has(~ .tab-context-menu),
+html[data-theme="light"] .layout .tab-bar:has(~ .tab-context-menu),
+html[data-theme="light"] .layout.layout-mobile .tab-bar:has(~ .tab-context-menu),
+html[data-theme="light"].pro-unlocked .layout .tab-bar:has(~ .tab-context-menu),
+html[data-theme="light"].pro-unlocked .layout.layout-mobile .tab-bar:has(~ .tab-context-menu),
+html[data-theme="light"][data-native-platform="android"] .tab-bar:has(~ .tab-context-menu),
+html[data-theme="light"][data-native-platform="android"] .layout .tab-bar:has(~ .tab-context-menu) {
   z-index: 100;
 }
 

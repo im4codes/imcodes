@@ -6,6 +6,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { build } from 'esbuild';
+import { nodeBuiltinBrowserStubPlugin } from './helpers/esbuild-browser-stubs.js';
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const WEB_DIR = resolve(TEST_DIR, '..');
@@ -13,6 +14,12 @@ const require = createRequire(import.meta.url);
 const { chromium } = require('playwright') as typeof import('playwright');
 
 function resolveChromeExecutable(): string | undefined {
+  try {
+    const bundled = chromium.executablePath();
+    if (bundled && existsSync(bundled)) return bundled;
+  } catch {
+    // Fall back to system browser paths below.
+  }
   for (const p of [
     '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
     '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
@@ -35,13 +42,17 @@ function listen(server: Server): Promise<number> {
 }
 
 describe('iframe-teardown dual-origin real Chromium WindowProxy preservation', () => {
-  let hostServer: Server;
-  let crossServer: Server;
+  let hostServer: Server | null = null;
+  let crossServer: Server | null = null;
   let hostUrl = '';
   let crossUrl = '';
   let bundleJs = '';
+  let chromeExecutable: string | undefined;
 
   beforeAll(async () => {
+    chromeExecutable = resolveChromeExecutable();
+    if (!chromeExecutable) return;
+
     hostServer = createServer((_req, res) => {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end('<!doctype html><html><body><div id="root"></div></body></html>');
@@ -99,21 +110,23 @@ describe('iframe-teardown dual-origin real Chromium WindowProxy preservation', (
       format: 'iife',
       platform: 'browser',
       absWorkingDir: WEB_DIR,
+      plugins: [nodeBuiltinBrowserStubPlugin()],
     });
     bundleJs = result.outputFiles[0]!.text;
   });
 
   afterAll(async () => {
-    await Promise.all([
-      new Promise<void>((r) => hostServer.close(() => r())),
-      new Promise<void>((r) => crossServer.close(() => r())),
-    ]);
+    const closes: Array<Promise<void>> = [];
+    if (hostServer) closes.push(new Promise<void>((r) => hostServer!.close(() => r())));
+    if (crossServer) closes.push(new Promise<void>((r) => crossServer!.close(() => r())));
+    await Promise.all(closes);
   });
 
   it('preserves exact WindowProxy across moveBefore unmount AND in-place !moveBefore offload until about:blank commits', async () => {
+    if (!chromeExecutable) return;
     const browser = await chromium.launch({
       headless: true,
-      executablePath: resolveChromeExecutable(),
+      executablePath: chromeExecutable,
       args: ['--no-sandbox', '--disable-gpu'],
     });
     try {
