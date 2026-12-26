@@ -544,7 +544,9 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
           const needsRestore = Math.abs(target - tabBar.scrollLeft) > 0.5;
           if (needsRestore) {
             previewScrollRestoreUntilRef.current = Date.now() + 600;
-            scrollTabBarTo(tabBar, target, 'smooth');
+            if (!scrollTabBarTo(tabBar, target, 'smooth') && state.hasScrolled) {
+              stopPreviewSmoothScroll(tabBar, target);
+            }
           } else if (state.hasScrolled) {
             // Abort any queued native smooth scroll even before frame 1 changed scrollLeft.
             previewScrollRestoreUntilRef.current = Date.now() + 120;
@@ -595,6 +597,11 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
             - (barRect.width / 2 - tabRect.width / 2);
           if (scrollTabBarTo(tabBar, desiredCenter, 'smooth')) {
             state.hasScrolled = true;
+          } else if (state.hasScrolled) {
+            // Clamped target equals current scrollLeft while a prior smooth scroll is still in flight:
+            // explicitly stop at current scrollLeft so the stale animation cannot drag this tab off-screen.
+            stopPreviewSmoothScroll(tabBar, tabBar.scrollLeft);
+            state.hasScrolled = false;
           }
         } else if (state.hasScrolled) {
           // Replace any in-flight smooth scroll to an earlier offscreen tab so the newly visible target stays in view.

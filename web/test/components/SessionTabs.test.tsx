@@ -2762,6 +2762,54 @@ describe('SessionTabs', () => {
     });
     expect(scrollToSpy).toHaveBeenLastCalledWith({ left: 0, behavior: 'instant' });
 
+    // 2b. Wraparound retarget to first tab whose left inset (4px) is < edgePad (12px):
+    // desiredCenter clamps to 0 (current scrollLeft), so behavior: 'instant' must still abort the stale smooth scroll.
+    const tabA = screen.getByRole('tab', { name: /alpha/i });
+    vi.spyOn(tabA, 'getBoundingClientRect').mockReturnValue({
+      left: 4, right: 84, top: 0, bottom: 44, width: 80, height: 44, x: 4, y: 0, toJSON: () => ({}),
+    } as DOMRect);
+    scrollToSpy.mockClear();
+    act(() => {
+      setMobileSwipePreviewTab('sess_c', true);
+    });
+    expect(scrollToSpy).toHaveBeenLastCalledWith({ left: 470, behavior: 'smooth' });
+    act(() => {
+      setMobileSwipePreviewTab('sess_a', true);
+    });
+    expect(scrollToSpy).toHaveBeenLastCalledWith({ left: 0, behavior: 'instant' });
+
+    // 2c. Opposite wraparound retarget from maxScroll (600): last tab clamped to maxScroll still aborts stale scroll toward tab A.
+    act(() => {
+      setMobileSwipePreviewTab(null, false);
+    });
+    tabBar.scrollLeft = 600;
+    vi.spyOn(tabA, 'getBoundingClientRect').mockReturnValue({
+      left: -596, right: -516, top: 0, bottom: 44, width: 80, height: 44, x: -596, y: 0, toJSON: () => ({}),
+    } as DOMRect);
+    vi.spyOn(tabC, 'getBoundingClientRect').mockReturnValue({
+      left: 196, right: 276, top: 0, bottom: 44, width: 80, height: 44, x: 196, y: 0, toJSON: () => ({}),
+    } as DOMRect);
+    scrollToSpy.mockClear();
+    act(() => {
+      setMobileSwipePreviewTab('sess_a', true);
+    });
+    expect(scrollToSpy).toHaveBeenLastCalledWith({ left: 0, behavior: 'smooth' });
+    act(() => {
+      setMobileSwipePreviewTab('sess_c', true);
+    });
+    expect(scrollToSpy).toHaveBeenLastCalledWith({ left: 600, behavior: 'instant' });
+    // Reset mocks for step 3 (retarget back to visible tab B at scrollLeft=0)
+    act(() => {
+      setMobileSwipePreviewTab(null, false);
+    });
+    tabBar.scrollLeft = 0;
+    vi.spyOn(tabC, 'getBoundingClientRect').mockReturnValue({
+      left: 520, right: 620, top: 0, bottom: 44, width: 100, height: 44, x: 520, y: 0, toJSON: () => ({}),
+    } as DOMRect);
+    act(() => {
+      setMobileSwipePreviewTab('sess_b', true);
+    });
+
     // 3. Session state update rewrites className, but data-swipe-preview(-armed) remain intact without re-measure/re-scroll
     barRectSpy.mockClear();
     scrollToSpy.mockClear();

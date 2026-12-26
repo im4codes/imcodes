@@ -434,6 +434,12 @@ describe('mobile-navigation-gestures real Chromium touch & unmount recovery', ()
       await page.waitForSelector('.tab-bar [role="tab"]');
 
       // 1. Frame-0 cancel after starting smooth scroll to last tab must NOT coast to the end
+      const barMetrics = await page.evaluate(() => {
+        const bar = document.querySelector('.tab-bar') as HTMLDivElement;
+        return { scrollWidth: bar.scrollWidth, clientWidth: bar.clientWidth };
+      });
+      expect(barMetrics.scrollWidth).toBeGreaterThan(barMetrics.clientWidth);
+
       await page.evaluate(() => {
         const bar = document.querySelector('.tab-bar') as HTMLDivElement;
         bar.scrollLeft = 0;
@@ -443,6 +449,48 @@ describe('mobile-navigation-gestures real Chromium touch & unmount recovery', ()
       });
       await page.waitForTimeout(750);
       expect(await page.evaluate(() => (document.querySelector('.tab-bar') as HTMLDivElement).scrollLeft)).toBeLessThan(2);
+
+      // 1b. Wraparound frame-0 retarget s15 -> s0 (where s0 left inset < edgePad 12px so desiredCenter clamps to 0):
+      // stale smooth scroll to s15 must be aborted so s0 remains inside the visible .tab-bar viewport.
+      await page.evaluate(() => {
+        const bar = document.querySelector('.tab-bar') as HTMLDivElement;
+        bar.scrollLeft = 0;
+        const w = window as unknown as { __setPreview: (k: string | null, a: boolean) => void };
+        w.__setPreview('s15', true);
+        w.__setPreview('s0', true);
+      });
+      await page.waitForTimeout(750);
+      const wrapToFirst = await page.evaluate(() => {
+        const bar = document.querySelector('.tab-bar') as HTMLDivElement;
+        const s0 = document.querySelector('[data-tab-key="s0"] [role="tab"]')!;
+        const br = bar.getBoundingClientRect();
+        const sr = s0.getBoundingClientRect();
+        return { scrollLeft: bar.scrollLeft, barLeft: br.left, barRight: br.right, s0Left: sr.left, s0Right: sr.right };
+      });
+      expect(wrapToFirst.scrollLeft).toBeLessThan(2);
+      expect(wrapToFirst.s0Right).toBeGreaterThan(wrapToFirst.barLeft);
+      expect(wrapToFirst.s0Left).toBeLessThan(wrapToFirst.barRight);
+      await page.evaluate(() => (window as unknown as { __setPreview: (k: string | null, a: boolean) => void }).__setPreview(null, false));
+
+      // 1c. Opposite wraparound frame-0 retarget from maxScroll: s0 -> s15 keeps s15 inside the visible viewport.
+      const wrapToLast = await page.evaluate(async () => {
+        const bar = document.querySelector('.tab-bar') as HTMLDivElement;
+        const maxScroll = bar.scrollWidth - bar.clientWidth;
+        bar.scrollLeft = maxScroll;
+        await new Promise((r) => setTimeout(r, 30));
+        const w = window as unknown as { __setPreview: (k: string | null, a: boolean) => void };
+        w.__setPreview('s0', true);
+        w.__setPreview('s15', true);
+        await new Promise((r) => setTimeout(r, 750));
+        const s15 = document.querySelector('[data-tab-key="s15"] [role="tab"]')!;
+        const br = bar.getBoundingClientRect();
+        const sr = s15.getBoundingClientRect();
+        w.__setPreview(null, false);
+        return { maxScroll, scrollLeft: bar.scrollLeft, barLeft: br.left, barRight: br.right, s15Left: sr.left, s15Right: sr.right };
+      });
+      expect(wrapToLast.scrollLeft).toBeGreaterThan(wrapToLast.maxScroll - 2);
+      expect(wrapToLast.s15Right).toBeGreaterThan(wrapToLast.barLeft);
+      expect(wrapToLast.s15Left).toBeLessThan(wrapToLast.barRight);
 
       // 2. Session status update wipes classList, but [data-swipe-preview="true"] preserves computed emerald border/bg
       const styleCheck = await page.evaluate(async () => {
