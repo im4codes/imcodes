@@ -4809,4 +4809,58 @@ describe('styles.css regression contracts', () => {
       await browser.close();
     }
   });
+
+  it('isolates daemon-stats-inline and shrinks shortcut-btn-auto-active::before to an adaptive centered square covering all button corners', async () => {
+    const inlineStatsRule = cssWithoutComments.match(/\.daemon-stats-inline\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(inlineStatsRule).toMatch(/contain:\s*layout\s+style\s+paint/);
+    expect(inlineStatsRule).toMatch(/transform:\s*translateZ\(0\)/);
+
+    const orbitBeforeRule = cssWithoutComments.match(/\.shortcut-btn-auto-active::before\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(orbitBeforeRule).not.toMatch(/inset:\s*-42px/);
+    expect(orbitBeforeRule).toMatch(/inset:\s*auto/);
+    expect(orbitBeforeRule).toMatch(/left:\s*50%/);
+    expect(orbitBeforeRule).toMatch(/top:\s*50%/);
+    expect(orbitBeforeRule).toMatch(/width:\s*max\(68px,\s*128%\)/);
+    expect(orbitBeforeRule).toMatch(/aspect-ratio:\s*1/);
+    expect(orbitBeforeRule).toMatch(/animation:\s*shortcut-btn-auto-orbit\s+2\.15s\s+linear\s+infinite/);
+    expect(orbitBeforeRule).not.toMatch(/animation:\s*none|steps\(/);
+
+    const orbitKeyframe = cssWithoutComments.match(/@keyframes\s+shortcut-btn-auto-orbit\s*\{[\s\S]*?\n\}/)?.[0] ?? '';
+    expect(orbitKeyframe).toContain('translate(-50%, -50%) rotate(0turn)');
+    expect(orbitKeyframe).toContain('translate(-50%, -50%) rotate(1turn)');
+
+    const browserType = (require('playwright') as typeof import('playwright')).chromium;
+    if (!existsSync(browserType.executablePath())) {
+      return;
+    }
+
+    const browser = await browserType.launch({ headless: true });
+    try {
+      const page = await browser.newPage({ viewport: { width: 420, height: 300 } });
+      await page.setContent(`<!doctype html><html><head><style>${css}</style></head><body>
+        <button id="b50" class="shortcut-btn shortcut-btn-auto shortcut-btn-auto-supervised shortcut-btn-auto-active" style="width:50px;">审计</button>
+        <button id="b53" class="shortcut-btn shortcut-btn-auto shortcut-btn-auto-supervised shortcut-btn-auto-active" style="width:53px;">Auto</button>
+        <button id="b115" class="shortcut-btn shortcut-btn-auto shortcut-btn-auto-supervised shortcut-btn-auto-active" style="width:115px;">Supervised</button>
+      </body></html>`);
+
+      const results = await page.evaluate(() => ['#b50', '#b53', '#b115'].map((sel) => {
+        const el = document.querySelector(sel) as HTMLElement;
+        const rect = el.getBoundingClientRect();
+        const cs = getComputedStyle(el, '::before');
+        const diameter = parseFloat(cs.width);
+        const height = parseFloat(cs.height);
+        const diagonal = Math.hypot(rect.width, rect.height);
+        return { sel, width: rect.width, height: rect.height, diameter, beforeHeight: height, diagonal };
+      }));
+
+      for (const r of results) {
+        expect(r.diameter, `${r.sel} square`).toBeCloseTo(r.beforeHeight, 0.5);
+        expect(r.diameter, `${r.sel} covers rotated diagonal`).toBeGreaterThan(r.diagonal);
+      }
+      // Compact 53px button stays well below the old 161px overscan box
+      expect(results[1]!.diameter).toBeLessThan(80);
+    } finally {
+      await browser.close();
+    }
+  });
 });

@@ -1625,7 +1625,12 @@ html.pro-unlocked .controls-auto-dictate-toast.is-enabled .queue-append-success-
   content: '';
   position: absolute;
   z-index: 0;
-  inset: -42px;
+  inset: auto;
+  left: 50%;
+  top: 50%;
+  width: max(68px, 128%);
+  aspect-ratio: 1;
+  transform: translate(-50%, -50%);
   pointer-events: none;
   background: conic-gradient(
     from 0turn,
@@ -1672,7 +1677,8 @@ html.pro-unlocked .controls-auto-dictate-toast.is-enabled .queue-append-success-
   --shortcut-auto-glow: rgba(192,132,252,0.42);
 }
 @keyframes shortcut-btn-auto-orbit {
-  to { transform: rotate(1turn); }
+  0% { transform: translate(-50%, -50%) rotate(0turn); }
+  100% { transform: translate(-50%, -50%) rotate(1turn); }
 }
 @keyframes shortcut-btn-auto-scan {
   0%, 100% { opacity: 0.72; }
@@ -13182,7 +13188,7 @@ html.mobile-nav-gesture-active .chat-view {
 .subcard-size-input { width: 56px; background: rgba(12, 16, 22, 0.88); border: 1px solid rgba(255, 255, 255, 0.14); border-radius: 4px; color: #e2e8f0; padding: 2px 6px; font-size: 12px; font-family: inherit; outline: none; }
 .subcard-size-input:focus { border-color: #3b82f6; }
 .subcard-toolbar-label { font-size: 11px; color: #64748b; }
-.daemon-stats-inline { font-size: 11px; margin-left: 8px; white-space: nowrap; }
+.daemon-stats-inline { font-size: 11px; margin-left: 8px; white-space: nowrap; contain: layout style paint; transform: translateZ(0); }
 .daemon-stats-inline-tech {
   display: inline-flex;
   align-items: center;

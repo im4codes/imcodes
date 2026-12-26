@@ -1,3 +1,4 @@
+import type { ComponentChildren } from 'preact';
 import { captureNavDebugStack, isNavDebugEnabled, recordNavDebug } from './nav-debug.js';
 import { holdNativeStartupRequests } from './native-startup-requests.js';
 import { R2RelayToggle } from './components/R2RelayToggle.js';
@@ -883,6 +884,14 @@ import {
 import { resumeDirectFileTransfers } from './direct-file-transfer.js';
 import { isImeComposingKeyEvent } from './ime-keyboard.js';
 import { markServerDaemonActivity, markServerOffline, SERVER_HEARTBEAT_TOUCH_MIN_INTERVAL_MS, touchServerHeartbeat } from './server-online-state.js';
+import {
+  extractDaemonStatsMeta,
+  sameDaemonStatsMeta,
+  setDaemonStatsSnapshot,
+  updateDaemonStatsSnapshot,
+  useDaemonStats,
+  type DaemonStatsMeta,
+} from './daemon-stats-store.js';
 import { MSG_DAEMON_ONLINE, MSG_DAEMON_OFFLINE, MSG_COMMAND_FAILED } from '@shared/ack-protocol.js';
 import { SHARE_CANCEL_FAILED_EVENT, notifyShareCancelFailure, shareCancelFailureReasonKey, takeTrackedShareCancel, type ShareCancelFailure } from './share-cancel-feedback.js';
 import {
@@ -1287,9 +1296,156 @@ export function updateServerDaemonVersion<T extends { id: string; daemonVersion?
   daemonVersion: string | null | undefined,
 ): T[] {
   if (!serverId || !daemonVersion) return servers;
-  return servers.map((server) => (
-    server.id === serverId ? { ...server, daemonVersion } : server
-  ));
+  let changed = false;
+  const next = servers.map((server) => {
+    if (server.id !== serverId || server.daemonVersion === daemonVersion) return server;
+    changed = true;
+    return { ...server, daemonVersion };
+  });
+  return changed ? next : servers;
+}
+
+interface DesktopSidebarDaemonStatsProps {
+  enabled: boolean;
+  daemonVersionForDisplay: string | null;
+  latestDaemonVersionForDisplay: string | null;
+  autoUpgradeFallback: DaemonStatsView['autoUpgrade'] | null;
+  online: boolean;
+  busySessions: number;
+  daemonUpgrading: DaemonUpgradingState | null;
+  requestState: DaemonUpgradeRequestState;
+  onUpgrade: () => void;
+  trans: (key: string, opts?: Record<string, unknown>) => string;
+}
+
+function DesktopSidebarDaemonStats({
+  enabled,
+  daemonVersionForDisplay,
+  latestDaemonVersionForDisplay,
+  autoUpgradeFallback,
+  online,
+  busySessions,
+  daemonUpgrading,
+  requestState,
+  onUpgrade,
+  trans,
+}: DesktopSidebarDaemonStatsProps) {
+  const daemonStats = useDaemonStats(enabled);
+  const effectiveVersion = daemonStats?.daemonVersion ?? daemonVersionForDisplay;
+  const effectiveLatest = daemonStats?.latestDaemonVersion ?? latestDaemonVersionForDisplay;
+  const effectiveAutoUpgrade = daemonStats?.autoUpgrade ?? autoUpgradeFallback ?? null;
+  return (
+    <div class="sidebar-stats">
+      <DaemonStatusCard
+        currentVersion={effectiveVersion}
+        latestVersion={effectiveLatest}
+        online={online}
+        busySessions={busySessions}
+        upgrading={Boolean(daemonUpgrading)}
+        requestState={requestState}
+        autoUpgrade={effectiveAutoUpgrade}
+        onUpgrade={onUpgrade}
+      />
+      {effectiveVersion && (
+        <div class="sidebar-stats-row">
+          {/* Tooltip surfaces the full version (incl. dev counter) for support. */}
+          <span style={{ color: 'var(--light-text-muted, #94a3b8)' }} title={`Daemon v${effectiveVersion}`}>
+            Daemon v{formatDaemonVersionShort(effectiveVersion)}
+          </span>
+          {daemonUpgrading && (
+            <span class="daemon-upgrading-badge" title={daemonUpgradingLabel(daemonUpgrading, trans, formatDaemonVersionShort)}>
+              <span class="daemon-upgrading-spinner" aria-hidden="true">⟳</span>
+              {daemonUpgradingLabel(daemonUpgrading, trans, formatDaemonVersionShort)}
+            </span>
+          )}
+        </div>
+      )}
+      {daemonStats && (
+        <div class="sidebar-stats-row">
+          <span style={{ color: { danger: 'var(--light-danger, #f87171)', warn: 'var(--light-warn, #fbbf24)', ok: 'var(--light-success, #4ade80)', unknown: 'var(--light-text-muted, #94a3b8)' }[cpuSeverity(daemonStats.cpu) ?? 'unknown'] }}>
+            CPU {formatCpuPercent(daemonStats.cpu)}
+          </span>
+          <span style={{ color: 'var(--light-info, #a78bfa)' }}>
+            Load {formatStatNumber(daemonStats.load1)}
+          </span>
+        </div>
+      )}
+      {daemonStats && (
+        <div class="sidebar-stats-row">
+          <span style={{ color: 'var(--light-info, #60a5fa)' }}>
+            Mem {formatMemoryCompact(daemonStats.memUsed)}/{formatMemoryCompact(daemonStats.memTotal)}
+          </span>
+          {isDaemonMainLoopBusy(daemonStats) && (
+            <span style={{ color: 'var(--light-warn, #fb923c)' }} title="Main daemon event loop is busy">
+              Busy {Math.round(daemonStats.mainEventLoopBlockedMs ?? daemonStats.mainEventLoopLagMs ?? 0)}ms
+            </span>
+          )}
+          <span style={{ color: 'var(--light-text-muted, #94a3b8)' }}>
+            {formatDaemonUptime(daemonStats.uptime)}
+          </span>
+        </div>
+      )}
+    </div>
+  );
+}
+
+interface MobileSidebarDaemonStatusProps {
+  enabled: boolean;
+  daemonVersionForDisplay: string | null;
+  latestDaemonVersionForDisplay: string | null;
+  autoUpgradeFallback: DaemonStatsView['autoUpgrade'] | null;
+  online: boolean;
+  busySessions: number;
+  daemonUpgrading: DaemonUpgradingState | null;
+  requestState: DaemonUpgradeRequestState;
+  onUpgrade: () => void;
+  trans: (key: string, opts?: Record<string, unknown>) => string;
+  watchSyncButton: ComponentChildren;
+}
+
+function MobileSidebarDaemonStatus({
+  enabled,
+  daemonVersionForDisplay,
+  latestDaemonVersionForDisplay,
+  autoUpgradeFallback,
+  online,
+  busySessions,
+  daemonUpgrading,
+  requestState,
+  onUpgrade,
+  trans,
+  watchSyncButton,
+}: MobileSidebarDaemonStatusProps) {
+  const daemonStats = useDaemonStats(enabled);
+  const effectiveVersion = daemonStats?.daemonVersion ?? daemonVersionForDisplay;
+  const effectiveLatest = daemonStats?.latestDaemonVersion ?? latestDaemonVersionForDisplay;
+  const effectiveAutoUpgrade = daemonStats?.autoUpgrade ?? autoUpgradeFallback ?? null;
+  return (
+    <div class="mobile-sidebar-daemon-status">
+      <DaemonStatusCard
+        currentVersion={effectiveVersion}
+        latestVersion={effectiveLatest}
+        online={online}
+        busySessions={busySessions}
+        upgrading={Boolean(daemonUpgrading)}
+        requestState={requestState}
+        autoUpgrade={effectiveAutoUpgrade}
+        onUpgrade={onUpgrade}
+        compact
+      />
+      <span title={effectiveVersion ? `v${effectiveVersion}` : undefined}>
+        {effectiveVersion && <span>v{formatDaemonVersionShort(effectiveVersion)}{daemonStats ? ' · ' : ''}</span>}
+        {daemonStats && <span>CPU {formatCpuPercent(daemonStats.cpu)} · Load {formatStatNumber(daemonStats.load1)}{isDaemonMainLoopBusy(daemonStats) ? ` · Busy ${Math.round(daemonStats.mainEventLoopBlockedMs ?? daemonStats.mainEventLoopLagMs ?? 0)}ms` : ''}</span>}
+      </span>
+      {daemonUpgrading && (
+        <span class="daemon-upgrading-badge" title={daemonUpgradingLabel(daemonUpgrading, trans, formatDaemonVersionShort)}>
+          <span class="daemon-upgrading-spinner" aria-hidden="true">⟳</span>
+          {daemonUpgradingLabel(daemonUpgrading, trans, formatDaemonVersionShort)}
+        </span>
+      )}
+      {watchSyncButton}
+    </div>
+  );
 }
 
 interface AuthState {
@@ -10133,7 +10289,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     }
     setShowDiscussionDialog(false);
   }, [pushDiscussionFailureToast]);
-  const [daemonStats, setDaemonStats] = useState<DaemonStatsView | null>(null);
+  const [daemonStatsMeta, setDaemonStatsMeta] = useState<DaemonStatsMeta | null>(null);
+  const resetDaemonStats = useCallback(() => {
+    setDaemonStatsSnapshot(null);
+    setDaemonStatsMeta((prev) => (prev === null ? prev : null));
+  }, []);
 
   useEffect(() => {
     if (!auth || !selectedServerId || sharedHashRestorePending) return;
@@ -10565,7 +10725,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setSessionsLoaded(false);
     setAuthoritativeMainCatalog(null);
     setSharedActiveDispatchIds(new Map());
-    setDaemonStats(null);
+    resetDaemonStats();
     setDaemonOnline(false);
     setConnected(false);
     setConnecting(false);
@@ -14158,7 +14318,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         setDaemonOnline(true);
         if (sessionListRetryRef.current) { clearTimeout(sessionListRetryRef.current); sessionListRetryRef.current = null; }
         setServers((prev) => updateServerDaemonVersion(
-          markServerDaemonActivity(prev, selectedServerId),
+          markServerDaemonActivity(prev, selectedServerId, Date.now(), SERVER_HEARTBEAT_TOUCH_MIN_INTERVAL_MS),
           selectedServerId,
           msg.daemonVersion,
         ));
@@ -15441,16 +15601,18 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       // like a stats frame, but carries no system numbers: both fold into the
       // last snapshot instead of replacing it, so nothing ever blanks or turns NaN.
       if (msg.type === DAEMON_STATS_MSG || msg.type === DAEMON_LIVENESS_MSG) {
-        setDaemonStats((prev) => (msg.type === DAEMON_STATS_MSG
+        const nextStats = updateDaemonStatsSnapshot((prev) => (msg.type === DAEMON_STATS_MSG
           ? mergeDaemonStats(prev, msg as unknown as Record<string, unknown>)
           : mergeDaemonLiveness(prev, msg as unknown as Record<string, unknown>)));
+        const nextMeta = extractDaemonStatsMeta(nextStats);
+        setDaemonStatsMeta((prev) => (sameDaemonStatsMeta(prev, nextMeta) ? prev : nextMeta));
         if (daemonOfflineGraceTimerRef.current) {
           clearTimeout(daemonOfflineGraceTimerRef.current);
           daemonOfflineGraceTimerRef.current = null;
         }
         setDaemonOnline(true);
         setServers((prev) => updateServerDaemonVersion(
-          markServerDaemonActivity(prev, selectedServerId),
+          markServerDaemonActivity(prev, selectedServerId, Date.now(), SERVER_HEARTBEAT_TOUCH_MIN_INTERVAL_MS),
           selectedServerId,
           msg.daemonVersion,
         ));
@@ -15584,7 +15746,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       setConnecting(false);
       setDaemonOnline(false);
       setLatencyMs(null);
-      setDaemonStats(null);
+      resetDaemonStats();
       if (sessionListRetryRef.current) { clearTimeout(sessionListRetryRef.current); sessionListRetryRef.current = null; }
       if (daemonOfflineGraceTimerRef.current) { clearTimeout(daemonOfflineGraceTimerRef.current); daemonOfflineGraceTimerRef.current = null; }
       for (const timer of resubscribeTimersRef.current) clearTimeout(timer);
@@ -15928,7 +16090,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setConnecting(false);
     setDaemonOnline(false);
     setLatencyMs(null);
-    setDaemonStats(null);
+    resetDaemonStats();
     clearServerTabState();
     safeLocalStorageRemoveItem('rcc_auth');
     safeLocalStorageRemoveItem('rcc_server');
@@ -16589,7 +16751,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     }
     setActiveSession(null, { remember: false, keepSubWindows: true });
     setSharedActiveDispatchIds(new Map());
-    setDaemonStats(null);
+    resetDaemonStats();
     setDaemonOnline(false);
     setConnected(false);
     setConnecting(true);
@@ -24798,8 +24960,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             return Boolean(listed && !listed.serverMissing && !listed.sessionMissing);
           }))
     : visibleMainSessions;
-  const daemonVersionForDisplay = daemonStats?.daemonVersion ?? selectedServerInfo?.daemonVersion ?? null;
-  const latestDaemonVersionForDisplay = daemonStats?.latestDaemonVersion ?? selectedServerInfo?.latestDaemonVersion ?? null;
+  const daemonVersionForDisplay = daemonStatsMeta?.daemonVersion ?? selectedServerInfo?.daemonVersion ?? null;
+  const latestDaemonVersionForDisplay = daemonStatsMeta?.latestDaemonVersion ?? selectedServerInfo?.latestDaemonVersion ?? null;
   const daemonUpgradeRequest = selectedServerId
     ? daemonUpgradeRequests[selectedServerId] ?? { phase: 'idle' as const }
     : { phase: 'idle' as const };
@@ -24809,8 +24971,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const daemonUpgradeConfirmBlocked = {
     reason: daemonUpgradeRequest.phase === 'failed' && daemonUpgradeRequest.blockedReason
       ? daemonUpgradeRequest.blockedReason
-      : (daemonStats?.autoUpgrade?.reason && isDaemonUpgradeBusyBlockReason(daemonStats.autoUpgrade.reason)
-        ? daemonStats.autoUpgrade.reason
+      : (daemonStatsMeta?.autoUpgrade?.reason && isDaemonUpgradeBusyBlockReason(daemonStatsMeta.autoUpgrade.reason)
+        ? daemonStatsMeta.autoUpgrade.reason
         : null),
     sessionNames: daemonUpgradeRequest.phase === 'failed' ? daemonUpgradeRequest.blockedSessionNames : undefined,
   };
@@ -25410,58 +25572,19 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           {renderMobileAddServerButton('sidebar-add-api-key')}
         </div>
         <div style={{ flex: 1 }} />
-        {selectedServerInfo && (connected || daemonStats || daemonVersionForDisplay) && (
-          <div class="sidebar-stats">
-            <DaemonStatusCard
-              currentVersion={daemonVersionForDisplay}
-              latestVersion={latestDaemonVersionForDisplay}
-              online={connected && daemonOnline}
-              busySessions={busyDaemonSessionCount}
-              upgrading={Boolean(daemonUpgrading)}
-              requestState={daemonUpgradeRequest}
-              autoUpgrade={daemonStats?.autoUpgrade ?? null}
-              onUpgrade={() => handleUpgradeDaemon(selectedServerInfo)}
-            />
-            {daemonVersionForDisplay && (
-              <div class="sidebar-stats-row">
-                {/* Tooltip surfaces the full version (incl. dev counter) for support. */}
-                <span style={{ color: 'var(--light-text-muted, #94a3b8)' }} title={`Daemon v${daemonVersionForDisplay}`}>
-                  Daemon v{formatDaemonVersionShort(daemonVersionForDisplay)}
-                </span>
-                {daemonUpgrading && (
-                  <span class="daemon-upgrading-badge" title={daemonUpgradingLabel(daemonUpgrading, trans, formatDaemonVersionShort)}>
-                    <span class="daemon-upgrading-spinner" aria-hidden="true">⟳</span>
-                    {daemonUpgradingLabel(daemonUpgrading, trans, formatDaemonVersionShort)}
-                  </span>
-                )}
-              </div>
-            )}
-            {daemonStats && (
-              <div class="sidebar-stats-row">
-                <span style={{ color: { danger: 'var(--light-danger, #f87171)', warn: 'var(--light-warn, #fbbf24)', ok: 'var(--light-success, #4ade80)', unknown: 'var(--light-text-muted, #94a3b8)' }[cpuSeverity(daemonStats.cpu) ?? 'unknown'] }}>
-                  CPU {formatCpuPercent(daemonStats.cpu)}
-                </span>
-                <span style={{ color: 'var(--light-info, #a78bfa)' }}>
-                  Load {formatStatNumber(daemonStats.load1)}
-                </span>
-              </div>
-            )}
-            {daemonStats && (
-              <div class="sidebar-stats-row">
-                <span style={{ color: 'var(--light-info, #60a5fa)' }}>
-                  Mem {formatMemoryCompact(daemonStats.memUsed)}/{formatMemoryCompact(daemonStats.memTotal)}
-                </span>
-                {isDaemonMainLoopBusy(daemonStats) && (
-                  <span style={{ color: 'var(--light-warn, #fb923c)' }} title="Main daemon event loop is busy">
-                    Busy {Math.round(daemonStats.mainEventLoopBlockedMs ?? daemonStats.mainEventLoopLagMs ?? 0)}ms
-                  </span>
-                )}
-                <span style={{ color: 'var(--light-text-muted, #94a3b8)' }}>
-                  {formatDaemonUptime(daemonStats.uptime)}
-                </span>
-              </div>
-            )}
-          </div>
+        {selectedServerInfo && (connected || daemonStatsMeta?.hasStats || daemonVersionForDisplay) && (
+          <DesktopSidebarDaemonStats
+            enabled={!isMobile}
+            daemonVersionForDisplay={daemonVersionForDisplay}
+            latestDaemonVersionForDisplay={latestDaemonVersionForDisplay}
+            autoUpgradeFallback={daemonStatsMeta?.autoUpgrade ?? null}
+            online={connected && daemonOnline}
+            busySessions={busyDaemonSessionCount}
+            daemonUpgrading={daemonUpgrading}
+            requestState={daemonUpgradeRequest}
+            onUpgrade={() => handleUpgradeDaemon(selectedServerInfo)}
+            trans={trans}
+          />
         )}
         <div style={{ padding: '12px 16px', borderTop: '1px solid var(--light-border, #334155)' }}>
           <div style={{ fontSize: 10, color: 'var(--light-text-muted, #475569)', marginBottom: 8, textAlign: 'center' }}>
@@ -26663,32 +26786,21 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             </div>
             {/* Footer */}
             <div class="mobile-sidebar-footer">
-              {selectedServerId && selectedServerInfo && (connected || daemonStats || daemonVersionForDisplay) && (
-                <div class="mobile-sidebar-daemon-status">
-                  <DaemonStatusCard
-                    currentVersion={daemonVersionForDisplay}
-                    latestVersion={latestDaemonVersionForDisplay}
-                    online={connected && daemonOnline}
-                    busySessions={busyDaemonSessionCount}
-                    upgrading={Boolean(daemonUpgrading)}
-                    requestState={daemonUpgradeRequest}
-                    autoUpgrade={daemonStats?.autoUpgrade ?? null}
-                    onUpgrade={() => handleUpgradeDaemon(selectedServerInfo)}
-                    compact
-                  />
-                  <span title={daemonVersionForDisplay ? `v${daemonVersionForDisplay}` : undefined}>
-                    {daemonVersionForDisplay && <span>v{formatDaemonVersionShort(daemonVersionForDisplay)}{daemonStats ? ' · ' : ''}</span>}
-                    {daemonStats && <span>CPU {formatCpuPercent(daemonStats.cpu)} · Load {formatStatNumber(daemonStats.load1)}{isDaemonMainLoopBusy(daemonStats) ? ` · Busy ${Math.round(daemonStats.mainEventLoopBlockedMs ?? daemonStats.mainEventLoopLagMs ?? 0)}ms` : ''}</span>}
-                  </span>
-                  {daemonUpgrading && (
-                    <span class="daemon-upgrading-badge" title={daemonUpgradingLabel(daemonUpgrading, trans, formatDaemonVersionShort)}>
-                      <span class="daemon-upgrading-spinner" aria-hidden="true">⟳</span>
-                      {daemonUpgradingLabel(daemonUpgrading, trans, formatDaemonVersionShort)}
-                    </span>
-                  )}
-                  {isNative()
+              {selectedServerId && selectedServerInfo && (connected || daemonStatsMeta?.hasStats || daemonVersionForDisplay) && (
+                <MobileSidebarDaemonStatus
+                  enabled={mobileSidebarOpen}
+                  daemonVersionForDisplay={daemonVersionForDisplay}
+                  latestDaemonVersionForDisplay={latestDaemonVersionForDisplay}
+                  autoUpgradeFallback={daemonStatsMeta?.autoUpgrade ?? null}
+                  online={connected && daemonOnline}
+                  busySessions={busyDaemonSessionCount}
+                  daemonUpgrading={daemonUpgrading}
+                  requestState={daemonUpgradeRequest}
+                  onUpgrade={() => handleUpgradeDaemon(selectedServerInfo)}
+                  trans={trans}
+                  watchSyncButton={(isNative()
                     && (globalThis as { Capacitor?: { getPlatform?: () => string } }).Capacitor?.getPlatform?.() === 'ios'
-                    && !isNativeMacDesktop() && (
+                    && !isNativeMacDesktop()) ? (
                     <button
                       type="button"
                       class="mobile-sidebar-watch-sync"
@@ -26708,8 +26820,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                         }
                       }}
                     >⌚</button>
-                  )}
-                </div>
+                  ) : null}
+                />
               )}
               <div style={{ marginBottom: 8 }}>
                 <AccountSwitcher
