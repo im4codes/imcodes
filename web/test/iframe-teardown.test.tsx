@@ -2,7 +2,12 @@
 import { h } from 'preact';
 import { act, cleanup, render } from '@testing-library/preact';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { teardownHostIframes, teardownIframeElement } from '../src/util/iframe-teardown.js';
+import {
+  teardownHostIframes,
+  teardownIframeElement,
+  useHostIframesTeardownRef,
+  useIframeTeardownRef,
+} from '../src/util/iframe-teardown.js';
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({ t: (key: string) => key }),
@@ -14,7 +19,25 @@ vi.mock('../src/components/floating-panel-context.js', () => ({
 
 import { HtmlSafePreview } from '../src/components/HtmlSafePreview.js';
 
-describe('iframe teardown helper & preview cleanup', () => {
+function spySrcConnectedOnBlank(frame: HTMLIFrameElement): boolean[] {
+  const connectedStates: boolean[] = [];
+  const origDesc = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, 'src')!;
+  Object.defineProperty(frame, 'src', {
+    configurable: true,
+    get() {
+      return origDesc.get!.call(this);
+    },
+    set(value: string) {
+      if (value === 'about:blank') {
+        connectedStates.push(this.isConnected);
+      }
+      origDesc.set!.call(this, value);
+    },
+  });
+  return connectedStates;
+}
+
+describe('iframe teardown helper & pre-detach cleanup', () => {
   afterEach(() => {
     cleanup();
     vi.restoreAllMocks();
@@ -35,7 +58,6 @@ describe('iframe teardown helper & preview cleanup', () => {
     expect(replaceSpy).toHaveBeenCalledWith('about:blank');
     expect(iframe.getAttribute('src')).toBe('about:blank');
 
-    // Cross-origin frame whose contentWindow.location.replace throws must still blank src.
     const crossOriginFrame = document.createElement('iframe');
     crossOriginFrame.setAttribute('srcdoc', '<p>x</p>');
     Object.defineProperty(crossOriginFrame, 'contentWindow', {
@@ -76,37 +98,75 @@ describe('iframe teardown helper & preview cleanup', () => {
     expect(teardownHostIframes(null)).toBe(0);
   });
 
-  it('tears down HtmlSafePreview iframe on offload, identity switch, and unmount', () => {
+  it('tears down HtmlSafePreview iframe WHILE isConnected === true on offload, identity switch, and unmount', () => {
     const { container, rerender, unmount } = render(
       <HtmlSafePreview path="/a.html" content="<h1>A</h1>" offloaded={false} />,
     );
     const frameA = container.querySelector('iframe.html-safe-preview-frame') as HTMLIFrameElement;
     expect(frameA).toBeTruthy();
-    expect(frameA.hasAttribute('srcdoc')).toBe(true);
+    const frameAConnected = spySrcConnectedOnBlank(frameA);
 
-    // Offload tears down frameA cleanly before unmount.
     act(() => {
       rerender(<HtmlSafePreview path="/a.html" content="<h1>A</h1>" offloaded={true} />);
     });
+    expect(frameAConnected).toEqual([true]);
     expect(frameA.hasAttribute('srcdoc')).toBe(false);
     expect(frameA.getAttribute('src')).toBe('about:blank');
 
-    // Restore then switch file identity -> old frame torn down.
+    // Restored frame keeps fresh srcdoc; switching identity tears down frameA2 while connected.
     act(() => {
       rerender(<HtmlSafePreview path="/a.html" content="<h1>A</h1>" offloaded={false} />);
     });
     const frameA2 = container.querySelector('iframe.html-safe-preview-frame') as HTMLIFrameElement;
-    expect(frameA2).toBeTruthy();
+    expect(frameA2.hasAttribute('srcdoc')).toBe(true);
+    const frameA2Connected = spySrcConnectedOnBlank(frameA2);
+
     act(() => {
       rerender(<HtmlSafePreview path="/b.html" content="<h1>B</h1>" offloaded={false} />);
     });
+    expect(frameA2Connected).toEqual([true]);
     expect(frameA2.hasAttribute('srcdoc')).toBe(false);
-    expect(frameA2.getAttribute('src')).toBe('about:blank');
 
     const frameB = container.querySelector('iframe.html-safe-preview-frame') as HTMLIFrameElement;
-    expect(frameB).toBeTruthy();
+    const frameBConnected = spySrcConnectedOnBlank(frameB);
     unmount();
+    expect(frameBConnected).toEqual([true]);
     expect(frameB.hasAttribute('srcdoc')).toBe(false);
-    expect(frameB.getAttribute('src')).toBe('about:blank');
+  });
+
+  it('tears down imperative host iframes (ONLYOFFICE pattern) and direct iframe refs synchronously BEFORE detach', () => {
+    function Harness({ show, modeKey }: { show: boolean; modeKey: string }) {
+      const hostRef = useHostIframesTeardownRef();
+      const frameRef = useIframeTeardownRef();
+      if (!show) return null;
+      return (
+        <div>
+          <div ref={hostRef} data-testid="host" />
+          <iframe key={modeKey} ref={frameRef} data-testid="direct" src="https://local.test/app" />
+        </div>
+      );
+    }
+
+    const { container, rerender, unmount } = render(<Harness show modeKey="k1" />);
+    const host = container.querySelector('[data-testid="host"]')!;
+    const injected = document.createElement('iframe');
+    injected.setAttribute('src', 'https://oo.test/editor');
+    host.appendChild(injected);
+    const direct = container.querySelector('[data-testid="direct"]') as HTMLIFrameElement;
+
+    const injectedConnected = spySrcConnectedOnBlank(injected);
+    const directConnected = spySrcConnectedOnBlank(direct);
+
+    // Key change tears down old direct frame while still connected.
+    act(() => {
+      rerender(<Harness show modeKey="k2" />);
+    });
+    expect(directConnected).toEqual([true]);
+
+    const direct2 = container.querySelector('[data-testid="direct"]') as HTMLIFrameElement;
+    const direct2Connected = spySrcConnectedOnBlank(direct2);
+    unmount();
+    expect(injectedConnected).toEqual([true]);
+    expect(direct2Connected).toEqual([true]);
   });
 });

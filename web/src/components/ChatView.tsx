@@ -10304,6 +10304,12 @@ function LiveToolActivityDuration({
   );
 }
 
+let toolActivitySummaryRenderProbe: (() => void) | null = null;
+/** Test-only hook for asserting ToolActivitySummary does not re-render on 1Hz timer ticks. */
+export function __setToolActivitySummaryRenderProbeForTests(probe: (() => void) | null): void {
+  toolActivitySummaryRenderProbe = probe;
+}
+
 /** One-line live tool telemetry for Simple view; expands details on demand. */
 function ToolActivitySummary({
   events,
@@ -10340,6 +10346,7 @@ function ToolActivitySummary({
 }) {
   const { t, i18n } = useTranslation();
   const locale = resolveI18nLocale(i18n);
+  toolActivitySummaryRenderProbe?.();
   const [expanded, setExpanded] = useState(false);
   // Anchor rect, not a boolean: the peek is portalled out of the scroller, so it
   // needs the chip's viewport position. Re-measured on every open so scrolling

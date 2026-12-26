@@ -1,3 +1,5 @@
+import { useCallback, useRef } from 'preact/hooks';
+
 /**
  * Explicitly clears iframe document state before DOM removal or editor destroy
  * so WebKit releases JS heaps and page caches immediately instead of pinning
@@ -40,4 +42,42 @@ export function teardownHostIframes(host: ParentNode | null | undefined): number
     teardownIframeElement(frames[i] as HTMLIFrameElement);
   }
   return frames.length;
+}
+
+/**
+ * Callback ref that tears down an `<iframe>` synchronously inside Preact's
+ * `unmount()` hook BEFORE `removeNode()` detaches it (`isConnected === true`),
+ * covering offload, key replacement, and parent unmount alike.
+ */
+export function useIframeTeardownRef(
+  externalRef?: { current: HTMLIFrameElement | null },
+): (el: HTMLIFrameElement | null) => void {
+  const prevRef = useRef<HTMLIFrameElement | null>(null);
+  return useCallback((el: HTMLIFrameElement | null) => {
+    const prev = prevRef.current;
+    if (prev && prev !== el) {
+      teardownIframeElement(prev);
+    }
+    prevRef.current = el;
+    if (externalRef) externalRef.current = el;
+  }, [externalRef]);
+}
+
+/**
+ * Callback ref for imperative editor hosts (e.g. ONLYOFFICE) that tears down
+ * all descendant iframes synchronously inside Preact's `unmount()` hook BEFORE
+ * child unmounts and `removeNode()` detach the host (`isConnected === true`).
+ */
+export function useHostIframesTeardownRef(
+  externalRef?: { current: HTMLDivElement | null },
+): (el: HTMLDivElement | null) => void {
+  const prevRef = useRef<HTMLDivElement | null>(null);
+  return useCallback((el: HTMLDivElement | null) => {
+    const prev = prevRef.current;
+    if (prev && prev !== el) {
+      teardownHostIframes(prev);
+    }
+    prevRef.current = el;
+    if (externalRef) externalRef.current = el;
+  }, [externalRef]);
 }

@@ -19,7 +19,7 @@ import {
   type OpenedLocalTcpTunnel,
 } from '../local-tcp-tunnel.js';
 import { useLocalPreviewInputHistory } from '../hooks/useLocalPreviewInputHistory.js';
-import { teardownIframeElement } from '../util/iframe-teardown.js';
+import { useIframeTeardownRef } from '../util/iframe-teardown.js';
 import { useFloatingPanelMinimized } from './floating-panel-context.js';
 
 interface Props {
@@ -208,6 +208,7 @@ export function LocalWebPreviewPanel({ serverId, port, path, launchToken, onDraf
   const lastAppliedPathPropRef = useRef<string | undefined>(path);
   const mountedRef = useRef(true);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const iframeTeardownRef = useIframeTeardownRef(iframeRef);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -221,15 +222,6 @@ export function LocalWebPreviewPanel({ serverId, port, path, launchToken, onDraf
       setIframeLoaded(false);
     }
   }, [isOffloaded]);
-
-  const activeTunnelId = preview?.tunnelId ?? null;
-  useEffect(() => {
-    if (!activeTunnelId || isOffloaded) return;
-    const frame = iframeRef.current;
-    return () => {
-      teardownIframeElement(frame);
-    };
-  }, [activeTunnelId, reloadNonce, isOffloaded]);
 
   useEffect(() => {
     if (port === undefined) return;
@@ -683,7 +675,7 @@ export function LocalWebPreviewPanel({ serverId, port, path, launchToken, onDraf
         {preview && !isOffloaded ? (
           <iframe
             key={`${preview.tunnelId}:${reloadNonce}`}
-            ref={iframeRef}
+            ref={iframeTeardownRef}
             src={preview.previewUrl}
             title={t('localWebPreview.title')}
             referrerPolicy="no-referrer"

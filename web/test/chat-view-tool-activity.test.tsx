@@ -52,7 +52,7 @@ vi.mock('../src/hooks/usePref.js', () => ({
   }),
 }));
 
-import { ChatView, formatChatDateTime, __ToolActivityPeekForTests } from '../src/components/ChatView.js';
+import { ChatView, formatChatDateTime, __ToolActivityPeekForTests, __setToolActivitySummaryRenderProbeForTests } from '../src/components/ChatView.js';
 import type { TimelineEvent } from '../src/ws-client.js';
 
 function makeEvent(
@@ -1312,6 +1312,10 @@ describe('ChatView compact tool activity', () => {
 
   it('ticks running tool elapsed duration strictly inside LiveToolActivityDuration without mutating or re-rendering ToolActivitySummary siblings', async () => {
     vi.useFakeTimers();
+    let summaryRenderCount = 0;
+    __setToolActivitySummaryRenderProbeForTests(() => {
+      summaryRenderCount += 1;
+    });
     try {
       const startTs = new Date(2026, 10, 14, 12, 30, 0).getTime();
       vi.setSystemTime(startTs + 10_000);
@@ -1335,6 +1339,7 @@ describe('ChatView compact tool activity', () => {
         vi.advanceTimersByTime(2_000);
       });
       expect(timeEl.textContent).toBe('12s');
+      const rendersBeforeTicks = summaryRenderCount;
       observer.observe(wrap, { childList: true, characterData: true, attributes: true, subtree: true });
       observer.takeRecords();
 
@@ -1347,6 +1352,8 @@ describe('ChatView compact tool activity', () => {
       const allMutations = [...mutations, ...drained];
 
       expect(timeEl.textContent).toBe('15s');
+      // Parent ToolActivitySummary MUST NOT re-render during 3 consecutive 1Hz ticks.
+      expect(summaryRenderCount).toBe(rendersBeforeTicks);
       expect(allMutations.length).toBeGreaterThan(0);
       // Every mutation during 1Hz ticks must be contained inside .chat-tool-activity-time.
       for (const rec of allMutations) {
@@ -1356,6 +1363,7 @@ describe('ChatView compact tool activity', () => {
       expect(container.querySelector('.chat-tool-activity-live')).toBe(liveRegion);
       expect(container.querySelector('.chat-tool-activity-stat')).toBe(statEl);
     } finally {
+      __setToolActivitySummaryRenderProbeForTests(null);
       vi.useRealTimers();
     }
   });

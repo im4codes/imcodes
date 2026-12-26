@@ -29,7 +29,7 @@ import { useCloudDocsZoomGuardRef } from '../hooks/useCloudDocsZoomGuardRef.js';
 import { HTML_PREVIEW_SANDBOX } from '@shared/html-preview.js';
 import { normalizeOnlyOfficeClientEditorConfig } from '@shared/onlyoffice-service.js';
 import { createSafeHtmlPreviewDocument } from '../util/html-safe-preview.js';
-import { teardownHostIframes, teardownIframeElement } from '../util/iframe-teardown.js';
+import { teardownHostIframes, teardownIframeElement, useHostIframesTeardownRef, useIframeTeardownRef } from '../util/iframe-teardown.js';
 import { useFloatingPanelMinimized } from './floating-panel-context.js';
 
 export { loadOnlyOfficeScript };
@@ -438,15 +438,7 @@ function normalizeDocxRasterImageSrc(src: string): string {
 function DocxPreview({ data, offloaded }: { data: ArrayBuffer; offloaded?: boolean }) {
   const [srcDoc, setSrcDoc] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const iframeRef = useRef<HTMLIFrameElement | null>(null);
-
-  useEffect(() => {
-    if (offloaded || !srcDoc) return;
-    const frame = iframeRef.current;
-    return () => {
-      teardownIframeElement(frame);
-    };
-  }, [offloaded, srcDoc]);
+  const iframeTeardownRef = useIframeTeardownRef();
 
   useEffect(() => {
     let cancelled = false;
@@ -513,7 +505,7 @@ function DocxPreview({ data, offloaded }: { data: ArrayBuffer; offloaded?: boole
   }
   return (
     <iframe
-      ref={iframeRef}
+      ref={iframeTeardownRef}
       data-testid="docx-preview-frame"
       title="DOCX Preview"
       sandbox={HTML_PREVIEW_SANDBOX}
@@ -801,8 +793,10 @@ function OnlyOfficeEditorSlot({
   const holderIdRef = useRef(`onlyoffice-editor-${Math.random().toString(36).slice(2, 10)}`);
   const collaboraFrameNameRef = useRef(`collabora-frame-${Math.random().toString(36).slice(2, 10)}`);
   const collaboraIframeRef = useRef<HTMLIFrameElement>(null);
+  const collaboraIframeTeardownRef = useIframeTeardownRef(collaboraIframeRef);
   const collaboraFormRef = useRef<HTMLFormElement>(null);
   const slotRootRef = useRef<HTMLDivElement | null>(null);
+  const slotRootTeardownRef = useHostIframesTeardownRef(slotRootRef);
   const editorInstanceRef = useRef<{ destroyEditor?: () => void } | null>(null);
   const editorGenerationRef = useRef(0);
   const isActiveRef = useRef(isActive);
@@ -1975,7 +1969,7 @@ function OnlyOfficeEditorSlot({
 
   return (
     <div
-      ref={slotRootRef}
+      ref={slotRootTeardownRef}
       className={`office-preview-editor-slot${isActive ? ' is-active' : ' is-staging'}`}
       data-testid={isActive ? 'office-preview-slot-active' : 'office-preview-slot-staging'}
       aria-hidden={isActive ? undefined : 'true'}
@@ -1992,7 +1986,7 @@ function OnlyOfficeEditorSlot({
       {isCollabora && ooConfig.collaboraUrl && ooConfig.wopiAccessToken ? (
         <div style={{ width: '100%', height: '100%' }}>
           <iframe
-            ref={collaboraIframeRef}
+            ref={collaboraIframeTeardownRef}
             name={collaboraFrameNameRef.current}
             title={t('office_preview.collabora_frame_title', 'Collabora Document Editor')}
             data-testid={isActive ? 'collabora-wopi-iframe' : 'collabora-wopi-iframe-staging'}

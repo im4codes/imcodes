@@ -732,7 +732,7 @@ describe('iOS WKWebView render & animation isolation guard', () => {
     ] as const) {
       const code = stripJsComments(src);
       expect(code, `${name} must import iframe-teardown`).toMatch(/from\s+['"]\.\.\/util\/iframe-teardown\.js['"]/);
-      expect(code, `${name} must invoke teardownIframeElement or teardownHostIframes`).toMatch(/\b(?:teardownIframeElement|teardownHostIframes)\s*\(/);
+      expect(code, `${name} must wire pre-detach teardown ref or host teardown`).toMatch(/\b(?:useIframeTeardownRef|useHostIframesTeardownRef|teardownIframeElement|teardownHostIframes)\s*\(/);
     }
     const officeCode = stripJsComments(OFFICE_PREVIEW_TSX);
     const destroyIdx = officeCode.indexOf('editorInstanceRef.current.destroyEditor();');
@@ -756,6 +756,13 @@ describe('iOS WKWebView render & animation isolation guard', () => {
     expect(getDeclarationValues(toolTimeBodies, 'font-variant-numeric').some((v) => /\btabular-nums\b/i.test(v))).toBe(true);
     expect(getDeclarationValues(toolTimeBodies, 'width').some((v) => (parseLengthInEm(v) ?? 0) >= 4.5)).toBe(true);
     expect(getDeclarationValues(toolTimeBodies, 'height').some((v) => (parseLengthInEm(v) ?? 0) >= 1.1)).toBe(true);
+
+    const peekDurationBodies = findRuleBodies(blocks, '.chat-tool-peek-duration');
+    expect(getDeclarationValues(peekDurationBodies, 'contain').some(isStrictContain)).toBe(true);
+    expect(getDeclarationValues(peekDurationBodies, 'transform').some((v) => /translateZ\s*\(\s*0(?:px)?\s*\)|translate3d\s*\(/i.test(v))).toBe(true);
+    expect(getDeclarationValues(peekDurationBodies, 'font-variant-numeric').some((v) => /\btabular-nums\b/i.test(v))).toBe(true);
+    expect(getDeclarationValues(peekDurationBodies, 'width').some((v) => (parseLengthInEm(v) ?? 0) >= 4.5)).toBe(true);
+    expect(getDeclarationValues(peekDurationBodies, 'height').some((v) => (parseLengthInEm(v) ?? 0) >= 1.1)).toBe(true);
 
     // 3. .daemon-stats-inline strict containment (with responsive explicit sizing)
     const daemonStatsBodies = findRuleBodies(blocks, '.daemon-stats-inline');

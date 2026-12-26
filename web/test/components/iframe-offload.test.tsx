@@ -142,6 +142,24 @@ describe('FloatingPanel minimize iframe offload & fast resume', () => {
     expect(view.container.querySelector('iframe.html-safe-preview-frame')).not.toBeNull();
   });
 
+function spyIframeBlankConnected(frame: HTMLIFrameElement): boolean[] {
+  const connectedOnBlank: boolean[] = [];
+  const origDesc = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, 'src')!;
+  Object.defineProperty(frame, 'src', {
+    configurable: true,
+    get() {
+      return origDesc.get!.call(this);
+    },
+    set(value: string) {
+      if (value === 'about:blank') {
+        connectedOnBlank.push(this.isConnected);
+      }
+      origDesc.set!.call(this, value);
+    },
+  });
+  return connectedOnBlank;
+}
+
   it('offloads HtmlSafePreview iframe on minimize and remounts cached srcDoc without re-sanitizing', async () => {
     const { FloatingPanel } = await import('../../src/components/FloatingPanel.js');
     const { HtmlSafePreview } = await import('../../src/components/HtmlSafePreview.js');
@@ -155,14 +173,16 @@ describe('FloatingPanel minimize iframe offload & fast resume', () => {
     const iframe = view.container.querySelector('iframe.html-safe-preview-frame') as HTMLIFrameElement | null;
     expect(iframe).not.toBeNull();
     const initialSrcDoc = iframe?.getAttribute('srcdoc');
+    const htmlConnected = spyIframeBlankConnected(iframe!);
     expect(mocks.createSafeHtmlPreviewDocument).toHaveBeenCalledTimes(1);
 
-    // Minimize -> iframe unmounted, zero re-sanitization
+    // Minimize -> iframe blanked while still connected, then unmounted, zero re-sanitization
     view.rerender(
       <FloatingPanel id="html-win" title="demo.html" onClose={() => {}} minimized={true}>
         <HtmlSafePreview path="/demo.html" content="<h1>Hello</h1>" />
       </FloatingPanel>,
     );
+    expect(htmlConnected).toEqual([true]);
     expect(view.container.querySelector('iframe.html-safe-preview-frame')).toBeNull();
     expect(view.getByTestId('html-safe-preview-offloaded')).not.toBeNull();
     expect(mocks.createSafeHtmlPreviewDocument).toHaveBeenCalledTimes(1);
@@ -195,14 +215,16 @@ describe('FloatingPanel minimize iframe offload & fast resume', () => {
       return el as HTMLIFrameElement;
     });
     expect(frame.getAttribute('src')).toBe('http://127.0.0.1:45123/dashboard');
+    const localConnected = spyIframeBlankConnected(frame);
     expect(mocks.openLocalTcpTunnel).toHaveBeenCalledTimes(1);
 
-    // Minimize -> iframe removed, tunnel stays open
+    // Minimize -> iframe blanked while still connected, then removed, tunnel stays open
     view.rerender(
       <FloatingPanel id="local-web" title="Local Preview" onClose={() => {}} minimized={true}>
         <LocalWebPreviewPanel serverId="srv-1" port={3000} path="/dashboard" launchToken={1} />
       </FloatingPanel>,
     );
+    expect(localConnected).toEqual([true]);
     expect(view.container.querySelector('iframe')).toBeNull();
     expect(view.getByTestId('local-web-preview-offloaded')).not.toBeNull();
     expect(mocks.closeLocalTcpTunnel).not.toHaveBeenCalled();
@@ -279,7 +301,24 @@ describe('FloatingPanel minimize iframe offload & fast resume', () => {
     );
 
     await waitFor(() => expect(createdConfigs).toHaveLength(1));
-    expect(view.getByTestId('onlyoffice-editor-holder')).not.toBeNull();
+    const ooHolder = view.getByTestId('onlyoffice-editor-holder');
+    const ooFrame = document.createElement('iframe');
+    ooFrame.setAttribute('src', 'https://docs.example.com/onlyoffice/frame');
+    ooHolder.appendChild(ooFrame);
+    const ooEvents: string[] = [];
+    const ooConnected = spyIframeBlankConnected(ooFrame);
+    const origSet = Object.getOwnPropertyDescriptor(ooFrame, 'src')!.set!;
+    Object.defineProperty(ooFrame, 'src', {
+      configurable: true,
+      get: () => ooFrame.getAttribute('src') ?? '',
+      set(v: string) {
+        if (v === 'about:blank') ooEvents.push('blank');
+        origSet.call(this, v);
+      },
+    });
+    destroySpy.mockImplementationOnce(() => {
+      ooEvents.push('destroy');
+    });
     expect(configFetches).toBe(1);
     mocks.cloudDocSubHandlers.get('cdoc_oo')?.({
       type: GLOBAL_TASK_MODE_MSG.DOC_SUBSCRIBE_ACK,
@@ -289,7 +328,7 @@ describe('FloatingPanel minimize iframe offload & fast resume', () => {
     });
     await new Promise((r) => setTimeout(r, 10));
 
-    // Minimize -> destroys DocEditor and unmounts holder while keeping config cached
+    // Minimize -> blanks ONLYOFFICE iframe while connected BEFORE destroyEditor(), keeps config cached
     view.rerender(
       <FloatingPanel id="cloud-docs" title="Spec.docx" onClose={() => {}} minimized={true}>
         <OfficePreview
@@ -299,6 +338,10 @@ describe('FloatingPanel minimize iframe offload & fast resume', () => {
         />
       </FloatingPanel>,
     );
+    expect(ooConnected.length).toBeGreaterThanOrEqual(1);
+    expect(ooConnected.every(Boolean)).toBe(true);
+    expect(ooEvents[0]).toBe('blank');
+    expect(ooEvents).toContain('destroy');
     expect(destroySpy).toHaveBeenCalledTimes(1);
     expect(view.queryByTestId('onlyoffice-editor-holder')).toBeNull();
     expect(view.getByTestId('office-preview-offloaded')).not.toBeNull();
@@ -426,6 +469,7 @@ describe('FloatingPanel minimize iframe offload & fast resume', () => {
     const view = render(renderPanel(false));
 
     const iframe = await waitFor(() => view.getByTestId('collabora-wopi-iframe') as HTMLIFrameElement);
+    const collaboraConnected = spyIframeBlankConnected(iframe);
     await waitFor(() => expect(submitSpy).toHaveBeenCalledTimes(1));
     const fakeWindow = { postMessage: postMessageSpy } as unknown as Window;
     Object.defineProperty(iframe, 'contentWindow', { configurable: true, value: fakeWindow });
@@ -510,6 +554,7 @@ describe('FloatingPanel minimize iframe offload & fast resume', () => {
       },
     }));
     await waitFor(() => expect(view.queryByTestId('collabora-wopi-iframe')).toBeNull());
+    expect(collaboraConnected[0]).toBe(true);
     expect(view.getByTestId('office-preview-offloaded')).not.toBeNull();
 
     // 5. Restore with valid token -> zero config refetch, mounts new iframe, sends imcodes_restore_viewport on ready
@@ -598,6 +643,7 @@ describe('FloatingPanel minimize iframe offload & fast resume', () => {
 
     const view = render(renderPanel(false));
     const iframe = await waitFor(() => view.getByTestId('collabora-wopi-iframe') as HTMLIFrameElement);
+    const collaboraConnected = spyIframeBlankConnected(iframe);
     await waitFor(() => expect(submitSpy).toHaveBeenCalledTimes(1));
     const fakeWindow = { postMessage: postMessageSpy } as unknown as Window;
     Object.defineProperty(iframe, 'contentWindow', { configurable: true, value: fakeWindow });
@@ -638,6 +684,7 @@ describe('FloatingPanel minimize iframe offload & fast resume', () => {
       }),
     }));
     await waitFor(() => expect(view.queryByTestId('collabora-wopi-iframe')).toBeNull());
+    expect(collaboraConnected[0]).toBe(true);
     expect(view.getByTestId('office-preview-offloaded')).not.toBeNull();
   });
 
@@ -1419,9 +1466,10 @@ describe('FloatingPanel minimize iframe offload & fast resume', () => {
 
     const frame = await waitFor(() => view.getByTestId('docx-preview-frame') as HTMLIFrameElement);
     const initialSrcDoc = frame.getAttribute('srcdoc');
+    const docxConnected = spyIframeBlankConnected(frame);
     expect(mocks.docxRenderAsync).toHaveBeenCalledTimes(1);
 
-    // Minimize -> iframe removed, cached srcDoc preserved
+    // Minimize -> iframe blanked while connected, then removed, cached srcDoc preserved
     view.rerender(
       <FloatingPanel id="file-docx" title="Local.docx" onClose={() => {}} minimized={true}>
         <OfficePreview
@@ -1431,6 +1479,7 @@ describe('FloatingPanel minimize iframe offload & fast resume', () => {
         />
       </FloatingPanel>,
     );
+    expect(docxConnected).toEqual([true]);
     expect(view.queryByTestId('docx-preview-frame')).toBeNull();
     expect(view.getByTestId('docx-preview-offloaded')).not.toBeNull();
     expect(mocks.docxRenderAsync).toHaveBeenCalledTimes(1);
