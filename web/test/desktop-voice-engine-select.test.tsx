@@ -46,15 +46,19 @@ vi.mock('../src/remote-voice-client.js', async (importOriginal) => {
 });
 
 const voicePrewarmSpy = vi.fn(async () => {});
-const voiceStartSpy = vi.fn(async () => true);
-const voiceStopSpy = vi.fn(async () => {});
+let lastVoiceOnResult: ((text: string, isFinal: boolean) => void) | null = null;
+const voiceStartSpy = vi.fn(async (onResult?: (text: string, isFinal: boolean) => void) => {
+  lastVoiceOnResult = onResult ?? null;
+  return true;
+});
+const voiceStopSpy = vi.fn<(opts?: { abort?: boolean }) => Promise<void>>(async () => {});
 vi.mock('../src/components/VoiceInput.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/components/VoiceInput.js')>();
   return {
     ...actual,
     isAvailable: () => true,
     prewarm: () => voicePrewarmSpy(),
-    startListening: () => voiceStartSpy(),
+    startListening: (onResult?: (text: string, isFinal: boolean) => void) => voiceStartSpy(onResult),
     stopListening: (opts?: { abort?: boolean }) => voiceStopSpy(opts),
   };
 });
@@ -114,6 +118,8 @@ describe('SessionControls desktop voice engine switcher', () => {
     voicePrewarmSpy.mockClear();
     voiceStartSpy.mockClear();
     voiceStopSpy.mockClear();
+    voiceStopSpy.mockImplementation(async () => {});
+    lastVoiceOnResult = null;
     vi.stubGlobal('__IMCODES_PC_APP__', {
       isElectron: true,
       platform: 'darwin',
@@ -242,5 +248,78 @@ describe('SessionControls desktop voice engine switcher', () => {
       expect(voiceStartSpy).toHaveBeenCalledTimes(1);
     });
     expect(input.textContent).toBe('keep draft text');
+  });
+
+  it('restarts exactly once with the final engine when switching twice while stopListening is pending and keeps trailing text', async () => {
+    mockVoiceState.providers = [
+      {
+        deviceId: 'prov-a',
+        displayName: 'Provider A',
+        model: 'whisper-1',
+        modelLabel: 'Whisper',
+        ready: true,
+        busy: false,
+        shareScope: 'server',
+        providerKind: 'http_asr',
+        isOwnDevice: false,
+      },
+      {
+        deviceId: 'prov-b',
+        displayName: 'Provider B',
+        model: 'whisper-1',
+        modelLabel: 'Whisper',
+        ready: true,
+        busy: false,
+        shareScope: 'server',
+        providerKind: 'http_asr',
+        isOwnDevice: false,
+      },
+    ];
+    let resolveDeferredStop!: () => void;
+    voiceStopSpy.mockImplementation(() => new Promise<void>((res) => {
+      resolveDeferredStop = res;
+    }));
+
+    const { container, getByRole, getByTestId } = renderDesktopControls();
+    const input = getByRole('textbox') as HTMLDivElement;
+    input.textContent = 'draft: ';
+    fireEvent.focus(input);
+    const sel = window.getSelection();
+    const r = document.createRange();
+    r.selectNodeContents(input);
+    r.collapse(false);
+    sel?.removeAllRanges();
+    sel?.addRange(r);
+    fireEvent.input(input);
+
+    const micBtn = container.querySelector('button[data-voice-trigger="desktop"]') as HTMLElement;
+    fireEvent.click(micBtn);
+    await waitFor(() => expect(voiceStartSpy).toHaveBeenCalledTimes(1));
+
+    const select = getByTestId('desktop-voice-engine-select') as HTMLSelectElement;
+    voiceStopSpy.mockClear();
+    voiceStartSpy.mockClear();
+    selectPrimarySpy.mockClear();
+
+    // Switch rapidly A -> B while stopListening is still pending.
+    fireEvent.change(select, { target: { value: 'remote:prov-a' } });
+    fireEvent.change(select, { target: { value: 'remote:prov-b' } });
+
+    expect(voiceStopSpy).toHaveBeenCalledTimes(1);
+    expect(voiceStopSpy).toHaveBeenCalledWith({ abort: false });
+    expect(voiceStartSpy).not.toHaveBeenCalled();
+
+    // Deliver trailing result from the old engine before stop completes.
+    lastVoiceOnResult?.('trailing words', true);
+    expect(input.textContent).toContain('draft: ');
+    expect(input.textContent).toContain('trailing words');
+
+    resolveDeferredStop();
+    await waitFor(() => expect(voiceStartSpy).toHaveBeenCalledTimes(1));
+    expect(voiceStopSpy).toHaveBeenCalledTimes(1);
+    expect(selectPrimarySpy).toHaveBeenLastCalledWith('prov-b');
+    expect(select.value).toBe('remote:prov-b');
+    expect(input.textContent).toContain('draft: ');
+    expect(input.textContent).toContain('trailing words');
   });
 });

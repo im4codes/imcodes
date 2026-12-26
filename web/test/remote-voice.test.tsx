@@ -11532,4 +11532,151 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       resetRemoteVoiceClientForTesting();
     }
   });
+
+  it('keeps in-memory device choice authoritative when only localStorage.setItem throws QuotaExceededError', async () => {
+    localStorage.clear();
+    resetRemoteVoiceClientForTesting();
+    const idA = 'https://srv.example\0quota-user-A';
+    const idB = 'https://srv.example\0quota-user-B';
+    const storageKeyA = 'imcodes_remote_voice_primary_v1:https://srv.example\0quota-user-A';
+    const storageKeyB = 'imcodes_remote_voice_primary_v1:https://srv.example\0quota-user-B';
+    // Seed readable old record for A, and leave B completely empty (readable).
+    localStorage.setItem(storageKeyA, JSON.stringify('dev-old-disk'));
+    const origSet = Storage.prototype.setItem;
+    let shouldThrow = true;
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, k: string, v: string) {
+      if (shouldThrow && (k === storageKeyA || k === storageKeyB)) {
+        throw new DOMException('Quota exceeded', 'QuotaExceededError');
+      }
+      return origSet.call(this, k, v);
+    });
+    try {
+      // (a) Readable old record in localStorage + write-only QuotaExceededError
+      syncRemoteVoiceClientIdentity(idA);
+      expect(getRemoteVoiceState().primaryDeviceId).toBe('dev-old-disk');
+      await selectPrimaryRemoteVoiceProvider('dev-new-mem');
+      expect(getRemoteVoiceState().primaryDeviceId).toBe('dev-new-mem');
+      apiMocks.fetchRemoteVoiceProviders.mockResolvedValueOnce({
+        primaryDeviceId: 'dev-server-other',
+        canManageServerSharing: false,
+        providers: [],
+      });
+      await refreshRemoteVoiceProviders();
+      expect(getRemoteVoiceState().primaryDeviceId).toBe('dev-new-mem');
+
+      // (b) Readable EMPTY localStorage + write-only QuotaExceededError
+      syncRemoteVoiceClientIdentity(idB);
+      expect(getRemoteVoiceState().primaryDeviceId).toBeNull();
+      await selectPrimaryRemoteVoiceProvider(null);
+      apiMocks.fetchRemoteVoiceProviders.mockResolvedValueOnce({
+        primaryDeviceId: 'dev-server-override',
+        canManageServerSharing: false,
+        providers: [],
+      });
+      await refreshRemoteVoiceProviders();
+      expect(getRemoteVoiceState().primaryDeviceId).toBeNull();
+
+      // Switching away and back keeps A's in-memory override intact.
+      syncRemoteVoiceClientIdentity(idA);
+      expect(getRemoteVoiceState().primaryDeviceId).toBe('dev-new-mem');
+
+      // Switching back to a working setItem clears the override and persists to localStorage.
+      shouldThrow = false;
+      await selectPrimaryRemoteVoiceProvider('dev-persisted');
+      expect(JSON.parse(localStorage.getItem(storageKeyA)!)).toBe('dev-persisted');
+    } finally {
+      Storage.prototype.setItem = origSet;
+      localStorage.clear();
+      resetRemoteVoiceClientForTesting();
+    }
+  });
+
+  it('resolves PC App selected USB mic before first getUserMedia during primeRemoteVoiceCapture and waits for pending setInputDevice writes', async () => {
+    const desktopInputs: Array<Pick<MediaDeviceInfo, 'kind' | 'deviceId' | 'label'>> = [
+      { kind: 'audioinput', deviceId: 'macbook-builtin', label: 'MacBook Pro Microphone' },
+      { kind: 'audioinput', deviceId: 'lg-usb', label: 'LG UltraFine Display Audio' },
+    ];
+    const pcDevices = [
+      { uid: 'uid-builtin', name: 'MacBook Pro Microphone' },
+      { uid: 'uid-lg', name: 'LG UltraFine Display Audio' },
+    ];
+    let currentUid = 'uid-builtin';
+    const getInputDeviceMock = vi.fn(async () => currentUid);
+    const fake = setupFakeWebAudio({ sampleRate: 16_000 });
+    Object.defineProperty(navigator, 'userAgent', {
+      configurable: true,
+      value: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)',
+    });
+    Object.defineProperty(navigator.mediaDevices, 'enumerateDevices', {
+      configurable: true,
+      value: vi.fn(async () => desktopInputs),
+    });
+    vi.stubGlobal('__IMCODES_PC_APP__', {
+      isElectron: true,
+      platform: 'darwin',
+      voice: {
+        getInputDevice: getInputDeviceMock,
+        getInputDevices: vi.fn(async () => pcDevices),
+      },
+    });
+    try {
+      await probeRemoteMicPermission();
+      invalidateRemoteMicDeviceCache();
+
+      // 1. Cold cache + deferred native setInputDevice write: prime must wait for the write before calling getInputDevice / getUserMedia.
+      let releaseWrite!: () => void;
+      const pendingWrite = new Promise<void>((res) => {
+        releaseWrite = () => {
+          currentUid = 'uid-lg';
+          res();
+        };
+      });
+      invalidateRemoteMicDeviceCache(pendingWrite);
+      getInputDeviceMock.mockClear();
+      const primeToken = Symbol('pc-prime-usb');
+      expect(primeRemoteVoiceCapture({ allowPrompt: true, ownerToken: primeToken })).toBe(true);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(getInputDeviceMock).not.toHaveBeenCalled();
+      expect(fake.getUserMedia).not.toHaveBeenCalled();
+
+      releaseWrite();
+      await vi.waitFor(() => expect(fake.getUserMedia).toHaveBeenCalledTimes(1));
+      expect(getInputDeviceMock).toHaveBeenCalledTimes(1);
+      const primedAudio = (fake.getUserMedia.mock.calls[0]?.[0] as MediaStreamConstraints).audio as MediaTrackConstraints;
+      expect(primedAudio.deviceId).toEqual({ ideal: 'lg-usb' });
+
+      // 2. Adopting the primed capture keeps the same USB track without issuing a second getUserMedia.
+      FakeWebSocket.instances.length = 0;
+      apiMocks.fetchRemoteVoiceWsTicket.mockResolvedValueOnce({ ticket: 't-prime-adopt' });
+      const sess = await startRemoteVoiceSession({
+        targetDeviceId: 'dev-official',
+        primeOwnerToken: primeToken,
+        onResult: vi.fn(),
+      });
+      expect(sess).toBeTruthy();
+      expect(fake.getUserMedia).toHaveBeenCalledTimes(1);
+
+      // 3. Invalidating while an un-adopted prime exists cancels the stale prime so the next session re-acquires cleanly.
+      const staleToken = Symbol('pc-prime-stale');
+      expect(primeRemoteVoiceCapture({ allowPrompt: true, ownerToken: staleToken })).toBe(true);
+      await vi.waitFor(() => expect(fake.getUserMedia).toHaveBeenCalledTimes(2));
+      currentUid = 'auto';
+      invalidateRemoteMicDeviceCache();
+      apiMocks.fetchRemoteVoiceWsTicket.mockResolvedValueOnce({ ticket: 't-after-inv' });
+      const sessAfter = await startRemoteVoiceSession({
+        targetDeviceId: 'dev-official',
+        primeOwnerToken: staleToken,
+        onResult: vi.fn(),
+      });
+      expect(sessAfter).toBeTruthy();
+      expect(fake.getUserMedia).toHaveBeenCalledTimes(3);
+      const afterAudio = (fake.getUserMedia.mock.calls[2]?.[0] as MediaStreamConstraints).audio as MediaTrackConstraints;
+      expect(afterAudio.deviceId).toBeUndefined();
+    } finally {
+      cancelRemoteVoiceCapturePrime();
+      vi.unstubAllGlobals();
+      resetRemoteVoiceClientForTesting();
+    }
+  });
 });
