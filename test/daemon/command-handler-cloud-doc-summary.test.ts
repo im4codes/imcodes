@@ -11,11 +11,14 @@ import {
   summarizeTextWithCompressionModel,
 } from '../../src/context/summary-compressor.js';
 import { ensureProviderConnected } from '../../src/agent/provider-registry.js';
-import { listSessions } from '../../src/store/session-store.js';
 import { setContextModelRuntimeConfig } from '../../src/context/context-model-config.js';
 
+const { listSessionsMock } = vi.hoisted(() => ({
+  listSessionsMock: vi.fn(() => []),
+}));
+
 vi.mock('../../src/store/session-store.js', () => ({
-  listSessions: vi.fn(() => []),
+  listSessions: listSessionsMock,
   getSession: vi.fn(() => null),
   upsertSession: vi.fn(),
   removeSession: vi.fn(),
@@ -714,7 +717,7 @@ describe('command-handler cloud_doc.summary_request', () => {
       },
     };
     vi.mocked(ensureProviderConnected).mockResolvedValue(codexProvider as never);
-    vi.mocked(listSessions).mockReturnValue([
+    listSessionsMock.mockReturnValue([
       { name: 'deck_app_brain', agentType: 'codex-sdk', state: 'idle', updatedAt: Date.now() },
     ] as never);
 

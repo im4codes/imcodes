@@ -1522,7 +1522,7 @@ describe('machine-admission-cache', () => {
     expect(warm.status).toBe(200);
     expect(dispatchCount.n).toBe(1);
 
-    // POST / + /list + /stop all reject with 403 and settle not_dispatched when Bearer rotates mid-intent.
+    // POST / + /list + /stop all reject with 401 and settle not_dispatched when Bearer rotates mid-intent.
     for (const [path, body] of [
       ['/api/machine/exec?serverId=tgt-1', JSON.stringify({ command: 'echo danger' })],
       ['/api/machine/exec/list?serverId=tgt-1', '{}'],
@@ -1539,12 +1539,12 @@ describe('machine-admission-cache', () => {
         body,
       });
       rotateDuringRecord = false;
-      expect(r.status).toBe(403);
+      expect(r.status).toBe(401);
       expect(dispatchCount.n).toBe(beforeDispatch);
       expect(settled.slice(beforeSettled)).toEqual(['not_dispatched']);
     }
 
-    // Revocation occurring DURING slow recheck fails closed 403 + not_dispatched.
+    // Revocation occurring DURING slow recheck fails closed 401 + not_dispatched.
     state.servers.get('src-1')!.token_hash = sha256('tok-src-1');
     invalidateMachineAdmissionCache(state.db, { serverId: 'src-1', userId: 'owner-1', reason: 'token_rotated' });
     recheckBounceOnce = true;
@@ -1556,7 +1556,7 @@ describe('machine-admission-cache', () => {
     });
     recheckBounceOnce = false;
     state.onQuery = undefined;
-    expect(rBounce.status).toBe(403);
+    expect(rBounce.status).toBe(401);
     expect(dispatchCount.n).toBe(beforeRecheckBounce);
     expect(settled.at(-1)).toBe('not_dispatched');
 

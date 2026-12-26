@@ -8,6 +8,7 @@
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Hono } from 'hono';
+import pg from 'pg';
 import { createHash, randomBytes } from 'node:crypto';
 import { createDatabase, type Database } from '../src/db/client.js';
 import { runMigrations } from '../src/db/migrate.js';
@@ -18,6 +19,10 @@ import { admitMachineAction, issueSharedMachineAuthority } from '../src/share/sh
 import { listControlledMachines, machinesRoutes } from '../src/routes/machines.js';
 import { resetMachineActionGateForTests } from '../src/security/machine-action-gate.js';
 import { flushMachineExecAuditBuffer } from '../src/security/machine-exec-audit.js';
+import {
+  handleMachineAdmissionCacheNotifyPayload,
+  MACHINE_ADMISSION_CACHE_NOTIFY_CHANNEL,
+} from '../src/share/machine-admission-cache.js';
 import { daemonPodRebalancer } from '../src/ws/daemon-pod-rebalance.js';
 import { SHARED_MACHINE_AUTHORITY_HEADER, SHARED_MACHINE_AUTHORITY_TYPE } from '../../shared/shared-machine-authority.js';
 import { MACHINE_ACTION, type MachineAction } from '../../shared/machine-access-policy.js';
@@ -495,29 +500,63 @@ describe('audit and rate limit', () => {
 
 // Combined integration boundary: grants do not outlive either account's active status.
 describe('active-account admission AND execute admission', () => {
-  it.each(['owner', 'pYes'])('%s being disabled denies every machine action despite stored execute grants', async (disabled) => {
-    expect((await EXEC(actors.owner!)).status).toBe(200);
-    expect((await EXEC(actors.pYes!)).status).toBe(200);
-    const before = execCalls + guiCalls;
-    await db.execute('UPDATE users SET status = $2 WHERE id = $1', [actors[disabled]!.userId, USER_STATUS.DISABLED]);
-    try {
-      const names = disabled === 'owner' ? ['owner', 'pYes', 'gMember'] : ['pYes'];
-      for (const name of names) {
-        for (const attempt of [EXEC, SHELL, CLICK, VIEW]) {
-          const response = await attempt(actors[name]!);
-          expect(response.status).toBe(name === disabled ? 401 : 403);
+  it.each([
+    { disabled: 'owner', withListen: false },
+    { disabled: 'pYes', withListen: false },
+    { disabled: 'owner', withListen: true },
+    { disabled: 'pYes', withListen: true },
+  ] as const)('$disabled being disabled denies every machine action despite stored execute grants (withListen=$withListen)', async ({ disabled, withListen }) => {
+    const listener = withListen ? new pg.Client({ connectionString: process.env.TEST_DATABASE_URL! }) : null;
+    let notifyWaiters: Array<() => void> = [];
+    const waitForNotify = () => new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('timed out waiting for PG NOTIFY')), 5_000);
+      notifyWaiters.push(() => { clearTimeout(timer); resolve(); });
+    });
+    if (listener) {
+      await listener.connect();
+      listener.on('notification', (msg) => {
+        if (msg.channel === MACHINE_ADMISSION_CACHE_NOTIFY_CHANNEL) {
+          handleMachineAdmissionCacheNotifyPayload(db, msg.payload, 'other-pod');
+          const pending = notifyWaiters;
+          notifyWaiters = [];
+          for (const done of pending) done();
         }
-        for (const action of [MACHINE_ACTION.FILE_SEND, MACHINE_ACTION.FILE_FETCH, MACHINE_ACTION.FILE_LIST]) {
-          expect(await admits(name, action)).toBe(false);
-        }
-      }
-      expect(execCalls + guiCalls).toBe(before);
-      // A grantee's disable does not lock out an unrelated active owner.
-      if (disabled === 'pYes') expect((await EXEC(actors.owner!)).status).toBe(200);
-    } finally {
-      await db.execute('UPDATE users SET status = $2 WHERE id = $1', [actors[disabled]!.userId, USER_STATUS.ACTIVE]);
+      });
+      await listener.query(`LISTEN ${MACHINE_ADMISSION_CACHE_NOTIFY_CHANNEL}`);
     }
-    expect((await EXEC(actors.owner!)).status).toBe(200);
-    expect((await EXEC(actors.pYes!)).status).toBe(200);
+    try {
+      // Warm BOTH owner and pYes caches explicitly (twice avoids a prior DB epoch bump leaving pYes cold).
+      expect((await EXEC(actors.owner!)).status).toBe(200);
+      expect((await EXEC(actors.pYes!)).status).toBe(200);
+      expect((await EXEC(actors.owner!)).status).toBe(200);
+      expect((await EXEC(actors.pYes!)).status).toBe(200);
+      const before = execCalls + guiCalls;
+      const disableNotify = listener ? waitForNotify() : null;
+      await db.execute('UPDATE users SET status = $2 WHERE id = $1', [actors[disabled]!.userId, USER_STATUS.DISABLED]);
+      if (disableNotify) await disableNotify;
+      try {
+        const names = disabled === 'owner' ? ['owner', 'pYes', 'gMember'] : ['pYes'];
+        for (const name of names) {
+          for (const attempt of [EXEC, SHELL, CLICK, VIEW]) {
+            const response = await attempt(actors[name]!);
+            expect(response.status).toBe(name === disabled ? 401 : 403);
+          }
+          for (const action of [MACHINE_ACTION.FILE_SEND, MACHINE_ACTION.FILE_FETCH, MACHINE_ACTION.FILE_LIST]) {
+            expect(await admits(name, action)).toBe(false);
+          }
+        }
+        expect(execCalls + guiCalls).toBe(before);
+        // A grantee's disable does not lock out an unrelated active owner.
+        if (disabled === 'pYes') expect((await EXEC(actors.owner!)).status).toBe(200);
+      } finally {
+        const restoreNotify = listener ? waitForNotify() : null;
+        await db.execute('UPDATE users SET status = $2 WHERE id = $1', [actors[disabled]!.userId, USER_STATUS.ACTIVE]);
+        if (restoreNotify) await restoreNotify;
+      }
+      expect((await EXEC(actors.owner!)).status).toBe(200);
+      expect((await EXEC(actors.pYes!)).status).toBe(200);
+    } finally {
+      await listener?.end().catch(() => {});
+    }
   });
 });

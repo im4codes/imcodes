@@ -353,7 +353,7 @@ async function verifyAdmissionAfterIntent(
     targetId: string;
     logLabel: string;
   },
-): Promise<{ ok: true } | { ok: false; reason: MachineExecHttpReason; error: string }> {
+): Promise<{ ok: true } | { ok: false; reason: MachineExecHttpReason; error: string; status?: 401 | 403 }> {
   const nowAfterIntent = Date.now();
   const targetAccessExpiry = parseFiniteAccessExpiry(params.operational.target.access_expires_at);
   const admissionExpiry = getAdmissionExpiry(params.operational);
@@ -450,7 +450,14 @@ async function verifyAdmissionAfterIntent(
       || freshAuth.auth.userId !== params.userId
     ) {
       await settleRefusedIntent(c.env.DB, params.intentStore, params.correlationId, params.targetId, params.logLabel, params.intentAuditHandle);
-      return { ok: false, reason: 'scoped_auth', error: 'source_auth_invalidated' };
+      return {
+        ok: false,
+        reason: 'scoped_auth',
+        error: 'source_auth_invalidated',
+        // Match uncached resolveAuth semantics: missing/revoked/rotated credential or disabled owner is 401;
+        // valid auth with wrong credentialKind/nodeRole/serverId/userId is 403.
+        status: !freshAuth.auth ? 401 : 403,
+      };
     }
 
     const freshTargetId = await resolveMachineTargetServerIdFresh(c.env.DB, params.targetReference);
@@ -703,7 +710,7 @@ export function createMachineExecRoutes(
       throw err;
     }
     if (!recheckOutcome.ok) {
-      return c.json(preDispatchEnvelope(recheckOutcome.reason), 403);
+      return c.json(preDispatchEnvelope(recheckOutcome.reason), recheckOutcome.status ?? 403);
     }
 
     const nodeTimeout = Math.min(v.value.timeoutMs ?? REMOTE_EXEC_DEFAULT_TIMEOUT_MS, REMOTE_EXEC_MAX_TIMEOUT_MS);
@@ -952,7 +959,7 @@ export function createMachineExecRoutes(
       throw err;
     }
     if (!recheckOutcome.ok) {
-      return { ok: false, response: c.json({ ok: false, reason: recheckOutcome.reason, error: recheckOutcome.error }, 403) };
+      return { ok: false, response: c.json({ ok: false, reason: recheckOutcome.reason, error: recheckOutcome.error }, recheckOutcome.status ?? 403) };
     }
 
     return intentAuditHandle !== undefined

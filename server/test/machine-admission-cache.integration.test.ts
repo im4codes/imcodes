@@ -388,7 +388,7 @@ describe('machine-admission-cache (real PostgreSQL 18)', () => {
     const blockedRot = await appB.request(`/api/machine/exec?serverId=${nodeId}`, {
       method: 'POST', headers: srcHdrs, body: JSON.stringify({ command: 'echo block-rotate' }),
     });
-    expect(blockedRot.status).toBe(403);
+    expect(blockedRot.status).toBe(401);
     expect(await blockedRot.json()).toMatchObject({ outcome: 'not_dispatched', reason: 'scoped_auth' });
     expect(dispatchB.n).toBe(beforeRot);
 
@@ -403,7 +403,7 @@ describe('machine-admission-cache (real PostgreSQL 18)', () => {
     const blockedAcc = await appB.request(`/api/machine/exec?serverId=${nodeId}`, {
       method: 'POST', headers: srcHdrs2, body: JSON.stringify({ command: 'echo block-disable-user' }),
     });
-    expect(blockedAcc.status).toBe(403);
+    expect(blockedAcc.status).toBe(401);
     expect(await blockedAcc.json()).toMatchObject({ outcome: 'not_dispatched', reason: 'scoped_auth' });
   });
 
