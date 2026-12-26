@@ -8,6 +8,9 @@ import { formatLabel } from '../format-label.js';
 import { getAgentBadgeConfig } from '../agent-display.js';
 import { SessionActionMenuIcon } from './SessionActionMenuIcon.js';
 import { SharedStateIndicator } from './SharedStateIndicator.js';
+import { canSharedActorManageServer } from '../tab-sharing-ui.js';
+import { formatImcodesSendCommand } from '@shared/imcodes-send.js';
+import { copyToClipboard } from '../util/clipboard.js';
 import { isWorkingSessionState } from '@shared/session-activity-types.js';
 import { recordPerfRender } from '../perf-render-debug.js';
 import { appendMissingOrderIds, reorderOrderIdsPreservingHidden, sameOrderIds } from '../server-order.js';
@@ -52,6 +55,8 @@ interface Props {
   canCloneSession?: (session: SessionInfo) => boolean;
   onOpenSessionSettings?: (session: SessionInfo) => void;
   onShareSession?: (session: SessionInfo) => void;
+  onSuccessToast?: (message: string) => void;
+  onErrorToast?: (message: string) => void;
   /** When set to a session name, triggers inline rename */
   renameRequest?: string | null;
   onRenameHandled?: () => void;
@@ -268,7 +273,7 @@ function syntheticAggregateSession(tab: ResolvedWorkspaceAggregateTab): SessionI
   };
 }
 
-function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSessionLabels, onAlertDismiss, onSelect, onNewSession, onStopProject, canStopProject = true, onRestartProject, onCloneSession, canCloneSession: canCloneSessionProp, onOpenSessionSettings, onShareSession, renameRequest, onRenameHandled, onRenameSession, sessionsLoaded, pinned, setPinnedArr, tabOrder, setTabOrder, tabOrderHydrated, workspaceAggregateMode, workspaceAggregateServerId, workspaceAggregateServerName, workspaceAggregateItems, onToggleWorkspaceAggregate }: ControlledTabsProps) {
+function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSessionLabels, onAlertDismiss, onSelect, onNewSession, onStopProject, canStopProject = true, onRestartProject, onCloneSession, canCloneSession: canCloneSessionProp, onOpenSessionSettings, onShareSession, onSuccessToast, onErrorToast, renameRequest, onRenameHandled, onRenameSession, sessionsLoaded, pinned, setPinnedArr, tabOrder, setTabOrder, tabOrderHydrated, workspaceAggregateMode, workspaceAggregateServerId, workspaceAggregateServerName, workspaceAggregateItems, onToggleWorkspaceAggregate }: ControlledTabsProps) {
   recordPerfRender('SessionTabs');
   const { t } = useTranslation();
   const [ctx, setCtx] = useState<CtxMenu | null>(null);
@@ -1410,6 +1415,25 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
                       <span class="session-action-menu-label">{t('session.clone.menu', 'Copy session')}</span>
                     </button>
                   )}
+                  {Boolean(ctx.session.name?.trim()) && canSharedActorManageServer(ctx.session.sharedState) && (
+                    <button
+                      class="menu-item session-action-menu-item"
+                      data-testid="tab-ctx-copy-send-command"
+                      onClick={() => {
+                        const command = formatImcodesSendCommand(ctx.session.name);
+                        setCtx(null);
+                        if (!command) return;
+                        copyToClipboard(
+                          command,
+                          () => onSuccessToast?.(t('session.copy_send_command_copied', { command })),
+                          () => onErrorToast?.(t('session.copy_send_command_failed')),
+                        );
+                      }}
+                    >
+                      <SessionActionMenuIcon kind="copy-command" />
+                      <span class="session-action-menu-label">{t('session.copy_send_command')}</span>
+                    </button>
+                  )}
                   {onShareSession && (
                     <button class="menu-item session-action-menu-item" onClick={() => { onShareSession(ctx.session); setCtx(null); }}>
                       <SessionActionMenuIcon kind="share" />
@@ -1510,6 +1534,25 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
               <span class="session-action-menu-label">{t('session.clone.menu', 'Copy session')}</span>
             </button>
           )}
+          {Boolean(ctx.session.name?.trim()) && canSharedActorManageServer(ctx.session.sharedState) && (
+            <button
+              class="menu-item session-action-menu-item"
+              data-testid="tab-ctx-copy-send-command"
+              onClick={() => {
+                const command = formatImcodesSendCommand(ctx.session.name);
+                setCtx(null);
+                if (!command) return;
+                copyToClipboard(
+                  command,
+                  () => onSuccessToast?.(t('session.copy_send_command_copied', { command })),
+                  () => onErrorToast?.(t('session.copy_send_command_failed')),
+                );
+              }}
+            >
+              <SessionActionMenuIcon kind="copy-command" />
+              <span class="session-action-menu-label">{t('session.copy_send_command')}</span>
+            </button>
+          )}
           {onShareSession && (
             <button class="menu-item session-action-menu-item" onClick={() => { onShareSession(ctx.session); setCtx(null); }}>
               <SessionActionMenuIcon kind="share" />
@@ -1592,6 +1635,7 @@ function sameTabSessions(a: SessionInfo[], b: SessionInfo[]): boolean {
       || left.sharedState?.effectiveRole !== right.sharedState?.effectiveRole
       || left.sharedState?.status !== right.sharedState?.status
       || left.sharedState?.targetKind !== right.sharedState?.targetKind
+      || !!left.sharedState?.outgoing !== !!right.sharedState?.outgoing
       || !!left.incognito !== !!right.incognito) return false;
   }
   return true;
@@ -1651,6 +1695,8 @@ export const SessionTabs = memo(SessionTabsImpl, (prev, next) => (
   && prev.p2pSessionLabels === next.p2pSessionLabels
   && prev.canStopProject === next.canStopProject
   && prev.canCloneSession === next.canCloneSession
+  && prev.onSuccessToast === next.onSuccessToast
+  && prev.onErrorToast === next.onErrorToast
   && prev.renameRequest === next.renameRequest
   && prev.sessionsLoaded === next.sessionsLoaded
   && prev.pinned === next.pinned

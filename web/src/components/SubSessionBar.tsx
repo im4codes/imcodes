@@ -42,7 +42,9 @@ import { useIdleFlashPlayback } from '../hooks/useIdleFlashPlayback.js';
 import { useNowTicker } from '../hooks/useNowTicker.js';
 import { EmbeddingStatusIcon } from './EmbeddingStatusIcon.js';
 import { SharedStateIndicator } from './SharedStateIndicator.js';
-import type { SharedStateSummary } from '../tab-sharing-ui.js';
+import { canSharedActorManageServer, type SharedStateSummary } from '../tab-sharing-ui.js';
+import { formatImcodesSendCommand } from '@shared/imcodes-send.js';
+import { copyToClipboard } from '../util/clipboard.js';
 import type { EmbeddingStatus } from '@shared/embedding-status.js';
 import { SUBSESSION_BAR_MAX_EXPANDED_CARDS, SUBSESSION_BAR_MOBILE_MAX_EXPANDED_CARDS } from '@shared/scale-limits.js';
 import type { DiskUsage } from '@shared/disk-usage.js';
@@ -229,6 +231,8 @@ interface Props {
   onSubTransportConfigSaved?: (subId: string, transportConfig: Record<string, unknown> | null) => void;
   /** Daemon connection badge state rendered inside the mobile bottom footer strip. */
   daemonBadgeState?: 'online' | 'connecting' | 'offline';
+  onSuccessToast?: (message: string) => void;
+  onErrorToast?: (message: string) => void;
 }
 
 type Layout = 'single' | 'double';
@@ -890,7 +894,7 @@ function DaemonStatsModal({
   );
 }
 
-export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayoutCapable = true, desktopLayout: requestedDesktopLayout, onDesktopLayoutChange, desktopDockSide = SUBSESSION_DESKTOP_DOCK_SIDE.LEFT, onDesktopDockSideChange, verticalRailHost, teamDiscussionLayout = TEAM_DISCUSSION_LAYOUT.BOTTOM, onTeamDiscussionLayoutChange, teamDiscussionRailHost, idleFlashTokens, sharedSubSessionStates, onOpen, onFocus, onClose, onCloseAllOpen, onRestoreQuickClosed, onOpenMaximized, onMaximize, onRestore, onRestoreThenClose, onRestart, onRenameSubSession, pinnedSubSessionIds, onToggleSubSessionPin, onNew, onViewDiscussions, onViewDiscussion, onViewRepo, onViewCron, cronJobCount = 0, discussions = [], nonDevActiveDiscussions, nonDevStoppingDiscussionIds, nonDevFailedStopDiscussionIds, totalRunningDiscussions = 0, onStopDiscussion, ws, connected, onDiff, onHistory, serverId, quickClosePersistenceScope, subUsages, detectedModels, focusedSubId, collapsed: controlledCollapsed, onCollapsedChange, onVisualOrderChange, quickData, sessions, allSubSessions, p2pSessionLabels, onSubTransportConfigSaved, daemonBadgeState }: Props) {
+export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayoutCapable = true, desktopLayout: requestedDesktopLayout, onDesktopLayoutChange, desktopDockSide = SUBSESSION_DESKTOP_DOCK_SIDE.LEFT, onDesktopDockSideChange, verticalRailHost, teamDiscussionLayout = TEAM_DISCUSSION_LAYOUT.BOTTOM, onTeamDiscussionLayoutChange, teamDiscussionRailHost, idleFlashTokens, sharedSubSessionStates, onOpen, onFocus, onClose, onCloseAllOpen, onRestoreQuickClosed, onOpenMaximized, onMaximize, onRestore, onRestoreThenClose, onRestart, onRenameSubSession, pinnedSubSessionIds, onToggleSubSessionPin, onNew, onViewDiscussions, onViewDiscussion, onViewRepo, onViewCron, cronJobCount = 0, discussions = [], nonDevActiveDiscussions, nonDevStoppingDiscussionIds, nonDevFailedStopDiscussionIds, totalRunningDiscussions = 0, onStopDiscussion, ws, connected, onDiff, onHistory, serverId, quickClosePersistenceScope, subUsages, detectedModels, focusedSubId, collapsed: controlledCollapsed, onCollapsedChange, onVisualOrderChange, quickData, sessions, allSubSessions, p2pSessionLabels, onSubTransportConfigSaved, daemonBadgeState, onSuccessToast, onErrorToast }: Props) {
   const { enabled: nonDeveloperMode } = useNonDeveloperMode();
   const activeDiscussions = useMemo(
     () => (nonDevActiveDiscussions ?? discussions).filter(isBarActiveDiscussion),
@@ -2581,6 +2585,10 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
         const isContextPinned = Boolean(
           pinnedSubSessionIds?.has(contextSubSession.id) || pinnedSubSessionIds?.has(contextSubSession.sessionName),
         );
+        const contextSharedState = sharedSubSessionStates?.get(contextSubSession.id)
+          ?? sharedSubSessionStates?.get(contextSubSession.sessionName);
+        const canCopySendCommand = Boolean(contextSubSession.sessionName?.trim())
+          && canSharedActorManageServer(contextSharedState);
         return createPortal(
           <div
             ref={contextMenuRef}
@@ -2616,6 +2624,27 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
                 <span class="session-action-menu-label">
                   {isContextPinned ? t('session.unpin_plain', 'Unpin') : t('session.pin_plain', 'Pin')}
                 </span>
+              </button>
+            )}
+            {canCopySendCommand && (
+              <button
+                type="button"
+                role="menuitem"
+                class="session-action-menu-item"
+                data-testid="subsession-context-copy-send-command"
+                onClick={() => {
+                  const command = formatImcodesSendCommand(contextSubSession.sessionName);
+                  closeSubSessionContextMenu();
+                  if (!command) return;
+                  copyToClipboard(
+                    command,
+                    () => onSuccessToast?.(t('session.copy_send_command_copied', { command })),
+                    () => onErrorToast?.(t('session.copy_send_command_failed')),
+                  );
+                }}
+              >
+                <SessionActionMenuIcon kind="copy-command" />
+                <span class="session-action-menu-label">{t('session.copy_send_command')}</span>
               </button>
             )}
             <button

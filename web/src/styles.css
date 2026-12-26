@@ -3845,6 +3845,7 @@ html.pro-unlocked .controls-auto-dictate-toast.is-enabled .queue-append-success-
 .session-action-menu-icon-rename { color: #fbbf24; }
 .session-action-menu-icon-settings { color: #22d3ee; }
 .session-action-menu-icon-clone { color: #c084fc; }
+.session-action-menu-icon-copy-command { color: #38bdf8; }
 .session-action-menu-icon-stop { color: #f87171; }
 .session-action-menu-icon-close { color: #f87171; }
 .session-action-menu-label {

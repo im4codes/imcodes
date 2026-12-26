@@ -259,6 +259,8 @@ import {
   normalizeTransportPendingEntries,
 } from '../transport-queue.js';
 import { canSharedActorControlSession, canSharedActorManageServer, formatSharedActorLabel } from '../tab-sharing-ui.js';
+import { formatImcodesSendCommand } from '@shared/imcodes-send.js';
+import { copyToClipboard } from '../util/clipboard.js';
 import { resolveSessionInfoRuntimeType } from '../runtime-type.js';
 import {
   buildP2pConfigSelection,
@@ -20053,6 +20055,26 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 >
                   <SessionActionMenuIcon kind="clone" />
                   <span class="session-action-menu-label">{t('session.clone.menu')}</span>
+                </button>
+              )}
+              {Boolean(activeSession?.name?.trim()) && (!isShareScopedSession || canManageSharedServer) && (
+                <button
+                  class="menu-item session-action-menu-item"
+                  data-testid="session-menu-copy-send-command"
+                  onClick={() => {
+                    const command = formatImcodesSendCommand(activeSession?.name ?? '');
+                    setMenuOpen(false);
+                    resetConfirm();
+                    if (!command) return;
+                    copyToClipboard(
+                      command,
+                      () => onSuccessToast?.(t('session.copy_send_command_copied', { command })),
+                      () => onErrorToast?.(t('session.copy_send_command_failed')),
+                    );
+                  }}
+                >
+                  <SessionActionMenuIcon kind="copy-command" />
+                  <span class="session-action-menu-label">{t('session.copy_send_command')}</span>
                 </button>
               )}
               {onShareSession && activeSession && (

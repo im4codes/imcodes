@@ -2082,13 +2082,14 @@ describe('SubSessionBar', () => {
   it('renders unified icons and plain labels across all sub-session context menu items and handles pin/unpin/dismissal/clamping', () => {
     const en = JSON.parse(readFileSync(join(LOCALE_DIR, 'en.json'), 'utf8')) as {
       common: { close: string };
-      session: { rename_plain: string; pin_plain: string; unpin_plain: string; restart_plain: string };
+      session: { rename_plain: string; pin_plain: string; unpin_plain: string; restart_plain: string; copy_send_command: string };
     };
     i18nOverrides['common.close'] = en.common.close;
     i18nOverrides['session.rename_plain'] = en.session.rename_plain;
     i18nOverrides['session.pin_plain'] = en.session.pin_plain;
     i18nOverrides['session.unpin_plain'] = en.session.unpin_plain;
     i18nOverrides['session.restart_plain'] = en.session.restart_plain;
+    i18nOverrides['session.copy_send_command'] = en.session.copy_send_command;
 
     const onRestart = vi.fn();
     const onClose = vi.fn();
@@ -2114,7 +2115,7 @@ describe('SubSessionBar', () => {
       />,
     );
 
-    // Unpinned sub-1: all 4 items render with matching SessionActionMenuIcon + label and restart_plain (no ↺)
+    // Unpinned sub-1: all 5 items render with matching SessionActionMenuIcon + label and restart_plain (no ↺)
     fireEvent.contextMenu(view.container.querySelector('[data-sub-id="sub-1"]') as HTMLButtonElement, { clientX: 9999, clientY: 9999 });
     const menu = document.body.querySelector('[data-testid="subsession-context-menu"]') as HTMLDivElement;
     expect(menu).not.toBeNull();
@@ -2124,6 +2125,7 @@ describe('SubSessionBar', () => {
     const expected: Array<[string, string, string]> = [
       ['subsession-context-rename', 'session-action-menu-icon-rename', en.session.rename_plain],
       ['subsession-context-pin', 'session-action-menu-icon-pin', en.session.pin_plain],
+      ['subsession-context-copy-send-command', 'session-action-menu-icon-copy-command', en.session.copy_send_command],
       ['subsession-context-restart', 'session-action-menu-icon-restart', en.session.restart_plain],
       ['subsession-context-close', 'session-action-menu-icon-close', en.common.close],
     ];
@@ -2177,7 +2179,7 @@ describe('SubSessionBar', () => {
     fireEvent.mouseDown(document.body);
     expect(document.body.querySelector('[data-testid="subsession-context-menu"]')).toBeNull();
 
-    // Without onToggleSubSessionPin, only 3 items render and stay aligned
+    // Without onToggleSubSessionPin, only 4 items render and stay aligned
     view.rerender(
       <SubSessionBar
         subSessions={[sub1]}
@@ -2197,13 +2199,14 @@ describe('SubSessionBar', () => {
     const menuWithoutPin = document.body.querySelector('[data-testid="subsession-context-menu"]') as HTMLDivElement;
     expect(menuWithoutPin.querySelector('[data-testid="subsession-context-pin"]')).toBeNull();
     const visibleButtons = Array.from(menuWithoutPin.querySelectorAll('button[role="menuitem"]'));
-    expect(visibleButtons).toHaveLength(3);
+    expect(visibleButtons).toHaveLength(4);
     expect(visibleButtons.every((btn) => btn.classList.contains('session-action-menu-item'))).toBe(true);
   });
 
-  it('keeps long-label 3-item and 4-item context menus inside the viewport at bottom-right and narrow edges', () => {
+  it('keeps long-label 4-item and 5-item context menus inside the viewport at bottom-right and narrow edges', () => {
     i18nOverrides['session.rename_plain'] = 'Very long localized rename label that reaches max width';
     i18nOverrides['session.pin_plain'] = 'Pin';
+    i18nOverrides['session.copy_send_command'] = 'Copy send command';
     i18nOverrides['session.restart_plain'] = 'Restart';
     i18nOverrides['common.close'] = 'Close';
 
@@ -2218,7 +2221,7 @@ describe('SubSessionBar', () => {
         if (this.dataset?.testid === 'subsession-context-menu') {
           const itemCount = this.querySelectorAll('button[role="menuitem"]').length;
           const width = Math.min(260, window.innerWidth - 16);
-          const height = itemCount === 4 ? 170 : 130;
+          const height = itemCount === 5 ? 206 : 170;
           return {
             x: 0,
             y: 0,
@@ -2252,18 +2255,18 @@ describe('SubSessionBar', () => {
         />,
       );
 
-      // 4-item long-label menu at bottom-right (1275, 715) stays within [8, vw - 8] x [8, vh - 8]
+      // 5-item long-label menu at bottom-right (1275, 715) stays within [8, vw - 8] x [8, vh - 8]
       fireEvent.contextMenu(view.container.querySelector('[data-sub-id="sub-1"]') as HTMLButtonElement, { clientX: 1275, clientY: 715 });
       let menu = document.body.querySelector('[data-testid="subsession-context-menu"]') as HTMLDivElement;
-      expect(menu.querySelectorAll('button[role="menuitem"]')).toHaveLength(4);
+      expect(menu.querySelectorAll('button[role="menuitem"]')).toHaveLength(5);
       let left = Number.parseFloat(menu.style.left);
       let top = Number.parseFloat(menu.style.top);
       expect(left).toBe(1012);
       expect(left + 260).toBeLessThanOrEqual(1280 - 8);
-      expect(top).toBe(542);
-      expect(top + 170).toBeLessThanOrEqual(720 - 8);
+      expect(top).toBe(506);
+      expect(top + 206).toBeLessThanOrEqual(720 - 8);
 
-      // 3-item long-label menu (without onToggleSubSessionPin) at bottom-right also fits cleanly
+      // 4-item long-label menu (without onToggleSubSessionPin) at bottom-right also fits cleanly
       view.rerender(
         <SubSessionBar
           subSessions={[sub1]}
@@ -2281,13 +2284,13 @@ describe('SubSessionBar', () => {
       );
       fireEvent.contextMenu(view.container.querySelector('[data-sub-id="sub-1"]') as HTMLButtonElement, { clientX: 1275, clientY: 715 });
       menu = document.body.querySelector('[data-testid="subsession-context-menu"]') as HTMLDivElement;
-      expect(menu.querySelectorAll('button[role="menuitem"]')).toHaveLength(3);
+      expect(menu.querySelectorAll('button[role="menuitem"]')).toHaveLength(4);
       left = Number.parseFloat(menu.style.left);
       top = Number.parseFloat(menu.style.top);
       expect(left).toBe(1012);
       expect(left + 260).toBeLessThanOrEqual(1280 - 8);
-      expect(top).toBe(582);
-      expect(top + 130).toBeLessThanOrEqual(720 - 8);
+      expect(top).toBe(542);
+      expect(top + 170).toBeLessThanOrEqual(720 - 8);
 
       // Narrow viewport (< 260px) clamps left to 8px and CSS max-width keeps right <= vw - 8
       Object.defineProperty(window, 'innerWidth', { configurable: true, value: 220 });

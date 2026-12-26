@@ -25771,6 +25771,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               onCloneSession={(session) => setCloneSessionTarget(session)}
               canCloneSession={(_session) => !selectedShareTarget || isSharedServerParticipant}
               onShareSession={selectedShareTarget ? undefined : openShareDialogForSession}
+              onErrorToast={showErrorToast}
+              onSuccessToast={showSuccessToast}
               renameRequest={renameRequest}
               onRenameHandled={() => setRenameRequest(null)}
               onRenameSession={handleRenameSession}
@@ -26331,6 +26333,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 onRestoreThenClose={minimizeSubSessionWindow}
                 onRestart={restartSubSession}
                 onRenameSubSession={(id, label) => renameSubSession(id, label ?? '')}
+                onErrorToast={showErrorToast}
+                onSuccessToast={showSuccessToast}
                 pinnedSubSessionIds={pinnedSubSessionIds}
                 onToggleSubSessionPin={togglePinnedSubSession}
                 onNew={canCreateSubSession ? () => setShowSubDialog(true) : undefined}
@@ -27667,6 +27671,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               }}
               onSettings={(openIntent) => setSettingsTarget({ sessionName: sub.sessionName, sessionInstanceId: sub.sessionInstanceId ?? undefined, runtimeEpoch: sub.runtimeEpoch ?? undefined, activeModel: sub.activeModel, requestedModel: sub.requestedModel, modelDisplay: sub.modelDisplay, providerId: sub.providerId, subId: sub.id, label: sub.label || '', description: sub.description || '', cwd: sub.cwd || '', type: sub.type, parentSession: sub.parentSession, transportConfig: sub.transportConfig ?? null, supervisionMode: sub.supervisionMode ?? null, openIntent, canControlAutomaticSupervision: false })}
               onShareSession={selectedShareTarget ? undefined : openShareDialogForSession}
+              onErrorToast={showErrorToast}
+              onSuccessToast={showSuccessToast}
               onViewRepo={() => openRepoPage({ sessionId: sub.sessionName, projectDir: sub.cwd, initialTab: 'branches', parentSubId: sub.id })}
               onTransportConfigSaved={(transportConfig) => updateSubLocal(sub.id, { transportConfig })}
               getLatestSession={() => getSubSessionSnapshotById(sub.id) ?? sub}
