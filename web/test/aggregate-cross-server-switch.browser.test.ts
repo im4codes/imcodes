@@ -239,6 +239,15 @@ describe('aggregate cross-server tab switch (real built Web App in Chromium)', (
       res.end(readFileSync(filePath));
     });
 
+    const toWsSessionList = (serverId: string) => (sessionsByServer.get(serverId) ?? []).map((s) => ({
+      name: s.name,
+      project: s.project_name,
+      role: s.role,
+      agentType: s.agent_type,
+      runtimeType: s.runtime_type,
+      state: s.state,
+      label: s.label,
+    }));
     const wss = new WebSocketServer({ server: httpServer });
     wss.on('connection', (socket, req) => {
       const urlObj = new URL(req.url ?? '/', 'http://127.0.0.1');
@@ -251,7 +260,7 @@ describe('aggregate cross-server tab switch (real built Web App in Chromium)', (
       socket.send(JSON.stringify({
         type: 'session_list',
         daemonVersion: '1.0.0',
-        sessions: sessionsByServer.get(serverId) ?? [],
+        sessions: toWsSessionList(serverId),
       }));
 
       socket.on('message', (data) => {
@@ -264,7 +273,7 @@ describe('aggregate cross-server tab switch (real built Web App in Chromium)', (
             socket.send(JSON.stringify({
               type: 'session_list',
               daemonVersion: '1.0.0',
-              sessions: sessionsByServer.get(serverId) ?? [],
+              sessions: toWsSessionList(serverId),
             }));
           } else if (msg.type === 'timeline.subscribe') {
             const requestedSession = typeof msg.sessionName === 'string' ? msg.sessionName : 'deck_cd_brain';
@@ -367,6 +376,17 @@ describe('aggregate cross-server tab switch (real built Web App in Chromium)', (
             resolvePromise({ ...state });
           };
 
+          const findVisibleMessageWithText = (pane: HTMLElement | undefined, text: string): boolean => {
+            if (!pane) return false;
+            const candidates = pane.querySelectorAll('.chat-message, .chat-bubble, .message-body, .msg-text, p, div, span');
+            for (const el of candidates) {
+              if (el.children.length > 3) continue;
+              if (!el.textContent?.includes(text)) continue;
+              if (isVisible(el)) return true;
+            }
+            return false;
+          };
+
           const inspect = (fromClick: boolean, fromRaf: boolean) => {
             if (state.done || state.startedAt < 0) return;
             const connectingEl = document.querySelector('.conn-banner, .connecting-overlay, [data-testid="connecting-spinner"]');
@@ -377,14 +397,15 @@ describe('aggregate cross-server tab switch (real built Web App in Chromium)', (
               .find((p) => !p.classList.contains('session-pane-inactive') && isVisible(p)) as HTMLElement | undefined;
             const composer = activePane?.querySelector('[contenteditable="true"]') ?? null;
             const composerVisible = isVisible(composer);
+            const hasExpectedNode = findVisibleMessageWithText(activePane, expectedText);
             const paneText = activePane?.textContent ?? '';
             state.lastActiveHasComposer = composerVisible;
-            state.lastActiveHasExpected = paneText.includes(expectedText);
+            state.lastActiveHasExpected = hasExpectedNode;
             state.lastActiveSample = paneText.slice(0, 120);
             if (!activePane || !composerVisible || paneText.trim().length === 0) {
               if (!fromClick) state.blankFrames += 1;
             }
-            if (activePane && composerVisible && paneText.includes(expectedText)) {
+            if (activePane && composerVisible && hasExpectedNode) {
               if (state.domCommitMs < 0) {
                 state.domCommitMs = performance.now() - state.startedAt;
               }
@@ -426,9 +447,29 @@ describe('aggregate cross-server tab switch (real built Web App in Chromium)', (
         };
       });
 
-      // Wait for idle staggered prewarm to connect srv-2 WS and fetch its first-page timeline seed.
+      // Wait for idle staggered prewarm to connect srv-2 WS, fetch its first-page timeline seed,
+      // AND mount srv-2's resident pane with its rendered target message node inside the client DOM.
       await expect.poll(() => wsConnectionsByServer.get('srv-2') ?? 0, { timeout: 10_000 }).toBeGreaterThanOrEqual(1);
       await expect.poll(() => historyFetchesByServer.get('srv-2') ?? 0, { timeout: 10_000 }).toBeGreaterThanOrEqual(1);
+      try {
+        await expect.poll(
+          () => page.evaluate(() => {
+            const panes = Array.from(document.querySelectorAll('.session-pane')) as HTMLElement[];
+            return panes.some((p) => p.textContent?.includes('MSG-FROM-SRV-2-39'));
+          }),
+          { timeout: 10_000 },
+        ).toBe(true);
+      } catch (err) {
+        const info = await page.evaluate(() => Array.from(document.querySelectorAll('.session-pane')).map((p) => ({
+          cls: p.className,
+          kids: p.children.length,
+          htmlLen: p.innerHTML.length,
+          txtLen: (p.textContent || '').length,
+          hasMsg2: (p.textContent || '').includes('SRV-2-'),
+          sample: (p.textContent || '').slice(0, 100),
+        })));
+        throw new Error(`${String(err)} PANES=${JSON.stringify(info)}`);
+      }
 
       // Warm up same-server peer session so we can compare hot same-server vs hot cross-server switch.
       await page.locator('[data-testid="workspace-tab-server-srv-1::deck_peer_brain"]').click();
@@ -573,6 +614,7 @@ describe('aggregate cross-server tab switch (real built Web App in Chromium)', (
       expect(sameServerMeasure.connectingFlashes, JSON.stringify(sameServerMeasure)).toBe(0);
       expect(sameServerMeasure.blankFrames, JSON.stringify(sameServerMeasure)).toBe(0);
       expect(firstVisitMeasure.domCommitMs, JSON.stringify(firstVisitMeasure)).toBeGreaterThanOrEqual(0);
+      expect(firstVisitMeasure.domCommitMs, JSON.stringify(firstVisitMeasure)).toBeLessThan(50);
       expect(firstVisitMeasure.connectingFlashes, JSON.stringify(firstVisitMeasure)).toBe(0);
       expect(firstVisitMeasure.blankFrames, JSON.stringify(firstVisitMeasure)).toBe(0);
       expect(hot1Measure.domCommitMs, JSON.stringify(hot1Measure)).toBeGreaterThanOrEqual(0);

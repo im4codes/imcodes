@@ -74,6 +74,8 @@ export interface AggregateWsPoolEntry<T extends AggregatePooledWsLike = Aggregat
   snapshot: AggregateServerSnapshot;
   parkedUnsub: (() => void) | null;
   onBackgroundRefreshSubSessions: (() => void) | null;
+  subSessionRefreshId: number;
+  inFlightSubSessionEvents: Map<number, ServerMessage[]>;
 }
 
 export interface AggregateResidentTabRef {
@@ -135,6 +137,158 @@ function createEmptySnapshot(
     lastLatencyMs: null,
     updatedAt: 0,
   };
+}
+
+function isSubSessionSyncMessage(msg: ServerMessage): boolean {
+  return (
+    msg.type === 'subsession.created'
+    || msg.type === SUBSESSION_CREATED_BATCH_MSG
+    || msg.type === 'subsession.removed'
+    || msg.type === 'subsession.sync'
+  );
+}
+
+function applySubSessionEventToSnapshot(
+  snap: AggregateServerSnapshot,
+  serverId: string,
+  msg: ServerMessage,
+): boolean {
+  if (msg.type === 'subsession.created' || msg.type === SUBSESSION_CREATED_BATCH_MSG) {
+    const rawItems: Array<Record<string, unknown>> = msg.type === SUBSESSION_CREATED_BATCH_MSG
+      ? (Array.isArray((msg as { items?: unknown }).items) ? ((msg as { items: Array<Record<string, unknown>> }).items) : [])
+      : [msg as unknown as Record<string, unknown>];
+    const validItems = rawItems.filter((item) => item && typeof item.id === 'string' && item.id.length > 0);
+    if (validItems.length === 0) return false;
+    const now = Date.now();
+    const next = [...snap.subSessions];
+    let changed = false;
+    for (const m of validItems) {
+      const id = m.id as string;
+      const incomingGen = m.activityGeneration as ActivityGenerationLike | undefined;
+      const isIncog = m.incognito === true;
+      const idx = next.findIndex((s) => s.id === id);
+      if (idx >= 0) {
+        const existing = next[idx]!;
+        if (isOlderActivityGeneration(incomingGen, existing.activityGeneration)) continue;
+        next[idx] = {
+          ...existing,
+          ...(isIncog || existing.incognito ? { incognito: true, serverId } : {}),
+          ...(typeof m.sessionType === 'string' ? { type: m.sessionType } : {}),
+          ...(m.runtimeType != null
+            ? { runtimeType: m.runtimeType as SubSession['runtimeType'] }
+            : typeof m.sessionType === 'string'
+              ? { runtimeType: getSessionRuntimeType(m.sessionType) }
+              : {}),
+          ...(m.providerId !== undefined ? { providerId: m.providerId as string | null } : {}),
+          ...((isIncog || existing.incognito)
+            ? { providerSessionId: null }
+            : (m.providerSessionId !== undefined ? { providerSessionId: m.providerSessionId as string | null } : {})),
+          ...(m.state != null ? { state: m.state as SubSession['state'] } : {}),
+          ...(m.cwd !== undefined ? { cwd: m.cwd as string | null } : {}),
+          ...(m.label !== undefined ? { label: m.label as string | null } : {}),
+          ...(m.ccPresetId !== undefined ? { ccPresetId: m.ccPresetId as string | null } : {}),
+          ...(m.requestedModel !== undefined ? { requestedModel: m.requestedModel as string | null } : {}),
+          ...(m.activeModel !== undefined ? { activeModel: m.activeModel as string | null } : {}),
+          ...(m.modelDisplay !== undefined ? { modelDisplay: m.modelDisplay as string | null } : {}),
+          ...(m.executionCloneKind !== undefined ? { executionCloneKind: m.executionCloneKind as string | null } : {}),
+          ...(m.parentRunId !== undefined ? { parentRunId: m.parentRunId as string | null } : {}),
+          ...(m.transportConfig !== undefined ? { transportConfig: m.transportConfig as Record<string, unknown> | null } : {}),
+          ...(m.supervisionMode !== undefined ? { supervisionMode: m.supervisionMode as SubSession['supervisionMode'] } : {}),
+          ...(incomingGen !== undefined ? { activityGeneration: incomingGen } : {}),
+          updatedAt: now,
+        };
+        changed = true;
+      } else {
+        const sessionType = typeof m.sessionType === 'string' ? m.sessionType : 'shell';
+        next.push({
+          id,
+          serverId,
+          type: sessionType,
+          sessionName: typeof m.sessionName === 'string' && m.sessionName ? m.sessionName : `deck_sub_${id}`,
+          runtimeType: (m.runtimeType as SubSession['runtimeType']) ?? getSessionRuntimeType(sessionType),
+          providerId: (m.providerId as string | null | undefined) ?? null,
+          providerSessionId: isIncog ? null : ((m.providerSessionId as string | null | undefined) ?? null),
+          shellBin: (m.shellBin as string | null | undefined) ?? null,
+          cwd: (m.cwd as string | null | undefined) ?? null,
+          label: (m.label as string | null | undefined) ?? null,
+          closedAt: null,
+          ccSessionId: (m.ccSessionId as string | null | undefined) ?? null,
+          geminiSessionId: (m.geminiSessionId as string | null | undefined) ?? null,
+          ccPresetId: (m.ccPresetId as string | null | undefined) ?? null,
+          parentSession: (m.parentSession as string | null | undefined) ?? null,
+          description: (m.description as string | null | undefined) ?? null,
+          createdAt: now,
+          updatedAt: now,
+          state: (typeof m.state === 'string' ? m.state : 'idle') as SubSession['state'],
+          ...(isIncog ? { incognito: true } : {}),
+          ...(incomingGen !== undefined ? { activityGeneration: incomingGen } : {}),
+          requestedModel: (m.requestedModel as string | null | undefined) ?? null,
+          activeModel: (m.activeModel as string | null | undefined) ?? (m.modelDisplay as string | null | undefined) ?? null,
+          modelDisplay: (m.modelDisplay as string | null | undefined) ?? null,
+          executionCloneKind: (m.executionCloneKind as string | null | undefined) ?? null,
+          parentRunId: (m.parentRunId as string | null | undefined) ?? null,
+          transportConfig: (m.transportConfig as Record<string, unknown> | null | undefined) ?? null,
+          supervisionMode: (m.supervisionMode as SubSession['supervisionMode']) ?? null,
+        });
+        changed = true;
+      }
+    }
+    if (changed) {
+      snap.subSessions = next;
+      snap.updatedAt = now;
+    }
+    return changed;
+  }
+
+  if (msg.type === 'subsession.removed') {
+    const m = msg as { id?: unknown; sessionName?: unknown };
+    const rawSession = typeof m.sessionName === 'string' ? m.sessionName : '';
+    const removedId = typeof m.id === 'string' && m.id
+      ? m.id
+      : (rawSession.startsWith('deck_sub_') ? rawSession.slice('deck_sub_'.length) : '');
+    if (!removedId) return false;
+    const filtered = snap.subSessions.filter((s) => s.id !== removedId);
+    if (filtered.length !== snap.subSessions.length) {
+      snap.subSessions = filtered;
+      snap.updatedAt = Date.now();
+      return true;
+    }
+    return false;
+  }
+
+  if (msg.type === 'subsession.sync') {
+    const m = msg as unknown as Record<string, unknown>;
+    const id = typeof m.id === 'string' ? m.id : '';
+    if (!id) return false;
+    const idx = snap.subSessions.findIndex((s) => s.id === id);
+    if (idx === -1) return false;
+    const existing = snap.subSessions[idx]!;
+    const incomingGen = m.activityGeneration as ActivityGenerationLike | undefined;
+    if (isOlderActivityGeneration(incomingGen, existing.activityGeneration)) return false;
+    const next = [...snap.subSessions];
+    next[idx] = {
+      ...existing,
+      ...(m.incognito === true || existing.incognito ? { incognito: true } : {}),
+      ...(typeof m.state === 'string' ? { state: m.state as SubSession['state'] } : {}),
+      ...(m.cwd !== undefined ? { cwd: m.cwd as string | null } : {}),
+      ...(m.label !== undefined ? { label: m.label as string | null } : {}),
+      ...(m.ccPresetId !== undefined ? { ccPresetId: m.ccPresetId as string | null } : {}),
+      ...(m.requestedModel !== undefined ? { requestedModel: m.requestedModel as string | null } : {}),
+      ...(m.activeModel !== undefined ? { activeModel: m.activeModel as string | null } : {}),
+      ...(m.modelDisplay !== undefined ? { modelDisplay: m.modelDisplay as string | null } : {}),
+      ...(m.executionCloneKind !== undefined ? { executionCloneKind: m.executionCloneKind as string | null } : {}),
+      ...(m.parentRunId !== undefined ? { parentRunId: m.parentRunId as string | null } : {}),
+      ...(m.transportConfig !== undefined ? { transportConfig: m.transportConfig as Record<string, unknown> | null } : {}),
+      ...(m.supervisionMode !== undefined ? { supervisionMode: m.supervisionMode as SubSession['supervisionMode'] } : {}),
+      ...(incomingGen !== undefined ? { activityGeneration: incomingGen } : {}),
+      updatedAt: Date.now(),
+    };
+    snap.subSessions = next;
+    snap.updatedAt = Date.now();
+    return true;
+  }
+
+  return false;
 }
 
 function applyBackgroundMessageToSnapshot<T extends AggregatePooledWsLike>(
@@ -229,133 +383,13 @@ function applyBackgroundMessageToSnapshot<T extends AggregatePooledWsLike>(
     return;
   }
 
-  if (msg.type === 'subsession.created' || msg.type === SUBSESSION_CREATED_BATCH_MSG) {
-    const rawItems: Array<Record<string, unknown>> = msg.type === SUBSESSION_CREATED_BATCH_MSG
-      ? (Array.isArray((msg as { items?: unknown }).items) ? ((msg as { items: Array<Record<string, unknown>> }).items) : [])
-      : [msg as unknown as Record<string, unknown>];
-    const validItems = rawItems.filter((item) => item && typeof item.id === 'string' && item.id.length > 0);
-    if (validItems.length > 0) {
-      const now = Date.now();
-      const next = [...snap.subSessions];
-      let changed = false;
-      for (const m of validItems) {
-        const id = m.id as string;
-        const incomingGen = m.activityGeneration as ActivityGenerationLike | undefined;
-        const idx = next.findIndex((s) => s.id === id);
-        if (idx >= 0) {
-          const existing = next[idx]!;
-          if (isOlderActivityGeneration(incomingGen, existing.activityGeneration)) continue;
-          next[idx] = {
-            ...existing,
-            ...(typeof m.sessionType === 'string' ? { type: m.sessionType } : {}),
-            ...(m.runtimeType != null
-              ? { runtimeType: m.runtimeType as SubSession['runtimeType'] }
-              : typeof m.sessionType === 'string'
-                ? { runtimeType: getSessionRuntimeType(m.sessionType) }
-                : {}),
-            ...(m.providerId !== undefined ? { providerId: m.providerId as string | null } : {}),
-            ...(m.providerSessionId !== undefined ? { providerSessionId: m.providerSessionId as string | null } : {}),
-            ...(m.state != null ? { state: m.state as SubSession['state'] } : {}),
-            ...(m.cwd !== undefined ? { cwd: m.cwd as string | null } : {}),
-            ...(m.label !== undefined ? { label: m.label as string | null } : {}),
-            ...(m.ccPresetId !== undefined ? { ccPresetId: m.ccPresetId as string | null } : {}),
-            ...(m.requestedModel !== undefined ? { requestedModel: m.requestedModel as string | null } : {}),
-            ...(m.activeModel !== undefined ? { activeModel: m.activeModel as string | null } : {}),
-            ...(m.modelDisplay !== undefined ? { modelDisplay: m.modelDisplay as string | null } : {}),
-            ...(m.executionCloneKind !== undefined ? { executionCloneKind: m.executionCloneKind as string | null } : {}),
-            ...(m.parentRunId !== undefined ? { parentRunId: m.parentRunId as string | null } : {}),
-            ...(m.transportConfig !== undefined ? { transportConfig: m.transportConfig as Record<string, unknown> | null } : {}),
-            ...(m.supervisionMode !== undefined ? { supervisionMode: m.supervisionMode as SubSession['supervisionMode'] } : {}),
-            ...(incomingGen !== undefined ? { activityGeneration: incomingGen } : {}),
-            updatedAt: now,
-          };
-          changed = true;
-        } else {
-          const sessionType = typeof m.sessionType === 'string' ? m.sessionType : 'shell';
-          next.push({
-            id,
-            serverId: entry.serverId,
-            type: sessionType,
-            sessionName: typeof m.sessionName === 'string' && m.sessionName ? m.sessionName : `deck_sub_${id}`,
-            runtimeType: (m.runtimeType as SubSession['runtimeType']) ?? getSessionRuntimeType(sessionType),
-            providerId: (m.providerId as string | null | undefined) ?? null,
-            providerSessionId: (m.providerSessionId as string | null | undefined) ?? null,
-            shellBin: (m.shellBin as string | null | undefined) ?? null,
-            cwd: (m.cwd as string | null | undefined) ?? null,
-            label: (m.label as string | null | undefined) ?? null,
-            closedAt: null,
-            ccSessionId: (m.ccSessionId as string | null | undefined) ?? null,
-            geminiSessionId: (m.geminiSessionId as string | null | undefined) ?? null,
-            ccPresetId: (m.ccPresetId as string | null | undefined) ?? null,
-            parentSession: (m.parentSession as string | null | undefined) ?? null,
-            description: (m.description as string | null | undefined) ?? null,
-            createdAt: now,
-            updatedAt: now,
-            state: (typeof m.state === 'string' ? m.state : 'idle') as SubSession['state'],
-            ...(incomingGen !== undefined ? { activityGeneration: incomingGen } : {}),
-            requestedModel: (m.requestedModel as string | null | undefined) ?? null,
-            activeModel: (m.activeModel as string | null | undefined) ?? (m.modelDisplay as string | null | undefined) ?? null,
-            modelDisplay: (m.modelDisplay as string | null | undefined) ?? null,
-            executionCloneKind: (m.executionCloneKind as string | null | undefined) ?? null,
-            parentRunId: (m.parentRunId as string | null | undefined) ?? null,
-            transportConfig: (m.transportConfig as Record<string, unknown> | null | undefined) ?? null,
-            supervisionMode: (m.supervisionMode as SubSession['supervisionMode']) ?? null,
-          });
-          changed = true;
-        }
-      }
-      if (changed) {
-        snap.subSessions = next;
-        snap.updatedAt = now;
+  if (isSubSessionSyncMessage(msg)) {
+    if (entry.inFlightSubSessionEvents.size > 0) {
+      for (const buffer of entry.inFlightSubSessionEvents.values()) {
+        buffer.push(msg);
       }
     }
-    return;
-  }
-
-  if (msg.type === 'subsession.removed') {
-    const m = msg as { id?: unknown; sessionName?: unknown };
-    const rawSession = typeof m.sessionName === 'string' ? m.sessionName : '';
-    const removedId = typeof m.id === 'string' && m.id
-      ? m.id
-      : (rawSession.startsWith('deck_sub_') ? rawSession.slice('deck_sub_'.length) : '');
-    if (removedId) {
-      const filtered = snap.subSessions.filter((s) => s.id !== removedId);
-      if (filtered.length !== snap.subSessions.length) {
-        snap.subSessions = filtered;
-        snap.updatedAt = Date.now();
-      }
-    }
-    return;
-  }
-
-  if (msg.type === 'subsession.sync') {
-    const m = msg as unknown as Record<string, unknown>;
-    const id = typeof m.id === 'string' ? m.id : '';
-    if (!id) return;
-    const idx = snap.subSessions.findIndex((s) => s.id === id);
-    if (idx === -1) return;
-    const existing = snap.subSessions[idx]!;
-    const incomingGen = m.activityGeneration as ActivityGenerationLike | undefined;
-    if (isOlderActivityGeneration(incomingGen, existing.activityGeneration)) return;
-    const next = [...snap.subSessions];
-    next[idx] = {
-      ...existing,
-      ...(typeof m.state === 'string' ? { state: m.state as SubSession['state'] } : {}),
-      ...(m.cwd !== undefined ? { cwd: m.cwd as string | null } : {}),
-      ...(m.label !== undefined ? { label: m.label as string | null } : {}),
-      ...(m.ccPresetId !== undefined ? { ccPresetId: m.ccPresetId as string | null } : {}),
-      ...(m.requestedModel !== undefined ? { requestedModel: m.requestedModel as string | null } : {}),
-      ...(m.activeModel !== undefined ? { activeModel: m.activeModel as string | null } : {}),
-      ...(m.modelDisplay !== undefined ? { modelDisplay: m.modelDisplay as string | null } : {}),
-      ...(m.executionCloneKind !== undefined ? { executionCloneKind: m.executionCloneKind as string | null } : {}),
-      ...(m.parentRunId !== undefined ? { parentRunId: m.parentRunId as string | null } : {}),
-      ...(m.transportConfig !== undefined ? { transportConfig: m.transportConfig as Record<string, unknown> | null } : {}),
-      ...(m.supervisionMode !== undefined ? { supervisionMode: m.supervisionMode as SubSession['supervisionMode'] } : {}),
-      ...(incomingGen !== undefined ? { activityGeneration: incomingGen } : {}),
-      updatedAt: Date.now(),
-    };
-    snap.subSessions = next;
-    snap.updatedAt = Date.now();
+    applySubSessionEventToSnapshot(snap, entry.serverId, msg);
     return;
   }
 
@@ -417,6 +451,8 @@ export class AggregateWsPool<T extends AggregatePooledWsLike = AggregatePooledWs
   }
 
   private detachParkedListeners(entry: AggregateWsPoolEntry<T>): void {
+    entry.subSessionRefreshId += 1;
+    entry.inFlightSubSessionEvents.clear();
     if (entry.parkedUnsub) {
       try { entry.parkedUnsub(); } catch { /* ignore */ }
       entry.parkedUnsub = null;
@@ -483,6 +519,8 @@ export class AggregateWsPool<T extends AggregatePooledWsLike = AggregatePooledWs
       snapshot: createEmptySnapshot(params.serverId, params.accountScopeKey, targetToken, ws.connected),
       parkedUnsub: null,
       onBackgroundRefreshSubSessions: null,
+      subSessionRefreshId: 0,
+      inFlightSubSessionEvents: new Map(),
     };
     this.entries.set(params.key, entry);
     return { ws, entry, reused: false };
@@ -537,6 +575,8 @@ export class AggregateWsPool<T extends AggregatePooledWsLike = AggregatePooledWs
         : baseSnapshot,
       parkedUnsub: null,
       onBackgroundRefreshSubSessions: null,
+      subSessionRefreshId: 0,
+      inFlightSubSessionEvents: new Map(),
     };
     this.entries.set(params.key, entry);
     return entry;
@@ -593,6 +633,8 @@ export class AggregateWsPool<T extends AggregatePooledWsLike = AggregatePooledWs
       snapshot: createEmptySnapshot(params.serverId, params.accountScopeKey, targetToken, ws.connected),
       parkedUnsub: null,
       onBackgroundRefreshSubSessions: null,
+      subSessionRefreshId: 0,
+      inFlightSubSessionEvents: new Map(),
     };
     // Insert at front of LRU map so prewarmed-but-unvisited entries are evicted first on pressure.
     const existingEntries = Array.from(this.entries.entries());
@@ -619,6 +661,75 @@ export class AggregateWsPool<T extends AggregatePooledWsLike = AggregatePooledWs
     const entry = this.entries.get(key);
     if (!entry) return;
     entry.onBackgroundRefreshSubSessions = refresher;
+  }
+
+  /**
+   * Reconcile a parked pool entry's sub-sessions against the HTTP catalog
+   * without dropping live WS state, incognito sessions, or newer in-flight WS
+   * mutations. Responses for evicted, replaced, superseded, or cross-account
+   * entries are discarded silently.
+   */
+  refreshParkedSubSessions<TData extends { id: string }>(
+    key: string,
+    params: {
+      load: () => Promise<readonly TData[]>;
+      mergeItem: (loaded: TData, existing?: SubSession) => SubSession;
+      isStillValid?: () => boolean;
+    },
+  ): Promise<boolean> {
+    const entry = this.entries.get(key);
+    if (!entry || entry.active) return Promise.resolve(false);
+    if (params.isStillValid && !params.isStillValid()) return Promise.resolve(false);
+    const requestWs = entry.ws;
+    const requestAccountScopeKey = entry.accountScopeKey;
+    const requestServerId = entry.serverId;
+    const refreshId = ++entry.subSessionRefreshId;
+    entry.inFlightSubSessionEvents.clear();
+    const inFlightEvents: ServerMessage[] = [];
+    entry.inFlightSubSessionEvents.set(refreshId, inFlightEvents);
+    return params.load()
+      .then((list) => {
+        const current = this.entries.get(key);
+        if (
+          !current
+          || current !== entry
+          || current.active
+          || current.ws !== requestWs
+          || current.accountScopeKey !== requestAccountScopeKey
+          || current.subSessionRefreshId !== refreshId
+        ) {
+          return false;
+        }
+        if (params.isStillValid && !params.isStillValid()) {
+          current.inFlightSubSessionEvents.delete(refreshId);
+          return false;
+        }
+        const previousById = new Map(current.snapshot.subSessions.map((existing) => [existing.id, existing] as const));
+        const loaded = list.map((item) => params.mergeItem(item, previousById.get(item.id)));
+        const loadedIds = new Set(loaded.map((item) => item.id));
+        const preservedIncognito = current.snapshot.subSessions.filter(
+          (existing) => existing.incognito === true && !loadedIds.has(existing.id),
+        );
+        const nextSnapshot: AggregateServerSnapshot = {
+          ...current.snapshot,
+          subSessions: preservedIncognito.length > 0 ? [...loaded, ...preservedIncognito] : loaded,
+          subSessionsLoaded: true,
+          updatedAt: this.now(),
+        };
+        for (const ev of inFlightEvents) {
+          applySubSessionEventToSnapshot(nextSnapshot, requestServerId, ev);
+        }
+        current.snapshot = nextSnapshot;
+        current.inFlightSubSessionEvents.delete(refreshId);
+        return true;
+      })
+      .catch(() => {
+        const current = this.entries.get(key);
+        if (current === entry) {
+          current.inFlightSubSessionEvents.delete(refreshId);
+        }
+        return false;
+      });
   }
 
   evict(key: string): boolean {
@@ -762,6 +873,36 @@ export function updateAggregateResidentPanes(
     return prev;
   }
   return next;
+}
+
+/**
+ * Add idle-prewarmed tabs at the LRU back (before actively visited entries)
+ * without exceeding `maxCount` or disturbing MRU order of visited tabs.
+ */
+export function prewarmAggregateResidentPanes(
+  prev: readonly AggregateResidentTabRef[],
+  candidates: ReadonlyArray<{ serverId: string; sessionName: string }>,
+  validKeys: ReadonlySet<string>,
+  maxCount: number,
+): readonly AggregateResidentTabRef[] {
+  const safeMax = Math.max(0, maxCount);
+  const filtered = prev.filter((item) => validKeys.has(item.key));
+  if (filtered.length >= safeMax) {
+    return filtered.length === prev.length ? prev : filtered;
+  }
+  const existingKeys = new Set(filtered.map((item) => item.key));
+  const additions: AggregateResidentTabRef[] = [];
+  for (const cand of candidates) {
+    if (filtered.length + additions.length >= safeMax) break;
+    const key = buildPaneSessionKey(cand.serverId, cand.sessionName);
+    if (!validKeys.has(key) || existingKeys.has(key)) continue;
+    existingKeys.add(key);
+    additions.push({ serverId: cand.serverId, sessionName: cand.sessionName, key });
+  }
+  if (additions.length === 0) {
+    return filtered.length === prev.length ? prev : filtered;
+  }
+  return [...additions, ...filtered];
 }
 
 /**

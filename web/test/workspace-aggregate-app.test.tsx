@@ -48,6 +48,8 @@ const {
   },
   wsInstances: [] as Array<{
     serverId: string | undefined;
+    accountUserId: string | null;
+    shareTarget: Record<string, unknown> | null;
     disconnected: boolean;
     connected: boolean;
     messageHandlers: Array<(msg: Record<string, unknown>) => void>;
@@ -185,6 +187,8 @@ vi.mock('../src/native.js', () => ({
 vi.mock('../src/ws-client.js', () => ({
   WsClient: class MockWsClient {
     serverId: string | undefined;
+    accountUserId: string | null = null;
+    shareTarget: Record<string, unknown> | null = null;
     disconnected = false;
     connected = true;
     connectionAttemptInFlight = false;
@@ -226,8 +230,10 @@ vi.mock('../src/ws-client.js', () => ({
     emitMessage = (msg: Record<string, unknown>) => {
       for (const fn of [...this.messageHandlers]) fn(msg);
     };
-    constructor(_baseUrl?: string, serverId?: string) {
+    constructor(_baseUrl?: string, serverId?: string, opts?: { accountUserId?: string | null; shareTarget?: Record<string, unknown> | null }) {
       this.serverId = serverId;
+      this.accountUserId = opts?.accountUserId ?? null;
+      this.shareTarget = opts?.shareTarget ?? null;
       wsInstances.push(this);
     }
   },
@@ -7718,5 +7724,278 @@ describe('App Workspace Aggregate integration', () => {
     });
     expect(activeAskDismissRef.current?.submittedAnswers?.get(cardKey)).toBe('answer-for-srv1');
     expect(activeAskDismissRef.current?.submittedAnswers?.get(residentKey)).toBe('answer-resident-srv1');
+  }, 20_000);
+
+  it('keeps companion share WS, hooks, and AskQuestion scope working when primary also owns the same serverId (Round 4 P0 #1)', async () => {
+    const now = Date.now();
+    panePropsByKey.clear();
+    srv1SessionsState.splice(0, srv1SessionsState.length, {
+      name: 'deck_cd_brain', project_name: 'cd', role: 'brain', agent_type: 'codex-sdk', runtime_type: 'transport', state: 'idle', label: 'CD',
+    });
+    writeCachedServerSessions('srv-1', [{ name: 'deck_cd_brain', project: 'cd', role: 'brain', agentType: 'codex-sdk', runtimeType: 'transport', state: 'idle', label: 'CD' }]);
+    sharedEntriesState.splice(0, sharedEntriesState.length, {
+      id: 'entry-overlap-comp',
+      serverId: 'srv-1',
+      serverName: 'k1-srv-comp',
+      accountUserId: 'user-comp-2',
+      accountBadge: 'Comp',
+      target: { kind: 'main', serverId: 'srv-1', sessionName: 'deck_shared_comp' },
+      targetLabel: 'Shared Comp',
+      effectiveRole: 'participant',
+      status: 'active',
+      createdAt: now,
+    });
+    serverPrefs.set(WORKSPACE_AGGREGATE_PREF_KEY, JSON.stringify({
+      v: {
+        version: 1,
+        items: [
+          { serverId: 'srv-1', sessionName: 'deck_cd_brain', serverName: 'k1-srv', project: 'cd', label: 'CD', agentType: 'codex-sdk', addedAt: 1 },
+          { serverId: 'srv-1', sessionName: 'deck_shared_comp', serverName: 'k1-srv-comp', project: 'comp', label: 'Shared Comp', agentType: 'codex-sdk', addedAt: 2, sharedEntryId: 'entry-overlap-comp' },
+        ],
+        lastTarget: { serverId: 'srv-1', sessionName: 'deck_cd_brain' },
+      },
+      t: now,
+    }));
+
+    const baseFetch = fetchMock.getMockImplementation();
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const headers = new Headers(init?.headers);
+      const expectedUser = headers.get('X-IMCodes-Expected-User-Id');
+      if (url.endsWith('/api/auth/accounts')) {
+        return makeJsonResponse({
+          accounts: [],
+          companionAccounts: [{ userId: 'user-comp-2', username: 'companion', displayName: 'Companion', source: 'plugin' }],
+        });
+      }
+      if (url.endsWith('/api/auth/companion-tokens')) {
+        return makeJsonResponse({
+          tokens: {
+            'user-comp-2': {
+              userId: 'user-comp-2',
+              token: 'tok_comp_2',
+              expiresAt: now + 300_000,
+              source: 'plugin',
+            },
+          },
+        });
+      }
+      if (url.endsWith('/api/server') && expectedUser === 'user-comp-2') {
+        return makeJsonResponse({
+          servers: [{ id: 'srv-1', name: 'k1-srv-comp', status: 'online', lastHeartbeatAt: now, createdAt: now }],
+        });
+      }
+      if (url.endsWith('/api/shares')) {
+        return makeJsonResponse({ entries: expectedUser === 'user-comp-2' ? sharedEntriesState : [] });
+      }
+      if (url.endsWith('/api/shares/open')) {
+        return makeJsonResponse({
+          server: { id: 'srv-1', name: 'k1-srv-comp', status: 'active', lastHeartbeatAt: now },
+          target: { kind: 'main', serverId: 'srv-1', sessionName: 'deck_shared_comp' },
+          coverage: {
+            effectiveRole: 'participant',
+            historyCutoffAt: 0,
+            nextCoverageRecheckAt: null,
+            coveringShareIds: ['entry-overlap-comp'],
+            primaryShareId: 'entry-overlap-comp',
+            authorizedAt: now,
+          },
+          sessions: [{ sessionName: 'deck_shared_comp', title: 'Shared Comp', state: 'idle', agentType: 'codex-sdk' }],
+          subSessions: [],
+        });
+      }
+      return baseFetch ? baseFetch(input, init) : makeJsonResponse({});
+    });
+
+    const { App } = await import('../src/app.js');
+    const view = render(<App />);
+
+    await waitFor(() => expect(screen.getByTestId('server-icon-workspace')).toBeTruthy());
+    fireEvent.click(screen.getByTestId('server-icon-workspace'));
+
+    await waitFor(() => expect(wsInstances.some((w) => w.serverId === 'srv-1' && !w.shareTarget)).toBe(true));
+    const wsOwned = wsInstances.find((w) => w.serverId === 'srv-1' && !w.shareTarget)!;
+    act(() => {
+      wsOwned.connected = true;
+      wsOwned.emitMessage({ type: 'session.event', event: 'connected', session: '', state: 'idle', reason: 'socket_open' });
+      wsOwned.emitMessage({ type: 'session_list', daemonVersion: '1.0.0', sessions: srv1SessionsState });
+    });
+    await waitFor(() => {
+      expect(panePropsByKey.get('srv-1:deck_cd_brain')?.ws).toBe(wsOwned);
+    });
+
+    // Open companion share on the EXACT SAME serverId srv-1 via the real SharedEntriesPanel row
+    await waitFor(() => {
+      const shareBadge = view.container.querySelector('[data-testid="shared-entry-account-badge-entry-overlap-comp"]');
+      expect(shareBadge).toBeTruthy();
+    });
+    const shareRow = view.container.querySelector('[data-testid="shared-entry-account-badge-entry-overlap-comp"]')!.closest('button.shared-entry-row')!;
+    fireEvent.click(shareRow);
+
+    await waitFor(() => {
+      const shareWs = wsInstances.find((w) => w.serverId === 'srv-1' && w.shareTarget && w.accountUserId === 'user-comp-2');
+      expect(shareWs).toBeTruthy();
+      expect(panePropsByKey.get('srv-1:deck_shared_comp')?.ws).toBe(shareWs);
+      expect(panePropsByKey.get('srv-1:deck_shared_comp')?.connected).toBe(true);
+    });
+    const wsShare = wsInstances.find((w) => w.serverId === 'srv-1' && w.shareTarget && w.accountUserId === 'user-comp-2')!;
+    act(() => {
+      wsShare.connected = true;
+      wsShare.emitMessage({ type: 'session.event', event: 'connected', session: '', state: 'idle', reason: 'socket_open' });
+    });
+
+    const { getPendingQuestionKey } = await import('../src/ask-question-dismiss.js');
+    // Answer on active companion share MUST route to wsShare and store under user-comp-2\0srv-1
+    act(() => {
+      panePropsByKey.get('srv-1:deck_shared_comp')?.onAskAnswer?.('tu-comp', 'ans-comp', 'ev-comp');
+    });
+    expect(wsShare.askAnswer).toHaveBeenCalledWith('deck_shared_comp', 'ans-comp', { toolUseId: 'tu-comp' });
+    expect(wsOwned.askAnswer).not.toHaveBeenCalled();
+    const compCardKey = getPendingQuestionKey('deck_shared_comp', 'tu-comp', 'ev-comp');
+    await waitFor(() => {
+      expect(activeAskDismissRef.current?.submittedAnswers?.get(compCardKey)).toBe('ans-comp');
+    });
+
+    // Return to primary owned srv-1 via Workspace -> ws, askAnswer, and submittedAnswers revert to primary scope
+    fireEvent.click(screen.getByTestId('server-icon-workspace'));
+    await waitFor(() => expect(screen.getByTestId('workspace-tab-server-srv-1::deck_cd_brain')).toBeTruthy());
+    fireEvent.click(screen.getByTestId('workspace-tab-server-srv-1::deck_cd_brain').closest('[role="tab"]')!);
+    await waitFor(() => {
+      expect(view.container.querySelector('[data-testid="session-pane-deck_cd_brain"][data-server-id="srv-1"]')?.getAttribute('data-active')).toBe('true');
+      const returnedWs = panePropsByKey.get('srv-1:deck_cd_brain')?.ws as { serverId?: string; accountUserId: string | null; shareTarget: Record<string, unknown> | null } | undefined;
+      expect(returnedWs?.serverId).toBe('srv-1');
+      expect(returnedWs?.accountUserId).toBeNull();
+      expect(returnedWs?.shareTarget).toBeNull();
+      expect(returnedWs).not.toBe(wsShare);
+    });
+    const wsOwnedReturn = panePropsByKey.get('srv-1:deck_cd_brain')?.ws as typeof wsOwned;
+    expect(activeAskDismissRef.current?.submittedAnswers?.get(compCardKey)).toBeUndefined();
+    act(() => {
+      panePropsByKey.get('srv-1:deck_cd_brain')?.onAskAnswer?.('tu-own', 'ans-own', 'ev-own');
+    });
+    expect(wsOwnedReturn.askAnswer).toHaveBeenCalledWith('deck_cd_brain', 'ans-own', { toolUseId: 'tu-own' });
+    expect(wsShare.askAnswer).toHaveBeenCalledTimes(1);
+  }, 20_000);
+
+  it('prevents stale parked HTTP /sub-sessions from resurrecting deleted rows, resetting live state, or dropping incognito sub-sessions (Round 4 P0 #2)', async () => {
+    const now = Date.now();
+    panePropsByKey.clear();
+    srv1SessionsState.splice(0, srv1SessionsState.length, {
+      name: 'deck_cd_brain', project_name: 'cd', role: 'brain', agent_type: 'codex-sdk', runtime_type: 'transport', state: 'idle', label: 'CD',
+    });
+    srv2SessionsState.splice(0, srv2SessionsState.length, {
+      name: 'deck_cd_brain', project_name: 'cd', role: 'brain', agent_type: 'codex-sdk', runtime_type: 'transport', state: 'idle', label: 'CD',
+    });
+    subSessionsByServerState.set('srv-1', [{
+      id: 'sub-del', server_id: 'srv-1', type: 'codex-sdk', shell_bin: null, runtime_type: 'transport', provider_id: 'codex-sdk',
+      provider_session_id: null, cwd: '/tmp/s1', label: 'Will Delete', closed_at: null, created_at: now, updated_at: now,
+      cc_session_id: null, gemini_session_id: null, parent_session: 'deck_cd_brain', description: null, cc_preset_id: null, requested_model: null, active_model: null,
+    }]);
+    writeCachedServerSessions('srv-1', [{ name: 'deck_cd_brain', project: 'cd', role: 'brain', agentType: 'codex-sdk', runtimeType: 'transport', state: 'idle', label: 'CD' }]);
+    writeCachedServerSessions('srv-2', [{ name: 'deck_cd_brain', project: 'cd', role: 'brain', agentType: 'codex-sdk', runtimeType: 'transport', state: 'idle', label: 'CD' }]);
+    serverPrefs.set(WORKSPACE_AGGREGATE_PREF_KEY, JSON.stringify({
+      v: {
+        version: 1,
+        items: [
+          { serverId: 'srv-1', sessionName: 'deck_cd_brain', serverName: 'k1-srv', project: 'cd', label: 'CD', agentType: 'codex-sdk', addedAt: 1 },
+          { serverId: 'srv-2', sessionName: 'deck_cd_brain', serverName: 'mini', project: 'cd', label: 'CD', agentType: 'codex-sdk', addedAt: 2 },
+        ],
+        lastTarget: { serverId: 'srv-1', sessionName: 'deck_cd_brain' },
+      },
+      t: now,
+    }));
+
+    const { App } = await import('../src/app.js');
+    const view = render(<App />);
+
+    await waitFor(() => expect(screen.getByTestId('server-icon-workspace')).toBeTruthy());
+    fireEvent.click(screen.getByTestId('server-icon-workspace'));
+
+    await waitFor(() => expect(wsInstances.some((w) => w.serverId === 'srv-1')).toBe(true));
+    const ws1 = wsInstances.find((w) => w.serverId === 'srv-1')!;
+    act(() => {
+      ws1.connected = true;
+      ws1.emitMessage({ type: 'session.event', event: 'connected', session: '', state: 'idle', reason: 'socket_open' });
+      ws1.emitMessage({ type: 'session_list', daemonVersion: '1.0.0', sessions: srv1SessionsState });
+      ws1.emitMessage({
+        type: 'subsession.created',
+        id: 'sub-incog',
+        sessionName: 'deck_sub_sub-incog',
+        sessionType: 'shell',
+        parentSession: 'deck_cd_brain',
+        label: 'Secret Worker',
+        state: 'running',
+        incognito: true,
+      });
+    });
+    await waitFor(() => {
+      const names = panePropsByKey.get('srv-1:deck_cd_brain')?.subSessions.map((s) => s.sessionName) ?? [];
+      expect(names).toContain('deck_sub_sub-del');
+      expect(names).toContain('deck_sub_sub-incog');
+    });
+
+    // Switch to srv-2 so srv-1 is parked
+    fireEvent.click(screen.getByTestId('workspace-tab-server-srv-2::deck_cd_brain').closest('[role="tab"]')!);
+    await waitFor(() => expect(wsInstances.some((w) => w.serverId === 'srv-2')).toBe(true));
+    const ws2 = wsInstances.find((w) => w.serverId === 'srv-2')!;
+    act(() => {
+      ws2.connected = true;
+      ws2.emitMessage({ type: 'session.event', event: 'connected', session: '', state: 'idle', reason: 'socket_open' });
+      ws2.emitMessage({ type: 'session_list', daemonVersion: '1.0.0', sessions: srv2SessionsState });
+    });
+    await waitFor(() => expect(view.container.querySelector('[data-testid="session-pane-deck_cd_brain"][data-server-id="srv-2"]')?.getAttribute('data-active')).toBe('true'));
+
+    // Hold parked HTTP /sub-sessions open while reconnect triggers background refresh
+    let resolveStale!: (res: Response) => void;
+    let staleGetStarted!: () => void;
+    const staleStartedPromise = new Promise<void>((r) => { staleGetStarted = r; });
+    subSessionListOverrides.set('srv-1', () => {
+      staleGetStarted();
+      return new Promise<Response>((resolve) => { resolveStale = resolve; });
+    });
+
+    act(() => {
+      ws1.emitMessage({ type: 'session.event', event: 'connected', session: '', state: 'idle', reason: 'reconnect' });
+    });
+    await staleStartedPromise;
+
+    // Newer WS events arrive WHILE stale HTTP GET is in flight
+    act(() => {
+      ws1.emitMessage({ type: 'subsession.removed', id: 'sub-del', sessionName: 'deck_sub_sub-del' });
+      ws1.emitMessage({
+        type: 'subsession.created',
+        id: 'sub-live',
+        sessionName: 'deck_sub_sub-live',
+        sessionType: 'codex-sdk',
+        parentSession: 'deck_cd_brain',
+        label: 'Live After Reconnect',
+        state: 'running',
+      });
+    });
+
+    // Now deliver the stale HTTP response that still has sub-del and lacks sub-live & sub-incog
+    resolveStale(makeJsonResponse({
+      subSessions: [{
+        id: 'sub-del', server_id: 'srv-1', type: 'codex-sdk', shell_bin: null, runtime_type: 'transport', provider_id: 'codex-sdk',
+        provider_session_id: null, cwd: '/tmp/s1', label: 'Will Delete', closed_at: null, created_at: now, updated_at: now,
+        cc_session_id: null, gemini_session_id: null, parent_session: 'deck_cd_brain', description: null, cc_preset_id: null, requested_model: null, active_model: null,
+      }],
+    }));
+    await act(async () => { await Promise.resolve(); await new Promise((r) => setTimeout(r, 20)); });
+
+    // Hold return HTTP GET open so hot switch first frame comes purely from the reconciled pool snapshot
+    let resolveReturn!: (res: Response) => void;
+    subSessionListOverrides.set('srv-1', () => new Promise<Response>((resolve) => { resolveReturn = resolve; }));
+
+    fireEvent.click(screen.getByTestId('workspace-tab-server-srv-1::deck_cd_brain').closest('[role="tab"]')!);
+    await waitFor(() => {
+      expect(view.container.querySelector('[data-testid="session-pane-deck_cd_brain"][data-server-id="srv-1"]')?.getAttribute('data-active')).toBe('true');
+      const names = panePropsByKey.get('srv-1:deck_cd_brain')?.subSessions.map((s) => s.sessionName) ?? [];
+      expect(names).toContain('deck_sub_sub-live');
+      expect(names).toContain('deck_sub_sub-incog');
+    });
+    expect(panePropsByKey.get('srv-1:deck_cd_brain')?.subSessions.map((s) => s.sessionName)).not.toContain('deck_sub_sub-del');
+
+    resolveReturn?.(makeJsonResponse({ subSessions: [] }));
   }, 20_000);
 });

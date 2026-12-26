@@ -95,6 +95,8 @@ export interface SessionPaneProps {
   isActive: boolean;
   /** Keep ChatView DOM and SessionControls draft mounted while inactive (aggregate LRU resident panes). */
   keepAlive?: boolean;
+  /** Mount ChatView eagerly while hidden for bounded prewarmed cross-server aggregate residents. */
+  prewarmMount?: boolean;
   /** Current view mode for this session. */
   viewMode: ViewMode;
   /** For future split-view focus highlighting. */
@@ -209,6 +211,7 @@ export function SessionPane({
   connected,
   isActive,
   keepAlive = false,
+  prewarmMount = false,
   keyboardActive,
   viewMode,
   quickData,
@@ -555,7 +558,7 @@ export function SessionPane({
   if (chatVisible && hasChatTimeline) {
     hasOpenedChatRef.current = true;
   }
-  const keepChatResident = keepAlive && hasOpenedChatRef.current && hasChatTimeline;
+  const keepChatResident = keepAlive && (hasOpenedChatRef.current || (prewarmMount && effectiveViewMode === 'chat')) && hasChatTimeline;
   const shouldMountChat = chatVisible || keepChatResident;
   const shouldMountControls = isActive || keepChatResident;
   const isShellLike = session.agentType === 'shell' || session.agentType === 'script';

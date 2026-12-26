@@ -13,6 +13,7 @@ import {
   buildPaneSessionKey,
   getAggregatePaneResidentMax,
   getAggregateWsPoolMax,
+  prewarmAggregateResidentPanes,
   scheduleIdleTimelineFlush,
   ScopedHandlerRegistry,
   updateAggregateResidentPanes,
@@ -472,5 +473,178 @@ describe('AggregateWsPool', () => {
     ws.emitMessage({ type: 'session.event', event: 'connected', session: '', state: 'idle' } as ServerMessage);
     ws.emitMessage({ type: DAEMON_MSG.RECONNECTED } as unknown as ServerMessage);
     expect(refresher).toHaveBeenCalledTimes(2);
+  });
+
+  it('refreshParkedSubSessions preserves live state and incognito rows, replays in-flight WS mutations, and discards stale/evicted/superseded responses', async () => {
+    const key = buildAggregateWsPoolKey(acct, 'srv-reconcile', null);
+    const { ws } = pool.acquire({ key, serverId: 'srv-reconcile', accountScopeKey: acct, maxEntries: 6, create: () => createMockWs('srv-reconcile', true) });
+    pool.park(key, {
+      daemonOnline: true,
+      sessionsLoaded: true,
+      subSessionsLoaded: true,
+      subSessions: [
+        {
+          id: 'sub-keep',
+          serverId: 'srv-reconcile',
+          type: 'codex-sdk',
+          sessionName: 'deck_sub_sub-keep',
+          runtimeType: 'transport',
+          providerId: 'codex-sdk',
+          providerSessionId: null,
+          shellBin: null,
+          cwd: '/a',
+          label: 'Keep',
+          closedAt: null,
+          ccSessionId: null,
+          geminiSessionId: null,
+          ccPresetId: null,
+          parentSession: 'deck_cd_brain',
+          description: null,
+          createdAt: 1,
+          updatedAt: 1,
+          state: 'running',
+        },
+        {
+          id: 'sub-del',
+          serverId: 'srv-reconcile',
+          type: 'codex-sdk',
+          sessionName: 'deck_sub_sub-del',
+          runtimeType: 'transport',
+          providerId: 'codex-sdk',
+          providerSessionId: null,
+          shellBin: null,
+          cwd: '/a',
+          label: 'Will Delete',
+          closedAt: null,
+          ccSessionId: null,
+          geminiSessionId: null,
+          ccPresetId: null,
+          parentSession: 'deck_cd_brain',
+          description: null,
+          createdAt: 1,
+          updatedAt: 1,
+          state: 'idle',
+        },
+        {
+          id: 'sub-incog',
+          serverId: 'srv-reconcile',
+          type: 'shell',
+          sessionName: 'deck_sub_sub-incog',
+          runtimeType: 'process',
+          providerId: null,
+          providerSessionId: null,
+          shellBin: null,
+          cwd: '/a',
+          label: 'Secret',
+          closedAt: null,
+          ccSessionId: null,
+          geminiSessionId: null,
+          ccPresetId: null,
+          parentSession: 'deck_cd_brain',
+          description: null,
+          createdAt: 1,
+          updatedAt: 1,
+          state: 'running',
+          incognito: true,
+        },
+      ],
+    }, 6);
+
+    let resolveStale!: (rows: Array<{ id: string; label: string }>) => void;
+    const stalePromise = pool.refreshParkedSubSessions(key, {
+      load: () => new Promise((resolve) => { resolveStale = resolve; }),
+      mergeItem: (item, existing) => ({
+        ...(existing ?? {
+          id: item.id,
+          serverId: 'srv-reconcile',
+          type: 'codex-sdk',
+          sessionName: `deck_sub_${item.id}`,
+          runtimeType: 'transport' as const,
+          providerId: 'codex-sdk',
+          providerSessionId: null,
+          shellBin: null,
+          cwd: '/a',
+          closedAt: null,
+          ccSessionId: null,
+          geminiSessionId: null,
+          ccPresetId: null,
+          parentSession: 'deck_cd_brain',
+          description: null,
+          createdAt: 1,
+          updatedAt: 1,
+        }),
+        id: item.id,
+        label: item.label,
+        state: existing && existing.state !== 'unknown' ? existing.state : 'unknown',
+      }),
+    });
+
+    // While HTTP GET is in flight, WS removes sub-del and creates sub-new
+    ws.emitMessage({ type: 'subsession.removed', id: 'sub-del', sessionName: 'deck_sub_sub-del' } as unknown as ServerMessage);
+    ws.emitMessage({
+      type: 'subsession.created',
+      id: 'sub-new',
+      sessionName: 'deck_sub_sub-new',
+      sessionType: 'codex-sdk',
+      parentSession: 'deck_cd_brain',
+      label: 'Live New',
+      state: 'running',
+    } as unknown as ServerMessage);
+
+    // Resolve stale HTTP GET that still includes sub-del and lacks sub-new and sub-incog
+    resolveStale([
+      { id: 'sub-keep', label: 'Keep' },
+      { id: 'sub-del', label: 'Stale Resurrect' },
+    ]);
+    await expect(stalePromise).resolves.toBe(true);
+
+    const subs = pool.getSnapshot(key)?.subSessions ?? [];
+    expect(subs.map((s) => s.id).sort()).toEqual(['sub-incog', 'sub-keep', 'sub-new']);
+    expect(subs.find((s) => s.id === 'sub-keep')?.state).toBe('running');
+    expect(subs.find((s) => s.id === 'sub-incog')?.incognito).toBe(true);
+    expect(subs.find((s) => s.id === 'sub-new')?.state).toBe('running');
+
+    // Superseding refresh discards the older response completely
+    let resolveOld!: (rows: Array<{ id: string }>) => void;
+    let resolveNew!: (rows: Array<{ id: string }>) => void;
+    const pOld = pool.refreshParkedSubSessions(key, {
+      load: () => new Promise((r) => { resolveOld = r; }),
+      mergeItem: (item, existing) => existing ?? ({ ...subs[0]!, id: item.id, sessionName: `deck_sub_${item.id}` }),
+    });
+    const pNew = pool.refreshParkedSubSessions(key, {
+      load: () => new Promise((r) => { resolveNew = r; }),
+      mergeItem: (item, existing) => existing ?? ({ ...subs[0]!, id: item.id, sessionName: `deck_sub_${item.id}` }),
+    });
+    resolveNew([{ id: 'sub-keep' }]);
+    await expect(pNew).resolves.toBe(true);
+    resolveOld([{ id: 'sub-old-ghost' }]);
+    await expect(pOld).resolves.toBe(false);
+    expect((pool.getSnapshot(key)?.subSessions ?? []).some((s) => s.id === 'sub-old-ghost')).toBe(false);
+
+    // Evicted entry discards in-flight refresh
+    let resolveEvicted!: (rows: Array<{ id: string }>) => void;
+    const pEvicted = pool.refreshParkedSubSessions(key, {
+      load: () => new Promise((r) => { resolveEvicted = r; }),
+      mergeItem: (item, existing) => existing ?? ({ ...subs[0]!, id: item.id, sessionName: `deck_sub_${item.id}` }),
+    });
+    pool.evict(key);
+    resolveEvicted([{ id: 'sub-keep' }]);
+    await expect(pEvicted).resolves.toBe(false);
+  });
+
+  it('prewarmAggregateResidentPanes inserts at LRU back within maxCount and keeps referential stability', () => {
+    const k = (s: string, n: string) => buildPaneSessionKey(s, n);
+    const valid = new Set([k('s1', 'a'), k('s2', 'a'), k('s3', 'a'), k('s4', 'a')]);
+    const activeOnly = updateAggregateResidentPanes([], { serverId: 's1', sessionName: 'a' }, valid, 3);
+    const warmed = prewarmAggregateResidentPanes(
+      activeOnly,
+      [{ serverId: 's2', sessionName: 'a' }, { serverId: 's3', sessionName: 'a' }, { serverId: 's4', sessionName: 'a' }],
+      valid,
+      3,
+    );
+    // MRU (s1:a) stays at end; prewarmed entries fill remaining 2 slots at LRU back
+    expect(warmed.map((i) => i.key)).toEqual([k('s2', 'a'), k('s3', 'a'), k('s1', 'a')]);
+    // At capacity: returns exact same reference
+    expect(prewarmAggregateResidentPanes(warmed, [{ serverId: 's4', sessionName: 'a' }], valid, 3)).toBe(warmed);
   });
 });
