@@ -957,19 +957,20 @@ html.pro-unlocked .controls-auto-dictate-toast.is-enabled .queue-append-success-
   box-shadow: 0 -8px 22px rgba(0,0,0,0.28), inset 0 1px 0 rgba(255,255,255,0.04);
   flex-shrink: 0;
 }
-@keyframes scan-sweep { 0% { transform: translate3d(0, 0, 0) scaleX(0.05); opacity: 0; } 20% { transform: translate3d(0, 0, 0) scaleX(1); opacity: 1; } 80% { transform: translate3d(66.66%, 0, 0) scaleX(1); opacity: 1; } 100% { transform: translate3d(161.66%, 0, 0) scaleX(0.05); opacity: 0; } }
+@keyframes scan-sweep { 0% { transform: translate3d(-100%, 0, 0); } 100% { transform: translate3d(267%, 0, 0); } }
 /* Stack the composer above the task-pair status panel (z-index 12 in
    .chat-view-wrap): its upward-opening menus (model, audit, OpenSpec…) live
    inside .shortcuts-row's own z-index:1 context and were drawn under the panel.
    Keep overflow-x visible so inline menus (.menu-dropdown-p2p, .session-actions-menu,
    .menu-dropdown-auto) are never clipped inside narrow floating sub-session windows;
-   scan-sweep stays strictly inside [0%, 100%] via bounded translate3d + scaleX. */
+   .controls-wrapper-sweep isolates and clips only the 2px scan-sweep bar. */
 .controls-wrapper { position: relative; z-index: 13; isolation: isolate; }
-.controls-wrapper::before { content: ''; position: absolute; top: 0; left: 0; width: 60%; height: 2px; transform-origin: left center; transform: translate3d(0, 0, 0) scaleX(0.05); background: linear-gradient(90deg, transparent, #00e5ff, #818cf8, #00e5ff, transparent); z-index: 2; opacity: 0; transition: opacity 0.3s ease-out; pointer-events: none; }
+.controls-wrapper-sweep { position: absolute; top: 0; left: 0; right: 0; height: 2px; overflow: hidden; pointer-events: none; z-index: 2; contain: strict; }
+.controls-wrapper-sweep::before { content: ''; position: absolute; top: 0; left: 0; width: 60%; height: 2px; transform: translate3d(-100%, 0, 0); background: linear-gradient(90deg, transparent, #00e5ff, #818cf8, #00e5ff, transparent); opacity: 0; transition: opacity 0.3s ease-out; pointer-events: none; }
 .controls-wrapper::after { content: ''; position: absolute; inset: 0; background: repeating-linear-gradient(90deg, transparent 0 22px, rgba(125,211,252,0.025) 22px 23px); opacity: 0.55; pointer-events: none; }
-.controls-wrapper-running::before { contain: layout style paint; will-change: transform; animation: scan-sweep 3s linear infinite; opacity: 1; }
+.controls-wrapper-running .controls-wrapper-sweep::before { contain: layout style paint; will-change: transform; animation: scan-sweep 3s linear infinite; opacity: 1; }
 @media (prefers-reduced-motion: reduce) {
-  .controls-wrapper-running::before {
+  .controls-wrapper-running .controls-wrapper-sweep::before {
     animation: none;
     left: 0;
     width: 100%;
@@ -42451,7 +42452,7 @@ html .layout .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn[a
   display: none;
 }
 
-.layout .controls-wrapper::before {
+.layout .controls-wrapper-sweep::before {
   background: linear-gradient(90deg, transparent, rgba(56, 189, 248, 0.85), rgba(129, 140, 248, 0.9), rgba(56, 189, 248, 0.85), transparent);
 }
 
@@ -43591,7 +43592,7 @@ html.pro-unlocked .layout .supervision-task-console-body::-webkit-scrollbar-thum
   background: var(--pro-gold-scroll-hover);
 }
 
-html.pro-unlocked .layout .controls-wrapper::before {
+html.pro-unlocked .layout .controls-wrapper-sweep::before {
   background: linear-gradient(90deg, transparent, rgba(245, 196, 81, 0.92), rgba(254, 243, 199, 0.98), rgba(245, 196, 81, 0.92), transparent);
   box-shadow: 0 0 8px rgba(245, 196, 81, 0.42);
 }

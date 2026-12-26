@@ -2962,7 +2962,7 @@ describe('styles.css regression contracts', () => {
     expect(swipeSettledRule).toMatch(/animation:\s*none/);
     expect(swipeSettledRule).toMatch(/will-change:\s*auto/);
 
-    expect(cssWithoutComments).not.toMatch(/html\[data-native-platform="ios"\]\s+\.controls-wrapper-running::before[\s\S]*?animation:\s*none/);
+    expect(cssWithoutComments).not.toMatch(/html\[data-native-platform="ios"\]\s+\.controls-wrapper-running\s+\.controls-wrapper-sweep::before[\s\S]*?animation:\s*none/);
     expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.controls-queued-hint::after[\s\S]*?animation:\s*none/);
     expect(cssWithoutComments).not.toMatch(/html\[data-native-platform="ios"\]\s+\.shortcut-btn-auto-active::before[\s\S]*?animation:\s*none/);
     expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.delegation-reply-card\[data-verdict\]::before[\s\S]*?animation:\s*none/);
@@ -2997,7 +2997,7 @@ describe('styles.css regression contracts', () => {
 
     const reducedBlocks = extractBalancedAtRuleBlocks(cssWithoutComments, /@media\s*\(prefers-reduced-motion:\s*reduce\)/).join('\n');
     expect(reducedBlocks).toMatch(/\.global-task-mode-overlay[\s\S]*?\.global-task-mode-overlay\.is-swipe-exiting[\s\S]*?\.task-mode-swipe-scrim[\s\S]*?\.task-mode-swipe-scrim\.is-exit[\s\S]*?\.task-mode-swipe-preview[\s\S]*?\.pinch-task-mode-indicator[\s\S]*?animation:\s*none[\s\S]*?transition:\s*none/);
-    expect(reducedBlocks).toMatch(/\.controls-wrapper-running::before\s*\{[^}]*animation:\s*none;[^}]*left:\s*0;[^}]*width:\s*100%/);
+    expect(reducedBlocks).toMatch(/\.controls-wrapper-running\s+\.controls-wrapper-sweep::before\s*\{[^}]*animation:\s*none;[^}]*left:\s*0;[^}]*width:\s*100%/);
   });
 
   it('promotes the Global Apple Liquid Glass CSS rules under .layout without unguarded blur, desktop wrap regressions, or ChatView item mutations', () => {
@@ -3047,7 +3047,7 @@ describe('styles.css regression contracts', () => {
     expect(glassCss).toContain('.layout .session-usage-footer');
     expect(glassCss).toContain('.layout .shortcut-btn-nondev-mode.is-on');
     expect(glassCss).toContain('.layout .controls-wrapper');
-    expect(glassCss).toMatch(/\.layout\s+\.controls-wrapper::before\s*\{[^}]*rgba\(56,\s*189,\s*248/);
+    expect(glassCss).toMatch(/\.layout\s+\.controls-wrapper-sweep::before\s*\{[^}]*rgba\(56,\s*189,\s*248/);
     expect(glassCss).toContain('.layout .controls-composer');
     expect(glassCss).toContain('.layout .controls-composer-voice-ready');
     expect(glassCss).toContain('.layout .subsession-bar');
@@ -3190,7 +3190,7 @@ describe('styles.css regression contracts', () => {
     expect(css).toMatch(/html\.pro-unlocked\s+\.layout\s+\.subsession-card:not\(\.subsession-card-rail\)\s+\.subsession-card-ctx-fill\s*\{[^}]*background:/);
     expect(css).toMatch(/html\.pro-unlocked\s+\.layout\s+\.chat-view::-webkit-scrollbar-thumb/);
     expect(css).toMatch(/html\.pro-unlocked\s+\.layout\s+\.subcard:not\(\.subcard-open\):not\(\.subcard-focused\):not\(:hover\)/);
-    expect(css).toMatch(/html\.pro-unlocked\s+\.layout\s+\.controls-wrapper::before\s*\{[^}]*rgba\(245,\s*196,\s*81/);
+    expect(css).toMatch(/html\.pro-unlocked\s+\.layout\s+\.controls-wrapper-sweep::before\s*\{[^}]*rgba\(245,\s*196,\s*81/);
     expect(css).toMatch(/html\.pro-unlocked\s+\.layout\s+\.subcard-running-pulse::after,\s*html\.pro-unlocked\s+\.layout\s+\.tab\.busy::after\s*\{[^}]*rgba\(245,\s*196,\s*81/);
     expect(css).toMatch(/html\.pro-unlocked\s+\.layout\s+\.session-ctx-bar\s*\{[^}]*border-color:\s*var\(--pro-gold-border\)/);
   });
@@ -3829,8 +3829,8 @@ describe('styles.css regression contracts', () => {
     expect(cssWithoutComments).not.toMatch(/html\[data-native-platform="ios"\]\s+\.quick-sdk-install-progress-bar\.is-indeterminate[\s\S]*?animation:\s*none/);
     expect(cssWithoutComments).not.toMatch(/html\[data-native-platform="ios"\]\s+\.controlled-nodes-kicker-signal[\s\S]*?animation:\s*none/);
     expect(cssWithoutComments).not.toMatch(/html\[data-native-platform="ios"\]\s+\.download-transfer-progress\.indeterminate\s*>\s*span[\s\S]*?animation:\s*none/);
-    expect(cssWithoutComments).not.toMatch(/html\[data-native-platform="ios"\]\s+(?:\.layout\s+)?\.controls-wrapper-running::before[\s\S]*?animation:\s*none/);
-    expect(cssWithoutComments).not.toMatch(/html\.pro-unlocked\[data-native-platform="ios"\]\s+\.layout\s+\.controls-wrapper-running::before[\s\S]*?animation:\s*none/);
+    expect(cssWithoutComments).not.toMatch(/html\[data-native-platform="ios"\]\s+(?:\.layout\s+)?\.controls-wrapper-running\s+\.controls-wrapper-sweep::before[\s\S]*?animation:\s*none/);
+    expect(cssWithoutComments).not.toMatch(/html\.pro-unlocked\[data-native-platform="ios"\]\s+\.layout\s+\.controls-wrapper-running\s+\.controls-wrapper-sweep::before[\s\S]*?animation:\s*none/);
     expect(cssWithoutComments).not.toMatch(/html\[data-native-platform="ios"\]\s+\.layout\s+\.global-task-mode-entry-btn[\s\S]*?animation:\s*none/);
     expect(cssWithoutComments).not.toMatch(/html\[data-native-platform="ios"\]\s+\.layout\s+\.global-task-mode-entry-btn\.is-attention[\s\S]*?animation:\s*none/);
     expect(cssWithoutComments).not.toMatch(/html\[data-native-platform="ios"\]\s+\.chat-supervision-heartbeat-glyph[\s\S]*?animation:\s*none/);
@@ -4150,8 +4150,8 @@ describe('styles.css regression contracts', () => {
       '.pc-app-update-progress-fill.is-indeterminate',
       '.subcard-running-pulse::after',
       '.tab.busy::after',
-      '.controls-wrapper-running::before',
-      '.layout .controls-wrapper-running::before',
+      '.controls-wrapper-running .controls-wrapper-sweep::before',
+      '.layout .controls-wrapper-running .controls-wrapper-sweep::before',
       '.layout .subcard-running-pulse::after',
       '.layout .tab.busy::after',
       'html.pro-unlocked .layout .subcard-running-pulse::after',
@@ -4270,6 +4270,7 @@ describe('styles.css regression contracts', () => {
         <div class="layout">
           <div class="tab busy"></div>
           <div class="controls-wrapper controls-wrapper-running">
+            <div class="controls-wrapper-sweep" aria-hidden="true"></div>
             <div class="controls-composer-voice-ready"></div>
             <div class="controls-composer-voice-holding"><textarea class="controls-input"></textarea></div>
             <button type="button" class="controls-queued-pill">2 queued</button>
@@ -4374,7 +4375,7 @@ describe('styles.css regression contracts', () => {
           autoOrbitBefore: anim('.shortcut-btn-auto-active', '::before'),
           autoScanAfter: anim('.shortcut-btn-auto-active', '::after'),
           autoDot: anim('.shortcut-btn-auto-active .shortcut-btn-auto-dot'),
-          controlsRunningBefore: anim('.controls-wrapper-running', '::before'),
+          controlsRunningBefore: anim('.controls-wrapper-running .controls-wrapper-sweep', '::before'),
           tabBusyAfter: anim('.tab.busy', '::after'),
           subcardRunningAfter: anim('.subcard-running-pulse', '::after'),
           toolActivityBefore: anim('.chat-tool-activity.is-running', '::before'),
@@ -4710,21 +4711,102 @@ describe('styles.css regression contracts', () => {
     expect(controlsWrapperPosRule).toMatch(/isolation:\s*isolate/);
     // Keep overflow-x unclipped so inline popups inside narrow floating sub-session windows are never cropped.
     expect(controlsWrapperPosRule).not.toMatch(/overflow-x:\s*clip|overflow:\s*hidden|contain:\s*paint/);
-    const controlsWrapperBefore = cssWithoutComments.match(/\.controls-wrapper::before\s*\{[^}]*\}/)?.[0] ?? '';
-    expect(controlsWrapperBefore).toMatch(/top:\s*0;/);
-    expect(controlsWrapperBefore).not.toMatch(/top:\s*-1px/);
-    expect(controlsWrapperBefore).toMatch(/transform-origin:\s*left\s+center/);
+    const controlsWrapperSweep = cssWithoutComments.match(/\.controls-wrapper-sweep\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(controlsWrapperSweep).toMatch(/top:\s*0;/);
+    expect(controlsWrapperSweep).toMatch(/height:\s*2px;/);
+    expect(controlsWrapperSweep).toMatch(/overflow:\s*hidden;/);
+    expect(controlsWrapperSweep).toMatch(/contain:\s*strict;/);
+    const controlsWrapperSweepBefore = cssWithoutComments.match(/\.controls-wrapper-sweep::before\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(controlsWrapperSweepBefore).toMatch(/top:\s*0;/);
+    expect(controlsWrapperSweepBefore).not.toMatch(/top:\s*-1px/);
+    expect(controlsWrapperSweepBefore).toMatch(/width:\s*60%;/);
+    expect(controlsWrapperSweepBefore).toMatch(/transform:\s*translate3d\(-100%,\s*0,\s*0\)/);
     const scanSweepKeyframe = cssWithoutComments.match(/@keyframes\s+scan-sweep\s*\{[^\n]+\}/)?.[0] ?? '';
-    expect(scanSweepKeyframe).toContain('translate3d(0, 0, 0) scaleX(0.05)');
-    expect(scanSweepKeyframe).toContain('translate3d(66.66%, 0, 0) scaleX(1)');
-    expect(scanSweepKeyframe).toContain('translate3d(161.66%, 0, 0) scaleX(0.05)');
-    expect(scanSweepKeyframe).not.toContain('translate3d(-100%');
-    expect(scanSweepKeyframe).not.toContain('translate3d(267%');
+    expect(scanSweepKeyframe).toContain('0% { transform: translate3d(-100%, 0, 0); }');
+    expect(scanSweepKeyframe).toContain('100% { transform: translate3d(267%, 0, 0); }');
+    expect(scanSweepKeyframe).not.toContain('clip-path');
+    expect(scanSweepKeyframe).not.toContain('scaleX(');
+    expect(scanSweepKeyframe).not.toContain('opacity');
 
     const tabWrapRule = cssWithoutComments.match(/\.tab-wrap\s*\{[^}]*\}/)?.[0] ?? '';
     expect(tabWrapRule).toMatch(/isolation:\s*isolate/);
     const tabRule = cssWithoutComments.match(/\.tab\s*\{[^}]*\}/)?.[0] ?? '';
     expect(tabRule).toMatch(/overflow:\s*visible/);
     expect(tabRule).not.toMatch(/contain:\s*paint|overflow:\s*hidden/);
+  });
+
+  it('keeps scan-sweep at constant width/opacity while clipping to controls-wrapper-sweep and allowing inline menus to overflow in Chromium', async () => {
+    const browserType = (require('playwright') as typeof import('playwright')).chromium;
+    if (!existsSync(browserType.executablePath())) {
+      return;
+    }
+
+    const browser = await browserType.launch({ headless: true });
+    try {
+      const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
+      await page.setContent(`<!doctype html><html><head><style>${css}</style></head><body>
+        <div style="margin: 120px 200px; width: 320px;">
+          <div class="controls-wrapper controls-wrapper-running" style="height: 60px;">
+            <div class="controls-wrapper-sweep" aria-hidden="true"></div>
+            <div class="menu-wrap">
+              <div class="menu-dropdown menu-dropdown-p2p" style="display:block; width:360px; height:40px; right:0; bottom:calc(100% + 4px);">menu</div>
+            </div>
+          </div>
+        </div>
+      </body></html>`);
+
+      const sampleAt = async (fraction: number) => page.evaluate((frac) => {
+        const wrapper = document.querySelector('.controls-wrapper') as HTMLElement;
+        const sweep = document.querySelector('.controls-wrapper-sweep') as HTMLElement;
+        const menu = document.querySelector('.menu-dropdown-p2p') as HTMLElement;
+        const anim = sweep.getAnimations({ subtree: true }).find((a) => (a as CSSAnimation).animationName === 'scan-sweep') as CSSAnimation;
+        anim.pause();
+        anim.currentTime = frac * 3000;
+        const cs = getComputedStyle(sweep, '::before');
+        const sweepCs = getComputedStyle(sweep);
+        const wrapperCs = getComputedStyle(wrapper);
+        const m = new DOMMatrixReadOnly(cs.transform);
+        const w = parseFloat(cs.width);
+        const sr = sweep.getBoundingClientRect();
+        const wr = wrapper.getBoundingClientRect();
+        const mr = menu.getBoundingClientRect();
+        return {
+          width: w,
+          wrapperWidth: wr.width,
+          sweepHeight: sr.height,
+          sweepTopDelta: sr.top - wr.top,
+          wrapperBorderTop: parseFloat(wrapperCs.borderTopWidth),
+          sweepOverflow: sweepCs.overflow,
+          opacity: parseFloat(cs.opacity),
+          tx: m.m41,
+          menuLeftDelta: mr.left - wr.left,
+        };
+      }, fraction);
+
+      const entryMid = await sampleAt(0.13625);
+      const center = await sampleAt(0.3633);
+      const exitMid = await sampleAt(0.59035);
+      const pauseGap = await sampleAt(0.86);
+
+      // Dedicated 2px clipping host sits flush at the padding-box top inside .controls-wrapper (zero bleed above wrapper)
+      for (const s of [entryMid, center, exitMid, pauseGap]) {
+        expect(s.sweepHeight).toBe(2);
+        expect(s.sweepTopDelta).toBe(s.wrapperBorderTop);
+        expect(s.sweepTopDelta).toBeGreaterThanOrEqual(0);
+        expect(s.sweepOverflow).toBe('hidden');
+        // Constant width (60% of 320px = 192px) and constant opacity (1) across every frame
+        expect(s.width).toBeCloseTo(192, 0);
+        expect(s.opacity).toBeCloseTo(1, 2);
+        // Inline menu (360px) extends 40px left outside 320px .controls-wrapper without clipping
+        expect(s.menuLeftDelta).toBeLessThan(-30);
+      }
+      // Verbatim original linear X trajectory (entry midpoint -> middle -> exit midpoint -> offscreen pause)
+      expect(entryMid.tx).toBeCloseTo(-96, 0);
+      expect(center.tx).toBeCloseTo(64, 0);
+      expect(exitMid.tx).toBeCloseTo(224, 0);
+      expect(pauseGap.tx).toBeGreaterThan(320);
+    } finally {
+      await browser.close();
+    }
   });
 });

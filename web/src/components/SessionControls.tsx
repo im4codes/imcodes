@@ -16276,6 +16276,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     )}
     {activeSessionIncognito && <div class="incognito-session-badge" role="status" title={t('session.incognito_hint')}>🕶️ {t('session.incognito')}</div>}
     <div ref={controlsWrapperRef} class={`controls-wrapper${showRunningSweep ? ' controls-wrapper-running' : ''}${mobileComposerExpanded ? ' controls-wrapper-mobile-expanded' : ''}`}>
+      <div class="controls-wrapper-sweep" aria-hidden="true" />
       {dropOverlayStyle && createPortal(
         <div class="session-file-drop-overlay" style={dropOverlayStyle}>
           <div class="session-file-drop-card">

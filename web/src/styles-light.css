@@ -2541,7 +2541,7 @@ html[data-theme="light"] .controls-target-child {
   color: #0f172a;
 }
 
-html[data-theme="light"].pro-unlocked .layout .controls-wrapper::before {
+html[data-theme="light"].pro-unlocked .layout .controls-wrapper-sweep::before {
   background: linear-gradient(90deg, transparent, rgba(180, 130, 24, 0.72), rgba(245, 196, 81, 0.9), rgba(180, 130, 24, 0.72), transparent);
   box-shadow: none;
 }
