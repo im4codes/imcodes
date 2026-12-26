@@ -1130,7 +1130,7 @@ describe('SessionControls iOS native UIPasteControl overlay', () => {
       // Zero spurious hit-test reflows from clock ticks, chat streaming, or ambient animations
       expect(elementFromPointSpy).not.toHaveBeenCalled();
 
-      // Opening a modal dialog MUST trigger an immediate occlusion check and hide the native overlay
+      // Opening a modal dialog via DOM insertion MUST trigger an immediate occlusion check and hide the native overlay
       const modal = document.createElement('div');
       modal.setAttribute('role', 'dialog');
       occluded = true;
@@ -1141,6 +1141,24 @@ describe('SessionControls iOS native UIPasteControl overlay', () => {
       expect(elementFromPointSpy).toHaveBeenCalled();
       expect(pluginMocks.hideOverlay).toHaveBeenCalled();
       modal.remove();
+
+      // Already-mounted node toggling role="dialog" (and removing it) MUST trigger immediate occlusion check & hide
+      const existingNode = document.createElement('div');
+      document.body.appendChild(existingNode);
+      occluded = false;
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 30));
+      });
+      pluginMocks.hideOverlay.mockClear();
+      elementFromPointSpy.mockClear();
+      occluded = true;
+      await act(async () => {
+        existingNode.setAttribute('role', 'dialog');
+        await new Promise((r) => setTimeout(r, 30));
+      });
+      expect(elementFromPointSpy).toHaveBeenCalled();
+      expect(pluginMocks.hideOverlay).toHaveBeenCalled();
+      existingNode.remove();
     } finally {
       clock.remove();
       chat.remove();

@@ -598,6 +598,7 @@ export class WatchProjectionStore {
   private locale = 'en';
   private servers: WatchServerRow[] = [];
   private prefListCache = new Map<string, { raw: string | null; list: string[]; set: Set<string>; index: Map<string, number> }>();
+  private lastSyncedPrefSignature: string | null = null;
   private globalTasks: GlobalTaskSummaryRow[] = [];
   private latestBrainTexts: Record<string, GlobalTaskBrainTextEvent> = {};
   private sessionsByName = new Map<string, WatchSessionRow>();
@@ -853,14 +854,22 @@ export class WatchProjectionStore {
     this.maybePush();
   }
 
+  private getCurrentPrefSignature(): string {
+    const orderRaw = this.readCachedPrefEntry('rcc_sync_tab_order').raw;
+    const pinnedRaw = this.readCachedPrefEntry('rcc_sync_tab_pinned').raw;
+    return JSON.stringify([orderRaw, pinnedRaw]);
+  }
+
   setServers(servers: WatchServerRow[]): void {
     const dedup = new Map<string, WatchServerRow>();
     for (const server of servers) {
       dedup.set(server.id, { ...server });
     }
     const nextServers = [...dedup.values()];
-    if (sameServerRows(this.servers, nextServers)) return;
+    const prefSignature = this.getCurrentPrefSignature();
+    if (sameServerRows(this.servers, nextServers) && this.lastSyncedPrefSignature === prefSignature) return;
     this.servers = nextServers;
+    this.lastSyncedPrefSignature = prefSignature;
     this.maybePush();
   }
 
@@ -875,6 +884,7 @@ export class WatchProjectionStore {
     this.snapshotStatus = status;
     if (status === 'switching') {
       this.clearSessionProjectionMaps();
+      this.lastSyncedPrefSignature = null;
       this.generatedAt = 0;
       this.notifyLiveActivityHints();
       this.refreshSessionSummariesAndNotify();
@@ -899,6 +909,7 @@ export class WatchProjectionStore {
     this.aiSummaryCooldownAt.clear();
     this.abortAiSummaryEnrichment();
     this.clearSessionProjectionMaps();
+    this.lastSyncedPrefSignature = null;
     this.snapshotStatus = 'stale';
     this.generatedAt = 0;
     this.notifyLiveActivityHints();
@@ -992,13 +1003,17 @@ export class WatchProjectionStore {
     if (prunedChanged) hintsChanged = true;
     this.snapshotStatus = 'fresh';
     if (hintsChanged) this.notifyLiveActivityHints();
+    const prefSignature = this.getCurrentPrefSignature();
+    const prefChanged = this.lastSyncedPrefSignature !== prefSignature;
     const sessionsUnchanged = !serverChanged
+      && !prefChanged
       && prevStatus === 'fresh'
       && !hintsChanged
       && this.generatedAt !== 0
       && sameSessionMaps(prevSessions, this.sessionsByName)
       && sameParentMaps(prevParents, this.parentSessionByName);
     if (sessionsUnchanged) return;
+    this.lastSyncedPrefSignature = prefSignature;
     this.refreshSessionSummariesAndNotify();
     this.enqueueAiSummaryEnrichment();
     this.maybePush(this.generatedAt === 0);

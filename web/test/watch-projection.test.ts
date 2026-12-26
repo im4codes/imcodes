@@ -2417,7 +2417,7 @@ describe('watch projection store', () => {
     vi.useFakeTimers();
     const parseSpy = vi.spyOn(JSON, 'parse');
     const localeCompareSpy = vi.spyOn(String.prototype, 'localeCompare');
-    const syncSnapshot = vi.fn(async () => {});
+    const syncSnapshot = vi.fn(async (_snapshot: WatchApplicationContext) => {});
     const store = createWatchProjectionStore({
       now: () => 10_000,
       debounceMs: 10,
@@ -2446,17 +2446,31 @@ describe('watch projection store', () => {
       store.getSnapshot();
       expect(parseSpy).not.toHaveBeenCalled();
 
-      // Changing localStorage raw string immediately updates sort order
+      // Changing localStorage raw string immediately updates sort order AND causes the next session-list update to push the new snapshot
       localStorage.setItem('rcc_sync_tab_pinned', JSON.stringify(['deck_a']));
       expect(store.getSnapshot().sessions[0]?.sessionName).toBe('deck_a');
       expect(parseSpy).toHaveBeenCalled();
 
-      // No-op updateFromSessionListWithSubs & setServers skip redundant flushes
+      syncSnapshot.mockClear();
+      store.updateFromSessionListWithSubs(server, sessions, []);
+      await vi.advanceTimersByTimeAsync(20);
+      expect(syncSnapshot).toHaveBeenCalledTimes(1);
+      expect(syncSnapshot.mock.calls[0]?.[0]?.sessions[0]?.sessionName).toBe('deck_a');
+
+      // Truly repeated updateFromSessionListWithSubs & setServers with unchanged preferences skip redundant flushes
       syncSnapshot.mockClear();
       store.updateFromSessionListWithSubs(server, sessions, []);
       store.setServers([server]);
       await vi.advanceTimersByTimeAsync(50);
       expect(syncSnapshot).not.toHaveBeenCalled();
+
+      // Order preference change alone also triggers a fresh push on setServers
+      localStorage.setItem('rcc_sync_tab_order', JSON.stringify(['deck_d', 'deck_b']));
+      syncSnapshot.mockClear();
+      store.setServers([server]);
+      await vi.advanceTimersByTimeAsync(20);
+      expect(syncSnapshot).toHaveBeenCalledTimes(1);
+      expect(syncSnapshot.mock.calls[0]?.[0]?.sessions.slice(0, 3).map((s) => s.sessionName)).toEqual(['deck_a', 'deck_d', 'deck_b']);
     } finally {
       store.dispose();
       parseSpy.mockRestore();

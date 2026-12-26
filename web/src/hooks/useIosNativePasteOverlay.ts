@@ -402,8 +402,10 @@ export function useIosNativePasteOverlay<TOwnerSnapshot>({
             // Immediate sync for attribute changes on ancestors of the paste button (class/style/hidden/aria-hidden)
             // or any overlay/modal/dialog/popover/sheet/drawer/menu/toast mutation.
             // Do NOT treat unrelated childList appends on document.body as button-ancestor mutations.
+            const isOverlayAttrToggle = rec.type === 'attributes'
+              && (rec.attributeName === 'role' || rec.attributeName === 'aria-modal' || rec.attributeName === 'open');
             const touchesBtnAncestor = rec.type === 'attributes' && Boolean(btnEl && target.contains(btnEl));
-            let touchesOverlay = isOverlayElement(target);
+            let touchesOverlay = isOverlayAttrToggle || isOverlayElement(target);
             if (!touchesOverlay && rec.type === 'childList') {
               for (const node of rec.addedNodes) {
                 if (isOrContainsOverlayCandidate(node) || (btnEl && node.contains(btnEl))) {
@@ -442,7 +444,7 @@ export function useIosNativePasteOverlay<TOwnerSnapshot>({
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ['class', 'style', 'hidden', 'aria-hidden', 'aria-modal'],
+      attributeFilter: ['class', 'style', 'hidden', 'aria-hidden', 'aria-modal', 'role', 'open'],
     });
 
     const onMotionEnd = (event: Event) => {
