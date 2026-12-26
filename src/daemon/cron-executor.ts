@@ -430,20 +430,46 @@ export function buildCronPreCheckSpawnEnv(
   extraEnv?: Record<string, string>,
   options: CronPreCheckSpawnEnvOptions = {},
 ): NodeJS.ProcessEnv {
-  const spawnEnv: NodeJS.ProcessEnv = extraEnv ? { ...baseEnv, ...extraEnv } : { ...baseEnv };
-  // Never expose daemon owner machine-authority credentials to preCheck shell scripts.
-  delete spawnEnv[OWNER_MACHINE_AUTHORITY_FIELD];
-  delete spawnEnv.IMCODES_OWNER_MACHINE_AUTHORITY;
-
   const platform = options.platform ?? process.platform;
   const isWin = platform === 'win32';
   const sep = isWin ? ';' : ':';
   const pathDirname = isWin ? win32.dirname : dirname;
   const pathJoin = isWin ? win32.join : join;
-  const pathKey = isWin
-    ? (Object.keys(spawnEnv).find((k) => k.toLowerCase() === 'path') ?? 'PATH')
-    : 'PATH';
   const pathExists = options.pathExists ?? existsSync;
+
+  let spawnEnv: NodeJS.ProcessEnv;
+  let pathKey = 'PATH';
+  let appDataKey = 'APPDATA';
+  let imcodesBinKey = 'IMCODES_BIN';
+
+  if (isWin) {
+    // Merge case-insensitively on Windows so duplicate keys like Path + PATH
+    // never survive side-by-side (Node Windows spawn sorts keys and can drop
+    // whichever variant loses the sort order).
+    const merged = new Map<string, { key: string; value: string | undefined }>();
+    const put = (key: string, value: string | undefined): void => {
+      merged.set(key.toLowerCase(), { key, value });
+    };
+    for (const [k, v] of Object.entries(baseEnv)) put(k, v);
+    if (extraEnv) {
+      for (const [k, v] of Object.entries(extraEnv)) put(k, v);
+    }
+    merged.delete(OWNER_MACHINE_AUTHORITY_FIELD.toLowerCase());
+    merged.delete('imcodes_owner_machine_authority');
+    spawnEnv = {};
+    for (const { key, value } of merged.values()) {
+      spawnEnv[key] = value;
+    }
+    pathKey = merged.get('path')?.key ?? 'PATH';
+    appDataKey = merged.get('appdata')?.key ?? 'APPDATA';
+    imcodesBinKey = merged.get('imcodes_bin')?.key ?? 'IMCODES_BIN';
+  } else {
+    spawnEnv = extraEnv ? { ...baseEnv, ...extraEnv } : { ...baseEnv };
+    // Never expose daemon owner machine-authority credentials to preCheck shell scripts.
+    delete spawnEnv[OWNER_MACHINE_AUTHORITY_FIELD];
+    delete spawnEnv.IMCODES_OWNER_MACHINE_AUTHORITY;
+  }
+
   const execPath = options.execPath ?? process.execPath;
   const execDir = execPath ? pathDirname(execPath) : '';
 
@@ -463,11 +489,12 @@ export function buildCronPreCheckSpawnEnv(
   if (execDir) appendDir(execDir);
 
   const binNames = isWin ? ['imcodes.cmd', 'imcodes.exe', 'imcodes.ps1', 'imcodes'] : ['imcodes'];
-  let resolvedBin = spawnEnv.IMCODES_BIN?.trim() || '';
+  let resolvedBin = spawnEnv[imcodesBinKey]?.trim() || '';
   if (!resolvedBin) {
     const searchDirs: string[] = [...pathEntries];
-    if (isWin && spawnEnv.APPDATA?.trim()) {
-      searchDirs.push(pathJoin(spawnEnv.APPDATA.trim(), 'npm'));
+    const appData = spawnEnv[appDataKey]?.trim();
+    if (isWin && appData) {
+      searchDirs.push(pathJoin(appData, 'npm'));
     }
     outer: for (const dir of searchDirs) {
       for (const name of binNames) {
@@ -480,7 +507,7 @@ export function buildCronPreCheckSpawnEnv(
     }
   }
   if (resolvedBin) {
-    spawnEnv.IMCODES_BIN = resolvedBin;
+    spawnEnv[imcodesBinKey] = resolvedBin;
     appendDir(pathDirname(resolvedBin));
   }
 

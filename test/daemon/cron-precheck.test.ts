@@ -1053,5 +1053,89 @@ describe('daemon cron preCheck async runner, logs, callback & MCP tools', () => 
     expect(winEnv.Path).toBe('C:\\Windows\\System32;C:\\Program Files\\nodejs;C:\\Users\\Alice\\AppData\\Roaming\\npm');
     expect(winEnv.PATH).toBeUndefined();
     expect(winEnv.IMCODES_BIN).toBe('C:\\Users\\Alice\\AppData\\Roaming\\npm\\imcodes.cmd');
+
+    // Windows duplicate Path + PATH across baseEnv and ctx.env must collapse to ONE key (ctx.env wins)
+    const winOverride = buildCronPreCheckSpawnEnv(
+      {
+        Path: 'C:\\Windows\\System32',
+        AppData: 'C:\\Users\\Alice\\AppData\\Roaming',
+        OWNERMACHINEAUTHORITY: 'secret-win-upper',
+      },
+      {
+        PATH: 'C:\\Override\\Bin',
+      },
+      {
+        platform: 'win32',
+        execPath: 'C:\\Program Files\\nodejs\\node.exe',
+        pathExists: (p) => p === 'C:\\Users\\Alice\\AppData\\Roaming\\npm\\imcodes.cmd',
+      },
+    );
+    const winPathKeys = Object.keys(winOverride).filter((k) => k.toLowerCase() === 'path');
+    expect(winPathKeys).toEqual(['PATH']);
+    expect(winOverride.PATH).toBe('C:\\Override\\Bin;C:\\Program Files\\nodejs;C:\\Users\\Alice\\AppData\\Roaming\\npm');
+    expect(winOverride.Path).toBeUndefined();
+    expect(winOverride.IMCODES_BIN).toBe('C:\\Users\\Alice\\AppData\\Roaming\\npm\\imcodes.cmd');
+    expect(winOverride.OWNERMACHINEAUTHORITY).toBeUndefined();
+
+    // Reverse override (PATH in baseEnv, Path in ctx.env) and duplicate keys inside baseEnv
+    const winReverse = buildCronPreCheckSpawnEnv(
+      { PATH: 'C:\\Windows\\System32', Path: 'C:\\OldPath' },
+      { Path: 'C:\\NewPath' },
+      {
+        platform: 'win32',
+        execPath: 'C:\\Program Files\\nodejs\\node.exe',
+        pathExists: () => false,
+      },
+    );
+    expect(Object.keys(winReverse).filter((k) => k.toLowerCase() === 'path')).toEqual(['Path']);
+    expect(winReverse.Path).toBe('C:\\NewPath;C:\\Program Files\\nodejs');
+
+    // POSIX preserves distinct case-sensitive keys
+    const posixCase = buildCronPreCheckSpawnEnv(
+      { PATH: '/usr/bin', Path: '/custom/non-path-var' },
+      undefined,
+      {
+        platform: 'linux',
+        execPath: '/opt/node22/bin/node',
+        pathExists: () => false,
+      },
+    );
+    expect(posixCase.PATH).toBe('/usr/bin:/opt/node22/bin');
+    expect(posixCase.Path).toBe('/custom/non-path-var');
+  });
+
+  it('spawns real preCheck child with dirname(process.execPath) in PATH and without ownerMachineAuthority', async () => {
+    const prevAuth = process.env.ownerMachineAuthority;
+    const prevAuthUpper = process.env.IMCODES_OWNER_MACHINE_AUTHORITY;
+    process.env.ownerMachineAuthority = 'should-never-leak';
+    process.env.IMCODES_OWNER_MACHINE_AUTHORITY = 'should-never-leak-2';
+    try {
+      await executeCronJob({
+        type: CRON_MSG.DISPATCH,
+        serverId: 'srv-1',
+        jobId: 'job-env-check',
+        jobName: 'Env Check',
+        executionId: 'exec-env-1',
+        projectName: 'proj',
+        targetRole: 'brain',
+        action: {
+          type: 'command',
+          command: 'Should fail to alert if env check failed',
+          preCheck: {
+            script: `node -e "const path=require('node:path'); const d=path.dirname(process.execPath); const entries=(process.env.PATH||'').split(path.delimiter); if(!entries.includes(d)) process.exit(2); if(process.env.ownerMachineAuthority||process.env.IMCODES_OWNER_MACHINE_AUTHORITY) process.exit(3);"`,
+            timeoutMs: 5_000,
+            triggerOn: { nonZeroExit: true, timeout: true },
+          },
+        },
+      }, mockServerLink as never);
+
+      await waitFor(() => sentResults.find((m) => m.jobId === 'job-env-check' && m.status === CRON_EXECUTION_STATUS_SKIPPED_OK));
+      expect(sentCommands).toHaveLength(0);
+    } finally {
+      if (prevAuth === undefined) delete process.env.ownerMachineAuthority;
+      else process.env.ownerMachineAuthority = prevAuth;
+      if (prevAuthUpper === undefined) delete process.env.IMCODES_OWNER_MACHINE_AUTHORITY;
+      else process.env.IMCODES_OWNER_MACHINE_AUTHORITY = prevAuthUpper;
+    }
   });
 });

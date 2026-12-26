@@ -1,10 +1,13 @@
 import {
+  defaultRemoteExecShellForOs,
   REMOTE_EXEC_MAX_TIMEOUT_MS,
   REMOTE_EXEC_MIN_TIMEOUT_MS,
   REMOTE_EXEC_SHELLS,
   type RemoteExecShell,
 } from '../../shared/remote-exec.js';
+import { classifyMachineTarget } from '../../shared/machine-reference.js';
 import { MCP_ERROR_REASONS, type MCPErrorReason } from '../../shared/memory-mcp-errors.js';
+import { quoteShellArg, shellQuote } from '../util/shell-quote.js';
 import {
   classifyAuthorityDenial,
   formatAllowlistedDiagnosticCode,
@@ -203,6 +206,42 @@ function mapControlPlaneError(err: unknown): { reason: MCPErrorReason; error: st
   };
 }
 
+/**
+ * Format positional command tokens for the target shell.
+ * - Single token (e.g. `imcodes exec <id> "ls -la | wc -l"`): kept verbatim as shell script text.
+ * - Multiple tokens (e.g. `imcodes exec <id> -- grep -rn "two words" ""`): quoted per target
+ *   shell so argv boundaries (spaces, empty strings, quotes, metacharacters) are preserved.
+ */
+export function formatRemoteCommandForShell(
+  parts: readonly string[],
+  shell: RemoteExecShell,
+): string {
+  if (parts.length === 0) return '';
+  if (parts.length === 1) return parts[0]!;
+
+  if (shell === 'powershell') {
+    const quotePs = (value: string): string => `'${value.replace(/'/g, "''")}'`;
+    const formatPsArg = (value: string): string => (
+      /^[A-Za-z0-9_./:=,@+-]+$/.test(value) ? value : quotePs(value)
+    );
+    const cmd0 = parts[0]!;
+    const head = /^[A-Za-z0-9_.-]+$/.test(cmd0) ? cmd0 : `& ${quotePs(cmd0)}`;
+    const tail = parts.slice(1).map(formatPsArg);
+    return [head, ...tail].join(' ');
+  }
+
+  if (shell === 'cmd') {
+    return parts
+      .map((part) => (/^[A-Za-z0-9_./:=,@+-]+$/.test(part) ? part : quoteShellArg(part, 'win32')))
+      .join(' ');
+  }
+
+  // POSIX sh / bash
+  return parts
+    .map((part) => (/^[A-Za-z0-9_./:=,@%+-]+$/.test(part) ? part : shellQuote(part)))
+    .join(' ');
+}
+
 export async function runMachinesCli(
   argv: string[],
   options: MachineExecCliOptions = {},
@@ -210,13 +249,18 @@ export async function runMachinesCli(
   const { env, stdout, stderr } = resolveDefaultIo(options);
   let includeOffline = false;
   let json = false;
+  let help = false;
   let homeDir: string | undefined;
+  let firstError: string | undefined;
+  const recordError = (msg: string): void => {
+    if (firstError === undefined) firstError = msg;
+  };
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!;
     if (arg === '-h' || arg === '--help') {
-      stdout(MACHINES_USAGE);
-      return { exitCode: 0 };
+      help = true;
+      continue;
     }
     if (arg === '--offline') {
       includeOffline = true;
@@ -229,12 +273,23 @@ export async function runMachinesCli(
     if (arg === '--home' || arg.startsWith('--home=')) {
       const inline = arg.startsWith('--home=') ? arg.slice('--home='.length) : undefined;
       const parsed = readOptionValue(argv, i, '--home', inline);
-      if (!parsed.ok) return formatError(stderr, stdout, json, MCP_ERROR_REASONS.VALIDATION_FAILED, parsed.error);
+      if (!parsed.ok) {
+        recordError(parsed.error);
+        continue;
+      }
       homeDir = parsed.value;
       i = parsed.nextIndex;
       continue;
     }
-    return formatError(stderr, stdout, json, MCP_ERROR_REASONS.VALIDATION_FAILED, `unknown option or argument: ${arg}`);
+    recordError(`unknown option or argument: ${arg}`);
+  }
+
+  if (firstError !== undefined) {
+    return formatError(stderr, stdout, json, MCP_ERROR_REASONS.VALIDATION_FAILED, firstError, 1);
+  }
+  if (help) {
+    stdout(MACHINES_USAGE);
+    return { exitCode: 0 };
   }
 
   const deps = resolveMachineDeps(options, { homeDir, env });
@@ -282,6 +337,11 @@ function parseExecArgs(argv: string[]): { ok: true; value: ParsedExecArgs } | { 
     commandParts: [],
   };
 
+  let firstError: string | undefined;
+  const recordError = (msg: string): void => {
+    if (firstError === undefined) firstError = msg;
+  };
+
   for (let i = 0; i < beforeDash.length; i += 1) {
     const arg = beforeDash[i]!;
 
@@ -293,7 +353,7 @@ function parseExecArgs(argv: string[]): { ok: true; value: ParsedExecArgs } | { 
 
     if (arg === '-h' || arg === '--help') {
       parsed.help = true;
-      return { ok: true, value: parsed };
+      continue;
     }
     if (arg === '--json') {
       parsed.json = true;
@@ -314,7 +374,10 @@ function parseExecArgs(argv: string[]): { ok: true; value: ParsedExecArgs } | { 
     if (arg === '--home' || arg.startsWith('--home=')) {
       const inline = arg.startsWith('--home=') ? arg.slice('--home='.length) : undefined;
       const val = readOptionValue(beforeDash, i, '--home', inline);
-      if (!val.ok) return { ok: false, json: parsed.json, error: val.error };
+      if (!val.ok) {
+        recordError(val.error);
+        continue;
+      }
       parsed.homeDir = val.value;
       i = val.nextIndex;
       continue;
@@ -322,52 +385,56 @@ function parseExecArgs(argv: string[]): { ok: true; value: ParsedExecArgs } | { 
     if (arg === '--shell' || arg.startsWith('--shell=')) {
       const inline = arg.startsWith('--shell=') ? arg.slice('--shell='.length) : undefined;
       const val = readOptionValue(beforeDash, i, '--shell', inline);
-      if (!val.ok) return { ok: false, json: parsed.json, error: val.error };
-      if (!(REMOTE_EXEC_SHELLS as readonly string[]).includes(val.value)) {
-        return {
-          ok: false,
-          json: parsed.json,
-          error: `invalid --shell "${val.value}" (expected one of: ${REMOTE_EXEC_SHELLS.join(', ')})`,
-        };
+      if (!val.ok) {
+        recordError(val.error);
+        continue;
       }
-      parsed.shell = val.value as RemoteExecShell;
+      if (!(REMOTE_EXEC_SHELLS as readonly string[]).includes(val.value)) {
+        recordError(`invalid --shell "${val.value}" (expected one of: ${REMOTE_EXEC_SHELLS.join(', ')})`);
+      } else {
+        parsed.shell = val.value as RemoteExecShell;
+      }
       i = val.nextIndex;
       continue;
     }
     if (arg === '--timeout' || arg.startsWith('--timeout=')) {
       const inline = arg.startsWith('--timeout=') ? arg.slice('--timeout='.length) : undefined;
       const val = readOptionValue(beforeDash, i, '--timeout', inline);
-      if (!val.ok) return { ok: false, json: parsed.json, error: val.error };
+      if (!val.ok) {
+        recordError(val.error);
+        continue;
+      }
       if (!/^\d+$/.test(val.value)) {
-        return {
-          ok: false,
-          json: parsed.json,
-          error: `invalid --timeout "${val.value}" (expected integer ms between ${REMOTE_EXEC_MIN_TIMEOUT_MS} and ${REMOTE_EXEC_MAX_TIMEOUT_MS})`,
-        };
+        recordError(`invalid --timeout "${val.value}" (expected integer ms between ${REMOTE_EXEC_MIN_TIMEOUT_MS} and ${REMOTE_EXEC_MAX_TIMEOUT_MS})`);
+      } else {
+        const timeoutMs = Number(val.value);
+        if (!Number.isSafeInteger(timeoutMs) || timeoutMs < REMOTE_EXEC_MIN_TIMEOUT_MS || timeoutMs > REMOTE_EXEC_MAX_TIMEOUT_MS) {
+          recordError(`invalid --timeout "${val.value}" (expected integer ms between ${REMOTE_EXEC_MIN_TIMEOUT_MS} and ${REMOTE_EXEC_MAX_TIMEOUT_MS})`);
+        } else {
+          parsed.timeoutMs = timeoutMs;
+        }
       }
-      const timeoutMs = Number(val.value);
-      if (!Number.isSafeInteger(timeoutMs) || timeoutMs < REMOTE_EXEC_MIN_TIMEOUT_MS || timeoutMs > REMOTE_EXEC_MAX_TIMEOUT_MS) {
-        return {
-          ok: false,
-          json: parsed.json,
-          error: `invalid --timeout "${val.value}" (expected integer ms between ${REMOTE_EXEC_MIN_TIMEOUT_MS} and ${REMOTE_EXEC_MAX_TIMEOUT_MS})`,
-        };
-      }
-      parsed.timeoutMs = timeoutMs;
       i = val.nextIndex;
       continue;
     }
     if (arg === '--stop' || arg.startsWith('--stop=')) {
       const inline = arg.startsWith('--stop=') ? arg.slice('--stop='.length) : undefined;
       const val = readOptionValue(beforeDash, i, '--stop', inline);
-      if (!val.ok) return { ok: false, json: parsed.json, error: val.error };
-      if (!val.value.trim()) return { ok: false, json: parsed.json, error: 'missing workload id for --stop' };
-      parsed.stopWorkload = val.value.trim();
+      if (!val.ok) {
+        recordError(val.error);
+        continue;
+      }
+      if (!val.value.trim()) {
+        recordError('missing workload id for --stop');
+      } else {
+        parsed.stopWorkload = val.value.trim();
+      }
       i = val.nextIndex;
       continue;
     }
     if (arg.startsWith('-')) {
-      return { ok: false, json: parsed.json, error: `unknown option: ${arg}` };
+      recordError(`unknown option: ${arg}`);
+      continue;
     }
     if (!parsed.machine) {
       parsed.machine = arg;
@@ -378,6 +445,10 @@ function parseExecArgs(argv: string[]): { ok: true; value: ParsedExecArgs } | { 
 
   if (afterDash.length > 0) {
     parsed.commandParts.push(...afterDash);
+  }
+
+  if (firstError !== undefined) {
+    return { ok: false, json: parsed.json, error: firstError };
   }
 
   return { ok: true, value: parsed };
@@ -475,14 +546,39 @@ export async function runMachineExecCli(
     }
   }
 
+  let effectiveShell = parsed.shell;
   let command = '';
   if (parsed.useStdin) {
     command = await readStdin();
+    if (!command.trim()) {
+      return formatError(stderr, stdout, parsed.json, MCP_ERROR_REASONS.VALIDATION_FAILED, 'missing command (pass [command...] or --stdin)', 1);
+    }
   } else {
-    command = parsed.commandParts.join(' ');
-  }
-  if (!command.trim()) {
-    return formatError(stderr, stdout, parsed.json, MCP_ERROR_REASONS.VALIDATION_FAILED, 'missing command (pass [command...] or --stdin)', 1);
+    if (parsed.commandParts.length === 0 || (parsed.commandParts.length === 1 && !parsed.commandParts[0]!.trim())) {
+      return formatError(stderr, stdout, parsed.json, MCP_ERROR_REASONS.VALIDATION_FAILED, 'missing command (pass [command...] or --stdin)', 1);
+    }
+    if (parsed.commandParts.length > 1 && !parsed.commandParts[0]!.trim()) {
+      return formatError(stderr, stdout, parsed.json, MCP_ERROR_REASONS.VALIDATION_FAILED, 'command executable cannot be empty', 1);
+    }
+    if (!effectiveShell && parsed.commandParts.length > 1) {
+      try {
+        const machines = await deps.listMachines({
+          includeOffline: true,
+          ...(options.signal ? { signal: options.signal } : {}),
+        });
+        const target = classifyMachineTarget(parsed.machine);
+        const matches = target?.kind === 'node_id'
+          ? machines.filter((m) => m.name === target.value)
+          : [];
+        if (matches.length === 1) {
+          effectiveShell = defaultRemoteExecShellForOs(matches[0]!.os);
+        }
+      } catch (err) {
+        const mapped = mapControlPlaneError(err);
+        return formatError(stderr, stdout, parsed.json, mapped.reason, mapped.error, 1);
+      }
+    }
+    command = formatRemoteCommandForShell(parsed.commandParts, effectiveShell ?? 'sh');
   }
 
   let streamedStdout = false;
@@ -491,7 +587,7 @@ export async function runMachineExecCli(
     const result = await deps.execRemote({
       machine: parsed.machine,
       command,
-      ...(parsed.shell ? { shell: parsed.shell } : {}),
+      ...(effectiveShell ? { shell: effectiveShell } : {}),
       ...(parsed.timeoutMs !== undefined ? { timeoutMs: parsed.timeoutMs } : {}),
       ...(options.signal ? { signal: options.signal } : {}),
       ...(!parsed.json

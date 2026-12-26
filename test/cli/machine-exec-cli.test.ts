@@ -1,8 +1,9 @@
+import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { runMachineExecCli, runMachinesCli, type MachineExecCliDeps } from '../../src/cli/machine-exec.js';
+import { formatRemoteCommandForShell, runMachineExecCli, runMachinesCli, type MachineExecCliDeps } from '../../src/cli/machine-exec.js';
 import { createProgram } from '../../src/cli.js';
 import { loadDaemonCredential } from '../../src/daemon/machine-mcp-deps.js';
 import { MachineControlPlaneError } from '../../src/daemon/machine-exec-client.js';
@@ -156,13 +157,33 @@ describe('imcodes machines / exec CLI', () => {
       expect(io2.err.join('')).toContain('no active turn-authority grant on this turn');
     });
 
-    it('rejects unknown flags and extra positional args before calling server', async () => {
+    it('rejects unknown flags and extra positional args before calling server (including late --json)', async () => {
       const deps = makeFakeDeps();
       const io = makeIo();
       const res = await runMachinesCli(['--bogus'], { ...io, createMachineDeps: () => deps });
       expect(res.exitCode).toBe(1);
       expect(deps.listMachines).not.toHaveBeenCalled();
       expect(io.err.join('')).toContain('unknown option or argument');
+
+      const ioJson = makeIo();
+      const resJson = await runMachinesCli(['--bogus', '--json'], { ...ioJson, createMachineDeps: () => deps });
+      expect(resJson.exitCode).toBe(1);
+      expect(deps.listMachines).not.toHaveBeenCalled();
+      expect(ioJson.err).toEqual([]);
+      expect(JSON.parse(ioJson.out.join(''))).toMatchObject({
+        ok: false,
+        reason: MCP_ERROR_REASONS.VALIDATION_FAILED,
+        error: 'unknown option or argument: --bogus',
+      });
+
+      const ioHome = makeIo();
+      const resHome = await runMachinesCli(['--home=', '--json'], { ...ioHome, createMachineDeps: () => deps });
+      expect(resHome.exitCode).toBe(1);
+      expect(JSON.parse(ioHome.out.join(''))).toMatchObject({
+        ok: false,
+        reason: MCP_ERROR_REASONS.VALIDATION_FAILED,
+        error: 'missing value for --home',
+      });
     });
   });
 
@@ -204,7 +225,100 @@ describe('imcodes machines / exec CLI', () => {
       const io2 = makeIo();
       const r2 = await runMachineExecCli(['4668926325', 'ls', '-la', '/tmp'], { ...io2, createMachineDeps: () => deps });
       expect(r2.exitCode).toBe(0);
-      expect(deps.execRemote).toHaveBeenLastCalledWith(expect.objectContaining({ command: 'ls -la /tmp' }));
+      expect(deps.execRemote).toHaveBeenLastCalledWith(expect.objectContaining({ command: 'ls -la /tmp', shell: 'sh' }));
+
+      // Single-arg script syntax stays verbatim
+      const io3 = makeIo();
+      const r3 = await runMachineExecCli(['4668926325', 'ls -la | wc -l'], { ...io3, createMachineDeps: () => deps });
+      expect(r3.exitCode).toBe(0);
+      expect(deps.execRemote).toHaveBeenLastCalledWith(expect.objectContaining({ command: 'ls -la | wc -l' }));
+    });
+
+    it('preserves multi-arg argv boundaries (spaces, empty strings, quotes, $) across target shells', async () => {
+      const deps = makeFakeDeps();
+      const io = makeIo();
+      const res = await runMachineExecCli(
+        ['4668926325', '--', 'printf', '<%s>\n', 'two words', '', "it's", '$HOME'],
+        { ...io, createMachineDeps: () => deps },
+      );
+      expect(res.exitCode).toBe(0);
+      const sentCommand = vi.mocked(deps.execRemote).mock.calls[0]![0].command;
+      expect(sentCommand).toBe("printf '<%s>\n' 'two words' '' 'it'\\''s' '$HOME'");
+
+      // Round-trip the exact generated command through real POSIX /bin/sh
+      if (process.platform !== 'win32') {
+        const realOut = execFileSync('/bin/sh', ['-c', sentCommand], { encoding: 'utf8' });
+        expect(realOut).toBe("<two words>\n<>\n<it's>\n<$HOME>\n");
+      }
+
+      // Windows target OS resolved from listMachines uses PowerShell quoting
+      const winDeps = makeFakeDeps({
+        listMachines: vi.fn(async () => [
+          {
+            name: '9988776655',
+            displayName: 'win-lab',
+            os: 'win' as const,
+            online: true,
+            execEnabled: true,
+            role: NODE_ROLE.CONTROLLED,
+          },
+        ]),
+      });
+      const ioWin = makeIo();
+      const rWin = await runMachineExecCli(
+        ['9988776655', '--', 'C:\\Program Files\\My Tool.exe', 'two words', '', "it's"],
+        { ...ioWin, createMachineDeps: () => winDeps },
+      );
+      expect(rWin.exitCode).toBe(0);
+      expect(winDeps.execRemote).toHaveBeenCalledWith(expect.objectContaining({
+        machine: '9988776655',
+        shell: 'powershell',
+        command: "& 'C:\\Program Files\\My Tool.exe' 'two words' '' 'it''s'",
+      }));
+
+      expect(formatRemoteCommandForShell(['echo', 'two words', '', '100%'], 'cmd')).toBe('echo "two words" "" "100%%"');
+      expect(formatRemoteCommandForShell(['Write-Output', 'two words', ''], 'powershell')).toBe("Write-Output 'two words' ''");
+      expect(formatRemoteCommandForShell(['echo a && echo b'], 'cmd')).toBe('echo a && echo b');
+    });
+
+    it('emits JSON for early invalid options when --json appears later in local options, while leaving remote --json verbatim', async () => {
+      const invalidWithLateJson: Array<{ argv: string[]; errorContains: string }> = [
+        { argv: ['4668926325', '--timeout', 'bad', '--json', '--', 'uname', '-a'], errorContains: 'invalid --timeout' },
+        { argv: ['4668926325', '--shell', 'zsh', '--json', 'echo hi'], errorContains: 'invalid --shell' },
+        { argv: ['--unknown', '--json', '4668926325', 'echo hi'], errorContains: 'unknown option: --unknown' },
+        { argv: ['4668926325', '--home=', '--json', 'uname -a'], errorContains: 'missing value for --home' },
+      ];
+      for (const tc of invalidWithLateJson) {
+        const deps = makeFakeDeps();
+        const io = makeIo();
+        const r = await runMachineExecCli(tc.argv, { ...io, createMachineDeps: () => deps });
+        expect(r.exitCode).toBe(1);
+        expect(io.err).toEqual([]);
+        const parsed = JSON.parse(io.out.join(''));
+        expect(parsed).toMatchObject({ ok: false, reason: MCP_ERROR_REASONS.VALIDATION_FAILED });
+        expect(parsed.error).toContain(tc.errorContains);
+        expect(deps.execRemote).not.toHaveBeenCalled();
+      }
+
+      // Remote --json after command starts must NOT trigger local JSON mode
+      const depsRemote = makeFakeDeps();
+      const ioRemoteErr = makeIo();
+      const rRemoteErr = await runMachineExecCli(['4668926325', '--shell', 'zsh', 'echo', '--json'], {
+        ...ioRemoteErr,
+        createMachineDeps: () => depsRemote,
+      });
+      expect(rRemoteErr.exitCode).toBe(1);
+      expect(ioRemoteErr.out).toEqual([]);
+      expect(ioRemoteErr.err.join('')).toContain('invalid --shell');
+
+      const ioRemoteOk = makeIo();
+      const rRemoteOk = await runMachineExecCli(['4668926325', 'ls', '--json'], {
+        ...ioRemoteOk,
+        createMachineDeps: () => depsRemote,
+      });
+      expect(rRemoteOk.exitCode).toBe(0);
+      expect(ioRemoteOk.out.join('')).toBe('ok\n');
+      expect(depsRemote.execRemote).toHaveBeenCalledWith(expect.objectContaining({ command: 'ls --json' }));
     });
 
     it('deduplicates streamed stdout/stderr chunks and keeps --json output strictly clean', async () => {
