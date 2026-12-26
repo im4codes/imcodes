@@ -41,7 +41,12 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
     private var resumeSnapshotState = ResumeSnapshotBridgeState()
     private var resumeSnapshotCoverView: ResumeSnapshotCoverView?
     private var resumeSnapshotTimeoutWorkItem: DispatchWorkItem?
+    private var backgroundTrimTaskId: UIBackgroundTaskIdentifier = .invalid
+    private var backgroundTrimTimeoutWorkItem: DispatchWorkItem?
+    private var awaitingContentAfterTermination = false
+    private static let backgroundTrimTimeoutSeconds: TimeInterval = 2.5
     private static let resumeSnapshotTimeoutSeconds: TimeInterval = 1.2
+    private static let resumeSnapshotPostTerminationTimeoutSeconds: TimeInterval = 4.0
     private static let resumeSnapshotFadeOutSeconds: TimeInterval = 0.08
     // #080d16 (--chrome-bg) — prevents light/black host flashes during transitions on both iPhone and Mac.
     private static let macHostBackgroundColor = UIColor(red: 8.0 / 255.0, green: 13.0 / 255.0, blue: 22.0 / 255.0, alpha: 1.0)
@@ -59,6 +64,8 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         windowBoundsObservation?.invalidate()
         webViewScrollOffsetObservation?.invalidate()
         resumeSnapshotTimeoutWorkItem?.cancel()
+        backgroundTrimTimeoutWorkItem?.cancel()
+        endBackgroundTrimTask()
         resumeSnapshotCoverView?.releaseSnapshotBacking()
     }
 
@@ -269,17 +276,63 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         handleSceneDidEnterBackground()
     }
 
+    private func endBackgroundTrimTask() {
+        backgroundTrimTimeoutWorkItem?.cancel()
+        backgroundTrimTimeoutWorkItem = nil
+        let taskId = backgroundTrimTaskId
+        backgroundTrimTaskId = .invalid
+        if taskId != .invalid {
+            UIApplication.shared.endBackgroundTask(taskId)
+        }
+    }
+
     func handleSceneDidEnterBackground() {
         Self.recordBackgroundEnterForWarmLaunch()
         self.captureResumeSnapshotIfNeeded()
+        let isMacDesktop = Self.currentMacHostFlags().isMacDesktop
+        if !isMacDesktop {
+            endBackgroundTrimTask()
+            backgroundTrimTaskId = UIApplication.shared.beginBackgroundTask(withName: "imcodes.backgroundTrim") { [weak self] in
+                DispatchQueue.main.async {
+                    self?.endBackgroundTrimTask()
+                }
+            }
+            let timeoutItem = DispatchWorkItem { [weak self] in
+                self?.endBackgroundTrimTask()
+            }
+            backgroundTrimTimeoutWorkItem = timeoutItem
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.backgroundTrimTimeoutSeconds, execute: timeoutItem)
+        }
         // Routine app switching only triggers lightweight background trimming so returning
         // to the foreground keeps active/recent chats warm instead of wiping caches.
         guard let vc = window?.rootViewController as? CAPBridgeViewController,
-              let webView = vc.bridge?.webView else { return }
+              let webView = vc.bridge?.webView else {
+            if !isMacDesktop {
+                URLCache.shared.removeAllCachedResponses()
+                endBackgroundTrimTask()
+            }
+            return
+        }
+        let finishBackgroundCleanup = { [weak self] in
+            if !isMacDesktop {
+                URLCache.shared.removeAllCachedResponses()
+                WKWebsiteDataStore.default().removeData(
+                    ofTypes: [WKWebsiteDataTypeMemoryCache],
+                    modifiedSince: .distantPast
+                ) { [weak self] in
+                    DispatchQueue.main.async {
+                        self?.endBackgroundTrimTask()
+                    }
+                }
+            }
+        }
         webView.evaluateJavaScript(
-            "window.dispatchEvent(new CustomEvent('imcodes:background-trim'));",
-            completionHandler: nil
-        )
+            "window.dispatchEvent(new CustomEvent('imcodes:background-trim'));"
+        ) { _, _ in
+            DispatchQueue.main.async {
+                finishBackgroundCleanup()
+            }
+        }
     }
 
     func applicationWillEnterForeground(_ application: UIApplication) {
@@ -287,6 +340,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
     }
 
     func handleSceneWillEnterForeground(window sceneWindow: UIWindow? = nil) {
+        endBackgroundTrimTask()
         if let sceneWindow, self.window !== sceneWindow {
             attachSceneWindow(sceneWindow)
         }
@@ -747,7 +801,14 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
             },
             onProcessTerminated: { [weak self] in
                 DispatchQueue.main.async {
-                    self?.clearResumeSnapshotCover(reason: .webProcessTerminated)
+                    guard let self else { return }
+                    let isBackgrounded = UIApplication.shared.applicationState == .background
+                    if ResumeSnapshotBridgePolicy.shouldClearCoverOnProcessTermination(isBackgrounded: isBackgrounded) {
+                        self.awaitingContentAfterTermination = false
+                        self.clearResumeSnapshotCover(reason: .webProcessTerminated)
+                    } else {
+                        self.awaitingContentAfterTermination = true
+                    }
                 }
             }
         )
@@ -902,22 +963,49 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
     private func scheduleResumeSnapshotDismissalOnFirstPaint() {
         guard resumeSnapshotState.hasActiveCover, resumeSnapshotCoverView != nil else { return }
         let generation = resumeSnapshotState.activeGeneration
+        let waitForReloadContent = awaitingContentAfterTermination
+        let timeoutSeconds = ResumeSnapshotBridgePolicy.dismissTimeoutSeconds(
+            awaitingContentAfterTermination: waitForReloadContent,
+            baseTimeout: Self.resumeSnapshotTimeoutSeconds,
+            reloadTimeout: Self.resumeSnapshotPostTerminationTimeoutSeconds
+        )
 
         resumeSnapshotTimeoutWorkItem?.cancel()
         let timeoutItem = DispatchWorkItem { [weak self] in
+            self?.awaitingContentAfterTermination = false
             self?.dismissResumeSnapshotCoverIfCurrent(generation: generation, reason: .timeout, animated: true)
         }
         resumeSnapshotTimeoutWorkItem = timeoutItem
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.resumeSnapshotTimeoutSeconds, execute: timeoutItem)
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeoutSeconds, execute: timeoutItem)
 
         guard let webView = currentBridgeWebView() else {
+            awaitingContentAfterTermination = false
             dismissResumeSnapshotCoverIfCurrent(generation: generation, reason: .webViewChanged, animated: false)
             return
         }
 
         if #available(iOS 14.0, *) {
+            let probeScript = waitForReloadContent
+                ? """
+                return await new Promise(function(resolve){
+                  var deadline = Date.now() + 3600;
+                  function ready(){
+                    return Boolean(document.querySelector('.chat-view, .session-pane, .global-task-mode-view, [data-testid="desktop-workspace-bounds"], .login-container, .auth-screen'));
+                  }
+                  function finish(){
+                    requestAnimationFrame(function(){ requestAnimationFrame(function(){ resolve(true); }); });
+                  }
+                  function check(){
+                    if (ready()) { finish(); return; }
+                    if (Date.now() >= deadline) { resolve(false); return; }
+                    requestAnimationFrame(check);
+                  }
+                  check();
+                });
+                """
+                : "return await new Promise(function(resolve){ requestAnimationFrame(function(){ requestAnimationFrame(function(){ resolve(true); }); }); });"
             webView.callAsyncJavaScript(
-                "return await new Promise(function(resolve){ requestAnimationFrame(function(){ requestAnimationFrame(function(){ resolve(true); }); }); });",
+                probeScript,
                 arguments: [:],
                 in: nil,
                 in: .page
@@ -939,11 +1027,13 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
                     ) else {
                         return
                     }
+                    self.awaitingContentAfterTermination = false
                     self.dismissResumeSnapshotCoverIfCurrent(generation: generation, reason: .painted, animated: true)
                 }
             }
         } else {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+                self?.awaitingContentAfterTermination = false
                 self?.dismissResumeSnapshotCoverIfCurrent(generation: generation, reason: .painted, animated: true)
             }
         }
@@ -981,6 +1071,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
 
     private func clearResumeSnapshotCover(reason: ResumeSnapshotClearReason) {
         _ = resumeSnapshotState.forceClear(reason: reason)
+        awaitingContentAfterTermination = false
         resumeSnapshotTimeoutWorkItem?.cancel()
         resumeSnapshotTimeoutWorkItem = nil
         removeCoverViewImmediately()
@@ -1588,6 +1679,18 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
             isMacDesktop: Bool
         ) -> Bool {
             isMacDesktop || abs(coverWidth - currentWidth) > 0.5 || abs(coverHeight - currentHeight) > 0.5
+        }
+
+        static func shouldClearCoverOnProcessTermination(isBackgrounded: Bool) -> Bool {
+            !isBackgrounded
+        }
+
+        static func dismissTimeoutSeconds(
+            awaitingContentAfterTermination: Bool,
+            baseTimeout: TimeInterval,
+            reloadTimeout: TimeInterval
+        ) -> TimeInterval {
+            awaitingContentAfterTermination ? reloadTimeout : baseTimeout
         }
     }
 

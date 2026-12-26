@@ -946,7 +946,10 @@ const TERMINAL_TAIL_IDLE_RECONCILE_MS = 5000;
 // peer window's recent chat.
 const MAX_PERSISTED_SNAPSHOT_EVENTS_PER_CLASS = 300;
 const MAX_PERSISTED_SNAPSHOT_BYTES = 256 * 1024;
+const MAX_MOBILE_PERSISTED_SNAPSHOT_BYTES = 64 * 1024;
 const PERSISTED_SNAPSHOT_SELF_BUDGETS = [MAX_PERSISTED_SNAPSHOT_BYTES, ...[128, 64, 32, 16, 8].map((kib) => kib * 1024)];
+const MOBILE_PERSISTED_SNAPSHOT_SELF_BUDGETS = [MAX_MOBILE_PERSISTED_SNAPSHOT_BYTES, ...[32, 16, 8].map((kib) => kib * 1024)];
+const MAX_MOBILE_STORED_SNAPSHOT_KEYS = 24;
 const timelineSnapshotTextEncoder = new TextEncoder();
 // A local IndexedDB read is an optimization, never a gate in front of the
 // authoritative history sources. Safari can leave an IDB request pending after
@@ -971,6 +974,30 @@ const LOCAL_HISTORY_DAEMON_HEDGE_MS = 100;
  * every restore.
  */
 const LOCAL_RETAINED_EVENTS_PER_SESSION = 1000;
+const LOCAL_MOBILE_RETAINED_EVENTS_PER_SESSION = 400;
+const LOCAL_MOBILE_GLOBAL_KEEP_SESSIONS = 20;
+const LOCAL_DESKTOP_GLOBAL_KEEP_SESSIONS = 120;
+const GLOBAL_SWEEP_START_DELAY_MS = 4_000;
+const GLOBAL_SWEEP_CONTINUE_DELAY_MS = 8_000;
+const GLOBAL_SWEEP_CHUNK_GAP_MS = 180;
+const GLOBAL_SWEEP_MAX_CHUNKS_MOBILE = 160;
+const GLOBAL_SWEEP_MAX_CHUNKS_DESKTOP = 40;
+const GLOBAL_SWEEP_MAX_PASSES_MOBILE = 10;
+const GLOBAL_SWEEP_DELETIONS_PER_CHUNK = 500;
+let globalTimelineCleanupPasses = 0;
+
+function getLocalRetainedEventsPerSession(): number {
+  return isConstrainedMobileRuntime()
+    ? LOCAL_MOBILE_RETAINED_EVENTS_PER_SESSION
+    : LOCAL_RETAINED_EVENTS_PER_SESSION;
+}
+
+let globalTimelineCleanupStarted = false;
+let globalTimelineCleanupDisabledForTests = false;
+
+export function __setGlobalTimelineCleanupDisabledForTests(disabled: boolean): void {
+  globalTimelineCleanupDisabledForTests = disabled;
+}
 
 /**
  * Amortize the readwrite sweep: one prune per this many persisted events for a
@@ -1125,7 +1152,7 @@ function runLocalHistoryPrune(cacheKey: string, rawSessionId: string | undefined
     for (let chunk = 0; chunk < LOCAL_PRUNE_MAX_CHUNKS; chunk += 1) {
       if (sharedDb.memoryOnly) return;
       const result = await sharedDb
-        .pruneOldEvents(cacheKey, LOCAL_RETAINED_EVENTS_PER_SESSION, {
+        .pruneOldEvents(cacheKey, getLocalRetainedEventsPerSession(), {
           maxDeletions: LOCAL_PRUNE_DELETIONS_PER_SWEEP,
         })
         .catch(() => null);
@@ -1135,6 +1162,179 @@ function runLocalHistoryPrune(cacheKey: string, rawSessionId: string | undefined
   }).catch(() => {});
   localPruneChain = run;
   return run;
+}
+
+/**
+ * Reclaim bloated `timeline_snapshot:` keys left behind by closed/deleted
+ * sessions on constrained mobile runtimes (and clear duplicate `sessionStorage`
+ * copies once `localStorage` is authoritative).
+ */
+function pruneExcessMobileTimelineSnapshots(): void {
+  if (!isConstrainedMobileRuntime()) return;
+  try {
+    const ssKeys: string[] = [];
+    for (let i = 0; i < sessionStorage.length; i += 1) {
+      const k = sessionStorage.key(i);
+      if (k?.startsWith(TIMELINE_SNAPSHOT_STORAGE_PREFIX)) ssKeys.push(k);
+    }
+    for (const k of ssKeys) sessionStorage.removeItem(k);
+  } catch { /* ignore */ }
+  try {
+    const protectedKeys = new Set<string>();
+    for (const k of eventsCache.keys()) protectedKeys.add(getTimelineSnapshotStorageKey(k));
+    const entries: Array<{ key: string; bytes: number }> = [];
+    for (let i = 0; i < localStorage.length; i += 1) {
+      const k = localStorage.key(i);
+      if (!k?.startsWith(TIMELINE_SNAPSHOT_STORAGE_PREFIX)) continue;
+      if (protectedKeys.has(k)) continue;
+      const raw = localStorage.getItem(k);
+      entries.push({ key: k, bytes: raw ? raw.length : 0 });
+    }
+    const maxUnprotected = Math.max(4, MAX_MOBILE_STORED_SNAPSHOT_KEYS - protectedKeys.size);
+    if (entries.length > maxUnprotected) {
+      const toRemove = entries.slice(0, entries.length - maxUnprotected);
+      for (const entry of toRemove) {
+        safeLocalStorageRemoveItem(entry.key);
+      }
+    }
+  } catch { /* ignore */ }
+}
+
+/**
+ * Background, chunked, low-priority global IndexedDB cleanup across ALL stored
+ * sessions (not just the currently open pane).
+ * - Protects currently open/subscribed sessions and the top N most recent sessions.
+ * - Reclaims stale/excess inactive sessions using key-only deletions (no payload clone).
+ * - Drains legacy last-value signals across retained sessions.
+ */
+function runGlobalTimelineCleanup(): Promise<void> {
+  if (globalTimelineCleanupDisabledForTests || sharedDb.memoryOnly) return Promise.resolve();
+  pruneExcessMobileTimelineSnapshots();
+  const run = localPruneChain.then(async () => {
+    if (sharedDb.memoryOnly || globalTimelineCleanupDisabledForTests) return;
+    const stored = await sharedDb.listStoredSessions().catch(() => []);
+    if (stored.length === 0) return;
+
+    const protectedKeys = new Set<string>();
+    for (const k of eventsCache.keys()) protectedKeys.add(k);
+    const keepSessionCount = isConstrainedMobileRuntime()
+      ? LOCAL_MOBILE_GLOBAL_KEEP_SESSIONS
+      : LOCAL_DESKTOP_GLOBAL_KEEP_SESSIONS;
+    const keepEventsPerSession = getLocalRetainedEventsPerSession();
+    const maxChunks = isConstrainedMobileRuntime()
+      ? GLOBAL_SWEEP_MAX_CHUNKS_MOBILE
+      : GLOBAL_SWEEP_MAX_CHUNKS_DESKTOP;
+
+    stored.sort((a, b) => {
+      const aProt = protectedKeys.has(a.sessionId) || hasTimelineStoreSubscribers(a.sessionId) ? 1 : 0;
+      const bProt = protectedKeys.has(b.sessionId) || hasTimelineStoreSubscribers(b.sessionId) ? 1 : 0;
+      if (aProt !== bProt) return bProt - aProt;
+      return b.newestTs - a.newestTs;
+    });
+
+    let chunksUsed = 0;
+    let deletedAny = false;
+    const yieldChunk = async () => {
+      chunksUsed += 1;
+      await new Promise<void>((resolve) => {
+        const t = setTimeout(resolve, GLOBAL_SWEEP_CHUNK_GAP_MS);
+        t.unref?.();
+      });
+    };
+
+    // Pass 1: Evict stale/overflow inactive sessions beyond global cap (keys only, zero payload clone).
+    for (let i = keepSessionCount; i < stored.length && chunksUsed < maxChunks; i += 1) {
+      if (sharedDb.memoryOnly) return;
+      const { sessionId } = stored[i]!;
+      if (eventsCache.has(sessionId) || hasTimelineStoreSubscribers(sessionId)) continue;
+      for (let step = 0; step < 30 && chunksUsed < maxChunks; step += 1) {
+        if (sharedDb.memoryOnly) return;
+        const res = await sharedDb
+          .pruneOldEvents(sessionId, 0, { maxDeletions: GLOBAL_SWEEP_DELETIONS_PER_CHUNK })
+          .catch(() => null);
+        if (!res) break;
+        if (res.deleted > 0) {
+          deletedAny = true;
+          await yieldChunk();
+        }
+        if (res.done) {
+          await sharedDb.clearSessionSignals(sessionId).catch(() => {});
+          break;
+        }
+      }
+    }
+
+    // Pass 2: Drain legacy last-value signals & trim excess rows on retained sessions.
+    for (let i = 0; i < Math.min(keepSessionCount, stored.length) && chunksUsed < maxChunks; i += 1) {
+      if (sharedDb.memoryOnly) return;
+      const { sessionId } = stored[i]!;
+      if (localPruneDoneThisPageSession.has(sessionId)) continue;
+      let before: DrainCursor | undefined;
+      for (let step = 0; step < 20 && chunksUsed < maxChunks; step += 1) {
+        if (sharedDb.memoryOnly) return;
+        const drained = await sharedDb
+          .drainLegacySignals(sessionId, {
+            maxDeletions: GLOBAL_SWEEP_DELETIONS_PER_CHUNK,
+            ...(before !== undefined ? { before } : {}),
+          })
+          .catch(() => null);
+        if (!drained) break;
+        if (drained.deleted > 0) {
+          deletedAny = true;
+          await yieldChunk();
+        }
+        if (drained.done) break;
+        if (drained.nextBefore === undefined
+          || (before !== undefined
+            && drained.nextBefore.ts === before.ts
+            && drained.nextBefore.eventId === before.eventId)) break;
+        before = drained.nextBefore;
+        if (drained.deleted === 0) await yieldChunk();
+      }
+      for (let step = 0; step < 10 && chunksUsed < maxChunks; step += 1) {
+        if (sharedDb.memoryOnly) return;
+        const trimmed = await sharedDb
+          .pruneOldEvents(sessionId, keepEventsPerSession, { maxDeletions: GLOBAL_SWEEP_DELETIONS_PER_CHUNK })
+          .catch(() => null);
+        if (!trimmed) break;
+        if (trimmed.deleted > 0) {
+          deletedAny = true;
+          await yieldChunk();
+        }
+        if (trimmed.done) break;
+      }
+    }
+
+    if (
+      isConstrainedMobileRuntime()
+      && deletedAny
+      && chunksUsed >= maxChunks
+      && globalTimelineCleanupPasses < GLOBAL_SWEEP_MAX_PASSES_MOBILE
+      && !globalTimelineCleanupDisabledForTests
+      && !sharedDb.memoryOnly
+    ) {
+      globalTimelineCleanupPasses += 1;
+      const cont = setTimeout(() => {
+        void runGlobalTimelineCleanup();
+      }, GLOBAL_SWEEP_CONTINUE_DELAY_MS);
+      cont.unref?.();
+    }
+  }).catch(() => {});
+  localPruneChain = run;
+  return run;
+}
+
+function scheduleGlobalTimelineCleanupOnce(): void {
+  if (globalTimelineCleanupStarted || globalTimelineCleanupDisabledForTests || sharedDb.memoryOnly) return;
+  globalTimelineCleanupStarted = true;
+  const timer = setTimeout(() => {
+    void runGlobalTimelineCleanup();
+  }, GLOBAL_SWEEP_START_DELAY_MS);
+  timer.unref?.();
+}
+
+export function __runGlobalTimelineCleanupForTests(): Promise<void> {
+  return runGlobalTimelineCleanup();
 }
 
 /**
@@ -1157,6 +1357,7 @@ function scheduleLocalHistoryPrune(
   rawSessionId?: string,
 ): void {
   if (!cacheKey || sharedDb.memoryOnly) return;
+  scheduleGlobalTimelineCleanupOnce();
   if (force) {
     if (localPruneDoneThisPageSession.has(cacheKey)) return;
     localPruneDoneThisPageSession.add(cacheKey);
@@ -1189,6 +1390,7 @@ export function __resetLocalHistoryPruneStateForTests(): void {
   localPruneChain = Promise.resolve();
   localPruneWriteCounts.clear();
   localPruneDoneThisPageSession.clear();
+  globalTimelineCleanupStarted = false;
   for (const waiters of localPruneCompletionWaiters.values()) {
     for (const resolve of waiters) resolve();
   }
@@ -1247,7 +1449,7 @@ const CLIENT_RETRY_DELAYS_MS = [800, 2000, 3200] as const;
 const CLIENT_RETRY_MAX_ATTEMPTS = CLIENT_RETRY_DELAYS_MS.length; // 3 WS attempts before HTTP fallback
 const pendingTimelineSnapshotTails = new Map<string, TimelineEvent[]>();
 const pendingTimelineSnapshotTimers = new Map<string, ReturnType<typeof setTimeout>>();
-const lastWrittenTimelineSnapshotTails = new Map<string, TimelineEvent[]>();
+const lastWrittenTimelineSnapshotFingerprints = new Map<string, string>();
 let prewarmGeneration = 0;
 let timelineCacheEpoch = 0;
 const prewarmInFlightByKey = new Map<string, Promise<boolean>>();
@@ -1315,7 +1517,7 @@ function clearEvictedCacheKeyState(cacheKey: string): void {
   eventsCache.delete(cacheKey);
   pendingTimelineCacheIngests.delete(cacheKey);
   discardPendingTimelineSnapshotPersist(cacheKey);
-  lastWrittenTimelineSnapshotTails.delete(cacheKey);
+  lastWrittenTimelineSnapshotFingerprints.delete(cacheKey);
   verifiedCursorByCacheKey.delete(cacheKey);
   unverifiedLiveEventIdsByCacheKey.delete(cacheKey);
   deleteLiveGapCatchupEntry(cacheKey);
@@ -1343,7 +1545,7 @@ function flushAndEvictCacheKeyResources(cacheKey: string): void {
       const merged = mergeTimelineEventsForWindow(existing, incoming, retainedTimelineMergeLimit(existing));
       if (merged !== existing && !isCacheKeyIncognito(cacheKey)) {
         const tail = getPersistableTimelineTail(merged);
-        if (tail.length > 0 && !areTimelineSnapshotTailsSame(lastWrittenTimelineSnapshotTails.get(cacheKey), tail)) {
+        if (tail.length > 0 && computeTimelineSnapshotFingerprint(tail) !== lastWrittenTimelineSnapshotFingerprints.get(cacheKey)) {
           pendingTimelineSnapshotTails.set(cacheKey, tail);
         }
       }
@@ -1378,7 +1580,7 @@ function setEventsCacheEntry(cacheKey: string, events: TimelineEvent[]): void {
 export function pruneIdleTimelineCaches(activeKeys?: ReadonlySet<string>): string[] {
   const candidateKeys = new Set<string>([
     ...eventsCache.keys(),
-    ...lastWrittenTimelineSnapshotTails.keys(),
+    ...lastWrittenTimelineSnapshotFingerprints.keys(),
     ...pendingTimelineSnapshotTails.keys(),
     ...pendingTimelineSnapshotTimers.keys(),
     ...pendingTimelineCacheIngests.keys(),
@@ -1539,7 +1741,7 @@ function eventEpochKey(event: TimelineEvent): string | undefined {
 function resetTransientTimelineState(cacheKey: string): void {
   pendingTimelineCacheIngests.delete(cacheKey);
   discardPendingTimelineSnapshotPersist(cacheKey);
-  lastWrittenTimelineSnapshotTails.delete(cacheKey);
+  lastWrittenTimelineSnapshotFingerprints.delete(cacheKey);
   eventsCache.delete(cacheKey);
   verifiedCursorByCacheKey.delete(cacheKey);
   unverifiedLiveEventIdsByCacheKey.delete(cacheKey);
@@ -2059,12 +2261,106 @@ function serializeTimelineSnapshotTail(
   return `[${ordered.join(',')}]`;
 }
 
+function mixStringHash(hash: number, value: string): number {
+  let h = hash;
+  for (let i = 0; i < value.length; i += 1) {
+    h ^= value.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h;
+}
+
+function isSameSnapshotEvent(a: TimelineEvent, b: TimelineEvent): boolean {
+  if (a === b) return true;
+  if (
+    a.eventId !== b.eventId
+    || a.type !== b.type
+    || a.ts !== b.ts
+    || a.seq !== b.seq
+    || a.epoch !== b.epoch
+  ) return false;
+  const ap = a.payload;
+  const bp = b.payload;
+  if (ap === bp) return true;
+  if (
+    ap.streaming !== bp.streaming
+    || ap.pending !== bp.pending
+    || ap.queued !== bp.queued
+    || ap.failed !== bp.failed
+    || ap.state !== bp.state
+    || ap.deleted !== bp.deleted
+    || ap._edited !== bp._edited
+    || ap.completeness !== bp.completeness
+    || ap.detailStatus !== bp.detailStatus
+    || ap.detailComplete !== bp.detailComplete
+    || ap.title !== bp.title
+    || ap.status !== bp.status
+    || ap.command !== bp.command
+    || ap.input !== bp.input
+    || ap.failureReason !== bp.failureReason
+    || ap.text !== bp.text
+    || ap.output !== bp.output
+    || ap.result !== bp.result
+  ) return false;
+  const aa = Array.isArray(ap.attachments) ? ap.attachments.length : 0;
+  const ba = Array.isArray(bp.attachments) ? bp.attachments.length : 0;
+  if (aa !== ba) return false;
+  const ar = Array.isArray(ap.reactions) ? ap.reactions.length : 0;
+  const br = Array.isArray(bp.reactions) ? bp.reactions.length : 0;
+  if (ar !== br) return false;
+  return true;
+}
+
+function computeTimelineSnapshotFingerprint(tail: readonly TimelineEvent[]): string {
+  let h1 = 2166136261;
+  let h2 = 2246822507;
+  for (let i = 0; i < tail.length; i += 1) {
+    const ev = tail[i]!;
+    const p = ev.payload;
+    h1 = mixStringHash(h1, ev.eventId);
+    h2 = mixStringHash(h2, ev.type);
+    h1 ^= (ev.ts | 0) ^ Math.imul(ev.seq | 0, 31) ^ Math.imul(ev.epoch | 0, 131);
+    h1 = Math.imul(h1, 16777619);
+    const flags = (p.streaming === true ? 1 : 0)
+      | (p.pending === true ? 2 : 0)
+      | (p.queued === true ? 4 : 0)
+      | (p.failed === true ? 8 : 0)
+      | (p.deleted === true ? 16 : 0)
+      | (p._edited === true ? 32 : 0)
+      | (p.detailComplete === true ? 64 : 0);
+    h1 ^= flags;
+    h1 = Math.imul(h1, 16777619);
+    if (typeof p.state === 'string') h2 = mixStringHash(h2, p.state);
+    if (typeof p.completeness === 'string') h1 = mixStringHash(h1, p.completeness);
+    if (typeof p.detailStatus === 'string') h2 = mixStringHash(h2, p.detailStatus);
+    if (typeof p.status === 'string') h2 = mixStringHash(h2, p.status);
+    if (typeof p.title === 'string') h1 = mixStringHash(h1, p.title);
+    if (typeof p.failureReason === 'string') h2 = mixStringHash(h2, p.failureReason);
+    if (typeof p.text === 'string') {
+      h1 ^= p.text.length;
+      h1 = mixStringHash(h1, p.text);
+      h2 ^= Math.imul(p.text.length, 2654435761);
+      h2 = mixStringHash(h2, p.text);
+    }
+    if (typeof p.output === 'string') h2 = mixStringHash(h2, p.output);
+    if (typeof p.result === 'string') h1 = mixStringHash(h1, p.result);
+    if (typeof p.command === 'string') h2 = mixStringHash(h2, p.command);
+    if (typeof p.input === 'string') h1 = mixStringHash(h1, p.input);
+    h2 ^= (Array.isArray(p.attachments) ? p.attachments.length : 0)
+      ^ ((Array.isArray(p.reactions) ? p.reactions.length : 0) << 8);
+    h2 = Math.imul(h2, 2246822507);
+    h1 ^= 0x9e3779b9;
+    h1 = Math.imul(h1, 16777619);
+  }
+  return `${tail.length}:${(h1 >>> 0).toString(36)}:${(h2 >>> 0).toString(36)}`;
+}
+
 function areTimelineSnapshotTailsSame(left: TimelineEvent[] | undefined, right: TimelineEvent[]): boolean {
   if (!left) return false;
   if (left === right) return true;
   if (left.length !== right.length) return false;
   for (let i = 0; i < left.length; i += 1) {
-    if (left[i] !== right[i]) return false;
+    if (!isSameSnapshotEvent(left[i]!, right[i]!)) return false;
   }
   return true;
 }
@@ -2073,23 +2369,33 @@ function persistTimelineSnapshotTail(cacheKey: string, tail: TimelineEvent[]): v
   if (isCacheKeyIncognito(cacheKey)) return;
   try {
     const snapshotTail = filterEventsForSnapshot(cacheKey, tail);
+    const storageKey = getTimelineSnapshotStorageKey(cacheKey);
     if (snapshotTail.length === 0) {
-      safeLocalStorageRemoveItem(getTimelineSnapshotStorageKey(cacheKey));
-      try { sessionStorage.removeItem(getTimelineSnapshotStorageKey(cacheKey)); } catch { /* ignore */ }
-      lastWrittenTimelineSnapshotTails.set(cacheKey, snapshotTail);
+      safeLocalStorageRemoveItem(storageKey);
+      try { sessionStorage.removeItem(storageKey); } catch { /* ignore */ }
+      lastWrittenTimelineSnapshotFingerprints.set(cacheKey, '0:0:0');
       return;
     }
+    const fingerprint = computeTimelineSnapshotFingerprint(snapshotTail);
+    if (fingerprint === lastWrittenTimelineSnapshotFingerprints.get(cacheKey)) return;
     // Quota-aware write. The compact, renderable-only value keeps many session
     // seeds resident. Each retry spends only this window's smaller budget; the
     // storage helper never evicts another window's timeline/file/terminal cache.
-    const storageKey = getTimelineSnapshotStorageKey(cacheKey);
     const sep = cacheKey.indexOf(':');
     const preferredServerId = sep > 0 ? cacheKey.slice(0, sep) : undefined;
+    const constrainedMobile = isConstrainedMobileRuntime();
+    const budgets = constrainedMobile ? MOBILE_PERSISTED_SNAPSHOT_SELF_BUDGETS : PERSISTED_SNAPSHOT_SELF_BUDGETS;
     const serialized = prepareTimelineSnapshotTail(snapshotTail);
     let durableWritten = false;
-    let windowWritten = false;
-    for (let index = 0; index < PERSISTED_SNAPSHOT_SELF_BUDGETS.length; index += 1) {
-      const value = serializeTimelineSnapshotTail(serialized, PERSISTED_SNAPSHOT_SELF_BUDGETS[index]!);
+    // On constrained mobile runtimes, avoid duplicating the exact same snapshot
+    // JSON into both sessionStorage and localStorage (localStorage survives Jetsam
+    // reloads and avoids doubling WebKit memory + WAL writes).
+    let windowWritten = constrainedMobile;
+    if (constrainedMobile) {
+      try { sessionStorage.removeItem(storageKey); } catch { /* ignore */ }
+    }
+    for (let index = 0; index < budgets.length; index += 1) {
+      const value = serializeTimelineSnapshotTail(serialized, budgets[index]!);
       if (!windowWritten) {
         try { sessionStorage.setItem(storageKey, value); windowWritten = true; } catch { /* self-shrink */ }
       }
@@ -2101,11 +2407,8 @@ function persistTimelineSnapshotTail(cacheKey: string, tail: TimelineEvent[]): v
       }
       if (windowWritten && durableWritten) break;
     }
-    // Record ONLY a write that landed: areTimelineSnapshotTailsSame() skips a
-    // write whose tail matches the last recorded one, so remembering a failed
-    // write would strand this session without a snapshot until its tail
-    // changed again.
-    if (windowWritten && durableWritten) lastWrittenTimelineSnapshotTails.set(cacheKey, snapshotTail);
+    // Record ONLY a write that landed so a failed write retries on the next tail update.
+    if (windowWritten && durableWritten) lastWrittenTimelineSnapshotFingerprints.set(cacheKey, fingerprint);
   } catch {
     // JSON encode failure only — storage quota is handled above.
   }
@@ -2155,7 +2458,7 @@ function clearPendingTimelineSnapshotWrites(): void {
   for (const timer of pendingTimelineSnapshotTimers.values()) clearTimeout(timer);
   pendingTimelineSnapshotTimers.clear();
   pendingTimelineSnapshotTails.clear();
-  lastWrittenTimelineSnapshotTails.clear();
+  lastWrittenTimelineSnapshotFingerprints.clear();
 }
 
 function flushTimelineSnapshotsBeforeFreeze(): number {
@@ -2179,7 +2482,7 @@ function scheduleTimelineSnapshotPersist(cacheKey: string, events: TimelineEvent
   const tail = getPersistableTimelineTail(events);
   const pendingTail = pendingTimelineSnapshotTails.get(cacheKey);
   if (areTimelineSnapshotTailsSame(pendingTail, tail)) return;
-  if (!pendingTail && areTimelineSnapshotTailsSame(lastWrittenTimelineSnapshotTails.get(cacheKey), tail)) return;
+  if (!pendingTail && computeTimelineSnapshotFingerprint(tail) === lastWrittenTimelineSnapshotFingerprints.get(cacheKey)) return;
   pendingTimelineSnapshotTails.set(cacheKey, tail);
   if (pendingTimelineSnapshotTimers.has(cacheKey)) return;
   pendingTimelineSnapshotTimers.set(cacheKey, setTimeout(() => {
@@ -2244,7 +2547,7 @@ function compactSubscribedTimelineCaches(tailLimit: number): void {
       const trimmed = markTimelineHistoryReset(cached.slice(cached.length - tailLimit), true);
       eventsCache.set(key, trimmed);
       getTimelineStore(key).replace(trimmed, undefined, undefined, tailLimit);
-      lastWrittenTimelineSnapshotTails.delete(key);
+      lastWrittenTimelineSnapshotFingerprints.delete(key);
       trimUnverifiedLiveIdsToRetained(key, new Set(trimmed.map((e) => e.eventId)), tailLimit);
       compactedEventsByKey.set(key, trimmed);
     } else {
@@ -2253,7 +2556,7 @@ function compactSubscribedTimelineCaches(tailLimit: number): void {
   }
   for (const key of compactSubscribedTimelineStores(tailLimit)) {
     const storeEvents = getTimelineStore(key).getSnapshot().events;
-    lastWrittenTimelineSnapshotTails.delete(key);
+    lastWrittenTimelineSnapshotFingerprints.delete(key);
     trimUnverifiedLiveIdsToRetained(key, new Set(storeEvents.map((e) => e.eventId)), tailLimit);
     if (!compactedEventsByKey.has(key)) {
       compactedEventsByKey.set(key, storeEvents);
@@ -2271,11 +2574,9 @@ function compactSubscribedTimelineCaches(tailLimit: number): void {
       );
     }
   }
-  for (const [key, tail] of [...lastWrittenTimelineSnapshotTails.entries()]) {
+  for (const key of [...lastWrittenTimelineSnapshotFingerprints.keys()]) {
     if (!eventsCache.has(key) && !hasTimelineStoreSubscribers(key)) {
-      lastWrittenTimelineSnapshotTails.delete(key);
-    } else if (tail.length > tailLimit) {
-      lastWrittenTimelineSnapshotTails.set(key, tail.slice(tail.length - tailLimit));
+      lastWrittenTimelineSnapshotFingerprints.delete(key);
     }
   }
   for (const [key, compactedEvents] of compactedEventsByKey) {
@@ -2285,7 +2586,7 @@ function compactSubscribedTimelineCaches(tailLimit: number): void {
 
 function pruneOrphanedIdleMetadata(): void {
   const orphanKeys = new Set<string>([
-    ...lastWrittenTimelineSnapshotTails.keys(),
+    ...lastWrittenTimelineSnapshotFingerprints.keys(),
     ...pendingTimelineSnapshotTails.keys(),
     ...pendingTimelineSnapshotTimers.keys(),
     ...pendingTimelineCacheIngests.keys(),
@@ -3207,7 +3508,7 @@ export function __getTimelineHistoryAfterTsForTests(events: TimelineEvent[]): nu
  */
 export function __getTimelineSnapshotBookkeepingKeysForTests(): string[] {
   return [...new Set([
-    ...lastWrittenTimelineSnapshotTails.keys(),
+    ...lastWrittenTimelineSnapshotFingerprints.keys(),
     ...pendingTimelineSnapshotTails.keys(),
     ...pendingTimelineSnapshotTimers.keys(),
   ])];

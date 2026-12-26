@@ -2622,4 +2622,34 @@ describe('watch projection store', () => {
       commandReceipts: [{ commandId: 'c1', status: 'delivered' }],
     })).toBe(false);
   });
+
+  it('skips WatchApplicationContext serialization when no Watch is paired (default sync path) and flushes when paired later', async () => {
+    let paired = false;
+    const store = createWatchProjectionStore({
+      debounceMs: 25,
+      isWatchPaired: () => paired,
+    });
+    const stringifySpy = vi.spyOn(JSON, 'stringify');
+    const getSnapshotSpy = vi.spyOn(store, 'getSnapshot');
+
+    store.updateFromSessionListWithSubs(
+      { id: 'srv-1', name: 'Server One', status: 'online' },
+      [{ name: 'deck_a_brain', project: 'Alpha', role: 'brain', agentType: 'claude-code-sdk', state: 'running' }],
+      [],
+    );
+    await vi.advanceTimersByTimeAsync(60);
+
+    expect(getSnapshotSpy).not.toHaveBeenCalled();
+    expect(stringifySpy.mock.calls.filter((c) => {
+      const arg = c[0] as { schemaVersion?: unknown; servers?: unknown } | null;
+      return Boolean(arg && typeof arg === 'object' && 'servers' in arg);
+    }).length).toBe(0);
+
+    // Pairing later flushes the pending dirty snapshot.
+    paired = true;
+    store.maybePush(true);
+    await vi.advanceTimersByTimeAsync(30);
+    expect(getSnapshotSpy).toHaveBeenCalled();
+    store.dispose();
+  });
 });

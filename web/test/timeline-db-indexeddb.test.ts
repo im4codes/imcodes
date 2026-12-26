@@ -750,5 +750,31 @@ describe('TimelineDB — timeout heartbeat, wedged stall abort & recovery', () =
     await expect(db.awaitPendingMigration('srv:bare-b')).resolves.toBeUndefined();
     expect((await db.getRecentEvents('srv:bare-b', { limit: 10 })).map((e) => e.eventId)).toEqual(['e-b1']);
   });
+
+  it('lists distinct stored sessions with newest timestamps via key cursors and clears signals per session', async () => {
+    const db = new TimelineDB();
+    await db.open();
+    await db.putEvents([
+      ev('a1', 'srv1:alpha', 1000),
+      ev('a2', 'srv1:alpha', 2500),
+      ev('b1', 'srv1:beta', 5000),
+      { ...ev('b-state', 'srv1:beta', 6000), type: 'session.state' },
+      ev('g1', 'srv2:gamma', 1500),
+      { ...ev('g-state', 'srv2:gamma', 1600), type: 'session.state' },
+    ]);
+
+    const sessions = await db.listStoredSessions();
+    const byId = new Map(sessions.map((s) => [s.sessionId, s.newestTs]));
+    expect(byId.get('srv1:alpha')).toBe(2500_000);
+    expect(byId.get('srv1:beta')).toBe(5000_000); // session.state lives in signals store
+    expect(byId.get('srv2:gamma')).toBe(1500_000);
+    expect(sessions.length).toBe(3);
+
+    await db.clearSessionSignals('srv1:beta');
+    const betaAfter = await db.getRecentEvents('srv1:beta', { limit: 10 });
+    expect(betaAfter.map((e) => e.eventId)).toEqual(['b1']);
+    const gammaAfter = await db.getRecentEvents('srv2:gamma', { limit: 10 });
+    expect(gammaAfter.map((e) => e.eventId)).toContain('g-state');
+  });
 });
 

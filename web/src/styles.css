@@ -12332,6 +12332,12 @@ html.pro-unlocked .login-brand-logo {
   contain: strict;
   transform: translateZ(0);
 }
+/* Completed tool chips are static text; keep GPU layer promotion strictly on
+   live 1Hz running timers so scrolling chat rows avoid overlap layer bloat. */
+.chat-tool-activity:not(.is-running) .chat-tool-activity-time {
+  contain: layout style;
+  transform: none;
+}
 /* A running timer changes every second; tabular figures above stop the chip
    from twitching as digit widths change. */
 .chat-tool-activity-time.is-running { color: #67e8f9; }
@@ -13211,7 +13217,11 @@ html.mobile-nav-gesture-active .chat-view {
 .desktop-fb-resize-corner::after { content: ''; position: absolute; right: 3px; bottom: 3px; width: 8px; height: 8px; border-right: 2px solid #475569; border-bottom: 2px solid #475569; }
 
 /* ── Sub-session preview cards ────────────────────────────────────────────── */
-.subcard-bar { background: linear-gradient(180deg, #0b1220 0%, #080d16 100%); border-top: 1px solid rgba(34,211,238,0.18); box-shadow: 0 -8px 22px rgba(0,0,0,0.28), inset 0 1px 0 rgba(255,255,255,0.04); flex-shrink: 0; position: relative; container-type: inline-size; container-name: subcard-bar-desktop; }
+[data-testid="desktop-workspace-bounds"] {
+  contain: layout style paint;
+  isolation: isolate;
+}
+.subcard-bar { background: linear-gradient(180deg, #0b1220 0%, #080d16 100%); border-top: 1px solid rgba(34,211,238,0.18); box-shadow: 0 -8px 22px rgba(0,0,0,0.28), inset 0 1px 0 rgba(255,255,255,0.04); flex-shrink: 0; position: relative; isolation: isolate; contain: layout style; container-type: inline-size; container-name: subcard-bar-desktop; }
 .subcard-bar.subcard-bar-mobile { container-name: subcard-bar-mobile; }
 .subcard-bar.subcard-bar-mobile.subcard-bar-mobile-inline-footer { container-name: subcard-bar-mobile-inline; }
 .subcard-bar::before { content: ''; position: absolute; left: 0; right: 0; top: 0; height: 1px; background: linear-gradient(90deg, transparent, rgba(34,211,238,0.65), rgba(52,211,153,0.5), transparent); pointer-events: none; }
@@ -13959,7 +13969,7 @@ html.mobile-nav-gesture-active .chat-view {
 .subsession-card:hover,
 .subsession-card.open,
 .subsession-card.focused,
-.subsession-card.subcard-running-pulse { border-top-color: var(--subsession-accent-color, #38bdf8) !important; border-top-width: 3px; }
+.subsession-card.subcard-running-pulse { border-top-color: var(--subsession-accent-color, #38bdf8) !important; border-top-width: 3px; contain: layout style; }
 .subsession-card-icon { font-size: 13px; font-weight: 700; letter-spacing: 0; line-height: 1; position: relative; z-index: 1; }
 .subsession-card-label { font-size: 10px; color: #7b8797; position: relative; z-index: 1; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .subsession-card.open .subsession-card-label { color: #bfdbfe; }

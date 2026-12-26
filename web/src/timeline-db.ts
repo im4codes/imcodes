@@ -892,6 +892,89 @@ export class TimelineDB {
     }
   }
 
+  /**
+   * Enumerate distinct session IDs currently stored in `events`, along with
+   * each session's newest `ts`, using `session_ts` key cursors only (zero
+   * structured-clone of event payloads). Used by the delayed global cleanup
+   * sweep to locate stale/inactive sessions and legacy signal backlogs across
+   * the entire database without ever reading conversation bodies.
+   */
+  async listStoredSessions(): Promise<Array<{ sessionId: string; newestTs: number }>> {
+    const db = await this.ensureOpen();
+    if (!db) return [];
+    const results: Array<{ sessionId: string; newestTs: number }> = [];
+    const MAX_DISTINCT_SESSIONS = 2_000;
+    try {
+      let nextLower: IDBKeyRange | undefined = undefined;
+      for (let i = 0; i < MAX_DISTINCT_SESSIONS; i += 1) {
+        const entry = await runIdbTx<{ sessionId: string; newestTs: number } | null>((resolve, reject) => {
+          const tx = db.transaction(STORE_NAME, 'readonly');
+          const index = tx.objectStore(STORE_NAME).index('session_ts');
+          const req = index.openKeyCursor(nextLower, 'next');
+          req.onsuccess = () => {
+            const cursor = req.result;
+            if (!cursor) {
+              resolve(null);
+              return;
+            }
+            const key = cursor.key as [string, number];
+            const sid = typeof key?.[0] === 'string' ? key[0] : '';
+            if (!sid) {
+              resolve(null);
+              return;
+            }
+            // Jump to the newest key for this exact sessionId in O(1).
+            const newestReq = index.openKeyCursor(IDBKeyRange.bound([sid, 0], [sid, Infinity]), 'prev');
+            newestReq.onsuccess = () => {
+              const newestCursor = newestReq.result;
+              const newestKey = newestCursor?.key as [string, number] | undefined;
+              const newestTs = typeof newestKey?.[1] === 'number' && Number.isFinite(newestKey[1])
+                ? newestKey[1]
+                : (typeof key[1] === 'number' && Number.isFinite(key[1]) ? key[1] : 0);
+              resolve({ sessionId: sid, newestTs });
+            };
+            newestReq.onerror = () => reject(newestReq.error);
+          };
+          req.onerror = () => reject(req.error);
+          return tx;
+        }, 'idb_list_sessions_timeout');
+        if (!entry) break;
+        results.push(entry);
+        // Strictly past [entry.sessionId, Infinity] so we skip all remaining
+        // rows of this session without scanning them.
+        nextLower = IDBKeyRange.lowerBound([entry.sessionId, Infinity], true);
+      }
+      return results;
+    } catch (error) {
+      this.handleDbFailure(db, error);
+      return results;
+    }
+  }
+
+  /**
+   * Delete all signal rows for an evicted inactive session. Never touches
+   * other sessions or conversation history.
+   */
+  async clearSessionSignals(sessionId: string): Promise<void> {
+    const db = await this.ensureOpen();
+    if (!db) return;
+    try {
+      await runIdbTx<void>((resolve, reject, touch) => {
+        const tx = db.transaction(SIGNAL_STORE_NAME, 'readwrite');
+        const store = tx.objectStore(SIGNAL_STORE_NAME);
+        const range = IDBKeyRange.bound([sessionId, ''], [sessionId, '\uffff']);
+        const req = store.delete(range);
+        req.onsuccess = () => touch();
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+        tx.onabort = () => reject(tx.error);
+        return tx;
+      }, 'idb_clear_signals_timeout');
+    } catch (error) {
+      this.handleDbFailure(db, error);
+    }
+  }
+
   async pruneOldEvents(
     sessionId: string,
     keepCount: number,

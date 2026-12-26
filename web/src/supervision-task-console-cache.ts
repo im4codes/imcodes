@@ -41,7 +41,10 @@ export const SUPERVISION_TASK_CONSOLE_CACHE_STORAGE_KEY = 'rcc_supervision_conso
 export const SUPERVISION_TASK_CONSOLE_CACHE_PERSIST_DEBOUNCE_MS = 1_500;
 export const MAX_CACHED_AUTHORITIES = 48;
 export const MAX_PERSISTED_CACHE_CHARS = 256 * 1024;
+const OVERSIZED_ENTRY_RETRY_MS = 30_000;
 const projections = new Map<string, CachedProjection>();
+const oversizedEntries = new Map<string, { until: number; taskCount: number }>();
+let persistedBlobKnownAbsent = false;
 let hydratedFromStorage = false;
 let storageOutOfSync = false;
 let persistTimer: ReturnType<typeof setTimeout> | null = null;
@@ -433,22 +436,25 @@ function hydrateFromStorageOnce(): void {
 function tryRemovePersistedBlob(storage: Storage): boolean {
   try {
     storage.removeItem(SUPERVISION_TASK_CONSOLE_CACHE_STORAGE_KEY);
+    persistedBlobKnownAbsent = true;
     return true;
   } catch {
     return false;
   }
 }
 
-function persistProjections(): void {
+function persistProjections(options?: { routineDelta?: boolean }): void {
   const storage = getCacheStorage();
   if (!storage) {
     storageOutOfSync = true;
     return;
   }
-  const sorted = [...projections.values()]
-    .sort((left, right) => right.accessedAt - left.accessedAt)
+  const now = Date.now();
+  const sorted = [...projections.entries()]
+    .sort((left, right) => right[1].accessedAt - left[1].accessedAt)
     .slice(0, MAX_CACHED_AUTHORITIES);
   if (sorted.length === 0) {
+    oversizedEntries.clear();
     if (tryRemovePersistedBlob(storage)) {
       storageOutOfSync = false;
       clearedAuthorities.clear();
@@ -460,10 +466,21 @@ function persistProjections(): void {
   }
   const cappedEntries: string[] = [];
   let approxChars = 2; // "[]"
-  for (const entry of sorted) {
+  for (const [key, entry] of sorted) {
+    const taskCount = Object.keys(entry.state.tasks).length;
+    const prevOversized = oversizedEntries.get(key);
+    if (options?.routineDelta && prevOversized && prevOversized.until > now && taskCount >= prevOversized.taskCount) {
+      break;
+    }
     const serializedEntry = JSON.stringify(entry);
     const delta = serializedEntry.length + (cappedEntries.length > 0 ? 1 : 0);
-    if (approxChars + delta > MAX_PERSISTED_CACHE_CHARS) break;
+    if (approxChars + delta > MAX_PERSISTED_CACHE_CHARS) {
+      if (serializedEntry.length + 2 > MAX_PERSISTED_CACHE_CHARS) {
+        oversizedEntries.set(key, { until: now + OVERSIZED_ENTRY_RETRY_MS, taskCount });
+      }
+      break;
+    }
+    oversizedEntries.delete(key);
     cappedEntries.push(serializedEntry);
     approxChars += delta;
   }
@@ -474,6 +491,7 @@ function persistProjections(): void {
         SUPERVISION_TASK_CONSOLE_CACHE_STORAGE_KEY,
         `[${cappedEntries.slice(0, limit).join(',')}]`,
       );
+      persistedBlobKnownAbsent = false;
       storageOutOfSync = false;
       clearedAuthorities.clear();
       clearedUsers.clear();
@@ -485,6 +503,9 @@ function persistProjections(): void {
   // All persisted writes failed (e.g. quota exhausted): purge any pre-existing
   // blob so cleared entries cannot be resurrected from stale storage, while
   // keeping valid entries alive in memory for the current session.
+  if (options?.routineDelta && persistedBlobKnownAbsent) {
+    return;
+  }
   if (tryRemovePersistedBlob(storage)) {
     storageOutOfSync = false;
     clearedAuthorities.clear();
@@ -558,13 +579,23 @@ export function scheduleSupervisionTaskConsoleCacheWrite(
   clearedAuthorities.delete(key);
   projections.set(key, { authority: { ...authority }, state: snapshotForCache(state), accessedAt: Date.now() });
   evictOldestIfNeeded();
+  const prevOversized = oversizedEntries.get(key);
+  if (
+    projections.size === 1
+    && persistedBlobKnownAbsent
+    && prevOversized
+    && prevOversized.until > Date.now()
+    && Object.keys(state.tasks).length >= prevOversized.taskCount
+  ) {
+    return;
+  }
   persistDirty = true;
   if (persistTimer !== null) return;
   persistTimer = setTimeout(() => {
     persistTimer = null;
     if (!persistDirty) return;
     persistDirty = false;
-    persistProjections();
+    persistProjections({ routineDelta: true });
   }, Math.max(0, delayMs));
 }
 
@@ -576,6 +607,7 @@ export function writeSupervisionTaskConsoleCache(
   hydrateFromStorageOnce();
   const key = authorityKey(authority);
   clearedAuthorities.delete(key);
+  oversizedEntries.delete(key);
   projections.set(key, { authority: { ...authority }, state: snapshotForCache(state), accessedAt: Date.now() });
   evictOldestIfNeeded();
   cancelScheduledPersist();
@@ -589,6 +621,7 @@ export function clearSupervisionTaskConsoleCache(
   hydrateFromStorageOnce();
   const key = authorityKey(authority);
   projections.delete(key);
+  oversizedEntries.delete(key);
   clearedAuthorities.add(key);
   storageOutOfSync = true;
   const storage = getCacheStorage();
@@ -604,6 +637,7 @@ export function clearSupervisionTaskConsoleCacheForUser(userId: string): void {
   for (const [key, entry] of projections) {
     if (entry.authority.userId === userId) {
       projections.delete(key);
+      oversizedEntries.delete(key);
       clearedAuthorities.add(key);
     }
   }
@@ -620,6 +654,8 @@ export function clearAllSupervisionTaskConsoleCaches(): void {
   cancelScheduledPersist();
   hydratedFromStorage = true;
   projections.clear();
+  oversizedEntries.clear();
+  persistedBlobKnownAbsent = false;
   clearedAuthorities.clear();
   clearedUsers.clear();
   storageOutOfSync = true;

@@ -1,6 +1,7 @@
 import type { ChatLocalImagePreviewResult } from './components/ChatLocalImagePreview.js';
 import { IDB_OPEN_TIMEOUT_MS, IDB_TX_TIMEOUT_MS } from '../../shared/scale-limits.js';
 import { isMissingFileReadError } from '../../shared/fs-read-error-codes.js';
+import { isConstrainedMobileRuntime } from './native-platform.js';
 
 /** Persisted local cache TTL for materialized images (at least 48 hours). */
 export const CHAT_IMAGE_CACHE_TTL_MS = 48 * 60 * 60 * 1000;
@@ -15,12 +16,27 @@ export const CHAT_IMAGE_UNMATERIALIZED_TTL_MS = 30 * 60 * 1000;
 export const CHAT_IMAGE_REVALIDATE_COOLDOWN_MS = 1_500;
 
 export const CHAT_IMAGE_MEMORY_CACHE_LIMIT = 256;
+export const CHAT_IMAGE_MOBILE_MEMORY_CACHE_LIMIT = 48;
 export const CHAT_IMAGE_IDB_DB_NAME = 'imcodes-chat-image-cache';
 export const CHAT_IMAGE_IDB_DB_VERSION = 1;
 export const CHAT_IMAGE_IDB_STORE_NAME = 'images';
 export const CHAT_IMAGE_IDB_MAX_ENTRIES = 512;
+export const CHAT_IMAGE_MOBILE_IDB_MAX_ENTRIES = 128;
 export const CHAT_IMAGE_IDB_MAX_BYTES = 150 * 1024 * 1024;
+export const CHAT_IMAGE_MOBILE_IDB_MAX_BYTES = 48 * 1024 * 1024;
 export const CHAT_IMAGE_IDB_MAX_SINGLE_BYTES = 20 * 1024 * 1024;
+
+function getChatImageMemoryCacheLimit(): number {
+  return isConstrainedMobileRuntime() ? CHAT_IMAGE_MOBILE_MEMORY_CACHE_LIMIT : CHAT_IMAGE_MEMORY_CACHE_LIMIT;
+}
+
+function getChatImageIdbMaxEntries(): number {
+  return isConstrainedMobileRuntime() ? CHAT_IMAGE_MOBILE_IDB_MAX_ENTRIES : CHAT_IMAGE_IDB_MAX_ENTRIES;
+}
+
+function getChatImageIdbMaxBytes(): number {
+  return isConstrainedMobileRuntime() ? CHAT_IMAGE_MOBILE_IDB_MAX_BYTES : CHAT_IMAGE_IDB_MAX_BYTES;
+}
 
 const IDB_ACCESS_TOUCH_MIN_INTERVAL_MS = 5 * 60 * 1000;
 const IDB_OPEN_RETRY_BACKOFF_MS = 3_000;
@@ -513,9 +529,11 @@ function writeRecordAtomicInIdb(
           }
         }
 
+        const maxIdbEntries = getChatImageIdbMaxEntries();
+        const maxIdbBytes = getChatImageIdbMaxBytes();
         while (
-          live.length >= CHAT_IMAGE_IDB_MAX_ENTRIES
-          || (totalBytes + record.byteSize > CHAT_IMAGE_IDB_MAX_BYTES && live.length > 0)
+          live.length >= maxIdbEntries
+          || (totalBytes + record.byteSize > maxIdbBytes && live.length > 0)
         ) {
           const victim = live.shift()!;
           totalBytes -= victim.byteSize;
@@ -523,7 +541,7 @@ function writeRecordAtomicInIdb(
         }
 
         // If a single entry somehow exceeds total cap (shouldn't happen due to 20 MiB single cap), guard cleanly
-        if (totalBytes + record.byteSize <= CHAT_IMAGE_IDB_MAX_BYTES) {
+        if (totalBytes + record.byteSize <= maxIdbBytes) {
           store.put(record);
         }
       } catch (err) {
@@ -541,7 +559,7 @@ async function writeRecordToIdb(
   now: number,
   shouldAbort?: () => boolean,
 ): Promise<void> {
-  if (record.byteSize > CHAT_IMAGE_IDB_MAX_SINGLE_BYTES || record.byteSize > CHAT_IMAGE_IDB_MAX_BYTES) return;
+  if (record.byteSize > CHAT_IMAGE_IDB_MAX_SINGLE_BYTES || record.byteSize > getChatImageIdbMaxBytes()) return;
   return enqueueIdbMutation(async () => {
     if (shouldAbort?.()) return;
     const db = await ensureIdbOpen(now);
@@ -641,13 +659,34 @@ function evictMemoryEntry(cacheKey: string, entry: MemoryCacheEntry | undefined)
   pruneKeyGenerationIfIdle(cacheKey);
 }
 
-function enforceMemoryCacheLimit(): void {
-  while (memoryCache.size > CHAT_IMAGE_MEMORY_CACHE_LIMIT) {
+function enforceMemoryCacheLimit(limit: number = getChatImageMemoryCacheLimit()): void {
+  while (memoryCache.size > limit) {
     const oldestKey = memoryCache.keys().next().value;
     if (typeof oldestKey !== 'string') break;
     const oldestEntry = memoryCache.get(oldestKey);
     evictMemoryEntry(oldestKey, oldestEntry);
   }
+}
+
+/**
+ * Evict oldest in-memory preview entries while keeping any `objectUrl` that is
+ * actively retained by a mounted thumbnail or open lightbox alive via ref-counting.
+ */
+export function trimChatImagePreviewMemoryCache(maxEntries = 0): void {
+  enforceMemoryCacheLimit(Math.max(0, Math.floor(maxEntries)));
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('imcodes:background-trim', () => {
+    if (isConstrainedMobileRuntime()) {
+      trimChatImagePreviewMemoryCache(12);
+    }
+  });
+  window.addEventListener('imcodes:memory-warning', () => {
+    if (isConstrainedMobileRuntime()) {
+      trimChatImagePreviewMemoryCache(0);
+    }
+  });
 }
 
 /**

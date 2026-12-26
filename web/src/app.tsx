@@ -160,7 +160,7 @@ import {
   supervisionTaskConsolePreferenceBounds,
 } from './components/SupervisionTaskConsole.js';
 import { CloudDocsGlyphIcon } from './components/CloudDocsGlyphIcon.js';
-import { GlobalTaskModeView, TaskModeGlyphIcon } from './components/GlobalTaskModeView.js';
+import { GlobalTaskModeEntryButton, GlobalTaskModeView } from './components/GlobalTaskModeView.js';
 import {
   brainKey,
   clearGlobalTaskModeSessionState,
@@ -175,13 +175,7 @@ import {
   type GlobalTaskJumpContext,
   type PendingTaskQuote,
 } from './global-task-mode-store.js';
-import type {
-  GlobalTaskBrainSummary,
-  GlobalTaskBrainTextEvent,
-  GlobalTaskCompletionStats,
-  GlobalTaskServerSummary,
-  GlobalTaskSummaryRow,
-} from '@shared/global-task-mode.js';
+import type { GlobalTaskBrainSummary } from '@shared/global-task-mode.js';
 import type { PendingTaskQuotePayload } from './hooks/usePendingTaskQuote.js';
 import type { CloudDocsMainChatContext } from './components/CloudDocsMainChatFloat.js';
 import {
@@ -2715,98 +2709,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     markPinchTaskModeHintUsed();
     setPinchHintUsed(true);
   }, []);
-  const [globalTaskSnapshot, setGlobalTaskSnapshot] = useState<{
-    allTasks: GlobalTaskSummaryRow[];
-    activeTasks: GlobalTaskSummaryRow[];
-    brains: GlobalTaskBrainSummary[];
-    servers: GlobalTaskServerSummary[];
-    latestBrainTexts: Record<string, GlobalTaskBrainTextEvent>;
-    stats: GlobalTaskCompletionStats | null;
-    mutedServerIds: string[];
-    mutedProjectKeys: string[];
-  }>(() => {
-    const initial = globalTaskModeStore.getState();
-    return {
-      allTasks: initial.tasks,
-      activeTasks: initial.tasks.filter((t) => !t.isTerminal),
-      brains: initial.brains,
-      servers: initial.servers,
-      latestBrainTexts: initial.latestBrainTexts,
-      stats: initial.stats,
-      mutedServerIds: initial.mutedServerIds,
-      mutedProjectKeys: initial.mutedProjectKeys,
-    };
-  });
-  useEffect(() => {
-    let prevTasks = globalTaskModeStore.getState().tasks;
-    let prevBrains = globalTaskModeStore.getState().brains;
-    let prevServers = globalTaskModeStore.getState().servers;
-    let prevLatestBrainTexts = globalTaskModeStore.getState().latestBrainTexts;
-    let prevStats = globalTaskModeStore.getState().stats;
-    let prevMutedServerIds = globalTaskModeStore.getState().mutedServerIds;
-    let prevMutedProjectKeys = globalTaskModeStore.getState().mutedProjectKeys;
-    const syncSnapshot = (state: {
-      tasks: GlobalTaskSummaryRow[];
-      brains: GlobalTaskBrainSummary[];
-      servers: GlobalTaskServerSummary[];
-      latestBrainTexts: Record<string, GlobalTaskBrainTextEvent>;
-      stats: GlobalTaskCompletionStats | null;
-      mutedServerIds: string[];
-      mutedProjectKeys: string[];
-    }) => {
-      prevTasks = state.tasks;
-      prevBrains = state.brains;
-      prevServers = state.servers;
-      prevLatestBrainTexts = state.latestBrainTexts;
-      prevStats = state.stats;
-      prevMutedServerIds = state.mutedServerIds;
-      prevMutedProjectKeys = state.mutedProjectKeys;
-      setGlobalTaskSnapshot({
-        allTasks: state.tasks,
-        activeTasks: state.tasks.filter((t) => !t.isTerminal),
-        brains: state.brains,
-        servers: state.servers,
-        latestBrainTexts: state.latestBrainTexts,
-        stats: state.stats,
-        mutedServerIds: state.mutedServerIds,
-        mutedProjectKeys: state.mutedProjectKeys,
-      });
-    };
-    const unsubscribe = globalTaskModeStore.subscribe((next) => {
-      if (
-        next.tasks === prevTasks
-        && next.brains === prevBrains
-        && next.servers === prevServers
-        && next.latestBrainTexts === prevLatestBrainTexts
-        && next.stats === prevStats
-        && next.mutedServerIds === prevMutedServerIds
-        && next.mutedProjectKeys === prevMutedProjectKeys
-      ) return;
-      syncSnapshot(next);
-    });
-    const current = globalTaskModeStore.getState();
-    if (
-      current.tasks !== prevTasks
-      || current.brains !== prevBrains
-      || current.servers !== prevServers
-      || current.latestBrainTexts !== prevLatestBrainTexts
-      || current.stats !== prevStats
-      || current.mutedServerIds !== prevMutedServerIds
-      || current.mutedProjectKeys !== prevMutedProjectKeys
-    ) {
-      syncSnapshot(current);
-    }
-    return unsubscribe;
-  }, []);
-  const activeGlobalTasks = globalTaskSnapshot.activeTasks;
-  const taskModeEntrySummary = useMemo(() => ({
-    attentionCount: activeGlobalTasks.filter((t) => t.needsAttention).length,
-    activeCount: activeGlobalTasks.length,
-  }), [activeGlobalTasks]);
-  const hasTaskModeAttention = taskModeEntrySummary.attentionCount > 0;
-  const taskModeBadgeCount = taskModeEntrySummary.attentionCount > 0
-    ? taskModeEntrySummary.attentionCount
-    : taskModeEntrySummary.activeCount;
   const showCloudDocsRef = useRef(showCloudDocs);
   showCloudDocsRef.current = showCloudDocs;
   const [cloudDocsMinimized, setCloudDocsMinimized] = useState(false);
@@ -5652,11 +5554,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
   useEffect(() => {
     if (!auth) return;
+    const isMobilePoll = isConstrainedMobileRuntime() || isMobileDevice() || (isNative() && !isNativeMacDesktop());
+    const pollIntervalMs = isMobilePoll ? 120_000 : 30_000;
     const id = setInterval(() => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       void loadServers();
       void refreshSharedEntries({ silent: true });
-    }, 30_000);
+    }, pollIntervalMs);
 
     const handleForeground = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
@@ -6701,6 +6605,25 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     [workspaceAggregateRawPref],
   );
   const workspaceAggregateItems = workspaceAggregatePref.items;
+  // Scoped subscription: only track globalTaskBrains while aggregate workspace
+  // tabs are configured so unrelated global_tasks updates never re-render App().
+  const hasWorkspaceAggregateItems = workspaceAggregateItems.length > 0;
+  const [aggregateGlobalBrains, setAggregateGlobalBrains] = useState<GlobalTaskBrainSummary[]>(() => (
+    hasWorkspaceAggregateItems ? globalTaskModeStore.getState().brains : []
+  ));
+  useEffect(() => {
+    if (!hasWorkspaceAggregateItems) {
+      setAggregateGlobalBrains((prev) => (prev.length === 0 ? prev : []));
+      return;
+    }
+    let prevBrains = globalTaskModeStore.getState().brains;
+    setAggregateGlobalBrains(prevBrains);
+    return globalTaskModeStore.subscribe((next) => {
+      if (next.brains === prevBrains) return;
+      prevBrains = next.brains;
+      setAggregateGlobalBrains(next.brains);
+    });
+  }, [hasWorkspaceAggregateItems]);
   const workspaceAggregateItemsRef = useRef(workspaceAggregateItems);
   workspaceAggregateItemsRef.current = workspaceAggregateItems;
   const workspaceAggregateHydratedRef = useRef(workspaceAggregateHydrated);
@@ -16527,16 +16450,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setAggregateViewActiveState(false);
     setShowWorkspacePicker(false);
     setWorkspaceCachedSessions(new Map());
-    setGlobalTaskSnapshot({
-      allTasks: [],
-      activeTasks: [],
-      brains: [],
-      servers: [],
-      latestBrainTexts: {},
-      stats: null,
-      mutedServerIds: [],
-      mutedProjectKeys: [],
-    });
+    setAggregateGlobalBrains((prev) => (prev.length === 0 ? prev : []));
     watchProjectionStore.resetAccountState?.();
     setManualDashboard(false);
     setAutoEnteringRecent(false);
@@ -21611,7 +21525,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       items: workspaceAggregateItems,
       servers: unifiedServers,
       serversLoaded,
-      brains: globalTaskSnapshot.brains,
+      brains: aggregateGlobalBrains,
       activeServerId: selectedServerId,
       activeServerSessions: visibleMainSessions,
       activeServerSessionsLoaded: sessionsLoaded,
@@ -21625,7 +21539,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       workspaceAggregateItems,
       unifiedServers,
       serversLoaded,
-      globalTaskSnapshot.brains,
+      aggregateGlobalBrains,
       selectedServerId,
       visibleMainSessions,
       sessionsLoaded,
@@ -24539,26 +24453,32 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       watchProjectionStore.setGlobalTasks?.([], {});
       return;
     }
-    watchProjectionStore.setGlobalTasks?.(globalTaskSnapshot.activeTasks, globalTaskSnapshot.latestBrainTexts);
-  }, [auth, globalTaskSnapshot.activeTasks, globalTaskSnapshot.latestBrainTexts]);
-  const [watchLiveActivityHintVersion, setWatchLiveActivityHintVersion] = useState(0);
-  useEffect(() => watchProjectionStore.subscribeLiveActivityHints?.(() => {
-    setWatchLiveActivityHintVersion((prev) => prev + 1);
-  }) ?? (() => {}), []);
+    const pushFromStore = () => {
+      const state = globalTaskModeStore.getState();
+      watchProjectionStore.setGlobalTasks?.(
+        state.tasks.filter((t) => !t.isTerminal),
+        state.latestBrainTexts,
+      );
+    };
+    let prevTasks = globalTaskModeStore.getState().tasks;
+    let prevTexts = globalTaskModeStore.getState().latestBrainTexts;
+    pushFromStore();
+    return globalTaskModeStore.subscribe((next) => {
+      if (next.tasks === prevTasks && next.latestBrainTexts === prevTexts) return;
+      prevTasks = next.tasks;
+      prevTexts = next.latestBrainTexts;
+      pushFromStore();
+    });
+  }, [auth]);
   const liveActivityServerNamesById = useStructuralIdentity(useMemo(() => {
     const map: Record<string, string> = {};
-    for (const srv of globalTaskSnapshot.servers) {
-      if (srv.id && srv.name?.trim()) {
-        map[srv.id] = srv.name.trim();
-      }
-    }
     for (const srv of unifiedServers) {
       if (srv.id && srv.name?.trim()) {
         map[srv.id] = srv.name.trim();
       }
     }
     return map;
-  }, [globalTaskSnapshot.servers, unifiedServers]));
+  }, [unifiedServers]));
   const EMPTY_LIVE_ACTIVITY_WAITING_KEY = '[0,"",[]]';
   const lastNativeProLiveActivityKeyRef = useRef('');
   const lastNativeProLiveActivityStateRef = useRef<LiveActivitySwitchTrackerSnapshot | null>(null);
@@ -24622,10 +24542,19 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       cancelPendingNativeProLiveActivity();
     };
   }, [cancelPendingNativeProLiveActivity, flushPendingNativeProLiveActivity]);
-  useEffect(() => {
+  const syncNativeProLiveActivity = useStableCallback(() => {
     if (!hasNativeProPlugin() || shouldSkipNativeProLiveActivityUpdate(selectedServerId, sessionsLoaded)) {
       cancelPendingNativeProLiveActivity();
       return;
+    }
+    const globalState = globalTaskModeStore.getState();
+    const activeTasks = globalState.tasks.filter((t) => !t.isTerminal);
+    const mergedServerNamesById: Record<string, string> = {};
+    for (const srv of globalState.servers) {
+      if (srv.id && srv.name?.trim()) mergedServerNamesById[srv.id] = srv.name.trim();
+    }
+    for (const [id, name] of Object.entries(liveActivityServerNamesById)) {
+      mergedServerNamesById[id] = name;
     }
     const includeSubSessions = pushPreferences.includes(PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION);
     const sid = selectedServerId?.trim() || '';
@@ -24641,7 +24570,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const visibleMainSessionsWithDetail = visibleMainSessions
       .filter((session) => session.incognito !== true && !(sid && isIncognitoMainSessionName(sid, session.name)))
       .map((session) => {
-        const brainEntry = sid ? globalTaskSnapshot.latestBrainTexts[brainKey(sid, session.name)] : undefined;
+        const brainEntry = sid ? globalState.latestBrainTexts[brainKey(sid, session.name)] : undefined;
         const brainText = brainEntry?.text;
         const brainTs = typeof brainEntry?.ts === 'number' && Number.isFinite(brainEntry.ts) ? brainEntry.ts : 0;
         const hint = watchProjectionStore.getLiveActivityMainSessionHint?.(session.name, sid || undefined);
@@ -24660,8 +24589,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const mergedMainSessions = mergeCrossServerActiveBrains({
       selectedServerId: sid,
       selectedMainSessions: visibleMainSessionsWithDetail,
-      globalBrains: globalTaskSnapshot.brains,
-      getBrainDetail: (serverId, sessionName) => globalTaskSnapshot.latestBrainTexts[brainKey(serverId, sessionName)]?.text,
+      globalBrains: globalState.brains,
+      getBrainDetail: (serverId, sessionName) => globalState.latestBrainTexts[brainKey(serverId, sessionName)]?.text,
       isIncognitoSession: isIncognitoMainSessionName,
     });
     const runningMain = mergedMainSessions.filter((session) => isWorkingSessionState(session.state));
@@ -24673,17 +24602,17 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         runningMain,
         runningSubs,
         pendingQuestions,
-        activeTasks: globalTaskSnapshot.activeTasks,
+        activeTasks,
         selectedServerId,
-        globalBrains: globalTaskSnapshot.brains,
-        serverNamesById: liveActivityServerNamesById,
+        globalBrains: globalState.brains,
+        serverNamesById: mergedServerNamesById,
       },
       { includeSubSessions, ...(locale ? { locale } : {}) },
     );
     const runningCount = projection.runningCount;
     const totalCount = projection.totalCount;
     const waitingCount = projection.waitingCount;
-    const completedCount = normalizeLiveActivityCount(globalTaskSnapshot.stats?.h24?.completedCount);
+    const completedCount = normalizeLiveActivityCount(globalState.stats?.h24?.completedCount);
     const urgentPrompt = projection.urgentPrompt || undefined;
     const activeInfo = (activeSession
       ? visibleMainSessionsWithDetail.find((session) => session.name === activeSession)
@@ -24770,7 +24699,32 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       clearTimeout(nativeProLiveActivityTimerRef.current);
     }
     nativeProLiveActivityTimerRef.current = setTimeout(flushPendingNativeProLiveActivity, 1_500);
-  }, [activeSession, cancelPendingNativeProLiveActivity, flushPendingNativeProLiveActivity, globalTaskSnapshot, i18n?.language, i18n?.resolvedLanguage, isIncognitoMainSessionName, liveActivityServerNamesById, pendingQuestions, pushPreferences, selectedServerId, sessionsLoaded, subSessions, visibleMainSessions, watchLiveActivityHintVersion]);
+  });
+  useEffect(() => {
+    syncNativeProLiveActivity();
+  }, [activeSession, i18n?.language, i18n?.resolvedLanguage, isIncognitoMainSessionName, liveActivityServerNamesById, pendingQuestions, pushPreferences, selectedServerId, sessionsLoaded, subSessions, syncNativeProLiveActivity, visibleMainSessions]);
+  useEffect(() => {
+    if (!hasNativeProPlugin()) return;
+    let prev = globalTaskModeStore.getState();
+    const unsubGlobal = globalTaskModeStore.subscribe((next) => {
+      if (
+        next.tasks === prev.tasks
+        && next.brains === prev.brains
+        && next.servers === prev.servers
+        && next.latestBrainTexts === prev.latestBrainTexts
+        && next.stats === prev.stats
+      ) return;
+      prev = next;
+      syncNativeProLiveActivity();
+    });
+    const unsubHints = watchProjectionStore.subscribeLiveActivityHints?.(() => {
+      syncNativeProLiveActivity();
+    }) ?? (() => {});
+    return () => {
+      unsubGlobal();
+      unsubHints();
+    };
+  }, [syncNativeProLiveActivity]);
 
   const pcStatusMainSessionKey = useMemo(() => {
     if (!auth || !selectedServerId || manualDashboard || !activeSession) return null;
@@ -24820,17 +24774,18 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     getTimelineEvents: getPcVoiceTimelineEvents,
   };
   pcVoiceTargetParamsRef.current = nextPcVoiceTargetParams;
+  const currentGlobalTaskState = globalTaskModeStore.getState();
   pcStatusPayloadParamsRef.current = {
     ...nextPcVoiceTargetParams,
     userId: auth?.userId ?? null,
-    globalTasks: globalTaskSnapshot.allTasks,
+    globalTasks: currentGlobalTaskState.tasks,
     localSnapshot: typeof window !== 'undefined'
       ? ((window as Window & { __imcodesTaskPairSnapshot?: TaskPairConsoleSnapshotDetail }).__imcodesTaskPairSnapshot ?? null)
       : null,
     serverNamesById: liveActivityServerNamesById,
     terminalTombstones: pcStatusTerminalTombstonesRef.current,
-    mutedServerIds: globalTaskSnapshot.mutedServerIds,
-    mutedProjectKeys: globalTaskSnapshot.mutedProjectKeys,
+    mutedServerIds: currentGlobalTaskState.mutedServerIds,
+    mutedProjectKeys: currentGlobalTaskState.mutedProjectKeys,
   };
   const pcVoiceLocaleRef = useRef<string | undefined>(undefined);
   pcVoiceLocaleRef.current = i18n?.resolvedLanguage ?? i18n?.language;
@@ -24945,9 +24900,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   useEffect(() => {
     syncPcVoiceTarget(false);
   }, [
-    globalTaskSnapshot.allTasks,
-    globalTaskSnapshot.mutedProjectKeys,
-    globalTaskSnapshot.mutedServerIds,
     activeSession,
     auth,
     closedQuestions,
@@ -24962,6 +24914,28 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     subSessions,
     syncPcVoiceTarget,
   ]);
+
+  useEffect(() => {
+    if (!getPcAppBridge()?.voice?.setActiveTarget) return;
+    let prev = globalTaskModeStore.getState();
+    return globalTaskModeStore.subscribe((next) => {
+      if (
+        next.tasks === prev.tasks
+        && next.mutedProjectKeys === prev.mutedProjectKeys
+        && next.mutedServerIds === prev.mutedServerIds
+      ) return;
+      prev = next;
+      if (pcStatusPayloadParamsRef.current) {
+        pcStatusPayloadParamsRef.current = {
+          ...pcStatusPayloadParamsRef.current,
+          globalTasks: next.tasks,
+          mutedServerIds: next.mutedServerIds,
+          mutedProjectKeys: next.mutedProjectKeys,
+        };
+      }
+      syncPcVoiceTarget(false);
+    });
+  }, [syncPcVoiceTarget]);
 
   useEffect(() => () => {
     if (pcVoiceThrottleTimerRef.current !== null) {
@@ -24990,11 +24964,29 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     });
   }, []);
 
+  const [hasActiveGlobalTask, setHasActiveGlobalTask] = useState<boolean>(() => (
+    globalTaskModeStore.getState().tasks.some((t) => !t.isTerminal)
+  ));
+  useEffect(() => {
+    let prevTasks = globalTaskModeStore.getState().tasks;
+    const sync = (tasks: typeof prevTasks) => {
+      prevTasks = tasks;
+      const nextHas = tasks.some((t) => !t.isTerminal);
+      setHasActiveGlobalTask((prev) => (prev === nextHas ? prev : nextHas));
+    };
+    const unsubscribe = globalTaskModeStore.subscribe((next) => {
+      if (next.tasks === prevTasks) return;
+      sync(next.tasks);
+    });
+    const currentTasks = globalTaskModeStore.getState().tasks;
+    if (currentTasks !== prevTasks) sync(currentTasks);
+    return unsubscribe;
+  }, []);
   const hasRunningTask = useMemo(() => (
-    activeGlobalTasks.length > 0
+    hasActiveGlobalTask
     || visibleMainSessions.some((session) => isWorkingSessionState(session.state))
     || subSessions.some((session) => isWorkingSessionState(session.state))
-  ), [activeGlobalTasks, subSessions, visibleMainSessions]);
+  ), [hasActiveGlobalTask, subSessions, visibleMainSessions]);
   const hasBlockingTaskModePinchOverlay = showTaskMode
     ? (
       pendingQuestions.length > 0
@@ -25225,17 +25217,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   useEffect(() => {
     if (!auth || (!hasNativeProPlugin() && !isPcAppStatusTickerSupported())) return;
     const releaseStream = globalTaskModeStore.acquire();
-    const current = globalTaskModeStore.getState();
-    setGlobalTaskSnapshot({
-      allTasks: current.tasks,
-      activeTasks: current.tasks.filter((t) => !t.isTerminal),
-      brains: current.brains,
-      servers: current.servers,
-      latestBrainTexts: current.latestBrainTexts,
-      stats: current.stats,
-      mutedServerIds: current.mutedServerIds,
-      mutedProjectKeys: current.mutedProjectKeys,
-    });
     return () => {
       releaseStream();
     };
@@ -26124,22 +26105,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               >
                 <CloudDocsGlyphIcon size={17} />
               </button>
-              <button
-                type="button"
-                class={`btn global-task-mode-entry-btn desktop-task-mode-btn${hasTaskModeAttention ? ' is-attention' : ''}`}
-                data-testid="desktop-task-mode-btn"
-                onClick={() => setShowTaskMode((prev) => !prev)}
+              <GlobalTaskModeEntryButton
+                className="btn global-task-mode-entry-btn desktop-task-mode-btn"
+                testId="desktop-task-mode-btn"
+                badgeTestId="desktop-task-mode-badge"
+                active={showTaskMode}
                 title={trans('taskMode.title', 'Task Mode')}
-                aria-label={trans('taskMode.title', 'Task Mode')}
-                aria-pressed={showTaskMode}
-              >
-                <TaskModeGlyphIcon size={16} />
-                {taskModeBadgeCount > 0 && (
-                  <span class="global-task-mode-badge" data-testid="desktop-task-mode-badge">
-                    {taskModeBadgeCount}
-                  </span>
-                )}
-              </button>
+                ariaLabel={trans('taskMode.title', 'Task Mode')}
+                onClick={() => setShowTaskMode((prev) => !prev)}
+              />
               {/* Session-list show/hide toggle — same as the mobile sidebar ⊞ button */}
               <button
                 class="btn"
@@ -26516,22 +26490,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 <button class="view-toggle" title={trans('localWebPreview.title')} onClick={() => setShowDesktopLocalWebPreview((o) => !o)} style={{ position: 'relative' }}>
                   🌐
                 </button>
-                <button
-                  type="button"
-                  class={`view-toggle global-task-mode-entry-btn mobile-task-mode-btn${hasTaskModeAttention ? ' is-attention' : ''}`}
-                  data-testid="mobile-task-mode-btn"
+                <GlobalTaskModeEntryButton
+                  className="view-toggle global-task-mode-entry-btn mobile-task-mode-btn"
+                  testId="mobile-task-mode-btn"
+                  badgeTestId="mobile-task-mode-badge"
+                  active={showTaskMode}
                   title={trans('taskMode.title', 'Task Mode')}
-                  aria-label={trans('taskMode.title', 'Task Mode')}
+                  ariaLabel={trans('taskMode.title', 'Task Mode')}
                   onClick={() => setShowTaskMode((prev) => !prev)}
-                  aria-pressed={showTaskMode}
-                >
-                  <TaskModeGlyphIcon size={16} />
-                  {taskModeBadgeCount > 0 && (
-                    <span class="global-task-mode-badge" data-testid="mobile-task-mode-badge">
-                      {taskModeBadgeCount}
-                    </span>
-                  )}
-                </button>
+                />
                 <button
                   class="view-toggle mobile-cloud-docs-marquee-btn"
                   data-testid="mobile-cloud-docs-btn"
@@ -29182,7 +29149,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           servers={unifiedServers}
           activeServerId={selectedServerId}
           activeServerSessions={visibleMainSessions}
-          brains={globalTaskSnapshot.brains}
+          brains={globalTaskModeStore.getState().brains}
           sharedEntries={sharedEntries}
           deniedSharedEntryIds={deniedSharedEntryIds}
           selectedItems={workspaceAggregateItems}

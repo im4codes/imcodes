@@ -11775,7 +11775,7 @@ describe('App shell', () => {
         expect(view.container.querySelector('.mobile-server-btn.mobile-server-btn-return-hint')).toBeTruthy();
         expect(screen.getByTestId('shared-return-quick-btn')).toBeTruthy();
       }
-      const refresh = intervals.mock.calls.find(([, ms]) => ms === 30_000)![0] as () => void;
+      const refresh = intervals.mock.calls.find(([, ms]) => ms === (mobile ? 120_000 : 30_000))![0] as () => void;
       await act(async () => { refresh(); await Promise.resolve(); });
       if (mobile) {
         fireEvent.click(view.container.querySelector('.mobile-server-btn')!);

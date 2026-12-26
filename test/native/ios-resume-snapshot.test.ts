@@ -58,6 +58,11 @@ describe('iOS foreground resume snapshot bridge', () => {
     expect(enterBgBlock.indexOf('captureResumeSnapshotIfNeeded()')).toBeLessThan(
       enterBgBlock.indexOf('imcodes:background-trim'),
     );
+    expect(enterBgBlock).toContain('beginBackgroundTask(withName: "imcodes.backgroundTrim")');
+    expect(enterBgBlock).toContain('URLCache.shared.removeAllCachedResponses()');
+    expect(enterBgBlock).toContain('WKWebsiteDataTypeMemoryCache');
+    expect(appDelegate).toContain('private func endBackgroundTrimTask()');
+    expect(appDelegate).toContain('UIApplication.shared.endBackgroundTask(taskId)');
     expect(appDelegate).toContain('vc.view.insertSubview(coverView, aboveSubview: webView)');
     expect(appDelegate).toContain('UIGraphicsImageRenderer(bounds: bounds, format: format)');
     expect(appDelegate).toContain('drawComplete = webView.drawHierarchy(in: bounds, afterScreenUpdates: false)');
@@ -222,6 +227,11 @@ require(!state.dismissOnPaintProbeIfCurrent(generation: cap6.generation, probe: 
 require(state.hasActiveCover && state.activeGeneration == cap7.generation, "cap7 remains active after stale cap6 callbacks")
 require(state.dismissOnPaintProbeIfCurrent(generation: cap7.generation, probe: .success(true)), "current cap7 confirmed true probe dismisses cover")
 require(!state.hasActiveCover && state.lastClearReason == .painted, "cap7 clears as .painted")
+
+require(ResumeSnapshotBridgePolicy.dismissTimeoutSeconds(awaitingContentAfterTermination: false, baseTimeout: 1.2, reloadTimeout: 4.0) == 1.2, "normal resume keeps fast 1.2s cap")
+require(ResumeSnapshotBridgePolicy.dismissTimeoutSeconds(awaitingContentAfterTermination: true, baseTimeout: 1.2, reloadTimeout: 4.0) == 4.0, "post-termination reload extends cover timeout to 4.0s")
+require(ResumeSnapshotBridgePolicy.shouldClearCoverOnProcessTermination(isBackgrounded: false), "foreground crash clears stale cover")
+require(!ResumeSnapshotBridgePolicy.shouldClearCoverOnProcessTermination(isBackgrounded: true), "background Jetsam kill preserves cover for seamless reload")
 
 print("ALL_IOS_RESUME_SNAPSHOT_CHECKS_OK")
 `,

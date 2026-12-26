@@ -336,6 +336,86 @@ export function TaskModeGlyphIcon({ size = 16, className }: { size?: number; cla
   );
 }
 
+/**
+ * Leaf subscriber button for the Task Mode entry badge so `global_tasks.*`
+ * updates only re-render this button when attention/active counts change,
+ * never the root `App()` component tree.
+ */
+export function GlobalTaskModeEntryButton({
+  className,
+  testId,
+  badgeTestId,
+  active,
+  title,
+  ariaLabel,
+  onClick,
+}: {
+  className: string;
+  testId: string;
+  badgeTestId: string;
+  active: boolean;
+  title: string;
+  ariaLabel: string;
+  onClick: () => void;
+}) {
+  const [summary, setSummary] = useState<{ attentionCount: number; activeCount: number }>(() => {
+    const tasks = globalTaskModeStore.getState().tasks;
+    let attentionCount = 0;
+    let activeCount = 0;
+    for (const t of tasks) {
+      if (t.isTerminal) continue;
+      activeCount += 1;
+      if (t.needsAttention) attentionCount += 1;
+    }
+    return { attentionCount, activeCount };
+  });
+  useEffect(() => {
+    let prevTasks = globalTaskModeStore.getState().tasks;
+    const sync = (tasks: readonly GlobalTaskSummaryRow[]) => {
+      prevTasks = tasks as GlobalTaskSummaryRow[];
+      let attentionCount = 0;
+      let activeCount = 0;
+      for (const t of tasks) {
+        if (t.isTerminal) continue;
+        activeCount += 1;
+        if (t.needsAttention) attentionCount += 1;
+      }
+      setSummary((prev) => (
+        prev.attentionCount === attentionCount && prev.activeCount === activeCount
+          ? prev
+          : { attentionCount, activeCount }
+      ));
+    };
+    const unsubscribe = globalTaskModeStore.subscribe((next) => {
+      if (next.tasks === prevTasks) return;
+      sync(next.tasks);
+    });
+    const currentTasks = globalTaskModeStore.getState().tasks;
+    if (currentTasks !== prevTasks) sync(currentTasks);
+    return unsubscribe;
+  }, []);
+  const hasAttention = summary.attentionCount > 0;
+  const badgeCount = hasAttention ? summary.attentionCount : summary.activeCount;
+  return (
+    <button
+      type="button"
+      class={`${className}${hasAttention ? ' is-attention' : ''}`}
+      data-testid={testId}
+      onClick={onClick}
+      title={title}
+      aria-label={ariaLabel}
+      aria-pressed={active}
+    >
+      <TaskModeGlyphIcon size={16} />
+      {badgeCount > 0 && (
+        <span class="global-task-mode-badge" data-testid={badgeTestId}>
+          {badgeCount}
+        </span>
+      )}
+    </button>
+  );
+}
+
 function ReplyGlyph({ size = 12 }: { size?: number }) {
   return (
     <svg

@@ -432,4 +432,31 @@ describe('supervision-task-console-cache', () => {
     expect(window.localStorage.getItem(SUPERVISION_TASK_CONSOLE_CACHE_STORAGE_KEY)).toBeNull();
     expect(readSupervisionTaskConsoleCache(giantAuth)?.tasks['giant']).toBeTruthy();
   });
+
+  it('skips repeated JSON.stringify on routine deltas after an authority exceeds MAX_PERSISTED_CACHE_CHARS', () => {
+    vi.useFakeTimers();
+    try {
+      const giantAuth = makeAuthority(101, { userId: 'user-giant', projectName: 'proj-giant' });
+      const giantState = makeSnapshotState(giantAuth, 'giant', 'G'.repeat(MAX_PERSISTED_CACHE_CHARS + 1024));
+      writeSupervisionTaskConsoleCache(giantAuth, giantState);
+      expect(window.localStorage.getItem(SUPERVISION_TASK_CONSOLE_CACHE_STORAGE_KEY)).toBeNull();
+
+      const stringifySpy = vi.spyOn(JSON, 'stringify');
+      scheduleSupervisionTaskConsoleCacheWrite(giantAuth, giantState, 1500);
+      vi.advanceTimersByTime(5_000);
+      // Must NOT repeatedly stringify the oversized projection on routine debounced deltas.
+      const bigCalls = stringifySpy.mock.calls.filter((call) => {
+        const arg = call[0] as { state?: unknown } | null;
+        return Boolean(arg && typeof arg === 'object' && 'state' in arg);
+      });
+      expect(bigCalls.length).toBe(0);
+
+      // Explicit write still runs immediately and updates in-memory read.
+      const updated = makeSnapshotState(giantAuth, 'giant', 'G'.repeat(MAX_PERSISTED_CACHE_CHARS + 2048));
+      writeSupervisionTaskConsoleCache(giantAuth, updated);
+      expect(readSupervisionTaskConsoleCache(giantAuth)?.tasks['giant']?.title.length).toBe(MAX_PERSISTED_CACHE_CHARS + 2048);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

@@ -7298,4 +7298,57 @@ describe('useTimeline window-isolated cache bounds', () => {
       fetchHistorySpy.mockReset();
     }
   });
+
+  it('skips redundant snapshot writes when merged events are new references with identical content and avoids sessionStorage double-writes on constrained mobile', async () => {
+    const prevPlatform = document.documentElement.getAttribute('data-native-platform');
+    const serverId = 'srv_fp_test';
+    const sessionId = `sess_${Date.now()}`;
+    const cacheKey = `${serverId}:${sessionId}`;
+    const storageKey = `rcc_timeline_snapshot:${cacheKey}`;
+    const makeSample = () => ([
+      { eventId: 'fp-1', sessionId, ts: 1000, epoch: 1, seq: 1, source: 'daemon', confidence: 'high', type: 'user.message', payload: { text: 'hello' } },
+      { eventId: 'fp-2', sessionId, ts: 2000, epoch: 1, seq: 2, source: 'daemon', confidence: 'high', type: 'assistant.text', payload: { text: 'world response' } },
+    ] as TimelineEvent[]);
+    const lsSetSpy = vi.spyOn(localStorage, 'setItem');
+    const ssSetSpy = vi.spyOn(sessionStorage, 'setItem');
+    try {
+      document.documentElement.setAttribute('data-native-platform', 'ios');
+      // Seed stale duplicate in sessionStorage to ensure mobile persist cleans it up
+      sessionStorage.setItem(storageKey, '[{"eventId":"stale"}]');
+      lsSetSpy.mockClear();
+      ssSetSpy.mockClear();
+
+      vi.useFakeTimers();
+      try {
+        for (const e of makeSample()) ingestTimelineEventForCache(e, serverId);
+        await vi.advanceTimersByTimeAsync(1_000);
+        __flushTimelineSnapshotsBeforeFreezeForTests();
+
+        // Constrained mobile writes ONLY to localStorage and removes stale sessionStorage copy
+        expect(lsSetSpy.mock.calls.filter(([k]) => k === storageKey).length).toBeGreaterThanOrEqual(1);
+        expect(ssSetSpy.mock.calls.filter(([k]) => k === storageKey)).toHaveLength(0);
+        expect(sessionStorage.getItem(storageKey)).toBeNull();
+        expect(localStorage.getItem(storageKey)).not.toBeNull();
+
+        lsSetSpy.mockClear();
+        ssSetSpy.mockClear();
+
+        // Re-ingest identical event content with brand-new object references -> 0 writes!
+        for (const e of makeSample()) ingestTimelineEventForCache(e, serverId);
+        await vi.advanceTimersByTimeAsync(1_000);
+        __flushTimelineSnapshotsBeforeFreezeForTests();
+        expect(lsSetSpy.mock.calls.filter(([k]) => k === storageKey)).toHaveLength(0);
+        expect(ssSetSpy.mock.calls.filter(([k]) => k === storageKey)).toHaveLength(0);
+      } finally {
+        vi.useRealTimers();
+      }
+    } finally {
+      lsSetSpy.mockRestore();
+      ssSetSpy.mockRestore();
+      localStorage.removeItem(storageKey);
+      sessionStorage.removeItem(storageKey);
+      if (prevPlatform === null) document.documentElement.removeAttribute('data-native-platform');
+      else document.documentElement.setAttribute('data-native-platform', prevPlatform);
+    }
+  });
 });

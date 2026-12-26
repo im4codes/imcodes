@@ -923,4 +923,26 @@ describe('iOS WKWebView render & animation isolation guard', () => {
     expect(toolRowBody).not.toMatch(/\buseNowTicker\s*\(/);
     expect(toolRowBody).toContain('<LiveToolActivityDuration');
   });
+
+  it('prevents root globalTask/liveActivityHint churn, unpaired 175KB Watch serialization, ChatView rope revisions, and workspace overlap bloat', () => {
+    const appCode = stripJsComments(APP_TSX);
+    expect(appCode).not.toMatch(/const\s*\[\s*globalTaskSnapshot\s*,[^\]]*\]\s*=\s*useState\b/);
+    expect(appCode).not.toMatch(/const\s*\[\s*watchLiveActivityHintVersion\s*,[^\]]*\]\s*=\s*useState\b/);
+    expect(appCode).toContain('<GlobalTaskModeEntryButton');
+
+    const watchCode = stripJsComments(WATCH_PROJECTION_TS);
+    expect(watchCode).toMatch(/!this\.hasCustomSyncSnapshot\s*&&\s*!this\.isWatchPairedFn\(\)/);
+
+    const chatCode = stripJsComments(CHAT_VIEW_TSX);
+    const revStart = chatCode.indexOf('function getRenderedViewRevision(');
+    expect(revStart).toBeGreaterThan(-1);
+    const revBlock = chatCode.slice(revStart, revStart + 500);
+    expect(revBlock).not.toMatch(/\.join\s*\(/);
+
+    const blocks = parseCssBlocks(STYLES_CSS);
+    const workspaceBodies = findRuleBodies(blocks, '[data-testid="desktop-workspace-bounds"]');
+    expect(workspaceBodies.length).toBeGreaterThan(0);
+    expect(getDeclarationValues(workspaceBodies, 'contain').some(isPaintIsolatedContain)).toBe(true);
+    expect(getDeclarationValues(workspaceBodies, 'isolation').some((v) => /\bisolate\b/i.test(v))).toBe(true);
+  });
 });

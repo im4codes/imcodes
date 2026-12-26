@@ -2245,62 +2245,126 @@ function messagePinSourceText(event: TimelineEvent, viewItems: ViewItem[]): stri
   return typeof text === 'string' && text.trim() ? text : null;
 }
 
-function textRevision(text: string | undefined): string {
+function hashRevStr(hash: number, value: string): number {
+  let h = hash;
+  for (let i = 0; i < value.length; i += 1) {
+    h ^= value.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h;
+}
+
+function hashRevText(h1: number, h2: number, text: string | undefined): [number, number] {
   const value = text ?? '';
-  return `${value.length}:${value.slice(-48)}`;
+  const len = value.length;
+  h1 ^= len;
+  h1 = Math.imul(h1, 16777619);
+  h2 ^= Math.imul(len, 2654435761);
+  h2 = Math.imul(h2, 2246822507);
+  if (len > 0) {
+    const tailStart = Math.max(0, len - 48);
+    for (let i = tailStart; i < len; i += 1) {
+      const c = value.charCodeAt(i);
+      h1 ^= c;
+      h1 = Math.imul(h1, 16777619);
+    }
+    const headEnd = Math.min(len, 32);
+    for (let i = 0; i < headEnd; i += 1) {
+      const c = value.charCodeAt(i);
+      h2 ^= c;
+      h2 = Math.imul(h2, 2246822507);
+    }
+  }
+  return [h1, h2];
 }
 
-function eventRevision(event: TimelineEvent): string {
-  const text = typeof event.payload.text === 'string' ? textRevision(event.payload.text) : '';
-  const state = typeof event.payload.state === 'string' ? event.payload.state : '';
-  return [
-    event.eventId,
-    event.type,
-    event.ts,
-    event.seq,
-    event.payload.streaming === true ? 'streaming' : '',
-    event.payload.pending === true ? 'pending' : '',
-    event.payload.queued === true ? 'queued' : '',
-    event.payload.failed === true ? 'failed' : '',
-    state,
-    text,
-  ].join(':');
+function hashEventRevision(h1: number, h2: number, event: TimelineEvent): [number, number] {
+  h1 = hashRevStr(h1, event.eventId);
+  h2 = hashRevStr(h2, event.type);
+  h1 ^= (event.ts | 0) ^ Math.imul(event.seq | 0, 31);
+  h1 = Math.imul(h1, 16777619);
+  const p = event.payload;
+  const flags = (p.streaming === true ? 1 : 0)
+    | (p.pending === true ? 2 : 0)
+    | (p.queued === true ? 4 : 0)
+    | (p.failed === true ? 8 : 0);
+  h2 ^= flags;
+  h2 = Math.imul(h2, 2246822507);
+  if (typeof p.state === 'string') h2 = hashRevStr(h2, p.state);
+  if (typeof p.text === 'string') [h1, h2] = hashRevText(h1, h2, p.text);
+  h1 ^= 0x9e3779b9;
+  h1 = Math.imul(h1, 16777619);
+  return [h1, h2];
 }
 
-function viewItemRevision(item: ViewItem): string {
-  if (item.type === 'history-gap') return `${item.key}:history-gap`;
+function hashViewItemRevision(h1: number, h2: number, item: ViewItem): [number, number] {
+  h1 = hashRevStr(h1, item.key);
+  h2 = hashRevStr(h2, item.type);
+  if (item.type === 'history-gap') {
+    h1 ^= 1;
+    h1 = Math.imul(h1, 16777619);
+    return [h1, h2];
+  }
   if (item.type === 'supervision-status-run') {
-    return `${item.key}:supervision-status-run:${item.heartbeatCount ?? 0}:${item.waitingCount ?? 0}:`
-      + (item.statusItems ?? []).map(viewItemRevision).join('|');
+    h1 ^= Math.imul(item.heartbeatCount ?? 0, 37) ^ Math.imul(item.waitingCount ?? 0, 131);
+    h1 = Math.imul(h1, 16777619);
+    const statusItems = item.statusItems;
+    if (statusItems) {
+      for (let i = 0; i < statusItems.length; i += 1) {
+        [h1, h2] = hashViewItemRevision(h1, h2, statusItems[i]!);
+      }
+    }
+    return [h1, h2];
   }
   if (item.type === 'assistant-block') {
-    const mergedRevision = item.taskPairMergedEvents?.map((entry) => entry.eventId).join(',') ?? '';
-    return [
-      item.key,
-      item.type,
-      item.ts ?? 0,
-      item.lastTs ?? 0,
-      item.assistantAutomation === true ? 'automation' : '',
-      item.executionState ?? '',
-      item.providerErrorCode ?? '',
-      item.providerErrorAgentId ?? '',
-      textRevision(item.text),
-      mergedRevision,
-    ].join(':');
+    h1 ^= ((item.ts ?? 0) | 0) ^ Math.imul((item.lastTs ?? 0) | 0, 17) ^ (item.assistantAutomation === true ? 0x100 : 0);
+    h1 = Math.imul(h1, 16777619);
+    if (item.executionState) h2 = hashRevStr(h2, item.executionState);
+    if (item.providerErrorCode) h1 = hashRevStr(h1, item.providerErrorCode);
+    if (item.providerErrorAgentId) h2 = hashRevStr(h2, item.providerErrorAgentId);
+    [h1, h2] = hashRevText(h1, h2, item.text);
+    const merged = item.taskPairMergedEvents;
+    if (merged) {
+      for (let i = 0; i < merged.length; i += 1) {
+        h1 = hashRevStr(h1, merged[i]!.eventId);
+      }
+    }
+    return [h1, h2];
   }
-  if (item.type === 'tool-group') {
-    return `${item.key}:tool-group:${(item.toolEvents ?? []).map(eventRevision).join('|')}`;
+  if (item.type === 'tool-group' || item.type === 'tool-activity') {
+    const toolEvents = item.toolEvents;
+    if (toolEvents) {
+      for (let i = 0; i < toolEvents.length; i += 1) {
+        [h1, h2] = hashEventRevision(h1, h2, toolEvents[i]!);
+      }
+    }
+    return [h1, h2];
   }
-  if (item.type === 'tool-activity') {
-    return `${item.key}:tool-activity:${(item.toolEvents ?? []).map(eventRevision).join('|')}`;
+  if (item.event) [h1, h2] = hashEventRevision(h1, h2, item.event);
+  const linked = item.linkedEvents;
+  if (linked) {
+    for (let i = 0; i < linked.length; i += 1) {
+      [h1, h2] = hashEventRevision(h1, h2, linked[i]!);
+    }
   }
-  const linked = item.linkedEvents?.map(eventRevision).join('|') ?? '';
-  const mergedRevision = item.taskPairMergedEvents?.map((entry) => entry.eventId).join(',') ?? '';
-  return `${item.key}:event:${item.event ? eventRevision(item.event) : ''}:${linked}:${mergedRevision}`;
+  const merged = item.taskPairMergedEvents;
+  if (merged) {
+    for (let i = 0; i < merged.length; i += 1) {
+      h1 = hashRevStr(h1, merged[i]!.eventId);
+    }
+  }
+  return [h1, h2];
 }
 
 function getRenderedViewRevision(items: ViewItem[]): string {
-  return items.map(viewItemRevision).join('\n');
+  let h1 = 2166136261;
+  let h2 = 2246822507;
+  for (let i = 0; i < items.length; i += 1) {
+    [h1, h2] = hashViewItemRevision(h1, h2, items[i]!);
+    h2 ^= 0x85ebca6b;
+    h2 = Math.imul(h2, 2246822507);
+  }
+  return `${items.length}:${(h1 >>> 0).toString(36)}:${(h2 >>> 0).toString(36)}`;
 }
 
 interface SelectionMenu {
@@ -6160,9 +6224,9 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   hasOlderOutsideWindowRef.current = hasOlderOutsideWindow;
   const resolvePinnedMessageText = useCallback((pin: MessagePin): string => {
     if (pin.sessionName !== sessionId) return pin.text;
-    const sourceEvent = events.find((event) => event.eventId === pin.eventId);
-    return sourceEvent ? (messagePinSourceText(sourceEvent, viewItems) ?? pin.text) : pin.text;
-  }, [events, sessionId, viewItems]);
+    const sourceEvent = timelineEventsRef.current.find((event) => event.eventId === pin.eventId);
+    return sourceEvent ? (messagePinSourceText(sourceEvent, viewItemsRef.current) ?? pin.text) : pin.text;
+  }, [sessionId]);
 
   /**
    * Reveal an event through the virtualizer and retry DOM lookup until the

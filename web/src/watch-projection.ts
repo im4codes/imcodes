@@ -689,6 +689,7 @@ export class WatchProjectionStore {
   private readonly debounceMs: number;
   private readonly now: () => number;
   private readonly syncSnapshotFn: (context: WatchApplicationContext) => Promise<void> | void;
+  private readonly hasCustomSyncSnapshot: boolean;
   private readonly pushDurableEventFn: (event: WatchDurableEvent) => Promise<void> | void;
   private readonly isTaskSummarySupportedFn: () => boolean;
   private readonly isWatchPairedFn: () => boolean;
@@ -758,6 +759,7 @@ export class WatchProjectionStore {
     this.debounceMs = deps.debounceMs ?? DEFAULT_DEBOUNCE_MS;
     this.now = deps.now ?? Date.now;
     this.syncSnapshotFn = deps.syncSnapshot ?? syncSnapshotToWatch;
+    this.hasCustomSyncSnapshot = Boolean(deps.syncSnapshot);
     this.pushDurableEventFn = deps.pushDurableEvent ?? pushDurableEventToWatch;
     this.isTaskSummarySupportedFn = deps.isTaskSummarySupported ?? isNativeProTaskSummarySupported;
     this.isWatchPairedFn = deps.isWatchPaired
@@ -773,6 +775,7 @@ export class WatchProjectionStore {
         if (this.disposed) return;
         if (available) {
           this.enqueueAiSummaryEnrichment();
+          if (this.dirty) this.maybePush(true);
         } else {
           this.abortAiSummaryEnrichment();
         }
@@ -1472,6 +1475,13 @@ export class WatchProjectionStore {
   maybePush(immediate = false): void {
     this.dirty = true;
     this.dirtyVersion += 1;
+    // Skip scheduling/serializing the full ~175 KB WatchApplicationContext when
+    // no Watch companion is paired (session summaries & Live Activity hints still
+    // run independently). Keep `dirty = true` so pairing later flushes immediately.
+    if (!this.hasCustomSyncSnapshot && !this.isWatchPairedFn()) {
+      this.clearPushTimer();
+      return;
+    }
     if (immediate) {
       this.clearPushTimer();
       void this.flushDirtySnapshot();
@@ -1515,6 +1525,7 @@ export class WatchProjectionStore {
 
   private async flushDirtySnapshot(): Promise<void> {
     if (!this.dirty) return;
+    if (!this.hasCustomSyncSnapshot && !this.isWatchPairedFn()) return;
     if (this.flushInFlight) {
       this.schedulePushTimer();
       return;
