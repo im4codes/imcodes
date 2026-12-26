@@ -15265,6 +15265,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         setPcVoiceDevices(devices);
       }
       const normalized = typeof selected === 'string' && selected.trim() ? selected.trim() : 'auto';
+      if (normalized !== pcVoiceSelectedDeviceRef.current) {
+        if (Object.prototype.hasOwnProperty.call(RemoteVoiceClient, 'invalidateRemoteMicDeviceCache')) {
+          (RemoteVoiceClient as { invalidateRemoteMicDeviceCache?: () => void }).invalidateRemoteMicDeviceCache?.();
+        }
+      }
       pcVoiceSelectedDeviceRef.current = normalized;
       setPcVoiceSelectedDevice(normalized);
     } catch {

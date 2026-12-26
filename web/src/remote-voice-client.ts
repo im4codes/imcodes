@@ -372,10 +372,11 @@ let _webMicPermissionEpoch = 0;
 let _observedWebPermissionStatus: PermissionStatus | null = null;
 let _observedWebPermissionHandler: (() => void) | null = null;
 let _preferredBuiltInMicDeviceId: string | null = null;
+let _resolvedPcAppMicUid: string | null = null;
 let _micDeviceCacheEpoch = 0;
 let _micDeviceResolvedEpoch = -1;
 let _pendingMicDeviceWrite: Promise<unknown> | null = null;
-let _inFlightMicDeviceRefresh: { epoch: number; promise: Promise<string | undefined> } | null = null;
+let _inFlightMicDeviceRefresh: { epoch: number; uid: string | null; promise: Promise<string | undefined> } | null = null;
 let _primedCapture: PrimedRemoteVoiceCapture | null = null;
 let _pendingNativeRawPcmStopPromise: Promise<void> | null = null;
 let _nativeStopBarrierEpoch = 0;
@@ -653,6 +654,7 @@ export function invalidateRemoteMicDeviceCache(pendingWrite?: Promise<unknown>):
   _micDeviceCacheEpoch += 1;
   _micDeviceResolvedEpoch = -1;
   _preferredBuiltInMicDeviceId = null;
+  _resolvedPcAppMicUid = null;
   _inFlightMicDeviceRefresh = null;
   if (pendingWrite) {
     const tracked: Promise<unknown> = pendingWrite
@@ -1553,21 +1555,39 @@ export function selectPreferredBuiltInMicDeviceId(
   return undefined;
 }
 
-async function refreshPreferredBuiltInMicDeviceId(expectedEpoch = _micDeviceCacheEpoch): Promise<string | undefined> {
+function normalizePcAppMicUid(raw: unknown): string {
+  return typeof raw === 'string' && raw.trim().length > 0 ? raw.trim() : 'auto';
+}
+
+async function refreshPreferredBuiltInMicDeviceId(
+  expectedEpoch = _micDeviceCacheEpoch,
+  knownPcUid?: string,
+): Promise<string | undefined> {
   const mediaDevices = typeof navigator !== 'undefined' ? navigator.mediaDevices : undefined;
   if (isPcAppDesktop()) {
     const voice = getPcAppBridge()?.voice;
     const readSelected = voice?.getInputDevice ?? voice?.getSelectedInputDevice;
     if (!readSelected || !mediaDevices || typeof mediaDevices.enumerateDevices !== 'function') {
       if (expectedEpoch === _micDeviceCacheEpoch) {
+        _resolvedPcAppMicUid = knownPcUid ?? 'auto';
         _preferredBuiltInMicDeviceId = null;
         _micDeviceResolvedEpoch = expectedEpoch;
       }
       return undefined;
     }
     try {
-      const [selectedUid, pcDevices, devices] = await Promise.all([
-        readSelected().catch(() => 'auto'),
+      const selectedUid = knownPcUid !== undefined
+        ? knownPcUid
+        : normalizePcAppMicUid(await readSelected().catch(() => 'auto'));
+      if (selectedUid === 'auto') {
+        if (expectedEpoch === _micDeviceCacheEpoch) {
+          _resolvedPcAppMicUid = 'auto';
+          _preferredBuiltInMicDeviceId = null;
+          _micDeviceResolvedEpoch = expectedEpoch;
+        }
+        return undefined;
+      }
+      const [pcDevices, devices] = await Promise.all([
         voice?.getInputDevices ? voice.getInputDevices().catch(() => []) : Promise.resolve([]),
         mediaDevices.enumerateDevices(),
       ]);
@@ -1575,6 +1595,7 @@ async function refreshPreferredBuiltInMicDeviceId(expectedEpoch = _micDeviceCach
         ? matchPcAppMicDeviceId(selectedUid, Array.isArray(pcDevices) ? pcDevices : [], devices)
         : undefined;
       if (expectedEpoch === _micDeviceCacheEpoch) {
+        _resolvedPcAppMicUid = selectedUid;
         _preferredBuiltInMicDeviceId = matched ?? null;
         _micDeviceResolvedEpoch = expectedEpoch;
         return matched;
@@ -1582,6 +1603,7 @@ async function refreshPreferredBuiltInMicDeviceId(expectedEpoch = _micDeviceCach
       return undefined;
     } catch {
       if (expectedEpoch === _micDeviceCacheEpoch) {
+        _resolvedPcAppMicUid = knownPcUid ?? null;
         _preferredBuiltInMicDeviceId = null;
         _micDeviceResolvedEpoch = expectedEpoch;
       }
@@ -1623,21 +1645,33 @@ async function ensureRemoteMicDeviceResolved(): Promise<{ deviceId: string | und
       await _pendingMicDeviceWrite;
     }
     const epoch = _micDeviceCacheEpoch;
-    if (_micDeviceResolvedEpoch === epoch) {
+    const voice = getPcAppBridge()?.voice;
+    const readSelected = voice?.getInputDevice ?? voice?.getSelectedInputDevice;
+    const liveUid = readSelected
+      ? normalizePcAppMicUid(await readSelected().catch(() => 'auto'))
+      : 'auto';
+    if (epoch !== _micDeviceCacheEpoch || _pendingMicDeviceWrite) {
+      continue;
+    }
+    if (
+      _micDeviceResolvedEpoch === epoch
+      && _resolvedPcAppMicUid === liveUid
+      && (liveUid === 'auto' || _preferredBuiltInMicDeviceId !== null)
+    ) {
       return { deviceId: _preferredBuiltInMicDeviceId ?? undefined, epoch };
     }
     let inflight = _inFlightMicDeviceRefresh;
-    if (!inflight || inflight.epoch !== epoch) {
-      const promise = refreshPreferredBuiltInMicDeviceId(epoch).finally(() => {
+    if (!inflight || inflight.epoch !== epoch || inflight.uid !== liveUid) {
+      const promise = refreshPreferredBuiltInMicDeviceId(epoch, liveUid).finally(() => {
         if (_inFlightMicDeviceRefresh?.promise === promise) {
           _inFlightMicDeviceRefresh = null;
         }
       });
-      inflight = { epoch, promise };
+      inflight = { epoch, uid: liveUid, promise };
       _inFlightMicDeviceRefresh = inflight;
     }
     const resolved = await inflight.promise;
-    if (epoch === _micDeviceCacheEpoch && !_pendingMicDeviceWrite) {
+    if (epoch === _micDeviceCacheEpoch && !_pendingMicDeviceWrite && _resolvedPcAppMicUid === liveUid) {
       return { deviceId: resolved, epoch };
     }
   }
