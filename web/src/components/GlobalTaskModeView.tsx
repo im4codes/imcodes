@@ -39,6 +39,7 @@ import {
   type NativeProTaskSummaryArgs,
 } from '../pro-extension.js';
 import { ProAiSummaryBadge, ProCrownGlyph, ProPrestigeButton } from './ProBadge.js';
+import { markFirstContentReady } from '../native-platform.js';
 import { useNativeProUnlocked } from '../hooks/useNativeProUnlocked.js';
 import { isInternalSessionDisplayValue, pickReadableSessionDisplay } from '@shared/session-display.js';
 import {
@@ -1268,6 +1269,11 @@ export function GlobalTaskModeView({
   });
 
   const [state, setState] = useState<GlobalTaskModeState>(() => globalTaskModeStore.getState());
+  useEffect(() => {
+    if (!state.loading || state.tasks.length > 0 || state.error !== null) {
+      markFirstContentReady();
+    }
+  }, [state.loading, state.tasks.length, state.error]);
   const [statusFilter, setStatusFilter] = useState<GlobalTaskStatusFilter>('all');
   const [finishedExpanded, setFinishedExpanded] = useState(true);
   const [proSummaries, setProSummaries] = useState<Record<string, string>>({});

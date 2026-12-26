@@ -155,6 +155,184 @@ const COMPACT_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 const COMPACT_MIN_ESTIMATED_USAGE_BYTES = 200 * 1024 * 1024;
 const COMPACT_MAX_TOTAL_ROWS = 15_000;
 const COMPACT_MAX_SNAPSHOT_BYTES = 32 * 1024 * 1024;
+const COMPACT_STAGING_DB_NAME = `${DB_NAME}-compact-staging`;
+const COMPACT_STAGING_DB_VERSION = 1;
+const COMPACT_STAGING_META_STORE = 'meta';
+const COMPACT_STAGING_META_KEY = 'state';
+const COMPACT_LOCK_NAME = 'imcodes-timeline-compact';
+const COMPACT_CHUNK_SIZE = 400;
+
+interface CompactStagingMeta {
+  key: typeof COMPACT_STAGING_META_KEY;
+  status: 'staging' | 'ready';
+  sourceDbName: string;
+  eventCount: number;
+  signalCount: number;
+  createdAt: number;
+}
+
+function deleteIndexedDb(name: string): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    try {
+      const req = indexedDB.deleteDatabase(name);
+      const timer = setTimeout(() => resolve(false), IDB_OPEN_TIMEOUT_MS);
+      req.onsuccess = () => { clearTimeout(timer); resolve(true); };
+      req.onerror = () => { clearTimeout(timer); resolve(false); };
+      req.onblocked = () => { clearTimeout(timer); resolve(false); };
+    } catch {
+      resolve(false);
+    }
+  });
+}
+
+function openStagingDbIfPresent(): Promise<IDBDatabase | null> {
+  return new Promise<IDBDatabase | null>((resolve) => {
+    let created = false;
+    let req: IDBOpenDBRequest;
+    try {
+      req = indexedDB.open(COMPACT_STAGING_DB_NAME, COMPACT_STAGING_DB_VERSION);
+    } catch {
+      resolve(null);
+      return;
+    }
+    const timer = setTimeout(() => resolve(null), IDB_OPEN_TIMEOUT_MS);
+    req.onupgradeneeded = () => {
+      created = true;
+      try { req.transaction?.abort(); } catch { /* ignore */ }
+    };
+    req.onsuccess = () => {
+      clearTimeout(timer);
+      if (created) {
+        try { req.result.close(); } catch { /* ignore */ }
+        resolve(null);
+        return;
+      }
+      resolve(req.result);
+    };
+    req.onerror = () => {
+      clearTimeout(timer);
+      resolve(null);
+    };
+    req.onblocked = () => {
+      clearTimeout(timer);
+      resolve(null);
+    };
+  });
+}
+
+function createStagingDb(): Promise<IDBDatabase | null> {
+  return new Promise<IDBDatabase | null>((resolve) => {
+    let req: IDBOpenDBRequest;
+    try {
+      req = indexedDB.open(COMPACT_STAGING_DB_NAME, COMPACT_STAGING_DB_VERSION);
+    } catch {
+      resolve(null);
+      return;
+    }
+    const timer = setTimeout(() => resolve(null), IDB_OPEN_TIMEOUT_MS);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(STORE_NAME)) {
+        db.createObjectStore(STORE_NAME, { keyPath: 'eventId' });
+      }
+      if (!db.objectStoreNames.contains(SIGNAL_STORE_NAME)) {
+        db.createObjectStore(SIGNAL_STORE_NAME, { keyPath: ['sessionId', 'type'] });
+      }
+      if (!db.objectStoreNames.contains(COMPACT_STAGING_META_STORE)) {
+        db.createObjectStore(COMPACT_STAGING_META_STORE, { keyPath: 'key' });
+      }
+    };
+    req.onsuccess = () => {
+      clearTimeout(timer);
+      resolve(req.result);
+    };
+    req.onerror = () => {
+      clearTimeout(timer);
+      resolve(null);
+    };
+    req.onblocked = () => {
+      clearTimeout(timer);
+      resolve(null);
+    };
+  });
+}
+
+async function readStoreCounts(db: IDBDatabase): Promise<{ events: number; signals: number }> {
+  return runIdbTx<{ events: number; signals: number }>((resolve, reject) => {
+    const names = db.objectStoreNames.contains(SIGNAL_STORE_NAME)
+      ? [STORE_NAME, SIGNAL_STORE_NAME]
+      : [STORE_NAME];
+    const tx = db.transaction(names, 'readonly');
+    let events = 0;
+    let signals = 0;
+    const ec = tx.objectStore(STORE_NAME).count();
+    ec.onsuccess = () => { events = ec.result; };
+    if (names.length > 1) {
+      const sc = tx.objectStore(SIGNAL_STORE_NAME).count();
+      sc.onsuccess = () => { signals = sc.result; };
+    }
+    tx.oncomplete = () => resolve({ events, signals });
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error);
+    return tx;
+  }, 'idb_count_timeout');
+}
+
+async function writeRowsInChunks<T>(
+  db: IDBDatabase,
+  storeName: string,
+  rows: readonly T[],
+  timeoutOp: string,
+): Promise<void> {
+  for (let i = 0; i < rows.length; i += COMPACT_CHUNK_SIZE) {
+    const slice = rows.slice(i, i + COMPACT_CHUNK_SIZE);
+    await runIdbTx<void>((resolve, reject, touch) => {
+      const tx = db.transaction(storeName, 'readwrite');
+      const store = tx.objectStore(storeName);
+      for (const row of slice) store.put(row);
+      touch();
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
+      return tx;
+    }, timeoutOp);
+  }
+}
+
+async function readAllRowsFromStore<T>(db: IDBDatabase, storeName: string): Promise<T[]> {
+  if (!db.objectStoreNames.contains(storeName)) return [];
+  return runIdbTx<T[]>((resolve, reject, touch) => {
+    const tx = db.transaction(storeName, 'readonly');
+    const out: T[] = [];
+    const req = tx.objectStore(storeName).openCursor();
+    req.onsuccess = () => {
+      touch();
+      const c = req.result;
+      if (!c) return;
+      out.push(c.value as T);
+      c.continue();
+    };
+    req.onerror = () => reject(req.error);
+    tx.oncomplete = () => resolve(out);
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error);
+    return tx;
+  }, 'idb_staging_read_timeout');
+}
+
+async function withOptionalCompactLock<T>(fn: () => Promise<T | null>): Promise<T | null> {
+  const locks = typeof navigator !== 'undefined'
+    ? (navigator as Navigator & { locks?: { request: <R>(name: string, opts: { ifAvailable?: boolean }, cb: (lock: unknown) => Promise<R>) => Promise<R> } }).locks
+    : undefined;
+  if (!locks?.request) {
+    return fn();
+  }
+  return locks.request(COMPACT_LOCK_NAME, { ifAvailable: true }, async (lock) => {
+    // Per Web Locks spec, `ifAvailable: true` passes strictly `null` when unavailable.
+    if (lock === null) return null;
+    return fn();
+  });
+}
 
 export interface TimelineCompactResult {
   compacted: boolean;
@@ -252,6 +430,12 @@ export class TimelineDB {
             return null;
           }
           if (db) {
+            try {
+              await this.recoverPendingCompactionIfNeeded(db);
+            } catch (err) {
+              try { db.close(); } catch { /* ignore */ }
+              throw err;
+            }
             this.db = db;
             await this.flushMemoryFallbackToDb(db);
           }
@@ -1063,10 +1247,70 @@ export class TimelineDB {
   }
 
   /**
+   * Idempotently recover retained events & signals from a durable compaction
+   * staging database left behind by a crash, quota failure, or interrupted
+   * restore. Staging is removed ONLY after all staged rows are committed and
+   * verified in `targetDb`.
+   */
+  private async recoverPendingCompactionIfNeeded(targetDb: IDBDatabase): Promise<{ recovered: boolean; events: number; signals: number }> {
+    const stagingDb = await openStagingDbIfPresent();
+    if (!stagingDb) return { recovered: false, events: 0, signals: 0 };
+    try {
+      const meta = await runIdbTx<CompactStagingMeta | undefined>((resolve, reject) => {
+        if (!stagingDb.objectStoreNames.contains(COMPACT_STAGING_META_STORE)) {
+          resolve(undefined);
+          return stagingDb.transaction(stagingDb.objectStoreNames[0]!, 'readonly');
+        }
+        const tx = stagingDb.transaction(COMPACT_STAGING_META_STORE, 'readonly');
+        const req = tx.objectStore(COMPACT_STAGING_META_STORE).get(COMPACT_STAGING_META_KEY);
+        req.onsuccess = () => resolve(req.result as CompactStagingMeta | undefined);
+        req.onerror = () => reject(req.error);
+        return tx;
+      }, 'idb_staging_meta_timeout').catch(() => undefined);
+
+      // Incomplete staging (crash BEFORE source DB delete) — source DB was never touched.
+      if (!meta || meta.status !== 'ready' || meta.sourceDbName !== DB_NAME) {
+        try { stagingDb.close(); } catch { /* ignore */ }
+        await deleteIndexedDb(COMPACT_STAGING_DB_NAME);
+        return { recovered: false, events: 0, signals: 0 };
+      }
+
+      const events = await readAllRowsFromStore<TimelineEvent>(stagingDb, STORE_NAME);
+      const signals = await readAllRowsFromStore<unknown>(stagingDb, SIGNAL_STORE_NAME);
+      if (events.length !== meta.eventCount || signals.length !== meta.signalCount) {
+        // Staging itself is incomplete — keep source DB as-is and drop corrupt staging.
+        try { stagingDb.close(); } catch { /* ignore */ }
+        await deleteIndexedDb(COMPACT_STAGING_DB_NAME);
+        return { recovered: false, events: 0, signals: 0 };
+      }
+
+      if (events.length > 0) {
+        await writeRowsInChunks(targetDb, STORE_NAME, events, 'idb_compact_restore_events_timeout');
+      }
+      if (signals.length > 0 && targetDb.objectStoreNames.contains(SIGNAL_STORE_NAME)) {
+        await writeRowsInChunks(targetDb, SIGNAL_STORE_NAME, signals, 'idb_compact_restore_signals_timeout');
+      }
+
+      const verified = await readStoreCounts(targetDb);
+      if (verified.events < meta.eventCount || (targetDb.objectStoreNames.contains(SIGNAL_STORE_NAME) && verified.signals < meta.signalCount)) {
+        throw new Error('idb_compact_verify_failed');
+      }
+
+      try { stagingDb.close(); } catch { /* ignore */ }
+      await deleteIndexedDb(COMPACT_STAGING_DB_NAME);
+      return { recovered: true, events: events.length, signals: signals.length };
+    } catch (err) {
+      // Preserve staging DB so a subsequent open()/retry can finish recovery.
+      try { stagingDb.close(); } catch { /* ignore */ }
+      throw err;
+    }
+  }
+
+  /**
    * Reclaim multi-GB SQLite freelist pages left behind by WebKit IDB after
-   * bulk row deletion. Runs only when estimated storage usage is large while
-   * actual live rows are compact, guarded by a 24h cooldown and an open barrier
-   * so concurrent reads/writes wait cleanly and all retained events/signals survive.
+   * bulk row deletion. Writes and verifies a durable staging database BEFORE
+   * deleting the source DB so crashes, restarts, or QuotaExceededError during
+   * restore never lose protected events or signals.
    */
   async compactIfBloated(opts?: {
     force?: boolean;
@@ -1086,168 +1330,180 @@ export class TimelineDB {
     }
 
     const work = (async (): Promise<TimelineCompactResult> => {
-      let usageBefore = 0;
-      try {
-        if (typeof navigator !== 'undefined' && navigator.storage?.estimate) {
-          const est = await navigator.storage.estimate();
-          usageBefore = Number(est.usage || 0);
+      const lockedResult = await withOptionalCompactLock(async (): Promise<TimelineCompactResult> => {
+        let usageBefore = 0;
+        try {
+          if (typeof navigator !== 'undefined' && navigator.storage?.estimate) {
+            const est = await navigator.storage.estimate();
+            usageBefore = Number(est.usage || 0);
+          }
+        } catch { /* ignore */ }
+        if (!opts?.force && usageBefore < minUsage) {
+          return { compacted: false, reason: 'below_usage_threshold', usageBefore };
         }
-      } catch { /* ignore */ }
-      if (!opts?.force && usageBefore < minUsage) {
-        return { compacted: false, reason: 'below_usage_threshold', usageBefore };
-      }
 
-      const db = this.db ?? await this.openInternal().catch(() => null);
-      if (!db) return { compacted: false, reason: 'no_db', usageBefore };
-      this.db = db;
+        const db = this.db ?? await this.openInternal().catch(() => null);
+        if (!db) return { compacted: false, reason: 'no_db', usageBefore };
+        this.db = db;
 
-      const counts = await runIdbTx<{ events: number; signals: number }>((resolve, reject) => {
-        const names = db.objectStoreNames.contains(SIGNAL_STORE_NAME)
-          ? [STORE_NAME, SIGNAL_STORE_NAME]
-          : [STORE_NAME];
-        const tx = db.transaction(names, 'readonly');
-        let events = 0;
-        let signals = 0;
-        const ec = tx.objectStore(STORE_NAME).count();
-        ec.onsuccess = () => { events = ec.result; };
-        if (names.length > 1) {
-          const sc = tx.objectStore(SIGNAL_STORE_NAME).count();
-          sc.onsuccess = () => { signals = sc.result; };
+        // Finish any interrupted prior compaction before starting a new one.
+        await this.recoverPendingCompactionIfNeeded(db);
+
+        const counts = await readStoreCounts(db).catch(() => null);
+        if (!counts) return { compacted: false, reason: 'count_failed', usageBefore };
+        if (!opts?.force && counts.events + counts.signals > maxRows) {
+          return { compacted: false, reason: 'too_many_rows', usageBefore };
         }
-        tx.oncomplete = () => resolve({ events, signals });
-        tx.onerror = () => reject(tx.error);
-        return tx;
-      }, 'idb_compact_count_timeout').catch(() => null);
 
-      if (!counts) return { compacted: false, reason: 'count_failed', usageBefore };
-      if (!opts?.force && counts.events + counts.signals > maxRows) {
-        return { compacted: false, reason: 'too_many_rows', usageBefore };
-      }
+        const exported = await runIdbTx<{ events: TimelineEvent[]; signals: unknown[]; bytes: number }>(
+          (resolve, reject, touch) => {
+            const names = db.objectStoreNames.contains(SIGNAL_STORE_NAME)
+              ? [STORE_NAME, SIGNAL_STORE_NAME]
+              : [STORE_NAME];
+            const tx = db.transaction(names, 'readonly');
+            const events: TimelineEvent[] = [];
+            const signals: unknown[] = [];
+            let bytes = 0;
+            let abortedForSize = false;
 
-      const exported = await runIdbTx<{ events: TimelineEvent[]; signals: unknown[]; bytes: number }>(
-        (resolve, reject, touch) => {
-          const names = db.objectStoreNames.contains(SIGNAL_STORE_NAME)
-            ? [STORE_NAME, SIGNAL_STORE_NAME]
-            : [STORE_NAME];
-          const tx = db.transaction(names, 'readonly');
-          const events: TimelineEvent[] = [];
-          const signals: unknown[] = [];
-          let bytes = 0;
-          let abortedForSize = false;
-
-          const er = tx.objectStore(STORE_NAME).openCursor();
-          er.onsuccess = () => {
-            touch();
-            const c = er.result;
-            if (!c) return;
-            const val = c.value as TimelineEvent;
-            try { bytes += JSON.stringify(val).length; } catch { bytes += 1024; }
-            if (bytes > COMPACT_MAX_SNAPSHOT_BYTES) {
-              abortedForSize = true;
-              try { tx.abort(); } catch { /* ignore */ }
-              return;
-            }
-            events.push(val);
-            c.continue();
-          };
-          if (names.length > 1) {
-            const sr = tx.objectStore(SIGNAL_STORE_NAME).openCursor();
-            sr.onsuccess = () => {
+            const er = tx.objectStore(STORE_NAME).openCursor();
+            er.onsuccess = () => {
               touch();
-              const c = sr.result;
+              const c = er.result;
               if (!c) return;
-              const val = c.value as unknown;
-              try { bytes += JSON.stringify(val).length; } catch { bytes += 256; }
+              const val = c.value as TimelineEvent;
+              try { bytes += JSON.stringify(val).length; } catch { bytes += 1024; }
               if (bytes > COMPACT_MAX_SNAPSHOT_BYTES) {
                 abortedForSize = true;
                 try { tx.abort(); } catch { /* ignore */ }
                 return;
               }
-              signals.push(val);
+              events.push(val);
               c.continue();
             };
-          }
-          tx.oncomplete = () => resolve({ events, signals, bytes });
-          tx.onerror = () => reject(abortedForSize ? new Error('compact_too_large') : tx.error);
-          tx.onabort = () => reject(abortedForSize ? new Error('compact_too_large') : tx.error);
-          return tx;
-        },
-        'idb_compact_export_timeout',
-      ).catch((err) => err instanceof Error && err.message === 'compact_too_large' ? 'too_large' as const : null);
+            if (names.length > 1) {
+              const sr = tx.objectStore(SIGNAL_STORE_NAME).openCursor();
+              sr.onsuccess = () => {
+                touch();
+                const c = sr.result;
+                if (!c) return;
+                const val = c.value as unknown;
+                try { bytes += JSON.stringify(val).length; } catch { bytes += 256; }
+                if (bytes > COMPACT_MAX_SNAPSHOT_BYTES) {
+                  abortedForSize = true;
+                  try { tx.abort(); } catch { /* ignore */ }
+                  return;
+                }
+                signals.push(val);
+                c.continue();
+              };
+            }
+            tx.oncomplete = () => resolve({ events, signals, bytes });
+            tx.onerror = () => reject(abortedForSize ? new Error('compact_too_large') : tx.error);
+            tx.onabort = () => reject(abortedForSize ? new Error('compact_too_large') : tx.error);
+            return tx;
+          },
+          'idb_compact_export_timeout',
+        ).catch((err) => err instanceof Error && err.message === 'compact_too_large' ? 'too_large' as const : null);
 
-      if (!exported || exported === 'too_large') {
-        return { compacted: false, reason: exported === 'too_large' ? 'snapshot_too_large' : 'export_failed', usageBefore };
-      }
-
-      // Close current handle and physically unlink the bloated SQLite file.
-      this.openGen += 1;
-      try { db.close(); } catch { /* ignore */ }
-      this.db = null;
-      this.openPromise = null;
-
-      const deletedOk = await new Promise<boolean>((resolve) => {
-        try {
-          const req = indexedDB.deleteDatabase(DB_NAME);
-          const timer = setTimeout(() => resolve(false), IDB_OPEN_TIMEOUT_MS);
-          req.onsuccess = () => { clearTimeout(timer); resolve(true); };
-          req.onerror = () => { clearTimeout(timer); resolve(false); };
-          req.onblocked = () => { clearTimeout(timer); resolve(false); };
-        } catch {
-          resolve(false);
+        if (!exported || exported === 'too_large') {
+          return { compacted: false, reason: exported === 'too_large' ? 'snapshot_too_large' : 'export_failed', usageBefore };
         }
-      });
 
-      const reopened = await this.openInternal().catch(() => null);
-      if (!reopened) {
-        this._memoryOnly = true;
-        this.lastOpenFailureAt = Date.now();
-        return { compacted: false, reason: deletedOk ? 'reopen_failed' : 'delete_and_reopen_failed', usageBefore };
-      }
-      this.db = reopened;
-      this._memoryOnly = false;
-      this.lastOpenFailureAt = 0;
-
-      if (!deletedOk) {
-        return { compacted: false, reason: 'delete_blocked', usageBefore };
-      }
-
-      const CHUNK = 400;
-      for (let i = 0; i < exported.events.length; i += CHUNK) {
-        const slice = exported.events.slice(i, i + CHUNK);
-        await runIdbTx<void>((resolve, reject, touch) => {
-          const tx = reopened.transaction(STORE_NAME, 'readwrite');
-          const store = tx.objectStore(STORE_NAME);
-          for (const row of slice) store.put(row);
-          touch();
-          tx.oncomplete = () => resolve();
-          tx.onerror = () => reject(tx.error);
-          tx.onabort = () => reject(tx.error);
-          return tx;
-        }, 'idb_compact_restore_events_timeout');
-      }
-      if (exported.signals.length > 0 && reopened.objectStoreNames.contains(SIGNAL_STORE_NAME)) {
-        for (let i = 0; i < exported.signals.length; i += CHUNK) {
-          const slice = exported.signals.slice(i, i + CHUNK);
-          await runIdbTx<void>((resolve, reject, touch) => {
-            const tx = reopened.transaction(SIGNAL_STORE_NAME, 'readwrite');
-            const store = tx.objectStore(SIGNAL_STORE_NAME);
-            for (const row of slice) store.put(row);
-            touch();
+        // Persist and verify durable staging backup BEFORE closing or deleting source DB.
+        await deleteIndexedDb(COMPACT_STAGING_DB_NAME);
+        const stagingDb = await createStagingDb();
+        if (!stagingDb) {
+          return { compacted: false, reason: 'staging_open_failed', usageBefore };
+        }
+        try {
+          const initialMeta: CompactStagingMeta = {
+            key: COMPACT_STAGING_META_KEY,
+            status: 'staging',
+            sourceDbName: DB_NAME,
+            eventCount: exported.events.length,
+            signalCount: exported.signals.length,
+            createdAt: Date.now(),
+          };
+          await runIdbTx<void>((resolve, reject) => {
+            const tx = stagingDb.transaction(COMPACT_STAGING_META_STORE, 'readwrite');
+            tx.objectStore(COMPACT_STAGING_META_STORE).put(initialMeta);
             tx.oncomplete = () => resolve();
             tx.onerror = () => reject(tx.error);
             tx.onabort = () => reject(tx.error);
             return tx;
-          }, 'idb_compact_restore_signals_timeout');
+          }, 'idb_staging_meta_timeout');
+          if (exported.events.length > 0) {
+            await writeRowsInChunks(stagingDb, STORE_NAME, exported.events, 'idb_staging_events_timeout');
+          }
+          if (exported.signals.length > 0) {
+            await writeRowsInChunks(stagingDb, SIGNAL_STORE_NAME, exported.signals, 'idb_staging_signals_timeout');
+          }
+          const stagedCounts = await readStoreCounts(stagingDb);
+          if (stagedCounts.events !== exported.events.length || stagedCounts.signals !== exported.signals.length) {
+            throw new Error('idb_staging_count_mismatch');
+          }
+          // Re-check source counts just before marking ready so concurrent writes aren't dropped.
+          const liveCountsBeforeDelete = await readStoreCounts(db);
+          if (liveCountsBeforeDelete.events !== counts.events || liveCountsBeforeDelete.signals !== counts.signals) {
+            try { stagingDb.close(); } catch { /* ignore */ }
+            await deleteIndexedDb(COMPACT_STAGING_DB_NAME);
+            return { compacted: false, reason: 'concurrent_write_detected', usageBefore };
+          }
+          const readyMeta: CompactStagingMeta = { ...initialMeta, status: 'ready' };
+          await runIdbTx<void>((resolve, reject) => {
+            const tx = stagingDb.transaction(COMPACT_STAGING_META_STORE, 'readwrite');
+            tx.objectStore(COMPACT_STAGING_META_STORE).put(readyMeta);
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => reject(tx.error);
+            tx.onabort = () => reject(tx.error);
+            return tx;
+          }, 'idb_staging_meta_timeout');
+          try { stagingDb.close(); } catch { /* ignore */ }
+        } catch {
+          try { stagingDb.close(); } catch { /* ignore */ }
+          await deleteIndexedDb(COMPACT_STAGING_DB_NAME);
+          return { compacted: false, reason: 'staging_failed', usageBefore };
         }
-      }
 
-      try { localStorage.setItem(COMPACT_COOLDOWN_KEY, String(Date.now())); } catch { /* ignore */ }
-      return {
-        compacted: true,
-        usageBefore,
-        eventsRestored: exported.events.length,
-        signalsRestored: exported.signals.length,
-      };
+        // Close current handle and physically unlink the bloated SQLite file.
+        this.openGen += 1;
+        try { db.close(); } catch { /* ignore */ }
+        this.db = null;
+        this.openPromise = null;
+
+        const deletedOk = await deleteIndexedDb(DB_NAME);
+
+        const reopened = await this.openInternal().catch(() => null);
+        if (!reopened) {
+          // Staging DB remains intact on disk for automatic recovery on next open().
+          this._memoryOnly = true;
+          this.lastOpenFailureAt = Date.now();
+          return { compacted: false, reason: deletedOk ? 'reopen_failed' : 'delete_and_reopen_failed', usageBefore };
+        }
+        this.db = reopened;
+        this._memoryOnly = false;
+        this.lastOpenFailureAt = 0;
+
+        if (!deletedOk) {
+          await deleteIndexedDb(COMPACT_STAGING_DB_NAME);
+          return { compacted: false, reason: 'delete_blocked', usageBefore };
+        }
+
+        // Restore idempotently from the durable staging database; on any error
+        // (e.g. QuotaExceededError), staging stays intact and the error propagates
+        // so the next open()/restart recovers 100% of retained rows.
+        await this.recoverPendingCompactionIfNeeded(reopened);
+
+        try { localStorage.setItem(COMPACT_COOLDOWN_KEY, String(Date.now())); } catch { /* ignore */ }
+        return {
+          compacted: true,
+          usageBefore,
+          eventsRestored: exported.events.length,
+          signalsRestored: exported.signals.length,
+        };
+      });
+      return lockedResult ?? { compacted: false, reason: 'locked' };
     })();
 
     this.compactPromise = work;

@@ -827,5 +827,97 @@ describe('TimelineDB — timeout heartbeat, wedged stall abort & recovery', () =
     const byEpoch = await db.getEvents('srv1:keep', 1, { limit: 10 });
     expect(byEpoch.map((e) => e.eventId)).toEqual(['c1', 'c2']);
   });
+
+  it('recovers 100% of retained events and signals across restart when restore fails with QuotaExceededError after deleteDatabase', async () => {
+    const db = new TimelineDB();
+    await db.open();
+    await db.putEvents([
+      ev('retained', 'srv1:keep', 1000),
+      ev('retained-2', 'srv1:keep', 2000),
+      { ...ev('retained-sig', 'srv1:keep', 3000), type: 'session.state' },
+    ]);
+
+    const originalPut = IDBObjectStore.prototype.put;
+    let failOnce = true;
+    IDBObjectStore.prototype.put = function failingRestorePut(value: unknown, key?: IDBValidKey) {
+      // Inject QuotaExceededError on the first restore write into the recreated source DB
+      // (after staging succeeded with status='ready' and source DB was deleted).
+      if (failOnce && this.transaction.db.name === 'imcodes-timeline' && this.name === 'events') {
+        failOnce = false;
+        throw new DOMException('Quota exceeded', 'QuotaExceededError');
+      }
+      return originalPut.call(this, value, key);
+    };
+
+    try {
+      await expect(db.compactIfBloated({ force: true })).rejects.toThrow();
+    } finally {
+      IDBObjectStore.prototype.put = originalPut;
+    }
+
+    // Simulate full restart / brand new TimelineDB instance: MUST recover retained events & signals from staging!
+    const restarted = new TimelineDB();
+    await restarted.open();
+    const recovered = await restarted.getRecentEvents('srv1:keep', { limit: 10 });
+    expect(recovered.map((e) => e.eventId)).toEqual(['retained', 'retained-2', 'retained-sig']);
+
+    // Repeated open() after recovery is completely idempotent.
+    const reopened = new TimelineDB();
+    await reopened.open();
+    const again = await reopened.getRecentEvents('srv1:keep', { limit: 10 });
+    expect(again.map((e) => e.eventId)).toEqual(['retained', 'retained-2', 'retained-sig']);
+  });
+
+  it('aborts compaction safely and keeps source DB intact when staging write fails', async () => {
+    const db = new TimelineDB();
+    await db.open();
+    await db.putEvents([ev('safe-1', 'srv1:keep', 1000)]);
+
+    const originalPut = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function failingStagingPut(value: unknown, key?: IDBValidKey) {
+      if (this.transaction.db.name === 'imcodes-timeline-compact-staging' && this.name === 'events') {
+        throw new DOMException('Staging quota exceeded', 'QuotaExceededError');
+      }
+      return originalPut.call(this, value, key);
+    };
+
+    try {
+      const res = await db.compactIfBloated({ force: true });
+      expect(res.compacted).toBe(false);
+      expect(res.reason).toBe('staging_failed');
+    } finally {
+      IDBObjectStore.prototype.put = originalPut;
+    }
+
+    const intact = await db.getRecentEvents('srv1:keep', { limit: 10 });
+    expect(intact.map((e) => e.eventId)).toEqual(['safe-1']);
+  });
+
+  it('keeps source DB intact and clears staging when deleteDatabase is blocked', async () => {
+    const db = new TimelineDB();
+    await db.open();
+    await db.putEvents([ev('blocked-1', 'srv1:keep', 1000)]);
+
+    const originalDelete = indexedDB.deleteDatabase.bind(indexedDB);
+    indexedDB.deleteDatabase = ((name: string) => {
+      if (name === 'imcodes-timeline') {
+        const fakeReq = { onsuccess: null as null | (() => void), onerror: null as null | (() => void), onblocked: null as null | (() => void) };
+        setTimeout(() => fakeReq.onblocked?.(), 0);
+        return fakeReq as unknown as IDBOpenDBRequest;
+      }
+      return originalDelete(name);
+    }) as typeof indexedDB.deleteDatabase;
+
+    try {
+      const res = await db.compactIfBloated({ force: true });
+      expect(res.compacted).toBe(false);
+      expect(res.reason).toBe('delete_blocked');
+    } finally {
+      indexedDB.deleteDatabase = originalDelete;
+    }
+
+    const intact = await db.getRecentEvents('srv1:keep', { limit: 10 });
+    expect(intact.map((e) => e.eventId)).toEqual(['blocked-1']);
+  });
 });
 

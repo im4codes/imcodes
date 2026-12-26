@@ -236,7 +236,7 @@ import { APP_THEME_MODE, RESOLVED_APP_THEME } from '@shared/theme.js';
 import { useAppTheme } from '../theme.js';
 import { scaledCssFontPx, CHAT_FONT_SIZE_VAR } from '../global-font.js';
 const CHAT_FONT_FAMILY_VAR = '--imcodes-chat-font-family';
-import { shouldUseIosMacTextScale } from '../native-platform.js';
+import { markFirstContentReady, shouldUseIosMacTextScale } from '../native-platform.js';
 import { subscribeDeviceLayoutChange } from '../mobile-device.js';
 import { SessionRepoBranchSummary } from './SessionRepoBranchSummary.js';
 import { usePref, parseBooleanish } from '../hooks/usePref.js';
@@ -6220,6 +6220,19 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   );
   const viewItemsRef = useRef(viewItems);
   viewItemsRef.current = viewItems;
+  const isBootstrapInFlight = Boolean(
+    historyStatus
+    && historyStatus.phase === 'bootstrap'
+    && (historyStatus.steps.cache === 'running' || historyStatus.steps.cache === 'pending'
+      || historyStatus.steps.daemon === 'running' || historyStatus.steps.daemon === 'pending'
+      || historyStatus.steps.http === 'running' || historyStatus.steps.http === 'pending'),
+  );
+  useEffect(() => {
+    if (!visible || preview) return;
+    if (viewItems.length > 0 || dockedPendingAskEntries.length > 0 || (!loading && !isBootstrapInFlight)) {
+      markFirstContentReady();
+    }
+  }, [visible, preview, viewItems.length, dockedPendingAskEntries.length, loading, isBootstrapInFlight]);
   const hasOlderOutsideWindowRef = useRef(hasOlderOutsideWindow);
   hasOlderOutsideWindowRef.current = hasOlderOutsideWindow;
   const resolvePinnedMessageText = useCallback((pin: MessagePin): string => {
@@ -9299,14 +9312,10 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
             // sub-session has no cached snapshot, this branch used to flash
             // "暂无消息" on top of the still-spinning 历史 → 本地缓存 → daemon
             // overlay. Defer the placeholder until the overlay has cleared.
-            (historyStatus
-              && historyStatus.phase === 'bootstrap'
-              && (historyStatus.steps.cache === 'running' || historyStatus.steps.cache === 'pending'
-                || historyStatus.steps.daemon === 'running' || historyStatus.steps.daemon === 'pending'
-                || historyStatus.steps.http === 'running' || historyStatus.steps.http === 'pending'))
+            isBootstrapInFlight
               ? null
               : (
-                <div class="chat-loading">
+                <div class="chat-loading" data-chat-empty="true">
                   {sessionState ? t('chat.session_state', { state: sessionState }) : t('chat.no_events')}
                 </div>
               )

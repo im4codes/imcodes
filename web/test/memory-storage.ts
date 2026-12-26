@@ -99,8 +99,8 @@ export function ensureJsdomWebLocks(): void {
   const locks = {
     request: async <T>(
       name: string,
-      optionsOrCb: { signal?: AbortSignal } | (() => Promise<T>),
-      maybeCb?: () => Promise<T>,
+      optionsOrCb: { signal?: AbortSignal; ifAvailable?: boolean } | ((lock: { name: string; mode: string }) => Promise<T>),
+      maybeCb?: (lock: { name: string; mode: string }) => Promise<T>,
     ): Promise<T> => {
       const options = typeof optionsOrCb === 'function' ? undefined : optionsOrCb;
       const callback = typeof optionsOrCb === 'function' ? optionsOrCb : maybeCb!;
@@ -124,7 +124,7 @@ export function ensureJsdomWebLocks(): void {
             resolve();
           });
         });
-        return await callback();
+        return await callback({ name, mode: 'exclusive' });
       } finally {
         release();
         if (tails.get(name) === next) {

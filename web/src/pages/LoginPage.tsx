@@ -36,7 +36,7 @@ import {
 import { QR_AUTH_STATUS } from '@shared/anonymous-qr-auth.js';
 import { buildQrMatrixPath } from '../util/qr-svg.js';
 import { isNative } from '../native.js';
-import { getPcAppBridge, type PcAppAuthBridge } from '../native-platform.js';
+import { getPcAppBridge, markFirstContentReady, type PcAppAuthBridge } from '../native-platform.js';
 import { validatePasswordComplexity } from '@shared/password-rules.js';
 import { AUTH_ERROR_CODES } from '@shared/auth-error-codes.js';
 import {
@@ -227,6 +227,7 @@ export function LoginPage({
   const mountedRef = useRef(true);
   useEffect(() => {
     mountedRef.current = true;
+    markFirstContentReady();
     return () => {
       mountedRef.current = false;
     };

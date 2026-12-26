@@ -7375,6 +7375,43 @@ describe('useTimeline window-isolated cache bounds', () => {
         __flushTimelineSnapshotsBeforeFreezeForTests();
         expect(lsSetSpy.mock.calls.filter(([k]) => k === storageKey).length).toBeGreaterThanOrEqual(1);
         expect(localStorage.getItem(storageKey)).toContain('/repo/new.png');
+
+        // Mutating a depth-7 nested tool detail field while keeping eventId, ts, seq,
+        // text, and value length identical MUST NOT be swallowed by the bounded fingerprint!
+        const makeDeepTool = (leaf: string) => ({
+          eventId: 'fp-deep-tool',
+          sessionId,
+          ts: 4000,
+          epoch: 1,
+          seq: 4,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'tool.call',
+          payload: {
+            tool: 'exec',
+            input: { l1: { l2: { l3: { l4: { l5: { l6: { leaf } } } } } } },
+          },
+        } as unknown as TimelineEvent);
+        lsSetSpy.mockClear();
+        ingestTimelineEventForCache(makeDeepTool('val_aaaa'), serverId);
+        await vi.advanceTimersByTimeAsync(1_000);
+        __flushTimelineSnapshotsBeforeFreezeForTests();
+        expect(localStorage.getItem(storageKey)).toContain('val_aaaa');
+
+        // Identical deep content with new object refs -> full serialized hash skips redundant write!
+        lsSetSpy.mockClear();
+        ingestTimelineEventForCache(makeDeepTool('val_aaaa'), serverId);
+        await vi.advanceTimersByTimeAsync(1_000);
+        __flushTimelineSnapshotsBeforeFreezeForTests();
+        expect(lsSetSpy.mock.calls.filter(([k]) => k === storageKey)).toHaveLength(0);
+
+        // Mutated depth-7 leaf of identical length -> MUST persist updated detail!
+        lsSetSpy.mockClear();
+        ingestTimelineEventForCache(makeDeepTool('val_bbbb'), serverId);
+        await vi.advanceTimersByTimeAsync(1_000);
+        __flushTimelineSnapshotsBeforeFreezeForTests();
+        expect(lsSetSpy.mock.calls.filter(([k]) => k === storageKey).length).toBeGreaterThanOrEqual(1);
+        expect(localStorage.getItem(storageKey)).toContain('val_bbbb');
       } finally {
         vi.useRealTimers();
       }

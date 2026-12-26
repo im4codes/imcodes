@@ -557,3 +557,12 @@ export function applyNativePlatformClasses(
   root.classList.toggle(IOS_MAC_DESKTOP_CLASS, isNativeMacDesktop(env));
   root.classList.toggle(IOS_MAC_TEXT_SCALE_CLASS, shouldUseIosMacTextScale(env));
 }
+
+/**
+ * Signal the native iOS resume-snapshot cover that the active route has
+ * committed real visible content (never an empty loading shell).
+ */
+export function markFirstContentReady(): void {
+  if (typeof window === 'undefined') return;
+  (window as Window & { __imcodesFirstContentReady?: boolean }).__imcodesFirstContentReady = true;
+}

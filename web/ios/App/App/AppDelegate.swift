@@ -1005,7 +1005,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
                   }
                   function ready(){
                     if (window.__imcodesFirstContentReady === true) return true;
-                    var candidates = document.querySelectorAll('.chat-virtual-item, .chat-empty-state, .session-list .session-item, .dashboard-page .server-card, .global-task-mode-card, .login-container input, .auth-screen input');
+                    var candidates = document.querySelectorAll('.chat-virtual-item, [data-chat-empty="true"], .session-list .session-item, .dashboard-page .server-card, .global-task-card, .server-setup-card, .login-card, .login-container input, .auth-screen input');
                     for (var i = 0; i < candidates.length; i++) {
                       if (isVisibleEl(candidates[i])) return true;
                     }

@@ -2286,7 +2286,18 @@ function mixStringHash(hash: number, value: string): number {
 
 const SNAPSHOT_HASH_MAX_DEPTH = 6;
 
-function mixSnapshotValue(h1: number, h2: number, value: unknown, depth: number, seen: Set<object>): [number, number] {
+/**
+ * Computes a bounded dual-FNV-1a hash over `value`. Returns `null` whenever a
+ * nested object exceeds `SNAPSHOT_HASH_MAX_DEPTH` or contains a cycle so the
+ * caller NEVER treats two unhashed deep objects as equal.
+ */
+function mixSnapshotValue(
+  h1: number,
+  h2: number,
+  value: unknown,
+  depth: number,
+  seen: Set<object>,
+): [number, number] | null {
   if (value === null) return [Math.imul(h1 ^ 0x51, 16777619), Math.imul(h2 ^ 0x19, 2246822507)];
   const t = typeof value;
   if (t === 'undefined') return [Math.imul(h1 ^ 0x52, 16777619), Math.imul(h2 ^ 0x29, 2246822507)];
@@ -2303,32 +2314,39 @@ function mixSnapshotValue(h1: number, h2: number, value: unknown, depth: number,
   if (t !== 'object') return [h1, h2];
   const obj = value as object;
   if (depth >= SNAPSHOT_HASH_MAX_DEPTH || seen.has(obj)) {
-    return [Math.imul(h1 ^ 0x5f, 16777619), Math.imul(h2 ^ depth, 2246822507)];
+    return null;
   }
   seen.add(obj);
-  let a = h1;
-  let b = h2;
-  if (Array.isArray(obj)) {
-    a = Math.imul(a ^ obj.length ^ 0x61, 16777619);
-    for (let i = 0; i < obj.length; i += 1) {
-      [a, b] = mixSnapshotValue(a, b, obj[i], depth + 1, seen);
-      a = Math.imul(a ^ i, 16777619);
+  try {
+    let a = h1;
+    let b = h2;
+    if (Array.isArray(obj)) {
+      a = Math.imul(a ^ obj.length ^ 0x61, 16777619);
+      for (let i = 0; i < obj.length; i += 1) {
+        const next = mixSnapshotValue(a, b, obj[i], depth + 1, seen);
+        if (next === null) return null;
+        [a, b] = next;
+        a = Math.imul(a ^ i, 16777619);
+      }
+    } else {
+      const rec = obj as Record<string, unknown>;
+      const keys = Object.keys(rec).sort();
+      a = Math.imul(a ^ keys.length ^ 0x62, 16777619);
+      for (let i = 0; i < keys.length; i += 1) {
+        const k = keys[i]!;
+        const v = rec[k];
+        if (v === undefined) continue;
+        a = mixStringHash(a, k);
+        b = mixStringHash(b ^ 0x7e, k);
+        const next = mixSnapshotValue(a, b, v, depth + 1, seen);
+        if (next === null) return null;
+        [a, b] = next;
+      }
     }
-  } else {
-    const rec = obj as Record<string, unknown>;
-    const keys = Object.keys(rec).sort();
-    a = Math.imul(a ^ keys.length ^ 0x62, 16777619);
-    for (let i = 0; i < keys.length; i += 1) {
-      const k = keys[i]!;
-      const v = rec[k];
-      if (v === undefined) continue;
-      a = mixStringHash(a, k);
-      b = mixStringHash(b ^ 0x7e, k);
-      [a, b] = mixSnapshotValue(a, b, v, depth + 1, seen);
-    }
+    return [a, b];
+  } finally {
+    seen.delete(obj);
   }
-  seen.delete(obj);
-  return [a, b];
 }
 
 function deepSnapshotEqual(a: unknown, b: unknown, depth: number, seenA: Set<object>): boolean {
@@ -2380,7 +2398,7 @@ function isSameSnapshotEvent(a: TimelineEvent, b: TimelineEvent): boolean {
   return deepSnapshotEqual(a.payload, b.payload, 0, new Set<object>());
 }
 
-function computeTimelineSnapshotFingerprint(tail: readonly TimelineEvent[]): string {
+function computeTimelineSnapshotFingerprint(tail: readonly TimelineEvent[]): string | null {
   let h1 = 2166136261;
   let h2 = 2246822507;
   const seen = new Set<object>();
@@ -2390,11 +2408,23 @@ function computeTimelineSnapshotFingerprint(tail: readonly TimelineEvent[]): str
     h2 = mixStringHash(h2, ev.type);
     h1 ^= (ev.ts | 0) ^ Math.imul(ev.seq | 0, 31) ^ Math.imul(ev.epoch | 0, 131);
     h1 = Math.imul(h1, 16777619);
-    [h1, h2] = mixSnapshotValue(h1, h2, ev.payload, 0, seen);
+    const next = mixSnapshotValue(h1, h2, ev.payload, 0, seen);
+    if (next === null) return null;
+    [h1, h2] = next;
     h1 ^= 0x9e3779b9;
     h1 = Math.imul(h1, 16777619);
   }
   return `${tail.length}:${(h1 >>> 0).toString(36)}:${(h2 >>> 0).toString(36)}`;
+}
+
+function hashSerializedSnapshot(value: string): string {
+  const h1 = mixStringHash(2166136261 ^ value.length, value);
+  let h2 = 2246822507;
+  for (let i = value.length - 1; i >= 0; i -= 1) {
+    h2 ^= value.charCodeAt(i);
+    h2 = Math.imul(h2, 2246822507);
+  }
+  return `s:${value.length}:${(h1 >>> 0).toString(36)}:${(h2 >>> 0).toString(36)}`;
 }
 
 function areTimelineSnapshotTailsSame(left: TimelineEvent[] | undefined, right: TimelineEvent[]): boolean {
@@ -2419,7 +2449,8 @@ function persistTimelineSnapshotTail(cacheKey: string, tail: TimelineEvent[]): v
       return;
     }
     const fingerprint = computeTimelineSnapshotFingerprint(snapshotTail);
-    if (fingerprint === lastWrittenTimelineSnapshotFingerprints.get(cacheKey)) return;
+    const prevFingerprint = lastWrittenTimelineSnapshotFingerprints.get(cacheKey);
+    if (fingerprint !== null && fingerprint === prevFingerprint) return;
     // Quota-aware write. The compact, renderable-only value keeps many session
     // seeds resident. Each retry spends only this window's smaller budget; the
     // storage helper never evicts another window's timeline/file/terminal cache.
@@ -2428,6 +2459,16 @@ function persistTimelineSnapshotTail(cacheKey: string, tail: TimelineEvent[]): v
     const constrainedMobile = isConstrainedMobileRuntime();
     const budgets = constrainedMobile ? MOBILE_PERSISTED_SNAPSHOT_SELF_BUDGETS : PERSISTED_SNAPSHOT_SELF_BUDGETS;
     const serialized = prepareTimelineSnapshotTail(snapshotTail);
+    // When bounded structural hashing returned null (deep >= 6 or cyclic payload),
+    // deduplicate against the full serialized payload hash of the largest budget
+    // so unchanged deep snapshots still skip writes while ANY nested mutation persists.
+    const serializedCheckValue = fingerprint === null
+      ? serializeTimelineSnapshotTail(serialized, budgets[0]!)
+      : null;
+    const effectiveFingerprint = fingerprint !== null
+      ? fingerprint
+      : hashSerializedSnapshot(serializedCheckValue!);
+    if (effectiveFingerprint === prevFingerprint) return;
     let durableWritten = false;
     // On constrained mobile runtimes, avoid duplicating the exact same snapshot
     // JSON into both sessionStorage and localStorage (localStorage survives Jetsam
@@ -2437,7 +2478,9 @@ function persistTimelineSnapshotTail(cacheKey: string, tail: TimelineEvent[]): v
       try { sessionStorage.removeItem(storageKey); } catch { /* ignore */ }
     }
     for (let index = 0; index < budgets.length; index += 1) {
-      const value = serializeTimelineSnapshotTail(serialized, budgets[index]!);
+      const value = index === 0 && serializedCheckValue !== null
+        ? serializedCheckValue
+        : serializeTimelineSnapshotTail(serialized, budgets[index]!);
       if (!windowWritten) {
         try { sessionStorage.setItem(storageKey, value); windowWritten = true; } catch { /* self-shrink */ }
       }
@@ -2450,7 +2493,7 @@ function persistTimelineSnapshotTail(cacheKey: string, tail: TimelineEvent[]): v
       if (windowWritten && durableWritten) break;
     }
     // Record ONLY a write that landed so a failed write retries on the next tail update.
-    if (windowWritten && durableWritten) lastWrittenTimelineSnapshotFingerprints.set(cacheKey, fingerprint);
+    if (windowWritten && durableWritten) lastWrittenTimelineSnapshotFingerprints.set(cacheKey, effectiveFingerprint);
   } catch {
     // JSON encode failure only — storage quota is handled above.
   }
