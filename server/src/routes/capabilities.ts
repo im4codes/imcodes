@@ -56,6 +56,7 @@ import {
   reserveLocalCapabilityManage,
   updateCapabilityOperation,
 } from '../db/capabilities.js';
+import { getServerById } from '../db/queries.js';
 import { requireAuth } from '../security/authorization.js';
 import { resolveDaemonCallerAuthority, type DaemonCallerAuthority } from '../security/daemon-scope.js';
 import { sha256Hex } from '../security/crypto.js';
@@ -106,6 +107,30 @@ function isRestrictedSharedHostDaemon(
   authority: Exclude<DaemonCallerAuthority, { ok: false }>,
 ): authority is Extract<DaemonCallerAuthority, { ok: true; kind: 'owner_daemon' }> {
   return authority.kind === 'owner_daemon' && authority.restrictedSharedHost;
+}
+
+async function isServerOwnedBy(
+  db: Env['DB'],
+  ownerUserId: string,
+  serverId: string,
+): Promise<boolean> {
+  const server = await getServerById(db, serverId);
+  return Boolean(
+    server
+    && server.user_id === ownerUserId
+    && (server as { revoked_at?: number | null }).revoked_at == null,
+  );
+}
+
+async function areServersOwnedBy(
+  db: Env['DB'],
+  ownerUserId: string,
+  serverIds: readonly string[],
+): Promise<boolean> {
+  for (const id of new Set(serverIds)) {
+    if (!(await isServerOwnedBy(db, ownerUserId, id))) return false;
+  }
+  return true;
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -351,6 +376,9 @@ capabilityRoutes.post('/capabilities/install', requireAuth(), async (c) => {
   if (isRestrictedSharedHostDaemon(authority) && serverId !== authority.sourceServerId) {
     return c.json(errorBody(CAPABILITY_ERROR.FORBIDDEN), 403);
   }
+  if (!(await isServerOwnedBy(c.env.DB, ownerId(c), serverId))) {
+    return c.json(errorBody(CAPABILITY_ERROR.FORBIDDEN), 403);
+  }
   const body = await c.req.json<CapabilityInstallRequest>().catch(() => null);
   if (!body || !isPlainRecord(body) || !isPlainRecord(body.source)) {
     return c.json(errorBody(CAPABILITY_ERROR.INVALID_INPUT), 400);
@@ -363,6 +391,10 @@ capabilityRoutes.post('/capabilities/install', requireAuth(), async (c) => {
   if (isRestrictedSharedHostDaemon(authority)
     && (body.scope !== CAPABILITY_SCOPE.LOCAL
       || (Array.isArray(body.machines) && body.machines.some((machineId) => machineId !== authority.sourceServerId)))) {
+    return c.json(errorBody(CAPABILITY_ERROR.FORBIDDEN), 403);
+  }
+  if (Array.isArray(body.machines) && body.machines.length > 0
+    && !(await areServersOwnedBy(c.env.DB, ownerId(c), body.machines))) {
     return c.json(errorBody(CAPABILITY_ERROR.FORBIDDEN), 403);
   }
   if (body.capabilityId) {
@@ -605,6 +637,9 @@ capabilityRoutes.post('/capabilities/:capabilityId/manage', requireAuth(), async
   });
   if (!authority.ok) return c.json(errorBody(CAPABILITY_ERROR.FORBIDDEN), 403);
   if (isRestrictedSharedHostDaemon(authority) && targetServerId && targetServerId !== authority.sourceServerId) {
+    return c.json(errorBody(CAPABILITY_ERROR.FORBIDDEN), 403);
+  }
+  if (targetServerId && !(await isServerOwnedBy(c.env.DB, ownerId(c), targetServerId))) {
     return c.json(errorBody(CAPABILITY_ERROR.FORBIDDEN), 403);
   }
   const capabilityId = requiredOpaqueId(c.req.param('capabilityId'));

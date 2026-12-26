@@ -22,6 +22,7 @@ const OWNER_USER_ID = 'user-interactive-1';
 const DISABLED_USER_ID = 'user-disabled-1';
 const OTHER_USER_ID = 'user-other-2';
 const OWNER_SERVER_ID = 'srv-owner-full-1';
+const OWNER_OFFLINE_SERVER_ID = 'srv-owner-offline-1';
 const CONTROLLED_SERVER_ID = 'srv-controlled-1';
 const OTHER_SERVER_ID = 'srv-other-full-2';
 const OWNER_DAEMON_TOKEN = 'daemon-token-owner-full-1';
@@ -124,6 +125,15 @@ function makeMockDb() {
       sessions_valid_after: 0,
       revoked_at: null,
     }],
+    [OWNER_OFFLINE_SERVER_ID, {
+      id: OWNER_OFFLINE_SERVER_ID,
+      user_id: OWNER_USER_ID,
+      token_hash: sha256Hex('owner-offline-tok'),
+      node_role: NODE_ROLE.FULL,
+      owner_status: 'active',
+      sessions_valid_after: 0,
+      revoked_at: null,
+    }],
     [CONTROLLED_SERVER_ID, {
       id: CONTROLLED_SERVER_ID,
       user_id: OWNER_USER_ID,
@@ -164,7 +174,7 @@ function makeMockDb() {
 
   return {
     queryOne: vi.fn(async (sql: string, params: unknown[] = []) => {
-      if (sql.includes('FROM servers') && sql.includes('token_hash')) {
+      if (sql.includes('FROM servers') && sql.includes('WHERE id = $1')) {
         return servers.get(String(params[0])) ?? null;
       }
       if (sql.includes('FROM api_keys')) {
@@ -446,8 +456,10 @@ describe('capabilities routes with real requireAuth & daemon authority middlewar
     expect(participantRes.status).toBe(403);
     expect((await participantRes.json()) as { error?: string; reason?: string }).toMatchObject({ error: 'forbidden' });
 
-    // Cross-user server target on POST /capabilities/install -> rejected without creating an operation
+    // Cross-user server target on POST /capabilities/install -> 403 before bridge check or DB write
     createOperationMock.mockClear();
+    const otherBridge = bridgeRegistry.get(OTHER_SERVER_ID)!;
+    const ownerBridge = bridgeRegistry.get(OWNER_SERVER_ID)!;
     const crossInstallRes = await app.request(
       `/api/capabilities/install?serverId=${OTHER_SERVER_ID}`,
       {
@@ -463,7 +475,88 @@ describe('capabilities routes with real requireAuth & daemon authority middlewar
       },
       env,
     );
-    expect(crossInstallRes.status).toBe(503);
+    expect(crossInstallRes.status).toBe(403);
     expect(createOperationMock).not.toHaveBeenCalled();
+    expect(otherBridge.dispatchInstall).not.toHaveBeenCalled();
+
+    // Cross-user machine inside body.machines on POST /capabilities/install -> 403 with zero side effects
+    const crossMachinesRes = await app.request(
+      `/api/capabilities/install?serverId=${OWNER_SERVER_ID}`,
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${interactiveJwt(OWNER_USER_ID)}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          kind: CAPABILITY_KIND.SKILL,
+          scope: CAPABILITY_SCOPE.ACCOUNT,
+          displayName: 'Cross User Machines Skill',
+          idempotencyKey: 'install-cross-machines-1',
+          machines: [OWNER_SERVER_ID, OTHER_SERVER_ID],
+          source: { kind: CAPABILITY_SOURCE_KIND.INLINE, inlineFiles: { 'SKILL.md': '# nope' } },
+        }),
+      },
+      env,
+    );
+    expect(crossMachinesRes.status).toBe(403);
+    expect(createOperationMock).not.toHaveBeenCalled();
+    expect(ownerBridge.dispatchInstall).not.toHaveBeenCalled();
+
+    // Owned machine inside body.machines -> succeeds (202)
+    const ownedMachinesRes = await app.request(
+      `/api/capabilities/install?serverId=${OWNER_SERVER_ID}`,
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${interactiveJwt(OWNER_USER_ID)}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          kind: CAPABILITY_KIND.SKILL,
+          scope: CAPABILITY_SCOPE.ACCOUNT,
+          displayName: 'Owned Machine Skill',
+          idempotencyKey: 'install-owned-machines-1',
+          machines: [OWNER_SERVER_ID],
+          source: { kind: CAPABILITY_SOURCE_KIND.INLINE, inlineFiles: { 'SKILL.md': '# ok' } },
+        }),
+      },
+      env,
+    );
+    expect(ownedMachinesRes.status).toBe(202);
+
+    // Owned but offline server on POST /capabilities/install -> preserves 503 runtime_pending
+    createOperationMock.mockClear();
+    const offlineOwnedRes = await app.request(
+      `/api/capabilities/install?serverId=${OWNER_OFFLINE_SERVER_ID}`,
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${interactiveJwt(OWNER_USER_ID)}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          kind: CAPABILITY_KIND.SKILL,
+          scope: CAPABILITY_SCOPE.ACCOUNT,
+          displayName: 'Offline Owned Skill',
+          idempotencyKey: 'install-offline-owned-1',
+          source: { kind: CAPABILITY_SOURCE_KIND.INLINE, inlineFiles: { 'SKILL.md': '# offline' } },
+        }),
+      },
+      env,
+    );
+    expect(offlineOwnedRes.status).toBe(503);
+    expect(createOperationMock).not.toHaveBeenCalled();
+
+    // Cross-user server target on POST /capabilities/:id/manage -> 403 with zero side effects
+    resolveManageTargetMock.mockClear();
+    manageCapabilityMock.mockClear();
+    const crossManageRes = await app.request(
+      `/api/capabilities/cap-1/manage?serverId=${OTHER_SERVER_ID}`,
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${interactiveJwt(OWNER_USER_ID)}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: CAPABILITY_MANAGE_ACTION.DISABLE,
+          expectedRevision: 1,
+        }),
+      },
+      env,
+    );
+    expect(crossManageRes.status).toBe(403);
+    expect(resolveManageTargetMock).not.toHaveBeenCalled();
+    expect(manageCapabilityMock).not.toHaveBeenCalled();
+    expect(otherBridge.dispatchManage).not.toHaveBeenCalled();
   });
 });
