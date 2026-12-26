@@ -678,7 +678,7 @@ describe('iOS WKWebView render & animation isolation guard', () => {
     expect(getDeclarationValues(latencyBodies, 'transform').some((v) => /translateZ\s*\(\s*0(?:px)?\s*\)|translate3d\s*\(/i.test(v))).toBe(true);
     expect(getDeclarationValues(latencyBodies, 'font-variant-numeric').some((v) => /\btabular-nums\b/i.test(v))).toBe(true);
     expect(getDeclarationValues(latencyBodies, 'overflow').some((v) => /\bhidden\b/i.test(v))).toBe(true);
-    expect(getDeclarationValues(latencyBodies, 'width').some((v) => (parseLengthInEm(v) ?? 0) >= 5)).toBe(true);
+    expect(getDeclarationValues(latencyBodies, 'width').some((v) => (parseLengthInEm(v) ?? 0) >= 4.5)).toBe(true);
     expect(getDeclarationValues(latencyBodies, 'height').some((v) => (parseLengthInEm(v) ?? 0) >= 1.2)).toBe(true);
 
     // .daemon-stats-trigger: must restore tabular-nums after font: inherit shorthand

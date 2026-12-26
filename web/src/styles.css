@@ -6859,7 +6859,7 @@ html.pro-unlocked .login-brand-logo {
 .mobile-server-btn-icon { width: 24px; height: 24px; border-radius: 8px; display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto; background: rgba(34,211,238,0.12); border: 1px solid rgba(34,211,238,0.18); box-shadow: 0 0 12px rgba(34,211,238,0.16); }
 .mobile-server-btn-name { min-width: 0; flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; letter-spacing: 0; }
 .mobile-server-btn > .share-state-indicator { margin-left: 0; flex: 0 0 auto; }
-.mobile-server-latency { flex: 0 0 auto; white-space: nowrap; display: inline-flex; align-items: center; justify-content: flex-end; gap: 3px; width: 6.3em; height: 1.4em; overflow: hidden; font-size: 11px; font-family: monospace; font-variant-numeric: tabular-nums; line-height: 1; contain: strict; transform: translateZ(0); }
+.mobile-server-latency { flex: 0 0 auto; white-space: nowrap; display: inline-flex; align-items: center; justify-content: flex-end; gap: 2px; width: 4.8em; height: 1.4em; overflow: hidden; font-size: 11px; font-family: monospace; font-variant-numeric: tabular-nums; line-height: 1; contain: strict; transform: translateZ(0); }
 .mobile-server-btn-chevron { width: 24px; height: 24px; border-radius: 8px; display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto; color: #67e8f9; background: rgba(15,23,42,0.52); }
 .mobile-server-actions { display: flex; gap: 5px; align-items: center; flex: 0 0 auto; }
 .mobile-remote-desktop-group { display: inline-flex; align-items: stretch; flex: 0 0 auto; }
@@ -41976,15 +41976,61 @@ html .layout .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn[a
 
   html .layout .mobile-server-bar.has-shared-return .mobile-server-actions .view-toggle,
   html .layout .mobile-server-bar.has-shared-return .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn,
-  html .layout .mobile-server-bar.has-shared-return .mobile-remote-desktop-group .daemon-remote-desktop-btn,
-  html .layout .mobile-server-bar.has-shared-return .mobile-remote-desktop-group .controlled-nodes-quick-trigger {
-    width: 28px;
-    min-width: 28px;
-    height: 28px;
-    min-height: 28px;
+  html .layout .mobile-server-bar.has-shared-return .mobile-remote-desktop-group .daemon-remote-desktop-btn {
+    width: 26px;
+    min-width: 26px;
+    height: 26px;
+    min-height: 26px;
     padding: 0;
     font-size: 12px;
     border-radius: 999px;
+  }
+
+  html .layout .mobile-server-bar.has-shared-return .mobile-remote-desktop-group .controlled-nodes-quick-trigger {
+    width: 16px;
+    min-width: 16px;
+    height: 26px;
+    min-height: 26px;
+    padding: 0;
+    font-size: 10px;
+    border-radius: 999px;
+  }
+
+  html .layout .mobile-server-bar.has-shared-return:has(.mobile-topbar-pro-btn) .mobile-sidebar-toggle,
+  html .layout .mobile-server-bar.has-shared-return:has(.mobile-topbar-pro-btn) .mobile-shared-return-btn {
+    width: 26px;
+    min-width: 26px;
+    height: 26px;
+    min-height: 26px;
+  }
+
+  html .layout .mobile-server-bar.has-shared-return:has(.mobile-topbar-pro-btn) .mobile-server-btn {
+    padding: 2px 5px;
+    gap: 2px;
+  }
+
+  html .layout .mobile-server-bar.has-shared-return:has(.mobile-topbar-pro-btn) .mobile-server-btn-icon,
+  html .layout .mobile-server-bar.has-shared-return:has(.mobile-topbar-pro-btn) .mobile-server-btn-chevron,
+  html .layout .mobile-server-bar.has-shared-return:has(.mobile-topbar-pro-btn) .mobile-server-btn > .share-state-indicator-icon-only {
+    width: 14px;
+    min-width: 14px;
+    height: 14px;
+  }
+
+  html .layout .mobile-server-bar.has-shared-return:has(.mobile-topbar-pro-btn) .mobile-server-actions .view-toggle,
+  html .layout .mobile-server-bar.has-shared-return:has(.mobile-topbar-pro-btn) .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn,
+  html .layout .mobile-server-bar.has-shared-return:has(.mobile-topbar-pro-btn) .mobile-remote-desktop-group .daemon-remote-desktop-btn {
+    width: 25px;
+    min-width: 25px;
+    height: 25px;
+    min-height: 25px;
+  }
+
+  html .layout .mobile-server-bar.has-shared-return:has(.mobile-topbar-pro-btn) .mobile-remote-desktop-group .controlled-nodes-quick-trigger {
+    width: 14px;
+    min-width: 14px;
+    height: 25px;
+    min-height: 25px;
   }
 }
 
@@ -42022,6 +42068,24 @@ html .layout .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn[a
   html .layout .mobile-server-bar.has-shared-return .mobile-server-actions {
     padding: 1px;
     gap: 0;
+  }
+
+  html .layout .mobile-server-bar.has-shared-return .mobile-server-actions .view-toggle,
+  html .layout .mobile-server-bar.has-shared-return .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn,
+  html .layout .mobile-server-bar.has-shared-return .mobile-remote-desktop-group .daemon-remote-desktop-btn {
+    width: 24px;
+    min-width: 24px;
+    height: 24px;
+    min-height: 24px;
+    font-size: 11px;
+  }
+
+  html .layout .mobile-server-bar.has-shared-return .mobile-remote-desktop-group .controlled-nodes-quick-trigger {
+    width: 13px;
+    min-width: 13px;
+    height: 24px;
+    min-height: 24px;
+    font-size: 9px;
   }
 }
 
@@ -42141,10 +42205,10 @@ html .layout .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn[a
 
   html .layout .mobile-server-bar.has-shared-return:has(.mobile-topbar-pro-btn) .mobile-sidebar-toggle,
   html .layout .mobile-server-bar.has-shared-return:has(.mobile-topbar-pro-btn) .mobile-shared-return-btn {
-    width: 25px;
-    min-width: 25px;
-    height: 25px;
-    min-height: 25px;
+    width: 23px;
+    min-width: 23px;
+    height: 23px;
+    min-height: 23px;
   }
 
   html .layout .mobile-server-bar.has-shared-return:has(.mobile-topbar-pro-btn) .mobile-server-btn {
@@ -42163,17 +42227,17 @@ html .layout .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn[a
   html .layout .mobile-server-bar.has-shared-return:has(.mobile-topbar-pro-btn) .mobile-server-actions .view-toggle,
   html .layout .mobile-server-bar.has-shared-return:has(.mobile-topbar-pro-btn) .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn,
   html .layout .mobile-server-bar.has-shared-return:has(.mobile-topbar-pro-btn) .mobile-remote-desktop-group .daemon-remote-desktop-btn {
-    width: 24px;
-    min-width: 24px;
-    height: 24px;
-    min-height: 24px;
+    width: 22px;
+    min-width: 22px;
+    height: 22px;
+    min-height: 22px;
   }
 
   html .layout .mobile-server-bar.has-shared-return:has(.mobile-topbar-pro-btn) .mobile-remote-desktop-group .controlled-nodes-quick-trigger {
-    width: 14px;
-    min-width: 14px;
-    height: 24px;
-    min-height: 24px;
+    width: 12px;
+    min-width: 12px;
+    height: 22px;
+    min-height: 22px;
   }
 }
 
@@ -42187,8 +42251,8 @@ html .layout .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn[a
   }
 
   html .layout .mobile-server-bar:has(.mobile-topbar-pro-btn) .mobile-server-btn {
-    padding: 2px 4px;
-    gap: 2px;
+    padding: 2px 2px;
+    gap: 1px;
   }
 
   html .layout .mobile-server-bar:has(.mobile-topbar-pro-btn) .mobile-server-btn-icon,
@@ -42202,17 +42266,17 @@ html .layout .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn[a
   html .layout .mobile-server-bar:has(.mobile-topbar-pro-btn) .mobile-server-actions .view-toggle,
   html .layout .mobile-server-bar:has(.mobile-topbar-pro-btn) .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn,
   html .layout .mobile-server-bar:has(.mobile-topbar-pro-btn) .mobile-remote-desktop-group .daemon-remote-desktop-btn {
-    width: 24px;
-    min-width: 24px;
-    height: 24px;
-    min-height: 24px;
+    width: 21px;
+    min-width: 21px;
+    height: 21px;
+    min-height: 21px;
   }
 
   html .layout .mobile-server-bar:has(.mobile-topbar-pro-btn) .mobile-remote-desktop-group .controlled-nodes-quick-trigger {
-    width: 14px;
-    min-width: 14px;
-    height: 24px;
-    min-height: 24px;
+    width: 11px;
+    min-width: 11px;
+    height: 21px;
+    min-height: 21px;
   }
 
   html .layout .mobile-server-bar.has-shared-return:has(.mobile-topbar-pro-btn) .mobile-sidebar-toggle,
@@ -42223,18 +42287,23 @@ html .layout .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn[a
     min-height: 22px;
   }
 
+  html .layout .mobile-server-bar.has-shared-return:has(.mobile-topbar-pro-btn) .mobile-server-btn {
+    padding: 2px 2px;
+    gap: 1px;
+  }
+
   html .layout .mobile-server-bar.has-shared-return:has(.mobile-topbar-pro-btn) .mobile-server-actions .view-toggle,
   html .layout .mobile-server-bar.has-shared-return:has(.mobile-topbar-pro-btn) .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn,
   html .layout .mobile-server-bar.has-shared-return:has(.mobile-topbar-pro-btn) .mobile-remote-desktop-group .daemon-remote-desktop-btn {
-    width: 21px;
-    min-width: 21px;
+    width: 19px;
+    min-width: 19px;
     height: 21px;
     min-height: 21px;
   }
 
   html .layout .mobile-server-bar.has-shared-return:has(.mobile-topbar-pro-btn) .mobile-remote-desktop-group .controlled-nodes-quick-trigger {
-    width: 11px;
-    min-width: 11px;
+    width: 10px;
+    min-width: 10px;
     height: 21px;
     min-height: 21px;
   }
