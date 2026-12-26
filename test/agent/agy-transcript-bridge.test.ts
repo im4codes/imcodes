@@ -1,8 +1,9 @@
-import {afterEach,describe,expect,it,vi} from 'vitest';
+import {afterAll,afterEach,describe,expect,it,vi} from 'vitest';
 import {mkdtemp,mkdir,writeFile,appendFile,rename,rm,unlink} from 'node:fs/promises';import {tmpdir} from 'node:os';import path from 'node:path';
 const streamGate=vi.hoisted(()=>({pauseNext:false,entered:false,release:undefined as undefined|(()=>void),reads:0}));
 const statGate=vi.hoisted(()=>({
   pauseNext:false,
+  pauseAfterActual:false,
   entered:false,
   release:undefined as undefined|(()=>void),
   calls:0,
@@ -13,6 +14,13 @@ vi.mock('node:fs/promises',async original=>{
     ...actual,
     stat:(async(...args:Parameters<typeof actual.stat>)=>{
       statGate.calls++;
+      if(statGate.pauseAfterActual){
+        statGate.pauseAfterActual=false;
+        const result=await actual.stat(...args);
+        statGate.entered=true;
+        await new Promise<void>(resolve=>{statGate.release=resolve;});
+        return result;
+      }
       if(statGate.pauseNext){
         statGate.pauseNext=false;
         statGate.entered=true;
@@ -23,11 +31,13 @@ vi.mock('node:fs/promises',async original=>{
   };
 });
 const watchGate=vi.hoisted(()=>({
+  hostPlatform:process.platform,
   dropDirectoryEvents:false,
   dropFileEvents:false,
   fileWatchCount:0,
   fileWatcherCloses:0,
   dirWatchCount:0,
+  realDirWatchCount:0,
   dirWatcherCloses:0,
   dirWatchOpts:[] as Array<{filename:string;opts:unknown}>,
   lastFileWatchOpts:undefined as unknown,
@@ -47,6 +57,23 @@ vi.mock('node:fs',async original=>{
       }else{
         watchGate.dirWatchCount++;
         watchGate.dirWatchOpts.push({filename:String(filename),opts});
+      }
+      if(!isTranscriptFile&&process.platform!==watchGate.hostPlatform){
+        // Never allocate real host directory watchers (e.g., macOS FSEvents) when simulating another platform.
+        let closed=false;
+        const fakeWatcher={
+          on:()=>fakeWatcher,
+          close:()=>{
+            if(!closed){
+              closed=true;
+              watchGate.dirWatcherCloses++;
+            }
+          },
+        };
+        return fakeWatcher as unknown as ReturnType<typeof actual.watch>;
+      }
+      if(!isTranscriptFile){
+        watchGate.realDirWatchCount++;
       }
       const wrapped=cb
         ?(eventType:'rename'|'change',changedFile:string|Buffer|null)=>{
@@ -88,7 +115,8 @@ vi.mock('node:fs',async original=>{
 });
 import {AgyTranscriptBridge,agyTranscriptFile,extractAgyInteractiveAnswerPayload,isAgyAskQuestionGenericAnswerRow} from '../../src/agent/agy-transcript-bridge.js';
 const roots:string[]=[],bridges:AgyTranscriptBridge[]=[];
-afterEach(async()=>{watchGate.dropDirectoryEvents=false;watchGate.dropFileEvents=false;watchGate.dirWatchOpts.length=0;statGate.pauseNext=false;statGate.entered=false;statGate.release?.();statGate.release=undefined;statGate.calls=0;streamGate.pauseNext=false;streamGate.entered=false;streamGate.release?.();streamGate.release=undefined;for(const b of bridges.splice(0))b.close();for(const p of roots.splice(0))await rm(p,{recursive:true,force:true});});
+afterEach(async()=>{watchGate.dropDirectoryEvents=false;watchGate.dropFileEvents=false;watchGate.dirWatchOpts.length=0;statGate.pauseNext=false;statGate.pauseAfterActual=false;statGate.entered=false;statGate.release?.();statGate.release=undefined;statGate.calls=0;streamGate.pauseNext=false;streamGate.entered=false;streamGate.release?.();streamGate.release=undefined;for(const b of bridges.splice(0))b.close();for(const p of roots.splice(0))await rm(p,{recursive:true,force:true});});
+afterAll(()=>{if(watchGate.hostPlatform==='darwin')expect(watchGate.realDirWatchCount).toBe(0);});
 const row=(step_index:number,content='reply',status='DONE')=>JSON.stringify({step_index,type:'PLANNER_RESPONSE',status,content})+'\n';
 const waitOpts={timeout:5000,interval:50};
 describe('AG native transcript event bridge',()=>{
@@ -455,10 +483,13 @@ describe('AG native transcript event bridge',()=>{
    };
 
    // 1. Darwin with existing target directory (dir === target):
-   //    - ZERO fs.watch(dir) calls
+   //    - ZERO fs.watch(dir) calls (and ZERO real host dir watches)
    //    - Binds fs.watch(file, { persistent: false })
-   //    - Unchanged file under periodic stat probe causes zero extra reads or watcher closes
-   //    - In-flight stat probe resolving after close()+resume() never schedules or closes the new watcher
+   //    - Same-inode append with file events silenced proves probe does NOT call schedule/read/deliver on unchanged (dev, ino),
+   //      and explicit file callback delivers it exactly once
+   //    - File rotation (new inode) with file events silenced IS detected by the probe and rebinds cleanly
+   //    - Stale in-flight stat holding the OLD inode result resolving after close()+inode-replace+resume()
+   //      (and after close()) never schedules or closes the new watcher
    await withPlatform('darwin',async()=>{
      const home=await mkdtemp(path.join(tmpdir(),'imcodes-ag-darwin-exact-'));roots.push(home);
      const file=agyTranscriptFile(home,'exact-darwin')!;
@@ -466,45 +497,90 @@ describe('AG native transcript event bridge',()=>{
      await mkdir(targetDir,{recursive:true});
      await writeFile(file,row(0,'init'));
      const baseDirOpts=watchGate.dirWatchOpts.length;
+     const baseRealDirWatches=watchGate.realDirWatchCount;
      const baseFileWatches=watchGate.fileWatchCount;
      const baseFileCloses=watchGate.fileWatcherCloses;
 
      const cb=vi.fn(),b=new AgyTranscriptBridge(file,cb);bridges.push(b);
      await b.start(false);
      expect(watchGate.dirWatchOpts.slice(baseDirOpts)).toEqual([]);
+     expect(watchGate.realDirWatchCount).toBe(baseRealDirWatches);
      expect(watchGate.fileWatchCount-baseFileWatches).toBe(1);
      expect(watchGate.lastFileWatchOpts).toEqual({persistent:false});
 
-     const readsAfterStart=streamGate.reads;
-     const statsAfterStart=statGate.calls;
-     await new Promise(r=>setTimeout(r,380));
-     expect(statGate.calls).toBeGreaterThan(statsAfterStart);
-     expect(streamGate.reads).toBe(readsAfterStart);
-     expect(watchGate.fileWatcherCloses-baseFileCloses).toBe(0);
-     expect(cb).not.toHaveBeenCalled();
+     // Same-inode append while file events are silent: probe must run >=2 times without calling schedule(), read(), or delivering.
+     const scheduleSpy=vi.spyOn(b as any,'schedule');
+     const readSpy=vi.spyOn(b as any,'read');
+     try{
+       watchGate.dropFileEvents=true;
+       await appendFile(file,row(1,'same-inode-silent'));
+       const statsBeforeProbe=statGate.calls;
+       await vi.waitFor(()=>expect(statGate.calls).toBeGreaterThanOrEqual(statsBeforeProbe+2),waitOpts);
+       expect(scheduleSpy).not.toHaveBeenCalled();
+       expect(readSpy).not.toHaveBeenCalled();
+       expect(watchGate.fileWatcherCloses-baseFileCloses).toBe(0);
+       expect(cb).not.toHaveBeenCalled();
 
-     // Race test: pause an in-flight probe stat, replace file with a new inode, close() + resume()
-     // to bind a new watcher, then release the stale stat (which sees the old inode mismatch vs the
-     // resumed state or stale generation) -> must NOT close the new watcher or spuriously schedule.
-     statGate.pauseNext=true;statGate.entered=false;statGate.release=undefined;
-     await vi.waitFor(()=>expect(statGate.entered).toBe(true),waitOpts);
-     b.close();
-     await appendFile(file,row(1,'after-close-before-resume'));
-     await b.resume();
-     expect(cb).toHaveBeenCalledTimes(1);
-     const watchesAfterResume=watchGate.fileWatchCount;
-     const closesAfterResume=watchGate.fileWatcherCloses;
-     statGate.release?.();
-     await new Promise(r=>setTimeout(r,80));
-     expect(watchGate.fileWatcherCloses).toBe(closesAfterResume);
-     expect(watchGate.fileWatchCount).toBe(watchesAfterResume);
-     expect(cb).toHaveBeenCalledTimes(1);
-     expect(watchGate.dirWatchOpts.slice(baseDirOpts)).toEqual([]);
+       // Firing the current kqueue file callback delivers the same-inode append exactly once.
+       watchGate.lastFileWatchCb!('change',path.basename(file));
+       await vi.waitFor(()=>expect(cb).toHaveBeenCalledTimes(1),waitOpts);
+       expect(cb.mock.calls[0][0]).toMatchObject({step_index:1,content:'same-inode-silent'});
+       expect(readSpy).toHaveBeenCalledTimes(1);
 
-     b.close();
-     expect(watchGate.fileWatcherCloses-baseFileCloses).toBe(watchGate.fileWatchCount-baseFileWatches);
-     // Post-close stat settling must not schedule a timer.
-     expect((b as any).timer).toBeUndefined();
+       // File rotation (new inode) with file events silent is detected by Darwin's stat probe and rebinds.
+       await rename(file,file+'.rotated');
+       await writeFile(file,row(0,'init')+row(1,'same-inode-silent')+row(2,'darwin-file-rotated'));
+       await vi.waitFor(()=>expect(cb).toHaveBeenCalledTimes(2),waitOpts);
+       expect(cb.mock.calls[1][0]).toMatchObject({step_index:2,content:'darwin-file-rotated'});
+       expect(watchGate.fileWatcherCloses-baseFileCloses).toBeGreaterThanOrEqual(1);
+       expect(watchGate.fileWatchCount-baseFileWatches).toBe(2);
+
+       // Subsequent append arrives purely via the rebound file kqueue watcher.
+       watchGate.dropFileEvents=false;
+       await appendFile(file,row(3,'darwin-post-rot-append'));
+       await vi.waitFor(()=>expect(cb).toHaveBeenCalledTimes(3),waitOpts);
+       expect(cb.mock.calls[2][0]).toMatchObject({step_index:3,content:'darwin-post-rot-append'});
+
+       // Race test: capture the OLD inode inside actual.stat(), pause before returning,
+       // close(), replace the file with a NEW inode, resume() (binding a new watcher),
+       // then release the stale OLD-inode stat -> must NOT schedule or close the new watcher.
+       statGate.pauseAfterActual=true;statGate.entered=false;statGate.release=undefined;
+       await vi.waitFor(()=>expect(statGate.entered).toBe(true),waitOpts);
+       b.close();
+       await rename(file,file+'.race-old');
+       await writeFile(file,row(0,'init')+row(1,'same-inode-silent')+row(2,'darwin-file-rotated')+row(3,'darwin-post-rot-append')+row(4,'new-inode-after-resume'));
+       await b.resume();
+       expect(cb).toHaveBeenCalledTimes(4);
+       expect(cb.mock.calls[3][0]).toMatchObject({step_index:4,content:'new-inode-after-resume'});
+       const watchesAfterResume=watchGate.fileWatchCount;
+       const closesAfterResume=watchGate.fileWatcherCloses;
+       scheduleSpy.mockClear();
+       statGate.release?.();
+       await new Promise(r=>setTimeout(r,80));
+       expect(watchGate.fileWatcherCloses).toBe(closesAfterResume);
+       expect(watchGate.fileWatchCount).toBe(watchesAfterResume);
+       expect(scheduleSpy).not.toHaveBeenCalled();
+       expect(cb).toHaveBeenCalledTimes(4);
+       expect(watchGate.dirWatchOpts.slice(baseDirOpts)).toEqual([]);
+       expect(watchGate.realDirWatchCount).toBe(baseRealDirWatches);
+
+       // Post-close race: stale OLD-inode stat resolving after close() never schedules a timer.
+       statGate.pauseAfterActual=true;statGate.entered=false;statGate.release=undefined;
+       await vi.waitFor(()=>expect(statGate.entered).toBe(true),waitOpts);
+       b.close();
+       const closesAfterFinalClose=watchGate.fileWatcherCloses;
+       scheduleSpy.mockClear();
+       statGate.release?.();
+       await new Promise(r=>setTimeout(r,80));
+       expect(scheduleSpy).not.toHaveBeenCalled();
+       expect((b as any).timer).toBeUndefined();
+       expect(watchGate.fileWatcherCloses).toBe(closesAfterFinalClose);
+       expect(watchGate.fileWatcherCloses-baseFileCloses).toBe(watchGate.fileWatchCount-baseFileWatches);
+     }finally{
+       watchGate.dropFileEvents=false;
+       scheduleSpy.mockRestore();
+       readSpy.mockRestore();
+     }
    });
 
    // 2. Darwin with missing multi-level ancestors (dir !== target):
@@ -579,6 +655,7 @@ describe('AG native transcript event bridge',()=>{
      const file=agyTranscriptFile(home,'win32-nested')!;
      const targetDir=path.dirname(file);
      const baseDirOpts=watchGate.dirWatchOpts.length;
+     const baseRealDirWatches=watchGate.realDirWatchCount;
      const baseDirWatches=watchGate.dirWatchCount;
      const baseDirCloses=watchGate.dirWatcherCloses;
      const baseFileWatches=watchGate.fileWatchCount;
@@ -601,6 +678,9 @@ describe('AG native transcript event bridge',()=>{
      b.close();
      expect(watchGate.dirWatcherCloses-baseDirCloses).toBe(watchGate.dirWatchCount-baseDirWatches);
      expect(watchGate.fileWatcherCloses-baseFileCloses).toBe(watchGate.fileWatchCount-baseFileWatches);
+     if(watchGate.hostPlatform!=='win32'){
+       expect(watchGate.realDirWatchCount).toBe(baseRealDirWatches);
+     }
    });
  });
 
