@@ -1025,5 +1025,155 @@ describe('TimelineDB — timeout heartbeat, wedged stall abort & recovery', () =
     expect(rows.map((e) => e.eventId)).toEqual(['same-id']);
     expect(rows[0]?.payload).toEqual({ text: 'updated-concurrently' });
   });
+
+  it('serializes concurrent migrateRawToScoped across TimelineDB instances so compaction cannot revert scoped migration', async () => {
+    const dbA = new TimelineDB();
+    const dbB = new TimelineDB();
+    await dbA.open();
+    await dbB.open();
+    const raw = ev('retained', 'bare', 1000);
+    await dbA.putEvents([raw]);
+
+    await Promise.all([
+      dbA.compactIfBloated({ force: true }),
+      dbB.migrateRawToScoped('bare', 'srv:bare', [raw]),
+    ]);
+
+    const scoped = await dbA.getRecentEvents('srv:bare', { limit: 10 });
+    const bare = await dbA.getRecentEvents('bare', { limit: 10 });
+    expect(scoped.map((e) => e.eventId)).toEqual(['retained']);
+    expect(bare).toEqual([]);
+  });
+
+  it('skips redundant IDB puts on equivalent event and signal replays while writing material changes', async () => {
+    const db = new TimelineDB();
+    await db.open();
+    const initial = {
+      ...ev('idem-1', 'srv1:keep', 1000),
+      payload: { text: 'hello', nested: { a: 1, b: 'x' } },
+    } as TimelineEvent;
+    const sig = {
+      ...ev('sig-1', 'srv1:keep', 2000),
+      type: 'session.state',
+      payload: { state: 'idle' },
+    } as TimelineEvent;
+    await db.putEvents([initial, sig]);
+
+    const putSpy = vi.spyOn(IDBObjectStore.prototype, 'put');
+    try {
+      // Replaying equivalent cloned event + signal MUST perform 0 IDB put calls!
+      await db.putEvents([
+        { ...initial, payload: { text: 'hello', nested: { a: 1, b: 'x' } } } as TimelineEvent,
+        { ...sig, payload: { state: 'idle' } } as TimelineEvent,
+      ]);
+      expect(putSpy).not.toHaveBeenCalled();
+
+      // Material change on same eventId MUST write exactly once and persist new content!
+      const updated = {
+        ...initial,
+        payload: { text: 'hello world updated', nested: { a: 1, b: 'y' } },
+      } as TimelineEvent;
+      await db.putEvents([updated]);
+      expect(putSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      putSpy.mockRestore();
+    }
+
+    const rows = await db.getRecentEvents('srv1:keep', { limit: 10 });
+    expect(rows.find((e) => e.eventId === 'idem-1')?.payload).toEqual({
+      text: 'hello world updated',
+      nested: { a: 1, b: 'y' },
+    });
+  });
+
+  it('skips compaction safely when Web Locks API is unavailable', async () => {
+    const db = new TimelineDB();
+    await db.open();
+    await db.putEvents([ev('nolock-1', 'srv1:keep', 1000)]);
+
+    const origDesc = Object.getOwnPropertyDescriptor(navigator, 'locks');
+    Object.defineProperty(navigator, 'locks', { value: undefined, configurable: true, writable: true });
+    try {
+      const res = await db.compactIfBloated({ force: true });
+      expect(res.compacted).toBe(false);
+      expect(res.reason).toBe('no_lock_api');
+    } finally {
+      if (origDesc) Object.defineProperty(navigator, 'locks', origDesc);
+      else delete (navigator as unknown as { locks?: unknown }).locks;
+    }
+    const intact = await db.getRecentEvents('srv1:keep', { limit: 10 });
+    expect(intact.map((e) => e.eventId)).toEqual(['nolock-1']);
+  });
+
+  it('does not FIFO-deadlock when cold getEvents, putEvents, and an exclusive compaction waiter race', async () => {
+    const dbA = new TimelineDB();
+    const dbB = new TimelineDB();
+    await dbB.open();
+    await dbB.putEvents([ev('seed-1', 'srv1:fifo', 500)]);
+
+    // Strict FIFO Web Locks implementation matching Chromium/WebKit spec:
+    // a shared request arriving after a queued exclusive waiter MUST wait.
+    type Waiter = { mode: 'shared' | 'exclusive'; grant: () => void };
+    let activeExclusive = false;
+    let activeShared = 0;
+    const queue: Waiter[] = [];
+    const pump = (): void => {
+      while (queue.length > 0) {
+        const next = queue[0]!;
+        if (next.mode === 'exclusive') {
+          if (activeExclusive || activeShared > 0) return;
+          queue.shift();
+          activeExclusive = true;
+          next.grant();
+          return;
+        }
+        if (activeExclusive) return;
+        queue.shift();
+        activeShared += 1;
+        next.grant();
+      }
+    };
+    const origDesc = Object.getOwnPropertyDescriptor(navigator, 'locks');
+    Object.defineProperty(navigator, 'locks', {
+      configurable: true,
+      writable: true,
+      value: {
+        request: async <T>(
+          _name: string,
+          optsOrCb: { mode?: 'shared' | 'exclusive' } | ((lock: unknown) => Promise<T>),
+          maybeCb?: (lock: unknown) => Promise<T>,
+        ): Promise<T> => {
+          const mode = typeof optsOrCb === 'function' ? 'exclusive' : (optsOrCb.mode ?? 'exclusive');
+          const cb = typeof optsOrCb === 'function' ? optsOrCb : maybeCb!;
+          await new Promise<void>((resolve) => {
+            queue.push({ mode, grant: resolve });
+            pump();
+          });
+          try {
+            return await cb({ name: _name, mode });
+          } finally {
+            if (mode === 'exclusive') activeExclusive = false;
+            else activeShared = Math.max(0, activeShared - 1);
+            pump();
+          }
+        },
+      },
+    });
+    try {
+      const [readBefore, , compactRes] = await Promise.all([
+        dbA.getRecentEvents('srv1:fifo', { limit: 10 }),
+        dbA.putEvents([ev('fifo-1', 'srv1:fifo', 1000)]),
+        dbB.compactIfBloated({ force: true }),
+      ]);
+      expect(Array.isArray(readBefore)).toBe(true);
+      expect(compactRes.reason).not.toBe('no_lock_api');
+    } finally {
+      if (origDesc) Object.defineProperty(navigator, 'locks', origDesc);
+      else delete (navigator as unknown as { locks?: unknown }).locks;
+    }
+
+    const finalRows = await dbA.getRecentEvents('srv1:fifo', { limit: 10 });
+    expect(finalRows.map((e) => e.eventId)).toEqual(['seed-1', 'fifo-1']);
+  });
 });
 

@@ -336,6 +336,9 @@ async function withOptionalCompactLock<T>(
     }).locks
     : undefined;
   if (!locks?.request) {
+    // Compaction requires cross-connection exclusion; fail safe by skipping when
+    // Web Locks are unavailable so source DB is never deleted uncoordinated.
+    if (mode === 'exclusive') return null;
     return fn();
   }
   const opts = mode === 'exclusive'
@@ -423,7 +426,13 @@ export class TimelineDB {
    * quota/lock/private-mode blip must not strand on-disk history until a full
    * page reload.
    */
-  private async ensureOpen(): Promise<IDBDatabase | null> {
+  private ensureOpen(hasSharedLock = false): Promise<IDBDatabase | null> {
+    if (!this.compactPromise && this.db) return Promise.resolve(this.db);
+    if (hasSharedLock) return this.ensureOpenLocked();
+    return withOptionalCompactLock('shared', () => this.ensureOpenLocked());
+  }
+
+  private async ensureOpenLocked(): Promise<IDBDatabase | null> {
     if (this.compactPromise) {
       await this.compactPromise.catch(() => {});
     }
@@ -617,7 +626,7 @@ export class TimelineDB {
     if (events.length === 0) return;
 
     await withOptionalCompactLock('shared', async () => {
-      const db = await this.ensureOpen();
+      const db = await this.ensureOpen(true);
       if (!db) {
         for (const e of events) this.memPut(e);
         return;
@@ -641,7 +650,7 @@ export class TimelineDB {
           // handle, and reopen now: ensureOpen() flushes the fallback before it
           // resolves, so a page reload cannot lose the live events that arrived
           // during the connection transition.
-          await this.ensureOpen();
+          await this.ensureOpen(true);
         }
       }
     });
@@ -870,36 +879,38 @@ export class TimelineDB {
       .catch(() => {})
       .then(async () => {
         try {
-          const db = await this.ensureOpen();
-          if (!db) {
-            // Memory-only: re-stamp the in-memory copies under the scoped key.
-            for (const event of rawEvents) this.memPut({ ...event, sessionId: scopedKey });
-            return;
-          }
-          try {
-            await runIdbTx<void>((resolve, reject, touch) => {
-              const tx = db.transaction(STORE_NAME, 'readwrite');
-              const store = tx.objectStore(STORE_NAME);
-              for (const event of rawEvents) {
-                const getReq = store.get(event.eventId);
-                getReq.onsuccess = () => {
-                  touch();
-                  const existing = getReq.result as TimelineEvent | undefined;
-                  const preferred = existing ? preferTimelineEvent(existing, event) : event;
-                  const putReq = store.put({ ...preferred, sessionId: scopedKey });
-                  putReq.onsuccess = () => touch();
-                };
-                getReq.onerror = () => reject(getReq.error);
-              }
-              tx.oncomplete = () => resolve();
-              tx.onerror = () => reject(tx.error);
-              tx.onabort = () => reject(tx.error);
-              return tx;
-            }, 'idb_migrate_timeout');
-          } catch (error) {
-            this.handleDbFailure(db, error);
-            for (const event of rawEvents) this.memPut({ ...event, sessionId: scopedKey });
-          }
+          await withOptionalCompactLock('shared', async () => {
+            const db = await this.ensureOpen(true);
+            if (!db) {
+              // Memory-only: re-stamp the in-memory copies under the scoped key.
+              for (const event of rawEvents) this.memPut({ ...event, sessionId: scopedKey });
+              return;
+            }
+            try {
+              await runIdbTx<void>((resolve, reject, touch) => {
+                const tx = db.transaction(STORE_NAME, 'readwrite');
+                const store = tx.objectStore(STORE_NAME);
+                for (const event of rawEvents) {
+                  const getReq = store.get(event.eventId);
+                  getReq.onsuccess = () => {
+                    touch();
+                    const existing = getReq.result as TimelineEvent | undefined;
+                    const preferred = existing ? preferTimelineEvent(existing, event) : event;
+                    const putReq = store.put({ ...preferred, sessionId: scopedKey });
+                    putReq.onsuccess = () => touch();
+                  };
+                  getReq.onerror = () => reject(getReq.error);
+                }
+                tx.oncomplete = () => resolve();
+                tx.onerror = () => reject(tx.error);
+                tx.onabort = () => reject(tx.error);
+                return tx;
+              }, 'idb_migrate_timeout');
+            } catch (error) {
+              this.handleDbFailure(db, error);
+              for (const event of rawEvents) this.memPut({ ...event, sessionId: scopedKey });
+            }
+          });
         } finally {
           this.migrationGenerations.set(scopedKey, (this.migrationGenerations.get(scopedKey) ?? 0) + 1);
         }
@@ -950,24 +961,38 @@ export class TimelineDB {
   }
 
   async clearSessionEpoch(sessionId: string, epoch: number): Promise<void> {
-    const db = await this.ensureOpen();
-    if (!db) {
-      const key = sessionId;
-      const events = this.memoryFallback.get(key);
-      if (events) {
-        this.memoryFallback.set(key, events.filter((e) => e.epoch !== epoch));
+    await withOptionalCompactLock('shared', async () => {
+      const db = await this.ensureOpen(true);
+      if (!db) {
+        const key = sessionId;
+        const events = this.memoryFallback.get(key);
+        if (events) {
+          this.memoryFallback.set(key, events.filter((e) => e.epoch !== epoch));
+        }
+        return;
       }
-      return;
-    }
 
-    try {
-      const events = await this.getEvents(sessionId, epoch);
-      await txWrite(db, STORE_NAME, (store, touch) => {
-        deleteWithHeartbeat(store, events.map((e) => e.eventId), touch);
-      });
-    } catch {
-      // best-effort
-    }
+      try {
+        await runIdbTx<void>((resolve, reject, touch) => {
+          const tx = db.transaction(STORE_NAME, 'readwrite');
+          const store = tx.objectStore(STORE_NAME);
+          const index = store.index('session_epoch_seq');
+          const range = IDBKeyRange.bound([sessionId, epoch, 0], [sessionId, epoch, Infinity]);
+          const req = index.getAllKeys(range);
+          req.onsuccess = () => {
+            touch();
+            deleteWithHeartbeat(store, req.result as IDBValidKey[], touch);
+          };
+          req.onerror = () => reject(req.error);
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error);
+          tx.onabort = () => reject(tx.error);
+          return tx;
+        }, 'idb_clear_epoch_timeout');
+      } catch {
+        // best-effort
+      }
+    });
   }
 
   /**
@@ -993,121 +1018,84 @@ export class TimelineDB {
     sessionId: string,
     opts?: { maxDeletions?: number; maxScan?: number; before?: DrainCursor },
   ): Promise<{ deleted: number; done: boolean; nextBefore?: DrainCursor; deletedIds?: string[] } | null> {
-    const db = await this.ensureOpen();
-    if (!db) return null;
+    return withOptionalCompactLock('shared', async () => {
+      const db = await this.ensureOpen(true);
+      if (!db) return null;
 
-    const budget = Math.max(1, opts?.maxDeletions ?? DRAIN_DEFAULT_DELETION_BUDGET);
-    const scanBudget = Math.max(budget, opts?.maxScan ?? budget * DRAIN_SCAN_MULTIPLIER);
+      const budget = Math.max(1, opts?.maxDeletions ?? DRAIN_DEFAULT_DELETION_BUDGET);
+      const scanBudget = Math.max(budget, opts?.maxScan ?? budget * DRAIN_SCAN_MULTIPLIER);
 
-    try {
-      // Walk NEWEST-first and stop at a budget.
-      //
-      // Two properties this has to have, both learned the hard way:
-      //
-      //  - Bounded MATERIALISATION, not just a bounded delete. A full-range
-      //    `getAll` structured-clones every remaining row on every chunk, so a
-      //    capped sweep over a large store re-read the whole session up to 40
-      //    times — the exact unbounded cost the bounded read path exists to
-      //    avoid, on the one connection every timeline shares.
-      //  - Newest-first. The first paint reads the NEWEST window, so that is
-      //    the window that has to be unblocked. Draining oldest-first can spend
-      //    an entire page session's budget without freeing a single row the
-      //    user would have seen.
-      const { batch, scannedToEnd, resumeFrom } = await runIdbTx<{
-        batch: TimelineEvent[];
-        scannedToEnd: boolean;
-        resumeFrom: DrainCursor | undefined;
-      }>((resolve, reject, touch) => {
-        const tx = db.transaction(STORE_NAME, 'readonly');
-        const store = tx.objectStore(STORE_NAME);
-        const index = store.index('session_ts');
-        const resume = opts?.before;
-        // Upper bound is INCLUSIVE of the boundary timestamp: `session_ts` is
-        // not unique, so an exclusive ts bound would skip every unvisited
-        // sibling in that millisecond and then report `done`, silently
-        // abandoning them. The already-consumed part of that bucket is skipped
-        // by primary key below instead.
-        //
-        // `continuePrimaryKey` would express this directly but cannot be used:
-        // the row a token points at is usually one this pass just DELETED, and
-        // resuming onto a deleted primary key never fires another cursor event
-        // — the pass hangs forever.
-        const range = resume === undefined
-          ? IDBKeyRange.bound([sessionId, 0], [sessionId, Infinity])
-          : IDBKeyRange.bound([sessionId, 0], [sessionId, resume.ts]);
-        const req = index.openCursor(range, 'prev');
-        const collected: TimelineEvent[] = [];
-        let scanned = 0;
-        let last: DrainCursor | undefined;
-        req.onsuccess = () => {
-          touch();
-          const cursor = req.result;
-          if (!cursor) { resolve({ batch: collected, scannedToEnd: true, resumeFrom: last }); return; }
-          const pending = cursor.value as TimelineEvent;
-          // Within one timestamp a 'prev' cursor descends by primary key, so
-          // everything already consumed compares >= the token. Skipping by
-          // value rather than by cursor position is what makes the resume
-          // survive the deletion of the token row itself.
-          if (resume !== undefined && pending.ts === resume.ts && pending.eventId >= resume.eventId) {
+      try {
+        const { batch, scannedToEnd, resumeFrom } = await runIdbTx<{
+          batch: TimelineEvent[];
+          scannedToEnd: boolean;
+          resumeFrom: DrainCursor | undefined;
+        }>((resolve, reject, touch) => {
+          const tx = db.transaction(STORE_NAME, 'readonly');
+          const store = tx.objectStore(STORE_NAME);
+          const index = store.index('session_ts');
+          const resume = opts?.before;
+          const range = resume === undefined
+            ? IDBKeyRange.bound([sessionId, 0], [sessionId, Infinity])
+            : IDBKeyRange.bound([sessionId, 0], [sessionId, resume.ts]);
+          const req = index.openCursor(range, 'prev');
+          const collected: TimelineEvent[] = [];
+          let scanned = 0;
+          let last: DrainCursor | undefined;
+          req.onsuccess = () => {
+            touch();
+            const cursor = req.result;
+            if (!cursor) { resolve({ batch: collected, scannedToEnd: true, resumeFrom: last }); return; }
+            const pending = cursor.value as TimelineEvent;
+            if (resume !== undefined && pending.ts === resume.ts && pending.eventId >= resume.eventId) {
+              cursor.continue();
+              return;
+            }
+            scanned += 1;
+            const event = pending;
+            last = { ts: event.ts, eventId: event.eventId };
+            if (isLastValueTimelineEvent(event)) collected.push(event);
+            if (collected.length >= budget || scanned >= scanBudget) {
+              resolve({ batch: collected, scannedToEnd: false, resumeFrom: last });
+              return;
+            }
             cursor.continue();
-            return;
-          }
-          scanned += 1;
-          const event = pending;
-          last = { ts: event.ts, eventId: event.eventId };
-          if (isLastValueTimelineEvent(event)) collected.push(event);
-          if (collected.length >= budget || scanned >= scanBudget) {
-            resolve({ batch: collected, scannedToEnd: false, resumeFrom: last });
-            return;
-          }
-          cursor.continue();
-        };
-        req.onerror = () => reject(req.error);
-        return tx;
-      }, 'idb_drain_scan_timeout');
+          };
+          req.onerror = () => reject(req.error);
+          return tx;
+        }, 'idb_drain_scan_timeout');
 
-      if (batch.length === 0) {
+        if (batch.length === 0) {
+          return {
+            deleted: 0,
+            done: scannedToEnd,
+            deletedIds: [],
+            ...(resumeFrom !== undefined ? { nextBefore: resumeFrom } : {}),
+          };
+        }
+
+        const newestByType = new Map<string, TimelineEvent>();
+        for (const event of batch) {
+          const existing = newestByType.get(event.type);
+          newestByType.set(event.type, existing ? preferLastValueSignal(existing, event) : event);
+        }
+        await txPutSignals(db, [...newestByType.values()]);
+
+        await txWrite(db, STORE_NAME, (store, touch) => {
+          deleteWithHeartbeat(store, batch.map((event) => event.eventId), touch);
+        });
+
         return {
-          deleted: 0,
+          deleted: batch.length,
           done: scannedToEnd,
-          deletedIds: [],
+          deletedIds: batch.map((event) => event.eventId),
           ...(resumeFrom !== undefined ? { nextBefore: resumeFrom } : {}),
         };
+      } catch (error) {
+        this.handleDbFailure(db, error);
+        return null;
       }
-
-      // Preserve the newest value per type BEFORE deleting anything, so a crash
-      // between the two steps can only leave a duplicate, never a hole.
-      //
-      // Ordering is `preferTimelineEvent`, not a bare `ts` comparison: signals
-      // recorded in the same millisecond are distinguished only by epoch/seq,
-      // and comparing `ts` alone let a stale epoch=1 legacy row overwrite the
-      // live epoch=2 value in `signals` — after which the `events` copy was
-      // deleted and the newer value was gone for good.
-      const newestByType = new Map<string, TimelineEvent>();
-      for (const event of batch) {
-        const existing = newestByType.get(event.type);
-        newestByType.set(event.type, existing ? preferLastValueSignal(existing, event) : event);
-      }
-      await txPutSignals(db, [...newestByType.values()]);
-
-      await txWrite(db, STORE_NAME, (store, touch) => {
-        deleteWithHeartbeat(store, batch.map((event) => event.eventId), touch);
-      });
-
-      return {
-        deleted: batch.length,
-        done: scannedToEnd,
-        // The caller evicts exactly these from its cache. Inferring "absent from
-        // the refreshed window means deleted" is not safe: the signals sub-read
-        // can fail independently and return an empty signal set, and a live
-        // signal can land between the read and the merge.
-        deletedIds: batch.map((event) => event.eventId),
-        ...(resumeFrom !== undefined ? { nextBefore: resumeFrom } : {}),
-      };
-    } catch (error) {
-      this.handleDbFailure(db, error);
-      return null;
-    }
+    });
   }
 
   /**
@@ -1179,7 +1167,7 @@ export class TimelineDB {
   ): Promise<boolean> {
     if (opts?.shouldAbort?.()) return false;
     const out = await withOptionalCompactLock('shared', async () => {
-      const db = await this.ensureOpen();
+      const db = await this.ensureOpen(true);
       if (!db || opts?.shouldAbort?.()) return false;
       try {
         const deleted = await runIdbTx<boolean>((resolve, reject, touch) => {
@@ -1214,7 +1202,7 @@ export class TimelineDB {
   ): Promise<{ deleted: number; done: boolean } | null> {
     if (opts?.shouldAbort?.()) return { deleted: 0, done: false };
     return withOptionalCompactLock('shared', async () => {
-      const db = await this.ensureOpen();
+      const db = await this.ensureOpen(true);
       if (!db) {
         if (opts?.shouldAbort?.()) return { deleted: 0, done: false };
         const events = this.memoryFallback.get(sessionId);
@@ -1351,6 +1339,11 @@ export class TimelineDB {
     }
 
     const work = (async (): Promise<TimelineCompactResult> => {
+      const hasLockApi = typeof navigator !== 'undefined'
+        && typeof (navigator as Navigator & { locks?: { request?: unknown } }).locks?.request === 'function';
+      if (!hasLockApi) {
+        return { compacted: false, reason: 'no_lock_api' };
+      }
       const lockedResult = await withOptionalCompactLock('exclusive', async (): Promise<TimelineCompactResult> => {
         let usageBefore = 0;
         try {
@@ -1617,6 +1610,58 @@ export class TimelineDB {
   }
 }
 
+function isTimelineValueEqual(a: unknown, b: unknown, depth: number, seen: Set<object>): boolean {
+  if (Object.is(a, b)) return true;
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false;
+  if (depth >= 32 || seen.has(a as object)) return false;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  seen.add(a as object);
+  try {
+    if (Array.isArray(a) && Array.isArray(b)) {
+      if (a.length !== b.length) return false;
+      for (let i = 0; i < a.length; i += 1) {
+        if (!isTimelineValueEqual(a[i], b[i], depth + 1, seen)) return false;
+      }
+      return true;
+    }
+    const ra = a as Record<string, unknown>;
+    const rb = b as Record<string, unknown>;
+    const ka = Object.keys(ra);
+    const kb = Object.keys(rb);
+    let ca = 0;
+    for (let i = 0; i < ka.length; i += 1) {
+      const k = ka[i]!;
+      if (ra[k] === undefined) continue;
+      ca += 1;
+      if (!isTimelineValueEqual(ra[k], rb[k], depth + 1, seen)) return false;
+    }
+    let cb = 0;
+    for (let i = 0; i < kb.length; i += 1) {
+      if (rb[kb[i]!] !== undefined) cb += 1;
+    }
+    return ca === cb;
+  } finally {
+    seen.delete(a as object);
+  }
+}
+
+function isTimelineEventRowEqual(existing: TimelineEvent, winner: TimelineEvent): boolean {
+  if (winner === existing) return true;
+  if (
+    existing.eventId !== winner.eventId
+    || existing.sessionId !== winner.sessionId
+    || existing.type !== winner.type
+    || existing.ts !== winner.ts
+    || existing.seq !== winner.seq
+    || existing.epoch !== winner.epoch
+    || existing.source !== winner.source
+    || existing.confidence !== winner.confidence
+  ) {
+    return false;
+  }
+  return isTimelineValueEqual(existing.payload, winner.payload, 0, new Set<object>());
+}
+
 function txPutEventsPreservingCompleteness(
   db: IDBDatabase,
   events: TimelineEvent[],
@@ -1629,8 +1674,11 @@ function txPutEventsPreservingCompleteness(
       getReq.onsuccess = () => {
         touch();
         const existing = getReq.result as TimelineEvent | undefined;
-        const putReq = store.put(existing ? preferTimelineEvent(existing, event) : event);
-        putReq.onsuccess = () => touch();
+        const winner = existing ? preferTimelineEvent(existing, event) : event;
+        if (!existing || !isTimelineEventRowEqual(existing, winner)) {
+          const putReq = store.put(winner);
+          putReq.onsuccess = () => touch();
+        }
       };
       getReq.onerror = () => reject(getReq.error);
     }
@@ -1663,7 +1711,7 @@ function txPutSignals(db: IDBDatabase, events: TimelineEvent[]): Promise<void> {
         touch();
         const existing = getReq.result as TimelineEvent | undefined;
         const winner = existing ? preferLastValueSignal(existing, event) : event;
-        if (!existing || winner !== existing) {
+        if (!existing || !isTimelineEventRowEqual(existing, winner)) {
           const putReq = store.put(winner);
           putReq.onsuccess = () => touch();
         }
