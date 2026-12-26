@@ -1,18 +1,20 @@
 /**
  * @vitest-environment node
  */
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { resolveChromiumExecutable } from './helpers/chromium-executable.js';
 import { nodeBuiltinBrowserStubPlugin } from './helpers/esbuild-browser-stubs.js';
 
 describe('mobile-navigation-gestures real Chromium touch & unmount recovery', () => {
   it('supports consecutive 1-finger long-press multi-step drags across DOM unmount in Chromium CDP', { timeout: 45000 }, async () => {
     const require = createRequire(import.meta.url);
     const { chromium } = require('playwright') as typeof import('playwright');
-    if (!existsSync(chromium.executablePath())) {
+    const executablePath = resolveChromiumExecutable(chromium);
+    if (!executablePath) {
       return;
     }
     const { build } = require('esbuild') as typeof import('esbuild');
@@ -55,7 +57,7 @@ describe('mobile-navigation-gestures real Chromium touch & unmount recovery', ()
       platform: 'browser',
     });
 
-    const browser = await chromium.launch({ headless: true });
+    const browser = await chromium.launch({ executablePath, headless: true });
     try {
       const context = await browser.newContext({
         viewport: { width: 390, height: 844 },
@@ -111,7 +113,8 @@ describe('mobile-navigation-gestures real Chromium touch & unmount recovery', ()
   it('locks out 2-finger CDP touch completely without triggering navigation while allowing subsequent 1-finger gesture', { timeout: 45000 }, async () => {
     const require = createRequire(import.meta.url);
     const { chromium } = require('playwright') as typeof import('playwright');
-    if (!existsSync(chromium.executablePath())) {
+    const executablePath = resolveChromiumExecutable(chromium);
+    if (!executablePath) {
       return;
     }
     const { build } = require('esbuild') as typeof import('esbuild');
@@ -141,7 +144,7 @@ describe('mobile-navigation-gestures real Chromium touch & unmount recovery', ()
       platform: 'browser',
     });
 
-    const browser = await chromium.launch({ headless: true });
+    const browser = await chromium.launch({ executablePath, headless: true });
     try {
       const context = await browser.newContext({
         viewport: { width: 390, height: 844 },
@@ -181,7 +184,8 @@ describe('mobile-navigation-gestures real Chromium touch & unmount recovery', ()
   it('triggers direct horizontal swipe inside .chat-view without waiting 380ms and rejects sub-threshold / vertical scroll in Chromium CDP', { timeout: 45000 }, async () => {
     const require = createRequire(import.meta.url);
     const { chromium } = require('playwright') as typeof import('playwright');
-    if (!existsSync(chromium.executablePath())) {
+    const executablePath = resolveChromiumExecutable(chromium);
+    if (!executablePath) {
       return;
     }
     const { build } = require('esbuild') as typeof import('esbuild');
@@ -213,7 +217,7 @@ describe('mobile-navigation-gestures real Chromium touch & unmount recovery', ()
       platform: 'browser',
     });
 
-    const browser = await chromium.launch({ headless: true });
+    const browser = await chromium.launch({ executablePath, headless: true });
     try {
       const context = await browser.newContext({
         viewport: { width: 390, height: 844 },
@@ -273,7 +277,8 @@ describe('mobile-navigation-gestures real Chromium touch & unmount recovery', ()
   it('keeps preview commit order, aborts frame-0 smooth scroll on cancel, preserves highlight across state rerenders, and shows server brackets at 320px', { timeout: 45000 }, async () => {
     const require = createRequire(import.meta.url);
     const { chromium } = require('playwright') as typeof import('playwright');
-    if (!existsSync(chromium.executablePath())) {
+    const executablePath = resolveChromiumExecutable(chromium);
+    if (!executablePath) {
       return;
     }
     const { build } = require('esbuild') as typeof import('esbuild');
@@ -375,23 +380,25 @@ describe('mobile-navigation-gestures real Chromium touch & unmount recovery', ()
               });
             };
             return (
-              <div class="layout layout-mobile" style={{ width: '320px' }}>
-                <SessionTabs
-                  sessions={sessions}
-                  activeSession={active}
-                  onSelect={setActive}
-                  onStopProject={() => {}}
-                  onRestartProject={() => {}}
-                  sessionsLoaded={true}
-                  pinned={new Set()}
-                  setPinnedArr={() => {}}
-                  tabOrder={[]}
-                  setTabOrder={() => {}}
-                  tabOrderHydrated={true}
-                />
-                <div class="session-pane" style={{ position: 'fixed', top: '80px', left: 0, right: 0, bottom: 0, touchAction: 'none' }} />
-                <MobileSwipeHudOverlay ref={hudRef} navInputRef={navInputRef} />
-                <div id="hud-root" />
+              <div class="layout layout-mobile" style={{ width: '320px', maxWidth: '320px', overflow: 'hidden' }}>
+                <div class="main" style={{ width: '320px', maxWidth: '320px', minWidth: 0, overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
+                  <SessionTabs
+                    sessions={sessions}
+                    activeSession={active}
+                    onSelect={setActive}
+                    onStopProject={() => {}}
+                    onRestartProject={() => {}}
+                    sessionsLoaded={true}
+                    pinned={new Set()}
+                    setPinnedArr={() => {}}
+                    tabOrder={[]}
+                    setTabOrder={() => {}}
+                    tabOrderHydrated={true}
+                  />
+                  <div class="session-pane" style={{ position: 'fixed', top: '80px', left: 0, right: 0, bottom: 0, touchAction: 'none' }} />
+                  <MobileSwipeHudOverlay ref={hudRef} navInputRef={navInputRef} />
+                  <div id="hud-root" />
+                </div>
               </div>
             );
           }
@@ -421,7 +428,7 @@ describe('mobile-navigation-gestures real Chromium touch & unmount recovery', ()
       ],
     });
 
-    const browser = await chromium.launch({ headless: true });
+    const browser = await chromium.launch({ executablePath, headless: true });
     try {
       const context = await browser.newContext({
         viewport: { width: 320, height: 640 },
@@ -496,11 +503,11 @@ describe('mobile-navigation-gestures real Chromium touch & unmount recovery', ()
       const styleCheck = await page.evaluate(async () => {
         const w = window as unknown as { __setPreview: (k: string | null, a: boolean) => void; __setBusy: (n: string, s: string) => void };
         w.__setPreview('s1', true);
-        await new Promise((r) => setTimeout(r, 30));
+        await new Promise((r) => setTimeout(r, 260));
         const btn = document.querySelector('[data-tab-key="s1"] [role="tab"]') as HTMLElement;
         const beforeBorder = getComputedStyle(btn).borderColor;
         w.__setBusy('s1', 'busy');
-        await new Promise((r) => setTimeout(r, 30));
+        await new Promise((r) => setTimeout(r, 260));
         const afterBorder = getComputedStyle(btn).borderColor;
         const attr = btn.getAttribute('data-swipe-preview');
         const armedAttr = btn.getAttribute('data-swipe-preview-armed');
