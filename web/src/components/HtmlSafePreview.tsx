@@ -1,7 +1,8 @@
 import { HTML_PREVIEW_SANDBOX } from '@shared/html-preview.js';
-import { useMemo } from 'preact/hooks';
+import { useEffect, useMemo, useRef } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import { createSafeHtmlPreviewDocument } from '../util/html-safe-preview.js';
+import { teardownIframeElement } from '../util/iframe-teardown.js';
 import { useFloatingPanelMinimized } from './floating-panel-context.js';
 
 interface HtmlSafePreviewProps {
@@ -25,6 +26,16 @@ export function HtmlSafePreview({ path, content, offloaded }: HtmlSafePreviewPro
   const panelMinimized = useFloatingPanelMinimized();
   const isOffloaded = Boolean(offloaded || panelMinimized);
   const result = useMemo(() => createSafeHtmlPreviewDocument(content), [content]);
+  const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const identity = typeof content === 'string' ? contentIdentity(path, content) : null;
+
+  useEffect(() => {
+    if (isOffloaded || result.status !== 'ok' || !identity) return;
+    const frame = iframeRef.current;
+    return () => {
+      teardownIframeElement(frame);
+    };
+  }, [isOffloaded, result.status, identity]);
 
   if (result.status === 'too-large') {
     return (
@@ -33,7 +44,7 @@ export function HtmlSafePreview({ path, content, offloaded }: HtmlSafePreviewPro
       </div>
     );
   }
-  if (result.status === 'unavailable' || typeof content !== 'string') {
+  if (result.status === 'unavailable' || typeof content !== 'string' || !identity) {
     return (
       <div class="fb-preview-msg fb-preview-error" role="status">
         {t('chat.html_preview_unavailable')}
@@ -52,10 +63,10 @@ export function HtmlSafePreview({ path, content, offloaded }: HtmlSafePreviewPro
     );
   }
 
-  const identity = contentIdentity(path, content);
   return (
     <iframe
       key={identity}
+      ref={iframeRef}
       class="html-safe-preview-frame"
       title={t('chat.html_preview_frame', { path })}
       sandbox={HTML_PREVIEW_SANDBOX}

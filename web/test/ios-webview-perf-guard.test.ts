@@ -13,6 +13,11 @@ const WATCH_PROJECTION_TS = readFileSync(resolve(WEB_DIR, 'src/watch-projection.
 const PASTE_OVERLAY_TS = readFileSync(resolve(WEB_DIR, 'src/hooks/useIosNativePasteOverlay.ts'), 'utf8');
 const USE_STABLE_CALLBACK_TS = readFileSync(resolve(WEB_DIR, 'src/hooks/useStableCallback.ts'), 'utf8');
 const REPO_PAGE_TSX = readFileSync(resolve(WEB_DIR, 'src/pages/RepoPage.tsx'), 'utf8');
+const OFFICE_PREVIEW_TSX = readFileSync(resolve(WEB_DIR, 'src/components/OfficePreview.tsx'), 'utf8');
+const HTML_SAFE_PREVIEW_TSX = readFileSync(resolve(WEB_DIR, 'src/components/HtmlSafePreview.tsx'), 'utf8');
+const LOCAL_WEB_PREVIEW_TSX = readFileSync(resolve(WEB_DIR, 'src/components/LocalWebPreviewPanel.tsx'), 'utf8');
+const CHAT_VIEW_TSX = readFileSync(resolve(WEB_DIR, 'src/components/ChatView.tsx'), 'utf8');
+const APP_DELEGATE_SWIFT = readFileSync(resolve(WEB_DIR, 'ios/App/App/AppDelegate.swift'), 'utf8');
 
 interface CssBlock {
   selector: string;
@@ -714,5 +719,81 @@ describe('iOS WKWebView render & animation isolation guard', () => {
     // RepoPage.tsx: hidden tab skips background CI polling
     const repoCode = stripJsComments(REPO_PAGE_TSX);
     expect(repoCode).toMatch(/document\.visibilityState\s*===\s*['"]hidden['"]\s*\)\s*return\s*;\s*silentRefreshTab\s*\(\s*['"]actions['"]\s*\)/);
+  });
+
+  it('enforces iframe teardown wiring, 1Hz ToolActivitySummary leaf isolation, strict daemon stats containment, sidebar/tab isolation, and iOS 26+ edge effect hiding', () => {
+    const blocks = parseCssBlocks(STYLES_CSS);
+
+    // 1. Preview iframe teardown wiring across all three preview hosts
+    for (const [name, src] of [
+      ['OfficePreview.tsx', OFFICE_PREVIEW_TSX],
+      ['HtmlSafePreview.tsx', HTML_SAFE_PREVIEW_TSX],
+      ['LocalWebPreviewPanel.tsx', LOCAL_WEB_PREVIEW_TSX],
+    ] as const) {
+      const code = stripJsComments(src);
+      expect(code, `${name} must import iframe-teardown`).toMatch(/from\s+['"]\.\.\/util\/iframe-teardown\.js['"]/);
+      expect(code, `${name} must invoke teardownIframeElement or teardownHostIframes`).toMatch(/\b(?:teardownIframeElement|teardownHostIframes)\s*\(/);
+    }
+    const officeCode = stripJsComments(OFFICE_PREVIEW_TSX);
+    const destroyIdx = officeCode.indexOf('editorInstanceRef.current.destroyEditor();');
+    expect(destroyIdx).toBeGreaterThan(-1);
+    expect(officeCode.slice(Math.max(0, destroyIdx - 160), destroyIdx)).toContain('teardownHostIframes(slotRootRef.current)');
+
+    // 2. ToolActivitySummary 1Hz ticker leaf isolation + .chat-tool-activity-time strict containment
+    const chatCode = stripJsComments(CHAT_VIEW_TSX);
+    const summaryStart = chatCode.indexOf('function ToolActivitySummary(');
+    const summaryEnd = chatCode.indexOf('function ToolCallGroup(', summaryStart);
+    expect(summaryStart).toBeGreaterThan(-1);
+    expect(summaryEnd).toBeGreaterThan(summaryStart);
+    const summaryBody = chatCode.slice(summaryStart, summaryEnd);
+    expect(summaryBody).not.toMatch(/\buseNowTicker\s*\(/);
+    expect(summaryBody).toContain('<LiveToolActivityDuration');
+    expect(chatCode).toMatch(/function\s+LiveToolActivityDuration\s*\([\s\S]*?useNowTicker\s*\(\s*visible\s*&&\s*running\s*\)/);
+
+    const toolTimeBodies = findRuleBodies(blocks, '.chat-tool-activity-time');
+    expect(getDeclarationValues(toolTimeBodies, 'contain').some(isStrictContain)).toBe(true);
+    expect(getDeclarationValues(toolTimeBodies, 'transform').some((v) => /translateZ\s*\(\s*0(?:px)?\s*\)|translate3d\s*\(/i.test(v))).toBe(true);
+    expect(getDeclarationValues(toolTimeBodies, 'font-variant-numeric').some((v) => /\btabular-nums\b/i.test(v))).toBe(true);
+    expect(getDeclarationValues(toolTimeBodies, 'width').some((v) => (parseLengthInEm(v) ?? 0) >= 4.5)).toBe(true);
+    expect(getDeclarationValues(toolTimeBodies, 'height').some((v) => (parseLengthInEm(v) ?? 0) >= 1.1)).toBe(true);
+
+    // 3. .daemon-stats-inline strict containment (with responsive explicit sizing)
+    const daemonStatsBodies = findRuleBodies(blocks, '.daemon-stats-inline');
+    expect(getDeclarationValues(daemonStatsBodies, 'contain').some(isStrictContain)).toBe(true);
+    expect(getDeclarationValues(daemonStatsBodies, 'transform').some((v) => /translateZ\s*\(\s*0(?:px)?\s*\)|translate3d\s*\(/i.test(v))).toBe(true);
+    expect(getDeclarationValues(daemonStatsBodies, 'font-variant-numeric').some((v) => /\btabular-nums\b/i.test(v))).toBe(true);
+    expect(getDeclarationValues(daemonStatsBodies, 'width').length).toBeGreaterThan(0);
+    expect(getDeclarationValues(daemonStatsBodies, 'height').length).toBeGreaterThan(0);
+
+    // 4. Sidebar / tab-bar / global task mode compositor isolation (without paint-clipping panel shadow)
+    const overlayBodies = findRuleBodies(blocks, '.mobile-sidebar-overlay');
+    expect(getDeclarationValues(overlayBodies, 'contain').some(isStrictContain)).toBe(true);
+    expect(getDeclarationValues(overlayBodies, 'isolation').some((v) => /\bisolate\b/i.test(v))).toBe(true);
+
+    const panelBodies = findRuleBodies(blocks, '.mobile-sidebar-panel');
+    expect(getDeclarationValues(panelBodies, 'contain').some((v) => /\blayout\b/i.test(v) && /\bstyle\b/i.test(v) && !/\bpaint\b/i.test(v) && !/\bstrict\b/i.test(v))).toBe(true);
+    expect(getDeclarationValues(panelBodies, 'isolation').some((v) => /\bisolate\b/i.test(v))).toBe(true);
+
+    for (const sel of ['.mobile-sidebar-body', '.sidebar-pinned-panel']) {
+      const bodies = findRuleBodies(blocks, sel);
+      expect(getDeclarationValues(bodies, 'contain').some((v) => /\blayout\b/i.test(v) && /\bstyle\b/i.test(v) && /\bpaint\b/i.test(v))).toBe(true);
+      expect(getDeclarationValues(bodies, 'isolation').some((v) => /\bisolate\b/i.test(v))).toBe(true);
+    }
+
+    const busyBodies = findRuleBodies(blocks, '.tab.busy');
+    expect(getDeclarationValues(busyBodies, 'isolation').some((v) => /\bisolate\b/i.test(v))).toBe(true);
+    expect(getDeclarationValues(busyBodies, 'contain').some((v) => /\blayout\b/i.test(v) && /\bstyle\b/i.test(v))).toBe(true);
+
+    const taskBtnAfterBodies = findRuleBodies(blocks, '.global-task-mode-entry-btn::after');
+    expect(getDeclarationValues(taskBtnAfterBodies, 'transform').some((v) => /translateZ\s*\(\s*0(?:px)?\s*\)|translate3d\s*\(/i.test(v))).toBe(true);
+
+    // 5. iOS 26+ outer WKWebView.scrollView edge effects hidden under compile/runtime guards
+    expect(APP_DELEGATE_SWIFT).toContain('#if compiler(>=6.2)');
+    expect(APP_DELEGATE_SWIFT).toContain('if #available(iOS 26.0, *)');
+    expect(APP_DELEGATE_SWIFT).toContain('scrollView.topEdgeEffect.isHidden = true');
+    expect(APP_DELEGATE_SWIFT).toContain('scrollView.bottomEdgeEffect.isHidden = true');
+    expect(APP_DELEGATE_SWIFT).toContain('scrollView.leftEdgeEffect.isHidden = true');
+    expect(APP_DELEGATE_SWIFT).toContain('scrollView.rightEdgeEffect.isHidden = true');
+    expect(APP_DELEGATE_SWIFT).toContain('guard Self.shouldLockOuterWebViewScroll(isMacDesktop: Self.currentMacHostFlags().isMacDesktop) else');
   });
 });

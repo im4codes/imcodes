@@ -10149,6 +10149,8 @@ function ToolActivityPeek({
   running,
   failed,
   duration,
+  startedAt,
+  visible = true,
   startTime,
   chatContainerRect,
   chatFontSize,
@@ -10163,6 +10165,8 @@ function ToolActivityPeek({
   running: boolean;
   failed: boolean;
   duration: string | null;
+  startedAt?: number | null;
+  visible?: boolean;
   startTime?: string | null;
   chatContainerRect?: DOMRect | null;
   chatFontSize?: string;
@@ -10236,7 +10240,17 @@ function ToolActivityPeek({
         <span class="chat-tool-peek-tool">{toolName}</span>
         <span class="chat-tool-peek-status">{status}</span>
         {startTime && <span class="chat-tool-peek-start-time">{startTime}</span>}
-        {duration && <span class="chat-tool-peek-duration">{duration}</span>}
+        {running && startedAt != null ? (
+          <LiveToolActivityDuration
+            startedAt={startedAt}
+            fallbackDurationMs={null}
+            running
+            visible={visible}
+            className="chat-tool-peek-duration"
+          />
+        ) : (
+          duration && <span class="chat-tool-peek-duration">{duration}</span>
+        )}
       </div>
       <div class="chat-tool-peek-body">
         <div class="chat-tool-peek-section">
@@ -10259,6 +10273,35 @@ function ToolActivityPeek({
       </div>
     </div>
   ), document.body);
+}
+
+/** Isolated 1Hz elapsed-time leaf so running tool timers never re-render ToolActivitySummary. */
+function LiveToolActivityDuration({
+  startedAt,
+  fallbackDurationMs,
+  running,
+  visible,
+  className,
+  ariaHidden,
+}: {
+  startedAt: number | null;
+  fallbackDurationMs: number | null;
+  running: boolean;
+  visible: boolean;
+  className: string;
+  ariaHidden?: boolean;
+}) {
+  const nowMs = useNowTicker(visible && running);
+  const durationMs = running && startedAt !== null
+    ? Math.max(0, nowMs - startedAt)
+    : fallbackDurationMs;
+  if (durationMs === null) return null;
+  return (
+    <span
+      class={`${className}${running ? ' is-running' : ''}`}
+      {...(ariaHidden ? { 'aria-hidden': 'true' } : {})}
+    >{formatToolDuration(durationMs)}</span>
+  );
 }
 
 /** One-line live tool telemetry for Simple view; expands details on demand. */
@@ -10312,14 +10355,13 @@ function ToolActivitySummary({
   if (peekIdRef.current === null) peekIdRef.current = `chat-tool-peek-${++toolPeekIdCounter}`;
   const peekId = peekIdRef.current;
   const counts = getToolActivityCounts(events);
-  // Tick only while something is actually running: a settled group must not keep
-  // a timer alive, and the shared ticker stops once its last listener leaves.
-  const nowMs = useNowTicker(visible && counts.running > 0);
-  const last = getLastToolActivity(events, nowMs);
+  // Keep 1Hz elapsed ticking isolated inside <LiveToolActivityDuration /> so
+  // the summary card, stats, and sibling role="status" node never re-render at 1Hz.
+  const last = getLastToolActivity(events, Date.now());
   // A completed group stops its elapsed ticker. Calendar labels must still
   // use the current day whenever rendering again (e.g. opening a peek tomorrow).
   const lastStartTime = last?.startedAt != null ? formatChatDateTime(last.startedAt, Date.now(), locale) : null;
-  const lastDuration = last?.durationMs != null ? formatToolDuration(last.durationMs) : null;
+  const lastDuration = last && !last.running && last.durationMs != null ? formatToolDuration(last.durationMs) : null;
   // Same one-line preview the full row shows, so this reads as a miniature of it
   // rather than a different rendering of the same data.
   const lastInput = last ? splitToolFoldPreview(toolFoldDisplayText(last.toolInput, false)).firstLine : null;
@@ -10411,11 +10453,15 @@ function ToolActivitySummary({
         </span>
       )}
       {lastStartTime && <span class="chat-tool-activity-start-time" aria-hidden="true">{lastStartTime}</span>}
-      {lastDuration && (
-        <span
-          class={`chat-tool-activity-time${last?.running ? ' is-running' : ''}`}
-          aria-hidden="true"
-        >{lastDuration}</span>
+      {last && (last.durationMs !== null || (last.running && last.startedAt !== null)) && (
+        <LiveToolActivityDuration
+          startedAt={last.startedAt}
+          fallbackDurationMs={last.durationMs}
+          running={last.running}
+          visible={visible}
+          className="chat-tool-activity-time"
+          ariaHidden
+        />
       )}
       <span class="chat-tool-activity-rail" aria-hidden="true">
         {counts.completed > 0 && (
@@ -10483,6 +10529,8 @@ function ToolActivitySummary({
           failed={last.failed}
           startTime={lastStartTime}
           duration={lastDuration}
+          startedAt={last.startedAt}
+          visible={visible}
           chatContainerRect={chatContainerRect}
           chatFontSize={chatFontSize}
           chatFontFamily={chatFontFamily}

@@ -1309,4 +1309,54 @@ describe('ChatView compact tool activity', () => {
       vi.useRealTimers();
     }
   });
+
+  it('ticks running tool elapsed duration strictly inside LiveToolActivityDuration without mutating or re-rendering ToolActivitySummary siblings', async () => {
+    vi.useFakeTimers();
+    try {
+      const startTs = new Date(2026, 10, 14, 12, 30, 0).getTime();
+      vi.setSystemTime(startTs + 10_000);
+      const runningCall = {
+        ...makeEvent('live-tick-call', 'tool.call', { tool: 'Bash', input: { command: 'sleep 5' } }, 1),
+        ts: startTs,
+      };
+      const { container } = render(<ChatView events={[runningCall]} loading={false} />);
+      const wrap = container.querySelector('.chat-tool-activity-wrap')!;
+      const timeEl = container.querySelector('.chat-tool-activity-time')!;
+      const liveRegion = container.querySelector('.chat-tool-activity-live')!;
+      const statEl = container.querySelector('.chat-tool-activity-stat')!;
+      expect(timeEl.textContent).toBe('10s');
+
+      const mutations: MutationRecord[] = [];
+      const observer = new MutationObserver((records) => {
+        mutations.push(...records);
+      });
+      // Let initial mount/settle timers flush, then observe strictly during 1Hz ticks.
+      await act(async () => {
+        vi.advanceTimersByTime(2_000);
+      });
+      expect(timeEl.textContent).toBe('12s');
+      observer.observe(wrap, { childList: true, characterData: true, attributes: true, subtree: true });
+      observer.takeRecords();
+
+      await act(async () => {
+        vi.advanceTimersByTime(3_000);
+      });
+
+      const drained = observer.takeRecords();
+      observer.disconnect();
+      const allMutations = [...mutations, ...drained];
+
+      expect(timeEl.textContent).toBe('15s');
+      expect(allMutations.length).toBeGreaterThan(0);
+      // Every mutation during 1Hz ticks must be contained inside .chat-tool-activity-time.
+      for (const rec of allMutations) {
+        const owner = rec.target.nodeType === Node.TEXT_NODE ? rec.target.parentElement : rec.target;
+        expect(owner === timeEl || timeEl.contains(owner), `${rec.type} target=${rec.target.nodeName} parent=${rec.target.parentElement?.className ?? ''} text=${rec.target.textContent ?? ''}`).toBe(true);
+      }
+      expect(container.querySelector('.chat-tool-activity-live')).toBe(liveRegion);
+      expect(container.querySelector('.chat-tool-activity-stat')).toBe(statEl);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

@@ -4815,7 +4815,7 @@ describe('styles.css regression contracts', () => {
 
   it('isolates daemon-stats-inline and shrinks shortcut-btn-auto-active::before to an adaptive centered square covering all button corners', async () => {
     const inlineStatsRule = cssWithoutComments.match(/\.daemon-stats-inline\s*\{[^}]*\}/)?.[0] ?? '';
-    expect(inlineStatsRule).toMatch(/contain:\s*layout\s+style\s+paint/);
+    expect(inlineStatsRule).toMatch(/contain:\s*strict/);
     expect(inlineStatsRule).toMatch(/transform:\s*translateZ\(0\)/);
 
     const orbitBeforeRule = cssWithoutComments.match(/\.shortcut-btn-auto-active::before\s*\{[^}]*\}/)?.[0] ?? '';

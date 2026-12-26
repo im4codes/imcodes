@@ -518,6 +518,10 @@ html.native-ios-mac .chat-dl-btn {
 .tab.brain.active { color: #ffffff; text-shadow: 0 0 12px rgba(192,132,252,0.42); background: linear-gradient(180deg, rgba(167,139,250,0.34) 0%, rgba(109,40,217,0.24) 40%, rgba(16,20,44,0.98) 100%); border-color: rgba(192,132,252,0.86); border-bottom-color: #a78bfa; border-bottom-width: 2px; --tab-active-crown: inset 0 2px 0 rgba(221,214,254,0.95), var(--tab-pinned-edge, 0 0 0 transparent), 0 -2px 14px rgba(167,139,250,0.26); --tab-active-inner: inset 0 8px 16px rgba(167,139,250,0.16); box-shadow: var(--tab-active-crown), var(--tab-active-inner); }
 .tab.brain.active::before { background: linear-gradient(90deg, var(--chrome-accent-3), var(--chrome-accent)); box-shadow: 0 0 10px rgba(167,139,250,0.78); }
 @media (pointer: coarse) { .tab { -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; touch-action: pan-x; } }
+.tab.busy {
+  isolation: isolate;
+  contain: layout style;
+}
 .tab.busy::after {
   content: '';
   position: absolute;
@@ -9679,9 +9683,9 @@ html.pro-unlocked .login-brand-logo {
 }
 
 /* Mobile sidebar overlay — always mounted, shown/hidden via .open class */
-.mobile-sidebar-overlay { position: fixed; inset: 0; width: var(--imcodes-ui-vw, 100%); height: var(--vvh, var(--imcodes-ui-dvh)); overflow: hidden; z-index: var(--mobile-fullscreen-window-z); background: rgba(0,0,0,0); pointer-events: none; visibility: hidden; transition: background 0.25s ease, visibility 0s linear 0.25s; }
+.mobile-sidebar-overlay { position: fixed; inset: 0; width: var(--imcodes-ui-vw, 100%); height: var(--vvh, var(--imcodes-ui-dvh)); overflow: hidden; z-index: var(--mobile-fullscreen-window-z); background: rgba(0,0,0,0); pointer-events: none; visibility: hidden; contain: strict; isolation: isolate; transition: background 0.25s ease, visibility 0s linear 0.25s; }
 .mobile-sidebar-overlay.open { pointer-events: auto; background: rgba(0,0,0,0.5); visibility: visible; transition: background 0.25s ease, visibility 0s; }
-.mobile-sidebar-panel { position: absolute; top: 0; left: 0; width: 88%; max-width: calc(360px / var(--imcodes-ui-zoom-shrink, 1)); height: var(--vvh, var(--imcodes-ui-dvh)); overflow: hidden; visibility: hidden; box-shadow: none; padding-left: var(--sal); background: linear-gradient(180deg, rgba(16, 20, 26, 0.98) 0%, rgba(8, 11, 16, 0.99) 100%); border-right: 1px solid rgba(255, 255, 255, 0.11); display: flex; flex-direction: column; transform: translateX(-100%); transition: transform 0.25s cubic-bezier(0.4,0,0.2,1), visibility 0s linear 0.25s; }
+.mobile-sidebar-panel { position: absolute; top: 0; left: 0; width: 88%; max-width: calc(360px / var(--imcodes-ui-zoom-shrink, 1)); height: var(--vvh, var(--imcodes-ui-dvh)); overflow: hidden; visibility: hidden; box-shadow: none; padding-left: var(--sal); background: linear-gradient(180deg, rgba(16, 20, 26, 0.98) 0%, rgba(8, 11, 16, 0.99) 100%); border-right: 1px solid rgba(255, 255, 255, 0.11); display: flex; flex-direction: column; contain: layout style; isolation: isolate; transform: translateX(-100%); transition: transform 0.25s cubic-bezier(0.4,0,0.2,1), visibility 0s linear 0.25s; }
 .layout-mobile-expanded .mobile-sidebar-panel { width: min(calc(340px / var(--imcodes-ui-zoom-shrink, 1)), calc(44vw / var(--imcodes-ui-zoom-shrink, 1))); max-width: calc(360px / var(--imcodes-ui-zoom-shrink, 1)); }
 .mobile-sidebar-overlay.open .mobile-sidebar-panel { transform: translateX(0); visibility: visible; box-shadow: 8px 0 28px rgba(0,0,0,0.48); transition: transform 0.25s cubic-bezier(0.4,0,0.2,1), visibility 0s; }
 .mobile-sidebar-overlay:not(.open) .mobile-sidebar-panel * { animation-play-state: paused; }
@@ -9694,7 +9698,7 @@ html.pro-unlocked .login-brand-logo {
 .sidebar-brand-group { display: inline-flex; align-items: center; gap: 6px; min-width: 0; flex-shrink: 0; white-space: nowrap; }
 .mobile-sidebar-close { background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.12); border-radius: 7px; color: #94a3b8; font-size: 18px; cursor: pointer; padding: 4px; line-height: 1; }
 .mobile-sidebar-close:active { color: #f8fafc; border-color: rgba(255,255,255,0.26); background: rgba(255,255,255,0.14); }
-.mobile-sidebar-body { flex: 1; overflow-y: auto; overscroll-behavior-y: contain; min-height: 0; scrollbar-width: thin; scrollbar-color: rgba(255,255,255,0.22) transparent; scroll-behavior: smooth; }
+.mobile-sidebar-body { flex: 1; overflow-y: auto; overscroll-behavior-y: contain; min-height: 0; scrollbar-width: thin; scrollbar-color: rgba(255,255,255,0.22) transparent; scroll-behavior: smooth; contain: layout style paint; isolation: isolate; }
 .mobile-sidebar-footer { flex-shrink: 0; padding: 8px 14px; border-top: 1px solid rgba(255,255,255,0.09); background: rgba(255,255,255,0.025); }
 .mobile-sidebar-daemon-status { display: flex; min-width: 0; align-items: center; gap: 6px; margin-bottom: 4px; color: #64748b; font-size: 11px; }
 .mobile-sidebar-daemon-status > :first-child { min-width: 0; overflow-wrap: anywhere; }
@@ -12296,12 +12300,21 @@ html.pro-unlocked .login-brand-logo {
   line-height: 1;
 }
 .chat-tool-activity-time {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
   flex: 0 0 auto;
+  box-sizing: border-box;
+  width: 5.2em;
+  height: 1.25em;
+  overflow: hidden;
   color: #7dd3fc;
   font-variant-numeric: tabular-nums;
   letter-spacing: 0.02em;
   font-size: 10px;
   line-height: 1;
+  contain: strict;
+  transform: translateZ(0);
 }
 /* A running timer changes every second; tabular figures above stop the chip
    from twitching as digit widths change. */
@@ -13189,7 +13202,9 @@ html.mobile-nav-gesture-active .chat-view {
 .subcard-size-input { width: 56px; background: rgba(12, 16, 22, 0.88); border: 1px solid rgba(255, 255, 255, 0.14); border-radius: 4px; color: #e2e8f0; padding: 2px 6px; font-size: 12px; font-family: inherit; outline: none; }
 .subcard-size-input:focus { border-color: #3b82f6; }
 .subcard-toolbar-label { font-size: 11px; color: #64748b; }
-.daemon-stats-inline { font-size: 11px; margin-left: 8px; white-space: nowrap; font-variant-numeric: tabular-nums; contain: layout style paint; transform: translateZ(0); }
+.daemon-stats-inline { display: inline-flex; align-items: center; box-sizing: border-box; width: min(calc(var(--imcodes-ui-vw, 100vw) * 0.72), 48em); height: 2.1em; overflow: hidden; font-size: 11px; margin-left: 8px; white-space: nowrap; font-variant-numeric: tabular-nums; contain: strict; transform: translateZ(0); }
+.daemon-stats-inline.daemon-stats-compact { width: min(calc(var(--imcodes-ui-vw, 100vw) * 0.72), 42em); height: 2.25em; }
+.daemon-stats-inline.daemon-stats-mobile { width: min(calc(var(--imcodes-ui-vw, 100vw) - 92px), 26em); height: 2.35em; }
 .daemon-stats-inline-tech {
   display: inline-flex;
   align-items: center;
@@ -13278,6 +13293,7 @@ html.mobile-nav-gesture-active .chat-view {
   .daemon-local-clock-digit { animation: none; }
 }
 @media (max-width: 640px) {
+  .daemon-stats-inline { width: min(calc(var(--imcodes-ui-vw, 100vw) - 92px), 26em); height: 2.35em; }
   .daemon-stats-inline-tech { max-width: calc(var(--imcodes-ui-vw, 100vw) - 92px); padding: 2px 5px; gap: 2px; }
   .daemon-stats-mobile .daemon-stat-version { max-width: 76px; overflow: hidden; text-overflow: ellipsis; }
   .daemon-stats-mobile .daemon-local-clock { width: 5.6em; max-width: 5.6em; overflow: hidden; }
@@ -16511,7 +16527,7 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
 .sidebar-drop-zone { position: absolute; inset: 0; border: 2px dashed rgba(255,255,255,0.42); border-radius: 10px; display: flex; align-items: center; justify-content: center; color: #f8fafc; font-size: 13px; font-weight: 600; background: rgba(255,255,255,0.08); pointer-events: none; z-index: 100; margin: 4px; box-shadow: inset 0 0 24px rgba(255,255,255,0.08), 0 0 20px rgba(0,0,0,0.24); }
 
 /* Individual pinned panel container */
-.sidebar-pinned-panel { display: flex; flex-direction: column; border-top: 1px solid rgba(255,255,255,0.12); background: linear-gradient(180deg, rgba(20,24,31,0.94), rgba(10,14,20,0.96)); position: relative; overflow: hidden; flex-shrink: 0; min-height: 100px; box-shadow: inset 0 1px 0 rgba(255,255,255,0.07), 0 -1px 0 rgba(0,0,0,0.22); }
+.sidebar-pinned-panel { display: flex; flex-direction: column; border-top: 1px solid rgba(255,255,255,0.12); background: linear-gradient(180deg, rgba(20,24,31,0.94), rgba(10,14,20,0.96)); position: relative; overflow: hidden; flex-shrink: 0; min-height: 100px; box-shadow: inset 0 1px 0 rgba(255,255,255,0.07), 0 -1px 0 rgba(0,0,0,0.22); contain: layout style paint; isolation: isolate; }
 
 /* Panel header: title + unpin button */
 .sidebar-pinned-header { display: flex; align-items: center; justify-content: space-between; padding: 4px 8px; background: linear-gradient(180deg, rgba(255,255,255,0.065), rgba(255,255,255,0.025)); border-bottom: 1px solid rgba(255,255,255,0.09); flex-shrink: 0; min-height: 28px; gap: 4px; box-shadow: inset 0 1px 0 rgba(255,255,255,0.08); }
@@ -35588,6 +35604,7 @@ html.native-ios-mac .global-task-mode-entry-btn::after {
   box-shadow: 0 0 13px rgba(45, 212, 191, 0.46), inset 0 1px 0 rgba(167, 243, 208, 0.22);
   pointer-events: none;
   contain: layout style;
+  transform: translateZ(0);
   will-change: opacity;
   animation: global-task-mode-breathe 3s ease-in-out infinite;
 }

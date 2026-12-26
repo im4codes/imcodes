@@ -19,6 +19,7 @@ import {
   type OpenedLocalTcpTunnel,
 } from '../local-tcp-tunnel.js';
 import { useLocalPreviewInputHistory } from '../hooks/useLocalPreviewInputHistory.js';
+import { teardownIframeElement } from '../util/iframe-teardown.js';
 import { useFloatingPanelMinimized } from './floating-panel-context.js';
 
 interface Props {
@@ -220,6 +221,15 @@ export function LocalWebPreviewPanel({ serverId, port, path, launchToken, onDraf
       setIframeLoaded(false);
     }
   }, [isOffloaded]);
+
+  const activeTunnelId = preview?.tunnelId ?? null;
+  useEffect(() => {
+    if (!activeTunnelId || isOffloaded) return;
+    const frame = iframeRef.current;
+    return () => {
+      teardownIframeElement(frame);
+    };
+  }, [activeTunnelId, reloadNonce, isOffloaded]);
 
   useEffect(() => {
     if (port === undefined) return;

@@ -29,6 +29,7 @@ import { useCloudDocsZoomGuardRef } from '../hooks/useCloudDocsZoomGuardRef.js';
 import { HTML_PREVIEW_SANDBOX } from '@shared/html-preview.js';
 import { normalizeOnlyOfficeClientEditorConfig } from '@shared/onlyoffice-service.js';
 import { createSafeHtmlPreviewDocument } from '../util/html-safe-preview.js';
+import { teardownHostIframes, teardownIframeElement } from '../util/iframe-teardown.js';
 import { useFloatingPanelMinimized } from './floating-panel-context.js';
 
 export { loadOnlyOfficeScript };
@@ -437,6 +438,15 @@ function normalizeDocxRasterImageSrc(src: string): string {
 function DocxPreview({ data, offloaded }: { data: ArrayBuffer; offloaded?: boolean }) {
   const [srcDoc, setSrcDoc] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const iframeRef = useRef<HTMLIFrameElement | null>(null);
+
+  useEffect(() => {
+    if (offloaded || !srcDoc) return;
+    const frame = iframeRef.current;
+    return () => {
+      teardownIframeElement(frame);
+    };
+  }, [offloaded, srcDoc]);
 
   useEffect(() => {
     let cancelled = false;
@@ -503,6 +513,7 @@ function DocxPreview({ data, offloaded }: { data: ArrayBuffer; offloaded?: boole
   }
   return (
     <iframe
+      ref={iframeRef}
       data-testid="docx-preview-frame"
       title="DOCX Preview"
       sandbox={HTML_PREVIEW_SANDBOX}
@@ -1528,6 +1539,7 @@ function OnlyOfficeEditorSlot({
       clearLoadTimer();
       window.removeEventListener('message', onWindowMessage);
       iframeEl?.removeEventListener('load', onIframeLoad);
+      teardownIframeElement(iframeEl);
       if (isActiveRef.current) {
         saveCollaboraOnReleaseRef.current = null;
       }
@@ -1778,6 +1790,7 @@ function OnlyOfficeEditorSlot({
           throw new Error('DocsAPI.DocEditor is unavailable');
         }
         if (editorInstanceRef.current?.destroyEditor) {
+          teardownHostIframes(slotRootRef.current);
           try { editorInstanceRef.current.destroyEditor(); } catch { /* ignore */ }
           editorInstanceRef.current = null;
         }
@@ -1883,6 +1896,7 @@ function OnlyOfficeEditorSlot({
         );
         createdInstance = instance;
         if (cancelled || disposed || editorGenerationRef.current !== generation) {
+          teardownHostIframes(slotRootRef.current);
           if (instance?.destroyEditor) {
             try { instance.destroyEditor(); } catch { /* ignore */ }
           }
@@ -1920,6 +1934,7 @@ function OnlyOfficeEditorSlot({
         resolve({ applied: false, reason: 'editor_disposed' });
       }
       pendingOoLiveOpsRef.current.clear();
+      teardownHostIframes(slotRootRef.current);
       if (editorInstanceRef.current?.destroyEditor) {
         try { editorInstanceRef.current.destroyEditor(); } catch { /* ignore */ }
         editorInstanceRef.current = null;
