@@ -12908,6 +12908,14 @@ export class WsBridge {
     const nonBlocking = askKind === 'mcp_fallback'
       || isNonBlockingAskQuestion({ type, payload })
       || (type === 'ask.question' && isCodexAsyncQuestionId(toolUseId));
+    const encodedEventId = encodeAskQuestionEventIdFields(eventId);
+    const resolvedMatch = this.findResolvedAskQuestionMatch(sessionName, {
+      ...(toolUseId ? { toolUseId } : {}),
+      ...(eventId ? { eventId } : {}),
+      ...(encodedEventId.questionEventIdHash
+        ? { questionEventIdHash: encodedEventId.questionEventIdHash }
+        : {}),
+    });
     sessionMap.set(trackKey, {
       askKind,
       ...(toolUseId ? { toolUseId } : {}),
@@ -12926,7 +12934,26 @@ export class WsBridge {
       if (oldestSession === undefined) break;
       this.knownAskQuestionsBySession.delete(oldestSession);
     }
-    this.resolvedAskQuestions.delete(`${sessionName}\0${trackKey}`);
+    if (resolvedMatch) {
+      const mergedToolUseId = toolUseId ?? resolvedMatch.entry.item.toolUseId;
+      const mergedEventId = eventId ?? resolvedMatch.entry.item.eventId;
+      const mergedEncoded = encodeAskQuestionEventIdFields(mergedEventId);
+      const mergedHash = resolvedMatch.entry.item.questionEventIdHash ?? mergedEncoded.questionEventIdHash;
+      const canonicalCacheKey = `${sessionName}\0${trackKey}`;
+      if (resolvedMatch.cacheKey !== canonicalCacheKey) {
+        this.resolvedAskQuestions.delete(resolvedMatch.cacheKey);
+      }
+      this.resolvedAskQuestions.delete(canonicalCacheKey);
+      this.resolvedAskQuestions.set(canonicalCacheKey, {
+        item: {
+          ...resolvedMatch.entry.item,
+          ...(mergedToolUseId ? { toolUseId: mergedToolUseId } : {}),
+          ...(mergedEventId ? { eventId: mergedEventId } : {}),
+          ...(mergedHash ? { questionEventIdHash: mergedHash } : {}),
+        },
+        incognito: resolvedMatch.entry.incognito,
+      });
+    }
   }
 
   private resolveAskQuestionFromTimelineEvent(
@@ -14625,41 +14652,51 @@ export class WsBridge {
               ? sliceUtf16Safe(rawAskTitle.trim(), MAX_LIVE_ACTIVITY_PENDING_ASK_TITLE_LENGTH)
               : undefined;
             const waitToken = this.resolveAskQuestionWaitToken(rawEvent, payload);
-            const isNonBlocking = isNonBlockingAskQuestion({ type: 'ask.question', payload })
-              || isCodexAsyncQuestionId(askToolUseId);
-            this.pendingLiveActivityQuestions.set(sessionId, {
-              sessionName: sessionId,
-              ...(header ? { header } : {}),
-              ...(questionBody ? { question: questionBody } : {}),
-              ...(suppressedAuto ? { suppressedAuto: true } : {}),
+            const encodedAskEventId = encodeAskQuestionEventIdFields(askEventId);
+            const isAlreadyResolved = this.isAskQuestionAlreadyResolved(sessionId, {
               ...(askToolUseId ? { toolUseId: askToolUseId } : {}),
-              ...(!suppressedAuto && approvalToolUseId ? { approvalToolUseId } : {}),
               ...(askEventId ? { eventId: askEventId } : {}),
-              ...(eventTs !== undefined && Number.isFinite(eventTs) ? { eventTs } : {}),
-              ...(isNonBlocking ? { nonBlocking: true } : {}),
-              ...(recommendedAnswer ? { recommendedAnswer } : {}),
-              ...(recommendedLabel ? { recommendedLabel } : {}),
-              ...(askTitle ? { title: askTitle } : {}),
-              waitToken,
-              updatedAt: Date.now(),
+              ...(encodedAskEventId.questionEventIdHash
+                ? { questionEventIdHash: encodedAskEventId.questionEventIdHash }
+                : {}),
             });
-            while (this.pendingLiveActivityQuestions.size > 256) {
-              const oldest = this.pendingLiveActivityQuestions.keys().next().value;
-              if (oldest === undefined) break;
-              this.pendingLiveActivityQuestions.delete(oldest);
-            }
-            if (!suppressedAuto) {
-              recordPendingLiveActivityWait(this.serverId, sessionId, {
+            if (!isAlreadyResolved) {
+              const isNonBlocking = isNonBlockingAskQuestion({ type: 'ask.question', payload })
+                || isCodexAsyncQuestionId(askToolUseId);
+              this.pendingLiveActivityQuestions.set(sessionId, {
+                sessionName: sessionId,
                 ...(header ? { header } : {}),
                 ...(questionBody ? { question: questionBody } : {}),
+                ...(suppressedAuto ? { suppressedAuto: true } : {}),
                 ...(askToolUseId ? { toolUseId: askToolUseId } : {}),
-                ...(approvalToolUseId ? { approvalToolUseId } : {}),
+                ...(!suppressedAuto && approvalToolUseId ? { approvalToolUseId } : {}),
                 ...(askEventId ? { eventId: askEventId } : {}),
+                ...(eventTs !== undefined && Number.isFinite(eventTs) ? { eventTs } : {}),
+                ...(isNonBlocking ? { nonBlocking: true } : {}),
                 ...(recommendedAnswer ? { recommendedAnswer } : {}),
                 ...(recommendedLabel ? { recommendedLabel } : {}),
                 ...(askTitle ? { title: askTitle } : {}),
                 waitToken,
+                updatedAt: Date.now(),
               });
+              while (this.pendingLiveActivityQuestions.size > 256) {
+                const oldest = this.pendingLiveActivityQuestions.keys().next().value;
+                if (oldest === undefined) break;
+                this.pendingLiveActivityQuestions.delete(oldest);
+              }
+              if (!suppressedAuto) {
+                recordPendingLiveActivityWait(this.serverId, sessionId, {
+                  ...(header ? { header } : {}),
+                  ...(questionBody ? { question: questionBody } : {}),
+                  ...(askToolUseId ? { toolUseId: askToolUseId } : {}),
+                  ...(approvalToolUseId ? { approvalToolUseId } : {}),
+                  ...(askEventId ? { eventId: askEventId } : {}),
+                  ...(recommendedAnswer ? { recommendedAnswer } : {}),
+                  ...(recommendedLabel ? { recommendedLabel } : {}),
+                  ...(askTitle ? { title: askTitle } : {}),
+                  waitToken,
+                });
+              }
             }
           }
         }

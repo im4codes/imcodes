@@ -1389,36 +1389,122 @@ describe('WsBridge cross-device ask.question resolution sync', () => {
       });
       await vi.waitFor(() => expect(silentPushSpy).toHaveBeenCalledTimes(2));
 
-      // P0 #3c: out-of-order eventId-only explicit answer arriving before ask.question must prevent duplicate ordinary resolution.
+      // P0 #3c: out-of-order explicit answers (eventId-only, toolUseId-only, and dual-ID) arriving before ask.question
+      // must keep original answer, avoid duplicate ordinary resolution, and leave zero Live Activity waits.
+      // Positive control: a genuinely new ask with the same toolUseId but a DIFFERENT eventId must still register & resolve.
+      const oooCases: Array<{
+        label: string;
+        sessionName: string;
+        toolUseId: string;
+        eventId: string;
+        replyPayload: Record<string, unknown>;
+      }> = [
+        {
+          label: 'eventId-only',
+          sessionName: 'deck_ooo_event',
+          toolUseId: 'toolu_ooo_evt',
+          eventId: 'evt-ooo-evt',
+          replyPayload: { text: 'ooo original', askQuestionEventId: 'evt-ooo-evt' },
+        },
+        {
+          label: 'toolUseId-only',
+          sessionName: 'deck_ooo_tool',
+          toolUseId: 'toolu_ooo_tool',
+          eventId: 'evt-ooo-tool',
+          replyPayload: { text: 'ooo original', askToolUseId: 'toolu_ooo_tool' },
+        },
+        {
+          label: 'dual-id',
+          sessionName: 'deck_ooo_dual',
+          toolUseId: 'toolu_ooo_dual',
+          eventId: 'evt-ooo-dual',
+          replyPayload: { text: 'ooo original', askToolUseId: 'toolu_ooo_dual', askQuestionEventId: 'evt-ooo-dual' },
+        },
+      ];
+      for (const tc of oooCases) {
+        ownerWs.sent = [];
+        notifySpy.mockClear();
+        silentPushSpy.mockClear();
+        emitEvent({
+          type: 'user.message',
+          eventId: `u-${tc.label}-orig`,
+          sessionId: tc.sessionName,
+          ts: baseTs + 1,
+          payload: tc.replyPayload,
+        });
+        emitEvent({
+          type: 'ask.question',
+          eventId: tc.eventId,
+          sessionId: tc.sessionName,
+          ts: baseTs,
+          payload: { toolUseId: tc.toolUseId, questions: [{ question: `OOO ${tc.label}?` }] },
+        });
+        emitEvent({
+          type: 'user.message',
+          eventId: `u-${tc.label}-unrelated`,
+          sessionId: tc.sessionName,
+          ts: baseTs + 2,
+          payload: { text: 'ooo unrelated' },
+        });
+        await vi.waitFor(() => expect(silentPushSpy).toHaveBeenCalledTimes(1));
+        await new Promise((r) => setTimeout(r, 20));
+        expect(ownerWs.parsedMessages().filter((m) => m.type === ASK_ANSWER_RESOLVED_MSG), tc.label).toEqual([
+          expect.objectContaining({
+            sessionName: tc.sessionName,
+            answer: 'ooo original',
+            disposition: 'answered',
+          }),
+        ]);
+        expect(notifySpy, tc.label).toHaveBeenCalledTimes(1);
+        expect(silentPushSpy, tc.label).toHaveBeenCalledTimes(1);
+        expect(bridgeAny.pendingLiveActivityQuestions.has(tc.sessionName), tc.label).toBe(false);
+        expect(
+          bridge.getLiveActivitySessionsSnapshot().pendingQuestions.filter((q) => q.sessionName === tc.sessionName),
+          tc.label,
+        ).toEqual([]);
+      }
+
+      // Positive control: same toolUseId paired with a DIFFERENT eventId is a genuinely new question and MUST register & resolve.
       ownerWs.sent = [];
       notifySpy.mockClear();
       silentPushSpy.mockClear();
       emitEvent({
-        type: 'user.message',
-        eventId: 'u-ooo-orig',
-        sessionId: 'deck_ooo_id',
-        ts: baseTs + 1,
-        payload: { text: 'ooo original', askQuestionEventId: 'evt-ooo-1' },
-      });
-      emitEvent({
         type: 'ask.question',
-        eventId: 'evt-ooo-1',
-        sessionId: 'deck_ooo_id',
-        ts: baseTs,
-        payload: { toolUseId: 'toolu_ooo_1', questions: [{ question: 'OOO?' }] },
+        eventId: 'evt-new-e2',
+        sessionId: 'deck_ooo_dual',
+        ts: baseTs + 10,
+        payload: { toolUseId: 'toolu_ooo_dual', questions: [{ question: 'New E2?' }] },
       });
+      expect(bridgeAny.pendingLiveActivityQuestions.get('deck_ooo_dual')).toMatchObject({
+        toolUseId: 'toolu_ooo_dual',
+        eventId: 'evt-new-e2',
+      });
+      expect(
+        bridge.getLiveActivitySessionsSnapshot().pendingQuestions.filter((q) => q.sessionName === 'deck_ooo_dual'),
+      ).toEqual([
+        expect.objectContaining({
+          sessionName: 'deck_ooo_dual',
+          waitToken: 'evt:evt-new-e2',
+        }),
+      ]);
       emitEvent({
         type: 'user.message',
-        eventId: 'u-ooo-unrelated',
-        sessionId: 'deck_ooo_id',
-        ts: baseTs + 2,
-        payload: { text: 'ooo unrelated' },
+        eventId: 'u-new-e2-reply',
+        sessionId: 'deck_ooo_dual',
+        ts: baseTs + 11,
+        payload: { text: 'answer new E2' },
       });
       await vi.waitFor(() => expect(silentPushSpy).toHaveBeenCalledTimes(1));
-      await new Promise((r) => setTimeout(r, 20));
-      expect(ownerWs.parsedMessages().filter((m) => m.type === ASK_ANSWER_RESOLVED_MSG)).toHaveLength(1);
-      expect(notifySpy).toHaveBeenCalledTimes(1);
-      expect(silentPushSpy).toHaveBeenCalledTimes(1);
+      expect(ownerWs.parsedMessages().filter((m) => m.type === ASK_ANSWER_RESOLVED_MSG)).toEqual([
+        expect.objectContaining({
+          sessionName: 'deck_ooo_dual',
+          toolUseId: 'toolu_ooo_dual',
+          eventId: 'evt-new-e2',
+          answer: 'answer new E2',
+          disposition: 'answered',
+        }),
+      ]);
+      expect(bridgeAny.pendingLiveActivityQuestions.has('deck_ooo_dual')).toBe(false);
     } finally {
       notifySpy.mockRestore();
       silentPushSpy.mockRestore();
