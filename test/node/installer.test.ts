@@ -470,12 +470,15 @@ describe('controlled-node installer artifacts (4.1-4.4)', () => {
     }
   });
 
-  it('Linux artifact is a systemd SYSTEM unit (not --user), restart-on-failure (4.3)', () => {
+  it('Linux artifact is a systemd SYSTEM unit (not --user) with always-restart and no start limit', () => {
     expect(LINUX_UNIT_PATH).toBe('/etc/systemd/system/imcodes-node.service');
     expect(LINUX_UNIT_PATH).not.toContain('/user/');
     const unit = linuxSystemdUnit(EXE);
     expect(unit).toContain('WantedBy=multi-user.target'); // system, not user
-    expect(unit).toContain('Restart=on-failure');
+    expect(unit).toContain('StartLimitIntervalSec=0');
+    expect(unit).toContain('Restart=always');
+    expect(unit).toContain('RestartSec=5');
+    expect(unit).toContain('OOMPolicy=continue');
     expect(unit).toContain('NotifyAccess=all');
     expect(unit).toContain('WatchdogSec=180');
     expect(unit).toContain(`ExecStart=${EXE}`);
@@ -996,5 +999,19 @@ describe('controlled-node installer artifacts (4.1-4.4)', () => {
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+
+  it('renders shared Windows watchdog template for imcodes-edge.exe, separate stateDir, and special chars', () => {
+    const edgeExe = 'C:\\A&B\\$bin\\imcodes-edge.exe';
+    const stateDir = 'C:\\state\\A&B';
+    const paths = windowsControlledNodeHealthPaths(edgeExe, stateDir);
+    expect(paths.scriptPath).toBe('C:\\state\\A&B\\imcodes-node-health-watchdog.ps1');
+    const script = windowsControlledNodeHealthWatchdogScript(edgeExe, stateDir);
+    expect(script).toContain("Name='imcodes-edge.exe'");
+    expect(script).toContain("$nodePath = 'C:\\A&B\\$bin\\imcodes-edge.exe'");
+    expect(script).toContain("$leasePath = 'C:\\state\\A&B\\health-lease.json'");
+    expect(script).toContain("$livenessPath = 'C:\\state\\A&B\\liveness-lease.json'");
+    expect(script).toContain("$upgradeMarkerPath = 'C:\\state\\A&B\\upgrade-in-progress.json'");
+    expect(script).not.toContain('{{');
   });
 });

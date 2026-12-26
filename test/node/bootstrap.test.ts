@@ -10,8 +10,10 @@ import {
   bootstrapControlledNodeWithDisposition,
   isCurrentExecutableStable,
   journalPathFor,
+  markServiceHealthy,
   type ControlledNodeBootstrapDeps,
 } from '../../src/node/bootstrap.js';
+import { inspectServiceState, linuxSystemdUnit } from '../../src/node/installer.js';
 import { INSTALL_JOURNAL_VERSION, writeInstallPhase as realWriteInstallPhase } from '../../src/node/install-journal.js';
 import type { InstallJournal, InstallPhase, ServiceReceipt } from '../../src/node/install-journal.js';
 import {
@@ -107,7 +109,7 @@ function makeDeps(over: Partial<ControlledNodeBootstrapDeps> = {}): ControlledNo
       loaded: true,
       bootEnabled: true,
       principal: 'root',
-      restartPolicy: 'on-failure',
+      restartPolicy: 'always',
       observedDefinitionSha256: SERVICE_RECEIPT.definitionSha256 ?? null,
       definitionMatches: true,
       runState: 'running' as const,
@@ -400,7 +402,7 @@ describe('bootstrapControlledNode — journaled first run (10.10 + D-A v2)', () 
   it('stable Linux owner durably repairs WatchdogSec then exits for systemd to relaunch it', async () => {
     const inspectServiceState = vi.fn()
       .mockResolvedValueOnce({ installed: true, action: SERVICE_RECEIPT.action, effectiveAction: SERVICE_RECEIPT.action, loadedActionMatches: true, loaded: true, bootEnabled: true, principal: 'root', restartPolicy: 'on-failure', observedDefinitionSha256: 'legacy', definitionMatches: false, runState: 'running', errors: [], raw: 'watchdog disabled' })
-      .mockResolvedValueOnce({ installed: true, action: SERVICE_RECEIPT.action, effectiveAction: SERVICE_RECEIPT.action, loadedActionMatches: true, loaded: true, bootEnabled: true, principal: 'root', restartPolicy: 'on-failure', observedDefinitionSha256: SERVICE_RECEIPT.definitionSha256, definitionMatches: true, runState: 'running', errors: [], raw: 'definition loaded' });
+      .mockResolvedValueOnce({ installed: true, action: SERVICE_RECEIPT.action, effectiveAction: SERVICE_RECEIPT.action, loadedActionMatches: true, loaded: true, bootEnabled: true, principal: 'root', restartPolicy: 'always', observedDefinitionSha256: SERVICE_RECEIPT.definitionSha256, definitionMatches: true, runState: 'running', errors: [], raw: 'definition loaded' });
     const deps = makeDeps({
       loadCredential: vi.fn(async () => CRED),
       isStableRuntime: vi.fn(async () => true),
@@ -430,6 +432,79 @@ describe('bootstrapControlledNode — journaled first run (10.10 + D-A v2)', () 
       expect.objectContaining({ serviceReceipt: SERVICE_RECEIPT }),
     );
     expect(deps.startService).not.toHaveBeenCalled();
+  });
+
+  it('stable Linux owner accepts real linuxSystemdUnit with Restart=always without reinstalling or throwing', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'imcodes-linux-always-'));
+    try {
+      const unitPath = join(dir, 'imcodes-node.service');
+      const exePath = '/opt/imcodes-node/imcodes-node';
+      const unitContent = linuxSystemdUnit(exePath);
+      await writeFile(unitPath, unitContent, 'utf8');
+      const receipt: ServiceReceipt = {
+        name: 'imcodes-node.service',
+        platform: 'linux',
+        definitionPath: unitPath,
+        definitionSha256: createHash('sha256').update(unitContent).digest('hex'),
+        action: exePath,
+      };
+      const journalPath = join(dir, 'install-journal.json');
+      const journal: InstallJournal = {
+        version: INSTALL_JOURNAL_VERSION,
+        serverId: 'srv-1',
+        installId: 'inst-1',
+        nodeTokenHash: 'a'.repeat(64),
+        sourceExePath: '/tmp/download/imcodes-node',
+        phase: 'service_start_requested',
+        updatedAt: 5,
+        stagedExePath: exePath,
+        stagedReceipt: {
+          ...STAGED_RECEIPT,
+          path: exePath,
+        },
+        sourceArtifact: { sha256: 'd'.repeat(64), size: 4224 },
+        serviceName: receipt.name,
+        serviceReceipt: receipt,
+        serviceStartRequestedAt: 5,
+      };
+      await writeFile(journalPath, JSON.stringify(journal), 'utf8');
+      const showOut = [
+        'ActiveState=active',
+        'SubState=running',
+        'LoadState=loaded',
+        `FragmentPath=${unitPath}`,
+        `ExecStart={ path=${exePath} ; argv[]=${exePath} }`,
+        'User=',
+        'Restart=always',
+        'UnitFileState=enabled',
+        'WatchdogUSec=3min',
+        'NotifyAccess=all',
+      ].join('\n');
+      const realInspect = (r: ServiceReceipt) => inspectServiceState(r, {
+        platform: 'linux',
+        runCommand: (_file, args) => (args[0] === 'is-enabled' ? 'enabled' : showOut),
+      });
+      const deps = makeDeps({
+        journalPath,
+        loadCredential: vi.fn(async () => CRED),
+        isStableRuntime: vi.fn(async () => true),
+        inspectServiceState: realInspect,
+        loadInstallJournal: vi.fn(async () => journal),
+      });
+      const result = await bootstrapControlledNodeWithDisposition(deps);
+      expect(result.disposition).toBe('run_runtime');
+      expect(deps.installDefinition).not.toHaveBeenCalled();
+      expect(deps.startService).not.toHaveBeenCalled();
+
+      await markServiceHealthy(journalPath, 10, {
+        isStableRuntime: () => true,
+        inspectServiceState: realInspect,
+      });
+      const updated = JSON.parse(await (await import('node:fs/promises')).readFile(journalPath, 'utf8')) as InstallJournal;
+      expect(updated.phase).toBe('service_healthy');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   it('stable owner at service_registered only persists start intent and does not restart itself', async () => {

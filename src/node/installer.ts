@@ -29,6 +29,7 @@ import {
   CONTROLLED_NODE_HEALTH_LEASE_FILE,
   CONTROLLED_NODE_HEALTH_WATCHDOG_STATE_FILE,
 } from './health-lease.js';
+import windowsWatchdogAsset from '../../shared/windows-node-health-watchdog.json' with { type: 'json' };
 
 /** Controlled-node service identities — distinct from the full daemon's. */
 export { CONTROLLED_NODE_SERVICE } from '../../shared/controlled-node-service.js';
@@ -116,11 +117,11 @@ function escapeXmlText(value: string): string {
 }
 
 const WINDOWS_WATCHDOG_INTERVAL = 'PT1M';
-const WINDOWS_WATCHDOG_SCRIPT_NAME = 'imcodes-node-health-watchdog.ps1';
+const WINDOWS_WATCHDOG_SCRIPT_NAME = windowsWatchdogAsset.scriptName;
 const WINDOWS_HEALTH_LEASE_NAME = 'health-lease.json';
-const WINDOWS_HEALTH_STALE_SECONDS = 180;
+const WINDOWS_HEALTH_STALE_SECONDS = windowsWatchdogAsset.staleSeconds;
 export const WINDOWS_UPGRADE_MARKER_NAME = CONTROLLED_NODE_WINDOWS_UPGRADE_TRANSACTION_FILE;
-const WINDOWS_UPGRADE_MARKER_MAX_AGE_MS = 15 * 60 * 1000;
+const WINDOWS_UPGRADE_MARKER_MAX_AGE_MS = windowsWatchdogAsset.upgradeMarkerMaxAgeMs;
 
 function windowsSystemRoot(
   env: { SystemRoot?: string; WINDIR?: string } = process.env,
@@ -213,7 +214,7 @@ function powershellSingleQuoted(value: string): string {
   return `'${value.replaceAll("'", "''")}'`;
 }
 
-export function windowsControlledNodeHealthPaths(exePath: string): {
+export function windowsControlledNodeHealthPaths(exePath: string, stateDir?: string): {
   scriptPath: string;
   leasePath: string;
   livenessPath: string;
@@ -222,7 +223,7 @@ export function windowsControlledNodeHealthPaths(exePath: string): {
   upgradeMarkerPath: string;
   keepDisabledMarkerPath: string;
 } {
-  const baseDir = win32.dirname(exePath);
+  const baseDir = stateDir?.trim() ? stateDir.trim() : win32.dirname(exePath);
   return {
     scriptPath: win32.join(baseDir, WINDOWS_WATCHDOG_SCRIPT_NAME),
     leasePath: win32.join(baseDir, WINDOWS_HEALTH_LEASE_NAME),
@@ -237,129 +238,33 @@ export function windowsControlledNodeHealthPaths(exePath: string): {
 /**
  * External application-health supervisor for Windows controlled nodes.
  *
- * Task Scheduler's RestartOnFailure and IgnoreNew policy only prove that an
- * EXE process exists. They cannot detect the observed failure mode where the
- * process remains alive after its authenticated control channel has wedged.
- * The runtime therefore publishes a PID-bound liveness lease while its
- * connection machinery works (an acknowledgement, or a connection attempt /
- * failure / retry -- an unreachable server is not a wedged node); this script
- * restarts the node when that lease (or, for a node that predates it, the
- * authenticated health lease) is absent or stale for three minutes.
+ * Rendered from `shared/windows-node-health-watchdog.json` (shared with the
+ * Rust `imcodes-edge` binary via `include_str!`) so both install and startup
+ * backfill emit the exact same script for any node binary/state directory.
  */
-export function windowsControlledNodeHealthWatchdogScript(exePath: string): string {
-  const paths = windowsControlledNodeHealthPaths(exePath);
-  return `$ErrorActionPreference = 'Stop'\r\n`
-    + `$nodePath = ${powershellSingleQuoted(exePath)}\r\n`
-    + `$nodeTask = ${powershellSingleQuoted(CONTROLLED_NODE_SERVICE.WINDOWS_TASK)}\r\n`
-    + `$leasePath = ${powershellSingleQuoted(paths.leasePath)}\r\n`
-    + `$livenessPath = ${powershellSingleQuoted(paths.livenessPath)}\r\n`
-    + `$statePath = ${powershellSingleQuoted(paths.statePath)}\r\n`
-    + `$logPath = ${powershellSingleQuoted(paths.logPath)}\r\n`
-    + `$upgradeMarkerPath = ${powershellSingleQuoted(paths.upgradeMarkerPath)}\r\n`
-    + `$keepDisabledMarkerPath = ${powershellSingleQuoted(paths.keepDisabledMarkerPath)}\r\n`
-    + `$upgradeMarkerMaxAgeMs = ${WINDOWS_UPGRADE_MARKER_MAX_AGE_MS}\r\n`
-    + `$staleSeconds = ${WINDOWS_HEALTH_STALE_SECONDS}\r\n`
-    + `$minimumConfirmMs = 45000\r\n`
-    + `$resumeGapMs = 120000\r\n`
-    + `$reenableDisabledTask = ${CONTROLLED_NODE_WATCHDOG_REENABLE_DISABLED_TASK ? '$true' : '$false'}\r\n`
-    + `function Write-HealthLog([string]$message) {\r\n`
-    + `  if ((Test-Path -LiteralPath $logPath) -and (Get-Item -LiteralPath $logPath).Length -gt 2MB) { Move-Item -Force -LiteralPath $logPath -Destination ($logPath + '.1') }\r\n`
-    + `  Add-Content -LiteralPath $logPath -Encoding UTF8 -Value (('{0} {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $message))\r\n`
-    + `}\r\n`
-    + `function Write-WatchdogState([string]$reason, [int]$processId, [int64]$observedAt) {\r\n`
-    + `  $stateTempPath = $statePath + '.' + $PID + '.tmp'\r\n`
-    + `  @{ version = 1; reason = $reason; pid = $processId; observedAt = $observedAt } | ConvertTo-Json -Compress | Set-Content -LiteralPath $stateTempPath -Encoding UTF8\r\n`
-    + `  Move-Item -Force -LiteralPath $stateTempPath -Destination $statePath\r\n`
-    + `}\r\n`
-    + `$nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()\r\n`
-    + `$previousState = $null\r\n`
-    + `if (Test-Path -LiteralPath $statePath) { try { $previousState = Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json } catch { Remove-Item -Force -LiteralPath $statePath -ErrorAction SilentlyContinue } }\r\n`
-    + `$process = Get-CimInstance Win32_Process -Filter \"Name='imcodes-node.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.ExecutablePath -eq $nodePath -and $_.CommandLine -notmatch '--computer-use-helper' } | Select-Object -First 1\r\n`
-    + `if (Test-Path -LiteralPath $upgradeMarkerPath) {\r\n`
-    + `  try {\r\n`
-    + `    $upgradeMarker = Get-Content -LiteralPath $upgradeMarkerPath -Raw | ConvertFrom-Json\r\n`
-    + `    $upgradeAgeMs = $nowMs - [int64]$upgradeMarker.startedAt\r\n`
-    + `    if ([int]$upgradeMarker.version -eq ${CONTROLLED_NODE_WINDOWS_UPGRADE_TRANSACTION_VERSION} -and [string]$upgradeMarker.product -ceq ${powershellSingleQuoted(CONTROLLED_NODE_WINDOWS_UPGRADE_PRODUCT)} -and [string]$upgradeMarker.taskName -clike ${powershellSingleQuoted(`${CONTROLLED_NODE_WINDOWS_UPGRADE_TASK_PREFIX}*`)}) {\r\n`
-    + `      $upgradeTask = Get-ScheduledTask -TaskName ([string]$upgradeMarker.taskName) -ErrorAction SilentlyContinue\r\n`
-    + `      if ($upgradeTask) {\r\n`
-    + `        if ([int]$upgradeTask.State -notin @(2,4)) { Start-ScheduledTask -TaskName ([string]$upgradeMarker.taskName) -ErrorAction SilentlyContinue; Write-HealthLog ('upgrade_recovery_requested task={0}' -f [string]$upgradeMarker.taskName) }\r\n`
-    + `        exit 0\r\n`
-    + `      }\r\n`
-    + `    }\r\n`
-    + `    if ([int]$upgradeMarker.version -eq 1 -and $upgradeAgeMs -ge -60000 -and $upgradeAgeMs -le $upgradeMarkerMaxAgeMs) { exit 0 }\r\n`
-    + `  } catch { }\r\n`
-    + `  Remove-Item -Force -LiteralPath $upgradeMarkerPath -ErrorAction SilentlyContinue\r\n`
-    + `}\r\n`
-    + `$healthy = $false\r\n`
-    + `$reason = 'process_missing'\r\n`
-    + `if ($process) {\r\n`
-    + `  $reason = 'lease_missing'\r\n`
-    + `  $reasonFromLease = $false\r\n`
-    // The liveness lease (renewed while the node's connection machinery works, reachable server or not) first, then the
-    // authenticated health lease a node that predates it writes. Either fresh and bound to this process is healthy.
-    + `  foreach ($candidatePath in @($livenessPath, $leasePath)) {\r\n`
-    + `    if (-not (Test-Path -LiteralPath $candidatePath)) { continue }\r\n`
-    + `    $candidateReason = 'lease_invalid'\r\n`
-    + `    try {\r\n`
-    + `      $lease = Get-Content -LiteralPath $candidatePath -Raw | ConvertFrom-Json\r\n`
-    + `      $ageMs = $nowMs - [int64]$lease.updatedAt\r\n`
-    + `      if ([int]$lease.version -ne 1) { $candidateReason = 'lease_invalid' } elseif ([int]$lease.pid -ne [int]$process.ProcessId) { $candidateReason = 'lease_pid_mismatch' } elseif ($ageMs -lt -60000) { $candidateReason = 'lease_future' } elseif ($ageMs -le ($staleSeconds * 1000)) { $healthy = $true } else { $candidateReason = 'lease_stale' }\r\n`
-    + `    } catch { $candidateReason = 'lease_invalid' }\r\n`
-    + `    if ($healthy) { break }\r\n`
-    + `    if (-not $reasonFromLease) { $reason = $candidateReason; $reasonFromLease = $true }\r\n`
-    + `  }\r\n`
-    + `  if (-not $healthy) {\r\n`
-    + `    $processAgeSeconds = ((Get-Date) - $process.CreationDate).TotalSeconds\r\n`
-    + `    if ($processAgeSeconds -lt $staleSeconds) { Write-WatchdogState 'process_start_grace' ([int]$process.ProcessId) $nowMs; exit 0 }\r\n`
-    + `  }\r\n`
-    + `}\r\n`
-    + `$previousValid = $previousState -and [int]$previousState.version -eq 1 -and $null -ne $previousState.observedAt\r\n`
-    + `$observationGapMs = $(if ($previousValid) { $nowMs - [int64]$previousState.observedAt } else { 0 })\r\n`
-    + `$clockDiscontinuity = $previousValid -and ($observationGapMs -lt -60000 -or $observationGapMs -gt $resumeGapMs)\r\n`
-    + `if ($clockDiscontinuity) { Write-HealthLog ('resume_or_clock_change gap_ms={0}' -f $observationGapMs) }\r\n`
-    + `if ($healthy) { Write-WatchdogState 'healthy' ([int]$process.ProcessId) $nowMs; exit 0 }\r\n`
-    + `if ($process) {\r\n`
-    + `  $sameFailureObservedLongEnough = $previousValid -and -not $clockDiscontinuity -and [string]$previousState.reason -eq $reason -and [int]$previousState.pid -eq [int]$process.ProcessId -and $observationGapMs -ge $minimumConfirmMs\r\n`
-    + `  if (-not $sameFailureObservedLongEnough) {\r\n`
-    + `    Write-WatchdogState $reason ([int]$process.ProcessId) $nowMs\r\n`
-    + `    Write-HealthLog ('grace_begin reason={0} pid={1}' -f $reason, $process.ProcessId)\r\n`
-    + `    exit 0\r\n`
-    + `  }\r\n`
-    + `}\r\n`
-    // A restart that cannot work must not be attempted every two minutes forever:
-    // a node task that something outside the product disabled (or removed) used to
-    // fail `Start-ScheduledTask` silently each time, filling the log with
-    // restart_begin lines while the node stayed offline for hours.
-    + `$nodeTaskInfo = Get-ScheduledTask -TaskName $nodeTask -ErrorAction SilentlyContinue\r\n`
-    + `$taskBlock = $null\r\n`
-    + `if (-not $nodeTaskInfo) { $taskBlock = 'task_missing' } elseif ([int]$nodeTaskInfo.State -eq 1 -or $nodeTaskInfo.Settings.Enabled -eq $false) { $taskBlock = 'task_disabled' }\r\n`
-    // The owner's explicit opt-out wins over the default re-enable: say so once and leave the task alone.
-    + `if ($taskBlock -eq 'task_disabled' -and (Test-Path -LiteralPath $keepDisabledMarkerPath)) {\r\n`
-    + `  if (-not ($previousValid -and [string]$previousState.reason -ceq 'task_disabled_kept')) { Write-HealthLog 'task_disabled_kept' }\r\n`
-    + `  Write-WatchdogState 'task_disabled_kept' 0 $nowMs\r\n`
-    + `  exit 0\r\n`
-    + `}\r\n`
-    + `if ($taskBlock -eq 'task_disabled' -and $reenableDisabledTask) {\r\n`
-    + `  try { Enable-ScheduledTask -TaskName $nodeTask -ErrorAction Stop | Out-Null; Write-HealthLog 'task_disabled_reenabled'; $taskBlock = $null } catch { $enableFailure = [string]$_.Exception.Message; if ($enableFailure.Length -gt 200) { $enableFailure = $enableFailure.Substring(0, 200) }; if (-not ($previousValid -and [string]$previousState.reason -ceq 'task_disabled')) { Write-HealthLog ('task_enable_failed {0}' -f $enableFailure) } }\r\n`
-    + `}\r\n`
-    + `if ($taskBlock) {\r\n`
-    + `  if (-not ($previousValid -and [string]$previousState.reason -ceq $taskBlock)) { Write-HealthLog ('restart_blocked reason={0}' -f $taskBlock) }\r\n`
-    + `  Write-WatchdogState $taskBlock 0 $nowMs\r\n`
-    + `  exit 0\r\n`
-    + `}\r\n`
-    + `Write-HealthLog ('restart_begin reason={0} pid={1}' -f $reason, $(if ($process) { $process.ProcessId } else { 0 }))\r\n`
-    + `Stop-ScheduledTask -TaskName $nodeTask -ErrorAction SilentlyContinue\r\n`
-    + `if ($process) { Stop-Process -Id $process.ProcessId -Force -ErrorAction SilentlyContinue }\r\n`
-    + `Start-Sleep -Seconds 2\r\n`
-    + `try { Start-ScheduledTask -TaskName $nodeTask -ErrorAction Stop } catch {\r\n`
-    + `  $startFailure = [string]$_.Exception.Message\r\n`
-    + `  if ($startFailure.Length -gt 200) { $startFailure = $startFailure.Substring(0, 200) }\r\n`
-    + `  if (-not ($previousValid -and [string]$previousState.reason -ceq 'start_failed')) { Write-HealthLog ('restart_failed {0}' -f $startFailure) }\r\n`
-    + `  Write-WatchdogState 'start_failed' 0 $nowMs\r\n`
-    + `  exit 0\r\n`
-    + `}\r\n`
-    + `Remove-Item -Force -LiteralPath $statePath -ErrorAction SilentlyContinue\r\n`
-    + `Write-HealthLog 'restart_requested'\r\n`;
+export function windowsControlledNodeHealthWatchdogScript(exePath: string, stateDir?: string): string {
+  const paths = windowsControlledNodeHealthPaths(exePath, stateDir);
+  const processName = win32.basename(exePath).replaceAll("'", "''");
+  const vars: Record<string, string> = {
+    '{{NODE_PATH}}': powershellSingleQuoted(exePath),
+    '{{NODE_TASK}}': powershellSingleQuoted(CONTROLLED_NODE_SERVICE.WINDOWS_TASK),
+    '{{LEASE_PATH}}': powershellSingleQuoted(paths.leasePath),
+    '{{LIVENESS_PATH}}': powershellSingleQuoted(paths.livenessPath),
+    '{{STATE_PATH}}': powershellSingleQuoted(paths.statePath),
+    '{{LOG_PATH}}': powershellSingleQuoted(paths.logPath),
+    '{{UPGRADE_MARKER_PATH}}': powershellSingleQuoted(paths.upgradeMarkerPath),
+    '{{KEEP_DISABLED_MARKER_PATH}}': powershellSingleQuoted(paths.keepDisabledMarkerPath),
+    '{{UPGRADE_MARKER_MAX_AGE_MS}}': String(WINDOWS_UPGRADE_MARKER_MAX_AGE_MS),
+    '{{STALE_SECONDS}}': String(WINDOWS_HEALTH_STALE_SECONDS),
+    '{{MINIMUM_CONFIRM_MS}}': String(windowsWatchdogAsset.minimumConfirmMs),
+    '{{RESUME_GAP_MS}}': String(windowsWatchdogAsset.resumeGapMs),
+    '{{REENABLE_DISABLED_TASK}}': CONTROLLED_NODE_WATCHDOG_REENABLE_DISABLED_TASK ? '$true' : '$false',
+    '{{PROCESS_NAME}}': processName,
+    '{{UPGRADE_TX_VERSION}}': String(CONTROLLED_NODE_WINDOWS_UPGRADE_TRANSACTION_VERSION),
+    '{{UPGRADE_PRODUCT}}': powershellSingleQuoted(CONTROLLED_NODE_WINDOWS_UPGRADE_PRODUCT),
+    '{{UPGRADE_TASK_PREFIX}}': powershellSingleQuoted(`${CONTROLLED_NODE_WINDOWS_UPGRADE_TASK_PREFIX}*`),
+  };
+  return windowsWatchdogAsset.template.replace(/\{\{[A-Z_]+\}\}/g, (token) => vars[token] ?? token);
 }
 
 export function windowsControlledNodeHealthWatchdogTaskXml(scriptPath: string, now: Date = new Date()): string {
@@ -608,20 +513,22 @@ export function macosHealthWatchdogLaunchDaemonPlist(exePath: string): string {
 `;
 }
 
-/** Linux systemd SYSTEM unit (boot-scoped, restart-on-failure with backoff). */
+/** Linux systemd SYSTEM unit (boot-scoped, always restart with no start limit). */
 export function linuxSystemdUnit(exePath: string): string {
   return `[Unit]
 Description=IM.codes controlled node
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
 ExecStart=${exePath}
 NotifyAccess=all
 WatchdogSec=${CONTROLLED_NODE_LINUX_WATCHDOG_SEC}
-Restart=on-failure
+Restart=always
 RestartSec=5
+OOMPolicy=continue
 
 [Install]
 WantedBy=multi-user.target

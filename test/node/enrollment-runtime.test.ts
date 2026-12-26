@@ -2734,7 +2734,11 @@ describe('controlled node enrollment and runtime', () => {
       ? 'C:\\Windows\\System32\\Tasks\\imcodes-node'
       : (process.platform === 'darwin' ? '/Library/LaunchDaemons/imcodes-node.plist' : '/etc/systemd/system/imcodes-node.service');
     const servicePrincipal = process.platform === 'win32' ? 'S-1-5-18' : 'root';
-    const serviceRestartPolicy = process.platform === 'darwin' ? 'keepalive' : 'on-failure';
+    const serviceRestartPolicy = process.platform === 'darwin'
+      ? 'keepalive'
+      : process.platform === 'linux'
+        ? 'always'
+        : 'on-failure';
     const onAuthenticationError = vi.fn();
     await writeFile(journalPath, JSON.stringify({
       version: 1,
@@ -2842,7 +2846,7 @@ describe('controlled node enrollment and runtime', () => {
       loaded: true,
       bootEnabled: true,
       principal: 'root',
-      restartPolicy: 'on-failure',
+      restartPolicy: 'always',
       observedDefinitionSha256: 'b'.repeat(64),
       definitionMatches: true,
       runState: 'running' as const,
