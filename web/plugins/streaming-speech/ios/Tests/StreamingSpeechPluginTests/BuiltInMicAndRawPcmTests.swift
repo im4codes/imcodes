@@ -883,6 +883,144 @@ final class BuiltInMicAndRawPcmTests: XCTestCase {
         }
     }
 
+    func testInternalCycleSettleIsNonBlockingCancelsOnStopOrOwnerChangeAndActivatesOnce() {
+        let queue = DispatchQueue(label: "StreamingSpeechPluginTests.internalCycleSettle")
+        let settle = InternalCycleSettleCoordinator(queue: queue)
+
+        // 1. Normal uninterrupted settle activates exactly once without blocking intervening queue work.
+        var timeline: [String] = []
+        let settleExp = expectation(description: "normal settle activates once")
+        queue.sync {
+            settle.schedule(
+                owner: .rawPcm(1),
+                delaySeconds: 0.08,
+                isStillActive: { true },
+                onSettle: {
+                    timeline.append("activate_1")
+                    settleExp.fulfill()
+                }
+            )
+            XCTAssertTrue(settle.hasPendingSettle)
+        }
+        let immediateStopExp = expectation(description: "intervening queue task runs immediately before settle expires")
+        queue.async {
+            timeline.append("intervening")
+            immediateStopExp.fulfill()
+        }
+        wait(for: [immediateStopExp], timeout: 0.04)
+        wait(for: [settleExp], timeout: 1.0)
+        XCTAssertEqual(timeline, ["intervening", "activate_1"])
+
+        // 2. Cancelling (stop/background/new owner) during the settle window suppresses stale reactivation.
+        var staleActivations = 0
+        let cancelExp = expectation(description: "cancelled settle never activates")
+        queue.sync {
+            settle.schedule(
+                owner: .rawPcm(2),
+                delaySeconds: 0.06,
+                isStillActive: { true },
+                onSettle: { staleActivations += 1 }
+            )
+            queue.asyncAfter(deadline: .now() + 0.01) {
+                settle.cancel()
+            }
+            queue.asyncAfter(deadline: .now() + 0.12) {
+                cancelExp.fulfill()
+            }
+        }
+        wait(for: [cancelExp], timeout: 1.0)
+        XCTAssertEqual(staleActivations, 0)
+
+        // 3. Changing owner / isStillActive becoming false right before expiry also suppresses reactivation.
+        var ownerChangedActivations = 0
+        var active = true
+        let ownerExp = expectation(description: "inactive owner never activates")
+        queue.sync {
+            settle.schedule(
+                owner: .rawPcm(3),
+                delaySeconds: 0.05,
+                isStillActive: { active },
+                onSettle: { ownerChangedActivations += 1 }
+            )
+            active = false
+            queue.asyncAfter(deadline: .now() + 0.10) {
+                ownerExp.fulfill()
+            }
+        }
+        wait(for: [ownerExp], timeout: 1.0)
+        XCTAssertEqual(ownerChangedActivations, 0)
+    }
+
+    func testTtsHandoffCancelReleasesInheritedSessionWithoutTouchingNewerTts() {
+        // TTS active (epoch 5) -> raw PCM start preempts without deactivate (epoch 7) ->
+        // user releases before startOnAudioQueue transitions .tts -> .rawPcm(0): must release!
+        XCTAssertTrue(
+            AudioCaptureTeardownPolicy.shouldStopCaptureAudioForRawPcm(
+                capturedRawPcmOwner: 0,
+                sessionOwner: .tts,
+                activeAsrTapOwner: nil,
+                activeRawPcmTapOwner: nil,
+                hasPendingRawPcmStart: false,
+                capturedMetricsEpoch: 7,
+                sessionHardwareEpoch: 5,
+                pendingTtsHandoffEpoch: 7
+            )
+        )
+        // Same for ASR start preempting TTS and cancelling before audioQueue runs.
+        XCTAssertTrue(
+            AudioCaptureTeardownPolicy.shouldStopCaptureAudioForAsr(
+                capturedAsrOwner: 0,
+                sessionOwner: .tts,
+                activeAsrTapOwner: nil,
+                activeRawPcmTapOwner: nil,
+                isRawPcmCaptureActive: false,
+                hasPendingRawPcmStart: false,
+                pendingTtsHandoffEpoch: 7,
+                capturedMetricsEpoch: 7,
+                sessionHardwareEpoch: 5
+            )
+        )
+        // If a newer TTS playback started (sessionHardwareEpoch=8 > capturedMetricsEpoch=7), MUST NOT release!
+        XCTAssertFalse(
+            AudioCaptureTeardownPolicy.shouldStopCaptureAudioForRawPcm(
+                capturedRawPcmOwner: 0,
+                sessionOwner: .tts,
+                activeAsrTapOwner: nil,
+                activeRawPcmTapOwner: nil,
+                hasPendingRawPcmStart: false,
+                capturedMetricsEpoch: 7,
+                sessionHardwareEpoch: 8,
+                pendingTtsHandoffEpoch: 0
+            )
+        )
+        // Even if pendingTtsHandoffEpoch were stale, a newer TTS epoch still blocks release.
+        XCTAssertFalse(
+            AudioCaptureTeardownPolicy.shouldStopCaptureAudioForRawPcm(
+                capturedRawPcmOwner: 0,
+                sessionOwner: .tts,
+                activeAsrTapOwner: nil,
+                activeRawPcmTapOwner: nil,
+                hasPendingRawPcmStart: false,
+                capturedMetricsEpoch: 7,
+                sessionHardwareEpoch: 8,
+                pendingTtsHandoffEpoch: 7
+            )
+        )
+        // If there is no pending TTS handoff (ordinary stop while TTS plays), MUST NOT release!
+        XCTAssertFalse(
+            AudioCaptureTeardownPolicy.shouldStopCaptureAudioForRawPcm(
+                capturedRawPcmOwner: 0,
+                sessionOwner: .tts,
+                activeAsrTapOwner: nil,
+                activeRawPcmTapOwner: nil,
+                hasPendingRawPcmStart: false,
+                capturedMetricsEpoch: 7,
+                sessionHardwareEpoch: 5,
+                pendingTtsHandoffEpoch: 0
+            )
+        )
+    }
+
     func testZeroPcmRebuildCoordinatorPreservesOwnershipAcrossAttempt1AndAttempt2ForRawPcmAndAsr() {
         for isRawPcm in [true, false] {
             let watchdog = ZeroPcmTapWatchdog(zeroSampleThreshold: 1_600, minimumZeroCallbacks: 2, maxRebuilds: 2)
