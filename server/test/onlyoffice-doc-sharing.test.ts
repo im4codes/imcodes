@@ -2822,6 +2822,96 @@ describe('Document Sharing & ONLYOFFICE Integration Routes', () => {
     expect((mobileEditClaims.editorConfig as { customization: Record<string, unknown> }).customization).toEqual(
       mobileEditBody.config.editorConfig.customization,
     );
+
+    // 4. Mobile + PDF (including uppercase .PDF): omits toolbarNoTabs to avoid ONLYOFFICE CE 10.0 index_loader.html 404
+    const expectedMobilePdfCustomization = {
+      forcesave: true,
+      compactHeader: true,
+      compactToolbar: true,
+      hideRightMenu: true,
+      hideRulers: true,
+      layout: {
+        leftMenu: false,
+        rightMenu: false,
+      },
+      help: false,
+      feedback: false,
+      chat: false,
+      toolbarHideFileName: true,
+    };
+    for (const pdfPath of ['/team/shared/manual.pdf', '/team/shared/MANUAL.PDF']) {
+      virtualFiles.set(pdfPath, {
+        content: Buffer.from('%PDF-1.4\n').toString('base64'),
+        encoding: 'base64',
+        mtime: Date.now(),
+      });
+      const pdfRes = await app.request(
+        `/api/server/srv-1/onlyoffice/config?path=${encodeURIComponent(pdfPath)}&mode=view&mobile=1`,
+        { headers: { Authorization: bearer('owner-1') } },
+      );
+      expect(pdfRes.status).toBe(200);
+      const pdfBody = (await pdfRes.json()) as {
+        config: {
+          type?: string;
+          editorConfig: { mode: string; customization: Record<string, unknown> };
+          token: string;
+        };
+      };
+      expect(pdfBody.config.type).toBe('desktop');
+      expect(pdfBody.config.editorConfig.mode).toBe('view');
+      expect(pdfBody.config.editorConfig.customization).toEqual(expectedMobilePdfCustomization);
+      expect('toolbarNoTabs' in pdfBody.config.editorConfig.customization).toBe(false);
+      const pdfClaims = verifyJwt(pdfBody.config.token, ooSecret) as Record<string, unknown>;
+      expect(pdfClaims.type).toBe('desktop');
+      expect((pdfClaims.editorConfig as { customization: Record<string, unknown> }).customization).toEqual(
+        expectedMobilePdfCustomization,
+      );
+      expect(
+        'toolbarNoTabs' in (pdfClaims.editorConfig as { customization: Record<string, unknown> }).customization,
+      ).toBe(false);
+    }
+
+    // 5. Shared helper direct boundary checks (uppercase PDF documentType/fileType vs non-PDF & desktop)
+    const {
+      isOnlyOfficePdfDocument,
+      buildOnlyOfficeEditorPresentation,
+      normalizeOnlyOfficeClientEditorConfig,
+    } = await import('../../shared/onlyoffice-service.js');
+    expect(isOnlyOfficePdfDocument({ fileType: 'PDF' })).toBe(true);
+    expect(isOnlyOfficePdfDocument({ documentType: 'PDF' })).toBe(true);
+    expect(isOnlyOfficePdfDocument({ fileType: 'docx', documentType: 'word' })).toBe(false);
+    expect(
+      buildOnlyOfficeEditorPresentation({ mode: 'view', mobile: true, documentType: 'PDF' }).customization.toolbarNoTabs,
+    ).toBeUndefined();
+    for (const nonPdf of [
+      { fileType: 'docx', documentType: 'word' },
+      { fileType: 'xlsx', documentType: 'cell' },
+      { fileType: 'pptx', documentType: 'slide' },
+      { fileType: 'md', documentType: 'word' },
+      { fileType: 'txt', documentType: 'word' },
+    ]) {
+      expect(buildOnlyOfficeEditorPresentation({ mode: 'view', mobile: true, ...nonPdf }).customization.toolbarNoTabs).toBe(true);
+    }
+    expect(
+      buildOnlyOfficeEditorPresentation({ mode: 'view', mobile: false, fileType: 'pdf', documentType: 'pdf' }),
+    ).toEqual({
+      customization: {
+        forcesave: true,
+        compactHeader: true,
+      },
+    });
+    const rawPdfConfig = {
+      document: { fileType: 'pdf' },
+      editorConfig: { customization: { forcesave: true, toolbarNoTabs: true, compactToolbar: true } },
+      token: 'jwt_keep',
+    };
+    const sanitized = normalizeOnlyOfficeClientEditorConfig(rawPdfConfig);
+    expect((sanitized.editorConfig as { customization: Record<string, unknown> }).customization).toEqual({
+      forcesave: true,
+      compactToolbar: true,
+    });
+    expect(sanitized.token).toBe('jwt_keep');
+    expect(rawPdfConfig.editorConfig.customization.toolbarNoTabs).toBe(true);
   });
 
   it('rejects spoofed user:<id> deviceToken on device-locked shares while preserving authenticated user device lock and rate-limiting external endpoints', async () => {

@@ -60,9 +60,25 @@ export function parseOnlyOfficeMobileParam(value: string | boolean | undefined |
   return normalized === '1' || normalized === 'true';
 }
 
+function normalizeOnlyOfficeTypeToken(value: unknown): string {
+  return typeof value === 'string' ? value.trim().toLowerCase() : '';
+}
+
+export function isOnlyOfficePdfDocument(info: {
+  fileType?: unknown;
+  documentType?: unknown;
+}): boolean {
+  return (
+    normalizeOnlyOfficeTypeToken(info.fileType) === 'pdf'
+    || normalizeOnlyOfficeTypeToken(info.documentType) === 'pdf'
+  );
+}
+
 export function buildOnlyOfficeEditorPresentation(options: {
   mode: 'view' | 'edit';
   mobile: boolean;
+  fileType?: string;
+  documentType?: string;
 }): OnlyOfficeEditorPresentation {
   if (!options.mobile) {
     return {
@@ -72,13 +88,17 @@ export function buildOnlyOfficeEditorPresentation(options: {
       },
     };
   }
+  const isPdf = isOnlyOfficePdfDocument({
+    fileType: options.fileType,
+    documentType: options.documentType,
+  });
   return {
     type: 'desktop',
     customization: {
       forcesave: true,
       compactHeader: true,
       compactToolbar: true,
-      toolbarNoTabs: true,
+      ...(isPdf ? {} : { toolbarNoTabs: true }),
       hideRightMenu: true,
       hideRulers: true,
       layout: {
@@ -89,6 +109,50 @@ export function buildOnlyOfficeEditorPresentation(options: {
       feedback: false,
       chat: false,
       toolbarHideFileName: true,
+    },
+  };
+}
+
+/**
+ * Shallow-copy sanitizer for DocsAPI.DocEditor configs returned by servers.
+ * Removes `editorConfig.customization.toolbarNoTabs` for PDF documents so
+ * ONLYOFFICE CE 10.0.0 does not append `&indexPostfix=_loader` and redirect to
+ * the missing `pdfeditor/main/index_loader.html` (404), including when talking
+ * to older servers that still emit `toolbarNoTabs: true`.
+ * Never mutates the input object and preserves `token` and all other fields.
+ */
+export function normalizeOnlyOfficeClientEditorConfig(
+  rawConfig: Record<string, unknown>,
+  fallback?: { fileType?: unknown; documentType?: unknown },
+): Record<string, unknown> {
+  const doc =
+    rawConfig.document && typeof rawConfig.document === 'object'
+      ? (rawConfig.document as Record<string, unknown>)
+      : null;
+  const isPdf = isOnlyOfficePdfDocument({
+    fileType: doc?.fileType ?? fallback?.fileType,
+    documentType: rawConfig.documentType ?? fallback?.documentType,
+  });
+  if (!isPdf) return rawConfig;
+
+  const editorConfig =
+    rawConfig.editorConfig && typeof rawConfig.editorConfig === 'object'
+      ? (rawConfig.editorConfig as Record<string, unknown>)
+      : null;
+  const customization =
+    editorConfig?.customization && typeof editorConfig.customization === 'object'
+      ? (editorConfig.customization as Record<string, unknown>)
+      : null;
+  if (!editorConfig || !customization || !Object.prototype.hasOwnProperty.call(customization, 'toolbarNoTabs')) {
+    return rawConfig;
+  }
+
+  const { toolbarNoTabs: _omitted, ...nextCustomization } = customization;
+  return {
+    ...rawConfig,
+    editorConfig: {
+      ...editorConfig,
+      customization: nextCustomization,
     },
   };
 }

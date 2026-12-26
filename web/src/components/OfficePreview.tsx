@@ -27,6 +27,7 @@ import { isFileUploadCanceled } from '../download-destination.js';
 import { installIframeZoomGuard } from '../cloud-docs-zoom-guard.js';
 import { useCloudDocsZoomGuardRef } from '../hooks/useCloudDocsZoomGuardRef.js';
 import { HTML_PREVIEW_SANDBOX } from '@shared/html-preview.js';
+import { normalizeOnlyOfficeClientEditorConfig } from '@shared/onlyoffice-service.js';
 import { createSafeHtmlPreviewDocument } from '../util/html-safe-preview.js';
 import { useFloatingPanelMinimized } from './floating-panel-context.js';
 
@@ -1781,9 +1782,13 @@ function OnlyOfficeEditorSlot({
           editorInstanceRef.current = null;
         }
         const rawConfig = ooConfig.config as unknown as Record<string, unknown>;
+        const sanitizedConfig = normalizeOnlyOfficeClientEditorConfig(rawConfig, {
+          fileType: ooConfig.fileType,
+          documentType: ooConfig.documentType,
+        });
         const existingEvents = (
-          rawConfig.events && typeof rawConfig.events === 'object'
-            ? rawConfig.events
+          sanitizedConfig.events && typeof sanitizedConfig.events === 'object'
+            ? sanitizedConfig.events
             : {}
         ) as Record<string, unknown>;
         const prevOnDocumentReady = typeof existingEvents.onDocumentReady === 'function'
@@ -1807,7 +1812,7 @@ function OnlyOfficeEditorSlot({
           || (createdInstance !== null && editorInstanceRef.current !== createdInstance)
         );
         const editorConfig: Record<string, unknown> = {
-          ...rawConfig,
+          ...sanitizedConfig,
           events: {
             ...existingEvents,
             onDocumentReady: (...args: unknown[]) => {
