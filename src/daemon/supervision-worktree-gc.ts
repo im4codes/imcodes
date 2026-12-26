@@ -3240,22 +3240,55 @@ export async function countTaskPairCommitsNotInDev(repoPath: string, baseRevisio
   return (await listTaskPairCommitsNotInIntegration(repoPath, baseRevision))?.length;
 }
 
+export async function readGitHeadSha(repoPath: string): Promise<string | undefined> {
+  const result = await runGit(repoPath, ['--no-optional-locks', 'rev-parse', 'HEAD']);
+  const sha = result.stdout.trim();
+  return result.ok && /^[0-9a-f]{40}$/iu.test(sha) ? sha.toLowerCase() : undefined;
+}
+
+/** Shared pre-delete Git state check: confirms clean, unlocked, registered, and unchanged HEAD. */
+export async function verifyWorktreeCleanAtHead(
+  repoPath: string,
+  expectedHead: string | undefined,
+  inspectOnce: () => Promise<SupervisionWorktreeGitInspection>,
+  options?: { allowUnregistered?: boolean },
+): Promise<
+  | { ok: true; inspection: SupervisionWorktreeGitInspection }
+  | { ok: false; reason: 'unreadable' | 'unregistered' | 'locked' | 'dirty' | 'untracked' | 'head_changed'; inspection?: SupervisionWorktreeGitInspection }
+> {
+  const inspection = await inspectOnce();
+  if (!inspection.ok) return { ok: false, reason: 'unreadable', inspection };
+  if (inspection.registered === false && !options?.allowUnregistered) return { ok: false, reason: 'unregistered', inspection };
+  if (inspection.locked) return { ok: false, reason: 'locked', inspection };
+  if (inspection.dirty) return { ok: false, reason: 'dirty', inspection };
+  if (inspection.untracked) return { ok: false, reason: 'untracked', inspection };
+  if (expectedHead) {
+    const currentHead = await readGitHeadSha(repoPath);
+    if (!currentHead || currentHead !== expectedHead.toLowerCase()) {
+      return { ok: false, reason: 'head_changed', inspection };
+    }
+  }
+  return { ok: true, inspection };
+}
+
 export async function removeRegisteredGitWorktree(
   inspection: SupervisionWorktreeGitInspection,
   repoPath: string,
+  options?: { force?: boolean },
 ): Promise<boolean> {
   if (!inspection.commonDir) return false;
   if (inspection.registered === false) {
     await rm(repoPath, { recursive: true, force: false });
     return true;
   }
-  const removed = await runGit(dirname(inspection.commonDir), [
+  const args = [
     `--git-dir=${inspection.commonDir}`,
     'worktree',
     'remove',
-    '--force',
+    ...(options?.force === false ? [] : ['--force']),
     repoPath,
-  ]);
+  ];
+  const removed = await runGit(dirname(inspection.commonDir), args);
   return removed.ok;
 }
 
@@ -3425,6 +3458,7 @@ async function evaluateCandidate(
   entry: SupervisionWorktreeGcEntry;
   metadataText?: string;
   inspection?: SupervisionWorktreeGitInspection;
+  verifiedHead?: string;
   repoMissing?: boolean;
   orphan?: boolean;
   backupRequired?: boolean;
@@ -3637,7 +3671,7 @@ async function evaluateTaskPairCandidate(
   retain: (reason: SupervisionWorktreeGcReason, taskId?: string, detail?: string) => { entry: SupervisionWorktreeGcEntry },
   branchPatchCache?: TaskPairBranchPatchCache,
   allowStrip = false,
-): Promise<{ entry: SupervisionWorktreeGcEntry; metadataText?: string; inspection?: SupervisionWorktreeGitInspection; repoMissing?: boolean; orphan?: boolean }> {
+): Promise<{ entry: SupervisionWorktreeGcEntry; metadataText?: string; inspection?: SupervisionWorktreeGitInspection; verifiedHead?: string; repoMissing?: boolean; orphan?: boolean }> {
   if (!parsed) return retain(SUPERVISION_WORKTREE_GC_REASONS.INVALID_LAYOUT, undefined, 'pair_metadata');
   const taskId = parsed.metadata.taskId;
   if (!deps.resolveTaskPairWorktree) return retain(SUPERVISION_WORKTREE_GC_REASONS.UNKNOWN_OWNER, taskId, 'pair');
@@ -3711,6 +3745,7 @@ async function evaluateTaskPairCandidate(
       }
       hasOnlySymlinks = true;
     }
+    const verifiedHead = await readGitHeadSha(candidate.repoPath);
     const notInAnyBranch = deps.countTaskPairCommitsNotInAnyBranch
       ? await deps.countTaskPairCommitsNotInAnyBranch(candidate.repoPath, parsed.metadata.baseRevision)
       : deps.countTaskPairCommitsNotInDev
@@ -3742,7 +3777,7 @@ async function evaluateTaskPairCandidate(
       if (!(await stillEligible())) return retainForGate(lastGate.value === 'ok' ? 'unauthorized' : lastGate.value);
       const stripped = await stripHeavyIgnoredDirs(candidate.repoPath, { stillEligible });
       if (stripped.aborted) return retainForGate(lastGate.value === 'ok' ? 'unauthorized' : lastGate.value);
-      if (!stripped.ok || stripped.skipped.some((entry) => entry.reason === 'error')) {
+      if (!stripped.ok || stripped.skipped.some((entry) => entry.reason === 'error' || entry.reason === 'type_changed' || entry.reason === 'tracked' || entry.reason === 'not_ignored')) {
         return retain(SUPERVISION_WORKTREE_GC_REASONS.UNTRACKED, taskId, 'pair_orphan');
       }
       inspection = deps.inspectGit
@@ -3755,7 +3790,7 @@ async function evaluateTaskPairCandidate(
     }
     const finalOrphanGate = await checkOrphanGate();
     if (finalOrphanGate !== 'ok') return retainForGate(finalOrphanGate);
-    return { entry: deleteEntry('pair_orphan'), metadataText: parsed.text, inspection, orphan: true };
+    return { entry: deleteEntry('pair_orphan'), metadataText: parsed.text, inspection, verifiedHead, orphan: true };
   }
 
   if (reference.projectName !== projectName) return retain(SUPERVISION_WORKTREE_GC_REASONS.PROJECT_MISMATCH, taskId);
@@ -3803,6 +3838,7 @@ async function evaluateTaskPairCandidate(
     }
     hasOnlySymlinks = true;
   }
+  const verifiedHead = await readGitHeadSha(candidate.repoPath);
   const notInAnyBranch = deps.countTaskPairCommitsNotInAnyBranch
     ? await deps.countTaskPairCommitsNotInAnyBranch(candidate.repoPath, parsed.metadata.baseRevision)
     : deps.countTaskPairCommitsNotInDev
@@ -3820,7 +3856,7 @@ async function evaluateTaskPairCandidate(
     if (!(await stillEligible())) return retainPairForGate(lastGate.value === 'ok' ? 'unauthorized' : lastGate.value);
     const stripped = await stripHeavyIgnoredDirs(candidate.repoPath, { stillEligible });
     if (stripped.aborted) return retainPairForGate(lastGate.value === 'ok' ? 'unauthorized' : lastGate.value);
-    if (!stripped.ok || stripped.skipped.some((entry) => entry.reason === 'error')) {
+    if (!stripped.ok || stripped.skipped.some((entry) => entry.reason === 'error' || entry.reason === 'type_changed' || entry.reason === 'tracked' || entry.reason === 'not_ignored')) {
       return retain(SUPERVISION_WORKTREE_GC_REASONS.UNTRACKED, taskId, 'pair_kept');
     }
     inspection = deps.inspectGit
@@ -3833,7 +3869,7 @@ async function evaluateTaskPairCandidate(
   }
   const finalPairGate = await checkPairGate();
   if (finalPairGate !== 'ok') return retainPairForGate(finalPairGate);
-  return { entry: deleteEntry('pair_ended'), metadataText: parsed.text, inspection };
+  return { entry: deleteEntry('pair_ended'), metadataText: parsed.text, inspection, verifiedHead };
 }
 
 async function writeJsonAtomic(path: string, value: unknown, runId: string): Promise<void> {
@@ -3962,6 +3998,86 @@ async function taskPairRemovalStillAuthorized(
   return (await resolveTaskPairRemovalAuthorization(metadata, assignmentId, projectName, deps, orphan)) === 'ok';
 }
 
+/**
+ * Shared final deletion check for quarantined directories (used by both normal post-git-remove
+ * and `state === 'quarantined'` crash recovery). Re-checks metadata, contents, active processes
+ * on `quarantinePath`, and current pair ownership / unapplied state immediately before deletion.
+ */
+async function verifyQuarantinedDeletionAllowed(
+  quarantinePath: string,
+  journal: GcJournal,
+  root: string,
+  projectName: string,
+  deps: SupervisionWorktreeGcDeps,
+): Promise<'ok' | 'contents' | 'blocked'> {
+  const expectedQuarantine = `${resolve(journal.candidatePath)}.gc-${journal.runId}`;
+  const resolvedQuarantine = resolve(quarantinePath);
+  if (resolvedQuarantine !== expectedQuarantine
+    || relative(root, resolvedQuarantine).startsWith('..')
+    || await lstat(journal.candidatePath).then(() => true, () => false)) {
+    return 'blocked';
+  }
+  const quarantineStat = await lstat(resolvedQuarantine).catch(() => undefined);
+  if (!quarantineStat || !quarantineStat.isDirectory() || quarantineStat.isSymbolicLink()) {
+    return 'blocked';
+  }
+  const parsed = await readMetadata(resolvedQuarantine).catch(() => undefined);
+  const metadataMatches = journal.metadataText ? Boolean(parsed && parsed.text === journal.metadataText) : !parsed;
+  if (!metadataMatches || (parsed && (parsed.metadata.assignmentId !== journal.assignmentId || parsed.metadata.taskId !== journal.taskId))) {
+    return 'blocked';
+  }
+  const reference = await Promise.resolve(parsed
+    ? deps.resolveRegistryReference(parsed.metadata)
+    : deps.resolveRegistryReferenceByAssignment?.({
+      assignmentId: journal.assignmentId,
+      sessionName: journal.sessionName ?? basename(dirname(journal.candidatePath)),
+      repoPath: journal.repoPath,
+    }) ?? { available: false })
+    .catch((): SupervisionWorktreeRegistryReference => ({ available: false }));
+  const isPairWorktree = journal.assignmentId.startsWith(TASK_PAIR_WORKTREE_PREFIX);
+  const orphanStillUnknown = !isPairWorktree && journal.orphan && reference?.available
+    && !reference.assignment && !reference.task;
+  const terminalStillAuthorized = !journal.orphan && Boolean(reference?.available)
+    && Boolean(reference?.assignment) && Boolean(reference?.task)
+    && reference!.assignment!.assignmentId === journal.assignmentId
+    && reference!.assignment!.taskId === journal.taskId
+    && reference!.task!.taskId === journal.taskId
+    && reference!.task!.projectName === projectName
+    && reference!.task!.assignments.some((assignment) => assignment.assignmentId === journal.assignmentId)
+    && !terminalAssignmentReason(
+      reference!,
+      journal.assignmentId,
+      deps.now?.() ?? Date.now(),
+      Math.max(60_000, deps.handoffGraceMs ?? SUPERVISION_WORKTREE_HANDOFF_GRACE_MS),
+    );
+  const pairStillEnded = await taskPairRemovalStillAuthorized(parsed?.metadata, journal.assignmentId, projectName, deps, Boolean(journal.orphan));
+  if (!orphanStillUnknown && !terminalStillAuthorized && !pairStillEnded) {
+    return 'blocked';
+  }
+  if (await inspectCandidateContents(resolvedQuarantine, false).catch(() => SUPERVISION_WORKTREE_GC_REASONS.UNKNOWN_CONTENT)) {
+    return 'contents';
+  }
+  // Always re-check live processes with cwd inside the quarantined path right before deletion,
+  // and for pair worktrees re-verify ownership / unapplied after the async process scan.
+  const hasProcess = deps.hasProcessInside
+    ?? (async (targetPath: string) => (await findProcessesInsidePaths([targetPath])).length > 0);
+  if (isPairWorktree) {
+    const gate = await checkTaskPairFinalMutableGate(
+      resolvedQuarantine,
+      parsed?.metadata,
+      journal.assignmentId,
+      projectName,
+      deps,
+      Boolean(journal.orphan),
+      hasProcess,
+    );
+    if (gate !== 'ok') return 'blocked';
+  } else if (await hasProcess(resolvedQuarantine)) {
+    return 'blocked';
+  }
+  return 'ok';
+}
+
 async function postGitRemoveCandidate(
   journalPath: string,
   journal: GcJournal,
@@ -4032,14 +4148,19 @@ async function postGitRemoveCandidate(
   const quarantinePath = `${candidatePath}.gc-${journal.runId}`;
   await rename(candidatePath, quarantinePath);
   await utimes(quarantinePath, new Date(), new Date());
-  await writeJsonAtomic(journalPath, {
+  const quarantinedJournal: GcJournal = {
     ...journal,
     state: 'quarantined',
     quarantinePath,
     updatedAt: deps.now?.() ?? Date.now(),
-  } satisfies GcJournal, journal.runId);
-  if (await inspectCandidateContents(quarantinePath, false).catch(() => SUPERVISION_WORKTREE_GC_REASONS.UNKNOWN_CONTENT)) {
+  };
+  await writeJsonAtomic(journalPath, quarantinedJournal, journal.runId);
+  const quarantineGate = await verifyQuarantinedDeletionAllowed(quarantinePath, quarantinedJournal, root, projectName, deps);
+  if (quarantineGate === 'contents') {
     if (!await lstat(candidatePath).then(() => true, () => false)) await rename(quarantinePath, candidatePath).catch(() => {});
+    return false;
+  }
+  if (quarantineGate !== 'ok') {
     return false;
   }
   await (deps.removeDirectory ?? removeTree)(quarantinePath);
@@ -4090,44 +4211,11 @@ async function recoverInterruptedApply(
       await unlink(journalPath).catch(() => {});
       return { ok: true, deleted: 1, mutations: 1, releasedBytes: journal.candidateBytes ?? 0, assignmentId: journal.assignmentId };
     }
-    const parsed = await readMetadata(journal.quarantinePath).catch(() => undefined);
-    const metadataMatches = journal.metadataText ? Boolean(parsed && parsed.text === journal.metadataText) : !parsed;
-    const reference = metadataMatches
-      ? await Promise.resolve(parsed
-        ? deps.resolveRegistryReference(parsed.metadata)
-        : deps.resolveRegistryReferenceByAssignment?.({
-          assignmentId: journal.assignmentId,
-          sessionName: journal.sessionName ?? basename(dirname(journal.candidatePath)),
-          repoPath: journal.repoPath,
-        }) ?? { available: false })
-        .catch((): SupervisionWorktreeRegistryReference => ({ available: false }))
-      : undefined;
-    const isPairWorktree = journal.assignmentId.startsWith(TASK_PAIR_WORKTREE_PREFIX);
-    const orphanStillUnknown = !isPairWorktree && journal.orphan && reference?.available
-      && !reference.assignment && !reference.task;
-    const terminalStillAuthorized = !journal.orphan && Boolean(reference?.available)
-      && Boolean(reference?.assignment) && Boolean(reference?.task)
-      && reference!.assignment!.assignmentId === journal.assignmentId
-      && reference!.assignment!.taskId === journal.taskId
-      && reference!.task!.taskId === journal.taskId
-      && reference!.task!.projectName === projectName
-      && reference!.task!.assignments.some((assignment) => assignment.assignmentId === journal.assignmentId)
-      && !terminalAssignmentReason(
-        reference!,
-        journal.assignmentId,
-        deps.now?.() ?? Date.now(),
-        Math.max(60_000, deps.handoffGraceMs ?? SUPERVISION_WORKTREE_HANDOFF_GRACE_MS),
-      );
-    const pairStillEnded = metadataMatches
-      && await taskPairRemovalStillAuthorized(parsed?.metadata, journal.assignmentId, projectName, deps, Boolean(journal.orphan));
-    if (!quarantineStat.isDirectory() || quarantineStat.isSymbolicLink()
-      || !metadataMatches
-      || (parsed && (parsed.metadata.assignmentId !== journal.assignmentId || parsed.metadata.taskId !== journal.taskId))
-      || (!orphanStillUnknown && !terminalStillAuthorized && !pairStillEnded)
-      || await inspectCandidateContents(journal.quarantinePath, false).catch(() => SUPERVISION_WORKTREE_GC_REASONS.UNKNOWN_CONTENT)) {
+    const quarantineGate = await verifyQuarantinedDeletionAllowed(quarantinePath, journal, root, projectName, deps);
+    if (quarantineGate !== 'ok') {
       return { ok: false, deleted: 0, mutations: 0, releasedBytes: 0, assignmentId: journal.assignmentId };
     }
-    await (deps.removeDirectory ?? removeTree)(journal.quarantinePath);
+    await (deps.removeDirectory ?? removeTree)(quarantinePath);
     if (!journal.external) await removeEmptySessionParentDir(journal.candidatePath, root);
     await unlink(journalPath).catch(() => {});
     return { ok: true, deleted: 1, mutations: 1, releasedBytes: journal.candidateBytes ?? 0, assignmentId: journal.assignmentId };
@@ -4338,9 +4426,41 @@ export async function runSupervisionWorktreeGc(
         ...(candidate.external ? { external: true } : {}),
         updatedAt: deps.now?.() ?? Date.now(),
       };
-      // Re-verify active processes and current ownership / unapplied state AFTER byte measurement
-      // and backup, immediately before persisting the journal or mutating git / disk.
-      if (candidate.assignmentId.startsWith(TASK_PAIR_WORKTREE_PREFIX)) {
+      // Re-verify active processes, Git cleanliness / HEAD, and current ownership / unapplied state
+      // AFTER byte measurement and backup, immediately before persisting the journal or mutating git / disk.
+      let removalInspection = revalidated.inspection;
+      const isPairWorktree = candidate.assignmentId.startsWith(TASK_PAIR_WORKTREE_PREFIX);
+      if (isPairWorktree) {
+        if (!revalidated.repoMissing) {
+          const gitCheck = await verifyWorktreeCleanAtHead(
+            candidate.repoPath,
+            revalidated.verifiedHead,
+            () => (deps.inspectGit
+              ? deps.inspectGit(candidate.repoPath)
+              : inspectSupervisionGitWorktree(candidate.repoPath, { skipRemoteCheck: true })),
+            { allowUnregistered: revalidated.inspection?.registered === false },
+          );
+          if (!gitCheck.ok) {
+            const reason = gitCheck.reason === 'dirty'
+              ? SUPERVISION_WORKTREE_GC_REASONS.DIRTY
+              : gitCheck.reason === 'untracked'
+                ? SUPERVISION_WORKTREE_GC_REASONS.UNTRACKED
+                : gitCheck.reason === 'locked'
+                  ? SUPERVISION_WORKTREE_GC_REASONS.GIT_LOCKED
+                  : gitCheck.reason === 'unregistered'
+                    ? SUPERVISION_WORKTREE_GC_REASONS.GIT_UNREGISTERED
+                    : gitCheck.reason === 'head_changed'
+                      ? SUPERVISION_WORKTREE_GC_REASONS.UNPUSHED_BRANCH
+                      : (gitCheck.inspection?.reason ?? SUPERVISION_WORKTREE_GC_REASONS.GIT_UNAVAILABLE);
+            const detail = gitCheck.reason === 'head_changed'
+              ? (revalidated.orphan ? 'pair_orphan_head_changed' : 'pair_head_changed')
+              : (revalidated.orphan ? 'pair_orphan' : 'pair_kept');
+            entries.push({ ...revalidated.entry, action: 'retain', reason, detail });
+            await (deps.yieldControl ?? nextTurn)();
+            continue;
+          }
+          removalInspection = gitCheck.inspection;
+        }
         const latestParsed = await readMetadata(candidate.candidatePath).catch(() => undefined);
         const metadataUnchanged = Boolean(latestParsed && latestParsed.text === revalidated.metadataText);
         const finalGate = metadataUnchanged
@@ -4372,9 +4492,9 @@ export async function runSupervisionWorktreeGc(
       }
       mutations += 1;
       await writeJsonAtomic(journalPath, journal, runId);
-      const removedGit = revalidated.repoMissing || await (deps.removeRegisteredWorktree ?? removeRegisteredGitWorktree)(
-        revalidated.inspection!, candidate.repoPath,
-      );
+      const removedGit = revalidated.repoMissing || await (deps.removeRegisteredWorktree
+        ? deps.removeRegisteredWorktree(removalInspection!, candidate.repoPath)
+        : removeRegisteredGitWorktree(removalInspection!, candidate.repoPath, { force: !isPairWorktree }));
       if (!removedGit) {
         diagnostics.push({ code: 'git_worktree_remove_failed', assignmentId: candidate.assignmentId });
         const postFailure = await (deps.inspectGit ?? inspectSupervisionGitWorktree)(candidate.repoPath)

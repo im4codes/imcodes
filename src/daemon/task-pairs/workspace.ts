@@ -56,7 +56,9 @@ import { ensureSupervisionAssignmentWorktree, GIT_PROBE_TIMEOUT_MS } from '../su
 import {
   countTaskPairCommitsNotInAnyBranch,
   inspectSupervisionGitWorktree,
+  readGitHeadSha,
   removeRegisteredGitWorktree,
+  verifyWorktreeCleanAtHead,
   type SupervisionWorktreeGitInspection,
   type SupervisionWorktreeMetadata,
   type TaskPairBranchPatchCache,
@@ -769,6 +771,7 @@ export async function releaseTaskPairWorkspace(
   // would be lost. A cherry-picked equivalent in any branch is safe to remove.
   // A repo IM.codes made has no dev/origin: the pair's commits stay reachable on their branch after the worktree goes, and a
   // finished pair was merged into the project (or kept above), so only uncommitted work (checked before) is at risk.
+  const verifiedHead = await readGitHeadSha(repoPath);
   const notInAnyBranch = workspace.nonGit?.mode === 'git_init'
     ? 0
     : workspace.base
@@ -802,19 +805,24 @@ export async function releaseTaskPairWorkspace(
     if (stripResult.aborted) {
       return lastGate.value === 'active_process' ? { action: 'kept', reason: 'active_process' } : { action: 'skipped' };
     }
-    if (!stripResult.ok || stripResult.skipped.some((entry) => entry.reason === 'error')) {
+    if (!stripResult.ok || stripResult.skipped.some((entry) => entry.reason === 'error' || entry.reason === 'type_changed' || entry.reason === 'tracked' || entry.reason === 'not_ignored')) {
       return { action: 'kept', reason: 'untracked' };
     }
-    inspection = await inspectOnce();
-    if (!inspection.ok) return { action: 'kept', reason: 'unreadable' };
-    if (inspection.locked) return { action: 'kept', reason: 'locked' };
-    if (inspection.dirty) return { action: 'kept', reason: 'dirty' };
-    if (inspection.untracked) return { action: 'kept', reason: 'untracked' };
-    const postStripGate = await checkFinalMutableGate(repoPath, deps);
-    if (postStripGate === 'active_process') return { action: 'kept', reason: 'active_process' };
-    if (postStripGate === 'skipped') return { action: 'skipped' };
   }
-  if (!(await removeRegisteredGitWorktree(inspection, repoPath))) return { action: 'kept', reason: 'unreadable' };
+  // Shared pre-delete Git cleanliness + HEAD check immediately before non-force worktree removal.
+  const gitCheck = await verifyWorktreeCleanAtHead(repoPath, verifiedHead, inspectOnce, { allowUnregistered: inspection.registered === false });
+  if (!gitCheck.ok) {
+    if (gitCheck.reason === 'dirty') return { action: 'kept', reason: 'dirty' };
+    if (gitCheck.reason === 'untracked') return { action: 'kept', reason: 'untracked' };
+    if (gitCheck.reason === 'locked') return { action: 'kept', reason: 'locked' };
+    if (gitCheck.reason === 'head_changed') return { action: 'kept', reason: 'unpushed' };
+    return { action: 'kept', reason: 'unreadable' };
+  }
+  inspection = gitCheck.inspection;
+  const finalGate = await checkFinalMutableGate(repoPath, deps);
+  if (finalGate === 'active_process') return { action: 'kept', reason: 'active_process' };
+  if (finalGate === 'skipped') return { action: 'skipped' };
+  if (!(await removeRegisteredGitWorktree(inspection, repoPath, { force: false }))) return { action: 'kept', reason: 'unreadable' };
   await removeTree(assignmentRoot);
   await removeEmptySessionParentDir(assignmentRoot);
   return { action: 'removed' };

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import {
   chmodSync,
   existsSync,
@@ -44,6 +44,7 @@ import {
   createTaskPairBranchPatchCache,
   inspectSupervisionGitWorktree,
   listTaskPairCommitsNotInAnyBranch,
+  removeRegisteredGitWorktree,
   resetTaskPairCommitCacheForTests,
   runSupervisionWorktreeGc,
   setTaskPairGitObserverForTests,
@@ -1010,5 +1011,239 @@ describe('worktree cleanup optimizations (tsk_11b7d74558)', () => {
     } finally {
       setTaskPairStoreForTests(undefined);
     }
+  });
+
+  it('15. re-verifies Git cleanliness and HEAD after byte measurement and uses non-force remove for clean pair worktrees', async () => {
+    const repo = join(root, 'gc-dirty-race-repo');
+    const base = initRepo(repo, 'node_modules/\n');
+    const wtRoot = join(root, 'gc-dirty-race-wt');
+    const assignmentDir = join(wtRoot, 'imcodes', 'deck_wgc_exec', 'pair_tsk_dirty_race');
+    const wt = join(assignmentDir, 'repo');
+    mkdirSync(dirname(assignmentDir), { recursive: true });
+    git(repo, 'worktree', 'add', '--detach', wt, base);
+    writeFileSync(join(assignmentDir, 'metadata.json'), JSON.stringify({
+      taskId: 'tsk_dirty_race',
+      assignmentId: 'pair_tsk_dirty_race',
+      sessionName: 'deck_wgc_exec',
+      baseRevision: base,
+      repoPath: wt,
+      createdAt: new Date(Date.now() - TASK_PAIR_WORKSPACE_RETENTION_MS - 3600_000).toISOString(),
+    }));
+
+    // (a) Tracked edit + new untracked file saved during measureDirectoryBytes -> remove NOT called, files intact.
+    let removeCalledA = false;
+    let mutatedA = false;
+    const dirtyRes = await runSupervisionWorktreeGc({
+      projectName: 'proj-a',
+      mode: 'apply',
+      worktreesRoot: wtRoot,
+    }, {
+      protectedPaths: [],
+      resolveRegistryReference: () => ({ available: true }),
+      resolveTaskPairWorktree: () => ({ available: true, found: true, projectName: 'proj-a', terminal: true, retentionElapsed: true }),
+      hasProcessInside: async () => false,
+      measureDirectoryBytes: async () => {
+        if (!mutatedA) {
+          mutatedA = true;
+          writeFileSync(join(wt, 'app.txt'), 'unsaved editor change\n');
+          writeFileSync(join(wt, 'new-source.ts'), 'export const keepMe = 1;\n');
+        }
+        return 42;
+      },
+      removeRegisteredWorktree: async () => {
+        removeCalledA = true;
+        return false;
+      },
+    });
+    expect(removeCalledA).toBe(false);
+    expect(dirtyRes.deleted).toBe(0);
+    expect(dirtyRes.entries[0]).toMatchObject({ action: 'retain', reason: SUPERVISION_WORKTREE_GC_REASONS.DIRTY });
+    expect(readFileSync(join(wt, 'app.txt'), 'utf8')).toBe('unsaved editor change\n');
+    expect(readFileSync(join(wt, 'new-source.ts'), 'utf8')).toBe('export const keepMe = 1;\n');
+
+    // (c) Direct non-force removeRegisteredGitWorktree refuses removal when untracked file exists.
+    const dirtyInspection = await inspectSupervisionGitWorktree(wt, { skipRemoteCheck: true });
+    expect(await removeRegisteredGitWorktree(dirtyInspection, wt, { force: false })).toBe(false);
+    expect(existsSync(join(wt, 'new-source.ts'))).toBe(true);
+
+    // Clean worktree again, then (b) new commit (HEAD moves) during measureDirectoryBytes -> remove NOT called!
+    git(wt, 'checkout', '--', 'app.txt');
+    rmSync(join(wt, 'new-source.ts'));
+    let removeCalledB = false;
+    let mutatedB = false;
+    const headRes = await runSupervisionWorktreeGc({
+      projectName: 'proj-a',
+      mode: 'apply',
+      worktreesRoot: wtRoot,
+    }, {
+      protectedPaths: [],
+      resolveRegistryReference: () => ({ available: true }),
+      resolveTaskPairWorktree: () => ({ available: true, found: true, projectName: 'proj-a', terminal: true, retentionElapsed: true }),
+      hasProcessInside: async () => false,
+      measureDirectoryBytes: async () => {
+        if (!mutatedB) {
+          mutatedB = true;
+          commitFile(wt, 'late-commit.txt', 'committed late\n', 'late commit');
+        }
+        return 64;
+      },
+      removeRegisteredWorktree: async () => {
+        removeCalledB = true;
+        return false;
+      },
+    });
+    expect(removeCalledB).toBe(false);
+    expect(headRes.deleted).toBe(0);
+    expect(headRes.entries[0]).toMatchObject({
+      action: 'retain',
+      reason: SUPERVISION_WORKTREE_GC_REASONS.UNPUSHED_BRANCH,
+      detail: 'pair_head_changed',
+    });
+    expect(readFileSync(join(wt, 'late-commit.txt'), 'utf8')).toBe('committed late\n');
+  });
+
+  it('16. stripHeavyIgnoredDirs rejects symlink replaced by regular file or directory and re-checks ignore eligibility', async () => {
+    const ext = join(root, 'replace-ext');
+    mkdirSync(ext, { recursive: true });
+    writeFileSync(join(ext, 'sentinel.txt'), 'intact');
+
+    // (a) Trailing-slash untracked heavy symlink replaced by regular file -> skipped type_changed, file intact.
+    const repoA = join(root, 'replace-a');
+    initRepo(repoA, 'node_modules/\n');
+    symlinkSync(ext, join(repoA, 'node_modules'));
+    const resA = await stripHeavyIgnoredDirs(repoA, {
+      stillEligible: () => {
+        rmSync(join(repoA, 'node_modules'));
+        writeFileSync(join(repoA, 'node_modules'), 'real regular file');
+        return true;
+      },
+    });
+    expect(resA.removed).toEqual([]);
+    expect(resA.skipped).toContainEqual({ path: 'node_modules', reason: 'type_changed' });
+    expect(readFileSync(join(repoA, 'node_modules'), 'utf8')).toBe('real regular file');
+    expect(readFileSync(join(ext, 'sentinel.txt'), 'utf8')).toBe('intact');
+
+    // (b) Trailing-slash untracked heavy symlink replaced by regular directory -> skipped type_changed, dir intact.
+    const repoB = join(root, 'replace-b');
+    initRepo(repoB, 'node_modules/\n');
+    symlinkSync(ext, join(repoB, 'node_modules'));
+    const resB = await stripHeavyIgnoredDirs(repoB, {
+      stillEligible: () => {
+        rmSync(join(repoB, 'node_modules'));
+        mkdirSync(join(repoB, 'node_modules'), { recursive: true });
+        writeFileSync(join(repoB, 'node_modules', 'keep.txt'), 'dir data');
+        return true;
+      },
+    });
+    expect(resB.removed).toEqual([]);
+    expect(resB.skipped).toContainEqual({ path: 'node_modules', reason: 'type_changed' });
+    expect(readFileSync(join(repoB, 'node_modules', 'keep.txt'), 'utf8')).toBe('dir data');
+
+    // (c) Non-trailing-slash ignored heavy symlink replaced by regular file -> skipped type_changed, file intact.
+    const repoC = join(root, 'replace-c');
+    initRepo(repoC, 'node_modules\n');
+    symlinkSync(ext, join(repoC, 'node_modules'));
+    const resC = await stripHeavyIgnoredDirs(repoC, {
+      stillEligible: () => {
+        rmSync(join(repoC, 'node_modules'));
+        writeFileSync(join(repoC, 'node_modules'), 'keep ignored replacement file');
+        return true;
+      },
+    });
+    expect(resC.removed).toEqual([]);
+    expect(resC.skipped).toContainEqual({ path: 'node_modules', reason: 'type_changed' });
+    expect(readFileSync(join(repoC, 'node_modules'), 'utf8')).toBe('keep ignored replacement file');
+
+    // (d) Ignored dist/ loses ignore rule during stillEligible -> skipped not_ignored, dir intact.
+    const repoD = join(root, 'replace-d');
+    initRepo(repoD, 'dist/\n');
+    mkdirSync(join(repoD, 'dist'), { recursive: true });
+    writeFileSync(join(repoD, 'dist', 'keep.txt'), 'now unignored');
+    const resD = await stripHeavyIgnoredDirs(repoD, {
+      stillEligible: () => {
+        writeFileSync(join(repoD, '.gitignore'), '');
+        return true;
+      },
+    });
+    expect(resD.removed).toEqual([]);
+    expect(resD.skipped).toContainEqual({ path: 'dist', reason: 'not_ignored' });
+    expect(readFileSync(join(repoD, 'dist', 'keep.txt'), 'utf8')).toBe('now unignored');
+  });
+
+  it('17. quarantined crash recovery keeps directory and journal while a real process cwd is inside, then retries cleanly after exit', async () => {
+    const wtRoot = join(root, 'quar-wt');
+    const runId = 'quar-run-1';
+    const candidatePath = join(wtRoot, 'imcodes', 'deck_wgc_exec', 'pair_tsk_quar');
+    const quarantinePath = `${candidatePath}.gc-${runId}`;
+    const repoPath = join(candidatePath, 'repo');
+    mkdirSync(quarantinePath, { recursive: true });
+    const oldIso = new Date(Date.now() - TASK_PAIR_WORKSPACE_RETENTION_MS - 3600_000).toISOString();
+    const metadataText = JSON.stringify({
+      taskId: 'tsk_quar',
+      assignmentId: 'pair_tsk_quar',
+      sessionName: 'deck_wgc_exec',
+      baseRevision: 'a'.repeat(40),
+      repoPath,
+      createdAt: oldIso,
+    });
+    writeFileSync(join(quarantinePath, 'metadata.json'), metadataText);
+    const journalPath = join(wtRoot, '.supervision-worktree-gc-journal.json');
+    writeFileSync(journalPath, JSON.stringify({
+      version: 1,
+      runId,
+      state: 'quarantined',
+      candidatePath,
+      quarantinePath,
+      repoPath,
+      assignmentId: 'pair_tsk_quar',
+      taskId: 'tsk_quar',
+      projectName: 'proj-a',
+      metadataText,
+      sessionName: 'deck_wgc_exec',
+      candidateBytes: 100,
+      updatedAt: Date.now(),
+    }));
+
+    const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 20000)'], { cwd: quarantinePath, stdio: 'ignore' });
+    try {
+      await new Promise<void>((resolveSpawn, rejectSpawn) => {
+        child.once('spawn', () => resolveSpawn());
+        child.once('error', rejectSpawn);
+      });
+      let removeDirCalled = false;
+      const blockedRes = await runSupervisionWorktreeGc({
+        projectName: 'proj-a',
+        mode: 'apply',
+        worktreesRoot: wtRoot,
+      }, {
+        protectedPaths: [],
+        resolveRegistryReference: () => ({ available: true }),
+        resolveTaskPairWorktree: () => ({ available: true, found: true, projectName: 'proj-a', terminal: true, retentionElapsed: true }),
+        removeDirectory: async () => {
+          removeDirCalled = true;
+        },
+      });
+      expect(removeDirCalled).toBe(false);
+      expect(blockedRes.deleted).toBe(0);
+      expect(existsSync(quarantinePath)).toBe(true);
+      expect(existsSync(journalPath)).toBe(true);
+    } finally {
+      child.kill('SIGKILL');
+      await new Promise<void>((resolveExit) => child.once('exit', () => resolveExit()));
+    }
+
+    // After process exits, recovery deletes the quarantined directory and clears the journal.
+    const retryRes = await runSupervisionWorktreeGc({
+      projectName: 'proj-a',
+      mode: 'apply',
+      worktreesRoot: wtRoot,
+    }, {
+      protectedPaths: [],
+      resolveRegistryReference: () => ({ available: true }),
+      resolveTaskPairWorktree: () => ({ available: true, found: true, projectName: 'proj-a', terminal: true, retentionElapsed: true }),
+    });
+    expect(retryRes.deleted).toBe(1);
+    expect(existsSync(quarantinePath)).toBe(false);
+    expect(existsSync(journalPath)).toBe(false);
   });
 });

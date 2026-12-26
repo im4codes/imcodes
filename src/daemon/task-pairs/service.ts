@@ -3279,7 +3279,7 @@ export class TaskPairService {
         : await stripHeavyIgnoredDirs(workspace.path, { ...deps, stillEligible, keepPaths });
       // Unreadable git state: leave it unstripped so a later sweep retries.
       // A directory that could not be removed leaves the pair unstripped, so the next sweep retries it.
-      if (!result.ok || result.aborted || result.skipped.some((entry) => entry.reason === 'error') || !isStoreEligible()) return false;
+      if (!result.ok || result.aborted || result.skipped.some((entry) => entry.reason === 'error' || entry.reason === 'type_changed' || entry.reason === 'tracked' || entry.reason === 'not_ignored') || !isStoreEligible()) return false;
       const latestStored = store.getPair(project, taskId);
       const latest = latestStored?.state;
       if (!latest?.workspace) return false;

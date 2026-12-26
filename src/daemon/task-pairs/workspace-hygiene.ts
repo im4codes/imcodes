@@ -155,11 +155,18 @@ export async function trackedUnder(repoPath: string, paths: readonly string[]): 
   return holders;
 }
 
-/** Repo-relative, slash-separated paths of the heavy ignored directories (or untracked heavy symlinks) in a worktree. */
-export async function listStrippablePaths(
+export type StrippableCandidateSource = 'ignored' | 'untracked_symlink';
+
+export interface StrippableCandidate {
+  path: string;
+  source: StrippableCandidateSource;
+}
+
+/** Repo-relative candidates preserving whether each entry came from git-ignored dirs or untracked heavy symlinks. */
+export async function listStrippableCandidates(
   repoPath: string,
   deps: { listIgnored?: typeof listIgnoredEntries; listUntracked?: typeof listUntrackedEntries; tracked?: typeof trackedUnder } = {},
-): Promise<string[] | undefined> {
+): Promise<StrippableCandidate[] | undefined> {
   const ignored = await (deps.listIgnored ?? listIgnoredEntries)(repoPath);
   if (!ignored) return undefined;
   const ignoredCandidates = ignored
@@ -175,12 +182,28 @@ export async function listStrippablePaths(
     .map(isHeavyCandidatePath)
     .filter((entry): entry is string => entry !== undefined);
   const untrackedSymlinks = untrackedRaw.length > 0 ? await filterExistingSymlinks(repoPath, untrackedRaw) : [];
-  const candidates = [...new Set([...ignoredCandidates, ...untrackedSymlinks])];
-  if (candidates.length === 0) return [];
-  const holders = await (deps.tracked ?? trackedUnder)(repoPath, candidates);
+  const byPath = new Map<string, StrippableCandidateSource>();
+  for (const rel of ignoredCandidates) byPath.set(rel, 'ignored');
+  for (const rel of untrackedSymlinks) {
+    if (!byPath.has(rel)) byPath.set(rel, 'untracked_symlink');
+  }
+  if (byPath.size === 0) return [];
+  const allPaths = [...byPath.keys()];
+  const holders = await (deps.tracked ?? trackedUnder)(repoPath, allPaths);
   // Fail closed: if git cannot say whether a candidate holds tracked files, remove nothing.
   if (!holders) return undefined;
-  return candidates.filter((entry) => !holders.has(entry));
+  return allPaths
+    .filter((entry) => !holders.has(entry))
+    .map((entry) => ({ path: entry, source: byPath.get(entry)! }));
+}
+
+/** Repo-relative, slash-separated paths of the heavy ignored directories (or untracked heavy symlinks) in a worktree. */
+export async function listStrippablePaths(
+  repoPath: string,
+  deps: { listIgnored?: typeof listIgnoredEntries; listUntracked?: typeof listUntrackedEntries; tracked?: typeof trackedUnder } = {},
+): Promise<string[] | undefined> {
+  const candidates = await listStrippableCandidates(repoPath, deps);
+  return candidates?.map((entry) => entry.path);
 }
 
 function execRemove(targetPath: string): Promise<boolean> {
@@ -276,7 +299,7 @@ export interface StripResult {
   /** Repo-relative paths removed. */
   removed: string[];
   /** Candidates left alone, with why. */
-  skipped: Array<{ path: string; reason: 'kept_path' | 'outside_worktree' | 'symlinked_parent' | 'missing' | 'error' }>;
+  skipped: Array<{ path: string; reason: 'kept_path' | 'outside_worktree' | 'symlinked_parent' | 'missing' | 'type_changed' | 'tracked' | 'not_ignored' | 'error' }>;
   /** The pair changed mid-strip; nothing further was removed. */
   aborted: boolean;
 }
@@ -301,12 +324,15 @@ function overlaps(a: string, b: string): boolean {
 /** Strip a worktree's rebuildable ignored directories. Commits, tracked files and uncommitted work are never touched. */
 export async function stripHeavyIgnoredDirs(repoPath: string, deps: StripDeps = {}): Promise<StripResult> {
   const result: StripResult = { ok: false, removed: [], skipped: [], aborted: false };
-  const candidates = await listStrippablePaths(repoPath, { listIgnored: deps.listIgnored, listUntracked: deps.listUntracked, tracked: deps.tracked });
+  const candidates = await listStrippableCandidates(repoPath, { listIgnored: deps.listIgnored, listUntracked: deps.listUntracked, tracked: deps.tracked });
   if (!candidates) return result;
   result.ok = true;
   const root = await realpath(repoPath).catch(() => undefined);
   if (!root) return result;
-  for (const rel of candidates) {
+  const hasRealGit = !deps.listIgnored;
+  const checkTracked = deps.tracked ?? trackedUnder;
+  for (const candidate of candidates) {
+    const rel = candidate.path;
     if (deps.stillEligible && !(await deps.stillEligible())) { result.aborted = true; return result; }
     const absolute = toAbsoluteCandidate(repoPath, rel);
     if (!absolute) { result.skipped.push({ path: rel, reason: 'outside_worktree' }); continue; }
@@ -315,9 +341,43 @@ export async function stripHeavyIgnoredDirs(repoPath: string, deps: StripDeps = 
     // would make this delete somewhere else.
     const parent = await realpath(dirname(absolute)).catch(() => undefined);
     if (!parent || (parent !== root && !parent.startsWith(`${root}${sep}`))) { result.skipped.push({ path: rel, reason: 'symlinked_parent' }); continue; }
-    if (!(await lstat(absolute).catch(() => undefined))) { result.skipped.push({ path: rel, reason: 'missing' }); continue; }
+    const entryStat = await lstat(absolute).catch(() => undefined);
+    if (!entryStat) { result.skipped.push({ path: rel, reason: 'missing' }); continue; }
+    // Re-verify expected entry type after async eligibility checks: a symlink or directory
+    // replaced by a regular file (or an untracked symlink replaced by a directory) MUST survive.
+    if (candidate.source === 'untracked_symlink') {
+      if (!entryStat.isSymbolicLink() || !HEAVY.has(basename(rel))) {
+        result.skipped.push({ path: rel, reason: 'type_changed' });
+        continue;
+      }
+    } else if (!entryStat.isDirectory() && !entryStat.isSymbolicLink()) {
+      result.skipped.push({ path: rel, reason: 'type_changed' });
+      continue;
+    }
+    // Re-check tracked status and (for ignored entries under real git) ignore eligibility immediately before removal.
+    const trackedNow = await checkTracked(repoPath, [rel]);
+    if (!trackedNow || trackedNow.has(rel)) {
+      result.skipped.push({ path: rel, reason: 'tracked' });
+      continue;
+    }
+    if (candidate.source === 'ignored' && hasRealGit) {
+      const stillIgnoredOut = await git(repoPath, ['ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory', '--', rel]);
+      const stillIgnored = stillIgnoredOut !== undefined
+        && stillIgnoredOut.split('\0').filter(Boolean).some((entry) => entry.replace(/\/+$/, '') === rel);
+      if (!stillIgnored) {
+        result.skipped.push({ path: rel, reason: 'not_ignored' });
+        continue;
+      }
+    }
     try {
-      await (deps.remove ?? removeTree)(absolute);
+      if (deps.remove) {
+        await deps.remove(absolute);
+      } else if (candidate.source === 'untracked_symlink' || entryStat.isSymbolicLink()) {
+        // Dedicated symlink unlink path: never recursively deletes a directory or follows a link.
+        await unlink(absolute);
+      } else {
+        await removeTree(absolute);
+      }
       result.removed.push(rel);
     } catch {
       result.skipped.push({ path: rel, reason: 'error' });
@@ -338,25 +398,34 @@ export async function stripHeavyNamedDirs(rootPath: string, deps: Pick<StripDeps
   const result: StripResult = { ok: true, removed: [], skipped: [], aborted: false };
   const root = await realpath(rootPath).catch(() => undefined);
   if (!root) return { ...result, ok: false };
-  const candidates: string[] = [];
+  const candidates: Array<{ path: string; kind: 'symlink' | 'dir' }> = [];
   const stack: string[] = [''];
   while (stack.length > 0) {
     const relDir = stack.pop()!;
     const entries = await readdir(path.join(root, relDir), { withFileTypes: true }).catch(() => []);
     for (const entry of entries) {
       const rel = relDir ? `${relDir}/${entry.name}` : entry.name;
-      if (HEAVY.has(entry.name) && (entry.isDirectory() || entry.isSymbolicLink())) candidates.push(rel);
+      if (HEAVY.has(entry.name) && entry.isSymbolicLink()) candidates.push({ path: rel, kind: 'symlink' });
+      else if (HEAVY.has(entry.name) && entry.isDirectory()) candidates.push({ path: rel, kind: 'dir' });
       else if (entry.isDirectory() && entry.name !== '.git') stack.push(rel);
     }
   }
-  for (const rel of candidates) {
+  for (const candidate of candidates) {
+    const rel = candidate.path;
     if (deps.stillEligible && !(await deps.stillEligible())) { result.aborted = true; return result; }
     const absolute = toAbsoluteCandidate(root, rel);
     if (!absolute) { result.skipped.push({ path: rel, reason: 'outside_worktree' }); continue; }
     if ((deps.keepPaths ?? []).some((keep) => overlaps(absolute, keep))) { result.skipped.push({ path: rel, reason: 'kept_path' }); continue; }
-    if (!(await lstat(absolute).catch(() => undefined))) { result.skipped.push({ path: rel, reason: 'missing' }); continue; }
+    const entryStat = await lstat(absolute).catch(() => undefined);
+    if (!entryStat) { result.skipped.push({ path: rel, reason: 'missing' }); continue; }
+    if (candidate.kind === 'symlink' ? !entryStat.isSymbolicLink() : !entryStat.isDirectory()) {
+      result.skipped.push({ path: rel, reason: 'type_changed' });
+      continue;
+    }
     try {
-      await (deps.remove ?? removeTree)(absolute);
+      if (deps.remove) await deps.remove(absolute);
+      else if (candidate.kind === 'symlink') await unlink(absolute);
+      else await removeTree(absolute);
       result.removed.push(rel);
     } catch {
       result.skipped.push({ path: rel, reason: 'error' });
