@@ -322,8 +322,12 @@ describe('imcodes rcu CLI (machine-rcu)', () => {
         ),
       );
       // Native executables go through ProcessStartInfo with CommandLineToArgvW quoting (preserves "" in PS 5.1)
+      // and inherit stdout/stderr pipes directly (no ReadToEndAsync buffering that defeats truncation or hides pre-timeout output).
       expect(sentCmd).toContain("$__r.CommandType -eq 'Application'");
       expect(sentCmd).toContain('Diagnostics.Process');
+      expect(sentCmd).not.toContain('ReadToEndAsync');
+      expect(sentCmd).not.toContain('RedirectStandardOutput');
+      expect(sentCmd).not.toContain('RedirectStandardError');
       expect(sentCmd).toContain(`$__s.Arguments='"two words" "" "a\\"b" "C:\\dir\\\\" "a\\\\\\"b" "it''s ok" "$env:PATH" "%TEMP%" "a\u2019\u2019b"'`);
       // Cmdlets/functions/scripts fall back to `& $__c @__a`
       expect(sentCmd).toContain(`$__a=@('two words','','a"b','C:\\dir\\','a\\"b','it''s ok','$env:PATH','%TEMP%','a\u2019\u2019b')`);

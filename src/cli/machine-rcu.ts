@@ -273,11 +273,13 @@ function formatPowerShellCommandTokens(tokens: readonly string[]): string {
   const args = tokens.slice(1);
   const psArgs = `@(${args.map(quotePowerShellSingle).join(',')})`;
   const nativeArgsLine = quotePowerShellSingle(args.map(quoteWindowsArgument).join(' '));
+  // Inherit parent stdout/stderr pipes directly (no ReadToEndAsync buffering) so the node
+  // runner's streaming collector, 96 KiB truncation, and pre-timeout diagnostics stay intact.
   return [
     `$__c=${psCommand}`,
     `$__a=${psArgs}`,
     `$__r=Get-Command -Name $__c -ErrorAction Stop|Select-Object -First 1`,
-    `if($__r.CommandType -eq 'Application'){$__p=New-Object Diagnostics.Process;$__s=$__p.StartInfo;$__s.FileName=$__r.Source;$__s.Arguments=${nativeArgsLine};$__s.UseShellExecute=$false;$__s.RedirectStandardOutput=$true;$__s.RedirectStandardError=$true;$__s.WorkingDirectory=(Get-Location -PSProvider FileSystem).ProviderPath;[void]$__p.Start();$__o=$__p.StandardOutput.ReadToEndAsync();$__e=$__p.StandardError.ReadToEndAsync();$__p.WaitForExit();[Console]::Out.Write($__o.GetAwaiter().GetResult());[Console]::Error.Write($__e.GetAwaiter().GetResult());exit $__p.ExitCode}else{& $__c @__a}`,
+    `if($__r.CommandType -eq 'Application'){$__p=New-Object Diagnostics.Process;$__s=$__p.StartInfo;$__s.FileName=$__r.Source;$__s.Arguments=${nativeArgsLine};$__s.UseShellExecute=$false;$__s.WorkingDirectory=(Get-Location -PSProvider FileSystem).ProviderPath;[void]$__p.Start();$__p.WaitForExit();exit $__p.ExitCode}else{& $__c @__a}`,
   ].join(';');
 }
 
