@@ -536,6 +536,128 @@ describe('iframe-teardown dual-origin real Chromium WindowProxy preservation', (
           afterLoad: { settledCalls: 1, secondCalls: 1 },
         },
       });
+
+      // Case 6: CloudDocsPanel-shaped preview <-> list switch + snapshot-frozen retiring list WITHOUT moveBefore
+      const listSwitchResult = await page.evaluate(async (remoteUrl: string) => {
+        const proto = Element.prototype as Element & { moveBefore?: unknown };
+        const savedMoveBefore = proto.moveBefore;
+        delete proto.moveBefore;
+        try {
+          const it = (window as unknown as Record<string, any>).__IT;
+          const root = document.getElementById('root')!;
+          let seq = 1;
+          const observedWs: Array<string> = [];
+          const ready = new Promise<void>((resolve) => {
+            const onMsg = (ev: MessageEvent) => {
+              if (ev.data?.type === 'CROSS_READY') {
+                window.removeEventListener('message', onMsg);
+                resolve();
+              }
+            };
+            window.addEventListener('message', onMsg);
+          });
+
+          function PreviewChild({ wsId, src }: { wsId: string | null; src: string }) {
+            if (!wsId) throw new Error('retiring preview received null ws');
+            observedWs.push(wsId);
+            return it.h('div', { 'data-testid': 'stage' }, it.h(it.DeferredCrossOriginFrame, { src, active: true }));
+          }
+
+          function PanelHarness({
+            items,
+            wsId,
+          }: {
+            items: Array<{ key: string; src: string }>;
+            wsId: string | null;
+          }) {
+            const rendered = it.useDeferredRetiringItems(wsId ? items : [], (x: { key: string }) => x.key);
+            const showPreview = Boolean(wsId && items.length > 0);
+            return it.h(
+              'div',
+              { 'data-testid': 'panel-root' },
+              showPreview
+                ? it.h('div', { 'data-testid': 'preview-header' }, 'preview')
+                : it.h('div', { 'data-testid': 'list-view' }, 'list'),
+              rendered.map((item: any) =>
+                it.h(
+                  it.DeferredRetireSlot,
+                  {
+                    key: item.key,
+                    isRetiring: item.isRetiring,
+                    onSettled: item.onSettled,
+                    testId: 'preview-retire-host',
+                    children: item.isRetiring
+                      ? null
+                      : it.h(PreviewChild, { wsId, src: item.value.src }),
+                  },
+                ),
+              ),
+            );
+          }
+
+          it.render(it.h(PanelHarness, { items: [{ key: `${seq}:doc-1`, src: remoteUrl }], wsId: 'ws-live' }), root);
+          await ready;
+          const origFrame = root.querySelector('iframe') as HTMLIFrameElement;
+          const origWin = origFrame.contentWindow;
+          const origParent = origFrame.parentNode;
+          const blankLoaded = new Promise<void>((resolve) => {
+            origFrame.addEventListener('load', () => {
+              if (origFrame.getAttribute('src') === 'about:blank') resolve();
+            });
+          });
+
+          // Switch back to list AND clear ws to null simultaneously (outer panel stays mounted!)
+          it.render(it.h(PanelHarness, { items: [], wsId: null }), root);
+          await new Promise((r) => setTimeout(r, 0));
+          const listVisibleImmediately = Boolean(root.querySelector('[data-testid="list-view"]'));
+          const retiringHidden = root.querySelector('[data-testid="preview-retire-host"]')?.getAttribute('aria-hidden') === 'true';
+          const connectedWhileRetiring = origFrame.isConnected;
+          const sameParentWhileRetiring = origFrame.parentNode === origParent;
+          const sameWinWhileRetiring = origFrame.contentWindow === origWin;
+
+          // Reopen same doc under incremented seq while old retiring iframe is still unloading
+          seq += 1;
+          it.render(it.h(PanelHarness, { items: [{ key: `${seq}:doc-1`, src: remoteUrl }], wsId: 'ws-2' }), root);
+          await new Promise((r) => setTimeout(r, 0));
+          const twoFramesDuringReopen = root.querySelectorAll('iframe').length === 2;
+          const oldAliveDuringReopen = origFrame.isConnected && origFrame.contentWindow === origWin;
+
+          await blankLoaded;
+          await new Promise((r) => setTimeout(r, 20));
+          const oldCleanedAfterBlank = !origFrame.isConnected && !root.querySelector('[data-testid="preview-retire-host"]');
+          const reopenedAliveAfterBlank = root.querySelectorAll('iframe').length === 1;
+          const neverSawNullWs = observedWs.every((w) => Boolean(w));
+
+          it.render(null, root);
+          return {
+            listVisibleImmediately,
+            retiringHidden,
+            connectedWhileRetiring,
+            sameParentWhileRetiring,
+            sameWinWhileRetiring,
+            twoFramesDuringReopen,
+            oldAliveDuringReopen,
+            oldCleanedAfterBlank,
+            reopenedAliveAfterBlank,
+            neverSawNullWs,
+          };
+        } finally {
+          if (savedMoveBefore !== undefined) proto.moveBefore = savedMoveBefore;
+        }
+      }, crossUrl);
+
+      expect(listSwitchResult).toEqual({
+        listVisibleImmediately: true,
+        retiringHidden: true,
+        connectedWhileRetiring: true,
+        sameParentWhileRetiring: true,
+        sameWinWhileRetiring: true,
+        twoFramesDuringReopen: true,
+        oldAliveDuringReopen: true,
+        oldCleanedAfterBlank: true,
+        reopenedAliveAfterBlank: true,
+        neverSawNullWs: true,
+      });
     } finally {
       await browser.close();
     }

@@ -671,4 +671,95 @@ describe('iframe teardown helper & pre-detach cleanup', () => {
       if (saved !== undefined) proto.moveBefore = saved;
     }
   });
+
+  it('freezes retiring FileBrowser snapshot so return-to-overview clearing ws/serverId never crashes or rebinds a retiring preview', () => {
+    const proto = Element.prototype as Element & { moveBefore?: unknown };
+    const saved = proto.moveBefore;
+    delete proto.moveBefore;
+    try {
+      const seenWs: Array<{ onMessage: () => void } | null> = [];
+      const seenServers: Array<string | null> = [];
+      let wsClearedError: unknown = null;
+
+      function FakeFileBrowser({ ws, serverId, src }: { ws: { onMessage: () => void }; serverId: string; src: string }) {
+        seenWs.push(ws);
+        seenServers.push(serverId);
+        if (!ws || typeof ws.onMessage !== 'function') {
+          wsClearedError = new Error('ws.onMessage called on null');
+          throw wsClearedError;
+        }
+        ws.onMessage();
+        return <iframe data-testid="fb-frame" src={src} />;
+      }
+
+      function AppLikeHarness({
+        ws,
+        serverId,
+        previews,
+      }: {
+        ws: { onMessage: () => void } | null;
+        serverId: string | null;
+        previews: Array<{ key: string; src: string }>;
+      }) {
+        const rendered = useDeferredRetiringItems(ws ? previews : [], (p) => p.key);
+        return (
+          <div>
+            {rendered.map((item) => {
+              if (item.isRetiring) {
+                return (
+                  <DeferredRetireSlot
+                    key={item.key}
+                    isRetiring={true}
+                    onSettled={item.onSettled}
+                    testId={`retire-fb-${item.key}`}
+                  >
+                    {null}
+                  </DeferredRetireSlot>
+                );
+              }
+              return (
+                <DeferredRetireSlot
+                  key={item.key}
+                  isRetiring={false}
+                  onSettled={item.onSettled}
+                  testId={`retire-fb-${item.key}`}
+                >
+                  <FakeFileBrowser ws={ws!} serverId={serverId!} src={item.value.src} />
+                </DeferredRetireSlot>
+              );
+            })}
+          </div>
+        );
+      }
+
+      const origWs = { onMessage: vi.fn() };
+      const { container, rerender } = render(
+        <AppLikeHarness
+          ws={origWs}
+          serverId="srv-1"
+          previews={[{ key: 'fp-1', src: 'https://preview.example/doc' }]}
+        />,
+      );
+      const frame = container.querySelector('[data-testid="fb-frame"]') as HTMLIFrameElement;
+      expect(frame).toBeTruthy();
+
+      // Simulate return-to-overview: previews cleared, serverId switched/cleared, ws cleared to null!
+      act(() => {
+        rerender(<AppLikeHarness ws={null} serverId={null} previews={[]} />);
+      });
+      expect(wsClearedError).toBeNull();
+      expect(seenWs.every((w) => w === origWs)).toBe(true);
+      expect(seenServers.every((s) => s === 'srv-1')).toBe(true);
+      expect(frame.isConnected).toBe(true);
+      expect(container.querySelector('[data-testid="retire-fb-fp-1"]')?.getAttribute('aria-hidden')).toBe('true');
+
+      act(() => {
+        frame.dispatchEvent(new Event('load'));
+      });
+      expect(frame.isConnected).toBe(false);
+      expect(container.querySelector('[data-testid="retire-fb-fp-1"]')).toBeNull();
+    } finally {
+      if (saved !== undefined) proto.moveBefore = saved;
+    }
+  });
 });

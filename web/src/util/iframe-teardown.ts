@@ -697,6 +697,14 @@ export function DeferredRetireSlot(props: DeferredRetireSlotProps) {
   const onSettledRef = useRef(onSettled);
   onSettledRef.current = onSettled;
   const startedRef = useRef(false);
+  // Freeze the last live VNode snapshot so retiring panels never receive cleared
+  // connections (e.g. `ws = null` on return-to-overview) or rebound server/session
+  // scope while waiting for cross-origin `about:blank` settlement.
+  const lastLiveChildrenRef = useRef<ComponentChildren>(isRetiring ? null : children);
+  if (!isRetiring) {
+    lastLiveChildrenRef.current = children;
+  }
+  const renderedChildren = isRetiring ? lastLiveChildrenRef.current : children;
 
   useEffect(() => {
     const el = hostRef.current;
@@ -726,7 +734,7 @@ export function DeferredRetireSlot(props: DeferredRetireSlotProps) {
     'data-testid': isRetiring && testId ? testId : undefined,
     'aria-hidden': isRetiring ? 'true' : undefined,
     style: isRetiring ? OFFSCREEN_HIDE_STYLE : LIVE_HOST_WRAPPER_STYLE,
-  }, children);
+  }, renderedChildren);
 }
 
 export interface DeferredCloseHostProps {

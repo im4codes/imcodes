@@ -27024,6 +27024,18 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
        *  over within one tick. */}
       {renderedFilePreviews.map((item) => {
         const entry = item.value;
+        if (item.isRetiring) {
+          return (
+            <DeferredRetireSlot
+              key={item.key}
+              isRetiring={true}
+              onSettled={item.onSettled}
+              testId={`file-preview-retire-host-${entry.windowId}`}
+            >
+              {null}
+            </DeferredRetireSlot>
+          );
+        }
         const previewCacheKey = buildFilePreviewCacheKey(entry.serverId, entry.request.sessionName, entry.request.rootPath, entry.request.path);
         const cachedEntry = previewFileCache[previewCacheKey];
         const previewTitle = resolveFilePreviewTitle(entry.request.path, trans('fileBrowser.preview'));

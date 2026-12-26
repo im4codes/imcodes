@@ -18,6 +18,7 @@ const HTML_SAFE_PREVIEW_TSX = readFileSync(resolve(WEB_DIR, 'src/components/Html
 const LOCAL_WEB_PREVIEW_TSX = readFileSync(resolve(WEB_DIR, 'src/components/LocalWebPreviewPanel.tsx'), 'utf8');
 const CHAT_VIEW_TSX = readFileSync(resolve(WEB_DIR, 'src/components/ChatView.tsx'), 'utf8');
 const SESSION_TABS_TSX = readFileSync(resolve(WEB_DIR, 'src/components/SessionTabs.tsx'), 'utf8');
+const CLOUD_DOCS_PANEL_TSX = readFileSync(resolve(WEB_DIR, 'src/components/CloudDocsPanel.tsx'), 'utf8');
 const IFRAME_TEARDOWN_TS = readFileSync(resolve(WEB_DIR, 'src/util/iframe-teardown.ts'), 'utf8');
 const APP_DELEGATE_SWIFT = readFileSync(resolve(WEB_DIR, 'ios/App/App/AppDelegate.swift'), 'utf8');
 
@@ -822,6 +823,10 @@ describe('iOS WKWebView render & animation isolation guard', () => {
     expect(appCode).toContain('cloud-docs-retire-host');
     expect(appCode).toContain('useDeferredRetiringItems');
     expect(appCode).toContain('file-preview-retire-host-');
+    expect(teardownCode).toContain('lastLiveChildrenRef');
+    const cloudDocsCode = stripJsComments(CLOUD_DOCS_PANEL_TSX);
+    expect(cloudDocsCode).toContain('useDeferredRetiringItems');
+    expect(cloudDocsCode).toContain('cloud-docs-preview-retire-host');
 
     const busyBodies = findRuleBodies(blocks, '.tab.busy');
     expect(getDeclarationValues(busyBodies, 'isolation').some((v) => /\bisolate\b/i.test(v))).toBe(true);

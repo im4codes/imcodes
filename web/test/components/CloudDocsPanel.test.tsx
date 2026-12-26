@@ -35,6 +35,7 @@ vi.mock('react-i18next', () => ({
 }));
 
 const officePreviewPropsSpy = vi.fn();
+let mockOfficePreviewIframeSrc: string | null = null;
 vi.mock('../../src/components/OfficePreview.js', () => ({
   default: (props: Record<string, unknown>) => {
     officePreviewPropsSpy(props);
@@ -46,7 +47,11 @@ vi.mock('../../src/components/OfficePreview.js', () => ({
         data-read-only={String(Boolean(props.readOnly))}
         data-has-src-url={String(Boolean(props.srcUrl))}
         data-initial-mode={String(props.initialMode ?? '')}
-      />
+      >
+        {mockOfficePreviewIframeSrc ? (
+          <iframe data-testid="mock-office-iframe" src={mockOfficePreviewIframeSrc} />
+        ) : null}
+      </div>
     );
   },
 }));
@@ -4205,6 +4210,84 @@ describe('CloudDocsPanel', () => {
     } finally {
       Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: origInnerWidth });
       Object.defineProperty(window, 'matchMedia', { configurable: true, writable: true, value: origMatchMedia });
+    }
+  });
+
+  it('keeps CloudDocsPanel OfficePreview connected & hidden in-place without moveBefore on back-to-list and isolates rapid reopen', async () => {
+    const proto = Element.prototype as Element & { moveBefore?: unknown };
+    const savedMoveBefore = proto.moveBefore;
+    delete proto.moveBefore;
+    mockOfficePreviewIframeSrc = 'https://oo-retire.example/editor';
+    try {
+      const doc = makeDoc({ id: 'doc-retire-1', name: 'RetireSpec.docx' });
+      listCloudDocsApiMock.mockResolvedValue({
+        folders: [],
+        docs: [doc],
+        sharedFolders: [],
+        sharedDocs: [],
+      });
+      listRecentDocumentsApiMock.mockResolvedValue({ items: [] });
+
+      const { container } = render(<CloudDocsPanel initialTab="my_docs" />);
+      const row = await screen.findByTestId('cloud-doc-row-doc-retire-1');
+
+      fireEvent.click(row.querySelector('button.cloud-docs-row-main')!);
+      const firstFrame = await waitFor(() => {
+        const el = container.querySelector('[data-testid="mock-office-iframe"]') as HTMLIFrameElement | null;
+        expect(el).toBeTruthy();
+        return el!;
+      });
+      const firstParent = firstFrame.parentNode;
+
+      // Guard against jsdom's synthetic async about:blank load firing during refreshData() microtask.
+      const nativeAdd = firstFrame.addEventListener.bind(firstFrame);
+      const savedLoadListeners: EventListenerOrEventListenerObject[] = [];
+      vi.spyOn(firstFrame, 'addEventListener').mockImplementation((type, listener, opts) => {
+        if (type === 'load' && listener) {
+          savedLoadListeners.push(listener);
+          return;
+        }
+        nativeAdd(type, listener, opts);
+      });
+      act(() => {
+        fireEvent.click(screen.getByTestId('cloud-docs-preview-back'));
+      });
+      expect(container.querySelector('[data-testid="cloud-docs-header"]')).toBeTruthy();
+      const retiringHost = container.querySelector('[data-testid="cloud-docs-preview-retire-host"]') as HTMLElement | null;
+      expect({
+        hasRetire: Boolean(retiringHost),
+        connected: firstFrame.isConnected,
+        sameParent: firstFrame.parentNode === firstParent,
+        src: firstFrame.getAttribute('src'),
+      }).toEqual({
+        hasRetire: true,
+        connected: true,
+        sameParent: true,
+        src: 'about:blank',
+      });
+      expect(retiringHost?.getAttribute('aria-hidden')).toBe('true');
+      expect(retiringHost?.style.visibility).toBe('hidden');
+
+      const reopenedRow = await screen.findByTestId('cloud-doc-row-doc-retire-1');
+      act(() => {
+        fireEvent.click(reopenedRow.querySelector('button.cloud-docs-row-main')!);
+      });
+      expect(container.querySelectorAll('[data-testid="mock-office-iframe"]')).toHaveLength(2);
+      expect(firstFrame.isConnected).toBe(true);
+
+      // Now commit about:blank load explicitly and confirm only the reopened frame remains.
+      act(() => {
+        for (const l of savedLoadListeners) {
+          if (typeof l === 'function') l(new Event('load'));
+          else l.handleEvent(new Event('load'));
+        }
+      });
+      expect(firstFrame.isConnected).toBe(false);
+      expect(container.querySelector('[data-testid="cloud-docs-preview-retire-host"]')).toBeNull();
+      expect(container.querySelectorAll('[data-testid="mock-office-iframe"]')).toHaveLength(1);
+    } finally {
+      mockOfficePreviewIframeSrc = null;
+      if (savedMoveBefore !== undefined) proto.moveBefore = savedMoveBefore;
     }
   });
 });
