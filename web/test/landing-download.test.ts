@@ -618,9 +618,11 @@ describe('landing/index.html Liquid Glass UI, IM.codes pain-point narrative & de
     const pain5Text = doc.querySelectorAll('#pillars .pillar-card')[4]?.textContent ?? '';
     expect(pain5Text).toContain('Remote Computer Use');
     expect(pain5Text).toContain('RCU');
+    expect(doc.querySelector('#pillars a[href="https://github.com/im4codes/remote-computer-use"]')).toBeTruthy();
+    expect(doc.querySelector('#aikvm a[href="https://github.com/im4codes/remote-computer-use"][data-i18n="rcu_cta_repo"]')).toBeTruthy();
     dom.window.close();
 
-    // 2. All 7 READMEs: no OCU outside preserved .gif filename; every README highlights Remote Computer Use + RCU
+    // 2. All 7 READMEs: no OCU outside preserved .gif filename; every README highlights Remote Computer Use + RCU + repo link
     const readmeFiles = [
       'README.md',
       'README.i18n/README.zh-CN.md',
@@ -635,6 +637,7 @@ describe('landing/index.html Liquid Glass UI, IM.codes pain-point narrative & de
       expect(content.replaceAll('03-phone-first-4k-rd-ocu.gif', ''), `${rel} still contains OCU`).not.toMatch(/\bOCU\b/);
       expect(content, `${rel} missing Remote Computer Use`).toContain('Remote Computer Use');
       expect(content, `${rel} missing RCU`).toContain('RCU');
+      expect(content, `${rel} missing remote-computer-use repo link`).toContain('https://github.com/im4codes/remote-computer-use');
     }
 
     // 3. All 7 web/src/i18n/locales/*.json: valid JSON and zero OCU
