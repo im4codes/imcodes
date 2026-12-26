@@ -479,7 +479,7 @@ export function RemoteDesktopWorkspace({
         notice={atHostLimit ? hostLimitNotice : undefined}
       />
 
-      {hosts.map(({ hostKey, machine }) => (
+      {hosts.map(({ hostKey, machine, preferredDisplayRequest }) => (
         <RemoteDesktopPanel
           key={hostKey}
           machine={machine}
@@ -489,6 +489,7 @@ export function RemoteDesktopWorkspace({
           active={state.activeTabId === hostKey}
           visible={state.activeTabId === hostKey && !minimized}
           inputActive={state.activeTabId === hostKey && !minimized}
+          preferredDisplayRequest={preferredDisplayRequest}
           menuBarHidden={menuBarHidden}
           onShowMenuBar={() => setMenuBarHidden(false)}
           quickData={quickData}

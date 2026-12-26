@@ -60,4 +60,31 @@ describe('remote desktop workspace state', () => {
     const unchanged = activateRemoteDesktopWorkspaceTab(state, 'missing');
     expect(unchanged).toBe(state);
   });
+
+  it('allocates monotonic preferredDisplayRequest tokens on new and already-open host tabs', () => {
+    let state = openRemoteDesktopWorkspaceHost(
+      createRemoteDesktopWorkspaceState(),
+      machine('host-a'),
+      { preferredDisplayId: '  ext_secondary  ' },
+    );
+    const first = state.hosts['host-a']?.preferredDisplayRequest;
+    expect(first?.displayId).toBe('ext_secondary');
+    expect(typeof first?.token).toBe('number');
+
+    // Focusing without preferredDisplayId preserves the existing request without advancing token.
+    state = openRemoteDesktopWorkspaceHost(state, machine('host-a'), { preferredDisplayId: '   ' });
+    expect(state.hosts['host-a']?.preferredDisplayRequest).toEqual(first);
+
+    // Explicitly requesting again on an already-open tab allocates a strictly higher token.
+    state = openRemoteDesktopWorkspaceHost(state, machine('host-a'), { preferredDisplayId: 'ext_secondary' });
+    const second = state.hosts['host-a']?.preferredDisplayRequest;
+    expect(second?.displayId).toBe('ext_secondary');
+    expect(second!.token).toBeGreaterThan(first!.token);
+
+    // Switching preferred display on a second open host tab allocates another unique token.
+    state = openRemoteDesktopWorkspaceHost(state, machine('host-a'), { preferredDisplayId: 'ext_tertiary' });
+    const third = state.hosts['host-a']?.preferredDisplayRequest;
+    expect(third?.displayId).toBe('ext_tertiary');
+    expect(third!.token).toBeGreaterThan(second!.token);
+  });
 });

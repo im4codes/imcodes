@@ -12,9 +12,19 @@ export const REMOTE_DESKTOP_WORKSPACE_MAX_HOSTS = REMOTE_DESKTOP_ACCESS_LIMITS.W
 export type RemoteDesktopWorkspaceMachine = MachineListItem & RemoteDesktopHostTarget;
 export type RemoteDesktopWorkspaceTabId = typeof REMOTE_DESKTOP_WALL_TAB_ID | string;
 
+export interface PreferredDisplayRequest {
+  displayId: string;
+  token: number;
+}
+
 export interface RemoteDesktopWorkspaceHost {
   hostKey: string;
   machine: RemoteDesktopWorkspaceMachine;
+  preferredDisplayRequest?: PreferredDisplayRequest;
+}
+
+export interface OpenRemoteDesktopWorkspaceHostOptions {
+  preferredDisplayId?: string;
 }
 
 export interface RemoteDesktopWorkspaceState {
@@ -22,6 +32,26 @@ export interface RemoteDesktopWorkspaceState {
   activeTabId: RemoteDesktopWorkspaceTabId;
   orderedHostKeys: readonly string[];
   hosts: Readonly<Record<string, RemoteDesktopWorkspaceHost>>;
+}
+
+let nextPreferredDisplayToken = 0;
+
+function normalizePreferredDisplayId(raw?: string): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function allocatePreferredDisplayRequest(
+  existing: PreferredDisplayRequest | undefined,
+  preferredDisplayId: string | null,
+): PreferredDisplayRequest | undefined {
+  if (!preferredDisplayId) return existing;
+  nextPreferredDisplayToken += 1;
+  return {
+    displayId: preferredDisplayId,
+    token: nextPreferredDisplayToken,
+  };
 }
 
 export function createRemoteDesktopWorkspaceState(): RemoteDesktopWorkspaceState {
@@ -36,29 +66,44 @@ export function createRemoteDesktopWorkspaceState(): RemoteDesktopWorkspaceState
 export function openRemoteDesktopWorkspaceHost(
   state: RemoteDesktopWorkspaceState,
   machine: RemoteDesktopWorkspaceMachine,
+  options?: OpenRemoteDesktopWorkspaceHostOptions,
 ): RemoteDesktopWorkspaceState {
   const hostKey = remoteDesktopHostKey(machine);
   if (!hostKey) return state;
+  const preferredDisplayId = normalizePreferredDisplayId(options?.preferredDisplayId);
   const existing = state.hosts[hostKey];
   if (existing) {
+    const preferredDisplayRequest = allocatePreferredDisplayRequest(
+      existing.preferredDisplayRequest,
+      preferredDisplayId,
+    );
     return {
       ...state,
       open: true,
       activeTabId: hostKey,
       hosts: {
         ...state.hosts,
-        [hostKey]: { hostKey, machine },
+        [hostKey]: {
+          hostKey,
+          machine,
+          ...(preferredDisplayRequest ? { preferredDisplayRequest } : {}),
+        },
       },
     };
   }
   if (state.orderedHostKeys.length >= REMOTE_DESKTOP_WORKSPACE_MAX_HOSTS) return state;
+  const preferredDisplayRequest = allocatePreferredDisplayRequest(undefined, preferredDisplayId);
   return {
     open: true,
     activeTabId: hostKey,
     orderedHostKeys: [...state.orderedHostKeys, hostKey],
     hosts: {
       ...state.hosts,
-      [hostKey]: { hostKey, machine },
+      [hostKey]: {
+        hostKey,
+        machine,
+        ...(preferredDisplayRequest ? { preferredDisplayRequest } : {}),
+      },
     },
   };
 }

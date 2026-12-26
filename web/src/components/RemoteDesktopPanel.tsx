@@ -136,6 +136,7 @@ import {
   type UseQuickDataResult,
 } from './QuickInputPanel.js';
 import { remoteDesktopDisplayName } from '../remote-desktop-display-name.js';
+import type { PreferredDisplayRequest } from '../remote-desktop-workspace-state.js';
 import { isAikvmOnlyMachine, resolveAikvmCapabilities } from '../remote-desktop-profile.js';
 import { KvmAtxPopover, KvmMsdDrawer, useKvmDeviceControls } from './KvmDeviceControls.js';
 import { KvmRemoteDesktopView } from './KvmRemoteDesktopView.js';
@@ -522,6 +523,8 @@ export interface RemoteDesktopPanelProps {
   visible?: boolean;
   /** Only the active ordinary host tab may own keyboard/pointer input. */
   inputActive?: boolean;
+  /** One-shot request to switch to a preferred display ID once it becomes available. */
+  preferredDisplayRequest?: PreferredDisplayRequest;
   onClose(): void;
   /** Clear protected workspace metadata when Server authority is terminally lost. */
   onAuthorityLost?(): void;
@@ -581,6 +584,7 @@ function WebRtcRemoteDesktopPanel({
   active = true,
   visible,
   inputActive = true,
+  preferredDisplayRequest,
   onClose,
   onAuthorityLost,
   zIndex,
@@ -1327,6 +1331,37 @@ function WebRtcRemoteDesktopPanel({
   useEffect(() => {
     clientRef.current?.setClipboardSync?.(clipboardSyncEnabled);
   }, [clipboardSyncEnabled, hostKey, inputActive, machine.serverId, manager]);
+
+  const handledPreferredDisplayTokenRef = useRef<number>(0);
+  useEffect(() => {
+    const req = preferredDisplayRequest;
+    if (!req || req.token <= handledPreferredDisplayTokenRef.current) return;
+    if (!inputActive) return;
+    const client = clientRef.current;
+    if (!client) return;
+    const target = snapshot.displays.find((display) => display.id === req.displayId && display.available);
+    if (!target) return;
+    if (snapshot.selectedDisplayId === req.displayId) {
+      handledPreferredDisplayTokenRef.current = req.token;
+      return;
+    }
+    const dispatched = client.selectDisplay(req.displayId);
+    // Mark handled once dispatched or once control input is already active so a
+    // rejected request cannot loop on subsequent topology refreshes; a new explicit
+    // click allocates a higher token and retries cleanly.
+    if (dispatched || snapshot.inputEnabled) {
+      handledPreferredDisplayTokenRef.current = req.token;
+    }
+  }, [
+    preferredDisplayRequest,
+    inputActive,
+    hostKey,
+    machine.serverId,
+    manager,
+    snapshot.displays,
+    snapshot.selectedDisplayId,
+    snapshot.inputEnabled,
+  ]);
 
   const attemptAudioPlay = useCallback((
     el: HTMLAudioElement | null,

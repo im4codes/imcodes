@@ -419,7 +419,15 @@ import {
   resolveEnterprisePanelTitle,
   type ControlledNodesInitialTab,
   type OpenControlledNodesOptions,
+  type OpenRemoteDesktopOptions,
 } from './enterprise/contract.js';
+import {
+  readAppHashState,
+  readWindowLocationLike,
+  resolveInitialAppRouteState,
+  shouldAutoOpenEnterpriseConsole,
+  writeHashStateIfAllowed,
+} from './enterprise/deep-link.js';
 import type { ClientUserMeResponse } from '@shared/enterprise-contract.js';
 import { CronManager } from './pages/CronManager.js';
 import { SharedContextManagementPanel } from './components/SharedContextManagementPanel.js';
@@ -455,7 +463,7 @@ import {
 import { DaemonRemoteDesktopControl, resolveServerRemoteDesktopTarget } from './components/DaemonRemoteDesktopControl.js';
 import { listControllableMachines, type MachineListItem } from './api/machines.js';
 import { peekMachinesSnapshot, reloadMachines } from './hooks/useMachines.js';
-import { openRemoteDesktopReference } from './remote-desktop-open.js';
+import { openRemoteDesktopReference, type OpenRemoteDesktopReferenceResult } from './remote-desktop-open.js';
 import { ChatMachinePresenceProvider } from './chat-machine-presence.js';
 import { buildMachineComposerReference } from '@shared/machine-reference.js';
 import { copyToClipboard } from './util/clipboard.js';
@@ -1931,8 +1939,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   // Only successful share discovery updates this set; a transient fetch failure
   // must not erase navigation back to a server the user just left.
   const sharedNavigationServerIdsRef = useRef<Set<string>>(new Set());
-  const initialHashStateRef = useRef(resolveInitialRouteState());
-  const initialExplicitHashRef = useRef(readHashState());
+  const initialHashStateRef = useRef(resolveInitialAppRouteState(enterprisePlugin, resolveInitialRouteState));
+  const initialExplicitHashRef = useRef(readAppHashState(enterprisePlugin, readHashState));
   const initialSharedTabRestoreRef = useRef(readSharedTabRestoreMarker());
   const ownedServerEpochRef = useRef(0);
   const wsAuthoritativeServerEpochRef = useRef<{ serverId: string; epoch: number } | null>(null);
@@ -2308,7 +2316,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     // Capture the navigation intent and revoke the old authority synchronously.
     // Credential deletion can involve native IPC; an in-flight shared open must
     // already be fenced out while those asynchronous operations are pending.
-    const hashRoute = readHashState();
+    const hashRoute = readAppHashState(enterprisePlugin, readHashState);
     const sharedRoute = hashRoute.serverId ? hashRoute : readTabRouteState();
     const preserveSharedRoute = options?.preserveSharedNavigation !== false && Boolean(
       sharedRoute.serverId && sharedRoute.sharedEntryId,
@@ -2452,7 +2460,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       initialHashStateRef.current = emptyRoute;
       initialSharedTabRestoreRef.current = null;
       sharedHashRestoreStartedRef.current = false;
-      writeHashState(null, null, null);
+      writeHashStateIfAllowed(enterprisePlugin, null, null, null, writeHashState);
     }
     setSelectedServerId(preserveSharedRoute ? sharedRoute.serverId : null);
     setSelectedServerAccountScopeState(null);
@@ -5739,7 +5747,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const safeSession = serverId && sessionName && isIncognitoMainSessionName(serverId, sessionName)
       ? null
       : sessionName;
-    writeHashState(serverId, safeSession, sharedEntryId);
+    writeHashStateIfAllowed(enterprisePlugin, serverId, safeSession, sharedEntryId, writeHashState);
   });
   const [sharedActiveDispatchIds, setSharedActiveDispatchIds] = useState<Map<string, string>>(() => new Map());
   const [pendingDaemonModelSwitches, setPendingDaemonModelSwitches] = useState<Map<string, PendingDaemonModelSwitch>>(() => new Map());
@@ -7412,10 +7420,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     }, { bringToFront: true });
   });
 
-  const openRemoteDesktop = useStableCallback((machine: MachineListItem) => {
+  const openRemoteDesktop = useStableCallback((
+    machine: MachineListItem,
+    options?: { preferredDisplayId?: string },
+  ) => {
     const hostKey = remoteDesktopHostKey(machine);
+    const hasPreferredDisplay = Boolean(options?.preferredDisplayId?.trim());
     if (
       hostKey
+      && !hasPreferredDisplay
       && !remoteDesktopWorkspaceRef.current.hosts[hostKey]
       && remoteDesktopWallOpenRef.current
       && remoteDesktopWallHostKeysRef.current.includes(hostKey)
@@ -7426,7 +7439,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       }, { bringToFront: true });
       return;
     }
-    setRemoteDesktopWorkspace((current) => openRemoteDesktopWorkspaceHost(current, machine));
+    setRemoteDesktopWorkspace((current) => openRemoteDesktopWorkspaceHost(current, machine, options));
     setRemoteDesktopWorkspaceMinimized(false);
     ensureDesktopWindow(REMOTE_DESKTOP_WORKSPACE_WINDOW_ID, {
       kind: DESKTOP_WINDOW_KINDS.remoteDesktop,
@@ -7447,26 +7460,44 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     });
   }, []);
 
-  const handleOpenRemoteDesktopRef = useStableCallback((targetId: string, terminalOnly = false) => {
-    void openRemoteDesktopReference(targetId, {
-      workspace: remoteDesktopWorkspaceRef.current,
-      machines: [],
-      refetchMachines: listControllableMachines,
-      servers: serversRef.current,
-      selectedServerId,
-      selectedServerCapabilities: wsRef.current?.getDaemonCapabilitySnapshot()?.capabilities ?? [],
-      openRemoteDesktop,
-      openMachineTerminal,
-      terminalOnly,
-      openRemoteDesktopById,
-      openControlledNodes,
-      notifyUnavailable: ({ reason, displayName }) => {
-        showErrorToast(
-          reason === 'offline'
-            ? trans('remote_desktop.citation_offline', { name: displayName })
-            : trans('remote_desktop.citation_unavailable', { name: displayName }),
-        );
-      },
+  const handleOpenRemoteDesktopRef = useStableCallback((
+    targetId: string,
+    terminalOnly = false,
+    options?: OpenRemoteDesktopOptions,
+  ): Promise<OpenRemoteDesktopReferenceResult> => openRemoteDesktopReference(targetId, {
+    workspace: remoteDesktopWorkspaceRef.current,
+    machines: [],
+    refetchMachines: listControllableMachines,
+    servers: serversRef.current,
+    selectedServerId,
+    selectedServerCapabilities: wsRef.current?.getDaemonCapabilitySnapshot()?.capabilities ?? [],
+    openRemoteDesktop,
+    openMachineTerminal,
+    terminalOnly,
+    openRemoteDesktopById,
+    openControlledNodes,
+    notifyUnavailable: ({ reason, displayName }) => {
+      showErrorToast(
+        reason === 'offline'
+          ? trans('remote_desktop.citation_offline', { name: displayName })
+          : trans('remote_desktop.citation_unavailable', { name: displayName }),
+      );
+    },
+  }, options));
+
+  const handleOpenEnterpriseRemoteDesktop = useStableCallback((
+    targetId: string,
+    options?: OpenRemoteDesktopOptions,
+  ) => {
+    void handleOpenRemoteDesktopRef(targetId, false, options).then((result) => {
+      if (
+        result === 'workspace'
+        || result === 'machine'
+        || result === 'daemon'
+        || result === 'guest'
+      ) {
+        setShowEnterpriseConsole(false);
+      }
     });
   });
 
@@ -8036,6 +8067,28 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     && currentUserMe
     && enterprisePlugin.canAccessPanel?.(currentUserMe),
   );
+  useEffect(() => {
+    if (!enterprisePlugin.enabled || typeof enterprisePlugin.shouldAutoOpenConsole !== 'function') {
+      return;
+    }
+    const syncPluginDeepLink = () => {
+      if (
+        auth
+        && canAccessEnterpriseConsole
+        && shouldAutoOpenEnterpriseConsole(enterprisePlugin, readWindowLocationLike())
+      ) {
+        setShowEnterpriseConsole(true);
+      }
+    };
+    syncPluginDeepLink();
+    if (typeof window === 'undefined') return;
+    window.addEventListener('hashchange', syncPluginDeepLink);
+    window.addEventListener('popstate', syncPluginDeepLink);
+    return () => {
+      window.removeEventListener('hashchange', syncPluginDeepLink);
+      window.removeEventListener('popstate', syncPluginDeepLink);
+    };
+  }, [auth, canAccessEnterpriseConsole, setShowEnterpriseConsole]);
   const enterprisePanelLabel = resolveEnterprisePanelLabel(enterprisePlugin, trans);
   const enterprisePanelTitle = resolveEnterprisePanelTitle(enterprisePlugin, trans);
 
@@ -10799,7 +10852,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setServerLatencyMs(null);
     setActiveSession(null, { remember: false, keepSubWindows: true });
     cancelDowngradedFallbackRecovery();
-    writeHashState(null, null, null);
+    writeHashStateIfAllowed(enterprisePlugin, null, null, null, writeHashState);
   });
 
   const handleOpenSharedEntry = useStableCallback(async (
@@ -11392,7 +11445,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           downgradedFallbackShareRef.current.committed = true;
         }
       }
-      writeHashState(nextRoute.serverId, nextRoute.sessionName, nextRoute.sharedEntryId);
+      writeHashStateIfAllowed(
+        enterprisePlugin,
+        nextRoute.serverId,
+        nextRoute.sessionName,
+        nextRoute.sharedEntryId,
+        writeHashState,
+      );
       if (openGeneration === sharedOpenGenerationRef.current) {
         sharedOpenIntentRef.current = null;
         sharedOpenAbortRef.current = null;
@@ -16364,7 +16423,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       }
     } catch { /* ignore storage restrictions */ }
     try {
-      writeHashState(null, null, null);
+      writeHashStateIfAllowed(enterprisePlugin, null, null, null, writeHashState);
       sessionStorage.removeItem(RELOAD_INTENT_STORAGE_KEY);
       clearTaskModeOpenPersistence();
     } catch { /* ignore storage/history restrictions */ }
@@ -17714,7 +17773,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     };
 
     const consumeExternalRoute = () => {
-      const route = readHashState();
+      if (shouldAutoOpenEnterpriseConsole(enterprisePlugin, readWindowLocationLike())) {
+        return;
+      }
+      const route = readAppHashState(enterprisePlugin, readHashState);
       // Same route: nothing to do. Also makes duplicate/coalesced events
       // (hashchange + popstate fire together for one user action) idempotent.
       const routeKey = `${route.serverId ?? ''}|${route.sessionName ?? ''}|${route.sharedEntryId ?? ''}`;
@@ -20431,7 +20493,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     localStorage.removeItem('rcc_server_name');
     localStorage.removeItem('rcc_session');
     clearSharedTabRestoreMarker();
-    writeHashState(null, null, null);
+    writeHashStateIfAllowed(enterprisePlugin, null, null, null, writeHashState);
     selectedServerIdRef.current = null;
     setSelectedServerAccountScopeState(null);
     setSelectedServerAccountScope(null);
@@ -28448,6 +28510,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             onBack={() => setShowEnterpriseConsole(false)}
             me={currentUserMe}
             onOpenControlledNodes={openControlledNodesWithOptions}
+            onOpenRemoteDesktop={handleOpenEnterpriseRemoteDesktop}
           />
         </div>
       )}
