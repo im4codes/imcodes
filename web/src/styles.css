@@ -21958,6 +21958,8 @@ button.quick-agent-delegation-preset.active {
   min-width: 0;
   grid-row: 1;
   z-index: 20;
+  container-type: inline-size;
+  container-name: rd-toolbar;
 }
 
 .remote-desktop-toolbar-shell[hidden] {
@@ -22560,7 +22562,7 @@ button.quick-agent-delegation-preset.active {
 
 .remote-desktop-display-tabs {
   min-width: 0;
-  max-width: calc(var(--imcodes-ui-vw, 100vw) * 0.46);
+  max-width: min(calc(var(--imcodes-ui-vw, 100vw) * 0.46), max(0px, calc(100cqi - 120px)));
   overflow-x: auto;
   scrollbar-width: none;
 }
@@ -24420,6 +24422,17 @@ button.quick-agent-delegation-preset.active {
 @media (prefers-reduced-motion: reduce) {
   .remote-desktop-toolbar .remote-desktop-macos-space-switcher.is-toolbar .remote-desktop-macos-space-btn {
     transition: none;
+  }
+}
+
+/* Keep the desktop Space switcher immediately visible at the leading edge of
+   .remote-desktop-toolbar-primary whenever the toolbar container is narrow
+   (e.g. KVM mode/codec/OS switches in verbose locales, multi-display tabs, or
+   narrow floating panels inside wide viewports) while preserving DOM order on
+   wide desktop toolbars. */
+@container rd-toolbar (max-width: 820px) {
+  .remote-desktop-toolbar .remote-desktop-macos-space-switcher.is-toolbar {
+    order: -1;
   }
 }
 
