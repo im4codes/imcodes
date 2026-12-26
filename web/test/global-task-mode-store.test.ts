@@ -606,8 +606,8 @@ describe('global-task-mode-store', () => {
       { id: 'srv-view', name: 'Shared Viewer', online: true, accessScope: 'server_share', shareRole: 'viewer', hasDirectShare: true },
     ];
 
-    expect(computeDefaultMutedServerIds(servers, new Set(['srv-pin']))).toEqual(['srv-a', 'srv-b', 'srv-org', 'srv-org-scoped']);
-    expect(computeDefaultMutedServerIds(servers, new Set(['srv-pin', 'srv-a', 'srv-b', 'srv-org', 'srv-org-scoped']))).toEqual([]);
+    expect(computeDefaultMutedServerIds(servers, new Set(['srv-pin']))).toEqual(['srv-a', 'srv-b']);
+    expect(computeDefaultMutedServerIds(servers, new Set(['srv-pin', 'srv-a', 'srv-b']))).toEqual([]);
     expect(computeDefaultMutedServerIds(servers, new Set())).toEqual([]);
     expect(computeDefaultMutedServerIds(servers, undefined)).toEqual([]);
     expect(computeDefaultMutedServerIds(servers, new Set(['srv-missing']))).toEqual([]);
@@ -2405,5 +2405,118 @@ describe('task mode open-state persistence', () => {
     store.stop();
     clearApiKey();
     vi.unstubAllGlobals();
+  });
+
+  it('replaces and clears stale groupAncestors and ownerLabel during ACL-only snapshot updates', async () => {
+    const store = new GlobalTaskModeStore();
+    await store.start();
+    const ws = MockWebSocket.instances[0]!;
+    ws.simulateOpen();
+    const now = Date.now();
+
+    ws.simulateMessage({
+      type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+      ts: now,
+      servers: [
+        {
+          id: 'srv-org',
+          name: 'Org Host',
+          online: true,
+          accessScope: 'org_oversight',
+          shareRole: 'viewer',
+          groupId: 'grp-pay',
+          groupName: 'Payments',
+          groupAncestors: [{ id: 'grp-root', name: 'Company' }, { id: 'grp-be', name: 'Backend' }],
+          ownerLabel: 'Alice',
+        },
+      ],
+      brains: [
+        {
+          serverId: 'srv-org',
+          serverName: 'Org Host',
+          serverOnline: true,
+          sessionName: 'deck_pay_brain',
+          projectName: 'payments',
+          label: 'Payments Brain',
+          state: 'idle',
+          agentType: 'claude-code',
+          accessScope: 'org_oversight',
+          shareRole: 'viewer',
+          groupId: 'grp-pay',
+          groupName: 'Payments',
+          groupAncestors: [{ id: 'grp-root', name: 'Company' }, { id: 'grp-be', name: 'Backend' }],
+          ownerLabel: 'Alice',
+        },
+      ],
+      tasks: [
+        {
+          serverId: 'srv-org',
+          serverName: 'Org Host',
+          serverOnline: true,
+          projectName: 'payments',
+          brainSession: 'deck_pay_brain',
+          brainLabel: 'Payments Brain',
+          taskId: 'tsk_acl_meta',
+          title: 'Meta update task',
+          status: 'working',
+          flags: [],
+          round: 0,
+          checklist: { total: 0, implemented: 0, audited: 0 },
+          createdAt: now - 1000,
+          updatedAt: now - 500,
+          isTerminal: false,
+          needsAttention: false,
+          accessScope: 'org_oversight',
+          shareRole: 'viewer',
+          groupId: 'grp-pay',
+          groupName: 'Payments',
+          groupAncestors: [{ id: 'grp-root', name: 'Company' }, { id: 'grp-be', name: 'Backend' }],
+          ownerLabel: 'Alice',
+        },
+      ],
+    });
+
+    // Simulate an ACL-only snapshot (via muted project / non-empty update) where groupAncestors & ownerLabel are removed
+    ws.simulateMessage({
+      type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+      ts: now + 100,
+      servers: [
+        {
+          id: 'srv-org',
+          name: 'Org Host',
+          online: true,
+          accessScope: 'org_oversight',
+          shareRole: 'viewer',
+        },
+      ],
+      brains: [],
+      tasks: [],
+      appliedFilter: { mutedServerIds: ['srv-org'], mutedProjectKeys: [] },
+    });
+
+    // Manually re-apply ACL-only path to verify stale fields are stripped when server metadata is removed
+    (store as unknown as {
+      applyAclOnlyFromSnapshot: (s: GlobalTaskSnapshotResponse) => void;
+    }).applyAclOnlyFromSnapshot({
+      ts: now + 200,
+      servers: [
+        {
+          id: 'srv-org',
+          name: 'Org Host',
+          online: true,
+          accessScope: 'org_oversight',
+          shareRole: 'viewer',
+        },
+      ],
+      brains: [],
+      tasks: [],
+      appliedFilter: { mutedServerIds: [], mutedProjectKeys: [] },
+    });
+
+    const state = store.getState();
+    expect(state.servers[0]?.groupAncestors).toBeUndefined();
+    expect(state.servers[0]?.ownerLabel).toBeUndefined();
+    expect(state.servers[0]?.groupId).toBeUndefined();
+    store.stop();
   });
 });

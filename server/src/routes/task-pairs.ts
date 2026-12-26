@@ -15,7 +15,12 @@ import {
   TASK_PAIR_BRIEF_MSG,
   TASK_PAIR_BRIEF_TIMEOUT_MS,
 } from '../../../shared/task-pair-brief.js';
-import { resolveAuthorizedFullServersForUser, upsertGlobalTaskSummaryWithChange } from '../db/global-task-summaries.js';
+import {
+  isRowAllowedByAccess,
+  resolveAuthorizedFullServersForUser,
+  resolveGlobalTaskAccessForUser,
+  upsertGlobalTaskSummaryWithChange,
+} from '../db/global-task-summaries.js';
 import { globalTaskHub } from '../services/global-task-hub.js';
 import { notifyEnterpriseTaskPairSummaryUpdated } from '../enterprise-host.js';
 import { IMCODES_POD_HEADER } from '../../../shared/http-header-names.js';
@@ -50,12 +55,25 @@ taskPairsRoutes.get('/:id/task-pairs/:taskId/brief', requireAuth(), async (c) =>
 
   const membership = await resolveServerMembershipRole(c.env.DB, serverId, userId);
   if (membership === 'none') {
-    return c.json({ ok: false, error: TASK_PAIR_BRIEF_ERROR.FORBIDDEN }, 403);
-  }
-
-  const authorizedServers = await resolveAuthorizedFullServersForUser(c.env.DB, userId);
-  if (!authorizedServers.some((server) => server.id === serverId)) {
-    return c.json({ ok: false, error: TASK_PAIR_BRIEF_ERROR.NOT_FOUND }, 404);
+    const accesses = await resolveGlobalTaskAccessForUser(c.env.DB, userId);
+    const oversightAccess = accesses.find((a) => a.server.id === serverId && a.accessScope === 'org_oversight');
+    if (!oversightAccess) {
+      return c.json({ ok: false, error: TASK_PAIR_BRIEF_ERROR.FORBIDDEN }, 403);
+    }
+    if (oversightAccess.scope === 'sessions') {
+      const summaryRow = await c.env.DB.queryOne<{ brain_session?: string | null }>(
+        'SELECT brain_session FROM global_task_pair_summaries WHERE server_id = $1 AND task_id = $2',
+        [serverId, taskId],
+      );
+      if (!summaryRow || !isRowAllowedByAccess(oversightAccess, summaryRow.brain_session)) {
+        return c.json({ ok: false, error: TASK_PAIR_BRIEF_ERROR.FORBIDDEN }, 403);
+      }
+    }
+  } else {
+    const authorizedServers = await resolveAuthorizedFullServersForUser(c.env.DB, userId);
+    if (!authorizedServers.some((server) => server.id === serverId)) {
+      return c.json({ ok: false, error: TASK_PAIR_BRIEF_ERROR.NOT_FOUND }, 404);
+    }
   }
 
   const answer = await askOwnedDaemon(

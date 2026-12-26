@@ -5,6 +5,7 @@ import {
   GLOBAL_TASK_TERMINAL_WINDOW_MS,
   type GlobalTaskServerFrame,
 } from '../../shared/global-task-mode.js';
+import { NODE_ROLE } from '../../shared/remote-exec.js';
 import type { Database } from '../src/db/client.js';
 import {
   getGlobalTaskSummaryForServerTask,
@@ -2705,6 +2706,134 @@ describe('global-task-mode shared participant/viewer & enterprise plugin seam', 
     } finally {
       __setLoadedEnterpriseServerPluginForTests(null);
       await hub.stop();
+    }
+  });
+
+  it('sanitizes groupAncestors, tags owner servers without ownerLabel, resolves users fallback ownerLabel, and propagates metadata via hub', async () => {
+    const now = Date.now();
+    const servers = new Map([
+      ['srv-own', { id: 'srv-own', name: 'Own Host', user_id: 'viewer-1', status: 'online', node_role: NODE_ROLE.FULL, revoked_at: null }],
+      ['srv-other', { id: 'srv-other', name: 'Other Host', user_id: 'owner-2', status: 'online', node_role: NODE_ROLE.FULL, revoked_at: null }],
+      ['srv-plugin-owner', { id: 'srv-plugin-owner', name: 'Plugin Host', user_id: 'owner-3', status: 'online', node_role: NODE_ROLE.FULL, revoked_at: null }],
+    ]);
+    const users = new Map([
+      ['viewer-1', { id: 'viewer-1', status: 'active', display_name: 'Viewer Self', username: 'viewer1' }],
+      ['owner-2', { id: 'owner-2', status: 'active', display_name: 'Alice Chen', username: 'alice' }],
+      ['owner-3', { id: 'owner-3', status: 'active', display_name: 'Bob DB', username: 'bob' }],
+    ]);
+    const db = {
+      query: async <T = unknown>(sql: string, params: unknown[] = []) => {
+        if (sql.includes('FROM servers WHERE user_id = $1')) {
+          return [...servers.values()].filter((s) => s.user_id === String(params[0])) as T[];
+        }
+        if (sql.includes('FROM servers WHERE id = ANY($1::text[])')) {
+          const ids = Array.isArray(params[0]) ? params[0].map(String) : [];
+          return ids.map((id) => servers.get(id)).filter(Boolean) as T[];
+        }
+        if (sql.includes('FROM users') && sql.includes('ANY($1::text[])')) {
+          const ids = Array.isArray(params[0]) ? params[0].map(String) : [];
+          return ids.map((id) => users.get(id)).filter(Boolean) as T[];
+        }
+        return [] as T[];
+      },
+      queryOne: async <T = unknown>(sql: string, params: unknown[] = []) => {
+        if (sql.includes('FROM users WHERE id = $1')) {
+          return (users.get(String(params[0])) ?? null) as T | null;
+        }
+        return null as T | null;
+      },
+      execute: async () => ({ changes: 0 }),
+    } as unknown as Database;
+
+    const manyAncestors = [
+      { id: ' root ', name: ' Company ' },
+      { id: 'root', name: 'Dup Root' },
+      { id: 'grp-pay', name: 'Self Skip' },
+      ...Array.from({ length: 20 }, (_, i) => ({ id: `lvl-${i}`, name: i === 0 ? '  ' : `Level ${i}` })),
+    ];
+
+    __setLoadedEnterpriseServerPluginForTests({
+      id: 'test-meta',
+      resolveGlobalTaskExtraAccess: async () => [
+        {
+          serverId: 'srv-own',
+          scope: 'full',
+          groupId: 'grp-own',
+          groupName: 'Personal',
+          ownerLabel: 'Should Not Appear',
+        },
+        {
+          serverId: 'srv-other',
+          scope: 'full',
+          groupId: 'grp-pay',
+          groupName: 'Payments',
+          groupAncestors: manyAncestors,
+        },
+        {
+          serverId: 'srv-plugin-owner',
+          scope: 'full',
+          groupId: 'grp-ops',
+          groupName: 'Ops',
+          ownerLabel: 'Plugin Owner',
+        },
+      ],
+    } as never);
+
+    try {
+      const snap = await listGlobalTaskSnapshotForUser(db, 'viewer-1');
+      const byId = new Map(snap.servers.map((s) => [s.id, s]));
+
+      expect(byId.get('srv-own')?.groupId).toBe('grp-own');
+      expect(byId.get('srv-own')?.groupName).toBe('Personal');
+      expect(byId.get('srv-own')?.ownerLabel).toBeUndefined();
+
+      const other = byId.get('srv-other')!;
+      expect(other.ownerLabel).toBe('Alice Chen');
+      expect(other.groupAncestors).toHaveLength(16);
+      expect(other.groupAncestors?.[0]).toEqual({ id: 'root', name: 'Company' });
+      expect(other.groupAncestors?.[1]).toEqual({ id: 'lvl-0', name: 'lvl-0' });
+      expect(other.groupAncestors?.some((a) => a.id === 'grp-pay')).toBe(false);
+
+      expect(byId.get('srv-plugin-owner')?.ownerLabel).toBe('Plugin Owner');
+
+      const hub = new GlobalTaskHub();
+      const sent: Array<Record<string, unknown>> = [];
+      const ws = {
+        readyState: 1,
+        bufferedAmount: 0,
+        send: (raw: string) => { sent.push(JSON.parse(raw)); },
+        close: vi.fn(),
+        on: vi.fn(),
+      } as unknown as WebSocket;
+      try {
+        await hub.handleConnection(ws, 'viewer-1', db);
+        sent.length = 0;
+        await hub.notifyTaskUpdated(db, 'srv-other', 'tsk_meta_1', {
+          serverId: 'srv-other',
+          serverName: 'Other Host',
+          serverOnline: true,
+          projectName: 'pay',
+          brainSession: 'deck_pay_brain',
+          brainLabel: 'Pay',
+          taskId: 'tsk_meta_1',
+          title: 'Meta propagation',
+          status: 'working',
+          flags: [],
+          round: 0,
+          checklist: { total: 0, implemented: 0, audited: 0 },
+          createdAt: now,
+          updatedAt: now,
+          isTerminal: false,
+          needsAttention: false,
+        });
+        expect(sent).toHaveLength(1);
+        expect((sent[0] as { task?: { ownerLabel?: string; groupAncestors?: Array<{ id: string }> } }).task?.ownerLabel).toBe('Alice Chen');
+        expect((sent[0] as { task?: { groupAncestors?: Array<{ id: string }> } }).task?.groupAncestors).toHaveLength(16);
+      } finally {
+        await hub.stop();
+      }
+    } finally {
+      __setLoadedEnterpriseServerPluginForTests(null);
     }
   });
 });

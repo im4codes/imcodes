@@ -8,6 +8,7 @@ import { sha256Hex, signJwt } from '../src/security/crypto.js';
 import { activeUserAnswer } from './helpers/user-status.js';
 import { NODE_ROLE } from '../../shared/remote-exec.js';
 import { TASK_PAIR_BRIEF_ERROR, TASK_PAIR_BRIEF_MSG } from '../../shared/task-pair-brief.js';
+import { __setLoadedEnterpriseServerPluginForTests } from '../src/enterprise-host.js';
 
 const JWT_KEY = 'test-signing-key-task-pair-brief-32ch';
 
@@ -26,12 +27,21 @@ function makeMemDb() {
   const teamMembers = new Set<string>();
   const serverGroups = new Map<string, string>();
   const shareGrants = new Map<string, 'viewer' | 'participant'>();
+  const summaryBrains = new Map<string, string>();
 
   const db = {
     query: async <T = unknown>(sql: string, params: unknown[] = []) => {
       if (sql.includes('FROM servers WHERE user_id = $1')) {
         const userId = String(params[0]);
         return [...servers.values()].filter((s) => s.user_id === userId) as T[];
+      }
+      if (sql.includes('FROM servers WHERE id = ANY($1::text[])')) {
+        const ids = Array.isArray(params[0]) ? params[0].map(String) : [];
+        return ids.map((id) => servers.get(id)).filter(Boolean) as T[];
+      }
+      if (sql.includes('FROM users') && sql.includes('ANY($1::text[])')) {
+        const ids = Array.isArray(params[0]) ? params[0].map(String) : [];
+        return ids.map((id) => ({ id, status: 'active', display_name: `User ${id}`, username: id })) as T[];
       }
       if (sql.includes('FROM servers s') && sql.includes('JOIN machine_groups mg')) {
         const userId = String(params[0]);
@@ -52,6 +62,13 @@ function makeMemDb() {
       {
         const active = activeUserAnswer(sql);
         if (active) return active as never;
+      }
+      if (sql.includes('SELECT status FROM users WHERE id = $1')) {
+        return { status: 'active' } as T;
+      }
+      if (sql.includes('SELECT brain_session FROM global_task_pair_summaries')) {
+        const brain = summaryBrains.get(`${String(params[0])}\u0000${String(params[1])}`);
+        return (brain !== undefined ? { brain_session: brain } : null) as T | null;
       }
       if (sql.includes('FROM servers') && sql.includes('owner_status')) {
         const s = servers.get(String(params[0]));
@@ -102,7 +119,7 @@ function makeMemDb() {
     execute: async () => ({ changes: 0 }),
   } as unknown as Database;
 
-  return { db, servers, teamMembers, serverGroups, shareGrants };
+  return { db, servers, teamMembers, serverGroups, shareGrants, summaryBrains };
 }
 
 function makeEnv(db: Database): Env {
@@ -182,6 +199,7 @@ describe('GET /api/server/:id/task-pairs/:taskId/brief', () => {
   });
 
   afterEach(() => {
+    __setLoadedEnterpriseServerPluginForTests(null);
     WsBridge.getAll().clear();
   });
 
@@ -260,5 +278,62 @@ describe('GET /api/server/:id/task-pairs/:taskId/brief', () => {
     });
     expect(offlineRes.status).toBe(503);
     expect(await offlineRes.json()).toEqual({ ok: false, error: TASK_PAIR_BRIEF_ERROR.DAEMON_OFFLINE });
+  });
+
+  it('allows read-only brief for authorized org_oversight (full and fail-closed sessions) while keeping close owner-only', async () => {
+    const daemon = await attachDaemon('srv-1', 'tok-1');
+    mem.summaryBrains.set('srv-1\u0000tsk_allowed', 'deck_allowed_brain');
+    mem.summaryBrains.set('srv-1\u0000tsk_denied', 'deck_other_brain');
+
+    __setLoadedEnterpriseServerPluginForTests({
+      id: 'test-oversight',
+      resolveGlobalTaskExtraAccess: async (_db, userId) => {
+        if (userId === 'oversight-full') {
+          return [{ serverId: 'srv-1', scope: 'full', groupId: 'dept-1', groupName: 'Dept 1' }];
+        }
+        if (userId === 'oversight-scoped') {
+          return [{
+            serverId: 'srv-1',
+            scope: 'sessions',
+            allowedBrainSessions: ['deck_allowed_brain'],
+            groupId: 'dept-1',
+            groupName: 'Dept 1',
+          }];
+        }
+        return [];
+      },
+    } as never);
+
+    const fullRes = await app.request('/api/server/srv-1/task-pairs/tsk_allowed/brief', {
+      headers: { Authorization: bearer('oversight-full') },
+    });
+    expect(fullRes.status).toBe(200);
+    expect(daemon.received).toHaveLength(1);
+
+    const scopedOkRes = await app.request('/api/server/srv-1/task-pairs/tsk_allowed/brief', {
+      headers: { Authorization: bearer('oversight-scoped') },
+    });
+    expect(scopedOkRes.status).toBe(200);
+    expect(daemon.received).toHaveLength(2);
+
+    const scopedDeniedRes = await app.request('/api/server/srv-1/task-pairs/tsk_denied/brief', {
+      headers: { Authorization: bearer('oversight-scoped') },
+    });
+    expect(scopedDeniedRes.status).toBe(403);
+    expect(daemon.received).toHaveLength(2);
+
+    const scopedMissingRes = await app.request('/api/server/srv-1/task-pairs/tsk_missing/brief', {
+      headers: { Authorization: bearer('oversight-scoped') },
+    });
+    expect(scopedMissingRes.status).toBe(403);
+    expect(daemon.received).toHaveLength(2);
+
+    // POST /close remains strictly owner-only even for org_oversight full viewers.
+    const closeRes = await app.request('/api/server/srv-1/task-pairs/tsk_allowed/close', {
+      method: 'POST',
+      headers: { Authorization: bearer('oversight-full'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'cancel' }),
+    });
+    expect(closeRes.status).toBe(403);
   });
 });

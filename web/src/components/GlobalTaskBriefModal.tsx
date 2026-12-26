@@ -130,6 +130,7 @@ export interface GlobalTaskBriefModalProps {
   statusLabel: string;
   executorDisplay: string;
   auditorDisplay: string;
+  canOpenSession?: boolean;
   onClose: () => void;
   onJumpToSession: (serverId: string, sessionName: string, taskContext?: GlobalTaskJumpContext) => void;
 }
@@ -140,6 +141,7 @@ export function GlobalTaskBriefModal({
   statusLabel,
   executorDisplay,
   auditorDisplay,
+  canOpenSession = true,
   onClose,
   onJumpToSession,
 }: GlobalTaskBriefModalProps) {
@@ -849,7 +851,7 @@ export function GlobalTaskBriefModal({
           >
             {t('common.close', 'Close')}
           </button>
-          {task.brainSession.trim() && (
+          {canOpenSession && task.brainSession.trim() && (
             <button
               type="button"
               class="global-task-brief-hud-btn-primary"

@@ -420,6 +420,7 @@ import {
   type ControlledNodesInitialTab,
   type OpenControlledNodesOptions,
   type OpenRemoteDesktopOptions,
+  type OpenTaskModeOptions,
 } from './enterprise/contract.js';
 import {
   readAppHashState,
@@ -7278,6 +7279,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const [userHasPassword, setUserHasPassword] = useState(false);
   const [userHasPasswordKnown, setUserHasPasswordKnown] = useState<boolean | null>(null);
   const [userHasPasskey, setUserHasPasskey] = useState<boolean | null>(null);
+
+  const [taskModeInitialGroupId, setTaskModeInitialGroupId] = useState<string | null>(null);
+
+  const openTaskModeWithOptions = useStableCallback((options?: OpenTaskModeOptions) => {
+    setShowEnterpriseConsole(false);
+    setTaskModeInitialGroupId(options?.initialGroupId ?? null);
+    setShowTaskMode(true);
+  });
 
   const openControlledNodesWithOptions = useStableCallback((options?: OpenControlledNodesOptions) => {
     setShowMobileFileBrowser(false);
@@ -28511,6 +28520,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             me={currentUserMe}
             onOpenControlledNodes={openControlledNodesWithOptions}
             onOpenRemoteDesktop={handleOpenEnterpriseRemoteDesktop}
+            onOpenTaskMode={openTaskModeWithOptions}
           />
         </div>
       )}
@@ -28581,6 +28591,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             onExit={() => {
               clearSwipeExitClosing();
               setShowTaskMode(false);
+              setTaskModeInitialGroupId(null);
             }}
             onJumpToSession={handleJumpToGlobalTaskSession}
             pinnedServerIds={pinnedServerIds}
@@ -28588,6 +28599,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             serverOrder={serverOrder}
             tabOrder={tabOrder}
             proUnlocked={nativeProUnlocked}
+            initialGroupId={taskModeInitialGroupId}
           />
         </div>
       )}

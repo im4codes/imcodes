@@ -316,6 +316,8 @@ export function buildEnterpriseHostDeps(options: {
       decryptSecret(encoded, effectiveEnv.BOT_ENCRYPTION_KEY ?? process.env.BOT_ENCRYPTION_KEY ?? '', aad),
     notifyCloudDocAccessChanged: (db, docIds) =>
       activeHub.notifyCloudDocAccessChanged(db, docIds),
+    notifyGlobalTaskAccessChanged: (db, scope) =>
+      activeHub.notifyAccessChanged(db, scope ?? {}),
     deliverEnterpriseDelegationToDaemon: (db, params) =>
       WsBridge.deliverEnterpriseDelegationToDaemon(db, params),
     normalizeCanonicalRepoId: parseAndNormalizeCanonicalRepoId,

@@ -5,6 +5,7 @@ import {
   GLOBAL_TASK_MODE_MSG,
   GLOBAL_TASK_NOTIFY_CHANNEL,
   GLOBAL_TASK_PG_NOTIFY_MAX_BYTES,
+  isGlobalTaskGroupMetadataEqual,
   pickGlobalTaskGroupMetadata,
   serializeBoundedPgNotifyPayload,
   truncateGlobalBrainText,
@@ -185,6 +186,7 @@ function cloneClientAccessMap(src: ReadonlyMap<string, ClientServerAccessEntry>)
   for (const [id, entry] of src) {
     out.set(id, {
       ...entry,
+      ...(entry.groupAncestors ? { groupAncestors: entry.groupAncestors.map((a) => ({ ...a })) } : {}),
       ...(entry.allowedBrainSessions ? { allowedBrainSessions: new Set(entry.allowedBrainSessions) } : {}),
       ...(entry.sessionRoles ? { sessionRoles: new Map(entry.sessionRoles) } : {}),
     });
@@ -213,8 +215,7 @@ function diffClientAccessMaps(
     else if (!prevEntry.hasDirectShare && nextEntry.hasDirectShare) gained = true;
 
     if (prevEntry.accessScope !== nextEntry.accessScope
-      || prevEntry.groupId !== nextEntry.groupId || prevEntry.groupName !== nextEntry.groupName
-      || prevEntry.parentGroupId !== nextEntry.parentGroupId || prevEntry.parentGroupName !== nextEntry.parentGroupName) {
+      || !isGlobalTaskGroupMetadataEqual(prevEntry, nextEntry)) {
       gained = true;
     }
 
@@ -271,7 +272,14 @@ function isClientAccessEntryEqual(a: ClientServerAccessEntry, b: ClientServerAcc
 function decorateTaskForClientAccess(task: GlobalTaskSummaryRow, entry: ClientServerAccessEntry): GlobalTaskSummaryRow {
   const effectiveRole = (task.brainSession ? entry.sessionRoles?.get(task.brainSession) : undefined) ?? entry.shareRole;
   const needsMeta = entry.accessScope !== 'owner' || effectiveRole !== 'owner'
-    || Boolean(entry.groupId || entry.groupName || entry.parentGroupId || entry.parentGroupName);
+    || Boolean(
+      entry.groupId
+      || entry.groupName
+      || entry.parentGroupId
+      || entry.parentGroupName
+      || entry.groupAncestors?.length
+      || entry.ownerLabel,
+    );
   if (!needsMeta) return task;
   return {
     ...task,

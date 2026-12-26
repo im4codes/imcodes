@@ -23,11 +23,16 @@ export interface OpenRemoteDesktopOptions {
   displayId?: string;
 }
 
+export interface OpenTaskModeOptions {
+  initialGroupId?: string;
+}
+
 export interface EnterpriseConsoleProps {
   onBack: () => void;
   me: ClientUserMeResponse;
   onOpenControlledNodes?: (options?: OpenControlledNodesOptions) => void;
   onOpenRemoteDesktop?: (targetId: string, options?: OpenRemoteDesktopOptions) => void;
+  onOpenTaskMode?: (options?: OpenTaskModeOptions) => void;
 }
 
 export interface EnterpriseProThemeSyncParams {

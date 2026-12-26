@@ -266,8 +266,8 @@ function isDirectSharedServer(server: GlobalTaskServerSummary): boolean {
 
 /**
  * Compute default muted server IDs when the user has not explicitly customized the Task Mode server filter.
- * Defaults to showing workspace-pinned servers plus direct collaborator shares (`server_share` / `session_share` / `participant`),
- * falling back to all servers when no servers match `pinnedServerIds`.
+ * Defaults to showing workspace-pinned servers plus direct collaborator shares (`server_share` / `session_share` / `participant`)
+ * and `org_oversight` servers, falling back to all servers when no servers match `pinnedServerIds`.
  */
 export function computeDefaultMutedServerIds(
   servers: readonly GlobalTaskServerSummary[],
@@ -281,7 +281,7 @@ export function computeDefaultMutedServerIds(
     return [];
   }
   return servers
-    .filter((s) => !pinnedServerIds.has(s.id) && !isDirectSharedServer(s))
+    .filter((s) => !pinnedServerIds.has(s.id) && !isDirectSharedServer(s) && s.accessScope !== 'org_oversight')
     .map((s) => s.id);
 }
 
@@ -1894,7 +1894,15 @@ export class GlobalTaskModeStore {
 
     const nextBrains = this.state.brains
       .filter((b) => isAllowedExistingSession(b.serverId, b.sessionName))
-      .map(({ parentGroupId: _oldParentId, parentGroupName: _oldParentName, ...b }) => {
+      .map(({
+        groupId: _oldGroupId,
+        groupName: _oldGroupName,
+        parentGroupId: _oldParentId,
+        parentGroupName: _oldParentName,
+        groupAncestors: _oldGroupAncestors,
+        ownerLabel: _oldOwnerLabel,
+        ...b
+      }) => {
         const snapBrain = snapshotBrainsByKey.get(brainKey(b.serverId, b.sessionName));
         const srv = allowedServerById.get(b.serverId)!;
         const effectiveRole = snapBrain?.shareRole ?? srv.sessionRoles?.[b.sessionName] ?? srv.shareRole;
@@ -1921,7 +1929,15 @@ export class GlobalTaskModeStore {
 
     const nextTasks = this.state.tasks
       .filter((t) => isAllowedExistingSession(t.serverId, t.brainSession))
-      .map(({ parentGroupId: _oldParentId, parentGroupName: _oldParentName, ...t }) => {
+      .map(({
+        groupId: _oldGroupId,
+        groupName: _oldGroupName,
+        parentGroupId: _oldParentId,
+        parentGroupName: _oldParentName,
+        groupAncestors: _oldGroupAncestors,
+        ownerLabel: _oldOwnerLabel,
+        ...t
+      }) => {
         const snapTask = aclChanged ? snapshotTaskByKey.get(taskKey(t.serverId, t.taskId)) : undefined;
         const snapBrain = snapshotBrainsByKey.get(brainKey(t.serverId, t.brainSession));
         const srv = allowedServerById.get(t.serverId)!;

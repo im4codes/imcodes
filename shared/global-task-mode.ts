@@ -126,20 +126,87 @@ export interface GlobalTaskSchedulingSummary {
   note?: string;
 }
 
+export interface GlobalTaskGroupAncestor {
+  id: string;
+  name: string;
+}
+
+export const MAX_GLOBAL_TASK_GROUP_ANCESTORS = 16;
+
 export interface GlobalTaskGroupMetadata {
   groupId?: string;
   groupName?: string;
   parentGroupId?: string;
   parentGroupName?: string;
+  groupAncestors?: GlobalTaskGroupAncestor[];
+  ownerLabel?: string;
+}
+
+function cleanGroupMetaStr(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : undefined;
+}
+
+function sanitizeGlobalTaskGroupAncestors(
+  raw: unknown,
+  selfGroupId?: string,
+): GlobalTaskGroupAncestor[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const out: GlobalTaskGroupAncestor[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as { id?: unknown; name?: unknown };
+    const id = cleanGroupMetaStr(rec.id);
+    if (!id || id === selfGroupId || seen.has(id)) continue;
+    seen.add(id);
+    const name = cleanGroupMetaStr(rec.name) ?? id;
+    out.push({ id, name });
+    if (out.length >= MAX_GLOBAL_TASK_GROUP_ANCESTORS) break;
+  }
+  return out.length > 0 ? out : undefined;
 }
 
 export function pickGlobalTaskGroupMetadata(meta: GlobalTaskGroupMetadata): GlobalTaskGroupMetadata {
+  const groupId = cleanGroupMetaStr(meta.groupId);
+  const groupName = cleanGroupMetaStr(meta.groupName);
+  const parentGroupId = cleanGroupMetaStr(meta.parentGroupId);
+  const parentGroupName = cleanGroupMetaStr(meta.parentGroupName);
+  const groupAncestors = sanitizeGlobalTaskGroupAncestors(meta.groupAncestors, groupId);
+  const ownerLabel = cleanGroupMetaStr(meta.ownerLabel);
   return {
-    ...(meta.groupId ? { groupId: meta.groupId } : {}),
-    ...(meta.groupName ? { groupName: meta.groupName } : {}),
-    ...(meta.parentGroupId ? { parentGroupId: meta.parentGroupId } : {}),
-    ...(meta.parentGroupName ? { parentGroupName: meta.parentGroupName } : {}),
+    ...(groupId ? { groupId } : {}),
+    ...(groupName ? { groupName } : {}),
+    ...(parentGroupId ? { parentGroupId } : {}),
+    ...(parentGroupName ? { parentGroupName } : {}),
+    ...(groupAncestors ? { groupAncestors } : {}),
+    ...(ownerLabel ? { ownerLabel } : {}),
   };
+}
+
+export function isGlobalTaskGroupMetadataEqual(
+  a: GlobalTaskGroupMetadata,
+  b: GlobalTaskGroupMetadata,
+): boolean {
+  const pa = pickGlobalTaskGroupMetadata(a);
+  const pb = pickGlobalTaskGroupMetadata(b);
+  if (
+    pa.groupId !== pb.groupId
+    || pa.groupName !== pb.groupName
+    || pa.parentGroupId !== pb.parentGroupId
+    || pa.parentGroupName !== pb.parentGroupName
+    || pa.ownerLabel !== pb.ownerLabel
+  ) {
+    return false;
+  }
+  const aa = pa.groupAncestors ?? [];
+  const ab = pb.groupAncestors ?? [];
+  if (aa.length !== ab.length) return false;
+  for (let i = 0; i < aa.length; i++) {
+    if (aa[i]!.id !== ab[i]!.id || aa[i]!.name !== ab[i]!.name) return false;
+  }
+  return true;
 }
 
 export interface GlobalTaskSummaryRow extends GlobalTaskGroupMetadata {

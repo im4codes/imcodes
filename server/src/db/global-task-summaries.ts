@@ -185,7 +185,7 @@ function higherShareRole(a: GlobalTaskShareRole, b: GlobalTaskShareRole): Global
   return rank[a] >= rank[b] ? a : b;
 }
 
-function isRowAllowedByAccess(
+export function isRowAllowedByAccess(
   access: Pick<ResolvedGlobalTaskServerAccess, 'scope' | 'allowedBrainSessions'> | undefined,
   brainSession: string | null | undefined,
 ): boolean {
@@ -560,6 +560,14 @@ export async function resolveGlobalTaskAccessDetailsForUser(
         acc.parentGroupName ??= cleanOptionalStr(extra.parentGroupName);
       }
     }
+    if (groupId && groupId === acc.groupId && !acc.groupAncestors && Array.isArray(extra.groupAncestors) && extra.groupAncestors.length > 0) {
+      const sanitized = pickGlobalTaskGroupMetadata({ groupId: acc.groupId, groupAncestors: extra.groupAncestors });
+      if (sanitized.groupAncestors) acc.groupAncestors = sanitized.groupAncestors;
+    }
+    if (acc.server.user_id !== userId && !acc.ownerLabel) {
+      const ownerLabel = cleanOptionalStr(extra.ownerLabel);
+      if (ownerLabel) acc.ownerLabel = ownerLabel;
+    }
     if (acc.isOwner) continue;
 
     if (extra.scope === 'full') {
@@ -575,9 +583,45 @@ export async function resolveGlobalTaskAccessDetailsForUser(
     }
   }
 
+  const missingOwnerLabelUserIds = [...new Set(
+    [...accByServer.values()]
+      .filter((acc) => acc.server.user_id !== userId && !acc.ownerLabel && Boolean(cleanStr(acc.server.user_id)))
+      .map((acc) => acc.server.user_id),
+  )];
+  if (missingOwnerLabelUserIds.length > 0) {
+    const ownerLabelByUserId = new Map<string, string>();
+    try {
+      const userRows = await db.query<{ id: string; display_name?: string | null; username?: string | null }>(
+        'SELECT id, display_name, username FROM users WHERE id = ANY($1::text[])',
+        [missingOwnerLabelUserIds],
+      );
+      if (Array.isArray(userRows)) {
+        for (const u of userRows) {
+          const uid = cleanStr(u?.id);
+          if (!uid) continue;
+          const label = cleanOptionalStr(u.display_name) ?? cleanOptionalStr(u.username);
+          if (label) ownerLabelByUserId.set(uid, label);
+        }
+      }
+    } catch (err) {
+      if (!isUndefinedTableError(err)) {
+        logger.warn({ err, userId }, 'Failed to resolve owner labels for Global Task Mode');
+      }
+    }
+    for (const acc of accByServer.values()) {
+      if (acc.server.user_id !== userId && !acc.ownerLabel) {
+        const label = ownerLabelByUserId.get(acc.server.user_id);
+        if (label) acc.ownerLabel = label;
+      }
+    }
+  }
+
   const accesses: ResolvedGlobalTaskServerAccess[] = [];
   for (const acc of accByServer.values()) {
-    const groupFields = pickGlobalTaskGroupMetadata(acc);
+    const rawGroupFields = pickGlobalTaskGroupMetadata(acc);
+    const groupFields = acc.server.user_id === userId && rawGroupFields.ownerLabel
+      ? (({ ownerLabel: _omit, ...rest }) => rest)(rawGroupFields)
+      : rawGroupFields;
     if (acc.isOwner) {
       accesses.push({
         server: acc.server,
