@@ -45,6 +45,7 @@ import {
   __setCronPreCheckQueueLimitsForTests,
   __setCronPreCheckRunnerForTests,
   __setCronProcessCommandSenderForTests,
+  buildCronPreCheckSpawnEnv,
   executeCronJob,
   handleCronPreCheckCallbackRequest,
   sweepExpiredCronPreCheckCallbacks,
@@ -1001,5 +1002,56 @@ describe('daemon cron preCheck async runner, logs, callback & MCP tools', () => 
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('buildCronPreCheckSpawnEnv appends node/imcodes dirs without overwriting PATH or leaking owner authority', () => {
+    const posixEnv = buildCronPreCheckSpawnEnv(
+      {
+        PATH: '/usr/bin:/bin',
+        ownerMachineAuthority: 'secret-owner-token',
+        IMCODES_OWNER_MACHINE_AUTHORITY: 'secret-owner-token-2',
+      },
+      { IMCODES_CRON_JOB_ID: 'job-1' },
+      {
+        platform: 'linux',
+        execPath: '/opt/node22/bin/node',
+        pathExists: (p) => p === '/opt/node22/bin/imcodes',
+      },
+    );
+    expect(posixEnv.PATH).toBe('/usr/bin:/bin:/opt/node22/bin');
+    expect(posixEnv.IMCODES_BIN).toBe('/opt/node22/bin/imcodes');
+    expect(posixEnv.IMCODES_CRON_JOB_ID).toBe('job-1');
+    expect(posixEnv.ownerMachineAuthority).toBeUndefined();
+    expect(posixEnv.IMCODES_OWNER_MACHINE_AUTHORITY).toBeUndefined();
+
+    // Preserve explicit IMCODES_BIN if already set
+    const preserved = buildCronPreCheckSpawnEnv(
+      { PATH: '/usr/bin', IMCODES_BIN: '/custom/bin/imcodes' },
+      undefined,
+      {
+        platform: 'linux',
+        execPath: '/opt/node22/bin/node',
+        pathExists: () => true,
+      },
+    );
+    expect(preserved.IMCODES_BIN).toBe('/custom/bin/imcodes');
+    expect(preserved.PATH).toBe('/usr/bin:/opt/node22/bin:/custom/bin');
+
+    // Windows mixed-case Path handling + APPDATA\npm\imcodes.cmd lookup
+    const winEnv = buildCronPreCheckSpawnEnv(
+      {
+        Path: 'C:\\Windows\\System32',
+        APPDATA: 'C:\\Users\\Alice\\AppData\\Roaming',
+      },
+      undefined,
+      {
+        platform: 'win32',
+        execPath: 'C:\\Program Files\\nodejs\\node.exe',
+        pathExists: (p) => p === 'C:\\Users\\Alice\\AppData\\Roaming\\npm\\imcodes.cmd',
+      },
+    );
+    expect(winEnv.Path).toBe('C:\\Windows\\System32;C:\\Program Files\\nodejs;C:\\Users\\Alice\\AppData\\Roaming\\npm');
+    expect(winEnv.PATH).toBeUndefined();
+    expect(winEnv.IMCODES_BIN).toBe('C:\\Users\\Alice\\AppData\\Roaming\\npm\\imcodes.cmd');
   });
 });

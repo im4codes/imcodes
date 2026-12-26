@@ -4,8 +4,9 @@
  */
 import { createHash, randomBytes } from 'node:crypto';
 import { spawn, type ChildProcess } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { chmod, mkdir, readdir, stat, unlink, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join, win32 } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { CHAT_MESSAGE_ORIGINS, USER_MESSAGE_ORIGIN_FIELDS } from '../../shared/chat-message-origin.js';
 import type {
@@ -413,6 +414,82 @@ function killPreCheckProcessTree(child: ChildProcess): void {
   }
 }
 
+export interface CronPreCheckSpawnEnvOptions {
+  execPath?: string;
+  platform?: NodeJS.Platform;
+  pathExists?: (p: string) => boolean;
+}
+
+/**
+ * Build a safe spawn environment for cron `preCheck` scripts so `imcodes` CLI
+ * is discoverable under systemd / launchd / nvm / bundled daemon-runtime
+ * without overwriting caller `PATH` entries or leaking owner authority tokens.
+ */
+export function buildCronPreCheckSpawnEnv(
+  baseEnv: NodeJS.ProcessEnv,
+  extraEnv?: Record<string, string>,
+  options: CronPreCheckSpawnEnvOptions = {},
+): NodeJS.ProcessEnv {
+  const spawnEnv: NodeJS.ProcessEnv = extraEnv ? { ...baseEnv, ...extraEnv } : { ...baseEnv };
+  // Never expose daemon owner machine-authority credentials to preCheck shell scripts.
+  delete spawnEnv[OWNER_MACHINE_AUTHORITY_FIELD];
+  delete spawnEnv.IMCODES_OWNER_MACHINE_AUTHORITY;
+
+  const platform = options.platform ?? process.platform;
+  const isWin = platform === 'win32';
+  const sep = isWin ? ';' : ':';
+  const pathDirname = isWin ? win32.dirname : dirname;
+  const pathJoin = isWin ? win32.join : join;
+  const pathKey = isWin
+    ? (Object.keys(spawnEnv).find((k) => k.toLowerCase() === 'path') ?? 'PATH')
+    : 'PATH';
+  const pathExists = options.pathExists ?? existsSync;
+  const execPath = options.execPath ?? process.execPath;
+  const execDir = execPath ? pathDirname(execPath) : '';
+
+  const currentPath = spawnEnv[pathKey] ?? '';
+  const pathEntries = currentPath.split(sep).map((p) => p.trim()).filter(Boolean);
+  const normalizeEntry = (entry: string): string => (isWin ? entry.toLowerCase().replace(/[\\/]+$/, '') : entry.replace(/\/+$/, ''));
+  const seenEntries = new Set(pathEntries.map(normalizeEntry));
+  const appendDir = (dir: string): void => {
+    const trimmed = dir.trim();
+    if (!trimmed) return;
+    const norm = normalizeEntry(trimmed);
+    if (seenEntries.has(norm)) return;
+    seenEntries.add(norm);
+    pathEntries.push(trimmed);
+  };
+
+  if (execDir) appendDir(execDir);
+
+  const binNames = isWin ? ['imcodes.cmd', 'imcodes.exe', 'imcodes.ps1', 'imcodes'] : ['imcodes'];
+  let resolvedBin = spawnEnv.IMCODES_BIN?.trim() || '';
+  if (!resolvedBin) {
+    const searchDirs: string[] = [...pathEntries];
+    if (isWin && spawnEnv.APPDATA?.trim()) {
+      searchDirs.push(pathJoin(spawnEnv.APPDATA.trim(), 'npm'));
+    }
+    outer: for (const dir of searchDirs) {
+      for (const name of binNames) {
+        const candidate = pathJoin(dir, name);
+        if (pathExists(candidate)) {
+          resolvedBin = candidate;
+          break outer;
+        }
+      }
+    }
+  }
+  if (resolvedBin) {
+    spawnEnv.IMCODES_BIN = resolvedBin;
+    appendDir(pathDirname(resolvedBin));
+  }
+
+  if (pathEntries.length > 0) {
+    spawnEnv[pathKey] = pathEntries.join(sep);
+  }
+  return spawnEnv;
+}
+
 async function runCronPreCheckScript(
   preCheck: CronScriptPreCheck,
   ctx: {
@@ -432,7 +509,7 @@ async function runCronPreCheckScript(
   const cwd = preCheck.cwd?.trim() || ctx.defaultCwd?.trim() || undefined;
   const maxBytes = CRON_PRECHECK_DEFAULTS.MAX_OUTPUT_BYTES;
   const startedAt = Date.now();
-  const spawnEnv = ctx.env ? { ...process.env, ...ctx.env } : process.env;
+  const spawnEnv = buildCronPreCheckSpawnEnv(process.env, ctx.env);
 
   return new Promise<CronPreCheckRunResult>((resolve) => {
     const isWin = process.platform === 'win32';

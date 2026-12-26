@@ -81,12 +81,22 @@ export interface DaemonCredential {
 }
 
 /** Read the daemon's own bound credential; null when unbound/unreadable. */
-export async function loadDaemonCredential(): Promise<DaemonCredential | null> {
+export async function loadDaemonCredential(
+  options?: { homeDir?: string; env?: Record<string, string | undefined> },
+): Promise<DaemonCredential | null> {
+  const env = options?.env ?? process.env;
+  const homeDir = resolveImcodesHome({
+    ...(options?.homeDir?.trim() ? { homePath: options.homeDir.trim() } : {}),
+    env: env as NodeJS.ProcessEnv,
+  });
   try {
-    const raw = await readFile(join(resolveImcodesHome(), 'server.json'), 'utf8');
-    const parsed = JSON.parse(raw) as Partial<{ serverId: string; token: string; workerUrl: string }>;
-    if (!parsed.serverId || !parsed.token || !parsed.workerUrl) return null;
-    return { serverUrl: parsed.workerUrl, serverId: parsed.serverId, token: parsed.token };
+    const raw = await readFile(join(homeDir, 'server.json'), 'utf8');
+    const parsed = JSON.parse(raw) as Partial<{ serverId: string; token: string; workerUrl: string; serverUrl: string }>;
+    const serverUrl = (parsed.workerUrl ?? parsed.serverUrl ?? '').trim();
+    const serverId = (parsed.serverId ?? '').trim();
+    const token = (parsed.token ?? '').trim();
+    if (!serverId || !token || !serverUrl) return null;
+    return { serverUrl, serverId, token };
   } catch {
     return null;
   }

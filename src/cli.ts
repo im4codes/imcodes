@@ -1874,6 +1874,48 @@ worktreesCmd
     }
   });
 
+  program
+    .command('machines [args...]')
+    .description('List controllable IM.codes controlled nodes (no LLM involvement)')
+    .helpOption(false)
+    .passThroughOptions()
+    .allowUnknownOption(true)
+    .allowExcessArguments(true)
+    .action(async (args: string[], _opts: Record<string, unknown>, cmd: Command) => {
+      const { runMachinesCli } = await import('./cli/machine-exec.js');
+      const rawArgs = (cmd.parent as { rawArgs?: string[] } | undefined)?.rawArgs;
+      let forwarded = args;
+      if (Array.isArray(rawArgs)) {
+        const idx = rawArgs.indexOf('machines', 2);
+        if (idx >= 0) forwarded = rawArgs.slice(idx + 1);
+      }
+      const result = await runMachinesCli(forwarded);
+      if (result.exitCode !== 0) {
+        process.exitCode = result.exitCode;
+      }
+    });
+
+  program
+    .command('exec [args...]')
+    .description('Execute a one-shot command on a CLI-enabled controlled node (no LLM involvement)')
+    .helpOption(false)
+    .passThroughOptions()
+    .allowUnknownOption(true)
+    .allowExcessArguments(true)
+    .action(async (args: string[], _opts: Record<string, unknown>, cmd: Command) => {
+      const { runMachineExecCli } = await import('./cli/machine-exec.js');
+      const rawArgs = (cmd.parent as { rawArgs?: string[] } | undefined)?.rawArgs;
+      let forwarded = args;
+      if (Array.isArray(rawArgs)) {
+        const idx = rawArgs.indexOf('exec', 2);
+        if (idx >= 0) forwarded = rawArgs.slice(idx + 1);
+      }
+      const result = await runMachineExecCli(forwarded);
+      if (result.exitCode !== 0) {
+        process.exitCode = result.exitCode;
+      }
+    });
+
 program
   .command('cloud-docs [args...]')
   .description('Unified Cloud Docs & ONLYOFFICE Document Builder CLI (`imcodes cloud-docs docs` for guide)')
