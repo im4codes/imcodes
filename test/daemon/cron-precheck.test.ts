@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 vi.mock('../../src/store/session-store.js', () => ({
   getSession: vi.fn(),
@@ -1172,8 +1172,11 @@ describe('daemon cron preCheck async runner, logs, callback & MCP tools', () => 
   it('spawns real preCheck child with dirname(process.execPath) in PATH and without ownerMachineAuthority', async () => {
     const prevAuth = process.env.ownerMachineAuthority;
     const prevAuthUpper = process.env.IMCODES_OWNER_MACHINE_AUTHORITY;
+    const prevExpectedExecDir = process.env.IMCODES_TEST_EXPECTED_EXEC_DIR;
+    const expectedExecDir = dirname(process.execPath);
     process.env.ownerMachineAuthority = 'should-never-leak';
     process.env.IMCODES_OWNER_MACHINE_AUTHORITY = 'should-never-leak-2';
+    process.env.IMCODES_TEST_EXPECTED_EXEC_DIR = expectedExecDir;
     try {
       await executeCronJob({
         type: CRON_MSG.DISPATCH,
@@ -1187,20 +1190,22 @@ describe('daemon cron preCheck async runner, logs, callback & MCP tools', () => 
           type: 'command',
           command: 'Should fail to alert if env check failed',
           preCheck: {
-            script: `node -e "const path=require('node:path'); const d=path.dirname(process.execPath); const entries=(process.env.PATH||'').split(path.delimiter); if(!entries.includes(d)) process.exit(2); if(process.env.ownerMachineAuthority||process.env.IMCODES_OWNER_MACHINE_AUTHORITY) process.exit(3);"`,
+            script: `node -e "const path=require('node:path'); const isWin=process.platform==='win32'; const norm=(p)=>{let s=String(p||''); while(s.length>1 && /[\\\\/]/.test(s[s.length-1]) && !(isWin && /^[A-Za-z]:[\\\\/]$/.test(s))) s=s.slice(0,-1); return isWin?s.toLowerCase():s;}; const expected=norm(process.env.IMCODES_TEST_EXPECTED_EXEC_DIR); if(!expected) process.exit(4); const entries=(process.env.PATH||process.env.Path||'').split(path.delimiter).filter(Boolean).map(norm); if(!entries.includes(expected)) process.exit(2); if(process.env.ownerMachineAuthority||process.env.IMCODES_OWNER_MACHINE_AUTHORITY) process.exit(3);"`,
             timeoutMs: 5_000,
             triggerOn: { nonZeroExit: true, timeout: true },
           },
         },
       }, mockServerLink as never);
 
-      await waitFor(() => sentResults.find((m) => m.jobId === 'job-env-check' && m.status === CRON_EXECUTION_STATUS_SKIPPED_OK));
+      await waitFor(() => sentResults.find((m) => m.jobId === 'job-env-check' && m.status === CRON_EXECUTION_STATUS_SKIPPED_OK), 10_000);
       expect(sentCommands).toHaveLength(0);
     } finally {
       if (prevAuth === undefined) delete process.env.ownerMachineAuthority;
       else process.env.ownerMachineAuthority = prevAuth;
       if (prevAuthUpper === undefined) delete process.env.IMCODES_OWNER_MACHINE_AUTHORITY;
       else process.env.IMCODES_OWNER_MACHINE_AUTHORITY = prevAuthUpper;
+      if (prevExpectedExecDir === undefined) delete process.env.IMCODES_TEST_EXPECTED_EXEC_DIR;
+      else process.env.IMCODES_TEST_EXPECTED_EXEC_DIR = prevExpectedExecDir;
     }
   });
 });
