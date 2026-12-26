@@ -406,10 +406,14 @@ enum AudioSessionDeactivationPolicy {
 /// objects are stopped/reset indicates the session is already inactive, so it transitions immediately to
 /// inactive without queuing async retry timers that could race with a subsequent owner.
 final class AudioSessionDeactivationCoordinator {
+    static let defaultInternalCycleSettleSeconds: TimeInterval = 0.08
+
     private let queue: DispatchQueue
     private let warmHoldTimeout: TimeInterval
     private let isBusyErrorCode: Int
     private let deactivateSystemSession: () throws -> Void
+    private let deactivateInternalCycleSession: () throws -> Void
+    let internalCycleSettleSeconds: TimeInterval
     private let onInvalidateEngine: () -> Void
     private let hasInstalledTap: () -> Bool
     private let logMessage: (String) -> Void
@@ -427,6 +431,8 @@ final class AudioSessionDeactivationCoordinator {
         warmHoldTimeout: TimeInterval = 12.0,
         isBusyErrorCode: Int,
         deactivateSystemSession: @escaping () throws -> Void,
+        deactivateInternalCycleSession: (() throws -> Void)? = nil,
+        internalCycleSettleSeconds: TimeInterval = AudioSessionDeactivationCoordinator.defaultInternalCycleSettleSeconds,
         onInvalidateEngine: @escaping () -> Void,
         hasInstalledTap: @escaping () -> Bool,
         logMessage: @escaping (String) -> Void = { _ in }
@@ -435,6 +441,8 @@ final class AudioSessionDeactivationCoordinator {
         self.warmHoldTimeout = warmHoldTimeout
         self.isBusyErrorCode = isBusyErrorCode
         self.deactivateSystemSession = deactivateSystemSession
+        self.deactivateInternalCycleSession = deactivateInternalCycleSession ?? deactivateSystemSession
+        self.internalCycleSettleSeconds = max(0, internalCycleSettleSeconds)
         self.onInvalidateEngine = onInvalidateEngine
         self.hasInstalledTap = hasInstalledTap
         self.logMessage = logMessage
@@ -506,6 +514,16 @@ final class AudioSessionDeactivationCoordinator {
 
     @discardableResult
     func deactivateAudioSession() -> AudioSessionDeactivationOutcome {
+        deactivateAudioSession(internalCycle: false)
+    }
+
+    @discardableResult
+    func deactivateInternalCycleAudioSession() -> AudioSessionDeactivationOutcome {
+        deactivateAudioSession(internalCycle: true)
+    }
+
+    @discardableResult
+    private func deactivateAudioSession(internalCycle: Bool) -> AudioSessionDeactivationOutcome {
         dispatchPrecondition(condition: .onQueue(queue))
         cancelWarmHoldTimer()
         audioSessionCategoryConfigured = false
@@ -518,7 +536,11 @@ final class AudioSessionDeactivationCoordinator {
             return .deactivated
         }
         do {
-            try deactivateSystemSession()
+            if internalCycle {
+                try deactivateInternalCycleSession()
+            } else {
+                try deactivateSystemSession()
+            }
             audioSessionActive = false
             deactivationNeedsConfirm = false
             flushSettledWaiters()
@@ -1527,7 +1549,7 @@ enum ZeroPcmWatchdogAction: Equatable {
 /// Ignores quiet-room non-zero samples and post-speech silence once real audio arrives, and
 /// caps rebuild attempts per capture owner.
 final class ZeroPcmTapWatchdog {
-    static let defaultZeroSampleThreshold = 6_400 // 400ms @ 16kHz mono
+    static let defaultZeroSampleThreshold = 9_600 // 600ms @ 16kHz mono (headroom above rapid-cycle iOS cold start)
     static let defaultMinimumZeroCallbacks = 2
     static let defaultMaxRebuilds = 2
     // Sub-floor CoreAudio/RemoteIO residual noise (< 1e-5, which quantizes to Int16 0)
@@ -1682,7 +1704,7 @@ final class ZeroPcmTapWatchdog {
 /// Thread-safe owner+generation-isolated startup stall watchdog for tap callbacks that never arrive
 /// (e.g., silent RemoteIO startup with zero buffers delivered and zero AVAudioSession route events).
 final class RawPcmNoCallbackWatchdog {
-    static let defaultTimeoutSeconds: TimeInterval = 0.65
+    static let defaultTimeoutSeconds: TimeInterval = 1.0
 
     private let lock = NSLock()
     private let queue: DispatchQueue
@@ -2809,6 +2831,10 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
             deactivateSystemSession: {
                 try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
             },
+            deactivateInternalCycleSession: {
+                // Internal rebuild/recovery cycle must NOT notify other apps before immediately reactivating.
+                try AVAudioSession.sharedInstance().setActive(false, options: [])
+            },
             onInvalidateEngine: { [weak self] in
                 self?.invalidateEngineOnAudioQueue()
             },
@@ -3243,7 +3269,9 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
             audioSessionCoordinator.audioSessionActive
             || audioSessionCoordinator.deactivationNeedsConfirm
             || pendingCycleDeactivationReleasedHardwareOnAudioQueue
-        let outcome = audioSessionCoordinator.deactivateAudioSession()
+        let outcome = preserveCaptureAttemptMetrics
+            ? audioSessionCoordinator.deactivateInternalCycleAudioSession()
+            : audioSessionCoordinator.deactivateAudioSession()
         if AudioCaptureTeardownPolicy.shouldFinalizeCaptureReleaseOnDeactivation(
             preserveCaptureAttemptMetrics: preserveCaptureAttemptMetrics,
             deactivationOutcome: outcome
@@ -3300,11 +3328,16 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         if cycleSessionFirst {
             invalidateEngineOnAudioQueue()
             deactivateAudioSessionOnAudioQueue(preserveCaptureAttemptMetrics: preserveActiveTapOwnership)
+            if preserveActiveTapOwnership, audioSessionCoordinator.internalCycleSettleSeconds > 0 {
+                Thread.sleep(forTimeInterval: audioSessionCoordinator.internalCycleSettleSeconds)
+            }
         } else {
             invalidateEngineOnAudioQueue(preserveSessionCategoryConfigured: sessionWasActive)
         }
         try configureAudioSessionCategoryIfNeeded(session: session)
-        preferBuiltInMicIfAvailable(session: session)
+        if sessionWasActive && !cycleSessionFirst {
+            preferBuiltInMicIfAvailable(session: session)
+        }
     }
 
     private func activateAudioSessionForCaptureOnAudioQueue(
@@ -3622,7 +3655,10 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                 call.reject("Offline speech model missing"); return
             }
             if self.isTtsPlaybackActiveOnMain || self.ttsGraceTracker.isActive() {
-                self.stopTtsPlaybackOnMain(deactivateSession: true, reason: .capturePreempted)
+                // Keep the AVAudioSession active across TTS -> capture handoff so we avoid a
+                // full deactivate(.notifyOthersOnDeactivation) + reactivate stall; category switches
+                // directly from .playback to .playAndRecord on audioQueue.
+                self.stopTtsPlaybackOnMain(deactivateSession: false, reason: .capturePreempted)
             }
             if self.isRawPcmCaptureActive || self.rawPcmStartController.hasPendingStart {
                 self.stopRawPcmCaptureOnMain(nil, deactivateSession: false, flush: false, forceTeardown: true)
@@ -3708,7 +3744,9 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                     _ = self.takeAsrCaptureToken(for: metricsEpoch)
                     if !self.tapInstalled
                         && self.audioSessionActive
-                        && (self.sessionHardwareOwnerOnAudioQueue == .none || self.sessionHardwareOwnerOnAudioQueue == .asr(owner)) {
+                        && (self.sessionHardwareOwnerOnAudioQueue == .none
+                            || self.sessionHardwareOwnerOnAudioQueue == .asr(owner)
+                            || (self.sessionHardwareOwnerOnAudioQueue == .tts && self.sessionHardwareOwnerEpochOnAudioQueue <= metricsEpoch)) {
                         self.cancelTtsSessionReleaseOnAudioQueue()
                         self.releasePlaybackAudioSessionOnAudioQueue()
                     }
@@ -3728,7 +3766,9 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                     self.coordinator.cancelStartSetup(owner: owner)
                     if !self.tapInstalled
                         && self.audioSessionActive
-                        && (self.sessionHardwareOwnerOnAudioQueue == .none || self.sessionHardwareOwnerOnAudioQueue == .asr(owner)) {
+                        && (self.sessionHardwareOwnerOnAudioQueue == .none
+                            || self.sessionHardwareOwnerOnAudioQueue == .asr(owner)
+                            || (self.sessionHardwareOwnerOnAudioQueue == .tts && self.sessionHardwareOwnerEpochOnAudioQueue <= metricsEpoch)) {
                         self.cancelTtsSessionReleaseOnAudioQueue()
                         self.releasePlaybackAudioSessionOnAudioQueue()
                     }
@@ -4077,7 +4117,8 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                 call.reject("Microphone permission denied"); return
             }
             if self.isTtsPlaybackActiveOnMain || self.ttsGraceTracker.isActive() {
-                self.stopTtsPlaybackOnMain(deactivateSession: true, reason: .capturePreempted)
+                // Avoid full deactivate(.notifyOthersOnDeactivation) + reactivate stall on TTS -> mic handoff.
+                self.stopTtsPlaybackOnMain(deactivateSession: false, reason: .capturePreempted)
             }
             if self.activeMainOwner != 0 || self.startingCall != nil || self.coordinator.hasActiveCapture {
                 self.settleStartingCall(errorMessage: "Offline speech superseded by raw PCM capture")
@@ -4117,9 +4158,12 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                         return
                     }
                     let session = AVAudioSession.sharedInstance()
+                    let canReleaseIdleSession =
+                        self.sessionHardwareOwnerOnAudioQueue == .none
+                        || (self.sessionHardwareOwnerOnAudioQueue == .tts && self.sessionHardwareOwnerEpochOnAudioQueue <= metricsEpoch)
                     guard session.recordPermission == .granted else {
                         self.captureStartupMetrics.cancelAttempt(epoch: metricsEpoch)
-                        if !self.tapInstalled && self.audioSessionActive && self.sessionHardwareOwnerOnAudioQueue == .none {
+                        if !self.tapInstalled && self.audioSessionActive && canReleaseIdleSession {
                             self.cancelTtsSessionReleaseOnAudioQueue()
                             self.releasePlaybackAudioSessionOnAudioQueue()
                         }
@@ -4133,7 +4177,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                     }
                     guard startController.isExpected(token: startToken) else {
                         self.captureStartupMetrics.cancelAttempt(epoch: metricsEpoch)
-                        if !self.tapInstalled && self.audioSessionActive && self.sessionHardwareOwnerOnAudioQueue == .none {
+                        if !self.tapInstalled && self.audioSessionActive && canReleaseIdleSession {
                             self.cancelTtsSessionReleaseOnAudioQueue()
                             self.releasePlaybackAudioSessionOnAudioQueue()
                         }

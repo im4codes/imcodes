@@ -512,22 +512,25 @@ final class BuiltInMicAndRawPcmTests: XCTestCase {
         XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 1), .none)
         XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 1), .none)
 
-        // Owner 1 begins capture: first 200ms exact zeros -> not yet >= 400ms.
+        // Owner 1 begins capture: first 400ms exact zeros -> not yet >= 600ms cold-start headroom.
         watchdog.beginCapture(owner: 1)
         XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 1), .none)
-        // Reaches 400ms (>= 6400 zero samples across >= 2 callbacks) -> attempt 1.
+        XCTAssertEqual(watchdog.observe(samples: negZero200ms, owner: 1), .none)
+        // Reaches 600ms (>= 9600 zero samples across >= 2 callbacks) -> attempt 1.
         XCTAssertEqual(watchdog.observe(samples: negZero200ms, owner: 1), .triggerRebuild(attempt: 1))
         // Duplicate callbacks while rebuild is in flight are coalesced.
         XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 1), .none)
         XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 1), .none)
 
-        // Complete attempt 1 -> next 400ms zeros triggers bounded attempt 2.
+        // Complete attempt 1 -> next 600ms zeros triggers bounded attempt 2.
         watchdog.finishRebuildAttempt(owner: 1, succeeded: true)
+        XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 1), .none)
         XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 1), .none)
         XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 1), .triggerRebuild(attempt: 2))
 
         // After maxRebuilds (2), further exact-zero callbacks are bounded and do not loop.
         watchdog.finishRebuildAttempt(owner: 1, succeeded: false)
+        XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 1), .none)
         XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 1), .none)
         XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 1), .none)
 
@@ -544,11 +547,14 @@ final class BuiltInMicAndRawPcmTests: XCTestCase {
         // Active route change re-arms zero-detection for the restarted tap without resetting attempt cap.
         watchdog.noteTapRestarted(owner: 2)
         XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 2), .none)
+        XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 2), .none)
         XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 2), .triggerRebuild(attempt: 1))
         watchdog.finishRebuildAttempt(owner: 2, succeeded: true)
         XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 2), .none)
+        XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 2), .none)
         XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 2), .triggerRebuild(attempt: 2))
         watchdog.finishRebuildAttempt(owner: 2, succeeded: true)
+        XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 2), .none)
         XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 2), .none)
         XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 2), .none)
 
@@ -562,6 +568,7 @@ final class BuiltInMicAndRawPcmTests: XCTestCase {
         watchdog.beginCapture(owner: 4)
         let subFloorNoise200ms: [Float] = Array(repeating: 0.0, count: 3198) + [1e-7, -5e-6]
         XCTAssertEqual(watchdog.observe(samples: subFloorNoise200ms, owner: 4), .none)
+        XCTAssertEqual(watchdog.observe(samples: subFloorNoise200ms, owner: 4), .none)
         XCTAssertEqual(watchdog.observe(samples: subFloorNoise200ms, owner: 4), .triggerRebuild(attempt: 1))
 
         // Raw PCM quantized-Int16 watchdog: single residual 1e-5 sample quantizes to Int16(0) so subsequent zeros STILL trigger bounded rebuilds,
@@ -572,11 +579,15 @@ final class BuiltInMicAndRawPcmTests: XCTestCase {
         let rawWatchdog = ZeroPcmTapWatchdog(requireNonZeroInt16Encoding: true)
         rawWatchdog.beginCapture(owner: 10)
         XCTAssertEqual(rawWatchdog.observe(samples: quietMicFloor, owner: 10), .none)
+        XCTAssertEqual(rawWatchdog.observe(samples: zero200ms, owner: 10), .none)
         XCTAssertEqual(rawWatchdog.observe(samples: zero200ms, owner: 10), .triggerRebuild(attempt: 1))
         rawWatchdog.finishRebuildAttempt(owner: 10, succeeded: true)
         XCTAssertEqual(rawWatchdog.observe(samples: zero200ms, owner: 10), .none)
+        XCTAssertEqual(rawWatchdog.observe(samples: zero200ms, owner: 10), .none)
         XCTAssertEqual(rawWatchdog.observe(samples: zero200ms, owner: 10), .triggerRebuild(attempt: 2))
         rawWatchdog.finishRebuildAttempt(owner: 10, succeeded: true)
+        XCTAssertEqual(rawWatchdog.observe(samples: zero200ms, owner: 10), .none)
+        XCTAssertEqual(rawWatchdog.observe(samples: zero200ms, owner: 10), .none)
         XCTAssertEqual(rawWatchdog.observe(samples: zero200ms, owner: 10), .none)
 
         rawWatchdog.beginCapture(owner: 11)
@@ -705,7 +716,8 @@ final class BuiltInMicAndRawPcmTests: XCTestCase {
             armTap()
             XCTAssertTrue(coord2.hasPendingTimerForTesting)
 
-            // Attempt 1 triggered by continuous zero callbacks (>= 6400 samples across 2 callbacks): old timer cancelled immediately
+            // Attempt 1 triggered by continuous zero callbacks (>= 9600 samples / 600ms across >= 2 callbacks): old timer cancelled immediately
+            XCTAssertEqual(coord2.observeTapSamples(zero200ms, owner: 202), .none)
             XCTAssertEqual(coord2.observeTapSamples(zero200ms, owner: 202), .none)
             XCTAssertEqual(coord2.observeTapSamples(subLsbResidual200ms, owner: 202), .triggerRebuild(attempt: 1))
             XCTAssertFalse(coord2.hasPendingTimerForTesting)
@@ -726,6 +738,7 @@ final class BuiltInMicAndRawPcmTests: XCTestCase {
             XCTAssertTrue(coord2.hasPendingTimerForTesting)
 
             // Attempt 2 triggered by continuous zeros on tap 2 -> cancels timer -> reinstall re-arms tap 3 timer
+            XCTAssertEqual(coord2.observeTapSamples(zero200ms, owner: 202), .none)
             XCTAssertEqual(coord2.observeTapSamples(zero200ms, owner: 202), .none)
             XCTAssertEqual(coord2.observeTapSamples(zero200ms, owner: 202), .triggerRebuild(attempt: 2))
             XCTAssertFalse(coord2.hasPendingTimerForTesting)
@@ -760,13 +773,16 @@ final class BuiltInMicAndRawPcmTests: XCTestCase {
             coord2b.beginCapture(owner: 203)
             coord2b.onTapInstalled(owner: 203) { _ in }
             XCTAssertEqual(coord2b.observeTapSamples(zero200ms, owner: 203), .none)
+            XCTAssertEqual(coord2b.observeTapSamples(zero200ms, owner: 203), .none)
             XCTAssertEqual(coord2b.observeTapSamples(zero200ms, owner: 203), .triggerRebuild(attempt: 1))
             coord2b.zeroWatchdog.finishRebuildAttempt(owner: 203, succeeded: true)
             coord2b.onTapInstalled(owner: 203) { _ in }
             XCTAssertEqual(coord2b.observeTapSamples(zero200ms, owner: 203), .none)
+            XCTAssertEqual(coord2b.observeTapSamples(zero200ms, owner: 203), .none)
             XCTAssertEqual(coord2b.observeTapSamples(zero200ms, owner: 203), .triggerRebuild(attempt: 2))
             coord2b.zeroWatchdog.finishRebuildAttempt(owner: 203, succeeded: true)
             coord2b.onTapInstalled(owner: 203) { _ in }
+            XCTAssertEqual(coord2b.observeTapSamples(zero200ms, owner: 203), .none)
             XCTAssertEqual(coord2b.observeTapSamples(zero200ms, owner: 203), .none)
             XCTAssertEqual(coord2b.observeTapSamples(zero200ms, owner: 203), .failExhausted(detail: "Microphone produced no audio"))
             XCTAssertFalse(coord2b.hasPendingTimerForTesting)
@@ -813,6 +829,58 @@ final class BuiltInMicAndRawPcmTests: XCTestCase {
         let stoppedOwner = stream.beginStopAdmission(flush: true)
         XCTAssertEqual(stoppedOwner, owner)
         XCTAssertFalse(stream.isActiveSession(owner: owner))
+    }
+
+    func testInternalCycleDeactivationSkipsNotifyOthersAndPreservesExternalDeactivationAndHeadroom() {
+        XCTAssertEqual(ZeroPcmTapWatchdog.defaultZeroSampleThreshold, 9_600)
+        XCTAssertGreaterThanOrEqual(RawPcmNoCallbackWatchdog.defaultTimeoutSeconds, 1.0)
+        XCTAssertGreaterThan(AudioSessionDeactivationCoordinator.defaultInternalCycleSettleSeconds, 0.0)
+        XCTAssertLessThanOrEqual(AudioSessionDeactivationCoordinator.defaultInternalCycleSettleSeconds, 0.2)
+
+        let queue = DispatchQueue(label: "StreamingSpeechPluginTests.internalCycleDeactivation")
+        var systemDeactivations = 0
+        var internalCycleDeactivations = 0
+        var shouldThrowBusy = false
+        let coordinator = AudioSessionDeactivationCoordinator(
+            queue: queue,
+            warmHoldTimeout: 12.0,
+            isBusyErrorCode: 560_030_580,
+            deactivateSystemSession: {
+                systemDeactivations += 1
+            },
+            deactivateInternalCycleSession: {
+                internalCycleDeactivations += 1
+                if shouldThrowBusy {
+                    throw NSError(domain: "AVAudioSessionErrorDomain", code: 560_030_580, userInfo: nil)
+                }
+            },
+            onInvalidateEngine: {},
+            hasInstalledTap: { false }
+        )
+
+        queue.sync {
+            coordinator.markActivated()
+            XCTAssertEqual(coordinator.deactivateInternalCycleAudioSession(), .deactivated)
+            XCTAssertEqual(internalCycleDeactivations, 1)
+            XCTAssertEqual(systemDeactivations, 0)
+            XCTAssertFalse(coordinator.audioSessionActive)
+            XCTAssertFalse(coordinator.deactivationNeedsConfirm)
+
+            coordinator.markActivated()
+            shouldThrowBusy = true
+            XCTAssertEqual(coordinator.deactivateInternalCycleAudioSession(), .deactivatedByBusy)
+            XCTAssertEqual(internalCycleDeactivations, 2)
+            XCTAssertEqual(systemDeactivations, 0)
+            XCTAssertFalse(coordinator.audioSessionActive)
+            XCTAssertFalse(coordinator.deactivationNeedsConfirm)
+
+            shouldThrowBusy = false
+            coordinator.markActivated()
+            XCTAssertEqual(coordinator.deactivateAudioSession(), .deactivated)
+            XCTAssertEqual(systemDeactivations, 1)
+            XCTAssertEqual(internalCycleDeactivations, 2)
+            XCTAssertFalse(coordinator.audioSessionActive)
+        }
     }
 
     func testZeroPcmRebuildCoordinatorPreservesOwnershipAcrossAttempt1AndAttempt2ForRawPcmAndAsr() {
