@@ -186,36 +186,51 @@ function deleteIndexedDb(name: string): Promise<boolean> {
 }
 
 function openStagingDbIfPresent(): Promise<IDBDatabase | null> {
-  return new Promise<IDBDatabase | null>((resolve) => {
+  return new Promise<IDBDatabase | null>((resolve, reject) => {
+    let settled = false;
     let created = false;
+    const finishResolve = (val: IDBDatabase | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(val);
+    };
+    const finishReject = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err);
+    };
     let req: IDBOpenDBRequest;
     try {
       req = indexedDB.open(COMPACT_STAGING_DB_NAME, COMPACT_STAGING_DB_VERSION);
-    } catch {
-      resolve(null);
+    } catch (err) {
+      reject(err);
       return;
     }
-    const timer = setTimeout(() => resolve(null), IDB_OPEN_TIMEOUT_MS);
+    const timer = setTimeout(() => finishReject(new Error('idb_staging_open_timeout')), IDB_OPEN_TIMEOUT_MS);
     req.onupgradeneeded = () => {
       created = true;
       try { req.transaction?.abort(); } catch { /* ignore */ }
     };
     req.onsuccess = () => {
-      clearTimeout(timer);
       if (created) {
         try { req.result.close(); } catch { /* ignore */ }
-        resolve(null);
+        finishResolve(null);
         return;
       }
-      resolve(req.result);
+      finishResolve(req.result);
     };
     req.onerror = () => {
-      clearTimeout(timer);
-      resolve(null);
+      // Aborting onupgradeneeded fires AbortError — that means staging DB did not exist.
+      if (created) {
+        finishResolve(null);
+        return;
+      }
+      finishReject(req.error ?? new Error('idb_staging_open_failed'));
     };
     req.onblocked = () => {
-      clearTimeout(timer);
-      resolve(null);
+      finishReject(new Error('idb_staging_open_blocked'));
     };
   });
 }
@@ -1265,19 +1280,29 @@ export class TimelineDB {
     const stagingDb = await openStagingDbIfPresent();
     if (!stagingDb) return { recovered: false, events: 0, signals: 0 };
     try {
-      const meta = await runIdbTx<CompactStagingMeta | undefined>((resolve, reject) => {
-        if (!stagingDb.objectStoreNames.contains(COMPACT_STAGING_META_STORE)) {
-          resolve(undefined);
-          return stagingDb.transaction(stagingDb.objectStoreNames[0]!, 'readonly');
-        }
-        const tx = stagingDb.transaction(COMPACT_STAGING_META_STORE, 'readonly');
-        const req = tx.objectStore(COMPACT_STAGING_META_STORE).get(COMPACT_STAGING_META_KEY);
-        req.onsuccess = () => resolve(req.result as CompactStagingMeta | undefined);
-        req.onerror = () => reject(req.error);
-        return tx;
-      }, 'idb_staging_meta_timeout').catch(() => undefined);
+      const hasMetaStore = stagingDb.objectStoreNames.contains(COMPACT_STAGING_META_STORE);
+      if (!hasMetaStore) {
+        // Staging DB never reached meta store creation / ready commit.
+        try { stagingDb.close(); } catch { /* ignore */ }
+        await deleteIndexedDb(COMPACT_STAGING_DB_NAME);
+        return { recovered: false, events: 0, signals: 0 };
+      }
 
-      // Incomplete staging (crash BEFORE source DB delete) — source DB was never touched.
+      // NEVER swallow read/abort/timeout errors here: treating a transient
+      // meta read failure as "no ready meta" would delete the sole surviving copy.
+      const meta = await runIdbTx<CompactStagingMeta | undefined>((resolve, reject) => {
+        const tx = stagingDb.transaction(COMPACT_STAGING_META_STORE, 'readonly');
+        let result: CompactStagingMeta | undefined;
+        const req = tx.objectStore(COMPACT_STAGING_META_STORE).get(COMPACT_STAGING_META_KEY);
+        req.onsuccess = () => { result = req.result as CompactStagingMeta | undefined; };
+        req.onerror = () => reject(req.error);
+        tx.oncomplete = () => resolve(result);
+        tx.onerror = () => reject(tx.error);
+        tx.onabort = () => reject(tx.error ?? new Error('idb_staging_meta_aborted'));
+        return tx;
+      }, 'idb_staging_meta_timeout');
+
+      // Confirmed non-ready staging (crash BEFORE source DB delete) — source DB was never touched.
       if (!meta || meta.status !== 'ready' || meta.sourceDbName !== DB_NAME) {
         try { stagingDb.close(); } catch { /* ignore */ }
         await deleteIndexedDb(COMPACT_STAGING_DB_NAME);
@@ -1287,10 +1312,9 @@ export class TimelineDB {
       const events = await readAllRowsFromStore<TimelineEvent>(stagingDb, STORE_NAME);
       const signals = await readAllRowsFromStore<unknown>(stagingDb, SIGNAL_STORE_NAME);
       if (events.length !== meta.eventCount || signals.length !== meta.signalCount) {
-        // Staging itself is incomplete — keep source DB as-is and drop corrupt staging.
-        try { stagingDb.close(); } catch { /* ignore */ }
-        await deleteIndexedDb(COMPACT_STAGING_DB_NAME);
-        return { recovered: false, events: 0, signals: 0 };
+        // A ready staging DB already passed count verification before source delete;
+        // preserve it and fail retryably instead of discarding the only surviving copy.
+        throw new Error('idb_compact_staging_count_mismatch');
       }
 
       if (events.length > 0) {
@@ -1358,10 +1382,22 @@ export class TimelineDB {
 
         const db = this.db ?? await this.openInternal().catch(() => null);
         if (!db) return { compacted: false, reason: 'no_db', usageBefore };
-        this.db = db;
 
-        // Finish any interrupted prior compaction before starting a new one.
-        await this.recoverPendingCompactionIfNeeded(db);
+        // Finish any interrupted prior compaction BEFORE publishing `this.db`
+        // so ordinary readers can never observe an unrecovered empty handle.
+        try {
+          await this.recoverPendingCompactionIfNeeded(db);
+        } catch {
+          try { db.close(); } catch { /* ignore */ }
+          if (this.db === db) {
+            this.db = null;
+            this.openPromise = null;
+          }
+          this._memoryOnly = true;
+          this.lastOpenFailureAt = 0;
+          return { compacted: false, reason: 'recovery_failed', usageBefore };
+        }
+        this.db = db;
 
         const counts = await readStoreCounts(db).catch(() => null);
         if (!counts) return { compacted: false, reason: 'count_failed', usageBefore };

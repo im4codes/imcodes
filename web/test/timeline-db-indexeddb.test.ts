@@ -1175,5 +1175,73 @@ describe('TimelineDB — timeout heartbeat, wedged stall abort & recovery', () =
     const finalRows = await dbA.getRecentEvents('srv1:fifo', { limit: 10 });
     expect(finalRows.map((e) => e.eventId)).toEqual(['seed-1', 'fifo-1']);
   });
+
+  it('preserves ready staging DB when meta read transaction aborts and recovers retained history on next open', async () => {
+    const db = new TimelineDB();
+    await db.open();
+    await db.putEvents([ev('retained', 'srv1:keep', 1000)]);
+
+    // Interrupt restore write after source delete so ready staging holds the sole surviving copy.
+    const originalPut = IDBObjectStore.prototype.put;
+    let failRestoreOnce = true;
+    IDBObjectStore.prototype.put = function failingPut(value: unknown, key?: IDBValidKey) {
+      if (failRestoreOnce && this.transaction.db.name === 'imcodes-timeline' && this.name === 'events') {
+        failRestoreOnce = false;
+        throw new DOMException('Quota exceeded', 'QuotaExceededError');
+      }
+      return originalPut.call(this, value, key);
+    };
+    try {
+      await expect(db.compactIfBloated({ force: true })).rejects.toThrow();
+    } finally {
+      IDBObjectStore.prototype.put = originalPut;
+    }
+
+    // Abort the meta readonly transaction during the next open attempt (AND next compaction retry).
+    const originalTx = IDBDatabase.prototype.transaction;
+    let abortMetaCount = 2;
+    IDBDatabase.prototype.transaction = function abortingMetaTx(
+      storeNames: string | Iterable<string>,
+      mode?: IDBTransactionMode,
+      options?: IDBTransactionOptions,
+    ) {
+      const tx = originalTx.call(this, storeNames, mode, options);
+      const names = typeof storeNames === 'string' ? [storeNames] : Array.from(storeNames);
+      if (
+        abortMetaCount > 0
+        && this.name === 'imcodes-timeline-compact-staging'
+        && names.includes('meta')
+      ) {
+        abortMetaCount -= 1;
+        queueMicrotask(() => {
+          try { tx.abort(); } catch { /* ignore */ }
+        });
+      }
+      return tx;
+    };
+    const retryInstance = new TimelineDB();
+    try {
+      // 1) open() fails to recover -> staging MUST stay intact and db handle MUST remain unpublished.
+      await retryInstance.open();
+      expect((retryInstance as unknown as { db: IDBDatabase | null }).db).toBeNull();
+      // 2) compactIfBloated() fails to recover -> MUST return recovery_failed and NOT publish this.db!
+      const compactRes = await retryInstance.compactIfBloated({ force: true });
+      expect(compactRes.compacted).toBe(false);
+      expect(compactRes.reason).toBe('recovery_failed');
+      expect((retryInstance as unknown as { db: IDBDatabase | null }).db).toBeNull();
+    } finally {
+      IDBDatabase.prototype.transaction = originalTx;
+    }
+
+    // Confirm ready staging DB still exists with 'retained'!
+    const databases = typeof indexedDB.databases === 'function' ? await indexedDB.databases() : [];
+    expect(databases.some((d) => d.name === 'imcodes-timeline-compact-staging')).toBe(true);
+
+    // Next healthy open recovers 100% of retained history!
+    const recoveredDb = new TimelineDB();
+    await recoveredDb.open();
+    const rows = await recoveredDb.getRecentEvents('srv1:keep', { limit: 10 });
+    expect(rows.map((e) => e.eventId)).toEqual(['retained']);
+  });
 });
 
