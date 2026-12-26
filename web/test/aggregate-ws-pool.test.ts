@@ -13,9 +13,12 @@ import {
   buildPaneSessionKey,
   getAggregatePaneResidentMax,
   getAggregateWsPoolMax,
+  scheduleIdleTimelineFlush,
+  ScopedHandlerRegistry,
   updateAggregateResidentPanes,
   type AggregatePooledWsLike,
 } from '../src/aggregate-ws-pool.js';
+import { MSG_DAEMON_ONLINE, MSG_DAEMON_OFFLINE } from '@shared/ack-protocol.js';
 import type { ServerMessage } from '../src/ws-client.js';
 
 function createMockWs(serverId: string, initialConnected = true) {
@@ -307,5 +310,64 @@ describe('AggregateWsPool', () => {
     const narrowed = new Set([k('k1', 'deck_cd_brain'), k('y', 'b')]);
     const pruned = updateAggregateResidentPanes(list, null, narrowed, 4);
     expect(pruned.map((i) => i.key)).toEqual([k('k1', 'deck_cd_brain'), k('y', 'b')]);
+  });
+
+  it('distinguishes daemonOnline null (unknown), false (explicit offline), and true (online), and tracks subSessionsLoaded', () => {
+    const key = buildAggregateWsPoolKey(acct, 'srv-daemon', null);
+    const entry = pool.acquire({ key, serverId: 'srv-daemon', accountScopeKey: acct, maxEntries: 6, create: () => createMockWs('srv-daemon', true) });
+    expect(entry.entry.snapshot.daemonOnline).toBeNull();
+    expect(entry.entry.snapshot.subSessionsLoaded).toBe(false);
+
+    pool.park(key, undefined, 6);
+    entry.ws.emitMessage({ type: MSG_DAEMON_OFFLINE } as unknown as ServerMessage);
+    expect(pool.getSnapshot(key)?.daemonOnline).toBe(false);
+    expect(pool.getSnapshot(key)?.sessionsLoaded).toBe(true);
+    expect(pool.getSnapshot(key)?.connected).toBe(true);
+
+    entry.ws.emitMessage({ type: MSG_DAEMON_ONLINE } as unknown as ServerMessage);
+    expect(pool.getSnapshot(key)?.daemonOnline).toBe(true);
+
+    entry.ws.emitMessage({ type: 'session.event', event: 'disconnected', session: '', state: 'error' } as ServerMessage);
+    expect(pool.getSnapshot(key)?.daemonOnline).toBe(false);
+    expect(pool.getSnapshot(key)?.connected).toBe(false);
+  });
+
+  it('ScopedHandlerRegistry uses owner tokens so stale disposers never remove newer handlers and clears on dispose', () => {
+    const registry = new ScopedHandlerRegistry<() => string>();
+    const gen1 = () => 'gen1';
+    const gen2 = () => 'gen2';
+
+    const dispose1 = registry.set('srv-1\0deck_cd_brain', gen1);
+    expect(registry.size).toBe(1);
+    expect(registry.get('srv-1\0deck_cd_brain')?.()).toBe('gen1');
+
+    // Re-mounting same key overwrites with gen2 token
+    const dispose2 = registry.set('srv-1\0deck_cd_brain', gen2);
+    expect(registry.size).toBe(1);
+    expect(registry.get('srv-1\0deck_cd_brain')?.()).toBe('gen2');
+
+    // Old gen1 unmount disposer must NOT delete gen2
+    dispose1();
+    expect(registry.size).toBe(1);
+    expect(registry.get('srv-1\0deck_cd_brain')?.()).toBe('gen2');
+
+    // Matching gen2 disposer deletes cleanly
+    dispose2();
+    expect(registry.size).toBe(0);
+    expect(registry.get('srv-1\0deck_cd_brain')).toBeUndefined();
+  });
+
+  it('scheduleIdleTimelineFlush defers execution past synchronous/microtask work and supports cancellation', async () => {
+    const ran: string[] = [];
+    const cancel = scheduleIdleTimelineFlush(() => ran.push('cancelled'));
+    scheduleIdleTimelineFlush(() => ran.push('flushed'));
+    cancel();
+    ran.push('sync');
+    await Promise.resolve();
+    ran.push('microtask');
+    expect(ran).toEqual(['sync', 'microtask']);
+
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(ran).toEqual(['sync', 'microtask', 'flushed']);
   });
 });

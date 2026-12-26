@@ -87,7 +87,7 @@ function toSessionName(id: string): string {
   return `deck_sub_${id}`;
 }
 
-function mergeLoadedSubSession(s: SubSessionData, existing?: SubSession): SubSession {
+export function mergeLoadedSubSession(s: SubSessionData, existing?: SubSession): SubSession {
   const base: SubSession = {
     ...s,
     runtimeType: s.runtimeType ?? getSessionRuntimeType(s.type),
@@ -1291,6 +1291,15 @@ export function useSubSessions(
     });
   }, []);
 
+  // When switching to a server that already has a cached/seeded snapshot
+  // (e.g. aggregate hot-pool switch), surface it on the very first render
+  // frame instead of flashing empty while waiting for the passive effect.
+  const cachedForCurrentServer = (!disableHttpLoad && serverId && loadedServerId !== serverId)
+    ? cachedByServerRef.current.get(serverId)
+    : undefined;
+  const effectiveSubSessions = cachedForCurrentServer ?? subSessions;
+  const effectiveLoadedServerId = cachedForCurrentServer ? serverId : loadedServerId;
+
   // Filter sub-sessions by active main session (show direct and nested descendants belonging to it).
   // When no active session is selected yet (e.g. during server/session switch), return empty
   // so sub-sessions from other main sessions never flash before the active session settles.
@@ -1298,7 +1307,7 @@ export function useSubSessions(
     if (!activeSession) return [];
     const bySessionName = new Map<string, SubSession>();
     const byId = new Map<string, SubSession>();
-    for (const s of subSessions) {
+    for (const s of effectiveSubSessions) {
       bySessionName.set(s.sessionName, s);
       byId.set(s.id, s);
     }
@@ -1320,18 +1329,36 @@ export function useSubSessions(
       }
       return false;
     };
-    return subSessions.filter((s) => {
+    return effectiveSubSessions.filter((s) => {
       if (serverId && s.serverId && s.serverId !== serverId) return false;
       const ok = isUnderActive(s);
       if (s.parentSession) cache.set(s.sessionName, ok);
       return ok;
     });
-  }, [subSessions, activeSession, serverId]);
+  }, [effectiveSubSessions, activeSession, serverId]);
+
+  /**
+   * Synchronously seed a server's sub-session snapshot (e.g. from the aggregate
+   * hot pool on cross-server switch) so the first frame shows real sub-sessions
+   * before background HTTP reconciliation finishes.
+   */
+  const seedServerSnapshot = useCallback((targetServerId: string, items: readonly SubSession[]): SubSession[] => {
+    const copy = [...items];
+    syncIncognitoStore(targetServerId, copy);
+    cachedByServerRef.current.set(targetServerId, copy);
+    if (serverIdRef.current === targetServerId) {
+      rawSubSessionsSnapshotRef.current = copy;
+      loadedServerIdRef.current = targetServerId;
+      setSubSessionsRaw(copy);
+      setLoadedServerId(targetServerId);
+    }
+    return copy;
+  }, [syncIncognitoStore]);
 
   const getSnapshotById = useCallback(
     (id: string) => rawSubSessionsSnapshotRef.current.find((s) => s.id === id),
     [],
   );
 
-  return { subSessions, visibleSubSessions, loadedServerId, authoritativeLoadedServerId, create, close, restart, rename, updateLocal, hydrateShared, getSnapshotById };
+  return { subSessions: effectiveSubSessions, visibleSubSessions, loadedServerId: effectiveLoadedServerId, authoritativeLoadedServerId, create, close, restart, rename, updateLocal, hydrateShared, seedServerSnapshot, getSnapshotById };
 }

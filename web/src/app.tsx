@@ -626,7 +626,7 @@ import {
   serializeP2pSavedConfig,
 } from './preferences/p2p-config-pref.js';
 import { readHashState, readTabRouteState, resolveInitialRouteState, writeHashState } from './hooks/useHashState.js';
-import { useSubSessions, type SubSession } from './hooks/useSubSessions.js';
+import { useSubSessions, mergeLoadedSubSession, type SubSession } from './hooks/useSubSessions.js';
 import { useProviderStatus } from './hooks/useProviderStatus.js';
 import { useProgressiveMount } from './hooks/useProgressiveMount.js';
 import {
@@ -659,6 +659,7 @@ import {
   getApiKey,
   normalizeLocalWebPreviewPath,
   listP2pRuns,
+  listSubSessions,
   discoverSharedEntries,
   openSharedEntry,
   SharedOpenTimeoutError,
@@ -765,6 +766,8 @@ import {
   buildPaneSessionKey,
   getAggregatePaneResidentMax,
   getAggregateWsPoolMax,
+  scheduleIdleTimelineFlush,
+  ScopedHandlerRegistry,
   updateAggregateResidentPanes,
   type AggregateResidentTabRef,
   type AggregateServerSnapshot,
@@ -831,6 +834,7 @@ import {
   dispatchActiveTimelineRefresh,
   requestActiveTimelineRefreshAfterUserAction,
   prewarmTimelineCacheFromDb,
+  prewarmTimelineSeedsFromHttp,
   flushPendingTimelineSnapshotWrites,
 } from './hooks/useTimeline.js';
 import {
@@ -8683,7 +8687,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
   // Per-session chat scroll functions — registered by SessionPane and SubSessionWindow.
   type ChatScrollCallback = (opts?: { passive?: boolean }) => boolean | void;
-  const chatScrollFnsRef = useRef<Map<string, ChatScrollCallback>>(new Map());
+  const chatScrollFnsRef = useRef(new ScopedHandlerRegistry<ChatScrollCallback>());
   const subChatScrollFnsRef = useRef<Map<string, ChatScrollCallback>>(new Map());
   const pendingChatScrollSessionRef = useRef<string | null>(null);
   const pendingChatScrollRafRef = useRef<number | null>(null);
@@ -10243,6 +10247,47 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   }, [aggregateViewActive, auth, manualDashboard, selectedServerId, serverPreferenceScope, servers, serversLoaded, setActiveSession, workspaceAggregateHydrated, writeSafeHashState]);
 
   const wsRef = useRef<WsClient | null>(null);
+  const wsOwnerRef = useRef<{
+    ws: WsClient;
+    poolKey: string | null;
+    serverId: string;
+    accountScopeKey: string;
+    shareTargetKey: string;
+  } | null>(null);
+  const [activeBoundWs, setActiveBoundWs] = useState<WsClient | null>(null);
+  const getBoundWsForTarget = useCallback((
+    serverId: string | null | undefined,
+    poolKey: string | null,
+    expectedShareTargetKey: string,
+    expectedAccountScopeKey?: string | null,
+  ): WsClient | null => {
+    if (!serverId) return null;
+    const owner = wsOwnerRef.current;
+    const activeWs = wsRef.current;
+    if (
+      activeWs
+      && owner
+      && owner.ws === activeWs
+      && owner.serverId === serverId
+      && owner.shareTargetKey === expectedShareTargetKey
+      && (!expectedAccountScopeKey || owner.accountScopeKey === expectedAccountScopeKey)
+      && (!poolKey || owner.poolKey === null || owner.poolKey === poolKey)
+    ) {
+      return activeWs;
+    }
+    if (poolKey && expectedShareTargetKey === 'owned') {
+      const entry = aggregateWsPool.get(poolKey);
+      if (
+        entry
+        && entry.serverId === serverId
+        && entry.shareTargetKey === 'owned'
+        && (!expectedAccountScopeKey || entry.accountScopeKey === expectedAccountScopeKey)
+      ) {
+        return entry.ws as WsClient;
+      }
+    }
+    return null;
+  }, []);
   const renderedFilePreviews = useDeferredRetiringItems(
     wsRef.current ? filePreviews : [],
     (entry) => entry.mountKey,
@@ -10390,6 +10435,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     rename: renameSubSession,
     updateLocal: updateSubLocal,
     hydrateShared: hydrateSharedSubSessions,
+    seedServerSnapshot: seedSubSessionsSnapshot,
     getSnapshotById: getSubSessionSnapshotById,
   } = useSubSessions(
     (nativeReady && auth) ? selectedServerId : null,
@@ -12199,7 +12245,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   }, [activeRootSession, p2pConfigPref.value]);
 
   const diffApplyersRef = useRef(new TerminalDiffRegistry());
-  const historyApplyersRef = useRef<Map<string, (content: string) => void>>(new Map());
+  const historyApplyersRef = useRef(new ScopedHandlerRegistry<(content: string) => void>());
   // Per-session input refs (chat input element in SessionPane) — used by global keyboard handler
   const inputRefsMap = useRef<Map<string, HTMLDivElement>>(new Map());
   const inputRefOwnersMap = useRef<Map<string, string>>(new Map());
@@ -12207,12 +12253,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const aggregateResidentPanesRef = useRef<readonly AggregateResidentTabRef[]>([]);
   const [aggregateResidentPanes, setAggregateResidentPanes] = useState<readonly AggregateResidentTabRef[]>([]);
   const hotServerSwitchRef = useRef<{ serverId: string; poolKey: string } | null>(null);
-  const transportSubscribedServerIdRef = useRef<string | null>(null);
+  const transportSubscribedWsRef = useRef<WsClient | null>(null);
   const hasBlockingComposerOverlayRef = useRef(false);
   const hasBlockingNavigationOverlayRef = useRef(false);
-  const termFocusFnsRef = useRef<Map<string, () => void>>(new Map());
-  const termFitFnsRef = useRef<Map<string, () => void>>(new Map());
-  const termScrollFnsRef = useRef<Map<string, () => void>>(new Map());
+  const termFocusFnsRef = useRef(new ScopedHandlerRegistry<() => void>());
+  const termFitFnsRef = useRef(new ScopedHandlerRegistry<() => void>());
+  const termScrollFnsRef = useRef(new ScopedHandlerRegistry<() => void>());
   // subSessionsRef itself is declared earlier (forward-declared before
   // bringSubToFront so the callback can close over it). Just sync each render.
   subSessionsRef.current = subSessions;
@@ -12747,21 +12793,22 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
   const submitAskQuestionAnswer = useStableCallback((sessionName: string, toolUseId: string, answer: string, eventId?: string, targetServerId?: string): boolean => {
     const resolvedServerId = targetServerId ?? selectedServerIdRef.current;
-    const poolEntry = resolvedServerId && authRef.current && resolvedServerId !== selectedServerIdRef.current
-      ? aggregateWsPool.getByServerId(
-          buildAggregateWsAccountScope(
-            authRef.current.baseUrl,
-            authRef.current.userId,
-            ownedServerIdsRef.current.has(resolvedServerId)
-              ? null
-              : (serversRef.current.find((srv) => srv.id === resolvedServerId)?.accountUserId ?? null),
-          ),
-          resolvedServerId,
-        )
-      : undefined;
-    const ws = (resolvedServerId && resolvedServerId !== selectedServerIdRef.current)
-      ? ((poolEntry?.ws as WsClient | undefined) ?? null)
-      : wsRef.current;
+    const isTargetOwned = Boolean(resolvedServerId && ownedServerIdsRef.current.has(resolvedServerId));
+    const targetAccountUserId = resolvedServerId
+      ? (isTargetOwned
+          ? null
+          : (serversRef.current.find((srv) => srv.id === resolvedServerId)?.accountUserId ?? null))
+      : activeAskAccountUserIdRef.current;
+    const targetAccountScopeKey = resolvedServerId && authRef.current
+      ? buildAggregateWsAccountScope(authRef.current.baseUrl, authRef.current.userId, targetAccountUserId)
+      : null;
+    const targetShareToken = (resolvedServerId && resolvedServerId === selectedServerIdRef.current && selectedShareTargetRef.current)
+      ? `share:${shareTargetKey(selectedShareTargetRef.current)}`
+      : 'owned';
+    const targetPoolKey = resolvedServerId && targetAccountScopeKey && targetShareToken === 'owned'
+      ? buildAggregateWsPoolKey(targetAccountScopeKey, resolvedServerId, null)
+      : null;
+    const ws = getBoundWsForTarget(resolvedServerId, targetPoolKey, targetShareToken, targetAccountScopeKey);
     ws?.setPendingAskAnswerEventId?.(eventId);
     const sent = ws?.askAnswer(
       sessionName,
@@ -12790,10 +12837,21 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         answer,
       });
     }
-    recordSubmittedQuestionAnswer(selectedServerIdRef.current, sessionName, toolUseId, eventId, answer);
-    // Keep optimistic local card dismissal while deferring native notification
-    // cleanup until accepted ACK, authoritative user.message, or tool.result.
-    dismissPendingQuestionCard(sessionName, toolUseId, eventId, 'answered', { skipNativeNotificationCleanup: true });
+    recordSubmittedQuestionAnswer(
+      resolvedServerId,
+      sessionName,
+      toolUseId,
+      eventId,
+      answer,
+      false,
+      false,
+      targetAccountUserId,
+    );
+    // Keep optimistic local card dismissal only for the currently active server
+    // so answering for a non-active resident server never closes the active card.
+    if (resolvedServerId === selectedServerIdRef.current) {
+      dismissPendingQuestionCard(sessionName, toolUseId, eventId, 'answered', { skipNativeNotificationCleanup: true });
+    }
     return true;
   });
 
@@ -13824,6 +13882,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       });
     }
     wsRef.current = ws;
+    wsOwnerRef.current = {
+      ws,
+      poolKey: canPoolSocket ? wsPoolKey : null,
+      serverId: targetServerId,
+      accountScopeKey: wsAccountScopeKey,
+      shareTargetKey: selectedShareTarget ? `share:${shareTargetKey(selectedShareTarget)}` : 'owned',
+    };
+    setActiveBoundWs(ws);
     if (hotServerSwitchRef.current?.poolKey === wsPoolKey) {
       hotServerSwitchRef.current = null;
     }
@@ -15738,7 +15804,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (reusedFromPool && pooledEntry) {
       setConnected(ws.connected);
       setConnecting(!ws.connected && !pooledEntry.snapshot.sessionsLoaded);
-      setDaemonOnline(Boolean(pooledEntry.snapshot.daemonOnline || (ws.connected && pooledEntry.snapshot.sessionsLoaded)));
+      setDaemonOnline(pooledEntry.snapshot.daemonOnline === true);
       setServerLatencyMs(pooledEntry.snapshot.lastLatencyMs ?? null);
       if (!ws.connected) {
         ws.connect();
@@ -15892,8 +15958,19 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         && authRef.current?.baseUrl === auth.baseUrl,
       );
       if (shouldPark) {
+        if (transportSubscribedWsRef.current === ws) {
+          for (const name of transportSubscribedSessionsRef.current) {
+            try { ws.unsubscribeTransportSession(name); } catch { /* ignore */ }
+          }
+          transportSubscribedSessionsRef.current = new Set();
+          transportSubscribedWsRef.current = null;
+        }
         aggregateWsPool.park(wsPoolKey, undefined, maxPoolEntries);
-        if (wsRef.current === ws) wsRef.current = null;
+        if (wsRef.current === ws) {
+          wsRef.current = null;
+          wsOwnerRef.current = null;
+        }
+        setActiveBoundWs((prev) => (prev === ws ? null : prev));
         if (!hotServerSwitchRef.current) {
           setConnected(false);
           setConnecting(false);
@@ -15902,12 +15979,20 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           resetDaemonStats();
         }
       } else {
+        if (transportSubscribedWsRef.current === ws) {
+          transportSubscribedSessionsRef.current = new Set();
+          transportSubscribedWsRef.current = null;
+        }
         if (activePoolEntry) {
           aggregateWsPool.evict(wsPoolKey);
         } else {
           ws.disconnect();
         }
-        wsRef.current = null;
+        if (wsRef.current === ws) {
+          wsRef.current = null;
+          wsOwnerRef.current = null;
+        }
+        setActiveBoundWs((prev) => (prev === ws ? null : prev));
         setConnected(false);
         setConnecting(false);
         setDaemonOnline(false);
@@ -15933,8 +16018,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   // covered by the dedicated chat.subscribe effect below.
   const sessionNamesKey = sessions.map((s) => s.name).sort().join(',');
   useEffect(() => {
-    const ws = wsRef.current;
+    const ws = activeBoundWs;
     if (!ws?.connected || sessions.length === 0) return;
+    if (wsOwnerRef.current?.ws !== ws || wsOwnerRef.current.serverId !== selectedServerId) return;
     const names = listPassiveTerminalSubscriptionNames(sessions);
     for (const name of names) {
       ws.subscribeTerminal(name, false);
@@ -15949,7 +16035,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       }
     };
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [connected, sessionNamesKey]);
+  }, [connected, selectedServerId, activeBoundWs, sessionNamesKey]);
 
   // Subscribe to structured transport chat/timeline updates for ALL transport sessions.
   // SDK-backed sessions must remain globally subscribed regardless of which panel is active.
@@ -15958,12 +16044,21 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const transportSessionKey = sessions.map((s) => `${s.name}:${s.runtimeType}:${s.agentType}`).sort().join(',');
   const transportSubscribedSessionsRef = useRef<Set<string>>(new Set());
   useEffect(() => {
-    const ws = wsRef.current;
-    if (transportSubscribedServerIdRef.current !== selectedServerId) {
+    const ws = activeBoundWs;
+    const prevWs = transportSubscribedWsRef.current;
+    if (prevWs !== ws) {
+      if (prevWs) {
+        for (const name of transportSubscribedSessionsRef.current) {
+          try { prevWs.unsubscribeTransportSession(name); } catch { /* ignore */ }
+        }
+      }
       transportSubscribedSessionsRef.current = new Set();
-      transportSubscribedServerIdRef.current = selectedServerId;
+      transportSubscribedWsRef.current = ws;
     }
-    const names = ws?.connected ? listGlobalTransportSubscriptionNames(sessions) : [];
+    if (!ws || wsOwnerRef.current?.ws !== ws || wsOwnerRef.current.serverId !== selectedServerId) {
+      return;
+    }
+    const names = ws.connected ? listGlobalTransportSubscriptionNames(sessions) : [];
     const desired = new Set(names);
     // Diff the desired set instead of using effect cleanup to unsubscribe the
     // entire population. Session metadata updates can churn this effect's key
@@ -15971,9 +16066,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     // thousands of chat.subscribe frames during a large-window restore.
     for (const name of transportSubscribedSessionsRef.current) {
       if (desired.has(name)) continue;
-      try { ws?.unsubscribeTransportSession(name); } catch { /* ignore */ }
+      try { ws.unsubscribeTransportSession(name); } catch { /* ignore */ }
     }
-    if (ws?.connected) {
+    if (ws.connected) {
       for (const name of desired) {
         try { ws.subscribeTransportSession(name, { replayHistory: false }); } catch { /* ignore */ }
       }
@@ -15988,14 +16083,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   // `transportSessionKey` already captures every semantic change
   // (session names + runtimeType + agentType), so the string key is sufficient.
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [connected, transportSessionKey]);
+  }, [connected, selectedServerId, activeBoundWs, transportSessionKey]);
 
   // Subscribe terminal for process-backed sub-sessions in passive mode.
   // Active sub-session windows upgrade themselves to raw:true while visible.
   const subSessionNamesKey = subSessions.map((s) => s.sessionName).sort().join(',');
   useEffect(() => {
-    const ws = wsRef.current;
+    const ws = activeBoundWs;
     if (!ws?.connected || subSessions.length === 0) return;
+    if (wsOwnerRef.current?.ws !== ws || wsOwnerRef.current.serverId !== selectedServerId) return;
     const names = listPassiveTerminalSubSessionNames(subSessions);
     for (const name of names) {
       try { ws.subscribeTerminal(name, false); } catch { /* ignore */ }
@@ -16006,15 +16102,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       }
     };
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [connected, subSessionNamesKey]);
+  }, [connected, selectedServerId, activeBoundWs, subSessionNamesKey]);
 
   // Subscribe to structured transport updates for ALL transport sub-sessions too.
   // Key includes runtimeType + type so effect re-runs when WebSocket merge
   // corrects null→'transport' or a pre-migration row relies on type fallback.
   const transportSubSessionKey = subSessions.map((s) => `${s.sessionName}:${s.runtimeType}:${s.type}`).sort().join(',');
   useEffect(() => {
-    const ws = wsRef.current;
+    const ws = activeBoundWs;
     if (!ws?.connected || subSessions.length === 0) return;
+    if (wsOwnerRef.current?.ws !== ws || wsOwnerRef.current.serverId !== selectedServerId) return;
     const names = listGlobalTransportSubSessionNames(subSessions);
     for (const name of names) {
       try { ws.subscribeTransportSession(name, { replayHistory: false }); } catch { /* ignore */ }
@@ -16028,7 +16125,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   // no raw array ref. See that effect's comment for the subscribe/unsubscribe
   // flap loop this prevents.
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [connected, transportSubSessionKey]);
+  }, [connected, selectedServerId, activeBoundWs, transportSubSessionKey]);
 
   // When switching to a session in terminal mode, trigger fit.
   // All sessions are subscribed to PTY streaming, so xterm buffer is already current —
@@ -16052,8 +16149,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
   // Keep the active session in raw mode only while it is actively rendering terminal output.
   useEffect(() => {
-    const ws = wsRef.current;
+    const ws = activeBoundWs;
     if (!ws?.connected || !activeSession) return;
+    if (wsOwnerRef.current?.ws !== ws || wsOwnerRef.current.serverId !== selectedServerId) return;
     const raw = shouldSubscribeTerminalRaw(true, viewMode);
     ws.subscribeTerminal(activeSession, raw);
     if (!raw) {
@@ -16062,7 +16160,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     return () => {
       try { ws.subscribeTerminal(activeSession, false); } catch { /* ignore */ }
     };
-  }, [connected, activeRuntimeType, activeSession, viewMode]);
+  }, [connected, selectedServerId, activeBoundWs, activeRuntimeType, activeSession, viewMode]);
 
   useEffect(() => {
     const handler = () => {
@@ -16258,6 +16356,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       wsRef.current.disconnect();
       wsRef.current = null;
     }
+    wsOwnerRef.current = null;
+    setActiveBoundWs(null);
+    transportSubscribedWsRef.current = null;
+    transportSubscribedSessionsRef.current = new Set();
     setConnected(false);
     setConnecting(false);
     setDaemonOnline(false);
@@ -16951,7 +17053,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setSharedActiveDispatchIds(new Map());
     resetDaemonStats();
     if (hotSnapshot) {
-      setDaemonOnline(Boolean(hotSnapshot.daemonOnline || (hotSnapshot.connected && hotSnapshot.sessionsLoaded)));
+      setDaemonOnline(hotSnapshot.daemonOnline === true);
       setConnected(hotSnapshot.connected);
       setConnecting(!hotSnapshot.connected && !hotSnapshot.sessionsLoaded);
       setServerLatencyMs(hotSnapshot.lastLatencyMs ?? null);
@@ -17010,46 +17112,64 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       const leavingAcct = ownedServerIdsRef.current.has(leavingServerIdForPool)
         ? null
         : (serversRef.current.find((srv) => srv.id === leavingServerIdForPool)?.accountUserId ?? null);
+      const leavingAccountScopeKey = buildAggregateWsAccountScope(activeAuth.baseUrl, activeAuth.userId, leavingAcct);
       const leavingPoolKey = buildAggregateWsPoolKey(
-        buildAggregateWsAccountScope(activeAuth.baseUrl, activeAuth.userId, leavingAcct),
+        leavingAccountScopeKey,
         leavingServerIdForPool,
         null,
       );
       const isLeavingOwnedOrCompanion = ownedServerIdsRef.current.has(leavingServerIdForPool)
         || companionServerIdsRef.current.has(leavingServerIdForPool);
-      const leavingSnapshotPatch = {
-        connected: Boolean(wsRef.current?.connected),
-        daemonOnline: daemonOnlineRef.current,
-        sessions: sessionsServerIdRef.current === leavingServerIdForPool ? sessionsRef.current : [],
-        sessionsLoaded: sessionsServerIdRef.current === leavingServerIdForPool ? sessionsLoadedRef.current : false,
-        subSessions: loadedServerId === leavingServerIdForPool ? rawSubSessionsRef.current : [],
-        authoritativeMainCatalog: authoritativeMainCatalogRef.current?.serverId === leavingServerIdForPool
-          ? authoritativeMainCatalogRef.current
-          : null,
-        wsAuthoritativeEpoch: wsAuthoritativeServerEpochRef.current?.serverId === leavingServerIdForPool
-          ? wsAuthoritativeServerEpochRef.current
-          : null,
-        updatedAt: Date.now(),
-      };
-      if (wsRef.current && isLeavingOwnedOrCompanion) {
+      const wsOwner = wsOwnerRef.current;
+      const ownerMatchesLeaving = Boolean(
+        wsRef.current
+        && wsOwner
+        && wsOwner.ws === wsRef.current
+        && wsOwner.serverId === leavingServerIdForPool
+        && wsOwner.accountScopeKey === leavingAccountScopeKey
+        && wsOwner.shareTargetKey === 'owned'
+        && (wsOwner.poolKey === null || wsOwner.poolKey === leavingPoolKey),
+      );
+      const leavingHasSessions = sessionsServerIdRef.current === leavingServerIdForPool;
+      const leavingHasSubs = loadedServerId === leavingServerIdForPool;
+      if (wsRef.current && ownerMatchesLeaving && isLeavingOwnedOrCompanion) {
         const isMobilePoolRuntime = isConstrainedMobileRuntime() || isMobileDevice() || (isNative() && !isNativeMacDesktop());
+        const leavingSnapshotPatch = {
+          connected: Boolean(wsRef.current.connected),
+          daemonOnline: daemonOnlineRef.current,
+          sessions: leavingHasSessions ? sessionsRef.current : [],
+          sessionsLoaded: leavingHasSessions ? sessionsLoadedRef.current : false,
+          subSessions: leavingHasSubs ? rawSubSessionsRef.current : [],
+          subSessionsLoaded: leavingHasSubs,
+          authoritativeMainCatalog: authoritativeMainCatalogRef.current?.serverId === leavingServerIdForPool
+            ? authoritativeMainCatalogRef.current
+            : null,
+          wsAuthoritativeEpoch: wsAuthoritativeServerEpochRef.current?.serverId === leavingServerIdForPool
+            ? wsAuthoritativeServerEpochRef.current
+            : null,
+          updatedAt: Date.now(),
+        };
         aggregateWsPool.adoptActive({
           key: leavingPoolKey,
           serverId: leavingServerIdForPool,
-          accountScopeKey: buildAggregateWsAccountScope(activeAuth.baseUrl, activeAuth.userId, leavingAcct),
+          accountScopeKey: leavingAccountScopeKey,
           shareTarget: null,
           ws: wsRef.current,
           maxEntries: getAggregateWsPoolMax(isMobilePoolRuntime),
           snapshotPatch: leavingSnapshotPatch,
         });
+        if (wsOwnerRef.current?.ws === wsRef.current) {
+          wsOwnerRef.current = { ...wsOwnerRef.current, poolKey: leavingPoolKey };
+        }
       } else {
         aggregateWsPool.updateSnapshot(leavingPoolKey, (prev) => ({
           ...prev,
-          connected: Boolean(wsRef.current?.connected),
-          daemonOnline: daemonOnlineRef.current,
-          sessions: sessionsServerIdRef.current === leavingServerIdForPool ? sessionsRef.current : prev.sessions,
-          sessionsLoaded: sessionsServerIdRef.current === leavingServerIdForPool ? sessionsLoadedRef.current : prev.sessionsLoaded,
-          subSessions: loadedServerId === leavingServerIdForPool ? rawSubSessionsRef.current : prev.subSessions,
+          connected: ownerMatchesLeaving ? Boolean(wsRef.current?.connected) : prev.connected,
+          daemonOnline: ownerMatchesLeaving ? daemonOnlineRef.current : prev.daemonOnline,
+          sessions: leavingHasSessions ? sessionsRef.current : prev.sessions,
+          sessionsLoaded: leavingHasSessions ? sessionsLoadedRef.current : prev.sessionsLoaded,
+          subSessions: leavingHasSubs ? rawSubSessionsRef.current : prev.subSessions,
+          subSessionsLoaded: leavingHasSubs ? true : prev.subSessionsLoaded,
           authoritativeMainCatalog: authoritativeMainCatalogRef.current?.serverId === leavingServerIdForPool
             ? authoritativeMainCatalogRef.current
             : prev.authoritativeMainCatalog,
@@ -17075,7 +17195,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       : null;
     if (hotPoolEntry && targetPoolKey) {
       hotServerSwitchRef.current = { serverId, poolKey: targetPoolKey };
-      queueMicrotask(() => flushPendingTimelineSnapshotWrites());
+      scheduleIdleTimelineFlush(() => flushPendingTimelineSnapshotWrites());
     } else {
       hotServerSwitchRef.current = null;
       flushPendingTimelineSnapshotWrites();
@@ -17158,6 +17278,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       hotSnapshot: hotPoolEntry?.snapshot ?? null,
       preserveAggregateResidents: Boolean(options?.preserveAggregateView),
     });
+    if (hotPoolEntry?.snapshot.subSessionsLoaded) {
+      staleSubSessionsSnapshotRef.current = null;
+      seedSubSessionsSnapshot(serverId, hotPoolEntry.snapshot.subSessions);
+    }
     const navigableSwitchNames = initialSwitchSessions
       .filter(isNavigableMainSession)
       .map((session) => session.name);
@@ -17190,9 +17314,17 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         sessionName: preserveAgg || isIncogExplicit ? null : explicitTarget,
         sharedEntryId: null,
       };
+      const isResidentPane = Boolean(
+        preserveAgg
+        && aggregateResidentPanesRef.current.some((item) => item.serverId === serverId && item.sessionName === explicitTarget),
+      );
       setActiveSession(explicitTarget, {
         ...(preserveAgg ? { remember: false, preserveSingleServerMemory: true } : {}),
-        ...(options?.scrollToBottom !== undefined ? { scrollToBottom: options.scrollToBottom } : {}),
+        ...(options?.scrollToBottom !== undefined
+          ? { scrollToBottom: options.scrollToBottom }
+          : isResidentPane
+            ? { scrollToBottom: false }
+            : {}),
       });
       if (!preserveAgg && !isIncogExplicit && navigableSwitchNames.includes(explicitTarget)) {
         writeServerSession(serverId, explicitTarget);
@@ -20362,9 +20494,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     diffApplyersRef.current.register(serverId ? buildPaneSessionKey(serverId, sessionName) : sessionName, apply)
   ), []);
 
-  const registerHistoryApplyer = useCallback((sessionName: string, apply: (content: string) => void, serverId?: string | null) => {
-    historyApplyersRef.current.set(serverId ? buildPaneSessionKey(serverId, sessionName) : sessionName, apply);
-  }, []);
+  const registerHistoryApplyer = useCallback((sessionName: string, apply: (content: string) => void, serverId?: string | null): (() => void) => (
+    historyApplyersRef.current.set(serverId ? buildPaneSessionKey(serverId, sessionName) : sessionName, apply)
+  ), []);
 
   // Web page opened by native app via ASWebAuthenticationSession for passkey login.
   // Only allow imcodes:// callback to prevent open redirect attacks.
@@ -21490,10 +21622,24 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (prewarmServers.length === 0 && timelineTargets.length === 0) return;
     let cancelled = false;
     const timers: ReturnType<typeof setTimeout>[] = [];
+    const abortController = typeof AbortController === 'function' ? new AbortController() : null;
     const start = () => {
       if (cancelled) return;
       if (timelineTargets.length > 0) {
-        void prewarmTimelineCacheFromDb(timelineTargets, { limit: maxPrewarmTargets });
+        const seedTargets = timelineTargets.map((target) => {
+          const acct = ownedServerIdsRef.current.has(target.serverId)
+            ? null
+            : (serversRef.current.find((srv) => srv.id === target.serverId)?.accountUserId ?? null);
+          return { ...target, accountUserId: acct };
+        });
+        void prewarmTimelineCacheFromDb(timelineTargets, { limit: maxPrewarmTargets }).finally(() => {
+          if (cancelled || !aggregateViewActiveRef.current) return;
+          void prewarmTimelineSeedsFromHttp(seedTargets, {
+            limit: maxPrewarmTargets,
+            pageSize: 40,
+            ...(abortController ? { signal: abortController.signal } : {}),
+          });
+        });
       }
       prewarmServers.forEach((entry, idx) => {
         const timer = setTimeout(() => {
@@ -21501,7 +21647,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           if (authRef.current.userId !== auth.userId || authRef.current.baseUrl !== auth.baseUrl) return;
           const acctScope = buildAggregateWsAccountScope(auth.baseUrl, auth.userId, entry.accountUserId);
           const key = buildAggregateWsPoolKey(acctScope, entry.serverId, null);
-          aggregateWsPool.prewarm({
+          const poolEntry = aggregateWsPool.prewarm({
             key,
             serverId: entry.serverId,
             accountScopeKey: acctScope,
@@ -21512,6 +21658,23 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               accountUserId: entry.accountUserId,
             }),
           });
+          if (poolEntry && !poolEntry.snapshot.subSessionsLoaded) {
+            void listSubSessions(entry.serverId)
+              .then((list) => {
+                if (cancelled || !aggregateViewActiveRef.current || !authRef.current) return;
+                if (authRef.current.userId !== auth.userId || authRef.current.baseUrl !== auth.baseUrl) return;
+                aggregateWsPool.updateSnapshot(key, (prev) => (
+                  prev.subSessionsLoaded
+                    ? prev
+                    : {
+                        ...prev,
+                        subSessions: list.map((item) => mergeLoadedSubSession(item)),
+                        subSessionsLoaded: true,
+                      }
+                ));
+              })
+              .catch(() => { /* best-effort background prewarm */ });
+          }
         }, idx * 120);
         timers.push(timer);
       });
@@ -21521,6 +21684,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       const idleId = window.requestIdleCallback(start, { timeout: 1_500 });
       return () => {
         cancelled = true;
+        abortController?.abort();
         window.cancelIdleCallback?.(idleId);
         for (const t of timers) clearTimeout(t);
       };
@@ -21529,6 +21693,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     timers.push(startTimer);
     return () => {
       cancelled = true;
+      abortController?.abort();
       for (const t of timers) clearTimeout(t);
     };
   }, [auth, aggregateViewActive, resolvedAggregateTabs, selectedServerId]);
@@ -25700,7 +25865,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       ref={layoutRef}
       class={`layout${isMobile ? ' layout-mobile' : ''}${isMobile && isExpandedMobile ? ' layout-mobile-expanded' : ''}${mobileRemoteSurfaceActive ? ' layout-mobile-remote-surface-active' : ''}`}
       data-non-developer-mode={nonDeveloperMode ? 'true' : undefined}
-      key={selectedServerId ?? ''}
+      key={aggregateViewActive && !selectedShareTarget ? 'aggregate-workspace' : (selectedServerId ?? '')}
     >
       {/* Desktop flow: the vertical rail is a real root flex child, docked on either side of MainContent. */}
       {!isMobile && (
@@ -26450,13 +26615,23 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 };
                 const descriptors: RenderPaneDescriptor[] = [];
                 const activeServerIdNow = selectedServerId ?? '';
-                const activePoolKeyNow = auth && activeServerIdNow && !selectedShareTarget
-                  ? buildAggregateWsPoolKey(
-                      buildAggregateWsAccountScope(auth.baseUrl, auth.userId, selectedServerAccountUserId),
-                      activeServerIdNow,
-                      null,
-                    )
+                const activeAccountScopeNow = auth
+                  ? buildAggregateWsAccountScope(auth.baseUrl, auth.userId, selectedServerAccountUserId)
                   : null;
+                const activeShareTokenNow = selectedShareTarget ? `share:${shareTargetKey(selectedShareTarget)}` : 'owned';
+                const activePoolKeyNow = activeAccountScopeNow && activeServerIdNow && !selectedShareTarget
+                  ? buildAggregateWsPoolKey(activeAccountScopeNow, activeServerIdNow, null)
+                  : null;
+                const activeBoundWsNow = getBoundWsForTarget(
+                  activeServerIdNow,
+                  activePoolKeyNow,
+                  activeShareTokenNow,
+                  activeAccountScopeNow,
+                );
+                const isActiveServerOwnedOrCompanion = Boolean(
+                  activeServerIdNow
+                  && (ownedServerIdsRef.current.has(activeServerIdNow) || companionServerIdsRef.current.has(activeServerIdNow)),
+                );
                 const renderedKeys = new Set<string>();
                 for (const s of workspaceVisibleMainSessions) {
                   const isMainSessionAuthorizedForPane = !selectedShareTarget
@@ -26482,8 +26657,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                     paneSession,
                     paneSessions: quickDelegationSessions,
                     paneSubSessions: subSessionsSlim,
-                    paneWs: wsRef.current,
-                    paneConnected: connected,
+                    paneWs: activeBoundWsNow,
+                    paneConnected: activeBoundWsNow ? Boolean(activeBoundWsNow.connected) : false,
                     isActivePane,
                     isCrossServerResident: false,
                     poolKey: activePoolKeyNow,
@@ -26532,6 +26707,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                     });
                   }
                 }
+                descriptors.sort((a, b) => {
+                  const ka = buildPaneSessionKey(a.paneServerId, a.paneSession.name);
+                  const kb = buildPaneSessionKey(b.paneServerId, b.paneSession.name);
+                  return ka < kb ? -1 : ka > kb ? 1 : 0;
+                });
                 return descriptors.map((desc) => {
                   const {
                     paneServerId,
@@ -26571,18 +26751,20 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 ws={paneWs}
                 connected={paneConnected}
                 isActive={isActivePane}
+                keepAlive={Boolean(aggregateViewActive && !selectedShareTarget && (isCrossServerResident || isActiveServerOwnedOrCompanion))}
                 keyboardActive={isActivePane && openSubIds.size === 0}
                 viewMode={(viewModes[s.name] ?? defaultViewMode) as ViewMode}
                 quickData={quickData}
                 detectedModel={isCurrentServerPane ? detectedModels.get(s.name) : undefined}
-                onFitFn={(fn) => { termFitFnsRef.current.set(paneSessionKey, fn); }}
-                onScrollBottomFn={(fn) => { termScrollFnsRef.current.set(paneSessionKey, fn); }}
-                onFocusFn={(fn) => { termFocusFnsRef.current.set(paneSessionKey, fn); }}
+                onFitFn={(fn) => termFitFnsRef.current.set(paneSessionKey, fn)}
+                onScrollBottomFn={(fn) => termScrollFnsRef.current.set(paneSessionKey, fn)}
+                onFocusFn={(fn) => termFocusFnsRef.current.set(paneSessionKey, fn)}
                 onChatScrollFn={(fn) => {
-                  chatScrollFnsRef.current.set(paneSessionKey, fn);
+                  const dispose = chatScrollFnsRef.current.set(paneSessionKey, fn);
                   if (paneServerId === selectedServerIdRef.current && pendingChatScrollSessionRef.current === s.name) {
                     runRegisteredMainChatScroll(s.name, fn, true);
                   }
+                  return dispose;
                 }}
                 onInputRef={(el) => {
                   if (el) {

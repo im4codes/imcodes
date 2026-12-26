@@ -332,11 +332,13 @@ interface Props {
   /** Session labels used by task-pair status rows when the event omits one. */
   sessions?: readonly { name: string; label?: string | null; activeModel?: string | null; requestedModel?: string | null; effort?: string | null }[];
   /** Receives a function that forces the chat list to scroll to the bottom. */
-  onScrollBottomFn?: (fn: (opts?: { passive?: boolean }) => boolean | void) => void;
+  onScrollBottomFn?: (fn: (opts?: { passive?: boolean }) => boolean | void) => void | (() => void);
   /** When true, render as a non-interactive preview (no scroll button, no status bar) */
   preview?: boolean;
   /** False for retained/collapsed windows: keep data cached but pause all chat timers. */
   visible?: boolean;
+  /** When true (e.g. aggregate LRU keep-alive panes), keep follow state & scrollTop intact across visible false -> true. */
+  preserveScrollOnReveal?: boolean;
   /** When provided, clicking file paths opens the shared floating preview host. */
   onPreviewFile?: (request: FileBrowserPreviewRequest) => void;
   /** Optional standalone file browser reveal handler for deliverables. */
@@ -4056,7 +4058,7 @@ interface DockedPendingAskEntry {
   toolUseIdOverride?: string;
 }
 
-function ChatViewImpl({ events: eventsProp, loading, refreshing = false, historyStatus, loadingOlder, hasOlderHistory = true, historyGap, onLoadOlder, sessionState, sessionId, incognito, sessions, onScrollBottomFn, preview, visible = true, onPreviewFile, onRevealDirectory, onCloudDocClick, onRemoteDesktopClick, onCollabJump, ws, onInsertPath, workdir, onViewRepo, serverId, onOpenLocalWebPreview, readOnlyFiles = false, scopeFilesToSession = false, canManageFileShares = true, scopeTaskPairs = false, taskPairPanelVisitKey, onQuote, onResendFailed, onForceSync, onLoadMessageContext, loadedTimelineRanges, messagePinsEnabled = false, deliverablesEnabled: deliverablesEnabledProp, hideFilePanel = false, hideTaskPairPanel = false, pendingCollapseOverlay, onPendingCollapseConsumed, onAskAnswer, agentType }: Props) {
+function ChatViewImpl({ events: eventsProp, loading, refreshing = false, historyStatus, loadingOlder, hasOlderHistory = true, historyGap, onLoadOlder, sessionState, sessionId, incognito, sessions, onScrollBottomFn, preview, visible = true, preserveScrollOnReveal = false, onPreviewFile, onRevealDirectory, onCloudDocClick, onRemoteDesktopClick, onCollabJump, ws, onInsertPath, workdir, onViewRepo, serverId, onOpenLocalWebPreview, readOnlyFiles = false, scopeFilesToSession = false, canManageFileShares = true, scopeTaskPairs = false, taskPairPanelVisitKey, onQuote, onResendFailed, onForceSync, onLoadMessageContext, loadedTimelineRanges, messagePinsEnabled = false, deliverablesEnabled: deliverablesEnabledProp, hideFilePanel = false, hideTaskPairPanel = false, pendingCollapseOverlay, onPendingCollapseConsumed, onAskAnswer, agentType }: Props) {
   recordPerfRender('ChatView');
   const { t, i18n } = useTranslation();
   const locale = resolveI18nLocale(i18n);
@@ -7137,7 +7139,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   // Delayed settle calls pass `{ passive: true }` so an upward scroll/touch/wheel
   // landing between frames still wins over switch settle.
   useEffect(() => {
-    onScrollBottomFn?.((opts?: { passive?: boolean }) => {
+    const unregister = onScrollBottomFn?.((opts?: { passive?: boolean }) => {
       if (!isMountedRef.current) return false;
       const engageFollow = opts?.passive !== true;
       if (!engageFollow && !preview && !canPassiveBottomFollow()) {
@@ -7146,6 +7148,9 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       scrollToBottomRef.current(engageFollow);
       return true;
     });
+    return () => {
+      if (typeof unregister === 'function') unregister();
+    };
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [onScrollBottomFn]);
 
@@ -7410,7 +7415,10 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   }
   const renderBecameVisible = !preview && !renderVisibleRef.current && visible && !pendingPinnedLocateIdRef.current;
   renderVisibleRef.current = visible;
-  if (renderBecameVisible) {
+  const shouldKeepScrollOnReveal = preserveScrollOnReveal
+    && !pendingVisibleScrollToBottomRef.current
+    && (hasInitialScrolledRef.current || hasInitialPinCompletedRef.current || !autoScrollRef.current);
+  if (renderBecameVisible && !shouldKeepScrollOnReveal) {
     resetFollowRefsForSwitch(pendingVisibleScrollToBottomRef.current);
   }
 
@@ -7448,8 +7456,16 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     }
     if (preview) return;
     if (becameVisible && !hasPendingVisibleScroll && !pendingPinnedLocateIdRef.current) {
-      resetFollowRefsForSwitch(false);
-      resetFollowUiStateForSwitch();
+      if (preserveScrollOnReveal && (hasInitialScrolledRef.current || hasInitialPinCompletedRef.current || !autoScrollRef.current)) {
+        if (!autoScrollRef.current) {
+          hasInitialScrolledRef.current = true;
+          hasInitialPinCompletedRef.current = true;
+          if (scrollRef.current) lastScrollTopRef.current = scrollRef.current.scrollTop;
+        }
+      } else {
+        resetFollowRefsForSwitch(false);
+        resetFollowUiStateForSwitch();
+      }
     }
     if (lastVisibleTs === 0) {
       // Clearing events to empty (e.g. server switch / refresh reset) must arm
@@ -7471,7 +7487,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         scrollToBottom(false);
       }
     }
-  }, [lastVisibleTs, scrollScopeKey, visible]);
+  }, [lastVisibleTs, preserveScrollOnReveal, scrollScopeKey, visible]);
 
   // Any visible content update should follow IFF the user is currently
   // engaged with auto-follow. Preview mode keeps its existing "always follow"
@@ -7661,6 +7677,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   // Pause "stick to bottom" follow mode. Shared by handleScroll's distance
   // threshold and the explicit wheel/touch up-gesture handlers below.
   const disengageFollow = () => {
+    pendingVisibleScrollToBottomRef.current = false;
     pendingEngageFollowRef.current = false;
     pendingGrowthRepinRef.current = false;
     if (!autoScrollRef.current) return;

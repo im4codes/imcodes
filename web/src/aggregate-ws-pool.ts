@@ -48,10 +48,12 @@ export interface AggregateServerSnapshot {
   accountScopeKey: string;
   shareTargetKey: string;
   connected: boolean;
-  daemonOnline: boolean;
+  /** `null` = unknown (not yet observed), `true` = online, `false` = explicitly offline. */
+  daemonOnline: boolean | null;
   sessions: SessionInfo[];
   sessionsLoaded: boolean;
   subSessions: readonly SubSession[];
+  subSessionsLoaded: boolean;
   authoritativeMainCatalog: AggregateAuthoritativeCatalog | null;
   wsAuthoritativeEpoch: { serverId: string; epoch: number } | null;
   lastLatencyMs: number | null;
@@ -119,10 +121,11 @@ function createEmptySnapshot(
     accountScopeKey,
     shareTargetKey: targetToken,
     connected,
-    daemonOnline: false,
+    daemonOnline: null,
     sessions: [],
     sessionsLoaded: false,
     subSessions: [],
+    subSessionsLoaded: false,
     authoritativeMainCatalog: null,
     wsAuthoritativeEpoch: null,
     lastLatencyMs: null,
@@ -610,4 +613,88 @@ export function updateAggregateResidentPanes(
     return prev;
   }
   return next;
+}
+
+/**
+ * Owner-token callback registry for per-pane imperative handles
+ * (fit/scroll/focus/history). Disposers only delete the entry registered by
+ * the same mount generation so an unmounting stale instance never removes a
+ * newer instance's handler for the same key.
+ */
+export class ScopedHandlerRegistry<T> {
+  private readonly entries = new Map<string, { token: symbol; value: T }>();
+
+  set(key: string, value: T): () => void {
+    const token = Symbol();
+    this.entries.set(key, { token, value });
+    return () => {
+      const current = this.entries.get(key);
+      if (current && current.token === token) {
+        this.entries.delete(key);
+      }
+    };
+  }
+
+  get(key: string): T | undefined {
+    return this.entries.get(key)?.value;
+  }
+
+  has(key: string): boolean {
+    return this.entries.has(key);
+  }
+
+  delete(key: string): boolean {
+    return this.entries.delete(key);
+  }
+
+  clear(): void {
+    this.entries.clear();
+  }
+
+  keys(): IterableIterator<string> {
+    return this.entries.keys();
+  }
+
+  get size(): number {
+    return this.entries.size;
+  }
+}
+
+/**
+ * Schedule a pending timeline snapshot flush AFTER the first paint so hot
+ * cross-server tab switches are never blocked by synchronous localStorage /
+ * sessionStorage serialization before the frame renders.
+ */
+export function scheduleIdleTimelineFlush(fn: () => void): () => void {
+  let cancelled = false;
+  let rafId: number | null = null;
+  let timerId: ReturnType<typeof setTimeout> | null = null;
+
+  const run = () => {
+    timerId = null;
+    if (cancelled) return;
+    fn();
+  };
+
+  if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+    rafId = window.requestAnimationFrame(() => {
+      rafId = null;
+      if (cancelled) return;
+      timerId = setTimeout(run, 0);
+    });
+  } else {
+    timerId = setTimeout(run, 0);
+  }
+
+  return () => {
+    cancelled = true;
+    if (rafId !== null && typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
+      window.cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+    if (timerId !== null) {
+      clearTimeout(timerId);
+      timerId = null;
+    }
+  };
 }

@@ -93,6 +93,8 @@ export interface SessionPaneProps {
   connected: boolean;
   /** Whether this pane is the currently active session (controls show/hide). */
   isActive: boolean;
+  /** Keep ChatView DOM and SessionControls draft mounted while inactive (aggregate LRU resident panes). */
+  keepAlive?: boolean;
   /** Current view mode for this session. */
   viewMode: ViewMode;
   /** For future split-view focus highlighting. */
@@ -104,19 +106,19 @@ export interface SessionPaneProps {
 
   // ── Ref-registration callbacks ─────────────────────────────────────────────
   /** Called with the terminal fit function so app.tsx can call it on resize/reconnect. */
-  onFitFn?: (fn: () => void) => void;
+  onFitFn?: (fn: () => void) => void | (() => void);
   /** Called with the terminal scroll-to-bottom function. */
-  onScrollBottomFn?: (fn: () => void) => void;
+  onScrollBottomFn?: (fn: () => void) => void | (() => void);
   /** Called with the terminal focus function. */
-  onFocusFn?: (fn: () => void) => void;
+  onFocusFn?: (fn: () => void) => void | (() => void);
   /** Called with the chat scroll-to-bottom function. */
-  onChatScrollFn?: (fn: (opts?: { passive?: boolean }) => boolean | void) => void;
+  onChatScrollFn?: (fn: (opts?: { passive?: boolean }) => boolean | void) => void | (() => void);
   /** Called with the chat input element ref so app.tsx can route keystrokes to it. */
   onInputRef?: (el: HTMLDivElement | null) => void;
   /** Called with the terminal diff applier for this session. */
   onDiff?: (apply: (diff: TerminalDiff) => void) => void | (() => void);
   /** Called with the terminal history applier for this session. */
-  onHistory?: (apply: (content: string) => void) => void;
+  onHistory?: (apply: (content: string) => void) => void | (() => void);
 
   // ── Action callbacks ────────────────────────────────────────────────────────
   onStopProject?: (project: string) => void;
@@ -206,6 +208,7 @@ export function SessionPane({
   ws,
   connected,
   isActive,
+  keepAlive = false,
   keyboardActive,
   viewMode,
   quickData,
@@ -464,14 +467,14 @@ export function SessionPane({
   const chatScrollFnRef = useRef<((opts?: { passive?: boolean }) => boolean | void) | null>(null);
   const setChatScrollFn = useCallback((fn: (opts?: { passive?: boolean }) => boolean | void) => {
     chatScrollFnRef.current = fn;
-    onChatScrollFn?.(fn);
+    return onChatScrollFn?.(fn);
   }, [onChatScrollFn]);
 
   // Terminal scroll fn (populated by TerminalView, also forwarded to app.tsx via onScrollBottomFn prop)
   const termScrollFnRef = useRef<(() => void) | null>(null);
   const handleTermScrollFn = useCallback((fn: () => void) => {
     termScrollFnRef.current = fn;
-    onScrollBottomFn?.(fn);
+    return onScrollBottomFn?.(fn);
   }, [onScrollBottomFn]);
 
   // inputRef for SessionControls — expose to app.tsx via onInputRef
@@ -548,6 +551,13 @@ export function SessionPane({
 
   const terminalVisible = isActive && effectiveViewMode === 'terminal';
   const chatVisible = isActive && effectiveViewMode === 'chat';
+  const hasOpenedChatRef = useRef(chatVisible);
+  if (chatVisible && hasChatTimeline) {
+    hasOpenedChatRef.current = true;
+  }
+  const keepChatResident = keepAlive && hasOpenedChatRef.current && hasChatTimeline;
+  const shouldMountChat = chatVisible || keepChatResident;
+  const shouldMountControls = isActive || keepChatResident;
   const isShellLike = session.agentType === 'shell' || session.agentType === 'script';
   const [ptyResetGen, setPtyResetGen] = useState(0);
   const shellTransport = useMemo(
@@ -596,10 +606,12 @@ export function SessionPane({
           />}
       </div>
 
-      {/* Chat view: only rendered when active + in chat mode */}
-      {chatVisible && (
+      {/* Chat view: kept mounted (hidden via display:none) for keepAlive aggregate residents */}
+      {shouldMountChat && (
+        <div style={{ display: chatVisible ? 'contents' : 'none' }}>
         <ChatView
-          visible={isActive}
+          visible={chatVisible}
+          preserveScrollOnReveal={keepAlive}
           events={timelineEvents}
           loading={timelineLoading}
           refreshing={timelineRefreshing}
@@ -637,6 +649,7 @@ export function SessionPane({
           pendingCollapseOverlay={pendingCollapseOverlay}
           onPendingCollapseConsumed={onPendingCollapseConsumed}
         />
+        </div>
       )}
 
       {/* Usage footer: shown only when active */}
@@ -679,8 +692,8 @@ export function SessionPane({
         />
       )}
 
-      {/* Session controls: shown only when active */}
-      {isActive && (
+      {/* Session controls: kept mounted for keepAlive aggregate residents to preserve input drafts */}
+      {shouldMountControls && (
         <SessionControls
           ws={ws}
           connected={connected}
@@ -740,7 +753,7 @@ export function SessionPane({
           activeThinking={!!activeThinkingTs}
           activeTransportTurn={activeTimelineTurn}
           transportTimelineEvents={timelineEvents}
-          keyboardActive={keyboardActive ?? isActive}
+          keyboardActive={isActive ? (keyboardActive ?? isActive) : false}
           mobileFileBrowserOpen={mobileFileBrowserOpen}
           mobileFileBrowserInitialPath={mobileFileBrowserInitialPath}
           onMobileFileBrowserClose={onMobileFileBrowserClose}

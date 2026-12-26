@@ -1,295 +1,499 @@
 /**
  * @vitest-environment node
  */
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createRequire } from 'node:module';
-import { dirname, resolve } from 'node:path';
+import { dirname, extname, join, normalize, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { WORKSPACE_AGGREGATE_PREF_KEY } from '@shared/workspace-aggregate.js';
 import { resolveChromiumExecutable } from './helpers/chromium-executable.js';
-import { nodeBuiltinBrowserStubPlugin } from './helpers/esbuild-browser-stubs.js';
 
-describe('aggregate cross-server tab switch (real Chromium)', () => {
-  it('switches same-name deck_cd_brain across servers with 0 reconnects, 0 remounts, isolated scroll/drafts, and same-frame latency', { timeout: 45000 }, async () => {
+const MIME_TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.svg': 'image/svg+xml',
+  '.ico': 'image/x-icon',
+  '.woff2': 'font/woff2',
+  '.wasm': 'application/wasm',
+};
+
+function buildTimelineEvents(serverId: string, baseTs: number) {
+  const tag = serverId.toUpperCase();
+  const events: Array<Record<string, unknown>> = [];
+  for (let i = 0; i < 40; i += 1) {
+    const isUser = i % 2 === 0;
+    events.push({
+      eventId: `${serverId}-ev-${i}`,
+      sessionId: 'deck_cd_brain',
+      type: isUser ? 'user.message' : 'assistant.text',
+      ts: baseTs + i * 1000,
+      seq: i + 1,
+      epoch: 1,
+      payload: isUser
+        ? { text: `USER-FROM-${tag}-${i}: long line to give real scrollable timeline height in Chromium test.` }
+        : { text: `MSG-FROM-${tag}-${i}: reply body for cross-server resident DOM and scrollTop verification.` },
+    });
+  }
+  return events;
+}
+
+describe('aggregate cross-server tab switch (real built Web App in Chromium)', () => {
+  it('hot-switches same-name deck_cd_brain across servers with 0 new tickets/WS, identical ChatView DOM, preserved scrollTop/drafts, and prewarmed first visit', { timeout: 60000 }, async () => {
     const require = createRequire(import.meta.url);
     const { chromium } = require('playwright') as typeof import('playwright');
     const executablePath = resolveChromiumExecutable(chromium);
     if (!executablePath) return;
 
-    const { build } = require('esbuild') as typeof import('esbuild');
+    const { WebSocketServer } = require('ws') as typeof import('ws');
     const here = dirname(fileURLToPath(import.meta.url));
-    const webDir = resolve(here, '..');
-    const css = readFileSync(resolve(webDir, 'src/styles.css'), 'utf8');
-    const poolPath = resolve(webDir, 'src/aggregate-ws-pool.ts');
+    const distDir = resolve(here, '../dist');
+    expect(existsSync(join(distDir, 'index.html'))).toBe(true);
 
-    const compiled = await build({
-      stdin: {
-        contents: `
-          import { render } from 'preact';
-          import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
-          import {
-            AggregateWsPool,
-            buildAggregateWsAccountScope,
-            buildAggregateWsPoolKey,
-            buildPaneSessionKey,
-            updateAggregateResidentPanes,
-          } from ${JSON.stringify(poolPath)};
+    const now = Date.now();
+    const baseTs = now - 60_000;
+    const timelineByServer = new Map<string, Array<Record<string, unknown>>>([
+      ['srv-1', buildTimelineEvents('srv-1', baseTs)],
+      ['srv-2', buildTimelineEvents('srv-2', baseTs)],
+    ]);
+    const sessionsByServer = new Map<string, Array<Record<string, unknown>>>([
+      ['srv-1', [{
+        name: 'deck_cd_brain',
+        project_name: 'cd',
+        role: 'brain',
+        agent_type: 'codex-sdk',
+        runtime_type: 'transport',
+        state: 'idle',
+        label: 'CD',
+      }]],
+      ['srv-2', [{
+        name: 'deck_cd_brain',
+        project_name: 'cd',
+        role: 'brain',
+        agent_type: 'codex-sdk',
+        runtime_type: 'transport',
+        state: 'idle',
+        label: 'CD',
+      }]],
+    ]);
+    const subSessionsByServer = new Map<string, Array<Record<string, unknown>>>([
+      ['srv-1', [{
+        id: 'sub-srv1-1',
+        server_id: 'srv-1',
+        type: 'codex-sdk',
+        runtime_type: 'transport',
+        provider_id: 'codex-sdk',
+        label: 'Srv1 Worker',
+        parent_session: 'deck_cd_brain',
+        created_at: now,
+        updated_at: now,
+        closed_at: null,
+        shell_bin: null,
+        cwd: '/srv1/cd',
+      }]],
+      ['srv-2', [{
+        id: 'sub-srv2-1',
+        server_id: 'srv-2',
+        type: 'codex-sdk',
+        runtime_type: 'transport',
+        provider_id: 'codex-sdk',
+        label: 'Srv2 Worker',
+        parent_session: 'deck_cd_brain',
+        created_at: now,
+        updated_at: now,
+        closed_at: null,
+        shell_bin: null,
+        cwd: '/srv2/cd',
+      }]],
+    ]);
+    const prefs = new Map<string, unknown>([
+      [WORKSPACE_AGGREGATE_PREF_KEY, JSON.stringify({
+        v: {
+          version: 1,
+          items: [
+            { serverId: 'srv-1', sessionName: 'deck_cd_brain', serverName: 'k1-srv', project: 'cd', label: 'CD', agentType: 'codex-sdk', addedAt: 1 },
+            { serverId: 'srv-2', sessionName: 'deck_cd_brain', serverName: 'mini', project: 'cd', label: 'CD', agentType: 'codex-sdk', addedAt: 2 },
+          ],
+          lastTarget: { serverId: 'srv-1', sessionName: 'deck_cd_brain' },
+        },
+        t: now,
+      })],
+    ]);
 
-          const pool = new AggregateWsPool();
-          const acct = buildAggregateWsAccountScope('https://im.example', 'u1', null);
-          window.__wsCreated = 0;
-          window.__mounted = {};
-          window.__unmounted = {};
-          window.__connectingFlashes = 0;
+    let wsTicketCount = 0;
+    const wsConnectionsByServer = new Map<string, number>();
+    const historyFetchesByServer = new Map<string, number>();
+    const wsMessagesByServer = new Map<string, Array<Record<string, unknown>>>();
 
-          function makeMockWs(serverId) {
-            window.__wsCreated += 1;
-            const handlers = new Set();
-            return {
-              serverId,
-              connected: true,
-              connect() { this.connected = true; },
-              disconnect() { this.connected = false; handlers.clear(); },
-              onMessage(fn) { handlers.add(fn); return () => handlers.delete(fn); },
-              onLatency() {},
-              requestSessionList() {},
-            };
-          }
+    const sendJson = (res: ServerResponse, payload: unknown, status = 200) => {
+      res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify(payload));
+    };
 
-          const TABS = [
-            { serverId: 'mini', sessionName: 'deck_cd_brain', label: 'cd (mini)' },
-            { serverId: 'mini', sessionName: 'deck_other_brain', label: 'other (mini)' },
-            { serverId: 'server', sessionName: 'deck_cd_brain', label: 'cd (server)' },
-            { serverId: 'k1-srv', sessionName: 'deck_cd_brain', label: 'cd (k1-srv)' },
-          ];
-          const VALID_KEYS = new Set(TABS.map((t) => buildPaneSessionKey(t.serverId, t.sessionName)));
-
-          function MockPane({ serverId, sessionName, isActive, ws, connected }) {
-            const paneKey = serverId + ':' + sessionName;
-            const scrollerRef = useRef(null);
-            const draftRef = useRef(null);
-            const savedScrollRef = useRef(0);
-            useEffect(() => {
-              window.__mounted[paneKey] = (window.__mounted[paneKey] || 0) + 1;
-              return () => {
-                window.__unmounted[paneKey] = (window.__unmounted[paneKey] || 0) + 1;
-              };
-            }, []);
-            useLayoutEffect(() => {
-              if (isActive && scrollerRef.current && savedScrollRef.current > 0) {
-                scrollerRef.current.scrollTop = savedScrollRef.current;
-              }
-            }, [isActive]);
-            useEffect(() => {
-              if (!connected || !ws) window.__connectingFlashes += 1;
-            }, [connected, ws]);
-            return (
-              <div
-                class={'session-pane' + (isActive ? '' : ' session-pane-inactive')}
-                data-pane-key={paneKey}
-                style={{ display: isActive ? 'flex' : 'none', flexDirection: 'column', height: '300px' }}
-              >
-                <div
-                  class="chat-view"
-                  ref={scrollerRef}
-                  style={{ height: '200px', overflowY: 'auto' }}
-                  onScroll={(e) => { if (isActive) savedScrollRef.current = e.currentTarget.scrollTop; }}
-                >
-                  {Array.from({ length: 40 }, (_, i) => (
-                    <div key={i} style={{ height: '28px', flexShrink: 0 }}>{serverId}:{sessionName}:msg-{i}</div>
-                  ))}
-                </div>
-                <textarea ref={draftRef} data-draft-key={paneKey} />
-              </div>
-            );
-          }
-
-          function App() {
-            const [active, setActive] = useState(TABS[0]);
-            const [connected, setConnected] = useState(true);
-            const [residents, setResidents] = useState(() =>
-              updateAggregateResidentPanes([], active, VALID_KEYS, 8),
-            );
-            const activeRef = useRef(active);
-            const wsByKeyRef = useRef(new Map());
-
-            const getWs = (serverId) => {
-              const key = buildAggregateWsPoolKey(acct, serverId, null);
-              const existing = pool.get(key);
-              if (existing) return existing.ws;
-              const entry = pool.acquire({
-                key,
-                serverId,
-                accountScopeKey: acct,
-                maxEntries: 6,
-                create: () => makeMockWs(serverId),
-              });
-              pool.park(key, { sessionsLoaded: true, daemonOnline: true }, 6);
-              wsByKeyRef.current.set(key, entry.ws);
-              return entry.ws;
-            };
-
-            const selectTab = (tab) => {
-              const t0 = performance.now();
-              const prev = activeRef.current;
-              if (prev.serverId !== tab.serverId) {
-                const prevKey = buildAggregateWsPoolKey(acct, prev.serverId, null);
-                pool.park(prevKey, { sessionsLoaded: true, daemonOnline: true }, 6);
-                const nextKey = buildAggregateWsPoolKey(acct, tab.serverId, null);
-                const acquired = pool.acquire({
-                  key: nextKey,
-                  serverId: tab.serverId,
-                  accountScopeKey: acct,
-                  maxEntries: 6,
-                  create: () => makeMockWs(tab.serverId),
-                });
-                setConnected(acquired.ws.connected);
-              }
-              activeRef.current = tab;
-              setActive(tab);
-              setResidents((r) => updateAggregateResidentPanes(r, tab, VALID_KEYS, 8));
-              return t0;
-            };
-
-            useLayoutEffect(() => {
-              window.__lastSwitchDone?.(performance.now());
-            }, [active]);
-
-            window.__switchTo = (idx) => new Promise((resolve) => {
-              let t0 = 0;
-              window.__lastSwitchDone = (t1) => resolve(t1 - t0);
-              t0 = selectTab(TABS[idx]);
-            });
-
-            // Warm all 3 servers up front (simulating idle preconnect + resident mount)
-            useEffect(() => {
-              for (const t of TABS) {
-                getWs(t.serverId);
-              }
-              setResidents((r) => {
-                let next = r;
-                for (const t of TABS) next = updateAggregateResidentPanes(next, t, VALID_KEYS, 8);
-                next = updateAggregateResidentPanes(next, TABS[0], VALID_KEYS, 8);
-                return next;
-              });
-            }, []);
-
-            return (
-              <div class="layout" style={{ width: '400px', height: '400px' }}>
-                {residents.map((item) => {
-                  const ws = getWs(item.serverId);
-                  const isAct = item.serverId === active.serverId && item.sessionName === active.sessionName;
-                  return (
-                    <MockPane
-                      key={item.key}
-                      serverId={item.serverId}
-                      sessionName={item.sessionName}
-                      isActive={isAct}
-                      ws={ws}
-                      connected={isAct ? connected : ws.connected}
-                    />
-                  );
-                })}
-              </div>
-            );
-          }
-
-          render(<App />, document.getElementById('app'));
-        `,
-        resolveDir: webDir,
-        loader: 'tsx',
-      },
-      bundle: true,
-      write: false,
-      jsx: 'automatic',
-      jsxImportSource: 'preact',
-      platform: 'browser',
-      loader: { '.css': 'empty' },
-      plugins: [nodeBuiltinBrowserStubPlugin()],
+    const readBody = (req: IncomingMessage): Promise<string> => new Promise((resolveBody) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => resolveBody(Buffer.concat(chunks).toString('utf8')));
     });
 
-    const browser = await chromium.launch({ executablePath, headless: true });
+    const httpServer = createServer(async (req, res) => {
+      const urlObj = new URL(req.url ?? '/', 'http://127.0.0.1');
+      const pathname = urlObj.pathname;
+      const method = (req.method ?? 'GET').toUpperCase();
+
+      if (pathname.startsWith('/api/')) {
+        if (pathname === '/api/auth/user/me') {
+          return sendJson(res, { id: 'user-agg-1', username: 'k1' });
+        }
+        if (pathname === '/api/auth/user/me/keys') {
+          return sendJson(res, { keys: [] });
+        }
+        if (pathname === '/api/auth/ws-ticket') {
+          wsTicketCount += 1;
+          return sendJson(res, { ticket: `tok-${wsTicketCount}` });
+        }
+        if (pathname === '/api/server') {
+          return sendJson(res, {
+            servers: [
+              { id: 'srv-1', name: 'k1-srv', status: 'online', lastHeartbeatAt: now, createdAt: now },
+              { id: 'srv-2', name: 'mini', status: 'online', lastHeartbeatAt: now, createdAt: now },
+            ],
+          });
+        }
+        if (pathname === '/api/shares') {
+          return sendJson(res, { entries: [] });
+        }
+        if (pathname === '/api/global-task-mode/snapshot') {
+          return sendJson(res, { servers: [], tasks: [], brains: [], latestBrainTexts: {}, stats: null });
+        }
+        if (pathname === '/api/global-task-mode/ticket') {
+          return sendJson(res, { ticket: 'gtm-tok' });
+        }
+        if (pathname.startsWith('/api/preferences/')) {
+          const key = decodeURIComponent(pathname.slice('/api/preferences/'.length));
+          if (method === 'PUT') {
+            const raw = await readBody(req);
+            try {
+              const parsed = JSON.parse(raw) as { value: unknown };
+              prefs.set(key, parsed.value);
+            } catch { /* ignore */ }
+            return sendJson(res, { ok: true });
+          }
+          return sendJson(res, { value: prefs.get(key) ?? null });
+        }
+        const sessMatch = pathname.match(/^\/api\/server\/([^/]+)\/sessions$/);
+        if (sessMatch) {
+          return sendJson(res, { sessions: sessionsByServer.get(sessMatch[1]!) ?? [] });
+        }
+        const subMatch = pathname.match(/^\/api\/server\/([^/]+)\/sub-sessions$/);
+        if (subMatch) {
+          return sendJson(res, { subSessions: subSessionsByServer.get(subMatch[1]!) ?? [] });
+        }
+        const histMatch = pathname.match(/^\/api\/server\/([^/]+)\/timeline\/history\/full$/);
+        if (histMatch) {
+          const sid = histMatch[1]!;
+          historyFetchesByServer.set(sid, (historyFetchesByServer.get(sid) ?? 0) + 1);
+          const events = timelineByServer.get(sid) ?? [];
+          return sendJson(res, {
+            sessionName: urlObj.searchParams.get('sessionName') ?? 'deck_cd_brain',
+            epoch: 1,
+            events,
+            hasMore: false,
+            nextCursor: null,
+            status: 'ok',
+          });
+        }
+        if (pathname.includes('/watch/sessions')) {
+          return sendJson(res, { sessions: [] });
+        }
+        return sendJson(res, {});
+      }
+
+      const relPath = pathname === '/' ? '/index.html' : pathname;
+      const safeRel = normalize(relPath).replace(/^(\.\.[/\\])+/, '');
+      let filePath = join(distDir, safeRel);
+      if (!existsSync(filePath) || statSync(filePath).isDirectory()) {
+        filePath = join(distDir, 'index.html');
+      }
+      const ext = extname(filePath);
+      res.writeHead(200, { 'content-type': MIME_TYPES[ext] ?? 'application/octet-stream' });
+      res.end(readFileSync(filePath));
+    });
+
+    const wss = new WebSocketServer({ server: httpServer });
+    wss.on('connection', (socket, req) => {
+      const urlObj = new URL(req.url ?? '/', 'http://127.0.0.1');
+      const match = urlObj.pathname.match(/^\/api\/server\/([^/]+)\/ws$/);
+      const serverId = match?.[1] ?? 'unknown';
+      wsConnectionsByServer.set(serverId, (wsConnectionsByServer.get(serverId) ?? 0) + 1);
+      if (!wsMessagesByServer.has(serverId)) wsMessagesByServer.set(serverId, []);
+
+      socket.send(JSON.stringify({ type: 'session.event', event: 'connected', session: '', state: 'idle', reason: 'socket_open' }));
+      socket.send(JSON.stringify({
+        type: 'session_list',
+        daemonVersion: '1.0.0',
+        sessions: sessionsByServer.get(serverId) ?? [],
+      }));
+
+      socket.on('message', (data) => {
+        try {
+          const msg = JSON.parse(String(data)) as Record<string, unknown>;
+          wsMessagesByServer.get(serverId)!.push(msg);
+          if (msg.type === 'ping') {
+            socket.send(JSON.stringify({ type: 'pong', ts: msg.ts }));
+          } else if (msg.type === 'get_session_list') {
+            socket.send(JSON.stringify({
+              type: 'session_list',
+              daemonVersion: '1.0.0',
+              sessions: sessionsByServer.get(serverId) ?? [],
+            }));
+          } else if (msg.type === 'timeline.subscribe') {
+            socket.send(JSON.stringify({
+              type: 'timeline.history',
+              sessionName: msg.sessionName,
+              epoch: 1,
+              events: timelineByServer.get(serverId) ?? [],
+              hasMore: false,
+            }));
+          }
+        } catch { /* ignore */ }
+      });
+    });
+
+    await new Promise<void>((resolveListen) => httpServer.listen(0, '127.0.0.1', resolveListen));
+    const addr = httpServer.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    let browser: import('playwright').Browser | null = null;
     try {
-      const page = await browser.newPage({ viewport: { width: 400, height: 500 } });
-      await page.setContent(`<!doctype html><html><head><style>${css}</style></head><body><div id="app"></div></body></html>`);
-      await page.addScriptTag({ content: compiled.outputFiles[0].text });
-      await page.waitForSelector('[data-pane-key="k1-srv:deck_cd_brain"]', { state: 'attached' });
+      browser = await chromium.launch({
+        executablePath,
+        headless: true,
+        args: ['--no-sandbox', '--disable-dev-shm-usage'],
+      });
+      const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+      const page = await context.newPage();
 
-      const metrics = await page.evaluate(async () => {
-        const w = window as unknown as {
-          __switchTo: (idx: number) => Promise<number>;
-          __wsCreated: number;
-          __mounted: Record<string, number>;
-          __unmounted: Record<string, number>;
-          __connectingFlashes: number;
-        };
-        const wsBefore = w.__wsCreated;
+      // Seed authenticated session + workspace aggregate mode BEFORE boot.
+      await page.addInitScript(({ origin }) => {
+        window.localStorage.setItem('rcc_auth', JSON.stringify({
+          baseUrl: origin,
+          userId: 'user-agg-1',
+        }));
+        window.localStorage.setItem('rcc_server', 'srv-1');
+        window.localStorage.setItem('rcc_server_name', 'k1-srv');
+        window.localStorage.setItem('rcc_session', 'deck_cd_brain');
+        window.localStorage.setItem('rcc_workspace_aggregate_active_v1:user-agg-1', '1');
+      }, { origin: baseUrl });
 
-        // Set distinct scroll positions and composer drafts on all 3 same-name deck_cd_brain panes
-        const setPaneState = (key: string, scrollTop: number, draft: string) => {
-          const pane = document.querySelector(`[data-pane-key="${key}"]`)!;
-          const scroller = pane.querySelector('.chat-view') as HTMLDivElement;
-          scroller.scrollTop = scrollTop;
-          scroller.dispatchEvent(new Event('scroll'));
-          (pane.querySelector('textarea') as HTMLTextAreaElement).value = draft;
-        };
-        setPaneState('mini:deck_cd_brain', 240, 'draft-mini');
-        await w.__switchTo(2);
-        setPaneState('server:deck_cd_brain', 420, 'draft-server');
-        await w.__switchTo(3);
-        setPaneState('k1-srv:deck_cd_brain', 120, 'draft-k1');
+      const pageErrors: string[] = [];
+      page.on('pageerror', (err) => pageErrors.push(err.message));
 
-        // Measure same-server switch (mini:deck_cd_brain -> mini:deck_other_brain)
-        await w.__switchTo(0);
-        const sameServerMs = await w.__switchTo(1);
+      await page.goto(baseUrl, { waitUntil: 'domcontentloaded' });
 
-        // Measure hot cross-server switches (mini -> server -> k1-srv -> mini)
-        await w.__switchTo(0);
-        const getPaneState = (key: string) => {
-          const pane = document.querySelector(`[data-pane-key="${key}"]`)!;
-          return {
-            scrollTop: (pane.querySelector('.chat-view') as HTMLDivElement).scrollTop,
-            draft: (pane.querySelector('textarea') as HTMLTextAreaElement).value,
-          };
-        };
-        const cross1Ms = await w.__switchTo(2);
-        const serverState = getPaneState('server:deck_cd_brain');
-        const cross2Ms = await w.__switchTo(3);
-        const k1State = getPaneState('k1-srv:deck_cd_brain');
-        const cross3Ms = await w.__switchTo(0);
-        const miniState = getPaneState('mini:deck_cd_brain');
+      // Wait for real App + aggregate tabs (click Workspace icon if landed on single server)
+      const wsIcon = page.locator('[data-testid="server-icon-workspace"]');
+      await wsIcon.waitFor({ state: 'visible', timeout: 20_000 }).catch(() => {
+        throw new Error(`Workspace icon not visible; pageErrors=${JSON.stringify(pageErrors)}`);
+      });
+      if ((await page.locator('[data-testid="workspace-tab-server-srv-1::deck_cd_brain"]').count()) === 0) {
+        await wsIcon.click();
+      }
+      await page.waitForSelector('[data-testid="workspace-tab-server-srv-1::deck_cd_brain"]', { timeout: 20_000 });
+      await page.waitForSelector('[data-testid="workspace-tab-server-srv-2::deck_cd_brain"]', { timeout: 20_000 });
+      await page.getByText('MSG-FROM-SRV-1-39').first().waitFor({ state: 'visible', timeout: 20_000 });
 
+      // Wait for idle staggered prewarm to connect srv-2 WS and fetch its first-page timeline seed.
+      await expect.poll(() => wsConnectionsByServer.get('srv-2') ?? 0, { timeout: 10_000 }).toBeGreaterThanOrEqual(1);
+      await expect.poll(() => historyFetchesByServer.get('srv-2') ?? 0, { timeout: 10_000 }).toBeGreaterThanOrEqual(1);
+
+      // Capture real srv-1 ChatView DOM node, type draft, and locate scroller center for real mouse wheel scroll.
+      const srv1Setup = await page.evaluate(() => {
+        const panes = Array.from(document.querySelectorAll('.session-pane')) as HTMLElement[];
+        const activePane = panes.find((p) => !p.classList.contains('session-pane-inactive'));
+        if (!activePane) return null;
+        const scroller = (activePane.querySelector('.chat-messages, .chat-scroll, [data-chat-scroll]') as HTMLElement | null)
+          ?? Array.from(activePane.querySelectorAll('div')).find((el) => el.scrollHeight > el.clientHeight + 20) as HTMLElement | undefined;
+        const composer = activePane.querySelector('[contenteditable="true"]') as HTMLElement | null;
+        (window as unknown as Record<string, unknown>).__srv1ChatNode = scroller ?? null;
+        (window as unknown as Record<string, unknown>).__srv1PaneNode = activePane;
+        if (composer) {
+          composer.focus();
+          composer.textContent = 'draft-for-srv-1';
+          composer.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+        const rect = scroller?.getBoundingClientRect();
         return {
-          wsCreatedDuringSwitch: w.__wsCreated - wsBefore,
-          mounted: w.__mounted,
-          unmounted: w.__unmounted,
-          connectingFlashes: w.__connectingFlashes,
-          sameServerMs,
-          crossMs: [cross1Ms, cross2Ms, cross3Ms],
-          miniState,
-          serverState,
-          k1State,
+          hasScroller: Boolean(scroller),
+          scrollHeight: scroller?.scrollHeight ?? 0,
+          clientHeight: scroller?.clientHeight ?? 0,
+          cx: rect ? rect.left + rect.width / 2 : 0,
+          cy: rect ? rect.top + rect.height / 2 : 0,
+          hasComposer: Boolean(composer),
         };
       });
+      expect(srv1Setup?.hasScroller).toBe(true);
+      expect(srv1Setup?.hasComposer).toBe(true);
+      await page.mouse.move(srv1Setup!.cx, srv1Setup!.cy);
+      await page.mouse.wheel(0, -1400);
+      const srv1MaxScroll = srv1Setup!.scrollHeight - srv1Setup!.clientHeight;
+      await expect.poll(
+        () => page.evaluate(() => ((window as unknown as Record<string, HTMLElement | null>).__srv1ChatNode?.scrollTop ?? -1)),
+        { timeout: 5_000 },
+      ).toBeLessThan(srv1MaxScroll - 200);
+      const srv1TargetScroll = await page.evaluate(() => ((window as unknown as Record<string, HTMLElement | null>).__srv1ChatNode?.scrollTop ?? -1));
+      expect(srv1TargetScroll).toBeGreaterThanOrEqual(0);
 
-      // Log measured timing comparison for validation report
-      console.log('SWITCH_BENCHMARK:', JSON.stringify(metrics));
+      // First visit to prewarmed srv-2 tab: measure click -> MSG-FROM-SRV-2-39 visible.
+      const firstVisitStart = Date.now();
+      await page.locator('[data-testid="workspace-tab-server-srv-2::deck_cd_brain"]').click();
+      await page.getByText('MSG-FROM-SRV-2-39').first().waitFor({ state: 'visible', timeout: 5_000 });
+      const firstVisitMs = Date.now() - firstVisitStart;
 
-      expect(metrics.wsCreatedDuringSwitch).toBe(0);
-      expect(metrics.connectingFlashes).toBe(0);
-      expect(Object.keys(metrics.unmounted)).toHaveLength(0);
-      expect(metrics.mounted['mini:deck_cd_brain']).toBe(1);
-      expect(metrics.mounted['server:deck_cd_brain']).toBe(1);
-      expect(metrics.mounted['k1-srv:deck_cd_brain']).toBe(1);
-      expect(metrics.miniState).toEqual({ scrollTop: 240, draft: 'draft-mini' });
-      expect(metrics.serverState).toEqual({ scrollTop: 420, draft: 'draft-server' });
-      expect(metrics.k1State).toEqual({ scrollTop: 120, draft: 'draft-k1' });
-      expect(metrics.sameServerMs).toBeLessThan(50);
-      for (const ms of metrics.crossMs) {
-        expect(ms).toBeLessThan(50);
-      }
+      // Capture real srv-2 ChatView DOM node, type draft, and do a real mouse wheel scroll to a distinct position.
+      const srv2Setup = await page.evaluate(() => {
+        const panes = Array.from(document.querySelectorAll('.session-pane')) as HTMLElement[];
+        const activePane = panes.find((p) => !p.classList.contains('session-pane-inactive'));
+        if (!activePane) return null;
+        const scroller = (activePane.querySelector('.chat-messages, .chat-scroll, [data-chat-scroll]') as HTMLElement | null)
+          ?? Array.from(activePane.querySelectorAll('div')).find((el) => el.scrollHeight > el.clientHeight + 20) as HTMLElement | undefined;
+        const composer = activePane.querySelector('[contenteditable="true"]') as HTMLElement | null;
+        (window as unknown as Record<string, unknown>).__srv2ChatNode = scroller ?? null;
+        (window as unknown as Record<string, unknown>).__srv2PaneNode = activePane;
+        if (composer) {
+          composer.focus();
+          composer.textContent = 'draft-for-srv-2';
+          composer.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+        const rect = scroller?.getBoundingClientRect();
+        return {
+          hasScroller: Boolean(scroller),
+          scrollHeight: scroller?.scrollHeight ?? 0,
+          clientHeight: scroller?.clientHeight ?? 0,
+          cx: rect ? rect.left + rect.width / 2 : 0,
+          cy: rect ? rect.top + rect.height / 2 : 0,
+          hasComposer: Boolean(composer),
+        };
+      });
+      expect(srv2Setup?.hasScroller).toBe(true);
+      expect(srv2Setup?.hasComposer).toBe(true);
+      await page.mouse.move(srv2Setup!.cx, srv2Setup!.cy);
+      await page.mouse.wheel(0, -600);
+      const srv2MaxScroll = srv2Setup!.scrollHeight - srv2Setup!.clientHeight;
+      await expect.poll(
+        () => page.evaluate(() => ((window as unknown as Record<string, HTMLElement | null>).__srv2ChatNode?.scrollTop ?? -1)),
+        { timeout: 5_000 },
+      ).toBeLessThan(srv2MaxScroll - 200);
+      const srv2TargetScroll = await page.evaluate(() => ((window as unknown as Record<string, HTMLElement | null>).__srv2ChatNode?.scrollTop ?? -1));
+      expect(srv2TargetScroll).toBeGreaterThan(0);
+      expect(Math.abs(srv2TargetScroll - srv1TargetScroll)).toBeGreaterThan(100);
+
+      // Snapshot counters right before hot round-trip switches.
+      const ticketsBeforeHot = wsTicketCount;
+      const ws1BeforeHot = wsConnectionsByServer.get('srv-1') ?? 0;
+      const ws2BeforeHot = wsConnectionsByServer.get('srv-2') ?? 0;
+
+      // Hot switch srv-2 -> srv-1 (measure click -> exact original pane node visible with zero remount).
+      const hot1Start = Date.now();
+      await page.locator('[data-testid="workspace-tab-server-srv-1::deck_cd_brain"]').click();
+      await page.waitForFunction(() => {
+        const w = window as unknown as Record<string, HTMLElement | null>;
+        const pane = w.__srv1PaneNode;
+        return Boolean(pane && pane.isConnected && !pane.classList.contains('session-pane-inactive'));
+      }, undefined, { timeout: 5_000 });
+      const hot1Ms = Date.now() - hot1Start;
+
+      const srv1Check = await page.evaluate(() => {
+        const w = window as unknown as Record<string, HTMLElement | null>;
+        const pane = w.__srv1PaneNode;
+        const scroller = w.__srv1ChatNode;
+        const composer = pane?.querySelector('[contenteditable="true"]') as HTMLElement | null;
+        const hasConnectingBanner = Boolean(document.querySelector('.conn-banner, .connecting-overlay, [data-testid="connecting-spinner"]'));
+        return {
+          paneStillActive: Boolean(pane && pane.isConnected && !pane.classList.contains('session-pane-inactive')),
+          scrollerStillConnected: Boolean(scroller && scroller.isConnected),
+          sameScrollerNode: Boolean(pane && scroller && pane.contains(scroller)),
+          scrollTop: scroller?.scrollTop ?? -1,
+          draft: composer?.textContent ?? '',
+          hasConnectingBanner,
+          paneTextHasSrv1: Boolean(pane?.textContent?.includes('FROM-SRV-1-')),
+        };
+      });
+      expect(srv1Check.paneStillActive).toBe(true);
+      expect(srv1Check.scrollerStillConnected).toBe(true);
+      expect(srv1Check.sameScrollerNode).toBe(true);
+      expect(srv1Check.paneTextHasSrv1).toBe(true);
+      expect(Math.abs(srv1Check.scrollTop - srv1TargetScroll)).toBeLessThanOrEqual(2);
+      expect(srv1Check.draft).toContain('draft-for-srv-1');
+      expect(srv1Check.hasConnectingBanner).toBe(false);
+
+      // Hot switch srv-1 -> srv-2 (measure click -> exact original pane node visible with zero remount).
+      const hot2Start = Date.now();
+      await page.locator('[data-testid="workspace-tab-server-srv-2::deck_cd_brain"]').click();
+      await page.waitForFunction(() => {
+        const w = window as unknown as Record<string, HTMLElement | null>;
+        const pane = w.__srv2PaneNode;
+        return Boolean(pane && pane.isConnected && !pane.classList.contains('session-pane-inactive'));
+      }, undefined, { timeout: 5_000 });
+      const hot2Ms = Date.now() - hot2Start;
+
+      const srv2Check = await page.evaluate(() => {
+        const w = window as unknown as Record<string, HTMLElement | null>;
+        const pane = w.__srv2PaneNode;
+        const scroller = w.__srv2ChatNode;
+        const composer = pane?.querySelector('[contenteditable="true"]') as HTMLElement | null;
+        const hasConnectingBanner = Boolean(document.querySelector('.conn-banner, .connecting-overlay, [data-testid="connecting-spinner"]'));
+        return {
+          paneStillActive: Boolean(pane && pane.isConnected && !pane.classList.contains('session-pane-inactive')),
+          scrollerStillConnected: Boolean(scroller && scroller.isConnected),
+          sameScrollerNode: Boolean(pane && scroller && pane.contains(scroller)),
+          scrollTop: scroller?.scrollTop ?? -1,
+          draft: composer?.textContent ?? '',
+          hasConnectingBanner,
+          paneTextHasSrv2: Boolean(pane?.textContent?.includes('FROM-SRV-2-')),
+        };
+      });
+      expect(srv2Check.paneStillActive).toBe(true);
+      expect(srv2Check.scrollerStillConnected).toBe(true);
+      expect(srv2Check.sameScrollerNode).toBe(true);
+      expect(srv2Check.paneTextHasSrv2).toBe(true);
+      expect(Math.abs(srv2Check.scrollTop - srv2TargetScroll)).toBeLessThanOrEqual(2);
+      expect(srv2Check.draft).toContain('draft-for-srv-2');
+      expect(srv2Check.hasConnectingBanner).toBe(false);
+
+      // Zero new ws-tickets and zero new WS handshakes during hot switches.
+      expect(wsTicketCount - ticketsBeforeHot).toBe(0);
+      expect((wsConnectionsByServer.get('srv-1') ?? 0) - ws1BeforeHot).toBe(0);
+      expect((wsConnectionsByServer.get('srv-2') ?? 0) - ws2BeforeHot).toBe(0);
+
+      // Verify identical-catalog transport subscribe/unsubscribe wire isolation across srv-1 / srv-2.
+      const srv1UnsubCount = (wsMessagesByServer.get('srv-1') ?? []).filter((m) => m.type === 'chat.unsubscribe' || (m.type === 'transport.unsubscribe')).length;
+      const srv2SubCount = (wsMessagesByServer.get('srv-2') ?? []).filter((m) => m.type === 'chat.subscribe' || (m.type === 'transport.subscribe')).length;
+      console.log(JSON.stringify({
+        realAppSwitchMetrics: {
+          firstVisitPrewarmedMs: firstVisitMs,
+          hotSwitchToSrv1Ms: hot1Ms,
+          hotSwitchToSrv2Ms: hot2Ms,
+          ticketDeltaOnHot: wsTicketCount - ticketsBeforeHot,
+          ws1DeltaOnHot: (wsConnectionsByServer.get('srv-1') ?? 0) - ws1BeforeHot,
+          ws2DeltaOnHot: (wsConnectionsByServer.get('srv-2') ?? 0) - ws2BeforeHot,
+          srv1UnsubCount,
+          srv2SubCount,
+          srv1ScrollTop: srv1Check.scrollTop,
+          srv2ScrollTop: srv2Check.scrollTop,
+        },
+      }));
     } finally {
-      await browser.close();
+      await browser?.close();
+      wss.close();
+      await new Promise<void>((resolveClose) => httpServer.close(() => resolveClose()));
     }
   });
 });
