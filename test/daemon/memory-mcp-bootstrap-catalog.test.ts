@@ -139,6 +139,9 @@ describe('memory MCP bootstrap catalog', () => {
     const cronCreateSelfContract = MEMORY_MCP_TOOL_CONTRACTS[MEMORY_MCP_TOOL_NAMES.CRON_CREATE_SELF];
     const preCheckContractDesc = (cronCreateSelfContract.inputSchema as { properties?: { preCheck?: { description?: string } } }).properties?.preCheck?.description;
     expect(preCheckContractDesc).toContain('Script-first default for deterministic/structured tasks');
+    expect(preCheckContractDesc).toContain('no triggerOn match skips AI (0 tokens)');
+    expect(preCheckContractDesc).toContain('non-zero exit, timeout, or output rule wakes AI');
+    expect(preCheckContractDesc).not.toMatch(/exit\s+0\s+suppresses/i);
     expect(preCheckContractDesc).toContain('imcodes exec <nodeId> -- <cmd>');
     expect(preCheckContractDesc).toContain('$IMCODES_CRON_CALLBACK_URL');
     expect(preCheckContractDesc).toContain('IMCODES_CRON_CALLBACK_TOKEN');

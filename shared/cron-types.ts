@@ -164,7 +164,7 @@ export const CRON_CONTROL_TRUSTED_SYSTEM_CLAUSE =
 
 /** Permanent script-first scheduling guidance injected into managed session system prompts. */
 export const CRON_SCRIPT_FIRST_SYSTEM_GUIDANCE =
-  'Scheduled tasks: for deterministic, structured, or repeatable work (health/log/metric/file/repo/API checks, sync/backup/cleanup/export, fixed remote cmds), ALWAYS prefer script-first preCheck (cron_create_self/cron_update_self: script + triggerOn). Exit 0 suppresses AI (0 tokens); wake AI only on anomaly via {{exitCode}}, {{stdout}}, {{stderr}}, {{matchedRules}}, {{logFile}} in message; use asyncCallback: true for >15m jobs. On controlled nodes (Host CLI Control or unshared owner host, exec enabled), call `imcodes exec <nodeId> -- <command>` (`imcodes machines --json` to list). Reserve no-preCheck cron for open-ended judgment or pair keepalive.';
+  'Scheduled tasks: for deterministic/structured/repeatable work (health/log/metric/file/repo/API checks, sync/backup/cleanup/export, remote cmds), ALWAYS prefer script-first preCheck (cron_create_self/cron_update_self: script + triggerOn). No triggerOn match skips AI (0 tokens); non-zero exit, timeout, or matched output rule wakes AI with {{exitCode}}, {{stdout}}, {{stderr}}, {{matchedRules}}, {{logFile}}; asyncCallback: true for >15m jobs. On controlled nodes (Host CLI Control or unshared owner host, exec enabled), call `imcodes exec <nodeId> -- <command>` (`imcodes machines --json`). Reserve no-preCheck cron for open-ended judgment or pair keepalive.';
 
 /** Exact v1 registration retained solely for fail-closed, in-place migration. */
 export const LEGACY_CRON_CONTROL_CONTRACT_V1 = {

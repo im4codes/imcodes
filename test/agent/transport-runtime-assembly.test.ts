@@ -139,6 +139,9 @@ describe('buildProviderContextPayload', () => {
       expect(payload.sessionSystemText).toContain('imcodes exec <nodeId> -- <command>');
       expect(payload.sessionSystemText).toContain('asyncCallback: true');
       expect(payload.sessionSystemText).toContain('{{logFile}}');
+      expect(payload.sessionSystemText).toContain('No triggerOn match skips AI (0 tokens)');
+      expect(payload.sessionSystemText).toContain('non-zero exit, timeout, or matched output rule wakes AI');
+      expect(payload.sessionSystemText).not.toMatch(/exit\s+0\s+suppresses/i);
     }
 
     const suppressed = buildProviderContextPayload(makeProvider('full-normalized-context-injection', AGY_SDK_PROVIDER_ID), {
