@@ -2397,6 +2397,7 @@ describe('Qoder SDK readiness and streaming fixtures', () => {
       });
 
       // 2) Standalone CLI only -> default send succeeds and passes pathToQoderCLIExecutable
+      const { expectExpectedLinuxOomWrapperPath } = await import('../helpers/linux-oom-assertions.js');
       process.env.QODERCLI_PATH = standaloneCli;
       sdkMock.state.runtimePresent = false;
       sdkMock.state.workerPresent = false;
@@ -2405,7 +2406,7 @@ describe('Qoder SDK readiness and streaming fixtures', () => {
       sdkMock.state.scripts.push([{ type: 'result', subtype: 'success', result: 'ok-standalone', uuid: 'qd-st-1' }]);
       await pStandalone.send(routeStandalone, 'hello standalone');
       await vi.waitFor(() => expect(sdkMock.state.calls).toHaveLength(1));
-      expect(sdkMock.state.calls[0]?.options.pathToQoderCLIExecutable).toBe(standaloneCli);
+      expectExpectedLinuxOomWrapperPath(sdkMock.state.calls[0]?.options.pathToQoderCLIExecutable, standaloneCli);
       expect(sdkMock.WorkerTransport).not.toHaveBeenCalled();
 
       // 3) Both worker and standalone present -> default uses standalone CLI, explicit useWorkerRuntime=true uses WorkerTransport
@@ -2415,7 +2416,7 @@ describe('Qoder SDK readiness and streaming fixtures', () => {
       sdkMock.state.scripts.push([{ type: 'result', subtype: 'success', result: 'ok-both-default', uuid: 'qd-both-1' }]);
       await pBoth.send(routeDefault, 'default wins standalone');
       await vi.waitFor(() => expect(sdkMock.state.calls).toHaveLength(2));
-      expect(sdkMock.state.calls[1]?.options.pathToQoderCLIExecutable).toBe(standaloneCli);
+      expectExpectedLinuxOomWrapperPath(sdkMock.state.calls[1]?.options.pathToQoderCLIExecutable, standaloneCli);
       expect(sdkMock.WorkerTransport).not.toHaveBeenCalled();
 
       const routeExplicitWorker = await createReadySession(pBoth, { useWorkerRuntime: true });

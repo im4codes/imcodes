@@ -508,17 +508,22 @@ describe('QwenProvider', () => {
 
     await provider.send('sess-1', 'hello');
     const first = lastSpawn();
-    // file may be 'qwen' (Linux/Mac) or node.exe (Windows where qwen is a .cmd shim)
-    expect(first.file === 'qwen' || /node(\.exe)?$/i.test(first.file)).toBe(true);
+    // file may be 'qwen' (Linux/Mac), wrapped via /bin/sh on Linux when qwen exists on PATH, or node.exe (Windows where qwen is a .cmd shim)
+    const { unwrapExpectedLinuxOomSpawn } = await import('../helpers/linux-oom-assertions.js');
+    const unwrappedFirst = process.platform === 'linux' && first.file === '/bin/sh'
+      ? unwrapExpectedLinuxOomSpawn(first.file, first.args)
+      : { executable: first.file, args: first.args };
+    const firstExecBase = unwrappedFirst.executable.split(/[\\/]/).pop() ?? unwrappedFirst.executable;
+    expect(firstExecBase === 'qwen' || /node(\.exe)?$/i.test(unwrappedFirst.executable)).toBe(true);
     expect(first.cwd).toBe('/tmp/project');
-    expect(first.args).toContain('--session-id');
-    const firstSessionId = first.args[first.args.indexOf('--session-id') + 1];
+    expect(unwrappedFirst.args).toContain('--session-id');
+    const firstSessionId = unwrappedFirst.args[unwrappedFirst.args.indexOf('--session-id') + 1];
     expect(firstSessionId).toMatch(UUID_PATTERN);
-    expect(first.args).not.toContain('--resume');
-    expect(first.args).toContain('--append-system-prompt');
-    expect(first.args).toContain('Be concise');
-    expect(first.args).toContain('--model');
-    expect(first.args).toContain('qwen3-coder-plus');
+    expect(unwrappedFirst.args).not.toContain('--resume');
+    expect(unwrappedFirst.args).toContain('--append-system-prompt');
+    expect(unwrappedFirst.args).toContain('Be concise');
+    expect(unwrappedFirst.args).toContain('--model');
+    expect(unwrappedFirst.args).toContain('qwen3-coder-plus');
 
     first.child.stdout.write(`${JSON.stringify({ type: 'system', subtype: 'session_start', session_id: firstSessionId })}\n`);
     first.child.stdout.write(`${JSON.stringify({ type: 'stream_event', event: { type: 'message_start', message: { id: 'msg-1' } } })}\n`);

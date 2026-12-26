@@ -507,6 +507,10 @@
               "none"
             ]
           },
+          "baseCommit": {
+            "type": "string",
+            "minLength": 1
+          },
           "executionPoolHandled": {
             "type": "boolean",
             "description": "Pool check ran."
@@ -3129,6 +3133,10 @@
               "dir",
               "none"
             ]
+          },
+          "baseCommit": {
+            "type": "string",
+            "minLength": 1
           },
           "executionPoolHandled": {
             "type": "boolean",
