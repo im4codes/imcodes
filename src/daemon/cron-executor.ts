@@ -7,6 +7,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { chmod, mkdir, readdir, stat, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join, win32 } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import { CHAT_MESSAGE_ORIGINS, USER_MESSAGE_ORIGIN_FIELDS } from '../../shared/chat-message-origin.js';
 import type {
@@ -418,7 +419,11 @@ export interface CronPreCheckSpawnEnvOptions {
   execPath?: string;
   platform?: NodeJS.Platform;
   pathExists?: (p: string) => boolean;
+  pythonSdkDir?: string;
+  tsSdkPath?: string;
 }
+
+const CRON_EXECUTOR_DIR = dirname(fileURLToPath(import.meta.url));
 
 /**
  * Build a safe spawn environment for cron `preCheck` scripts so `imcodes` CLI
@@ -439,6 +444,9 @@ export function buildCronPreCheckSpawnEnv(
 
   let spawnEnv: NodeJS.ProcessEnv;
   let pathKey = 'PATH';
+  let pythonPathKey = 'PYTHONPATH';
+  let pythonSdkKey = 'IMCODES_PYTHON_SDK';
+  let tsSdkKey = 'IMCODES_TS_SDK';
   let appDataKey = 'APPDATA';
   let imcodesBinKey = 'IMCODES_BIN';
 
@@ -461,6 +469,9 @@ export function buildCronPreCheckSpawnEnv(
       spawnEnv[key] = value;
     }
     pathKey = merged.get('path')?.key ?? 'PATH';
+    pythonPathKey = merged.get('pythonpath')?.key ?? 'PYTHONPATH';
+    pythonSdkKey = merged.get('imcodes_python_sdk')?.key ?? 'IMCODES_PYTHON_SDK';
+    tsSdkKey = merged.get('imcodes_ts_sdk')?.key ?? 'IMCODES_TS_SDK';
     appDataKey = merged.get('appdata')?.key ?? 'APPDATA';
     imcodesBinKey = merged.get('imcodes_bin')?.key ?? 'IMCODES_BIN';
   } else {
@@ -514,6 +525,40 @@ export function buildCronPreCheckSpawnEnv(
   if (pathEntries.length > 0) {
     spawnEnv[pathKey] = pathEntries.join(sep);
   }
+
+  // Auto-inject bundled Python 3.10+ SDK directory into PYTHONPATH and expose
+  // both SDK paths so preCheck scripts can import them with zero installation.
+  const pySdkCandidates = options.pythonSdkDir !== undefined
+    ? (options.pythonSdkDir ? [options.pythonSdkDir] : [])
+    : [
+        pathJoin(CRON_EXECUTOR_DIR, '..', '..', 'sdk', 'python'),
+        pathJoin(CRON_EXECUTOR_DIR, '..', 'sdk', 'python'),
+      ];
+  const resolvedPySdkDir = pySdkCandidates.find((dir) => pathExists(pathJoin(dir, 'imcodes.py'))) ?? '';
+  if (resolvedPySdkDir) {
+    const existingPyPath = spawnEnv[pythonPathKey] ?? '';
+    const pyEntries = existingPyPath.split(sep).map((p) => p.trim()).filter(Boolean);
+    const seenPy = new Set(pyEntries.map(normalizeEntry));
+    if (!seenPy.has(normalizeEntry(resolvedPySdkDir))) {
+      pyEntries.push(resolvedPySdkDir);
+    }
+    spawnEnv[pythonPathKey] = pyEntries.join(sep);
+    if (!spawnEnv[pythonSdkKey]?.trim()) {
+      spawnEnv[pythonSdkKey] = resolvedPySdkDir;
+    }
+  }
+
+  const tsSdkCandidates = options.tsSdkPath !== undefined
+    ? (options.tsSdkPath ? [options.tsSdkPath] : [])
+    : [
+        pathJoin(CRON_EXECUTOR_DIR, '..', 'sdk', 'index.js'),
+        pathJoin(CRON_EXECUTOR_DIR, '..', '..', 'dist', 'src', 'sdk', 'index.js'),
+      ];
+  const resolvedTsSdkPath = tsSdkCandidates.find((candidate) => pathExists(candidate)) ?? '';
+  if (resolvedTsSdkPath && !spawnEnv[tsSdkKey]?.trim()) {
+    spawnEnv[tsSdkKey] = resolvedTsSdkPath;
+  }
+
   return spawnEnv;
 }
 

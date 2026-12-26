@@ -1102,6 +1102,53 @@ describe('daemon cron preCheck async runner, logs, callback & MCP tools', () => 
     );
     expect(posixCase.PATH).toBe('/usr/bin:/opt/node22/bin');
     expect(posixCase.Path).toBe('/custom/non-path-var');
+
+    // Auto-inject Python SDK into PYTHONPATH + IMCODES_PYTHON_SDK / IMCODES_TS_SDK (POSIX)
+    const posixSdk = buildCronPreCheckSpawnEnv(
+      {
+        PATH: '/usr/bin',
+        PYTHONPATH: '/existing/pylib',
+        ownerMachineAuthority: 'secret-owner',
+      },
+      undefined,
+      {
+        platform: 'linux',
+        execPath: '/opt/node22/bin/node',
+        pythonSdkDir: '/opt/imcodes/dist/sdk/python',
+        tsSdkPath: '/opt/imcodes/dist/src/sdk/index.js',
+        pathExists: (p) => (
+          p === '/opt/imcodes/dist/sdk/python/imcodes.py'
+          || p === '/opt/imcodes/dist/src/sdk/index.js'
+        ),
+      },
+    );
+    expect(posixSdk.PYTHONPATH).toBe('/existing/pylib:/opt/imcodes/dist/sdk/python');
+    expect(posixSdk.IMCODES_PYTHON_SDK).toBe('/opt/imcodes/dist/sdk/python');
+    expect(posixSdk.IMCODES_TS_SDK).toBe('/opt/imcodes/dist/src/sdk/index.js');
+    expect(posixSdk.ownerMachineAuthority).toBeUndefined();
+
+    // Windows case-insensitive PYTHONPATH append + deduplication
+    const winSdk = buildCronPreCheckSpawnEnv(
+      {
+        Path: 'C:\\Windows\\System32',
+        PythonPath: 'C:\\PyLibs',
+      },
+      undefined,
+      {
+        platform: 'win32',
+        execPath: 'C:\\Program Files\\nodejs\\node.exe',
+        pythonSdkDir: 'C:\\imcodes\\dist\\sdk\\python',
+        tsSdkPath: 'C:\\imcodes\\dist\\src\\sdk\\index.js',
+        pathExists: (p) => (
+          p === 'C:\\imcodes\\dist\\sdk\\python\\imcodes.py'
+          || p === 'C:\\imcodes\\dist\\src\\sdk\\index.js'
+        ),
+      },
+    );
+    expect(Object.keys(winSdk).filter((k) => k.toLowerCase() === 'pythonpath')).toEqual(['PythonPath']);
+    expect(winSdk.PythonPath).toBe('C:\\PyLibs;C:\\imcodes\\dist\\sdk\\python');
+    expect(winSdk.IMCODES_PYTHON_SDK).toBe('C:\\imcodes\\dist\\sdk\\python');
+    expect(winSdk.IMCODES_TS_SDK).toBe('C:\\imcodes\\dist\\src\\sdk\\index.js');
   });
 
   it('spawns real preCheck child with dirname(process.execPath) in PATH and without ownerMachineAuthority', async () => {
