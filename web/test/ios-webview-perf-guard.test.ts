@@ -827,6 +827,8 @@ describe('iOS WKWebView render & animation isolation guard', () => {
     const cloudDocsCode = stripJsComments(CLOUD_DOCS_PANEL_TSX);
     expect(cloudDocsCode).toContain('useDeferredRetiringItems');
     expect(cloudDocsCode).toContain('cloud-docs-preview-retire-host');
+    expect(cloudDocsCode).toContain('previewStageBindingsRef');
+    expect(officeCode).toContain('controlsHandleRef.current === handle');
 
     const busyBodies = findRuleBodies(blocks, '.tab.busy');
     expect(getDeclarationValues(busyBodies, 'isolation').some((v) => /\bisolate\b/i.test(v))).toBe(true);

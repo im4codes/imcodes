@@ -635,7 +635,41 @@ export function CloudDocsPanel({
   );
   const [previewMode, setPreviewMode] = useState<'view' | 'edit'>(previewInitialMode);
   const [officeControlsState, setOfficeControlsState] = useState<OfficePreviewEmbeddedControlsState | null>(null);
-  const officePreviewControlsRef = useRef<OfficePreviewControlsHandle | null>(null);
+  const activePreviewStageKeyRef = useRef<string | null>(null);
+  const previewStageBindingsRef = useRef<Map<string, {
+    controlsHandleRef: { current: OfficePreviewControlsHandle | null };
+    onModeChange: (nextMode: 'view' | 'edit') => void;
+    onEmbeddedControlsStateChange: (state: OfficePreviewEmbeddedControlsState | null) => void;
+    onOnlyOfficeOpened: (info: { mode: 'view' | 'edit' }) => void;
+  }>>(new Map());
+  const handleOnlyOfficeOpenedRef = useRef<(info: { mode: 'view' | 'edit' }) => void>(() => {});
+  const getActivePreviewControlsHandle = useCallback((): OfficePreviewControlsHandle | null => {
+    const activeKey = activePreviewStageKeyRef.current;
+    if (!activeKey) return null;
+    return previewStageBindingsRef.current.get(activeKey)?.controlsHandleRef.current ?? null;
+  }, []);
+  const getPreviewStageBinding = useCallback((stageKey: string) => {
+    let binding = previewStageBindingsRef.current.get(stageKey);
+    if (!binding) {
+      binding = {
+        controlsHandleRef: { current: null },
+        onModeChange: (nextMode) => {
+          if (activePreviewStageKeyRef.current !== stageKey) return;
+          setPreviewMode(nextMode);
+        },
+        onEmbeddedControlsStateChange: (state) => {
+          if (activePreviewStageKeyRef.current !== stageKey) return;
+          setOfficeControlsState(state);
+        },
+        onOnlyOfficeOpened: (info) => {
+          if (activePreviewStageKeyRef.current !== stageKey) return;
+          handleOnlyOfficeOpenedRef.current(info);
+        },
+      };
+      previewStageBindingsRef.current.set(stageKey, binding);
+    }
+    return binding;
+  }, []);
   const [previewMoreMenuOpen, setPreviewMoreMenuOpen] = useState(false);
   const previewMoreMenuWrapRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
@@ -3273,6 +3307,7 @@ export function CloudDocsPanel({
   };
 
   const showPreview = !isAccountScopeTransitionPending && Boolean(previewTarget);
+  handleOnlyOfficeOpenedRef.current = handleOnlyOfficeOpened;
   const activePreviewItems = showPreview && previewTarget
     ? [{
         key: previewTarget.kind === 'cloud_doc'
@@ -3281,7 +3316,15 @@ export function CloudDocsPanel({
         target: previewTarget,
       }]
     : [];
+  const activeStageKey = activePreviewItems[0]?.key ?? null;
+  activePreviewStageKeyRef.current = activeStageKey;
   const renderedPreviewStages = useDeferredRetiringItems(activePreviewItems, (item) => item.key);
+  const liveStageKeys = new Set(renderedPreviewStages.map((item) => item.key));
+  for (const key of Array.from(previewStageBindingsRef.current.keys())) {
+    if (!liveStageKeys.has(key)) {
+      previewStageBindingsRef.current.delete(key);
+    }
+  }
   const previewStageNodes = renderedPreviewStages.map((item) => {
     if (item.isRetiring) {
       return (
@@ -3296,6 +3339,7 @@ export function CloudDocsPanel({
       );
     }
     const target = item.value.target;
+    const stageBinding = getPreviewStageBinding(item.key);
     return (
       <DeferredRetireSlot
         key={item.key}
@@ -3315,11 +3359,11 @@ export function CloudDocsPanel({
                 readOnly={target.readOnly}
                 initialMode={previewInitialMode}
                 mode={previewMode}
-                onModeChange={setPreviewMode}
+                onModeChange={stageBinding.onModeChange}
                 hideToolbarOnMobile={isMobileViewport}
-                onEmbeddedControlsStateChange={setOfficeControlsState}
-                controlsHandleRef={officePreviewControlsRef}
-                onOnlyOfficeOpened={handleOnlyOfficeOpened}
+                onEmbeddedControlsStateChange={stageBinding.onEmbeddedControlsStateChange}
+                controlsHandleRef={stageBinding.controlsHandleRef}
+                onOnlyOfficeOpened={stageBinding.onOnlyOfficeOpened}
               />
             ) : (
               <OfficePreview
@@ -3332,11 +3376,11 @@ export function CloudDocsPanel({
                 readOnly={target.readOnly}
                 initialMode={previewInitialMode}
                 mode={previewMode}
-                onModeChange={setPreviewMode}
+                onModeChange={stageBinding.onModeChange}
                 hideToolbarOnMobile={isMobileViewport}
-                onEmbeddedControlsStateChange={setOfficeControlsState}
-                controlsHandleRef={officePreviewControlsRef}
-                onOnlyOfficeOpened={handleOnlyOfficeOpened}
+                onEmbeddedControlsStateChange={stageBinding.onEmbeddedControlsStateChange}
+                controlsHandleRef={stageBinding.controlsHandleRef}
+                onOnlyOfficeOpened={stageBinding.onOnlyOfficeOpened}
               />
             )}
           </Suspense>
@@ -3512,7 +3556,7 @@ export function CloudDocsPanel({
                   aria-pressed={officeControlsState.isFullscreen}
                   onClick={() => {
                     setPreviewMoreMenuOpen(false);
-                    officePreviewControlsRef.current?.toggleFullscreen();
+                    getActivePreviewControlsHandle()?.toggleFullscreen();
                   }}
                 >
                   {officeControlsState.isFullscreen ? <FullscreenExitIcon /> : <FullscreenEnterIcon />}
@@ -3572,7 +3616,7 @@ export function CloudDocsPanel({
                             data-testid="cloud-docs-preview-download"
                             onClick={() => {
                               setPreviewMoreMenuOpen(false);
-                              officePreviewControlsRef.current?.triggerDownload?.();
+                              getActivePreviewControlsHandle()?.triggerDownload?.();
                             }}
                           >
                             <DownloadIcon />
@@ -3616,7 +3660,7 @@ export function CloudDocsPanel({
                           data-testid="cloud-docs-preview-local-fallback"
                           onClick={() => {
                             setPreviewMoreMenuOpen(false);
-                            officePreviewControlsRef.current?.fallbackLocal();
+                            getActivePreviewControlsHandle()?.fallbackLocal();
                           }}
                         >
                           <span>{t('office_preview.local_preview', 'Local Preview')}</span>
@@ -3630,7 +3674,7 @@ export function CloudDocsPanel({
                           data-testid="cloud-docs-preview-fullscreen"
                           onClick={() => {
                             setPreviewMoreMenuOpen(false);
-                            officePreviewControlsRef.current?.toggleFullscreen();
+                            getActivePreviewControlsHandle()?.toggleFullscreen();
                           }}
                         >
                           <span>

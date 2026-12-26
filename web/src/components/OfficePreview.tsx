@@ -2192,15 +2192,17 @@ function OnlyOfficeEmbeddedEditor({
   onDownloadRef.current = onDownload;
 
   useEffect(() => {
-    if (controlsHandleRef) {
-      controlsHandleRef.current = {
-        toggleFullscreen: () => onToggleFullscreenRef.current(),
-        fallbackLocal: () => onFallbackLocalRef.current?.(),
-        triggerDownload: () => onDownloadRef.current?.(),
-      };
-    }
+    if (!controlsHandleRef) return;
+    const handle: OfficePreviewControlsHandle = {
+      toggleFullscreen: () => onToggleFullscreenRef.current(),
+      fallbackLocal: () => onFallbackLocalRef.current?.(),
+      triggerDownload: () => onDownloadRef.current?.(),
+    };
+    controlsHandleRef.current = handle;
     return () => {
-      if (controlsHandleRef) controlsHandleRef.current = null;
+      if (controlsHandleRef.current === handle) {
+        controlsHandleRef.current = null;
+      }
     };
   }, [controlsHandleRef]);
 
