@@ -521,6 +521,56 @@ function taskWatchSortRank(task: GlobalTaskSummaryRow): number {
   }
 }
 
+const BASE_COLLATOR: Intl.Collator | null =
+  typeof Intl !== 'undefined' && typeof Intl.Collator === 'function'
+    ? new Intl.Collator(undefined, { sensitivity: 'base' })
+    : null;
+
+function compareTextBase(a: string, b: string): number {
+  if (BASE_COLLATOR) return BASE_COLLATOR.compare(a, b);
+  const al = a.toLowerCase();
+  const bl = b.toLowerCase();
+  return al < bl ? -1 : al > bl ? 1 : 0;
+}
+
+function shallowEqualRecord(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+  const left = a as Record<string, unknown>;
+  const right = b as Record<string, unknown>;
+  const leftKeys = Object.keys(left);
+  if (leftKeys.length !== Object.keys(right).length) return false;
+  for (const key of leftKeys) {
+    if (!(key in right) || left[key] !== right[key]) return false;
+  }
+  return true;
+}
+
+function sameServerRows(a: readonly WatchServerRow[], b: readonly WatchServerRow[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (!shallowEqualRecord(a[i], b[i])) return false;
+  }
+  return true;
+}
+
+function sameSessionMaps(a: ReadonlyMap<string, WatchSessionRow>, b: ReadonlyMap<string, WatchSessionRow>): boolean {
+  if (a.size !== b.size) return false;
+  for (const [key, rowA] of a) {
+    const rowB = b.get(key);
+    if (!rowB || !shallowEqualRecord(rowA, rowB)) return false;
+  }
+  return true;
+}
+
+function sameParentMaps(a: ReadonlyMap<string, string | null>, b: ReadonlyMap<string, string | null>): boolean {
+  if (a.size !== b.size) return false;
+  for (const [key, valA] of a) {
+    if (!b.has(key) || b.get(key) !== valA) return false;
+  }
+  return true;
+}
+
 export class WatchProjectionStore {
   private readonly debounceMs: number;
   private readonly now: () => number;
@@ -547,6 +597,7 @@ export class WatchProjectionStore {
   private proUnlockEpoch = 0;
   private locale = 'en';
   private servers: WatchServerRow[] = [];
+  private prefListCache = new Map<string, { raw: string | null; list: string[]; set: Set<string>; index: Map<string, number> }>();
   private globalTasks: GlobalTaskSummaryRow[] = [];
   private latestBrainTexts: Record<string, GlobalTaskBrainTextEvent> = {};
   private sessionsByName = new Map<string, WatchSessionRow>();
@@ -807,7 +858,9 @@ export class WatchProjectionStore {
     for (const server of servers) {
       dedup.set(server.id, { ...server });
     }
-    this.servers = [...dedup.values()];
+    const nextServers = [...dedup.values()];
+    if (sameServerRows(this.servers, nextServers)) return;
+    this.servers = nextServers;
     this.maybePush();
   }
 
@@ -884,8 +937,14 @@ export class WatchProjectionStore {
   }
 
   updateFromSessionListWithSubs(server: WatchServerRow, sessions: WatchSessionInput[], subs: WatchSubSessionInput[]): void {
+    const prevServers = this.servers;
+    const prevServerId = this.currentServerId;
+    const prevStatus = this.snapshotStatus;
+    const prevSessions = this.sessionsByName;
+    const prevParents = this.parentSessionByName;
     this.upsertServer(server);
     this.currentServerId = server.id;
+    const serverChanged = prevServerId !== server.id || !sameServerRows(prevServers, this.servers);
 
     const nextSessions = new Map<string, WatchSessionRow>();
     const nextParents = new Map<string, string | null>();
@@ -929,9 +988,17 @@ export class WatchProjectionStore {
     this.sessionsByName = nextSessions;
     this.parentSessionByName = nextParents;
     this.resolveParentTitles();
-    if (this.pruneCaches(nextSessions)) hintsChanged = true;
+    const prunedChanged = this.pruneCaches(nextSessions);
+    if (prunedChanged) hintsChanged = true;
     this.snapshotStatus = 'fresh';
     if (hintsChanged) this.notifyLiveActivityHints();
+    const sessionsUnchanged = !serverChanged
+      && prevStatus === 'fresh'
+      && !hintsChanged
+      && this.generatedAt !== 0
+      && sameSessionMaps(prevSessions, this.sessionsByName)
+      && sameParentMaps(prevParents, this.parentSessionByName);
+    if (sessionsUnchanged) return;
     this.refreshSessionSummariesAndNotify();
     this.enqueueAiSummaryEnrichment();
     this.maybePush(this.generatedAt === 0);
@@ -1410,25 +1477,44 @@ export class WatchProjectionStore {
     return this.withQueueProjection(row);
   }
 
-  private buildSessions(): WatchSessionRow[] {
-    const readPrefList = (key: string): string[] => {
+  private readCachedPrefEntry(key: string): { raw: string | null; list: string[]; set: Set<string>; index: Map<string, number> } {
+    let raw: string | null = null;
+    try {
+      raw = localStorage.getItem(key);
+    } catch {
+      raw = null;
+    }
+    const cached = this.prefListCache.get(key);
+    if (cached && cached.raw === raw) {
+      return cached;
+    }
+    let list: string[] = [];
+    if (raw) {
       try {
-        const raw = localStorage.getItem(key);
-        const parsed = raw ? JSON.parse(raw) as unknown : null;
-        const list = Array.isArray(parsed)
+        const parsed = JSON.parse(raw) as unknown;
+        const rawList = Array.isArray(parsed)
           ? parsed
           : parsed && typeof parsed === 'object' && Array.isArray((parsed as { v?: unknown }).v)
             ? (parsed as { v: unknown[] }).v
             : [];
-        return list.filter((item): item is string => typeof item === 'string' && item.length > 0);
+        list = rawList.filter((item): item is string => typeof item === 'string' && item.length > 0);
       } catch {
-        return [];
+        list = [];
       }
+    }
+    const entry = {
+      raw,
+      list,
+      set: new Set(list),
+      index: new Map(list.map((name, idx) => [name, idx])),
     };
+    this.prefListCache.set(key, entry);
+    return entry;
+  }
 
-    const tabOrder = readPrefList('rcc_sync_tab_order');
-    const pinnedSet = new Set(readPrefList('rcc_sync_tab_pinned'));
-    const orderIndex = new Map(tabOrder.map((name, index) => [name, index]));
+  private buildSessions(): WatchSessionRow[] {
+    const orderIndex = this.readCachedPrefEntry('rcc_sync_tab_order').index;
+    const pinnedSet = this.readCachedPrefEntry('rcc_sync_tab_pinned').set;
 
     return [...this.sessionsByName.values()]
       .map((row) => ({ ...row, isPinned: pinnedSet.has(row.sessionName) || undefined }))
@@ -1444,9 +1530,9 @@ export class WatchProjectionStore {
 
         const priorityDiff = STATE_PRIORITY[a.state] - STATE_PRIORITY[b.state];
         if (priorityDiff !== 0) return priorityDiff;
-        const titleDiff = a.title.localeCompare(b.title, undefined, { sensitivity: 'base' });
+        const titleDiff = compareTextBase(a.title, b.title);
         if (titleDiff !== 0) return titleDiff;
-        return a.sessionName.localeCompare(b.sessionName, undefined, { sensitivity: 'base' });
+        return compareTextBase(a.sessionName, b.sessionName);
       })
       .map((row) => this.withSessionAiSummary(row));
   }

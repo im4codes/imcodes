@@ -388,9 +388,24 @@ const DaemonLocalClock = memo(function DaemonLocalClock({
 }) {
   const now = useNowTicker(true);
   const text = useMemo(() => formatLocalDateTime(now), [now]);
+  const isNativeIos = typeof document !== 'undefined'
+    && document.documentElement?.getAttribute('data-native-platform') === 'ios';
+  const [dateText, timeText] = text.includes(' ') ? text.split(' ', 2) : ['', text];
   return (
     <span class={className ? `daemon-local-clock ${className}` : 'daemon-local-clock'} data-testid={testId}>
-      {renderTechClock(text)}
+      {isNativeIos ? (
+        dateText ? (
+          <>
+            <span class="daemon-local-clock-date">{dateText}</span>
+            <span class="daemon-local-clock-space" aria-hidden="true"> </span>
+            <span class="daemon-local-clock-time">{timeText}</span>
+          </>
+        ) : (
+          <span class="daemon-local-clock-time">{timeText}</span>
+        )
+      ) : (
+        renderTechClock(text)
+      )}
     </span>
   );
 });

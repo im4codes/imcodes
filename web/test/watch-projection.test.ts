@@ -2412,4 +2412,58 @@ describe('watch projection store', () => {
       vi.useRealTimers();
     }
   });
+
+  it('memoizes localStorage pref parsing, avoids per-comparison localeCompare, and skips no-op session list flushes', async () => {
+    vi.useFakeTimers();
+    const parseSpy = vi.spyOn(JSON, 'parse');
+    const localeCompareSpy = vi.spyOn(String.prototype, 'localeCompare');
+    const syncSnapshot = vi.fn(async () => {});
+    const store = createWatchProjectionStore({
+      now: () => 10_000,
+      debounceMs: 10,
+      syncSnapshot,
+    });
+    try {
+      localStorage.setItem('rcc_sync_tab_order', JSON.stringify(['deck_b', 'deck_a']));
+      localStorage.setItem('rcc_sync_tab_pinned', JSON.stringify(['deck_c']));
+      const server = { id: 'srv-1', name: 'Main', baseUrl: 'https://srv.example' };
+      const sessions = [
+        { name: 'deck_a', project: 'Alpha', role: 'brain', agentType: 'claude-code', state: 'idle' },
+        { name: 'deck_b', project: 'Beta', role: 'brain', agentType: 'claude-code', state: 'idle' },
+        { name: 'deck_c', project: 'Gamma', role: 'brain', agentType: 'claude-code', state: 'idle' },
+        { name: 'deck_d', project: 'Delta', role: 'brain', agentType: 'claude-code', state: 'idle' },
+      ];
+
+      store.updateFromSessionListWithSubs(server, sessions, []);
+      await vi.advanceTimersByTimeAsync(20);
+      expect(syncSnapshot).toHaveBeenCalledTimes(1);
+      expect(store.getSnapshot().sessions.map((s) => s.sessionName)).toEqual(['deck_c', 'deck_b', 'deck_a', 'deck_d']);
+      expect(localeCompareSpy).not.toHaveBeenCalled();
+
+      // Re-reading snapshot with unchanged localStorage must NOT re-parse JSON
+      parseSpy.mockClear();
+      store.getSnapshot();
+      store.getSnapshot();
+      expect(parseSpy).not.toHaveBeenCalled();
+
+      // Changing localStorage raw string immediately updates sort order
+      localStorage.setItem('rcc_sync_tab_pinned', JSON.stringify(['deck_a']));
+      expect(store.getSnapshot().sessions[0]?.sessionName).toBe('deck_a');
+      expect(parseSpy).toHaveBeenCalled();
+
+      // No-op updateFromSessionListWithSubs & setServers skip redundant flushes
+      syncSnapshot.mockClear();
+      store.updateFromSessionListWithSubs(server, sessions, []);
+      store.setServers([server]);
+      await vi.advanceTimersByTimeAsync(50);
+      expect(syncSnapshot).not.toHaveBeenCalled();
+    } finally {
+      store.dispose();
+      parseSpy.mockRestore();
+      localeCompareSpy.mockRestore();
+      localStorage.removeItem('rcc_sync_tab_order');
+      localStorage.removeItem('rcc_sync_tab_pinned');
+      vi.useRealTimers();
+    }
+  });
 });

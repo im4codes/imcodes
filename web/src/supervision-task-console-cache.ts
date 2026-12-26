@@ -38,10 +38,14 @@ interface CachedProjection {
 }
 
 export const SUPERVISION_TASK_CONSOLE_CACHE_STORAGE_KEY = 'rcc_supervision_console_cache_v1';
+export const SUPERVISION_TASK_CONSOLE_CACHE_PERSIST_DEBOUNCE_MS = 1_500;
 export const MAX_CACHED_AUTHORITIES = 48;
 const projections = new Map<string, CachedProjection>();
 let hydratedFromStorage = false;
 let storageOutOfSync = false;
+let persistTimer: ReturnType<typeof setTimeout> | null = null;
+let persistDirty = false;
+let lifecycleListenersBound = false;
 const clearedAuthorities = new Set<string>();
 const clearedUsers = new Set<string>();
 
@@ -495,6 +499,62 @@ export function readSupervisionTaskConsoleCache(
   return snapshotForCache(cached.state);
 }
 
+function cancelScheduledPersist(): void {
+  if (persistTimer !== null) {
+    clearTimeout(persistTimer);
+    persistTimer = null;
+  }
+  persistDirty = false;
+}
+
+function handlePersistVisibilityChange(): void {
+  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+    flushSupervisionTaskConsoleCachePersist();
+  }
+}
+
+function ensureLifecycleFlushListeners(): void {
+  if (lifecycleListenersBound) return;
+  if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
+  lifecycleListenersBound = true;
+  window.addEventListener('pagehide', flushSupervisionTaskConsoleCachePersist);
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', handlePersistVisibilityChange);
+  }
+}
+
+export function flushSupervisionTaskConsoleCachePersist(): void {
+  if (persistTimer !== null) {
+    clearTimeout(persistTimer);
+    persistTimer = null;
+  }
+  if (!persistDirty) return;
+  persistDirty = false;
+  persistProjections();
+}
+
+export function scheduleSupervisionTaskConsoleCacheWrite(
+  authority: SupervisionTaskConsoleAuthority,
+  state: SupervisionTaskConsoleReducerState,
+  delayMs = SUPERVISION_TASK_CONSOLE_CACHE_PERSIST_DEBOUNCE_MS,
+): void {
+  if (!state.hasAuthoritativeSnapshot) return;
+  hydrateFromStorageOnce();
+  ensureLifecycleFlushListeners();
+  const key = authorityKey(authority);
+  clearedAuthorities.delete(key);
+  projections.set(key, { authority: { ...authority }, state: snapshotForCache(state), accessedAt: Date.now() });
+  evictOldestIfNeeded();
+  persistDirty = true;
+  if (persistTimer !== null) return;
+  persistTimer = setTimeout(() => {
+    persistTimer = null;
+    if (!persistDirty) return;
+    persistDirty = false;
+    persistProjections();
+  }, Math.max(0, delayMs));
+}
+
 export function writeSupervisionTaskConsoleCache(
   authority: SupervisionTaskConsoleAuthority,
   state: SupervisionTaskConsoleReducerState,
@@ -505,12 +565,14 @@ export function writeSupervisionTaskConsoleCache(
   clearedAuthorities.delete(key);
   projections.set(key, { authority: { ...authority }, state: snapshotForCache(state), accessedAt: Date.now() });
   evictOldestIfNeeded();
+  cancelScheduledPersist();
   persistProjections();
 }
 
 export function clearSupervisionTaskConsoleCache(
   authority: SupervisionTaskConsoleAuthority,
 ): void {
+  cancelScheduledPersist();
   hydrateFromStorageOnce();
   const key = authorityKey(authority);
   projections.delete(key);
@@ -524,6 +586,7 @@ export function clearSupervisionTaskConsoleCache(
 }
 
 export function clearSupervisionTaskConsoleCacheForUser(userId: string): void {
+  cancelScheduledPersist();
   hydrateFromStorageOnce();
   for (const [key, entry] of projections) {
     if (entry.authority.userId === userId) {
@@ -541,6 +604,7 @@ export function clearSupervisionTaskConsoleCacheForUser(userId: string): void {
 }
 
 export function clearAllSupervisionTaskConsoleCaches(): void {
+  cancelScheduledPersist();
   hydratedFromStorage = true;
   projections.clear();
   clearedAuthorities.clear();

@@ -1594,6 +1594,7 @@ html.pro-unlocked .controls-auto-dictate-toast.is-enabled .queue-append-success-
   position: relative;
   isolation: isolate;
   overflow: hidden;
+  contain: layout style paint;
   display: inline-flex;
   height: 26px;
   box-sizing: border-box;
@@ -1633,6 +1634,8 @@ html.pro-unlocked .controls-auto-dictate-toast.is-enabled .queue-append-success-
     transparent 87% 100%
   );
   animation: shortcut-btn-auto-orbit 2.15s linear infinite;
+  will-change: transform;
+  contain: strict;
 }
 .shortcut-btn-auto-active::after {
   content: '';
@@ -1647,6 +1650,8 @@ html.pro-unlocked .controls-auto-dictate-toast.is-enabled .queue-append-success-
     var(--shortcut-auto-panel);
   box-shadow: inset 0 0 10px var(--shortcut-auto-glow);
   animation: shortcut-btn-auto-scan 1.7s ease-in-out infinite;
+  will-change: opacity;
+  contain: strict;
 }
 .shortcut-btn-auto-supervised {
   --shortcut-auto-primary: #22d3ee;
@@ -1677,7 +1682,7 @@ html.pro-unlocked .controls-auto-dictate-toast.is-enabled .queue-append-success-
 .shortcut-btn-skills.has-mounted { border-color: rgba(56, 189, 248, 0.58); background: rgba(14, 116, 144, 0.24); color: #e0f2fe; }
 .shortcut-btn-skills:hover:not(:disabled) { color: #e0f2fe; }
 .shortcut-btn-auto-dot { width: 6px; height: 6px; border-radius: 999px; flex-shrink: 0; background: var(--shortcut-auto-primary); box-shadow: 0 0 0 1px rgba(255,255,255,0.08); }
-.shortcut-btn-auto-active .shortcut-btn-auto-dot { box-shadow: 0 0 7px var(--shortcut-auto-primary), 0 0 13px var(--shortcut-auto-secondary); animation: shortcut-btn-auto-dot-pulse 1.05s ease-in-out infinite; }
+.shortcut-btn-auto-active .shortcut-btn-auto-dot { box-shadow: 0 0 7px var(--shortcut-auto-primary), 0 0 13px var(--shortcut-auto-secondary); animation: shortcut-btn-auto-dot-pulse 1.05s ease-in-out infinite; will-change: transform, opacity; contain: layout style paint; }
 @keyframes shortcut-btn-auto-dot-pulse {
   0%, 100% { opacity: 0.72; transform: scale(0.82); }
   50% { opacity: 1; transform: scale(1.2); }
@@ -9667,6 +9672,7 @@ html.pro-unlocked .login-brand-logo {
 .mobile-sidebar-panel { position: absolute; top: 0; left: 0; width: 88%; max-width: calc(360px / var(--imcodes-ui-zoom-shrink, 1)); height: var(--vvh, var(--imcodes-ui-dvh)); overflow: hidden; visibility: hidden; box-shadow: none; padding-left: var(--sal); background: linear-gradient(180deg, rgba(16, 20, 26, 0.98) 0%, rgba(8, 11, 16, 0.99) 100%); border-right: 1px solid rgba(255, 255, 255, 0.11); display: flex; flex-direction: column; transform: translateX(-100%); transition: transform 0.25s cubic-bezier(0.4,0,0.2,1), visibility 0s linear 0.25s; }
 .layout-mobile-expanded .mobile-sidebar-panel { width: min(calc(340px / var(--imcodes-ui-zoom-shrink, 1)), calc(44vw / var(--imcodes-ui-zoom-shrink, 1))); max-width: calc(360px / var(--imcodes-ui-zoom-shrink, 1)); }
 .mobile-sidebar-overlay.open .mobile-sidebar-panel { transform: translateX(0); visibility: visible; box-shadow: 8px 0 28px rgba(0,0,0,0.48); transition: transform 0.25s cubic-bezier(0.4,0,0.2,1), visibility 0s; }
+.mobile-sidebar-overlay:not(.open) .mobile-sidebar-panel * { animation-play-state: paused; }
 .layout-mobile-expanded .mobile-sidebar-overlay.open { background: transparent; pointer-events: none; }
 .layout-mobile-expanded .mobile-sidebar-overlay.open .mobile-sidebar-panel { pointer-events: auto; }
 .layout-mobile-expanded:has(> .mobile-sidebar-overlay.open) > .main { margin-left: min(calc(340px / var(--imcodes-ui-zoom-shrink, 1)), calc(44vw / var(--imcodes-ui-zoom-shrink, 1))); min-width: 0; }
@@ -12302,7 +12308,11 @@ html.pro-unlocked .login-brand-logo {
   line-height: 1;
 }
 .chat-tool-activity-last-name {
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
   color: #cbd5e1;
   font-weight: 600;
   font-size: 10px;

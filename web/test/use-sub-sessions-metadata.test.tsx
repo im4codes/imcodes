@@ -1969,4 +1969,128 @@ describe('queue visibility e2e — queued messages must stay visible until turn 
     expect(pushIdle?.state).toBe('idle');
     expect(typeof pushIdle?.authoritativeIdleAt).toBe('number');
   });
+
+  it('preserves subSessions array identity for no-op sync, created rebroadcasts, and activityGeneration-only ticks while still rejecting older generations', async () => {
+    const { ws, send } = createMockWs();
+    vi.mocked(listSubSessions).mockResolvedValue([
+      {
+        id: 'stable-1',
+        serverId: 'srv-1',
+        type: 'claude-code-sdk',
+        runtimeType: 'transport',
+        providerId: 'claude-code-sdk',
+        providerSessionId: null,
+        shellBin: null,
+        cwd: '/work',
+        label: 'Stable',
+        closedAt: null,
+        createdAt: 1000,
+        updatedAt: 1000,
+        ccSessionId: null,
+        geminiSessionId: null,
+        parentSession: 'deck_proj_brain',
+        description: null,
+        ccPresetId: null,
+      },
+    ]);
+
+    let localCaptured: SubSession[] = [];
+    function LocalHarness() {
+      const { subSessions } = useSubSessions('srv-1', ws, true, 'deck_proj_brain');
+      localCaptured = subSessions;
+      return null;
+    }
+
+    render(<LocalHarness />);
+    await waitFor(() => expect(localCaptured).toHaveLength(1));
+
+    // Seed initial running state with generation 5
+    act(() => send({
+      type: 'subsession.sync',
+      id: 'stable-1',
+      state: 'running',
+      cwd: '/work',
+      label: 'Stable',
+      activityGeneration: { scope: 'session', sessionName: 'deck_sub_stable-1', generation: 5 },
+    }));
+    const refAfterSeed = localCaptured;
+    const seedUpdatedAt = localCaptured[0]!.updatedAt;
+    expect(localCaptured[0]!.state).toBe('running');
+
+    // 1. Exact duplicate subsession.sync returns the exact same array reference
+    act(() => send({
+      type: 'subsession.sync',
+      id: 'stable-1',
+      state: 'running',
+      cwd: '/work',
+      label: 'Stable',
+      activityGeneration: { scope: 'session', sessionName: 'deck_sub_stable-1', generation: 5 },
+    }));
+    expect(localCaptured).toBe(refAfterSeed);
+
+    // 2. activityGeneration-only bump (5 -> 6) with identical visible state keeps the same array reference
+    act(() => send({
+      type: 'timeline.event',
+      event: {
+        type: 'session.state',
+        ts: 5000,
+        sessionId: 'deck_sub_stable-1',
+        payload: {
+          state: 'running',
+          activityGeneration: { scope: 'session', sessionName: 'deck_sub_stable-1', generation: 6 },
+        },
+      },
+    }));
+    expect(localCaptured).toBe(refAfterSeed);
+
+    // 3. Stale frame at generation 5 (older than ref-tracked 6!) is still rejected
+    act(() => send({
+      type: 'subsession.sync',
+      id: 'stable-1',
+      state: 'idle',
+      activityGeneration: { scope: 'session', sessionName: 'deck_sub_stable-1', generation: 5 },
+    }));
+    expect(localCaptured).toBe(refAfterSeed);
+    expect(localCaptured[0]!.state).toBe('running');
+
+    // 4. Identical subsession.created and batch rebroadcast keep same array ref & original updatedAt
+    act(() => send({
+      type: 'subsession.created',
+      id: 'stable-1',
+      sessionName: 'deck_sub_stable-1',
+      sessionType: 'claude-code-sdk',
+      state: 'running',
+      cwd: '/work',
+      label: 'Stable',
+      activityGeneration: { scope: 'session', sessionName: 'deck_sub_stable-1', generation: 6 },
+    }));
+    expect(localCaptured).toBe(refAfterSeed);
+    expect(localCaptured[0]!.updatedAt).toBe(seedUpdatedAt);
+
+    act(() => send({
+      type: 'subsession.created.batch',
+      items: [{
+        id: 'stable-1',
+        sessionName: 'deck_sub_stable-1',
+        sessionType: 'claude-code-sdk',
+        state: 'running',
+        cwd: '/work',
+        label: 'Stable',
+        activityGeneration: { scope: 'session', sessionName: 'deck_sub_stable-1', generation: 7 },
+      }],
+    }));
+    expect(localCaptured).toBe(refAfterSeed);
+
+    // 5. Real state change at generation 8 DOES clone and record the new generation
+    act(() => send({
+      type: 'subsession.sync',
+      id: 'stable-1',
+      state: 'idle',
+      label: 'Renamed',
+      activityGeneration: { scope: 'session', sessionName: 'deck_sub_stable-1', generation: 8 },
+    }));
+    expect(localCaptured).not.toBe(refAfterSeed);
+    expect(localCaptured[0]!.label).toBe('Renamed');
+    expect(localCaptured[0]!.activityGeneration).toEqual({ scope: 'session', sessionName: 'deck_sub_stable-1', generation: 8 });
+  });
 });

@@ -4,11 +4,14 @@ import { SUPERVISION_TASK_STATUS_CONTRACT_VERSION } from '@shared/supervision-co
 import { SUPERVISION_TASK_CONSOLE_SCHEMA_VERSION } from '@shared/supervision-task-console.js';
 import {
   MAX_CACHED_AUTHORITIES,
+  SUPERVISION_TASK_CONSOLE_CACHE_PERSIST_DEBOUNCE_MS,
   SUPERVISION_TASK_CONSOLE_CACHE_STORAGE_KEY,
   clearAllSupervisionTaskConsoleCaches,
   clearSupervisionTaskConsoleCache,
   clearSupervisionTaskConsoleCacheForUser,
+  flushSupervisionTaskConsoleCachePersist,
   readSupervisionTaskConsoleCache,
+  scheduleSupervisionTaskConsoleCacheWrite,
   writeSupervisionTaskConsoleCache,
   type SupervisionTaskConsoleAuthority,
 } from '../src/supervision-task-console-cache.js';
@@ -333,6 +336,59 @@ describe('supervision-task-console-cache', () => {
       expect(readSupervisionTaskConsoleCache(authB)?.tasks.tb?.title).toBe('User B Preserved Task');
     } finally {
       restoreStorage();
+    }
+  });
+
+  it('coalesces scheduled writes into a single localStorage write while keeping memory reads fresh, flushing on hide, and cancelling on clear', () => {
+    vi.useFakeTimers();
+    try {
+      const setItemSpy = vi.spyOn(Storage.prototype, 'setItem');
+      const auth = makeAuthority(31, { userId: 'user-debounce', projectName: 'proj-debounce' });
+
+      scheduleSupervisionTaskConsoleCacheWrite(auth, makeSnapshotState(auth, 't1', 'First'), 1500);
+      scheduleSupervisionTaskConsoleCacheWrite(auth, makeSnapshotState(auth, 't2', 'Second'), 1500);
+      scheduleSupervisionTaskConsoleCacheWrite(auth, makeSnapshotState(auth, 't3', 'Third'), 1500);
+
+      // No synchronous localStorage churn during the burst, while in-memory read is immediately fresh.
+      expect(setItemSpy).not.toHaveBeenCalled();
+      expect(readSupervisionTaskConsoleCache(auth)?.tasks.t3?.title).toBe('Third');
+
+      vi.advanceTimersByTime(1500);
+      expect(setItemSpy).toHaveBeenCalledTimes(1);
+      expect(window.localStorage.getItem(SUPERVISION_TASK_CONSOLE_CACHE_STORAGE_KEY)).toContain('Third');
+
+      // Explicit flush / pagehide / visibilitychange=hidden persist immediately.
+      setItemSpy.mockClear();
+      scheduleSupervisionTaskConsoleCacheWrite(auth, makeSnapshotState(auth, 't4', 'HiddenFlush'), SUPERVISION_TASK_CONSOLE_CACHE_PERSIST_DEBOUNCE_MS);
+      expect(setItemSpy).not.toHaveBeenCalled();
+      window.dispatchEvent(new Event('pagehide'));
+      expect(setItemSpy).toHaveBeenCalledTimes(1);
+      expect(window.localStorage.getItem(SUPERVISION_TASK_CONSOLE_CACHE_STORAGE_KEY)).toContain('HiddenFlush');
+
+      setItemSpy.mockClear();
+      scheduleSupervisionTaskConsoleCacheWrite(auth, makeSnapshotState(auth, 't5', 'ExplicitFlush'), 1500);
+      flushSupervisionTaskConsoleCachePersist();
+      expect(setItemSpy).toHaveBeenCalledTimes(1);
+
+      // Clear MUST cancel any pending debounced write so cleared data never resurrects.
+      setItemSpy.mockClear();
+      scheduleSupervisionTaskConsoleCacheWrite(auth, makeSnapshotState(auth, 't6', 'MustNotResurrect'), 1500);
+      clearSupervisionTaskConsoleCache(auth);
+      vi.advanceTimersByTime(2000);
+      expect(readSupervisionTaskConsoleCache(auth)).toBeNull();
+      expect(window.localStorage.getItem(SUPERVISION_TASK_CONSOLE_CACHE_STORAGE_KEY)).toBeNull();
+
+      scheduleSupervisionTaskConsoleCacheWrite(auth, makeSnapshotState(auth, 't7', 'UserClear'), 1500);
+      clearSupervisionTaskConsoleCacheForUser('user-debounce');
+      vi.advanceTimersByTime(2000);
+      expect(readSupervisionTaskConsoleCache(auth)).toBeNull();
+
+      scheduleSupervisionTaskConsoleCacheWrite(auth, makeSnapshotState(auth, 't8', 'AllClear'), 1500);
+      clearAllSupervisionTaskConsoleCaches();
+      vi.advanceTimersByTime(2000);
+      expect(readSupervisionTaskConsoleCache(auth)).toBeNull();
+    } finally {
+      vi.useRealTimers();
     }
   });
 });

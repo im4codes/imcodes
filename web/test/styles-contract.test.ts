@@ -4662,4 +4662,13 @@ describe('styles.css regression contracts', () => {
     expect(css).toMatch(/\.deliverable-capsule-quote-btn,\s*\.deliverable-capsule-preview-btn\s*\{[^}]*flex:\s*0\s+0\s+auto;/);
     expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.deliverable-capsule-quote-btn,/);
   });
+
+  it('isolates GPU layers on shortcut-btn-auto-active, pauses hidden off-screen mobile sidebar animations, and bounds chat-tool-activity-last-name width without disabling visible animations', () => {
+    expect(cssWithoutComments).toMatch(/\.shortcut-btn-auto\s*\{[^}]*contain:\s*layout\s+style\s+paint/);
+    expect(cssWithoutComments).toMatch(/\.shortcut-btn-auto-active::before\s*\{[^}]*will-change:\s*transform;[^}]*contain:\s*strict/);
+    expect(cssWithoutComments).toMatch(/\.shortcut-btn-auto-active::after\s*\{[^}]*will-change:\s*opacity;[^}]*contain:\s*strict/);
+    expect(cssWithoutComments).toMatch(/\.shortcut-btn-auto-active\s+\.shortcut-btn-auto-dot\s*\{[^}]*will-change:\s*transform,\s*opacity;[^}]*contain:\s*layout\s+style\s+paint/);
+    expect(cssWithoutComments).toMatch(/\.mobile-sidebar-overlay:not\(\.open\)\s+\.mobile-sidebar-panel\s+\*\s*\{\s*animation-play-state:\s*paused;\s*\}/);
+    expect(cssWithoutComments).toMatch(/\.chat-tool-activity-last-name\s*\{[^}]*flex:\s*0\s+1\s+auto;[^}]*min-width:\s*0;[^}]*max-width:\s*100%;[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis/);
+  });
 });

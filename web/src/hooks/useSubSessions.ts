@@ -4,6 +4,7 @@
  */
 import {
   isSessionSwitchSupersededBySync,
+  looselyEqual,
   replaceAtIfChanged,
   type SessionSwitchBaseline,
 } from '../session-state-updates.js';
@@ -209,6 +210,35 @@ export function useSubSessions(
   connectedRef.current = connected;
   const cachedByServerRef = useRef<Map<string, SubSession[]>>(new Map());
   const incognitoByServerRef = useRef<Map<string, SubSession[]>>(new Map());
+  const latestActivityGenerationByIdRef = useRef<Map<string, ActivityGenerationLike>>(new Map());
+  const recordActivityGeneration = useCallback((id: string, nextGen: ActivityGenerationLike | undefined) => {
+    if (nextGen === undefined) return;
+    const prevGen = latestActivityGenerationByIdRef.current.get(id);
+    if (prevGen === undefined || !isOlderActivityGeneration(nextGen, prevGen)) {
+      latestActivityGenerationByIdRef.current.set(id, nextGen);
+    }
+  }, []);
+  const getKnownActivityGeneration = useCallback((id: string, recordGen: ActivityGenerationLike | undefined) => {
+    const refGen = latestActivityGenerationByIdRef.current.get(id);
+    if (refGen === undefined) return recordGen;
+    if (recordGen === undefined) return refGen;
+    return isOlderActivityGeneration(recordGen, refGen) ? refGen : recordGen;
+  }, []);
+  const applySubSessionCandidate = useCallback((
+    prev: SubSession[],
+    idx: number,
+    candidateWithoutGen: SubSession,
+    incomingGen: ActivityGenerationLike | undefined,
+  ): SubSession[] => {
+    const existing = prev[idx]!;
+    recordActivityGeneration(existing.id, incomingGen);
+    if (looselyEqual(existing, candidateWithoutGen)) return prev;
+    const next = prev.slice();
+    next[idx] = incomingGen !== undefined
+      ? { ...candidateWithoutGen, activityGeneration: incomingGen }
+      : candidateWithoutGen;
+    return next;
+  }, [recordActivityGeneration]);
   const hydratedSharedRef = useRef<{ serverId: string; items: SubSession[] } | null>(null);
   const rawSubSessionsSnapshotRef = useRef<SubSession[]>(subSessions);
   rawSubSessionsSnapshotRef.current = subSessions;
@@ -323,6 +353,7 @@ export function useSubSessions(
     if (!serverId) {
       loadGenRef.current += 1;
       loadedServerIdRef.current = null;
+      latestActivityGenerationByIdRef.current.clear();
       setSubSessionsRaw([]);
       setLoadedServerId(null);
       setAuthoritativeHttpScope(null);
@@ -332,6 +363,9 @@ export function useSubSessions(
     if (disableHttpLoad) {
       loadGenRef.current += 1;
       setAuthoritativeHttpScope(null);
+      if (serverChanged) {
+        latestActivityGenerationByIdRef.current.clear();
+      }
       const shared = hydratedSharedRef.current?.serverId === serverId
         ? hydratedSharedRef.current.items
         : null;
@@ -358,6 +392,7 @@ export function useSubSessions(
     }
     const savedIncognito = incognitoByServerRef.current.get(serverId) ?? [];
     if (serverChanged) {
+      latestActivityGenerationByIdRef.current.clear();
       setAuthoritativeHttpScope(null);
       const cached = cachedByServerRef.current.get(serverId);
       if (cached) {
@@ -404,7 +439,12 @@ export function useSubSessions(
               prev,
               incognitoByServerRef.current.get(effectServerId) ?? [],
             ).filter((s) => !loadedIds.has(s.id));
-            return preservedIncognito.length > 0 ? [...loaded, ...preservedIncognito] : loaded;
+            const nextList = preservedIncognito.length > 0 ? [...loaded, ...preservedIncognito] : loaded;
+            const retainedIds = new Set(nextList.map((s) => s.id));
+            for (const id of latestActivityGenerationByIdRef.current.keys()) {
+              if (!retainedIds.has(id)) latestActivityGenerationByIdRef.current.delete(id);
+            }
+            return nextList;
           }, effectServerId, true);
           loadedServerIdRef.current = effectServerId;
           setLoadedServerId(effectServerId);
@@ -511,15 +551,14 @@ export function useSubSessions(
           if (idx === -1) return prev;
           const existing = prev[idx];
           const queueGeneration = 'activityGeneration' in queueEvent ? queueEvent.activityGeneration : undefined;
-          if (isOlderActivityGeneration(queueGeneration, existing.activityGeneration)) return prev;
+          if (isOlderActivityGeneration(queueGeneration, getKnownActivityGeneration(existing.id, existing.activityGeneration))) return prev;
           const transportPendingPatch = buildTransportQueueEventPatch(existing, queueEvent, subSessionName);
-          if (Object.keys(transportPendingPatch).length === 0) return prev;
-          const next = [...prev];
-          next[idx] = {
+          if (Object.keys(transportPendingPatch).length === 0) {
+            recordActivityGeneration(existing.id, queueGeneration as ActivityGenerationLike | undefined);
+            return prev;
+          }
+          const candidate: SubSession = {
             ...existing,
-            ...(queueGeneration !== undefined
-              ? { activityGeneration: queueGeneration as ActivityGenerationLike }
-              : {}),
             ...(queueEvent.type === TRANSPORT_QUEUE_DELIVERY_EVENT_TYPE
               && existing.state === 'queued'
               && (transportPendingPatch.transportPendingMessageEntries?.length ?? existing.transportPendingMessageEntries?.length ?? 0) === 0
@@ -527,7 +566,7 @@ export function useSubSessions(
               : {}),
             ...transportPendingPatch,
           };
-          return next;
+          return applySubSessionCandidate(prev, idx, candidate, queueGeneration as ActivityGenerationLike | undefined);
         });
         return true;
       };
@@ -588,18 +627,16 @@ export function useSubSessions(
               const existingIdx = foundIdx !== undefined && foundIdx !== -1 ? foundIdx : undefined;
               if (existingIdx !== undefined) {
                 const existing = next[existingIdx];
-                if (isOlderActivityGeneration(m.activityGeneration, existing.activityGeneration)) continue;
+                if (isOlderActivityGeneration(m.activityGeneration, getKnownActivityGeneration(existing.id, existing.activityGeneration))) continue;
                 const preserveQuota = isQuotaPreservingSubSessionType(existing.type);
                 const transportPendingPatch = buildTransportPendingSyncPatch(
                   existing,
                   m,
                   existing.sessionName,
                 );
-                ensureClone();
-                next[existingIdx] = {
+                const candidateWithoutMeta: SubSession = {
                   ...existing,
                   ...(isIncog || existing.incognito ? { incognito: true, serverId: currentServerId ?? existing.serverId } : {}),
-                  ...(m.activityGeneration !== undefined && { activityGeneration: m.activityGeneration as ActivityGenerationLike }),
                   ...(m.sessionType ? { type: m.sessionType } : {}),
                   ...(m.runtimeType != null
                     ? { runtimeType: m.runtimeType }
@@ -643,10 +680,18 @@ export function useSubSessions(
                   ...(m.qwenAuthType != null && { qwenAuthType: m.qwenAuthType }),
                   ...(m.qwenAvailableModels != null && { qwenAvailableModels: m.qwenAvailableModels }),
                   ...((m.codexAvailableModels != null || (!preserveQuota && m.codexAvailableModels === null)) ? { codexAvailableModels: m.codexAvailableModels } : {}),
+                };
+                recordActivityGeneration(existing.id, m.activityGeneration as ActivityGenerationLike | undefined);
+                if (looselyEqual(existing, candidateWithoutMeta)) continue;
+                ensureClone();
+                next[existingIdx] = {
+                  ...candidateWithoutMeta,
+                  ...(m.activityGeneration !== undefined ? { activityGeneration: m.activityGeneration as ActivityGenerationLike } : {}),
                   updatedAt: now,
                 };
               } else {
                 const transportPendingPatch = buildTransportPendingSyncPatch({}, m, sessionNameForCreate);
+                recordActivityGeneration(m.id, m.activityGeneration as ActivityGenerationLike | undefined);
                 ensureClone();
                 indexById?.set(m.id, next.length);
                 next.push({
@@ -709,6 +754,7 @@ export function useSubSessions(
           : (rawSession.startsWith('deck_sub_') ? rawSession.slice('deck_sub_'.length) : '');
         if (removedId) {
           const activeServer = serverIdRef.current;
+          latestActivityGenerationByIdRef.current.delete(removedId);
           getPendingIncognitoSet(activeServer)?.delete(removedId);
           forgetIncognitoTimelineSessions(activeServer, rawSession || toSessionName(removedId));
           setSubSessions((prev) => prev.filter((s) => s.id !== removedId));
@@ -754,14 +800,16 @@ export function useSubSessions(
         const m = msg as any;
         if (m.id) {
           getPendingIncognitoSet(serverIdRef.current)?.delete(m.id);
-          setSubSessions((prev) => prev.map((s) => {
-            if (s.id !== m.id) return s;
-            if (isOlderActivityGeneration(m.activityGeneration, s.activityGeneration)) return s;
+          setSubSessions((prev) => {
+            const idx = prev.findIndex((s) => s.id === m.id);
+            if (idx === -1) return prev;
+            const s = prev[idx]!;
+            if (isOlderActivityGeneration(m.activityGeneration, getKnownActivityGeneration(s.id, s.activityGeneration))) return prev;
             const preserveQuota = isQuotaPreservingSubSessionType(s.type);
             const transportPendingPatch = buildTransportPendingSyncPatch(s, m, s.sessionName);
-            return { ...s,
+            const candidate: SubSession = {
+              ...s,
               ...(m.incognito === true || s.incognito ? { incognito: true } : {}),
-              ...(m.activityGeneration !== undefined ? { activityGeneration: m.activityGeneration as ActivityGenerationLike } : {}),
               ...(m.state ? { state: m.state as SubSession['state'] } : {}),
               ...(m.state === 'idle'
                 ? { authoritativeIdleAt: s.authoritativeIdleAt }
@@ -794,7 +842,8 @@ export function useSubSessions(
               } : {}),
               ...transportPendingPatch,
             };
-          }));
+            return applySubSessionCandidate(prev, idx, candidate, m.activityGeneration as ActivityGenerationLike | undefined);
+          });
         }
         return;
       }
@@ -815,9 +864,10 @@ export function useSubSessions(
             const idx = prev.findIndex((s) => s.sessionName === subSessionName);
             if (idx === -1) return prev;
             const existing = prev[idx];
+            const incomingGen = (payload as Record<string, unknown>).activityGeneration as ActivityGenerationLike | undefined;
             if (isOlderActivityGeneration(
-              (payload as Record<string, unknown>).activityGeneration as ActivityGenerationLike,
-              existing.activityGeneration,
+              incomingGen,
+              getKnownActivityGeneration(existing.id, existing.activityGeneration),
             )) return prev;
             if (existing.queueEpoch && queueEpoch && existing.queueEpoch !== queueEpoch) return prev;
             if (existing.queueAuthorityId && queueAuthorityId && existing.queueAuthorityId !== queueAuthorityId) return prev;
@@ -832,31 +882,24 @@ export function useSubSessions(
             if (!nextQueue.changed) {
               if (advancedVersion === (existing.transportPendingMessageVersion ?? undefined)
                 && settledIds.length === (existing.transportPendingSettledMessageIds?.length ?? 0)
-                && settledIds.every((id, index) => id === existing.transportPendingSettledMessageIds?.[index])) return prev;
-              const nextSame = [...prev];
-              nextSame[idx] = {
+                && settledIds.every((id, index) => id === existing.transportPendingSettledMessageIds?.[index])) {
+                recordActivityGeneration(existing.id, incomingGen);
+                return prev;
+              }
+              return applySubSessionCandidate(prev, idx, {
                 ...existing,
                 transportPendingMessageVersion: advancedVersion,
                 transportPendingSettledMessageIds: settledIds,
-                ...((payload as Record<string, unknown>).activityGeneration !== undefined
-                  ? { activityGeneration: (payload as Record<string, unknown>).activityGeneration as ActivityGenerationLike }
-                  : {}),
-              };
-              return nextSame;
+              }, incomingGen);
             }
-            const next = [...prev];
-            next[idx] = {
+            return applySubSessionCandidate(prev, idx, {
               ...existing,
               state: existing.state === 'queued' && nextQueue.messages.length === 0 ? 'running' : existing.state,
               transportPendingMessages: nextQueue.messages,
               transportPendingMessageEntries: nextQueue.entries,
               transportPendingMessageVersion: advancedVersion,
               transportPendingSettledMessageIds: settledIds,
-              ...((payload as Record<string, unknown>).activityGeneration !== undefined
-                ? { activityGeneration: (payload as Record<string, unknown>).activityGeneration as ActivityGenerationLike }
-                : {}),
-            };
-            return next;
+            }, incomingGen);
           });
           return;
         }
@@ -867,13 +910,15 @@ export function useSubSessions(
           setSubSessions((prev) => {
             const idx = prev.findIndex((s) => s.sessionName === subSessionName);
             if (idx === -1) return prev;
+            const existing = prev[idx]!;
+            const incomingGen = (ev.payload as Record<string, unknown>).activityGeneration as ActivityGenerationLike | undefined;
             if (isOlderActivityGeneration(
-              (ev.payload as Record<string, unknown>).activityGeneration as ActivityGenerationLike,
-              prev[idx].activityGeneration,
+              incomingGen,
+              getKnownActivityGeneration(existing.id, existing.activityGeneration),
             )) return prev;
             const nextQueue = removeTransportPendingEntryForUserMessage(
-              prev[idx].transportPendingMessageEntries,
-              prev[idx].transportPendingMessages,
+              existing.transportPendingMessageEntries,
+              existing.transportPendingMessages,
               {
                 clientMessageId: ev.payload.clientMessageId,
                 commandId: ev.payload.commandId,
@@ -881,38 +926,31 @@ export function useSubSessions(
               },
               subSessionName,
             );
-            const advancedVersion = nextTransportQueueVersion(prev[idx].transportPendingMessageVersion ?? undefined, incomingVersion);
+            const advancedVersion = nextTransportQueueVersion(existing.transportPendingMessageVersion ?? undefined, incomingVersion);
             const settledId = typeof ev.payload.clientMessageId === 'string' ? ev.payload.clientMessageId.trim() : '';
             const settledIds = settledId
-              ? [...new Set([...(prev[idx].transportPendingSettledMessageIds ?? []), settledId])].sort()
-              : prev[idx].transportPendingSettledMessageIds;
+              ? [...new Set([...(existing.transportPendingSettledMessageIds ?? []), settledId])].sort()
+              : existing.transportPendingSettledMessageIds;
             if (!nextQueue.changed) {
-              if (advancedVersion === (prev[idx].transportPendingMessageVersion ?? undefined)
-                && settledIds === prev[idx].transportPendingSettledMessageIds) return prev;
-              const nextSame = [...prev];
-              nextSame[idx] = {
-                ...nextSame[idx],
+              if (advancedVersion === (existing.transportPendingMessageVersion ?? undefined)
+                && settledIds === existing.transportPendingSettledMessageIds) {
+                recordActivityGeneration(existing.id, incomingGen);
+                return prev;
+              }
+              return applySubSessionCandidate(prev, idx, {
+                ...existing,
                 transportPendingMessageVersion: advancedVersion,
-                ...((ev.payload as Record<string, unknown>).activityGeneration !== undefined
-                  ? { activityGeneration: (ev.payload as Record<string, unknown>).activityGeneration as ActivityGenerationLike }
-                  : {}),
                 ...(settledIds ? { transportPendingSettledMessageIds: settledIds } : {}),
-              };
-              return nextSame;
+              }, incomingGen);
             }
-            const next = [...prev];
-            next[idx] = {
-              ...next[idx],
-              state: next[idx].state === 'queued' && nextQueue.messages.length === 0 ? 'running' : next[idx].state,
+            return applySubSessionCandidate(prev, idx, {
+              ...existing,
+              state: existing.state === 'queued' && nextQueue.messages.length === 0 ? 'running' : existing.state,
               transportPendingMessages: nextQueue.messages,
               transportPendingMessageEntries: nextQueue.entries,
               transportPendingMessageVersion: advancedVersion,
-              ...((ev.payload as Record<string, unknown>).activityGeneration !== undefined
-                ? { activityGeneration: (ev.payload as Record<string, unknown>).activityGeneration as ActivityGenerationLike }
-                : {}),
               ...(settledIds ? { transportPendingSettledMessageIds: settledIds } : {}),
-            };
-            return next;
+            }, incomingGen);
           });
           return;
         }
@@ -956,28 +994,27 @@ export function useSubSessions(
             ? msg.event.payload as Record<string, unknown>
             : undefined;
           if (isTimelineSessionState) {
+            const incomingGen = statePayload?.activityGeneration as ActivityGenerationLike | undefined;
             const patch = resolveTimelineSessionStatePatch({
               payload: statePayload,
               eventTs: msg.event.ts,
               currentState: prev[idx].state,
               currentAuthoritativeIdleAt: prev[idx].authoritativeIdleAt,
-              currentActivityGeneration: prev[idx].activityGeneration,
+              currentActivityGeneration: getKnownActivityGeneration(prev[idx].id, prev[idx].activityGeneration),
             });
             if (!patch) return prev;
             const transportPendingPatch = buildTransportPendingSyncPatch(prev[idx], statePayload ?? {}, sessionName);
-            return replaceAtIfChanged(prev, idx, {
+            return applySubSessionCandidate(prev, idx, {
               ...prev[idx],
               state: patch.state as SubSession['state'],
               ...(patch.hasAuthoritativeIdleAtPatch
                 ? { authoritativeIdleAt: patch.authoritativeIdleAt }
                 : {}),
-              ...(statePayload?.activityGeneration !== undefined
-                ? { activityGeneration: statePayload.activityGeneration as ActivityGenerationLike }
-                : {}),
               ...transportPendingPatch,
-            });
+            }, incomingGen);
           }
-          if (isOlderActivityGeneration(statePayload?.activityGeneration as ActivityGenerationLike, prev[idx].activityGeneration)) {
+          const incomingGen = statePayload?.activityGeneration as ActivityGenerationLike | undefined;
+          if (isOlderActivityGeneration(incomingGen, getKnownActivityGeneration(prev[idx].id, prev[idx].activityGeneration))) {
             return prev;
           }
           const authoritativeIdleAtPatch = state === 'idle'
@@ -989,14 +1026,11 @@ export function useSubSessions(
             : state === 'running'
               ? { authoritativeIdleAt: undefined }
               : {};
-          return replaceAtIfChanged(prev, idx, {
+          return applySubSessionCandidate(prev, idx, {
             ...prev[idx],
             state: state as SubSession['state'],
             ...authoritativeIdleAtPatch,
-            ...(statePayload?.activityGeneration !== undefined
-              ? { activityGeneration: statePayload.activityGeneration as ActivityGenerationLike }
-              : {}),
-          });
+          }, incomingGen);
         });
         return;
       }
