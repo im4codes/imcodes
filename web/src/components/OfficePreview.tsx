@@ -28,7 +28,7 @@ import { installIframeZoomGuard } from '../cloud-docs-zoom-guard.js';
 import { useCloudDocsZoomGuardRef } from '../hooks/useCloudDocsZoomGuardRef.js';
 import { HTML_PREVIEW_SANDBOX } from '@shared/html-preview.js';
 import { createSafeHtmlPreviewDocument } from '../util/html-safe-preview.js';
-import { useFloatingPanelMinimized } from './FloatingPanel.js';
+import { useFloatingPanelMinimized } from './floating-panel-context.js';
 
 export { loadOnlyOfficeScript };
 export { isMobileOnlyOfficeViewport };

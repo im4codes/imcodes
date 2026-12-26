@@ -3,15 +3,12 @@
  * Used for RepoPage, DiscussionsPage, and other full-page overlays
  * that should behave like floating windows on desktop.
  */
-import { useState, useRef, useCallback, useContext, useEffect } from 'preact/hooks';
-import { createContext, type ComponentChildren } from 'preact';
+import { useState, useRef, useCallback, useEffect } from 'preact/hooks';
+import { type ComponentChildren } from 'preact';
 import { useTranslation } from 'react-i18next';
+import { FloatingPanelMinimizedContext, useFloatingPanelMinimized } from './floating-panel-context.js';
 
-export const FloatingPanelMinimizedContext = createContext(false);
-
-export function useFloatingPanelMinimized(): boolean {
-  return useContext(FloatingPanelMinimizedContext);
-}
+export { FloatingPanelMinimizedContext, useFloatingPanelMinimized };
 import { DesktopWindowMaximizeButton } from './DesktopWindowMaximizeButton.js';
 import {
   clampGeometryFullyIntoWorkspace,

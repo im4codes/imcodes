@@ -121,6 +121,27 @@ describe('FloatingPanel minimize iframe offload & fast resume', () => {
     delete (window as unknown as { DocsAPI?: unknown }).DocsAPI;
   });
 
+  it('re-exports the exact FloatingPanelMinimizedContext and useFloatingPanelMinimized from floating-panel-context and defaults to false outside FloatingPanel', async () => {
+    const floatingPanelMod = await import('../../src/components/FloatingPanel.js');
+    const contextMod = await import('../../src/components/floating-panel-context.js');
+    const { HtmlSafePreview } = await import('../../src/components/HtmlSafePreview.js');
+
+    expect(floatingPanelMod.FloatingPanelMinimizedContext).toBe(contextMod.FloatingPanelMinimizedContext);
+    expect(floatingPanelMod.useFloatingPanelMinimized).toBe(contextMod.useFloatingPanelMinimized);
+
+    let observedMinimized: boolean | undefined;
+    function Probe() {
+      observedMinimized = contextMod.useFloatingPanelMinimized();
+      return null;
+    }
+    render(<Probe />);
+    expect(observedMinimized).toBe(false);
+
+    // Default outside FloatingPanel renders live iframe rather than offloaded placeholder.
+    const view = render(<HtmlSafePreview path="/standalone.html" content="<h1>Standalone</h1>" />);
+    expect(view.container.querySelector('iframe.html-safe-preview-frame')).not.toBeNull();
+  });
+
   it('offloads HtmlSafePreview iframe on minimize and remounts cached srcDoc without re-sanitizing', async () => {
     const { FloatingPanel } = await import('../../src/components/FloatingPanel.js');
     const { HtmlSafePreview } = await import('../../src/components/HtmlSafePreview.js');

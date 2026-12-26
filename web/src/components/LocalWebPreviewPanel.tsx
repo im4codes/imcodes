@@ -19,7 +19,7 @@ import {
   type OpenedLocalTcpTunnel,
 } from '../local-tcp-tunnel.js';
 import { useLocalPreviewInputHistory } from '../hooks/useLocalPreviewInputHistory.js';
-import { useFloatingPanelMinimized } from './FloatingPanel.js';
+import { useFloatingPanelMinimized } from './floating-panel-context.js';
 
 interface Props {
   serverId: string;

@@ -2,7 +2,7 @@ import { HTML_PREVIEW_SANDBOX } from '@shared/html-preview.js';
 import { useMemo } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import { createSafeHtmlPreviewDocument } from '../util/html-safe-preview.js';
-import { useFloatingPanelMinimized } from './FloatingPanel.js';
+import { useFloatingPanelMinimized } from './floating-panel-context.js';
 
 interface HtmlSafePreviewProps {
   path: string;
