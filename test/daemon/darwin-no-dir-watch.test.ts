@@ -514,7 +514,7 @@ describe('Darwin zero directory fs.watch(dir) contract', () => {
       expect(watchState.calls).toEqual([]);
       expect(state.rawChecklistRolloutPath).toBeUndefined();
 
-      // Case 3: restored to regular file -> resolves and binds exactly 1 regular-file watch.
+      // Case 3: restored to regular file -> resolves and attaches 1 regular-file watch.
       rmSync(rolloutPath, { recursive: true, force: true });
       writeFileSync(rolloutPath, codexSessionMetaLine(root));
       expect(await findCodexRolloutPathByUuid(threadId, { codexHome: fakeCodexHome })).toBe(rolloutPath);
@@ -523,6 +523,69 @@ describe('Darwin zero directory fs.watch(dir) contract', () => {
       await vi.waitFor(() => expect(watchState.calls).toHaveLength(1), { timeout: 2000 });
       expect(watchState.calls.filter((c) => c.isDir)).toEqual([]);
       expect(watchState.calls[0].path).toBe(rolloutPath);
+      (provider as any).disarmRolloutAuthorityWatch(state);
+      expect(watchState.closed).toBe(1);
+
+      // Case 4: overlapping async cached-path validation across disarm/re-arm (turn A -> turn B)
+      // must NOT clear turn B's in-flight guard or leak duplicate watchers.
+      const regularFileWatch = await import('../../src/daemon/regular-file-watch.js');
+      const deferredResolvers: Array<(val: any) => void> = [];
+      const statSpy = vi.spyOn(regularFileWatch, 'statRegularFile').mockImplementation(
+        () => new Promise((resolve) => { deferredResolvers.push(resolve); }),
+      );
+      const fakeStat = { dev: 1, ino: 1, size: 10, mtimeMs: Date.now() };
+      watchState.calls = [];
+      watchState.closed = 0;
+
+      state.rawChecklistRolloutPath = rolloutPath;
+      (provider as any).armRolloutAuthorityWatch('sdk-darwin-test', state, 'turn-A');
+      expect(deferredResolvers).toHaveLength(1);
+      (provider as any).disarmRolloutAuthorityWatch(state);
+      (provider as any).armRolloutAuthorityWatch('sdk-darwin-test', state, 'turn-B');
+      expect(deferredResolvers).toHaveLength(2);
+
+      // Release stale turn-A check: must NOT clear turn-B's in-flight guard.
+      deferredResolvers[0](fakeStat);
+      await new Promise((r) => setTimeout(r, 20));
+      expect(state.rolloutAuthorityArmInFlight).toBe(true);
+
+      // Duplicate activity during turn-B must be ignored (still only 2 stat calls).
+      (provider as any).armRolloutAuthorityWatch('sdk-darwin-test', state, 'turn-B');
+      expect(deferredResolvers).toHaveLength(2);
+
+      // Release turn-B check: opens exactly 1 watcher; disarm closes it cleanly (opens === closed === 1).
+      deferredResolvers[1](fakeStat);
+      await vi.waitFor(() => expect(watchState.calls).toHaveLength(1), { timeout: 2000 });
+      expect(state.rolloutAuthorityArmInFlight).toBe(false);
+      (provider as any).disarmRolloutAuthorityWatch(state);
+      expect(watchState.closed).toBe(1);
+
+      // Case 5: session state replaced under same sessionId and same turnId while arm is in flight.
+      watchState.calls = [];
+      watchState.closed = 0;
+      const oldStateCallsStart = deferredResolvers.length;
+      (provider as any).armRolloutAuthorityWatch('sdk-darwin-test', state, 'same-turn');
+      expect(deferredResolvers).toHaveLength(oldStateCallsStart + 1);
+      const replacementState: any = {
+        ...state,
+        rawChecklistRolloutPath: rolloutPath,
+        rolloutAuthorityWatcher: undefined,
+        rolloutAuthorityWatchPath: undefined,
+        rolloutAuthorityTurnId: undefined,
+        rolloutAuthorityArmInFlight: false,
+        rolloutAuthorityArmToken: undefined,
+      };
+      (provider as any).sessions.set('sdk-darwin-test', replacementState);
+      (provider as any).armRolloutAuthorityWatch('sdk-darwin-test', replacementState, 'same-turn');
+      expect(deferredResolvers).toHaveLength(oldStateCallsStart + 2);
+      deferredResolvers[oldStateCallsStart](fakeStat);
+      await new Promise((r) => setTimeout(r, 20));
+      expect(replacementState.rolloutAuthorityArmInFlight).toBe(true);
+      deferredResolvers[oldStateCallsStart + 1](fakeStat);
+      await vi.waitFor(() => expect(watchState.calls).toHaveLength(1), { timeout: 2000 });
+      (provider as any).disarmRolloutAuthorityWatch(replacementState);
+      expect(watchState.closed).toBe(1);
+      statSpy.mockRestore();
     } finally {
       (provider as any).disarmRolloutAuthorityWatch(state);
     }

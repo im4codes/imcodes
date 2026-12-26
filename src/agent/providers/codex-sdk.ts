@@ -1293,6 +1293,8 @@ interface CodexSdkSessionState {
   rolloutAuthorityDebounce?: ReturnType<typeof setTimeout>;
   /** Guards the async path-resolution while (re)arming the authority watcher. */
   rolloutAuthorityArmInFlight?: boolean;
+  /** Monotonic generation token invalidating stale async arm tasks on disarm/re-arm. */
+  rolloutAuthorityArmToken?: number;
   childSubagentRolloutStartedAt: number;
   childSubagentRolloutSeenIds: Set<string>;
   childSubagentRolloutCompletedIds: Set<string>;
@@ -5772,8 +5774,18 @@ export class CodexSdkProvider implements TransportProvider {
     if (state.rolloutAuthorityArmInFlight && state.rolloutAuthorityTurnId === turnId) return;
     // New turn (or first arm): tear down any prior watcher and re-target.
     this.disarmRolloutAuthorityWatch(state);
+    const armToken = (state.rolloutAuthorityArmToken ?? 0) + 1;
+    state.rolloutAuthorityArmToken = armToken;
     state.rolloutAuthorityTurnId = turnId;
     state.rolloutAuthorityArmInFlight = true;
+    const isCurrentArm = (candidate: CodexSdkSessionState | undefined): candidate is CodexSdkSessionState => (
+      Boolean(
+        candidate
+        && candidate === state
+        && candidate.rolloutAuthorityTurnId === turnId
+        && candidate.rolloutAuthorityArmToken === armToken,
+      )
+    );
     void (async () => {
       try {
         const providerEnv = (this.config?.env as Record<string, string> | undefined) ?? {};
@@ -5782,7 +5794,7 @@ export class CodexSdkProvider implements TransportProvider {
         if (rolloutPath) {
           const cachedStat = await statRegularFile(rolloutPath);
           const afterCacheCheck = this.sessions.get(sessionId);
-          if (!afterCacheCheck || afterCacheCheck.rolloutAuthorityTurnId !== turnId) return;
+          if (!isCurrentArm(afterCacheCheck)) return;
           if (!cachedStat) {
             // Cached path is gone or non-regular (e.g. replaced with a directory): clear cache and re-resolve.
             if (afterCacheCheck.rawChecklistRolloutPath === rolloutPath) {
@@ -5794,11 +5806,11 @@ export class CodexSdkProvider implements TransportProvider {
         if (!rolloutPath) {
           rolloutPath = await findCodexRolloutPathByUuid(state.threadId!, { env });
           const afterResolve = this.sessions.get(sessionId);
-          if (!afterResolve || afterResolve.rolloutAuthorityTurnId !== turnId) return;
+          if (!isCurrentArm(afterResolve)) return;
           if (!rolloutPath) return;
           const resolvedStat = await statRegularFile(rolloutPath);
           const afterStat = this.sessions.get(sessionId);
-          if (!afterStat || afterStat.rolloutAuthorityTurnId !== turnId) return;
+          if (!isCurrentArm(afterStat)) return;
           if (!resolvedStat) {
             if (afterStat.rawChecklistRolloutPath === rolloutPath) {
               afterStat.rawChecklistRolloutPath = undefined;
@@ -5807,8 +5819,8 @@ export class CodexSdkProvider implements TransportProvider {
           }
         }
         const latest = this.sessions.get(sessionId);
-        // Turn rolled over or session gone while resolving the path.
-        if (!latest || latest.rolloutAuthorityTurnId !== turnId) return;
+        // Turn rolled over or session replaced/gone while resolving the path.
+        if (!isCurrentArm(latest)) return;
         latest.rawChecklistRolloutPath = rolloutPath;
         let watcher: FSWatcher;
         try {
@@ -5820,7 +5832,7 @@ export class CodexSdkProvider implements TransportProvider {
           return;
         }
         const cur = this.sessions.get(sessionId);
-        if (!cur || cur.rolloutAuthorityTurnId !== turnId) {
+        if (!isCurrentArm(cur)) {
           try { watcher.close(); } catch { /* ignore */ }
           return;
         }
@@ -5831,7 +5843,9 @@ export class CodexSdkProvider implements TransportProvider {
         this.scheduleRolloutAuthorityCheck(sessionId, 0);
       } finally {
         const s = this.sessions.get(sessionId);
-        if (s) s.rolloutAuthorityArmInFlight = false;
+        if (s === state && s.rolloutAuthorityArmToken === armToken) {
+          s.rolloutAuthorityArmInFlight = false;
+        }
       }
     })();
   }
@@ -5931,6 +5945,8 @@ export class CodexSdkProvider implements TransportProvider {
     }
     state.rolloutAuthorityWatchPath = undefined;
     state.rolloutAuthorityTurnId = undefined;
+    state.rolloutAuthorityArmInFlight = false;
+    state.rolloutAuthorityArmToken = (state.rolloutAuthorityArmToken ?? 0) + 1;
   }
 
   private clearChildSubagentRolloutPollTimer(state: CodexSdkSessionState): void {
