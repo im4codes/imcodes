@@ -316,6 +316,7 @@ describe('memory MCP shared contracts', () => {
   });
 
   it('provides operational tool and parameter descriptions without secret/doc leakage', () => {
+    const secretOrDocLeakPattern = /IMCODES_(?!CRON_|TS_SDK\b)|server token|api key|docs\/mcp|namespace json/i;
     for (const name of MEMORY_MCP_TOOL_NAME_LIST) {
       const contract = MEMORY_MCP_TOOL_CONTRACTS[name];
       expect(contract.description.trim()).not.toEqual('');
@@ -325,8 +326,11 @@ describe('memory MCP shared contracts', () => {
         expect((schema as { description?: string }).description?.trim()).not.toEqual('');
       }
       const allDescriptions = [contract.description, ...collectDescriptions(contract.inputSchema)].join('\n');
-      expect(allDescriptions).not.toMatch(/IMCODES_(?!CRON_)|server token|api key|docs\/mcp|namespace json/i);
+      expect(allDescriptions).not.toMatch(secretOrDocLeakPattern);
     }
+    expect('$IMCODES_TS_SDK').not.toMatch(secretOrDocLeakPattern);
+    expect('$IMCODES_TS_SDK_TOKEN').toMatch(secretOrDocLeakPattern);
+    expect('$IMCODES_API_KEY').toMatch(secretOrDocLeakPattern);
   });
 
   it('tells the model an ambiguous ref is bounded and that empty sources is not "no memory"', () => {

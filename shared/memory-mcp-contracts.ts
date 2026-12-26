@@ -633,7 +633,7 @@ const SEND_MESSAGE_INPUT_SCHEMA = objectSchema({
   },
 }, ['message']);
 
-const CRON_PRECHECK_GUIDE = 'Script-first default for deterministic/structured tasks (checks, sync, cleanup, API, or `imcodes exec <nodeId> -- <cmd>`, `machines|file|port-forward|rcu`; Py `from imcodes import Imcodes`/TS `imcodes/sdk`): no triggerOn match skips AI (0 tokens); non-zero exit, timeout, or output rule wakes AI. {script,cwd?,timeoutMs?:1000..900000(60000),asyncCallback?,callbackTimeoutMs?:60000..86400000(7200000),triggerOn:{nonZeroExit?:true,exitCodes?,timeout?:true,nonEmptyOutput?:false,outputContains?,outputRegex?}}. Tokens: {{exitCode}},{{stdout}},{{stderr}},{{matchedRules}},{{logFile}}(512KB). asyncCallback: POSTs result to $IMCODES_CRON_CALLBACK_URL (Bearer $IMCODES_CRON_CALLBACK_TOKEN). Owner-only.';
+const CRON_PRECHECK_GUIDE = 'Script-first default for deterministic/structured tasks (checks, sync, cleanup, API, or `imcodes exec <nodeId> -- <cmd>`, `machines|file|port-forward|rcu`; Py `from imcodes import Imcodes`/TS `imcodes/sdk` (`$IMCODES_TS_SDK`)): no triggerOn match skips AI (0 tokens); non-zero exit, timeout, or output rule wakes AI. {script,cwd?,timeoutMs?:1000..900000(60000),asyncCallback?,callbackTimeoutMs?:60000..86400000(7200000),triggerOn:{nonZeroExit?:true,exitCodes?,timeout?:true,nonEmptyOutput?:false,outputContains?,outputRegex?}}. Tokens: {{exitCode}},{{stdout}},{{stderr}},{{matchedRules}},{{logFile}}(512KB). asyncCallback: POSTs result to $IMCODES_CRON_CALLBACK_URL (Bearer $IMCODES_CRON_CALLBACK_TOKEN). Owner-only.';
 
 const CRON_PRECHECK_INPUT_SCHEMA = objectSchema({
   script: stringSchema('Local shell (POSIX /bin/sh -lc) or PowerShell check command (owner-only).'),

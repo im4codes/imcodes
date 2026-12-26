@@ -1275,7 +1275,7 @@
             "properties": {
               "script": {
                 "type": "string",
-                "description": "Shell/PowerShell script (may call imcodes exec <nodeId> -- <cmd>, file, port-forward, rcu, or Python from imcodes import Imcodes)."
+                "description": "Shell/PowerShell script (may call imcodes exec <nodeId> -- <cmd>, file, port-forward, rcu, Python from imcodes import Imcodes, or TS $IMCODES_TS_SDK)."
               },
               "cwd": {
                 "type": "string"
@@ -4472,7 +4472,7 @@
             "properties": {
               "script": {
                 "type": "string",
-                "description": "Shell/PowerShell script (may call imcodes exec <nodeId> -- <cmd>, file, port-forward, rcu, or Python from imcodes import Imcodes)."
+                "description": "Shell/PowerShell script (may call imcodes exec <nodeId> -- <cmd>, file, port-forward, rcu, Python from imcodes import Imcodes, or TS $IMCODES_TS_SDK)."
               },
               "cwd": {
                 "type": "string"

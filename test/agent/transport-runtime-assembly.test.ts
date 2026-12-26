@@ -137,7 +137,10 @@ describe('buildProviderContextPayload', () => {
       });
       expect(payload.sessionSystemText).toContain(CRON_SCRIPT_FIRST_SYSTEM_GUIDANCE);
       expect(payload.sessionSystemText).toContain('`machines --json`');
-      expect(payload.sessionSystemText).toContain('`exec <nodeId> [--shell] [--timeout <ms>] [--stdin] [--json] -- <cmd>`');
+      expect(payload.sessionSystemText).toContain('`exec <nodeId> [--shell <shell>] [--timeout <ms>] [--json] (--stdin | -- <cmd>)`');
+      expect(payload.sessionSystemText).not.toContain('[--stdin] [--json] -- <cmd>');
+      expect(payload.sessionSystemText).not.toContain('[--stdin] -- <cmd>');
+      expect(payload.sessionSystemText).not.toContain('[--shell] ');
       expect(payload.sessionSystemText).toContain('(exit/124/125/1)');
       expect(payload.sessionSystemText).toContain('`file send|fetch`');
       expect(payload.sessionSystemText).toContain('`port-forward open|list|close`');

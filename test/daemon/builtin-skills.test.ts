@@ -264,11 +264,12 @@ describe('ensureDefaultBuiltinSkills', () => {
       'collab_send',
       'send_im_message',
       'imcodes machines',
-      'imcodes exec <nodeId>',
+      'imcodes exec <nodeId> [--shell <shell>] [--timeout <ms>] [--json] (--stdin | -- <cmd>)',
       'imcodes file send',
       'imcodes file fetch',
       'imcodes port-forward open',
       'imcodes rcu <nodeId> <tool>',
+      'shell_session1 (--stdin | -- <cmd>)',
       'imcodes computer-use',
       '$IMCODES_BIN',
       'from imcodes import Imcodes',
@@ -287,6 +288,8 @@ describe('ensureDefaultBuiltinSkills', () => {
     }
     expect(remoteRaw).not.toContain('win32');
     expect(remoteRaw).not.toContain('darwin');
+    expect(remoteRaw).not.toContain('[--stdin] -- <cmd>');
+    expect(remoteRaw).not.toContain('[--stdin] [--json] -- <cmd>');
     expect(remoteRaw).toMatch(/never.*silently download/i);
     expect(remoteRaw).toContain('UAC');
     expect(remoteRaw).toContain('Gatekeeper');

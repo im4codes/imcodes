@@ -128,6 +128,7 @@ describe('memory MCP bootstrap catalog', () => {
     expect(cronCreateSelfCatalog?.inputSchema?.properties?.preCheck?.description).toContain('deterministic/structured');
     expect(cronCreateSelfCatalog?.inputSchema?.properties?.preCheck?.properties?.script?.description).toContain('imcodes exec <nodeId> -- <cmd>');
     expect(cronCreateSelfCatalog?.inputSchema?.properties?.preCheck?.properties?.script?.description).toContain('from imcodes import Imcodes');
+    expect(cronCreateSelfCatalog?.inputSchema?.properties?.preCheck?.properties?.script?.description).toContain('$IMCODES_TS_SDK');
     const findStatic = (name: string) => catalog.static_full.find((entry) => entry.name === name) as { description?: string } | undefined;
     expect(findStatic(MEMORY_MCP_TOOL_NAMES.LIST_MACHINES)?.description).toContain('`imcodes machines --json`');
     expect(findStatic(MEMORY_MCP_TOOL_NAMES.EXEC_REMOTE)?.description).toContain('`imcodes exec <nodeId> -- <cmd>`');
@@ -155,6 +156,8 @@ describe('memory MCP bootstrap catalog', () => {
     expect(preCheckContractDesc).toContain('non-zero exit, timeout, or output rule wakes AI');
     expect(preCheckContractDesc).not.toMatch(/exit\s+0\s+suppresses/i);
     expect(preCheckContractDesc).toContain('imcodes exec <nodeId> -- <cmd>');
+    expect(preCheckContractDesc).toContain('imcodes/sdk');
+    expect(preCheckContractDesc).toContain('$IMCODES_TS_SDK');
     expect(preCheckContractDesc).toContain('$IMCODES_CRON_CALLBACK_URL');
     expect(preCheckContractDesc).toContain('IMCODES_CRON_CALLBACK_TOKEN');
     expect(preCheckContractDesc).toContain('{{logFile}}');
