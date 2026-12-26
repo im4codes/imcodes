@@ -4866,4 +4866,65 @@ describe('styles.css regression contracts', () => {
       await browser.close();
     }
   });
+
+  it('keeps daemon-stats-inline text unclipped and toolbar buttons in-bounds across mobile/desktop widths', async () => {
+    const browserType = (require('playwright') as typeof import('playwright')).chromium;
+    if (!existsSync(browserType.executablePath())) {
+      return;
+    }
+
+    const mobileFullHtml = '<button type="button" class="subcard-toolbar-btn"><span>▲</span><span class="subcard-toolbar-folded-count" style="margin-left:3px;font-size:10px;font-weight:700;">3</span></button><button type="button" class="subcard-toolbar-btn">Team ▾</button><button type="button" class="daemon-stats-inline daemon-stats-inline-tech daemon-stats-compact daemon-stats-trigger daemon-stats-mobile"><span class="daemon-connection-status daemon-connection-status-direct"></span><span class="daemon-stat-version daemon-stat-version-chip">11.1</span><span class="daemon-stat-cpu">⚙️42%</span> <span class="daemon-stat-mem">🧠12.4/32.0G</span> <span class="daemon-stat-load">≡1.2</span> <span class="daemon-stat-embed">●</span></button><button type="button" class="subcard-toolbar-add">+</button><button type="button" class="subcard-toolbar-btn subcard-toolbar-btn-discussions"><span>👥</span></button><button type="button" class="subcard-toolbar-btn" style="margin-left:4px;font-size:11px;"><span>🗂️</span></button><button type="button" class="subcard-toolbar-btn" style="position:relative;overflow:visible;margin-left:4px;font-size:11px;"><span>⏰</span></button>';
+    const mobileInlineHtml = '<button type="button" class="subcard-toolbar-btn"><span>▲</span></button><button type="button" class="daemon-stats-inline daemon-stats-inline-tech daemon-stats-compact daemon-stats-trigger daemon-stats-mobile"><span class="daemon-connection-status daemon-connection-status-direct"></span><span class="daemon-stat-version daemon-stat-version-chip">11.1</span><span class="daemon-stat-cpu">⚙️42%</span> <span class="daemon-stat-mem">🧠12.4/32.0G</span> <span class="daemon-stat-load">≡1.2</span> <span class="daemon-stat-embed">●</span></button><span class="subcard-mobile-footer-status subcard-mobile-footer-status-inline">OK</span><button type="button" class="subcard-toolbar-add">+</button><button type="button" class="subcard-toolbar-btn subcard-toolbar-btn-discussions"><span>👥</span></button><button type="button" class="subcard-toolbar-btn" style="margin-left:4px;font-size:11px;"><span>🗂️</span></button><button type="button" class="subcard-toolbar-btn" style="position:relative;overflow:visible;margin-left:4px;font-size:11px;"><span>⏰</span></button>';
+    const desktopFullHtml = '<button type="button" class="subcard-toolbar-btn">▼</button><button type="button" class="subcard-toolbar-btn">Team ▾</button><button type="button" class="subcard-toolbar-btn">⊞</button><button type="button" class="subcard-toolbar-btn">⚙</button><span class="subcard-toolbar-label">3 subs</span><button type="button" class="subcard-toolbar-btn subsession-desktop-layout-toggle"><span>⇅</span></button><button type="button" class="daemon-stats-inline daemon-stats-inline-tech daemon-stats-trigger"><span class="daemon-connection-status daemon-connection-status-direct"></span><span class="daemon-stat-version">v2026.11.1</span><span class="daemon-stat-sep"> · </span><span class="daemon-stat-cpu">CPU 42%</span><span class="daemon-stat-sep"> · </span><span class="daemon-stat-mem">Mem 12.4G</span><span class="daemon-stat-sep"> · </span><span class="daemon-stat-load">Load 1.2</span><span class="daemon-stat-sep"> · </span><span class="daemon-stat-disk">/ 45%</span><span class="daemon-stat-sep"> · </span><span class="daemon-stat-embed">●</span><span class="daemon-stat-sep"> · </span><span class="daemon-stat-uptime">5d 12h</span><span class="daemon-stat-sep"> · </span><span class="daemon-local-clock">12-26 18:35:00</span></button><button type="button" class="subcard-toolbar-add subcard-toolbar-add-desktop">+ Sub</button><button type="button" class="subcard-toolbar-btn subcard-toolbar-btn-discussions subcard-toolbar-btn-labeled"><span>👥</span><span class="subcard-toolbar-btn-label">Team</span></button><button type="button" class="subcard-toolbar-btn subcard-toolbar-btn-labeled" style="margin-left:4px;font-size:11px;"><span>🗂️</span><span class="subcard-toolbar-btn-label">Repo</span></button><button type="button" class="subcard-toolbar-btn subcard-toolbar-btn-labeled" style="position:relative;overflow:visible;margin-left:4px;font-size:11px;"><span>⏰</span><span class="subcard-toolbar-btn-label">Cron</span></button>';
+    const desktopCompactHtml = '<button type="button" class="subcard-toolbar-btn">▲</button><button type="button" class="subcard-toolbar-btn">Team ▾</button><button type="button" class="subcard-toolbar-btn subsession-desktop-layout-toggle"><span>⇅</span></button><button type="button" class="daemon-stats-inline daemon-stats-inline-tech daemon-stats-compact daemon-stats-trigger"><span class="daemon-connection-status daemon-connection-status-direct"></span><span class="daemon-stat-version">v2026.11.1 </span><span class="daemon-stat-cpu">⚙️42%</span> <span class="daemon-stat-mem">🧠12.4/32.0G</span> <span class="daemon-stat-load">≡1.2</span> <span class="daemon-stat-disk">/ 45%</span> <span class="daemon-stat-embed">●</span> <span class="daemon-local-clock">12-26 18:35:00</span></button><button type="button" class="subcard-toolbar-add subcard-toolbar-add-desktop">+ Sub</button><button type="button" class="subcard-toolbar-btn subcard-toolbar-btn-discussions subcard-toolbar-btn-labeled"><span>👥</span><span class="subcard-toolbar-btn-label">Team</span></button><button type="button" class="subcard-toolbar-btn subcard-toolbar-btn-labeled" style="margin-left:4px;font-size:11px;"><span>🗂️</span><span class="subcard-toolbar-btn-label">Repo</span></button><button type="button" class="subcard-toolbar-btn subcard-toolbar-btn-labeled" style="position:relative;overflow:visible;margin-left:4px;font-size:11px;"><span>⏰</span><span class="subcard-toolbar-btn-label">Cron</span></button>';
+
+    const scenarios = [
+      ...[320, 360, 390, 421, 430, 431, 440].map((w) => ({ name: `mobile-${w}-full`, w, barCls: 'subcard-bar subcard-bar-mobile', html: mobileFullHtml })),
+      ...[320, 350, 360, 380, 381, 390, 440].map((w) => ({ name: `mobile-${w}-inline-footer`, w, barCls: 'subcard-bar subcard-bar-mobile subcard-bar-mobile-inline-footer', html: mobileInlineHtml })),
+      ...[1024, 1260, 1280, 1440].map((w) => ({ name: `desktop-${w}-full`, w, barCls: 'subcard-bar', html: desktopFullHtml })),
+      { name: 'desktop-768-compact', w: 768, barCls: 'subcard-bar', html: desktopCompactHtml },
+    ];
+
+    const browser = await browserType.launch({ headless: true });
+    try {
+      const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+      for (const sc of scenarios) {
+        await page.setViewportSize({ width: sc.w, height: 800 });
+        await page.setContent(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>${css}</style></head><body style="margin:0;background:#080d16;"><div class="layout" style="width:100%;max-width:100vw;overflow:hidden;"><div class="${sc.barCls}" style="width:100%;box-sizing:border-box;"><div class="subcard-toolbar" style="width:100%;box-sizing:border-box;">${sc.html}</div></div></div></body></html>`);
+        const r = await page.evaluate(() => {
+          const tb = document.querySelector('.subcard-toolbar') as HTMLElement;
+          const stats = document.querySelector('.daemon-stats-inline') as HTMLElement;
+          const sRect = stats.getBoundingClientRect();
+          const cs = getComputedStyle(stats);
+          const padR = parseFloat(cs.paddingRight) + parseFloat(cs.borderRightWidth);
+          const range = document.createRange();
+          range.selectNodeContents(stats);
+          const textRight = Math.round(range.getBoundingClientRect().right);
+          const innerRight = Math.round(sRect.right - padR);
+          const buttons = Array.from(tb.querySelectorAll('button')).filter((b) => b !== stats);
+          const tbRect = tb.getBoundingClientRect();
+          const footer = document.querySelector('.subcard-mobile-footer-status') as HTMLElement | null;
+          return {
+            textClipPx: textRight - innerRight,
+            vClipPx: Math.round(stats.scrollHeight - stats.clientHeight),
+            contain: cs.contain,
+            statsRight: Math.round(sRect.right),
+            tbRight: Math.round(tbRect.right),
+            lastBtnRight: Math.round(Math.max(...buttons.map((b) => b.getBoundingClientRect().right))),
+            footerClipped: footer ? (footer.scrollWidth > footer.clientWidth + 1 || footer.getBoundingClientRect().right > tbRect.right + 0.5) : false,
+            btnClipped: buttons.filter((b) => b.getBoundingClientRect().right > tbRect.right + 0.5 || b.scrollWidth > b.clientWidth + 1).map((b) => b.textContent?.trim()),
+          };
+        });
+        expect(r.contain, `${sc.name} contain`).toBe('strict');
+        expect(r.textClipPx, `${sc.name} text clip`).toBeLessThanOrEqual(0);
+        expect(r.vClipPx, `${sc.name} vertical clip`).toBeLessThanOrEqual(0);
+        expect(r.statsRight, `${sc.name} stats right`).toBeLessThanOrEqual(r.tbRight);
+        expect(r.lastBtnRight, `${sc.name} last btn right`).toBeLessThanOrEqual(r.tbRight);
+        expect(r.footerClipped, `${sc.name} footer clipped`).toBe(false);
+        expect(r.btnClipped, `${sc.name} buttons clipped`).toEqual([]);
+      }
+    } finally {
+      await browser.close();
+    }
+  });
 });
