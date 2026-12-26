@@ -96,8 +96,7 @@ import { augmentEnvWithBundledNodeToolchain } from '../util/bundled-npm.js';
 import { registerMemoryProbe } from './memory-probes.js';
 import { DAEMON_MEMORY_GUARD_EXIT_CODE, DAEMON_MEMORY_GUARD_HARD_EXIT_MS } from '../../shared/daemon-memory-guard.js';
 import { recordDaemonStart } from '../util/daemon-status.js';
-import { ensureLinuxDaemonKeepalive } from '../util/linux-keepalive.js';
-import { ensureWindowsDaemonKeepaliveOnStartup } from '../util/windows-launch-artifacts.js';
+import { spawnDaemonKeepaliveBackfill } from '../util/linux-keepalive.js';
 import { installDaemonRuntimeDiagnosticsProvider } from './runtime-diagnostics.js';
 import { P2P_TERMINAL_RUN_STATUSES } from '../../shared/p2p-status.js';
 import { pickReadableSessionDisplay } from '../../shared/session-display.js';
@@ -977,32 +976,10 @@ export async function startup(): Promise<DaemonContext> {
   // refreshes ride the heartbeat write (no dedicated timer / extra I/O).
   recordDaemonStart({ version: DAEMON_VERSION });
 
-  if (process.platform === 'linux' && !process.env.VITEST && process.env.NODE_ENV !== 'test') {
-    // Run off the startup critical path so slow OS/systemd/sudo/crontab calls never
-    // delay config loading or authority-socket readiness.
-    setImmediate(() => {
-      try {
-        const keepalive = ensureLinuxDaemonKeepalive();
-        if (!keepalive.skipped) {
-          logger.info({ keepalive }, 'Reconciled Linux daemon keepalive in background');
-        }
-      } catch (err) {
-        logger.warn({ err }, 'Failed to reconcile Linux daemon keepalive on startup (non-fatal)');
-      }
-    }).unref();
-  } else if (process.platform === 'win32' && !process.env.VITEST && process.env.NODE_ENV !== 'test') {
-    setImmediate(() => {
-      try {
-        const keepalive = ensureWindowsDaemonKeepaliveOnStartup();
-        if (keepalive.action === 'created' || keepalive.action === 'repaired') {
-          logger.info({ keepalive }, 'Reconciled Windows daemon keepalive in background');
-        } else if (keepalive.action === 'repair_failed') {
-          logger.warn({ keepalive }, 'Failed to reconcile Windows daemon keepalive on startup (non-fatal)');
-        }
-      } catch (err) {
-        logger.warn({ err }, 'Failed to reconcile Windows daemon keepalive on startup (non-fatal)');
-      }
-    }).unref();
+  // Run keepalive backfill in a detached child process so slow systemd/sudo/crontab/
+  // schtasks commands can never block config load, event loop, or authority socket.
+  if ((process.platform === 'linux' || process.platform === 'win32') && !process.env.VITEST && process.env.NODE_ENV !== 'test') {
+    spawnDaemonKeepaliveBackfill();
   }
 
   const config = await loadConfig();

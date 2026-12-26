@@ -54,6 +54,7 @@ function readUnitView(): SystemdUnitView | null {
         '-p', 'MainPID',
         '-p', 'Result',
         '-p', 'UnitFileState',
+        '-p', 'StateChangeTimestampMonotonic',
       ],
       { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: SYSTEMCTL_TIMEOUT_MS },
     );
@@ -66,12 +67,14 @@ function readUnitView(): SystemdUnitView | null {
     if (!activeState) return null;
     const result = props.get('Result');
     const unitFileState = props.get('UnitFileState');
+    const stateChangeTimestampMonotonic = props.get('StateChangeTimestampMonotonic');
     return {
       activeState,
       subState: props.get('SubState') ?? '',
       mainPid: Number.parseInt(props.get('MainPID') ?? '', 10) || 0,
       ...(result ? { result } : {}),
       ...(unitFileState ? { unitFileState } : {}),
+      ...(stateChangeTimestampMonotonic ? { stateChangeTimestampMonotonic } : {}),
     };
   } catch {
     return null;

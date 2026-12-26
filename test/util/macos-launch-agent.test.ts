@@ -367,5 +367,24 @@ describe('ensureMacosLaunchAgentKeepAlive', () => {
     expect(patchedNested.match(/<key>KeepAlive<\/key>/g)).toHaveLength(2);
     expect(patchedNested.match(/<key>RunAtLoad<\/key>/g)).toHaveLength(2);
     expect(ensureMacosLaunchAgentKeepAlive(plistPath)).toEqual({ changed: false, reason: 'unchanged' });
+
+    // XML comments containing `</dict>` or commented-out KeepAlive/RunAtLoad must NOT
+    // fool the root-dict scanner or trap newly inserted keys inside a comment.
+    const commented = missingBoth.replace(
+      '</dict>\n</plist>',
+      '  <!-- </dict> <key>KeepAlive</key><true/> <key>RunAtLoad</key><true/> -->\n</dict>\n</plist>',
+    );
+    writeFileSync(plistPath, commented);
+    expect(ensureMacosLaunchAgentKeepAlive(plistPath)).toEqual({
+      changed: true,
+      reason: 'rewritten',
+      addedKeys: ['RunAtLoad', 'KeepAlive'],
+    });
+    const patchedCommented = readFileSync(plistPath, 'utf8');
+    expect(patchedCommented).toContain('<!-- </dict> <key>KeepAlive</key><true/> <key>RunAtLoad</key><true/> -->\n  <key>RunAtLoad</key>\n  <true/>\n  <key>KeepAlive</key>\n  <true/>\n</dict>');
+    if (process.platform === 'darwin') {
+      expect(execFileSync('/usr/bin/plutil', ['-lint', plistPath], { encoding: 'utf8' })).toContain('OK');
+    }
+    expect(ensureMacosLaunchAgentKeepAlive(plistPath)).toEqual({ changed: false, reason: 'unchanged' });
   });
 });

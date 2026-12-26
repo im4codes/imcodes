@@ -236,6 +236,11 @@ unix('POSIX upgrade recovery timer repair', () => {
 
   it.each(['scoped', 'Darwin', 'custom', 'absent', 'mask', 'runtime-mask'] as const)('skips recovery for %s', (kind) => {
     shipLive();
+    const keepaliveMarker = join(f.root, `keepalive-${kind}`);
+    writeFileSync(
+      join(f.livePackage, 'dist/src/util/linux-keepalive.js'),
+      `import { writeFileSync } from 'node:fs'; export function ensureLinuxDaemonKeepalive(opts) { writeFileSync(${JSON.stringify(keepaliveMarker)}, JSON.stringify(opts)); }\n`,
+    );
     if (kind === 'custom') writeFileSync(join(units, 'imcodes.service'), '[Service]\nExecStart=/other/service\n');
     if (kind === 'absent') rmSync(join(units, 'imcodes.service'));
     if (kind === 'mask') symlinkSync('/dev/null', join(units, 'imcodes-recovery.timer'));
@@ -245,5 +250,12 @@ unix('POSIX upgrade recovery timer repair', () => {
     }, kind === 'scoped');
     expect(existsSync(join(units, 'imcodes-recovery.service'))).toBe(false);
     expect(existsSync(enabled)).toBe(false);
+    // Masked/symlinked recovery units skip ONLY the recovery layer — independent layers still run!
+    if (kind === 'mask' || kind === 'runtime-mask') {
+      expect(existsSync(keepaliveMarker)).toBe(true);
+      expect(JSON.parse(readFileSync(keepaliveMarker, 'utf8'))).toMatchObject({ skipRecovery: true });
+    } else {
+      expect(existsSync(keepaliveMarker)).toBe(false);
+    }
   }, 60_000);
 });

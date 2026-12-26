@@ -53,35 +53,41 @@ export async function runMacosLaunchHealth(deps: MacosLaunchHealthDeps = {}): Pr
   // `cc.imcodes.daemon` registration when still enrolled); a daemon started by
   // hand, or a scoped test home, owns no launch agent.
   const activeLabel = env.XPC_SERVICE_NAME;
-  const isDefaultLaunchJob = !service.scoped && (activeLabel === service.launchAgentLabel || activeLabel === 'cc.imcodes.daemon');
-  if (isDefaultLaunchJob) {
-    const plistPath = activeLabel === 'cc.imcodes.daemon'
-      ? (deps.selectPlist ?? selectManagedMacosLaunchAgent)({
-        home: dirname(service.defaultHome),
-        stateDir: service.stateHome,
-      })
-      : service.launchAgentPath;
-    if (plistPath) {
-      const markerPath = join(service.stateHome, MIGRATION_MARKER_FILE);
-      const last = readMarkerAt(markerPath);
-      if (last === undefined || now() - last >= MACOS_LAUNCH_MIGRATION_MIN_SPACING_MS) {
-        const result = ensureMacosLaunchAgentTarget({ plistPath, mode: MACOS_LAUNCH_MIGRATION_MODE.STARTUP });
-        const keepAliveResult = ensureMacosLaunchAgentKeepAlive(plistPath);
-        if (keepAliveResult.changed) {
-          logger.info({ addedKeys: keepAliveResult.addedKeys, plist: plistPath }, 'Backfilled KeepAlive/RunAtLoad on macOS launch agent plist (applied on next load; no self-bootout)');
-        }
-        if (result.changed) {
-          try {
-            mkdirSync(service.stateHome, { recursive: true });
-            writeFileSync(markerPath, `${JSON.stringify({ atMs: now(), from: result.from, to: result.to })}\n`, { mode: 0o600 });
-          } catch { /* the marker is only a brake */ }
-          logger.info({ reason: result.reason, from: result.from, to: result.to }, 'launch agent now starts node directly (Full Disk Access applies to it); restarting once to use it');
-          (deps.restart ?? restartMacosLaunchAgentDetached)(plistPath);
-          return { migrated: true };
-        }
-        if (result.reason === MACOS_LAUNCH_ENSURE_REASON.WRITE_FAILED) {
-          logger.warn({ reason: result.reason, plist: plistPath }, 'launch agent could not be rewritten to start node directly');
-        }
+  if (!service.scoped && activeLabel === 'cc.imcodes.daemon') {
+    // Legacy startup only backfills root KeepAlive/RunAtLoad on the exact
+    // registered `cc.imcodes.daemon` plist — never rewrites ProgramArguments
+    // or restarts/boots out the live job (upgrade handles ProgramArguments).
+    const legacyPlist = (deps.selectPlist ?? selectManagedMacosLaunchAgent)({
+      home: dirname(service.defaultHome),
+      stateDir: service.stateHome,
+      labels: ['cc.imcodes.daemon'],
+    });
+    if (legacyPlist) {
+      const keepAliveResult = ensureMacosLaunchAgentKeepAlive(legacyPlist);
+      if (keepAliveResult.changed) {
+        logger.info({ addedKeys: keepAliveResult.addedKeys, plist: legacyPlist }, 'Backfilled KeepAlive/RunAtLoad on legacy macOS launch agent plist (no self-bootout)');
+      }
+    }
+  } else if (!service.scoped && activeLabel === service.launchAgentLabel) {
+    const markerPath = join(service.stateHome, MIGRATION_MARKER_FILE);
+    const last = readMarkerAt(markerPath);
+    if (last === undefined || now() - last >= MACOS_LAUNCH_MIGRATION_MIN_SPACING_MS) {
+      const result = ensureMacosLaunchAgentTarget({ plistPath: service.launchAgentPath, mode: MACOS_LAUNCH_MIGRATION_MODE.STARTUP });
+      const keepAliveResult = ensureMacosLaunchAgentKeepAlive(service.launchAgentPath);
+      if (keepAliveResult.changed) {
+        logger.info({ addedKeys: keepAliveResult.addedKeys, plist: service.launchAgentPath }, 'Backfilled KeepAlive/RunAtLoad on macOS launch agent plist (applied on next load; no self-bootout)');
+      }
+      if (result.changed) {
+        try {
+          mkdirSync(service.stateHome, { recursive: true });
+          writeFileSync(markerPath, `${JSON.stringify({ atMs: now(), from: result.from, to: result.to })}\n`, { mode: 0o600 });
+        } catch { /* the marker is only a brake */ }
+        logger.info({ reason: result.reason, from: result.from, to: result.to }, 'launch agent now starts node directly (Full Disk Access applies to it); restarting once to use it');
+        (deps.restart ?? restartMacosLaunchAgentDetached)(service.launchAgentPath);
+        return { migrated: true };
+      }
+      if (result.reason === MACOS_LAUNCH_ENSURE_REASON.WRITE_FAILED) {
+        logger.warn({ reason: result.reason, plist: service.launchAgentPath }, 'launch agent could not be rewritten to start node directly');
       }
     }
   }

@@ -230,8 +230,9 @@ describe('false-active daemon service recovery', () => {
     expect(race.stamp.value).toBeNull();
   });
 
-  it('retries restart on the next tick when reset-failed succeeded but restart transiently failed', async () => {
+  it('retries restart on the next tick only in the same post-reset generation and respects manual start+stop or missing timestamp', async () => {
     let activeState = 'failed';
+    let stateTs: string | undefined = '100';
     let shouldFailRestart = true;
     let clock = 10_000_000;
     const ops: string[] = [];
@@ -243,24 +244,45 @@ describe('false-active daemon service recovery', () => {
       mainPid: 0,
       result: activeState === 'failed' ? 'start-limit-hit' : 'success',
       unitFileState: 'enabled',
+      ...(stateTs !== undefined ? { stateChangeTimestampMonotonic: stateTs } : {}),
     });
     h.deps.resetFailedUnit = () => {
       ops.push('reset-failed');
       activeState = 'inactive';
+      stateTs = '200';
     };
     h.deps.restartUnit = () => {
       ops.push('restart');
       if (shouldFailRestart) throw new Error('systemd temporarily unavailable');
       activeState = 'active';
+      stateTs = '300';
     };
 
     expect(await recoverFalseActiveDaemonService(h.deps)).toEqual({ action: 'none', reason: 'restart-failed' });
     expect(activeState).toBe('inactive');
-    expect(h.stamp.value).toEqual({ attemptedAt: clock, pid: 0, startToken: 'failed:pending' });
+    expect(h.stamp.value).toEqual({ attemptedAt: clock, pid: 0, startToken: 'failed:pending:200' });
 
-    // Next tick after cooldown retries restart cleanly (without repeating reset-failed).
+    // Counterexample A: admin manually started and stopped the unit (timestamp advanced 200 -> 500).
+    // MUST NOT override manual stop!
     clock += RECOVERY_MIN_INTERVAL_MS + 1;
     shouldFailRestart = false;
+    stateTs = '500';
+    expect(await recoverFalseActiveDaemonService(h.deps)).toEqual({
+      action: 'none',
+      reason: 'unit-not-active:inactive',
+    });
+    expect(ops).toEqual(['reset-failed', 'restart']);
+
+    // Counterexample B: missing StateChangeTimestampMonotonic fails closed.
+    stateTs = undefined;
+    expect(await recoverFalseActiveDaemonService(h.deps)).toEqual({
+      action: 'none',
+      reason: 'unit-not-active:inactive',
+    });
+    expect(ops).toEqual(['reset-failed', 'restart']);
+
+    // Positive case: same post-reset generation (200) retries restart cleanly without repeating reset-failed.
+    stateTs = '200';
     const second = await recoverFalseActiveDaemonService(h.deps);
     expect(second).toMatchObject({ action: 'recovered', restarted: true, recoveryReason: 'failed-unit' });
     expect(ops).toEqual(['reset-failed', 'restart', 'restart']);

@@ -32,6 +32,8 @@ export interface SystemdUnitView {
   mainPid: number;
   result?: string;
   unitFileState?: string;
+  /** Monotonic state-change timestamp from systemd (`StateChangeTimestampMonotonic`). */
+  stateChangeTimestampMonotonic?: string;
 }
 
 export interface ServiceRecoveryDeps {
@@ -74,10 +76,27 @@ export interface ServiceRecoveryStamp {
 }
 
 const DISABLED_UNIT_FILE_STATES = new Set(['disabled', 'masked', 'masked-runtime']);
-const FAILED_PENDING_TOKEN = 'failed:pending';
+const FAILED_PENDING_PREFIX = 'failed:pending:';
 
 function isDisabledOrMasked(unit: SystemdUnitView): boolean {
   return unit.unitFileState !== undefined && DISABLED_UNIT_FILE_STATES.has(unit.unitFileState);
+}
+
+function pendingTokenFor(unit: SystemdUnitView): string {
+  return `${FAILED_PENDING_PREFIX}${unit.stateChangeTimestampMonotonic ?? ''}`;
+}
+
+function matchesPendingGeneration(unit: SystemdUnitView, previous: ServiceRecoveryStamp | null): boolean {
+  if (!previous || previous.pid !== 0 || !previous.startToken.startsWith(FAILED_PENDING_PREFIX)) {
+    return false;
+  }
+  const expectedTs = previous.startToken.slice(FAILED_PENDING_PREFIX.length);
+  // Strictly fail closed: without an exact matching monotonic state-change
+  // timestamp from the post-reset generation, an `inactive` unit could be an
+  // intentional manual start+stop and must NOT be restarted.
+  return expectedTs.length > 0
+    && typeof unit.stateChangeTimestampMonotonic === 'string'
+    && unit.stateChangeTimestampMonotonic === expectedTs;
 }
 
 /**
@@ -101,16 +120,15 @@ export async function recoverFalseActiveDaemonService(
   const isPendingFailedRetry = unit.activeState === 'inactive'
     && unit.subState === 'dead'
     && unit.mainPid === 0
-    && previous?.pid === 0
-    && previous.startToken === FAILED_PENDING_TOKEN;
+    && matchesPendingGeneration(unit, previous);
 
   if (unit.activeState === 'failed' || isPendingFailedRetry) {
     // systemd stops retrying after StartLimitBurst (e.g. Result=start-limit-hit)
     // and leaves the unit `failed` indefinitely. Unlike ordinary `inactive`/
     // `deactivating` (an intentional stop), `failed` — or a prior recovery whose
-    // `reset-failed` succeeded before a transient `restart` failure left the unit
-    // `inactive` with `failed:pending` — must be retried under cooldown,
-    // enablement, and authority-socket safety checks.
+    // `reset-failed` succeeded in this exact monotonic generation before a
+    // transient `restart` failure — must be retried under cooldown, enablement,
+    // and authority-socket safety checks.
     if (previous && deps.now() - previous.attemptedAt < RECOVERY_MIN_INTERVAL_MS) {
       return { action: 'none', reason: 'recovery-attempted-recently' };
     }
@@ -128,18 +146,24 @@ export async function recoverFalseActiveDaemonService(
       || (isPendingFailedRetry
         && refreshed.activeState === 'inactive'
         && refreshed.subState === 'dead'
-        && refreshed.mainPid === 0);
+        && refreshed.mainPid === 0
+        && matchesPendingGeneration(refreshed, previous));
     if (!stillEligible) {
       return { action: 'none', reason: `unit-state-changed:${refreshed.activeState}` };
     }
     const unitResult = refreshed.result?.trim() || refreshed.subState?.trim() || 'unknown';
     const attemptedAt = deps.now();
-    // Persist pending BEFORE reset-failed so a transient restart failure after
-    // reset-failed leaves the next tick able to retry cleanly.
-    deps.writeRecoveryStamp({ attemptedAt, pid: 0, startToken: FAILED_PENDING_TOKEN });
+    // Persist pending BEFORE reset-failed, then bind it to the exact post-reset
+    // monotonic timestamp immediately after reset-failed so a later manual
+    // start+stop produces a different generation and is never overridden.
+    deps.writeRecoveryStamp({ attemptedAt, pid: 0, startToken: pendingTokenFor(refreshed) });
     try {
       if (refreshed.activeState === 'failed') {
         deps.resetFailedUnit?.();
+        const afterReset = deps.readUnit();
+        if (afterReset?.activeState === 'inactive' && afterReset.stateChangeTimestampMonotonic) {
+          deps.writeRecoveryStamp({ attemptedAt, pid: 0, startToken: pendingTokenFor(afterReset) });
+        }
       }
       deps.restartUnit();
     } catch {

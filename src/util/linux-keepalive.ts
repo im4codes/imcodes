@@ -14,11 +14,11 @@
  *      `systemctl start user@<uid>.service` (direct or `sudo -n`), calling guarded `recover-service`,
  *      and reviving enabled `imcodes-recovery.timer` if stopped or failed.
  */
-import { execFileSync, type ExecFileSyncOptions } from 'node:child_process';
+import { execFileSync, spawn, type ExecFileSyncOptions } from 'node:child_process';
 import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { userInfo } from 'node:os';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { resolvePosixDaemonServicePaths } from './posix-daemon-service.js';
 import { enableSystemdUserLinger, resolveSystemdLingerUser } from './systemd-linger.js';
 import { installRecoveryUnits, type RecoveryUnitDeps } from './systemd-recovery-install.js';
@@ -376,8 +376,9 @@ export function ensureLinuxDaemonKeepalive(
   }
 
   // Step D: Outside-of-user@<uid>.service Layer 1 — system drop-in.
-  // Tracks pending `daemon-reload` separately from file write so a transient reload
-  // failure is retried on the next run instead of falsely reporting `already-present`.
+  // Persist `pendingReloadPath` BEFORE writing the drop-in and remove it only
+  // after `systemctl daemon-reload` exits 0, so a crash/SIGKILL between write
+  // and reload converges on the next run instead of falsely reporting `already-present`.
   if (!options.skipDropin && typeof uid === 'number' && Number.isInteger(uid) && uid >= 0) {
     const dropinDir = `/etc/systemd/system/user@${uid}.service.d`;
     const dropinPath = join(dropinDir, LINUX_USER_SERVICE_DROPIN_NAME);
@@ -394,27 +395,23 @@ export function ensureLinuxDaemonKeepalive(
     if (contentMatches && !pendingReload) {
       result.dropinStatus = 'already-present';
     } else if (uid === 0) {
-      let wrote = contentMatches;
       try {
+        makeDir(service.stateHome);
+        writeFile(pendingReloadPath, `${Date.now()}\n`);
         if (!contentMatches) {
           makeDir(dropinDir);
           writeFile(dropinPath, LINUX_USER_SERVICE_DROPIN_CONTENT);
-          wrote = true;
         }
         execFile('systemctl', ['daemon-reload'], { stdio: 'ignore', timeout: 5_000 });
-        if (pendingReload) removeFile(pendingReloadPath);
+        removeFile(pendingReloadPath);
         result.dropinStatus = 'installed';
       } catch {
-        if (wrote) {
-          try {
-            makeDir(service.stateHome);
-            writeFile(pendingReloadPath, `${Date.now()}\n`);
-          } catch { /* non-fatal */ }
-        }
         result.dropinStatus = 'failed';
       }
     } else {
       try {
+        makeDir(service.stateHome);
+        writeFile(pendingReloadPath, `${Date.now()}\n`);
         if (contentMatches && pendingReload) {
           execFile('sudo', ['-n', 'systemctl', 'daemon-reload'], { stdio: 'ignore', timeout: 10_000 });
         } else {
@@ -433,16 +430,9 @@ export function ensureLinuxDaemonKeepalive(
             { stdio: 'ignore', timeout: 10_000 },
           );
         }
-        if (pendingReload) removeFile(pendingReloadPath);
+        removeFile(pendingReloadPath);
         result.dropinStatus = 'installed';
       } catch {
-        // Record pending reload if the file landed before reload failed.
-        try {
-          if (readFile(dropinPath) === LINUX_USER_SERVICE_DROPIN_CONTENT) {
-            makeDir(service.stateHome);
-            writeFile(pendingReloadPath, `${Date.now()}\n`);
-          }
-        } catch { /* non-fatal */ }
         result.dropinStatus = 'failed';
       }
     }
@@ -493,4 +483,49 @@ export function ensureLinuxDaemonKeepalive(
   }
 
   return result;
+}
+
+/**
+ * Run `ensureLinuxDaemonKeepalive()` or `ensureWindowsDaemonKeepaliveOnStartup()`
+ * in a detached child process so slow OS/systemd/sudo/crontab commands can never
+ * block the daemon's event loop, config load, or authority socket.
+ */
+export function spawnDaemonKeepaliveBackfill(options: {
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  moduleUrl?: string;
+  exportName?: 'ensureLinuxDaemonKeepalive' | 'ensureWindowsDaemonKeepaliveOnStartup';
+  spawnFn?: typeof spawn;
+} = {}): boolean {
+  const platform = options.platform ?? process.platform;
+  const env = options.env ?? process.env;
+  if (platform !== 'linux' && platform !== 'win32') return false;
+  if (env.VITEST || env.NODE_ENV === 'test') return false;
+
+  const here = dirname(fileURLToPath(import.meta.url));
+  const defaultModulePath = platform === 'linux'
+    ? join(here, 'linux-keepalive.js')
+    : join(here, 'windows-launch-artifacts.js');
+  const exportName = options.exportName ?? (
+    platform === 'linux' ? 'ensureLinuxDaemonKeepalive' : 'ensureWindowsDaemonKeepaliveOnStartup'
+  );
+  const moduleUrl = options.moduleUrl ?? pathToFileURL(defaultModulePath).href;
+  const spawnFn = options.spawnFn ?? spawn;
+  try {
+    const child = spawnFn(
+      process.execPath,
+      [
+        '--input-type=module',
+        '-e',
+        `import(process.argv[1]).then((m) => m[process.argv[2]]?.()).catch(() => {});`,
+        moduleUrl,
+        exportName,
+      ],
+      { detached: true, stdio: 'ignore', env, windowsHide: true },
+    );
+    child.unref();
+    return true;
+  } catch {
+    return false;
+  }
 }

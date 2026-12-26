@@ -41,14 +41,15 @@ function extractPlistStringValue(xml: string, key: string): string | undefined {
 }
 
 /**
- * Inspect top-level keys of the plist root `<dict>` only (ignoring identically
- * named keys nested inside `EnvironmentVariables` or other sub-dictionaries).
+ * Inspect top-level keys of the plist root `<dict>` only, skipping XML comments
+ * and processing instructions so `<!-- </dict> -->` or commented-out keys never
+ * confuse depth tracking or key detection.
  */
 function inspectRootPlistDict(xml: string): {
   closingIndex: number;
   keys: Map<string, string>;
 } | null {
-  const tokenRe = /<dict\s*\/>|<dict\b[^>]*>|<\/dict>|<key>([\s\S]*?)<\/key>|<true\s*\/>|<false\s*\/>|<string>[\s\S]*?<\/string>|<integer>[\s\S]*?<\/integer>|<real>[\s\S]*?<\/real>|<array\b[^>]*>|<\/array>|<array\s*\/>/gu;
+  const tokenRe = /<!--[\s\S]*?-->|<\?[\s\S]*?\?>|<!DOCTYPE[\s\S]*?>|<dict\s*\/>|<dict\b[^>]*>|<\/dict>|<key>([\s\S]*?)<\/key>|<true\s*\/>|<false\s*\/>|<string>[\s\S]*?<\/string>|<integer>[\s\S]*?<\/integer>|<real>[\s\S]*?<\/real>|<array\b[^>]*>|<\/array>|<array\s*\/>/gu;
   let depth = 0;
   let rootOpened = false;
   let pendingKey: string | undefined;
@@ -56,6 +57,9 @@ function inspectRootPlistDict(xml: string): {
   let match: RegExpExecArray | null;
   while ((match = tokenRe.exec(xml)) !== null) {
     const token = match[0];
+    if (token.startsWith('<!--') || token.startsWith('<?') || token.startsWith('<!DOCTYPE')) {
+      continue;
+    }
     if (token === '<dict/>' || /^<dict\s*\/>$/u.test(token)) {
       if (depth === 1 && pendingKey !== undefined) {
         keys.set(pendingKey, 'dict');
@@ -90,10 +94,15 @@ function inspectRootPlistDict(xml: string): {
   return null;
 }
 
+function stripXmlComments(xml: string): string {
+  return xml.replace(/<!--[\s\S]*?-->/gu, '');
+}
+
 function isManagedMacosLaunchAgentXml(xml: string, expectedLabel?: string): boolean {
-  const rootDict = inspectRootPlistDict(xml);
+  const uncommented = stripXmlComments(xml);
+  const rootDict = inspectRootPlistDict(uncommented);
   if (!rootDict) return false;
-  const label = extractPlistStringValue(xml, 'Label');
+  const label = extractPlistStringValue(uncommented, 'Label');
   if (!label) return false;
   if (expectedLabel !== undefined) {
     if (label !== expectedLabel) return false;
@@ -102,9 +111,9 @@ function isManagedMacosLaunchAgentXml(xml: string, expectedLabel?: string): bool
   }
   const disabledValue = rootDict.keys.get('Disabled');
   if (disabledValue !== undefined && /^<true\s*\/>$/u.test(disabledValue)) return false;
-  const args = parsePlistProgramArguments(xml);
+  const args = parsePlistProgramArguments(uncommented);
   if (!args || args.length < 3) return false;
-  const configuredProgram = extractPlistStringValue(xml, 'Program');
+  const configuredProgram = extractPlistStringValue(uncommented, 'Program');
   if (configuredProgram && configuredProgram !== args[0]) return false;
   const script = basename(args[0]!) === basename(MACOS_DAEMON_LAUNCH.PREFLIGHT_RELATIVE);
   const node = /^node([0-9._-].*)?$/.test(basename(args[0]!)) && readHead(args[0]!) !== '#!';
@@ -121,6 +130,7 @@ function isManagedMacosLaunchAgentXml(xml: string, expectedLabel?: string): bool
 export function selectManagedMacosLaunchAgent(input: {
   home: string;
   stateDir: string;
+  labels?: readonly string[];
   registered?: (label: string, path: string) => boolean;
 }): string | undefined {
   const { home, stateDir } = input;
@@ -128,7 +138,7 @@ export function selectManagedMacosLaunchAgent(input: {
     HOME: home, IMCODES_DEFAULT_HOME: home, IMCODES_HOME: stateDir,
   });
   const dir = join(home, 'Library', 'LaunchAgents');
-  const labels = [service.launchAgentLabel, ...(!service.scoped ? ['cc.imcodes.daemon'] : [])];
+  const labels = input.labels ?? [service.launchAgentLabel, ...(!service.scoped ? ['cc.imcodes.daemon'] : [])];
   const registered = input.registered ?? ((label: string, path: string) => {
     // Only ask the real account's manager; isolated fixture homes never use it.
     if (process.platform !== 'darwin' || resolve(home) !== resolve(userInfo().homedir)) return false;

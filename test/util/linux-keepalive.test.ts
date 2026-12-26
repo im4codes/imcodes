@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
-import { readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -18,6 +20,7 @@ import {
   ensureLinuxDaemonKeepalive,
   isManagedKeepaliveCronLine,
   reconcileKeepaliveCrontab,
+  spawnDaemonKeepaliveBackfill,
 } from '../../src/util/linux-keepalive.js';
 import {
   RECOVERY_SERVICE_UNIT,
@@ -314,6 +317,108 @@ describe('ensureLinuxDaemonKeepalive', () => {
     });
     expect(ensureLinuxDaemonKeepalive(maskedService.baseOptions).recoveryStatus).toBe('masked');
     expect(maskedService.recoveryInstalled).toBe(false);
+  });
+
+  it('persists pending reload marker BEFORE writing drop-in so a crash before daemon-reload converges on next run', () => {
+    const writeOrder: string[] = [];
+    const h = makeHarness({ writeDropinBeforeReloadFail: true, failDaemonReload: true });
+    const origWrite = h.baseOptions.writeFileSync;
+    const opts = {
+      ...h.baseOptions,
+      uid: 0,
+      writeFileSync: (p: string, content: string) => {
+        writeOrder.push(p);
+        origWrite(p, content);
+      },
+    };
+    expect(ensureLinuxDaemonKeepalive(opts).dropinStatus).toBe('failed');
+    expect(writeOrder).toEqual([PENDING_RELOAD_PATH, ROOT_DROPIN_PATH]);
+    expect(h.state.files.get(ROOT_DROPIN_PATH)).toBe(LINUX_USER_SERVICE_DROPIN_CONTENT);
+    expect(h.state.files.has(PENDING_RELOAD_PATH)).toBe(true);
+
+    // Next run retries `systemctl daemon-reload` and clears marker.
+    h.state.failDaemonReload = false;
+    h.state.calls.length = 0;
+    expect(ensureLinuxDaemonKeepalive(opts).dropinStatus).toBe('installed');
+    expect(h.state.files.has(PENDING_RELOAD_PATH)).toBe(false);
+    expect(h.state.calls.some((c) => c.file === 'systemctl' && c.args[0] === 'daemon-reload')).toBe(true);
+
+    // Third run is zero-sudo / zero-reload fast path.
+    h.state.calls.length = 0;
+    expect(ensureLinuxDaemonKeepalive(opts).dropinStatus).toBe('already-present');
+    expect(h.state.calls.some((c) => c.file === 'sudo' || (c.file === 'systemctl' && c.args[0] === 'daemon-reload'))).toBe(false);
+  });
+
+  it('executes the generated cron command cleanly via /bin/sh for missing-bus revival and enabled-vs-disabled timer handling', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'imcodes-cron-test-'));
+    try {
+      const binDir = join(dir, 'bin');
+      const logFile = join(dir, 'calls.log');
+      const fakeNode = join(binDir, 'fake-node');
+      const fakeEntry = join(dir, 'index.js');
+      mkdirSync(binDir, { recursive: true });
+      writeFileSync(fakeEntry, '// entry\n');
+      writeFileSync(fakeNode, `#!/bin/sh\necho "node:$*" >> "${logFile}"\n`, { mode: 0o755 });
+      writeFileSync(join(binDir, 'id'), '#!/bin/sh\necho 1000\n', { mode: 0o755 });
+      writeFileSync(join(binDir, 'sleep'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+      writeFileSync(join(binDir, 'sudo'), `#!/bin/sh\necho "sudo:$*" >> "${logFile}"\nexit 0\n`, { mode: 0o755 });
+      writeFileSync(join(binDir, 'systemctl'), `#!/bin/sh
+echo "systemctl:$*" >> "${logFile}"
+if [ "$1" = "--user" ] && [ "$2" = "is-enabled" ]; then echo "\${FAKE_TIMER_ENABLED:-enabled}"; fi
+if [ "$1" = "--user" ] && [ "$2" = "show" ]; then echo "\${FAKE_TIMER_ACTIVE:-inactive}"; fi
+exit 0
+`, { mode: 0o755 });
+
+      const line = buildLinuxKeepaliveCronLine({ nodePath: fakeNode, entryPath: fakeEntry });
+      const cmd = line.replace(/^\*\/2 \* \* \* \* /, '').replace(` ${LINUX_KEEPALIVE_CRON_MARKER}`, '');
+      // Missing /run/user/1000/bus on macOS/test host -> tries sudo -n systemctl start user@1000.service and exits 0 without calling systemctl --user.
+      execFileSync('/bin/sh', ['-c', cmd], { env: { PATH: `${binDir}:/usr/bin:/bin` } });
+      const missingBusLog = readFileSync(logFile, 'utf8');
+      expect(missingBusLog).toContain('sudo:-n systemctl start user@1000.service');
+      expect(missingBusLog).not.toContain('systemctl:--user');
+      expect(missingBusLog).not.toContain('node:');
+
+      // With bus check redirected to an existing socket-less stub via `[ -S "$bus" ]`, verify the inner body logic directly:
+      const innerStart = cmd.indexOf("sh -c '") + "sh -c '".length;
+      const innerEnd = cmd.lastIndexOf("' >/dev/null 2>&1");
+      const rawBody = cmd.slice(innerStart, innerEnd).replace(/'\\''/g, "'");
+      const presentBusBody = rawBody.replace('if [ ! -S "$bus" ]; then exit 0; fi; ', '').replace('[ ! -S "$bus" ]', 'false');
+      writeFileSync(logFile, '');
+      execFileSync('/bin/sh', ['-c', presentBusBody], { env: { PATH: `${binDir}:/usr/bin:/bin`, FAKE_TIMER_ENABLED: 'enabled', FAKE_TIMER_ACTIVE: 'inactive' } });
+      const enabledLog = readFileSync(logFile, 'utf8');
+      expect(enabledLog).toContain(`node:${fakeEntry} recover-service`);
+      expect(enabledLog).toContain('systemctl:--user start imcodes-recovery.timer');
+
+      writeFileSync(logFile, '');
+      execFileSync('/bin/sh', ['-c', presentBusBody], { env: { PATH: `${binDir}:/usr/bin:/bin`, FAKE_TIMER_ENABLED: 'disabled', FAKE_TIMER_ACTIVE: 'inactive' } });
+      const disabledLog = readFileSync(logFile, 'utf8');
+      expect(disabledLog).toContain(`node:${fakeEntry} recover-service`);
+      expect(disabledLog).not.toContain('start imcodes-recovery.timer');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('spawns keepalive backfill detached/unref without blocking the caller event loop', () => {
+    const calls: Array<{ file: string; args: readonly string[]; opts: Record<string, unknown> }> = [];
+    let unrefCount = 0;
+    const spawned = spawnDaemonKeepaliveBackfill({
+      platform: 'linux',
+      env: { HOME },
+      spawnFn: ((file: string, args: readonly string[], opts: Record<string, unknown>) => {
+        calls.push({ file, args, opts });
+        return { unref: () => { unrefCount++; } };
+      }) as never,
+    });
+    expect(spawned).toBe(true);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.opts).toMatchObject({ detached: true, stdio: 'ignore' });
+    expect(calls[0]!.args).toContain('ensureLinuxDaemonKeepalive');
+    expect(unrefCount).toBe(1);
+
+    // Strictly skipped on macOS and in test env.
+    expect(spawnDaemonKeepaliveBackfill({ platform: 'darwin', env: { HOME } })).toBe(false);
+    expect(spawnDaemonKeepaliveBackfill({ platform: 'linux', env: { HOME, VITEST: '1' } })).toBe(false);
   });
 
   it('uses per-user log path in scripts/restart-daemon.sh to avoid multi-user /tmp collisions', () => {

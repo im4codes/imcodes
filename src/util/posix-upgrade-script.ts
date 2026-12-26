@@ -747,29 +747,42 @@ repair_recovery_timer() {
   if ! grep -Eq '^Description=IM[.]codes (Coding )?Daemon$' "$HOME/.config/systemd/user/imcodes.service" || ! owned_systemd_launch_chain "$HOME/.config/systemd/user/imcodes.service"; then
     return 0
   fi
-  # Respect explicit persistent and runtime masks. Do not write through unit
-  # symlinks (including /dev/null), even if the user manager is unavailable.
-  for unit in imcodes.service ${RECOVERY_SERVICE_UNIT} ${RECOVERY_TIMER_UNIT}; do
+  # Respect explicit persistent and runtime masks on imcodes.service itself
+  # (skips entire backfill). Masks/symlinks on recovery units only skip the
+  # recovery layer so independent layers (unit repair, linger, drop-in, cron) still run.
+  if [ -L "$HOME/.config/systemd/user/imcodes.service" ]; then
+    log "[recovery] imcodes.service is a symlink — skipping recovery repair"
+    return 0
+  fi
+  case "$(systemctl --user is-enabled imcodes.service 2>/dev/null)" in
+    masked|masked-runtime)
+      log "[recovery] imcodes.service is masked — skipping recovery repair"
+      return 0
+      ;;
+    disabled)
+      log "[recovery] daemon service explicitly disabled — skipping recovery repair"
+      return 0
+      ;;
+  esac
+  RECOVERY_UTIL="$GLOBAL_ROOT/imcodes/dist/src/util"
+  RECOVERY_SKIP=0
+  for unit in ${RECOVERY_SERVICE_UNIT} ${RECOVERY_TIMER_UNIT}; do
     if [ -L "$HOME/.config/systemd/user/$unit" ]; then
       log "[recovery] $unit is a symlink — skipping recovery repair"
-      return 0
+      RECOVERY_SKIP=1
+      break
     fi
     case "$(systemctl --user is-enabled "$unit" 2>/dev/null)" in
       masked|masked-runtime)
         log "[recovery] $unit is masked — skipping recovery repair"
-        return 0
+        RECOVERY_SKIP=1
+        break
         ;;
     esac
   done
-  if [ "$(systemctl --user is-enabled imcodes.service 2>/dev/null)" = "disabled" ]; then
-    log "[recovery] daemon service explicitly disabled — skipping recovery repair"
-    return 0
-  fi
-  RECOVERY_UTIL="$GLOBAL_ROOT/imcodes/dist/src/util"
-  RECOVERY_SKIP=0
   # Existing explicitly disabled timers must stay disabled (other keepalive layers
   # still run independently below). Missing timers are repaired.
-  if [ -f "$HOME/.config/systemd/user/${RECOVERY_TIMER_UNIT}" ] && [ "$(systemctl --user is-enabled ${RECOVERY_TIMER_UNIT} 2>/dev/null)" = "disabled" ]; then
+  if [ "$RECOVERY_SKIP" = "0" ] && [ -f "$HOME/.config/systemd/user/${RECOVERY_TIMER_UNIT}" ] && [ "$(systemctl --user is-enabled ${RECOVERY_TIMER_UNIT} 2>/dev/null)" = "disabled" ]; then
     log "[recovery] timer explicitly disabled — skipping recovery repair"
     RECOVERY_SKIP=1
   fi
