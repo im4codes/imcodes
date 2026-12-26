@@ -688,6 +688,9 @@ describe('checkAccountBindingLimitInTx optional plugin hook', () => {
     });
     expect(withoutPlugin.status).toBe(200);
     expect(state.enrollments).toHaveLength(1);
+    expect(
+      state.sqlLog.some((sql) => /insert into controlled_node_artifact_(variants|manifests)/i.test(sql)),
+    ).toBe(true);
 
     const seen: EnterpriseAccountBindingLimitContext[] = [];
     __setLoadedEnterpriseServerPluginForTests(
@@ -697,6 +700,7 @@ describe('checkAccountBindingLimitInTx optional plugin hook', () => {
       }),
     );
 
+    const logStartDeny = state.sqlLog.length;
     const denied = await app.request('/api/enroll/v2/ticket', {
       method: 'POST',
       headers,
@@ -709,7 +713,13 @@ describe('checkAccountBindingLimitInTx optional plugin hook', () => {
     });
     expect(state.enrollments).toHaveLength(1);
     expect(seen).toEqual([{ userId: USER_ID, nodeRole: NODE_ROLE.CONTROLLED, source: 'enroll_ticket' }]);
+    expect(
+      state.sqlLog
+        .slice(logStartDeny)
+        .filter((sql) => /^\s*(insert|update|delete)\b/i.test(sql)),
+    ).toEqual([]);
 
+    const logStartDenyTeam = state.sqlLog.length;
     const deniedWithTeam = await app.request('/api/enroll/v2/ticket', {
       method: 'POST',
       headers,
@@ -721,8 +731,59 @@ describe('checkAccountBindingLimitInTx optional plugin hook', () => {
       reason: 'limit_exceeded',
     });
     expect(state.enrollments).toHaveLength(1);
+    expect(seen).toEqual([
+      { userId: USER_ID, nodeRole: NODE_ROLE.CONTROLLED, source: 'enroll_ticket' },
+      { userId: USER_ID, nodeRole: NODE_ROLE.CONTROLLED, source: 'enroll_ticket' },
+    ]);
+    expect(
+      state.sqlLog
+        .slice(logStartDenyTeam)
+        .filter((sql) => /^\s*(insert|update|delete)\b/i.test(sql)),
+    ).toEqual([]);
+
+    seen.length = 0;
+    __setLoadedEnterpriseServerPluginForTests(
+      makePlugin(async (_tx, ctx) => {
+        seen.push(ctx);
+        return { allowed: true };
+      }),
+    );
+
+    const logStartAllow = state.sqlLog.length;
+    const allowed = await app.request('/api/enroll/v2/ticket', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+    });
+    expect(allowed.status).toBe(200);
+    expect(state.enrollments).toHaveLength(2);
+    expect(seen).toEqual([{ userId: USER_ID, nodeRole: NODE_ROLE.CONTROLLED, source: 'enroll_ticket' }]);
+    expect(
+      state.sqlLog
+        .slice(logStartAllow)
+        .some((sql) => /insert into controlled_node_artifact_(variants|manifests)/i.test(sql)),
+    ).toBe(true);
+
+    const logStartAllowTeam = state.sqlLog.length;
+    const allowedWithTeam = await app.request('/api/enroll/v2/ticket', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ ...body, teamId: 'team-1' }),
+    });
+    expect(allowedWithTeam.status).toBe(200);
+    expect(state.enrollments).toHaveLength(3);
+    expect(seen).toEqual([
+      { userId: USER_ID, nodeRole: NODE_ROLE.CONTROLLED, source: 'enroll_ticket' },
+      { userId: USER_ID, nodeRole: NODE_ROLE.CONTROLLED, source: 'enroll_ticket' },
+    ]);
+    expect(
+      state.sqlLog
+        .slice(logStartAllowTeam)
+        .some((sql) => /insert into controlled_node_artifact_(variants|manifests)/i.test(sql)),
+    ).toBe(true);
 
     state.maxEeMigration = 99;
+    const logStartGuard = state.sqlLog.length;
     const guardFail = await app.request('/api/enroll/v2/ticket', {
       method: 'POST',
       headers,
@@ -730,6 +791,11 @@ describe('checkAccountBindingLimitInTx optional plugin hook', () => {
     });
     expect(guardFail.status).toBe(503);
     expect(await guardFail.json()).toEqual({ error: ENTERPRISE_SCHEMA_GUARD_ERRORS.SCHEMA_MISMATCH });
+    expect(
+      state.sqlLog
+        .slice(logStartGuard)
+        .filter((sql) => /^\s*(insert|update|delete)\b/i.test(sql)),
+    ).toEqual([]);
   });
 
   it('POST /api/enroll/v2/redeem blocks new creation without mutating DB or consuming single-use ticket, and skips idempotent replay', async () => {
@@ -777,13 +843,16 @@ describe('checkAccountBindingLimitInTx optional plugin hook', () => {
     };
 
     const seen: EnterpriseAccountBindingLimitContext[] = [];
+    const hookLogIdx: number[] = [];
     __setLoadedEnterpriseServerPluginForTests(
       makePlugin(async (_tx, ctx) => {
+        hookLogIdx.push(state.sqlLog.length);
         seen.push(ctx);
         return DENY_DECISION;
       }),
     );
 
+    const denyStart = state.sqlLog.length;
     const denied = await app.request('/api/enroll/v2/redeem', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -795,13 +864,24 @@ describe('checkAccountBindingLimitInTx optional plugin hook', () => {
       reason: 'limit_exceeded',
     });
     expect(seen).toEqual([{ userId: USER_ID, nodeRole: NODE_ROLE.CONTROLLED, source: 'enroll_redeem' }]);
+    // Hook must execute without holding controlled_node_enrollments_v2 FOR UPDATE
+    expect(
+      state.sqlLog
+        .slice(denyStart, hookLogIdx[0])
+        .some((sql) => /from controlled_node_enrollments_v2[\s\S]*for update/i.test(sql)),
+    ).toBe(false);
     expect(state.servers).toHaveLength(0);
     expect(state.enrollmentInstalls).toHaveLength(0);
     expect(state.enrollments[0].used_at).toBeNull();
     expect(state.audits).toHaveLength(0);
 
+    const allowStart = state.sqlLog.length;
+    let allowHookSqlCount = -1;
     __setLoadedEnterpriseServerPluginForTests(
-      makePlugin(async () => ({ allowed: true })),
+      makePlugin(async () => {
+        allowHookSqlCount = state.sqlLog.length;
+        return { allowed: true };
+      }),
     );
     const created = await app.request('/api/enroll/v2/redeem', {
       method: 'POST',
@@ -810,11 +890,22 @@ describe('checkAccountBindingLimitInTx optional plugin hook', () => {
     });
     expect(created.status).toBe(200);
     const createdJson = await created.json() as { serverId: string; nodeId: string };
+    expect(
+      state.sqlLog
+        .slice(allowStart, allowHookSqlCount)
+        .some((sql) => /from controlled_node_enrollments_v2[\s\S]*for update/i.test(sql)),
+    ).toBe(false);
+    expect(
+      state.sqlLog
+        .slice(allowHookSqlCount)
+        .some((sql) => /from controlled_node_enrollments_v2[\s\S]*for update/i.test(sql)),
+    ).toBe(true);
     expect(state.servers).toHaveLength(1);
     expect(state.enrollments[0].used_at).not.toBeNull();
 
     const replayHook = vi.fn(async () => DENY_DECISION);
     __setLoadedEnterpriseServerPluginForTests(makePlugin(replayHook));
+    const replayStart = state.sqlLog.length;
     const replay = await app.request('/api/enroll/v2/redeem', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -826,6 +917,11 @@ describe('checkAccountBindingLimitInTx optional plugin hook', () => {
       nodeId: createdJson.nodeId,
     });
     expect(replayHook).not.toHaveBeenCalled();
+    expect(
+      state.sqlLog
+        .slice(replayStart)
+        .some((sql) => /from controlled_node_enrollments_v2[\s\S]*for update/i.test(sql)),
+    ).toBe(false);
 
     // Schema guard failure on new redeem returns 503
     state.enrollments[0].reusable = true;
