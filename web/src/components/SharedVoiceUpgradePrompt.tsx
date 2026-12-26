@@ -13,9 +13,10 @@ import {
   getRemoteVoiceSelectionSeq,
   getRemoteVoiceState,
   refreshRemoteVoiceProviders,
-  resetRemoteVoiceClientForTesting,
+  resetRemoteVoiceClientState,
   selectPrimaryRemoteVoiceProvider,
   subscribeRemoteVoiceState,
+  syncRemoteVoiceClientIdentity,
   type RemoteVoiceClientState,
 } from '../remote-voice-client.js';
 
@@ -137,14 +138,16 @@ export function syncAppVoiceClientIdentity(nextIdentityKey: string | null): void
       _nextAppEpoch += 1;
       _currentGen = createVoiceIdentityGeneration(_nextAppEpoch, null);
     }
-    resetRemoteVoiceClientForTesting();
+    resetRemoteVoiceClientState();
+    syncRemoteVoiceClientIdentity(null);
     return;
   }
   if (_currentGen.identityKey !== nextIdentityKey) {
     deactivateVoiceIdentityGeneration(_currentGen);
     _nextAppEpoch += 1;
     _currentGen = createVoiceIdentityGeneration(_nextAppEpoch, nextIdentityKey);
-    resetRemoteVoiceClientForTesting();
+    resetRemoteVoiceClientState();
+    syncRemoteVoiceClientIdentity(nextIdentityKey);
   }
 }
 

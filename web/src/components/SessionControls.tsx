@@ -37,6 +37,9 @@ import { SessionActionMenuIcon } from './SessionActionMenuIcon.js';
 import { SupervisionHeartbeatBadge } from './SupervisionHeartbeatBadge.js';
 import * as VoiceInput from './VoiceInput.js';
 import * as RemoteVoiceClient from '../remote-voice-client.js';
+import type { RemoteVoiceProviderInfo } from '@shared/remote-voice.js';
+import { getLocalPcAppRemoteDeviceId } from '../remote-voice-provider.js';
+import { formatRemoteEngineOptionLabel, resolveRemoteVoiceEngineOptions } from '../voice-engine-options.js';
 import { normalizeVoiceWaveformLevel } from '../voice-waveform.js';
 import {
   formatActiveVoiceServiceLabel,
@@ -4308,6 +4311,23 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     const fn = (RemoteVoiceClient as { getRemoteVoiceState?: () => { fallbackNotice?: string | null } }).getRemoteVoiceState;
     return typeof fn === 'function' ? fn()?.fallbackNotice ?? null : null;
   });
+  const [remoteVoiceEngineState, setRemoteVoiceEngineState] = useState<{
+    primaryDeviceId: string | null;
+    providers: RemoteVoiceProviderInfo[];
+  }>(() => {
+    if (!Object.prototype.hasOwnProperty.call(RemoteVoiceClient, 'getRemoteVoiceState')) {
+      return { primaryDeviceId: null, providers: [] };
+    }
+    const fn = (RemoteVoiceClient as {
+      getRemoteVoiceState?: () => { primaryDeviceId?: string | null; providers?: RemoteVoiceProviderInfo[] };
+    }).getRemoteVoiceState;
+    const st = typeof fn === 'function' ? fn() : undefined;
+    return {
+      primaryDeviceId: st?.primaryDeviceId ?? null,
+      providers: Array.isArray(st?.providers) ? st.providers : [],
+    };
+  });
+  const desktopEngineSwitchSeqRef = useRef(0);
 
   useEffect(() => {
     setActiveVoiceService(getActiveVoiceServiceFrom(VoiceInput));
@@ -4325,19 +4345,43 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       return undefined;
     }
     const readFn = Object.prototype.hasOwnProperty.call(RemoteVoiceClient, 'getRemoteVoiceState')
-      ? (RemoteVoiceClient as { getRemoteVoiceState?: () => { fallbackNotice?: string | null } }).getRemoteVoiceState
+      ? (RemoteVoiceClient as {
+          getRemoteVoiceState?: () => {
+            fallbackNotice?: string | null;
+            primaryDeviceId?: string | null;
+            providers?: RemoteVoiceProviderInfo[];
+          };
+        }).getRemoteVoiceState
       : undefined;
+    const applyState = (state: {
+      fallbackNotice?: string | null;
+      primaryDeviceId?: string | null;
+      providers?: RemoteVoiceProviderInfo[];
+    } | undefined) => {
+      setRemoteVoiceFallbackNotice(state?.fallbackNotice ?? null);
+      const nextPrimary = state?.primaryDeviceId ?? null;
+      const nextProviders = Array.isArray(state?.providers) ? state.providers : [];
+      setRemoteVoiceEngineState((prev) => (
+        prev.primaryDeviceId === nextPrimary && prev.providers === nextProviders
+          ? prev
+          : { primaryDeviceId: nextPrimary, providers: nextProviders }
+      ));
+    };
     if (typeof readFn === 'function') {
-      setRemoteVoiceFallbackNotice(readFn()?.fallbackNotice ?? null);
+      applyState(readFn());
     }
     const subFn = Object.prototype.hasOwnProperty.call(RemoteVoiceClient, 'subscribeRemoteVoiceState')
       ? (RemoteVoiceClient as {
-          subscribeRemoteVoiceState?: (cb: (state: { fallbackNotice?: string | null }) => void) => () => void;
+          subscribeRemoteVoiceState?: (cb: (state: {
+            fallbackNotice?: string | null;
+            primaryDeviceId?: string | null;
+            providers?: RemoteVoiceProviderInfo[];
+          }) => void) => () => void;
         }).subscribeRemoteVoiceState
       : undefined;
     return typeof subFn === 'function'
       ? subFn((state) => {
-          setRemoteVoiceFallbackNotice(state?.fallbackNotice ?? null);
+          applyState(state);
         })
       : undefined;
   }, []);
@@ -15218,6 +15262,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (nextUid === pcVoiceSelectedDeviceRef.current) return;
     pcVoiceSelectedDeviceRef.current = nextUid;
     setPcVoiceSelectedDevice(nextUid);
+    if (Object.prototype.hasOwnProperty.call(RemoteVoiceClient, 'invalidateRemoteMicDeviceCache')) {
+      (RemoteVoiceClient as { invalidateRemoteMicDeviceCache?: () => void }).invalidateRemoteMicDeviceCache?.();
+    }
     const voice = getPcAppBridge()?.voice;
     const writeSelected = voice?.setInputDevice ?? voice?.setSelectedInputDevice;
     if (writeSelected) {
@@ -15243,6 +15290,56 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     return () => window.removeEventListener('focus', onWindowFocus);
   }, [showPcVoiceMicSelect, refreshPcVoiceInputDevices]);
   const voiceAvailable = VoiceInput.isAvailable();
+  const localPcRemoteDeviceId = typeof getLocalPcAppRemoteDeviceId === 'function'
+    ? getLocalPcAppRemoteDeviceId()
+    : null;
+  const {
+    remoteProviderOptions: desktopRemoteProviderOptions,
+    activeRemotePrimaryId: desktopActiveRemotePrimaryId,
+    activeRemotePrimaryMissing: desktopActiveRemotePrimaryMissing,
+  } = resolveRemoteVoiceEngineOptions(remoteVoiceEngineState, localPcRemoteDeviceId);
+  const desktopVoiceEngineValue = desktopActiveRemotePrimaryId
+    ? `remote:${desktopActiveRemotePrimaryId}`
+    : 'local';
+  const desktopVoiceEngineValueRef = useRef(desktopVoiceEngineValue);
+  desktopVoiceEngineValueRef.current = desktopVoiceEngineValue;
+  const showDesktopVoiceEngineSelect = !isMobileLayout
+    && voiceAvailable
+    && (desktopRemoteProviderOptions.length > 0 || desktopActiveRemotePrimaryId !== null);
+  const handleDesktopVoiceEngineChange = useCallback(async (nextRaw: string) => {
+    if (nextRaw === desktopVoiceEngineValueRef.current) return;
+    const prevValue = desktopVoiceEngineValueRef.current;
+    desktopVoiceEngineValueRef.current = nextRaw;
+    const switchSeq = ++desktopEngineSwitchSeqRef.current;
+    const targetDeviceId = nextRaw.startsWith('remote:') ? nextRaw.slice('remote:'.length) : null;
+    if (Object.prototype.hasOwnProperty.call(RemoteVoiceClient, 'selectPrimaryRemoteVoiceProvider')) {
+      const selectFn = (RemoteVoiceClient as {
+        selectPrimaryRemoteVoiceProvider?: (deviceId: string | null) => Promise<void>;
+      }).selectPrimaryRemoteVoiceProvider;
+      if (typeof selectFn === 'function') {
+        await selectFn(targetDeviceId).catch(() => {
+          if (desktopEngineSwitchSeqRef.current === switchSeq) {
+            desktopVoiceEngineValueRef.current = prevValue;
+          }
+        });
+      }
+    }
+    if (!inlineVoiceActiveRef.current) {
+      if (targetDeviceId === null) {
+        const prewarmFn = readVoiceInputMethod<(opts?: { requestPermission?: boolean }) => Promise<void>>('prewarm');
+        if (typeof prewarmFn === 'function') {
+          void prewarmFn({ requestPermission: false }).catch(() => {});
+        }
+      }
+      return;
+    }
+    stopInlineVoice({ abort: false, restoreCaret: true });
+    await Promise.resolve(VoiceInput.stopListening({ abort: false })).catch(() => {});
+    if (!mountedRef.current || desktopEngineSwitchSeqRef.current !== switchSeq || inputDisabledRef.current) {
+      return;
+    }
+    startInlineVoice();
+  }, [startInlineVoice, stopInlineVoice]);
   const showEmbeddedVoiceButton = voiceAvailable && isMobileLayout;
   useEffect(() => {
     if (inputDisabled || !showEmbeddedVoiceButton) {
@@ -19877,6 +19974,43 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           onActivate={() => handleVoiceButtonActivate()}
           onToggleAutoDictate={handleToggleAutoDictateFromMic}
         />
+        {showDesktopVoiceEngineSelect && (
+          <select
+            class="desktop-voice-engine-select"
+            data-testid="desktop-voice-engine-select"
+            aria-label={t('voice.engine_label')}
+            title={
+              desktopActiveRemotePrimaryId
+                ? (desktopRemoteProviderOptions.find((p) => p.deviceId === desktopActiveRemotePrimaryId)
+                    ? formatRemoteEngineOptionLabel(
+                        desktopRemoteProviderOptions.find((p) => p.deviceId === desktopActiveRemotePrimaryId)!,
+                      )
+                    : t('voice.shared_provider_offline_option'))
+                : t('voice.engine_local')
+            }
+            value={desktopVoiceEngineValue}
+            disabled={inputDisabled}
+            onInput={(e) => { void handleDesktopVoiceEngineChange((e.currentTarget as HTMLSelectElement).value); }}
+            onChange={(e) => { void handleDesktopVoiceEngineChange((e.currentTarget as HTMLSelectElement).value); }}
+          >
+            <option value="local" selected={desktopVoiceEngineValue === 'local'}>
+              {t('voice.engine_local')}
+            </option>
+            {desktopRemoteProviderOptions.map((provider) => {
+              const val = `remote:${provider.deviceId}`;
+              return (
+                <option key={provider.deviceId} value={val} selected={desktopVoiceEngineValue === val}>
+                  {formatRemoteEngineOptionLabel(provider)}
+                </option>
+              );
+            })}
+            {desktopActiveRemotePrimaryMissing && desktopActiveRemotePrimaryId && (
+              <option value={`remote:${desktopActiveRemotePrimaryId}`} selected>
+                {t('voice.shared_provider_offline_option')}
+              </option>
+            )}
+          </select>
+        )}
         {showPcVoiceMicSelect && (() => {
           const resolvedAutoPhysical = pcVoiceDevices.find((d) => d.isDefault && d.isPhysical)
             ?? pcVoiceDevices.find((d) => d.isPhysical)

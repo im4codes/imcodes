@@ -4648,8 +4648,12 @@ html.pro-unlocked .controls-auto-dictate-toast.is-enabled .queue-append-success-
   background: rgba(8,145,178,0.14);
   border-color: rgba(56,189,248,0.38);
 }
+.desktop-voice-engine-select,
 .pc-voice-mic-select { max-width: 150px; min-width: 0; height: 28px; padding: 2px 6px; font-size: 11px; font-family: inherit; line-height: 1.2; color: #cbd5e1; background: rgba(15,23,42,0.52); border: 1px solid rgba(125,211,252,0.14); border-radius: 7px; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; cursor: pointer; flex-shrink: 1; transition: color 0.15s, background 0.15s, border-color 0.15s; }
+.desktop-voice-engine-select { max-width: 132px; }
+.desktop-voice-engine-select:hover:not(:disabled), .desktop-voice-engine-select:focus-visible,
 .pc-voice-mic-select:hover:not(:disabled), .pc-voice-mic-select:focus-visible { color: #dbeafe; background: rgba(8,145,178,0.14); border-color: rgba(34,211,238,0.42); outline: none; }
+.desktop-voice-engine-select:disabled,
 .pc-voice-mic-select:disabled { opacity: 0.46; cursor: default; }
 .voice-inline-chips {
   position: absolute;

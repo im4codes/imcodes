@@ -2,7 +2,6 @@ import { useState, useRef, useEffect, useLayoutEffect, useCallback, useImperativ
 import { createPortal, memo, forwardRef } from 'preact/compat';
 import { REMOTE_DESKTOP_POINTER_OVERLAY_CLASS } from '../remote-desktop-pointer-overlay.js';
 import { useTranslation } from 'react-i18next';
-import type { RemoteVoiceProviderInfo } from '@shared/remote-voice.js';
 import * as VoiceInput from './VoiceInput.js';
 import { triggerHaptic } from '../util/haptics.js';
 import { normalizeVoiceWaveformLevel } from '../voice-waveform.js';
@@ -23,6 +22,7 @@ import {
   type RemoteVoiceClientState,
 } from '../remote-voice-client.js';
 import { getLocalPcAppRemoteDeviceId } from '../remote-voice-provider.js';
+import { formatRemoteEngineOptionLabel, resolveRemoteVoiceEngineOptions } from '../voice-engine-options.js';
 import { holdScreenAwake } from '../screen-awake.js';
 import { getActiveCssZoom, UI_SCALE_EVENT } from '../ui-scale.js';
 import {
@@ -126,13 +126,6 @@ const DEFAULT_REMOTE_VOICE_STATE: RemoteVoiceClientState = {
 
 function readRemoteVoiceStateSafe(): RemoteVoiceClientState {
   return typeof getRemoteVoiceState === 'function' ? getRemoteVoiceState() : DEFAULT_REMOTE_VOICE_STATE;
-}
-
-function formatRemoteEngineOptionLabel(provider: RemoteVoiceProviderInfo): string {
-  if (provider.displayName.includes(provider.modelLabel)) {
-    return provider.displayName;
-  }
-  return `${provider.displayName} (${provider.modelLabel})`;
 }
 
 const BAR_COUNT = 48;
@@ -1207,13 +1200,11 @@ export function VoiceOverlay({
   const localPcDeviceId = typeof getLocalPcAppRemoteDeviceId === 'function'
     ? getLocalPcAppRemoteDeviceId()
     : null;
-  const remoteProviderOptions = remoteVoiceState.providers.filter(
-    (p) => !localPcDeviceId || p.deviceId !== localPcDeviceId,
-  );
-  const activeRemotePrimaryId =
-    remoteVoiceState.primaryDeviceId && remoteVoiceState.primaryDeviceId !== localPcDeviceId
-      ? remoteVoiceState.primaryDeviceId
-      : null;
+  const {
+    remoteProviderOptions,
+    activeRemotePrimaryId,
+    activeRemotePrimaryMissing,
+  } = resolveRemoteVoiceEngineOptions(remoteVoiceState, localPcDeviceId);
   const showEngineSelect = !review && (
     canSwitchEngine
     || remoteProviderOptions.length > 0
@@ -1222,10 +1213,6 @@ export function VoiceOverlay({
   const currentEngineSelectValue = activeRemotePrimaryId
     ? `remote:${activeRemotePrimaryId}`
     : (canSwitchEngine ? voiceEngine : 'local');
-  const activeRemotePrimaryMissing = Boolean(
-    activeRemotePrimaryId
-    && !remoteProviderOptions.some((p) => p.deviceId === activeRemotePrimaryId),
-  );
 
   const handleEngineChange = useCallback(async (e: Event) => {
     const raw = (e.currentTarget as HTMLSelectElement).value;
