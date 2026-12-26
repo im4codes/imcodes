@@ -282,6 +282,18 @@ def _str_tuple(data: Mapping[str, Any], key: str) -> tuple[str, ...]:
     return tuple(item for item in val if isinstance(item, str))
 
 
+def _extract_shell_session1_payload(result_dict: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    if not result_dict:
+        return None
+    content = result_dict.get("content")
+    if not isinstance(content, list):
+        return None
+    for item in content:
+        if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str):
+            return _parse_json_object(item["text"])
+    return None
+
+
 def _parse_tunnel(raw: Mapping[str, Any]) -> PortForwardTunnel:
     transport_raw = str(raw.get("transportMode", "relay"))
     transport: TransportMode = (
@@ -928,6 +940,7 @@ class Imcodes:
 
         raw_result = payload.get("result")
         result_dict = raw_result if isinstance(raw_result, dict) else None
+        shell_payload = _extract_shell_session1_payload(result_dict) if tool == "shell_session1" else None
         explicit_outcome = _opt_str(payload, "outcome")
         outcome = explicit_outcome if explicit_outcome else ("completed" if payload.get("ok") is True else "tool_error")
         has_explicit_outcome = explicit_outcome is not None
@@ -935,16 +948,25 @@ class Imcodes:
             not has_explicit_outcome and proc.returncode == 125
         )
         timed_out = bool(
-            (result_dict and result_dict.get("timedOut") is True)
+            (shell_payload and shell_payload.get("timedOut") is True)
+            or (result_dict and result_dict.get("timedOut") is True)
             or (not has_explicit_outcome and proc.returncode == 124)
         )
-        exit_code = _opt_int(result_dict, "exitCode") if result_dict else proc.returncode
-        ok = bool(payload.get("ok") is True)
+        shell_exit = _opt_int(shell_payload, "exitCode") if shell_payload is not None else None
+        if shell_exit is not None:
+            exit_code: int | None = shell_exit
+        elif result_dict is not None:
+            exit_code = _opt_int(result_dict, "exitCode")
+        else:
+            exit_code = proc.returncode
+        shell_ok = not timed_out and (shell_exit is None or shell_exit == 0)
+        ok = bool(payload.get("ok") is True and shell_ok)
+        error_msg = _opt_str(payload, "error") or (_opt_str(shell_payload, "error") if shell_payload else None)
         rcu_res = RcuResult(
             ok=ok,
             outcome=outcome,
             result=result_dict,
-            error=_opt_str(payload, "error"),
+            error=error_msg,
             reason=_opt_str(payload, "reason"),
             diagnostic=_opt_str(payload, "diagnostic"),
             timed_out=timed_out,
@@ -971,7 +993,7 @@ class Imcodes:
             raise ImcodesCommandError(
                 rcu_res.error or rcu_res.diagnostic or f"rcu {tool} failed on {machine}",
                 reason=rcu_res.reason,
-                exit_code=proc.returncode,
+                exit_code=exit_code if exit_code is not None else proc.returncode,
                 stderr=proc.stderr,
                 payload=payload,
             )

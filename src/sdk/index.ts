@@ -40,6 +40,7 @@ import {
 import { SHARED_MACHINE_AUTHORITY_ACTOR_KIND } from '../../shared/shared-machine-authority.js';
 import { runCloudDocsCli, type CloudDocsCliResult } from '../cli/cloud-docs.js';
 import { postToHookServer } from '../cli/hook-client.js';
+import { extractShellSession1Payload } from '../cli/machine-rcu.js';
 import { resolveLiveHookPort } from '../daemon/hook-port.js';
 import {
   createDaemonMachineToolDeps,
@@ -651,16 +652,47 @@ export class ImcodesClient {
       ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
       ...(opts.signal ? { signal: opts.signal } : {}),
     });
-    if (opts.check && (res.outcome !== 'completed' || res.result?.ok === false)) {
-      const detail = res.error ?? res.result?.error ?? res.diagnostic ?? res.reason ?? res.outcome;
-      const init: ImcodesSdkErrorInit = { reason: res.reason, payload: res };
-      if (res.outcome === 'dispatched_no_result') {
-        throw new ImcodesIndeterminateError(`rcu outcome indeterminate on ${machine} (${tool}): ${detail}`, init);
+    if (opts.check) {
+      const shellPayload = tool === 'shell_session1' ? extractShellSession1Payload(res) : null;
+      if (res.outcome !== 'completed' || res.result?.ok === false) {
+        const detail = res.error ?? res.result?.error ?? shellPayload?.error ?? res.diagnostic ?? res.reason ?? res.outcome;
+        const init: ImcodesSdkErrorInit = {
+          reason: res.reason,
+          ...(shellPayload?.stdout !== undefined ? { stdout: shellPayload.stdout } : {}),
+          ...(shellPayload?.stderr !== undefined ? { stderr: shellPayload.stderr } : {}),
+          payload: res,
+        };
+        if (res.outcome === 'dispatched_no_result') {
+          throw new ImcodesIndeterminateError(`rcu outcome indeterminate on ${machine} (${tool}): ${detail}`, init);
+        }
+        if (res.result?.timedOut === true || shellPayload?.timedOut === true) {
+          throw new ImcodesTimeoutError(`rcu timed out on ${machine} (${tool}): ${detail}`, { ...init, exitCode: 124 });
+        }
+        throw new ImcodesSdkError(`rcu failed on ${machine} (${tool}): ${detail}`, init);
       }
-      if (res.result?.timedOut) {
-        throw new ImcodesTimeoutError(`rcu timed out on ${machine} (${tool}): ${detail}`, init);
+      if (shellPayload) {
+        const exitCode = typeof shellPayload.exitCode === 'number' && Number.isInteger(shellPayload.exitCode)
+          ? shellPayload.exitCode
+          : null;
+        if (shellPayload.timedOut === true) {
+          const detail = shellPayload.error ?? 'shell_session1 command timed out';
+          throw new ImcodesTimeoutError(`rcu timed out on ${machine} (${tool}): ${detail}`, {
+            exitCode: 124,
+            ...(shellPayload.stdout !== undefined ? { stdout: shellPayload.stdout } : {}),
+            ...(shellPayload.stderr !== undefined ? { stderr: shellPayload.stderr } : {}),
+            payload: res,
+          });
+        }
+        if (exitCode !== null && exitCode !== 0) {
+          const detail = shellPayload.error ?? shellPayload.stderr?.trim() ?? `exit ${exitCode}`;
+          throw new ImcodesSdkError(`rcu failed on ${machine} (${tool}): ${detail}`, {
+            exitCode,
+            ...(shellPayload.stdout !== undefined ? { stdout: shellPayload.stdout } : {}),
+            ...(shellPayload.stderr !== undefined ? { stderr: shellPayload.stderr } : {}),
+            payload: res,
+          });
+        }
       }
-      throw new ImcodesSdkError(`rcu failed on ${machine} (${tool}): ${detail}`, init);
     }
     return res;
   }

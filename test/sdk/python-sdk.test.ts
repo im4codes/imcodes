@@ -128,10 +128,23 @@ if cmd == "rcu":
     if argv[1] == "docs":
         print(json.dumps({"ok": True, "topic": argv[2], "text": "RCU guide text"}))
         sys.exit(0)
-    if "--args" in argv and "EXIT_124" in argv[argv.index("--args") + 1]:
-        print(json.dumps({"ok": True, "outcome": "completed", "result": {"ok": True, "stdout": "inner-124", "exitCode": 124, "timedOut": False}}))
+    args_raw = argv[argv.index("--args") + 1] if "--args" in argv else "{}"
+    args_obj = json.loads(args_raw)
+    shell_cmd = args_obj.get("command", "")
+    if shell_cmd == "EXIT_124":
+        inner = {"exitCode": 124, "stdout": "inner-124", "stderr": "", "timedOut": False}
+        print(json.dumps({"ok": True, "outcome": "completed", "result": {"content": [{"type": "text", "text": json.dumps(inner)}]}}))
         sys.exit(124)
-    print(json.dumps({"ok": True, "outcome": "completed", "result": {"ok": True, "stdout": "gui-ok", "exitCode": 0}}))
+    if shell_cmd == "NONZERO":
+        inner = {"exitCode": 2, "stdout": "", "stderr": "boom", "timedOut": False}
+        print(json.dumps({"ok": True, "outcome": "completed", "result": {"content": [{"type": "text", "text": json.dumps(inner)}]}}))
+        sys.exit(2)
+    if shell_cmd == "TIMED_OUT":
+        inner = {"exitCode": None, "stdout": "partial", "stderr": "", "timedOut": True, "error": "shell timeout"}
+        print(json.dumps({"ok": True, "outcome": "completed", "result": {"content": [{"type": "text", "text": json.dumps(inner)}]}}))
+        sys.exit(124)
+    inner = {"exitCode": 0, "stdout": "gui-ok", "stderr": "", "timedOut": False}
+    print(json.dumps({"ok": True, "outcome": "completed", "result": {"content": [{"type": "text", "text": json.dumps(inner)}]}}))
     sys.exit(0)
 
 if cmd == "cloud-docs":
@@ -244,9 +257,34 @@ os.environ.pop("STUB_CLOSE_FAIL", None)
 
 assert im.port_forward_list() == []
 rcu_res = im.rcu_shell_session1("4668926325", "whoami", timeout_ms=5000, check=True)
-assert rcu_res.ok and rcu_res.result and rcu_res.result["stdout"] == "gui-ok"
-rcu_124 = im.rcu_shell_session1("4668926325", "EXIT_124", timeout_ms=5000, check=True)
-assert rcu_124.ok and rcu_124.outcome == "completed" and rcu_124.exit_code == 124 and not rcu_124.timed_out
+assert rcu_res.ok and rcu_res.exit_code == 0 and not rcu_res.timed_out
+
+# Real content[0].text non-zero exit (2) must report ok=False and raise ImcodesCommandError on check=True
+rcu_nz = im.rcu_shell_session1("4668926325", "NONZERO", timeout_ms=5000)
+assert not rcu_nz.ok and rcu_nz.outcome == "completed" and rcu_nz.exit_code == 2 and not rcu_nz.timed_out
+try:
+    im.rcu_shell_session1("4668926325", "NONZERO", timeout_ms=5000, check=True)
+    raise AssertionError("expected ImcodesCommandError for NONZERO")
+except ImcodesCommandError as exc:
+    assert exc.exit_code == 2
+
+# Real content[0].text completed exit 124 (timedOut=False) must NOT be misclassified as timeout
+rcu_124 = im.rcu_shell_session1("4668926325", "EXIT_124", timeout_ms=5000)
+assert not rcu_124.ok and rcu_124.outcome == "completed" and rcu_124.exit_code == 124 and not rcu_124.timed_out
+try:
+    im.rcu_shell_session1("4668926325", "EXIT_124", timeout_ms=5000, check=True)
+    raise AssertionError("expected ImcodesCommandError for EXIT_124")
+except ImcodesCommandError as exc:
+    assert exc.exit_code == 124
+
+# Real content[0].text timedOut=True MUST report timed_out=True and raise ImcodesTimeoutError on check=True
+rcu_to = im.rcu_shell_session1("4668926325", "TIMED_OUT", timeout_ms=5000)
+assert not rcu_to.ok and rcu_to.timed_out
+try:
+    im.rcu_shell_session1("4668926325", "TIMED_OUT", timeout_ms=5000, check=True)
+    raise AssertionError("expected ImcodesTimeoutError for TIMED_OUT")
+except ImcodesTimeoutError as exc:
+    assert exc.exit_code == 124
 assert im.rcu_docs("overview") == "RCU guide text"
 cd_res = im.cloud_docs("list", "--json")
 assert cd_res.exit_code == 0 and cd_res.data == {"docs": [{"id": "cdoc_1"}]}

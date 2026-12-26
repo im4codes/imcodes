@@ -344,7 +344,7 @@ async function loadCredentialFromHome(
   }
 }
 
-interface ShellSession1Payload {
+export interface ShellSession1Payload {
   exitCode?: number | null;
   stdout?: string;
   stderr?: string;
@@ -353,7 +353,7 @@ interface ShellSession1Payload {
   truncated?: boolean;
 }
 
-function extractShellSession1Payload(result: ComputerUseToolResult): ShellSession1Payload | null {
+export function extractShellSession1Payload(result: ComputerUseToolResult): ShellSession1Payload | null {
   const firstText = result.result?.content?.find((item) => item.type === 'text' && typeof item.text === 'string')?.text;
   if (!firstText) return null;
   try {

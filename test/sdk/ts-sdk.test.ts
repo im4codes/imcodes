@@ -91,7 +91,10 @@ describe('TypeScript SDK (imcodes/sdk)', () => {
     }));
     const computerUseCall = vi.fn(async () => ({
       outcome: 'completed' as const,
-      result: { ok: true, stdout: 'ok', stderr: '', exitCode: 0 },
+      result: {
+        ok: true,
+        content: [{ type: 'text' as const, text: JSON.stringify({ exitCode: 0, stdout: 'ok', stderr: '', timedOut: false }) }],
+      },
     }));
     const runCloudDocsCli = vi.fn(async () => ({
       exitCode: 0,
@@ -354,5 +357,44 @@ describe('TypeScript SDK (imcodes/sdk)', () => {
     const res = await participantClient.rcu('local', 'shell_session1', { arguments: { command: 'id' } });
     expect(res.outcome).toBe('not_dispatched');
     expect(await capturedParticipantCheck?.()).toBe(true);
+  });
+
+  it('decodes real shell_session1 content[0].text payloads for check=true (0, non-zero, completed 124, timedOut)', async () => {
+    const mkShellRes = (payload: Record<string, unknown>) => ({
+      outcome: 'completed' as const,
+      result: {
+        ok: true,
+        content: [{ type: 'text' as const, text: JSON.stringify(payload) }],
+      },
+    });
+    const computerUseCall = vi.fn(async ({ arguments: args }: { arguments?: Record<string, unknown> }) => {
+      const cmd = String(args?.command ?? '');
+      if (cmd === 'OK') return mkShellRes({ exitCode: 0, stdout: 'fine', stderr: '', timedOut: false });
+      if (cmd === 'NONZERO') return mkShellRes({ exitCode: 2, stdout: '', stderr: 'bad', timedOut: false });
+      if (cmd === 'EXIT_124') return mkShellRes({ exitCode: 124, stdout: 'inner-timeout', stderr: '', timedOut: false });
+      if (cmd === 'TIMED_OUT') return mkShellRes({ exitCode: null, stdout: 'partial', stderr: '', timedOut: true, error: 'shell timeout' });
+      return mkShellRes({ exitCode: 0, stdout: '', stderr: '', timedOut: false });
+    });
+
+    const client = createImcodesClient({
+      env: {},
+      loadSharedMachineAuthority: async () => null,
+      createDaemonMachineToolDeps: () => ({ computerUseCall }),
+    });
+
+    const okRes = await client.rcuShellSession1('4668926325', 'OK', { check: true });
+    expect(okRes.outcome).toBe('completed');
+
+    // Non-zero command exit with outer result.ok=true must reject with exitCode=2 (NOT timeout)
+    await expect(client.rcuShellSession1('4668926325', 'NONZERO', { check: true }))
+      .rejects.toMatchObject({ name: 'ImcodesSdkError', exitCode: 2, stderr: 'bad' });
+
+    // Completed command returning exitCode=124 (timedOut=false) must NOT be misclassified as ImcodesTimeoutError
+    await expect(client.rcuShellSession1('4668926325', 'EXIT_124', { check: true }))
+      .rejects.toMatchObject({ name: 'ImcodesSdkError', exitCode: 124, stdout: 'inner-timeout' });
+
+    // Real timedOut=true inside content[0].text MUST raise ImcodesTimeoutError
+    await expect(client.rcuShellSession1('4668926325', 'TIMED_OUT', { check: true }))
+      .rejects.toBeInstanceOf(ImcodesTimeoutError);
   });
 });
