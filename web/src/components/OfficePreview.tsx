@@ -28,6 +28,7 @@ import { installIframeZoomGuard } from '../cloud-docs-zoom-guard.js';
 import { useCloudDocsZoomGuardRef } from '../hooks/useCloudDocsZoomGuardRef.js';
 import { HTML_PREVIEW_SANDBOX } from '@shared/html-preview.js';
 import { createSafeHtmlPreviewDocument } from '../util/html-safe-preview.js';
+import { useFloatingPanelMinimized } from './FloatingPanel.js';
 
 export { loadOnlyOfficeScript };
 export { isMobileOnlyOfficeViewport };
@@ -217,6 +218,8 @@ export interface OfficePreviewProps {
   onOpenShare?: () => void;
   /** Fired once when an active ONLYOFFICE document finishes loading (`events.onDocumentReady`). */
   onOnlyOfficeOpened?: (info: { mode: 'view' | 'edit'; fileType?: string }) => void;
+  /** Unmount heavy preview/editor iframes while retaining cached metadata/srcDoc for fast resume. */
+  offloaded?: boolean;
 }
 
 async function fetchArrayBuffer(url: string, signal: AbortSignal): Promise<ArrayBuffer> {
@@ -402,7 +405,7 @@ function normalizeDocxRasterImageSrc(src: string): string {
   return src;
 }
 
-function DocxPreview({ data }: { data: ArrayBuffer }) {
+function DocxPreview({ data, offloaded }: { data: ArrayBuffer; offloaded?: boolean }) {
   const [srcDoc, setSrcDoc] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -460,6 +463,15 @@ function DocxPreview({ data }: { data: ArrayBuffer }) {
 
   if (error) return <div style={{ color: 'var(--light-danger, #f87171)', padding: 12 }}>{error}</div>;
   if (!srcDoc) return <div style={{ padding: 12, color: 'var(--light-text-muted, #64748b)' }}>Loading...</div>;
+  if (offloaded) {
+    return (
+      <div
+        data-testid="docx-preview-offloaded"
+        aria-hidden="true"
+        style={{ width: '100%', height: '100%', minHeight: 360 }}
+      />
+    );
+  }
   return (
     <iframe
       data-testid="docx-preview-frame"
@@ -1429,6 +1441,9 @@ function OnlyOfficeEditorSlot({
       clearLoadTimer();
       window.removeEventListener('message', onWindowMessage);
       iframeEl?.removeEventListener('load', onIframeLoad);
+      if (isActiveRef.current) {
+        saveCollaboraOnReleaseRef.current = null;
+      }
     };
   }, [isCollabora, scriptError, ooConfig.collaboraUrl, ooConfig.wopiAccessToken, ooConfig.wopiAccessTokenTtl, ooConfig.editorSessionToken, resolvedFileType, retryCount, saveCollaboraOnReleaseRef]);
 
@@ -1923,6 +1938,7 @@ function OnlyOfficeEmbeddedEditor({
   captureViewportRef,
   onStagingReady,
   onStagingFailed,
+  offloaded = false,
 }: {
   activeSlot: EditorSlotEntry;
   stagingSlot: EditorSlotEntry | null;
@@ -1954,6 +1970,7 @@ function OnlyOfficeEmbeddedEditor({
   captureViewportRef?: { current: (() => Promise<EditorViewportSnapshot | null>) | null };
   onStagingReady?: (generation: number) => void;
   onStagingFailed?: (generation: number, reason: string) => void;
+  offloaded?: boolean;
 }) {
   const { t } = useTranslation();
   const ooConfig = activeSlot.config;
@@ -2323,41 +2340,51 @@ function OnlyOfficeEmbeddedEditor({
           className="office-preview-editor-host"
           data-testid="onlyoffice-editor-host"
         >
-          <OnlyOfficeEditorSlot
-            key={activeSlot.slotKey}
-            slot={activeSlot}
-            isActive={true}
-            mode={mode}
-            onFallbackLocal={onFallbackLocal}
-            onAutoFallbackLocal={onAutoFallbackLocal}
-            onOnlyOfficeOpened={onOnlyOfficeOpened}
-            onEditorReady={onEditorReady}
-            onEditorStateChange={onEditorStateChange}
-            saveCollaboraOnReleaseRef={saveCollaboraOnReleaseRef}
-            allocateEditorGeneration={allocateEditorGeneration}
-            onEditorGenerationChange={onEditorGenerationChange}
-            liveOpHandlerRef={liveOpHandlerRef}
-            onSendLiveAck={onSendLiveAck}
-            expectedRoomId={expectedRoomIdProp}
-            expectedMountId={expectedMountId}
-            captureViewportRef={captureViewportRef}
-          />
-          {stagingSlot && (
-            <OnlyOfficeEditorSlot
-              key={stagingSlot.slotKey}
-              slot={stagingSlot}
-              isActive={false}
-              mode={mode}
-              onEditorStateChange={onEditorStateChange}
-              saveCollaboraOnReleaseRef={saveCollaboraOnReleaseRef}
-              allocateEditorGeneration={allocateEditorGeneration}
-              onEditorGenerationChange={onEditorGenerationChange}
-              onSendLiveAck={onSendLiveAck}
-              expectedRoomId={expectedRoomIdProp}
-              expectedMountId={expectedMountId}
-              onStagingReady={onStagingReady}
-              onStagingFailed={onStagingFailed}
+          {offloaded ? (
+            <div
+              data-testid="office-preview-offloaded"
+              aria-hidden="true"
+              style={{ width: '100%', height: '100%' }}
             />
+          ) : (
+            <>
+              <OnlyOfficeEditorSlot
+                key={activeSlot.slotKey}
+                slot={activeSlot}
+                isActive={true}
+                mode={mode}
+                onFallbackLocal={onFallbackLocal}
+                onAutoFallbackLocal={onAutoFallbackLocal}
+                onOnlyOfficeOpened={onOnlyOfficeOpened}
+                onEditorReady={onEditorReady}
+                onEditorStateChange={onEditorStateChange}
+                saveCollaboraOnReleaseRef={saveCollaboraOnReleaseRef}
+                allocateEditorGeneration={allocateEditorGeneration}
+                onEditorGenerationChange={onEditorGenerationChange}
+                liveOpHandlerRef={liveOpHandlerRef}
+                onSendLiveAck={onSendLiveAck}
+                expectedRoomId={expectedRoomIdProp}
+                expectedMountId={expectedMountId}
+                captureViewportRef={captureViewportRef}
+              />
+              {stagingSlot && (
+                <OnlyOfficeEditorSlot
+                  key={stagingSlot.slotKey}
+                  slot={stagingSlot}
+                  isActive={false}
+                  mode={mode}
+                  onEditorStateChange={onEditorStateChange}
+                  saveCollaboraOnReleaseRef={saveCollaboraOnReleaseRef}
+                  allocateEditorGeneration={allocateEditorGeneration}
+                  onEditorGenerationChange={onEditorGenerationChange}
+                  onSendLiveAck={onSendLiveAck}
+                  expectedRoomId={expectedRoomIdProp}
+                  expectedMountId={expectedMountId}
+                  onStagingReady={onStagingReady}
+                  onStagingFailed={onStagingFailed}
+                />
+              )}
+            </>
           )}
         </div>
       </div>
@@ -2395,8 +2422,11 @@ function OfficePreviewDocument({
   controlsHandleRef,
   onOpenShare,
   onOnlyOfficeOpened,
+  offloaded,
 }: OfficePreviewProps) {
   const { t } = useTranslation();
+  const panelMinimized = useFloatingPanelMinimized();
+  const isOffloaded = Boolean(offloaded || panelMinimized);
   const hasRemoteTarget = Boolean(cloudDocId || serverId);
   const [data, setData] = useState<ArrayBuffer | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -2475,6 +2505,20 @@ function OfficePreviewDocument({
   const activeSessionRef = useRef<{ token: string; engine?: OnlyOfficeConfigResponse['engine'] } | null>(null);
   const stagingSessionRef = useRef<{ token: string; engine?: OnlyOfficeConfigResponse['engine'] } | null>(null);
   const configRequestGenRef = useRef(0);
+  const prevOffloadedRef = useRef(isOffloaded);
+  if (!prevOffloadedRef.current && isOffloaded) {
+    // Trigger best-effort Collabora save synchronously while the iframe DOM node
+    // and contentWindow are still attached, immediately before commit unmounts it.
+    const activeSession = activeSessionRef.current;
+    if (activeSession?.engine === 'collabora' && editSyncStateRef.current === 'dirty') {
+      try {
+        saveCollaboraOnReleaseRef.current?.(activeSession.token);
+      } catch {
+        // Never block offload on cross-origin postMessage errors.
+      }
+    }
+  }
+  prevOffloadedRef.current = isOffloaded;
 
   const releaseTrackedSession = useCallback((
     session: { token: string; engine?: OnlyOfficeConfigResponse['engine'] } | null,
@@ -2505,6 +2549,12 @@ function OfficePreviewDocument({
     }
     setStagingSlot(null);
   }, [releaseTrackedSession]);
+
+  useEffect(() => {
+    if (isOffloaded) {
+      cancelBackgroundRefresh();
+    }
+  }, [isOffloaded, cancelBackgroundRefresh]);
 
   const preserveDirtyEditWithUpdateBanner = useCallback((remote: LoadedDocRevision | null) => {
     cancelBackgroundRefresh();
@@ -3441,6 +3491,7 @@ function OfficePreviewDocument({
         captureViewportRef={captureViewportRef}
         onStagingReady={handleStagingReady}
         onStagingFailed={handleStagingFailed}
+        offloaded={isOffloaded}
       />
     );
   }
@@ -3545,7 +3596,7 @@ function OfficePreviewDocument({
   if (mimeType === 'application/pdf' || lowerPath.endsWith('.pdf')) {
     renderedPreview = <PdfPreview data={data} />;
   } else if (mimeType.includes('wordprocessingml') || lowerPath.endsWith('.docx')) {
-    renderedPreview = <DocxPreview data={data} />;
+    renderedPreview = <DocxPreview data={data} offloaded={isOffloaded} />;
   } else if (
     mimeType.includes('spreadsheetml')
     || mimeType === 'text/csv'

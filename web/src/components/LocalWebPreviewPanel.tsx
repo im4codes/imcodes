@@ -19,6 +19,7 @@ import {
   type OpenedLocalTcpTunnel,
 } from '../local-tcp-tunnel.js';
 import { useLocalPreviewInputHistory } from '../hooks/useLocalPreviewInputHistory.js';
+import { useFloatingPanelMinimized } from './FloatingPanel.js';
 
 interface Props {
   serverId: string;
@@ -26,6 +27,7 @@ interface Props {
   path?: string;
   launchToken?: number;
   onDraftChange?: (draft: { port: string; path: string }) => void;
+  offloaded?: boolean;
 }
 
 interface ActivePreview extends OpenedLocalTcpTunnel {
@@ -172,8 +174,10 @@ function InputWithHistory({ value, onValue, history, historyLabelKey, placeholde
   );
 }
 
-export function LocalWebPreviewPanel({ serverId, port, path, launchToken, onDraftChange }: Props) {
+export function LocalWebPreviewPanel({ serverId, port, path, launchToken, onDraftChange, offloaded }: Props) {
   const { t } = useTranslation();
+  const panelMinimized = useFloatingPanelMinimized();
+  const isOffloaded = Boolean(offloaded || panelMinimized);
   const tRef = useRef(t);
   tRef.current = t;
   const tunnelSupported = isLocalTcpTunnelSupported();
@@ -210,6 +214,12 @@ export function LocalWebPreviewPanel({ serverId, port, path, launchToken, onDraf
       mountedRef.current = false;
     };
   }, []);
+
+  useEffect(() => {
+    if (isOffloaded) {
+      setIframeLoaded(false);
+    }
+  }, [isOffloaded]);
 
   useEffect(() => {
     if (port === undefined) return;
@@ -660,7 +670,7 @@ export function LocalWebPreviewPanel({ serverId, port, path, launchToken, onDraf
             title={t('remote_desktop.collapse_toolbar')}
           >▴</button>
         )}
-        {preview ? (
+        {preview && !isOffloaded ? (
           <iframe
             key={`${preview.tunnelId}:${reloadNonce}`}
             ref={iframeRef}
@@ -670,6 +680,12 @@ export function LocalWebPreviewPanel({ serverId, port, path, launchToken, onDraf
             style={{ width: '100%', height: '100%', border: 'none', background: 'var(--light-bg, #080b10)' }}
             onLoad={() => setIframeLoaded(true)}
           />
+        ) : preview && isOffloaded ? (
+          <div
+            data-testid="local-web-preview-offloaded"
+            aria-hidden="true"
+            style={{ width: '100%', height: '100%' }}
+          />
         ) : (
           <div style={{ width: '100%', height: '100%', display: 'flex', flexDirection: 'column', gap: 8, alignItems: 'center', justifyContent: 'center', color: 'var(--light-text-muted, #64748b)', textAlign: 'center', padding: 24 }}>
             <div style={{ fontSize: 28 }}>🌐</div>
@@ -677,7 +693,7 @@ export function LocalWebPreviewPanel({ serverId, port, path, launchToken, onDraf
           </div>
         )}
 
-        {preview && !iframeLoaded && (
+        {preview && !isOffloaded && !iframeLoaded && (
           <div style={{ position: 'absolute', inset: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'var(--light-bg, #080b10)', color: 'var(--light-text-muted, #94a3b8)', pointerEvents: 'none' }}>
             {t('localWebPreview.opening')}
           </div>

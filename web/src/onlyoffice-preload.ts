@@ -33,12 +33,17 @@ type ActiveScriptLoad = {
   tag: HTMLScriptElement;
 };
 
+const PRELOAD_IFRAME_TIMEOUT_MS = 12_000;
+
 let prewarmPromise: Promise<void> | null = null;
 let prewarmSeq = 0;
 let loaderEpoch = 0;
 let verifiedBinding: VerifiedDocsApiBinding | null = null;
 let activeLoad: ActiveScriptLoad | null = null;
 let cachedStatus: OnlyOfficeStatusResponse | null = null;
+let activePreloadIframe: HTMLIFrameElement | null = null;
+let activePreloadTimer: number | null = null;
+const preloadedPublicUrls = new Set<string>();
 const staleDocsApis = new WeakSet<object>();
 const staleDocEditors = new WeakSet<object>();
 
@@ -118,20 +123,43 @@ function resolvePreloadDocumentUrl(publicUrl: string): string {
   return `${publicUrl.replace(/\/$/, '')}/web-apps/apps/api/documents/preload.html`;
 }
 
+function offloadPreloadIframe(target?: HTMLIFrameElement | null): void {
+  const iframe = target ?? activePreloadIframe;
+  if (!target || target === activePreloadIframe) {
+    if (activePreloadTimer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(activePreloadTimer);
+      activePreloadTimer = null;
+    }
+    activePreloadIframe = null;
+  }
+  if (!iframe) return;
+  iframe.onload = null;
+  iframe.onerror = null;
+  try {
+    iframe.src = 'about:blank';
+  } catch {
+    // Ignore restricted frame navigation errors during teardown.
+  }
+  iframe.remove();
+}
+
 function mountOnlyOfficePreloadIframe(publicUrl: string): void {
   if (typeof document === 'undefined') return;
   const container = document.body ?? document.documentElement;
   if (!container) return;
   const preloadUrl = resolvePreloadDocumentUrl(publicUrl);
+  if (preloadedPublicUrls.has(preloadUrl)) {
+    return;
+  }
   const existingFrames = document.querySelectorAll('iframe[data-onlyoffice-preload]');
   for (const frame of existingFrames) {
     if (frame instanceof HTMLIFrameElement) {
-      if (frame.dataset.onlyofficePreload === preloadUrl) {
-        return;
-      }
-      frame.remove();
+      offloadPreloadIframe(frame);
     }
   }
+  offloadPreloadIframe();
+  preloadedPublicUrls.add(preloadUrl);
+
   const iframe = document.createElement('iframe');
   iframe.src = preloadUrl;
   iframe.title = '';
@@ -142,16 +170,34 @@ function mountOnlyOfficePreloadIframe(publicUrl: string): void {
   iframe.style.width = '0';
   iframe.style.height = '0';
   iframe.style.border = '0';
-  iframe.onerror = () => {
-    // Silent failure: preload frame errors must never bubble or interfere with document preview.
+  // Immediately offload after HTTP disk cache/SW warm finishes, fails, or times out
+  // so no hidden desktop editor runtime stays resident in the DOM.
+  iframe.onload = () => {
+    offloadPreloadIframe(iframe);
   };
+  iframe.onerror = () => {
+    offloadPreloadIframe(iframe);
+  };
+  activePreloadIframe = iframe;
+  if (typeof window !== 'undefined') {
+    activePreloadTimer = window.setTimeout(() => {
+      offloadPreloadIframe(iframe);
+    }, PRELOAD_IFRAME_TIMEOUT_MS);
+  }
   container.appendChild(iframe);
 }
 
 function removeManagedDomNodes(): void {
   if (typeof document === 'undefined') return;
+  for (const node of document.querySelectorAll('iframe[data-onlyoffice-preload]')) {
+    if (node instanceof HTMLIFrameElement) {
+      offloadPreloadIframe(node);
+    } else {
+      node.remove();
+    }
+  }
   for (const node of document.querySelectorAll(
-    'link[data-onlyoffice-preconnect], script[data-onlyoffice-src], iframe[data-onlyoffice-preload]',
+    'link[data-onlyoffice-preconnect], script[data-onlyoffice-src]',
   )) {
     node.remove();
   }
@@ -274,7 +320,8 @@ export function loadOnlyOfficeScript(scriptUrl: string): Promise<void> {
 
 /**
  * Idempotently check ONLYOFFICE availability and prewarm origin connection, `api.js`,
- * and hidden static preload iframe. Completely silent on disabled or offline/error states.
+ * and (on desktop only) a short-lived static preload iframe that offloads immediately
+ * on load/error/timeout. Completely silent on disabled or offline/error states.
  */
 export async function prewarmOnlyOfficeComponents(): Promise<void> {
   if (typeof window === 'undefined' || typeof document === 'undefined') return;
@@ -297,6 +344,11 @@ export async function prewarmOnlyOfficeComponents(): Promise<void> {
       const publicUrl =
         status.publicUrl || status.scriptUrl.replace(/\/web-apps\/apps\/api\/documents\/api\.js$/, '');
       ensurePreconnectLink(publicUrl);
+      // On mobile/native WebViews, keep prewarming zero-memory (preconnect only) and defer
+      // loading api.js until a document is actually opened — never mount preload.html.
+      if (isMobileDevice()) {
+        return;
+      }
       await loadOnlyOfficeScript(status.scriptUrl);
       if (seq !== prewarmSeq) return;
       mountOnlyOfficePreloadIframe(publicUrl);
@@ -349,6 +401,11 @@ export function resetOnlyOfficePrewarm(opts?: { clearScriptCache?: boolean; remo
   prewarmSeq += 1;
   prewarmPromise = null;
   cachedStatus = null;
+  preloadedPublicUrls.clear();
+  if (activePreloadTimer !== null && typeof window !== 'undefined') {
+    window.clearTimeout(activePreloadTimer);
+    activePreloadTimer = null;
+  }
   if (opts?.clearScriptCache !== false) {
     invalidateLoaderState();
   } else {
@@ -357,5 +414,7 @@ export function resetOnlyOfficePrewarm(opts?: { clearScriptCache?: boolean; remo
   }
   if (opts?.removeDomNodes !== false) {
     removeManagedDomNodes();
+  } else {
+    activePreloadIframe = null;
   }
 }

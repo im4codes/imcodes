@@ -2,10 +2,12 @@ import { HTML_PREVIEW_SANDBOX } from '@shared/html-preview.js';
 import { useMemo } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import { createSafeHtmlPreviewDocument } from '../util/html-safe-preview.js';
+import { useFloatingPanelMinimized } from './FloatingPanel.js';
 
 interface HtmlSafePreviewProps {
   path: string;
   content?: string | null;
+  offloaded?: boolean;
 }
 
 function contentIdentity(path: string, content: string): string {
@@ -18,8 +20,10 @@ function contentIdentity(path: string, content: string): string {
   return `${path.length}:${content.length}:${(hash >>> 0).toString(36)}`;
 }
 
-export function HtmlSafePreview({ path, content }: HtmlSafePreviewProps) {
+export function HtmlSafePreview({ path, content, offloaded }: HtmlSafePreviewProps) {
   const { t } = useTranslation();
+  const panelMinimized = useFloatingPanelMinimized();
+  const isOffloaded = Boolean(offloaded || panelMinimized);
   const result = useMemo(() => createSafeHtmlPreviewDocument(content), [content]);
 
   if (result.status === 'too-large') {
@@ -34,6 +38,17 @@ export function HtmlSafePreview({ path, content }: HtmlSafePreviewProps) {
       <div class="fb-preview-msg fb-preview-error" role="status">
         {t('chat.html_preview_unavailable')}
       </div>
+    );
+  }
+
+  if (isOffloaded) {
+    return (
+      <div
+        class="html-safe-preview-offloaded"
+        data-testid="html-safe-preview-offloaded"
+        aria-hidden="true"
+        style={{ width: '100%', height: '100%' }}
+      />
     );
   }
 
