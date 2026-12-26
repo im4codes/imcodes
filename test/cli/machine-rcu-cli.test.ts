@@ -304,7 +304,7 @@ describe('imcodes rcu CLI (machine-rcu)', () => {
     for (const target of ['7392041865', '^^(7392041865)', 'win-office']) {
       const cap = makeCapture();
       const code = await runMachineRcuCli(
-        [target, 'shell_session1', '--', 'Write-Output', 'two words', '', "it's ok", '$env:PATH', 'a\u2019b'],
+        [target, 'shell_session1', '--', 'Write-Output', 'two words', '', 'a"b', 'C:\\dir\\', 'a\\"b', "it's ok", '$env:PATH', '%TEMP%', 'a\u2019b'],
         {
           ...cap,
           loadCredential: async () => creds,
@@ -314,11 +314,20 @@ describe('imcodes rcu CLI (machine-rcu)', () => {
         },
       );
       expect(code, target).toBe(0);
-      expect(computerUseCall).toHaveBeenLastCalledWith({
-        machine: target,
-        tool: 'shell_session1',
-        arguments: { command: "& 'Write-Output' 'two words' '' 'it''s ok' '$env:PATH' 'a\u2019\u2019b'" },
-      });
+      const sentCmd = (computerUseCall.mock.calls.at(-1)?.[0]?.arguments as { command: string }).command;
+      expect(sentCmd).toBe(
+        formatShellSession1CommandTokens(
+          ['Write-Output', 'two words', '', 'a"b', 'C:\\dir\\', 'a\\"b', "it's ok", '$env:PATH', '%TEMP%', 'a\u2019b'],
+          'powershell',
+        ),
+      );
+      // Native executables go through ProcessStartInfo with CommandLineToArgvW quoting (preserves "" in PS 5.1)
+      expect(sentCmd).toContain("$__r.CommandType -eq 'Application'");
+      expect(sentCmd).toContain('Diagnostics.Process');
+      expect(sentCmd).toContain(`$__s.Arguments='"two words" "" "a\\"b" "C:\\dir\\\\" "a\\\\\\"b" "it''s ok" "$env:PATH" "%TEMP%" "a\u2019\u2019b"'`);
+      // Cmdlets/functions/scripts fall back to `& $__c @__a`
+      expect(sentCmd).toContain(`$__a=@('two words','','a"b','C:\\dir\\','a\\"b','it''s ok','$env:PATH','%TEMP%','a\u2019\u2019b')`);
+      expect(sentCmd).toContain('else{& $__c @__a}');
     }
 
     // Single raw PowerShell command string stays verbatim
@@ -357,7 +366,7 @@ describe('imcodes rcu CLI (machine-rcu)', () => {
     expect(computerUseCall).toHaveBeenLastCalledWith({
       machine: 'local',
       tool: 'shell_session1',
-      arguments: { command: "& 'Write-Output' 'two words' ''" },
+      arguments: { command: formatShellSession1CommandTokens(['Write-Output', 'two words', ''], 'powershell') },
     });
 
     // Control-plane error during target OS lookup fails closed without dispatching

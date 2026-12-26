@@ -37,6 +37,7 @@ import {
   createSessionTurnAuthorityStateLoader,
   type RefreshSharedMachineAuthorityFn,
 } from '../daemon/shared-machine-authority.js';
+import { quoteWindowsArgument } from '../node/windows-user-session.js';
 import { shellQuote } from '../util/shell-quote.js';
 
 const COMPUTER_USE_TOOL_SET = new Set<string>(COMPUTER_USE_TOOLS);
@@ -263,9 +264,27 @@ function quotePowerShellSingle(value: string): string {
 }
 
 /**
+ * Build a Windows PowerShell 5.1-compatible command that preserves exact argv boundaries
+ * (including empty strings, spaces, literal quotes, and trailing backslashes) for native
+ * executables via `ProcessStartInfo` while still supporting cmdlets/functions/scripts via `&`.
+ */
+function formatPowerShellCommandTokens(tokens: readonly string[]): string {
+  const psCommand = quotePowerShellSingle(tokens[0]!);
+  const args = tokens.slice(1);
+  const psArgs = `@(${args.map(quotePowerShellSingle).join(',')})`;
+  const nativeArgsLine = quotePowerShellSingle(args.map(quoteWindowsArgument).join(' '));
+  return [
+    `$__c=${psCommand}`,
+    `$__a=${psArgs}`,
+    `$__r=Get-Command -Name $__c -ErrorAction Stop|Select-Object -First 1`,
+    `if($__r.CommandType -eq 'Application'){$__p=New-Object Diagnostics.Process;$__s=$__p.StartInfo;$__s.FileName=$__r.Source;$__s.Arguments=${nativeArgsLine};$__s.UseShellExecute=$false;$__s.RedirectStandardOutput=$true;$__s.RedirectStandardError=$true;$__s.WorkingDirectory=(Get-Location -PSProvider FileSystem).ProviderPath;[void]$__p.Start();$__o=$__p.StandardOutput.ReadToEndAsync();$__e=$__p.StandardError.ReadToEndAsync();$__p.WaitForExit();[Console]::Out.Write($__o.GetAwaiter().GetResult());[Console]::Error.Write($__e.GetAwaiter().GetResult());exit $__p.ExitCode}else{& $__c @__a}`,
+  ].join(';');
+}
+
+/**
  * Serialize `shell_session1` positional command tokens for the target shell.
  * A single token is treated as a raw command string verbatim (matching `--stdin`);
- * multiple tokens preserve exact argv boundaries for POSIX `sh`/`bash` or Windows PowerShell.
+ * multiple tokens preserve exact argv boundaries for POSIX `sh`/`bash` or Windows PowerShell 5.1+.
  */
 export function formatShellSession1CommandTokens(
   tokens: readonly string[],
@@ -274,7 +293,7 @@ export function formatShellSession1CommandTokens(
   if (tokens.length === 0) return '';
   if (tokens.length === 1) return tokens[0]!;
   if (shell === 'powershell') {
-    return `& ${tokens.map(quotePowerShellSingle).join(' ')}`;
+    return formatPowerShellCommandTokens(tokens);
   }
   return tokens.map(shellQuote).join(' ');
 }
