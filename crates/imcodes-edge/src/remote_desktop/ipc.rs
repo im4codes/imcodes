@@ -10084,12 +10084,18 @@ exit 0
             format!(
                 r#"#!/usr/bin/env python3
 import os, socket, time
-with open({sock_file:?}, "w") as f:
+sock_file = {sock_file:?}
+sock_tmp = sock_file + ".tmp"
+with open(sock_tmp, "w") as f:
     f.write(os.environ["IMCODES_REMOTE_DESKTOP_SOCKET"])
-with open({pid_file:?}, "w") as f:
-    f.write(str(os.getpid()))
+os.replace(sock_tmp, sock_file)
 sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 sock.connect(os.environ["IMCODES_REMOTE_DESKTOP_SOCKET"])
+pid_file = {pid_file:?}
+pid_tmp = pid_file + ".tmp"
+with open(pid_tmp, "w") as f:
+    f.write(str(os.getpid()))
+os.replace(pid_tmp, pid_file)
 # Hold connected WITHOUT sending HELLO so accept_uds_worker blocks until cancelled.
 time.sleep(30)
 "#,
@@ -10116,38 +10122,40 @@ time.sleep(30)
         };
         let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
 
-        let cancel_notify = Arc::new(tokio::sync::Notify::new());
-        let cancel_rx = Arc::clone(&cancel_notify);
         let cancel_sock_check = captured_sock_file.clone();
         let cancel_pid_check = worker_pid_file.clone();
-        tokio::spawn(async move {
-            for _ in 0..100 {
-                if cancel_pid_check.exists() && cancel_sock_check.exists() {
-                    tokio::time::sleep(Duration::from_millis(30)).await;
-                    cancel_rx.notify_one();
-                    return;
+        let wait_ready = async move {
+            let pid = wait_for_valid_pid_file_for_test(&cancel_pid_check, Duration::from_secs(5)).await;
+            let sock_deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let sock_path = loop {
+                if let Ok(raw) = fs::read_to_string(&cancel_sock_check) {
+                    let trimmed = raw.trim();
+                    if !trimmed.is_empty() {
+                        break PathBuf::from(trimmed);
+                    }
                 }
-                tokio::time::sleep(Duration::from_millis(15)).await;
-            }
-            cancel_rx.notify_one();
-        });
-
-        let outcome = tokio::select! {
-            _ = cancel_notify.notified() => Err("cancelled".to_string()),
-            res = launcher.start_worker(1, ev_tx) => res.map(|_| ()),
+                if std::time::Instant::now() >= sock_deadline {
+                    panic!(
+                        "timed out waiting for non-empty socket path in {}",
+                        cancel_sock_check.display()
+                    );
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            (pid, sock_path)
         };
-        assert_eq!(outcome.unwrap_err(), "cancelled");
 
-        let sock_path = PathBuf::from(fs::read_to_string(&captured_sock_file).unwrap().trim());
+        let (peer_pid, sock_path) = tokio::select! {
+            ready = wait_ready => ready,
+            res = launcher.start_worker(1, ev_tx) => {
+                panic!("start_worker finished unexpectedly before cancel readiness: {:?}", res.map(|_| ()));
+            }
+        };
+
         let excl_dir = sock_path.parent().unwrap().to_path_buf();
         assert!(!sock_path.exists(), "cancelled start_worker must clean up UDS socket");
         assert!(!excl_dir.exists(), "cancelled start_worker must clean up exclusive runtime dir");
 
-        let peer_pid: i32 = fs::read_to_string(&base.join("peer.pid"))
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
                 let rc = unsafe { libc::kill(peer_pid, 0) };
@@ -12108,18 +12116,7 @@ time.sleep(30)
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let pid_check = pid_file.clone();
         let pid_wait_task = tokio::spawn(async move {
-            let pid_deadline = std::time::Instant::now() + Duration::from_secs(5);
-            let pid: libc::pid_t = loop {
-                if let Ok(pid_str) = std::fs::read_to_string(&pid_check) {
-                    if let Ok(parsed) = pid_str.trim().parse::<libc::pid_t>() {
-                        break parsed;
-                    }
-                }
-                if std::time::Instant::now() >= pid_deadline {
-                    panic!("timed out waiting for valid child pid in {}", pid_check.display());
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            };
+            let pid = wait_for_valid_pid_file_for_test(&pid_check, Duration::from_secs(5)).await;
             let _ = cancel_tx.send(1);
             pid
         });
@@ -12150,18 +12147,7 @@ time.sleep(30)
         let (cancel_tx3, mut cancel_rx3) = watch::channel(0u64);
         let pid_check3 = pid_file3.clone();
         let pid_wait_task3 = tokio::spawn(async move {
-            let pid_deadline = std::time::Instant::now() + Duration::from_secs(5);
-            let pid: libc::pid_t = loop {
-                if let Ok(pid_str) = std::fs::read_to_string(&pid_check3) {
-                    if let Ok(parsed) = pid_str.trim().parse::<libc::pid_t>() {
-                        break parsed;
-                    }
-                }
-                if std::time::Instant::now() >= pid_deadline {
-                    panic!("timed out waiting for valid child pid in {}", pid_check3.display());
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            };
+            let pid = wait_for_valid_pid_file_for_test(&pid_check3, Duration::from_secs(5)).await;
             let _ = cancel_tx3.send(1);
             pid
         });
@@ -12181,5 +12167,53 @@ time.sleep(30)
         let alive = unsafe { libc::kill(child_pid3, 0) } == 0;
         assert!(!alive, "child process {child_pid3} still alive after reaper completed!");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wait_for_valid_pid_file_ignores_empty_until_populated() {
+        let dir = std::env::temp_dir().join(format!("imcodes-pid-wait-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("delayed.pid");
+        // Pre-create an empty file to mimic non-atomic creation before flush.
+        fs::write(&pid_file, "").unwrap();
+
+        let writer_path = pid_file.clone();
+        let writer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let tmp = writer_path.with_extension("pid.tmp");
+            fs::write(&tmp, "42424\n").unwrap();
+            fs::rename(&tmp, &writer_path).unwrap();
+        });
+
+        let observed = wait_for_valid_pid_file_for_test(&pid_file, Duration::from_secs(2)).await;
+        writer.await.unwrap();
+        assert_eq!(observed, 42424);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(all(test, unix))]
+pub(crate) async fn wait_for_valid_pid_file_for_test(
+    pid_file: &Path,
+    timeout: Duration,
+) -> libc::pid_t {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if let Ok(raw) = std::fs::read_to_string(pid_file) {
+            if let Ok(pid) = raw.trim().parse::<libc::pid_t>() {
+                if pid > 0 {
+                    return pid;
+                }
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            panic!(
+                "timed out waiting for valid positive pid in {}",
+                pid_file.display()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }

@@ -37436,19 +37436,12 @@ done
                 .await
         });
 
-        // Wait until child pid is atomically written and parses to a valid pid_t
-        let pid_deadline = Instant::now() + Duration::from_secs(5);
-        let child_pid: libc::pid_t = loop {
-            if let Ok(pid_str) = std::fs::read_to_string(&pid_file) {
-                if let Ok(pid) = pid_str.trim().parse::<libc::pid_t>() {
-                    break pid;
-                }
-            }
-            if Instant::now() >= pid_deadline {
-                panic!("timed out waiting for valid child pid in {}", pid_file.display());
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        };
+        // Wait until child pid is atomically written and parses to a valid positive pid_t
+        let child_pid = crate::remote_desktop::ipc::wait_for_valid_pid_file_for_test(
+            &pid_file,
+            Duration::from_secs(5),
+        )
+        .await;
 
         // Spawn 2nd caller while 1st holds mutex; it must wait until 1st cancels + reaps child
         let m2 = Arc::clone(&mgr);
