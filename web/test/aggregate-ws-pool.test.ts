@@ -19,6 +19,8 @@ import {
   type AggregatePooledWsLike,
 } from '../src/aggregate-ws-pool.js';
 import { MSG_DAEMON_ONLINE, MSG_DAEMON_OFFLINE } from '@shared/ack-protocol.js';
+import { DAEMON_MSG } from '@shared/daemon-events.js';
+import { SUBSESSION_CREATED_BATCH_MSG } from '@shared/scale-limits.js';
 import type { ServerMessage } from '../src/ws-client.js';
 
 function createMockWs(serverId: string, initialConnected = true) {
@@ -369,5 +371,106 @@ describe('AggregateWsPool', () => {
 
     await new Promise((resolve) => setTimeout(resolve, 25));
     expect(ran).toEqual(['sync', 'microtask', 'flushed']);
+  });
+
+  it('keeps parked subSessions live across created/batch/sync/removed events, rejects stale activityGeneration, and invokes background refresher on reconnect', () => {
+    const key = buildAggregateWsPoolKey(acct, 'srv-subs', null);
+    const refresher = vi.fn();
+    const { ws } = pool.acquire({ key, serverId: 'srv-subs', accountScopeKey: acct, maxEntries: 6, create: () => createMockWs('srv-subs', true) });
+    pool.setBackgroundSubSessionRefresher(key, refresher);
+    pool.park(key, {
+      daemonOnline: true,
+      sessionsLoaded: true,
+      subSessionsLoaded: true,
+      subSessions: [{
+        id: 'sub-existing',
+        serverId: 'srv-subs',
+        type: 'codex-sdk',
+        sessionName: 'deck_sub_sub-existing',
+        runtimeType: 'transport',
+        providerId: 'codex-sdk',
+        providerSessionId: null,
+        shellBin: null,
+        cwd: '/a',
+        label: 'Existing',
+        closedAt: null,
+        ccSessionId: null,
+        geminiSessionId: null,
+        ccPresetId: null,
+        parentSession: 'deck_cd_brain',
+        description: null,
+        createdAt: 1,
+        updatedAt: 1,
+        state: 'running',
+        activityGeneration: { scope: 'session', sessionName: 'deck_sub_sub-existing', generation: 10 },
+      }],
+    }, 6);
+
+    // Created + batch create
+    ws.emitMessage({
+      type: 'subsession.created',
+      id: 'sub-new-1',
+      sessionName: 'deck_sub_sub-new-1',
+      sessionType: 'codex-sdk',
+      parentSession: 'deck_cd_brain',
+      label: 'New 1',
+      state: 'idle',
+      activityGeneration: { scope: 'session', sessionName: 'deck_sub_sub-new-1', generation: 1 },
+    } as unknown as ServerMessage);
+    ws.emitMessage({
+      type: SUBSESSION_CREATED_BATCH_MSG,
+      items: [
+        {
+          id: 'sub-batch-1',
+          sessionName: 'deck_sub_sub-batch-1',
+          sessionType: 'shell',
+          parentSession: 'deck_cd_brain',
+          label: 'Batch 1',
+          state: 'running',
+        },
+        {
+          // Stale update for sub-existing MUST be rejected
+          id: 'sub-existing',
+          state: 'idle',
+          label: 'Stale Label',
+          activityGeneration: { scope: 'session', sessionName: 'deck_sub_sub-existing', generation: 9 },
+        },
+      ],
+    } as unknown as ServerMessage);
+
+    let subs = pool.getSnapshot(key)?.subSessions ?? [];
+    expect(subs.map((s) => s.id)).toEqual(['sub-existing', 'sub-new-1', 'sub-batch-1']);
+    expect(subs.find((s) => s.id === 'sub-existing')?.state).toBe('running');
+    expect(subs.find((s) => s.id === 'sub-existing')?.label).toBe('Existing');
+
+    // Sync: stale rejected, newer accepted
+    ws.emitMessage({
+      type: 'subsession.sync',
+      id: 'sub-existing',
+      state: 'error',
+      label: 'Should Ignore',
+      activityGeneration: { scope: 'session', sessionName: 'deck_sub_sub-existing', generation: 8 },
+    } as unknown as ServerMessage);
+    expect(pool.getSnapshot(key)?.subSessions.find((s) => s.id === 'sub-existing')?.state).toBe('running');
+
+    ws.emitMessage({
+      type: 'subsession.sync',
+      id: 'sub-existing',
+      state: 'idle',
+      label: 'Updated Label',
+      activityGeneration: { scope: 'session', sessionName: 'deck_sub_sub-existing', generation: 11 },
+    } as unknown as ServerMessage);
+    expect(pool.getSnapshot(key)?.subSessions.find((s) => s.id === 'sub-existing')?.state).toBe('idle');
+    expect(pool.getSnapshot(key)?.subSessions.find((s) => s.id === 'sub-existing')?.label).toBe('Updated Label');
+
+    // Removed by sessionName or id
+    ws.emitMessage({ type: 'subsession.removed', sessionName: 'deck_sub_sub-new-1' } as unknown as ServerMessage);
+    ws.emitMessage({ type: 'subsession.removed', id: 'sub-batch-1' } as unknown as ServerMessage);
+    expect(pool.getSnapshot(key)?.subSessions.map((s) => s.id)).toEqual(['sub-existing']);
+
+    // Reconnect triggers background refresher without touching App state
+    ws.emitMessage({ type: 'session.event', event: 'connected', session: '', state: 'idle' } as ServerMessage);
+    ws.emitMessage({ type: DAEMON_MSG.RECONNECTED } as unknown as ServerMessage);
+    expect(refresher).toHaveBeenCalledTimes(2);
   });
 });

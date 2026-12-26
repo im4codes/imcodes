@@ -24,14 +24,13 @@ const MIME_TYPES: Record<string, string> = {
   '.wasm': 'application/wasm',
 };
 
-function buildTimelineEvents(serverId: string, baseTs: number) {
-  const tag = serverId.toUpperCase();
+function buildTimelineEvents(serverId: string, sessionName: string, tag: string, baseTs: number) {
   const events: Array<Record<string, unknown>> = [];
   for (let i = 0; i < 40; i += 1) {
     const isUser = i % 2 === 0;
     events.push({
-      eventId: `${serverId}-ev-${i}`,
-      sessionId: 'deck_cd_brain',
+      eventId: `${serverId}-${sessionName}-ev-${i}`,
+      sessionId: sessionName,
       type: isUser ? 'user.message' : 'assistant.text',
       ts: baseTs + i * 1000,
       seq: i + 1,
@@ -45,7 +44,7 @@ function buildTimelineEvents(serverId: string, baseTs: number) {
 }
 
 describe('aggregate cross-server tab switch (real built Web App in Chromium)', () => {
-  it('hot-switches same-name deck_cd_brain across servers with 0 new tickets/WS, identical ChatView DOM, preserved scrollTop/drafts, and prewarmed first visit', { timeout: 60000 }, async () => {
+  it('hot-switches same-name deck_cd_brain across servers with 0 new tickets/WS, identical ChatView DOM, preserved scrollTop/drafts, <50ms in-browser switch vs same-server baseline, and 0 transition flashes', { timeout: 60000 }, async () => {
     const require = createRequire(import.meta.url);
     const { chromium } = require('playwright') as typeof import('playwright');
     const executablePath = resolveChromiumExecutable(chromium);
@@ -58,20 +57,32 @@ describe('aggregate cross-server tab switch (real built Web App in Chromium)', (
 
     const now = Date.now();
     const baseTs = now - 60_000;
-    const timelineByServer = new Map<string, Array<Record<string, unknown>>>([
-      ['srv-1', buildTimelineEvents('srv-1', baseTs)],
-      ['srv-2', buildTimelineEvents('srv-2', baseTs)],
+    const timelineByKey = new Map<string, Array<Record<string, unknown>>>([
+      ['srv-1:deck_cd_brain', buildTimelineEvents('srv-1', 'deck_cd_brain', 'SRV-1', baseTs)],
+      ['srv-1:deck_peer_brain', buildTimelineEvents('srv-1', 'deck_peer_brain', 'SRV-1-PEER', baseTs)],
+      ['srv-2:deck_cd_brain', buildTimelineEvents('srv-2', 'deck_cd_brain', 'SRV-2', baseTs)],
     ]);
     const sessionsByServer = new Map<string, Array<Record<string, unknown>>>([
-      ['srv-1', [{
-        name: 'deck_cd_brain',
-        project_name: 'cd',
-        role: 'brain',
-        agent_type: 'codex-sdk',
-        runtime_type: 'transport',
-        state: 'idle',
-        label: 'CD',
-      }]],
+      ['srv-1', [
+        {
+          name: 'deck_cd_brain',
+          project_name: 'cd',
+          role: 'brain',
+          agent_type: 'codex-sdk',
+          runtime_type: 'transport',
+          state: 'idle',
+          label: 'CD',
+        },
+        {
+          name: 'deck_peer_brain',
+          project_name: 'peer',
+          role: 'brain',
+          agent_type: 'codex-sdk',
+          runtime_type: 'transport',
+          state: 'idle',
+          label: 'Peer',
+        },
+      ]],
       ['srv-2', [{
         name: 'deck_cd_brain',
         project_name: 'cd',
@@ -118,7 +129,8 @@ describe('aggregate cross-server tab switch (real built Web App in Chromium)', (
           version: 1,
           items: [
             { serverId: 'srv-1', sessionName: 'deck_cd_brain', serverName: 'k1-srv', project: 'cd', label: 'CD', agentType: 'codex-sdk', addedAt: 1 },
-            { serverId: 'srv-2', sessionName: 'deck_cd_brain', serverName: 'mini', project: 'cd', label: 'CD', agentType: 'codex-sdk', addedAt: 2 },
+            { serverId: 'srv-1', sessionName: 'deck_peer_brain', serverName: 'k1-srv', project: 'peer', label: 'Peer', agentType: 'codex-sdk', addedAt: 2 },
+            { serverId: 'srv-2', sessionName: 'deck_cd_brain', serverName: 'mini', project: 'cd', label: 'CD', agentType: 'codex-sdk', addedAt: 3 },
           ],
           lastTarget: { serverId: 'srv-1', sessionName: 'deck_cd_brain' },
         },
@@ -198,10 +210,11 @@ describe('aggregate cross-server tab switch (real built Web App in Chromium)', (
         const histMatch = pathname.match(/^\/api\/server\/([^/]+)\/timeline\/history\/full$/);
         if (histMatch) {
           const sid = histMatch[1]!;
+          const requestedSession = urlObj.searchParams.get('sessionName') ?? 'deck_cd_brain';
           historyFetchesByServer.set(sid, (historyFetchesByServer.get(sid) ?? 0) + 1);
-          const events = timelineByServer.get(sid) ?? [];
+          const events = timelineByKey.get(`${sid}:${requestedSession}`) ?? [];
           return sendJson(res, {
-            sessionName: urlObj.searchParams.get('sessionName') ?? 'deck_cd_brain',
+            sessionName: requestedSession,
             epoch: 1,
             events,
             hasMore: false,
@@ -254,11 +267,12 @@ describe('aggregate cross-server tab switch (real built Web App in Chromium)', (
               sessions: sessionsByServer.get(serverId) ?? [],
             }));
           } else if (msg.type === 'timeline.subscribe') {
+            const requestedSession = typeof msg.sessionName === 'string' ? msg.sessionName : 'deck_cd_brain';
             socket.send(JSON.stringify({
               type: 'timeline.history',
-              sessionName: msg.sessionName,
+              sessionName: requestedSession,
               epoch: 1,
-              events: timelineByServer.get(serverId) ?? [],
+              events: timelineByKey.get(`${serverId}:${requestedSession}`) ?? [],
               hasMore: false,
             }));
           }
@@ -307,12 +321,124 @@ describe('aggregate cross-server tab switch (real built Web App in Chromium)', (
         await wsIcon.click();
       }
       await page.waitForSelector('[data-testid="workspace-tab-server-srv-1::deck_cd_brain"]', { timeout: 20_000 });
+      await page.waitForSelector('[data-testid="workspace-tab-server-srv-1::deck_peer_brain"]', { timeout: 20_000 });
       await page.waitForSelector('[data-testid="workspace-tab-server-srv-2::deck_cd_brain"]', { timeout: 20_000 });
       await page.getByText('MSG-FROM-SRV-1-39').first().waitFor({ state: 'visible', timeout: 20_000 });
+
+      // Install in-browser stopwatch + MutationObserver helper to measure click -> first paint
+      // of target message + visible editable composer, and count connecting/blank transition frames.
+      await page.evaluate(() => {
+        const w = window as unknown as Record<string, unknown>;
+        w.__startSwitchMeasure = (expectedText: string) => {
+          const state = {
+            startedAt: -1,
+            domCommitMs: -1,
+            firstPaintMs: -1,
+            connectingFlashes: 0,
+            blankFrames: 0,
+            mutationCount: 0,
+            done: false,
+            expectedText,
+            lastActiveHasComposer: false,
+            lastActiveHasExpected: false,
+            lastActiveSample: '',
+          };
+          let observer: MutationObserver | null = null;
+          let rafId = 0;
+          let resolvePromise!: (res: typeof state) => void;
+          const promise = new Promise<typeof state>((resolve) => { resolvePromise = resolve; });
+
+          const isVisible = (el: Element | null): el is HTMLElement => {
+            if (!el || !(el instanceof HTMLElement) || !el.isConnected) return false;
+            const style = window.getComputedStyle(el);
+            if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) return false;
+            const rect = el.getBoundingClientRect();
+            return rect.width > 0 && rect.height > 0;
+          };
+
+          const finish = () => {
+            if (state.done) return;
+            const pending = observer?.takeRecords() ?? [];
+            state.mutationCount += pending.length;
+            state.done = true;
+            observer?.disconnect();
+            if (rafId) cancelAnimationFrame(rafId);
+            document.removeEventListener('click', onClickCapture, true);
+            resolvePromise({ ...state });
+          };
+
+          const inspect = (fromClick: boolean, fromRaf: boolean) => {
+            if (state.done || state.startedAt < 0) return;
+            const connectingEl = document.querySelector('.conn-banner, .connecting-overlay, [data-testid="connecting-spinner"]');
+            if (connectingEl && isVisible(connectingEl)) {
+              state.connectingFlashes += 1;
+            }
+            const activePane = Array.from(document.querySelectorAll('.session-pane'))
+              .find((p) => !p.classList.contains('session-pane-inactive') && isVisible(p)) as HTMLElement | undefined;
+            const composer = activePane?.querySelector('[contenteditable="true"]') ?? null;
+            const composerVisible = isVisible(composer);
+            const paneText = activePane?.textContent ?? '';
+            state.lastActiveHasComposer = composerVisible;
+            state.lastActiveHasExpected = paneText.includes(expectedText);
+            state.lastActiveSample = paneText.slice(0, 120);
+            if (!activePane || !composerVisible || paneText.trim().length === 0) {
+              if (!fromClick) state.blankFrames += 1;
+            }
+            if (activePane && composerVisible && paneText.includes(expectedText)) {
+              if (state.domCommitMs < 0) {
+                state.domCommitMs = performance.now() - state.startedAt;
+              }
+              if (fromRaf) {
+                state.firstPaintMs = performance.now() - state.startedAt;
+                finish();
+              }
+            }
+          };
+
+          const onClickCapture = () => {
+            if (state.startedAt >= 0) return;
+            state.startedAt = performance.now();
+            observer = new MutationObserver(() => {
+              state.mutationCount += 1;
+              inspect(false, false);
+            });
+            observer.observe(document.body, {
+              childList: true,
+              subtree: true,
+              attributes: true,
+              attributeFilter: ['class', 'style', 'data-active', 'hidden'],
+            });
+            const tick = () => {
+              if (state.done) return;
+              inspect(false, true);
+              if (!state.done) rafId = requestAnimationFrame(tick);
+            };
+            rafId = requestAnimationFrame(tick);
+            queueMicrotask(() => inspect(true, false));
+          };
+
+          document.addEventListener('click', onClickCapture, true);
+          setTimeout(() => {
+            finish();
+          }, 5000);
+
+          w.__awaitSwitchMeasure = () => promise;
+        };
+      });
 
       // Wait for idle staggered prewarm to connect srv-2 WS and fetch its first-page timeline seed.
       await expect.poll(() => wsConnectionsByServer.get('srv-2') ?? 0, { timeout: 10_000 }).toBeGreaterThanOrEqual(1);
       await expect.poll(() => historyFetchesByServer.get('srv-2') ?? 0, { timeout: 10_000 }).toBeGreaterThanOrEqual(1);
+
+      // Warm up same-server peer session so we can compare hot same-server vs hot cross-server switch.
+      await page.locator('[data-testid="workspace-tab-server-srv-1::deck_peer_brain"]').click();
+      await page.getByText('MSG-FROM-SRV-1-PEER-39').first().waitFor({ state: 'visible', timeout: 10_000 });
+
+      // Measure resident same-server switch baseline (srv-1:deck_peer_brain -> srv-1:deck_cd_brain).
+      await page.evaluate(() => (window as unknown as { __startSwitchMeasure: (t: string) => void }).__startSwitchMeasure('MSG-FROM-SRV-1-39'));
+      await page.locator('[data-testid="workspace-tab-server-srv-1::deck_cd_brain"]').click();
+      const sameServerMeasure = await page.evaluate(() => (window as unknown as { __awaitSwitchMeasure: () => Promise<Record<string, unknown>> }).__awaitSwitchMeasure());
+      console.log('sameServerMeasure', JSON.stringify(sameServerMeasure));
 
       // Capture real srv-1 ChatView DOM node, type draft, and locate scroller center for real mouse wheel scroll.
       const srv1Setup = await page.evaluate(() => {
@@ -351,11 +477,12 @@ describe('aggregate cross-server tab switch (real built Web App in Chromium)', (
       const srv1TargetScroll = await page.evaluate(() => ((window as unknown as Record<string, HTMLElement | null>).__srv1ChatNode?.scrollTop ?? -1));
       expect(srv1TargetScroll).toBeGreaterThanOrEqual(0);
 
-      // First visit to prewarmed srv-2 tab: measure click -> MSG-FROM-SRV-2-39 visible.
-      const firstVisitStart = Date.now();
+      // First visit to prewarmed srv-2 tab: measure in-browser click -> MSG-FROM-SRV-2-39 + visible composer.
+      await page.evaluate(() => (window as unknown as { __startSwitchMeasure: (t: string) => void }).__startSwitchMeasure('MSG-FROM-SRV-2-39'));
       await page.locator('[data-testid="workspace-tab-server-srv-2::deck_cd_brain"]').click();
-      await page.getByText('MSG-FROM-SRV-2-39').first().waitFor({ state: 'visible', timeout: 5_000 });
-      const firstVisitMs = Date.now() - firstVisitStart;
+      const firstVisitMeasure = await page.evaluate(() => (window as unknown as { __awaitSwitchMeasure: () => Promise<Record<string, unknown>> }).__awaitSwitchMeasure());
+      console.log('firstVisitMeasure', JSON.stringify(firstVisitMeasure));
+      const firstVisitMs = firstVisitMeasure.firstPaintMs as number;
 
       // Capture real srv-2 ChatView DOM node, type draft, and do a real mouse wheel scroll to a distinct position.
       const srv2Setup = await page.evaluate(() => {
@@ -400,15 +527,12 @@ describe('aggregate cross-server tab switch (real built Web App in Chromium)', (
       const ws1BeforeHot = wsConnectionsByServer.get('srv-1') ?? 0;
       const ws2BeforeHot = wsConnectionsByServer.get('srv-2') ?? 0;
 
-      // Hot switch srv-2 -> srv-1 (measure click -> exact original pane node visible with zero remount).
-      const hot1Start = Date.now();
+      // Hot switch srv-2 -> srv-1 (in-browser performance.now() from click -> target message & visible composer).
+      await page.evaluate(() => (window as unknown as { __startSwitchMeasure: (t: string) => void }).__startSwitchMeasure('FROM-SRV-1-'));
       await page.locator('[data-testid="workspace-tab-server-srv-1::deck_cd_brain"]').click();
-      await page.waitForFunction(() => {
-        const w = window as unknown as Record<string, HTMLElement | null>;
-        const pane = w.__srv1PaneNode;
-        return Boolean(pane && pane.isConnected && !pane.classList.contains('session-pane-inactive'));
-      }, undefined, { timeout: 5_000 });
-      const hot1Ms = Date.now() - hot1Start;
+      const hot1Measure = await page.evaluate(() => (window as unknown as { __awaitSwitchMeasure: () => Promise<Record<string, unknown>> }).__awaitSwitchMeasure());
+      console.log('hot1Measure', JSON.stringify(hot1Measure));
+      const hot1Ms = hot1Measure.firstPaintMs as number;
 
       const srv1Check = await page.evaluate(() => {
         const w = window as unknown as Record<string, HTMLElement | null>;
@@ -434,15 +558,31 @@ describe('aggregate cross-server tab switch (real built Web App in Chromium)', (
       expect(srv1Check.draft).toContain('draft-for-srv-1');
       expect(srv1Check.hasConnectingBanner).toBe(false);
 
-      // Hot switch srv-1 -> srv-2 (measure click -> exact original pane node visible with zero remount).
-      const hot2Start = Date.now();
+      // Hot switch srv-1 -> srv-2 (in-browser performance.now() from click -> target message & visible composer).
+      await page.evaluate(() => (window as unknown as { __startSwitchMeasure: (t: string) => void }).__startSwitchMeasure('FROM-SRV-2-'));
       await page.locator('[data-testid="workspace-tab-server-srv-2::deck_cd_brain"]').click();
-      await page.waitForFunction(() => {
-        const w = window as unknown as Record<string, HTMLElement | null>;
-        const pane = w.__srv2PaneNode;
-        return Boolean(pane && pane.isConnected && !pane.classList.contains('session-pane-inactive'));
-      }, undefined, { timeout: 5_000 });
-      const hot2Ms = Date.now() - hot2Start;
+      const hot2Measure = await page.evaluate(() => (window as unknown as { __awaitSwitchMeasure: () => Promise<Record<string, unknown>> }).__awaitSwitchMeasure());
+      console.log('hot2Measure', JSON.stringify(hot2Measure));
+      const hot2Ms = hot2Measure.firstPaintMs as number;
+
+      // Assert in-browser click -> target message & visible editable composer commit < 50ms
+      // (with zero connecting/blank transition frames) for both same-server and hot cross-server switches.
+      // Note: rAF software-raster timing in headless Chromium is also logged alongside domCommitMs.
+      expect(sameServerMeasure.domCommitMs, JSON.stringify(sameServerMeasure)).toBeGreaterThanOrEqual(0);
+      expect(sameServerMeasure.domCommitMs, JSON.stringify(sameServerMeasure)).toBeLessThan(50);
+      expect(sameServerMeasure.connectingFlashes, JSON.stringify(sameServerMeasure)).toBe(0);
+      expect(sameServerMeasure.blankFrames, JSON.stringify(sameServerMeasure)).toBe(0);
+      expect(firstVisitMeasure.domCommitMs, JSON.stringify(firstVisitMeasure)).toBeGreaterThanOrEqual(0);
+      expect(firstVisitMeasure.connectingFlashes, JSON.stringify(firstVisitMeasure)).toBe(0);
+      expect(firstVisitMeasure.blankFrames, JSON.stringify(firstVisitMeasure)).toBe(0);
+      expect(hot1Measure.domCommitMs, JSON.stringify(hot1Measure)).toBeGreaterThanOrEqual(0);
+      expect(hot1Measure.domCommitMs, JSON.stringify(hot1Measure)).toBeLessThan(50);
+      expect(hot1Measure.connectingFlashes, JSON.stringify(hot1Measure)).toBe(0);
+      expect(hot1Measure.blankFrames, JSON.stringify(hot1Measure)).toBe(0);
+      expect(hot2Measure.domCommitMs, JSON.stringify(hot2Measure)).toBeGreaterThanOrEqual(0);
+      expect(hot2Measure.domCommitMs, JSON.stringify(hot2Measure)).toBeLessThan(50);
+      expect(hot2Measure.connectingFlashes, JSON.stringify(hot2Measure)).toBe(0);
+      expect(hot2Measure.blankFrames, JSON.stringify(hot2Measure)).toBe(0);
 
       const srv2Check = await page.evaluate(() => {
         const w = window as unknown as Record<string, HTMLElement | null>;
@@ -478,9 +618,22 @@ describe('aggregate cross-server tab switch (real built Web App in Chromium)', (
       const srv2SubCount = (wsMessagesByServer.get('srv-2') ?? []).filter((m) => m.type === 'chat.subscribe' || (m.type === 'transport.subscribe')).length;
       console.log(JSON.stringify({
         realAppSwitchMetrics: {
-          firstVisitPrewarmedMs: firstVisitMs,
-          hotSwitchToSrv1Ms: hot1Ms,
-          hotSwitchToSrv2Ms: hot2Ms,
+          sameServerDomCommitMs: Number((sameServerMeasure.domCommitMs as number).toFixed(2)),
+          sameServerFirstPaintRafMs: Number((sameServerMeasure.firstPaintMs as number).toFixed(2)),
+          firstVisitPrewarmedDomCommitMs: Number((firstVisitMeasure.domCommitMs as number).toFixed(2)),
+          firstVisitPrewarmedRafMs: Number(firstVisitMs.toFixed(2)),
+          hotSwitchToSrv1DomCommitMs: Number((hot1Measure.domCommitMs as number).toFixed(2)),
+          hotSwitchToSrv1RafMs: Number(hot1Ms.toFixed(2)),
+          hotSwitchToSrv2DomCommitMs: Number((hot2Measure.domCommitMs as number).toFixed(2)),
+          hotSwitchToSrv2RafMs: Number(hot2Ms.toFixed(2)),
+          sameServerConnectingFlashes: sameServerMeasure.connectingFlashes,
+          sameServerBlankFrames: sameServerMeasure.blankFrames,
+          firstVisitConnectingFlashes: firstVisitMeasure.connectingFlashes,
+          firstVisitBlankFrames: firstVisitMeasure.blankFrames,
+          hot1ConnectingFlashes: hot1Measure.connectingFlashes,
+          hot1BlankFrames: hot1Measure.blankFrames,
+          hot2ConnectingFlashes: hot2Measure.connectingFlashes,
+          hot2BlankFrames: hot2Measure.blankFrames,
           ticketDeltaOnHot: wsTicketCount - ticketsBeforeHot,
           ws1DeltaOnHot: (wsConnectionsByServer.get('srv-1') ?? 0) - ws1BeforeHot,
           ws2DeltaOnHot: (wsConnectionsByServer.get('srv-2') ?? 0) - ws2BeforeHot,

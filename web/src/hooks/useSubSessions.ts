@@ -541,8 +541,11 @@ export function useSubSessions(
 
   // Listen for session state changes to update sub-session state
   useEffect(() => {
-    if (!ws) return;
+    if (!ws || !serverId) return;
+    const effectServerId = serverId;
     return ws.onMessage((msg) => {
+      if (serverIdRef.current !== effectServerId) return;
+      if (ws.targetsServer && !ws.targetsServer(effectServerId)) return;
       const applyStructuredQueueEvent = (queueEvent: QueueEvent) => {
         const subSessionName = queueEvent.sessionName;
         if (!subSessionName || !subSessionName.startsWith('deck_sub_')) return false;
@@ -1047,7 +1050,7 @@ export function useSubSessions(
         return next;
       });
     });
-  }, [ws]);
+  }, [ws, serverId]);
 
   const create = useCallback(async (
     type: string,
@@ -1167,6 +1170,9 @@ export function useSubSessions(
       if (!stillSameContext || !requestWs || !connectedRef.current) {
         return sub;
       }
+      if (requestWs.targetsServer && !requestWs.targetsServer(requestServerId)) {
+        return sub;
+      }
       // Ask daemon to start it — transport providers may need extra fields
       // ALL transport agent types (qwen/openclaw/copilot-sdk/cursor-headless/
       // claude-code-sdk/codex-sdk) need the full subsession.start message so the
@@ -1223,9 +1229,10 @@ export function useSubSessions(
     if (!serverId) return;
     const sub = subSessions.find((s) => s.id === id);
     if (!sub) return;
+    const targetWs = ws && (!ws.targetsServer || ws.targetsServer(serverId)) ? ws : null;
     // Stop the session
-    ws?.subSessionStop?.(sub.sessionName);
-    if (sub.incognito && (!ws || !connected)) {
+    targetWs?.subSessionStop?.(sub.sessionName);
+    if (sub.incognito && (!targetWs || !connected)) {
       getPendingIncognitoSet(serverId)?.delete(id);
       forgetIncognitoTimelineSessions(serverId, sub.sessionName);
       setSubSessions((prev) => prev.filter((s) => s.id !== id), serverId);
@@ -1239,6 +1246,7 @@ export function useSubSessions(
 
   const restart = useCallback(async (id: string) => {
     if (!serverId || !ws) return;
+    if (ws.targetsServer && !ws.targetsServer(serverId)) return;
     const sub = subSessions.find((s) => s.id === id);
     if (!sub || sub.incognito) return;
     // In-place restart: daemon kills and recreates with same ID/name.
@@ -1254,7 +1262,8 @@ export function useSubSessions(
     if (!targetServerId) return;
     const sub = subSessions.find((s) => s.id === id);
     if (sub?.incognito) {
-      ws?.send({ type: 'subsession.rename', sessionName: sub.sessionName, label });
+      const targetWs = ws && (!ws.targetsServer || ws.targetsServer(targetServerId)) ? ws : null;
+      targetWs?.send({ type: 'subsession.rename', sessionName: sub.sessionName, label });
     } else {
       await patchSubSession(targetServerId, id, { label }).catch(() => {});
     }

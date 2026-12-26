@@ -10424,6 +10424,26 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     baseline: SessionSwitchBaseline | null;
     applied: AppliedSessionRestartState | null;
   }>>(new Map());
+  const renderServerAccountUserId = selectedServerId
+    ? (ownedServerIdsRef.current.has(selectedServerId)
+        ? null
+        : (servers.find((srv) => srv.id === selectedServerId)?.accountUserId ?? null))
+    : null;
+  const renderAccountScopeKey = auth
+    ? buildAggregateWsAccountScope(auth.baseUrl, auth.userId, renderServerAccountUserId)
+    : null;
+  const renderShareTargetToken = selectedShareTarget ? `share:${shareTargetKey(selectedShareTarget)}` : 'owned';
+  const renderPoolKey = renderAccountScopeKey && selectedServerId && !selectedShareTarget
+    ? buildAggregateWsPoolKey(renderAccountScopeKey, selectedServerId, null)
+    : null;
+  const boundRenderWs = getBoundWsForTarget(
+    selectedServerId,
+    renderPoolKey,
+    renderShareTargetToken,
+    renderAccountScopeKey,
+  );
+  const boundRenderConnected = boundRenderWs ? Boolean(boundRenderWs.connected) : false;
+
   const {
     subSessions: rawSubSessions,
     visibleSubSessions: rawVisibleSubSessions,
@@ -10439,8 +10459,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     getSnapshotById: getSubSessionSnapshotById,
   } = useSubSessions(
     (nativeReady && auth) ? selectedServerId : null,
-    wsRef.current,
-    connected,
+    boundRenderWs,
+    boundRenderConnected,
     activeSession || canonicalSharedSessionName || null,
     Boolean(selectedShareTarget),
     showErrorToast,
@@ -12117,7 +12137,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
   // ── Unread counts (sidebar session tree badges) ────────────────────────────
   const sessionNames = useMemo(() => sessions.map((s) => s.name), [sessions]);
-  const unreadCounts = useUnreadCounts(sessionNames, activeSession, wsRef.current, selectedServerId);
+  const unreadCounts = useUnreadCounts(sessionNames, activeSession, boundRenderWs, selectedServerId);
 
   // Auto-create a shell sub-session when switching to a session with none.
   // Require both server-scoped state and an authoritative fresh sub-session load
@@ -12794,17 +12814,27 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const submitAskQuestionAnswer = useStableCallback((sessionName: string, toolUseId: string, answer: string, eventId?: string, targetServerId?: string): boolean => {
     const resolvedServerId = targetServerId ?? selectedServerIdRef.current;
     const isTargetOwned = Boolean(resolvedServerId && ownedServerIdsRef.current.has(resolvedServerId));
-    const targetAccountUserId = resolvedServerId
-      ? (isTargetOwned
-          ? null
-          : (serversRef.current.find((srv) => srv.id === resolvedServerId)?.accountUserId ?? null))
-      : activeAskAccountUserIdRef.current;
-    const targetAccountScopeKey = resolvedServerId && authRef.current
-      ? buildAggregateWsAccountScope(authRef.current.baseUrl, authRef.current.userId, targetAccountUserId)
+    const companionAccountUserId = (resolvedServerId && !isTargetOwned)
+      ? (serversRef.current.find((srv) => srv.id === resolvedServerId)?.accountUserId ?? null)
       : null;
     const targetShareToken = (resolvedServerId && resolvedServerId === selectedServerIdRef.current && selectedShareTargetRef.current)
       ? `share:${shareTargetKey(selectedShareTargetRef.current)}`
       : 'owned';
+    // Keep companion WS scope (null for primary owned servers) separate from the
+    // ask-question state storage scope (effective userId matching activeAskAccountUserId).
+    const wsAccountUserId = resolvedServerId
+      ? (isTargetOwned ? null : companionAccountUserId)
+      : activeAskAccountUserIdRef.current;
+    const askStateAccountUserId = resolvedServerId
+      ? (targetShareToken !== 'owned'
+          ? activeAskAccountUserIdRef.current
+          : isTargetOwned
+            ? (authRef.current?.userId ?? null)
+            : (companionAccountUserId ?? authRef.current?.userId ?? null))
+      : activeAskAccountUserIdRef.current;
+    const targetAccountScopeKey = resolvedServerId && authRef.current
+      ? buildAggregateWsAccountScope(authRef.current.baseUrl, authRef.current.userId, wsAccountUserId)
+      : null;
     const targetPoolKey = resolvedServerId && targetAccountScopeKey && targetShareToken === 'owned'
       ? buildAggregateWsPoolKey(targetAccountScopeKey, resolvedServerId, null)
       : null;
@@ -12845,7 +12875,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       answer,
       false,
       false,
-      targetAccountUserId,
+      askStateAccountUserId,
     );
     // Keep optimistic local card dismissal only for the currently active server
     // so answering for a non-active resident server never closes the active card.
@@ -13751,7 +13781,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   });
 
   // Provider status (hoisted to app level so it's always listening — dialogs mount later)
-  const { isProviderConnected, getRemoteSessions, refreshSessions } = useProviderStatus(wsRef.current);
+  const { isProviderConnected, getRemoteSessions, refreshSessions } = useProviderStatus(boundRenderWs);
 
   const [selectedServerAccountScopeState, setSelectedServerAccountScopeState] = useState<{
     serverId: string;
@@ -17157,6 +17187,21 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           ws: wsRef.current,
           maxEntries: getAggregateWsPoolMax(isMobilePoolRuntime),
           snapshotPatch: leavingSnapshotPatch,
+        });
+        aggregateWsPool.setBackgroundSubSessionRefresher(leavingPoolKey, () => {
+          if (!aggregateViewActiveRef.current || !authRef.current) return;
+          if (authRef.current.userId !== activeAuth.userId || authRef.current.baseUrl !== activeAuth.baseUrl) return;
+          void listSubSessions(leavingServerIdForPool)
+            .then((list) => {
+              if (!aggregateViewActiveRef.current || !authRef.current) return;
+              if (authRef.current.userId !== activeAuth.userId || authRef.current.baseUrl !== activeAuth.baseUrl) return;
+              aggregateWsPool.updateSnapshot(leavingPoolKey, (prev) => ({
+                ...prev,
+                subSessions: list.map((item) => mergeLoadedSubSession(item)),
+                subSessionsLoaded: true,
+              }));
+            })
+            .catch(() => { /* best-effort background reconcile */ });
         });
         if (wsOwnerRef.current?.ws === wsRef.current) {
           wsOwnerRef.current = { ...wsOwnerRef.current, poolKey: leavingPoolKey };
@@ -21658,22 +21703,26 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               accountUserId: entry.accountUserId,
             }),
           });
-          if (poolEntry && !poolEntry.snapshot.subSessionsLoaded) {
+          const refreshSubSessionsForPool = () => {
+            if (cancelled || !aggregateViewActiveRef.current || !authRef.current) return;
+            if (authRef.current.userId !== auth.userId || authRef.current.baseUrl !== auth.baseUrl) return;
             void listSubSessions(entry.serverId)
               .then((list) => {
                 if (cancelled || !aggregateViewActiveRef.current || !authRef.current) return;
                 if (authRef.current.userId !== auth.userId || authRef.current.baseUrl !== auth.baseUrl) return;
-                aggregateWsPool.updateSnapshot(key, (prev) => (
-                  prev.subSessionsLoaded
-                    ? prev
-                    : {
-                        ...prev,
-                        subSessions: list.map((item) => mergeLoadedSubSession(item)),
-                        subSessionsLoaded: true,
-                      }
-                ));
+                aggregateWsPool.updateSnapshot(key, (prev) => ({
+                  ...prev,
+                  subSessions: list.map((item) => mergeLoadedSubSession(item)),
+                  subSessionsLoaded: true,
+                }));
               })
               .catch(() => { /* best-effort background prewarm */ });
+          };
+          if (poolEntry) {
+            aggregateWsPool.setBackgroundSubSessionRefresher(key, refreshSubSessionsForPool);
+            if (!poolEntry.snapshot.subSessionsLoaded) {
+              refreshSubSessionsForPool();
+            }
           }
         }, idx * 120);
         timers.push(timer);
@@ -25373,15 +25422,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     ? lastKnownSidebarScopeByServerRef.current.get(selectedServerId)
     : undefined;
   const badgeProjectDir = activeSessionInfo?.projectDir ?? cachedBadgeScope?.projectDir ?? null;
-  const gitChangesCount = useSharedGitChangesCount(wsRef.current, badgeProjectDir, { serverId: selectedServerId });
+  const gitChangesCount = useSharedGitChangesCount(boundRenderWs, badgeProjectDir, { serverId: selectedServerId });
 
   // Nudge the shared cache when the agent finishes a tool call or goes idle,
   // so the badge reflects new/modified files without waiting for the 30s poll.
   // The 5s TTL in the store dedupes bursty events across sessions.
   useEffect(() => {
-    const ws = wsRef.current;
+    const ws = boundRenderWs;
     const dir = activeSessionInfo?.projectDir;
-    if (!ws || !connected || !dir) return;
+    if (!ws || !boundRenderConnected || !dir) return;
     const unsub = ws.onMessage((msg) => {
       if (msg.type !== 'timeline.event') return;
       const evt = (msg as unknown as { event?: { type?: string; payload?: { state?: string } } }).event;

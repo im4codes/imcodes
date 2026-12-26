@@ -29,6 +29,7 @@ const {
   subSessionsByServerState,
   openedShareTargets,
   sharedOpenOverrides,
+  subSessionListOverrides,
   proEventListeners,
   appUrlListeners,
   watchCommandHandlers,
@@ -36,6 +37,9 @@ const {
   chatScrollBottomCalls,
   sessionRevealCallbacks,
   panePropsByKey,
+  subSessionBarHandlers,
+  askDismissCtxRef,
+  activeAskDismissRef,
 } = vi.hoisted(() => ({
   nativeState: {
     isNative: false,
@@ -51,6 +55,9 @@ const {
     disconnect: ReturnType<typeof vi.fn>;
     subscribeTransportSession: ReturnType<typeof vi.fn>;
     unsubscribeTransportSession: ReturnType<typeof vi.fn>;
+    subSessionStop: ReturnType<typeof vi.fn>;
+    subSessionRestart: ReturnType<typeof vi.fn>;
+    targetsServer: (id: string) => boolean;
     askAnswer: ReturnType<typeof vi.fn>;
   }>,
   fetchMock: vi.fn(),
@@ -61,6 +68,7 @@ const {
   subSessionsByServerState: new Map<string, Array<Record<string, unknown>>>(),
   openedShareTargets: [] as Array<Record<string, unknown>>,
   sharedOpenOverrides: new Map<string, () => Promise<Response>>(),
+  subSessionListOverrides: new Map<string, () => Promise<Response>>(),
   proEventListeners: new Map<string, (raw?: unknown) => void>(),
   appUrlListeners: new Set<(ev: { url: string }) => void>(),
   watchCommandHandlers: new Set<(cmd: { action: string; serverId?: string; sessionName?: string }) => void>(),
@@ -71,9 +79,21 @@ const {
     ws: unknown;
     connected: boolean;
     keepAlive: boolean;
-    subSessions: Array<{ sessionName: string }>;
+    subSessions: Array<{ id?: string; sessionName: string; label?: string | null }>;
     onAskAnswer?: (toolUseId: string, answer: string, eventId?: string) => boolean | void;
   }>(),
+  subSessionBarHandlers: {
+    onClose: null as null | ((id: string) => void),
+    onRestart: null as null | ((id: string) => void),
+    subSessions: [] as Array<{ id: string; sessionName: string; label?: string | null }>,
+  },
+  askDismissCtxRef: { current: null as unknown },
+  activeAskDismissRef: {
+    current: null as null | {
+      serverId: string;
+      submittedAnswers?: ReadonlyMap<string, string>;
+    },
+  },
   chatScrollBottomCalls: [] as Array<{ kind: 'main' | 'sub'; id: string }>,
   sessionRevealCallbacks: new Map<string, (req: any) => void>(),
 }));
@@ -196,6 +216,9 @@ vi.mock('../src/ws-client.js', () => ({
     unsubscribeTerminal = vi.fn();
     subscribeTransportSession = vi.fn();
     unsubscribeTransportSession = vi.fn();
+    subSessionStop = vi.fn();
+    subSessionRestart = vi.fn();
+    targetsServer = (id: string) => id === this.serverId;
     askAnswer = vi.fn(() => ({ ok: true, commandId: `cmd-${this.serverId}` }));
     setPendingAskAnswerEventId = vi.fn();
     sendResize = vi.fn();
@@ -253,10 +276,22 @@ vi.mock('../src/components/SessionPane.js', () => ({
     return <div data-testid={`session-pane-${session.name}`} data-server-id={serverId ?? ''} data-active={String(Boolean(isActive))} />;
   },
 }));
+vi.mock('../src/ask-question-dismiss.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/ask-question-dismiss.js')>();
+  askDismissCtxRef.current = actual.AskQuestionDismissContext;
+  return actual;
+});
+
 vi.mock('../src/components/StableSessionPane.js', async () => {
-  const { useEffect } = await import('preact/hooks');
+  const { useContext, useEffect } = await import('preact/hooks');
   return {
     StableSessionPane: ({ isActive, serverId, session, ws, connected, keepAlive, subSessions, pendingPrefillText, pendingTaskQuote, onChatScrollFn, onRevealDirectory, onAskAnswer }: any) => {
+      const ctx = askDismissCtxRef.current
+        ? useContext(askDismissCtxRef.current as import('preact').Context<{ serverId: string; submittedAnswers?: ReadonlyMap<string, string> } | null>)
+        : null;
+      if (isActive && ctx) {
+        activeAskDismissRef.current = ctx;
+      }
       panePropsByKey.set(`${serverId ?? ''}:${session.name}`, {
         ws,
         connected: Boolean(connected),
@@ -308,7 +343,12 @@ vi.mock('../src/components/StableSubSessionWindow.js', async () => {
 vi.mock('../src/components/SubSessionBar.js', () => ({
   SUBSESSION_BAR_COLLAPSED_STORAGE_KEY: 'subsession_bar_collapsed',
   SUBSESSION_BAR_COLLAPSED_MIGRATION_KEY: 'rcc_subcard_collapsed_default_v2',
-  SubSessionBar: () => null,
+  SubSessionBar: ({ subSessions, onClose, onRestart }: any) => {
+    subSessionBarHandlers.subSessions = Array.isArray(subSessions) ? subSessions : [];
+    subSessionBarHandlers.onClose = onClose ?? null;
+    subSessionBarHandlers.onRestart = onRestart ?? null;
+    return null;
+  },
 }));
 vi.mock('../src/components/DashboardPage.js', () => ({ DashboardPage: () => <div data-testid="dashboard-page" /> }));
 vi.mock('../src/components/GlobalTaskModeView.js', () => ({
@@ -360,7 +400,12 @@ describe('App Workspace Aggregate integration', () => {
     sharedEntriesState.length = 0;
     openedShareTargets.length = 0;
     sharedOpenOverrides.clear();
+    subSessionListOverrides.clear();
     subSessionsByServerState.clear();
+    subSessionBarHandlers.onClose = null;
+    subSessionBarHandlers.onRestart = null;
+    subSessionBarHandlers.subSessions = [];
+    activeAskDismissRef.current = null;
     proEventListeners.clear();
     appUrlListeners.clear();
     watchCommandHandlers.clear();
@@ -473,8 +518,11 @@ describe('App Workspace Aggregate integration', () => {
       }
       const subMatch = url.match(/\/api\/server\/([^/]+)\/sub-sessions/);
       if (subMatch) {
+        const sid = subMatch[1]!;
+        const override = subSessionListOverrides.get(sid);
+        if (override) return override();
         return makeJsonResponse({
-          subSessions: subSessionsByServerState.get(subMatch[1]!) ?? [],
+          subSessions: subSessionsByServerState.get(sid) ?? [],
         });
       }
       if (url.includes('/api/preferences/')) {
@@ -7381,5 +7429,294 @@ describe('App Workspace Aggregate integration', () => {
     const { aggregateWsPool } = await import('../src/aggregate-ws-pool.js');
     const srv1Entry = aggregateWsPool.getKeys().map((k) => aggregateWsPool.get(k)).find((e) => e?.serverId === 'srv-1');
     expect(srv1Entry?.snapshot.daemonOnline).toBe(false);
+  }, 20_000);
+
+  it('keeps sub-session events and close/restart scoped to the active server socket across hot switch (P0 #1)', async () => {
+    const now = Date.now();
+    panePropsByKey.clear();
+    srv1SessionsState.splice(0, srv1SessionsState.length, {
+      name: 'deck_cd_brain', project_name: 'cd', role: 'brain', agent_type: 'codex-sdk', runtime_type: 'transport', state: 'idle', label: 'CD',
+    });
+    srv2SessionsState.splice(0, srv2SessionsState.length, {
+      name: 'deck_cd_brain', project_name: 'cd', role: 'brain', agent_type: 'codex-sdk', runtime_type: 'transport', state: 'idle', label: 'CD',
+    });
+    subSessionsByServerState.set('srv-1', [{
+      id: 'sub-srv1-1', server_id: 'srv-1', type: 'codex-sdk', shell_bin: null, runtime_type: 'transport', provider_id: 'codex-sdk',
+      provider_session_id: null, cwd: '/tmp/s1', label: 'Srv1 Worker', closed_at: null, created_at: now, updated_at: now,
+      cc_session_id: null, gemini_session_id: null, parent_session: 'deck_cd_brain', description: null, cc_preset_id: null, requested_model: null, active_model: null,
+    }]);
+    subSessionsByServerState.set('srv-2', [{
+      id: 'sub-srv2-1', server_id: 'srv-2', type: 'codex-sdk', shell_bin: null, runtime_type: 'transport', provider_id: 'codex-sdk',
+      provider_session_id: null, cwd: '/tmp/s2', label: 'Srv2 Worker', closed_at: null, created_at: now, updated_at: now,
+      cc_session_id: null, gemini_session_id: null, parent_session: 'deck_cd_brain', description: null, cc_preset_id: null, requested_model: null, active_model: null,
+    }]);
+    writeCachedServerSessions('srv-1', [{ name: 'deck_cd_brain', project: 'cd', role: 'brain', agentType: 'codex-sdk', runtimeType: 'transport', state: 'idle', label: 'CD' }]);
+    writeCachedServerSessions('srv-2', [{ name: 'deck_cd_brain', project: 'cd', role: 'brain', agentType: 'codex-sdk', runtimeType: 'transport', state: 'idle', label: 'CD' }]);
+    serverPrefs.set(WORKSPACE_AGGREGATE_PREF_KEY, JSON.stringify({
+      v: {
+        version: 1,
+        items: [
+          { serverId: 'srv-1', sessionName: 'deck_cd_brain', serverName: 'k1-srv', project: 'cd', label: 'CD', agentType: 'codex-sdk', addedAt: 1 },
+          { serverId: 'srv-2', sessionName: 'deck_cd_brain', serverName: 'mini', project: 'cd', label: 'CD', agentType: 'codex-sdk', addedAt: 2 },
+        ],
+        lastTarget: { serverId: 'srv-1', sessionName: 'deck_cd_brain' },
+      },
+      t: now,
+    }));
+
+    const { App } = await import('../src/app.js');
+    const view = render(<App />);
+
+    await waitFor(() => expect(screen.getByTestId('server-icon-workspace')).toBeTruthy());
+    fireEvent.click(screen.getByTestId('server-icon-workspace'));
+
+    await waitFor(() => expect(wsInstances.some((w) => w.serverId === 'srv-1')).toBe(true));
+    const ws1 = wsInstances.find((w) => w.serverId === 'srv-1')!;
+    act(() => {
+      ws1.connected = true;
+      ws1.emitMessage({ type: 'session.event', event: 'connected', session: '', state: 'idle', reason: 'socket_open' });
+      ws1.emitMessage({ type: 'session_list', daemonVersion: '1.0.0', sessions: srv1SessionsState });
+    });
+    await waitFor(() => {
+      expect(subSessionBarHandlers.subSessions.some((s) => s.sessionName === 'deck_sub_sub-srv1-1')).toBe(true);
+    });
+
+    // Switch to srv-2 and inject srv-1 subsession create/remove events immediately across the switch boundary
+    fireEvent.click(screen.getByTestId('workspace-tab-server-srv-2::deck_cd_brain').closest('[role="tab"]')!);
+    act(() => {
+      ws1.emitMessage({ type: 'subsession.created', id: 'sub-leak-from-srv1', sessionName: 'deck_sub_sub-leak-from-srv1', sessionType: 'codex-sdk', parentSession: 'deck_cd_brain', label: 'Leak', state: 'idle' });
+      ws1.emitMessage({ type: 'subsession.removed', id: 'sub-srv2-1', sessionName: 'deck_sub_sub-srv2-1' });
+    });
+
+    await waitFor(() => expect(wsInstances.some((w) => w.serverId === 'srv-2')).toBe(true));
+    const ws2 = wsInstances.find((w) => w.serverId === 'srv-2')!;
+    act(() => {
+      ws2.connected = true;
+      ws2.emitMessage({ type: 'session.event', event: 'connected', session: '', state: 'idle', reason: 'socket_open' });
+      ws2.emitMessage({ type: 'session_list', daemonVersion: '1.0.0', sessions: srv2SessionsState });
+    });
+
+    await waitFor(() => {
+      expect(view.container.querySelector('[data-testid="session-pane-deck_cd_brain"][data-server-id="srv-2"]')?.getAttribute('data-active')).toBe('true');
+      expect(subSessionBarHandlers.subSessions.some((s) => s.sessionName === 'deck_sub_sub-srv2-1')).toBe(true);
+    });
+    expect(subSessionBarHandlers.subSessions.some((s) => s.sessionName === 'deck_sub_sub-leak-from-srv1')).toBe(false);
+
+    // Hot switch back to srv-1 then right back to srv-2; send close/restart on srv-2 -> must route ONLY to ws2
+    fireEvent.click(screen.getByTestId('workspace-tab-server-srv-1::deck_cd_brain').closest('[role="tab"]')!);
+    await waitFor(() => expect(view.container.querySelector('[data-testid="session-pane-deck_cd_brain"][data-server-id="srv-1"]')?.getAttribute('data-active')).toBe('true'));
+    fireEvent.click(screen.getByTestId('workspace-tab-server-srv-2::deck_cd_brain').closest('[role="tab"]')!);
+    await waitFor(() => expect(view.container.querySelector('[data-testid="session-pane-deck_cd_brain"][data-server-id="srv-2"]')?.getAttribute('data-active')).toBe('true'));
+
+    act(() => {
+      ws1.emitMessage({ type: 'subsession.created', id: 'sub-leak-2', sessionName: 'deck_sub_sub-leak-2', sessionType: 'codex-sdk', parentSession: 'deck_cd_brain', label: 'Leak2', state: 'idle' });
+      ws1.emitMessage({ type: 'subsession.removed', id: 'sub-srv2-1', sessionName: 'deck_sub_sub-srv2-1' });
+      subSessionBarHandlers.onRestart?.('sub-srv2-1');
+      subSessionBarHandlers.onClose?.('sub-srv2-1');
+    });
+
+    expect(subSessionBarHandlers.subSessions.some((s) => s.sessionName === 'deck_sub_sub-leak-2')).toBe(false);
+    expect(subSessionBarHandlers.subSessions.some((s) => s.sessionName === 'deck_sub_sub-srv2-1')).toBe(true);
+    expect(ws2.subSessionRestart).toHaveBeenCalledWith('deck_sub_sub-srv2-1');
+    expect(ws2.subSessionStop).toHaveBeenCalledWith('deck_sub_sub-srv2-1');
+    expect(ws1.subSessionRestart).not.toHaveBeenCalled();
+    expect(ws1.subSessionStop).not.toHaveBeenCalled();
+  }, 20_000);
+
+  it('updates parked srv-1 sub-session catalog immediately on hot return even while HTTP /sub-sessions is delayed (P0 #2)', async () => {
+    const now = Date.now();
+    panePropsByKey.clear();
+    srv1SessionsState.splice(0, srv1SessionsState.length, {
+      name: 'deck_cd_brain', project_name: 'cd', role: 'brain', agent_type: 'codex-sdk', runtime_type: 'transport', state: 'idle', label: 'CD',
+    });
+    srv2SessionsState.splice(0, srv2SessionsState.length, {
+      name: 'deck_cd_brain', project_name: 'cd', role: 'brain', agent_type: 'codex-sdk', runtime_type: 'transport', state: 'idle', label: 'CD',
+    });
+    subSessionsByServerState.set('srv-1', [{
+      id: 'sub-srv1-old', server_id: 'srv-1', type: 'codex-sdk', shell_bin: null, runtime_type: 'transport', provider_id: 'codex-sdk',
+      provider_session_id: null, cwd: '/tmp/s1', label: 'Old Worker', closed_at: null, created_at: now, updated_at: now,
+      cc_session_id: null, gemini_session_id: null, parent_session: 'deck_cd_brain', description: null, cc_preset_id: null, requested_model: null, active_model: null,
+    }]);
+    writeCachedServerSessions('srv-1', [{ name: 'deck_cd_brain', project: 'cd', role: 'brain', agentType: 'codex-sdk', runtimeType: 'transport', state: 'idle', label: 'CD' }]);
+    writeCachedServerSessions('srv-2', [{ name: 'deck_cd_brain', project: 'cd', role: 'brain', agentType: 'codex-sdk', runtimeType: 'transport', state: 'idle', label: 'CD' }]);
+    serverPrefs.set(WORKSPACE_AGGREGATE_PREF_KEY, JSON.stringify({
+      v: {
+        version: 1,
+        items: [
+          { serverId: 'srv-1', sessionName: 'deck_cd_brain', serverName: 'k1-srv', project: 'cd', label: 'CD', agentType: 'codex-sdk', addedAt: 1 },
+          { serverId: 'srv-2', sessionName: 'deck_cd_brain', serverName: 'mini', project: 'cd', label: 'CD', agentType: 'codex-sdk', addedAt: 2 },
+        ],
+        lastTarget: { serverId: 'srv-1', sessionName: 'deck_cd_brain' },
+      },
+      t: now,
+    }));
+
+    const { App } = await import('../src/app.js');
+    const view = render(<App />);
+
+    await waitFor(() => expect(screen.getByTestId('server-icon-workspace')).toBeTruthy());
+    fireEvent.click(screen.getByTestId('server-icon-workspace'));
+
+    await waitFor(() => expect(wsInstances.some((w) => w.serverId === 'srv-1')).toBe(true));
+    const ws1 = wsInstances.find((w) => w.serverId === 'srv-1')!;
+    act(() => {
+      ws1.connected = true;
+      ws1.emitMessage({ type: 'session.event', event: 'connected', session: '', state: 'idle', reason: 'socket_open' });
+      ws1.emitMessage({ type: 'session_list', daemonVersion: '1.0.0', sessions: srv1SessionsState });
+    });
+    await waitFor(() => {
+      expect(subSessionBarHandlers.subSessions.some((s) => s.sessionName === 'deck_sub_sub-srv1-old')).toBe(true);
+    });
+
+    // Switch to srv-2 so srv-1 is parked
+    fireEvent.click(screen.getByTestId('workspace-tab-server-srv-2::deck_cd_brain').closest('[role="tab"]')!);
+    await waitFor(() => expect(wsInstances.some((w) => w.serverId === 'srv-2')).toBe(true));
+    const ws2 = wsInstances.find((w) => w.serverId === 'srv-2')!;
+    act(() => {
+      ws2.connected = true;
+      ws2.emitMessage({ type: 'session.event', event: 'connected', session: '', state: 'idle', reason: 'socket_open' });
+      ws2.emitMessage({ type: 'session_list', daemonVersion: '1.0.0', sessions: srv2SessionsState });
+    });
+    await waitFor(() => expect(view.container.querySelector('[data-testid="session-pane-deck_cd_brain"][data-server-id="srv-2"]')?.getAttribute('data-active')).toBe('true'));
+
+    // While srv-1 is parked, add sub-srv1-live and remove sub-srv1-old
+    act(() => {
+      ws1.emitMessage({
+        type: 'subsession.created',
+        id: 'sub-srv1-live',
+        sessionName: 'deck_sub_sub-srv1-live',
+        sessionType: 'codex-sdk',
+        parentSession: 'deck_cd_brain',
+        label: 'Live Worker',
+        state: 'running',
+      });
+      ws1.emitMessage({ type: 'subsession.removed', id: 'sub-srv1-old', sessionName: 'deck_sub_sub-srv1-old' });
+    });
+
+    // Hold srv-1 HTTP /sub-sessions open so the first frame MUST come from the live parked pool snapshot
+    let resolveDelayed!: (res: Response) => void;
+    subSessionListOverrides.set('srv-1', () => new Promise<Response>((resolve) => { resolveDelayed = resolve; }));
+
+    fireEvent.click(screen.getByTestId('workspace-tab-server-srv-1::deck_cd_brain').closest('[role="tab"]')!);
+    await waitFor(() => {
+      expect(view.container.querySelector('[data-testid="session-pane-deck_cd_brain"][data-server-id="srv-1"]')?.getAttribute('data-active')).toBe('true');
+      expect(panePropsByKey.get('srv-1:deck_cd_brain')?.subSessions.some((s) => s.sessionName === 'deck_sub_sub-srv1-live')).toBe(true);
+    });
+    expect(panePropsByKey.get('srv-1:deck_cd_brain')?.subSessions.some((s) => s.sessionName === 'deck_sub_sub-srv1-old')).toBe(false);
+
+    // Release delayed HTTP request cleanly
+    if (resolveDelayed) {
+      resolveDelayed(makeJsonResponse({
+        subSessions: [{
+          id: 'sub-srv1-live', server_id: 'srv-1', type: 'codex-sdk', shell_bin: null, runtime_type: 'transport', provider_id: 'codex-sdk',
+          provider_session_id: null, cwd: '/tmp/s1', label: 'Live Worker', closed_at: null, created_at: now, updated_at: now,
+          cc_session_id: null, gemini_session_id: null, parent_session: 'deck_cd_brain', description: null, cc_preset_id: null, requested_model: null, active_model: null,
+        }],
+      }));
+    }
+  }, 20_000);
+
+  it('stores primary-account AskQuestion submitted answers under auth.userId\\0serverId (not default) and isolates same-name tabs (P0 #3)', async () => {
+    const now = Date.now();
+    panePropsByKey.clear();
+    srv1SessionsState.splice(0, srv1SessionsState.length, {
+      name: 'deck_cd_brain', project_name: 'cd', role: 'brain', agent_type: 'codex-sdk', runtime_type: 'transport', state: 'idle', label: 'CD',
+    });
+    srv2SessionsState.splice(0, srv2SessionsState.length, {
+      name: 'deck_cd_brain', project_name: 'cd', role: 'brain', agent_type: 'codex-sdk', runtime_type: 'transport', state: 'idle', label: 'CD',
+    });
+    writeCachedServerSessions('srv-1', [{ name: 'deck_cd_brain', project: 'cd', role: 'brain', agentType: 'codex-sdk', runtimeType: 'transport', state: 'idle', label: 'CD' }]);
+    writeCachedServerSessions('srv-2', [{ name: 'deck_cd_brain', project: 'cd', role: 'brain', agentType: 'codex-sdk', runtimeType: 'transport', state: 'idle', label: 'CD' }]);
+    serverPrefs.set(WORKSPACE_AGGREGATE_PREF_KEY, JSON.stringify({
+      v: {
+        version: 1,
+        items: [
+          { serverId: 'srv-1', sessionName: 'deck_cd_brain', serverName: 'k1-srv', project: 'cd', label: 'CD', agentType: 'codex-sdk', addedAt: 1 },
+          { serverId: 'srv-2', sessionName: 'deck_cd_brain', serverName: 'mini', project: 'cd', label: 'CD', agentType: 'codex-sdk', addedAt: 2 },
+        ],
+        lastTarget: { serverId: 'srv-1', sessionName: 'deck_cd_brain' },
+      },
+      t: now,
+    }));
+
+    const { App } = await import('../src/app.js');
+    const view = render(<App />);
+
+    await waitFor(() => expect(screen.getByTestId('server-icon-workspace')).toBeTruthy());
+    fireEvent.click(screen.getByTestId('server-icon-workspace'));
+
+    await waitFor(() => expect(wsInstances.some((w) => w.serverId === 'srv-1')).toBe(true));
+    const ws1 = wsInstances.find((w) => w.serverId === 'srv-1')!;
+    act(() => {
+      ws1.connected = true;
+      ws1.emitMessage({ type: 'session.event', event: 'connected', session: '', state: 'idle', reason: 'socket_open' });
+      ws1.emitMessage({ type: 'session_list', daemonVersion: '1.0.0', sessions: srv1SessionsState });
+    });
+
+    await waitFor(() => {
+      expect(panePropsByKey.get('srv-1:deck_cd_brain')?.onAskAnswer).toBeTruthy();
+      expect(activeAskDismissRef.current?.serverId).toBe('srv-1');
+    });
+
+    // Submit answer on srv-1 while active
+    act(() => {
+      panePropsByKey.get('srv-1:deck_cd_brain')?.onAskAnswer?.('tu-p03', 'answer-for-srv1', 'ev-p03');
+    });
+    expect(ws1.askAnswer).toHaveBeenCalledWith('deck_cd_brain', 'answer-for-srv1', { toolUseId: 'tu-p03' });
+
+    const {
+      ASK_QUESTION_DISMISS_STORAGE_KEY,
+      buildAskQuestionDismissScope,
+      getPendingQuestionKey,
+      loadPersistedAskDismissals,
+    } = await import('../src/ask-question-dismiss.js');
+    const primaryScopeSrv1 = buildAskQuestionDismissScope('user-ws-1', 'srv-1');
+    const defaultScopeSrv1 = buildAskQuestionDismissScope('default', 'srv-1');
+    const companionScopeSrv1 = buildAskQuestionDismissScope('companion-u2', 'srv-1');
+    const primaryScopeSrv2 = buildAskQuestionDismissScope('user-ws-1', 'srv-2');
+    const cardKey = getPendingQuestionKey('deck_cd_brain', 'tu-p03', 'ev-p03');
+    expect(primaryScopeSrv1).toBe('user-ws-1\0srv-1');
+    const rawPersisted = JSON.parse(localStorage.getItem(ASK_QUESTION_DISMISS_STORAGE_KEY) ?? '[]') as Array<[string, string, string]>;
+    expect(rawPersisted.some(([scope, key, code]) => scope === primaryScopeSrv1 && key === cardKey && code === 'a')).toBe(true);
+    expect(rawPersisted.some(([scope]) => scope === defaultScopeSrv1)).toBe(false);
+    expect(loadPersistedAskDismissals(primaryScopeSrv1).get(cardKey)).toBe('answered');
+    expect(loadPersistedAskDismissals(defaultScopeSrv1).size).toBe(0);
+    expect(loadPersistedAskDismissals(companionScopeSrv1).size).toBe(0);
+    expect(loadPersistedAskDismissals(primaryScopeSrv2).size).toBe(0);
+    await waitFor(() => {
+      expect(activeAskDismissRef.current?.submittedAnswers?.get(cardKey)).toBe('answer-for-srv1');
+    });
+
+    // Switch to srv-2 (identical sessionName) -> srv-1 submitted answer MUST NOT leak into srv-2
+    fireEvent.click(screen.getByTestId('workspace-tab-server-srv-2::deck_cd_brain').closest('[role="tab"]')!);
+    await waitFor(() => expect(wsInstances.some((w) => w.serverId === 'srv-2')).toBe(true));
+    const ws2 = wsInstances.find((w) => w.serverId === 'srv-2')!;
+    act(() => {
+      ws2.connected = true;
+      ws2.emitMessage({ type: 'session.event', event: 'connected', session: '', state: 'idle', reason: 'socket_open' });
+      ws2.emitMessage({ type: 'session_list', daemonVersion: '1.0.0', sessions: srv2SessionsState });
+    });
+    await waitFor(() => {
+      expect(view.container.querySelector('[data-testid="session-pane-deck_cd_brain"][data-server-id="srv-2"]')?.getAttribute('data-active')).toBe('true');
+      expect(activeAskDismissRef.current?.serverId).toBe('srv-2');
+    });
+    expect(activeAskDismissRef.current?.submittedAnswers?.get(cardKey)).toBeUndefined();
+
+    // Submit from resident srv-1 pane while srv-2 is active -> must write into user-ws-1\0srv-1 (never default\0srv-1 or srv-2)
+    act(() => {
+      panePropsByKey.get('srv-1:deck_cd_brain')?.onAskAnswer?.('tu-p03-resident', 'answer-resident-srv1', 'ev-p03-r');
+    });
+    const residentKey = getPendingQuestionKey('deck_cd_brain', 'tu-p03-resident', 'ev-p03-r');
+    expect(ws1.askAnswer).toHaveBeenCalledWith('deck_cd_brain', 'answer-resident-srv1', { toolUseId: 'tu-p03-resident' });
+    expect(activeAskDismissRef.current?.submittedAnswers?.get(residentKey)).toBeUndefined();
+
+    // Switch back to srv-1 -> BOTH active and resident answers are read back from user-ws-1\0srv-1
+    fireEvent.click(screen.getByTestId('workspace-tab-server-srv-1::deck_cd_brain').closest('[role="tab"]')!);
+    await waitFor(() => {
+      expect(view.container.querySelector('[data-testid="session-pane-deck_cd_brain"][data-server-id="srv-1"]')?.getAttribute('data-active')).toBe('true');
+      expect(activeAskDismissRef.current?.serverId).toBe('srv-1');
+    });
+    expect(activeAskDismissRef.current?.submittedAnswers?.get(cardKey)).toBe('answer-for-srv1');
+    expect(activeAskDismissRef.current?.submittedAnswers?.get(residentKey)).toBe('answer-resident-srv1');
   }, 20_000);
 });
