@@ -56,7 +56,7 @@ import {
   reserveLocalCapabilityManage,
   updateCapabilityOperation,
 } from '../db/capabilities.js';
-import { requireAuth, requireOwner } from '../security/authorization.js';
+import { requireAuth } from '../security/authorization.js';
 import { resolveDaemonCallerAuthority, type DaemonCallerAuthority } from '../security/daemon-scope.js';
 import { sha256Hex } from '../security/crypto.js';
 import {
@@ -245,7 +245,7 @@ async function broadcastCapabilitySyncSafely(
   });
 }
 
-capabilityRoutes.get('/capabilities', requireOwner(), async (c) => {
+capabilityRoutes.get('/capabilities', requireAuth(), async (c) => {
   if (!rateLimit(c)) return c.json(errorBody(CAPABILITY_ERROR.RATE_LIMITED), 429);
   const authority = await resolveDaemonCallerAuthority(c, { denyParticipant: true });
   if (!authority.ok) return c.json(errorBody(CAPABILITY_ERROR.FORBIDDEN), 403);
@@ -289,7 +289,7 @@ capabilityRoutes.get('/capabilities', requireOwner(), async (c) => {
   });
 });
 
-capabilityRoutes.get('/capabilities/operations/:operationId', requireOwner(), async (c) => {
+capabilityRoutes.get('/capabilities/operations/:operationId', requireAuth(), async (c) => {
   if (!rateLimit(c)) return c.json(errorBody(CAPABILITY_ERROR.RATE_LIMITED), 429);
   const authority = await resolveDaemonCallerAuthority(c, { denyParticipant: true });
   if (!authority.ok) return c.json(errorBody(CAPABILITY_ERROR.FORBIDDEN), 403);
@@ -304,7 +304,7 @@ capabilityRoutes.get('/capabilities/operations/:operationId', requireOwner(), as
     : c.json(errorBody(CAPABILITY_ERROR.NOT_FOUND), 404);
 });
 
-capabilityRoutes.get('/capabilities/:capabilityId', requireOwner(), async (c) => {
+capabilityRoutes.get('/capabilities/:capabilityId', requireAuth(), async (c) => {
   if (!rateLimit(c)) return c.json(errorBody(CAPABILITY_ERROR.RATE_LIMITED), 429);
   const authority = await resolveDaemonCallerAuthority(c, { denyParticipant: true });
   if (!authority.ok) return c.json(errorBody(CAPABILITY_ERROR.FORBIDDEN), 403);
@@ -319,7 +319,7 @@ capabilityRoutes.get('/capabilities/:capabilityId', requireOwner(), async (c) =>
     : c.json(errorBody(CAPABILITY_ERROR.NOT_FOUND), 404);
 });
 
-capabilityRoutes.get('/capabilities/:capabilityId/audit', requireOwner(), async (c) => {
+capabilityRoutes.get('/capabilities/:capabilityId/audit', requireAuth(), async (c) => {
   if (!rateLimit(c)) return c.json(errorBody(CAPABILITY_ERROR.RATE_LIMITED), 429);
   const authority = await resolveDaemonCallerAuthority(c, { denyParticipant: true });
   if (!authority.ok) return c.json(errorBody(CAPABILITY_ERROR.FORBIDDEN), 403);
@@ -338,7 +338,7 @@ capabilityRoutes.get('/capabilities/:capabilityId/audit', requireOwner(), async 
   return c.json({ evidence });
 });
 
-capabilityRoutes.post('/capabilities/install', requireOwner(), async (c) => {
+capabilityRoutes.post('/capabilities/install', requireAuth(), async (c) => {
   if (!rateLimit(c)) return c.json(errorBody(CAPABILITY_ERROR.RATE_LIMITED), 429);
   const serverId = requiredOpaqueId(c.req.query('serverId'));
   if (!serverId) return c.json(errorBody(CAPABILITY_ERROR.INVALID_INPUT), 400);
@@ -431,7 +431,7 @@ capabilityRoutes.post('/capabilities/install', requireOwner(), async (c) => {
   return c.json({ operation: toCapabilityOperationWire(result.operation) }, result.created ? 202 : 200);
 });
 
-capabilityRoutes.post('/capabilities/operations/:operationId/confirmation', requireOwner(), async (c) => {
+capabilityRoutes.post('/capabilities/operations/:operationId/confirmation', requireAuth(), async (c) => {
   if (!rateLimit(c)) return c.json(errorBody(CAPABILITY_ERROR.RATE_LIMITED), 429);
   // Confirmation is deliberately browser-only. Provider/AI/daemon Bearer
   // credentials cannot synthesize the one human click.
@@ -543,7 +543,7 @@ capabilityRoutes.post('/capabilities/operations/:operationId/confirmation', requ
   return c.json({ operation: toCapabilityOperationWire(result.operation) });
 });
 
-capabilityRoutes.post('/capabilities/operations/:operationId/cancel', requireOwner(), async (c) => {
+capabilityRoutes.post('/capabilities/operations/:operationId/cancel', requireAuth(), async (c) => {
   if (!rateLimit(c)) return c.json(errorBody(CAPABILITY_ERROR.RATE_LIMITED), 429);
   const authority = await resolveDaemonCallerAuthority(c, { denyParticipant: true });
   if (!authority.ok) return c.json(errorBody(CAPABILITY_ERROR.FORBIDDEN), 403);
@@ -596,7 +596,7 @@ capabilityRoutes.post('/capabilities/operations/:operationId/cancel', requireOwn
   return c.json({ operation: toCapabilityOperationWire(result.operation) });
 });
 
-capabilityRoutes.post('/capabilities/:capabilityId/manage', requireOwner(), async (c) => {
+capabilityRoutes.post('/capabilities/:capabilityId/manage', requireAuth(), async (c) => {
   if (!rateLimit(c)) return c.json(errorBody(CAPABILITY_ERROR.RATE_LIMITED), 429);
   const targetServerId = c.req.query('serverId')?.trim() || undefined;
   const authority = await resolveDaemonCallerAuthority(c, {
