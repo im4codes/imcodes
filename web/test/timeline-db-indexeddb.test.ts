@@ -1384,5 +1384,99 @@ describe('TimelineDB — timeout heartbeat, wedged stall abort & recovery', () =
     const dbs = typeof indexedDB.databases === 'function' ? await indexedDB.databases() : [];
     expect(dbs.some((d) => d.name === 'imcodes-timeline-compact-staging')).toBe(false);
   });
+
+  it('serializes cold-open resetAndReopen memoryFallback flush with concurrent compaction export so same-ID updates survive', async () => {
+    const winA = new TimelineDB();
+    const winB = new TimelineDB();
+    await winA.open();
+    const oldEvent = { ...ev('same-id-fb', 'srv1:keep', 1000), payload: { text: 'old' } } as TimelineEvent;
+    await winA.putEvents([oldEvent]);
+
+    // Queue a newer same-ID update in winB's memoryFallback while IDB is temporarily down.
+    const updatedEvent = {
+      ...ev('same-id-fb', 'srv1:keep', 1000),
+      payload: { text: 'updated from fallback' },
+    } as TimelineEvent;
+    const origOpen = indexedDB.open.bind(indexedDB);
+    indexedDB.open = (() => {
+      throw new DOMException('Temporarily unavailable', 'UnknownError');
+    }) as typeof indexedDB.open;
+    try {
+      await winB.putEvents([updatedEvent]);
+    } finally {
+      indexedDB.open = origOpen;
+    }
+
+    // Pause winA's compaction right after its readonly export transaction completes
+    // (before staging exists, matching the Round 7 auditor counterexample).
+    const origTx = IDBDatabase.prototype.transaction;
+    let pauseExportTx = true;
+    let releaseCompact!: () => void;
+    let exportPausedResolve!: () => void;
+    const exportPaused = new Promise<void>((r) => { exportPausedResolve = r; });
+    IDBDatabase.prototype.transaction = function pausedExportTx(
+      storeNames: string | Iterable<string>,
+      mode?: IDBTransactionMode,
+      options?: IDBTransactionOptions,
+    ) {
+      const tx = origTx.call(this, storeNames, mode, options);
+      const names = typeof storeNames === 'string' ? [storeNames] : Array.from(storeNames);
+      if (
+        pauseExportTx
+        && this.name === 'imcodes-timeline'
+        && mode === 'readonly'
+        && names.includes('events')
+        && names.includes('signals')
+      ) {
+        pauseExportTx = false;
+        let realOnComplete: ((this: IDBTransaction, ev: Event) => unknown) | null = null;
+        let wrappedOnComplete: ((this: IDBTransaction, ev: Event) => unknown) | null = null;
+        Object.defineProperty(tx, 'oncomplete', {
+          configurable: true,
+          enumerable: true,
+          get() { return wrappedOnComplete; },
+          set(fn: ((this: IDBTransaction, ev: Event) => unknown) | null) {
+            realOnComplete = fn;
+            wrappedOnComplete = fn
+              ? function (this: IDBTransaction, evObj: Event) {
+                exportPausedResolve();
+                void new Promise<void>((r) => { releaseCompact = r; }).then(() => {
+                  realOnComplete?.call(this, evObj);
+                });
+              }
+              : null;
+          },
+        });
+      }
+      return tx;
+    };
+
+    try {
+      const compactPromise = winA.compactIfBloated({ force: true });
+      await exportPaused;
+
+      // winB.resetAndReopen() MUST wait for winA's exclusive lock instead of
+      // flushing memoryFallback uncoordinated into the about-to-be-deleted source DB.
+      let winBReopened = false;
+      const reopenPromise = winB.resetAndReopen().then((db) => {
+        winBReopened = true;
+        return db;
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      expect(winBReopened).toBe(false);
+
+      releaseCompact();
+      const [compactRes] = await Promise.all([compactPromise, reopenPromise]);
+      expect(compactRes.compacted).toBe(true);
+    } finally {
+      releaseCompact?.();
+      IDBDatabase.prototype.transaction = origTx;
+    }
+
+    const rowsA = await winA.getRecentEvents('srv1:keep', { limit: 10 });
+    const rowsB = await winB.getRecentEvents('srv1:keep', { limit: 10 });
+    expect(rowsA.map((e) => e.payload.text)).toEqual(['updated from fallback']);
+    expect(rowsB.map((e) => e.payload.text)).toEqual(['updated from fallback']);
+  });
 });
 

@@ -480,39 +480,50 @@ export class TimelineDB {
     if (!this.openPromise) {
       const gen = this.openGen;
       this.openPromise = (async (): Promise<IDBDatabase | null> => {
-        const db = await this.openInternal();
-        if (gen !== this.openGen) {
-          // A resetAndReopen() superseded this attempt — discard its side
-          // effects and close the now-orphaned connection (don't leak it).
-          if (db) { try { db.close(); } catch { /* ignore */ } }
-          return null;
-        }
-        if (!db) return null;
+        // Hold 'shared' while opening, probing staging, flushing memoryFallback,
+        // and publishing `this.db`, so compaction's 'exclusive' lock can never
+        // export stale rows across a concurrent cold-open / resetAndReopen flush.
+        // If staging exists (or cannot be ruled out), close the temp handle,
+        // EXIT the 'shared' callback cleanly (no shared->exclusive upgrade), and
+        // only then wait for 'exclusive-wait'.
+        const sharedAttempt = await withOptionalCompactLock('shared', async () => {
+          const db = await this.openInternal();
+          if (gen !== this.openGen) {
+            // A resetAndReopen() superseded this attempt — discard its side
+            // effects and close the now-orphaned connection (don't leak it).
+            if (db) { try { db.close(); } catch { /* ignore */ } }
+            return { needsExclusive: false as const, db: null as IDBDatabase | null };
+          }
+          if (!db) return { needsExclusive: false as const, db: null as IDBDatabase | null };
 
-        // Check without holding any lock whether a staging DB exists. Close the
-        // probe handle immediately so it can never block another window's delete.
-        let needsExclusive = false;
-        try {
-          const probe = await openStagingDbIfPresent();
-          if (probe) {
-            try { probe.close(); } catch { /* ignore */ }
+          let needsExclusive = false;
+          try {
+            const probe = await openStagingDbIfPresent();
+            if (probe) {
+              try { probe.close(); } catch { /* ignore */ }
+              needsExclusive = true;
+            }
+          } catch {
             needsExclusive = true;
           }
-        } catch {
-          needsExclusive = true;
-        }
 
-        if (!needsExclusive) {
+          if (needsExclusive) {
+            try { db.close(); } catch { /* ignore */ }
+            return { needsExclusive: true as const, db: null as IDBDatabase | null };
+          }
+
           this.db = db;
           await this.flushMemoryFallbackToDb(db);
-          return db;
+          return { needsExclusive: false as const, db };
+        });
+
+        if (!sharedAttempt || !sharedAttempt.needsExclusive) {
+          return sharedAttempt ? sharedAttempt.db : null;
         }
 
-        // Staging DB exists (or could not be ruled out): close the unrecovered
-        // handle, WAIT for the EXCLUSIVE lock (zero shared lock held -> zero
-        // FIFO upgrade deadlock), and only publish `this.db` after recovery
-        // verifies and retires staging.
-        try { db.close(); } catch { /* ignore */ }
+        // 'shared' has already been released: wait for 'exclusive-wait' (zero
+        // FIFO upgrade deadlock), recover + verify + retire staging, publish
+        // `this.db`, and flush memoryFallback under exclusive protection.
         const recoveredDb = await withOptionalCompactLock('exclusive-wait', async () => {
           if (gen !== this.openGen) return null;
           const fresh = await this.openInternal();
