@@ -491,10 +491,41 @@ describe('QwenProvider', () => {
     expect(spawned.args[authTypeIndex + 1]).toBe('anthropic');
   });
 
-  it('uses --session-id on first send, streams cumulative deltas, then resumes with --resume', async () => {
-    const origPath = process.env.PATH;
-    process.env.PATH = '/nonexistent-qwen-dir';
+  async function withIsolatedQwenLookupEnv<T>(pathValue: string, fn: () => Promise<T>): Promise<T> {
+    const envKeys = [
+      'PATH',
+      'HOME',
+      'USERPROFILE',
+      'LOCALAPPDATA',
+      'APPDATA',
+      'NPM_CONFIG_PREFIX',
+      'npm_config_prefix',
+      'QWEN_INSTALL_BIN_DIR',
+      'QWEN_INSTALL_ROOT',
+    ] as const;
+    const savedEnv: Record<string, string | undefined> = {};
+    for (const key of envKeys) savedEnv[key] = process.env[key];
+    process.env.PATH = pathValue;
+    process.env.HOME = '/nonexistent-qwen-home';
+    process.env.USERPROFILE = '/nonexistent-qwen-home';
+    delete process.env.LOCALAPPDATA;
+    delete process.env.APPDATA;
+    delete process.env.NPM_CONFIG_PREFIX;
+    delete process.env.npm_config_prefix;
+    delete process.env.QWEN_INSTALL_BIN_DIR;
+    delete process.env.QWEN_INSTALL_ROOT;
     try {
+      return await fn();
+    } finally {
+      for (const key of envKeys) {
+        if (savedEnv[key] === undefined) delete process.env[key];
+        else process.env[key] = savedEnv[key];
+      }
+    }
+  }
+
+  it('uses --session-id on first send, streams cumulative deltas, then resumes with --resume', async () => {
+    await withIsolatedQwenLookupEnv('/nonexistent-qwen-dir', async () => {
       const provider = new QwenProvider();
       await provider.connect({});
       await provider.createSession({
@@ -511,7 +542,7 @@ describe('QwenProvider', () => {
 
       await provider.send('sess-1', 'hello');
       const first = lastSpawn();
-      // file may be 'qwen' (Linux/Mac when absent from PATH) or node.exe (Windows where qwen is a .cmd shim)
+      // file may be 'qwen' (Linux/Mac when absent from PATH and fallback install dirs) or node.exe (Windows where qwen is a .cmd shim)
       expect(first.file === 'qwen' || /node(\.exe)?$/i.test(first.file)).toBe(true);
       expect(first.cwd).toBe('/tmp/project');
       expect(first.args).toContain('--session-id');
@@ -539,10 +570,7 @@ describe('QwenProvider', () => {
       expect(second.args).toContain('--resume');
       expect(second.args).toContain(firstSessionId);
       expect(second.args).not.toContain('--session-id');
-    } finally {
-      if (origPath === undefined) delete process.env.PATH;
-      else process.env.PATH = origPath;
-    }
+    });
   });
 
   it('wraps exact resolved qwen executable from PATH with Linux pre-exec OOM protection', async () => {
@@ -550,34 +578,32 @@ describe('QwenProvider', () => {
     const { tmpdir } = await import('node:os');
     const { join } = await import('node:path');
     const { unwrapExpectedLinuxOomSpawn } = await import('../helpers/linux-oom-assertions.js');
-    const origPath = process.env.PATH;
     const binDir = mkdtempSync(join(tmpdir(), 'imcodes-qwen-path-'));
     const fixtureQwen = join(binDir, 'qwen');
     writeFileSync(fixtureQwen, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
     chmodSync(fixtureQwen, 0o755);
-    process.env.PATH = binDir;
     try {
-      const provider = new QwenProvider();
-      await provider.connect({});
-      await provider.createSession({
-        sessionKey: 'sess-oom-qwen',
-        cwd: '/tmp/project',
-        agentId: 'qwen3-coder-plus',
+      await withIsolatedQwenLookupEnv(binDir, async () => {
+        const provider = new QwenProvider();
+        await provider.connect({});
+        await provider.createSession({
+          sessionKey: 'sess-oom-qwen',
+          cwd: '/tmp/project',
+          agentId: 'qwen3-coder-plus',
+        });
+        await provider.send('sess-oom-qwen', 'hello wrapped');
+        const spawned = lastSpawn();
+        const unwrapped = unwrapExpectedLinuxOomSpawn(spawned.file, spawned.args);
+        if (process.platform === 'linux') {
+          expect(unwrapped.executable).toBe(fixtureQwen);
+        } else {
+          expect(unwrapped.executable === 'qwen' || /node(\.exe)?$/i.test(unwrapped.executable)).toBe(true);
+        }
+        expect(unwrapped.args).toContain('--session-id');
+        expect(unwrapped.args).toContain('--model');
+        expect(unwrapped.args).toContain('qwen3-coder-plus');
       });
-      await provider.send('sess-oom-qwen', 'hello wrapped');
-      const spawned = lastSpawn();
-      const unwrapped = unwrapExpectedLinuxOomSpawn(spawned.file, spawned.args);
-      if (process.platform === 'linux') {
-        expect(unwrapped.executable).toBe(fixtureQwen);
-      } else {
-        expect(unwrapped.executable === 'qwen' || /node(\.exe)?$/i.test(unwrapped.executable)).toBe(true);
-      }
-      expect(unwrapped.args).toContain('--session-id');
-      expect(unwrapped.args).toContain('--model');
-      expect(unwrapped.args).toContain('qwen3-coder-plus');
     } finally {
-      if (origPath === undefined) delete process.env.PATH;
-      else process.env.PATH = origPath;
       rmSync(binDir, { recursive: true, force: true });
     }
   });
