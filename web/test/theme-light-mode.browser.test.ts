@@ -5679,8 +5679,8 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                   </div>
                   <div class="tab-bar" style="min-height:50px;">
                     <button type="button" class="tab active">Brain</button>
-                    ${tabMenuHtml}
                   </div>
+                  ${tabMenuHtml}
                   <div class="chat-view-wrap" style="flex:1;min-height:0;">
                     <div class="chat-top-actions">
                       <button type="button" class="chat-panel-toggle chat-sync-btn" aria-label="Sync">↻</button>
@@ -5856,23 +5856,73 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
         await assertTopActionsClickable(`font/${variant.width}`, '61');
         expect((await checkHit('.font-prefs-popover .font-prefs-size-btn')).hitOk).toBe(true);
 
-        // 5. Tab bar context menu + preserved ::after light chrome + z=100 beats even elevated z=61 top-actions
-        await setupDom({ panelMode: 'collapsed', tabMenu: true, popover: 'pins' });
-        const tabState = await page.evaluate(() => {
+        // 5. Tab bar context menu + preserved ::after light chrome + z=100 beats overlapping z=61 top-actions in BOTH light & dark modes
+        await setupDom({ panelMode: 'collapsed', tabMenu: true, popover: 'pins', theme: 'light' });
+        const lightTabState = await page.evaluate(() => {
           const bar = document.querySelector('.tab-bar')!;
+          const topActions = document.querySelector('.chat-top-actions') as HTMLElement;
           const menu = document.querySelector('.tab-context-menu') as HTMLElement;
-          menu.style.left = `${Math.max(8, window.innerWidth - 200)}px`;
-          menu.style.top = '96px';
+          const tRectBefore = topActions.getBoundingClientRect();
+          menu.style.left = `${Math.max(8, Math.round(tRectBefore.right - 140))}px`;
+          menu.style.top = `${Math.round(tRectBefore.top)}px`;
+          const mRect = menu.getBoundingClientRect();
+          const tRect = topActions.getBoundingClientRect();
+          const itemRect = (menu.querySelector('.menu-item') as HTMLElement).getBoundingClientRect();
+          const itemCx = itemRect.left + itemRect.width / 2;
+          const itemCy = itemRect.top + itemRect.height / 2;
           return {
-            zIndex: getComputedStyle(bar).zIndex,
+            theme: document.documentElement.dataset.theme,
+            barZIndex: getComputedStyle(bar).zIndex,
+            menuZIndex: getComputedStyle(menu).zIndex,
+            topActionsZIndex: getComputedStyle(topActions).zIndex,
             afterBg: getComputedStyle(bar, '::after').backgroundColor,
+            overlapsTopActions: mRect.top < tRect.bottom && mRect.bottom > tRect.top && mRect.left < tRect.right && mRect.right > tRect.left,
+            menuItemCenterOnTopActions: itemCx >= tRect.left && itemCx <= tRect.right && itemCy >= tRect.top && itemCy <= tRect.bottom,
           };
         });
         await waitFrame();
-        expect(tabState.zIndex).toBe('100');
-        expect(tabState.afterBg).not.toBe('rgba(0, 0, 0, 0)');
+        expect(lightTabState.theme).toBe('light');
+        expect(lightTabState.barZIndex).toBe('100');
+        expect(lightTabState.menuZIndex).toBe('100');
+        expect(lightTabState.topActionsZIndex).toBe('61');
+        expect(lightTabState.afterBg).not.toBe('rgba(0, 0, 0, 0)');
+        expect(lightTabState.overlapsTopActions).toBe(true);
+        expect(lightTabState.menuItemCenterOnTopActions).toBe(true);
         expect((await checkHit('.tab-context-menu .menu-item')).hitOk).toBe(true);
         expect((await checkHit('.tab-context-menu .menu-item-danger')).hitOk).toBe(true);
+
+        // Dark mode counterpart with styles-light.css disabled and competing .chat-top-actions forced to z-index: 61
+        await setupDom({ panelMode: 'collapsed', tabMenu: true, theme: 'dark' });
+        await page.evaluate((el) => { (el as HTMLStyleElement).disabled = true; }, lightStyleHandle);
+        const darkTabState = await page.evaluate(() => {
+          const topActions = document.querySelector('.chat-top-actions') as HTMLElement;
+          const menu = document.querySelector('.tab-context-menu') as HTMLElement;
+          topActions.style.zIndex = '61';
+          const tRectBefore = topActions.getBoundingClientRect();
+          menu.style.left = `${Math.max(8, Math.round(tRectBefore.right - 140))}px`;
+          menu.style.top = `${Math.round(tRectBefore.top)}px`;
+          const mRect = menu.getBoundingClientRect();
+          const tRect = topActions.getBoundingClientRect();
+          const itemRect = (menu.querySelector('.menu-item') as HTMLElement).getBoundingClientRect();
+          const itemCx = itemRect.left + itemRect.width / 2;
+          const itemCy = itemRect.top + itemRect.height / 2;
+          return {
+            theme: document.documentElement.dataset.theme,
+            menuZIndex: getComputedStyle(menu).zIndex,
+            topActionsZIndex: getComputedStyle(topActions).zIndex,
+            overlapsTopActions: mRect.top < tRect.bottom && mRect.bottom > tRect.top && mRect.left < tRect.right && mRect.right > tRect.left,
+            menuItemCenterOnTopActions: itemCx >= tRect.left && itemCx <= tRect.right && itemCy >= tRect.top && itemCy <= tRect.bottom,
+          };
+        });
+        await waitFrame();
+        expect(darkTabState.theme).toBe('dark');
+        expect(darkTabState.menuZIndex).toBe('100');
+        expect(darkTabState.topActionsZIndex).toBe('61');
+        expect(darkTabState.overlapsTopActions).toBe(true);
+        expect(darkTabState.menuItemCenterOnTopActions).toBe(true);
+        expect((await checkHit('.tab-context-menu .menu-item')).hitOk).toBe(true);
+        expect((await checkHit('.tab-context-menu .menu-item-danger')).hitOk).toBe(true);
+        await page.evaluate((el) => { (el as HTMLStyleElement).disabled = false; }, lightStyleHandle);
 
         // 6. Expanded mobile composer remains viewport-anchored above chrome
         await setupDom({ panelMode: 'collapsed', expandedComposer: true });

@@ -507,6 +507,10 @@
               "none"
             ]
           },
+          "baseCommit": {
+            "type": "string",
+            "minLength": 1
+          },
           "executionPoolHandled": {
             "type": "boolean",
             "description": "Pool check ran."
@@ -1228,7 +1232,7 @@
     },
     {
       "name": "cron_create_self",
-      "description": "Preferred self-wakeup for current session; Identity is automatic. For health/process/log/port/file/build checks, prefer preCheck script gating so normal checks wake 0 AI turns (0 tokens) and never require replying SILENT — alert only on anomaly. Min 5m (>=20m default; <20m needs shortIntervalReason).",
+      "description": "Preferred self-wakeup for current session; Identity is automatic. For deterministic/structured tasks (checks, sync, cleanup, remote cmds via imcodes exec), prefer preCheck script-first: 0 tokens on OK, no SILENT needed, wake AI only on anomaly. Min 5m (>=20m default; <20m needs shortIntervalReason).",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -1266,12 +1270,12 @@
             ]
           },
           "preCheck": {
-            "description": "Prefer for polling/health checks: zero AI wakeups on OK; wakes only when triggerOn matches (owner-only; writes 512KB log to {{logFile}} on trigger).",
+            "description": "Default for deterministic/structured tasks: 0 tokens on OK, wakes AI only on triggerOn anomaly (owner-only; 512KB log in {{logFile}} on trigger).",
             "type": "object",
             "properties": {
               "script": {
                 "type": "string",
-                "description": "Shell/PowerShell health check command."
+                "description": "Shell/PowerShell script (may call imcodes exec <nodeId> -- <cmd>, file, port-forward, rcu, Python from imcodes import Imcodes, or TS $IMCODES_TS_SDK)."
               },
               "cwd": {
                 "type": "string"
@@ -1345,7 +1349,7 @@
     },
     {
       "name": "cron_update_self",
-      "description": "Update self-wakeup by id (including preCheck script gating or null to clear preCheck; owner-only).",
+      "description": "Update self-wakeup by id (use preCheck script-first for deterministic tasks, or null to clear; owner-only).",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -1389,7 +1393,7 @@
             "type": "boolean"
           },
           "preCheck": {
-            "description": "Owner-only preCheck {script,cwd?,timeoutMs?:1000..900000,asyncCallback?,callbackTimeoutMs?:60000..86400000,triggerOn} or null to clear.",
+            "description": "Script-first {script,cwd?,timeoutMs?:1000..900000,asyncCallback?,callbackTimeoutMs?:60000..86400000,triggerOn} (owner-only) or null to clear.",
             "anyOf": [
               {
                 "type": "object",
@@ -1441,7 +1445,7 @@
     },
     {
       "name": "cron_create",
-      "description": "Schedule cross-session send (else for script pre-check waking only current session on anomaly, use cron_create_self + preCheck). Min 5 minutes; <20m needs shortIntervalReason.",
+      "description": "Schedule cross-session send (for deterministic tasks waking only self on anomaly, use cron_create_self + preCheck script-first). Min 5 minutes; <20m needs shortIntervalReason.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -1852,7 +1856,7 @@
     },
     {
       "name": "record_deliverable",
-      "description": "Save/update a user deliverable (single file/doc/URL or group) with optional message link.",
+      "description": "MANDATORY before replying on create/update/rework of final user deliverables (file/doc/URL/group); pass deliverableId/groupKey + items to re-anchor reply capsule & order.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -3129,6 +3133,10 @@
               "dir",
               "none"
             ]
+          },
+          "baseCommit": {
+            "type": "string",
+            "minLength": 1
           },
           "executionPoolHandled": {
             "type": "boolean",
@@ -4421,7 +4429,7 @@
     },
     {
       "name": "cron_create_self",
-      "description": "Preferred self-wakeup for current session; Identity is automatic. For health/process/log/port/file/build checks, prefer preCheck script gating so normal checks wake 0 AI turns (0 tokens) and never require replying SILENT — alert only on anomaly. Min 5m (>=20m default; <20m needs shortIntervalReason).",
+      "description": "Preferred self-wakeup for current session; Identity is automatic. For deterministic/structured tasks (checks, sync, cleanup, remote cmds via imcodes exec), prefer preCheck script-first: 0 tokens on OK, no SILENT needed, wake AI only on anomaly. Min 5m (>=20m default; <20m needs shortIntervalReason).",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -4459,12 +4467,12 @@
             ]
           },
           "preCheck": {
-            "description": "Prefer for polling/health checks: zero AI wakeups on OK; wakes only when triggerOn matches (owner-only; writes 512KB log to {{logFile}} on trigger).",
+            "description": "Default for deterministic/structured tasks: 0 tokens on OK, wakes AI only on triggerOn anomaly (owner-only; 512KB log in {{logFile}} on trigger).",
             "type": "object",
             "properties": {
               "script": {
                 "type": "string",
-                "description": "Shell/PowerShell health check command."
+                "description": "Shell/PowerShell script (may call imcodes exec <nodeId> -- <cmd>, file, port-forward, rcu, Python from imcodes import Imcodes, or TS $IMCODES_TS_SDK)."
               },
               "cwd": {
                 "type": "string"
@@ -4538,7 +4546,7 @@
     },
     {
       "name": "cron_update_self",
-      "description": "Update self-wakeup by id (including preCheck script gating or null to clear preCheck; owner-only).",
+      "description": "Update self-wakeup by id (use preCheck script-first for deterministic tasks, or null to clear; owner-only).",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -4582,7 +4590,7 @@
             "type": "boolean"
           },
           "preCheck": {
-            "description": "Owner-only preCheck {script,cwd?,timeoutMs?:1000..900000,asyncCallback?,callbackTimeoutMs?:60000..86400000,triggerOn} or null to clear.",
+            "description": "Script-first {script,cwd?,timeoutMs?:1000..900000,asyncCallback?,callbackTimeoutMs?:60000..86400000,triggerOn} (owner-only) or null to clear.",
             "anyOf": [
               {
                 "type": "object",
@@ -4634,7 +4642,7 @@
     },
     {
       "name": "cron_create",
-      "description": "Schedule cross-session send (else for script pre-check waking only current session on anomaly, use cron_create_self + preCheck). Min 5 minutes; <20m needs shortIntervalReason.",
+      "description": "Schedule cross-session send (for deterministic tasks waking only self on anomaly, use cron_create_self + preCheck script-first). Min 5 minutes; <20m needs shortIntervalReason.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -4896,7 +4904,7 @@
     },
     {
       "name": "list_machines",
-      "description": "Discover canonical controlled-node nodeIds, availability, controlMode (aikvm|remote_desktop|headless), and kvmFeatures; do not call it as a preflight if nodeId known. FULL only.",
+      "description": "Discover canonical controlled-node nodeIds, availability, controlMode (aikvm|remote_desktop|headless), and kvmFeatures; do not call it as a preflight if nodeId known. CLI: `imcodes machines --json`. FULL only.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -5001,7 +5009,7 @@
     },
     {
       "name": "exec_remote",
-      "description": "Run shell/CLI/executable (e.g. ipmitool.exe) in session 0/SYSTEM; MUST use exec_remote (shell_session1=active user). Pass canonical 10-digit nodeId or ^^(nodeId) without list_machines (deprecated noncanonical legacy ref_name). Private: NEVER repeat or summarize its text; record only the task dispatch and bounded outcome facts. FULL only.",
+      "description": "Run shell/CLI/executable (e.g. ipmitool.exe) in session 0/SYSTEM; MUST use exec_remote (shell_session1=active user). Pass canonical 10-digit nodeId or ^^(nodeId) without list_machines (deprecated noncanonical legacy ref_name). Private: NEVER repeat or summarize its text; record only the task dispatch and bounded outcome facts. CLI: `imcodes exec <nodeId> -- <cmd>`; Py: `Imcodes().exec(...)`. FULL only.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -5284,7 +5292,7 @@
     },
     {
       "name": "send_file_to_machine",
-      "description": "Send file (direct/relay<=2GiB; unsafe/credential paths rejected; canonical 10-digit nodeId/^^(nodeId) without list_machines; deprecated noncanonical legacy ref_name). FULL only.",
+      "description": "Send file (direct/relay<=2GiB; unsafe/credential paths rejected; canonical 10-digit nodeId/^^(nodeId) without list_machines; deprecated noncanonical legacy ref_name). CLI: `imcodes file send <nodeId> <src>`. FULL only.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -5351,7 +5359,7 @@
     },
     {
       "name": "fetch_file_from_machine",
-      "description": "Fetch file (direct/relay; canonical 10-digit nodeId/^^(nodeId) without list_machines; deprecated noncanonical legacy ref_name; atomic, overwrite=false). FULL only.",
+      "description": "Fetch file (direct/relay; canonical 10-digit nodeId/^^(nodeId) without list_machines; deprecated noncanonical legacy ref_name; atomic, overwrite=false). CLI: `imcodes file fetch <nodeId> <src> <dst>`. FULL only.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -5485,7 +5493,7 @@
     },
     {
       "name": "computer_use_call",
-      "description": "Do not use GUI OCU for a shell/CLI/executable request; does not mean the machine is unauthorized or uncontrollable. Target machine=local or canonical 10-digit nodeId (or machines=[...] for multi-machine batch) without list_machines (deprecated noncanonical legacy ref_name). Supports reading native desktop UI element trees (macOS AX, Windows UI Automation, Linux AT-SPI) via list_apps -> accessibility_tree / get_app_state (browser_snapshot / browser_* for web). Prefer element-index actions, browser_batch (after load, never browser_wait_for on about:blank; fill+click+returnSnapshotAfter:true), action_batch (click+type_text, stepDelayMs/delayBeforeMs 0..10000|[min,max]ms, stepRetries/retries 0..3, retryDelayMs 0..5000|[min,max]ms, returnStateAfter:\"app_state\"|\"snapshot\"), and wait_for_screen_change (includeImage:false default) over blind screenshot polling; full docs via computer_use_docs(topic=overview|workflow|tools|browser|windows|kvm|safety).",
+      "description": "Do not use GUI OCU for a shell/CLI/executable request; does not mean the machine is unauthorized or uncontrollable. Target local or canonical 10-digit nodeId (machines=[...] batch) without list_machines (deprecated noncanonical legacy ref_name). Reads UI trees (AX/UIA/AT-SPI) via list_apps -> accessibility_tree/get_app_state (browser_snapshot/browser_*). Prefer element-index, browser_batch (after load, not about:blank; returnSnapshotAfter:true), action_batch (stepDelayMs/delayBeforeMs 0..10000|[min,max], stepRetries/retries 0..3, retryDelayMs 0..5000|[min,max], returnStateAfter:\"app_state\"|\"snapshot\"), wait_for_screen_change (includeImage:false); docs: computer_use_docs. CLI: `imcodes rcu <nodeId> <action>`.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -5758,7 +5766,7 @@
     },
     {
       "name": "port_forward_open",
-      "description": "Open E2E TCP tunnel (127.0.0.1 on listenNode). FULL only.",
+      "description": "Open E2E TCP tunnel (127.0.0.1 on listenNode). CLI: `imcodes port-forward open`; Py: `with Imcodes().port_forward(...)`. FULL only.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -5899,7 +5907,7 @@
     },
     {
       "name": "port_forward_list",
-      "description": "List active tunnels. FULL only.",
+      "description": "List active tunnels. CLI: `imcodes port-forward list`. FULL only.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -6035,7 +6043,7 @@
     },
     {
       "name": "port_forward_close",
-      "description": "Close tunnel by id or all=true. FULL only.",
+      "description": "Close tunnel by id or all=true. CLI: `imcodes port-forward close`. FULL only.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -7062,7 +7070,7 @@
     },
     {
       "name": "record_deliverable",
-      "description": "Save/update a user deliverable (single file/doc/URL or group) with optional message link.",
+      "description": "MANDATORY before replying on create/update/rework of final user deliverables (file/doc/URL/group); pass deliverableId/groupKey + items to re-anchor reply capsule & order.",
       "inputSchema": {
         "type": "object",
         "properties": {

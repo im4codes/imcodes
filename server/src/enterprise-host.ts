@@ -11,8 +11,11 @@ import type {
   ClusterPubSubBus,
   CreateEnterprisePlugin,
   DistributedRateLimiter,
+  EnterpriseAccountBindingLimitContext,
+  EnterpriseAccountMachineListLimitContext,
   EnterpriseIceRelayLifecycleEvent,
   EnterpriseIceServerAuthorityContext,
+  EnterprisePolicyDecision,
   EnterpriseServerPlugin,
   EphemeralTokenStore,
   PresenceRouteStore,
@@ -21,7 +24,7 @@ import type {
 import type { TurnIceServerAuthority } from './ws/turn-credentials.js';
 import type { GlobalTaskSummaryRow } from '../../shared/global-task-mode.js';
 import logger from './util/logger.js';
-import { NODE_ROLE } from '../../shared/remote-exec.js';
+import { MACHINE_LIST_MAX_ITEMS_HARD_CAP, NODE_ROLE } from '../../shared/remote-exec.js';
 import { isLiteralPluginDaemonTokenPath } from '../../shared/daemon-token-routes.js';
 
 const VALID_PLUGIN_DAEMON_TOKEN_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
@@ -85,6 +88,19 @@ let enterpriseDrainRequested = false;
 
 export function getLoadedEnterpriseServerPlugin(): EnterpriseServerPlugin | null {
   return loadedEnterprisePlugin;
+}
+
+export async function checkEnterpriseAccountBindingLimitInTx(
+  tx: Database,
+  ctx: EnterpriseAccountBindingLimitContext,
+): Promise<EnterprisePolicyDecision> {
+  const plugin = loadedEnterprisePlugin;
+  const hook = plugin?.checkAccountBindingLimitInTx;
+  if (!plugin || !hook) {
+    return { allowed: true };
+  }
+  await assertEnterpriseSchemaGuardInTx(tx, plugin);
+  return hook(tx, ctx);
 }
 
 export function __setLoadedEnterpriseServerPluginForTests(plugin: EnterpriseServerPlugin | null): void {
@@ -181,6 +197,27 @@ export async function notifyEnterpriseIceRelayEvent(
       },
       'Enterprise onIceRelayEvent failed',
     );
+  }
+}
+
+export async function resolveEnterpriseAccountMachineListLimit(
+  db: Database,
+  ctx: EnterpriseAccountMachineListLimitContext,
+): Promise<number> {
+  const hook = loadedEnterprisePlugin?.resolveAccountMachineListLimit;
+  if (!hook) return ctx.defaultMaxItems;
+  try {
+    const resolved = await hook(db, ctx);
+    if (typeof resolved !== 'number' || !Number.isSafeInteger(resolved) || resolved <= 0) {
+      return ctx.defaultMaxItems;
+    }
+    return Math.min(resolved, MACHINE_LIST_MAX_ITEMS_HARD_CAP);
+  } catch (err) {
+    logger.warn(
+      { err, userId: ctx.userId },
+      'Enterprise resolveAccountMachineListLimit failed; falling back to default machine list limit',
+    );
+    return ctx.defaultMaxItems;
   }
 }
 

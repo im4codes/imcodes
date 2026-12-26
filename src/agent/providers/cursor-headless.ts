@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { gateChildStream } from '../../util/event-loop-backpressure.js';
 import path from 'node:path';
 import type { ChildProcess } from 'node:child_process';
+import { spawnWithLinuxOomProtection } from '../../util/linux-oom-score.js';
 import {
   agentResourceOwner,
   bindAgentProcessResource,
@@ -526,7 +527,7 @@ export class CursorHeadlessProvider implements TransportProvider {
       '--',
       prompt,
     ];
-    const child = spawn(resolved.executable, args, {
+    const child = spawnWithLinuxOomProtection(resolved.executable, args, {
       // Own process group and session on POSIX. A reparented descendant keeps
       // its PGID but loses its PPID, so after the agent parent dies this is the
       // only ownership token teardown still has. Without it the eight vitest
@@ -541,7 +542,7 @@ export class CursorHeadlessProvider implements TransportProvider {
       stdio: ['ignore', 'pipe', 'pipe'],
       shell: false,
       windowsHide: true,
-    });
+    }, spawn);
     state.child = child;
     // Crash coverage: if the daemon dies without running teardown, the startup
     // sweep reaps this group using the registry's process-start fingerprint.

@@ -10,6 +10,7 @@ export const REMOTE_VOICE_WS_PATH = '/api/ws/voice-relay';
 export const REMOTE_VOICE_API_PREFIX = '/api/voice';
 export const REMOTE_VOICE_WS_TICKET_TYPE = 'remote_voice_ws';
 export const REMOTE_VOICE_PRIMARY_PROVIDER_PREF_KEY = 'remote_voice_primary_provider_v1';
+export const REMOTE_VOICE_LOCAL_PRIMARY_STORAGE_KEY_PREFIX = 'imcodes_remote_voice_primary_v1';
 export const REMOTE_VOICE_PROVIDER_NICKNAMES_PREF_KEY = 'remote_voice_provider_nicknames_v1';
 export const REMOTE_VOICE_SERVER_SHARED_SETTING_KEY = 'remote_voice_server_shared_providers_v1';
 export const REMOTE_VOICE_SERVER_ASR_SERVICES_SETTING_KEY = 'remote_voice_server_asr_services_v1';

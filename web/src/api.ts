@@ -3214,7 +3214,10 @@ export interface SubSessionData {
   incognito?: boolean;
 }
 
-export async function listSubSessions(serverId: string): Promise<SubSessionData[]> {
+export async function listSubSessions(
+  serverId: string,
+  options?: { accountUserId?: string | null },
+): Promise<SubSessionData[]> {
   const res = await apiFetch<{ subSessions: Array<{
     id: string; server_id: string; type: string; shell_bin: string | null;
     runtime_type: 'process' | 'transport' | null; provider_id: string | null; provider_session_id: string | null;
@@ -3224,7 +3227,10 @@ export async function listSubSessions(serverId: string): Promise<SubSessionData[
     description: string | null; cc_preset_id: string | null;
     requested_model: string | null; active_model: string | null; effort: import('../../shared/effort-levels.js').TransportEffortLevel | null;
     transport_config: Record<string, unknown> | string | null;
-  }> }>(`/api/server/${serverId}/sub-sessions`);
+  }> }>(
+    `/api/server/${serverId}/sub-sessions`,
+    options && 'accountUserId' in options ? { accountUserId: options.accountUserId } : undefined,
+  );
   return res.subSessions.map((s) => ({
     id: s.id, serverId: s.server_id, type: s.type,
     runtimeType: s.runtime_type ?? getSessionRuntimeType(s.type),

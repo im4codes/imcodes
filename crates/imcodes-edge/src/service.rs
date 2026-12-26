@@ -47,6 +47,7 @@ pub fn render_linux_systemd_unit(bin_path: &Path, credential_path: &Path, state_
 Description=IM.codes Agent\n\
 After=network-online.target\n\
 Wants=network-online.target\n\
+StartLimitIntervalSec=0\n\
 \n\
 [Service]\n\
 Type=simple\n\
@@ -94,9 +95,24 @@ pub fn send_systemd_notify_to(_socket: &str, _payload: &str) -> Result<(), Strin
 }
 
 pub const ENV_UPGRADE_PROBE: &str = "IMCODES_EDGE_UPGRADE_PROBE";
+pub const ENV_SKIP_KEEPALIVE_RECONCILE: &str = "IMCODES_EDGE_SKIP_KEEPALIVE_RECONCILE";
 
 pub fn is_upgrade_probe_process() -> bool {
     std::env::var_os(ENV_UPGRADE_PROBE).is_some_and(|v| v == "1")
+}
+
+pub fn should_skip_keepalive_reconcile(
+    upgrade_probe_env: Option<&str>,
+    skip_reconcile_env: Option<&str>,
+) -> bool {
+    upgrade_probe_env == Some("1") || skip_reconcile_env == Some("1")
+}
+
+fn is_keepalive_reconcile_disabled_by_env() -> bool {
+    should_skip_keepalive_reconcile(
+        std::env::var(ENV_UPGRADE_PROBE).ok().as_deref(),
+        std::env::var(ENV_SKIP_KEEPALIVE_RECONCILE).ok().as_deref(),
+    )
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -2086,6 +2102,8 @@ pub fn render_macos_launch_daemon_plist(
   <true/>\n\
   <key>KeepAlive</key>\n\
   <true/>\n\
+  <key>ThrottleInterval</key>\n\
+  <integer>5</integer>\n\
   <key>StandardOutPath</key>\n\
   <string>{stdout_log}</string>\n\
   <key>StandardErrorPath</key>\n\
@@ -2128,10 +2146,12 @@ pub fn render_windows_scheduled_task_xml(
     <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n\
     <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n\
     <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n\
+    <StartWhenAvailable>true</StartWhenAvailable>\r\n\
+    <AllowStartOnDemand>true</AllowStartOnDemand>\r\n\
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n\
     <RestartOnFailure>\r\n\
       <Interval>PT1M</Interval>\r\n\
-      <Count>999</Count>\r\n\
+      <Count>255</Count>\r\n\
     </RestartOnFailure>\r\n\
     <Enabled>true</Enabled>\r\n\
   </Settings>\r\n\
@@ -2420,6 +2440,13 @@ where
 
 #[cfg(target_os = "macos")]
 pub fn run_macos_health_watchdog(state_dir: &Path) -> Result<MacosWatchdogResult, String> {
+    if is_keepalive_reconcile_paused_for_upgrade(state_dir) {
+        return Ok(MacosWatchdogResult {
+            healthy: true,
+            restarted: false,
+            reason: WatchdogHealthReason::Healthy,
+        });
+    }
     let target = format!("system/{SERVICE_MACOS_LABEL}");
     evaluate_macos_health_watchdog_with(
         state_dir,
@@ -3471,6 +3498,2387 @@ impl Drop for MockSystemdRun {
     }
 }
 
+// ── Startup / upgrade automatic keepalive backfill ───────────────────────────
+
+#[allow(dead_code)]
+pub const LINUX_USER_CRONTAB_WATCHDOG_MARKER: &str = "# imcodes-edge-keepalive";
+
+#[allow(dead_code)]
+const LINUX_SERVICE_KEEPALIVE_DEFAULTS: &[(&str, &str)] = &[
+    ("Restart", "Restart=always"),
+    ("RestartSec", "RestartSec=5"),
+    ("WatchdogSec", "WatchdogSec=180"),
+    ("OOMPolicy", "OOMPolicy=continue"),
+];
+
+/// Patches an edge-owned Linux systemd unit so crash bursts, clean exits, and OOM events
+/// never leave the node permanently stopped:
+/// - `[Unit]`: ensures a single `StartLimitIntervalSec=0` (deduplicating `StartLimitInterval[Sec]=`).
+/// - `[Service]`: ensures single `Restart=always`, `RestartSec=5`, `WatchdogSec=180`,
+///   and `OOMPolicy=continue`, preserving `ExecStart` and all operator-customized directives.
+///
+/// Returns `None` if the unit is not edge-owned, lacks `[Service]`, or is already compliant.
+#[allow(dead_code)]
+pub fn patch_linux_systemd_unit_keepalive(unit_content: &str) -> Option<String> {
+    if !is_edge_owned_systemd_unit(unit_content) {
+        return None;
+    }
+    let normalized = unit_content.replace("\r\n", "\n");
+    let mut lines: Vec<String> = normalized.lines().map(|l| l.to_string()).collect();
+    let mut section = String::new();
+    let mut unit_seen = false;
+    let mut unit_end_idx: Option<usize> = None;
+    let mut service_seen = false;
+    let mut service_end_idx: Option<usize> = None;
+
+    let mut start_limit_indices: Vec<(usize, bool)> = Vec::new();
+    let mut service_key_indices: [Vec<(usize, bool)>; 4] = Default::default();
+
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if section.eq_ignore_ascii_case("[Unit]") && unit_end_idx.is_none() {
+                unit_end_idx = Some(idx);
+            } else if section.eq_ignore_ascii_case("[Service]") && service_end_idx.is_none() {
+                service_end_idx = Some(idx);
+            }
+            section = trimmed.to_string();
+            if section.eq_ignore_ascii_case("[Unit]") {
+                unit_seen = true;
+            } else if section.eq_ignore_ascii_case("[Service]") {
+                service_seen = true;
+            }
+            continue;
+        }
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        let Some((key, val)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let k = key.trim();
+        let v = val.trim();
+        if section.eq_ignore_ascii_case("[Unit]") {
+            if k.eq_ignore_ascii_case("StartLimitIntervalSec")
+                || k.eq_ignore_ascii_case("StartLimitInterval")
+            {
+                let is_canonical = k == "StartLimitIntervalSec" && v == "0";
+                start_limit_indices.push((idx, is_canonical));
+            }
+        } else if section.eq_ignore_ascii_case("[Service]") {
+            for (slot, (directive_key, canonical_line)) in
+                LINUX_SERVICE_KEEPALIVE_DEFAULTS.iter().enumerate()
+            {
+                if k.eq_ignore_ascii_case(directive_key) {
+                    let canonical_val = canonical_line.split_once('=').map(|x| x.1).unwrap_or("");
+                    let is_canonical = k == *directive_key && v == canonical_val;
+                    service_key_indices[slot].push((idx, is_canonical));
+                }
+            }
+        }
+    }
+    if section.eq_ignore_ascii_case("[Unit]") && unit_end_idx.is_none() {
+        unit_end_idx = Some(lines.len());
+    } else if section.eq_ignore_ascii_case("[Service]") && service_end_idx.is_none() {
+        service_end_idx = Some(lines.len());
+    }
+
+    if !service_seen {
+        return None;
+    }
+
+    let mut remove_indices = std::collections::BTreeSet::new();
+    let mut unit_insertions: Vec<String> = Vec::new();
+    let mut service_insertions: Vec<String> = Vec::new();
+    let mut changed = false;
+
+    if start_limit_indices.is_empty() {
+        unit_insertions.push("StartLimitIntervalSec=0".to_string());
+        changed = true;
+    } else {
+        let keep_idx = start_limit_indices.last().unwrap().0;
+        let keep_canonical = start_limit_indices.last().unwrap().1;
+        if start_limit_indices.len() > 1 {
+            for &(idx, _) in &start_limit_indices[..start_limit_indices.len() - 1] {
+                remove_indices.insert(idx);
+            }
+            changed = true;
+        }
+        if !keep_canonical {
+            lines[keep_idx] = "StartLimitIntervalSec=0".to_string();
+            changed = true;
+        }
+    }
+
+    for (slot, (_, canonical_line)) in LINUX_SERVICE_KEEPALIVE_DEFAULTS.iter().enumerate() {
+        let hits = &service_key_indices[slot];
+        if hits.is_empty() {
+            service_insertions.push((*canonical_line).to_string());
+            changed = true;
+        } else {
+            let &(keep_idx, keep_canonical) = hits.last().unwrap();
+            if hits.len() > 1 {
+                for &(idx, _) in &hits[..hits.len() - 1] {
+                    remove_indices.insert(idx);
+                }
+                changed = true;
+            }
+            if !keep_canonical {
+                lines[keep_idx] = (*canonical_line).to_string();
+                changed = true;
+            }
+        }
+    }
+
+    if !unit_seen {
+        changed = true;
+    }
+
+    if !changed {
+        return None;
+    }
+
+    // Apply removals and insertions in descending index order so earlier indices stay valid.
+    enum PendingEdit {
+        Remove(usize),
+        Insert(usize, Vec<String>),
+    }
+    let mut edits: Vec<PendingEdit> = remove_indices.into_iter().map(PendingEdit::Remove).collect();
+    if !service_insertions.is_empty() {
+        let mut back = service_end_idx.unwrap_or(lines.len());
+        while back > 0 && lines[back - 1].trim().is_empty() {
+            back -= 1;
+        }
+        edits.push(PendingEdit::Insert(back, service_insertions));
+    }
+    if unit_seen && !unit_insertions.is_empty() {
+        let mut back = unit_end_idx.unwrap_or(lines.len());
+        while back > 0 && lines[back - 1].trim().is_empty() {
+            back -= 1;
+        }
+        edits.push(PendingEdit::Insert(back, unit_insertions));
+    }
+    edits.sort_by_key(|e| match e {
+        PendingEdit::Remove(i) => (*i, 1u8),
+        PendingEdit::Insert(i, _) => (*i, 0u8),
+    });
+    for edit in edits.into_iter().rev() {
+        match edit {
+            PendingEdit::Remove(idx) => {
+                lines.remove(idx);
+            }
+            PendingEdit::Insert(idx, items) => {
+                lines.splice(idx..idx, items);
+            }
+        }
+    }
+    if !unit_seen {
+        lines.splice(
+            0..0,
+            [
+                "[Unit]".to_string(),
+                "StartLimitIntervalSec=0".to_string(),
+                String::new(),
+            ],
+        );
+    }
+
+    let mut out = lines.join("\n");
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    Some(out)
+}
+
+pub const KEEPALIVE_UPGRADE_PAUSE_FILE: &str = "keepalive-upgrade-pause";
+pub const KEEPALIVE_WATCHDOG_RELOAD_PENDING_FILE: &str = "keepalive-watchdog-reload-pending";
+pub const WINDOWS_UPGRADE_TRANSACTION_FILE: &str = "upgrade-in-progress.json";
+const KEEPALIVE_UPGRADE_PAUSE_MAX_AGE_MS: u64 = 15 * 60 * 1000;
+const KEEPALIVE_UPGRADE_MARKER_MAX_AGE_MS: u64 = KEEPALIVE_UPGRADE_PAUSE_MAX_AGE_MS;
+const KEEPALIVE_DEFERRED_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+// 480 * 2s = 16 minutes > 15m max pause TTL (KEEPALIVE_UPGRADE_MARKER_MAX_AGE_MS).
+const KEEPALIVE_DEFERRED_MAX_POLLS: usize = 480;
+
+/// Waits boundedly for an active upgrade pause marker to clear before running startup backfill.
+/// Returns `true` if safe to reconcile now, `false` if skipped due to shutdown or timeout.
+#[allow(dead_code)]
+fn wait_for_keepalive_pause_clear_with(
+    is_paused: &dyn Fn() -> bool,
+    is_shutdown: &dyn Fn() -> bool,
+    sleep: &dyn Fn(),
+    max_polls: usize,
+) -> bool {
+    for _ in 0..=max_polls {
+        if is_shutdown() {
+            return false;
+        }
+        if !is_paused() {
+            return true;
+        }
+        sleep();
+    }
+    false
+}
+
+/// Runs startup keepalive backfill, deferring cleanly while an upgrade transaction holds the
+/// pause marker so upgraded nodes automatically backfill once the upgrade finishes without
+/// needing an extra restart.
+#[allow(dead_code)]
+pub fn reconcile_service_keepalive_on_startup_after_upgrade(
+    cfg: &EdgeConfig,
+    current_exe: &Path,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) {
+    if is_keepalive_reconcile_disabled_by_env() {
+        return;
+    }
+    if !wait_for_keepalive_pause_clear_with(
+        &|| is_keepalive_reconcile_paused_for_upgrade(&cfg.state_dir),
+        &|| *shutdown_rx.borrow(),
+        &|| std::thread::sleep(KEEPALIVE_DEFERRED_POLL_INTERVAL),
+        KEEPALIVE_DEFERRED_MAX_POLLS,
+    ) {
+        return;
+    }
+    reconcile_service_keepalive_on_startup(cfg, current_exe);
+}
+
+#[allow(dead_code)]
+fn is_keepalive_upgrade_pause_active(
+    content: &str,
+    age_ms: u64,
+    pid_alive: impl FnOnce(u32) -> bool,
+) -> bool {
+    if age_ms >= KEEPALIVE_UPGRADE_PAUSE_MAX_AGE_MS {
+        return false;
+    }
+    if let Some(pid) = content.trim().parse::<u32>().ok().filter(|&p| p > 0) {
+        return pid_alive(pid);
+    }
+    true
+}
+
+#[allow(dead_code)]
+fn is_regular_file_younger_than(path: &Path, max_age_ms: u64) -> Option<(String, u64)> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let age_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| std::time::SystemTime::now().duration_since(t).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    if age_ms >= max_age_ms {
+        return None;
+    }
+    let content = fs::read_to_string(path).unwrap_or_default();
+    Some((content, age_ms))
+}
+
+#[allow(dead_code)]
+fn has_active_legacy_macos_upgrader_plist(state_dir: &Path, max_age_ms: u64) -> bool {
+    let prefix = format!("{SERVICE_MACOS_LABEL}.upgrader.");
+    let Ok(entries) = fs::read_dir(state_dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.starts_with(&prefix)
+            && name_str.ends_with(".plist")
+            && is_regular_file_younger_than(&entry.path(), max_age_ms).is_some()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[allow(dead_code)]
+fn has_active_macos_upgrader_label(launchctl_list_out: &str, main_label: &str) -> bool {
+    let prefix = format!("{main_label}.upgrader.");
+    launchctl_list_out.lines().any(|line| {
+        let mut parts = line.split_whitespace();
+        let Some(pid_col) = parts.next() else {
+            return false;
+        };
+        let Some(_status_col) = parts.next() else {
+            return false;
+        };
+        let Some(label_col) = parts.next() else {
+            return false;
+        };
+        let is_running = pid_col.parse::<u32>().is_ok_and(|pid| pid > 0);
+        is_running && label_col.starts_with(&prefix)
+    })
+}
+
+#[allow(dead_code)]
+pub fn is_keepalive_reconcile_paused_for_upgrade(state_dir: &Path) -> bool {
+    // 1. New explicit pause marker written by upgraded Rust/TS helpers.
+    let path = state_dir.join(KEEPALIVE_UPGRADE_PAUSE_FILE);
+    if let Some((content, age_ms)) =
+        is_regular_file_younger_than(&path, KEEPALIVE_UPGRADE_PAUSE_MAX_AGE_MS)
+    {
+        let active = is_keepalive_upgrade_pause_active(&content, age_ms, |pid| {
+            #[cfg(unix)]
+            {
+                unix_process_exists(pid)
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = pid;
+                true
+            }
+        });
+        if active {
+            return true;
+        }
+    }
+    // 2. Existing deployed Windows TS/v2 upgrade transaction marker (may carry UTF-8 BOM).
+    let win_marker = state_dir.join(WINDOWS_UPGRADE_TRANSACTION_FILE);
+    if let Some((raw, _)) =
+        is_regular_file_younger_than(&win_marker, KEEPALIVE_UPGRADE_MARKER_MAX_AGE_MS)
+    {
+        let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+        if serde_json::from_str::<serde_json::Value>(clean).is_ok() {
+            return true;
+        }
+    }
+    // 3. Existing deployed upgrade result file while in_progress or rollback_started.
+    let result_path = state_dir.join(crate::config::CONTROLLED_NODE_UPGRADE_RESULT_FILE);
+    if let Some((raw, _)) =
+        is_regular_file_younger_than(&result_path, KEEPALIVE_UPGRADE_PAUSE_MAX_AGE_MS)
+    {
+        let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(clean) {
+            if matches!(
+                val.get("status").and_then(|v| v.as_str()),
+                Some("in_progress" | "rollback_started")
+            ) {
+                return true;
+            }
+        }
+    }
+    // 4. Existing deployed macOS launchd upgrader helper plist (written before helper starts,
+    // removed in imcodes_cleanup) or active launchd job.
+    if has_active_legacy_macos_upgrader_plist(state_dir, KEEPALIVE_UPGRADE_MARKER_MAX_AGE_MS) {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = std::process::Command::new("/bin/launchctl")
+            .arg("list")
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+        {
+            if out.status.success()
+                && has_active_macos_upgrader_label(
+                    &String::from_utf8_lossy(&out.stdout),
+                    SERVICE_MACOS_LABEL,
+                )
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns true only when `crontab -l` stderr indicates the user simply has no crontab yet.
+#[allow(dead_code)]
+fn is_missing_crontab_error(stderr: &str) -> bool {
+    stderr.to_ascii_lowercase().contains("no crontab for")
+}
+
+/// Idempotently adds or refreshes a marked user crontab entry that recovers a stopped
+/// `user@<uid>.service` manager when the user bus is unavailable (best-effort within existing
+/// authorization), checks the unit is still enabled/runnable on EVERY tick, and revives ONLY
+/// a `failed` user-level systemd unit without overriding intentional `inactive` stops.
+#[allow(dead_code)]
+pub fn merge_linux_user_crontab_watchdog(
+    existing: &str,
+    uid: u32,
+    unit_name: &str,
+) -> Option<String> {
+    let env_prefix =
+        format!("XDG_RUNTIME_DIR=/run/user/{uid} DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus");
+    let desired = format!(
+        "* * * * * ({env_prefix} systemctl --user show-environment >/dev/null 2>&1 || (loginctl enable-linger {uid} >/dev/null 2>&1 || true; systemctl start user@{uid}.service >/dev/null 2>&1 || true)); {env_prefix} systemctl --user is-enabled --quiet {unit_name} >/dev/null 2>&1 && {env_prefix} systemctl --user is-failed --quiet {unit_name} && {env_prefix} systemctl --user start {unit_name} {LINUX_USER_CRONTAB_WATCHDOG_MARKER}"
+    );
+    let mut lines: Vec<String> = existing.lines().map(|l| l.to_string()).collect();
+    let marker_indices: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(i, l)| l.contains(LINUX_USER_CRONTAB_WATCHDOG_MARKER).then_some(i))
+        .collect();
+
+    if marker_indices.len() == 1 && lines[marker_indices[0]].trim() == desired {
+        return None;
+    }
+
+    if marker_indices.is_empty() {
+        lines.push(desired);
+    } else {
+        let keep = *marker_indices.last().unwrap();
+        lines[keep] = desired;
+        for &idx in marker_indices[..marker_indices.len() - 1].iter().rev() {
+            lines.remove(idx);
+        }
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    Some(out)
+}
+
+#[allow(dead_code)]
+fn reconcile_linux_user_crontab_with(
+    uid: u32,
+    unit_name: &str,
+    read_cron: &dyn Fn() -> Result<String, String>,
+    write_cron: &dyn Fn(&str) -> Result<(), String>,
+) -> Result<bool, String> {
+    let existing = match read_cron() {
+        Ok(content) => content,
+        Err(stderr) if is_missing_crontab_error(&stderr) => String::new(),
+        Err(err) => return Err(format!("crontab_read_failed:{err}")),
+    };
+    let Some(next_cron) = merge_linux_user_crontab_watchdog(&existing, uid, unit_name) else {
+        return Ok(false);
+    };
+    write_cron(&next_cron)?;
+    Ok(true)
+}
+
+#[derive(Debug, Clone)]
+struct PlistTopLevelEntry {
+    key: String,
+    key_start: usize,
+    val_start: usize,
+    val_end: usize,
+}
+
+fn skip_xml_ws(xml: &str, mut pos: usize) -> usize {
+    let bytes = xml.as_bytes();
+    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    pos
+}
+
+fn skip_xml_element_span(xml: &str, start: usize) -> Option<usize> {
+    let bytes = xml.as_bytes();
+    if start >= bytes.len() || bytes[start] != b'<' {
+        return None;
+    }
+    if xml[start..].starts_with("<!--") {
+        let end = xml[start + 4..].find("-->")?;
+        return Some(start + 4 + end + 3);
+    }
+    // Parse opening tag name.
+    let gt = xml[start..].find('>')? + start;
+    let tag_inner = xml[start + 1..gt].trim();
+    if tag_inner.ends_with('/') {
+        return Some(gt + 1);
+    }
+    let tag_name = tag_inner
+        .split_whitespace()
+        .next()
+        .filter(|n| !n.is_empty() && !n.starts_with('?') && !n.starts_with('!'))?;
+    let mut depth = 1usize;
+    let mut cursor = gt + 1;
+    while cursor < bytes.len() {
+        let rel = xml[cursor..].find('<')?;
+        let tag_pos = cursor + rel;
+        if xml[tag_pos..].starts_with("<!--") {
+            let end = xml[tag_pos + 4..].find("-->")?;
+            cursor = tag_pos + 4 + end + 3;
+            continue;
+        }
+        let next_gt = xml[tag_pos..].find('>')? + tag_pos;
+        let inner = xml[tag_pos + 1..next_gt].trim();
+        if let Some(closing) = inner.strip_prefix('/') {
+            let closing_name = closing.split_whitespace().next().unwrap_or("");
+            if closing_name == tag_name {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(next_gt + 1);
+                }
+            }
+        } else if !inner.ends_with('/') {
+            let open_name = inner.split_whitespace().next().unwrap_or("");
+            if open_name == tag_name {
+                depth += 1;
+            }
+        }
+        cursor = next_gt + 1;
+    }
+    None
+}
+
+fn find_plist_root_dict_span(xml: &str) -> Option<(usize, usize)> {
+    let mut pos = 0usize;
+    while let Some(rel) = xml[pos..].find('<') {
+        let start = pos + rel;
+        if xml[start..].starts_with("<?") {
+            let end = xml[start + 2..].find("?>")?;
+            pos = start + 2 + end + 2;
+            continue;
+        }
+        if xml[start..].starts_with("<!--") {
+            let end = xml[start + 4..].find("-->")?;
+            pos = start + 4 + end + 3;
+            continue;
+        }
+        if xml[start..].starts_with("<!") {
+            let end = xml[start + 2..].find('>')?;
+            pos = start + 2 + end + 1;
+            continue;
+        }
+        let gt = xml[start..].find('>')? + start;
+        let inner = xml[start + 1..gt].trim();
+        if inner == "dict" {
+            let end = skip_xml_element_span(xml, start)?;
+            let close_start = xml[..end].rfind("</dict>")?;
+            return Some((gt + 1, close_start));
+        }
+        pos = gt + 1;
+    }
+    None
+}
+
+fn parse_plist_top_level_entries(xml: &str) -> Option<(usize, usize, Vec<PlistTopLevelEntry>)> {
+    let (body_start, body_end) = find_plist_root_dict_span(xml)?;
+    let mut entries = Vec::new();
+    let mut pos = body_start;
+    while pos < body_end {
+        pos = skip_xml_ws(xml, pos);
+        if pos >= body_end {
+            break;
+        }
+        if xml[pos..].starts_with("<!--") {
+            let end = xml[pos + 4..].find("-->")?;
+            pos = pos + 4 + end + 3;
+            continue;
+        }
+        if !xml[pos..].starts_with("<key>") && !xml[pos..].starts_with("<key ") {
+            return None;
+        }
+        let key_gt = xml[pos..].find('>')? + pos;
+        let key_close = xml[key_gt + 1..].find("</key>")? + key_gt + 1;
+        let key = xml[key_gt + 1..key_close].trim().to_string();
+        let after_key = key_close + "</key>".len();
+        let mut val_start = skip_xml_ws(xml, after_key);
+        while val_start < body_end && xml[val_start..].starts_with("<!--") {
+            let end = xml[val_start + 4..].find("-->")?;
+            val_start = skip_xml_ws(xml, val_start + 4 + end + 3);
+        }
+        let val_end = skip_xml_element_span(xml, val_start)?;
+        if val_end > body_end {
+            return None;
+        }
+        entries.push(PlistTopLevelEntry {
+            key,
+            key_start: pos,
+            val_start,
+            val_end,
+        });
+        pos = val_end;
+    }
+    Some((body_start, body_end, entries))
+}
+
+fn plist_string_value(raw_val: &str) -> Option<&str> {
+    let trimmed = raw_val.trim();
+    trimmed
+        .strip_prefix("<string>")
+        .and_then(|s| s.strip_suffix("</string>"))
+        .map(|s| s.trim())
+}
+
+fn is_plist_true_value(raw_val: &str) -> bool {
+    let trimmed = raw_val.trim();
+    trimmed == "<true/>" || trimmed == "<true />"
+}
+
+fn is_plist_integer_value(raw_val: &str, expected: &str) -> bool {
+    let trimmed = raw_val.trim();
+    trimmed
+        .strip_prefix("<integer>")
+        .and_then(|s| s.strip_suffix("</integer>"))
+        .is_some_and(|s| s.trim() == expected)
+}
+
+#[allow(dead_code)]
+pub fn is_macos_launchd_service_disabled(print_disabled_out: &str, label: &str) -> bool {
+    let needle = format!("\"{label}\"");
+    for line in print_disabled_out.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix(&needle) {
+            let rhs = rest.trim_start();
+            if let Some(val) = rhs.strip_prefix("=>") {
+                let v = val.trim().trim_end_matches(',').trim();
+                return v.eq_ignore_ascii_case("disabled") || v.eq_ignore_ascii_case("true");
+            }
+        }
+    }
+    false
+}
+
+#[allow(dead_code)]
+fn launchctl_print_path_matches(print_out: &str, expected_plist_path: &Path) -> bool {
+    let expected = expected_plist_path.to_string_lossy();
+    for line in print_out.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("path") {
+            let rhs = rest.trim_start();
+            if let Some(val) = rhs.strip_prefix('=') {
+                return val.trim() == expected.as_ref();
+            }
+        }
+    }
+    // If launchd output omits `path =` (e.g. not loaded), don't treat as foreign mismatch.
+    true
+}
+
+#[allow(dead_code)]
+fn xml_unescape(s: &str) -> String {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+#[allow(dead_code)]
+fn launchctl_print_matches_watchdog(
+    print_out: &str,
+    expected_plist: &Path,
+    expected_exe: &Path,
+    expected_state_dir: &Path,
+) -> bool {
+    let exp_plist = expected_plist.to_string_lossy();
+    let exp_exe = expected_exe.to_string_lossy();
+    let exp_state = expected_state_dir.to_string_lossy();
+    let mut got_path: Option<String> = None;
+    let mut got_program: Option<String> = None;
+    let mut got_interval_secs: Option<u64> = None;
+    let mut args: Vec<String> = Vec::new();
+    let mut in_args = false;
+    for raw_line in print_out.lines() {
+        let line = raw_line.trim();
+        if in_args {
+            if line == "}" {
+                in_args = false;
+            } else if !line.is_empty() {
+                args.push(line.to_string());
+            }
+            continue;
+        }
+        if let Some(val) = line.strip_prefix("path").and_then(|r| r.trim_start().strip_prefix('=')) {
+            got_path = Some(val.trim().to_string());
+        } else if let Some(val) = line
+            .strip_prefix("program")
+            .and_then(|r| r.trim_start().strip_prefix('='))
+        {
+            got_program = Some(val.trim().to_string());
+        } else if let Some(val) = line
+            .strip_prefix("run interval")
+            .and_then(|r| r.trim_start().strip_prefix('='))
+        {
+            got_interval_secs = val
+                .split_whitespace()
+                .next()
+                .and_then(|n| n.parse::<u64>().ok());
+        } else if line.starts_with("arguments") && line.contains('{') {
+            in_args = true;
+        }
+    }
+    let path_ok = got_path.as_deref() == Some(exp_plist.as_ref());
+    // When launchd reports an explicit `program =`, require it to match exactly rather than
+    // allowing a matching arguments[0] to mask a stale running binary.
+    let exe_ok = match got_program.as_deref() {
+        Some(prog) => prog == exp_exe.as_ref(),
+        None => args.first().map(String::as_str) == Some(exp_exe.as_ref()),
+    };
+    let interval_ok = got_interval_secs == Some(60);
+    let has_watchdog_flag = args.iter().any(|a| a == "--health-watchdog");
+    let state_ok = args
+        .windows(2)
+        .any(|w| w[0] == "--state-dir" && w[1] == exp_state.as_ref());
+    path_ok && exe_ok && interval_ok && has_watchdog_flag && state_ok
+}
+
+#[allow(dead_code)]
+fn extract_macos_plist_program_args(plist_xml: &str) -> Vec<String> {
+    let Some((_, _, entries)) = parse_plist_top_level_entries(plist_xml) else {
+        return Vec::new();
+    };
+    let Some(entry) = entries.into_iter().rev().find(|e| e.key == "ProgramArguments") else {
+        return Vec::new();
+    };
+    let raw = &plist_xml[entry.val_start..entry.val_end];
+    let mut args = Vec::new();
+    let mut pos = 0usize;
+    while let Some(rel_start) = raw[pos..].find("<string>") {
+        let start = pos + rel_start + "<string>".len();
+        let Some(rel_end) = raw[start..].find("</string>") else {
+            break;
+        };
+        let end = start + rel_end;
+        args.push(xml_unescape(raw[start..end].trim()));
+        pos = end + "</string>".len();
+    }
+    args
+}
+
+#[allow(dead_code)]
+fn extract_macos_plist_exe_and_state_dir(
+    plist_xml: &str,
+    fallback_exe: &Path,
+    fallback_state_dir: &Path,
+) -> (PathBuf, PathBuf) {
+    let args = extract_macos_plist_program_args(plist_xml);
+    let exe = args
+        .first()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| fallback_exe.to_path_buf());
+    let state_dir = args
+        .windows(2)
+        .find(|w| w[0] == "--state-dir" && !w[1].is_empty())
+        .map(|w| PathBuf::from(&w[1]))
+        .unwrap_or_else(|| fallback_state_dir.to_path_buf());
+    (exe, state_dir)
+}
+
+#[allow(dead_code)]
+fn patch_macos_plist_top_level_keys(
+    plist_xml: &str,
+    expected_label: &str,
+    targets: &[(&str, String, Box<dyn Fn(&str) -> bool>)],
+) -> Option<String> {
+    let (_, body_end, entries) = parse_plist_top_level_entries(plist_xml)?;
+    let label_ok = entries
+        .iter()
+        .rev()
+        .find(|e| e.key == "Label")
+        .and_then(|e| plist_string_value(&plist_xml[e.val_start..e.val_end]))
+        .is_some_and(|label| label == expected_label);
+    if !label_ok {
+        return None;
+    }
+    if entries
+        .iter()
+        .rev()
+        .find(|e| e.key == "Disabled")
+        .is_some_and(|e| is_plist_true_value(&plist_xml[e.val_start..e.val_end]))
+    {
+        return None;
+    }
+
+    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+    let mut insertions: Vec<String> = Vec::new();
+    let mut changed = false;
+
+    for (key, desired_val, is_ok) in targets {
+        let hits: Vec<&PlistTopLevelEntry> = entries.iter().filter(|e| e.key == *key).collect();
+        if hits.is_empty() {
+            insertions.push(format!("  <key>{key}</key>\n  {desired_val}\n"));
+            changed = true;
+        } else {
+            let keep = hits.last().unwrap();
+            if hits.len() > 1 {
+                for dup in &hits[..hits.len() - 1] {
+                    let mut remove_start = dup.key_start;
+                    while remove_start > 0
+                        && matches!(plist_xml.as_bytes()[remove_start - 1], b' ' | b'\t')
+                    {
+                        remove_start -= 1;
+                    }
+                    let mut remove_end = dup.val_end;
+                    if plist_xml[remove_end..].starts_with('\n') {
+                        remove_end += 1;
+                    }
+                    replacements.push((remove_start, remove_end, String::new()));
+                    changed = true;
+                }
+            }
+            if !is_ok(&plist_xml[keep.val_start..keep.val_end]) {
+                replacements.push((keep.val_start, keep.val_end, desired_val.clone()));
+                changed = true;
+            }
+        }
+    }
+
+    if !changed {
+        return None;
+    }
+
+    replacements.sort_by_key(|r| r.0);
+    let mut out = plist_xml.to_string();
+    let insert_at = body_end;
+    if !insertions.is_empty() {
+        out.insert_str(insert_at, &insertions.concat());
+    }
+    for (s, e, rep) in replacements.into_iter().rev() {
+        out.replace_range(s..e, &rep);
+    }
+    Some(out)
+}
+
+#[allow(dead_code)]
+fn patch_macos_watchdog_keepalive(
+    plist_xml: &str,
+    expected_exe: &Path,
+    expected_state_dir: &Path,
+) -> Option<String> {
+    let watchdog_label = format!("{SERVICE_MACOS_LABEL}.watchdog");
+    let exe_esc = xml_escape(&expected_exe.display().to_string());
+    let state_esc = xml_escape(&expected_state_dir.display().to_string());
+    let desired_args = vec![
+        expected_exe.display().to_string(),
+        "--health-watchdog".to_string(),
+        "--state-dir".to_string(),
+        expected_state_dir.display().to_string(),
+    ];
+    let desired_args_xml = format!(
+        "<array>\n    <string>{exe_esc}</string>\n    <string>--health-watchdog</string>\n    <string>--state-dir</string>\n    <string>{state_esc}</string>\n  </array>"
+    );
+    let args_ok: Box<dyn Fn(&str) -> bool> = Box::new(move |raw: &str| {
+        let mut parsed = Vec::new();
+        let mut pos = 0usize;
+        while let Some(rel_start) = raw[pos..].find("<string>") {
+            let start = pos + rel_start + "<string>".len();
+            let Some(rel_end) = raw[start..].find("</string>") else {
+                return false;
+            };
+            let end = start + rel_end;
+            parsed.push(xml_unescape(raw[start..end].trim()));
+            pos = end + "</string>".len();
+        }
+        parsed == desired_args
+    });
+    let targets: Vec<(&str, String, Box<dyn Fn(&str) -> bool>)> = vec![
+        ("ProgramArguments", desired_args_xml, args_ok),
+        (
+            "RunAtLoad",
+            "<true/>".to_string(),
+            Box::new(is_plist_true_value),
+        ),
+        (
+            "StartInterval",
+            "<integer>60</integer>".to_string(),
+            Box::new(|v| is_plist_integer_value(v, "60")),
+        ),
+    ];
+    patch_macos_plist_top_level_keys(plist_xml, &watchdog_label, &targets)
+}
+
+#[allow(dead_code)]
+pub fn is_macos_plist_explicitly_disabled(plist_xml: &str) -> bool {
+    let Some((_, _, entries)) = parse_plist_top_level_entries(plist_xml) else {
+        return false;
+    };
+    entries
+        .iter()
+        .rev()
+        .find(|e| e.key == "Disabled")
+        .is_some_and(|e| is_plist_true_value(&plist_xml[e.val_start..e.val_end]))
+}
+
+/// Patches an edge-owned macOS LaunchDaemon/LaunchAgent plist (`SERVICE_MACOS_LABEL`) to ensure
+/// `RunAtLoad=true`, `KeepAlive=true`, and `ThrottleInterval=5` at the top level.
+///
+/// Refuses foreign labels (including `.watchdog`), malformed plists, or explicitly disabled plists.
+/// Returns `None` when no edit is needed.
+#[allow(dead_code)]
+pub fn patch_macos_launch_daemon_keepalive(plist_xml: &str) -> Option<String> {
+    let (_, body_end, entries) = parse_plist_top_level_entries(plist_xml)?;
+    let label_ok = entries
+        .iter()
+        .rev()
+        .find(|e| e.key == "Label")
+        .and_then(|e| plist_string_value(&plist_xml[e.val_start..e.val_end]))
+        .is_some_and(|label| label == SERVICE_MACOS_LABEL);
+    if !label_ok {
+        return None;
+    }
+    if entries
+        .iter()
+        .rev()
+        .find(|e| e.key == "Disabled")
+        .is_some_and(|e| is_plist_true_value(&plist_xml[e.val_start..e.val_end]))
+    {
+        return None;
+    }
+
+    let targets: &[(&str, &str, fn(&str) -> bool)] = &[
+        ("RunAtLoad", "<true/>", is_plist_true_value),
+        ("KeepAlive", "<true/>", is_plist_true_value),
+        ("ThrottleInterval", "<integer>5</integer>", |v| {
+            is_plist_integer_value(v, "5")
+        }),
+    ];
+
+    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+    let mut insertions: Vec<String> = Vec::new();
+    let mut changed = false;
+
+    for &(key, desired_val, is_ok) in targets {
+        let hits: Vec<&PlistTopLevelEntry> = entries.iter().filter(|e| e.key == key).collect();
+        if hits.is_empty() {
+            insertions.push(format!("  <key>{key}</key>\n  {desired_val}\n"));
+            changed = true;
+        } else {
+            let keep = hits.last().unwrap();
+            if hits.len() > 1 {
+                for dup in &hits[..hits.len() - 1] {
+                    // Remove duplicate key/value entry including preceding horizontal whitespace.
+                    let mut remove_start = dup.key_start;
+                    while remove_start > 0
+                        && matches!(plist_xml.as_bytes()[remove_start - 1], b' ' | b'\t')
+                    {
+                        remove_start -= 1;
+                    }
+                    let mut remove_end = dup.val_end;
+                    if plist_xml[remove_end..].starts_with('\n') {
+                        remove_end += 1;
+                    }
+                    replacements.push((remove_start, remove_end, String::new()));
+                }
+                changed = true;
+            }
+            let raw_val = &plist_xml[keep.val_start..keep.val_end];
+            if !is_ok(raw_val) {
+                replacements.push((keep.val_start, keep.val_end, desired_val.to_string()));
+                changed = true;
+            }
+        }
+    }
+
+    if !changed {
+        return None;
+    }
+
+    if !insertions.is_empty() {
+        let mut insert_at = body_end;
+        while insert_at > 0 && matches!(plist_xml.as_bytes()[insert_at - 1], b' ' | b'\t') {
+            insert_at -= 1;
+        }
+        let prefix = if insert_at > 0 && !plist_xml[..insert_at].ends_with('\n') {
+            "\n"
+        } else {
+            ""
+        };
+        let block = format!("{prefix}{}", insertions.join(""));
+        replacements.push((insert_at, insert_at, block));
+    }
+
+    replacements.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let mut out = plist_xml.to_string();
+    for (start, end, rep) in replacements {
+        out.replace_range(start..end, &rep);
+    }
+    Some(out)
+}
+
+fn find_xml_tag_block(xml: &str, tag_name: &str) -> Option<(usize, usize)> {
+    let open_prefix = format!("<{tag_name}");
+    let mut pos = 0usize;
+    while let Some(rel) = xml[pos..].find(&open_prefix) {
+        let start = pos + rel;
+        let after_name = start + open_prefix.len();
+        let next_ch = xml[after_name..].chars().next()?;
+        if !matches!(next_ch, '>' | '/' | ' ' | '\t' | '\r' | '\n') {
+            pos = after_name;
+            continue;
+        }
+        let end = skip_xml_element_span(xml, start)?;
+        return Some((start, end));
+    }
+    None
+}
+
+fn extract_xml_tag_inner<'a>(xml: &'a str, tag_name: &str) -> Option<&'a str> {
+    let (start, end) = find_xml_tag_block(xml, tag_name)?;
+    let block = &xml[start..end];
+    let gt = block.find('>')?;
+    if block[..gt].trim_end().ends_with('/') {
+        return Some("");
+    }
+    let close_tag = format!("</{tag_name}>");
+    let close_pos = block.rfind(&close_tag)?;
+    Some(&block[gt + 1..close_pos])
+}
+
+const WINDOWS_RESTART_ON_FAILURE_MAX_COUNT: u32 = 255;
+
+#[allow(dead_code)]
+fn tokenize_windows_args(args: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut in_quotes = false;
+    let mut chars = args.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    cur.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                cur.push(c);
+            }
+            continue;
+        }
+        if c.is_ascii_whitespace() {
+            if in_token {
+                tokens.push(std::mem::take(&mut cur));
+                in_token = false;
+            }
+            continue;
+        }
+        in_token = true;
+        if c == '"' {
+            in_quotes = true;
+        } else {
+            cur.push(c);
+        }
+    }
+    if in_token {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+#[allow(dead_code)]
+fn extract_powershell_file_arg(args: &str) -> Option<String> {
+    let tokens = tokenize_windows_args(args);
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let lower = tokens[i].to_ascii_lowercase();
+        match lower.as_str() {
+            "-file" => {
+                let path = tokens.get(i + 1)?;
+                return (!path.is_empty()).then(|| path.clone());
+            }
+            "-noprofile" | "-noninteractive" | "-nologo" | "-sta" | "-mta" => {
+                i += 1;
+            }
+            "-executionpolicy" | "-windowstyle" | "-inputformat" | "-outputformat" => {
+                i += 2;
+            }
+            // Reject -Command, -EncodedCommand, -c, -e, or any unknown flag/positional before -File.
+            _ => return None,
+        }
+    }
+    None
+}
+
+#[allow(dead_code)]
+fn extract_windows_task_command(xml: &str) -> Option<String> {
+    let actions_inner = extract_xml_tag_inner(xml, "Actions").unwrap_or(xml);
+    extract_xml_tag_inner(actions_inner, "Command")
+        .map(|raw| xml_unescape(raw).trim().trim_matches('"').trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+#[allow(dead_code)]
+fn extract_windows_task_arguments(xml: &str) -> Option<String> {
+    let actions_inner = extract_xml_tag_inner(xml, "Actions").unwrap_or(xml);
+    extract_xml_tag_inner(actions_inner, "Arguments").map(xml_unescape)
+}
+
+#[allow(dead_code)]
+pub fn is_edge_owned_windows_watchdog_task_xml(
+    xml: &str,
+    expected_script_dir: Option<&str>,
+) -> bool {
+    let Some(dir) = expected_script_dir.filter(|d| !d.trim().is_empty()) else {
+        return false;
+    };
+    let principal_ok = extract_xml_tag_inner(xml, "UserId")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("S-1-5-18"))
+        && extract_xml_tag_inner(xml, "RunLevel")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("HighestAvailable"));
+    if !principal_ok {
+        return false;
+    }
+    let cmd_ok = extract_windows_task_command(xml).is_some_and(|cmd| {
+        let base = windows_basename_str(&cmd).to_ascii_lowercase();
+        matches!(base.as_str(), "powershell.exe" | "powershell")
+    });
+    if !cmd_ok {
+        return false;
+    }
+    let Some(args) = extract_windows_task_arguments(xml) else {
+        return false;
+    };
+    let Some(file_arg) = extract_powershell_file_arg(&args) else {
+        return false;
+    };
+    let normalized = file_arg.trim().replace('/', "\\").to_ascii_lowercase();
+    let expected_path = format!(
+        "{}\\{}",
+        dir.trim_end_matches(|c| c == '\\' || c == '/')
+            .replace('/', "\\")
+            .to_ascii_lowercase(),
+        windows_watchdog_asset().script_name.to_ascii_lowercase()
+    );
+    normalized == expected_path
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowsWatchdogReconcilePlan {
+    Skip,
+    EnableOnly,
+    WriteScriptOnly,
+    EnableAndWriteScript,
+    CreateOrRepair,
+}
+
+#[allow(dead_code)]
+fn has_indefinite_enabled_pt1m_time_trigger(xml: &str) -> bool {
+    let Some(triggers_inner) = extract_xml_tag_inner(xml, "Triggers") else {
+        return false;
+    };
+    let mut pos = 0usize;
+    while let Some((rel_s, rel_e)) = find_xml_tag_block(&triggers_inner[pos..], "TimeTrigger") {
+        let block = &triggers_inner[pos + rel_s..pos + rel_e];
+        pos += rel_e;
+        let disabled = extract_xml_tag_inner(block, "Enabled").is_some_and(is_xsd_false);
+        if disabled {
+            continue;
+        }
+        let has_start = extract_xml_tag_inner(block, "StartBoundary")
+            .is_some_and(|v| !v.trim().is_empty());
+        let has_end = extract_xml_tag_inner(block, "EndBoundary")
+            .is_some_and(|v| !v.trim().is_empty());
+        if !has_start || has_end {
+            continue;
+        }
+        let Some(rep) = extract_xml_tag_inner(block, "Repetition") else {
+            continue;
+        };
+        let pt1m = extract_xml_tag_inner(rep, "Interval")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("PT1M"));
+        let has_duration = extract_xml_tag_inner(rep, "Duration")
+            .is_some_and(|v| !v.trim().is_empty());
+        let stops_at_end = extract_xml_tag_inner(rep, "StopAtDurationEnd")
+            .is_some_and(|v| {
+                let t = v.trim();
+                t.eq_ignore_ascii_case("true") || t == "1"
+            });
+        if pt1m && !has_duration && !stops_at_end {
+            return true;
+        }
+    }
+    false
+}
+
+#[allow(dead_code)]
+fn has_required_windows_watchdog_settings(xml: &str) -> bool {
+    let Some(settings) = extract_xml_tag_inner(xml, "Settings") else {
+        return false;
+    };
+    let ignore_new = extract_xml_tag_inner(settings, "MultipleInstancesPolicy")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("IgnoreNew"));
+    let exec_limit_ok = extract_xml_tag_inner(settings, "ExecutionTimeLimit")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("PT2M"));
+    let args_ok = extract_windows_task_arguments(xml).is_some_and(|args| {
+        let tokens = tokenize_windows_args(&args);
+        tokens.iter().any(|t| t.eq_ignore_ascii_case("-NoProfile"))
+            && tokens.iter().any(|t| t.eq_ignore_ascii_case("-NonInteractive"))
+    });
+    ignore_new && exec_limit_ok && args_ok
+}
+
+#[allow(dead_code)]
+fn plan_windows_watchdog_reconcile(
+    main_owned: bool,
+    wd_xml: Option<&str>,
+    script_matches: bool,
+    keep_disabled: bool,
+    expected_install_dir: Option<&str>,
+) -> WindowsWatchdogReconcilePlan {
+    if !main_owned || keep_disabled {
+        return WindowsWatchdogReconcilePlan::Skip;
+    }
+    let Some(xml) = wd_xml else {
+        return WindowsWatchdogReconcilePlan::CreateOrRepair;
+    };
+    if !is_edge_owned_windows_watchdog_task_xml(xml, expected_install_dir) {
+        return WindowsWatchdogReconcilePlan::Skip;
+    }
+    let wd_disabled = extract_xml_tag_inner(xml, "Settings")
+        .is_some_and(|s| extract_xml_tag_inner(s, "Enabled").is_some_and(is_xsd_false));
+    let has_valid_trigger = has_indefinite_enabled_pt1m_time_trigger(xml);
+    if !has_valid_trigger || !has_required_windows_watchdog_settings(xml) {
+        return WindowsWatchdogReconcilePlan::CreateOrRepair;
+    }
+    match (wd_disabled, script_matches) {
+        (true, false) => WindowsWatchdogReconcilePlan::EnableAndWriteScript,
+        (true, true) => WindowsWatchdogReconcilePlan::EnableOnly,
+        (false, false) => WindowsWatchdogReconcilePlan::WriteScriptOnly,
+        (false, true) => WindowsWatchdogReconcilePlan::Skip,
+    }
+}
+
+#[allow(dead_code)]
+fn normalize_windows_exe_path_for_compare(path: &str) -> String {
+    path.trim()
+        .trim_matches('"')
+        .trim()
+        .replace('/', "\\")
+        .to_ascii_lowercase()
+}
+
+#[allow(dead_code)]
+pub fn is_edge_owned_windows_task_for_exe(xml: &str, current_exe: &str) -> bool {
+    if !is_edge_owned_windows_task_xml(xml) {
+        return false;
+    }
+    extract_windows_task_command(xml).is_some_and(|cmd| {
+        normalize_windows_exe_path_for_compare(&cmd)
+            == normalize_windows_exe_path_for_compare(current_exe)
+    })
+}
+
+#[allow(dead_code)]
+fn normalize_windows_dir_for_compare(path: &str) -> String {
+    normalize_windows_exe_path_for_compare(path)
+        .trim_end_matches('\\')
+        .to_string()
+}
+
+/// Matches `config.rs::resolve_default_edge_paths_with` and `cli.rs` flag-parsing semantics:
+/// the main task XML must match THIS executable AND its effective `(state_dir, credential_path)`
+/// (explicit `--state-dir`/`--credential` flags with last-value-wins, else derived default
+/// `<state_dir>\credential.json`, else zero-arg defaults) must match THIS node.
+#[allow(dead_code)]
+pub fn windows_task_matches_runtime_config(
+    main_xml: &str,
+    current_exe: &str,
+    state_dir: &str,
+    credential_path: &str,
+    zero_arg_default_state: &str,
+    zero_arg_default_cred: &str,
+) -> bool {
+    if !is_edge_owned_windows_task_for_exe(main_xml, current_exe) {
+        return false;
+    }
+    let args_raw = extract_windows_task_arguments(main_xml).unwrap_or_default();
+    let tokens = tokenize_windows_args(&args_raw);
+    let mut task_state_arg: Option<String> = None;
+    let mut task_cred_arg: Option<String> = None;
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let tok = &tokens[i];
+        if tok == "--state-dir" {
+            let Some(v) = tokens.get(i + 1).filter(|v| !v.trim().is_empty()) else {
+                return false;
+            };
+            task_state_arg = Some(normalize_windows_dir_for_compare(v));
+            i += 2;
+            continue;
+        } else if let Some(v) = tok.strip_prefix("--state-dir=") {
+            if v.trim().is_empty() {
+                return false;
+            }
+            task_state_arg = Some(normalize_windows_dir_for_compare(v));
+        } else if tok == "--credential" {
+            let Some(v) = tokens.get(i + 1).filter(|v| !v.trim().is_empty()) else {
+                return false;
+            };
+            task_cred_arg = Some(normalize_windows_exe_path_for_compare(v));
+            i += 2;
+            continue;
+        } else if let Some(v) = tok.strip_prefix("--credential=") {
+            if v.trim().is_empty() {
+                return false;
+            }
+            task_cred_arg = Some(normalize_windows_exe_path_for_compare(v));
+        }
+        i += 1;
+    }
+    let expected_state = normalize_windows_dir_for_compare(state_dir);
+    let expected_cred = normalize_windows_exe_path_for_compare(credential_path);
+    let default_state = normalize_windows_dir_for_compare(zero_arg_default_state);
+    let default_cred = normalize_windows_exe_path_for_compare(zero_arg_default_cred);
+    let (effective_state, effective_cred) = match (task_state_arg, task_cred_arg) {
+        (Some(state), Some(cred)) => (state, cred),
+        (Some(state), None) => {
+            let cred = normalize_windows_exe_path_for_compare(&windows_join_path(
+                &state,
+                crate::config::CONTROLLED_NODE_CREDENTIAL_FILE,
+            ));
+            (state, cred)
+        }
+        (None, Some(cred)) => {
+            let dir = windows_dirname_str(&cred);
+            let state = (!dir.is_empty() && dir != ".")
+                .then(|| normalize_windows_dir_for_compare(dir))
+                .unwrap_or(default_state);
+            (state, cred)
+        }
+        (None, None) => (default_state, default_cred),
+    };
+    effective_state == expected_state && effective_cred == expected_cred
+}
+
+/// Testable Windows startup orchestration:
+/// 1. Verifies the main task belongs to THIS exact executable AND effective `(state_dir, credential_path)`.
+/// 2. Queries the companion watchdog preserving `Ok(None)` (missing) vs `Err` (abort with 0 writes!).
+/// 3. Renders the shared watchdog template from the decoded task `<Command>` and effective
+///    `state_dir` (defaulting to the executable's parent directory for single-dir installs).
+/// 4. Reconciles the companion watchdog FIRST (write script / create / enable).
+/// 5. ONLY once the companion watchdog is verified healthy/active (or explicitly opted out via
+///    `watchdog-keep-disabled`) strips legacy `<TimeTrigger>` / patches the main task XML.
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+fn reconcile_windows_keepalive_with(
+    current_exe: &str,
+    state_dir: &str,
+    credential_path: &str,
+    zero_arg_default_state: &str,
+    zero_arg_default_cred: &str,
+    keep_disabled: bool,
+    query_task_xml: &dyn Fn(&str) -> Result<Option<String>, String>,
+    read_watchdog_script: &dyn Fn() -> Option<String>,
+    write_watchdog_script: &dyn Fn(&str) -> Result<(), String>,
+    register_watchdog_xml: &dyn Fn(&str) -> Result<(), String>,
+    enable_watchdog: &dyn Fn() -> Result<(), String>,
+    update_main_xml: &dyn Fn(&str) -> Result<(), String>,
+) -> Result<(bool, bool), String> {
+    let Some(main_xml) = query_task_xml(SERVICE_WINDOWS_TASK)? else {
+        return Ok((false, false));
+    };
+    if !windows_task_matches_runtime_config(
+        &main_xml,
+        current_exe,
+        state_dir,
+        credential_path,
+        zero_arg_default_state,
+        zero_arg_default_cred,
+    ) {
+        return Ok((false, false));
+    }
+    let Some(task_exe) = extract_windows_task_command(&main_xml) else {
+        return Ok((false, false));
+    };
+    let effective_state_dir = (!state_dir.trim().is_empty())
+        .then_some(state_dir.trim())
+        .or_else(|| {
+            let dir = windows_dirname_str(&task_exe);
+            (!dir.is_empty() && dir != ".").then_some(dir)
+        });
+    let expected_script = render_windows_health_watchdog_script(&task_exe, effective_state_dir);
+    let mut watchdog_ready = keep_disabled;
+    let mut watchdog_updated = false;
+
+    if !keep_disabled {
+        // Query failure MUST abort without touching watchdog or stripping main task triggers!
+        let wd_xml_opt = query_task_xml(crate::upgrade::WINDOWS_WATCHDOG_TASK)?;
+        let script_matches = read_watchdog_script()
+            .is_some_and(|existing| existing == expected_script);
+        let plan = plan_windows_watchdog_reconcile(
+            true,
+            wd_xml_opt.as_deref(),
+            script_matches,
+            keep_disabled,
+            effective_state_dir,
+        );
+        match plan {
+            WindowsWatchdogReconcilePlan::Skip => {
+                // Only mark ready if an owned watchdog actually exists and is healthy.
+                watchdog_ready = wd_xml_opt.as_deref().is_some_and(|wx| {
+                    is_edge_owned_windows_watchdog_task_xml(wx, effective_state_dir)
+                        && has_indefinite_enabled_pt1m_time_trigger(wx)
+                        && has_required_windows_watchdog_settings(wx)
+                        && !extract_xml_tag_inner(wx, "Settings").is_some_and(|s| {
+                            extract_xml_tag_inner(s, "Enabled").is_some_and(is_xsd_false)
+                        })
+                        && script_matches
+                });
+            }
+            WindowsWatchdogReconcilePlan::EnableOnly => {
+                enable_watchdog()?;
+                watchdog_updated = true;
+                watchdog_ready = true;
+            }
+            WindowsWatchdogReconcilePlan::WriteScriptOnly => {
+                write_watchdog_script(&expected_script)?;
+                watchdog_updated = true;
+                watchdog_ready = true;
+            }
+            WindowsWatchdogReconcilePlan::EnableAndWriteScript => {
+                write_watchdog_script(&expected_script)?;
+                enable_watchdog()?;
+                watchdog_updated = true;
+                watchdog_ready = true;
+            }
+            WindowsWatchdogReconcilePlan::CreateOrRepair => {
+                write_watchdog_script(&expected_script)?;
+                let dir = effective_state_dir.ok_or_else(|| "missing_state_dir".to_string())?;
+                let sp_str = windows_join_path(dir, &windows_watchdog_asset().script_name);
+                let wd_xml = render_windows_health_watchdog_task_xml(Path::new(&sp_str));
+                register_watchdog_xml(&wd_xml)?;
+                watchdog_updated = true;
+                watchdog_ready = true;
+            }
+        }
+    }
+
+    let mut main_updated = false;
+    if watchdog_ready {
+        if let Some(patched) = patch_windows_task_xml_keepalive(&main_xml) {
+            update_main_xml(&patched)?;
+            main_updated = true;
+        }
+    }
+    Ok((main_updated, watchdog_updated))
+}
+
+#[allow(dead_code)]
+fn windows_basename_str(path: &str) -> &str {
+    let trimmed = path.trim_end_matches(|c| c == '\\' || c == '/');
+    trimmed
+        .rsplit(|c| c == '\\' || c == '/')
+        .next()
+        .unwrap_or(trimmed)
+}
+
+#[allow(dead_code)]
+fn windows_dirname_str(path: &str) -> &str {
+    let trimmed = path.trim_end_matches(|c| c == '\\' || c == '/');
+    match trimmed.rfind(|c| c == '\\' || c == '/') {
+        Some(0) => &trimmed[..1],
+        Some(i) => &trimmed[..i],
+        None => ".",
+    }
+}
+
+#[allow(dead_code)]
+fn windows_join_path(dir: &str, name: &str) -> String {
+    let trimmed = dir.trim_end_matches(|c| c == '\\' || c == '/');
+    format!("{trimmed}\\{name}")
+}
+
+#[allow(dead_code)]
+pub fn render_windows_health_watchdog_task_xml(script_path: &Path) -> String {
+    let args = xml_escape(&format!(
+        "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{}\"",
+        script_path.display()
+    ));
+    let ps = r"%WINDIR%\System32\WindowsPowerShell\v1.0\powershell.exe";
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n\
+<Task version=\"1.4\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n\
+  <RegistrationInfo><Description>IM.codes controlled node authenticated-health watchdog</Description></RegistrationInfo>\r\n\
+  <Triggers>\r\n\
+    <TimeTrigger>\r\n\
+      <StartBoundary>2025-01-01T00:00:00</StartBoundary>\r\n\
+      <Repetition><Interval>PT1M</Interval></Repetition>\r\n\
+      <Enabled>true</Enabled>\r\n\
+    </TimeTrigger>\r\n\
+  </Triggers>\r\n\
+  <Principals><Principal id=\"System\"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal></Principals>\r\n\
+  <Settings>\r\n\
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n\
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n\
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n\
+    <StartWhenAvailable>true</StartWhenAvailable>\r\n\
+    <AllowStartOnDemand>true</AllowStartOnDemand>\r\n\
+    <Enabled>true</Enabled>\r\n\
+    <ExecutionTimeLimit>PT2M</ExecutionTimeLimit>\r\n\
+    <RestartOnFailure><Interval>PT1M</Interval><Count>3</Count></RestartOnFailure>\r\n\
+  </Settings>\r\n\
+  <Actions Context=\"System\"><Exec><Command>{ps}</Command><Arguments>{args}</Arguments></Exec></Actions>\r\n\
+</Task>\r\n"
+    )
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WindowsWatchdogAsset {
+    script_name: String,
+    upgrade_marker_max_age_ms: u64,
+    stale_seconds: u64,
+    minimum_confirm_ms: u64,
+    resume_gap_ms: u64,
+    reenable_disabled_task: bool,
+    template: String,
+}
+
+#[allow(dead_code)]
+fn windows_watchdog_asset() -> &'static WindowsWatchdogAsset {
+    static ASSET: std::sync::OnceLock<WindowsWatchdogAsset> = std::sync::OnceLock::new();
+    ASSET.get_or_init(|| {
+        serde_json::from_str(include_str!("../../../shared/windows-node-health-watchdog.json"))
+            .expect("valid shared/windows-node-health-watchdog.json")
+    })
+}
+
+/// Renders the canonical Windows companion health watchdog script from
+/// `shared/windows-node-health-watchdog.json` (the single source shared with
+/// `src/node/installer.ts`). `state_dir` defaults to the executable's parent
+/// directory for single-directory installs.
+#[allow(dead_code)]
+pub fn render_windows_health_watchdog_script(exe_path: &str, state_dir: Option<&str>) -> String {
+    let asset = windows_watchdog_asset();
+    let ps_quote = |s: &str| format!("'{}'", s.replace('\'', "''"));
+    let base_dir = state_dir
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| windows_dirname_str(exe_path));
+    let process_name = windows_basename_str(exe_path).replace('\'', "''");
+    let lease_path = windows_join_path(base_dir, CONTROLLED_NODE_HEALTH_LEASE_FILE);
+    let liveness_path = windows_join_path(base_dir, CONTROLLED_NODE_LIVENESS_LEASE_FILE);
+    let state_path = windows_join_path(base_dir, CONTROLLED_NODE_HEALTH_WATCHDOG_STATE_FILE);
+    let log_path = windows_join_path(base_dir, "health-watchdog.log");
+    let upgrade_marker_path = windows_join_path(base_dir, WINDOWS_UPGRADE_TRANSACTION_FILE);
+    let keep_disabled_path = windows_join_path(base_dir, "watchdog-keep-disabled");
+    let max_age_s = asset.upgrade_marker_max_age_ms.to_string();
+    let stale_s = asset.stale_seconds.to_string();
+    let confirm_s = asset.minimum_confirm_ms.to_string();
+    let resume_s = asset.resume_gap_ms.to_string();
+    let reenable_s = if asset.reenable_disabled_task {
+        "$true"
+    } else {
+        "$false"
+    };
+    let node_path_q = ps_quote(exe_path);
+    let node_task_q = ps_quote(SERVICE_WINDOWS_TASK);
+    let lease_q = ps_quote(&lease_path);
+    let liveness_q = ps_quote(&liveness_path);
+    let state_q = ps_quote(&state_path);
+    let log_q = ps_quote(&log_path);
+    let upgrade_q = ps_quote(&upgrade_marker_path);
+    let keep_disabled_q = ps_quote(&keep_disabled_path);
+    let product_q = ps_quote("imcodes-controlled-node-upgrade");
+    let prefix_q = ps_quote("imcodes-node-upgrade-*");
+
+    // Single-pass token substitution so paths containing `{{...}}` are never re-expanded.
+    let tmpl = asset.template.as_str();
+    let mut out = String::with_capacity(tmpl.len() + 512);
+    let mut rest = tmpl;
+    while let Some(start) = rest.find("{{") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start..];
+        let Some(end) = after.find("}}") else {
+            out.push_str(after);
+            rest = "";
+            break;
+        };
+        let token = &after[..end + 2];
+        let value = match token {
+            "{{NODE_PATH}}" => node_path_q.as_str(),
+            "{{NODE_TASK}}" => node_task_q.as_str(),
+            "{{LEASE_PATH}}" => lease_q.as_str(),
+            "{{LIVENESS_PATH}}" => liveness_q.as_str(),
+            "{{STATE_PATH}}" => state_q.as_str(),
+            "{{LOG_PATH}}" => log_q.as_str(),
+            "{{UPGRADE_MARKER_PATH}}" => upgrade_q.as_str(),
+            "{{KEEP_DISABLED_MARKER_PATH}}" => keep_disabled_q.as_str(),
+            "{{UPGRADE_MARKER_MAX_AGE_MS}}" => max_age_s.as_str(),
+            "{{STALE_SECONDS}}" => stale_s.as_str(),
+            "{{MINIMUM_CONFIRM_MS}}" => confirm_s.as_str(),
+            "{{RESUME_GAP_MS}}" => resume_s.as_str(),
+            "{{REENABLE_DISABLED_TASK}}" => reenable_s,
+            "{{PROCESS_NAME}}" => process_name.as_str(),
+            "{{UPGRADE_TX_VERSION}}" => "2",
+            "{{UPGRADE_PRODUCT}}" => product_q.as_str(),
+            "{{UPGRADE_TASK_PREFIX}}" => prefix_q.as_str(),
+            _ => token,
+        };
+        out.push_str(value);
+        rest = &after[end + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
+#[allow(dead_code)]
+pub fn is_edge_owned_windows_task_xml(xml: &str) -> bool {
+    extract_windows_task_command(xml).is_some_and(|cmd| {
+        let base = windows_basename_str(&cmd).to_ascii_lowercase();
+        matches!(
+            base.as_str(),
+            "imcodes-edge.exe" | "imcodes-edge" | "imcodes-node.exe" | "imcodes-node"
+        )
+    })
+}
+
+fn is_xsd_false(val: &str) -> bool {
+    let t = val.trim();
+    t.eq_ignore_ascii_case("false") || t == "0"
+}
+
+fn has_enabled_windows_boot_trigger(triggers_xml: &str) -> bool {
+    let mut pos = 0usize;
+    while let Some((rel_start, rel_end)) = find_xml_tag_block(&triggers_xml[pos..], "BootTrigger") {
+        let block = &triggers_xml[pos + rel_start..pos + rel_end];
+        pos += rel_end;
+        let disabled = extract_xml_tag_inner(block, "Enabled").is_some_and(is_xsd_false);
+        if !disabled {
+            return true;
+        }
+    }
+    false
+}
+
+fn upsert_windows_settings_tag(settings_block: &str, tag: &str, desired_block: &str) -> (String, bool) {
+    if let Some((s, e)) = find_xml_tag_block(settings_block, tag) {
+        if settings_block[s..e].trim() == desired_block.trim() {
+            return (settings_block.to_string(), false);
+        }
+        let mut updated = settings_block.to_string();
+        updated.replace_range(s..e, desired_block);
+        return (updated, true);
+    }
+    if let Some(close_pos) = settings_block.rfind("</Settings>") {
+        let mut updated = settings_block.to_string();
+        updated.insert_str(close_pos, &format!("    {desired_block}\r\n  "));
+        return (updated, true);
+    }
+    (settings_block.to_string(), false)
+}
+
+fn strip_xml_tag_blocks(input: &str, tag_name: &str) -> (String, bool) {
+    let mut out = input.to_string();
+    let mut removed = false;
+    while let Some((s, e)) = find_xml_tag_block(&out, tag_name) {
+        let mut rem_start = s;
+        while rem_start > 0 && matches!(out.as_bytes()[rem_start - 1], b' ' | b'\t') {
+            rem_start -= 1;
+        }
+        let mut rem_end = e;
+        if out[rem_end..].starts_with("\r\n") {
+            rem_end += 2;
+        } else if out[rem_end..].starts_with('\n') {
+            rem_end += 1;
+        }
+        out.replace_range(rem_start..rem_end, "");
+        removed = true;
+    }
+    (out, removed)
+}
+
+/// Patches an edge-owned Windows Task Scheduler XML in place to align with the two-task
+/// architecture (`src/node/installer.ts` — NO `<TimeTrigger>` on the main task!) while
+/// preserving `<RegistrationInfo>`, `<Principals>`, and `<Actions>` verbatim:
+/// - `<Triggers>`: `<BootTrigger>`, stripping any legacy `<TimeTrigger>`.
+/// - `<Settings>`: `<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>`,
+///   `<StartWhenAvailable>true</StartWhenAvailable>`, `<AllowStartOnDemand>true</AllowStartOnDemand>`,
+///   `<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>`, and `<RestartOnFailure>` (`PT1M`, `1..=255`).
+///
+/// Refuses foreign tasks and explicitly disabled tasks (`<Settings>...<Enabled>false|0</Enabled>`).
+/// Returns `None` when already compliant.
+#[allow(dead_code)]
+pub fn patch_windows_task_xml_keepalive(xml: &str) -> Option<String> {
+    if !is_edge_owned_windows_task_xml(xml) {
+        return None;
+    }
+    let settings_inner = extract_xml_tag_inner(xml, "Settings");
+    if settings_inner.is_some_and(|s| extract_xml_tag_inner(s, "Enabled").is_some_and(is_xsd_false))
+    {
+        return None;
+    }
+
+    let mut out = xml.to_string();
+    let mut changed = false;
+
+    const BOOT_TRIGGER_XML: &str = "    <BootTrigger>\r\n      <Enabled>true</Enabled>\r\n    </BootTrigger>\r\n";
+
+    if let Some((ts, te)) = find_xml_tag_block(&out, "Triggers") {
+        let block = out[ts..te].to_string();
+        let inner = extract_xml_tag_inner(&block, "Triggers").unwrap_or("");
+        let (stripped_inner, stripped_time) = strip_xml_tag_blocks(inner, "TimeTrigger");
+        let need_boot = !has_enabled_windows_boot_trigger(&stripped_inner);
+        if stripped_time || need_boot {
+            let mut next_inner = if block.trim_end().ends_with("/>") {
+                String::new()
+            } else {
+                stripped_inner
+            };
+            if !next_inner.is_empty() && !next_inner.ends_with('\n') {
+                next_inner.push_str("\r\n");
+            }
+            if need_boot {
+                next_inner.push_str(BOOT_TRIGGER_XML);
+            }
+            let new_block = format!("<Triggers>\r\n{next_inner}  </Triggers>");
+            out.replace_range(ts..te, &new_block);
+            changed = true;
+        }
+    } else if let Some((ins_pos, _)) = find_xml_tag_block(&out, "Principals")
+        .or_else(|| find_xml_tag_block(&out, "Settings"))
+        .or_else(|| find_xml_tag_block(&out, "Actions"))
+    {
+        let new_block = format!("<Triggers>\r\n{BOOT_TRIGGER_XML}  </Triggers>\r\n  ");
+        out.insert_str(ins_pos, &new_block);
+        changed = true;
+    }
+
+    if let Some((ss, se)) = find_xml_tag_block(&out, "Settings") {
+        let mut settings_block = out[ss..se].to_string();
+        let mut settings_changed = false;
+        let required_simple: &[(&str, &str)] = &[
+            (
+                "MultipleInstancesPolicy",
+                "<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>",
+            ),
+            (
+                "StartWhenAvailable",
+                "<StartWhenAvailable>true</StartWhenAvailable>",
+            ),
+            (
+                "AllowStartOnDemand",
+                "<AllowStartOnDemand>true</AllowStartOnDemand>",
+            ),
+            (
+                "ExecutionTimeLimit",
+                "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>",
+            ),
+        ];
+        for &(tag, desired) in required_simple {
+            let existing = extract_xml_tag_inner(&settings_block, tag);
+            let desired_val = extract_xml_tag_inner(desired, tag).unwrap_or("");
+            if !existing.is_some_and(|v| v.trim() == desired_val) {
+                let (next, c) = upsert_windows_settings_tag(&settings_block, tag, desired);
+                settings_block = next;
+                settings_changed |= c;
+            }
+        }
+        let has_valid_restart = extract_xml_tag_inner(&settings_block, "RestartOnFailure")
+            .is_some_and(|r| {
+                extract_xml_tag_inner(r, "Interval")
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("PT1M"))
+                    && extract_xml_tag_inner(r, "Count")
+                        .and_then(|v| v.trim().parse::<u32>().ok())
+                        .is_some_and(|n| (1..=WINDOWS_RESTART_ON_FAILURE_MAX_COUNT).contains(&n))
+            });
+        if !has_valid_restart {
+            let desired_restart = "<RestartOnFailure>\r\n      <Interval>PT1M</Interval>\r\n      <Count>255</Count>\r\n    </RestartOnFailure>";
+            let (next, c) = upsert_windows_settings_tag(
+                &settings_block,
+                "RestartOnFailure",
+                desired_restart,
+            );
+            settings_block = next;
+            settings_changed |= c;
+        }
+        if extract_xml_tag_inner(&settings_block, "Enabled").is_none() {
+            let (next, c) = upsert_windows_settings_tag(
+                &settings_block,
+                "Enabled",
+                "<Enabled>true</Enabled>",
+            );
+            settings_block = next;
+            settings_changed |= c;
+        }
+        if settings_changed {
+            out.replace_range(ss..se, &settings_block);
+            changed = true;
+        }
+    } else if let Some((ins_pos, _)) = find_xml_tag_block(&out, "Actions") {
+        let new_settings = "<Settings>\r\n    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n    <StartWhenAvailable>true</StartWhenAvailable>\r\n    <AllowStartOnDemand>true</AllowStartOnDemand>\r\n    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n    <RestartOnFailure>\r\n      <Interval>PT1M</Interval>\r\n      <Count>255</Count>\r\n    </RestartOnFailure>\r\n    <Enabled>true</Enabled>\r\n  </Settings>\r\n  ";
+        out.insert_str(ins_pos, new_settings);
+        changed = true;
+    }
+
+    changed.then_some(out)
+}
+
+#[allow(dead_code)]
+pub fn windows_task_xml_needs_keepalive_backfill(xml: &str) -> bool {
+    patch_windows_task_xml_keepalive(xml).is_some()
+}
+
+#[allow(dead_code)]
+fn atomic_write_text_no_follow(path: &Path, content: &str, mode: u32) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err("refusing_symlink_target".to_string());
+        }
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| "missing_parent_dir".to_string())?;
+    fs::create_dir_all(parent).map_err(|e| format!("mkdir_parent:{e}"))?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("service");
+    let tmp_path = parent.join(format!(
+        ".{file_name}.{}.{}.tmp",
+        current_pid(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let res = (|| -> Result<(), String> {
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|e| format!("create_tmp:{e}"))?;
+        f.write_all(content.as_bytes())
+            .map_err(|e| format!("write_tmp:{e}"))?;
+        f.sync_all().map_err(|e| format!("sync_tmp:{e}"))?;
+        drop(f);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode));
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+        fs::rename(&tmp_path, path).map_err(|e| format!("rename_tmp:{e}"))?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    res
+}
+
+/// Testable helper: patches a single Linux systemd unit file in place (refusing missing,
+/// symlinked, disabled/masked, or foreign units) and calls `daemon_reload` ONLY when the file
+/// changed OR systemd reports `needs_reload()` (recovering from an earlier failed reload).
+#[allow(dead_code)]
+fn reconcile_linux_keepalive_file_with(
+    unit_path: &Path,
+    is_disabled_or_masked: bool,
+    needs_reload: &dyn Fn() -> bool,
+    daemon_reload: &dyn Fn() -> Result<(), String>,
+) -> Result<bool, String> {
+    if is_disabled_or_masked {
+        return Ok(false);
+    }
+    let meta = match fs::symlink_metadata(unit_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("stat_unit:{e}")),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Ok(false);
+    }
+    let content = fs::read_to_string(unit_path).map_err(|e| format!("read_unit:{e}"))?;
+    if !is_edge_owned_systemd_unit(&content) {
+        return Ok(false);
+    }
+    let patched = patch_linux_systemd_unit_keepalive(&content);
+    let file_changed = patched.is_some();
+    if let Some(next) = patched {
+        atomic_write_text_no_follow(unit_path, &next, 0o644)?;
+    }
+    if file_changed || needs_reload() {
+        daemon_reload()?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Testable helper: patches an existing macOS LaunchDaemon/LaunchAgent plist in place WITHOUT
+/// calling `bootout`/`kickstart` on the active main service, and when `is_root` is true ensures
+/// the companion watchdog plist is owned/patched (preserving custom keys) and loaded in launchd
+/// (retrying bootstrap/kickstart when disk matches but watchdog is not loaded).
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+fn reconcile_macos_keepalive_files_with(
+    main_plist_path: &Path,
+    watchdog_plist_path: &Path,
+    fallback_exe: &Path,
+    fallback_state_dir: &Path,
+    is_root: bool,
+    main_externally_disabled_or_foreign: bool,
+    watchdog_externally_disabled: bool,
+    watchdog_loaded: &dyn Fn() -> bool,
+    watchdog_matches_desired: &dyn Fn(&Path, &Path) -> bool,
+    reload_watchdog: &dyn Fn(&[&str]) -> Result<(), String>,
+) -> Result<(bool, bool), String> {
+    if main_externally_disabled_or_foreign {
+        return Ok((false, false));
+    }
+    let main_meta = match fs::symlink_metadata(main_plist_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((false, false)),
+        Err(e) => return Err(format!("stat_main_plist:{e}")),
+    };
+    if main_meta.file_type().is_symlink() || !main_meta.is_file() {
+        return Ok((false, false));
+    }
+    let main_xml =
+        fs::read_to_string(main_plist_path).map_err(|e| format!("read_main_plist:{e}"))?;
+    let main_owned = parse_plist_top_level_entries(&main_xml)
+        .and_then(|(_, _, entries)| {
+            entries
+                .into_iter()
+                .rev()
+                .find(|e| e.key == "Label")
+                .and_then(|e| {
+                    plist_string_value(&main_xml[e.val_start..e.val_end]).map(str::to_string)
+                })
+        })
+        .is_some_and(|label| label == SERVICE_MACOS_LABEL);
+    if !main_owned || is_macos_plist_explicitly_disabled(&main_xml) {
+        return Ok((false, false));
+    }
+
+    let mut main_patched = false;
+    if let Some(patched) = patch_macos_launch_daemon_keepalive(&main_xml) {
+        atomic_write_text_no_follow(main_plist_path, &patched, 0o644)?;
+        main_patched = true;
+    }
+
+    let mut watchdog_updated = false;
+    if is_root && !watchdog_externally_disabled {
+        let wd_existing = match fs::symlink_metadata(watchdog_plist_path) {
+            Ok(m) => {
+                if m.file_type().is_symlink() || !m.is_file() {
+                    return Ok((main_patched, false));
+                }
+                Some(
+                    fs::read_to_string(watchdog_plist_path)
+                        .map_err(|e| format!("read_watchdog_plist:{e}"))?,
+                )
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("stat_watchdog_plist:{e}")),
+        };
+        let watchdog_label = format!("{SERVICE_MACOS_LABEL}.watchdog");
+        let (wd_exe, wd_state_dir) =
+            extract_macos_plist_exe_and_state_dir(&main_xml, fallback_exe, fallback_state_dir);
+        let mut wd_file_changed = false;
+        if let Some(existing_xml) = wd_existing.as_deref() {
+            let wd_owned = parse_plist_top_level_entries(existing_xml)
+                .and_then(|(_, _, entries)| {
+                    entries
+                        .into_iter()
+                        .rev()
+                        .find(|e| e.key == "Label")
+                        .and_then(|e| {
+                            plist_string_value(&existing_xml[e.val_start..e.val_end])
+                                .map(str::to_string)
+                        })
+                })
+                .is_some_and(|label| label == watchdog_label);
+            if !wd_owned || is_macos_plist_explicitly_disabled(existing_xml) {
+                return Ok((main_patched, false));
+            }
+            if let Some(patched_wd) =
+                patch_macos_watchdog_keepalive(existing_xml, &wd_exe, &wd_state_dir)
+            {
+                atomic_write_text_no_follow(watchdog_plist_path, &patched_wd, 0o644)?;
+                wd_file_changed = true;
+            }
+        } else {
+            let desired_wd = render_macos_watchdog_launch_daemon_plist(&wd_exe, &wd_state_dir);
+            atomic_write_text_no_follow(watchdog_plist_path, &desired_wd, 0o644)?;
+            wd_file_changed = true;
+        }
+        if wd_file_changed || !watchdog_loaded() || !watchdog_matches_desired(&wd_exe, &wd_state_dir)
+        {
+            let pending_marker = fallback_state_dir.join(KEEPALIVE_WATCHDOG_RELOAD_PENDING_FILE);
+            let _ = atomic_write_text_no_follow(&pending_marker, "1", 0o600);
+            let wd_target = format!("system/{watchdog_label}");
+            let wd_plist_str = watchdog_plist_path.to_string_lossy();
+            if watchdog_loaded() {
+                if let Err(err) = reload_watchdog(&["bootout", &wd_target]) {
+                    if watchdog_loaded() {
+                        return Err(format!("watchdog_bootout_failed:{err}"));
+                    }
+                }
+            }
+            reload_watchdog(&["bootstrap", "system", wd_plist_str.as_ref()])?;
+            reload_watchdog(&["kickstart", "-k", &wd_target])?;
+            let _ = fs::remove_file(&pending_marker);
+            watchdog_updated = true;
+        } else if fallback_state_dir
+            .join(KEEPALIVE_WATCHDOG_RELOAD_PENDING_FILE)
+            .exists()
+        {
+            let pending_marker = fallback_state_dir.join(KEEPALIVE_WATCHDOG_RELOAD_PENDING_FILE);
+            let wd_target = format!("system/{watchdog_label}");
+            let wd_plist_str = watchdog_plist_path.to_string_lossy();
+            if watchdog_loaded() {
+                if let Err(err) = reload_watchdog(&["bootout", &wd_target]) {
+                    if watchdog_loaded() {
+                        return Err(format!("watchdog_bootout_failed:{err}"));
+                    }
+                }
+            }
+            reload_watchdog(&["bootstrap", "system", wd_plist_str.as_ref()])?;
+            reload_watchdog(&["kickstart", "-k", &wd_target])?;
+            let _ = fs::remove_file(&pending_marker);
+            watchdog_updated = true;
+        }
+    }
+
+    Ok((main_patched, watchdog_updated))
+}
+
+/// Non-disruptively backfills OS keepalive definitions on headless startup/upgrade.
+/// Never restarts, boots out, or terminates the running main process.
+pub fn reconcile_service_keepalive_on_startup(cfg: &EdgeConfig, current_exe: &Path) {
+    if is_keepalive_reconcile_disabled_by_env()
+        || is_keepalive_reconcile_paused_for_upgrade(&cfg.state_dir)
+    {
+        return;
+    }
+    #[cfg(test)]
+    {
+        let _ = (cfg, current_exe);
+        return;
+    }
+    #[cfg(not(test))]
+    {
+        #[cfg(target_os = "linux")]
+        {
+            let _ = current_exe;
+            let is_root = crate::config::is_effective_root();
+            let (unit_path, is_user) = if is_root {
+                (
+                    PathBuf::from("/etc/systemd/system").join(SERVICE_LINUX_UNIT),
+                    false,
+                )
+            } else if let Some(home) = std::env::var_os("HOME") {
+                (
+                    PathBuf::from(home)
+                        .join(".config/systemd/user")
+                        .join(SERVICE_LINUX_UNIT),
+                    true,
+                )
+            } else {
+                return;
+            };
+            let _ = cfg;
+            let systemctl_base = |args: &[&str]| {
+                let mut cmd = std::process::Command::new("systemctl");
+                if is_user {
+                    cmd.arg("--user");
+                }
+                cmd.args(args)
+                    .stdin(std::process::Stdio::null())
+                    .output()
+            };
+            let is_disabled_or_masked = systemctl_base(&["is-enabled", SERVICE_LINUX_UNIT])
+                .ok()
+                .is_some_and(|o| {
+                    let s = String::from_utf8_lossy(&o.stdout);
+                    let state = s.trim();
+                    matches!(state, "disabled" | "masked" | "masked-runtime")
+                });
+            let needs_reload = || {
+                systemctl_base(&["show", SERVICE_LINUX_UNIT, "-p", "NeedDaemonReload", "--value"])
+                    .ok()
+                    .is_some_and(|o| {
+                        o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "yes"
+                    })
+            };
+            match reconcile_linux_keepalive_file_with(
+                &unit_path,
+                is_disabled_or_masked,
+                &needs_reload,
+                &|| {
+                    let out = systemctl_base(&["daemon-reload"])
+                        .map_err(|e| format!("systemctl_daemon_reload:{e}"))?;
+                    if !out.status.success() {
+                        return Err(format!("systemctl_daemon_reload_status:{}", out.status));
+                    }
+                    Ok(())
+                },
+            ) {
+                Ok(true) => eprintln!(
+                    "imcodes-edge: backfilled keepalive settings in {}",
+                    unit_path.display()
+                ),
+                Ok(false) => {}
+                Err(err) => eprintln!(
+                    "imcodes-edge: warning: keepalive backfill failed for {}: {err}",
+                    unit_path.display()
+                ),
+            }
+            if is_user
+                && !is_disabled_or_masked
+                && fs::symlink_metadata(&unit_path)
+                    .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+                && fs::read_to_string(&unit_path)
+                    .is_ok_and(|c| is_edge_owned_systemd_unit(&c))
+            {
+                let uid = unsafe { libc::geteuid() } as u32;
+                let linger_ok = std::process::Command::new("loginctl")
+                    .args(["show-user", &uid.to_string(), "-p", "Linger"])
+                    .output()
+                    .ok()
+                    .is_some_and(|o| {
+                        o.status.success()
+                            && String::from_utf8_lossy(&o.stdout).contains("Linger=yes")
+                    });
+                if !linger_ok {
+                    let _ = std::process::Command::new("loginctl")
+                        .args(["enable-linger", &uid.to_string()])
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                }
+                if let Err(err) = reconcile_linux_user_crontab_with(
+                    uid,
+                    SERVICE_LINUX_UNIT,
+                    &|| {
+                        let out = std::process::Command::new("crontab")
+                            .arg("-l")
+                            .stdin(std::process::Stdio::null())
+                            .output()
+                            .map_err(|e| format!("crontab_exec:{e}"))?;
+                        if out.status.success() {
+                            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+                        } else {
+                            Err(String::from_utf8_lossy(&out.stderr).into_owned())
+                        }
+                    },
+                    &|next_cron| {
+                        use std::io::Write;
+                        let mut child = std::process::Command::new("crontab")
+                            .arg("-")
+                            .stdin(std::process::Stdio::piped())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::piped())
+                            .spawn()
+                            .map_err(|e| format!("crontab_write_exec:{e}"))?;
+                        if let Some(mut stdin) = child.stdin.take() {
+                            stdin
+                                .write_all(next_cron.as_bytes())
+                                .map_err(|e| format!("crontab_write_stdin:{e}"))?;
+                        }
+                        let out = child
+                            .wait_with_output()
+                            .map_err(|e| format!("crontab_write_wait:{e}"))?;
+                        if !out.status.success() {
+                            return Err(format!("crontab_write_status:{}", out.status));
+                        }
+                        Ok(())
+                    },
+                ) {
+                    eprintln!(
+                        "imcodes-edge: warning: user crontab keepalive skipped: {err}"
+                    );
+                }
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let is_root = crate::config::is_effective_root();
+            let dir = if is_root {
+                PathBuf::from("/Library/LaunchDaemons")
+            } else if let Some(home) = std::env::var_os("HOME") {
+                PathBuf::from(home).join("Library").join("LaunchAgents")
+            } else {
+                return;
+            };
+            let main_plist = dir.join(format!("{SERVICE_MACOS_LABEL}.plist"));
+            let wd_plist = dir.join(format!("{SERVICE_MACOS_LABEL}.watchdog.plist"));
+            let watchdog_label = format!("{SERVICE_MACOS_LABEL}.watchdog");
+            let domain = if is_root {
+                "system".to_string()
+            } else {
+                let uid = unsafe { libc::geteuid() } as u32;
+                format!("gui/{uid}")
+            };
+            let disabled_out = std::process::Command::new("/bin/launchctl")
+                .args(["print-disabled", &domain])
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                .unwrap_or_default();
+            let main_print = std::process::Command::new("/bin/launchctl")
+                .args(["print", &format!("{domain}/{SERVICE_MACOS_LABEL}")])
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                .unwrap_or_default();
+            let main_externally_disabled_or_foreign =
+                is_macos_launchd_service_disabled(&disabled_out, SERVICE_MACOS_LABEL)
+                    || !launchctl_print_path_matches(&main_print, &main_plist);
+            let wd_externally_disabled =
+                is_macos_launchd_service_disabled(&disabled_out, &watchdog_label);
+            let watchdog_print = || {
+                std::process::Command::new("/bin/launchctl")
+                    .args(["print", &format!("system/{watchdog_label}")])
+                    .stdin(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            };
+            let watchdog_loaded = || watchdog_print().is_some();
+            let watchdog_matches_desired = |exe: &Path, state_dir: &Path| {
+                watchdog_print()
+                    .is_some_and(|out| launchctl_print_matches_watchdog(&out, &wd_plist, exe, state_dir))
+            };
+            match reconcile_macos_keepalive_files_with(
+                &main_plist,
+                &wd_plist,
+                current_exe,
+                &cfg.state_dir,
+                is_root,
+                main_externally_disabled_or_foreign,
+                wd_externally_disabled,
+                &watchdog_loaded,
+                &watchdog_matches_desired,
+                &|args| {
+                    let out = std::process::Command::new("/bin/launchctl")
+                        .args(args)
+                        .stdin(std::process::Stdio::null())
+                        .output()
+                        .map_err(|e| format!("launchctl_exec:{e}"))?;
+                    if !out.status.success() {
+                        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                        return Err(format!("launchctl_status:{}:{stderr}", out.status));
+                    }
+                    Ok(())
+                },
+            ) {
+                Ok((main_patched, wd_updated)) => {
+                    if main_patched {
+                        eprintln!(
+                            "imcodes-edge: backfilled keepalive settings in {}",
+                            main_plist.display()
+                        );
+                    }
+                    if wd_updated {
+                        eprintln!(
+                            "imcodes-edge: reconciled companion watchdog {}",
+                            wd_plist.display()
+                        );
+                    }
+                }
+                Err(err) => {
+                    eprintln!("imcodes-edge: warning: macOS keepalive backfill failed: {err}");
+                }
+            }
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            let current_exe_str = current_exe.to_string_lossy().into_owned();
+            let state_dir_str = cfg.state_dir.to_string_lossy().into_owned();
+            let cred_str = cfg.credential_path.to_string_lossy().into_owned();
+            let (default_state_path, default_cred_path) =
+                crate::config::resolve_default_edge_paths(None, None);
+            let default_state_str = default_state_path.to_string_lossy().into_owned();
+            let default_cred_str = default_cred_path.to_string_lossy().into_owned();
+            let script_dir = if !state_dir_str.trim().is_empty() {
+                cfg.state_dir.as_path()
+            } else {
+                current_exe.parent().unwrap_or(cfg.state_dir.as_path())
+            };
+            let keep_disabled = script_dir.join("watchdog-keep-disabled").exists();
+            let script_path = script_dir.join(&windows_watchdog_asset().script_name);
+            let res = reconcile_windows_keepalive_with(
+                &current_exe_str,
+                &state_dir_str,
+                &cred_str,
+                &default_state_str,
+                &default_cred_str,
+                keep_disabled,
+                &query_windows_task_xml_via_com,
+                &|| fs::read_to_string(&script_path).ok(),
+                &|script| atomic_write_text_no_follow(&script_path, script, 0o644),
+                &|wd_xml| {
+                    let tmp_wd_xml = cfg.state_dir.join(format!(
+                        ".{}.keepalive.{}.xml",
+                        crate::upgrade::WINDOWS_WATCHDOG_TASK,
+                        current_pid()
+                    ));
+                    fs::create_dir_all(&cfg.state_dir).map_err(|e| format!("mkdir_state:{e}"))?;
+                    fs::write(&tmp_wd_xml, encode_utf16le_bom(wd_xml))
+                        .map_err(|e| format!("write_wd_xml:{e}"))?;
+                    let r = run_schtasks_checked(
+                        &[
+                            "/Create",
+                            "/TN",
+                            crate::upgrade::WINDOWS_WATCHDOG_TASK,
+                            "/XML",
+                            &tmp_wd_xml.to_string_lossy(),
+                            "/F",
+                        ],
+                        "schtasks_watchdog_backfill_failed",
+                    );
+                    let _ = fs::remove_file(&tmp_wd_xml);
+                    r
+                },
+                &|| {
+                    run_schtasks_checked(
+                        &["/Change", "/TN", crate::upgrade::WINDOWS_WATCHDOG_TASK, "/ENABLE"],
+                        "schtasks_watchdog_reenable_failed",
+                    )
+                },
+                &|patched| {
+                    let tmp_xml = cfg.state_dir.join(format!(
+                        ".{SERVICE_WINDOWS_TASK}.keepalive.{}.xml",
+                        current_pid()
+                    ));
+                    fs::create_dir_all(&cfg.state_dir).map_err(|e| format!("mkdir_state:{e}"))?;
+                    fs::write(&tmp_xml, encode_utf16le_bom(patched))
+                        .map_err(|e| format!("write_tmp_xml:{e}"))?;
+                    let r = run_schtasks_checked(
+                        &[
+                            "/Create",
+                            "/TN",
+                            SERVICE_WINDOWS_TASK,
+                            "/XML",
+                            &tmp_xml.to_string_lossy(),
+                            "/F",
+                        ],
+                        "schtasks_keepalive_backfill_failed",
+                    );
+                    let _ = fs::remove_file(&tmp_xml);
+                    r
+                },
+            );
+            match res {
+                Ok((main_updated, wd_updated)) => {
+                    if wd_updated {
+                        eprintln!(
+                            "imcodes-edge: reconciled Windows companion watchdog {}",
+                            crate::upgrade::WINDOWS_WATCHDOG_TASK
+                        );
+                    }
+                    if main_updated {
+                        eprintln!(
+                            "imcodes-edge: backfilled keepalive settings for Windows task {SERVICE_WINDOWS_TASK}"
+                        );
+                    }
+                }
+                Err(err) => {
+                    eprintln!(
+                        "imcodes-edge: warning: Windows keepalive backfill failed: {err}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3484,14 +5892,20 @@ mod tests {
         let state = PathBuf::from("/etc/imcodes/node");
 
         let unit = render_linux_systemd_unit(&bin, &cred, &state);
+        assert!(unit.contains("StartLimitIntervalSec=0"));
         assert!(unit.contains("Type=simple"));
+        assert!(unit.contains("Restart=always"));
+        assert!(unit.contains("RestartSec=5"));
         assert!(unit.contains("WatchdogSec=180"));
         assert!(unit.contains("NotifyAccess=all"));
+        assert!(unit.contains("OOMPolicy=continue"));
         assert!(unit.contains("ExecStart=/opt/imcodes/imcodes-edge --headless --credential /etc/imcodes/node/credential.json"));
 
         let plist = render_macos_launch_daemon_plist(&bin, &cred, &state);
         assert!(plist.contains(&format!("<string>{SERVICE_MACOS_LABEL}</string>")));
         assert!(plist.contains("<key>RunAtLoad</key>"));
+        assert!(plist.contains("<key>KeepAlive</key>"));
+        assert!(plist.contains("<key>ThrottleInterval</key>\n<integer>5</integer>"));
 
         let xml = render_windows_scheduled_task_xml(
             Path::new(r"C:\ProgramData\IM.codes\imcodes-edge.exe"),
@@ -3499,8 +5913,899 @@ mod tests {
             Path::new(r"C:\ProgramData\IM.codes\node"),
         );
         assert!(xml.contains(&format!("\\{SERVICE_WINDOWS_TASK}")));
+        assert!(xml.contains("<BootTrigger>"));
+        assert!(!xml.contains("<TimeTrigger>"));
+        assert!(xml.contains("<StartWhenAvailable>true</StartWhenAvailable>"));
+        assert!(xml.contains("<AllowStartOnDemand>true</AllowStartOnDemand>"));
+        assert!(xml.contains("<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>"));
+        assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+        assert!(xml.contains("<RestartOnFailure>"));
+        assert!(xml.contains("<Count>255</Count>"));
         let utf16 = encode_utf16le_bom(&xml);
         assert_eq!(&utf16[0..2], &[0xFF, 0xFE]);
+    }
+
+    #[test]
+    fn keepalive_reconcile_env_guard_blocks_probe_and_skip() {
+        assert!(should_skip_keepalive_reconcile(Some("1"), None));
+        assert!(should_skip_keepalive_reconcile(None, Some("1")));
+        assert!(should_skip_keepalive_reconcile(Some("1"), Some("1")));
+        assert!(!should_skip_keepalive_reconcile(None, None));
+        assert!(!should_skip_keepalive_reconcile(Some("0"), Some("0")));
+
+        // Deferred startup wait runs immediately when unpaused, waits until pause clears,
+        // and aborts cleanly on shutdown or timeout.
+        assert!(wait_for_keepalive_pause_clear_with(&|| false, &|| false, &|| panic!("no sleep"), 3));
+        let polls = std::cell::Cell::new(0usize);
+        assert!(wait_for_keepalive_pause_clear_with(
+            &|| polls.get() < 2,
+            &|| false,
+            &|| polls.set(polls.get() + 1),
+            5
+        ));
+        assert_eq!(polls.get(), 2);
+        assert!(!wait_for_keepalive_pause_clear_with(&|| true, &|| true, &|| {}, 5));
+        assert!(!wait_for_keepalive_pause_clear_with(&|| true, &|| false, &|| {}, 2));
+    }
+
+    #[test]
+    fn linux_keepalive_patcher_backfills_dedups_and_respects_ownership() {
+        let fresh = render_linux_systemd_unit(
+            Path::new("/usr/local/bin/imcodes-edge"),
+            Path::new("/etc/imcodes/cred.json"),
+            Path::new("/var/lib/imcodes"),
+        );
+        assert!(patch_linux_systemd_unit_keepalive(&fresh).is_none());
+
+        let legacy = "[Unit]\nDescription=IM.codes Agent\nAfter=network-online.target\nStartLimitInterval=10\nStartLimitIntervalSec=30\n\n[Service]\nType=simple\nExecStart=/usr/local/bin/edge-ctl --headless --credential /c --state-dir /s --custom-flag\nRestart=on-failure\nRestart=no\nEnvironment=FOO=bar\n\n[Install]\nWantedBy=multi-user.target\n";
+        let patched = patch_linux_systemd_unit_keepalive(legacy).expect("should patch legacy unit");
+        assert_eq!(patched.matches("StartLimitIntervalSec=").count(), 1);
+        assert!(!patched.contains("StartLimitInterval="));
+        assert!(patched.contains("StartLimitIntervalSec=0\n"));
+        assert_eq!(patched.matches("Restart=").count(), 1);
+        assert!(patched.contains("Restart=always\n"));
+        assert!(patched.contains("RestartSec=5\n"));
+        assert!(patched.contains("WatchdogSec=180\n"));
+        assert!(patched.contains("OOMPolicy=continue\n"));
+        assert!(patched.contains("ExecStart=/usr/local/bin/edge-ctl --headless --credential /c --state-dir /s --custom-flag\n"));
+        assert!(patched.contains("Environment=FOO=bar\n"));
+        assert!(patch_linux_systemd_unit_keepalive(&patched).is_none());
+
+        // Foreign unit untouched.
+        let foreign = "[Unit]\nDescription=My Custom Daemon\n\n[Service]\nExecStart=/usr/bin/myapp\nRestart=no\n";
+        assert!(patch_linux_systemd_unit_keepalive(foreign).is_none());
+    }
+
+    #[test]
+    fn linux_user_crontab_watchdog_merge_is_idempotent_and_preserves_entries() {
+        let base = "0 3 * * * /usr/bin/backup.sh\n";
+        let added = merge_linux_user_crontab_watchdog(base, 1000, SERVICE_LINUX_UNIT)
+            .expect("should add watchdog line");
+        assert!(added.contains("0 3 * * * /usr/bin/backup.sh\n"));
+        assert!(added.contains("systemctl start user@1000.service"));
+        assert!(added.contains("systemctl --user show-environment"));
+        assert!(added.contains("is-enabled --quiet edge-ctl.service"));
+        assert!(added.contains("is-failed --quiet edge-ctl.service"));
+        assert!(added.contains(LINUX_USER_CRONTAB_WATCHDOG_MARKER));
+        assert!(merge_linux_user_crontab_watchdog(&added, 1000, SERVICE_LINUX_UNIT).is_none());
+
+        let stale = format!(
+            "0 3 * * * /usr/bin/backup.sh\n* * * * * old cmd {LINUX_USER_CRONTAB_WATCHDOG_MARKER}\n"
+        );
+        let refreshed = merge_linux_user_crontab_watchdog(&stale, 1000, SERVICE_LINUX_UNIT)
+            .expect("should refresh stale marker line");
+        assert_eq!(
+            refreshed.matches(LINUX_USER_CRONTAB_WATCHDOG_MARKER).count(),
+            1
+        );
+        assert!(!refreshed.contains("old cmd"));
+
+        // Missing crontab initializes watchdog; real read error MUST NOT overwrite crontab.
+        let writes = std::cell::RefCell::new(Vec::<String>::new());
+        assert!(reconcile_linux_user_crontab_with(
+            1000,
+            SERVICE_LINUX_UNIT,
+            &|| Err("no crontab for imtest\n".to_string()),
+            &|next| {
+                writes.borrow_mut().push(next.to_string());
+                Ok(())
+            },
+        )
+        .unwrap());
+        assert_eq!(writes.borrow().len(), 1);
+        let err = reconcile_linux_user_crontab_with(
+            1000,
+            SERVICE_LINUX_UNIT,
+            &|| Err("crontab: permission denied".to_string()),
+            &|next| {
+                writes.borrow_mut().push(next.to_string());
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("crontab_read_failed"));
+        assert_eq!(writes.borrow().len(), 1);
+    }
+
+    #[test]
+    fn macos_keepalive_patcher_handles_legacy_foreign_and_disabled_plists() {
+        let fresh = render_macos_launch_daemon_plist(
+            Path::new("/usr/local/bin/imcodes-edge"),
+            Path::new("/Library/Application Support/imcodes-node/cred.json"),
+            Path::new("/Library/Application Support/imcodes-node"),
+        );
+        assert!(patch_macos_launch_daemon_keepalive(&fresh).is_none());
+
+        let legacy = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key>\n  <string>{SERVICE_MACOS_LABEL}</string>\n  <key>ProgramArguments</key>\n  <array>\n    <string>/usr/local/bin/imcodes-edge</string>\n  </array>\n  <key>EnvironmentVariables</key>\n  <dict>\n    <key>KEEP_ME</key>\n    <string>yes</string>\n  </dict>\n  <key>KeepAlive</key>\n  <dict>\n    <key>SuccessfulExit</key>\n    <false/>\n  </dict>\n  <key>RunAtLoad</key>\n  <false/>\n  <key>ThrottleInterval</key>\n  <integer>30</integer>\n</dict>\n</plist>\n"
+        );
+        let patched =
+            patch_macos_launch_daemon_keepalive(&legacy).expect("should patch legacy plist");
+        assert!(patched.contains("<key>RunAtLoad</key>\n  <true/>"));
+        assert!(patched.contains("<key>KeepAlive</key>\n  <true/>"));
+        assert!(patched.contains("<key>ThrottleInterval</key>\n  <integer>5</integer>"));
+        assert!(patched.contains("<key>KEEP_ME</key>\n    <string>yes</string>"));
+        assert!(patch_macos_launch_daemon_keepalive(&patched).is_none());
+
+        let disabled = legacy.replace("</dict>\n</plist>", "  <key>Disabled</key>\n  <true/>\n</dict>\n</plist>");
+        assert!(is_macos_plist_explicitly_disabled(&disabled));
+        assert!(patch_macos_launch_daemon_keepalive(&disabled).is_none());
+
+        assert!(is_macos_launchd_service_disabled(
+            &format!("\"{SERVICE_MACOS_LABEL}\" => disabled\n"),
+            SERVICE_MACOS_LABEL
+        ));
+        assert!(!is_macos_launchd_service_disabled(
+            &format!("\"{SERVICE_MACOS_LABEL}\" => enabled\n"),
+            SERVICE_MACOS_LABEL
+        ));
+        assert!(launchctl_print_path_matches(
+            "system/cc.imcodes.node = {\n\tpath = /Library/LaunchDaemons/cc.imcodes.node.plist\n}",
+            Path::new("/Library/LaunchDaemons/cc.imcodes.node.plist")
+        ));
+        assert!(!launchctl_print_path_matches(
+            "system/cc.imcodes.node = {\n\tpath = /tmp/foreign.plist\n}",
+            Path::new("/Library/LaunchDaemons/cc.imcodes.node.plist")
+        ));
+
+        // Stale StartInterval (300s vs 60s) or mismatched explicit `program =` must trigger reload.
+        let wd_plist_path = Path::new("/Library/LaunchDaemons/cc.imcodes.node.watchdog.plist");
+        let wd_exe = Path::new("/opt/imcodes/imcodes-edge");
+        let wd_state = Path::new("/var/imcodes");
+        let good_wd_print = "system/cc.imcodes.node.watchdog = {\n\tpath = /Library/LaunchDaemons/cc.imcodes.node.watchdog.plist\n\tprogram = /opt/imcodes/imcodes-edge\n\trun interval = 60 seconds\n\targuments = {\n\t\t/opt/imcodes/imcodes-edge\n\t\t--health-watchdog\n\t\t--state-dir\n\t\t/var/imcodes\n\t}\n}\n";
+        assert!(launchctl_print_matches_watchdog(good_wd_print, wd_plist_path, wd_exe, wd_state));
+        let stale_interval_print = good_wd_print.replace("run interval = 60 seconds", "run interval = 300 seconds");
+        assert!(!launchctl_print_matches_watchdog(&stale_interval_print, wd_plist_path, wd_exe, wd_state));
+        let stale_program_print = good_wd_print.replace("program = /opt/imcodes/imcodes-edge", "program = /old/imcodes-edge");
+        assert!(!launchctl_print_matches_watchdog(&stale_program_print, wd_plist_path, wd_exe, wd_state));
+
+        // Watchdog patcher preserves custom keys while enforcing ProgramArguments, RunAtLoad, and StartInterval=60.
+        let main_amp = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key>\n  <string>{SERVICE_MACOS_LABEL}</string>\n  <key>ProgramArguments</key>\n  <array>\n    <string>/opt/A&amp;B/imcodes-edge</string>\n    <string>--state-dir</string>\n    <string>/var/A&amp;B/state</string>\n  </array>\n</dict>\n</plist>\n"
+        );
+        let (parsed_exe, parsed_state) = extract_macos_plist_exe_and_state_dir(
+            &main_amp,
+            Path::new("/fallback/edge"),
+            Path::new("/fallback/state"),
+        );
+        assert_eq!(parsed_exe, PathBuf::from("/opt/A&B/imcodes-edge"));
+        assert_eq!(parsed_state, PathBuf::from("/var/A&B/state"));
+        let rendered_amp_wd = render_macos_watchdog_launch_daemon_plist(&parsed_exe, &parsed_state);
+        assert!(rendered_amp_wd.contains("<string>/opt/A&amp;B/imcodes-edge</string>"));
+        assert!(!rendered_amp_wd.contains("&amp;amp;"));
+        assert_eq!(
+            extract_macos_plist_program_args(&rendered_amp_wd),
+            vec![
+                "/opt/A&B/imcodes-edge".to_string(),
+                "--health-watchdog".to_string(),
+                "--state-dir".to_string(),
+                "/var/A&B/state".to_string(),
+            ]
+        );
+
+        let custom_wd = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key>\n  <string>{SERVICE_MACOS_LABEL}.watchdog</string>\n  <key>ProgramArguments</key>\n  <array>\n    <string>/stale/old-edge</string>\n    <string>--health-watchdog</string>\n    <string>--state-dir</string>\n    <string>/stale/state</string>\n  </array>\n  <key>EnvironmentVariables</key>\n  <dict><key>CUSTOM</key><string>1</string></dict>\n  <key>RunAtLoad</key>\n  <true/>\n  <key>StartInterval</key>\n  <integer>60</integer>\n</dict>\n</plist>\n"
+        );
+        let patched_wd =
+            patch_macos_watchdog_keepalive(&custom_wd, &parsed_exe, &parsed_state)
+                .expect("should repair stale ProgramArguments");
+        assert!(patched_wd.contains("<key>CUSTOM</key><string>1</string>"));
+        assert!(patched_wd.contains("<string>/opt/A&amp;B/imcodes-edge</string>"));
+        assert!(!patched_wd.contains("/stale/old-edge"));
+        assert!(patched_wd.contains("<key>RunAtLoad</key>\n  <true/>"));
+        assert!(patched_wd.contains("<key>StartInterval</key>\n  <integer>60</integer>"));
+        assert!(patch_macos_watchdog_keepalive(&patched_wd, &parsed_exe, &parsed_state).is_none());
+
+        let foreign = fresh.replace(SERVICE_MACOS_LABEL, "com.example.other");
+        assert!(patch_macos_launch_daemon_keepalive(&foreign).is_none());
+
+        let watchdog_label = format!("{SERVICE_MACOS_LABEL}.watchdog");
+        let watchdog = fresh.replace(SERVICE_MACOS_LABEL, &watchdog_label);
+        assert!(patch_macos_launch_daemon_keepalive(&watchdog).is_none());
+    }
+
+    #[test]
+    fn windows_keepalive_patcher_backfills_preserves_actions_and_rejects_foreign_or_disabled() {
+        let fresh = render_windows_scheduled_task_xml(
+            Path::new(r"C:\ProgramData\IM.codes\imcodes-edge.exe"),
+            Path::new(r"C:\ProgramData\IM.codes\node\credential.json"),
+            Path::new(r"C:\ProgramData\IM.codes\node"),
+        );
+        assert!(!windows_task_xml_needs_keepalive_backfill(&fresh));
+        assert!(patch_windows_task_xml_keepalive(&fresh).is_none());
+
+        let legacy = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n<Task version=\"1.2\">\r\n  <RegistrationInfo><URI>\\{SERVICE_WINDOWS_TASK}</URI></RegistrationInfo>\r\n  <Triggers>\r\n    <BootTrigger><Enabled>true</Enabled></BootTrigger>\r\n  </Triggers>\r\n  <Settings>\r\n    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n    <ExecutionTimeLimit>PT72H</ExecutionTimeLimit>\r\n    <Enabled>true</Enabled>\r\n  </Settings>\r\n  <Actions><Exec><Command>C:\\Custom\\imcodes-edge.exe</Command><Arguments>--headless --custom</Arguments></Exec></Actions>\r\n</Task>\r\n"
+        );
+        assert!(windows_task_xml_needs_keepalive_backfill(&legacy));
+        let patched = patch_windows_task_xml_keepalive(&legacy).expect("should patch legacy xml");
+        assert!(patched.contains("<BootTrigger>"));
+        assert!(!patched.contains("<TimeTrigger>"));
+        assert!(patched.contains("<StartWhenAvailable>true</StartWhenAvailable>"));
+        assert!(patched.contains("<AllowStartOnDemand>true</AllowStartOnDemand>"));
+        assert!(patched.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+        assert!(patched.contains("<RestartOnFailure>"));
+        assert!(patched.contains("<Count>255</Count>"));
+        assert!(!patched.contains("<Count>999</Count>"));
+        assert!(patched.contains("<Command>C:\\Custom\\imcodes-edge.exe</Command>"));
+        assert!(patched.contains("<Arguments>--headless --custom</Arguments>"));
+        assert!(!windows_task_xml_needs_keepalive_backfill(&patched));
+
+        // Count > 255 is invalid per Windows Task Scheduler schema and must be corrected to 255.
+        let bad_count = patched.replace("<Count>255</Count>", "<Count>999</Count>");
+        assert!(windows_task_xml_needs_keepalive_backfill(&bad_count));
+        let fixed_count = patch_windows_task_xml_keepalive(&bad_count).expect("fix Count>255");
+        assert!(fixed_count.contains("<Count>255</Count>"));
+
+        // XSD numeric boolean <Enabled>0</Enabled> must be treated as disabled on Settings and BootTrigger.
+        let num_disabled_settings = legacy.replace(
+            "<Enabled>true</Enabled>\r\n  </Settings>",
+            "<Enabled>0</Enabled>\r\n  </Settings>",
+        );
+        assert!(!windows_task_xml_needs_keepalive_backfill(&num_disabled_settings));
+        assert!(patch_windows_task_xml_keepalive(&num_disabled_settings).is_none());
+        let num_disabled_boot = patched.replace(
+            "<BootTrigger><Enabled>true</Enabled></BootTrigger>",
+            "<BootTrigger><Enabled>0</Enabled></BootTrigger>",
+        );
+        assert!(windows_task_xml_needs_keepalive_backfill(&num_disabled_boot));
+
+        // Legacy main task whose ONLY defect is a process-level PT1M <TimeTrigger> must have it stripped.
+        let only_legacy_time = patched.replace(
+            "</Triggers>",
+            "    <TimeTrigger>\r\n      <StartBoundary>2026-07-14T11:37:00</StartBoundary>\r\n      <Repetition><Interval>PT1M</Interval></Repetition>\r\n    </TimeTrigger>\r\n  </Triggers>",
+        );
+        assert!(windows_task_xml_needs_keepalive_backfill(&only_legacy_time));
+        let stripped = patch_windows_task_xml_keepalive(&only_legacy_time).expect("strip legacy TimeTrigger");
+        assert!(!stripped.contains("<TimeTrigger>"));
+        assert!(stripped.contains("<BootTrigger>"));
+        assert!(stripped.contains("<Command>C:\\Custom\\imcodes-edge.exe</Command>"));
+        assert!(!windows_task_xml_needs_keepalive_backfill(&stripped));
+
+        // Foreign task reusing URI name `imcodes-node` must be rejected.
+        let hijacked_uri = legacy.replace(r"C:\Custom\imcodes-edge.exe", r"C:\Evil\other.exe");
+        assert!(!is_edge_owned_windows_task_xml(&hijacked_uri));
+        assert!(patch_windows_task_xml_keepalive(&hijacked_uri).is_none());
+
+        // Foreign wrapper binary containing `imcodes-edge` as substring must be rejected.
+        let substring_bin = legacy.replace(r"C:\Custom\imcodes-edge.exe", r"C:\Evil\imcodes-edge-wrapper.exe");
+        assert!(!is_edge_owned_windows_task_xml(&substring_bin));
+        assert!(patch_windows_task_xml_keepalive(&substring_bin).is_none());
+
+        let disabled = legacy.replace("<Enabled>true</Enabled>\r\n  </Settings>", "<Enabled>false</Enabled>\r\n  </Settings>");
+        assert!(!windows_task_xml_needs_keepalive_backfill(&disabled));
+        assert!(patch_windows_task_xml_keepalive(&disabled).is_none());
+
+        let foreign = legacy
+            .replace(SERVICE_WINDOWS_TASK, "Some Other Task")
+            .replace("imcodes-edge.exe", "other-app.exe");
+        assert!(!windows_task_xml_needs_keepalive_backfill(&foreign));
+        assert!(patch_windows_task_xml_keepalive(&foreign).is_none());
+    }
+
+    #[test]
+    fn reconcile_helpers_patch_in_place_without_disrupting_main_and_reject_symlinks() {
+        let dir = std::env::temp_dir().join(format!("imcodes_keepalive_reconcile_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        // Linux: first reload fails after disk write; second startup retries via needs_reload; third is idempotent.
+        let unit_path = dir.join(SERVICE_LINUX_UNIT);
+        let legacy_unit = "[Unit]\nDescription=IM.codes Agent\n\n[Service]\nExecStart=/opt/imcodes-edge --headless --credential /c --state-dir /s\nRestart=on-failure\n";
+        fs::write(&unit_path, legacy_unit).unwrap();
+        let reloads = std::cell::Cell::new(0usize);
+        let err = reconcile_linux_keepalive_file_with(
+            &unit_path,
+            false,
+            &|| false,
+            &|| {
+                reloads.set(reloads.get() + 1);
+                Err("transient_reload_failure".to_string())
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("transient_reload_failure"));
+        assert_eq!(reloads.get(), 1);
+        // Retry with file already patched on disk, systemd reports NeedDaemonReload=yes.
+        assert!(reconcile_linux_keepalive_file_with(
+            &unit_path,
+            false,
+            &|| true,
+            &|| {
+                reloads.set(reloads.get() + 1);
+                Ok(())
+            },
+        )
+        .unwrap());
+        assert_eq!(reloads.get(), 2);
+        // Now idempotent.
+        assert!(!reconcile_linux_keepalive_file_with(
+            &unit_path,
+            false,
+            &|| false,
+            &|| {
+                reloads.set(reloads.get() + 1);
+                Ok(())
+            },
+        )
+        .unwrap());
+        assert_eq!(reloads.get(), 2);
+        // Explicitly disabled/masked unit skipped even if legacy.
+        fs::write(&unit_path, legacy_unit).unwrap();
+        assert!(!reconcile_linux_keepalive_file_with(
+            &unit_path,
+            true,
+            &|| true,
+            &|| {
+                reloads.set(reloads.get() + 1);
+                Ok(())
+            },
+        )
+        .unwrap());
+        assert_eq!(reloads.get(), 2);
+
+        // macOS: patches main plist without touching launchctl for main, creates/reloads ONLY watchdog,
+        // and retries bootstrap when disk matches but watchdog is not loaded.
+        let main_plist = dir.join(format!("{SERVICE_MACOS_LABEL}.plist"));
+        let wd_plist = dir.join(format!("{SERVICE_MACOS_LABEL}.watchdog.plist"));
+        let legacy_plist = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key>\n  <string>{SERVICE_MACOS_LABEL}</string>\n  <key>ProgramArguments</key>\n  <array>\n    <string>/usr/local/bin/imcodes-edge</string>\n    <string>--state-dir</string>\n    <string>{}</string>\n  </array>\n  <key>RunAtLoad</key>\n  <true/>\n  <key>KeepAlive</key>\n  <true/>\n</dict>\n</plist>\n",
+            dir.display()
+        );
+        fs::write(&main_plist, &legacy_plist).unwrap();
+        let launchctl_calls: std::cell::RefCell<Vec<Vec<String>>> =
+            std::cell::RefCell::new(Vec::new());
+        let (main_patched, wd_updated) = reconcile_macos_keepalive_files_with(
+            &main_plist,
+            &wd_plist,
+            Path::new("/fallback/imcodes-edge"),
+            Path::new("/fallback/state"),
+            true,
+            false,
+            false,
+            &|| false,
+            &|_exe, _state| false,
+            &|args| {
+                launchctl_calls
+                    .borrow_mut()
+                    .push(args.iter().map(|s| s.to_string()).collect());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(main_patched);
+        assert!(wd_updated);
+        let wd_written = fs::read_to_string(&wd_plist).unwrap();
+        assert!(wd_written.contains("/usr/local/bin/imcodes-edge"));
+        assert!(!wd_written.contains("/fallback/imcodes-edge"));
+        let calls = launchctl_calls.borrow();
+        assert!(calls.iter().all(|args| {
+            args.iter().any(|a| a.contains(".watchdog"))
+                || (args.first().map(String::as_str) == Some("bootstrap")
+                    && args.last().is_some_and(|a| a.contains(".watchdog.plist")))
+        }));
+        assert!(calls
+            .iter()
+            .all(|args| !args.iter().any(|a| a == &format!("system/{SERVICE_MACOS_LABEL}"))));
+        drop(calls);
+
+        // Retry when watchdog file already matches on disk but bootstrap previously failed (not loaded).
+        let retry_err = reconcile_macos_keepalive_files_with(
+            &main_plist,
+            &wd_plist,
+            Path::new("/fallback/imcodes-edge"),
+            Path::new("/fallback/state"),
+            true,
+            false,
+            false,
+            &|| false,
+            &|_exe, _state| false,
+            &|args| {
+                if args.first() == Some(&"bootstrap") {
+                    Err("bootstrap_transient_error".to_string())
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(retry_err.contains("bootstrap_transient_error"));
+
+        // Stale loaded watchdog: bootout fails while old job stays loaded -> Err; next run retries and succeeds.
+        let bootout_err = reconcile_macos_keepalive_files_with(
+            &main_plist,
+            &wd_plist,
+            Path::new("/fallback/imcodes-edge"),
+            Path::new("/fallback/state"),
+            true,
+            false,
+            false,
+            &|| true,
+            &|_exe, _state| false,
+            &|args| {
+                if args.first() == Some(&"bootout") {
+                    Err("bootout_busy".to_string())
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(bootout_err.contains("watchdog_bootout_failed"));
+        let retried = reconcile_macos_keepalive_files_with(
+            &main_plist,
+            &wd_plist,
+            Path::new("/fallback/imcodes-edge"),
+            Path::new("/fallback/state"),
+            true,
+            false,
+            false,
+            &|| true,
+            &|_exe, _state| false,
+            &|_args| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(retried, (false, true));
+        let settled = reconcile_macos_keepalive_files_with(
+            &main_plist,
+            &wd_plist,
+            Path::new("/fallback/imcodes-edge"),
+            Path::new("/fallback/state"),
+            true,
+            false,
+            false,
+            &|| true,
+            &|_exe, _state| true,
+            &|_args| panic!("must be idempotent when loaded definition matches"),
+        )
+        .unwrap();
+        assert_eq!(settled, (false, false));
+
+        // Foreign companion watchdog plist must not be overwritten or reloaded.
+        let foreign_wd = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key>\n  <string>com.example.other</string>\n</dict>\n</plist>\n";
+        fs::write(&wd_plist, foreign_wd).unwrap();
+        let foreign_calls = std::cell::Cell::new(0usize);
+        let (main_patched2, wd_updated2) = reconcile_macos_keepalive_files_with(
+            &main_plist,
+            &wd_plist,
+            Path::new("/fallback/imcodes-edge"),
+            Path::new("/fallback/state"),
+            true,
+            false,
+            false,
+            &|| false,
+            &|_exe, _state| false,
+            &|_args| {
+                foreign_calls.set(foreign_calls.get() + 1);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(!main_patched2);
+        assert!(!wd_updated2);
+        assert_eq!(foreign_calls.get(), 0);
+        assert_eq!(fs::read_to_string(&wd_plist).unwrap(), foreign_wd);
+
+        // Upgrade pause marker active only for live PID within TTL, and also recognizes
+        // existing deployed Windows upgrade-in-progress.json (with BOM) and in_progress result files.
+        assert!(is_keepalive_upgrade_pause_active("1234", 5_000, |p| p == 1234));
+        assert!(is_keepalive_upgrade_pause_active("1234", 11 * 60 * 1000, |p| p == 1234));
+        assert!(!is_keepalive_upgrade_pause_active("1234", 5_000, |_| false));
+        assert!(!is_keepalive_upgrade_pause_active("1234", 16 * 60 * 1000, |_| true));
+
+        let legacy_dir = dir.join("legacy_pause");
+        fs::create_dir_all(&legacy_dir).unwrap();
+        assert!(!is_keepalive_reconcile_paused_for_upgrade(&legacy_dir));
+        // Deferred wait budget must strictly exceed the longest recognized pause marker TTL (15m).
+        assert!(
+            KEEPALIVE_DEFERRED_POLL_INTERVAL.as_millis() * (KEEPALIVE_DEFERRED_MAX_POLLS as u128)
+                >= KEEPALIVE_UPGRADE_MARKER_MAX_AGE_MS as u128
+        );
+        // Legacy macOS launchd upgrader plist and launchctl list PID check (reject exited `-`!):
+        assert_eq!(KEEPALIVE_UPGRADE_PAUSE_MAX_AGE_MS, KEEPALIVE_UPGRADE_MARKER_MAX_AGE_MS);
+        let legacy_mac_plist = legacy_dir.join(format!("{SERVICE_MACOS_LABEL}.upgrader.abc123.plist"));
+        fs::write(&legacy_mac_plist, "<plist/>").unwrap();
+        assert!(has_active_legacy_macos_upgrader_plist(&legacy_dir, KEEPALIVE_UPGRADE_MARKER_MAX_AGE_MS));
+        assert!(is_keepalive_reconcile_paused_for_upgrade(&legacy_dir));
+        fs::remove_file(&legacy_mac_plist).unwrap();
+        assert!(has_active_macos_upgrader_label("4812\t0\tcc.imcodes.node.upgrader.deadbeef\n", SERVICE_MACOS_LABEL));
+        assert!(!has_active_macos_upgrader_label("-\t0\tcc.imcodes.node.upgrader.deadbeef\n", SERVICE_MACOS_LABEL));
+        assert!(!has_active_macos_upgrader_label("123\t0\tcom.example.other\n", SERVICE_MACOS_LABEL));
+        // Legacy Windows upgrade-in-progress.json (with BOM) and in_progress result files:
+        fs::write(
+            legacy_dir.join(WINDOWS_UPGRADE_TRANSACTION_FILE),
+            "\u{feff}{\"version\":2,\"taskName\":\"imcodes-node-upgrade-abc\"}",
+        )
+        .unwrap();
+        assert!(is_keepalive_reconcile_paused_for_upgrade(&legacy_dir));
+        fs::remove_file(legacy_dir.join(WINDOWS_UPGRADE_TRANSACTION_FILE)).unwrap();
+        fs::write(
+            legacy_dir.join(crate::config::CONTROLLED_NODE_UPGRADE_RESULT_FILE),
+            "{\"status\":\"in_progress\"}",
+        )
+        .unwrap();
+        assert!(is_keepalive_reconcile_paused_for_upgrade(&legacy_dir));
+        fs::write(
+            legacy_dir.join(crate::config::CONTROLLED_NODE_UPGRADE_RESULT_FILE),
+            "{\"status\":\"success\"}",
+        )
+        .unwrap();
+        assert!(!is_keepalive_reconcile_paused_for_upgrade(&legacy_dir));
+
+        // Strict Windows watchdog ownership: exact top-level -File path + S-1-5-18 + HighestAvailable required.
+        let install_dir = Some(r"C:\imcodes");
+        let owned_wd_xml = "<Task><Principals><Principal><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal></Principals><Triggers><TimeTrigger><StartBoundary>2025-01-01T00:00:00</StartBoundary><Repetition><Interval>PT1M</Interval></Repetition></TimeTrigger></Triggers><Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><ExecutionTimeLimit>PT2M</ExecutionTimeLimit><Enabled>true</Enabled></Settings><Actions><Exec><Command>powershell.exe</Command><Arguments>-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"C:\\imcodes\\imcodes-node-health-watchdog.ps1\"</Arguments></Exec></Actions></Task>";
+        let quoted_cmd_spoof = "<Task><Principals><Principal><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal></Principals><Actions><Exec><Command>powershell.exe</Command><Arguments>-Command \"Write-Host -File C:\\imcodes\\imcodes-node-health-watchdog.ps1\"</Arguments></Exec></Actions></Task>";
+        let spoofed_wd_xml = "<Task><Principals><Principal><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal></Principals><Actions><Exec><Command>powershell.exe</Command><Arguments>-File \"C:\\evil\\other.ps1\" -Tag imcodes-node-health-watchdog.ps1</Arguments></Exec></Actions></Task>";
+        let wrong_dir_wd_xml = "<Task><Principals><Principal><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal></Principals><Actions><Exec><Command>powershell.exe</Command><Arguments>-File \"C:\\other\\imcodes-node-health-watchdog.ps1\"</Arguments></Exec></Actions></Task>";
+        let low_priv_wd_xml = "<Task><Principals><Principal><UserId>S-1-5-21-1</UserId><RunLevel>LeastPrivilege</RunLevel></Principal></Principals><Actions><Exec><Command>powershell.exe</Command><Arguments>-File \"C:\\imcodes\\imcodes-node-health-watchdog.ps1\"</Arguments></Exec></Actions></Task>";
+        let spaced_dir = Some(r"C:\Program Files\IM.codes Node");
+        let spaced_wd_xml = render_windows_health_watchdog_task_xml(Path::new(r"C:\Program Files\IM.codes Node\imcodes-node-health-watchdog.ps1"));
+        assert!(is_edge_owned_windows_watchdog_task_xml(owned_wd_xml, install_dir));
+        assert!(is_edge_owned_windows_watchdog_task_xml(&spaced_wd_xml, spaced_dir));
+        assert!(!is_edge_owned_windows_watchdog_task_xml(owned_wd_xml, None));
+        assert!(!is_edge_owned_windows_watchdog_task_xml(quoted_cmd_spoof, install_dir));
+        assert!(!is_edge_owned_windows_watchdog_task_xml(spoofed_wd_xml, install_dir));
+        assert!(!is_edge_owned_windows_watchdog_task_xml(wrong_dir_wd_xml, install_dir));
+        assert!(!is_edge_owned_windows_watchdog_task_xml(low_priv_wd_xml, install_dir));
+
+        // Companion watchdog backfill planner: missing -> CreateOrRepair; owned+enabled+valid -> Skip;
+        // owned+disabled+missing-script -> EnableAndWriteScript; finite Duration -> CreateOrRepair;
+        // missing script -> WriteScriptOnly; keep-disabled -> Skip; foreign -> Skip.
+        assert_eq!(plan_windows_watchdog_reconcile(true, None, false, false, install_dir), WindowsWatchdogReconcilePlan::CreateOrRepair);
+        assert_eq!(plan_windows_watchdog_reconcile(true, Some(owned_wd_xml), true, false, install_dir), WindowsWatchdogReconcilePlan::Skip);
+        assert_eq!(plan_windows_watchdog_reconcile(true, Some(owned_wd_xml), false, false, install_dir), WindowsWatchdogReconcilePlan::WriteScriptOnly);
+        let disabled_wd_xml = owned_wd_xml.replace("<Enabled>true</Enabled>", "<Enabled>0</Enabled>");
+        assert_eq!(plan_windows_watchdog_reconcile(true, Some(&disabled_wd_xml), true, false, install_dir), WindowsWatchdogReconcilePlan::EnableOnly);
+        assert_eq!(plan_windows_watchdog_reconcile(true, Some(&disabled_wd_xml), false, false, install_dir), WindowsWatchdogReconcilePlan::EnableAndWriteScript);
+        let finite_wd_xml = owned_wd_xml.replace("</Repetition>", "<Duration>PT1H</Duration></Repetition>");
+        assert_eq!(plan_windows_watchdog_reconcile(true, Some(&finite_wd_xml), true, false, install_dir), WindowsWatchdogReconcilePlan::CreateOrRepair);
+        let expired_wd_xml = owned_wd_xml.replace("</StartBoundary>", "</StartBoundary><EndBoundary>2025-01-02T00:00:00</EndBoundary>");
+        assert_eq!(plan_windows_watchdog_reconcile(true, Some(&expired_wd_xml), true, false, install_dir), WindowsWatchdogReconcilePlan::CreateOrRepair);
+        let disabled_trigger_wd_xml = owned_wd_xml.replace("</TimeTrigger>", "<Enabled>0</Enabled></TimeTrigger>");
+        assert_eq!(plan_windows_watchdog_reconcile(true, Some(&disabled_trigger_wd_xml), true, false, install_dir), WindowsWatchdogReconcilePlan::CreateOrRepair);
+        let missing_ignore_new_xml = owned_wd_xml.replace("<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>", "");
+        assert_eq!(plan_windows_watchdog_reconcile(true, Some(&missing_ignore_new_xml), true, false, install_dir), WindowsWatchdogReconcilePlan::CreateOrRepair);
+        let missing_exec_limit_xml = owned_wd_xml.replace("<ExecutionTimeLimit>PT2M</ExecutionTimeLimit>", "");
+        assert_eq!(plan_windows_watchdog_reconcile(true, Some(&missing_exec_limit_xml), true, false, install_dir), WindowsWatchdogReconcilePlan::CreateOrRepair);
+        let missing_noprofile_xml = owned_wd_xml.replace("-NoProfile ", "");
+        assert_eq!(plan_windows_watchdog_reconcile(true, Some(&missing_noprofile_xml), true, false, install_dir), WindowsWatchdogReconcilePlan::CreateOrRepair);
+        assert_eq!(plan_windows_watchdog_reconcile(true, Some(&disabled_wd_xml), true, true, install_dir), WindowsWatchdogReconcilePlan::Skip);
+        assert_eq!(plan_windows_watchdog_reconcile(true, Some(quoted_cmd_spoof), true, false, install_dir), WindowsWatchdogReconcilePlan::Skip);
+        assert_eq!(plan_windows_watchdog_reconcile(false, None, false, false, install_dir), WindowsWatchdogReconcilePlan::Skip);
+
+        // Canonical watchdog script handles wedged live process + excludes --computer-use-helper.
+        let canon_script = render_windows_health_watchdog_script(r"C:\imcodes\imcodes-node.exe", None);
+        assert!(canon_script.contains("Name='imcodes-node.exe'"));
+        assert!(canon_script.contains("$_.CommandLine -notmatch '--computer-use-helper'"));
+        assert!(canon_script.contains("Stop-ScheduledTask -TaskName $nodeTask"));
+        assert!(canon_script.contains("if ($process) { Stop-Process -Id $process.ProcessId -Force"));
+        assert!(canon_script.contains("Start-ScheduledTask -TaskName $nodeTask -ErrorAction Stop"));
+
+        // imcodes-edge.exe with separate state_dir: matches process name + reads leases/markers/script from state_dir.
+        let edge_script = render_windows_health_watchdog_script(
+            r"C:\bin\imcodes-edge.exe",
+            Some(r"C:\state\imcodes-node"),
+        );
+        assert!(edge_script.contains("Name='imcodes-edge.exe'"));
+        assert!(edge_script.contains(r"$nodePath = 'C:\bin\imcodes-edge.exe'"));
+        assert!(edge_script.contains(r"$leasePath = 'C:\state\imcodes-node\health-lease.json'"));
+        assert!(edge_script.contains(r"$livenessPath = 'C:\state\imcodes-node\liveness-lease.json'"));
+        assert!(edge_script.contains(r"$upgradeMarkerPath = 'C:\state\imcodes-node\upgrade-in-progress.json'"));
+
+        // Ordering & COM error safety in reconcile_windows_keepalive_with:
+        let def_state = r"C:\imcodes";
+        let def_cred = r"C:\imcodes\credential.json";
+        let legacy_main_with_time = "<Task><Triggers><BootTrigger><Enabled>true</Enabled></BootTrigger><TimeTrigger><StartBoundary>2025-01-01T00:00:00</StartBoundary><Repetition><Interval>PT1M</Interval></Repetition></TimeTrigger></Triggers><Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><StartWhenAvailable>true</StartWhenAvailable><AllowStartOnDemand>true</AllowStartOnDemand><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><RestartOnFailure><Interval>PT1M</Interval><Count>255</Count></RestartOnFailure><Enabled>true</Enabled></Settings><Actions><Exec><Command>C:\\imcodes\\imcodes-node.exe</Command></Exec></Actions></Task>";
+        let ops = std::cell::RefCell::new(Vec::<&'static str>::new());
+        // 1. Companion query error -> 0 writes, 0 schtasks calls, main task untouched!
+        let qerr = reconcile_windows_keepalive_with(
+            r"C:\imcodes\imcodes-node.exe",
+            def_state,
+            def_cred,
+            def_state,
+            def_cred,
+            false,
+            &|tn| {
+                if tn == SERVICE_WINDOWS_TASK {
+                    Ok(Some(legacy_main_with_time.to_string()))
+                } else {
+                    Err("com_unavailable".to_string())
+                }
+            },
+            &|| None,
+            &|_| { ops.borrow_mut().push("write_script"); Ok(()) },
+            &|_| { ops.borrow_mut().push("reg_wd"); Ok(()) },
+            &|| { ops.borrow_mut().push("enable_wd"); Ok(()) },
+            &|_| { ops.borrow_mut().push("update_main"); Ok(()) },
+        ).unwrap_err();
+        assert!(qerr.contains("com_unavailable"));
+        assert!(ops.borrow().is_empty());
+
+        // 2. Main task belongs to another install -> 0 writes, 0 schtasks calls!
+        ops.borrow_mut().clear();
+        let other_res = reconcile_windows_keepalive_with(
+            r"C:\other\imcodes-node.exe",
+            r"C:\other",
+            r"C:\other\credential.json",
+            def_state,
+            def_cred,
+            false,
+            &|_| Ok(Some(legacy_main_with_time.to_string())),
+            &|| None,
+            &|_| { ops.borrow_mut().push("write_script"); Ok(()) },
+            &|_| { ops.borrow_mut().push("reg_wd"); Ok(()) },
+            &|| { ops.borrow_mut().push("enable_wd"); Ok(()) },
+            &|_| { ops.borrow_mut().push("update_main"); Ok(()) },
+        ).unwrap();
+        assert_eq!(other_res, (false, false));
+        assert!(ops.borrow().is_empty());
+
+        // 3. Companion registration fails -> main task legacy <TimeTrigger> NOT stripped!
+        ops.borrow_mut().clear();
+        let reg_err = reconcile_windows_keepalive_with(
+            r"C:\imcodes\imcodes-node.exe",
+            def_state,
+            def_cred,
+            def_state,
+            def_cred,
+            false,
+            &|tn| Ok(if tn == SERVICE_WINDOWS_TASK { Some(legacy_main_with_time.to_string()) } else { None }),
+            &|| None,
+            &|_| { ops.borrow_mut().push("write_script"); Ok(()) },
+            &|_| { ops.borrow_mut().push("reg_wd"); Err("schtasks_create_failed".to_string()) },
+            &|| { ops.borrow_mut().push("enable_wd"); Ok(()) },
+            &|_| { ops.borrow_mut().push("update_main"); Ok(()) },
+        ).unwrap_err();
+        assert!(reg_err.contains("schtasks_create_failed"));
+        assert_eq!(*ops.borrow(), vec!["write_script", "reg_wd"]);
+
+        // 4. Companion registration succeeds -> THEN legacy <TimeTrigger> is stripped from main!
+        ops.borrow_mut().clear();
+        let ok_res = reconcile_windows_keepalive_with(
+            r"C:\imcodes\imcodes-node.exe",
+            def_state,
+            def_cred,
+            def_state,
+            def_cred,
+            false,
+            &|tn| Ok(if tn == SERVICE_WINDOWS_TASK { Some(legacy_main_with_time.to_string()) } else { None }),
+            &|| None,
+            &|_| { ops.borrow_mut().push("write_script"); Ok(()) },
+            &|_| { ops.borrow_mut().push("reg_wd"); Ok(()) },
+            &|| { ops.borrow_mut().push("enable_wd"); Ok(()) },
+            &|next_main| {
+                assert!(!next_main.contains("<TimeTrigger>"));
+                ops.borrow_mut().push("update_main");
+                Ok(())
+            },
+        ).unwrap();
+        assert_eq!(ok_res, (true, true));
+        assert_eq!(*ops.borrow(), vec!["write_script", "reg_wd", "update_main"]);
+
+        // 5. Drive-letter casing mismatch: script MUST be rendered from task <Command>, not current_exe!
+        let lower_cmd_main = legacy_main_with_time
+            .replace(r"C:\imcodes\imcodes-node.exe", r"c:\imcodes\imcodes-node.exe");
+        let rendered_script = std::cell::RefCell::new(String::new());
+        let case_res = reconcile_windows_keepalive_with(
+            r"C:\imcodes\imcodes-node.exe",
+            def_state,
+            def_cred,
+            def_state,
+            def_cred,
+            false,
+            &|tn| Ok(if tn == SERVICE_WINDOWS_TASK { Some(lower_cmd_main.clone()) } else { None }),
+            &|| None,
+            &|sc| { *rendered_script.borrow_mut() = sc.to_string(); Ok(()) },
+            &|_| Ok(()),
+            &|| Ok(()),
+            &|_| Ok(()),
+        ).unwrap();
+        assert_eq!(case_res, (true, true));
+        assert!(rendered_script.borrow().contains(r"$nodePath = 'c:\imcodes\imcodes-node.exe'"));
+
+        // 6. XML-escaped path (C:\A&B\imcodes-edge.exe) + separate state_dir + single XML decode boundary!
+        let amp_exe = r"C:\A&B\imcodes-edge.exe";
+        let amp_state = r"C:\state\A&B";
+        let amp_cred = r"C:\state\A&B\credential.json";
+        let literal_entity_state = r"C:\state\A&amp;B";
+        let amp_main_xml = render_windows_scheduled_task_xml(
+            Path::new(amp_exe),
+            Path::new(amp_cred),
+            Path::new(amp_state),
+        );
+        let amp_wd_xml = render_windows_health_watchdog_task_xml(Path::new(&windows_join_path(amp_state, "imcodes-node-health-watchdog.ps1")));
+        let literal_entity_wd_xml = render_windows_health_watchdog_task_xml(Path::new(&windows_join_path(literal_entity_state, "imcodes-node-health-watchdog.ps1")));
+        assert!(is_edge_owned_windows_task_for_exe(&amp_main_xml, amp_exe));
+        assert!(is_edge_owned_windows_watchdog_task_xml(&amp_wd_xml, Some(amp_state)));
+        assert!(!is_edge_owned_windows_watchdog_task_xml(&amp_wd_xml, Some(literal_entity_state)));
+        assert!(is_edge_owned_windows_watchdog_task_xml(&literal_entity_wd_xml, Some(literal_entity_state)));
+        assert!(!is_edge_owned_windows_watchdog_task_xml(&literal_entity_wd_xml, Some(amp_state)));
+        let amp_script = std::cell::RefCell::new(String::new());
+        let amp_reg_xml = std::cell::RefCell::new(String::new());
+        let amp_res = reconcile_windows_keepalive_with(
+            amp_exe,
+            amp_state,
+            amp_cred,
+            def_state,
+            def_cred,
+            false,
+            &|tn| Ok(if tn == SERVICE_WINDOWS_TASK { Some(amp_main_xml.clone()) } else { None }),
+            &|| None,
+            &|sc| { *amp_script.borrow_mut() = sc.to_string(); Ok(()) },
+            &|wx| { *amp_reg_xml.borrow_mut() = wx.to_string(); Ok(()) },
+            &|| Ok(()),
+            &|_| Ok(()),
+        ).unwrap();
+        assert_eq!(amp_res, (false, true));
+        assert!(amp_script.borrow().contains("Name='imcodes-edge.exe'"));
+        assert!(amp_script.borrow().contains(r"$nodePath = 'C:\A&B\imcodes-edge.exe'"));
+        assert!(amp_script.borrow().contains(r"$leasePath = 'C:\state\A&B\health-lease.json'"));
+        assert!(amp_reg_xml.borrow().contains("C:\\state\\A&amp;B\\imcodes-node-health-watchdog.ps1"));
+
+        // 7. Same exe launched with a different state_dir (or cred) when companion is missing -> 0 writes, 0 calls!
+        ops.borrow_mut().clear();
+        let diff_state_res = reconcile_windows_keepalive_with(
+            amp_exe,
+            r"C:\state\other",
+            r"C:\state\other\credential.json",
+            def_state,
+            def_cred,
+            false,
+            &|tn| Ok(if tn == SERVICE_WINDOWS_TASK { Some(amp_main_xml.clone()) } else { None }),
+            &|| None,
+            &|_| { ops.borrow_mut().push("write_script"); Ok(()) },
+            &|_| { ops.borrow_mut().push("reg_wd"); Ok(()) },
+            &|| { ops.borrow_mut().push("enable_wd"); Ok(()) },
+            &|_| { ops.borrow_mut().push("update_main"); Ok(()) },
+        ).unwrap();
+        assert_eq!(diff_state_res, (false, false));
+        assert!(ops.borrow().is_empty());
+
+        // Zero-arg main task must also reject an alternate --state-dir launch!
+        ops.borrow_mut().clear();
+        let zero_arg_mismatch = reconcile_windows_keepalive_with(
+            r"C:\imcodes\imcodes-node.exe",
+            r"C:\state\other",
+            r"C:\state\other\credential.json",
+            def_state,
+            def_cred,
+            false,
+            &|tn| Ok(if tn == SERVICE_WINDOWS_TASK { Some(legacy_main_with_time.to_string()) } else { None }),
+            &|| None,
+            &|_| { ops.borrow_mut().push("write_script"); Ok(()) },
+            &|_| { ops.borrow_mut().push("reg_wd"); Ok(()) },
+            &|| { ops.borrow_mut().push("enable_wd"); Ok(()) },
+            &|_| { ops.borrow_mut().push("update_main"); Ok(()) },
+        ).unwrap();
+        assert_eq!(zero_arg_mismatch, (false, false));
+        assert!(ops.borrow().is_empty());
+
+        // 8. Single-flag (--state-dir only / --credential only), repeated flags (last wins), and dangling flag.
+        let state_only_xml = format!(
+            "<Task><Actions><Exec><Command>{}</Command><Arguments>--headless --state-dir \"C:\\state\\custom\"</Arguments></Exec></Actions></Task>",
+            xml_escape(amp_exe)
+        );
+        assert!(windows_task_matches_runtime_config(
+            &state_only_xml,
+            amp_exe,
+            r"C:\state\custom",
+            r"C:\state\custom\credential.json",
+            def_state,
+            def_cred,
+        ));
+        assert!(!windows_task_matches_runtime_config(
+            &state_only_xml,
+            amp_exe,
+            r"C:\state\custom",
+            def_cred,
+            def_state,
+            def_cred,
+        ));
+        ops.borrow_mut().clear();
+        let state_only_wrong_cred = reconcile_windows_keepalive_with(
+            amp_exe,
+            r"C:\state\custom",
+            def_cred,
+            def_state,
+            def_cred,
+            false,
+            &|tn| Ok(if tn == SERVICE_WINDOWS_TASK { Some(state_only_xml.clone()) } else { None }),
+            &|| None,
+            &|_| { ops.borrow_mut().push("write_script"); Ok(()) },
+            &|_| { ops.borrow_mut().push("reg_wd"); Ok(()) },
+            &|| { ops.borrow_mut().push("enable_wd"); Ok(()) },
+            &|_| { ops.borrow_mut().push("update_main"); Ok(()) },
+        ).unwrap();
+        assert_eq!(state_only_wrong_cred, (false, false));
+        assert!(ops.borrow().is_empty());
+
+        let cred_only_xml = format!(
+            "<Task><Actions><Exec><Command>{}</Command><Arguments>--headless --credential \"C:\\creds\\node.json\"</Arguments></Exec></Actions></Task>",
+            xml_escape(amp_exe)
+        );
+        assert!(windows_task_matches_runtime_config(
+            &cred_only_xml,
+            amp_exe,
+            r"C:\creds",
+            r"C:\creds\node.json",
+            def_state,
+            def_cred,
+        ));
+        assert!(!windows_task_matches_runtime_config(
+            &cred_only_xml,
+            amp_exe,
+            r"C:\other",
+            r"C:\creds\node.json",
+            def_state,
+            def_cred,
+        ));
+
+        let repeated_xml = format!(
+            "<Task><Actions><Exec><Command>{}</Command><Arguments>--headless --state-dir \"C:\\state\\a\" --state-dir \"C:\\state\\b\"</Arguments></Exec></Actions></Task>",
+            xml_escape(amp_exe)
+        );
+        assert!(windows_task_matches_runtime_config(
+            &repeated_xml,
+            amp_exe,
+            r"C:\state\b",
+            r"C:\state\b\credential.json",
+            def_state,
+            def_cred,
+        ));
+        assert!(!windows_task_matches_runtime_config(
+            &repeated_xml,
+            amp_exe,
+            r"C:\state\a",
+            r"C:\state\a\credential.json",
+            def_state,
+            def_cred,
+        ));
+
+        let dangling_xml = format!(
+            "<Task><Actions><Exec><Command>{}</Command><Arguments>--headless --state-dir</Arguments></Exec></Actions></Task>",
+            xml_escape(amp_exe)
+        );
+        assert!(!windows_task_matches_runtime_config(
+            &dangling_xml,
+            amp_exe,
+            def_state,
+            def_cred,
+            def_state,
+            def_cred,
+        ));
+
+        // Symlink target must be rejected cleanly.
+        #[cfg(unix)]
+        {
+            let target = dir.join("real.service");
+            fs::write(&target, legacy_unit).unwrap();
+            let link = dir.join("link.service");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(!reconcile_linux_keepalive_file_with(&link, false, &|| true, &|| Ok(())).unwrap());
+            assert_eq!(fs::read_to_string(&target).unwrap(), legacy_unit);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

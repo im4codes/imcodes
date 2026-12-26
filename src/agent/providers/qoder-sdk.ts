@@ -1,4 +1,9 @@
 import { confirmPromiseStop } from '../provider-stop-confirmation.js';
+import {
+  ensureLinuxOomPreloadScript,
+  ensureLinuxOomWrapperExecutable,
+  type LinuxOomWrapperExecutableOptions,
+} from '../../util/linux-oom-score.js';
 import { randomUUID } from 'node:crypto';
 
 import type {
@@ -91,9 +96,14 @@ type QoderSdkModule = typeof import('@qoder-ai/qoder-agent-sdk');
 type QoderSdkPackageMetadata = Awaited<ReturnType<typeof inspectQoderSdkPackage>>;
 
 let qoderCliStatusProbeOverride: ((cliPath: string) => Promise<boolean>) | undefined;
+let qoderOomWrapperOptionsOverride: LinuxOomWrapperExecutableOptions | undefined;
 
 export function __setQoderCliStatusProbeForTests(probe?: (cliPath: string) => Promise<boolean>): void {
   qoderCliStatusProbeOverride = probe;
+}
+
+export function __setQoderOomWrapperOptionsForTests(options?: LinuxOomWrapperExecutableOptions): void {
+  qoderOomWrapperOptionsOverride = options;
 }
 
 async function defaultProbeQoderCliLoggedIn(cliPath: string): Promise<boolean> {
@@ -1148,19 +1158,36 @@ export class QoderSdkProvider implements TransportProvider, InteractiveQuestionA
         logger.debug({ provider: this.id, sessionId: state.routeId, stderr: redactQoderDiagnostic(data) }, 'Qoder SDK stderr');
       },
     };
-    if (state.config.pathToQoderCLIExecutable) {
-      options.pathToQoderCLIExecutable = state.config.pathToQoderCLIExecutable;
-    } else if (!state.config.useWorkerRuntime && this.packageMetadata?.bundledQoderCliPresent !== true) {
-      const standaloneCli = resolveQoderStandaloneCliPathSync();
-      if (standaloneCli) options.pathToQoderCLIExecutable = standaloneCli;
-    }
+    const qoderEnv = this.buildQoderProcessEnv(state);
+    const oomWrapOptions: LinuxOomWrapperExecutableOptions = { env: qoderEnv, ...qoderOomWrapperOptionsOverride };
     if (state.config.useWorkerRuntime && this.sdk) {
       options.transport = new this.sdk.WorkerTransport({
         ...(state.config.pathToQoderWorkerRuntime ? { pathToQoderWorkerRuntime: state.config.pathToQoderWorkerRuntime } : {}),
         closeGraceMs: state.config.closeGraceMs,
       });
+      // In worker mode, pinned @qoder-ai/qoder-agent-sdk `Eo` spawns `process.execPath`
+      // with `[...(options.executableArgs ?? []), runtimePath, ...]`. Inject a Linux CJS
+      // `--require` preload so the worker daemon and its forked tools inherit 700 while
+      // keeping `options.executable` strictly within the SDK's public `Options` contract.
+      const preloadPath = ensureLinuxOomPreloadScript(oomWrapOptions);
+      if (preloadPath) options.executableArgs = ['--require', preloadPath];
+    } else {
+      // Pinned @qoder-ai/qoder-agent-sdk routes `sdk.query()` through the shared daemon,
+      // which ignores `spawnQoderCLIProcess` and launches `pathToQoderCLIExecutable` via `Eo`/`Nt.spawn`.
+      // Wrap the resolved executable path on Linux so the daemon spawns our pre-exec OOM wrapper directly.
+      const explicitQoderCli = state.config.pathToQoderCLIExecutable
+        || (this.packageMetadata?.bundledQoderCliPresent !== true ? resolveQoderStandaloneCliPathSync() : undefined);
+      if (explicitQoderCli) {
+        options.pathToQoderCLIExecutable = ensureLinuxOomWrapperExecutable(explicitQoderCli, oomWrapOptions);
+      } else {
+        const implicitQoderCli = process.env.QODERCLI_PATH?.trim()
+          || (this.packageMetadata?.bundledQoderCliPresent === true ? this.packageMetadata.bundledQoderCliPath : undefined);
+        if (implicitQoderCli) {
+          const wrapped = ensureLinuxOomWrapperExecutable(implicitQoderCli, oomWrapOptions);
+          if (wrapped !== implicitQoderCli) options.pathToQoderCLIExecutable = wrapped;
+        }
+      }
     }
-    const qoderEnv = this.buildQoderProcessEnv(state);
     if (Object.keys(qoderEnv).length > 0) options.env = qoderEnv;
     if (state.config.debug) options.debug = true;
     if (state.config.model || state.selectedModel) options.model = state.selectedModel ?? state.config.model;

@@ -18,6 +18,8 @@
  *   - CLOSE  (0x04): bidirectional,  streamId > 0, payload length 0 (orderly FIN) or [0x01] (abort/RST)
  *   - PING   (0x05): bidirectional,  streamId = 0, payload length 0
  *   - PONG   (0x06): bidirectional,  streamId = 0, payload length 0
+ *   - PAUSE  (0x07): server -> daemon, streamId > 0, payload length 0 (downlink backpressure)
+ *   - RESUME (0x08): server -> daemon, streamId > 0, payload length 0 (downlink drain resume)
  */
 
 export const TCP_TUNNEL_DAEMON_MAGIC = 0x05;
@@ -29,6 +31,8 @@ export const TCP_TUNNEL_OP = {
   CLOSE: 0x04,
   PING: 0x05,
   PONG: 0x06,
+  PAUSE: 0x07,
+  RESUME: 0x08,
 } as const;
 
 export type TcpTunnelOp = (typeof TCP_TUNNEL_OP)[keyof typeof TCP_TUNNEL_OP];
@@ -168,6 +172,10 @@ export function isValidTcpTunnelOp(op: number): op is TcpTunnelOp {
   );
 }
 
+export function isValidDaemonTcpTunnelOp(op: number): op is TcpTunnelOp {
+  return isValidTcpTunnelOp(op) || op === TCP_TUNNEL_OP.PAUSE || op === TCP_TUNNEL_OP.RESUME;
+}
+
 export function isTcpTunnelControlOp(op: TcpTunnelOp): boolean {
   return op === TCP_TUNNEL_OP.PING || op === TCP_TUNNEL_OP.PONG;
 }
@@ -288,14 +296,20 @@ export function packDaemonTcpTunnelFrame(
   op: Exclude<TcpTunnelOp, typeof TCP_TUNNEL_OP.OPEN>,
   payload?: Uint8Array,
 ): Uint8Array {
-  if (!isValidTcpTunnelOp(op) || (op as number) === TCP_TUNNEL_OP.OPEN) {
-    throw new RangeError('Use packDaemonTcpTunnelOpenFrame for OPEN or pass OPENED/DATA/CLOSE/PING/PONG');
+  if (!isValidDaemonTcpTunnelOp(op) || (op as number) === TCP_TUNNEL_OP.OPEN) {
+    throw new RangeError('Use packDaemonTcpTunnelOpenFrame for OPEN or pass OPENED/DATA/CLOSE/PING/PONG/PAUSE/RESUME');
   }
   if (!isValidHeaderId(op, streamId)) {
     throw new RangeError(`Invalid tcp tunnel streamId ${streamId} for op ${op}`);
   }
   const body = payload ?? new Uint8Array(0);
-  if (op === TCP_TUNNEL_OP.OPENED || op === TCP_TUNNEL_OP.PING || op === TCP_TUNNEL_OP.PONG) {
+  if (
+    op === TCP_TUNNEL_OP.OPENED
+    || op === TCP_TUNNEL_OP.PING
+    || op === TCP_TUNNEL_OP.PONG
+    || op === TCP_TUNNEL_OP.PAUSE
+    || op === TCP_TUNNEL_OP.RESUME
+  ) {
     if (body.byteLength !== 0) {
       throw new RangeError(`Daemon tcp tunnel op ${op} must have empty payload`);
     }
@@ -358,7 +372,7 @@ export function parseDaemonTcpTunnelFrame(
     return null;
   }
   const op = bytes[1]!;
-  if (!isValidTcpTunnelOp(op)) {
+  if (!isValidDaemonTcpTunnelOp(op)) {
     return null;
   }
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -375,6 +389,8 @@ export function parseDaemonTcpTunnelFrame(
     op === TCP_TUNNEL_OP.OPENED
     || op === TCP_TUNNEL_OP.PING
     || op === TCP_TUNNEL_OP.PONG
+    || op === TCP_TUNNEL_OP.PAUSE
+    || op === TCP_TUNNEL_OP.RESUME
   ) {
     if (payload.byteLength !== 0) return null;
   } else if (op === TCP_TUNNEL_OP.CLOSE) {

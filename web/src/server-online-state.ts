@@ -5,13 +5,37 @@ type ServerLike = {
   statusObservedAt?: number | null;
 };
 
-export function markServerLive<T extends ServerLike>(servers: T[], serverId: string | null | undefined, now = Date.now()): T[] {
+/**
+ * Mark the target server online and refresh its heartbeat timestamp.
+ *
+ * When `minIntervalMs > 0` and the target server is already `online` with a
+ * recent `lastHeartbeatAt` inside that window (non-negative elapsed time),
+ * returns the original `servers` array reference so React/Preact state setters
+ * bail out without re-rendering the root tree.
+ */
+export function markServerLive<T extends ServerLike>(
+  servers: T[],
+  serverId: string | null | undefined,
+  now = Date.now(),
+  minIntervalMs = 0,
+): T[] {
   if (!serverId) return servers;
-  return servers.map((server) => (
-    server.id === serverId
-      ? { ...server, status: 'online', lastHeartbeatAt: now, statusObservedAt: now }
-      : server
-  ));
+  let changed = false;
+  const next = servers.map((server) => {
+    if (server.id !== serverId) return server;
+    if (
+      minIntervalMs > 0
+      && server.status === 'online'
+      && server.lastHeartbeatAt !== null
+      && now - server.lastHeartbeatAt >= 0
+      && now - server.lastHeartbeatAt < minIntervalMs
+    ) {
+      return server;
+    }
+    changed = true;
+    return { ...server, status: 'online', lastHeartbeatAt: now, statusObservedAt: now };
+  });
+  return changed ? next : servers;
 }
 
 export function markServerOffline<T extends ServerLike>(servers: T[], serverId: string | null | undefined, now = Date.now()): T[] {
@@ -28,8 +52,13 @@ export function markServerOffline<T extends ServerLike>(servers: T[], serverId: 
  * browser can reach the server pod. Use this for `session_list`,
  * `daemon.online`, `daemon.reconnected`, and `daemon.stats`.
  */
-export function markServerDaemonActivity<T extends ServerLike>(servers: T[], serverId: string | null | undefined, now = Date.now()): T[] {
-  return markServerLive(servers, serverId, now);
+export function markServerDaemonActivity<T extends ServerLike>(
+  servers: T[],
+  serverId: string | null | undefined,
+  now = Date.now(),
+  minIntervalMs = 0,
+): T[] {
+  return markServerLive(servers, serverId, now, minIntervalMs);
 }
 
 export const SERVER_HEARTBEAT_TOUCH_MIN_INTERVAL_MS = 20_000;

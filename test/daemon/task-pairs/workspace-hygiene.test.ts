@@ -10,7 +10,7 @@ import { putTaskPairFixture } from '../../helpers/task-pair-fixture.js';
  * uncommitted or untracked work, an open pair, a symlink's target, a sibling.
  */
 import { execFileSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path, { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -140,15 +140,17 @@ describe('stripHeavyIgnoredDirs (real git worktrees)', () => {
     expect(readFileSync(join(deps, 'pkg', 'index.js'), 'utf8')).toBe('shared');
   });
 
-  it('a symlink git does not report as ignored is left alone', async () => {
-    // `node_modules/` (trailing slash) does not match a symlink: it shows as untracked, which is not ours to delete.
+  it('unlinks an untracked heavy symlink (trailing-slash .gitignore) without touching its target', async () => {
+    // `node_modules/` (trailing slash) does not match a symlink, so git reports it as untracked.
+    // Heavy-named untracked symlinks are safely unlinked without ever following them into the target.
     const { wt } = worktree('e', 'node_modules/\n');
     const deps = join(root, 'shared-testdeps');
-    put(join(deps, 'x.js'));
+    put(join(deps, 'x.js'), 'keep me');
     symlinkSync(deps, join(wt, 'node_modules'));
     const result = await stripHeavyIgnoredDirs(wt);
-    expect(result.removed).toEqual([]);
-    expect(readlinkSync(join(wt, 'node_modules'))).toBe(deps);
+    expect(result.removed).toEqual(['node_modules']);
+    expect(() => lstatSync(join(wt, 'node_modules'))).toThrow();
+    expect(readFileSync(join(deps, 'x.js'), 'utf8')).toBe('keep me');
   });
 
   it('does not descend through a symlinked parent directory', async () => {
@@ -533,6 +535,8 @@ describe('workspace hygiene through the pair service', () => {
     });
     const wt = await opened('CR1');
     weigh(wt);
+    // Keep the worktree registered across the forced sweep so we specifically verify strip retry (not full worktree removal).
+    put(join(wt, '.reclaim-fixture'), 'keep this test worktree registered\n');
     marker(BRAIN, '<!-- IMCODES_TASK DONE CR1 force=true -->');
     await vi.waitFor(() => expect(pair('CR1').workspace?.status).toBe('ended'), { timeout: 15_000, interval: 50 });
     await taskPairService.waitForIdle();
@@ -543,6 +547,7 @@ describe('workspace hygiene through the pair service', () => {
     await taskPairService.sweepWorkspaces(Date.now(), { force: true });
     await vi.waitFor(() => expect(pair('CR1').workspace?.strippedAt).toBeTypeOf('number'), { timeout: 15_000, interval: 50 });
     expect(weighed(wt)).toEqual([]);
+    expect(existsSync(join(wt, '.reclaim-fixture'))).toBe(true);
   });
 
   it('the sweep also strips a kept worktree (unsaved work or commits no one merged), leaving that work alone', async () => {
@@ -576,5 +581,77 @@ describe('workspace hygiene through the pair service', () => {
     expect(readFileSync(join(project, 'dist', 'report.md'), 'utf8')).toBe('the result');
     expect(existsSync(join(wt, 'dist', 'report.md'))).toBe(false);
     expect(existsSync(join(wt, 'node_modules'))).toBe(false);
+  });
+
+  it('re-strips legacy ended worktrees missing stripVersion and upgrades stripVersion', async () => {
+    const { TASK_PAIR_HEAVY_STRIP_VERSION } = await import('../../../shared/task-pair.js');
+    const wt = await opened('VER1');
+    put(join(wt, 'src', 'unmerged.ts'), 'export const keep = true;\n');
+    git(wt, 'add', 'src/unmerged.ts');
+    git(wt, 'commit', '-qm', 'keep unmerged for re-strip');
+    marker(BRAIN, '<!-- IMCODES_TASK DONE VER1 force=true -->');
+    await vi.waitFor(() => expect(pair('VER1').workspace?.strippedAt).toBeTypeOf('number'), { timeout: 15_000, interval: 50 });
+    await taskPairService.waitForIdle();
+    // Simulate a pre-v2 persisted record that had strippedAt but no stripVersion and a newly eligible untracked symlink.
+    const deps = join(base, 'ver1-shared-deps');
+    put(join(deps, 'pkg.js'), 'intact');
+    symlinkSync(deps, join(wt, 'node_modules'));
+    const oldState = pair('VER1');
+    const { stripVersion: _sv, ...wsWithoutVersion } = oldState.workspace!;
+    putTaskPairFixture(getTaskPairStore(), PROJECT, {
+      ...oldState,
+      workspace: { ...wsWithoutVersion, status: 'kept', keptReason: 'unpushed', strippedAt: Date.now() - 10_000 },
+    });
+
+    await taskPairService.sweepWorkspaces(Date.now(), { force: true });
+    await vi.waitFor(() => expect(pair('VER1').workspace?.stripVersion).toBe(TASK_PAIR_HEAVY_STRIP_VERSION), { timeout: 15_000, interval: 50 });
+    expect(() => lstatSync(join(wt, 'node_modules'))).toThrow();
+    expect(readFileSync(join(deps, 'pkg.js'), 'utf8')).toBe('intact');
+    expect(existsSync(join(wt, 'src', 'unmerged.ts'))).toBe(true);
+  });
+
+  it('triggers non-blocking strip and release when closePairForUi dismisses integration on a done pair', async () => {
+    const wt = await opened('DIS1');
+    put(join(wt, 'src', 'unmerged.ts'));
+    git(wt, 'add', 'src/unmerged.ts');
+    git(wt, 'commit', '-qm', 'unmerged commit');
+    marker(BRAIN, '<!-- IMCODES_TASK DONE DIS1 force=true -->');
+    await vi.waitFor(() => expect(pair('DIS1').status).toBe('done'), { timeout: 15_000, interval: 50 });
+    await taskPairService.waitForIdle();
+    expect(existsSync(wt)).toBe(true);
+
+    const closed = await taskPairService.closePairFromUi({ taskId: 'DIS1', action: 'done', integration: 'dismiss' });
+    expect(closed.ok).toBe(true);
+    await vi.waitFor(() => expect(pair('DIS1').workspace?.status).toBe('removed'), { timeout: 15_000, interval: 50 });
+    expect(existsSync(wt)).toBe(false);
+  });
+
+  it('surfaces error detail from gcWorkspaces when removing a dir workspace fails', async () => {
+    const dirPath = join(base, 'gc-fail-dir');
+    mkdirSync(dirPath, { recursive: true });
+    putTaskPairFixture(getTaskPairStore(), PROJECT, {
+      taskId: 'GCF1',
+      title: 'fail dir',
+      project: PROJECT,
+      brain: BRAIN,
+      executor: EXEC,
+      auditor: 'none',
+      status: 'done',
+      round: 1,
+      blocking: ['P0'],
+      flags: [],
+      createdAt: Date.now() - 10_000,
+      updatedAt: Date.now() - 10_000,
+      workspace: { kind: 'dir', path: dirPath, createdAt: Date.now() - 10_000, status: 'ended', endedAt: Date.now() - 10_000 },
+    } as never);
+    const hygieneMod = await import('../../../src/daemon/task-pairs/workspace-hygiene.js');
+    const spy = vi.spyOn(hygieneMod, 'removeTree').mockRejectedValueOnce(new Error('EPERM: simulated unlink denied'));
+    try {
+      const entries = await taskPairService.gcWorkspaces(PROJECT, BRAIN, { dryRun: false, minAgeMs: 0 });
+      const entry = entries.find((e) => e.taskId === 'GCF1');
+      expect(entry).toMatchObject({ action: 'failed', detail: expect.stringContaining('EPERM: simulated unlink denied') });
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

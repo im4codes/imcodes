@@ -4,8 +4,10 @@
  */
 import { createHash, randomBytes } from 'node:crypto';
 import { spawn, type ChildProcess } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { chmod, mkdir, readdir, stat, unlink, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join, win32 } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import { CHAT_MESSAGE_ORIGINS, USER_MESSAGE_ORIGIN_FIELDS } from '../../shared/chat-message-origin.js';
 import type {
@@ -413,6 +415,186 @@ function killPreCheckProcessTree(child: ChildProcess): void {
   }
 }
 
+export interface CronPreCheckSpawnEnvOptions {
+  execPath?: string;
+  platform?: NodeJS.Platform;
+  pathExists?: (p: string) => boolean;
+  pythonSdkDir?: string;
+  tsSdkPath?: string;
+}
+
+const CRON_EXECUTOR_DIR = dirname(fileURLToPath(import.meta.url));
+
+/**
+ * Convert an absolute file path into a dynamic-`import()`-safe `file://` URL.
+ * Handles Windows drive-letter and UNC paths even when called cross-platform
+ * (Node rejects raw `C:\...` strings with ERR_UNSUPPORTED_ESM_URL_SCHEME).
+ */
+function toEsmFileUrl(filePath: string, isWin: boolean): string {
+  if (/^file:\/\//i.test(filePath)) return filePath;
+  if (!isWin) return pathToFileURL(filePath).href;
+  if (process.platform === 'win32') return pathToFileURL(filePath).href;
+  const slashed = filePath.replace(/\\/g, '/');
+  if (slashed.startsWith('//')) {
+    const rest = slashed.slice(2);
+    const slashIdx = rest.indexOf('/');
+    if (slashIdx < 0) return `file://${rest}`;
+    const host = rest.slice(0, slashIdx);
+    const encoded = rest
+      .slice(slashIdx + 1)
+      .split('/')
+      .map((seg) => encodeURIComponent(seg))
+      .join('/');
+    return `file://${host}/${encoded}`;
+  }
+  const normalized = slashed.startsWith('/') ? slashed : `/${slashed}`;
+  const encoded = normalized
+    .split('/')
+    .map((seg, idx) => (idx === 1 && /^[A-Za-z]:$/.test(seg) ? seg : encodeURIComponent(seg)))
+    .join('/');
+  return `file://${encoded}`;
+}
+
+/**
+ * Build a safe spawn environment for cron `preCheck` scripts so `imcodes` CLI
+ * is discoverable under systemd / launchd / nvm / bundled daemon-runtime
+ * without overwriting caller `PATH` entries or leaking owner authority tokens.
+ */
+export function buildCronPreCheckSpawnEnv(
+  baseEnv: NodeJS.ProcessEnv,
+  extraEnv?: Record<string, string>,
+  options: CronPreCheckSpawnEnvOptions = {},
+): NodeJS.ProcessEnv {
+  const platform = options.platform ?? process.platform;
+  const isWin = platform === 'win32';
+  const sep = isWin ? ';' : ':';
+  const pathDirname = isWin ? win32.dirname : dirname;
+  const pathJoin = isWin ? win32.join : join;
+  const pathExists = options.pathExists ?? existsSync;
+
+  let spawnEnv: NodeJS.ProcessEnv;
+  let pathKey = 'PATH';
+  let pythonPathKey = 'PYTHONPATH';
+  let pythonSdkKey = 'IMCODES_PYTHON_SDK';
+  let tsSdkKey = 'IMCODES_TS_SDK';
+  let appDataKey = 'APPDATA';
+  let imcodesBinKey = 'IMCODES_BIN';
+
+  if (isWin) {
+    // Merge case-insensitively on Windows so duplicate keys like Path + PATH
+    // never survive side-by-side (Node Windows spawn sorts keys and can drop
+    // whichever variant loses the sort order).
+    const merged = new Map<string, { key: string; value: string | undefined }>();
+    const put = (key: string, value: string | undefined): void => {
+      merged.set(key.toLowerCase(), { key, value });
+    };
+    for (const [k, v] of Object.entries(baseEnv)) put(k, v);
+    if (extraEnv) {
+      for (const [k, v] of Object.entries(extraEnv)) put(k, v);
+    }
+    merged.delete(OWNER_MACHINE_AUTHORITY_FIELD.toLowerCase());
+    merged.delete('imcodes_owner_machine_authority');
+    spawnEnv = {};
+    for (const { key, value } of merged.values()) {
+      spawnEnv[key] = value;
+    }
+    pathKey = merged.get('path')?.key ?? 'PATH';
+    pythonPathKey = merged.get('pythonpath')?.key ?? 'PYTHONPATH';
+    pythonSdkKey = merged.get('imcodes_python_sdk')?.key ?? 'IMCODES_PYTHON_SDK';
+    tsSdkKey = merged.get('imcodes_ts_sdk')?.key ?? 'IMCODES_TS_SDK';
+    appDataKey = merged.get('appdata')?.key ?? 'APPDATA';
+    imcodesBinKey = merged.get('imcodes_bin')?.key ?? 'IMCODES_BIN';
+  } else {
+    spawnEnv = extraEnv ? { ...baseEnv, ...extraEnv } : { ...baseEnv };
+    // Never expose daemon owner machine-authority credentials to preCheck shell scripts.
+    delete spawnEnv[OWNER_MACHINE_AUTHORITY_FIELD];
+    delete spawnEnv.IMCODES_OWNER_MACHINE_AUTHORITY;
+  }
+
+  const execPath = options.execPath ?? process.execPath;
+  const execDir = execPath ? pathDirname(execPath) : '';
+
+  const currentPath = spawnEnv[pathKey] ?? '';
+  const pathEntries = currentPath.split(sep).map((p) => p.trim()).filter(Boolean);
+  const normalizeEntry = (entry: string): string => (isWin ? entry.toLowerCase().replace(/[\\/]+$/, '') : entry.replace(/\/+$/, ''));
+  const seenEntries = new Set(pathEntries.map(normalizeEntry));
+  const appendDir = (dir: string): void => {
+    const trimmed = dir.trim();
+    if (!trimmed) return;
+    const norm = normalizeEntry(trimmed);
+    if (seenEntries.has(norm)) return;
+    seenEntries.add(norm);
+    pathEntries.push(trimmed);
+  };
+
+  if (execDir) appendDir(execDir);
+
+  const binNames = isWin ? ['imcodes.cmd', 'imcodes.exe', 'imcodes.ps1', 'imcodes'] : ['imcodes'];
+  let resolvedBin = spawnEnv[imcodesBinKey]?.trim() || '';
+  if (!resolvedBin) {
+    const searchDirs: string[] = [...pathEntries];
+    const appData = spawnEnv[appDataKey]?.trim();
+    if (isWin && appData) {
+      searchDirs.push(pathJoin(appData, 'npm'));
+    }
+    outer: for (const dir of searchDirs) {
+      for (const name of binNames) {
+        const candidate = pathJoin(dir, name);
+        if (pathExists(candidate)) {
+          resolvedBin = candidate;
+          break outer;
+        }
+      }
+    }
+  }
+  if (resolvedBin) {
+    spawnEnv[imcodesBinKey] = resolvedBin;
+    appendDir(pathDirname(resolvedBin));
+  }
+
+  if (pathEntries.length > 0) {
+    spawnEnv[pathKey] = pathEntries.join(sep);
+  }
+
+  // Auto-inject bundled Python 3.10+ SDK directory into PYTHONPATH and expose
+  // both SDK paths so preCheck scripts can import them with zero installation.
+  const pySdkCandidates = options.pythonSdkDir !== undefined
+    ? (options.pythonSdkDir ? [options.pythonSdkDir] : [])
+    : [
+        pathJoin(CRON_EXECUTOR_DIR, '..', '..', 'sdk', 'python'),
+        pathJoin(CRON_EXECUTOR_DIR, '..', 'sdk', 'python'),
+      ];
+  const resolvedPySdkDir = pySdkCandidates.find((dir) => pathExists(pathJoin(dir, 'imcodes.py'))) ?? '';
+  if (resolvedPySdkDir) {
+    // Preserve caller's PYTHONPATH string verbatim (spaces in dir names and
+    // empty cwd entries like `:/foo` or `/foo::/bar`); only append if absent.
+    const existingPyPath = spawnEnv[pythonPathKey] ?? '';
+    const existingEntries = existingPyPath.length > 0 ? existingPyPath.split(sep) : [];
+    const seenPy = new Set(existingEntries.map(normalizeEntry));
+    if (!seenPy.has(normalizeEntry(resolvedPySdkDir))) {
+      spawnEnv[pythonPathKey] = existingPyPath.length > 0
+        ? `${existingPyPath}${sep}${resolvedPySdkDir}`
+        : resolvedPySdkDir;
+    }
+    if (!spawnEnv[pythonSdkKey]?.trim()) {
+      spawnEnv[pythonSdkKey] = resolvedPySdkDir;
+    }
+  }
+
+  const tsSdkCandidates = options.tsSdkPath !== undefined
+    ? (options.tsSdkPath ? [options.tsSdkPath] : [])
+    : [
+        pathJoin(CRON_EXECUTOR_DIR, '..', 'sdk', 'index.js'),
+        pathJoin(CRON_EXECUTOR_DIR, '..', '..', 'dist', 'src', 'sdk', 'index.js'),
+      ];
+  const resolvedTsSdkPath = tsSdkCandidates.find((candidate) => pathExists(candidate)) ?? '';
+  if (resolvedTsSdkPath && !spawnEnv[tsSdkKey]?.trim()) {
+    spawnEnv[tsSdkKey] = toEsmFileUrl(resolvedTsSdkPath, isWin);
+  }
+
+  return spawnEnv;
+}
+
 async function runCronPreCheckScript(
   preCheck: CronScriptPreCheck,
   ctx: {
@@ -432,7 +614,7 @@ async function runCronPreCheckScript(
   const cwd = preCheck.cwd?.trim() || ctx.defaultCwd?.trim() || undefined;
   const maxBytes = CRON_PRECHECK_DEFAULTS.MAX_OUTPUT_BYTES;
   const startedAt = Date.now();
-  const spawnEnv = ctx.env ? { ...process.env, ...ctx.env } : process.env;
+  const spawnEnv = buildCronPreCheckSpawnEnv(process.env, ctx.env);
 
   return new Promise<CronPreCheckRunResult>((resolve) => {
     const isWin = process.platform === 'win32';

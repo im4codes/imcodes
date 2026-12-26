@@ -69,7 +69,10 @@ import {
 import { getPcAppBridge } from '../native-platform.js';
 import { FloatingPanel } from './FloatingPanel.js';
 import { RemoteDesktopVirtualMouseBar, type VirtualMouseBarButton } from './RemoteDesktopVirtualMouseBar.js';
-import { RemoteDesktopMacSpaceSwitcher } from './RemoteDesktopMacSpaceSwitcher.js';
+import {
+  REMOTE_DESKTOP_MACOS_SPACE_SWITCHER_PLACEMENT,
+  RemoteDesktopMacSpaceSwitcher,
+} from './RemoteDesktopMacSpaceSwitcher.js';
 import {
   MobileComputerKeyboard,
   modifierFlagsForKeys,
@@ -1094,6 +1097,14 @@ export function KvmRemoteDesktopView({
   );
 
   const panelClass = `remote-desktop-panel kvm-remote-desktop-panel${standalone ? ' is-standalone' : ''}${embedded ? ' is-embedded' : ''}${active ? '' : ' is-inactive'}`;
+  const showMacSpaceSwitcher = effectiveTargetPlatform === KVM_TARGET_OS.MACOS
+    && snapshot.firstFramePresented
+    && inputEnabled;
+  const handleSwitchMacSpace = (direction: RemoteDesktopMacosSpaceDirection) => {
+    const client = clientRef.current;
+    if (!client || !inputEnabled) return;
+    client.tapChords([remoteDesktopMacosSpaceSwitchChord(direction)]);
+  };
 
   const body = (
     <section
@@ -1185,6 +1196,14 @@ export function KvmRemoteDesktopView({
                 onClick={() => selectTargetOsPreference(KVM_TARGET_OS.LINUX)}
               >{targetOsLabel(KVM_TARGET_OS.LINUX)}</button>
             </div>
+
+            {!mobileDevice && showMacSpaceSwitcher && (
+              <RemoteDesktopMacSpaceSwitcher
+                placement={REMOTE_DESKTOP_MACOS_SPACE_SWITCHER_PLACEMENT.TOOLBAR}
+                inputEnabled={inputEnabled}
+                onSwitchSpace={handleSwitchMacSpace}
+              />
+            )}
 
             {!mobileDevice && (
               <div class="remote-desktop-view-switch" role="group" aria-label={t('remote_desktop.scale_label')}>
@@ -1555,15 +1574,11 @@ export function KvmRemoteDesktopView({
           </>
         )}
 
-        {effectiveTargetPlatform === KVM_TARGET_OS.MACOS && snapshot.firstFramePresented && inputEnabled && !mobileTextOpen && (
+        {mobileDevice && showMacSpaceSwitcher && !mobileTextOpen && (
           <RemoteDesktopMacSpaceSwitcher
             inputEnabled={inputEnabled}
             elevated={mobileInputMode === 'mouse'}
-            onSwitchSpace={(direction: RemoteDesktopMacosSpaceDirection) => {
-              const client = clientRef.current;
-              if (!client || !inputEnabled) return;
-              client.tapChords([remoteDesktopMacosSpaceSwitchChord(direction)]);
-            }}
+            onSwitchSpace={handleSwitchMacSpace}
           />
         )}
 

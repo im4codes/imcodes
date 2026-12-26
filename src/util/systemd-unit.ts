@@ -14,6 +14,8 @@ export const SYSTEMD_START_LIMIT_BURST = 5;
  * Prevent systemd from killing the entire daemon cgroup (and every surviving
  * agent/tmux session inside it) when a single child process triggers an OOM kill.
  */
+export const SYSTEMD_DAEMON_RESTART = 'Restart=always';
+export const SYSTEMD_DAEMON_RESTART_SEC = 'RestartSec=5';
 export const SYSTEMD_DAEMON_OOM_POLICY = 'OOMPolicy=continue';
 export const SYSTEMD_DAEMON_KILL_MODE = 'KillMode=control-group';
 export const SYSTEMD_DAEMON_TIMEOUT_STOP_SEC = 'TimeoutStopSec=45s';
@@ -24,6 +26,8 @@ const LAUNCHER_OR_CLI_EXEC_RE = /^("([^"]+)"|(\S+))\s+start(?:\s+--foreground)?$
 const NODE_EXEC_RE = /^("([^"]+)"|(\S+))\s+("([^"]+)"|(\S+))\s+start(?:\s+--foreground)?$/;
 
 const SERVICE_DIRECTIVE_RULES = [
+  { key: 'Restart', line: SYSTEMD_DAEMON_RESTART },
+  { key: 'RestartSec', line: SYSTEMD_DAEMON_RESTART_SEC },
   { key: 'KillMode', line: SYSTEMD_DAEMON_KILL_MODE },
   { key: 'OOMPolicy', line: SYSTEMD_DAEMON_OOM_POLICY },
   { key: 'TimeoutStopSec', line: SYSTEMD_DAEMON_TIMEOUT_STOP_SEC },

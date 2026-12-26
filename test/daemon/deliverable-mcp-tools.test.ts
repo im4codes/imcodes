@@ -92,10 +92,17 @@ describe('deliverable MCP tools', () => {
     const [ct, st] = InMemoryTransport.createLinkedPair();
     await Promise.all([client.connect(ct), server.connect(st)]);
     try {
-      const listed = (await client.listTools()).tools.map((t) => t.name);
+      const tools = (await client.listTools()).tools;
+      const listed = tools.map((t) => t.name);
       for (const name of DELIVERABLE_MCP_TOOL_NAME_LIST) {
         expect(listed).toContain(name);
       }
+      const recordTool = tools.find((t) => t.name === DELIVERABLE_MCP_TOOLS.RECORD);
+      expect(recordTool?.description).toContain('MANDATORY');
+      expect(recordTool?.description).toContain('before replying');
+      expect(recordTool?.description).toContain('create/update/rework');
+      expect(recordTool?.description).toContain('deliverableId/groupKey');
+      expect(recordTool?.description).toContain('re-anchor');
     } finally {
       await client.close();
     }

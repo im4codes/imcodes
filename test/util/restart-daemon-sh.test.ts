@@ -74,7 +74,7 @@ describe('scripts/restart-daemon.sh', () => {
   });
 
   it('detaches restart output to the documented log file', () => {
-    expect(text).toContain('LOG="${TMPDIR:-/tmp}/imcodes-restart-daemon.log"');
+    expect(text).toContain('LOG="${TMPDIR:-/tmp}/imcodes-restart-daemon-${EUID:-${UID:-0}}.log"');
     expect(text).toContain('>>"$LOG" 2>&1 &');
     expect(text).toContain('Restart dispatched');
   });
@@ -129,7 +129,7 @@ describe.skipIf(process.platform !== 'linux')('isolated Linux restart dispatch',
     const envLog = join(dir, 'env.log');
     const queue = join(dir, 'queued.json');
     const pidFile = join(dir, 'child.pid');
-    const log = join(temp, 'imcodes-restart-daemon.log');
+    const log = join(temp, `imcodes-restart-daemon-${process.getuid?.() ?? 0}.log`);
     const writeBin = (name: string, body: string) => writeFileSync(join(bin, name), body, { mode: 0o755 });
     // Only harmless utilities used by the helper; no inherited PATH tail.
     for (const name of ['bash', 'dirname', 'date', 'tee', 'cat']) symlinkSync(`/bin/${name}`, join(bin, name));

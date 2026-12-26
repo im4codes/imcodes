@@ -64,6 +64,7 @@ import {
   usesDirectoryScopedSessionListing,
   usesProviderResumeId,
 } from '../../src/agent/transport-resume-opts.js';
+import { unwrapExpectedLinuxOomSpawn } from '../helpers/linux-oom-assertions.js';
 
 function attachRoute(provider: KimiSdkProvider, routeId: string) {
   const acpSessionId = `acp-${routeId}`;
@@ -425,8 +426,11 @@ describe('TraeCliProvider & DoubaoCliProvider', () => {
         : isolatedLinuxCurrentDoubao;
 
       const spawnedBareCommands: string[] = [];
-      spawnHook.impl = (command) => {
-        spawnedBareCommands.push(command);
+      const spawnedBareArgs: Array<readonly string[]> = [];
+      spawnHook.impl = (command, args) => {
+        const unwrapped = unwrapExpectedLinuxOomSpawn(command, args);
+        spawnedBareCommands.push(unwrapped.executable);
+        spawnedBareArgs.push(unwrapped.args);
         return makeFakeSpawnedAcpChild({ respondInitialize: true });
       };
       const doubaoBareEnvProvider = new DoubaoCliProvider();
@@ -456,6 +460,12 @@ describe('TraeCliProvider & DoubaoCliProvider', () => {
         expectedHostDoubao,
         isolatedStandaloneTrae,
         isolatedStandaloneTrae,
+      ]);
+      expect(spawnedBareArgs).toEqual([
+        ['acp', 'serve'],
+        ['acp', 'serve'],
+        ['acp', 'serve'],
+        ['acp', 'serve'],
       ]);
 
       // Windows bare overrides with and without extension resolve identically (never `.exe.exe`, honors `.cmd`):

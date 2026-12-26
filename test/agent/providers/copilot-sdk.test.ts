@@ -872,11 +872,14 @@ describe('CopilotSdkProvider', () => {
     await provider.disconnect();
 
     // Explicit existing binary path routes through RuntimeConnection.forSpawnedStdio.
+    const { expectExpectedLinuxOomWrapperPath } = await import('../../helpers/linux-oom-assertions.js');
     await provider.connect({ binaryPath: process.execPath });
-    expect(forSpawnedStdio).toHaveBeenCalledWith({ path: process.execPath });
+    const execPathLaunch = forSpawnedStdio.mock.calls[0]?.[0]?.path;
+    expectExpectedLinuxOomWrapperPath(execPathLaunch, process.execPath);
+    expect(forSpawnedStdio).toHaveBeenCalledWith({ path: execPathLaunch });
     expect(clientCtors[1]).toEqual({
       mode: 'coding-agent',
-      runtime: { kind: 'spawned-stdio', path: process.execPath },
+      runtime: { kind: 'spawned-stdio', path: execPathLaunch },
     });
     await provider.disconnect();
 
@@ -889,10 +892,12 @@ describe('CopilotSdkProvider', () => {
       await chmod(customCli, 0o755);
       process.env.COPILOT_CLI_PATH = customCli;
       await provider.connect({});
-      expect(forSpawnedStdio).toHaveBeenCalledWith({ path: customCli });
+      const customCliLaunch = forSpawnedStdio.mock.calls[1]?.[0]?.path;
+      expectExpectedLinuxOomWrapperPath(customCliLaunch, customCli);
+      expect(forSpawnedStdio).toHaveBeenCalledWith({ path: customCliLaunch });
       expect(clientCtors[2]).toEqual({
         mode: 'coding-agent',
-        runtime: { kind: 'spawned-stdio', path: customCli },
+        runtime: { kind: 'spawned-stdio', path: customCliLaunch },
       });
       await provider.disconnect();
     } finally {
@@ -1113,10 +1118,13 @@ describe('CopilotSdkProvider', () => {
       }) as unknown as typeof import('@microsoft/copilot-sdk');
 
       await provider.connect({});
-      expect(forSpawnedStdio).toHaveBeenCalledWith({ path: standaloneCli });
+      const { expectExpectedLinuxOomWrapperPath } = await import('../../helpers/linux-oom-assertions.js');
+      const standaloneLaunch = forSpawnedStdio.mock.calls[0]?.[0]?.path;
+      expectExpectedLinuxOomWrapperPath(standaloneLaunch, standaloneCli);
+      expect(forSpawnedStdio).toHaveBeenCalledWith({ path: standaloneLaunch });
       expect(clientCtors[0]).toEqual({
         mode: 'coding-agent',
-        runtime: { kind: 'spawned-stdio', path: standaloneCli },
+        runtime: { kind: 'spawned-stdio', path: standaloneLaunch },
       });
       await provider.disconnect();
     } finally {

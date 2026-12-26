@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DAEMON_USER_NOTICE_CODE } from '../../shared/daemon-user-notices.js';
 import { MuseCodeSdkProvider } from '../../src/agent/providers/muse-code-sdk.js';
+import { ClaudeCodeSdkProvider } from '../../src/agent/providers/claude-code-sdk.js';
+import * as localAuthContext from '../../src/agent/local-auth-context.js';
 import {
   DEFAULT_CLI_INSTALL_WAIT_MS,
   DEFAULT_FALLBACK_PROBE_TIMEOUT_MS,
@@ -418,6 +420,41 @@ describe('welcome-session-bootstrap', () => {
         ccSessionId: expect.stringMatching(/^[0-9a-f-]{36}$/i),
       }),
     );
+  });
+
+  it('uses real ClaudeCodeSdkProvider.listModels() for welcome selection when authenticated and skips when unauthenticated', async () => {
+    const provider = new ClaudeCodeSdkProvider();
+    const authSpy = vi.spyOn(localAuthContext, 'detectLocalAuthContext');
+    try {
+      authSpy.mockResolvedValue({
+        providerId: 'claude-code-sdk',
+        authenticated: true,
+        reusable: true,
+        source: 'local',
+      } as never);
+      const authedCandidate = await probeWelcomeSdkCandidate('claude-code-sdk', {
+        installedAgents: { 'claude-code-sdk': { installed: true, authenticated: true } },
+        ensureProviderConnected: async () => provider,
+      });
+      expect(authedCandidate).toEqual({
+        providerId: 'claude-code-sdk',
+        model: expect.any(String),
+      });
+
+      authSpy.mockResolvedValue({
+        providerId: 'claude-code-sdk',
+        authenticated: false,
+        reusable: false,
+        reason: 'missing_credentials',
+      } as never);
+      const unauthedCandidate = await probeWelcomeSdkCandidate('claude-code-sdk', {
+        installedAgents: { 'claude-code-sdk': { installed: true, authenticated: true } },
+        ensureProviderConnected: async () => provider,
+      });
+      expect(unauthedCandidate).toBeNull();
+    } finally {
+      authSpy.mockRestore();
+    }
   });
 
   it('falls back to OpenCode keyless free model and emits one privacy/provider daemon notice', async () => {

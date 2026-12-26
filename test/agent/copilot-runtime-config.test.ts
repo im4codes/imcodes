@@ -231,9 +231,15 @@ describe('getCopilotRuntimeConfig', () => {
         listModels: vi.fn().mockResolvedValue([]),
       }));
       await getCopilotRuntimeConfig(true);
-      expect(sdkMock.clientFactory).toHaveBeenCalledWith({
+      const { expectExpectedLinuxOomWrapperPath } = await import('../helpers/linux-oom-assertions.js');
+      const calledOpts = sdkMock.clientFactory.mock.calls[0]?.[0] as {
+        mode?: string;
+        runtime?: { kind?: string; path?: string };
+      } | undefined;
+      expectExpectedLinuxOomWrapperPath(calledOpts?.runtime?.path, customCli);
+      expect(calledOpts).toEqual({
         mode: 'coding-agent',
-        runtime: { kind: 'spawned-stdio', path: customCli },
+        runtime: { kind: 'spawned-stdio', path: calledOpts?.runtime?.path },
       });
     } finally {
       if (orig === undefined) delete process.env.COPILOT_CLI_PATH;

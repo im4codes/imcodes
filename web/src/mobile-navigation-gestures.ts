@@ -364,6 +364,7 @@ export interface TwoFingerSwipeTrackerOptions {
   readonly canTrack?: (target: EventTarget | null | undefined) => boolean;
   readonly shouldYieldTouchStart?: (event: TouchEventLike) => boolean;
   readonly onProgress?: (progress: MobileNavigationGestureProgress | null) => void;
+  readonly onCommit?: (trigger: MobileNavigationTrigger) => void;
   readonly onActiveChange?: (active: boolean) => void;
   readonly longPressMs?: number;
   readonly stillTolerancePx?: number;
@@ -421,6 +422,7 @@ export class TwoFingerSwipeTracker {
   private readonly canTrack: (target: EventTarget | null | undefined) => boolean;
   private readonly shouldYieldTouchStart?: (event: TouchEventLike) => boolean;
   private readonly onProgress?: (progress: MobileNavigationGestureProgress | null) => void;
+  private readonly onCommit?: (trigger: MobileNavigationTrigger) => void;
   private readonly onActiveChange?: (active: boolean) => void;
   private readonly longPressMs: number;
   private readonly stillTolerancePx: number;
@@ -439,6 +441,7 @@ export class TwoFingerSwipeTracker {
     this.canTrack = options.canTrack ?? (() => true);
     this.shouldYieldTouchStart = options.shouldYieldTouchStart;
     this.onProgress = options.onProgress;
+    this.onCommit = options.onCommit;
     this.onActiveChange = options.onActiveChange;
     this.longPressMs = options.longPressMs ?? MOBILE_LONG_PRESS_MS;
     this.stillTolerancePx = options.stillTolerancePx ?? MOBILE_LONG_PRESS_STILL_TOLERANCE_PX;
@@ -1105,6 +1108,7 @@ export class TwoFingerSwipeTracker {
         step: evaluation.step,
       };
       this.lastTrigger = trigger;
+      this.onCommit?.(trigger);
       this.reset();
       triggerHaptic('success', 18);
       return trigger;
@@ -1134,6 +1138,7 @@ export interface AttachMobileNavigationGesturesOptions {
   readonly isBlocked?: () => boolean;
   readonly shouldYieldTouchStart?: (event: TouchEventLike) => boolean;
   readonly onAction: (action: MobileNavigationAction, step: number) => void;
+  readonly onCommit?: (trigger: MobileNavigationTrigger) => void;
   readonly onProgress?: (progress: MobileNavigationGestureProgress | null) => void;
   readonly longPressMs?: number;
   readonly viewportWidth?: number;
@@ -1165,6 +1170,7 @@ export function attachMobileNavigationGestures(options: AttachMobileNavigationGe
     }),
     shouldYieldTouchStart: options.shouldYieldTouchStart,
     onProgress: options.onProgress,
+    onCommit: options.onCommit,
     onActiveChange: (active) => setMobileNavigationGestureActiveState(doc, active),
     longPressMs: options.longPressMs,
     viewportWidth: options.viewportWidth,

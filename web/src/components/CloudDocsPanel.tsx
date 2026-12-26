@@ -59,6 +59,7 @@ import { useCloudDocsZoomGuardRef } from '../hooks/useCloudDocsZoomGuardRef.js';
 import { isImeComposingKeyEvent } from '../ime-keyboard.js';
 import { prewarmOnlyOfficeComponents } from '../onlyoffice-preload.js';
 import { isMobileOnlyOfficeViewport } from '../onlyoffice-viewport.js';
+import { DeferredRetireSlot, useDeferredRetiringItems } from '../util/iframe-teardown.js';
 import type { CompanionAccountInfo } from '@shared/multi-account.js';
 import { enterprisePlugin } from '@enterprise';
 import { resolveEnterpriseAccountBadge } from '../enterprise/contract.js';
@@ -634,7 +635,41 @@ export function CloudDocsPanel({
   );
   const [previewMode, setPreviewMode] = useState<'view' | 'edit'>(previewInitialMode);
   const [officeControlsState, setOfficeControlsState] = useState<OfficePreviewEmbeddedControlsState | null>(null);
-  const officePreviewControlsRef = useRef<OfficePreviewControlsHandle | null>(null);
+  const activePreviewStageKeyRef = useRef<string | null>(null);
+  const previewStageBindingsRef = useRef<Map<string, {
+    controlsHandleRef: { current: OfficePreviewControlsHandle | null };
+    onModeChange: (nextMode: 'view' | 'edit') => void;
+    onEmbeddedControlsStateChange: (state: OfficePreviewEmbeddedControlsState | null) => void;
+    onOnlyOfficeOpened: (info: { mode: 'view' | 'edit' }) => void;
+  }>>(new Map());
+  const handleOnlyOfficeOpenedRef = useRef<(info: { mode: 'view' | 'edit' }) => void>(() => {});
+  const getActivePreviewControlsHandle = useCallback((): OfficePreviewControlsHandle | null => {
+    const activeKey = activePreviewStageKeyRef.current;
+    if (!activeKey) return null;
+    return previewStageBindingsRef.current.get(activeKey)?.controlsHandleRef.current ?? null;
+  }, []);
+  const getPreviewStageBinding = useCallback((stageKey: string) => {
+    let binding = previewStageBindingsRef.current.get(stageKey);
+    if (!binding) {
+      binding = {
+        controlsHandleRef: { current: null },
+        onModeChange: (nextMode) => {
+          if (activePreviewStageKeyRef.current !== stageKey) return;
+          setPreviewMode(nextMode);
+        },
+        onEmbeddedControlsStateChange: (state) => {
+          if (activePreviewStageKeyRef.current !== stageKey) return;
+          setOfficeControlsState(state);
+        },
+        onOnlyOfficeOpened: (info) => {
+          if (activePreviewStageKeyRef.current !== stageKey) return;
+          handleOnlyOfficeOpenedRef.current(info);
+        },
+      };
+      previewStageBindingsRef.current.set(stageKey, binding);
+    }
+    return binding;
+  }, []);
   const [previewMoreMenuOpen, setPreviewMoreMenuOpen] = useState(false);
   const previewMoreMenuWrapRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
@@ -3271,7 +3306,93 @@ export function CloudDocsPanel({
     );
   };
 
-  if (!isAccountScopeTransitionPending && previewTarget) {
+  const showPreview = !isAccountScopeTransitionPending && Boolean(previewTarget);
+  handleOnlyOfficeOpenedRef.current = handleOnlyOfficeOpened;
+  const activePreviewItems = showPreview && previewTarget
+    ? [{
+        key: previewTarget.kind === 'cloud_doc'
+          ? `${activePreviewRef.current.previewSeq}:${effectiveActiveAccountUserId ?? 'primary'}:cloud_doc:${previewTarget.id}`
+          : `${activePreviewRef.current.previewSeq}:${effectiveActiveAccountUserId ?? 'primary'}:server_file:${previewTarget.serverId}:${previewTarget.path}`,
+        target: previewTarget,
+      }]
+    : [];
+  const activeStageKey = activePreviewItems[0]?.key ?? null;
+  activePreviewStageKeyRef.current = activeStageKey;
+  const renderedPreviewStages = useDeferredRetiringItems(activePreviewItems, (item) => item.key);
+  const liveStageKeys = new Set(renderedPreviewStages.map((item) => item.key));
+  for (const key of Array.from(previewStageBindingsRef.current.keys())) {
+    if (!liveStageKeys.has(key)) {
+      previewStageBindingsRef.current.delete(key);
+    }
+  }
+  const previewStageNodes = renderedPreviewStages.map((item) => {
+    if (item.isRetiring) {
+      return (
+        <DeferredRetireSlot
+          key={item.key}
+          isRetiring={true}
+          onSettled={item.onSettled}
+          testId="cloud-docs-preview-retire-host"
+        >
+          {null}
+        </DeferredRetireSlot>
+      );
+    }
+    const target = item.value.target;
+    const stageBinding = getPreviewStageBinding(item.key);
+    return (
+      <DeferredRetireSlot
+        key={item.key}
+        isRetiring={false}
+        onSettled={item.onSettled}
+        testId="cloud-docs-preview-retire-host"
+      >
+        <div class="cloud-docs-preview-stage">
+          <Suspense fallback={<div class="cloud-docs-loading">…</div>}>
+            {target.kind === 'cloud_doc' ? (
+              <OfficePreview
+                key={`${effectiveActiveAccountUserId ?? 'primary'}:${target.id}`}
+                cloudDocId={target.id}
+                mimeType={target.mimeType}
+                path={target.name}
+                accountUserId={effectiveActiveAccountUserId}
+                readOnly={target.readOnly}
+                initialMode={previewInitialMode}
+                mode={previewMode}
+                onModeChange={stageBinding.onModeChange}
+                hideToolbarOnMobile={isMobileViewport}
+                onEmbeddedControlsStateChange={stageBinding.onEmbeddedControlsStateChange}
+                controlsHandleRef={stageBinding.controlsHandleRef}
+                onOnlyOfficeOpened={stageBinding.onOnlyOfficeOpened}
+              />
+            ) : (
+              <OfficePreview
+                key={`${effectiveActiveAccountUserId ?? 'primary'}:${target.serverId}:${target.path}`}
+                serverId={target.serverId}
+                sessionName={target.sessionName ?? undefined}
+                mimeType={target.mimeType}
+                path={target.path}
+                accountUserId={effectiveActiveAccountUserId}
+                readOnly={target.readOnly}
+                initialMode={previewInitialMode}
+                mode={previewMode}
+                onModeChange={stageBinding.onModeChange}
+                hideToolbarOnMobile={isMobileViewport}
+                onEmbeddedControlsStateChange={stageBinding.onEmbeddedControlsStateChange}
+                controlsHandleRef={stageBinding.controlsHandleRef}
+                onOnlyOfficeOpened={stageBinding.onOnlyOfficeOpened}
+              />
+            )}
+          </Suspense>
+        </div>
+      </DeferredRetireSlot>
+    );
+  });
+
+  let previewChromeNode = null;
+  let previewOverlaysNode = null;
+
+  if (showPreview && previewTarget) {
     const targetName = previewTarget.kind === 'cloud_doc' ? previewTarget.name : previewTarget.title;
     const canRenameInPreview = previewTarget.kind === 'cloud_doc' && !previewTarget.readOnly && previewTarget.isOwner;
     const canShareInPreview = previewTarget.kind === 'cloud_doc' && previewTarget.isOwner;
@@ -3289,8 +3410,8 @@ export function CloudDocsPanel({
       || officeControlsState,
     );
 
-    return (
-      <div ref={panelRootRef} class={`cloud-docs-panel${standalone ? ' is-standalone' : ''}`} data-testid="cloud-docs-panel">
+    previewChromeNode = (
+      <>
         <div
           class={`cloud-docs-preview-header${isMobileViewport ? ' is-mobile-unified' : ''}`}
           data-testid="cloud-docs-preview-header"
@@ -3435,7 +3556,7 @@ export function CloudDocsPanel({
                   aria-pressed={officeControlsState.isFullscreen}
                   onClick={() => {
                     setPreviewMoreMenuOpen(false);
-                    officePreviewControlsRef.current?.toggleFullscreen();
+                    getActivePreviewControlsHandle()?.toggleFullscreen();
                   }}
                 >
                   {officeControlsState.isFullscreen ? <FullscreenExitIcon /> : <FullscreenEnterIcon />}
@@ -3495,7 +3616,7 @@ export function CloudDocsPanel({
                             data-testid="cloud-docs-preview-download"
                             onClick={() => {
                               setPreviewMoreMenuOpen(false);
-                              officePreviewControlsRef.current?.triggerDownload?.();
+                              getActivePreviewControlsHandle()?.triggerDownload?.();
                             }}
                           >
                             <DownloadIcon />
@@ -3539,7 +3660,7 @@ export function CloudDocsPanel({
                           data-testid="cloud-docs-preview-local-fallback"
                           onClick={() => {
                             setPreviewMoreMenuOpen(false);
-                            officePreviewControlsRef.current?.fallbackLocal();
+                            getActivePreviewControlsHandle()?.fallbackLocal();
                           }}
                         >
                           <span>{t('office_preview.local_preview', 'Local Preview')}</span>
@@ -3553,7 +3674,7 @@ export function CloudDocsPanel({
                           data-testid="cloud-docs-preview-fullscreen"
                           onClick={() => {
                             setPreviewMoreMenuOpen(false);
-                            officePreviewControlsRef.current?.toggleFullscreen();
+                            getActivePreviewControlsHandle()?.toggleFullscreen();
                           }}
                         >
                           <span>
@@ -3658,44 +3779,11 @@ export function CloudDocsPanel({
             <button type="button" class="cloud-docs-link-btn" onClick={() => setError(null)}><CloseIcon /></button>
           </div>
         )}
-        <div class="cloud-docs-preview-stage">
-          <Suspense fallback={<div class="cloud-docs-loading">…</div>}>
-            {previewTarget.kind === 'cloud_doc' ? (
-              <OfficePreview
-                key={`${effectiveActiveAccountUserId ?? 'primary'}:${previewTarget.id}`}
-                cloudDocId={previewTarget.id}
-                mimeType={previewTarget.mimeType}
-                path={previewTarget.name}
-                accountUserId={effectiveActiveAccountUserId}
-                readOnly={previewTarget.readOnly}
-                initialMode={previewInitialMode}
-                mode={previewMode}
-                onModeChange={setPreviewMode}
-                hideToolbarOnMobile={isMobileViewport}
-                onEmbeddedControlsStateChange={setOfficeControlsState}
-                controlsHandleRef={officePreviewControlsRef}
-                onOnlyOfficeOpened={handleOnlyOfficeOpened}
-              />
-            ) : (
-              <OfficePreview
-                key={`${effectiveActiveAccountUserId ?? 'primary'}:${previewTarget.serverId}:${previewTarget.path}`}
-                serverId={previewTarget.serverId}
-                sessionName={previewTarget.sessionName ?? undefined}
-                mimeType={previewTarget.mimeType}
-                path={previewTarget.path}
-                accountUserId={effectiveActiveAccountUserId}
-                readOnly={previewTarget.readOnly}
-                initialMode={previewInitialMode}
-                mode={previewMode}
-                onModeChange={setPreviewMode}
-                hideToolbarOnMobile={isMobileViewport}
-                onEmbeddedControlsStateChange={setOfficeControlsState}
-                controlsHandleRef={officePreviewControlsRef}
-                onOnlyOfficeOpened={handleOnlyOfficeOpened}
-              />
-            )}
-          </Suspense>
-        </div>
+      </>
+    );
+
+    previewOverlaysNode = (
+      <>
         {mainChat && !standalone && (
           <CloudDocsMainChatFloat
             mainChat={mainChat}
@@ -3706,7 +3794,7 @@ export function CloudDocsPanel({
           />
         )}
         {renderShareModal()}
-      </div>
+      </>
     );
   }
 
@@ -3726,8 +3814,19 @@ export function CloudDocsPanel({
   const movingTargetHasValidSharedSelection = movingTarget?.kind === 'doc'
     || (Boolean(movingFolderTargetId) && movingSharedTargetFolders.some((f) => f.id === movingFolderTargetId));
 
+  if (showPreview && previewTarget) {
+    return (
+      <div ref={panelRootRef} class={`cloud-docs-panel${standalone ? ' is-standalone' : ''}`} data-testid="cloud-docs-panel">
+        {previewChromeNode}
+        {previewStageNodes}
+        {previewOverlaysNode}
+      </div>
+    );
+  }
+
   return (
     <div ref={panelRootRef} class={`cloud-docs-panel${standalone ? ' is-standalone' : ''}`} data-testid="cloud-docs-panel">
+      <>
       <div
         class={`cloud-docs-header${mobileSearchOpen ? ' is-mobile-search-open' : ''}`}
         data-testid="cloud-docs-header"
@@ -4952,9 +5051,12 @@ export function CloudDocsPanel({
           </div>
         )}
       </div>
-
+      </>
+      {previewStageNodes}
+      <>
       {!isAccountScopeTransitionPending && renderContextMenu()}
       {!isAccountScopeTransitionPending && renderShareModal()}
+      </>
     </div>
   );
 }

@@ -82,7 +82,7 @@ describe('ensureDefaultBuiltinSkills', () => {
       skills: Record<string, { version: number; seededAt: string }>;
     };
     expect(state.version).toBe(1);
-    expect(state.skills[BUILTIN_SKILL_NAMES.REMOTE_HOST_TOOLS]?.version).toBe(2);
+    expect(state.skills[BUILTIN_SKILL_NAMES.REMOTE_HOST_TOOLS]?.version).toBe(3);
     expect(state.skills[BUILTIN_SKILL_NAMES.EGO_BROWSER]?.version).toBe(1);
   });
 
@@ -263,6 +263,21 @@ describe('ensureDefaultBuiltinSkills', () => {
       'exec_remote',
       'collab_send',
       'send_im_message',
+      'imcodes machines',
+      'imcodes exec <nodeId> [--shell <shell>] [--timeout <ms>] [--json] (--stdin | -- <cmd>)',
+      'imcodes file send',
+      'imcodes file fetch',
+      'imcodes port-forward open',
+      'imcodes rcu <nodeId> <tool>',
+      'shell_session1 (--stdin | -- <cmd>)',
+      'imcodes computer-use',
+      '$IMCODES_BIN',
+      'from imcodes import Imcodes',
+      '$IMCODES_PYTHON_SDK',
+      'with im.port_forward(...)',
+      'exec_many(...)',
+      'imcodes/sdk',
+      '$IMCODES_TS_SDK',
       'browser_batch',
       'returnSnapshotAfter: true',
       'action_batch',
@@ -273,6 +288,8 @@ describe('ensureDefaultBuiltinSkills', () => {
     }
     expect(remoteRaw).not.toContain('win32');
     expect(remoteRaw).not.toContain('darwin');
+    expect(remoteRaw).not.toContain('[--stdin] -- <cmd>');
+    expect(remoteRaw).not.toContain('[--stdin] [--json] -- <cmd>');
     expect(remoteRaw).toMatch(/never.*silently download/i);
     expect(remoteRaw).toContain('UAC');
     expect(remoteRaw).toContain('Gatekeeper');
@@ -378,7 +395,7 @@ describe('ensureDefaultBuiltinSkills', () => {
     const backfilledState = JSON.parse(readFileSync(join(backfillBox.stateDir, SEEDED_DEFAULT_SKILLS_FILENAME), 'utf8')) as {
       skills: Record<string, { version: number }>;
     };
-    expect(backfilledState.skills[BUILTIN_SKILL_NAMES.REMOTE_HOST_TOOLS]?.version).toBe(2);
+    expect(backfilledState.skills[BUILTIN_SKILL_NAMES.REMOTE_HOST_TOOLS]?.version).toBe(3);
     expect(backfilledState.skills[BUILTIN_SKILL_NAMES.EGO_BROWSER]).toBeUndefined();
     expect(readFileSync(skillPath(backfillBox.homeDir, BUILTIN_SKILL_NAMES.EGO_BROWSER), 'utf8')).toBe(customEgo);
 

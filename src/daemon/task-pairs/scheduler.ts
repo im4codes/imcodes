@@ -1,4 +1,11 @@
-import { isTaskPairSuspended, taskPairHoldsExecutionSlot, TASK_PAIR_DEPENDENCY_FAILURE_REASON, TASK_PAIR_RESUME_REASON } from '../../../shared/task-pair-suspension.js';
+import {
+  isTaskPairSuspended,
+  taskPairHoldsExecutionSlot,
+  TASK_PAIR_DEPENDENCY_BLOCKED_REASON,
+  TASK_PAIR_DEPENDENCY_FAILURE_REASON,
+  TASK_PAIR_RESUME_REASON,
+  type TaskPairScheduling,
+} from '../../../shared/task-pair-suspension.js';
 /**
  * Daemon-owned automation for task pairs: the pair heartbeat (D6), automatic
  * auditor replacement (D6.5), executor escalation (D6.5a), and the
@@ -52,6 +59,8 @@ import {
 } from '../../../shared/task-pair.js';
 import { TaskPairWriteConflictError, getTaskPairStore, type StoredTaskPair, type TaskPairLiveness } from './store.js';
 import { emitSchedulingTimelineEvent } from './suspension.js';
+import { resolveDependencyBase } from './dependency-base.js';
+import { queuedWorktreeNeedsBaseReverify, taskPairProjectRoot } from './workspace.js';
 import { taskPairDecisionRevision, isTaskPairMissingExplanation, taskPairMissingExplanationKey } from './decision-context.js';
 import { isPairsEngineProject, projectBrainSession, projectOfSession, resolveTaskPairMaxConcurrency } from './engine.js';
 import { getCachedNonDeveloperMode } from '../supervisor-defaults-cache.js';
@@ -348,6 +357,55 @@ export class TaskPairAutomation implements TaskPairScheduler {
     return taskPairHoldsExecutionSlot(stored.state, (name) => this.#liveBusy(name));
   }
 
+  async #notifyBaseConflict(input: {
+    project: string;
+    taskId: string;
+    brain: string;
+    expectedScheduling: TaskPairScheduling | undefined;
+    detail: string;
+    dedupeScope: string;
+    requireDependsOn: boolean;
+    messagePrefix: string;
+  }): Promise<void> {
+    const { project, taskId, brain, expectedScheduling, detail, dedupeScope, requireDependsOn, messagePrefix } = input;
+    if (expectedScheduling?.baseConflictNotified || (expectedScheduling?.baseConflictRetryAt ?? 0) > this.#now()) return;
+    const store = getTaskPairStore();
+    const baseEpoch = expectedScheduling?.epoch ?? 0;
+    const nextSched: TaskPairScheduling = expectedScheduling
+      ? { ...expectedScheduling, baseConflictNotified: true, baseConflictRetryAt: undefined }
+      : { epoch: 0, manual: false, dependsOn: [], since: this.#now(), writer: 'daemon', baseConflictNotified: true };
+    const saved = store.patchScheduling(project, taskId, expectedScheduling, nextSched, this.#now());
+    if (!saved) return;
+    let notifyResult: Awaited<ReturnType<typeof sendTaskPairMessage>> = 'failed';
+    try {
+      notifyResult = await sendTaskPairMessage(
+        brain,
+        taskId,
+        TASK_PAIR_DEPENDENCY_BLOCKED_REASON,
+        `${messagePrefix} ${taskId}: ${detail}`,
+        dedupeScope,
+      );
+    } catch {
+      notifyResult = 'failed';
+    }
+    if (notifyResult !== 'sent' && notifyResult !== 'queued' && notifyResult !== 'skipped_pending') {
+      const latest = store.getPair(project, taskId)?.state.scheduling;
+      if (latest && latest.epoch === baseEpoch && latest.baseConflictNotified && (!requireDependsOn || latest.dependsOn.length > 0)) {
+        store.patchScheduling(
+          project,
+          taskId,
+          latest,
+          {
+            ...latest,
+            baseConflictNotified: undefined,
+            baseConflictRetryAt: this.#now() + TASK_PAIR_BOTH_IDLE_CHECK_INTERVAL_MS,
+          },
+          this.#now(),
+        );
+      }
+    }
+  }
+
   async #reconcileSuspensionsOnce(): Promise<void> {
     const store = getTaskPairStore();
     const queues = new Set<string>();
@@ -370,7 +428,39 @@ export class TaskPairAutomation implements TaskPairScheduler {
         }
         // PASS is not completion: only the Brain's accepted DONE unlocks work.
         if (deps.every((dep) => dep?.state.status === 'done')) {
-          const next = { ...s, dependsOn: [], resumePending: !s.manual, admitted: false, ...(!s.manual ? { note: undefined } : {}) };
+          const presentDeps = deps.filter((dep): dep is StoredTaskPair => Boolean(dep));
+          const requireSingleBase = stored.state.workspaceKind !== 'dir'
+            && stored.state.workspaceKind !== TASK_PAIR_WORKSPACE_NONE
+            && !stored.state.requestedBaseCommit;
+          const resolution = await resolveDependencyBase({
+            projectRoot: taskPairProjectRoot(stored.state),
+            deps: presentDeps,
+            requireSingleBase,
+          });
+          if (!resolution.ok) {
+            await this.#notifyBaseConflict({
+              project: stored.project,
+              taskId: stored.state.taskId,
+              brain: stored.state.brain,
+              expectedScheduling: s,
+              detail: `${resolution.detail}. ${stored.state.taskId} remains waiting instead of branching from an older HEAD. Integrate or pass an explicit baseCommit to proceed.`,
+              dedupeScope: `epoch-${s.epoch}-base-conflict`,
+              requireDependsOn: true,
+              messagePrefix: 'Cannot auto-stack worktree for',
+            });
+            continue;
+          }
+          const next = {
+            ...s,
+            dependsOn: [],
+            resumePending: !s.manual,
+            admitted: false,
+            baseConflictNotified: undefined,
+            baseConflictRetryAt: undefined,
+            ...(resolution.base ? { resolvedDependencyBase: resolution.base } : { resolvedDependencyBase: undefined }),
+            ...(resolution.sources.length > 0 ? { resolvedDependencySources: resolution.sources } : { resolvedDependencySources: undefined }),
+            ...(!s.manual ? { note: undefined } : {}),
+          };
           const saved = store.patchScheduling(stored.project, stored.state.taskId, s, next, this.#now());
           if (!saved) continue;
           stored = saved; s = next;
@@ -2575,7 +2665,7 @@ export class TaskPairAutomation implements TaskPairScheduler {
       // retrying cleanly on failure) without ever exposing a working-without-
       // workspace state.
       const needsAsyncWorkspace = pair.workspaceKind !== TASK_PAIR_WORKSPACE_NONE
-        && (!pair.workspace || pair.workspace.status !== 'active');
+        && (!pair.workspace || pair.workspace.status !== 'active' || queuedWorktreeNeedsBaseReverify(pair));
       let prepared: Awaited<ReturnType<typeof taskPairService.prepareWorkspace>> = { ok: true, workspace: pair.workspace };
       if (needsAsyncWorkspace) {
         prepared = await taskPairService.prepareWorkspace(project, pair.taskId, { executor, auditor });
@@ -2583,6 +2673,22 @@ export class TaskPairAutomation implements TaskPairScheduler {
           const detail = `workspace preparation failed: ${prepared.detail}`;
           this.#flagQuiet(project, pair.taskId, 'waiting_for_capacity', detail);
           this.#logQueueSkip(project, pair, detail);
+          if (prepared.dependencyBlocked) {
+            const latestPair = store.getPair(project, pair.taskId)?.state;
+            if (latestPair) {
+              const baseEpoch = latestPair.scheduling?.epoch ?? 0;
+              await this.#notifyBaseConflict({
+                project,
+                taskId: pair.taskId,
+                brain: latestPair.brain,
+                expectedScheduling: latestPair.scheduling,
+                detail: `${prepared.detail}. ${pair.taskId} remains queued instead of branching from an older HEAD.`,
+                dedupeScope: `epoch-${baseEpoch}-provision-base-conflict`,
+                requireDependsOn: false,
+                messagePrefix: 'Cannot provision stacked worktree for',
+              });
+            }
+          }
           continue;
         }
         const afterPrepare = store.getPair(project, pair.taskId);
@@ -2604,6 +2710,7 @@ export class TaskPairAutomation implements TaskPairScheduler {
         now: this.#now(),
         eventId: `queue:${project}:${pair.taskId}:dispatch:${this.#now()}`,
         ...(prepared.workspace ? { preparedWorkspace: prepared.workspace } : {}),
+        ...(prepared.dependencyUpdate ? { preparedDependencyUpdate: prepared.dependencyUpdate } : {}),
       });
       const dispatchedStored = this.#healStaleCapacityFlags(project, pair.taskId) ?? store.getPair(project, pair.taskId);
       const dispatched = dispatchedStored?.state;

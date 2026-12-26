@@ -470,6 +470,120 @@ function watchReceiptsFromQueue(state: TransportQueueReducerState): WatchQueueRe
   return receipts.length > 0 ? receipts : undefined;
 }
 
+function hasQueueFields(row: WatchSessionRow): boolean {
+  return 'queueEpoch' in row
+    || 'queueAuthorityId' in row
+    || 'transportPendingMessageVersion' in row
+    || 'transportPendingMessageEntries' in row
+    || 'failedMessageEntries' in row
+    || 'transportQueueReceipts' in row
+    || 'commandReceipts' in row;
+}
+
+function sameOptionalProp<T>(a: T, b: T, key: keyof T): boolean {
+  const va = a[key];
+  const vb = b[key];
+  if (va !== vb) return false;
+  return va !== undefined || (key in (a as object)) === (key in (b as object));
+}
+
+function sameWatchQueueEntries(
+  a?: readonly WatchQueueEntry[],
+  b?: readonly WatchQueueEntry[],
+  hasA?: boolean,
+  hasB?: boolean,
+): boolean {
+  if (a === b) return a !== undefined || hasA === hasB;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const ea = a[i]!;
+    const eb = b[i]!;
+    if (
+      ea.clientMessageId !== eb.clientMessageId
+      || ea.text !== eb.text
+      || ea.status !== eb.status
+      || ea.commandId !== eb.commandId
+      || (ea.commandId === undefined && ('commandId' in ea) !== ('commandId' in eb))
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function sameWatchQueueReceipts(
+  a?: readonly WatchQueueReceipt[],
+  b?: readonly WatchQueueReceipt[],
+  hasA?: boolean,
+  hasB?: boolean,
+): boolean {
+  if (a === b) return a !== undefined || hasA === hasB;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const ra = a[i]!;
+    const rb = b[i]!;
+    if (
+      ra.commandId !== rb.commandId
+      || ra.status !== rb.status
+      || ra.reason !== rb.reason
+      || (ra.reason === undefined && ('reason' in ra) !== ('reason' in rb))
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function sameWatchSessionRow(a: WatchSessionRow, b: WatchSessionRow): boolean {
+  if (a === b) return true;
+  if (
+    a.serverId !== b.serverId
+    || a.sessionName !== b.sessionName
+    || a.title !== b.title
+    || a.state !== b.state
+    || a.agentBadge !== b.agentBadge
+    || a.isSubSession !== b.isSubSession
+    || !sameOptionalProp(a, b, 'parentTitle')
+    || !sameOptionalProp(a, b, 'parentSessionName')
+    || !sameOptionalProp(a, b, 'activeModel')
+    || !sameOptionalProp(a, b, 'requestedModel')
+    || !sameOptionalProp(a, b, 'isPinned')
+    || !sameOptionalProp(a, b, 'previewText')
+    || !sameOptionalProp(a, b, 'previewUpdatedAt')
+    || !sameOptionalProp(a, b, 'isAiSummary')
+    || !sameOptionalProp(a, b, 'aiSummarySourceUpdatedAt')
+    || !sameOptionalProp(a, b, 'queueEpoch')
+    || !sameOptionalProp(a, b, 'queueAuthorityId')
+    || !sameOptionalProp(a, b, 'transportPendingMessageVersion')
+  ) {
+    return false;
+  }
+  return sameWatchQueueEntries(
+    a.transportPendingMessageEntries,
+    b.transportPendingMessageEntries,
+    'transportPendingMessageEntries' in a,
+    'transportPendingMessageEntries' in b,
+  )
+    && sameWatchQueueEntries(
+      a.failedMessageEntries,
+      b.failedMessageEntries,
+      'failedMessageEntries' in a,
+      'failedMessageEntries' in b,
+    )
+    && sameWatchQueueReceipts(
+      a.transportQueueReceipts,
+      b.transportQueueReceipts,
+      'transportQueueReceipts' in a,
+      'transportQueueReceipts' in b,
+    )
+    && sameWatchQueueReceipts(
+      a.commandReceipts,
+      b.commandReceipts,
+      'commandReceipts' in a,
+      'commandReceipts' in b,
+    );
+}
+
 function withoutQueueFields(row: WatchSessionRow): WatchSessionRow {
   const next = { ...row };
   delete next.queueEpoch;
@@ -521,6 +635,56 @@ function taskWatchSortRank(task: GlobalTaskSummaryRow): number {
   }
 }
 
+const BASE_COLLATOR: Intl.Collator | null =
+  typeof Intl !== 'undefined' && typeof Intl.Collator === 'function'
+    ? new Intl.Collator(undefined, { sensitivity: 'base' })
+    : null;
+
+function compareTextBase(a: string, b: string): number {
+  if (BASE_COLLATOR) return BASE_COLLATOR.compare(a, b);
+  const al = a.toLowerCase();
+  const bl = b.toLowerCase();
+  return al < bl ? -1 : al > bl ? 1 : 0;
+}
+
+function shallowEqualRecord(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+  const left = a as Record<string, unknown>;
+  const right = b as Record<string, unknown>;
+  const leftKeys = Object.keys(left);
+  if (leftKeys.length !== Object.keys(right).length) return false;
+  for (const key of leftKeys) {
+    if (!(key in right) || left[key] !== right[key]) return false;
+  }
+  return true;
+}
+
+function sameServerRows(a: readonly WatchServerRow[], b: readonly WatchServerRow[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (!shallowEqualRecord(a[i], b[i])) return false;
+  }
+  return true;
+}
+
+function sameSessionMaps(a: ReadonlyMap<string, WatchSessionRow>, b: ReadonlyMap<string, WatchSessionRow>): boolean {
+  if (a.size !== b.size) return false;
+  for (const [key, rowA] of a) {
+    const rowB = b.get(key);
+    if (!rowB || !sameWatchSessionRow(rowA, rowB)) return false;
+  }
+  return true;
+}
+
+function sameParentMaps(a: ReadonlyMap<string, string | null>, b: ReadonlyMap<string, string | null>): boolean {
+  if (a.size !== b.size) return false;
+  for (const [key, valA] of a) {
+    if (!b.has(key) || b.get(key) !== valA) return false;
+  }
+  return true;
+}
+
 export class WatchProjectionStore {
   private readonly debounceMs: number;
   private readonly now: () => number;
@@ -547,6 +711,8 @@ export class WatchProjectionStore {
   private proUnlockEpoch = 0;
   private locale = 'en';
   private servers: WatchServerRow[] = [];
+  private prefListCache = new Map<string, { raw: string | null; list: string[]; set: Set<string>; index: Map<string, number> }>();
+  private lastSyncedPrefSignature: string | null = null;
   private globalTasks: GlobalTaskSummaryRow[] = [];
   private latestBrainTexts: Record<string, GlobalTaskBrainTextEvent> = {};
   private sessionsByName = new Map<string, WatchSessionRow>();
@@ -802,12 +968,22 @@ export class WatchProjectionStore {
     this.maybePush();
   }
 
+  private getCurrentPrefSignature(): string {
+    const orderRaw = this.readCachedPrefEntry('rcc_sync_tab_order').raw;
+    const pinnedRaw = this.readCachedPrefEntry('rcc_sync_tab_pinned').raw;
+    return `${orderRaw === null ? 'N' : `S${orderRaw.length}:${orderRaw}`}|${pinnedRaw === null ? 'N' : `S${pinnedRaw.length}:${pinnedRaw}`}`;
+  }
+
   setServers(servers: WatchServerRow[]): void {
     const dedup = new Map<string, WatchServerRow>();
     for (const server of servers) {
       dedup.set(server.id, { ...server });
     }
-    this.servers = [...dedup.values()];
+    const nextServers = [...dedup.values()];
+    const prefSignature = this.getCurrentPrefSignature();
+    if (sameServerRows(this.servers, nextServers) && this.lastSyncedPrefSignature === prefSignature) return;
+    this.servers = nextServers;
+    this.lastSyncedPrefSignature = prefSignature;
     this.maybePush();
   }
 
@@ -822,6 +998,7 @@ export class WatchProjectionStore {
     this.snapshotStatus = status;
     if (status === 'switching') {
       this.clearSessionProjectionMaps();
+      this.lastSyncedPrefSignature = null;
       this.generatedAt = 0;
       this.notifyLiveActivityHints();
       this.refreshSessionSummariesAndNotify();
@@ -846,6 +1023,7 @@ export class WatchProjectionStore {
     this.aiSummaryCooldownAt.clear();
     this.abortAiSummaryEnrichment();
     this.clearSessionProjectionMaps();
+    this.lastSyncedPrefSignature = null;
     this.snapshotStatus = 'stale';
     this.generatedAt = 0;
     this.notifyLiveActivityHints();
@@ -884,8 +1062,14 @@ export class WatchProjectionStore {
   }
 
   updateFromSessionListWithSubs(server: WatchServerRow, sessions: WatchSessionInput[], subs: WatchSubSessionInput[]): void {
+    const prevServers = this.servers;
+    const prevServerId = this.currentServerId;
+    const prevStatus = this.snapshotStatus;
+    const prevSessions = this.sessionsByName;
+    const prevParents = this.parentSessionByName;
     this.upsertServer(server);
     this.currentServerId = server.id;
+    const serverChanged = prevServerId !== server.id || !sameServerRows(prevServers, this.servers);
 
     const nextSessions = new Map<string, WatchSessionRow>();
     const nextParents = new Map<string, string | null>();
@@ -901,7 +1085,7 @@ export class WatchProjectionStore {
       } else {
         this.incognitoSessions.delete(raw.name);
       }
-      this.applyQueueEventFromRecord(raw.name, raw as unknown as Record<string, unknown>, 'watch-session-list');
+      this.applyQueueEventFromRecord(raw.name, raw as unknown as Record<string, unknown>, 'watch-session-list', false);
       const row = this.buildSessionRow(server.id, raw);
       nextParents.set(row.sessionName, raw.parentSession ?? null);
       const preview = this.previewBySession.get(row.sessionName);
@@ -915,7 +1099,7 @@ export class WatchProjectionStore {
 
     // Sub-sessions from app state (daemon filters them from session_list)
     for (const sub of subs) {
-      this.applyQueueEventFromRecord(sub.sessionName, sub as unknown as Record<string, unknown>, 'watch-subsession-list');
+      this.applyQueueEventFromRecord(sub.sessionName, sub as unknown as Record<string, unknown>, 'watch-subsession-list', false);
       const row = this.buildSubSessionRow(server.id, sub);
       nextParents.set(row.sessionName, sub.parentSession ?? null);
       const preview = this.previewBySession.get(row.sessionName);
@@ -929,9 +1113,21 @@ export class WatchProjectionStore {
     this.sessionsByName = nextSessions;
     this.parentSessionByName = nextParents;
     this.resolveParentTitles();
-    if (this.pruneCaches(nextSessions)) hintsChanged = true;
+    const prunedChanged = this.pruneCaches(nextSessions);
+    if (prunedChanged) hintsChanged = true;
     this.snapshotStatus = 'fresh';
     if (hintsChanged) this.notifyLiveActivityHints();
+    const prefSignature = this.getCurrentPrefSignature();
+    const prefChanged = this.lastSyncedPrefSignature !== prefSignature;
+    const sessionsUnchanged = !serverChanged
+      && !prefChanged
+      && prevStatus === 'fresh'
+      && !hintsChanged
+      && this.generatedAt !== 0
+      && sameSessionMaps(prevSessions, this.sessionsByName)
+      && sameParentMaps(prevParents, this.parentSessionByName);
+    if (sessionsUnchanged) return;
+    this.lastSyncedPrefSignature = prefSignature;
     this.refreshSessionSummariesAndNotify();
     this.enqueueAiSummaryEnrichment();
     this.maybePush(this.generatedAt === 0);
@@ -1410,25 +1606,44 @@ export class WatchProjectionStore {
     return this.withQueueProjection(row);
   }
 
-  private buildSessions(): WatchSessionRow[] {
-    const readPrefList = (key: string): string[] => {
+  private readCachedPrefEntry(key: string): { raw: string | null; list: string[]; set: Set<string>; index: Map<string, number> } {
+    let raw: string | null = null;
+    try {
+      raw = localStorage.getItem(key);
+    } catch {
+      raw = null;
+    }
+    const cached = this.prefListCache.get(key);
+    if (cached && cached.raw === raw) {
+      return cached;
+    }
+    let list: string[] = [];
+    if (raw) {
       try {
-        const raw = localStorage.getItem(key);
-        const parsed = raw ? JSON.parse(raw) as unknown : null;
-        const list = Array.isArray(parsed)
+        const parsed = JSON.parse(raw) as unknown;
+        const rawList = Array.isArray(parsed)
           ? parsed
           : parsed && typeof parsed === 'object' && Array.isArray((parsed as { v?: unknown }).v)
             ? (parsed as { v: unknown[] }).v
             : [];
-        return list.filter((item): item is string => typeof item === 'string' && item.length > 0);
+        list = rawList.filter((item): item is string => typeof item === 'string' && item.length > 0);
       } catch {
-        return [];
+        list = [];
       }
+    }
+    const entry = {
+      raw,
+      list,
+      set: new Set(list),
+      index: new Map(list.map((name, idx) => [name, idx])),
     };
+    this.prefListCache.set(key, entry);
+    return entry;
+  }
 
-    const tabOrder = readPrefList('rcc_sync_tab_order');
-    const pinnedSet = new Set(readPrefList('rcc_sync_tab_pinned'));
-    const orderIndex = new Map(tabOrder.map((name, index) => [name, index]));
+  private buildSessions(): WatchSessionRow[] {
+    const orderIndex = this.readCachedPrefEntry('rcc_sync_tab_order').index;
+    const pinnedSet = this.readCachedPrefEntry('rcc_sync_tab_pinned').set;
 
     return [...this.sessionsByName.values()]
       .map((row) => ({ ...row, isPinned: pinnedSet.has(row.sessionName) || undefined }))
@@ -1444,9 +1659,9 @@ export class WatchProjectionStore {
 
         const priorityDiff = STATE_PRIORITY[a.state] - STATE_PRIORITY[b.state];
         if (priorityDiff !== 0) return priorityDiff;
-        const titleDiff = a.title.localeCompare(b.title, undefined, { sensitivity: 'base' });
+        const titleDiff = compareTextBase(a.title, b.title);
         if (titleDiff !== 0) return titleDiff;
-        return a.sessionName.localeCompare(b.sessionName, undefined, { sensitivity: 'base' });
+        return compareTextBase(a.sessionName, b.sessionName);
       })
       .map((row) => this.withSessionAiSummary(row));
   }
@@ -1867,7 +2082,12 @@ export class WatchProjectionStore {
     return this.updateRowQueueProjection(event.sessionId);
   }
 
-  private applyQueueEventFromRecord(sessionName: string, value: Record<string, unknown>, source: string): boolean {
+  private applyQueueEventFromRecord(
+    sessionName: string,
+    value: Record<string, unknown>,
+    source: string,
+    projectRow = true,
+  ): boolean {
     const recordGeneration = normalizeActivityGeneration(value.activityGeneration as ActivityGenerationLike);
     const currentGeneration = this.activityGenerationBySession.get(sessionName);
     if (isOlderActivityGeneration(value.activityGeneration as ActivityGenerationLike, currentGeneration)) return false;
@@ -1884,7 +2104,7 @@ export class WatchProjectionStore {
       settledIds,
     );
     this.queueStateBySession.set(sessionName, withSettled);
-    return this.updateRowQueueProjection(sessionName);
+    return projectRow ? this.updateRowQueueProjection(sessionName) : true;
   }
 
   private applyQueueEvent(event: QueueEvent): boolean {
@@ -1949,6 +2169,9 @@ export class WatchProjectionStore {
   private withQueueProjection(row: WatchSessionRow): WatchSessionRow {
     const queueState = this.queueStateBySession.get(row.sessionName);
     const commandReceipts = this.commandReceiptsBySession.get(row.sessionName);
+    if (!queueState && (!commandReceipts || commandReceipts.size === 0)) {
+      return hasQueueFields(row) ? withoutQueueFields(row) : row;
+    }
     const queueReceipts = queueState ? watchReceiptsFromQueue(queueState) : undefined;
     const baseRow: WatchSessionRow = {
       ...withoutQueueFields(row),
@@ -1977,8 +2200,19 @@ export class WatchProjectionStore {
     const row = this.sessionsByName.get(sessionName);
     if (!row) return false;
     const baseState = this.baseStateBySession.get(sessionName) ?? row.state;
-    const nextRow = this.withQueueProjection({ ...row, state: this.effectiveStateForSession(sessionName, baseState) });
-    if (JSON.stringify(row) === JSON.stringify(nextRow)) return false;
+    const effectiveState = this.effectiveStateForSession(sessionName, baseState);
+    const queueState = this.queueStateBySession.get(sessionName);
+    const commandReceipts = this.commandReceiptsBySession.get(sessionName);
+    if (
+      !queueState
+      && (!commandReceipts || commandReceipts.size === 0)
+      && !hasQueueFields(row)
+      && effectiveState === row.state
+    ) {
+      return false;
+    }
+    const nextRow = this.withQueueProjection(row.state === effectiveState ? row : { ...row, state: effectiveState });
+    if (sameWatchSessionRow(row, nextRow)) return false;
     this.sessionsByName.set(sessionName, nextRow);
     this.maybePush();
     return true;

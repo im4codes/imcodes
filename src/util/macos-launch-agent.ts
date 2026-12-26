@@ -35,13 +35,102 @@ function readLaunchAgentXml(path: string): string {
   return execFileSync('/usr/bin/plutil', ['-convert', 'xml1', '-o', '-', path], { encoding: 'utf8', timeout: 3000 });
 }
 
-/** Identify an existing enrolled launch agent before editing or restarting it.
+function extractPlistStringValue(xml: string, key: string): string | undefined {
+  return new RegExp('<key>\\s*' + key + '\\s*</key>\\s*<string>([^<]*)</string>').exec(xml)?.[1]
+    ?.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&');
+}
+
+/**
+ * Inspect top-level keys of the plist root `<dict>` only, skipping XML comments
+ * and processing instructions so `<!-- </dict> -->` or commented-out keys never
+ * confuse depth tracking or key detection.
+ */
+function inspectRootPlistDict(xml: string): {
+  closingIndex: number;
+  keys: Map<string, string>;
+} | null {
+  const tokenRe = /<!--[\s\S]*?-->|<\?[\s\S]*?\?>|<!DOCTYPE[\s\S]*?>|<dict\s*\/>|<dict\b[^>]*>|<\/dict>|<key>([\s\S]*?)<\/key>|<true\s*\/>|<false\s*\/>|<string>[\s\S]*?<\/string>|<integer>[\s\S]*?<\/integer>|<real>[\s\S]*?<\/real>|<array\b[^>]*>|<\/array>|<array\s*\/>/gu;
+  let depth = 0;
+  let rootOpened = false;
+  let pendingKey: string | undefined;
+  const keys = new Map<string, string>();
+  let match: RegExpExecArray | null;
+  while ((match = tokenRe.exec(xml)) !== null) {
+    const token = match[0];
+    if (token.startsWith('<!--') || token.startsWith('<?') || token.startsWith('<!DOCTYPE')) {
+      continue;
+    }
+    if (token === '<dict/>' || /^<dict\s*\/>$/u.test(token)) {
+      if (depth === 1 && pendingKey !== undefined) {
+        keys.set(pendingKey, 'dict');
+        pendingKey = undefined;
+      }
+      continue;
+    }
+    if (/^<dict\b/u.test(token)) {
+      if (depth === 1 && pendingKey !== undefined) {
+        keys.set(pendingKey, 'dict');
+        pendingKey = undefined;
+      }
+      depth++;
+      rootOpened = true;
+      continue;
+    }
+    if (token === '</dict>') {
+      if (depth === 1 && rootOpened) {
+        return { closingIndex: match.index, keys };
+      }
+      if (depth > 0) depth--;
+      continue;
+    }
+    if (depth !== 1) continue;
+    if (token.startsWith('<key>')) {
+      pendingKey = match[1]!.trim();
+    } else if (pendingKey !== undefined) {
+      keys.set(pendingKey, token);
+      pendingKey = undefined;
+    }
+  }
+  return null;
+}
+
+function stripXmlComments(xml: string): string {
+  return xml.replace(/<!--[\s\S]*?-->/gu, '');
+}
+
+function isManagedMacosLaunchAgentXml(xml: string, expectedLabel?: string): boolean {
+  const uncommented = stripXmlComments(xml);
+  const rootDict = inspectRootPlistDict(uncommented);
+  if (!rootDict) return false;
+  const label = extractPlistStringValue(uncommented, 'Label');
+  if (!label) return false;
+  if (expectedLabel !== undefined) {
+    if (label !== expectedLabel) return false;
+  } else if (label !== 'cc.imcodes.daemon' && label !== 'imcodes.daemon' && !label.startsWith('imcodes.daemon.')) {
+    return false;
+  }
+  const disabledValue = rootDict.keys.get('Disabled');
+  if (disabledValue !== undefined && /^<true\s*\/>$/u.test(disabledValue)) return false;
+  const args = parsePlistProgramArguments(uncommented);
+  if (!args || args.length < 3) return false;
+  const configuredProgram = extractPlistStringValue(uncommented, 'Program');
+  if (configuredProgram && configuredProgram !== args[0]) return false;
+  const script = basename(args[0]!) === basename(MACOS_DAEMON_LAUNCH.PREFLIGHT_RELATIVE);
+  const node = /^node([0-9._-].*)?$/.test(basename(args[0]!)) && readHead(args[0]!) !== '#!';
+  const target = realOrSelf(script ? args[0]! : args[1]!);
+  if ((!script && !node) || !/\/(?:imcodes|daemon-runtime\/(?:current|releases\/[^/]+)\/package)\/(?:dist\/src\/index\.js|bin\/imcodes-launch\.(?:mjs|sh))$/.test(target)) return false;
+  return args[script ? 1 : 2] === 'start' && args.includes('--foreground');
+}
+
+/**
+ * Identify an existing enrolled launch agent before editing or restarting it.
  * A matching label alone (including a registered job with a missing plist) is
  * not ownership evidence. Never reconstruct a deleted plist from that label.
  */
 export function selectManagedMacosLaunchAgent(input: {
   home: string;
   stateDir: string;
+  labels?: readonly string[];
   registered?: (label: string, path: string) => boolean;
 }): string | undefined {
   const { home, stateDir } = input;
@@ -49,7 +138,7 @@ export function selectManagedMacosLaunchAgent(input: {
     HOME: home, IMCODES_DEFAULT_HOME: home, IMCODES_HOME: stateDir,
   });
   const dir = join(home, 'Library', 'LaunchAgents');
-  const labels = [service.launchAgentLabel, ...(!service.scoped ? ['cc.imcodes.daemon'] : [])];
+  const labels = input.labels ?? [service.launchAgentLabel, ...(!service.scoped ? ['cc.imcodes.daemon'] : [])];
   const registered = input.registered ?? ((label: string, path: string) => {
     // Only ask the real account's manager; isolated fixture homes never use it.
     if (process.platform !== 'darwin' || resolve(home) !== resolve(userInfo().homedir)) return false;
@@ -62,27 +151,15 @@ export function selectManagedMacosLaunchAgent(input: {
     } catch { return false; }
   });
   const owned: string[] = [];
-  const stringValue = (xml: string, key: string) =>
-    new RegExp('<key>\\s*' + key + '\\s*</key>\\s*<string>([^<]*)</string>').exec(xml)?.[1]
-      ?.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&');
   for (const label of labels) {
     const path = join(dir, label + '.plist');
     let xml: string;
     try { if (!lstatSync(path).isFile()) continue; xml = readLaunchAgentXml(path); } catch { continue; }
-    if (stringValue(xml, 'Label') !== label || /<key>Disabled<\/key>\s*<true\s*\/>/.test(xml)) continue;
-    const configuredHome = stringValue(xml, 'HOME');
+    if (!isManagedMacosLaunchAgentXml(xml, label)) continue;
+    const configuredHome = extractPlistStringValue(xml, 'HOME');
     if (configuredHome && realOrSelf(resolve(configuredHome)) !== realOrSelf(resolve(home))) continue;
-    const configuredState = stringValue(xml, 'IMCODES_HOME');
+    const configuredState = extractPlistStringValue(xml, 'IMCODES_HOME');
     if (configuredState ? realOrSelf(resolve(configuredState)) !== realOrSelf(resolve(stateDir)) : service.scoped) continue;
-    const args = parsePlistProgramArguments(xml);
-    if (!args || args.length < 3) continue;
-    const configuredProgram = stringValue(xml, 'Program');
-    if (configuredProgram && configuredProgram !== args[0]) continue;
-    const script = basename(args[0]!) === basename(MACOS_DAEMON_LAUNCH.PREFLIGHT_RELATIVE);
-    const node = /^node([0-9._-].*)?$/.test(basename(args[0]!)) && readHead(args[0]!) !== '#!';
-    const target = realOrSelf(script ? args[0]! : args[1]!);
-    if ((!script && !node) || !/\/(?:imcodes|daemon-runtime\/(?:current|releases\/[^/]+)\/package)\/(?:dist\/src\/index\.js|bin\/imcodes-launch\.(?:mjs|sh))$/.test(target)) continue;
-    if (args[script ? 1 : 2] !== 'start' || !args.includes('--foreground')) continue;
     if (registered(label, path)) owned.push(path);
   }
   // Ambiguous concurrent registrations are not safe to take over.
@@ -272,6 +349,49 @@ export function ensureMacosLaunchAgentTarget(options: {
     return { changed: false, reason: MACOS_LAUNCH_ENSURE_REASON.WRITE_FAILED, from: args, to: planned };
   }
   return { changed: true, reason: MACOS_LAUNCH_ENSURE_REASON.REWRITTEN, from: args, to: planned };
+}
+
+/**
+ * Backfill missing `<key>KeepAlive</key><true/>` and `<key>RunAtLoad</key><true/>`
+ * entries on an existing managed, non-disabled IM.codes LaunchAgent plist.
+ * Leaves symlinks, disabled plists, unmanaged/custom plists, and plists that
+ * already declare both keys untouched byte-for-byte.
+ */
+export function ensureMacosLaunchAgentKeepAlive(
+  plistPath: string,
+): { changed: boolean; reason: 'no_plist' | 'disabled_or_unmanaged' | 'unchanged' | 'rewritten' | 'write_failed'; addedKeys?: string[] } {
+  let xml: string;
+  try {
+    if (!lstatSync(plistPath).isFile()) return { changed: false, reason: 'no_plist' };
+    xml = readLaunchAgentXml(plistPath);
+  } catch {
+    return { changed: false, reason: 'no_plist' };
+  }
+  if (!isManagedMacosLaunchAgentXml(xml)) {
+    return { changed: false, reason: 'disabled_or_unmanaged' };
+  }
+  const rootDict = inspectRootPlistDict(xml);
+  if (!rootDict) {
+    return { changed: false, reason: 'disabled_or_unmanaged' };
+  }
+  const missing: string[] = [];
+  if (!rootDict.keys.has('RunAtLoad')) missing.push('RunAtLoad');
+  if (!rootDict.keys.has('KeepAlive')) missing.push('KeepAlive');
+  if (missing.length === 0) {
+    return { changed: false, reason: 'unchanged' };
+  }
+  const snippet = missing.map((key) => `  <key>${key}</key>\n  <true/>\n`).join('');
+  const rewritten = xml.slice(0, rootDict.closingIndex) + snippet + xml.slice(rootDict.closingIndex);
+  try {
+    const backup = `${plistPath}${MACOS_LAUNCH_BACKUP_SUFFIX}`;
+    if (!existsSync(backup)) copyFileSync(plistPath, backup);
+    const temp = `${plistPath}.${process.pid}.tmp`;
+    writeFileSync(temp, rewritten, 'utf8');
+    renameSync(temp, plistPath);
+  } catch {
+    return { changed: false, reason: 'write_failed', addedKeys: missing };
+  }
+  return { changed: true, reason: 'rewritten', addedKeys: missing };
 }
 
 /**

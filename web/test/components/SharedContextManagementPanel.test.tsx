@@ -6,7 +6,10 @@ import { useState } from 'preact/hooks';
 import { act } from 'preact/test-utils';
 import { MEMORY_WS } from '@shared/memory-ws.js';
 import { MEMORY_FEATURE_FLAGS_BY_NAME } from '@shared/feature-flags.js';
-import { DEFAULT_MEMORY_PRIMARY_CONTEXT_MODEL } from '@shared/shared-context-runtime-config.js';
+import {
+  DEFAULT_AGY_CONTEXT_MODEL,
+  DEFAULT_MEMORY_PRIMARY_CONTEXT_MODEL,
+} from '@shared/shared-context-runtime-config.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('react-i18next', () => ({
@@ -475,7 +478,7 @@ describe('SharedContextManagementPanel', () => {
     fireEvent.click(primaryBackend);
     fireEvent.click(backupBackend);
     await flush();
-    expect((screen.getByLabelText('backup:model') as HTMLSelectElement).value).toBe('gemini-3.8-flash-low');
+    expect((screen.getByLabelText('backup:model') as HTMLSelectElement).value).toBe(DEFAULT_AGY_CONTEXT_MODEL);
 
     await act(async () => {
       fireEvent.click(screen.getByText('sharedContext.management.processingSave'));
@@ -487,7 +490,7 @@ describe('SharedContextManagementPanel', () => {
       primaryContextModel: DEFAULT_MEMORY_PRIMARY_CONTEXT_MODEL,
       primaryContextPreset: undefined,
       backupContextBackend: 'agy-sdk',
-      backupContextModel: 'gemini-3.8-flash-low',
+      backupContextModel: DEFAULT_AGY_CONTEXT_MODEL,
       backupContextPreset: undefined,
       memoryRecallMinScore: 0.4,
       memoryScoringWeights: {
@@ -661,7 +664,7 @@ describe('SharedContextManagementPanel', () => {
     await act(async () => {
       fireEvent.click(screen.getByLabelText('sharedContext.management.processingPrimaryBackend: agy-sdk'));
     });
-    expect((screen.getByLabelText('primary:model') as HTMLSelectElement).value).toBe('gemini-3.8-flash-low');
+    expect((screen.getByLabelText('primary:model') as HTMLSelectElement).value).toBe(DEFAULT_AGY_CONTEXT_MODEL);
 
     await act(async () => {
       fireEvent.click(screen.getByLabelText('sharedContext.management.processingPrimaryBackend: opencode-sdk'));
@@ -730,7 +733,7 @@ describe('SharedContextManagementPanel', () => {
     await act(async () => {
       fireEvent.click(screen.getByLabelText('sharedContext.management.processingBackupBackend: agy-sdk'));
     });
-    expect((screen.getByLabelText('backup:model') as HTMLSelectElement).value).toBe('gemini-3.8-flash-low');
+    expect((screen.getByLabelText('backup:model') as HTMLSelectElement).value).toBe(DEFAULT_AGY_CONTEXT_MODEL);
 
     await act(async () => {
       fireEvent.click(screen.getByLabelText('sharedContext.management.processingBackupBackend: opencode-sdk'));

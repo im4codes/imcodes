@@ -123,7 +123,7 @@ describe('startup splash screen contract', () => {
   it('switches owned servers in-app without page reloads or splash flags', () => {
     expect(appSource).not.toContain('imcodes:fast-server-switch-splash');
     expect(appSource).not.toContain('markFastServerSwitchSplash');
-    const handleSelectServerMatch = appSource.match(/const handleSelectServer = useCallback\([\s\S]*?\n\s*\}, \[/);
+    const handleSelectServerMatch = appSource.match(/const handleSelectServer = use(?:Stable)?Callback\([\s\S]*?\n\s*\}(?:,\s*\[[^\]]*\])?\);/);
     expect(handleSelectServerMatch?.[0]).toBeTruthy();
     expect(handleSelectServerMatch?.[0]).not.toContain('window.location.reload()');
   });

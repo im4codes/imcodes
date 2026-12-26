@@ -42,7 +42,7 @@ describe('onlyoffice-preload', () => {
     delete (window as unknown as { DocsAPI?: unknown }).DocsAPI;
   });
 
-  it('prewarms preconnect link, api.js script, and hidden aria-hidden preload iframe idempotently once DocsAPI initializes', async () => {
+  it('prewarms preconnect link, api.js script, and offloads preload iframe immediately on onload without remounting', async () => {
     const scriptUrl = 'https://docs.example.com/onlyoffice/web-apps/apps/api/documents/api.js';
     apiMockState.fetchOnlyOfficeStatus.mockResolvedValue({
       enabled: true,
@@ -67,12 +67,6 @@ describe('onlyoffice-preload', () => {
     script?.onload?.(new Event('load'));
     await Promise.all([p1, p2, concurrentLoad]);
 
-    // Triggering again after valid settlement must not duplicate DOM nodes or re-fetch status
-    await prewarmOnlyOfficeComponents();
-    await loadOnlyOfficeScript(scriptUrl);
-
-    expect(apiMockState.fetchOnlyOfficeStatus).toHaveBeenCalledTimes(1);
-
     const preconnectLinks = document.querySelectorAll('link[data-onlyoffice-preconnect]');
     expect(preconnectLinks).toHaveLength(1);
     expect((preconnectLinks[0] as HTMLLinkElement).rel).toBe('preconnect');
@@ -88,6 +82,107 @@ describe('onlyoffice-preload', () => {
     expect(iframe.getAttribute('aria-hidden')).toBe('true');
     expect(iframe.tabIndex).toBe(-1);
     expect(iframe.style.display).toBe('none');
+
+    // Once preload finishes loading, iframe navigates to about:blank and is removed from DOM.
+    iframe.onload?.(new Event('load'));
+    expect(iframe.getAttribute('src')).toBe('about:blank');
+    expect(document.querySelectorAll('iframe[data-onlyoffice-preload]')).toHaveLength(0);
+
+    // Triggering again after valid settlement must not re-fetch status or remount preload iframe.
+    await prewarmOnlyOfficeComponents();
+    await loadOnlyOfficeScript(scriptUrl);
+    expect(apiMockState.fetchOnlyOfficeStatus).toHaveBeenCalledTimes(1);
+    expect(document.querySelectorAll('iframe[data-onlyoffice-preload]')).toHaveLength(0);
+  });
+
+  it('offloads desktop preload iframe on onerror, timeout, and resetOnlyOfficePrewarm before onload', async () => {
+    vi.useFakeTimers();
+    const publicUrl = 'https://docs.example.com/onlyoffice';
+    const scriptUrl = `${publicUrl}/web-apps/apps/api/documents/api.js`;
+    apiMockState.fetchOnlyOfficeStatus.mockResolvedValue({
+      enabled: true,
+      publicUrl,
+      scriptUrl,
+    });
+
+    // 1. onerror immediately offloads iframe
+    const pErr = prewarmOnlyOfficeComponents();
+    await tick();
+    const s1 = document.querySelector('script[data-onlyoffice-src]') as HTMLScriptElement | null;
+    (window as unknown as { DocsAPI: { DocEditor: unknown } }).DocsAPI = { DocEditor: class {} };
+    s1?.onload?.(new Event('load'));
+    await pErr;
+    const fErr = document.querySelector('iframe[data-onlyoffice-preload]') as HTMLIFrameElement;
+    expect(fErr).not.toBeNull();
+    fErr.onerror?.(new Event('error'));
+    expect(fErr.getAttribute('src')).toBe('about:blank');
+    expect(document.querySelectorAll('iframe[data-onlyoffice-preload]')).toHaveLength(0);
+
+    // 2. Hung preload (neither onload nor onerror) offloads via bounded timeout
+    resetOnlyOfficePrewarm({ clearScriptCache: true, removeDomNodes: true });
+    delete (window as unknown as { DocsAPI?: unknown }).DocsAPI;
+    const pTimeout = prewarmOnlyOfficeComponents();
+    await tick();
+    const s2 = document.querySelector('script[data-onlyoffice-src]') as HTMLScriptElement | null;
+    (window as unknown as { DocsAPI: { DocEditor: unknown } }).DocsAPI = { DocEditor: class {} };
+    s2?.onload?.(new Event('load'));
+    await pTimeout;
+    const fTimeout = document.querySelector('iframe[data-onlyoffice-preload]') as HTMLIFrameElement;
+    expect(fTimeout).not.toBeNull();
+    await vi.advanceTimersByTimeAsync(12_000);
+    expect(fTimeout.getAttribute('src')).toBe('about:blank');
+    expect(document.querySelectorAll('iframe[data-onlyoffice-preload]')).toHaveLength(0);
+
+    // 3. resetOnlyOfficePrewarm while preload iframe is still in flight tears it down and clears timers
+    resetOnlyOfficePrewarm({ clearScriptCache: true, removeDomNodes: true });
+    delete (window as unknown as { DocsAPI?: unknown }).DocsAPI;
+    const pReset = prewarmOnlyOfficeComponents();
+    await tick();
+    const s3 = document.querySelector('script[data-onlyoffice-src]') as HTMLScriptElement | null;
+    (window as unknown as { DocsAPI: { DocEditor: unknown } }).DocsAPI = { DocEditor: class {} };
+    s3?.onload?.(new Event('load'));
+    await pReset;
+    const fReset = document.querySelector('iframe[data-onlyoffice-preload]') as HTMLIFrameElement;
+    expect(fReset).not.toBeNull();
+    resetOnlyOfficePrewarm({ clearScriptCache: true, removeDomNodes: true });
+    expect(fReset.getAttribute('src')).toBe('about:blank');
+    expect(document.querySelectorAll('iframe[data-onlyoffice-preload]')).toHaveLength(0);
+    expect(vi.getTimerCount()).toBe(0);
+
+    // 4. Hung preload iframe + resetOnlyOfficePrewarm({ removeDomNodes: false }) still offloads
+    //    the iframe and clears timers while preserving preconnect link & script tags, and allows
+    //    the next session to prewarm a fresh preload iframe.
+    delete (window as unknown as { DocsAPI?: unknown }).DocsAPI;
+    const pKeepDom = prewarmOnlyOfficeComponents();
+    await tick();
+    const s4 = document.querySelector('script[data-onlyoffice-src]') as HTMLScriptElement | null;
+    (window as unknown as { DocsAPI: { DocEditor: unknown } }).DocsAPI = { DocEditor: class {} };
+    s4?.onload?.(new Event('load'));
+    await pKeepDom;
+    const fKeepDom = document.querySelector('iframe[data-onlyoffice-preload]') as HTMLIFrameElement;
+    expect(fKeepDom).not.toBeNull();
+    expect(document.querySelectorAll('link[data-onlyoffice-preconnect]')).toHaveLength(1);
+    expect(document.querySelectorAll('script[data-onlyoffice-src]')).toHaveLength(1);
+
+    resetOnlyOfficePrewarm({ clearScriptCache: false, removeDomNodes: false });
+    expect(fKeepDom.getAttribute('src')).toBe('about:blank');
+    expect(document.querySelectorAll('iframe[data-onlyoffice-preload]')).toHaveLength(0);
+    expect(document.querySelectorAll('link[data-onlyoffice-preconnect]')).toHaveLength(1);
+    expect(document.querySelectorAll('script[data-onlyoffice-src]')).toHaveLength(1);
+    expect(vi.getTimerCount()).toBe(0);
+
+    const pNextSession = prewarmOnlyOfficeComponents();
+    await tick();
+    const sNext = document.querySelector('script[data-onlyoffice-src]') as HTMLScriptElement | null;
+    expect(sNext).not.toBeNull();
+    (window as unknown as { DocsAPI: { DocEditor: unknown } }).DocsAPI = { DocEditor: class {} };
+    sNext?.onload?.(new Event('load'));
+    await pNextSession;
+    const fNext = document.querySelector('iframe[data-onlyoffice-preload]') as HTMLIFrameElement | null;
+    expect(fNext).not.toBeNull();
+    expect(fNext).not.toBe(fKeepDom);
+    fNext?.onload?.(new Event('load'));
+    expect(document.querySelectorAll('iframe[data-onlyoffice-preload]')).toHaveLength(0);
   });
 
   it('skips DOM injection cleanly when ONLYOFFICE is disabled', async () => {
@@ -387,16 +482,24 @@ describe('onlyoffice-preload', () => {
       expect(apiMockState.fetchOnlyOfficeStatus).not.toHaveBeenCalled();
       cancelMobileBrowser();
 
-      // 3. On-demand prewarmOnlyOfficeComponents still works on mobile when an Office document is opened
+      // 3. On mobile, prewarmOnlyOfficeComponents performs zero-memory preconnect only (never loads api.js or mounts preload.html)
       const onDemand = prewarmOnlyOfficeComponents();
       await tick();
+      await onDemand;
+      expect(apiMockState.fetchOnlyOfficeStatus).toHaveBeenCalledTimes(1);
+      expect(document.querySelectorAll('link[data-onlyoffice-preconnect]')).toHaveLength(1);
+      expect(document.querySelectorAll('script[data-onlyoffice-src]')).toHaveLength(0);
+      expect(document.querySelectorAll('iframe[data-onlyoffice-preload]')).toHaveLength(0);
+
+      // Direct loadOnlyOfficeScript still works on demand when an Office document is actually opened on mobile
+      const mobileScriptUrl = 'https://docs.example.com/onlyoffice/web-apps/apps/api/documents/api.js';
+      const mobileLoad = loadOnlyOfficeScript(mobileScriptUrl);
       const script = document.querySelector('script[data-onlyoffice-src]') as HTMLScriptElement | null;
       expect(script).not.toBeNull();
       (window as unknown as { DocsAPI: { DocEditor: unknown } }).DocsAPI = { DocEditor: class {} };
       script?.onload?.(new Event('load'));
-      await onDemand;
-      expect(apiMockState.fetchOnlyOfficeStatus).toHaveBeenCalledTimes(1);
-      expect(document.querySelectorAll('iframe[data-onlyoffice-preload]')).toHaveLength(1);
+      await mobileLoad;
+      expect(document.querySelectorAll('iframe[data-onlyoffice-preload]')).toHaveLength(0);
 
       // 4. Desktop browser still triggers startup prewarm
       resetOnlyOfficePrewarm({ clearScriptCache: true, removeDomNodes: true });

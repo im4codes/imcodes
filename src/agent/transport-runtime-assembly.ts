@@ -45,7 +45,11 @@ import {
 } from '../daemon/supervision-prompts.js';
 import { buildAuditConvergenceContract } from '../../shared/audit-convergence.js';
 import { buildTaskPairMarkerContract, type TaskPairEngineState } from '../../shared/task-pair.js';
-import { CRON_CONTROL_PROTOCOL, CRON_CONTROL_TRUSTED_SYSTEM_CLAUSE } from '../../shared/cron-types.js';
+import {
+  CRON_CONTROL_PROTOCOL,
+  CRON_CONTROL_TRUSTED_SYSTEM_CLAUSE,
+  CRON_SCRIPT_FIRST_SYSTEM_GUIDANCE,
+} from '../../shared/cron-types.js';
 import { BYOK_OCU_WEB_SEARCH_GUIDANCE } from '../../shared/cc-presets.js';
 import { AGY_SDK_PROVIDER_ID } from '../../shared/agy-agent.js';
 import {
@@ -877,6 +881,9 @@ export function compileAgentContextArtifact(input: TransportRuntimeAssemblyInput
   // Execution authority is not optional MCP guidance. Keep it in the
   // provider's system/developer channel even for slash-control turns.
   const cronControlTrustedSystemClause = CRON_CONTROL_TRUSTED_SYSTEM_CLAUSE;
+  const cronScriptFirstGuidance = input.suppressMcpMemorySearchGuidance
+    ? undefined
+    : CRON_SCRIPT_FIRST_SYSTEM_GUIDANCE;
   const automaticSupervision = input.automaticSupervisionEnabled === true;
   const taskPairEngine = input.taskPairEngine ?? 'pairs';
   // Task-pair markers are the sole active supervision protocol. A stale legacy
@@ -933,6 +940,7 @@ export function compileAgentContextArtifact(input: TransportRuntimeAssemblyInput
     capabilityGuidance,
     mcpToolRefreshGuidance,
     cronControlTrustedSystemClause,
+    cronScriptFirstGuidance,
     brainDelegationContract,
     userUiModeGuidance,
     input.registeredSystemContractText,

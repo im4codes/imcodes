@@ -4,6 +4,7 @@
  */
 import {
   isSessionSwitchSupersededBySync,
+  looselyEqual,
   replaceAtIfChanged,
   type SessionSwitchBaseline,
 } from '../session-state-updates.js';
@@ -86,7 +87,7 @@ function toSessionName(id: string): string {
   return `deck_sub_${id}`;
 }
 
-function mergeLoadedSubSession(s: SubSessionData, existing?: SubSession): SubSession {
+export function mergeLoadedSubSession(s: SubSessionData, existing?: SubSession): SubSession {
   const base: SubSession = {
     ...s,
     runtimeType: s.runtimeType ?? getSessionRuntimeType(s.type),
@@ -98,6 +99,8 @@ function mergeLoadedSubSession(s: SubSessionData, existing?: SubSession): SubSes
   return {
     ...base,
     state: existing.state !== 'unknown' ? existing.state : base.state,
+    ...(existing.activityGeneration !== undefined ? { activityGeneration: existing.activityGeneration } : {}),
+    ...(existing.authoritativeIdleAt !== undefined ? { authoritativeIdleAt: existing.authoritativeIdleAt } : {}),
     transportPendingMessages: existing.transportPendingMessages ?? base.transportPendingMessages,
     transportPendingMessageEntries: existing.transportPendingMessageEntries ?? base.transportPendingMessageEntries,
     queueEpoch: existing.queueEpoch ?? base.queueEpoch,
@@ -209,6 +212,35 @@ export function useSubSessions(
   connectedRef.current = connected;
   const cachedByServerRef = useRef<Map<string, SubSession[]>>(new Map());
   const incognitoByServerRef = useRef<Map<string, SubSession[]>>(new Map());
+  const latestActivityGenerationByIdRef = useRef<Map<string, ActivityGenerationLike>>(new Map());
+  const recordActivityGeneration = useCallback((id: string, nextGen: ActivityGenerationLike | undefined) => {
+    if (nextGen === undefined) return;
+    const prevGen = latestActivityGenerationByIdRef.current.get(id);
+    if (prevGen === undefined || !isOlderActivityGeneration(nextGen, prevGen)) {
+      latestActivityGenerationByIdRef.current.set(id, nextGen);
+    }
+  }, []);
+  const getKnownActivityGeneration = useCallback((id: string, recordGen: ActivityGenerationLike | undefined) => {
+    const refGen = latestActivityGenerationByIdRef.current.get(id);
+    if (refGen === undefined) return recordGen;
+    if (recordGen === undefined) return refGen;
+    return isOlderActivityGeneration(recordGen, refGen) ? refGen : recordGen;
+  }, []);
+  const applySubSessionCandidate = useCallback((
+    prev: SubSession[],
+    idx: number,
+    candidateWithoutGen: SubSession,
+    incomingGen: ActivityGenerationLike | undefined,
+  ): SubSession[] => {
+    const existing = prev[idx]!;
+    recordActivityGeneration(existing.id, incomingGen);
+    if (looselyEqual(existing, candidateWithoutGen)) return prev;
+    const next = prev.slice();
+    next[idx] = incomingGen !== undefined
+      ? { ...candidateWithoutGen, activityGeneration: incomingGen }
+      : candidateWithoutGen;
+    return next;
+  }, [recordActivityGeneration]);
   const hydratedSharedRef = useRef<{ serverId: string; items: SubSession[] } | null>(null);
   const rawSubSessionsSnapshotRef = useRef<SubSession[]>(subSessions);
   rawSubSessionsSnapshotRef.current = subSessions;
@@ -323,6 +355,7 @@ export function useSubSessions(
     if (!serverId) {
       loadGenRef.current += 1;
       loadedServerIdRef.current = null;
+      latestActivityGenerationByIdRef.current.clear();
       setSubSessionsRaw([]);
       setLoadedServerId(null);
       setAuthoritativeHttpScope(null);
@@ -332,6 +365,9 @@ export function useSubSessions(
     if (disableHttpLoad) {
       loadGenRef.current += 1;
       setAuthoritativeHttpScope(null);
+      if (serverChanged) {
+        latestActivityGenerationByIdRef.current.clear();
+      }
       const shared = hydratedSharedRef.current?.serverId === serverId
         ? hydratedSharedRef.current.items
         : null;
@@ -358,6 +394,7 @@ export function useSubSessions(
     }
     const savedIncognito = incognitoByServerRef.current.get(serverId) ?? [];
     if (serverChanged) {
+      latestActivityGenerationByIdRef.current.clear();
       setAuthoritativeHttpScope(null);
       const cached = cachedByServerRef.current.get(serverId);
       if (cached) {
@@ -404,7 +441,12 @@ export function useSubSessions(
               prev,
               incognitoByServerRef.current.get(effectServerId) ?? [],
             ).filter((s) => !loadedIds.has(s.id));
-            return preservedIncognito.length > 0 ? [...loaded, ...preservedIncognito] : loaded;
+            const nextList = preservedIncognito.length > 0 ? [...loaded, ...preservedIncognito] : loaded;
+            const retainedIds = new Set(nextList.map((s) => s.id));
+            for (const id of latestActivityGenerationByIdRef.current.keys()) {
+              if (!retainedIds.has(id)) latestActivityGenerationByIdRef.current.delete(id);
+            }
+            return nextList;
           }, effectServerId, true);
           loadedServerIdRef.current = effectServerId;
           setLoadedServerId(effectServerId);
@@ -501,8 +543,11 @@ export function useSubSessions(
 
   // Listen for session state changes to update sub-session state
   useEffect(() => {
-    if (!ws) return;
+    if (!ws || !serverId) return;
+    const effectServerId = serverId;
     return ws.onMessage((msg) => {
+      if (serverIdRef.current !== effectServerId) return;
+      if (ws.targetsServer && !ws.targetsServer(effectServerId)) return;
       const applyStructuredQueueEvent = (queueEvent: QueueEvent) => {
         const subSessionName = queueEvent.sessionName;
         if (!subSessionName || !subSessionName.startsWith('deck_sub_')) return false;
@@ -511,15 +556,14 @@ export function useSubSessions(
           if (idx === -1) return prev;
           const existing = prev[idx];
           const queueGeneration = 'activityGeneration' in queueEvent ? queueEvent.activityGeneration : undefined;
-          if (isOlderActivityGeneration(queueGeneration, existing.activityGeneration)) return prev;
+          if (isOlderActivityGeneration(queueGeneration, getKnownActivityGeneration(existing.id, existing.activityGeneration))) return prev;
           const transportPendingPatch = buildTransportQueueEventPatch(existing, queueEvent, subSessionName);
-          if (Object.keys(transportPendingPatch).length === 0) return prev;
-          const next = [...prev];
-          next[idx] = {
+          if (Object.keys(transportPendingPatch).length === 0) {
+            recordActivityGeneration(existing.id, queueGeneration as ActivityGenerationLike | undefined);
+            return prev;
+          }
+          const candidate: SubSession = {
             ...existing,
-            ...(queueGeneration !== undefined
-              ? { activityGeneration: queueGeneration as ActivityGenerationLike }
-              : {}),
             ...(queueEvent.type === TRANSPORT_QUEUE_DELIVERY_EVENT_TYPE
               && existing.state === 'queued'
               && (transportPendingPatch.transportPendingMessageEntries?.length ?? existing.transportPendingMessageEntries?.length ?? 0) === 0
@@ -527,7 +571,7 @@ export function useSubSessions(
               : {}),
             ...transportPendingPatch,
           };
-          return next;
+          return applySubSessionCandidate(prev, idx, candidate, queueGeneration as ActivityGenerationLike | undefined);
         });
         return true;
       };
@@ -588,18 +632,16 @@ export function useSubSessions(
               const existingIdx = foundIdx !== undefined && foundIdx !== -1 ? foundIdx : undefined;
               if (existingIdx !== undefined) {
                 const existing = next[existingIdx];
-                if (isOlderActivityGeneration(m.activityGeneration, existing.activityGeneration)) continue;
+                if (isOlderActivityGeneration(m.activityGeneration, getKnownActivityGeneration(existing.id, existing.activityGeneration))) continue;
                 const preserveQuota = isQuotaPreservingSubSessionType(existing.type);
                 const transportPendingPatch = buildTransportPendingSyncPatch(
                   existing,
                   m,
                   existing.sessionName,
                 );
-                ensureClone();
-                next[existingIdx] = {
+                const candidateWithoutMeta: SubSession = {
                   ...existing,
                   ...(isIncog || existing.incognito ? { incognito: true, serverId: currentServerId ?? existing.serverId } : {}),
-                  ...(m.activityGeneration !== undefined && { activityGeneration: m.activityGeneration as ActivityGenerationLike }),
                   ...(m.sessionType ? { type: m.sessionType } : {}),
                   ...(m.runtimeType != null
                     ? { runtimeType: m.runtimeType }
@@ -643,10 +685,18 @@ export function useSubSessions(
                   ...(m.qwenAuthType != null && { qwenAuthType: m.qwenAuthType }),
                   ...(m.qwenAvailableModels != null && { qwenAvailableModels: m.qwenAvailableModels }),
                   ...((m.codexAvailableModels != null || (!preserveQuota && m.codexAvailableModels === null)) ? { codexAvailableModels: m.codexAvailableModels } : {}),
+                };
+                recordActivityGeneration(existing.id, m.activityGeneration as ActivityGenerationLike | undefined);
+                if (looselyEqual(existing, candidateWithoutMeta)) continue;
+                ensureClone();
+                next[existingIdx] = {
+                  ...candidateWithoutMeta,
+                  ...(m.activityGeneration !== undefined ? { activityGeneration: m.activityGeneration as ActivityGenerationLike } : {}),
                   updatedAt: now,
                 };
               } else {
                 const transportPendingPatch = buildTransportPendingSyncPatch({}, m, sessionNameForCreate);
+                recordActivityGeneration(m.id, m.activityGeneration as ActivityGenerationLike | undefined);
                 ensureClone();
                 indexById?.set(m.id, next.length);
                 next.push({
@@ -709,6 +759,7 @@ export function useSubSessions(
           : (rawSession.startsWith('deck_sub_') ? rawSession.slice('deck_sub_'.length) : '');
         if (removedId) {
           const activeServer = serverIdRef.current;
+          latestActivityGenerationByIdRef.current.delete(removedId);
           getPendingIncognitoSet(activeServer)?.delete(removedId);
           forgetIncognitoTimelineSessions(activeServer, rawSession || toSessionName(removedId));
           setSubSessions((prev) => prev.filter((s) => s.id !== removedId));
@@ -754,14 +805,16 @@ export function useSubSessions(
         const m = msg as any;
         if (m.id) {
           getPendingIncognitoSet(serverIdRef.current)?.delete(m.id);
-          setSubSessions((prev) => prev.map((s) => {
-            if (s.id !== m.id) return s;
-            if (isOlderActivityGeneration(m.activityGeneration, s.activityGeneration)) return s;
+          setSubSessions((prev) => {
+            const idx = prev.findIndex((s) => s.id === m.id);
+            if (idx === -1) return prev;
+            const s = prev[idx]!;
+            if (isOlderActivityGeneration(m.activityGeneration, getKnownActivityGeneration(s.id, s.activityGeneration))) return prev;
             const preserveQuota = isQuotaPreservingSubSessionType(s.type);
             const transportPendingPatch = buildTransportPendingSyncPatch(s, m, s.sessionName);
-            return { ...s,
+            const candidate: SubSession = {
+              ...s,
               ...(m.incognito === true || s.incognito ? { incognito: true } : {}),
-              ...(m.activityGeneration !== undefined ? { activityGeneration: m.activityGeneration as ActivityGenerationLike } : {}),
               ...(m.state ? { state: m.state as SubSession['state'] } : {}),
               ...(m.state === 'idle'
                 ? { authoritativeIdleAt: s.authoritativeIdleAt }
@@ -794,7 +847,8 @@ export function useSubSessions(
               } : {}),
               ...transportPendingPatch,
             };
-          }));
+            return applySubSessionCandidate(prev, idx, candidate, m.activityGeneration as ActivityGenerationLike | undefined);
+          });
         }
         return;
       }
@@ -815,9 +869,10 @@ export function useSubSessions(
             const idx = prev.findIndex((s) => s.sessionName === subSessionName);
             if (idx === -1) return prev;
             const existing = prev[idx];
+            const incomingGen = (payload as Record<string, unknown>).activityGeneration as ActivityGenerationLike | undefined;
             if (isOlderActivityGeneration(
-              (payload as Record<string, unknown>).activityGeneration as ActivityGenerationLike,
-              existing.activityGeneration,
+              incomingGen,
+              getKnownActivityGeneration(existing.id, existing.activityGeneration),
             )) return prev;
             if (existing.queueEpoch && queueEpoch && existing.queueEpoch !== queueEpoch) return prev;
             if (existing.queueAuthorityId && queueAuthorityId && existing.queueAuthorityId !== queueAuthorityId) return prev;
@@ -832,31 +887,24 @@ export function useSubSessions(
             if (!nextQueue.changed) {
               if (advancedVersion === (existing.transportPendingMessageVersion ?? undefined)
                 && settledIds.length === (existing.transportPendingSettledMessageIds?.length ?? 0)
-                && settledIds.every((id, index) => id === existing.transportPendingSettledMessageIds?.[index])) return prev;
-              const nextSame = [...prev];
-              nextSame[idx] = {
+                && settledIds.every((id, index) => id === existing.transportPendingSettledMessageIds?.[index])) {
+                recordActivityGeneration(existing.id, incomingGen);
+                return prev;
+              }
+              return applySubSessionCandidate(prev, idx, {
                 ...existing,
                 transportPendingMessageVersion: advancedVersion,
                 transportPendingSettledMessageIds: settledIds,
-                ...((payload as Record<string, unknown>).activityGeneration !== undefined
-                  ? { activityGeneration: (payload as Record<string, unknown>).activityGeneration as ActivityGenerationLike }
-                  : {}),
-              };
-              return nextSame;
+              }, incomingGen);
             }
-            const next = [...prev];
-            next[idx] = {
+            return applySubSessionCandidate(prev, idx, {
               ...existing,
               state: existing.state === 'queued' && nextQueue.messages.length === 0 ? 'running' : existing.state,
               transportPendingMessages: nextQueue.messages,
               transportPendingMessageEntries: nextQueue.entries,
               transportPendingMessageVersion: advancedVersion,
               transportPendingSettledMessageIds: settledIds,
-              ...((payload as Record<string, unknown>).activityGeneration !== undefined
-                ? { activityGeneration: (payload as Record<string, unknown>).activityGeneration as ActivityGenerationLike }
-                : {}),
-            };
-            return next;
+            }, incomingGen);
           });
           return;
         }
@@ -867,13 +915,15 @@ export function useSubSessions(
           setSubSessions((prev) => {
             const idx = prev.findIndex((s) => s.sessionName === subSessionName);
             if (idx === -1) return prev;
+            const existing = prev[idx]!;
+            const incomingGen = (ev.payload as Record<string, unknown>).activityGeneration as ActivityGenerationLike | undefined;
             if (isOlderActivityGeneration(
-              (ev.payload as Record<string, unknown>).activityGeneration as ActivityGenerationLike,
-              prev[idx].activityGeneration,
+              incomingGen,
+              getKnownActivityGeneration(existing.id, existing.activityGeneration),
             )) return prev;
             const nextQueue = removeTransportPendingEntryForUserMessage(
-              prev[idx].transportPendingMessageEntries,
-              prev[idx].transportPendingMessages,
+              existing.transportPendingMessageEntries,
+              existing.transportPendingMessages,
               {
                 clientMessageId: ev.payload.clientMessageId,
                 commandId: ev.payload.commandId,
@@ -881,38 +931,31 @@ export function useSubSessions(
               },
               subSessionName,
             );
-            const advancedVersion = nextTransportQueueVersion(prev[idx].transportPendingMessageVersion ?? undefined, incomingVersion);
+            const advancedVersion = nextTransportQueueVersion(existing.transportPendingMessageVersion ?? undefined, incomingVersion);
             const settledId = typeof ev.payload.clientMessageId === 'string' ? ev.payload.clientMessageId.trim() : '';
             const settledIds = settledId
-              ? [...new Set([...(prev[idx].transportPendingSettledMessageIds ?? []), settledId])].sort()
-              : prev[idx].transportPendingSettledMessageIds;
+              ? [...new Set([...(existing.transportPendingSettledMessageIds ?? []), settledId])].sort()
+              : existing.transportPendingSettledMessageIds;
             if (!nextQueue.changed) {
-              if (advancedVersion === (prev[idx].transportPendingMessageVersion ?? undefined)
-                && settledIds === prev[idx].transportPendingSettledMessageIds) return prev;
-              const nextSame = [...prev];
-              nextSame[idx] = {
-                ...nextSame[idx],
+              if (advancedVersion === (existing.transportPendingMessageVersion ?? undefined)
+                && settledIds === existing.transportPendingSettledMessageIds) {
+                recordActivityGeneration(existing.id, incomingGen);
+                return prev;
+              }
+              return applySubSessionCandidate(prev, idx, {
+                ...existing,
                 transportPendingMessageVersion: advancedVersion,
-                ...((ev.payload as Record<string, unknown>).activityGeneration !== undefined
-                  ? { activityGeneration: (ev.payload as Record<string, unknown>).activityGeneration as ActivityGenerationLike }
-                  : {}),
                 ...(settledIds ? { transportPendingSettledMessageIds: settledIds } : {}),
-              };
-              return nextSame;
+              }, incomingGen);
             }
-            const next = [...prev];
-            next[idx] = {
-              ...next[idx],
-              state: next[idx].state === 'queued' && nextQueue.messages.length === 0 ? 'running' : next[idx].state,
+            return applySubSessionCandidate(prev, idx, {
+              ...existing,
+              state: existing.state === 'queued' && nextQueue.messages.length === 0 ? 'running' : existing.state,
               transportPendingMessages: nextQueue.messages,
               transportPendingMessageEntries: nextQueue.entries,
               transportPendingMessageVersion: advancedVersion,
-              ...((ev.payload as Record<string, unknown>).activityGeneration !== undefined
-                ? { activityGeneration: (ev.payload as Record<string, unknown>).activityGeneration as ActivityGenerationLike }
-                : {}),
               ...(settledIds ? { transportPendingSettledMessageIds: settledIds } : {}),
-            };
-            return next;
+            }, incomingGen);
           });
           return;
         }
@@ -956,28 +999,27 @@ export function useSubSessions(
             ? msg.event.payload as Record<string, unknown>
             : undefined;
           if (isTimelineSessionState) {
+            const incomingGen = statePayload?.activityGeneration as ActivityGenerationLike | undefined;
             const patch = resolveTimelineSessionStatePatch({
               payload: statePayload,
               eventTs: msg.event.ts,
               currentState: prev[idx].state,
               currentAuthoritativeIdleAt: prev[idx].authoritativeIdleAt,
-              currentActivityGeneration: prev[idx].activityGeneration,
+              currentActivityGeneration: getKnownActivityGeneration(prev[idx].id, prev[idx].activityGeneration),
             });
             if (!patch) return prev;
             const transportPendingPatch = buildTransportPendingSyncPatch(prev[idx], statePayload ?? {}, sessionName);
-            return replaceAtIfChanged(prev, idx, {
+            return applySubSessionCandidate(prev, idx, {
               ...prev[idx],
               state: patch.state as SubSession['state'],
               ...(patch.hasAuthoritativeIdleAtPatch
                 ? { authoritativeIdleAt: patch.authoritativeIdleAt }
                 : {}),
-              ...(statePayload?.activityGeneration !== undefined
-                ? { activityGeneration: statePayload.activityGeneration as ActivityGenerationLike }
-                : {}),
               ...transportPendingPatch,
-            });
+            }, incomingGen);
           }
-          if (isOlderActivityGeneration(statePayload?.activityGeneration as ActivityGenerationLike, prev[idx].activityGeneration)) {
+          const incomingGen = statePayload?.activityGeneration as ActivityGenerationLike | undefined;
+          if (isOlderActivityGeneration(incomingGen, getKnownActivityGeneration(prev[idx].id, prev[idx].activityGeneration))) {
             return prev;
           }
           const authoritativeIdleAtPatch = state === 'idle'
@@ -989,14 +1031,11 @@ export function useSubSessions(
             : state === 'running'
               ? { authoritativeIdleAt: undefined }
               : {};
-          return replaceAtIfChanged(prev, idx, {
+          return applySubSessionCandidate(prev, idx, {
             ...prev[idx],
             state: state as SubSession['state'],
             ...authoritativeIdleAtPatch,
-            ...(statePayload?.activityGeneration !== undefined
-              ? { activityGeneration: statePayload.activityGeneration as ActivityGenerationLike }
-              : {}),
-          });
+          }, incomingGen);
         });
         return;
       }
@@ -1013,7 +1052,7 @@ export function useSubSessions(
         return next;
       });
     });
-  }, [ws]);
+  }, [ws, serverId]);
 
   const create = useCallback(async (
     type: string,
@@ -1133,6 +1172,9 @@ export function useSubSessions(
       if (!stillSameContext || !requestWs || !connectedRef.current) {
         return sub;
       }
+      if (requestWs.targetsServer && !requestWs.targetsServer(requestServerId)) {
+        return sub;
+      }
       // Ask daemon to start it — transport providers may need extra fields
       // ALL transport agent types (qwen/openclaw/copilot-sdk/cursor-headless/
       // claude-code-sdk/codex-sdk) need the full subsession.start message so the
@@ -1189,9 +1231,10 @@ export function useSubSessions(
     if (!serverId) return;
     const sub = subSessions.find((s) => s.id === id);
     if (!sub) return;
+    const targetWs = ws && (!ws.targetsServer || ws.targetsServer(serverId)) ? ws : null;
     // Stop the session
-    ws?.subSessionStop?.(sub.sessionName);
-    if (sub.incognito && (!ws || !connected)) {
+    targetWs?.subSessionStop?.(sub.sessionName);
+    if (sub.incognito && (!targetWs || !connected)) {
       getPendingIncognitoSet(serverId)?.delete(id);
       forgetIncognitoTimelineSessions(serverId, sub.sessionName);
       setSubSessions((prev) => prev.filter((s) => s.id !== id), serverId);
@@ -1205,6 +1248,7 @@ export function useSubSessions(
 
   const restart = useCallback(async (id: string) => {
     if (!serverId || !ws) return;
+    if (ws.targetsServer && !ws.targetsServer(serverId)) return;
     const sub = subSessions.find((s) => s.id === id);
     if (!sub || sub.incognito) return;
     // In-place restart: daemon kills and recreates with same ID/name.
@@ -1220,7 +1264,8 @@ export function useSubSessions(
     if (!targetServerId) return;
     const sub = subSessions.find((s) => s.id === id);
     if (sub?.incognito) {
-      ws?.send({ type: 'subsession.rename', sessionName: sub.sessionName, label });
+      const targetWs = ws && (!ws.targetsServer || ws.targetsServer(targetServerId)) ? ws : null;
+      targetWs?.send({ type: 'subsession.rename', sessionName: sub.sessionName, label });
     } else {
       await patchSubSession(targetServerId, id, { label }).catch(() => {});
     }
@@ -1257,6 +1302,15 @@ export function useSubSessions(
     });
   }, []);
 
+  // When switching to a server that already has a cached/seeded snapshot
+  // (e.g. aggregate hot-pool switch), surface it on the very first render
+  // frame instead of flashing empty while waiting for the passive effect.
+  const cachedForCurrentServer = (!disableHttpLoad && serverId && loadedServerId !== serverId)
+    ? cachedByServerRef.current.get(serverId)
+    : undefined;
+  const effectiveSubSessions = cachedForCurrentServer ?? subSessions;
+  const effectiveLoadedServerId = cachedForCurrentServer ? serverId : loadedServerId;
+
   // Filter sub-sessions by active main session (show direct and nested descendants belonging to it).
   // When no active session is selected yet (e.g. during server/session switch), return empty
   // so sub-sessions from other main sessions never flash before the active session settles.
@@ -1264,7 +1318,7 @@ export function useSubSessions(
     if (!activeSession) return [];
     const bySessionName = new Map<string, SubSession>();
     const byId = new Map<string, SubSession>();
-    for (const s of subSessions) {
+    for (const s of effectiveSubSessions) {
       bySessionName.set(s.sessionName, s);
       byId.set(s.id, s);
     }
@@ -1286,18 +1340,36 @@ export function useSubSessions(
       }
       return false;
     };
-    return subSessions.filter((s) => {
+    return effectiveSubSessions.filter((s) => {
       if (serverId && s.serverId && s.serverId !== serverId) return false;
       const ok = isUnderActive(s);
       if (s.parentSession) cache.set(s.sessionName, ok);
       return ok;
     });
-  }, [subSessions, activeSession, serverId]);
+  }, [effectiveSubSessions, activeSession, serverId]);
+
+  /**
+   * Synchronously seed a server's sub-session snapshot (e.g. from the aggregate
+   * hot pool on cross-server switch) so the first frame shows real sub-sessions
+   * before background HTTP reconciliation finishes.
+   */
+  const seedServerSnapshot = useCallback((targetServerId: string, items: readonly SubSession[]): SubSession[] => {
+    const copy = [...items];
+    syncIncognitoStore(targetServerId, copy);
+    cachedByServerRef.current.set(targetServerId, copy);
+    if (serverIdRef.current === targetServerId) {
+      rawSubSessionsSnapshotRef.current = copy;
+      loadedServerIdRef.current = targetServerId;
+      setSubSessionsRaw(copy);
+      setLoadedServerId(targetServerId);
+    }
+    return copy;
+  }, [syncIncognitoStore]);
 
   const getSnapshotById = useCallback(
     (id: string) => rawSubSessionsSnapshotRef.current.find((s) => s.id === id),
     [],
   );
 
-  return { subSessions, visibleSubSessions, loadedServerId, authoritativeLoadedServerId, create, close, restart, rename, updateLocal, hydrateShared, getSnapshotById };
+  return { subSessions: effectiveSubSessions, visibleSubSessions, loadedServerId: effectiveLoadedServerId, authoritativeLoadedServerId, create, close, restart, rename, updateLocal, hydrateShared, seedServerSnapshot, getSnapshotById };
 }

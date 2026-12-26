@@ -8,6 +8,7 @@ import { restartWindowsDaemon } from '../util/windows-daemon.js';
 import { resolveDaemonLaunchTarget, renderSystemdExecStart } from '../util/launch-target.js';
 import { planMacosPlistProgramArguments, renderMacosLaunchAgentPlist, resolveMacosDaemonLaunchFacts } from '../util/macos-launch-agent.js';
 import { enableSystemdUserLinger, formatSystemdLingerFailureMessage } from '../util/systemd-linger.js';
+import { ensureLinuxDaemonKeepalive } from '../util/linux-keepalive.js';
 import { renderRecoveryExecStart, renderSystemdStartLimitBlock, renderSystemdTerminalDiagnostics } from '../util/systemd-unit.js';
 import { installRecoveryUnits } from '../util/systemd-recovery-install.js';
 import { resolveImcodesHome } from '../util/windows-daemon-lock.js';
@@ -480,6 +481,13 @@ WantedBy=default.target
   } else {
     console.log(`Note: ${formatSystemdLingerFailureMessage(linger.user)}`);
     console.log('The daemon may stop when you log out until this is fixed.');
+  }
+  if (!service.scoped) {
+    ensureLinuxDaemonKeepalive({
+      skipUnitRepair: true,
+      skipRecovery: true,
+      skipLinger: true,
+    });
   }
   console.log(`Systemd user service installed: ${servicePath}`);
 }

@@ -123,5 +123,5 @@ export function buildGeneratedImageReportingPrompt(): string {
  * outside user-authored prompt caps.
  */
 export function buildFilePathReportingPrompt(): string {
-  return `${buildFileOutputContract()}\n${buildCloudDocOutputContract()}\n${buildRemoteDesktopOutputContract()}\nCall record_deliverable for final user-facing videos, docs, images, bundles, or cloud docs (skip temp/intermediate code files).`;
+  return `${buildFileOutputContract()}\n${buildCloudDocOutputContract()}\n${buildRemoteDesktopOutputContract()}\nMANDATORY: Call record_deliverable BEFORE your final reply in the same turn when creating, updating, re-rendering, reworking, or replacing final user-facing deliverables (video/doc/image/bundle/cloud doc; skip temp/intermediate code; never only paste paths). Updates: pass deliverableId/groupKey + latest items/summary to re-anchor the capsule & order. Task pairs: Brain MUST call it in the main session before delivering sub-session outputs.`;
 }

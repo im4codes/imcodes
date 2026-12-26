@@ -1,10 +1,10 @@
-import { spawn } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { CODEX_MODEL_IDS, selectLatestCodexSolModel } from '../shared/models/options.js';
 import { getCodexHome } from '../util/codex-rollout-path.js';
 import { killProcessTree } from '../util/kill-process-tree.js';
+import { spawnWithLinuxOomProtection } from '../util/linux-oom-score.js';
 import type { ProviderQuotaMeta } from '../../shared/provider-quota.js';
 import { formatProviderQuotaLabel } from '../../shared/provider-quota.js';
 import { isMeaningfulCodexCreditsPayload } from '../../shared/codex-credit-history.js';
@@ -35,6 +35,7 @@ export interface CodexRuntimeConfig {
   availableModels?: string[];
   models?: CodexModelInfo[];
   defaultModel?: string;
+  modelCatalogSource?: 'live' | 'static-fallback';
   isAuthenticated?: boolean;
   probeError?: string;
 }
@@ -186,7 +187,7 @@ export async function callCodexAppServerMethod<T>(
   pickResult: (msg: Record<string, any>) => T | undefined,
 ): Promise<T | undefined> {
   return await new Promise<T | undefined>((resolve) => {
-    const child = spawn('codex', ['app-server'], {
+    const child = spawnWithLinuxOomProtection('codex', ['app-server'], {
       stdio: ['pipe', 'pipe', 'pipe'],
       env: process.env,
     });
@@ -277,7 +278,7 @@ async function readCodexRateLimitsViaAppServer(): Promise<RateLimitSnapshot | un
 
 async function readCodexModelsViaAppServer(): Promise<CodexModelInfo[] | undefined> {
   return await new Promise<CodexModelInfo[] | undefined>((resolve) => {
-    const child = spawn('codex', ['app-server'], {
+    const child = spawnWithLinuxOomProtection('codex', ['app-server'], {
       stdio: ['pipe', 'pipe', 'pipe'],
       env: process.env,
     });
@@ -607,8 +608,9 @@ export async function getCodexRuntimeConfig(options: CodexRuntimeConfigOptions =
         .then((data) => data.models)
         .catch(() => [] as CodexModelInfo[])
       : [];
-    const models = cachedFileCatalog.length > 0 ? cachedFileCatalog : fallbackCodexModels();
-    const defaultModel = cachedFileCatalog.length > 0
+    const hasFileCatalog = cachedFileCatalog.length > 0;
+    const models = hasFileCatalog ? cachedFileCatalog : fallbackCodexModels();
+    const defaultModel = hasFileCatalog
       ? selectLatestCodexSolModel(models)
       : (models.find((model) => model.isDefault)?.id ?? models[0]?.id);
     return {
@@ -616,6 +618,7 @@ export async function getCodexRuntimeConfig(options: CodexRuntimeConfigOptions =
       availableModels: models.map((model) => model.id),
       models,
       ...(defaultModel ? { defaultModel } : {}),
+      modelCatalogSource: hasFileCatalog ? 'live' : 'static-fallback',
     };
   }
 
@@ -659,6 +662,7 @@ export async function getCodexRuntimeConfig(options: CodexRuntimeConfigOptions =
     availableModels: models.map((model) => model.id),
     models,
     ...(defaultModel ? { defaultModel } : {}),
+    modelCatalogSource: hasLiveCatalog ? 'live' : 'static-fallback',
     ...(hasLiveCatalog ? { isAuthenticated: true } : {}),
     ...(modelProbeError ? { probeError: modelProbeError } : {}),
   };

@@ -14,6 +14,10 @@ import {
   type ControlledNodeHostAutoLinkOutcome,
 } from '../../../shared/controlled-node-host-link.js';
 import { logAudit } from '../security/audit.js';
+import {
+  bumpDbAdmissionEpochAndNotify,
+  invalidateMachineAdmissionCacheAndNotify,
+} from '../share/machine-admission-cache.js';
 
 export const MACHINE_HOST_LINK_AUDIT = {
   LINK: 'machine.host_link',
@@ -58,19 +62,40 @@ export async function setControlledNodeHost(db: Database, input: {
   hostServerId: string | null;
 }): Promise<void> {
   const { userId, nodeServerId, hostServerId } = input;
+  const affectedServerIds = new Set<string>([nodeServerId]);
+  if (hostServerId !== null) affectedServerIds.add(hostServerId);
   await db.transaction(async (tx) => {
+    const prev = await tx.queryOne<{ host_server_id: string | null }>(
+      'SELECT host_server_id FROM servers WHERE id = $1 AND user_id = $2',
+      [nodeServerId, userId],
+    );
+    if (prev?.host_server_id) affectedServerIds.add(prev.host_server_id);
     if (hostServerId !== null) {
-      await tx.execute(
+      const displaced = await tx.query<{ id: string }>(
         `UPDATE servers SET host_server_id = NULL
-          WHERE host_server_id = $1 AND user_id = $2 AND node_role = $3 AND id <> $4`,
+          WHERE host_server_id = $1 AND user_id = $2 AND node_role = $3 AND id <> $4
+          RETURNING id`,
         [hostServerId, userId, NODE_ROLE.CONTROLLED, nodeServerId],
       );
+      for (const row of displaced) {
+        if (row?.id) affectedServerIds.add(row.id);
+      }
     }
     await tx.execute(
       'UPDATE servers SET host_server_id = $2 WHERE id = $1 AND user_id = $3',
       [nodeServerId, hostServerId, userId],
     );
+    await bumpDbAdmissionEpochAndNotify(tx, {
+      serverIds: [...affectedServerIds],
+      userId,
+      reason: 'host_link_changed',
+    });
   });
+  await invalidateMachineAdmissionCacheAndNotify(db, {
+    serverIds: [...affectedServerIds],
+    userId,
+    reason: 'host_link_changed',
+  }, { skipDbEpochBump: true });
 }
 
 /**
@@ -125,6 +150,15 @@ export async function autoLinkControlledNodeHost(db: Database, input: {
     [nodeServerId, hostServerId, node.host_server_id],
   );
   if (!updated) return CONTROLLED_NODE_HOST_AUTO_LINK_OUTCOME.KEPT;
+  await invalidateMachineAdmissionCacheAndNotify(db, {
+    serverIds: [
+      nodeServerId,
+      hostServerId,
+      ...(node.host_server_id ? [node.host_server_id] : []),
+    ],
+    userId: node.user_id,
+    reason: 'host_link_changed',
+  });
   await logAudit({
     userId: node.user_id,
     action: MACHINE_HOST_LINK_AUDIT.LINK,

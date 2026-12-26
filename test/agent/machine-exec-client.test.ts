@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { execRemote, listMachines, MachineControlPlaneError } from '../../src/daemon/machine-exec-client.js';
+import { execRemote, listMachines, MachineControlPlaneError, MAX_LIST_RESPONSE_BYTES, resolveMachineListMaxResponseBytes } from '../../src/daemon/machine-exec-client.js';
 import {
   encodeMachineExecHttpEnvelope,
   encodeMachineExecHttpStreamChunk,
@@ -8,6 +8,7 @@ import {
   MACHINE_EXEC_HTTP_RESPONSE_MAX_BYTES,
   MACHINE_EXEC_HTTP_STREAM_CONTENT_TYPE,
   MACHINE_LIST_MAX_ITEMS,
+  MACHINE_LIST_MAX_ITEMS_ENV,
   REMOTE_EXEC_MAX_OUTPUT_BYTES,
   type RemoteExecResult,
 } from '../../shared/remote-exec.js';
@@ -253,6 +254,107 @@ describe('listMachines client — bounded strict, typed control-plane failure', 
     await expect(listMachines({ ...opts, fetchImpl: list200([{ ...items[0], refName: 'bad target' }]) })).rejects.toBeInstanceOf(MachineControlPlaneError);
     const tooMany = Array.from({ length: MACHINE_LIST_MAX_ITEMS + 1 }, (_v, i) => ({ ...items[0], serverId: `s${i}`, refName: `r${i}` }));
     await expect(listMachines({ ...opts, fetchImpl: list200(tooMany) })).rejects.toBeInstanceOf(MachineControlPlaneError);
+  });
+  it('accepts default MACHINE_LIST_MAX_ITEMS (200) full DTOs within MAX_LIST_RESPONSE_BYTES and scales byte cap proportionally for 2000+', async () => {
+    const buildFullItem = (i: number) => ({
+      serverId: `srv_${String(i).padStart(6, '0')}_abcdef`,
+      nodeId: String(BigInt(CONTROLLED_NODE_ID_MIN) + BigInt(i)),
+      name: `controlled-node-${String(i).padStart(4, '0')}`,
+      refName: `node-${String(i).padStart(4, '0')}`,
+      displayName: `Production Node ${String(i).padStart(4, '0')} (rack-a)`,
+      online: i % 2 === 0,
+      nodeRole: 'controlled',
+      execEnabled: true,
+      os: i % 3 === 0 ? 'win' : i % 3 === 1 ? 'mac' : 'linux',
+      lastSeenMs: 1_760_000_000_000 + i,
+      accessRole: 'owner',
+      daemonVersion: '2026.12.100-dev.1234',
+      updateAvailable: false,
+      autoUnlockConfigured: true,
+      hostServerId: `host_${String(i % 20).padStart(4, '0')}`,
+      teamIds: ['team-alpha-001', 'team-beta-002'],
+      teamNames: ['Operations Cluster', 'Production West'],
+      upgradeStatus: 'idle',
+      upgradeTargetVersion: '2026.12.101',
+      upgradeReason: 'none',
+      capabilities: [
+        'exec_remote',
+        'file_transfer',
+        'remote_desktop',
+        'remote_desktop_installable',
+        'computer_use',
+        'port_forward',
+        'terminal_pty',
+        'local_panel',
+        'worker_refresh',
+        'auto_unlock',
+      ],
+    });
+
+    expect(MAX_LIST_RESPONSE_BYTES).toBe(1_000_000);
+    expect(resolveMachineListMaxResponseBytes(MACHINE_LIST_MAX_ITEMS)).toBe(MAX_LIST_RESPONSE_BYTES);
+    expect(resolveMachineListMaxResponseBytes(2000)).toBe(2000 * 4_096);
+    expect(resolveMachineListMaxResponseBytes(5000)).toBe(5000 * 4_096);
+
+    const defaultMaxFleet = Array.from({ length: MACHINE_LIST_MAX_ITEMS }, (_v, i) => buildFullItem(i));
+    const defaultPayload = JSON.stringify({ machines: defaultMaxFleet });
+    expect(Buffer.byteLength(defaultPayload, 'utf8')).toBeLessThanOrEqual(MAX_LIST_RESPONSE_BYTES);
+    const defaultListed = await listMachines({ ...opts, includeOffline: true, fetchImpl: raw(200, defaultPayload) });
+    expect(defaultListed).toHaveLength(MACHINE_LIST_MAX_ITEMS);
+
+    const overByteCap = ' '.repeat(resolveMachineListMaxResponseBytes(MACHINE_LIST_MAX_ITEMS) + 1);
+    await expect(listMachines({ ...opts, fetchImpl: raw(200, overByteCap) }))
+      .rejects.toMatchObject({
+        name: 'MachineControlPlaneError',
+        kind: 'malformed',
+        message: expect.stringContaining('exceeded byte cap'),
+      });
+
+    const prev = process.env[MACHINE_LIST_MAX_ITEMS_ENV];
+    try {
+      process.env[MACHINE_LIST_MAX_ITEMS_ENV] = '2000';
+      const fleet2000 = Array.from({ length: 2000 }, (_v, i) => buildFullItem(i));
+      const payload2000 = JSON.stringify({ machines: fleet2000 });
+      expect(Buffer.byteLength(payload2000, 'utf8')).toBeLessThanOrEqual(resolveMachineListMaxResponseBytes(2000));
+      const listed2000 = await listMachines({ ...opts, includeOffline: true, fetchImpl: raw(200, payload2000) });
+      expect(listed2000).toHaveLength(2000);
+    } finally {
+      if (prev === undefined) delete process.env[MACHINE_LIST_MAX_ITEMS_ENV];
+      else process.env[MACHINE_LIST_MAX_ITEMS_ENV] = prev;
+    }
+  });
+  it('honors IMCODES_MACHINE_LIST_MAX_ITEMS dynamically, declares ?maxItems= to server, and scales response byte cap proportionally', async () => {
+    const prev = process.env[MACHINE_LIST_MAX_ITEMS_ENV];
+    try {
+      const seenUrls: string[] = [];
+      const capture200 = (machines: unknown) => (async (url: string | URL | Request) => {
+        seenUrls.push(String(url));
+        return new Response(JSON.stringify({ machines }), { status: 200 });
+      }) as unknown as typeof fetch;
+
+      delete process.env[MACHINE_LIST_MAX_ITEMS_ENV];
+      expect(await listMachines({ ...opts, includeOffline: true, fetchImpl: capture200(items) })).toHaveLength(3);
+      expect(seenUrls.at(-1)).toContain('maxItems=200');
+
+      process.env[MACHINE_LIST_MAX_ITEMS_ENV] = '2';
+      expect(await listMachines({ ...opts, includeOffline: true, fetchImpl: capture200(items.slice(0, 2)) })).toHaveLength(2);
+      expect(seenUrls.at(-1)).toContain('maxItems=2');
+      await expect(listMachines({ ...opts, includeOffline: true, fetchImpl: list200(items) }))
+        .rejects.toMatchObject({ name: 'MachineControlPlaneError', kind: 'malformed' });
+
+      process.env[MACHINE_LIST_MAX_ITEMS_ENV] = '2500';
+      const overDefault = Array.from({ length: 2500 }, (_v, i) => ({
+        ...items[0],
+        serverId: `dyn_${i}`,
+        nodeId: String(BigInt(CONTROLLED_NODE_ID_MIN) + BigInt(i)),
+        refName: `dyn-${i}`,
+      }));
+      expect(await listMachines({ ...opts, includeOffline: true, fetchImpl: capture200(overDefault) })).toHaveLength(2500);
+      expect(seenUrls.at(-1)).toContain('maxItems=2500');
+    } finally {
+      if (prev === undefined) delete process.env[MACHINE_LIST_MAX_ITEMS_ENV];
+      else process.env[MACHINE_LIST_MAX_ITEMS_ENV] = prev;
+    }
   });
   it('accepts hostServerId, the additive field that took the control plane down', async () => {
     // A controlled node co-located with a daemon carries host_server_id, and the

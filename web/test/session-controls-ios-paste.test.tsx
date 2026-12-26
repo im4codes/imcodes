@@ -1070,4 +1070,100 @@ describe('SessionControls iOS native UIPasteControl overlay', () => {
     expect(dualInputA).toBeTruthy();
     dual.unmount();
   });
+
+  it('ignores non-overlay high-frequency mutations and ambient animationend events while still hiding immediately on modal occlusion', async () => {
+    const view = render(
+      <SessionControls
+        ws={makeWs() as any}
+        serverId="srv-thermal-filter"
+        activeSession={makeSession('sess-thermal')}
+        quickData={makeQuickData() as any}
+      />,
+    );
+
+    const pasteBtn = screen.getByTestId('composer-paste-btn') as HTMLButtonElement;
+    pasteBtn.getBoundingClientRect = () => new DOMRect(300, 770, 28, 28);
+    let occluded = false;
+    const elementFromPointSpy = vi.fn(() => (occluded ? document.body : pasteBtn));
+    Object.defineProperty(document, 'elementFromPoint', {
+      configurable: true,
+      value: elementFromPointSpy,
+    });
+
+    await waitFor(() => expect(pluginMocks.syncOverlay).toHaveBeenCalledTimes(1));
+    elementFromPointSpy.mockClear();
+
+    // Build non-overlay high-frequency subtrees (clock, chat timeline, tab bar, usage footer)
+    const clock = document.createElement('div');
+    clock.className = 'daemon-local-clock';
+    const chat = document.createElement('div');
+    chat.className = 'chat-view';
+    const footer = document.createElement('div');
+    footer.className = 'session-usage-footer';
+    document.body.append(clock, chat, footer);
+
+    try {
+      await act(async () => {
+        const tickSpan = document.createElement('span');
+        tickSpan.className = 'daemon-local-clock-digit';
+        tickSpan.textContent = '9';
+        clock.appendChild(tickSpan);
+
+        const chatLine = document.createElement('div');
+        chatLine.textContent = 'streaming chunk';
+        chat.appendChild(chatLine);
+
+        const statusDot = document.createElement('span');
+        footer.appendChild(statusDot);
+
+        const ev = new Event('animationend', { bubbles: true });
+        Object.defineProperty(ev, 'animationName', { value: 'daemon-clock-tick' });
+        tickSpan.dispatchEvent(ev);
+
+        const marqueeEv = new Event('animationend', { bubbles: true });
+        Object.defineProperty(marqueeEv, 'animationName', { value: 'tab-busy-marquee' });
+        footer.dispatchEvent(marqueeEv);
+
+        await new Promise((r) => setTimeout(r, 220));
+      });
+
+      // Zero spurious hit-test reflows from clock ticks, chat streaming, or ambient animations
+      expect(elementFromPointSpy).not.toHaveBeenCalled();
+
+      // Opening a modal dialog via DOM insertion MUST trigger an immediate occlusion check and hide the native overlay
+      const modal = document.createElement('div');
+      modal.setAttribute('role', 'dialog');
+      occluded = true;
+      await act(async () => {
+        document.body.appendChild(modal);
+        await new Promise((r) => setTimeout(r, 30));
+      });
+      expect(elementFromPointSpy).toHaveBeenCalled();
+      expect(pluginMocks.hideOverlay).toHaveBeenCalled();
+      modal.remove();
+
+      // Already-mounted node toggling role="dialog" (and removing it) MUST trigger immediate occlusion check & hide
+      const existingNode = document.createElement('div');
+      document.body.appendChild(existingNode);
+      occluded = false;
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 30));
+      });
+      pluginMocks.hideOverlay.mockClear();
+      elementFromPointSpy.mockClear();
+      occluded = true;
+      await act(async () => {
+        existingNode.setAttribute('role', 'dialog');
+        await new Promise((r) => setTimeout(r, 30));
+      });
+      expect(elementFromPointSpy).toHaveBeenCalled();
+      expect(pluginMocks.hideOverlay).toHaveBeenCalled();
+      existingNode.remove();
+    } finally {
+      clock.remove();
+      chat.remove();
+      footer.remove();
+      view.unmount();
+    }
+  });
 });

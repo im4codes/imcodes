@@ -14,7 +14,7 @@ import {
   taskPairResolveDisplaySessionLabel,
 } from '@shared/task-pair-display.js';
 import { useTranslation } from 'react-i18next';
-import { useEffect, useRef, useState } from 'preact/hooks';
+import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { createPortal } from 'preact/compat';
 import { isHoverPreviewSuppressed, onHoverPreviewSuppressed } from '../hover-preview-gate.js';
 import { isMobileLayout, subscribeDeviceLayoutChange } from '../mobile-device.js';
@@ -149,6 +149,7 @@ export function TaskPairEventChip({
 }) {
   const { t, i18n } = useTranslation();
   const [expanded, setExpanded] = useState(false);
+  const [payloadOpen, setPayloadOpen] = useState(false);
   const [isMobile, setIsMobile] = useState(isMobileLayout);
   const [inViewport, setInViewport] = useState(() => typeof IntersectionObserver !== 'function');
   const [docHidden, setDocHidden] = useState(() => typeof document !== 'undefined' && document.visibilityState === 'hidden');
@@ -285,16 +286,20 @@ export function TaskPairEventChip({
   const title = isAggregate
     ? t('taskPair.card_aggregate_title')
     : taskPairDisplayTitle(event.title, taskId, resolvedBrief ?? (event as Record<string, unknown>).brief) ?? t('taskPair.card_untitled');
-  const displayPayload = {
-    ...payload,
-    title,
-    executorLabel: typeof event.executor === 'string' ? taskPairResolveDisplaySessionLabel(event.executor, event.executorLabel, sessions?.find((entry) => entry.name === event.executor)) : undefined,
-    auditorLabel: typeof event.auditor === 'string' ? taskPairResolveDisplaySessionLabel(event.auditor, event.auditorLabel, sessions?.find((entry) => entry.name === event.auditor)) : undefined,
-  };
-  const payloadForDetails = typeof timestamp === 'number' && Number.isFinite(timestamp)
-    ? { ...displayPayload, _eventTimestamp: new Date(timestamp).toISOString() }
-    : displayPayload;
-  const payloadJson = JSON.stringify(safePayloadValue(payloadForDetails), null, 2) ?? '{}';
+  const shouldFormatPayload = expanded;
+  const payloadJson = useMemo(() => {
+    if (!shouldFormatPayload) return '{}';
+    const displayPayload = {
+      ...payload,
+      title,
+      executorLabel: typeof event.executor === 'string' ? taskPairResolveDisplaySessionLabel(event.executor, event.executorLabel, sessions?.find((entry) => entry.name === event.executor)) : undefined,
+      auditorLabel: typeof event.auditor === 'string' ? taskPairResolveDisplaySessionLabel(event.auditor, event.auditorLabel, sessions?.find((entry) => entry.name === event.auditor)) : undefined,
+    };
+    const payloadForDetails = typeof timestamp === 'number' && Number.isFinite(timestamp)
+      ? { ...displayPayload, _eventTimestamp: new Date(timestamp).toISOString() }
+      : displayPayload;
+    return JSON.stringify(safePayloadValue(payloadForDetails), null, 2) ?? '{}';
+  }, [shouldFormatPayload, payload, title, event.executor, event.executorLabel, event.auditor, event.auditorLabel, sessions, timestamp]);
   const eventTime = formatClockTime(timestamp, i18n?.language);
   // Only a daemon that records Brain notices sends this; its absence shows nothing.
   const brainNotice = event.brainNotice;
@@ -783,9 +788,13 @@ export function TaskPairEventChip({
           {held && <span class="task-pair-chip-held">{t('taskPair.verdict_held')}</span>}
           {event.unusual && <span class="task-pair-chip-unusual">{t('taskPair.unusual')}</span>}
         </footer>}
-        <details class="task-pair-card-payload">
+        <details
+          class="task-pair-card-payload"
+          open={payloadOpen}
+          onToggle={(ev) => setPayloadOpen((ev.currentTarget as HTMLDetailsElement).open)}
+        >
           <summary class="task-pair-card-payload-label" data-copy-ignore="true">{t('taskPair.card_payload')}</summary>
-          <pre>{payloadJson}</pre>
+          {expanded && <pre>{payloadJson}</pre>}
         </details>
         <div class="task-pair-card-bottom-actions">
           <button

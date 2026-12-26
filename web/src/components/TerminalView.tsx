@@ -41,13 +41,13 @@ interface Props {
   preview?: boolean;
   /** Registers this view's frame handler; the returned function unregisters it. */
   onDiff?: TerminalDiffRegistration;
-  onHistory?: (applyHistory: (content: string) => void) => void;
+  onHistory?: (applyHistory: (content: string) => void) => void | (() => void);
   /** Receives a function that focuses the xterm terminal — call it to restore keyboard to xterm. */
-  onFocusFn?: (fn: () => void) => void;
+  onFocusFn?: (fn: () => void) => void | (() => void);
   /** Receives a function that fits the terminal to its container and syncs size to tmux. */
-  onFitFn?: (fn: () => void) => void;
+  onFitFn?: (fn: () => void) => void | (() => void);
   /** Receives a function that forces the terminal to scroll to the bottom. */
-  onScrollBottomFn?: (fn: () => void) => void;
+  onScrollBottomFn?: (fn: () => void) => void | (() => void);
   /** When true, allow keyboard input on mobile (for shell/ssh sessions). */
   mobileInput?: boolean;
   /** Optional callback invoked on a non-scroll tap inside the terminal on mobile when interactive. */
@@ -620,10 +620,10 @@ export function TerminalView({ sessionName, ws, connected, transport, active = t
     fitRef.current = fitAddon;
 
     // Expose focus function so parent can restore keyboard to xterm after button clicks
-    onFocusFn?.(() => term.focus());
+    const disposeFocusFn = onFocusFn?.(() => term.focus());
 
     // Expose scroll-to-bottom function so parent can force-snap after sending a message
-    onScrollBottomFn?.(() => { autoFollowRef.current = true; term.scrollToBottom(); });
+    const disposeScrollBottomFn = onScrollBottomFn?.(() => { autoFollowRef.current = true; term.scrollToBottom(); });
 
     // Expose fit function so parent can trigger resize on send / focus
     // Applies a fit only when xterm's own proposed dimensions actually change.
@@ -675,7 +675,7 @@ export function TerminalView({ sessionName, ws, connected, transport, active = t
     };
 
     const doFitAndSnap = () => { scheduleFit(true); };
-    onFitFn?.(doFitAndSnap);
+    const disposeFitFn = onFitFn?.(doFitAndSnap);
 
     // Track window blur and tab visibility deactivation separately, because
     // macOS Space / app switches can deliver blur->focus without hiding or
@@ -855,6 +855,9 @@ export function TerminalView({ sessionName, ws, connected, transport, active = t
       window.removeEventListener('focus', onWindowFocus);
       document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('imcodes:memory-warning', onMemoryWarning);
+      if (typeof disposeFocusFn === 'function') disposeFocusFn();
+      if (typeof disposeScrollBottomFn === 'function') disposeScrollBottomFn();
+      if (typeof disposeFitFn === 'function') disposeFitFn();
       observer.disconnect();
       term.dispose();
       termRef.current = null;
@@ -1036,7 +1039,10 @@ export function TerminalView({ sessionName, ws, connected, transport, active = t
   }, [applyDiff, onDiff]);
 
   useEffect(() => {
-    onHistory?.(applyHistory);
+    const unregister = onHistory?.(applyHistory);
+    return () => {
+      if (typeof unregister === 'function') unregister();
+    };
   }, [applyHistory, onHistory]);
 
   useEffect(() => {

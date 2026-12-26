@@ -7,6 +7,7 @@ import {
   NON_DEVELOPER_MODE_PREF_KEY,
 } from '../../../shared/non-developer-mode.js';
 import type { Database } from './client.js';
+import { invalidateMachineAdmissionCacheAndNotify } from '../share/machine-admission-cache.js';
 import type { ContextModelConfig } from '../../../shared/context-types.js';
 import type {
   ShareAuthorizationSnapshot,
@@ -1210,6 +1211,7 @@ export async function upsertDbSession(
 
 export async function deleteDbSession(db: Database, serverId: string, name: string): Promise<void> {
   await db.execute('DELETE FROM sessions WHERE server_id = $1 AND name = $2', [serverId, name]);
+  await invalidateMachineAdmissionCacheAndNotify(db, { serverId, reason: 'session_binding_changed' });
 }
 
 export async function updateSessionLabel(db: Database, serverId: string, name: string, label: string | null): Promise<void> {
@@ -1224,6 +1226,7 @@ export async function updateProjectName(db: Database, serverId: string, sessionN
     'UPDATE sessions SET project_name = $1, updated_at = GREATEST(COALESCE(updated_at, 0) + 1, $2) WHERE server_id = $3 AND name = $4',
     [projectName, Date.now(), serverId, sessionName],
   );
+  await invalidateMachineAdmissionCacheAndNotify(db, { serverId, reason: 'session_binding_changed' });
 }
 
 export interface SessionStateUpdateInput {

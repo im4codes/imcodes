@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
+import { spawnWithLinuxOomProtection } from '../../util/linux-oom-score.js';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { Readable, Transform, Writable } from 'node:stream';
@@ -1502,14 +1503,14 @@ export class CursorAcpProvider implements TransportProvider {
       throw this.makeError(PROVIDER_ERROR_CODES.CONNECTION_LOST, 'Cursor provider disconnected or superseded during spawn setup', true);
     }
 
-    const child = spawn(resolved.executable, [...resolved.prependArgs, 'acp'], {
+    const child = spawnWithLinuxOomProtection(resolved.executable, [...resolved.prependArgs, 'acp'], {
       detached: process.platform !== 'win32',
       cwd: spawnCwd,
       env,
       stdio: ['pipe', 'pipe', 'pipe'],
       shell: false,
       windowsHide: true,
-    }) as ChildProcessWithoutNullStreams;
+    }, spawn) as ChildProcessWithoutNullStreams;
 
     this.child = child;
     const resource = bindSharedProviderProcessResource(this.id, child);

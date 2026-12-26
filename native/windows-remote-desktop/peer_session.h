@@ -22,6 +22,7 @@
 #include "third_party/imcodes_remote_desktop/common/traffic_stats.h"
 #include "third_party/imcodes_remote_desktop/common/clipboard_paste_assembler.h"
 #include "third_party/imcodes_remote_desktop/display_capture.h"
+#include "third_party/imcodes_remote_desktop/external_display_source.h"
 #include "third_party/imcodes_remote_desktop/input_injector.h"
 #include "third_party/imcodes_remote_desktop/json_protocol.h"
 #include "third_party/imcodes_remote_desktop/windows_platform_adapters.h"
@@ -212,6 +213,8 @@ class PeerSession final : public webrtc::PeerConnectionObserver,
   void SyncCaptureFrameRate();
   void SetAudioEnabled(bool enabled);
   bool ReleaseInput();
+  bool IsSelectedDisplayExternal() const noexcept;
+  ExternalDisplayTarget ActiveExternalTarget() const;
   bool RefreshCommonTopology();
   std::string InputControllerId(const std::string& channel) const;
   void TouchActivity();
@@ -255,6 +258,8 @@ class PeerSession final : public webrtc::PeerConnectionObserver,
   const webrtc::scoped_refptr<webrtc::PeerConnectionFactoryInterface> factory_;
   std::vector<DisplayInfo> displays_;
   InputArbiter* const input_;
+  std::unique_ptr<ExternalDisplayInputClient> external_input_;
+  std::optional<ExternalDisplayTarget> active_external_input_target_;
   std::unique_ptr<common::NativeCaptureAdapter> capture_adapter_;
   std::unique_ptr<WindowsDisplayAdapter> display_adapter_;
   std::unique_ptr<WindowsClipboardAdapter> clipboard_adapter_;

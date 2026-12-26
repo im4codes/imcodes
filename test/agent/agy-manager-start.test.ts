@@ -2,7 +2,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
-import { switchSessionModelNow, restartSessionNow, handoffSessionConversation } from '../../src/daemon/command-handler.js';
+import { switchSessionModelNow, restartSessionNow, handoffSessionConversation, type WatchdogHandoffOutcome } from '../../src/daemon/command-handler.js';
+import { PROVIDER_CANCEL_ORIGINS } from '../../src/agent/transport-provider.js';
+import { getResendEntries } from '../../src/daemon/transport-resend-queue.js';
 import { PROVIDER_ERROR_CODES } from '../../shared/provider-error-codes.js';
 import { timelineEmitter } from '../../src/daemon/timeline-emitter.js';
 import { timelineStore } from '../../src/daemon/timeline-store.js';
@@ -479,6 +481,84 @@ describe('AG provider-switch failure recovery', () => {
     await send(name, 'second turn clean');
     const secondPrompt = JSON.stringify(rows().filter((row) => row.method === 'session/prompt').at(-1));
     expect(secondPrompt).not.toContain('HANDOFF_GOAL_ALPHA');
+  });
+
+  it('watchdog handoff seals late targetMachineNodeId messages arriving during async timeline read and drains them once on fresh ACP session without duplicate continue', async () => {
+    await acp();
+    const name = names[0];
+    await launchTransportSession({ name, projectName: 'realproj', role: 'brain', agentType: AGY_SDK_PROVIDER_ID, projectDir: home, identityPrompt: 'fixture', fresh: true });
+    await send(name, 'initial turn before stall');
+    const oldRuntime = getTransportRuntime(name)!;
+    expect(oldRuntime).toBeTruthy();
+
+    vi.spyOn(timelineStore, 'readCompletedTextTail').mockResolvedValue([
+      { eventId: 'u-wd-1', sessionId: name, ts: 10, seq: 1, epoch: 1, source: 'daemon', confidence: 'high', type: 'user.message', payload: { text: 'WD_GOAL_REAL' } },
+      { eventId: 'a-wd-1', sessionId: name, ts: 20, seq: 2, epoch: 1, source: 'daemon', confidence: 'high', type: 'assistant.text', payload: { text: 'WD_PROGRESS_REAL', streaming: false } },
+    ]);
+
+    // Simulate an async gap during relaunch (timelineStore.readPreferred resolves AFTER a late message arrives on oldRuntime).
+    const origReadPreferred = timelineStore.readPreferred.bind(timelineStore);
+    const origSnapshot = oldRuntime.getActivitySnapshot.bind(oldRuntime);
+    let injectedLate = false;
+    let injectError: unknown;
+    vi.spyOn(timelineStore, 'readPreferred').mockImplementationOnce(async (sid, opts) => {
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      if (!injectedLate) {
+        injectedLate = true;
+        try {
+          // Force oldRuntime to enqueue (simulate active turn in flight) with targetMachineNodeId + attachment!
+          vi.spyOn(oldRuntime, 'getActivitySnapshot').mockImplementation((snapOpts) => ({
+            ...origSnapshot(snapOpts),
+            blockingWorkCount: 1,
+          }));
+          const queuedRes = oldRuntime.send(
+            'LATE_TARGETED_MSG_REAL',
+            'late-targeted-cmd-1',
+            [{ path: '/tmp/late.png', name: 'late.png', mimeType: 'image/png', size: 16 }],
+            undefined,
+            { targetMachineNodeId: '1234567890' },
+          );
+          expect(queuedRes).toBe('queued');
+          expect(oldRuntime.pendingCount).toBe(1);
+          expect(oldRuntime.pendingEntriesForResend[0]).toMatchObject({
+            clientMessageId: 'late-targeted-cmd-1',
+            targetMachineNodeId: '1234567890',
+          });
+        } catch (err) {
+          injectError = err;
+        }
+      }
+      return origReadPreferred(sid, opts);
+    });
+
+    const outcomes: WatchdogHandoffOutcome[] = [];
+    await handoffSessionConversation(store.getSession(name)!, undefined, undefined, {
+      forceAutoContinue: true,
+      preservePendingMessages: true,
+      cancelOrigin: PROVIDER_CANCEL_ORIGINS.STALE_WATCHDOG,
+      onOutcome: (o) => outcomes.push(o),
+    });
+
+    if (injectError) throw injectError;
+    expect(outcomes).toEqual([{ status: 'completed' }]);
+    expect(injectedLate).toBe(true);
+    expect(getResendEntries(name)).toEqual([]);
+
+    // Wait briefly for the drained turn to hit the fresh ACP child.
+    const deadline = Date.now() + 5_000;
+    while (Date.now() < deadline) {
+      const promptsNow = rows().filter((row) => row.method === 'session/prompt');
+      if (promptsNow.length >= 2) break;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+
+    const prompts = rows().filter((row) => row.method === 'session/prompt');
+    // Exactly 1 prior turn + 1 late preserved turn on the fresh ACP session (NO duplicate Continue prompt!).
+    expect(prompts).toHaveLength(2);
+    const freshPromptText = JSON.stringify(prompts[1]);
+    expect(freshPromptText).toContain('LATE_TARGETED_MSG_REAL');
+    expect(freshPromptText).toContain('WD_GOAL_REAL');
+    expect(freshPromptText).not.toContain('Continue the interrupted work');
   });
 
   it('heals carbon-polluted legacy default AGY sessions while preserving explicit user-chosen AGY models across daemon restart, subsession rebuild, and fresh reset (Start over)', async () => {

@@ -4111,8 +4111,10 @@ mod platform_pty {
                 }
                 #[cfg(target_os = "linux")]
                 {
+                    // Keep PTY shells (400) above host services (0) and daemon (~200),
+                    // but strictly below agent workloads (700) and exec_remote (800).
                     const PATH: &[u8] = b"/proc/self/oom_score_adj\0";
-                    const VAL: &[u8] = b"600";
+                    const VAL: &[u8] = b"400";
                     let fd = libc::open(
                         PATH.as_ptr().cast::<libc::c_char>(),
                         libc::O_WRONLY | libc::O_CLOEXEC,

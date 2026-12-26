@@ -123,7 +123,7 @@ export function TaskModeQuickCiteBar({
           class="global-task-cite-panel"
           data-testid={`${testIdPrefix}-cite-machine-panel`}
           role="region"
-          aria-label={t('machine.category', 'Machine')}
+          aria-label={t('machine.category', 'Controlled Nodes')}
         >
           <div class="global-task-cite-search-row">
             <input
@@ -131,7 +131,7 @@ export function TaskModeQuickCiteBar({
               class="global-task-cite-search"
               data-testid={`${testIdPrefix}-cite-search`}
               value={query}
-              placeholder={t('machine.search_placeholder', 'Search machines')}
+              placeholder={t('machine.search_placeholder', 'Search controlled nodes')}
               onInput={(e) => setQuery((e.currentTarget as HTMLInputElement).value)}
             />
           </div>
@@ -139,11 +139,11 @@ export function TaskModeQuickCiteBar({
             <div class="global-task-cite-empty">{t('common.loading', 'Loading…')}</div>
           )}
           {machineError != null && machines.length === 0 && (
-            <div class="global-task-cite-empty is-error">{t('machine.error.list_unavailable', 'Machines unavailable')}</div>
+            <div class="global-task-cite-empty is-error">{t('machine.error.list_unavailable', 'Controlled nodes unavailable')}</div>
           )}
           {machineLoaded && filteredMachines.length === 0 && (
             <div class="global-task-cite-empty" data-testid={`${testIdPrefix}-cite-empty`}>
-              {query.trim() ? t('machine.no_results', 'No machines match your search') : t('machine.empty', 'No machines available')}
+              {query.trim() ? t('machine.no_results', 'No controlled nodes match your search') : t('machine.empty', 'No controlled nodes available')}
             </div>
           )}
           {filteredMachines.length > 0 && (

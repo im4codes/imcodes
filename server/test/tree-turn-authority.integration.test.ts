@@ -39,6 +39,7 @@ import { createDatabase, type Database } from '../src/db/client.js';
 import { runMigrations } from '../src/db/migrate.js';
 import { createServer, createUser, upsertDbSession } from '../src/db/queries.js';
 import { createOrUpdateShare, setServerShareExecGrant } from '../src/db/tab-sharing.js';
+import { invalidateMachineAdmissionCache } from '../src/share/machine-admission-cache.js';
 import { generateControlledNodeId } from '../src/services/controlled-node-identity.js';
 import { randomHex, signJwt, verifyJwt } from '../src/security/crypto.js';
 import {
@@ -1895,6 +1896,7 @@ describe('pure in-memory server-stateful opaque tree turn grants', () => {
 
       // Same team host WITH cli_control_enabled = FALSE MUST fail closed (never absent_owner)
       await db.execute(`UPDATE servers SET cli_control_enabled = FALSE WHERE id = $1`, [M_CLI_TEAM]);
+      invalidateMachineAdmissionCache(db, { serverId: M_CLI_TEAM, reason: 'cli_control' });
       const reqCliDisabled = `req-clidis-${randomHex(4)}`;
       dCliTeam.emit('message', Buffer.from(JSON.stringify({
         type: DAEMON_MSG.TURN_AUTHORITY_REFRESH,
@@ -2102,6 +2104,7 @@ describe('pure in-memory server-stateful opaque tree turn grants', () => {
 
         clearTurnAuthorityGrantsForTests();
         await db.execute(`UPDATE servers SET cli_control_enabled = FALSE WHERE id = $1`, [M_CLI_TEAM]);
+        invalidateMachineAdmissionCache(db, { serverId: M_CLI_TEAM, reason: 'cli_control' });
         const reqCliPersDis = `req-clipersdis-${randomHex(4)}`;
         dCliTeam.emit('message', Buffer.from(JSON.stringify({
           type: DAEMON_MSG.TURN_AUTHORITY_REFRESH,

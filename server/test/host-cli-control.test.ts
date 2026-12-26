@@ -17,6 +17,7 @@ import { resolveDaemonCallerAuthority } from '../src/security/daemon-scope.js';
 import { admitMachineAction, issueSharedMachineAuthorityForSession } from '../src/share/shared-machine-authority.js';
 import { gateMachineAction, resetMachineActionGateForTests } from '../src/security/machine-action-gate.js';
 import { resolveHostCliControlPolicy, isControlledTargetWithinHostCliControlPolicy, isHostCliControlAutoUnlockEnabled } from '../src/share/host-cli-control.js';
+import { invalidateMachineAdmissionCache } from '../src/share/machine-admission-cache.js';
 import { isSharedOrContributedServer } from '../src/security/server-share-boundary.js';
 import { __setLoadedEnterpriseServerPluginForTests } from '../src/enterprise-host.js';
 import { buildEnterpriseHostDeps } from '../src/index.js';
@@ -820,6 +821,7 @@ describe('host CLI control & group authorization', () => {
 
     // Explicit empty teamIds=[] while user belongs to teams -> fail-closed empty list and NO_ACCESS
     host.cli_control_team_ids = [];
+    invalidateMachineAdmissionCache(state.db, { serverId: 'host-1', reason: 'cli_control' });
     const emptyRes = await app.request('/api/machines', { headers: daemonHeaders('host-1', 'tok-host-1') });
     expect(emptyRes.status).toBe(200);
     await expect(emptyRes.json()).resolves.toEqual({ machines: [] });
@@ -836,6 +838,7 @@ describe('host CLI control & group authorization', () => {
 
     // Real shared participant turn NEVER inherits cli_control_enabled!
     host.cli_control_team_ids = ['team-a'];
+    invalidateMachineAdmissionCache(state.db, { serverId: 'host-1', reason: 'cli_control' });
     state.sessions.set('host-1\0deck_s_brain', { server_id: 'host-1', name: 'deck_s_brain', project_name: 'proj' });
     state.sessionShares.set('ss-1', { server_id: 'host-1', target_user_id: 'teammate-1', session_name: 'deck_s_brain', role: 'participant' });
     const partToken = await issueSharedMachineAuthorityForSession(state.db, {
@@ -1347,6 +1350,7 @@ describe('host CLI control & group authorization', () => {
 
       // Adding a personal non-enterprise group or direct server share immediately restores strict shared isolation!
       state.machineGroups.push({ server_id: 'host-ent', team_id: 'team-personal' });
+      invalidateMachineAdmissionCache(state.db, { serverId: 'host-ent', reason: 'machine_group' });
       expect(await isSharedOrContributedServer(state.db, 'host-ent')).toBe(true);
       const mixedPersonalPolicy = await resolveHostCliControlPolicy(state.db, {
         sourceServerId: 'host-ent',
@@ -1359,6 +1363,7 @@ describe('host CLI control & group authorization', () => {
         authorizedTeamIds: ['team-ent-a'],
       });
       state.machineGroups.pop();
+      invalidateMachineAdmissionCache(state.db, { serverId: 'host-ent', reason: 'machine_group' });
 
       state.serverShares.push({
         server_id: 'host-ent',
@@ -1368,6 +1373,7 @@ describe('host CLI control & group authorization', () => {
         revoked_at: null,
         expires_at: null,
       });
+      invalidateMachineAdmissionCache(state.db, { serverId: 'host-ent', reason: 'share' });
       expect(await isSharedOrContributedServer(state.db, 'host-ent')).toBe(true);
       const directSharedPolicy = await resolveHostCliControlPolicy(state.db, {
         sourceServerId: 'host-ent',

@@ -243,9 +243,12 @@ describe('a queued pair starts only through admission', () => {
       await flush();
       expect(pair('D2').status).toBe('cancelled');
       expect(sentTo(EXEC2, 'dispatch')).toHaveLength(0);
-      expect(pair('D2').workspace).toMatchObject({ path: preparedPath, status: 'ended' });
+      // Either still registered as ended (awaiting sweep) or already reclaimed cleanly by D1's concurrent immediate sweep.
+      expect(pair('D2').workspace?.path).toBe(preparedPath);
+      expect(['ended', 'removed']).toContain(pair('D2').workspace?.status);
 
       await taskPairService.sweepWorkspaces(now + 48 * 60 * 60_000, { force: true });
+      expect(pair('D2').workspace?.status).toBe('removed');
       expect(existsSync(preparedPath)).toBe(false);
       const worktreesList = execFileSync('git', ['-C', repo, 'worktree', 'list', '--porcelain'], { encoding: 'utf8' });
       expect(worktreesList).not.toContain(preparedPath);

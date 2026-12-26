@@ -32,6 +32,7 @@ type DaemonTcpStream = {
   localReadEnded: boolean;
   remoteWriteEnded: boolean;
   pausedByBackpressure: boolean;
+  pausedByServer: boolean;
   connectTimer?: ReturnType<typeof setTimeout>;
   drainTimer?: ReturnType<typeof setTimeout>;
   drainDeadlineTimer?: ReturnType<typeof setTimeout>;
@@ -126,10 +127,12 @@ function scheduleBackpressureResume(stream: DaemonTcpStream): void {
     if (stream.closed || stream.localReadEnded) return;
     if (stream.link.getWsBufferedAmount() < BACKPRESSURE_RESUME_THRESHOLD) {
       stream.pausedByBackpressure = false;
-      try {
-        stream.socket.resume();
-      } catch {
-        // ignore destroyed socket
+      if (!stream.pausedByServer) {
+        try {
+          stream.socket.resume();
+        } catch {
+          // ignore destroyed socket
+        }
       }
       return;
     }
@@ -203,6 +206,7 @@ function openTcpStream(streamId: number, port: number, link: TcpTunnelLink): voi
     localReadEnded: false,
     remoteWriteEnded: false,
     pausedByBackpressure: false,
+    pausedByServer: false,
   };
 
   streams.set(streamId, stream);
@@ -342,6 +346,30 @@ export function handleTcpTunnelBinaryFrame(data: Buffer, link: TcpTunnelLink): b
   const streams = activeTunnelsByLink.get(link);
   const stream = streams?.get(parsed.streamId);
   if (!stream) {
+    return true;
+  }
+
+  if (parsed.op === TCP_TUNNEL_OP.PAUSE) {
+    if (!stream.closed && !stream.localReadEnded) {
+      stream.pausedByServer = true;
+      try {
+        stream.socket.pause();
+      } catch {
+        // ignore
+      }
+    }
+    return true;
+  }
+
+  if (parsed.op === TCP_TUNNEL_OP.RESUME) {
+    stream.pausedByServer = false;
+    if (!stream.closed && !stream.localReadEnded && !stream.pausedByBackpressure) {
+      try {
+        stream.socket.resume();
+      } catch {
+        // ignore destroyed socket
+      }
+    }
     return true;
   }
 

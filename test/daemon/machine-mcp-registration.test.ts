@@ -6,7 +6,7 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { registerMemoryMcpTools, type MachineToolDeps } from '../../src/daemon/memory-mcp-tools.js';
 import type { McpRuntimeCaller } from '../../src/daemon/memory-mcp-caller.js';
 import { MEMORY_MCP_TOOL_CONTRACTS, MEMORY_MCP_TOOL_NAMES } from '../../shared/memory-mcp-contracts.js';
-import { MACHINE_LIST_MAX_ITEMS, NODE_ROLE, REMOTE_EXEC_MAX_COMMAND_BYTES } from '../../shared/remote-exec.js';
+import { MACHINE_LIST_MAX_ITEMS, MACHINE_LIST_MAX_ITEMS_ENV, NODE_ROLE, REMOTE_EXEC_MAX_COMMAND_BYTES } from '../../shared/remote-exec.js';
 import { FILE_TRANSFER_LIMITS } from '../../shared/transport/file-transfer.js';
 import { CONTROLLED_NODE_ID_MIN } from '../../shared/controlled-node-identity.js';
 
@@ -346,6 +346,39 @@ describe('machine MCP tools — in-process discovery + call parity', () => {
     expect(res.isError).toBe(true);
     expect(mcpToolPayload(res)).toMatchObject({ status: 'error', reason: 'control_plane_unavailable' });
     await client.close();
+  });
+
+  it('honors IMCODES_MACHINE_LIST_MAX_ITEMS dynamically in list_machines output schema and runtime guard', async () => {
+    const prev = process.env[MACHINE_LIST_MAX_ITEMS_ENV];
+    const buildMachines = (count: number) => Array.from({ length: count }, (_, index) => ({
+      name: String(1_000_000_000 + index),
+      online: true,
+      execEnabled: true,
+      role: NODE_ROLE.CONTROLLED,
+    }));
+    try {
+      process.env[MACHINE_LIST_MAX_ITEMS_ENV] = '2';
+      const cappedClient = await connect({ listMachines: () => buildMachines(3), execRemote: okDeps.execRemote });
+      const cappedTools = await cappedClient.listTools();
+      const cappedSchema = cappedTools.tools.find((t) => t.name === MEMORY_MCP_TOOL_NAMES.LIST_MACHINES)!.outputSchema as PublishedSchema;
+      expect(cappedSchema.properties!.machines!.maxItems).toBe(2);
+      const cappedRes = await cappedClient.callTool({ name: MEMORY_MCP_TOOL_NAMES.LIST_MACHINES, arguments: {} });
+      expect(cappedRes.isError).toBe(true);
+      await cappedClient.close();
+
+      process.env[MACHINE_LIST_MAX_ITEMS_ENV] = '2500';
+      const raisedClient = await connect({ listMachines: () => buildMachines(2500), execRemote: okDeps.execRemote });
+      const raisedTools = await raisedClient.listTools();
+      const raisedSchema = raisedTools.tools.find((t) => t.name === MEMORY_MCP_TOOL_NAMES.LIST_MACHINES)!.outputSchema as PublishedSchema;
+      expect(raisedSchema.properties!.machines!.maxItems).toBe(2500);
+      const raisedRes = await raisedClient.callTool({ name: MEMORY_MCP_TOOL_NAMES.LIST_MACHINES, arguments: {} });
+      expect(raisedRes.isError).toBeFalsy();
+      expect((mcpToolPayload(raisedRes) as { machines: unknown[] }).machines).toHaveLength(2500);
+      await raisedClient.close();
+    } finally {
+      if (prev === undefined) delete process.env[MACHINE_LIST_MAX_ITEMS_ENV];
+      else process.env[MACHINE_LIST_MAX_ITEMS_ENV] = prev;
+    }
   });
 
   it('rejects malformed injected list items and does not leak their fields', async () => {

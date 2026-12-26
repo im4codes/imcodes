@@ -6,11 +6,14 @@ import {
 import { activeUserExistsSql } from '../security/user-status.js';
 import { USER_STATUS, isUserStatusActive, userStatusDenialCode } from '../../../shared/user-status.js';
 import { enforceDaemonTokenRoute } from '../security/daemon-token-policy.js';
+import { invalidateMachineAdmissionCacheAndNotify } from '../share/machine-admission-cache.js';
 import { Hono, type Context } from 'hono';
 import {
   assertEnterpriseSchemaGuardInTx,
+  checkEnterpriseAccountBindingLimitInTx,
   getLoadedEnterpriseServerPlugin,
   isEnterpriseSchemaGuardHttpError,
+  withEnterpriseGuardedTransaction,
 } from '../enterprise-host.js';
 import { allowedServerOrigins, isAllowedServerUrl, isCanonicalServerOrigin } from '../security/server-url.js';
 import { controlledNodeInstallCommand, renderControlledNodeInstallScript } from '../services/controlled-node-install-command.js';
@@ -550,13 +553,6 @@ enrollRoutes.post('/v2/ticket', requireAuth({ allowBindOnlyKey: true }), async (
       }
     }
   }
-  // Persist the descriptor so /v2/availability and downstream tooling can
-  // read it without re-hashing. Best-effort; not on the critical mint path.
-  await artifactCatalog.persistDescriptor(c.env.DB as Database, v.descriptor).catch(() => {});
-  if (requestedDescriptor.sha256 !== v.descriptor.sha256) {
-    await artifactCatalog.persistDescriptor(c.env.DB as Database, requestedDescriptor).catch(() => {});
-  }
-
   if (os === CONTROLLED_NODE_OS_LINUX && arch === 'x64'
     && (delivery === CONTROLLED_NODE_TICKET_DELIVERY.INSTALL_COMMAND || isRemoteLink)
     && ticketProfile === CONTROLLED_NODE_ABI_MODERN) {
@@ -756,10 +752,10 @@ enrollRoutes.post('/v2/ticket', requireAuth({ allowBindOnlyKey: true }), async (
   let minted: { row: InsertedTicketRow; issuedTicket: string } | null = null;
   if (targetTeamId !== undefined) {
     let mintTxResult:
-      | { kind: 'denied'; status: 403 | 409 | 503; error: string }
+      | { kind: 'denied'; status: 400 | 403 | 404 | 409 | 503; error: string; reason?: string }
       | { kind: 'ok'; minted: { row: InsertedTicketRow; issuedTicket: string } | null };
     try {
-      mintTxResult = await (c.env.DB as Database).transaction(async (tx) => {
+      mintTxResult = await withEnterpriseGuardedTransaction(c.env.DB as Database, async (tx) => {
         const authz = await verifyTargetTeamAuthorizationInTx(tx, {
           teamId: targetTeamId,
           actorUserId: userId,
@@ -769,6 +765,19 @@ enrollRoutes.post('/v2/ticket', requireAuth({ allowBindOnlyKey: true }), async (
         });
         if (!authz.allowed) {
           return { kind: 'denied' as const, status: authz.status, error: authz.error };
+        }
+        const limitDecision = await checkEnterpriseAccountBindingLimitInTx(tx, {
+          userId,
+          nodeRole: NODE_ROLE.CONTROLLED,
+          source: 'enroll_ticket',
+        });
+        if (!limitDecision.allowed) {
+          return {
+            kind: 'denied' as const,
+            status: limitDecision.status,
+            error: limitDecision.error,
+            ...(limitDecision.reason ? { reason: limitDecision.reason } : {}),
+          };
         }
         // Hold FOR SHARE on the singleton rollout row through INSERT commit so a concurrent
         // disable+revoke rollback serializes with this transaction and never misses in-flight mints.
@@ -787,7 +796,47 @@ enrollRoutes.post('/v2/ticket', requireAuth({ allowBindOnlyKey: true }), async (
       throw err;
     }
     if (mintTxResult.kind === 'denied') {
-      return c.json({ error: mintTxResult.error }, mintTxResult.status);
+      return c.json(
+        { error: mintTxResult.error, ...(mintTxResult.reason ? { reason: mintTxResult.reason } : {}) },
+        mintTxResult.status,
+      );
+    }
+    minted = mintTxResult.minted;
+  } else if (getLoadedEnterpriseServerPlugin()?.checkAccountBindingLimitInTx) {
+    let mintTxResult:
+      | { kind: 'denied'; status: 400 | 403 | 404 | 409; error: string; reason?: string }
+      | { kind: 'ok'; minted: { row: InsertedTicketRow; issuedTicket: string } | null };
+    try {
+      mintTxResult = await withEnterpriseGuardedTransaction(c.env.DB as Database, async (tx) => {
+        const limitDecision = await checkEnterpriseAccountBindingLimitInTx(tx, {
+          userId,
+          nodeRole: NODE_ROLE.CONTROLLED,
+          source: 'enroll_ticket',
+        });
+        if (!limitDecision.allowed) {
+          return {
+            kind: 'denied' as const,
+            status: limitDecision.status,
+            error: limitDecision.error,
+            ...(limitDecision.reason ? { reason: limitDecision.reason } : {}),
+          };
+        }
+        const mintedInTx = await mintTicketRow(tx);
+        return { kind: 'ok' as const, minted: mintedInTx };
+      });
+    } catch (err) {
+      if (err instanceof TicketMintFailedError) {
+        return c.json({ error: 'ticket_mint_failed' }, 500);
+      }
+      const guardErr = isEnterpriseSchemaGuardHttpError(err);
+      if (guardErr) return c.json({ error: guardErr.code }, guardErr.status);
+      throw err;
+    }
+    if (mintTxResult.kind === 'denied') {
+      return c.json(
+        { error: mintTxResult.error, ...(mintTxResult.reason ? { reason: mintTxResult.reason } : {}) },
+        mintTxResult.status,
+      );
     }
     minted = mintTxResult.minted;
   } else {
@@ -805,6 +854,14 @@ enrollRoutes.post('/v2/ticket', requireAuth({ allowBindOnlyKey: true }), async (
   }
   const inserted = minted.row;
   const issuedTicket = minted.issuedTicket;
+
+  // Persist the descriptor so /v2/availability and downstream tooling can
+  // read it without re-hashing. Best-effort and strictly post-mint so denied
+  // requests leave no database writes.
+  await artifactCatalog.persistDescriptor(c.env.DB as Database, v.descriptor).catch(() => {});
+  if (requestedDescriptor.sha256 !== v.descriptor.sha256) {
+    await artifactCatalog.persistDescriptor(c.env.DB as Database, requestedDescriptor).catch(() => {});
+  }
 
   // Fire-and-forget mint audit (event is non-state-bearing, post-commit).
   logAudit({
@@ -3092,6 +3149,7 @@ type RedeemResult =
   | { kind: 'created'; serverId: string; ticketId: string; userId: string; nodeId: string; displayName: string }
   | { kind: 'idempotent'; serverId: string; ticketId: string; userId: string; nodeId: string; refName?: string; displayName: string }
   | { kind: 'mismatch'; ticketId?: string }
+  | { kind: 'policy_denied'; status: 400 | 403 | 404 | 409; error: string; reason?: string }
   | { kind: 'denied' };
 
 enrollRoutes.post('/v2/redeem', async (c) => {
@@ -3111,33 +3169,11 @@ enrollRoutes.post('/v2/redeem', async (c) => {
   const codeHash = sha256Hex(enrollToken);
 
   const now = Date.now();
+  const hasLimitHook = Boolean(getLoadedEnterpriseServerPlugin()?.checkAccountBindingLimitInTx);
   let result: RedeemResult;
   try {
-    result = await c.env.DB.transaction(async (tx) => {
-      // Read target_team_id + owner before locking enrollments_v2 so we can acquire
-      // locks in canonical order (teams -> team_members -> controlled_node_enrollments_v2),
-      // avoiding AB-BA deadlocks with team delete / role change and serializing membership.
-      const candidate = await tx.queryOne<{ owner_user_id: string; target_team_id: string | null }>(
-        `SELECT owner_user_id, target_team_id
-           FROM controlled_node_enrollments_v2
-          WHERE code_hash = $1`,
-        [codeHash],
-      );
-      if (candidate?.target_team_id) {
-        await tx.queryOne<{ id: string }>(
-          'SELECT id FROM teams WHERE id = $1 FOR KEY SHARE',
-          [candidate.target_team_id],
-        );
-        await tx.queryOne<{ role: string }>(
-          `SELECT role
-             FROM team_members
-            WHERE team_id = $1 AND user_id = $2
-            FOR SHARE`,
-          [candidate.target_team_id, candidate.owner_user_id],
-        );
-      }
-
-      const row = await tx.queryOne<{
+    result = await withEnterpriseGuardedTransaction(c.env.DB, async (tx) => {
+      type EnrollmentRedeemRow = {
         id: string;
         owner_user_id: string;
         expires_at: string | null;
@@ -3155,19 +3191,8 @@ enrollRoutes.post('/v2/redeem', async (c) => {
         abi_variants?: unknown;
         artifact_sha256: string;
         delivery: string;
-      }>(
-        `SELECT id, owner_user_id, expires_at, reusable, revoked_at,
-                used_at, redeemed_server_id, host_server_id, target_team_id,
-                install_id, node_token_hash, os, arch, abi_profile, abi_variants, artifact_sha256, delivery
-           FROM controlled_node_enrollments_v2
-          WHERE code_hash = $1
-            AND ${activeUserExistsSql('controlled_node_enrollments_v2.owner_user_id')}
-          FOR UPDATE`,
-        [codeHash],
-      );
-      // A ticket stands for its owner: a disabled (or pending) owner's tickets redeem nothing, whatever their expiry.
-      if (!row) return { kind: 'denied' as const };
-      const existing = await tx.queryOne<{
+      };
+      type ExistingInstallRow = {
         node_token_hash: string;
         redeemed_server_id: string;
         node_id: string | null;
@@ -3176,95 +3201,279 @@ enrollRoutes.post('/v2/redeem', async (c) => {
         abi_profile?: unknown;
         server_revoked_at: number | null;
         server_token_hash: string;
-      }>(
-        `SELECT install.node_token_hash, install.redeemed_server_id,
-                server.node_id, server.ref_name, server.display_name, server.abi_profile,
-                server.revoked_at AS server_revoked_at, server.token_hash AS server_token_hash
-           FROM controlled_node_enrollment_installs AS install
-           JOIN servers AS server ON server.id = install.redeemed_server_id
-          WHERE install.enrollment_id = $1 AND install.install_id = $2`,
-        [row.id, installId],
-      );
-      const runtimeMatchesTicket = isControlledNodeArtifactCompatibleWithRuntime(row.os, row.arch, os, arch, abiProfile)
-        && (normalizeControlledNodeAbiProfile(row.abi_profile) === abiProfile || enrollmentAbiDigest({
-          os: row.os, arch: row.arch, abiProfile: row.abi_profile, sha256: row.artifact_sha256,
-          variants: row.abi_variants, allowVariants: row.delivery === CONTROLLED_NODE_TICKET_DELIVERY.INSTALL_COMMAND
-            || row.delivery === CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK,
-        }, abiProfile));
-      if (
-        existing
-        && existing.server_revoked_at == null
-        && runtimeMatchesTicket
-        && existing.node_token_hash === nodeTokenHash
-        && existing.server_token_hash === nodeTokenHash
-        && normalizeControlledNodeAbiProfile(existing.abi_profile) === abiProfile
-      ) {
-        // Exact idempotent replay of an active node whose current live credential
-        // still matches this install (allowed even if the ticket was later
-        // revoked or expired; owner, node revocation, and live token match are
-        // all enforced).
-        const existingNodeId = parseControlledNodeId(existing.node_id);
-        if (!existingNodeId) throw new Error('controlled_node_redeem_stored_node_id_invalid');
-        const legacyTarget = existing.ref_name == null
-          ? null
-          : classifyMachineTarget(existing.ref_name);
-        if (existing.ref_name != null && legacyTarget?.kind !== 'legacy_ref_name') {
-          throw new Error('controlled_node_redeem_stored_ref_name_invalid');
-        }
-        return {
-          kind: 'idempotent' as const,
-          serverId: existing.redeemed_server_id,
-          ticketId: row.id,
-          userId: row.owner_user_id,
-          nodeId: existingNodeId,
-          ...(legacyTarget ? { refName: legacyTarget.value } : {}),
-          displayName: existing.display_name ?? '',
-        };
-      }
+      };
 
-      if (row.revoked_at != null) return { kind: 'denied' as const };
-      // A ticket with no group is the normal case: a machine belongs to whoever
-      // installs it, and groups are a later, separate decision. Denying here
-      // rejected every freshly minted link with a 401 -- the mint stopped
-      // requiring a group, and this gate was left behind.
-      if (!row.reusable && (row.expires_at == null || Number(row.expires_at) <= now)) {
-        return { kind: 'denied' as const };
-      }
-      if (!runtimeMatchesTicket) {
-        return { kind: 'mismatch' as const, ticketId: row.id };
-      }
-      if (existing) {
-        if (existing.server_revoked_at != null || existing.server_token_hash !== existing.node_token_hash) {
+      const lockTeamForOwner = async (teamId: string, ownerUserId: string) => {
+        await tx.queryOne<{ id: string }>(
+          'SELECT id FROM teams WHERE id = $1 FOR KEY SHARE',
+          [teamId],
+        );
+        await tx.queryOne<{ role: string }>(
+          `SELECT role
+             FROM team_members
+            WHERE team_id = $1 AND user_id = $2
+            FOR SHARE`,
+          [teamId, ownerUserId],
+        );
+      };
+
+      const readEnrollmentRow = async (lockForUpdate: boolean) =>
+        tx.queryOne<EnrollmentRedeemRow>(
+          `SELECT id, owner_user_id, expires_at, reusable, revoked_at,
+                  used_at, redeemed_server_id, host_server_id, target_team_id,
+                  install_id, node_token_hash, os, arch, abi_profile, abi_variants, artifact_sha256, delivery
+             FROM controlled_node_enrollments_v2
+            WHERE code_hash = $1
+              AND ${activeUserExistsSql('controlled_node_enrollments_v2.owner_user_id')}${lockForUpdate ? '\n            FOR UPDATE' : ''}`,
+          [codeHash],
+        );
+
+      const readExistingInstall = async (enrollmentId: string) =>
+        tx.queryOne<ExistingInstallRow>(
+          `SELECT install.node_token_hash, install.redeemed_server_id,
+                  server.node_id, server.ref_name, server.display_name, server.abi_profile,
+                  server.revoked_at AS server_revoked_at, server.token_hash AS server_token_hash
+             FROM controlled_node_enrollment_installs AS install
+             JOIN servers AS server ON server.id = install.redeemed_server_id
+            WHERE install.enrollment_id = $1 AND install.install_id = $2`,
+          [enrollmentId, installId],
+        );
+
+      type RedeemSnapshotRow = EnrollmentRedeemRow & {
+        existing_node_token_hash: string | null;
+        existing_redeemed_server_id: string | null;
+        existing_node_id: string | null;
+        existing_ref_name: string | null;
+        existing_display_name: string | null;
+        existing_abi_profile?: unknown;
+        existing_server_revoked_at: number | null;
+        existing_server_token_hash: string | null;
+        reused_token_present: boolean;
+      };
+
+      const readRedeemSnapshot = async (): Promise<{
+        row: EnrollmentRedeemRow;
+        existing: ExistingInstallRow | null;
+        reusedTokenPresent: boolean;
+      } | null> => {
+        const snap = await tx.queryOne<RedeemSnapshotRow>(
+          `SELECT e.id, e.owner_user_id, e.expires_at, e.reusable, e.revoked_at,
+                  e.used_at, e.redeemed_server_id, e.host_server_id, e.target_team_id,
+                  e.install_id, e.node_token_hash, e.os, e.arch, e.abi_profile, e.abi_variants, e.artifact_sha256, e.delivery,
+                  install.node_token_hash AS existing_node_token_hash,
+                  install.redeemed_server_id AS existing_redeemed_server_id,
+                  server.node_id AS existing_node_id,
+                  server.ref_name AS existing_ref_name,
+                  server.display_name AS existing_display_name,
+                  server.abi_profile AS existing_abi_profile,
+                  server.revoked_at AS existing_server_revoked_at,
+                  server.token_hash AS existing_server_token_hash,
+                  EXISTS (
+                    SELECT 1
+                      FROM controlled_node_enrollment_installs AS reused
+                     WHERE reused.enrollment_id = e.id
+                       AND reused.node_token_hash = $3
+                  ) AS reused_token_present
+             FROM controlled_node_enrollments_v2 AS e
+             LEFT JOIN controlled_node_enrollment_installs AS install
+               ON install.enrollment_id = e.id AND install.install_id = $2
+             LEFT JOIN servers AS server
+               ON server.id = install.redeemed_server_id
+            WHERE e.code_hash = $1
+              AND ${activeUserExistsSql('e.owner_user_id')}`,
+          [codeHash, installId, nodeTokenHash],
+        );
+        if (!snap) return null;
+        const existing: ExistingInstallRow | null =
+          snap.existing_redeemed_server_id != null
+          && snap.existing_node_token_hash != null
+          && snap.existing_server_token_hash != null
+            ? {
+                node_token_hash: snap.existing_node_token_hash,
+                redeemed_server_id: snap.existing_redeemed_server_id,
+                node_id: snap.existing_node_id,
+                ref_name: snap.existing_ref_name,
+                display_name: snap.existing_display_name,
+                abi_profile: snap.existing_abi_profile,
+                server_revoked_at: snap.existing_server_revoked_at,
+                server_token_hash: snap.existing_server_token_hash,
+              }
+            : null;
+        return {
+          row: snap,
+          existing,
+          reusedTokenPresent: Boolean(snap.reused_token_present),
+        };
+      };
+
+      const checkIdempotentReplay = (
+        targetRow: EnrollmentRedeemRow,
+        existing: ExistingInstallRow | null,
+      ): { runtimeMatchesTicket: boolean; replay: Extract<RedeemResult, { kind: 'idempotent' }> | null } => {
+        const runtimeMatchesTicket = isControlledNodeArtifactCompatibleWithRuntime(targetRow.os, targetRow.arch, os, arch, abiProfile)
+          && Boolean(normalizeControlledNodeAbiProfile(targetRow.abi_profile) === abiProfile || enrollmentAbiDigest({
+            os: targetRow.os, arch: targetRow.arch, abiProfile: targetRow.abi_profile, sha256: targetRow.artifact_sha256,
+            variants: targetRow.abi_variants, allowVariants: targetRow.delivery === CONTROLLED_NODE_TICKET_DELIVERY.INSTALL_COMMAND
+              || targetRow.delivery === CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK,
+          }, abiProfile));
+        if (
+          existing
+          && existing.server_revoked_at == null
+          && runtimeMatchesTicket
+          && existing.node_token_hash === nodeTokenHash
+          && existing.server_token_hash === nodeTokenHash
+          && normalizeControlledNodeAbiProfile(existing.abi_profile) === abiProfile
+        ) {
+          // Exact idempotent replay of an active node whose current live credential
+          // still matches this install (allowed even if the ticket was later
+          // revoked or expired; owner, node revocation, and live token match are
+          // all enforced).
+          const existingNodeId = parseControlledNodeId(existing.node_id);
+          if (!existingNodeId) throw new Error('controlled_node_redeem_stored_node_id_invalid');
+          const legacyTarget = existing.ref_name == null
+            ? null
+            : classifyMachineTarget(existing.ref_name);
+          if (existing.ref_name != null && legacyTarget?.kind !== 'legacy_ref_name') {
+            throw new Error('controlled_node_redeem_stored_ref_name_invalid');
+          }
+          return {
+            runtimeMatchesTicket,
+            replay: {
+              kind: 'idempotent' as const,
+              serverId: existing.redeemed_server_id,
+              ticketId: targetRow.id,
+              userId: targetRow.owner_user_id,
+              nodeId: existingNodeId,
+              ...(legacyTarget ? { refName: legacyTarget.value } : {}),
+              displayName: existing.display_name ?? '',
+            },
+          };
+        }
+        return { runtimeMatchesTicket, replay: null };
+      };
+
+      const checkRedeemPreconditions = async (
+        targetRow: EnrollmentRedeemRow,
+        existing: ExistingInstallRow | null,
+        reusedTokenPresent?: boolean,
+      ): Promise<
+        | { kind: 'ok' }
+        | Extract<RedeemResult, { kind: 'idempotent' | 'denied' | 'mismatch' }>
+      > => {
+        const { runtimeMatchesTicket, replay } = checkIdempotentReplay(targetRow, existing);
+        if (replay) return replay;
+
+        if (targetRow.revoked_at != null) return { kind: 'denied' as const };
+        // A ticket with no group is the normal case: a machine belongs to whoever
+        // installs it, and groups are a later, separate decision. Denying here
+        // rejected every freshly minted link with a 401 -- the mint stopped
+        // requiring a group, and this gate was left behind.
+        if (!targetRow.reusable && (targetRow.expires_at == null || Number(targetRow.expires_at) <= now)) {
           return { kind: 'denied' as const };
         }
-        return { kind: 'mismatch' as const, ticketId: row.id };
+        if (!runtimeMatchesTicket) {
+          return { kind: 'mismatch' as const, ticketId: targetRow.id };
+        }
+        if (existing) {
+          if (existing.server_revoked_at != null || existing.server_token_hash !== existing.node_token_hash) {
+            return { kind: 'denied' as const };
+          }
+          return { kind: 'mismatch' as const, ticketId: targetRow.id };
+        }
+
+        // A legacy package remains single-use. Migration 059 backfills its
+        // original claim into the child table; this parent fallback also keeps a
+        // partially migrated row fail-closed instead of creating another node.
+        if (!targetRow.reusable && targetRow.used_at) {
+          return { kind: 'mismatch' as const, ticketId: targetRow.id };
+        }
+
+        const tokenAlreadyUsed = reusedTokenPresent !== undefined
+          ? reusedTokenPresent
+          : Boolean(await tx.queryOne<{ present: number }>(
+            `SELECT 1 AS present
+               FROM controlled_node_enrollment_installs
+              WHERE enrollment_id = $1 AND node_token_hash = $2`,
+            [targetRow.id, nodeTokenHash],
+          ));
+        if (tokenAlreadyUsed) return { kind: 'mismatch' as const, ticketId: targetRow.id };
+        return { kind: 'ok' as const };
+      };
+
+      let lockedTeamId: string | null = null;
+      let row: EnrollmentRedeemRow | null = null;
+
+      if (hasLimitHook) {
+        // Canonical lock order matching POST /v2/ticket:
+        //   teams -> team_members -> account binding limit hook -> enrollments_v2 FOR UPDATE.
+        // First read ticket, install-id match, and token reuse from a single MVCC statement
+        // snapshot so concurrent same-install commits cannot produce a split-snapshot 409,
+        // while replays and invalid/revoked/used/conflicting tickets still exit without locks or hook calls.
+        const preSnap = await readRedeemSnapshot();
+        // A ticket stands for its owner: a disabled (or pending) owner's tickets redeem nothing, whatever their expiry.
+        if (!preSnap) return { kind: 'denied' as const };
+        const preCheck = await checkRedeemPreconditions(preSnap.row, preSnap.existing, preSnap.reusedTokenPresent);
+        if (preCheck.kind !== 'ok') return preCheck;
+
+        if (preSnap.row.target_team_id) {
+          await lockTeamForOwner(preSnap.row.target_team_id, preSnap.row.owner_user_id);
+          lockedTeamId = preSnap.row.target_team_id;
+        }
+
+        const limitDecision = await checkEnterpriseAccountBindingLimitInTx(tx, {
+          userId: preSnap.row.owner_user_id,
+          nodeRole: NODE_ROLE.CONTROLLED,
+          source: 'enroll_redeem',
+        });
+        if (!limitDecision.allowed) {
+          // Re-read from a single MVCC statement snapshot after waiting on the hook lock
+          // so a concurrent initial install returns its exact idempotent replay (200) or
+          // terminal conflict/revocation state instead of a false policy denial.
+          const afterDenySnap = await readRedeemSnapshot();
+          if (afterDenySnap) {
+            const afterDenyCheck = await checkRedeemPreconditions(
+              afterDenySnap.row,
+              afterDenySnap.existing,
+              afterDenySnap.reusedTokenPresent,
+            );
+            if (afterDenyCheck.kind !== 'ok') return afterDenyCheck;
+          }
+          return {
+            kind: 'policy_denied' as const,
+            status: limitDecision.status,
+            error: limitDecision.error,
+            ...(limitDecision.reason ? { reason: limitDecision.reason } : {}),
+          };
+        }
+
+        row = await readEnrollmentRow(true);
+        if (!row) return { kind: 'denied' as const };
+        const existing = await readExistingInstall(row.id);
+        const postCheck = await checkRedeemPreconditions(row, existing);
+        if (postCheck.kind !== 'ok') return postCheck;
+      } else {
+        // Read target_team_id + owner before locking enrollments_v2 so we can acquire
+        // locks in canonical order (teams -> team_members -> controlled_node_enrollments_v2),
+        // avoiding AB-BA deadlocks with team delete / role change and serializing membership.
+        const candidate = await tx.queryOne<{ owner_user_id: string; target_team_id: string | null }>(
+          `SELECT owner_user_id, target_team_id
+             FROM controlled_node_enrollments_v2
+            WHERE code_hash = $1`,
+          [codeHash],
+        );
+        if (candidate?.target_team_id) {
+          await lockTeamForOwner(candidate.target_team_id, candidate.owner_user_id);
+          lockedTeamId = candidate.target_team_id;
+        }
+
+        row = await readEnrollmentRow(true);
+        // A ticket stands for its owner: a disabled (or pending) owner's tickets redeem nothing, whatever their expiry.
+        if (!row) return { kind: 'denied' as const };
+        const existing = await readExistingInstall(row.id);
+        const check = await checkRedeemPreconditions(row, existing);
+        if (check.kind !== 'ok') return check;
       }
 
-      // A legacy package remains single-use. Migration 059 backfills its
-      // original claim into the child table; this parent fallback also keeps a
-      // partially migrated row fail-closed instead of creating another node.
-      if (!row.reusable && row.used_at) {
-        return { kind: 'mismatch' as const, ticketId: row.id };
-      }
-
-      const reusedToken = await tx.queryOne<{ present: number }>(
-        `SELECT 1 AS present
-           FROM controlled_node_enrollment_installs
-          WHERE enrollment_id = $1 AND node_token_hash = $2`,
-        [row.id, nodeTokenHash],
-      );
-      if (reusedToken) return { kind: 'mismatch' as const, ticketId: row.id };
-
-      // R4 audit P0: mint-time authority is not enough. A ticket is a durable
-      // bearer, so between minting and redeeming, the owner may have been
-      // removed from the Desk or downgraded out of a managing role. Without
-      // this re-read a stale installer still enrols a new SYSTEM-capable node
-      // into a Desk its holder no longer administers.
-      //
-      // Deliberately placed AFTER the idempotent branch above: replaying an
-      // install that already produced a node returns that same node and grants
-      // nothing new, so it must keep working. Creating a NEW node is the act
-      // that needs current authority.
       const serverId = randomHex(16);
       const { nodeId, displayName } = await insertControlledServer(
         tx, serverId, row.owner_user_id, nodeTokenHash, hostname, os, arch,
@@ -3305,7 +3514,7 @@ enrollRoutes.post('/v2/redeem', async (c) => {
       // Runs inside SAVEPOINT enroll_auto_group with teams + team_members already
       // locked before enrollments_v2 so deletion/demotion races or plugin denials
       // cannot deadlock or fail the node enrollment.
-      if (row.target_team_id && row.target_team_id === candidate?.target_team_id) {
+      if (row.target_team_id && row.target_team_id === lockedTeamId) {
         await tx.execute('SAVEPOINT enroll_auto_group');
         try {
           const authz = await verifyTargetTeamAuthorizationInTx(tx, {
@@ -3340,11 +3549,19 @@ enrollRoutes.post('/v2/redeem', async (c) => {
       };
     });
   } catch (err) {
+    const guardErr = isEnterpriseSchemaGuardHttpError(err);
+    if (guardErr) return c.json({ error: guardErr.code }, guardErr.status);
     logger.error({ err }, 'controlled node v2 redeem failed');
     return c.json({ error: 'redeem_failed' }, 500);
   }
 
   const ip = (c.get('clientIp' as never) as string) ?? 'unknown';
+  if (result.kind === 'policy_denied') {
+    return c.json(
+      { error: result.error, ...(result.reason ? { reason: result.reason } : {}) },
+      result.status,
+    );
+  }
   if (result.kind === 'denied') return c.json({ error: 'redeem_failed' }, 401);
   if (result.kind === 'mismatch') {
     // A real, already-claimed credential with a different installation identity
@@ -3365,6 +3582,11 @@ enrollRoutes.post('/v2/redeem', async (c) => {
     },
   }, c.env.DB).catch(() => {});
   if (result.kind === 'created') {
+    await invalidateMachineAdmissionCacheAndNotify(c.env.DB, {
+      serverId: result.serverId,
+      userId: result.userId,
+      reason: 'enroll_created',
+    });
     scheduleDeviceBindNotification(c.env.DB, c.env, {
       userId: result.userId,
       serverId: result.serverId,
@@ -3454,11 +3676,12 @@ enrollRoutes.post('/v2/direct', requireAuth({ refuseDaemonCredential: true, refu
   type DirectEnrollResult =
     | { kind: 'created' | 'idempotent'; serverId: string; nodeId: string; displayName: string; hostServerId: string | null }
     | { kind: 'forbidden_host' }
+    | { kind: 'policy_denied'; status: 400 | 403 | 404 | 409; error: string; reason?: string }
     | { kind: 'conflict'; error: string };
 
   let result: DirectEnrollResult;
   try {
-    result = await c.env.DB.transaction(async (tx): Promise<DirectEnrollResult> => {
+    result = await withEnterpriseGuardedTransaction(c.env.DB, async (tx): Promise<DirectEnrollResult> => {
       // Serialize concurrent direct enrollments for the same token hash (even across users or before a row exists).
       await tx.queryOne(
         'SELECT pg_advisory_xact_lock(hashtextextended($1, 0)) AS locked',
@@ -3533,6 +3756,20 @@ enrollRoutes.post('/v2/direct', requireAuth({ refuseDaemonCredential: true, refu
         return { kind: 'forbidden_host' };
       }
 
+      const limitDecision = await checkEnterpriseAccountBindingLimitInTx(tx, {
+        userId,
+        nodeRole: NODE_ROLE.CONTROLLED,
+        source: 'enroll_direct',
+      });
+      if (!limitDecision.allowed) {
+        return {
+          kind: 'policy_denied',
+          status: limitDecision.status,
+          error: limitDecision.error,
+          ...(limitDecision.reason ? { reason: limitDecision.reason } : {}),
+        };
+      }
+
       const serverId = randomHex(16);
       if (hostServerId) {
         await tx.execute(
@@ -3568,10 +3805,18 @@ enrollRoutes.post('/v2/direct', requireAuth({ refuseDaemonCredential: true, refu
       };
     });
   } catch (err) {
+    const guardErr = isEnterpriseSchemaGuardHttpError(err);
+    if (guardErr) return c.json({ error: guardErr.code }, guardErr.status);
     logger.error({ err, userId }, 'direct controlled-node enrollment failed');
     return c.json({ error: 'enroll_failed' }, 500);
   }
 
+  if (result.kind === 'policy_denied') {
+    return c.json(
+      { error: result.error, ...(result.reason ? { reason: result.reason } : {}) },
+      result.status,
+    );
+  }
   if (result.kind === 'forbidden_host') {
     return c.json({ error: 'host_server_not_owned' }, 403);
   }
@@ -3595,6 +3840,11 @@ enrollRoutes.post('/v2/direct', requireAuth({ refuseDaemonCredential: true, refu
     },
   }, c.env.DB);
   if (result.kind === 'created') {
+    await invalidateMachineAdmissionCacheAndNotify(c.env.DB, {
+      serverId: result.serverId,
+      userId,
+      reason: 'enroll_created',
+    });
     scheduleDeviceBindNotification(c.env.DB, c.env, {
       userId,
       serverId: result.serverId,

@@ -62,6 +62,7 @@ import {
 } from '../../shared/turn-service.js';
 import { resolveDaemonLaunchTarget, renderSystemdExecStart } from '../util/launch-target.js';
 import { enableSystemdUserLinger, formatSystemdLingerFailureMessage } from '../util/systemd-linger.js';
+import { ensureLinuxDaemonKeepalive } from '../util/linux-keepalive.js';
 import { renderRecoveryExecStart, renderSystemdStartLimitBlock, renderSystemdTerminalDiagnostics } from '../util/systemd-unit.js';
 import { installRecoveryUnits } from '../util/systemd-recovery-install.js';
 import { resolveImcodesHome } from '../util/windows-daemon-lock.js';
@@ -1627,7 +1628,7 @@ ${renderSystemdStartLimitBlock()}
 [Service]
 Type=simple
 ExecStart=${renderSystemdExecStart(target)}
-Restart=on-failure
+Restart=always
 RestartSec=5
 KillMode=control-group
 OOMPolicy=continue
@@ -1680,6 +1681,14 @@ WantedBy=default.target
   } else {
     log(formatSystemdLingerFailureMessage(linger.user));
     log('The daemon may stop when you log out until this is fixed.');
+  }
+
+  if (!service.scoped) {
+    ensureLinuxDaemonKeepalive({
+      skipUnitRepair: true,
+      skipRecovery: true,
+      skipLinger: true,
+    });
   }
 }
 

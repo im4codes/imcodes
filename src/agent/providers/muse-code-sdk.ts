@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
+import { spawnWithLinuxOomProtection } from '../../util/linux-oom-score.js';
 import {
   MuseClient,
   readSessionDurability,
@@ -500,6 +501,9 @@ export class MuseCodeSdkProvider implements TransportProvider {
         onStderr: (chunk: string) => {
           logger.debug({ chunk }, 'muse serve stderr');
         },
+        spawnFn: ((command, spawnArgs, spawnOptions) => (
+          spawnWithLinuxOomProtection(command, spawnArgs ?? [], spawnOptions ?? {})
+        )) as typeof import('node:child_process').spawn,
       });
 
       this.spawned = await handshake.initialize({

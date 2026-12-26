@@ -37,6 +37,9 @@ import { SessionActionMenuIcon } from './SessionActionMenuIcon.js';
 import { SupervisionHeartbeatBadge } from './SupervisionHeartbeatBadge.js';
 import * as VoiceInput from './VoiceInput.js';
 import * as RemoteVoiceClient from '../remote-voice-client.js';
+import type { RemoteVoiceProviderInfo } from '@shared/remote-voice.js';
+import { getLocalPcAppRemoteDeviceId } from '../remote-voice-provider.js';
+import { formatRemoteEngineOptionLabel, resolveRemoteVoiceEngineOptions } from '../voice-engine-options.js';
 import { normalizeVoiceWaveformLevel } from '../voice-waveform.js';
 import {
   formatActiveVoiceServiceLabel,
@@ -259,6 +262,8 @@ import {
   normalizeTransportPendingEntries,
 } from '../transport-queue.js';
 import { canSharedActorControlSession, canSharedActorManageServer, formatSharedActorLabel } from '../tab-sharing-ui.js';
+import { formatImcodesSendCommand } from '@shared/imcodes-send.js';
+import { copyToClipboard } from '../util/clipboard.js';
 import { resolveSessionInfoRuntimeType } from '../runtime-type.js';
 import {
   buildP2pConfigSelection,
@@ -4306,6 +4311,27 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     const fn = (RemoteVoiceClient as { getRemoteVoiceState?: () => { fallbackNotice?: string | null } }).getRemoteVoiceState;
     return typeof fn === 'function' ? fn()?.fallbackNotice ?? null : null;
   });
+  const [remoteVoiceEngineState, setRemoteVoiceEngineState] = useState<{
+    primaryDeviceId: string | null;
+    providers: RemoteVoiceProviderInfo[];
+  }>(() => {
+    if (!Object.prototype.hasOwnProperty.call(RemoteVoiceClient, 'getRemoteVoiceState')) {
+      return { primaryDeviceId: null, providers: [] };
+    }
+    const fn = (RemoteVoiceClient as {
+      getRemoteVoiceState?: () => { primaryDeviceId?: string | null; providers?: RemoteVoiceProviderInfo[] };
+    }).getRemoteVoiceState;
+    const st = typeof fn === 'function' ? fn() : undefined;
+    return {
+      primaryDeviceId: st?.primaryDeviceId ?? null,
+      providers: Array.isArray(st?.providers) ? st.providers : [],
+    };
+  });
+  const inlineVoiceEngineSwitchRef = useRef<{
+    active: boolean;
+    seq: number;
+    stopPromise: Promise<void> | null;
+  }>({ active: false, seq: 0, stopPromise: null });
 
   useEffect(() => {
     setActiveVoiceService(getActiveVoiceServiceFrom(VoiceInput));
@@ -4323,19 +4349,43 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       return undefined;
     }
     const readFn = Object.prototype.hasOwnProperty.call(RemoteVoiceClient, 'getRemoteVoiceState')
-      ? (RemoteVoiceClient as { getRemoteVoiceState?: () => { fallbackNotice?: string | null } }).getRemoteVoiceState
+      ? (RemoteVoiceClient as {
+          getRemoteVoiceState?: () => {
+            fallbackNotice?: string | null;
+            primaryDeviceId?: string | null;
+            providers?: RemoteVoiceProviderInfo[];
+          };
+        }).getRemoteVoiceState
       : undefined;
+    const applyState = (state: {
+      fallbackNotice?: string | null;
+      primaryDeviceId?: string | null;
+      providers?: RemoteVoiceProviderInfo[];
+    } | undefined) => {
+      setRemoteVoiceFallbackNotice(state?.fallbackNotice ?? null);
+      const nextPrimary = state?.primaryDeviceId ?? null;
+      const nextProviders = Array.isArray(state?.providers) ? state.providers : [];
+      setRemoteVoiceEngineState((prev) => (
+        prev.primaryDeviceId === nextPrimary && prev.providers === nextProviders
+          ? prev
+          : { primaryDeviceId: nextPrimary, providers: nextProviders }
+      ));
+    };
     if (typeof readFn === 'function') {
-      setRemoteVoiceFallbackNotice(readFn()?.fallbackNotice ?? null);
+      applyState(readFn());
     }
     const subFn = Object.prototype.hasOwnProperty.call(RemoteVoiceClient, 'subscribeRemoteVoiceState')
       ? (RemoteVoiceClient as {
-          subscribeRemoteVoiceState?: (cb: (state: { fallbackNotice?: string | null }) => void) => () => void;
+          subscribeRemoteVoiceState?: (cb: (state: {
+            fallbackNotice?: string | null;
+            primaryDeviceId?: string | null;
+            providers?: RemoteVoiceProviderInfo[];
+          }) => void) => () => void;
         }).subscribeRemoteVoiceState
       : undefined;
     return typeof subFn === 'function'
       ? subFn((state) => {
-          setRemoteVoiceFallbackNotice(state?.fallbackNotice ?? null);
+          applyState(state);
         })
       : undefined;
   }, []);
@@ -4528,7 +4578,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     abort?: boolean;
     restoreCaret?: boolean;
     skipStateUpdate?: boolean;
-  }) => void>(() => {});
+    skipPolish?: boolean;
+  }) => Promise<void>>(() => Promise.resolve());
   const [menuOpen, setMenuOpen] = useState(false);
   const [atPickerOpen, setAtPickerOpen] = useState(false);
   const atPickerOpenRef = useRef(atPickerOpen);
@@ -10818,12 +10869,17 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     abort?: boolean;
     restoreCaret?: boolean;
     skipStateUpdate?: boolean;
-  }) => {
+    skipPolish?: boolean;
+  }): Promise<void> => {
     const abort = options?.abort ?? true;
+    const skipPolish = options?.skipPolish ?? false;
     const wasActive = inlineVoiceActiveRef.current;
     const activeToken = inlineVoiceTokenRef.current;
     inlineVoicePolishTokenRef.current += 1;
     if (abort) {
+      inlineVoiceEngineSwitchRef.current.active = false;
+      inlineVoiceEngineSwitchRef.current.stopPromise = null;
+      inlineVoiceEngineSwitchRef.current.seq += 1;
       inlineVoiceTokenRef.current += 1;
       inlineVoiceDrainingTokenRef.current = null;
     } else if (wasActive) {
@@ -10881,13 +10937,16 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       }
     }
     if (wasActive) {
-      void Promise.resolve(VoiceInput.stopListening({ abort }))
+      return Promise.resolve(VoiceInput.stopListening({ abort }))
         .catch(() => {})
-        .finally(() => {
+        .then(() => {
           if (abort || inlineVoiceDrainingTokenRef.current !== activeToken || inlineVoiceTokenRef.current !== activeToken) {
             return;
           }
           inlineVoiceDrainingTokenRef.current = null;
+          if (skipPolish || inlineVoiceEngineSwitchRef.current.active) {
+            return;
+          }
           const completedToken = ++inlineVoiceTokenRef.current;
           if (!mountedRef.current || !hasNativeProPlugin()) return;
           const target = divRef.current;
@@ -10930,6 +10989,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             .catch(() => {});
         });
     }
+    return Promise.resolve();
   }, []);
   stopInlineVoiceRef.current = stopInlineVoice;
 
@@ -15205,6 +15265,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         setPcVoiceDevices(devices);
       }
       const normalized = typeof selected === 'string' && selected.trim() ? selected.trim() : 'auto';
+      if (normalized !== pcVoiceSelectedDeviceRef.current) {
+        if (Object.prototype.hasOwnProperty.call(RemoteVoiceClient, 'invalidateRemoteMicDeviceCache')) {
+          (RemoteVoiceClient as { invalidateRemoteMicDeviceCache?: () => void }).invalidateRemoteMicDeviceCache?.();
+        }
+      }
       pcVoiceSelectedDeviceRef.current = normalized;
       setPcVoiceSelectedDevice(normalized);
     } catch {
@@ -15218,16 +15283,21 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     setPcVoiceSelectedDevice(nextUid);
     const voice = getPcAppBridge()?.voice;
     const writeSelected = voice?.setInputDevice ?? voice?.setSelectedInputDevice;
-    if (writeSelected) {
-      void Promise.resolve(writeSelected(nextUid))
-        .then((saved) => {
-          if (pcVoiceMountedRef.current && typeof saved === 'string' && saved.trim()) {
-            const normalized = saved.trim();
-            pcVoiceSelectedDeviceRef.current = normalized;
-            setPcVoiceSelectedDevice(normalized);
-          }
-        })
-        .catch(() => {});
+    const writePromise = writeSelected
+      ? Promise.resolve(writeSelected(nextUid))
+          .then((saved) => {
+            if (pcVoiceMountedRef.current && typeof saved === 'string' && saved.trim()) {
+              const normalized = saved.trim();
+              pcVoiceSelectedDeviceRef.current = normalized;
+              setPcVoiceSelectedDevice(normalized);
+            }
+          })
+          .catch(() => {})
+      : undefined;
+    if (Object.prototype.hasOwnProperty.call(RemoteVoiceClient, 'invalidateRemoteMicDeviceCache')) {
+      (RemoteVoiceClient as {
+        invalidateRemoteMicDeviceCache?: (pendingWrite?: Promise<unknown>) => void;
+      }).invalidateRemoteMicDeviceCache?.(writePromise);
     }
   }, []);
   useEffect(() => {
@@ -15241,6 +15311,70 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     return () => window.removeEventListener('focus', onWindowFocus);
   }, [showPcVoiceMicSelect, refreshPcVoiceInputDevices]);
   const voiceAvailable = VoiceInput.isAvailable();
+  const localPcRemoteDeviceId = typeof getLocalPcAppRemoteDeviceId === 'function'
+    ? getLocalPcAppRemoteDeviceId()
+    : null;
+  const {
+    remoteProviderOptions: desktopRemoteProviderOptions,
+    activeRemotePrimaryId: desktopActiveRemotePrimaryId,
+    activeRemotePrimaryMissing: desktopActiveRemotePrimaryMissing,
+  } = resolveRemoteVoiceEngineOptions(remoteVoiceEngineState, localPcRemoteDeviceId);
+  const desktopVoiceEngineValue = desktopActiveRemotePrimaryId
+    ? `remote:${desktopActiveRemotePrimaryId}`
+    : 'local';
+  const desktopVoiceEngineValueRef = useRef(desktopVoiceEngineValue);
+  desktopVoiceEngineValueRef.current = desktopVoiceEngineValue;
+  const showDesktopVoiceEngineSelect = !isMobileLayout
+    && voiceAvailable
+    && (desktopRemoteProviderOptions.length > 0 || desktopActiveRemotePrimaryId !== null);
+  const handleDesktopVoiceEngineChange = useCallback(async (nextRaw: string) => {
+    const sw = inlineVoiceEngineSwitchRef.current;
+    if (nextRaw === desktopVoiceEngineValueRef.current) return;
+    const shouldRestart = inlineVoiceActiveRef.current || sw.active;
+    const prevValue = desktopVoiceEngineValueRef.current;
+    desktopVoiceEngineValueRef.current = nextRaw;
+    const switchSeq = ++sw.seq;
+    const targetDeviceId = nextRaw.startsWith('remote:') ? nextRaw.slice('remote:'.length) : null;
+    const selectPromise = Object.prototype.hasOwnProperty.call(RemoteVoiceClient, 'selectPrimaryRemoteVoiceProvider')
+      ? (() => {
+          const selectFn = (RemoteVoiceClient as {
+            selectPrimaryRemoteVoiceProvider?: (deviceId: string | null) => Promise<void>;
+          }).selectPrimaryRemoteVoiceProvider;
+          return typeof selectFn === 'function'
+            ? selectFn(targetDeviceId).catch(() => {
+                if (sw.seq === switchSeq) {
+                  desktopVoiceEngineValueRef.current = prevValue;
+                }
+              })
+            : Promise.resolve();
+        })()
+      : Promise.resolve();
+    if (!shouldRestart) {
+      await selectPromise;
+      if (targetDeviceId === null && sw.seq === switchSeq && !inlineVoiceActiveRef.current && !sw.active) {
+        const prewarmFn = readVoiceInputMethod<(opts?: { requestPermission?: boolean }) => Promise<void>>('prewarm');
+        if (typeof prewarmFn === 'function') {
+          void prewarmFn({ requestPermission: false }).catch(() => {});
+        }
+      }
+      return;
+    }
+    sw.active = true;
+    if (!sw.stopPromise) {
+      sw.stopPromise = stopInlineVoice({ abort: false, restoreCaret: true, skipPolish: true });
+    }
+    const stopPromise = sw.stopPromise;
+    await Promise.all([selectPromise, stopPromise]);
+    if (sw.seq !== switchSeq) {
+      return;
+    }
+    sw.active = false;
+    sw.stopPromise = null;
+    if (!mountedRef.current || inputDisabledRef.current) {
+      return;
+    }
+    startInlineVoice();
+  }, [startInlineVoice, stopInlineVoice]);
   const showEmbeddedVoiceButton = voiceAvailable && isMobileLayout;
   useEffect(() => {
     if (inputDisabled || !showEmbeddedVoiceButton) {
@@ -16274,6 +16408,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     )}
     {activeSessionIncognito && <div class="incognito-session-badge" role="status" title={t('session.incognito_hint')}>🕶️ {t('session.incognito')}</div>}
     <div ref={controlsWrapperRef} class={`controls-wrapper${showRunningSweep ? ' controls-wrapper-running' : ''}${mobileComposerExpanded ? ' controls-wrapper-mobile-expanded' : ''}`}>
+      <div class="controls-wrapper-sweep" aria-hidden="true" />
       {dropOverlayStyle && createPortal(
         <div class="session-file-drop-overlay" style={dropOverlayStyle}>
           <div class="session-file-drop-card">
@@ -19874,6 +20009,43 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           onActivate={() => handleVoiceButtonActivate()}
           onToggleAutoDictate={handleToggleAutoDictateFromMic}
         />
+        {showDesktopVoiceEngineSelect && (
+          <select
+            class="desktop-voice-engine-select"
+            data-testid="desktop-voice-engine-select"
+            aria-label={t('voice.engine_label')}
+            title={
+              desktopActiveRemotePrimaryId
+                ? (desktopRemoteProviderOptions.find((p) => p.deviceId === desktopActiveRemotePrimaryId)
+                    ? formatRemoteEngineOptionLabel(
+                        desktopRemoteProviderOptions.find((p) => p.deviceId === desktopActiveRemotePrimaryId)!,
+                      )
+                    : t('voice.shared_provider_offline_option'))
+                : t('voice.engine_local')
+            }
+            value={desktopVoiceEngineValue}
+            disabled={inputDisabled}
+            onInput={(e) => { void handleDesktopVoiceEngineChange((e.currentTarget as HTMLSelectElement).value); }}
+            onChange={(e) => { void handleDesktopVoiceEngineChange((e.currentTarget as HTMLSelectElement).value); }}
+          >
+            <option value="local" selected={desktopVoiceEngineValue === 'local'}>
+              {t('voice.engine_local')}
+            </option>
+            {desktopRemoteProviderOptions.map((provider) => {
+              const val = `remote:${provider.deviceId}`;
+              return (
+                <option key={provider.deviceId} value={val} selected={desktopVoiceEngineValue === val}>
+                  {formatRemoteEngineOptionLabel(provider)}
+                </option>
+              );
+            })}
+            {desktopActiveRemotePrimaryMissing && desktopActiveRemotePrimaryId && (
+              <option value={`remote:${desktopActiveRemotePrimaryId}`} selected>
+                {t('voice.shared_provider_offline_option')}
+              </option>
+            )}
+          </select>
+        )}
         {showPcVoiceMicSelect && (() => {
           const resolvedAutoPhysical = pcVoiceDevices.find((d) => d.isDefault && d.isPhysical)
             ?? pcVoiceDevices.find((d) => d.isPhysical)
@@ -20053,6 +20225,26 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 >
                   <SessionActionMenuIcon kind="clone" />
                   <span class="session-action-menu-label">{t('session.clone.menu')}</span>
+                </button>
+              )}
+              {Boolean(activeSession?.name?.trim()) && (!isShareScopedSession || canManageSharedServer) && (
+                <button
+                  class="menu-item session-action-menu-item"
+                  data-testid="session-menu-copy-send-command"
+                  onClick={() => {
+                    const command = formatImcodesSendCommand(activeSession?.name ?? '');
+                    setMenuOpen(false);
+                    resetConfirm();
+                    if (!command) return;
+                    copyToClipboard(
+                      command,
+                      () => onSuccessToast?.(t('session.copy_send_command_copied', { command })),
+                      () => onErrorToast?.(t('session.copy_send_command_failed')),
+                    );
+                  }}
+                >
+                  <SessionActionMenuIcon kind="copy-command" />
+                  <span class="session-action-menu-label">{t('session.copy_send_command')}</span>
                 </button>
               )}
               {onShareSession && activeSession && (

@@ -14,6 +14,8 @@ export function printSendResult(res: Record<string, unknown>): void {
     }
     if (typeof res.dispatchId === 'string') console.log(`dispatchId: ${res.dispatchId}`);
     if (typeof res.messageId === 'string') console.log(`messageId: ${res.messageId}`);
+    if (res.callbackRegistered === true) console.log('callback: registered');
+    if (res.callbackDocAttached === true) console.log('callbackDoc: attached');
     if (Array.isArray(res.messages)) {
       for (const item of res.messages as Array<{ target?: unknown; messageId?: unknown }>) {
         if (typeof item.target === 'string' && typeof item.messageId === 'string') {

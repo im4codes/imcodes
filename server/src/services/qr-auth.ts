@@ -21,7 +21,9 @@ import { isUserActive } from '../security/user-status.js';
 import { resolveEffectiveTeamMemberships } from '../security/effective-team-membership.js';
 import {
   assertEnterpriseSchemaGuardInTx,
+  checkEnterpriseAccountBindingLimitInTx,
   getLoadedEnterpriseServerPlugin,
+  isEnterpriseSchemaGuardHttpError,
   withEnterpriseGuardedTransaction,
 } from '../enterprise-host.js';
 import { logAudit } from '../security/audit.js';
@@ -257,7 +259,11 @@ export async function inspectQrAuthSession(
 }
 
 class QrConfirmAbortError extends Error {
-  constructor(readonly status: 400 | 403 | 404 | 409 | 410 | 503, readonly code: string) {
+  constructor(
+    readonly status: 400 | 403 | 404 | 409 | 410 | 503,
+    readonly code: string,
+    readonly reason?: string,
+  ) {
     super(code);
   }
 }
@@ -271,7 +277,7 @@ export type ConfirmQrAuthResult =
     teamId: string | null;
     mode: QrAuthMode;
   }
-  | { ok: false; status: 400 | 403 | 404 | 409 | 410 | 503; error: string };
+  | { ok: false; status: 400 | 403 | 404 | 409 | 410 | 503; error: string; reason?: string };
 
 export async function confirmQrAuthSession(
   db: Database,
@@ -405,6 +411,18 @@ export async function confirmQrAuthSession(
           if (server.user_id !== ANONYMOUS_USER_ID) {
             throw new QrConfirmAbortError(409, 'device_already_claimed');
           }
+          const limitDecision = await checkEnterpriseAccountBindingLimitInTx(tx, {
+            userId: input.userId,
+            nodeRole: server.node_role === NODE_ROLE.CONTROLLED ? NODE_ROLE.CONTROLLED : NODE_ROLE.FULL,
+            source: 'qr_claim',
+          });
+          if (!limitDecision.allowed) {
+            throw new QrConfirmAbortError(
+              limitDecision.status,
+              limitDecision.error,
+              limitDecision.reason,
+            );
+          }
           const finalName = normalizedLabel ?? server.display_name ?? server.name;
 
           // Delete endpoint temporarily inside transaction before transferring composite FKs
@@ -497,7 +515,16 @@ export async function confirmQrAuthSession(
     });
   } catch (err) {
     if (err instanceof QrConfirmAbortError) {
-      return { ok: false, status: err.status, error: err.code };
+      return {
+        ok: false,
+        status: err.status,
+        error: err.code,
+        ...(err.reason ? { reason: err.reason } : {}),
+      };
+    }
+    const guardErr = isEnterpriseSchemaGuardHttpError(err);
+    if (guardErr) {
+      return { ok: false, status: guardErr.status, error: guardErr.code };
     }
     throw err;
   }

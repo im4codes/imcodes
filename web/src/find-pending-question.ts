@@ -8,15 +8,16 @@ import {
   isFailedToolResultPayload,
   isMcpAskUserToolCallPayloadIdentity,
   isMcpSurfacedAskResultPayload,
+  isNonBlockingAskQuestion,
   isPotentialAskQuestionToolCallPayload,
   normalizeAskQuestionsPayload,
   readAnsweredNativeAskToolResultText,
   resolveAskQuestionEventToolUseId,
   type AskQuestionItem,
 } from '@shared/ask-question-normalize.js';
-export { extractToolResultIdentity };
-import { isCodexAsyncQuestionId } from '@shared/codex-user-input.js';
-import { CHAT_MESSAGE_ORIGINS, classifyUserMessageOrigin } from '@shared/chat-message-origin.js';
+export { extractToolResultIdentity, isNonBlockingAskQuestion };
+import { isHumanUserMessage } from '@shared/chat-message-origin.js';
+export { isHumanUserMessage };
 import { PUSH_TIMELINE_EVENT_MAX_AGE_MS, TIMELINE_SUPPRESS_PUSH_FIELD } from '@shared/push-notifications.js';
 
 export const PRE_ASK_FLUSH_REORDER_WINDOW_MS = 2000;
@@ -76,11 +77,6 @@ interface MinimalEvent {
   hidden?: boolean;
   summary?: boolean;
   payload?: Record<string, unknown> & { streaming?: boolean };
-}
-
-export function isHumanUserMessage(event: MinimalEvent): boolean {
-  return event.type === 'user.message'
-    && classifyUserMessageOrigin(event.payload) === CHAT_MESSAGE_ORIGINS.USER;
 }
 
 function isWithinPreAskFlushWindow(askTs: number | undefined, trailingAssistantTextTs: readonly number[]): boolean {
@@ -283,10 +279,6 @@ export function findTrailingAskQuestion(
   options?: TrailingAskQuestionOptions,
 ): TrailingAskQuestion | null {
   return findTrailingAskQuestionWithBoundary(events, 0, options).question;
-}
-
-export function isNonBlockingAskQuestion(event: MinimalEvent): boolean {
-  return event.type === 'ask.question' && (event.payload?.nonBlocking === true || isCodexAsyncQuestionId(event.payload?.toolUseId));
 }
 
 export function isAsyncFallbackMcpAskToolCall(event: MinimalEvent): boolean {

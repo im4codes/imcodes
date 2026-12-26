@@ -1,5 +1,6 @@
 import { ProviderStopConfirmation } from '../provider-stop-confirmation.js';
-import { spawn, type ChildProcess } from 'node:child_process';
+import { type ChildProcess } from 'node:child_process';
+import { spawnWithLinuxOomProtection } from '../../util/linux-oom-score.js';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { chmodSync, readFileSync, renameSync } from 'node:fs';
 import { chmod, readFile, unlink, writeFile } from 'node:fs/promises';
@@ -483,7 +484,7 @@ async function spawnV1OpencodeServer(options: OpenCodeV1RuntimeStartOptions): Pr
     OPENCODE_CONFIG_CONTENT: JSON.stringify(options.config ?? {}),
   };
 
-  const child = spawn(cmd.executable, cmd.args, {
+  const child = spawnWithLinuxOomProtection(cmd.executable, cmd.args, {
     env: spawnEnv,
     stdio: ['ignore', 'pipe', 'pipe'],
     windowsHide: true,

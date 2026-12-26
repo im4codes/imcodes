@@ -161,7 +161,7 @@ describe('drainResend awaited contract (audit cae1de69-826 / R-Drain)', () => {
     const upsert = launch.indexOf('upsertSession(record);');
     const rebind = launch.indexOf('runtime.rebindQueueRecipient(runtimeRecipient, persistedRecipient)');
     const publish = launch.indexOf('emitSessionPersist(persistedRecord ?? record, name);');
-    const recover = launch.indexOf("await recoverPersistedTransportQueue(runtime, name, 'launch')");
+    const recover = launch.indexOf("await recoverPersistedTransportQueue(runtime, name, 'launch', opts.preserveQueueTracker)");
     const helper = source.slice(
       source.indexOf('async function recoverPersistedTransportQueue'),
       source.indexOf('/** Drain control traffic', source.indexOf('async function recoverPersistedTransportQueue')),

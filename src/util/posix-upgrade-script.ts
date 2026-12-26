@@ -747,49 +747,73 @@ repair_recovery_timer() {
   if ! grep -Eq '^Description=IM[.]codes (Coding )?Daemon$' "$HOME/.config/systemd/user/imcodes.service" || ! owned_systemd_launch_chain "$HOME/.config/systemd/user/imcodes.service"; then
     return 0
   fi
-  # Respect explicit persistent and runtime masks. Do not write through unit
-  # symlinks (including /dev/null), even if the user manager is unavailable.
-  for unit in imcodes.service ${RECOVERY_SERVICE_UNIT} ${RECOVERY_TIMER_UNIT}; do
+  # Respect explicit persistent and runtime masks on imcodes.service itself
+  # (skips entire backfill). Masks/symlinks on recovery units only skip the
+  # recovery layer so independent layers (unit repair, linger, drop-in, cron) still run.
+  if [ -L "$HOME/.config/systemd/user/imcodes.service" ]; then
+    log "[recovery] imcodes.service is a symlink — skipping recovery repair"
+    return 0
+  fi
+  case "$(systemctl --user is-enabled imcodes.service 2>/dev/null)" in
+    masked|masked-runtime)
+      log "[recovery] imcodes.service is masked — skipping recovery repair"
+      return 0
+      ;;
+    disabled)
+      log "[recovery] daemon service explicitly disabled — skipping recovery repair"
+      return 0
+      ;;
+  esac
+  RECOVERY_UTIL="$GLOBAL_ROOT/imcodes/dist/src/util"
+  RECOVERY_SKIP=0
+  for unit in ${RECOVERY_SERVICE_UNIT} ${RECOVERY_TIMER_UNIT}; do
     if [ -L "$HOME/.config/systemd/user/$unit" ]; then
       log "[recovery] $unit is a symlink — skipping recovery repair"
-      return 0
+      RECOVERY_SKIP=1
+      break
     fi
     case "$(systemctl --user is-enabled "$unit" 2>/dev/null)" in
       masked|masked-runtime)
         log "[recovery] $unit is masked — skipping recovery repair"
-        return 0
+        RECOVERY_SKIP=1
+        break
         ;;
     esac
   done
-  if [ "$(systemctl --user is-enabled imcodes.service 2>/dev/null)" = "disabled" ]; then
-    log "[recovery] daemon service explicitly disabled — skipping recovery repair"
-    return 0
-  fi
-  # Existing explicitly disabled timers must stay disabled. Missing timers
-  # are the pre-recovery installations we are allowed to repair.
-  if [ -f "$HOME/.config/systemd/user/${RECOVERY_TIMER_UNIT}" ] && [ "$(systemctl --user is-enabled ${RECOVERY_TIMER_UNIT} 2>/dev/null)" = "disabled" ]; then
+  # Existing explicitly disabled timers must stay disabled (other keepalive layers
+  # still run independently below). Missing timers are repaired.
+  if [ "$RECOVERY_SKIP" = "0" ] && [ -f "$HOME/.config/systemd/user/${RECOVERY_TIMER_UNIT}" ] && [ "$(systemctl --user is-enabled ${RECOVERY_TIMER_UNIT} 2>/dev/null)" = "disabled" ]; then
     log "[recovery] timer explicitly disabled — skipping recovery repair"
-    return 0
+    RECOVERY_SKIP=1
   fi
-  RECOVERY_UTIL="$GLOBAL_ROOT/imcodes/dist/src/util"
-  if [ ! -f "$RECOVERY_UTIL/systemd-recovery-install.js" ] || [ ! -f "$RECOVERY_UTIL/systemd-unit.js" ] || [ ! -f "$NEW_IMCODES_SCRIPT" ]; then
-    log "[recovery] live package does not ship the recovery installer — skipping"
-    return 0
+  if [ "$RECOVERY_SKIP" = "0" ]; then
+    if [ ! -f "$RECOVERY_UTIL/systemd-recovery-install.js" ] || [ ! -f "$RECOVERY_UTIL/systemd-unit.js" ] || [ ! -f "$NEW_IMCODES_SCRIPT" ]; then
+      log "[recovery] live package does not ship the recovery installer — skipping"
+    elif ! "$NODE" "$NEW_IMCODES_SCRIPT" recover-service --help >> "$LOG" 2>&1; then
+      log "[recovery] live package does not support recover-service — skipping"
+    elif "$NODE" --input-type=module -e '
+      import { pathToFileURL } from "node:url";
+      const [util, node, entry] = process.argv.slice(1);
+      const { installRecoveryUnits } = await import(pathToFileURL(util + "/systemd-recovery-install.js").href);
+      const { renderRecoveryExecStart } = await import(pathToFileURL(util + "/systemd-unit.js").href);
+      installRecoveryUnits(renderRecoveryExecStart(node, entry), undefined, { upgrade: true });
+    ' "$RECOVERY_UTIL" "$NODE" "$NEW_IMCODES_SCRIPT" >> "$LOG" 2>&1; then
+      log "[recovery] recovery timer installation/repair OK"
+    else
+      log "[recovery] recovery timer installation/repair FAILED (non-fatal); retry on next upgrade"
+    fi
   fi
-  if ! "$NODE" "$NEW_IMCODES_SCRIPT" recover-service --help >> "$LOG" 2>&1; then
-    log "[recovery] live package does not support recover-service — skipping"
-    return 0
-  fi
-  if "$NODE" --input-type=module -e '
-    import { pathToFileURL } from "node:url";
-    const [util, node, entry] = process.argv.slice(1);
-    const { installRecoveryUnits } = await import(pathToFileURL(util + "/systemd-recovery-install.js").href);
-    const { renderRecoveryExecStart } = await import(pathToFileURL(util + "/systemd-unit.js").href);
-    installRecoveryUnits(renderRecoveryExecStart(node, entry), undefined, { upgrade: true });
-  ' "$RECOVERY_UTIL" "$NODE" "$NEW_IMCODES_SCRIPT" >> "$LOG" 2>&1; then
-    log "[recovery] recovery timer installation/repair OK"
-  else
-    log "[recovery] recovery timer installation/repair FAILED (non-fatal); retry on next upgrade"
+  if [ -f "$RECOVERY_UTIL/linux-keepalive.js" ]; then
+    if "$NODE" --input-type=module -e '
+      import { pathToFileURL } from "node:url";
+      const [util, node, entry] = process.argv.slice(1);
+      const { ensureLinuxDaemonKeepalive } = await import(pathToFileURL(util + "/linux-keepalive.js").href);
+      ensureLinuxDaemonKeepalive({ nodePath: node, entryPath: entry, skipRecovery: true });
+    ' "$RECOVERY_UTIL" "$NODE" "$NEW_IMCODES_SCRIPT" >> "$LOG" 2>&1; then
+      log "[keepalive] linux keepalive backfill OK"
+    else
+      log "[keepalive] linux keepalive backfill FAILED (non-fatal)"
+    fi
   fi
 }
 

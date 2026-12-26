@@ -3180,6 +3180,51 @@ describe('cloud docs & recent documents', () => {
     expect((mobileEditClaims.editorConfig as { customization: Record<string, unknown> }).customization).toEqual(
       mobileEditBody.config.editorConfig.customization,
     );
+
+    // 4. Mobile + PDF (case-insensitive via shared helper & real route): omits toolbarNoTabs to avoid CE 10.0 index_loader.html 404
+    const pdfForm = new FormData();
+    pdfForm.set('file', new File([Buffer.from('%PDF-1.4\n')], 'MobileReport.PDF', { type: 'application/pdf' }));
+    const pdfUploadRes = await app.request('/api/cloud-docs/files', {
+      method: 'POST',
+      headers: bearerHeader('owner-1'),
+      body: pdfForm,
+    });
+    expect(pdfUploadRes.status).toBe(201);
+    const { doc: pdfDoc } = (await pdfUploadRes.json()) as { doc: { id: string } };
+    const mobilePdfRes = await app.request(`/api/cloud-docs/${pdfDoc.id}/onlyoffice/config?mode=view&mobile=1`, {
+      headers: bearerHeader('owner-1'),
+    });
+    expect(mobilePdfRes.status).toBe(200);
+    const mobilePdfBody = (await mobilePdfRes.json()) as {
+      config: { type?: string; editorConfig: { mode: string; customization: Record<string, unknown> }; token: string };
+    };
+    const expectedMobilePdfCustomization = {
+      forcesave: true,
+      compactHeader: true,
+      compactToolbar: true,
+      hideRightMenu: true,
+      hideRulers: true,
+      layout: {
+        leftMenu: false,
+        rightMenu: false,
+      },
+      help: false,
+      feedback: false,
+      chat: false,
+      toolbarHideFileName: true,
+    };
+    expect(mobilePdfBody.config.type).toBe('desktop');
+    expect(mobilePdfBody.config.editorConfig.mode).toBe('view');
+    expect(mobilePdfBody.config.editorConfig.customization).toEqual(expectedMobilePdfCustomization);
+    expect('toolbarNoTabs' in mobilePdfBody.config.editorConfig.customization).toBe(false);
+    const mobilePdfClaims = verifyJwt(mobilePdfBody.config.token, ooSecret) as Record<string, unknown>;
+    expect(mobilePdfClaims.type).toBe('desktop');
+    expect((mobilePdfClaims.editorConfig as { customization: Record<string, unknown> }).customization).toEqual(
+      expectedMobilePdfCustomization,
+    );
+    expect(
+      'toolbarNoTabs' in (mobilePdfClaims.editorConfig as { customization: Record<string, unknown> }).customization,
+    ).toBe(false);
   });
 
   it('returns isOwner, ownerName, and sharedTeamName in GET /api/recent-documents without leaking on denied items', async () => {

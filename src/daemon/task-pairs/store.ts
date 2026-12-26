@@ -1063,6 +1063,8 @@ export class TaskPairStore {
     legacyTaskId?: string;
     /** Lifecycle marker receipt and its state transition commit together. */
     event?: TaskPairEventRecord;
+    /** Atomically persist re-verified stacked dependency metadata inside the same SQLite tx. */
+    resolvedDependencyUpdate?: { base?: string; sources: NonNullable<TaskPairScheduling['resolvedDependencySources']>; at: number };
     /** Release active resource claims in the exact same SQLite tx as this state transition. */
     releaseResourceClaimsAt?: number;
     /** Invoked strictly after COMMIT when `releaseResourceClaimsAt` actually released claims. */
@@ -1070,7 +1072,7 @@ export class TaskPairStore {
   } = {}): StoredTaskPair {
     const preExisting = this.getPair(project, state.taskId);
     const needsLegacyCheck = Boolean(preExisting && (!preExisting.state.auditProgressBackfilled || !state.auditProgressBackfilled));
-    const useTx = Boolean(options.event || needsLegacyCheck || options.releaseResourceClaimsAt !== undefined);
+    const useTx = Boolean(options.event || needsLegacyCheck || options.releaseResourceClaimsAt !== undefined || options.resolvedDependencyUpdate);
     const titleState = `CASE WHEN json_type(task_pairs.state_json, '$.${TASK_PAIR_TITLE_ACCESS_FIELD}') IS NOT NULL
       THEN json_set(excluded.state_json, '$.${TASK_PAIR_TITLE_ACCESS_FIELD}', json_extract(task_pairs.state_json, '$.${TASK_PAIR_TITLE_ACCESS_FIELD}'))
       ELSE json_remove(excluded.state_json, '$.${TASK_PAIR_TITLE_ACCESS_FIELD}') END`;
@@ -1159,8 +1161,34 @@ export class TaskPairStore {
       if (!row || (options.event && !this.recordEvent(options.event))) {
         throw new TaskPairWriteConflictError(project, state.taskId);
       }
+      let finalRow = row;
+      if (options.resolvedDependencyUpdate) {
+        const depUpdate = options.resolvedDependencyUpdate;
+        const baseState = rowToPair(row).state;
+        const prevSched: TaskPairScheduling = baseState.scheduling ?? {
+          epoch: 0,
+          manual: false,
+          dependsOn: [],
+          since: depUpdate.at,
+          writer: 'daemon',
+        };
+        const nextSched: TaskPairScheduling = {
+          ...prevSched,
+          resolvedDependencyBase: depUpdate.base,
+          resolvedDependencySources: depUpdate.sources.length > 0 ? depUpdate.sources : undefined,
+          baseConflictNotified: undefined,
+          baseConflictRetryAt: undefined,
+        };
+        const schedRow = this.#db.prepare(
+          `UPDATE task_pairs SET state_json = json_set(state_json, '$.${TASK_PAIR_SCHEDULING_FIELD}', json(?)) WHERE project = ? AND task_id = ? RETURNING *`,
+        ).get(JSON.stringify(nextSched), project, stateToSave.taskId) as Record<string, unknown> | undefined;
+        if (!schedRow) {
+          throw new TaskPairWriteConflictError(project, state.taskId);
+        }
+        finalRow = schedRow;
+      }
       this.#queueOrNotifyPairSaved(project, state.taskId, { wroteLiveness: true });
-      return rowToPair(row);
+      return rowToPair(finalRow);
     };
     const committed = useTx ? this.#withImmediateTx(executeWrite) : executeWrite();
     if (options.releaseResourceClaimsAt !== undefined && options.onResourceClaimsReleased) {

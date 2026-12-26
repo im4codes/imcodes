@@ -34,6 +34,15 @@ import { AUTH_ERROR_CODES, type AuthErrorCode } from '../../../shared/auth-error
 import { API_KEY_SCOPE_BIND_ONLY, normalizeApiKeyScope, type ApiKeyScope } from '../../../shared/api-key-bind.js';
 import { enforceDaemonTokenRoute } from './daemon-token-policy.js';
 import {
+  DAEMON_AUTH_CACHE_TTL_MS,
+  MACHINE_ADMISSION_DB_GLOBAL_SCOPE,
+  captureMachineAdmissionEpoch,
+  recordAuthDbEpoch,
+  recordAuthEpochSnapshot,
+  withSubCacheLookup,
+  type CachedDaemonAuth,
+} from '../share/machine-admission-cache.js';
+import {
   isEffectiveTeamMembershipPluginActive,
   resolveEffectiveTeamIds,
 } from './effective-team-membership.js';
@@ -155,6 +164,7 @@ interface MemoizedAuthEntry {
   path: string;
   db: Database;
   signingKey: string;
+  usedDaemonCache: boolean;
   promise: Promise<AuthResolution>;
 }
 
@@ -165,13 +175,16 @@ interface MemoizedAuthEntry {
  */
 const authOutcomeRequestCache = new WeakMap<object, MemoizedAuthEntry>();
 
-async function computeAuthOutcome(c: Pick<Context<{ Bindings: Env }>, 'req' | 'env'>): Promise<AuthResolution> {
+async function computeAuthOutcome(
+  c: Pick<Context<{ Bindings: Env }>, 'req' | 'env'>,
+  options?: { bypassDaemonCache?: boolean },
+): Promise<AuthResolution> {
   // Single-credential selection: when Authorization is present, resolve ONLY
   // Bearer auth and never fall back to COOKIE_SESSION on any null or error
   // outcome (prevents bogus-Bearer CSRF bypass and credential-downgrade smuggling).
   const authHeader = c.req.header('Authorization');
   if (authHeader && authHeader.trim().length > 0) {
-    return computeBearerOutcome(c);
+    return computeBearerOutcome(c, options?.bypassDaemonCache);
   }
 
   // Try HttpOnly session cookie (browser sessions)
@@ -212,9 +225,10 @@ function applyResolutionOptions(
   return afterIdentity;
 }
 
-export async function resolveAuthOutcome(
+async function resolveAuthOutcomeInternal(
   c: Pick<Context<{ Bindings: Env }>, 'req' | 'env'>,
-  options?: ResolveAuthOptions,
+  options: ResolveAuthOptions | undefined,
+  allowDaemonCache: boolean,
 ): Promise<AuthResolution> {
   const rawReq = (c.req as { raw?: unknown }).raw;
   const cacheKey: object = rawReq && typeof rawReq === 'object' ? rawReq : (c as object);
@@ -236,13 +250,14 @@ export async function resolveAuthOutcome(
     && cached.path === path
     && cached.db === db
     && cached.signingKey === signingKey
+    && (allowDaemonCache || !cached.usedDaemonCache)
   ) {
     return applyResolutionOptions(c, await cached.promise, options);
   }
 
   // Cache only credential resolution, never the identity-mismatch / bind-only checks, so an
   // opt-out or permissive pre-middleware never poisons or masks downstream enforcement.
-  const promise = computeAuthOutcome(c);
+  const promise = computeAuthOutcome(c, { bypassDaemonCache: !allowDaemonCache });
   authOutcomeRequestCache.set(cacheKey, {
     cookieHeader,
     authHeader,
@@ -251,16 +266,39 @@ export async function resolveAuthOutcome(
     path,
     db,
     signingKey,
+    usedDaemonCache: allowDaemonCache,
     promise,
   });
   return applyResolutionOptions(c, await promise, options);
+}
+
+/**
+ * Default authoritative auth resolver (request-scoped memoization only; never reuses
+ * cross-request daemon auth cache for callers without an intent DB epoch barrier).
+ */
+export async function resolveAuthOutcome(
+  c: Pick<Context<{ Bindings: Env }>, 'req' | 'env'>,
+  options?: ResolveAuthOptions,
+): Promise<AuthResolution> {
+  return resolveAuthOutcomeInternal(c, options, false);
+}
+
+/**
+ * Daemon-auth-cache-enabled resolver strictly for barrier-protected callers
+ * (such as `machine-exec.ts` which verifies `authEpoch` and `authDbEpoch` against `intentStore.record`).
+ */
+export async function resolveAuthOutcomeCached(
+  c: Pick<Context<{ Bindings: Env }>, 'req' | 'env'>,
+  options?: ResolveAuthOptions,
+): Promise<AuthResolution> {
+  return resolveAuthOutcomeInternal(c, options, true);
 }
 
 export async function resolveAuthOutcomeFresh(
   c: Pick<Context<{ Bindings: Env }>, 'req' | 'env'>,
   options?: ResolveAuthOptions,
 ): Promise<AuthResolution> {
-  return applyResolutionOptions(c, await computeAuthOutcome(c), options);
+  return applyResolutionOptions(c, await computeAuthOutcome(c, { bypassDaemonCache: true }), options);
 }
 
 export async function resolveAuth(
@@ -268,6 +306,13 @@ export async function resolveAuth(
   options?: ResolveAuthOptions,
 ): Promise<AuthContext | null> {
   return (await resolveAuthOutcome(c, options)).auth;
+}
+
+export async function resolveAuthCached(
+  c: Pick<Context<{ Bindings: Env }>, 'req' | 'env'>,
+  options?: ResolveAuthOptions,
+): Promise<AuthContext | null> {
+  return (await resolveAuthOutcomeCached(c, options)).auth;
 }
 
 async function resolveLoginTokenUser(
@@ -389,6 +434,7 @@ export async function resolveBearerOutcome(
 
 async function computeBearerOutcome(
   c: Pick<Context<{ Bindings: Env }>, 'req' | 'env'>,
+  bypassDaemonCache = false,
 ): Promise<AuthResolution> {
   const authHeader = c.req.header('Authorization');
   if (!authHeader?.startsWith('Bearer ')) return { auth: null };
@@ -404,30 +450,73 @@ async function computeBearerOutcome(
     // role is carried so the guards below default-deny it on control APIs (10.2).
     // The OWNER's account is read in the same statement (a scalar subquery: one round trip): a daemon acts as its owner, so a disabled
     // owner's daemons are refused too.
-    const server = await c.env.DB.queryOne<{
-      token_hash: string; user_id: string; node_role: string | null; revoked_at: number | null; owner_status: string | null;
-    }>(
-      `SELECT token_hash, user_id, node_role, revoked_at,
-              (SELECT u.status FROM users u WHERE u.id = servers.user_id) AS owner_status
-         FROM servers WHERE id = $1`,
-      [daemonServerId],
-    );
-    // X-Server-Id is also a routing hint on account requests. It establishes daemon
-    // authority only when the bearer matches this row, not merely when present.
-    if (server && sha256Hex(token) === server.token_hash) {
-      if (server.revoked_at != null) return { auth: null }; // genuine revoked token never falls through
-      if (!isUserStatusActive(server.owner_status)) return { auth: null, denied: userStatusDenialCode(server.owner_status ?? USER_STATUS.DISABLED) };
+    // Valid active daemon credentials are cached briefly per DB instance and invalidated immediately on revoke/rotate/owner status change.
+    const tokenHash = sha256Hex(token);
+    type DaemonLookupResult =
+      | { outcome: 'valid'; auth: CachedDaemonAuth }
+      | { outcome: 'revoked' }
+      | { outcome: 'owner_disabled'; denied: AuthErrorCode }
+      | { outcome: 'mismatch' };
+    const loadDaemonCredential = async (): Promise<DaemonLookupResult> => {
+      const server = await c.env.DB.queryOne<{
+        token_hash: string; user_id: string; node_role: string | null; revoked_at: number | null; owner_status: string | null;
+      }>(
+        `SELECT token_hash, user_id, node_role, revoked_at,
+                (SELECT u.status FROM users u WHERE u.id = servers.user_id) AS owner_status
+           FROM servers WHERE id = $1`,
+        [daemonServerId],
+      );
+      // X-Server-Id is also a routing hint on account requests. It establishes daemon
+      // authority only when the bearer matches this row, not merely when present.
+      if (!server || tokenHash !== server.token_hash) return { outcome: 'mismatch' };
+      if (server.revoked_at != null) return { outcome: 'revoked' }; // genuine revoked token never falls through
+      if (!isUserStatusActive(server.owner_status)) {
+        return { outcome: 'owner_disabled', denied: userStatusDenialCode(server.owner_status ?? USER_STATUS.DISABLED) };
+      }
       const nodeRole: NodeRole = server.node_role === NODE_ROLE.CONTROLLED ? NODE_ROLE.CONTROLLED : NODE_ROLE.FULL;
-      enforceDaemonTokenRoute(c.req, daemonServerId, nodeRole);
-      return {
-        auth: {
-          userId: server.user_id,
-          role: 'owner' as Role,
-          credentialKind: 'daemon',
-          nodeRole,
-          serverId: daemonServerId,
-        },
+      return { outcome: 'valid', auth: { userId: server.user_id, nodeRole } };
+    };
+    const now = Date.now();
+    const lookupRes = bypassDaemonCache
+      ? { result: await loadDaemonCredential(), hit: false, coalesced: false, dbEpoch: null as number | null }
+      : await withSubCacheLookup<CachedDaemonAuth, DaemonLookupResult>(
+          c.env.DB,
+          'daemonAuth',
+          `${daemonServerId}\u0000${tokenHash}`,
+          now,
+          { serverIds: [daemonServerId], userIdsKnown: false, teamIdsKnown: true },
+          loadDaemonCredential,
+          {
+            dbEpochScopeKeys: [MACHINE_ADMISSION_DB_GLOBAL_SCOPE, `server:${daemonServerId}`],
+            toCache: (res) => (res.outcome === 'valid'
+              ? {
+                  value: { userId: res.auth.userId, nodeRole: res.auth.nodeRole },
+                  expiresAt: now + DAEMON_AUTH_CACHE_TTL_MS,
+                  tags: { serverIds: [daemonServerId], userIds: [res.auth.userId], userIdsKnown: true, teamIdsKnown: true },
+                }
+              : null),
+            fromCache: (cached) => ({ outcome: 'valid', auth: cached }),
+          },
+        );
+    const lookup = lookupRes.result;
+    if (lookup.outcome === 'revoked') return { auth: null };
+    if (lookup.outcome === 'owner_disabled') return { auth: null, denied: lookup.denied };
+    if (lookup.outcome === 'valid') {
+      enforceDaemonTokenRoute(c.req, daemonServerId, lookup.auth.nodeRole);
+      const auth: AuthContext = {
+        userId: lookup.auth.userId,
+        role: 'owner' as Role,
+        credentialKind: 'daemon',
+        nodeRole: lookup.auth.nodeRole,
+        serverId: daemonServerId,
       };
+      recordAuthEpochSnapshot(auth, captureMachineAdmissionEpoch(c.env.DB, {
+        sourceServerId: daemonServerId,
+        targetServerId: '',
+        userId: lookup.auth.userId,
+      }));
+      recordAuthDbEpoch(auth, lookupRes.dbEpoch);
+      return { auth };
     }
   }
 

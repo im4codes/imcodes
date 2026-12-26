@@ -9,6 +9,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -174,6 +175,26 @@ class PeerSessionTestAccessor {
 
   static bool InputReady(const PeerSession& session) {
     return session.InputReady();
+  }
+  static void SetDisplaysForTest(PeerSession& session,
+                                 std::vector<DisplayInfo> displays,
+                                 size_t selected_display = 0,
+                                 bool layout_acknowledged = true) {
+    session.displays_ = std::move(displays);
+    session.selected_display_ = selected_display;
+    session.selection_required_ = false;
+    session.layout_acknowledged_ = layout_acknowledged;
+    session.RefreshCommonTopology();
+  }
+  static void HandlePointerForTest(PeerSession& session,
+                                   const std::string& channel,
+                                   const Json::Value& root) {
+    session.HandlePointer(channel, root);
+  }
+  static void HandleKeyboardForTest(PeerSession& session,
+                                    const std::string& channel,
+                                    const Json::Value& root) {
+    session.HandleKeyboard(channel, root);
   }
 
   static bool ChannelsReady(const PeerSession& session) {
@@ -2378,6 +2399,155 @@ TEST(PeerSessionTest,
   worker_thread->Stop();
   network_thread->Stop();
   webrtc::CleanupSSL();
+}
+
+TEST(PeerSessionTest, ExternalDisplayRoutesInputOverPipeWithoutSendInputAndReleasesOnTeardown) {
+  const uint32_t self_pid = static_cast<uint32_t>(GetCurrentProcessId());
+  const std::string source_id = "ps_ext_" + std::to_string(self_pid);
+  const std::wstring pipe_name = DeriveExternalDisplayPipeName(source_id);
+  HANDLE server_pipe = CreateNamedPipeW(
+      pipe_name.c_str(),
+      PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED |
+          FILE_FLAG_FIRST_PIPE_INSTANCE,
+      PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, 1, 0, 65536, 1000,
+      nullptr);
+  ASSERT_NE(server_pipe, INVALID_HANDLE_VALUE);
+
+  std::atomic<bool> stop_reader{false};
+  std::mutex lines_mu;
+  std::vector<std::string> received_lines;
+  std::thread reader([&] {
+    OVERLAPPED ov{};
+    ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    const BOOL conn = ConnectNamedPipe(server_pipe, &ov);
+    if (!conn && GetLastError() == ERROR_IO_PENDING) {
+      while (!stop_reader.load()) {
+        if (WaitForSingleObject(ov.hEvent, 20) == WAIT_OBJECT_0) break;
+      }
+    }
+    CloseHandle(ov.hEvent);
+    std::string pending;
+    char buf[4096];
+    while (!stop_reader.load()) {
+      OVERLAPPED r_ov{};
+      r_ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+      DWORD n = 0;
+      const BOOL ok = ReadFile(server_pipe, buf, sizeof(buf), nullptr, &r_ov);
+      if (!ok && GetLastError() == ERROR_IO_PENDING) {
+        bool done = false;
+        while (!stop_reader.load()) {
+          if (WaitForSingleObject(r_ov.hEvent, 20) == WAIT_OBJECT_0) {
+            done = GetOverlappedResult(server_pipe, &r_ov, &n, FALSE) != FALSE;
+            break;
+          }
+        }
+        if (!done) {
+          CancelIoEx(server_pipe, &r_ov);
+          DWORD ignored = 0;
+          GetOverlappedResult(server_pipe, &r_ov, &ignored, TRUE);
+          CloseHandle(r_ov.hEvent);
+          break;
+        }
+      } else if (ok) {
+        if (!GetOverlappedResult(server_pipe, &r_ov, &n, FALSE)) {
+          CloseHandle(r_ov.hEvent);
+          break;
+        }
+      } else {
+        CloseHandle(r_ov.hEvent);
+        break;
+      }
+      CloseHandle(r_ov.hEvent);
+      if (n == 0) break;
+      pending.append(buf, n);
+      size_t nl = 0;
+      while ((nl = pending.find('\n')) != std::string::npos) {
+        std::lock_guard<std::mutex> lock(lines_mu);
+        received_lines.push_back(pending.substr(0, nl));
+        pending.erase(0, nl + 1);
+      }
+    }
+  });
+
+  std::atomic<int> physical_send_input_calls{0};
+  InputArbiter input(
+      [&](UINT count, LPINPUT, int) {
+        physical_send_input_calls.fetch_add(static_cast<int>(count));
+        return count;
+      },
+      []() { return false; });  // Physical SendInput intentionally unavailable.
+  int64_t clock_ms = 10'000;
+  std::vector<Json::Value> sent_frames;
+  auto session = PeerSessionTestAccessor::CreateReadySession(
+      120'000, 60'000, &input, []() -> DWORD { return 1; },
+      [](DWORD) -> std::optional<std::u16string> { return std::nullopt; },
+      [&clock_ms]() { return common::TransportTime{clock_ms, clock_ms}; },
+      &sent_frames, kControlMode, 1, {}, /*layout_acknowledged=*/false, {},
+      /*channels_ready=*/true, nullptr, WindowsDefaultTransportLimits(),
+      "session-ext-1", /*skip_initial_channels=*/false);
+
+  DisplayInfo ext;
+  ext.id = DeriveExternalDisplayId(source_id);
+  ext.label = "External";
+  ext.width = 1280;
+  ext.height = 720;
+  ext.desktop_rect = {0, 0, 1280, 720};
+  ext.dpi_scale = 1.0;
+  ext.available = true;
+  ext.external_source = true;
+  ext.external_source_id = source_id;
+  ext.external_pid = self_pid;
+  PeerSessionTestAccessor::SetDisplaysForTest(*session, {ext}, 0,
+                                              /*layout_acknowledged=*/true);
+  EXPECT_TRUE(PeerSessionTestAccessor::InputReady(*session));
+
+  auto base_msg = [&](const char* type, uint64_t seq, const char* kind) {
+    Json::Value v(Json::objectValue);
+    v["type"] = type;
+    v["protocolVersion"] = kProtocolVersion;
+    v["sessionId"] = "session-ext-1";
+    v["sequence"] = Json::UInt64(seq);
+    v["layoutRevision"] = 1;
+    v["inputEpoch"] = 1;
+    v["kind"] = kind;
+    return v;
+  };
+
+  Json::Value move = base_msg(kPointerType, 1, "move");
+  move["x"] = 0.25;
+  move["y"] = 0.75;
+  PeerSessionTestAccessor::HandlePointerForTest(*session, kPointerChannel, move);
+
+  Json::Value key = base_msg(kKeyboardType, 1, "key_down");
+  key["code"] = "KeyA";
+  key["key"] = "a";
+  key["repeat"] = false;
+  PeerSessionTestAccessor::HandleKeyboardForTest(*session, kKeyboardChannel, key);
+
+  session->ReleaseInputForPlatformTransition();
+
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (std::chrono::steady_clock::now() < deadline) {
+    std::lock_guard<std::mutex> lock(lines_mu);
+    if (received_lines.size() >= 3) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  stop_reader.store(true);
+  reader.join();
+  DisconnectNamedPipe(server_pipe);
+  CloseHandle(server_pipe);
+
+  EXPECT_EQ(physical_send_input_calls.load(), 0);
+  std::lock_guard<std::mutex> lock(lines_mu);
+  ASSERT_EQ(received_lines.size(), 3u);
+  Json::Value p;
+  ASSERT_TRUE(ParseJson(received_lines[0], &p));
+  EXPECT_EQ(p["type"].asString(), "pointer_move");
+  ASSERT_TRUE(ParseJson(received_lines[1], &p));
+  EXPECT_EQ(p["type"].asString(), "key");
+  EXPECT_EQ(p["code"].asString(), "KeyA");
+  ASSERT_TRUE(ParseJson(received_lines[2], &p));
+  EXPECT_EQ(p["type"].asString(), "release_all");
 }
 
 }  // namespace

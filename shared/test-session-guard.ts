@@ -76,19 +76,26 @@ const PROJECT_NAME_PATTERNS: RegExp[] = [
   /^existing$/i,
 ];
 
+// Standard OS temp roots plus self-hosted CI runner TMPDIR (`~/.ci-cache/tmp-*`).
+// Kept pure (no `node:*` imports) so daemon, server, and web can all share it.
+const TEMP_DIR_PREFIX =
+  '(?:[/\\\\](?:tmp|temp)[/\\\\]|[/\\\\]var[/\\\\]folders[/\\\\][^/\\\\]+[/\\\\][^/\\\\]+[/\\\\]T[/\\\\]|[/\\\\]\\.ci-cache[/\\\\]tmp(?:-[a-z0-9_-]+)?[/\\\\])';
+
 const PROJECT_DIR_PATTERNS: RegExp[] = [
-  /[/\\]tmp[/\\].*e2e/i,
-  /[/\\]tmp[/\\].*modeaware/i,
-  /[/\\]tmp[/\\].*bootmain/i,
-  /[/\\]tmp[/\\].*(?:deck_)?perflat_[a-z0-9-]+/i,
-  /[/\\]tmp[/\\].*(?:deck_)?storm_[a-z0-9-]+/i,
-  /[/\\]tmp[/\\].*imc_perf_test_[a-z0-9-]+/i,
-  /[/\\]tmp[/\\].*imcodes-test-preview/i,
-  /[/\\]tmp[/\\].*imcodes-test-p2p-workflow/i,
-  /[/\\]tmp[/\\].*imc_p2p_wf_test_/i,
+  new RegExp(`${TEMP_DIR_PREFIX}.*e2e`, 'i'),
+  new RegExp(`${TEMP_DIR_PREFIX}.*modeaware`, 'i'),
+  new RegExp(`${TEMP_DIR_PREFIX}.*bootmain`, 'i'),
+  new RegExp(`${TEMP_DIR_PREFIX}.*(?:deck_)?perflat_[a-z0-9-]+`, 'i'),
+  new RegExp(`${TEMP_DIR_PREFIX}.*(?:deck_)?storm_[a-z0-9-]+`, 'i'),
+  new RegExp(`${TEMP_DIR_PREFIX}.*imc_perf_test_[a-z0-9-]+`, 'i'),
+  new RegExp(`${TEMP_DIR_PREFIX}.*imcodes-test-preview`, 'i'),
+  new RegExp(`${TEMP_DIR_PREFIX}.*imcodes-test-p2p-workflow`, 'i'),
+  new RegExp(`${TEMP_DIR_PREFIX}.*imc_p2p_wf_test_`, 'i'),
   // Temporary cwd/project dirs used by execution-clone lifecycle TESTS.
-  /[/\\]tmp[/\\].*execclone[-_]/i,
-  /[/\\]tmp[/\\]existing-project(?:[/\\]|$)/i,
+  new RegExp(`${TEMP_DIR_PREFIX}.*execclone[-_]`, 'i'),
+  new RegExp(`${TEMP_DIR_PREFIX}existing-project(?:[/\\\\]|$)`, 'i'),
+  // Explicit IM.codes e2e temp dir family works even under arbitrary custom TMPDIR.
+  /[/\\]imcodes-e2e-[a-z0-9_-]+(?:[/\\]|$)/i,
 ];
 
 function normalize(value: string | null | undefined): string | undefined {

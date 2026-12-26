@@ -46,7 +46,7 @@ interface Props {
   proUnlocked?: boolean;
   nativeProSupported?: boolean;
   onOpenPro?: () => void;
-  requestedTab?: { tab: DashboardTab; nonce: number } | null;
+  requestedTab?: { tab: DashboardTab; nonce: number; focusServerId?: string | null } | null;
 }
 
 interface ServerInfo {
@@ -135,6 +135,11 @@ export function DashboardPage({
   const [loading, setLoading] = useState(true);
   const [activeTab, setActiveTab] = useState<DashboardTab>(() => requestedTab?.tab ?? 'devices');
   const [visitedTabs, setVisitedTabs] = useState<Set<DashboardTab>>(() => new Set([requestedTab?.tab ?? 'devices']));
+  const [pendingFocus, setPendingFocus] = useState<{ serverId: string; nonce: number } | null>(() =>
+    requestedTab?.tab === 'devices' && requestedTab.focusServerId
+      ? { serverId: requestedTab.focusServerId, nonce: requestedTab.nonce }
+      : null,
+  );
   const lastRequestedTabNonceRef = useRef<number | null>(requestedTab?.nonce ?? null);
   const tabRefs = useRef<Partial<Record<DashboardTab, HTMLButtonElement | null>>>({});
   const cliControlConfirmTimersRef = useRef<Record<string, number>>({});
@@ -179,6 +184,9 @@ export function DashboardPage({
       next.add(nextTab);
       return next;
     });
+    if (nextTab !== 'devices') {
+      setPendingFocus(null);
+    }
   };
 
   useEffect(() => {
@@ -186,6 +194,11 @@ export function DashboardPage({
     if (lastRequestedTabNonceRef.current === requestedTab.nonce) return;
     lastRequestedTabNonceRef.current = requestedTab.nonce;
     selectTab(requestedTab.tab);
+    if (requestedTab.tab === 'devices' && requestedTab.focusServerId) {
+      setPendingFocus({ serverId: requestedTab.focusServerId, nonce: requestedTab.nonce });
+    } else {
+      setPendingFocus(null);
+    }
   }, [requestedTab]);
 
   useEffect(() => {
@@ -636,6 +649,8 @@ export function DashboardPage({
                     onUpdateRemark={handleUpdateRemark}
                     cliControlStateByServer={cliControlStateByServer}
                     onUpdateCliControl={handleUpdateCliControl}
+                    focusedServerId={activeTab === 'devices' && !loading ? (pendingFocus?.serverId ?? null) : null}
+                    focusNonce={activeTab === 'devices' && !loading ? (pendingFocus?.nonce ?? null) : null}
                   />
                 )}
                 {showSharedInventory && (

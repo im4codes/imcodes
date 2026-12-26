@@ -105,6 +105,7 @@ export async function findCodexRolloutPathByUuid(
           const candidate = join(dir, name);
           try {
             const info = await stat(candidate);
+            if (!info.isFile()) continue;
             if (info.mtimeMs > latestMtime) {
               latestMtime = info.mtimeMs;
               latestPath = candidate;

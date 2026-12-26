@@ -77,6 +77,20 @@ describe('test session guard', () => {
     expect(isKnownTestProjectDir('/tmp/imc_execclone_abc123/project')).toBe(true);
     expect(isKnownTestProjectDir('/Users/me/src/myapp')).toBe(false);
     expect(isKnownTestProjectDir('/tmp/stormcenter-real/project')).toBe(false);
+    // Cross-platform OS & CI runner temp roots.
+    expect(isKnownTestProjectDir('/Users/ci-runner/.ci-cache/tmp-1/imcodes-e2e-stack-guard-check-Ab12Cd')).toBe(true);
+    expect(isKnownTestProjectDir('/Users/ci-runner/.ci-cache/tmp/imcodes-test-preview-1')).toBe(true);
+    expect(isKnownTestProjectDir('/var/folders/ab/cd1234ef/T/imcodes-e2e-stack-guard-check-1')).toBe(true);
+    expect(isKnownTestProjectDir('/private/var/folders/ab/cd1234ef/T/cxsdk-sub-e2e')).toBe(true);
+    expect(isKnownTestProjectDir('C:\\Users\\ci\\AppData\\Local\\Temp\\execclone-abc')).toBe(true);
+    expect(isKnownTestProjectDir('C:\\custom-tmp\\imcodes-e2e-stack-guard-check-1')).toBe(true);
+    // Real user directories must stay strictly untouched.
+    expect(isKnownTestProjectDir('/Users/me/src/e2e-project')).toBe(false);
+    expect(isKnownTestProjectDir('/Users/me/src/e2e-app')).toBe(false);
+    expect(isKnownTestProjectDir('/Users/me/tmp-work/e2e-app')).toBe(false);
+    expect(isKnownTestProjectDir('/var/folders/ab/cd1234/T/real-project')).toBe(false);
+    expect(isKnownTestProjectDir('/var/folders/ab/cd1234/T/myapp')).toBe(false);
+    expect(isKnownTestProjectDir('/home/user/project/existing-project')).toBe(false);
   });
 
   it('matches sub-session records via parent or cwd context', () => {

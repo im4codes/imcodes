@@ -4,7 +4,7 @@
  */
 import { forwardRef, memo } from 'preact/compat';
 import type { RefObject } from 'preact';
-import { useCallback, useImperativeHandle, useRef, useState } from 'preact/hooks';
+import { useCallback, useEffect, useImperativeHandle, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import { cycleOrderedId } from '../keyboard-shortcuts.js';
 import {
@@ -14,6 +14,10 @@ import {
   type MobileNavigationDirection,
   type MobileNavigationGestureProgress,
 } from '../mobile-navigation-gestures.js';
+import {
+  resolveMobileSwipePreviewTarget,
+  setMobileSwipePreviewTab,
+} from '../mobile-swipe-tab-preview.js';
 
 export interface MobileSwipeServerTargetInput {
   readonly id: string;
@@ -25,6 +29,7 @@ export interface MobileSwipeSessionTargetInput {
   readonly name: string;
   readonly label?: string | null;
   readonly project?: string | null;
+  readonly serverName?: string | null;
 }
 
 export interface MobileSwipeTargetResolutionInput {
@@ -43,6 +48,52 @@ export interface MobileSwipeTargetEntry {
   readonly step: number;
   readonly id: string;
   readonly label: string;
+  readonly serverName?: string | null;
+}
+
+export function formatMobileSwipeSessionLabel(baseLabel: string, serverName?: string | null): string {
+  const trimmedServer = serverName?.trim() ?? '';
+  if (!trimmedServer) return baseLabel;
+  const suffix = `(${trimmedServer})`;
+  if (baseLabel.trimEnd().endsWith(suffix)) return baseLabel;
+  return `${baseLabel} ${suffix}`;
+}
+
+export function splitMobileSwipeSessionLabel(
+  label: string,
+  serverName?: string | null,
+): { readonly name: string; readonly serverBadge: string | null } {
+  const trimmedServer = serverName?.trim() ?? '';
+  if (!trimmedServer) {
+    return { name: label, serverBadge: null };
+  }
+  const suffix = `(${trimmedServer})`;
+  const trimmedEnd = label.trimEnd();
+  if (trimmedEnd.endsWith(suffix)) {
+    const base = trimmedEnd.slice(0, trimmedEnd.length - suffix.length).trimEnd();
+    return { name: base, serverBadge: suffix };
+  }
+  return { name: label, serverBadge: suffix };
+}
+
+function MobileSwipeTargetLabel({
+  label,
+  serverName,
+}: {
+  readonly label: string;
+  readonly serverName?: string | null;
+}) {
+  const { name, serverBadge } = splitMobileSwipeSessionLabel(label, serverName);
+  if (!serverBadge) {
+    return <span class="mobile-swipe-hud-target-name">{name}</span>;
+  }
+  return (
+    <>
+      <span class="mobile-swipe-hud-target-name">{name}</span>
+      {' '}
+      <span class="mobile-swipe-hud-target-server">{serverBadge}</span>
+    </>
+  );
 }
 
 export type MobileSwipeTargetInputValue = readonly MobileSwipeTargetEntry[] | string | null;
@@ -118,12 +169,15 @@ export function resolveMobileSwipeTargets(input: MobileSwipeTargetResolutionInpu
       if (!nextName || nextName === normalizedActive || seen.has(nextName)) break;
       seen.add(nextName);
       const nextSession = tabs.find((session) => session.name === nextName);
+      const baseLabel = nextSession
+        ? (nextSession.label || nextSession.project || nextSession.name)
+        : nextName;
+      const serverName = nextSession?.serverName?.trim() || null;
       entries.push({
         step,
         id: nextName,
-        label: nextSession
-          ? (nextSession.label || nextSession.project || nextSession.name)
-          : nextName,
+        label: formatMobileSwipeSessionLabel(baseLabel, serverName),
+        ...(serverName ? { serverName } : {}),
       });
     }
     return entries;
@@ -365,7 +419,7 @@ export function MobileSwipeHud({ progress, targets }: MobileSwipeHudProps) {
                               data-selected={isSelected ? 'true' : 'false'}
                               data-available="true"
                             >
-                              {entry.label}
+                              <MobileSwipeTargetLabel label={entry.label} serverName={entry.serverName} />
                             </span>
                           </div>
                         );
@@ -404,6 +458,7 @@ export function MobileSwipeHud({ progress, targets }: MobileSwipeHudProps) {
 
 export interface MobileSwipeHudOverlayHandle {
   setProgress: (next: MobileNavigationGestureProgress | null) => void;
+  commitPreviewTab: () => void;
 }
 
 export interface MobileSwipeHudOverlayProps {
@@ -435,8 +490,42 @@ export const MobileSwipeHudOverlay = memo(
     const activeDirectRef = useRef<{ edge: 'left' | 'right'; action: 'tabNext' | 'tabPrev' } | null>(null);
     const directRootRef = useRef<HTMLDivElement | null>(null);
     const directIndicatorRef = useRef<HTMLDivElement | null>(null);
+    const committedClearRef = useRef(false);
+
+    const resolveTargetsFor = useCallback((p: MobileNavigationGestureProgress): MobileSwipeTargets | null => {
+      const navInput = navInputRef.current;
+      if (!navInput) return null;
+      return resolveMobileSwipeTargets({
+        ...navInput,
+        verticalMaxSteps: p.verticalMaxSteps,
+        horizontalMaxSteps: p.horizontalMaxSteps,
+      });
+    }, [navInputRef]);
+
+    const syncPreview = useCallback((next: MobileNavigationGestureProgress | null, targets?: MobileSwipeTargets | null) => {
+      if (!next) {
+        const committed = committedClearRef.current;
+        committedClearRef.current = false;
+        setMobileSwipePreviewTab(null, false, { committed });
+        return;
+      }
+      committedClearRef.current = false;
+      const preview = resolveMobileSwipePreviewTarget(next, targets ?? resolveTargetsFor(next));
+      setMobileSwipePreviewTab(preview.tabKey, preview.armed);
+    }, [resolveTargetsFor]);
+
+    const commitPreviewTab = useCallback(() => {
+      committedClearRef.current = true;
+      setMobileSwipePreviewTab(null, false, { committed: true });
+    }, []);
+
+    useEffect(() => () => {
+      committedClearRef.current = false;
+      setMobileSwipePreviewTab(null, false);
+    }, []);
 
     const setProgress = useCallback((next: MobileNavigationGestureProgress | null) => {
+      syncPreview(next);
       if (
         next?.mode === 'direct_horizontal'
         && activeDirectRef.current
@@ -469,9 +558,9 @@ export const MobileSwipeHudOverlay = memo(
         }
       }
       setProgressState(next);
-    }, []);
+    }, [syncPreview]);
 
-    useImperativeHandle(ref, () => ({ setProgress }), [setProgress]);
+    useImperativeHandle(ref, () => ({ setProgress, commitPreviewTab }), [setProgress, commitPreviewTab]);
 
     if (!progress) {
       activeDirectRef.current = null;
@@ -501,7 +590,8 @@ export const MobileSwipeHudOverlay = memo(
       }
 
       const isNext = direct.directAction === 'tabNext';
-      const targetLabel = targetEntries[0]?.label
+      const firstEntry = targetEntries[0];
+      const targetLabel = firstEntry?.label
         ?? t(isNext ? 'mobile_gesture.hud.right' : 'mobile_gesture.hud.left', {
           defaultValue: isNext ? 'Next Session' : 'Previous Session',
         });
@@ -541,7 +631,7 @@ export const MobileSwipeHudOverlay = memo(
               <span class="mobile-swipe-edge-arrow" data-testid="mobile-swipe-edge-arrow" aria-hidden="true">←</span>
             )}
             <span class="mobile-swipe-edge-label" data-testid="mobile-swipe-edge-label">
-              {targetLabel}
+              <MobileSwipeTargetLabel label={targetLabel} serverName={firstEntry?.serverName} />
             </span>
             {direct.edge === 'right' && (
               <span class="mobile-swipe-edge-arrow" data-testid="mobile-swipe-edge-arrow" aria-hidden="true">→</span>

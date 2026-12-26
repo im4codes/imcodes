@@ -2006,6 +2006,8 @@ onlyofficeRoutes.get('/server/:id/onlyoffice/config', async (c): Promise<Respons
   const presentation = buildOnlyOfficeEditorPresentation({
     mode: effectiveMode,
     mobile: isMobile,
+    fileType: meta.fileType,
+    documentType: meta.documentType,
   });
   const editorConfigPayload = {
     ...(presentation.type ? { type: presentation.type } : {}),

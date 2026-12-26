@@ -7,19 +7,24 @@ import { requireAuth } from '../security/authorization.js';
 import { logAudit } from '../security/audit.js';
 import { WsBridge } from '../ws/bridge.js';
 import { daemonPodRebalancer } from '../ws/daemon-pod-rebalance.js';
+import { invalidateMachineAdmissionCacheAndNotify } from '../share/machine-admission-cache.js';
 import { MACHINE_ACTION, MACHINE_DENIAL_REASON, evaluateMachineAction, type MachineAccessSource } from '../../../shared/machine-access-policy.js';
 import { listMachineActionAudit } from '../security/machine-exec-audit.js';
 import {
   NODE_ROLE,
   MACHINE_LIST_INCLUDE_CAPABILITIES_QUERY,
   MACHINE_LIST_INCLUDE_CAPABILITIES_VALUE,
-  MACHINE_LIST_MAX_ITEMS,
+  MACHINE_LIST_MAX_ITEMS_ENV,
+  MACHINE_LIST_MAX_ITEMS_QUERY,
+  MACHINE_PRESENCE_STALENESS_MS,
+  MACHINE_PRESENCE_STATUS,
+  resolveMachineListMaxItems,
   canonicalMachineOs,
   type MachineAccessRole,
   type MachineSummary,
   pickDaemonMachineListItem,
 } from '../../../shared/remote-exec.js';
-import { resolveEffectivePresenceBatch, resolveEffectivePresenceState } from '../util/presence-route.js';
+import { resolveEffectivePresenceBatch, resolveEffectivePresenceState, type EffectivePresenceResult } from '../util/presence-route.js';
 import {
   MACHINE_HOST_LINK_ERROR,
   MACHINE_HOST_LINK_ROUTE,
@@ -51,7 +56,9 @@ import { acquireMachineGroupShareBoundaryLockTx } from '../security/server-share
 import {
   assertEnterpriseSchemaGuardInTx,
   getLoadedEnterpriseServerPlugin,
+  getPresenceRouteStore,
   isEnterpriseSchemaGuardHttpError,
+  resolveEnterpriseAccountMachineListLimit,
 } from '../enterprise-host.js';
 
 class DeskBindingRouteAbortError extends Error {
@@ -214,7 +221,7 @@ export async function listControlledMachines(
   nowMs: number,
   /** A shared-session participant driving the owner's agent: only machines they can operate themselves are listed. */
   delegatedActorUserId?: string,
-  options?: { sourceServerId?: string; hostCliPolicy?: HostCliControlPolicy },
+  options?: { sourceServerId?: string; hostCliPolicy?: HostCliControlPolicy; maxItems?: number },
 ): Promise<{ machines: (MachineSummary & {
   nodeId: string;
   refName: string;
@@ -237,15 +244,122 @@ export async function listControlledMachines(
   // the whole machine list as malformed.
   hostServerId?: string;
 })[]; overLimit: boolean }> {
-  const sourceFilter = options?.sourceServerId ? { excludePrivateOnSourceServerId: options.sourceServerId } : undefined;
-  const rows = delegatedActorUserId
-    ? [...(await listActorOperableMachineAccess(db, delegatedActorUserId, nowMs, MACHINE_LIST_MAX_ITEMS + 1, options?.sourceServerId)).values()]
-    : options?.hostCliPolicy?.enabled
-      ? await listHostCliControlledMachines(db, options.hostCliPolicy, MACHINE_LIST_MAX_ITEMS + 1)
-      : await listAccessibleControlledMachines(db, userId, nowMs, MACHINE_LIST_MAX_ITEMS + 1, false, sourceFilter);
+  const maxItems = options?.maxItems ?? resolveMachineListMaxItems();
+  const presenceStore = getPresenceRouteStore();
+  const includeLeaseCandidates = presenceStore !== null;
+  const fetchCandidateRows = async (
+    limit: number,
+    scan?: { statusOnlineOnly?: boolean; afterServerId?: string },
+  ) => (
+    delegatedActorUserId
+      ? [...(await listActorOperableMachineAccess(db, delegatedActorUserId, nowMs, limit, options?.sourceServerId, {
+          includeLeaseCandidates,
+          statusOnlineOnly: scan?.statusOnlineOnly,
+          afterServerId: scan?.afterServerId,
+        })).values()]
+      : options?.hostCliPolicy?.enabled
+        ? await listHostCliControlledMachines(db, options.hostCliPolicy, limit, nowMs, {
+            includeLeaseCandidates,
+            statusOnlineOnly: scan?.statusOnlineOnly,
+            afterServerId: scan?.afterServerId,
+          })
+        : await listAccessibleControlledMachines(db, userId, nowMs, limit, false, {
+            ...(options?.sourceServerId ? { excludePrivateOnSourceServerId: options.sourceServerId } : {}),
+            includeLeaseCandidates,
+            statusOnlineOnly: scan?.statusOnlineOnly,
+            afterServerId: scan?.afterServerId,
+          })
+  );
+  const isStaleOnlineCandidate = (r: { status?: string | null; last_heartbeat_at?: number | null }) =>
+    r.status === MACHINE_PRESENCE_STATUS.ONLINE
+    && (typeof r.last_heartbeat_at !== 'number' || !Number.isFinite(r.last_heartbeat_at) || nowMs - r.last_heartbeat_at >= MACHINE_PRESENCE_STALENESS_MS);
+
+  const initialLimit = maxItems + 1;
+  const initialBatch = await fetchCandidateRows(initialLimit);
   // The bound is on the authenticated actual actor's fleet, not the source owner's.
-  const overLimit = rows.length > MACHINE_LIST_MAX_ITEMS;
-  const page = rows.slice(0, MACHINE_LIST_MAX_ITEMS);
+  const overLimit = initialBatch.length > maxItems;
+  const presenceById = new Map<string, EffectivePresenceResult>();
+
+  const populatePresence = async (candidates: typeof initialBatch) => {
+    const missing = candidates.filter((r) => !presenceById.has(r.id));
+    if (missing.length === 0) return;
+    const resolved = await resolveEffectivePresenceBatch(
+      missing.map((r) => ({
+        serverId: r.id,
+        dbNodeId: r.node_id,
+        dbStatus: r.status,
+        dbLastHeartbeatAt: r.last_heartbeat_at,
+      })),
+      nowMs,
+      MACHINE_PRESENCE_STALENESS_MS,
+      presenceStore,
+    );
+    for (const [id, result] of resolved) {
+      presenceById.set(id, result);
+    }
+  };
+
+  let page: typeof initialBatch;
+  if (includeLeaseCandidates) {
+    // Always sort by effective online presence when a PresenceRouteStore is active
+    // (even when rows.length <= maxItems). When overLimit and the initial boundary
+    // row is still a DB-online stale/null candidate, scan remaining s.status='online'
+    // rows by immutable primary-key cursor (`s.id > afterServerId ORDER BY s.id`) so
+    // concurrent status/heartbeat mutations can never skip a stable online node.
+    const seenIds = new Set<string>();
+    const compareNullableName = (a: string | null | undefined, b: string | null | undefined): number => {
+      if (a == null && b == null) return 0;
+      if (a == null) return 1;
+      if (b == null) return -1;
+      return a.localeCompare(b);
+    };
+    const sortByEffectivePresence = (items: typeof initialBatch) => items.sort((a, b) => (
+      (presenceById.get(a.id)?.online ? 0 : 1) - (presenceById.get(b.id)?.online ? 0 : 1)
+      || compareNullableName(a.display_name, b.display_name)
+      || a.id.localeCompare(b.id)
+    ));
+
+    let best: typeof initialBatch = [];
+    let onlineCount = 0;
+    const mergeBatch = async (batch: typeof initialBatch) => {
+      const freshRows = batch.filter((r) => {
+        if (seenIds.has(r.id)) return false;
+        seenIds.add(r.id);
+        return true;
+      });
+      await populatePresence(freshRows);
+      for (const r of freshRows) {
+        if (presenceById.get(r.id)?.online) onlineCount += 1;
+      }
+      best.push(...freshRows);
+      sortByEffectivePresence(best);
+      if (best.length > maxItems) {
+        best = best.slice(0, maxItems);
+      }
+    };
+
+    await mergeBatch(initialBatch);
+    const initialLastRow = initialBatch[initialBatch.length - 1];
+    if (overLimit && onlineCount < maxItems && initialLastRow !== undefined && isStaleOnlineCandidate(initialLastRow)) {
+      const pageBatchSize = Math.max(maxItems, 1);
+      let afterServerId: string | undefined;
+      while (onlineCount < maxItems) {
+        const batch = await fetchCandidateRows(pageBatchSize, {
+          statusOnlineOnly: true,
+          afterServerId,
+        });
+        if (batch.length === 0) break;
+        await mergeBatch(batch);
+        const nextCursor = batch[batch.length - 1]!.id;
+        if (batch.length < pageBatchSize || nextCursor === afterServerId) break;
+        afterServerId = nextCursor;
+      }
+    }
+    page = best;
+  } else {
+    page = initialBatch.slice(0, maxItems);
+    await populatePresence(page);
+  }
   const availabilityByPlatformKey = new Map<string, ControlledNodeResolvedUpgradeArtifactAvailability>();
   const resolveEffectiveDaemonVersion = (rowId: string, dbVersion: string | null | undefined): string | null | undefined => {
     const liveBridge = WsBridge.find(rowId);
@@ -290,15 +404,6 @@ export async function listControlledMachines(
       availabilityByPlatformKey.set(key, availability);
     }));
   }
-  const presenceById = await resolveEffectivePresenceBatch(
-    page.map((r) => ({
-      serverId: r.id,
-      dbNodeId: r.node_id,
-      dbStatus: r.status,
-      dbLastHeartbeatAt: r.last_heartbeat_at,
-    })),
-    nowMs,
-  );
   const machines = page.map((r) => {
     if (!isControlledNodeId(r.node_id)) {
       throw new Error(`controlled_node_missing_canonical_node_id:${r.id}`);
@@ -507,11 +612,25 @@ machinesRoutes.get('/', requireAuth({ allowBindOnlyKey: true }), async (c) => {
     userId = operational.userId;
     delegatedActorUserId = operational.delegatedActorUserId;
   }
+  const accountMaxItems = await resolveEnterpriseAccountMachineListLimit(c.env.DB, {
+    userId: delegatedActorUserId ?? userId,
+    defaultMaxItems: resolveMachineListMaxItems(),
+  });
+  // Older daemons omit ?maxItems= and strictly reject lists over default 200;
+  // cap daemon responses to min(accountMaxItems, clientDeclaredMaxItems).
+  const maxItems = authenticatedDaemon
+    ? Math.min(
+        accountMaxItems,
+        resolveMachineListMaxItems({
+          [MACHINE_LIST_MAX_ITEMS_ENV]: c.req.query(MACHINE_LIST_MAX_ITEMS_QUERY),
+        }),
+      )
+    : accountMaxItems;
   if (!authenticatedDaemon) {
     await backfillCanonicalHosts({
       db: c.env.DB,
       ownerUserId: userId,
-      limit: MACHINE_LIST_MAX_ITEMS,
+      limit: maxItems,
       now,
     });
   }
@@ -520,21 +639,19 @@ machinesRoutes.get('/', requireAuth({ allowBindOnlyKey: true }), async (c) => {
     userId,
     now,
     delegatedActorUserId,
-    authenticatedDaemon ? { sourceServerId, hostCliPolicy } : undefined,
+    authenticatedDaemon ? { sourceServerId, hostCliPolicy, maxItems } : { maxItems },
   );
-  if (overLimit) {
-    return c.json({ error: 'machine_list_over_limit', maxItems: MACHINE_LIST_MAX_ITEMS }, 413);
-  }
-  // Older daemons strictly reject unknown machine-list keys. Server-authenticated
-  // callers do not need the display-only role because every action is admitted
-  // again against the DB; preserve their legacy DTO during rolling upgrades.
-  // Keep the node's switch separate from exec_remote admission: projecting canExecute into execEnabled hides devices from
-  // non-EXEC consumers (View, shell, GUI and file tools). Each action revalidates the actor's own DB access at admission.
+  // Never fail-closed with HTTP 413 when an account exceeds maxItems: always
+  // return HTTP 200 with the online-prioritized slice. Only non-daemon (UI)
+  // callers receive truncation metadata so strict daemon envelopes stay { machines }.
   const includeCapabilities = authenticatedDaemon
     && c.req.query(MACHINE_LIST_INCLUDE_CAPABILITIES_QUERY) === MACHINE_LIST_INCLUDE_CAPABILITIES_VALUE;
   const responseMachines = authenticatedDaemon
     ? machines.map((machine) => pickDaemonMachineListItem(machine, { includeCapabilities }))
     : machines;
+  if (overLimit && !authenticatedDaemon) {
+    return c.json({ machines: responseMachines, truncated: true, maxItems });
+  }
   return c.json({ machines: responseMachines });
 });
 
@@ -829,6 +946,24 @@ machinesRoutes.post('/desk-binding', requireAuth(), async (c) => {
     ip,
     details: { serverId, teamId },
   }, c.env.DB).catch(() => {});
+  const linkedRow = await c.env.DB.queryOne<{ host_server_id: string | null }>(
+    'SELECT host_server_id FROM servers WHERE id = $1',
+    [serverId],
+  ).catch(() => null);
+  const linkedChildren = await c.env.DB.query<{ id: string }>(
+    'SELECT id FROM servers WHERE host_server_id = $1',
+    [serverId],
+  ).catch(() => []);
+  const affectedServerIds = [
+    serverId,
+    ...(linkedRow?.host_server_id ? [linkedRow.host_server_id] : []),
+    ...linkedChildren.map((r) => r.id),
+  ];
+  await invalidateMachineAdmissionCacheAndNotify(c.env.DB, {
+    serverIds: affectedServerIds,
+    teamId,
+    reason: 'machine_group',
+  });
   await import('./server.js')
     .then(({ syncServerCliControlPolicyLive }) => syncServerCliControlPolicyLive(c.env.DB, serverId))
     .catch(() => {});
@@ -895,13 +1030,17 @@ machinesRoutes.post('/:serverId/revoke', requireAuth(), async (c) => {
   const now = Date.now();
   const access = await resolveControlledMachineManagementAccess(c.env.DB, userId, serverId, now);
   if (!access) return c.json({ error: 'not_found' }, 404);
-  const row = await c.env.DB.queryOne<{ id: string }>(
+  const row = await c.env.DB.queryOne<{ id: string; host_server_id?: string | null }>(
     `UPDATE servers SET revoked_at = $2
       WHERE id = $1 AND node_role = $3 AND revoked_at IS NULL
-      RETURNING id`,
+      RETURNING id, host_server_id`,
     [serverId, now, NODE_ROLE.CONTROLLED],
   );
   if (!row) return c.json({ error: 'not_found' }, 404);
+  await invalidateMachineAdmissionCacheAndNotify(c.env.DB, {
+    serverIds: [row.id, ...(row.host_server_id ? [row.host_server_id] : [])],
+    reason: 'machine_revoked',
+  });
   await daemonPodRebalancer.stopMachineExecution(c.env.DB, [row.id], true);
   const ip = (c.get('clientIp' as never) as string) ?? 'unknown';
   logAudit({ userId, action: 'machine.revoke', ip, details: { serverId } }, c.env.DB).catch(() => {});
@@ -931,6 +1070,10 @@ machinesRoutes.post('/:serverId/exec-enabled', requireAuth(), async (c) => {
     [serverId, parsed.data.enabled, NODE_ROLE.CONTROLLED],
   );
   if (!row) return c.json({ error: 'not_found' }, 404);
+  await invalidateMachineAdmissionCacheAndNotify(c.env.DB, {
+    serverId,
+    reason: 'exec_enabled',
+  });
   if (!parsed.data.enabled) await daemonPodRebalancer.stopMachineExecution(c.env.DB, [serverId]);
   const ip = (c.get('clientIp' as never) as string) ?? 'unknown';
   logAudit({
@@ -955,7 +1098,13 @@ machinesRoutes.post('/exec-enabled', requireAuth(), async (c) => {
       RETURNING id`,
     [userId, NODE_ROLE.CONTROLLED],
   );
-  await daemonPodRebalancer.stopMachineExecution(c.env.DB, switched.map((device) => device.id));
+  const switchedIds = switched.map((device) => device.id);
+  await invalidateMachineAdmissionCacheAndNotify(c.env.DB, {
+    userId,
+    ...(switchedIds.length > 0 ? { serverIds: switchedIds } : {}),
+    reason: 'exec_disabled_all',
+  });
+  await daemonPodRebalancer.stopMachineExecution(c.env.DB, switchedIds);
   const ip = (c.get('clientIp' as never) as string) ?? 'unknown';
   logAudit({
     userId,

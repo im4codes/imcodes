@@ -9,6 +9,12 @@ import { resolveEffectiveTeamMemberships } from '../security/effective-team-memb
 import { activeUserExistsSql } from '../security/user-status.js';
 import { NODE_ROLE } from '../../../shared/remote-exec.js';
 import { isUserStatusActive } from '../../../shared/user-status.js';
+import {
+  HOST_CLI_POLICY_CACHE_TTL_MS,
+  scopeKeysForAdmissionCheck,
+  withSubCacheLookup,
+  type CachedHostCliPolicy,
+} from './machine-admission-cache.js';
 
 export type HostCliControlScopeMode = 'teams' | 'own_solo' | 'owner_and_teams';
 
@@ -214,11 +220,34 @@ export async function computeDefaultCliControlTeamIdsForServers(
   return result;
 }
 
+function cloneEnabledHostCliControlPolicy(
+  policy: Extract<HostCliControlPolicy, { enabled: true }>,
+): Extract<HostCliControlPolicy, { enabled: true }> {
+  return {
+    ...policy,
+    authorizedTeamIds: [...policy.authorizedTeamIds],
+    defaultTeamIds: [...policy.defaultTeamIds],
+    configuredTeamIds: policy.configuredTeamIds ? [...policy.configuredTeamIds] : null,
+  };
+}
+
 /**
  * Resolve runtime host CLI control policy from authoritative PostgreSQL state.
  * Shared human participant turns (`authorityKind === 'participant'`) and invalid
  * turn authorities NEVER inherit host CLI control.
  */
+export async function resolveHostCliControlPolicyFresh(
+  db: Database,
+  input: {
+    sourceServerId?: string | null;
+    sourceOwnerUserId?: string | null;
+    authorityKind?: 'absent' | 'owner' | 'participant' | 'invalid';
+    now?: number;
+  },
+): Promise<HostCliControlPolicy> {
+  return resolveHostCliControlPolicyInternal(db, input, true);
+}
+
 export async function resolveHostCliControlPolicy(
   db: Database,
   input: {
@@ -227,6 +256,56 @@ export async function resolveHostCliControlPolicy(
     authorityKind?: 'absent' | 'owner' | 'participant' | 'invalid';
     now?: number;
   },
+): Promise<HostCliControlPolicy> {
+  // Default authoritative (cache-bypassing) so callers without an intent DB epoch barrier
+  // never observe stale CLI policies across pods.
+  return resolveHostCliControlPolicyInternal(db, input, true);
+}
+
+export async function resolveHostCliControlPolicyCached(
+  db: Database,
+  input: {
+    sourceServerId?: string | null;
+    sourceOwnerUserId?: string | null;
+    authorityKind?: 'absent' | 'owner' | 'participant' | 'invalid';
+    now?: number;
+  },
+): Promise<HostCliControlPolicy> {
+  return resolveHostCliControlPolicyInternal(db, input, false);
+}
+
+/**
+ * Version-verified Host CLI policy lookup strictly for barrier-protected admission cold loads.
+ * Reuses a cached policy for `(sourceServerId, sourceOwnerUserId)` ONLY when its recorded
+ * `dbEpoch` matches the caller's freshly read `expectedDbEpoch` (and never for `participant`/`invalid`).
+ * Singleflight keys include `expectedDbEpoch` so concurrent loads across different epochs never coalesce.
+ */
+export async function resolveHostCliControlPolicyForAdmission(
+  db: Database,
+  input: {
+    sourceServerId?: string | null;
+    sourceOwnerUserId?: string | null;
+    authorityKind?: 'absent' | 'owner' | 'participant' | 'invalid';
+    now?: number;
+  },
+  expectedDbEpoch: number | null | undefined,
+): Promise<HostCliControlPolicy> {
+  if (typeof expectedDbEpoch !== 'number' || !Number.isFinite(expectedDbEpoch)) {
+    return resolveHostCliControlPolicyInternal(db, input, true);
+  }
+  return resolveHostCliControlPolicyInternal(db, input, false, expectedDbEpoch);
+}
+
+async function resolveHostCliControlPolicyInternal(
+  db: Database,
+  input: {
+    sourceServerId?: string | null;
+    sourceOwnerUserId?: string | null;
+    authorityKind?: 'absent' | 'owner' | 'participant' | 'invalid';
+    now?: number;
+  },
+  bypassCache: boolean,
+  expectedDbEpoch?: number | null,
 ): Promise<HostCliControlPolicy> {
   const sourceServerId = input.sourceServerId?.trim();
   const sourceOwnerUserId = input.sourceOwnerUserId?.trim();
@@ -238,52 +317,90 @@ export async function resolveHostCliControlPolicy(
   ) {
     return { enabled: false };
   }
-  const ctx = await resolveHostCliControlContext(db, {
-    serverId: sourceServerId,
-    ownerUserId: sourceOwnerUserId,
-  });
-  if (!ctx || !ctx.enabled) {
-    return { enabled: false };
-  }
-
-  const plugin = getLoadedEnterpriseServerPlugin();
-  if (typeof plugin?.isEnterpriseUnrestrictedCliHost === 'function') {
-    const now = input.now ?? Date.now();
-    const unrestricted = await plugin.isEnterpriseUnrestrictedCliHost(db, {
-      serverId: ctx.serverId,
-      ownerUserId: ctx.ownerUserId,
-      now,
+  const now = input.now ?? Date.now();
+  const pluginRef = getLoadedEnterpriseServerPlugin() ?? null;
+  const loadPolicy = async (): Promise<HostCliControlPolicy> => {
+    const ctx = await resolveHostCliControlContext(db, {
+      serverId: sourceServerId,
+      ownerUserId: sourceOwnerUserId,
     });
-    if (unrestricted) {
-      const hasPersonalExposure = typeof plugin.filterPersonalShareBoundaryTeamIds === 'function'
-        ? await isSharedOrContributedServer(db, ctx.serverId, now)
-        : await hasActivePersonalShareGrants(db, ctx.serverId, now);
-      if (!hasPersonalExposure) {
+    if (!ctx || !ctx.enabled) {
+      return { enabled: false };
+    }
+
+    const plugin = getLoadedEnterpriseServerPlugin();
+    if (typeof plugin?.isEnterpriseUnrestrictedCliHost === 'function') {
+      const unrestricted = await plugin.isEnterpriseUnrestrictedCliHost(db, {
+        serverId: ctx.serverId,
+        ownerUserId: ctx.ownerUserId,
+        now,
+      });
+      if (unrestricted) {
+        const hasPersonalExposure = typeof plugin.filterPersonalShareBoundaryTeamIds === 'function'
+          ? await isSharedOrContributedServer(db, ctx.serverId, now)
+          : await hasActivePersonalShareGrants(db, ctx.serverId, now);
+        if (!hasPersonalExposure) {
+          return {
+            enabled: true,
+            serverId: ctx.serverId,
+            ownerUserId: ctx.ownerUserId,
+            mode: 'owner_and_teams',
+            authorizedTeamIds: ctx.effectiveTeamIds,
+            defaultTeamIds: ctx.defaultTeamIds,
+            configuredTeamIds: ctx.configuredTeamIds,
+            hasAnyGroup: ctx.hasAnyGroup,
+          };
+        }
+      }
+    }
+
+    if (ctx.configuredTeamIds !== null) {
+      if (ctx.configuredTeamIds.length > 0) {
+        const authorizedTeamIds = ctx.configuredTeamIds.filter((teamId) => ctx.effectiveTeamSet.has(teamId));
         return {
           enabled: true,
           serverId: ctx.serverId,
           ownerUserId: ctx.ownerUserId,
-          mode: 'owner_and_teams',
-          authorizedTeamIds: ctx.effectiveTeamIds,
+          mode: 'teams',
+          authorizedTeamIds,
           defaultTeamIds: ctx.defaultTeamIds,
           configuredTeamIds: ctx.configuredTeamIds,
           hasAnyGroup: ctx.hasAnyGroup,
         };
       }
+      if (ctx.hasAnyGroup) {
+        return {
+          enabled: true,
+          serverId: ctx.serverId,
+          ownerUserId: ctx.ownerUserId,
+          mode: 'teams',
+          authorizedTeamIds: [],
+          defaultTeamIds: ctx.defaultTeamIds,
+          configuredTeamIds: ctx.configuredTeamIds,
+          hasAnyGroup: true,
+        };
+      }
+      return {
+        enabled: true,
+        serverId: ctx.serverId,
+        ownerUserId: ctx.ownerUserId,
+        mode: 'own_solo',
+        authorizedTeamIds: [],
+        defaultTeamIds: [],
+        configuredTeamIds: ctx.configuredTeamIds,
+        hasAnyGroup: false,
+      };
     }
-  }
 
-  if (ctx.configuredTeamIds !== null) {
-    if (ctx.configuredTeamIds.length > 0) {
-      const authorizedTeamIds = ctx.configuredTeamIds.filter((teamId) => ctx.effectiveTeamSet.has(teamId));
+    if (ctx.defaultTeamIds.length > 0) {
       return {
         enabled: true,
         serverId: ctx.serverId,
         ownerUserId: ctx.ownerUserId,
         mode: 'teams',
-        authorizedTeamIds,
+        authorizedTeamIds: ctx.defaultTeamIds,
         defaultTeamIds: ctx.defaultTeamIds,
-        configuredTeamIds: ctx.configuredTeamIds,
+        configuredTeamIds: null,
         hasAnyGroup: ctx.hasAnyGroup,
       };
     }
@@ -294,8 +411,8 @@ export async function resolveHostCliControlPolicy(
         ownerUserId: ctx.ownerUserId,
         mode: 'teams',
         authorizedTeamIds: [],
-        defaultTeamIds: ctx.defaultTeamIds,
-        configuredTeamIds: ctx.configuredTeamIds,
+        defaultTeamIds: [],
+        configuredTeamIds: null,
         hasAnyGroup: true,
       };
     }
@@ -306,45 +423,50 @@ export async function resolveHostCliControlPolicy(
       mode: 'own_solo',
       authorizedTeamIds: [],
       defaultTeamIds: [],
-      configuredTeamIds: ctx.configuredTeamIds,
+      configuredTeamIds: null,
       hasAnyGroup: false,
     };
-  }
-
-  if (ctx.defaultTeamIds.length > 0) {
-    return {
-      enabled: true,
-      serverId: ctx.serverId,
-      ownerUserId: ctx.ownerUserId,
-      mode: 'teams',
-      authorizedTeamIds: ctx.defaultTeamIds,
-      defaultTeamIds: ctx.defaultTeamIds,
-      configuredTeamIds: null,
-      hasAnyGroup: ctx.hasAnyGroup,
-    };
-  }
-  if (ctx.hasAnyGroup) {
-    return {
-      enabled: true,
-      serverId: ctx.serverId,
-      ownerUserId: ctx.ownerUserId,
-      mode: 'teams',
-      authorizedTeamIds: [],
-      defaultTeamIds: [],
-      configuredTeamIds: null,
-      hasAnyGroup: true,
-    };
-  }
-  return {
-    enabled: true,
-    serverId: ctx.serverId,
-    ownerUserId: ctx.ownerUserId,
-    mode: 'own_solo',
-    authorizedTeamIds: [],
-    defaultTeamIds: [],
-    configuredTeamIds: null,
-    hasAnyGroup: false,
   };
+
+  const cacheKey = expectedDbEpoch !== undefined
+    ? `${sourceServerId}\u0000${sourceOwnerUserId}\u0000${expectedDbEpoch ?? 'none'}`
+    : `${sourceServerId}\u0000${sourceOwnerUserId}`;
+  const { result, coalesced } = await withSubCacheLookup<CachedHostCliPolicy, HostCliControlPolicy>(
+    db,
+    'hostCliPolicy',
+    cacheKey,
+    now,
+    { serverIds: [sourceServerId], userIds: [sourceOwnerUserId], serverIdsKnown: true, userIdsKnown: true, teamIdsKnown: false },
+    loadPolicy,
+    {
+      bypass: bypassCache,
+      ...(expectedDbEpoch !== undefined
+        ? { knownDbEpoch: expectedDbEpoch }
+        : { dbEpochScopeKeys: scopeKeysForAdmissionCheck({ sourceServerId, userId: sourceOwnerUserId }) }),
+      isValidHit: (cached, cachedDbEpoch) => cached.pluginRef === pluginRef
+        && (expectedDbEpoch === undefined || (cachedDbEpoch !== null && cachedDbEpoch === expectedDbEpoch)),
+      toCache: (policy) => (policy.enabled
+        ? {
+            value: {
+              policy: cloneEnabledHostCliControlPolicy(policy),
+              pluginRef,
+              ...(expectedDbEpoch !== undefined ? { dbEpoch: expectedDbEpoch } : {}),
+            },
+            expiresAt: now + HOST_CLI_POLICY_CACHE_TTL_MS,
+            tags: {
+              serverIds: [sourceServerId],
+              userIds: [sourceOwnerUserId],
+              userIdsKnown: true,
+              teamIds: [...policy.authorizedTeamIds],
+              teamIdsKnown: true,
+              flushOnTeamChange: policy.mode === 'own_solo' || policy.authorizedTeamIds.length === 0,
+            },
+          }
+        : null),
+      fromCache: (cached) => cloneEnabledHostCliControlPolicy(cached.policy),
+    },
+  );
+  return coalesced && result.enabled ? cloneEnabledHostCliControlPolicy(result) : result;
 }
 
 /**

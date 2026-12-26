@@ -29,7 +29,7 @@ import {
 } from '../../shared/local-tcp-tunnel.js';
 
 describe('local-tcp-tunnel protocol', () => {
-  it('fixes opcode values OPEN=1, OPENED=2, DATA=3, CLOSE=4, PING=5, PONG=6', () => {
+  it('fixes opcode values OPEN=1, OPENED=2, DATA=3, CLOSE=4, PING=5, PONG=6, PAUSE=7, RESUME=8', () => {
     expect(TCP_TUNNEL_OP).toEqual({
       OPEN: 1,
       OPENED: 2,
@@ -37,6 +37,8 @@ describe('local-tcp-tunnel protocol', () => {
       CLOSE: 4,
       PING: 5,
       PONG: 6,
+      PAUSE: 7,
+      RESUME: 8,
     });
   });
 
@@ -157,6 +159,41 @@ describe('local-tcp-tunnel protocol', () => {
     const rawDaemonPong = new Uint8Array([0x05, 0x06, 0x00, 0x00, 0x00, 0x00]);
     expect(parseDaemonTcpTunnelFrame(rawDaemonPong)).toEqual({ op: 6, streamId: 0, payload: new Uint8Array(0) });
     expect(Array.from(packDaemonTcpTunnelFrame(0, TCP_TUNNEL_OP.PONG))).toEqual(Array.from(rawDaemonPong));
+
+    // Server -> Daemon flow control frames: PAUSE(0x07) & RESUME(0x08), streamId > 0, empty payload
+    const rawDaemonPause = new Uint8Array([0x05, 0x07, 0x00, 0x01, 0xe2, 0x40]);
+    expect(parseDaemonTcpTunnelFrame(rawDaemonPause)).toEqual({
+      op: 7,
+      streamId: 123456,
+      payload: new Uint8Array(0),
+    });
+    expect(Array.from(packDaemonTcpTunnelFrame(123456, TCP_TUNNEL_OP.PAUSE))).toEqual(Array.from(rawDaemonPause));
+
+    const rawDaemonResume = new Uint8Array([0x05, 0x08, 0x00, 0x01, 0xe2, 0x40]);
+    expect(parseDaemonTcpTunnelFrame(rawDaemonResume)).toEqual({
+      op: 8,
+      streamId: 123456,
+      payload: new Uint8Array(0),
+    });
+    expect(Array.from(packDaemonTcpTunnelFrame(123456, TCP_TUNNEL_OP.RESUME))).toEqual(Array.from(rawDaemonResume));
+  });
+
+  it('keeps PAUSE/RESUME strictly daemon-only and validates streamId > 0 and empty payload', () => {
+    // Client <-> Server MUST reject PAUSE/RESUME
+    expect(parseClientTcpTunnelFrame(new Uint8Array([TCP_TUNNEL_OP.PAUSE, 0, 0, 0, 1]))).toBeNull();
+    expect(parseClientTcpTunnelFrame(new Uint8Array([TCP_TUNNEL_OP.RESUME, 0, 0, 0, 1]))).toBeNull();
+    expect(() => packClientTcpTunnelFrame(1, TCP_TUNNEL_OP.PAUSE)).toThrow();
+    expect(() => packClientTcpTunnelFrame(1, TCP_TUNNEL_OP.RESUME)).toThrow();
+
+    // Daemon PAUSE/RESUME require streamId > 0 and empty payload
+    expect(parseDaemonTcpTunnelFrame(new Uint8Array([TCP_TUNNEL_DAEMON_MAGIC, TCP_TUNNEL_OP.PAUSE, 0, 0, 0, 0]))).toBeNull();
+    expect(parseDaemonTcpTunnelFrame(new Uint8Array([TCP_TUNNEL_DAEMON_MAGIC, TCP_TUNNEL_OP.RESUME, 0, 0, 0, 0]))).toBeNull();
+    expect(parseDaemonTcpTunnelFrame(new Uint8Array([TCP_TUNNEL_DAEMON_MAGIC, TCP_TUNNEL_OP.PAUSE, 0, 0, 0, 1, 0x00]))).toBeNull();
+    expect(parseDaemonTcpTunnelFrame(new Uint8Array([TCP_TUNNEL_DAEMON_MAGIC, TCP_TUNNEL_OP.RESUME, 0, 0, 0, 1, 0x00]))).toBeNull();
+    expect(() => packDaemonTcpTunnelFrame(0, TCP_TUNNEL_OP.PAUSE)).toThrow();
+    expect(() => packDaemonTcpTunnelFrame(0, TCP_TUNNEL_OP.RESUME)).toThrow();
+    expect(() => packDaemonTcpTunnelFrame(1, TCP_TUNNEL_OP.PAUSE, new Uint8Array([1]))).toThrow();
+    expect(() => packDaemonTcpTunnelFrame(1, TCP_TUNNEL_OP.RESUME, new Uint8Array([1]))).toThrow();
   });
 
   it('rejects malformed client frames and invalid connId/op/payloads', () => {

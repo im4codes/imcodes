@@ -75,8 +75,35 @@ export const MACHINE_PRESENCE_STATUS = {
   ONLINE: 'online',
   OFFLINE: 'offline',
 } as const;
-/** Explicit maximum returned by list_machines / GET /api/machines. */
+/** Default explicit maximum returned by list_machines / GET /api/machines. */
 export const MACHINE_LIST_MAX_ITEMS = 200;
+/** Environment variable overriding the machine-list maximum at runtime. */
+export const MACHINE_LIST_MAX_ITEMS_ENV = 'IMCODES_MACHINE_LIST_MAX_ITEMS';
+/** Query parameter allowing a daemon to declare the maximum machine-list items it can accept. */
+export const MACHINE_LIST_MAX_ITEMS_QUERY = 'maxItems' as const;
+/** Absolute upper ceiling accepted from IMCODES_MACHINE_LIST_MAX_ITEMS. */
+export const MACHINE_LIST_MAX_ITEMS_HARD_CAP = 50_000;
+
+/**
+ * Resolve the effective machine-list maximum from `env` (defaults to `process.env`).
+ * Strict positive integer only; unset, empty, malformed, zero, or negative values
+ * fall back to `MACHINE_LIST_MAX_ITEMS`, and huge valid integers clamp to
+ * `MACHINE_LIST_MAX_ITEMS_HARD_CAP`.
+ */
+export function resolveMachineListMaxItems(env?: Readonly<Record<string, string | undefined>>): number {
+  const source = env ?? (typeof process !== 'undefined' ? process.env : undefined);
+  const raw = source?.[MACHINE_LIST_MAX_ITEMS_ENV];
+  if (typeof raw !== 'string') return MACHINE_LIST_MAX_ITEMS;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return MACHINE_LIST_MAX_ITEMS;
+  const normalized = trimmed.replace(/^0+/, '');
+  if (normalized.length === 0) return MACHINE_LIST_MAX_ITEMS;
+  const parsed = Number(normalized);
+  if (!Number.isFinite(parsed) || parsed > MACHINE_LIST_MAX_ITEMS_HARD_CAP) {
+    return MACHINE_LIST_MAX_ITEMS_HARD_CAP;
+  }
+  return parsed;
+}
 /**
  * Every key a strict daemon accepts on a machine-list item.
  *

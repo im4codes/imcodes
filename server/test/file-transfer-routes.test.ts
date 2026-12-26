@@ -100,14 +100,18 @@ vi.mock('../src/security/crypto.js', () => ({
 }));
 
 import { fileTransferRoutes } from '../src/routes/file-transfer.js';
+import { invalidateMachineAdmissionCache } from '../src/share/machine-admission-cache.js';
 import logger from '../src/util/logger.js';
 
+let lastMockDb: unknown;
 function makeApp(serverUrl = 'http://localhost', r2Enabled = false, extraEnv: Record<string, string | undefined> = {}): Hono {
   const app = new Hono();
   app.use('/*', async (c, next) => {
+    const db = { queryOne: queryOneMock, execute: executeMock };
+    lastMockDb = db;
     (c as never as { env: { DB: unknown; SERVER_URL: string } }).env = {
       // `execute` is the durable machine-action audit (recorded before any controlled-node file operation starts).
-      DB: { queryOne: queryOneMock, execute: executeMock },
+      DB: db,
       SERVER_URL: serverUrl,
       ...(r2Enabled ? { USE_R2_RELAY: 'true', R2_ACCOUNT_ID: 'a'.repeat(32), R2_BUCKET: 'staging-test',
         R2_ACCESS_KEY_ID: 'test-access', R2_SECRET_ACCESS_KEY: 'test-secret' } : {}),
@@ -1409,6 +1413,7 @@ describe('file-transfer upload route', () => {
         user_id: 'machine-owner', node_role: 'controlled', exec_enabled: true,
         revoked_at: null, access_role: 'viewer', access_source: 'share', exec_granted: false,
       });
+      invalidateMachineAdmissionCache(lastMockDb as never, { serverId: 'controlled-1', reason: 'share' });
       const staged = await app.request(`${uploadUrl.pathname}${uploadUrl.search}`);
       stagedStatus = staged.status;
       return { type: 'file.upload_error', message: 'forbidden' };

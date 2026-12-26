@@ -603,4 +603,35 @@ describe('SupervisionTaskConsoleController', () => {
     removal.stop();
     expect(new SupervisionTaskConsoleController(new FakeSocket(), SCOPE, AUTHORITY).getState().tasks).not.toHaveProperty('task-1');
   });
+
+  it('persists snapshots immediately while coalescing rapid delta bursts and flushing on stop()', () => {
+    vi.useFakeTimers();
+    try {
+      const setItemSpy = vi.spyOn(Storage.prototype, 'setItem');
+      const socket = new FakeSocket();
+      const controller = new SupervisionTaskConsoleController(socket, SCOPE, AUTHORITY);
+      controller.start();
+      controller.setConnected(true);
+      const subId = latest<{ subscriptionId: string }>(socket, SUPERVISION_TASK_CONSOLE_MSG.SUBSCRIBE).subscriptionId;
+
+      socket.emit(snapshot(subId));
+      expect(setItemSpy).toHaveBeenCalledTimes(1);
+
+      setItemSpy.mockClear();
+      socket.emit(taskDelta(subId, { eventId: 42, lastDurableEventId: 42, projectionVersion: 8, op: 'task_upsert', task: { taskId: 'task-1', title: 'Delta 1', status: 'implementing', phase: 'active', validationState: 'pending', updatedAt: 101, lastEventId: 42 } }));
+      socket.emit(taskDelta(subId, { eventId: 43, lastDurableEventId: 43, projectionVersion: 9, op: 'task_upsert', task: { taskId: 'task-1', title: 'Delta 2', status: 'implementing', phase: 'active', validationState: 'pending', updatedAt: 102, lastEventId: 43 } }));
+      socket.emit(taskDelta(subId, { eventId: 44, lastDurableEventId: 44, projectionVersion: 10, op: 'task_upsert', task: { taskId: 'task-1', title: 'Delta 3', status: 'implementing', phase: 'active', validationState: 'pending', updatedAt: 103, lastEventId: 44 } }));
+
+      // Rapid deltas must NOT synchronously write 819KB localStorage blobs on each message.
+      expect(setItemSpy).not.toHaveBeenCalled();
+      expect(controller.getState().tasks['task-1']?.title).toBe('Delta 3');
+
+      // Stopping the controller flushes the pending coalesced state immediately.
+      controller.stop();
+      expect(setItemSpy).toHaveBeenCalledTimes(1);
+      expect(new SupervisionTaskConsoleController(new FakeSocket(), SCOPE, AUTHORITY).getState().tasks['task-1']?.title).toBe('Delta 3');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

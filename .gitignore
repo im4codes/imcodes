@@ -74,8 +74,13 @@ apps/pc-app/release/
 web/dist-fixtures/
 web/test-results/
 web/playwright-report/
+web/artifacts/
 
 deliverable/
 
 # Reversible sharp staging during npm pack
 .imcodes-sharp-pack-backup/
+
+# Python bytecode cache (bundled Python SDK)
+__pycache__/
+*.py[cod]

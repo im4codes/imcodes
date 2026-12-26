@@ -2962,7 +2962,7 @@ describe('styles.css regression contracts', () => {
     expect(swipeSettledRule).toMatch(/animation:\s*none/);
     expect(swipeSettledRule).toMatch(/will-change:\s*auto/);
 
-    expect(cssWithoutComments).not.toMatch(/html\[data-native-platform="ios"\]\s+\.controls-wrapper-running::before[\s\S]*?animation:\s*none/);
+    expect(cssWithoutComments).not.toMatch(/html\[data-native-platform="ios"\]\s+\.controls-wrapper-running\s+\.controls-wrapper-sweep::before[\s\S]*?animation:\s*none/);
     expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.controls-queued-hint::after[\s\S]*?animation:\s*none/);
     expect(cssWithoutComments).not.toMatch(/html\[data-native-platform="ios"\]\s+\.shortcut-btn-auto-active::before[\s\S]*?animation:\s*none/);
     expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.delegation-reply-card\[data-verdict\]::before[\s\S]*?animation:\s*none/);
@@ -2997,7 +2997,7 @@ describe('styles.css regression contracts', () => {
 
     const reducedBlocks = extractBalancedAtRuleBlocks(cssWithoutComments, /@media\s*\(prefers-reduced-motion:\s*reduce\)/).join('\n');
     expect(reducedBlocks).toMatch(/\.global-task-mode-overlay[\s\S]*?\.global-task-mode-overlay\.is-swipe-exiting[\s\S]*?\.task-mode-swipe-scrim[\s\S]*?\.task-mode-swipe-scrim\.is-exit[\s\S]*?\.task-mode-swipe-preview[\s\S]*?\.pinch-task-mode-indicator[\s\S]*?animation:\s*none[\s\S]*?transition:\s*none/);
-    expect(reducedBlocks).toMatch(/\.controls-wrapper-running::before\s*\{[^}]*animation:\s*none;[^}]*left:\s*0;[^}]*width:\s*100%/);
+    expect(reducedBlocks).toMatch(/\.controls-wrapper-running\s+\.controls-wrapper-sweep::before\s*\{[^}]*animation:\s*none;[^}]*left:\s*0;[^}]*width:\s*100%/);
   });
 
   it('promotes the Global Apple Liquid Glass CSS rules under .layout without unguarded blur, desktop wrap regressions, or ChatView item mutations', () => {
@@ -3047,7 +3047,7 @@ describe('styles.css regression contracts', () => {
     expect(glassCss).toContain('.layout .session-usage-footer');
     expect(glassCss).toContain('.layout .shortcut-btn-nondev-mode.is-on');
     expect(glassCss).toContain('.layout .controls-wrapper');
-    expect(glassCss).toMatch(/\.layout\s+\.controls-wrapper::before\s*\{[^}]*rgba\(56,\s*189,\s*248/);
+    expect(glassCss).toMatch(/\.layout\s+\.controls-wrapper-sweep::before\s*\{[^}]*rgba\(56,\s*189,\s*248/);
     expect(glassCss).toContain('.layout .controls-composer');
     expect(glassCss).toContain('.layout .controls-composer-voice-ready');
     expect(glassCss).toContain('.layout .subsession-bar');
@@ -3190,7 +3190,7 @@ describe('styles.css regression contracts', () => {
     expect(css).toMatch(/html\.pro-unlocked\s+\.layout\s+\.subsession-card:not\(\.subsession-card-rail\)\s+\.subsession-card-ctx-fill\s*\{[^}]*background:/);
     expect(css).toMatch(/html\.pro-unlocked\s+\.layout\s+\.chat-view::-webkit-scrollbar-thumb/);
     expect(css).toMatch(/html\.pro-unlocked\s+\.layout\s+\.subcard:not\(\.subcard-open\):not\(\.subcard-focused\):not\(:hover\)/);
-    expect(css).toMatch(/html\.pro-unlocked\s+\.layout\s+\.controls-wrapper::before\s*\{[^}]*rgba\(245,\s*196,\s*81/);
+    expect(css).toMatch(/html\.pro-unlocked\s+\.layout\s+\.controls-wrapper-sweep::before\s*\{[^}]*rgba\(245,\s*196,\s*81/);
     expect(css).toMatch(/html\.pro-unlocked\s+\.layout\s+\.subcard-running-pulse::after,\s*html\.pro-unlocked\s+\.layout\s+\.tab\.busy::after\s*\{[^}]*rgba\(245,\s*196,\s*81/);
     expect(css).toMatch(/html\.pro-unlocked\s+\.layout\s+\.session-ctx-bar\s*\{[^}]*border-color:\s*var\(--pro-gold-border\)/);
   });
@@ -3829,8 +3829,8 @@ describe('styles.css regression contracts', () => {
     expect(cssWithoutComments).not.toMatch(/html\[data-native-platform="ios"\]\s+\.quick-sdk-install-progress-bar\.is-indeterminate[\s\S]*?animation:\s*none/);
     expect(cssWithoutComments).not.toMatch(/html\[data-native-platform="ios"\]\s+\.controlled-nodes-kicker-signal[\s\S]*?animation:\s*none/);
     expect(cssWithoutComments).not.toMatch(/html\[data-native-platform="ios"\]\s+\.download-transfer-progress\.indeterminate\s*>\s*span[\s\S]*?animation:\s*none/);
-    expect(cssWithoutComments).not.toMatch(/html\[data-native-platform="ios"\]\s+(?:\.layout\s+)?\.controls-wrapper-running::before[\s\S]*?animation:\s*none/);
-    expect(cssWithoutComments).not.toMatch(/html\.pro-unlocked\[data-native-platform="ios"\]\s+\.layout\s+\.controls-wrapper-running::before[\s\S]*?animation:\s*none/);
+    expect(cssWithoutComments).not.toMatch(/html\[data-native-platform="ios"\]\s+(?:\.layout\s+)?\.controls-wrapper-running\s+\.controls-wrapper-sweep::before[\s\S]*?animation:\s*none/);
+    expect(cssWithoutComments).not.toMatch(/html\.pro-unlocked\[data-native-platform="ios"\]\s+\.layout\s+\.controls-wrapper-running\s+\.controls-wrapper-sweep::before[\s\S]*?animation:\s*none/);
     expect(cssWithoutComments).not.toMatch(/html\[data-native-platform="ios"\]\s+\.layout\s+\.global-task-mode-entry-btn[\s\S]*?animation:\s*none/);
     expect(cssWithoutComments).not.toMatch(/html\[data-native-platform="ios"\]\s+\.layout\s+\.global-task-mode-entry-btn\.is-attention[\s\S]*?animation:\s*none/);
     expect(cssWithoutComments).not.toMatch(/html\[data-native-platform="ios"\]\s+\.chat-supervision-heartbeat-glyph[\s\S]*?animation:\s*none/);
@@ -4150,8 +4150,8 @@ describe('styles.css regression contracts', () => {
       '.pc-app-update-progress-fill.is-indeterminate',
       '.subcard-running-pulse::after',
       '.tab.busy::after',
-      '.controls-wrapper-running::before',
-      '.layout .controls-wrapper-running::before',
+      '.controls-wrapper-running .controls-wrapper-sweep::before',
+      '.layout .controls-wrapper-running .controls-wrapper-sweep::before',
       '.layout .subcard-running-pulse::after',
       '.layout .tab.busy::after',
       'html.pro-unlocked .layout .subcard-running-pulse::after',
@@ -4270,6 +4270,7 @@ describe('styles.css regression contracts', () => {
         <div class="layout">
           <div class="tab busy"></div>
           <div class="controls-wrapper controls-wrapper-running">
+            <div class="controls-wrapper-sweep" aria-hidden="true"></div>
             <div class="controls-composer-voice-ready"></div>
             <div class="controls-composer-voice-holding"><textarea class="controls-input"></textarea></div>
             <button type="button" class="controls-queued-pill">2 queued</button>
@@ -4374,7 +4375,7 @@ describe('styles.css regression contracts', () => {
           autoOrbitBefore: anim('.shortcut-btn-auto-active', '::before'),
           autoScanAfter: anim('.shortcut-btn-auto-active', '::after'),
           autoDot: anim('.shortcut-btn-auto-active .shortcut-btn-auto-dot'),
-          controlsRunningBefore: anim('.controls-wrapper-running', '::before'),
+          controlsRunningBefore: anim('.controls-wrapper-running .controls-wrapper-sweep', '::before'),
           tabBusyAfter: anim('.tab.busy', '::after'),
           subcardRunningAfter: anim('.subcard-running-pulse', '::after'),
           toolActivityBefore: anim('.chat-tool-activity.is-running', '::before'),
@@ -4661,5 +4662,307 @@ describe('styles.css regression contracts', () => {
     // Inline capsule quote button stays compact & themed in both dark and light modes
     expect(css).toMatch(/\.deliverable-capsule-quote-btn,\s*\.deliverable-capsule-preview-btn\s*\{[^}]*flex:\s*0\s+0\s+auto;/);
     expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.deliverable-capsule-quote-btn,/);
+  });
+
+  it('isolates GPU layers on shortcut-btn-auto-active, pauses hidden off-screen mobile sidebar animations, and bounds chat-tool-activity-last-name width without disabling visible animations', () => {
+    expect(cssWithoutComments).toMatch(/\.shortcut-btn-auto\s*\{[^}]*contain:\s*layout\s+style\s+paint/);
+    expect(cssWithoutComments).toMatch(/\.shortcut-btn-auto-active::before\s*\{[^}]*will-change:\s*transform;[^}]*contain:\s*strict/);
+    expect(cssWithoutComments).toMatch(/\.shortcut-btn-auto-active::after\s*\{[^}]*will-change:\s*opacity;[^}]*contain:\s*strict/);
+    expect(cssWithoutComments).toMatch(/\.shortcut-btn-auto-active\s+\.shortcut-btn-auto-dot\s*\{[^}]*will-change:\s*transform,\s*opacity;[^}]*contain:\s*layout\s+style\s+paint/);
+    expect(cssWithoutComments).toMatch(/\.mobile-sidebar-overlay:not\(\.open\)\s+\.mobile-sidebar-panel\s+\*\s*\{\s*animation-play-state:\s*paused;\s*\}/);
+    expect(cssWithoutComments).toMatch(/\.chat-tool-activity-last-name\s*\{[^}]*flex:\s*0\s+1\s+auto;[^}]*min-width:\s*0;[^}]*max-width:\s*100%;[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis/);
+  });
+
+  it('isolates daemon-local-clock, hides closed mobile-sidebar-overlay visibility, and eliminates overlap layers without losing visible animations', () => {
+    // 1. DaemonLocalClock isolated to its own layer with contain: strict without invisible filter: blur
+    const clockRule = cssWithoutComments.match(/\.daemon-local-clock\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(clockRule).toMatch(/contain:\s*strict/);
+    expect(clockRule).toMatch(/font-variant-numeric:\s*tabular-nums/);
+    expect(clockRule).toMatch(/width:\s*\d+(?:\.\d+)?em/);
+    expect(clockRule).toMatch(/height:\s*\d+(?:\.\d+)?em/);
+    expect(clockRule).toMatch(/transform:\s*translateZ\(0\)/);
+    const clockDigitRule = cssWithoutComments.match(/\.daemon-local-clock-digit\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(clockDigitRule).toMatch(/animation:\s*daemon-clock-tick\s+0\.28s/);
+    expect(clockDigitRule).not.toMatch(/animation:\s*none|steps\(/);
+    const clockKeyframe = cssWithoutComments.match(/@keyframes\s+daemon-clock-tick\s*\{[\s\S]*?\n\}/)?.[0] ?? '';
+    expect(clockKeyframe).toContain('opacity');
+    expect(clockKeyframe).toContain('transform');
+    expect(clockKeyframe).not.toMatch(/filter:\s*blur/);
+
+    // 2. Closed mobile-sidebar-overlay hides visibility after the 0.25s close transition
+    const sidebarOverlayRule = cssWithoutComments.match(/\.mobile-sidebar-overlay\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(sidebarOverlayRule).toMatch(/visibility:\s*hidden/);
+    expect(sidebarOverlayRule).toMatch(/transition:\s*background\s+0\.25s\s+ease,\s*visibility\s+0s\s+linear\s+0\.25s/);
+    const sidebarOverlayOpenRule = cssWithoutComments.match(/\.mobile-sidebar-overlay\.open\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(sidebarOverlayOpenRule).toMatch(/visibility:\s*visible/);
+    expect(sidebarOverlayOpenRule).toMatch(/transition:\s*background\s+0\.25s\s+ease,\s*visibility\s+0s/);
+
+    // 3. chat-tool-activity, controls-wrapper / scan-sweep, and tab-wrap isolation (zero badge/menu clipping)
+    const toolActivityRule = cssWithoutComments.match(/\.chat-tool-activity\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(toolActivityRule).toMatch(/isolation:\s*isolate/);
+    expect(toolActivityRule).toMatch(/contain:\s*layout\s+style\s+paint/);
+    const toolActivityRunningBefore = cssWithoutComments.match(/\.chat-tool-activity\.is-running::before\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(toolActivityRunningBefore).toMatch(/will-change:\s*transform/);
+    expect(toolActivityRunningBefore).toMatch(/contain:\s*strict/);
+    expect(toolActivityRunningBefore).toMatch(/animation:\s*chat-tool-activity-scan/);
+    const toolActivityRunningCore = cssWithoutComments.match(/\.chat-tool-activity\.is-running\s+\.chat-tool-activity-core\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(toolActivityRunningCore).toMatch(/will-change:\s*opacity/);
+    expect(toolActivityRunningCore).toMatch(/contain:\s*strict/);
+    expect(toolActivityRunningCore).toMatch(/animation:\s*chat-tool-activity-core/);
+
+    const controlsWrapperPosRule = cssWithoutComments.match(/\.controls-wrapper\s*\{[^}]*position:\s*relative[^}]*\}/)?.[0] ?? '';
+    expect(controlsWrapperPosRule).toMatch(/isolation:\s*isolate/);
+    // Keep overflow-x unclipped so inline popups inside narrow floating sub-session windows are never cropped.
+    expect(controlsWrapperPosRule).not.toMatch(/overflow-x:\s*clip|overflow:\s*hidden|contain:\s*paint/);
+    const controlsWrapperSweep = cssWithoutComments.match(/\.controls-wrapper-sweep\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(controlsWrapperSweep).toMatch(/top:\s*0;/);
+    expect(controlsWrapperSweep).toMatch(/height:\s*2px;/);
+    expect(controlsWrapperSweep).toMatch(/overflow:\s*hidden;/);
+    expect(controlsWrapperSweep).toMatch(/contain:\s*strict;/);
+    const controlsWrapperSweepBefore = cssWithoutComments.match(/\.controls-wrapper-sweep::before\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(controlsWrapperSweepBefore).toMatch(/top:\s*0;/);
+    expect(controlsWrapperSweepBefore).not.toMatch(/top:\s*-1px/);
+    expect(controlsWrapperSweepBefore).toMatch(/width:\s*60%;/);
+    expect(controlsWrapperSweepBefore).toMatch(/transform:\s*translate3d\(-100%,\s*0,\s*0\)/);
+    const scanSweepKeyframe = cssWithoutComments.match(/@keyframes\s+scan-sweep\s*\{[^\n]+\}/)?.[0] ?? '';
+    expect(scanSweepKeyframe).toContain('0% { transform: translate3d(-100%, 0, 0); }');
+    expect(scanSweepKeyframe).toContain('100% { transform: translate3d(267%, 0, 0); }');
+    expect(scanSweepKeyframe).not.toContain('clip-path');
+    expect(scanSweepKeyframe).not.toContain('scaleX(');
+    expect(scanSweepKeyframe).not.toContain('opacity');
+
+    const tabWrapRule = cssWithoutComments.match(/\.tab-wrap\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(tabWrapRule).toMatch(/isolation:\s*isolate/);
+    const tabRule = cssWithoutComments.match(/\.tab\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(tabRule).toMatch(/overflow:\s*visible/);
+    expect(tabRule).not.toMatch(/contain:\s*paint|overflow:\s*hidden/);
+  });
+
+  it('keeps scan-sweep at constant width/opacity while clipping to controls-wrapper-sweep and allowing inline menus to overflow in Chromium', async () => {
+    const browserType = (require('playwright') as typeof import('playwright')).chromium;
+    if (!existsSync(browserType.executablePath())) {
+      return;
+    }
+
+    const browser = await browserType.launch({ headless: true });
+    try {
+      const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
+      await page.setContent(`<!doctype html><html><head><style>${css}</style></head><body>
+        <div style="margin: 120px 200px; width: 320px;">
+          <div class="controls-wrapper controls-wrapper-running" style="height: 60px;">
+            <div class="controls-wrapper-sweep" aria-hidden="true"></div>
+            <div class="menu-wrap">
+              <div class="menu-dropdown menu-dropdown-p2p" style="display:block; width:360px; height:40px; right:0; bottom:calc(100% + 4px);">menu</div>
+            </div>
+          </div>
+        </div>
+      </body></html>`);
+
+      const sampleAt = async (fraction: number) => page.evaluate((frac) => {
+        const wrapper = document.querySelector('.controls-wrapper') as HTMLElement;
+        const sweep = document.querySelector('.controls-wrapper-sweep') as HTMLElement;
+        const menu = document.querySelector('.menu-dropdown-p2p') as HTMLElement;
+        const anim = sweep.getAnimations({ subtree: true }).find((a) => (a as CSSAnimation).animationName === 'scan-sweep') as CSSAnimation;
+        anim.pause();
+        anim.currentTime = frac * 3000;
+        const cs = getComputedStyle(sweep, '::before');
+        const sweepCs = getComputedStyle(sweep);
+        const wrapperCs = getComputedStyle(wrapper);
+        const m = new DOMMatrixReadOnly(cs.transform);
+        const w = parseFloat(cs.width);
+        const sr = sweep.getBoundingClientRect();
+        const wr = wrapper.getBoundingClientRect();
+        const mr = menu.getBoundingClientRect();
+        return {
+          width: w,
+          wrapperWidth: wr.width,
+          sweepHeight: sr.height,
+          sweepTopDelta: sr.top - wr.top,
+          wrapperBorderTop: parseFloat(wrapperCs.borderTopWidth),
+          sweepOverflow: sweepCs.overflow,
+          opacity: parseFloat(cs.opacity),
+          tx: m.m41,
+          menuLeftDelta: mr.left - wr.left,
+        };
+      }, fraction);
+
+      const entryMid = await sampleAt(0.13625);
+      const center = await sampleAt(0.3633);
+      const exitMid = await sampleAt(0.59035);
+      const pauseGap = await sampleAt(0.86);
+
+      // Dedicated 2px clipping host sits flush at the padding-box top inside .controls-wrapper (zero bleed above wrapper)
+      for (const s of [entryMid, center, exitMid, pauseGap]) {
+        expect(s.sweepHeight).toBe(2);
+        expect(s.sweepTopDelta).toBe(s.wrapperBorderTop);
+        expect(s.sweepTopDelta).toBeGreaterThanOrEqual(0);
+        expect(s.sweepOverflow).toBe('hidden');
+        // Constant width (60% of 320px = 192px) and constant opacity (1) across every frame
+        expect(s.width).toBeCloseTo(192, 0);
+        expect(s.opacity).toBeCloseTo(1, 2);
+        // Inline menu (360px) extends 40px left outside 320px .controls-wrapper without clipping
+        expect(s.menuLeftDelta).toBeLessThan(-30);
+      }
+      // Verbatim original linear X trajectory (entry midpoint -> middle -> exit midpoint -> offscreen pause)
+      expect(entryMid.tx).toBeCloseTo(-96, 0);
+      expect(center.tx).toBeCloseTo(64, 0);
+      expect(exitMid.tx).toBeCloseTo(224, 0);
+      expect(pauseGap.tx).toBeGreaterThan(320);
+    } finally {
+      await browser.close();
+    }
+  });
+
+  it('isolates daemon-stats-inline and shrinks shortcut-btn-auto-active::before to an adaptive centered square covering all button corners', async () => {
+    const inlineStatsRule = cssWithoutComments.match(/\.daemon-stats-inline\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(inlineStatsRule).toMatch(/contain:\s*strict/);
+    expect(inlineStatsRule).toMatch(/transform:\s*translateZ\(0\)/);
+
+    const orbitBeforeRule = cssWithoutComments.match(/\.shortcut-btn-auto-active::before\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(orbitBeforeRule).not.toMatch(/inset:\s*-42px/);
+    expect(orbitBeforeRule).toMatch(/inset:\s*auto/);
+    expect(orbitBeforeRule).toMatch(/left:\s*50%/);
+    expect(orbitBeforeRule).toMatch(/top:\s*50%/);
+    expect(orbitBeforeRule).toMatch(/width:\s*max\(68px,\s*128%\)/);
+    expect(orbitBeforeRule).toMatch(/aspect-ratio:\s*1/);
+    expect(orbitBeforeRule).toMatch(/animation:\s*shortcut-btn-auto-orbit\s+2\.15s\s+linear\s+infinite/);
+    expect(orbitBeforeRule).not.toMatch(/animation:\s*none|steps\(/);
+
+    const orbitKeyframe = cssWithoutComments.match(/@keyframes\s+shortcut-btn-auto-orbit\s*\{[\s\S]*?\n\}/)?.[0] ?? '';
+    expect(orbitKeyframe).toContain('translate(-50%, -50%) rotate(0turn)');
+    expect(orbitKeyframe).toContain('translate(-50%, -50%) rotate(1turn)');
+
+    const browserType = (require('playwright') as typeof import('playwright')).chromium;
+    if (!existsSync(browserType.executablePath())) {
+      return;
+    }
+
+    const browser = await browserType.launch({ headless: true });
+    try {
+      const page = await browser.newPage({ viewport: { width: 420, height: 300 } });
+      await page.setContent(`<!doctype html><html><head><style>${css}</style></head><body>
+        <button id="b50" class="shortcut-btn shortcut-btn-auto shortcut-btn-auto-supervised shortcut-btn-auto-active" style="width:50px;">审计</button>
+        <button id="b53" class="shortcut-btn shortcut-btn-auto shortcut-btn-auto-supervised shortcut-btn-auto-active" style="width:53px;">Auto</button>
+        <button id="b115" class="shortcut-btn shortcut-btn-auto shortcut-btn-auto-supervised shortcut-btn-auto-active" style="width:115px;">Supervised</button>
+      </body></html>`);
+
+      const results = await page.evaluate(() => ['#b50', '#b53', '#b115'].map((sel) => {
+        const el = document.querySelector(sel) as HTMLElement;
+        const rect = el.getBoundingClientRect();
+        const cs = getComputedStyle(el, '::before');
+        const diameter = parseFloat(cs.width);
+        const height = parseFloat(cs.height);
+        const diagonal = Math.hypot(rect.width, rect.height);
+        return { sel, width: rect.width, height: rect.height, diameter, beforeHeight: height, diagonal };
+      }));
+
+      for (const r of results) {
+        expect(r.diameter, `${r.sel} square`).toBeCloseTo(r.beforeHeight, 0.5);
+        expect(r.diameter, `${r.sel} covers rotated diagonal`).toBeGreaterThan(r.diagonal);
+      }
+      // Compact 53px button stays well below the old 161px overscan box
+      expect(results[1]!.diameter).toBeLessThan(80);
+    } finally {
+      await browser.close();
+    }
+  });
+
+  it('keeps daemon-stats-inline text unclipped and toolbar buttons in-bounds across mobile/desktop widths', async () => {
+    const browserType = (require('playwright') as typeof import('playwright')).chromium;
+    if (!existsSync(browserType.executablePath())) {
+      return;
+    }
+
+    const techDigits = (text: string) => Array.from(text).map((c) => (
+      `<span class="${/\d/.test(c) ? 'daemon-local-clock-digit' : 'daemon-local-clock-separator'}">${c}</span>`
+    )).join('');
+    const realDesktopClockHtml = `<span class="daemon-local-clock"><span class="daemon-local-clock-date">${techDigits('2026-12-26')}</span><span class="daemon-local-clock-space" aria-hidden="true"> </span><span class="daemon-local-clock-time">${techDigits('18:35:00')}</span></span>`;
+    const mobileFullHtml = '<button type="button" class="subcard-toolbar-btn"><span>▲</span><span class="subcard-toolbar-folded-count" style="margin-left:3px;font-size:10px;font-weight:700;">3</span></button><button type="button" class="subcard-toolbar-btn">Team ▾</button><button type="button" class="daemon-stats-inline daemon-stats-inline-tech daemon-stats-compact daemon-stats-trigger daemon-stats-mobile"><span class="daemon-connection-status daemon-connection-status-direct"></span><span class="daemon-stat-version daemon-stat-version-chip">11.1</span><span class="daemon-stat-cpu">⚙️42%</span> <span class="daemon-stat-mem">🧠12.4/32.0G</span> <span class="daemon-stat-load">≡1.2</span> <span class="daemon-stat-embed">●</span></button><button type="button" class="subcard-toolbar-add">+</button><button type="button" class="subcard-toolbar-btn subcard-toolbar-btn-discussions"><span>👥</span></button><button type="button" class="subcard-toolbar-btn" style="margin-left:4px;font-size:11px;"><span>🗂️</span></button><button type="button" class="subcard-toolbar-btn" style="position:relative;overflow:visible;margin-left:4px;font-size:11px;"><span>⏰</span></button>';
+    const mobileInlineHtml = '<button type="button" class="subcard-toolbar-btn"><span>▲</span></button><button type="button" class="daemon-stats-inline daemon-stats-inline-tech daemon-stats-compact daemon-stats-trigger daemon-stats-mobile"><span class="daemon-connection-status daemon-connection-status-direct"></span><span class="daemon-stat-version daemon-stat-version-chip">11.1</span><span class="daemon-stat-cpu">⚙️42%</span> <span class="daemon-stat-mem">🧠12.4/32.0G</span> <span class="daemon-stat-load">≡1.2</span> <span class="daemon-stat-embed">●</span></button><span class="subcard-mobile-footer-status subcard-mobile-footer-status-inline">OK</span><button type="button" class="subcard-toolbar-add">+</button><button type="button" class="subcard-toolbar-btn subcard-toolbar-btn-discussions"><span>👥</span></button><button type="button" class="subcard-toolbar-btn" style="margin-left:4px;font-size:11px;"><span>🗂️</span></button><button type="button" class="subcard-toolbar-btn" style="position:relative;overflow:visible;margin-left:4px;font-size:11px;"><span>⏰</span></button>';
+    const desktopFullHtml = `<button type="button" class="subcard-toolbar-btn">▼</button><button type="button" class="subcard-toolbar-btn">Team ▾</button><button type="button" class="subcard-toolbar-btn">⊞</button><button type="button" class="subcard-toolbar-btn">⚙</button><span class="subcard-toolbar-label">3 subs</span><button type="button" class="subcard-toolbar-btn subsession-desktop-layout-toggle"><span>⇅</span></button><button type="button" class="daemon-stats-inline daemon-stats-inline-tech daemon-stats-trigger"><span class="daemon-connection-status daemon-connection-status-direct"></span><span class="daemon-stat-version">v2026.11.1</span><span class="daemon-stat-sep"> · </span><span class="daemon-stat-cpu">CPU 42%</span><span class="daemon-stat-sep"> · </span><span class="daemon-stat-mem">Mem 12.4G</span><span class="daemon-stat-sep"> · </span><span class="daemon-stat-load">Load 1.2</span><span class="daemon-stat-sep"> · </span><span class="daemon-stat-disk">/ 45%</span><span class="daemon-stat-sep"> · </span><span class="daemon-stat-embed">●</span><span class="daemon-stat-sep"> · </span><span class="daemon-stat-uptime">5d 12h</span><span class="daemon-stat-sep"> · </span>${realDesktopClockHtml}</button><button type="button" class="subcard-toolbar-add subcard-toolbar-add-desktop">+ Sub</button><button type="button" class="subcard-toolbar-btn subcard-toolbar-btn-discussions subcard-toolbar-btn-labeled"><span>👥</span><span class="subcard-toolbar-btn-label">Team</span></button><button type="button" class="subcard-toolbar-btn subcard-toolbar-btn-labeled" style="margin-left:4px;font-size:11px;"><span>🗂️</span><span class="subcard-toolbar-btn-label">Repo</span></button><button type="button" class="subcard-toolbar-btn subcard-toolbar-btn-labeled" style="position:relative;overflow:visible;margin-left:4px;font-size:11px;"><span>⏰</span><span class="subcard-toolbar-btn-label">Cron</span></button>`;
+    const desktopCompactHtml = `<button type="button" class="subcard-toolbar-btn">▲</button><button type="button" class="subcard-toolbar-btn">Team ▾</button><button type="button" class="subcard-toolbar-btn subsession-desktop-layout-toggle"><span>⇅</span></button><button type="button" class="daemon-stats-inline daemon-stats-inline-tech daemon-stats-compact daemon-stats-trigger"><span class="daemon-connection-status daemon-connection-status-direct"></span><span class="daemon-stat-version">v2026.11.1 </span><span class="daemon-stat-cpu">⚙️42%</span> <span class="daemon-stat-mem">🧠12.4/32.0G</span> <span class="daemon-stat-load">≡1.2</span> <span class="daemon-stat-disk">/ 45%</span> <span class="daemon-stat-embed">●</span> ${realDesktopClockHtml}</button><button type="button" class="subcard-toolbar-add subcard-toolbar-add-desktop">+ Sub</button><button type="button" class="subcard-toolbar-btn subcard-toolbar-btn-discussions subcard-toolbar-btn-labeled"><span>👥</span><span class="subcard-toolbar-btn-label">Team</span></button><button type="button" class="subcard-toolbar-btn subcard-toolbar-btn-labeled" style="margin-left:4px;font-size:11px;"><span>🗂️</span><span class="subcard-toolbar-btn-label">Repo</span></button><button type="button" class="subcard-toolbar-btn subcard-toolbar-btn-labeled" style="position:relative;overflow:visible;margin-left:4px;font-size:11px;"><span>⏰</span><span class="subcard-toolbar-btn-label">Cron</span></button>`;
+
+    const scenarios = [
+      ...[320, 360, 390, 421, 430, 431, 440].map((w) => ({ name: `mobile-${w}-full`, w, leftOffset: 0, barCls: 'subcard-bar subcard-bar-mobile', html: mobileFullHtml })),
+      ...[320, 350, 360, 380, 381, 390, 440].map((w) => ({ name: `mobile-${w}-inline-footer`, w, leftOffset: 0, barCls: 'subcard-bar subcard-bar-mobile subcard-bar-mobile-inline-footer', html: mobileInlineHtml })),
+      ...[1024, 1260, 1280, 1440].map((w) => ({ name: `desktop-${w}-full`, w, leftOffset: 0, barCls: 'subcard-bar', html: desktopFullHtml })),
+      { name: 'desktop-768-compact', w: 768, leftOffset: 0, barCls: 'subcard-bar', html: desktopCompactHtml },
+      { name: 'desktop-768-rail-sidebar-open', w: 768, leftOffset: 48 + 380, barCls: 'subcard-bar', html: desktopFullHtml },
+      { name: 'desktop-1024-rail-sidebar-closed', w: 1024, leftOffset: 48, barCls: 'subcard-bar', html: desktopFullHtml },
+      { name: 'desktop-1024-rail-sidebar-open', w: 1024, leftOffset: 48 + 380, barCls: 'subcard-bar', html: desktopFullHtml },
+      { name: 'desktop-1024-rail-sidebar-open-compact', w: 1024, leftOffset: 48 + 380, barCls: 'subcard-bar', html: desktopCompactHtml },
+      { name: 'desktop-1280-rail-sidebar-closed', w: 1280, leftOffset: 48, barCls: 'subcard-bar', html: desktopFullHtml },
+      { name: 'desktop-1280-rail-sidebar-open', w: 1280, leftOffset: 48 + 380, barCls: 'subcard-bar', html: desktopFullHtml },
+      { name: 'desktop-1280-rail-sidebar-open-compact', w: 1280, leftOffset: 48 + 380, barCls: 'subcard-bar', html: desktopCompactHtml },
+      { name: 'desktop-1440-rail-sidebar-closed', w: 1440, leftOffset: 48, barCls: 'subcard-bar', html: desktopFullHtml },
+      { name: 'desktop-1440-rail-sidebar-open', w: 1440, leftOffset: 48 + 380, barCls: 'subcard-bar', html: desktopFullHtml },
+    ];
+
+    const browser = await browserType.launch({ headless: true });
+    try {
+      const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+      for (const sc of scenarios) {
+        await page.setViewportSize({ width: sc.w, height: 800 });
+        const chromeHtml = sc.leftOffset > 0
+          ? `<div style="width:${sc.leftOffset}px;flex:0 0 ${sc.leftOffset}px;"></div><div class="main" style="flex:1;min-width:0;display:flex;flex-direction:column;justify-content:flex-end;"><div class="${sc.barCls}" style="width:100%;box-sizing:border-box;"><div class="subcard-toolbar" style="width:100%;box-sizing:border-box;">${sc.html}</div></div></div>`
+          : `<div class="${sc.barCls}" style="width:100%;box-sizing:border-box;"><div class="subcard-toolbar" style="width:100%;box-sizing:border-box;">${sc.html}</div></div>`;
+        await page.setContent(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>${css}</style></head><body style="margin:0;background:#080d16;"><div class="layout" style="width:100%;max-width:100vw;overflow:hidden;display:flex;">${chromeHtml}</div></body></html>`);
+        const r = await page.evaluate(() => {
+          const tb = document.querySelector('.subcard-toolbar') as HTMLElement;
+          const stats = document.querySelector('.daemon-stats-inline') as HTMLElement;
+          const sRect = stats.getBoundingClientRect();
+          const cs = getComputedStyle(stats);
+          const padR = parseFloat(cs.paddingRight) + parseFloat(cs.borderRightWidth);
+          const padB = parseFloat(cs.paddingBottom) + parseFloat(cs.borderBottomWidth);
+          const range = document.createRange();
+          range.selectNodeContents(stats);
+          const textRect = range.getBoundingClientRect();
+          const innerRight = sRect.right - padR;
+          const innerBottom = sRect.bottom - padB;
+          const clock = stats.querySelector('.daemon-local-clock') as HTMLElement | null;
+          const clockClip = (() => {
+            if (!clock) return { ok: true, detail: '' };
+            const cr = clock.getBoundingClientRect();
+            const parts = [clock.querySelector('.daemon-local-clock-date'), clock.querySelector('.daemon-local-clock-time')].filter(Boolean) as HTMLElement[];
+            for (const part of parts) {
+              const pr = part.getBoundingClientRect();
+              if (pr.left < cr.left - 0.5 || pr.right > cr.right + 0.5) {
+                return { ok: false, detail: `${part.className} outside clock` };
+              }
+              if (pr.right > innerRight + 0.5 || pr.bottom > innerBottom + 0.5) {
+                return { ok: false, detail: `${part.className} outside statsInner` };
+              }
+            }
+            return { ok: cr.right <= innerRight + 0.5 && cr.bottom <= innerBottom + 0.5, detail: `clockRight=${Math.round(cr.right)} innerRight=${Math.round(innerRight)}` };
+          })();
+          const buttons = Array.from(tb.querySelectorAll('button')).filter((b) => b !== stats);
+          const tbRect = tb.getBoundingClientRect();
+          const footer = document.querySelector('.subcard-mobile-footer-status') as HTMLElement | null;
+          return {
+            textClipPx: Math.round(textRect.right - innerRight),
+            scrollOverflowPx: Math.round(stats.scrollWidth - stats.clientWidth),
+            vClipPx: Math.round(stats.scrollHeight - stats.clientHeight),
+            contain: cs.contain,
+            clockClip,
+            statsRight: Math.round(sRect.right),
+            tbRight: Math.round(tbRect.right),
+            lastBtnRight: Math.round(Math.max(...buttons.map((b) => b.getBoundingClientRect().right))),
+            footerClipped: footer ? (footer.scrollWidth > footer.clientWidth + 1 || footer.getBoundingClientRect().right > tbRect.right + 0.5) : false,
+            btnClipped: buttons.filter((b) => b.getBoundingClientRect().right > tbRect.right + 0.5 || b.scrollWidth > b.clientWidth + 1).map((b) => b.textContent?.trim()),
+          };
+        });
+        expect(r.contain, `${sc.name} contain`).toBe('strict');
+        expect(r.textClipPx, `${sc.name} text clip`).toBeLessThanOrEqual(0);
+        expect(r.scrollOverflowPx, `${sc.name} scroll overflow`).toBeLessThanOrEqual(0);
+        expect(r.vClipPx, `${sc.name} vertical clip`).toBeLessThanOrEqual(0);
+        expect(r.clockClip.ok, `${sc.name} clock clip: ${r.clockClip.detail}`).toBe(true);
+        expect(r.statsRight, `${sc.name} stats right`).toBeLessThanOrEqual(r.tbRight);
+        expect(r.lastBtnRight, `${sc.name} last btn right`).toBeLessThanOrEqual(r.tbRight);
+        expect(r.footerClipped, `${sc.name} footer clipped`).toBe(false);
+        expect(r.btnClipped, `${sc.name} buttons clipped`).toEqual([]);
+      }
+    } finally {
+      await browser.close();
+    }
   });
 });

@@ -586,7 +586,7 @@ describe('startWatching — file-based integration', () => {
     try {
       await writeFile(file1, [sessionMetaLine(projPath)].join('\n') + '\n');
       await startWatchingSpecificFile('session-int', file1);
-      expect(watchState.calls).toEqual([sessionDir]);
+      expect(watchState.calls).toEqual(process.platform === 'darwin' ? [file1] : [sessionDir]);
 
       const file1Stat = await stat(file1);
       const wrongMtime = file1Stat.mtimeMs / 1000 + 2;
@@ -615,8 +615,10 @@ describe('startWatching — file-based integration', () => {
       expect(vi.mocked(timelineEmitter.emit).mock.calls.some(
         (call) => call[0] === 'session-int' && call[1] === 'user.message' && (call[2] as any).text === 'followed via poll without fs.watch',
       )).toBe(true);
-      // Same-directory rollover must not spawn a duplicate watchDir watcher
-      expect(watchState.calls).toEqual([sessionDir]);
+      // Same-directory rollover must not spawn a duplicate watcher (Darwin switches regular-file watcher; others keep single dir watcher).
+      expect(watchState.calls).toEqual(process.platform === 'darwin' ? [file1, file2] : [sessionDir]);
+      await refreshTrackedSession('session-int');
+      expect(watchState.calls).toEqual(process.platform === 'darwin' ? [file1, file2] : [sessionDir]);
     } finally {
       watchState.dropEvents = false;
       watchState.calls = [];

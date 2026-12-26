@@ -4229,6 +4229,8 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
     const presentation = buildOnlyOfficeEditorPresentation({
       mode: effectiveMode,
       mobile: isMobile,
+      fileType: meta.fileType,
+      documentType: meta.documentType,
     });
     const editorConfigPayload = {
       ...(presentation.type ? { type: presentation.type } : {}),

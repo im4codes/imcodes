@@ -12,6 +12,7 @@ import { runMigrations } from '../src/db/migrate.js';
 import { createUser, createServer } from '../src/db/queries.js';
 import { generateControlledNodeId } from '../src/services/controlled-node-identity.js';
 import { createMachineExecRoutes, machineExecAuditIntentStore, type ExecDispatcher, type ExecIntentStore } from '../src/routes/machine-exec.js';
+import { flushMachineExecAuditBuffer } from '../src/security/machine-exec-audit.js';
 import {
   decodeMachineExecHttpStreamFrame,
   MACHINE_EXEC_HTTP_ENVELOPE_VERSION,
@@ -388,6 +389,7 @@ describe('exec durable intent invariant (audit checklist)', () => {
     dispatcher = async () => ({ online: true, result: { requestId: 'x', ok: true, exitCode: 7, stdout: 'hi', stderr: '', durationMs: 4 } });
     const r = await post(appWithStore(machineExecAuditIntentStore), src, tgt.serverId, { command: 'echo hi' });
     expect(r.status).toBe(200);
+    await flushMachineExecAuditBuffer(db);
     const rows = await db.query<{ correlation_id: string; outcome: string; exit_code: number | null; command_length: number; command_sha256: string }>(
       'SELECT correlation_id, outcome, exit_code, command_length, command_sha256 FROM machine_exec_audit WHERE target_server_id = $1',
       [tgt.serverId],
@@ -405,6 +407,7 @@ describe('exec durable intent invariant (audit checklist)', () => {
     dispatcher = async () => ({ online: true }); // no result → indeterminate
     const r = await post(appWithStore(machineExecAuditIntentStore), src, tgt.serverId, { command: 'sleep 999' });
     expect((await r.json() as { outcome: string }).outcome).toBe('dispatched_no_result');
+    await flushMachineExecAuditBuffer(db);
     const rows = await db.query<{ outcome: string }>(
       'SELECT outcome FROM machine_exec_audit WHERE target_server_id = $1',
       [tgt.serverId],
@@ -418,6 +421,7 @@ describe('exec durable intent invariant (audit checklist)', () => {
     const src = await fullCredential(u); const tgt = await controlledServer(u);
     dispatcher = async () => ({ online: true, result: { requestId: 'x', ok: true, exitCode: 0, stdout: '', stderr: '', durationMs: 1 } });
     expect((await post(appWithStore(machineExecAuditIntentStore), src, tgt.serverId, { command: 'echo hi' })).status).toBe(200);
+    await flushMachineExecAuditBuffer(db);
     // Remove the controlled node. Pre-057 the FK ON DELETE SET NULL erased the
     // audit serverId; post-057 the columns are immutable denormalized TEXT.
     await db.execute('DELETE FROM servers WHERE id = $1', [tgt.serverId]);
@@ -433,6 +437,7 @@ describe('exec durable intent invariant (audit checklist)', () => {
     const src = await fullCredential(u); const tgt = await controlledServer(u);
     dispatcher = async () => ({ online: true, result: { requestId: 'x', ok: true, exitCode: 0, stdout: '', stderr: '', durationMs: 1 } });
     await post(appWithStore(machineExecAuditIntentStore), src, tgt.serverId, { command: 'echo hi' });
+    await flushMachineExecAuditBuffer(db);
     expect((await db.query('SELECT 1 FROM machine_exec_audit WHERE user_id = $1', [u])).length).toBe(1);
     await db.execute('DELETE FROM servers WHERE user_id = $1', [u]);
     await db.execute('DELETE FROM users WHERE id = $1', [u]); // 053 user_id ON DELETE CASCADE

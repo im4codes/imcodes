@@ -121,13 +121,27 @@ describe('deliverables routes', () => {
 
   it('lists deliverables with scope, category, pinnedOnly, query, pagination, and counts', async () => {
     const app = await makeApp();
+    const byCategory = {
+      all: 4,
+      bundle: 1,
+      video: 2,
+      audio: 0,
+      image: 1,
+      document: 0,
+      archive: 0,
+      code: 0,
+      dir: 0,
+      cloud_doc: 0,
+      url: 0,
+      other: 0,
+    };
     listDeliverablesMock.mockResolvedValue({
       items: [sampleDeliverable()],
       total: 1,
       page: 2,
       pageSize: 10,
       totalPages: 1,
-      counts: { total: 4, pinned: 1, currentSession: 2 },
+      counts: { total: 4, pinned: 1, currentSession: 2, byCategory },
     });
     const res = await app.request(
       '/api/deliverables?scope=session&serverId=srv-1&sessionName=deck_proj_brain&category=video&pinnedOnly=true&q=Launch&page=2&pageSize=10',
@@ -147,8 +161,10 @@ describe('deliverables routes', () => {
       restrictServerId: undefined,
       restrictSessionName: undefined,
     });
-    const body = await res.json() as { counts: { total: number; pinned: number; currentSession: number } };
-    expect(body.counts).toEqual({ total: 4, pinned: 1, currentSession: 2 });
+    const body = await res.json() as {
+      counts: { total: number; pinned: number; currentSession: number; byCategory?: Record<string, number> };
+    };
+    expect(body.counts).toEqual({ total: 4, pinned: 1, currentSession: 2, byCategory });
   });
 
   it('rejects scoped list queries missing required coordinates with 400 SCOPE_REQUIRED', async () => {

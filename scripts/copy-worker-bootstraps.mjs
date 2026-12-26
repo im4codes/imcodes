@@ -50,6 +50,20 @@ function walk(dir) {
 
 walk(srcRoot);
 
+const pySdkSrcDir = join(srcRoot, 'sdk', 'python');
+const pySdkDistDir = join(repoRoot, 'dist', 'sdk', 'python');
+let pyCopied = 0;
+if (existsSync(pySdkSrcDir)) {
+  mkdirSync(pySdkDistDir, { recursive: true });
+  for (const name of ['imcodes.py', 'py.typed']) {
+    const srcFile = join(pySdkSrcDir, name);
+    if (existsSync(srcFile)) {
+      cpSync(srcFile, join(pySdkDistDir, name));
+      pyCopied++;
+    }
+  }
+}
+
 const builtinSkillManifestDir = join(repoRoot, 'dist', 'builtin-skills');
 mkdirSync(builtinSkillManifestDir, { recursive: true });
 writeFileSync(
@@ -58,4 +72,4 @@ writeFileSync(
   'utf8',
 );
 
-console.log(`copy-worker-bootstraps: copied ${copied} .mjs file(s) to dist/src/ and wrote dist/builtin-skills/manifest.json`);
+console.log(`copy-worker-bootstraps: copied ${copied} .mjs file(s) to dist/src/, ${pyCopied} Python SDK file(s) to dist/sdk/python/, and wrote dist/builtin-skills/manifest.json`);

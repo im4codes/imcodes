@@ -28,6 +28,23 @@ export function formatToolDuration(ms: number): string {
   return `${hours}h${String(minutes % 60).padStart(2, '0')}m`;
 }
 
+/**
+ * Return an explicit font-relative width only once a strictly contained 1Hz
+ * duration label exceeds its CSS base character budget. Same-length ticks keep
+ * an identical width (or undefined to use the CSS rule), avoiding per-second
+ * layout churn while preventing multi-digit rollover clipping (e.g. 9999s -> 10000s).
+ */
+export function getContainedDurationWidth(
+  textLength: number,
+  baseMaxChars: number,
+  unit: 'ch' | 'em',
+  factor: number,
+): string | undefined {
+  if (textLength <= baseMaxChars) return undefined;
+  const value = Math.ceil(textLength * factor * 2) / 2;
+  return `${value}${unit}`;
+}
+
 export interface ElapsedDurationUnits {
   day: string;
   hour: string;

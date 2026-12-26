@@ -38,6 +38,7 @@ $ExpectedSources = @(
   'd3d11_frame_buffer.h',
   'display_capture.cc', 'display_capture.h', 'display_capture_unittest.cc',
   'display_preferences.cc', 'display_preferences.h',
+  'external_display_source.cc', 'external_display_source.h', 'external_display_source_unittest.cc',
   'input_injector.cc', 'input_injector.h', 'input_injector_unittest.cc',
   'json_protocol.cc', 'json_protocol.h', 'json_protocol_unittest.cc',
   'local_management_ipc_unittest.cc',

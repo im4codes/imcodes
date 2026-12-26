@@ -33,6 +33,8 @@ import {
   useProviderQuotaLabel,
 } from './ProviderQuotaLine.js';
 import { recordPerfRender } from '../perf-render-debug.js';
+import { useNowTicker } from '../hooks/useNowTicker.js';
+import { getContainedDurationWidth } from '../util/tool-duration.js';
 
 interface Props {
   usage: UsageData;
@@ -65,6 +67,8 @@ interface Props {
   sessionError?: string | null;
   /** Current timestamp for thinking timer (updated every second). */
   now?: number;
+  /** Whether the hosting pane/window is currently visible (gates live 1Hz thinking ticker). */
+  visible?: boolean;
   /** Dispatches the current composer task to dedicated execution clones. */
   onRunExecutionClones?: () => void;
   runExecutionClonesBusy?: boolean;
@@ -88,7 +92,60 @@ const fmt = (n: number) =>
   : n >= 1000 ? `${(n / 1000).toFixed(0)}k`
   : String(n);
 
-function UsageFooterImpl({ usage, sessionName, sessionState, agentType, modelOverride, planLabel, quotaLabel, quotaUsageLabel, quotaMeta, codexCreditsBalance, codexCreditsUnlimited, showCost, activeThinkingTs, statusText, activeToolCall, activeTimelineTurn, pendingUserSend, transportActivityDetail, sessionError, now, onRunExecutionClones, runExecutionClonesBusy, runExecutionClonesDisabled, runExecutionClonesTitle, runExecutionClonesCount, runExecutionClonesFeedback, wsClient, connected, isMobile }: Props) {
+const THINKING_SEC_SENTINEL = '__IMCODES_THINKING_SEC__';
+
+const LiveThinkingElapsed = memo(function LiveThinkingElapsed({
+  activeThinkingTs,
+  visible,
+  nowOverride,
+  suffix,
+}: {
+  activeThinkingTs: number;
+  visible: boolean;
+  nowOverride?: number;
+  suffix: string;
+}) {
+  const liveNow = useNowTicker(visible && nowOverride === undefined);
+  const nowMs = nowOverride ?? liveNow;
+  const sec = Math.max(0, Math.round((nowMs - activeThinkingTs) / 1000));
+  const text = `${sec}${suffix}`;
+  const width = getContainedDurationWidth(text.length, 5, 'ch', 1.15);
+  return <span class="session-live-status-thinking-sec" style={width ? { width } : undefined}>{text}</span>;
+});
+
+const LiveThinkingStatusText = memo(function LiveThinkingStatusText({
+  activeThinkingTs,
+  visible,
+  nowOverride,
+}: {
+  activeThinkingTs: number;
+  visible: boolean;
+  nowOverride?: number;
+}) {
+  const { t } = useTranslation();
+  const template = useMemo(() => t('chat.thinking_running', { sec: THINKING_SEC_SENTINEL }), [t]);
+  const idx = template.indexOf(THINKING_SEC_SENTINEL);
+  if (idx === -1) {
+    return (
+      <span class="session-live-status-text session-live-status-thinking">
+        <LiveThinkingElapsed activeThinkingTs={activeThinkingTs} visible={visible} nowOverride={nowOverride} suffix="" />
+      </span>
+    );
+  }
+  const prefix = template.slice(0, idx);
+  const rawSuffix = template.slice(idx + THINKING_SEC_SENTINEL.length);
+  const inlineSuffix = rawSuffix.length <= 2 ? rawSuffix : '';
+  const trailingSuffix = rawSuffix.length <= 2 ? '' : rawSuffix;
+  return (
+    <span class="session-live-status-text session-live-status-thinking">
+      {prefix}
+      <LiveThinkingElapsed activeThinkingTs={activeThinkingTs} visible={visible} nowOverride={nowOverride} suffix={inlineSuffix} />
+      {trailingSuffix}
+    </span>
+  );
+});
+
+function UsageFooterImpl({ usage, sessionName, sessionState, agentType, modelOverride, planLabel, quotaLabel, quotaUsageLabel, quotaMeta, codexCreditsBalance, codexCreditsUnlimited, showCost, activeThinkingTs, statusText, activeToolCall, activeTimelineTurn, pendingUserSend, transportActivityDetail, sessionError, now, visible = true, onRunExecutionClones, runExecutionClonesBusy, runExecutionClonesDisabled, runExecutionClonesTitle, runExecutionClonesCount, runExecutionClonesFeedback, wsClient, connected, isMobile }: Props) {
   recordPerfRender('UsageFooter');
   const { t } = useTranslation();
 
@@ -203,6 +260,16 @@ function UsageFooterImpl({ usage, sessionName, sessionState, agentType, modelOve
   const monthlyCost = sessionCost > 0 ? getMonthlyCost() : 0;
   const inlineQuotaText = displayQuotaLabel;
   const liveStatusMode = liveStatus.visualMode;
+  const isLiveThinking = !isAgentless
+    && Boolean(liveStatusMode)
+    && liveStatusMode !== 'error'
+    && liveStatusMode !== 'stopping'
+    && liveStatusMode !== 'cancelled'
+    && liveStatusMode !== 'result'
+    && liveStatusMode !== 'waiting'
+    && liveStatus.sweep
+    && !activeToolCall
+    && Boolean(activeThinkingTs);
   const liveStatusText = useMemo(() => {
     if (isAgentless || !liveStatusMode) return null;
     if (liveStatusMode === 'error') {
@@ -231,7 +298,11 @@ function UsageFooterImpl({ usage, sessionName, sessionState, agentType, modelOve
     }
     if (liveStatus.sweep) {
       if (activeToolCall) return statusText || t('session.state_running');
-      if (activeThinkingTs) return t('chat.thinking_running', { sec: Math.max(0, Math.round(((now ?? Date.now()) - activeThinkingTs) / 1000)) });
+      if (activeThinkingTs) {
+        return now !== undefined
+          ? t('chat.thinking_running', { sec: Math.max(0, Math.round((now - activeThinkingTs) / 1000)) })
+          : t('transport_chat.streaming');
+      }
       // Transport activity details are daemon-internal liveness signals such as
       // `runtime_dispatch`, `act`, or `provider_compaction`. They are useful for
       // deciding whether the session is busy, but not meaningful user-facing
@@ -367,7 +438,11 @@ function UsageFooterImpl({ usage, sessionName, sessionState, agentType, modelOve
             {liveStatusMode === 'result' && <span class="session-live-status-emoji result">✅</span>}
             {liveStatusMode === 'error' && <span class="session-live-status-emoji error">⚠️</span>}
             {liveStatusMode === 'idle' && <span class="session-live-status-emoji sleep">💤</span>}
-            {showInlineStatusText && <span class="session-live-status-text">{liveStatusText}</span>}
+            {showInlineStatusText && (
+              isLiveThinking
+                ? <LiveThinkingStatusText activeThinkingTs={activeThinkingTs!} visible={visible !== false} nowOverride={now} />
+                : <span class="session-live-status-text">{liveStatusText}</span>
+            )}
           </span>
         )}
         <span style={{ marginLeft: 'auto', display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', justifyContent: 'flex-end' }}>
@@ -492,6 +567,7 @@ export const UsageFooter = memo(UsageFooterImpl, (prev, next) => (
   && prev.transportActivityDetail === next.transportActivityDetail
   && prev.sessionError === next.sessionError
   && prev.now === next.now
+  && prev.visible === next.visible
   && prev.runExecutionClonesBusy === next.runExecutionClonesBusy
   && prev.runExecutionClonesDisabled === next.runExecutionClonesDisabled
   && prev.runExecutionClonesTitle === next.runExecutionClonesTitle

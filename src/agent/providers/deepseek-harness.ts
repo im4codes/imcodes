@@ -20,7 +20,8 @@ import { ProviderStopConfirmation, preserveProviderStopProof } from '../provider
  */
 import { gateChildStream } from '../../util/event-loop-backpressure.js';
 import { mergeEnvWithoutAmbientHookCredential } from '../../../shared/hook-session-credential.js';
-import { spawn, type ChildProcess } from 'node:child_process';
+import { type ChildProcess } from 'node:child_process';
+import { spawnWithLinuxOomProtection } from '../../util/linux-oom-score.js';
 import {
   agentResourceOwner,
   bindAgentProcessResource,
@@ -654,7 +655,7 @@ export class DeepseekHarnessProvider implements TransportProvider {
     // provider does.
     const executable = resolveExecutableForSpawn(resolveDshBinary());
     const prepared = prepareSpawnCommand(executable, buildDshArgs(overlayPath), childEnv);
-    const child = spawn(prepared.command, prepared.args, {
+    const child = spawnWithLinuxOomProtection(prepared.command, prepared.args, {
       // Own process group and session on POSIX. A reparented descendant keeps
       // its PGID but loses its PPID, so after the agent parent dies this is the
       // only ownership token teardown still has. Without it the eight vitest

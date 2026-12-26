@@ -162,7 +162,10 @@ describe('Foldable & iPhone Duo responsive behavior', () => {
     expect(css).toContain('.layout-mobile-expanded .chat-view-wrap > .chat-main:has(> .task-pair-status-panel.is-mobile:not(.is-collapsed):not(.is-fullscreen):not(.is-overlay)) > .chat-pinned-last-sent');
     expect(css).toContain('.layout-mobile-expanded .chat-view-wrap > .chat-main:has(> .task-pair-status-panel.is-mobile:not(.is-collapsed):not(.is-fullscreen):not(.is-overlay)) > .chat-scroll-region > .chat-scroll-btn');
     // Narrow phone overlay scrim stays intact
-    expect(css).toContain('.mobile-sidebar-overlay.open { pointer-events: auto; background: rgba(0,0,0,0.5); }');
+    const overlayOpenRule = /^(\.mobile-sidebar-overlay\.open\s*\{[^}]*\})/m.exec(css)?.[1] ?? '';
+    expect(overlayOpenRule).toContain('pointer-events: auto;');
+    expect(overlayOpenRule).toContain('background: rgba(0,0,0,0.5);');
+    expect(overlayOpenRule).toContain('visibility: visible;');
     expect(css).toContain('.layout-mobile-expanded .mobile-server-menu-remote-grid');
     expect(css).toContain('@media (horizontal-viewport-segments: 2)');
     expect(css).toContain('viewport-segment-width 0 0');
@@ -170,7 +173,7 @@ describe('Foldable & iPhone Duo responsive behavior', () => {
 
   it('guards mobile sidebar toggle and supervision console mutual exclusion on expanded viewports in app.tsx', () => {
     const app = readFileSync(join(REPO_WEB_DIR, 'src/app.tsx'), 'utf8');
-    expect(app).toContain('const toggleMobileSidebar = useCallback(');
+    expect(app).toMatch(/const toggleMobileSidebar = (?:useCallback|useStableCallback)\(/);
     expect(app).toContain('if (next && isExpandedMobile && showSupervisionTaskConsole)');
     expect(app).toContain('onClick={toggleMobileSidebar}');
   });

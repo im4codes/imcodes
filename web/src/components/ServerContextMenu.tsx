@@ -19,6 +19,7 @@ interface Props {
   onRename?: () => void;
   onEditRemark?: () => void;
   onShare?: () => void;
+  onOpenSettings?: () => void;
   onUpgrade?: () => void;
   onUpgradeAll?: () => void;
   onDelete?: () => void;
@@ -37,6 +38,7 @@ export function ServerContextMenu({
   onRename,
   onEditRemark,
   onShare,
+  onOpenSettings,
   onUpgrade,
   onUpgradeAll,
   onDelete,
@@ -59,7 +61,9 @@ export function ServerContextMenu({
   }, [onClose]);
 
   // Clamp menu to viewport (accounts for optional items)
-  const hasOwnerActionsBeforeDelete = Boolean(onTogglePushMute || onRename || onEditRemark || onShare || onUpgrade || onUpgradeAll);
+  const hasOwnerActionsBeforeDelete = Boolean(
+    onTogglePushMute || onRename || onEditRemark || onShare || onOpenSettings || onUpgrade || onUpgradeAll,
+  );
   const estimatedWidth = onTogglePushMute ? 196 : 160;
   const estimatedHeight =
     40
@@ -68,6 +72,7 @@ export function ServerContextMenu({
     + (onRename ? 36 : 0)
     + (onEditRemark ? 36 : 0)
     + (onShare ? 36 : 0)
+    + (onOpenSettings ? 36 : 0)
     + (onUpgrade ? 36 : 0)
     + (onUpgradeAll ? 36 : 0)
     + (onDelete ? (hasOwnerActionsBeforeDelete ? 44 : 36) : 0);
@@ -132,6 +137,11 @@ export function ServerContextMenu({
       {onShare && (
         <button class="server-ctx-item" data-testid="server-ctx-share" onClick={() => { onClose(); onShare(); }}>
           {t('share.menu.shareTab')}
+        </button>
+      )}
+      {onOpenSettings && (
+        <button class="server-ctx-item" data-testid="server-ctx-settings" onClick={() => { onClose(); onOpenSettings(); }}>
+          {t('server.settings')}
         </button>
       )}
       {onUpgrade && (

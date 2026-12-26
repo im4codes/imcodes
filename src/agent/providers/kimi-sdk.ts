@@ -80,7 +80,8 @@ const AGY_EMITTED_TEXT_STEP_LIMIT = 512;
  */
 
 import { gateChildStream } from '../../util/event-loop-backpressure.js';
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { spawnWithLinuxOomProtection } from '../../util/linux-oom-score.js';
+import { type ChildProcessWithoutNullStreams } from 'node:child_process';
 import fs, { realpathSync, statSync } from 'node:fs';
 import { once } from 'node:events';
 import { homedir } from 'node:os';
@@ -2533,7 +2534,10 @@ export class KimiSdkProvider implements TransportProvider {
       // Emit and finalize completed non-subagent PLANNER_RESPONSE text steps immediately
       // while promptInFlight stays open across long tool loops, schedule timers, or steering.
       if ((state.promptInFlight || row.tool_calls?.length) && !hasSubagentToolCall
-        && !(state.promptInFlight && state.agyForeground?.suppressUnownedContinuationRow(row))) {
+        && !(state.promptInFlight && (
+          state.agyForeground?.suppressUnownedContinuationRow(row)
+          || (!claimedByForeground && !state.agyReactive && state.agyForeground?.authoritative && state.agyForeground.hasUnboundForegroundPrompt())
+        ))) {
         const preserveForegroundBuffer = Boolean(!claimedByForeground && state.agyReactive && state.promptInFlight);
         this.emitAgyTranscriptStepText(sessionId, state, row, preserveForegroundBuffer);
       }
@@ -3629,7 +3633,7 @@ export class KimiSdkProvider implements TransportProvider {
       applyHeadlessLinuxAgyAuthEnv(env);
     }
     const prepared = prepareSpawnCommand(resolved, acpArgs, env);
-    const child = spawn(prepared.command, prepared.args, {
+    const child = spawnWithLinuxOomProtection(prepared.command, prepared.args, {
       // Own process group and session on POSIX. A reparented descendant keeps
       // its PGID but loses its PPID, so after the agent parent dies this is the
       // only ownership token teardown still has. Without it the eight vitest

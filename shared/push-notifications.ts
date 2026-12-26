@@ -136,6 +136,7 @@ export const APNS_PUSH_TYPE_ALERT = 'alert' as const;
 export const APNS_PUSH_TYPE_BACKGROUND = 'background' as const;
 export const APNS_PUSH_TYPE_LIVE_ACTIVITY = 'liveactivity' as const;
 export const PUSH_RELAY_KIND_LIVE_ACTIVITY = 'liveactivity' as const;
+export const PUSH_RELAY_KIND_ASK_RESOLVED_SILENT = 'ask_resolved_silent' as const;
 export const LIVE_ACTIVITY_ATTRIBUTES_TYPE = 'IMCodesProLiveAttributes' as const;
 export const LIVE_ACTIVITY_STALE_SECONDS = 3600 as const;
 export const LIVE_ACTIVITY_END_DISMISSAL_SECONDS = 120 as const;

@@ -1,6 +1,3 @@
-import { readFile } from 'node:fs/promises';
-import { join } from 'node:path';
-import { resolveImcodesHome } from '../util/windows-daemon-lock.js';
 import { MCP_ERROR_REASONS, type MCPErrorReason } from '../../shared/memory-mcp-errors.js';
 import type { CloudDocsHttpCredentials } from './cloud-docs-mcp-client.js';
 import { loadDaemonCredential, type DaemonCredential } from './machine-mcp-deps.js';
@@ -33,34 +30,7 @@ export async function loadCloudDocsDaemonCredential(
   homeDir?: string,
   env: Record<string, string | undefined> = process.env,
 ): Promise<DaemonCredential | null> {
-  const explicitHome = homeDir?.trim() || env.IMCODES_HOME?.trim();
-  if (explicitHome) {
-    try {
-      const raw = await readFile(join(explicitHome, 'server.json'), 'utf8');
-      const parsed = JSON.parse(raw) as Partial<{ serverId: string; token: string; workerUrl: string; serverUrl: string }>;
-      const serverUrl = (parsed.workerUrl ?? parsed.serverUrl ?? '').trim();
-      const serverId = (parsed.serverId ?? '').trim();
-      const token = (parsed.token ?? '').trim();
-      if (!serverId || !token || !serverUrl) return null;
-      return { serverUrl, serverId, token };
-    } catch {
-      return null;
-    }
-  }
-  if (env === process.env) {
-    return loadDaemonCredential();
-  }
-  try {
-    const raw = await readFile(join(resolveImcodesHome(env), 'server.json'), 'utf8');
-    const parsed = JSON.parse(raw) as Partial<{ serverId: string; token: string; workerUrl: string; serverUrl: string }>;
-    const serverUrl = (parsed.workerUrl ?? parsed.serverUrl ?? '').trim();
-    const serverId = (parsed.serverId ?? '').trim();
-    const token = (parsed.token ?? '').trim();
-    if (!serverId || !token || !serverUrl) return null;
-    return { serverUrl, serverId, token };
-  } catch {
-    return null;
-  }
+  return loadDaemonCredential({ homeDir, env });
 }
 
 /**

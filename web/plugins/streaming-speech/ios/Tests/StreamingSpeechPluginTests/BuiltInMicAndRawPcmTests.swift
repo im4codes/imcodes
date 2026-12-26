@@ -512,22 +512,25 @@ final class BuiltInMicAndRawPcmTests: XCTestCase {
         XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 1), .none)
         XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 1), .none)
 
-        // Owner 1 begins capture: first 200ms exact zeros -> not yet >= 400ms.
+        // Owner 1 begins capture: first 400ms exact zeros -> not yet >= 600ms cold-start headroom.
         watchdog.beginCapture(owner: 1)
         XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 1), .none)
-        // Reaches 400ms (>= 6400 zero samples across >= 2 callbacks) -> attempt 1.
+        XCTAssertEqual(watchdog.observe(samples: negZero200ms, owner: 1), .none)
+        // Reaches 600ms (>= 9600 zero samples across >= 2 callbacks) -> attempt 1.
         XCTAssertEqual(watchdog.observe(samples: negZero200ms, owner: 1), .triggerRebuild(attempt: 1))
         // Duplicate callbacks while rebuild is in flight are coalesced.
         XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 1), .none)
         XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 1), .none)
 
-        // Complete attempt 1 -> next 400ms zeros triggers bounded attempt 2.
+        // Complete attempt 1 -> next 600ms zeros triggers bounded attempt 2.
         watchdog.finishRebuildAttempt(owner: 1, succeeded: true)
+        XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 1), .none)
         XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 1), .none)
         XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 1), .triggerRebuild(attempt: 2))
 
         // After maxRebuilds (2), further exact-zero callbacks are bounded and do not loop.
         watchdog.finishRebuildAttempt(owner: 1, succeeded: false)
+        XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 1), .none)
         XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 1), .none)
         XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 1), .none)
 
@@ -544,11 +547,14 @@ final class BuiltInMicAndRawPcmTests: XCTestCase {
         // Active route change re-arms zero-detection for the restarted tap without resetting attempt cap.
         watchdog.noteTapRestarted(owner: 2)
         XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 2), .none)
+        XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 2), .none)
         XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 2), .triggerRebuild(attempt: 1))
         watchdog.finishRebuildAttempt(owner: 2, succeeded: true)
         XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 2), .none)
+        XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 2), .none)
         XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 2), .triggerRebuild(attempt: 2))
         watchdog.finishRebuildAttempt(owner: 2, succeeded: true)
+        XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 2), .none)
         XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 2), .none)
         XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 2), .none)
 
@@ -562,6 +568,7 @@ final class BuiltInMicAndRawPcmTests: XCTestCase {
         watchdog.beginCapture(owner: 4)
         let subFloorNoise200ms: [Float] = Array(repeating: 0.0, count: 3198) + [1e-7, -5e-6]
         XCTAssertEqual(watchdog.observe(samples: subFloorNoise200ms, owner: 4), .none)
+        XCTAssertEqual(watchdog.observe(samples: subFloorNoise200ms, owner: 4), .none)
         XCTAssertEqual(watchdog.observe(samples: subFloorNoise200ms, owner: 4), .triggerRebuild(attempt: 1))
 
         // Raw PCM quantized-Int16 watchdog: single residual 1e-5 sample quantizes to Int16(0) so subsequent zeros STILL trigger bounded rebuilds,
@@ -572,11 +579,15 @@ final class BuiltInMicAndRawPcmTests: XCTestCase {
         let rawWatchdog = ZeroPcmTapWatchdog(requireNonZeroInt16Encoding: true)
         rawWatchdog.beginCapture(owner: 10)
         XCTAssertEqual(rawWatchdog.observe(samples: quietMicFloor, owner: 10), .none)
+        XCTAssertEqual(rawWatchdog.observe(samples: zero200ms, owner: 10), .none)
         XCTAssertEqual(rawWatchdog.observe(samples: zero200ms, owner: 10), .triggerRebuild(attempt: 1))
         rawWatchdog.finishRebuildAttempt(owner: 10, succeeded: true)
         XCTAssertEqual(rawWatchdog.observe(samples: zero200ms, owner: 10), .none)
+        XCTAssertEqual(rawWatchdog.observe(samples: zero200ms, owner: 10), .none)
         XCTAssertEqual(rawWatchdog.observe(samples: zero200ms, owner: 10), .triggerRebuild(attempt: 2))
         rawWatchdog.finishRebuildAttempt(owner: 10, succeeded: true)
+        XCTAssertEqual(rawWatchdog.observe(samples: zero200ms, owner: 10), .none)
+        XCTAssertEqual(rawWatchdog.observe(samples: zero200ms, owner: 10), .none)
         XCTAssertEqual(rawWatchdog.observe(samples: zero200ms, owner: 10), .none)
 
         rawWatchdog.beginCapture(owner: 11)
@@ -705,7 +716,8 @@ final class BuiltInMicAndRawPcmTests: XCTestCase {
             armTap()
             XCTAssertTrue(coord2.hasPendingTimerForTesting)
 
-            // Attempt 1 triggered by continuous zero callbacks (>= 6400 samples across 2 callbacks): old timer cancelled immediately
+            // Attempt 1 triggered by continuous zero callbacks (>= 9600 samples / 600ms across >= 2 callbacks): old timer cancelled immediately
+            XCTAssertEqual(coord2.observeTapSamples(zero200ms, owner: 202), .none)
             XCTAssertEqual(coord2.observeTapSamples(zero200ms, owner: 202), .none)
             XCTAssertEqual(coord2.observeTapSamples(subLsbResidual200ms, owner: 202), .triggerRebuild(attempt: 1))
             XCTAssertFalse(coord2.hasPendingTimerForTesting)
@@ -726,6 +738,7 @@ final class BuiltInMicAndRawPcmTests: XCTestCase {
             XCTAssertTrue(coord2.hasPendingTimerForTesting)
 
             // Attempt 2 triggered by continuous zeros on tap 2 -> cancels timer -> reinstall re-arms tap 3 timer
+            XCTAssertEqual(coord2.observeTapSamples(zero200ms, owner: 202), .none)
             XCTAssertEqual(coord2.observeTapSamples(zero200ms, owner: 202), .none)
             XCTAssertEqual(coord2.observeTapSamples(zero200ms, owner: 202), .triggerRebuild(attempt: 2))
             XCTAssertFalse(coord2.hasPendingTimerForTesting)
@@ -760,13 +773,16 @@ final class BuiltInMicAndRawPcmTests: XCTestCase {
             coord2b.beginCapture(owner: 203)
             coord2b.onTapInstalled(owner: 203) { _ in }
             XCTAssertEqual(coord2b.observeTapSamples(zero200ms, owner: 203), .none)
+            XCTAssertEqual(coord2b.observeTapSamples(zero200ms, owner: 203), .none)
             XCTAssertEqual(coord2b.observeTapSamples(zero200ms, owner: 203), .triggerRebuild(attempt: 1))
             coord2b.zeroWatchdog.finishRebuildAttempt(owner: 203, succeeded: true)
             coord2b.onTapInstalled(owner: 203) { _ in }
             XCTAssertEqual(coord2b.observeTapSamples(zero200ms, owner: 203), .none)
+            XCTAssertEqual(coord2b.observeTapSamples(zero200ms, owner: 203), .none)
             XCTAssertEqual(coord2b.observeTapSamples(zero200ms, owner: 203), .triggerRebuild(attempt: 2))
             coord2b.zeroWatchdog.finishRebuildAttempt(owner: 203, succeeded: true)
             coord2b.onTapInstalled(owner: 203) { _ in }
+            XCTAssertEqual(coord2b.observeTapSamples(zero200ms, owner: 203), .none)
             XCTAssertEqual(coord2b.observeTapSamples(zero200ms, owner: 203), .none)
             XCTAssertEqual(coord2b.observeTapSamples(zero200ms, owner: 203), .failExhausted(detail: "Microphone produced no audio"))
             XCTAssertFalse(coord2b.hasPendingTimerForTesting)
@@ -813,6 +829,249 @@ final class BuiltInMicAndRawPcmTests: XCTestCase {
         let stoppedOwner = stream.beginStopAdmission(flush: true)
         XCTAssertEqual(stoppedOwner, owner)
         XCTAssertFalse(stream.isActiveSession(owner: owner))
+    }
+
+    func testInternalCycleDeactivationSkipsNotifyOthersAndPreservesExternalDeactivationAndHeadroom() {
+        XCTAssertEqual(ZeroPcmTapWatchdog.defaultZeroSampleThreshold, 9_600)
+        XCTAssertGreaterThanOrEqual(RawPcmNoCallbackWatchdog.defaultTimeoutSeconds, 1.0)
+        XCTAssertGreaterThan(AudioSessionDeactivationCoordinator.defaultInternalCycleSettleSeconds, 0.0)
+        XCTAssertLessThanOrEqual(AudioSessionDeactivationCoordinator.defaultInternalCycleSettleSeconds, 0.2)
+
+        let queue = DispatchQueue(label: "StreamingSpeechPluginTests.internalCycleDeactivation")
+        var systemDeactivations = 0
+        var internalCycleDeactivations = 0
+        var shouldThrowBusy = false
+        let coordinator = AudioSessionDeactivationCoordinator(
+            queue: queue,
+            warmHoldTimeout: 12.0,
+            isBusyErrorCode: 560_030_580,
+            deactivateSystemSession: {
+                systemDeactivations += 1
+            },
+            deactivateInternalCycleSession: {
+                internalCycleDeactivations += 1
+                if shouldThrowBusy {
+                    throw NSError(domain: "AVAudioSessionErrorDomain", code: 560_030_580, userInfo: nil)
+                }
+            },
+            onInvalidateEngine: {},
+            hasInstalledTap: { false }
+        )
+
+        queue.sync {
+            coordinator.markActivated()
+            XCTAssertEqual(coordinator.deactivateInternalCycleAudioSession(), .deactivated)
+            XCTAssertEqual(internalCycleDeactivations, 1)
+            XCTAssertEqual(systemDeactivations, 0)
+            XCTAssertFalse(coordinator.audioSessionActive)
+            XCTAssertFalse(coordinator.deactivationNeedsConfirm)
+
+            coordinator.markActivated()
+            shouldThrowBusy = true
+            XCTAssertEqual(coordinator.deactivateInternalCycleAudioSession(), .deactivatedByBusy)
+            XCTAssertEqual(internalCycleDeactivations, 2)
+            XCTAssertEqual(systemDeactivations, 0)
+            XCTAssertFalse(coordinator.audioSessionActive)
+            XCTAssertFalse(coordinator.deactivationNeedsConfirm)
+
+            shouldThrowBusy = false
+            coordinator.markActivated()
+            XCTAssertEqual(coordinator.deactivateAudioSession(), .deactivated)
+            XCTAssertEqual(systemDeactivations, 1)
+            XCTAssertEqual(internalCycleDeactivations, 2)
+            XCTAssertFalse(coordinator.audioSessionActive)
+        }
+    }
+
+    func testInternalCycleSettleIsNonBlockingCancelsOnStopOrOwnerChangeAndActivatesOnce() {
+        let queue = DispatchQueue(label: "StreamingSpeechPluginTests.internalCycleSettle")
+        let settle = InternalCycleSettleCoordinator(queue: queue)
+
+        // 1. Normal uninterrupted settle activates exactly once without blocking intervening queue work.
+        var timeline: [String] = []
+        let settleExp = expectation(description: "normal settle activates once")
+        queue.sync {
+            settle.schedule(
+                owner: .rawPcm(1),
+                delaySeconds: 0.08,
+                isStillActive: { true },
+                onSettle: {
+                    timeline.append("activate_1")
+                    settleExp.fulfill()
+                }
+            )
+            XCTAssertTrue(settle.hasPendingSettle)
+        }
+        let immediateStopExp = expectation(description: "intervening queue task runs immediately before settle expires")
+        queue.async {
+            timeline.append("intervening")
+            immediateStopExp.fulfill()
+        }
+        wait(for: [immediateStopExp], timeout: 0.04)
+        wait(for: [settleExp], timeout: 1.0)
+        XCTAssertEqual(timeline, ["intervening", "activate_1"])
+
+        // 2. Cancelling (stop/background/new owner) during the settle window suppresses stale reactivation.
+        var staleActivations = 0
+        let cancelExp = expectation(description: "cancelled settle never activates")
+        queue.sync {
+            settle.schedule(
+                owner: .rawPcm(2),
+                delaySeconds: 0.06,
+                isStillActive: { true },
+                onSettle: { staleActivations += 1 }
+            )
+            queue.asyncAfter(deadline: .now() + 0.01) {
+                settle.cancel()
+            }
+            queue.asyncAfter(deadline: .now() + 0.12) {
+                cancelExp.fulfill()
+            }
+        }
+        wait(for: [cancelExp], timeout: 1.0)
+        XCTAssertEqual(staleActivations, 0)
+
+        // 3. Changing owner / isStillActive becoming false right before expiry also suppresses reactivation.
+        var ownerChangedActivations = 0
+        var active = true
+        let ownerExp = expectation(description: "inactive owner never activates")
+        queue.sync {
+            settle.schedule(
+                owner: .rawPcm(3),
+                delaySeconds: 0.05,
+                isStillActive: { active },
+                onSettle: { ownerChangedActivations += 1 }
+            )
+            active = false
+            queue.asyncAfter(deadline: .now() + 0.10) {
+                ownerExp.fulfill()
+            }
+        }
+        wait(for: [ownerExp], timeout: 1.0)
+        XCTAssertEqual(ownerChangedActivations, 0)
+
+        // 4. Same-owner route change, recover, and prewarm coalesce into the pending settle
+        //    without activating early or cancelling restoration; only one activation/tap install occurs.
+        var activations = 0
+        var tapInstalls = 0
+        let coalesceExp = expectation(description: "coalesced settle activates and installs tap exactly once")
+        queue.sync {
+            settle.schedule(
+                owner: .rawPcm(4),
+                delaySeconds: 0.08,
+                isStillActive: { true },
+                onSettle: {
+                    activations += 1
+                    tapInstalls += 1
+                    coalesceExp.fulfill()
+                }
+            )
+            XCTAssertTrue(settle.hasPendingSettle(for: .rawPcm(4)))
+            XCTAssertEqual(settle.handleEvent(.prewarm), .coalesceIntoPendingSettle)
+            XCTAssertEqual(settle.handleEvent(.routeChange(owner: .rawPcm(4))), .coalesceIntoPendingSettle)
+            XCTAssertEqual(settle.handleEvent(.recover(owner: .rawPcm(4))), .coalesceIntoPendingSettle)
+            XCTAssertEqual(settle.handleEvent(.routeChange(owner: .none)), .coalesceIntoPendingSettle)
+            XCTAssertTrue(settle.hasPendingSettle)
+            XCTAssertEqual(activations, 0)
+            XCTAssertEqual(tapInstalls, 0)
+        }
+        wait(for: [coalesceExp], timeout: 1.0)
+        XCTAssertEqual(activations, 1)
+        XCTAssertEqual(tapInstalls, 1)
+
+        // 5. Stop, background, or a superseding owner DO cancel the pending settle.
+        for cancelEvent in [
+            InternalCycleSettleEvent.stop,
+            .background,
+            .newOwner(.rawPcm(6)),
+            .routeChange(owner: .rawPcm(6)),
+        ] {
+            var unexpected = 0
+            let evExp = expectation(description: "cancelEvent \(cancelEvent) suppresses stale settle")
+            queue.sync {
+                settle.schedule(
+                    owner: .rawPcm(5),
+                    delaySeconds: 0.05,
+                    isStillActive: { true },
+                    onSettle: { unexpected += 1 }
+                )
+                XCTAssertEqual(settle.handleEvent(cancelEvent), .cancelAndProceed)
+                XCTAssertFalse(settle.hasPendingSettle)
+                queue.asyncAfter(deadline: .now() + 0.09) { evExp.fulfill() }
+            }
+            wait(for: [evExp], timeout: 1.0)
+            XCTAssertEqual(unexpected, 0, "event \(cancelEvent) must cancel settle")
+        }
+    }
+
+    func testTtsHandoffCancelReleasesInheritedSessionWithoutTouchingNewerTts() {
+        // TTS active (epoch 5) -> raw PCM start preempts without deactivate (epoch 7) ->
+        // user releases before startOnAudioQueue transitions .tts -> .rawPcm(0): must release!
+        XCTAssertTrue(
+            AudioCaptureTeardownPolicy.shouldStopCaptureAudioForRawPcm(
+                capturedRawPcmOwner: 0,
+                sessionOwner: .tts,
+                activeAsrTapOwner: nil,
+                activeRawPcmTapOwner: nil,
+                hasPendingRawPcmStart: false,
+                capturedMetricsEpoch: 7,
+                sessionHardwareEpoch: 5,
+                pendingTtsHandoffEpoch: 7
+            )
+        )
+        // Same for ASR start preempting TTS and cancelling before audioQueue runs.
+        XCTAssertTrue(
+            AudioCaptureTeardownPolicy.shouldStopCaptureAudioForAsr(
+                capturedAsrOwner: 0,
+                sessionOwner: .tts,
+                activeAsrTapOwner: nil,
+                activeRawPcmTapOwner: nil,
+                isRawPcmCaptureActive: false,
+                hasPendingRawPcmStart: false,
+                pendingTtsHandoffEpoch: 7,
+                capturedMetricsEpoch: 7,
+                sessionHardwareEpoch: 5
+            )
+        )
+        // If a newer TTS playback started (sessionHardwareEpoch=8 > capturedMetricsEpoch=7), MUST NOT release!
+        XCTAssertFalse(
+            AudioCaptureTeardownPolicy.shouldStopCaptureAudioForRawPcm(
+                capturedRawPcmOwner: 0,
+                sessionOwner: .tts,
+                activeAsrTapOwner: nil,
+                activeRawPcmTapOwner: nil,
+                hasPendingRawPcmStart: false,
+                capturedMetricsEpoch: 7,
+                sessionHardwareEpoch: 8,
+                pendingTtsHandoffEpoch: 0
+            )
+        )
+        // Even if pendingTtsHandoffEpoch were stale, a newer TTS epoch still blocks release.
+        XCTAssertFalse(
+            AudioCaptureTeardownPolicy.shouldStopCaptureAudioForRawPcm(
+                capturedRawPcmOwner: 0,
+                sessionOwner: .tts,
+                activeAsrTapOwner: nil,
+                activeRawPcmTapOwner: nil,
+                hasPendingRawPcmStart: false,
+                capturedMetricsEpoch: 7,
+                sessionHardwareEpoch: 8,
+                pendingTtsHandoffEpoch: 7
+            )
+        )
+        // If there is no pending TTS handoff (ordinary stop while TTS plays), MUST NOT release!
+        XCTAssertFalse(
+            AudioCaptureTeardownPolicy.shouldStopCaptureAudioForRawPcm(
+                capturedRawPcmOwner: 0,
+                sessionOwner: .tts,
+                activeAsrTapOwner: nil,
+                activeRawPcmTapOwner: nil,
+                hasPendingRawPcmStart: false,
+                capturedMetricsEpoch: 7,
+                sessionHardwareEpoch: 5,
+                pendingTtsHandoffEpoch: 0
+            )
+        )
     }
 
     func testZeroPcmRebuildCoordinatorPreservesOwnershipAcrossAttempt1AndAttempt2ForRawPcmAndAsr() {

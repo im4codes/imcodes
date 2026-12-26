@@ -27,6 +27,10 @@ import {
   type LiveCompanionConnectionEntry,
 } from '../security/companion-ws.js';
 import { findInactiveUsers, loadUserSessionValidAfters } from '../security/user-status.js';
+import {
+  invalidateMachineAdmissionCache,
+  invalidateMachineAdmissionCacheAndNotify,
+} from '../share/machine-admission-cache.js';
 import logger from '../util/logger.js';
 import { WsBridge } from './bridge.js';
 import { globalTaskHub } from '../services/global-task-hub.js';
@@ -351,6 +355,10 @@ export async function revokeAccountEverywhere(
   if (!userId) return;
   bumpAccountRevocationPodEpoch();
   if (options.kind === 'disable' || options.kind === 'delete') {
+    await invalidateMachineAdmissionCacheAndNotify(db, {
+      userId,
+      reason: options.kind === 'delete' ? 'account_deleted' : 'account_disabled',
+    }, { skipDbEpochBump: options.notifyPg === false });
     if (
       typeof getLoadedEnterpriseServerPlugin()?.composeEffectiveUserIdentity === 'function'
       && hasOnlineFullDaemonForUser(userId)
@@ -566,6 +574,7 @@ export async function closeConnectionsOfInactiveUsers(
 export function handleAccountNotifyPayload(db: Database, payloadRaw?: string): void {
   bumpAccountRevocationPodEpoch();
   if (!payloadRaw) {
+    invalidateMachineAdmissionCache(db, { all: true, reason: 'account_notify_empty' });
     void closeConnectionsOfInactiveUsers(db).catch(() => {});
     return;
   }
@@ -601,6 +610,10 @@ export function handleAccountNotifyPayload(db: Database, payloadRaw?: string): v
       return;
     }
     if (parsed.kind === 'disable' || parsed.kind === 'delete') {
+      invalidateMachineAdmissionCache(db, {
+        userId,
+        reason: parsed.kind === 'delete' ? 'account_deleted' : 'account_disabled',
+      });
       if (
         typeof getLoadedEnterpriseServerPlugin()?.composeEffectiveUserIdentity !== 'function'
         || !hasOnlineFullDaemonForUser(userId)

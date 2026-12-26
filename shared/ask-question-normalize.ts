@@ -1,3 +1,5 @@
+import { isCodexAsyncQuestionId } from './codex-user-input.js';
+
 export const ASK_QUESTION_TOOL_NAMES = ['AskUserQuestion', 'ask_question'] as const;
 
 const ASK_QUESTION_ALIAS_NAMES = new Set([
@@ -859,4 +861,13 @@ export function isCompletedNativeAskToolResultPayload(
     return false;
   }
   return true;
+}
+
+/**
+ * Determine whether an event represents a non-blocking (async) ask question
+ * that must not be dismissed by ordinary chat replies.
+ */
+export function isNonBlockingAskQuestion(event: { type: string; payload?: Record<string, unknown> }): boolean {
+  return event.type === 'ask.question'
+    && (event.payload?.nonBlocking === true || isCodexAsyncQuestionId(event.payload?.toolUseId));
 }

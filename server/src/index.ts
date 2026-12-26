@@ -96,6 +96,10 @@ import { randomHex, hashPassword, verifyPassword, encryptSecret, decryptSecret }
 import { validatePasswordComplexity } from '../../shared/password-rules.js';
 import { checkAuthLockout, recordAuthFailure } from './security/lockout.js';
 import { cleanupAuditLog } from './security/audit.js';
+import {
+  MACHINE_EXEC_AUDIT_SHUTDOWN_TIMEOUT_MS,
+  shutdownMachineExecAuditAndDatabase,
+} from './security/machine-exec-audit.js';
 import { getEmailConfigStatus, sendEmail } from './services/email.js';
 import {
   authRoutes,
@@ -218,6 +222,7 @@ import { evaluateUserAccess, loadUserAccess, nextSessionValidAfter } from './sec
 import {
   requireAuth,
   resolveAuth,
+  resolveAuthCached,
   resolveServerWebSocketAccess,
   isAllowedDocCollaboratorRoute,
   DOC_COLLABORATOR_SCOPE_REFUSAL,
@@ -427,6 +432,42 @@ export interface StaticAssetCacheOptions {
  * Resolve a URL pathname safely inside `rootDir`, returning `null` for malformed
  * encodings, NUL bytes, backslashes, `..` segments, or paths escaping `rootDir`.
  */
+/**
+ * Extract the unnormalized pathname from Node's raw `incoming.url` without passing it through
+ * WHATWG `new URL()`, which would silently fold dot segments (`..`) before traversal checks.
+ */
+function extractRawRequestPathname(rawUrl: string | undefined | null): string | null {
+  if (!rawUrl) return null;
+  const noQuery = rawUrl.split(/[?#]/, 1)[0] ?? '';
+  if (!noQuery) return null;
+  if (/^https?:\/\//i.test(noQuery)) {
+    const slashIdx = noQuery.indexOf('/', noQuery.indexOf('://') + 3);
+    return slashIdx === -1 ? '/' : noQuery.slice(slashIdx);
+  }
+  return noQuery;
+}
+
+function escapeHtmlAttr(value: string): string {
+  return value.replace(/[&"<>]/g, (ch) => {
+    switch (ch) {
+      case '&': return '&amp;';
+      case '"': return '&quot;';
+      case '<': return '&lt;';
+      case '>': return '&gt;';
+      default: return ch;
+    }
+  });
+}
+
+function injectBaseHrefIfMissing(htmlText: string, baseHref: string): string {
+  if (/<base\b/i.test(htmlText)) return htmlText;
+  const tag = `<base href="${escapeHtmlAttr(baseHref)}">`;
+  if (/<head\b[^>]*>/i.test(htmlText)) {
+    return htmlText.replace(/<head\b[^>]*>/i, (m) => `${m}\n${tag}`);
+  }
+  return `${tag}\n${htmlText}`;
+}
+
 export function resolveSafeAssetPath(rootDir: string, reqPath: string): string | null {
   let decoded: string;
   try {
@@ -920,7 +961,13 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
   // Verify explicit daemon credentials even on public/account-only or unknown
   // routes, before CORS can short-circuit OPTIONS. resolveAuth keeps the established cookie-first user-login flow.
   app.use('/api/*', async (c, next) => {
-    if (c.req.header(SERVER_ID_HEADER)) await resolveAuth(c);
+    if (c.req.header(SERVER_ID_HEADER)) {
+      if (c.req.path === '/api/machine/exec' || c.req.path.startsWith('/api/machine/exec/')) {
+        await resolveAuthCached(c);
+      } else {
+        await resolveAuth(c);
+      }
+    }
     await next();
   });
 
@@ -1249,6 +1296,12 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
     if (url.searchParams.has('native_callback') || url.searchParams.has('desktop_callback')) return next();
     if (url.pathname === '/api/auth/passkey/native' || url.pathname.startsWith('/api/downloads/')) return next();
 
+    const rawIncomingUrl = (c.env as { incoming?: { url?: string } } | undefined)?.incoming?.url;
+    const rawReqPath = extractRawRequestPathname(rawIncomingUrl);
+    if (rawReqPath && !resolveSafeAssetPath(LANDING_DIST, rawReqPath)) {
+      return c.text('Not found', 404);
+    }
+
     const reqPath = url.pathname;
     const filePath = resolveSafeAssetPath(LANDING_DIST, reqPath);
     if (!filePath) return c.text('Not found', 404);
@@ -1258,6 +1311,35 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
       extraHeaders: { ...SECURITY_HEADERS },
     });
     if (direct) return direct;
+
+    // Resolve subdirectory index.html (e.g. /guide and /guide/ -> landing/guide/index.html)
+    const trimmedPath = reqPath.replace(/\/+$/, '');
+    const normalizedTrimmed = trimmedPath.replace(/^\/+/, '');
+    if (normalizedTrimmed) {
+      const dirIndexPath = resolveSafeAssetPath(LANDING_DIST, `/${normalizedTrimmed}/index.html`);
+      if (dirIndexPath) {
+        const canonicalBase = `/${normalizedTrimmed}/`;
+        if (reqPath !== canonicalBase) {
+          const lookup = await staticCache.resolve(dirIndexPath, { immutable: false });
+          if (lookup && lookup.kind === 'cached') {
+            const body = injectBaseHrefIfMissing(lookup.entry.body.toString('utf8'), canonicalBase);
+            return new Response(body, {
+              status: 200,
+              headers: {
+                'Content-Type': STATIC_MIME_TYPES['html'],
+                'Cache-Control': 'no-cache',
+                ...SECURITY_HEADERS,
+              },
+            });
+          }
+        }
+        const dirIndex = await serveStaticFromCache(c, staticCache, dirIndexPath, {
+          immutable: false,
+          extraHeaders: { ...SECURITY_HEADERS },
+        });
+        if (dirIndex) return dirIndex;
+      }
+    }
 
     const fallback = await serveStaticFromCache(c, staticCache, join(LANDING_DIST, 'index.html'), {
       immutable: false,
@@ -1271,6 +1353,12 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
     const reqPath = new URL(c.req.url).pathname;
     if (reqPath.startsWith('/api/') || reqPath.startsWith('/webhook/')) {
       return c.json({ error: 'not_found' }, 404);
+    }
+
+    const rawIncomingUrl = (c.env as { incoming?: { url?: string } } | undefined)?.incoming?.url;
+    const rawReqPath = extractRawRequestPathname(rawIncomingUrl);
+    if (rawReqPath && !resolveSafeAssetPath(webDist, rawReqPath)) {
+      return c.text('Not found', 404);
     }
 
     const filePath = resolveSafeAssetPath(webDist, reqPath);
@@ -2471,11 +2559,10 @@ async function main() {
       wopiHttpServer: wopiHttpServer as unknown as DrainableHttpServer | null,
       wss,
     });
-    try {
-      await db.close();
-    } catch (err) {
-      logger.warn({ err }, 'Database shutdown failed (non-fatal)');
-    }
+    await shutdownMachineExecAuditAndDatabase(db, {
+      auditTimeoutMs: MACHINE_EXEC_AUDIT_SHUTDOWN_TIMEOUT_MS,
+      dbCloseTimeoutMs: MACHINE_EXEC_AUDIT_SHUTDOWN_TIMEOUT_MS,
+    });
     process.exit(0);
   };
   process.once('SIGTERM', () => void shutdown('SIGTERM'));

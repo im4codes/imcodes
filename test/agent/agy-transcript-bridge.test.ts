@@ -1,13 +1,45 @@
-import {afterEach,describe,expect,it,vi} from 'vitest';
+import {afterAll,afterEach,describe,expect,it,vi} from 'vitest';
 import {mkdtemp,mkdir,writeFile,appendFile,rename,rm,unlink} from 'node:fs/promises';import {tmpdir} from 'node:os';import path from 'node:path';
 const streamGate=vi.hoisted(()=>({pauseNext:false,entered:false,release:undefined as undefined|(()=>void),reads:0}));
+const statGate=vi.hoisted(()=>({
+  pauseNext:false,
+  pauseAfterActual:false,
+  entered:false,
+  release:undefined as undefined|(()=>void),
+  calls:0,
+}));
+vi.mock('node:fs/promises',async original=>{
+  const actual=await original<typeof import('node:fs/promises')>();
+  return {
+    ...actual,
+    stat:(async(...args:Parameters<typeof actual.stat>)=>{
+      statGate.calls++;
+      if(statGate.pauseAfterActual){
+        statGate.pauseAfterActual=false;
+        const result=await actual.stat(...args);
+        statGate.entered=true;
+        await new Promise<void>(resolve=>{statGate.release=resolve;});
+        return result;
+      }
+      if(statGate.pauseNext){
+        statGate.pauseNext=false;
+        statGate.entered=true;
+        await new Promise<void>(resolve=>{statGate.release=resolve;});
+      }
+      return actual.stat(...args);
+    }) as typeof actual.stat,
+  };
+});
 const watchGate=vi.hoisted(()=>({
+  hostPlatform:process.platform,
   dropDirectoryEvents:false,
   dropFileEvents:false,
   fileWatchCount:0,
   fileWatcherCloses:0,
   dirWatchCount:0,
+  realDirWatchCount:0,
   dirWatcherCloses:0,
+  dirWatchOpts:[] as Array<{filename:string;opts:unknown}>,
   lastFileWatchOpts:undefined as unknown,
   lastFileWatchCb:undefined as undefined|((eventType:'rename'|'change',changedFile:string|Buffer|null)=>void),
 }));
@@ -24,6 +56,24 @@ vi.mock('node:fs',async original=>{
         watchGate.lastFileWatchOpts=opts;
       }else{
         watchGate.dirWatchCount++;
+        watchGate.dirWatchOpts.push({filename:String(filename),opts});
+      }
+      if(!isTranscriptFile&&process.platform!==watchGate.hostPlatform){
+        // Never allocate real host directory watchers (e.g., macOS FSEvents) when simulating another platform.
+        let closed=false;
+        const fakeWatcher={
+          on:()=>fakeWatcher,
+          close:()=>{
+            if(!closed){
+              closed=true;
+              watchGate.dirWatcherCloses++;
+            }
+          },
+        };
+        return fakeWatcher as unknown as ReturnType<typeof actual.watch>;
+      }
+      if(!isTranscriptFile){
+        watchGate.realDirWatchCount++;
       }
       const wrapped=cb
         ?(eventType:'rename'|'change',changedFile:string|Buffer|null)=>{
@@ -63,9 +113,10 @@ vi.mock('node:fs',async original=>{
     },
   };
 });
-import {AgyTranscriptBridge,agyTranscriptFile} from '../../src/agent/agy-transcript-bridge.js';
+import {AgyTranscriptBridge,agyTranscriptFile,extractAgyInteractiveAnswerPayload,isAgyAskQuestionGenericAnswerRow} from '../../src/agent/agy-transcript-bridge.js';
 const roots:string[]=[],bridges:AgyTranscriptBridge[]=[];
-afterEach(async()=>{watchGate.dropDirectoryEvents=false;watchGate.dropFileEvents=false;streamGate.pauseNext=false;streamGate.entered=false;streamGate.release?.();streamGate.release=undefined;for(const b of bridges.splice(0))b.close();for(const p of roots.splice(0))await rm(p,{recursive:true,force:true});});
+afterEach(async()=>{watchGate.dropDirectoryEvents=false;watchGate.dropFileEvents=false;watchGate.dirWatchOpts.length=0;statGate.pauseNext=false;statGate.pauseAfterActual=false;statGate.entered=false;statGate.release?.();statGate.release=undefined;statGate.calls=0;streamGate.pauseNext=false;streamGate.entered=false;streamGate.release?.();streamGate.release=undefined;for(const b of bridges.splice(0))b.close();for(const p of roots.splice(0))await rm(p,{recursive:true,force:true});});
+afterAll(()=>{if(watchGate.hostPlatform==='darwin')expect(watchGate.realDirWatchCount).toBe(0);});
 const row=(step_index:number,content='reply',status='DONE')=>JSON.stringify({step_index,type:'PLANNER_RESPONSE',status,content})+'\n';
 const waitOpts={timeout:5000,interval:50};
 describe('AG native transcript event bridge',()=>{
@@ -348,6 +399,289 @@ describe('AG native transcript event bridge',()=>{
    watchGate.lastFileWatchCb!('rename',path.basename(file));
    expect(watchGate.fileWatcherCloses-baseFileCloses).toBe(3);
    expect(watchGate.fileWatchCount-baseFileWatches).toBe(3);
+ });
+
+ it('delivers newly completed out-of-order ask_question GENERIC(DONE) rows exactly once across appends and rotations while keeping other out-of-order rows dropped',async()=>{
+   const home=await mkdtemp(path.join(tmpdir(),'imcodes-ag-ask-ooo-'));roots.push(home);
+   const file=agyTranscriptFile(home,'ask-out-of-order')!;await mkdir(path.dirname(file),{recursive:true});
+   const askGeneric=(step_index:number,body:string,status='DONE')=>JSON.stringify({
+     step_index,
+     type:'GENERIC',
+     source:'MODEL',
+     status,
+     content:`Created At: 2026-12-25T20:51:45+08:00\nCompleted At: 2026-12-25T20:53:09+08:00\nDuration: 1m24s\n${body}`,
+   })+'\n';
+   const historicalAsk=askGeneric(100,'A1: Answer to your earlier question(s):\nOld?\n\nYes');
+   await writeFile(file,historicalAsk+row(7870,'Ask?'));
+
+   const cb=vi.fn(),b=new AgyTranscriptBridge(file,cb);bridges.push(b);
+   await b.start(false);
+   expect(cb).not.toHaveBeenCalled();
+
+   // Intervening USER_INPUT advances lastStep to 7872.
+   await appendFile(file,JSON.stringify({step_index:7872,type:'USER_INPUT',source:'USER_EXPLICIT',status:'DONE',content:'<USER_REQUEST>\nnotification\n</USER_REQUEST>'})+'\n');
+   await b.flush();
+   expect(cb.mock.calls.map(([r])=>r.step_index)).toEqual([7872]);
+
+   // Stale out-of-order non-ask rows and non-DONE ask rows must remain dropped.
+   await appendFile(file,[
+     row(7869,'stale planner'),
+     JSON.stringify({step_index:7871,type:'GENERIC',source:'MODEL',status:'RUNNING',content:'Created At: 2026-12-25T20:51:45+08:00\nCompleted At: 2026-12-25T20:53:09+08:00\nDuration: 1m24s\nA1: pending'}),
+     JSON.stringify({step_index:7871,type:'GENERIC',source:'MODEL',status:'DONE',content:'Command exited with code 0\nA1: fake'}),
+     askGeneric(7871,'A1: Answer to your earlier question(s):\nChoose?\n\nOption A','ERROR'),
+   ].join('\n')+'\n');
+   await b.flush();
+   expect(cb.mock.calls.map(([r])=>r.step_index)).toEqual([7872]);
+
+   // Newly completed ask_question GENERIC(DONE) with step_index < lastStep (7871 < 7872)
+   // MUST be delivered once with its live byteOffset without regressing lastStep.
+   const liveAsk=askGeneric(7871,'A1: Answer to your earlier question(s):\nChoose?\n\nOption A');
+   await appendFile(file,liveAsk);
+   await b.flush();
+   expect(cb).toHaveBeenCalledTimes(2);
+   expect(cb.mock.calls[1][0]).toMatchObject({step_index:7871,type:'GENERIC',status:'DONE'});
+   expect(cb.mock.calls[1][1].byteOffset).toBeGreaterThan(cb.mock.calls[0][1].byteOffset);
+
+   // Duplicate liveAsk and historicalAsk on atomic rotation must NOT replay.
+   await appendFile(file,liveAsk);
+   await b.flush();
+   expect(cb).toHaveBeenCalledTimes(2);
+
+   await rename(file,file+'.old');
+   await writeFile(file,historicalAsk+row(7870,'Ask?')+liveAsk+JSON.stringify({step_index:7872,type:'USER_INPUT',source:'USER_EXPLICIT',status:'DONE',content:'<USER_REQUEST>\nnotification\n</USER_REQUEST>'})+'\n'+row(7873,'final'));
+   await b.flush();
+   expect(cb.mock.calls.map(([r])=>r.step_index)).toEqual([7872,7871,7873]);
+
+   // Also verify atomic rename delivering a brand-new out-of-order 7874 before higher 7875.
+   await appendFile(file,row(7875,'higher'));
+   await b.flush();
+   const newAsk=askGeneric(7874,'A1: Answer to your earlier question(s):\nSecond?\n\nOption B');
+   await rename(file,file+'.old2');
+   await writeFile(file,historicalAsk+row(7870,'Ask?')+liveAsk+newAsk+row(7875,'higher'));
+   await b.flush();
+   expect(cb.mock.calls.map(([r])=>r.step_index)).toEqual([7872,7871,7873,7875,7874]);
+
+   // Direct parser contract checks (including Incident #1 middle-truncated & non-MODEL rejection).
+   expect(extractAgyInteractiveAnswerPayload({step_index:1,type:'GENERIC',source:'MODEL',status:'DONE',content:'Created At: t1\nCompleted At: t2\nDuration: 3s\nA1: first\nline 2\nA2: second'})?.sections).toEqual(['first\nline 2','second']);
+   expect(extractAgyInteractiveAnswerPayload({step_index:1,type:'GENERIC',source:'MODEL',status:'DONE',content:"Created At: t1\nCompleted At: t2\nThe tool's output was truncated due to being too long. You can find the full output in a file at file:///tmp/out.txt\n\nHere is a preview with the middle of the output truncated:\nDuration: 23m16s\nA1: head content\n<truncated 1200 of 1800 bytes from the middle of the output>\ntail answer"})).toMatchObject({
+     middleTruncated:true,
+     prefix:'head content',
+     suffix:'tail answer',
+   });
+   expect(extractAgyInteractiveAnswerPayload({step_index:1,type:'GENERIC',source:'MODEL',status:'DONE',content:'Command exited with code 0\nA1: spoof'})).toBeUndefined();
+   expect(extractAgyInteractiveAnswerPayload({step_index:1,type:'GENERIC',source:'SYSTEM',status:'DONE',content:'Created At: t1\nCompleted At: t2\nDuration: 3s\nA1: ok'})).toBeUndefined();
+   expect(isAgyAskQuestionGenericAnswerRow({step_index:1,type:'GENERIC',source:'MODEL',status:'DONE',content:'Created At: t1\nCompleted At: t2\nDuration: 3s\nA1: ok'})).toBe(true);
+   expect(isAgyAskQuestionGenericAnswerRow({step_index:1,type:'GENERIC',source:'MODEL',status:'ERROR',content:'Created At: t1\nCompleted At: t2\nDuration: 3s\nA1: ok'})).toBe(false);
+ });
+
+ it('skips all fs.watch(dir) calls on Darwin (relying on file kqueue + rotation stat probe with zero close/rebind races), uses non-recursive on Linux, and recurses only for win32 ancestors',async()=>{
+   const origPlatformDesc=Object.getOwnPropertyDescriptor(process,'platform')!;
+   const withPlatform=async<T>(platform:NodeJS.Platform,fn:()=>Promise<T>):Promise<T>=>{
+     Object.defineProperty(process,'platform',{...origPlatformDesc,value:platform});
+     try{return await fn();}
+     finally{Object.defineProperty(process,'platform',origPlatformDesc);}
+   };
+
+   // 1. Darwin with existing target directory (dir === target):
+   //    - ZERO fs.watch(dir) calls (and ZERO real host dir watches)
+   //    - Binds fs.watch(file, { persistent: false })
+   //    - Same-inode append with file events silenced proves probe does NOT call schedule/read/deliver on unchanged (dev, ino),
+   //      and explicit file callback delivers it exactly once
+   //    - File rotation (new inode) with file events silenced IS detected by the probe and rebinds cleanly
+   //    - Stale in-flight stat holding the OLD inode result resolving after close()+inode-replace+resume()
+   //      (and after close()) never schedules or closes the new watcher
+   await withPlatform('darwin',async()=>{
+     const home=await mkdtemp(path.join(tmpdir(),'imcodes-ag-darwin-exact-'));roots.push(home);
+     const file=agyTranscriptFile(home,'exact-darwin')!;
+     const targetDir=path.dirname(file);
+     await mkdir(targetDir,{recursive:true});
+     await writeFile(file,row(0,'init'));
+     const baseDirOpts=watchGate.dirWatchOpts.length;
+     const baseRealDirWatches=watchGate.realDirWatchCount;
+     const baseFileWatches=watchGate.fileWatchCount;
+     const baseFileCloses=watchGate.fileWatcherCloses;
+
+     const cb=vi.fn(),b=new AgyTranscriptBridge(file,cb);bridges.push(b);
+     await b.start(false);
+     expect(watchGate.dirWatchOpts.slice(baseDirOpts)).toEqual([]);
+     expect(watchGate.realDirWatchCount).toBe(baseRealDirWatches);
+     expect(watchGate.fileWatchCount-baseFileWatches).toBe(1);
+     expect(watchGate.lastFileWatchOpts).toEqual({persistent:false});
+
+     // Same-inode append while file events are silent: probe must run >=2 times without calling schedule(), read(), or delivering.
+     const scheduleSpy=vi.spyOn(b as any,'schedule');
+     const readSpy=vi.spyOn(b as any,'read');
+     try{
+       watchGate.dropFileEvents=true;
+       await appendFile(file,row(1,'same-inode-silent'));
+       const statsBeforeProbe=statGate.calls;
+       await vi.waitFor(()=>expect(statGate.calls).toBeGreaterThanOrEqual(statsBeforeProbe+2),waitOpts);
+       expect(scheduleSpy).not.toHaveBeenCalled();
+       expect(readSpy).not.toHaveBeenCalled();
+       expect(watchGate.fileWatcherCloses-baseFileCloses).toBe(0);
+       expect(cb).not.toHaveBeenCalled();
+
+       // Firing the current kqueue file callback delivers the same-inode append exactly once.
+       watchGate.lastFileWatchCb!('change',path.basename(file));
+       await vi.waitFor(()=>expect(cb).toHaveBeenCalledTimes(1),waitOpts);
+       expect(cb.mock.calls[0][0]).toMatchObject({step_index:1,content:'same-inode-silent'});
+       expect(readSpy).toHaveBeenCalledTimes(1);
+
+       // File rotation (new inode) with file events silent is detected by Darwin's stat probe and rebinds.
+       await rename(file,file+'.rotated');
+       await writeFile(file,row(0,'init')+row(1,'same-inode-silent')+row(2,'darwin-file-rotated'));
+       await vi.waitFor(()=>expect(cb).toHaveBeenCalledTimes(2),waitOpts);
+       expect(cb.mock.calls[1][0]).toMatchObject({step_index:2,content:'darwin-file-rotated'});
+       expect(watchGate.fileWatcherCloses-baseFileCloses).toBeGreaterThanOrEqual(1);
+       expect(watchGate.fileWatchCount-baseFileWatches).toBe(2);
+
+       // Subsequent append arrives purely via the rebound file kqueue watcher.
+       watchGate.dropFileEvents=false;
+       await appendFile(file,row(3,'darwin-post-rot-append'));
+       await vi.waitFor(()=>expect(cb).toHaveBeenCalledTimes(3),waitOpts);
+       expect(cb.mock.calls[2][0]).toMatchObject({step_index:3,content:'darwin-post-rot-append'});
+
+       // Race test: capture the OLD inode inside actual.stat(), pause before returning,
+       // close(), replace the file with a NEW inode, resume() (binding a new watcher),
+       // then release the stale OLD-inode stat -> must NOT schedule or close the new watcher.
+       statGate.pauseAfterActual=true;statGate.entered=false;statGate.release=undefined;
+       await vi.waitFor(()=>expect(statGate.entered).toBe(true),waitOpts);
+       b.close();
+       await rename(file,file+'.race-old');
+       await writeFile(file,row(0,'init')+row(1,'same-inode-silent')+row(2,'darwin-file-rotated')+row(3,'darwin-post-rot-append')+row(4,'new-inode-after-resume'));
+       await b.resume();
+       expect(cb).toHaveBeenCalledTimes(4);
+       expect(cb.mock.calls[3][0]).toMatchObject({step_index:4,content:'new-inode-after-resume'});
+       const watchesAfterResume=watchGate.fileWatchCount;
+       const closesAfterResume=watchGate.fileWatcherCloses;
+       scheduleSpy.mockClear();
+       statGate.release?.();
+       await new Promise(r=>setTimeout(r,80));
+       expect(watchGate.fileWatcherCloses).toBe(closesAfterResume);
+       expect(watchGate.fileWatchCount).toBe(watchesAfterResume);
+       expect(scheduleSpy).not.toHaveBeenCalled();
+       expect(cb).toHaveBeenCalledTimes(4);
+       expect(watchGate.dirWatchOpts.slice(baseDirOpts)).toEqual([]);
+       expect(watchGate.realDirWatchCount).toBe(baseRealDirWatches);
+
+       // Post-close race: stale OLD-inode stat resolving after close() never schedules a timer.
+       statGate.pauseAfterActual=true;statGate.entered=false;statGate.release=undefined;
+       await vi.waitFor(()=>expect(statGate.entered).toBe(true),waitOpts);
+       b.close();
+       const closesAfterFinalClose=watchGate.fileWatcherCloses;
+       scheduleSpy.mockClear();
+       statGate.release?.();
+       await new Promise(r=>setTimeout(r,80));
+       expect(scheduleSpy).not.toHaveBeenCalled();
+       expect((b as any).timer).toBeUndefined();
+       expect(watchGate.fileWatcherCloses).toBe(closesAfterFinalClose);
+       expect(watchGate.fileWatcherCloses-baseFileCloses).toBe(watchGate.fileWatchCount-baseFileWatches);
+     }finally{
+       watchGate.dropFileEvents=false;
+       scheduleSpy.mockRestore();
+       readSpy.mockRestore();
+     }
+   });
+
+   // 2. Darwin with missing multi-level ancestors (dir !== target):
+   //    - ZERO fs.watch(dir) calls at every stage
+   //    - Discovers nested creation, appends, and parent-directory rotation even when file events are silent
+   await withPlatform('darwin',async()=>{
+     const home=await mkdtemp(path.join(tmpdir(),'imcodes-ag-darwin-ancestor-'));roots.push(home);
+     const file=agyTranscriptFile(home,'darwin-nested')!;
+     const targetDir=path.dirname(file);
+     const baseDirOpts=watchGate.dirWatchOpts.length;
+     const baseFileWatches=watchGate.fileWatchCount;
+     const baseFileCloses=watchGate.fileWatcherCloses;
+
+     const cb=vi.fn(),b=new AgyTranscriptBridge(file,cb);bridges.push(b);
+     await b.start(false);
+     expect(watchGate.dirWatchOpts.slice(baseDirOpts)).toEqual([]);
+
+     await mkdir(targetDir,{recursive:true});
+     await writeFile(file,row(0,'nested-created'));
+     await vi.waitFor(()=>expect(cb).toHaveBeenCalledTimes(1),waitOpts);
+     expect(cb.mock.calls[0][0]).toMatchObject({step_index:0,content:'nested-created'});
+     expect(watchGate.fileWatchCount-baseFileWatches).toBe(1);
+
+     // Parent-directory rotation with file events dropped proves the Darwin stat probe detects (dev, ino) change.
+     watchGate.dropFileEvents=true;
+     await rename(targetDir,targetDir+'.old');
+     await mkdir(targetDir);
+     await writeFile(file,row(1,'after-dir-rotation'));
+     await vi.waitFor(()=>expect(cb).toHaveBeenCalledTimes(2),waitOpts);
+     expect(cb.mock.calls[1][0]).toMatchObject({step_index:1,content:'after-dir-rotation'});
+     expect(watchGate.fileWatcherCloses-baseFileCloses).toBeGreaterThanOrEqual(1);
+     expect(watchGate.fileWatchCount-baseFileWatches).toBe(2);
+     expect(watchGate.dirWatchOpts.slice(baseDirOpts)).toEqual([]);
+     watchGate.dropFileEvents=false;
+
+     b.close();
+     expect(watchGate.fileWatcherCloses-baseFileCloses).toBe(watchGate.fileWatchCount-baseFileWatches);
+     expect(watchGate.dirWatchOpts.slice(baseDirOpts)).toEqual([]);
+   });
+
+   // 3. Linux keeps non-recursive { persistent: false } dir watch for both dir === target and dir !== target.
+   await withPlatform('linux',async()=>{
+     const home=await mkdtemp(path.join(tmpdir(),'imcodes-ag-linux-exact-'));roots.push(home);
+     const file=agyTranscriptFile(home,'linux-exact')!;
+     await mkdir(path.dirname(file),{recursive:true});
+     await writeFile(file,row(0,'init'));
+     const baseDirOpts=watchGate.dirWatchOpts.length;
+     const cb=vi.fn(),b=new AgyTranscriptBridge(file,cb);bridges.push(b);
+     await b.start(false);
+     expect(watchGate.dirWatchOpts.slice(baseDirOpts)).toEqual([
+       {filename:path.dirname(file),opts:{persistent:false}},
+     ]);
+     b.close();
+   });
+
+   await withPlatform('linux',async()=>{
+     const home=await mkdtemp(path.join(tmpdir(),'imcodes-ag-linux-ancestor-'));roots.push(home);
+     const file=agyTranscriptFile(home,'linux-nested')!;
+     const baseDirOpts=watchGate.dirWatchOpts.length;
+     const cb=vi.fn(),b=new AgyTranscriptBridge(file,cb);bridges.push(b);
+     await b.start(false);
+     expect(watchGate.dirWatchOpts.slice(baseDirOpts)).toEqual([
+       {filename:home,opts:{persistent:false}},
+     ]);
+     b.close();
+   });
+
+   // 4. Windows keeps { persistent: false, recursive: true } only for dir !== target,
+   //    and narrows to { persistent: false } once target directory exists.
+   await withPlatform('win32',async()=>{
+     const home=await mkdtemp(path.join(tmpdir(),'imcodes-ag-win32-ancestor-'));roots.push(home);
+     const file=agyTranscriptFile(home,'win32-nested')!;
+     const targetDir=path.dirname(file);
+     const baseDirOpts=watchGate.dirWatchOpts.length;
+     const baseRealDirWatches=watchGate.realDirWatchCount;
+     const baseDirWatches=watchGate.dirWatchCount;
+     const baseDirCloses=watchGate.dirWatcherCloses;
+     const baseFileWatches=watchGate.fileWatchCount;
+     const baseFileCloses=watchGate.fileWatcherCloses;
+
+     const cb=vi.fn(),b=new AgyTranscriptBridge(file,cb);bridges.push(b);
+     await b.start(false);
+     expect(watchGate.dirWatchOpts.slice(baseDirOpts)).toEqual([
+       {filename:home,opts:{persistent:false,recursive:true}},
+     ]);
+
+     await mkdir(targetDir,{recursive:true});
+     await writeFile(file,row(0,'win32-created'));
+     await vi.waitFor(()=>expect(cb).toHaveBeenCalledTimes(1),waitOpts);
+     expect(watchGate.dirWatchOpts.slice(baseDirOpts).at(-1)).toEqual({
+       filename:targetDir,
+       opts:{persistent:false},
+     });
+
+     b.close();
+     expect(watchGate.dirWatcherCloses-baseDirCloses).toBe(watchGate.dirWatchCount-baseDirWatches);
+     expect(watchGate.fileWatcherCloses-baseFileCloses).toBe(watchGate.fileWatchCount-baseFileWatches);
+     if(watchGate.hostPlatform!=='win32'){
+       expect(watchGate.realDirWatchCount).toBe(baseRealDirWatches);
+     }
+   });
  });
 
 });

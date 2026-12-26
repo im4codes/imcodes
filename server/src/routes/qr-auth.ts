@@ -159,7 +159,12 @@ qrAuthRoutes.post('/confirm', requireAuth({ refuseDaemonCredential: true, refuse
     deviceLabel: parsed.data.deviceLabel,
     ip,
   });
-  if (!res.ok) return c.json({ error: res.error }, res.status);
+  if (!res.ok) {
+    return c.json(
+      { error: res.error, ...(res.reason ? { reason: res.reason } : {}) },
+      res.status,
+    );
+  }
   return c.json(res);
 });
 

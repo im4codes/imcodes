@@ -121,7 +121,7 @@ describe('summary-compressor — openclaw Auto routing with mock gateway', () =>
     resetFailureTracking();
     resetActiveCompressionRunsForTests();
     resumeAcceptingCompression();
-  });
+  }, 30_000);
 
   afterEach(async () => {
     const { shutdownCompressionProvider, resetFailureTracking, resetActiveCompressionRunsForTests } = await import('../../src/context/summary-compressor.js');

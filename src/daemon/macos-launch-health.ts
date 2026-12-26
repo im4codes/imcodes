@@ -7,10 +7,16 @@
  * ever repeating more often than every few minutes if something keeps undoing the rewrite.
  */
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import logger from '../util/logger.js';
 import { resolvePosixDaemonServicePaths } from '../util/posix-daemon-service.js';
-import { ensureMacosLaunchAgentTarget, restartMacosLaunchAgentDetached, MACOS_LAUNCH_ENSURE_REASON } from '../util/macos-launch-agent.js';
+import {
+  ensureMacosLaunchAgentKeepAlive,
+  ensureMacosLaunchAgentTarget,
+  restartMacosLaunchAgentDetached,
+  selectManagedMacosLaunchAgent,
+  MACOS_LAUNCH_ENSURE_REASON,
+} from '../util/macos-launch-agent.js';
 import { recordMacosFdaStatus } from '../util/macos-full-disk-access.js';
 import { MACOS_LAUNCH_MIGRATION_MODE } from '../../shared/macos-daemon-launch.js';
 import { MACOS_FDA_PANE_STATE, MACOS_FDA_STATE } from '../../shared/macos-full-disk-access.js';
@@ -25,6 +31,7 @@ export interface MacosLaunchHealthDeps {
   now?: () => number;
   restart?: (plistPath: string) => void;
   record?: typeof recordMacosFdaStatus;
+  selectPlist?: typeof selectManagedMacosLaunchAgent;
 }
 
 function readMarkerAt(path: string): number | undefined {
@@ -42,12 +49,34 @@ export async function runMacosLaunchHealth(deps: MacosLaunchHealthDeps = {}): Pr
   const now = deps.now ?? Date.now;
   const service = resolvePosixDaemonServicePaths(env);
 
-  // Only the job that is running THIS daemon is looked at: a daemon started by hand, or a scoped test home, owns no launch agent.
-  if (!service.scoped && env.XPC_SERVICE_NAME === service.launchAgentLabel) {
+  // Only the job that is running THIS daemon is looked at (including the legacy
+  // `cc.imcodes.daemon` registration when still enrolled); a daemon started by
+  // hand, or a scoped test home, owns no launch agent.
+  const activeLabel = env.XPC_SERVICE_NAME;
+  if (!service.scoped && activeLabel === 'cc.imcodes.daemon') {
+    // Legacy startup only backfills root KeepAlive/RunAtLoad on the exact
+    // registered `cc.imcodes.daemon` plist — never rewrites ProgramArguments
+    // or restarts/boots out the live job (upgrade handles ProgramArguments).
+    const legacyPlist = (deps.selectPlist ?? selectManagedMacosLaunchAgent)({
+      home: dirname(service.defaultHome),
+      stateDir: service.stateHome,
+      labels: ['cc.imcodes.daemon'],
+    });
+    if (legacyPlist) {
+      const keepAliveResult = ensureMacosLaunchAgentKeepAlive(legacyPlist);
+      if (keepAliveResult.changed) {
+        logger.info({ addedKeys: keepAliveResult.addedKeys, plist: legacyPlist }, 'Backfilled KeepAlive/RunAtLoad on legacy macOS launch agent plist (no self-bootout)');
+      }
+    }
+  } else if (!service.scoped && activeLabel === service.launchAgentLabel) {
     const markerPath = join(service.stateHome, MIGRATION_MARKER_FILE);
     const last = readMarkerAt(markerPath);
     if (last === undefined || now() - last >= MACOS_LAUNCH_MIGRATION_MIN_SPACING_MS) {
       const result = ensureMacosLaunchAgentTarget({ plistPath: service.launchAgentPath, mode: MACOS_LAUNCH_MIGRATION_MODE.STARTUP });
+      const keepAliveResult = ensureMacosLaunchAgentKeepAlive(service.launchAgentPath);
+      if (keepAliveResult.changed) {
+        logger.info({ addedKeys: keepAliveResult.addedKeys, plist: service.launchAgentPath }, 'Backfilled KeepAlive/RunAtLoad on macOS launch agent plist (applied on next load; no self-bootout)');
+      }
       if (result.changed) {
         try {
           mkdirSync(service.stateHome, { recursive: true });

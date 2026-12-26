@@ -552,6 +552,29 @@ export interface HookSendDispatchInput {
   reply?: boolean;
   /** Command mode (shared/send-command-mode.ts): deliver exactly `message.trim()`, nothing else. */
   command?: boolean;
+  /** External AI callback contract (`--callback-doc`), never carrying `callback.headers`. */
+  callbackDoc?: string;
+  /** Optional caller metadata (`--callback-meta`) displayed with `callbackDoc`. */
+  callbackMeta?: Record<string, unknown>;
+  /** True when a deterministic webhook POST is also configured. */
+  hasCallbackWebhook?: boolean;
+  /** Synchronous pre-dispatch hook so webhook watchers subscribe before target dispatch begins. */
+  onBeforeTargetDispatch?: (info: {
+    target: SessionRecord;
+    dispatchId: SendDispatchId;
+    messageId: SendMessageId;
+    now: number;
+  }) => void | {
+    onProcessDelivered?: () => void;
+    onProcessAborted?: () => void;
+  };
+  /** Synchronous post-dispatch admission outcome hook for each target. */
+  onTargetDispatchResult?: (info: {
+    target: SessionRecord;
+    dispatchId: SendDispatchId;
+    messageId: SendMessageId;
+    status: 'delivered' | 'queued' | 'failed';
+  }) => void;
   /** Internal MCP path only: prefer native append, retain FIFO fallback. */
   deliveryMode?: MemoryMcpSendDeliveryMode;
   /** Emergency steering: auto-stop busy targets that cannot append. */
@@ -6157,6 +6180,9 @@ export async function dispatchHookSend(input: HookSendDispatchInput, deps?: Send
       replyTo: input.reply ? canonicalCallerSessionName : null,
       ...(replyAuthority ? { replyAuthority: replyAuthority.authority } : {}),
       ...(input.command ? { command: true } : {}),
+      ...(input.callbackDoc ? { callbackDoc: input.callbackDoc } : {}),
+      ...(input.callbackMeta !== undefined ? { callbackMeta: input.callbackMeta } : {}),
+      ...(input.hasCallbackWebhook ? { hasCallbackWebhook: true } : {}),
     });
     try {
       const actorOption = callerRecord
@@ -6173,6 +6199,7 @@ export async function dispatchHookSend(input: HookSendDispatchInput, deps?: Send
             now,
           )
         : buildExternalCliSharedActorOption(input.from, target, messageId, now);
+      const dispatchHooks = input.onBeforeTargetDispatch?.({ target, dispatchId, messageId, now });
       const result = await d.dispatchMessage(target, message, {
         dispatchId,
         messageId,
@@ -6182,17 +6209,27 @@ export async function dispatchHookSend(input: HookSendDispatchInput, deps?: Send
         ...(input.command ? { command: true as const } : {}),
         ...(input.emergency ? { emergency: true } : {}),
         ...(deps?.cancelSession ? { cancelSession: deps.cancelSession } : {}),
+        ...(dispatchHooks?.onProcessDelivered ? { onProcessDelivered: dispatchHooks.onProcessDelivered } : {}),
+        ...(dispatchHooks?.onProcessAborted ? { onProcessAborted: dispatchHooks.onProcessAborted } : {}),
         ...actorOption,
       });
-      if (result === 'queued') queued.push(target.name);
+      const finalStatus = result === 'queued' ? 'queued' : 'delivered';
+      const callbackStatus = result === 'aborted' || result === 'capacity_exhausted' ? 'failed' : finalStatus;
+      input.onTargetDispatchResult?.({ target, dispatchId, messageId, status: callbackStatus });
+      if (callbackStatus === 'failed' && input.hasCallbackWebhook) {
+        errors.push(`${target.name}: dispatch ${result}`);
+        continue;
+      }
+      if (finalStatus === 'queued') queued.push(target.name);
       else delivered.push(target.name);
       messages.push({
         target: target.name,
         messageId,
         ...(replyAuthority ? { delegationId: replyAuthority.record.delegationId } : {}),
-        status: result === 'queued' ? 'queued' : 'delivered',
+        status: finalStatus,
       });
     } catch (err) {
+      input.onTargetDispatchResult?.({ target, dispatchId, messageId, status: 'failed' });
       if (replyAuthority) expireDelegationReplyAuthority(replyAuthority.record.delegationId);
       errors.push(`${target.name}: ${(err as Error).message}`);
     }

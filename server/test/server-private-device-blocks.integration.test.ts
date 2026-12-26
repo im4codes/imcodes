@@ -19,7 +19,7 @@ import { createPortForwardRoutes } from '../src/routes/port-forward.js';
 import { verificationMachineRoutes } from '../src/routes/verification-machines.js';
 import { generateControlledNodeId } from '../src/services/controlled-node-identity.js';
 import { signJwt } from '../src/security/crypto.js';
-import { NODE_ROLE } from '../../shared/remote-exec.js';
+import { MACHINE_LIST_MAX_ITEMS, NODE_ROLE } from '../../shared/remote-exec.js';
 import { SHARED_MACHINE_AUTHORITY_HEADER } from '../../shared/shared-machine-authority.js';
 import { MACHINE_DENIAL_REASON } from '../../shared/machine-access-policy.js';
 import { PortForwardRouter } from '../src/ws/port-forward-router.js';
@@ -638,28 +638,41 @@ describe('Symmetric per-user per-host private device blocks ("各自保护自己
     expect(closedByRouter.sort()).toEqual(['t-allowed', 't-blocked-listen', 't-blocked-target']);
   });
 
-  it('filters private controlled nodes BEFORE LIMIT cap (>200 machines) in both /api/machines and /api/verification-machines', async () => {
+  it('filters private controlled nodes BEFORE LIMIT cap (>MACHINE_LIST_MAX_ITEMS machines) in both /api/machines and /api/verification-machines', async () => {
     const owner = await createUser(db, `cap-o-${hex(4)}`, 'Cap Owner', 'capo@test.local');
     const teammate = await createUser(db, `cap-t-${hex(4)}`, 'Cap Teammate', 'capt@test.local');
     const g1 = await createTeamWithMembers('Cap Team', owner.id, [teammate.id]);
     const hostA = await seedFullHost(owner.id, 'Cap Host A');
     await addServerToGroup(hostA.serverId, g1);
 
-    // Seed 202 alphabetically-earlier private nodes + 1 alphabetically-last shared-group node #203 + 1 alphabetically-last private node #204
-    const privateNodes: Array<{ serverId: string; nodeId: string }> = [];
-    for (let i = 1; i <= 202; i += 1) {
-      privateNodes.push(await seedControlledNode(owner.id, `aaa-priv-${String(i).padStart(3, '0')}`));
-    }
-    const lastShared = await seedControlledNode(owner.id, 'zzz-shared-203');
+    // Seed (MACHINE_LIST_MAX_ITEMS + 2) alphabetically-earlier private nodes + 1 alphabetically-last shared-group node + 1 alphabetically-last private node
+    const privateCount = MACHINE_LIST_MAX_ITEMS + 2;
+    const idPrefix = `ctl-${hex(6)}`;
+    const tokenSeed = hex(16);
+    const nodeIdBase = 4_000_000_000 + (parseInt(hex(3), 16) % 90_000) * 10_000;
+    const privateNodes = await db.query<{ serverId: string; nodeId: string }>(
+      `INSERT INTO servers
+         (id, user_id, name, token_hash, status, last_heartbeat_at, created_at, node_role,
+          exec_enabled, ref_name, display_name, os, node_id, host_server_id)
+       SELECT $1 || '-' || i::text, $2, 'aaa-priv-' || lpad(i::text, 4, '0'),
+              md5($3 || ':a:' || i::text) || md5($3 || ':b:' || i::text),
+              'online', $4, $4, $5, true,
+              'ref-' || $1 || '-' || i::text, 'aaa-priv-' || lpad(i::text, 4, '0'),
+              'linux', ($6::bigint + i)::text, NULL
+       FROM generate_series(1, $7::int) AS i
+       RETURNING id AS "serverId", node_id AS "nodeId"`,
+      [idPrefix, owner.id, tokenSeed, Date.now(), NODE_ROLE.CONTROLLED, nodeIdBase, privateCount],
+    );
+    const lastShared = await seedControlledNode(owner.id, 'zzz-shared-last');
     await addServerToGroup(lastShared.serverId, g1);
-    const lastPrivate = await seedControlledNode(owner.id, 'zzz-priv-204');
+    const lastPrivate = await seedControlledNode(owner.id, 'zzz-priv-last');
 
     const { app } = await createApp();
-    // Register verification profiles for the >200 nodes (priv #202, shared #203, priv #204) via browser
+    // Register verification profiles for the >MACHINE_LIST_MAX_ITEMS nodes (priv #1, shared last, priv last) via browser
     for (const [alias, nodeId] of [
       ['p-priv-001', privateNodes[0]!.nodeId],
-      ['p-priv-204', lastPrivate.nodeId],
-      ['p-shared-203', lastShared.nodeId],
+      ['p-priv-last', lastPrivate.nodeId],
+      ['p-shared-last', lastShared.nodeId],
     ] as const) {
       const putRes = await app.request('/api/verification-machines', {
         method: 'PUT',
@@ -677,9 +690,12 @@ describe('Symmetric per-user per-host private device blocks ("各自保护自己
       signingKey: JWT_KEY,
     });
 
-    // With toggle OFF: GET /api/machines hits 200-cap -> 413
+    // With toggle OFF: GET /api/machines gracefully truncates to MACHINE_LIST_MAX_ITEMS with HTTP 200 and strict daemon envelope
     const offList = await app.request('/api/machines', { headers: daemonAuth(hostA.serverId, hostA.token, ownerTurnCap!) });
-    expect(offList.status).toBe(413);
+    expect(offList.status).toBe(200);
+    const offBody = await offList.json() as { machines: unknown[] };
+    expect(Object.keys(offBody)).toEqual(['machines']);
+    expect(offBody.machines).toHaveLength(MACHINE_LIST_MAX_ITEMS);
 
     // Enable blockPrivateDevices on Host A
     await app.request(`/api/server/${hostA.serverId}/my-private-device-policy`, {
@@ -688,31 +704,31 @@ describe('Symmetric per-user per-host private device blocks ("各自保护自己
       body: JSON.stringify({ blockPrivateDevices: true }),
     });
 
-    // GET /api/machines returns 200 with ONLY [lastShared] (no false 413, no hiding past 201!)
+    // GET /api/machines returns 200 with ONLY [lastShared] (no false 413, no hiding past cap!)
     const onList = await app.request('/api/machines', { headers: daemonAuth(hostA.serverId, hostA.token, ownerTurnCap!) });
     expect(onList.status).toBe(200);
     const listedIds = ((await onList.json()) as { machines: Array<{ serverId: string }> }).machines.map((m) => m.serverId);
     expect(listedIds).toEqual([lastShared.serverId]);
 
-    // GET /api/verification-machines hides BOTH p-priv-001 AND p-priv-204 (item >200!), keeps ONLY p-shared-203!
+    // GET /api/verification-machines hides BOTH p-priv-001 AND p-priv-last (past cap!), keeps ONLY p-shared-last!
     const vmRes = await app.request('/api/verification-machines?includeAllProjects=1', {
       headers: daemonAuth(hostA.serverId, hostA.token, ownerTurnCap!),
     });
     expect(vmRes.status).toBe(200);
     const vmAliases = ((await vmRes.json()) as { profiles: Array<{ alias: string }> }).profiles.map((p) => p.alias);
-    expect(vmAliases).toEqual(['p-shared-203']);
+    expect(vmAliases).toEqual(['p-shared-last']);
 
-    // PUT /api/verification-machines past 200-cap: allowed shared node #203 -> 200, blocked private node #204 -> 403 private_device_blocked_for_host
+    // PUT /api/verification-machines past cap: allowed shared node -> 200, blocked private node -> 403 private_device_blocked_for_host
     const putAllowedRes = await app.request('/api/verification-machines', {
       method: 'PUT',
       headers: daemonAuth(hostA.serverId, hostA.token, ownerTurnCap!),
-      body: JSON.stringify({ scope: 'user', scopeKey: '', alias: 'daemon-shared-203', kind: 'controlled_node', target: lastShared.nodeId }),
+      body: JSON.stringify({ scope: 'user', scopeKey: '', alias: 'daemon-shared-last', kind: 'controlled_node', target: lastShared.nodeId }),
     });
     expect(putAllowedRes.status).toBe(200);
     const putBlockedRes = await app.request('/api/verification-machines', {
       method: 'PUT',
       headers: daemonAuth(hostA.serverId, hostA.token, ownerTurnCap!),
-      body: JSON.stringify({ scope: 'user', scopeKey: '', alias: 'daemon-priv-204', kind: 'controlled_node', target: lastPrivate.nodeId }),
+      body: JSON.stringify({ scope: 'user', scopeKey: '', alias: 'daemon-priv-last', kind: 'controlled_node', target: lastPrivate.nodeId }),
     });
     expect(putBlockedRes.status).toBe(403);
     expect(((await putBlockedRes.json()) as { error: string }).error).toBe(MACHINE_DENIAL_REASON.PRIVATE_DEVICE_BLOCKED_FOR_HOST);

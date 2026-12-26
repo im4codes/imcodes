@@ -19,6 +19,8 @@ import {
   type OpenedLocalTcpTunnel,
 } from '../local-tcp-tunnel.js';
 import { useLocalPreviewInputHistory } from '../hooks/useLocalPreviewInputHistory.js';
+import { DeferredCrossOriginFrame } from '../util/iframe-teardown.js';
+import { useFloatingPanelMinimized } from './floating-panel-context.js';
 
 interface Props {
   serverId: string;
@@ -26,6 +28,7 @@ interface Props {
   path?: string;
   launchToken?: number;
   onDraftChange?: (draft: { port: string; path: string }) => void;
+  offloaded?: boolean;
 }
 
 interface ActivePreview extends OpenedLocalTcpTunnel {
@@ -172,8 +175,10 @@ function InputWithHistory({ value, onValue, history, historyLabelKey, placeholde
   );
 }
 
-export function LocalWebPreviewPanel({ serverId, port, path, launchToken, onDraftChange }: Props) {
+export function LocalWebPreviewPanel({ serverId, port, path, launchToken, onDraftChange, offloaded }: Props) {
   const { t } = useTranslation();
+  const panelMinimized = useFloatingPanelMinimized();
+  const isOffloaded = Boolean(offloaded || panelMinimized);
   const tRef = useRef(t);
   tRef.current = t;
   const tunnelSupported = isLocalTcpTunnelSupported();
@@ -203,6 +208,32 @@ export function LocalWebPreviewPanel({ serverId, port, path, launchToken, onDraf
   const lastAppliedPathPropRef = useRef<string | undefined>(path);
   const mountedRef = useRef(true);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const prevLiveFrameRef = useRef<{ id: string; src: string } | null>(null);
+  const retiringFramesRef = useRef<Array<{ id: string; src: string }>>([]);
+  const [retiredIds, setRetiredIds] = useState<Set<string>>(() => new Set());
+  const mountSeqRef = useRef(0);
+  const prevIsOffloadedRef = useRef(isOffloaded);
+  if (prevIsOffloadedRef.current && !isOffloaded) {
+    mountSeqRef.current += 1;
+  }
+  prevIsOffloadedRef.current = isOffloaded;
+
+  const liveFrame = preview && !isOffloaded
+    ? { id: `${preview.tunnelId}:${reloadNonce}:${mountSeqRef.current}`, src: preview.previewUrl }
+    : null;
+  if (
+    prevLiveFrameRef.current
+    && prevLiveFrameRef.current.id !== liveFrame?.id
+    && !retiringFramesRef.current.some((f) => f.id === prevLiveFrameRef.current!.id)
+    && !retiredIds.has(prevLiveFrameRef.current.id)
+  ) {
+    retiringFramesRef.current = [...retiringFramesRef.current, prevLiveFrameRef.current];
+  }
+  prevLiveFrameRef.current = liveFrame;
+  const activeRetiringFrames = retiringFramesRef.current.filter(
+    (f) => f.id !== liveFrame?.id && !retiredIds.has(f.id),
+  );
+  const renderedFrames = liveFrame ? [...activeRetiringFrames, liveFrame] : activeRetiringFrames;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -210,6 +241,12 @@ export function LocalWebPreviewPanel({ serverId, port, path, launchToken, onDraf
       mountedRef.current = false;
     };
   }, []);
+
+  useEffect(() => {
+    if (isOffloaded) {
+      setIframeLoaded(false);
+    }
+  }, [isOffloaded]);
 
   useEffect(() => {
     if (port === undefined) return;
@@ -660,15 +697,34 @@ export function LocalWebPreviewPanel({ serverId, port, path, launchToken, onDraf
             title={t('remote_desktop.collapse_toolbar')}
           >▴</button>
         )}
-        {preview ? (
-          <iframe
-            key={`${preview.tunnelId}:${reloadNonce}`}
-            ref={iframeRef}
-            src={preview.previewUrl}
-            title={t('localWebPreview.title')}
-            referrerPolicy="no-referrer"
-            style={{ width: '100%', height: '100%', border: 'none', background: 'var(--light-bg, #080b10)' }}
-            onLoad={() => setIframeLoaded(true)}
+        {renderedFrames.map((item) => {
+          const isLive = liveFrame?.id === item.id;
+          return (
+            <DeferredCrossOriginFrame
+              key={item.id}
+              src={item.src}
+              title={t('localWebPreview.title')}
+              referrerPolicy="no-referrer"
+              styleText="width:100%;height:100%;border:none;background:var(--light-bg,#080b10);"
+              onLoad={isLive ? () => setIframeLoaded(true) : undefined}
+              externalRef={isLive ? iframeRef : undefined}
+              active={isLive}
+              onRetired={() => {
+                retiringFramesRef.current = retiringFramesRef.current.filter((entry) => entry.id !== item.id);
+                setRetiredIds((prev) => {
+                  const next = new Set(prev);
+                  next.add(item.id);
+                  return next;
+                });
+              }}
+            />
+          );
+        })}
+        {preview && !isOffloaded ? null : preview && isOffloaded ? (
+          <div
+            data-testid="local-web-preview-offloaded"
+            aria-hidden="true"
+            style={{ width: '100%', height: '100%' }}
           />
         ) : (
           <div style={{ width: '100%', height: '100%', display: 'flex', flexDirection: 'column', gap: 8, alignItems: 'center', justifyContent: 'center', color: 'var(--light-text-muted, #64748b)', textAlign: 'center', padding: 24 }}>
@@ -677,7 +733,7 @@ export function LocalWebPreviewPanel({ serverId, port, path, launchToken, onDraf
           </div>
         )}
 
-        {preview && !iframeLoaded && (
+        {preview && !isOffloaded && !iframeLoaded && (
           <div style={{ position: 'absolute', inset: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'var(--light-bg, #080b10)', color: 'var(--light-text-muted, #94a3b8)', pointerEvents: 'none' }}>
             {t('localWebPreview.opening')}
           </div>

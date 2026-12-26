@@ -10,7 +10,7 @@ import {
   TASK_PAIR_PASS_DONE_NOTICE_REASON,
   type TaskPairState,
 } from '../../../shared/task-pair.js';
-import { isTaskPairSuspended, TASK_PAIR_DEPENDENCY_FAILURE_REASON, TASK_PAIR_RESUME_REASON, TASK_PAIR_WAKE_BINDING_TAG, type TaskPairWakeBinding } from '../../../shared/task-pair-suspension.js';
+import { isTaskPairSuspended, TASK_PAIR_DEPENDENCY_BLOCKED_REASON, TASK_PAIR_DEPENDENCY_FAILURE_REASON, TASK_PAIR_RESUME_REASON, TASK_PAIR_WAKE_BINDING_TAG, type TaskPairWakeBinding } from '../../../shared/task-pair-suspension.js';
 import { getTaskPairStore, type StoredTaskPair } from './store.js';
 import { isTaskPairMissingExplanation, taskPairMissingExplanationKey } from './decision-context.js';
 
@@ -48,6 +48,10 @@ export function pairWakeAllowed(bindings: TaskPairWakeBinding[], reason: string,
     // Explicit human/decision input may reach Brain while workers stay suspended.
     if (reason === TASK_PAIR_DECISION_BRAIN_NOTICE_REASON) return target === state.brain;
     if (reason === TASK_PAIR_DEPENDENCY_FAILURE_REASON) return true;
+    // Base-conflict notices must reach Brain while dependencies stay active; workers stay suspended.
+    if (reason === TASK_PAIR_DEPENDENCY_BLOCKED_REASON) {
+      return target === state.brain && ((state.scheduling?.dependsOn.length ?? 0) > 0 || !isTaskPairSuspended(state));
+    }
     if (reason === TASK_PAIR_RESUME_REASON) return !state.scheduling?.manual && !state.scheduling?.dependsOn.length;
     if (reason === 'missing-explanation-request') {
       const stored = getTaskPairStore().getPair(b.project, b.taskId);

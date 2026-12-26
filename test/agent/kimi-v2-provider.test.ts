@@ -284,7 +284,12 @@ describe('KimiV2Provider', () => {
       await provider.createSession({ sessionKey: 'sess-bin', cwd: tmpDir });
 
       expect(mockSpawn).toHaveBeenCalledTimes(1);
-      expect(mockSpawn.mock.calls[0]![0]).toBe(cfgBin);
+      const { unwrapExpectedLinuxOomSpawn } = await import('../helpers/linux-oom-assertions.js');
+      const unwrapped = unwrapExpectedLinuxOomSpawn(
+        String(mockSpawn.mock.calls[0]![0] ?? ''),
+        mockSpawn.mock.calls[0]![1] as readonly string[] | undefined,
+      );
+      expect(unwrapped.executable).toBe(cfgBin);
       await provider.disconnect();
     } finally {
       if (origCliPath === undefined) delete process.env.KIMI_CLI_PATH;

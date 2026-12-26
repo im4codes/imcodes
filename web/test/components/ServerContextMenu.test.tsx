@@ -181,6 +181,72 @@ describe('server rename and collaboration', () => {
     expect(onShare).toHaveBeenCalledTimes(1);
   });
 
+  it('renders the Settings action when onOpenSettings is passed, omits it when undefined, and accounts for it near the viewport edge', () => {
+    vi.stubGlobal('innerHeight', 300);
+    const onClose = vi.fn();
+    const onOpenSettings = vi.fn();
+    const { container, rerender } = render(
+      <ServerContextMenu
+        x={20}
+        y={240}
+        pinned={false}
+        onTogglePin={vi.fn()}
+        onOpenSettings={onOpenSettings}
+        onClose={onClose}
+      />,
+    );
+
+    const settingsBtn = screen.getByTestId('server-ctx-settings');
+    expect(settingsBtn.textContent).toBe('server.settings');
+    // 40 (base) + 36 (settings) = 76; 240 + 76 + 4 > 300 -> placed above y: 240 - 76 = 164px
+    expect(container.querySelector<HTMLElement>('.server-ctx-menu')?.style.top).toBe('164px');
+    fireEvent.click(settingsBtn);
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(onOpenSettings).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <ServerContextMenu
+        x={20}
+        y={240}
+        pinned={false}
+        onTogglePin={vi.fn()}
+        onDelete={vi.fn()}
+        onClose={onClose}
+      />,
+    );
+    expect(screen.queryByTestId('server-ctx-settings')).toBeNull();
+    // With only Pin and Delete, no divider should render before Delete
+    expect(container.querySelector('.menu-divider')).toBeNull();
+  });
+
+  it('places Settings right after Share and before Upgrade and accounts for Settings height when clamping', () => {
+    vi.stubGlobal('innerHeight', 300);
+    const { container } = render(
+      <ServerContextMenu
+        x={20}
+        y={240}
+        pinned={false}
+        onTogglePin={vi.fn()}
+        onShare={vi.fn()}
+        onOpenSettings={vi.fn()}
+        onUpgrade={vi.fn()}
+        onDelete={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const labels = Array.from(container.querySelectorAll('.server-ctx-item'), (el) => el.textContent);
+    expect(labels).toEqual([
+      'server.pin',
+      'share.menu.shareTab',
+      'server.settings',
+      'server.upgrade_daemon',
+      'server.delete',
+    ]);
+    // 40 + 36 (share) + 36 (settings) + 36 (upgrade) + 44 (delete+divider) = 192; 240 - 192 = 48px
+    expect(container.querySelector<HTMLElement>('.server-ctx-menu')?.style.top).toBe('48px');
+  });
+
   it('focuses the current name, validates trimmed input and submits by form or Save', async () => {
     const { RenameServerDialog } = await import('../../src/components/ServerContextMenu.js');
     const onConfirm = vi.fn().mockResolvedValue(undefined);

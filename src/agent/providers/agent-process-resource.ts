@@ -5,6 +5,7 @@ import {
   releaseSessionResource,
 } from '../../daemon/session-resource-service.js';
 import type { SessionResourceOwner } from '../../daemon/session-resource-registry.js';
+import { raiseLinuxChildOomScoreAdjForChild } from '../../util/linux-oom-score.js';
 import logger from '../../util/logger.js';
 import type { SessionConfig } from '../transport-provider.js';
 
@@ -66,6 +67,10 @@ export function bindAgentProcessResource(
   child: ChildProcess,
 ): AgentProcessResource {
   const pid = child.pid;
+  // Raise OOM score unconditionally before any early return on missing `owner`
+  // so every live spawned agent child (and its heavy tool grandchildren) stays
+  // above PTY shells (400) and the daemon (~200) on Linux.
+  raiseLinuxChildOomScoreAdjForChild(child);
   // A process that has already exited has no stable OS identity to register.
   // Treat that race as a normal no-op release rather than warning about a
   // lease that could never have protected a live child.
@@ -106,6 +111,7 @@ export function bindSharedProviderProcessResource(
   child: ChildProcess,
 ): AgentProcessResource {
   const pid = child.pid;
+  raiseLinuxChildOomScoreAdjForChild(child);
   if (!providerId.trim() || typeof pid !== 'number' || pid <= 0 || childHasExited(child)) return NOOP;
 
   const registration = registerSharedProviderAgentResource(providerId, pid).catch((error) => {

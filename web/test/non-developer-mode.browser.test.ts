@@ -1794,4 +1794,331 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
       await browser.close();
     }
   });
+
+  it('renders desktop-voice-engine-select adjacent to desktop mic with zero overflow or overlap in narrow desktop and sub-session windows across dark and light themes', { timeout: 45000 }, async () => {
+    const require = createRequire(import.meta.url);
+    const { chromium, devices } = require('playwright') as typeof import('playwright');
+    const executablePath = resolveChromiumExecutable(chromium);
+    if (!executablePath) return;
+
+    const { build } = require('esbuild') as typeof import('esbuild');
+    const here = dirname(fileURLToPath(import.meta.url));
+    const darkCss = readFileSync(resolve(here, '../src/styles.css'), 'utf8');
+    const lightCss = readFileSync(resolve(here, '../src/styles-light.css'), 'utf8');
+    const sessionControlsPath = resolve(here, '../src/components/SessionControls.tsx');
+    const subSessionWindowPath = resolve(here, '../src/components/SubSessionWindow.tsx');
+    const remoteVoiceClientPath = resolve(here, '../src/remote-voice-client.ts');
+
+    const compiled = await build({
+      stdin: {
+        contents: `
+          import { render } from 'preact';
+          import { SessionControls } from ${JSON.stringify(sessionControlsPath)};
+          import { SubSessionWindow } from ${JSON.stringify(subSessionWindowPath)};
+          import { resetRemoteVoiceClientForTesting } from ${JSON.stringify(remoteVoiceClientPath)};
+
+          window.__IMCODES_PC_APP__ = {
+            isElectron: true,
+            platform: 'darwin',
+            voice: {
+              available: true,
+              isNativeSpeechSupported: () => true,
+              getInputDevices: async () => [
+                { uid: 'uid-lg', name: 'LG UltraFine Display Audio (USB)', transport: 'USB', isDefault: true, isPhysical: true },
+                { uid: 'uid-builtin', name: 'MacBook Pro Microphone', transport: 'BuiltIn', isDefault: false, isPhysical: true },
+              ],
+              getInputDevice: async () => 'uid-lg',
+              setInputDevice: async (uid) => uid,
+            },
+          };
+
+          const fakeWs = {
+            connected: true,
+            sessionName: 'deck_app_brain',
+            send: () => {},
+            sendSessionCommand: () => {},
+            sendSessionCommandUrgent: () => {},
+            onMessage: () => () => {},
+            onDaemonCapabilitySnapshot: () => () => {},
+            getDaemonCapabilitySnapshot: () => ({ capabilities: [] }),
+            isDaemonCapabilityStale: () => false,
+            transportListModels: () => 'req-1',
+            fsGitStatus: () => 'req-fs',
+          };
+
+          const quickData = {
+            data: { history: [], sessionHistory: {}, commands: [], phrases: [] },
+            loaded: true,
+            recordHistory: () => {},
+            addCommand: () => {},
+            addPhrase: () => {},
+            removeCommand: () => {},
+            removePhrase: () => {},
+            removeHistory: () => {},
+            removeSessionHistory: () => {},
+            clearHistory: () => {},
+            clearSessionHistory: () => {},
+          };
+
+          const mainSession = {
+            name: 'deck_app_brain',
+            project: 'app',
+            role: 'brain',
+            agentType: 'claude-code-sdk',
+            runtimeType: 'transport',
+            state: 'idle',
+            projectDir: '/work/app',
+          };
+
+          const subSession = {
+            id: 'sub-voice-1',
+            sessionName: 'deck_sub_voice-1',
+            type: 'claude-code-sdk',
+            runtimeType: 'transport',
+            state: 'idle',
+            label: 'Voice Sub-Session',
+            cwd: '/work/app',
+            parentSession: 'deck_app_brain',
+          };
+
+          function seedRemoteProviders() {
+            resetRemoteVoiceClientForTesting({
+              primaryDeviceId: null,
+              providers: [
+                {
+                  deviceId: 'env-default',
+                  displayName: 'Official Cloud Speech Recognition Service (Ultra Long Display Name)',
+                  model: 'whisper-large-v3-turbo',
+                  modelLabel: 'Whisper Large v3 Turbo',
+                  ready: true,
+                  busy: false,
+                  shareScope: 'server',
+                  providerKind: 'http_asr',
+                  isOwnDevice: false,
+                },
+              ],
+            });
+          }
+
+          window.__mountDesktopVoice = ({ theme, width, subWindow }) => {
+            document.documentElement.setAttribute('data-theme', theme);
+            seedRemoteProviders();
+            const app = document.getElementById('app');
+            const subRoot = document.getElementById('subwin-root');
+            render(null, app);
+            render(null, subRoot);
+            if (subWindow) {
+              render(
+                <SubSessionWindow
+                  sub={subSession}
+                  ws={fakeWs}
+                  connected={true}
+                  active={true}
+                  visible={true}
+                  desktopLayoutCapable={true}
+                  maximized={false}
+                  initialBounds={{ x: 0, y: 0, width, height: 500 }}
+                  onViewModeChange={() => {}}
+                  onDiff={() => {}}
+                  onHistory={() => {}}
+                  onMinimize={() => {}}
+                  onClose={() => {}}
+                  onRestart={() => {}}
+                  onRename={() => {}}
+                  sessions={[mainSession]}
+                  subSessions={[subSession]}
+                  serverId="srv-1"
+                  quickData={quickData}
+                  zIndex={6000}
+                />,
+                subRoot,
+              );
+            } else {
+              render(
+                <div class="layout" style={{ width: '100%', height: '100%', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+                  <main class="main" style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+                    <div style={{ flex: 1, minHeight: 0 }} />
+                    <SessionControls
+                      ws={fakeWs}
+                      connected={true}
+                      serverId="srv-1"
+                      activeSession={mainSession}
+                      sessions={[mainSession]}
+                      subSessions={[subSession]}
+                      quickData={quickData}
+                    />
+                  </main>
+                </div>,
+                app,
+              );
+            }
+          };
+
+          window.__mountMobileVoice = () => {
+            document.documentElement.setAttribute('data-theme', 'dark');
+            seedRemoteProviders();
+            render(
+              <div class="layout layout-mobile" style={{ width: '100%', height: '100%', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+                <main class="main" style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+                  <div style={{ flex: 1, minHeight: 0 }} />
+                  <SessionControls
+                    ws={fakeWs}
+                    connected={true}
+                    serverId="srv-1"
+                    activeSession={mainSession}
+                    sessions={[mainSession]}
+                    subSessions={[subSession]}
+                    quickData={quickData}
+                  />
+                </main>
+              </div>,
+              document.getElementById('app'),
+            );
+          };
+        `,
+        resolveDir: resolve(here, '..'),
+        loader: 'tsx',
+      },
+      bundle: true,
+      write: false,
+      jsx: 'automatic',
+      jsxImportSource: 'preact',
+      platform: 'browser',
+      loader: { '.css': 'empty' },
+      plugins: [
+        {
+          name: 'mock-i18n',
+          setup(b) {
+            b.onResolve({ filter: /^react-i18next$/ }, () => ({ path: 'react-i18next', namespace: 'mock-i18n' }));
+            b.onLoad({ filter: /.*/, namespace: 'mock-i18n' }, () => ({
+              contents: `
+                export const initReactI18next = { type: '3rdParty', init: () => {} };
+                export function useTranslation() {
+                  return {
+                    t: (k, o) => {
+                      const map = {
+                        'voice.engine_label': 'Voice engine',
+                        'voice.engine_local': 'Local recognition',
+                        'voice.mic_select_label': 'Microphone',
+                        'voice.mic_auto': 'System default',
+                      };
+                      if (map[k]) return map[k];
+                      return typeof o === 'string' ? o : (o?.defaultValue ?? k);
+                    },
+                    i18n: { language: 'en', resolvedLanguage: 'en', changeLanguage: async () => {} },
+                  };
+                }
+              `,
+              loader: 'js',
+            }));
+          },
+        },
+        nodeBuiltinBrowserStubPlugin(),
+      ],
+    });
+    const bundleCode = compiled.outputFiles[0].text;
+    const browser = await chromium.launch({ executablePath, headless: true });
+    try {
+      const html = TEST_HTML.replace('</head>', () => `<style>${darkCss}\n${lightCss}</style></head>`);
+      const cases = [
+        { theme: 'dark', width: 760, subWindow: false },
+        { theme: 'light', width: 760, subWindow: false },
+        { theme: 'dark', width: 520, subWindow: true },
+        { theme: 'light', width: 520, subWindow: true },
+      ] as const;
+
+      for (const tc of cases) {
+        const page = await browser.newPage({ viewport: { width: tc.subWindow ? 900 : tc.width, height: 700 } });
+        try {
+          await page.route('https://imcodes.test/**', (route) => route.fulfill({ contentType: 'text/html', body: html }));
+          await page.goto('https://imcodes.test/');
+          await page.addScriptTag({ content: bundleCode });
+          await page.evaluate((arg) => { window.__mountDesktopVoice(arg); }, tc);
+          await page.waitForSelector('[data-testid="desktop-voice-engine-select"]');
+          await page.waitForSelector('[data-testid="pc-voice-mic-select"]');
+
+          const engineSelect = page.getByTestId('desktop-voice-engine-select');
+          await engineSelect.selectOption('remote:env-default');
+          expect(await engineSelect.inputValue()).toBe('remote:env-default');
+          await engineSelect.selectOption('local');
+          expect(await engineSelect.inputValue()).toBe('local');
+
+          const metrics = await page.evaluate((subWindow) => {
+            const root = (subWindow ? document.querySelector('.subsession-window') : document.querySelector('.controls-wrapper')) as HTMLElement | null;
+            const select = document.querySelector('[data-testid="desktop-voice-engine-select"]') as HTMLSelectElement | null;
+            const micSelect = document.querySelector('[data-testid="pc-voice-mic-select"]') as HTMLSelectElement | null;
+            const micBtn = document.querySelector('button[data-voice-trigger="desktop"]') as HTMLElement | null;
+            if (!root || !select || !micSelect || !micBtn) {
+              return { found: false };
+            }
+            const controlsRow = select.parentElement as HTMLElement;
+            const rowRect = controlsRow.getBoundingClientRect();
+            const rootRect = root.getBoundingClientRect();
+            const items = Array.from(controlsRow.querySelectorAll('button, select')).filter((el) => {
+              const s = getComputedStyle(el);
+              const r = el.getBoundingClientRect();
+              return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 0 && r.height > 0;
+            });
+            const rects = items.map((el) => ({
+              id: el.getAttribute('data-testid') || el.getAttribute('data-voice-trigger') || el.className || 'ctl',
+              r: el.getBoundingClientRect(),
+            }));
+            const overlaps: string[] = [];
+            for (let i = 0; i < rects.length; i += 1) {
+              for (let j = i + 1; j < rects.length; j += 1) {
+                const a = rects[i]!.r;
+                const b = rects[j]!.r;
+                if (Math.min(a.right, b.right) - Math.max(a.left, b.left) > 1 && Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 1) {
+                  overlaps.push(`${rects[i]!.id}<->${rects[j]!.id}`);
+                }
+              }
+            }
+            const selectRect = select.getBoundingClientRect();
+            const micRect = micBtn.getBoundingClientRect();
+            return {
+              found: true,
+              adjacent: select.previousElementSibling === micBtn,
+              selectToRightOfMic: selectRect.left >= micRect.right - 2 || selectRect.top >= micRect.bottom - 2,
+              selectWidth: Math.round(selectRect.width),
+              rowOverflow: controlsRow.scrollWidth > controlsRow.clientWidth + 1,
+              rootOverflow: root.scrollWidth > root.clientWidth + 1,
+              selectOutsideRoot: selectRect.left < rootRect.left - 1 || selectRect.right > rootRect.right + 1,
+              micSelectOutsideRoot: micSelect.getBoundingClientRect().right > rootRect.right + 1,
+              rowRightClipped: rowRect.right > rootRect.right + 1,
+              overlaps,
+            };
+          }, tc.subWindow);
+
+          const label = `theme=${tc.theme} width=${tc.width} subWindow=${tc.subWindow}`;
+          expect(metrics.found, label).toBe(true);
+          expect(metrics.adjacent, label).toBe(true);
+          expect(metrics.selectToRightOfMic, label).toBe(true);
+          expect(metrics.selectWidth, label).toBeGreaterThan(24);
+          expect(metrics.selectWidth, label).toBeLessThanOrEqual(133);
+          expect(metrics.rowOverflow, label).toBe(false);
+          expect(metrics.rootOverflow, label).toBe(false);
+          expect(metrics.selectOutsideRoot, label).toBe(false);
+          expect(metrics.micSelectOutsideRoot, label).toBe(false);
+          expect(metrics.rowRightClipped, label).toBe(false);
+          expect(metrics.overlaps, label).toEqual([]);
+        } finally {
+          await page.close();
+        }
+      }
+
+      // Mobile 390px: desktop switcher MUST stay hidden.
+      const mobilePage = await browser.newPage({ ...devices['Pixel 7'], viewport: { width: 390, height: 844 } });
+      try {
+        await mobilePage.route('https://imcodes.test/**', (route) => route.fulfill({ contentType: 'text/html', body: html }));
+        await mobilePage.goto('https://imcodes.test/');
+        await mobilePage.addScriptTag({ content: bundleCode });
+        await mobilePage.evaluate(() => { window.__mountMobileVoice(); });
+        expect(await mobilePage.locator('[data-testid="desktop-voice-engine-select"]').count()).toBe(0);
+      } finally {
+        await mobilePage.close();
+      }
+    } finally {
+      await browser.close();
+    }
+  });
 });

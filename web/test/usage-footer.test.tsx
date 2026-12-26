@@ -2,7 +2,7 @@
  * @vitest-environment jsdom
  */
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { render, screen, cleanup, fireEvent, waitFor } from '@testing-library/preact';
+import { act, render, screen, cleanup, fireEvent, waitFor } from '@testing-library/preact';
 import { h } from 'preact';
 
 const toolPref = vi.hoisted(() => ({
@@ -21,6 +21,7 @@ vi.mock('react-i18next', () => ({
         'session.state_error': 'Session error',
         'session.state_error_detail': 'Error: {{error}}',
         'session.state_stop_requested': 'Stop requested',
+        'transport_chat.streaming': 'Thinking...',
       };
       if (translations[key]) {
         return translations[key].replace(/\{\{(\w+)\}\}/g, (_, name) => String(opts?.[name] ?? ''));
@@ -382,7 +383,7 @@ describe('UsageFooter', () => {
     const runningStatus = container.querySelector('.session-live-status-inline') as HTMLSpanElement | null;
     expectRobotAvatar(runningStatus);
     expect(runningStatus?.textContent).toContain('💭');
-    expect(runningStatus?.getAttribute('aria-label')).toContain('thinking');
+    expect(runningStatus?.getAttribute('aria-label')).toContain('Thinking');
     expect(container.querySelector('.session-live-status-inline.thinking')).toBeTruthy();
     expect(container.querySelector('.session-live-status-inline.thinking .session-live-status-emoji.thought')).toBeTruthy();
     expect(container.querySelector('.session-live-status-text')?.textContent).toContain('thinking');
@@ -1003,5 +1004,168 @@ describe('UsageFooter', () => {
     expect(unsetView.container.querySelector('.shortcut-btn-tools')?.className).not.toContain('is-undecided');
     expect(unsetView.container.querySelector('.shortcut-btn-tools')?.getAttribute('aria-pressed')).toBe('false');
     unsetView.unmount();
+  });
+
+  it('ticks thinking seconds strictly inside LiveThinkingStatusText without re-rendering UsageFooter, stops when visible=false, and respects explicit now override', async () => {
+    vi.useFakeTimers();
+    const debugRoot = window as unknown as {
+      __imcodesRenderDebug?: { enabled?: boolean; renders?: Record<string, Record<string, number>> };
+    };
+    const prevDebug = debugRoot.__imcodesRenderDebug;
+    debugRoot.__imcodesRenderDebug = { enabled: true, renders: {} };
+    try {
+      const startTs = new Date(2026, 4, 12, 7, 8, 9).getTime();
+      vi.setSystemTime(startTs + 5_000);
+      const usage = {
+        inputTokens: 100,
+        cacheTokens: 0,
+        contextWindow: 100_000,
+        model: 'coder-model',
+      };
+      const getFooterRenderCount = () => Object.values(debugRoot.__imcodesRenderDebug?.renders?.UsageFooter ?? {})
+        .reduce((sum, n) => sum + n, 0);
+
+      const { container, rerender } = render(
+        <UsageFooter
+          usage={usage}
+          sessionName="deck_test_brain"
+          sessionState="running"
+          activeThinkingTs={startTs}
+          visible={true}
+        />,
+      );
+
+      const statusTextEl = container.querySelector('.session-live-status-text') as HTMLElement | null;
+      const secLeafEl = container.querySelector('.session-live-status-thinking-sec') as HTMLElement | null;
+      expect(statusTextEl?.textContent).toBe('thinking 5');
+      expect(secLeafEl?.textContent).toBe('5');
+      expect(container.querySelector('.session-live-status-inline')?.getAttribute('aria-label')).toBe('Thinking...');
+      const rendersAfterMount = getFooterRenderCount();
+      expect(rendersAfterMount).toBeGreaterThanOrEqual(1);
+
+      const mutations: MutationRecord[] = [];
+      const observer = new MutationObserver((records) => {
+        mutations.push(...records);
+      });
+      observer.observe(statusTextEl!, { childList: true, characterData: true, attributes: true, subtree: true });
+      observer.takeRecords();
+
+      await act(async () => {
+        vi.advanceTimersByTime(3_000);
+      });
+
+      const drained = observer.takeRecords();
+      observer.disconnect();
+      const allMutations = [...mutations, ...drained];
+
+      expect(statusTextEl?.textContent).toBe('thinking 8');
+      expect(secLeafEl?.textContent).toBe('8');
+      expect(getFooterRenderCount()).toBe(rendersAfterMount);
+      expect(allMutations.length).toBeGreaterThan(0);
+      for (const rec of allMutations) {
+        const owner = rec.target.nodeType === Node.TEXT_NODE ? rec.target.parentElement : rec.target;
+        expect(owner === secLeafEl || secLeafEl!.contains(owner)).toBe(true);
+      }
+
+      // When hidden, ticker stops updating and UsageFooter does not re-render on subsequent ticks.
+      rerender(
+        <UsageFooter
+          usage={usage}
+          sessionName="deck_test_brain"
+          sessionState="running"
+          activeThinkingTs={startTs}
+          visible={false}
+        />,
+      );
+      const frozenText = container.querySelector('.session-live-status-text')?.textContent;
+      const rendersWhenHidden = getFooterRenderCount();
+
+      await act(async () => {
+        vi.advanceTimersByTime(5_000);
+      });
+
+      expect(container.querySelector('.session-live-status-text')?.textContent).toBe(frozenText);
+      expect(getFooterRenderCount()).toBe(rendersWhenHidden);
+
+      // Explicit now override stays deterministic with zero live ticker advancement.
+      rerender(
+        <UsageFooter
+          usage={usage}
+          sessionName="deck_test_brain"
+          sessionState="running"
+          activeThinkingTs={startTs}
+          visible={true}
+          now={startTs + 42_000}
+        />,
+      );
+      expect(container.querySelector('.session-live-status-text')?.textContent).toBe('thinking 42');
+      expect(container.querySelector('.session-live-status-inline')?.getAttribute('aria-label')).toBe('thinking 42');
+      const rendersWithOverride = getFooterRenderCount();
+
+      await act(async () => {
+        vi.advanceTimersByTime(5_000);
+      });
+
+      expect(container.querySelector('.session-live-status-text')?.textContent).toBe('thinking 42');
+      expect(getFooterRenderCount()).toBe(rendersWithOverride);
+
+      // Digit rollover (99999 -> 100000 -> 100001): width expands strictly once on digit jump, then stays constant.
+      // (This test mock formats chat.thinking_running as `thinking ${sec}` with no trailing 's'.)
+      rerender(
+        <UsageFooter
+          usage={usage}
+          sessionName="deck_test_brain"
+          sessionState="running"
+          activeThinkingTs={startTs}
+          visible={true}
+          now={startTs + 99_999_000}
+        />,
+      );
+      const rolloverLeaf = container.querySelector('.session-live-status-thinking-sec') as HTMLElement;
+      expect(rolloverLeaf.textContent).toBe('99999');
+      expect(rolloverLeaf.style.width).toBe('');
+
+      rerender(
+        <UsageFooter
+          usage={usage}
+          sessionName="deck_test_brain"
+          sessionState="running"
+          activeThinkingTs={startTs}
+          visible={true}
+          now={startTs + 100_000_000}
+        />,
+      );
+      expect(rolloverLeaf.textContent).toBe('100000');
+      expect(rolloverLeaf.style.width).toBe('7ch');
+
+      rerender(
+        <UsageFooter
+          usage={usage}
+          sessionName="deck_test_brain"
+          sessionState="running"
+          activeThinkingTs={startTs}
+          visible={true}
+          now={startTs + 100_001_000}
+        />,
+      );
+      expect(rolloverLeaf.textContent).toBe('100001');
+      expect(rolloverLeaf.style.width).toBe('7ch');
+
+      rerender(
+        <UsageFooter
+          usage={usage}
+          sessionName="deck_test_brain"
+          sessionState="running"
+          activeThinkingTs={startTs}
+          visible={true}
+          now={startTs + 1_234_567_000}
+        />,
+      );
+      expect(rolloverLeaf.textContent).toBe('1234567');
+      expect(rolloverLeaf.style.width).toBe('8.5ch');
+    } finally {
+      debugRoot.__imcodesRenderDebug = prevDebug;
+      vi.useRealTimers();
+    }
   });
 });

@@ -300,12 +300,13 @@ describe('windows remote-desktop build manifests', () => {
     // Exact set equality in BOTH directions: a target deleted from BUILD.gn
     // and a source deleted from $ExpectedSources each turn this red.
     expect(derived).toEqual([...testTargets].sort());
-    expect(derived.length).toBe(12);
+    expect(derived.length).toBe(13);
     // Named explicitly, because these two are the ones that went unbuilt.
     expect(derived).toContain('windows_platform_adapters_unittests');
     expect(derived).toContain('pipe_ipc_unittests');
     expect(derived).toContain('peer_session_unittests');
     expect(derived).toContain('wasapi_loopback_capture_unittests');
+    expect(derived).toContain('external_display_source_unittests');
 
     // The script must DERIVE, not restate. A hand-written list would satisfy
     // the set comparison above on the day it was written and drift the next

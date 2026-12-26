@@ -2929,4 +2929,553 @@ describe('ChatView deliverable entry-point integration', () => {
     expect(lruRanges.some((r) => r.startTs === 10_000 && r.endTs === 10_500)).toBe(false);
     expect(lruRanges.filter((r) => r.endTs !== Number.POSITIVE_INFINITY)).toHaveLength(16);
   });
+
+  it('renders category counts in dropdown options and degrades gracefully when byCategory is absent', () => {
+    const props = {
+      expanded: true,
+      onExpandedChange: vi.fn(),
+      items: [] as DeliverableRecord[],
+      total: 0,
+      page: 1,
+      totalPages: 1,
+      counts: {
+        total: 12,
+        pinned: 2,
+        currentSession: 5,
+        byCategory: {
+          all: 12,
+          bundle: 2,
+          video: 3,
+          audio: 0,
+          image: 5,
+          document: 1,
+          archive: 0,
+          code: 1,
+          dir: 0,
+          cloud_doc: 2,
+          url: 0,
+          other: 0,
+        },
+      },
+      scope: DELIVERABLE_SCOPES.ALL,
+      category: 'video' as const,
+      pinnedOnly: false,
+      query: '',
+      loading: false,
+      mutating: false,
+      error: null,
+      currentServerId: 'srv_1',
+      currentProjectDir: '/work',
+      currentSessionName: 'deck_demo_brain',
+      onScopeChange: vi.fn(),
+      onCategoryChange: vi.fn(),
+      onPinnedOnlyChange: vi.fn(),
+      onQueryChange: vi.fn(),
+      onPageChange: vi.fn(),
+      onOpenItem: vi.fn(),
+      onJumpToSource: vi.fn(),
+      onUpdate: vi.fn().mockResolvedValue(makeDeliverable()),
+      onTogglePin: vi.fn(),
+      onDelete: vi.fn().mockResolvedValue(true),
+      onRefresh: vi.fn(),
+      onDismissError: vi.fn(),
+      onClearFocus: vi.fn(),
+    };
+    const withCounts = render(h(DeliverablesBar, props));
+    const select = withCounts.getByLabelText('deliverables.categoryLabel') as HTMLSelectElement;
+    const optionTexts = Array.from(select.options).map((o) => o.textContent);
+    expect(optionTexts).toContain('deliverables.cat_all (12)');
+    expect(optionTexts).toContain('deliverables.cat_bundle (2)');
+    expect(optionTexts).toContain('deliverables.cat_video (3)');
+    expect(optionTexts).toContain('deliverables.cat_image (5)');
+    expect(optionTexts).toContain('deliverables.cat_audio (0)');
+    expect(optionTexts).toContain('deliverables.cat_cloud_doc (2)');
+    expect(optionTexts.every((text) => !text?.includes('undefined') && !text?.includes('NaN'))).toBe(true);
+
+    // Rerender with legacy response omitting byCategory: falls back to plain labels.
+    withCounts.rerender(h(DeliverablesBar, {
+      ...props,
+      counts: { total: 12, pinned: 2, currentSession: 5 },
+    }));
+    const legacyTexts = Array.from(select.options).map((o) => o.textContent);
+    expect(legacyTexts).toContain('deliverables.cat_all');
+    expect(legacyTexts).toContain('deliverables.cat_video');
+    expect(legacyTexts.every((text) => !text?.includes('('))).toBe(true);
+  });
+
+  it('updates byCategory on filter changes and preserves it across background session refreshes', async () => {
+    apiMocks.listDeliverables.mockImplementation(async (params: {
+      scope?: string;
+      category?: string;
+      pinnedOnly?: boolean;
+      q?: string;
+      pageSize?: number;
+    }) => {
+      // Background session capsule fetch (MAX_PAGE_SIZE, no category/pinnedOnly/query).
+      if (params.pageSize === 50 && params.scope === DELIVERABLE_SCOPES.SESSION) {
+        return {
+          items: [],
+          total: 2,
+          page: 1,
+          pageSize: 50,
+          totalPages: 1,
+          counts: {
+            total: 10,
+            pinned: 1,
+            currentSession: 2,
+            byCategory: { all: 2, video: 1, image: 1 },
+          },
+        };
+      }
+      if (params.pinnedOnly) {
+        return {
+          items: [],
+          total: 1,
+          page: 1,
+          pageSize: 20,
+          totalPages: 1,
+          counts: {
+            total: 10,
+            pinned: 1,
+            currentSession: 2,
+            byCategory: { all: 1, video: 1, image: 0 },
+          },
+        };
+      }
+      if (params.scope === DELIVERABLE_SCOPES.ALL) {
+        return {
+          items: [],
+          total: 10,
+          page: 1,
+          pageSize: 20,
+          totalPages: 1,
+          counts: {
+            total: 10,
+            pinned: 1,
+            currentSession: 2,
+            byCategory: { all: 10, video: 4, image: 6 },
+          },
+        };
+      }
+      return {
+        items: [],
+        total: 2,
+        page: 1,
+        pageSize: 20,
+        totalPages: 1,
+        counts: {
+          total: 10,
+          pinned: 1,
+          currentSession: 2,
+          byCategory: { all: 2, video: 1, image: 1 },
+        },
+      };
+    });
+
+    let latest: ReturnType<typeof useDeliverables> | null = null;
+    function Harness() {
+      latest = useDeliverables({ serverId: 'srv_1', sessionName: 'deck_demo_brain', projectDir: '/work', enabled: true });
+      return h('div', null, `${latest.counts.byCategory?.all ?? 'none'}:${latest.counts.byCategory?.image ?? 'none'}`);
+    }
+    render(h(Harness, {}));
+    await waitFor(() => expect(latest?.counts.byCategory?.all).toBe(2));
+
+    latest!.setScope(DELIVERABLE_SCOPES.ALL);
+    await waitFor(() => expect(latest?.counts.byCategory).toEqual({ all: 10, video: 4, image: 6 }));
+
+    // Trigger background refresh: session fetch returns {all:2,video:1,image:1}, panel fetch returns {all:10,video:4,image:6}.
+    // Switch pinnedOnly=true and verify panel counts update cleanly to {all:1,video:1,image:0}.
+    latest!.setPinnedOnly(true);
+    await waitFor(() => expect(latest?.counts.byCategory).toEqual({ all: 1, video: 1, image: 0 }));
+
+    // Confirm background session fetch alone does not overwrite panel counts.
+    await latest!.refresh();
+    await waitFor(() => expect(latest?.counts.byCategory).toEqual({ all: 1, video: 1, image: 0 }));
+  });
+
+  it('hides stale byCategory while switching filters or on request failure, then shows new counts on retry', async () => {
+    let failPinned = true;
+    apiMocks.listDeliverables.mockImplementation(async (params: {
+      scope?: string;
+      category?: string;
+      pinnedOnly?: boolean;
+      pageSize?: number;
+    }) => {
+      if (params.pageSize === 50 && params.scope === DELIVERABLE_SCOPES.SESSION) {
+        return {
+          items: [],
+          total: 12,
+          page: 1,
+          pageSize: 50,
+          totalPages: 1,
+          counts: { total: 12, pinned: 2, currentSession: 12, byCategory: { all: 12, video: 8 } },
+        };
+      }
+      if (params.pinnedOnly) {
+        if (failPinned) {
+          throw new Error('network_failure');
+        }
+        return {
+          items: [],
+          total: 2,
+          page: 1,
+          pageSize: 20,
+          totalPages: 1,
+          counts: { total: 12, pinned: 2, currentSession: 12, byCategory: { all: 2, video: 1 } },
+        };
+      }
+      return {
+        items: [],
+        total: 12,
+        page: 1,
+        pageSize: 20,
+        totalPages: 1,
+        counts: { total: 12, pinned: 2, currentSession: 12, byCategory: { all: 12, video: 8 } },
+      };
+    });
+
+    let latest: ReturnType<typeof useDeliverables> | null = null;
+    function Harness() {
+      latest = useDeliverables({ serverId: 'srv_1', sessionName: 'deck_demo_brain', projectDir: '/work', enabled: true });
+      return h(DeliverablesBar, {
+        expanded: true,
+        onExpandedChange: vi.fn(),
+        items: latest.items,
+        total: latest.total,
+        page: latest.page,
+        totalPages: latest.totalPages,
+        counts: latest.counts,
+        scope: latest.scope,
+        category: latest.category,
+        pinnedOnly: latest.pinnedOnly,
+        query: latest.query,
+        loading: latest.loading,
+        mutating: latest.mutating,
+        error: latest.error,
+        currentServerId: 'srv_1',
+        currentProjectDir: '/work',
+        currentSessionName: 'deck_demo_brain',
+        onScopeChange: latest.setScope,
+        onCategoryChange: latest.setCategory,
+        onPinnedOnlyChange: latest.setPinnedOnly,
+        onQueryChange: latest.setQuery,
+        onPageChange: latest.setPage,
+        onOpenItem: vi.fn(),
+        onJumpToSource: vi.fn(),
+        onUpdate: latest.update,
+        onTogglePin: latest.togglePin,
+        onDelete: latest.remove,
+        onRefresh: () => void latest?.refresh(),
+        onDismissError: latest.clearError,
+      });
+    }
+
+    const view = render(h(Harness, {}));
+    const select = () => view.getByLabelText('deliverables.categoryLabel') as HTMLSelectElement;
+    const optionTexts = () => Array.from(select().options).map((o) => o.textContent);
+
+    // A succeeds -> shows A counts.
+    await waitFor(() => expect(latest?.counts.byCategory).toEqual({ all: 12, video: 8 }));
+    expect(optionTexts()).toContain('deliverables.cat_all (12)');
+    expect(optionTexts()).toContain('deliverables.cat_video (8)');
+
+    // Switching category keeps the same filter counts visible.
+    latest!.setCategory('video');
+    await waitFor(() => expect(latest?.category).toBe('video'));
+    expect(latest?.counts.byCategory).toEqual({ all: 12, video: 8 });
+    expect(optionTexts()).toContain('deliverables.cat_video (8)');
+
+    // Switch to B (pinnedOnly=true) which fails -> error set and NO stale A counts displayed.
+    latest!.setPinnedOnly(true);
+    await waitFor(() => expect(latest?.error).toBe('network_failure'));
+    expect(latest?.pinnedOnly).toBe(true);
+    expect(latest?.counts.byCategory).toBeUndefined();
+    expect(optionTexts()).toContain('deliverables.cat_all');
+    expect(optionTexts()).toContain('deliverables.cat_video');
+    expect(optionTexts().every((text) => !text?.includes('('))).toBe(true);
+
+    // Retry B succeeds -> shows B counts.
+    failPinned = false;
+    await latest!.refresh();
+    await waitFor(() => expect(latest?.counts.byCategory).toEqual({ all: 2, video: 1 }));
+    expect(latest?.error).toBeNull();
+    expect(optionTexts()).toContain('deliverables.cat_all (2)');
+    expect(optionTexts()).toContain('deliverables.cat_video (1)');
+  });
+});
+
+describe('DeliverablesBar foreground overlay interaction & Escape guards', () => {
+  const makeOverlayBarProps = (overrides?: Partial<Parameters<typeof DeliverablesBar>[0]>) => ({
+    expanded: true,
+    onExpandedChange: vi.fn(),
+    items: [] as DeliverableRecord[],
+    total: 0,
+    page: 1,
+    totalPages: 1,
+    counts: { total: 0, pinned: 0, currentSession: 0 },
+    scope: DELIVERABLE_SCOPES.ALL,
+    category: 'all' as const,
+    pinnedOnly: false,
+    query: '',
+    loading: false,
+    mutating: false,
+    error: null,
+    currentServerId: 'srv_1',
+    currentProjectDir: '/work',
+    currentSessionName: 'deck_demo_brain',
+    servers: [
+      { id: 'srv_1', name: 'Box 1', online: true },
+      { id: 'srv_2', name: 'Box 2', online: false },
+    ],
+    onScopeChange: vi.fn(),
+    onCategoryChange: vi.fn(),
+    onPinnedOnlyChange: vi.fn(),
+    onQueryChange: vi.fn(),
+    onPageChange: vi.fn(),
+    onOpenItem: vi.fn(),
+    onJumpToSource: vi.fn(),
+    onUpdate: vi.fn().mockResolvedValue(makeDeliverable()),
+    onTogglePin: vi.fn(),
+    onDelete: vi.fn().mockResolvedValue(true),
+    onRefresh: vi.fn(),
+    onDismissError: vi.fn(),
+    onClearFocus: vi.fn(),
+    ...overrides,
+  });
+
+  it('keeps expanded when clicking inside or synchronously closing foreground preview overlays, dialogs, lightbox, and minimized dock', () => {
+    const onExpandedChange = vi.fn();
+    render(h(DeliverablesBar, makeOverlayBarProps({
+      items: [makeDeliverable({ id: 'del_ov_1', title: 'Overlay Item' })],
+      onExpandedChange,
+    })));
+
+    const cases: Array<{ label: string; create: () => { root: HTMLElement; closeBtn: HTMLButtonElement; bodyEl: HTMLElement } }> = [
+      {
+        label: 'desktop floating-panel',
+        create: () => {
+          const root = document.createElement('div');
+          root.className = 'floating-panel';
+          const bodyEl = document.createElement('div');
+          const closeBtn = document.createElement('button');
+          root.append(bodyEl, closeBtn);
+          document.body.appendChild(root);
+          return { root, closeBtn, bodyEl };
+        },
+      },
+      {
+        label: 'mobile floating-panel',
+        create: () => {
+          const root = document.createElement('div');
+          root.className = 'floating-panel is-mobile';
+          const bodyEl = document.createElement('div');
+          const closeBtn = document.createElement('button');
+          root.append(bodyEl, closeBtn);
+          document.body.appendChild(root);
+          return { root, closeBtn, bodyEl };
+        },
+      },
+      {
+        label: 'deliverable-file-browser-window',
+        create: () => {
+          const root = document.createElement('div');
+          root.dataset.testid = 'deliverable-file-browser-window';
+          const bodyEl = document.createElement('div');
+          const closeBtn = document.createElement('button');
+          root.append(bodyEl, closeBtn);
+          document.body.appendChild(root);
+          return { root, closeBtn, bodyEl };
+        },
+      },
+      {
+        label: 'minimized-doc-dock',
+        create: () => {
+          const root = document.createElement('div');
+          root.className = 'minimized-doc-dock';
+          root.dataset.testid = 'minimized-doc-dock';
+          const bodyEl = document.createElement('div');
+          const closeBtn = document.createElement('button');
+          root.append(bodyEl, closeBtn);
+          document.body.appendChild(root);
+          return { root, closeBtn, bodyEl };
+        },
+      },
+      {
+        label: 'image lightbox',
+        create: () => {
+          const root = document.createElement('div');
+          root.className = 'fb-lightbox';
+          root.setAttribute('role', 'dialog');
+          root.setAttribute('aria-modal', 'true');
+          const bodyEl = document.createElement('img');
+          const closeBtn = document.createElement('button');
+          root.append(bodyEl, closeBtn);
+          document.body.appendChild(root);
+          return { root, closeBtn, bodyEl };
+        },
+      },
+      {
+        label: 'foreground role=dialog',
+        create: () => {
+          const root = document.createElement('div');
+          root.setAttribute('role', 'dialog');
+          const bodyEl = document.createElement('div');
+          const closeBtn = document.createElement('button');
+          root.append(bodyEl, closeBtn);
+          document.body.appendChild(root);
+          return { root, closeBtn, bodyEl };
+        },
+      },
+    ];
+
+    for (const c of cases) {
+      const { root, closeBtn, bodyEl } = c.create();
+      // 1. Clicking inside overlay content keeps deliverables expanded
+      fireEvent.click(bodyEl);
+      expect(onExpandedChange, `${c.label} inner click`).not.toHaveBeenCalled();
+
+      // 2. Clicking close button that synchronously detaches BOTH the button and the overlay root
+      //    before click bubbles to document: target.closest() is null at document phase, so only the
+      //    native composedPath() keeps DeliverablesBar expanded.
+      let closestAtDocument: Element | null | undefined;
+      const docProbe = (ev: MouseEvent) => {
+        const t = ev.target;
+        closestAtDocument = t instanceof Element
+          ? t.closest('.floating-panel, [data-testid="deliverable-file-browser-window"], [data-testid="minimized-doc-dock"], .fb-lightbox, [role="dialog"]')
+          : null;
+      };
+      document.addEventListener('click', docProbe, { once: true });
+      closeBtn.addEventListener('click', () => {
+        closeBtn.remove();
+        root.remove();
+      });
+      closeBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      expect(document.body.contains(root), `${c.label} root detached`).toBe(false);
+      expect(closeBtn.parentElement, `${c.label} button detached`).toBeNull();
+      expect(closestAtDocument, `${c.label} closest() at document`).toBeNull();
+      expect(onExpandedChange, `${c.label} synchronous close`).not.toHaveBeenCalled();
+    }
+
+    // 3. Clicking ordinary blank area outside closes DeliverablesBar normally
+    const chatBlank = document.createElement('div');
+    chatBlank.className = 'chat-view';
+    document.body.appendChild(chatBlank);
+    fireEvent.click(chatBlank);
+    expect(onExpandedChange).toHaveBeenCalledWith(false);
+    chatBlank.remove();
+  });
+
+  it('ignores Escape when a visible foreground overlay is open or just unmounted via composedPath, and closes once minimized or gone', () => {
+    const onExpandedChange = vi.fn();
+    render(h(DeliverablesBar, makeOverlayBarProps({
+      items: [makeDeliverable({ id: 'del_ov_esc', title: 'Escape Item' })],
+      onExpandedChange,
+    })));
+
+    // 1. Visible floating-panel blocks Escape
+    const panel = document.createElement('div');
+    panel.className = 'floating-panel';
+    const nested = document.createElement('div');
+    panel.appendChild(nested);
+    document.body.appendChild(panel);
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(onExpandedChange).not.toHaveBeenCalled();
+
+    // 2. Minimized floating-panel (even with nested dialog inside) does NOT block Escape
+    panel.classList.add('is-minimized');
+    const hiddenDialog = document.createElement('div');
+    hiddenDialog.setAttribute('role', 'dialog');
+    panel.appendChild(hiddenDialog);
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(onExpandedChange).toHaveBeenCalledTimes(1);
+    expect(onExpandedChange).toHaveBeenCalledWith(false);
+
+    // 3. Detached overlay in Escape composedPath (closed by its own keydown listener first) still blocks closing DeliverablesBar
+    onExpandedChange.mockClear();
+    panel.classList.remove('is-minimized');
+    panel.remove();
+    const escEvent = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true });
+    Object.defineProperty(escEvent, 'composedPath', {
+      value: () => [nested, panel, document.body, document, window],
+    });
+    document.dispatchEvent(escEvent);
+    expect(onExpandedChange).not.toHaveBeenCalled();
+
+    // 4. Plain Escape with no overlay closes DeliverablesBar normally
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(onExpandedChange).toHaveBeenCalledTimes(1);
+    expect(onExpandedChange).toHaveBeenCalledWith(false);
+  });
+
+  it('excludes own host FloatingPanel and role=dialog in nested mini-chat while still respecting independent preview overlays', () => {
+    const onExpandedChange = vi.fn();
+    const hostPanel = document.createElement('div');
+    hostPanel.className = 'floating-panel';
+    const hostDialog = document.createElement('div');
+    hostDialog.setAttribute('role', 'dialog');
+    hostDialog.className = 'cloud-docs-mini-chat';
+    const mountPoint = document.createElement('div');
+    const msgArea = document.createElement('div');
+    msgArea.className = 'chat-msg-area';
+    hostDialog.append(mountPoint, msgArea);
+    hostPanel.appendChild(hostDialog);
+    document.body.appendChild(hostPanel);
+
+    const view = render(
+      h(DeliverablesBar, makeOverlayBarProps({
+        items: [makeDeliverable({ id: 'del_mini_1', title: 'Mini Chat Item' })],
+        onExpandedChange,
+      })),
+      { container: mountPoint },
+    );
+
+    try {
+      // 1. Clicking ordinary message area inside own host dialog/FloatingPanel MUST close DeliverablesBar
+      fireEvent.click(msgArea);
+      expect(onExpandedChange).toHaveBeenCalledTimes(1);
+      expect(onExpandedChange).toHaveBeenCalledWith(false);
+
+      // 2. Pressing Escape with only own host dialog/FloatingPanel open MUST close DeliverablesBar
+      onExpandedChange.mockClear();
+      fireEvent.keyDown(document, { key: 'Escape' });
+      expect(onExpandedChange).toHaveBeenCalledTimes(1);
+      expect(onExpandedChange).toHaveBeenCalledWith(false);
+
+      // 3. Opening an independent preview FloatingPanel keeps DeliverablesBar expanded on inner click & Escape
+      onExpandedChange.mockClear();
+      const previewPanel = document.createElement('div');
+      previewPanel.className = 'floating-panel preview-independent';
+      const previewBody = document.createElement('div');
+      previewPanel.appendChild(previewBody);
+      document.body.appendChild(previewPanel);
+      try {
+        fireEvent.click(previewBody);
+        expect(onExpandedChange).not.toHaveBeenCalled();
+        fireEvent.keyDown(document, { key: 'Escape' });
+        expect(onExpandedChange).not.toHaveBeenCalled();
+      } finally {
+        previewPanel.remove();
+      }
+
+      // 4. Independent preview nested inside the host dialog also keeps DeliverablesBar expanded
+      onExpandedChange.mockClear();
+      const nestedPreview = document.createElement('div');
+      nestedPreview.setAttribute('role', 'dialog');
+      nestedPreview.className = 'nested-independent-preview';
+      const nestedPreviewBody = document.createElement('div');
+      nestedPreview.appendChild(nestedPreviewBody);
+      hostDialog.appendChild(nestedPreview);
+      try {
+        fireEvent.click(nestedPreviewBody);
+        expect(onExpandedChange).not.toHaveBeenCalled();
+        fireEvent.keyDown(document, { key: 'Escape' });
+        expect(onExpandedChange).not.toHaveBeenCalled();
+      } finally {
+        nestedPreview.remove();
+      }
+    } finally {
+      view.unmount();
+      hostPanel.remove();
+    }
+  });
 });

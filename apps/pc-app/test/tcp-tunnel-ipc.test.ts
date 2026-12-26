@@ -41,7 +41,16 @@ describe('pc-app tcp-tunnel-ipc', () => {
   });
 
   it('keeps wire constants aligned with shared/local-tcp-tunnel.ts', () => {
-    expect(PC_APP_TCP_TUNNEL_OP).toEqual(TCP_TUNNEL_OP);
+    expect(PC_APP_TCP_TUNNEL_OP).toEqual({
+      OPEN: TCP_TUNNEL_OP.OPEN,
+      OPENED: TCP_TUNNEL_OP.OPENED,
+      DATA: TCP_TUNNEL_OP.DATA,
+      CLOSE: TCP_TUNNEL_OP.CLOSE,
+      PING: TCP_TUNNEL_OP.PING,
+      PONG: TCP_TUNNEL_OP.PONG,
+    });
+    expect('PAUSE' in PC_APP_TCP_TUNNEL_OP).toBe(false);
+    expect('RESUME' in PC_APP_TCP_TUNNEL_OP).toBe(false);
     expect(PC_APP_TCP_TUNNEL_CLOSE_ABORT).toBe(TCP_TUNNEL_CLOSE_ABORT);
     expect(PC_APP_TCP_TUNNEL_CLOSE_DRAINED).toBe(TCP_TUNNEL_CLOSE_DRAINED);
     expect(PC_APP_TCP_TUNNEL_HEADER_BYTES).toBe(TCP_TUNNEL_CLIENT_HEADER_BYTES);

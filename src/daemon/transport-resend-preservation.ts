@@ -8,8 +8,10 @@ export interface TransportRuntimeQueuePreservationResult {
   beforeCount: number;
   afterCount: number;
   preservedCount: number;
-  /** Entries refused because an existing id carried different private authority. */
+  /** Entries refused because an existing id carried different private authority or queue was full. */
   rejectedCount: number;
+  /** Entries evicted because queue capacity was reached while preserving. */
+  evictedCount: number;
   activeCount: number;
   pendingCount: number;
 }
@@ -21,6 +23,7 @@ function canonicalResendComparisonShape(entry: Pick<
   | 'aliasAudit'
   | 'messageOrigin'
   | 'messagePreamble'
+  | 'targetMachineNodeId'
   | 'attachments'
   | 'sharedActor'
   | 'sharedMachineAuthority'
@@ -37,6 +40,7 @@ function canonicalResendComparisonShape(entry: Pick<
   | 'askQuestionEventId'
   | 'askAnswerCommandId'
   | 'askQuestionBlocked'
+  | 'askQuestionAutoNudge'
   | 'supervisionReference'
   | 'timelineCommitted'
   | 'historyCommitted'
@@ -49,6 +53,7 @@ function canonicalResendComparisonShape(entry: Pick<
     aliasAudit: entry.aliasAudit,
     messageOrigin: entry.messageOrigin,
     messagePreamble: entry.messagePreamble,
+    targetMachineNodeId: entry.targetMachineNodeId,
     attachments: entry.attachments,
     sharedActor: entry.sharedActor,
     sharedMachineAuthority: entry.sharedMachineAuthority,
@@ -65,6 +70,7 @@ function canonicalResendComparisonShape(entry: Pick<
     askQuestionEventId: entry.askQuestionEventId,
     askAnswerCommandId: entry.askAnswerCommandId,
     askQuestionBlocked: entry.askQuestionBlocked,
+    askQuestionAutoNudge: entry.askQuestionAutoNudge,
     supervisionReference: entry.supervisionReference,
     timelineCommitted: entry.timelineCommitted,
     historyCommitted: entry.historyCommitted,
@@ -81,9 +87,11 @@ function preserveEntries(
   legacyByCommandId: Map<string, ReturnType<typeof getResendEntries>[number]>,
   recipient: ReturnType<typeof recipientFromSessionRecord>,
   durableStatuses: Map<string, string>,
-): { preservedCount: number; rejectedCount: number } {
+  preserveExistingOnFull: boolean,
+): { preservedCount: number; rejectedCount: number; evictedCount: number } {
   let preservedCount = 0;
   let rejectedCount = 0;
+  let evictedCount = 0;
   for (const entry of entries) {
     if (seenSnapshotIds.has(entry.clientMessageId)) continue;
     seenSnapshotIds.add(entry.clientMessageId);
@@ -120,6 +128,7 @@ function preserveEntries(
       ...(entry.aliasAudit ? { aliasAudit: entry.aliasAudit } : {}),
       ...(entry.messageOrigin ? { messageOrigin: entry.messageOrigin } : {}),
       ...(entry.messagePreamble ? { messagePreamble: entry.messagePreamble } : {}),
+      ...(entry.targetMachineNodeId ? { targetMachineNodeId: entry.targetMachineNodeId } : {}),
       commandId: entry.clientMessageId,
       clientMessageId: entry.clientMessageId,
       ...(entry.collabMessageId ? { collabMessageId: entry.collabMessageId } : {}),
@@ -144,30 +153,50 @@ function preserveEntries(
       ...(entry.askQuestionEventId ? { askQuestionEventId: entry.askQuestionEventId } : {}),
       ...(entry.askAnswerCommandId ? { askAnswerCommandId: entry.askAnswerCommandId } : {}),
       ...(entry.askQuestionBlocked ? { askQuestionBlocked: true as const } : {}),
+      ...(entry.askQuestionAutoNudge ? { askQuestionAutoNudge: true as const } : {}),
       ...(entry.supervisionReference
         ? { supervisionReference: entry.supervisionReference }
         : {}),
       ...(entry.registeredSystemContract
         ? { registeredSystemContract: entry.registeredSystemContract }
         : {}),
-      ...(entry.nonEvictable ? { nonEvictable: true } : {}),
+      ...(entry.nonEvictable || preserveExistingOnFull ? { nonEvictable: true as const } : {}),
+      ...(preserveExistingOnFull ? { preserveExistingOnFull: true } : {}),
       queuedAt: Date.now(),
     });
     if (!queued.accepted) {
       rejectedCount++;
       continue;
     }
+    if (queued.droppedOldest) {
+      evictedCount++;
+    }
     existingIds.add(entry.clientMessageId);
     if (!existed) preservedCount++;
   }
-  return { preservedCount, rejectedCount };
+  return { preservedCount, rejectedCount, evictedCount };
+}
+
+export interface PreserveTransportRuntimeQueuesOptions {
+  /** Include active in-flight dispatch entries (default true for crash/reconnect recovery). */
+  includeActive?: boolean;
+  /** Additional front-ordered entries (e.g. already-requeued unacked active appends). */
+  extraEntries?: readonly PendingTransportMessage[];
+  /** Refuse new non-duplicate entries instead of evicting existing queued entries when full. */
+  preserveExistingOnFull?: boolean;
 }
 
 export function preserveTransportRuntimeQueuesToResend(
   sessionName: string,
   runtime: TransportSessionRuntime,
+  options?: PreserveTransportRuntimeQueuesOptions,
 ): TransportRuntimeQueuePreservationResult {
-  const activeEntries = runtime.activeDispatchEntriesForResend ?? runtime.activeDispatchEntries ?? [];
+  const includeActive = options?.includeActive !== false;
+  const preserveExistingOnFull = options?.preserveExistingOnFull === true;
+  const activeEntries = includeActive
+    ? (runtime.activeDispatchEntriesForResend ?? runtime.activeDispatchEntries ?? [])
+    : [];
+  const extraEntries = options?.extraEntries ? [...options.extraEntries] : [];
   const pendingEntries = runtime.pendingEntriesForResend ?? runtime.pendingEntries ?? [];
   const beforeCount = getResendCount(sessionName);
   const existingIds = new Set(getResendEntries(sessionName)
@@ -186,18 +215,22 @@ export function preserveTransportRuntimeQueuesToResend(
   }
   const seenSnapshotIds = new Set<string>();
   const active = preserveEntries(
-    sessionName, activeEntries, seenSnapshotIds, existingIds, legacyByCommandId, recipient, durableStatuses,
+    sessionName, activeEntries, seenSnapshotIds, existingIds, legacyByCommandId, recipient, durableStatuses, preserveExistingOnFull,
+  );
+  const extra = preserveEntries(
+    sessionName, extraEntries, seenSnapshotIds, existingIds, legacyByCommandId, recipient, durableStatuses, preserveExistingOnFull,
   );
   const pending = preserveEntries(
-    sessionName, pendingEntries, seenSnapshotIds, existingIds, legacyByCommandId, recipient, durableStatuses,
+    sessionName, pendingEntries, seenSnapshotIds, existingIds, legacyByCommandId, recipient, durableStatuses, preserveExistingOnFull,
   );
   const afterCount = getResendCount(sessionName);
   return {
     beforeCount,
     afterCount,
-    preservedCount: active.preservedCount + pending.preservedCount,
-    rejectedCount: active.rejectedCount + pending.rejectedCount,
+    preservedCount: active.preservedCount + extra.preservedCount + pending.preservedCount,
+    rejectedCount: active.rejectedCount + extra.rejectedCount + pending.rejectedCount,
+    evictedCount: active.evictedCount + extra.evictedCount + pending.evictedCount,
     activeCount: activeEntries.length,
-    pendingCount: pendingEntries.length,
+    pendingCount: extraEntries.length + pendingEntries.length,
   };
 }

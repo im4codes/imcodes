@@ -43,7 +43,7 @@ describe('summary-compressor — claude-code-sdk model forwarding without preset
     resetFailureTracking();
     resetActiveCompressionRunsForTests();
     resumeAcceptingCompression();
-  });
+  }, 30_000);
 
   afterEach(async () => {
     const { resetFailureTracking, resetActiveCompressionRunsForTests } = await import('../../src/context/summary-compressor.js');

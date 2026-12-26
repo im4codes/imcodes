@@ -2667,4 +2667,64 @@ describe('RepoPage', () => {
       vi.useRealTimers();
     }
   });
+
+  it('skips background CI auto-refresh while document is hidden and resumes polling once visible again', async () => {
+    vi.useFakeTimers();
+    const origVisibilityDescriptor = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    const setVisibility = (state: 'hidden' | 'visible') => {
+      Object.defineProperty(document, 'visibilityState', {
+        configurable: true,
+        get: () => state,
+      });
+    };
+    try {
+      setVisibility('visible');
+      const { ws, respondDetectFlat, respondTab, repoListActions } = makeWs();
+      render(<RepoPage ws={ws} projectDir={PROJECT_DIR} initialTab="actions" onBack={vi.fn()} />);
+
+      await act(async () => {
+        respondDetectFlat({ status: 'ok', info: { platform: 'github', owner: 'acme', repo: 'widgets', defaultBranch: 'main' } });
+      });
+      await act(async () => {
+        respondTab('repo.actions_response', PROJECT_DIR, [
+          {
+            id: 701,
+            runNumber: 1,
+            name: 'Nightly CI',
+            status: 'completed',
+            conclusion: 'success',
+            branch: 'main',
+            commitSha: 'aaa1111',
+            event: 'push',
+            createdAt: Date.now() - 5000,
+            url: 'https://github.com/acme/widgets/actions/runs/701',
+          },
+        ]);
+      });
+
+      const initialCalls = repoListActions.mock.calls.length;
+      expect(initialCalls).toBeGreaterThanOrEqual(1);
+
+      // Hidden tab: 60s interval tick must skip silentRefreshTab('actions').
+      setVisibility('hidden');
+      await act(async () => {
+        vi.advanceTimersByTime(65_000);
+      });
+      expect(repoListActions).toHaveBeenCalledTimes(initialCalls);
+
+      // Visible again: next 60s tick must resume polling.
+      setVisibility('visible');
+      await act(async () => {
+        vi.advanceTimersByTime(65_000);
+      });
+      expect(repoListActions).toHaveBeenCalledTimes(initialCalls + 1);
+    } finally {
+      if (origVisibilityDescriptor) {
+        Object.defineProperty(document, 'visibilityState', origVisibilityDescriptor);
+      } else {
+        delete (document as { visibilityState?: string }).visibilityState;
+      }
+      vi.useRealTimers();
+    }
+  });
 });
