@@ -751,6 +751,8 @@ export interface MachineToolDeps {
   execRemote: (input: {
     machine: string;
     command: string;
+    /** Optional shell-aware command builder evaluated after target resolution selects the shell. */
+    resolveCommand?: (shell: RemoteExecShell) => string;
     shell?: RemoteExecShell;
     timeoutMs?: number;
     signal?: AbortSignal;

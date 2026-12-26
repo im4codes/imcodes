@@ -1,13 +1,13 @@
 import {
-  defaultRemoteExecShellForOs,
   REMOTE_EXEC_MAX_TIMEOUT_MS,
   REMOTE_EXEC_MIN_TIMEOUT_MS,
   REMOTE_EXEC_SHELLS,
   type RemoteExecShell,
 } from '../../shared/remote-exec.js';
-import { classifyMachineTarget } from '../../shared/machine-reference.js';
 import { MCP_ERROR_REASONS, type MCPErrorReason } from '../../shared/memory-mcp-errors.js';
-import { quoteShellArg, shellQuote } from '../util/shell-quote.js';
+import { formatRemoteCommandForShell } from '../util/shell-quote.js';
+
+export { formatRemoteCommandForShell };
 import {
   classifyAuthorityDenial,
   formatAllowlistedDiagnosticCode,
@@ -204,42 +204,6 @@ function mapControlPlaneError(err: unknown): { reason: MCPErrorReason; error: st
     reason: MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE,
     error: err instanceof Error ? err.message : String(err),
   };
-}
-
-/**
- * Format positional command tokens for the target shell.
- * - Single token (e.g. `imcodes exec <id> "ls -la | wc -l"`): kept verbatim as shell script text.
- * - Multiple tokens (e.g. `imcodes exec <id> -- grep -rn "two words" ""`): quoted per target
- *   shell so argv boundaries (spaces, empty strings, quotes, metacharacters) are preserved.
- */
-export function formatRemoteCommandForShell(
-  parts: readonly string[],
-  shell: RemoteExecShell,
-): string {
-  if (parts.length === 0) return '';
-  if (parts.length === 1) return parts[0]!;
-
-  if (shell === 'powershell') {
-    const quotePs = (value: string): string => `'${value.replace(/'/g, "''")}'`;
-    const formatPsArg = (value: string): string => (
-      /^[A-Za-z0-9_./:=,@+-]+$/.test(value) ? value : quotePs(value)
-    );
-    const cmd0 = parts[0]!;
-    const head = /^[A-Za-z0-9_.-]+$/.test(cmd0) ? cmd0 : `& ${quotePs(cmd0)}`;
-    const tail = parts.slice(1).map(formatPsArg);
-    return [head, ...tail].join(' ');
-  }
-
-  if (shell === 'cmd') {
-    return parts
-      .map((part) => (/^[A-Za-z0-9_./:=,@+-]+$/.test(part) ? part : quoteShellArg(part, 'win32')))
-      .join(' ');
-  }
-
-  // POSIX sh / bash
-  return parts
-    .map((part) => (/^[A-Za-z0-9_./:=,@%+-]+$/.test(part) ? part : shellQuote(part)))
-    .join(' ');
 }
 
 export async function runMachinesCli(
@@ -546,8 +510,8 @@ export async function runMachineExecCli(
     }
   }
 
-  let effectiveShell = parsed.shell;
   let command = '';
+  let resolveCommand: ((shell: RemoteExecShell) => string) | undefined;
   if (parsed.useStdin) {
     command = await readStdin();
     if (!command.trim()) {
@@ -560,25 +524,15 @@ export async function runMachineExecCli(
     if (parsed.commandParts.length > 1 && !parsed.commandParts[0]!.trim()) {
       return formatError(stderr, stdout, parsed.json, MCP_ERROR_REASONS.VALIDATION_FAILED, 'command executable cannot be empty', 1);
     }
-    if (!effectiveShell && parsed.commandParts.length > 1) {
-      try {
-        const machines = await deps.listMachines({
-          includeOffline: true,
-          ...(options.signal ? { signal: options.signal } : {}),
-        });
-        const target = classifyMachineTarget(parsed.machine);
-        const matches = target?.kind === 'node_id'
-          ? machines.filter((m) => m.name === target.value)
-          : [];
-        if (matches.length === 1) {
-          effectiveShell = defaultRemoteExecShellForOs(matches[0]!.os);
-        }
-      } catch (err) {
-        const mapped = mapControlPlaneError(err);
-        return formatError(stderr, stdout, parsed.json, mapped.reason, mapped.error, 1);
-      }
+    if (parsed.commandParts.length > 1 && !parsed.shell) {
+      // Let machine-mcp-deps pick the authoritative default shell after resolving
+      // canonical nodeId OR legacy refName (single target-discovery round trip).
+      const parts = parsed.commandParts;
+      command = formatRemoteCommandForShell(parts, 'sh');
+      resolveCommand = (resolvedShell) => formatRemoteCommandForShell(parts, resolvedShell);
+    } else {
+      command = formatRemoteCommandForShell(parsed.commandParts, parsed.shell ?? 'sh');
     }
-    command = formatRemoteCommandForShell(parsed.commandParts, effectiveShell ?? 'sh');
   }
 
   let streamedStdout = false;
@@ -587,7 +541,8 @@ export async function runMachineExecCli(
     const result = await deps.execRemote({
       machine: parsed.machine,
       command,
-      ...(effectiveShell ? { shell: effectiveShell } : {}),
+      ...(resolveCommand ? { resolveCommand } : {}),
+      ...(parsed.shell ? { shell: parsed.shell } : {}),
       ...(parsed.timeoutMs !== undefined ? { timeoutMs: parsed.timeoutMs } : {}),
       ...(options.signal ? { signal: options.signal } : {}),
       ...(!parsed.json

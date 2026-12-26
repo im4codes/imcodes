@@ -632,18 +632,19 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
       return machines.map(toSummary);
     },
 
-    async execRemote({ machine, command, shell, timeoutMs, signal, onOutput }): Promise<MachineExecToolResult> {
+    async execRemote({ machine, command, resolveCommand, shell, timeoutMs, signal, onOutput }): Promise<MachineExecToolResult> {
       const resolved = await resolveExecTarget(machine);
       if (!resolved.ok) return { outcome: 'not_dispatched', reason: resolved.reason, error: resolved.error };
       const { creds, target, sharedMachineAuthority } = resolved;
       const resolvedShell = shell ?? defaultRemoteExecShellForOs(target.os);
+      const resolvedCommand = resolveCommand ? resolveCommand(resolvedShell) : command;
       const runExec = (authority: string | null) => exec({
         serverUrl: creds.serverUrl,
         sourceServerId: creds.serverId,
         sourceToken: creds.token,
         ...(authority ? { sharedMachineAuthority: authority } : {}),
         targetServerId: target.serverId,
-        command,
+        command: resolvedCommand,
         shell: resolvedShell,
         ...(timeoutMs !== undefined ? { timeoutMs } : {}),
         ...(signal ? { signal } : {}),

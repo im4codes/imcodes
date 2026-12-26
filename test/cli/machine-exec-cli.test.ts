@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { formatRemoteCommandForShell, runMachineExecCli, runMachinesCli, type MachineExecCliDeps } from '../../src/cli/machine-exec.js';
 import { createProgram } from '../../src/cli.js';
-import { loadDaemonCredential } from '../../src/daemon/machine-mcp-deps.js';
+import { createDaemonMachineToolDeps, loadDaemonCredential } from '../../src/daemon/machine-mcp-deps.js';
 import { MachineControlPlaneError } from '../../src/daemon/machine-exec-client.js';
 import { MCP_ERROR_REASONS } from '../../shared/memory-mcp-errors.js';
 import { NODE_ROLE, REMOTE_EXEC_MAX_TIMEOUT_MS, REMOTE_EXEC_MIN_TIMEOUT_MS } from '../../shared/remote-exec.js';
@@ -225,7 +225,7 @@ describe('imcodes machines / exec CLI', () => {
       const io2 = makeIo();
       const r2 = await runMachineExecCli(['4668926325', 'ls', '-la', '/tmp'], { ...io2, createMachineDeps: () => deps });
       expect(r2.exitCode).toBe(0);
-      expect(deps.execRemote).toHaveBeenLastCalledWith(expect.objectContaining({ command: 'ls -la /tmp', shell: 'sh' }));
+      expect(deps.execRemote).toHaveBeenLastCalledWith(expect.objectContaining({ command: 'ls -la /tmp' }));
 
       // Single-arg script syntax stays verbatim
       const io3 = makeIo();
@@ -251,29 +251,84 @@ describe('imcodes machines / exec CLI', () => {
         expect(realOut).toBe("<two words>\n<>\n<it's>\n<$HOME>\n");
       }
 
-      // Windows target OS resolved from listMachines uses PowerShell quoting
-      const winDeps = makeFakeDeps({
-        listMachines: vi.fn(async () => [
-          {
-            name: '9988776655',
-            displayName: 'win-lab',
-            os: 'win' as const,
-            online: true,
-            execEnabled: true,
-            role: NODE_ROLE.CONTROLLED,
-          },
-        ]),
+      // End-to-end through createDaemonMachineToolDeps: canonical nodeId AND legacy refName alias
+      // resolve target OS in a single listMachines call and format with the exact resolved shell.
+      const machinesFixture = [
+        {
+          serverId: 'srv-win',
+          nodeId: '9988776655',
+          refName: 'win-alias',
+          displayName: 'win-lab',
+          os: 'win' as const,
+          online: true,
+          nodeRole: NODE_ROLE.CONTROLLED,
+          execEnabled: true,
+        },
+        {
+          serverId: 'srv-linux',
+          nodeId: '1122334455',
+          refName: 'linux-alias',
+          displayName: 'linux-box',
+          os: 'linux' as const,
+          online: true,
+          nodeRole: NODE_ROLE.CONTROLLED,
+          execEnabled: true,
+        },
+      ];
+      for (const targetRef of ['9988776655', 'win-alias']) {
+        const listMock = vi.fn(async () => machinesFixture);
+        const execMock = vi.fn(async () => ({
+          outcome: 'completed' as const,
+          ok: true,
+          exitCode: 0,
+          stdout: 'ok\n',
+          stderr: '',
+          durationMs: 10,
+        }));
+        const realDeps = createDaemonMachineToolDeps({
+          loadCredential: async () => ({ serverUrl: 'https://srv.test', serverId: 'srv-src', token: 'tok' }),
+          listMachines: listMock,
+          execRemote: execMock,
+        });
+        const ioWin = makeIo();
+        const rWin = await runMachineExecCli(
+          [targetRef, '--', 'C:\\Program Files\\My Tool.exe', 'two words', '', "it's"],
+          { ...ioWin, createMachineDeps: () => realDeps },
+        );
+        expect(rWin.exitCode).toBe(0);
+        expect(listMock).toHaveBeenCalledTimes(1);
+        expect(execMock).toHaveBeenCalledWith(expect.objectContaining({
+          targetServerId: 'srv-win',
+          shell: 'powershell',
+          command: "& 'C:\\Program Files\\My Tool.exe' 'two words' '' 'it''s'",
+        }));
+      }
+
+      const linuxListMock = vi.fn(async () => machinesFixture);
+      const linuxExecMock = vi.fn(async () => ({
+        outcome: 'completed' as const,
+        ok: true,
+        exitCode: 0,
+        stdout: 'ok\n',
+        stderr: '',
+        durationMs: 10,
+      }));
+      const linuxRealDeps = createDaemonMachineToolDeps({
+        loadCredential: async () => ({ serverUrl: 'https://srv.test', serverId: 'srv-src', token: 'tok' }),
+        listMachines: linuxListMock,
+        execRemote: linuxExecMock,
       });
-      const ioWin = makeIo();
-      const rWin = await runMachineExecCli(
-        ['9988776655', '--', 'C:\\Program Files\\My Tool.exe', 'two words', '', "it's"],
-        { ...ioWin, createMachineDeps: () => winDeps },
+      const ioLinux = makeIo();
+      const rLinux = await runMachineExecCli(
+        ['linux-alias', '--', 'printf', '<%s>\n', 'two words', '', "it's", '$HOME'],
+        { ...ioLinux, createMachineDeps: () => linuxRealDeps },
       );
-      expect(rWin.exitCode).toBe(0);
-      expect(winDeps.execRemote).toHaveBeenCalledWith(expect.objectContaining({
-        machine: '9988776655',
-        shell: 'powershell',
-        command: "& 'C:\\Program Files\\My Tool.exe' 'two words' '' 'it''s'",
+      expect(rLinux.exitCode).toBe(0);
+      expect(linuxListMock).toHaveBeenCalledTimes(1);
+      expect(linuxExecMock).toHaveBeenCalledWith(expect.objectContaining({
+        targetServerId: 'srv-linux',
+        shell: 'sh',
+        command: "printf '<%s>\n' 'two words' '' 'it'\\''s' '$HOME'",
       }));
 
       expect(formatRemoteCommandForShell(['echo', 'two words', '', '100%'], 'cmd')).toBe('echo "two words" "" "100%%"');
