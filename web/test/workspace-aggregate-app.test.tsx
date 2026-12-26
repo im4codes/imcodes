@@ -7,6 +7,7 @@ import { WORKSPACE_AGGREGATE_PREF_KEY } from '@shared/workspace-aggregate.js';
 import { GLOBAL_TASK_MODE_MSG } from '@shared/global-task-mode.js';
 import { readCachedServerSessions, writeCachedServerSessions } from '../src/session-list-cache.js';
 import { resetSessionTabsTransientStateForTests } from '../src/components/SessionTabs.js';
+import { resetAggregateWsPoolForTests } from '../src/aggregate-ws-pool.js';
 import { recordNavDebug, resetNavDebugForTests } from '../src/nav-debug.js';
 import { peekPendingWebDeepLink, persistPendingWebDeepLink } from '../src/native-deep-link.js';
 import type { SessionInfo } from '../src/types.js';
@@ -232,15 +233,15 @@ vi.mock('../src/components/Sidebar.js', () => ({
 }));
 vi.mock('../src/components/SessionTree.js', () => ({ SessionTree: () => null }));
 vi.mock('../src/components/SessionPane.js', () => ({
-  SessionPane: ({ isActive, session, onRevealDirectory }: any) => {
+  SessionPane: ({ isActive, serverId, session, onRevealDirectory }: any) => {
     if (onRevealDirectory) sessionRevealCallbacks.set(session.name, onRevealDirectory);
-    return <div data-testid={`session-pane-${session.name}`} data-active={String(Boolean(isActive))} />;
+    return <div data-testid={`session-pane-${session.name}`} data-server-id={serverId ?? ''} data-active={String(Boolean(isActive))} />;
   },
 }));
 vi.mock('../src/components/StableSessionPane.js', async () => {
   const { useEffect } = await import('preact/hooks');
   return {
-    StableSessionPane: ({ isActive, session, pendingPrefillText, pendingTaskQuote, onChatScrollFn, onRevealDirectory }: any) => {
+    StableSessionPane: ({ isActive, serverId, session, pendingPrefillText, pendingTaskQuote, onChatScrollFn, onRevealDirectory }: any) => {
       useEffect(() => {
         onChatScrollFn?.(() => {
           chatScrollBottomCalls.push({ kind: 'main', id: session.name });
@@ -252,6 +253,7 @@ vi.mock('../src/components/StableSessionPane.js', async () => {
       return (
         <div
           data-testid={`session-pane-${session.name}`}
+          data-server-id={serverId ?? ''}
           data-active={String(Boolean(isActive))}
           data-pending-prefill={pendingPrefillText ?? ''}
           data-task-quote={pendingTaskQuote?.quote ?? ''}
@@ -327,6 +329,7 @@ describe('App Workspace Aggregate integration', () => {
     localStorage.clear();
     sessionStorage.clear();
     resetSessionTabsTransientStateForTests();
+    resetAggregateWsPoolForTests();
     resetNavDebugForTests();
     wsInstances.length = 0;
     serverPrefs.clear();
@@ -2940,8 +2943,8 @@ describe('App Workspace Aggregate integration', () => {
     });
     expect(wsInstances.filter((w) => !w.disconnected).map((w) => w.serverId)).toEqual(['srv-1']);
 
-    // Switching to srv-2 disconnects srv-1 WS and keeps Alpha's snapshotted idle state cleanly (Wait: globalTaskModeStore snapshot may have stale 'running' on srv-1 while cached has live 'idle', wait — let's update srv-1 BRAIN_STATE too or check cached fallback when brains lacks srv-1!)
-    // Even if globalTaskModeStore BRAIN_STATE updated srv-1 to idle before switch, switching leaves srv-1 non-active with single active WS on srv-2.
+    // In Aggregate Workspace, switching to srv-2 parks srv-1 warm inside AggregateWsPool (bounded LRU)
+    // instead of cold-disconnecting it, while keeping Alpha's snapshotted idle state cleanly.
     await act(async () => {
       (globalTaskModeStore as unknown as {
         handleServerFrame: (frame: unknown) => void;
@@ -2958,7 +2961,7 @@ describe('App Workspace Aggregate integration', () => {
     await waitFor(() => {
       expect(screen.getByTestId('session-pane-deck_beta_brain').getAttribute('data-active')).toBe('true');
     });
-    expect(wsInstances.filter((w) => !w.disconnected).map((w) => w.serverId)).toEqual(['srv-2']);
+    expect(wsInstances.filter((w) => !w.disconnected).map((w) => w.serverId)).toEqual(['srv-1', 'srv-2']);
     const alphaDotAfterSwitch = screen.getByTestId('workspace-tab-status-srv-1::deck_alpha_brain');
     expect(alphaDotAfterSwitch.classList.contains('is-busy')).toBe(false);
     expect(alphaDotAfterSwitch.closest('.tab')?.classList.contains('busy')).toBe(false);
@@ -7085,5 +7088,130 @@ describe('App Workspace Aggregate integration', () => {
     }, { timeout: 5_000 });
     expect(peekPendingDeliverableOpenRemote()).toBeNull();
     __resetDeliverableNavigationForTests();
+  }, 20_000);
+
+  it('reuses pooled WsClient and keeps same-name deck_cd_brain panes resident across aggregate cross-server switches, then cleans up on exit', async () => {
+    const now = Date.now();
+    srv1SessionsState.splice(0, srv1SessionsState.length, {
+      name: 'deck_cd_brain',
+      project_name: 'cd',
+      role: 'brain',
+      agent_type: 'codex-sdk',
+      state: 'idle',
+      label: 'CD',
+    });
+    srv2SessionsState.splice(0, srv2SessionsState.length, {
+      name: 'deck_cd_brain',
+      project_name: 'cd',
+      role: 'brain',
+      agent_type: 'codex-sdk',
+      state: 'idle',
+      label: 'CD',
+    });
+    writeCachedServerSessions('srv-1', [{
+      name: 'deck_cd_brain',
+      project: 'cd',
+      role: 'brain',
+      agentType: 'codex-sdk',
+      state: 'idle',
+      label: 'CD',
+    }]);
+    writeCachedServerSessions('srv-2', [{
+      name: 'deck_cd_brain',
+      project: 'cd',
+      role: 'brain',
+      agentType: 'codex-sdk',
+      state: 'idle',
+      label: 'CD',
+    }]);
+    serverPrefs.set(WORKSPACE_AGGREGATE_PREF_KEY, JSON.stringify({
+      v: {
+        version: 1,
+        items: [
+          { serverId: 'srv-1', sessionName: 'deck_cd_brain', serverName: 'k1-srv', project: 'cd', label: 'CD', agentType: 'codex-sdk', addedAt: 1 },
+          { serverId: 'srv-2', sessionName: 'deck_cd_brain', serverName: 'mini', project: 'cd', label: 'CD', agentType: 'codex-sdk', addedAt: 2 },
+        ],
+        lastTarget: { serverId: 'srv-1', sessionName: 'deck_cd_brain' },
+      },
+      t: now,
+    }));
+
+    const { App } = await import('../src/app.js');
+    const view = render(<App />);
+
+    // Enter Workspace Aggregate mode explicitly
+    await waitFor(() => {
+      expect(screen.getByTestId('server-icon-workspace')).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId('server-icon-workspace'));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('workspace-tab-server-srv-1::deck_cd_brain')).toBeTruthy();
+      expect(screen.getByTestId('workspace-tab-server-srv-2::deck_cd_brain')).toBeTruthy();
+    });
+
+    // Wait for srv-1 socket to be connected & session_list received
+    await waitFor(() => {
+      const ws1 = wsInstances.find((w) => w.serverId === 'srv-1');
+      expect(ws1).toBeTruthy();
+      expect(view.container.querySelector('[data-testid="session-pane-deck_cd_brain"][data-server-id="srv-1"]')?.getAttribute('data-active')).toBe('true');
+    });
+    const ws1 = wsInstances.find((w) => w.serverId === 'srv-1')!;
+    act(() => {
+      ws1.connected = true;
+      ws1.emitMessage({ type: 'session.event', event: 'connected', session: '', state: 'idle', reason: 'socket_open' });
+      ws1.emitMessage({ type: 'session_list', daemonVersion: '1.0.0', sessions: srv1SessionsState });
+    });
+
+    // Switch to srv-2:deck_cd_brain
+    fireEvent.click(screen.getByTestId('workspace-tab-server-srv-2::deck_cd_brain').closest('[role="tab"]')!);
+    await waitFor(() => {
+      expect(wsInstances.some((w) => w.serverId === 'srv-2')).toBe(true);
+    });
+    const ws2 = wsInstances.find((w) => w.serverId === 'srv-2')!;
+    act(() => {
+      ws2.connected = true;
+      ws2.emitMessage({ type: 'session.event', event: 'connected', session: '', state: 'idle', reason: 'socket_open' });
+      ws2.emitMessage({ type: 'session_list', daemonVersion: '1.0.0', sessions: srv2SessionsState });
+    });
+
+    // Both same-name panes remain mounted simultaneously; srv-1 is NOT disconnected
+    await waitFor(() => {
+      expect(view.container.querySelector('[data-testid="session-pane-deck_cd_brain"][data-server-id="srv-2"]')?.getAttribute('data-active')).toBe('true');
+      expect(view.container.querySelector('[data-testid="session-pane-deck_cd_brain"][data-server-id="srv-1"]')?.getAttribute('data-active')).toBe('false');
+    });
+    const srv1SocketsAfterSwitch = wsInstances.filter((w) => w.serverId === 'srv-1');
+    const liveWs1 = srv1SocketsAfterSwitch[srv1SocketsAfterSwitch.length - 1]!;
+    expect(liveWs1.disconnect).not.toHaveBeenCalled();
+
+    const ws1CountBefore = wsInstances.filter((w) => w.serverId === 'srv-1').length;
+    const ws2CountBefore = wsInstances.filter((w) => w.serverId === 'srv-2').length;
+
+    // Background session_list on parked srv-1 updates ONLY srv-1's pool snapshot without mutating active srv-2
+    act(() => {
+      ws1.emitMessage({
+        type: 'session_list',
+        daemonVersion: '1.0.0',
+        sessions: [{ ...srv1SessionsState[0], state: 'running' }],
+      });
+    });
+
+    // Switch back to srv-1:deck_cd_brain -> hot reuse: 0 new WsClient, 0 disconnect, zero unmount
+    fireEvent.click(screen.getByTestId('workspace-tab-server-srv-1::deck_cd_brain').closest('[role="tab"]')!);
+    await waitFor(() => {
+      expect(view.container.querySelector('[data-testid="session-pane-deck_cd_brain"][data-server-id="srv-1"]')?.getAttribute('data-active')).toBe('true');
+      expect(view.container.querySelector('[data-testid="session-pane-deck_cd_brain"][data-server-id="srv-2"]')?.getAttribute('data-active')).toBe('false');
+    });
+    expect(wsInstances.filter((w) => w.serverId === 'srv-1').length).toBe(ws1CountBefore);
+    expect(wsInstances.filter((w) => w.serverId === 'srv-2').length).toBe(ws2CountBefore);
+    expect(ws1.disconnect).not.toHaveBeenCalled();
+    expect(ws2.disconnect).not.toHaveBeenCalled();
+
+    // Exit aggregate view by selecting single-server srv-1 (k1-srv) -> parked srv-2 must be disconnected & unmounted
+    fireEvent.click(screen.getByRole('button', { name: 'k1-srv' }));
+    await waitFor(() => {
+      expect(ws2.disconnect).toHaveBeenCalled();
+      expect(view.container.querySelector('[data-testid="session-pane-deck_cd_brain"][data-server-id="srv-2"]')).toBeNull();
+    });
   }, 20_000);
 });

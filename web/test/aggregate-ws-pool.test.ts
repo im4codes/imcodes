@@ -1,0 +1,311 @@
+/**
+ * @vitest-environment node
+ */
+import { describe, expect, it, vi, beforeEach } from 'vitest';
+import {
+  AGGREGATE_PANE_RESIDENT_MAX_DESKTOP,
+  AGGREGATE_PANE_RESIDENT_MAX_MOBILE,
+  AGGREGATE_WS_POOL_MAX_DESKTOP,
+  AGGREGATE_WS_POOL_MAX_MOBILE,
+  AggregateWsPool,
+  buildAggregateWsAccountScope,
+  buildAggregateWsPoolKey,
+  buildPaneSessionKey,
+  getAggregatePaneResidentMax,
+  getAggregateWsPoolMax,
+  updateAggregateResidentPanes,
+  type AggregatePooledWsLike,
+} from '../src/aggregate-ws-pool.js';
+import type { ServerMessage } from '../src/ws-client.js';
+
+function createMockWs(serverId: string, initialConnected = true) {
+  let connected = initialConnected;
+  let latencyHandler: ((ms: number) => void) | null = null;
+  const messageHandlers = new Set<(msg: ServerMessage) => void>();
+  const ws: AggregatePooledWsLike & {
+    serverId: string;
+    disconnectCalls: number;
+    connectCalls: number;
+    requestSessionListCalls: number;
+    bgCalls: number;
+    fgCalls: number;
+    resumeCalls: number[];
+    setConnected(next: boolean): void;
+    emitMessage(msg: ServerMessage): void;
+    emitLatency(ms: number): void;
+    listenerCount(): number;
+  } = {
+    serverId,
+    disconnectCalls: 0,
+    connectCalls: 0,
+    requestSessionListCalls: 0,
+    bgCalls: 0,
+    fgCalls: 0,
+    resumeCalls: [],
+    get connected() {
+      return connected;
+    },
+    connect() {
+      ws.connectCalls += 1;
+      connected = true;
+    },
+    disconnect() {
+      ws.disconnectCalls += 1;
+      connected = false;
+      messageHandlers.clear();
+      latencyHandler = null;
+    },
+    onMessage(handler) {
+      messageHandlers.add(handler);
+      return () => {
+        messageHandlers.delete(handler);
+      };
+    },
+    onLatency(fn) {
+      latencyHandler = fn;
+    },
+    requestSessionList() {
+      ws.requestSessionListCalls += 1;
+    },
+    notifyBackgrounded() {
+      ws.bgCalls += 1;
+    },
+    notifyForegrounded() {
+      ws.fgCalls += 1;
+    },
+    resumeConnection(force?: boolean) {
+      ws.resumeCalls.push(force ? 1 : 0);
+    },
+    targetsServer(id: string) {
+      return id === serverId;
+    },
+    setConnected(next: boolean) {
+      connected = next;
+    },
+    emitMessage(msg: ServerMessage) {
+      for (const fn of [...messageHandlers]) fn(msg);
+    },
+    emitLatency(ms: number) {
+      latencyHandler?.(ms);
+    },
+    listenerCount() {
+      return messageHandlers.size;
+    },
+  };
+  return ws;
+}
+
+describe('AggregateWsPool', () => {
+  let pool: AggregateWsPool<ReturnType<typeof createMockWs>>;
+  const acct = buildAggregateWsAccountScope('https://im.example', 'u1', null);
+
+  beforeEach(() => {
+    let clock = 1000;
+    pool = new AggregateWsPool({ now: () => (clock += 10) });
+  });
+
+  it('exposes bounded desktop/mobile limits matching contract', () => {
+    expect(AGGREGATE_WS_POOL_MAX_DESKTOP).toBe(6);
+    expect(AGGREGATE_WS_POOL_MAX_MOBILE).toBe(4);
+    expect(AGGREGATE_PANE_RESIDENT_MAX_DESKTOP).toBe(8);
+    expect(AGGREGATE_PANE_RESIDENT_MAX_MOBILE).toBe(4);
+    expect(getAggregateWsPoolMax(false)).toBe(6);
+    expect(getAggregateWsPoolMax(true)).toBe(4);
+    expect(getAggregatePaneResidentMax(false)).toBe(8);
+    expect(getAggregatePaneResidentMax(true)).toBe(4);
+  });
+
+  it('acquires, parks without disconnecting, reuses live socket, and detaches parked listeners on re-acquire', () => {
+    const keyA = buildAggregateWsPoolKey(acct, 'srv-a', null);
+    const createA = vi.fn(() => createMockWs('srv-a', true));
+
+    const first = pool.acquire({ key: keyA, serverId: 'srv-a', accountScopeKey: acct, maxEntries: 6, create: createA });
+    expect(first.reused).toBe(false);
+    expect(createA).toHaveBeenCalledTimes(1);
+    expect(first.ws.listenerCount()).toBe(0);
+
+    pool.park(keyA, {
+      daemonOnline: true,
+      sessionsLoaded: true,
+      sessions: [{ name: 'deck_cd_brain', project: 'cd', role: 'brain', agentType: 'codex-sdk', state: 'idle' }],
+    }, 6);
+    expect(first.ws.disconnectCalls).toBe(0);
+    expect(first.ws.listenerCount()).toBe(1);
+
+    // Background latency & session_list update ONLY the in-memory snapshot
+    first.ws.emitLatency(24);
+    first.ws.emitMessage({
+      type: 'session_list',
+      daemonVersion: '1.2.3',
+      sessions: [
+        { name: 'deck_cd_brain', project: 'cd', role: 'brain', agentType: 'codex-sdk', state: 'running' },
+      ],
+    } as unknown as ServerMessage);
+    expect(pool.getSnapshot(keyA)?.lastLatencyMs).toBe(24);
+    expect(pool.getSnapshot(keyA)?.sessions[0]?.state).toBe('running');
+
+    // Re-acquire reuses the exact same socket and detaches the parked listener
+    const second = pool.acquire({ key: keyA, serverId: 'srv-a', accountScopeKey: acct, maxEntries: 6, create: createA });
+    expect(second.reused).toBe(true);
+    expect(second.ws).toBe(first.ws);
+    expect(createA).toHaveBeenCalledTimes(1);
+    expect(second.ws.listenerCount()).toBe(0);
+    expect(second.entry.snapshot.sessions[0]?.state).toBe('running');
+  });
+
+  it('evicts oldest parked socket on LRU overflow while never evicting the active socket', () => {
+    const created = new Map<string, ReturnType<typeof createMockWs>>();
+    const touchServer = (id: string, maxEntries: number) => {
+      const key = buildAggregateWsPoolKey(acct, id, null);
+      const res = pool.acquire({
+        key,
+        serverId: id,
+        accountScopeKey: acct,
+        maxEntries,
+        create: () => {
+          const ws = createMockWs(id, true);
+          created.set(id, ws);
+          return ws;
+        },
+      });
+      pool.park(key, { sessionsLoaded: true, daemonOnline: true }, maxEntries);
+      return res;
+    };
+
+    for (const id of ['s1', 's2', 's3', 's4']) {
+      touchServer(id, AGGREGATE_WS_POOL_MAX_MOBILE);
+    }
+    expect(pool.size).toBe(4);
+
+    // Promote s1 to MRU so s2 becomes LRU
+    const k1 = buildAggregateWsPoolKey(acct, 's1', null);
+    pool.acquire({ key: k1, serverId: 's1', accountScopeKey: acct, maxEntries: 4, create: () => createMockWs('s1') });
+    pool.park(k1, undefined, 4);
+
+    // Adding s5 must evict s2 (oldest parked), NOT s1
+    const k5 = buildAggregateWsPoolKey(acct, 's5', null);
+    pool.acquire({ key: k5, serverId: 's5', accountScopeKey: acct, maxEntries: 4, create: () => createMockWs('s5') });
+    expect(pool.size).toBe(4);
+    expect(pool.has(buildAggregateWsPoolKey(acct, 's2', null))).toBe(false);
+    expect(created.get('s2')?.disconnectCalls).toBe(1);
+    expect(pool.has(k1)).toBe(true);
+    expect(pool.has(k5)).toBe(true);
+  });
+
+  it('strictly isolates accounts and shareTargets even for identical serverId', () => {
+    const acctA = buildAggregateWsAccountScope('https://im.example', 'u1', null);
+    const acctB = buildAggregateWsAccountScope('https://im.example', 'u2', null);
+    const companionA = buildAggregateWsAccountScope('https://im.example', 'u1', 'c1');
+
+    const sharedTarget = { kind: 'main' as const, serverId: 'srv-1', sessionName: 'deck_cd_brain' };
+    const kOwned = buildAggregateWsPoolKey(acctA, 'srv-1', null);
+    const kShared = buildAggregateWsPoolKey(acctA, 'srv-1', sharedTarget);
+    const kOtherAcct = buildAggregateWsPoolKey(acctB, 'srv-1', null);
+    const kCompanion = buildAggregateWsPoolKey(companionA, 'srv-1', null);
+
+    expect(new Set([kOwned, kShared, kOtherAcct, kCompanion]).size).toBe(4);
+
+    const wsOwned = pool.acquire({ key: kOwned, serverId: 'srv-1', accountScopeKey: acctA, maxEntries: 6, create: () => createMockWs('srv-1') }).ws;
+    pool.park(kOwned, { sessionsLoaded: true });
+    const wsShared = pool.acquire({ key: kShared, serverId: 'srv-1', accountScopeKey: acctA, shareTarget: sharedTarget, maxEntries: 6, create: () => createMockWs('srv-1') }).ws;
+    pool.park(kShared, { sessionsLoaded: true });
+    const wsOther = pool.acquire({ key: kOtherAcct, serverId: 'srv-1', accountScopeKey: acctB, maxEntries: 6, create: () => createMockWs('srv-1') }).ws;
+    pool.park(kOtherAcct, { sessionsLoaded: true });
+    const wsCompanion = pool.acquire({ key: kCompanion, serverId: 'srv-1', accountScopeKey: companionA, maxEntries: 6, create: () => createMockWs('srv-1') }).ws;
+    pool.park(kCompanion, { sessionsLoaded: true });
+
+    expect(new Set([wsOwned, wsShared, wsOther, wsCompanion]).size).toBe(4);
+
+    // evictOutsideAuthPrefix keeps u1's owned, shared, and companion sockets while evicting u2
+    expect(pool.evictOutsideAuthPrefix('https://im.example#u1#')).toBe(1);
+    expect(wsOther.disconnectCalls).toBe(1);
+    expect(wsOwned.disconnectCalls).toBe(0);
+    expect(wsShared.disconnectCalls).toBe(0);
+    expect(wsCompanion.disconnectCalls).toBe(0);
+
+    // evictByAccount removes only companion c1
+    expect(pool.evictByAccount(companionA)).toBe(1);
+    expect(wsCompanion.disconnectCalls).toBe(1);
+    expect(wsOwned.disconnectCalls).toBe(0);
+
+    // evictUnlistedOwnedServers removes parked owned server when unlisted without touching active or shared
+    expect(pool.evictUnlistedOwnedServers('https://im.example#u1#', new Set())).toBe(1);
+    expect(wsOwned.disconnectCalls).toBe(1);
+  });
+
+  it('evicts parked socket immediately on ws_auth_401 / ws_auth_403', () => {
+    const k1 = buildAggregateWsPoolKey(acct, 'srv-auth-1', null);
+    const k2 = buildAggregateWsPoolKey(acct, 'srv-auth-2', null);
+    const ws1 = pool.acquire({ key: k1, serverId: 'srv-auth-1', accountScopeKey: acct, maxEntries: 6, create: () => createMockWs('srv-auth-1') }).ws;
+    pool.park(k1);
+    const ws2 = pool.acquire({ key: k2, serverId: 'srv-auth-2', accountScopeKey: acct, maxEntries: 6, create: () => createMockWs('srv-auth-2') }).ws;
+    pool.park(k2);
+
+    ws1.emitMessage({ type: 'session.event', event: 'connect_error', session: '', state: 'error', reason: 'ws_auth_401' } as ServerMessage);
+    ws2.emitMessage({ type: 'session.event', event: 'connect_error', session: '', state: 'error', reason: 'ws_auth_403' } as ServerMessage);
+
+    expect(pool.size).toBe(0);
+    expect(ws1.disconnectCalls).toBe(1);
+    expect(ws2.disconnectCalls).toBe(1);
+  });
+
+  it('prewarms only when below capacity and places prewarmed sockets at LRU back', () => {
+    const kActive = buildAggregateWsPoolKey(acct, 's-active', null);
+    pool.acquire({ key: kActive, serverId: 's-active', accountScopeKey: acct, maxEntries: 2, create: () => createMockWs('s-active') });
+
+    const kWarm = buildAggregateWsPoolKey(acct, 's-warm', null);
+    const warm = pool.prewarm({ key: kWarm, serverId: 's-warm', accountScopeKey: acct, maxEntries: 2, create: () => createMockWs('s-warm', false) });
+    expect(warm).not.toBeNull();
+    expect(warm?.ws.connectCalls).toBe(1);
+    expect(pool.getKeys()).toEqual([kWarm, kActive]);
+
+    // At capacity: prewarm refuses to evict existing sockets
+    const kOverflow = buildAggregateWsPoolKey(acct, 's-overflow', null);
+    const createOverflow = vi.fn(() => createMockWs('s-overflow'));
+    expect(pool.prewarm({ key: kOverflow, serverId: 's-overflow', accountScopeKey: acct, maxEntries: 2, create: createOverflow })).toBeNull();
+    expect(createOverflow).not.toHaveBeenCalled();
+  });
+
+  it('coordinates background/foreground resume strictly for parked sockets', () => {
+    const kActive = buildAggregateWsPoolKey(acct, 's-active', null);
+    const kParked = buildAggregateWsPoolKey(acct, 's-parked', null);
+    const activeWs = pool.acquire({ key: kActive, serverId: 's-active', accountScopeKey: acct, maxEntries: 6, create: () => createMockWs('s-active') }).ws;
+    pool.park(kActive);
+    const parkedWs = pool.acquire({ key: kParked, serverId: 's-parked', accountScopeKey: acct, maxEntries: 6, create: () => createMockWs('s-parked') }).ws;
+    pool.park(kParked);
+    // Make kActive active again
+    pool.acquire({ key: kActive, serverId: 's-active', accountScopeKey: acct, maxEntries: 6, create: () => createMockWs('s-active') });
+
+    pool.notifyBackgrounded();
+    expect(activeWs.bgCalls).toBe(0);
+    expect(parkedWs.bgCalls).toBe(1);
+
+    pool.notifyForegrounded(true);
+    expect(activeWs.fgCalls).toBe(0);
+    expect(parkedWs.fgCalls).toBe(1);
+    expect(parkedWs.resumeCalls).toEqual([1]);
+  });
+
+  it('updateAggregateResidentPanes enforces LRU order, max bounds, validKeys filtering, and referential stability', () => {
+    const k = (s: string, n: string) => buildPaneSessionKey(s, n);
+    const valid = new Set([k('m', 'deck_cd_brain'), k('s', 'deck_cd_brain'), k('k1', 'deck_cd_brain'), k('x', 'a'), k('y', 'b')]);
+
+    let list = updateAggregateResidentPanes([], { serverId: 'm', sessionName: 'deck_cd_brain' }, valid, 4);
+    expect(list.map((i) => i.key)).toEqual([k('m', 'deck_cd_brain')]);
+
+    // Calling again with same active tab returns exact same array reference
+    expect(updateAggregateResidentPanes(list, { serverId: 'm', sessionName: 'deck_cd_brain' }, valid, 4)).toBe(list);
+
+    list = updateAggregateResidentPanes(list, { serverId: 's', sessionName: 'deck_cd_brain' }, valid, 4);
+    list = updateAggregateResidentPanes(list, { serverId: 'k1', sessionName: 'deck_cd_brain' }, valid, 4);
+    list = updateAggregateResidentPanes(list, { serverId: 'x', sessionName: 'a' }, valid, 4);
+    list = updateAggregateResidentPanes(list, { serverId: 'y', sessionName: 'b' }, valid, 4);
+    // Oldest (m:deck_cd_brain) evicted beyond mobile cap 4
+    expect(list.map((i) => i.key)).toEqual([k('s', 'deck_cd_brain'), k('k1', 'deck_cd_brain'), k('x', 'a'), k('y', 'b')]);
+
+    // Removing a tab from validKeys immediately drops it
+    const narrowed = new Set([k('k1', 'deck_cd_brain'), k('y', 'b')]);
+    const pruned = updateAggregateResidentPanes(list, null, narrowed, 4);
+    expect(pruned.map((i) => i.key)).toEqual([k('k1', 'deck_cd_brain'), k('y', 'b')]);
+  });
+});

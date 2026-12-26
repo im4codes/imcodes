@@ -758,6 +758,17 @@ import { ServerSetupPage } from './pages/ServerSetupPage.js';
 import { NativeAuthBridge } from './pages/NativeAuthBridge.js';
 import type { SessionInfo, TerminalDiff } from './types.js';
 import { TerminalDiffRegistry } from './terminal-diff-registry.js';
+import {
+  aggregateWsPool,
+  buildAggregateWsAccountScope,
+  buildAggregateWsPoolKey,
+  buildPaneSessionKey,
+  getAggregatePaneResidentMax,
+  getAggregateWsPoolMax,
+  updateAggregateResidentPanes,
+  type AggregateResidentTabRef,
+  type AggregateServerSnapshot,
+} from './aggregate-ws-pool.js';
 import { REPO_MSG } from '@shared/repo-types.js';
 import {
   buildTerminalResubscribePlan,
@@ -2375,6 +2386,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     // expired identity is discarded before asynchronous credential cleanup.
     setAuth(null);
     authRef.current = null;
+    aggregateWsPool.evictAll();
     clearCompanionAccountState();
     setRenameServerTarget(null);
     primarySharedEntriesRef.current = [];
@@ -7645,6 +7657,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const currentCompanionIds = new Set(companionsList.map((c) => c.userId));
     for (const prevId of prevLoadedCompanionIdsRef.current) {
       if (!expectedUserId || !currentCompanionIds.has(prevId)) {
+        aggregateWsPool.evictByAccount(buildAggregateWsAccountScope(expectedBaseUrl, expectedUserId, prevId));
         clearCompanionAccountState(prevId);
       }
     }
@@ -8734,8 +8747,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   }, [cancelMainChatScrollRafs, cancelSubChatScrollRafs]);
 
   const runRegisteredMainChatScroll = useCallback((name: string, fn: ChatScrollCallback, scheduleSettle: boolean): boolean => {
+    const scopedKey = buildPaneSessionKey(selectedServerIdRef.current, name);
     const handled = fn();
     if (handled === false) {
+      chatScrollFnsRef.current.delete(scopedKey);
       chatScrollFnsRef.current.delete(name);
       return false;
     }
@@ -8753,7 +8768,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       settleChatScrollRafRef.current = requestAnimationFrame(() => {
         settleChatScrollRafRef.current = null;
         if (pendingChatScrollSessionRef.current !== null && pendingChatScrollSessionRef.current !== name) return;
-        const latest = chatScrollFnsRef.current.get(name);
+        const activeKey = buildPaneSessionKey(selectedServerIdRef.current, name);
+        const latest = chatScrollFnsRef.current.get(activeKey) ?? chatScrollFnsRef.current.get(name);
         latest?.({ passive: true });
       });
     }
@@ -8792,7 +8808,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       pendingChatScrollRafRef.current = requestAnimationFrame(() => {
         pendingChatScrollRafRef.current = null;
         if (pendingChatScrollSessionRef.current !== name) return;
-        const fn = chatScrollFnsRef.current.get(name);
+        const fn = chatScrollFnsRef.current.get(buildPaneSessionKey(selectedServerIdRef.current, name))
+          ?? chatScrollFnsRef.current.get(name);
         if (fn && runRegisteredMainChatScroll(name, fn, true)) {
           return;
         }
@@ -12186,6 +12203,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   // Per-session input refs (chat input element in SessionPane) — used by global keyboard handler
   const inputRefsMap = useRef<Map<string, HTMLDivElement>>(new Map());
   const inputRefOwnersMap = useRef<Map<string, string>>(new Map());
+  const scopedComposerInputRefsRef = useRef<Map<string, HTMLDivElement>>(new Map());
+  const aggregateResidentPanesRef = useRef<readonly AggregateResidentTabRef[]>([]);
+  const [aggregateResidentPanes, setAggregateResidentPanes] = useState<readonly AggregateResidentTabRef[]>([]);
+  const hotServerSwitchRef = useRef<{ serverId: string; poolKey: string } | null>(null);
+  const transportSubscribedServerIdRef = useRef<string | null>(null);
   const hasBlockingComposerOverlayRef = useRef(false);
   const hasBlockingNavigationOverlayRef = useRef(false);
   const termFocusFnsRef = useRef<Map<string, () => void>>(new Map());
@@ -12723,8 +12745,23 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     dismissPendingQuestionCard(sessionName, toolUseId, eventId, 'inline_dismissed');
   });
 
-  const submitAskQuestionAnswer = useStableCallback((sessionName: string, toolUseId: string, answer: string, eventId?: string): boolean => {
-    const ws = wsRef.current;
+  const submitAskQuestionAnswer = useStableCallback((sessionName: string, toolUseId: string, answer: string, eventId?: string, targetServerId?: string): boolean => {
+    const resolvedServerId = targetServerId ?? selectedServerIdRef.current;
+    const poolEntry = resolvedServerId && authRef.current && resolvedServerId !== selectedServerIdRef.current
+      ? aggregateWsPool.getByServerId(
+          buildAggregateWsAccountScope(
+            authRef.current.baseUrl,
+            authRef.current.userId,
+            ownedServerIdsRef.current.has(resolvedServerId)
+              ? null
+              : (serversRef.current.find((srv) => srv.id === resolvedServerId)?.accountUserId ?? null),
+          ),
+          resolvedServerId,
+        )
+      : undefined;
+    const ws = (resolvedServerId && resolvedServerId !== selectedServerIdRef.current)
+      ? ((poolEntry?.ws as WsClient | undefined) ?? null)
+      : wsRef.current;
     ws?.setPendingAskAnswerEventId?.(eventId);
     const sent = ws?.askAnswer(
       sessionName,
@@ -12746,7 +12783,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (sent?.commandId) {
       askAnswerTrackerRef.current?.track({
         commandId: sent.commandId,
-        serverId: selectedServerIdRef.current ?? undefined,
+        serverId: resolvedServerId ?? undefined,
         sessionName,
         toolUseId,
         ...(eventId ? { eventId } : {}),
@@ -13635,7 +13672,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       if (next === 'chat') {
         armServerSwitchFocusGuardRef.current({ sessionName: activeSession });
         requestAnimationFrame(() => {
-          chatScrollFnsRef.current.get(activeSession)?.();
+          const activeKey = buildPaneSessionKey(selectedServerIdRef.current, activeSession);
+          (chatScrollFnsRef.current.get(activeKey) ?? chatScrollFnsRef.current.get(activeSession))?.();
           // Steal focus from xterm textarea so it stops capturing keystrokes in chat mode.
           // Only on desktop — on mobile we don't want to pop up the keyboard automatically.
           if (!isMobileRef.current && !navAutoFocusEpochRef.current.cancelled) {
@@ -13649,8 +13687,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
   const focusTerminal = useStableCallback(() => {
     if (!activeSession) return;
-    termFitFnsRef.current.get(activeSession)?.();
-    if (!isMobile) termFocusFnsRef.current.get(activeSession)?.();
+    const activeKey = buildPaneSessionKey(selectedServerIdRef.current, activeSession);
+    (termFitFnsRef.current.get(activeKey) ?? termFitFnsRef.current.get(activeSession))?.();
+    if (!isMobile) (termFocusFnsRef.current.get(activeKey) ?? termFocusFnsRef.current.get(activeSession))?.();
   });
 
   // Provider status (hoisted to app level so it's always listening — dialogs mount later)
@@ -13722,6 +13761,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       return;
     }
     if (selectedCompanionInvalidated && selectedServerAccountUserId) {
+      aggregateWsPool.evictByAccount(buildAggregateWsAccountScope(authRef.current?.baseUrl, authRef.current?.userId, selectedServerAccountUserId));
       clearCompanionAccountState(selectedServerAccountUserId);
       return;
     }
@@ -13753,11 +13793,40 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const isStaleSocket = () => (
       effectDisposed || wsRef.current !== ws || selectedServerIdRef.current !== targetServerId
     );
-    const ws = new WsClient(auth.baseUrl, targetServerId, {
-      shareTarget: selectedShareTarget,
-      accountUserId: selectedServerAccountUserId,
-    });
+    const wsAccountScopeKey = buildAggregateWsAccountScope(auth.baseUrl, auth.userId, selectedServerAccountUserId);
+    const wsPoolKey = buildAggregateWsPoolKey(wsAccountScopeKey, targetServerId, selectedShareTarget);
+    const isMobilePoolRuntime = isConstrainedMobileRuntime() || isMobileDevice() || (isNative() && !isNativeMacDesktop());
+    const maxPoolEntries = getAggregateWsPoolMax(isMobilePoolRuntime);
+    const isOwnedOrCompanionServer = ownedServerIdsRef.current.has(targetServerId) || companionServerIdsRef.current.has(targetServerId);
+    const canPoolSocket = Boolean(aggregateViewActiveRef.current && !selectedShareTarget && isOwnedOrCompanionServer);
+    let reusedFromPool = false;
+    let pooledEntry: ReturnType<typeof aggregateWsPool.get> = undefined;
+    let ws: WsClient;
+    if (canPoolSocket) {
+      const acquired = aggregateWsPool.acquire({
+        key: wsPoolKey,
+        serverId: targetServerId,
+        accountScopeKey: wsAccountScopeKey,
+        shareTarget: selectedShareTarget,
+        maxEntries: maxPoolEntries,
+        create: () => new WsClient(auth.baseUrl, targetServerId, {
+          shareTarget: selectedShareTarget,
+          accountUserId: selectedServerAccountUserId,
+        }),
+      });
+      ws = acquired.ws as WsClient;
+      reusedFromPool = acquired.reused;
+      pooledEntry = acquired.entry;
+    } else {
+      ws = new WsClient(auth.baseUrl, targetServerId, {
+        shareTarget: selectedShareTarget,
+        accountUserId: selectedServerAccountUserId,
+      });
+    }
     wsRef.current = ws;
+    if (hotServerSwitchRef.current?.poolKey === wsPoolKey) {
+      hotServerSwitchRef.current = null;
+    }
     const unregisterPendingTerminalCloses = registerAppWsForPendingMachineTerminalCloses({
       ws,
       serverId: targetServerId,
@@ -14523,7 +14592,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         }
       }
       if (msg.type === 'terminal.diff') {
-        diffApplyersRef.current.dispatch(msg.diff.sessionName, msg.diff);
+        const scopedKey = buildPaneSessionKey(targetServerId, msg.diff.sessionName);
+        diffApplyersRef.current.dispatch(scopedKey, msg.diff);
+        if (diffApplyersRef.current.size(msg.diff.sessionName) > 0) {
+          diffApplyersRef.current.dispatch(msg.diff.sessionName, msg.diff);
+        }
         // Scan terminal lines for model keywords (catches Codex footer, fallback for all agents)
         const sessionName = msg.diff.sessionName;
         const stripped = msg.diff.lines.map(([, l]: [unknown, string]) => l.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '')).join(' ').toLowerCase();
@@ -14916,7 +14989,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         }
       }
       if (msg.type === 'terminal.history') {
-        const applyHistory = historyApplyersRef.current.get(msg.sessionName);
+        const applyHistory = historyApplyersRef.current.get(buildPaneSessionKey(targetServerId, msg.sessionName))
+          ?? historyApplyersRef.current.get(msg.sessionName);
         applyHistory?.(msg.content);
       }
       if (msg.type === 'session.idle') {
@@ -15661,8 +15735,20 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         ));
       }
     });
-    setConnecting(true);
-    ws.connect();
+    if (reusedFromPool && pooledEntry) {
+      setConnected(ws.connected);
+      setConnecting(!ws.connected && !pooledEntry.snapshot.sessionsLoaded);
+      setDaemonOnline(Boolean(pooledEntry.snapshot.daemonOnline || (ws.connected && pooledEntry.snapshot.sessionsLoaded)));
+      setServerLatencyMs(pooledEntry.snapshot.lastLatencyMs ?? null);
+      if (!ws.connected) {
+        ws.connect();
+      } else if (!pooledEntry.snapshot.sessionsLoaded || Date.now() - pooledEntry.snapshot.updatedAt > 15_000) {
+        ws.requestSessionList();
+      }
+    } else {
+      setConnecting(true);
+      ws.connect();
+    }
 
     // Probe the browser-server socket when the tab returns to the foreground.
     // Focus can fire repeatedly while the page is already visible, so it must
@@ -15699,7 +15785,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         cancelPendingTimelineRefresh?.();
         cancelPendingTimelineRefresh = null;
         hiddenSinceAt = Date.now();
+        if (aggregateViewActiveRef.current) {
+          aggregateWsPool.notifyBackgrounded();
+        }
         return;
+      }
+      if (aggregateViewActiveRef.current) {
+        aggregateWsPool.notifyForegrounded(false);
       }
       resumeDirectFileTransfers(ws, selectedServerId);
       const wasLongHidden = hiddenSinceAt > 0 && Date.now() - hiddenSinceAt > DISCUSSION_RECONCILE_HIDDEN_MS;
@@ -15753,10 +15845,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       void import('@capacitor/app')
         .then(({ App }) => installNativeAppResumeRefresh(true, (force) => {
           ws.notifyForegrounded();
+          if (aggregateViewActiveRef.current) aggregateWsPool.notifyForegrounded(force);
           resumeDirectFileTransfers(ws, selectedServerId);
           ws.resumeConnection(force);
           remoteDesktopConnectionManager.resumeExhaustedConnections();
-        }, App, () => ws.notifyBackgrounded()))
+        }, App, () => {
+          ws.notifyBackgrounded();
+          if (aggregateViewActiveRef.current) aggregateWsPool.notifyBackgrounded();
+        }))
         .then((cleanup) => {
           if (effectDisposed) {
             cleanup();
@@ -15783,13 +15879,41 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       unregisterPendingTerminalCloses();
       ws.onLatency(null);
       ws.onPongLiveness?.(null);
-      ws.disconnect();
-      wsRef.current = null;
-      setConnected(false);
-      setConnecting(false);
-      setDaemonOnline(false);
-      setServerLatencyMs(null);
-      resetDaemonStats();
+      const stillOwnedOrCompanion = ownedServerIdsRef.current.has(targetServerId) || companionServerIdsRef.current.has(targetServerId);
+      const stillListedInAggregate = resolvedAggregateTabsRef.current.some((t) => t.serverId === targetServerId && !t.serverMissing);
+      const activePoolEntry = pooledEntry ?? (aggregateWsPool.get(wsPoolKey)?.ws === ws ? aggregateWsPool.get(wsPoolKey) : undefined);
+      const shouldPark = Boolean(
+        activePoolEntry
+        && aggregateViewActiveRef.current
+        && !selectedShareTarget
+        && stillOwnedOrCompanion
+        && stillListedInAggregate
+        && authRef.current?.userId === auth.userId
+        && authRef.current?.baseUrl === auth.baseUrl,
+      );
+      if (shouldPark) {
+        aggregateWsPool.park(wsPoolKey, undefined, maxPoolEntries);
+        if (wsRef.current === ws) wsRef.current = null;
+        if (!hotServerSwitchRef.current) {
+          setConnected(false);
+          setConnecting(false);
+          setDaemonOnline(false);
+          setServerLatencyMs(null);
+          resetDaemonStats();
+        }
+      } else {
+        if (activePoolEntry) {
+          aggregateWsPool.evict(wsPoolKey);
+        } else {
+          ws.disconnect();
+        }
+        wsRef.current = null;
+        setConnected(false);
+        setConnecting(false);
+        setDaemonOnline(false);
+        setServerLatencyMs(null);
+        resetDaemonStats();
+      }
       if (sessionListRetryRef.current) { clearTimeout(sessionListRetryRef.current); sessionListRetryRef.current = null; }
       if (daemonOfflineGraceTimerRef.current) { clearTimeout(daemonOfflineGraceTimerRef.current); daemonOfflineGraceTimerRef.current = null; }
       for (const timer of resubscribeTimersRef.current) clearTimeout(timer);
@@ -15835,6 +15959,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const transportSubscribedSessionsRef = useRef<Set<string>>(new Set());
   useEffect(() => {
     const ws = wsRef.current;
+    if (transportSubscribedServerIdRef.current !== selectedServerId) {
+      transportSubscribedSessionsRef.current = new Set();
+      transportSubscribedServerIdRef.current = selectedServerId;
+    }
     const names = ws?.connected ? listGlobalTransportSubscriptionNames(sessions) : [];
     const desired = new Set(names);
     // Diff the desired set instead of using effect cleanup to unsubscribe the
@@ -15912,7 +16040,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     // second rAF ensures layout has computed real dimensions.
     requestAnimationFrame(() => {
       requestAnimationFrame(() => {
-        termFitFnsRef.current.get(activeSession)?.();
+        const activeKey = buildPaneSessionKey(selectedServerIdRef.current, activeSession);
+        (termFitFnsRef.current.get(activeKey) ?? termFitFnsRef.current.get(activeSession))?.();
       });
     });
   }, [activeSession, viewMode]);
@@ -16176,6 +16305,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     clearMeProfileRetryTimer();
     meProfileSyncRef.current = null;
     lastAccountSyncMetaRef.current = null;
+    aggregateWsPool.evictAll();
     clearCompanionAccountState();
     setRenameServerTarget(null);
     primarySharedEntriesRef.current = [];
@@ -16721,10 +16851,17 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
   const resetServerScopedStateForSwitch = useStableCallback((
     nextServerId?: string | null,
-    options?: { restoreCachedOwnedSessions?: boolean; prefetchedSessions?: SessionInfo[] },
+    options?: {
+      restoreCachedOwnedSessions?: boolean;
+      prefetchedSessions?: SessionInfo[];
+      hotSnapshot?: AggregateServerSnapshot | null;
+      preserveAggregateResidents?: boolean;
+    },
   ): SessionInfo[] => {
+    const hotSnapshot = options?.hotSnapshot ?? null;
+    const preserveAggregateResidents = Boolean(options?.preserveAggregateResidents);
     ownedServerEpochRef.current += 1;
-    wsAuthoritativeServerEpochRef.current = null;
+    wsAuthoritativeServerEpochRef.current = hotSnapshot?.wsAuthoritativeEpoch ?? null;
     staleSubSessionsSnapshotRef.current = rawSubSessionsRef.current;
     managedSharesGenerationRef.current += 1;
     explicitSelectionServerRef.current = null;
@@ -16747,31 +16884,42 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       ? readCachedServerSessions(nextServerId)
       : [];
     const prefetched = options?.prefetchedSessions ?? [];
-    const initialSwitchSessions = prefetched.length > 0
-      ? mergeRestSessionList(prefetched, cachedOwnedMain, restoredIncogMain)
-      : (() => {
-          const cachedOwnedNames = new Set(cachedOwnedMain.map((s) => s.name));
+    const hotSessions = hotSnapshot?.sessions ?? [];
+    const initialSwitchSessions = hotSessions.length > 0
+      ? (() => {
+          const hotNames = new Set(hotSessions.map((s) => s.name));
           return [
-            ...cachedOwnedMain,
-            ...restoredIncogMain.filter((s) => !cachedOwnedNames.has(s.name)),
+            ...hotSessions,
+            ...restoredIncogMain.filter((s) => !hotNames.has(s.name)),
           ];
-        })();
+        })()
+      : (prefetched.length > 0
+          ? mergeRestSessionList(prefetched, cachedOwnedMain, restoredIncogMain)
+          : (() => {
+              const cachedOwnedNames = new Set(cachedOwnedMain.map((s) => s.name));
+              return [
+                ...cachedOwnedMain,
+                ...restoredIncogMain.filter((s) => !cachedOwnedNames.has(s.name)),
+              ];
+            })());
     sessionsServerIdRef.current = nextServerId ?? null;
     sessionsRef.current = initialSwitchSessions;
     setSessions(initialSwitchSessions);
-    setSessionsLoaded(prefetched.length > 0);
+    setSessionsLoaded(hotSnapshot ? (hotSnapshot.sessionsLoaded || hotSessions.length > 0) : prefetched.length > 0);
     setAuthoritativeMainCatalog(
-      prefetched.length > 0 && nextServerId
-        ? {
-            serverId: nextServerId,
-            complete: false,
-            confirmedMainNames: new Set(
-              prefetched
-                .filter((s) => isNavigableMainSession(s) && s.incognito !== true)
-                .map((s) => s.name),
-            ),
-          }
-        : null,
+      hotSnapshot?.authoritativeMainCatalog
+        ? hotSnapshot.authoritativeMainCatalog
+        : (prefetched.length > 0 && nextServerId
+            ? {
+                serverId: nextServerId,
+                complete: false,
+                confirmedMainNames: new Set(
+                  prefetched
+                    .filter((s) => isNavigableMainSession(s) && s.incognito !== true)
+                    .map((s) => s.name),
+                ),
+              }
+            : null),
     );
     // Clear only active view state without erasing per-server incognito caches/open windows.
     openSubPersistenceSessionRef.current = null;
@@ -16785,7 +16933,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     focusedSubIdRef.current = null;
     setFocusedSubIdState(null);
     lastAutoFocusedRef.current = null;
-    chatScrollFnsRef.current.clear();
+    if (!preserveAggregateResidents) {
+      chatScrollFnsRef.current.clear();
+    } else {
+      const residentKeys = new Set(aggregateResidentPanesRef.current.map((item) => item.key));
+      for (const key of [...chatScrollFnsRef.current.keys()]) {
+        if (!residentKeys.has(key)) chatScrollFnsRef.current.delete(key);
+      }
+    }
     subChatScrollFnsRef.current.clear();
     clearPendingMainChatScroll();
     clearPendingSubChatScroll();
@@ -16795,10 +16950,17 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setActiveSession(null, { remember: false, keepSubWindows: true });
     setSharedActiveDispatchIds(new Map());
     resetDaemonStats();
-    setDaemonOnline(false);
-    setConnected(false);
-    setConnecting(true);
-    setServerLatencyMs(null);
+    if (hotSnapshot) {
+      setDaemonOnline(Boolean(hotSnapshot.daemonOnline || (hotSnapshot.connected && hotSnapshot.sessionsLoaded)));
+      setConnected(hotSnapshot.connected);
+      setConnecting(!hotSnapshot.connected && !hotSnapshot.sessionsLoaded);
+      setServerLatencyMs(hotSnapshot.lastLatencyMs ?? null);
+    } else {
+      setDaemonOnline(false);
+      setConnected(false);
+      setConnecting(true);
+      setServerLatencyMs(null);
+    }
     const prevOwnerServerId = repoContextsOwnerServerIdRef.current ?? selectedServerIdRef.current;
     if (prevOwnerServerId && repoContextsRef.current.size > 0) {
       repoContextsByServerRef.current.delete(prevOwnerServerId);
@@ -16835,7 +16997,89 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       scrollToBottom?: boolean;
     },
   ) => {
-    flushPendingTimelineSnapshotWrites();
+    const leavingServerIdForPool = selectedServerIdRef.current;
+    const isAggSwitch = Boolean(options?.preserveAggregateView || aggregateViewActiveRef.current);
+    const activeAuth = authRef.current;
+    if (
+      isAggSwitch
+      && activeAuth
+      && leavingServerIdForPool
+      && leavingServerIdForPool !== serverId
+      && !selectedShareTargetRef.current
+    ) {
+      const leavingAcct = ownedServerIdsRef.current.has(leavingServerIdForPool)
+        ? null
+        : (serversRef.current.find((srv) => srv.id === leavingServerIdForPool)?.accountUserId ?? null);
+      const leavingPoolKey = buildAggregateWsPoolKey(
+        buildAggregateWsAccountScope(activeAuth.baseUrl, activeAuth.userId, leavingAcct),
+        leavingServerIdForPool,
+        null,
+      );
+      const isLeavingOwnedOrCompanion = ownedServerIdsRef.current.has(leavingServerIdForPool)
+        || companionServerIdsRef.current.has(leavingServerIdForPool);
+      const leavingSnapshotPatch = {
+        connected: Boolean(wsRef.current?.connected),
+        daemonOnline: daemonOnlineRef.current,
+        sessions: sessionsServerIdRef.current === leavingServerIdForPool ? sessionsRef.current : [],
+        sessionsLoaded: sessionsServerIdRef.current === leavingServerIdForPool ? sessionsLoadedRef.current : false,
+        subSessions: loadedServerId === leavingServerIdForPool ? rawSubSessionsRef.current : [],
+        authoritativeMainCatalog: authoritativeMainCatalogRef.current?.serverId === leavingServerIdForPool
+          ? authoritativeMainCatalogRef.current
+          : null,
+        wsAuthoritativeEpoch: wsAuthoritativeServerEpochRef.current?.serverId === leavingServerIdForPool
+          ? wsAuthoritativeServerEpochRef.current
+          : null,
+        updatedAt: Date.now(),
+      };
+      if (wsRef.current && isLeavingOwnedOrCompanion) {
+        const isMobilePoolRuntime = isConstrainedMobileRuntime() || isMobileDevice() || (isNative() && !isNativeMacDesktop());
+        aggregateWsPool.adoptActive({
+          key: leavingPoolKey,
+          serverId: leavingServerIdForPool,
+          accountScopeKey: buildAggregateWsAccountScope(activeAuth.baseUrl, activeAuth.userId, leavingAcct),
+          shareTarget: null,
+          ws: wsRef.current,
+          maxEntries: getAggregateWsPoolMax(isMobilePoolRuntime),
+          snapshotPatch: leavingSnapshotPatch,
+        });
+      } else {
+        aggregateWsPool.updateSnapshot(leavingPoolKey, (prev) => ({
+          ...prev,
+          connected: Boolean(wsRef.current?.connected),
+          daemonOnline: daemonOnlineRef.current,
+          sessions: sessionsServerIdRef.current === leavingServerIdForPool ? sessionsRef.current : prev.sessions,
+          sessionsLoaded: sessionsServerIdRef.current === leavingServerIdForPool ? sessionsLoadedRef.current : prev.sessionsLoaded,
+          subSessions: loadedServerId === leavingServerIdForPool ? rawSubSessionsRef.current : prev.subSessions,
+          authoritativeMainCatalog: authoritativeMainCatalogRef.current?.serverId === leavingServerIdForPool
+            ? authoritativeMainCatalogRef.current
+            : prev.authoritativeMainCatalog,
+          wsAuthoritativeEpoch: wsAuthoritativeServerEpochRef.current?.serverId === leavingServerIdForPool
+            ? wsAuthoritativeServerEpochRef.current
+            : prev.wsAuthoritativeEpoch,
+          updatedAt: Date.now(),
+        }));
+      }
+    }
+    const targetAccountUserIdForPool = ownedServerIdsRef.current.has(serverId)
+      ? null
+      : (serversRef.current.find((srv) => srv.id === serverId)?.accountUserId ?? null);
+    const targetPoolKey = activeAuth
+      ? buildAggregateWsPoolKey(
+          buildAggregateWsAccountScope(activeAuth.baseUrl, activeAuth.userId, targetAccountUserIdForPool),
+          serverId,
+          null,
+        )
+      : null;
+    const hotPoolEntry = isAggSwitch && targetPoolKey && aggregateWsPool.hasUsableHotSnapshot(targetPoolKey)
+      ? aggregateWsPool.get(targetPoolKey) ?? null
+      : null;
+    if (hotPoolEntry && targetPoolKey) {
+      hotServerSwitchRef.current = { serverId, poolKey: targetPoolKey };
+      queueMicrotask(() => flushPendingTimelineSnapshotWrites());
+    } else {
+      hotServerSwitchRef.current = null;
+      flushPendingTimelineSnapshotWrites();
+    }
     prewarmServerTimeline(serverId, options?.targetSessionName);
     setMobileFoldedOpen(false);
     setManualDashboard(false);
@@ -16897,7 +17141,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     sharedHashRestoreStartedRef.current = true;
     setSharedHashRestorePending(false);
     if (selectedServerIdRef.current !== serverId) {
-      pendingServerSwitchScrollRef.current = options?.scrollToBottom === false ? null : serverId;
+      pendingServerSwitchScrollRef.current = (options?.scrollToBottom === false || hotPoolEntry) ? null : serverId;
     }
     const targetAccountUserId = ownedServerIdsRef.current.has(serverId)
       ? null
@@ -16911,6 +17155,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const initialSwitchSessions = resetServerScopedStateForSwitch(serverId, {
       restoreCachedOwnedSessions: true,
       prefetchedSessions: options?.prefetchedSessions,
+      hotSnapshot: hotPoolEntry?.snapshot ?? null,
+      preserveAggregateResidents: Boolean(options?.preserveAggregateView),
     });
     const navigableSwitchNames = initialSwitchSessions
       .filter(isNavigableMainSession)
@@ -20112,12 +20358,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     wsRef.current?.sendSessionCommand('restart', { project, ...(fresh ? { fresh: true } : {}) });
   }, []);
 
-  const registerDiffApplyer = useCallback((sessionName: string, apply: (d: TerminalDiff) => void): (() => void) => (
-    diffApplyersRef.current.register(sessionName, apply)
+  const registerDiffApplyer = useCallback((sessionName: string, apply: (d: TerminalDiff) => void, serverId?: string | null): (() => void) => (
+    diffApplyersRef.current.register(serverId ? buildPaneSessionKey(serverId, sessionName) : sessionName, apply)
   ), []);
 
-  const registerHistoryApplyer = useCallback((sessionName: string, apply: (content: string) => void) => {
-    historyApplyersRef.current.set(sessionName, apply);
+  const registerHistoryApplyer = useCallback((sessionName: string, apply: (content: string) => void, serverId?: string | null) => {
+    historyApplyersRef.current.set(serverId ? buildPaneSessionKey(serverId, sessionName) : sessionName, apply);
   }, []);
 
   // Web page opened by native app via ASWebAuthenticationSession for passkey login.
@@ -21182,6 +21428,135 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   );
   const resolvedAggregateTabsRef = useRef(resolvedAggregateTabs);
   resolvedAggregateTabsRef.current = resolvedAggregateTabs;
+
+  // Deterministic lifecycle cleanup for aggregate WS keep-alive pool and resident panes.
+  useEffect(() => {
+    if (!auth) {
+      aggregateWsPool.evictAll();
+      aggregateResidentPanesRef.current = [];
+      setAggregateResidentPanes((prev) => (prev.length === 0 ? prev : []));
+      return;
+    }
+    const authPrefix = `${auth.baseUrl.trim().toLowerCase()}#${auth.userId.trim()}#`;
+    aggregateWsPool.evictOutsideAuthPrefix(authPrefix);
+    if (!aggregateViewActive) {
+      aggregateWsPool.evictParked();
+      aggregateResidentPanesRef.current = [];
+      setAggregateResidentPanes((prev) => (prev.length === 0 ? prev : []));
+      return;
+    }
+    const keepOwnedServerIds = new Set<string>();
+    for (const tab of resolvedAggregateTabs) {
+      if (tab.serverMissing || tab.isSharedIn) continue;
+      if (ownedServerIdsRef.current.has(tab.serverId) || companionServerIdsRef.current.has(tab.serverId)) {
+        keepOwnedServerIds.add(tab.serverId);
+      }
+    }
+    aggregateWsPool.evictUnlistedOwnedServers(authPrefix, keepOwnedServerIds);
+  }, [auth, aggregateViewActive, resolvedAggregateTabs]);
+
+  // Idle staggered preconnect & bounded Timeline prewarm for aggregate workbench tabs
+  // (including bounded mobile prewarm strictly within MAX_MOBILE_CACHED_SESSIONS).
+  useEffect(() => {
+    if (!auth || !aggregateViewActive || resolvedAggregateTabs.length === 0) return;
+    const isMobilePoolRuntime = isConstrainedMobileRuntime() || isMobileDevice() || (isNative() && !isNativeMacDesktop());
+    const maxPoolEntries = getAggregateWsPoolMax(isMobilePoolRuntime);
+    const maxPrewarmTargets = isMobilePoolRuntime ? 4 : 12;
+
+    const prewarmServers: Array<{ serverId: string; accountUserId: string | null }> = [];
+    const seenServers = new Set<string>();
+    const timelineTargets: Array<{ serverId: string; sessionId: string }> = [];
+    const seenTimeline = new Set<string>();
+
+    for (const tab of resolvedAggregateTabs) {
+      if (tab.serverMissing || tab.sessionMissing || tab.isSharedIn) continue;
+      const isOwnedOrCompanion = ownedServerIdsRef.current.has(tab.serverId) || companionServerIdsRef.current.has(tab.serverId);
+      if (!isOwnedOrCompanion) continue;
+      if (tab.serverId !== selectedServerId) {
+        if (!seenTimeline.has(buildPaneSessionKey(tab.serverId, tab.sessionName))) {
+          seenTimeline.add(buildPaneSessionKey(tab.serverId, tab.sessionName));
+          timelineTargets.push({ serverId: tab.serverId, sessionId: tab.sessionName });
+        }
+        if (tab.serverOnline && !seenServers.has(tab.serverId) && prewarmServers.length < maxPoolEntries) {
+          seenServers.add(tab.serverId);
+          const acct = ownedServerIdsRef.current.has(tab.serverId)
+            ? null
+            : (serversRef.current.find((srv) => srv.id === tab.serverId)?.accountUserId ?? null);
+          prewarmServers.push({ serverId: tab.serverId, accountUserId: acct });
+        }
+      }
+    }
+
+    if (prewarmServers.length === 0 && timelineTargets.length === 0) return;
+    let cancelled = false;
+    const timers: ReturnType<typeof setTimeout>[] = [];
+    const start = () => {
+      if (cancelled) return;
+      if (timelineTargets.length > 0) {
+        void prewarmTimelineCacheFromDb(timelineTargets, { limit: maxPrewarmTargets });
+      }
+      prewarmServers.forEach((entry, idx) => {
+        const timer = setTimeout(() => {
+          if (cancelled || !aggregateViewActiveRef.current || !authRef.current) return;
+          if (authRef.current.userId !== auth.userId || authRef.current.baseUrl !== auth.baseUrl) return;
+          const acctScope = buildAggregateWsAccountScope(auth.baseUrl, auth.userId, entry.accountUserId);
+          const key = buildAggregateWsPoolKey(acctScope, entry.serverId, null);
+          aggregateWsPool.prewarm({
+            key,
+            serverId: entry.serverId,
+            accountScopeKey: acctScope,
+            shareTarget: null,
+            maxEntries: maxPoolEntries,
+            create: () => new WsClient(auth.baseUrl, entry.serverId, {
+              shareTarget: null,
+              accountUserId: entry.accountUserId,
+            }),
+          });
+        }, idx * 120);
+        timers.push(timer);
+      });
+    };
+
+    if (typeof window !== 'undefined' && typeof window.requestIdleCallback === 'function') {
+      const idleId = window.requestIdleCallback(start, { timeout: 1_500 });
+      return () => {
+        cancelled = true;
+        window.cancelIdleCallback?.(idleId);
+        for (const t of timers) clearTimeout(t);
+      };
+    }
+    const startTimer = setTimeout(start, 150);
+    timers.push(startTimer);
+    return () => {
+      cancelled = true;
+      for (const t of timers) clearTimeout(t);
+    };
+  }, [auth, aggregateViewActive, resolvedAggregateTabs, selectedServerId]);
+
+  // Bounded LRU resident cross-server `<SessionPane>` pool for aggregate workbench.
+  useEffect(() => {
+    if (!aggregateViewActive || !auth) {
+      aggregateResidentPanesRef.current = [];
+      setAggregateResidentPanes((prev) => (prev.length === 0 ? prev : []));
+      return;
+    }
+    const isMobilePoolRuntime = isConstrainedMobileRuntime() || isMobileDevice() || (isNative() && !isNativeMacDesktop());
+    const maxResident = getAggregatePaneResidentMax(isMobilePoolRuntime);
+    const validKeys = new Set<string>();
+    for (const tab of resolvedAggregateTabs) {
+      if (tab.serverMissing || tab.sessionMissing || tab.isSharedIn) continue;
+      if (!ownedServerIdsRef.current.has(tab.serverId) && !companionServerIdsRef.current.has(tab.serverId)) continue;
+      validKeys.add(buildPaneSessionKey(tab.serverId, tab.sessionName));
+    }
+    const activeTarget = (!showTaskMode && selectedServerId && activeSession && !selectedShareTarget)
+      ? { serverId: selectedServerId, sessionName: activeSession }
+      : null;
+    setAggregateResidentPanes((prev) => {
+      const next = updateAggregateResidentPanes(prev, activeTarget, validKeys, maxResident);
+      aggregateResidentPanesRef.current = next;
+      return next;
+    });
+  }, [aggregateViewActive, auth, showTaskMode, selectedServerId, activeSession, resolvedAggregateTabs, selectedShareTarget]);
 
   const isWorkspaceSharedServer = useCallback((serverId: string): boolean => {
     const serverItem = unifiedServersNavRef.current.find((s) => s.id === serverId);
@@ -23637,6 +24012,25 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     }
   });
 
+  useLayoutEffect(() => {
+    if (!selectedServerId) return;
+    // Restore active main-pane composer refs from the server-scoped map so switching
+    // back to an already-mounted resident pane needs zero remount or callback re-run.
+    const prefix = `${selectedServerId}\0`;
+    for (const [name, owner] of [...inputRefOwnersMap.current.entries()]) {
+      if (owner.includes(':main:') && !owner.startsWith(`${selectedServerId}:main:`)) {
+        inputRefsMap.current.delete(name);
+        inputRefOwnersMap.current.delete(name);
+      }
+    }
+    for (const [scopedKey, el] of scopedComposerInputRefsRef.current.entries()) {
+      if (!scopedKey.startsWith(prefix)) continue;
+      const sessionName = scopedKey.slice(prefix.length);
+      inputRefsMap.current.set(sessionName, el);
+      inputRefOwnersMap.current.set(sessionName, `${selectedServerId}:main:${sessionName}`);
+    }
+  }, [selectedServerId]);
+
   useEffect(() => {
     if (
       !serverSwitchFocusGuardRef.current
@@ -26030,90 +26424,241 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 </div>
               ) : (
                 <>
-              {/* Session panes: visible brain sessions stay mounted; worker sessions remain addressable but hidden from main windows. */}
-              {workspaceVisibleMainSessions.map((s) => {
-                const isMainSessionAuthorizedForPane = !selectedShareTarget
-                  || selectedShareTarget.kind === 'server'
-                  || (selectedShareTarget.kind === 'main' && selectedShareTarget.sessionName === s.name);
-                const paneSession: SessionInfo = isMainSessionAuthorizedForPane
-                  ? s
-                  : {
-                      ...s,
-                      sharedState: {
-                        targetKind: selectedShareTarget.kind,
-                        effectiveRole: 'viewer',
-                        status: s.sharedState?.status ?? 'active',
-                        scopeLabel: s.sharedState?.scopeLabel ?? null,
-                        activeDispatchId: null,
-                      },
-                    };
-                return (
-              <ErrorBoundary key={`eb-${selectedServerId ?? ''}:${s.name}`}>
+              {/* Session panes: visible brain sessions stay mounted; in aggregate mode, MRU cross-server owned panes also stay mounted (hidden, scoped by serverId). */}
+              {(() => {
+                type RenderPaneDescriptor = {
+                  paneServerId: string;
+                  paneServerName?: string | null;
+                  paneSession: SessionInfo;
+                  paneSessions: SessionInfo[];
+                  paneSubSessions: Array<{
+                    sessionName: string;
+                    type: string;
+                    label?: string | null;
+                    state: string;
+                    parentSession?: string | null;
+                    executionCloneKind?: string | null;
+                    parentRunId?: string | null;
+                    executionTemplateEligible?: boolean;
+                    executionTemplateIneligibleReason?: string;
+                  }>;
+                  paneWs: WsClient | null;
+                  paneConnected: boolean;
+                  isActivePane: boolean;
+                  isCrossServerResident: boolean;
+                  poolKey: string | null;
+                };
+                const descriptors: RenderPaneDescriptor[] = [];
+                const activeServerIdNow = selectedServerId ?? '';
+                const activePoolKeyNow = auth && activeServerIdNow && !selectedShareTarget
+                  ? buildAggregateWsPoolKey(
+                      buildAggregateWsAccountScope(auth.baseUrl, auth.userId, selectedServerAccountUserId),
+                      activeServerIdNow,
+                      null,
+                    )
+                  : null;
+                const renderedKeys = new Set<string>();
+                for (const s of workspaceVisibleMainSessions) {
+                  const isMainSessionAuthorizedForPane = !selectedShareTarget
+                    || selectedShareTarget.kind === 'server'
+                    || (selectedShareTarget.kind === 'main' && selectedShareTarget.sessionName === s.name);
+                  const paneSession: SessionInfo = isMainSessionAuthorizedForPane
+                    ? s
+                    : {
+                        ...s,
+                        sharedState: {
+                          targetKind: selectedShareTarget.kind,
+                          effectiveRole: 'viewer',
+                          status: s.sharedState?.status ?? 'active',
+                          scopeLabel: s.sharedState?.scopeLabel ?? null,
+                          activeDispatchId: null,
+                        },
+                      };
+                  const isActivePane = !showTaskMode && s.name === activeSession && (!aggregateViewActive || Boolean(activeListedAggregateTab));
+                  renderedKeys.add(buildPaneSessionKey(activeServerIdNow, s.name));
+                  descriptors.push({
+                    paneServerId: activeServerIdNow,
+                    paneServerName: selectedServerInfo?.name,
+                    paneSession,
+                    paneSessions: quickDelegationSessions,
+                    paneSubSessions: subSessionsSlim,
+                    paneWs: wsRef.current,
+                    paneConnected: connected,
+                    isActivePane,
+                    isCrossServerResident: false,
+                    poolKey: activePoolKeyNow,
+                  });
+                }
+                if (aggregateViewActive && auth && !selectedShareTarget) {
+                  for (const resident of aggregateResidentPanes) {
+                    if (resident.serverId === activeServerIdNow) continue;
+                    if (renderedKeys.has(resident.key)) continue;
+                    const residentAcct = ownedServerIdsRef.current.has(resident.serverId)
+                      ? null
+                      : (serversRef.current.find((srv) => srv.id === resident.serverId)?.accountUserId ?? null);
+                    const residentPoolKey = buildAggregateWsPoolKey(
+                      buildAggregateWsAccountScope(auth.baseUrl, auth.userId, residentAcct),
+                      resident.serverId,
+                      null,
+                    );
+                    const entry = aggregateWsPool.get(residentPoolKey);
+                    if (!entry) continue;
+                    const cachedList = entry.snapshot.sessions.length > 0
+                      ? entry.snapshot.sessions
+                      : (workspaceCachedSessions.get(resident.serverId) ?? []);
+                    const residentSession = cachedList.find((item) => item.name === resident.sessionName);
+                    if (!residentSession) continue;
+                    const residentServerInfo = unifiedServers.find((srv) => srv.id === resident.serverId);
+                    renderedKeys.add(resident.key);
+                    descriptors.push({
+                      paneServerId: resident.serverId,
+                      paneServerName: residentServerInfo?.name ?? resident.serverId,
+                      paneSession: residentSession,
+                      paneSessions: cachedList.filter(isNavigableMainSession),
+                      paneSubSessions: entry.snapshot.subSessions.map((sub) => ({
+                        sessionName: sub.sessionName,
+                        type: sub.type,
+                        label: sub.label,
+                        state: sub.state,
+                        parentSession: sub.parentSession,
+                        executionCloneKind: sub.executionCloneKind,
+                        parentRunId: sub.parentRunId,
+                      })),
+                      paneWs: entry.ws as WsClient,
+                      paneConnected: Boolean(entry.ws.connected),
+                      isActivePane: false,
+                      isCrossServerResident: true,
+                      poolKey: residentPoolKey,
+                    });
+                  }
+                }
+                return descriptors.map((desc) => {
+                  const {
+                    paneServerId,
+                    paneServerName,
+                    paneSession,
+                    paneSessions,
+                    paneSubSessions,
+                    paneWs,
+                    paneConnected,
+                    isActivePane,
+                    isCrossServerResident,
+                    poolKey: panePoolKey,
+                  } = desc;
+                  const s = paneSession;
+                  const paneSessionKey = buildPaneSessionKey(paneServerId, s.name);
+                  const isCurrentServerPane = !isCrossServerResident && paneServerId === activeServerIdNow;
+                  return (
+              <ErrorBoundary key={`eb-${paneServerId}:${s.name}`}>
               <SessionPane
-                key={`${selectedServerId ?? ''}:${s.name}`}
-                serverId={selectedServerId ?? ''}
-                serverName={selectedServerInfo?.name}
+                key={`${paneServerId}:${s.name}`}
+                serverId={paneServerId}
+                serverName={paneServerName}
                 onOpenRemoteDesktop={openRemoteDesktop}
-                onPendingQuestion={surfaceAskQuestionFromHistory}
-                onReconcilePendingQuestions={reconcilePendingQuestionsFromHistory}
-                onAskAnswer={(toolUseId, answer, eventId) => submitAskQuestionAnswer(s.name, toolUseId, answer, eventId)}
+                onPendingQuestion={(sessionName, q) => {
+                  if (paneServerId !== selectedServerIdRef.current) return;
+                  surfaceAskQuestionFromHistory(sessionName, q);
+                }}
+                onReconcilePendingQuestions={(sessionName, snapshot) => {
+                  if (paneServerId !== selectedServerIdRef.current) return;
+                  reconcilePendingQuestionsFromHistory(sessionName, snapshot);
+                }}
+                onAskAnswer={(toolUseId, answer, eventId) => submitAskQuestionAnswer(s.name, toolUseId, answer, eventId, paneServerId)}
                 session={paneSession}
-                canManageFileShares={canManageServerFileShares && !isShareScopedState(s.sharedState)}
-                sessions={quickDelegationSessions}
-                subSessions={subSessionsSlim}
-                ws={wsRef.current}
-                connected={connected}
-                isActive={!showTaskMode && s.name === activeSession && (!aggregateViewActive || Boolean(activeListedAggregateTab))}
-                keyboardActive={!showTaskMode && s.name === activeSession && (!aggregateViewActive || Boolean(activeListedAggregateTab)) && openSubIds.size === 0}
+                canManageFileShares={isCurrentServerPane && canManageServerFileShares && !isShareScopedState(s.sharedState)}
+                sessions={paneSessions}
+                subSessions={paneSubSessions}
+                ws={paneWs}
+                connected={paneConnected}
+                isActive={isActivePane}
+                keyboardActive={isActivePane && openSubIds.size === 0}
                 viewMode={(viewModes[s.name] ?? defaultViewMode) as ViewMode}
                 quickData={quickData}
-                detectedModel={detectedModels.get(s.name)}
-                onFitFn={(fn) => { termFitFnsRef.current.set(s.name, fn); }}
-                onScrollBottomFn={(fn) => { termScrollFnsRef.current.set(s.name, fn); }}
-                onFocusFn={(fn) => { termFocusFnsRef.current.set(s.name, fn); }}
+                detectedModel={isCurrentServerPane ? detectedModels.get(s.name) : undefined}
+                onFitFn={(fn) => { termFitFnsRef.current.set(paneSessionKey, fn); }}
+                onScrollBottomFn={(fn) => { termScrollFnsRef.current.set(paneSessionKey, fn); }}
+                onFocusFn={(fn) => { termFocusFnsRef.current.set(paneSessionKey, fn); }}
                 onChatScrollFn={(fn) => {
-                  chatScrollFnsRef.current.set(s.name, fn);
-                  if (pendingChatScrollSessionRef.current === s.name) {
+                  chatScrollFnsRef.current.set(paneSessionKey, fn);
+                  if (paneServerId === selectedServerIdRef.current && pendingChatScrollSessionRef.current === s.name) {
                     runRegisteredMainChatScroll(s.name, fn, true);
                   }
                 }}
-                onInputRef={(el) => registerComposerInputRef(s.name, el, `${selectedServerId ?? ''}:main:${s.name}`)}
-                onDiff={(apply) => registerDiffApplyer(s.name, apply)}
-                onHistory={(apply) => registerHistoryApplyer(s.name, apply)}
-                onStopProject={handleStopProject}
+                onInputRef={(el) => {
+                  if (el) {
+                    scopedComposerInputRefsRef.current.set(paneSessionKey, el);
+                  } else {
+                    scopedComposerInputRefsRef.current.delete(paneSessionKey);
+                  }
+                  if (paneServerId === selectedServerIdRef.current) {
+                    registerComposerInputRef(s.name, el, `${paneServerId}:main:${s.name}`);
+                  }
+                }}
+                onDiff={(apply) => registerDiffApplyer(s.name, apply, paneServerId)}
+                onHistory={(apply) => registerHistoryApplyer(s.name, apply, paneServerId)}
+                onStopProject={(project) => {
+                  if (paneServerId !== selectedServerIdRef.current) return;
+                  handleStopProject(project);
+                }}
                 onErrorToast={showErrorToast}
                 onSuccessToast={showSuccessToast}
                 onOpenTaskConsole={openSupervisionTaskConsole}
-                onRestart={() => handleRestartProject(s.project)}
-                onRenameSession={() => setRenameRequest(s.name)}
-                onSettings={(openIntent) => setSettingsTarget({ sessionName: s.name, sessionInstanceId: s.sessionInstanceId, runtimeEpoch: s.runtimeEpoch, activeModel: s.activeModel, requestedModel: s.requestedModel, modelDisplay: s.modelDisplay, providerId: s.providerId, label: s.label || '', description: s.description || '', cwd: s.projectDir || '', type: s.agentType || '', parentSession: null, transportConfig: s.transportConfig ?? null, supervisionMode: s.supervisionMode ?? null, openIntent, canControlAutomaticSupervision: canSharedActorControlSession(s.sharedState) && canSessionRoleOwnAutomaticSupervision(s.role) })}
-                onShareSession={selectedShareTarget ? undefined : openShareDialogForSession}
-                sessionPinned={pinnedTabs.has(s.name)}
-                stopBlockedByPinned={sessions.some((session) => session.project === s.project && pinnedTabs.has(session.name))}
-                onToggleSessionPin={togglePinnedTab}
+                onRestart={() => {
+                  if (paneServerId !== selectedServerIdRef.current) return;
+                  handleRestartProject(s.project);
+                }}
+                onRenameSession={() => {
+                  if (paneServerId !== selectedServerIdRef.current) return;
+                  setRenameRequest(s.name);
+                }}
+                onSettings={(openIntent) => {
+                  if (paneServerId !== selectedServerIdRef.current) return;
+                  setSettingsTarget({ sessionName: s.name, sessionInstanceId: s.sessionInstanceId, runtimeEpoch: s.runtimeEpoch, activeModel: s.activeModel, requestedModel: s.requestedModel, modelDisplay: s.modelDisplay, providerId: s.providerId, label: s.label || '', description: s.description || '', cwd: s.projectDir || '', type: s.agentType || '', parentSession: null, transportConfig: s.transportConfig ?? null, supervisionMode: s.supervisionMode ?? null, openIntent, canControlAutomaticSupervision: canSharedActorControlSession(s.sharedState) && canSessionRoleOwnAutomaticSupervision(s.role) });
+                }}
+                onShareSession={isCurrentServerPane && !selectedShareTarget ? openShareDialogForSession : undefined}
+                sessionPinned={isCurrentServerPane && pinnedTabs.has(s.name)}
+                stopBlockedByPinned={paneSessions.some((session) => session.project === s.project && (isCurrentServerPane && pinnedTabs.has(session.name)))}
+                onToggleSessionPin={(name) => {
+                  if (paneServerId !== selectedServerIdRef.current) return;
+                  togglePinnedTab(name);
+                }}
                 onViewRepo={() => {
+                  if (paneServerId !== selectedServerIdRef.current) return;
                   setActiveSession(s.name);
                   openRepoPage({ sessionId: s.name, projectDir: s.projectDir, initialTab: 'branches' });
                 }}
                 onTransportConfigSaved={(transportConfig) => {
-                  setSessions((prev) => prev.map((session) => (
-                    session.name === s.name ? { ...session, transportConfig } : session
-                  )));
+                  if (paneServerId === selectedServerIdRef.current) {
+                    setSessions((prev) => prev.map((session) => (
+                      session.name === s.name ? { ...session, transportConfig } : session
+                    )));
+                  } else if (panePoolKey) {
+                    aggregateWsPool.updateSnapshot(panePoolKey, (prev) => ({
+                      ...prev,
+                      sessions: prev.sessions.map((session) => (
+                        session.name === s.name ? { ...session, transportConfig } : session
+                      )),
+                    }));
+                  }
                 }}
-                getLatestSession={() => sessionsRef.current.find((session) => session.name === s.name) ?? s}
+                getLatestSession={() => {
+                  if (paneServerId === selectedServerIdRef.current) {
+                    return sessionsRef.current.find((session) => session.name === s.name) ?? s;
+                  }
+                  if (panePoolKey) {
+                    return aggregateWsPool.getSnapshot(panePoolKey)?.sessions.find((session) => session.name === s.name) ?? s;
+                  }
+                  return s;
+                }}
                 onSessionSwitchCommit={(sessionName, baseline, applied) => {
+                  if (paneServerId !== selectedServerIdRef.current) return;
                   pendingQuickSwitchCommitsRef.current.set(sessionName, { baseline, applied });
                 }}
                 onSessionSaved={(fields) => {
-                  const switchGuard = pendingQuickSwitchCommitsRef.current.get(s.name) ?? null;
-                  if (switchGuard) pendingQuickSwitchCommitsRef.current.delete(s.name);
-                  setPendingDaemonModelSwitches((prev) => {
-                    if (!prev.has(s.name)) return prev;
-                    const next = new Map(prev);
-                    next.delete(s.name);
-                    return next;
-                  });
-                  setSessions((prev) => prev.map((session) => {
+                  const applySessionFields = (
+                    session: SessionInfo,
+                    switchGuard: { baseline: SessionSwitchBaseline | null; applied: AppliedSessionRestartState | null } | null,
+                  ): SessionInfo => {
                     if (session.name !== s.name) return session;
                     if (switchGuard && isSessionSwitchSupersededBySync(session, switchGuard.baseline, switchGuard.applied)) {
                       return session;
@@ -26136,51 +26681,71 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                     if (fields.modelDisplay === null) delete updated.modelDisplay;
                     else if (fields.modelDisplay !== undefined) updated.modelDisplay = fields.modelDisplay;
                     return updated;
-                  }));
+                  };
+                  if (paneServerId === selectedServerIdRef.current) {
+                    const switchGuard = pendingQuickSwitchCommitsRef.current.get(s.name) ?? null;
+                    if (switchGuard) pendingQuickSwitchCommitsRef.current.delete(s.name);
+                    setPendingDaemonModelSwitches((prev) => {
+                      if (!prev.has(s.name)) return prev;
+                      const next = new Map(prev);
+                      next.delete(s.name);
+                      return next;
+                    });
+                    setSessions((prev) => prev.map((session) => applySessionFields(session, switchGuard)));
+                  } else if (panePoolKey) {
+                    aggregateWsPool.updateSnapshot(panePoolKey, (prev) => ({
+                      ...prev,
+                      sessions: prev.sessions.map((session) => applySessionFields(session, null)),
+                    }));
+                  }
                 }}
-                onOpenCcPresetManager={!selectedShareTarget && matchingWs ? openCcPresetManager : undefined}
+                onOpenCcPresetManager={isCurrentServerPane && !selectedShareTarget && matchingWs ? openCcPresetManager : undefined}
                 onPreviewFile={(request) => handlePreviewFileRequest({ ...request, sourcePreviewLive: false })}
                 onOpenLocalWebPreview={openLocalWebPreviewFromChat}
                 onCloudDocClick={openCloudDocPreview}
                 onRemoteDesktopClick={handleOpenRemoteDesktopRef}
-                onCollabJump={!selectedShareTarget && !selectedSharedEntryId ? handleCollabJump : undefined}
+                onCollabJump={isCurrentServerPane && !selectedShareTarget && !selectedSharedEntryId ? handleCollabJump : undefined}
                 onAfterAction={focusTerminal}
-                mobileFileBrowserOpen={s.name === activeSession ? showMobileFileBrowser : false}
-                mobileFileBrowserInitialPath={s.name === activeSession ? mobileFileBrowserInitialPath : null}
+                mobileFileBrowserOpen={isCurrentServerPane && s.name === activeSession ? showMobileFileBrowser : false}
+                mobileFileBrowserInitialPath={isCurrentServerPane && s.name === activeSession ? mobileFileBrowserInitialPath : null}
                 onMobileFileBrowserClose={() => {
                   setShowMobileFileBrowser(false);
                   setMobileFileBrowserInitialPath(null);
                 }}
                 onRevealDirectory={handleRevealDirectory}
                 onOpenNodeGroups={openControlledNodes}
-                pendingPrefillText={pendingPrefills[s.name] ?? null}
-                onPendingPrefillApplied={() => setPendingPrefills((prev) => {
-                  if (!(s.name in prev)) return prev;
-                  const next = { ...prev };
-                  delete next[s.name];
-                  return next;
-                })}
-                pendingTaskQuote={matchesPendingTaskQuoteTarget(pendingTaskQuote, selectedServerId, s.name)
+                pendingPrefillText={isCurrentServerPane ? (pendingPrefills[s.name] ?? null) : null}
+                onPendingPrefillApplied={() => {
+                  if (paneServerId !== selectedServerIdRef.current) return;
+                  setPendingPrefills((prev) => {
+                    if (!(s.name in prev)) return prev;
+                    const next = { ...prev };
+                    delete next[s.name];
+                    return next;
+                  });
+                }}
+                pendingTaskQuote={isCurrentServerPane && matchesPendingTaskQuoteTarget(pendingTaskQuote, paneServerId, s.name)
                   ? { quote: pendingTaskQuote!.quote, nonce: pendingTaskQuote!.nonce }
                   : null}
                 onPendingTaskQuoteConsumed={consumePendingTaskQuote}
-                pendingVoiceOpenNonce={(!hasBlockingComposerOverlay && s.name === activeSession)
+                pendingVoiceOpenNonce={(isCurrentServerPane && !hasBlockingComposerOverlay && s.name === activeSession)
                   ? matchesPendingProVoiceTarget(
-                    selectedServerId,
+                    paneServerId,
                     s.name,
                     openSubIds.size === 0 || (!isMobile && (!focusedSubId || !openSubIds.has(focusedSubId))),
                   )
                   : null}
                 onPendingVoiceOpenConsumed={consumePendingProVoice}
-                pendingCollapseOverlay={matchesPendingTaskPanelCollapse(
+                pendingCollapseOverlay={isCurrentServerPane && matchesPendingTaskPanelCollapse(
                   pendingTaskPanelCollapse,
-                  selectedServerId,
+                  paneServerId,
                   s.name,
                 ) ? pendingTaskPanelCollapse : null}
                 onPendingCollapseConsumed={consumePendingTaskPanelCollapse}
                 pendingSharedUpload={
-                  pendingSharedUpload
-                  && pendingSharedUpload.serverId === selectedServerId
+                  isCurrentServerPane
+                  && pendingSharedUpload
+                  && pendingSharedUpload.serverId === paneServerId
                   && pendingSharedUpload.sessionName === s.name
                     ? pendingSharedUpload
                     : null
@@ -26189,8 +26754,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 onVersionSensitiveAction={runVersionSensitiveAction}
               />
               </ErrorBoundary>
-                );
-              })}
+                  );
+                });
+              })()}
 
               {!effectiveResolvedActiveSessionExists && (() => {
                 const renderDaemonWaitingState = () => (
