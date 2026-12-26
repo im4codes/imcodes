@@ -954,32 +954,26 @@ describe('WsBridge cross-device ask.question resolution sync', () => {
       emitEvent({ type: 'user.message', eventId: 'u-nots', sessionId: 'deck_pub_brain', payload: { text: 'no ts' } });
       // 3. Blank text
       emitEvent({ type: 'user.message', eventId: 'u-blank', sessionId: 'deck_pub_brain', ts: baseTs + 200, payload: { text: '   ' } });
-      // 4. Non-human origins (system, agent, automation, cron wrapper, delegation sender)
+      // 4. Non-human origins (system, agent, automation, cron wrapper)
       emitEvent({ type: 'user.message', eventId: 'u-sys', sessionId: 'deck_pub_brain', ts: baseTs + 201, payload: { text: 'sys', messageOrigin: 'system' } });
       emitEvent({ type: 'user.message', eventId: 'u-agt', sessionId: 'deck_pub_brain', ts: baseTs + 202, payload: { text: 'agent', messageOrigin: 'agent' } });
       emitEvent({ type: 'user.message', eventId: 'u-auto', sessionId: 'deck_pub_brain', ts: baseTs + 203, payload: { text: 'auto', automation: true } });
       emitEvent({ type: 'user.message', eventId: 'u-cron', sessionId: 'deck_pub_brain', ts: baseTs + 204, payload: { text: `${CRON_CONTROL_PROTOCOL.OPEN_TAG}id="cron-1">tick${CRON_CONTROL_PROTOCOL.CLOSE_TAG}` } });
-      // 5. session.idle must NOT broadcast ask.answer.resolved
-      emitEvent({ type: 'session.state', eventId: 'st-idle', sessionId: 'deck_pub_brain', ts: baseTs + 205, payload: { state: 'idle' } });
 
       expect(ownerWs.parsedMessages().filter((m) => m.type === ASK_ANSWER_RESOLVED_MSG)).toHaveLength(0);
       expect(notifySpy).not.toHaveBeenCalled();
       expect(silentPushSpy).not.toHaveBeenCalled();
-
-      // Re-emit Q2 after session.idle so both bridge.pendingLiveActivityQuestions and the wait store hold Q2 at baseTs + 300.
-      emitEvent({
-        type: 'ask.question',
-        eventId: 'evt-q2-newer',
-        sessionId: 'deck_pub_brain',
-        ts: baseTs + 300,
-        payload: { toolUseId: 'toolu_q2_newer', questions: [{ question: 'Newer Q2?' }] },
-      });
-      recordPendingLiveActivityWait('srv-ordinary-reply', 'deck_pub_brain', {
-        question: 'Newer Q2?',
-        waitToken: 'evt:evt-q2-newer',
+      // Invalid ordinary messages MUST NOT wipe Q2's pending Live Activity wait (neither memory nor wait store).
+      expect(bridgeAny.pendingLiveActivityQuestions.get('deck_pub_brain')).toMatchObject({
         toolUseId: 'toolu_q2_newer',
         eventId: 'evt-q2-newer',
       });
+      expect(bridge.getLiveActivitySessionsSnapshot().pendingQuestions).toEqual([
+        expect.objectContaining({
+          sessionName: 'deck_pub_brain',
+          waitToken: 'evt:evt-q2-newer',
+        }),
+      ]);
 
       // Positive case: ordinary human reply at baseTs + 250 resolves ONLY Q1 (not async asks, not missing-ts ask, not newer Q2).
       emitEvent({
@@ -1110,6 +1104,321 @@ describe('WsBridge cross-device ask.question resolution sync', () => {
       );
       await new Promise((r) => setTimeout(r, 20));
       expect(silentPushSpy).not.toHaveBeenCalled();
+    } finally {
+      notifySpy.mockRestore();
+      silentPushSpy.mockRestore();
+    }
+  });
+
+  it('excludes post-ask idle questions from ordinary replies, keeps equal-ts newer Q2 wait intact, and deduplicates eventId-only explicit answers against dual-ID asks', async () => {
+    const notifySpy = vi.spyOn(globalTaskHub, 'notifyAskAnswerResolved').mockResolvedValue(undefined);
+    const pushMod = await import('../src/routes/push.js');
+    const silentPushSpy = vi.spyOn(pushMod, 'dispatchAskResolvedSilentPush').mockResolvedValue(undefined);
+    try {
+      const { bridge, daemonWs, db } = await setupAuthenticatedBridge('srv-r2-p0');
+      const ownerWs = new MockWs();
+      bridge.handleBrowserConnection(ownerWs as never, 'user-1', db as never, false);
+      const bridgeAny = bridge as unknown as {
+        pendingLiveActivityQuestions: Map<string, Record<string, unknown>>;
+      };
+
+      const emitEvent = (event: Record<string, unknown>) => {
+        daemonWs.emit('message', JSON.stringify({
+          type: TIMELINE_MESSAGES.EVENT,
+          event,
+        }));
+      };
+      const baseTs = Date.now();
+
+      // P0 #1a: ask(qa, t) -> session.state(idle, t+1) -> user.message('next turn', t+2) => 0 resolved on WS, Hub, silent push.
+      emitEvent({
+        type: 'ask.question',
+        eventId: 'evt-qa-idle',
+        sessionId: 'deck_idle_state',
+        ts: baseTs,
+        payload: { toolUseId: 'toolu_qa_idle', questions: [{ question: 'Pause QA?' }] },
+      });
+      emitEvent({
+        type: 'session.state',
+        eventId: 'st-qa-idle',
+        sessionId: 'deck_idle_state',
+        ts: baseTs + 1,
+        payload: { state: 'idle' },
+      });
+      emitEvent({
+        type: 'user.message',
+        eventId: 'u-qa-next',
+        sessionId: 'deck_idle_state',
+        ts: baseTs + 2,
+        payload: { text: 'next turn' },
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(ownerWs.parsedMessages().filter((m) => m.type === ASK_ANSWER_RESOLVED_MSG)).toHaveLength(0);
+      expect(notifySpy).not.toHaveBeenCalled();
+      expect(silentPushSpy).not.toHaveBeenCalled();
+
+      // P0 #1b: ask(qb, t) -> control-plane session.idle (no ts) -> user.message('next turn', t+2) => 0 resolved.
+      emitEvent({
+        type: 'ask.question',
+        eventId: 'evt-qb-idle',
+        sessionId: 'deck_idle_msg',
+        ts: baseTs,
+        payload: { toolUseId: 'toolu_qb_idle', questions: [{ question: 'Pause QB?' }] },
+      });
+      daemonWs.emit('message', JSON.stringify({
+        type: 'session.idle',
+        session: 'deck_idle_msg',
+      }));
+      emitEvent({
+        type: 'user.message',
+        eventId: 'u-qb-next',
+        sessionId: 'deck_idle_msg',
+        ts: baseTs + 2,
+        payload: { text: 'next turn' },
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(ownerWs.parsedMessages().filter((m) => m.type === ASK_ANSWER_RESOLVED_MSG)).toHaveLength(0);
+      expect(notifySpy).not.toHaveBeenCalled();
+      expect(silentPushSpy).not.toHaveBeenCalled();
+
+      // P0 #1c: delayed old idle (t+2) must NOT mark newer ask (t+5) as sawPostAskIdle.
+      emitEvent({
+        type: 'ask.question',
+        eventId: 'evt-qc-after-idle',
+        sessionId: 'deck_idle_order',
+        ts: baseTs + 5,
+        payload: { toolUseId: 'toolu_qc_after_idle', questions: [{ question: 'Newer than idle?' }] },
+      });
+      emitEvent({
+        type: 'session.state',
+        eventId: 'st-old-idle',
+        sessionId: 'deck_idle_order',
+        ts: baseTs + 2,
+        payload: { state: 'idle' },
+      });
+      emitEvent({
+        type: 'user.message',
+        eventId: 'u-qc-reply',
+        sessionId: 'deck_idle_order',
+        ts: baseTs + 6,
+        payload: { text: 'answer newer ask' },
+      });
+      expect(ownerWs.parsedMessages().filter((m) => m.type === ASK_ANSWER_RESOLVED_MSG && m.sessionName === 'deck_idle_order')).toEqual([
+        expect.objectContaining({
+          toolUseId: 'toolu_qc_after_idle',
+          eventId: 'evt-qc-after-idle',
+          answer: 'answer newer ask',
+          disposition: 'answered',
+        }),
+      ]);
+      await vi.waitFor(() => expect(silentPushSpy).toHaveBeenCalledTimes(1));
+
+      // P0 #1d: explicit answer after idle still resolves cleanly.
+      ownerWs.sent = [];
+      notifySpy.mockClear();
+      silentPushSpy.mockClear();
+      emitEvent({
+        type: 'ask.question',
+        eventId: 'evt-qd-explicit',
+        sessionId: 'deck_idle_explicit',
+        ts: baseTs,
+        payload: { toolUseId: 'toolu_qd_explicit', questions: [{ question: 'Explicit after idle?' }] },
+      });
+      emitEvent({
+        type: 'session.state',
+        eventId: 'st-qd-idle',
+        sessionId: 'deck_idle_explicit',
+        ts: baseTs + 1,
+        payload: { state: 'idle' },
+      });
+      emitEvent({
+        type: 'user.message',
+        eventId: 'u-qd-explicit',
+        sessionId: 'deck_idle_explicit',
+        ts: baseTs + 2,
+        payload: { text: 'explicit yes', askQuestionEventId: 'evt-qd-explicit' },
+      });
+      expect(ownerWs.parsedMessages().filter((m) => m.type === ASK_ANSWER_RESOLVED_MSG)).toEqual([
+        expect.objectContaining({
+          toolUseId: 'toolu_qd_explicit',
+          eventId: 'evt-qd-explicit',
+          answer: 'explicit yes',
+          disposition: 'answered',
+        }),
+      ]);
+      await vi.waitFor(() => expect(silentPushSpy).toHaveBeenCalledTimes(1));
+
+      // P0 #2: Q1(t) -> Q2(t+5) -> ordinary human reply(t+5): resolves Q1 ONLY, keeps Q2 in memory + wait store with zero Q2 push.
+      ownerWs.sent = [];
+      notifySpy.mockClear();
+      silentPushSpy.mockClear();
+      emitEvent({
+        type: 'ask.question',
+        eventId: 'evt-eq-q1',
+        sessionId: 'deck_eq_ts',
+        ts: baseTs,
+        payload: { toolUseId: 'toolu_eq_q1', questions: [{ question: 'Q1?' }] },
+      });
+      emitEvent({
+        type: 'ask.question',
+        eventId: 'evt-eq-q2',
+        sessionId: 'deck_eq_ts',
+        ts: baseTs + 5,
+        payload: { toolUseId: 'toolu_eq_q2', questions: [{ question: 'Q2 equal ts?' }] },
+      });
+      recordPendingLiveActivityWait('srv-r2-p0', 'deck_eq_ts', {
+        question: 'Q2 equal ts?',
+        waitToken: 'evt:evt-eq-q2',
+        toolUseId: 'toolu_eq_q2',
+        eventId: 'evt-eq-q2',
+      });
+      emitEvent({
+        type: 'user.message',
+        eventId: 'u-eq-reply',
+        sessionId: 'deck_eq_ts',
+        ts: baseTs + 5,
+        payload: { text: 'reply for Q1 only' },
+      });
+      await vi.waitFor(() => expect(silentPushSpy).toHaveBeenCalledTimes(1));
+      expect(ownerWs.parsedMessages().filter((m) => m.type === ASK_ANSWER_RESOLVED_MSG)).toEqual([
+        expect.objectContaining({
+          sessionName: 'deck_eq_ts',
+          toolUseId: 'toolu_eq_q1',
+          eventId: 'evt-eq-q1',
+          answer: 'reply for Q1 only',
+          disposition: 'answered',
+        }),
+      ]);
+      expect(silentPushSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ toolUseId: 'toolu_eq_q1', eventId: 'evt-eq-q1' }),
+        expect.anything(),
+      );
+      expect(bridgeAny.pendingLiveActivityQuestions.get('deck_eq_ts')).toMatchObject({
+        toolUseId: 'toolu_eq_q2',
+        eventId: 'evt-eq-q2',
+      });
+      expect(bridge.getLiveActivitySessionsSnapshot().pendingQuestions).toEqual([
+        expect.objectContaining({
+          sessionName: 'deck_eq_ts',
+          waitToken: 'evt:evt-eq-q2',
+        }),
+      ]);
+
+      // P0 #3a: dual-ID ask(qc, evt-qc) -> explicit eventId-only answer('original') -> ordinary 'unrelated' => EXACTLY 1 resolved.
+      ownerWs.sent = [];
+      notifySpy.mockClear();
+      silentPushSpy.mockClear();
+      emitEvent({
+        type: 'ask.question',
+        eventId: 'evt-qc-dup',
+        sessionId: 'deck_dual_id',
+        ts: baseTs,
+        payload: { toolUseId: 'toolu_qc_dup', questions: [{ question: 'Dual ID?' }] },
+      });
+      emitEvent({
+        type: 'user.message',
+        eventId: 'u-qc-orig',
+        sessionId: 'deck_dual_id',
+        ts: baseTs + 1,
+        payload: { text: 'original', askQuestionEventId: 'evt-qc-dup' },
+      });
+      emitEvent({
+        type: 'user.message',
+        eventId: 'u-qc-unrelated',
+        sessionId: 'deck_dual_id',
+        ts: baseTs + 2,
+        payload: { text: 'unrelated' },
+      });
+      await vi.waitFor(() => expect(silentPushSpy).toHaveBeenCalledTimes(1));
+      await new Promise((r) => setTimeout(r, 20));
+      expect(ownerWs.parsedMessages().filter((m) => m.type === ASK_ANSWER_RESOLVED_MSG)).toEqual([
+        expect.objectContaining({
+          sessionName: 'deck_dual_id',
+          toolUseId: 'toolu_qc_dup',
+          eventId: 'evt-qc-dup',
+          answer: 'original',
+          disposition: 'answered',
+        }),
+      ]);
+      expect(notifySpy).toHaveBeenCalledTimes(1);
+      expect(silentPushSpy).toHaveBeenCalledTimes(1);
+
+      // P0 #3b: conflicting dual-ID explicit answer must NOT cross-bind or falsely close q2.
+      ownerWs.sent = [];
+      notifySpy.mockClear();
+      silentPushSpy.mockClear();
+      emitEvent({
+        type: 'ask.question',
+        eventId: 'evt-c-1',
+        sessionId: 'deck_conflict_id',
+        ts: baseTs,
+        payload: { toolUseId: 'toolu_c_1', questions: [{ question: 'C1?' }] },
+      });
+      emitEvent({
+        type: 'ask.question',
+        eventId: 'evt-c-2',
+        sessionId: 'deck_conflict_id',
+        ts: baseTs + 1,
+        payload: { toolUseId: 'toolu_c_2', questions: [{ question: 'C2?' }] },
+      });
+      emitEvent({
+        type: 'user.message',
+        eventId: 'u-conflict',
+        sessionId: 'deck_conflict_id',
+        ts: baseTs + 2,
+        payload: { text: 'conflict', askToolUseId: 'toolu_c_1', askQuestionEventId: 'evt-c-2' },
+      });
+      emitEvent({
+        type: 'user.message',
+        eventId: 'u-c2-real',
+        sessionId: 'deck_conflict_id',
+        ts: baseTs + 3,
+        payload: { text: 'real answer for C2', askToolUseId: 'toolu_c_2' },
+      });
+      const conflictResolved = ownerWs.parsedMessages().filter((m) => m.type === ASK_ANSWER_RESOLVED_MSG);
+      expect(conflictResolved).toHaveLength(2);
+      expect(conflictResolved[0]).toMatchObject({
+        toolUseId: 'toolu_c_1',
+        eventId: 'evt-c-2',
+        answer: 'conflict',
+      });
+      expect(conflictResolved[1]).toMatchObject({
+        toolUseId: 'toolu_c_2',
+        eventId: 'evt-c-2',
+        answer: 'real answer for C2',
+      });
+      await vi.waitFor(() => expect(silentPushSpy).toHaveBeenCalledTimes(2));
+
+      // P0 #3c: out-of-order eventId-only explicit answer arriving before ask.question must prevent duplicate ordinary resolution.
+      ownerWs.sent = [];
+      notifySpy.mockClear();
+      silentPushSpy.mockClear();
+      emitEvent({
+        type: 'user.message',
+        eventId: 'u-ooo-orig',
+        sessionId: 'deck_ooo_id',
+        ts: baseTs + 1,
+        payload: { text: 'ooo original', askQuestionEventId: 'evt-ooo-1' },
+      });
+      emitEvent({
+        type: 'ask.question',
+        eventId: 'evt-ooo-1',
+        sessionId: 'deck_ooo_id',
+        ts: baseTs,
+        payload: { toolUseId: 'toolu_ooo_1', questions: [{ question: 'OOO?' }] },
+      });
+      emitEvent({
+        type: 'user.message',
+        eventId: 'u-ooo-unrelated',
+        sessionId: 'deck_ooo_id',
+        ts: baseTs + 2,
+        payload: { text: 'ooo unrelated' },
+      });
+      await vi.waitFor(() => expect(silentPushSpy).toHaveBeenCalledTimes(1));
+      await new Promise((r) => setTimeout(r, 20));
+      expect(ownerWs.parsedMessages().filter((m) => m.type === ASK_ANSWER_RESOLVED_MSG)).toHaveLength(1);
+      expect(notifySpy).toHaveBeenCalledTimes(1);
+      expect(silentPushSpy).toHaveBeenCalledTimes(1);
     } finally {
       notifySpy.mockRestore();
       silentPushSpy.mockRestore();

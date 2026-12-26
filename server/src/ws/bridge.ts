@@ -516,7 +516,9 @@ import {
   ASK_CANCEL_COMMAND,
   ASK_CANCEL_OUTCOMES,
   ASK_CANCEL_OUTCOME_FIELD,
+  matchesAskQuestionIdentity,
   type AskAnswerResolvedItem,
+  type AskQuestionIdentityLike,
 } from '../../../shared/ask-answer.js';
 import {
   TCP_TUNNEL_DAEMON_MAGIC,
@@ -4170,6 +4172,7 @@ export class WsBridge {
     eventId?: string;
     eventTs?: number;
     nonBlocking?: boolean;
+    sawPostAskIdle?: boolean;
     recommendedAnswer?: string;
     recommendedLabel?: string;
     title?: string;
@@ -4196,6 +4199,7 @@ export class WsBridge {
     eventId?: string;
     eventTs?: number;
     nonBlocking?: boolean;
+    sawPostAskIdle?: boolean;
     updatedAt: number;
   }>>();
   private readonly resolvedAskQuestions = new Map<string, {
@@ -9511,6 +9515,7 @@ export class WsBridge {
             WsBridge.controlledInboundDropped++;
             return;
           }
+          this.markKnownAskQuestionsPostAskIdle(sessionName, typeof msg.ts === 'number' && Number.isFinite(msg.ts) ? msg.ts : undefined);
           this.updateAuthoritativeSessionState(sessionName, 'idle');
           return;
         }
@@ -9522,6 +9527,9 @@ export class WsBridge {
           if (!sessionId || event?.type !== 'session.state' || !state) {
             WsBridge.controlledInboundDropped++;
             return;
+          }
+          if (state === 'idle' || state === 'stopped' || state === 'error') {
+            this.markKnownAskQuestionsPostAskIdle(sessionId, typeof event?.ts === 'number' && Number.isFinite(event.ts) ? event.ts : undefined);
           }
           this.updateAuthoritativeSessionState(sessionId, state);
           return;
@@ -12706,6 +12714,98 @@ export class WsBridge {
     return null;
   }
 
+  private markKnownAskQuestionsPostAskIdle(sessionName: string, idleTs?: number): void {
+    const sessionMap = this.knownAskQuestionsBySession.get(sessionName);
+    if (sessionMap) {
+      for (const entry of sessionMap.values()) {
+        if (entry.sawPostAskIdle) continue;
+        if (idleTs !== undefined && entry.eventTs !== undefined && entry.eventTs > idleTs) continue;
+        entry.sawPostAskIdle = true;
+      }
+    }
+    const pendingLa = this.pendingLiveActivityQuestions.get(sessionName);
+    if (
+      pendingLa
+      && !pendingLa.sawPostAskIdle
+      && (idleTs === undefined || pendingLa.eventTs === undefined || pendingLa.eventTs <= idleTs)
+    ) {
+      pendingLa.sawPostAskIdle = true;
+    }
+  }
+
+  private findMatchingKnownAskQuestion(
+    sessionName: string,
+    candidate: AskQuestionIdentityLike,
+  ): {
+    trackKey: string;
+    known: {
+      askKind: 'native' | 'mcp' | 'mcp_fallback';
+      toolUseId?: string;
+      eventId?: string;
+      eventTs?: number;
+      nonBlocking?: boolean;
+      sawPostAskIdle?: boolean;
+      updatedAt: number;
+    };
+  } | undefined {
+    const sessionMap = this.knownAskQuestionsBySession.get(sessionName);
+    if (!sessionMap) return undefined;
+    const directKey = this.askQuestionTrackingKey(candidate.toolUseId ?? undefined, candidate.eventId ?? undefined);
+    if (directKey) {
+      const direct = sessionMap.get(directKey);
+      if (direct && matchesAskQuestionIdentity(candidate, direct)) {
+        return { trackKey: directKey, known: direct };
+      }
+    }
+    let matched: {
+      trackKey: string;
+      known: {
+        askKind: 'native' | 'mcp' | 'mcp_fallback';
+        toolUseId?: string;
+        eventId?: string;
+        eventTs?: number;
+        nonBlocking?: boolean;
+        sawPostAskIdle?: boolean;
+        updatedAt: number;
+      };
+    } | undefined;
+    for (const [trackKey, known] of sessionMap.entries()) {
+      if (!matchesAskQuestionIdentity(candidate, known)) continue;
+      if (matched) return undefined;
+      matched = { trackKey, known };
+    }
+    return matched;
+  }
+
+  private findResolvedAskQuestionMatch(
+    sessionName: string,
+    candidate: AskQuestionIdentityLike,
+  ): { cacheKey: string; entry: { item: AskAnswerResolvedItem; incognito: boolean } } | undefined {
+    const directKey = this.askQuestionTrackingKey(candidate.toolUseId ?? undefined, candidate.eventId ?? undefined);
+    if (directKey) {
+      const directCacheKey = `${sessionName}\0${directKey}`;
+      const directEntry = this.resolvedAskQuestions.get(directCacheKey);
+      if (directEntry && matchesAskQuestionIdentity(candidate, directEntry.item)) {
+        return { cacheKey: directCacheKey, entry: directEntry };
+      }
+    }
+    const prefix = `${sessionName}\0`;
+    for (const [cacheKey, entry] of this.resolvedAskQuestions.entries()) {
+      if (!cacheKey.startsWith(prefix)) continue;
+      if (matchesAskQuestionIdentity(candidate, entry.item)) {
+        return { cacheKey, entry };
+      }
+    }
+    return undefined;
+  }
+
+  private isAskQuestionAlreadyResolved(
+    sessionName: string,
+    candidate: AskQuestionIdentityLike,
+  ): boolean {
+    return Boolean(this.findResolvedAskQuestionMatch(sessionName, candidate));
+  }
+
   private recordPendingAskAnswerMeta(
     commandId: string,
     sessionName: string,
@@ -12722,7 +12822,7 @@ export class WsBridge {
       const known = this.knownAskQuestionsBySession.get(sessionName);
       if (known) {
         const openEntries = [...known.entries()].filter(
-          ([trackKey]) => !this.resolvedAskQuestions.has(`${sessionName}\0${trackKey}`),
+          ([, entry]) => !this.isAskQuestionAlreadyResolved(sessionName, entry),
         );
         if (openEntries.length === 1) {
           const only = openEntries[0]![1];
@@ -12859,9 +12959,9 @@ export class WsBridge {
         const targets: Array<{ toolUseId?: string; eventId?: string }> = [];
         if (sessionMap) {
           for (const [trackKey, known] of sessionMap.entries()) {
-            if (known.nonBlocking) continue;
+            if (known.nonBlocking || known.sawPostAskIdle) continue;
             if (known.eventTs === undefined || evTs <= known.eventTs) continue;
-            if (this.resolvedAskQuestions.has(`${sessionName}\0${trackKey}`)) continue;
+            if (this.isAskQuestionAlreadyResolved(sessionName, known)) continue;
             matchedKeys.add(trackKey);
             targets.push({
               ...(known.toolUseId ? { toolUseId: known.toolUseId } : {}),
@@ -12873,16 +12973,20 @@ export class WsBridge {
         if (
           pendingLa
           && !pendingLa.nonBlocking
+          && !pendingLa.sawPostAskIdle
           && pendingLa.eventTs !== undefined
           && evTs > pendingLa.eventTs
         ) {
           const pendingKey = this.askQuestionTrackingKey(pendingLa.toolUseId, pendingLa.eventId);
-          const knownPending = pendingKey ? sessionMap?.get(pendingKey) : undefined;
+          const knownPending = pendingKey
+            ? (sessionMap?.get(pendingKey) ?? this.findMatchingKnownAskQuestion(sessionName, pendingLa)?.known)
+            : undefined;
           if (
             pendingKey
             && !matchedKeys.has(pendingKey)
             && !knownPending?.nonBlocking
-            && !this.resolvedAskQuestions.has(`${sessionName}\0${pendingKey}`)
+            && !knownPending?.sawPostAskIdle
+            && !this.isAskQuestionAlreadyResolved(sessionName, pendingLa)
           ) {
             targets.push({
               ...(pendingLa.toolUseId ? { toolUseId: pendingLa.toolUseId } : {}),
@@ -12901,17 +13005,17 @@ export class WsBridge {
         }
         return;
       }
-      const known = askToolUseId
-        ? this.knownAskQuestionsBySession.get(sessionName)?.get(askToolUseId)
-        : (askQuestionEventId
-            ? this.knownAskQuestionsBySession.get(sessionName)?.get(`event:${askQuestionEventId}`)
-            : undefined);
+      const matched = this.findMatchingKnownAskQuestion(sessionName, {
+        ...(askToolUseId ? { toolUseId: askToolUseId } : {}),
+        ...(askQuestionEventId ? { eventId: askQuestionEventId } : {}),
+      });
+      const known = matched?.known;
       const trimmedAnswer = typeof payload.answer === 'string' ? payload.answer.trim() : '';
       const answer = typeof payload.text === 'string' && payload.text.trim().length > 0 ? payload.text : undefined;
       if (!answer && !trimmedAnswer) return;
       this.recordAndBroadcastAskAnswerResolved({
         sessionName,
-        ...(askToolUseId ? { toolUseId: askToolUseId } : {}),
+        ...(askToolUseId ?? known?.toolUseId ? { toolUseId: askToolUseId ?? known?.toolUseId } : {}),
         ...(askQuestionEventId ?? known?.eventId ? { eventId: askQuestionEventId ?? known?.eventId } : {}),
         ...(answer !== undefined ? { answer } : {}),
         disposition: 'answered',
@@ -12922,7 +13026,8 @@ export class WsBridge {
     if (type === 'tool.result') {
       const resultId = extractToolResultIdentity(payload);
       if (!resultId) return;
-      const known = this.knownAskQuestionsBySession.get(sessionName)?.get(resultId);
+      const known = this.knownAskQuestionsBySession.get(sessionName)?.get(resultId)
+        ?? this.findMatchingKnownAskQuestion(sessionName, { toolUseId: resultId })?.known;
       if (!known) return;
       if (known.askKind === 'mcp_fallback' && isFailedToolResultPayload(payload)) {
         this.recordAndBroadcastAskAnswerResolved({
@@ -12961,18 +13066,30 @@ export class WsBridge {
   }
 
   private recordAndBroadcastAskAnswerResolved(item: AskAnswerResolvedItem, isPrivate: boolean): void {
-    const trackKey = this.askQuestionTrackingKey(item.toolUseId, item.eventId);
+    const matchedKnown = this.findMatchingKnownAskQuestion(item.sessionName, item)?.known;
+    const resolvedToolUseId = item.toolUseId ?? matchedKnown?.toolUseId;
+    const resolvedEventId = item.eventId ?? matchedKnown?.eventId;
+    const trackKey = this.askQuestionTrackingKey(resolvedToolUseId, resolvedEventId);
     if (!trackKey) return;
     const cacheKey = `${item.sessionName}\0${trackKey}`;
-    const existing = this.resolvedAskQuestions.get(cacheKey);
-    const mergedEventId = item.eventId ?? existing?.item.eventId;
+    const encodedInputEventId = encodeAskQuestionEventIdFields(resolvedEventId);
+    const existingMatch = this.findResolvedAskQuestionMatch(item.sessionName, {
+      ...(resolvedToolUseId ? { toolUseId: resolvedToolUseId } : {}),
+      ...(resolvedEventId ? { eventId: resolvedEventId } : {}),
+      ...(item.questionEventIdHash ?? encodedInputEventId.questionEventIdHash
+        ? { questionEventIdHash: item.questionEventIdHash ?? encodedInputEventId.questionEventIdHash }
+        : {}),
+    });
+    const existing = existingMatch?.entry;
+    const mergedEventId = resolvedEventId ?? existing?.item.eventId;
     const encodedResolvedEventId = encodeAskQuestionEventIdFields(mergedEventId);
     const mergedQuestionEventIdHash = item.questionEventIdHash
       ?? existing?.item.questionEventIdHash
       ?? encodedResolvedEventId.questionEventIdHash;
+    const mergedToolUseId = resolvedToolUseId ?? existing?.item.toolUseId;
     const mergedItem: AskAnswerResolvedItem = {
       sessionName: item.sessionName,
-      ...(item.toolUseId ?? existing?.item.toolUseId ? { toolUseId: item.toolUseId ?? existing?.item.toolUseId } : {}),
+      ...(mergedToolUseId ? { toolUseId: mergedToolUseId } : {}),
       ...(mergedEventId ? { eventId: mergedEventId } : {}),
       ...(mergedQuestionEventIdHash ? { questionEventIdHash: mergedQuestionEventIdHash } : {}),
       ...(item.answer !== undefined
@@ -12981,6 +13098,9 @@ export class WsBridge {
       disposition: item.disposition,
       resolvedAt: item.resolvedAt,
     };
+    if (existingMatch && existingMatch.cacheKey !== cacheKey) {
+      this.resolvedAskQuestions.delete(existingMatch.cacheKey);
+    }
     this.resolvedAskQuestions.delete(cacheKey);
     this.resolvedAskQuestions.set(cacheKey, { item: mergedItem, incognito: isPrivate });
     while (this.resolvedAskQuestions.size > 256) {
@@ -14309,8 +14429,10 @@ export class WsBridge {
         && (msg.event === 'stopped' || msg.event === 'deleted' || msg.event === 'removed' || msg.event === 'closed')) {
         this.invalidateSessionOwnershipCache(msg.session);
         this.invalidateSessionAgentTypeCache(msg.session);
+        this.markKnownAskQuestionsPostAskIdle(msg.session);
         const hadPendingQuestion = this.clearPendingLiveActivityQuestionState(msg.session);
         if (msg.event === 'deleted' || msg.event === 'removed') {
+          this.knownAskQuestionsBySession.delete(msg.session);
           this.persistedMainSessionQuota.delete(msg.session);
           this.latestMainSessionQuota.delete(msg.session);
           this.activeMainSessions.delete(msg.session);
@@ -14414,9 +14536,26 @@ export class WsBridge {
             : '';
           if (!askToolUseId && !askQuestionEventId) {
             const cur = this.pendingLiveActivityQuestions.get(sessionId);
+            const curHasIdentity = Boolean(cur?.toolUseId || cur?.eventId);
             const evTs = typeof rawEvent.ts === 'number' && Number.isFinite(rawEvent.ts) ? rawEvent.ts : undefined;
-            const isOlderThanPending = Boolean(cur?.eventTs !== undefined && evTs !== undefined && evTs < cur.eventTs);
-            if (!isPrivate && !isOlderThanPending && this.clearPendingLiveActivityQuestionState(sessionId)) {
+            const isValidHumanReply = rawEvent.hidden !== true
+              && rawEvent.summary !== true
+              && isHumanUserMessage({ type: 'user.message', payload })
+              && typeof payload?.text === 'string'
+              && payload.text.trim().length > 0;
+            const isLegacyUnidentifiedWait = Boolean(cur && !curHasIdentity);
+            const isOlderOrEqualToPending = Boolean(
+              cur?.eventTs !== undefined && (evTs === undefined || evTs <= cur.eventTs),
+            );
+            if (
+              !isPrivate
+              && isLegacyUnidentifiedWait
+              && !cur?.nonBlocking
+              && !cur?.sawPostAskIdle
+              && isValidHumanReply
+              && !isOlderOrEqualToPending
+              && this.clearPendingLiveActivityQuestionState(sessionId)
+            ) {
               this.maybeScheduleLiveActivityUpdate();
             }
           }
@@ -14538,6 +14677,9 @@ export class WsBridge {
               && prevTerm !== undefined
               && hasFiniteTs
               && stateTs < prevTerm;
+            if (isTerminalState) {
+              this.markKnownAskQuestionsPostAskIdle(sessionId, hasFiniteTs ? (rawEvent.ts as number) : undefined);
+            }
             const hadPendingQuestion = !isPrivate && isTerminalState
               ? this.clearPendingLiveActivityQuestionState(sessionId)
               : false;
@@ -14780,6 +14922,7 @@ export class WsBridge {
       // the push.
       if (type === 'session.idle') {
         this.suppressedInternalPermissionSessions.delete(sessionName);
+        this.markKnownAskQuestionsPostAskIdle(sessionName, typeof msg.ts === 'number' && Number.isFinite(msg.ts) ? msg.ts : undefined);
         const hadPendingQuestion = this.clearPendingLiveActivityQuestionState(sessionName);
         this.updateAuthoritativeSessionState(sessionName, 'idle');
         if (hadPendingQuestion) {
@@ -15039,6 +15182,7 @@ export class WsBridge {
         const hadActive = this.activeSubSessions.delete(sessionName);
         this.subIdentityProjectKeys.delete(sessionName);
         this.subCanonicalProjectKeys.delete(sessionName);
+        this.markKnownAskQuestionsPostAskIdle(sessionName);
         const hadPending = this.clearPendingLiveActivityQuestionState(sessionName);
         this.clearLiveActivitySessionTracking(sessionName, true);
         if (hadActive || hadPending) {
@@ -15131,10 +15275,12 @@ export class WsBridge {
         const hadActiveSub = this.activeSubSessions.delete(sessionName);
         this.subIdentityProjectKeys.delete(sessionName);
         this.subCanonicalProjectKeys.delete(sessionName);
+        this.markKnownAskQuestionsPostAskIdle(sessionName);
         const hadPending = this.clearPendingLiveActivityQuestionState(sessionName);
         this.clearLiveActivitySessionTracking(sessionName, true);
         if (typeof msg.sessionName === 'string' && msg.sessionName && msg.sessionName !== sessionName) {
           this.suppressedInternalPermissionSessions.delete(msg.sessionName);
+          this.markKnownAskQuestionsPostAskIdle(msg.sessionName);
           this.clearPendingLiveActivityQuestionState(msg.sessionName);
           this.clearLiveActivitySessionTracking(msg.sessionName, true);
         }
