@@ -949,6 +949,59 @@ final class BuiltInMicAndRawPcmTests: XCTestCase {
         }
         wait(for: [ownerExp], timeout: 1.0)
         XCTAssertEqual(ownerChangedActivations, 0)
+
+        // 4. Same-owner route change, recover, and prewarm coalesce into the pending settle
+        //    without activating early or cancelling restoration; only one activation/tap install occurs.
+        var activations = 0
+        var tapInstalls = 0
+        let coalesceExp = expectation(description: "coalesced settle activates and installs tap exactly once")
+        queue.sync {
+            settle.schedule(
+                owner: .rawPcm(4),
+                delaySeconds: 0.08,
+                isStillActive: { true },
+                onSettle: {
+                    activations += 1
+                    tapInstalls += 1
+                    coalesceExp.fulfill()
+                }
+            )
+            XCTAssertTrue(settle.hasPendingSettle(for: .rawPcm(4)))
+            XCTAssertEqual(settle.handleEvent(.prewarm), .coalesceIntoPendingSettle)
+            XCTAssertEqual(settle.handleEvent(.routeChange(owner: .rawPcm(4))), .coalesceIntoPendingSettle)
+            XCTAssertEqual(settle.handleEvent(.recover(owner: .rawPcm(4))), .coalesceIntoPendingSettle)
+            XCTAssertEqual(settle.handleEvent(.routeChange(owner: .none)), .coalesceIntoPendingSettle)
+            XCTAssertTrue(settle.hasPendingSettle)
+            XCTAssertEqual(activations, 0)
+            XCTAssertEqual(tapInstalls, 0)
+        }
+        wait(for: [coalesceExp], timeout: 1.0)
+        XCTAssertEqual(activations, 1)
+        XCTAssertEqual(tapInstalls, 1)
+
+        // 5. Stop, background, or a superseding owner DO cancel the pending settle.
+        for cancelEvent in [
+            InternalCycleSettleEvent.stop,
+            .background,
+            .newOwner(.rawPcm(6)),
+            .routeChange(owner: .rawPcm(6)),
+        ] {
+            var unexpected = 0
+            let evExp = expectation(description: "cancelEvent \(cancelEvent) suppresses stale settle")
+            queue.sync {
+                settle.schedule(
+                    owner: .rawPcm(5),
+                    delaySeconds: 0.05,
+                    isStillActive: { true },
+                    onSettle: { unexpected += 1 }
+                )
+                XCTAssertEqual(settle.handleEvent(cancelEvent), .cancelAndProceed)
+                XCTAssertFalse(settle.hasPendingSettle)
+                queue.asyncAfter(deadline: .now() + 0.09) { evExp.fulfill() }
+            }
+            wait(for: [evExp], timeout: 1.0)
+            XCTAssertEqual(unexpected, 0, "event \(cancelEvent) must cancel settle")
+        }
     }
 
     func testTtsHandoffCancelReleasesInheritedSessionWithoutTouchingNewerTts() {

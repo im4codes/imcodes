@@ -601,10 +601,27 @@ final class AudioSessionDeactivationCoordinator {
     }
 }
 
+enum InternalCycleSettleEvent: Equatable {
+    case prewarm
+    case routeChange(owner: AudioSessionOwnerKind)
+    case recover(owner: AudioSessionOwnerKind)
+    case stop
+    case background
+    case newOwner(AudioSessionOwnerKind)
+}
+
+enum InternalCycleSettleAction: Equatable {
+    case proceed
+    case coalesceIntoPendingSettle
+    case cancelAndProceed
+}
+
 /// Coordinates a non-blocking settle delay on a serial audio queue between an internal
 /// session deactivation (`setActive(false, options: [])`) and reactivation (`setActive(true)`).
 /// Stops, background transitions, or new owners cancel pending settle work immediately so
-/// a stale capture owner can never reactivate hardware after losing ownership.
+/// a stale capture owner can never reactivate hardware after losing ownership, while prewarm
+/// and route/recovery notifications for the same settling owner coalesce into the single
+/// pending restoration without cancelling it or activating early.
 final class InternalCycleSettleCoordinator {
     private let queue: DispatchQueue
     private var generation: UInt64 = 0
@@ -618,6 +635,43 @@ final class InternalCycleSettleCoordinator {
     var hasPendingSettle: Bool {
         dispatchPrecondition(condition: .onQueue(queue))
         return pendingWorkItem != nil
+    }
+
+    var pendingOwner: AudioSessionOwnerKind {
+        dispatchPrecondition(condition: .onQueue(queue))
+        return pendingWorkItem != nil ? activeOwner : .none
+    }
+
+    func hasPendingSettle(for owner: AudioSessionOwnerKind) -> Bool {
+        dispatchPrecondition(condition: .onQueue(queue))
+        return pendingWorkItem != nil && owner != .none && activeOwner == owner
+    }
+
+    func decide(for event: InternalCycleSettleEvent) -> InternalCycleSettleAction {
+        dispatchPrecondition(condition: .onQueue(queue))
+        guard pendingWorkItem != nil else {
+            return .proceed
+        }
+        switch event {
+        case .prewarm:
+            return .coalesceIntoPendingSettle
+        case .routeChange(let owner), .recover(let owner):
+            if owner != .none && owner == activeOwner {
+                return .coalesceIntoPendingSettle
+            }
+            return owner == .none ? .coalesceIntoPendingSettle : .cancelAndProceed
+        case .stop, .background, .newOwner:
+            return .cancelAndProceed
+        }
+    }
+
+    @discardableResult
+    func handleEvent(_ event: InternalCycleSettleEvent) -> InternalCycleSettleAction {
+        let action = decide(for: event)
+        if action == .cancelAndProceed {
+            cancel()
+        }
+        return action
     }
 
     func schedule(
@@ -3570,8 +3624,10 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
 
     private func prewarmAudioOnAudioQueue() {
         dispatchPrecondition(condition: .onQueue(audioQueue))
-        internalCycleSettleCoordinator.cancel()
         guard !tapInstalled else { return }
+        if internalCycleSettleCoordinator.handleEvent(.prewarm) == .coalesceIntoPendingSettle {
+            return
+        }
         let session = AVAudioSession.sharedInstance()
         try? configureAudioSessionCategoryIfNeeded(session: session)
         // Touching inputNode when permission is .undetermined can trigger the OS prompt;
@@ -4697,6 +4753,10 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         guard let target else {
             return false
         }
+        if internalCycleSettleCoordinator.handleEvent(.recover(owner: target.ownerKind)) == .coalesceIntoPendingSettle {
+            logSpeechEvent("capture_recover_coalesced_pending_settle source=\(source) kind=\(target.kind == .rawPcm ? "rawPcm" : "asr") owner=\(target.owner)")
+            return true
+        }
         let kindLabel = target.kind == .rawPcm ? "rawPcm" : "asr"
         let session = AVAudioSession.sharedInstance()
         logSpeechEvent("capture_recover_start source=\(source) kind=\(kindLabel) owner=\(target.owner) route=\(describeAudioRoute(session))")
@@ -5165,6 +5225,13 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
             let routeChangedFromBuiltIn = session.currentRoute.inputs.isEmpty
                 || session.currentRoute.inputs.contains { $0.portType != .builtInMic }
             self.logSpeechEvent("route_change reason=\(reasonRaw) active=\(hasActive) sessionActive=\(self.audioSessionActive) cat=\(session.category.rawValue) route=\(self.describeAudioRoute(session))")
+            let activeOwnerKind: AudioSessionOwnerKind = rawPcmOwner != 0
+                ? .rawPcm(rawPcmOwner)
+                : (asrOwner.map { .asr($0) } ?? .none)
+            if self.internalCycleSettleCoordinator.handleEvent(.routeChange(owner: activeOwnerKind)) == .coalesceIntoPendingSettle {
+                self.logSpeechEvent("route_change_coalesced_pending_settle reason=\(reasonRaw)")
+                return
+            }
             if !hasActive {
                 if BuiltInMicRoutePolicy.shouldInvalidateIdleEngineOnRouteChange(
                     hasActiveTap: false,
@@ -5237,6 +5304,9 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
             logSpeechEvent("audio_interruption type=\(type == .began ? "began" : "ended")")
             audioQueue.async { [weak self] in
                 guard let self = self else { return }
+                if type == .began {
+                    _ = self.internalCycleSettleCoordinator.handleEvent(.background)
+                }
                 if !self.tapInstalled {
                     self.invalidateEngineOnAudioQueue()
                 } else {
@@ -5255,6 +5325,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         logSpeechEvent("app_did_enter_background")
         audioQueue.async { [weak self] in
             guard let self = self else { return }
+            _ = self.internalCycleSettleCoordinator.handleEvent(.background)
             if !self.tapInstalled {
                 self.invalidateEngineOnAudioQueue()
             } else {
