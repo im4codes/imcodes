@@ -336,7 +336,7 @@ async function readAllRowsFromStore<T>(db: IDBDatabase, storeName: string): Prom
 }
 
 async function withOptionalCompactLock<T>(
-  mode: 'shared' | 'exclusive',
+  mode: 'shared' | 'exclusive' | 'exclusive-wait',
   fn: () => Promise<T | null>,
 ): Promise<T | null> {
   const locks = typeof navigator !== 'undefined'
@@ -351,14 +351,16 @@ async function withOptionalCompactLock<T>(
     }).locks
     : undefined;
   if (!locks?.request) {
-    // Compaction requires cross-connection exclusion; fail safe by skipping when
-    // Web Locks are unavailable so source DB is never deleted uncoordinated.
-    if (mode === 'exclusive') return null;
+    // Compaction and recovery require cross-connection exclusion; fail safe
+    // when Web Locks are unavailable so source DB / staging is never modified uncoordinated.
+    if (mode !== 'shared') return null;
     return fn();
   }
   const opts = mode === 'exclusive'
     ? { mode: 'exclusive' as const, ifAvailable: true }
-    : { mode: 'shared' as const };
+    : mode === 'exclusive-wait'
+      ? { mode: 'exclusive' as const }
+      : { mode: 'shared' as const };
   return locks.request(COMPACT_LOCK_NAME, opts, async (lock) => {
     // Per Web Locks spec, `ifAvailable: true` passes strictly `null` when unavailable.
     if (mode === 'exclusive' && lock === null) return null;
@@ -441,13 +443,31 @@ export class TimelineDB {
    * quota/lock/private-mode blip must not strand on-disk history until a full
    * page reload.
    */
-  private ensureOpen(hasSharedLock = false): Promise<IDBDatabase | null> {
-    if (!this.compactPromise && this.db) return Promise.resolve(this.db);
-    if (hasSharedLock) return this.ensureOpenLocked();
-    return withOptionalCompactLock('shared', () => this.ensureOpenLocked());
+  private async withSourceDbSharedLock<T>(fn: (db: IDBDatabase | null) => Promise<T>): Promise<T> {
+    // Open & recover BEFORE taking the shared mutation lock: recovery of a
+    // ready staging DB requires the EXCLUSIVE lock, so holding 'shared' first
+    // would deadlock under FIFO Web Locks.
+    if (this.compactPromise || !this.db) {
+      await this.ensureOpen();
+    }
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const res = await withOptionalCompactLock('shared', async () => {
+        const canRetry = !this._memoryOnly || (Date.now() - this.lastOpenFailureAt >= OPEN_RETRY_BACKOFF_MS);
+        if (!this.db && canRetry && attempt < 2) {
+          return { retryOpen: true as const };
+        }
+        return { retryOpen: false as const, value: await fn(this.db) };
+      });
+      if (!res || !res.retryOpen) {
+        return res ? res.value : fn(this.db);
+      }
+      await this.ensureOpen();
+    }
+    return fn(this.db);
   }
 
-  private async ensureOpenLocked(): Promise<IDBDatabase | null> {
+  private async ensureOpen(): Promise<IDBDatabase | null> {
+    if (!this.compactPromise && this.db) return this.db;
     if (this.compactPromise) {
       await this.compactPromise.catch(() => {});
     }
@@ -459,26 +479,63 @@ export class TimelineDB {
     }
     if (!this.openPromise) {
       const gen = this.openGen;
-      this.openPromise = this.openInternal()
-        .then(async (db) => {
+      this.openPromise = (async (): Promise<IDBDatabase | null> => {
+        const db = await this.openInternal();
+        if (gen !== this.openGen) {
+          // A resetAndReopen() superseded this attempt — discard its side
+          // effects and close the now-orphaned connection (don't leak it).
+          if (db) { try { db.close(); } catch { /* ignore */ } }
+          return null;
+        }
+        if (!db) return null;
+
+        // Check without holding any lock whether a staging DB exists. Close the
+        // probe handle immediately so it can never block another window's delete.
+        let needsExclusive = false;
+        try {
+          const probe = await openStagingDbIfPresent();
+          if (probe) {
+            try { probe.close(); } catch { /* ignore */ }
+            needsExclusive = true;
+          }
+        } catch {
+          needsExclusive = true;
+        }
+
+        if (!needsExclusive) {
+          this.db = db;
+          await this.flushMemoryFallbackToDb(db);
+          return db;
+        }
+
+        // Staging DB exists (or could not be ruled out): close the unrecovered
+        // handle, WAIT for the EXCLUSIVE lock (zero shared lock held -> zero
+        // FIFO upgrade deadlock), and only publish `this.db` after recovery
+        // verifies and retires staging.
+        try { db.close(); } catch { /* ignore */ }
+        const recoveredDb = await withOptionalCompactLock('exclusive-wait', async () => {
+          if (gen !== this.openGen) return null;
+          const fresh = await this.openInternal();
           if (gen !== this.openGen) {
-            // A resetAndReopen() superseded this attempt — discard its side
-            // effects and close the now-orphaned connection (don't leak it).
-            if (db) { try { db.close(); } catch { /* ignore */ } }
+            if (fresh) { try { fresh.close(); } catch { /* ignore */ } }
             return null;
           }
-          if (db) {
-            try {
-              await this.recoverPendingCompactionIfNeeded(db);
-            } catch (err) {
-              try { db.close(); } catch { /* ignore */ }
-              throw err;
-            }
-            this.db = db;
-            await this.flushMemoryFallbackToDb(db);
+          if (!fresh) return null;
+          try {
+            await this.recoverPendingCompactionIfNeeded(fresh);
+          } catch (err) {
+            try { fresh.close(); } catch { /* ignore */ }
+            throw err;
           }
-          return db;
-        })
+          this.db = fresh;
+          await this.flushMemoryFallbackToDb(fresh);
+          return fresh;
+        });
+        if (recoveredDb === null && gen === this.openGen) {
+          throw new Error('idb_compact_recovery_lock_unavailable');
+        }
+        return recoveredDb;
+      })()
         .catch(() => {
           // Superseded by a reset → don't clobber the fresh open's state.
           if (gen !== this.openGen) return null;
@@ -640,8 +697,8 @@ export class TimelineDB {
     events = events.filter(event => !isIncognitoSession(event.payload));
     if (events.length === 0) return;
 
-    await withOptionalCompactLock('shared', async () => {
-      const db = await this.ensureOpen(true);
+    let needReopen = false;
+    await this.withSourceDbSharedLock(async (db) => {
       if (!db) {
         for (const e of events) this.memPut(e);
         return;
@@ -660,15 +717,16 @@ export class TimelineDB {
       } catch (error) {
         for (const e of events) this.memPut(e);
         if (this.handleDbFailure(db, error) === 'reopen') {
-          // The browser closed this handle between ensureOpen() and transaction
-          // creation. Keep the just-written rows in the fallback, drop the dead
-          // handle, and reopen now: ensureOpen() flushes the fallback before it
-          // resolves, so a page reload cannot lose the live events that arrived
-          // during the connection transition.
-          await this.ensureOpen(true);
+          needReopen = true;
         }
       }
     });
+    if (needReopen) {
+      // Reopen OUTSIDE the shared lock: recovery requires exclusive exclusion.
+      // ensureOpen() flushes the fallback before it resolves so live events
+      // arriving during a connection transition are never lost.
+      await this.ensureOpen();
+    }
   }
 
   async getEvents(
@@ -894,8 +952,7 @@ export class TimelineDB {
       .catch(() => {})
       .then(async () => {
         try {
-          await withOptionalCompactLock('shared', async () => {
-            const db = await this.ensureOpen(true);
+          await this.withSourceDbSharedLock(async (db) => {
             if (!db) {
               // Memory-only: re-stamp the in-memory copies under the scoped key.
               for (const event of rawEvents) this.memPut({ ...event, sessionId: scopedKey });
@@ -976,8 +1033,7 @@ export class TimelineDB {
   }
 
   async clearSessionEpoch(sessionId: string, epoch: number): Promise<void> {
-    await withOptionalCompactLock('shared', async () => {
-      const db = await this.ensureOpen(true);
+    await this.withSourceDbSharedLock(async (db) => {
       if (!db) {
         const key = sessionId;
         const events = this.memoryFallback.get(key);
@@ -1033,8 +1089,7 @@ export class TimelineDB {
     sessionId: string,
     opts?: { maxDeletions?: number; maxScan?: number; before?: DrainCursor },
   ): Promise<{ deleted: number; done: boolean; nextBefore?: DrainCursor; deletedIds?: string[] } | null> {
-    return withOptionalCompactLock('shared', async () => {
-      const db = await this.ensureOpen(true);
+    return this.withSourceDbSharedLock(async (db) => {
       if (!db) return null;
 
       const budget = Math.max(1, opts?.maxDeletions ?? DRAIN_DEFAULT_DELETION_BUDGET);
@@ -1181,8 +1236,7 @@ export class TimelineDB {
     opts?: { shouldAbort?: () => boolean },
   ): Promise<boolean> {
     if (opts?.shouldAbort?.()) return false;
-    const out = await withOptionalCompactLock('shared', async () => {
-      const db = await this.ensureOpen(true);
+    const out = await this.withSourceDbSharedLock(async (db) => {
       if (!db || opts?.shouldAbort?.()) return false;
       try {
         const deleted = await runIdbTx<boolean>((resolve, reject, touch) => {
@@ -1216,8 +1270,7 @@ export class TimelineDB {
     opts?: { maxDeletions?: number; shouldAbort?: () => boolean },
   ): Promise<{ deleted: number; done: boolean } | null> {
     if (opts?.shouldAbort?.()) return { deleted: 0, done: false };
-    return withOptionalCompactLock('shared', async () => {
-      const db = await this.ensureOpen(true);
+    return this.withSourceDbSharedLock(async (db) => {
       if (!db) {
         if (opts?.shouldAbort?.()) return { deleted: 0, done: false };
         const events = this.memoryFallback.get(sessionId);
@@ -1330,7 +1383,12 @@ export class TimelineDB {
       }
 
       try { stagingDb.close(); } catch { /* ignore */ }
-      await deleteIndexedDb(COMPACT_STAGING_DB_NAME);
+      const retired = await deleteIndexedDb(COMPACT_STAGING_DB_NAME);
+      if (!retired) {
+        // Do NOT publish a writable source handle until staging is retired,
+        // otherwise a later window could replay stale staging rows over new writes.
+        throw new Error('idb_compact_staging_retire_failed');
+      }
       return { recovered: true, events: events.length, signals: signals.length };
     } catch (err) {
       // Preserve staging DB so a subsequent open()/retry can finish recovery.

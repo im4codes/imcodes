@@ -1243,5 +1243,146 @@ describe('TimelineDB — timeout heartbeat, wedged stall abort & recovery', () =
     const rows = await recoveredDb.getRecentEvents('srv1:keep', { limit: 10 });
     expect(rows.map((e) => e.eventId)).toEqual(['retained']);
   });
+
+  it('serializes dual-window staging recovery under exclusive lock so delayed replay cannot revert scoped migration', async () => {
+    const seed = new TimelineDB();
+    await seed.open();
+    const raw = ev('retained', 'raw', 1000);
+    await seed.putEvents([raw]);
+
+    // Interrupt restore write after source delete so ready staging holds 'retained'.
+    const originalPut = IDBObjectStore.prototype.put;
+    let failRestoreOnce = true;
+    IDBObjectStore.prototype.put = function failingPut(value: unknown, key?: IDBValidKey) {
+      if (failRestoreOnce && this.transaction.db.name === 'imcodes-timeline' && this.name === 'events') {
+        failRestoreOnce = false;
+        throw new DOMException('Quota exceeded', 'QuotaExceededError');
+      }
+      return originalPut.call(this, value, key);
+    };
+    try {
+      await expect(seed.compactIfBloated({ force: true })).rejects.toThrow();
+    } finally {
+      IDBObjectStore.prototype.put = originalPut;
+    }
+
+    // Pause window A right after its staging read transaction completes (so it
+    // has loaded the stale staging rows into memory, just before replaying them
+    // into imcodes-timeline — the exact Round 6 auditor counterexample).
+    const origTx = IDBDatabase.prototype.transaction;
+    let pauseFirstStagingEventsTx = true;
+    let releaseWindowA!: () => void;
+    let windowAPausedResolve!: () => void;
+    const windowAPaused = new Promise<void>((r) => { windowAPausedResolve = r; });
+    IDBDatabase.prototype.transaction = function pausedStagingTx(
+      storeNames: string | Iterable<string>,
+      mode?: IDBTransactionMode,
+      options?: IDBTransactionOptions,
+    ) {
+      const tx = origTx.call(this, storeNames, mode, options);
+      const names = typeof storeNames === 'string' ? [storeNames] : Array.from(storeNames);
+      if (pauseFirstStagingEventsTx && this.name === 'imcodes-timeline-compact-staging' && names.includes('events')) {
+        pauseFirstStagingEventsTx = false;
+        let realOnComplete: ((this: IDBTransaction, ev: Event) => unknown) | null = null;
+        let wrappedOnComplete: ((this: IDBTransaction, ev: Event) => unknown) | null = null;
+        Object.defineProperty(tx, 'oncomplete', {
+          configurable: true,
+          enumerable: true,
+          get() { return wrappedOnComplete; },
+          set(fn: ((this: IDBTransaction, ev: Event) => unknown) | null) {
+            realOnComplete = fn;
+            wrappedOnComplete = fn
+              ? function (this: IDBTransaction, evObj: Event) {
+                windowAPausedResolve();
+                void new Promise<void>((r) => { releaseWindowA = r; }).then(() => {
+                  realOnComplete?.call(this, evObj);
+                });
+              }
+              : null;
+          },
+        });
+      }
+      return tx;
+    };
+
+    const winA = new TimelineDB();
+    const winB = new TimelineDB();
+    try {
+      const openA = winA.open();
+      await windowAPaused;
+
+      // Start winB recovery + migration while winA is paused inside recovery.
+      let winBOpened = false;
+      const openBAndMigrate = winB.open().then(async () => {
+        winBOpened = true;
+        await winB.migrateRawToScoped('raw', 'srv:raw', [raw]);
+      });
+
+      // Because recovery holds EXCLUSIVE lock, winB MUST NOT finish opening or
+      // migrating until winA finishes recovering AND retires staging!
+      await new Promise((r) => setTimeout(r, 30));
+      expect(winBOpened).toBe(false);
+
+      releaseWindowA();
+      await Promise.all([openA, openBAndMigrate]);
+    } finally {
+      releaseWindowA?.();
+      IDBDatabase.prototype.transaction = origTx;
+    }
+
+    const scoped = await winB.getRecentEvents('srv:raw', { limit: 10 });
+    const bare = await winB.getRecentEvents('raw', { limit: 10 });
+    expect(scoped.map((e) => e.eventId)).toEqual(['retained']);
+    expect(bare).toEqual([]);
+    const scopedFromA = await winA.getRecentEvents('srv:raw', { limit: 10 });
+    expect(scopedFromA.map((e) => e.eventId)).toEqual(['retained']);
+    const dbs = typeof indexedDB.databases === 'function' ? await indexedDB.databases() : [];
+    expect(dbs.some((d) => d.name === 'imcodes-timeline-compact-staging')).toBe(false);
+  });
+
+  it('refuses to publish a writable handle if retiring a recovered staging DB is blocked', async () => {
+    const seed = new TimelineDB();
+    await seed.open();
+    await seed.putEvents([ev('retained', 'raw', 1000)]);
+
+    const originalPut = IDBObjectStore.prototype.put;
+    let failRestoreOnce = true;
+    IDBObjectStore.prototype.put = function failingPut(value: unknown, key?: IDBValidKey) {
+      if (failRestoreOnce && this.transaction.db.name === 'imcodes-timeline' && this.name === 'events') {
+        failRestoreOnce = false;
+        throw new DOMException('Quota exceeded', 'QuotaExceededError');
+      }
+      return originalPut.call(this, value, key);
+    };
+    try {
+      await expect(seed.compactIfBloated({ force: true })).rejects.toThrow();
+    } finally {
+      IDBObjectStore.prototype.put = originalPut;
+    }
+
+    // Hold a blocking connection on staging DB so deleteDatabase(staging) fires onblocked.
+    const blocker = await new Promise<IDBDatabase>((resolve, reject) => {
+      const req = indexedDB.open('imcodes-timeline-compact-staging');
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    const win = new TimelineDB();
+    try {
+      await win.open();
+      // Writable handle MUST remain unpublished while staging retirement is blocked!
+      expect((win as unknown as { db: IDBDatabase | null }).db).toBeNull();
+    } finally {
+      blocker.close();
+    }
+
+    // Once blocker closes, a fresh open retires staging and publishes cleanly!
+    const clean = new TimelineDB();
+    await clean.open();
+    expect((clean as unknown as { db: IDBDatabase | null }).db).not.toBeNull();
+    const rows = await clean.getRecentEvents('raw', { limit: 10 });
+    expect(rows.map((e) => e.eventId)).toEqual(['retained']);
+    const dbs = typeof indexedDB.databases === 'function' ? await indexedDB.databases() : [];
+    expect(dbs.some((d) => d.name === 'imcodes-timeline-compact-staging')).toBe(false);
+  });
 });
 
