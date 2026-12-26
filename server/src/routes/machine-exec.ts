@@ -322,6 +322,40 @@ async function settleRefusedIntent(
   }, auditHandle).catch((err) => logger.error({ serverId: targetId, correlationId, err }, logLabel));
 }
 
+/**
+ * Authoritatively re-verify the source daemon credential and evict its stale cache entry on failure.
+ * Shared by `verifyAdmissionAfterIntent` and pre-intent 403 refusal branches so cached source auth
+ * never masks a disabled account or rotated/revoked bearer token as a business 403.
+ */
+async function recheckSourceAuthFresh(
+  c: Pick<Context<{ Bindings: Env }>, 'req' | 'env' | 'header'>,
+  sourceServerId: string,
+  userId: string,
+): Promise<{ ok: true } | { ok: false; status: 401 | 403; error: 'source_auth_invalidated' }> {
+  const freshAuth = await resolveAuthOutcomeFresh(c);
+  if (
+    !freshAuth.auth
+    || freshAuth.auth.credentialKind !== 'daemon'
+    || freshAuth.auth.nodeRole !== NODE_ROLE.FULL
+    || freshAuth.auth.serverId !== sourceServerId
+    || freshAuth.auth.userId !== userId
+  ) {
+    invalidateMachineAdmissionCache(c.env.DB, {
+      serverIds: [sourceServerId],
+      userIds: [userId],
+      reason: 'source_auth_invalidated',
+    });
+    return {
+      ok: false,
+      // Match uncached resolveAuth semantics: missing/revoked/rotated credential or disabled owner is 401;
+      // valid auth with wrong credentialKind/nodeRole/serverId/userId is 403.
+      status: !freshAuth.auth ? 401 : 403,
+      error: 'source_auth_invalidated',
+    };
+  }
+  return { ok: true };
+}
+
 async function verifyAdmissionAfterIntent(
   c: Pick<Context<{ Bindings: Env }>, 'env' | 'req' | 'header'>,
   params: {
@@ -441,22 +475,14 @@ async function verifyAdmissionAfterIntent(
       readDbAdmissionEpoch(c.env.DB, fallbackAuthKeys),
     ]);
 
-    const freshAuth = await resolveAuthOutcomeFresh(c);
-    if (
-      !freshAuth.auth
-      || freshAuth.auth.credentialKind !== 'daemon'
-      || freshAuth.auth.nodeRole !== NODE_ROLE.FULL
-      || freshAuth.auth.serverId !== params.sourceServerId
-      || freshAuth.auth.userId !== params.userId
-    ) {
+    const srcCheck = await recheckSourceAuthFresh(c, params.sourceServerId, params.userId);
+    if (!srcCheck.ok) {
       await settleRefusedIntent(c.env.DB, params.intentStore, params.correlationId, params.targetId, params.logLabel, params.intentAuditHandle);
       return {
         ok: false,
         reason: 'scoped_auth',
-        error: 'source_auth_invalidated',
-        // Match uncached resolveAuth semantics: missing/revoked/rotated credential or disabled owner is 401;
-        // valid auth with wrong credentialKind/nodeRole/serverId/userId is 403.
-        status: !freshAuth.auth ? 401 : 403,
+        error: srcCheck.error,
+        status: srcCheck.status,
       };
     }
 
@@ -575,8 +601,16 @@ export function createMachineExecRoutes(
       }
       throw err;
     }
-    if (!targetId) return c.json(preDispatchEnvelope('target_forbidden'), 403);
-    if (targetId === sourceServerId) return c.json(preDispatchEnvelope('scoped_auth'), 403);
+    if (!targetId) {
+      const srcCheck = await recheckSourceAuthFresh(c, sourceServerId, userId);
+      if (!srcCheck.ok) return c.json(preDispatchEnvelope('scoped_auth'), srcCheck.status);
+      return c.json(preDispatchEnvelope('target_forbidden'), 403);
+    }
+    if (targetId === sourceServerId) {
+      const srcCheck = await recheckSourceAuthFresh(c, sourceServerId, userId);
+      if (!srcCheck.ok) return c.json(preDispatchEnvelope('scoped_auth'), srcCheck.status);
+      return c.json(preDispatchEnvelope('scoped_auth'), 403);
+    }
 
     const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
     // Strict HTTP identity/target validation: the target is the `?serverId=` query
@@ -640,7 +674,12 @@ export function createMachineExecRoutes(
       throw err;
     }
     if (!gate.ok) {
-      if (gate.status === 429) c.header('Retry-After', String(Math.ceil(MACHINE_ACTION_RATE_LIMIT_WINDOW_SECONDS)));
+      if (gate.status === 429) {
+        c.header('Retry-After', String(Math.ceil(MACHINE_ACTION_RATE_LIMIT_WINDOW_SECONDS)));
+        return c.json(preDispatchEnvelope(gate.wireReason), 429);
+      }
+      const srcCheck = await recheckSourceAuthFresh(c, sourceServerId, userId);
+      if (!srcCheck.ok) return c.json(preDispatchEnvelope('scoped_auth'), srcCheck.status);
       if (gate.reason === MACHINE_DENIAL_REASON.TURN_AUTHORITY_INVALIDATED) {
         c.header(AUTHORITY_DENIAL_HEADER, TURN_AUTHORITY_INVALIDATED_REASON);
       }
@@ -851,9 +890,17 @@ export function createMachineExecRoutes(
       throw err;
     }
     if (!targetId) {
+      const srcCheck = await recheckSourceAuthFresh(c, sourceServerId, userId);
+      if (!srcCheck.ok) {
+        return { ok: false, response: c.json({ ok: false, reason: 'scoped_auth', error: srcCheck.error }, srcCheck.status) };
+      }
       return { ok: false, response: c.json({ ok: false, reason: 'target_forbidden', error: 'target forbidden' }, 403) };
     }
     if (targetId === sourceServerId) {
+      const srcCheck = await recheckSourceAuthFresh(c, sourceServerId, userId);
+      if (!srcCheck.ok) {
+        return { ok: false, response: c.json({ ok: false, reason: 'scoped_auth', error: srcCheck.error }, srcCheck.status) };
+      }
       return { ok: false, response: c.json({ ok: false, reason: 'scoped_auth', error: 'cannot target self' }, 403) };
     }
 
@@ -889,7 +936,14 @@ export function createMachineExecRoutes(
       throw err;
     }
     if (!gate.ok) {
-      if (gate.status === 429) c.header('Retry-After', String(Math.ceil(MACHINE_ACTION_RATE_LIMIT_WINDOW_SECONDS)));
+      if (gate.status === 429) {
+        c.header('Retry-After', String(Math.ceil(MACHINE_ACTION_RATE_LIMIT_WINDOW_SECONDS)));
+        return { ok: false, response: c.json({ ok: false, reason: gate.wireReason, error: gate.reason }, 429) };
+      }
+      const srcCheck = await recheckSourceAuthFresh(c, sourceServerId, userId);
+      if (!srcCheck.ok) {
+        return { ok: false, response: c.json({ ok: false, reason: 'scoped_auth', error: srcCheck.error }, srcCheck.status) };
+      }
       if (gate.reason === MACHINE_DENIAL_REASON.TURN_AUTHORITY_INVALIDATED) {
         c.header(AUTHORITY_DENIAL_HEADER, TURN_AUTHORITY_INVALIDATED_REASON);
       }

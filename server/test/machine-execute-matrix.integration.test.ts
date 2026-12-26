@@ -559,4 +559,115 @@ describe('active-account admission AND execute admission', () => {
       await listener?.end().catch(() => {});
     }
   });
+
+  it('warm daemonAuth with cold target/refusal returns 401 scoped_auth (not 403) across POST /, /list, /stop, missing target, and self target without PG LISTEN', async () => {
+    const coldCases: Array<{
+      name: string;
+      path: string;
+      target: (coldNodeId: string) => string;
+      body: unknown;
+      expectedActiveErrorReason: string;
+    }> = [
+      {
+        name: 'POST / cold owned target',
+        path: '/api/machine/exec',
+        target: (cold) => cold,
+        body: { command: 'echo hi' },
+        expectedActiveErrorReason: 'target_forbidden',
+      },
+      {
+        name: 'POST /list cold owned target',
+        path: '/api/machine/exec/list',
+        target: (cold) => cold,
+        body: {},
+        expectedActiveErrorReason: 'target_forbidden',
+      },
+      {
+        name: 'POST /stop cold owned target',
+        path: '/api/machine/exec/stop',
+        target: (cold) => cold,
+        body: { all: true },
+        expectedActiveErrorReason: 'target_forbidden',
+      },
+      {
+        name: 'POST / missing target',
+        path: '/api/machine/exec',
+        target: () => `missing_${hex(4)}`,
+        body: { command: 'echo hi' },
+        expectedActiveErrorReason: 'target_forbidden',
+      },
+      {
+        name: 'POST / self target',
+        path: '/api/machine/exec',
+        target: () => actors.owner!.serverId,
+        body: { command: 'echo hi' },
+        expectedActiveErrorReason: 'scoped_auth',
+      },
+      {
+        name: 'POST /list missing target',
+        path: '/api/machine/exec/list',
+        target: () => `missing_${hex(4)}`,
+        body: {},
+        expectedActiveErrorReason: 'target_forbidden',
+      },
+      {
+        name: 'POST /stop self target',
+        path: '/api/machine/exec/stop',
+        target: () => actors.owner!.serverId,
+        body: { all: true },
+        expectedActiveErrorReason: 'scoped_auth',
+      },
+    ];
+
+    for (const tc of coldCases) {
+      // Fresh cold target B per case so no prior request can populate admission cache for B,
+      // and fresh daemonAuth warmup on target A so every case truly tests warm daemonAuth + cold refusal.
+      const coldNodeId = `nc_${hex(4)}`;
+      await createServer(db, coldNodeId, actors.owner!.userId, 'controlled-cold', sha(hex(16)), undefined, NODE_ROLE.CONTROLLED);
+      await db.execute('UPDATE servers SET exec_enabled = true WHERE id = $1', [coldNodeId]);
+      await db.execute(
+        `INSERT INTO server_shares (id, server_id, target_user_id, role, created_by, created_at, updated_at, exec_granted)
+         VALUES ($1,$2,$3,'participant',$4,$5,$5,true)`,
+        [hex(8), coldNodeId, actors.pYes!.userId, actors.owner!.userId, Date.now()],
+      );
+
+      expect((await EXEC(actors.owner!)).status).toBe(200);
+      expect((await EXEC(actors.owner!)).status).toBe(200);
+      expect((await EXEC(actors.pYes!)).status).toBe(200);
+      expect((await EXEC(actors.pYes!)).status).toBe(200);
+      const before = execCalls + guiCalls;
+
+      await db.execute('UPDATE users SET status = $2 WHERE id = $1', [actors.owner!.userId, USER_STATUS.DISABLED]);
+      try {
+        // Disabled owner MUST get 401 scoped_auth even on cold target/refusal branches.
+        const expectedAuthBody = tc.path === '/api/machine/exec'
+          ? { outcome: 'not_dispatched', reason: 'scoped_auth' }
+          : { ok: false, reason: 'scoped_auth' };
+        const ownerRes = await callTarget(tc.path, actors.owner!, tc.target(coldNodeId), tc.body);
+        expect(ownerRes.status, tc.name).toBe(401);
+        expect(await ownerRes.json(), tc.name).toMatchObject(expectedAuthBody);
+        // Second call hits the freshly evicted daemonAuth cache directly -> still 401 scoped_auth.
+        const ownerRes2 = await callTarget(tc.path, actors.owner!, tc.target(coldNodeId), tc.body);
+        expect(ownerRes2.status, `${tc.name} (repeat)`).toBe(401);
+        expect(await ownerRes2.json(), `${tc.name} (repeat)`).toMatchObject(expectedAuthBody);
+
+        // Active grantee pYes MUST still get 403 (with original business reason) on cold target B while target owner is disabled.
+        if (tc.target(coldNodeId) === coldNodeId) {
+          const pYesRes = await callTarget(tc.path, actors.pYes!, coldNodeId, tc.body);
+          expect(pYesRes.status, `${tc.name} (active grantee)`).toBe(403);
+          expect(await pYesRes.json(), `${tc.name} (active grantee)`).toMatchObject({ reason: tc.expectedActiveErrorReason });
+        }
+
+        expect(execCalls + guiCalls, tc.name).toBe(before);
+      } finally {
+        await db.execute('UPDATE users SET status = $2 WHERE id = $1', [actors.owner!.userId, USER_STATUS.ACTIVE]);
+      }
+      // Valid active owner hitting missing/self target still preserves original 403 business refusal & reason.
+      if (tc.target(coldNodeId) !== coldNodeId) {
+        const activeRefusal = await callTarget(tc.path, actors.owner!, tc.target(coldNodeId), tc.body);
+        expect(activeRefusal.status, `${tc.name} (active owner refusal)`).toBe(403);
+        expect(await activeRefusal.json(), `${tc.name} (active owner refusal)`).toMatchObject({ reason: tc.expectedActiveErrorReason });
+      }
+    }
+  });
 });
