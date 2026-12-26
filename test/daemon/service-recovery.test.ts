@@ -289,6 +289,70 @@ describe('false-active daemon service recovery', () => {
     expect(h.stamp.value).toEqual({ attemptedAt: clock, pid: 0, startToken: 'failed:success' });
   });
 
+  it('recovers when user bus drops immediately after reset-failed and backs off when unit turns active/activating/disabled', async () => {
+    // Fault 1: reset-failed succeeds (unit becomes inactive at ts=200), then bus drops so
+    // the post-reset readUnit() returns null. Next tick after bus recovery MUST retry restart!
+    let busUp = true;
+    let activeState = 'failed';
+    let stateTs = '100';
+    let result = 'start-limit-hit';
+    let clock = 10_000_000;
+    const ops: string[] = [];
+    const h = harness();
+    h.deps.now = () => clock;
+    h.deps.readUnit = () => (busUp
+      ? {
+        activeState,
+        subState: activeState === 'failed' ? 'failed' : 'dead',
+        mainPid: 0,
+        result,
+        unitFileState: 'enabled',
+        stateChangeTimestampMonotonic: stateTs,
+      }
+      : null);
+    h.deps.resetFailedUnit = () => {
+      ops.push('reset-failed');
+      activeState = 'inactive';
+      result = 'success';
+      stateTs = '200';
+      busUp = false; // bus drops right after reset-failed!
+    };
+    h.deps.restartUnit = () => {
+      ops.push('restart');
+      activeState = 'active';
+      stateTs = '300';
+    };
+
+    expect(await recoverFalseActiveDaemonService(h.deps)).toEqual({ action: 'none', reason: 'restart-failed' });
+    expect(h.stamp.value).toEqual({ attemptedAt: clock, pid: 0, startToken: 'failed:pending-unconfirmed:100' });
+    expect(ops).toEqual(['reset-failed']); // did NOT blindly call restartUnit while bus was down
+
+    busUp = true;
+    clock += RECOVERY_MIN_INTERVAL_MS + 1;
+    const retried = await recoverFalseActiveDaemonService(h.deps);
+    expect(retried).toMatchObject({ action: 'recovered', restarted: true, recoveryReason: 'failed-unit' });
+    expect(ops).toEqual(['reset-failed', 'restart']);
+    expect(h.stamp.value).toEqual({ attemptedAt: clock, pid: 0, startToken: 'failed:success' });
+
+    // Fault 2: after reset-failed, readUnit() observes a manually started active / activating / disabled unit.
+    for (const postReset of [
+      { activeState: 'active', subState: 'running', mainPid: 42, unitFileState: 'enabled', expected: 'unit-state-changed:active' },
+      { activeState: 'activating', subState: 'start', mainPid: 43, unitFileState: 'enabled', expected: 'unit-state-changed:activating' },
+      { activeState: 'inactive', subState: 'dead', mainPid: 0, unitFileState: 'disabled', expected: 'unit-disabled:disabled' },
+    ]) {
+      let didReset = false;
+      const raceOps: string[] = [];
+      const race = harness();
+      race.deps.readUnit = () => (didReset
+        ? { activeState: postReset.activeState, subState: postReset.subState, mainPid: postReset.mainPid, unitFileState: postReset.unitFileState, stateChangeTimestampMonotonic: '900' }
+        : { activeState: 'failed', subState: 'failed', mainPid: 0, result: 'start-limit-hit', unitFileState: 'enabled', stateChangeTimestampMonotonic: '800' });
+      race.deps.resetFailedUnit = () => { raceOps.push('reset-failed'); didReset = true; };
+      race.deps.restartUnit = () => { raceOps.push('restart'); };
+      expect(await recoverFalseActiveDaemonService(race.deps)).toEqual({ action: 'none', reason: postReset.expected });
+      expect(raceOps).toEqual(['reset-failed']);
+    }
+  });
+
   it('does nothing when the unit reports no main process', async () => {
     const h = harness({ unit: { activeState: 'active', subState: 'running', mainPid: 0 } });
     expect(await recoverFalseActiveDaemonService(h.deps))

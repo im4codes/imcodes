@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -349,19 +350,28 @@ describe('ensureLinuxDaemonKeepalive', () => {
     expect(h.state.calls.some((c) => c.file === 'sudo' || (c.file === 'systemctl' && c.args[0] === 'daemon-reload'))).toBe(false);
   });
 
-  it('executes the generated cron command cleanly via /bin/sh for missing-bus revival and enabled-vs-disabled timer handling', () => {
+  it('executes the full unmodified generated cron script against an isolated socket for missing, revived, enabled, and disabled bus/timer states', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'imcodes-cron-test-'));
+    const server = createServer();
     try {
       const binDir = join(dir, 'bin');
       const logFile = join(dir, 'calls.log');
       const fakeNode = join(binDir, 'fake-node');
       const fakeEntry = join(dir, 'index.js');
+      const isolatedBus = join(dir, 'isolated.bus');
       mkdirSync(binDir, { recursive: true });
       writeFileSync(fakeEntry, '// entry\n');
       writeFileSync(fakeNode, `#!/bin/sh\necho "node:$*" >> "${logFile}"\n`, { mode: 0o755 });
       writeFileSync(join(binDir, 'id'), '#!/bin/sh\necho 1000\n', { mode: 0o755 });
-      writeFileSync(join(binDir, 'sleep'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
-      writeFileSync(join(binDir, 'sudo'), `#!/bin/sh\necho "sudo:$*" >> "${logFile}"\nexit 0\n`, { mode: 0o755 });
+      writeFileSync(join(binDir, 'sleep'), '#!/bin/sh\n/bin/sleep 0.05\n', { mode: 0o755 });
+      writeFileSync(join(binDir, 'sudo'), `#!/bin/sh
+echo "sudo:$*" >> "${logFile}"
+if [ -n "\${CREATE_BUS_ON_SUDO:-}" ]; then
+  ${JSON.stringify(process.execPath)} -e 'const s=require("node:net").createServer().listen(process.argv[1],()=>{setTimeout(()=>{s.close();process.exit(0);},3000);});' "\${CREATE_BUS_ON_SUDO}" >/dev/null 2>&1 &
+  i=0; while [ ! -S "\${CREATE_BUS_ON_SUDO}" ] && [ "$i" -lt 40 ]; do /bin/sleep 0.05; i=$((i+1)); done
+fi
+exit 0
+`, { mode: 0o755 });
       writeFileSync(join(binDir, 'systemctl'), `#!/bin/sh
 echo "systemctl:$*" >> "${logFile}"
 if [ "$1" = "--user" ] && [ "$2" = "is-enabled" ]; then echo "\${FAKE_TIMER_ENABLED:-enabled}"; fi
@@ -369,32 +379,42 @@ if [ "$1" = "--user" ] && [ "$2" = "show" ]; then echo "\${FAKE_TIMER_ACTIVE:-in
 exit 0
 `, { mode: 0o755 });
 
-      const line = buildLinuxKeepaliveCronLine({ nodePath: fakeNode, entryPath: fakeEntry });
+      const line = buildLinuxKeepaliveCronLine({ nodePath: fakeNode, entryPath: fakeEntry, busPath: isolatedBus });
       const cmd = line.replace(/^\*\/2 \* \* \* \* /, '').replace(` ${LINUX_KEEPALIVE_CRON_MARKER}`, '');
-      // Missing /run/user/1000/bus on macOS/test host -> tries sudo -n systemctl start user@1000.service and exits 0 without calling systemctl --user.
+
+      // 1. Bus missing and stays missing: attempts sudo revival and exits cleanly without calling systemctl --user or node.
+      writeFileSync(logFile, '');
       execFileSync('/bin/sh', ['-c', cmd], { env: { PATH: `${binDir}:/usr/bin:/bin` } });
       const missingBusLog = readFileSync(logFile, 'utf8');
       expect(missingBusLog).toContain('sudo:-n systemctl start user@1000.service');
       expect(missingBusLog).not.toContain('systemctl:--user');
       expect(missingBusLog).not.toContain('node:');
 
-      // With bus check redirected to an existing socket-less stub via `[ -S "$bus" ]`, verify the inner body logic directly:
-      const innerStart = cmd.indexOf("sh -c '") + "sh -c '".length;
-      const innerEnd = cmd.lastIndexOf("' >/dev/null 2>&1");
-      const rawBody = cmd.slice(innerStart, innerEnd).replace(/'\\''/g, "'");
-      const presentBusBody = rawBody.replace('if [ ! -S "$bus" ]; then exit 0; fi; ', '').replace('[ ! -S "$bus" ]', 'false');
+      // 2. Bus missing, sudo revival creates the isolated Unix socket -> full unmodified script proceeds to recover-service and revives enabled timer.
       writeFileSync(logFile, '');
-      execFileSync('/bin/sh', ['-c', presentBusBody], { env: { PATH: `${binDir}:/usr/bin:/bin`, FAKE_TIMER_ENABLED: 'enabled', FAKE_TIMER_ACTIVE: 'inactive' } });
-      const enabledLog = readFileSync(logFile, 'utf8');
-      expect(enabledLog).toContain(`node:${fakeEntry} recover-service`);
-      expect(enabledLog).toContain('systemctl:--user start imcodes-recovery.timer');
+      execFileSync('/bin/sh', ['-c', cmd], {
+        env: { PATH: `${binDir}:/usr/bin:/bin`, CREATE_BUS_ON_SUDO: isolatedBus, FAKE_TIMER_ENABLED: 'enabled', FAKE_TIMER_ACTIVE: 'inactive' },
+      });
+      const revivedLog = readFileSync(logFile, 'utf8');
+      expect(revivedLog).toContain('sudo:-n systemctl start user@1000.service');
+      expect(revivedLog).toContain(`node:${fakeEntry} recover-service`);
+      expect(revivedLog).toContain('systemctl:--user start imcodes-recovery.timer');
 
+      // 3. Bus already present (real Unix socket) + disabled timer: skips sudo, runs recover-service, leaves disabled timer untouched.
+      const existingBus = join(dir, 'existing.bus');
+      await new Promise<void>((resolve) => server.listen(existingBus, resolve));
+      const existingLine = buildLinuxKeepaliveCronLine({ nodePath: fakeNode, entryPath: fakeEntry, busPath: existingBus });
+      const existingCmd = existingLine.replace(/^\*\/2 \* \* \* \* /, '').replace(` ${LINUX_KEEPALIVE_CRON_MARKER}`, '');
       writeFileSync(logFile, '');
-      execFileSync('/bin/sh', ['-c', presentBusBody], { env: { PATH: `${binDir}:/usr/bin:/bin`, FAKE_TIMER_ENABLED: 'disabled', FAKE_TIMER_ACTIVE: 'inactive' } });
+      execFileSync('/bin/sh', ['-c', existingCmd], {
+        env: { PATH: `${binDir}:/usr/bin:/bin`, FAKE_TIMER_ENABLED: 'disabled', FAKE_TIMER_ACTIVE: 'inactive' },
+      });
       const disabledLog = readFileSync(logFile, 'utf8');
+      expect(disabledLog).not.toContain('sudo:');
       expect(disabledLog).toContain(`node:${fakeEntry} recover-service`);
       expect(disabledLog).not.toContain('start imcodes-recovery.timer');
     } finally {
+      server.close();
       rmSync(dir, { recursive: true, force: true });
     }
   });

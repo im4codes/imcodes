@@ -77,26 +77,40 @@ export interface ServiceRecoveryStamp {
 
 const DISABLED_UNIT_FILE_STATES = new Set(['disabled', 'masked', 'masked-runtime']);
 const FAILED_PENDING_PREFIX = 'failed:pending:';
+const FAILED_PENDING_UNCONFIRMED_PREFIX = 'failed:pending-unconfirmed:';
+const ACTIVE_OR_TRANSITION_STATES = new Set(['active', 'activating', 'reloading', 'deactivating']);
 
 function isDisabledOrMasked(unit: SystemdUnitView): boolean {
   return unit.unitFileState !== undefined && DISABLED_UNIT_FILE_STATES.has(unit.unitFileState);
 }
 
-function pendingTokenFor(unit: SystemdUnitView): string {
-  return `${FAILED_PENDING_PREFIX}${unit.stateChangeTimestampMonotonic ?? ''}`;
+function pendingTokenFor(unit: SystemdUnitView, prefix = FAILED_PENDING_PREFIX): string {
+  return `${prefix}${unit.stateChangeTimestampMonotonic ?? ''}`;
 }
 
 function matchesPendingGeneration(unit: SystemdUnitView, previous: ServiceRecoveryStamp | null): boolean {
-  if (!previous || previous.pid !== 0 || !previous.startToken.startsWith(FAILED_PENDING_PREFIX)) {
-    return false;
+  if (!previous || previous.pid !== 0) return false;
+  if (previous.startToken.startsWith(FAILED_PENDING_PREFIX)) {
+    const expectedTs = previous.startToken.slice(FAILED_PENDING_PREFIX.length);
+    // Strictly fail closed: without an exact matching monotonic state-change
+    // timestamp from the post-reset generation, an `inactive` unit could be an
+    // intentional manual start+stop and must NOT be restarted.
+    return expectedTs.length > 0
+      && typeof unit.stateChangeTimestampMonotonic === 'string'
+      && unit.stateChangeTimestampMonotonic === expectedTs;
   }
-  const expectedTs = previous.startToken.slice(FAILED_PENDING_PREFIX.length);
-  // Strictly fail closed: without an exact matching monotonic state-change
-  // timestamp from the post-reset generation, an `inactive` unit could be an
-  // intentional manual start+stop and must NOT be restarted.
-  return expectedTs.length > 0
-    && typeof unit.stateChangeTimestampMonotonic === 'string'
-    && unit.stateChangeTimestampMonotonic === expectedTs;
+  if (previous.startToken.startsWith(FAILED_PENDING_UNCONFIRMED_PREFIX)) {
+    // `reset-failed` ran, then the user bus dropped before we could read the
+    // post-reset timestamp. When the bus returns, retry once only if the unit
+    // is cleanly `inactive`/`dead`/`mainPid=0`/`result=success` at a newer
+    // generation than the pre-reset `failed` state.
+    const preResetTs = previous.startToken.slice(FAILED_PENDING_UNCONFIRMED_PREFIX.length);
+    return unit.result === 'success'
+      && typeof unit.stateChangeTimestampMonotonic === 'string'
+      && unit.stateChangeTimestampMonotonic.length > 0
+      && unit.stateChangeTimestampMonotonic !== preResetTs;
+  }
+  return false;
 }
 
 /**
@@ -104,8 +118,9 @@ function matchesPendingGeneration(unit: SystemdUnitView, previous: ServiceRecove
  *
  * Returns `none` for every state that is not provably recoverable, including
  * disabled/masked units, manual stops (`inactive`/`deactivating`), and any
- * state change observed after the async `authoritySocketReachable()` probe.
- * Performs at most one `restartUnit()` call and never polls for the unit to come back.
+ * state change observed after the async `authoritySocketReachable()` probe or
+ * after `reset-failed`. Performs at most one `restartUnit()` call and never
+ * polls for the unit to come back.
  */
 export async function recoverFalseActiveDaemonService(
   deps: ServiceRecoveryDeps,
@@ -126,9 +141,8 @@ export async function recoverFalseActiveDaemonService(
     // systemd stops retrying after StartLimitBurst (e.g. Result=start-limit-hit)
     // and leaves the unit `failed` indefinitely. Unlike ordinary `inactive`/
     // `deactivating` (an intentional stop), `failed` — or a prior recovery whose
-    // `reset-failed` succeeded in this exact monotonic generation before a
-    // transient `restart` failure — must be retried under cooldown, enablement,
-    // and authority-socket safety checks.
+    // `reset-failed` ran before a transient `restart`/bus failure — must be
+    // retried under cooldown, enablement, and authority-socket safety checks.
     if (previous && deps.now() - previous.attemptedAt < RECOVERY_MIN_INTERVAL_MS) {
       return { action: 'none', reason: 'recovery-attempted-recently' };
     }
@@ -153,15 +167,34 @@ export async function recoverFalseActiveDaemonService(
     }
     const unitResult = refreshed.result?.trim() || refreshed.subState?.trim() || 'unknown';
     const attemptedAt = deps.now();
-    // Persist pending BEFORE reset-failed, then bind it to the exact post-reset
-    // monotonic timestamp immediately after reset-failed so a later manual
-    // start+stop produces a different generation and is never overridden.
-    deps.writeRecoveryStamp({ attemptedAt, pid: 0, startToken: pendingTokenFor(refreshed) });
+    // Persist unconfirmed marker BEFORE reset-failed so a bus outage right after
+    // reset-failed (before post-reset readUnit succeeds) can still converge.
+    deps.writeRecoveryStamp({
+      attemptedAt,
+      pid: 0,
+      startToken: refreshed.activeState === 'failed'
+        ? pendingTokenFor(refreshed, FAILED_PENDING_UNCONFIRMED_PREFIX)
+        : pendingTokenFor(refreshed, FAILED_PENDING_PREFIX),
+    });
     try {
-      if (refreshed.activeState === 'failed') {
-        deps.resetFailedUnit?.();
+      if (refreshed.activeState === 'failed' && deps.resetFailedUnit) {
+        deps.resetFailedUnit();
         const afterReset = deps.readUnit();
-        if (afterReset?.activeState === 'inactive' && afterReset.stateChangeTimestampMonotonic) {
+        if (!afterReset) {
+          // User bus became unavailable immediately after reset-failed; keep the
+          // unconfirmed sentinel and do NOT blindly call restartUnit().
+          return { action: 'none', reason: 'restart-failed' };
+        }
+        if (isDisabledOrMasked(afterReset)) {
+          deps.writeRecoveryStamp({ attemptedAt, pid: 0, startToken: `failed:disabled:${afterReset.unitFileState}` });
+          return { action: 'none', reason: `unit-disabled:${afterReset.unitFileState}` };
+        }
+        if (ACTIVE_OR_TRANSITION_STATES.has(afterReset.activeState)) {
+          // Service is already starting/running (e.g. manual start won the race).
+          deps.writeRecoveryStamp({ attemptedAt, pid: 0, startToken: `failed:state:${afterReset.activeState}` });
+          return { action: 'none', reason: `unit-state-changed:${afterReset.activeState}` };
+        }
+        if (afterReset.activeState === 'inactive' && afterReset.stateChangeTimestampMonotonic) {
           deps.writeRecoveryStamp({ attemptedAt, pid: 0, startToken: pendingTokenFor(afterReset) });
         }
       }

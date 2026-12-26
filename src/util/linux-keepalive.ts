@@ -51,12 +51,13 @@ function shSingleQuote(value: string): string {
  * - Revives `imcodes-recovery.timer` only when explicitly enabled (`enabled|enabled-runtime|static`)
  *   and `inactive` or `failed` (never overriding `disabled`/`masked`).
  */
-export function buildLinuxKeepaliveCronLine(input?: { nodePath?: string; entryPath?: string }): string {
+export function buildLinuxKeepaliveCronLine(input?: { nodePath?: string; entryPath?: string; busPath?: string }): string {
   const recoverCmd = input?.nodePath && input?.entryPath
     ? `${shSingleQuote(input.nodePath)} ${shSingleQuote(input.entryPath)} recover-service >/dev/null 2>&1 || true; `
     : '';
+  const busExpr = input?.busPath ? shSingleQuote(input.busPath) : '"/run/user/$u/bus"';
   // Note: POSIX crontab treats unescaped `%` as newline — keep body strictly `%`-free.
-  const body = 'u=$(id -u); bus="/run/user/$u/bus"; '
+  const body = `u=$(id -u); bus=${busExpr}; `
     + 'if [ ! -S "$bus" ]; then '
     + 'if [ "$u" = "0" ]; then systemctl start "user@$u.service" >/dev/null 2>&1 || true; '
     + 'elif command -v sudo >/dev/null 2>&1; then sudo -n systemctl start "user@$u.service" >/dev/null 2>&1 || true; fi; '
