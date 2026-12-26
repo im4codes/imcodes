@@ -414,11 +414,13 @@ import {
   type SessionIdentityChangedMessage,
 } from '../../../shared/session-identity-ws.js';
 import {
+  getClusterPubSubBus,
   getLoadedEnterpriseServerPlugin,
   getPresenceRouteStore,
   notifyEnterpriseTaskPairSummaryUpdated,
 } from '../enterprise-host.js';
 import type {
+  ClusterPubSubBus,
   EffectiveUserIdentityPayload,
   PresenceRouteEntry,
   PresenceRouteStore,
@@ -2714,6 +2716,80 @@ function heartbeatAckWithClock(
     [CLOCK_SYNC_FIELD.SERVER_TIME]: Date.now(),
     ...(typeof sentAt === 'number' && Number.isFinite(sentAt) ? { [CLOCK_SYNC_FIELD.SENT_AT]: sentAt } : {}),
   };
+}
+
+export const REMOTE_DESKTOP_ICE_UPDATE_CHANNEL = 'remote_desktop.ice_servers_update';
+export const REMOTE_DESKTOP_ICE_UPDATE_ACK_CHANNEL = 'remote_desktop.ice_servers_update_ack';
+const REMOTE_DESKTOP_ICE_UPDATE_ACK_TIMEOUT_MS = 150;
+
+interface RemoteDesktopIceUpdateParams {
+  serverId?: string;
+  sessionId?: string;
+  userId?: string;
+  authority: TurnIceServerAuthority;
+  restartIce?: boolean;
+}
+
+interface RemoteDesktopIceUpdateEnvelope {
+  originPodId: string;
+  requestId: string;
+  params: RemoteDesktopIceUpdateParams;
+}
+
+interface RemoteDesktopIceUpdateAckEnvelope {
+  originPodId: string;
+  requestId: string;
+  updated: number;
+}
+
+function parseRemoteDesktopIceUpdateEnvelope(raw: string): RemoteDesktopIceUpdateEnvelope | null {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const rec = parsed as Record<string, unknown>;
+    if (typeof rec.originPodId !== 'string' || !rec.originPodId.trim()) return null;
+    if (typeof rec.requestId !== 'string' || !rec.requestId.trim()) return null;
+    if (!rec.params || typeof rec.params !== 'object' || Array.isArray(rec.params)) return null;
+    const p = rec.params as Record<string, unknown>;
+    if (!p.authority || typeof p.authority !== 'object' || Array.isArray(p.authority)) return null;
+    const auth = p.authority as Record<string, unknown>;
+    if (!Array.isArray(auth.iceServers)) return null;
+    if (p.serverId !== undefined && typeof p.serverId !== 'string') return null;
+    if (p.sessionId !== undefined && typeof p.sessionId !== 'string') return null;
+    if (p.userId !== undefined && typeof p.userId !== 'string') return null;
+    if (p.restartIce !== undefined && typeof p.restartIce !== 'boolean') return null;
+    return {
+      originPodId: rec.originPodId,
+      requestId: rec.requestId,
+      params: {
+        ...(p.serverId !== undefined ? { serverId: p.serverId } : {}),
+        ...(p.sessionId !== undefined ? { sessionId: p.sessionId } : {}),
+        ...(p.userId !== undefined ? { userId: p.userId } : {}),
+        authority: p.authority as TurnIceServerAuthority,
+        ...(p.restartIce !== undefined ? { restartIce: p.restartIce } : {}),
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+
+function parseRemoteDesktopIceUpdateAckEnvelope(raw: string): RemoteDesktopIceUpdateAckEnvelope | null {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const rec = parsed as Record<string, unknown>;
+    if (typeof rec.originPodId !== 'string' || !rec.originPodId.trim()) return null;
+    if (typeof rec.requestId !== 'string' || !rec.requestId.trim()) return null;
+    if (typeof rec.updated !== 'number' || !Number.isInteger(rec.updated) || rec.updated < 0) return null;
+    return {
+      originPodId: rec.originPodId,
+      requestId: rec.requestId,
+      updated: rec.updated,
+    };
+  } catch {
+    return null;
+  }
 }
 
 export class WsBridge {
@@ -24394,13 +24470,74 @@ export class WsBridge {
     });
   }
 
-  static async updateActiveRemoteDesktopIceServers(params: {
-    serverId?: string;
-    sessionId?: string;
-    userId?: string;
-    authority: TurnIceServerAuthority;
-    restartIce?: boolean;
-  }): Promise<number> {
+  private static remoteDesktopIceUpdateBus: ClusterPubSubBus | null = null;
+  private static remoteDesktopIceUpdatePodId: string | null = null;
+  private static remoteDesktopIceUpdateUnsub: (() => Promise<void> | void) | null = null;
+  private static remoteDesktopIceUpdateAckUnsub: (() => Promise<void> | void) | null = null;
+  private static pendingRemoteDesktopIceUpdateAcks = new Map<string, { add: (count: number, fromPodId: string) => void }>();
+
+  static async startRemoteDesktopIceUpdateCluster(options?: {
+    bus?: ClusterPubSubBus | null;
+    podId?: string;
+  }): Promise<() => Promise<void>> {
+    await WsBridge.stopRemoteDesktopIceUpdateCluster();
+    const bus = options?.bus !== undefined ? options.bus : getClusterPubSubBus();
+    if (!bus) {
+      return async () => {};
+    }
+    const podId = options?.podId?.trim() || getPodIdentity();
+    const unsubUpdate = await bus.subscribe(REMOTE_DESKTOP_ICE_UPDATE_CHANNEL, (raw) => {
+      const msg = parseRemoteDesktopIceUpdateEnvelope(raw);
+      if (!msg || msg.originPodId === podId) return;
+      const updated = WsBridge.updateActiveRemoteDesktopIceServersLocal(msg.params);
+      const ackPayload = JSON.stringify({
+        originPodId: podId,
+        requestId: msg.requestId,
+        updated,
+      } satisfies RemoteDesktopIceUpdateAckEnvelope);
+      const publishAck = bus.publishToPod
+        ? bus.publishToPod(msg.originPodId, REMOTE_DESKTOP_ICE_UPDATE_ACK_CHANNEL, ackPayload)
+        : bus.publish(REMOTE_DESKTOP_ICE_UPDATE_ACK_CHANNEL, ackPayload);
+      void Promise.resolve(publishAck).catch((err) => {
+        logger.warn({ err, requestId: msg.requestId }, 'Remote desktop ICE update ack publish failed');
+      });
+    });
+    let unsubAck: (() => Promise<void> | void) | null = null;
+    try {
+      unsubAck = await bus.subscribe(REMOTE_DESKTOP_ICE_UPDATE_ACK_CHANNEL, (raw) => {
+        const msg = parseRemoteDesktopIceUpdateAckEnvelope(raw);
+        if (!msg || msg.originPodId === podId) return;
+        const pending = WsBridge.pendingRemoteDesktopIceUpdateAcks.get(msg.requestId);
+        pending?.add(msg.updated, msg.originPodId);
+      });
+    } catch (err) {
+      await Promise.resolve(unsubUpdate()).catch(() => {});
+      throw err;
+    }
+    WsBridge.remoteDesktopIceUpdateBus = bus;
+    WsBridge.remoteDesktopIceUpdatePodId = podId;
+    WsBridge.remoteDesktopIceUpdateUnsub = unsubUpdate;
+    WsBridge.remoteDesktopIceUpdateAckUnsub = unsubAck;
+    return () => WsBridge.stopRemoteDesktopIceUpdateCluster();
+  }
+
+  static async stopRemoteDesktopIceUpdateCluster(): Promise<void> {
+    const unsubUpdate = WsBridge.remoteDesktopIceUpdateUnsub;
+    const unsubAck = WsBridge.remoteDesktopIceUpdateAckUnsub;
+    WsBridge.remoteDesktopIceUpdateBus = null;
+    WsBridge.remoteDesktopIceUpdatePodId = null;
+    WsBridge.remoteDesktopIceUpdateUnsub = null;
+    WsBridge.remoteDesktopIceUpdateAckUnsub = null;
+    WsBridge.pendingRemoteDesktopIceUpdateAcks.clear();
+    if (unsubUpdate) {
+      await Promise.resolve(unsubUpdate()).catch(() => {});
+    }
+    if (unsubAck) {
+      await Promise.resolve(unsubAck()).catch(() => {});
+    }
+  }
+
+  private static updateActiveRemoteDesktopIceServersLocal(params: RemoteDesktopIceUpdateParams): number {
     let updated = 0;
     for (const bridge of WsBridge.instances.values()) {
       if (params.serverId !== undefined && bridge.serverId !== params.serverId) continue;
@@ -24412,6 +24549,85 @@ export class WsBridge {
         params.authority,
         { restartIce: params.restartIce },
       );
+    }
+    return updated;
+  }
+
+  static async updateActiveRemoteDesktopIceServers(params: RemoteDesktopIceUpdateParams): Promise<number> {
+    let updated = WsBridge.updateActiveRemoteDesktopIceServersLocal(params);
+    const bus = WsBridge.remoteDesktopIceUpdateBus ?? getClusterPubSubBus();
+    if (!bus) return updated;
+
+    const originPodId = WsBridge.remoteDesktopIceUpdatePodId ?? getPodIdentity();
+    const hasLocalServerMatch = params.serverId !== undefined
+      && Array.from(WsBridge.instances.values()).some((bridge) => bridge.serverId === params.serverId);
+    if (hasLocalServerMatch) {
+      return updated;
+    }
+
+    let targetPodId: string | null = null;
+    if (params.serverId !== undefined) {
+      const presenceStore = getPresenceRouteStore();
+      if (presenceStore) {
+        try {
+          const route = await presenceStore.getRoute(params.serverId);
+          if (route?.podId && route.podId !== originPodId) {
+            targetPodId = route.podId;
+          }
+        } catch {
+          // Fall through to broadcast publish.
+        }
+      }
+    }
+
+    const requestId = randomUUID();
+    const payload = JSON.stringify({
+      originPodId,
+      requestId,
+      params,
+    } satisfies RemoteDesktopIceUpdateEnvelope);
+
+    const awaitAck = WsBridge.remoteDesktopIceUpdateAckUnsub !== null;
+    let ackPromise: Promise<void> | null = null;
+    let cleanupAck: (() => void) | null = null;
+    if (awaitAck) {
+      let resolveWait: (() => void) | null = null;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      ackPromise = new Promise<void>((resolve) => {
+        resolveWait = resolve;
+        timer = setTimeout(resolve, REMOTE_DESKTOP_ICE_UPDATE_ACK_TIMEOUT_MS);
+        timer.unref?.();
+      });
+      WsBridge.pendingRemoteDesktopIceUpdateAcks.set(requestId, {
+        add: (count, fromPodId) => {
+          updated += count;
+          if (targetPodId && fromPodId === targetPodId) {
+            resolveWait?.();
+          }
+        },
+      });
+      cleanupAck = () => {
+        if (timer) clearTimeout(timer);
+        WsBridge.pendingRemoteDesktopIceUpdateAcks.delete(requestId);
+      };
+    }
+
+    try {
+      if (targetPodId && bus.publishToPod) {
+        await bus.publishToPod(targetPodId, REMOTE_DESKTOP_ICE_UPDATE_CHANNEL, payload);
+      } else {
+        await bus.publish(REMOTE_DESKTOP_ICE_UPDATE_CHANNEL, payload);
+      }
+      if (ackPromise) {
+        await ackPromise;
+      }
+    } catch (err) {
+      logger.warn(
+        { err, serverId: params.serverId, sessionId: params.sessionId },
+        'Remote desktop ICE update cross-pod publish failed',
+      );
+    } finally {
+      cleanupAck?.();
     }
     return updated;
   }

@@ -2444,6 +2444,7 @@ async function main() {
     lookupBridge: (serverId) => WsBridge.find(serverId),
   });
   await defaultPortForwardRouter.startCluster();
+  await WsBridge.startRemoteDesktopIceUpdateCluster({ podId });
   const guestOutboxAdapter = new PostgresRemoteDesktopGuestOutboxDeliveryAdapter(
     db,
     (serverId) => WsBridge.remoteDesktopGuestOutboxTarget(serverId),
@@ -2535,6 +2536,7 @@ async function main() {
     stopAccountWatch();
     stopSessionIdentityNotify();
     await defaultPortForwardRouter.stopCluster();
+    await WsBridge.stopRemoteDesktopIceUpdateCluster();
     await globalTaskHub.stop();
     await daemonPodRebalancer.stop();
     pushStreamHub.stop();
