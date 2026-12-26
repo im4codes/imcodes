@@ -12096,7 +12096,10 @@ time.sleep(30)
         let dir = std::env::temp_dir().join(format!("imcodes-oneshot-kill-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
         let pid_file = dir.join("child.pid");
-        let script = format!("echo $$ > '{}'; exec sleep 30", pid_file.display());
+        let script = format!(
+            "tmp='{pid}.tmp'; echo $$ > \"$tmp\" && mv \"$tmp\" '{pid}'; exec sleep 30",
+            pid = pid_file.display()
+        );
         let (cancel_tx, mut cancel_rx) = watch::channel(0u64);
         let obs2 = std::sync::Arc::new(std::sync::Mutex::new(None::<Vec<u8>>));
         let mut secret2 = ZeroizingSecretBytes::new(b"synthetic-marker-bytes".to_vec());
@@ -12104,14 +12107,21 @@ time.sleep(30)
         let expected_len2 = secret2.as_bytes().len();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let pid_check = pid_file.clone();
-        tokio::spawn(async move {
-            for _ in 0..50 {
-                if pid_check.exists() {
-                    break;
+        let pid_wait_task = tokio::spawn(async move {
+            let pid_deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let pid: libc::pid_t = loop {
+                if let Ok(pid_str) = std::fs::read_to_string(&pid_check) {
+                    if let Ok(parsed) = pid_str.trim().parse::<libc::pid_t>() {
+                        break parsed;
+                    }
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
+                if std::time::Instant::now() >= pid_deadline {
+                    panic!("timed out waiting for valid child pid in {}", pid_check.display());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            };
             let _ = cancel_tx.send(1);
+            pid
         });
         let run = run_unix_one_shot_command_tracked(
             OsStr::new("/bin/sh"),
@@ -12122,31 +12132,38 @@ time.sleep(30)
             Duration::from_secs(3),
         )
         .await;
+        let child_pid = pid_wait_task.await.expect("pid waiter must observe valid child pid");
         assert_eq!(run.output.unwrap_err(), UnixOneShotError::CancelledAfterLaunch);
         assert!(run.reaper.is_none());
         let observed2 = obs2.lock().unwrap().take().expect("secret2 Drop observer must fire");
         assert_eq!(observed2, vec![0u8; expected_len2]);
-        if let Ok(pid_str) = std::fs::read_to_string(&pid_file) {
-            if let Ok(pid) = pid_str.trim().parse::<libc::pid_t>() {
-                // Process must already be dead/reaped when run_unix_one_shot_command returns.
-                let alive = unsafe { libc::kill(pid, 0) } == 0;
-                assert!(!alive, "cancelled child process {pid} still alive!");
-            }
-        }
+        // Process must already be dead/reaped when run_unix_one_shot_command returns.
+        let alive = unsafe { libc::kill(child_pid, 0) } == 0;
+        assert!(!alive, "cancelled child process {child_pid} still alive!");
 
         // Unreaped child within zero reap_grace returns a JoinHandle reaper that cleanly kills & reaps on await.
         let pid_file3 = dir.join("child3.pid");
-        let script3 = format!("echo $$ > '{}'; exec sleep 30", pid_file3.display());
+        let script3 = format!(
+            "tmp='{pid}.tmp'; echo $$ > \"$tmp\" && mv \"$tmp\" '{pid}'; exec sleep 30",
+            pid = pid_file3.display()
+        );
         let (cancel_tx3, mut cancel_rx3) = watch::channel(0u64);
         let pid_check3 = pid_file3.clone();
-        tokio::spawn(async move {
-            for _ in 0..50 {
-                if pid_check3.exists() {
-                    break;
+        let pid_wait_task3 = tokio::spawn(async move {
+            let pid_deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let pid: libc::pid_t = loop {
+                if let Ok(pid_str) = std::fs::read_to_string(&pid_check3) {
+                    if let Ok(parsed) = pid_str.trim().parse::<libc::pid_t>() {
+                        break parsed;
+                    }
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
+                if std::time::Instant::now() >= pid_deadline {
+                    panic!("timed out waiting for valid child pid in {}", pid_check3.display());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            };
             let _ = cancel_tx3.send(1);
+            pid
         });
         let run3 = run_unix_one_shot_command_tracked(
             OsStr::new("/bin/sh"),
@@ -12157,15 +12174,12 @@ time.sleep(30)
             Duration::ZERO,
         )
         .await;
+        let child_pid3 = pid_wait_task3.await.expect("pid waiter 3 must observe valid child pid");
         assert_eq!(run3.output.unwrap_err(), UnixOneShotError::CancelledAfterLaunch);
         let reaper = run3.reaper.expect("zero reap_grace must return lingering reaper handle");
         reaper.await.unwrap();
-        if let Ok(pid_str) = std::fs::read_to_string(&pid_file3) {
-            if let Ok(pid) = pid_str.trim().parse::<libc::pid_t>() {
-                let alive = unsafe { libc::kill(pid, 0) } == 0;
-                assert!(!alive, "child process {pid} still alive after reaper completed!");
-            }
-        }
+        let alive = unsafe { libc::kill(child_pid3, 0) } == 0;
+        assert!(!alive, "child process {child_pid3} still alive after reaper completed!");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

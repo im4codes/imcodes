@@ -436,8 +436,24 @@ describe('daemon tcp-tunnel-relay', () => {
 
   it('pauses and resumes local socket reads independently for server PAUSE/RESUME and WS backpressure', async () => {
     const serverSockets: net.Socket[] = [];
+    const serverSocketWaiters = new Map<number, Array<(sock: net.Socket) => void>>();
+    const waitForServerSocket = (index: number): Promise<net.Socket> => {
+      const existing = serverSockets[index];
+      if (existing) return Promise.resolve(existing);
+      return new Promise<net.Socket>((resolve) => {
+        const list = serverSocketWaiters.get(index) ?? [];
+        list.push(resolve);
+        serverSocketWaiters.set(index, list);
+      });
+    };
     const producerServer = net.createServer((sock) => {
+      const index = serverSockets.length;
       serverSockets.push(sock);
+      const waiters = serverSocketWaiters.get(index);
+      if (waiters) {
+        serverSocketWaiters.delete(index);
+        for (const resolve of waiters) resolve(sock);
+      }
     });
     await new Promise<void>((resolve) => producerServer.listen(0, '127.0.0.1', resolve));
     const port = (producerServer.address() as net.AddressInfo).port;
@@ -466,12 +482,13 @@ describe('daemon tcp-tunnel-relay', () => {
     // Case 1: Server PAUSE halts reads; RESUME delivers all buffered bytes.
     handleTcpTunnelBinaryFrame(Buffer.from(packDaemonTcpTunnelOpenFrame(51, port)), fake.link);
     await fake.waitForFrame((f) => f.streamId === 51 && f.op === TCP_TUNNEL_OP.OPENED);
+    const serverSock1 = await waitForServerSocket(0);
     const sock1 = clientSockets[0]!;
     expect(handleTcpTunnelBinaryFrame(Buffer.from(packDaemonTcpTunnelFrame(51, TCP_TUNNEL_OP.PAUSE)), fake.link)).toBe(true);
     expect(sock1.isPaused()).toBe(true);
 
     const payload1 = Buffer.alloc(32 * 1024, 0x42);
-    serverSockets[0]!.write(payload1);
+    serverSock1.write(payload1);
     await new Promise((r) => setTimeout(r, 40));
     expect(dataBytesFor(51)).toBe(0);
 
@@ -483,10 +500,11 @@ describe('daemon tcp-tunnel-relay', () => {
     // and RESUME must NOT resume while pausedByBackpressure is still true.
     handleTcpTunnelBinaryFrame(Buffer.from(packDaemonTcpTunnelOpenFrame(52, port)), fake.link);
     await fake.waitForFrame((f) => f.streamId === 52 && f.op === TCP_TUNNEL_OP.OPENED);
+    const serverSock2 = await waitForServerSocket(1);
     const sock2 = clientSockets[1]!;
 
     fake.setBufferedAmount(TCP_TUNNEL_LIMITS.MAX_WS_BUFFERED_BYTES + 1024);
-    serverSockets[1]!.write(Buffer.alloc(16 * 1024, 0x43));
+    serverSock2.write(Buffer.alloc(16 * 1024, 0x43));
     await vi.waitFor(() => expect(dataBytesFor(52)).toBe(16 * 1024));
     expect(sock2.isPaused()).toBe(true);
 
@@ -500,12 +518,12 @@ describe('daemon tcp-tunnel-relay', () => {
     // Now send RESUME -> must resume and deliver next chunk
     handleTcpTunnelBinaryFrame(Buffer.from(packDaemonTcpTunnelFrame(52, TCP_TUNNEL_OP.RESUME)), fake.link);
     expect(sock2.isPaused()).toBe(false);
-    serverSockets[1]!.write(Buffer.alloc(8 * 1024, 0x44));
+    serverSock2.write(Buffer.alloc(8 * 1024, 0x44));
     await vi.waitFor(() => expect(dataBytesFor(52)).toBe(24 * 1024));
 
     // Subcase 2b: RESUME while pausedByBackpressure is STILL active must NOT resume early
     fake.setBufferedAmount(TCP_TUNNEL_LIMITS.MAX_WS_BUFFERED_BYTES + 1024);
-    serverSockets[1]!.write(Buffer.alloc(8 * 1024, 0x45));
+    serverSock2.write(Buffer.alloc(8 * 1024, 0x45));
     await vi.waitFor(() => expect(dataBytesFor(52)).toBe(32 * 1024));
     expect(sock2.isPaused()).toBe(true);
 

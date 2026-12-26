@@ -37384,7 +37384,10 @@ done
                     self.max_active.fetch_max(cur, std::sync::atomic::Ordering::SeqCst);
                     let call_idx = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let outcome = if call_idx == 0 {
-                        let script = format!("echo $$ > \"{}\"; sleep 30", self.pid_file.display());
+                        let script = format!(
+                            "tmp=\"{pid}.tmp\"; echo $$ > \"$tmp\" && mv \"$tmp\" \"{pid}\"; exec sleep 30",
+                            pid = self.pid_file.display()
+                        );
                         let res = crate::remote_desktop::ipc::run_unix_one_shot_command(
                             std::ffi::OsStr::new("sh"),
                             &[std::ffi::OsString::from("-c"), std::ffi::OsString::from(script)],
@@ -37433,15 +37436,19 @@ done
                 .await
         });
 
-        // Wait until child pid is written so we know subprocess is alive & holding mutex
-        for _ in 0..100 {
-            if pid_file.exists() {
-                break;
+        // Wait until child pid is atomically written and parses to a valid pid_t
+        let pid_deadline = Instant::now() + Duration::from_secs(5);
+        let child_pid: libc::pid_t = loop {
+            if let Ok(pid_str) = std::fs::read_to_string(&pid_file) {
+                if let Ok(pid) = pid_str.trim().parse::<libc::pid_t>() {
+                    break pid;
+                }
+            }
+            if Instant::now() >= pid_deadline {
+                panic!("timed out waiting for valid child pid in {}", pid_file.display());
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        let pid_str = std::fs::read_to_string(&pid_file).expect("child pid should exist");
-        let child_pid: libc::pid_t = pid_str.trim().parse().unwrap();
+        };
 
         // Spawn 2nd caller while 1st holds mutex; it must wait until 1st cancels + reaps child
         let m2 = Arc::clone(&mgr);
