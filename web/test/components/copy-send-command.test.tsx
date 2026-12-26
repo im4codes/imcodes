@@ -475,4 +475,260 @@ describe('copy send command menu integration', () => {
     );
     expect(onErrorToast).toHaveBeenCalledWith('Failed to copy command');
   });
+
+  it('re-evaluates copy-send-command permission live when an open menu target downgrades or vanishes', () => {
+    const ownSession: SessionInfo = {
+      name: 'deck_live_brain',
+      project: 'live',
+      role: 'brain',
+      label: 'Live Tab',
+      agentType: 'codex-sdk',
+      state: 'idle',
+    };
+    const viewerSession: SessionInfo = {
+      ...ownSession,
+      sharedState: { targetKind: 'main', effectiveRole: 'viewer', status: 'active' },
+    };
+
+    // 1. Regular SessionTabs context menu: open while owner, downgrade to viewer, then remove
+    const view = render(
+      <SessionTabs
+        sessions={[ownSession]}
+        activeSession="deck_live_brain"
+        sessionsLoaded
+        onSelect={vi.fn()}
+        onStopProject={vi.fn()}
+        onRestartProject={vi.fn()}
+        pinned={new Set()}
+        setPinnedArr={vi.fn()}
+      />,
+    );
+    fireEvent.contextMenu(screen.getByRole('tab', { name: /Live Tab/i }));
+    expect(document.querySelector('[data-testid="tab-ctx-copy-send-command"]')).not.toBeNull();
+
+    view.rerender(
+      <SessionTabs
+        sessions={[viewerSession]}
+        activeSession="deck_live_brain"
+        sessionsLoaded
+        onSelect={vi.fn()}
+        onStopProject={vi.fn()}
+        onRestartProject={vi.fn()}
+        pinned={new Set()}
+        setPinnedArr={vi.fn()}
+      />,
+    );
+    expect(document.querySelector('.tab-context-menu')).not.toBeNull();
+    expect(document.querySelector('[data-testid="tab-ctx-copy-send-command"]')).toBeNull();
+
+    view.rerender(
+      <SessionTabs
+        sessions={[]}
+        activeSession={null}
+        sessionsLoaded
+        onSelect={vi.fn()}
+        onStopProject={vi.fn()}
+        onRestartProject={vi.fn()}
+        pinned={new Set()}
+        setPinnedArr={vi.fn()}
+      />,
+    );
+    expect(document.querySelector('.tab-context-menu')).toBeNull();
+    view.unmount();
+
+    // 2. Aggregated workspace live tab context menu: open while owner, downgrade to viewer, then remove
+    const aggTabOwn: ResolvedWorkspaceAggregateTab = {
+      tabId: 'srv-1::deck_live_brain',
+      serverId: 'srv-1',
+      serverName: 'Srv 1',
+      serverOnline: true,
+      sessionName: 'deck_live_brain',
+      displayLabel: 'Live Agg Tab',
+      project: 'live',
+      agentType: 'codex-sdk',
+      state: 'idle',
+      isSharedIn: false,
+      liveSession: ownSession,
+      serverMissing: false,
+      sessionMissing: false,
+    };
+    const aggTabViewer: ResolvedWorkspaceAggregateTab = {
+      ...aggTabOwn,
+      isSharedIn: true,
+      sharedState: viewerSession.sharedState,
+      liveSession: viewerSession,
+    };
+    const aggView = render(
+      <SessionTabs
+        sessions={[ownSession]}
+        activeSession="deck_live_brain"
+        sessionsLoaded
+        onSelect={vi.fn()}
+        onStopProject={vi.fn()}
+        onRestartProject={vi.fn()}
+        pinned={new Set()}
+        setPinnedArr={vi.fn()}
+        workspaceAggregateMode={{
+          tabs: [aggTabOwn],
+          activeServerId: 'srv-1',
+          onSelectTab: vi.fn(),
+          onReorder: vi.fn(),
+          onRemoveTab: vi.fn(),
+          onJumpToServer: vi.fn(),
+          onOpenPicker: vi.fn(),
+        }}
+      />,
+    );
+    fireEvent.contextMenu(screen.getByRole('tab', { name: /Live Agg Tab/i }));
+    expect(document.querySelector('[data-testid="tab-ctx-copy-send-command"]')).not.toBeNull();
+
+    aggView.rerender(
+      <SessionTabs
+        sessions={[viewerSession]}
+        activeSession="deck_live_brain"
+        sessionsLoaded
+        onSelect={vi.fn()}
+        onStopProject={vi.fn()}
+        onRestartProject={vi.fn()}
+        pinned={new Set()}
+        setPinnedArr={vi.fn()}
+        workspaceAggregateMode={{
+          tabs: [aggTabViewer],
+          activeServerId: 'srv-1',
+          onSelectTab: vi.fn(),
+          onReorder: vi.fn(),
+          onRemoveTab: vi.fn(),
+          onJumpToServer: vi.fn(),
+          onOpenPicker: vi.fn(),
+        }}
+      />,
+    );
+    expect(document.querySelector('.tab-context-menu')).not.toBeNull();
+    expect(document.querySelector('[data-testid="tab-ctx-copy-send-command"]')).toBeNull();
+
+    // Downgrade by removing liveSession / target vanishing closes menu
+    aggView.rerender(
+      <SessionTabs
+        sessions={[]}
+        activeSession={null}
+        sessionsLoaded
+        onSelect={vi.fn()}
+        onStopProject={vi.fn()}
+        onRestartProject={vi.fn()}
+        pinned={new Set()}
+        setPinnedArr={vi.fn()}
+        workspaceAggregateMode={{
+          tabs: [],
+          activeServerId: 'srv-1',
+          onSelectTab: vi.fn(),
+          onReorder: vi.fn(),
+          onRemoveTab: vi.fn(),
+          onJumpToServer: vi.fn(),
+          onOpenPicker: vi.fn(),
+        }}
+      />,
+    );
+    expect(document.querySelector('.tab-context-menu')).toBeNull();
+    aggView.unmount();
+
+    // 3. Outgoing share flipped to incoming viewer while open in aggregated branch
+    const outgoingSession: SessionInfo = {
+      ...ownSession,
+      sharedState: { targetKind: 'main', effectiveRole: 'viewer', status: 'active', outgoing: true },
+    };
+    const aggTabOutgoing: ResolvedWorkspaceAggregateTab = {
+      ...aggTabOwn,
+      liveSession: outgoingSession,
+      sharedState: outgoingSession.sharedState,
+    };
+    const outgoingView = render(
+      <SessionTabs
+        sessions={[outgoingSession]}
+        activeSession="deck_live_brain"
+        sessionsLoaded
+        onSelect={vi.fn()}
+        onStopProject={vi.fn()}
+        onRestartProject={vi.fn()}
+        pinned={new Set()}
+        setPinnedArr={vi.fn()}
+        workspaceAggregateMode={{
+          tabs: [aggTabOutgoing],
+          activeServerId: 'srv-1',
+          onSelectTab: vi.fn(),
+          onReorder: vi.fn(),
+          onRemoveTab: vi.fn(),
+          onJumpToServer: vi.fn(),
+          onOpenPicker: vi.fn(),
+        }}
+      />,
+    );
+    fireEvent.contextMenu(screen.getByRole('tab', { name: /Live Agg Tab/i }));
+    expect(document.querySelector('[data-testid="tab-ctx-copy-send-command"]')).not.toBeNull();
+
+    outgoingView.rerender(
+      <SessionTabs
+        sessions={[viewerSession]}
+        activeSession="deck_live_brain"
+        sessionsLoaded
+        onSelect={vi.fn()}
+        onStopProject={vi.fn()}
+        onRestartProject={vi.fn()}
+        pinned={new Set()}
+        setPinnedArr={vi.fn()}
+        workspaceAggregateMode={{
+          tabs: [aggTabViewer],
+          activeServerId: 'srv-1',
+          onSelectTab: vi.fn(),
+          onReorder: vi.fn(),
+          onRemoveTab: vi.fn(),
+          onJumpToServer: vi.fn(),
+          onOpenPicker: vi.fn(),
+        }}
+      />,
+    );
+    expect(document.querySelector('[data-testid="tab-ctx-copy-send-command"]')).toBeNull();
+    outgoingView.unmount();
+
+    // 4. SubSessionBar context menu: open while owner, downgrade sharedSubSessionStates to viewer
+    const subLive = makeSub({ id: 'sub-live', sessionName: 'deck_sub_live_1', label: 'Live Sub' });
+    const subView = render(
+      <SubSessionBar
+        subSessions={[subLive]}
+        openIds={new Set()}
+        desktopLayout="horizontal"
+        collapsed
+        onOpen={vi.fn()}
+        onClose={vi.fn()}
+        onRestart={vi.fn()}
+        onRenameSubSession={vi.fn()}
+        ws={null}
+        connected
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+      />,
+    );
+    fireEvent.contextMenu(subView.container.querySelector('[data-sub-id="sub-live"]') as HTMLButtonElement);
+    expect(document.body.querySelector('[data-testid="subsession-context-copy-send-command"]')).not.toBeNull();
+
+    subView.rerender(
+      <SubSessionBar
+        subSessions={[subLive]}
+        sharedSubSessionStates={new Map([
+          ['sub-live', { targetKind: 'subsession' as const, effectiveRole: 'viewer' as const, status: 'active' as const }],
+        ])}
+        openIds={new Set()}
+        desktopLayout="horizontal"
+        collapsed
+        onOpen={vi.fn()}
+        onClose={vi.fn()}
+        onRestart={vi.fn()}
+        onRenameSubSession={vi.fn()}
+        ws={null}
+        connected
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+      />,
+    );
+    expect(document.body.querySelector('[data-testid="subsession-context-copy-send-command"]')).toBeNull();
+  });
 });

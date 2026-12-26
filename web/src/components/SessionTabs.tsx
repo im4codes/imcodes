@@ -86,8 +86,8 @@ interface Props {
 interface CtxMenu {
   x: number;
   y: number;
-  session: SessionInfo;
-  aggregateTab?: ResolvedWorkspaceAggregateTab;
+  sessionName: string;
+  aggregateTabId?: string;
 }
 
 interface RenderTabItem {
@@ -365,6 +365,19 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
 
   useEffect(() => {
     if (!ctx) return;
+    if (ctx.aggregateTabId) {
+      if (!workspaceAggregateMode || !workspaceAggregateMode.tabs.some((tab) => tab.tabId === ctx.aggregateTabId)) {
+        setCtx(null);
+      }
+      return;
+    }
+    if (!sessions.some((s) => s.name === ctx.sessionName)) {
+      setCtx(null);
+    }
+  }, [ctx, sessions, workspaceAggregateMode]);
+
+  useEffect(() => {
+    if (!ctx) return;
     const handler = (e: MouseEvent) => {
       if (menuRef.current && !menuRef.current.contains(e.target as Node)) setCtx(null);
     };
@@ -570,7 +583,7 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
   };
 
   const openCtxAt = useCallback((x: number, y: number, item: RenderTabItem) => {
-    setCtx({ x, y, session: item.session, aggregateTab: item.aggregateTab });
+    setCtx({ x, y, sessionName: item.session.name, aggregateTabId: item.aggregateTab?.tabId });
   }, []);
 
   const openCtx = useCallback((e: MouseEvent, item: RenderTabItem) => {
@@ -1348,20 +1361,35 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
       )}
 
       {ctx && (() => {
-        const ctxAgg = ctx.aggregateTab;
-        if (ctxAgg && workspaceAggregateMode) {
+        if (ctx.aggregateTabId) {
+          if (!workspaceAggregateMode) return null;
+          const ctxAgg = workspaceAggregateMode.tabs.find((tab) => tab.tabId === ctx.aggregateTabId) ?? null;
+          if (!ctxAgg) return null;
+          const ctxSession = ctxAgg.liveSession ?? null;
           const isLiveActiveServer = Boolean(
-            ctxAgg.liveSession
+            ctxSession
             && workspaceAggregateMode.activeServerId === ctxAgg.serverId
             && !ctxAgg.serverMissing
             && !ctxAgg.sessionMissing,
           );
-          const projectHasPinned = isLiveActiveServer && sessions.some((s) => s.project === ctx.session.project && pinned.has(s.name));
-          const canCloneSession = isLiveActiveServer
-            && ctx.session.role === 'brain'
-            && !ctx.session.name.startsWith('deck_sub_')
-            && ctx.session.userCreated !== false
-            && (!canCloneSessionProp || canCloneSessionProp(ctx.session));
+          const projectHasPinned = Boolean(
+            isLiveActiveServer
+            && ctxSession
+            && sessions.some((s) => s.project === ctxSession.project && pinned.has(s.name)),
+          );
+          const canCloneSession = Boolean(
+            isLiveActiveServer
+            && ctxSession
+            && ctxSession.role === 'brain'
+            && !ctxSession.name.startsWith('deck_sub_')
+            && ctxSession.userCreated !== false
+            && (!canCloneSessionProp || canCloneSessionProp(ctxSession)),
+          );
+          const canCopySendCommand = Boolean(
+            isLiveActiveServer
+            && ctxSession?.name?.trim()
+            && canSharedActorManageServer(ctxSession.sharedState),
+          );
           return (
             <div ref={menuRef} class="tab-context-menu" style={{ left: menuX, top: menuY }}>
               <button
@@ -1388,39 +1416,39 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
                   <span class="session-action-menu-label">{t('workspace.jump_to_server')}</span>
                 </button>
               )}
-              {isLiveActiveServer && (
+              {isLiveActiveServer && ctxSession && (
                 <>
                   <div class="menu-divider" />
-                  <button class="menu-item session-action-menu-item" onClick={() => { onRestartProject(ctx.session.project); setCtx(null); }}>
+                  <button class="menu-item session-action-menu-item" onClick={() => { onRestartProject(ctxSession.project); setCtx(null); }}>
                     <SessionActionMenuIcon kind="restart" />
                     <span class="session-action-menu-label">{t('session.restart_plain', 'Restart')}</span>
                   </button>
-                  <button class="menu-item session-action-menu-item" onClick={() => { onRestartProject(ctx.session.project, true); setCtx(null); }}>
+                  <button class="menu-item session-action-menu-item" onClick={() => { onRestartProject(ctxSession.project, true); setCtx(null); }}>
                     <SessionActionMenuIcon kind="new" />
                     <span class="session-action-menu-label">{t('session.start_fresh', 'Start fresh')}</span>
                   </button>
-                  <button class="menu-item session-action-menu-item" onClick={() => startRename(ctx.session, ctxAgg.tabId)}>
+                  <button class="menu-item session-action-menu-item" onClick={() => startRename(ctxSession, ctxAgg.tabId)}>
                     <SessionActionMenuIcon kind="rename" />
                     <span class="session-action-menu-label">{t('session.rename_plain', 'Rename')}</span>
                   </button>
                   {onOpenSessionSettings && (
-                    <button class="menu-item session-action-menu-item" onClick={() => { onOpenSessionSettings(ctx.session); setCtx(null); }}>
+                    <button class="menu-item session-action-menu-item" onClick={() => { onOpenSessionSettings(ctxSession); setCtx(null); }}>
                       <SessionActionMenuIcon kind="settings" />
                       <span class="session-action-menu-label">{t('session.settings', 'Settings')}</span>
                     </button>
                   )}
                   {onCloneSession && canCloneSession && (
-                    <button class="menu-item session-action-menu-item" onClick={() => { onCloneSession(ctx.session); setCtx(null); }}>
+                    <button class="menu-item session-action-menu-item" onClick={() => { onCloneSession(ctxSession); setCtx(null); }}>
                       <SessionActionMenuIcon kind="clone" />
                       <span class="session-action-menu-label">{t('session.clone.menu', 'Copy session')}</span>
                     </button>
                   )}
-                  {Boolean(ctx.session.name?.trim()) && canSharedActorManageServer(ctx.session.sharedState) && (
+                  {canCopySendCommand && (
                     <button
                       class="menu-item session-action-menu-item"
                       data-testid="tab-ctx-copy-send-command"
                       onClick={() => {
-                        const command = formatImcodesSendCommand(ctx.session.name);
+                        const command = formatImcodesSendCommand(ctxSession.name);
                         setCtx(null);
                         if (!command) return;
                         copyToClipboard(
@@ -1435,7 +1463,7 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
                     </button>
                   )}
                   {onShareSession && (
-                    <button class="menu-item session-action-menu-item" onClick={() => { onShareSession(ctx.session); setCtx(null); }}>
+                    <button class="menu-item session-action-menu-item" onClick={() => { onShareSession(ctxSession); setCtx(null); }}>
                       <SessionActionMenuIcon kind="share" />
                       <span class="session-action-menu-label">{t('share.menu.shareTab')}</span>
                     </button>
@@ -1449,7 +1477,7 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
                         title={projectHasPinned ? t('session.unpin_to_stop') : undefined}
                         onClick={() => {
                           if (projectHasPinned) return;
-                          setStopConfirmProject(ctx.session.project);
+                          setStopConfirmProject(ctxSession.project);
                           setStopConfirmLevel(0);
                           setCtx(null);
                         }}
@@ -1464,41 +1492,47 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
             </div>
           );
         }
+        const ctxSession = sessions.find((s) => s.name === ctx.sessionName) ?? null;
+        if (!ctxSession) return null;
         // Pinned tabs can't be stopped — user must unpin first. Check both the
         // right-clicked session and any sibling sessions of the same project,
         // since `Stop` terminates the whole project (all its tmux processes).
-        const projectHasPinned = sessions.some((s) => s.project === ctx.session.project && pinned.has(s.name));
-        const canCloneSession = ctx.session.role === 'brain'
-          && !ctx.session.name.startsWith('deck_sub_')
-          && ctx.session.userCreated !== false
-          && (!canCloneSessionProp || canCloneSessionProp(ctx.session));
+        const projectHasPinned = sessions.some((s) => s.project === ctxSession.project && pinned.has(s.name));
+        const canCloneSession = ctxSession.role === 'brain'
+          && !ctxSession.name.startsWith('deck_sub_')
+          && ctxSession.userCreated !== false
+          && (!canCloneSessionProp || canCloneSessionProp(ctxSession));
         const inWorkspaceAggregate = Boolean(
           workspaceAggregateServerId
-          && hasWorkspaceAggregateItem(workspaceAggregateItems ?? [], workspaceAggregateServerId, ctx.session.name),
+          && hasWorkspaceAggregateItem(workspaceAggregateItems ?? [], workspaceAggregateServerId, ctxSession.name),
         );
         const canToggleWorkspaceAggregate = Boolean(
           onToggleWorkspaceAggregate
           && workspaceAggregateServerId
-          && !ctx.session.name.startsWith('deck_sub_'),
+          && !ctxSession.name.startsWith('deck_sub_'),
+        );
+        const canCopySendCommand = Boolean(
+          ctxSession.name?.trim()
+          && canSharedActorManageServer(ctxSession.sharedState),
         );
         return (
         <div ref={menuRef} class="tab-context-menu" style={{ left: menuX, top: menuY }}>
-          <button class="menu-item session-action-menu-item" onClick={() => togglePin(ctx.session.name)}>
-            <SessionActionMenuIcon kind={pinned.has(ctx.session.name) ? 'unpin' : 'pin'} />
-            <span class="session-action-menu-label">{pinned.has(ctx.session.name) ? t('session.unpin_plain', 'Unpin') : t('session.pin_plain', 'Pin')}</span>
+          <button class="menu-item session-action-menu-item" onClick={() => togglePin(ctxSession.name)}>
+            <SessionActionMenuIcon kind={pinned.has(ctxSession.name) ? 'unpin' : 'pin'} />
+            <span class="session-action-menu-label">{pinned.has(ctxSession.name) ? t('session.unpin_plain', 'Unpin') : t('session.pin_plain', 'Pin')}</span>
           </button>
           {canToggleWorkspaceAggregate && (
             <button
               class="menu-item session-action-menu-item"
-              data-testid={`tab-ctx-workspace-toggle-${ctx.session.name}`}
+              data-testid={`tab-ctx-workspace-toggle-${ctxSession.name}`}
               onClick={() => {
                 onToggleWorkspaceAggregate!({
                   serverId: workspaceAggregateServerId!,
                   serverName: workspaceAggregateServerName ?? undefined,
-                  sessionName: ctx.session.name,
-                  label: ctx.session.label ?? undefined,
-                  project: ctx.session.project,
-                  agentType: ctx.session.agentType,
+                  sessionName: ctxSession.name,
+                  label: ctxSession.label ?? undefined,
+                  project: ctxSession.project,
+                  agentType: ctxSession.agentType,
                 });
                 setCtx(null);
               }}
@@ -1510,36 +1544,36 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
             </button>
           )}
           <div class="menu-divider" />
-          <button class="menu-item session-action-menu-item" onClick={() => { onRestartProject(ctx.session.project); setCtx(null); }}>
+          <button class="menu-item session-action-menu-item" onClick={() => { onRestartProject(ctxSession.project); setCtx(null); }}>
             <SessionActionMenuIcon kind="restart" />
             <span class="session-action-menu-label">{t('session.restart_plain', 'Restart')}</span>
           </button>
-          <button class="menu-item session-action-menu-item" onClick={() => { onRestartProject(ctx.session.project, true); setCtx(null); }}>
+          <button class="menu-item session-action-menu-item" onClick={() => { onRestartProject(ctxSession.project, true); setCtx(null); }}>
             <SessionActionMenuIcon kind="new" />
             <span class="session-action-menu-label">{t('session.start_fresh', 'Start fresh')}</span>
           </button>
-          <button class="menu-item session-action-menu-item" onClick={() => startRename(ctx.session)}>
+          <button class="menu-item session-action-menu-item" onClick={() => startRename(ctxSession)}>
             <SessionActionMenuIcon kind="rename" />
             <span class="session-action-menu-label">{t('session.rename_plain', 'Rename')}</span>
           </button>
           {onOpenSessionSettings && (
-            <button class="menu-item session-action-menu-item" onClick={() => { onOpenSessionSettings(ctx.session); setCtx(null); }}>
+            <button class="menu-item session-action-menu-item" onClick={() => { onOpenSessionSettings(ctxSession); setCtx(null); }}>
               <SessionActionMenuIcon kind="settings" />
               <span class="session-action-menu-label">{t('session.settings', 'Settings')}</span>
             </button>
           )}
           {onCloneSession && canCloneSession && (
-            <button class="menu-item session-action-menu-item" onClick={() => { onCloneSession(ctx.session); setCtx(null); }}>
+            <button class="menu-item session-action-menu-item" onClick={() => { onCloneSession(ctxSession); setCtx(null); }}>
               <SessionActionMenuIcon kind="clone" />
               <span class="session-action-menu-label">{t('session.clone.menu', 'Copy session')}</span>
             </button>
           )}
-          {Boolean(ctx.session.name?.trim()) && canSharedActorManageServer(ctx.session.sharedState) && (
+          {canCopySendCommand && (
             <button
               class="menu-item session-action-menu-item"
               data-testid="tab-ctx-copy-send-command"
               onClick={() => {
-                const command = formatImcodesSendCommand(ctx.session.name);
+                const command = formatImcodesSendCommand(ctxSession.name);
                 setCtx(null);
                 if (!command) return;
                 copyToClipboard(
@@ -1554,7 +1588,7 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
             </button>
           )}
           {onShareSession && (
-            <button class="menu-item session-action-menu-item" onClick={() => { onShareSession(ctx.session); setCtx(null); }}>
+            <button class="menu-item session-action-menu-item" onClick={() => { onShareSession(ctxSession); setCtx(null); }}>
               <SessionActionMenuIcon kind="share" />
               <span class="session-action-menu-label">{t('share.menu.shareTab')}</span>
             </button>
@@ -1568,7 +1602,7 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
                 title={projectHasPinned ? t('session.unpin_to_stop') : undefined}
                 onClick={() => {
                   if (projectHasPinned) return;
-                  setStopConfirmProject(ctx.session.project);
+                  setStopConfirmProject(ctxSession.project);
                   setStopConfirmLevel(0);
                   setCtx(null);
                 }}
