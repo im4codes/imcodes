@@ -2696,4 +2696,125 @@ describe('SessionTabs', () => {
     view.unmount();
     setMobileSwipePreviewTab(null, false);
   });
+
+  it('aborts in-flight preview smooth scroll on frame-0 cancel and retarget-to-visible, keeps data-swipe-preview across status rerenders, and skips stale scroll snap on commit', () => {
+    const sessions = makeSessions([
+      { name: 'sess_a', project: 'alpha', label: 'alpha', state: 'idle' },
+      { name: 'sess_b', project: 'beta', label: 'beta', state: 'idle' },
+      { name: 'sess_c', project: 'gamma', label: 'gamma', state: 'idle' },
+    ]);
+
+    const view = render(
+      <SessionTabs
+        sessions={sessions}
+        activeSession="sess_a"
+        connected={true}
+        pinned={new Set()}
+        setPinnedArr={vi.fn()}
+        tabOrder={[]}
+        setTabOrder={vi.fn()}
+        onSelect={vi.fn()}
+        onNew={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const tabBar = view.container.querySelector('.tab-bar') as HTMLDivElement;
+    const tabB = screen.getByRole('tab', { name: /beta/i });
+    const tabC = screen.getByRole('tab', { name: /gamma/i });
+    Object.defineProperty(tabBar, 'clientWidth', { configurable: true, value: 200 });
+    Object.defineProperty(tabBar, 'scrollWidth', { configurable: true, value: 800 });
+    tabBar.scrollLeft = 0;
+
+    // Simulate Chromium native smooth scroll that has NOT moved scrollLeft yet on frame 0
+    const scrollToSpy = vi.fn(({ left, behavior }: { left: number; behavior?: ScrollBehavior }) => {
+      if (behavior === 'instant') tabBar.scrollLeft = left;
+    });
+    tabBar.scrollTo = scrollToSpy as unknown as typeof tabBar.scrollTo;
+    const barRectSpy = vi.spyOn(tabBar, 'getBoundingClientRect').mockReturnValue({
+      left: 0, right: 200, top: 0, bottom: 44, width: 200, height: 44, x: 0, y: 0, toJSON: () => ({}),
+    } as DOMRect);
+    vi.spyOn(tabB, 'getBoundingClientRect').mockReturnValue({
+      left: 40, right: 120, top: 0, bottom: 44, width: 80, height: 44, x: 40, y: 0, toJSON: () => ({}),
+    } as DOMRect);
+    vi.spyOn(tabC, 'getBoundingClientRect').mockReturnValue({
+      left: 520, right: 620, top: 0, bottom: 44, width: 100, height: 44, x: 520, y: 0, toJSON: () => ({}),
+    } as DOMRect);
+
+    // 1. Frame-0 cancel after smooth scroll started must send behavior: 'instant' to kill queued animation
+    act(() => {
+      setMobileSwipePreviewTab('sess_c', false);
+    });
+    expect(scrollToSpy).toHaveBeenLastCalledWith({ left: 470, behavior: 'smooth' });
+    act(() => {
+      setMobileSwipePreviewTab(null, false);
+    });
+    expect(scrollToSpy).toHaveBeenLastCalledWith({ left: 0, behavior: 'instant' });
+
+    // 2. Retarget from offscreen tab C to already-visible tab B stops prior smooth scroll
+    scrollToSpy.mockClear();
+    act(() => {
+      setMobileSwipePreviewTab('sess_c', false);
+    });
+    expect(scrollToSpy).toHaveBeenLastCalledWith({ left: 470, behavior: 'smooth' });
+    act(() => {
+      setMobileSwipePreviewTab('sess_b', true);
+    });
+    expect(scrollToSpy).toHaveBeenLastCalledWith({ left: 0, behavior: 'instant' });
+
+    // 3. Session state update rewrites className, but data-swipe-preview(-armed) remain intact without re-measure/re-scroll
+    barRectSpy.mockClear();
+    scrollToSpy.mockClear();
+    view.rerender(
+      <SessionTabs
+        sessions={makeSessions([
+          { name: 'sess_a', project: 'alpha', label: 'alpha', state: 'idle' },
+          { name: 'sess_b', project: 'beta', label: 'beta', state: 'busy' },
+          { name: 'sess_c', project: 'gamma', label: 'gamma', state: 'idle' },
+        ])}
+        activeSession="sess_a"
+        connected={true}
+        pinned={new Set()}
+        setPinnedArr={vi.fn()}
+        tabOrder={[]}
+        setTabOrder={vi.fn()}
+        onSelect={vi.fn()}
+        onNew={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+    expect(tabB.getAttribute('data-swipe-preview')).toBe('true');
+    expect(tabB.getAttribute('data-swipe-preview-armed')).toBe('true');
+    expect(barRectSpy).not.toHaveBeenCalled();
+    expect(scrollToSpy).not.toHaveBeenCalled();
+
+    // 4. Commit hold skips stale saved scroll snap when newly active tab is already visible
+    tabBar.scrollLeft = 40;
+    act(() => {
+      setMobileSwipePreviewTab(null, false, { committed: true });
+    });
+    vi.spyOn(tabB, 'getBoundingClientRect').mockReturnValue({
+      left: 30, right: 150, top: 0, bottom: 44, width: 120, height: 44, x: 30, y: 0, toJSON: () => ({}),
+    } as DOMRect);
+    view.rerender(
+      <SessionTabs
+        sessions={makeSessions([
+          { name: 'sess_a', project: 'alpha', label: 'alpha', state: 'idle' },
+          { name: 'sess_b', project: 'beta', label: 'beta', state: 'busy' },
+          { name: 'sess_c', project: 'gamma', label: 'gamma', state: 'idle' },
+        ])}
+        activeSession="sess_b"
+        connected={true}
+        pinned={new Set()}
+        setPinnedArr={vi.fn()}
+        tabOrder={[]}
+        setTabOrder={vi.fn()}
+        onSelect={vi.fn()}
+        onNew={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+    expect(tabBar.scrollLeft).toBe(40);
+    view.unmount();
+  });
 });

@@ -73,10 +73,9 @@ export function resolveMobileSwipePreviewTarget(
   }
 
   if (progress.mode === 'direct_horizontal') {
+    if (!progress.direction) return { tabKey: null, armed: false };
     const directAction = progress.swipeAction
-      ?? (progress.action === 'tabNext' || progress.action === 'tabPrev'
-        ? progress.action
-        : (progress.dx < 0 ? 'tabNext' : (progress.dx > 0 ? 'tabPrev' : null)));
+      ?? (progress.action === 'tabNext' || progress.action === 'tabPrev' ? progress.action : null);
     if (!directAction) return { tabKey: null, armed: false };
     const dir: 'left' | 'right' = directAction === 'tabNext' ? 'right' : 'left';
     const entry = targets[dir][0];

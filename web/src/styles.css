@@ -33285,13 +33285,32 @@ button.quick-agent-delegation-preset.active {
 }
 
 .mobile-swipe-edge-label {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 3px;
   min-width: 0;
+  max-width: 100%;
   overflow: hidden;
-  text-overflow: ellipsis;
   white-space: nowrap;
   font-size: 12px;
   font-weight: 600;
   letter-spacing: 0.01em;
+}
+
+.mobile-swipe-hud-target-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mobile-swipe-hud-target-server {
+  flex: 0 0 auto;
+  max-width: 48%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .mobile-swipe-edge-indicator.is-armed .mobile-swipe-edge-label {
@@ -33739,7 +33758,9 @@ button.quick-agent-delegation-preset.active {
 }
 
 .mobile-swipe-hud-dir-target {
-  display: block;
+  display: flex;
+  align-items: baseline;
+  gap: 3px;
   flex: 1 1 auto;
   min-width: 0;
   width: 100%;
@@ -33752,7 +33773,6 @@ button.quick-agent-delegation-preset.active {
   color: rgba(248, 250, 252, 0.96);
   white-space: nowrap;
   overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 .mobile-swipe-hud-dir-target.is-selected {
@@ -42724,28 +42744,28 @@ html .layout .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn[a
   border-color: rgba(196, 181, 253, 0.90);
 }
 
-.layout .tab.tab-swipe-preview,
-.layout.layout-mobile .tab.tab-swipe-preview,
-.layout .tab.brain.tab-swipe-preview,
-.layout.layout-mobile .tab.brain.tab-swipe-preview,
-.layout .tab.tab-swipe-preview:not(.incognito),
-.layout.layout-mobile .tab.tab-swipe-preview:not(.incognito),
-.layout .tab.brain.tab-swipe-preview:not(.incognito),
-.layout.layout-mobile .tab.brain.tab-swipe-preview:not(.incognito) {
+.layout .tab[data-swipe-preview="true"],
+.layout.layout-mobile .tab[data-swipe-preview="true"],
+.layout .tab.brain[data-swipe-preview="true"],
+.layout.layout-mobile .tab.brain[data-swipe-preview="true"],
+.layout .tab[data-swipe-preview="true"]:not(.incognito),
+.layout.layout-mobile .tab[data-swipe-preview="true"]:not(.incognito),
+.layout .tab.brain[data-swipe-preview="true"]:not(.incognito),
+.layout.layout-mobile .tab.brain[data-swipe-preview="true"]:not(.incognito) {
   color: #ecfdf5;
   border-color: rgba(52, 211, 153, 0.72);
   background: linear-gradient(180deg, rgba(16, 185, 129, 0.22) 0%, rgba(6, 78, 59, 0.34) 100%);
   box-shadow: inset 0 1px 0 rgba(167, 243, 208, 0.42), 0 0 10px rgba(16, 185, 129, 0.28);
 }
 
-.layout .tab.tab-swipe-preview-armed,
-.layout.layout-mobile .tab.tab-swipe-preview-armed,
-.layout .tab.brain.tab-swipe-preview-armed,
-.layout.layout-mobile .tab.brain.tab-swipe-preview-armed,
-.layout .tab.tab-swipe-preview-armed:not(.incognito),
-.layout.layout-mobile .tab.tab-swipe-preview-armed:not(.incognito),
-.layout .tab.brain.tab-swipe-preview-armed:not(.incognito),
-.layout.layout-mobile .tab.brain.tab-swipe-preview-armed:not(.incognito) {
+.layout .tab[data-swipe-preview-armed="true"],
+.layout.layout-mobile .tab[data-swipe-preview-armed="true"],
+.layout .tab.brain[data-swipe-preview-armed="true"],
+.layout.layout-mobile .tab.brain[data-swipe-preview-armed="true"],
+.layout .tab[data-swipe-preview-armed="true"]:not(.incognito),
+.layout.layout-mobile .tab[data-swipe-preview-armed="true"]:not(.incognito),
+.layout .tab.brain[data-swipe-preview-armed="true"]:not(.incognito),
+.layout.layout-mobile .tab.brain[data-swipe-preview-armed="true"]:not(.incognito) {
   color: #ffffff;
   border-color: rgba(52, 211, 153, 0.98);
   background: linear-gradient(180deg, rgba(16, 185, 129, 0.38) 0%, rgba(4, 120, 87, 0.46) 100%);

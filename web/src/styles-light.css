@@ -1041,17 +1041,17 @@ html[data-theme="light"] .layout.layout-mobile .tab-bar.is-workspace-aggregate .
   color: #334155;
 }
 
-html[data-theme="light"] .tab.tab-swipe-preview,
-html[data-theme="light"] .layout .tab.tab-swipe-preview,
-html[data-theme="light"] .layout.layout-mobile .tab.tab-swipe-preview,
-html[data-theme="light"] .layout .tab.brain.tab-swipe-preview,
-html[data-theme="light"] .layout.layout-mobile .tab.brain.tab-swipe-preview,
-html[data-theme="light"] .layout .tab.tab-swipe-preview:not(.incognito),
-html[data-theme="light"] .layout.layout-mobile .tab.tab-swipe-preview:not(.incognito),
-html[data-theme="light"] .layout .tab.brain.tab-swipe-preview:not(.incognito),
-html[data-theme="light"] .layout.layout-mobile .tab.brain.tab-swipe-preview:not(.incognito),
-html[data-theme="light"] .layout .tab-bar.is-workspace-aggregate .tab.tab-swipe-preview,
-html[data-theme="light"] .layout.layout-mobile .tab-bar.is-workspace-aggregate .tab.tab-swipe-preview {
+html[data-theme="light"] .tab[data-swipe-preview="true"],
+html[data-theme="light"] .layout .tab[data-swipe-preview="true"],
+html[data-theme="light"] .layout.layout-mobile .tab[data-swipe-preview="true"],
+html[data-theme="light"] .layout .tab.brain[data-swipe-preview="true"],
+html[data-theme="light"] .layout.layout-mobile .tab.brain[data-swipe-preview="true"],
+html[data-theme="light"] .layout .tab[data-swipe-preview="true"]:not(.incognito),
+html[data-theme="light"] .layout.layout-mobile .tab[data-swipe-preview="true"]:not(.incognito),
+html[data-theme="light"] .layout .tab.brain[data-swipe-preview="true"]:not(.incognito),
+html[data-theme="light"] .layout.layout-mobile .tab.brain[data-swipe-preview="true"]:not(.incognito),
+html[data-theme="light"] .layout .tab-bar.is-workspace-aggregate .tab[data-swipe-preview="true"],
+html[data-theme="light"] .layout.layout-mobile .tab-bar.is-workspace-aggregate .tab[data-swipe-preview="true"] {
   color: #064e3b;
   border-color: rgba(5, 150, 105, 0.68);
   background-color: #ecfdf5;
@@ -1059,17 +1059,17 @@ html[data-theme="light"] .layout.layout-mobile .tab-bar.is-workspace-aggregate .
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.72), 0 1px 6px rgba(5, 150, 105, 0.22);
 }
 
-html[data-theme="light"] .tab.tab-swipe-preview-armed,
-html[data-theme="light"] .layout .tab.tab-swipe-preview-armed,
-html[data-theme="light"] .layout.layout-mobile .tab.tab-swipe-preview-armed,
-html[data-theme="light"] .layout .tab.brain.tab-swipe-preview-armed,
-html[data-theme="light"] .layout.layout-mobile .tab.brain.tab-swipe-preview-armed,
-html[data-theme="light"] .layout .tab.tab-swipe-preview-armed:not(.incognito),
-html[data-theme="light"] .layout.layout-mobile .tab.tab-swipe-preview-armed:not(.incognito),
-html[data-theme="light"] .layout .tab.brain.tab-swipe-preview-armed:not(.incognito),
-html[data-theme="light"] .layout.layout-mobile .tab.brain.tab-swipe-preview-armed:not(.incognito),
-html[data-theme="light"] .layout .tab-bar.is-workspace-aggregate .tab.tab-swipe-preview-armed,
-html[data-theme="light"] .layout.layout-mobile .tab-bar.is-workspace-aggregate .tab.tab-swipe-preview-armed {
+html[data-theme="light"] .tab[data-swipe-preview-armed="true"],
+html[data-theme="light"] .layout .tab[data-swipe-preview-armed="true"],
+html[data-theme="light"] .layout.layout-mobile .tab[data-swipe-preview-armed="true"],
+html[data-theme="light"] .layout .tab.brain[data-swipe-preview-armed="true"],
+html[data-theme="light"] .layout.layout-mobile .tab.brain[data-swipe-preview-armed="true"],
+html[data-theme="light"] .layout .tab[data-swipe-preview-armed="true"]:not(.incognito),
+html[data-theme="light"] .layout.layout-mobile .tab[data-swipe-preview-armed="true"]:not(.incognito),
+html[data-theme="light"] .layout .tab.brain[data-swipe-preview-armed="true"]:not(.incognito),
+html[data-theme="light"] .layout.layout-mobile .tab.brain[data-swipe-preview-armed="true"]:not(.incognito),
+html[data-theme="light"] .layout .tab-bar.is-workspace-aggregate .tab[data-swipe-preview-armed="true"],
+html[data-theme="light"] .layout.layout-mobile .tab-bar.is-workspace-aggregate .tab[data-swipe-preview-armed="true"] {
   color: #022c22;
   border-color: rgba(4, 120, 87, 0.94);
   background-color: #a7f3d0;

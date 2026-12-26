@@ -447,11 +447,13 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
   }, [renderItems]);
 
   const previewScrollRestoreUntilRef = useRef(0);
+  const previewCommitHoldUntilRef = useRef(0);
   const previewStateRef = useRef<{
     tabKey: string | null;
     savedScrollLeft: number | null;
     prevBtn: HTMLButtonElement | null;
-  }>({ tabKey: null, savedScrollLeft: null, prevBtn: null });
+    hasScrolled: boolean;
+  }>({ tabKey: null, savedScrollLeft: null, prevBtn: null, hasScrolled: false });
 
   useEffect(() => {
     const tabBar = tabBarRef.current;
@@ -504,15 +506,20 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
       }
     };
 
-    const scrollTabBarTo = (tabBar: HTMLDivElement, left: number) => {
+    const scrollTabBarTo = (tabBar: HTMLDivElement, left: number, behavior: ScrollBehavior = 'smooth'): boolean => {
       const maxScroll = Math.max(0, tabBar.scrollWidth - tabBar.clientWidth);
       const target = Math.max(0, Math.min(left, maxScroll));
-      if (Math.abs(target - tabBar.scrollLeft) <= 0.5) return;
+      if (behavior !== 'instant' && Math.abs(target - tabBar.scrollLeft) <= 0.5) return false;
       if (typeof tabBar.scrollTo === 'function') {
-        tabBar.scrollTo({ left: target, behavior: 'smooth' });
+        tabBar.scrollTo({ left: target, behavior });
       } else {
         tabBar.scrollLeft = target;
       }
+      return true;
+    };
+
+    const stopPreviewSmoothScroll = (tabBar: HTMLDivElement, targetLeft: number) => {
+      scrollTabBarTo(tabBar, targetLeft, 'instant');
     };
 
     const applyPreview = (preview: MobileSwipePreviewTabState) => {
@@ -523,19 +530,31 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
         state.tabKey = null;
         state.savedScrollLeft = null;
         state.prevBtn = null;
+        state.hasScrolled = false;
         return;
       }
 
       if (preview.tabKey === null) {
         clearBtnHighlight(state.prevBtn);
         clearStaleHighlights(tabBar);
-        if (!preview.committed && state.savedScrollLeft !== null) {
-          previewScrollRestoreUntilRef.current = Date.now() + 600;
-          scrollTabBarTo(tabBar, state.savedScrollLeft);
+        if (preview.committed) {
+          previewCommitHoldUntilRef.current = Date.now() + 600;
+        } else if (state.savedScrollLeft !== null) {
+          const target = state.savedScrollLeft;
+          const needsRestore = Math.abs(target - tabBar.scrollLeft) > 0.5;
+          if (needsRestore) {
+            previewScrollRestoreUntilRef.current = Date.now() + 600;
+            scrollTabBarTo(tabBar, target, 'smooth');
+          } else if (state.hasScrolled) {
+            // Abort any queued native smooth scroll even before frame 1 changed scrollLeft.
+            previewScrollRestoreUntilRef.current = Date.now() + 120;
+            stopPreviewSmoothScroll(tabBar, target);
+          }
         }
         state.tabKey = null;
         state.savedScrollLeft = null;
         state.prevBtn = null;
+        state.hasScrolled = false;
         return;
       }
 
@@ -574,7 +593,13 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
           // Never use Element.scrollIntoView(): on mobile it drags `.chat-main` / document sideways.
           const desiredCenter = tabBar.scrollLeft + (tabRect.left - barRect.left)
             - (barRect.width / 2 - tabRect.width / 2);
-          scrollTabBarTo(tabBar, desiredCenter);
+          if (scrollTabBarTo(tabBar, desiredCenter, 'smooth')) {
+            state.hasScrolled = true;
+          }
+        } else if (state.hasScrolled) {
+          // Replace any in-flight smooth scroll to an earlier offscreen tab so the newly visible target stays in view.
+          stopPreviewSmoothScroll(tabBar, tabBar.scrollLeft);
+          state.hasScrolled = false;
         }
       }
 
@@ -592,13 +617,17 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
       state.tabKey = null;
       state.savedScrollLeft = null;
       state.prevBtn = null;
+      state.hasScrolled = false;
     };
   }, []);
 
   useLayoutEffect(() => {
     if (!activeSession && !workspaceAggregateMode) return;
     const alignActiveTab = (tabBar: HTMLDivElement): boolean => {
-      const saved = scrollScopeKeyRef.current ? sharedTabBarScrollByScope.get(scrollScopeKeyRef.current) : undefined;
+      const skipSavedRestore = Date.now() < previewCommitHoldUntilRef.current;
+      const saved = !skipSavedRestore && scrollScopeKeyRef.current
+        ? sharedTabBarScrollByScope.get(scrollScopeKeyRef.current)
+        : undefined;
       if (saved !== undefined && saved > 0 && Math.abs(tabBar.scrollLeft - saved) > 0.5) {
         const maxSaved = Math.max(0, tabBar.scrollWidth - tabBar.clientWidth);
         if (maxSaved > 0) {
@@ -610,6 +639,16 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
       const tabRect = activeTab.getBoundingClientRect();
       const barRect = tabBar.getBoundingClientRect();
       if (barRect.width <= 0) return false;
+      // After a swipe preview commit, keep the scrolled-in position intact if the
+      // newly active tab is already inside the viewport instead of snapping abruptly.
+      if (skipSavedRestore) {
+        previewCommitHoldUntilRef.current = 0;
+        const edgePad = 12;
+        if (tabRect.left >= barRect.left + edgePad && tabRect.right <= barRect.right - edgePad) {
+          saveTabBarScrollLeft(scrollScopeKeyRef.current, tabBar);
+          return true;
+        }
+      }
       // User report (image: ce683be95d350b6cda6852eae74bb320.png — "怎么往左偏这么多!"):
       // Element.scrollIntoView() walks the entire ancestor scroll chain and
       // scrolls EVERY scrollable ancestor — which on mobile included

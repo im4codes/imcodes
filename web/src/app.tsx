@@ -23451,13 +23451,17 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         horizontalMaxSteps: 3,
       })[direction].length,
       onProgress: handleMobileGestureProgress,
+      onCommit: (trigger) => {
+        if (trigger.action === 'tabNext' || trigger.action === 'tabPrev') {
+          mobileSwipeHudRef.current?.commitPreviewTab();
+        }
+      },
       onAction: (action, step) => {
         const keycaps = getMobileNavigationGestureKeycaps(action, step);
         if (action === 'serverPrev' || action === 'serverNext') {
           navigateServerByStep(action === 'serverNext' ? step : -step, keycaps, 2);
           return;
         }
-        mobileSwipeHudRef.current?.commitPreviewTab();
         navigateTabByStep(action === 'tabNext' ? step : -step, keycaps, 2);
       },
     });

@@ -12,6 +12,7 @@ vi.mock('react-i18next', () => ({
 
 import {
   formatMobileSwipeSessionLabel,
+  splitMobileSwipeSessionLabel,
   MobileSwipeHud,
   MobileSwipeHudOverlay,
   resolveMobileSwipeTargets,
@@ -1391,7 +1392,41 @@ describe('Mobile swipe aggregate server labels & tab preview store', () => {
       });
     });
     expect(overlayView.getByTestId('mobile-swipe-edge-label').textContent).toBe('cd (mini)');
+    expect(overlayView.getByTestId('mobile-swipe-edge-label').querySelector('.mobile-swipe-hud-target-name')?.textContent).toBe('cd');
+    expect(overlayView.getByTestId('mobile-swipe-edge-label').querySelector('.mobile-swipe-hud-target-server')?.textContent).toBe('(mini)');
     expect(getMobileSwipePreviewTab()).toEqual({ tabKey: 's2::cd', armed: false, committed: false });
+
+    // direct_horizontal dead-zone (direction/action cleared, dx still non-zero) clears preview instead of falling back to dx
+    expect(resolveMobileSwipePreviewTarget({
+      dx: -12,
+      dy: 0,
+      direction: null,
+      action: null,
+      swipeAction: null,
+      mode: 'direct_horizontal',
+      distance: 0,
+      threshold: 109,
+      progress: 0,
+      armed: false,
+      step: 0,
+      maxSteps: 0,
+      horizontalMaxSteps: 1,
+      verticalMaxSteps: 1,
+    }, targets)).toEqual({ tabKey: null, armed: false });
+
+    // splitMobileSwipeSessionLabel handles serverName, deduplicated trailing suffix, and single-server labels
+    expect(splitMobileSwipeSessionLabel('very-long-session (mini)', 'mini')).toEqual({
+      name: 'very-long-session',
+      serverBadge: '(mini)',
+    });
+    expect(splitMobileSwipeSessionLabel('very-long-session', 'mini')).toEqual({
+      name: 'very-long-session',
+      serverBadge: '(mini)',
+    });
+    expect(splitMobileSwipeSessionLabel('solo-session', null)).toEqual({
+      name: 'solo-session',
+      serverBadge: null,
+    });
 
     // Ref fast-path update (armed: false -> true) still updates preview store
     act(() => {
@@ -1443,5 +1478,49 @@ describe('Mobile swipe aggregate server labels & tab preview store', () => {
     expect(getMobileSwipePreviewTab().tabKey).toBe('s2::cd');
     overlayView.unmount();
     expect(getMobileSwipePreviewTab()).toEqual({ tabKey: null, armed: false, committed: false });
+  });
+
+  it('invokes onCommit before onProgress(null) and onAction on confirmed touchend release', () => {
+    vi.useFakeTimers();
+    const pane = document.createElement('div');
+    pane.className = 'session-pane';
+    document.body.appendChild(pane);
+
+    const events: string[] = [];
+    const detach = attachMobileNavigationGestures({
+      isMobile: true,
+      longPressMs: 120,
+      viewportWidth: 390,
+      onCommit: (trigger) => events.push(`commit:${trigger.action}:${trigger.step}`),
+      onProgress: (p) => {
+        if (p === null) events.push('progress:null');
+      },
+      onAction: (action, step) => events.push(`action:${action}:${step}`),
+    });
+
+    try {
+      dispatchTouch(pane, 'touchstart', [{ identifier: 7, clientX: 240, clientY: 300, target: pane }]);
+      vi.advanceTimersByTime(140);
+      dispatchTouch(pane, 'touchmove', [{ identifier: 7, clientX: 110, clientY: 300, target: pane }]);
+      dispatchTouch(pane, 'touchend', [], [{ identifier: 7, clientX: 110, clientY: 300, target: pane }]);
+
+      expect(events).toEqual([
+        'commit:tabPrev:2',
+        'progress:null',
+        'action:tabPrev:2',
+      ]);
+
+      // Cancelled release must NOT invoke onCommit
+      events.length = 0;
+      dispatchTouch(pane, 'touchstart', [{ identifier: 8, clientX: 240, clientY: 300, target: pane }]);
+      vi.advanceTimersByTime(140);
+      dispatchTouch(pane, 'touchmove', [{ identifier: 8, clientX: 230, clientY: 300, target: pane }]);
+      dispatchTouch(pane, 'touchcancel', [], [{ identifier: 8, clientX: 230, clientY: 300, target: pane }]);
+      expect(events).toEqual(['progress:null']);
+    } finally {
+      detach();
+      pane.remove();
+      vi.useRealTimers();
+    }
   });
 });
