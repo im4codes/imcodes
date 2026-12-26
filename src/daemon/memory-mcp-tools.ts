@@ -8765,7 +8765,7 @@ const schemas = {
       CRON_COMPLETION_POLICY.UNTIL_COMPLETE,
     ]).optional(),
     preCheck: z.object({
-      script: z.string().describe('Shell/PowerShell health check command.'),
+      script: z.string().describe('Shell/PowerShell script (may call imcodes exec <nodeId> -- <cmd>).'),
       cwd: z.string().optional(),
       timeoutMs: z.number().int().min(1000).max(900000).optional().describe('1000..900000 (default 60000).'),
       asyncCallback: z.boolean().optional().describe('Exit 0 after launching; POST JSON result to $IMCODES_CRON_CALLBACK_URL with Bearer $IMCODES_CRON_CALLBACK_TOKEN.'),
@@ -8778,7 +8778,7 @@ const schemas = {
         outputContains: z.array(z.string()).optional(),
         outputRegex: z.string().optional(),
       }),
-    }).optional().describe('Prefer for polling/health checks: zero AI wakeups on OK; wakes only when triggerOn matches (owner-only; writes 512KB log to {{logFile}} on trigger).'),
+    }).optional().describe('Default for deterministic/structured tasks: 0 tokens on OK, wakes AI only on triggerOn anomaly (owner-only; 512KB log in {{logFile}} on trigger).'),
   }),
   [MEMORY_MCP_TOOL_NAMES.CRON_UPDATE_SELF]: z.object({
     id: z.string(),
@@ -8793,7 +8793,7 @@ const schemas = {
       CRON_COMPLETION_POLICY.UNTIL_COMPLETE,
     ]).optional(),
     force: z.boolean().optional().describe('For recurring→until_complete.'),
-    preCheck: z.record(z.string(), z.unknown()).nullable().optional().describe('Owner-only preCheck {script,cwd?,timeoutMs?:1000..900000,asyncCallback?,callbackTimeoutMs?:60000..86400000,triggerOn} or null to clear.'),
+    preCheck: z.record(z.string(), z.unknown()).nullable().optional().describe('Script-first {script,cwd?,timeoutMs?:1000..900000,asyncCallback?,callbackTimeoutMs?:60000..86400000,triggerOn} (owner-only) or null to clear.'),
   }),
   [MEMORY_MCP_TOOL_NAMES.CRON_CANCEL_SELF]: z.object({
     id: z.string().optional(),

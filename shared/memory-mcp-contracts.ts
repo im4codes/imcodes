@@ -633,7 +633,7 @@ const SEND_MESSAGE_INPUT_SCHEMA = objectSchema({
   },
 }, ['message']);
 
-const CRON_PRECHECK_GUIDE = 'Prefer preCheck when polling processes/logs/ports/files/builds so normal ticks suppress AI wakeups (zero tokens). Structure: { script, cwd?, timeoutMs?: 1000..900000 (default 60000), asyncCallback?: boolean, callbackTimeoutMs?: 60000..86400000 (default 7200000), triggerOn: { nonZeroExit?: true, exitCodes?: number[], timeout?: true, nonEmptyOutput?: false, outputContains?: string[], outputRegex?: string } }. Placeholders in message: {{exitCode}}, {{stdout}}, {{stderr}}, {{matchedRules}}, {{logFile}} (512KB full log saved on trigger). When asyncCallback=true, launcher exits 0 and background job later POSTs JSON {exitCode,timedOut,durationMs,stdout,stderr} to $IMCODES_CRON_CALLBACK_URL with header "Authorization: Bearer $IMCODES_CRON_CALLBACK_TOKEN". Owner-only.';
+const CRON_PRECHECK_GUIDE = 'Script-first default for deterministic/structured tasks (checks, sync, cleanup, API, or `imcodes exec <nodeId> -- <cmd>` on CLI-enabled nodes): exit 0 suppresses AI (0 tokens). { script, cwd?, timeoutMs?: 1000..900000 (default 60000), asyncCallback?: boolean, callbackTimeoutMs?: 60000..86400000 (default 7200000), triggerOn: { nonZeroExit?: true, exitCodes?: number[], timeout?: true, nonEmptyOutput?: false, outputContains?: string[], outputRegex?: string } }. Placeholders: {{exitCode}}, {{stdout}}, {{stderr}}, {{matchedRules}}, {{logFile}} (512KB on trigger). asyncCallback=true: launcher exits 0, job POSTs {exitCode,timedOut,durationMs,stdout,stderr} to $IMCODES_CRON_CALLBACK_URL with "Authorization: Bearer $IMCODES_CRON_CALLBACK_TOKEN". Owner-only.';
 
 const CRON_PRECHECK_INPUT_SCHEMA = objectSchema({
   script: stringSchema('Local shell (POSIX /bin/sh -lc) or PowerShell check command (owner-only).'),
@@ -1447,7 +1447,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.CRON_CREATE_SELF]: {
     name: MEMORY_MCP_TOOL_NAMES.CRON_CREATE_SELF,
-    description: `Preferred self-wakeup for current session; Identity is automatic. For health/process/log/port/file/build checks, prefer preCheck script gating so normal checks wake 0 AI turns (0 tokens) and never require replying SILENT — alert only on anomaly. Min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES}m (>=${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m default; <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m needs shortIntervalReason).`,
+    description: `Self-wakeup (auto identity). For deterministic/structured tasks (checks, sync, cleanup, fixed remote cmds via imcodes exec), prefer preCheck script-first: 0 tokens on OK, no SILENT needed, wake AI only on anomaly. Min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES}m (>=${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m default; <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m needs shortIntervalReason).`,
     inputSchema: objectSchema({
       cronExpr: stringSchema(`Cron expr (min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES}m; >=${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m keepalive default; <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m needs shortIntervalReason).`),
       shortIntervalReason: stringSchema(SHORT_INTERVAL_REASON_DESC),
@@ -1464,7 +1464,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.CRON_UPDATE_SELF]: {
     name: MEMORY_MCP_TOOL_NAMES.CRON_UPDATE_SELF,
-    description: 'Update self-wakeup by id (including preCheck script gating or null to clear preCheck; owner-only).',
+    description: 'Update self-wakeup by id (use preCheck script-first for deterministic tasks, or null to clear; owner-only).',
     inputSchema: objectSchema({
       id: stringSchema('Job id.'),
       cronExpr: stringSchema(`Cron expr (min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES}m; <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m needs shortIntervalReason).`),
@@ -1494,7 +1494,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.CRON_CREATE]: {
     name: MEMORY_MCP_TOOL_NAMES.CRON_CREATE,
-    description: `Schedule cross-session send (else for script pre-check waking only current session on anomaly, use cron_create_self + preCheck). Min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES} minutes; <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m needs shortIntervalReason.`,
+    description: `Schedule cross-session send (for deterministic tasks waking only self on anomaly, use cron_create_self + preCheck script-first). Min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES}m; <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m needs shortIntervalReason.`,
     inputSchema: objectSchema({
       name: stringSchema('Job name.'),
       cronExpr: stringSchema(`Cron expr (min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES} minutes; <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m needs shortIntervalReason).`),

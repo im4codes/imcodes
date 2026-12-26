@@ -1232,7 +1232,7 @@
     },
     {
       "name": "cron_create_self",
-      "description": "Preferred self-wakeup for current session; Identity is automatic. For health/process/log/port/file/build checks, prefer preCheck script gating so normal checks wake 0 AI turns (0 tokens) and never require replying SILENT — alert only on anomaly. Min 5m (>=20m default; <20m needs shortIntervalReason).",
+      "description": "Self-wakeup (auto identity). For deterministic/structured tasks (checks, sync, cleanup, fixed remote cmds via imcodes exec), prefer preCheck script-first: 0 tokens on OK, no SILENT needed, wake AI only on anomaly. Min 5m (>=20m default; <20m needs shortIntervalReason).",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -1270,12 +1270,12 @@
             ]
           },
           "preCheck": {
-            "description": "Prefer for polling/health checks: zero AI wakeups on OK; wakes only when triggerOn matches (owner-only; writes 512KB log to {{logFile}} on trigger).",
+            "description": "Default for deterministic/structured tasks: 0 tokens on OK, wakes AI only on triggerOn anomaly (owner-only; 512KB log in {{logFile}} on trigger).",
             "type": "object",
             "properties": {
               "script": {
                 "type": "string",
-                "description": "Shell/PowerShell health check command."
+                "description": "Shell/PowerShell script (may call imcodes exec <nodeId> -- <cmd>)."
               },
               "cwd": {
                 "type": "string"
@@ -1349,7 +1349,7 @@
     },
     {
       "name": "cron_update_self",
-      "description": "Update self-wakeup by id (including preCheck script gating or null to clear preCheck; owner-only).",
+      "description": "Update self-wakeup by id (use preCheck script-first for deterministic tasks, or null to clear; owner-only).",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -1393,7 +1393,7 @@
             "type": "boolean"
           },
           "preCheck": {
-            "description": "Owner-only preCheck {script,cwd?,timeoutMs?:1000..900000,asyncCallback?,callbackTimeoutMs?:60000..86400000,triggerOn} or null to clear.",
+            "description": "Script-first {script,cwd?,timeoutMs?:1000..900000,asyncCallback?,callbackTimeoutMs?:60000..86400000,triggerOn} (owner-only) or null to clear.",
             "anyOf": [
               {
                 "type": "object",
@@ -1445,7 +1445,7 @@
     },
     {
       "name": "cron_create",
-      "description": "Schedule cross-session send (else for script pre-check waking only current session on anomaly, use cron_create_self + preCheck). Min 5 minutes; <20m needs shortIntervalReason.",
+      "description": "Schedule cross-session send (for deterministic tasks waking only self on anomaly, use cron_create_self + preCheck script-first). Min 5m; <20m needs shortIntervalReason.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -4429,7 +4429,7 @@
     },
     {
       "name": "cron_create_self",
-      "description": "Preferred self-wakeup for current session; Identity is automatic. For health/process/log/port/file/build checks, prefer preCheck script gating so normal checks wake 0 AI turns (0 tokens) and never require replying SILENT — alert only on anomaly. Min 5m (>=20m default; <20m needs shortIntervalReason).",
+      "description": "Self-wakeup (auto identity). For deterministic/structured tasks (checks, sync, cleanup, fixed remote cmds via imcodes exec), prefer preCheck script-first: 0 tokens on OK, no SILENT needed, wake AI only on anomaly. Min 5m (>=20m default; <20m needs shortIntervalReason).",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -4467,12 +4467,12 @@
             ]
           },
           "preCheck": {
-            "description": "Prefer for polling/health checks: zero AI wakeups on OK; wakes only when triggerOn matches (owner-only; writes 512KB log to {{logFile}} on trigger).",
+            "description": "Default for deterministic/structured tasks: 0 tokens on OK, wakes AI only on triggerOn anomaly (owner-only; 512KB log in {{logFile}} on trigger).",
             "type": "object",
             "properties": {
               "script": {
                 "type": "string",
-                "description": "Shell/PowerShell health check command."
+                "description": "Shell/PowerShell script (may call imcodes exec <nodeId> -- <cmd>)."
               },
               "cwd": {
                 "type": "string"
@@ -4546,7 +4546,7 @@
     },
     {
       "name": "cron_update_self",
-      "description": "Update self-wakeup by id (including preCheck script gating or null to clear preCheck; owner-only).",
+      "description": "Update self-wakeup by id (use preCheck script-first for deterministic tasks, or null to clear; owner-only).",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -4590,7 +4590,7 @@
             "type": "boolean"
           },
           "preCheck": {
-            "description": "Owner-only preCheck {script,cwd?,timeoutMs?:1000..900000,asyncCallback?,callbackTimeoutMs?:60000..86400000,triggerOn} or null to clear.",
+            "description": "Script-first {script,cwd?,timeoutMs?:1000..900000,asyncCallback?,callbackTimeoutMs?:60000..86400000,triggerOn} (owner-only) or null to clear.",
             "anyOf": [
               {
                 "type": "object",
@@ -4642,7 +4642,7 @@
     },
     {
       "name": "cron_create",
-      "description": "Schedule cross-session send (else for script pre-check waking only current session on anomaly, use cron_create_self + preCheck). Min 5 minutes; <20m needs shortIntervalReason.",
+      "description": "Schedule cross-session send (for deterministic tasks waking only self on anomaly, use cron_create_self + preCheck script-first). Min 5m; <20m needs shortIntervalReason.",
       "inputSchema": {
         "type": "object",
         "properties": {

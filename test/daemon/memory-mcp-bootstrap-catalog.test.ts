@@ -121,15 +121,30 @@ describe('memory MCP bootstrap catalog', () => {
     } | undefined;
     expect(cronCreateSelfCatalog?.description).toContain('preCheck');
     expect(cronCreateSelfCatalog?.description).toContain('SILENT');
+    expect(cronCreateSelfCatalog?.description).toContain('deterministic/structured');
+    expect(cronCreateSelfCatalog?.description).toContain('0 tokens');
+    expect(cronCreateSelfCatalog?.description).toContain('imcodes exec');
     expect(cronCreateSelfCatalog?.inputSchema?.properties?.preCheck?.description).toContain('{{logFile}}');
+    expect(cronCreateSelfCatalog?.inputSchema?.properties?.preCheck?.description).toContain('deterministic/structured');
+    expect(cronCreateSelfCatalog?.inputSchema?.properties?.preCheck?.properties?.script?.description).toContain('imcodes exec <nodeId> -- <cmd>');
     expect(cronCreateSelfCatalog?.inputSchema?.properties?.preCheck?.properties?.timeoutMs?.description).toContain('900000');
     expect(cronCreateSelfCatalog?.inputSchema?.properties?.preCheck?.properties?.asyncCallback?.description).toContain('$IMCODES_CRON_CALLBACK_URL');
+    const cronUpdateSelfCatalog = catalog.static_full.find((entry) => entry.name === MEMORY_MCP_TOOL_NAMES.CRON_UPDATE_SELF) as {
+      description?: string;
+      inputSchema?: { properties?: { preCheck?: { description?: string } } };
+    } | undefined;
+    expect(cronUpdateSelfCatalog?.description).toContain('script-first');
+    expect(cronUpdateSelfCatalog?.description).toContain('deterministic');
+    expect(cronUpdateSelfCatalog?.inputSchema?.properties?.preCheck?.description).toContain('Script-first');
     const cronCreateSelfContract = MEMORY_MCP_TOOL_CONTRACTS[MEMORY_MCP_TOOL_NAMES.CRON_CREATE_SELF];
     const preCheckContractDesc = (cronCreateSelfContract.inputSchema as { properties?: { preCheck?: { description?: string } } }).properties?.preCheck?.description;
+    expect(preCheckContractDesc).toContain('Script-first default for deterministic/structured tasks');
+    expect(preCheckContractDesc).toContain('imcodes exec <nodeId> -- <cmd>');
     expect(preCheckContractDesc).toContain('$IMCODES_CRON_CALLBACK_URL');
     expect(preCheckContractDesc).toContain('IMCODES_CRON_CALLBACK_TOKEN');
     expect(preCheckContractDesc).toContain('{{logFile}}');
     expect(MEMORY_MCP_TOOL_CONTRACTS[MEMORY_MCP_TOOL_NAMES.CRON_CREATE].description).toContain('cron_create_self + preCheck');
+    expect(MEMORY_MCP_TOOL_CONTRACTS[MEMORY_MCP_TOOL_NAMES.CRON_CREATE].description).toContain('deterministic tasks');
     const dynamicNames = catalog.dynamic.map((tool) => tool.name);
     const staticNames = catalog.static_full.map((tool) => tool.name);
     for (const collabTool of [
