@@ -20,6 +20,8 @@ import { refreshPairIdentityForParticipants } from './pair-identity-refresh.js';
 import { taskPairBriefRevision } from '../supervision-console-pair-projection.js';
 import { projectPairScheduling, type TaskPairScheduling } from '../../../shared/task-pair-suspension.js';
 import { isReservedTrustedDelegationAttrKey } from '../../../shared/enterprise-delegation.js';
+import { resolveEffectiveProjectName } from '../../../shared/session-scope.js';
+import { findProcessesInsidePaths } from '../worktrees-migration.js';
 import { buildDependencyCompletedIds, buildDependencyTitleRecord } from '../../../shared/task-pair-display.js';
 import { TASK_PAIR_TITLE_ACCESS_MAX_USERS, TASK_PAIR_TITLE_ACCESS_VERSION, taskPairTitleWireAccess, isTaskPairTitleAccess } from '../../../shared/task-pair-title-access.js';
 /**
@@ -53,12 +55,15 @@ import {
   TASK_PAIR_MATERIAL_EVENT_VERB,
   TASK_PAIR_MATERIAL_HELD_EFFECT,
   TASK_PAIR_DUPLICATE_READY_EFFECT,
+  TASK_PAIR_HEAVY_STRIP_VERSION,
   TASK_PAIR_IDEMPOTENT_STARTED_EFFECT,
+  TASK_PAIR_INTEGRATION_DISMISSED_EFFECT,
   TASK_PAIR_TITLE_EVENT_VERB,
   TASK_PAIR_WORKSPACE_EFFECTS,
   TASK_PAIR_WORKSPACE_NONE,
   TASK_PAIR_WORKSPACE_REPAIR_STATUSES,
   TASK_PAIR_WORKSPACE_EVENT_VERB,
+  taskPairWorkspaceIsUnapplied,
   taskPairWorkspaceRetentionMs,
   TASK_PAIR_WORKSPACE_KEPT_DIGEST_INTERVAL_MS,
   TASK_PAIR_WORKSPACE_KEPT_DIGEST_MAX_LISTED,
@@ -119,7 +124,19 @@ import { resolveTaskPairMaterial, verifyTaskPairRoundBase } from './material.js'
 import { formatPossibleSilentRevertWarning, inspectPossibleSilentRevert, isRewrittenHead } from './rebase-revert-guard.js';
 import { applyBackCow, hasUnfinishedApplyBack, rollbackApplyBack, undoApplyBack } from './non-git.js';
 import { mergePairIntoProject } from './git-init.js';
-import { copyTaskPairOutput, describeKeptTaskPairWorkspace, gitBranch as gitBranchOf, listTaskPairSiblingWorktrees, provisionTaskPairWorkspace, releaseTaskPairWorkspace, rehomeTaskPairWorkspace, type TaskPairWorkspaceRelease, type TaskPairWorkspaceRevisionSource } from './workspace.js';
+import {
+  copyTaskPairOutput,
+  describeKeptTaskPairWorkspace,
+  gitBranch as gitBranchOf,
+  listTaskPairSiblingWorktrees,
+  provisionTaskPairWorkspace,
+  queuedWorktreeNeedsBaseReverify,
+  releaseTaskPairWorkspace,
+  rehomeTaskPairWorkspace,
+  type TaskPairDependencyUpdate,
+  type TaskPairWorkspaceRelease,
+  type TaskPairWorkspaceRevisionSource,
+} from './workspace.js';
 import { createTaskPairBranchPatchCache, type TaskPairBranchPatchCache } from '../supervision-worktree-gc.js';
 import { AMBIGUOUS_PARTICIPANT_ACTOR, readSenderOwnerMachineAuthority, readSenderParticipantTurn } from '../sender-participant-turn.js';
 import { isCliControlExternalTurnBypassable } from '../cli-control-state.js';
@@ -177,8 +194,10 @@ export interface TaskPairWorkspaceGcEntry {
   path: string;
   endedAt: number;
   action: 'would_remove' | 'removed' | 'kept' | 'too_recent' | 'absent' | 'skipped' | 'failed';
-  /** Why a workspace was kept (dirty, untracked, unpushed, locked, unreadable, unapplied). */
+  /** Why a workspace was kept (dirty, untracked, unpushed, locked, unreadable, unapplied, active_process). */
   reason?: string;
+  /** Concise error detail when `action === 'failed'`. */
+  detail?: string;
 }
 
 /** Intents that need the pool, the heartbeat or the queue (see scheduler.ts). */
@@ -203,6 +222,8 @@ export interface TaskPairScheduler {
 export interface ApplyMarkerInput {
   /** Internal create-only scheduling, persisted before any dispatch intent. */
   initialScheduling?: TaskPairScheduling;
+  /** Optional validated commit SHA requested on `pair_create.baseCommit`. */
+  requestedBaseCommit?: string;
   project: string;
   writer: string;
   marker: Pick<TaskPairMarker, 'verb' | 'knownVerb' | 'taskId' | 'attrs' | 'brief' | 'briefMissing'>;
@@ -243,6 +264,8 @@ export interface ApplyMarkerInput {
   trustedEventAttrs?: Record<string, string>;
   /** Internal pre-provisioned workspace committed atomically with a queue admission DISPATCH. */
   preparedWorkspace?: TaskPairWorkspace;
+  /** Re-verified dependency base/sources produced alongside `preparedWorkspace`. */
+  preparedDependencyUpdate?: TaskPairDependencyUpdate;
 }
 
 export interface TaskPairBriefDelivery {
@@ -358,6 +381,8 @@ const WORKSPACE_REVISION_SOURCE_LABEL: Record<TaskPairWorkspaceRevisionSource, s
   lastHead: 'the last observed head',
   materialHead: "the material relay's head",
   base: 'the recorded base',
+  requestedBase: 'the requested baseCommit',
+  dependencyBase: 'the unintegrated upstream dependency head',
   default: "the project's default branch",
   directory: 'a fresh task directory',
   clone: 'a copy-on-write clone of the project',
@@ -1147,6 +1172,7 @@ export class TaskPairService {
     let releasedOnCommit: TaskPairResourceClaim[] = [];
     if (transition.pair) {
       if (!existing && input.initialScheduling) transition.pair.scheduling = input.initialScheduling;
+      if (!existing && input.requestedBaseCommit) transition.pair.requestedBaseCommit = input.requestedBaseCommit;
       if (transition.verdict && transition.pair.lastVerdict) {
         const fullNoticeText = input.turnText ? stripTaskPairMarkersForDisplay(input.turnText).trim() : '';
         const noticeText = fullNoticeText.slice(0, 4000);
@@ -1172,19 +1198,25 @@ export class TaskPairService {
         && transition.toStatus !== undefined
         && !isTerminalTaskPairStatus(transition.toStatus);
       const workspace = transition.pair.workspace;
-      const withPrepared = input.preparedWorkspace && (!workspace || workspace.status === 'removed')
-        ? { ...transition.pair, workspace: input.preparedWorkspace }
+      const applyPreparedWorkspace = Boolean(
+        input.preparedWorkspace && (!workspace || workspace.status === 'removed' || queuedWorktreeNeedsBaseReverify(transition.pair.status === 'working' && existing ? existing.state : transition.pair)),
+      );
+      const withPrepared = applyPreparedWorkspace
+        ? { ...transition.pair, workspace: input.preparedWorkspace! }
         : transition.pair;
       const pairToSave = reopensWorkspace && workspace
         ? {
             ...withPrepared,
-            workspace: { ...workspace, status: 'active' as const, endedAt: undefined, keptReason: undefined, strippedAt: undefined },
+            workspace: { ...workspace, status: 'active' as const, endedAt: undefined, keptReason: undefined, strippedAt: undefined, stripVersion: undefined },
           }
         : withPrepared;
       stored = store.savePair(input.project, redirectMaterialToCurrentWorkspace(pairToSave), {
         expectedRevision: existing?.revision,
         event,
         liveness: this.#livenessAfterMarker(existing?.liveness, transition, role, now),
+        ...(applyPreparedWorkspace && input.preparedDependencyUpdate
+          ? { resolvedDependencyUpdate: { ...input.preparedDependencyUpdate, at: now } }
+          : {}),
         ...((autoReleaseTerminal || autoReleasePassed)
           ? {
               releaseResourceClaimsAt: now,
@@ -1254,6 +1286,16 @@ export class TaskPairService {
         now,
       }) ?? stored;
       if (transition.pair) transition.pair = stored.state;
+    }
+    if (stored && transition.effect === TASK_PAIR_INTEGRATION_DISMISSED_EFFECT && stored.state.workspace) {
+      const dismissedTaskId = stored.state.taskId;
+      this.#track((async () => {
+        await this.#stripClosedWorkspace(input.project, dismissedTaskId);
+        const latest = store.getPair(input.project, dismissedTaskId);
+        if (!latest?.state.workspace || !isTerminalTaskPairStatus(latest.state.status)) return;
+        const releaseAt = Date.now();
+        await this.#releaseEndedWorkspace(latest, releaseAt, taskPairWorkspaceRetentionMs(latest.state), false);
+      })().catch((error: unknown) => logger.warn({ err: error, taskId: dismissedTaskId }, 'task-pair: dismiss cleanup failed')));
     }
     this.#emitEvent(input, taskId ?? input.marker.taskId, role, transition, stored?.state ?? existing?.state);
     const holdsAutoPickAuditor = input.suppressAutoPickAuditor
@@ -1698,6 +1740,8 @@ export class TaskPairService {
     executionPool?: 'primary' | 'economy';
     /** The workspace Brain asked for on pair_create (auto = the daemon's default rule, not stored). */
     workspace?: TaskPairWorkspaceRequest;
+    /** Optional validated commit SHA requested on `pair_create.baseCommit`. */
+    requestedBaseCommit?: string;
     suppressAutomaticBrief?: boolean;
     /** True only for the structured pair_create MCP operation. */
     structuredPairCreate?: true;
@@ -1849,6 +1893,7 @@ export class TaskPairService {
       source: input.structuredPairCreate ? 'mcp' : 'implicit_dispatch',
       eventId: input.eventId,
       suppressAutomaticBrief: input.suppressAutomaticBrief,
+      ...(input.requestedBaseCommit ? { requestedBaseCommit: input.requestedBaseCommit } : {}),
       ...(input.trustedEventAttrs ? { trustedEventAttrs: input.trustedEventAttrs } : {}),
       // Only when named the auditor is applied immediately as before; a bare
       // dispatch with none holds the auto-pick for the grace window unless
@@ -2456,8 +2501,15 @@ export class TaskPairService {
     taskId: string,
     overrides: { executor?: string; auditor?: string } = {},
   ): Promise<
-    | { ok: true; workspace?: TaskPairWorkspace; created?: boolean; nonGit?: TaskPairNonGitInfo; brainNotice?: string }
-    | { ok: false; detail: string }
+    | {
+      ok: true;
+      workspace?: TaskPairWorkspace;
+      created?: boolean;
+      nonGit?: TaskPairNonGitInfo;
+      brainNotice?: string;
+      dependencyUpdate?: TaskPairDependencyUpdate;
+    }
+    | { ok: false; detail: string; dependencyBlocked?: boolean }
   > {
     const store = getTaskPairStore();
     const current = store.getPair(project, taskId)?.state;
@@ -2474,17 +2526,21 @@ export class TaskPairService {
       return { ok: true, workspace: undefined };
     }
     if (candidate.workspace && candidate.workspace.status !== 'removed') {
-      if (candidate.workspace.status === 'active') {
+      const needsReverify = queuedWorktreeNeedsBaseReverify(candidate);
+      if (candidate.workspace.status === 'active' && !needsReverify) {
         return { ok: true, workspace: candidate.workspace };
       }
-      const workspace: TaskPairWorkspace = { ...candidate.workspace, status: 'active' };
-      delete workspace.endedAt;
-      delete workspace.keptReason;
-      delete workspace.strippedAt;
-      return {
-        ok: true,
-        workspace,
-      };
+      if (!needsReverify) {
+        const workspace: TaskPairWorkspace = { ...candidate.workspace, status: 'active' };
+        delete workspace.endedAt;
+        delete workspace.keptReason;
+        delete workspace.strippedAt;
+        delete workspace.stripVersion;
+        return {
+          ok: true,
+          workspace,
+        };
+      }
     }
     await this.checkDiskPressure(Date.now(), { force: true, waitMs: DISK_PREFLIGHT_WAIT_MS }).catch(() => undefined);
     const provision = await provisionTaskPairWorkspace(project, candidate).catch((error: unknown) => ({
@@ -2493,7 +2549,11 @@ export class TaskPairService {
     }));
     if (!provision.ok) {
       logger.warn({ taskId, detail: provision.detail }, 'task-pair: executor workspace not created');
-      return { ok: false, detail: provision.detail };
+      return {
+        ok: false,
+        detail: provision.detail,
+        ...('dependencyBlocked' in provision && provision.dependencyBlocked ? { dependencyBlocked: true } : {}),
+      };
     }
     return {
       ok: true,
@@ -2510,6 +2570,7 @@ export class TaskPairService {
       },
       ...(provision.nonGit ? { nonGit: provision.nonGit } : {}),
       ...(provision.brainNotice ? { brainNotice: provision.brainNotice } : {}),
+      ...(provision.dependencyUpdate ? { dependencyUpdate: provision.dependencyUpdate } : {}),
     };
   }
 
@@ -2528,7 +2589,7 @@ export class TaskPairService {
   reconcileUncommittedWorkspace(
     project: string,
     taskId: string,
-    prepared: { ok: true; workspace?: TaskPairWorkspace; created?: boolean },
+    prepared: { ok: true; workspace?: TaskPairWorkspace; created?: boolean; dependencyUpdate?: TaskPairDependencyUpdate },
     now: number,
   ): void {
     if (!prepared.created || !prepared.workspace) return;
@@ -2546,12 +2607,31 @@ export class TaskPairService {
             { project, taskId, existingPath: existing.path, uncommittedPath: prepared.workspace.path },
             'task-pair: uncommitted workspace differs from already-adopted workspace; leaving both untouched',
           );
+          return;
         }
-        return;
+        // Only update a same-path record when it is still an uncommitted /
+        // pending-reverify workspace for this pair so an interrupted replacement
+        // (e.g. A -> C followed by a second pause/cancel) persists the actual
+        // prepared base instead of leaving stale A in SQLite. Never overwrite an
+        // already-dispatched working workspace.
+        if (!existing.pendingDispatchReverify && !queuedWorktreeNeedsBaseReverify(fresh.state)) {
+          return;
+        }
       }
+      const needsReverify = prepared.workspace.kind === 'worktree' && Boolean(
+        prepared.dependencyUpdate
+        || fresh.state.requestedBaseCommit
+        || fresh.state.scheduling?.dependsOn.length
+        || fresh.state.scheduling?.resolvedDependencyBase
+        || fresh.state.scheduling?.resolvedDependencySources?.length,
+      );
       const workspace: TaskPairWorkspace = isTerminalTaskPairStatus(fresh.state.status)
-        ? { ...prepared.workspace, status: 'ended', endedAt: now }
-        : { ...prepared.workspace, status: 'active' };
+        ? { ...prepared.workspace, status: 'ended', endedAt: now, pendingDispatchReverify: undefined }
+        : {
+            ...prepared.workspace,
+            status: 'active',
+            ...(needsReverify ? { pendingDispatchReverify: true } : {}),
+          };
       try {
         store.savePair(project, { ...fresh.state, workspace }, { expectedRevision: fresh.revision });
         return;
@@ -2577,12 +2657,12 @@ export class TaskPairService {
       if (!fresh || isTerminalTaskPairStatus(fresh.state.status)) return fresh?.state;
       const existing = fresh.state.workspace;
       if (!existing || existing.status === 'active') return fresh.state;
-      const { endedAt: _endedAt, keptReason: _keptReason, strippedAt: _strippedAt, ...workspace } = existing;
+      const { endedAt: _endedAt, keptReason: _keptReason, strippedAt: _strippedAt, stripVersion: _stripVersion, ...workspace } = existing;
       // A reopen starts a fresh retention window; the next terminal transition
       // must not inherit the previous terminal timestamp or keep reason.
       const reopened: TaskPairState = {
         ...fresh.state,
-        workspace: { ...workspace, status: 'active', endedAt: undefined, keptReason: undefined, strippedAt: undefined },
+        workspace: { ...workspace, status: 'active', endedAt: undefined, keptReason: undefined, strippedAt: undefined, stripVersion: undefined },
       };
       store.savePair(project, reopened, { expectedRevision: fresh.revision });
       return reopened;
@@ -2595,15 +2675,19 @@ export class TaskPairService {
     if (latest.state.executor !== current.executor || isTerminalTaskPairStatus(latest.state.status)
       || (latest.state.workspace && latest.state.workspace.status !== 'removed')) return latest.state;
     if (!prepared.ok || !prepared.workspace) return latest.state;
+    const now = Date.now();
     const next: TaskPairState = {
       ...latest.state,
       workspace: prepared.workspace,
     };
-    store.savePair(project, next, { expectedRevision: latest.revision });
+    const saved = store.savePair(project, next, {
+      expectedRevision: latest.revision,
+      ...(prepared.dependencyUpdate ? { resolvedDependencyUpdate: { ...prepared.dependencyUpdate, at: now } } : {}),
+    });
     if (prepared.created && prepared.nonGit) {
-      await this.notifyNonGitWorkspaceProvisioned(project, next, prepared.nonGit, prepared.brainNotice);
+      await this.notifyNonGitWorkspaceProvisioned(project, saved.state, prepared.nonGit, prepared.brainNotice);
     }
-    return next;
+    return saved.state;
   }
 
   /**
@@ -2808,6 +2892,7 @@ export class TaskPairService {
   }
 
   #lastSweepAt = 0;
+  #sweepTail: Promise<void> = Promise.resolve();
 
   /** The retention event itself, so a restart cannot re-arm a delivered notice and a later pair/retention event cannot inherit its suppression. */
   #workspaceKeptKey(pair: TaskPairState, reason: string): string {
@@ -2916,12 +3001,14 @@ export class TaskPairService {
   async sweepWorkspaces(now: number, options: { force?: boolean; announceKept?: boolean } = {}): Promise<void> {
     if (!options.force && now - this.#lastSweepAt < 60 * 60_000) return;
     this.#lastSweepAt = now;
+    const run = this.#sweepTail.then(() => this.#runSweepWorkspaces(now, options));
+    this.#sweepTail = run.then(() => undefined, () => undefined);
+    await run;
+  }
+
+  async #runSweepWorkspaces(now: number, options: { force?: boolean; announceKept?: boolean } = {}): Promise<void> {
     const store = getTaskPairStore();
     this.#track(this.#resumeNonGitFinishes().catch((error: unknown) => logger.warn({ err: error }, 'task-pair: non-git finish retry failed')));
-    // Pairs that ended before stripping existed, or whose strip failed or was
-    // interrupted by a restart, are stripped now -- in the background: a
-    // backlog of large trees must not hold the heartbeat.
-    this.#stripBacklogInBackground();
     const branchPatchCache = createTaskPairBranchPatchCache();
     const endedCandidates = store.listEndedWorkspacePairs();
     for (const stored of endedCandidates) {
@@ -2954,6 +3041,31 @@ export class TaskPairService {
         logger.warn({ err: error }, 'task-pair: kept-workspace announcement failed');
       }
     }
+    // Pairs that ended before stripping existed, or whose strip failed or was
+    // interrupted by a restart, are stripped now -- in the background, after
+    // this sweep's git inspections finish so our own child git processes never
+    // trip the per-entry active-process check.
+    this.#stripBacklogInBackground();
+    // Periodic backstop: wake the supervision worktree GC scheduler for ended-pair projects
+    // even when no pair ever hit `firstKeep`, so legacy `asg_*` and orphan `pair_*` shells
+    // continue to be reclaimed automatically.
+    if (!options.force) {
+      const gcProjects = new Set<string>(endedCandidates.map((stored) => stored.project));
+      const allSessions = listSessions();
+      for (const session of allSessions) {
+        const name = resolveEffectiveProjectName(session, allSessions);
+        if (name) gcProjects.add(name);
+      }
+      if (gcProjects.size > 0) {
+        try {
+          const { getSupervisionTaskRegistry } = await import('../supervision-state-store.js');
+          const registry = getSupervisionTaskRegistry();
+          for (const project of gcProjects) registry.requestWorktreeGc(project, now);
+        } catch (error) {
+          logger.debug({ err: error }, 'task-pair: periodic worktree gc wake skipped');
+        }
+      }
+    }
   }
 
   /**
@@ -2973,6 +3085,7 @@ export class TaskPairService {
     const workspace = pair.workspace;
     if (!workspace || !isTerminalTaskPairStatus(pair.status)) return undefined;
     const releaseDeps = {
+      now,
       ...(dryRun ? { dryRun: true } : {}),
       ...(branchPatchCache ? { branchPatchCache } : {}),
       beforeRemove: () => {
@@ -3040,7 +3153,7 @@ export class TaskPairService {
       const workspace = pair.workspace!;
       const endedAt = workspace.endedAt ?? pair.updatedAt;
       const base = { taskId: pair.taskId, title: pair.title ?? null, status: pair.status, kind: workspace.kind, path: workspace.path, endedAt };
-      const retentionMs = taskPairWorkspaceRetentionMs(pair, options.minAgeMs);
+      const retentionMs = taskPairWorkspaceRetentionMs(pair, options.minAgeMs, { explicitMinAgeMs: options.minAgeMs });
       if (now - endedAt < retentionMs) return { ...base, action: 'too_recent' };
       try {
         const outcome = await this.#releaseEndedWorkspace(stored, now, retentionMs, options.dryRun, branchPatchCache);
@@ -3051,7 +3164,8 @@ export class TaskPairService {
           : { ...base, action: released.action === 'removed' ? (options.dryRun ? 'would_remove' : 'removed') : released.action };
       } catch (error) {
         logger.warn({ err: error, taskId: pair.taskId }, 'task-pair: workspace gc failed');
-        return { ...base, action: 'failed' };
+        const detail = (error instanceof Error ? error.message : String(error)).replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 200);
+        return { ...base, action: 'failed', ...(detail ? { detail } : {}) };
       }
     };
     if (!options.dryRun || candidates.length <= 1) {
@@ -3108,7 +3222,8 @@ export class TaskPairService {
     const run = (async () => {
       const store = getTaskPairStore();
       for (const stored of store.listEndedWorkspacePairs()) {
-        if (stored.state.workspace?.strippedAt !== undefined) continue;
+        const ws = stored.state.workspace;
+        if (ws?.strippedAt !== undefined && (ws.stripVersion ?? 0) >= TASK_PAIR_HEAVY_STRIP_VERSION) continue;
         await this.#stripClosedWorkspace(stored.project, stored.state.taskId);
       }
     })().catch((error: unknown) => logger.warn({ err: error }, 'task-pair: workspace strip backlog failed'))
@@ -3131,19 +3246,30 @@ export class TaskPairService {
     const workspace = pair?.workspace;
     if (!pair || !workspace || (workspace.kind !== 'worktree' && workspace.kind !== 'dir') || !isTerminalTaskPairStatus(pair.status)) return false;
     if (workspace.status !== 'ended' && workspace.status !== 'kept') return false;
-    if (workspace.strippedAt !== undefined) return false;
+    if (workspace.strippedAt !== undefined && (workspace.stripVersion ?? 0) >= TASK_PAIR_HEAVY_STRIP_VERSION) return false;
+    if (taskPairWorkspaceIsUnapplied(pair)) return false;
     const endedAt = workspace.endedAt;
-    const stillEligible = (): boolean => {
+    const isStoreEligible = (): boolean => {
       const currentStored = store.getPair(project, taskId);
       const current = currentStored?.state;
       return Boolean(current?.workspace
         && isTerminalTaskPairStatus(current.status)
+        && !taskPairWorkspaceIsUnapplied(current)
         && (current.workspace.status === 'ended' || current.workspace.status === 'kept')
         && current.workspace.endedAt === endedAt
-        && current.workspace.strippedAt === undefined);
+        && (current.workspace.strippedAt === undefined || (current.workspace.stripVersion ?? 0) < TASK_PAIR_HEAVY_STRIP_VERSION));
     };
     try {
       const deps = taskPairHygieneDeps();
+      const hasProcess = deps.hasProcessInside
+        ?? (async (targetPath: string) => (await findProcessesInsidePaths([targetPath])).length > 0);
+      // Re-verify active processes AND store eligibility before every single stripped entry.
+      const stillEligible = async (): Promise<boolean> => {
+        if (!isStoreEligible()) return false;
+        if (await hasProcess(workspace.path)) return false;
+        return isStoreEligible();
+      };
+      if (!(await stillEligible())) return false;
       const output = pair.output?.path;
       const keepPaths = [...(deps.keepPaths ?? []), ...(output ? [isAbsolute(output) ? output : resolvePath(workspace.path, output)] : [])];
       // A git worktree strips what git reports as ignored; a plain task directory has no ignore list, so only directories
@@ -3153,11 +3279,15 @@ export class TaskPairService {
         : await stripHeavyIgnoredDirs(workspace.path, { ...deps, stillEligible, keepPaths });
       // Unreadable git state: leave it unstripped so a later sweep retries.
       // A directory that could not be removed leaves the pair unstripped, so the next sweep retries it.
-      if (!result.ok || result.aborted || result.skipped.some((entry) => entry.reason === 'error') || !stillEligible()) return false;
+      if (!result.ok || result.aborted || result.skipped.some((entry) => entry.reason === 'error' || entry.reason === 'type_changed' || entry.reason === 'tracked' || entry.reason === 'not_ignored') || !isStoreEligible()) return false;
       const latestStored = store.getPair(project, taskId);
       const latest = latestStored?.state;
       if (!latest?.workspace) return false;
-      store.savePair(project, { ...latest, workspace: { ...latest.workspace, strippedAt: Date.now() } }, { expectedRevision: latestStored?.revision });
+      store.savePair(
+        project,
+        { ...latest, workspace: { ...latest.workspace, strippedAt: Date.now(), stripVersion: TASK_PAIR_HEAVY_STRIP_VERSION } },
+        { expectedRevision: latestStored?.revision },
+      );
       if (result.removed.length > 0) logger.info({ taskId, removed: result.removed.length }, 'task-pair: stripped finished workspace');
       return true;
     } catch (error) {
@@ -3209,7 +3339,8 @@ export class TaskPairService {
     }
     // Finished pairs only, oldest first. Their eligibility is re-checked per directory.
     const closed = store.listEndedWorkspacePairs()
-      .filter((stored) => (stored.state.workspace?.kind === 'worktree' || stored.state.workspace?.kind === 'dir') && stored.state.workspace.strippedAt === undefined)
+      .filter((stored) => (stored.state.workspace?.kind === 'worktree' || stored.state.workspace?.kind === 'dir')
+        && (stored.state.workspace.strippedAt === undefined || (stored.state.workspace.stripVersion ?? 0) < TASK_PAIR_HEAVY_STRIP_VERSION))
       .sort((a, b) => (a.state.workspace?.endedAt ?? a.state.updatedAt) - (b.state.workspace?.endedAt ?? b.state.updatedAt));
     let after = before;
     const strippedBrains = new Set<string>();

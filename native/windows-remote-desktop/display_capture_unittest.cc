@@ -1246,5 +1246,33 @@ TEST(DisplayCaptureTest,
   source->RemoveSink(&sink);
 }
 
+TEST(DxgiDesktopSourceTest, ExternalDisplayKeyAndPrivacyShieldEnforcedAtBroadcast) {
+  DisplayInfo display;
+  display.id = "ext_panel_1";
+  display.label = "External Panel";
+  display.width = 640;
+  display.height = 480;
+  display.desktop_rect = {0, 0, 640, 480};
+  display.available = true;
+  display.external_source = true;
+  display.external_source_id = "panel_1";
+  display.external_pid = static_cast<uint32_t>(GetCurrentProcessId());
+  EXPECT_EQ(DisplaySourceKey(display), "ext:panel_1");
+
+  auto source = DxgiDesktopSource::Create(display);
+  HoldingFrameSink sink;
+  source->AddOrUpdateSink(&sink, webrtc::VideoSinkWants());
+  auto real_frame = webrtc::I420Buffer::Create(64, 64);
+  webrtc::I420Buffer::SetBlack(real_frame.get());
+
+  source->EngagePrivacyShield();
+  const uint64_t gen_before = source->shield_generation();
+  source->BroadcastBufferForTest(real_frame);
+  EXPECT_GT(source->shield_generation(), gen_before);
+  EXPECT_NE(sink.last_buffer(), real_frame);
+  source->ReleasePrivacyShield();
+  source->RemoveSink(&sink);
+}
+
 }  // namespace
 }  // namespace imcodes::rd

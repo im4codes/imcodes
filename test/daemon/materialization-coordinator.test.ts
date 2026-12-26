@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ContextNamespace, ContextTargetRef } from '../../shared/context-types.js';
+import { DEFAULT_AGY_CONTEXT_MODEL } from '../../shared/shared-context-runtime-config.js';
 import { MaterializationCoordinator } from '../../src/context/materialization-coordinator.js';
 import { localOnlyCompressor, type CompressionInput } from '../../src/context/summary-compressor.js';
 import { setContextModelRuntimeConfig } from '../../src/context/context-model-config.js';
@@ -746,10 +747,10 @@ describe('MaterializationCoordinator', () => {
     await coordinator.ingestEvent({ target, eventType: 'assistant.text', content: 'done 1', createdAt: 110 });
     await coordinator.materializeTarget(target, 'manual', 200);
     expect(seenModelConfigs[0]).toEqual({
-      primaryContextBackend: 'agy-sdk',
-      primaryContextModel: 'gemini-3.8-flash-low',
-      backupContextBackend: 'opencode-sdk',
-      backupContextModel: 'opencode/big-pickle',
+      primaryContextBackend: 'codex-sdk',
+      primaryContextModel: 'gpt-6-luna',
+      backupContextBackend: 'agy-sdk',
+      backupContextModel: DEFAULT_AGY_CONTEXT_MODEL,
       primaryContextPreset: undefined,
     });
 

@@ -34,7 +34,7 @@ describe('remote desktop workspace App integration', () => {
   });
 
   it('lets native foreground recovery revive only manager-owned exhausted connections', () => {
-    expect(appSource).toMatch(/installNativeAppResumeRefresh\(true, \(force\) => \{[\s\S]*ws\.notifyForegrounded\(\);[\s\S]*ws\.resumeConnection\(force\);[\s\S]*remoteDesktopConnectionManager\.resumeExhaustedConnections\(\);[\s\S]*\}, App, \(\) => ws\.notifyBackgrounded\(\)\)/);
+    expect(appSource).toMatch(/installNativeAppResumeRefresh\(true, \(force\) => \{[\s\S]*?ws\.notifyForegrounded\(\);[\s\S]*?ws\.resumeConnection\(force\);[\s\S]*?remoteDesktopConnectionManager\.resumeExhaustedConnections\(\);[\s\S]*?\}, App, \(\) => (?:ws\.notifyBackgrounded\(\)|\{[^}]*ws\.notifyBackgrounded\(\);?[^}]*\})\)/);
   });
 
   it('hides standalone new-window triggers in the mobile quick menu while preserving them on desktop', () => {

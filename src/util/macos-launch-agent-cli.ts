@@ -7,7 +7,7 @@
  */
 import { pathToFileURL } from 'node:url';
 import { MACOS_LAUNCH_MIGRATION_MODE, type MacosLaunchMigrationMode } from '../../shared/macos-daemon-launch.js';
-import { ensureMacosLaunchAgentTarget } from './macos-launch-agent.js';
+import { ensureMacosLaunchAgentKeepAlive, ensureMacosLaunchAgentTarget } from './macos-launch-agent.js';
 
 const MODES = new Set<string>(Object.values(MACOS_LAUNCH_MIGRATION_MODE));
 
@@ -24,7 +24,10 @@ export function runMacosLaunchAgentCli(argv: readonly string[], write: (line: st
     write(JSON.stringify({ error: 'usage: ensure --plist <file> --entry <index.js> [--node <node>] [--mode startup|regenerate]' }));
     return 2;
   }
-  write(JSON.stringify(ensureMacosLaunchAgentTarget({ plistPath: plist, entry, node: option('node'), mode: mode as MacosLaunchMigrationMode, preserveHealthy: rest.includes('--preserve-healthy') })));
+  const targetResult = ensureMacosLaunchAgentTarget({ plistPath: plist, entry, node: option('node'), mode: mode as MacosLaunchMigrationMode, preserveHealthy: rest.includes('--preserve-healthy') });
+  const keepAliveResult = ensureMacosLaunchAgentKeepAlive(plist);
+  const changed = targetResult.changed || keepAliveResult.changed;
+  write(JSON.stringify({ ...targetResult, changed, ...(keepAliveResult.changed ? { keepAliveBackfilled: keepAliveResult.addedKeys } : {}) }));
   return 0;
 }
 

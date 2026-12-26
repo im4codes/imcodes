@@ -81,12 +81,26 @@ export interface DaemonCredential {
 }
 
 /** Read the daemon's own bound credential; null when unbound/unreadable. */
-export async function loadDaemonCredential(): Promise<DaemonCredential | null> {
+export async function loadDaemonCredential(
+  options?: { homeDir?: string; env?: Record<string, string | undefined> },
+): Promise<DaemonCredential | null> {
+  const env = options?.env ?? process.env;
+  const explicitHome = options?.homeDir !== undefined && options.homeDir.trim()
+    ? options.homeDir
+    : env.IMCODES_HOME !== undefined && env.IMCODES_HOME.trim()
+      ? env.IMCODES_HOME
+      : '';
+  const homeDir = explicitHome || resolveImcodesHome({
+    env: env as NodeJS.ProcessEnv,
+  });
   try {
-    const raw = await readFile(join(resolveImcodesHome(), 'server.json'), 'utf8');
-    const parsed = JSON.parse(raw) as Partial<{ serverId: string; token: string; workerUrl: string }>;
-    if (!parsed.serverId || !parsed.token || !parsed.workerUrl) return null;
-    return { serverUrl: parsed.workerUrl, serverId: parsed.serverId, token: parsed.token };
+    const raw = await readFile(join(homeDir, 'server.json'), 'utf8');
+    const parsed = JSON.parse(raw) as Partial<{ serverId: string; token: string; workerUrl: string; serverUrl: string }>;
+    const serverUrl = (parsed.workerUrl ?? parsed.serverUrl ?? '').trim();
+    const serverId = (parsed.serverId ?? '').trim();
+    const token = (parsed.token ?? '').trim();
+    if (!serverId || !token || !serverUrl) return null;
+    return { serverUrl, serverId, token };
   } catch {
     return null;
   }
@@ -622,18 +636,19 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
       return machines.map(toSummary);
     },
 
-    async execRemote({ machine, command, shell, timeoutMs, signal, onOutput }): Promise<MachineExecToolResult> {
+    async execRemote({ machine, command, resolveCommand, shell, timeoutMs, signal, onOutput }): Promise<MachineExecToolResult> {
       const resolved = await resolveExecTarget(machine);
       if (!resolved.ok) return { outcome: 'not_dispatched', reason: resolved.reason, error: resolved.error };
       const { creds, target, sharedMachineAuthority } = resolved;
       const resolvedShell = shell ?? defaultRemoteExecShellForOs(target.os);
+      const resolvedCommand = resolveCommand ? resolveCommand(resolvedShell) : command;
       const runExec = (authority: string | null) => exec({
         serverUrl: creds.serverUrl,
         sourceServerId: creds.serverId,
         sourceToken: creds.token,
         ...(authority ? { sharedMachineAuthority: authority } : {}),
         targetServerId: target.serverId,
-        command,
+        command: resolvedCommand,
         shell: resolvedShell,
         ...(timeoutMs !== undefined ? { timeoutMs } : {}),
         ...(signal ? { signal } : {}),

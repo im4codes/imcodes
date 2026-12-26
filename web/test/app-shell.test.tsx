@@ -542,6 +542,7 @@ vi.mock('../src/hooks/useSubSessions.js', () => ({
         hydrateShared,
         restart: vi.fn(),
         rename: vi.fn(),
+        seedServerSnapshot: vi.fn(),
         updateLocal: updateSubLocalMock,
       };
     }
@@ -556,6 +557,7 @@ vi.mock('../src/hooks/useSubSessions.js', () => ({
       rename: (...args: any[]) => (
         useSubSessionsState.renameMock ? useSubSessionsState.renameMock(...(args as [string, string])) : undefined
       ),
+      seedServerSnapshot: vi.fn(),
       updateLocal: updateSubLocalMock,
     };
   },
@@ -687,7 +689,8 @@ vi.mock('../src/hooks/useTimeline.js', () => ({
   requestActiveTimelineRefresh: vi.fn(),
   dispatchActiveTimelineRefresh: vi.fn(),
   requestActiveTimelineRefreshAfterUserAction: vi.fn(),
-  prewarmTimelineCacheFromDb: vi.fn().mockResolvedValue(0),
+  prewarmTimelineCacheFromDb: vi.fn(() => Promise.resolve(0)),
+  prewarmTimelineSeedsFromHttp: vi.fn(() => Promise.resolve(0)),
   flushPendingTimelineSnapshotWrites: vi.fn(),
   hasSynchronousTimelineSeed: vi.fn(() => false),
   shouldPrehydrateBeforeServerSwitch: vi.fn(() => false),
@@ -1055,7 +1058,12 @@ vi.mock('../src/components/SessionPane.js', () => ({
     onInputRefLatest.current = onInputRef;
     useEffect(() => {
       if (isActive) onInputRefLatest.current?.(composerRef.current);
-      else onInputRefLatest.current?.(null);
+      else {
+        onInputRefLatest.current?.(null);
+        if (composerRef.current && document.activeElement === composerRef.current) {
+          composerRef.current.blur();
+        }
+      }
       return () => onInputRefLatest.current?.(null);
     }, [isActive]);
     const onChatScrollFnLatest = useRef(onChatScrollFn);
@@ -5457,6 +5465,138 @@ describe('App shell', () => {
       expect(screen.queryByText('server-context-menu')).toBeNull();
       expect(screen.queryByText('subbar-open-sub-1')).toBeNull();
       expect(view.container.querySelector('.daemon-stats-card')).toBeNull();
+    }, 30_000);
+
+    it('skips InternalMainApp re-renders on numeric daemon.stats heartbeats while updating leaf stats and metadata changes', async () => {
+      const { options } = await import('preact');
+      seedLogin('srv-1');
+      installApi();
+      const { App } = await importApp();
+      const view = render(<App />);
+
+      await expectActive('deck_alpha_brain');
+      const ws = await getActiveWsClient();
+
+      // Warm up online status, heartbeat timestamp, and daemonStatsMeta.
+      await act(async () => {
+        ws.emit({ type: 'session.event', event: 'connected', session: '', state: 'connected' });
+        ws.emit({
+          type: DAEMON_STATS_MSG,
+          daemonVersion: '2026.5.99',
+          latestDaemonVersion: '2026.5.99',
+          cpu: 12,
+          memUsed: 256,
+          memTotal: 1024,
+          load1: 0.5,
+          load5: 0.4,
+          load15: 0.3,
+          uptime: 120,
+          autoUpgrade: null,
+        });
+      });
+
+      await waitFor(() => {
+        expect(view.container.querySelector('.sidebar-stats')?.textContent).toContain('CPU 12%');
+      });
+      expect(view.container.querySelector('.daemon-upgrade-icon')).toBeNull();
+
+      // Instrument Preact's public diffed hook to count InternalMainApp renders.
+      let rootRenders = 0;
+      const prevDiffed = options.diffed;
+      options.diffed = (vnode) => {
+        if (typeof vnode.type === 'function' && vnode.type.name === 'InternalMainApp') {
+          rootRenders += 1;
+        }
+        prevDiffed?.(vnode);
+      };
+
+      try {
+        // Pure numeric heartbeats within SERVER_HEARTBEAT_TOUCH_MIN_INTERVAL_MS:
+        // root must stay idle while the visible desktop sidebar leaf reflects fresh numbers.
+        await act(async () => {
+          ws.emit({
+            type: DAEMON_STATS_MSG,
+            daemonVersion: '2026.5.99',
+            latestDaemonVersion: '2026.5.99',
+            cpu: 25,
+            memUsed: 512,
+            memTotal: 1024,
+            load1: 1.2,
+            load5: 0.8,
+            load15: 0.5,
+            uptime: 130,
+            autoUpgrade: null,
+          });
+          ws.emit({
+            type: DAEMON_STATS_MSG,
+            daemonVersion: '2026.5.99',
+            latestDaemonVersion: '2026.5.99',
+            cpu: 48,
+            memUsed: 768,
+            memTotal: 1024,
+            load1: 2.4,
+            load5: 1.5,
+            load15: 1.0,
+            uptime: 140,
+            autoUpgrade: null,
+          });
+          ws.emit({
+            type: DAEMON_STATS_MSG,
+            daemonVersion: '2026.5.99',
+            latestDaemonVersion: '2026.5.99',
+            cpu: 77,
+            memUsed: 900,
+            memTotal: 1024,
+            load1: 3.6,
+            load5: 2.2,
+            load15: 1.4,
+            uptime: 150,
+            autoUpgrade: null,
+          });
+        });
+
+        expect(rootRenders).toBe(0);
+        await waitFor(() => {
+          expect(view.container.querySelector('.sidebar-stats')?.textContent).toContain('CPU 77%');
+        });
+
+        // Upgrade metadata change MUST still trigger a root render and refresh DaemonStatusCard.
+        const { CONTROLLED_NODE_UPGRADE_STATUS } = await import('@shared/daemon-upgrade.js');
+        await act(async () => {
+          ws.emit({
+            type: DAEMON_STATS_MSG,
+            daemonVersion: '2026.5.99',
+            latestDaemonVersion: '2026.6.0',
+            cpu: 77,
+            memUsed: 900,
+            memTotal: 1024,
+            load1: 3.6,
+            load5: 2.2,
+            load15: 1.4,
+            uptime: 160,
+            autoUpgrade: {
+              status: CONTROLLED_NODE_UPGRADE_STATUS.DEFERRED,
+              reason: 'p2p_running',
+              targetVersion: '2026.6.0',
+              nextRetryAt: 123_456,
+            },
+          });
+        });
+
+        expect(rootRenders).toBeGreaterThan(0);
+        const upgradeBtn = await waitFor(() => {
+          const btn = view.container.querySelector('.daemon-upgrade-icon');
+          expect(btn).toBeTruthy();
+          return btn!;
+        });
+        fireEvent.click(upgradeBtn);
+        await waitFor(() => {
+          expect(view.container.querySelector('.daemon-status-card-content')?.textContent).toContain('v2026.6.0');
+          expect(view.container.querySelector('.daemon-auto-upgrade-state')).toBeTruthy();
+        });
+      } finally {
+        options.diffed = prevDiffed;
+      }
     }, 30_000);
 
     it('does not render or flash the desktop vertical rail with zero or unsettled sub-sessions across session and server switches', async () => {
@@ -18981,6 +19121,9 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     localStorage.setItem('rcc_server', 'srv-1');
     localStorage.setItem('rcc_session', 'deck_srv1_brain');
 
+    const latencyStore = await import('../src/server-latency-store.js');
+    latencyStore.setServerLatencyMs(null);
+
     const { App } = await importApp();
     render(<App />);
 
@@ -18989,7 +19132,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     const ws = wsInstances[wsInstances.length - 1];
 
     expect(srvIcon.getAttribute('data-last-heartbeat-at')).toBe(String(staleHeartbeatAt));
-    expect(screen.getByTestId('app-shell-session-tabs').getAttribute('data-latency-ms')).toBe('');
+    expect(latencyStore.getServerLatencyMs()).toBeNull();
 
     // Simulate correlated pong suppressed as an anomalous RTT spike: only onPongLiveness fires.
     await act(async () => {
@@ -18998,14 +19141,14 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
 
     const refreshedHeartbeat = Number(screen.getByTestId('server-icon-srv-1').getAttribute('data-last-heartbeat-at'));
     expect(refreshedHeartbeat).toBeGreaterThan(staleHeartbeatAt);
-    expect(screen.getByTestId('app-shell-session-tabs').getAttribute('data-latency-ms')).toBe('');
+    expect(latencyStore.getServerLatencyMs()).toBeNull();
 
-    // Normal RTT update updates latencyMs without regressing heartbeat
+    // Normal RTT update updates external server-latency-store without regressing heartbeat
     await act(async () => {
       ws.emitLatency(29);
       ws.emitPongLiveness();
     });
-    expect(screen.getByTestId('app-shell-session-tabs').getAttribute('data-latency-ms')).toBe('29');
+    expect(latencyStore.getServerLatencyMs()).toBe(29);
 
     // Explicit daemon.offline must NOT be promoted back online by subsequent pong liveness
     await act(async () => {
@@ -30763,7 +30906,13 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
         resolveSrv2Sessions({ sessions: srv2Sessions });
       });
       expect(document.activeElement).toBe(backToAlpha);
-      expect(screen.queryByTestId('pane-composer-deck_gamma_brain')).toBeNull();
+      // In Aggregate Workspace, previously visited srv-2/gamma stays mounted as an inactive resident pane
+      // and late B resolution must never activate it or steal focus from C.
+      expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-is-active')).toBe('true');
+      const gammaPaneAfterRace = screen.queryByTestId('session-pane-deck_gamma_brain');
+      if (gammaPaneAfterRace) {
+        expect(gammaPaneAfterRace.getAttribute('data-is-active')).toBe('false');
+      }
     } finally {
       syncedPrefs.enabled = false;
       view.unmount();
@@ -30975,8 +31124,12 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       const slowGamma = await screen.findByTestId('pane-composer-deck_gamma_brain');
       await waitFor(() => expect(document.activeElement).toBe(slowGamma));
 
-      // (b) Pressing Tab after >2500ms while target is still pending mount cancels deferred focus,
+      // (b) Pressing Tab after >2500ms while a cold (unmounted) target is still pending mount cancels deferred focus,
       //     and subsequent explicit switch still focuses normally
+      fireEvent.click(screen.getByText('server-select-srv-1'));
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'i', code: 'KeyI', altKey: true, bubbles: true, cancelable: true }));
+      });
       act(() => {
         window.dispatchEvent(new KeyboardEvent('keydown', { key: '1', code: 'Digit1', ctrlKey: true, bubbles: true, cancelable: true }));
       });

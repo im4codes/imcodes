@@ -45,6 +45,7 @@ import {
   __setCronPreCheckQueueLimitsForTests,
   __setCronPreCheckRunnerForTests,
   __setCronProcessCommandSenderForTests,
+  buildCronPreCheckSpawnEnv,
   executeCronJob,
   handleCronPreCheckCallbackRequest,
   sweepExpiredCronPreCheckCallbacks,
@@ -1000,6 +1001,206 @@ describe('daemon cron preCheck async runner, logs, callback & MCP tools', () => 
       await vi.advanceTimersByTimeAsync(0);
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it('buildCronPreCheckSpawnEnv appends node/imcodes dirs without overwriting PATH or leaking owner authority', () => {
+    const posixEnv = buildCronPreCheckSpawnEnv(
+      {
+        PATH: '/usr/bin:/bin',
+        ownerMachineAuthority: 'secret-owner-token',
+        IMCODES_OWNER_MACHINE_AUTHORITY: 'secret-owner-token-2',
+      },
+      { IMCODES_CRON_JOB_ID: 'job-1' },
+      {
+        platform: 'linux',
+        execPath: '/opt/node22/bin/node',
+        pathExists: (p) => p === '/opt/node22/bin/imcodes',
+      },
+    );
+    expect(posixEnv.PATH).toBe('/usr/bin:/bin:/opt/node22/bin');
+    expect(posixEnv.IMCODES_BIN).toBe('/opt/node22/bin/imcodes');
+    expect(posixEnv.IMCODES_CRON_JOB_ID).toBe('job-1');
+    expect(posixEnv.ownerMachineAuthority).toBeUndefined();
+    expect(posixEnv.IMCODES_OWNER_MACHINE_AUTHORITY).toBeUndefined();
+
+    // Preserve explicit IMCODES_BIN if already set
+    const preserved = buildCronPreCheckSpawnEnv(
+      { PATH: '/usr/bin', IMCODES_BIN: '/custom/bin/imcodes' },
+      undefined,
+      {
+        platform: 'linux',
+        execPath: '/opt/node22/bin/node',
+        pathExists: () => true,
+      },
+    );
+    expect(preserved.IMCODES_BIN).toBe('/custom/bin/imcodes');
+    expect(preserved.PATH).toBe('/usr/bin:/opt/node22/bin:/custom/bin');
+
+    // Windows mixed-case Path handling + APPDATA\npm\imcodes.cmd lookup
+    const winEnv = buildCronPreCheckSpawnEnv(
+      {
+        Path: 'C:\\Windows\\System32',
+        APPDATA: 'C:\\Users\\Alice\\AppData\\Roaming',
+      },
+      undefined,
+      {
+        platform: 'win32',
+        execPath: 'C:\\Program Files\\nodejs\\node.exe',
+        pathExists: (p) => p === 'C:\\Users\\Alice\\AppData\\Roaming\\npm\\imcodes.cmd',
+      },
+    );
+    expect(winEnv.Path).toBe('C:\\Windows\\System32;C:\\Program Files\\nodejs;C:\\Users\\Alice\\AppData\\Roaming\\npm');
+    expect(winEnv.PATH).toBeUndefined();
+    expect(winEnv.IMCODES_BIN).toBe('C:\\Users\\Alice\\AppData\\Roaming\\npm\\imcodes.cmd');
+
+    // Windows duplicate Path + PATH across baseEnv and ctx.env must collapse to ONE key (ctx.env wins)
+    const winOverride = buildCronPreCheckSpawnEnv(
+      {
+        Path: 'C:\\Windows\\System32',
+        AppData: 'C:\\Users\\Alice\\AppData\\Roaming',
+        OWNERMACHINEAUTHORITY: 'secret-win-upper',
+      },
+      {
+        PATH: 'C:\\Override\\Bin',
+      },
+      {
+        platform: 'win32',
+        execPath: 'C:\\Program Files\\nodejs\\node.exe',
+        pathExists: (p) => p === 'C:\\Users\\Alice\\AppData\\Roaming\\npm\\imcodes.cmd',
+      },
+    );
+    const winPathKeys = Object.keys(winOverride).filter((k) => k.toLowerCase() === 'path');
+    expect(winPathKeys).toEqual(['PATH']);
+    expect(winOverride.PATH).toBe('C:\\Override\\Bin;C:\\Program Files\\nodejs;C:\\Users\\Alice\\AppData\\Roaming\\npm');
+    expect(winOverride.Path).toBeUndefined();
+    expect(winOverride.IMCODES_BIN).toBe('C:\\Users\\Alice\\AppData\\Roaming\\npm\\imcodes.cmd');
+    expect(winOverride.OWNERMACHINEAUTHORITY).toBeUndefined();
+
+    // Reverse override (PATH in baseEnv, Path in ctx.env) and duplicate keys inside baseEnv
+    const winReverse = buildCronPreCheckSpawnEnv(
+      { PATH: 'C:\\Windows\\System32', Path: 'C:\\OldPath' },
+      { Path: 'C:\\NewPath' },
+      {
+        platform: 'win32',
+        execPath: 'C:\\Program Files\\nodejs\\node.exe',
+        pathExists: () => false,
+      },
+    );
+    expect(Object.keys(winReverse).filter((k) => k.toLowerCase() === 'path')).toEqual(['Path']);
+    expect(winReverse.Path).toBe('C:\\NewPath;C:\\Program Files\\nodejs');
+
+    // POSIX preserves distinct case-sensitive keys
+    const posixCase = buildCronPreCheckSpawnEnv(
+      { PATH: '/usr/bin', Path: '/custom/non-path-var' },
+      undefined,
+      {
+        platform: 'linux',
+        execPath: '/opt/node22/bin/node',
+        pathExists: () => false,
+      },
+    );
+    expect(posixCase.PATH).toBe('/usr/bin:/opt/node22/bin');
+    expect(posixCase.Path).toBe('/custom/non-path-var');
+
+    // Auto-inject Python SDK into PYTHONPATH + IMCODES_PYTHON_SDK / IMCODES_TS_SDK (POSIX file:// URL)
+    // Preserves caller PYTHONPATH verbatim (including leading/trailing spaces & empty cwd entries).
+    const posixSdk = buildCronPreCheckSpawnEnv(
+      {
+        PATH: '/usr/bin',
+        PYTHONPATH: ':/opt/ my lib ::/existing/pylib',
+        ownerMachineAuthority: 'secret-owner',
+      },
+      undefined,
+      {
+        platform: 'linux',
+        execPath: '/opt/node22/bin/node',
+        pythonSdkDir: '/opt/imcodes/dist/sdk/python',
+        tsSdkPath: '/opt/im codes/dist/src/sdk/index.js',
+        pathExists: (p) => (
+          p === '/opt/imcodes/dist/sdk/python/imcodes.py'
+          || p === '/opt/im codes/dist/src/sdk/index.js'
+        ),
+      },
+    );
+    expect(posixSdk.PYTHONPATH).toBe(':/opt/ my lib ::/existing/pylib:/opt/imcodes/dist/sdk/python');
+    expect(posixSdk.IMCODES_PYTHON_SDK).toBe('/opt/imcodes/dist/sdk/python');
+    expect(posixSdk.IMCODES_TS_SDK).toBe('file:///opt/im%20codes/dist/src/sdk/index.js');
+    expect(posixSdk.ownerMachineAuthority).toBeUndefined();
+
+    // Deduplicate without rewriting existing entries when SDK dir is already present
+    const posixDedup = buildCronPreCheckSpawnEnv(
+      {
+        PATH: '/usr/bin',
+        PYTHONPATH: ':/opt/ my lib :/opt/imcodes/dist/sdk/python/',
+      },
+      undefined,
+      {
+        platform: 'linux',
+        execPath: '/opt/node22/bin/node',
+        pythonSdkDir: '/opt/imcodes/dist/sdk/python',
+        tsSdkPath: '',
+        pathExists: (p) => p === '/opt/imcodes/dist/sdk/python/imcodes.py',
+      },
+    );
+    expect(posixDedup.PYTHONPATH).toBe(':/opt/ my lib :/opt/imcodes/dist/sdk/python/');
+
+    // Windows case-insensitive PYTHONPATH append + drive-letter file:// URL (spaces & # encoded)
+    const winSdk = buildCronPreCheckSpawnEnv(
+      {
+        Path: 'C:\\Windows\\System32',
+        PythonPath: 'C:\\Py Libs ;C:\\Another',
+      },
+      undefined,
+      {
+        platform: 'win32',
+        execPath: 'C:\\Program Files\\nodejs\\node.exe',
+        pythonSdkDir: 'C:\\imcodes\\dist\\sdk\\python',
+        tsSdkPath: 'C:\\Program Files\\IM Codes #1\\dist\\src\\sdk\\index.js',
+        pathExists: (p) => (
+          p === 'C:\\imcodes\\dist\\sdk\\python\\imcodes.py'
+          || p === 'C:\\Program Files\\IM Codes #1\\dist\\src\\sdk\\index.js'
+        ),
+      },
+    );
+    expect(Object.keys(winSdk).filter((k) => k.toLowerCase() === 'pythonpath')).toEqual(['PythonPath']);
+    expect(winSdk.PythonPath).toBe('C:\\Py Libs ;C:\\Another;C:\\imcodes\\dist\\sdk\\python');
+    expect(winSdk.IMCODES_PYTHON_SDK).toBe('C:\\imcodes\\dist\\sdk\\python');
+    expect(winSdk.IMCODES_TS_SDK).toBe('file:///C:/Program%20Files/IM%20Codes%20%231/dist/src/sdk/index.js');
+  });
+
+  it('spawns real preCheck child with dirname(process.execPath) in PATH and without ownerMachineAuthority', async () => {
+    const prevAuth = process.env.ownerMachineAuthority;
+    const prevAuthUpper = process.env.IMCODES_OWNER_MACHINE_AUTHORITY;
+    process.env.ownerMachineAuthority = 'should-never-leak';
+    process.env.IMCODES_OWNER_MACHINE_AUTHORITY = 'should-never-leak-2';
+    try {
+      await executeCronJob({
+        type: CRON_MSG.DISPATCH,
+        serverId: 'srv-1',
+        jobId: 'job-env-check',
+        jobName: 'Env Check',
+        executionId: 'exec-env-1',
+        projectName: 'proj',
+        targetRole: 'brain',
+        action: {
+          type: 'command',
+          command: 'Should fail to alert if env check failed',
+          preCheck: {
+            script: `node -e "const path=require('node:path'); const d=path.dirname(process.execPath); const entries=(process.env.PATH||'').split(path.delimiter); if(!entries.includes(d)) process.exit(2); if(process.env.ownerMachineAuthority||process.env.IMCODES_OWNER_MACHINE_AUTHORITY) process.exit(3);"`,
+            timeoutMs: 5_000,
+            triggerOn: { nonZeroExit: true, timeout: true },
+          },
+        },
+      }, mockServerLink as never);
+
+      await waitFor(() => sentResults.find((m) => m.jobId === 'job-env-check' && m.status === CRON_EXECUTION_STATUS_SKIPPED_OK));
+      expect(sentCommands).toHaveLength(0);
+    } finally {
+      if (prevAuth === undefined) delete process.env.ownerMachineAuthority;
+      else process.env.ownerMachineAuthority = prevAuth;
+      if (prevAuthUpper === undefined) delete process.env.IMCODES_OWNER_MACHINE_AUTHORITY;
+      else process.env.IMCODES_OWNER_MACHINE_AUTHORITY = prevAuthUpper;
     }
   });
 });

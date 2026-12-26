@@ -27,7 +27,10 @@ import { isFileUploadCanceled } from '../download-destination.js';
 import { installIframeZoomGuard } from '../cloud-docs-zoom-guard.js';
 import { useCloudDocsZoomGuardRef } from '../hooks/useCloudDocsZoomGuardRef.js';
 import { HTML_PREVIEW_SANDBOX } from '@shared/html-preview.js';
+import { normalizeOnlyOfficeClientEditorConfig } from '@shared/onlyoffice-service.js';
 import { createSafeHtmlPreviewDocument } from '../util/html-safe-preview.js';
+import { OFFSCREEN_HIDE_STYLE, teardownHostIframesWithSettled, teardownIframeElement, useHostIframesTeardownRef, useIframeTeardownRef, useImperativeIframeHost } from '../util/iframe-teardown.js';
+import { useFloatingPanelMinimized } from './floating-panel-context.js';
 
 export { loadOnlyOfficeScript };
 export { isMobileOnlyOfficeViewport };
@@ -58,6 +61,17 @@ export const COLLABORA_VIEWPORT_CAPTURE_TIMEOUT_MS = 250;
 export const COLLABORA_VIEWPORT_RESTORE_TIMEOUT_MS = 400;
 export const ONLYOFFICE_VIEWPORT_CAPTURE_TIMEOUT_MS = 250;
 export const ONLYOFFICE_VIEWPORT_RESTORE_TIMEOUT_MS = 250;
+export const WOPI_TOKEN_REFRESH_SKEW_MS = 30_000;
+
+export function isCollaboraWopiTokenExpired(
+  config: OnlyOfficeConfigResponse | null | undefined,
+  nowMs = Date.now(),
+): boolean {
+  if (!config || config.engine !== 'collabora') return false;
+  const ttl = config.wopiAccessTokenTtl;
+  if (typeof ttl !== 'number' || !Number.isFinite(ttl)) return false;
+  return ttl <= nowMs + WOPI_TOKEN_REFRESH_SKEW_MS;
+}
 
 export interface CollaboraViewportSnapshot {
   kind: 'collabora';
@@ -104,6 +118,23 @@ export interface LoadedDocRevision {
   docVersion?: number;
   saveSeq?: number;
   contentSha256?: string;
+  activeKey?: string;
+}
+
+function decodeDocVersionFromDocToken(docToken: string | undefined): number | null {
+  if (typeof docToken !== 'string' || !docToken) return null;
+  const parts = docToken.split('.');
+  if (parts.length < 2) return null;
+  try {
+    const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+    const json = JSON.parse(atob(padded)) as { docVersion?: unknown };
+    return typeof json.docVersion === 'number' && Number.isFinite(json.docVersion)
+      ? json.docVersion
+      : null;
+  } catch {
+    return null;
+  }
 }
 
 export function nextEditSyncStateOnEditorChange(
@@ -217,6 +248,8 @@ export interface OfficePreviewProps {
   onOpenShare?: () => void;
   /** Fired once when an active ONLYOFFICE document finishes loading (`events.onDocumentReady`). */
   onOnlyOfficeOpened?: (info: { mode: 'view' | 'edit'; fileType?: string }) => void;
+  /** Unmount heavy preview/editor iframes while retaining cached metadata/srcDoc for fast resume. */
+  offloaded?: boolean;
 }
 
 async function fetchArrayBuffer(url: string, signal: AbortSignal): Promise<ArrayBuffer> {
@@ -402,9 +435,10 @@ function normalizeDocxRasterImageSrc(src: string): string {
   return src;
 }
 
-function DocxPreview({ data }: { data: ArrayBuffer }) {
+function DocxPreview({ data, offloaded }: { data: ArrayBuffer; offloaded?: boolean }) {
   const [srcDoc, setSrcDoc] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const iframeTeardownRef = useIframeTeardownRef();
 
   useEffect(() => {
     let cancelled = false;
@@ -460,8 +494,18 @@ function DocxPreview({ data }: { data: ArrayBuffer }) {
 
   if (error) return <div style={{ color: 'var(--light-danger, #f87171)', padding: 12 }}>{error}</div>;
   if (!srcDoc) return <div style={{ padding: 12, color: 'var(--light-text-muted, #64748b)' }}>Loading...</div>;
+  if (offloaded) {
+    return (
+      <div
+        data-testid="docx-preview-offloaded"
+        aria-hidden="true"
+        style={{ width: '100%', height: '100%', minHeight: 360 }}
+      />
+    );
+  }
   return (
     <iframe
+      ref={iframeTeardownRef}
       data-testid="docx-preview-frame"
       title="DOCX Preview"
       sandbox={HTML_PREVIEW_SANDBOX}
@@ -700,13 +744,19 @@ export function resolveCollaboraFormAction(collaboraUrl: string, restorePending:
 function OnlyOfficeEditorSlot({
   slot,
   isActive,
+  isRetiring = false,
+  onRetired,
   mode,
   onFallbackLocal,
   onAutoFallbackLocal,
   onOnlyOfficeOpened,
   onEditorReady,
   onEditorStateChange,
+  onRequestRefreshFile,
   saveCollaboraOnReleaseRef,
+  requestCollaboraSaveRef,
+  canCaptureViewportRef,
+  isEditorReadyRef,
   allocateEditorGeneration,
   onEditorGenerationChange,
   liveOpHandlerRef,
@@ -719,13 +769,19 @@ function OnlyOfficeEditorSlot({
 }: {
   slot: EditorSlotEntry;
   isActive: boolean;
+  isRetiring?: boolean;
+  onRetired?: () => void;
   mode: 'view' | 'edit';
   onFallbackLocal?: () => void;
   onAutoFallbackLocal?: (reason: string) => void;
   onOnlyOfficeOpened?: (info: { mode: 'view' | 'edit'; fileType?: string }) => void;
   onEditorReady?: () => void;
   onEditorStateChange?: (modified: boolean, engine: 'onlyoffice' | 'collabora') => void;
+  onRequestRefreshFile?: () => void;
   saveCollaboraOnReleaseRef: { current: ((editorSessionToken: string) => boolean) | null };
+  requestCollaboraSaveRef?: { current: ((opts?: { dontSaveIfUnmodified?: boolean }) => Promise<boolean>) | null };
+  canCaptureViewportRef?: { current: (() => boolean) | null };
+  isEditorReadyRef?: { current: (() => boolean) | null };
   allocateEditorGeneration?: () => number;
   onEditorGenerationChange?: (generation: number) => void;
   liveOpHandlerRef?: { current: ((event: CloudDocLiveOpEvent) => void) | null };
@@ -741,12 +797,38 @@ function OnlyOfficeEditorSlot({
   const holderIdRef = useRef(`onlyoffice-editor-${Math.random().toString(36).slice(2, 10)}`);
   const collaboraFrameNameRef = useRef(`collabora-frame-${Math.random().toString(36).slice(2, 10)}`);
   const collaboraIframeRef = useRef<HTMLIFrameElement>(null);
+  const collaboraIframeHostRef = useImperativeIframeHost({
+    name: collaboraFrameNameRef.current,
+    title: t('office_preview.collabora_frame_title', 'Collabora Document Editor'),
+    testId: isRetiring
+      ? 'collabora-wopi-iframe-retiring'
+      : (isActive ? 'collabora-wopi-iframe' : 'collabora-wopi-iframe-staging'),
+    allow: 'clipboard-read; clipboard-write; fullscreen',
+    styleText: 'width:100%;height:100%;border:none;display:block;',
+    externalRef: collaboraIframeRef,
+  });
   const collaboraFormRef = useRef<HTMLFormElement>(null);
   const slotRootRef = useRef<HTMLDivElement | null>(null);
+  const slotRootTeardownRef = useHostIframesTeardownRef(slotRootRef);
   const editorInstanceRef = useRef<{ destroyEditor?: () => void } | null>(null);
   const editorGenerationRef = useRef(0);
   const isActiveRef = useRef(isActive);
-  isActiveRef.current = isActive;
+  isActiveRef.current = isActive && !isRetiring;
+  const onRetiredRef = useRef(onRetired);
+  onRetiredRef.current = onRetired;
+  const retiringStartedRef = useRef(false);
+  useEffect(() => {
+    if (!isRetiring || retiringStartedRef.current) return;
+    retiringStartedRef.current = true;
+    const dyingInstance = editorInstanceRef.current;
+    editorInstanceRef.current = null;
+    teardownHostIframesWithSettled(slotRootRef.current, () => {
+      if (dyingInstance?.destroyEditor) {
+        try { dyingInstance.destroyEditor(); } catch { /* ignore */ }
+      }
+      onRetiredRef.current?.();
+    });
+  }, [isRetiring]);
   const readyFiredRef = useRef(false);
   const wasPromotedRef = useRef(isActive);
   const onOnlyOfficeOpenedRef = useRef(onOnlyOfficeOpened);
@@ -755,6 +837,8 @@ function OnlyOfficeEditorSlot({
   onEditorReadyRef.current = onEditorReady;
   const onEditorStateChangeRef = useRef(onEditorStateChange);
   onEditorStateChangeRef.current = onEditorStateChange;
+  const onRequestRefreshFileRef = useRef(onRequestRefreshFile);
+  onRequestRefreshFileRef.current = onRequestRefreshFile;
   const onEditorGenerationChangeRef = useRef(onEditorGenerationChange);
   onEditorGenerationChangeRef.current = onEditorGenerationChange;
   const allocateEditorGenerationRef = useRef(allocateEditorGeneration);
@@ -795,12 +879,49 @@ function OnlyOfficeEditorSlot({
   const collaboraFormAction = ooConfig.collaboraUrl
     ? resolveCollaboraFormAction(
       ooConfig.collaboraUrl,
-      !isActive && slot.viewportToRestore?.kind === 'collabora',
+      slot.viewportToRestore?.kind === 'collabora',
     )
     : undefined;
   const resolvedDocumentType = ooConfig.documentType ?? ooConfig.config?.documentType;
   const resolvedFileType = ooConfig.fileType ?? ooConfig.config?.document?.fileType;
   const isCompactMobile = isMobileOnlyOfficeViewport();
+
+  const sendCollaboraSaveAndWait = useCallback((
+    opId: string,
+    targetOrigin: string,
+    opts?: { dontSaveIfUnmodified?: boolean },
+  ): Promise<boolean> => {
+    const frameWin = collaboraIframeRef.current?.contentWindow;
+    if (!frameWin) return Promise.resolve(false);
+    return new Promise<boolean>((resolve) => {
+      let done = false;
+      const waiter = (ok: boolean) => {
+        if (done) return;
+        done = true;
+        window.clearTimeout(timer);
+        collaboraRespWaitersRef.current.save.delete(opId);
+        resolve(ok);
+      };
+      const timer = window.setTimeout(() => waiter(false), 4_000);
+      collaboraRespWaitersRef.current.save.set(opId, waiter);
+      try {
+        frameWin.postMessage(
+          JSON.stringify({
+            MessageId: 'Action_Save',
+            SendTime: Date.now(),
+            Values: {
+              DontTerminateEdit: true,
+              DontSaveIfUnmodified: opts?.dontSaveIfUnmodified ?? false,
+              ExtendedData: `imcodesOpId=${opId}`,
+            },
+          }),
+          targetOrigin,
+        );
+      } catch {
+        waiter(false);
+      }
+    });
+  }, []);
 
   useEffect(() => {
     if (!liveOpHandlerRef || !isActive) return;
@@ -928,41 +1049,7 @@ function OnlyOfficeEditorSlot({
           });
 
         const sendSaveAndWait = (opId: string) =>
-          new Promise<boolean>((resolve) => {
-            let done = false;
-            const waiter = (ok: boolean) => {
-              if (done) return;
-              done = true;
-              window.clearTimeout(timer);
-              resolve(ok);
-            };
-            const timer = window.setTimeout(() => {
-              if (done) return;
-              done = true;
-              collaboraRespWaitersRef.current.save.delete(opId);
-              resolve(false);
-            }, 4_000);
-            collaboraRespWaitersRef.current.save.set(opId, waiter);
-            try {
-              frameWin.postMessage(
-                JSON.stringify({
-                  MessageId: 'Action_Save',
-                  SendTime: Date.now(),
-                  Values: {
-                    DontTerminateEdit: true,
-                    DontSaveIfUnmodified: false,
-                    ExtendedData: `imcodesOpId=${opId}`,
-                  },
-                }),
-                targetOrigin,
-              );
-            } catch {
-              collaboraRespWaitersRef.current.save.delete(opId);
-              window.clearTimeout(timer);
-              done = true;
-              resolve(false);
-            }
-          });
+          sendCollaboraSaveAndWait(opId, targetOrigin, { dontSaveIfUnmodified: false });
 
         void (async () => {
           if (!isActiveMount || expectedRoomId !== (expectedRoomIdProp ?? ooConfig.editorRoomId ?? '').trim()) {
@@ -1065,6 +1152,47 @@ function OnlyOfficeEditorSlot({
   }, [isActive, isCollabora, ooConfig.collaboraUrl, ooConfig.editorSessionToken, saveCollaboraOnReleaseRef]);
 
   useEffect(() => {
+    if (!isActive) return;
+    const isReady = () => readyFiredRef.current;
+    const canCapture = () => {
+      if (isCollabora) {
+        return Boolean(readyFiredRef.current && collaboraIframeRef.current?.contentWindow && ooConfig.collaboraUrl);
+      }
+      const ch = ooPluginChannelRef.current;
+      return Boolean(ch && ch.ready && ch.generation === editorGenerationRef.current);
+    };
+    if (isEditorReadyRef) isEditorReadyRef.current = isReady;
+    if (canCaptureViewportRef) canCaptureViewportRef.current = canCapture;
+    return () => {
+      if (isEditorReadyRef && isEditorReadyRef.current === isReady) isEditorReadyRef.current = null;
+      if (canCaptureViewportRef && canCaptureViewportRef.current === canCapture) canCaptureViewportRef.current = null;
+    };
+  }, [isActive, isCollabora, ooConfig.collaboraUrl, isEditorReadyRef, canCaptureViewportRef]);
+
+  useEffect(() => {
+    if (!requestCollaboraSaveRef || !isActive || !isCollabora || !ooConfig.collaboraUrl) return;
+    const targetOrigin = (() => {
+      try {
+        return new URL(ooConfig.collaboraUrl!, window.location.origin).origin;
+      } catch {
+        return window.location.origin;
+      }
+    })();
+    const requestSave = (opts?: { dontSaveIfUnmodified?: boolean }): Promise<boolean> => {
+      if (!readyFiredRef.current || !collaboraIframeRef.current?.contentWindow) {
+        return Promise.resolve(false);
+      }
+      return sendCollaboraSaveAndWait(nextViewportRequestId('collab_save'), targetOrigin, opts);
+    };
+    requestCollaboraSaveRef.current = requestSave;
+    return () => {
+      if (requestCollaboraSaveRef.current === requestSave) {
+        requestCollaboraSaveRef.current = null;
+      }
+    };
+  }, [requestCollaboraSaveRef, isActive, isCollabora, ooConfig.collaboraUrl, sendCollaboraSaveAndWait]);
+
+  useEffect(() => {
     if (!captureViewportRef || !isActive) return;
     const capture = (): Promise<EditorViewportSnapshot | null> => {
       if (isCollabora) {
@@ -1159,7 +1287,7 @@ function OnlyOfficeEditorSlot({
   }, [ooConfig]);
 
   useEffect(() => {
-    if (!isCollabora || scriptError) return;
+    if (!isCollabora || isRetiring || scriptError) return;
     const collaboraUrl = ooConfig.collaboraUrl;
     const accessToken = ooConfig.wopiAccessToken;
     if (!collaboraUrl || !accessToken) return;
@@ -1356,6 +1484,10 @@ function OnlyOfficeEditorSlot({
             mode: modeRef.current,
             fileType: resolvedFileType,
           });
+          const activeSnap = slot.viewportToRestore;
+          if (activeSnap && activeSnap.kind === 'collabora') {
+            void restoreCollaboraViewport(activeSnap);
+          }
           return;
         }
         const stagingGen = slot.stagingGeneration;
@@ -1429,11 +1561,15 @@ function OnlyOfficeEditorSlot({
       clearLoadTimer();
       window.removeEventListener('message', onWindowMessage);
       iframeEl?.removeEventListener('load', onIframeLoad);
+      teardownIframeElement(iframeEl);
+      if (isActiveRef.current) {
+        saveCollaboraOnReleaseRef.current = null;
+      }
     };
   }, [isCollabora, scriptError, ooConfig.collaboraUrl, ooConfig.wopiAccessToken, ooConfig.wopiAccessTokenTtl, ooConfig.editorSessionToken, resolvedFileType, retryCount, saveCollaboraOnReleaseRef]);
 
   useEffect(() => {
-    if (isCollabora) return;
+    if (isCollabora || isRetiring) return;
     const generation = allocateEditorGenerationRef.current
       ? allocateEditorGenerationRef.current()
       : (editorGenerationRef.current + 1);
@@ -1676,13 +1812,20 @@ function OnlyOfficeEditorSlot({
           throw new Error('DocsAPI.DocEditor is unavailable');
         }
         if (editorInstanceRef.current?.destroyEditor) {
-          try { editorInstanceRef.current.destroyEditor(); } catch { /* ignore */ }
+          const prevInstance = editorInstanceRef.current;
           editorInstanceRef.current = null;
+          teardownHostIframesWithSettled(slotRootRef.current, () => {
+            try { prevInstance.destroyEditor?.(); } catch { /* ignore */ }
+          });
         }
         const rawConfig = ooConfig.config as unknown as Record<string, unknown>;
+        const sanitizedConfig = normalizeOnlyOfficeClientEditorConfig(rawConfig, {
+          fileType: ooConfig.fileType,
+          documentType: ooConfig.documentType,
+        });
         const existingEvents = (
-          rawConfig.events && typeof rawConfig.events === 'object'
-            ? rawConfig.events
+          sanitizedConfig.events && typeof sanitizedConfig.events === 'object'
+            ? sanitizedConfig.events
             : {}
         ) as Record<string, unknown>;
         const prevOnDocumentReady = typeof existingEvents.onDocumentReady === 'function'
@@ -1690,6 +1833,9 @@ function OnlyOfficeEditorSlot({
           : undefined;
         const prevOnDocumentStateChange = typeof existingEvents.onDocumentStateChange === 'function'
           ? (existingEvents.onDocumentStateChange as (...args: unknown[]) => unknown)
+          : undefined;
+        const prevOnRequestRefreshFile = typeof existingEvents.onRequestRefreshFile === 'function'
+          ? (existingEvents.onRequestRefreshFile as (...args: unknown[]) => unknown)
           : undefined;
         const prevOnError = typeof existingEvents.onError === 'function'
           ? (existingEvents.onError as (...args: unknown[]) => unknown)
@@ -1703,7 +1849,7 @@ function OnlyOfficeEditorSlot({
           || (createdInstance !== null && editorInstanceRef.current !== createdInstance)
         );
         const editorConfig: Record<string, unknown> = {
-          ...rawConfig,
+          ...sanitizedConfig,
           events: {
             ...existingEvents,
             onDocumentReady: (...args: unknown[]) => {
@@ -1719,6 +1865,10 @@ function OnlyOfficeEditorSlot({
                   mode: modeRef.current,
                   fileType: ooConfig.config?.document?.fileType,
                 });
+                const activeSnap = slot.viewportToRestore;
+                if (activeSnap && activeSnap.kind === 'onlyoffice') {
+                  void restoreOnlyOfficeViewport(activeSnap);
+                }
                 return existingResult;
               }
               const stagingGen = slot.stagingGeneration;
@@ -1746,6 +1896,13 @@ function OnlyOfficeEditorSlot({
               }
               return existingResult;
             },
+            onRequestRefreshFile: (...args: unknown[]) => {
+              const existingResult = prevOnRequestRefreshFile?.(...args);
+              if (!isStaleInstance() && isActiveRef.current) {
+                onRequestRefreshFileRef.current?.();
+              }
+              return existingResult;
+            },
             onError: (...args: unknown[]) => {
               if (!readyFired) {
                 failedBeforeReady = true;
@@ -1763,9 +1920,11 @@ function OnlyOfficeEditorSlot({
         );
         createdInstance = instance;
         if (cancelled || disposed || editorGenerationRef.current !== generation) {
-          if (instance?.destroyEditor) {
-            try { instance.destroyEditor(); } catch { /* ignore */ }
-          }
+          teardownHostIframesWithSettled(slotRootRef.current, () => {
+            if (instance?.destroyEditor) {
+              try { instance.destroyEditor(); } catch { /* ignore */ }
+            }
+          });
           return;
         }
         editorInstanceRef.current = instance;
@@ -1800,10 +1959,13 @@ function OnlyOfficeEditorSlot({
         resolve({ applied: false, reason: 'editor_disposed' });
       }
       pendingOoLiveOpsRef.current.clear();
-      if (editorInstanceRef.current?.destroyEditor) {
-        try { editorInstanceRef.current.destroyEditor(); } catch { /* ignore */ }
-        editorInstanceRef.current = null;
-      }
+      const dyingInstance = editorInstanceRef.current;
+      editorInstanceRef.current = null;
+      teardownHostIframesWithSettled(slotRootRef.current, () => {
+        if (dyingInstance?.destroyEditor) {
+          try { dyingInstance.destroyEditor(); } catch { /* ignore */ }
+        }
+      });
     };
   }, [isCollabora, ooConfig, retryCount]);
 
@@ -1840,30 +2002,27 @@ function OnlyOfficeEditorSlot({
 
   return (
     <div
-      ref={slotRootRef}
+      ref={slotRootTeardownRef}
       className={`office-preview-editor-slot${isActive ? ' is-active' : ' is-staging'}`}
-      data-testid={isActive ? 'office-preview-slot-active' : 'office-preview-slot-staging'}
+      data-testid={isRetiring
+        ? 'office-preview-slot-retiring'
+        : (isActive ? 'office-preview-slot-active' : 'office-preview-slot-staging')}
       aria-hidden={isActive ? undefined : 'true'}
-      style={{
-        position: 'absolute',
-        inset: 0,
-        width: '100%',
-        height: '100%',
-        zIndex: isActive ? 2 : 1,
-        opacity: isActive ? 1 : 0,
-        pointerEvents: isActive ? 'auto' : 'none',
-      }}
+      style={isRetiring
+        ? { ...OFFSCREEN_HIDE_STYLE, zIndex: -1 }
+        : {
+            position: 'absolute',
+            inset: 0,
+            width: '100%',
+            height: '100%',
+            zIndex: isActive ? 2 : 1,
+            opacity: isActive ? 1 : 0,
+            pointerEvents: isActive ? 'auto' : 'none',
+          }}
     >
       {isCollabora && ooConfig.collaboraUrl && ooConfig.wopiAccessToken ? (
         <div style={{ width: '100%', height: '100%' }}>
-          <iframe
-            ref={collaboraIframeRef}
-            name={collaboraFrameNameRef.current}
-            title={t('office_preview.collabora_frame_title', 'Collabora Document Editor')}
-            data-testid={isActive ? 'collabora-wopi-iframe' : 'collabora-wopi-iframe-staging'}
-            allow="clipboard-read; clipboard-write; fullscreen"
-            style={{ width: '100%', height: '100%', border: 'none', display: 'block' }}
-          />
+          <div ref={collaboraIframeHostRef} style={{ width: '100%', height: '100%' }} />
           <form
             ref={collaboraFormRef}
             method="POST"
@@ -1886,7 +2045,13 @@ function OnlyOfficeEditorSlot({
           </form>
         </div>
       ) : (
-        <div id={holderIdRef.current} data-testid={isActive ? 'onlyoffice-editor-holder' : 'onlyoffice-editor-holder-staging'} style={{ width: '100%', height: '100%' }} />
+        <div
+          id={holderIdRef.current}
+          data-testid={isRetiring
+            ? 'onlyoffice-editor-holder-retiring'
+            : (isActive ? 'onlyoffice-editor-holder' : 'onlyoffice-editor-holder-staging')}
+          style={{ width: '100%', height: '100%' }}
+        />
       )}
     </div>
   );
@@ -1905,7 +2070,11 @@ function OnlyOfficeEmbeddedEditor({
   onOnlyOfficeOpened,
   onEditorReady,
   onEditorStateChange,
+  onRequestRefreshFile,
   saveCollaboraOnReleaseRef,
+  requestCollaboraSaveRef,
+  canCaptureViewportRef,
+  isEditorReadyRef,
   allocateEditorGeneration,
   onEditorGenerationChange,
   liveOpHandlerRef,
@@ -1923,6 +2092,7 @@ function OnlyOfficeEmbeddedEditor({
   captureViewportRef,
   onStagingReady,
   onStagingFailed,
+  offloaded = false,
 }: {
   activeSlot: EditorSlotEntry;
   stagingSlot: EditorSlotEntry | null;
@@ -1936,7 +2106,11 @@ function OnlyOfficeEmbeddedEditor({
   onOnlyOfficeOpened?: (info: { mode: 'view' | 'edit'; fileType?: string }) => void;
   onEditorReady?: () => void;
   onEditorStateChange?: (modified: boolean, engine: 'onlyoffice' | 'collabora') => void;
+  onRequestRefreshFile?: () => void;
   saveCollaboraOnReleaseRef: { current: ((editorSessionToken: string) => boolean) | null };
+  requestCollaboraSaveRef?: { current: ((opts?: { dontSaveIfUnmodified?: boolean }) => Promise<boolean>) | null };
+  canCaptureViewportRef?: { current: (() => boolean) | null };
+  isEditorReadyRef?: { current: (() => boolean) | null };
   allocateEditorGeneration?: () => number;
   onEditorGenerationChange?: (generation: number) => void;
   liveOpHandlerRef?: { current: ((event: CloudDocLiveOpEvent) => void) | null };
@@ -1954,11 +2128,37 @@ function OnlyOfficeEmbeddedEditor({
   captureViewportRef?: { current: (() => Promise<EditorViewportSnapshot | null>) | null };
   onStagingReady?: (generation: number) => void;
   onStagingFailed?: (generation: number, reason: string) => void;
+  offloaded?: boolean;
 }) {
   const { t } = useTranslation();
   const ooConfig = activeSlot.config;
   const editorWrapRef = useRef<HTMLDivElement | null>(null);
   const editorHostRef = useRef<HTMLDivElement | null>(null);
+  const prevLiveSlotsRef = useRef<EditorSlotEntry[]>([]);
+  const retiringSlotsRef = useRef<Map<number, EditorSlotEntry>>(new Map());
+  const [retiredSlotKeys, setRetiredSlotKeys] = useState<Set<number>>(() => new Set());
+  const mountSeqRef = useRef(0);
+  const prevOffloadedRef = useRef(offloaded);
+  if (prevOffloadedRef.current && !offloaded) {
+    mountSeqRef.current += 1;
+  }
+  prevOffloadedRef.current = offloaded;
+  const activeKeyPrefix = mountSeqRef.current * 1_000_000;
+  const liveSlots: Array<{ renderKey: number; slot: EditorSlotEntry; isActive: boolean }> = offloaded
+    ? []
+    : [
+        { renderKey: activeKeyPrefix + activeSlot.slotKey, slot: activeSlot, isActive: true },
+        ...(stagingSlot ? [{ renderKey: activeKeyPrefix + stagingSlot.slotKey, slot: stagingSlot, isActive: false }] : []),
+      ];
+  const liveKeys = new Set(liveSlots.map((item) => item.renderKey));
+  for (const prev of prevLiveSlotsRef.current) {
+    if (!liveKeys.has(prev.slotKey) && !retiringSlotsRef.current.has(prev.slotKey) && !retiredSlotKeys.has(prev.slotKey)) {
+      retiringSlotsRef.current.set(prev.slotKey, prev);
+    }
+  }
+  prevLiveSlotsRef.current = liveSlots.map((item) => ({ ...item.slot, slotKey: item.renderKey }));
+  const retiringEntries = Array.from(retiringSlotsRef.current.entries())
+    .filter(([k]) => !liveKeys.has(k) && !retiredSlotKeys.has(k));
   const embeddedRootRef = useCloudDocsZoomGuardRef<HTMLDivElement>();
   const resolvedDocumentType = ooConfig.documentType ?? ooConfig.config?.documentType;
   const resolvedFileType = ooConfig.fileType ?? ooConfig.config?.document?.fileType;
@@ -1992,15 +2192,17 @@ function OnlyOfficeEmbeddedEditor({
   onDownloadRef.current = onDownload;
 
   useEffect(() => {
-    if (controlsHandleRef) {
-      controlsHandleRef.current = {
-        toggleFullscreen: () => onToggleFullscreenRef.current(),
-        fallbackLocal: () => onFallbackLocalRef.current?.(),
-        triggerDownload: () => onDownloadRef.current?.(),
-      };
-    }
+    if (!controlsHandleRef) return;
+    const handle: OfficePreviewControlsHandle = {
+      toggleFullscreen: () => onToggleFullscreenRef.current(),
+      fallbackLocal: () => onFallbackLocalRef.current?.(),
+      triggerDownload: () => onDownloadRef.current?.(),
+    };
+    controlsHandleRef.current = handle;
     return () => {
-      if (controlsHandleRef) controlsHandleRef.current = null;
+      if (controlsHandleRef.current === handle) {
+        controlsHandleRef.current = null;
+      }
     };
   }, [controlsHandleRef]);
 
@@ -2323,42 +2525,67 @@ function OnlyOfficeEmbeddedEditor({
           className="office-preview-editor-host"
           data-testid="onlyoffice-editor-host"
         >
-          <OnlyOfficeEditorSlot
-            key={activeSlot.slotKey}
-            slot={activeSlot}
-            isActive={true}
-            mode={mode}
-            onFallbackLocal={onFallbackLocal}
-            onAutoFallbackLocal={onAutoFallbackLocal}
-            onOnlyOfficeOpened={onOnlyOfficeOpened}
-            onEditorReady={onEditorReady}
-            onEditorStateChange={onEditorStateChange}
-            saveCollaboraOnReleaseRef={saveCollaboraOnReleaseRef}
-            allocateEditorGeneration={allocateEditorGeneration}
-            onEditorGenerationChange={onEditorGenerationChange}
-            liveOpHandlerRef={liveOpHandlerRef}
-            onSendLiveAck={onSendLiveAck}
-            expectedRoomId={expectedRoomIdProp}
-            expectedMountId={expectedMountId}
-            captureViewportRef={captureViewportRef}
-          />
-          {stagingSlot && (
-            <OnlyOfficeEditorSlot
-              key={stagingSlot.slotKey}
-              slot={stagingSlot}
-              isActive={false}
-              mode={mode}
-              onEditorStateChange={onEditorStateChange}
-              saveCollaboraOnReleaseRef={saveCollaboraOnReleaseRef}
-              allocateEditorGeneration={allocateEditorGeneration}
-              onEditorGenerationChange={onEditorGenerationChange}
-              onSendLiveAck={onSendLiveAck}
-              expectedRoomId={expectedRoomIdProp}
-              expectedMountId={expectedMountId}
-              onStagingReady={onStagingReady}
-              onStagingFailed={onStagingFailed}
+          {offloaded && (
+            <div
+              data-testid="office-preview-offloaded"
+              aria-hidden="true"
+              style={{ width: '100%', height: '100%' }}
             />
           )}
+          {(() => {
+            // Merge retiring and live slots into ONE keyed array sorted by renderKey so
+            // Preact transitions the exact same OnlyOfficeEditorSlot instance to
+            // `isRetiring={true}` without unmounting/remounting or re-submitting forms!
+            const allSlots = [
+              ...retiringEntries.map(([renderKey, retiringSlot]) => ({
+                renderKey,
+                slot: retiringSlot,
+                isActive: false,
+                isRetiring: true,
+              })),
+              ...liveSlots.map((item) => ({
+                ...item,
+                isRetiring: false,
+              })),
+            ].sort((a, b) => a.renderKey - b.renderKey);
+
+            return allSlots.map(({ renderKey, slot: currentSlot, isActive: slotIsActive, isRetiring: slotIsRetiring }) => (
+              <OnlyOfficeEditorSlot
+                key={renderKey}
+                slot={currentSlot}
+                isActive={slotIsActive}
+                isRetiring={slotIsRetiring}
+                onRetired={slotIsRetiring ? () => {
+                  retiringSlotsRef.current.delete(renderKey);
+                  setRetiredSlotKeys((prev) => {
+                    const next = new Set(prev);
+                    next.add(renderKey);
+                    return next;
+                  });
+                } : undefined}
+                mode={mode}
+                onFallbackLocal={!slotIsRetiring && slotIsActive ? onFallbackLocal : undefined}
+                onAutoFallbackLocal={!slotIsRetiring && slotIsActive ? onAutoFallbackLocal : undefined}
+                onOnlyOfficeOpened={!slotIsRetiring && slotIsActive ? onOnlyOfficeOpened : undefined}
+                onEditorReady={!slotIsRetiring && slotIsActive ? onEditorReady : undefined}
+                onEditorStateChange={onEditorStateChange}
+                onRequestRefreshFile={!slotIsRetiring && slotIsActive ? onRequestRefreshFile : undefined}
+                saveCollaboraOnReleaseRef={saveCollaboraOnReleaseRef}
+                requestCollaboraSaveRef={!slotIsRetiring && slotIsActive ? requestCollaboraSaveRef : undefined}
+                canCaptureViewportRef={!slotIsRetiring && slotIsActive ? canCaptureViewportRef : undefined}
+                isEditorReadyRef={!slotIsRetiring && slotIsActive ? isEditorReadyRef : undefined}
+                allocateEditorGeneration={allocateEditorGeneration}
+                onEditorGenerationChange={onEditorGenerationChange}
+                liveOpHandlerRef={!slotIsRetiring && slotIsActive ? liveOpHandlerRef : undefined}
+                onSendLiveAck={onSendLiveAck}
+                expectedRoomId={expectedRoomIdProp}
+                expectedMountId={expectedMountId}
+                captureViewportRef={!slotIsRetiring && slotIsActive ? captureViewportRef : undefined}
+                onStagingReady={!slotIsRetiring && !slotIsActive ? onStagingReady : undefined}
+                onStagingFailed={!slotIsRetiring && !slotIsActive ? onStagingFailed : undefined}
+              />
+            ));
+          })()}
         </div>
       </div>
     </div>
@@ -2395,8 +2622,11 @@ function OfficePreviewDocument({
   controlsHandleRef,
   onOpenShare,
   onOnlyOfficeOpened,
+  offloaded,
 }: OfficePreviewProps) {
   const { t } = useTranslation();
+  const panelMinimized = useFloatingPanelMinimized();
+  const isOffloaded = Boolean(offloaded || panelMinimized);
   const hasRemoteTarget = Boolean(cloudDocId || serverId);
   const [data, setData] = useState<ArrayBuffer | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -2475,6 +2705,22 @@ function OfficePreviewDocument({
   const activeSessionRef = useRef<{ token: string; engine?: OnlyOfficeConfigResponse['engine'] } | null>(null);
   const stagingSessionRef = useRef<{ token: string; engine?: OnlyOfficeConfigResponse['engine'] } | null>(null);
   const configRequestGenRef = useRef(0);
+  const [offloadReady, setOffloadReady] = useState(isOffloaded);
+  const offloadReadyRef = useRef(offloadReady);
+  offloadReadyRef.current = offloadReady;
+  const isOffloadedRef = useRef(isOffloaded);
+  isOffloadedRef.current = isOffloaded;
+  const offloadGenRef = useRef(0);
+  const editMutationGenRef = useRef(0);
+  const configBaseDocVersionRef = useRef<number | null>(null);
+  const savedViewportRef = useRef<EditorViewportSnapshot | null>(null);
+  const collaboraHandoffSavingRef = useRef(false);
+  const onlyofficeModifiedRef = useRef(false);
+  const pendingRestoreNeedsRefreshRef = useRef(false);
+  const requestCollaboraSaveRef = useRef<((opts?: { dontSaveIfUnmodified?: boolean }) => Promise<boolean>) | null>(null);
+  const canCaptureViewportRef = useRef<(() => boolean) | null>(null);
+  const isEditorReadyRef = useRef<(() => boolean) | null>(null);
+  const prevOffloadedRef = useRef(isOffloaded);
 
   const releaseTrackedSession = useCallback((
     session: { token: string; engine?: OnlyOfficeConfigResponse['engine'] } | null,
@@ -2483,8 +2729,10 @@ function OfficePreviewDocument({
     if (!cloudDocId || !session?.token) return;
     const collaboraSaving = allowCollaboraSave
       && session.engine === 'collabora'
-      && editSyncStateRef.current === 'dirty'
-      && saveCollaboraOnReleaseRef.current?.(session.token) === true;
+      && (
+        collaboraHandoffSavingRef.current
+        || (editSyncStateRef.current === 'dirty' && saveCollaboraOnReleaseRef.current?.(session.token) === true)
+      );
     globalTaskModeStore.releaseCloudDocEditorSession?.(cloudDocId, session.token, collaboraSaving);
     void releaseCloudDocEditorSession(cloudDocId, session.token, collaboraSaving).catch(() => {});
   }, [cloudDocId]);
@@ -2531,6 +2779,9 @@ function OfficePreviewDocument({
     activeSessionRef.current = null;
     releaseTrackedSession(staleActive, false);
     editSyncStateRef.current = 'clean';
+    onlyofficeModifiedRef.current = false;
+    editMutationGenRef.current += 1;
+    configBaseDocVersionRef.current = null;
     pendingExternalRevisionRef.current = null;
     loadedRevisionRef.current = null;
     liveEditorGenerationRef.current = undefined;
@@ -2575,7 +2826,224 @@ function OfficePreviewDocument({
   const useOnlyOfficeRef = useRef(useOnlyOffice);
   useOnlyOfficeRef.current = useOnlyOffice;
 
+  const isCurrentEditorSafeToOffload = useCallback((slot: EditorSlotEntry | null): boolean => {
+    if (!slot || !useOnlyOfficeRef.current) return true;
+    if (effectiveModeRef.current !== 'edit') return true;
+    if (slot.config.engine === 'collabora') {
+      if (editSyncStateRef.current === 'dirty') return false;
+      const ready = isEditorReadyRef.current?.() === true;
+      return !ready || editSyncStateRef.current === 'clean';
+    }
+    return editSyncStateRef.current !== 'dirty' && !onlyofficeModifiedRef.current;
+  }, []);
+
+  const beginOffloadHandoff = useCallback(() => {
+    const gen = ++offloadGenRef.current;
+    cancelBackgroundRefresh();
+    const currentSlot = activeSlotRef.current;
+    const targetSlotKey = currentSlot?.slotKey;
+    const startMutationGen = editMutationGenRef.current;
+    const engine = currentSlot?.config.engine;
+    const ready = isEditorReadyRef.current?.() === true;
+    const inEditMode = effectiveModeRef.current === 'edit';
+
+    const isSameTarget = () => (
+      gen === offloadGenRef.current
+      && isOffloadedRef.current
+      && activeSlotRef.current?.slotKey === targetSlotKey
+    );
+
+    const finishWithViewportCapture = () => {
+      if (!isSameTarget() || !isCurrentEditorSafeToOffload(activeSlotRef.current)) return;
+      if (canCaptureViewportRef.current?.() === true && captureViewportRef.current) {
+        void captureViewportRef.current()
+          .catch(() => null)
+          .then((snap) => {
+            if (!isSameTarget() || !isCurrentEditorSafeToOffload(activeSlotRef.current)) return;
+            if (snap) savedViewportRef.current = snap;
+            setOffloadReady(true);
+          });
+        return;
+      }
+      setOffloadReady(true);
+    };
+
+    if (!currentSlot || !useOnlyOfficeRef.current) {
+      collaboraHandoffSavingRef.current = false;
+      setOffloadReady(true);
+      return;
+    }
+
+    if (engine === 'collabora') {
+      const mustConfirmSave = inEditMode && (
+        editSyncStateRef.current === 'dirty'
+        || (ready && editSyncStateRef.current !== 'clean')
+      );
+      if (!mustConfirmSave) {
+        collaboraHandoffSavingRef.current = false;
+        finishWithViewportCapture();
+        return;
+      }
+      const requestSave = requestCollaboraSaveRef.current;
+      if (!requestSave) {
+        collaboraHandoffSavingRef.current = false;
+        return;
+      }
+      collaboraHandoffSavingRef.current = true;
+      void requestSave({ dontSaveIfUnmodified: editSyncStateRef.current !== 'dirty' })
+        .catch(() => false)
+        .then((confirmed) => {
+          if (!isSameTarget()) return;
+          collaboraHandoffSavingRef.current = false;
+          const mutatedDuringSave = editMutationGenRef.current !== startMutationGen;
+          if (!confirmed) {
+            if (mutatedDuringSave && isCurrentEditorSafeToOffload(activeSlotRef.current)) {
+              finishWithViewportCapture();
+            }
+            return;
+          }
+          if (!mutatedDuringSave) {
+            editSyncStateRef.current = 'clean';
+            finishWithViewportCapture();
+            return;
+          }
+          if (isCurrentEditorSafeToOffload(activeSlotRef.current)) {
+            finishWithViewportCapture();
+          }
+        });
+      return;
+    }
+
+    if (!isCurrentEditorSafeToOffload(currentSlot)) {
+      collaboraHandoffSavingRef.current = false;
+      return;
+    }
+
+    collaboraHandoffSavingRef.current = false;
+    finishWithViewportCapture();
+  }, [cancelBackgroundRefresh, isCurrentEditorSafeToOffload]);
+
+  useEffect(() => {
+    const wasOffloaded = prevOffloadedRef.current;
+    prevOffloadedRef.current = isOffloaded;
+    if (isOffloaded) {
+      if (!wasOffloaded) {
+        beginOffloadHandoff();
+      }
+      return;
+    }
+    if (!wasOffloaded) return;
+
+    offloadGenRef.current += 1;
+    collaboraHandoffSavingRef.current = false;
+    if (!offloadReadyRef.current) {
+      return;
+    }
+    const currentSlot = activeSlotRef.current;
+    const isOnlyOfficeSlot = currentSlot?.config.engine === 'onlyoffice';
+    const cachedKey = currentSlot?.config.editorSessionKey ?? currentSlot?.config.config?.document?.key ?? '';
+    const onlyofficeCloudVersionState: 'fresh' | 'stale' | 'unknown' = (() => {
+      if (!isOnlyOfficeSlot || !cloudDocId) return 'fresh';
+      if (typeof configBaseDocVersionRef.current !== 'number' || typeof loadedRevisionRef.current?.docVersion !== 'number') {
+        return 'unknown';
+      }
+      return loadedRevisionRef.current.docVersion > configBaseDocVersionRef.current ? 'stale' : 'fresh';
+    })();
+    const onlyofficeRemoteKeyStale = Boolean(
+      isOnlyOfficeSlot
+      && !cloudDocId
+      && serverId
+      && loadedRevisionRef.current?.activeKey
+      && cachedKey
+      && loadedRevisionRef.current.activeKey !== cachedKey,
+    );
+    const needsRefresh = pendingRestoreNeedsRefreshRef.current
+      || onlyofficeCloudVersionState !== 'fresh'
+      || onlyofficeRemoteKeyStale
+      || (currentSlot?.config.engine === 'collabora' && isCollaboraWopiTokenExpired(currentSlot.config));
+    if (needsRefresh && hasRemoteTarget && !ooState.forceLocal) {
+      pendingRestoreNeedsRefreshRef.current = false;
+      setOoRetryKey((k) => k + 1);
+      return;
+    }
+    const finishRestore = () => {
+      const restoreViewport = savedViewportRef.current;
+      savedViewportRef.current = null;
+      if (currentSlot && restoreViewport) {
+        setActiveSlot({
+          ...currentSlot,
+          slotKey: ++slotKeyCounterRef.current,
+          viewportToRestore: restoreViewport,
+        });
+      }
+      setOffloadReady(false);
+    };
+    if (isOnlyOfficeSlot && !ooState.forceLocal && (cloudDocId || serverId)) {
+      const restoreGen = offloadGenRef.current;
+      const restoreSlotKey = currentSlot.slotKey;
+      const isCurrentRestore = () => (
+        restoreGen === offloadGenRef.current
+        && !isOffloadedRef.current
+        && activeSlotRef.current?.slotKey === restoreSlotKey
+      );
+      if (cloudDocId) {
+        void fetchCloudDocState(cloudDocId, { accountUserId })
+          .then((state) => {
+            if (!isCurrentRestore()) return;
+            loadedRevisionRef.current = {
+              ...loadedRevisionRef.current,
+              docVersion: state.docVersion,
+              saveSeq: state.saveSeq,
+              contentSha256: state.contentSha256,
+            };
+            if (
+              typeof configBaseDocVersionRef.current === 'number'
+              && typeof state.docVersion === 'number'
+              && state.docVersion === configBaseDocVersionRef.current
+            ) {
+              finishRestore();
+              return;
+            }
+            setOoRetryKey((k) => k + 1);
+          })
+          .catch(() => {
+            if (!isCurrentRestore()) return;
+            setOoRetryKey((k) => k + 1);
+          });
+        return;
+      }
+      void fetchServerDocState(
+        { serverId: serverId!, path, shareToken, deviceToken, sessionName },
+        { accountUserId },
+      )
+        .then((state) => {
+          if (!isCurrentRestore()) return;
+          loadedRevisionRef.current = {
+            ...loadedRevisionRef.current,
+            contentSha256: state.contentSha256,
+            ...(state.activeKey ? { activeKey: state.activeKey } : {}),
+          };
+          if (cachedKey && state.activeKey && state.activeKey === cachedKey) {
+            finishRestore();
+            return;
+          }
+          setOoRetryKey((k) => k + 1);
+        })
+        .catch(() => {
+          if (!isCurrentRestore()) return;
+          setOoRetryKey((k) => k + 1);
+        });
+      return;
+    }
+    finishRestore();
+  }, [isOffloaded, beginOffloadHandoff, hasRemoteTarget, ooState.forceLocal, cloudDocId, serverId, path, shareToken, deviceToken, sessionName, accountUserId]);
+
   const triggerReloadLatest = useCallback(() => {
+    if (isOffloadedRef.current) {
+      pendingRestoreNeedsRefreshRef.current = true;
+      cancelBackgroundRefresh();
+      return;
+    }
     cancelBackgroundRefresh();
     if (docStateTimerRef.current !== null && typeof window !== 'undefined') {
       window.clearTimeout(docStateTimerRef.current);
@@ -2586,7 +3054,10 @@ function OfficePreviewDocument({
     docStateAbortRef.current = null;
     pendingExternalRevisionRef.current = null;
     loadedRevisionRef.current = null;
+    configBaseDocVersionRef.current = null;
     editSyncStateRef.current = effectiveMode === 'view' ? 'clean' : 'unknown';
+    onlyofficeModifiedRef.current = false;
+    editMutationGenRef.current += 1;
     setExternalUpdateBanner(false);
     if (collaboraReloadTimerRef.current !== null && typeof window !== 'undefined') {
       window.clearTimeout(collaboraReloadTimerRef.current);
@@ -2640,6 +3111,13 @@ function OfficePreviewDocument({
         ...loadedRevisionRef.current,
         ...readyStaging.targetRevision,
       };
+      const decodedVersion = decodeDocVersionFromDocToken(readyStaging.config.docToken);
+      configBaseDocVersionRef.current = decodedVersion
+        ?? (typeof readyStaging.targetRevision.docVersion === 'number'
+          ? readyStaging.targetRevision.docVersion
+          : null);
+    } else {
+      configBaseDocVersionRef.current = decodeDocVersionFromDocToken(readyStaging.config.docToken);
     }
     pendingExternalRevisionRef.current = null;
     inflightRevisionRef.current = null;
@@ -2657,6 +3135,11 @@ function OfficePreviewDocument({
   }, [preserveDirtyEditWithUpdateBanner, releaseTrackedSession]);
 
   const triggerBackgroundRefresh = useCallback((remote: LoadedDocRevision) => {
+    if (isOffloadedRef.current) {
+      pendingRestoreNeedsRefreshRef.current = true;
+      cancelBackgroundRefresh();
+      return;
+    }
     if (!hasRemoteTarget || authDeniedError || (!cloudDocId && !serverId)) {
       triggerReloadLatest();
       return;
@@ -2795,6 +3278,13 @@ function OfficePreviewDocument({
       && remote.contentSha256
       && remote.contentSha256 === options.expectedEcho.contentSha256,
     );
+    if (
+      typeof configBaseDocVersionRef.current !== 'number'
+      && typeof remote.docVersion === 'number'
+      && !isOffloadedRef.current
+    ) {
+      configBaseDocVersionRef.current = remote.docVersion;
+    }
     const isEcho = Boolean(
       isExpectedEcho
       || (
@@ -2804,10 +3294,30 @@ function OfficePreviewDocument({
       ),
     );
     if (isEcho) {
+      const terminalVersionAdvanced = Boolean(
+        cloudDocId
+        && typeof configBaseDocVersionRef.current === 'number'
+        && typeof remote.docVersion === 'number'
+        && remote.docVersion > configBaseDocVersionRef.current,
+      );
+      const remoteActiveKeyChanged = Boolean(
+        !cloudDocId
+        && serverId
+        && remote.activeKey
+        && currentEditorSessionKey
+        && remote.activeKey !== currentEditorSessionKey,
+      );
       loadedRevisionRef.current = {
         ...loadedRevisionRef.current,
         ...remote,
       };
+      if (
+        (terminalVersionAdvanced || remoteActiveKeyChanged)
+        && isOffloadedRef.current
+        && activeSlotRef.current?.config.engine === 'onlyoffice'
+      ) {
+        pendingRestoreNeedsRefreshRef.current = true;
+      }
       return;
     }
 
@@ -2865,7 +3375,10 @@ function OfficePreviewDocument({
         );
         if (controller.signal.aborted || gen !== docStateGenRef.current) return;
         applyRevisionUpdate(
-          { contentSha256: state.contentSha256 },
+          {
+            contentSha256: state.contentSha256,
+            ...(typeof state.activeKey === 'string' && state.activeKey ? { activeKey: state.activeKey } : {}),
+          },
           options,
         );
       }
@@ -2941,6 +3454,13 @@ function OfficePreviewDocument({
             return;
           }
           if (event.type === GLOBAL_TASK_MODE_MSG.DOC_SUBSCRIBE_ACK) {
+            if (
+              typeof configBaseDocVersionRef.current !== 'number'
+              && typeof event.docVersion === 'number'
+              && !isOffloadedRef.current
+            ) {
+              configBaseDocVersionRef.current = event.docVersion;
+            }
             if (!loadedRevisionRef.current) {
               scheduleDocStateCheck();
             } else if (
@@ -3251,6 +3771,7 @@ function OfficePreviewDocument({
         }
         pendingExternalRevisionRef.current = null;
         loadedRevisionRef.current = null;
+        configBaseDocVersionRef.current = decodeDocVersionFromDocToken(res.docToken);
         if (!usesEmbedded || resolvedConfigMode === 'view') {
           if (localPendingSession) {
             const unused = localPendingSession;
@@ -3263,13 +3784,26 @@ function OfficePreviewDocument({
           ownedEffectActive = true;
         }
         editSyncStateRef.current = resolvedConfigMode === 'view' || !usesEmbedded ? 'clean' : 'unknown';
+        onlyofficeModifiedRef.current = false;
+        editMutationGenRef.current += 1;
         setExternalUpdateBanner(false);
-        setActiveSlot(usesEmbedded ? { slotKey: ++slotKeyCounterRef.current, config: res } : null);
+        const restoreViewport = savedViewportRef.current;
+        if (!isOffloadedRef.current) {
+          savedViewportRef.current = null;
+        }
+        setActiveSlot(usesEmbedded ? {
+          slotKey: ++slotKeyCounterRef.current,
+          config: res,
+          ...(restoreViewport ? { viewportToRestore: restoreViewport } : {}),
+        } : null);
         setOoState({
           loading: false,
           config: res,
           forceLocal: false,
         });
+        if (!isOffloadedRef.current) {
+          setOffloadReady(false);
+        }
       })
       .catch((err: unknown) => {
         if (!isCurrentRequest()) return;
@@ -3401,9 +3935,26 @@ function OfficePreviewDocument({
         }}
         onEditorStateChange={(modified, eng) => {
           if (effectiveMode === 'view') return;
+          editMutationGenRef.current += 1;
           editSyncStateRef.current = nextEditSyncStateOnEditorChange(editSyncStateRef.current, modified, eng);
+          if (eng === 'onlyoffice') {
+            onlyofficeModifiedRef.current = modified;
+          }
+          if (isOffloadedRef.current && !offloadReadyRef.current) {
+            if (modified) {
+              if (!collaboraHandoffSavingRef.current) {
+                offloadGenRef.current += 1;
+              }
+            } else if (!collaboraHandoffSavingRef.current) {
+              beginOffloadHandoff();
+            }
+          }
         }}
+        onRequestRefreshFile={hasRemoteTarget ? triggerReloadLatest : undefined}
         saveCollaboraOnReleaseRef={saveCollaboraOnReleaseRef}
+        requestCollaboraSaveRef={requestCollaboraSaveRef}
+        canCaptureViewportRef={canCaptureViewportRef}
+        isEditorReadyRef={isEditorReadyRef}
         allocateEditorGeneration={allocateLiveEditorGeneration}
         onEditorGenerationChange={(generation) => {
           liveEditorGenerationRef.current = generation;
@@ -3441,6 +3992,7 @@ function OfficePreviewDocument({
         captureViewportRef={captureViewportRef}
         onStagingReady={handleStagingReady}
         onStagingFailed={handleStagingFailed}
+        offloaded={offloadReady}
       />
     );
   }
@@ -3545,7 +4097,7 @@ function OfficePreviewDocument({
   if (mimeType === 'application/pdf' || lowerPath.endsWith('.pdf')) {
     renderedPreview = <PdfPreview data={data} />;
   } else if (mimeType.includes('wordprocessingml') || lowerPath.endsWith('.docx')) {
-    renderedPreview = <DocxPreview data={data} />;
+    renderedPreview = <DocxPreview data={data} offloaded={isOffloaded} />;
   } else if (
     mimeType.includes('spreadsheetml')
     || mimeType === 'text/csv'

@@ -122,7 +122,14 @@ describe('LocalWebPreviewPanel L4 tunnel & App gate', () => {
     await act(async () => {
       for (const fn of closedListeners) fn({ tunnelId: 'tun-1', reason: 'tunnel_ws_closed' });
     });
-    expect(container.querySelector('iframe')).toBeNull();
+    expect(container.querySelector('iframe:not([data-imcodes-iframe-teardown-sink])')).toBeNull();
+    const retiringWsIframe = container.querySelector('iframe[data-imcodes-iframe-teardown-sink]') as HTMLIFrameElement | null;
+    if (retiringWsIframe) {
+      fireEvent.load(retiringWsIframe);
+    }
+    await waitFor(() => {
+      expect(container.querySelector('iframe')).toBeNull();
+    }, { timeout: 2000 });
     expect(container.textContent).toContain('localWebPreview.openFailed');
 
     fireEvent.click(getByText('localWebPreview.refresh'));
@@ -388,7 +395,14 @@ describe('LocalWebPreviewPanel L4 tunnel & App gate', () => {
     await act(async () => {
       for (const fn of tunnelClosedListeners) fn({ tunnelId: 'cap-tun-1', reason: 'tunnel_ws_closed' });
     });
-    expect(container.querySelector('iframe')).toBeNull();
+    expect(container.querySelector('iframe:not([data-imcodes-iframe-teardown-sink])')).toBeNull();
+    const retiringCapIframe = container.querySelector('iframe[data-imcodes-iframe-teardown-sink]') as HTMLIFrameElement | null;
+    if (retiringCapIframe) {
+      fireEvent.load(retiringCapIframe);
+    }
+    await waitFor(() => {
+      expect(container.querySelector('iframe')).toBeNull();
+    }, { timeout: 2000 });
     expect(container.textContent).toContain('localWebPreview.openFailed');
 
     unmount();

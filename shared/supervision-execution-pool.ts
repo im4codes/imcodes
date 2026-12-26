@@ -1394,6 +1394,129 @@ export function classifySdkModelTiers(
   return { models, tiers, unknownModels };
 }
 
+export interface SelectLightestCompressionModelOptions {
+  preferredModel?: string | null;
+  defaultModel?: string | null;
+  excludedModels?: Iterable<string>;
+  modelCatalogSource?: 'live' | 'static-fallback';
+  learnedKnowledge?: readonly LearnedModelTierRecord[];
+}
+
+const COMPRESSION_TIER_RANK: Record<ModelTier, number> = {
+  economy: 0,
+  secondary: 2,
+  flagship: 3,
+};
+
+const HEAVY_UNKNOWN_MODEL_TOKEN_RE = /(?:^|[-_./\s])(?:pro|ultra|opus|xhigh|heavy|max|reasoner)(?:$|[-_./\s\d])/i;
+
+function compressionEffortRank(lower: string): number {
+  const clean = lower.replace(/\[[^\]]*\]$/g, '');
+  if (/(?:^|-)low$/i.test(clean)) return 0;
+  if (/(?:^|-)xhigh$/i.test(clean)) return 4;
+  if (/(?:^|-)high$/i.test(clean)) return 3;
+  if (/(?:^|-)medium$/i.test(clean)) return 2;
+  return 1;
+}
+
+/**
+ * Pick the lightest suitable model from a provider's live catalog for
+ * background memory compression. Reuses the shared tier classifier and
+ * excludes non-worker models (e.g. `orchestrator`) and `excludedModels`.
+ *
+ * Returns `undefined` when `liveModels` is empty or sourced from a static fallback.
+ */
+export function selectLightestCompressionModel(
+  backend: string,
+  liveModels: readonly string[],
+  options?: SelectLightestCompressionModelOptions,
+): string | undefined {
+  if (options?.modelCatalogSource === 'static-fallback') {
+    return undefined;
+  }
+
+  const excluded = new Set<string>();
+  if (options?.excludedModels) {
+    for (const raw of options.excludedModels) {
+      const normalized = raw.trim().toLowerCase();
+      if (normalized) excluded.add(normalized);
+    }
+  }
+
+  const candidates: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of liveModels) {
+    const trimmed = typeof raw === 'string' ? raw.trim() : '';
+    if (!trimmed) continue;
+    const lower = trimmed.toLowerCase();
+    if (seen.has(lower) || excluded.has(lower) || isExcludedNonWorkerModel(trimmed)) continue;
+    seen.add(lower);
+    candidates.push(trimmed);
+  }
+  if (candidates.length === 0) return undefined;
+
+  const preferred = options?.preferredModel?.trim().toLowerCase();
+  if (preferred) {
+    const preferredMatch = candidates.find((id) => id.toLowerCase() === preferred);
+    if (preferredMatch) return preferredMatch;
+  }
+
+  const normalizedProvider = normalizeModelTierKnowledgeProvider(backend);
+  const providerFamily = resolvePeerAuditProviderFamily({ agentType: backend, providerId: backend });
+  // On agy-sdk, prefer Gemini models over Claude/other groups to preserve expensive quota.
+  const pool = normalizedProvider === AGY_SDK_PROVIDER_ID
+    ? (() => {
+        const geminiModels = candidates.filter((id) => id.toLowerCase().includes('gemini'));
+        return geminiModels.length > 0 ? geminiModels : candidates;
+      })()
+    : candidates;
+
+  const learnedMap = buildProviderLearnedKnowledgeMap(backend, options?.learnedKnowledge ?? []);
+  const defaultLower = options?.defaultModel?.trim().toLowerCase();
+
+  const scored = pool.map((model, index) => {
+    const lower = model.toLowerCase();
+    const learned = learnedMap.get(lower);
+    const heuristic = learned ? null : classifyHeuristicTier(providerFamily, model);
+    let tierRank: number;
+    let subRank: number;
+    if (learned) {
+      tierRank = COMPRESSION_TIER_RANK[learned.tier];
+      subRank = 3;
+    } else if (heuristic) {
+      tierRank = COMPRESSION_TIER_RANK[heuristic.tier];
+      subRank = heuristic.subRank;
+    } else {
+      const cleanLower = lower.replace(/\[[^\]]*\]$/g, '');
+      tierRank = HEAVY_UNKNOWN_MODEL_TOKEN_RE.test(cleanLower) ? 3 : 1;
+      subRank = 0;
+    }
+    return {
+      model,
+      tierRank,
+      effortRank: compressionEffortRank(lower),
+      nativeAffinity: computeNativeProviderAffinity(providerFamily, lower),
+      subRank,
+      version: parseModelVersionParts(lower),
+      isDefault: defaultLower && lower === defaultLower ? 1 : 0,
+      index,
+    };
+  });
+
+  scored.sort((a, b) => {
+    if (a.tierRank !== b.tierRank) return a.tierRank - b.tierRank;
+    if (a.effortRank !== b.effortRank) return a.effortRank - b.effortRank;
+    if (a.nativeAffinity !== b.nativeAffinity) return b.nativeAffinity - a.nativeAffinity;
+    if (a.subRank !== b.subRank) return b.subRank - a.subRank;
+    const versionDiff = compareVersionPartsDesc(a.version, b.version);
+    if (versionDiff !== 0) return versionDiff;
+    if (a.isDefault !== b.isDefault) return b.isDefault - a.isDefault;
+    return a.index - b.index;
+  });
+
+  return scored[0]?.model;
+}
+
 function isModelEconomyTier(
   provider: string,
   model: string | undefined,

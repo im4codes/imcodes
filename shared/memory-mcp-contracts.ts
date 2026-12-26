@@ -633,7 +633,7 @@ const SEND_MESSAGE_INPUT_SCHEMA = objectSchema({
   },
 }, ['message']);
 
-const CRON_PRECHECK_GUIDE = 'Prefer preCheck when polling processes/logs/ports/files/builds so normal ticks suppress AI wakeups (zero tokens). Structure: { script, cwd?, timeoutMs?: 1000..900000 (default 60000), asyncCallback?: boolean, callbackTimeoutMs?: 60000..86400000 (default 7200000), triggerOn: { nonZeroExit?: true, exitCodes?: number[], timeout?: true, nonEmptyOutput?: false, outputContains?: string[], outputRegex?: string } }. Placeholders in message: {{exitCode}}, {{stdout}}, {{stderr}}, {{matchedRules}}, {{logFile}} (512KB full log saved on trigger). When asyncCallback=true, launcher exits 0 and background job later POSTs JSON {exitCode,timedOut,durationMs,stdout,stderr} to $IMCODES_CRON_CALLBACK_URL with header "Authorization: Bearer $IMCODES_CRON_CALLBACK_TOKEN". Owner-only.';
+const CRON_PRECHECK_GUIDE = 'Script-first default for deterministic/structured tasks (checks, sync, cleanup, API, or `imcodes exec <nodeId> -- <cmd>`, `machines|file|port-forward|rcu`; Py `from imcodes import Imcodes`/TS `imcodes/sdk` (`$IMCODES_TS_SDK`)): no triggerOn match skips AI (0 tokens); non-zero exit, timeout, or output rule wakes AI. {script,cwd?,timeoutMs?:1000..900000(60000),asyncCallback?,callbackTimeoutMs?:60000..86400000(7200000),triggerOn:{nonZeroExit?:true,exitCodes?,timeout?:true,nonEmptyOutput?:false,outputContains?,outputRegex?}}. Tokens: {{exitCode}},{{stdout}},{{stderr}},{{matchedRules}},{{logFile}}(512KB). asyncCallback: POSTs result to $IMCODES_CRON_CALLBACK_URL (Bearer $IMCODES_CRON_CALLBACK_TOKEN). Owner-only.';
 
 const CRON_PRECHECK_INPUT_SCHEMA = objectSchema({
   script: stringSchema('Local shell (POSIX /bin/sh -lc) or PowerShell check command (owner-only).'),
@@ -1083,6 +1083,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
       createAuditor: objectSchema({ providerFamily: stringSchema('Provider family (default Brain).'), model: stringSchema('Model (default family secondary).') }),
       executionPool: { type: 'string', enum: ['primary', 'economy'], description: 'Executor pool: "economy" for bounded low-risk tasks; default "primary".' },
       workspace: { type: 'string', enum: [...TASK_PAIR_WORKSPACE_REQUESTS], description: TASK_PAIR_WORKSPACE_PARAMETER_DESCRIPTION },
+      baseCommit: stringSchema('Optional local commit SHA (7-40 hex) to base a new stacked git worktree on; must exist in the project repository.'),
       executionPoolHandled: booleanSchema('Pool check ran.'),
       idempotencyKey: stringSchema(IDEMPOTENCY_KEY_DESC),
     }, ['title', 'brief']),
@@ -1446,7 +1447,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.CRON_CREATE_SELF]: {
     name: MEMORY_MCP_TOOL_NAMES.CRON_CREATE_SELF,
-    description: `Preferred self-wakeup for current session; Identity is automatic. For health/process/log/port/file/build checks, prefer preCheck script gating so normal checks wake 0 AI turns (0 tokens) and never require replying SILENT — alert only on anomaly. Min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES}m (>=${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m default; <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m needs shortIntervalReason).`,
+    description: `Preferred self-wakeup for current session; Identity is automatic. For deterministic/structured tasks (checks, sync, cleanup, remote cmds via imcodes exec), prefer preCheck script-first: 0 tokens on OK, no SILENT needed, wake AI only on anomaly. Min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES}m (>=${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m default; <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m needs shortIntervalReason).`,
     inputSchema: objectSchema({
       cronExpr: stringSchema(`Cron expr (min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES}m; >=${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m keepalive default; <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m needs shortIntervalReason).`),
       shortIntervalReason: stringSchema(SHORT_INTERVAL_REASON_DESC),
@@ -1463,7 +1464,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.CRON_UPDATE_SELF]: {
     name: MEMORY_MCP_TOOL_NAMES.CRON_UPDATE_SELF,
-    description: 'Update self-wakeup by id (including preCheck script gating or null to clear preCheck; owner-only).',
+    description: 'Update self-wakeup by id (use preCheck script-first for deterministic tasks, or null to clear; owner-only).',
     inputSchema: objectSchema({
       id: stringSchema('Job id.'),
       cronExpr: stringSchema(`Cron expr (min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES}m; <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m needs shortIntervalReason).`),
@@ -1493,7 +1494,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.CRON_CREATE]: {
     name: MEMORY_MCP_TOOL_NAMES.CRON_CREATE,
-    description: `Schedule cross-session send (else for script pre-check waking only current session on anomaly, use cron_create_self + preCheck). Min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES} minutes; <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m needs shortIntervalReason.`,
+    description: `Schedule cross-session send (for deterministic tasks waking only self on anomaly, use cron_create_self + preCheck script-first). Min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES} minutes; <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m needs shortIntervalReason.`,
     inputSchema: objectSchema({
       name: stringSchema('Job name.'),
       cronExpr: stringSchema(`Cron expr (min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES} minutes; <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m needs shortIntervalReason).`),
@@ -1556,7 +1557,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   [MEMORY_MCP_TOOL_NAMES.LIST_MACHINES]: {
     name: MEMORY_MCP_TOOL_NAMES.LIST_MACHINES,
     description:
-      'Discover canonical controlled-node nodeIds, availability, controlMode (aikvm|remote_desktop|headless), and kvmFeatures; do not call it as a preflight if nodeId known. FULL only.',
+      'Discover canonical controlled-node nodeIds, availability, controlMode (aikvm|remote_desktop|headless), and kvmFeatures; do not call it as a preflight if nodeId known. CLI: `imcodes machines --json`. FULL only.',
     inputSchema: objectSchema({
       includeOffline: booleanSchema('Include offline/exec-disabled machines (default false).'),
     }),
@@ -1584,7 +1585,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   [MEMORY_MCP_TOOL_NAMES.EXEC_REMOTE]: {
     name: MEMORY_MCP_TOOL_NAMES.EXEC_REMOTE,
     description:
-      'Run shell/CLI/executable (e.g. ipmitool.exe) in session 0/SYSTEM; MUST use exec_remote (shell_session1=active user). Pass canonical 10-digit nodeId or ^^(nodeId) without list_machines (deprecated noncanonical legacy ref_name). Private: NEVER repeat or summarize its text; record only the task dispatch and bounded outcome facts. FULL only.',
+      'Run shell/CLI/executable (e.g. ipmitool.exe) in session 0/SYSTEM; MUST use exec_remote (shell_session1=active user). Pass canonical 10-digit nodeId or ^^(nodeId) without list_machines (deprecated noncanonical legacy ref_name). Private: NEVER repeat or summarize its text; record only the task dispatch and bounded outcome facts. CLI: `imcodes exec <nodeId> -- <cmd>`; Py: `Imcodes().exec(...)`. FULL only.',
     inputSchema: objectSchema({
       machine: stringSchema(MACHINE_TARGET_PARAM_DESC, { minLength: 1, maxLength: MACHINE_TARGET_MAX, pattern: MACHINE_TARGET_PATTERN.source }),
       command: stringSchema(`Command (<= ${REMOTE_EXEC_MAX_COMMAND_BYTES} UTF-8 bytes).`),
@@ -1652,7 +1653,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.SEND_FILE_TO_MACHINE]: {
     name: MEMORY_MCP_TOOL_NAMES.SEND_FILE_TO_MACHINE,
-    description: 'Send file (direct/relay<=2GiB; unsafe/credential paths rejected; canonical 10-digit nodeId/^^(nodeId) without list_machines; deprecated noncanonical legacy ref_name). FULL only.',
+    description: 'Send file (direct/relay<=2GiB; unsafe/credential paths rejected; canonical 10-digit nodeId/^^(nodeId) without list_machines; deprecated noncanonical legacy ref_name). CLI: `imcodes file send <nodeId> <src>`. FULL only.',
     inputSchema: objectSchema({
       machine: stringSchema(MACHINE_TARGET_PARAM_DESC, { minLength: 1, maxLength: MACHINE_TARGET_MAX, pattern: MACHINE_TARGET_PATTERN.source }),
       sourcePath: stringSchema(`Path <=${FILE_TRANSFER_PATH_MAX_BYTES} UTF-8 bytes.`),
@@ -1668,7 +1669,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.FETCH_FILE_FROM_MACHINE]: {
     name: MEMORY_MCP_TOOL_NAMES.FETCH_FILE_FROM_MACHINE,
-    description: 'Fetch file (direct/relay; canonical 10-digit nodeId/^^(nodeId) without list_machines; deprecated noncanonical legacy ref_name; atomic, overwrite=false). FULL only.',
+    description: 'Fetch file (direct/relay; canonical 10-digit nodeId/^^(nodeId) without list_machines; deprecated noncanonical legacy ref_name; atomic, overwrite=false). CLI: `imcodes file fetch <nodeId> <src> <dst>`. FULL only.',
     inputSchema: objectSchema({
       machine: stringSchema(MACHINE_TARGET_PARAM_DESC, { minLength: 1, maxLength: MACHINE_TARGET_MAX, pattern: MACHINE_TARGET_PATTERN.source }),
       sourcePath: stringSchema(`Remote file path (<= ${FILE_TRANSFER_PATH_MAX_BYTES} bytes).`),
@@ -1698,7 +1699,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_CALL]: {
     name: MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_CALL,
-    description: 'Do not use GUI OCU for a shell/CLI/executable request; does not mean the machine is unauthorized or uncontrollable. Target machine=local or canonical 10-digit nodeId (or machines=[...] for multi-machine batch) without list_machines (deprecated noncanonical legacy ref_name). Supports reading native desktop UI element trees (macOS AX, Windows UI Automation, Linux AT-SPI) via list_apps -> accessibility_tree / get_app_state (browser_snapshot / browser_* for web). Prefer element-index actions, browser_batch (after load, never browser_wait_for on about:blank; fill+click+returnSnapshotAfter:true), action_batch (click+type_text, stepDelayMs/delayBeforeMs 0..10000|[min,max]ms, stepRetries/retries 0..3, retryDelayMs 0..5000|[min,max]ms, returnStateAfter:"app_state"|"snapshot"), and wait_for_screen_change (includeImage:false default) over blind screenshot polling; full docs via computer_use_docs(topic=overview|workflow|tools|browser|windows|kvm|safety).',
+    description: 'Do not use GUI OCU for a shell/CLI/executable request; does not mean the machine is unauthorized or uncontrollable. Target local or canonical 10-digit nodeId (machines=[...] batch) without list_machines (deprecated noncanonical legacy ref_name). Reads UI trees (AX/UIA/AT-SPI) via list_apps -> accessibility_tree/get_app_state (browser_snapshot/browser_*). Prefer element-index, browser_batch (after load, not about:blank; returnSnapshotAfter:true), action_batch (stepDelayMs/delayBeforeMs 0..10000|[min,max], stepRetries/retries 0..3, retryDelayMs 0..5000|[min,max], returnStateAfter:"app_state"|"snapshot"), wait_for_screen_change (includeImage:false); docs: computer_use_docs. CLI: `imcodes rcu <nodeId> <action>`.',
     inputSchema: objectSchema({
       machine: stringSchema('Canonical nodeId, complete ^^(nodeId) marker, legacy ref_name, or local.', { minLength: 1, maxLength: MACHINE_TARGET_MAX, pattern: MACHINE_TARGET_PATTERN.source }),
       machines: {
@@ -1739,7 +1740,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_OPEN]: {
     name: MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_OPEN,
-    description: 'Open E2E TCP tunnel (127.0.0.1 on listenNode). FULL only.',
+    description: 'Open E2E TCP tunnel (127.0.0.1 on listenNode). CLI: `imcodes port-forward open`; Py: `with Imcodes().port_forward(...)`. FULL only.',
     inputSchema: objectSchema({
       targetNode: stringSchema('Target nodeId, ^^(nodeId), serverId, or self.', { minLength: 1, maxLength: 128 }),
       targetPort: numberSchema('Target TCP port (1..65535).', { minimum: 1, maximum: 65_535 }),
@@ -1769,7 +1770,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_LIST]: {
     name: MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_LIST,
-    description: 'List active tunnels. FULL only.',
+    description: 'List active tunnels. CLI: `imcodes port-forward list`. FULL only.',
     inputSchema: objectSchema({
       node: stringSchema('Filter by nodeId, serverId, or self.', { minLength: 1, maxLength: 128 }),
     }),
@@ -1802,7 +1803,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_CLOSE]: {
     name: MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_CLOSE,
-    description: 'Close tunnel by id or all=true. FULL only.',
+    description: 'Close tunnel by id or all=true. CLI: `imcodes port-forward close`. FULL only.',
     inputSchema: objectSchema({
       tunnelId: stringSchema('Tunnel id.', { minLength: 1, maxLength: 64 }),
       all: booleanSchema('Close all active tunnels.'),

@@ -687,4 +687,92 @@ describe('static asset cache, landing cache, path traversal guard, and OTA strea
     expect(stream416.headers.get('content-range')).toBe(`bytes */${mp4Payload.byteLength}`);
     expect(stream416.headers.get('accept-ranges')).toBe('bytes');
   });
+
+  it('LANDING_HOST resolves subdirectory index.html for /guide, /guide/, /guide//, direct files, and blocks raw HTTP traversal with 404', async () => {
+    const { buildApp } = indexMod;
+    const { serve } = await import('@hono/node-server');
+    const http = await import('node:http');
+    const rootHtml = '<!doctype html><html><head><title>Root</title></head><body>LANDING_ROOT</body></html>';
+    const guideIndexHtml = '<!doctype html><html><head><title>Guide</title></head><body>GUIDE_INDEX <a href="./zh-CN.html">zh</a></body></html>';
+    const guideZhHtml = '<!doctype html><html><body>GUIDE_ZH_CN</body></html>';
+    writeFileSync(join(landingDist, 'index.html'), rootHtml);
+    mkdirSync(join(landingDist, 'guide'), { recursive: true });
+    writeFileSync(join(landingDist, 'guide', 'index.html'), guideIndexHtml);
+    writeFileSync(join(landingDist, 'guide', 'zh-CN.html'), guideZhHtml);
+
+    const app = buildApp(makeEnv({ LANDING_HOST: 'im.codes' }) as never);
+    const httpServer = serve({ fetch: app.fetch, port: 0, hostname: '127.0.0.1' });
+    await new Promise<void>((res) => httpServer.once('listening', () => res()));
+    const addr = httpServer.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+
+    const rawGet = (rawPath: string) => new Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: string }>((resolve, reject) => {
+      const req = http.request({ host: '127.0.0.1', port, method: 'GET', path: rawPath, headers: { Host: 'im.codes' } }, (res) => {
+        let body = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk) => { body += chunk; });
+        res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body }));
+      });
+      req.on('error', reject);
+      req.end();
+    });
+
+    try {
+      // /guide (no trailing slash) -> 200 with injected <base href="/guide/"> so relative links work without JS
+      const noSlash = await rawGet('/guide');
+      expect(noSlash.status).toBe(200);
+      expect(noSlash.body).toContain('<base href="/guide/">');
+      expect(noSlash.body).toContain('GUIDE_INDEX');
+      expect(noSlash.headers['x-frame-options']).toBe('DENY');
+      expect(noSlash.headers['x-content-type-options']).toBe('nosniff');
+
+      // /guide/ (canonical trailing slash) -> 200 raw cached file, no <base> injection needed
+      const withSlash = await rawGet('/guide/');
+      expect(withSlash.status).toBe(200);
+      expect(withSlash.body).toBe(guideIndexHtml);
+      expect(withSlash.headers['x-frame-options']).toBe('DENY');
+      expect(withSlash.headers['x-content-type-options']).toBe('nosniff');
+
+      // /guide// and //guide -> 200 with safe single-leading-slash <base href="/guide/"> (never protocol-relative //guide/)
+      for (const p of ['/guide//', '//guide']) {
+        const res = await rawGet(p);
+        expect(res.status, p).toBe(200);
+        expect(res.body, p).toContain('<base href="/guide/">');
+        expect(res.body, p).not.toContain('href="//guide/"');
+        expect(res.headers['x-frame-options'], p).toBe('DENY');
+      }
+
+      const zhRes = await rawGet('/guide/zh-CN.html');
+      expect(zhRes.status).toBe(200);
+      expect(zhRes.body).toBe(guideZhHtml);
+      expect(zhRes.headers['x-frame-options']).toBe('DENY');
+
+      // Raw wire traversal requests (including literal dot segments) MUST return 404 and never leak parent files
+      for (const bad of [
+        '/guide/../../etc/passwd',
+        '/guide/../secret.txt',
+        '/guide/%2e%2e/secret.txt',
+        '/guide/..%2f..%2fsecret.txt',
+        '/guide/..%5csecret.txt',
+        '/guide/%5c..%5csecret.txt',
+        '/guide/..%5c..%5csecret.txt',
+      ]) {
+        const res = await rawGet(bad);
+        expect(res.status, bad).toBe(404);
+        expect(res.body, bad).not.toContain('TOP_SECRET');
+      }
+
+      // Direct helper check for traversal
+      expect(indexMod.resolveSafeAssetPath(landingDist, '/guide/../../etc/index.html')).toBeNull();
+      expect(indexMod.resolveSafeAssetPath(landingDist, '/guide/..%2findex.html')).toBeNull();
+      expect(indexMod.resolveSafeAssetPath(landingDist, '/guide/..%5cindex.html')).toBeNull();
+
+      // Missing deep path preserves existing fallback contract to root landing index.html
+      const missing = await rawGet('/guide/nonexistent-subdir');
+      expect(missing.status).toBe(200);
+      expect(missing.body).toBe(rootHtml);
+    } finally {
+      await new Promise<void>((res) => httpServer.close(() => res()));
+    }
+  });
 });

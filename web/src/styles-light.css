@@ -450,6 +450,12 @@ html[data-theme="light"] .dashboard-server-card {
   box-shadow: var(--light-shadow-sm);
 }
 
+html[data-theme="light"] .dashboard-server-card.is-focused {
+  background: #f0f9ff;
+  border-color: #0284c7;
+  box-shadow: 0 0 0 2px rgba(2, 132, 199, 0.35), 0 8px 20px rgba(2, 132, 199, 0.14);
+}
+
 html[data-theme="light"] .account-origin-badge {
   background: #e0f2fe;
   border-color: rgba(2, 132, 199, 0.34);
@@ -1033,6 +1039,42 @@ html[data-theme="light"] .layout .tab.brain.active::before {
 html[data-theme="light"] .layout .tab-bar.is-workspace-aggregate .tab,
 html[data-theme="light"] .layout.layout-mobile .tab-bar.is-workspace-aggregate .tab {
   color: #334155;
+}
+
+html[data-theme="light"] .tab[data-swipe-preview="true"],
+html[data-theme="light"] .layout .tab[data-swipe-preview="true"],
+html[data-theme="light"] .layout.layout-mobile .tab[data-swipe-preview="true"],
+html[data-theme="light"] .layout .tab.brain[data-swipe-preview="true"],
+html[data-theme="light"] .layout.layout-mobile .tab.brain[data-swipe-preview="true"],
+html[data-theme="light"] .layout .tab[data-swipe-preview="true"]:not(.incognito),
+html[data-theme="light"] .layout.layout-mobile .tab[data-swipe-preview="true"]:not(.incognito),
+html[data-theme="light"] .layout .tab.brain[data-swipe-preview="true"]:not(.incognito),
+html[data-theme="light"] .layout.layout-mobile .tab.brain[data-swipe-preview="true"]:not(.incognito),
+html[data-theme="light"] .layout .tab-bar.is-workspace-aggregate .tab[data-swipe-preview="true"],
+html[data-theme="light"] .layout.layout-mobile .tab-bar.is-workspace-aggregate .tab[data-swipe-preview="true"] {
+  color: #064e3b;
+  border-color: rgba(5, 150, 105, 0.68);
+  background-color: #ecfdf5;
+  background-image: linear-gradient(180deg, #d1fae5 0%, #a7f3d0 100%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.72), 0 1px 6px rgba(5, 150, 105, 0.22);
+}
+
+html[data-theme="light"] .tab[data-swipe-preview-armed="true"],
+html[data-theme="light"] .layout .tab[data-swipe-preview-armed="true"],
+html[data-theme="light"] .layout.layout-mobile .tab[data-swipe-preview-armed="true"],
+html[data-theme="light"] .layout .tab.brain[data-swipe-preview-armed="true"],
+html[data-theme="light"] .layout.layout-mobile .tab.brain[data-swipe-preview-armed="true"],
+html[data-theme="light"] .layout .tab[data-swipe-preview-armed="true"]:not(.incognito),
+html[data-theme="light"] .layout.layout-mobile .tab[data-swipe-preview-armed="true"]:not(.incognito),
+html[data-theme="light"] .layout .tab.brain[data-swipe-preview-armed="true"]:not(.incognito),
+html[data-theme="light"] .layout.layout-mobile .tab.brain[data-swipe-preview-armed="true"]:not(.incognito),
+html[data-theme="light"] .layout .tab-bar.is-workspace-aggregate .tab[data-swipe-preview-armed="true"],
+html[data-theme="light"] .layout.layout-mobile .tab-bar.is-workspace-aggregate .tab[data-swipe-preview-armed="true"] {
+  color: #022c22;
+  border-color: rgba(4, 120, 87, 0.94);
+  background-color: #a7f3d0;
+  background-image: linear-gradient(180deg, #6ee7b7 0%, #a7f3d0 100%);
+  box-shadow: inset 0 2px 0 rgba(255, 255, 255, 0.8), 0 2px 10px rgba(5, 150, 105, 0.34);
 }
 
 html[data-theme="light"] .tab-server-badge {
@@ -2535,7 +2577,7 @@ html[data-theme="light"] .controls-target-child {
   color: #0f172a;
 }
 
-html[data-theme="light"].pro-unlocked .layout .controls-wrapper::before {
+html[data-theme="light"].pro-unlocked .layout .controls-wrapper-sweep::before {
   background: linear-gradient(90deg, transparent, rgba(180, 130, 24, 0.72), rgba(245, 196, 81, 0.9), rgba(180, 130, 24, 0.72), transparent);
   box-shadow: none;
 }
@@ -7790,6 +7832,7 @@ html[data-theme="light"] .btn-attachment-embedded,
 html[data-theme="light"] .btn-paste-embedded,
 html[data-theme="light"] .controls .btn-attachment-mobile-stacked,
 html[data-theme="light"] .btn-input-clear,
+html[data-theme="light"] .desktop-voice-engine-select,
 html[data-theme="light"] .pc-voice-mic-select,
 html[data-theme="light"] .shortcut-btn,
 html[data-theme="light"] .layout .controlled-nodes-shortcut-main,
@@ -7810,6 +7853,8 @@ html[data-theme="light"] .btn-paste-embedded:hover,
 html[data-theme="light"] .btn-paste-embedded:active,
 html[data-theme="light"] .btn-attachment-mobile-stacked:hover,
 html[data-theme="light"] .btn-attachment-mobile-stacked:active,
+html[data-theme="light"] .desktop-voice-engine-select:hover:not(:disabled),
+html[data-theme="light"] .desktop-voice-engine-select:focus-visible,
 html[data-theme="light"] .pc-voice-mic-select:hover:not(:disabled),
 html[data-theme="light"] .pc-voice-mic-select:focus-visible,
 html[data-theme="light"] .shortcut-btn:hover:not(:disabled),
@@ -10150,6 +10195,56 @@ html[data-theme="light"] .remote-desktop-macos-space-divider {
   background: linear-gradient(180deg, transparent, rgb(14 116 144 / 24%), transparent);
 }
 
+html[data-theme="light"] .remote-desktop-toolbar .remote-desktop-macos-space-switcher.is-toolbar {
+  color: var(--light-text-secondary);
+  background: rgba(241, 245, 249, 0.92);
+  border-color: rgba(15, 23, 42, 0.14);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.88);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  opacity: 1;
+}
+
+html[data-theme="light"] .remote-desktop-toolbar .remote-desktop-macos-space-switcher.is-toolbar:hover,
+html[data-theme="light"] .remote-desktop-toolbar .remote-desktop-macos-space-switcher.is-toolbar:focus-within,
+html[data-theme="light"] .remote-desktop-toolbar .remote-desktop-macos-space-switcher.is-toolbar:active {
+  border-color: rgba(15, 23, 42, 0.14);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.88);
+}
+
+html[data-theme="light"] .remote-desktop-toolbar .remote-desktop-macos-space-switcher.is-toolbar .remote-desktop-macos-space-btn {
+  color: var(--light-text-secondary);
+  background: transparent;
+}
+
+html[data-theme="light"] .remote-desktop-toolbar .remote-desktop-macos-space-switcher.is-toolbar .remote-desktop-macos-space-btn:hover:not(:disabled) {
+  background: rgba(15, 23, 42, 0.06);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .remote-desktop-toolbar .remote-desktop-macos-space-switcher.is-toolbar .remote-desktop-macos-space-btn:is(:active, .is-key-pressed):not(:disabled) {
+  background-color: #e0f2fe;
+  background-image: linear-gradient(180deg, rgba(224, 242, 254, 0.96) 0%, rgba(186, 230, 253, 0.86) 100%);
+  color: #075985;
+  box-shadow: inset 0 -2px 0 #0284c7, inset 0 1px 0 rgba(255, 255, 255, 0.92);
+}
+
+html[data-theme="light"] .remote-desktop-toolbar .remote-desktop-macos-space-switcher.is-toolbar .remote-desktop-macos-space-btn:focus-visible {
+  outline-color: #0284c7;
+}
+
+html[data-theme="light"] .remote-desktop-toolbar .remote-desktop-macos-space-switcher.is-toolbar .remote-desktop-macos-space-btn:disabled {
+  background: #eef2f6;
+  background-image: none;
+  color: #475569;
+  box-shadow: none;
+  opacity: 1;
+}
+
+html[data-theme="light"] .remote-desktop-toolbar .remote-desktop-macos-space-switcher.is-toolbar .remote-desktop-macos-space-divider {
+  background: rgba(15, 23, 42, 0.12);
+}
+
 html[data-theme="light"] .remote-desktop-mobile-keyboard-tabs button.is-active,
 html[data-theme="light"] .remote-desktop-combo-bar .remote-desktop-combo-dpad.shortcut-dpad-active,
 html[data-theme="light"] .remote-desktop-mobile-keyboard-head .remote-desktop-mobile-keyboard-tabs .remote-desktop-voice-trigger {
@@ -11322,6 +11417,7 @@ html[data-theme="light"] .share-role-select:disabled,
 html[data-theme="light"] .shortcut-btn:disabled,
 html[data-theme="light"] .layout .shortcut-btn-stop:disabled,
 html[data-theme="light"] .menu-item:disabled,
+html[data-theme="light"] .desktop-voice-engine-select:disabled,
 html[data-theme="light"] .pc-voice-mic-select:disabled,
 html[data-theme="light"] .qp-skill-refresh-btn:disabled,
 html[data-theme="light"] .qp-page-btn:disabled,
@@ -11680,7 +11776,14 @@ html[data-theme="light"] .layout.layout-mobile .tab-bar:has(.tab-context-menu),
 html[data-theme="light"].pro-unlocked .layout .tab-bar:has(.tab-context-menu),
 html[data-theme="light"].pro-unlocked .layout.layout-mobile .tab-bar:has(.tab-context-menu),
 html[data-theme="light"][data-native-platform="android"] .tab-bar:has(.tab-context-menu),
-html[data-theme="light"][data-native-platform="android"] .layout .tab-bar:has(.tab-context-menu) {
+html[data-theme="light"][data-native-platform="android"] .layout .tab-bar:has(.tab-context-menu),
+html[data-theme="light"] .tab-bar:has(~ .tab-context-menu),
+html[data-theme="light"] .layout .tab-bar:has(~ .tab-context-menu),
+html[data-theme="light"] .layout.layout-mobile .tab-bar:has(~ .tab-context-menu),
+html[data-theme="light"].pro-unlocked .layout .tab-bar:has(~ .tab-context-menu),
+html[data-theme="light"].pro-unlocked .layout.layout-mobile .tab-bar:has(~ .tab-context-menu),
+html[data-theme="light"][data-native-platform="android"] .tab-bar:has(~ .tab-context-menu),
+html[data-theme="light"][data-native-platform="android"] .layout .tab-bar:has(~ .tab-context-menu) {
   z-index: 100;
 }
 
@@ -12309,7 +12412,7 @@ html[data-theme="light"]:not(.native-ios-mac):not(.native-mac-desktop):not([data
   .session-settings-dialog,
   .remote-desktop-mobile-keyboard,
   .remote-desktop-virtual-mouse,
-  .remote-desktop-macos-space-switcher,
+  .remote-desktop-macos-space-switcher:not(.is-toolbar),
   .voice-overlay,
   .voice-hold-hud,
   .voice-hold-hud-card

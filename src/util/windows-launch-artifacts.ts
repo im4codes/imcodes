@@ -470,6 +470,76 @@ export interface WindowsWatchdogRepairResult {
   launchMode: 'scheduled' | 'startup' | null;
 }
 
+export interface WindowsStartupKeepaliveDeps {
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  /** Test seam only: bypass VITEST/NODE_ENV=test guard with injected deps. */
+  allowInTest?: boolean;
+  resolvePaths?: () => LaunchPaths;
+  assertIdentity?: (paths: LaunchPaths) => void;
+  taskName?: (paths: LaunchPaths) => string;
+  defaultHome?: () => string;
+  inspectTask?: typeof inspectWindowsDaemonTask;
+  hasManagedStartup?: typeof hasManagedWindowsStartup;
+  hasManagedLauncher?: typeof hasManagedWindowsLauncher;
+  installTask?: (paths: LaunchPaths, replaceExisting: boolean) => boolean;
+  repairLegacyTask?: typeof repairWindowsLegacyDaemonTask;
+}
+
+export interface WindowsStartupKeepaliveResult {
+  action: 'skipped' | 'unchanged' | 'created' | 'repaired' | 'repair_failed';
+  status?: WindowsDaemonTaskStatus;
+  reason?: 'non-windows' | 'test-env' | 'startup' | 'no-managed-launcher';
+}
+
+/**
+ * Non-disruptive Windows daemon startup keepalive backfill.
+ *
+ * Only upgrades `legacy` scheduled tasks or recreates `missing` tasks when a
+ * managed launcher exists. Never calls `killAllStaleWatchdogsBeforeRegen()`
+ * (which would kill the live watchdog during startup) and never overrides
+ * `disabled`, `manual`, `foreign`, or `unavailable` task states.
+ */
+export function ensureWindowsDaemonKeepaliveOnStartup(
+  deps: WindowsStartupKeepaliveDeps = {},
+): WindowsStartupKeepaliveResult {
+  const platform = deps.platform ?? process.platform;
+  if (platform !== 'win32') return { action: 'skipped', reason: 'non-windows' };
+  const env = deps.env ?? process.env;
+  if (!deps.allowInTest && (Boolean(env.VITEST) || env.NODE_ENV === 'test')) {
+    return { action: 'skipped', reason: 'test-env' };
+  }
+  const paths = (deps.resolvePaths ?? resolveLaunchPaths)();
+  (deps.assertIdentity ?? assertWindowsLaunchIdentity)(paths);
+  const name = (deps.taskName ?? windowsDaemonTaskName)(paths);
+  const home = path.win32.dirname(paths.watchdogPath);
+  const inspection = (deps.inspectTask ?? inspectWindowsDaemonTask)(name, paths.vbsPath);
+  switch (inspection.status) {
+    case 'disabled':
+    case 'manual':
+    case 'foreign':
+    case 'custom':
+    case 'unavailable':
+      return { action: 'skipped', status: inspection.status };
+    case 'healthy':
+      return { action: 'unchanged', status: inspection.status };
+    case 'legacy':
+      return (deps.repairLegacyTask ?? repairWindowsLegacyDaemonTask)(name, inspection)
+        ? { action: 'repaired', status: inspection.status }
+        : { action: 'repair_failed', status: inspection.status };
+    case 'missing':
+      // Even when a legacy Startup shortcut exists, register the durable scheduled
+      // task (without overwriting or killing the live watchdog; the daemon mutex
+      // guarantees single instance).
+      if ((deps.hasManagedLauncher ?? hasManagedWindowsLauncher)(home)) {
+        return (deps.installTask ?? installWindowsScheduledTask)(paths, false)
+          ? { action: 'created', status: inspection.status }
+          : { action: 'repair_failed', status: inspection.status };
+      }
+      return { action: 'skipped', status: inspection.status, reason: 'no-managed-launcher' };
+  }
+}
+
 export async function regenerateAllArtifacts(): Promise<WindowsWatchdogRepairResult> {
   const paths = resolveLaunchPaths();
   assertWindowsLaunchIdentity(paths);

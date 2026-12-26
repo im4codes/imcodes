@@ -27,7 +27,9 @@ import {
 import { receiveTaskPairBrief, setTaskPairBriefRequester } from './task-pair-brief-store.js';
 import {
   clearSupervisionTaskConsoleCache,
+  flushSupervisionTaskConsoleCachePersist,
   readSupervisionTaskConsoleCache,
+  scheduleSupervisionTaskConsoleCacheWrite,
   writeSupervisionTaskConsoleCache,
   type SupervisionTaskConsoleAuthority,
 } from './supervision-task-console-cache.js';
@@ -187,6 +189,7 @@ export class SupervisionTaskConsoleController {
     this.unregisterDecisions = null;
     this.unsubscribeMessage?.();
     this.unsubscribeMessage = null;
+    flushSupervisionTaskConsoleCachePersist();
   }
 
   setConnected(connected: boolean): void {
@@ -292,9 +295,12 @@ export class SupervisionTaskConsoleController {
     const next = supervisionTaskConsoleReducer(previous, action);
     if (next === previous) return;
     this.state = next;
-    if (this.authority && next.hasAuthoritativeSnapshot
-      && (action.type === 'snapshot_received' || action.type === 'delta_received' || action.type === 'pair_delta_received')) {
-      writeSupervisionTaskConsoleCache(this.authority, next);
+    if (this.authority && next.hasAuthoritativeSnapshot) {
+      if (action.type === 'snapshot_received') {
+        writeSupervisionTaskConsoleCache(this.authority, next);
+      } else if (action.type === 'delta_received' || action.type === 'pair_delta_received') {
+        scheduleSupervisionTaskConsoleCacheWrite(this.authority, next);
+      }
     }
     this.emit();
 

@@ -3,7 +3,8 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { gateChildStream } from '../../util/event-loop-backpressure.js';
 import os from 'node:os';
 import path from 'node:path';
-import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { execFile, type ChildProcess } from 'node:child_process';
+import { spawnWithLinuxOomProtection } from '../../util/linux-oom-score.js';
 import {
   agentResourceOwner,
   bindAgentProcessResource,
@@ -1072,7 +1073,7 @@ export class QwenProvider implements TransportProvider {
       QWEN_CODE_SYSTEM_SETTINGS_PATH: settingsPath,
     };
     const prepared = prepareSpawnCommand(resolved, args, spawnEnv);
-    const child = spawn(prepared.command, prepared.args, {
+    const child = spawnWithLinuxOomProtection(prepared.command, prepared.args, {
       // Own process group and session on POSIX. A reparented descendant keeps
       // its PGID but loses its PPID, so after the agent parent dies this is the
       // only ownership token teardown still has. Without it the eight vitest

@@ -73,8 +73,9 @@ describe('app shell pure helpers', () => {
       { id: 'srv-1', name: 'One', daemonVersion: 'old' },
       { id: 'srv-2', name: 'Two', daemonVersion: '2026.5.11' },
     ]);
-    expect(helpers.updateServerDaemonVersion(servers, 'missing', 'x')).toEqual(servers);
-    expect(helpers.updateServerDaemonVersion(servers, 'srv-1', null)).toEqual(servers);
+    expect(helpers.updateServerDaemonVersion(servers, 'srv-1', 'old')).toBe(servers);
+    expect(helpers.updateServerDaemonVersion(servers, 'missing', 'x')).toBe(servers);
+    expect(helpers.updateServerDaemonVersion(servers, 'srv-1', null)).toBe(servers);
   });
 
   it('never leaks raw JSON error strings from formatSharedAccessError', async () => {

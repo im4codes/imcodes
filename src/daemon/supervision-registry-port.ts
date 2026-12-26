@@ -8,8 +8,15 @@
  * surface, but every call answered `unavailable: supervision registry not
  * bound` -- a feature that looked present and was permanently inert.
  */
+import { realpath } from 'node:fs/promises';
+import { execFileOffMainCallback as execFile } from '../util/exec-helper.js';
 import { getTaskPairStore } from './task-pairs/store.js';
-import { isTerminalTaskPairStatus, taskPairWorkspaceRetentionMs } from '../../shared/task-pair.js';
+import {
+  isTerminalTaskPairStatus,
+  taskPairCanSkipUnpushedOnCleanup,
+  taskPairWorkspaceIsUnapplied,
+  taskPairWorkspaceRetentionMs,
+} from '../../shared/task-pair.js';
 import { getSupervisionTaskRegistry, SUPERVISION_REVISION_AUTHORITATIVE_INTENTS } from './supervision-state-store.js';
 import { listSessions, type SessionRecord } from '../store/session-store.js';
 import { resolveEffectiveProjectName } from '../../shared/session-scope.js';
@@ -367,6 +374,34 @@ function resolveWorktreeRegistryReference(assignmentId: string, expectedTaskId?:
   }
 }
 
+async function resolveSessionCommonDirs(
+  predicate: (session: SessionRecord, allSessions: SessionRecord[]) => boolean,
+): Promise<ReadonlySet<string>> {
+  const result = new Set<string>();
+  const allSessions = listSessions();
+  const dirs = new Set(
+    allSessions
+      .filter((session) => predicate(session, allSessions) && session.projectDir)
+      .map((session) => session.projectDir),
+  );
+  for (const dir of dirs) {
+    const commonDir = await new Promise<string | undefined>((resolvePromise) => {
+      execFile(
+        'git',
+        ['--no-optional-locks', '-C', dir, 'rev-parse', '--path-format=absolute', '--git-common-dir'],
+        { timeout: 10_000, windowsHide: true },
+        (error, stdout) => {
+          const value = String(stdout ?? '').trim();
+          resolvePromise(!error && value ? value : undefined);
+        },
+      );
+    });
+    if (!commonDir) continue;
+    result.add(await realpath(commonDir).catch(() => commonDir));
+  }
+  return result;
+}
+
 export function createSupervisionWorktreeGcDeps(): SupervisionWorktreeGcDeps {
   const sessions = listSessions();
   return {
@@ -381,15 +416,31 @@ export function createSupervisionWorktreeGcDeps(): SupervisionWorktreeGcDeps {
         const owner = getTaskPairStore().findPairsByTaskId(taskId)
           .find((pair) => pair.state.workspace?.kind === 'worktree' && pair.state.workspace.path === repoPath);
         if (!owner) return { available: true, found: false };
+        const now = Date.now();
         const terminal = isTerminalTaskPairStatus(owner.state.status);
+        const unapplied = taskPairWorkspaceIsUnapplied(owner.state);
         const endedAt = owner.state.workspace?.endedAt ?? owner.state.updatedAt;
         return {
           available: true, found: true, projectName: owner.project, terminal,
-          retentionElapsed: terminal && Date.now() - endedAt >= taskPairWorkspaceRetentionMs(owner.state),
+          retentionElapsed: terminal && now - endedAt >= taskPairWorkspaceRetentionMs(owner.state),
+          skipUnpushed: terminal && !unapplied && taskPairCanSkipUnpushedOnCleanup(owner.state, now),
+          ...(unapplied ? { unapplied: true } : {}),
         };
       } catch {
         return { available: false };
       }
+    },
+    resolveAllowedCommonDirs: async (projectName) => resolveSessionCommonDirs(
+      (session, all) => resolveEffectiveProjectName(session, all) === projectName,
+    ),
+    resolveForeignCommonDirs: async (projectName) => resolveSessionCommonDirs(
+      (session, all) => resolveEffectiveProjectName(session, all) !== projectName,
+    ),
+    isForeignProjectSession: (sessionName, projectName) => {
+      const allSessions = listSessions();
+      const session = allSessions.find((entry) => entry.name === sessionName);
+      if (!session) return false;
+      return resolveEffectiveProjectName(session, allSessions) !== projectName;
     },
     // Protect only paths that are actually in use as a session workspace.
     // Persistent sessions are normally `idle`; protecting every assignment

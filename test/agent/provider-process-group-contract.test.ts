@@ -86,8 +86,10 @@ function collect(relative: string): SpawnFacts {
   };
 
   const visit = (node: ts.Node): void => {
-    // spawn(cmd, args, options) — the options object is the last object literal arg
-    if (ts.isCallExpression(node) && node.expression.getText() === 'spawn') {
+    // spawn(cmd, args, options) / spawnWithLinuxOomProtection(cmd, args, options) —
+    // the options object is the last object literal arg
+    const callee = ts.isCallExpression(node) ? node.expression.getText() : '';
+    if (callee === 'spawn' || callee === 'spawnWithLinuxOomProtection') {
       const options = [...node.arguments].reverse()
         .find((arg): arg is ts.ObjectLiteralExpression => ts.isObjectLiteralExpression(arg));
       const line = source.getLineAndCharacterOfPosition(node.getStart()).line + 1;

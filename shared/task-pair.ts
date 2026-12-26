@@ -234,11 +234,51 @@ export const TASK_PAIR_DONE_WORKSPACE_RETENTION_MS = 0;
 export function taskPairWorkspaceRetentionMs(
   pair: Pick<TaskPairState, 'status' | 'workspace'>,
   doneWorktreeRetentionMs = TASK_PAIR_DONE_WORKSPACE_RETENTION_MS,
+  options?: { explicitMinAgeMs?: number },
 ): number {
+  if (options?.explicitMinAgeMs !== undefined) return Math.max(0, options.explicitMinAgeMs);
   if (pair.status === 'cancelled') return 0;
   const workspace = pair.workspace;
   if (workspace?.kind === 'worktree' && !workspace.nonGit) return doneWorktreeRetentionMs;
   return Math.max(doneWorktreeRetentionMs, TASK_PAIR_WORKSPACE_RETENTION_MS);
+}
+
+/**
+ * Whether a finished non-git pair workspace (`git_init` or `cow`) has NOT yet landed its work
+ * back into the project directory (conflict, failure, or not yet executed). Unapplied work is
+ * never stripped or removed -- not even after `integration=dismiss` or past retention.
+ */
+export function taskPairWorkspaceIsUnapplied(
+  pair: Pick<TaskPairState, 'status' | 'workspace'>,
+): boolean {
+  const workspace = pair.workspace;
+  if (!workspace) return false;
+  const mode = workspace.nonGit?.mode;
+  if (mode !== 'git_init' && mode !== 'cow') return false;
+  if (pair.status !== 'done') return false;
+  const status = workspace.nonGit?.applyBack?.status ?? '';
+  return status !== 'applied' && status !== 'noop' && status !== 'undone';
+}
+
+/**
+ * Whether a terminal pair may skip the unintegrated-commits check during workspace cleanup.
+ * - Unapplied non-git `done` workspaces (`git_init`/`cow`): NEVER eligible.
+ * - Explicitly dismissed integration (`integration=dismiss`): immediately eligible.
+ * - Cancelled pair: eligible after the grace period (default 48h) with no bundle backup.
+ * Active-process, lock, dirty, untracked, and non-git unapplied guards still apply.
+ */
+export function taskPairCanSkipUnpushedOnCleanup(
+  pair: Pick<TaskPairState, 'status' | 'integrationDismissedAt' | 'workspace' | 'updatedAt'>,
+  now: number,
+  cancelledGraceMs = TASK_PAIR_WORKSPACE_RETENTION_MS,
+): boolean {
+  if (taskPairWorkspaceIsUnapplied(pair)) return false;
+  if (pair.integrationDismissedAt !== undefined) return true;
+  if (pair.status === 'cancelled') {
+    const endedAt = pair.workspace?.endedAt ?? pair.updatedAt;
+    return now - endedAt >= cancelledGraceMs;
+  }
+  return false;
 }
 
 /**
@@ -546,7 +586,14 @@ export const TASK_PAIR_INTEGRATION_DISMISSED_EFFECT = 'integration_dismissed' as
 export const TASK_PAIR_HEAVY_DIR_NAMES = [
   'node_modules', 'dist', 'build', '.build', '.vite', '.turbo', '.next', '.nuxt', '.parcel-cache',
   'coverage', 'cmake-build-debug', 'cmake-build-release',
+  'target', '.venv', 'venv', '__pycache__', '.gradle', '.mypy_cache', '.pytest_cache', '.tox',
 ] as const;
+/**
+ * Bumped whenever heavy stripping rules expand (e.g. v2: added build caches
+ * and untracked heavy symlinks). Ended workspaces whose `stripVersion` is
+ * missing or lower are re-stripped once automatically.
+ */
+export const TASK_PAIR_HEAVY_STRIP_VERSION = 2 as const;
 /**
  * A pair on a project that is NOT a git repository (owner 2026-09-30: "设备有安装git的 你可以创建git项目的", earlier "不是git就直接改",
  * "支持cow的可以复制", and "几十g的你也复制吧 这个不太合适！" -- never a real full copy). The mode is chosen once, at pair start, and kept:
@@ -576,10 +623,7 @@ export const TASK_PAIR_GIT_INIT_ENABLE_ENV = 'IMCODES_PAIR_GIT_INIT' as const;
 export const TASK_PAIR_GITIGNORE_BLOCK_START = '# >>> IM.codes (auto: non-git project) >>>' as const;
 export const TASK_PAIR_GITIGNORE_BLOCK_END = '# <<< IM.codes <<<' as const;
 /** Directory names left out of a COW clone (rebuildable weight; not cloned, not compared, not copied back). */
-export const TASK_PAIR_CLONE_EXCLUDE_DIR_NAMES = [
-  ...TASK_PAIR_HEAVY_DIR_NAMES,
-  '.venv', 'venv', '__pycache__', 'target', '.gradle', '.mypy_cache', '.pytest_cache', '.tox',
-] as const;
+export const TASK_PAIR_CLONE_EXCLUDE_DIR_NAMES = [...TASK_PAIR_HEAVY_DIR_NAMES] as const;
 /** Directory inside a COW task directory holding the base manifest (never part of a comparison). */
 export const TASK_PAIR_COW_MANIFEST_DIR = '.imcodes-cow' as const;
 /** Directory inside a COW task directory holding the apply-back journal and the pre-apply backups. */
@@ -683,6 +727,7 @@ export const TASK_PAIR_WORKSPACE_RULES = [
   'If your workspace is missing, rebuild it from the original branch (or use the rebuilt path the daemon sends) and continue; do not wait.',
   'A project that is not a git repository: when git is installed the daemon makes it a LOCAL repo (baseline commit, repo-local identity, no remote, never a push; heavy directories and files over 50 MB stay untracked via a marked block in .gitignore; refused above 2 GB tracked) and the normal worktree flow above runs; at DONE the daemon merges your branch into the project and refuses any file the user has uncommitted edits in. Fallbacks (no git, over the cap, init failed): a copy-on-write CLONE in the task directory, no git (the daemon finds your changed files by comparing with a manifest, the auditor gets a per-file diff, READY path=<clone>, and at DONE the changes are copied back with conflicts refused and overwritten files backed up); else IN-PLACE editing of the project directory (READY path=<project dir> files=<comma separated changed files>; pairs on that project run one at a time unless Brain passes parallel=true). The mode is fixed at pair start. A directory that is a CONTAINER (the home directory, a volume root, a directory holding other registered projects or nested repositories) is never made a repo, cloned or edited: it gets an empty task directory and results come back through DONE output=. A later pair on a repo IM.codes made starts from the files as they are on disk (uncommitted edits are committed as a snapshot first, unless the owner has committed there themselves). Deleting unchanged files of a clone frees no disk (shared blocks); only the whole workspace or files you changed do.',
   'After an executor change the daemon moves the worktree under the new executor and names the one authoritative path; never work in a second copy of it. Git writes (reset, checkout, cherry-pick, commit) in the main checkout by a pair participant are refused or reported to Brain at once.',
+  'Stacked worktrees and release freeze: when dependsOn clears and completed (non-dismissed) upstream code commit(s) are not yet integrated into the project HEAD, the daemon automatically creates a stacked worktree based on the single linear upstream tip head (workspace.base = tip); multiple diverged unintegrated upstreams block safely and notify Brain instead of silently branching from an older HEAD, and workspace=dir|none downstream dispatches include upstream worktree and head references. Remote branch release freezes restrict only git push -- never pause local isolated worktree development or testing because of a release freeze; use stacked worktrees or pair_create baseCommit=<sha>.',
   'Deliverables: judge from the task type whether the result must outlive the pair (a report, document or asset the user keeps) or is only temporary (scratch work, or code that is committed locally). If it must be kept, end with DONE <taskId> output=<path inside the workspace> [dest=<path inside the project directory>]: the daemon copies it into the project directory (by default under the same relative path, never overwriting) and tells the user where. Temporary work: plain DONE.',
 ].join(' ');
 
@@ -1765,6 +1810,8 @@ export interface TaskPairState {
   auditorProposalNudgeRound?: number;
   /** Workspace Brain asked for on pair_create/DISPATCH/QUEUE (`workspace=dir|none|worktree`); otherwise chosen by the project. */
   workspaceKind?: TaskPairRequestedWorkspaceKind;
+  /** Explicit local commit SHA requested on `pair_create.baseCommit` for creating a stacked git worktree. */
+  requestedBaseCommit?: string;
   /** Brain's `parallel=true` on DISPATCH/QUEUE: run alongside another pair editing the same non-git project in place. */
   parallelInPlace?: boolean;
   /** Queue priority requested by the Brain; urgent queued work runs before normal FIFO work. */
@@ -1876,6 +1923,8 @@ export interface TaskPairWorkspace {
   workingDir?: string;
   /** Base commit (worktrees only). */
   base?: string;
+  /** True while an uncommitted freshly-created worktree still awaits re-verification before DISPATCH. */
+  pendingDispatchReverify?: boolean;
   /** Branch name when the workspace has one. */
   branch?: string;
   /** Most recently observed commit, refreshed by markers/heartbeats. */
@@ -1899,6 +1948,8 @@ export interface TaskPairWorkspace {
    * reinstalls what it needs.
    */
   strippedAt?: number;
+  /** Strip rules version applied when `strippedAt` was recorded. */
+  stripVersion?: number;
   /**
    * Paths this worktree lived at before an executor change moved it. A READY
    * or audit material that still names one resolves to `path`

@@ -61,6 +61,15 @@ process.on('warning', (warning) => {
 });
 
 import { sendCommandText, validateSendCommandRequest } from '../shared/send-command-mode.js';
+import {
+  SEND_CALLBACK_CLI_FLAGS,
+  SEND_CALLBACK_ERRORS,
+  SEND_CALLBACK_LIMITS,
+  parseCallbackHeaderEntry,
+  parseCallbackMetaJson,
+  validateSendCallbackRequest,
+  type SendCallbackConfig,
+} from '../shared/send-callback.js';
 import { Argument, Command } from 'commander';
 // These modules are imported lazily to avoid eager tmux backend detection on Windows.
 // Commands like `bind` don't need tmux/conpty and shouldn't crash when node-pty is missing.
@@ -77,6 +86,7 @@ import { printDirectSendResult, printSendResult } from './cli/send-output.js';
 import { runAuditReplyCommand } from './cli/audit-reply.js';
 import { postToHookServer } from './cli/hook-client.js';
 import { runSendCommand } from './cli/send-command.js';
+import { resolveCallbackDocInput, runSendCallback } from './cli/send-callback.js';
 import { resolveLiveHookPort } from './daemon/hook-port.js';
 import { MACOS_LAUNCH_MIGRATION_MODE } from '../shared/macos-daemon-launch.js';
 import {
@@ -732,8 +742,13 @@ program
   .option('--reply', 'Route the target response back automatically; no polling needed')
   .option('--no-reply', 'Disable automatic reply instruction (default)')
   .option('--command', 'Command mode: deliver exactly the given text (trimmed) with no sender line, context, files, reply instruction or task/pair binding. Not combinable with --reply or --files. `/stop` stops the target. Command mode uses the daemon hook only: it never falls back to direct tmux input, and fails non-zero if the hook cannot be used.')
+  .option(`${SEND_CALLBACK_CLI_FLAGS.URL} <url>`, 'Register an async HTTP(S) webhook POST callback with the final reply (external callers/scripts; distinct from --reply). Uses the daemon hook only and never falls back to direct tmux.')
+  .option(`${SEND_CALLBACK_CLI_FLAGS.META} <json>`, 'Arbitrary JSON object echoed in --callback webhook payload and/or shown with --callback-doc')
+  .option(`${SEND_CALLBACK_CLI_FLAGS.DOC} <text-or-file>`, 'Inline callback instructions/API contract or local UTF-8 file path (@path forces strict file read; max 16KB). Standalone or combined with --callback.')
+  .option(`${SEND_CALLBACK_CLI_FLAGS.HEADER} <name:value>`, 'Custom HTTP header for --callback POST (repeatable, max 8)', (val: string, prev: string[] = []) => [...prev, val], [])
+  .option(`${SEND_CALLBACK_CLI_FLAGS.TIMEOUT} <seconds>`, `Timeout in seconds waiting for callback reply (${SEND_CALLBACK_LIMITS.MIN_TIMEOUT_SEC}-${SEND_CALLBACK_LIMITS.MAX_TIMEOUT_SEC}, default ${SEND_CALLBACK_LIMITS.DEFAULT_TIMEOUT_SEC})`)
   .option('--force', 'Allow sending to an exact active session outside your project (use only with a sufficient reason)')
-  .action(async (target: string | undefined, messageParts: string[] | undefined, opts: { files?: string; all?: boolean; type?: string; list?: boolean; reply?: boolean; command?: boolean; force?: boolean }) => {
+  .action(async (target: string | undefined, messageParts: string[] | undefined, opts: { files?: string; all?: boolean; type?: string; list?: boolean; reply?: boolean; command?: boolean; callback?: string; callbackMeta?: string; callbackDoc?: string; callbackHeader?: string[]; callbackTimeout?: string; force?: boolean }) => {
     const { detectSenderSession } = await import('./util/detect-session.js');
 
     // ── --list mode: show available siblings ───────────────────────────────
@@ -819,7 +834,12 @@ program
     // rules the daemon enforces. A command has no files, no reply channel and no
     // wrapper, and goes to its own hook path so an older daemon refuses it.
     if (opts.command) {
-      const invalid = validateSendCommandRequest({ message, reply: opts.reply, files });
+      const hasAnyCallbackFlag = opts.callback !== undefined
+        || opts.callbackDoc !== undefined
+        || opts.callbackMeta !== undefined
+        || (opts.callbackHeader?.length ?? 0) > 0
+        || opts.callbackTimeout !== undefined;
+      const invalid = validateSendCommandRequest({ message, reply: opts.reply, files, callback: hasAnyCallbackFlag ? true : undefined });
       if (invalid) {
         console.error(`Error: ${invalid}`);
         process.exit(1);
@@ -834,6 +854,88 @@ program
         type: opts.type,
         target: resolvedTarget,
         force: opts.force,
+      });
+      return;
+    }
+
+    // Dual-mode external callback (`--callback` webhook + `--callback-meta` +
+    // standalone or combined `--callback-doc`): strict validation + dedicated hook path
+    // so older daemons fail closed with HTTP 404.
+    const rawCallbackHeaders = opts.callbackHeader ?? [];
+    if (opts.callback === undefined && rawCallbackHeaders.length > 0) {
+      console.error(`Error: ${SEND_CALLBACK_ERRORS.HEADER_WITHOUT_URL}`);
+      process.exit(1);
+    }
+    if (opts.callback === undefined && opts.callbackTimeout !== undefined) {
+      console.error(`Error: ${SEND_CALLBACK_ERRORS.TIMEOUT_WITHOUT_URL}`);
+      process.exit(1);
+    }
+    if (opts.callback === undefined && opts.callbackDoc === undefined && opts.callbackMeta !== undefined) {
+      console.error(`Error: ${SEND_CALLBACK_ERRORS.META_WITHOUT_TARGET}`);
+      process.exit(1);
+    }
+    if (opts.callback !== undefined || opts.callbackDoc !== undefined) {
+      const parsedHeaders: Record<string, string> = {};
+      for (const raw of rawCallbackHeaders) {
+        const parsed = parseCallbackHeaderEntry(raw);
+        if (!parsed.ok) {
+          console.error(`Error: ${parsed.error}`);
+          process.exit(1);
+        }
+        parsedHeaders[parsed.name] = parsed.value;
+      }
+      let parsedMeta: Record<string, unknown> | undefined;
+      if (opts.callbackMeta !== undefined) {
+        const metaRes = parseCallbackMetaJson(opts.callbackMeta);
+        if (!metaRes.ok) {
+          console.error(`Error: ${metaRes.error}`);
+          process.exit(1);
+        }
+        parsedMeta = metaRes.meta;
+      }
+      let resolvedDoc: string | undefined;
+      if (opts.callbackDoc !== undefined) {
+        const docRes = resolveCallbackDocInput(opts.callbackDoc);
+        if (!docRes.ok) {
+          console.error(`Error: ${docRes.error}`);
+          process.exit(1);
+        }
+        resolvedDoc = docRes.doc;
+      }
+      let timeoutSec: number | undefined;
+      if (opts.callbackTimeout !== undefined) {
+        if (!/^\d+$/.test(opts.callbackTimeout.trim())) {
+          console.error(`Error: ${SEND_CALLBACK_ERRORS.INVALID_TIMEOUT}`);
+          process.exit(1);
+        }
+        timeoutSec = Number.parseInt(opts.callbackTimeout.trim(), 10);
+      }
+      const callbackConfig: SendCallbackConfig = {
+        ...(opts.callback !== undefined ? { url: opts.callback } : {}),
+        ...(parsedMeta !== undefined ? { meta: parsedMeta } : {}),
+        ...(resolvedDoc !== undefined ? { doc: resolvedDoc } : {}),
+        ...(Object.keys(parsedHeaders).length > 0 ? { headers: parsedHeaders } : {}),
+        ...(timeoutSec !== undefined ? { timeoutSec } : {}),
+      };
+      const invalidCb = validateSendCallbackRequest({
+        callback: callbackConfig,
+        reply: opts.reply,
+        command: opts.command,
+        message,
+      });
+      if (invalidCb) {
+        console.error(`Error: ${invalidCb}`);
+        process.exit(1);
+      }
+      const cbTo = opts.all ? '*' : opts.type ?? resolvedTarget!;
+      await runSendCallback({
+        hookPort: await resolveLiveHookPort(),
+        from: async () => (await detectSenderSession().catch(() => '')) || IMCODES_EXTERNAL_CLI_SENDER,
+        to: cbTo,
+        message,
+        ...(files ? { files } : {}),
+        ...(opts.force ? { force: true } : {}),
+        callback: callbackConfig,
       });
       return;
     }
@@ -980,22 +1082,26 @@ program
 
 program
   .command('port-forward')
-  .description('Manage relay-independent Ed25519 identity & trusted peers for MCP P2P port forwarding')
-  .argument('[args...]', 'Subcommand: identity | trust add <peerServerId> <publicKey> | trust remove <peerServerId> | trust list')
-  .option('--json', 'Output JSON')
-  .allowUnknownOption(false)
-  .action(async (args: string[] = [], opts?: { json?: boolean }) => {
-    const { runPortForwardCliCommand } = await import('./daemon/port-forward-trust-cli.js');
-    const cliArgs = opts?.json ? [...args, '--json'] : args;
-    const stateDir = imcodesStateDir();
-    const code = await runPortForwardCliCommand(cliArgs, {
-      role: 'full',
-      stateDir,
-      credentialPath: join(stateDir, 'server.json'),
-      stdout: (text) => { process.stdout.write(text); },
-      stderr: (text) => { process.stderr.write(text); },
-    });
-    if (code !== 0) process.exit(code);
+  .description('Manage port-forward tunnels (open | list | close) and Ed25519 identity/trusted peers (identity | trust)')
+  .helpOption(false)
+  .passThroughOptions()
+  .allowUnknownOption(true)
+  .allowExcessArguments(true)
+  .argument('[args...]', 'Subcommand: open | list | close | identity | trust add|remove|list')
+  .action(async (args: string[] = [], _opts: Record<string, unknown>, cmd: Command) => {
+    const { runFullPortForwardCli } = await import('./cli/port-forward.js');
+    const rawArgs = (cmd.parent as { rawArgs?: string[] } | undefined)?.rawArgs;
+    let forwarded = args;
+    if (Array.isArray(rawArgs)) {
+      const idx = rawArgs.indexOf('port-forward');
+      if (idx >= 0) {
+        forwarded = rawArgs.slice(idx + 1);
+      }
+    }
+    const result = await runFullPortForwardCli(forwarded);
+    if (result.stdout) process.stdout.write(result.stdout);
+    if (result.stderr) process.stderr.write(result.stderr);
+    process.exitCode = result.exitCode;
   });
 
 program
@@ -1543,6 +1649,27 @@ program.command('history').description('Manage local SQLite chat history')
       : 'Saved. A running daemon applies the schedule automatically; otherwise at next start. Cleanup is at server-local 03:00; purged ranges are not restored.' }));
   });
 
+program
+  .command('rcu [args...]')
+  .alias('computer-use')
+  .description('Remote Computer Use (RCU) CLI for desktop/browser/shell_session1 automation (`imcodes rcu docs` for guide)')
+  .helpOption(false)
+  .passThroughOptions()
+  .allowUnknownOption(true)
+  .allowExcessArguments(true)
+  .action(async (args: string[], _opts: Record<string, unknown>, cmd: Command) => {
+    const { runMachineRcuCli } = await import('./cli/machine-rcu.js');
+    const rawArgs = (cmd.parent as { rawArgs?: string[] } | undefined)?.rawArgs;
+    let forwarded = args;
+    if (Array.isArray(rawArgs)) {
+      const idx = rawArgs.findIndex((token) => token === 'rcu' || token === 'computer-use');
+      if (idx >= 0) {
+        forwarded = rawArgs.slice(idx + 1);
+      }
+    }
+    process.exitCode = await runMachineRcuCli(forwarded);
+  });
+
 // ── Memory search CLI ────────────────────────────────────────────────────────
 
 const memoryCmd = program
@@ -1769,6 +1896,73 @@ worktreesCmd
     }
     if (!result.ok) {
       process.exitCode = 1;
+    }
+  });
+
+  program
+    .command('machines [args...]')
+    .description('List controllable IM.codes controlled nodes (no LLM involvement)')
+    .helpOption(false)
+    .passThroughOptions()
+    .allowUnknownOption(true)
+    .allowExcessArguments(true)
+    .action(async (args: string[], _opts: Record<string, unknown>, cmd: Command) => {
+      const { runMachinesCli } = await import('./cli/machine-exec.js');
+      const rawArgs = (cmd.parent as { rawArgs?: string[] } | undefined)?.rawArgs;
+      let forwarded = args;
+      if (Array.isArray(rawArgs)) {
+        const idx = rawArgs.indexOf('machines', 2);
+        if (idx >= 0) forwarded = rawArgs.slice(idx + 1);
+      }
+      const result = await runMachinesCli(forwarded);
+      if (result.exitCode !== 0) {
+        process.exitCode = result.exitCode;
+      }
+    });
+
+  program
+    .command('exec [args...]')
+    .description('Execute a one-shot command on a CLI-enabled controlled node (no LLM involvement)')
+    .helpOption(false)
+    .passThroughOptions()
+    .allowUnknownOption(true)
+    .allowExcessArguments(true)
+    .action(async (args: string[], _opts: Record<string, unknown>, cmd: Command) => {
+      const { runMachineExecCli } = await import('./cli/machine-exec.js');
+      const rawArgs = (cmd.parent as { rawArgs?: string[] } | undefined)?.rawArgs;
+      let forwarded = args;
+      if (Array.isArray(rawArgs)) {
+        const idx = rawArgs.indexOf('exec', 2);
+        if (idx >= 0) forwarded = rawArgs.slice(idx + 1);
+      }
+      const result = await runMachineExecCli(forwarded);
+      if (result.exitCode !== 0) {
+        process.exitCode = result.exitCode;
+      }
+    });
+
+program
+  .command('file [args...]')
+  .description('Transfer files to/from controlled nodes (send | fetch)')
+  .helpOption(false)
+  .passThroughOptions()
+  .allowUnknownOption(true)
+  .allowExcessArguments(true)
+  .action(async (args: string[], _opts: Record<string, unknown>, cmd: Command) => {
+    const { runMachineFileCli } = await import('./cli/machine-file.js');
+    const rawArgs = (cmd.parent as { rawArgs?: string[] } | undefined)?.rawArgs;
+    let forwarded = args;
+    if (Array.isArray(rawArgs)) {
+      const idx = rawArgs.indexOf('file', 2);
+      if (idx >= 0) {
+        forwarded = rawArgs.slice(idx + 1);
+      }
+    }
+    const result = await runMachineFileCli(forwarded);
+    if (result.stdout) process.stdout.write(result.stdout);
+    if (result.stderr) process.stderr.write(result.stderr);
+    if (result.exitCode !== 0) {
+      process.exitCode = result.exitCode;
     }
   });
 

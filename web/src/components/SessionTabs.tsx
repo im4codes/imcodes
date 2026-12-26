@@ -8,11 +8,20 @@ import { formatLabel } from '../format-label.js';
 import { getAgentBadgeConfig } from '../agent-display.js';
 import { SessionActionMenuIcon } from './SessionActionMenuIcon.js';
 import { SharedStateIndicator } from './SharedStateIndicator.js';
+import { canSharedActorManageServer } from '../tab-sharing-ui.js';
+import { formatImcodesSendCommand } from '@shared/imcodes-send.js';
+import { copyToClipboard } from '../util/clipboard.js';
 import { isWorkingSessionState } from '@shared/session-activity-types.js';
 import { recordPerfRender } from '../perf-render-debug.js';
 import { appendMissingOrderIds, reorderOrderIdsPreservingHidden, sameOrderIds } from '../server-order.js';
 import { readLegacyTabOrder, sortSessionsByTabOrder } from '../keyboard-shortcuts.js';
 import { triggerHaptic } from '../util/haptics.js';
+import {
+  getMobileSwipePreviewTab,
+  isMobileSwipePreviewActive,
+  subscribeMobileSwipePreviewTab,
+  type MobileSwipePreviewTabState,
+} from '../mobile-swipe-tab-preview.js';
 import {
   formatWorkspaceAggregateServerBadge,
   hasWorkspaceAggregateItem,
@@ -52,6 +61,8 @@ interface Props {
   canCloneSession?: (session: SessionInfo) => boolean;
   onOpenSessionSettings?: (session: SessionInfo) => void;
   onShareSession?: (session: SessionInfo) => void;
+  onSuccessToast?: (message: string) => void;
+  onErrorToast?: (message: string) => void;
   /** When set to a session name, triggers inline rename */
   renameRequest?: string | null;
   onRenameHandled?: () => void;
@@ -81,8 +92,8 @@ interface Props {
 interface CtxMenu {
   x: number;
   y: number;
-  session: SessionInfo;
-  aggregateTab?: ResolvedWorkspaceAggregateTab;
+  sessionName: string;
+  aggregateTabId?: string;
 }
 
 interface RenderTabItem {
@@ -268,7 +279,7 @@ function syntheticAggregateSession(tab: ResolvedWorkspaceAggregateTab): SessionI
   };
 }
 
-function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSessionLabels, onAlertDismiss, onSelect, onNewSession, onStopProject, canStopProject = true, onRestartProject, onCloneSession, canCloneSession: canCloneSessionProp, onOpenSessionSettings, onShareSession, renameRequest, onRenameHandled, onRenameSession, sessionsLoaded, pinned, setPinnedArr, tabOrder, setTabOrder, tabOrderHydrated, workspaceAggregateMode, workspaceAggregateServerId, workspaceAggregateServerName, workspaceAggregateItems, onToggleWorkspaceAggregate }: ControlledTabsProps) {
+function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSessionLabels, onAlertDismiss, onSelect, onNewSession, onStopProject, canStopProject = true, onRestartProject, onCloneSession, canCloneSession: canCloneSessionProp, onOpenSessionSettings, onShareSession, onSuccessToast, onErrorToast, renameRequest, onRenameHandled, onRenameSession, sessionsLoaded, pinned, setPinnedArr, tabOrder, setTabOrder, tabOrderHydrated, workspaceAggregateMode, workspaceAggregateServerId, workspaceAggregateServerName, workspaceAggregateItems, onToggleWorkspaceAggregate }: ControlledTabsProps) {
   recordPerfRender('SessionTabs');
   const { t } = useTranslation();
   const [ctx, setCtx] = useState<CtxMenu | null>(null);
@@ -360,6 +371,19 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
 
   useEffect(() => {
     if (!ctx) return;
+    if (ctx.aggregateTabId) {
+      if (!workspaceAggregateMode || !workspaceAggregateMode.tabs.some((tab) => tab.tabId === ctx.aggregateTabId)) {
+        setCtx(null);
+      }
+      return;
+    }
+    if (!sessions.some((s) => s.name === ctx.sessionName)) {
+      setCtx(null);
+    }
+  }, [ctx, sessions, workspaceAggregateMode]);
+
+  useEffect(() => {
+    if (!ctx) return;
     const handler = (e: MouseEvent) => {
       if (menuRef.current && !menuRef.current.contains(e.target as Node)) setCtx(null);
     };
@@ -422,11 +446,22 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
     }
   }, [renderItems]);
 
+  const previewScrollRestoreUntilRef = useRef(0);
+  const previewCommitHoldUntilRef = useRef(0);
+  const previewStateRef = useRef<{
+    tabKey: string | null;
+    savedScrollLeft: number | null;
+    prevBtn: HTMLButtonElement | null;
+    hasScrolled: boolean;
+  }>({ tabKey: null, savedScrollLeft: null, prevBtn: null, hasScrolled: false });
+
   useEffect(() => {
     const tabBar = tabBarRef.current;
     if (!tabBar) return;
     const onScroll = () => {
-      saveTabBarScrollLeft(scrollScopeKeyRef.current, tabBar);
+      if (!isMobileSwipePreviewActive() && Date.now() >= previewScrollRestoreUntilRef.current) {
+        saveTabBarScrollLeft(scrollScopeKeyRef.current, tabBar);
+      }
       if (tabBar.scrollLeft !== 0 || !isNavDebugEnabled()) return;
       const idx = renderItems.findIndex((item) => (
         item.aggregateTab
@@ -448,10 +483,158 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
     return () => tabBar.removeEventListener('scroll', onScroll);
   }, [activeSession, renderItems, workspaceAggregateMode?.activeServerId, workspaceAggregateServerId]);
 
+  useEffect(() => {
+    const findTabButtonByKey = (tabBar: HTMLDivElement, tabKey: string): HTMLButtonElement | null => {
+      for (const child of Array.from(tabBar.children)) {
+        if (child instanceof HTMLElement && child.dataset.tabKey === tabKey) {
+          return child.querySelector<HTMLButtonElement>('[role="tab"]');
+        }
+      }
+      return null;
+    };
+
+    const clearBtnHighlight = (btn: HTMLButtonElement | null) => {
+      if (!btn) return;
+      btn.classList.remove('tab-swipe-preview', 'tab-swipe-preview-armed');
+      btn.removeAttribute('data-swipe-preview');
+      btn.removeAttribute('data-swipe-preview-armed');
+    };
+
+    const clearStaleHighlights = (tabBar: HTMLDivElement) => {
+      for (const el of Array.from(tabBar.querySelectorAll<HTMLButtonElement>('[data-swipe-preview="true"]'))) {
+        clearBtnHighlight(el);
+      }
+    };
+
+    const scrollTabBarTo = (tabBar: HTMLDivElement, left: number, behavior: ScrollBehavior = 'smooth'): boolean => {
+      const maxScroll = Math.max(0, tabBar.scrollWidth - tabBar.clientWidth);
+      const target = Math.max(0, Math.min(left, maxScroll));
+      if (behavior !== 'instant' && Math.abs(target - tabBar.scrollLeft) <= 0.5) return false;
+      if (typeof tabBar.scrollTo === 'function') {
+        tabBar.scrollTo({ left: target, behavior });
+      } else {
+        tabBar.scrollLeft = target;
+      }
+      return true;
+    };
+
+    const stopPreviewSmoothScroll = (tabBar: HTMLDivElement, targetLeft: number) => {
+      scrollTabBarTo(tabBar, targetLeft, 'instant');
+    };
+
+    const applyPreview = (preview: MobileSwipePreviewTabState) => {
+      const tabBar = tabBarRef.current;
+      const state = previewStateRef.current;
+      if (!tabBar) {
+        clearBtnHighlight(state.prevBtn);
+        state.tabKey = null;
+        state.savedScrollLeft = null;
+        state.prevBtn = null;
+        state.hasScrolled = false;
+        return;
+      }
+
+      if (preview.tabKey === null) {
+        clearBtnHighlight(state.prevBtn);
+        clearStaleHighlights(tabBar);
+        if (preview.committed) {
+          previewCommitHoldUntilRef.current = Date.now() + 600;
+        } else if (state.savedScrollLeft !== null) {
+          const target = state.savedScrollLeft;
+          const needsRestore = Math.abs(target - tabBar.scrollLeft) > 0.5;
+          if (needsRestore) {
+            previewScrollRestoreUntilRef.current = Date.now() + 600;
+            if (!scrollTabBarTo(tabBar, target, 'smooth') && state.hasScrolled) {
+              stopPreviewSmoothScroll(tabBar, target);
+            }
+          } else if (state.hasScrolled) {
+            // Abort any queued native smooth scroll even before frame 1 changed scrollLeft.
+            previewScrollRestoreUntilRef.current = Date.now() + 120;
+            stopPreviewSmoothScroll(tabBar, target);
+          }
+        }
+        state.tabKey = null;
+        state.savedScrollLeft = null;
+        state.prevBtn = null;
+        state.hasScrolled = false;
+        return;
+      }
+
+      const btn = findTabButtonByKey(tabBar, preview.tabKey);
+      if (state.prevBtn && state.prevBtn !== btn) {
+        clearBtnHighlight(state.prevBtn);
+      }
+      if (!btn) {
+        state.prevBtn = null;
+        state.tabKey = preview.tabKey;
+        return;
+      }
+
+      btn.classList.add('tab-swipe-preview');
+      btn.setAttribute('data-swipe-preview', 'true');
+      if (preview.armed) {
+        btn.classList.add('tab-swipe-preview-armed');
+        btn.setAttribute('data-swipe-preview-armed', 'true');
+      } else {
+        btn.classList.remove('tab-swipe-preview-armed');
+        btn.removeAttribute('data-swipe-preview-armed');
+      }
+
+      const enteringPreview = state.savedScrollLeft === null;
+      if (enteringPreview) {
+        state.savedScrollLeft = tabBar.scrollLeft;
+      }
+
+      // Only measure and scroll when the previewed target tab actually changes
+      // (zero getBoundingClientRect/scrollTo churn across 120Hz same-target touchmove).
+      if (state.tabKey !== preview.tabKey) {
+        const barRect = tabBar.getBoundingClientRect();
+        const tabRect = btn.getBoundingClientRect();
+        const edgePad = 12;
+        if (barRect.width > 0 && (tabRect.left < barRect.left + edgePad || tabRect.right > barRect.right - edgePad)) {
+          // Never use Element.scrollIntoView(): on mobile it drags `.chat-main` / document sideways.
+          const desiredCenter = tabBar.scrollLeft + (tabRect.left - barRect.left)
+            - (barRect.width / 2 - tabRect.width / 2);
+          if (scrollTabBarTo(tabBar, desiredCenter, 'smooth')) {
+            state.hasScrolled = true;
+          } else if (state.hasScrolled) {
+            // Clamped target equals current scrollLeft while a prior smooth scroll is still in flight:
+            // explicitly stop at current scrollLeft so the stale animation cannot drag this tab off-screen.
+            stopPreviewSmoothScroll(tabBar, tabBar.scrollLeft);
+            state.hasScrolled = false;
+          }
+        } else if (state.hasScrolled) {
+          // Replace any in-flight smooth scroll to an earlier offscreen tab so the newly visible target stays in view.
+          stopPreviewSmoothScroll(tabBar, tabBar.scrollLeft);
+          state.hasScrolled = false;
+        }
+      }
+
+      state.tabKey = preview.tabKey;
+      state.prevBtn = btn;
+    };
+
+    applyPreview(getMobileSwipePreviewTab());
+    const unsubscribe = subscribeMobileSwipePreviewTab(applyPreview);
+    return () => {
+      unsubscribe();
+      const state = previewStateRef.current;
+      clearBtnHighlight(state.prevBtn);
+      if (tabBarRef.current) clearStaleHighlights(tabBarRef.current);
+      state.tabKey = null;
+      state.savedScrollLeft = null;
+      state.prevBtn = null;
+      state.hasScrolled = false;
+    };
+  }, []);
+
   useLayoutEffect(() => {
     if (!activeSession && !workspaceAggregateMode) return;
     const alignActiveTab = (tabBar: HTMLDivElement): boolean => {
-      const saved = scrollScopeKeyRef.current ? sharedTabBarScrollByScope.get(scrollScopeKeyRef.current) : undefined;
+      const skipSavedRestore = Date.now() < previewCommitHoldUntilRef.current;
+      const saved = !skipSavedRestore && scrollScopeKeyRef.current
+        ? sharedTabBarScrollByScope.get(scrollScopeKeyRef.current)
+        : undefined;
       if (saved !== undefined && saved > 0 && Math.abs(tabBar.scrollLeft - saved) > 0.5) {
         const maxSaved = Math.max(0, tabBar.scrollWidth - tabBar.clientWidth);
         if (maxSaved > 0) {
@@ -463,6 +646,16 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
       const tabRect = activeTab.getBoundingClientRect();
       const barRect = tabBar.getBoundingClientRect();
       if (barRect.width <= 0) return false;
+      // After a swipe preview commit, keep the scrolled-in position intact if the
+      // newly active tab is already inside the viewport instead of snapping abruptly.
+      if (skipSavedRestore) {
+        previewCommitHoldUntilRef.current = 0;
+        const edgePad = 12;
+        if (tabRect.left >= barRect.left + edgePad && tabRect.right <= barRect.right - edgePad) {
+          saveTabBarScrollLeft(scrollScopeKeyRef.current, tabBar);
+          return true;
+        }
+      }
       // User report (image: ce683be95d350b6cda6852eae74bb320.png — "怎么往左偏这么多!"):
       // Element.scrollIntoView() walks the entire ancestor scroll chain and
       // scrolls EVERY scrollable ancestor — which on mobile included
@@ -565,7 +758,7 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
   };
 
   const openCtxAt = useCallback((x: number, y: number, item: RenderTabItem) => {
-    setCtx({ x, y, session: item.session, aggregateTab: item.aggregateTab });
+    setCtx({ x, y, sessionName: item.session.name, aggregateTabId: item.aggregateTab?.tabId });
   }, []);
 
   const openCtx = useCallback((e: MouseEvent, item: RenderTabItem) => {
@@ -1122,6 +1315,7 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
   const menuY = ctx ? Math.min(ctx.y, window.innerHeight - 260) : 0;
 
   return (
+    <>
     <div
       ref={tabBarRef}
       class={`tab-bar${draggingSession ? ' is-tab-dragging' : ''}${workspaceAggregateMode ? ' is-workspace-aggregate' : ''}`}
@@ -1341,22 +1535,38 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
           <button class="tab-add-btn" onClick={onNewSession} title={t('session.new_btn', 'New session')}>＋</button>
         )
       )}
+    </div>
 
       {ctx && (() => {
-        const ctxAgg = ctx.aggregateTab;
-        if (ctxAgg && workspaceAggregateMode) {
+        if (ctx.aggregateTabId) {
+          if (!workspaceAggregateMode) return null;
+          const ctxAgg = workspaceAggregateMode.tabs.find((tab) => tab.tabId === ctx.aggregateTabId) ?? null;
+          if (!ctxAgg) return null;
+          const ctxSession = ctxAgg.liveSession ?? null;
           const isLiveActiveServer = Boolean(
-            ctxAgg.liveSession
+            ctxSession
             && workspaceAggregateMode.activeServerId === ctxAgg.serverId
             && !ctxAgg.serverMissing
             && !ctxAgg.sessionMissing,
           );
-          const projectHasPinned = isLiveActiveServer && sessions.some((s) => s.project === ctx.session.project && pinned.has(s.name));
-          const canCloneSession = isLiveActiveServer
-            && ctx.session.role === 'brain'
-            && !ctx.session.name.startsWith('deck_sub_')
-            && ctx.session.userCreated !== false
-            && (!canCloneSessionProp || canCloneSessionProp(ctx.session));
+          const projectHasPinned = Boolean(
+            isLiveActiveServer
+            && ctxSession
+            && sessions.some((s) => s.project === ctxSession.project && pinned.has(s.name)),
+          );
+          const canCloneSession = Boolean(
+            isLiveActiveServer
+            && ctxSession
+            && ctxSession.role === 'brain'
+            && !ctxSession.name.startsWith('deck_sub_')
+            && ctxSession.userCreated !== false
+            && (!canCloneSessionProp || canCloneSessionProp(ctxSession)),
+          );
+          const canCopySendCommand = Boolean(
+            isLiveActiveServer
+            && ctxSession?.name?.trim()
+            && canSharedActorManageServer(ctxSession.sharedState),
+          );
           return (
             <div ref={menuRef} class="tab-context-menu" style={{ left: menuX, top: menuY }}>
               <button
@@ -1383,35 +1593,54 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
                   <span class="session-action-menu-label">{t('workspace.jump_to_server')}</span>
                 </button>
               )}
-              {isLiveActiveServer && (
+              {isLiveActiveServer && ctxSession && (
                 <>
                   <div class="menu-divider" />
-                  <button class="menu-item session-action-menu-item" onClick={() => { onRestartProject(ctx.session.project); setCtx(null); }}>
+                  <button class="menu-item session-action-menu-item" onClick={() => { onRestartProject(ctxSession.project); setCtx(null); }}>
                     <SessionActionMenuIcon kind="restart" />
                     <span class="session-action-menu-label">{t('session.restart_plain', 'Restart')}</span>
                   </button>
-                  <button class="menu-item session-action-menu-item" onClick={() => { onRestartProject(ctx.session.project, true); setCtx(null); }}>
+                  <button class="menu-item session-action-menu-item" onClick={() => { onRestartProject(ctxSession.project, true); setCtx(null); }}>
                     <SessionActionMenuIcon kind="new" />
                     <span class="session-action-menu-label">{t('session.start_fresh', 'Start fresh')}</span>
                   </button>
-                  <button class="menu-item session-action-menu-item" onClick={() => startRename(ctx.session, ctxAgg.tabId)}>
+                  <button class="menu-item session-action-menu-item" onClick={() => startRename(ctxSession, ctxAgg.tabId)}>
                     <SessionActionMenuIcon kind="rename" />
                     <span class="session-action-menu-label">{t('session.rename_plain', 'Rename')}</span>
                   </button>
                   {onOpenSessionSettings && (
-                    <button class="menu-item session-action-menu-item" onClick={() => { onOpenSessionSettings(ctx.session); setCtx(null); }}>
+                    <button class="menu-item session-action-menu-item" onClick={() => { onOpenSessionSettings(ctxSession); setCtx(null); }}>
                       <SessionActionMenuIcon kind="settings" />
                       <span class="session-action-menu-label">{t('session.settings', 'Settings')}</span>
                     </button>
                   )}
                   {onCloneSession && canCloneSession && (
-                    <button class="menu-item session-action-menu-item" onClick={() => { onCloneSession(ctx.session); setCtx(null); }}>
+                    <button class="menu-item session-action-menu-item" onClick={() => { onCloneSession(ctxSession); setCtx(null); }}>
                       <SessionActionMenuIcon kind="clone" />
                       <span class="session-action-menu-label">{t('session.clone.menu', 'Copy session')}</span>
                     </button>
                   )}
+                  {canCopySendCommand && (
+                    <button
+                      class="menu-item session-action-menu-item"
+                      data-testid="tab-ctx-copy-send-command"
+                      onClick={() => {
+                        const command = formatImcodesSendCommand(ctxSession.name);
+                        setCtx(null);
+                        if (!command) return;
+                        copyToClipboard(
+                          command,
+                          () => onSuccessToast?.(t('session.copy_send_command_copied', { command })),
+                          () => onErrorToast?.(t('session.copy_send_command_failed')),
+                        );
+                      }}
+                    >
+                      <SessionActionMenuIcon kind="copy-command" />
+                      <span class="session-action-menu-label">{t('session.copy_send_command')}</span>
+                    </button>
+                  )}
                   {onShareSession && (
-                    <button class="menu-item session-action-menu-item" onClick={() => { onShareSession(ctx.session); setCtx(null); }}>
+                    <button class="menu-item session-action-menu-item" onClick={() => { onShareSession(ctxSession); setCtx(null); }}>
                       <SessionActionMenuIcon kind="share" />
                       <span class="session-action-menu-label">{t('share.menu.shareTab')}</span>
                     </button>
@@ -1425,7 +1654,7 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
                         title={projectHasPinned ? t('session.unpin_to_stop') : undefined}
                         onClick={() => {
                           if (projectHasPinned) return;
-                          setStopConfirmProject(ctx.session.project);
+                          setStopConfirmProject(ctxSession.project);
                           setStopConfirmLevel(0);
                           setCtx(null);
                         }}
@@ -1440,41 +1669,47 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
             </div>
           );
         }
+        const ctxSession = sessions.find((s) => s.name === ctx.sessionName) ?? null;
+        if (!ctxSession) return null;
         // Pinned tabs can't be stopped — user must unpin first. Check both the
         // right-clicked session and any sibling sessions of the same project,
         // since `Stop` terminates the whole project (all its tmux processes).
-        const projectHasPinned = sessions.some((s) => s.project === ctx.session.project && pinned.has(s.name));
-        const canCloneSession = ctx.session.role === 'brain'
-          && !ctx.session.name.startsWith('deck_sub_')
-          && ctx.session.userCreated !== false
-          && (!canCloneSessionProp || canCloneSessionProp(ctx.session));
+        const projectHasPinned = sessions.some((s) => s.project === ctxSession.project && pinned.has(s.name));
+        const canCloneSession = ctxSession.role === 'brain'
+          && !ctxSession.name.startsWith('deck_sub_')
+          && ctxSession.userCreated !== false
+          && (!canCloneSessionProp || canCloneSessionProp(ctxSession));
         const inWorkspaceAggregate = Boolean(
           workspaceAggregateServerId
-          && hasWorkspaceAggregateItem(workspaceAggregateItems ?? [], workspaceAggregateServerId, ctx.session.name),
+          && hasWorkspaceAggregateItem(workspaceAggregateItems ?? [], workspaceAggregateServerId, ctxSession.name),
         );
         const canToggleWorkspaceAggregate = Boolean(
           onToggleWorkspaceAggregate
           && workspaceAggregateServerId
-          && !ctx.session.name.startsWith('deck_sub_'),
+          && !ctxSession.name.startsWith('deck_sub_'),
+        );
+        const canCopySendCommand = Boolean(
+          ctxSession.name?.trim()
+          && canSharedActorManageServer(ctxSession.sharedState),
         );
         return (
         <div ref={menuRef} class="tab-context-menu" style={{ left: menuX, top: menuY }}>
-          <button class="menu-item session-action-menu-item" onClick={() => togglePin(ctx.session.name)}>
-            <SessionActionMenuIcon kind={pinned.has(ctx.session.name) ? 'unpin' : 'pin'} />
-            <span class="session-action-menu-label">{pinned.has(ctx.session.name) ? t('session.unpin_plain', 'Unpin') : t('session.pin_plain', 'Pin')}</span>
+          <button class="menu-item session-action-menu-item" onClick={() => togglePin(ctxSession.name)}>
+            <SessionActionMenuIcon kind={pinned.has(ctxSession.name) ? 'unpin' : 'pin'} />
+            <span class="session-action-menu-label">{pinned.has(ctxSession.name) ? t('session.unpin_plain', 'Unpin') : t('session.pin_plain', 'Pin')}</span>
           </button>
           {canToggleWorkspaceAggregate && (
             <button
               class="menu-item session-action-menu-item"
-              data-testid={`tab-ctx-workspace-toggle-${ctx.session.name}`}
+              data-testid={`tab-ctx-workspace-toggle-${ctxSession.name}`}
               onClick={() => {
                 onToggleWorkspaceAggregate!({
                   serverId: workspaceAggregateServerId!,
                   serverName: workspaceAggregateServerName ?? undefined,
-                  sessionName: ctx.session.name,
-                  label: ctx.session.label ?? undefined,
-                  project: ctx.session.project,
-                  agentType: ctx.session.agentType,
+                  sessionName: ctxSession.name,
+                  label: ctxSession.label ?? undefined,
+                  project: ctxSession.project,
+                  agentType: ctxSession.agentType,
                 });
                 setCtx(null);
               }}
@@ -1486,32 +1721,51 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
             </button>
           )}
           <div class="menu-divider" />
-          <button class="menu-item session-action-menu-item" onClick={() => { onRestartProject(ctx.session.project); setCtx(null); }}>
+          <button class="menu-item session-action-menu-item" onClick={() => { onRestartProject(ctxSession.project); setCtx(null); }}>
             <SessionActionMenuIcon kind="restart" />
             <span class="session-action-menu-label">{t('session.restart_plain', 'Restart')}</span>
           </button>
-          <button class="menu-item session-action-menu-item" onClick={() => { onRestartProject(ctx.session.project, true); setCtx(null); }}>
+          <button class="menu-item session-action-menu-item" onClick={() => { onRestartProject(ctxSession.project, true); setCtx(null); }}>
             <SessionActionMenuIcon kind="new" />
             <span class="session-action-menu-label">{t('session.start_fresh', 'Start fresh')}</span>
           </button>
-          <button class="menu-item session-action-menu-item" onClick={() => startRename(ctx.session)}>
+          <button class="menu-item session-action-menu-item" onClick={() => startRename(ctxSession)}>
             <SessionActionMenuIcon kind="rename" />
             <span class="session-action-menu-label">{t('session.rename_plain', 'Rename')}</span>
           </button>
           {onOpenSessionSettings && (
-            <button class="menu-item session-action-menu-item" onClick={() => { onOpenSessionSettings(ctx.session); setCtx(null); }}>
+            <button class="menu-item session-action-menu-item" onClick={() => { onOpenSessionSettings(ctxSession); setCtx(null); }}>
               <SessionActionMenuIcon kind="settings" />
               <span class="session-action-menu-label">{t('session.settings', 'Settings')}</span>
             </button>
           )}
           {onCloneSession && canCloneSession && (
-            <button class="menu-item session-action-menu-item" onClick={() => { onCloneSession(ctx.session); setCtx(null); }}>
+            <button class="menu-item session-action-menu-item" onClick={() => { onCloneSession(ctxSession); setCtx(null); }}>
               <SessionActionMenuIcon kind="clone" />
               <span class="session-action-menu-label">{t('session.clone.menu', 'Copy session')}</span>
             </button>
           )}
+          {canCopySendCommand && (
+            <button
+              class="menu-item session-action-menu-item"
+              data-testid="tab-ctx-copy-send-command"
+              onClick={() => {
+                const command = formatImcodesSendCommand(ctxSession.name);
+                setCtx(null);
+                if (!command) return;
+                copyToClipboard(
+                  command,
+                  () => onSuccessToast?.(t('session.copy_send_command_copied', { command })),
+                  () => onErrorToast?.(t('session.copy_send_command_failed')),
+                );
+              }}
+            >
+              <SessionActionMenuIcon kind="copy-command" />
+              <span class="session-action-menu-label">{t('session.copy_send_command')}</span>
+            </button>
+          )}
           {onShareSession && (
-            <button class="menu-item session-action-menu-item" onClick={() => { onShareSession(ctx.session); setCtx(null); }}>
+            <button class="menu-item session-action-menu-item" onClick={() => { onShareSession(ctxSession); setCtx(null); }}>
               <SessionActionMenuIcon kind="share" />
               <span class="session-action-menu-label">{t('share.menu.shareTab')}</span>
             </button>
@@ -1525,7 +1779,7 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
                 title={projectHasPinned ? t('session.unpin_to_stop') : undefined}
                 onClick={() => {
                   if (projectHasPinned) return;
-                  setStopConfirmProject(ctx.session.project);
+                  setStopConfirmProject(ctxSession.project);
                   setStopConfirmLevel(0);
                   setCtx(null);
                 }}
@@ -1572,7 +1826,7 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
           </div>
         </div>
       )}
-    </div>
+    </>
   );
 }
 
@@ -1592,6 +1846,7 @@ function sameTabSessions(a: SessionInfo[], b: SessionInfo[]): boolean {
       || left.sharedState?.effectiveRole !== right.sharedState?.effectiveRole
       || left.sharedState?.status !== right.sharedState?.status
       || left.sharedState?.targetKind !== right.sharedState?.targetKind
+      || !!left.sharedState?.outgoing !== !!right.sharedState?.outgoing
       || !!left.incognito !== !!right.incognito) return false;
   }
   return true;
@@ -1651,6 +1906,8 @@ export const SessionTabs = memo(SessionTabsImpl, (prev, next) => (
   && prev.p2pSessionLabels === next.p2pSessionLabels
   && prev.canStopProject === next.canStopProject
   && prev.canCloneSession === next.canCloneSession
+  && prev.onSuccessToast === next.onSuccessToast
+  && prev.onErrorToast === next.onErrorToast
   && prev.renameRequest === next.renameRequest
   && prev.sessionsLoaded === next.sessionsLoaded
   && prev.pinned === next.pinned

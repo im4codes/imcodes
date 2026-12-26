@@ -15,7 +15,12 @@ import {
   type MachineAction,
   type MachineDenialReason,
 } from '../../../shared/machine-access-policy.js';
-import { admitMachineAction, type MachineActionAdmission, type MachineActionAdmissionInput } from '../share/shared-machine-authority.js';
+import {
+  admitMachineAction,
+  admitMachineActionCached,
+  type MachineActionAdmission,
+  type MachineActionAdmissionInput,
+} from '../share/shared-machine-authority.js';
 import { recordMachineActionDenial } from './machine-exec-audit.js';
 import logger from '../util/logger.js';
 
@@ -107,6 +112,11 @@ export function describeActionPayload(payload: string): { commandSha256: string;
 export type MachineActionGateInput = MachineActionAdmissionInput & {
   /** Hash+length of what is about to run (never the text). */
   payload: { commandSha256: string; commandLength: number };
+  /**
+   * Enable cross-request positive admission cache.
+   * ONLY callers with an authoritative DB epoch barrier (such as `machine-exec.ts`) may set this to `true`.
+   */
+  useAdmissionCache?: boolean;
 };
 
 export type MachineActionGateResult =
@@ -148,7 +158,9 @@ async function auditDenial(
 }
 
 export async function gateMachineAction(db: Database, input: MachineActionGateInput): Promise<MachineActionGateResult> {
-  const admission = await admitMachineAction(db, input);
+  const admission = input.useAdmissionCache
+    ? await admitMachineActionCached(db, input)
+    : await admitMachineAction(db, input);
   if (!admission.ok) {
     await auditDenial(db, input, admission.reason, admission);
     return {

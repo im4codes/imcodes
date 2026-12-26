@@ -14,6 +14,14 @@
   },
   "type": "module",
   "main": "./dist/src/index.js",
+  "exports": {
+    ".": "./dist/src/index.js",
+    "./sdk": {
+      "types": "./dist/src/sdk/index.d.ts",
+      "default": "./dist/src/sdk/index.js"
+    },
+    "./package.json": "./package.json"
+  },
   "files": [
     "dist/",
     "config/",

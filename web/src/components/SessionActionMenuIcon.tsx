@@ -1,4 +1,4 @@
-export type SessionActionIconKind = 'pin' | 'unpin' | 'restart' | 'new' | 'rename' | 'settings' | 'clone' | 'share' | 'stop' | 'close' | 'workspace-add' | 'workspace-remove' | 'jump-server';
+export type SessionActionIconKind = 'pin' | 'unpin' | 'restart' | 'new' | 'rename' | 'settings' | 'clone' | 'copy-command' | 'share' | 'stop' | 'close' | 'workspace-add' | 'workspace-remove' | 'jump-server';
 
 export function WorkspaceIcon({ size = 16, className }: { size?: number; className?: string }) {
   return (
@@ -85,6 +85,12 @@ export function SessionActionMenuIcon({ kind }: { kind: SessionActionIconKind })
         <svg {...common}>
           <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
           <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+        </svg>
+      )}
+      {kind === 'copy-command' && (
+        <svg {...common}>
+          <polyline points="4 17 10 11 4 5" />
+          <line x1="12" x2="20" y1="19" y2="19" />
         </svg>
       )}
       {kind === 'stop' && (

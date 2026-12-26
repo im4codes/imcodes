@@ -6,6 +6,7 @@ import {
   DELIVERABLE_ITEM_KINDS,
   DELIVERABLE_SCOPES,
   isSafeDeliverableUrl,
+  type DeliverableCategoryCounts,
   type DeliverableFilterCategory,
   type DeliverableItem,
   type DeliverableRecord,
@@ -42,7 +43,12 @@ export interface DeliverablesBarProps {
   total: number;
   page: number;
   totalPages: number;
-  counts: { total: number; pinned: number; currentSession: number };
+  counts: {
+    total: number;
+    pinned: number;
+    currentSession: number;
+    byCategory?: DeliverableCategoryCounts;
+  };
   scope: DeliverableScope;
   category: DeliverableFilterCategory;
   pinnedOnly: boolean;
@@ -264,6 +270,80 @@ function readIsMobileViewport(): boolean {
   return window.innerWidth <= 640;
 }
 
+const FOREGROUND_OVERLAY_SELECTOR = [
+  '.floating-panel',
+  '[data-testid="deliverable-file-browser-window"]',
+  '.deliverable-file-browser-window',
+  '.mobile-deliverable-fb-overlay',
+  '.minimized-doc-dock',
+  '[data-testid="minimized-doc-dock"]',
+  '.fb-lightbox',
+  '.image-lightbox',
+  '.modal-backdrop',
+  '[role="dialog"]:not([data-testid="deliverables-panel"])',
+  '[aria-modal="true"]',
+].join(', ');
+
+const BLOCKING_ESCAPE_OVERLAY_SELECTOR = [
+  '.floating-panel:not(.is-minimized)',
+  '[data-testid="deliverable-file-browser-window"]',
+  '.deliverable-file-browser-window',
+  '.mobile-deliverable-fb-overlay',
+  '.fb-lightbox',
+  '.image-lightbox',
+  '.modal-backdrop',
+  '[role="dialog"]:not([data-testid="deliverables-panel"])',
+  '[aria-modal="true"]',
+].join(', ');
+
+function isOwnHostOverlay(el: Element, barEl: HTMLElement | null, panelEl: HTMLElement | null): boolean {
+  if (barEl && el.contains(barEl)) return true;
+  if (panelEl && el.contains(panelEl)) return true;
+  return false;
+}
+
+function isInsideSelectorInEvent(
+  event: Event,
+  selector: string,
+  opts?: { excludeMinimizedPanel?: boolean; barEl?: HTMLElement | null; panelEl?: HTMLElement | null },
+): boolean {
+  const matches = (el: Element): boolean => {
+    if (!el.matches(selector)) return false;
+    if (opts?.excludeMinimizedPanel && el.closest('.floating-panel.is-minimized')) return false;
+    if (isOwnHostOverlay(el, opts?.barEl ?? null, opts?.panelEl ?? null)) return false;
+    return true;
+  };
+  const path = typeof event.composedPath === 'function' ? event.composedPath() : null;
+  if (path) {
+    for (const node of path) {
+      if (node instanceof Element && matches(node)) return true;
+    }
+  }
+  let cur: Element | null = event.target instanceof Element ? event.target : null;
+  while (cur) {
+    if (matches(cur)) return true;
+    cur = cur.parentElement;
+  }
+  return false;
+}
+
+function hasBlockingEscapeOverlay(
+  event: KeyboardEvent,
+  barEl: HTMLElement | null,
+  panelEl: HTMLElement | null,
+): boolean {
+  if (isInsideSelectorInEvent(event, BLOCKING_ESCAPE_OVERLAY_SELECTOR, {
+    excludeMinimizedPanel: true,
+    barEl,
+    panelEl,
+  })) {
+    return true;
+  }
+  return Array.from(document.querySelectorAll(BLOCKING_ESCAPE_OVERLAY_SELECTOR)).some(
+    (el) => !el.closest('.floating-panel.is-minimized') && !isOwnHostOverlay(el, barEl, panelEl),
+  );
+}
+
 export function DeliverablesBar({
   expanded,
   onExpandedChange,
@@ -442,10 +522,16 @@ export function DeliverablesBar({
           || (path && path.includes(panelRef.current))
         ),
       );
-      if (!inBar && !inPanel) onExpandedChange(false);
+      if (!inBar && !inPanel && !isInsideSelectorInEvent(event, FOREGROUND_OVERLAY_SELECTOR, {
+        barEl: barRef.current,
+        panelEl: panelRef.current,
+      })) {
+        onExpandedChange(false);
+      }
     };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
+        if (hasBlockingEscapeOverlay(event, barRef.current, panelRef.current)) return;
         if (editingId) setEditingId(null);
         else if (confirmDeleteId) setConfirmDeleteId(null);
         else onExpandedChange(false);
@@ -1169,11 +1255,15 @@ export function DeliverablesBar({
                 onInput={(e) => onCategoryChange((e.currentTarget as HTMLSelectElement).value as DeliverableFilterCategory)}
                 aria-label={t('deliverables.categoryLabel')}
               >
-                {DELIVERABLE_FILTER_CATEGORY_LIST.map((cat) => (
-                  <option key={cat} value={cat}>
-                    {t(`deliverables.cat_${cat}`)}
-                  </option>
-                ))}
+                {DELIVERABLE_FILTER_CATEGORY_LIST.map((cat) => {
+                  const catCount = counts.byCategory?.[cat];
+                  const label = t(`deliverables.cat_${cat}`);
+                  return (
+                    <option key={cat} value={cat}>
+                      {typeof catCount === 'number' && Number.isFinite(catCount) ? `${label} (${catCount})` : label}
+                    </option>
+                  );
+                })}
               </select>
             </div>
 

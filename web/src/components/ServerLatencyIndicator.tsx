@@ -1,3 +1,5 @@
+import { useServerLatencyMs } from '../server-latency-store.js';
+
 export interface ServerLatencyIndicatorProps {
   connected?: boolean;
   latencyMs?: number | null;
@@ -5,8 +7,21 @@ export interface ServerLatencyIndicatorProps {
 }
 
 export function ServerLatencyIndicator({ connected, latencyMs, className }: ServerLatencyIndicatorProps) {
-  const latencyColor = !connected ? '#ef4444' : latencyMs == null ? '#4ade80' : latencyMs < 150 ? '#4ade80' : latencyMs < 400 ? '#f59e0b' : '#ef4444';
-  const latencyTitle = connected ? (latencyMs != null ? `${latencyMs}ms` : 'Connected') : 'Disconnected';
+  const hasExplicitLatency = latencyMs !== undefined;
+  const storeLatencyMs = useServerLatencyMs(!hasExplicitLatency);
+  const resolvedLatencyMs = hasExplicitLatency ? latencyMs : storeLatencyMs;
+  const latencyColor = !connected
+    ? '#ef4444'
+    : resolvedLatencyMs == null
+      ? '#4ade80'
+      : resolvedLatencyMs < 150
+        ? '#4ade80'
+        : resolvedLatencyMs < 400
+          ? '#f59e0b'
+          : '#ef4444';
+  const latencyTitle = connected
+    ? (resolvedLatencyMs != null ? `${resolvedLatencyMs}ms` : 'Connected')
+    : 'Disconnected';
   const valClass = className ? `${className}-val` : 'server-latency-val';
 
   return (
@@ -15,7 +30,7 @@ export function ServerLatencyIndicator({ connected, latencyMs, className }: Serv
       style={{ color: latencyColor }}
       title={latencyTitle}
     >
-      ●{connected && latencyMs != null && <span class={valClass}> {latencyMs}ms</span>}
+      ●{connected && resolvedLatencyMs != null && <span class={valClass}> {resolvedLatencyMs}ms</span>}
     </span>
   );
 }

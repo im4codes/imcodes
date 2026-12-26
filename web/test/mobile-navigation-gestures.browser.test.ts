@@ -1,18 +1,20 @@
 /**
  * @vitest-environment node
  */
-import { existsSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { resolveChromiumExecutable } from './helpers/chromium-executable.js';
 import { nodeBuiltinBrowserStubPlugin } from './helpers/esbuild-browser-stubs.js';
 
 describe('mobile-navigation-gestures real Chromium touch & unmount recovery', () => {
   it('supports consecutive 1-finger long-press multi-step drags across DOM unmount in Chromium CDP', { timeout: 45000 }, async () => {
     const require = createRequire(import.meta.url);
     const { chromium } = require('playwright') as typeof import('playwright');
-    if (!existsSync(chromium.executablePath())) {
+    const executablePath = resolveChromiumExecutable(chromium);
+    if (!executablePath) {
       return;
     }
     const { build } = require('esbuild') as typeof import('esbuild');
@@ -55,7 +57,7 @@ describe('mobile-navigation-gestures real Chromium touch & unmount recovery', ()
       platform: 'browser',
     });
 
-    const browser = await chromium.launch({ headless: true });
+    const browser = await chromium.launch({ executablePath, headless: true });
     try {
       const context = await browser.newContext({
         viewport: { width: 390, height: 844 },
@@ -111,7 +113,8 @@ describe('mobile-navigation-gestures real Chromium touch & unmount recovery', ()
   it('locks out 2-finger CDP touch completely without triggering navigation while allowing subsequent 1-finger gesture', { timeout: 45000 }, async () => {
     const require = createRequire(import.meta.url);
     const { chromium } = require('playwright') as typeof import('playwright');
-    if (!existsSync(chromium.executablePath())) {
+    const executablePath = resolveChromiumExecutable(chromium);
+    if (!executablePath) {
       return;
     }
     const { build } = require('esbuild') as typeof import('esbuild');
@@ -141,7 +144,7 @@ describe('mobile-navigation-gestures real Chromium touch & unmount recovery', ()
       platform: 'browser',
     });
 
-    const browser = await chromium.launch({ headless: true });
+    const browser = await chromium.launch({ executablePath, headless: true });
     try {
       const context = await browser.newContext({
         viewport: { width: 390, height: 844 },
@@ -181,7 +184,8 @@ describe('mobile-navigation-gestures real Chromium touch & unmount recovery', ()
   it('triggers direct horizontal swipe inside .chat-view without waiting 380ms and rejects sub-threshold / vertical scroll in Chromium CDP', { timeout: 45000 }, async () => {
     const require = createRequire(import.meta.url);
     const { chromium } = require('playwright') as typeof import('playwright');
-    if (!existsSync(chromium.executablePath())) {
+    const executablePath = resolveChromiumExecutable(chromium);
+    if (!executablePath) {
       return;
     }
     const { build } = require('esbuild') as typeof import('esbuild');
@@ -213,7 +217,7 @@ describe('mobile-navigation-gestures real Chromium touch & unmount recovery', ()
       platform: 'browser',
     });
 
-    const browser = await chromium.launch({ headless: true });
+    const browser = await chromium.launch({ executablePath, headless: true });
     try {
       const context = await browser.newContext({
         viewport: { width: 390, height: 844 },
@@ -265,6 +269,313 @@ describe('mobile-navigation-gestures real Chromium touch & unmount recovery', ()
         { action: 'tabNext', step: 1 },
         { action: 'tabPrev', step: 1 },
       ]);
+    } finally {
+      await browser.close();
+    }
+  });
+
+  it('keeps preview commit order, aborts frame-0 smooth scroll on cancel, preserves highlight across state rerenders, and shows server brackets at 320px', { timeout: 45000 }, async () => {
+    const require = createRequire(import.meta.url);
+    const { chromium } = require('playwright') as typeof import('playwright');
+    const executablePath = resolveChromiumExecutable(chromium);
+    if (!executablePath) {
+      return;
+    }
+    const { build } = require('esbuild') as typeof import('esbuild');
+    const here = dirname(fileURLToPath(import.meta.url));
+    const webDir = resolve(here, '..');
+    const css = readFileSync(resolve(webDir, 'src/styles.css'), 'utf8');
+    const lightCss = readFileSync(resolve(webDir, 'src/styles-light.css'), 'utf8');
+    const gesturesPath = resolve(webDir, 'src/mobile-navigation-gestures.ts');
+    const hudPath = resolve(webDir, 'src/components/MobileSwipeHud.tsx');
+    const tabsPath = resolve(webDir, 'src/components/SessionTabs.tsx');
+    const previewPath = resolve(webDir, 'src/mobile-swipe-tab-preview.ts');
+
+    const compiled = await build({
+      stdin: {
+        contents: `
+          import { render } from 'preact';
+          import { useRef, useState } from 'preact/hooks';
+          import { attachMobileNavigationGestures } from ${JSON.stringify(gesturesPath)};
+          import { MobileSwipeHud, MobileSwipeHudOverlay } from ${JSON.stringify(hudPath)};
+          import { SessionTabs } from ${JSON.stringify(tabsPath)};
+          import { setMobileSwipePreviewTab } from ${JSON.stringify(previewPath)};
+
+          const SESSIONS = Array.from({ length: 16 }, (_, i) => ({
+            name: 's' + i,
+            project: 'proj-' + i,
+            role: i === 0 ? 'brain' : 'w' + i,
+            agentType: 'claude-code-sdk',
+            state: 'idle',
+            label: i === 1
+              ? 'very-long-workspace-session-name-alpha'
+              : (i === 15 ? 'very-long-workspace-session-name-omega' : 'session-' + i),
+          }));
+
+          window.__events = [];
+          function Harness() {
+            const [active, setActive] = useState('s0');
+            const [sessions, setSessions] = useState(SESSIONS);
+            const hudRef = useRef(null);
+            const navInputRef = useRef({
+              servers: [{ id: 'srv1', name: 'server' }],
+              currentServerId: 'srv1',
+              hasActiveShareTarget: false,
+              tabs: SESSIONS.map((s, i) => ({
+                name: s.name,
+                label: s.label,
+                project: s.project,
+                serverName: i % 2 === 0 ? 'server' : 'mini',
+              })),
+              activeSession: active,
+              selectedServerId: 'srv1',
+              manualDashboard: false,
+            });
+            navInputRef.current.activeSession = active;
+            window.__setBusy = (name, state) => setSessions((prev) => prev.map((s) => s.name === name ? { ...s, state } : s));
+            window.__setPreview = (k, a, o) => setMobileSwipePreviewTab(k, a, o);
+            window.__attach = () => attachMobileNavigationGestures({
+              isMobile: true,
+              longPressMs: 60,
+              viewportWidth: 320,
+              onProgress: (p) => {
+                if (p === null) window.__events.push('progress:null');
+                hudRef.current?.setProgress(p);
+              },
+              onCommit: (trigger) => {
+                window.__events.push('commit:' + trigger.action + ':' + trigger.step);
+                if (trigger.action === 'tabNext' || trigger.action === 'tabPrev') {
+                  hudRef.current?.commitPreviewTab();
+                }
+              },
+              onAction: (action, step) => {
+                window.__events.push('action:' + action + ':' + step);
+                if (action === 'tabPrev') setActive('s14');
+              },
+            });
+            window.__showLongPressHud = () => {
+              render(
+                <div class="layout layout-mobile">
+                  <MobileSwipeHud
+                    progress={{
+                      dx: 90, dy: 0, direction: 'right', action: 'tabNext',
+                      distance: 90, threshold: 60, progress: 1, armed: true, step: 1,
+                      maxSteps: 3, horizontalMaxSteps: 3, verticalMaxSteps: 5,
+                    }}
+                    targets={{
+                      up: [], down: [],
+                      left: [{ step: 1, id: 's15', label: 'very-long-workspace-session-name-same (server)', serverName: 'server' }],
+                      right: [{ step: 1, id: 's1', label: 'very-long-workspace-session-name-same (mini)', serverName: 'mini' }],
+                    }}
+                  />
+                </div>,
+                document.getElementById('hud-root'),
+              );
+            };
+            window.__showDirectHud = () => {
+              hudRef.current?.setProgress({
+                dx: -60, dy: 0, direction: 'left', action: 'tabNext', swipeAction: 'tabNext',
+                mode: 'direct_horizontal', distance: 60, threshold: 108, progress: 0.6,
+                armed: false, step: 1, maxSteps: 1, horizontalMaxSteps: 1, verticalMaxSteps: 1,
+              });
+            };
+            return (
+              <div class="layout layout-mobile" style={{ width: '320px', maxWidth: '320px', overflow: 'hidden' }}>
+                <div class="main" style={{ width: '320px', maxWidth: '320px', minWidth: 0, overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
+                  <SessionTabs
+                    sessions={sessions}
+                    activeSession={active}
+                    onSelect={setActive}
+                    onStopProject={() => {}}
+                    onRestartProject={() => {}}
+                    sessionsLoaded={true}
+                    pinned={new Set()}
+                    setPinnedArr={() => {}}
+                    tabOrder={[]}
+                    setTabOrder={() => {}}
+                    tabOrderHydrated={true}
+                  />
+                  <div class="session-pane" style={{ position: 'fixed', top: '80px', left: 0, right: 0, bottom: 0, touchAction: 'none' }} />
+                  <MobileSwipeHudOverlay ref={hudRef} navInputRef={navInputRef} />
+                  <div id="hud-root" />
+                </div>
+              </div>
+            );
+          }
+          render(<Harness />, document.getElementById('app'));
+        `,
+        resolveDir: webDir,
+        loader: 'tsx',
+      },
+      bundle: true,
+      write: false,
+      jsx: 'automatic',
+      jsxImportSource: 'preact',
+      platform: 'browser',
+      loader: { '.css': 'empty' },
+      plugins: [
+        {
+          name: 'mock-i18n',
+          setup(b) {
+            b.onResolve({ filter: /^react-i18next$/ }, () => ({ path: 'react-i18next', namespace: 'mock-i18n' }));
+            b.onLoad({ filter: /.*/, namespace: 'mock-i18n' }, () => ({
+              contents: `export function useTranslation() { return { t: (k, f) => (typeof f === 'string' ? f : (f?.defaultValue ?? k)), i18n: { language: 'en' } }; }`,
+              loader: 'js',
+            }));
+          },
+        },
+        nodeBuiltinBrowserStubPlugin(),
+      ],
+    });
+
+    const browser = await chromium.launch({ executablePath, headless: true });
+    try {
+      const context = await browser.newContext({
+        viewport: { width: 320, height: 640 },
+        hasTouch: true,
+        isMobile: true,
+      });
+      const page = await context.newPage();
+      await page.setContent(`<!doctype html><html><head><style>${css}\n${lightCss}</style></head><body style="margin:0;background:#0f172a;"><div id="app"></div></body></html>`);
+      await page.addScriptTag({ content: compiled.outputFiles[0].text });
+      await page.waitForSelector('.tab-bar [role="tab"]');
+
+      // 1. Frame-0 cancel after starting smooth scroll to last tab must NOT coast to the end
+      const barMetrics = await page.evaluate(() => {
+        const bar = document.querySelector('.tab-bar') as HTMLDivElement;
+        return { scrollWidth: bar.scrollWidth, clientWidth: bar.clientWidth };
+      });
+      expect(barMetrics.scrollWidth).toBeGreaterThan(barMetrics.clientWidth);
+
+      await page.evaluate(() => {
+        const bar = document.querySelector('.tab-bar') as HTMLDivElement;
+        bar.scrollLeft = 0;
+        const w = window as unknown as { __setPreview: (k: string | null, a: boolean) => void };
+        w.__setPreview('s15', true);
+        w.__setPreview(null, false);
+      });
+      await page.waitForTimeout(750);
+      expect(await page.evaluate(() => (document.querySelector('.tab-bar') as HTMLDivElement).scrollLeft)).toBeLessThan(2);
+
+      // 1b. Wraparound frame-0 retarget s15 -> s0 (where s0 left inset < edgePad 12px so desiredCenter clamps to 0):
+      // stale smooth scroll to s15 must be aborted so s0 remains inside the visible .tab-bar viewport.
+      await page.evaluate(() => {
+        const bar = document.querySelector('.tab-bar') as HTMLDivElement;
+        bar.scrollLeft = 0;
+        const w = window as unknown as { __setPreview: (k: string | null, a: boolean) => void };
+        w.__setPreview('s15', true);
+        w.__setPreview('s0', true);
+      });
+      await page.waitForTimeout(750);
+      const wrapToFirst = await page.evaluate(() => {
+        const bar = document.querySelector('.tab-bar') as HTMLDivElement;
+        const s0 = document.querySelector('[data-tab-key="s0"] [role="tab"]')!;
+        const br = bar.getBoundingClientRect();
+        const sr = s0.getBoundingClientRect();
+        return { scrollLeft: bar.scrollLeft, barLeft: br.left, barRight: br.right, s0Left: sr.left, s0Right: sr.right };
+      });
+      expect(wrapToFirst.scrollLeft).toBeLessThan(2);
+      expect(wrapToFirst.s0Right).toBeGreaterThan(wrapToFirst.barLeft);
+      expect(wrapToFirst.s0Left).toBeLessThan(wrapToFirst.barRight);
+      await page.evaluate(() => (window as unknown as { __setPreview: (k: string | null, a: boolean) => void }).__setPreview(null, false));
+
+      // 1c. Opposite wraparound frame-0 retarget from maxScroll: s0 -> s15 keeps s15 inside the visible viewport.
+      const wrapToLast = await page.evaluate(async () => {
+        const bar = document.querySelector('.tab-bar') as HTMLDivElement;
+        const maxScroll = bar.scrollWidth - bar.clientWidth;
+        bar.scrollLeft = maxScroll;
+        await new Promise((r) => setTimeout(r, 30));
+        const w = window as unknown as { __setPreview: (k: string | null, a: boolean) => void };
+        w.__setPreview('s0', true);
+        w.__setPreview('s15', true);
+        await new Promise((r) => setTimeout(r, 750));
+        const s15 = document.querySelector('[data-tab-key="s15"] [role="tab"]')!;
+        const br = bar.getBoundingClientRect();
+        const sr = s15.getBoundingClientRect();
+        w.__setPreview(null, false);
+        return { maxScroll, scrollLeft: bar.scrollLeft, barLeft: br.left, barRight: br.right, s15Left: sr.left, s15Right: sr.right };
+      });
+      expect(wrapToLast.scrollLeft).toBeGreaterThan(wrapToLast.maxScroll - 2);
+      expect(wrapToLast.s15Right).toBeGreaterThan(wrapToLast.barLeft);
+      expect(wrapToLast.s15Left).toBeLessThan(wrapToLast.barRight);
+
+      // 2. Session status update wipes classList, but [data-swipe-preview="true"] preserves computed emerald border/bg
+      const styleCheck = await page.evaluate(async () => {
+        const w = window as unknown as { __setPreview: (k: string | null, a: boolean) => void; __setBusy: (n: string, s: string) => void };
+        w.__setPreview('s1', true);
+        await new Promise((r) => setTimeout(r, 260));
+        const btn = document.querySelector('[data-tab-key="s1"] [role="tab"]') as HTMLElement;
+        const beforeBorder = getComputedStyle(btn).borderColor;
+        w.__setBusy('s1', 'busy');
+        await new Promise((r) => setTimeout(r, 260));
+        const afterBorder = getComputedStyle(btn).borderColor;
+        const attr = btn.getAttribute('data-swipe-preview');
+        const armedAttr = btn.getAttribute('data-swipe-preview-armed');
+        w.__setPreview(null, false);
+        return { beforeBorder, afterBorder, attr, armedAttr };
+      });
+      expect(styleCheck.attr).toBe('true');
+      expect(styleCheck.armedAttr).toBe('true');
+      expect(styleCheck.afterBorder).toBe(styleCheck.beforeBorder);
+      expect(styleCheck.afterBorder).toContain('52, 211, 153');
+
+      // 3. Confirmed long-press release orders commit -> progress:null -> action without cancel scrollTo(0)
+      const cdp = await context.newCDPSession(page);
+      await page.evaluate(() => {
+        const bar = document.querySelector('.tab-bar') as HTMLDivElement;
+        bar.scrollLeft = 0;
+        const orig = bar.scrollTo.bind(bar);
+        (window as unknown as { __scrollCalls: unknown[] }).__scrollCalls = [];
+        bar.scrollTo = ((arg: ScrollToOptions | number, y?: number) => {
+          (window as unknown as { __scrollCalls: unknown[] }).__scrollCalls.push(arg);
+          return typeof arg === 'number' ? orig(arg, y ?? 0) : orig(arg);
+        }) as typeof bar.scrollTo;
+        (window as unknown as { __attach: () => () => void }).__attach();
+      });
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ id: 1, x: 220, y: 260 }] });
+      await page.waitForTimeout(100);
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ id: 1, x: 90, y: 260 }] });
+      await page.waitForTimeout(50);
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+      await page.waitForTimeout(80);
+      const commitResult = await page.evaluate(() => ({
+        events: (window as unknown as { __events: string[] }).__events,
+        scrollCalls: (window as unknown as { __scrollCalls: Array<{ left?: number; behavior?: string }> }).__scrollCalls,
+      }));
+      expect(commitResult.events).toEqual(['commit:tabPrev:2', 'progress:null', 'action:tabPrev:2']);
+      expect(commitResult.scrollCalls.some((c) => c?.left === 0 && c?.behavior === 'smooth')).toBe(false);
+
+      // 4. At 320px viewport, BOTH direct_horizontal edge indicator and long-press HUD rows keep (server) visible
+      await page.evaluate(() => {
+        (window as unknown as { __showDirectHud: () => void }).__showDirectHud();
+      });
+      await page.waitForTimeout(40);
+      const directClip = await page.evaluate(() => {
+        const label = document.querySelector('[data-testid="mobile-swipe-edge-label"]')!;
+        const server = label.querySelector('.mobile-swipe-hud-target-server')!;
+        const lr = label.getBoundingClientRect();
+        const sr = server.getBoundingClientRect();
+        return { text: server.textContent, labelRight: lr.right, serverLeft: sr.left, serverRight: sr.right };
+      });
+      expect(directClip.text).toBe('(mini)');
+      expect(directClip.serverRight).toBeLessThanOrEqual(directClip.labelRight + 1);
+      expect(directClip.serverLeft).toBeGreaterThanOrEqual(0);
+
+      await page.evaluate(() => {
+        (window as unknown as { __showLongPressHud: () => void }).__showLongPressHud();
+      });
+      await page.waitForTimeout(40);
+      const hudClips = await page.evaluate(() => ['left', 'right'].map((dir) => {
+        const label = document.querySelector(`[data-testid="mobile-swipe-hud-dir-target-${dir}"]`)!;
+        const server = label.querySelector('.mobile-swipe-hud-target-server')!;
+        const lr = label.getBoundingClientRect();
+        const sr = server.getBoundingClientRect();
+        return { dir, text: server.textContent, labelRight: lr.right, serverRight: sr.right };
+      }));
+      expect(hudClips[0]?.text).toBe('(server)');
+      expect(hudClips[0]!.serverRight).toBeLessThanOrEqual(hudClips[0]!.labelRight + 1);
+      expect(hudClips[1]?.text).toBe('(mini)');
+      expect(hudClips[1]!.serverRight).toBeLessThanOrEqual(hudClips[1]!.labelRight + 1);
     } finally {
       await browser.close();
     }

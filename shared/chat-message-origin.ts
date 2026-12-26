@@ -60,3 +60,8 @@ export function classifyUserMessageOrigin(payload: Record<string, unknown> | und
   if (typeof payload[USER_MESSAGE_ORIGIN_FIELDS.P2P_RUN_ID] === 'string') return CHAT_MESSAGE_ORIGINS.SYSTEM;
   return CHAT_MESSAGE_ORIGINS.USER;
 }
+
+export function isHumanUserMessage(event: { type: string; payload?: Record<string, unknown> }): boolean {
+  return event.type === 'user.message'
+    && classifyUserMessageOrigin(event.payload) === CHAT_MESSAGE_ORIGINS.USER;
+}

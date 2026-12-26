@@ -1451,6 +1451,7 @@ function RepoPageInner({ ws, sessionId, projectDir, serverId, callbackTargets, f
     const hasRunning = tabs.actions.items.some((r: any) => r.status === 'running' || r.status === 'queued');
     const interval = hasRunning ? 30_000 : 60_000;
     const timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       silentRefreshTab('actions');
     }, interval);
     return () => clearInterval(timer);

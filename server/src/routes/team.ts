@@ -20,6 +20,7 @@ import type { EnterpriseMutationDispatchResult, EnterpriseTeamMutationContext } 
 import { NODE_ROLE } from '../../../shared/remote-exec.js';
 import { daemonScopeFailure, resolveDaemonCallerAuthority } from '../security/daemon-scope.js';
 import { resolveHostCliControlPolicy } from '../share/host-cli-control.js';
+import { invalidateMachineAdmissionCacheAndNotify } from '../share/machine-admission-cache.js';
 
 class TeamRouteAbortError extends Error {
   constructor(
@@ -136,9 +137,19 @@ teamRoutes.post('/', requireAuth(), async (c) => {
   }
 
   if (handledResponse) {
+    await invalidateMachineAdmissionCacheAndNotify(c.env.DB, {
+      all: true,
+      userId,
+      reason: 'team_created',
+    });
     return c.json((handledResponse as { status: number; body: Record<string, unknown> }).body, (handledResponse as { status: number; body: Record<string, unknown> }).status as 200);
   }
 
+  await invalidateMachineAdmissionCacheAndNotify(c.env.DB, {
+    teamId,
+    userId,
+    reason: 'team_created',
+  });
   await logAudit({ userId, action: 'team.create', details: { teamId, name: teamName } }, c.env.DB);
 
   return c.json({ id: teamId, name: teamName, role: 'owner' }, 201);
@@ -301,8 +312,16 @@ teamRoutes.post('/join/:token', requireAuth(), async (c) => {
   }
 
   if (invite.kind === 'invalid') return c.json({ error: 'invalid_or_expired_invite' }, 400);
-  if (invite.kind === 'handled') return c.json(invite.body, invite.status as 200);
+  if (invite.kind === 'handled') {
+    await invalidateMachineAdmissionCacheAndNotify(c.env.DB, { all: true, userId, reason: 'team_member_joined' });
+    return c.json(invite.body, invite.status as 200);
+  }
 
+  await invalidateMachineAdmissionCacheAndNotify(c.env.DB, {
+    teamId: invite.team_id,
+    userId,
+    reason: 'team_member_joined',
+  });
   await import('./server.js')
     .then(({ syncTeamMachineGroupsCliControlPolicyLive }) => syncTeamMachineGroupsCliControlPolicyLive(c.env.DB, invite.team_id))
     .catch(() => {});
@@ -370,8 +389,16 @@ teamRoutes.post('/:id/join', requireAuth(), async (c) => {
   }
 
   if (invite.kind === 'invalid') return c.json({ error: 'invalid_or_expired_invite' }, 400);
-  if (invite.kind === 'handled') return c.json(invite.body, invite.status as 200);
+  if (invite.kind === 'handled') {
+    await invalidateMachineAdmissionCacheAndNotify(c.env.DB, { all: true, userId, reason: 'team_member_joined' });
+    return c.json(invite.body, invite.status as 200);
+  }
 
+  await invalidateMachineAdmissionCacheAndNotify(c.env.DB, {
+    teamId: teamId!,
+    userId,
+    reason: 'team_member_joined',
+  });
   await import('./server.js')
     .then(({ syncTeamMachineGroupsCliControlPolicyLive }) => syncTeamMachineGroupsCliControlPolicyLive(c.env.DB, teamId!))
     .catch(() => {});
@@ -511,8 +538,15 @@ teamRoutes.delete('/:id', requireAuth(), async (c) => {
 
   if (txResult.kind === 'owner_required') return c.json({ error: 'group_owner_required' }, 403);
   if (txResult.kind === 'has_machines') return c.json({ error: 'group_has_machines', machineCount: txResult.machineCount }, 409);
-  if (txResult.kind === 'handled') return c.json(txResult.body, txResult.status as 200);
+  if (txResult.kind === 'handled') {
+    await invalidateMachineAdmissionCacheAndNotify(c.env.DB, { teamId: teamId!, all: true, reason: 'team_deleted' });
+    return c.json(txResult.body, txResult.status as 200);
+  }
 
+  await invalidateMachineAdmissionCacheAndNotify(c.env.DB, {
+    teamId: teamId!,
+    reason: 'team_deleted',
+  });
   await logAudit({ userId, action: 'team.delete', details: { teamId } }, c.env.DB);
   return c.json({ ok: true });
 });
@@ -640,9 +674,17 @@ teamRoutes.post('/:id/member', requireAuth(), async (c) => {
   }
   if (txResult.kind === 'user_not_found') return c.json({ error: 'user_not_found' }, 404);
   if (txResult.kind === 'self_add_denied') return c.json({ error: 'self_add_denied' }, 400);
-  if (txResult.kind === 'handled') return c.json(txResult.body, txResult.status as 200);
+  if (txResult.kind === 'handled') {
+    await invalidateMachineAdmissionCacheAndNotify(c.env.DB, { teamId: teamId!, all: true, reason: 'team_member_added' });
+    return c.json(txResult.body, txResult.status as 200);
+  }
 
   if (txResult.created) {
+    await invalidateMachineAdmissionCacheAndNotify(c.env.DB, {
+      teamId: teamId!,
+      userId: txResult.member.user_id,
+      reason: 'team_member_added',
+    });
     await import('./server.js')
       .then(({ syncTeamMachineGroupsCliControlPolicyLive }) => syncTeamMachineGroupsCliControlPolicyLive(c.env.DB, teamId!))
       .catch(() => {});
@@ -718,8 +760,18 @@ teamRoutes.put('/:id/member/:memberId/role', requireAuth(), async (c) => {
     throw err;
   }
   if (handledResponse) {
+    await invalidateMachineAdmissionCacheAndNotify(c.env.DB, {
+      teamId: teamId!,
+      userId: memberId!,
+      reason: 'team_role_changed',
+    });
     return c.json((handledResponse as { status: number; body: Record<string, unknown> }).body, (handledResponse as { status: number; body: Record<string, unknown> }).status as 200);
   }
+  await invalidateMachineAdmissionCacheAndNotify(c.env.DB, {
+    teamId: teamId!,
+    userId: memberId!,
+    reason: 'team_role_changed',
+  });
   await logAudit({ userId, action: 'team.role_change', details: { teamId, memberId, role: body!.role } }, c.env.DB);
   return c.json({ ok: true });
 });
@@ -785,6 +837,11 @@ teamRoutes.delete('/:id/member/:memberId', requireAuth(), async (c) => {
     }
     throw err;
   }
+  await invalidateMachineAdmissionCacheAndNotify(c.env.DB, {
+    teamId: teamId!,
+    userId: memberId!,
+    reason: 'team_member_removed',
+  });
   await pauseRevokedSharedCronJobs(c.env.DB, { teamId, userId: memberId });
   if (handledResponse) {
     return c.json((handledResponse as { status: number; body: Record<string, unknown> }).body, (handledResponse as { status: number; body: Record<string, unknown> }).status as 200);

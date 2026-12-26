@@ -26,6 +26,7 @@ import {
 } from '../db/queries.js';
 import { resolveServerMembershipRole, resolveServerRole } from '../security/authorization.js';
 import { resolveControlledMachineManagementAccess } from '../share/machine-access.js';
+import { invalidateMachineAdmissionCacheAndNotify } from '../share/machine-admission-cache.js';
 import { isSharedOrContributedServer } from '../security/daemon-scope.js';
 import { expandTeamWithAncestors, isTeamHierarchyPluginActive } from '../security/effective-team-membership.js';
 import {
@@ -509,8 +510,17 @@ export async function publishLatestCliControlPolicy(
   options?: {
     findBridge?: (serverId: string) => RebalanceBridgeTarget | undefined;
     rebalancer?: Pick<DaemonPodRebalancer, 'isPgListening' | 'publishCliControlPolicyPush'>;
+    skipCacheInvalidation?: boolean;
   },
 ): Promise<void> {
+  // Synchronously invalidate BEFORE any DB read or bridge push when invoked directly.
+  const cacheInvalidation = options?.skipCacheInvalidation
+    ? Promise.resolve()
+    : invalidateMachineAdmissionCacheAndNotify(db, {
+        serverId,
+        userId,
+        reason: 'cli_control',
+      });
   const sharedHost = await isSharedOrContributedServer(db, serverId);
   const payload = JSON.stringify({
     type: DAEMON_COMMAND_TYPES.CLI_CONTROL_POLICY,
@@ -528,6 +538,7 @@ export async function publishLatestCliControlPolicy(
       ?.setCliControlRuntimeStatus?.(enabled ? 'unconfirmed' : 'disabled');
   }
   const rebalancer = options?.rebalancer ?? daemonPodRebalancer;
+  await cacheInvalidation;
   if ((!sentLocally || !enabled || sharedHost) && rebalancer.isPgListening()) {
     await rebalancer.publishCliControlPolicyPush(db, { userId, serverId });
   }
@@ -1119,6 +1130,12 @@ serverRoutes.patch('/:id/cli-control', requireAuth({ refuseDaemonCredential: tru
   const committedRuntimeStatus = updatedRow.cli_control_runtime_status ?? nextPersistedStatus;
 
   const ip = (c.get('clientIp' as never) as string) ?? 'unknown';
+  // Immediately invalidate local cache + bump DB epoch / notify peers BEFORE any audit or WS bridge await.
+  const cliCacheInvalidation = invalidateMachineAdmissionCacheAndNotify(c.env.DB, {
+    serverId,
+    userId,
+    reason: 'cli_control',
+  });
   await logAudit({
     userId,
     serverId,
@@ -1130,8 +1147,9 @@ serverRoutes.patch('/:id/cli-control', requireAuth({ refuseDaemonCredential: tru
     },
     ip,
   }, c.env.DB);
+  await cliCacheInvalidation;
 
-  await publishLatestCliControlPolicy(c.env.DB, serverId, userId, committedEnabled);
+  await publishLatestCliControlPolicy(c.env.DB, serverId, userId, committedEnabled, { skipCacheInvalidation: true });
 
   const availableTeams = await buildAvailableCliControlTeams(c.env.DB, userId, ctx.memberships);
   return c.json({
@@ -1216,6 +1234,11 @@ serverRoutes.patch('/:id/my-private-device-policy', requireAuth({ refuseDaemonCr
     return c.json({ error: 'forbidden' }, 403);
   }
   await setServerPrivateDeviceBlock(c.env.DB, serverId, userId, parsed.data.blockPrivateDevices, now);
+  await invalidateMachineAdmissionCacheAndNotify(c.env.DB, {
+    serverId,
+    userId,
+    reason: 'private_device_policy',
+  });
   const ip = (c.get('clientIp' as never) as string) ?? 'unknown';
   await logAudit({
     userId,
@@ -1288,8 +1311,24 @@ serverRoutes.delete('/:id', requireAuth(), async (c) => {
   if (!server || server.user_id !== userId || role !== 'owner') {
     return c.json({ error: 'not_found' }, 404);
   }
+  const linkedNodes = typeof c.env.DB?.query === 'function'
+    ? await c.env.DB.query<{ id: string }>(
+        'SELECT id FROM servers WHERE host_server_id = $1',
+        [serverId],
+      ).catch(() => [])
+    : [];
   const deleted = await deleteServer(c.env.DB, serverId, userId);
   if (!deleted) return c.json({ error: 'not_found' }, 404);
+  const affectedServerIds = [
+    serverId,
+    ...((server as { host_server_id?: string | null }).host_server_id ? [(server as { host_server_id?: string | null }).host_server_id!] : []),
+    ...linkedNodes.map((n) => n.id),
+  ];
+  await invalidateMachineAdmissionCacheAndNotify(c.env.DB, {
+    serverIds: affectedServerIds,
+    userId,
+    reason: 'server_deleted',
+  });
 
   // Notify daemon to self-destruct after DB ownership has been proven (best-effort — daemon may be offline)
   try {

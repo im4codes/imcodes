@@ -13,6 +13,7 @@ import type {
 import { isMemoryEligibleEvent } from '../../shared/context-types.js';
 import { getContextModelConfig } from './context-model-config.js';
 import {
+  buildAutoFallbackCompressionTiers,
   resolveEffectiveSharedContextRuntimeConfig,
   type SharedContextUsageContext,
 } from '../../shared/shared-context-runtime-config.js';
@@ -564,10 +565,12 @@ export class MaterializationCoordinator {
     // DISCARD that fallback text entirely. The coordinator never persists
     // non-SDK summaries, so the "⚠️ Structured summary unavailable" warning
     // can no longer leak into durable memory.
+    const usageContext = this._resolveUsageContext?.(target);
     const effectiveModelConfig = resolveEffectiveSharedContextRuntimeConfig(
       this.modelConfig,
-      this._resolveUsageContext?.(target),
+      usageContext,
     );
+    const autoFallbackTiers = buildAutoFallbackCompressionTiers(usageContext);
     const compressFn = this._compressor ?? compressWithSdk;
     try {
       const pinnedNotes = target.namespace.scope === 'personal'
@@ -582,6 +585,7 @@ export class MaterializationCoordinator {
         events,
         previousSummary: undefined,
         modelConfig: effectiveModelConfig,
+        ...(autoFallbackTiers.length > 0 ? { autoFallbackTiers } : {}),
         mode: 'auto',
         // Let the compressor derive the exact provider-backed target when the
         // memory config does not override it. Computing the same budget here

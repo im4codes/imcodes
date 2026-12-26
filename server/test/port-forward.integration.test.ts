@@ -35,6 +35,7 @@ import { runMigrations } from '../src/db/migrate.js';
 import { createServer, createUser } from '../src/db/queries.js';
 import { createOrUpdateShare, setServerShareExecGrant } from '../src/db/tab-sharing.js';
 import { createPortForwardRoutes } from '../src/routes/port-forward.js';
+import { flushMachineExecAuditBuffer } from '../src/security/machine-exec-audit.js';
 import { generateControlledNodeId } from '../src/services/controlled-node-identity.js';
 import {
   issueOwnerMachineAuthority,
@@ -391,6 +392,7 @@ describe('PostgreSQL port-forward cross-layer multi-pod integration', () => {
     );
     expect(pgRow).toEqual({ status: 'active', transport_mode: 'relay' });
 
+    await flushMachineExecAuditBuffer(db);
     const auditRows = await db.query<{ decision: string }>(
       `SELECT decision FROM machine_exec_audit WHERE user_id = $1`,
       [ownerId],

@@ -15,6 +15,7 @@ export function startRetentionSettingsWatcher({
   fsOps = { mkdirSync, statSync, watch, watchFile, unwatchFile },
   debounceMs = 50,
   watchFileIntervalMs = 200,
+  useDirectoryWatch = process.platform !== 'darwin',
   enableStatBackup = process.platform === 'darwin',
   statBackupIntervalMs = 250,
   onWarn = (err) => console.warn('SQLite history retention settings watcher failed; will retry:', err.message),
@@ -46,8 +47,8 @@ export function startRetentionSettingsWatcher({
     }
   };
 
-  const startStatBackup = () => {
-    if (!enableStatBackup || watchFileActive || stopped() || statBackupTimer) return;
+  const startStatBackup = (force = false) => {
+    if ((!force && !enableStatBackup) || watchFileActive || stopped() || statBackupTimer) return;
     lastStatSig = readStatSig();
     statBackupTimer = setInterval(() => {
       if (stopped() || watchFileActive) {
@@ -97,6 +98,13 @@ export function startRetentionSettingsWatcher({
     if (stopped()) return;
     try {
       fsOps.mkdirSync(dirname(configPath), { recursive: true });
+      if (!useDirectoryWatch) {
+        // On Darwin, ANY directory fs.watch(dir) triggers libuv uv__fsevents_init() and can block
+        // close() synchronously in FSEventStreamStop(). Use unref'd stat polling only.
+        startStatBackup(true);
+        if (!stopped()) onSchedule();
+        return;
+      }
       const targetName = basename(configPath);
       watcher = fsOps.watch(dirname(configPath), { persistent: false }, (_event, name) => {
         if (name !== null && name !== undefined && name.toString() !== targetName) return;

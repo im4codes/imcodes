@@ -11,12 +11,19 @@ import {
   resolveEffectiveTeamIds,
 } from '../security/effective-team-membership.js';
 import {
+  MACHINE_PRESENCE_STALENESS_MS,
+  MACHINE_PRESENCE_STATUS,
   NODE_ROLE,
   type MachineAccessRole,
 } from '../../../shared/remote-exec.js';
 import type { ControlledNodeCapability } from '../../../shared/controlled-node-capabilities.js';
 import type { MachineAccessSource } from '../../../shared/machine-access-policy.js';
 import type { HostCliControlPolicy } from './host-cli-control.js';
+import {
+  MACHINE_ADMISSION_DB_GLOBAL_SCOPE,
+  TARGET_RESOLUTION_CACHE_TTL_MS,
+  withSubCacheLookup,
+} from './machine-admission-cache.js';
 
 export interface ControlledMachineAccessRow {
   id: string;
@@ -79,12 +86,10 @@ export type ControlledMachineOperatorAccessRow = ControlledMachineAccessRow & {
  * absent and produces the misleading `target_forbidden`. Only controlled-node
  * node ids are aliases; full-daemon ids retain their existing semantics.
  */
-export async function resolveMachineTargetServerId(
+async function loadMachineTargetServerId(
   db: Database,
-  reference: string,
+  value: string,
 ): Promise<string | null> {
-  const value = reference.trim();
-  if (!value) return null;
   const rows = await db.query<{
     id: string;
     node_id: string | null;
@@ -110,6 +115,51 @@ export async function resolveMachineTargetServerId(
     return exact.id;
   }
   return canonical.length === 1 ? canonical[0]!.id : null;
+}
+
+export async function resolveMachineTargetServerIdFresh(
+  db: Database,
+  reference: string,
+): Promise<string | null> {
+  const value = reference.trim();
+  if (!value) return null;
+  return loadMachineTargetServerId(db, value);
+}
+
+export async function resolveMachineTargetServerId(
+  db: Database,
+  reference: string,
+): Promise<string | null> {
+  const value = reference.trim();
+  if (!value) return null;
+  const now = Date.now();
+  const { result } = await withSubCacheLookup<string, string | null>(
+    db,
+    'targetResolution',
+    value,
+    now,
+    // Unknown alias resolution may map numeric nodeId -> canonical serverId; mark serverIdsKnown: false
+    // so revoking the internal serverId while this lookup is in flight invalidates and discards it.
+    { serverIds: [value], serverIdsKnown: false, userIdsKnown: true, teamIdsKnown: true },
+    () => loadMachineTargetServerId(db, value),
+    {
+      dbEpochScopeKeys: [MACHINE_ADMISSION_DB_GLOBAL_SCOPE, `server:${value}`],
+      toCache: (resolved) => (resolved
+        ? {
+            value: resolved,
+            expiresAt: now + TARGET_RESOLUTION_CACHE_TTL_MS,
+            tags: {
+              serverIds: resolved !== value ? [resolved, value] : [resolved],
+              serverIdsKnown: true,
+              userIdsKnown: true,
+              teamIdsKnown: true,
+            },
+          }
+        : null),
+      fromCache: (cached) => cached,
+    },
+  );
+  return result;
 }
 
 /**
@@ -442,6 +492,25 @@ export async function resolveRemoteDesktopHostOperatorAccess(
     : null;
 }
 
+/**
+ * Match `resolveEffectivePresenceState`'s DB online predicate so truncated
+ * lists always keep fresh online machines before stale or offline ones.
+ * When a `PresenceRouteStore` is active (`includeLeaseCandidates`), rank
+ * DB-`online` rows with stale/missing heartbeats in a middle tier so they are
+ * not dropped before lease evaluation can promote them ahead of offline rows.
+ */
+function effectiveOnlineOrderBySql(
+  nowParam: string,
+  stalenessParam: string,
+  includeLeaseCandidates = false,
+): string {
+  const freshOnline = `s.status = '${MACHINE_PRESENCE_STATUS.ONLINE}' AND s.last_heartbeat_at IS NOT NULL AND (${nowParam}::bigint - s.last_heartbeat_at) < ${stalenessParam}::bigint`;
+  if (includeLeaseCandidates) {
+    return `CASE WHEN ${freshOnline} THEN 0 WHEN s.status = '${MACHINE_PRESENCE_STATUS.ONLINE}' THEN 1 ELSE 2 END`;
+  }
+  return `CASE WHEN ${freshOnline} THEN 0 ELSE 1 END`;
+}
+
 /** One bounded, deduplicated query for own, direct-share and live-group controlled-node discovery. */
 export async function listAccessibleControlledMachines(
   db: Database,
@@ -449,8 +518,16 @@ export async function listAccessibleControlledMachines(
   now: number,
   limit: number,
   operableOnly = false,
-  options?: { excludePrivateOnSourceServerId?: string },
+  options?: {
+    excludePrivateOnSourceServerId?: string;
+    includeLeaseCandidates?: boolean;
+    statusOnlineOnly?: boolean;
+    afterServerId?: string;
+  },
 ): Promise<ControlledMachineAccessRow[]> {
+  const includeLeaseCandidates = options?.includeLeaseCandidates === true;
+  const statusOnlineOnly = options?.statusOnlineOnly === true;
+  const afterServerId = options?.afterServerId;
   const sourceId = options?.excludePrivateOnSourceServerId?.trim();
   const excludePrivateSourceId = sourceId
     && await getServerPrivateDeviceBlock(db, sourceId, userId)
@@ -472,6 +549,15 @@ export async function listAccessibleControlledMachines(
     const commonGroupPredicate = nonSoloSourceTeamIds !== null
       ? sharesCommonMachineGroupWithTeamIdsSql('s.id', `$${params.push(nonSoloSourceTeamIds)}`)
       : sharesCommonMachineGroupWithSourceSql('s.id', '$6::text', '$1');
+    const statusOnlineClause = statusOnlineOnly
+      ? `\n          AND s.status = '${MACHINE_PRESENCE_STATUS.ONLINE}'`
+      : '';
+    const afterIdClause = afterServerId !== undefined
+      ? `\n          AND s.id > $${params.push(afterServerId)}::text`
+      : '';
+    const orderByClause = statusOnlineOnly
+      ? 's.id'
+      : `${effectiveOnlineOrderBySql('$2', `$${params.push(MACHINE_PRESENCE_STALENESS_MS)}`, includeLeaseCandidates)}, s.display_name NULLS LAST, s.id`;
     const select = buildControlledMachineAccessSelect({
       allTeamIdsParam,
       managementTeamIdsParam,
@@ -488,12 +574,22 @@ export async function listAccessibleControlledMachines(
             OR s.user_id <> $1
             OR s.id = $6::text
             OR ${commonGroupPredicate}
-          )
-        ORDER BY s.display_name NULLS LAST, s.id
+          )${statusOnlineClause}${afterIdClause}
+        ORDER BY ${orderByClause}
         LIMIT $4`,
       params,
     );
   }
+  const params: unknown[] = [userId, now, NODE_ROLE.CONTROLLED, limit, operableOnly, excludePrivateSourceId];
+  const statusOnlineClause = statusOnlineOnly
+    ? `\n        AND s.status = '${MACHINE_PRESENCE_STATUS.ONLINE}'`
+    : '';
+  const afterIdClause = afterServerId !== undefined
+    ? `\n        AND s.id > $${params.push(afterServerId)}::text`
+    : '';
+  const orderByClause = statusOnlineOnly
+    ? 's.id'
+    : `${effectiveOnlineOrderBySql('$2', `$${params.push(MACHINE_PRESENCE_STALENESS_MS)}`, includeLeaseCandidates)}, s.display_name NULLS LAST, s.id`;
   return db.query<ControlledMachineAccessRow>(
     `${CONTROLLED_MACHINE_ACCESS_SELECT}
       WHERE s.node_role = $3
@@ -506,10 +602,10 @@ export async function listAccessibleControlledMachines(
           OR s.user_id <> $1
           OR s.id = $6::text
           OR ${sharesCommonMachineGroupWithSourceSql('s.id', '$6::text', '$1')}
-        )
-      ORDER BY s.display_name NULLS LAST, s.id
+        )${statusOnlineClause}${afterIdClause}
+      ORDER BY ${orderByClause}
       LIMIT $4`,
-    [userId, now, NODE_ROLE.CONTROLLED, limit, operableOnly, excludePrivateSourceId],
+    params,
   );
 }
 
@@ -670,19 +766,33 @@ export async function listHostCliControlledMachines(
   db: Database,
   policy: Extract<HostCliControlPolicy, { enabled: true }>,
   limit: number,
+  now = Date.now(),
+  options?: { includeLeaseCandidates?: boolean; statusOnlineOnly?: boolean; afterServerId?: string },
 ): Promise<ControlledMachineOperatorAccessRow[]> {
   if (policy.mode === 'teams' && policy.authorizedTeamIds.length === 0) return [];
+  const includeLeaseCandidates = options?.includeLeaseCandidates === true;
+  const statusOnlineOnly = options?.statusOnlineOnly === true;
+  const afterServerId = options?.afterServerId;
   const usesTeams = policy.mode === 'teams' || (policy.mode === 'owner_and_teams' && policy.authorizedTeamIds.length > 0);
   const params: unknown[] = usesTeams
     ? [policy.ownerUserId, NODE_ROLE.CONTROLLED, limit, policy.authorizedTeamIds]
     : [policy.ownerUserId, NODE_ROLE.CONTROLLED, limit];
+  const statusOnlineClause = statusOnlineOnly
+    ? `\n        AND s.status = '${MACHINE_PRESENCE_STATUS.ONLINE}'`
+    : '';
+  const afterIdClause = afterServerId !== undefined
+    ? `\n        AND s.id > $${params.push(afterServerId)}::text`
+    : '';
+  const orderByClause = statusOnlineOnly
+    ? 's.id'
+    : `${effectiveOnlineOrderBySql(`$${params.push(now)}`, `$${params.push(MACHINE_PRESENCE_STALENESS_MS)}`, includeLeaseCandidates)}, s.display_name NULLS LAST, s.id`;
   const rows = await db.query<ControlledMachineAccessRow>(
     `${HOST_CLI_CONTROLLED_MACHINE_SELECT}
       WHERE s.node_role = $2
         AND s.revoked_at IS NULL
         AND ${ACTIVE_ACCOUNTS_ACCESS_PREDICATE}
-        AND ${hostCliScopePredicate(policy, '$4')}
-      ORDER BY s.display_name NULLS LAST, s.id
+        AND ${hostCliScopePredicate(policy, '$4')}${statusOnlineClause}${afterIdClause}
+      ORDER BY ${orderByClause}
       LIMIT $3`,
     params,
   );

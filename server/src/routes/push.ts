@@ -57,6 +57,7 @@ import {
   PUSH_PLATFORM_IOS,
   PUSH_PLATFORM_ANDROID_FCM,
   PUSH_PLATFORM_ANDROID_JPUSH,
+  PUSH_RELAY_KIND_ASK_RESOLVED_SILENT,
   PUSH_RELAY_KIND_LIVE_ACTIVITY,
   PUSH_REPLY_ACTION_JWT_TYPE,
   DEFAULT_PUSH_NOTIFICATION_TYPES,
@@ -114,6 +115,7 @@ export const pushRoutes = new Hono<{
 }>();
 
 const APNS_DEVICE_TOKEN_RE = /^[0-9a-fA-F]{64,200}$/;
+const ASK_QUESTION_EVENT_ID_HASH_RE = /^qevt_[0-9a-f]{32}$/;
 const PUSH_UNREGISTER_JWT_TYPE = 'push-unregister';
 const PUSH_TOKEN_LATEST_ORDER_SQL = 'created_at DESC NULLS LAST, token ASC';
 const PUSH_UNREGISTER_TOKEN_TTL_SECS = 365 * 24 * 3600;
@@ -128,6 +130,21 @@ export function normalizeOriginUrl(rawUrl: string | null | undefined): string | 
     return new URL(trimmed).origin;
   } catch {
     return undefined;
+  }
+}
+
+function parseValidRelayServerOrigin(raw: unknown): { ok: true; value?: string } | { ok: false } {
+  if (raw === undefined || raw === null) return { ok: true };
+  if (typeof raw !== 'string') return { ok: false };
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: true };
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return { ok: false };
+    if (!parsed.origin || parsed.origin === 'null') return { ok: false };
+    return { ok: true, value: parsed.origin };
+  } catch {
+    return { ok: false };
   }
 }
 
@@ -963,6 +980,14 @@ pushRoutes.post('/relay', async (c) => {
     mandatory?: boolean;
     bundleId?: string;
     liveActivityPayload?: LiveActivityApnsPayload;
+    serverId?: string;
+    session?: string;
+    toolUseId?: string;
+    questionEventId?: string;
+    questionEventIdHash?: string;
+    resolvedAt?: number;
+    userId?: string;
+    serverOrigin?: string;
   }>().catch(() => null);
 
   // This server can serve relay if it has any push credential configured.
@@ -1016,6 +1041,95 @@ pushRoutes.post('/relay', async (c) => {
       logger.warn(
         { err, kind: PUSH_RELAY_KIND_LIVE_ACTIVITY, token: rawToken.slice(0, 10) + '...', unregistered },
         'Live Activity push relay failed',
+      );
+      return c.json({ error: msg, unregistered }, unregistered ? 410 : 502);
+    }
+  }
+
+  if (body?.kind === PUSH_RELAY_KIND_ASK_RESOLVED_SILENT) {
+    const rawToken = typeof body.token === 'string' ? body.token.trim() : '';
+    if (!isValidApnsDeviceToken(rawToken)) {
+      return c.json({ error: 'invalid_apns_device_token' }, 400);
+    }
+    const serverId = typeof body.serverId === 'string' ? body.serverId.trim() : '';
+    const session = typeof body.session === 'string' ? body.session.trim() : '';
+    if (!serverId || !session) {
+      return c.json({ error: 'invalid_ask_resolved_payload' }, 400);
+    }
+    if (
+      (body.toolUseId !== undefined && body.toolUseId !== null && typeof body.toolUseId !== 'string')
+      || (body.eventId !== undefined && body.eventId !== null && typeof body.eventId !== 'string')
+      || (body.questionEventId !== undefined && body.questionEventId !== null && typeof body.questionEventId !== 'string')
+      || (body.questionEventIdHash !== undefined && body.questionEventIdHash !== null && typeof body.questionEventIdHash !== 'string')
+      || (body.userId !== undefined && body.userId !== null && typeof body.userId !== 'string')
+    ) {
+      return c.json({ error: 'invalid_ask_resolved_payload' }, 400);
+    }
+    const toolUseId = typeof body.toolUseId === 'string' && body.toolUseId.trim()
+      ? body.toolUseId.trim()
+      : undefined;
+    const rawEventIdField = typeof body.eventId === 'string' && body.eventId.trim()
+      ? body.eventId.trim()
+      : undefined;
+    const rawQuestionEventIdField = typeof body.questionEventId === 'string' && body.questionEventId.trim()
+      ? body.questionEventId.trim()
+      : undefined;
+    if (rawEventIdField && rawQuestionEventIdField && rawEventIdField !== rawQuestionEventIdField) {
+      return c.json({ error: 'conflicting_ask_question_event_id' }, 400);
+    }
+    const rawEventId = rawQuestionEventIdField ?? rawEventIdField;
+    const explicitHash = typeof body.questionEventIdHash === 'string' && body.questionEventIdHash.trim()
+      ? body.questionEventIdHash.trim()
+      : undefined;
+    if (explicitHash && !ASK_QUESTION_EVENT_ID_HASH_RE.test(explicitHash)) {
+      return c.json({ error: 'invalid_question_event_id_hash' }, 400);
+    }
+    const encodedEventId = encodeAskQuestionEventIdFields(rawEventId);
+    if (encodedEventId.questionEventIdHash && explicitHash && encodedEventId.questionEventIdHash !== explicitHash) {
+      return c.json({ error: 'conflicting_question_event_id_hash' }, 400);
+    }
+    const questionEventIdHash = explicitHash ?? encodedEventId.questionEventIdHash;
+    if (!resolveAskQuestionKey(toolUseId, encodedEventId.questionEventId ?? questionEventIdHash)) {
+      return c.json({ error: 'missing_ask_question_identifier' }, 400);
+    }
+    if (typeof body.resolvedAt !== 'number' || !Number.isFinite(body.resolvedAt) || body.resolvedAt < 0) {
+      return c.json({ error: 'invalid_resolved_at' }, 400);
+    }
+    const parsedServerOrigin = parseValidRelayServerOrigin(body.serverOrigin);
+    if (!parsedServerOrigin.ok) {
+      return c.json({ error: 'invalid_server_origin' }, 400);
+    }
+    const userId = typeof body.userId === 'string' && body.userId.trim()
+      ? body.userId.trim()
+      : undefined;
+    const apnsPayload: AskResolvedSilentApnsPayload = {
+      serverId,
+      session,
+      ...(toolUseId ? { toolUseId } : {}),
+      ...(rawEventId ? { eventId: rawEventId } : {}),
+      ...(questionEventIdHash ? { questionEventIdHash } : {}),
+      resolvedAt: body.resolvedAt,
+      ...(userId ? { userId } : {}),
+      ...(parsedServerOrigin.value ? { serverOrigin: parsedServerOrigin.value } : {}),
+    };
+    if (Buffer.byteLength(buildAskResolvedSilentApnsBody(apnsPayload), 'utf8') > APNS_MAX_PAYLOAD_BYTES) {
+      return c.json({ error: 'payload_too_large' }, 400);
+    }
+    if (!hasApns && !hasFcm && !hasJpush) {
+      return c.json({ error: 'push relay not available on this server' }, 503);
+    }
+    if (!hasApns) {
+      return c.json({ error: `unsupported platform or credential missing: ${PUSH_RELAY_KIND_ASK_RESOLVED_SILENT}` }, 400);
+    }
+    try {
+      await sendApnsAskResolvedSilentPush(rawToken.toLowerCase(), apnsPayload, c.env);
+      return c.json({ ok: true });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const unregistered = err instanceof PushError && err.unregistered;
+      logger.warn(
+        { err, kind: PUSH_RELAY_KIND_ASK_RESOLVED_SILENT, token: rawToken.slice(0, 10) + '...', unregistered },
+        'Ask-resolved silent push relay failed',
       );
       return c.json({ error: msg, unregistered }, unregistered ? 410 : 502);
     }
@@ -2473,6 +2587,66 @@ export async function sendApnsLiveActivity(
   );
 }
 
+export interface AskResolvedSilentApnsPayload {
+  serverId: string;
+  session: string;
+  toolUseId?: string;
+  eventId?: string;
+  questionEventIdHash?: string;
+  resolvedAt: number;
+  userId?: string;
+  serverOrigin?: string;
+}
+
+function buildAskResolvedSilentApnsBody(payload: AskResolvedSilentApnsPayload): string {
+  const encodedEventId = encodeAskQuestionEventIdFields(payload.eventId);
+  const questionEventIdHash = payload.questionEventIdHash?.trim() || encodedEventId.questionEventIdHash;
+  return JSON.stringify({
+    aps: { 'content-available': 1 },
+    type: ASK_ANSWER_RESOLVED_MSG,
+    serverId: payload.serverId,
+    session: payload.session,
+    ...(payload.toolUseId ? { toolUseId: payload.toolUseId } : {}),
+    ...(encodedEventId.questionEventId ? {
+      eventId: encodedEventId.questionEventId,
+      [PUSH_DATA_QUESTION_EVENT_ID_FIELD]: encodedEventId.questionEventId,
+    } : {}),
+    ...(questionEventIdHash ? { [PUSH_DATA_QUESTION_EVENT_ID_HASH_FIELD]: questionEventIdHash } : {}),
+    resolvedAt: payload.resolvedAt,
+    ...(payload.userId ? { userId: payload.userId } : {}),
+    ...(payload.serverOrigin ? { serverOrigin: payload.serverOrigin } : {}),
+  });
+}
+
+export async function sendApnsAskResolvedSilentPush(
+  deviceToken: string,
+  payload: AskResolvedSilentApnsPayload,
+  env: Env,
+): Promise<void> {
+  if (!isValidApnsDeviceToken(deviceToken)) {
+    throw new PushError('Invalid APNs device token', false);
+  }
+  const jsonBody = buildAskResolvedSilentApnsBody(payload);
+  if (Buffer.byteLength(jsonBody, 'utf8') > APNS_MAX_PAYLOAD_BYTES) {
+    throw new PushError('Ask-resolved silent APNs payload exceeds maximum size', false);
+  }
+  const jwt = await getApnsJwt(env);
+  const bundleId = env.APNS_BUNDLE_ID ?? 'app.imcodes';
+  await sendApnsWithSandboxFallback(deviceToken, (host) =>
+    sendApnsRawToHost(
+      host,
+      deviceToken,
+      jwt,
+      {
+        topic: bundleId,
+        pushType: APNS_PUSH_TYPE_BACKGROUND,
+        priority: '5',
+      },
+      jsonBody,
+    ),
+  );
+}
+
 export interface AskResolvedSilentPushParams {
   userId: string;
   serverId: string;
@@ -2502,9 +2676,12 @@ export async function dispatchAskResolvedSilentPush(
       ? params.questionEventIdHash.trim()
       : encodedEventId.questionEventIdHash;
     if (!userId || !serverId || !sessionName || !resolveAskQuestionKey(toolUseId, eventId ?? questionEventIdHash)) return;
+    if (!env.DB) return;
 
     const hasApns = !!(env.APNS_KEY && env.APNS_KEY_ID && env.APNS_TEAM_ID);
-    if (!hasApns || !env.DB) return;
+    const configuredRelayUrl = env.PUSH_RELAY_URL?.trim();
+    const iosRelayUrl = !hasApns ? (configuredRelayUrl || 'https://app.im.codes') : null;
+    const relayClientSecret = configuredRelayUrl ? (env.PUSH_RELAY_CLIENT_SECRET?.trim() || undefined) : undefined;
 
     const rows = await env.DB.query<{ token: string }>(
       'SELECT token FROM push_tokens WHERE user_id = $1 AND platform = $2',
@@ -2517,50 +2694,60 @@ export async function dispatchAskResolvedSilentPush(
     )];
     if (validTokens.length === 0) return;
 
-    const jwt = await getApnsJwt(env);
-    const bundleId = env.APNS_BUNDLE_ID ?? 'app.imcodes';
     const serverOrigin = normalizeOriginUrl(env.SERVER_URL);
     const resolvedAt = typeof params.resolvedAt === 'number' && Number.isFinite(params.resolvedAt)
       ? params.resolvedAt
       : Date.now();
-    const jsonBody = JSON.stringify({
-      aps: { 'content-available': 1 },
-      type: ASK_ANSWER_RESOLVED_MSG,
+    const apnsPayload: AskResolvedSilentApnsPayload = {
       serverId,
       session: sessionName,
       ...(toolUseId ? { toolUseId } : {}),
-      ...(encodedEventId.questionEventId ? {
-        eventId: encodedEventId.questionEventId,
-        [PUSH_DATA_QUESTION_EVENT_ID_FIELD]: encodedEventId.questionEventId,
-      } : {}),
-      ...(questionEventIdHash ? { [PUSH_DATA_QUESTION_EVENT_ID_HASH_FIELD]: questionEventIdHash } : {}),
+      ...(eventId ? { eventId } : {}),
+      ...(questionEventIdHash ? { questionEventIdHash } : {}),
       resolvedAt,
       userId,
       ...(serverOrigin ? { serverOrigin } : {}),
-    });
+    };
 
     await mapWithConcurrency(
       validTokens,
       PUSH_TOKEN_DISPATCH_CONCURRENCY,
       async (deviceToken) => {
         try {
-          await sendApnsWithSandboxFallback(deviceToken, (host) =>
-            sendApnsRawToHost(
-              host,
-              deviceToken,
-              jwt,
+          if (hasApns) {
+            await sendApnsAskResolvedSilentPush(deviceToken, apnsPayload, env);
+          } else if (iosRelayUrl) {
+            await postToPushRelay(
+              iosRelayUrl,
               {
-                topic: bundleId,
-                pushType: APNS_PUSH_TYPE_BACKGROUND,
-                priority: '5',
+                kind: PUSH_RELAY_KIND_ASK_RESOLVED_SILENT,
+                token: deviceToken,
+                serverId,
+                session: sessionName,
+                ...(toolUseId ? { toolUseId } : {}),
+                ...(encodedEventId.questionEventId
+                  ? { [PUSH_DATA_QUESTION_EVENT_ID_FIELD]: encodedEventId.questionEventId }
+                  : {}),
+                ...(questionEventIdHash
+                  ? { [PUSH_DATA_QUESTION_EVENT_ID_HASH_FIELD]: questionEventIdHash }
+                  : {}),
+                resolvedAt,
+                userId,
+                ...(serverOrigin ? { serverOrigin } : {}),
               },
-              jsonBody,
-            ),
-          );
+              relayClientSecret,
+              { maxAttempts: PUSH_RELAY_MAX_ATTEMPTS },
+            );
+          }
         } catch (err) {
-          logger.debug(
-            { token: deviceToken.slice(0, 10) + '...', err: err instanceof Error ? err.message : err },
-            'Ask-resolved silent APNs push failed',
+          const errMessage = err instanceof Error ? err.message : String(err);
+          const isBadRequest = err instanceof PushError && errMessage.startsWith('Relay 400:');
+          const logFn = isBadRequest ? logger.warn.bind(logger) : logger.debug.bind(logger);
+          logFn(
+            { token: deviceToken.slice(0, 10) + '...', err: errMessage, relayed: !hasApns },
+            isBadRequest
+              ? 'Ask-resolved silent push relay rejected request (400)'
+              : 'Ask-resolved silent APNs push failed',
           );
           if (err instanceof PushError && err.unregistered) {
             await env.DB.execute('DELETE FROM push_tokens WHERE token = $1', [deviceToken]).catch(() => {});

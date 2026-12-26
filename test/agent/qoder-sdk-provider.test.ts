@@ -2397,6 +2397,7 @@ describe('Qoder SDK readiness and streaming fixtures', () => {
       });
 
       // 2) Standalone CLI only -> default send succeeds and passes pathToQoderCLIExecutable
+      const { expectExpectedLinuxOomWrapperPath } = await import('../helpers/linux-oom-assertions.js');
       process.env.QODERCLI_PATH = standaloneCli;
       sdkMock.state.runtimePresent = false;
       sdkMock.state.workerPresent = false;
@@ -2405,7 +2406,7 @@ describe('Qoder SDK readiness and streaming fixtures', () => {
       sdkMock.state.scripts.push([{ type: 'result', subtype: 'success', result: 'ok-standalone', uuid: 'qd-st-1' }]);
       await pStandalone.send(routeStandalone, 'hello standalone');
       await vi.waitFor(() => expect(sdkMock.state.calls).toHaveLength(1));
-      expect(sdkMock.state.calls[0]?.options.pathToQoderCLIExecutable).toBe(standaloneCli);
+      expectExpectedLinuxOomWrapperPath(sdkMock.state.calls[0]?.options.pathToQoderCLIExecutable, standaloneCli);
       expect(sdkMock.WorkerTransport).not.toHaveBeenCalled();
 
       // 3) Both worker and standalone present -> default uses standalone CLI, explicit useWorkerRuntime=true uses WorkerTransport
@@ -2415,7 +2416,7 @@ describe('Qoder SDK readiness and streaming fixtures', () => {
       sdkMock.state.scripts.push([{ type: 'result', subtype: 'success', result: 'ok-both-default', uuid: 'qd-both-1' }]);
       await pBoth.send(routeDefault, 'default wins standalone');
       await vi.waitFor(() => expect(sdkMock.state.calls).toHaveLength(2));
-      expect(sdkMock.state.calls[1]?.options.pathToQoderCLIExecutable).toBe(standaloneCli);
+      expectExpectedLinuxOomWrapperPath(sdkMock.state.calls[1]?.options.pathToQoderCLIExecutable, standaloneCli);
       expect(sdkMock.WorkerTransport).not.toHaveBeenCalled();
 
       const routeExplicitWorker = await createReadySession(pBoth, { useWorkerRuntime: true });
@@ -2471,6 +2472,88 @@ describe('Qoder SDK readiness and streaming fixtures', () => {
       else process.env.HOME = origHome;
       if (origPat !== undefined) process.env.QODER_PERSONAL_ACCESS_TOKEN = origPat;
       fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+
+  it('wraps both process-mode pathToQoderCLIExecutable and worker-mode executable with Linux pre-exec OOM protection', async () => {
+    const { spawn } = await import('node:child_process');
+    const os = await import('node:os');
+    const path = await import('node:path');
+    const fs = await import('node:fs');
+    const { __setQoderOomWrapperOptionsForTests } = await import('../../src/agent/providers/qoder-sdk.js');
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qoder-oom-modes-'));
+    const wrapperDir = path.join(tmpDir, 'wrappers');
+    const procFile = path.join(tmpDir, 'oom_score_adj');
+    const observedFile = path.join(tmpDir, 'observed.txt');
+    const fakeCli = path.join(tmpDir, 'fake-qodercli');
+    const fakeWorker = path.join(tmpDir, 'fake-worker.js');
+    fs.writeFileSync(fakeCli, '#!/bin/sh\n/bin/cat "$1" > "$2"\n', 'utf8');
+    fs.chmodSync(fakeCli, 0o700);
+    fs.writeFileSync(
+      fakeWorker,
+      'const fs = require("node:fs"); fs.writeFileSync(process.argv[3], fs.readFileSync(process.argv[2], "utf8"));\n',
+      'utf8',
+    );
+
+    const runSpawn = (cmd: string, args: string[]) => new Promise<number | null>((resolve) => {
+      const child = spawn(cmd, args, { stdio: 'ignore' });
+      child.once('close', (code) => resolve(code));
+    });
+
+    const origPat = process.env.QODER_PERSONAL_ACCESS_TOKEN;
+    process.env.QODER_PERSONAL_ACCESS_TOKEN = 'pat_process_secret';
+    try {
+      __setQoderOomWrapperOptionsForTests({ platform: 'linux', wrapperDir, procPath: procFile });
+
+      // Process mode: `options.pathToQoderCLIExecutable` is wrapped and raises to 700 before first read.
+      const pProcess = await makeProvider();
+      const sProc = await pProcess.createSession({
+        sessionKey: 'qoder-oom-proc',
+        cwd: tmpDir,
+        settings: { pathToQoderCLIExecutable: fakeCli, useWorkerRuntime: false },
+      });
+      sdkMock.state.scripts.push([{ type: 'result', subtype: 'success', result: 'ok', uuid: 'qd-oom-proc' }]);
+      await pProcess.send(sProc, 'hello process');
+      await vi.waitFor(() => expect(sdkMock.state.calls).toHaveLength(1));
+      const wrappedCli = sdkMock.state.calls[0]!.options.pathToQoderCLIExecutable!;
+      expect(wrappedCli).toBeTruthy();
+      expect(wrappedCli).not.toBe(fakeCli);
+      expect(wrappedCli.endsWith('.sh')).toBe(true);
+      fs.writeFileSync(procFile, '200\n', 'utf8');
+      expect(await runSpawn(wrappedCli, [procFile, observedFile])).toBe(0);
+      expect(fs.readFileSync(observedFile, 'utf8')).toBe('700\n');
+
+      // Worker mode: `options.executable` stays undefined (strictly within SDK Options contract)
+      // and `options.executableArgs` injects a Linux CJS `--require` preload that raises to 700 before worker runs.
+      sdkMock.state.calls = [];
+      sdkMock.state.workerPresent = true;
+      const pWorker = await makeProvider();
+      const sWork = await pWorker.createSession({
+        sessionKey: 'qoder-oom-worker',
+        cwd: tmpDir,
+        settings: { useWorkerRuntime: true, pathToQoderWorkerRuntime: fakeWorker },
+      });
+      sdkMock.state.scripts.push([{ type: 'result', subtype: 'success', result: 'ok', uuid: 'qd-oom-work' }]);
+      await pWorker.send(sWork, 'hello worker');
+      await vi.waitFor(() => expect(sdkMock.state.calls).toHaveLength(1));
+      const workerOptions = sdkMock.state.calls[0]!.options;
+      expect(workerOptions.executable).toBeUndefined();
+      expect(workerOptions.executableArgs).toHaveLength(2);
+      expect(workerOptions.executableArgs![0]).toBe('--require');
+      expect(workerOptions.executableArgs![1]!.endsWith('.cjs')).toBe(true);
+      fs.writeFileSync(procFile, '200\n', 'utf8');
+      expect(await runSpawn(process.execPath, [...workerOptions.executableArgs!, fakeWorker, procFile, observedFile])).toBe(0);
+      expect(fs.readFileSync(observedFile, 'utf8')).toBe('700\n');
+      // Never lowers a higher existing score (e.g. 800 inside exec_remote).
+      fs.writeFileSync(procFile, '800\n', 'utf8');
+      expect(await runSpawn(process.execPath, [...workerOptions.executableArgs!, fakeWorker, procFile, observedFile])).toBe(0);
+      expect(fs.readFileSync(observedFile, 'utf8')).toBe('800\n');
+    } finally {
+      __setQoderOomWrapperOptionsForTests(undefined);
+      if (origPat === undefined) delete process.env.QODER_PERSONAL_ACCESS_TOKEN;
+      else process.env.QODER_PERSONAL_ACCESS_TOKEN = origPat;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });

@@ -11,9 +11,18 @@ import {
   reapplyKeyPressedTimers,
 } from './key-tap-flash.js';
 
+export const REMOTE_DESKTOP_MACOS_SPACE_SWITCHER_PLACEMENT = {
+  OVERLAY: 'overlay',
+  TOOLBAR: 'toolbar',
+} as const;
+
+export type RemoteDesktopMacosSpaceSwitcherPlacement =
+  (typeof REMOTE_DESKTOP_MACOS_SPACE_SWITCHER_PLACEMENT)[keyof typeof REMOTE_DESKTOP_MACOS_SPACE_SWITCHER_PLACEMENT];
+
 export interface RemoteDesktopMacSpaceSwitcherProps {
   inputEnabled: boolean;
   elevated?: boolean;
+  placement?: RemoteDesktopMacosSpaceSwitcherPlacement;
   onSwitchSpace: (direction: RemoteDesktopMacosSpaceDirection) => void;
 }
 
@@ -29,8 +38,10 @@ function preventFocusStealAndStop(event: MouseEvent): void {
 export function RemoteDesktopMacSpaceSwitcher({
   inputEnabled,
   elevated = false,
+  placement = REMOTE_DESKTOP_MACOS_SPACE_SWITCHER_PLACEMENT.OVERLAY,
   onSwitchSpace,
 }: RemoteDesktopMacSpaceSwitcherProps) {
+  const isToolbar = placement === REMOTE_DESKTOP_MACOS_SPACE_SWITCHER_PLACEMENT.TOOLBAR;
   const { t } = useTranslation();
   const tapTimersRef = useRef<Map<HTMLElement, ReturnType<typeof setTimeout>>>(new Map());
 
@@ -109,8 +120,9 @@ export function RemoteDesktopMacSpaceSwitcher({
 
   return (
     <div
-      class={`remote-desktop-macos-space-switcher ${REMOTE_DESKTOP_POINTER_OVERLAY_CLASS}${elevated ? ' is-elevated' : ''}`}
+      class={`remote-desktop-macos-space-switcher ${REMOTE_DESKTOP_POINTER_OVERLAY_CLASS}${isToolbar ? ' is-toolbar' : (elevated ? ' is-elevated' : '')}`}
       data-testid="remote-desktop-macos-space-switcher"
+      data-placement={placement}
       role="group"
       aria-label={t('remote_desktop.macos_space_switcher_label')}
       onPointerDown={stopOverlayEvent}

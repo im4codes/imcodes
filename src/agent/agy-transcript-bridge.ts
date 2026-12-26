@@ -19,8 +19,89 @@ export interface AgyTranscriptCursor {
   byteOffset: number;
 }
 const BACKGROUND_TASK_RUNNING_RE = /Tool is running as a background task with task id:/i;
+const AGY_ASK_QUESTION_GENERIC_HEADER_RE =
+  /^Created At: [^\r\n]+\r?\nCompleted At: [^\r\n]+\r?\n(?:The tool's output was truncated due to being too long\.[^\r\n]*\r?\n\r?\nHere is a preview with the middle of the output truncated:\r?\n)?Duration: [^\r\n]+\r?\n(?=A1: )/;
+const AGY_ASK_QUESTION_ANSWER_BLOCK_RE = /^A([1-9]\d*): /;
+const AGY_ASK_QUESTION_MIDDLE_TRUNC_RE =
+  /\r?\n<truncated \d+(?: of \d+)? bytes from the middle of the output>\r?\n/;
+const AGY_NON_INTERACTIVE_PREFIX_RE = /^Command exited with code\b/i;
 const isFiniteNonNegative = (value: unknown): value is number =>
   typeof value === 'number' && Number.isFinite(value) && value >= 0;
+
+export interface AgyInteractiveAnswerPayload {
+  body: string;
+  sections: string[];
+  middleTruncated: boolean;
+  prefix?: string;
+  suffix?: string;
+}
+
+/**
+ * Parse AG native `ask_question` GENERIC completion rows strictly.
+ * Requires the exact `Created At:` / `Completed At:` timing header, optionally
+ * followed by AG's middle-truncation notice, then `Duration:` and sequential
+ * `A1: `, `A2: `, ... blocks so ordinary tool outputs never match.
+ */
+export function extractAgyInteractiveAnswerPayload(
+  row: AgyTranscriptRow,
+): AgyInteractiveAnswerPayload | undefined {
+  if (row.type !== 'GENERIC') return undefined;
+  if (row.source !== 'MODEL') return undefined;
+  const normalizedStatus = typeof row.status === 'string' ? row.status.trim().toUpperCase() : '';
+  if (normalizedStatus && normalizedStatus !== 'DONE') return undefined;
+  const content = row.content;
+  if (typeof content !== 'string') return undefined;
+
+  const headerMatch = AGY_ASK_QUESTION_GENERIC_HEADER_RE.exec(content);
+  if (!headerMatch) return undefined;
+  const afterHeader = content.slice(headerMatch[0].length);
+  const bodyWithoutPrefix = afterHeader.slice('A1: '.length);
+  if (AGY_NON_INTERACTIVE_PREFIX_RE.test(bodyWithoutPrefix.trimStart())) return undefined;
+
+  const truncMatch = AGY_ASK_QUESTION_MIDDLE_TRUNC_RE.exec(bodyWithoutPrefix);
+  if (truncMatch) {
+    const prefix = bodyWithoutPrefix.slice(0, truncMatch.index).trimEnd();
+    const suffix = bodyWithoutPrefix.slice(truncMatch.index + truncMatch[0].length).trimStart();
+    if (!prefix || !suffix) return undefined;
+    return {
+      body: bodyWithoutPrefix.trim(),
+      sections: [bodyWithoutPrefix.trim()],
+      middleTruncated: true,
+      prefix,
+      suffix,
+    };
+  }
+
+  const lines = afterHeader.split(/\r?\n/);
+  const sections: string[] = [];
+  let expectedIndex = 1;
+  let currentLines: string[] | undefined;
+  for (const line of lines) {
+    const blockMatch = AGY_ASK_QUESTION_ANSWER_BLOCK_RE.exec(line);
+    if (blockMatch && Number(blockMatch[1]) === expectedIndex) {
+      if (currentLines) sections.push(currentLines.join('\n').trim());
+      currentLines = [line.slice(blockMatch[0].length)];
+      expectedIndex += 1;
+      continue;
+    }
+    if (!currentLines) return undefined;
+    currentLines.push(line);
+  }
+  if (currentLines) sections.push(currentLines.join('\n').trim());
+  const nonEmpty = sections.filter(section => section.length > 0);
+  if (nonEmpty.length === 0) return undefined;
+  return {
+    body: nonEmpty[0],
+    sections: nonEmpty,
+    middleTruncated: false,
+  };
+}
+
+export function isAgyAskQuestionGenericAnswerRow(row: AgyTranscriptRow): boolean {
+  const normalizedStatus = typeof row.status === 'string' ? row.status.trim().toUpperCase() : '';
+  if (normalizedStatus !== 'DONE') return false;
+  return extractAgyInteractiveAnswerPayload(row) !== undefined;
+}
 
 export function isAgyTranscriptCancelStatus(rowStatus?: string): boolean {
   const normalized = typeof rowStatus === 'string' ? rowStatus.trim().toUpperCase() : '';
@@ -52,6 +133,7 @@ export function agyTranscriptFile(home: string, id: string): string | undefined 
 export class AgyTranscriptBridge {
   private watcher?: FSWatcher;
   private fileWatcher?: FSWatcher;
+  private fileWatcherGeneration = 0;
   private pendingFileProbe?: ReturnType<typeof setInterval>;
   private pendingFileProbing = false;
   private timer?: ReturnType<typeof setTimeout>;
@@ -66,6 +148,7 @@ export class AgyTranscriptBridge {
   private partial = '';
   private decoder = new StringDecoder('utf8');
   private lastStep = -1;
+  private deliveredAskAnswerGenericSteps = new Set<number>();
   private latestUsage?: AgyStepUsage;
   private watched?: { dir: string; ino: number; dev: number };
   private fileWatched?: { ino: number; dev: number };
@@ -105,30 +188,61 @@ export class AgyTranscriptBridge {
   }
 
   private ensurePendingFileProbe(): void {
-    if (this.closed || this.fileWatcher || this.pendingFileProbe) return;
+    const watchRotationWhileBound = process.platform === 'darwin';
+    if (this.closed || (!watchRotationWhileBound && this.fileWatcher) || this.pendingFileProbe) return;
     // Before this.file exists (or while waiting for a replacement after rename),
-    // directory fs.watch() relies on fseventsd on macOS, which can stall >5s under
-    // heavy CI load. Probe lightly until armFile() binds kernel kqueue EVFILT_VNODE.
+    // and on Darwin even while fileWatcher is bound (Darwin skips directory
+    // fs.watch() completely to avoid libuv uv__fsevents_init / FSEventStreamStop
+    // stalls), probe lightly with unref'd async stat(this.file) to detect creation
+    // or (dev, ino) / disappearance parent-directory rotation without re-reading
+    // unchanged files.
     this.pendingFileProbe = setInterval(() => {
-      if (this.closed || this.fileWatcher) {
+      if (this.closed || (!watchRotationWhileBound && this.fileWatcher)) {
         this.stopPendingFileProbe();
         return;
       }
       if (this.pendingFileProbing) return;
       this.pendingFileProbing = true;
+      const watcherAtStart = this.fileWatcher;
+      const watchedAtStart = this.fileWatched ? { ...this.fileWatched } : undefined;
+      const generationAtStart = this.fileWatcherGeneration;
       void stat(this.file)
         .then((info) => {
-          if (!this.closed && !this.fileWatcher && info.isFile()) {
+          if (this.closed || this.fileWatcherGeneration !== generationAtStart || this.fileWatcher !== watcherAtStart) {
+            return;
+          }
+          if (!watcherAtStart) {
+            if (info.isFile()) {
+              this.schedule();
+            }
+            return;
+          }
+          if (
+            !info.isFile()
+            || Number(info.ino) !== watchedAtStart?.ino
+            || Number(info.dev) !== watchedAtStart?.dev
+          ) {
+            this.closeFileWatcher();
             this.schedule();
           }
         })
-        .catch(() => { /* file not created yet */ })
+        .catch(() => {
+          if (
+            watcherAtStart
+            && !this.closed
+            && this.fileWatcherGeneration === generationAtStart
+            && this.fileWatcher === watcherAtStart
+          ) {
+            this.closeFileWatcher();
+          }
+        })
         .finally(() => { this.pendingFileProbing = false; });
     }, 150);
     this.pendingFileProbe.unref?.();
   }
 
   private closeFileWatcher(): void {
+    this.fileWatcherGeneration += 1;
     this.fileWatcher?.close();
     this.fileWatcher = undefined;
     this.fileWatched = undefined;
@@ -152,7 +266,8 @@ export class AgyTranscriptBridge {
     let ino = Number(info.ino);
     let dev = Number(info.dev);
     if (this.fileWatcher && this.fileWatched?.ino === ino && this.fileWatched.dev === dev) {
-      this.stopPendingFileProbe();
+      if (process.platform === 'darwin') this.ensurePendingFileProbe();
+      else this.stopPendingFileProbe();
       return false;
     }
     this.closeFileWatcher();
@@ -198,7 +313,12 @@ export class AgyTranscriptBridge {
       }
       this.fileWatcher = watcher;
       this.fileWatched = { ino, dev };
-      this.stopPendingFileProbe();
+      this.fileWatcherGeneration += 1;
+      if (process.platform === 'darwin') {
+        this.ensurePendingFileProbe();
+      } else {
+        this.stopPendingFileProbe();
+      }
       return true;
     } catch {
       this.closeFileWatcher();
@@ -218,6 +338,22 @@ export class AgyTranscriptBridge {
         const parent = path.dirname(dir); if (parent === dir) { this.closeFileWatcher(); return; } dir = parent;
       }
       if (this.closed || !identity) return;
+      if (process.platform === 'darwin') {
+        // Node/libuv v24 unconditionally invokes uv__fsevents_init() for ANY directory
+        // fs.watch() on Darwin even when recursive is false, blocking close() synchronously
+        // in FSEventStreamStop() under overloaded fseventsd. Never call fs.watch(dir) on
+        // Darwin; rely on regular-file kqueue watch plus the unref'd async stat probe.
+        this.watcher?.close();
+        this.watcher = undefined;
+        this.watched = undefined;
+        if (dir !== target) {
+          this.closeFileWatcher();
+        } else {
+          await this.armFile();
+        }
+        this.ensurePendingFileProbe();
+        return;
+      }
       if (dir !== target) this.closeFileWatcher();
       if (dir === this.watched?.dir && Number(identity.ino) === this.watched.ino && Number(identity.dev) === this.watched.dev) {
         if (dir === target) await this.armFile();
@@ -225,9 +361,13 @@ export class AgyTranscriptBridge {
       }
       this.watcher?.close(); this.watched = { dir, ino: Number(identity.ino), dev: Number(identity.dev) };
       try {
+        // Keep recursive: true solely for Windows ancestor watches before target exists.
+        const dirWatchOpts = process.platform === 'win32' && dir !== target
+          ? { persistent: false, recursive: true }
+          : { persistent: false };
         const watcher = watch(
           dir,
-          { persistent: false, recursive: process.platform === 'darwin' || process.platform === 'win32' },
+          dirWatchOpts,
           () => {
             if (this.closed || this.watcher !== watcher) return;
             this.schedule();
@@ -317,8 +457,16 @@ export class AgyTranscriptBridge {
           this.parsedBytes = rowByteEnd;
           let row: AgyTranscriptRow;
           try { row = JSON.parse(line) as AgyTranscriptRow; } catch { continue; }
-          if (!Number.isSafeInteger(row.step_index) || row.step_index <= this.lastStep) continue;
+          if (!Number.isSafeInteger(row.step_index)) continue;
           const normalizedStatus = typeof row.status === 'string' ? row.status.trim().toUpperCase() : '';
+          const isAskAnswerGenericDone = row.type === 'GENERIC'
+            && normalizedStatus === 'DONE'
+            && isAgyAskQuestionGenericAnswerRow(row);
+          if (row.step_index <= this.lastStep) {
+            if (!isAskAnswerGenericDone || this.deliveredAskAnswerGenericSteps.has(row.step_index)) {
+              continue;
+            }
+          }
           const allowTerminalErrorOrCancel = (
             row.type === 'SYSTEM_ERROR'
             || row.type === 'GENERIC'
@@ -327,7 +475,8 @@ export class AgyTranscriptBridge {
             && normalizedStatus === 'RUNNING'
             && BACKGROUND_TASK_RUNNING_RE.test(row.content ?? '');
           if (normalizedStatus !== 'DONE' && !allowRunningBackgroundTask && !allowTerminalErrorOrCancel) continue;
-          this.lastStep = row.step_index;
+          if (isAskAnswerGenericDone) this.deliveredAskAnswerGenericSteps.add(row.step_index);
+          this.lastStep = Math.max(this.lastStep, row.step_index);
           if (isAgyCompactionTranscriptRow(row)) {
             this.latestUsage = undefined;
           } else if (
@@ -353,6 +502,7 @@ export class AgyTranscriptBridge {
   }
   close(): void {
     this.closed = true;
+    this.fileWatcherGeneration += 1;
     this.stopPendingFileProbe();
     this.watcher?.close(); this.watcher = undefined; this.watched = undefined;
     this.closeFileWatcher();

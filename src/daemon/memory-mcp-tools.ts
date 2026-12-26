@@ -28,6 +28,7 @@ import {
 import { readSessionTextMessages, readSessionSummaries, readSessionToolEvents, resolveHistorySession, canReadSessionHistory } from './session-history.js';
 import { SESSION_TEXT_HISTORY_DEFAULT_LIMIT, SESSION_TEXT_HISTORY_MAX_LIMIT, SESSION_HISTORY_KINDS } from '../../shared/session-history.js';
 import { pausePair, resumePair, initialPairWait, validatePairDependencies } from './task-pairs/suspension.js';
+import { validateExplicitBaseCommit } from './task-pairs/dependency-base.js';
 import { TASK_PAIR_MAX_DEPENDENCIES, TASK_PAIR_PAUSE_MODES, taskPairHoldsExecutionSlot } from '../../shared/task-pair-suspension.js';
 import { TASK_PAIR_TITLE_ACCESS_MAX_USERS, TASK_PAIR_TITLE_ACCESS_MAX_USER_CHARS, type TaskPairTitleTurn } from '../../shared/task-pair-title-access.js';
 import {
@@ -85,7 +86,7 @@ import { runExclusive } from '../util/keyed-mutex.js';
 import logger from '../util/logger.js';
 import { randomUUID } from 'node:crypto';
 import { hasAuditedPairChecklistItem, parseTaskPairChecklist, taskPairChecklistCounts, updateTaskPairChecklist } from '../../shared/task-pair-checklist.js';
-import { isTerminalTaskPairStatus, projectTaskPairLastVerdict, TASK_PAIR_CREATE_REQUIRED_MESSAGE, TASK_PAIR_MANUAL_MODE_NOTE, TASK_PAIR_MCP_DELIVERY_EVENT, TASK_PAIR_MCP_DISPATCH_EVENT, TASK_PAIR_NO_AUDITOR, TASK_PAIR_PARTICIPANT_STATUSES, TASK_PAIR_RESOURCE_CLAIM_ACTIONS, TASK_PAIR_RESOURCE_DEFAULT_TTL_MS, TASK_PAIR_RESOURCE_MAX_TTL_MS, TASK_PAIR_RESOURCE_MIN_TTL_MS, TASK_PAIR_RESOURCE_MODES, TASK_PAIR_WORKSPACE_REQUESTS, isTaskPairWorkspaceRequest, taskPairDeliveryRound, taskPairRoleOf, type TaskPairWorkspaceRequest } from '../../shared/task-pair.js';
+import { isTerminalTaskPairStatus, projectTaskPairLastVerdict, TASK_PAIR_CREATE_REQUIRED_MESSAGE, TASK_PAIR_MANUAL_MODE_NOTE, TASK_PAIR_MCP_DELIVERY_EVENT, TASK_PAIR_MCP_DISPATCH_EVENT, TASK_PAIR_NO_AUDITOR, TASK_PAIR_PARTICIPANT_STATUSES, TASK_PAIR_RESOURCE_CLAIM_ACTIONS, TASK_PAIR_RESOURCE_DEFAULT_TTL_MS, TASK_PAIR_RESOURCE_MAX_TTL_MS, TASK_PAIR_RESOURCE_MIN_TTL_MS, TASK_PAIR_RESOURCE_MODES, TASK_PAIR_WORKSPACE_NONE, TASK_PAIR_WORKSPACE_REQUESTS, isTaskPairWorkspaceRequest, taskPairDeliveryRound, taskPairRoleOf, type TaskPairWorkspaceRequest } from '../../shared/task-pair.js';
 import { TASK_PAIR_WORKSPACE_PICK_GUIDANCE, taskPairWorkspaceCreateNote } from '../../shared/task-pair-workspace.js';
 import { Cron } from 'croner';
 import { z } from 'zod';
@@ -137,6 +138,7 @@ import {
   REMOTE_EXEC_MAX_TIMEOUT_MS,
   REMOTE_EXEC_WORKLOAD_STATES,
   MACHINE_LIST_MAX_ITEMS,
+  resolveMachineListMaxItems,
   isValidExecWorkloadTarget,
   type ExecWorkloadSummary,
   defaultRemoteExecShellForOs,
@@ -749,6 +751,8 @@ export interface MachineToolDeps {
   execRemote: (input: {
     machine: string;
     command: string;
+    /** Optional shell-aware command builder evaluated after target resolution selects the shell. */
+    resolveCommand?: (shell: RemoteExecShell) => string;
     shell?: RemoteExecShell;
     timeoutMs?: number;
     signal?: AbortSignal;
@@ -886,7 +890,18 @@ const machineSummaryShape = {
 } as const;
 
 const machineSummaryRuntimeSchema: z.ZodType<MachineSummaryForTool> = z.strictObject(machineSummaryShape);
-const machineListDependencyResultSchema = z.array(machineSummaryRuntimeSchema).max(MACHINE_LIST_MAX_ITEMS);
+const machineListDependencyResultSchema = z.array(machineSummaryRuntimeSchema).superRefine((items, ctx) => {
+  const maxItems = resolveMachineListMaxItems();
+  if (items.length > maxItems) {
+    ctx.addIssue({
+      code: 'too_big',
+      origin: 'array',
+      maximum: maxItems,
+      inclusive: true,
+      message: `Too big: expected array to have <=${maxItems} items`,
+    });
+  }
+});
 
 const boundedUtf8String = (maxBytes: number) => z.string().refine(
   (value) => utf8ByteLength(value) <= maxBytes,
@@ -2923,7 +2938,7 @@ function createPairSupportHelpers(
       return error(MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, `project '${context.project}' has no Brain session, so pair_create cannot start a pair here`);
     }
     const brainName = caller.sessionName;
-    const args = pickAllowedMcpArgs(input, ['taskId', 'title', 'brief', 'pairIdentity', 'executor', 'auditor', 'executorModel', 'auditorModel', 'createExecutor', 'createAuditor', 'executionPool', 'workspace', 'executionPoolHandled', 'idempotencyKey', 'dependsOn']);
+    const args = pickAllowedMcpArgs(input, ['taskId', 'title', 'brief', 'pairIdentity', 'executor', 'auditor', 'executorModel', 'auditorModel', 'createExecutor', 'createAuditor', 'executionPool', 'workspace', 'baseCommit', 'executionPoolHandled', 'idempotencyKey', 'dependsOn']);
     const executorArg = stringArg(args, 'executor');
     const workspaceArg = stringArg(args, 'workspace');
     // An unknown value is refused before anything is created or persisted.
@@ -2931,6 +2946,20 @@ function createPairSupportHelpers(
       return error(MCP_ERROR_REASONS.VALIDATION_FAILED, `workspace must be one of ${TASK_PAIR_WORKSPACE_REQUESTS.join(', ')} (got "${workspaceArg}"). ${TASK_PAIR_WORKSPACE_PICK_GUIDANCE}`);
     }
     const workspaceRequest: TaskPairWorkspaceRequest = workspaceArg ?? 'auto';
+    const rawBaseCommit = stringArg(args, 'baseCommit');
+    let requestedBaseCommit: string | undefined;
+    if (rawBaseCommit !== undefined) {
+      if (workspaceRequest === 'dir' || workspaceRequest === TASK_PAIR_WORKSPACE_NONE) {
+        return error(MCP_ERROR_REASONS.VALIDATION_FAILED, `baseCommit is only supported for git worktree tasks (got workspace="${workspaceRequest}")`);
+      }
+      const baseProjectRoot = (executorArg ? getSession(executorArg)?.projectDir : undefined)
+        || getSession(brainName)?.projectDir;
+      const checkedBase = await validateExplicitBaseCommit(baseProjectRoot, rawBaseCommit);
+      if (!checkedBase.ok) {
+        return error(MCP_ERROR_REASONS.VALIDATION_FAILED, checkedBase.detail);
+      }
+      requestedBaseCommit = checkedBase.commit;
+    }
     const brief = stringArg(args, 'brief');
     if (!brief) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'brief is required');
     const rawPairIdentity = args.pairIdentity;
@@ -3108,6 +3137,7 @@ function createPairSupportHelpers(
             project: context.project,
             writer: brainName,
             ...(dependencies.length ? { initialScheduling: initialPairWait(brainName, dependencies) } : {}),
+            ...(requestedBaseCommit ? { requestedBaseCommit } : {}),
             marker: {
               verb: 'QUEUE', knownVerb: 'QUEUE', taskId,
               attrs: {
@@ -3136,6 +3166,7 @@ function createPairSupportHelpers(
             auditorModel,
             executionPool,
             workspace: workspaceRequest,
+            ...(requestedBaseCommit ? { requestedBaseCommit } : {}),
             brief,
             hasObjective: true,
             structuredPairCreate: true,
@@ -8631,6 +8662,7 @@ const schemas = {
     createAuditor: z.object({ providerFamily: z.string().trim().min(1).optional(), model: z.string().trim().min(1).optional() }).strict().optional(),
     executionPool: z.enum(['primary', 'economy']).describe('"economy" or "primary".').optional(),
     workspace: z.enum(TASK_PAIR_WORKSPACE_REQUESTS).optional(),
+    baseCommit: z.string().trim().min(1).optional(),
     executionPoolHandled: z.boolean().describe('Pool check ran.').optional(),
     idempotencyKey: z.string().trim().min(1).optional(),
   }).strict(),
@@ -8735,7 +8767,7 @@ const schemas = {
       CRON_COMPLETION_POLICY.UNTIL_COMPLETE,
     ]).optional(),
     preCheck: z.object({
-      script: z.string().describe('Shell/PowerShell health check command.'),
+      script: z.string().describe('Shell/PowerShell script (may call imcodes exec <nodeId> -- <cmd>, file, port-forward, rcu, Python from imcodes import Imcodes, or TS $IMCODES_TS_SDK).'),
       cwd: z.string().optional(),
       timeoutMs: z.number().int().min(1000).max(900000).optional().describe('1000..900000 (default 60000).'),
       asyncCallback: z.boolean().optional().describe('Exit 0 after launching; POST JSON result to $IMCODES_CRON_CALLBACK_URL with Bearer $IMCODES_CRON_CALLBACK_TOKEN.'),
@@ -8748,7 +8780,7 @@ const schemas = {
         outputContains: z.array(z.string()).optional(),
         outputRegex: z.string().optional(),
       }),
-    }).optional().describe('Prefer for polling/health checks: zero AI wakeups on OK; wakes only when triggerOn matches (owner-only; writes 512KB log to {{logFile}} on trigger).'),
+    }).optional().describe('Default for deterministic/structured tasks: 0 tokens on OK, wakes AI only on triggerOn anomaly (owner-only; 512KB log in {{logFile}} on trigger).'),
   }),
   [MEMORY_MCP_TOOL_NAMES.CRON_UPDATE_SELF]: z.object({
     id: z.string(),
@@ -8763,7 +8795,7 @@ const schemas = {
       CRON_COMPLETION_POLICY.UNTIL_COMPLETE,
     ]).optional(),
     force: z.boolean().optional().describe('For recurring→until_complete.'),
-    preCheck: z.record(z.string(), z.unknown()).nullable().optional().describe('Owner-only preCheck {script,cwd?,timeoutMs?:1000..900000,asyncCallback?,callbackTimeoutMs?:60000..86400000,triggerOn} or null to clear.'),
+    preCheck: z.record(z.string(), z.unknown()).nullable().optional().describe('Script-first {script,cwd?,timeoutMs?:1000..900000,asyncCallback?,callbackTimeoutMs?:60000..86400000,triggerOn} (owner-only) or null to clear.'),
   }),
   [MEMORY_MCP_TOOL_NAMES.CRON_CANCEL_SELF]: z.object({
     id: z.string().optional(),
@@ -9219,7 +9251,12 @@ export function registerMemoryMcpTools(
   // FULL-only machine tools, so its daemon.hello / tools/list excludes them (10.12).
   for (const name of advertisedMcpToolNames(deps.nodeRole ?? NODE_ROLE.FULL)) {
     const contract = MEMORY_MCP_TOOL_CONTRACTS[name];
-    const outputSchema = machineToolOutputSchemas[name];
+    const outputSchema = name === MEMORY_MCP_TOOL_NAMES.LIST_MACHINES
+      ? z.strictObject({
+          status: z.literal('ok'),
+          machines: z.array(machineSummaryRuntimeSchema).max(resolveMachineListMaxItems()),
+        })
+      : machineToolOutputSchemas[name];
     registered.set(name, server.registerTool(name, {
       description: contract.description,
       inputSchema: schemas[name],

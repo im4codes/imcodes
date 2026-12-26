@@ -2839,6 +2839,87 @@ export async function prewarmTimelineCacheFromDb(
   return warmedCount;
 }
 
+export interface TimelineSeedPrewarmTarget extends TimelinePrewarmTarget {
+  accountUserId?: string | null;
+}
+
+const seedPrewarmInFlightByKey = new Map<string, Promise<boolean>>();
+
+/**
+ * Bounded RAM-only first-page HTTP timeline seed prewarm for unvisited online
+ * aggregate tabs whose local IndexedDB cache has no visible events yet.
+ * Never touches `localStorage` or IndexedDB so background prewarm cannot thrash
+ * synchronous snapshots or block foreground rendering.
+ */
+export async function prewarmTimelineSeedsFromHttp(
+  targets: readonly TimelineSeedPrewarmTarget[],
+  options?: { limit?: number; pageSize?: number; timeoutMs?: number; signal?: AbortSignal },
+): Promise<number> {
+  const maxTargets = Math.max(1, Math.min(options?.limit ?? DEFAULT_PREWARM_TARGET_LIMIT, getMaxCachedSessions()));
+  const pageSize = Math.max(1, Math.min(options?.pageSize ?? 40, 100));
+  const timeoutMs = options?.timeoutMs ?? 2_500;
+  const startGen = prewarmGeneration;
+  const seenKeys = new Set<string>();
+  const pendingTargets: { cacheKey: string; serverId: string; sessionId: string; accountUserId?: string | null }[] = [];
+
+  for (const target of targets) {
+    if (pendingTargets.length >= maxTargets) break;
+    const serverId = target.serverId?.trim();
+    const sessionId = target.sessionId?.trim();
+    if (!serverId || !sessionId) continue;
+    const cacheKey = scopeCacheKey(serverId, sessionId);
+    if (!cacheKey || seenKeys.has(cacheKey)) continue;
+    seenKeys.add(cacheKey);
+    if (isCacheKeyBlockedFromBarePromotion(cacheKey) || isCacheKeyIncognito(cacheKey)) continue;
+    const cached = getCachedEvents(cacheKey);
+    if (cached && cached.some(isGuaranteedVisibleTimelineEvent)) continue;
+    pendingTargets.push({ cacheKey, serverId, sessionId, accountUserId: target.accountUserId });
+  }
+
+  let warmedCount = 0;
+  for (const { cacheKey, serverId, sessionId, accountUserId } of pendingTargets) {
+    if (startGen !== prewarmGeneration || options?.signal?.aborted) break;
+    let task = seedPrewarmInFlightByKey.get(cacheKey);
+    if (!task) {
+      task = (async () => {
+        try {
+          const result = await fetchTimelineHistoryHttp(serverId, sessionId, {
+            limit: pageSize,
+            timeoutMs,
+            ...(accountUserId !== undefined ? { accountUserId } : {}),
+          });
+          if (!result || startGen !== prewarmGeneration || options?.signal?.aborted) return false;
+          if (isCacheKeyBlockedFromBarePromotion(cacheKey) || isCacheKeyIncognito(cacheKey)) return false;
+          const validEvents = filterAcceptedTimelineEvents(
+            cacheKey,
+            result.events.filter(
+              (ev): ev is TimelineEvent => !!ev && typeof ev === 'object'
+                && typeof (ev as TimelineEvent).eventId === 'string'
+                && typeof (ev as TimelineEvent).sessionId === 'string'
+                && typeof (ev as TimelineEvent).type === 'string'
+                && typeof (ev as TimelineEvent).ts === 'number'
+                && Number.isFinite((ev as TimelineEvent).ts),
+            ),
+          );
+          if (validEvents.length === 0 || !validEvents.some(isGuaranteedVisibleTimelineEvent)) return false;
+          const existing = getSharedTimelineBase(cacheKey, [], MAX_MEMORY_EVENTS);
+          const merged = mergeTimelineEventsForWindow(existing, validEvents, retainedTimelineMergeLimit(existing));
+          prewarmSettledEmptyKeys.delete(cacheKey);
+          setCachedEvents(cacheKey, merged, { persistSnapshot: false });
+          return true;
+        } catch {
+          return false;
+        } finally {
+          seedPrewarmInFlightByKey.delete(cacheKey);
+        }
+      })();
+      seedPrewarmInFlightByKey.set(cacheKey, task);
+    }
+    if (await task) warmedCount += 1;
+  }
+  return warmedCount;
+}
+
 export function hasSynchronousTimelineSeed(
   serverId: string | null | undefined,
   sessionId: string | null | undefined,

@@ -990,14 +990,20 @@ describe('owner-scoped machine listing (DB presence)', () => {
     await createUser(db, userId);
     const owner = await fullCredential(userId);
     const now = Date.now();
-    for (let i = 0; i < MACHINE_LIST_MAX_ITEMS; i++) {
-      const id = `ctl_${hex(8)}_${i}`;
-      await db.execute(
-        `INSERT INTO servers (id, user_id, name, token_hash, status, created_at, node_role, exec_enabled, ref_name, display_name, os, node_id)
-         VALUES ($1,$2,$3,$4,'offline',$5,$6,true,$3,$3,$7,$8)`,
-        [id, userId, `ctl-${String(i).padStart(3, '0')}`, sha256(hex(16)), now, NODE_ROLE.CONTROLLED, i === 0 ? 'plan9' : 'mac', generateControlledNodeId()],
-      );
-    }
+    const idPrefix = `ctl_${hex(8)}`;
+    const tokenSeed = hex(16);
+    const nodeIdBase = 3_000_000_000 + (parseInt(hex(3), 16) % 90_000) * 10_000;
+    await db.execute(
+      `INSERT INTO servers (id, user_id, name, token_hash, status, created_at, node_role, exec_enabled, ref_name, display_name, os, node_id)
+       SELECT $1 || '_' || i::text, $2, 'ctl-' || lpad(i::text, 4, '0'),
+              md5($3 || ':a:' || i::text) || md5($3 || ':b:' || i::text),
+              'offline', $4, $5, true,
+              $1 || '_' || i::text, $1 || '_' || i::text,
+              CASE WHEN i = 0 THEN 'plan9' ELSE 'mac' END,
+              ($6::bigint + i)::text
+       FROM generate_series(0, $7::int - 1) AS i`,
+      [idPrefix, userId, tokenSeed, now, NODE_ROLE.CONTROLLED, nodeIdBase, MACHINE_LIST_MAX_ITEMS],
+    );
     const response = await app.request('/api/machines', { headers: { 'X-Server-Id': owner.serverId, authorization: `Bearer ${owner.token}` } });
     expect(response.status).toBe(200);
     const machines = (await response.json() as { machines: { os?: string; nodeRole: string }[] }).machines;
@@ -1007,23 +1013,44 @@ describe('owner-scoped machine listing (DB presence)', () => {
     expect(machines[1].os).toBe('mac');
   });
 
-  it('returns an explicit overload when owner machine listing exceeds max', async () => {
+  it('gracefully truncates to max with online nodes prioritized when owner machine listing exceeds max', async () => {
     const app = buildApp();
     const userId = `u_${hex(4)}`;
     await createUser(db, userId);
     const owner = await fullCredential(userId);
     const now = Date.now();
-    for (let i = 0; i < MACHINE_LIST_MAX_ITEMS + 1; i++) {
-      const id = `ctl_${hex(8)}_${i}`;
-      await db.execute(
-        `INSERT INTO servers (id, user_id, name, token_hash, status, created_at, node_role, exec_enabled, ref_name, display_name, os, node_id)
-         VALUES ($1,$2,$3,$4,'offline',$5,$6,true,$3,$3,$7,$8)`,
-        [id, userId, `ctl-over-${String(i).padStart(3, '0')}`, sha256(hex(16)), now, NODE_ROLE.CONTROLLED, 'linux', generateControlledNodeId()],
-      );
-    }
-    const response = await app.request('/api/machines', { headers: { 'X-Server-Id': owner.serverId, authorization: `Bearer ${owner.token}` } });
-    expect(response.status).toBe(413);
-    expect(await response.json()).toEqual({ error: 'machine_list_over_limit', maxItems: MACHINE_LIST_MAX_ITEMS });
+    const idPrefix = `ctl_${hex(8)}`;
+    const tokenSeed = hex(16);
+    const nodeIdBase = 3_500_000_000 + (parseInt(hex(3), 16) % 45_000) * 10_000;
+    await db.execute(
+      `INSERT INTO servers (id, user_id, name, token_hash, status, last_heartbeat_at, created_at, node_role, exec_enabled, ref_name, display_name, os, node_id)
+       SELECT $1 || '_' || i::text, $2,
+              CASE WHEN i = $7::int - 1 THEN 'zzz-online-' || lpad(i::text, 4, '0') ELSE 'ctl-over-' || lpad(i::text, 4, '0') END,
+              md5($3 || ':a:' || i::text) || md5($3 || ':b:' || i::text),
+              CASE WHEN i = $7::int - 1 THEN 'online' ELSE 'offline' END,
+              $4, $4, $5, true,
+              $1 || '_' || i::text,
+              CASE WHEN i = $7::int - 1 THEN 'zzz-online-' || lpad(i::text, 4, '0') ELSE 'ctl-over-' || lpad(i::text, 4, '0') END,
+              'linux',
+              ($6::bigint + i)::text
+       FROM generate_series(0, $7::int - 1) AS i`,
+      [idPrefix, userId, tokenSeed, now, NODE_ROLE.CONTROLLED, nodeIdBase, MACHINE_LIST_MAX_ITEMS + 1],
+    );
+    const daemonRes = await app.request('/api/machines', { headers: { 'X-Server-Id': owner.serverId, authorization: `Bearer ${owner.token}` } });
+    expect(daemonRes.status).toBe(200);
+    const daemonBody = await daemonRes.json() as { machines: { displayName: string; online: boolean }[] };
+    expect(Object.keys(daemonBody)).toEqual(['machines']);
+    expect(daemonBody.machines).toHaveLength(MACHINE_LIST_MAX_ITEMS);
+    expect(daemonBody.machines[0]!.displayName).toMatch(/^zzz-online-/);
+    expect(daemonBody.machines[0]!.online).toBe(true);
+
+    const uiRes = await app.request('/api/machines', { headers: { authorization: `Bearer ${signJwt({ sub: userId, type: 'web' }, JWT_KEY, 3_600)}` } });
+    expect(uiRes.status).toBe(200);
+    const uiBody = await uiRes.json() as { machines: { displayName: string; online: boolean }[]; truncated?: boolean; maxItems?: number };
+    expect(uiBody.truncated).toBe(true);
+    expect(uiBody.maxItems).toBe(MACHINE_LIST_MAX_ITEMS);
+    expect(uiBody.machines).toHaveLength(MACHINE_LIST_MAX_ITEMS);
+    expect(uiBody.machines[0]!.displayName).toMatch(/^zzz-online-/);
   });
 });
 

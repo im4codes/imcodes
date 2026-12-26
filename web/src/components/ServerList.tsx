@@ -1,4 +1,4 @@
-import { useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import { isServerOnline } from '../server-selection.js';
 import type { CliControlRuntimeStatus, CliControlTeamOption } from '../api.js';
@@ -45,7 +45,11 @@ interface Props {
   onUpdateRemark?: (server: ServerInfo, remark: string | null) => Promise<void> | void;
   cliControlStateByServer?: Record<string, ServerCliControlViewState | undefined>;
   onUpdateCliControl?: (serverId: string, enabled: boolean, teamIds?: string[], autoUnlockEnabled?: boolean) => Promise<void> | void;
+  focusedServerId?: string | null;
+  focusNonce?: number | null;
 }
+
+const FOCUS_HIGHLIGHT_DURATION_MS = 2400;
 
 function isOnline(server: ServerInfo): boolean {
   return isServerOnline(server);
@@ -58,12 +62,46 @@ export function ServerList({
   onUpdateRemark,
   cliControlStateByServer,
   onUpdateCliControl,
+  focusedServerId = null,
+  focusNonce = null,
 }: Props) {
   const { t } = useTranslation();
   const [editingRemarkId, setEditingRemarkId] = useState<string | null>(null);
   const [remarkDraft, setRemarkDraft] = useState('');
   const [remarkError, setRemarkError] = useState<string | null>(null);
   const [savingRemarkId, setSavingRemarkId] = useState<string | null>(null);
+  const [highlightedServerId, setHighlightedServerId] = useState<string | null>(null);
+  const cardRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const lastHandledFocusNonceRef = useRef<number | null>(null);
+  const focusTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (focusTimerRef.current !== null) {
+        window.clearTimeout(focusTimerRef.current);
+        focusTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!focusedServerId || focusNonce == null) return;
+    if (lastHandledFocusNonceRef.current === focusNonce) return;
+    const targetEl = cardRefs.current.get(focusedServerId);
+    if (!targetEl) return;
+    lastHandledFocusNonceRef.current = focusNonce;
+    if (typeof targetEl.scrollIntoView === 'function') {
+      targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+    setHighlightedServerId(focusedServerId);
+    if (focusTimerRef.current !== null) {
+      window.clearTimeout(focusTimerRef.current);
+    }
+    focusTimerRef.current = window.setTimeout(() => {
+      setHighlightedServerId(null);
+      focusTimerRef.current = null;
+    }, FOCUS_HIGHLIGHT_DURATION_MS);
+  }, [focusedServerId, focusNonce, servers]);
 
   if (servers.length === 0) {
     return (
@@ -135,7 +173,15 @@ export function ServerList({
           const needsReconfirm = cliEnabled && runtimeStatus !== 'active';
 
           return (
-            <div key={s.id} class="dashboard-server-card">
+            <div
+              key={s.id}
+              data-server-id={s.id}
+              ref={(el) => {
+                if (el) cardRefs.current.set(s.id, el);
+                else cardRefs.current.delete(s.id);
+              }}
+              class={`dashboard-server-card${highlightedServerId === s.id ? ' is-focused' : ''}`}
+            >
               <div class="dashboard-server-card-top">
                 <span class="dashboard-server-name-wrap">
                   <span class="dashboard-server-name">{s.name}</span>

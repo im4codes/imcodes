@@ -42,7 +42,9 @@ import { useIdleFlashPlayback } from '../hooks/useIdleFlashPlayback.js';
 import { useNowTicker } from '../hooks/useNowTicker.js';
 import { EmbeddingStatusIcon } from './EmbeddingStatusIcon.js';
 import { SharedStateIndicator } from './SharedStateIndicator.js';
-import type { SharedStateSummary } from '../tab-sharing-ui.js';
+import { canSharedActorManageServer, type SharedStateSummary } from '../tab-sharing-ui.js';
+import { formatImcodesSendCommand } from '@shared/imcodes-send.js';
+import { copyToClipboard } from '../util/clipboard.js';
 import type { EmbeddingStatus } from '@shared/embedding-status.js';
 import { SUBSESSION_BAR_MAX_EXPANDED_CARDS, SUBSESSION_BAR_MOBILE_MAX_EXPANDED_CARDS } from '@shared/scale-limits.js';
 import type { DiskUsage } from '@shared/disk-usage.js';
@@ -229,6 +231,8 @@ interface Props {
   onSubTransportConfigSaved?: (subId: string, transportConfig: Record<string, unknown> | null) => void;
   /** Daemon connection badge state rendered inside the mobile bottom footer strip. */
   daemonBadgeState?: 'online' | 'connecting' | 'offline';
+  onSuccessToast?: (message: string) => void;
+  onErrorToast?: (message: string) => void;
 }
 
 type Layout = 'single' | 'double';
@@ -388,9 +392,24 @@ const DaemonLocalClock = memo(function DaemonLocalClock({
 }) {
   const now = useNowTicker(true);
   const text = useMemo(() => formatLocalDateTime(now), [now]);
+  const isNativeIos = typeof document !== 'undefined'
+    && document.documentElement?.getAttribute('data-native-platform') === 'ios';
+  const [dateText, timeText] = text.includes(' ') ? text.split(' ', 2) : ['', text];
   return (
     <span class={className ? `daemon-local-clock ${className}` : 'daemon-local-clock'} data-testid={testId}>
-      {renderTechClock(text)}
+      {isNativeIos ? (
+        dateText ? (
+          <>
+            <span class="daemon-local-clock-date">{dateText}</span>
+            <span class="daemon-local-clock-space" aria-hidden="true"> </span>
+            <span class="daemon-local-clock-time">{timeText}</span>
+          </>
+        ) : (
+          <span class="daemon-local-clock-time">{timeText}</span>
+        )
+      ) : (
+        renderTechClock(text)
+      )}
     </span>
   );
 });
@@ -582,6 +601,18 @@ function ExpandedSubSessionPlaceholder({ sub, accentColor, sequenceNumber, cardS
   );
 }
 
+let daemonStatsModalRenderProbe: (() => void) | null = null;
+/** Test-only hook for asserting DaemonStatsModal does not re-render on 1Hz clock ticks. */
+export function __setDaemonStatsModalRenderProbeForTests(probe: (() => void) | null): void {
+  daemonStatsModalRenderProbe = probe;
+}
+
+const DaemonModalLocalClock = memo(function DaemonModalLocalClock() {
+  const localClockNow = useNowTicker(true);
+  const localClockText = useMemo(() => formatLocalDateTime(localClockNow), [localClockNow]);
+  return <span class="daemon-details-clock">{localClockText}</span>;
+});
+
 function DaemonStatsModal({
   stats,
   ws,
@@ -595,8 +626,7 @@ function DaemonStatsModal({
   onClose: () => void;
   t: (key: string, vars?: Record<string, unknown>) => string;
 }) {
-  const localClockNow = useNowTicker(true);
-  const localClockText = useMemo(() => formatLocalDateTime(localClockNow), [localClockNow]);
+  daemonStatsModalRenderProbe?.();
   const PROBE_VIEW_STATE = {
     IDLE: 'idle',
     PROBING: 'probing',
@@ -867,7 +897,7 @@ function DaemonStatsModal({
           </div>
           <div class="daemon-details-health-row">
             <span>{t('subsessionBar.daemon_details_local_time')}</span>
-            <span class="daemon-details-clock">{localClockText}</span>
+            <DaemonModalLocalClock />
           </div>
         </div>
       </section>
@@ -875,7 +905,7 @@ function DaemonStatsModal({
   );
 }
 
-export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayoutCapable = true, desktopLayout: requestedDesktopLayout, onDesktopLayoutChange, desktopDockSide = SUBSESSION_DESKTOP_DOCK_SIDE.LEFT, onDesktopDockSideChange, verticalRailHost, teamDiscussionLayout = TEAM_DISCUSSION_LAYOUT.BOTTOM, onTeamDiscussionLayoutChange, teamDiscussionRailHost, idleFlashTokens, sharedSubSessionStates, onOpen, onFocus, onClose, onCloseAllOpen, onRestoreQuickClosed, onOpenMaximized, onMaximize, onRestore, onRestoreThenClose, onRestart, onRenameSubSession, pinnedSubSessionIds, onToggleSubSessionPin, onNew, onViewDiscussions, onViewDiscussion, onViewRepo, onViewCron, cronJobCount = 0, discussions = [], nonDevActiveDiscussions, nonDevStoppingDiscussionIds, nonDevFailedStopDiscussionIds, totalRunningDiscussions = 0, onStopDiscussion, ws, connected, onDiff, onHistory, serverId, quickClosePersistenceScope, subUsages, detectedModels, focusedSubId, collapsed: controlledCollapsed, onCollapsedChange, onVisualOrderChange, quickData, sessions, allSubSessions, p2pSessionLabels, onSubTransportConfigSaved, daemonBadgeState }: Props) {
+export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayoutCapable = true, desktopLayout: requestedDesktopLayout, onDesktopLayoutChange, desktopDockSide = SUBSESSION_DESKTOP_DOCK_SIDE.LEFT, onDesktopDockSideChange, verticalRailHost, teamDiscussionLayout = TEAM_DISCUSSION_LAYOUT.BOTTOM, onTeamDiscussionLayoutChange, teamDiscussionRailHost, idleFlashTokens, sharedSubSessionStates, onOpen, onFocus, onClose, onCloseAllOpen, onRestoreQuickClosed, onOpenMaximized, onMaximize, onRestore, onRestoreThenClose, onRestart, onRenameSubSession, pinnedSubSessionIds, onToggleSubSessionPin, onNew, onViewDiscussions, onViewDiscussion, onViewRepo, onViewCron, cronJobCount = 0, discussions = [], nonDevActiveDiscussions, nonDevStoppingDiscussionIds, nonDevFailedStopDiscussionIds, totalRunningDiscussions = 0, onStopDiscussion, ws, connected, onDiff, onHistory, serverId, quickClosePersistenceScope, subUsages, detectedModels, focusedSubId, collapsed: controlledCollapsed, onCollapsedChange, onVisualOrderChange, quickData, sessions, allSubSessions, p2pSessionLabels, onSubTransportConfigSaved, daemonBadgeState, onSuccessToast, onErrorToast }: Props) {
   const { enabled: nonDeveloperMode } = useNonDeveloperMode();
   const activeDiscussions = useMemo(
     () => (nonDevActiveDiscussions ?? discussions).filter(isBarActiveDiscussion),
@@ -2553,19 +2583,14 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
         </div>
       )}
       {!inlineMobileFooterInToolbar && renderMobileFooterStatus(false)}
-      {showDaemonDetails && stats && (
-        <DaemonStatsModal
-          stats={stats}
-          ws={ws}
-          serverId={serverId}
-          onClose={() => setShowDaemonDetails(false)}
-          t={t}
-        />
-      )}
       {subSessionContextMenu && contextSubSession && (() => {
         const isContextPinned = Boolean(
           pinnedSubSessionIds?.has(contextSubSession.id) || pinnedSubSessionIds?.has(contextSubSession.sessionName),
         );
+        const contextSharedState = sharedSubSessionStates?.get(contextSubSession.id)
+          ?? sharedSubSessionStates?.get(contextSubSession.sessionName);
+        const canCopySendCommand = Boolean(contextSubSession.sessionName?.trim())
+          && canSharedActorManageServer(contextSharedState);
         return createPortal(
           <div
             ref={contextMenuRef}
@@ -2603,6 +2628,27 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
                 </span>
               </button>
             )}
+            {canCopySendCommand && (
+              <button
+                type="button"
+                role="menuitem"
+                class="session-action-menu-item"
+                data-testid="subsession-context-copy-send-command"
+                onClick={() => {
+                  const command = formatImcodesSendCommand(contextSubSession.sessionName);
+                  closeSubSessionContextMenu();
+                  if (!command) return;
+                  copyToClipboard(
+                    command,
+                    () => onSuccessToast?.(t('session.copy_send_command_copied', { command })),
+                    () => onErrorToast?.(t('session.copy_send_command_failed')),
+                  );
+                }}
+              >
+                <SessionActionMenuIcon kind="copy-command" />
+                <span class="session-action-menu-label">{t('session.copy_send_command')}</span>
+              </button>
+            )}
             <button
               type="button"
               role="menuitem"
@@ -2637,6 +2683,15 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
         />
       )}
     </div>
+    {showDaemonDetails && stats && (
+      <DaemonStatsModal
+        stats={stats}
+        ws={ws}
+        serverId={serverId}
+        onClose={() => setShowDaemonDetails(false)}
+        t={t}
+      />
+    )}
     </>
   );
 }

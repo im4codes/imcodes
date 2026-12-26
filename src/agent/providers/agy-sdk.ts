@@ -1,6 +1,7 @@
 import { AgySubagentTracker, stableJson } from '../agy-subagents.js';
 import { AgyCompactionWatermark } from '../agy-compaction-watermark.js';
-import { spawn, type ChildProcess } from 'node:child_process';
+import { type ChildProcess } from 'node:child_process';
+import { spawnWithLinuxOomProtection } from '../../util/linux-oom-score.js';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import readline from 'node:readline';
@@ -684,7 +685,7 @@ export class AgySdkProvider implements TransportProvider {
     if (state.child && !state.child.killed && state.child.exitCode === null) return state.child;
     const { executable, prependArgs } = this.resolveBinary();
     const args = [...prependArgs, ...buildAgyArgs({ conversationId: state.conversationId, model: state.model })];
-    const child = spawn(executable, args, {
+    const child = spawnWithLinuxOomProtection(executable, args, {
       cwd: state.cwd,
       env: this.spawnEnv(state.env, state.mcpEnv),
       stdio: ['pipe', 'pipe', 'pipe'],

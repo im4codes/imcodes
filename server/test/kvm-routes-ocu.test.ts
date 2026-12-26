@@ -29,6 +29,7 @@ const {
   mockResolveOperationalUser,
   mockAdmitMachineAction,
   mockRecordAuthorized,
+  mockStageAuditIntent,
   mockRecordDenial,
   mockUpdateAuditResult,
 } = vi.hoisted(() => ({
@@ -41,8 +42,9 @@ const {
   })),
   mockAdmitMachineAction: vi.fn(),
   mockRecordAuthorized: vi.fn(async () => undefined),
+  mockStageAuditIntent: vi.fn(() => undefined),
   mockRecordDenial: vi.fn(async () => undefined),
-  mockUpdateAuditResult: vi.fn(async () => true),
+  mockUpdateAuditResult: vi.fn(() => true),
 }));
 
 vi.mock('../src/security/authorization.js', async (importOriginal) => {
@@ -76,6 +78,8 @@ vi.mock('../src/security/machine-exec-audit.js', () => ({
   recordMachineActionAuthorized: mockRecordAuthorized,
   recordMachineActionDenial: mockRecordDenial,
   updateMachineExecAuditResult: mockUpdateAuditResult,
+  stageMachineExecAuditIntent: mockStageAuditIntent,
+  settleMachineExecAuditIntent: mockUpdateAuditResult,
 }));
 
 import { createKvmRoutes } from '../src/routes/kvm.js';
@@ -170,7 +174,7 @@ describe('HTTP /api/kvm and headless AIKVM OCU routing', () => {
       expect.objectContaining({ type: KVM_MSG.MSD, action: KVM_MSD_ACTION.MOUNT, image: 'debian.iso', mode: KVM_MSD_DRIVE_MODE.CDROM }),
       3,
     );
-    expect(mockRecordAuthorized).toHaveBeenCalledTimes(1);
+    expect(mockStageAuditIntent).toHaveBeenCalledTimes(1);
 
     // ATX reset succeeds
     const atxRes = await app.request('/api/kvm/atx?serverId=srv-kvm-1', {
@@ -270,5 +274,69 @@ describe('HTTP /api/kvm and headless AIKVM OCU routing', () => {
       expect(await res.json()).toMatchObject({ outcome: 'completed', result: { ok: true, tool: reqBody.tool } });
     }
     expect(dispatcher).toHaveBeenCalledTimes(6);
+  });
+
+  it('settles not_dispatched on pre-dispatch throw and dispatched_no_result on dispatchKvmRequest rejection', async () => {
+    const preDispatchApp = new Hono<{ Bindings: { DB: Database; JWT_SIGNING_KEY: string } }>();
+    preDispatchApp.use('*', async (c, next) => {
+      c.env = { DB: {} as Database, JWT_SIGNING_KEY: 'secret' };
+      await next();
+    });
+    preDispatchApp.route('/api/kvm', createKvmRoutes({
+      getBridge: () => {
+        throw new Error('bridge_lookup_failed');
+      },
+    }));
+    const rPre = await preDispatchApp.request('/api/kvm/atx?serverId=srv-kvm-1', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: KVM_ATX_ACTION.POWER }),
+    });
+    expect(rPre.status).toBe(500);
+    expect(mockUpdateAuditResult).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.any(String),
+      expect.objectContaining({ outcome: 'not_dispatched' }),
+    );
+
+    vi.clearAllMocks();
+    mockResolveAuth.mockResolvedValue({ userId: 'owner-1', role: 'owner' });
+    mockResolveTarget.mockImplementation(async (_db: unknown, ref: string) => ref);
+    mockAdmitMachineAction.mockResolvedValue({
+      ok: true,
+      target: {
+        id: 'srv-kvm-1',
+        access_source: 'owner',
+        controlled_capabilities: [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.ATX],
+      },
+    });
+    const dispatchApp = new Hono<{ Bindings: { DB: Database; JWT_SIGNING_KEY: string } }>();
+    dispatchApp.use('*', async (c, next) => {
+      c.env = { DB: {} as Database, JWT_SIGNING_KEY: 'secret' };
+      await next();
+    });
+    dispatchApp.route('/api/kvm', createKvmRoutes({
+      getBridge: () => ({
+        isDaemonConnected: () => true,
+        daemonConnectionGeneration: () => 1,
+        hasDaemonCapability: () => true,
+        getDaemonControlledCapabilities: () => [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.ATX],
+        getKvmStateSnapshot: () => null,
+        dispatchKvmRequest: vi.fn(async () => {
+          throw new Error('kvm_ws_disconnected');
+        }),
+      }) as never,
+    }));
+    const rDispatch = await dispatchApp.request('/api/kvm/atx?serverId=srv-kvm-1', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: KVM_ATX_ACTION.POWER }),
+    });
+    expect(rDispatch.status).toBe(500);
+    expect(mockUpdateAuditResult).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.any(String),
+      expect.objectContaining({ outcome: 'dispatched_no_result' }),
+    );
   });
 });

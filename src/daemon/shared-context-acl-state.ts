@@ -132,6 +132,18 @@ export function onCrossProcessAclEpochChanged(
       // Ignore listener failure
     }
   };
+  if (process.platform === 'darwin') {
+    // On Darwin, ANY directory fs.watch(dir) triggers libuv uv__fsevents_init() and can block
+    // close() synchronously in FSEventStreamStop(). Synchronous checkDiskChange() already guards
+    // every request with 0ms staleness; keep this background notification via unref'd polling.
+    const pollTimer = setInterval(() => {
+      notifyIfChanged();
+    }, 250);
+    pollTimer.unref?.();
+    return () => {
+      clearInterval(pollTimer);
+    };
+  }
   try {
     watcher = watch(dir, { persistent: false }, () => {
       notifyIfChanged();

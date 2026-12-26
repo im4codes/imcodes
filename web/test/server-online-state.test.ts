@@ -53,6 +53,42 @@ describe('markServerDaemonActivity', () => {
       { id: 'srv-2', name: 'two', status: 'online', lastHeartbeatAt: 200 },
     ]);
   });
+
+  it('returns the original array reference within minIntervalMs for online servers, but promotes offline/null/backward-clock immediately', () => {
+    const online = [
+      { id: 'srv-1', name: 'one', status: 'online', lastHeartbeatAt: 100_000, statusObservedAt: 100_000 },
+    ];
+    expect(markServerLive(online, 'srv-1', 110_000, SERVER_HEARTBEAT_TOUCH_MIN_INTERVAL_MS)).toBe(online);
+    expect(markServerDaemonActivity(online, 'srv-1', 119_999, SERVER_HEARTBEAT_TOUCH_MIN_INTERVAL_MS)).toBe(online);
+
+    const refreshed = markServerDaemonActivity(online, 'srv-1', 120_000, SERVER_HEARTBEAT_TOUCH_MIN_INTERVAL_MS);
+    expect(refreshed).not.toBe(online);
+    expect(refreshed[0]?.lastHeartbeatAt).toBe(120_000);
+
+    const offline = [
+      { id: 'srv-1', name: 'one', status: 'offline', lastHeartbeatAt: 110_000, statusObservedAt: 110_000 },
+    ];
+    const promoted = markServerDaemonActivity(offline, 'srv-1', 111_000, SERVER_HEARTBEAT_TOUCH_MIN_INTERVAL_MS);
+    expect(promoted).not.toBe(offline);
+    expect(promoted[0]).toEqual({
+      id: 'srv-1',
+      name: 'one',
+      status: 'online',
+      lastHeartbeatAt: 111_000,
+      statusObservedAt: 111_000,
+    });
+
+    const fromNull = [
+      { id: 'srv-1', name: 'one', status: 'online', lastHeartbeatAt: null },
+    ];
+    expect(markServerDaemonActivity(fromNull, 'srv-1', 110_000, SERVER_HEARTBEAT_TOUCH_MIN_INTERVAL_MS)[0]?.lastHeartbeatAt).toBe(110_000);
+
+    const backward = markServerDaemonActivity(online, 'srv-1', 90_000, SERVER_HEARTBEAT_TOUCH_MIN_INTERVAL_MS);
+    expect(backward).not.toBe(online);
+    expect(backward[0]?.lastHeartbeatAt).toBe(90_000);
+
+    expect(markServerLive(online, 'missing', 150_000, SERVER_HEARTBEAT_TOUCH_MIN_INTERVAL_MS)).toBe(online);
+  });
 });
 
 describe('touchServerHeartbeat', () => {

@@ -7,6 +7,7 @@ import {
   truncateUtf8ByBytes,
 } from '../shared/cloud-docs.js';
 import {
+  DEFAULT_AGY_CONTEXT_MODEL,
   DEFAULT_MEMORY_BACKUP_CONTEXT_BACKEND,
   DEFAULT_MEMORY_BACKUP_CONTEXT_MODEL,
   DEFAULT_MEMORY_PRIMARY_CONTEXT_MODEL,
@@ -18,6 +19,7 @@ import {
   LEGACY_SHARED_CONTEXT_RUNTIME_BACKENDS,
   SHARED_CONTEXT_RUNTIME_BACKENDS,
   adaptSharedContextRuntimeConfigForSupportedBackends,
+  buildAutoFallbackCompressionTiers,
   defaultSharedContextRuntimeConfig,
   getDefaultSharedContextModelForBackend,
   inferSharedContextRuntimeBackend,
@@ -32,7 +34,7 @@ import {
 } from '../shared/shared-context-runtime-config.js';
 
 describe('shared-context-runtime-config', () => {
-  it('defaults memory compression to Codex gpt-6-luna for both primary and backup, with claude haiku, agy 3.8-flash-low, and opencode big-pickle defaults', () => {
+  it('defaults memory compression to Codex gpt-6-luna for both primary and backup, with claude haiku, agy gemini-4-hydrogen-low, and opencode big-pickle defaults', () => {
     const result = defaultSharedContextRuntimeConfig();
 
     expect(DEFAULT_PRIMARY_CONTEXT_BACKEND).toBe('codex-sdk');
@@ -41,7 +43,7 @@ describe('shared-context-runtime-config', () => {
     expect(DEFAULT_MEMORY_BACKUP_CONTEXT_MODEL).toBe('gpt-6-luna');
     expect(getDefaultSharedContextModelForBackend('claude-code-sdk')).toBe('haiku');
     expect(getDefaultSharedContextModelForBackend('codex-sdk')).toBe('gpt-6-luna');
-    expect(getDefaultSharedContextModelForBackend('agy-sdk')).toBe('gemini-3.8-flash-low');
+    expect(getDefaultSharedContextModelForBackend('agy-sdk')).toBe(DEFAULT_AGY_CONTEXT_MODEL);
     expect(getDefaultSharedContextModelForBackend('opencode-sdk')).toBe('opencode/big-pickle');
     expect(result.primaryContextBackend).toBe('codex-sdk');
     expect(result.primaryContextModel).toBe(DEFAULT_MEMORY_PRIMARY_CONTEXT_MODEL);
@@ -54,7 +56,7 @@ describe('shared-context-runtime-config', () => {
       primaryContextBackend: 'agy-sdk',
     });
     expect(agyResult.primaryContextBackend).toBe('agy-sdk');
-    expect(agyResult.primaryContextModel).toBe('gemini-3.8-flash-low');
+    expect(agyResult.primaryContextModel).toBe(DEFAULT_AGY_CONTEXT_MODEL);
     expect(agyResult.backupContextBackend).toBe(DEFAULT_MEMORY_BACKUP_CONTEXT_BACKEND);
     expect(agyResult.backupContextModel).toBe(DEFAULT_MEMORY_BACKUP_CONTEXT_MODEL);
     expect(agyResult.memoryRecallMinScore).toBe(DEFAULT_MEMORY_RECALL_MIN_SCORE);
@@ -82,7 +84,7 @@ describe('shared-context-runtime-config', () => {
       backupContextModel: 'haiku',
     });
     expect(result.primaryContextBackend).toBe('agy-sdk');
-    expect(result.primaryContextModel).toBe('gemini-3.8-flash-low');
+    expect(result.primaryContextModel).toBe(DEFAULT_AGY_CONTEXT_MODEL);
     expect(result.backupContextBackend).toBe('opencode-sdk');
     expect(result.backupContextModel).toBe('opencode/big-pickle');
   });
@@ -154,7 +156,7 @@ describe('shared-context-runtime-config', () => {
     expect(result.primaryContextBackend).toBe('claude-code-sdk');
     expect(result.primaryContextModel).toBe('sonnet');
     expect(result.backupContextBackend).toBe('agy-sdk');
-    expect(result.backupContextModel).toBe('gemini-3.8-flash-low');
+    expect(result.backupContextModel).toBe(DEFAULT_AGY_CONTEXT_MODEL);
   });
 
   it('fills only missing runtime selections while preserving saved primary values', () => {
@@ -559,8 +561,8 @@ describe('OpenCode provider/model validation and daemon compatibility negotiatio
     expect(mapAgentTypeToSharedContextRuntimeSelection('codex-sdk')).toEqual({ backend: 'codex-sdk', model: 'gpt-6-luna' });
     expect(mapAgentTypeToSharedContextRuntimeSelection('claude-code')).toEqual({ backend: 'claude-code-sdk', model: 'haiku' });
     expect(mapAgentTypeToSharedContextRuntimeSelection('claude-code-sdk')).toEqual({ backend: 'claude-code-sdk', model: 'haiku' });
-    expect(mapAgentTypeToSharedContextRuntimeSelection('agy')).toEqual({ backend: 'agy-sdk', model: 'gemini-3.8-flash-low' });
-    expect(mapAgentTypeToSharedContextRuntimeSelection('agy-sdk')).toEqual({ backend: 'agy-sdk', model: 'gemini-3.8-flash-low' });
+    expect(mapAgentTypeToSharedContextRuntimeSelection('agy')).toEqual({ backend: 'agy-sdk', model: DEFAULT_AGY_CONTEXT_MODEL });
+    expect(mapAgentTypeToSharedContextRuntimeSelection('agy-sdk')).toEqual({ backend: 'agy-sdk', model: DEFAULT_AGY_CONTEXT_MODEL });
     expect(mapAgentTypeToSharedContextRuntimeSelection('opencode')).toEqual({ backend: 'opencode-sdk', model: 'opencode/big-pickle' });
     expect(mapAgentTypeToSharedContextRuntimeSelection('opencode-sdk')).toEqual({ backend: 'opencode-sdk', model: 'opencode/big-pickle' });
     expect(mapAgentTypeToSharedContextRuntimeSelection('openclaw')).toEqual({ backend: 'openclaw', model: 'default' });
@@ -615,7 +617,7 @@ describe('OpenCode provider/model validation and daemon compatibility negotiatio
     })).toMatchObject({
       modelSelectionMode: 'auto',
       primaryContextBackend: 'agy-sdk',
-      primaryContextModel: 'gemini-3.8-flash-low',
+      primaryContextModel: DEFAULT_AGY_CONTEXT_MODEL,
       primaryContextPreset: undefined,
       backupContextBackend: 'opencode-sdk',
       backupContextModel: 'opencode/big-pickle',
@@ -668,6 +670,42 @@ describe('OpenCode provider/model validation and daemon compatibility negotiatio
       sessionAgentType: 'agy-sdk',
       activeSessionAgentTypes: ['codex-sdk'],
     })).toEqual(manualConfig);
+
+    // Cost-first auto priority: when codex-sdk is active or available alongside agy-sdk,
+    // codex-sdk / gpt-6-luna MUST be primary and agy-sdk / DEFAULT_AGY_CONTEXT_MODEL backup.
+    expect(resolveEffectiveSharedContextRuntimeConfig(baseAuto, {
+      sessionAgentType: 'agy-sdk',
+      activeSessionAgentTypes: ['agy-sdk', 'codex-sdk', 'opencode-sdk'],
+    })).toMatchObject({
+      modelSelectionMode: 'auto',
+      primaryContextBackend: 'codex-sdk',
+      primaryContextModel: 'gpt-6-luna',
+      primaryContextPreset: undefined,
+      backupContextBackend: 'agy-sdk',
+      backupContextModel: DEFAULT_AGY_CONTEXT_MODEL,
+      backupContextPreset: undefined,
+    });
+    expect(resolveEffectiveSharedContextRuntimeConfig(baseAuto, {
+      sessionAgentType: 'agy-sdk',
+      activeSessionAgentTypes: ['agy-sdk'],
+      availableBackends: ['codex-sdk', 'opencode-sdk'],
+    })).toMatchObject({
+      modelSelectionMode: 'auto',
+      primaryContextBackend: 'codex-sdk',
+      primaryContextModel: 'gpt-6-luna',
+      backupContextBackend: 'agy-sdk',
+      backupContextModel: DEFAULT_AGY_CONTEXT_MODEL,
+    });
+    expect(buildAutoFallbackCompressionTiers({
+      sessionAgentType: 'agy-sdk',
+      activeSessionAgentTypes: ['agy-sdk', 'opencode-sdk'],
+      availableBackends: ['codex-sdk', 'opencode-sdk', 'claude-code-sdk'],
+    })).toEqual([
+      { backend: 'codex-sdk', model: 'gpt-6-luna', preset: undefined, usedBackup: true },
+      { backend: 'agy-sdk', model: DEFAULT_AGY_CONTEXT_MODEL, preset: undefined, usedBackup: true },
+      { backend: 'opencode-sdk', model: 'opencode/big-pickle', preset: undefined, usedBackup: true },
+      { backend: 'claude-code-sdk', model: 'haiku', preset: undefined, usedBackup: true },
+    ]);
   });
 
   it('supports server-proxy backend and downgrades safely for legacy daemons without server-proxy capability', () => {

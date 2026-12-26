@@ -15,6 +15,46 @@ import { UI_SCALE_EVENT } from '../ui-scale.js';
 
 let iosPasteOverlayInstanceSeq = 0;
 
+const NON_OVERLAY_SUBTREE_SELECTOR =
+  '.daemon-local-clock, .chat-view, .chat-timeline, .tab-bar, .subsession-bar, .session-usage-footer, .sidebar-stats';
+const OVERLAY_CANDIDATE_SELECTOR =
+  '[role="dialog"], [aria-modal], [class*="overlay"], [class*="modal"], [class*="dialog"], [class*="popover"], [class*="menu"], [class*="drawer"], [class*="sheet"], [class*="toast"]';
+const AMBIENT_ANIMATION_RE =
+  /^(?:daemon-clock-tick|tab-busy-marquee|status-|shortcut-btn-|global-task-mode-|scan-sweep|repo-pulse)/;
+const MUTATION_REFRESH_THROTTLE_MS = 150;
+
+function asElement(node: Node | EventTarget | null | undefined): Element | null {
+  if (!node || typeof node !== 'object') return null;
+  if ((node as Node).nodeType === 1) return node as Element;
+  if ((node as Node).parentElement) return (node as Node).parentElement;
+  return null;
+}
+
+function isOverlayElement(node: Node | null | undefined): boolean {
+  const el = asElement(node);
+  if (!el) return false;
+  if (el === document.body || el === document.documentElement) return false;
+  if (typeof el.matches === 'function' && el.matches(OVERLAY_CANDIDATE_SELECTOR)) return true;
+  if (typeof el.closest === 'function' && el.closest(OVERLAY_CANDIDATE_SELECTOR)) return true;
+  return false;
+}
+
+function isOrContainsOverlayCandidate(node: Node | null | undefined): boolean {
+  const el = asElement(node);
+  if (!el) return false;
+  if (el === document.body || el === document.documentElement) return false;
+  if (typeof el.matches === 'function' && el.matches(OVERLAY_CANDIDATE_SELECTOR)) return true;
+  if (typeof el.closest === 'function' && el.closest(OVERLAY_CANDIDATE_SELECTOR)) return true;
+  if (typeof el.querySelector === 'function' && el.querySelector(OVERLAY_CANDIDATE_SELECTOR)) return true;
+  return false;
+}
+
+function isInsideNonOverlaySubtree(node: Node | null | undefined): boolean {
+  const el = asElement(node);
+  if (!el || typeof el.closest !== 'function') return false;
+  return el.closest(NON_OVERLAY_SUBTREE_SELECTOR) !== null;
+}
+
 export type IosPasteOutcome = ClipboardContentResult | { ok: false; reason: 'file_too_large' };
 
 export interface UseIosNativePasteOverlayOptions<TOwnerSnapshot> {
@@ -196,9 +236,16 @@ export function useIosNativePasteOverlay<TOwnerSnapshot>({
     }
 
     let rafId: number | null = null;
+    let throttleTimer: ReturnType<typeof setTimeout> | null = null;
+    let lastKnownVisible: boolean | null = null;
+    let lastSyncAt = 0;
     let pendingIntent: NativePasteSyncIntent | null = null;
     let pendingForce = false;
     const cancelPendingSync = () => {
+      if (throttleTimer !== null) {
+        clearTimeout(throttleTimer);
+        throttleTimer = null;
+      }
       if (rafId !== null) {
         cancelAnimationFrame(rafId);
         rafId = null;
@@ -210,6 +257,7 @@ export function useIosNativePasteOverlay<TOwnerSnapshot>({
 
     const hideNow = () => {
       cancelPendingSync();
+      lastKnownVisible = false;
       nativePasteSeqRef.current += 1;
       syncedSnapshotRef.current = null;
       setOverlayActiveSafe(false);
@@ -218,6 +266,7 @@ export function useIosNativePasteOverlay<TOwnerSnapshot>({
 
     const hideForDocumentHidden = () => {
       cancelPendingSync();
+      lastKnownVisible = false;
       nativePasteSeqRef.current += 1;
       syncedSnapshotRef.current = null;
       setOverlayActiveSafe(false);
@@ -226,6 +275,7 @@ export function useIosNativePasteOverlay<TOwnerSnapshot>({
 
     const onWindowBlur = () => {
       cancelPendingSync();
+      lastKnownVisible = false;
       setOverlayActiveSafe(false);
       void hideIosPasteOverlay(ownerId, { preserveInFlight: true });
     };
@@ -236,6 +286,7 @@ export function useIosNativePasteOverlay<TOwnerSnapshot>({
       rafId = null;
       pendingIntent = null;
       pendingForce = false;
+      lastSyncAt = Date.now();
       const btn = buttonRef.current;
       if (!btn || !mountedRef.current || disabledRef.current) {
         hideNow();
@@ -249,6 +300,7 @@ export function useIosNativePasteOverlay<TOwnerSnapshot>({
         return;
       }
       const check = isElementTopmostForPasteOverlay(btn);
+      lastKnownVisible = check.visible;
       if (!check.visible || !check.rect) {
         hideNow();
         return;
@@ -283,6 +335,10 @@ export function useIosNativePasteOverlay<TOwnerSnapshot>({
     };
 
     const scheduleSync = (intent: NativePasteSyncIntent = 'refresh', force = false) => {
+      if (throttleTimer !== null) {
+        clearTimeout(throttleTimer);
+        throttleTimer = null;
+      }
       if (intent === 'claim' || pendingIntent === null) {
         pendingIntent = intent;
       }
@@ -291,6 +347,22 @@ export function useIosNativePasteOverlay<TOwnerSnapshot>({
       }
       if (rafId !== null) return;
       rafId = requestAnimationFrame(runSync);
+    };
+    const scheduleThrottledMutationRefresh = () => {
+      if (rafId !== null || throttleTimer !== null) return;
+      if (lastKnownVisible === null) {
+        scheduleSync('refresh');
+        return;
+      }
+      const elapsed = Date.now() - lastSyncAt;
+      if (elapsed >= MUTATION_REFRESH_THROTTLE_MS) {
+        scheduleSync('refresh');
+        return;
+      }
+      throttleTimer = setTimeout(() => {
+        throttleTimer = null;
+        scheduleSync('refresh');
+      }, MUTATION_REFRESH_THROTTLE_MS - elapsed);
     };
     const scheduleRefreshSync = () => scheduleSync('refresh');
     const scheduleForceRefreshSync = () => scheduleSync('refresh', true);
@@ -321,12 +393,50 @@ export function useIosNativePasteOverlay<TOwnerSnapshot>({
       ? new MutationObserver((records) => {
           const focusEl = focusTargetRef?.current;
           const btnEl = buttonRef.current;
+          let needsThrottledSync = false;
           for (const rec of records) {
             const target = rec.target;
             if (focusEl && focusEl.contains(target)) continue;
             if (btnEl && (target === btnEl || btnEl.contains(target))) continue;
-            scheduleRefreshSync();
-            return;
+
+            // Immediate sync for attribute changes on ancestors of the paste button (class/style/hidden/aria-hidden)
+            // or any overlay/modal/dialog/popover/sheet/drawer/menu/toast mutation.
+            // Do NOT treat unrelated childList appends on document.body as button-ancestor mutations.
+            const isOverlayAttrToggle = rec.type === 'attributes'
+              && (rec.attributeName === 'role' || rec.attributeName === 'aria-modal' || rec.attributeName === 'open');
+            const touchesBtnAncestor = rec.type === 'attributes' && Boolean(btnEl && target.contains(btnEl));
+            let touchesOverlay = isOverlayAttrToggle || isOverlayElement(target);
+            if (!touchesOverlay && rec.type === 'childList') {
+              for (const node of rec.addedNodes) {
+                if (isOrContainsOverlayCandidate(node) || (btnEl && node.contains(btnEl))) {
+                  touchesOverlay = true;
+                  break;
+                }
+              }
+              if (!touchesOverlay) {
+                for (const node of rec.removedNodes) {
+                  if (isOrContainsOverlayCandidate(node) || (btnEl && node.contains(btnEl))) {
+                    touchesOverlay = true;
+                    break;
+                  }
+                }
+              }
+            }
+            if (touchesBtnAncestor || touchesOverlay) {
+              scheduleRefreshSync();
+              return;
+            }
+
+            // Ignore high-frequency non-overlay content subtrees (clock ticks, chat streaming, tab/subsession bars, stats)
+            if (isInsideNonOverlaySubtree(target)) continue;
+            // Also ignore non-overlay childList insertions/removals straight under document.body/documentElement
+            // (we already inspected every added/removed node above for overlay candidates or button containment).
+            if (rec.type === 'childList' && (target === document.body || target === document.documentElement)) continue;
+
+            needsThrottledSync = true;
+          }
+          if (needsThrottledSync) {
+            scheduleThrottledMutationRefresh();
           }
         })
       : null;
@@ -334,8 +444,18 @@ export function useIosNativePasteOverlay<TOwnerSnapshot>({
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ['class', 'style', 'hidden', 'aria-hidden', 'aria-modal'],
+      attributeFilter: ['class', 'style', 'hidden', 'aria-hidden', 'aria-modal', 'role', 'open'],
     });
+
+    const onMotionEnd = (event: Event) => {
+      const animName = (event as AnimationEvent).animationName;
+      if (typeof animName === 'string' && AMBIENT_ANIMATION_RE.test(animName)) return;
+      const targetEl = asElement(event.target);
+      if (targetEl && isInsideNonOverlaySubtree(targetEl) && !isOrContainsOverlayCandidate(targetEl)) {
+        return;
+      }
+      scheduleRefreshSync();
+    };
 
     const focusEl = focusTargetRef?.current;
     focusEl?.addEventListener('focusin', scheduleClaimSync);
@@ -348,8 +468,8 @@ export function useIosNativePasteOverlay<TOwnerSnapshot>({
     window.addEventListener('imcodes:native-host', scheduleRefreshSync);
     window.addEventListener(UI_SCALE_EVENT, scheduleRefreshSync);
     document.addEventListener('visibilitychange', onVisibilityChange);
-    document.addEventListener('transitionend', scheduleRefreshSync, true);
-    document.addEventListener('animationend', scheduleRefreshSync, true);
+    document.addEventListener('transitionend', onMotionEnd, true);
+    document.addEventListener('animationend', onMotionEnd, true);
     window.visualViewport?.addEventListener('resize', scheduleRefreshSync);
     window.visualViewport?.addEventListener('scroll', scheduleRefreshSync);
 
@@ -369,8 +489,8 @@ export function useIosNativePasteOverlay<TOwnerSnapshot>({
       window.removeEventListener('imcodes:native-host', scheduleRefreshSync);
       window.removeEventListener(UI_SCALE_EVENT, scheduleRefreshSync);
       document.removeEventListener('visibilitychange', onVisibilityChange);
-      document.removeEventListener('transitionend', scheduleRefreshSync, true);
-      document.removeEventListener('animationend', scheduleRefreshSync, true);
+      document.removeEventListener('transitionend', onMotionEnd, true);
+      document.removeEventListener('animationend', onMotionEnd, true);
       window.visualViewport?.removeEventListener('resize', scheduleRefreshSync);
       window.visualViewport?.removeEventListener('scroll', scheduleRefreshSync);
       nativePasteSeqRef.current += 1;

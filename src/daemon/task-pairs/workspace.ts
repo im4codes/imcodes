@@ -27,7 +27,6 @@
  */
 import { execFileOffMainCallback as execFile } from '../../util/exec-helper.js';
 import { cp, lstat, mkdir, readFile, readdir, realpath, rm, rmdir, stat, writeFile } from 'node:fs/promises';
-import { rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { findProcessesInsidePaths } from '../worktrees-migration.js';
@@ -36,10 +35,19 @@ import {
   TASK_PAIR_WORKS_DIR,
   TASK_PAIR_WORKS_ROOT_ENV,
   TASK_PAIR_WORKTREE_PREFIX,
+  sameTaskPairCommit,
+  taskPairCanSkipUnpushedOnCleanup,
+  taskPairWorkspaceIsUnapplied,
   type TaskPairNonGitInfo,
   type TaskPairState,
   type TaskPairWorkspaceKind,
 } from '../../../shared/task-pair.js';
+import {
+  hasOnlyStrippableHeavySymlinks,
+  removeEmptySessionParentDir,
+  removeTree,
+  stripHeavyIgnoredDirs,
+} from './workspace-hygiene.js';
 import { isSessionBusy } from './pool.js';
 import { resolveSupervisionAssignmentWorktree, resolveSupervisionWorktreesRoot } from '../supervision-worktree-inspector.js';
 import { initProjectRepo, isImcodesInitRepo, nonGitRootRefusal } from './git-init.js';
@@ -48,30 +56,36 @@ import { ensureSupervisionAssignmentWorktree, GIT_PROBE_TIMEOUT_MS } from '../su
 import {
   countTaskPairCommitsNotInAnyBranch,
   inspectSupervisionGitWorktree,
+  readGitHeadSha,
   removeRegisteredGitWorktree,
+  verifyWorktreeCleanAtHead,
   type SupervisionWorktreeGitInspection,
   type SupervisionWorktreeMetadata,
   type TaskPairBranchPatchCache,
 } from '../supervision-worktree-gc.js';
 import { imcodesStateDir } from '../../util/imcodes-state-dir.js';
+import {
+  isGitAncestor,
+  isGitWorkTreeAt as isGitWorkTree,
+  probeGitWorkTree,
+  resolveDependencyBase,
+  resolveGitCommit as resolveCommit,
+  type DependencyBaseGitDeps,
+  type DependencyPairLike,
+} from './dependency-base.js';
+import type { TaskPairDependencySource } from '../../../shared/task-pair-suspension.js';
+import { getTaskPairStore } from './store.js';
 
-const COMMIT_SHA_RE = /^[0-9a-f]{40}$/;
+export interface TaskPairDependencyUpdate {
+  base?: string;
+  sources: TaskPairDependencySource[];
+}
 
 export function gitBranch(repoPath: string): Promise<string | undefined> {
   return new Promise((resolve) => execFile('git', ['-C', repoPath, 'symbolic-ref', '--short', '-q', 'HEAD'], { timeout: GIT_PROBE_TIMEOUT_MS }, (error, stdout) => {
     const value = String(stdout ?? '').trim();
     resolve(!error && value ? value : undefined);
   }));
-}
-
-/** Resolve `ref` to a full commit sha inside `repoRoot`, or undefined if it does not exist. */
-function resolveCommit(repoRoot: string, ref: string): Promise<string | undefined> {
-  return new Promise((resolvePromise) => {
-    execFile('git', ['-C', repoRoot, 'rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`], { timeout: GIT_PROBE_TIMEOUT_MS }, (error, stdout) => {
-      const value = String(stdout ?? '').trim().toLowerCase();
-      resolvePromise(!error && COMMIT_SHA_RE.test(value) ? value : undefined);
-    });
-  });
 }
 
 /** Best-effort: attach a freshly-created detached worktree to an existing local branch. */
@@ -97,49 +111,164 @@ function pruneStaleWorktreeRegistration(projectRoot: string, worktreePath: strin
   });
 }
 
-export type TaskPairWorkspaceRevisionSource = 'branch' | 'lastHead' | 'materialHead' | 'base' | 'default' | 'directory' | 'clone';
+export type TaskPairWorkspaceRevisionSource = 'branch' | 'lastHead' | 'materialHead' | 'base' | 'requestedBase' | 'dependencyBase' | 'default' | 'directory' | 'clone';
 
-interface ResolvedWorkspaceRevision {
-  revision: string;
-  source: TaskPairWorkspaceRevisionSource;
-  branch?: string;
-}
+type WorkspaceRevisionLookup =
+  | {
+    ok: true;
+    revision: string;
+    /** Incremental diff/GC base when rebuilding an existing worktree at a newer head. */
+    incrementalBase?: string;
+    source: TaskPairWorkspaceRevisionSource;
+    branch?: string;
+    /** Freshly re-verified dependency base/sources from live upstream state. */
+    dependencyUpdate?: TaskPairDependencyUpdate;
+  }
+  | {
+    ok: false;
+    reason: 'empty_repo' | 'base_missing' | 'dependency_conflict';
+    detail: string;
+  };
 
 /**
  * Where a rebuilt (or freshly provisioned) workspace's worktree starts from,
  * first that resolves: the pair's own existing branch (re-attached, not
  * detached, so further commits continue its history), then the most
  * recently observed head, then the material relay's head, then the
- * recorded/dispatched base, then the project's default branch (its own
- * current HEAD). A fresh pair has no `workspace` yet, so branch/lastHead are
- * simply skipped -- the same order still applies.
+ * recorded/dispatched base, then an explicit `pair_create.baseCommit`, then
+ * live re-verification of resolved dependency sources (or `resolvedDependencyBase`),
+ * then the project's default branch (its own current HEAD).
+ *
+ * When rebuilding from `branch`, `lastHead`, or `materialHead`, `incrementalBase`
+ * preserves the original base so `workspace.base` and GC `metadata.baseRevision`
+ * never collapse to the downstream head. Missing explicit/dependency bases fail
+ * closed instead of silently falling back to `HEAD`.
  */
 async function resolveWorkspaceRebuildRevision(
+  project: string,
   projectRoot: string,
   pair: TaskPairState,
-): Promise<ResolvedWorkspaceRevision | undefined> {
+  gitDeps?: DependencyBaseGitDeps,
+): Promise<WorkspaceRevisionLookup> {
+  const existingBaseRef = pair.workspace?.base
+    ?? pair.material?.base
+    ?? pair.requestedBaseCommit
+    ?? pair.scheduling?.resolvedDependencyBase;
+  const resolveExistingBase = async (): Promise<string | undefined> => {
+    if (!existingBaseRef) return undefined;
+    return (await resolveCommit(projectRoot, existingBaseRef)) ?? existingBaseRef;
+  };
+
   const branch = pair.workspace?.branch;
   if (branch) {
     const revision = await resolveCommit(projectRoot, `refs/heads/${branch}`);
-    if (revision) return { revision, source: 'branch', branch };
+    if (revision) {
+      return { ok: true, revision, incrementalBase: await resolveExistingBase(), source: 'branch', branch };
+    }
   }
   const lastHead = pair.workspace?.lastHead;
   if (lastHead) {
     const revision = await resolveCommit(projectRoot, lastHead);
-    if (revision) return { revision, source: 'lastHead' };
+    if (revision) {
+      return { ok: true, revision, incrementalBase: await resolveExistingBase(), source: 'lastHead' };
+    }
   }
   const materialHead = pair.material?.head;
   if (materialHead) {
     const revision = await resolveCommit(projectRoot, materialHead);
-    if (revision) return { revision, source: 'materialHead' };
+    if (revision) {
+      return { ok: true, revision, incrementalBase: await resolveExistingBase(), source: 'materialHead' };
+    }
   }
   const base = pair.workspace?.base ?? pair.material?.base;
   if (base) {
     const revision = await resolveCommit(projectRoot, base);
-    if (revision) return { revision, source: 'base' };
+    if (revision) return { ok: true, revision, source: 'base' };
+  }
+  if (pair.requestedBaseCommit) {
+    const revision = await resolveCommit(projectRoot, pair.requestedBaseCommit);
+    if (!revision) {
+      return {
+        ok: false,
+        reason: 'base_missing',
+        detail: `requested baseCommit "${pair.requestedBaseCommit}" is missing or invalid in ${projectRoot}; refusing to fall back silently to HEAD`,
+      };
+    }
+    return { ok: true, revision, source: 'requestedBase' };
+  }
+  const recordedSources = pair.scheduling?.resolvedDependencySources ?? [];
+  const recordedDepBase = pair.scheduling?.resolvedDependencyBase;
+  if (recordedSources.length > 0) {
+    const store = getTaskPairStore();
+    const liveDeps: DependencyPairLike[] = recordedSources.map((src) => {
+      const live = store.getPair(project, src.taskId);
+      if (live) return live;
+      return {
+        state: {
+          taskId: src.taskId,
+          ...(src.title ? { title: src.title } : {}),
+          workspace: src.worktree
+            ? { kind: 'worktree', path: src.worktree, ...(src.head ? { lastHead: src.head } : {}), createdAt: 0, status: 'ended' }
+            : undefined,
+          material: src.head ? { head: src.head, at: 0 } : undefined,
+          integrationDismissedAt: src.dismissed ? 1 : undefined,
+        },
+      };
+    });
+    const rechecked = await resolveDependencyBase({
+      projectRoot,
+      deps: liveDeps,
+      requireSingleBase: true,
+      gitDeps,
+    });
+    if (!rechecked.ok) {
+      return {
+        ok: false,
+        reason: 'dependency_conflict',
+        detail: rechecked.detail,
+      };
+    }
+    const dependencyUpdate: TaskPairDependencyUpdate = {
+      ...(rechecked.base ? { base: rechecked.base } : {}),
+      sources: rechecked.sources,
+    };
+    if (rechecked.base) {
+      return { ok: true, revision: rechecked.base, source: 'dependencyBase', dependencyUpdate };
+    }
+    const revision = await resolveCommit(projectRoot, 'HEAD');
+    return revision
+      ? { ok: true, revision, source: 'default', dependencyUpdate }
+      : { ok: false, reason: 'empty_repo', detail: 'repository has no commits' };
+  }
+  if (recordedDepBase) {
+    const revision = await resolveCommit(projectRoot, recordedDepBase);
+    if (!revision) {
+      return {
+        ok: false,
+        reason: 'base_missing',
+        detail: `resolved dependency base "${recordedDepBase}" is missing from ${projectRoot}; refusing to fall back silently to HEAD`,
+      };
+    }
+    const integrated = await isGitAncestor(projectRoot, revision, 'HEAD');
+    if (integrated === undefined) {
+      return {
+        ok: false,
+        reason: 'dependency_conflict',
+        detail: `could not verify whether resolved dependency base "${recordedDepBase}" is an ancestor of HEAD in ${projectRoot}`,
+      };
+    }
+    if (integrated) {
+      const headRevision = await resolveCommit(projectRoot, 'HEAD');
+      return headRevision
+        ? { ok: true, revision: headRevision, source: 'default', dependencyUpdate: { sources: [] } }
+        : { ok: false, reason: 'empty_repo', detail: 'repository has no commits' };
+    }
+    return { ok: true, revision, source: 'dependencyBase', dependencyUpdate: { base: revision, sources: [] } };
   }
   const revision = await resolveCommit(projectRoot, 'HEAD');
-  return revision ? { revision, source: 'default' } : undefined;
+  return revision
+    ? { ok: true, revision, source: 'default' }
+    : { ok: false, reason: 'empty_repo', detail: 'repository has no commits' };
 }
 
 
@@ -172,15 +301,17 @@ export type TaskPairWorkspaceProvision =
     workingDir?: string;
     /** For Brain, once: the project was turned into a local repository. */
     brainNotice?: string;
+    /** Freshly re-verified dependency base/sources to persist alongside the new workspace. */
+    dependencyUpdate?: TaskPairDependencyUpdate;
   }
-  | { ok: false; detail: string };
+  | { ok: false; detail: string; dependencyBlocked?: boolean };
 
 export type TaskPairWorkspaceRelease =
   | { action: 'removed' }
   | { action: 'absent' }
   /** The pair changed while release was in flight; nothing was removed. */
   | { action: 'skipped' }
-  | { action: 'kept'; reason: 'dirty' | 'untracked' | 'unpushed' | 'locked' | 'unreadable' | 'unapplied' };
+  | { action: 'kept'; reason: 'dirty' | 'untracked' | 'unpushed' | 'locked' | 'unreadable' | 'unapplied' | 'active_process' };
 
 export type TaskPairOutputCopy =
   | { ok: true; dest: string }
@@ -212,6 +343,10 @@ export interface TaskPairWorkspaceDeps {
   isBusy?: (sessionName: string) => boolean;
   /** Rehome: does any live process have its working directory inside `path`? */
   hasProcessInside?: (path: string) => Promise<boolean>;
+  /** Optional override for the 3-state git worktree probe (used by tests). */
+  probeGitWorkTree?: (repoRoot: string) => Promise<'git' | 'not_git' | 'error'>;
+  /** Release: override current time (tests checking cancelled grace window). */
+  now?: number;
   /** Release: decide exactly as a real release would (same checks, same answer) but remove nothing; `removed` then means "would be removed". */
   dryRun?: boolean;
 }
@@ -242,16 +377,22 @@ function defaultProjectRoot(pair: TaskPairState): string | undefined {
 }
 
 /** The project directory of a pair: where kept deliverables go. */
-export function taskPairProjectRoot(pair: TaskPairState, deps: TaskPairWorkspaceDeps = testDeps ?? {}): string | undefined {
-  return (deps.projectRootOf ?? defaultProjectRoot)(pair);
+/**
+ * True when a queued, not-yet-dispatched worktree still needs live dependency/base
+ * re-verification (either marked `pendingDispatchReverify`, or its recorded base
+ * no longer matches the pair's `requestedBaseCommit` / `resolvedDependencyBase`).
+ */
+export function queuedWorktreeNeedsBaseReverify(pair: TaskPairState): boolean {
+  if (pair.status !== 'queued' || pair.workspace?.kind !== 'worktree' || pair.workspace.status !== 'active') return false;
+  if (pair.workspace.pendingDispatchReverify === true) return true;
+  if (pair.requestedBaseCommit && (!pair.workspace.base || !sameTaskPairCommit(pair.workspace.base, pair.requestedBaseCommit))) return true;
+  const depBase = pair.scheduling?.resolvedDependencyBase;
+  if (depBase && (!pair.workspace.base || !sameTaskPairCommit(pair.workspace.base, depBase))) return true;
+  return false;
 }
 
-function isGitWorkTree(root: string): Promise<boolean> {
-  return new Promise((resolvePromise) => {
-    execFile('git', ['-C', root, 'rev-parse', '--is-inside-work-tree'], { timeout: GIT_PROBE_TIMEOUT_MS, windowsHide: true }, (error, stdout) => {
-      resolvePromise(!error && String(stdout ?? '').trim() === 'true');
-    });
-  });
+export function taskPairProjectRoot(pair: TaskPairState, deps: TaskPairWorkspaceDeps = testDeps ?? {}): string | undefined {
+  return (deps.projectRootOf ?? defaultProjectRoot)(pair);
 }
 
 async function provisionTaskDir(project: string, pair: TaskPairState, env?: NodeJS.ProcessEnv): Promise<TaskPairWorkspaceProvision> {
@@ -343,7 +484,29 @@ export async function provisionTaskPairWorkspace(
       ? { ...scratch, nonGit: pair.workspace.nonGit, workingDir: pair.workspace.nonGit.projectRoot }
       : { ...scratch, nonGit: pair.workspace.nonGit };
   }
-  const alreadyGit = await isGitWorkTree(projectRoot);
+  const isPendingReverify = queuedWorktreeNeedsBaseReverify(pair);
+  const requiresGitBase = Boolean(
+    isPendingReverify
+    || pair.requestedBaseCommit
+    || pair.scheduling?.resolvedDependencyBase
+    || pair.scheduling?.resolvedDependencySources?.some((src) => !src.dismissed && (src.worktree || src.head)),
+  );
+  const gitProbe = await (deps.probeGitWorkTree ?? probeGitWorkTree)(projectRoot);
+  if (gitProbe === 'error' && requiresGitBase) {
+    return {
+      ok: false,
+      detail: `could not probe git repository state in ${projectRoot}; refusing to fall back to a non-git workspace or bypass baseCommit/dependency verification`,
+      dependencyBlocked: true,
+    };
+  }
+  if (gitProbe === 'not_git' && pair.requestedBaseCommit) {
+    return {
+      ok: false,
+      detail: `project directory is not a git repository: ${projectRoot}; cannot satisfy requested baseCommit "${pair.requestedBaseCommit}"`,
+      dependencyBlocked: true,
+    };
+  }
+  const alreadyGit = gitProbe === 'git';
   if (!alreadyGit) {
     // A container (home directory, volume root, a directory holding other projects) is never made a repo, cloned or edited in place.
     const others = deps.otherProjectDirs ?? listSessions().map((record) => record.projectDir).filter((dir): dir is string => Boolean(dir));
@@ -374,21 +537,118 @@ export async function provisionTaskPairWorkspace(
     }
   }
   const assignmentId = taskPairWorktreeName(pair.taskId);
-  const resolved = await resolveWorkspaceRebuildRevision(projectRoot, pair);
-  // A git repo without a commit has nothing to branch from: a task directory still works.
-  if (!resolved) return provisionTaskDir(project, pair, deps.env);
+  const revisionPair: TaskPairState = isPendingReverify
+    ? { ...pair, workspace: undefined, material: undefined }
+    : pair;
+  const resolved = await resolveWorkspaceRebuildRevision(
+    project,
+    projectRoot,
+    revisionPair,
+    deps.probeGitWorkTree ? { probeGitWorkTree: deps.probeGitWorkTree } : undefined,
+  );
+  if (!resolved.ok) {
+    // Only a git repo with zero commits falls back to a task directory; missing
+    // explicit/dependency bases and dependency conflicts MUST fail closed.
+    if (resolved.reason === 'empty_repo') return provisionTaskDir(project, pair, deps.env);
+    return { ok: false, detail: resolved.detail, dependencyBlocked: true };
+  }
   const repoPath = resolveSupervisionAssignmentWorktree({ sessionName: pair.executor, assignmentId, env: deps.env });
+  // For an undelivered worktree created before a pause or dependency change,
+  // either reuse it in place (clean and already at the newly verified base) or
+  // safely remove and recreate it (clean, unlocked, zero extra commits). Never
+  // discard local edits, untracked files, or commits.
+  if (isPendingReverify && pair.workspace) {
+    const existingWt = pair.workspace.path;
+    const existingPresent = await lstat(existingWt).catch(() => undefined);
+    if (existingPresent) {
+      const inspection = deps.inspectGit
+        ? await deps.inspectGit(existingWt)
+        : await inspectSupervisionGitWorktree(existingWt, {
+          cache: deps.branchPatchCache,
+          skipRemoteCheck: true,
+        });
+      if (!inspection.ok || inspection.locked || inspection.dirty || inspection.untracked) {
+        return {
+          ok: false,
+          detail: `pending worktree ${existingWt} has local changes, is locked, or is unreadable; refusing to replace it for updated base ${resolved.revision}`,
+          dependencyBlocked: true,
+        };
+      }
+      const existingHead = await resolveCommit(existingWt, 'HEAD');
+      const existingBase = pair.workspace.base ? await resolveCommit(projectRoot, pair.workspace.base) : undefined;
+      // If the daemon crashed or SQLite lagged behind a completed replacement on
+      // disk, trust an ownership-matched metadata.baseRevision written by the
+      // daemon itself without weakening protection against real local commits.
+      let metadataBase: string | undefined;
+      if (existingHead && (!existingBase || existingHead !== existingBase)) {
+        const rawMeta = await readFile(join(dirname(existingWt), 'metadata.json'), 'utf8').catch(() => undefined);
+        if (rawMeta) {
+          try {
+            const parsed = JSON.parse(rawMeta) as Partial<SupervisionWorktreeMetadata>;
+            if (
+              parsed.taskId === pair.taskId
+              && parsed.assignmentId === assignmentId
+              && parsed.repoPath === existingWt
+              && typeof parsed.baseRevision === 'string'
+              && parsed.baseRevision.trim()
+            ) {
+              metadataBase = await resolveCommit(projectRoot, parsed.baseRevision);
+            }
+          } catch {
+            metadataBase = undefined;
+          }
+        }
+      }
+      const matchesRecordedBase = Boolean(
+        existingHead && ((existingBase && existingHead === existingBase) || (metadataBase && existingHead === metadataBase)),
+      );
+      if (existingWt === repoPath && existingHead === resolved.revision && matchesRecordedBase) {
+        const branch = await gitBranch(existingWt);
+        return {
+          ok: true,
+          kind: 'worktree',
+          path: existingWt,
+          base: resolved.revision,
+          source: resolved.source,
+          ...(branch ? { branch } : {}),
+          ...(nonGit ? { nonGit } : {}),
+          ...(brainNotice ? { brainNotice } : {}),
+          ...(resolved.dependencyUpdate ? { dependencyUpdate: resolved.dependencyUpdate } : {}),
+        };
+      }
+      if (!matchesRecordedBase) {
+        return {
+          ok: false,
+          detail: `pending worktree ${existingWt} has commits beyond its original base; refusing to replace it for updated base ${resolved.revision}`,
+          dependencyBlocked: true,
+        };
+      }
+      if (!(await removeRegisteredGitWorktree(inspection, existingWt))) {
+        return {
+          ok: false,
+          detail: `could not safely remove stale pending worktree ${existingWt} before re-provisioning at ${resolved.revision}`,
+          dependencyBlocked: true,
+        };
+      }
+      await rm(dirname(existingWt), { recursive: true, force: true }).catch(() => undefined);
+    } else {
+      await pruneStaleWorktreeRegistration(projectRoot, existingWt);
+    }
+  }
   if (!(await lstat(repoPath).catch(() => undefined))) await pruneStaleWorktreeRegistration(projectRoot, repoPath);
   const result = await ensureSupervisionAssignmentWorktree({
     projectRoot, sessionName: pair.executor, assignmentId, baseRevision: resolved.revision, worktreePath: repoPath, env: deps.env,
   });
   if (!result.ok) return { ok: false, detail: `${result.reason}: ${result.detail}` };
+  // Preserve the original incremental base when rebuilding an existing worktree
+  // from its own branch or latest head so diffs and GC never collapse to HEAD..HEAD.
+  const baseRevision = resolved.incrementalBase ?? result.baseRevision;
   // Registration with the worktree GC: the same metadata legacy worktrees carry.
   const metadata: SupervisionWorktreeMetadata = {
     taskId: pair.taskId,
     assignmentId,
     sessionName: pair.executor,
-    baseRevision: result.baseRevision,
+    baseRevision,
     repoPath: result.worktreePath,
     createdAt: new Date().toISOString(),
   };
@@ -401,8 +661,9 @@ export async function provisionTaskPairWorkspace(
   if (resolved.source === 'branch' && resolved.branch) await checkoutExistingBranch(result.worktreePath, resolved.branch);
   const branch = await gitBranch(result.worktreePath);
   return {
-    ok: true, kind: 'worktree', path: result.worktreePath, base: result.baseRevision, source: resolved.source, ...(branch ? { branch } : {}),
+    ok: true, kind: 'worktree', path: result.worktreePath, base: baseRevision, source: resolved.source, ...(branch ? { branch } : {}),
     ...(nonGit ? { nonGit } : {}), ...(brainNotice ? { brainNotice } : {}),
+    ...(resolved.dependencyUpdate ? { dependencyUpdate: resolved.dependencyUpdate } : {}),
   };
 }
 
@@ -434,6 +695,19 @@ export async function describeKeptTaskPairWorkspace(
 }
 
 /**
+ * Unified final mutable-state gate: checks active processes FIRST (async), then re-checks
+ * current ownership / `beforeRemove` so a reopen occurring during the process scan always wins.
+ */
+async function checkFinalMutableGate(
+  targetPath: string,
+  deps: TaskPairWorkspaceDeps,
+): Promise<'ok' | 'skipped' | 'active_process'> {
+  if (await (deps.hasProcessInside ?? defaultHasProcessInside)(targetPath)) return 'active_process';
+  if (!(await removalAllowed(deps))) return 'skipped';
+  return 'ok';
+}
+
+/**
  * Remove the pair's workspace (its retention elapsed). A task directory always
  * goes; a worktree is kept while that would lose work.
  */
@@ -445,39 +719,59 @@ export async function releaseTaskPairWorkspace(
   if (!workspace) return { action: 'absent' };
   // A finished non-git pair whose work never reached the project (merge refused, copy-back conflicted or failed, not run yet)
   // is kept: this workspace is the only place the work is.
-  const landed = ['applied', 'noop', 'undone'].includes(workspace.nonGit?.applyBack?.status ?? '');
-  if ((workspace.nonGit?.mode === 'git_init' || workspace.nonGit?.mode === 'cow') && pair.status === 'done' && !landed) return { action: 'kept', reason: 'unapplied' };
+  if (taskPairWorkspaceIsUnapplied(pair)) return { action: 'kept', reason: 'unapplied' };
   if (workspace.kind === 'dir') {
-    const allowed = allowWorkspaceRemoval(deps);
-    if (typeof allowed === 'boolean' ? !allowed : !(await allowed)) return { action: 'skipped' };
+    const gate = await checkFinalMutableGate(workspace.path, deps);
+    if (gate === 'active_process') return { action: 'kept', reason: 'active_process' };
+    if (gate === 'skipped') return { action: 'skipped' };
     if (deps.dryRun) return { action: 'removed' };
-    // A plain task directory has no git bookkeeping to settle.  Delete it
-    // synchronously after the ownership check so a reopen cannot interleave
-    // between the check and the filesystem mutation.
-    rmSync(workspace.path, { recursive: true, force: true });
+    await removeTree(workspace.path);
     return { action: 'removed' };
   }
   const repoPath = workspace.path;
   const assignmentRoot = dirname(repoPath);
-  const repoStat = await lstat(repoPath).catch(() => undefined);
+  let repoStat: Awaited<ReturnType<typeof lstat>> | undefined;
+  try {
+    repoStat = await lstat(repoPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error;
+  }
   if (!repoStat) {
-    if (!deps.dryRun) await rm(assignmentRoot, { recursive: true, force: true });
+    const gate = await checkFinalMutableGate(assignmentRoot, deps);
+    if (gate === 'active_process') return { action: 'kept', reason: 'active_process' };
+    if (gate === 'skipped') return { action: 'skipped' };
+    if (!deps.dryRun) {
+      await removeTree(assignmentRoot);
+      await removeEmptySessionParentDir(assignmentRoot);
+    }
     return { action: 'removed' };
   }
-  const inspection = deps.inspectGit
-    ? await deps.inspectGit(repoPath)
-    : await inspectSupervisionGitWorktree(repoPath, {
+  const inspectOnce = () => deps.inspectGit
+    ? deps.inspectGit(repoPath)
+    : inspectSupervisionGitWorktree(repoPath, {
       cache: deps.branchPatchCache,
       skipRemoteCheck: true,
     });
+  let inspection = await inspectOnce();
   if (!inspection.ok) return { action: 'kept', reason: 'unreadable' };
   if (inspection.locked) return { action: 'kept', reason: 'locked' };
   if (inspection.dirty) return { action: 'kept', reason: 'dirty' };
-  if (inspection.untracked) return { action: 'kept', reason: 'untracked' };
+  let hasOnlySymlinks = false;
+  let keepPaths: string[] = [];
+  if (inspection.untracked) {
+    const output = pair.output?.path;
+    keepPaths = output ? [isAbsolute(output) ? output : resolve(repoPath, output)] : [];
+    const symlinkCheck = await hasOnlyStrippableHeavySymlinks(repoPath, { keepPaths });
+    if (!symlinkCheck?.allStrippable || symlinkCheck.paths.length === 0) {
+      return { action: 'kept', reason: 'untracked' };
+    }
+    hasOnlySymlinks = true;
+  }
   // Commits the executor made that Brain has not integrated into any branch
   // would be lost. A cherry-picked equivalent in any branch is safe to remove.
   // A repo IM.codes made has no dev/origin: the pair's commits stay reachable on their branch after the worktree goes, and a
   // finished pair was merged into the project (or kept above), so only uncommitted work (checked before) is at risk.
+  const verifiedHead = await readGitHeadSha(repoPath);
   const notInAnyBranch = workspace.nonGit?.mode === 'git_init'
     ? 0
     : workspace.base
@@ -491,11 +785,46 @@ export async function releaseTaskPairWorkspace(
             : countTaskPairCommitsNotInAnyBranch(repoPath, workspace.base, deps.branchPatchCache ? { cache: deps.branchPatchCache } : undefined)
       )
       : undefined;
-  if (notInAnyBranch === undefined || notInAnyBranch > 0) return { action: 'kept', reason: 'unpushed' };
-  if (!(await removalAllowed(deps))) return { action: 'skipped' };
+  if (notInAnyBranch === undefined || notInAnyBranch > 0) {
+    const skipUnpushed = taskPairCanSkipUnpushedOnCleanup(pair, deps.now ?? Date.now());
+    if (!skipUnpushed) return { action: 'kept', reason: 'unpushed' };
+  }
+  const initialGate = await checkFinalMutableGate(repoPath, deps);
+  if (initialGate === 'active_process') return { action: 'kept', reason: 'active_process' };
+  if (initialGate === 'skipped') return { action: 'skipped' };
   if (deps.dryRun) return { action: 'removed' };
-  if (!(await removeRegisteredGitWorktree(inspection, repoPath))) return { action: 'kept', reason: 'unreadable' };
-  await rm(assignmentRoot, { recursive: true, force: true });
+  if (hasOnlySymlinks) {
+    const lastGate: { value: 'ok' | 'skipped' | 'active_process' } = { value: 'ok' };
+    const stripResult = await stripHeavyIgnoredDirs(repoPath, {
+      keepPaths,
+      stillEligible: async () => {
+        lastGate.value = await checkFinalMutableGate(repoPath, deps);
+        return lastGate.value === 'ok';
+      },
+    });
+    if (stripResult.aborted) {
+      return lastGate.value === 'active_process' ? { action: 'kept', reason: 'active_process' } : { action: 'skipped' };
+    }
+    if (!stripResult.ok || stripResult.skipped.some((entry) => entry.reason === 'error' || entry.reason === 'type_changed' || entry.reason === 'tracked' || entry.reason === 'not_ignored')) {
+      return { action: 'kept', reason: 'untracked' };
+    }
+  }
+  // Shared pre-delete Git cleanliness + HEAD check immediately before non-force worktree removal.
+  const gitCheck = await verifyWorktreeCleanAtHead(repoPath, verifiedHead, inspectOnce, { allowUnregistered: inspection.registered === false });
+  if (!gitCheck.ok) {
+    if (gitCheck.reason === 'dirty') return { action: 'kept', reason: 'dirty' };
+    if (gitCheck.reason === 'untracked') return { action: 'kept', reason: 'untracked' };
+    if (gitCheck.reason === 'locked') return { action: 'kept', reason: 'locked' };
+    if (gitCheck.reason === 'head_changed') return { action: 'kept', reason: 'unpushed' };
+    return { action: 'kept', reason: 'unreadable' };
+  }
+  inspection = gitCheck.inspection;
+  const finalGate = await checkFinalMutableGate(repoPath, deps);
+  if (finalGate === 'active_process') return { action: 'kept', reason: 'active_process' };
+  if (finalGate === 'skipped') return { action: 'skipped' };
+  if (!(await removeRegisteredGitWorktree(inspection, repoPath, { force: false }))) return { action: 'kept', reason: 'unreadable' };
+  await removeTree(assignmentRoot);
+  await removeEmptySessionParentDir(assignmentRoot);
   return { action: 'removed' };
 }
 

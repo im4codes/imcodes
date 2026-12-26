@@ -1848,3 +1848,192 @@ describe('OfficePreview fallback document transitions', () => {
     }
   });
 });
+
+describe('OfficePreview — ONLYOFFICE 10.0 mobile PDF toolbarNoTabs sanitization', () => {
+  afterEach(async () => {
+    cleanup();
+    const { resetOnlyOfficePrewarm } = await import('../../src/onlyoffice-preload.js');
+    resetOnlyOfficePrewarm({ clearScriptCache: true, removeDomNodes: true });
+    delete (window as unknown as { DocsAPI?: unknown }).DocsAPI;
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it.each([
+    {
+      label: 'legacy server PDF with document.fileType only (no top-level documentType)',
+      path: '/team/report.pdf',
+      mimeType: 'application/pdf',
+      topLevel: {},
+      rawConfig: {
+        type: 'desktop',
+        document: {
+          fileType: 'pdf',
+          key: 'pdf_key_1',
+          title: 'report.pdf',
+          url: 'https://im.example.com/api/onlyoffice/file/pdf_tok_1',
+          permissions: { edit: false, download: true, print: true, copy: true, review: false, comment: false },
+        },
+        editorConfig: {
+          mode: 'view',
+          callbackUrl: 'https://im.example.com/api/onlyoffice/callback/pdf_tok_1',
+          lang: 'en',
+          user: { id: 'u1', name: 'Alice' },
+          customization: {
+            forcesave: true,
+            compactHeader: true,
+            compactToolbar: true,
+            toolbarNoTabs: true,
+            hideRightMenu: true,
+          },
+        },
+        token: 'jwt_pdf_keep_1',
+      },
+      expectToolbarNoTabs: undefined,
+    },
+    {
+      label: 'legacy server PDF with uppercase top-level documentType only',
+      path: '/team/report-upper.pdf',
+      mimeType: 'application/pdf',
+      topLevel: {},
+      rawConfig: {
+        type: 'desktop',
+        documentType: 'PDF',
+        document: {
+          fileType: '',
+          key: 'pdf_key_2',
+          title: 'report-upper.pdf',
+          url: 'https://im.example.com/api/onlyoffice/file/pdf_tok_2',
+          permissions: { edit: false, download: true, print: true, copy: true, review: false, comment: false },
+        },
+        editorConfig: {
+          mode: 'view',
+          callbackUrl: 'https://im.example.com/api/onlyoffice/callback/pdf_tok_2',
+          lang: 'en',
+          user: { id: 'u1', name: 'Alice' },
+          customization: {
+            forcesave: true,
+            compactToolbar: true,
+            toolbarNoTabs: true,
+            toolbarHideFileName: true,
+          },
+        },
+        token: 'jwt_pdf_keep_2',
+      },
+      expectToolbarNoTabs: undefined,
+    },
+    {
+      label: 'legacy server PDF relying on top-level response fileType fallback',
+      path: '/team/report-fallback.pdf',
+      mimeType: 'application/pdf',
+      topLevel: { fileType: 'PDF' },
+      rawConfig: {
+        type: 'desktop',
+        document: {
+          key: 'pdf_key_3',
+          title: 'report-fallback.pdf',
+          url: 'https://im.example.com/api/onlyoffice/file/pdf_tok_3',
+          permissions: { edit: false, download: true, print: true, copy: true, review: false, comment: false },
+        },
+        editorConfig: {
+          mode: 'view',
+          callbackUrl: 'https://im.example.com/api/onlyoffice/callback/pdf_tok_3',
+          lang: 'en',
+          user: { id: 'u1', name: 'Alice' },
+          customization: {
+            forcesave: true,
+            compactToolbar: true,
+            toolbarNoTabs: true,
+          },
+        },
+        token: 'jwt_pdf_keep_3',
+      },
+      expectToolbarNoTabs: undefined,
+    },
+    {
+      label: 'non-PDF docx retains toolbarNoTabs: true unchanged',
+      path: '/team/spec.docx',
+      mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      topLevel: { fileType: 'docx', documentType: 'word' },
+      rawConfig: {
+        type: 'desktop',
+        documentType: 'word',
+        document: {
+          fileType: 'docx',
+          key: 'docx_key_1',
+          title: 'spec.docx',
+          url: 'https://im.example.com/api/onlyoffice/file/docx_tok_1',
+          permissions: { edit: false, download: true, print: true, copy: true, review: false, comment: false },
+        },
+        editorConfig: {
+          mode: 'view',
+          callbackUrl: 'https://im.example.com/api/onlyoffice/callback/docx_tok_1',
+          lang: 'en',
+          user: { id: 'u1', name: 'Alice' },
+          customization: {
+            forcesave: true,
+            compactToolbar: true,
+            toolbarNoTabs: true,
+            hideRightMenu: true,
+          },
+        },
+        token: 'jwt_docx_keep_1',
+      },
+      expectToolbarNoTabs: true,
+    },
+  ])('handles $label', async ({ path, mimeType, topLevel, rawConfig, expectToolbarNoTabs }) => {
+    const docEditorSpy = vi.fn().mockImplementation(() => ({ destroyEditor: vi.fn() }));
+    installOnlyOfficeScriptLoadMock(docEditorSpy);
+    const originalSnapshot = structuredClone(rawConfig);
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input).includes('/onlyoffice/config')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              enabled: true,
+              role: 'viewer',
+              allowDownload: true,
+              mode: 'view',
+              publicUrl: 'https://im.example.com/onlyoffice',
+              scriptUrl: 'https://im.example.com/onlyoffice/web-apps/apps/api/documents/api.js',
+              ...topLevel,
+              config: rawConfig,
+            }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          arrayBuffer: async () => new Uint8Array([0, 0]).buffer,
+        };
+      }),
+    );
+
+    const { default: OfficePreview } = await import('../../src/components/OfficePreview.js');
+    render(
+      <OfficePreview
+        path={path}
+        mimeType={mimeType}
+        serverId="srv-1"
+      />,
+    );
+
+    await waitFor(() => expect(docEditorSpy).toHaveBeenCalledTimes(1));
+    const passedConfig = docEditorSpy.mock.calls[0]?.[1] as {
+      token?: string;
+      editorConfig?: { customization?: Record<string, unknown> };
+    };
+    expect(passedConfig.token).toBe(rawConfig.token);
+    expect(passedConfig.editorConfig?.customization?.toolbarNoTabs).toBe(expectToolbarNoTabs);
+    if (expectToolbarNoTabs === undefined) {
+      expect('toolbarNoTabs' in (passedConfig.editorConfig?.customization ?? {})).toBe(false);
+    }
+    expect(passedConfig.editorConfig?.customization?.compactToolbar).toBe(true);
+    // Input rawConfig must never be mutated in place
+    expect(rawConfig).toEqual(originalSnapshot);
+  });
+});

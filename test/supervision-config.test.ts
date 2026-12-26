@@ -8,6 +8,7 @@ import {
 import { PROVIDER_ERROR_CODES } from '../src/agent/transport-provider.js';
 import { CODEX_MODEL_IDS, DEFAULT_CODEX_AUTOMATION_MODEL } from '../src/shared/models/options.js';
 import { DEFAULT_PRIMARY_CONTEXT_MODEL } from '../shared/context-model-defaults.js';
+import { DEFAULT_AGY_CONTEXT_MODEL } from '../shared/shared-context-runtime-config.js';
 import { PEER_AUDIT_PROMPT_VERSION } from '../shared/peer-audit.js';
 import {
   buildSupervisionExecutionCapabilityId,
@@ -181,7 +182,7 @@ describe('supervision config helpers', () => {
     });
 
     expect(config.backend).toBe('agy-sdk');
-    expect(config.model).toBe('gemini-3.8-flash-low');
+    expect(config.model).toBe(DEFAULT_AGY_CONTEXT_MODEL);
     expect(config.timeoutMs).toBe(SUPERVISION_MIN_TIMEOUT_MS);
     expect(config.promptVersion).toBe('custom_prompt_v1');
   });

@@ -2623,6 +2623,16 @@ pub async fn async_main_with_extension(args: Vec<String>, ext: Arc<dyn EdgeExten
         tokio::task::spawn_blocking(|| {
             let _ = service::systemd_transient_scope_config();
         });
+        let keepalive_cfg = cfg.clone();
+        let keepalive_exe = current_exe.clone();
+        let keepalive_shutdown = shutdown_rx.clone();
+        tokio::task::spawn_blocking(move || {
+            service::reconcile_service_keepalive_on_startup_after_upgrade(
+                &keepalive_cfg,
+                &keepalive_exe,
+                keepalive_shutdown,
+            );
+        });
     }
 
     let cred_shared = Arc::new(tokio::sync::Mutex::new(cred.clone()));

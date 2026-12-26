@@ -82,7 +82,7 @@ name: remote-host-tools
 description: Run local or remote host-bound CLIs and desktop/GUI browser tools (ego-browser, agent-browser, playwright-cli, xcodebuild/xcrun, Windows/macOS tools) across managed IM.codes machines.
 category: automation
 ${BUILTIN_SKILL_MARKER_KEY}: ${BUILTIN_SKILL_NAMES.REMOTE_HOST_TOOLS}
-${BUILTIN_SKILL_VERSION_KEY}: "2"
+${BUILTIN_SKILL_VERSION_KEY}: "3"
 ---
 # Remote Host Tools
 
@@ -115,7 +115,21 @@ Use this specification whenever a task depends on a host-bound CLI, OS-specific 
 
 - Use \`fetch_file_from_machine\` (passing the canonical \`nodeId\` from \`name\`) to pull screenshots, logs, traces, or generated artifacts from the remote machine back to the local workspace.
 
-## 4. Safety, Authorization & Post-Approval Automation
+## 4. Zero-Token CLI & Scripting SDKs (Scripts / cron \`preCheck\`)
+
+For deterministic, repeatable, or scheduled remote automation (0 LLM tokens when no \`triggerOn\` rule matches; requires Host CLI Control \`cli_control_enabled\` or an unshared owner host plus target \`execEnabled\`), use the local CLI (\`imcodes\` or \`$IMCODES_BIN\`) or the auto-injected SDKs:
+
+- **5-command CLI suite**:
+  - \`imcodes machines [--offline] [--json]\` — list controllable nodes and canonical \`nodeId\`s.
+  - \`imcodes exec <nodeId> [--shell <shell>] [--timeout <ms>] [--json] (--stdin | -- <cmd>)\` — run Session 0 / SYSTEM commands (exit codes: \`0\` ok, remote exit code, \`124\` timeout, \`125\` indeterminate, \`1\` error). Also supports \`--list-workloads\`, \`--stop <workload>\`, \`--stop-all\`.
+  - \`imcodes file send <nodeId> <sourcePath> [--home <dir>] [--json]\` & \`imcodes file fetch <nodeId> <remotePath> <destinationPath> [--overwrite] [--home <dir>] [--json]\` — direct P2P or relay transfer.
+  - \`imcodes port-forward open <targetNode> <targetPort> [--listen-port <port>] [--listen-node <node>] [--target-host <host>] [--ttl <seconds>] [--transport <mode>] [--label <text>] [--json]\`, \`list [--node <node>] [--json]\`, \`close [<tunnelId> | --all [--node <node>]] [--json]\`.
+  - \`imcodes rcu <nodeId> <tool> [--args <json> | --args-file <path>] [--timeout <ms>] [--json]\` (alias: \`imcodes computer-use\`), including \`shell_session1 (--stdin | -- <cmd>)\` for active desktop sessions and \`imcodes rcu docs [topic]\`.
+- **Auto-injected SDKs in cron \`preCheck\` (zero install)**:
+  - **Python 3.10+** (\`PYTHONPATH\` / \`$IMCODES_PYTHON_SDK\`): \`from imcodes import Imcodes\` — supports \`machines()\`, \`exec(...)\`, \`exec_many(...)\` (parallel), \`exec_list(...)\`, \`exec_stop(...)\`, \`file_send(...)\`, \`file_fetch(...)\`, \`port_forward_open/list/close(...)\`, \`with im.port_forward(...) as tunnel:\` (auto-cleanup), \`rcu(...)\`, \`rcu_shell_session1(...)\`, \`cloud_docs(...)\`, and \`send(...)\`.
+  - **TypeScript / JavaScript** (\`imcodes/sdk\` / \`$IMCODES_TS_SDK\`): \`createImcodesClient()\` / \`ImcodesClient\` — supports \`machines()\`, \`exec(...)\`, \`execMany(...)\`, \`execList(...)\`, \`execStop(...)\`, \`fileSend(...)\`, \`fileFetch(...)\`, \`portForwardOpen/List/Close(...)\`, \`withPortForward(...)\`, \`rcu(...)\`, \`rcuShellSession1(...)\`, \`cloudDocs(...)\`, and \`send(...)\`.
+
+## 5. Safety, Authorization & Post-Approval Automation
 
 - **Before user approval**: **Never** silently download or install closed-source / third-party desktop installers (DMG, EXE, MSI, PKG) or trigger unexpected UAC / macOS Gatekeeper / TCC permission prompts. If a required desktop host app or CLI is missing, ask the user for authorization first.
 - **After user approval**: Do **not** stop at handing the user manual setup instructions—automate the rest end-to-end (downloading/running the installer with silent/unattended CLI flags when available, or completing normal wizard and onboarding GUI steps via \`shell_session1\` plus OCU \`computer_use_call\` mouse/keyboard actions).
@@ -158,7 +172,7 @@ First-party IM.codes bridge for driving a real, logged-in desktop browser via \`
 export const DEFAULT_BUILTIN_SKILLS: readonly BuiltinSkillDefinition[] = [
   {
     name: BUILTIN_SKILL_NAMES.REMOTE_HOST_TOOLS,
-    version: 2,
+    version: 3,
     markdown: REMOTE_HOST_TOOLS_MARKDOWN,
   },
   {

@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import {
   DELIVERABLE_ERRORS,
   DELIVERABLE_FILTER_CATEGORIES,
+  DELIVERABLE_FILTER_CATEGORY_LIST,
   DELIVERABLE_LIMITS,
   DELIVERABLE_SCOPES,
   DELIVERABLE_SOURCES,
@@ -9,6 +10,8 @@ import {
   computeDeliverableSingleDedupKey,
   deliverableItemIdentityKey,
   escapeLikePattern,
+  isDeliverableMediaCategory,
+  type DeliverableCategoryCounts,
   type DeliverableCounts,
   type DeliverableFilterCategory,
   type DeliverableItem,
@@ -350,47 +353,38 @@ export async function listDeliverables(
     throw new Error(DELIVERABLE_ERRORS.SCOPE_REQUIRED);
   }
 
-  const where: string[] = ['d.user_id = $1'];
-  const values: unknown[] = [params.userId];
-  const push = (val: unknown): string => {
-    values.push(val);
-    return `$${values.length}`;
+  const baseWhere: string[] = ['d.user_id = $1'];
+  const baseValues: unknown[] = [params.userId];
+  const pushBase = (val: unknown): string => {
+    baseValues.push(val);
+    return `$${baseValues.length}`;
   };
 
   if (params.restrictServerId) {
-    where.push(`d.server_id = ${push(params.restrictServerId)}`);
+    baseWhere.push(`d.server_id = ${pushBase(params.restrictServerId)}`);
   }
   if (params.restrictSessionName) {
-    where.push(`d.session_name = ${push(params.restrictSessionName)}`);
+    baseWhere.push(`d.session_name = ${pushBase(params.restrictSessionName)}`);
   }
 
   if (scope === DELIVERABLE_SCOPES.SERVER && effectiveServerId) {
-    if (!params.restrictServerId) where.push(`d.server_id = ${push(effectiveServerId)}`);
+    if (!params.restrictServerId) baseWhere.push(`d.server_id = ${pushBase(effectiveServerId)}`);
   } else if (scope === DELIVERABLE_SCOPES.PROJECT && params.projectDir) {
-    if (effectiveServerId && !params.restrictServerId) where.push(`d.server_id = ${push(effectiveServerId)}`);
-    where.push(`d.project_dir = ${push(params.projectDir)}`);
+    if (effectiveServerId && !params.restrictServerId) baseWhere.push(`d.server_id = ${pushBase(effectiveServerId)}`);
+    baseWhere.push(`d.project_dir = ${pushBase(params.projectDir)}`);
   } else if (scope === DELIVERABLE_SCOPES.SESSION && effectiveSessionName) {
-    if (effectiveServerId && !params.restrictServerId) where.push(`d.server_id = ${push(effectiveServerId)}`);
-    if (!params.restrictSessionName) where.push(`d.session_name = ${push(effectiveSessionName)}`);
+    if (effectiveServerId && !params.restrictServerId) baseWhere.push(`d.server_id = ${pushBase(effectiveServerId)}`);
+    if (!params.restrictSessionName) baseWhere.push(`d.session_name = ${pushBase(effectiveSessionName)}`);
   }
 
   if (params.pinnedOnly) {
-    where.push('d.pinned = TRUE');
-  }
-
-  if (params.category && params.category !== DELIVERABLE_FILTER_CATEGORIES.ALL) {
-    if (params.category === DELIVERABLE_FILTER_CATEGORIES.BUNDLE) {
-      where.push('(SELECT COUNT(*) FROM deliverable_items di WHERE di.deliverable_id = d.id) > 1');
-    } else {
-      const catParam = push(params.category);
-      where.push(`EXISTS (SELECT 1 FROM deliverable_items di WHERE di.deliverable_id = d.id AND di.media_category = ${catParam})`);
-    }
+    baseWhere.push('d.pinned = TRUE');
   }
 
   const trimmedQuery = params.query?.trim() ?? '';
   if (trimmedQuery) {
-    const patternParam = push(`%${escapeLikePattern(trimmedQuery)}%`);
-    where.push(`(
+    const patternParam = pushBase(`%${escapeLikePattern(trimmedQuery)}%`);
+    baseWhere.push(`(
       d.title ILIKE ${patternParam} ESCAPE '\\'
       OR d.summary ILIKE ${patternParam} ESCAPE '\\'
       OR deliverable_tags_match_ilike(d.tags_json, ${patternParam})
@@ -406,6 +400,23 @@ export async function listDeliverables(
           )
       )
     )`);
+  }
+
+  const baseWhereSql = baseWhere.join(' AND ');
+  const where: string[] = [...baseWhere];
+  const values: unknown[] = [...baseValues];
+  const push = (val: unknown): string => {
+    values.push(val);
+    return `$${values.length}`;
+  };
+
+  if (params.category && params.category !== DELIVERABLE_FILTER_CATEGORIES.ALL) {
+    if (params.category === DELIVERABLE_FILTER_CATEGORIES.BUNDLE) {
+      where.push('(SELECT COUNT(*) FROM deliverable_items di WHERE di.deliverable_id = d.id) > 1');
+    } else {
+      const catParam = push(params.category);
+      where.push(`EXISTS (SELECT 1 FROM deliverable_items di WHERE di.deliverable_id = d.id AND di.media_category = ${catParam})`);
+    }
   }
 
   const whereSql = where.join(' AND ');
@@ -453,9 +464,55 @@ export async function listDeliverables(
       WHERE ${countWhere.join(' AND ')}
     `, countValues);
 
+    const categoryCountsRow = await snap.queryOne<{
+      total_count: number | string;
+      bundle_count: number | string;
+      media_counts: Record<string, number | string> | null;
+    }>(`
+      WITH filtered AS (
+        SELECT d.id
+        FROM deliverables d
+        WHERE ${baseWhereSql}
+      ),
+      item_counts AS (
+        SELECT di.deliverable_id, COUNT(*)::int AS cnt
+        FROM deliverable_items di
+        INNER JOIN filtered f ON f.id = di.deliverable_id
+        GROUP BY di.deliverable_id
+      ),
+      media_counts AS (
+        SELECT di.media_category, COUNT(DISTINCT di.deliverable_id)::int AS cnt
+        FROM deliverable_items di
+        INNER JOIN filtered f ON f.id = di.deliverable_id
+        GROUP BY di.media_category
+      )
+      SELECT
+        (SELECT COUNT(*)::int FROM filtered) AS total_count,
+        (SELECT COUNT(*)::int FROM item_counts WHERE cnt > 1) AS bundle_count,
+        COALESCE(
+          (SELECT json_object_agg(media_category, cnt) FROM media_counts),
+          '{}'::json
+        ) AS media_counts
+    `, baseValues);
+
+    const byCategory: DeliverableCategoryCounts = {};
+    for (const cat of DELIVERABLE_FILTER_CATEGORY_LIST) {
+      byCategory[cat] = 0;
+    }
+    byCategory[DELIVERABLE_FILTER_CATEGORIES.ALL] = Number(categoryCountsRow?.total_count ?? 0);
+    byCategory[DELIVERABLE_FILTER_CATEGORIES.BUNDLE] = Number(categoryCountsRow?.bundle_count ?? 0);
+    if (categoryCountsRow?.media_counts && typeof categoryCountsRow.media_counts === 'object') {
+      for (const [key, rawCount] of Object.entries(categoryCountsRow.media_counts)) {
+        if (!isDeliverableMediaCategory(key)) continue;
+        const n = Number(rawCount);
+        byCategory[key] = Number.isFinite(n) && n >= 0 ? Math.trunc(n) : 0;
+      }
+    }
+
     const counts: DeliverableCounts = {
       total: Number(countsRow?.total ?? 0),
       pinned: Number(countsRow?.pinned ?? 0),
+      byCategory,
     };
 
     if (effectiveSessionName) {
@@ -567,9 +624,14 @@ export async function recordDeliverable(
       const nextSummary = input.summary !== undefined ? input.summary : existing.summary;
       const nextTagsJson = input.tags !== undefined ? JSON.stringify(input.tags) : existing.tags_json;
       const nextPinned = input.pinned !== undefined ? input.pinned : Boolean(existing.pinned);
-      const nextPinnedAt = input.pinned !== undefined
-        ? (input.pinned ? (existing.pinned ? toNullableNumber(existing.pinned_at) ?? now : now) : null)
-        : toNullableNumber(existing.pinned_at);
+      const hasItemUpdate = Boolean(input.items && input.items.length > 0);
+      const nextPinnedAt = nextPinned
+        ? (hasItemUpdate
+          ? now
+          : (input.pinned !== undefined
+            ? (existing.pinned ? toNullableNumber(existing.pinned_at) ?? now : now)
+            : toNullableNumber(existing.pinned_at)))
+        : null;
       const nextServerId = input.serverId !== undefined ? (input.serverId ?? null) : existing.server_id;
       const nextSessionName = input.sessionName !== undefined ? (input.sessionName ?? null) : existing.session_name;
       const nextProjectName = input.projectName !== undefined ? (input.projectName ?? null) : existing.project_name;

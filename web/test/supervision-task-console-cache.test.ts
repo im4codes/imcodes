@@ -4,11 +4,15 @@ import { SUPERVISION_TASK_STATUS_CONTRACT_VERSION } from '@shared/supervision-co
 import { SUPERVISION_TASK_CONSOLE_SCHEMA_VERSION } from '@shared/supervision-task-console.js';
 import {
   MAX_CACHED_AUTHORITIES,
+  MAX_PERSISTED_CACHE_CHARS,
+  SUPERVISION_TASK_CONSOLE_CACHE_PERSIST_DEBOUNCE_MS,
   SUPERVISION_TASK_CONSOLE_CACHE_STORAGE_KEY,
   clearAllSupervisionTaskConsoleCaches,
   clearSupervisionTaskConsoleCache,
   clearSupervisionTaskConsoleCacheForUser,
+  flushSupervisionTaskConsoleCachePersist,
   readSupervisionTaskConsoleCache,
+  scheduleSupervisionTaskConsoleCacheWrite,
   writeSupervisionTaskConsoleCache,
   type SupervisionTaskConsoleAuthority,
 } from '../src/supervision-task-console-cache.js';
@@ -76,6 +80,12 @@ function makeSnapshotState(
     assignments: {},
     pools: [],
   };
+}
+
+function spyLocalStorageMethod(method: 'setItem' | 'removeItem') {
+  const proto = Object.getPrototypeOf(window.localStorage) as Partial<Storage> | null;
+  const target = (proto && typeof proto[method] === 'function' ? proto : window.localStorage) as Storage;
+  return vi.spyOn(target, method);
 }
 
 describe('supervision-task-console-cache', () => {
@@ -167,7 +177,7 @@ describe('supervision-task-console-cache', () => {
   });
 
   it('survives localStorage quota errors without throwing or breaking in-memory reads', () => {
-    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+    const setItemSpy = spyLocalStorageMethod('setItem').mockImplementation(() => {
       throw new DOMException('QuotaExceededError', 'QuotaExceededError');
     });
     const auth = makeAuthority(1);
@@ -241,7 +251,7 @@ describe('supervision-task-console-cache', () => {
     writeSupervisionTaskConsoleCache(authB, makeSnapshotState(authB, 'tb', 'User B Task'));
 
     // Case 1: only Storage.setItem throws QuotaExceededError (getItem/removeItem work)
-    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+    const setItemSpy = spyLocalStorageMethod('setItem').mockImplementation(() => {
       throw new DOMException('QuotaExceededError', 'QuotaExceededError');
     });
     clearSupervisionTaskConsoleCacheForUser('user-a');
@@ -255,10 +265,10 @@ describe('supervision-task-console-cache', () => {
     expect(readSupervisionTaskConsoleCache(authA1)?.tasks.ta1?.title).toBe('User A1 Fresh');
 
     // Case 2: BOTH setItem AND removeItem throw during clear
-    const setItemFail = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+    const setItemFail = spyLocalStorageMethod('setItem').mockImplementation(() => {
       throw new DOMException('QuotaExceededError', 'QuotaExceededError');
     });
-    const removeItemFail = vi.spyOn(Storage.prototype, 'removeItem').mockImplementation(() => {
+    const removeItemFail = spyLocalStorageMethod('removeItem').mockImplementation(() => {
       throw new DOMException('SecurityError', 'SecurityError');
     });
     clearSupervisionTaskConsoleCache(authA1);
@@ -334,5 +344,92 @@ describe('supervision-task-console-cache', () => {
     } finally {
       restoreStorage();
     }
+  });
+
+  it('coalesces scheduled writes into a single localStorage write while keeping memory reads fresh, flushing on hide, and cancelling on clear', () => {
+    vi.useFakeTimers();
+    try {
+      const setItemSpy = spyLocalStorageMethod('setItem');
+      const auth = makeAuthority(31, { userId: 'user-debounce', projectName: 'proj-debounce' });
+
+      scheduleSupervisionTaskConsoleCacheWrite(auth, makeSnapshotState(auth, 't1', 'First'), 1500);
+      scheduleSupervisionTaskConsoleCacheWrite(auth, makeSnapshotState(auth, 't2', 'Second'), 1500);
+      scheduleSupervisionTaskConsoleCacheWrite(auth, makeSnapshotState(auth, 't3', 'Third'), 1500);
+
+      // No synchronous localStorage churn during the burst, while in-memory read is immediately fresh.
+      expect(setItemSpy).not.toHaveBeenCalled();
+      expect(readSupervisionTaskConsoleCache(auth)?.tasks.t3?.title).toBe('Third');
+
+      vi.advanceTimersByTime(1500);
+      expect(setItemSpy).toHaveBeenCalledTimes(1);
+      expect(window.localStorage.getItem(SUPERVISION_TASK_CONSOLE_CACHE_STORAGE_KEY)).toContain('Third');
+
+      // Explicit flush / pagehide / visibilitychange=hidden persist immediately.
+      setItemSpy.mockClear();
+      scheduleSupervisionTaskConsoleCacheWrite(auth, makeSnapshotState(auth, 't4', 'HiddenFlush'), SUPERVISION_TASK_CONSOLE_CACHE_PERSIST_DEBOUNCE_MS);
+      expect(setItemSpy).not.toHaveBeenCalled();
+      window.dispatchEvent(new Event('pagehide'));
+      expect(setItemSpy).toHaveBeenCalledTimes(1);
+      expect(window.localStorage.getItem(SUPERVISION_TASK_CONSOLE_CACHE_STORAGE_KEY)).toContain('HiddenFlush');
+
+      setItemSpy.mockClear();
+      scheduleSupervisionTaskConsoleCacheWrite(auth, makeSnapshotState(auth, 't5', 'ExplicitFlush'), 1500);
+      flushSupervisionTaskConsoleCachePersist();
+      expect(setItemSpy).toHaveBeenCalledTimes(1);
+
+      // Clear MUST cancel any pending debounced write so cleared data never resurrects.
+      setItemSpy.mockClear();
+      scheduleSupervisionTaskConsoleCacheWrite(auth, makeSnapshotState(auth, 't6', 'MustNotResurrect'), 1500);
+      clearSupervisionTaskConsoleCache(auth);
+      vi.advanceTimersByTime(2000);
+      expect(readSupervisionTaskConsoleCache(auth)).toBeNull();
+      expect(window.localStorage.getItem(SUPERVISION_TASK_CONSOLE_CACHE_STORAGE_KEY)).toBeNull();
+
+      scheduleSupervisionTaskConsoleCacheWrite(auth, makeSnapshotState(auth, 't7', 'UserClear'), 1500);
+      clearSupervisionTaskConsoleCacheForUser('user-debounce');
+      vi.advanceTimersByTime(2000);
+      expect(readSupervisionTaskConsoleCache(auth)).toBeNull();
+
+      scheduleSupervisionTaskConsoleCacheWrite(auth, makeSnapshotState(auth, 't8', 'AllClear'), 1500);
+      clearAllSupervisionTaskConsoleCaches();
+      vi.advanceTimersByTime(2000);
+      expect(readSupervisionTaskConsoleCache(auth)).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('caps persisted localStorage size to MAX_PERSISTED_CACHE_CHARS while keeping newest entries and tolerating an oversized single entry', () => {
+    let now = 10_000;
+    vi.spyOn(Date, 'now').mockImplementation(() => {
+      now += 10;
+      return now;
+    });
+
+    // Write 10 projections (~40 KB each = ~400 KB > 256 KB).
+    const bigTitle = 'X'.repeat(40_000);
+    for (let i = 0; i < 10; i += 1) {
+      const auth = makeAuthority(i);
+      writeSupervisionTaskConsoleCache(auth, makeSnapshotState(auth, `big-${i}`, bigTitle));
+    }
+
+    const raw = window.localStorage.getItem(SUPERVISION_TASK_CONSOLE_CACHE_STORAGE_KEY);
+    expect(raw).not.toBeNull();
+    expect(raw!.length).toBeLessThanOrEqual(MAX_PERSISTED_CACHE_CHARS);
+    const parsed = JSON.parse(raw!) as Array<{ authority: SupervisionTaskConsoleAuthority }>;
+    expect(parsed.length).toBeGreaterThan(0);
+    expect(parsed.length).toBeLessThan(10);
+    // Most recent entry (9) must be preserved in persisted JSON, oldest (0) dropped from storage.
+    const persistedServers = parsed.map((e) => e.authority.serverId);
+    expect(persistedServers).toContain('srv-9');
+    expect(persistedServers).not.toContain('srv-0');
+    // Oldest entry remains alive in memory during the current session.
+    expect(readSupervisionTaskConsoleCache(makeAuthority(0))?.tasks['big-0']).toBeTruthy();
+
+    // A single entry exceeding MAX_PERSISTED_CACHE_CHARS must not loop, must purge stale blob, and must stay in memory.
+    const giantAuth = makeAuthority(99);
+    writeSupervisionTaskConsoleCache(giantAuth, makeSnapshotState(giantAuth, 'giant', 'G'.repeat(MAX_PERSISTED_CACHE_CHARS + 1024)));
+    expect(window.localStorage.getItem(SUPERVISION_TASK_CONSOLE_CACHE_STORAGE_KEY)).toBeNull();
+    expect(readSupervisionTaskConsoleCache(giantAuth)?.tasks['giant']).toBeTruthy();
   });
 });

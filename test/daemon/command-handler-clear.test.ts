@@ -82,6 +82,7 @@ vi.mock('../../src/daemon/supervision-broker.js', () => ({ supervisionBroker: { 
 vi.mock('../../src/daemon/supervision-automation.js', () => ({ supervisionAutomation: { init: vi.fn(), setServerLink: vi.fn(), cancelSession: vi.fn(), cancelForUserStop: vi.fn(), queueTaskIntent: vi.fn(), updateQueuedTaskIntent: vi.fn(), removeQueuedTaskIntent: vi.fn(), registerTaskIntent: vi.fn(), applySnapshotUpdate: vi.fn() } }));
 
 import { handleWebCommand, handoffSessionConversation, clearTransportConversation, stopSessionNow } from '../../src/daemon/command-handler.js';
+import { PROVIDER_CANCEL_ORIGINS } from '../../src/agent/transport-provider.js';
 
 const flushAsync = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 

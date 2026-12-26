@@ -4038,7 +4038,12 @@ describe('AIKVM target OS detection and system-aligned keyboard mapping', () => 
     cleanup();
   });
 
-  it('mounts RemoteDesktopMacSpaceSwitcher only for macOS presented controllable sessions and dispatches Ctrl+Left/Right chords', async () => {
+  it('mounts RemoteDesktopMacSpaceSwitcher in mobile stage overlay only for macOS presented controllable sessions and dispatches Ctrl+Left/Right chords', async () => {
+    const prevUa = Object.getOwnPropertyDescriptor(navigator, 'userAgent');
+    Object.defineProperty(navigator, 'userAgent', {
+      configurable: true,
+      value: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1',
+    });
     const baseSnapshot: KvmSnapshot = {
       connectionState: 'connected',
       streamState: KVM_STREAM_STATE.STREAMING,
@@ -4116,7 +4121,11 @@ describe('AIKVM target OS detection and system-aligned keyboard mapping', () => 
     try {
       await waitFor(() => expect(rendered.queryByTestId('remote-desktop-macos-space-switcher')).toBeTruthy());
       const switcher = rendered.getByTestId('remote-desktop-macos-space-switcher');
+      expect(switcher.getAttribute('data-placement')).toBe('overlay');
+      expect(switcher.classList.contains('is-toolbar')).toBe(false);
       expect(switcher.classList.contains('is-elevated')).toBe(false);
+      expect(switcher.closest('.remote-desktop-stage')).toBeTruthy();
+      expect(switcher.closest('.remote-desktop-toolbar')).toBeNull();
 
       const prevBtn = switcher.querySelector('[data-space-direction="prev"]') as HTMLButtonElement;
       const nextBtn = switcher.querySelector('[data-space-direction="next"]') as HTMLButtonElement;
@@ -4178,6 +4187,141 @@ describe('AIKVM target OS detection and system-aligned keyboard mapping', () => 
       await waitFor(() => expect(rendered.queryByTestId('remote-desktop-macos-space-switcher')).toBeTruthy());
     } finally {
       rendered.unmount();
+      if (prevUa) Object.defineProperty(navigator, 'userAgent', prevUa);
+      else delete (navigator as unknown as Record<string, unknown>).userAgent;
+    }
+  });
+
+  it('mounts RemoteDesktopMacSpaceSwitcher in desktop primary toolbar after target OS switch and never in stage or secondary', async () => {
+    const prevUa = Object.getOwnPropertyDescriptor(navigator, 'userAgent');
+    Object.defineProperty(navigator, 'userAgent', {
+      configurable: true,
+      value: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36',
+    });
+    const baseSnapshot: KvmSnapshot = {
+      connectionState: 'connected',
+      streamState: KVM_STREAM_STATE.STREAMING,
+      capabilities: [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.VIDEO_H264, KVM_CAPABILITY.HID],
+      hasLiveCapabilities: true,
+      backend: KVM_BACKEND.KVMD,
+      requestedCodec: KVM_VIDEO_CODEC.AUTO,
+      activeCodec: KVM_VIDEO_CODEC.H264,
+      encoder: KVM_ENCODER_BACKEND.FFMPEG_V4L2M2M,
+      performanceTier: KVM_PERFORMANCE_TIER.CONSTRAINED,
+      width: 1280,
+      height: 720,
+      fps: 30,
+      measuredFps: 30,
+      bitrateBps: 500_000,
+      bytesSent: 0,
+      bytesReceived: 1024,
+      totalBytes: 1024,
+      droppedFrames: 0,
+      rttMs: 12,
+      connectedAt: Date.now() - 1000,
+      firstFramePresented: true,
+      codecFallbackReason: null,
+      error: null,
+      message: null,
+      reconnectAttempt: 0,
+      reconnectCount: 0,
+      targetOs: 'macos',
+    };
+
+    let currentSnap: KvmSnapshot = { ...baseSnapshot };
+    let onSnapshotCb: ((snap: KvmSnapshot) => void) | undefined;
+    const tapChords = vi.fn().mockReturnValue(true);
+    const mockClient = {
+      current: () => currentSnap,
+      start: vi.fn(),
+      dispose: vi.fn(),
+      attachCanvas: vi.fn(),
+      reconnect: vi.fn(),
+      setRequestedCodec: vi.fn(),
+      sendMouseMoveAbs: vi.fn(),
+      sendMouseButton: vi.fn(),
+      sendMouseWheel: vi.fn(),
+      sendKey: vi.fn(),
+      sendKeyCombo: vi.fn(),
+      tapChords,
+      sendTypeText: vi.fn().mockReturnValue(true),
+      sendReleaseAll: vi.fn(),
+      sendMsdAction: vi.fn(),
+      sendAtxAction: vi.fn(),
+    } as unknown as KvmRemoteDesktopClient;
+
+    const pushSnap = (patch: Partial<KvmSnapshot>) => {
+      currentSnap = { ...baseSnapshot, ...patch };
+      act(() => {
+        onSnapshotCb?.(currentSnap);
+      });
+    };
+
+    localStorage.clear();
+    const rendered = render(
+      h(KvmRemoteDesktopView, {
+        machine: { ...makeKvmMachine(), serverId: 'srv_kvm_space_switcher_desktop' },
+        standalone: true,
+        clientFactory: (deps) => {
+          onSnapshotCb = deps.onSnapshot;
+          deps.onSnapshot?.(currentSnap);
+          return mockClient;
+        },
+      }),
+    );
+
+    try {
+      await waitFor(() => expect(rendered.queryByTestId('remote-desktop-macos-space-switcher')).toBeTruthy());
+      const switchers = rendered.getAllByTestId('remote-desktop-macos-space-switcher');
+      expect(switchers).toHaveLength(1);
+      const switcher = switchers[0]!;
+      expect(switcher.getAttribute('data-placement')).toBe('toolbar');
+      expect(switcher.classList.contains('is-toolbar')).toBe(true);
+      expect(switcher.classList.contains('is-elevated')).toBe(false);
+      expect(switcher.closest('.remote-desktop-toolbar-primary')).toBeTruthy();
+      expect(switcher.closest('.remote-desktop-toolbar-secondary')).toBeNull();
+      expect(switcher.closest('.remote-desktop-stage')).toBeNull();
+      const targetOsSwitch = rendered.getByTestId('kvm-target-os-selector');
+      expect(targetOsSwitch.nextElementSibling).toBe(switcher);
+
+      const prevBtn = switcher.querySelector('[data-space-direction="prev"]') as HTMLButtonElement;
+      const nextBtn = switcher.querySelector('[data-space-direction="next"]') as HTMLButtonElement;
+      tapChords.mockClear();
+      fireEvent.click(prevBtn);
+      expect(tapChords).toHaveBeenLastCalledWith([[
+        { code: 'ControlLeft', key: 'Control' },
+        { code: 'ArrowLeft', key: 'ArrowLeft' },
+      ]]);
+      fireEvent.click(nextBtn);
+      expect(tapChords).toHaveBeenLastCalledWith([[
+        { code: 'ControlLeft', key: 'Control' },
+        { code: 'ArrowRight', key: 'ArrowRight' },
+      ]]);
+
+      // Hidden for windows / linux / unpresented / reconnecting / view-only
+      pushSnap({ targetOs: 'windows' });
+      expect(rendered.queryByTestId('remote-desktop-macos-space-switcher')).toBeNull();
+
+      pushSnap({ targetOs: 'linux' });
+      expect(rendered.queryByTestId('remote-desktop-macos-space-switcher')).toBeNull();
+
+      pushSnap({ targetOs: 'macos', firstFramePresented: false });
+      expect(rendered.queryByTestId('remote-desktop-macos-space-switcher')).toBeNull();
+
+      pushSnap({ targetOs: 'macos', firstFramePresented: true, connectionState: 'reconnecting' });
+      expect(rendered.queryByTestId('remote-desktop-macos-space-switcher')).toBeNull();
+
+      pushSnap({ targetOs: 'macos', firstFramePresented: true, connectionState: 'connected' });
+      await waitFor(() => expect(rendered.queryByTestId('remote-desktop-macos-space-switcher')).toBeTruthy());
+      fireEvent.click(rendered.getByRole('button', { name: 'remote_desktop.view_mode' }));
+      expect(rendered.queryByTestId('remote-desktop-macos-space-switcher')).toBeNull();
+
+      fireEvent.click(rendered.getByRole('button', { name: 'remote_desktop.control_mode' }));
+      await waitFor(() => expect(rendered.queryByTestId('remote-desktop-macos-space-switcher')).toBeTruthy());
+    } finally {
+      rendered.unmount();
+      if (prevUa) Object.defineProperty(navigator, 'userAgent', prevUa);
+      else delete (navigator as unknown as Record<string, unknown>).userAgent;
     }
   });
 });

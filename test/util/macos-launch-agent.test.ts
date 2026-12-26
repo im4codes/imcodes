@@ -12,6 +12,7 @@ import {
   MACOS_LAUNCH_BACKUP_SUFFIX,
   MACOS_LAUNCH_ENSURE_REASON,
   describeExistingMacosLaunch,
+  ensureMacosLaunchAgentKeepAlive,
   ensureMacosLaunchAgentTarget,
   planMacosPlistProgramArguments,
   renderMacosLaunchAgentPlist,
@@ -305,5 +306,85 @@ describe('restartMacosLaunchAgentDetached', () => {
     expect(calls[0]!.args[1]).toContain('launchctl load -w "$1"');
     expect(unref).toBe(1);
     expect(existsSync('/bin/sh')).toBe(true);
+  });
+});
+
+describe('ensureMacosLaunchAgentKeepAlive', () => {
+  it('backfills missing KeepAlive and RunAtLoad idempotently without touching disabled or custom plists', () => {
+    const { entry } = fakePackage();
+    const node = fakeNode(join(root, 'bin', 'node'));
+    const plistPath = join(root, 'imcodes.daemon.plist');
+    const missingBoth = `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>imcodes.daemon</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${node}</string>
+    <string>${entry}</string>
+    <string>start</string>
+    <string>--foreground</string>
+  </array>
+</dict>
+</plist>`;
+    writeFileSync(plistPath, missingBoth);
+    const first = ensureMacosLaunchAgentKeepAlive(plistPath);
+    expect(first).toEqual({ changed: true, reason: 'rewritten', addedKeys: ['RunAtLoad', 'KeepAlive'] });
+    const after = readFileSync(plistPath, 'utf8');
+    expect(after).toContain('<key>RunAtLoad</key>\n  <true/>');
+    expect(after).toContain('<key>KeepAlive</key>\n  <true/>');
+    expect(readFileSync(`${plistPath}${MACOS_LAUNCH_BACKUP_SUFFIX}`, 'utf8')).toBe(missingBoth);
+
+    // Second pass is strictly idempotent.
+    expect(ensureMacosLaunchAgentKeepAlive(plistPath)).toEqual({ changed: false, reason: 'unchanged' });
+
+    // Disabled plist is untouched byte-for-byte.
+    const disabled = missingBoth.replace('</dict>', '  <key>Disabled</key>\n  <true/>\n</dict>');
+    writeFileSync(plistPath, disabled);
+    expect(ensureMacosLaunchAgentKeepAlive(plistPath)).toEqual({ changed: false, reason: 'disabled_or_unmanaged' });
+    expect(readFileSync(plistPath, 'utf8')).toBe(disabled);
+
+    // Foreign plist is untouched byte-for-byte.
+    const foreign = missingBoth.replace('imcodes.daemon', 'com.example.other');
+    writeFileSync(plistPath, foreign);
+    expect(ensureMacosLaunchAgentKeepAlive(plistPath)).toEqual({ changed: false, reason: 'disabled_or_unmanaged' });
+    expect(readFileSync(plistPath, 'utf8')).toBe(foreign);
+
+    // Nested KeepAlive / RunAtLoad / Disabled keys inside EnvironmentVariables must NOT
+    // be mistaken for top-level LaunchAgent keys.
+    const nested = missingBoth.replace(
+      '</dict>\n</plist>',
+      '  <key>EnvironmentVariables</key>\n  <dict>\n    <key>KeepAlive</key>\n    <true/>\n    <key>RunAtLoad</key>\n    <true/>\n    <key>Disabled</key>\n    <true/>\n  </dict>\n</dict>\n</plist>',
+    );
+    writeFileSync(plistPath, nested);
+    expect(ensureMacosLaunchAgentKeepAlive(plistPath)).toEqual({
+      changed: true,
+      reason: 'rewritten',
+      addedKeys: ['RunAtLoad', 'KeepAlive'],
+    });
+    const patchedNested = readFileSync(plistPath, 'utf8');
+    expect(patchedNested.match(/<key>KeepAlive<\/key>/g)).toHaveLength(2);
+    expect(patchedNested.match(/<key>RunAtLoad<\/key>/g)).toHaveLength(2);
+    expect(ensureMacosLaunchAgentKeepAlive(plistPath)).toEqual({ changed: false, reason: 'unchanged' });
+
+    // XML comments containing `</dict>` or commented-out KeepAlive/RunAtLoad must NOT
+    // fool the root-dict scanner or trap newly inserted keys inside a comment.
+    const commented = missingBoth.replace(
+      '</dict>\n</plist>',
+      '  <!-- </dict> <key>KeepAlive</key><true/> <key>RunAtLoad</key><true/> -->\n</dict>\n</plist>',
+    );
+    writeFileSync(plistPath, commented);
+    expect(ensureMacosLaunchAgentKeepAlive(plistPath)).toEqual({
+      changed: true,
+      reason: 'rewritten',
+      addedKeys: ['RunAtLoad', 'KeepAlive'],
+    });
+    const patchedCommented = readFileSync(plistPath, 'utf8');
+    expect(patchedCommented).toContain('<!-- </dict> <key>KeepAlive</key><true/> <key>RunAtLoad</key><true/> -->\n  <key>RunAtLoad</key>\n  <true/>\n  <key>KeepAlive</key>\n  <true/>\n</dict>');
+    if (process.platform === 'darwin') {
+      expect(execFileSync('/usr/bin/plutil', ['-lint', plistPath], { encoding: 'utf8' })).toContain('OK');
+    }
+    expect(ensureMacosLaunchAgentKeepAlive(plistPath)).toEqual({ changed: false, reason: 'unchanged' });
   });
 });

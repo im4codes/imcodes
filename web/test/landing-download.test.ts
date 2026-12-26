@@ -86,6 +86,8 @@ describe('landing/index.html Liquid Glass UI, IM.codes pain-point narrative & de
     // Windows is no longer experimental & retired OpenSpec Auto Deliver is not promoted (all 7 languages)
     expect(landingHtml).not.toMatch(/experimental|试验性|試驗性|实验性|實驗性|実験的|실험적|экспериментал/i);
     expect(landingHtml).not.toMatch(/openspec|auto[\s-]?deliver/i);
+    // Removed runtimes, multiplexer/pseudo-terminal clauses & retired slogan stay zero across all 7 languages
+    expect(landingHtml).not.toMatch(/openclaw|tmux|conpty|effortless|claude-code-cli-sdk|multiplex|复用器|多工器|マルチプレクサ|멀티플렉서|мультиплексор|pseudo[- ]?terminal|伪终端|偽終端|疑似端末|가상\s*터미널|seudoterminal|псевдотерминал/i);
     // Pain 1 drops unfamiliar unread-badge / idle-flash jargon & Pain 5 centers phone-first computer-free control
     expect(landingHtml).not.toMatch(/未读红点|未讀紅點|unread badges|idle flash|未读角标|未讀角標|空闲闪烁|空閒閃爍|未読バッジ|アイドル点滅|미읽음 배지|읽지 않은 배지|유휴 깜빡임/i);
 
@@ -225,10 +227,16 @@ describe('landing/index.html Liquid Glass UI, IM.codes pain-point narrative & de
     expect(aikvmText).toContain('7.5 MB');
     expect(aikvmText).toContain('zero GPL/AGPL source code is copied');
 
-    // SDK-first positioning in Requirements (tmux/ConPTY optional only)
+    // Pure SDK-native & ACP positioning in Requirements (zero tmux/ConPTY references)
     const reqText = doc.querySelector('[data-i18n="req_mux"]')?.textContent ?? '';
     expect(reqText).toContain('SDK-native');
-    expect(reqText).toContain('optional');
+    expect(reqText).toContain('ACP');
+    expect(reqText).not.toMatch(/tmux|conpty/i);
+
+    // User Guide linked from nav, hero CTAs, and footer
+    expect(doc.querySelector('.nav-links a[href="guide/index.html"][data-i18n="nav_guide"]')).toBeTruthy();
+    expect(doc.querySelector('.hero-ctas a[href="guide/index.html"][data-i18n="nav_guide"]')).toBeTruthy();
+    expect(doc.querySelector('footer a[href="guide/index.html"][data-i18n="nav_guide"]')).toBeTruthy();
 
     dom.window.close();
   });
@@ -387,6 +395,7 @@ describe('landing/index.html Liquid Glass UI, IM.codes pain-point narrative & de
       expect(dict.demo2_desc).toBeTruthy();
       expect(dict.demo3_desc).toBeTruthy();
       expect(dict.footer_license).toBeTruthy();
+      expect(dict.nav_guide, `missing I18N["${lang}"]["nav_guide"]`).toBeTruthy();
       for (let i = 0; i <= 6; i++) {
         expect(dict[`dshot_cap_${i}`], `missing I18N["${lang}"]["dshot_cap_${i}"]`).toBeTruthy();
       }
@@ -403,6 +412,20 @@ describe('landing/index.html Liquid Glass UI, IM.codes pain-point narrative & de
           expect(uniqueDomKeys, `dead key I18N["${lang}"]["${key}"]`).toContain(key);
         }
       }
+    }
+
+    // Verify 4-dimension core slogan ordering across all 7 languages
+    expect(dom.window.document.querySelector('[data-i18n="tagline"]')?.textContent).toBe(
+      'Managing dozens of projects, tasks, devices, and AIs should be as easy as breathing.',
+    );
+    expect(api.I18N['zh-CN'].tagline).toBe('管理多项目、多任务、多设备、多AI，就应该像喝水一样简单！');
+    expect(api.I18N['zh-TW'].tagline).toBe('管理多專案、多任務、多裝置、多AI，就應該像喝水一樣簡單！');
+    expect(api.I18N.ja.tagline).toBe('いくつものプロジェクト、タスク、デバイス、複数の AI を操ることは、呼吸するほど自然で簡単であるべきです。');
+    expect(api.I18N.ko.tagline).toBe('수십 개의 프로젝트, 작업, 기기, AI를 다루는 일은 숨 쉬는 것처럼 쉬워야 합니다.');
+    expect(api.I18N.es.tagline).toBe('Gestionar decenas de proyectos, tareas, dispositivos e IAs debería ser tan fácil como respirar.');
+    expect(api.I18N.ru.tagline).toBe('Управлять десятками проектов, задач, устройств и ИИ должно быть так же просто, как дышать.');
+    for (const lang of api.SUPPORTED.filter((l) => l !== 'en')) {
+      expect(api.I18N[lang].tagline).not.toMatch(/effortless/i);
     }
 
     const platformKeys = Object.keys(api.PLATFORM_I18N.en);
@@ -588,5 +611,113 @@ describe('landing/index.html Liquid Glass UI, IM.codes pain-point narrative & de
     }
 
     dom.window.close();
+  });
+
+  it('uses RCU (Remote Computer Use) instead of OCU across landing/index.html, all 7 READMEs, and all 7 web locale JSON files', () => {
+    const repoRoot = resolve(__dirname, '../..');
+    // 1. landing/index.html: no visible OCU outside preserved media filename; Hero & Pain #5 highlight RCU
+    const landingWithoutMedia = landingHtml.replaceAll('03-phone-first-4k-rd-ocu.mp4', '');
+    expect(landingWithoutMedia).not.toMatch(/\bOCU\b/);
+
+    const dom = bootLanding({
+      userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36',
+      platform: 'Linux x86_64',
+    });
+    const doc = dom.window.document;
+    const heroText = doc.querySelector('.hero')?.textContent ?? '';
+    expect(heroText).toContain('Remote Computer Use');
+    expect(heroText).toContain('RCU');
+    expect(heroText.toLowerCase()).toContain('gas station');
+    expect(heroText).toContain('24/7 AI robot');
+    const pain3Text = doc.querySelectorAll('#pillars .pillar-card')[2]?.textContent ?? '';
+    expect(pain3Text).toContain('Remote Computer Use');
+    expect(pain3Text).toContain('RCU');
+    const pain5Text = doc.querySelectorAll('#pillars .pillar-card')[4]?.textContent ?? '';
+    expect(pain5Text).toContain('Remote Computer Use');
+    expect(pain5Text).toContain('RCU');
+    expect(doc.querySelector('#pillars a[href="https://github.com/im4codes/remote-computer-use"]')).toBeTruthy();
+    expect(doc.querySelector('#aikvm a[href="https://github.com/im4codes/remote-computer-use"][data-i18n="rcu_cta_repo"]')).toBeTruthy();
+    // Verify all 6 non-English I18N dicts highlight RCU in Hero, Demo 03, Pain #3, Pain #5, and arch_desc
+    const landingApi = (dom.window as unknown as {
+      __IMCODES_LANDING__: {
+        I18N: Record<string, Record<string, string>>;
+      };
+    }).__IMCODES_LANDING__;
+    for (const lang of ['zh-CN', 'zh-TW', 'ja', 'ko', 'es', 'ru']) {
+      const dict = landingApi.I18N[lang];
+      for (const k of ['hero_intro', 'demo3_kicker', 'p3_1', 'p5_2', 'arch_desc']) {
+        expect(dict[k], `I18N.${lang}.${k} missing Remote Computer Use`).toContain('Remote Computer Use');
+        expect(dict[k], `I18N.${lang}.${k} missing RCU`).toContain('RCU');
+      }
+    }
+    dom.window.close();
+
+    // 2. All 7 READMEs: no OCU outside preserved .gif filename; every required section highlights Remote Computer Use + RCU
+    const readmeFiles = [
+      'README.md',
+      'README.i18n/README.zh-CN.md',
+      'README.i18n/README.zh-TW.md',
+      'README.i18n/README.es.md',
+      'README.i18n/README.ru.md',
+      'README.i18n/README.ja.md',
+      'README.i18n/README.ko.md',
+    ];
+    for (const rel of readmeFiles) {
+      const content = readFileSync(resolve(repoRoot, rel), 'utf8');
+      expect(content.replaceAll('03-phone-first-4k-rd-ocu.gif', ''), `${rel} still contains OCU`).not.toMatch(/\bOCU\b/);
+      expect(content, `${rel} missing remote-computer-use repo link`).toContain('https://github.com/im4codes/remote-computer-use');
+
+      const intro = content.split('\n## ')[0] ?? '';
+      expect(intro, `${rel} intro missing Remote Computer Use`).toContain('Remote Computer Use');
+      expect(intro, `${rel} intro missing RCU`).toContain('RCU');
+
+      const demo3Match = content.match(/\n### (?:03 · |3\. )[\s\S]*?(?=\n## )/);
+      expect(demo3Match?.[0], `${rel} Demo 03 missing Remote Computer Use`).toContain('Remote Computer Use');
+      expect(demo3Match?.[0], `${rel} Demo 03 missing RCU`).toContain('RCU');
+
+      const pain3Idx = content.lastIndexOf('\n### 3. ');
+      const pain4Idx = content.indexOf('\n### 4. ', pain3Idx);
+      const pain3 = pain3Idx >= 0 && pain4Idx > pain3Idx ? content.slice(pain3Idx, pain4Idx) : '';
+      expect(pain3, `${rel} Pain #3 missing Remote Computer Use`).toContain('Remote Computer Use');
+      expect(pain3, `${rel} Pain #3 missing RCU`).toContain('RCU');
+
+      const pain5Idx = content.indexOf('\n### 5. ');
+      const pain6Idx = content.indexOf('\n### 6. ', pain5Idx);
+      const pain5 = pain5Idx >= 0 && pain6Idx > pain5Idx ? content.slice(pain5Idx, pain6Idx) : '';
+      expect(pain5, `${rel} Pain #5 missing Remote Computer Use`).toContain('Remote Computer Use');
+      expect(pain5, `${rel} Pain #5 missing RCU`).toContain('RCU');
+
+      const compareMatch = content.match(/\n\|[^\n]+\|\n\|[\s-:|]+\|\n(?:\|[^\n]+\|\n){6}/);
+      expect(compareMatch?.[0], `${rel} compare table missing Remote Computer Use`).toContain('Remote Computer Use');
+      expect(compareMatch?.[0], `${rel} compare table missing RCU`).toContain('RCU');
+    }
+
+    // 3. All 7 web/src/i18n/locales/*.json: valid JSON and zero OCU
+    const localeFiles = ['en', 'zh-CN', 'zh-TW', 'es', 'ru', 'ja', 'ko'];
+    for (const loc of localeFiles) {
+      const rel = `web/src/i18n/locales/${loc}.json`;
+      const raw = readFileSync(resolve(repoRoot, rel), 'utf8');
+      JSON.parse(raw);
+      expect(raw, `${rel} still contains OCU`).not.toMatch(/\bOCU\b/);
+    }
+  });
+
+  it('states personal production use is permanently free across all 7 landing/guide/*.html files', () => {
+    const forbidden = /非生产使用永久免费|非生產使用永久免費|non-production use|非商用利用|비상업적 용도|некоммерческое применение|uso no productivo/;
+    const expectedByLang: Record<string, string> = {
+      'zh-CN': '个人使用（含个人生产、开发、学习与自托管）永久免费',
+      'zh-TW': '個人使用（含個人生產、開發、學習與自架設）永久免費',
+      en: 'including personal production, development, learning, research, and self-hosting',
+      ja: '個人の本番運用・開発・学習・研究・セルフホストを含む',
+      ko: '개인 프로덕션·개발·학습·연구·셀프호스팅 포함',
+      es: 'incluido uso personal en producción, desarrollo, aprendizaje, investigación y autoalojamiento',
+      ru: 'включая личный продакшн, разработку, обучение, исследования и self-hosting',
+    };
+    for (const [lang, expected] of Object.entries(expectedByLang)) {
+      const rel = `landing/guide/${lang}.html`;
+      const html = readFileSync(resolve(LANDING_DIR, `guide/${lang}.html`), 'utf8');
+      expect(html, `${rel} still has misleading non-production/non-commercial wording`).not.toMatch(forbidden);
+      expect(html, `${rel} missing personal production free wording`).toContain(expected);
+    }
   });
 });

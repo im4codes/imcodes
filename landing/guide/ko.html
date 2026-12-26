@@ -1,0 +1,347 @@
+<!DOCTYPE html>
+<html lang="ko" data-guide-lang="ko" data-copied="복사됨" data-no-results="일치하는 섹션이 없습니다">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>IM.codes 완전 사용 가이드 (한국어)</title>
+<meta name="description" content="IM.codes 12장 완전 가이드: 설치 및 셀프호스팅, 데스크톱 자동 바인딩 및 헤드리스 bind, 제어 노드와 Remote Computer Use, BYOK, 실행 풀, 태스크 페어, 워크스페이스, 4K AI Desk, AIKVM, 예약 작업, 클라우드 문서, 모바일.">
+<link rel="stylesheet" href="./guide.css">
+</head>
+<body>
+<header class="topbar-wrap">
+  <div class="topbar">
+    <div class="topbar-left">
+      <button type="button" class="mobile-menu-btn" id="mobile-menu-btn" aria-label="목차 열기" aria-expanded="false">&#9776;</button>
+      <a class="brand" href="../index.html"><img src="../im.png" alt="IM.codes">IM<span>.codes</span></a>
+      <span class="guide-badge">사용 가이드</span>
+    </div>
+    <div class="topbar-right">
+      <div class="search-wrap">
+        <span class="search-icon" aria-hidden="true">&#128269;</span>
+        <input type="search" class="search-input" id="guide-search" placeholder="가이드 검색…" autocomplete="off" aria-label="가이드 검색…">
+        <div class="search-results" id="search-results" role="listbox"></div>
+      </div>
+      <div class="lang-switch">
+        <select id="guide-lang-select" class="lang-select" aria-label="Language">
+          <option value="en">English</option>
+<option value="zh-CN">简体中文</option>
+<option value="zh-TW">繁體中文</option>
+<option value="ja">日本語</option>
+<option value="ko" selected>한국어</option>
+<option value="es">Español</option>
+<option value="ru">Русский</option>
+        </select>
+        <span class="lang-caret" aria-hidden="true">&#9662;</span>
+      </div>
+      <a class="nav-pill nav-pill-hide-sm" href="../index.html">홈으로</a>
+      <a class="nav-pill nav-pill-hide-sm" href="https://github.com/im4codes/imcodes" target="_blank" rel="noopener">GitHub</a>
+      <a class="nav-pill nav-pill-primary" href="https://app.im.codes" target="_blank" rel="noopener">app.im.codes</a>
+    </div>
+  </div>
+</header>
+
+<div class="sidebar-backdrop" id="sidebar-backdrop"></div>
+
+<div class="layout">
+  <aside class="sidebar" id="guide-sidebar" aria-label="Table of contents">
+    <div class="toc-header">목차 (12장)</div>
+    <div class="toc-group open"><div class="toc-row"><button type="button" class="toc-toggle" aria-label="toggle">&#9654;</button><a class="toc-h2" href="#ch1" data-target="ch1">1장 · 개요 및 핵심 개념</a></div><div class="toc-sub"><a class="toc-h3" href="#s1-1" data-target="s1-1">1.1 통합 워크벤치 (워크스페이스)</a>
+<a class="toc-h3" href="#s1-2" data-target="s1-2">1.2 핵심 개념: 워커 데몬 vs 제어 노드</a></div></div>
+<div class="toc-group"><div class="toc-row"><button type="button" class="toc-toggle" aria-label="toggle">&#9654;</button><a class="toc-h2" href="#ch2" data-target="ch2">2장 · 설치 및 셀프호스팅 배포</a></div><div class="toc-sub"><a class="toc-h3" href="#s2-1" data-target="s2-1">2.1 클라이언트 다운로드</a>
+<a class="toc-h3" href="#s2-2" data-target="s2-2">2.2 CLI 설치 (헤드리스 Linux / 셀프호스팅 / 고급)</a>
+<a class="toc-h3" href="#s2-3" data-target="s2-3">2.3 원커맨드 셀프호스팅 설치 (권장)</a>
+<a class="toc-h3" href="#s2-4" data-target="s2-4">2.4 수동 Docker Compose 설치</a></div></div>
+<div class="toc-group"><div class="toc-row"><button type="button" class="toc-toggle" aria-label="toggle">&#9654;</button><a class="toc-h2" href="#ch3" data-target="ch3">3장 · 워커 데몬 바인딩, 새 세션 시작 및 멀티 머신 구성</a></div><div class="toc-sub"><a class="toc-h3" href="#s3-1" data-target="s3-1">3.1 일반 워크스테이션: 데스크톱 앱 설치 및 로그인 (권장)</a>
+<a class="toc-h3" href="#s3-2" data-target="s3-2">3.2 새 세션 시작 (메인 세션당 하나의 프로젝트)</a>
+<a class="toc-h3" href="#s3-3" data-target="s3-3">3.3 헤드리스 Linux AI 서버: 수동 imcodes bind</a>
+<a class="toc-h3" href="#s3-4" data-target="s3-4">3.4 멀티 머신 구성 vs 단일 PC 다중 사용자 레인</a>
+<a class="toc-h3" href="#s3-5" data-target="s3-5">3.5 업그레이드 및 워치독 유지보수</a></div></div>
+<div class="toc-group"><div class="toc-row"><button type="button" class="toc-toggle" aria-label="toggle">&#9654;</button><a class="toc-h2" href="#ch4" data-target="ch4">4장 · 로컬 제어, 제어 노드 및 Remote Computer Use</a></div><div class="toc-sub"><a class="toc-h3" href="#s4-1" data-target="s4-1">4.1 이 컴퓨터에서 원격 제어 활성화하기 (3가지 기본 경로)</a>
+<a class="toc-h3" href="#s4-2" data-target="s4-2">4.2 OS 권한, 예외 목록 및 로컬 개인정보 일시 중지</a>
+<a class="toc-h3" href="#s4-3" data-target="s4-3">4.3 그룹 및 핵심 원격 도구</a></div></div>
+<div class="toc-group"><div class="toc-row"><button type="button" class="toc-toggle" aria-label="toggle">&#9654;</button><a class="toc-h2" href="#ch5" data-target="ch5">5장 · 모델 전환, BYOK 및 실행 풀</a></div><div class="toc-sub"><a class="toc-h3" href="#s5-1" data-target="s5-1">5.1 지원 에이전트 런타임</a>
+<a class="toc-h3" href="#s5-2" data-target="s5-2">5.2 빠른 모델 전환 및 내장 제공자 로그인</a>
+<a class="toc-h3" href="#s5-3" data-target="s5-3">5.3 BYOK (사용자 API 키) 설정 및 원클릭 가져오기/내보내기</a>
+<a class="toc-h3" href="#s5-4" data-target="s5-4">5.4 실행 풀 및 7일 쿼터 자동 균형 배분</a></div></div>
+<div class="toc-group"><div class="toc-row"><button type="button" class="toc-toggle" aria-label="toggle">&#9654;</button><a class="toc-h2" href="#ch6" data-target="ch6">6장 · 작업 배분, 작업 사이드바, 전역 작업 모드 및 4계층 아이덴티티</a></div><div class="toc-sub"><a class="toc-h3" href="#s6-1" data-target="s6-1">6.1 작업을 배분하는 3가지 방법</a>
+<a class="toc-h3" href="#s6-2" data-target="s6-2">6.2 교차 벤더 감사 및 재작업 루프</a>
+<a class="toc-h3" href="#s6-3" data-target="s6-3">6.3 고급 워크플로우: OpenSpec 전달 및 멀티 모델 팀 토론</a>
+<a class="toc-h3" href="#s6-4" data-target="s6-4">6.4 4계층 아이덴티티 (압축을 넘어 유지되는 시스템 규칙)</a>
+<a class="toc-h3" href="#s6-5" data-target="s6-5">6.5 /handoff 고속 컨텍스트 리셋 및 크로스 머신 인계</a>
+<a class="toc-h3" href="#s6-6" data-target="s6-6">6.6 입력창 단축 접두사 및 5대 인라인 참조 캡슐</a>
+<a class="toc-h3" href="#s6-7" data-target="s6-7">6.7 결과물 바 (Deliverables Bar)</a></div></div>
+<div class="toc-group"><div class="toc-row"><button type="button" class="toc-toggle" aria-label="toggle">&#9654;</button><a class="toc-h2" href="#ch7" data-target="ch7">7장 · 워크스페이스(집계형 탭), 사이드바 고정 및 파워 워크벤치</a></div><div class="toc-sub"><a class="toc-h3" href="#s7-1" data-target="s7-1">7.1 워크스페이스 (크로스 서버 · 멀티 프로젝트 탭 바)</a>
+<a class="toc-h3" href="#s7-2" data-target="s7-2">7.2 멀티 서버 사이드바 제어</a>
+<a class="toc-h3" href="#s7-3" data-target="s7-3">7.3 세션 탭 고정 (중지 방지 보호)</a>
+<a class="toc-h3" href="#s7-4" data-target="s7-4">7.4 분할 보기, Git Diff 및 고정 포트 로컬 미리보기</a></div></div>
+<div class="toc-group"><div class="toc-row"><button type="button" class="toc-toggle" aria-label="toggle">&#9654;</button><a class="toc-h2" href="#ch8" data-target="ch8">8장 · 내장 4K 원격 데스크톱 (AIDesk) 및 데스크톱 월</a></div><div class="toc-sub"><a class="toc-h3" href="#s8-1" data-target="s8-1">8.1 포트 포워딩 없는 4K WebRTC 원격 데스크톱</a>
+<a class="toc-h3" href="#s8-2" data-target="s8-2">8.2 데스크톱 월 (최대 16대 호스트)</a>
+<a class="toc-h3" href="#s8-3" data-target="s8-3">8.3 선택 하드웨어 확장: AIKVM (`~$15` AIKVMbox)</a></div></div>
+<div class="toc-group"><div class="toc-row"><button type="button" class="toc-toggle" aria-label="toggle">&#9654;</button><a class="toc-h2" href="#ch9" data-target="ch9">9장 · 예약 작업 (Cron) 및 개방형 자동화</a></div><div class="toc-sub"><a class="toc-h3" href="#s9-1" data-target="s9-1">9.1 예약 작업 (GUI 패널 + AI 자율 Cron + 장기 작업 하트비트)</a>
+<a class="toc-h3" href="#s9-2" data-target="s9-2">9.2 로컬 imcodes send: 외부 세계와 3줄로 연결하기 (커스텀 아이덴티티 및 내부 메시징)</a>
+<a class="toc-h3" href="#s9-3" data-target="s9-3">9.3 관리형 MCP 및 Agent Skills</a></div></div>
+<div class="toc-group"><div class="toc-row"><span class="toc-toggle"></span><a class="toc-h2" href="#ch10" data-target="ch10">10장 · 클라우드 문서 및 팀 공유</a></div></div>
+<div class="toc-group"><div class="toc-row"><button type="button" class="toc-toggle" aria-label="toggle">&#9654;</button><a class="toc-h2" href="#ch11" data-target="ch11">11장 · 모바일, iPad 및 Apple Watch 커맨드 센터</a></div><div class="toc-sub"><a class="toc-h3" href="#s11-1" data-target="s11-1">11.1 가장 많이 쓰는 모바일 일상 워크플로우 3가지</a>
+<a class="toc-h3" href="#s11-2" data-target="s11-2">Apple Watch 및 모바일 코드 리뷰</a></div></div>
+<div class="toc-group"><div class="toc-row"><button type="button" class="toc-toggle" aria-label="toggle">&#9654;</button><a class="toc-h2" href="#ch12" data-target="ch12">12장 · 문제 해결, 보안 및 라이선스</a></div><div class="toc-sub"><a class="toc-h3" href="#s12-1" data-target="s12-1">12.1 빠른 문제 해결 표</a>
+<a class="toc-h3" href="#s12-2" data-target="s12-2">12.2 보안 및 데이터 소유권</a>
+<a class="toc-h3" href="#s12-3" data-target="s12-3">12.3 오픈소스 및 라이선스</a></div></div>
+  </aside>
+
+  <main class="main">
+    <article class="article">
+      <header class="doc-hero">
+        <h1>IM.codes 완전 사용 가이드 (한국어)</h1>
+        <div class="hero-quote"><p><strong>수십 개의 프로젝트, 작업, 기기, AI를 관리하는 일은 숨 쉬는 것만큼 쉬워야 합니다.</strong></p><p>소스 공개 · 개인 완전 무료 · 셀프호스팅 AI 커맨드 및 멀티 머신 워크스페이스</p></div>
+        <div class="table-wrap"><table><thead><tr><th>항목</th><th>상세 내용</th></tr></thead><tbody><tr><td>제품</td><td>IM.codes (AI Desk 4K 원격 데스크톱 기본 내장)</td></tr><tr><td>공식 사이트</td><td><a href="https://im.codes" target="_blank" rel="noopener">https://im.codes</a> · <a href="https://aidesk.to" target="_blank" rel="noopener">https://aidesk.to</a> · <a href="https://aikvm.net" target="_blank" rel="noopener">https://aikvm.net</a></td></tr><tr><td>저장소</td><td><a href="https://github.com/im4codes/imcodes" target="_blank" rel="noopener">https://github.com/im4codes/imcodes</a></td></tr><tr><td>지원 플랫폼</td><td>macOS / Linux / Windows / iOS / iPadOS / Android / Apple Watch / Web</td></tr><tr><td>가이드 버전</td><td>v1.0 (2026-12)</td></tr></tbody></table></div>
+      </header>
+      <section class="chapter" id="ch1-sec"><h2 id="ch1">1장 · 개요 및 핵심 개념<a class="heading-anchor" href="#ch1" aria-label="Link">#</a></h2>
+<p>IM.codes는 또 하나의 AI IDE나 가벼운 채팅 래퍼가 아닙니다. 이미 사용 중인 AI 코딩 에이전트 주변에 <strong>메시징, 공유 메모리, 교차 벤더 감사, 원격 제어 계층</strong>을 제공하여, 수십 개의 병렬 터미널을 하나의 실시간 워크스페이스로 묶고 책상, 스마트폰, 손목 위에서 지휘할 수 있게 해 줍니다.</p>
+<figure class="guide-figure"><img src="./assets/en/00-arch-diagram.webp" alt="IM.codes 3계층 셀프호스팅 아키텍처" loading="lazy" decoding="async"><figcaption>IM.codes 3계층 셀프호스팅 아키텍처</figcaption></figure>
+<h3 id="s1-1">1.1 통합 워크벤치 (워크스페이스)<a class="heading-anchor" href="#s1-1" aria-label="Link">#</a></h3>
+<p>단 하나의 브라우저나 데스크톱 창에서 여러 서버, 병렬 에이전트 세션, 실시간 작업 체크리스트, Git diff, 클라우드 문서, 4K 원격 데스크톱을 한눈에 감독할 수 있습니다.</p>
+<figure class="guide-figure"><img src="./assets/en/01-overview-workbench.webp" alt="IM.codes 멀티 머신 통합 워크벤치" loading="lazy" decoding="async"><figcaption>IM.codes 멀티 머신 통합 워크벤치</figcaption></figure>
+<h3 id="s1-2">1.2 핵심 개념: 워커 데몬 vs 제어 노드<a class="heading-anchor" href="#s1-2" aria-label="Link">#</a></h3>
+<div class="table-wrap"><table><thead><tr><th>개념</th><th>구성 요소</th><th>역할</th><th>AI 세션 실행 여부</th></tr></thead><tbody><tr><td><strong>릴레이 서버 (Relay Server)</strong></td><td>Docker / Node.js + Hono + PostgreSQL (<code>pgvector</code>)</td><td>인증, 실시간 WebSocket 릴레이(WsBridge), 전역 작업 상태, 클라우드 문서, 푸시 알림</td><td>아니오 (릴레이 라우팅 및 저장만 담당)</td></tr><tr><td><strong>워커 데몬 (Worker Daemon)</strong></td><td>데스크톱 앱 로그인 시 자동 바인딩; 헤드리스 Linux는 <code>imcodes</code> CLI (Node.js &gt;= 22)</td><td>저장소와 100% 네이티브 SDK/ACP 스트리밍 AI 에이전트 세션 호스팅</td><td><strong>예</strong></td></tr><tr><td><strong>제어 노드 (Controlled Node)</strong></td><td><code>imcodes-edge</code> 정적 네이티브 바이너리</td><td>NAT 뒤에 있는 Windows/macOS/Linux 머신을 연결하여 범위 제한 실행, 파일 전송, 포트 포워딩, 비전 + UI 트리 기반 Remote Computer Use, 4K 원격 데스크톱 제공</td><td>아니오 (AI 또는 사용자가 조작)</td></tr><tr><td><strong>Brain / 하위 세션</strong></td><td>통합 일급 세션 모델 (<code>deck_&lt;project&gt;_&lt;role&gt;</code>)</td><td>Brain은 맥락을 읽고 계획, 배분, 승인을 담당하며, 하위 세션은 격리된 worktree에서 모든 도구를 실시간 가시성으로 실행</td><td><strong>예</strong></td></tr><tr><td><strong>태스크 페어 (Task Pair)</strong></td><td>실행자(Executor) + 감사자(Auditor)</td><td>구현과 타 벤더 감사를 짝지어 수행하며 <code>PASS</code> 이후에만 병합</td><td><strong>예</strong></td></tr></tbody></table></div>
+<div class="callout tip"><p><strong>팁:</strong> 메인 세션과 하위 세션은 완전히 동일한 기반 모델을 공유합니다. 큐잉, 타임라인 의미론, 편집/실행 취소, 수명 주기 보장이 모두 똑같습니다.</p></div>
+<hr>
+<nav class="chapter-pager" aria-label="Chapter navigation"><div></div><a class="pager-card next" href="#ch2"><span class="pager-label">다음 장 &rarr;</span><span class="pager-title">2장 · 설치 및 셀프호스팅 배포</span></a></nav></section>
+<section class="chapter" id="ch2-sec"><h2 id="ch2">2장 · 설치 및 셀프호스팅 배포<a class="heading-anchor" href="#ch2" aria-label="Link">#</a></h2>
+<h3 id="s2-1">2.1 클라이언트 다운로드<a class="heading-anchor" href="#s2-1" aria-label="Link">#</a></h3>
+<div class="table-wrap"><table><thead><tr><th>플랫폼</th><th>다운로드 / 접속</th></tr></thead><tbody><tr><td><strong>웹 앱</strong></td><td>호스팅 체험판 <code>https://app.im.codes</code> 또는 직접 구축한 도메인</td></tr><tr><td><strong>iOS, iPadOS 및 Apple Watch</strong></td><td>App Store의 <strong>IM.codes</strong> (잠금 화면 즉시 승인 및 손목 음성 답장 지원)</td></tr><tr><td><strong>Android</strong></td><td>Google Play 빌드: <code>https://im.codes/api/downloads/latest/android-with-fcm</code> · No-GMS 빌드: <code>https://im.codes/api/downloads/latest/android-without-fcm</code></td></tr><tr><td><strong>macOS 데스크톱</strong></td><td>Apple Silicon (<code>.pkg</code>): <code>https://im.codes/api/downloads/latest/desktop-mac</code> · Intel (<code>.pkg</code>): <code>https://im.codes/api/downloads/latest/desktop-mac-intel</code></td></tr><tr><td><strong>Windows 데스크톱</strong></td><td><code>.exe</code> 설치 프로그램: <code>https://im.codes/api/downloads/latest/desktop-win</code></td></tr><tr><td><strong>Linux 데스크톱</strong></td><td><code>.deb</code>: <code>https://im.codes/api/downloads/latest/desktop-linux-deb</code> · <code>.sh</code>: <code>https://im.codes/api/downloads/latest/desktop-linux-sh</code></td></tr><tr><td><strong>이전 릴리스</strong></td><td><a href="https://github.com/im4codes/imcodes/releases" target="_blank" rel="noopener">https://github.com/im4codes/imcodes/releases</a></td></tr></tbody></table></div>
+<div class="callout warn"><p><strong>주의:</strong> <code>https://app.im.codes</code> 공유 인스턴스는 체험 전용으로 가동 시간 보장이 없으며 속도 제한이 적용될 수 있습니다. 실제 프로젝트나 민감한 작업은 반드시 자체 인프라에 셀프호스팅하세요.</p></div>
+<h3 id="s2-2">2.2 CLI 설치 (헤드리스 Linux / 셀프호스팅 / 고급)<a class="heading-anchor" href="#s2-2" aria-label="Link">#</a></h3>
+<div class="callout tip"><p><strong>팁:</strong> 일반 워크스테이션(macOS, Windows, 데스크톱 Linux)에서는 2.1절의 <strong>IM.codes 데스크톱 앱</strong>을 설치하고 로그인하기만 하면 CLI 과정 없이 로컬 워커 데몬이 자동 바인딩됩니다. 아래 명령은 헤드리스 Linux 서버, 셀프호스팅 서버 또는 CLI 우선 환경에서만 필요합니다.</p></div>
+<p><strong>Linux / macOS:</strong></p>
+<div class="code-block"><div class="code-head"><span>bash</span><button type="button" class="copy-btn">복사</button></div><pre><code class="lang-bash">curl -fsSL https://im.codes/install.sh | bash
+# 대체 방법:
+npm install -g imcodes</code></pre></div>
+<p><strong>Windows (PowerShell, WSL 불필요):</strong></p>
+<div class="code-block"><div class="code-head"><span>powershell</span><button type="button" class="copy-btn">복사</button></div><pre><code class="lang-powershell">irm https://im.codes/install.ps1 | iex
+# 대체 방법:
+npm install -g imcodes</code></pre></div>
+<h3 id="s2-3">2.3 원커맨드 셀프호스팅 설치 (권장)<a class="heading-anchor" href="#s2-3" aria-label="Link">#</a></h3>
+<p>Docker가 설치되어 있고 DNS 레코드가 연결된 Linux 서버에서 실행합니다.</p>
+<div class="code-block"><div class="code-head"><span>bash</span><button type="button" class="copy-btn">복사</button></div><pre><code class="lang-bash">curl -fsSL https://im.codes/install.sh | bash
+mkdir imcodes &amp;&amp; cd imcodes
+imcodes setup --domain imc.example.com</code></pre></div>
+<p>이 단일 명령으로 <code>.env</code>와 <code>docker-compose.yml</code>을 생성하고, PostgreSQL(<code>pgvector/pgvector:pg18</code>), IM.codes Server, 자동 HTTPS 지원 Caddy를 기동한 뒤 관리자 계정을 만들고 로컬 데몬까지 바인딩합니다.</p>
+<h3 id="s2-4">2.4 수동 Docker Compose 설치<a class="heading-anchor" href="#s2-4" aria-label="Link">#</a></h3>
+<div class="code-block"><div class="code-head"><span>bash</span><button type="button" class="copy-btn">복사</button></div><pre><code class="lang-bash">git clone https://github.com/im4codes/imcodes.git &amp;&amp; cd imcodes
+./gen-env.sh imc.example.com    # 무작위 시크릿으로 .env 생성 및 관리자 비밀번호 출력
+docker compose up -d</code></pre></div>
+<p><code>https://imc.example.com</code>에 <code>admin</code>으로 로그인한 직후 <strong>설정 → 보안</strong>에서 <strong>Passkey</strong>를 등록하세요.</p>
+<hr>
+<nav class="chapter-pager" aria-label="Chapter navigation"><a class="pager-card prev" href="#ch1"><span class="pager-label">&larr; 이전 장</span><span class="pager-title">1장 · 개요 및 핵심 개념</span></a><a class="pager-card next" href="#ch3"><span class="pager-label">다음 장 &rarr;</span><span class="pager-title">3장 · 워커 데몬 바인딩, 새 세션 시작 및 멀티 머신 구성</span></a></nav></section>
+<section class="chapter" id="ch3-sec"><h2 id="ch3">3장 · 워커 데몬 바인딩, 새 세션 시작 및 멀티 머신 구성<a class="heading-anchor" href="#ch3" aria-label="Link">#</a></h2>
+<p>워커 데몬은 코드를 편집하고 운영 스크립트를 실행하며 AI 에이전트를 호스팅하는 모든 머신에서 동작합니다. 일반 PC는 데스크톱 앱 로그인만으로 자동 바인딩되며, 온라인이 되면 즉시 첫 메인 세션을 시작할 수 있습니다.</p>
+<h3 id="s3-1">3.1 일반 워크스테이션: 데스크톱 앱 설치 및 로그인 (권장)<a class="heading-anchor" href="#s3-1" aria-label="Link">#</a></h3>
+<ol><li>macOS, Windows 또는 데스크톱 Linux용 <strong>IM.codes 데스크톱 앱</strong>(2.1절)을 다운로드하여 설치합니다.</li><li>앱을 실행하고 서버 URL(<code>https://app.im.codes</code> 또는 자체 도메인)을 선택·추가한 뒤 로그인합니다.</li><li><strong>로그인과 동시에 이 머신이 워커 데몬으로 자동 바인딩되고 자동 시작 백그라운드 서비스가 설치됩니다.</strong> 별도 CLI 입력 없이 사이드바에 바로 표시됩니다.</li><li>나중에 다른 서버나 계정으로 옮기려면 상단 메뉴 <strong>서버 → 머신 다시 바인딩 / 이 머신 바인딩…</strong>에서 <strong>기존 유지</strong> 또는 <strong>교체</strong>를 선택하세요.</li></ol>
+<h3 id="s3-2">3.2 새 세션 시작 (메인 세션당 하나의 프로젝트)<a class="heading-anchor" href="#s3-2" aria-label="Link">#</a></h3>
+<p>노드가 온라인이 되면 상단 탭 바 또는 사이드바 서버 옆의 <strong><code>+</code></strong>를 눌러 <strong>새 세션 시작</strong>을 엽니다.</p>
+<ol><li><strong>프로젝트 이름</strong>을 입력하고 <strong>찾아보기</strong>로 <strong>작업 디렉터리</strong>를 선택합니다(또는 <strong>Git 원격 URL</strong>을 입력해 시작 전 자동 클론할 수도 있습니다).</li><li><strong>에이전트 유형</strong>(18개 네이티브 SDK/ACP 제공자 중 선택) 및 필요한 경우 5.3절의 <strong>API 제공자 / BYOK</strong> 프리셋을 지정합니다.</li><li><strong>시작</strong>을 클릭하면 프로젝트 아이덴티티 규칙과 메모리가 자동으로 연결된 새 메인 세션(Brain)이 실행됩니다.</li></ol>
+<div class="callout tip"><p><strong>핵심 모범 사례 — 메인 세션당 하나의 프로젝트:</strong> 각 메인 세션은 <strong>단일 프로젝트(또는 밀접하게 묶인 보조 저장소)</strong>에만 집중시키세요. 작업 디렉터리, 프로젝트 아이덴티티, 메모리의 경계가 깔끔해야 <strong>안정성이 가장 높고 집중도가 유지되며 실수가 줄어듭니다</strong>. 서로 무관한 여러 프로젝트를 다룰 때는 각각 별도의 메인 세션(<code>+</code>)을 열고 <strong>워크스페이스</strong>(7.1절) 또는 <strong>전역 작업 모드</strong>로 한 화면에 모아 관리하세요.</p></div>
+<h3 id="s3-3">3.3 헤드리스 Linux AI 서버: 수동 imcodes bind<a class="heading-anchor" href="#s3-3" aria-label="Link">#</a></h3>
+<p>GUI가 없는 헤드리스 Linux 클라우드 VM, 연구실 서버, SSH 전용 머신에서는 <code>imcodes</code> CLI(2.2절)를 설치한 뒤 웹 대시보드에서 바인딩 URL을 복사해 실행합니다.</p>
+<div class="code-block"><div class="code-head"><span>bash</span><button type="button" class="copy-btn">복사</button></div><pre><code class="lang-bash"># 셀프호스팅 인스턴스 (권장)
+imcodes bind https://imc.example.com/bind/&lt;api-key&gt;
+
+# 호스팅 체험 인스턴스
+imcodes bind https://app.im.codes/bind/&lt;api-key&gt;</code></pre></div>
+<div class="callout"><p><strong>참고:</strong> 바인딩 시 데몬이 자동 시작 서비스로 설치됩니다. 자격 증명은 로컬 <code>~/.imcodes/server.json</code>에 저장되므로 절대 버전 관리에 커밋하지 마세요.</p></div>
+<h3 id="s3-4">3.4 멀티 머신 구성 vs 단일 PC 다중 사용자 레인<a class="heading-anchor" href="#s3-4" aria-label="Link">#</a></h3>
+<ul><li><strong>여러 머신 운영:</strong> 일반 PC에는 데스크톱 앱을 설치해 로그인하고, 헤드리스 Linux 서버에는 <code>imcodes bind &lt;url&gt;</code>을 실행합니다. 모든 머신이 멀티 서버 사이드바에 자동으로 모입니다.</li><li><strong>단일 사무용 PC 확장:</strong> 별도의 OS 사용자(예: <code>dev-a</code>, <code>dev-b</code>)를 생성하고 각 사용자에서 서로 다른 AI 계정으로 로그인한 뒤 데몬을 개별 바인딩하면 쿼터를 격리하고 한 대의 PC에서 병렬 처리량을 두 배로 늘릴 수 있습니다.</li></ul>
+<h3 id="s3-5">3.5 업그레이드 및 워치독 유지보수<a class="heading-anchor" href="#s3-5" aria-label="Link">#</a></h3>
+<div class="code-block"><div class="code-head"><span>bash</span><button type="button" class="copy-btn">복사</button></div><pre><code class="lang-bash"># Linux / macOS / Windows CLI 업그레이드
+imcodes upgrade
+
+# Windows: 업그레이드 후 데몬이 중지된 경우 런치 워치독 복구
+imcodes repair-watchdog</code></pre></div>
+<p>웹 대시보드에서 원격 데몬 업그레이드를 직접 실행할 수도 있습니다.</p>
+<figure class="guide-figure"><img src="./assets/en/02-split-view-audit.webp" alt="교차 벤더 세션을 나란히 띄운 분할 화면 워크벤치" loading="lazy" decoding="async"><figcaption>교차 벤더 세션을 나란히 띄운 분할 화면 워크벤치</figcaption></figure>
+<hr>
+<nav class="chapter-pager" aria-label="Chapter navigation"><a class="pager-card prev" href="#ch2"><span class="pager-label">&larr; 이전 장</span><span class="pager-title">2장 · 설치 및 셀프호스팅 배포</span></a><a class="pager-card next" href="#ch4"><span class="pager-label">다음 장 &rarr;</span><span class="pager-title">4장 · 로컬 제어, 제어 노드 및 Remote Computer Use</span></a></nav></section>
+<section class="chapter" id="ch4-sec"><h2 id="ch4">4장 · 로컬 제어, 제어 노드 및 Remote Computer Use<a class="heading-anchor" href="#ch4" aria-label="Link">#</a></h2>
+<p>제어 노드(<code>imcodes-edge</code>)는 공인 IP나 공유기 포트 포워딩 없이도 <strong>이 컴퓨터나 NAT 뒤의 모든 Windows, macOS, Linux 머신</strong>을 릴레이 서버에 연결합니다.</p>
+<div class="callout tip"><p><strong>워커 데몬 vs 로컬 원격 제어:</strong> 개인 워커 데몬은 데스크톱 앱 로그인 시 자동 바인딩되어 AI 세션을 실행합니다. <strong>로컬 원격 제어 / 제어 노드</strong>는 필요할 때 1회 관리자 권한 승인으로 활성화하는 별도의 시스템 수준 서비스이며 두 서비스는 충돌 없이 함께 동작합니다.</p></div>
+<h3 id="s4-1">4.1 이 컴퓨터에서 원격 제어 활성화하기 (3가지 기본 경로)<a class="heading-anchor" href="#s4-1" aria-label="Link">#</a></h3>
+<ol><li><strong>데스크톱 앱 상단 메뉴 (원클릭 권장):</strong><ul><li>IM.codes 데스크톱 앱 로그인 후 <strong>서버 → 제어 노드 활성화(관리자)…</strong>를 엽니다.</li><li>OS 권한 상승 창(macOS 암호/Touch ID, Windows UAC, Linux <code>pkexec</code>/<code>sudo</code>)을 한 번 승인하면 자동으로 다운로드, 설치, 기기 클레임이 완료됩니다.</li><li>연결 후 메뉴에 <strong>제어 노드 바인딩됨(<code>&lt;nodeId&gt;</code>)</strong>이 표시됩니다. 서버를 변경할 때는 <strong>제어 노드 다시 바인딩…</strong> → <strong>권한 상승 및 다시 바인딩</strong>을 사용하세요.</li></ul></li><li><strong>채팅 내 &quot;대상 컴퓨터&quot; 전환기 (필요 시 즉시):</strong><ul><li>데스크톱 앱 채팅 입력창의 <strong>대상 컴퓨터(기본값: 에이전트 노드)</strong> → <strong>이 컴퓨터</strong> 아래 <strong>이 컴퓨터의 제어 활성화</strong>를 클릭합니다.</li><li>관리자 승인을 마치고 <em>&quot;설치됨; 이 컴퓨터가 온라인이 되기를 기다리는 중…&quot;</em> 메시지가 뜨면 즉시 <strong>원격 데스크톱</strong>을 열거나 AI에게 비전 + UI 트리 화면 제어를 맡길 수 있습니다.</li></ul></li><li><strong>웹 / 바인딩된 워커 카드 (원격 머신 및 잠금 화면):</strong><ul><li>바인딩된 서버 카드에서 <strong>원격 제어 → 원격 제어 활성화</strong>를 누르면 로컬 데몬이 데스크톱 구성 요소를 내려받아 설정합니다.</li><li>Windows에서 잠금/로그인 화면까지 보고 해제해야 한다면 관리자 승인과 함께 <strong>로그인 화면 활성화</strong>를 클릭하세요.</li><li>무비밀번호 <code>sudo</code>가 없는 Linux에서는 Ubuntu/Debian 및 CentOS/RHEL용 복사 가능한 명령이 대화 상자에 표시됩니다.</li><li>AI 세션 없이 원격 제어만 필요한 머신에는 독립 실행형 제어 노드 패키지를 설치해 기기 클레임을 완료하세요(제한된 기기 토큰만 사용하며 개인 계정 자격 증명은 저장하지 않습니다).</li></ul></li></ol>
+<h3 id="s4-2">4.2 OS 권한, 예외 목록 및 로컬 개인정보 일시 중지<a class="heading-anchor" href="#s4-2" aria-label="Link">#</a></h3>
+<div class="table-wrap"><table><thead><tr><th>OS</th><th>필수 설정</th><th>동작</th></tr></thead><tbody><tr><td><strong>macOS</strong></td><td>화면 기록 + 손쉬운 사용</td><td><strong>시스템 설정 → 개인정보 보호 및 보안</strong>의 <strong>화면 기록</strong>(보기 전용)과 <strong>손쉬운 사용</strong>(마우스, 키보드, UI 트리 제어) 모두에서 <strong><code>aiDesk.to by IM.codes</code></strong>를 허용합니다. <strong>팁:</strong> 이미 체크되어 있는데도 준비되지 않음으로 표시되면 체크를 해제했다가 다시 체크하고 로컬 원격 데스크톱 헬퍼를 다시 여세요.</td></tr><tr><td><strong>Windows</strong></td><td><code>C:\ProgramData\imcodes-node\</code> 예외 등록</td><td>설치, 실행 또는 자동 업그레이드가 차단되면 백신 예외 목록에 이 경로를 추가합니다. 잠금/로그인 화면 제어는 관리자 승인으로 <strong>로그인 화면 활성화</strong>를 클릭합니다.</td></tr><tr><td><strong>Linux</strong></td><td>헤드리스 또는 데스크톱</td><td><code>exec_remote</code>, 파일 전송, 포트 포워딩은 헤드리스에서 동작합니다. 4K 원격 데스크톱과 Remote Computer Use에는 활성 데스크톱 세션 또는 <code>Xvfb</code> 가상 디스플레이가 필요합니다.</td></tr></tbody></table></div>
+<div class="callout warn"><p><strong>로컬 개인정보 일시 중지:</strong> 호스트에서 언제든 원격 접근을 일시 중지할 수 있습니다. 로컬에서 재개하기 전까지 모든 새 보기·제어 요청이 거부됩니다.</p></div>
+<h3 id="s4-3">4.3 그룹 및 핵심 원격 도구<a class="heading-anchor" href="#s4-3" aria-label="Link">#</a></h3>
+<p><strong>제어 노드 → 그룹</strong>에서 그룹을 관리하세요. 머신을 그룹에 배정하면 <strong>원격 데스크톱 협업</strong>과 <strong>클라우드 문서 공유</strong>의 그룹 권한이 자동으로 공유됩니다. 입력창에 <code>^</code>를 입력해 머신을 고르면 <strong>입력창</strong>과 <strong>채팅 타임라인</strong> 모두에 실시간 대화형 캡슐로 표시됩니다(클릭하여 원격 데스크톱 실행 또는 원탭 복사/인용).</p>
+<figure class="guide-figure"><img src="./assets/en/03-controlled-nodes-ocu.webp" alt="제어 노드 패널, 전역 그룹, 채팅 참조 캡슐 및 입력창 원자적 캡슐" loading="lazy" decoding="async"><figcaption>제어 노드 패널, 전역 그룹, 채팅 참조 캡슐 및 입력창 원자적 캡슐</figcaption></figure>
+<div class="table-wrap"><table><thead><tr><th>도구 / 기능</th><th>용도</th></tr></thead><tbody><tr><td><strong><code>exec_remote</code></strong></td><td>범위가 제한된 shell/PowerShell 명령을 원격 실행하고 종료 코드와 출력을 반환</td></tr><tr><td><strong>파일 전송</strong></td><td><code>send_file_to_machine</code> / <code>fetch_file_from_machine</code>로 NAT 환경에서 양방향 파일 전송</td></tr><tr><td><strong>포트 포워딩</strong></td><td><code>port_forward_open</code>으로 원격 localhost 포트를 필요할 때만 노출</td></tr><tr><td><strong>Remote Computer Use (비전 + UI 트리)</strong></td><td><code>computer_use_call</code>로 스크린샷과 OS 네이티브 접근성 트리를 결합해 안정적인 GUI 자동화 수행</td></tr></tbody></table></div>
+<hr>
+<nav class="chapter-pager" aria-label="Chapter navigation"><a class="pager-card prev" href="#ch3"><span class="pager-label">&larr; 이전 장</span><span class="pager-title">3장 · 워커 데몬 바인딩, 새 세션 시작 및 멀티 머신 구성</span></a><a class="pager-card next" href="#ch5"><span class="pager-label">다음 장 &rarr;</span><span class="pager-title">5장 · 모델 전환, BYOK 및 실행 풀</span></a></nav></section>
+<section class="chapter" id="ch5-sec"><h2 id="ch5">5장 · 모델 전환, BYOK 및 실행 풀<a class="heading-anchor" href="#ch5" aria-label="Link">#</a></h2>
+<p>IM.codes는 <strong>100% 네이티브 SDK / ACP 전송 아키텍처</strong>로 동작합니다. 모든 AI 에이전트가 네이티브 SDK, ACP 또는 네트워크 프로토콜로 직접 스트리밍되어 구조화된 도구 카드, 실시간 진행 영수증, 저지연 출력을 제공합니다.</p>
+<h3 id="s5-1">5.1 지원 에이전트 런타임<a class="heading-anchor" href="#s5-1" aria-label="Link">#</a></h3>
+<p>IM.codes는 <strong>18개의 네이티브 Transport SDK/ACP 제공자</strong>를 지원합니다.</p>
+<div class="table-wrap"><table><thead><tr><th>분류</th><th>에이전트 유형</th></tr></thead><tbody><tr><td><strong>플래그십 및 글로벌 SDK</strong></td><td><code>agy-sdk</code> (Antigravity CLI), <code>claude-code-sdk</code>, <code>codex-sdk</code>, <code>copilot-sdk</code>, <code>cursor-headless</code>, <code>grok-sdk</code></td></tr><tr><td><strong>오픈 및 지역 SDK / ACP</strong></td><td><code>qoder-sdk</code>, <code>opencode-sdk</code>, <code>kimi-sdk</code>, <code>hermes-acp</code>, <code>deepseek-harness</code>, <code>pi</code>, <code>muse-code-sdk</code>, <code>codebuddy-cn</code>, <code>codebuddy-international</code>, <code>trae-cli</code>, <code>doubao-cli</code>, <code>qwen</code></td></tr></tbody></table></div>
+<h3 id="s5-2">5.2 빠른 모델 전환 및 내장 제공자 로그인<a class="heading-anchor" href="#s5-2" aria-label="Link">#</a></h3>
+<p>세션 상단의 빠른 전환 모델 메뉴를 열면 타임라인과 작업 연속성을 유지한 채 프로젝트 도중에도 제공자, 모델, 추론 강도를 바꿀 수 있습니다.</p>
+<div class="callout tip"><p><strong>내장 제공자 인증:</strong> 선택한 모델에 아직 로그인되어 있지 않으면 인라인 <strong><code>&lt;provider&gt;</code>에 로그인</strong> 카드가 열립니다. <strong>로그인</strong>을 누른 뒤 휴대폰으로 <strong>QR 코드</strong>를 스캔하거나, 표시된 <strong>인증 코드</strong>와 함께 <strong>로그인 페이지 열기</strong>를 클릭하거나, 인증 코드 / <code>http://localhost/...</code> 콜백 URL을 붙여 넣고 <strong>인증</strong>을 누르세요.</p></div>
+<h3 id="s5-3">5.3 BYOK (사용자 API 키) 설정 및 원클릭 가져오기/내보내기<a class="heading-anchor" href="#s5-3" aria-label="Link">#</a></h3>
+<p><strong>Anthropic 호환(<code>/v1/messages</code>)</strong>, <strong>OpenAI 호환(<code>/chat/completions</code>)</strong>, <strong>OpenAI Responses(<code>/responses</code>)</strong> 3가지 프로토콜을 지원하며 설정은 데몬 로컬(<code>~/.imcodes/cc-presets.json</code>)에 저장됩니다.</p>
+<ol><li>툴바의 <strong>BYOK</strong>(또는 빠른 전환 메뉴의 <strong>BYOK 관리</strong>)를 눌러 <strong>BYOK 설정</strong>을 엽니다.</li><li><strong>방법 A · 원클릭 가져오기 (권장):</strong><ul><li>가져오기 창에서 <strong>클립보드에서 붙여넣기</strong>를 누르거나 기존 <strong><code>Codex config.toml</code></strong> / <strong><code>Preset JSON</code></strong> 스니펫을 붙여 넣고 <strong>파싱 및 채우기</strong>를 클릭합니다.</li><li>API 프로토콜, Base URL, API Key, 모델, 사용자 정의 HTTP 헤더, 리뷰 모델, 환경 변수가 자동으로 채워집니다. 저장된 프리셋은 <strong>JSON 내보내기</strong>로 다른 머신에 손쉽게 재사용할 수 있습니다.</li></ul></li><li><strong>방법 B · 수동 추가 / 편집:</strong><ul><li><strong>BYOK 이름</strong>(예: <code>MiniMax</code>), <strong>API 프로토콜</strong>, <strong>API Base URL</strong>, <strong>API Key</strong>(예시: <code>&lt;api-key&gt;</code>)를 입력합니다.</li><li><strong>모델 탐색</strong>으로 사용 가능한 모델을 자동 조회하고 필요에 따라 컨텍스트 창, HTTP 헤더, ENV 변수, 초기 메시지를 설정합니다.</li></ul></li><li><strong>BYOK 저장</strong>을 클릭합니다. 다른 탭에서 먼저 수정되었다면 자동으로 새로고침되어 확인 후 재시도할 수 있습니다.</li><li>빠른 전환 메뉴의 <strong>BYOK</strong> 필터 토글(<em>&quot;BYOK / 사용자 정의 API를 지원하는 SDK만 표시&quot;</em>)을 켜고 설정을 선택한 뒤 <strong>BYOK 적용 및 재실행</strong>을 누릅니다.</li></ol>
+<div class="callout"><p><strong>참고:</strong> 재연결 직후에는 <em>&quot;BYOK 설정 불러오는 중…&quot;</em>이 끝난 뒤 저장하세요. Codex는 <strong>OpenAI Responses(<code>/responses</code>)</strong> 및 <strong>Anthropic 호환</strong> 프리셋을 지원합니다(<code>/chat/completions</code> 미지원).</p></div>
+<h3 id="s5-4">5.4 실행 풀 및 7일 쿼터 자동 균형 배분<a class="heading-anchor" href="#s5-4" aria-label="Link">#</a></h3>
+<p><strong>감독 및 감사 설정</strong>에서 두 개의 풀에 역할별 모델을 배정합니다.</p>
+<ul><li><strong>개발 실행 풀 (기본):</strong> 고성능 구현 모델(<code>executor</code>)과 <strong>다른 벤더</strong>의 감사 모델(<code>auditor</code>)을 짝지어 단일 벤더의 사각지대를 제거합니다.</li><li><strong>이코노미 풀:</strong> 제한된 픽스처 수정, 문구 편집, 요약, 분류 같은 단순 작업은 저비용 모델로 라우팅합니다.</li><li><strong>7일 쿼터 자동 라우팅:</strong> 동일 저장소를 공유하는 여러 온라인 머신의 실시간 7일 여유분(<code>7d</code> 기준, <code>5h</code>는 단기 급증 참고용)을 확인해 무거운 작업을 사용률이 낮은 머신으로 자동 배정합니다.</li><li><strong>정체 시 자동 교체:</strong> 감사자가 멈추거나 승인된 작업을 거부하면 Brain이 <code>pair_reassign</code>으로 예비 노드에 즉시 교체합니다.</li></ul>
+<figure class="guide-figure"><img src="./assets/en/04-execution-pool.webp" alt="개발 및 이코노미 실행 풀 설정" loading="lazy" decoding="async"><figcaption>개발 및 이코노미 실행 풀 설정</figcaption></figure>
+<figure class="guide-figure"><img src="./assets/en/05-quota-7d-balance.webp" alt="멀티 서버 7일 쿼터 자동 균형 보기" loading="lazy" decoding="async"><figcaption>멀티 서버 7일 쿼터 자동 균형 보기</figcaption></figure>
+<hr>
+<nav class="chapter-pager" aria-label="Chapter navigation"><a class="pager-card prev" href="#ch4"><span class="pager-label">&larr; 이전 장</span><span class="pager-title">4장 · 로컬 제어, 제어 노드 및 Remote Computer Use</span></a><a class="pager-card next" href="#ch6"><span class="pager-label">다음 장 &rarr;</span><span class="pager-title">6장 · 작업 배분, 작업 사이드바, 전역 작업 모드 및 4계층 아이덴티티</span></a></nav></section>
+<section class="chapter" id="ch6-sec"><h2 id="ch6">6장 · 작업 배분, 작업 사이드바, 전역 작업 모드 및 4계층 아이덴티티<a class="heading-anchor" href="#ch6" aria-label="Link">#</a></h2>
+<h3 id="s6-1">6.1 작업을 배분하는 3가지 방법<a class="heading-anchor" href="#s6-1" aria-label="Link">#</a></h3>
+<ol><li><strong>대화형 배분:</strong> Brain 세션에 목표를 평문으로 말하면 저장소와 로그를 먼저 확인한 뒤 일급 하위 세션을 생성·재사용(<code>pair_create</code>)하고 선행 조건을 <code>dependsOn</code>으로 예약합니다.</li><li><strong>작업 사이드바:</strong> 채팅 옆에서 진행 중, 감사 중, 재작업, 대기열, 결정 대기 페어를 실시간 추적하며 구현/감사 이중 체크리스트를 펼칠 수 있습니다.</li><li><strong>전역 작업 모드:</strong> 원클릭 전체 보드 모드로 수십 개의 크로스 머신 병렬 작업을 한눈에 관리합니다.</li></ol>
+<figure class="guide-figure"><img src="./assets/en/06-global-task-mode.webp" alt="6대 머신에서 병렬 작업을 관리하는 전역 작업 모드" loading="lazy" decoding="async"><figcaption>6대 머신에서 병렬 작업을 관리하는 전역 작업 모드</figcaption></figure>
+<h3 id="s6-2">6.2 교차 벤더 감사 및 재작업 루프<a class="heading-anchor" href="#s6-2" aria-label="Link">#</a></h3>
+<p>실행자는 자신의 코드를 직접 채점할 수 없습니다. 타 벤더 감사자가 모든 인수 조건과 경계 조건을 검증하고 <code>P0</code> 결함을 <code>REWORK</code>로 차단하며 회귀 반례가 확인된 뒤에만 <code>PASS</code>를 부여합니다.</p>
+<figure class="guide-figure"><img src="./assets/en/07-audit-p0-blocking.webp" alt="P0 결함을 차단하고 재작업을 지시하는 교차 벤더 감사" loading="lazy" decoding="async"><figcaption>P0 결함을 차단하고 재작업을 지시하는 교차 벤더 감사</figcaption></figure>
+<h3 id="s6-3">6.3 고급 워크플로우: OpenSpec 전달 및 멀티 모델 팀 토론<a class="heading-anchor" href="#s6-3" aria-label="Link">#</a></h3>
+<p>일상적인 태스크 페어 외에도 대규모·고난도 과제를 위한 두 가지 협업 모드를 제공합니다.</p>
+<div class="table-wrap"><table><thead><tr><th>모드</th><th>적합한 상황</th><th>실전 권장 사항</th></tr></thead><tbody><tr><td><strong>태스크 페어 (Task Pairs)</strong></td><td><strong>대부분의 일상 및 중소규모 작업</strong></td><td>빠르고 격리된 worktree에서 실행자 + 타 벤더 감사 수행 — <strong>대부분의 일상 업무는 이것만으로 충분합니다</strong></td></tr><tr><td><strong>OpenSpec 워크플로우</strong></td><td><strong>장기·다중 모듈 복합 개발</strong></td><td><strong>OpenSpec 작성(제안, 설계, 명세, 작업 분해), 명세/구현 감사, 단계별 자동 전달</strong>을 끝까지 지원해 코딩 전 정렬을 고정</td></tr><tr><td><strong>팀 토론 (Team Discussion)</strong></td><td><strong>초고난도·정답이 열린 교착 문제</strong></td><td><strong>여러 모델과 타 벤더를 한 원탁에 모아</strong> 트레이드오프를 토론하고 사각지대를 찾습니다. 최신 모델이 강해져 평소엔 거의 필요 없지만 진짜 막힌 문제에서 매우 유용합니다</td></tr></tbody></table></div>
+<h3 id="s6-4">6.4 4계층 아이덴티티 (압축을 넘어 유지되는 시스템 규칙)<a class="heading-anchor" href="#s6-4" aria-label="Link">#</a></h3>
+<p>4계층 아이덴티티는 컨텍스트 압축 이후에도 사라지지 않는 <strong>영구 시스템 규칙 프롬프트</strong>입니다.</p>
+<div class="table-wrap"><table><thead><tr><th>계층</th><th>범위</th><th>대표 규칙</th></tr></thead><tbody><tr><td><strong>User</strong></td><td>모든 프로젝트·서버 전역</td><td>개인 스타일, 절대 금지선, 기본 워크플로우</td></tr><tr><td><strong>Project</strong></td><td>저장소 범위 (피어 간 자동 동기화)</td><td>아키텍처 불변식, 테스트 명령, 협업 토폴로지</td></tr><tr><td><strong>Session</strong></td><td>단일 로컬 창 / 머신</td><td><strong>전용 에이전트 및 맞춤 워크플로우:</strong> 보안 리뷰어, 릴리스 담당, 장애 트리아지 등 창마다 고유한 역할과 SOP, 출력 형식을 지정해도 다른 프로젝트에 영향을 주지 않음</td></tr><tr><td><strong>Pair</strong></td><td>단일 태스크 페어 전용</td><td>임시 환경 제한 및 인수인계 메모 (종료 시 격리)</td></tr></tbody></table></div>
+<p>과거 디버깅 사실과 배경은 온디맨드 <strong>메모리</strong>에 두고, 항상 지켜야 할 규칙만 아이덴티티에 저장하세요.</p>
+<h3 id="s6-5">6.5 /handoff 고속 컨텍스트 리셋 및 크로스 머신 인계<a class="heading-anchor" href="#s6-5" aria-label="Link">#</a></h3>
+<ul><li><strong><code>/handoff</code> (핵심 명령 — <code>/compact</code>보다 훨씬 빠름):</strong> 대화가 길어지거나 무거워지면 <strong><code>/handoff</code></strong>를 전송해 깨끗한 새 컨텍스트 창을 열고 <strong>최근 기록에서 핵심 진행 상황만 즉시 인계</strong>하세요. 무거운 압축을 기다릴 때보다 훨씬 빠르며 전체 타임라인과 4계층 아이덴티티는 그대로 유지되고 세부 내용은 <code>session_history</code>로 언제든 조회됩니다.</li><li><strong>교차 SDK 전환 및 인계:</strong> 상단 모델 선택기의 <strong>SDK 전환 및 인계</strong>로 다른 제공자로 옮겨도 현재 맥락과 작업 흐름이 자동으로 이어집니다.</li><li><strong>머신 쿼터 100% 도달 시 자동 인계:</strong> 주력 머신이 쿼터 한도에 닿으면 다른 머신이나 프로젝트가 정확한 이전 대화(<code>session_history</code> / <code>collab_send</code>)를 읽고 설명 반복 없이 바로 이어서 작업합니다.</li></ul>
+<h3 id="s6-6">6.6 입력창 단축 접두사 및 5대 인라인 참조 캡슐<a class="heading-anchor" href="#s6-6" aria-label="Link">#</a></h3>
+<div class="table-wrap"><table><thead><tr><th>접두사</th><th>동작</th><th>정규 토큰 / 예시</th></tr></thead><tbody><tr><td><code>/</code></td><td>슬래시 명령</td><td><strong><code>/handoff</code></strong> (고속 컨텍스트 리셋·인계), <code>/compact</code>, <code>/stop</code>, <code>/model</code></td></tr><tr><td><code>#</code></td><td>저장된 스니펫</td><td><code>#review</code>, 점검 템플릿</td></tr><tr><td><code>@</code></td><td>프로젝트 파일 및 에이전트 멘션</td><td><code>@src/app.tsx</code>, <code>@@all+</code></td></tr><tr><td><code>;</code></td><td>마스킹된 개인 별칭</td><td><code>;;(prod-eu-01)</code> (이름만 표시, 비밀값 비노출)</td></tr><tr><td><code>^</code></td><td>제어 노드 / 원격 데스크톱 호스트</td><td><code>^^(&lt;nodeId&gt;)-(&lt;name&gt;)</code> 또는 <code>[RemoteDesktop: …]</code></td></tr><tr><td><code>:</code></td><td>서버 참조</td><td><code>::(&lt;serverId&gt;)-(&lt;name&gt;)</code></td></tr><tr><td><code>$</code></td><td>Agent Skills</td><td><code>$$(&lt;skillName&gt;)</code></td></tr><tr><td><code>&amp;</code></td><td>클라우드 문서 참조</td><td>클라우드 문서 캡슐 자동 삽입 (제목 + <code>docId</code>)</td></tr><tr><td><code>%</code></td><td>작업 참조</td><td>진행 중·완료된 작업 연결</td></tr></tbody></table></div>
+<div class="callout tip"><p><strong>채팅과 입력창의 원자적 인라인 캡슐:</strong> <strong>5대 참조 가족</strong>(<em>클라우드 문서, 제어 노드/원격 데스크톱, 서버, Agent Skills, 별칭</em>)은 <strong>채팅 메시지</strong>에서 원클릭 <strong>복사</strong>·<strong>인용</strong>이 가능한 리치 캡슐로 렌더링되며(선택 복사 시 정규 마커 복원), <strong>입력창</strong>에서도 <code>Backspace</code>, <code>Delete</code>, 모바일 소프트 키보드, 다중 선택으로 통째로 지워지는 원자적 캡슐로 동작해 한중일 IME 입력을 방해하지 않습니다.</p></div>
+<h3 id="s6-7">6.7 결과물 바 (Deliverables Bar)<a class="heading-anchor" href="#s6-7" aria-label="Link">#</a></h3>
+<p>에이전트가 만든 영상, 리포트, 문서, 이미지, 압축 파일은 <strong>최근 결과물</strong>에 모여 범위(<em>전체 / 이 머신 / 이 프로젝트 / 이 세션</em>)와 유형별 필터링, 미리보기, 다운로드, 폴더 열기, 경로 복사, 고정, 출처 이동을 지원합니다.</p>
+<hr>
+<nav class="chapter-pager" aria-label="Chapter navigation"><a class="pager-card prev" href="#ch5"><span class="pager-label">&larr; 이전 장</span><span class="pager-title">5장 · 모델 전환, BYOK 및 실행 풀</span></a><a class="pager-card next" href="#ch7"><span class="pager-label">다음 장 &rarr;</span><span class="pager-title">7장 · 워크스페이스(집계형 탭), 사이드바 고정 및 파워 워크벤치</span></a></nav></section>
+<section class="chapter" id="ch7-sec"><h2 id="ch7">7장 · 워크스페이스(집계형 탭), 사이드바 고정 및 파워 워크벤치<a class="heading-anchor" href="#ch7" aria-label="Link">#</a></h2>
+<h3 id="s7-1">7.1 워크스페이스 (크로스 서버 · 멀티 프로젝트 탭 바)<a class="heading-anchor" href="#s7-1" aria-label="Link">#</a></h3>
+<p><strong>워크스페이스(<code>Workspace</code>)</strong>는 IM.codes의 핵심 일상 기능입니다. 한 대의 사무용 PC에서 여러 프로젝트를 돌리거나 회사·집·클라우드 서버를 함께 관리해도 <strong>왼쪽 서버 목록을 왔다 갔다 할 필요 없이</strong> 자주 쓰는 메인 세션을 상단 탭 바 하나에 모아 원클릭으로 전환할 수 있습니다.</p>
+<div class="table-wrap"><table><thead><tr><th>작업</th><th>UI 조작</th><th>동작</th></tr></thead><tbody><tr><td><strong>빠른 추가</strong></td><td>세션 메뉴 → <strong>워크스페이스에 추가</strong></td><td>현재 메인 세션을 크로스 서버 워크스페이스 바에 바로 고정</td></tr><tr><td><strong>검색 및 일괄 선택</strong></td><td><strong>세션 추가</strong> → <strong>워크스페이스에 세션 추가</strong></td><td>서버 또는 세션 이름으로 검색해 여러 머신(팀 <strong>공유</strong> 세션 포함)을 선택하고 <strong>완료</strong> 클릭</td></tr><tr><td><strong>순서 변경</strong></td><td><strong>드래그하여 정렬</strong></td><td>마우스 드래그(터치 화면은 길게 눌러 드래그)로 탭 순서 재배치</td></tr><tr><td><strong>소속 서버 이동</strong></td><td>탭 메뉴 → <strong>소속 서버로 이동</strong></td><td>해당 세션이 속한 호스트 서버 화면으로 즉시 이동</td></tr><tr><td><strong>바 정리</strong></td><td>탭 메뉴 → <strong>워크스페이스에서 제거</strong></td><td>탭 바에서만 해제하며 세션을 중지하거나 삭제하지 않음</td></tr></tbody></table></div>
+<ul><li><strong>탭별 오프라인·재연결 격리:</strong> 한 머신이 오프라인이 되거나 재시작해도 해당 탭만 <strong>서버 오프라인</strong> / <strong>연결 중...</strong> / <strong>데몬 대기 중...</strong>과 개별 <strong>재시도</strong> 버튼을 표시하며 다른 머신 세션은 중단 없이 계속 스트리밍됩니다.</li></ul>
+<figure class="guide-figure"><img src="./assets/en/14-workspace-sidebar.webp" alt="⊞로 세션 목록을 숨겨 파일 → 변경 사항(Git diff)을 상단에 배치한 사이드바" loading="lazy" decoding="async"><figcaption>⊞로 세션 목록을 숨겨 파일 → 변경 사항(Git diff)을 상단에 배치한 사이드바</figcaption></figure>
+<h3 id="s7-2">7.2 멀티 서버 사이드바 제어<a class="heading-anchor" href="#s7-2" aria-label="Link">#</a></h3>
+<ul><li><strong>세션 목록을 숨겨 Git 변경 사항을 맨 위에 고정:</strong> 활성 탭이 이미 상단 바에 있으므로 사이드바 헤더의 <strong><code>⊞</code></strong> 토글로 중복 세션 트리를 숨기고 <strong>파일 → 변경 사항</strong>(실시간 <code>ADDED</code> / <code>MODIFIED</code> 목록과 <code>+ / -</code> 줄 수, 원클릭 Diff)과 <strong>예약 작업</strong>을 상단에 띄울 수 있습니다.</li><li><strong>접기 및 펼치기:</strong> 언제든 사이드바를 접어 작업 영역을 넓힐 수 있습니다.</li><li><strong>서버 고정:</strong> <strong>📌 서버 고정</strong> / <strong>고정 해제</strong>로 주력 머신을 맨 위에 유지합니다.</li><li><strong>사이드바 고정:</strong> <strong>파일 / 변경 사항</strong>, 저장소 CI, 예약 작업을 사이드바에 고정하거나 해제할 수 있습니다.</li></ul>
+<h3 id="s7-3">7.3 세션 탭 고정 (중지 방지 보호)<a class="heading-anchor" href="#s7-3" aria-label="Link">#</a></h3>
+<p><code>SessionTabs</code>의 탭 메뉴를 엽니다.</p>
+<ul><li><strong>📌 고정:</strong> 탭을 왼쪽 끝에 고정하고 실수로 중지되지 않도록 보호합니다(<em>&quot;중지하기 전에 탭 고정을 해제하세요&quot;</em> 안내 표시).</li><li><strong>📌 고정 해제:</strong> 보호 상태를 해제합니다.</li><li><strong>드래그 정렬:</strong> 메인 세션과 하위 세션 탭을 원하는 순서로 배치합니다.</li></ul>
+<h3 id="s7-4">7.4 분할 보기, Git Diff 및 고정 포트 로컬 미리보기<a class="heading-anchor" href="#s7-4" aria-label="Link">#</a></h3>
+<ul><li>작업 카드의 나란히 보기 버튼으로 실행자와 감사자를 동시에 확인합니다.</li><li>IM.codes를 벗어나지 않고 저장소 파일과 <strong>Git diff</strong>를 검토합니다.</li><li>채팅에 올라온 localhost 개발 서버 링크(예: <code>http://127.0.0.1:19299</code>)를 클릭하면 재연결 시에도 같은 터널을 재사용하는 <strong>고정 포트 프록시 미리보기</strong>가 열립니다.</li></ul>
+<figure class="guide-figure"><img src="./assets/en/08-git-diff-preview.webp" alt="Git diff 검토와 고정 포트 localhost 미리보기" loading="lazy" decoding="async"><figcaption>Git diff 검토와 고정 포트 localhost 미리보기</figcaption></figure>
+<hr>
+<nav class="chapter-pager" aria-label="Chapter navigation"><a class="pager-card prev" href="#ch6"><span class="pager-label">&larr; 이전 장</span><span class="pager-title">6장 · 작업 배분, 작업 사이드바, 전역 작업 모드 및 4계층 아이덴티티</span></a><a class="pager-card next" href="#ch8"><span class="pager-label">다음 장 &rarr;</span><span class="pager-title">8장 · 내장 4K 원격 데스크톱 (AIDesk) 및 데스크톱 월</span></a></nav></section>
+<section class="chapter" id="ch8-sec"><h2 id="ch8">8장 · 내장 4K 원격 데스크톱 (AIDesk) 및 데스크톱 월<a class="heading-anchor" href="#ch8" aria-label="Link">#</a></h2>
+<h3 id="s8-1">8.1 포트 포워딩 없는 4K WebRTC 원격 데스크톱<a class="heading-anchor" href="#s8-1" aria-label="Link">#</a></h3>
+<p>온라인 제어 노드를 클릭하면 브라우저, 데스크톱 앱 또는 스마트폰에서 <strong>AIDesk</strong>(<a href="https://aidesk.to" target="_blank" rel="noopener">https://aidesk.to</a>)가 바로 열립니다.</p>
+<ul><li>가능할 때 WebRTC P2P 직접 연결, 불가 시 자동 릴레이 폴백</li><li>멀티 모니터 전환, <strong>보기 / 제어</strong> 모드, 화면 맞춤 / 실제 크기, 양방향 클립보드, 파일 전송</li><li>모바일 터치 / 가상 마우스 전환 및 단축키 바 지원</li></ul>
+<figure class="guide-figure"><img src="./assets/en/09-aidesk-4k-rd.webp" alt="AIDesk 4K 저지연 원격 데스크톱 제어" loading="lazy" decoding="async"><figcaption>AIDesk 4K 저지연 원격 데스크톱 제어</figcaption></figure>
+<h3 id="s8-2">8.2 데스크톱 월 (최대 16대 호스트)<a class="heading-anchor" href="#s8-2" aria-label="Link">#</a></h3>
+<p>제어 노드 패널의 <strong>Wall</strong>을 클릭하면 최대 <strong><code>16</code>대 호스트</strong>(<code>WALL_MAX_HOSTS: 16</code>)를 동시에 모니터링하고 즉시 전환할 수 있어 QA 랩, 빌드 팜, 멀티 오피스 환경에 적합합니다.</p>
+<h3 id="s8-3">8.3 선택 하드웨어 확장: AIKVM (<code>~$15</code> AIKVMbox)<a class="heading-anchor" href="#s8-3" aria-label="Link">#</a></h3>
+<p>소프트웨어 에이전트가 닿지 않는 베어메탈 BIOS 진입, OS 프리징 복구, 클린 OS 재설치가 필요하다면 선택형 <strong><code>AIKVM</code></strong>(<a href="https://aikvm.net" target="_blank" rel="noopener">https://aikvm.net</a>) 노드를 추가하세요.</p>
+<ul><li>레퍼런스 <strong><code>~$15</code> <code>AIKVMbox</code></strong> 하드웨어 (중고 Amlogic S805 + MS2109 HDMI 캡처 동글; <code>7.5 MB</code> 단일 정적 바이너리)</li><li><strong><code>1080p · 최대 60 FPS</code></strong>, <strong>하드웨어 H.264</strong>(자동 MJPEG 폴백), USB OTG HID 키보드/마우스, 가상 미디어(MSD) ISO 마운트, 선택형 ATX GPIO 전원 제어 지원</li></ul>
+<figure class="guide-figure"><img src="../aikvm-control-h264.png" alt="AIKVMbox 1080p 하드웨어 H.264 BIOS 수준 제어 화면" loading="lazy" decoding="async"><figcaption>AIKVMbox 1080p 하드웨어 H.264 BIOS 수준 제어 화면</figcaption></figure>
+<hr>
+<nav class="chapter-pager" aria-label="Chapter navigation"><a class="pager-card prev" href="#ch7"><span class="pager-label">&larr; 이전 장</span><span class="pager-title">7장 · 워크스페이스(집계형 탭), 사이드바 고정 및 파워 워크벤치</span></a><a class="pager-card next" href="#ch9"><span class="pager-label">다음 장 &rarr;</span><span class="pager-title">9장 · 예약 작업 (Cron) 및 개방형 자동화</span></a></nav></section>
+<section class="chapter" id="ch9-sec"><h2 id="ch9">9장 · 예약 작업 (Cron) 및 개방형 자동화<a class="heading-anchor" href="#ch9" aria-label="Link">#</a></h2>
+<h3 id="s9-1">9.1 예약 작업 (GUI 패널 + AI 자율 Cron + 장기 작업 하트비트)<a class="heading-anchor" href="#s9-1" aria-label="Link">#</a></h3>
+<p>사이드바의 <strong>예약 작업</strong>에서 시각적으로 관리하거나 채팅에서 AI에게 직접 요청하세요.</p>
+<ul><li><strong>AI 자동 생성 및 종료:</strong> cron 문법을 외울 필요 없이 채팅으로 <em>&quot;평일 오전 9시에 CI 확인해 줘&quot;</em> 또는 <em>&quot;야간 점검 일시 중지/삭제해 줘&quot;</em>라고 말하면 AI가 내장 도구(<code>cron_create</code> / <code>cron_pause</code> / <code>cron_resume</code> / <code>cron_delete</code>)로 직접 처리합니다.</li><li><strong>장기 작업 자기 감독 하트비트:</strong> 여러 단계나 야간 작업이 걸린 워크플로우에서는 Brain AI가 자동으로 <strong>자기 감독 유지보수 cron</strong>(<code>cron_create_self</code>, <code>until_complete</code>)을 등록해 단계 진행과 정체 복구를 감시합니다. 모든 단계가 완료되면 자동으로 취소·정리(<code>cron_cancel_self</code>)하므로 <strong>작업을 던져 두고 편히 자고 일어나 결과물을 확인할 수 있습니다</strong>.</li><li><strong>시각 선택기 및 고급 Cron:</strong> 시각 빌더와 표준 5필드 cron 식(최소 간격 <strong>5분</strong>)을 모두 지원합니다.<ul><li><code>0 9 * * 1-5</code> — 평일 오전 9:00 CI 및 상태 요약</li></ul><ul><li><code>*/30 * * * *</code> — 30분 간격 상태 모니터링</li></ul><ul><li><code>0 2 * * *</code> — 매일 새벽 2:00 크로스 OS 회귀 점검</li></ul></li><li><strong>백프레셔 및 실행 이력:</strong> 기본으로 <strong>유휴 상태일 때만 실행</strong>이 켜져 바쁜 세션에 프롬프트가 쌓이지 않으며 <strong>반복 실행</strong> / <strong>완료 시까지</strong>(<code>until_complete</code>) 정책, 출력 펼치기 지원 <strong>실행 이력</strong>, 원클릭 일시 중지·재개·편집·삭제를 제공합니다.</li></ul>
+<h3 id="s9-2">9.2 로컬 imcodes send: 외부 세계와 3줄로 연결하기 (커스텀 아이덴티티 및 내부 메시징)<a class="heading-anchor" href="#s9-2" aria-label="Link">#</a></h3>
+<p><code>imcodes send</code>는 스크립트, 웹훅, 알림 훅, 챗봇의 외부 이벤트를 <strong>로컬 머신의 모든 활성 세션 창</strong>으로 즉시 전달합니다(서버 간 전송은 <code>collab_send</code> 사용). 기본 저장소 PR·CI/CD 콜백 외에도 GitHub PR, Issue, Projects 보드, 알림, 티켓, 챗봇을 자유롭게 실시간 AI 작업으로 바꿀 수 있습니다.</p>
+<ul><li><strong><code>--callback &lt;url&gt;</code> + <code>--callback-meta &lt;json&gt;</code> (결정적 비동기 웹훅):</strong> 자체 웹훅/브리지 서버에 적합합니다. 호출 즉시 <code>dispatchId</code>와 <code>messageId</code>를 반환하고, 턴이 종료(또는 오류·시간 초과)되면 데몬이 결과 JSON을 <code>&lt;url&gt;</code>로 비동기 <code>POST</code>하면서 <code>--callback-meta</code>(<code>chat_id</code>, <code>msg_id</code>, <code>ticket_id</code> 등)를 원형 그대로 함께 돌려줍니다. 선택적으로 <code>--callback-header</code> 및 <code>--callback-timeout &lt;sec&gt;</code>를 지정할 수 있습니다.</li><li><strong><code>--callback-doc &lt;파일 또는 텍스트&gt;</code> (AI 주도 구조화 콜백, 단독 또는 병행):</strong> GitHub PR/Issue/Projects 보드, Slack 블록, Discord 임베드, Telegram 봇, Jira 상태 전환, 파일 업로드처럼 맞춤 파라미터가 필요할 때 콜백 명세/API 문서(인라인 텍스트, 파일 경로 또는 <code>@경로</code>)와 <code>--callback-meta</code>를 전달하면 AI가 별도 어댑터 서버 없이 외부 API를 직접 호출합니다.</li><li><strong><code>--reply</code> (내부 세션 간 답장):</strong> <strong>관리되는 IM.codes 세션</strong>끼리의 호출 전용(<code>IMCODES_SESSION</code> 필수)이며 외부 호출자용이 아닙니다.</li></ul>
+<div class="callout tip"><p><strong>토큰 절약 모범 사례 (권장):</strong> <strong>자주 호출하는 외부 콜백 인터페이스</strong>(GitHub PR/Issue/Projects 웹훅, Slack, Discord, Telegram, WhatsApp, Microsoft Teams, Jira, Linear, 고정 스키마 내부 스크립트 등)는 매번 <code>--callback-doc</code>으로 재전송하는 대신 <strong>해당 창의 Session Identity 파일에 저장</strong>하세요. 프롬프트 프리픽스 캐시가 유지되어 불필요한 입력 토큰 소모와 대화창 비대화를 막아 주며, 매 호출은 짧은 이벤트 파라미터(또는 <code>--callback-meta</code>)만 담으면 됩니다.</p></div>
+<div class="code-block"><div class="code-head"><span>bash</span><button type="button" class="copy-btn">복사</button></div><pre><code class="lang-bash"># 모드 A: --callback-meta로 컨텍스트를 보존하는 결정적 웹훅 콜백
+imcodes send &quot;Ops&quot; &quot;main 브랜치 테스트 실패 — /tmp/ci.log 확인 후 수정&quot; \
+  --callback &quot;https://hooks.example.com/imcodes/result&quot; \
+  --callback-meta &#x27;{&quot;channel&quot;:&quot;slack&quot;,&quot;thread_ts&quot;:&quot;1735123456.001&quot;,&quot;ticket&quot;:&quot;INC-42&quot;}&#x27; \
+  --callback-header &quot;Authorization: Bearer YOUR_TOKEN&quot;
+
+# 모드 B: AI가 외부 API/스크립트를 풍부한 파라미터로 직접 호출하는 단독 --callback-doc
+imcodes send &quot;Ops&quot; &quot;오늘 알림을 요약하고 차트를 #ops에 게시&quot; \
+  --callback-doc @/opt/bots/slack-reply-spec.md \
+  --callback-meta &#x27;{&quot;channel&quot;:&quot;C0123OPS&quot;,&quot;thread_ts&quot;:&quot;1735123456.001&quot;}&#x27;
+
+# 현재 프로젝트의 모든 세션으로 단방향 브로드캐스트
+imcodes send --all &quot;마이그레이션 완료, 각 세션에서 확인해 주세요&quot;
+
+# 내부 관리 세션 간 전송 및 자동 답장 라우팅 (IMCODES_SESSION 필수)
+IMCODES_SESSION=deck_myapp_brain \
+  imcodes send &quot;Plan&quot; &quot;src/api.ts 변경 사항을 검토해 주세요&quot; --reply</code></pre></div>
+<div class="code-block"><div class="code-head"><span>python</span><button type="button" class="copy-btn">복사</button></div><pre><code class="lang-python"># monitor.py — 로그를 감시하고 --callback + --callback-meta로 결정적 응답 수신
+import json, subprocess, time
+
+while True:
+    with open(&quot;/var/log/app.log&quot;) as f:
+        for line in f:
+            if &quot;ERROR&quot; in line:
+                subprocess.run([
+                    &quot;imcodes&quot;, &quot;send&quot;, &quot;Ops&quot;,
+                    f&quot;운영 SOP에 따라 이 오류를 조사하고 수정안을 작성:\n{line}&quot;,
+                    &quot;--callback&quot;, &quot;http://127.0.0.1:8080/imcodes/callback&quot;,
+                    &quot;--callback-meta&quot;, json.dumps({&quot;source&quot;: &quot;app.log&quot;, &quot;host&quot;: &quot;prod-1&quot;})
+                ])
+    time.sleep(30)</code></pre></div>
+<div class="callout tip"><p><strong>조합 가능한 3요소 (외부 세계 ↔ 맞춤형 AI 플릿):</strong> <strong><code>imcodes send --callback / --callback-meta / --callback-doc</code> (외부 유입 및 유연한 회신)</strong> + <strong>커스텀 Session Identity (전용 역할, SOP 및 재사용 가능한 API 규격)</strong> + <strong>IM.codes 내부 메시징 (로컬 <code>send_im_message</code> / <code>--reply</code>, 서버 간 <code>collab_send</code>, 태스크 페어)</strong>를 결합하면 외부 세계를 원하는 방식으로 연결할 수 있습니다.</p><ol><li><strong>외부 트리거 연결 (이벤트 → 실시간 작업):</strong> <strong>GitHub PR, Issue, Projects 보드</strong>는 물론 Slack, Discord, Telegram, WhatsApp, Microsoft Teams, 이메일, Jira/Linear 티켓, GitHub Actions 웹훅, PagerDuty 알림을 3줄로 목표 창에 바로 연결합니다.</li><li><strong>전용 Session Identity로 처리:</strong> 수신 창마다 고유한 역할과 SOP(온콜 SRE, 티켓 분류 봇, 리서치 분석가, 릴리스 담당)를 유지합니다.</li><li><strong>내부 협업 후 외부 콜백:</strong> 내부 메시지 버스로 다른 창, 피어 서버, 제어 노드, 클라우드 문서와 협업한 뒤 <code>--callback &lt;url&gt;</code> + <code>--callback-meta</code> 또는 <code>--callback-doc</code>으로 결과를 돌려줍니다.</li></ol></div>
+<div class="callout warn"><p><strong>보안 요구 사항 (자동 일괄 컴퓨터 제어):</strong> <code>imcodes send</code> 기반 에이전트가 <strong>컴퓨터를 자동·일괄 제어</strong>(원격 실행, 파일 전송, Remote Computer Use)해야 할 때는 무단 접근을 막기 위해 반드시 <strong>요청을 시작하는 워커 데몬</strong>을 먼저 승인해야 합니다.</p><ol><li><strong>대시보드 → 장치</strong>를 엽니다(또는 사이드바에서 해당 서버를 우클릭 → <strong>설정</strong>으로 바로 이동).</li><li><strong>CLI 제어 열기</strong>를 켜고 제어할 <strong>허가된 그룹</strong>만 체크합니다.</li><li><strong>Fail-closed 최소 권한 경계:</strong> 체크된 그룹 안의 제어 노드만 제어 가능하며(<strong>체크되지 않은 그룹과 비공개 미그룹 머신은 기본 제외</strong>), 온라인 리스 확인이 실패하면 <strong>CLI 제어 다시 확인</strong>을 누를 때까지 자동 중단됩니다. 자동 잠금 해제는 <strong>제어 대상 컴퓨터의 MCP 자동 잠금 해제 허용</strong>을 명시적으로 켠 경우에만 동작합니다(로컬 자동 잠금 해제가 켜진 승인 그룹 호스트 한정, 비밀번호는 호스트를 벗어나지 않으며 매 해제 시 보안 알림 및 감사 로그 기록).</li></ol></div>
+<h3 id="s9-3">9.3 관리형 MCP 및 Agent Skills<a class="heading-anchor" href="#s9-3" aria-label="Link">#</a></h3>
+<ul><li><strong>MCP 서버:</strong> 채팅에서 직접 MCP 서버 목록 조회, 설치, 활성화, 비활성화, 제거를 요청하세요. IM.codes가 내장 <code>capability_list</code> / <code>capability_install</code> / <code>capability_status</code> / <code>capability_manage</code> 도구를 사용해 해당 호스트의 지원 에이전트 설정에 동기화합니다.</li><li><strong>Agent Skills:</strong> 업스트림 오픈소스 CLI로 직접 관리합니다.</li></ul>
+<div class="code-block"><div class="code-head"><span>bash</span><button type="button" class="copy-btn">복사</button></div><pre><code class="lang-bash">npx skills find &lt;query&gt;
+npx skills add &lt;source&gt;
+npx skills list
+npx skills update</code></pre></div>
+<hr>
+<nav class="chapter-pager" aria-label="Chapter navigation"><a class="pager-card prev" href="#ch8"><span class="pager-label">&larr; 이전 장</span><span class="pager-title">8장 · 내장 4K 원격 데스크톱 (AIDesk) 및 데스크톱 월</span></a><a class="pager-card next" href="#ch10"><span class="pager-label">다음 장 &rarr;</span><span class="pager-title">10장 · 클라우드 문서 및 팀 공유</span></a></nav></section>
+<section class="chapter" id="ch10-sec"><h2 id="ch10">10장 · 클라우드 문서 및 팀 공유<a class="heading-anchor" href="#ch10" aria-label="Link">#</a></h2>
+<p>IM.codes에는 클라우드 문서 워크스페이스가 내장되어 있어 사양서, 스프레드시트, 슬라이드, 운영 런북이 코드와 같은 파이프라인에 공존합니다.</p>
+<ul><li><strong>Word (<code>.docx</code>)</strong>, <strong>Excel (<code>.xlsx</code>)</strong>, <strong>PowerPoint (<code>.pptx</code>)</strong>, <strong>Markdown (<code>.md</code>)</strong>, <strong>일반 텍스트 (<code>.txt</code>)</strong> 지원</li><li>에이전트가 <code>cloud_docs</code>(또는 <code>imcodes cloud-docs</code> CLI)로 문서를 직접 읽기, 생성, 편집, 변환, 업로드, 공유</li><li>별도 멤버 목록을 유지할 필요 없이 <strong>제어 노드 그룹</strong> 기준으로 보기/편집 권한 공유</li><li>자주 쓰는 런북을 <strong>AI 스킬 인덱스에 고정</strong>하면 에이전트가 필요할 때 자동으로 참조</li></ul>
+<figure class="guide-figure"><img src="./assets/en/11-clouddocs-collab.webp" alt="AI 편집과 그룹 공유를 지원하는 클라우드 문서 협업" loading="lazy" decoding="async"><figcaption>AI 편집과 그룹 공유를 지원하는 클라우드 문서 협업</figcaption></figure>
+<hr>
+<nav class="chapter-pager" aria-label="Chapter navigation"><a class="pager-card prev" href="#ch9"><span class="pager-label">&larr; 이전 장</span><span class="pager-title">9장 · 예약 작업 (Cron) 및 개방형 자동화</span></a><a class="pager-card next" href="#ch11"><span class="pager-label">다음 장 &rarr;</span><span class="pager-title">11장 · 모바일, iPad 및 Apple Watch 커맨드 센터</span></a></nav></section>
+<section class="chapter" id="ch11-sec"><h2 id="ch11">11장 · 모바일, iPad 및 Apple Watch 커맨드 센터<a class="heading-anchor" href="#ch11" aria-label="Link">#</a></h2>
+<p>iOS, iPadOS, Android용 IM.codes는 기능이 축소된 뷰어가 아니라 <strong>데스크톱 워크벤치와 완전 동일한 기능</strong>을 제공합니다. 워크스페이스, 모델 및 BYOK 전환, <code>/handoff</code>, 5대 인라인 참조 캡슐, 전역 작업 모드, 4계층 아이덴티티, 예약 작업, Git 파일 변경 및 Diff, 고정 포트 localhost 미리보기, 클라우드 문서, 결과물 바, 제어 노드를 주머니 속에서 그대로 사용할 수 있습니다.</p>
+<p>책상을 벗어났을 때 가장 자주 쓰는 일상 워크플로우 3가지는 다음과 같습니다.</p>
+<figure class="guide-figure"><img src="./assets/en/12-mobile-3stage.webp" alt="가장 자주 쓰는 모바일 워크플로우: 모든 대화·작업, 배분·승인, 무료 4K AI Desk" loading="lazy" decoding="async"><figcaption>가장 자주 쓰는 모바일 워크플로우: 모든 대화·작업, 배분·승인, 무료 4K AI Desk</figcaption></figure>
+<h3 id="s11-1">11.1 가장 많이 쓰는 모바일 일상 워크플로우 3가지<a class="heading-anchor" href="#s11-1" aria-label="Link">#</a></h3>
+<ol><li><strong>모든 대화 및 실시간 작업:</strong> 연결된 모든 머신의 도구 호출, 스트리밍 출력, 작업 진행률을 몇 초 만에 확인합니다.</li><li><strong>음성/텍스트 배분 및 잠금 화면 승인:</strong> 언제든 음성이나 텍스트로 지시하고, 결정 요청이 오면 **앱을 열지 않고 iOS 잠금 화면 알림을 내려 *권장 항목 승인***을 탭합니다.</li><li><strong>무료 4K AI Desk 원격 데스크톱 및 Remote Computer Use:</strong> 포트 포워딩 없는 4K 원격 데스크톱을 즉시 열거나 AI에게 원격 노드 조작을 맡깁니다.</li></ol>
+<h3 id="s11-2">Apple Watch 및 모바일 코드 리뷰<a class="heading-anchor" href="#s11-2" aria-label="Link">#</a></h3>
+<p>Apple Watch에서는 손목을 들어 읽지 않은 개수와 푸시 알림을 확인하고 음성으로 짧은 후속 지시를 보낼 수 있습니다. iPhone과 iPad에서는 이동 중에도 <strong>Git diff</strong>를 검토하고 고정 포트 localhost 미리보기 링크로 UI 빌드를 검증할 수 있습니다.</p>
+<figure class="guide-figure"><img src="./assets/en/13-mobile-watch-strip.webp" alt="iPhone과 Apple Watch 실시간 동기화 및 음성 배분" loading="lazy" decoding="async"><figcaption>iPhone과 Apple Watch 실시간 동기화 및 음성 배분</figcaption></figure>
+<hr>
+<nav class="chapter-pager" aria-label="Chapter navigation"><a class="pager-card prev" href="#ch10"><span class="pager-label">&larr; 이전 장</span><span class="pager-title">10장 · 클라우드 문서 및 팀 공유</span></a><a class="pager-card next" href="#ch12"><span class="pager-label">다음 장 &rarr;</span><span class="pager-title">12장 · 문제 해결, 보안 및 라이선스</span></a></nav></section>
+<section class="chapter" id="ch12-sec"><h2 id="ch12">12장 · 문제 해결, 보안 및 라이선스<a class="heading-anchor" href="#ch12" aria-label="Link">#</a></h2>
+<h3 id="s12-1">12.1 빠른 문제 해결 표<a class="heading-anchor" href="#s12-1" aria-label="Link">#</a></h3>
+<div class="table-wrap"><table><thead><tr><th>증상</th><th>예상 원인</th><th>해결 방법</th></tr></thead><tbody><tr><td>Windows: <code>imcodes</code> 명령을 인식하지 못함</td><td>npm 전역 경로가 <code>PATH</code>에 없음</td><td><code>npm prefix -g</code> 실행 후 <code>setx PATH &quot;&lt;dir&gt;;%PATH%&quot;</code>로 추가하고 터미널 재실행</td></tr><tr><td>Windows: 업그레이드 후 데몬 중지</td><td>Node 버전 변경 또는 오래된 워치독</td><td><code>imcodes repair-watchdog</code> 실행 후 <code>%USERPROFILE%\.imcodes\watchdog.log</code> 확인</td></tr><tr><td>macOS: 원격 데스크톱이 보기 전용임</td><td>손쉬운 사용 권한 누락</td><td>개인정보 보호 및 보안에서 화면 기록과 손쉬운 사용을 모두 활성화</td></tr><tr><td>Windows: 제어 노드 헬퍼 차단됨</td><td>보안 소프트웨어 격리</td><td><code>C:\ProgramData\imcodes-node\</code>를 예외 목록에 추가 후 재시도</td></tr><tr><td>세션 탭을 중지할 수 없음</td><td>탭이 고정되어 있음</td><td>먼저 <strong>📌 고정 해제</strong>를 누른 뒤 중지</td></tr><tr><td>BYOK 저장 충돌 / 불러오기 미완료</td><td>동시 편집 또는 동기화 진행 중</td><td>불러오기가 끝난 뒤 새로고침된 설정을 확인하고 다시 저장</td></tr><tr><td>예약 작업 실행 건너뜀</td><td><em>유휴 상태일 때만 실행</em> 보호 동작 중</td><td>대상이 바쁠 때의 정상 동작이며 다음 유휴 시점에 실행됨</td></tr><tr><td>잠금 화면 승인 버튼 미표시</td><td>알림 카테고리 비활성화</td><td>앱 <strong>설정 → 알림</strong>에서 작업/결정 푸시 알림 활성화</td></tr></tbody></table></div>
+<h3 id="s12-2">12.2 보안 및 데이터 소유권<a class="heading-anchor" href="#s12-2" aria-label="Link">#</a></h3>
+<ul><li><strong>셀프호스팅 주권:</strong> 대화 기록, 저장소, 공유 메모리, 클라우드 문서, BYOK 키가 모두 자체 인프라에 보관됩니다.</li><li><strong>강력한 인증:</strong> WebAuthn <strong>Passkey</strong> 로그인, 제어 노드 전용 범위 제한 기기 클레임 토큰, 즉시 자격 증명 폐기 지원.</li><li><strong>로그 마스킹:</strong> 서버 로그에서 <code>*_token</code>, <code>*_key</code>, <code>*_secret</code> 키를 재귀적으로 마스킹합니다.</li><li><strong>런타임 바인딩 MCP:</strong> 에이전트가 사용자, 프로젝트, 세션 신원을 위조할 수 없습니다.</li></ul>
+<h3 id="s12-3">12.3 오픈소스 및 라이선스<a class="heading-anchor" href="#s12-3" aria-label="Link">#</a></h3>
+<ul><li>IM.codes는 <strong>소스 공개 및 개인 사용(개인 프로덕션·개발·학습·연구·셀프호스팅 포함) 영구 무료</strong>입니다(IM.codes 자체로 100% 셀프 부트스트랩 개발).</li><li>라이선스: Business Source License 1.1 (BSL 1.1). 저장소의 <code>LICENSE</code>, <code>COMMERCIAL-LICENSE.md</code>, <code>THIRD_PARTY_NOTICES.md</code>를 참고하세요. 활성 사용자 <code>&lt;= 5</code> <strong>및</strong> 조직 전체 인원 <code>&lt;= 50</code>을 <strong>모두</strong> 충족하는 소규모 팀은 내부 무료 사용이 가능하며, 그 이상의 상용 운영 또는 상용 SaaS 호스팅에는 상업용 라이선스(<code>support@im.codes</code>)가 필요합니다. 각 릴리스는 배포 4년 후 Apache License 2.0으로 전환됩니다.</li></ul>
+<p>© 2026 <a href="https://im.codes" target="_blank" rel="noopener">IM.codes</a></p>
+<nav class="chapter-pager" aria-label="Chapter navigation"><a class="pager-card prev" href="#ch11"><span class="pager-label">&larr; 이전 장</span><span class="pager-title">11장 · 모바일, iPad 및 Apple Watch 커맨드 센터</span></a><div></div></nav></section>
+      <footer class="guide-footer">
+        <span>소스 공개 · 개인 무료 · 100% 셀프 부트스트랩</span>
+        <span>
+          <a href="../index.html">홈으로</a> &middot;
+          <a href="https://github.com/im4codes/imcodes" target="_blank" rel="noopener">GitHub</a> &middot;
+          <a href="https://app.im.codes" target="_blank" rel="noopener">app.im.codes</a>
+        </span>
+      </footer>
+    </article>
+  </main>
+</div>
+
+<button type="button" class="back-top" id="back-top" aria-label="맨 위로">&uarr;</button>
+
+<div class="lightbox" id="guide-lightbox" role="dialog" aria-modal="true">
+  <button type="button" class="lightbox-close" id="lightbox-close" aria-label="닫기">&times;</button>
+  <img id="lightbox-img" src="" alt="">
+  <div class="lightbox-cap" id="lightbox-cap"></div>
+</div>
+
+<script src="./guide.js" defer></script>
+</body>
+</html>

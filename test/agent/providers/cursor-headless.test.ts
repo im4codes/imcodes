@@ -134,81 +134,132 @@ describe('CursorHeadlessProvider', () => {
   });
 
   it('streams cumulative deltas, tool events, and completion from stream-json output', async () => {
-    harness.state.createChatOutput = 'cursor-chat-2\n';
-    const provider = new CursorHeadlessProvider();
-    await provider.connect({ binaryPath: 'cursor-agent' });
-    const sessionId = await provider.createSession({
-      sessionKey: 'route-2',
-      cwd: '/tmp/project',
-      agentId: 'gpt-5.2',
-    });
+    const origPath = process.env.PATH;
+    process.env.PATH = '/nonexistent-cursor-dir';
+    try {
+      harness.state.createChatOutput = 'cursor-chat-2\n';
+      const provider = new CursorHeadlessProvider();
+      await provider.connect({ binaryPath: 'cursor-agent' });
+      const sessionId = await provider.createSession({
+        sessionKey: 'route-2',
+        cwd: '/tmp/project',
+        agentId: 'gpt-5.2',
+      });
 
-    const deltas: string[] = [];
-    const completed: string[] = [];
-    const tools: Array<{ name: string; status: string; output?: string }> = [];
-    const infos: Array<Record<string, unknown>> = [];
-    provider.onDelta((_sid, delta) => deltas.push(delta.delta));
-    provider.onComplete((_sid, msg) => completed.push(String(msg.content)));
-    provider.onToolCall((_sid, tool) => tools.push({ name: tool.name, status: tool.status, output: tool.output }));
-    provider.onSessionInfo((_, info) => infos.push(info as Record<string, unknown>));
+      const deltas: string[] = [];
+      const completed: string[] = [];
+      const tools: Array<{ name: string; status: string; output?: string }> = [];
+      const infos: Array<Record<string, unknown>> = [];
+      provider.onDelta((_sid, delta) => deltas.push(delta.delta));
+      provider.onComplete((_sid, msg) => completed.push(String(msg.content)));
+      provider.onToolCall((_sid, tool) => tools.push({ name: tool.name, status: tool.status, output: tool.output }));
+      provider.onSessionInfo((_, info) => infos.push(info as Record<string, unknown>));
 
-    await provider.send(sessionId, {
-      userMessage: 'ship it',
-      assembledMessage: 'Relevant context\n\nship it',
-      systemText: 'Normalized system text',
-      messagePreamble: 'Relevant context',
-      attachments: [],
-      context: {
+      await provider.send(sessionId, {
+        userMessage: 'ship it',
+        assembledMessage: 'Relevant context\n\nship it',
         systemText: 'Normalized system text',
         messagePreamble: 'Relevant context',
-        requiredAuthoredContext: [],
-        advisoryAuthoredContext: [],
-        appliedDocumentVersionIds: [],
+        attachments: [],
+        context: {
+          systemText: 'Normalized system text',
+          messagePreamble: 'Relevant context',
+          requiredAuthoredContext: [],
+          advisoryAuthoredContext: [],
+          appliedDocumentVersionIds: [],
+          diagnostics: [],
+        },
+        authority: {
+          namespace: { scope: 'personal', projectId: 'route-2' },
+          authoritySource: 'none',
+          freshness: 'missing',
+          fallbackAllowed: true,
+          retryScheduled: false,
+          diagnostics: [],
+        },
+        supportClass: 'degraded-message-side-context-mapping',
         diagnostics: [],
-      },
-      authority: {
-        namespace: { scope: 'personal', projectId: 'route-2' },
-        authoritySource: 'none',
-        freshness: 'missing',
-        fallbackAllowed: true,
-        retryScheduled: false,
-        diagnostics: [],
-      },
-      supportClass: 'degraded-message-side-context-mapping',
-      diagnostics: [],
-    } satisfies ProviderContextPayload);
+      } satisfies ProviderContextPayload);
 
-    const spawned = harness.lastSpawn();
-    expect(spawned.file).toBe('cursor-agent');
-    expect(spawned.args).toContain('-p');
-    expect(spawned.args).toContain('--trust');
-    expect(spawned.args).toContain('--force');
-    expect(spawned.args).toContain('--output-format');
-    expect(spawned.args).toContain('stream-json');
-    expect(spawned.args).toContain('--stream-partial-output');
-    expect(spawned.args).toContain('--resume');
-    expect(spawned.args).toContain('cursor-chat-2');
-    expect(spawned.args).toContain('--model');
-    expect(spawned.args).toContain('gpt-5.2');
-    expect(spawned.args.at(-1)).toBe('Normalized system text\n\nRelevant context\n\nship it');
+      const spawned = harness.lastSpawn();
+      expect(spawned.file).toBe('cursor-agent');
+      expect(spawned.args).toContain('-p');
+      expect(spawned.args).toContain('--trust');
+      expect(spawned.args).toContain('--force');
+      expect(spawned.args).toContain('--output-format');
+      expect(spawned.args).toContain('stream-json');
+      expect(spawned.args).toContain('--stream-partial-output');
+      expect(spawned.args).toContain('--resume');
+      expect(spawned.args).toContain('cursor-chat-2');
+      expect(spawned.args).toContain('--model');
+      expect(spawned.args).toContain('gpt-5.2');
+      expect(spawned.args.at(-1)).toBe('Normalized system text\n\nRelevant context\n\nship it');
 
-    spawned.child.stdout.write(`${JSON.stringify({ type: 'system.init', session_id: 'cursor-chat-2', model: 'gpt-5.2', permissionMode: 'default' })}\n`);
-    spawned.child.stdout.write(`${JSON.stringify({ type: 'stream_event', session_id: 'cursor-chat-2', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'Hel' } } })}\n`);
-    spawned.child.stdout.write(`${JSON.stringify({ type: 'stream_event', session_id: 'cursor-chat-2', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'lo' } } })}\n`);
-    spawned.child.stdout.write(`${JSON.stringify({ type: 'tool_call.started', session_id: 'cursor-chat-2', id: 'tool-1', name: 'shell', input: { command: 'printf hello' } })}\n`);
-    spawned.child.stdout.write(`${JSON.stringify({ type: 'tool_call.completed', session_id: 'cursor-chat-2', id: 'tool-1', name: 'shell', output: 'hello' })}\n`);
-    spawned.child.stdout.write(`${JSON.stringify({ type: 'assistant', session_id: 'cursor-chat-2', message: { id: 'msg-1', content: [{ type: 'text', text: 'Hello' }] } })}\n`);
-    spawned.child.stdout.write(`${JSON.stringify({ type: 'result.success', session_id: 'cursor-chat-2', result: 'Hello', usage: { input_tokens: 3, output_tokens: 2 } })}\n`);
-    spawned.child.emit('close', 0, null);
-    await harness.flush();
+      spawned.child.stdout.write(`${JSON.stringify({ type: 'system.init', session_id: 'cursor-chat-2', model: 'gpt-5.2', permissionMode: 'default' })}\n`);
+      spawned.child.stdout.write(`${JSON.stringify({ type: 'stream_event', session_id: 'cursor-chat-2', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'Hel' } } })}\n`);
+      spawned.child.stdout.write(`${JSON.stringify({ type: 'stream_event', session_id: 'cursor-chat-2', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'lo' } } })}\n`);
+      spawned.child.stdout.write(`${JSON.stringify({ type: 'tool_call.started', session_id: 'cursor-chat-2', id: 'tool-1', name: 'shell', input: { command: 'printf hello' } })}\n`);
+      spawned.child.stdout.write(`${JSON.stringify({ type: 'tool_call.completed', session_id: 'cursor-chat-2', id: 'tool-1', name: 'shell', output: 'hello' })}\n`);
+      spawned.child.stdout.write(`${JSON.stringify({ type: 'assistant', session_id: 'cursor-chat-2', message: { id: 'msg-1', content: [{ type: 'text', text: 'Hello' }] } })}\n`);
+      spawned.child.stdout.write(`${JSON.stringify({ type: 'result.success', session_id: 'cursor-chat-2', result: 'Hello', usage: { input_tokens: 3, output_tokens: 2 } })}\n`);
+      spawned.child.emit('close', 0, null);
+      await harness.flush();
 
-    expect(deltas).toEqual(['Hel', 'Hello']);
-    expect(completed).toEqual(['Hello']);
-    expect(tools).toEqual([
-      { name: 'shell', status: 'running', output: undefined },
-      { name: 'shell', status: 'complete', output: 'hello' },
-    ]);
-    expect(infos).toContainEqual({ resumeId: 'cursor-chat-2', model: 'gpt-5.2' });
+      expect(deltas).toEqual(['Hel', 'Hello']);
+      expect(completed).toEqual(['Hello']);
+      expect(tools).toEqual([
+        { name: 'shell', status: 'running', output: undefined },
+        { name: 'shell', status: 'complete', output: 'hello' },
+      ]);
+      expect(infos).toContainEqual({ resumeId: 'cursor-chat-2', model: 'gpt-5.2' });
+    } finally {
+      if (origPath === undefined) delete process.env.PATH;
+      else process.env.PATH = origPath;
+    }
+  });
+
+  it('wraps exact resolved cursor-agent executable from PATH with Linux pre-exec OOM protection', async () => {
+    const { chmodSync } = await import('node:fs');
+    const { unwrapExpectedLinuxOomSpawn } = await import('../../helpers/linux-oom-assertions.js');
+    const origPath = process.env.PATH;
+    const binDir = mkdtempSync(join(tmpdir(), 'imcodes-cursor-path-'));
+    tempDirs.push(binDir);
+    const fixtureCursor = join(binDir, 'cursor-agent');
+    writeFileSync(fixtureCursor, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    chmodSync(fixtureCursor, 0o755);
+    process.env.PATH = binDir;
+    try {
+      harness.state.createChatOutput = 'cursor-chat-oom\n';
+      const provider = new CursorHeadlessProvider();
+      await provider.connect({ binaryPath: 'cursor-agent' });
+      const sessionId = await provider.createSession({
+        sessionKey: 'route-oom',
+        cwd: '/tmp/project',
+        agentId: 'gpt-5.2',
+      });
+      await provider.send(sessionId, 'ship wrapped');
+      const spawned = harness.lastSpawn();
+      const unwrapped = unwrapExpectedLinuxOomSpawn(spawned.file, spawned.args);
+      if (process.platform === 'linux') {
+        expect(unwrapped.executable).toBe(fixtureCursor);
+      } else {
+        expect(unwrapped.executable).toBe('cursor-agent');
+      }
+      expect(unwrapped.args).toContain('-p');
+      expect(unwrapped.args).toContain('--trust');
+      expect(unwrapped.args).toContain('--force');
+      expect(unwrapped.args).toContain('--output-format');
+      expect(unwrapped.args).toContain('stream-json');
+      expect(unwrapped.args).toContain('--stream-partial-output');
+      expect(unwrapped.args).toContain('--resume');
+      expect(unwrapped.args).toContain('cursor-chat-oom');
+      expect(unwrapped.args).toContain('--model');
+      expect(unwrapped.args).toContain('gpt-5.2');
+      expect(unwrapped.args.at(-1)).toBe('ship wrapped');
+    } finally {
+      if (origPath === undefined) delete process.env.PATH;
+      else process.env.PATH = origPath;
+    }
   });
 
   it('does not reuse Cursor display labels as the model id on the next turn', async () => {

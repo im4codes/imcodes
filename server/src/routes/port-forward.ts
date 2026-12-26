@@ -33,7 +33,8 @@ import {
   validatePortForwardOpenRequest,
   type PortForwardErrorCode,
 } from '../../../shared/port-forward.js';
-import { MACHINE_LIST_MAX_ITEMS, NODE_ROLE } from '../../../shared/remote-exec.js';
+import { NODE_ROLE, resolveMachineListMaxItems } from '../../../shared/remote-exec.js';
+import { resolveEnterpriseAccountMachineListLimit } from '../enterprise-host.js';
 import {
   AUTHORITY_DENIAL_HEADER,
   SHARED_MACHINE_AUTHORITY_HEADER,
@@ -156,13 +157,17 @@ async function resolveEndpointServer(
     const classified = classifyMachineTarget(rawRef);
     if (classified?.kind === 'legacy_ref_name') {
       const actorId = auth.operational.delegatedActorUserId ?? auth.operational.userId;
+      const maxItems = await resolveEnterpriseAccountMachineListLimit(db, {
+        userId: actorId,
+        defaultMaxItems: resolveMachineListMaxItems(),
+      });
       const accessible = auth.cliPolicy.enabled
-        ? await listHostCliControlledMachines(db, auth.cliPolicy, MACHINE_LIST_MAX_ITEMS + 1)
+        ? await listHostCliControlledMachines(db, auth.cliPolicy, maxItems + 1, auth.now)
         : await listAccessibleControlledMachines(
             db,
             actorId,
             auth.now,
-            MACHINE_LIST_MAX_ITEMS + 1,
+            maxItems + 1,
             false,
             { excludePrivateOnSourceServerId: auth.sourceServerId },
           );

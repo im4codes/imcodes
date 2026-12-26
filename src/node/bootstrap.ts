@@ -854,7 +854,11 @@ function isHealthyServiceInspection(
   receipt: ServiceReceipt,
 ): boolean {
   const expectedPrincipal = receipt.platform === 'win32' ? 'S-1-5-18' : 'root';
-  const expectedRestartPolicy = receipt.platform === 'darwin' ? 'keepalive' : 'on-failure';
+  const expectedRestartPolicy = receipt.platform === 'darwin'
+    ? 'keepalive'
+    : receipt.platform === 'linux'
+      ? 'always'
+      : 'on-failure';
   return inspection.installed
     && inspection.definitionMatches
     // The service MANAGER must actually have the receipt's action loaded. A

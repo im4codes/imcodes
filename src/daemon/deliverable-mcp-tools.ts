@@ -45,7 +45,7 @@ export interface DeliverableMcpToolDeps {
 
 const descriptions: Readonly<Record<DeliverableMcpToolName, string>> = {
   [DELIVERABLE_MCP_TOOLS.RECORD]:
-    'Save/update a user deliverable (single file/doc/URL or group) with optional message link.',
+    'MANDATORY before replying on create/update/rework of final user deliverables (file/doc/URL/group); pass deliverableId/groupKey + items to re-anchor reply capsule & order.',
   [DELIVERABLE_MCP_TOOLS.LIST]:
     'List/search saved deliverables (paginated, pinned first).',
   [DELIVERABLE_MCP_TOOLS.DELETE]:

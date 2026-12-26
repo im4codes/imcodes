@@ -98,7 +98,7 @@ import { attachmentDisplayName, attachmentDownloadId, isAbsoluteAttachmentPath }
 import { useNowTicker } from '../hooks/useNowTicker.js';
 import { getDomRectToLayoutScale, UI_SCALE_EVENT } from '../ui-scale.js';
 import { getChatTopActionsReserve } from '../chat-top-actions-reserve.js';
-import { formatToolDuration } from '../util/tool-duration.js';
+import { formatToolDuration, getContainedDurationWidth } from '../util/tool-duration.js';
 import {
   SDK_SUBAGENT_DIAGNOSTIC,
   SDK_SUBAGENT_PROVIDER_KINDS,
@@ -332,11 +332,13 @@ interface Props {
   /** Session labels used by task-pair status rows when the event omits one. */
   sessions?: readonly { name: string; label?: string | null; activeModel?: string | null; requestedModel?: string | null; effort?: string | null }[];
   /** Receives a function that forces the chat list to scroll to the bottom. */
-  onScrollBottomFn?: (fn: (opts?: { passive?: boolean }) => boolean | void) => void;
+  onScrollBottomFn?: (fn: (opts?: { passive?: boolean }) => boolean | void) => void | (() => void);
   /** When true, render as a non-interactive preview (no scroll button, no status bar) */
   preview?: boolean;
   /** False for retained/collapsed windows: keep data cached but pause all chat timers. */
   visible?: boolean;
+  /** When true (e.g. aggregate LRU keep-alive panes), keep follow state & scrollTop intact across visible false -> true. */
+  preserveScrollOnReveal?: boolean;
   /** When provided, clicking file paths opens the shared floating preview host. */
   onPreviewFile?: (request: FileBrowserPreviewRequest) => void;
   /** Optional standalone file browser reveal handler for deliverables. */
@@ -4056,7 +4058,7 @@ interface DockedPendingAskEntry {
   toolUseIdOverride?: string;
 }
 
-function ChatViewImpl({ events: eventsProp, loading, refreshing = false, historyStatus, loadingOlder, hasOlderHistory = true, historyGap, onLoadOlder, sessionState, sessionId, incognito, sessions, onScrollBottomFn, preview, visible = true, onPreviewFile, onRevealDirectory, onCloudDocClick, onRemoteDesktopClick, onCollabJump, ws, onInsertPath, workdir, onViewRepo, serverId, onOpenLocalWebPreview, readOnlyFiles = false, scopeFilesToSession = false, canManageFileShares = true, scopeTaskPairs = false, taskPairPanelVisitKey, onQuote, onResendFailed, onForceSync, onLoadMessageContext, loadedTimelineRanges, messagePinsEnabled = false, deliverablesEnabled: deliverablesEnabledProp, hideFilePanel = false, hideTaskPairPanel = false, pendingCollapseOverlay, onPendingCollapseConsumed, onAskAnswer, agentType }: Props) {
+function ChatViewImpl({ events: eventsProp, loading, refreshing = false, historyStatus, loadingOlder, hasOlderHistory = true, historyGap, onLoadOlder, sessionState, sessionId, incognito, sessions, onScrollBottomFn, preview, visible = true, preserveScrollOnReveal = false, onPreviewFile, onRevealDirectory, onCloudDocClick, onRemoteDesktopClick, onCollabJump, ws, onInsertPath, workdir, onViewRepo, serverId, onOpenLocalWebPreview, readOnlyFiles = false, scopeFilesToSession = false, canManageFileShares = true, scopeTaskPairs = false, taskPairPanelVisitKey, onQuote, onResendFailed, onForceSync, onLoadMessageContext, loadedTimelineRanges, messagePinsEnabled = false, deliverablesEnabled: deliverablesEnabledProp, hideFilePanel = false, hideTaskPairPanel = false, pendingCollapseOverlay, onPendingCollapseConsumed, onAskAnswer, agentType }: Props) {
   recordPerfRender('ChatView');
   const { t, i18n } = useTranslation();
   const locale = resolveI18nLocale(i18n);
@@ -6050,7 +6052,6 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       const revealBaseDir = rec.projectDir ?? workdir ?? null;
       const resolved = resolveDeliverableRevealPaths(targetPath, item.kind, revealBaseDir);
       if (onRevealDirectory) {
-        setHeaderPopover(null);
         onRevealDirectory({
           dir: resolved.dir,
           highlightPath: resolved.highlightPath,
@@ -7138,7 +7139,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   // Delayed settle calls pass `{ passive: true }` so an upward scroll/touch/wheel
   // landing between frames still wins over switch settle.
   useEffect(() => {
-    onScrollBottomFn?.((opts?: { passive?: boolean }) => {
+    const unregister = onScrollBottomFn?.((opts?: { passive?: boolean }) => {
       if (!isMountedRef.current) return false;
       const engageFollow = opts?.passive !== true;
       if (!engageFollow && !preview && !canPassiveBottomFollow()) {
@@ -7147,6 +7148,9 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       scrollToBottomRef.current(engageFollow);
       return true;
     });
+    return () => {
+      if (typeof unregister === 'function') unregister();
+    };
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [onScrollBottomFn]);
 
@@ -7411,7 +7415,10 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   }
   const renderBecameVisible = !preview && !renderVisibleRef.current && visible && !pendingPinnedLocateIdRef.current;
   renderVisibleRef.current = visible;
-  if (renderBecameVisible) {
+  const shouldKeepScrollOnReveal = preserveScrollOnReveal
+    && !pendingVisibleScrollToBottomRef.current
+    && (hasInitialScrolledRef.current || hasInitialPinCompletedRef.current || !autoScrollRef.current);
+  if (renderBecameVisible && !shouldKeepScrollOnReveal) {
     resetFollowRefsForSwitch(pendingVisibleScrollToBottomRef.current);
   }
 
@@ -7449,8 +7456,16 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     }
     if (preview) return;
     if (becameVisible && !hasPendingVisibleScroll && !pendingPinnedLocateIdRef.current) {
-      resetFollowRefsForSwitch(false);
-      resetFollowUiStateForSwitch();
+      if (preserveScrollOnReveal && (hasInitialScrolledRef.current || hasInitialPinCompletedRef.current || !autoScrollRef.current)) {
+        if (!autoScrollRef.current) {
+          hasInitialScrolledRef.current = true;
+          hasInitialPinCompletedRef.current = true;
+          if (scrollRef.current) lastScrollTopRef.current = scrollRef.current.scrollTop;
+        }
+      } else {
+        resetFollowRefsForSwitch(false);
+        resetFollowUiStateForSwitch();
+      }
     }
     if (lastVisibleTs === 0) {
       // Clearing events to empty (e.g. server switch / refresh reset) must arm
@@ -7472,7 +7487,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         scrollToBottom(false);
       }
     }
-  }, [lastVisibleTs, scrollScopeKey, visible]);
+  }, [lastVisibleTs, preserveScrollOnReveal, scrollScopeKey, visible]);
 
   // Any visible content update should follow IFF the user is currently
   // engaged with auto-follow. Preview mode keeps its existing "always follow"
@@ -7662,6 +7677,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   // Pause "stick to bottom" follow mode. Shared by handleScroll's distance
   // threshold and the explicit wheel/touch up-gesture handlers below.
   const disengageFollow = () => {
+    pendingVisibleScrollToBottomRef.current = false;
     pendingEngageFollowRef.current = false;
     pendingGrowthRepinRef.current = false;
     if (!autoScrollRef.current) return;
@@ -10150,6 +10166,8 @@ function ToolActivityPeek({
   running,
   failed,
   duration,
+  startedAt,
+  visible = true,
   startTime,
   chatContainerRect,
   chatFontSize,
@@ -10164,6 +10182,8 @@ function ToolActivityPeek({
   running: boolean;
   failed: boolean;
   duration: string | null;
+  startedAt?: number | null;
+  visible?: boolean;
   startTime?: string | null;
   chatContainerRect?: DOMRect | null;
   chatFontSize?: string;
@@ -10237,7 +10257,17 @@ function ToolActivityPeek({
         <span class="chat-tool-peek-tool">{toolName}</span>
         <span class="chat-tool-peek-status">{status}</span>
         {startTime && <span class="chat-tool-peek-start-time">{startTime}</span>}
-        {duration && <span class="chat-tool-peek-duration">{duration}</span>}
+        {running && startedAt != null ? (
+          <LiveToolActivityDuration
+            startedAt={startedAt}
+            fallbackDurationMs={null}
+            running
+            visible={visible}
+            className="chat-tool-peek-duration"
+          />
+        ) : (
+          duration && <span class="chat-tool-peek-duration">{duration}</span>
+        )}
       </div>
       <div class="chat-tool-peek-body">
         <div class="chat-tool-peek-section">
@@ -10260,6 +10290,48 @@ function ToolActivityPeek({
       </div>
     </div>
   ), document.body);
+}
+
+/** Isolated 1Hz elapsed-time leaf so running tool timers never re-render ToolActivitySummary. */
+function LiveToolActivityDuration({
+  startedAt,
+  fallbackDurationMs,
+  running,
+  visible,
+  className,
+  ariaHidden,
+}: {
+  startedAt: number | null;
+  fallbackDurationMs: number | null;
+  running: boolean;
+  visible: boolean;
+  className: string;
+  ariaHidden?: boolean;
+}) {
+  const nowMs = useNowTicker(visible && running);
+  const durationMs = running && startedAt !== null
+    ? Math.max(0, nowMs - startedAt)
+    : fallbackDurationMs;
+  if (durationMs === null) return null;
+  const text = formatToolDuration(durationMs);
+  const width = running
+    ? (className.includes('chat-tool-duration')
+        ? getContainedDurationWidth(text.length, 7, 'ch', 1.1)
+        : getContainedDurationWidth(text.length, 7, 'em', 0.8))
+    : undefined;
+  return (
+    <span
+      class={`${className}${running ? ' is-running' : ''}`}
+      style={width ? { width } : undefined}
+      {...(ariaHidden ? { 'aria-hidden': 'true' } : {})}
+    >{text}</span>
+  );
+}
+
+let toolActivitySummaryRenderProbe: (() => void) | null = null;
+/** Test-only hook for asserting ToolActivitySummary does not re-render on 1Hz timer ticks. */
+export function __setToolActivitySummaryRenderProbeForTests(probe: (() => void) | null): void {
+  toolActivitySummaryRenderProbe = probe;
 }
 
 /** One-line live tool telemetry for Simple view; expands details on demand. */
@@ -10298,6 +10370,7 @@ function ToolActivitySummary({
 }) {
   const { t, i18n } = useTranslation();
   const locale = resolveI18nLocale(i18n);
+  toolActivitySummaryRenderProbe?.();
   const [expanded, setExpanded] = useState(false);
   // Anchor rect, not a boolean: the peek is portalled out of the scroller, so it
   // needs the chip's viewport position. Re-measured on every open so scrolling
@@ -10313,14 +10386,13 @@ function ToolActivitySummary({
   if (peekIdRef.current === null) peekIdRef.current = `chat-tool-peek-${++toolPeekIdCounter}`;
   const peekId = peekIdRef.current;
   const counts = getToolActivityCounts(events);
-  // Tick only while something is actually running: a settled group must not keep
-  // a timer alive, and the shared ticker stops once its last listener leaves.
-  const nowMs = useNowTicker(visible && counts.running > 0);
-  const last = getLastToolActivity(events, nowMs);
+  // Keep 1Hz elapsed ticking isolated inside <LiveToolActivityDuration /> so
+  // the summary card, stats, and sibling role="status" node never re-render at 1Hz.
+  const last = getLastToolActivity(events, Date.now());
   // A completed group stops its elapsed ticker. Calendar labels must still
   // use the current day whenever rendering again (e.g. opening a peek tomorrow).
   const lastStartTime = last?.startedAt != null ? formatChatDateTime(last.startedAt, Date.now(), locale) : null;
-  const lastDuration = last?.durationMs != null ? formatToolDuration(last.durationMs) : null;
+  const lastDuration = last && !last.running && last.durationMs != null ? formatToolDuration(last.durationMs) : null;
   // Same one-line preview the full row shows, so this reads as a miniature of it
   // rather than a different rendering of the same data.
   const lastInput = last ? splitToolFoldPreview(toolFoldDisplayText(last.toolInput, false)).firstLine : null;
@@ -10412,11 +10484,15 @@ function ToolActivitySummary({
         </span>
       )}
       {lastStartTime && <span class="chat-tool-activity-start-time" aria-hidden="true">{lastStartTime}</span>}
-      {lastDuration && (
-        <span
-          class={`chat-tool-activity-time${last?.running ? ' is-running' : ''}`}
-          aria-hidden="true"
-        >{lastDuration}</span>
+      {last && (last.durationMs !== null || (last.running && last.startedAt !== null)) && (
+        <LiveToolActivityDuration
+          startedAt={last.startedAt}
+          fallbackDurationMs={last.durationMs}
+          running={last.running}
+          visible={visible}
+          className="chat-tool-activity-time"
+          ariaHidden
+        />
       )}
       <span class="chat-tool-activity-rail" aria-hidden="true">
         {counts.completed > 0 && (
@@ -10484,6 +10560,8 @@ function ToolActivitySummary({
           failed={last.failed}
           startTime={lastStartTime}
           duration={lastDuration}
+          startedAt={last.startedAt}
+          visible={visible}
           chatContainerRect={chatContainerRect}
           chatFontSize={chatFontSize}
           chatFontFamily={chatFontFamily}
@@ -10984,6 +11062,12 @@ function PeerAuditRoundChip({
   );
 }
 
+let toolCallRowRenderProbe: (() => void) | null = null;
+/** Test-only hook for asserting expanded ToolCallRow does not re-render on 1Hz timer ticks. */
+export function __setToolCallRowRenderProbeForTests(probe: (() => void) | null): void {
+  toolCallRowRenderProbe = probe;
+}
+
 function ToolCallRow({
   event,
   visible,
@@ -11016,6 +11100,7 @@ function ToolCallRow({
   onOpenLocalWebPreview?: ChatLocalWebPreviewOpenHandler;
 }) {
   const { t } = useTranslation();
+  toolCallRowRenderProbe?.();
   const remoteDesktopLabels: ChatRemoteDesktopActionLabels = {
     copy: t('common.copy'),
     copied: t('common.copied'),
@@ -11034,14 +11119,9 @@ function ToolCallRow({
   const endTs = typeof event.payload._resultTs === 'number' && Number.isFinite(event.payload._resultTs)
     ? event.payload._resultTs
     : null;
-  // Tick only while an unmerged call is running and visible: settled historical calls register zero intervals.
-  const nowMs = useNowTicker(visible && running && startTs !== null);
-  const durationMs = startTs !== null
-    ? (running ? Math.max(0, nowMs - startTs) : (endTs !== null ? Math.max(0, endTs - startTs) : null))
-    : null;
-  const durationText = durationMs !== null ? formatToolDuration(durationMs) : null;
+  const fallbackDurationMs = endTs !== null && startTs !== null ? Math.max(0, endTs - startTs) : null;
   const startTimeText = startTs !== null
-    ? formatChatDateTime(startTs, running ? nowMs : Date.now(), locale)
+    ? formatChatDateTime(startTs, Date.now(), locale)
     : null;
   const toolError = toolFailed
     ? (String(event.payload._toolError ?? event.payload.error ?? '') || undefined)
@@ -11100,7 +11180,15 @@ function ToolCallRow({
                     {toolFailed ? '×' : '✓'}
                   </span>
                 )}
-                {durationText !== null && <span class="chat-tool-duration">{durationText}</span>}
+                {startTs !== null && (
+                  <LiveToolActivityDuration
+                    startedAt={startTs}
+                    fallbackDurationMs={fallbackDurationMs}
+                    running={running}
+                    visible={visible}
+                    className="chat-tool-duration"
+                  />
+                )}
                 {startTimeText !== null && <span class="chat-bubble-time" style={{ display: 'inline', margin: 0 }}>{startTimeText}</span>}
               </span>
             </div>

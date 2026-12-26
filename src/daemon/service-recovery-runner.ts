@@ -29,11 +29,14 @@ import {
 const DAEMON_UNIT = 'imcodes';
 const CGROUP_MOUNT = '/sys/fs/cgroup';
 
+const SYSTEMCTL_TIMEOUT_MS = 5_000;
+
 function systemctlShow(property: string): string {
   try {
     return execFileSync('systemctl', ['--user', 'show', DAEMON_UNIT, '-p', property, '--value'], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: SYSTEMCTL_TIMEOUT_MS,
     }).trim();
   } catch {
     return '';
@@ -41,13 +44,47 @@ function systemctlShow(property: string): string {
 }
 
 function readUnitView(): SystemdUnitView | null {
-  const activeState = systemctlShow('ActiveState');
-  if (!activeState) return null;
-  return {
-    activeState,
-    subState: systemctlShow('SubState'),
-    mainPid: Number.parseInt(systemctlShow('MainPID'), 10) || 0,
-  };
+  try {
+    const out = execFileSync(
+      'systemctl',
+      [
+        '--user', 'show', DAEMON_UNIT,
+        '-p', 'ActiveState',
+        '-p', 'SubState',
+        '-p', 'MainPID',
+        '-p', 'Result',
+        '-p', 'UnitFileState',
+        '-p', 'StateChangeTimestampMonotonic',
+        '-p', 'InactiveExitTimestampMonotonic',
+        '-p', 'ActiveEnterTimestampMonotonic',
+      ],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: SYSTEMCTL_TIMEOUT_MS },
+    );
+    const props = new Map<string, string>();
+    for (const line of out.split('\n')) {
+      const idx = line.indexOf('=');
+      if (idx > 0) props.set(line.slice(0, idx).trim(), line.slice(idx + 1).trim());
+    }
+    const activeState = props.get('ActiveState') ?? '';
+    if (!activeState) return null;
+    const result = props.get('Result');
+    const unitFileState = props.get('UnitFileState');
+    const stateChangeTimestampMonotonic = props.get('StateChangeTimestampMonotonic');
+    const inactiveExitTimestampMonotonic = props.get('InactiveExitTimestampMonotonic');
+    const activeEnterTimestampMonotonic = props.get('ActiveEnterTimestampMonotonic');
+    return {
+      activeState,
+      subState: props.get('SubState') ?? '',
+      mainPid: Number.parseInt(props.get('MainPID') ?? '', 10) || 0,
+      ...(result ? { result } : {}),
+      ...(unitFileState ? { unitFileState } : {}),
+      ...(stateChangeTimestampMonotonic ? { stateChangeTimestampMonotonic } : {}),
+      ...(inactiveExitTimestampMonotonic ? { inactiveExitTimestampMonotonic } : {}),
+      ...(activeEnterTimestampMonotonic ? { activeEnterTimestampMonotonic } : {}),
+    };
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -83,8 +120,11 @@ export function buildShippedRecoveryDeps(
     signalPid: (pid, signal) => { try { process.kill(pid, signal); } catch { /* already gone */ } },
     readLockMetadata: () => readInstanceLockMetadata(),
     removeLockArtifacts: () => removeInstanceLockArtifacts(),
+    resetFailedUnit: () => {
+      execFileSync('systemctl', ['--user', 'reset-failed', DAEMON_UNIT], { stdio: 'ignore', timeout: SYSTEMCTL_TIMEOUT_MS });
+    },
     restartUnit: () => {
-      execFileSync('systemctl', ['--user', 'restart', DAEMON_UNIT], { stdio: 'ignore' });
+      execFileSync('systemctl', ['--user', 'restart', DAEMON_UNIT], { stdio: 'ignore', timeout: SYSTEMCTL_TIMEOUT_MS });
     },
     readRecoveryStamp: () => readRecoveryStamp(),
     writeRecoveryStamp: (stamp) => writeRecoveryStamp(stamp),

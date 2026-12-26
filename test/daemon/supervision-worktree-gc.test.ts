@@ -534,7 +534,7 @@ describe('bounded supervision worktree GC', () => {
       projectName: 'cd', mode: 'apply', worktreesRoot: root, cursor: first.nextCursor, limit: 2,
     }, deps);
     expect(second).toMatchObject({ deleted: 1, scanned: 1, hasMore: false });
-    expect(await readdir(join(root, 'imcodes', 'deck_gc_brain'))).toEqual([]);
+    await expect(readdir(join(root, 'imcodes', 'deck_gc_brain'))).rejects.toMatchObject({ code: 'ENOENT' });
 
     const replay = await runSupervisionWorktreeGc({ projectName: 'cd', mode: 'apply', worktreesRoot: root }, deps);
     expect(replay).toMatchObject({ deleted: 0, scanned: 0, hasMore: false });
@@ -589,7 +589,7 @@ describe('bounded supervision worktree GC', () => {
       pruneRegistrations: async () => [],
     });
     expect(result.deleted).toBe(1);
-    expect(await readdir(join(root, 'imcodes', 'deck_gc_brain'))).toEqual([]);
+    await expect(readdir(join(root, 'imcodes', 'deck_gc_brain'))).rejects.toMatchObject({ code: 'ENOENT' });
     await expect(readFile(join(root, '.supervision-worktree-gc-journal.json'))).rejects.toThrow();
   });
 

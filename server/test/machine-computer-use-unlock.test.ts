@@ -13,6 +13,7 @@ const {
   mockIsHostCliControlAutoUnlockEnabled,
   mockNotifyMcpAutoUnlock,
   mockRecordAuthorized,
+  mockStageAuditIntent,
   mockRecordDenial,
   mockUpdateAuditResult,
   mockLogAudit,
@@ -24,8 +25,9 @@ const {
   mockIsHostCliControlAutoUnlockEnabled: vi.fn(),
   mockNotifyMcpAutoUnlock: vi.fn(async () => true),
   mockRecordAuthorized: vi.fn(async () => undefined),
+  mockStageAuditIntent: vi.fn(() => undefined),
   mockRecordDenial: vi.fn(async () => undefined),
-  mockUpdateAuditResult: vi.fn(async () => true),
+  mockUpdateAuditResult: vi.fn(() => true),
   mockLogAudit: vi.fn(async () => undefined),
 }));
 
@@ -65,6 +67,8 @@ vi.mock('../src/security/machine-exec-audit.js', () => ({
   recordMachineActionAuthorized: mockRecordAuthorized,
   recordMachineActionDenial: mockRecordDenial,
   updateMachineExecAuditResult: mockUpdateAuditResult,
+  stageMachineExecAuditIntent: mockStageAuditIntent,
+  settleMachineExecAuditIntent: mockUpdateAuditResult,
 }));
 
 vi.mock('../src/security/audit.js', () => ({
@@ -451,9 +455,9 @@ describe('POST /machine/computer-use unlock_screen triple gate & critical push',
       );
       expect(mockNotifyMcpAutoUnlock).not.toHaveBeenCalled();
 
-      // 4. updateMachineExecAuditResult returns false -> logs warning safely without breaking response
+      // 4. settleMachineExecAuditIntent returns false -> logs warning safely without breaking response
       vi.clearAllMocks();
-      mockUpdateAuditResult.mockResolvedValueOnce(false);
+      mockUpdateAuditResult.mockReturnValueOnce(false);
       const resWarn = await app.request('/?serverId=srv_target_1', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -463,6 +467,38 @@ describe('POST /machine/computer-use unlock_screen triple gate & critical push',
       expect(warnSpy).toHaveBeenCalledWith(
         expect.objectContaining({ serverId: 'srv_target_1', outcome: 'completed' }),
         'machine exec audit row was not updated',
+      );
+
+      // 5. pre-dispatch unlock recheck throw AFTER staging -> settles not_dispatched without calling dispatcher
+      vi.clearAllMocks();
+      mockAdmitMachineAction.mockRejectedValueOnce(new Error('recheck_pg_blip'));
+      const resRecheckErr = await app.request('/?serverId=srv_target_1', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ tool: 'unlock_screen', arguments: {} }),
+      });
+      expect(resRecheckErr.status).toBe(500);
+      expect(dispatcher).not.toHaveBeenCalled();
+      expect(mockUpdateAuditResult).toHaveBeenCalledWith(
+        mockDb,
+        expect.any(String),
+        expect.objectContaining({ outcome: 'not_dispatched' }),
+      );
+
+      // 6. freshTarget query throw AFTER staging -> settles not_dispatched without calling dispatcher
+      vi.clearAllMocks();
+      mockDb.queryOne.mockRejectedValueOnce(new Error('fresh_target_read_failed'));
+      const resFreshErr = await app.request('/?serverId=srv_target_1', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ tool: 'unlock_screen', arguments: {} }),
+      });
+      expect(resFreshErr.status).toBe(500);
+      expect(dispatcher).not.toHaveBeenCalled();
+      expect(mockUpdateAuditResult).toHaveBeenCalledWith(
+        mockDb,
+        expect.any(String),
+        expect.objectContaining({ outcome: 'not_dispatched' }),
       );
     } finally {
       warnSpy.mockRestore();

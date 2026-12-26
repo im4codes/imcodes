@@ -27,11 +27,13 @@ import { constants as fsConstants, watch, type FSWatcher } from 'node:fs';
 import { homedir } from 'node:os';
 import { extname, join, resolve, sep } from 'node:path';
 import { getCodexHome, recentCodexSessionDirs, findCodexRolloutPathByUuid } from '../../util/codex-rollout-path.js';
+import { statRegularFile } from '../../daemon/regular-file-watch.js';
 import { codexRolloutIndex } from '../../util/codex-rollout-index.js';
 import { TextDecoder } from 'node:util';
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { type ChildProcessWithoutNullStreams } from 'node:child_process';
 import readline, { type Interface as ReadlineInterface } from 'node:readline';
 import { killProcessTree } from '../../util/kill-process-tree.js';
+import { spawnWithLinuxOomProtection } from '../../util/linux-oom-score.js';
 import type {
   TransportProvider,
   ProviderCapabilities,
@@ -1291,6 +1293,8 @@ interface CodexSdkSessionState {
   rolloutAuthorityDebounce?: ReturnType<typeof setTimeout>;
   /** Guards the async path-resolution while (re)arming the authority watcher. */
   rolloutAuthorityArmInFlight?: boolean;
+  /** Monotonic generation token invalidating stale async arm tasks on disarm/re-arm. */
+  rolloutAuthorityArmToken?: number;
   childSubagentRolloutStartedAt: number;
   childSubagentRolloutSeenIds: Set<string>;
   childSubagentRolloutCompletedIds: Set<string>;
@@ -4264,7 +4268,7 @@ export class CodexSdkProvider implements TransportProvider {
     const args = [...resolved.prependArgs, ...channelArgs];
     const authFingerprint = await readCodexAuthFingerprint(spawnEnv);
     this.assertStartNotDisconnected(opGen);
-    const child = spawn(resolved.executable, args, {
+    const child = spawnWithLinuxOomProtection(resolved.executable, args, {
       // Own process group and session on POSIX. A reparented descendant keeps
       // its PGID but loses its PPID, so after the agent parent dies this is the
       // only ownership token teardown still has. Without it the eight vitest
@@ -5770,17 +5774,53 @@ export class CodexSdkProvider implements TransportProvider {
     if (state.rolloutAuthorityArmInFlight && state.rolloutAuthorityTurnId === turnId) return;
     // New turn (or first arm): tear down any prior watcher and re-target.
     this.disarmRolloutAuthorityWatch(state);
+    const armToken = (state.rolloutAuthorityArmToken ?? 0) + 1;
+    state.rolloutAuthorityArmToken = armToken;
     state.rolloutAuthorityTurnId = turnId;
     state.rolloutAuthorityArmInFlight = true;
+    const isCurrentArm = (candidate: CodexSdkSessionState | undefined): candidate is CodexSdkSessionState => (
+      Boolean(
+        candidate
+        && candidate === state
+        && candidate.rolloutAuthorityTurnId === turnId
+        && candidate.rolloutAuthorityArmToken === armToken,
+      )
+    );
     void (async () => {
       try {
         const providerEnv = (this.config?.env as Record<string, string> | undefined) ?? {};
         const env = mergeProcessEnv(process.env, providerEnv, state.env ?? {});
-        const rolloutPath = state.rawChecklistRolloutPath ?? await findCodexRolloutPathByUuid(state.threadId!, { env });
+        let rolloutPath: string | null = state.rawChecklistRolloutPath ?? null;
+        if (rolloutPath) {
+          const cachedStat = await statRegularFile(rolloutPath);
+          const afterCacheCheck = this.sessions.get(sessionId);
+          if (!isCurrentArm(afterCacheCheck)) return;
+          if (!cachedStat) {
+            // Cached path is gone or non-regular (e.g. replaced with a directory): clear cache and re-resolve.
+            if (afterCacheCheck.rawChecklistRolloutPath === rolloutPath) {
+              afterCacheCheck.rawChecklistRolloutPath = undefined;
+            }
+            rolloutPath = null;
+          }
+        }
+        if (!rolloutPath) {
+          rolloutPath = await findCodexRolloutPathByUuid(state.threadId!, { env });
+          const afterResolve = this.sessions.get(sessionId);
+          if (!isCurrentArm(afterResolve)) return;
+          if (!rolloutPath) return;
+          const resolvedStat = await statRegularFile(rolloutPath);
+          const afterStat = this.sessions.get(sessionId);
+          if (!isCurrentArm(afterStat)) return;
+          if (!resolvedStat) {
+            if (afterStat.rawChecklistRolloutPath === rolloutPath) {
+              afterStat.rawChecklistRolloutPath = undefined;
+            }
+            return;
+          }
+        }
         const latest = this.sessions.get(sessionId);
-        // Turn rolled over or session gone while resolving the path.
-        if (!latest || latest.rolloutAuthorityTurnId !== turnId) return;
-        if (!rolloutPath) return; // file not resolvable yet; a later activity re-arms
+        // Turn rolled over or session replaced/gone while resolving the path.
+        if (!isCurrentArm(latest)) return;
         latest.rawChecklistRolloutPath = rolloutPath;
         let watcher: FSWatcher;
         try {
@@ -5792,7 +5832,7 @@ export class CodexSdkProvider implements TransportProvider {
           return;
         }
         const cur = this.sessions.get(sessionId);
-        if (!cur || cur.rolloutAuthorityTurnId !== turnId) {
+        if (!isCurrentArm(cur)) {
           try { watcher.close(); } catch { /* ignore */ }
           return;
         }
@@ -5803,7 +5843,9 @@ export class CodexSdkProvider implements TransportProvider {
         this.scheduleRolloutAuthorityCheck(sessionId, 0);
       } finally {
         const s = this.sessions.get(sessionId);
-        if (s) s.rolloutAuthorityArmInFlight = false;
+        if (s === state && s.rolloutAuthorityArmToken === armToken) {
+          s.rolloutAuthorityArmInFlight = false;
+        }
       }
     })();
   }
@@ -5903,6 +5945,8 @@ export class CodexSdkProvider implements TransportProvider {
     }
     state.rolloutAuthorityWatchPath = undefined;
     state.rolloutAuthorityTurnId = undefined;
+    state.rolloutAuthorityArmInFlight = false;
+    state.rolloutAuthorityArmToken = (state.rolloutAuthorityArmToken ?? 0) + 1;
   }
 
   private clearChildSubagentRolloutPollTimer(state: CodexSdkSessionState): void {
@@ -7929,6 +7973,7 @@ export class CodexSdkProvider implements TransportProvider {
           ...(m.supportedEffortLevels?.length ? { supportedEffortLevels: m.supportedEffortLevels } : {}),
         })),
         ...(cfg.defaultModel ? { defaultModel: cfg.defaultModel } : {}),
+        ...(cfg.modelCatalogSource ? { modelCatalogSource: cfg.modelCatalogSource } : {}),
         ...(typeof cfg.isAuthenticated === 'boolean' ? { isAuthenticated: cfg.isAuthenticated } : {}),
         ...(cfg.probeError ? { error: cfg.probeError } : {}),
       };

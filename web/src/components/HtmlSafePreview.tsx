@@ -2,10 +2,13 @@ import { HTML_PREVIEW_SANDBOX } from '@shared/html-preview.js';
 import { useMemo } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import { createSafeHtmlPreviewDocument } from '../util/html-safe-preview.js';
+import { useIframeTeardownRef } from '../util/iframe-teardown.js';
+import { useFloatingPanelMinimized } from './floating-panel-context.js';
 
 interface HtmlSafePreviewProps {
   path: string;
   content?: string | null;
+  offloaded?: boolean;
 }
 
 function contentIdentity(path: string, content: string): string {
@@ -18,9 +21,13 @@ function contentIdentity(path: string, content: string): string {
   return `${path.length}:${content.length}:${(hash >>> 0).toString(36)}`;
 }
 
-export function HtmlSafePreview({ path, content }: HtmlSafePreviewProps) {
+export function HtmlSafePreview({ path, content, offloaded }: HtmlSafePreviewProps) {
   const { t } = useTranslation();
+  const panelMinimized = useFloatingPanelMinimized();
+  const isOffloaded = Boolean(offloaded || panelMinimized);
   const result = useMemo(() => createSafeHtmlPreviewDocument(content), [content]);
+  const iframeTeardownRef = useIframeTeardownRef();
+  const identity = typeof content === 'string' ? contentIdentity(path, content) : null;
 
   if (result.status === 'too-large') {
     return (
@@ -29,7 +36,7 @@ export function HtmlSafePreview({ path, content }: HtmlSafePreviewProps) {
       </div>
     );
   }
-  if (result.status === 'unavailable' || typeof content !== 'string') {
+  if (result.status === 'unavailable' || typeof content !== 'string' || !identity) {
     return (
       <div class="fb-preview-msg fb-preview-error" role="status">
         {t('chat.html_preview_unavailable')}
@@ -37,10 +44,21 @@ export function HtmlSafePreview({ path, content }: HtmlSafePreviewProps) {
     );
   }
 
-  const identity = contentIdentity(path, content);
+  if (isOffloaded) {
+    return (
+      <div
+        class="html-safe-preview-offloaded"
+        data-testid="html-safe-preview-offloaded"
+        aria-hidden="true"
+        style={{ width: '100%', height: '100%' }}
+      />
+    );
+  }
+
   return (
     <iframe
       key={identity}
+      ref={iframeTeardownRef}
       class="html-safe-preview-frame"
       title={t('chat.html_preview_frame', { path })}
       sandbox={HTML_PREVIEW_SANDBOX}

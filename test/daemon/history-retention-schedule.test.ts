@@ -16,6 +16,7 @@ afterEach(async () => {
   vi.useRealTimers();
   vi.doUnmock('node:worker_threads');
   vi.doUnmock('node:fs');
+  vi.doUnmock('../../src/daemon/history-retention-watcher.mjs');
   vi.resetModules();
   if (home) rmSync(home, { recursive: true, force: true });
   home = undefined;
@@ -34,6 +35,18 @@ async function fixture(keepDays: number | null) {
   vi.doMock('node:fs', async () => ({ ...await vi.importActual('node:fs'),
     watch: (_path: string, _opts: unknown, cb: typeof notify) => { notify = cb; return { on: vi.fn(), close: vi.fn() }; },
   }));
+  vi.doMock('../../src/daemon/history-retention-watcher.mjs', async (importOriginal) => {
+    const actual = await importOriginal<typeof import('../../src/daemon/history-retention-watcher.mjs')>();
+    return {
+      ...actual,
+      startRetentionSettingsWatcher: (opts: Parameters<typeof actual.startRetentionSettingsWatcher>[0]) =>
+        actual.startRetentionSettingsWatcher({
+          ...opts,
+          useDirectoryWatch: true,
+          enableStatBackup: false,
+        }),
+    };
+  });
   let handler: (request: any) => Promise<void> = async () => {};
   const responses = new Map<number, any>();
   vi.doMock('node:worker_threads', async (importOriginal) => ({

@@ -277,7 +277,11 @@ describe('bootstrapControlledNodeWithDisposition via stdin enrollment', () => {
         loaded: true,
         bootEnabled: true,
         principal: 'root',
-        restartPolicy: 'on-failure',
+        restartPolicy: serviceReceipt.platform === 'darwin'
+          ? 'keepalive'
+          : serviceReceipt.platform === 'linux'
+            ? 'always'
+            : 'on-failure',
         observedDefinitionSha256: serviceReceipt.definitionSha256 ?? null,
         definitionMatches: true,
         runState: 'running' as const,
@@ -1509,7 +1513,7 @@ describe('bootstrapControlledNodeWithDisposition via stdin enrollment', () => {
             inspectDefinition: async (r) => r,
             inspectServiceState: async () => ({
               installed: true, action: stagedPath, effectiveAction: stagedPath, loadedActionMatches: true,
-              loaded: true, bootEnabled: true, principal: 'root', restartPolicy: process.platform === 'darwin' ? 'keepalive' : 'on-failure',
+              loaded: true, bootEnabled: true, principal: 'root', restartPolicy: process.platform === 'darwin' ? 'keepalive' : process.platform === 'linux' ? 'always' : 'on-failure',
               observedDefinitionSha256: null, definitionMatches: true, runState: 'running', errors: [], raw: 'ok',
             }),
             startService: async () => {
@@ -2116,7 +2120,11 @@ describe('bootstrapControlledNodeWithDisposition via stdin enrollment', () => {
             loaded: true,
             bootEnabled: true,
             principal: 'root',
-            restartPolicy: 'on-failure',
+            restartPolicy: receipt.platform === 'darwin'
+              ? 'keepalive'
+              : receipt.platform === 'linux'
+                ? 'always'
+                : 'on-failure',
             observedDefinitionSha256: receipt.definitionSha256 ?? null,
             definitionMatches: true,
             runState: 'running',

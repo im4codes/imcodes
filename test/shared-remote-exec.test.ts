@@ -30,6 +30,9 @@ import {
   MACHINE_EXEC_HTTP_STREAM_PROTOCOL,
   MACHINE_EXEC_HTTP_STREAM_VERSION,
   MACHINE_LIST_MAX_ITEMS,
+  MACHINE_LIST_MAX_ITEMS_ENV,
+  MACHINE_LIST_MAX_ITEMS_HARD_CAP,
+  resolveMachineListMaxItems,
   type EnrollRedeemV2Request,
   type EnrollRedeemV2Response,
 } from '../shared/remote-exec.js';
@@ -419,8 +422,30 @@ describe('machine-exec HTTP stream frames', () => {
 
 describe('machine list contract', () => {
   it('has an explicit bounded maximum item count', () => {
-    expect(MACHINE_LIST_MAX_ITEMS).toBeGreaterThan(0);
-    expect(MACHINE_LIST_MAX_ITEMS).toBeLessThanOrEqual(500);
+    expect(MACHINE_LIST_MAX_ITEMS).toBe(200);
+    expect(MACHINE_LIST_MAX_ITEMS_ENV).toBe('IMCODES_MACHINE_LIST_MAX_ITEMS');
+    expect(MACHINE_LIST_MAX_ITEMS_HARD_CAP).toBe(50_000);
+  });
+
+  it('resolves IMCODES_MACHINE_LIST_MAX_ITEMS safely with strict validation and hard-cap clamping', () => {
+    expect(resolveMachineListMaxItems({})).toBe(MACHINE_LIST_MAX_ITEMS);
+    expect(resolveMachineListMaxItems({ [MACHINE_LIST_MAX_ITEMS_ENV]: undefined })).toBe(MACHINE_LIST_MAX_ITEMS);
+    for (const invalid of ['', '   ', '0', '000', '-5', 'abc', '100.5', '1e3', '500 600', '+10']) {
+      expect(resolveMachineListMaxItems({ [MACHINE_LIST_MAX_ITEMS_ENV]: invalid }), JSON.stringify(invalid))
+        .toBe(MACHINE_LIST_MAX_ITEMS);
+    }
+    expect(resolveMachineListMaxItems({ [MACHINE_LIST_MAX_ITEMS_ENV]: '1' })).toBe(1);
+    expect(resolveMachineListMaxItems({ [MACHINE_LIST_MAX_ITEMS_ENV]: '500' })).toBe(500);
+    expect(resolveMachineListMaxItems({ [MACHINE_LIST_MAX_ITEMS_ENV]: ' 5000 ' })).toBe(5000);
+    expect(resolveMachineListMaxItems({ [MACHINE_LIST_MAX_ITEMS_ENV]: '00250' })).toBe(250);
+    expect(resolveMachineListMaxItems({ [MACHINE_LIST_MAX_ITEMS_ENV]: String(MACHINE_LIST_MAX_ITEMS_HARD_CAP) }))
+      .toBe(MACHINE_LIST_MAX_ITEMS_HARD_CAP);
+    expect(resolveMachineListMaxItems({ [MACHINE_LIST_MAX_ITEMS_ENV]: String(MACHINE_LIST_MAX_ITEMS_HARD_CAP + 1) }))
+      .toBe(MACHINE_LIST_MAX_ITEMS_HARD_CAP);
+    expect(resolveMachineListMaxItems({ [MACHINE_LIST_MAX_ITEMS_ENV]: '99999999999999999999' }))
+      .toBe(MACHINE_LIST_MAX_ITEMS_HARD_CAP);
+    expect(resolveMachineListMaxItems({ [MACHINE_LIST_MAX_ITEMS_ENV]: '9'.repeat(400) }))
+      .toBe(MACHINE_LIST_MAX_ITEMS_HARD_CAP);
   });
 
   it('exports a response byte cap based on worst-case JSON escaping', () => {

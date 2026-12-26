@@ -6,6 +6,8 @@
  * with online/offline state. Connectivity is informational: either row inserts
  * its annotated `^^(nodeId)-(displayName)` reference.
  */
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { render, cleanup, fireEvent, waitFor } from '@testing-library/preact';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { MachineListItem } from '../src/api/machines.js';
@@ -292,5 +294,21 @@ describe('AtPicker — machine group tabs, arrow switching & remembered group', 
     expect(second.container.textContent).not.toContain('Lab Box');
     expect(loadMachineGroup()).toBe('team-missing');
     expect(MACHINE_GROUP_DIRECT).toBe('direct');
+  });
+
+  it('clearly distinguishes Controlled Nodes (RCU) from Servers (AI Daemon) across all 7 locales with zero OCU', () => {
+    const localesDir = resolve(__dirname, '../src/i18n/locales');
+    for (const lang of ['en', 'zh-CN', 'zh-TW', 'ja', 'ko', 'es', 'ru']) {
+      const data = JSON.parse(readFileSync(resolve(localesDir, `${lang}.json`), 'utf8')) as {
+        machine: Record<string, unknown>;
+        server_ref: Record<string, unknown>;
+      };
+      expect(data.machine.category, `${lang} machine.category`).toBeTruthy();
+      expect(String(data.machine.category_desc), `${lang} machine.category_desc`).toContain('RCU');
+      expect(data.server_ref.category, `${lang} server_ref.category`).toBeTruthy();
+      expect(String(data.server_ref.category_desc), `${lang} server_ref.category_desc`).toContain('AI Daemon');
+      const serialized = JSON.stringify({ machine: data.machine, server_ref: data.server_ref });
+      expect(serialized, `${lang} must not contain OCU`).not.toContain('OCU');
+    }
   });
 });

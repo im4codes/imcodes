@@ -755,8 +755,8 @@ describe('integration drift', () => {
       run(main, 'branch', 'feat/zjq', head);
       expect(await listTaskPairCommitsNotInAnyBranch(wt, base, { head })).toEqual([]);
       const other = commit(wt, 'b1b.txt', 'x\n', 'feat: never merged b1b');
-      // the pair's own branch pair/b1 still holds it for the GC (nothing is lost), which is exactly what the reminder must NOT count
-      expect(await listTaskPairCommitsNotInAnyBranch(wt, base, { head: other })).toEqual([]);
+      // ephemeral pair/* branches never count as integrated for GC either, so the unmerged commit stays reported as missing
+      expect(await listTaskPairCommitsNotInAnyBranch(wt, base, { head: other })).toEqual([other]);
       donePair('b1', wt, other, base);
       expect(await remind()).toBe(1);
     });

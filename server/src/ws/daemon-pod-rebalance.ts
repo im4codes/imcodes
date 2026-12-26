@@ -13,6 +13,15 @@ import { REMOTE_DESKTOP_TERMINAL_REASON, type RemoteDesktopTerminalReason } from
 import { MACHINE_TERMINAL_ERROR, type MachineTerminalErrorCode } from '../../../shared/machine-terminal.js';
 import { revokeRetainedMachineTerminalsForServer } from './machine-terminal-router.js';
 import {
+  MACHINE_ADMISSION_CACHE_NOTIFY_CHANNEL,
+  handleMachineAdmissionCacheNotifyPayload,
+  invalidateMachineAdmissionCache,
+  setMachineAdmissionCacheListenerHealth,
+  setMachineAdmissionCacheNotifier,
+  type MachineAdmissionCacheScope,
+} from '../share/machine-admission-cache.js';
+export { MACHINE_ADMISSION_CACHE_NOTIFY_CHANNEL };
+import {
   COLLAB_NOTIFY_CHANNEL,
   COLLAB_RPC_NOTIFY_CHANNEL,
   COLLAB_LIMITS,
@@ -64,6 +73,7 @@ const REBALANCER_NOTIFY_CHANNELS = [
   CLOUD_DOC_AUTO_SUMMARY_NOTIFY_CHANNEL,
   CLOUD_DOC_AUTO_SUMMARY_ACK_CHANNEL,
   MACHINE_STOP_EXECUTION_NOTIFY_CHANNEL,
+  MACHINE_ADMISSION_CACHE_NOTIFY_CHANNEL,
   CROSS_SERVER_COLLAB_NOTIFY_CHANNEL,
   CROSS_SERVER_COLLAB_RPC_NOTIFY_CHANNEL,
 ] as const;
@@ -565,9 +575,11 @@ export class DaemonPodRebalancer {
       this.wakeSharedContextAclRecovery();
     }
     if (clusterBus) {
+      if (db) setMachineAdmissionCacheListenerHealth(db, { required: true, healthy: false });
       await this.connectClusterBus(gen, clusterBus);
       return;
     }
+    if (db) setMachineAdmissionCacheListenerHealth(db, { required: true, healthy: false });
     await this.connectPgListener(gen);
   }
 
@@ -587,6 +599,9 @@ export class DaemonPodRebalancer {
     const client = this.listenerClient;
     this.listenerClient = null;
     await this.retireClient(client);
+    if (stoppedDb) {
+      setMachineAdmissionCacheListenerHealth(stoppedDb, { required: false, healthy: true });
+    }
     await this.aclPollInFlight?.catch(() => {});
     if (stoppedDb && typeof stoppedDb.execute === 'function') {
       this.unregisterLocalReceiver(stoppedDb);
@@ -683,6 +698,12 @@ export class DaemonPodRebalancer {
   /** Apply only after the database update has succeeded. PG delivery is best-effort. */
   async stopMachineExecution(db: QueryableDb, serverIds: string[], revoke = false): Promise<void> {
     const ids = [...new Set(serverIds)];
+    if (ids.length > 0) {
+      invalidateMachineAdmissionCache(db as Database, {
+        serverIds: ids,
+        reason: revoke ? 'machine_revoked' : 'exec_enabled',
+      });
+    }
     for (const id of ids) {
       this.applyMachineStop(id, revoke);
     }
@@ -716,6 +737,10 @@ export class DaemonPodRebalancer {
 
   private applyMachineStop(serverId: string, revoke: boolean): void {
     try {
+      invalidateMachineAdmissionCache((this.fullDb ?? this.db) as Database | null, {
+        serverId,
+        reason: revoke ? 'machine_revoked' : 'exec_enabled',
+      });
       this.stopMachineExecutionLocally(serverId, revoke);
     } catch (err) {
       logger.warn({ err, serverId }, 'Machine execution stop failed');
@@ -1050,6 +1075,39 @@ export class DaemonPodRebalancer {
     );
   }
 
+  /** Publish a compact cross-pod cache invalidation hint on `imcodes_machine_admission_cache`.
+   *  When `clusterBusOnly` is true, skips redundant `pg_notify` because `bumpDbAdmissionEpochAndNotify`
+   *  already emitted it atomically inside PostgreSQL. */
+  async publishMachineAdmissionCacheInvalidation(
+    db: QueryableDb | null | undefined,
+    scope: MachineAdmissionCacheScope,
+    options?: { clusterBusOnly?: boolean },
+  ): Promise<boolean> {
+    const bus = this.resolveClusterBus();
+    if (options?.clusterBusOnly && !bus) return false;
+    if (!bus && (!db || typeof db.query !== 'function')) return false;
+    let envelope: Record<string, unknown> = {
+      originPodId: this.getPodId(),
+      ts: this.getNow(),
+      ...scope,
+    };
+    if (Buffer.byteLength(JSON.stringify(envelope), 'utf8') >= PG_NOTIFY_PAYLOAD_LIMIT) {
+      // Oversized list: fall back to a full flush so no affected id is ever dropped.
+      envelope = {
+        originPodId: this.getPodId(),
+        ts: this.getNow(),
+        all: true,
+        ...(scope.reason ? { reason: scope.reason } : {}),
+      };
+    }
+    return this.publishChannelMessage(
+      db,
+      MACHINE_ADMISSION_CACHE_NOTIFY_CHANNEL,
+      envelope,
+      (err) => logger.debug({ err }, 'Failed to publish machine admission cache invalidation notify (non-fatal)'),
+    );
+  }
+
   /** Publish a compact cross-pod hint for `cli_control.policy` revocation/update pushes. */
   async publishCliControlPolicyPush(
     db: QueryableDb | null | undefined,
@@ -1319,6 +1377,13 @@ export class DaemonPodRebalancer {
       return false;
     }
     const db = this.fullDb;
+    if (db) {
+      invalidateMachineAdmissionCache(db, {
+        serverId: candidate.serverId,
+        userId: candidate.userId,
+        reason: 'cli_control',
+      });
+    }
     const handler = this.deliverCliControlPolicyPush ?? defaultCliControlPolicyPushHandler;
     if (!db || !handler) return false;
     await handler(
@@ -1766,7 +1831,10 @@ export class DaemonPodRebalancer {
       this.busUnsubscribers = unsubscribers;
       this.clusterBusListening = true;
       this.reconnectAttempts = 0;
+      invalidateMachineAdmissionCache(this.fullDb, { all: true, reason: 'reconnect' });
+      setMachineAdmissionCacheListenerHealth(this.fullDb, { required: true, healthy: true });
     } catch (err) {
+      if (this.fullDb) setMachineAdmissionCacheListenerHealth(this.fullDb, { required: true, healthy: false });
       await cleanup();
       if (!this.running || gen !== this.startGeneration) {
         return;
@@ -1801,6 +1869,14 @@ export class DaemonPodRebalancer {
     payload: string | undefined,
     sourceLabel: string,
   ): void {
+    if (channel === MACHINE_ADMISSION_CACHE_NOTIFY_CHANNEL) {
+      if (typeof payload !== 'string' || payload.length === 0 || Buffer.byteLength(payload, 'utf8') > 65_536) {
+        invalidateMachineAdmissionCache((this.fullDb ?? this.db) as Database | null, { all: true, reason: 'malformed_notify' });
+        return;
+      }
+      handleMachineAdmissionCacheNotifyPayload((this.fullDb ?? this.db) as Database | null, payload, this.getPodId());
+      return;
+    }
     if (typeof payload !== 'string' || payload.length === 0 || Buffer.byteLength(payload, 'utf8') > 65_536) {
       return;
     }
@@ -1870,6 +1946,7 @@ export class DaemonPodRebalancer {
         const wasCurrent = this.isActiveClient(gen, client);
         void this.retireClient(client);
         if (wasCurrent) {
+          setMachineAdmissionCacheListenerHealth(this.fullDb, { required: true, healthy: false });
           this.schedulePgReconnect(gen);
         }
       };
@@ -1983,6 +2060,16 @@ export class DaemonPodRebalancer {
       }
 
       await withTimeout(
+        client.query(`LISTEN ${MACHINE_ADMISSION_CACHE_NOTIFY_CHANNEL}`),
+        this.listenTimeoutMs,
+        'machine_admission_cache_pg_listen_timeout',
+      );
+      if (!this.isActiveClient(gen, client)) {
+        await this.retireClient(client);
+        return;
+      }
+
+      await withTimeout(
         client.query(`LISTEN ${CROSS_SERVER_COLLAB_NOTIFY_CHANNEL}`),
         this.listenTimeoutMs,
         'cross_server_collab_pg_listen_timeout',
@@ -2004,8 +2091,11 @@ export class DaemonPodRebalancer {
 
       this.pgListening = true;
       this.reconnectAttempts = 0;
+      invalidateMachineAdmissionCache(this.fullDb, { all: true, reason: 'reconnect' });
+      setMachineAdmissionCacheListenerHealth(this.fullDb, { required: true, healthy: true });
       void this.wakeSharedContextAclRecovery();
     } catch (err) {
+      if (this.fullDb) setMachineAdmissionCacheListenerHealth(this.fullDb, { required: true, healthy: false });
       await this.retireClient(client);
       if (!this.running || gen !== this.startGeneration) {
         return;
@@ -2047,3 +2137,4 @@ export class DaemonPodRebalancer {
 }
 
 export const daemonPodRebalancer = new DaemonPodRebalancer();
+setMachineAdmissionCacheNotifier((db, scope) => daemonPodRebalancer.publishMachineAdmissionCacheInvalidation(db, scope, { clusterBusOnly: true }));

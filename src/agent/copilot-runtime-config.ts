@@ -5,6 +5,7 @@ import path from 'node:path';
 import type { CopilotClientOptions, Model } from '@microsoft/copilot-sdk';
 import { normalizeSupportedEffortLevels, type TransportEffortLevel } from '../../shared/effort-levels.js';
 import { resolveCopilotRuntimePlatform } from '../node/cli-install-helpers.js';
+import { ensureLinuxOomWrapperExecutable, type LinuxOomWrapperExecutableOptions } from '../util/linux-oom-score.js';
 import logger from '../util/logger.js';
 import { joinSmart } from './transport-paths.js';
 
@@ -151,13 +152,17 @@ export { resolveCopilotRuntimePlatform };
 export function buildCopilotClientOptions(
   sdk: { RuntimeConnection?: { forSpawnedStdio?: (opts: { path?: string }) => unknown } },
   explicitBinaryPath?: string,
+  oomOptions?: LinuxOomWrapperExecutableOptions,
 ): CopilotClientOptions {
+  // Only wrap a binary path already validated and resolved by the caller so invalid/relative
+  // COPILOT_CLI_PATH values never bypass resolveCopilotExplicitBinaryPathSync() or break built-in fallback.
   if (!explicitBinaryPath) return { mode: 'coding-agent' };
+  const launchPath = ensureLinuxOomWrapperExecutable(explicitBinaryPath, oomOptions);
   return {
     mode: 'coding-agent',
     runtime: (sdk.RuntimeConnection?.forSpawnedStdio
-      ? sdk.RuntimeConnection.forSpawnedStdio({ path: explicitBinaryPath })
-      : { kind: 'spawned-stdio', path: explicitBinaryPath }) as CopilotClientOptions['runtime'],
+      ? sdk.RuntimeConnection.forSpawnedStdio({ path: launchPath })
+      : { kind: 'spawned-stdio', path: launchPath }) as CopilotClientOptions['runtime'],
   };
 }
 

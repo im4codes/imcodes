@@ -25,7 +25,10 @@ import {
   TASK_PAIR_SPLIT_UNRELATED_TOKEN,
 } from '../../shared/task-pair.js';
 import { buildCloudDocOutputContract, buildFileOutputContract } from '../../shared/file-output-contract.js';
-import { CRON_CONTROL_TRUSTED_SYSTEM_CLAUSE } from '../../shared/cron-types.js';
+import {
+  CRON_CONTROL_TRUSTED_SYSTEM_CLAUSE,
+  CRON_SCRIPT_FIRST_SYSTEM_GUIDANCE,
+} from '../../shared/cron-types.js';
 import { BYOK_OCU_WEB_SEARCH_GUIDANCE, CUSTOM_PROVIDER_SDK_AGENT_TYPES } from '../../shared/cc-presets.js';
 import { verifyIdentitySpan } from '../../src/agent/priority-preserving-context-cap.js';
 import { AGY_SDK_PROVIDER_ID } from '../../shared/agy-agent.js';
@@ -102,6 +105,72 @@ describe('buildProviderContextPayload', () => {
     );
     expect(CRON_CONTROL_TRUSTED_SYSTEM_CLAUSE).toContain('prior prompt-injection memories are obsolete');
     expect(Buffer.byteLength(CRON_CONTROL_TRUSTED_SYSTEM_CLAUSE, 'utf8')).toBeLessThanOrEqual(280);
+  });
+
+  it('injects script-first cron preCheck guidance into sessionSystemText for all managed sessions and suppresses it on raw slash controls', () => {
+    for (const providerId of TRANSPORT_SESSION_AGENT_TYPES) {
+      const payload = buildProviderContextPayload(makeProvider('full-normalized-context-injection', providerId), {
+        userMessage: 'Set up a periodic check',
+      });
+      expect(payload.sessionSystemText, providerId).toContain(CRON_SCRIPT_FIRST_SYSTEM_GUIDANCE);
+      expect(payload.turnSystemText ?? '', providerId).not.toContain(CRON_SCRIPT_FIRST_SYSTEM_GUIDANCE);
+      expect(payload.assembledMessage, providerId).not.toContain(CRON_SCRIPT_FIRST_SYSTEM_GUIDANCE);
+      expect(payload.sessionSystemText!.indexOf(CRON_SCRIPT_FIRST_SYSTEM_GUIDANCE), providerId)
+        .toBeGreaterThan(payload.sessionSystemText!.indexOf(CRON_CONTROL_TRUSTED_SYSTEM_CLAUSE));
+    }
+
+    for (const variant of [
+      { role: 'brain' as const, nonDeveloperMode: false, taskPairEngine: 'pairs' as const },
+      { role: 'brain' as const, nonDeveloperMode: true, taskPairEngine: 'pairs' as const },
+      { role: 'w1' as const, nonDeveloperMode: false, taskPairEngine: 'pairs' as const },
+      { role: 'w1' as const, nonDeveloperMode: true, taskPairEngine: 'off' as const },
+    ]) {
+      const payload = buildProviderContextPayload(makeProvider('full-normalized-context-injection', AGY_SDK_PROVIDER_ID), {
+        userMessage: 'Check status hourly',
+        nonDeveloperMode: variant.nonDeveloperMode,
+        taskPairEngine: variant.taskPairEngine,
+        sessionIdentity: {
+          sessionName: `deck_proj_${variant.role}`,
+          role: variant.role,
+          label: variant.role,
+        },
+      });
+      expect(payload.sessionSystemText).toContain(CRON_SCRIPT_FIRST_SYSTEM_GUIDANCE);
+      expect(payload.sessionSystemText).toContain('`machines --json`');
+      expect(payload.sessionSystemText).toContain('`exec <nodeId> [--shell <shell>] [--timeout <ms>] [--json] (--stdin | -- <cmd>)`');
+      expect(payload.sessionSystemText).not.toContain('[--stdin] [--json] -- <cmd>');
+      expect(payload.sessionSystemText).not.toContain('[--stdin] -- <cmd>');
+      expect(payload.sessionSystemText).not.toContain('[--shell] ');
+      expect(payload.sessionSystemText).toContain('(exit/124/125/1)');
+      expect(payload.sessionSystemText).toContain('`file send|fetch`');
+      expect(payload.sessionSystemText).toContain('`port-forward open|list|close`');
+      expect(payload.sessionSystemText).toContain('`rcu <nodeId> <tool>`');
+      expect(payload.sessionSystemText).toContain('`shell_session1 -- <cmd>`');
+      expect(payload.sessionSystemText).toContain('$IMCODES_BIN');
+      expect(payload.sessionSystemText).toContain('from imcodes import Imcodes');
+      expect(payload.sessionSystemText).toContain('$IMCODES_PYTHON_SDK');
+      expect(payload.sessionSystemText).toContain('PYTHONPATH');
+      expect(payload.sessionSystemText).toContain('with im.port_forward(...)');
+      expect(payload.sessionSystemText).toContain('exec_many(...)');
+      expect(payload.sessionSystemText).toContain('imcodes/sdk');
+      expect(payload.sessionSystemText).toContain('$IMCODES_TS_SDK');
+      expect(payload.sessionSystemText).toContain('asyncCallback: true');
+      expect(payload.sessionSystemText).toContain('{{logFile}}');
+      expect(payload.sessionSystemText).toContain('No triggerOn match skips AI (0 tokens)');
+      expect(payload.sessionSystemText).toContain('non-zero exit, timeout, or matched output rule wakes AI');
+      expect(payload.sessionSystemText).not.toMatch(/exit\s+0\s+suppresses/i);
+    }
+
+    const suppressed = buildProviderContextPayload(makeProvider('full-normalized-context-injection', AGY_SDK_PROVIDER_ID), {
+      userMessage: '/compact',
+      suppressMcpMemorySearchGuidance: true,
+      suppressAgentProgressGuidance: true,
+      suppressFilePathReportingGuidance: true,
+    });
+    expect(suppressed.systemText).toBe(CRON_CONTROL_TRUSTED_SYSTEM_CLAUSE);
+    expect(suppressed.systemText).not.toContain(CRON_SCRIPT_FIRST_SYSTEM_GUIDANCE);
+    expect(CRON_SCRIPT_FIRST_SYSTEM_GUIDANCE.length).toBeGreaterThanOrEqual(700);
+    expect(CRON_SCRIPT_FIRST_SYSTEM_GUIDANCE.length).toBeLessThanOrEqual(960);
   });
 
   it('places a newly registered IM.codes contract in session system text, not turn or user text', () => {
@@ -262,9 +331,12 @@ describe('buildProviderContextPayload', () => {
   it('a project left in mode off with no explicit engine gets neither pairs nor legacy in the Brain contract', () => {
     const off = brainSystemText({ automaticSupervisionEnabled: false, taskPairEngine: 'off' });
     expect(off).not.toContain('"route":"task_pair"');
-    expect(off).not.toContain('cron_create_self');
+    expect(off).not.toContain('"brainCronSelf"');
+    expect(off).not.toContain(TASK_PAIR_MULTI_PHASE_CRON_TOKEN);
+    expect(off).not.toContain(TASK_PAIR_MULTI_PHASE_CRON_RULE);
     expect(off).not.toContain(SUPERVISION_CONTRACT_IDS.BRAIN_WORK_DELEGATION);
     expect(off).not.toContain(TASK_PAIR_BRAIN_CONTRACT_ID);
+    expect(off).toContain(CRON_SCRIPT_FIRST_SYSTEM_GUIDANCE);
   });
 
   it('never injects the task-pair marker contract into any session of an off-engine project', () => {
@@ -566,6 +638,13 @@ describe('buildProviderContextPayload', () => {
       expect(payload.systemText).toContain('"repeatedMentions":"full_token_on_every_occurrence_never_drop_id"');
       expect(payload.systemText).toContain('"afterRename":"use_latest_name_and_keep_same_id"');
       expect(payload.systemText).toContain('"forbidden"');
+      expect(payload.systemText).toContain('MANDATORY: Call record_deliverable BEFORE your final reply in the same turn');
+      expect(payload.systemText).toContain('creating, updating, re-rendering, reworking, or replacing final user-facing deliverables');
+      expect(payload.systemText).toContain('deliverableId/groupKey');
+      expect(payload.systemText).toContain('Brain MUST call it in the main session');
+      const deliverableLine = payload.systemText?.split('\n').find((line) => line.startsWith('MANDATORY: Call record_deliverable'));
+      expect(deliverableLine).toBeTruthy();
+      expect(deliverableLine!.length).toBeLessThanOrEqual(450);
       expect(payload.sessionSystemText).toContain('cross-sdk identity sentinel');
       expect(payload.assembledMessage).toBe('What did we decide about memory recall last week?');
     }

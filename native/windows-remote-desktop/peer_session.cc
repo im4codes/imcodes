@@ -135,7 +135,11 @@ bool SameDisplay(const DisplayInfo& left, const DisplayInfo& right) {
          left.rotation_degrees == right.rotation_degrees &&
          std::abs(left.dpi_scale - right.dpi_scale) < 0.001 &&
          left.primary == right.primary && left.available == right.available &&
-         left.imcodes_virtual == right.imcodes_virtual;
+         left.imcodes_virtual == right.imcodes_virtual &&
+         left.external_source == right.external_source &&
+         left.external_source_id == right.external_source_id &&
+         left.external_pid == right.external_pid &&
+         left.external_use_keyed_mutex == right.external_use_keyed_mutex;
 }
 
 bool SameTopology(const std::vector<DisplayInfo>& left,
@@ -420,6 +424,7 @@ PeerSession::PeerSession(
       factory_(std::move(factory)),
       displays_(std::move(displays)),
       input_(input),
+      external_input_(std::make_unique<ExternalDisplayInputClient>()),
       request_unlock_(std::move(request_unlock)),
       signaling_thread_(signaling_thread),
       emit_(std::move(emit)),
@@ -2230,10 +2235,18 @@ void PeerSession::HandleControl(const std::string& channel,
       SendControlRejected(kPasteTextKind, kRejectPasteUnavailable);
       return;
     }
-    if (assembled == common::ClipboardPasteAssembler::Result::kComplete &&
-        (!clipboard_adapter_ || !clipboard_adapter_->PasteText(pasted))) {
-      SendControlRejected(kPasteTextKind, kRejectPasteUnavailable);
-      return;
+    if (assembled == common::ClipboardPasteAssembler::Result::kComplete) {
+      if (IsSelectedDisplayExternal()) {
+        const ExternalDisplayTarget target = ActiveExternalTarget();
+        active_external_input_target_ = target;
+        if (!external_input_ || !external_input_->SendText(target, pasted)) {
+          SendControlRejected(kPasteTextKind, kRejectPasteUnavailable);
+          return;
+        }
+      } else if (!clipboard_adapter_ || !clipboard_adapter_->PasteText(pasted)) {
+        SendControlRejected(kPasteTextKind, kRejectPasteUnavailable);
+        return;
+      }
     }
   } else if (kind == kSetClipboardSyncKind) {
     if (!root["enabled"].isBool() ||
@@ -2298,6 +2311,7 @@ void PeerSession::HandlePointer(const std::string& channel,
   if (!ValidateInputBase(root, channel, true, &sequence) ||
       authority_.input_epoch <= 0) return;
   const std::string kind = root["kind"].asString();
+  const bool is_external = IsSelectedDisplayExternal();
   const common::InputStamp stamp{
       InputControllerId(channel),
       static_cast<common::InputEpoch>(authority_.input_epoch),
@@ -2312,10 +2326,18 @@ void PeerSession::HandlePointer(const std::string& channel,
       !root.isMember("deltaY") && root["x"].asDouble() >= 0.0 &&
       root["x"].asDouble() <= 1.0 && root["y"].asDouble() >= 0.0 &&
       root["y"].asDouble() <= 1.0) {
-    accepted = InputApplied(input_->ApplyPointerStamped(
-        pointer_stamp, static_cast<common::TopologyRevision>(layout_revision_),
-        displays_[selected_display_], root["x"].asDouble(),
-        root["y"].asDouble()));
+    if (is_external) {
+      const ExternalDisplayTarget target = ActiveExternalTarget();
+      active_external_input_target_ = target;
+      accepted = external_input_ &&
+                 external_input_->SendPointerMove(
+                     target, root["x"].asDouble(), root["y"].asDouble());
+    } else {
+      accepted = InputApplied(input_->ApplyPointerStamped(
+          pointer_stamp, static_cast<common::TopologyRevision>(layout_revision_),
+          displays_[selected_display_], root["x"].asDouble(),
+          root["y"].asDouble()));
+    }
   } else if ((kind == "button_down" || kind == "button_up" ||
               kind == "button_click") &&
              root["button"].isString() && !root.isMember("deltaX") &&
@@ -2324,26 +2346,51 @@ void PeerSession::HandlePointer(const std::string& channel,
               root["x"].asDouble() >= 0.0 && root["x"].asDouble() <= 1.0)) &&
              (!root.isMember("y") || (root["y"].isNumeric() &&
               root["y"].asDouble() >= 0.0 && root["y"].asDouble() <= 1.0))) {
-    if (root.isMember("x") && root.isMember("y") &&
-        !InputApplied(input_->ApplyPointerStamped(
-            pointer_stamp,
-            static_cast<common::TopologyRevision>(layout_revision_),
-            displays_[selected_display_], root["x"].asDouble(),
-            root["y"].asDouble()))) {
-      return;
-    }
-    if (kind == "button_down") {
-      accepted = InputApplied(input_->ApplyButtonStamped(
-          stamp, static_cast<common::TopologyRevision>(layout_revision_),
-          root["button"].asString(), true));
-    } else if (kind == "button_up") {
-      accepted = InputApplied(input_->ApplyButtonStamped(
-          stamp, static_cast<common::TopologyRevision>(layout_revision_),
-          root["button"].asString(), false));
+    if (is_external) {
+      const ExternalDisplayTarget target = ActiveExternalTarget();
+      active_external_input_target_ = target;
+      const std::optional<double> x =
+          root.isMember("x") && root.isMember("y")
+              ? std::optional<double>(root["x"].asDouble())
+              : std::nullopt;
+      const std::optional<double> y =
+          root.isMember("x") && root.isMember("y")
+              ? std::optional<double>(root["y"].asDouble())
+              : std::nullopt;
+      const std::string button = root["button"].asString();
+      if (kind == "button_down") {
+        accepted = external_input_ &&
+                   external_input_->SendButton(target, button, true, x, y);
+      } else if (kind == "button_up") {
+        accepted = external_input_ &&
+                   external_input_->SendButton(target, button, false, x, y);
+      } else {
+        accepted = external_input_ &&
+                   external_input_->SendButton(target, button, true, x, y) &&
+                   external_input_->SendButton(target, button, false, x, y);
+      }
     } else {
-      accepted = InputApplied(input_->ClickStamped(
-          stamp, static_cast<common::TopologyRevision>(layout_revision_),
-          root["button"].asString()));
+      if (root.isMember("x") && root.isMember("y") &&
+          !InputApplied(input_->ApplyPointerStamped(
+              pointer_stamp,
+              static_cast<common::TopologyRevision>(layout_revision_),
+              displays_[selected_display_], root["x"].asDouble(),
+              root["y"].asDouble()))) {
+        return;
+      }
+      if (kind == "button_down") {
+        accepted = InputApplied(input_->ApplyButtonStamped(
+            stamp, static_cast<common::TopologyRevision>(layout_revision_),
+            root["button"].asString(), true));
+      } else if (kind == "button_up") {
+        accepted = InputApplied(input_->ApplyButtonStamped(
+            stamp, static_cast<common::TopologyRevision>(layout_revision_),
+            root["button"].asString(), false));
+      } else {
+        accepted = InputApplied(input_->ClickStamped(
+            stamp, static_cast<common::TopologyRevision>(layout_revision_),
+            root["button"].asString()));
+      }
     }
   } else if (kind == "wheel" && root["deltaX"].isNumeric() &&
              root["deltaY"].isNumeric() && !root.isMember("button") &&
@@ -2355,17 +2402,33 @@ void PeerSession::HandlePointer(const std::string& channel,
               root["x"].asDouble() >= 0.0 && root["x"].asDouble() <= 1.0)) &&
              (!root.isMember("y") || (root["y"].isNumeric() &&
               root["y"].asDouble() >= 0.0 && root["y"].asDouble() <= 1.0))) {
-    if (root.isMember("x") && root.isMember("y") &&
-        !InputApplied(input_->ApplyPointerStamped(
-            pointer_stamp,
-            static_cast<common::TopologyRevision>(layout_revision_),
-            displays_[selected_display_], root["x"].asDouble(),
-            root["y"].asDouble()))) {
-      return;
+    if (is_external) {
+      const ExternalDisplayTarget target = ActiveExternalTarget();
+      active_external_input_target_ = target;
+      const std::optional<double> x =
+          root.isMember("x") && root.isMember("y")
+              ? std::optional<double>(root["x"].asDouble())
+              : std::nullopt;
+      const std::optional<double> y =
+          root.isMember("x") && root.isMember("y")
+              ? std::optional<double>(root["y"].asDouble())
+              : std::nullopt;
+      accepted = external_input_ &&
+                 external_input_->SendWheel(target, root["deltaX"].asDouble(),
+                                            root["deltaY"].asDouble(), x, y);
+    } else {
+      if (root.isMember("x") && root.isMember("y") &&
+          !InputApplied(input_->ApplyPointerStamped(
+              pointer_stamp,
+              static_cast<common::TopologyRevision>(layout_revision_),
+              displays_[selected_display_], root["x"].asDouble(),
+              root["y"].asDouble()))) {
+        return;
+      }
+      accepted = InputApplied(input_->ApplyWheelStamped(
+          stamp, static_cast<common::TopologyRevision>(layout_revision_),
+          root["deltaX"].asDouble(), root["deltaY"].asDouble()));
     }
-    accepted = InputApplied(input_->ApplyWheelStamped(
-        stamp, static_cast<common::TopologyRevision>(layout_revision_),
-        root["deltaX"].asDouble(), root["deltaY"].asDouble()));
   }
   if (accepted) {
     last_sequence_by_channel_[channel] = sequence;
@@ -2391,6 +2454,7 @@ void PeerSession::HandleKeyboard(const std::string& channel,
   if (!ValidateInputBase(root, channel, true, &sequence) ||
       authority_.input_epoch <= 0) return;
   const std::string kind = root["kind"].asString();
+  const bool is_external = IsSelectedDisplayExternal();
   const common::InputStamp stamp{
       InputControllerId(channel),
       static_cast<common::InputEpoch>(authority_.input_epoch),
@@ -2411,14 +2475,29 @@ void PeerSession::HandleKeyboard(const std::string& channel,
          pressed_codes_.contains("AltRight"));
     if (secure_attention) return;
     if (kind == "key_down") {
-      accepted = InputApplied(input_->ApplyKeyStamped(
-          stamp, static_cast<common::TopologyRevision>(layout_revision_), code,
-          true, root["repeat"].asBool()));
+      if (is_external) {
+        const ExternalDisplayTarget target = ActiveExternalTarget();
+        active_external_input_target_ = target;
+        accepted = external_input_ &&
+                   external_input_->SendKey(target, code, true,
+                                            root["repeat"].asBool());
+      } else {
+        accepted = InputApplied(input_->ApplyKeyStamped(
+            stamp, static_cast<common::TopologyRevision>(layout_revision_), code,
+            true, root["repeat"].asBool()));
+      }
       if (accepted) pressed_codes_.insert(code);
     } else {
-      accepted = InputApplied(input_->ApplyKeyStamped(
-          stamp, static_cast<common::TopologyRevision>(layout_revision_), code,
-          false));
+      if (is_external) {
+        const ExternalDisplayTarget target = ActiveExternalTarget();
+        active_external_input_target_ = target;
+        accepted = external_input_ &&
+                   external_input_->SendKey(target, code, false, false);
+      } else {
+        accepted = InputApplied(input_->ApplyKeyStamped(
+            stamp, static_cast<common::TopologyRevision>(layout_revision_), code,
+            false));
+      }
       pressed_codes_.erase(code);
     }
   } else if (kind == "text" && root["text"].isString()) {
@@ -2426,9 +2505,16 @@ void PeerSession::HandleKeyboard(const std::string& channel,
         root.isMember("repeat") || root["text"].asString().size() > 4096) {
       return;
     }
-    accepted = InputApplied(input_->ApplyTextStamped(
-        stamp, static_cast<common::TopologyRevision>(layout_revision_),
-        root["text"].asString()));
+    if (is_external) {
+      const ExternalDisplayTarget target = ActiveExternalTarget();
+      active_external_input_target_ = target;
+      accepted = external_input_ &&
+                 external_input_->SendText(target, root["text"].asString());
+    } else {
+      accepted = InputApplied(input_->ApplyTextStamped(
+          stamp, static_cast<common::TopologyRevision>(layout_revision_),
+          root["text"].asString()));
+    }
   }
   if (accepted) {
     last_sequence_by_channel_[channel] = sequence;
@@ -2921,13 +3007,29 @@ const char* PeerSession::InputBlockedReason() const {
   // looking at a frame of the new one — the common reason it is off after a
   // desktop switch.
   if (!layout_acknowledged_) return kInputBlockedAwaitingFrame;
-  if (!input_->Available()) return kInputBlockedInputUnavailable;
+  const bool backend_available =
+      IsSelectedDisplayExternal() ? external_input_ != nullptr
+                                  : input_->Available();
+  if (!backend_available) return kInputBlockedInputUnavailable;
   return nullptr;
 }
 
 bool PeerSession::InputReady() const {
+  const bool backend_available =
+      IsSelectedDisplayExternal() ? external_input_ != nullptr
+                                  : input_->Available();
   return controlling() && ChannelsReady() && layout_acknowledged_ &&
-         !selection_required_ && input_->Available();
+         !selection_required_ && backend_available;
+}
+
+bool PeerSession::IsSelectedDisplayExternal() const noexcept {
+  return !selection_required_ && selected_display_ < displays_.size() &&
+         displays_[selected_display_].external_source;
+}
+
+ExternalDisplayTarget PeerSession::ActiveExternalTarget() const {
+  const DisplayInfo& display = displays_[selected_display_];
+  return {display.external_source_id, display.external_pid};
 }
 
 bool PeerSession::RefreshCommonTopology() {
@@ -2950,6 +3052,13 @@ std::string PeerSession::InputControllerId(const std::string& channel) const {
 }
 
 bool PeerSession::ReleaseInput() {
+  if (active_external_input_target_.has_value()) {
+    if (external_input_) {
+      external_input_->SendReleaseAll(*active_external_input_target_);
+      external_input_->Disconnect();
+    }
+    active_external_input_target_.reset();
+  }
   bool released = input_->ReleaseOwner(authority_.session_id);
   released = input_->ReleaseOwner(authority_.session_id + ":clipboard") &&
              released;

@@ -5,6 +5,7 @@ import {
   encodeCmdAsUtf8Bom,
   encodeVbsAsUtf16,
   encodeWindowsDaemonScheduledTaskXml,
+  ensureWindowsDaemonKeepaliveOnStartup,
   resolveWindowsDaemonTaskUserId,
   windowsDaemonScheduledTaskXml,
   windowsDaemonTaskName,
@@ -700,5 +701,95 @@ describe('UPGRADE_LOCK_FILE', () => {
   it('is under .imcodes directory', async () => {
     expect(UPGRADE_LOCK_FILE).toContain('.imcodes');
     expect(UPGRADE_LOCK_FILE).toContain('upgrade.lock');
+  });
+});
+
+describe('ensureWindowsDaemonKeepaliveOnStartup', () => {
+  const samplePaths = {
+    nodeExe: 'C:\\node\\node.exe',
+    imcodesScript: 'C:\\imcodes\\dist\\src\\index.js',
+    watchdogPath: 'C:\\Users\\X\\.imcodes\\daemon-watchdog.cmd',
+    vbsPath: 'C:\\Users\\X\\.imcodes\\daemon-launcher.vbs',
+    logPath: 'C:\\Users\\X\\.imcodes\\watchdog.log',
+  };
+
+  function makeDeps(status: 'healthy' | 'legacy' | 'missing' | 'disabled' | 'manual' | 'foreign' | 'custom' | 'unavailable', opts: {
+    hasStartup?: boolean;
+    hasLauncher?: boolean;
+    repairOk?: boolean;
+    installOk?: boolean;
+    platform?: NodeJS.Platform;
+    allowInTest?: boolean;
+  } = {}) {
+    const repairLegacyTask = vi.fn(() => opts.repairOk ?? true);
+    const installTask = vi.fn(() => opts.installOk ?? true);
+    return {
+      repairLegacyTask,
+      installTask,
+      deps: {
+        platform: opts.platform ?? 'win32',
+        env: { VITEST: '1' },
+        allowInTest: opts.allowInTest ?? true,
+        resolvePaths: () => samplePaths,
+        assertIdentity: () => {},
+        taskName: () => 'imcodes-daemon',
+        defaultHome: () => 'C:\\Users\\X\\.imcodes',
+        inspectTask: () => ({ status }),
+        hasManagedStartup: () => opts.hasStartup ?? false,
+        hasManagedLauncher: () => opts.hasLauncher ?? false,
+        repairLegacyTask,
+        installTask,
+      },
+    };
+  }
+
+  it('skips non-win32 and test environments without touching tasks', () => {
+    const mac = makeDeps('legacy', { platform: 'darwin' });
+    expect(ensureWindowsDaemonKeepaliveOnStartup(mac.deps)).toEqual({ action: 'skipped', reason: 'non-windows' });
+    const testEnv = makeDeps('legacy', { allowInTest: false });
+    expect(ensureWindowsDaemonKeepaliveOnStartup(testEnv.deps)).toEqual({ action: 'skipped', reason: 'test-env' });
+    expect(mac.repairLegacyTask).not.toHaveBeenCalled();
+    expect(testEnv.repairLegacyTask).not.toHaveBeenCalled();
+  });
+
+  it('never overrides disabled, manual, foreign, custom, or unavailable tasks and never kills watchdogs', async () => {
+    const { execSync } = await import('child_process');
+    (execSync as ReturnType<typeof vi.fn>).mockClear();
+    for (const status of ['disabled', 'manual', 'foreign', 'custom', 'unavailable'] as const) {
+      const h = makeDeps(status, { hasLauncher: true });
+      expect(ensureWindowsDaemonKeepaliveOnStartup(h.deps)).toEqual({ action: 'skipped', status });
+      expect(h.installTask).not.toHaveBeenCalled();
+      expect(h.repairLegacyTask).not.toHaveBeenCalled();
+    }
+    expect(execSync).not.toHaveBeenCalled();
+  });
+
+  it('repairs legacy tasks and recreates missing tasks with a managed launcher without replaceExisting', async () => {
+    const { execSync } = await import('child_process');
+    (execSync as ReturnType<typeof vi.fn>).mockClear();
+
+    const healthy = makeDeps('healthy');
+    expect(ensureWindowsDaemonKeepaliveOnStartup(healthy.deps)).toEqual({ action: 'unchanged', status: 'healthy' });
+
+    const legacy = makeDeps('legacy');
+    expect(ensureWindowsDaemonKeepaliveOnStartup(legacy.deps)).toEqual({ action: 'repaired', status: 'legacy' });
+    expect(legacy.repairLegacyTask).toHaveBeenCalledTimes(1);
+
+    const legacyFail = makeDeps('legacy', { repairOk: false });
+    expect(ensureWindowsDaemonKeepaliveOnStartup(legacyFail.deps)).toEqual({ action: 'repair_failed', status: 'legacy' });
+
+    const missingLauncher = makeDeps('missing', { hasLauncher: true });
+    expect(ensureWindowsDaemonKeepaliveOnStartup(missingLauncher.deps)).toEqual({ action: 'created', status: 'missing' });
+    expect(missingLauncher.installTask).toHaveBeenCalledWith(samplePaths, false);
+
+    const missingStartup = makeDeps('missing', { hasStartup: true, hasLauncher: true });
+    expect(ensureWindowsDaemonKeepaliveOnStartup(missingStartup.deps)).toEqual({ action: 'created', status: 'missing' });
+    expect(missingStartup.installTask).toHaveBeenCalledWith(samplePaths, false);
+
+    const missingNone = makeDeps('missing');
+    expect(ensureWindowsDaemonKeepaliveOnStartup(missingNone.deps)).toEqual({ action: 'skipped', status: 'missing', reason: 'no-managed-launcher' });
+
+    // Never invokes taskkill / wmic / PowerShell watchdog termination during live startup.
+    expect(execSync).not.toHaveBeenCalled();
   });
 });

@@ -2,7 +2,9 @@
 
 [English](../README.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [Español](README.es.md) | [Русский](README.ru.md) | [日本語](README.ja.md) | [한국어](README.ko.md)
 
-**あなただけの AI 部隊——セルフホスト、個人利用は完全無料。**
+📖 **[完全オンラインユーザーガイド →](https://im.codes/guide/ja.html)**
+
+**いくつものプロジェクト、タスク、デバイス、複数の AI を操ることは、呼吸するほど自然で簡単であるべきです。**
 
 > あなただけの AI 部隊——ひとつのワークベンチで、あらゆるモデルとマシンを意のままに。<br>
 > 1つの AI とチャットするのをやめよう。AI 部隊を指揮しよう。<br>
@@ -10,7 +12,7 @@
 
 IM.codes は、**セルフホスト・ソース公開・個人利用は完全無料**、ベンダーロックインなしの **AI Agent IM** ワークベンチです。しかもこのプロダクト自体が、IM.codes 自身によって **100% セルフブートストラップ**で開発・運用されています。
 
-**コーディングは数あるワークフローのひとつにすぎません。** 同じ **AI 部隊・グローバルタスクモード・クロスサーバー連携・リモート制御・Cloud Docs** のループ上で、**サーバー運用、Office クラウド文書（`DOCX` / `XLSX` / `PPTX`）、定期 Cron ジョブ、デスクトップ / ブラウザ自動化**までそのまま動きます。メモリ、コード、ドキュメント、ツールはすべて自分のインフラに残り、**SDK ネイティブ（`tmux` 不要）**で 18 以上のプロバイダー（[Claude Code](https://github.com/anthropics/claude-code)、[Codex](https://github.com/openai/codex)、Antigravity CLI、[OpenClaw](https://openclaw.com)、[Qwen](https://github.com/QwenLM/qwen-agent)、Qoder、GitHub Copilot、Cursor、OpenCode、Grok、Kimi、DeepSeek、Hermes、Pi、Muse Code、CodeBuddy など）を自由に切り替えられます。
+**コーディングは数あるワークフローのひとつにすぎません。** 同じ **AI 部隊・グローバルタスクモード・クロスサーバー連携・リモート制御・Cloud Docs** のループ上で、**サーバー運用、Office クラウド文書（`DOCX` / `XLSX` / `PPTX`）、定期 Cron ジョブ、`Remote Computer Use (RCU)`** までそのまま動きます。**中立・ベンダーロックインゼロ：** メモリ・ルール・文書・ツールは自分のインフラに残り、AI プロバイダーは**ガソリンスタンドを変えるようにワンクリックで切替可能**。使っていないミニ PC や安価な VPS が **24×7 AI ロボット**になり、地球上のどこにあっても対象端末に**管理ノード**を入れれば **Remote Computer Use (RCU)** で遠隔操作できます。**ネイティブ SDK / ACP プロトコル直結**で 18 以上の主要 AI エンジン（[Claude Code](https://github.com/anthropics/claude-code)、[Codex](https://github.com/openai/codex)、Antigravity CLI、[Qwen](https://github.com/QwenLM/qwen-agent)、Qoder、GitHub Copilot、Cursor、OpenCode、Grok、Kimi、DeepSeek、Hermes、Pi、Muse Code、CodeBuddy など）を自由に切り替えられます。
 
 > **注記:** 本ファイルは日本語翻訳版です。**英語 README（`../README.md`）が正本です。** 差異がある場合は英語版が優先されます。
 
@@ -26,7 +28,7 @@ IM.codes は、**セルフホスト・ソース公開・個人利用は完全無
 
 <a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/media/02-multi-server-7d-quota-balance.gif"><img src="../landing/media/02-multi-server-7d-quota-balance.gif" alt="マルチサーバー 7 日間クォータ自動分散とクロス機ディスパッチ" width="100%" /></a>
 
-### 3. スマホ優先の遠隔操縦：4K リモートデスクトップと高速デスクトップ操作
+### 3. スマホ優先の遠隔操縦：4K リモートデスクトップと Remote Computer Use (RCU)
 
 <a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/media/03-phone-first-4k-rd-ocu.gif"><img src="../landing/media/03-phone-first-4k-rd-ocu.gif" alt="スマホ優先の遠隔操縦、4K リモートデスクトップと高速デスクトップ操作" width="100%" /></a>
 
@@ -38,16 +40,16 @@ IM.codes は、**セルフホスト・ソース公開・個人利用は完全無
 **解決策:** **グローバルタスクモード（Global Task Mode）**により、実行中・ブロック中・完了のすべてのタスクが 1 枚のライブ進捗ボードに集約されます（未読数や勘に頼る必要はありません）。さらに**サーバー横断アグリゲートワークベンチ**で接続サーバー数に関係なく 1 画面から即座に切替・指示でき、Discord 風マルチサーバー IM サイドバー、スレッド化されたファーストクラスのサブウィンドウ、ドラッグ可能なタブ、ネイティブ **Split View**（Executor と Auditor を横並びでリアルタイム操縦）、デバイス間同期の**ピン留め可能パネル**（ファイルブラウザ、Git Diff、Issues/PR/CI ダッシュボード、サブセッション）で整理を保てます。
 
 ### 2. メモリの分断、圧縮による忘却、使い捨てサブエージェント
-**解決策:** 記憶を捨てて消える使い捨ての内蔵サブエージェントとは異なり、IM.codes では **メインウィンドウ（Main Window）** が記憶を共有し永続履歴と双方向対話を持つファーストクラスの **サブウィンドウ（Sub-Window）** を起動します。最終出力 `assistant.text` のみを構造化された**課題 → 解決策**メモリとして抽出し（ノイズログは除外）、ローカル多言語埋め込みとサーバー側 `pgvector` で自動想起します。想起理由・スコア・利用回数・最終利用日時を可視カードで表示し、**ウィンドウ・プロジェクト・サーバー・モデルプロバイダーを横断して自動同期**（任意のクラウド同期・ワークスペース共有コンテキスト対応）。**4 層・圧縮耐性の永続アイデンティティ**が規約を守り抜き、**クロスサーバーのチャット履歴参照**（同一プロジェクト/別プロジェクト）とメッセージのピン留めにより引き継ぎも一瞬です。
+**解決策:** 記憶を捨てて消える使い捨ての内蔵サブエージェントとは異なり、IM.codes では **メインウィンドウ（Main Window）** が記憶を共有し永続履歴と双方向対話を持つファーストクラスの **サブウィンドウ（Sub-Window）** を起動します。最終出力 `assistant.text` のみを構造化された**課題 → 解決策**メモリとして抽出し（ノイズログは除外）、ローカル多言語埋め込みとサーバー側 `pgvector` で自動想起します。想起理由・スコア・利用回数・最終利用日時を可視カードで表示し、**ウィンドウ・プロジェクト・サーバー・モデルプロバイダーを横断して自動同期**（任意のクラウド同期・ワークスペース共有コンテキスト対応）。**4 階層のシステム級アイデンティティ**（ユーザー / プロジェクト / セッション / ペア、圧縮も無視もされないルール）と「1 プロジェクト 1 メイン窓口」を推奨。圧縮より速い **`/handoff`**、**BYOK ワンクリック取込**、チャットからの MCP 導入と `npx skills add` に対応し、**クロスサーバーのチャット履歴参照**（同一プロジェクト/別プロジェクト）とメッセージのピン留めにより引き継ぎも一瞬です。
 
 ### 3. サーバーとエージェントの孤立、偏った 7 日間クォータ
-**解決策:** サーキットブレーカー付きのネイティブ通信（**ローカルマシン内の窓口へのディスパッチは `imcodes send` CLI**、**サーバー間連携は `collab_send`**）により、エージェント同士が直接レビューや修正を依頼できます。**7 日間クォータ自動分散**と **Execution Pool フェイルオーバー**が、制限到達時に 18 以上のネイティブ SDK へ自動で振り分けます。**1 台のマシン**でも複数の OS ユーザーで別アカウントにログインすれば、独立した複数サーバーとしてクォータを自動分散できます。**Script セッション**とタイムゾーン対応 **Cron**（`cron_create` / `cron_list` / `cron_update` / `cron_delete`、`cron_*_self`）でログ、Webhook、運用アラート、CI 失敗を直接エージェントに繋ぎ込めます。
+**解決策:** サーキットブレーカー付きのネイティブ通信（**ローカルマシン向けは `imcodes send` CLI**、`--callback` / `--callback-meta` / `--callback-doc` で外部非同期コールバック対応、`--reply` は内部管理セッション専用。**サーバー間連携は `collab_send`**）により、エージェント同士が直接レビューや修正を依頼できます。**7 日間クォータ自動分散**と **Execution Pool フェイルオーバー**が、制限到達時に 18 以上のネイティブ SDK へ自動で振り分けます（ガソリンスタンド感覚でプロバイダーを即座に切替可能、ミニ PC や安価な VPS から **Remote Computer Use (RCU)** を 24×7 継続実行）。**1 台のマシン**でも複数の OS ユーザーで別アカウントにログインすれば、独立した複数サーバーとしてクォータを自動分散できます。**Script セッション**と自律 **Cron**（`cron_create` / `cron_list` / `cron_update` / `cron_delete`、`cron_*_self`）で監視ハートビートを自動付与し、タスクを投げたまま安心して休めます。
 
 ### 4. AI が自分の課題を自己採点し、共有テスト機で衝突する
-**解決策:** おすすめの手軽な構成は、**Antigravity / Claude を Brain（司令塔）に据え、Codex を独立 Auditor（監査役）に置く組み合わせ**です。もし監査側が過度に保守的になって進行を止めた場合は、いつでも一時的に別モデルへ交代・差し替えできます。旗艦 Brain が目標を依存関係付きブリーフと番号付き `[ ][ ]` チェックリスト（`pair_create`、`pair_task_update`）に分解し、隔離された **git worktree** 上でクロスベンダーの **`Executor × Auditor`** ペアがテストと CI が通るまで `PASS` / `REWORK`（`pair_verdict`）で収束します。**共有リソースロック**（`pair_resource_claim`）が検証 VM・GPU・ディレクトリの衝突を防止。さらに **Team 議論**（`audit` / `review` / `discuss` / `brainstorm`、`@@all(config)`）およびターン単位の**監視実行**（`off` / `supervised` / `supervised_audit`）も備えます。
+**解決策:** おすすめの手軽な構成は、**Antigravity / Claude を Brain（司令塔）に据え、Codex を独立 Auditor（監査役）に置く組み合わせ**です。もし監査側が過度に保守的になって進行を止めた場合は、いつでも一時的に別モデルへ交代・差し替えできます。旗艦 Brain が目標を依存関係付きブリーフと番号付き `[ ][ ]` チェックリスト（`pair_create`、`pair_task_update`）に分解し、隔離された **git worktree** 上でクロスベンダーの **`Executor × Auditor`** ペアがテストと CI が通るまで `PASS` / `REWORK`（`pair_verdict`）で収束します。**共有リソースロック**（`pair_resource_claim`）が検証 VM・GPU・ディレクトリの衝突を防止。中小タスクは **Pair**、長期大規模開発は **OpenSpec** 仕様駆動、難題は複数モデルの **Team** 円卓議論（`audit` / `review` / `discuss` / `brainstorm`、`@@all(config)`）とターン単位の**監視実行**（`off` / `supervised` / `supervised_audit`）に対応。
 
 ### 5. 太平洋を挟んでも、複数マシンの AI と PC を同時に操縦したい
-**解決策:** **スマホこそが日々の司令塔。PC を持ち歩かなくても完結します。**ネイティブ iOS/Android アプリ（生体認証、カスタムホットワード付きストリーミング音声）はスマホ優先の **3 ステップ導線**を採用：**① 一目で状況把握 → ② 音声やテキストで即座に指示 → ③ ワンタップ承認・リモート引き継ぎ**（ロック画面にも同期）。デスクトップ、Web、iPad、**iPhone Duo / 折りたたみ**2 画面とリアルタイム同期し、**Apple Watch** でも状態確認・プッシュ通知・手首からの音声指示ができます。NAT 配下の Linux / Windows / macOS は軽量 Rust バイナリ `imcodes-edge` で**管理ノード**として登録（パブリック IP・VPN・ポート開放不要）。`^` / `^^(nodeId)` からスコープ付き `exec_remote`、ファイル転送、`computer_use_call` による**高速 AI デスクトップ操作**（**OS ネイティブ UI ツリー解析＋マルチステップ一括実行**へ進化し、遅い単発スクショ操作を大幅高速化；Leo 氏の [Open Computer Use](https://github.com/iFurySt/open-codex-computer-use)、MIT を基盤に拡張）、ループバック CDP ブラウザ自動化を実行可能。内蔵の無料 **4K リモートデスクトップ（`AIDesk` / `AIDesk.to`）** では、タッチ操作・仮想マウス・**最大 16 台**のデスクトップウォール（スクショは 4 分割）を利用でき、`NAT1–NAT3` は直接 P2P、`NAT4` はリレーへ自動フォールバックします。
+**解決策:** **スマホにデスクトップの全機能をそのまま搭載。PC を持ち歩かなくても完結します。**ネイティブ iOS/Android アプリはスマホ優先の **3 ステップ導線**を採用：**① 一目で状況把握 → ② 音声やテキストで即座に指示 → ③ iOS ロック画面の引き下げ「推奨を承認」＆リモート引き継ぎ**。デスクトップ、Web、iPad、**iPhone Duo / 折りたたみ**2 画面とリアルタイム同期し、**Apple Watch** でも状態確認・プッシュ通知・手首からの音声指示ができます。NAT 配下の Linux / Windows / macOS は軽量 Rust バイナリ `imcodes-edge` で**管理ノード**として登録（パブリック IP・VPN・ポート開放不要）。`^` / `^^(nodeId)` からスコープ付き `exec_remote`、ファイル転送、`computer_use_call` による **[`Remote Computer Use (RCU)`](https://github.com/im4codes/remote-computer-use)**（**OS ネイティブ UI ツリー解析＋マルチステップ一括実行**へ進化し、遅い単発スクショ操作を大幅高速化；Leo 氏の [Open Computer Use](https://github.com/iFurySt/open-codex-computer-use)、MIT を基盤に拡張）、ループバック CDP ブラウザ自動化を実行可能。内蔵の無料 **4K リモートデスクトップ（`AIDesk` / `AIDesk.to`）** では、タッチ操作・仮想マウス・**最大 16 台**のデスクトップウォール（スクショは 4 分割）を利用でき、`NAT1–NAT3` は直接 P2P、`NAT4` はリレーへ自動フォールバックします。
 
 ### 6. 外出先からコード・Git Diff・`localhost` プレビューを確認できない
 **解決策:** モバイルと Web の**ファイルブラウザ & Git 変更**はツリー表示、アップロード/ダウンロード、チャット内の画像サムネイル・ライトボックス、カラーの `+追加`/`-削除` diff、シンタックスハイライト、HTML 安全プレビュー、5 秒自動更新に対応。**WebSocket トンネル経由の `localhost` ライブプレビュー**は HMR/ホットリロードに対応し、外部トンネル不要です。**TCP ポートフォワーディング**（`port_forward_*`）と**ワンクリック一括 OTA 更新**も備えます。
@@ -63,7 +65,7 @@ IM.codes は、**セルフホスト・ソース公開・個人利用は完全無
 | **記憶とルールの持続性** | 圧縮のたびに忘れ、窓やモデルを変えるたび再説明 | クロス機/クロスプロジェクト/クロスベンダーの**課題 → 解決策**メモリ＋**4 層圧縮耐性アイデンティティ** |
 | **マルチ機連携とクォータ** | マシンもアカウントも孤立し、片方が制限中にもう片方が遊休 | **ローカル `imcodes send` CLI＋クロスサーバー `collab_send`**、**7 日間クォータ自動分散**、1 台で複数 OS ユーザー運用 |
 | **品質保証と並列分離** | AI が自己採点し、共有テスト機で互いに上書き衝突 | 隔離 worktree の **`Executor × Auditor`** ループ（Antigravity/Claude Brain + Codex 監査、一時差し替え可）＋共有リソースロック |
-| **モバイルと遠隔制御** | 外出先では手詰まり、別ツールの遠隔操作や公開ポートが必須 | スマホ優先 3 ステップ＋**Apple Watch**、管理ノード、無料 **4K リモートデスクトップ**、高速操作、`localhost` プレビュー |
+| **モバイルと遠隔制御** | 外出先では手詰まり、別ツールの遠隔操作や公開ポートが必須 | スマホ優先 3 ステップ＋**Apple Watch**、管理ノード、無料 **4K リモートデスクトップ**、**Remote Computer Use (RCU)**、`localhost` プレビュー |
 | **文書と非コード業務** | 開発・運用・Office 文書が別々のツールに分断 | **Cloud Docs（DOCX/XLSX/PPTX）**、Cron、運用アラートを開発と同じ AI 部隊ループで統一 |
 
 ## スクリーンショット
@@ -139,13 +141,14 @@ curl -fsSL https://im.codes/install.sh | bash
 
 > **セルフホストを強く推奨します。** 共有インスタンス `app.im.codes` はテスト専用で、稼働率保証はなく、レート制限や攻撃の対象になる可能性があります。本運用では必ず自分のインフラへデプロイしてください。
 
-試用には [app.im.codes](https://app.im.codes) を利用できます。
+1. **デスクトップ PC（macOS / Windows / Linux）：** **デスクトップアプリ**をインストールしてサインインすると、CLI 操作不要で自動バインドされます。
+2. **ヘッドレス Linux サーバー：** CLI を導入して以下を実行します：
 
 ```bash
 imcodes bind https://app.im.codes/bind/<api-key>
 ```
 
-マシンを紐づけ、デーモンをシステムサービスとして起動し、Web/モバイルダッシュボードへ接続します。
+マシンを紐づけ、デーモンをシステムサービスとして起動し、Web/モバイルダッシュボードへ接続します。詳細は[ユーザーガイド](https://im.codes/guide/ja.html)をご覧ください。
 
 ## セルフホスト
 
@@ -176,29 +179,9 @@ docker compose up -d
 
 生成される `docker-compose.yml` は PostgreSQL として `pgvector/pgvector:pg18` を標準利用します。`https://your-domain` に `admin` でログインし、`imcodes bind` で開発機を接続してください。
 
-## OpenClaw 接続
-
-ローカルで OpenClaw が動作している場合、IM.codes デーモン機から OpenClaw gateway に接続できます：
-
-```bash
-imcodes connect openclaw
-```
-
-- 既定で `ws://127.0.0.1:18789` に接続し、`~/.openclaw/openclaw.json` のトークンを再利用
-- セッションと子セッションをトランスポートセッションとして IM.codes へ同期
-- 設定を `~/.imcodes/openclaw.json` に保存し、デーモンを再起動
-
-```bash
-imcodes connect openclaw --url ws://127.0.0.1:18789
-OPENCLAW_GATEWAY_TOKEN=... imcodes connect openclaw
-imcodes connect openclaw --url wss://gateway.example.com
-```
-
-注記：非 TLS リモート `ws://` には `--insecure` が必要です。解除は `imcodes disconnect openclaw`。現在 macOS のみ検証済みです。
-
 ## Windows
 
-Windows は WSL 不要でネイティブ対応しています。SDK セッションは端末マルチプレクサ不要で直接動作し、Windows 10+ 内蔵の [ConPTY](https://devblogs.microsoft.com/commandline/windows-command-line-introducing-the-windows-pseudo-console-conpty/) は素の Shell や旧式 CLI セッション向けのオプションとして利用できます。
+Windows は WSL 不要でネイティブ対応しています。18 以上の主要 AI エンジンへネイティブ SDK / ACP プロトコルでそのまま接続できます。
 
 ### インストールとバインド（Windows）
 
@@ -241,21 +224,29 @@ setx PATH "<npm-prefix-path>;%PATH%"
 Server（セルフホスト + pgvector + Cloud Docs）
         ↓ WebSocket
 Daemon（開発機）  |  imcodes-edge（NAT 内管理ノード / オプション AIKVMbox）
-        ↓ ネイティブ SDK / ACP / transport / マネージド MCP（生 Shell・旧 CLI のみ tmux / ConPTY 可）
-AI エージェント（Claude Code / Codex / Antigravity CLI / OpenClaw / Qwen / Cursor / Copilot / OpenCode ほか）
+        ↓ ネイティブ SDK / ACP プロトコル / マネージド MCP
+AI エージェント（Claude Code / Codex / Antigravity CLI / Qwen / Cursor / Copilot / OpenCode ほか）
         ↔ imcodes send / collab_send（エージェント間・クロスサーバー通信）
 ```
 
-- **デーモンとエッジ:** 開発機の軽量 Node.js デーモンは **SDK ファースト**でネイティブ ACP/ネットワーク/SDK プロトコルを通じて 18 以上のプロバイダー（Claude Code SDK、Codex SDK、Antigravity CLI `agy-sdk`、OpenClaw、Qwen、Qoder、GitHub Copilot、Cursor、OpenCode、Grok、Kimi、DeepSeek、Hermes、Pi、Muse Code、CodeBuddy）へ **`tmux` 不要**で接続します。`tmux`（Linux/macOS）と内蔵 ConPTY（Windows）は素の Shell または旧式 CLI セッション向けのオプションにすぎません。NAT 配下ノードは `imcodes-edge` で動作し、すべてあなたのインフラ内に留まります。
+- **デーモンとエッジ:** 開発機の軽量 Node.js デーモンは**ネイティブ SDK / ACP プロトコル**で 18 以上の主要 AI エンジン（Claude Code SDK、Codex SDK、Antigravity CLI `agy-sdk`、Qwen、Qoder、GitHub Copilot、Cursor、OpenCode、Grok、Kimi、DeepSeek、Hermes、Pi、Muse Code、CodeBuddy）へそのまま接続します。NAT 配下ノードは `imcodes-edge` で動作し、すべてあなたのインフラ内に留まります。
 - **マネージド MCP ツール面:** ランタイムでセッション・プロジェクト・ユーザー・サーバー ID に束縛された stdio MCP を提供します（エージェントによる偽装不可）。ツール群は **Memory**（`search_memory`、`list_memory_summaries`、`get_memory_sources`、`save_observation`、`save_preference`）、**Task Pairs & Pool**（`pair_create`、`pair_dispatch`、`pair_verdict`、`pair_close`、`pair_task_update`、`pair_resource_claim`、`execution_pool_get` / `execution_pool_set`）、**管理ノード & Computer Use**（`list_machines`、`exec_remote`、`send_file_to_machine`、`fetch_file_from_machine`、`computer_use_docs`、`computer_use_call`）、**Cloud Docs**（`cloud_docs`）、**通信**（`send_list_targets`、`send_im_message` / `collab_send`）、**Cron**（`cron_create`、`cron_list`、`cron_update`、`cron_delete`、`cron_*_self`）、**エイリアス/ピン**（`resolve_alias`、`save_alias`、ピン、音声ホットワード）、**Capabilities**（`capability_*`）、**P2P / ポートフォワード**（`p2p_*`、`port_forward_*`）。
 - **ローカルマシン内のエージェント間通信とスクリプト自動化（`imcodes send`）:** **ローカルマシン上**の任意の窓口へメッセージを送り、ログ・Webhook・CI アラートを直接エージェントに連携できます（深さ・頻度・ブロードキャスト上限付き。**クロスサーバー通信は `collab_send` を使用**）。ショートカット：`@` ファイル、`@@` Team 議論、`@@all(config)` / `@@all+`、`;` エイリアス、`^` 管理ノード、`&` Cloud Docs。
 
 ```bash
+# 内部管理セッション間（--reply は IMCODES_SESSION 必須）
 imcodes send "Plan" "review the changes in src/api.ts"
 imcodes send "Cx" "run tests" --reply
 imcodes send --all "migration complete, check your end"
-imcodes send "Claude" "tests failed on main, check CI log at /tmp/ci.log and fix" --reply
+
+# 外部システム連携（GitHub PR/Issue・CI 通知・ボットの非同期コールバック）
+imcodes send "Claude" "CI failed on main — check /tmp/ci.log and fix" \
+  --callback https://hooks.example.com/imcodes-result \
+  --callback-meta '{"pr":42,"repo":"app"}' \
+  --callback-doc @/etc/imcodes/ci-callback-api.md
 ```
+
+> **ヒント：** `--reply` は内部管理セッション専用です。外部システムからは `--callback <url>`、`--callback-meta <json>`、`--callback-doc <テキストまたは @ファイル>` を使用してください。高頻度のコールバック仕様書はセッションアイデンティティファイルに置くとキャッシュが効きトークンを節約できます。
 
 ```python
 # monitor.py — script セッション内でログを監視しエラー時にエージェントを起動
@@ -281,12 +272,12 @@ English、简体中文、繁體中文、Español、Русский、日本語、
 - 新たな AI IDE ではありません
 - 単なるチャットラッパーではありません
 - 単なるリモート端末クライアントではありません
-- Claude Code、Codex、Antigravity CLI、OpenClaw、Qwen を置き換えるものではありません
+- Claude Code、Codex、Antigravity CLI、Qwen を置き換えるものではありません
 - それらを取り巻く通信・記憶・レビュー・制御レイヤーです
 
 ## オプションのハードウェア拡張：AIKVM（約 $15 AIKVMbox）
 
-電源断や OS クラッシュ、BIOS からの OS 再インストールなどソフトウェアエージェントが届かない場面では、約 $15 の **AIKVMbox**（参考 DIY：中古 OneCloud Amlogic S805 + MS2109 HDMI キャプチャ）を**オプション拡張**として `imcodes-edge` で管理し、BIOS レベルの AI・人間共用 IP-KVM 化できます（**Powered by IM.codes**）。公式サイト：[AIKVM.net](https://aikvm.net) · [AIDesk.to](https://aidesk.to) · 展示リポジトリ：[im4codes/aikvm](https://github.com/im4codes/aikvm) · [im4codes/aidesk](https://github.com/im4codes/aidesk)。
+電源断や OS クラッシュ、BIOS からの OS 再インストールなどソフトウェアエージェントが届かない場面では、約 $15 の **AIKVMbox**（参考 DIY：中古 OneCloud Amlogic S805 + MS2109 HDMI キャプチャ）を**オプション拡張**として `imcodes-edge` で管理し、BIOS レベルの AI・人間共用 IP-KVM 化できます（**Powered by IM.codes**）。公式サイト：[AIKVM.net](https://aikvm.net) · [AIDesk.to](https://aidesk.to) · 展示リポジトリ：[im4codes/aikvm](https://github.com/im4codes/aikvm) · [im4codes/aidesk](https://github.com/im4codes/aidesk) · [im4codes/remote-computer-use](https://github.com/im4codes/remote-computer-use)。
 
 - **WebRTC P2P/TURN & 最大 60Hz キャプチャ:** `remote.desktop.session.v3` / `capture.kvm.v1` / `encoder.h264.v1` / `input.v1` を採用し、映像・入力の HTTP/WS 中継ゼロ＆MJPEG 自動フォールバック。キャプチャカードは最大 **60Hz**（`1080p`/`720p`）：直結 P2P は FPS 上限なし、TURN 中継は `relayBitrateCapBps` で自動制御。
 - **USB OTG HID・Virtual Media (MSD)・ATX:** USB OTG HID / CH9329 キーボード＆マウス、ISO のアップロード/URL 取得マウントによる BIOS レベル導入、`/dev/gpiochipN` ATX 電源制御（One-KVM SQLite 互換）、**7 階層ハードウェアシリアル自動命名**。
@@ -336,8 +327,8 @@ English、简体中文、繁體中文、Español、Русский、日本語、
 
 - macOS、Linux、または Windows（WSL 不要：`irm https://im.codes/install.ps1 | iex`、代替 `npm install -g imcodes`）
 - Node.js >= 22
-- **SDK ネイティブセッションは `tmux` 不要。** 素の Shell や旧式 CLI セッションを使う場合のみ、Linux/macOS では [tmux](https://github.com/tmux/tmux)、Windows 10+ では内蔵 ConPTY がオプションで利用可能。
-- 少なくとも 1 つの AI コーディングエージェント（SDK ネイティブ推奨）：[Claude Code](https://github.com/anthropics/claude-code)、[Codex](https://github.com/openai/codex)、Antigravity CLI、[OpenClaw](https://openclaw.com)、[Qwen](https://github.com/QwenLM/qwen-agent)、Qoder、GitHub Copilot、Cursor、OpenCode、Grok、Kimi、DeepSeek、Hermes、Pi、Muse Code、または CodeBuddy
+- **ネイティブ SDK / ACP プロトコル直結**で 18 以上の主要 AI エンジンをそのまま利用可能。
+- 少なくとも 1 つの AI エージェント：[Claude Code](https://github.com/anthropics/claude-code)、[Codex](https://github.com/openai/codex)、Antigravity CLI、[Qwen](https://github.com/QwenLM/qwen-agent)、Qoder、GitHub Copilot、Cursor、OpenCode、Grok、Kimi、DeepSeek、Hermes、Pi、Muse Code、または CodeBuddy
 
 ## このプロジェクトについて
 
@@ -345,7 +336,7 @@ English、简体中文、繁體中文、Español、Русский、日本語、
 
 ## 免責事項
 
-IM.codes は独立したソース公開（source-available）プロジェクトであり、Anthropic、OpenAI、Google、Alibaba、OpenClaw、その他言及されている各社との提携・推奨・後援関係はありません。すべての製品名および商標は各所有者に帰属します。
+IM.codes は独立したソース公開（source-available）プロジェクトであり、Anthropic、OpenAI、Google、Alibaba、その他言及されている各社との提携・推奨・後援関係はありません。すべての製品名および商標は各所有者に帰属します。
 
 ## ライセンス
 
