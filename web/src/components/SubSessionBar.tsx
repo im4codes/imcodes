@@ -2572,15 +2572,6 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
         </div>
       )}
       {!inlineMobileFooterInToolbar && renderMobileFooterStatus(false)}
-      {showDaemonDetails && stats && (
-        <DaemonStatsModal
-          stats={stats}
-          ws={ws}
-          serverId={serverId}
-          onClose={() => setShowDaemonDetails(false)}
-          t={t}
-        />
-      )}
       {subSessionContextMenu && contextSubSession && (() => {
         const isContextPinned = Boolean(
           pinnedSubSessionIds?.has(contextSubSession.id) || pinnedSubSessionIds?.has(contextSubSession.sessionName),
@@ -2681,6 +2672,15 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
         />
       )}
     </div>
+    {showDaemonDetails && stats && (
+      <DaemonStatsModal
+        stats={stats}
+        ws={ws}
+        serverId={serverId}
+        onClose={() => setShowDaemonDetails(false)}
+        t={t}
+      />
+    )}
     </>
   );
 }

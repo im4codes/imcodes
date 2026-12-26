@@ -4879,10 +4879,15 @@ describe('styles.css regression contracts', () => {
     const desktopCompactHtml = '<button type="button" class="subcard-toolbar-btn">▲</button><button type="button" class="subcard-toolbar-btn">Team ▾</button><button type="button" class="subcard-toolbar-btn subsession-desktop-layout-toggle"><span>⇅</span></button><button type="button" class="daemon-stats-inline daemon-stats-inline-tech daemon-stats-compact daemon-stats-trigger"><span class="daemon-connection-status daemon-connection-status-direct"></span><span class="daemon-stat-version">v2026.11.1 </span><span class="daemon-stat-cpu">⚙️42%</span> <span class="daemon-stat-mem">🧠12.4/32.0G</span> <span class="daemon-stat-load">≡1.2</span> <span class="daemon-stat-disk">/ 45%</span> <span class="daemon-stat-embed">●</span> <span class="daemon-local-clock">12-26 18:35:00</span></button><button type="button" class="subcard-toolbar-add subcard-toolbar-add-desktop">+ Sub</button><button type="button" class="subcard-toolbar-btn subcard-toolbar-btn-discussions subcard-toolbar-btn-labeled"><span>👥</span><span class="subcard-toolbar-btn-label">Team</span></button><button type="button" class="subcard-toolbar-btn subcard-toolbar-btn-labeled" style="margin-left:4px;font-size:11px;"><span>🗂️</span><span class="subcard-toolbar-btn-label">Repo</span></button><button type="button" class="subcard-toolbar-btn subcard-toolbar-btn-labeled" style="position:relative;overflow:visible;margin-left:4px;font-size:11px;"><span>⏰</span><span class="subcard-toolbar-btn-label">Cron</span></button>';
 
     const scenarios = [
-      ...[320, 360, 390, 421, 430, 431, 440].map((w) => ({ name: `mobile-${w}-full`, w, barCls: 'subcard-bar subcard-bar-mobile', html: mobileFullHtml })),
-      ...[320, 350, 360, 380, 381, 390, 440].map((w) => ({ name: `mobile-${w}-inline-footer`, w, barCls: 'subcard-bar subcard-bar-mobile subcard-bar-mobile-inline-footer', html: mobileInlineHtml })),
-      ...[1024, 1260, 1280, 1440].map((w) => ({ name: `desktop-${w}-full`, w, barCls: 'subcard-bar', html: desktopFullHtml })),
-      { name: 'desktop-768-compact', w: 768, barCls: 'subcard-bar', html: desktopCompactHtml },
+      ...[320, 360, 390, 421, 430, 431, 440].map((w) => ({ name: `mobile-${w}-full`, w, leftOffset: 0, barCls: 'subcard-bar subcard-bar-mobile', html: mobileFullHtml })),
+      ...[320, 350, 360, 380, 381, 390, 440].map((w) => ({ name: `mobile-${w}-inline-footer`, w, leftOffset: 0, barCls: 'subcard-bar subcard-bar-mobile subcard-bar-mobile-inline-footer', html: mobileInlineHtml })),
+      ...[1024, 1260, 1280, 1440].map((w) => ({ name: `desktop-${w}-full`, w, leftOffset: 0, barCls: 'subcard-bar', html: desktopFullHtml })),
+      { name: 'desktop-768-compact', w: 768, leftOffset: 0, barCls: 'subcard-bar', html: desktopCompactHtml },
+      { name: 'desktop-1280-rail-sidebar-closed', w: 1280, leftOffset: 48, barCls: 'subcard-bar', html: desktopFullHtml },
+      { name: 'desktop-1280-rail-sidebar-open', w: 1280, leftOffset: 48 + 380, barCls: 'subcard-bar', html: desktopFullHtml },
+      { name: 'desktop-1280-rail-sidebar-open-compact', w: 1280, leftOffset: 48 + 380, barCls: 'subcard-bar', html: desktopCompactHtml },
+      { name: 'desktop-1440-rail-sidebar-closed', w: 1440, leftOffset: 48, barCls: 'subcard-bar', html: desktopFullHtml },
+      { name: 'desktop-1440-rail-sidebar-open', w: 1440, leftOffset: 48 + 380, barCls: 'subcard-bar', html: desktopFullHtml },
     ];
 
     const browser = await browserType.launch({ headless: true });
@@ -4890,7 +4895,10 @@ describe('styles.css regression contracts', () => {
       const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
       for (const sc of scenarios) {
         await page.setViewportSize({ width: sc.w, height: 800 });
-        await page.setContent(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>${css}</style></head><body style="margin:0;background:#080d16;"><div class="layout" style="width:100%;max-width:100vw;overflow:hidden;"><div class="${sc.barCls}" style="width:100%;box-sizing:border-box;"><div class="subcard-toolbar" style="width:100%;box-sizing:border-box;">${sc.html}</div></div></div></body></html>`);
+        const chromeHtml = sc.leftOffset > 0
+          ? `<div style="width:${sc.leftOffset}px;flex:0 0 ${sc.leftOffset}px;"></div><div class="main" style="flex:1;min-width:0;display:flex;flex-direction:column;justify-content:flex-end;"><div class="${sc.barCls}" style="width:100%;box-sizing:border-box;"><div class="subcard-toolbar" style="width:100%;box-sizing:border-box;">${sc.html}</div></div></div>`
+          : `<div class="${sc.barCls}" style="width:100%;box-sizing:border-box;"><div class="subcard-toolbar" style="width:100%;box-sizing:border-box;">${sc.html}</div></div>`;
+        await page.setContent(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>${css}</style></head><body style="margin:0;background:#080d16;"><div class="layout" style="width:100%;max-width:100vw;overflow:hidden;display:flex;">${chromeHtml}</div></body></html>`);
         const r = await page.evaluate(() => {
           const tb = document.querySelector('.subcard-toolbar') as HTMLElement;
           const stats = document.querySelector('.daemon-stats-inline') as HTMLElement;
