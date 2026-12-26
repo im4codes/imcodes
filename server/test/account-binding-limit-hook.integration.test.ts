@@ -445,6 +445,139 @@ describe('checkAccountBindingLimitInTx real PostgreSQL integration', () => {
     });
     expect(replay.status).toBe(200);
     expect(spy).not.toHaveBeenCalled();
+
+    // Genuine token-reuse conflict (different installId, same nodeTokenHash) must
+    // still return 409 without invoking the hook even when the account limit denies.
+    const conflictSpy = vi.fn(async () => DENY_DECISION);
+    __setLoadedEnterpriseServerPluginForTests(makePlugin(conflictSpy));
+    const conflict = await app.request('/api/enroll/v2/redeem', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...redeemBody, installId: `inst_other_${hex(6)}` }),
+    });
+    expect(conflict.status).toBe(409);
+    expect(await conflict.json()).toEqual({ error: 'redeem_failed' });
+    expect(conflictSpy).not.toHaveBeenCalled();
+  });
+
+  it('does not turn concurrent same-install /v2/redeem into 409 when request B commits right after request A unlocked pre-read', async () => {
+    const { userId, apiKey } = await seedUserWithApiKey('rdm_snap');
+    const mintRes = await app.request('/api/enroll/v2/ticket', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        [EXPECTED_USER_ID_HEADER]: userId,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        version: 2,
+        os: 'linux',
+        arch: 'x64',
+        abiProfile: 'edge',
+        delivery: CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK,
+      }),
+    });
+    expect(mintRes.status).toBe(200);
+    const mintJson = await mintRes.json() as { ticketId: string };
+    const enrRow = await db.queryOne<{ encrypted_code: string }>(
+      'SELECT encrypted_code FROM controlled_node_enrollments_v2 WHERE id = $1',
+      [mintJson.ticketId],
+    );
+    expect(enrRow).not.toBeNull();
+    const { decryptBotConfig } = await import('../src/security/crypto.js');
+    const enrollToken = decryptBotConfig(enrRow!.encrypted_code, ENCRYPTION_KEY).enrollCode;
+
+    const redeemBody = {
+      version: 2,
+      enrollToken,
+      installId: `inst_snap_${hex(6)}`,
+      nodeTokenHash: hex(32),
+      hostname: 'pg-snap-box',
+      os: 'linux',
+      arch: 'x64',
+      abiProfile: 'edge',
+    };
+
+    // Intercept request A's transaction right after the unlocked pre-read snapshot
+    // returns (before the hook or FOR UPDATE executes), let request B fully commit
+    // the exact same installId + nodeTokenHash, then resume request A.
+    const aAfterPreRead = makeDeferred();
+    const releaseA = makeDeferred();
+    let intercepted = false;
+    let reqATx: Database | null = null;
+    const origTransaction = db.transaction.bind(db);
+    const txSpy = vi.spyOn(db, 'transaction').mockImplementation(async (fn) =>
+      origTransaction(async (tx) => {
+        if (!intercepted) {
+          intercepted = true;
+          reqATx = tx;
+          const origQueryOne = tx.queryOne.bind(tx);
+          tx.queryOne = async <T = unknown>(sql: string, params?: unknown[]): Promise<T | null> => {
+            const res = await origQueryOne<T>(sql, params);
+            if (sql.includes('reused_token_present')) {
+              aAfterPreRead.resolve();
+              await releaseA.promise;
+            }
+            return res;
+          };
+        }
+        return fn(tx);
+      }),
+    );
+
+    try {
+      // Simulate account reaching its limit right after request B creates the single node:
+      // request A must still return 200 idempotent replay (never 409 and never 403).
+      let allowCount = 0;
+      __setLoadedEnterpriseServerPluginForTests(
+        makePlugin(async (tx) => {
+          if (tx === reqATx) return DENY_DECISION;
+          allowCount += 1;
+          return allowCount === 1 ? { allowed: true } : DENY_DECISION;
+        }),
+      );
+
+      const reqAPromise = app.request('/api/enroll/v2/redeem', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(redeemBody),
+      });
+      await aAfterPreRead.promise;
+
+      const reqBRes = await app.request('/api/enroll/v2/redeem', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(redeemBody),
+      });
+      expect(reqBRes.status).toBe(200);
+      const bJson = await reqBRes.json() as { serverId: string; nodeId: string };
+
+      releaseA.resolve();
+      const reqARes = await reqAPromise;
+      expect(reqARes.status).toBe(200);
+      const aJson = await reqARes.json() as { serverId: string; nodeId: string };
+      expect(aJson.serverId).toBe(bJson.serverId);
+      expect(aJson.nodeId).toBe(bJson.nodeId);
+
+      const servers = await db.query<{ id: string }>(
+        'SELECT id FROM servers WHERE user_id = $1',
+        [userId],
+      );
+      expect(servers).toHaveLength(1);
+    } finally {
+      releaseA.resolve();
+      txSpy.mockRestore();
+    }
+
+    // Genuine token reuse conflict with a different installId still returns 409.
+    __setLoadedEnterpriseServerPluginForTests(makePlugin(async () => ({ allowed: true })));
+    const conflictRes = await app.request('/api/enroll/v2/redeem', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...redeemBody, installId: `inst_diff_${hex(6)}` }),
+    });
+    expect(conflictRes.status).toBe(409);
+    expect(await conflictRes.json()).toEqual({ error: 'redeem_failed' });
   });
 
   it('enforces hook atomically on /v2/direct, /qr-auth/confirm, /bind/confirm, /bind/direct and skips /bind/rebind', async () => {

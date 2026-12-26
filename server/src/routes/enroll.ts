@@ -3239,6 +3239,73 @@ enrollRoutes.post('/v2/redeem', async (c) => {
           [enrollmentId, installId],
         );
 
+      type RedeemSnapshotRow = EnrollmentRedeemRow & {
+        existing_node_token_hash: string | null;
+        existing_redeemed_server_id: string | null;
+        existing_node_id: string | null;
+        existing_ref_name: string | null;
+        existing_display_name: string | null;
+        existing_abi_profile?: unknown;
+        existing_server_revoked_at: number | null;
+        existing_server_token_hash: string | null;
+        reused_token_present: boolean;
+      };
+
+      const readRedeemSnapshot = async (): Promise<{
+        row: EnrollmentRedeemRow;
+        existing: ExistingInstallRow | null;
+        reusedTokenPresent: boolean;
+      } | null> => {
+        const snap = await tx.queryOne<RedeemSnapshotRow>(
+          `SELECT e.id, e.owner_user_id, e.expires_at, e.reusable, e.revoked_at,
+                  e.used_at, e.redeemed_server_id, e.host_server_id, e.target_team_id,
+                  e.install_id, e.node_token_hash, e.os, e.arch, e.abi_profile, e.abi_variants, e.artifact_sha256, e.delivery,
+                  install.node_token_hash AS existing_node_token_hash,
+                  install.redeemed_server_id AS existing_redeemed_server_id,
+                  server.node_id AS existing_node_id,
+                  server.ref_name AS existing_ref_name,
+                  server.display_name AS existing_display_name,
+                  server.abi_profile AS existing_abi_profile,
+                  server.revoked_at AS existing_server_revoked_at,
+                  server.token_hash AS existing_server_token_hash,
+                  EXISTS (
+                    SELECT 1
+                      FROM controlled_node_enrollment_installs AS reused
+                     WHERE reused.enrollment_id = e.id
+                       AND reused.node_token_hash = $3
+                  ) AS reused_token_present
+             FROM controlled_node_enrollments_v2 AS e
+             LEFT JOIN controlled_node_enrollment_installs AS install
+               ON install.enrollment_id = e.id AND install.install_id = $2
+             LEFT JOIN servers AS server
+               ON server.id = install.redeemed_server_id
+            WHERE e.code_hash = $1
+              AND ${activeUserExistsSql('e.owner_user_id')}`,
+          [codeHash, installId, nodeTokenHash],
+        );
+        if (!snap) return null;
+        const existing: ExistingInstallRow | null =
+          snap.existing_redeemed_server_id != null
+          && snap.existing_node_token_hash != null
+          && snap.existing_server_token_hash != null
+            ? {
+                node_token_hash: snap.existing_node_token_hash,
+                redeemed_server_id: snap.existing_redeemed_server_id,
+                node_id: snap.existing_node_id,
+                ref_name: snap.existing_ref_name,
+                display_name: snap.existing_display_name,
+                abi_profile: snap.existing_abi_profile,
+                server_revoked_at: snap.existing_server_revoked_at,
+                server_token_hash: snap.existing_server_token_hash,
+              }
+            : null;
+        return {
+          row: snap,
+          existing,
+          reusedTokenPresent: Boolean(snap.reused_token_present),
+        };
+      };
+
       const checkIdempotentReplay = (
         targetRow: EnrollmentRedeemRow,
         existing: ExistingInstallRow | null,
@@ -3288,6 +3355,7 @@ enrollRoutes.post('/v2/redeem', async (c) => {
       const checkRedeemPreconditions = async (
         targetRow: EnrollmentRedeemRow,
         existing: ExistingInstallRow | null,
+        reusedTokenPresent?: boolean,
       ): Promise<
         | { kind: 'ok' }
         | Extract<RedeemResult, { kind: 'idempotent' | 'denied' | 'mismatch' }>
@@ -3320,13 +3388,15 @@ enrollRoutes.post('/v2/redeem', async (c) => {
           return { kind: 'mismatch' as const, ticketId: targetRow.id };
         }
 
-        const reusedToken = await tx.queryOne<{ present: number }>(
-          `SELECT 1 AS present
-             FROM controlled_node_enrollment_installs
-            WHERE enrollment_id = $1 AND node_token_hash = $2`,
-          [targetRow.id, nodeTokenHash],
-        );
-        if (reusedToken) return { kind: 'mismatch' as const, ticketId: targetRow.id };
+        const tokenAlreadyUsed = reusedTokenPresent !== undefined
+          ? reusedTokenPresent
+          : Boolean(await tx.queryOne<{ present: number }>(
+            `SELECT 1 AS present
+               FROM controlled_node_enrollment_installs
+              WHERE enrollment_id = $1 AND node_token_hash = $2`,
+            [targetRow.id, nodeTokenHash],
+          ));
+        if (tokenAlreadyUsed) return { kind: 'mismatch' as const, ticketId: targetRow.id };
         return { kind: 'ok' as const };
       };
 
@@ -3336,33 +3406,37 @@ enrollRoutes.post('/v2/redeem', async (c) => {
       if (hasLimitHook) {
         // Canonical lock order matching POST /v2/ticket:
         //   teams -> team_members -> account binding limit hook -> enrollments_v2 FOR UPDATE.
-        // First read unlocked so idempotent replays and invalid/revoked/used tickets exit
-        // without acquiring ticket row locks or invoking the account limit hook.
-        const preRow = await readEnrollmentRow(false);
+        // First read ticket, install-id match, and token reuse from a single MVCC statement
+        // snapshot so concurrent same-install commits cannot produce a split-snapshot 409,
+        // while replays and invalid/revoked/used/conflicting tickets still exit without locks or hook calls.
+        const preSnap = await readRedeemSnapshot();
         // A ticket stands for its owner: a disabled (or pending) owner's tickets redeem nothing, whatever their expiry.
-        if (!preRow) return { kind: 'denied' as const };
-        const preExisting = await readExistingInstall(preRow.id);
-        const preCheck = await checkRedeemPreconditions(preRow, preExisting);
+        if (!preSnap) return { kind: 'denied' as const };
+        const preCheck = await checkRedeemPreconditions(preSnap.row, preSnap.existing, preSnap.reusedTokenPresent);
         if (preCheck.kind !== 'ok') return preCheck;
 
-        if (preRow.target_team_id) {
-          await lockTeamForOwner(preRow.target_team_id, preRow.owner_user_id);
-          lockedTeamId = preRow.target_team_id;
+        if (preSnap.row.target_team_id) {
+          await lockTeamForOwner(preSnap.row.target_team_id, preSnap.row.owner_user_id);
+          lockedTeamId = preSnap.row.target_team_id;
         }
 
         const limitDecision = await checkEnterpriseAccountBindingLimitInTx(tx, {
-          userId: preRow.owner_user_id,
+          userId: preSnap.row.owner_user_id,
           nodeRole: NODE_ROLE.CONTROLLED,
           source: 'enroll_redeem',
         });
         if (!limitDecision.allowed) {
-          // Re-check exact idempotent replay after acquiring the hook lock in case a
-          // concurrent initial install committed while this request waited.
-          const afterDenyRow = await readEnrollmentRow(false);
-          if (afterDenyRow) {
-            const afterDenyExisting = await readExistingInstall(afterDenyRow.id);
-            const { replay } = checkIdempotentReplay(afterDenyRow, afterDenyExisting);
-            if (replay) return replay;
+          // Re-read from a single MVCC statement snapshot after waiting on the hook lock
+          // so a concurrent initial install returns its exact idempotent replay (200) or
+          // terminal conflict/revocation state instead of a false policy denial.
+          const afterDenySnap = await readRedeemSnapshot();
+          if (afterDenySnap) {
+            const afterDenyCheck = await checkRedeemPreconditions(
+              afterDenySnap.row,
+              afterDenySnap.existing,
+              afterDenySnap.reusedTokenPresent,
+            );
+            if (afterDenyCheck.kind !== 'ok') return afterDenyCheck;
           }
           return {
             kind: 'policy_denied' as const,

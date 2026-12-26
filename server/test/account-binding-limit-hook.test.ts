@@ -285,6 +285,29 @@ function createMemDb(state: MemState): Database {
           encrypted_code: row.encrypted_code,
         } as T;
       }
+      if (s.includes('from controlled_node_enrollments_v2') && s.includes('where e.code_hash = $1')) {
+        const row = sRef.enrollments.find((e) => e.code_hash === params[0]);
+        if (!row) return null;
+        const install = sRef.enrollmentInstalls.find(
+          (i) => i.enrollment_id === row.id && i.install_id === params[1],
+        );
+        const srv = install ? sRef.servers.find((sv) => sv.id === install.redeemed_server_id) : undefined;
+        const reusedTokenPresent = sRef.enrollmentInstalls.some(
+          (i) => i.enrollment_id === row.id && i.node_token_hash === params[2],
+        );
+        return {
+          ...row,
+          existing_node_token_hash: install && srv ? install.node_token_hash : null,
+          existing_redeemed_server_id: install && srv ? install.redeemed_server_id : null,
+          existing_node_id: srv ? srv.node_id : null,
+          existing_ref_name: srv ? srv.ref_name : null,
+          existing_display_name: srv ? srv.display_name : null,
+          existing_abi_profile: srv ? srv.abi_profile : null,
+          existing_server_revoked_at: srv ? srv.revoked_at : null,
+          existing_server_token_hash: srv ? srv.token_hash : null,
+          reused_token_present: reusedTokenPresent,
+        } as T;
+      }
       if (s.includes('from controlled_node_enrollments_v2') && s.includes('where code_hash = $1')) {
         const row = sRef.enrollments.find((e) => e.code_hash === params[0]);
         return (row ? { ...row } : null) as T | null;
