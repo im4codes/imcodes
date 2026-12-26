@@ -6992,4 +6992,123 @@ describe('GlobalTaskModeView', () => {
 
     view.unmount();
   });
+
+  it('renders groupName and ownerLabel on owner-role cards without Shared tooltip and avoids clipping Read-only chip via CSS', async () => {
+    const { GlobalTaskModeView } = await import('../../src/components/GlobalTaskModeView.js');
+    const now = Date.now();
+    const view = render(
+      <GlobalTaskModeView
+        onExit={vi.fn()}
+        onJumpToSession={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => expect(MockWebSocket.instances.length).toBe(1));
+    const ws = MockWebSocket.instances[0]!;
+    await act(async () => {
+      ws.simulateOpen();
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+        ts: now,
+        servers: [
+          {
+            id: 'srv-owner-meta',
+            name: 'Team Host',
+            online: true,
+            accessScope: 'owner',
+            shareRole: 'owner',
+            groupId: 'grp-platform',
+            groupName: 'Platform Team',
+            ownerLabel: 'Alex',
+          },
+          {
+            id: 'srv-owner-plain',
+            name: 'Personal Host',
+            online: true,
+            accessScope: 'owner',
+            shareRole: 'owner',
+          },
+        ],
+        brains: [],
+        tasks: [
+          {
+            serverId: 'srv-owner-meta',
+            serverName: 'Team Host',
+            serverOnline: true,
+            projectName: 'core',
+            brainSession: 'deck_core_brain',
+            brainLabel: 'Core Brain',
+            taskId: 'tsk_owner_meta',
+            title: 'Owner card with group and owner metadata',
+            status: 'working',
+            flags: [],
+            round: 1,
+            checklist: { total: 1, implemented: 0, audited: 0 },
+            createdAt: now - 1000,
+            updatedAt: now,
+            isTerminal: false,
+            needsAttention: false,
+            accessScope: 'owner',
+            shareRole: 'owner',
+            groupId: 'grp-platform',
+            groupName: 'Platform Team',
+            ownerLabel: 'Alex',
+          },
+          {
+            serverId: 'srv-owner-plain',
+            serverName: 'Personal Host',
+            serverOnline: true,
+            projectName: 'solo',
+            brainSession: 'deck_solo_brain',
+            brainLabel: 'Solo Brain',
+            taskId: 'tsk_owner_plain',
+            title: 'Personal owner card without metadata',
+            status: 'working',
+            flags: [],
+            round: 0,
+            checklist: { total: 0, implemented: 0, audited: 0 },
+            createdAt: now - 1000,
+            updatedAt: now,
+            isTerminal: false,
+            needsAttention: false,
+            accessScope: 'owner',
+            shareRole: 'owner',
+          },
+        ],
+        mutedServerIds: [],
+      });
+    });
+
+    const scopeBadge = screen.getByTestId('task-mode-share-scope-tsk_owner_meta');
+    expect(scopeBadge.textContent).toBe('Platform Team');
+    expect(scopeBadge.getAttribute('title')).toBe('Platform Team');
+    expect(scopeBadge.getAttribute('title')?.toLowerCase()).not.toContain('shared');
+    expect(screen.getByTestId('task-mode-owner-tsk_owner_meta').textContent).toBe('Alex');
+
+    // Personal owner card with neither groupName nor ownerLabel renders neither badge
+    expect(screen.queryByTestId('task-mode-share-scope-tsk_owner_plain')).toBeNull();
+    expect(screen.queryByTestId('task-mode-owner-tsk_owner_plain')).toBeNull();
+
+    // CSS invariant check: quick-actions group expands to fit Read-only chip without fixed 40px clipping
+    const { readFileSync } = await import('node:fs');
+    const { resolve } = await import('node:path');
+    const webRoot = process.cwd().endsWith('/web') ? process.cwd() : resolve(process.cwd(), 'web');
+    const stylesCss = readFileSync(resolve(webRoot, 'src/styles.css'), 'utf8');
+    const briefCss = readFileSync(resolve(webRoot, 'src/components/global-task-mode-brief.css'), 'utf8');
+
+    expect(stylesCss).toMatch(/\.global-task-card-quick-actions\s*\{[^}]*display:\s*inline-flex;[^}]*flex:\s*0\s+0\s+auto;[^}]*margin-left:\s*auto;/s);
+    const viewerRule = stylesCss.match(/\.global-task-viewer-chip\s*\{([^}]*)\}/s);
+    expect(viewerRule).not.toBeNull();
+    expect(viewerRule![1]).not.toMatch(/margin-left:\s*auto/);
+
+    const briefQuickActionsRule = briefCss.match(/\.global-task-card\s+\.global-task-card-quick-actions\s*\{([^}]*)\}/s);
+    expect(briefQuickActionsRule).not.toBeNull();
+    expect(briefQuickActionsRule![1]).toMatch(/flex:\s*0\s+0\s+auto;/);
+    expect(briefQuickActionsRule![1]).toMatch(/width:\s*auto;/);
+    expect(briefQuickActionsRule![1]).not.toMatch(/flex:\s*0\s+0\s+40px;/);
+    expect(briefQuickActionsRule![1]).not.toMatch(/(?<!min-)width:\s*40px;/);
+    expect(briefCss).toMatch(/\.global-task-card\s+\.global-task-card-quick-actions\s+\.global-task-viewer-chip\s*\{[^}]*margin-left:\s*0;/s);
+
+    view.unmount();
+  });
 });

@@ -37749,8 +37749,15 @@ html.native-ios-mac .global-task-mode-entry-btn::after {
   border-color: rgba(125, 211, 252, 0.55);
 }
 
-.global-task-viewer-chip {
+.global-task-card-quick-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
   margin-left: auto;
+}
+
+.global-task-viewer-chip {
   flex: 0 0 auto;
   padding: 2px 6px;
   border-radius: 6px;

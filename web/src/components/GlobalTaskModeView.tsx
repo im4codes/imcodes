@@ -3712,20 +3712,25 @@ export function GlobalTaskModeView({
     const canCloseTask = canCloseWithShareRole(effectiveRole);
     const canOpenSession = canOpenTaskSession(task);
     const isSharedCard = effectiveScope !== 'owner' || effectiveRole !== 'owner';
+    const showScopeBadge = isSharedCard || Boolean(effectiveGroupName);
     const sharedScopeBadgeText = effectiveGroupName
       ? effectiveGroupName
       : (effectiveScope === 'session_share' || (effectiveScope === 'org_oversight' && isGlobalTaskServerSessionScoped(cardServerMeta)))
         ? t('taskMode.scope_shared_project', 'Shared project')
         : t('taskMode.scope_shared_server', 'Shared');
-    const sharedScopeTitle = [
-      (effectiveScope === 'session_share' || (effectiveScope === 'org_oversight' && isGlobalTaskServerSessionScoped(cardServerMeta)))
-        ? t('taskMode.scope_shared_project', 'Shared project')
-        : t('taskMode.scope_shared_server', 'Shared'),
-      effectiveGroupName,
-      effectiveRole === 'viewer'
-        ? t('taskMode.role_viewer', 'Read-only')
-        : t('taskMode.role_participant', 'Participant'),
-    ].filter(Boolean).join(' · ');
+    const sharedScopeTitle = effectiveScope === 'owner' && effectiveRole === 'owner' && effectiveGroupName
+      ? effectiveGroupName
+      : [
+          (effectiveScope === 'session_share' || (effectiveScope === 'org_oversight' && isGlobalTaskServerSessionScoped(cardServerMeta)))
+            ? t('taskMode.scope_shared_project', 'Shared project')
+            : t('taskMode.scope_shared_server', 'Shared'),
+          effectiveGroupName,
+          effectiveRole === 'viewer'
+            ? t('taskMode.role_viewer', 'Read-only')
+            : effectiveRole === 'participant'
+              ? t('taskMode.role_participant', 'Participant')
+              : null,
+        ].filter(Boolean).join(' · ');
 
     const swipeOffset = (!task.isTerminal && canCloseTask)
       ? (draggingSwipe?.key === key ? draggingSwipe.offset : (revealedSwipeKey === key ? SWIPE_REVEAL_OFFSET_PX : 0))
@@ -3872,7 +3877,7 @@ export function GlobalTaskModeView({
                   {modelDisplay.label}
                 </span>
               )}
-              {isSharedCard && (
+              {showScopeBadge && (
                 <span
                   class="global-task-share-badge"
                   data-testid={`task-mode-share-scope-${task.taskId}`}
@@ -3881,7 +3886,7 @@ export function GlobalTaskModeView({
                   {sharedScopeBadgeText}
                 </span>
               )}
-              {effectiveOwnerLabel && effectiveScope !== 'owner' && (
+              {effectiveOwnerLabel && (
                 <span
                   class="global-task-owner-tag"
                   data-testid={`task-mode-owner-${task.taskId}`}
