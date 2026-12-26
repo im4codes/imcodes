@@ -7088,7 +7088,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (changed) bumpStack();
   });
 
-  const openLocalWebPreviewFromChat = useCallback<ChatLocalWebPreviewOpenHandler>(({ port, path }) => {
+  const openLocalWebPreviewFromChat = useStableCallback<ChatLocalWebPreviewOpenHandler>(({ port, path }) => {
     setLocalWebPreviewPort(String(port));
     setLocalWebPreviewPath(path);
     // Bump launchToken so LocalWebPreviewPanel reuses the live tunnel on the
@@ -7101,7 +7101,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       kind: DESKTOP_WINDOW_KINDS.localWebPreview,
       serverId: selectedServerId,
     }, { bringToFront: true });
-  }, [ensureDesktopWindow, selectedServerId]);
+  });
 
   /** Raise an existing window. No-op (no version bump) if it is already frontmost. */
   const bringDesktopWindowToFront = useCallback((id: string) => {

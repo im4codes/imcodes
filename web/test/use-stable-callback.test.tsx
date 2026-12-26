@@ -3,11 +3,39 @@ import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { render } from '@testing-library/preact';
+import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
 import { useStableCallback } from '../src/hooks/useStableCallback.js';
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const WEB_DIR = resolve(TEST_DIR, '..');
+
+function findNonEmptyUseCallbacks(sourceText: string, fileName: string): string[] {
+  const sf = ts.createSourceFile(fileName, sourceText, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  const found: string[] = [];
+  const visit = (node: ts.Node) => {
+    if (ts.isCallExpression(node)) {
+      const expr = node.expression;
+      const isUseCallback =
+        (ts.isIdentifier(expr) && expr.text === 'useCallback') ||
+        (ts.isPropertyAccessExpression(expr) && expr.name.text === 'useCallback');
+      if (isUseCallback) {
+        const deps = node.arguments[1];
+        const isEmptyArray = Boolean(deps && ts.isArrayLiteralExpression(deps) && deps.elements.length === 0);
+        if (!isEmptyArray) {
+          const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+          const label = ts.isVariableDeclaration(node.parent) && ts.isIdentifier(node.parent.name)
+            ? node.parent.name.text
+            : `<line:${line}>`;
+          found.push(label);
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return found;
+}
 
 describe('useStableCallback closure-chain leak guard', () => {
   it('keeps callback identity strictly constant across renders while dispatching to the latest closure and handling undefined', () => {
@@ -54,61 +82,20 @@ describe('useStableCallback closure-chain leak guard', () => {
     expect(appSrc).not.toContain('pcVoiceResolveRef.current = () => resolveGlobalVoiceActiveTarget(sharedPcVoiceTargetParams)');
     expect(appSrc).not.toContain('const sharedPcVoiceTargetParams =');
 
-    // No non-empty useCallback may remain in app.tsx (prevents alternating Env_k -> Env_{k-1} chains).
-    const remainingNonEmpty: string[] = [];
-    const cbRe = /const\s+(\w+)\s*=\s*useCallback\(/g;
-    let match: RegExpExecArray | null;
-    while ((match = cbRe.exec(appSrc)) !== null) {
-      const open = match.index + match[0].length - 1;
-      let d = 0;
-      let end = open;
-      let quote: string | null = null;
-      for (let k = open; k < appSrc.length; k += 1) {
-        const ch = appSrc[k]!;
-        if (quote) {
-          if (ch === '\\') { k += 1; continue; }
-          if (ch === quote) quote = null;
-          continue;
-        }
-        if (ch === "'" || ch === '"' || ch === '`') { quote = ch; continue; }
-        if (ch === '/' && appSrc[k + 1] === '/') { while (k < appSrc.length && appSrc[k] !== '\n') k += 1; continue; }
-        if (ch === '/' && appSrc[k + 1] === '*') { const e = appSrc.indexOf('*/', k + 2); k = e === -1 ? appSrc.length : e + 1; continue; }
-        if (ch === '(') d += 1;
-        else if (ch === ')') { d -= 1; if (d === 0) { end = k; break; } }
-      }
-      const chunk = appSrc.slice(open, end + 1);
-      // Extract the actual last top-level argument (the dependency array).
-      let cd = 0;
-      let bd = 0;
-      let sd = 0;
-      let cQuote: string | null = null;
-      const commas: number[] = [];
-      for (let k = 1; k < chunk.length - 1; k += 1) {
-        const ch = chunk[k]!;
-        if (cQuote) {
-          if (ch === '\\') { k += 1; continue; }
-          if (ch === cQuote) cQuote = null;
-          continue;
-        }
-        if (ch === "'" || ch === '"' || ch === '`') { cQuote = ch; continue; }
-        if (ch === '/' && chunk[k + 1] === '/') { while (k < chunk.length && chunk[k] !== '\n') k += 1; continue; }
-        if (ch === '/' && chunk[k + 1] === '*') { const e = chunk.indexOf('*/', k + 2); k = e === -1 ? chunk.length : e + 1; continue; }
-        if (ch === '(') cd += 1;
-        else if (ch === ')') cd -= 1;
-        else if (ch === '{') bd += 1;
-        else if (ch === '}') bd -= 1;
-        else if (ch === '[') sd += 1;
-        else if (ch === ']') sd -= 1;
-        else if (ch === ',' && cd === 0 && bd === 0 && sd === 0) commas.push(k);
-      }
-      if (commas.length > 0) {
-        const rawDeps = chunk.slice(commas[commas.length - 1]! + 1, -1).trim();
-        if (rawDeps.startsWith('[') && rawDeps.endsWith(']') && rawDeps.slice(1, -1).replace(/\s+/g, '').length > 0) {
-          remainingNonEmpty.push(match[1]!);
-        }
-      }
-    }
-    expect(remainingNonEmpty).toEqual([]);
+    // No non-empty useCallback (including generic/property-access/inline forms) may remain in app.tsx.
+    expect(findNonEmptyUseCallbacks(
+      `const openLocalWebPreviewFromChat = useCallback<ChatLocalWebPreviewOpenHandler>(() => {}, [selectedServerId]);`,
+      'counterexample.tsx',
+    )).toEqual(['openLocalWebPreviewFromChat']);
+    expect(findNonEmptyUseCallbacks(
+      `const ok = React.useCallback<() => void>(() => {}, []);`,
+      'empty.tsx',
+    )).toEqual([]);
+    expect(findNonEmptyUseCallbacks(
+      `const missingDeps = React.useCallback<() => void>(() => {});`,
+      'missing-deps.tsx',
+    )).toEqual(['missingDeps']);
+    expect(findNonEmptyUseCallbacks(appSrc, 'app.tsx')).toEqual([]);
   });
 
   it('breaks alternating two-dependency callback chains (pinPanel / selectAggregateTab analogue) while keeping latest values', () => {
