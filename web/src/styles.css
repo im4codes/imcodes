@@ -42033,7 +42033,8 @@ html .layout .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn[a
 
   html .layout .mobile-server-actions .view-toggle,
   html .layout .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn,
-  html .layout .mobile-remote-desktop-group .daemon-remote-desktop-btn {
+  html .layout .mobile-remote-desktop-group .daemon-remote-desktop-btn,
+  html .layout .mobile-remote-desktop-group .controlled-nodes-quick-trigger {
     width: 28px;
     min-width: 28px;
     height: 28px;
@@ -42042,7 +42043,7 @@ html .layout .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn[a
     font-size: 12px;
   }
 
-  html .layout .mobile-remote-desktop-group .controlled-nodes-quick-trigger {
+  html .layout:not([data-non-developer-mode="true"]) .mobile-remote-desktop-group .controlled-nodes-quick-trigger {
     width: 16px;
     min-width: 16px;
     height: 28px;
@@ -42090,7 +42091,20 @@ html .layout .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn[a
 
   html .layout .mobile-server-bar.has-shared-return .mobile-server-actions .view-toggle,
   html .layout .mobile-server-bar.has-shared-return .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn,
-  html .layout .mobile-server-bar.has-shared-return .mobile-remote-desktop-group .daemon-remote-desktop-btn {
+  html .layout .mobile-server-bar.has-shared-return .mobile-remote-desktop-group .daemon-remote-desktop-btn,
+  html .layout .mobile-server-bar.has-shared-return .mobile-remote-desktop-group .controlled-nodes-quick-trigger {
+    width: 28px;
+    min-width: 28px;
+    height: 28px;
+    min-height: 28px;
+    padding: 0;
+    font-size: 12px;
+    border-radius: 999px;
+  }
+
+  html .layout:not([data-non-developer-mode="true"]) .mobile-server-bar.has-shared-return .mobile-server-actions .view-toggle,
+  html .layout:not([data-non-developer-mode="true"]) .mobile-server-bar.has-shared-return .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn,
+  html .layout:not([data-non-developer-mode="true"]) .mobile-server-bar.has-shared-return .mobile-remote-desktop-group .daemon-remote-desktop-btn {
     width: 26px;
     min-width: 26px;
     height: 26px;
@@ -42100,7 +42114,7 @@ html .layout .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn[a
     border-radius: 999px;
   }
 
-  html .layout .mobile-server-bar.has-shared-return .mobile-remote-desktop-group .controlled-nodes-quick-trigger {
+  html .layout:not([data-non-developer-mode="true"]) .mobile-server-bar.has-shared-return .mobile-remote-desktop-group .controlled-nodes-quick-trigger {
     width: 16px;
     min-width: 16px;
     height: 26px;
@@ -42184,9 +42198,9 @@ html .layout .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn[a
     gap: 0;
   }
 
-  html .layout .mobile-server-bar.has-shared-return .mobile-server-actions .view-toggle,
-  html .layout .mobile-server-bar.has-shared-return .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn,
-  html .layout .mobile-server-bar.has-shared-return .mobile-remote-desktop-group .daemon-remote-desktop-btn {
+  html .layout:not([data-non-developer-mode="true"]) .mobile-server-bar.has-shared-return .mobile-server-actions .view-toggle,
+  html .layout:not([data-non-developer-mode="true"]) .mobile-server-bar.has-shared-return .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn,
+  html .layout:not([data-non-developer-mode="true"]) .mobile-server-bar.has-shared-return .mobile-remote-desktop-group .daemon-remote-desktop-btn {
     width: 24px;
     min-width: 24px;
     height: 24px;
@@ -42194,7 +42208,7 @@ html .layout .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn[a
     font-size: 11px;
   }
 
-  html .layout .mobile-server-bar.has-shared-return .mobile-remote-desktop-group .controlled-nodes-quick-trigger {
+  html .layout:not([data-non-developer-mode="true"]) .mobile-server-bar.has-shared-return .mobile-remote-desktop-group .controlled-nodes-quick-trigger {
     width: 13px;
     min-width: 13px;
     height: 24px;

@@ -82,6 +82,12 @@ function makeSnapshotState(
   };
 }
 
+function spyLocalStorageMethod(method: 'setItem' | 'removeItem') {
+  const proto = Object.getPrototypeOf(window.localStorage) as Partial<Storage> | null;
+  const target = (proto && typeof proto[method] === 'function' ? proto : window.localStorage) as Storage;
+  return vi.spyOn(target, method);
+}
+
 describe('supervision-task-console-cache', () => {
   beforeEach(() => {
     clearAllSupervisionTaskConsoleCaches();
@@ -171,7 +177,7 @@ describe('supervision-task-console-cache', () => {
   });
 
   it('survives localStorage quota errors without throwing or breaking in-memory reads', () => {
-    const setItemSpy = vi.spyOn(window.localStorage, 'setItem').mockImplementation(() => {
+    const setItemSpy = spyLocalStorageMethod('setItem').mockImplementation(() => {
       throw new DOMException('QuotaExceededError', 'QuotaExceededError');
     });
     const auth = makeAuthority(1);
@@ -245,7 +251,7 @@ describe('supervision-task-console-cache', () => {
     writeSupervisionTaskConsoleCache(authB, makeSnapshotState(authB, 'tb', 'User B Task'));
 
     // Case 1: only Storage.setItem throws QuotaExceededError (getItem/removeItem work)
-    const setItemSpy = vi.spyOn(window.localStorage, 'setItem').mockImplementation(() => {
+    const setItemSpy = spyLocalStorageMethod('setItem').mockImplementation(() => {
       throw new DOMException('QuotaExceededError', 'QuotaExceededError');
     });
     clearSupervisionTaskConsoleCacheForUser('user-a');
@@ -259,10 +265,10 @@ describe('supervision-task-console-cache', () => {
     expect(readSupervisionTaskConsoleCache(authA1)?.tasks.ta1?.title).toBe('User A1 Fresh');
 
     // Case 2: BOTH setItem AND removeItem throw during clear
-    const setItemFail = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+    const setItemFail = spyLocalStorageMethod('setItem').mockImplementation(() => {
       throw new DOMException('QuotaExceededError', 'QuotaExceededError');
     });
-    const removeItemFail = vi.spyOn(Storage.prototype, 'removeItem').mockImplementation(() => {
+    const removeItemFail = spyLocalStorageMethod('removeItem').mockImplementation(() => {
       throw new DOMException('SecurityError', 'SecurityError');
     });
     clearSupervisionTaskConsoleCache(authA1);
@@ -343,7 +349,7 @@ describe('supervision-task-console-cache', () => {
   it('coalesces scheduled writes into a single localStorage write while keeping memory reads fresh, flushing on hide, and cancelling on clear', () => {
     vi.useFakeTimers();
     try {
-      const setItemSpy = vi.spyOn(window.localStorage, 'setItem');
+      const setItemSpy = spyLocalStorageMethod('setItem');
       const auth = makeAuthority(31, { userId: 'user-debounce', projectName: 'proj-debounce' });
 
       scheduleSupervisionTaskConsoleCacheWrite(auth, makeSnapshotState(auth, 't1', 'First'), 1500);
