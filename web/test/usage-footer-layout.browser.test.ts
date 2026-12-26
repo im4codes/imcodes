@@ -52,6 +52,8 @@ describe('UsageFooter responsive quota + stats row layout in real Chromium', () 
 
           let nonDev = null;
           window.__setNonDev = (val) => { nonDev = val; };
+          window.__thinkingTemplate = 'Thinking · {{sec}}s';
+          window.__setThinkingTemplate = (tpl) => { window.__thinkingTemplate = tpl; };
 
           window.fetch = async (url) => {
             const path = String(url);
@@ -86,14 +88,16 @@ describe('UsageFooter responsive quota + stats row layout in real Chromium', () 
                 }}
                 sessionName="deck_app_brain"
                 sessionState={opts.sessionState ?? 'idle'}
+                activeThinkingTs={opts.activeThinkingTs ?? null}
                 activeToolCall={Boolean(opts.activeToolCall)}
                 statusText={opts.statusText}
+                sessionError={opts.sessionError ?? null}
                 agentType={opts.agentType ?? 'agy-sdk'}
                 quotaMeta={opts.quotaMeta}
                 wsClient={opts.withWs === false ? null : fakeWs}
                 connected={true}
                 isMobile={Boolean(opts.isMobile)}
-                now={0}
+                now={opts.now ?? 0}
               />,
               host,
             );
@@ -129,7 +133,13 @@ describe('UsageFooter responsive quota + stats row layout in real Chromium', () 
                       'session.reset_credits': 'Reset Credits',
                       'session.state_idle': 'Idle',
                       'session.state_running': 'Working...',
+                      'session.state_error': 'Session error',
+                      'session.state_error_detail': 'Error: ' + String(o?.error ?? ''),
+                      'transport_chat.streaming': 'Thinking...',
                     };
+                    if (k === 'chat.thinking_running') {
+                      return String(window.__thinkingTemplate || 'Thinking · {{sec}}s').replace('{{sec}}', String(o?.sec ?? ''));
+                    }
                     if (map[k]) return map[k];
                     return typeof o === 'string' ? o : (o?.defaultValue ?? k);
                   },
@@ -285,6 +295,141 @@ describe('UsageFooter responsive quota + stats row layout in real Chromium', () 
       expect(mobile.codexRect!.bottom).toBeLessThanOrEqual(mobile.statsRect.top + 1);
       expect(Math.abs(mobile.codexRect!.right - mobile.contentRight)).toBeLessThanOrEqual(8);
       expect(mobile.footerScrollW).toBeLessThanOrEqual(mobile.footerClientW + 1);
+
+      // 6. Narrow 320px viewport: 1Hz ticking leaves own strict containment, tabular-nums, translateZ(0),
+      //    and translated thinking / error / tool text + daemon clock + running tool duration never clip.
+      await page.setViewportSize({ width: 320, height: 640 });
+      for (const tpl of [
+        'Thinking · {{sec}}s',
+        'Pensando · {{sec}}s',
+        'Думаю · {{sec}}s',
+        '思考中 · {{sec}}s',
+        '考え中 · {{sec}}s',
+        '생각 중 · {{sec}}s',
+      ]) {
+        for (const sec of [120, 9999]) {
+          await page.evaluate(async ({ template, elapsedSec }) => {
+            window.__setNonDev(null);
+            window.__setThinkingTemplate(template);
+            await window.__mountFooter({
+              containerWidthPx: 320,
+              sessionState: 'running',
+              activeThinkingTs: 1_000,
+              now: 1_000 + elapsedSec * 1_000,
+              isMobile: true,
+              withWs: false,
+            });
+          }, { template: tpl, elapsedSec: sec });
+          const check = await page.evaluate(() => {
+            const footer = document.querySelector('.session-usage-footer') as HTMLElement;
+            const statusText = document.querySelector('.session-live-status-text') as HTMLElement;
+            const secLeaf = document.querySelector('.session-live-status-thinking-sec') as HTMLElement;
+            const thought = document.querySelector('.session-live-status-emoji.thought') as HTMLElement;
+            const textCs = getComputedStyle(statusText);
+            const leafCs = getComputedStyle(secLeaf);
+            const thoughtCs = getComputedStyle(thought);
+            return {
+              footerOverflow: footer.scrollWidth - footer.clientWidth,
+              textOverflowPx: statusText.scrollWidth - statusText.clientWidth,
+              textOverflowCss: textCs.overflow,
+              textEllipsisCss: textCs.textOverflow,
+              leafOverflowPx: secLeaf.scrollWidth - secLeaf.clientWidth,
+              leafContain: leafCs.contain,
+              leafTransform: leafCs.transform,
+              leafTabular: leafCs.fontVariantNumeric,
+              leafText: secLeaf.textContent,
+              thoughtAnim: thoughtCs.animationName,
+            };
+          });
+          expect(check.leafContain, `${tpl} sec=${sec}`).toBe('strict');
+          expect(check.leafTransform, `${tpl} sec=${sec}`).not.toBe('none');
+          expect(check.leafTabular, `${tpl} sec=${sec}`).toContain('tabular-nums');
+          expect(check.leafOverflowPx, `${tpl} sec=${sec} leaf=${check.leafText}`).toBeLessThanOrEqual(0);
+          expect(check.textOverflowCss, `${tpl} sec=${sec}`).not.toBe('hidden');
+          expect(check.textEllipsisCss, `${tpl} sec=${sec}`).not.toBe('ellipsis');
+          expect(check.textOverflowPx, `${tpl} sec=${sec}`).toBeLessThanOrEqual(0);
+          expect(check.footerOverflow, `${tpl} sec=${sec}`).toBeLessThanOrEqual(1);
+          expect(check.thoughtAnim, `${tpl} sec=${sec}`).not.toBe('none');
+        }
+      }
+
+      // Long error detail and long tool name must wrap cleanly without horizontal clipping at 320px.
+      for (const opts of [
+        {
+          sessionState: 'error',
+          sessionError: 'Connection timed out while streaming response from remote daemon endpoint',
+        },
+        {
+          sessionState: 'running',
+          activeToolCall: true,
+          statusText: 'Reading /very/long/workspace/path/components/UsageFooter.tsx for layout verification',
+        },
+      ]) {
+        await page.evaluate(async (o) => {
+          window.__setNonDev(null);
+          await window.__mountFooter({
+            containerWidthPx: 320,
+            isMobile: true,
+            withWs: false,
+            ...o,
+          });
+        }, opts);
+        const longCheck = await page.evaluate(() => {
+          const footer = document.querySelector('.session-usage-footer') as HTMLElement;
+          const statusText = document.querySelector('.session-live-status-text') as HTMLElement;
+          return {
+            footerOverflow: footer.scrollWidth - footer.clientWidth,
+            textOverflowPx: statusText.scrollWidth - statusText.clientWidth,
+          };
+        });
+        expect(longCheck.textOverflowPx, JSON.stringify(opts)).toBeLessThanOrEqual(0);
+        expect(longCheck.footerOverflow, JSON.stringify(opts)).toBeLessThanOrEqual(1);
+      }
+
+      // DaemonStatsModal clock & running ToolCallRow duration leaves at 320px.
+      const extraLeafChecks = await page.evaluate(() => {
+        const host = document.getElementById('host')!;
+        host.style.width = '320px';
+        host.innerHTML = `
+          <div class="daemon-details-modal" style="width:296px;">
+            <div class="daemon-details-health-row">
+              <span>Local time</span>
+              <span class="daemon-details-clock">2026-12-26 23:59:59</span>
+            </div>
+          </div>
+          <div class="chat-event chat-tool chat-tool-command-row" style="width:320px;display:flex;">
+            <span class="chat-tool-name">Bash</span>
+            <span class="chat-tool-meta">
+              <span class="chat-tool-duration is-running">999h59m</span>
+              <span class="chat-bubble-time">23:59</span>
+            </span>
+          </div>
+        `;
+        const clock = host.querySelector('.daemon-details-clock') as HTMLElement;
+        const dur = host.querySelector('.chat-tool-duration.is-running') as HTMLElement;
+        const cCs = getComputedStyle(clock);
+        const dCs = getComputedStyle(dur);
+        return {
+          clock: {
+            contain: cCs.contain,
+            transform: cCs.transform,
+            tabular: cCs.fontVariantNumeric,
+            overflowPx: clock.scrollWidth - clock.clientWidth,
+          },
+          dur: {
+            contain: dCs.contain,
+            transform: dCs.transform,
+            tabular: dCs.fontVariantNumeric,
+            overflowPx: dur.scrollWidth - dur.clientWidth,
+          },
+        };
+      });
+      for (const [name, info] of Object.entries(extraLeafChecks)) {
+        expect(info.contain, name).toBe('strict');
+        expect(info.transform, name).not.toBe('none');
+        expect(info.tabular, name).toContain('tabular-nums');
+        expect(info.overflowPx, name).toBeLessThanOrEqual(0);
+      }
     } finally {
       await browser.close();
     }

@@ -1035,17 +1035,37 @@ describe('UsageFooter', () => {
         />,
       );
 
-      expect(container.querySelector('.session-live-status-text')?.textContent).toBe('thinking 5');
+      const statusTextEl = container.querySelector('.session-live-status-text') as HTMLElement | null;
+      const secLeafEl = container.querySelector('.session-live-status-thinking-sec') as HTMLElement | null;
+      expect(statusTextEl?.textContent).toBe('thinking 5');
+      expect(secLeafEl?.textContent).toBe('5');
       expect(container.querySelector('.session-live-status-inline')?.getAttribute('aria-label')).toBe('Thinking...');
       const rendersAfterMount = getFooterRenderCount();
       expect(rendersAfterMount).toBeGreaterThanOrEqual(1);
+
+      const mutations: MutationRecord[] = [];
+      const observer = new MutationObserver((records) => {
+        mutations.push(...records);
+      });
+      observer.observe(statusTextEl!, { childList: true, characterData: true, attributes: true, subtree: true });
+      observer.takeRecords();
 
       await act(async () => {
         vi.advanceTimersByTime(3_000);
       });
 
-      expect(container.querySelector('.session-live-status-text')?.textContent).toBe('thinking 8');
+      const drained = observer.takeRecords();
+      observer.disconnect();
+      const allMutations = [...mutations, ...drained];
+
+      expect(statusTextEl?.textContent).toBe('thinking 8');
+      expect(secLeafEl?.textContent).toBe('8');
       expect(getFooterRenderCount()).toBe(rendersAfterMount);
+      expect(allMutations.length).toBeGreaterThan(0);
+      for (const rec of allMutations) {
+        const owner = rec.target.nodeType === Node.TEXT_NODE ? rec.target.parentElement : rec.target;
+        expect(owner === secLeafEl || secLeafEl!.contains(owner)).toBe(true);
+      }
 
       // When hidden, ticker stops updating and UsageFooter does not re-render on subsequent ticks.
       rerender(

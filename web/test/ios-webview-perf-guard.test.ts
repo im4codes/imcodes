@@ -873,7 +873,7 @@ describe('iOS WKWebView render & animation isolation guard', () => {
       expect(footerMatch![0], `${name} <UsageFooter> must not pass 1Hz now=`).not.toMatch(/\bnow\s*=/);
     }
 
-    // UsageFooter must tick strictly inside LiveThinkingStatusText gated on visible && nowOverride === undefined.
+    // UsageFooter must tick strictly inside LiveThinkingElapsed (.session-live-status-thinking-sec) gated on visible && nowOverride === undefined.
     const usageFooterBodyStart = usageFooterCode.indexOf('function UsageFooterImpl(');
     const usageFooterBodyEnd = usageFooterCode.indexOf('export const UsageFooter = memo(');
     expect(usageFooterBodyStart).toBeGreaterThan(-1);
@@ -881,7 +881,27 @@ describe('iOS WKWebView render & animation isolation guard', () => {
     const usageFooterBody = usageFooterCode.slice(usageFooterBodyStart, usageFooterBodyEnd);
     expect(usageFooterBody).not.toMatch(/\buseNowTicker\s*\(/);
     expect(usageFooterBody).toContain('<LiveThinkingStatusText');
+    expect(usageFooterCode).toContain('session-live-status-thinking-sec');
+    expect(usageFooterCode).toContain('<LiveThinkingElapsed');
     expect(usageFooterCode).toMatch(/useNowTicker\s*\(\s*visible\s*&&\s*nowOverride\s*===\s*undefined\s*\)/);
+
+    // Every 1Hz ticking text leaf must own contain: strict, font-relative width/height, tabular-nums, and translateZ(0).
+    const blocks = parseCssBlocks(STYLES_CSS, 'base');
+    for (const sel of ['.session-live-status-thinking-sec', '.daemon-details-clock', '.chat-tool-duration.is-running']) {
+      const bodies = findRuleBodies(blocks, sel);
+      expect(bodies.length, `${sel} CSS rule must exist`).toBeGreaterThan(0);
+      expect(getDeclarationValues(bodies, 'contain').some(isStrictContain), `${sel} must use contain: strict`).toBe(true);
+      expect(getDeclarationValues(bodies, 'transform').some((v) => /translateZ\s*\(\s*0(?:px)?\s*\)|translate3d\s*\(/i.test(v)), `${sel} must use translateZ(0)`).toBe(true);
+      expect(getDeclarationValues(bodies, 'font-variant-numeric').some((v) => /\btabular-nums\b/i.test(v)), `${sel} must use tabular-nums`).toBe(true);
+      expect(getDeclarationValues(bodies, 'width').some((v) => /\d+(?:\.\d+)?(?:ch|em|rem)\b/i.test(v)), `${sel} must use font-relative width`).toBe(true);
+      expect(getDeclarationValues(bodies, 'height').some((v) => /\d+(?:\.\d+)?(?:ch|em|rem)\b/i.test(v)), `${sel} must use font-relative height`).toBe(true);
+    }
+
+    // Shared .session-live-status-text must NOT apply contain: strict / fixed width / ellipsis clipping.
+    const sharedStatusTextBodies = findRuleBodies(blocks, '.session-live-status-text');
+    expect(getDeclarationValues(sharedStatusTextBodies, 'contain').some(isStrictContain)).toBe(false);
+    expect(getDeclarationValues(sharedStatusTextBodies, 'width')).toHaveLength(0);
+    expect(getDeclarationValues(sharedStatusTextBodies, 'text-overflow').some((v) => /\bellipsis\b/i.test(v))).toBe(false);
 
     // DaemonStatsModal must tick strictly inside DaemonModalLocalClock.
     const modalStart = subSessionBarCode.indexOf('function DaemonStatsModal(');

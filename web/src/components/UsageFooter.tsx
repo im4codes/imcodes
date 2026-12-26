@@ -91,6 +91,25 @@ const fmt = (n: number) =>
   : n >= 1000 ? `${(n / 1000).toFixed(0)}k`
   : String(n);
 
+const THINKING_SEC_SENTINEL = '__IMCODES_THINKING_SEC__';
+
+const LiveThinkingElapsed = memo(function LiveThinkingElapsed({
+  activeThinkingTs,
+  visible,
+  nowOverride,
+  suffix,
+}: {
+  activeThinkingTs: number;
+  visible: boolean;
+  nowOverride?: number;
+  suffix: string;
+}) {
+  const liveNow = useNowTicker(visible && nowOverride === undefined);
+  const nowMs = nowOverride ?? liveNow;
+  const sec = Math.max(0, Math.round((nowMs - activeThinkingTs) / 1000));
+  return <span class="session-live-status-thinking-sec">{sec}{suffix}</span>;
+});
+
 const LiveThinkingStatusText = memo(function LiveThinkingStatusText({
   activeThinkingTs,
   visible,
@@ -101,10 +120,26 @@ const LiveThinkingStatusText = memo(function LiveThinkingStatusText({
   nowOverride?: number;
 }) {
   const { t } = useTranslation();
-  const liveNow = useNowTicker(visible && nowOverride === undefined);
-  const nowMs = nowOverride ?? liveNow;
-  const text = t('chat.thinking_running', { sec: Math.max(0, Math.round((nowMs - activeThinkingTs) / 1000)) });
-  return <span class="session-live-status-text">{text}</span>;
+  const template = useMemo(() => t('chat.thinking_running', { sec: THINKING_SEC_SENTINEL }), [t]);
+  const idx = template.indexOf(THINKING_SEC_SENTINEL);
+  if (idx === -1) {
+    return (
+      <span class="session-live-status-text session-live-status-thinking">
+        <LiveThinkingElapsed activeThinkingTs={activeThinkingTs} visible={visible} nowOverride={nowOverride} suffix="" />
+      </span>
+    );
+  }
+  const prefix = template.slice(0, idx);
+  const rawSuffix = template.slice(idx + THINKING_SEC_SENTINEL.length);
+  const inlineSuffix = rawSuffix.length <= 2 ? rawSuffix : '';
+  const trailingSuffix = rawSuffix.length <= 2 ? '' : rawSuffix;
+  return (
+    <span class="session-live-status-text session-live-status-thinking">
+      {prefix}
+      <LiveThinkingElapsed activeThinkingTs={activeThinkingTs} visible={visible} nowOverride={nowOverride} suffix={inlineSuffix} />
+      {trailingSuffix}
+    </span>
+  );
 });
 
 function UsageFooterImpl({ usage, sessionName, sessionState, agentType, modelOverride, planLabel, quotaLabel, quotaUsageLabel, quotaMeta, codexCreditsBalance, codexCreditsUnlimited, showCost, activeThinkingTs, statusText, activeToolCall, activeTimelineTurn, pendingUserSend, transportActivityDetail, sessionError, now, visible = true, onRunExecutionClones, runExecutionClonesBusy, runExecutionClonesDisabled, runExecutionClonesTitle, runExecutionClonesCount, runExecutionClonesFeedback, wsClient, connected, isMobile }: Props) {
