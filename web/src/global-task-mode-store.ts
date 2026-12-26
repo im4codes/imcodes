@@ -3,6 +3,7 @@ import {
   GLOBAL_TASK_SNAPSHOT_PATH,
   GLOBAL_TASK_TICKET_PATH,
   GLOBAL_TASK_WS_PATH,
+  hasDirectGlobalTaskSessionShare,
   isGlobalTaskAttentionNeeded,
   isGlobalTaskServerSessionScoped,
   isGlobalTaskTerminalStatus,
@@ -1931,7 +1932,7 @@ export class GlobalTaskModeStore {
       nextBrains
         .filter((b) => {
           const srv = allowedServerById.get(b.serverId);
-          return b.accessScope !== 'org_oversight' && !(srv?.accessScope === 'org_oversight' && !srv.sessionRoles?.[b.sessionName]);
+          return hasDirectGlobalTaskSessionShare(srv, b.sessionName, b.accessScope);
         })
         .map((b) => brainKey(b.serverId, b.sessionName)),
     );
@@ -2153,7 +2154,7 @@ export class GlobalTaskModeStore {
       if (this.state.mutedProjectKeys.includes(key)) return;
       if (!this.isSessionAuthorizedForFrame(serverId, sessionName)) return;
       const srv = this.state.servers.find((s) => s.id === serverId);
-      if (srv?.accessScope === 'org_oversight' && !srv.sessionRoles?.[sessionName]) return;
+      if (!hasDirectGlobalTaskSessionShare(srv, sessionName)) return;
       const prev = this.brainStateEvents.get(key);
       if (prev !== undefined && ts < prev.ts) return;
       this.brainStateEventSeq += 1;
@@ -2162,7 +2163,7 @@ export class GlobalTaskModeStore {
       let changed = false;
       const nextBrains = this.state.brains.map((b) => {
         if (b.serverId !== serverId || b.sessionName !== sessionName) return b;
-        if (b.accessScope === 'org_oversight') return b;
+        if (!hasDirectGlobalTaskSessionShare(srv, b.sessionName, b.accessScope)) return b;
         if (b.state === nextState) return b;
         changed = true;
         return { ...b, state: nextState };
@@ -2305,7 +2306,7 @@ export class GlobalTaskModeStore {
         if (mutedProjectSet.has(k)) return b;
         const srv = allowedServerById.get(b.serverId);
         if (!srv) return b;
-        if (b.accessScope === 'org_oversight' || (srv.accessScope === 'org_oversight' && !srv.sessionRoles?.[b.sessionName])) {
+        if (!hasDirectGlobalTaskSessionShare(srv, b.sessionName, b.accessScope)) {
           return b;
         }
         if (Array.isArray(srv.allowedBrainSessions) && !srv.allowedBrainSessions.includes(b.sessionName)) {

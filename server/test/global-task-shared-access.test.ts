@@ -2842,4 +2842,177 @@ describe('global-task-mode shared participant/viewer & enterprise plugin seam', 
       __setLoadedEnterpriseServerPluginForTests(null);
     }
   });
+
+  it('enforces per-session direct-share provenance on BRAIN_STATE and ASK_ANSWER_RESOLVED for mixed, scoped-oversight, and equal-role viewer shares', async () => {
+    const now = Date.now();
+    memDb.servers.set('srv-live-mix', {
+      id: 'srv-live-mix',
+      user_id: 'owner-1',
+      team_id: null,
+      name: 'Live Mix Box',
+      token_hash: 'h',
+      last_heartbeat_at: now,
+      status: 'online',
+      daemon_version: '1.0.0',
+      bound_with_key_id: null,
+      created_at: 1,
+      node_role: 'full',
+      revoked_at: null,
+    });
+    memDb.sessions.push(
+      {
+        id: 'lm-a',
+        server_id: 'srv-live-mix',
+        name: 'deck_projA_brain',
+        project_name: 'projA',
+        role: 'brain',
+        agent_type: 'claude-code',
+        agent_version: null,
+        project_dir: '/a',
+        state: 'running',
+        label: 'Proj A',
+        runtime_type: 'transport',
+        provider_id: null,
+        provider_session_id: null,
+        description: null,
+        created_at: 1,
+      },
+      {
+        id: 'lm-b',
+        server_id: 'srv-live-mix',
+        name: 'deck_projB_brain',
+        project_name: 'projB',
+        role: 'brain',
+        agent_type: 'claude-code',
+        agent_version: null,
+        project_dir: '/b',
+        state: 'running',
+        label: 'Proj B',
+        runtime_type: 'transport',
+        provider_id: null,
+        provider_session_id: null,
+        description: null,
+        created_at: 2,
+      },
+    );
+    memDb.users.set('srv-share-user', { id: 'srv-share-user', username: 'srvshare', status: 'active', sessions_valid_after: 0 });
+    memDb.users.set('ovs-scoped-only', { id: 'ovs-scoped-only', username: 'ovsscoped', status: 'active', sessions_valid_after: 0 });
+    memDb.users.set('mixed-scoped', { id: 'mixed-scoped', username: 'mixscoped', status: 'active', sessions_valid_after: 0 });
+    memDb.users.set('mixed-full-view', { id: 'mixed-full-view', username: 'mixfullview', status: 'active', sessions_valid_after: 0 });
+
+    memDb.serverShares.push({
+      id: 'lm-shr-srv',
+      server_id: 'srv-live-mix',
+      target_user_id: 'srv-share-user',
+      role: 'viewer',
+      created_by: 'owner-1',
+      created_at: now - 1000,
+      expires_at: null,
+      revoked_at: null,
+    });
+    memDb.sessionShares.push(
+      {
+        id: 'lm-shr-mix-a',
+        server_id: 'srv-live-mix',
+        session_name: 'deck_projA_brain',
+        target_user_id: 'mixed-scoped',
+        role: 'participant',
+        created_by: 'owner-1',
+        created_at: now - 1000,
+        expires_at: null,
+        revoked_at: null,
+      },
+      {
+        id: 'lm-shr-fv-a',
+        server_id: 'srv-live-mix',
+        session_name: 'deck_projA_brain',
+        target_user_id: 'mixed-full-view',
+        role: 'viewer',
+        created_by: 'owner-1',
+        created_at: now - 1000,
+        expires_at: null,
+        revoked_at: null,
+      },
+    );
+
+    __setLoadedEnterpriseServerPluginForTests({
+      id: 'test-live-provenance',
+      resolveGlobalTaskExtraAccess: async (_db, userId) => {
+        if (userId === 'ovs-scoped-only' || userId === 'mixed-scoped') {
+          return [{ serverId: 'srv-live-mix', scope: 'sessions', allowedBrainSessions: ['deck_projB_brain'] }];
+        }
+        if (userId === 'mixed-full-view') {
+          return [{ serverId: 'srv-live-mix', scope: 'full' }];
+        }
+        return [];
+      },
+    } as never);
+
+    const hub = new GlobalTaskHub();
+    const sentFrames = new Map<string, Array<Record<string, unknown>>>();
+    const makeClient = (userId: string) => {
+      const frames: Array<Record<string, unknown>> = [];
+      sentFrames.set(userId, frames);
+      return {
+        readyState: 1,
+        bufferedAmount: 0,
+        send: (raw: string) => { frames.push(JSON.parse(raw)); },
+        close: vi.fn(),
+        on: vi.fn(),
+      } as unknown as WebSocket;
+    };
+
+    const userIds = ['owner-1', 'srv-share-user', 'ovs-scoped-only', 'mixed-scoped', 'mixed-full-view'];
+    try {
+      for (const uid of userIds) {
+        await hub.handleConnection(makeClient(uid), uid, db);
+      }
+
+      const reset = () => { for (const f of sentFrames.values()) f.length = 0; };
+      const countFor = (uid: string, type: string) => (sentFrames.get(uid) ?? []).filter((f) => f.type === type).length;
+
+      // 1) Session A (direct share for mixed-scoped AND equal-level viewer direct share for mixed-full-view)
+      reset();
+      await hub.notifyBrainState(db, { serverId: 'srv-live-mix', sessionName: 'deck_projA_brain', state: 'idle', ts: now });
+      await hub.notifyAskAnswerResolved(db, {
+        serverId: 'srv-live-mix',
+        item: { sessionName: 'deck_projA_brain', toolUseId: 'tu-a', eventId: 'ev-a', disposition: 'answered', resolvedAt: now },
+      });
+
+      expect(countFor('owner-1', GLOBAL_TASK_MODE_MSG.BRAIN_STATE)).toBe(1);
+      expect(countFor('srv-share-user', GLOBAL_TASK_MODE_MSG.BRAIN_STATE)).toBe(1);
+      expect(countFor('ovs-scoped-only', GLOBAL_TASK_MODE_MSG.BRAIN_STATE)).toBe(0);
+      expect(countFor('mixed-scoped', GLOBAL_TASK_MODE_MSG.BRAIN_STATE)).toBe(1);
+      expect(countFor('mixed-full-view', GLOBAL_TASK_MODE_MSG.BRAIN_STATE)).toBe(1);
+
+      expect(countFor('owner-1', GLOBAL_TASK_MODE_MSG.ASK_ANSWER_RESOLVED)).toBe(1);
+      expect(countFor('srv-share-user', GLOBAL_TASK_MODE_MSG.ASK_ANSWER_RESOLVED)).toBe(1);
+      expect(countFor('ovs-scoped-only', GLOBAL_TASK_MODE_MSG.ASK_ANSWER_RESOLVED)).toBe(0);
+      expect(countFor('mixed-scoped', GLOBAL_TASK_MODE_MSG.ASK_ANSWER_RESOLVED)).toBe(1);
+      expect(countFor('mixed-full-view', GLOBAL_TASK_MODE_MSG.ASK_ANSWER_RESOLVED)).toBe(1);
+
+      // 2) Session B (oversight-only for ovs-scoped-only, mixed-scoped, and mixed-full-view)
+      reset();
+      await hub.notifyBrainState(db, { serverId: 'srv-live-mix', sessionName: 'deck_projB_brain', state: 'idle', ts: now + 1 });
+      await hub.notifyAskAnswerResolved(db, {
+        serverId: 'srv-live-mix',
+        item: { sessionName: 'deck_projB_brain', toolUseId: 'tu-b', eventId: 'ev-b', disposition: 'answered', resolvedAt: now + 1 },
+      });
+
+      expect(countFor('owner-1', GLOBAL_TASK_MODE_MSG.BRAIN_STATE)).toBe(1);
+      expect(countFor('srv-share-user', GLOBAL_TASK_MODE_MSG.BRAIN_STATE)).toBe(1);
+      expect(countFor('ovs-scoped-only', GLOBAL_TASK_MODE_MSG.BRAIN_STATE)).toBe(0);
+      expect(countFor('mixed-scoped', GLOBAL_TASK_MODE_MSG.BRAIN_STATE)).toBe(0);
+      expect(countFor('mixed-full-view', GLOBAL_TASK_MODE_MSG.BRAIN_STATE)).toBe(0);
+
+      expect(countFor('owner-1', GLOBAL_TASK_MODE_MSG.ASK_ANSWER_RESOLVED)).toBe(1);
+      expect(countFor('srv-share-user', GLOBAL_TASK_MODE_MSG.ASK_ANSWER_RESOLVED)).toBe(1);
+      expect(countFor('ovs-scoped-only', GLOBAL_TASK_MODE_MSG.ASK_ANSWER_RESOLVED)).toBe(0);
+      expect(countFor('mixed-scoped', GLOBAL_TASK_MODE_MSG.ASK_ANSWER_RESOLVED)).toBe(0);
+      expect(countFor('mixed-full-view', GLOBAL_TASK_MODE_MSG.ASK_ANSWER_RESOLVED)).toBe(0);
+    } finally {
+      __setLoadedEnterpriseServerPluginForTests(null);
+      await hub.stop();
+    }
+  });
 });

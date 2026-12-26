@@ -2519,4 +2519,106 @@ describe('task mode open-state persistence', () => {
     expect(state.servers[0]?.groupId).toBeUndefined();
     store.stop();
   });
+
+  it('applies BRAIN_STATE only to directly shared sessions on mixed direct + oversight servers', async () => {
+    const now = Date.now();
+    const snapPayload = {
+      ts: now,
+      servers: [
+        {
+          id: 'srv-mix',
+          name: 'Mixed Scoped',
+          online: true,
+          scope: 'sessions' as const,
+          accessScope: 'session_share' as const,
+          shareRole: 'participant' as const,
+          hasDirectShare: true,
+          hasOrgOversight: true,
+          directSharedBrainSessions: ['deck_dir_a'],
+          allowedBrainSessions: ['deck_dir_a', 'deck_ovs_b'],
+          sessionRoles: { deck_dir_a: 'participant' as const, deck_ovs_b: 'viewer' as const },
+        },
+        {
+          id: 'srv-fv',
+          name: 'Full Oversight + Viewer',
+          online: true,
+          scope: 'full' as const,
+          accessScope: 'org_oversight' as const,
+          shareRole: 'viewer' as const,
+          hasDirectShare: true,
+          hasOrgOversight: true,
+          directSharedBrainSessions: ['deck_view_a'],
+        },
+      ],
+      brains: [
+        makeBrain({
+          serverId: 'srv-mix', serverName: 'Mixed Scoped', serverOnline: true,
+          sessionName: 'deck_dir_a', projectName: 'a', label: 'A', state: 'running',
+          accessScope: 'session_share', shareRole: 'participant',
+        }),
+        makeBrain({
+          serverId: 'srv-mix', serverName: 'Mixed Scoped', serverOnline: true,
+          sessionName: 'deck_ovs_b', projectName: 'b', label: 'B', state: 'running',
+          accessScope: 'session_share', shareRole: 'viewer',
+        }),
+        makeBrain({
+          serverId: 'srv-fv', serverName: 'Full Oversight + Viewer', serverOnline: true,
+          sessionName: 'deck_view_a', projectName: 'va', label: 'VA', state: 'running',
+          accessScope: 'org_oversight', shareRole: 'viewer',
+        }),
+        makeBrain({
+          serverId: 'srv-fv', serverName: 'Full Oversight + Viewer', serverOnline: true,
+          sessionName: 'deck_ovs_sib', projectName: 'vs', label: 'VS', state: 'running',
+          accessScope: 'org_oversight', shareRole: 'viewer',
+        }),
+      ],
+      tasks: [],
+      stats: null,
+    };
+
+    vi.stubGlobal('WebSocket', MockWebSocket as unknown as typeof WebSocket);
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith(GLOBAL_TASK_TICKET_PATH)) {
+        return new Response(JSON.stringify({ ticket: 'tok-ticket-mix-bs' }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response(JSON.stringify(snapPayload), { status: 200, headers: { 'content-type': 'application/json' } });
+    }));
+    configureApi('https://hub.example');
+    configureApiKey('tok-mix-bs');
+
+    const store = new GlobalTaskModeStore();
+    const release = store.acquire();
+    await new Promise((r) => setTimeout(r, 20));
+    const ws = MockWebSocket.instances[MockWebSocket.instances.length - 1]!;
+    ws.simulateOpen();
+    ws.simulateMessage({ type: GLOBAL_TASK_MODE_MSG.SNAPSHOT, ...snapPayload });
+    await vi.waitFor(() => expect(store.getState().brains).toHaveLength(4));
+
+    for (const [serverId, sessionName] of [
+      ['srv-mix', 'deck_dir_a'],
+      ['srv-mix', 'deck_ovs_b'],
+      ['srv-fv', 'deck_view_a'],
+      ['srv-fv', 'deck_ovs_sib'],
+    ] as const) {
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.BRAIN_STATE,
+        serverId,
+        sessionName,
+        state: 'idle',
+        ts: now + 100,
+      });
+    }
+
+    const byKey = new Map(store.getState().brains.map((b) => [`${b.serverId}:${b.sessionName}`, b.state]));
+    expect(byKey.get('srv-mix:deck_dir_a')).toBe('idle');
+    expect(byKey.get('srv-mix:deck_ovs_b')).toBe('running');
+    expect(byKey.get('srv-fv:deck_view_a')).toBe('idle');
+    expect(byKey.get('srv-fv:deck_ovs_sib')).toBe('running');
+
+    release();
+    store.stop();
+    clearApiKey();
+    vi.unstubAllGlobals();
+  });
 });

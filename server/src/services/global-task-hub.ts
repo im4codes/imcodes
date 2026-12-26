@@ -298,6 +298,12 @@ function isBrainSessionAllowed(entry: ClientServerAccessEntry | undefined, brain
   return Boolean(trimmed && entry.allowedBrainSessions?.has(trimmed));
 }
 
+function hasDirectSessionAccessForEntry(entry: ClientServerAccessEntry, sessionName: string): boolean {
+  if (entry.accessScope === 'owner' || entry.hasDirectServerShare) return true;
+  const trimmed = typeof sessionName === 'string' ? sessionName.trim() : '';
+  return Boolean(trimmed && entry.directSharedBrainSessions?.has(trimmed));
+}
+
 function isClientAccessEntryEqual(a: ClientServerAccessEntry, b: ClientServerAccessEntry): boolean {
   const d = diffClientAccessMaps(new Map([['_', a]]), new Map([['_', b]]));
   return !d.lost && !d.gained;
@@ -3522,7 +3528,7 @@ export class GlobalTaskHub {
     for (const rec of recipients) {
       // Org-oversight admins see task cards in Global Task Mode but never live
       // Aggregated Workbench brain presence unless they also hold a direct share.
-      if (rec.entry.accessScope === 'org_oversight' && !rec.entry.sessionRoles?.has(event.sessionName)) continue;
+      if (!hasDirectSessionAccessForEntry(rec.entry, event.sessionName)) continue;
       if (!this.canDeliverVerifiedRecipient(rec, event.serverId, true, event.sessionName)) continue;
       safeSendWs(rec.sub.ws, frame);
     }
@@ -3580,7 +3586,7 @@ export class GlobalTaskHub {
     const recipients = await this.collectAuthorizedRecipients(envelope.serverId, false);
     if (recipients.length === 0) return;
     for (const rec of recipients) {
-      if (rec.entry.accessScope === 'org_oversight' && !rec.entry.sessionRoles?.has(envelope.item.sessionName)) continue;
+      if (!hasDirectSessionAccessForEntry(rec.entry, envelope.item.sessionName)) continue;
       if (!this.canDeliverVerifiedRecipient(rec, envelope.serverId, true, envelope.item.sessionName)) continue;
       safeSendWs(rec.sub.ws, frame);
     }

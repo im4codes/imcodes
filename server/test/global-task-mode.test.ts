@@ -3586,7 +3586,7 @@ describe('global-task-mode server engine', () => {
       canDeliverVerifiedRecipient: (...args: unknown[]) => boolean;
     }, 'collectAuthorizedRecipients').mockResolvedValue([
       { sub: clients.get(ownerWs), entry: { scope: 'full', accessScope: 'owner', shareRole: 'owner' }, epochKey: '0', invalidationEpoch: 0, effectiveAclGeneration: 1, earliestExpiresAt: null },
-      { sub: clients.get(sharedWs), entry: { scope: 'sessions', accessScope: 'session_share', shareRole: 'participant', sessionRoles: new Map([['deck_pub_brain', 'participant']]) }, epochKey: '0', invalidationEpoch: 0, effectiveAclGeneration: 1, earliestExpiresAt: null },
+      { sub: clients.get(sharedWs), entry: { scope: 'sessions', accessScope: 'session_share', shareRole: 'participant', directSharedBrainSessions: new Set(['deck_pub_brain']), sessionRoles: new Map([['deck_pub_brain', 'participant']]) }, epochKey: '0', invalidationEpoch: 0, effectiveAclGeneration: 1, earliestExpiresAt: null },
       { sub: clients.get(oversightWs), entry: { scope: 'full', accessScope: 'org_oversight', shareRole: 'viewer' }, epochKey: '0', invalidationEpoch: 0, effectiveAclGeneration: 1, earliestExpiresAt: null },
     ]);
     const spyCanDeliver = vi.spyOn(hub as unknown as {
