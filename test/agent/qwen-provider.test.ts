@@ -492,55 +492,94 @@ describe('QwenProvider', () => {
   });
 
   it('uses --session-id on first send, streams cumulative deltas, then resumes with --resume', async () => {
-    const provider = new QwenProvider();
-    await provider.connect({});
-    await provider.createSession({
-      sessionKey: 'sess-1',
-      cwd: '/tmp/project',
-      description: 'Be concise',
-      agentId: 'qwen3-coder-plus',
-    });
+    const origPath = process.env.PATH;
+    process.env.PATH = '/nonexistent-qwen-dir';
+    try {
+      const provider = new QwenProvider();
+      await provider.connect({});
+      await provider.createSession({
+        sessionKey: 'sess-1',
+        cwd: '/tmp/project',
+        description: 'Be concise',
+        agentId: 'qwen3-coder-plus',
+      });
 
-    const deltas: string[] = [];
-    const completed: string[] = [];
-    provider.onDelta((_sid, delta) => deltas.push(delta.delta));
-    provider.onComplete((_sid, msg) => completed.push(String(msg.content)));
+      const deltas: string[] = [];
+      const completed: string[] = [];
+      provider.onDelta((_sid, delta) => deltas.push(delta.delta));
+      provider.onComplete((_sid, msg) => completed.push(String(msg.content)));
 
-    await provider.send('sess-1', 'hello');
-    const first = lastSpawn();
-    // file may be 'qwen' (Linux/Mac), wrapped via /bin/sh on Linux when qwen exists on PATH, or node.exe (Windows where qwen is a .cmd shim)
+      await provider.send('sess-1', 'hello');
+      const first = lastSpawn();
+      // file may be 'qwen' (Linux/Mac when absent from PATH) or node.exe (Windows where qwen is a .cmd shim)
+      expect(first.file === 'qwen' || /node(\.exe)?$/i.test(first.file)).toBe(true);
+      expect(first.cwd).toBe('/tmp/project');
+      expect(first.args).toContain('--session-id');
+      const firstSessionId = first.args[first.args.indexOf('--session-id') + 1];
+      expect(firstSessionId).toMatch(UUID_PATTERN);
+      expect(first.args).not.toContain('--resume');
+      expect(first.args).toContain('--append-system-prompt');
+      expect(first.args).toContain('Be concise');
+      expect(first.args).toContain('--model');
+      expect(first.args).toContain('qwen3-coder-plus');
+
+      first.child.stdout.write(`${JSON.stringify({ type: 'system', subtype: 'session_start', session_id: firstSessionId })}\n`);
+      first.child.stdout.write(`${JSON.stringify({ type: 'stream_event', event: { type: 'message_start', message: { id: 'msg-1' } } })}\n`);
+      first.child.stdout.write(`${JSON.stringify({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'Hel' } } })}\n`);
+      first.child.stdout.write(`${JSON.stringify({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'lo' } } })}\n`);
+      first.child.stdout.write(`${JSON.stringify({ type: 'assistant', message: { id: 'msg-1', content: [{ type: 'text', text: 'Hello' }] } })}\n`);
+      first.child.emit('close', 0, null);
+      await flushIO();
+
+      expect(deltas).toEqual(['Hel', 'Hello']);
+      expect(completed).toEqual(['Hello']);
+
+      await provider.send('sess-1', 'again');
+      const second = lastSpawn();
+      expect(second.args).toContain('--resume');
+      expect(second.args).toContain(firstSessionId);
+      expect(second.args).not.toContain('--session-id');
+    } finally {
+      if (origPath === undefined) delete process.env.PATH;
+      else process.env.PATH = origPath;
+    }
+  });
+
+  it('wraps exact resolved qwen executable from PATH with Linux pre-exec OOM protection', async () => {
+    const { chmodSync, mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
     const { unwrapExpectedLinuxOomSpawn } = await import('../helpers/linux-oom-assertions.js');
-    const unwrappedFirst = process.platform === 'linux' && first.file === '/bin/sh'
-      ? unwrapExpectedLinuxOomSpawn(first.file, first.args)
-      : { executable: first.file, args: first.args };
-    const firstExecBase = unwrappedFirst.executable.split(/[\\/]/).pop() ?? unwrappedFirst.executable;
-    expect(firstExecBase === 'qwen' || /node(\.exe)?$/i.test(unwrappedFirst.executable)).toBe(true);
-    expect(first.cwd).toBe('/tmp/project');
-    expect(unwrappedFirst.args).toContain('--session-id');
-    const firstSessionId = unwrappedFirst.args[unwrappedFirst.args.indexOf('--session-id') + 1];
-    expect(firstSessionId).toMatch(UUID_PATTERN);
-    expect(unwrappedFirst.args).not.toContain('--resume');
-    expect(unwrappedFirst.args).toContain('--append-system-prompt');
-    expect(unwrappedFirst.args).toContain('Be concise');
-    expect(unwrappedFirst.args).toContain('--model');
-    expect(unwrappedFirst.args).toContain('qwen3-coder-plus');
-
-    first.child.stdout.write(`${JSON.stringify({ type: 'system', subtype: 'session_start', session_id: firstSessionId })}\n`);
-    first.child.stdout.write(`${JSON.stringify({ type: 'stream_event', event: { type: 'message_start', message: { id: 'msg-1' } } })}\n`);
-    first.child.stdout.write(`${JSON.stringify({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'Hel' } } })}\n`);
-    first.child.stdout.write(`${JSON.stringify({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'lo' } } })}\n`);
-    first.child.stdout.write(`${JSON.stringify({ type: 'assistant', message: { id: 'msg-1', content: [{ type: 'text', text: 'Hello' }] } })}\n`);
-    first.child.emit('close', 0, null);
-    await flushIO();
-
-    expect(deltas).toEqual(['Hel', 'Hello']);
-    expect(completed).toEqual(['Hello']);
-
-    await provider.send('sess-1', 'again');
-    const second = lastSpawn();
-    expect(second.args).toContain('--resume');
-    expect(second.args).toContain(firstSessionId);
-    expect(second.args).not.toContain('--session-id');
+    const origPath = process.env.PATH;
+    const binDir = mkdtempSync(join(tmpdir(), 'imcodes-qwen-path-'));
+    const fixtureQwen = join(binDir, 'qwen');
+    writeFileSync(fixtureQwen, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    chmodSync(fixtureQwen, 0o755);
+    process.env.PATH = binDir;
+    try {
+      const provider = new QwenProvider();
+      await provider.connect({});
+      await provider.createSession({
+        sessionKey: 'sess-oom-qwen',
+        cwd: '/tmp/project',
+        agentId: 'qwen3-coder-plus',
+      });
+      await provider.send('sess-oom-qwen', 'hello wrapped');
+      const spawned = lastSpawn();
+      const unwrapped = unwrapExpectedLinuxOomSpawn(spawned.file, spawned.args);
+      if (process.platform === 'linux') {
+        expect(unwrapped.executable).toBe(fixtureQwen);
+      } else {
+        expect(unwrapped.executable === 'qwen' || /node(\.exe)?$/i.test(unwrapped.executable)).toBe(true);
+      }
+      expect(unwrapped.args).toContain('--session-id');
+      expect(unwrapped.args).toContain('--model');
+      expect(unwrapped.args).toContain('qwen3-coder-plus');
+    } finally {
+      if (origPath === undefined) delete process.env.PATH;
+      else process.env.PATH = origPath;
+      rmSync(binDir, { recursive: true, force: true });
+    }
   });
 
   it('turns an empty zero-exit qwen run into a recoverable terminal error when retry budget is exhausted', async () => {

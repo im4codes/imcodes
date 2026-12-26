@@ -9324,11 +9324,16 @@ describe('CodexSdkProvider normalChannel startup serialization', () => {
       });
       const lastCall = childProcessMock.spawn.mock.lastCall;
       const { unwrapExpectedLinuxOomSpawn } = await import('../helpers/linux-oom-assertions.js');
+      const { getCodexAppServerArgs } = await import('../../src/agent/providers/getDefaultCodexMcpArgs.js');
       const unwrapped = unwrapExpectedLinuxOomSpawn(
         String(lastCall?.[0] ?? ''),
         lastCall?.[1] as readonly string[] | undefined,
       );
       expect(unwrapped.executable).toBe(homeBin);
+      expect(unwrapped.args).toEqual(getCodexAppServerArgs());
+      const spawnOpts = lastCall?.[2] as { env?: Record<string, string | undefined> } | undefined;
+      expect(spawnOpts?.env?.CODEX_HOME).toBe('/tmp/codex-home-fallback-test');
+      expect(spawnOpts?.env?.PATH).toBe('/nonexistent-sparse-dir');
       await provider.disconnect();
     } finally {
       if (origHome === undefined) delete process.env.HOME; else process.env.HOME = origHome;
