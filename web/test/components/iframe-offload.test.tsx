@@ -3,8 +3,10 @@
  */
 import { cleanup, render, waitFor } from '@testing-library/preact';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { GLOBAL_TASK_MODE_MSG } from '@shared/global-task-mode.js';
 
 const mocks = vi.hoisted(() => ({
+  cloudDocSubHandlers: new Map<string, (ev: unknown) => void>(),
   createSafeHtmlPreviewDocument: vi.fn((content: string | null | undefined) => (
     typeof content === 'string'
       ? { status: 'ok' as const, srcDoc: `<html><body>${content}</body></html>` }
@@ -57,6 +59,19 @@ vi.mock('../../src/onlyoffice-preload.js', () => ({
   loadOnlyOfficeScript: (...args: unknown[]) => mocks.loadOnlyOfficeScript(...args),
 }));
 
+vi.mock('../../src/global-task-mode-store.js', () => ({
+  globalTaskModeStore: {
+    subscribeCloudDoc: vi.fn((docId: string, _meta: unknown, listener: (ev: unknown) => void) => {
+      mocks.cloudDocSubHandlers.set(docId, listener);
+      return () => {
+        if (mocks.cloudDocSubHandlers.get(docId) === listener) {
+          mocks.cloudDocSubHandlers.delete(docId);
+        }
+      };
+    }),
+  },
+}));
+
 vi.mock('docx-preview', () => ({
   renderAsync: (...args: unknown[]) => mocks.docxRenderAsync(...args as [ArrayBuffer, HTMLElement]),
 }));
@@ -85,6 +100,7 @@ function installResizeObserver(): void {
 describe('FloatingPanel minimize iframe offload & fast resume', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mocks.cloudDocSubHandlers.clear();
     installResizeObserver();
     mocks.loadOnlyOfficeScript.mockResolvedValue(undefined);
     mocks.openLocalTcpTunnel.mockResolvedValue({
@@ -868,6 +884,334 @@ describe('FloatingPanel minimize iframe offload & fast resume', () => {
     await waitFor(() => expect(submitSpy).toHaveBeenCalledTimes(2));
     expect(configFetches).toBe(4);
     expect(submittedTokens).toEqual(['expired-a', 'fresh-b']);
+  });
+
+  it('guards async offload callbacks against re-dirty mutations and completes on clean-before-failed-ack', async () => {
+    // Part A: ONLYOFFICE re-dirties while viewport capture is in flight -> stale snapshot must NOT destroy editor
+    const destroySpy = vi.fn();
+    let capturedEvents: {
+      onDocumentReady?: () => void;
+      onDocumentStateChange?: (evt: { data: boolean }) => void;
+    } | null = null;
+    class FakeDocEditor {
+      constructor(_id: string, cfg: Record<string, unknown>) {
+        capturedEvents = (cfg.events as typeof capturedEvents) ?? null;
+      }
+      destroyEditor = destroySpy;
+    }
+    (window as unknown as { DocsAPI: { DocEditor: typeof FakeDocEditor } }).DocsAPI = {
+      DocEditor: FakeDocEditor,
+    };
+
+    const ooPayload = {
+      enabled: true,
+      engine: 'onlyoffice' as const,
+      mode: 'edit' as const,
+      allowDownload: true,
+      publicUrl: 'https://docs.example.com/onlyoffice',
+      scriptUrl: 'https://docs.example.com/onlyoffice/web-apps/apps/api/documents/api.js',
+      fileUrl: 'https://docs.example.com/race.xlsx',
+      config: { document: { fileType: 'xlsx', title: 'Race.xlsx', key: 'oo-race-1' } },
+    };
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).includes('/onlyoffice/config')) {
+        return { ok: true, status: 200, text: async () => JSON.stringify(ooPayload), json: async () => ooPayload };
+      }
+      return { ok: false, status: 404, text: async () => '' };
+    }));
+
+    const { FloatingPanel } = await import('../../src/components/FloatingPanel.js');
+    const { default: OfficePreview } = await import('../../src/components/OfficePreview.js');
+
+    const renderOo = (minimized: boolean) => (
+      <FloatingPanel id="oo-race" title="Race.xlsx" onClose={() => {}} minimized={minimized}>
+        <OfficePreview
+          cloudDocId="cdoc_oo_race"
+          path="Race.xlsx"
+          mimeType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        />
+      </FloatingPanel>
+    );
+
+    const ooView = render(renderOo(false));
+    await waitFor(() => expect(capturedEvents).not.toBeNull());
+    capturedEvents!.onDocumentReady?.();
+
+    const slotRoot = ooView.getByTestId('office-preview-slot-active');
+    const pluginFrame = document.createElement('iframe');
+    const pluginPost = vi.fn();
+    const pluginWin = { postMessage: pluginPost } as unknown as Window;
+    Object.defineProperty(pluginFrame, 'contentWindow', { configurable: true, value: pluginWin });
+    slotRoot.appendChild(pluginFrame);
+    let channelToken = '';
+    let editorGen = 0;
+    pluginPost.mockImplementation((msg: { type?: string; channelToken?: string; editorGeneration?: number }) => {
+      if (msg?.type === 'oo_live_bind' && typeof msg.channelToken === 'string') {
+        channelToken = msg.channelToken;
+        editorGen = msg.editorGeneration ?? 0;
+      }
+    });
+    window.dispatchEvent(new MessageEvent('message', {
+      origin: window.location.origin,
+      source: pluginWin,
+      data: { type: 'oo_live_hello', documentKey: 'oo-race-1' },
+    }));
+    window.dispatchEvent(new MessageEvent('message', {
+      origin: window.location.origin,
+      source: pluginWin,
+      data: { type: 'oo_live_ready', channelToken, editorGeneration: editorGen, documentKey: 'oo-race-1' },
+    }));
+
+    // Minimize -> sends oo_live_capture_viewport; re-dirty BEFORE snapshot arrives
+    ooView.rerender(renderOo(true));
+    let capReqId = '';
+    await waitFor(() => {
+      const call = pluginPost.mock.calls.find(([msg]) => (
+        msg && typeof msg === 'object' && (msg as { type?: string }).type === 'oo_live_capture_viewport'
+      ));
+      expect(call).toBeTruthy();
+      capReqId = (call?.[0] as { requestId: string }).requestId;
+    });
+    capturedEvents!.onDocumentStateChange?.({ data: true });
+    window.dispatchEvent(new MessageEvent('message', {
+      origin: window.location.origin,
+      source: pluginWin,
+      data: {
+        type: 'oo_live_viewport_snapshot',
+        channelToken,
+        editorGeneration: editorGen,
+        requestId: capReqId,
+        snapshot: { sheetName: 'S1', zoomPercent: 110 },
+      },
+    }));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(destroySpy).not.toHaveBeenCalled();
+    expect(ooView.queryByTestId('onlyoffice-editor-holder')).not.toBeNull();
+    ooView.unmount();
+
+    // Part B & C: Collabora re-dirty during save ack (stays mounted) & clean-before-failed-ack (offloads)
+    const submitSpy = vi.spyOn(HTMLFormElement.prototype, 'submit').mockImplementation(() => {});
+    const postMessageSpy = vi.fn();
+    const collabPayload = {
+      enabled: true,
+      engine: 'collabora' as const,
+      role: 'editor',
+      allowDownload: true,
+      canManageShare: true,
+      isOwner: true,
+      mode: 'edit' as const,
+      publicUrl: 'https://im.example.com/collabora',
+      fileUrl: '/api/cloud-docs/onlyoffice/file/tok',
+      fileType: 'docx',
+      documentType: 'word',
+      editorSessionToken: 'sess-race-c1',
+      wopiSrc: 'https://im.example.com/api/wopi/files/cd_cdoc_race_c1',
+      wopiAccessToken: 'wopi-race-1',
+      wopiAccessTokenTtl: Date.now() + 3600_000,
+      collaboraUrl: 'https://im.example.com/collabora/browser/abc/cool.html?WOPISrc=https%3A%2F%2Fim.example.com%2Fapi%2Fwopi%2Ffiles%2Fcd_cdoc_race_c1',
+    };
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).includes('/onlyoffice/config')) {
+        return { ok: true, status: 200, text: async () => JSON.stringify(collabPayload), json: async () => collabPayload };
+      }
+      return { ok: false, status: 404, text: async () => '' };
+    }));
+    const lastOpId = (): string | null => {
+      for (let i = postMessageSpy.mock.calls.length - 1; i >= 0; i -= 1) {
+        const raw = postMessageSpy.mock.calls[i]?.[0];
+        if (typeof raw !== 'string') continue;
+        try {
+          const parsed = JSON.parse(raw) as { MessageId?: string; Values?: { ExtendedData?: string } };
+          if (parsed.MessageId === 'Action_Save' && parsed.Values?.ExtendedData) {
+            return parsed.Values.ExtendedData.match(/imcodesOpId=([^\s;&]+)/)?.[1] ?? null;
+          }
+        } catch { /* ignore */ }
+      }
+      return null;
+    };
+
+    const renderCollab = (minimized: boolean) => (
+      <FloatingPanel id="collab-race" title="Race.docx" onClose={() => {}} minimized={minimized}>
+        <OfficePreview
+          cloudDocId="cdoc_race_c1"
+          path="Race.docx"
+          mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        />
+      </FloatingPanel>
+    );
+
+    const collabView = render(renderCollab(false));
+    const iframe = await waitFor(() => collabView.getByTestId('collabora-wopi-iframe') as HTMLIFrameElement);
+    await waitFor(() => expect(submitSpy).toHaveBeenCalledTimes(1));
+    const fakeWin = { postMessage: postMessageSpy } as unknown as Window;
+    Object.defineProperty(iframe, 'contentWindow', { configurable: true, value: fakeWin });
+
+    window.dispatchEvent(new MessageEvent('message', {
+      origin: 'https://im.example.com',
+      source: fakeWin,
+      data: JSON.stringify({ MessageId: 'App_LoadingStatus', Values: { Status: 'Document_Loaded' } }),
+    }));
+    window.dispatchEvent(new MessageEvent('message', {
+      origin: 'https://im.example.com',
+      source: fakeWin,
+      data: JSON.stringify({ MessageId: 'Doc_ModifiedStatus', Values: { Modified: true } }),
+    }));
+
+    // Minimize -> save starts; re-dirty arrives before Action_Save_Resp(true) -> must NOT clear dirty or offload
+    collabView.rerender(renderCollab(true));
+    await waitFor(() => expect(lastOpId()).not.toBeNull());
+    const opA = lastOpId()!;
+    window.dispatchEvent(new MessageEvent('message', {
+      origin: 'https://im.example.com',
+      source: fakeWin,
+      data: JSON.stringify({ MessageId: 'Doc_ModifiedStatus', Values: { Modified: true } }),
+    }));
+    window.dispatchEvent(new MessageEvent('message', {
+      origin: 'https://im.example.com',
+      source: fakeWin,
+      data: JSON.stringify({ MessageId: 'Action_Save_Resp', Values: { success: true, ExtendedData: `imcodesOpId=${opA}` } }),
+    }));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(collabView.queryByTestId('collabora-wopi-iframe')).not.toBeNull();
+    expect(collabView.queryByTestId('office-preview-offloaded')).toBeNull();
+
+    // Reverse boundary: restore -> minimize -> save starts; newer Modified:false arrives BEFORE Action_Save_Resp(false)
+    collabView.rerender(renderCollab(false));
+    postMessageSpy.mockClear();
+    collabView.rerender(renderCollab(true));
+    await waitFor(() => expect(lastOpId()).not.toBeNull());
+    const opB = lastOpId()!;
+    window.dispatchEvent(new MessageEvent('message', {
+      origin: 'https://im.example.com',
+      source: fakeWin,
+      data: JSON.stringify({ MessageId: 'Doc_ModifiedStatus', Values: { Modified: false } }),
+    }));
+    window.dispatchEvent(new MessageEvent('message', {
+      origin: 'https://im.example.com',
+      source: fakeWin,
+      data: JSON.stringify({ MessageId: 'Action_Save_Resp', Values: { success: false, ExtendedData: `imcodesOpId=${opB}` } }),
+    }));
+    await waitFor(() => {
+      const cap = postMessageSpy.mock.calls.find(([msg]) => (
+        msg && typeof msg === 'object' && (msg as { type?: string }).type === 'imcodes_capture_viewport'
+      ));
+      expect(cap).toBeTruthy();
+      window.dispatchEvent(new MessageEvent('message', {
+        origin: 'https://im.example.com',
+        source: fakeWin,
+        data: {
+          type: 'imcodes_viewport_snapshot',
+          requestId: (cap?.[0] as { requestId: string }).requestId,
+          snapshot: { scrollTop: 0, scrollLeft: 0 },
+        },
+      }));
+    });
+    await waitFor(() => expect(collabView.queryByTestId('collabora-wopi-iframe')).toBeNull());
+    expect(collabView.getByTestId('office-preview-offloaded')).not.toBeNull();
+  });
+
+  it('refreshes ONLYOFFICE document key on restore after terminal docVersion save while reusing key on same-version save', async () => {
+    const createdKeys: string[] = [];
+    class FakeDocEditor {
+      constructor(_id: string, cfg: Record<string, unknown>) {
+        const doc = cfg.document as { key?: string } | undefined;
+        createdKeys.push(doc?.key ?? '');
+      }
+      destroyEditor = vi.fn();
+    }
+    (window as unknown as { DocsAPI: { DocEditor: typeof FakeDocEditor } }).DocsAPI = {
+      DocEditor: FakeDocEditor,
+    };
+
+    let configFetches = 0;
+    const makePayload = (key: string) => ({
+      enabled: true,
+      engine: 'onlyoffice' as const,
+      mode: 'edit' as const,
+      allowDownload: true,
+      publicUrl: 'https://docs.example.com/onlyoffice',
+      scriptUrl: 'https://docs.example.com/onlyoffice/web-apps/apps/api/documents/api.js',
+      fileUrl: 'https://docs.example.com/ver.docx',
+      editorSessionKey: key,
+      config: { document: { fileType: 'docx', title: 'Ver.docx', key } },
+    });
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/onlyoffice/config')) {
+        configFetches += 1;
+        const payload = makePayload(configFetches === 1 ? 'key-v1' : 'key-v2');
+        return { ok: true, status: 200, text: async () => JSON.stringify(payload), json: async () => payload };
+      }
+      if (url.includes('doc-state')) {
+        const body = { docVersion: configFetches === 1 ? 1 : 2, saveSeq: 0, contentSha256: 'sha-1' };
+        return { ok: true, status: 200, text: async () => JSON.stringify(body), json: async () => body };
+      }
+      return { ok: false, status: 404, text: async () => '' };
+    }));
+
+    const { FloatingPanel } = await import('../../src/components/FloatingPanel.js');
+    const { default: OfficePreview } = await import('../../src/components/OfficePreview.js');
+
+    const renderPanel = (minimized: boolean) => (
+      <FloatingPanel id="oo-ver" title="Ver.docx" onClose={() => {}} minimized={minimized}>
+        <OfficePreview
+          cloudDocId="cdoc_oo_ver"
+          path="Ver.docx"
+          mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        />
+      </FloatingPanel>
+    );
+
+    const view = render(renderPanel(false));
+    await waitFor(() => expect(createdKeys).toEqual(['key-v1']));
+    const listener = mocks.cloudDocSubHandlers.get('cdoc_oo_ver');
+    expect(listener).toBeDefined();
+
+    // Establish baseline docVersion=1 while mounted
+    listener!({
+      type: GLOBAL_TASK_MODE_MSG.DOC_SUBSCRIBE_ACK,
+      docId: 'cdoc_oo_ver',
+      docVersion: 1,
+      saveSeq: 0,
+    });
+    await waitFor(() => expect(mocks.cloudDocSubHandlers.has('cdoc_oo_ver')).toBe(true));
+
+    // Wait for initial state fetch to record configBaseDocVersionRef=1
+    await new Promise((r) => setTimeout(r, 20));
+
+    // 1. Minimize -> same-version forcesave (docVersion=1, saveSeq=1) from own key-v1 -> restore reuses key-v1 (0 refetch)
+    view.rerender(renderPanel(true));
+    await waitFor(() => expect(view.getByTestId('office-preview-offloaded')).not.toBeNull());
+    listener!({
+      type: GLOBAL_TASK_MODE_MSG.CLOUD_DOC_UPDATED,
+      docId: 'cdoc_oo_ver',
+      docVersion: 1,
+      saveSeq: 1,
+      contentSha256: 'sha-1b',
+      originEditorSessionKey: 'key-v1',
+    });
+    view.rerender(renderPanel(false));
+    await waitFor(() => expect(createdKeys).toEqual(['key-v1', 'key-v1']));
+    expect(configFetches).toBe(1);
+
+    // 2. Minimize -> terminal save (docVersion=2, saveSeq=1) with own originEditorSessionKey='key-v1' -> restore MUST refetch key-v2
+    view.rerender(renderPanel(true));
+    await waitFor(() => expect(view.getByTestId('office-preview-offloaded')).not.toBeNull());
+    listener!({
+      type: GLOBAL_TASK_MODE_MSG.CLOUD_DOC_UPDATED,
+      docId: 'cdoc_oo_ver',
+      docVersion: 2,
+      saveSeq: 1,
+      contentSha256: 'sha-1b',
+      originEditorSessionKey: 'key-v1',
+    });
+    view.rerender(renderPanel(false));
+    await waitFor(() => expect(createdKeys).toEqual(['key-v1', 'key-v1', 'key-v2']));
+    expect(configFetches).toBe(2);
   });
 
   it('offloads local DOCX fallback iframe on minimize and remounts cached srcDoc without re-parsing', async () => {
