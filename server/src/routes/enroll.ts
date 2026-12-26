@@ -10,8 +10,10 @@ import { invalidateMachineAdmissionCacheAndNotify } from '../share/machine-admis
 import { Hono, type Context } from 'hono';
 import {
   assertEnterpriseSchemaGuardInTx,
+  checkEnterpriseAccountBindingLimitInTx,
   getLoadedEnterpriseServerPlugin,
   isEnterpriseSchemaGuardHttpError,
+  withEnterpriseGuardedTransaction,
 } from '../enterprise-host.js';
 import { allowedServerOrigins, isAllowedServerUrl, isCanonicalServerOrigin } from '../security/server-url.js';
 import { controlledNodeInstallCommand, renderControlledNodeInstallScript } from '../services/controlled-node-install-command.js';
@@ -757,10 +759,10 @@ enrollRoutes.post('/v2/ticket', requireAuth({ allowBindOnlyKey: true }), async (
   let minted: { row: InsertedTicketRow; issuedTicket: string } | null = null;
   if (targetTeamId !== undefined) {
     let mintTxResult:
-      | { kind: 'denied'; status: 403 | 409 | 503; error: string }
+      | { kind: 'denied'; status: 400 | 403 | 404 | 409 | 503; error: string; reason?: string }
       | { kind: 'ok'; minted: { row: InsertedTicketRow; issuedTicket: string } | null };
     try {
-      mintTxResult = await (c.env.DB as Database).transaction(async (tx) => {
+      mintTxResult = await withEnterpriseGuardedTransaction(c.env.DB as Database, async (tx) => {
         const authz = await verifyTargetTeamAuthorizationInTx(tx, {
           teamId: targetTeamId,
           actorUserId: userId,
@@ -770,6 +772,19 @@ enrollRoutes.post('/v2/ticket', requireAuth({ allowBindOnlyKey: true }), async (
         });
         if (!authz.allowed) {
           return { kind: 'denied' as const, status: authz.status, error: authz.error };
+        }
+        const limitDecision = await checkEnterpriseAccountBindingLimitInTx(tx, {
+          userId,
+          nodeRole: NODE_ROLE.CONTROLLED,
+          source: 'enroll_ticket',
+        });
+        if (!limitDecision.allowed) {
+          return {
+            kind: 'denied' as const,
+            status: limitDecision.status,
+            error: limitDecision.error,
+            ...(limitDecision.reason ? { reason: limitDecision.reason } : {}),
+          };
         }
         // Hold FOR SHARE on the singleton rollout row through INSERT commit so a concurrent
         // disable+revoke rollback serializes with this transaction and never misses in-flight mints.
@@ -788,7 +803,47 @@ enrollRoutes.post('/v2/ticket', requireAuth({ allowBindOnlyKey: true }), async (
       throw err;
     }
     if (mintTxResult.kind === 'denied') {
-      return c.json({ error: mintTxResult.error }, mintTxResult.status);
+      return c.json(
+        { error: mintTxResult.error, ...(mintTxResult.reason ? { reason: mintTxResult.reason } : {}) },
+        mintTxResult.status,
+      );
+    }
+    minted = mintTxResult.minted;
+  } else if (getLoadedEnterpriseServerPlugin()?.checkAccountBindingLimitInTx) {
+    let mintTxResult:
+      | { kind: 'denied'; status: 400 | 403 | 404 | 409; error: string; reason?: string }
+      | { kind: 'ok'; minted: { row: InsertedTicketRow; issuedTicket: string } | null };
+    try {
+      mintTxResult = await withEnterpriseGuardedTransaction(c.env.DB as Database, async (tx) => {
+        const limitDecision = await checkEnterpriseAccountBindingLimitInTx(tx, {
+          userId,
+          nodeRole: NODE_ROLE.CONTROLLED,
+          source: 'enroll_ticket',
+        });
+        if (!limitDecision.allowed) {
+          return {
+            kind: 'denied' as const,
+            status: limitDecision.status,
+            error: limitDecision.error,
+            ...(limitDecision.reason ? { reason: limitDecision.reason } : {}),
+          };
+        }
+        const mintedInTx = await mintTicketRow(tx);
+        return { kind: 'ok' as const, minted: mintedInTx };
+      });
+    } catch (err) {
+      if (err instanceof TicketMintFailedError) {
+        return c.json({ error: 'ticket_mint_failed' }, 500);
+      }
+      const guardErr = isEnterpriseSchemaGuardHttpError(err);
+      if (guardErr) return c.json({ error: guardErr.code }, guardErr.status);
+      throw err;
+    }
+    if (mintTxResult.kind === 'denied') {
+      return c.json(
+        { error: mintTxResult.error, ...(mintTxResult.reason ? { reason: mintTxResult.reason } : {}) },
+        mintTxResult.status,
+      );
     }
     minted = mintTxResult.minted;
   } else {
@@ -3093,6 +3148,7 @@ type RedeemResult =
   | { kind: 'created'; serverId: string; ticketId: string; userId: string; nodeId: string; displayName: string }
   | { kind: 'idempotent'; serverId: string; ticketId: string; userId: string; nodeId: string; refName?: string; displayName: string }
   | { kind: 'mismatch'; ticketId?: string }
+  | { kind: 'policy_denied'; status: 400 | 403 | 404 | 409; error: string; reason?: string }
   | { kind: 'denied' };
 
 enrollRoutes.post('/v2/redeem', async (c) => {
@@ -3114,7 +3170,7 @@ enrollRoutes.post('/v2/redeem', async (c) => {
   const now = Date.now();
   let result: RedeemResult;
   try {
-    result = await c.env.DB.transaction(async (tx) => {
+    result = await withEnterpriseGuardedTransaction(c.env.DB, async (tx) => {
       // Read target_team_id + owner before locking enrollments_v2 so we can acquire
       // locks in canonical order (teams -> team_members -> controlled_node_enrollments_v2),
       // avoiding AB-BA deadlocks with team delete / role change and serializing membership.
@@ -3266,6 +3322,19 @@ enrollRoutes.post('/v2/redeem', async (c) => {
       // install that already produced a node returns that same node and grants
       // nothing new, so it must keep working. Creating a NEW node is the act
       // that needs current authority.
+      const limitDecision = await checkEnterpriseAccountBindingLimitInTx(tx, {
+        userId: row.owner_user_id,
+        nodeRole: NODE_ROLE.CONTROLLED,
+        source: 'enroll_redeem',
+      });
+      if (!limitDecision.allowed) {
+        return {
+          kind: 'policy_denied' as const,
+          status: limitDecision.status,
+          error: limitDecision.error,
+          ...(limitDecision.reason ? { reason: limitDecision.reason } : {}),
+        };
+      }
       const serverId = randomHex(16);
       const { nodeId, displayName } = await insertControlledServer(
         tx, serverId, row.owner_user_id, nodeTokenHash, hostname, os, arch,
@@ -3341,11 +3410,19 @@ enrollRoutes.post('/v2/redeem', async (c) => {
       };
     });
   } catch (err) {
+    const guardErr = isEnterpriseSchemaGuardHttpError(err);
+    if (guardErr) return c.json({ error: guardErr.code }, guardErr.status);
     logger.error({ err }, 'controlled node v2 redeem failed');
     return c.json({ error: 'redeem_failed' }, 500);
   }
 
   const ip = (c.get('clientIp' as never) as string) ?? 'unknown';
+  if (result.kind === 'policy_denied') {
+    return c.json(
+      { error: result.error, ...(result.reason ? { reason: result.reason } : {}) },
+      result.status,
+    );
+  }
   if (result.kind === 'denied') return c.json({ error: 'redeem_failed' }, 401);
   if (result.kind === 'mismatch') {
     // A real, already-claimed credential with a different installation identity
@@ -3460,11 +3537,12 @@ enrollRoutes.post('/v2/direct', requireAuth({ refuseDaemonCredential: true, refu
   type DirectEnrollResult =
     | { kind: 'created' | 'idempotent'; serverId: string; nodeId: string; displayName: string; hostServerId: string | null }
     | { kind: 'forbidden_host' }
+    | { kind: 'policy_denied'; status: 400 | 403 | 404 | 409; error: string; reason?: string }
     | { kind: 'conflict'; error: string };
 
   let result: DirectEnrollResult;
   try {
-    result = await c.env.DB.transaction(async (tx): Promise<DirectEnrollResult> => {
+    result = await withEnterpriseGuardedTransaction(c.env.DB, async (tx): Promise<DirectEnrollResult> => {
       // Serialize concurrent direct enrollments for the same token hash (even across users or before a row exists).
       await tx.queryOne(
         'SELECT pg_advisory_xact_lock(hashtextextended($1, 0)) AS locked',
@@ -3539,6 +3617,20 @@ enrollRoutes.post('/v2/direct', requireAuth({ refuseDaemonCredential: true, refu
         return { kind: 'forbidden_host' };
       }
 
+      const limitDecision = await checkEnterpriseAccountBindingLimitInTx(tx, {
+        userId,
+        nodeRole: NODE_ROLE.CONTROLLED,
+        source: 'enroll_direct',
+      });
+      if (!limitDecision.allowed) {
+        return {
+          kind: 'policy_denied',
+          status: limitDecision.status,
+          error: limitDecision.error,
+          ...(limitDecision.reason ? { reason: limitDecision.reason } : {}),
+        };
+      }
+
       const serverId = randomHex(16);
       if (hostServerId) {
         await tx.execute(
@@ -3574,10 +3666,18 @@ enrollRoutes.post('/v2/direct', requireAuth({ refuseDaemonCredential: true, refu
       };
     });
   } catch (err) {
+    const guardErr = isEnterpriseSchemaGuardHttpError(err);
+    if (guardErr) return c.json({ error: guardErr.code }, guardErr.status);
     logger.error({ err, userId }, 'direct controlled-node enrollment failed');
     return c.json({ error: 'enroll_failed' }, 500);
   }
 
+  if (result.kind === 'policy_denied') {
+    return c.json(
+      { error: result.error, ...(result.reason ? { reason: result.reason } : {}) },
+      result.status,
+    );
+  }
   if (result.kind === 'forbidden_host') {
     return c.json({ error: 'host_server_not_owned' }, 403);
   }

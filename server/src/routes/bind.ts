@@ -1,7 +1,13 @@
 import { Hono } from 'hono';
 import type { Env } from '../env.js';
 import { randomHex, sha256Hex, signJwt } from '../security/crypto.js';
-import { createServer, getServerById, updateServerToken, withTransaction } from '../db/queries.js';
+import { createServer, getServerById, updateServerToken } from '../db/queries.js';
+import {
+  checkEnterpriseAccountBindingLimitInTx,
+  getLoadedEnterpriseServerPlugin,
+  isEnterpriseSchemaGuardHttpError,
+  withEnterpriseGuardedTransaction,
+} from '../enterprise-host.js';
 import { logAudit } from '../security/audit.js';
 import { scheduleDeviceBindNotification } from '../services/device-bind-notification.js';
 import { requireAuth } from '../security/authorization.js';
@@ -57,17 +63,56 @@ bindRoutes.post('/confirm', async (c) => {
   const tokenHash = sha256Hex(rawToken);
   const serverId = randomHex(16);
 
-  const pending = await withTransaction(c.env.DB, async (tx) => {
-    const row = await tx.queryOne<{ code: string; user_id: string; server_name: string }>(
-      `DELETE FROM pending_binds WHERE code = $1 AND expires_at > $2 AND ${activeUserExistsSql('user_id')} RETURNING code, user_id, server_name`,
-      [code, Date.now()],
-    );
-    if (!row) return null;
-    await createServer(tx, serverId, row.user_id, row.server_name, tokenHash);
-    return row;
-  });
+  const hasLimitHook = Boolean(getLoadedEnterpriseServerPlugin()?.checkAccountBindingLimitInTx);
+  let confirmResult:
+    | { kind: 'ok'; row: { code: string; user_id: string; server_name: string } }
+    | { kind: 'invalid' }
+    | { kind: 'denied'; status: 400 | 403 | 404 | 409; error: string; reason?: string };
+  try {
+    confirmResult = await withEnterpriseGuardedTransaction(c.env.DB, async (tx) => {
+      const now = Date.now();
+      if (hasLimitHook) {
+        const candidate = await tx.queryOne<{ code: string; user_id: string; server_name: string }>(
+          `SELECT code, user_id, server_name FROM pending_binds WHERE code = $1 AND expires_at > $2 AND ${activeUserExistsSql('user_id')} FOR UPDATE`,
+          [code, now],
+        );
+        if (!candidate) return { kind: 'invalid' as const };
+        const limitDecision = await checkEnterpriseAccountBindingLimitInTx(tx, {
+          userId: candidate.user_id,
+          nodeRole: NODE_ROLE.FULL,
+          source: 'bind_confirm',
+        });
+        if (!limitDecision.allowed) {
+          return {
+            kind: 'denied' as const,
+            status: limitDecision.status,
+            error: limitDecision.error,
+            ...(limitDecision.reason ? { reason: limitDecision.reason } : {}),
+          };
+        }
+      }
+      const row = await tx.queryOne<{ code: string; user_id: string; server_name: string }>(
+        `DELETE FROM pending_binds WHERE code = $1 AND expires_at > $2 AND ${activeUserExistsSql('user_id')} RETURNING code, user_id, server_name`,
+        [code, now],
+      );
+      if (!row) return { kind: 'invalid' as const };
+      await createServer(tx, serverId, row.user_id, row.server_name, tokenHash);
+      return { kind: 'ok' as const, row };
+    });
+  } catch (err) {
+    const guardErr = isEnterpriseSchemaGuardHttpError(err);
+    if (guardErr) return c.json({ error: guardErr.code }, guardErr.status);
+    throw err;
+  }
 
-  if (!pending) return c.json({ error: 'invalid_code' }, 404);
+  if (confirmResult.kind === 'denied') {
+    return c.json(
+      { error: confirmResult.error, ...(confirmResult.reason ? { reason: confirmResult.reason } : {}) },
+      confirmResult.status,
+    );
+  }
+  if (confirmResult.kind === 'invalid') return c.json({ error: 'invalid_code' }, 404);
+  const pending = confirmResult.row;
 
   await logAudit({ userId: pending.user_id, action: 'bind.confirm', ip, details: { serverId } }, c.env.DB);
   scheduleDeviceBindNotification(c.env.DB, c.env, {
@@ -149,7 +194,38 @@ bindRoutes.post('/direct', requireAuth({ refuseDaemonCredential: true, refuseCom
   const tokenHash = sha256Hex(rawToken);
   const serverId = randomHex(16);
 
-  await createServer(c.env.DB, serverId, userId, serverName, tokenHash, keyId);
+  let directResult:
+    | { kind: 'ok' }
+    | { kind: 'denied'; status: 400 | 403 | 404 | 409; error: string; reason?: string };
+  try {
+    directResult = await withEnterpriseGuardedTransaction(c.env.DB, async (tx) => {
+      const limitDecision = await checkEnterpriseAccountBindingLimitInTx(tx, {
+        userId,
+        nodeRole: NODE_ROLE.FULL,
+        source: 'bind_direct',
+      });
+      if (!limitDecision.allowed) {
+        return {
+          kind: 'denied' as const,
+          status: limitDecision.status,
+          error: limitDecision.error,
+          ...(limitDecision.reason ? { reason: limitDecision.reason } : {}),
+        };
+      }
+      await createServer(tx, serverId, userId, serverName, tokenHash, keyId);
+      return { kind: 'ok' as const };
+    });
+  } catch (err) {
+    const guardErr = isEnterpriseSchemaGuardHttpError(err);
+    if (guardErr) return c.json({ error: guardErr.code }, guardErr.status);
+    throw err;
+  }
+  if (directResult.kind === 'denied') {
+    return c.json(
+      { error: directResult.error, ...(directResult.reason ? { reason: directResult.reason } : {}) },
+      directResult.status,
+    );
+  }
 
   const ip = c.get('clientIp' as never) as string ?? 'unknown';
   await logAudit({ userId, action: 'bind.direct', ip, details: { serverId } }, c.env.DB);

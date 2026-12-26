@@ -11,8 +11,10 @@ import type {
   ClusterPubSubBus,
   CreateEnterprisePlugin,
   DistributedRateLimiter,
+  EnterpriseAccountBindingLimitContext,
   EnterpriseIceRelayLifecycleEvent,
   EnterpriseIceServerAuthorityContext,
+  EnterprisePolicyDecision,
   EnterpriseServerPlugin,
   EphemeralTokenStore,
   PresenceRouteStore,
@@ -85,6 +87,19 @@ let enterpriseDrainRequested = false;
 
 export function getLoadedEnterpriseServerPlugin(): EnterpriseServerPlugin | null {
   return loadedEnterprisePlugin;
+}
+
+export async function checkEnterpriseAccountBindingLimitInTx(
+  tx: Database,
+  ctx: EnterpriseAccountBindingLimitContext,
+): Promise<EnterprisePolicyDecision> {
+  const plugin = loadedEnterprisePlugin;
+  const hook = plugin?.checkAccountBindingLimitInTx;
+  if (!plugin || !hook) {
+    return { allowed: true };
+  }
+  await assertEnterpriseSchemaGuardInTx(tx, plugin);
+  return hook(tx, ctx);
 }
 
 export function __setLoadedEnterpriseServerPluginForTests(plugin: EnterpriseServerPlugin | null): void {

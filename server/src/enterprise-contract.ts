@@ -23,7 +23,22 @@ import type {
 } from '../../shared/enterprise-delegation.js';
 import type { ContextModelConfig } from '../../shared/context-types.js';
 import type { CompanionAccountInfo, CompanionAccountSource } from '../../shared/multi-account.js';
+import type { NodeRole } from '../../shared/remote-exec.js';
 import type { TurnIceServerAuthority } from './ws/turn-credentials.js';
+
+export type EnterpriseAccountBindingSource =
+  | 'enroll_ticket'
+  | 'enroll_redeem'
+  | 'enroll_direct'
+  | 'qr_claim'
+  | 'bind_confirm'
+  | 'bind_direct';
+
+export interface EnterpriseAccountBindingLimitContext {
+  userId: string;
+  nodeRole: NodeRole;
+  source: EnterpriseAccountBindingSource;
+}
 
 export type EnterpriseIceAuthorityPurpose = 'remote_desktop' | 'direct_file' | 'port_forward';
 
@@ -607,6 +622,10 @@ export interface EnterpriseServerPlugin {
   authorizeServerShareInTx?: (
     tx: Database,
     ctx: EnterpriseServerShareAuthContext,
+  ) => Promise<EnterprisePolicyDecision>;
+  checkAccountBindingLimitInTx?: (
+    tx: Database,
+    ctx: EnterpriseAccountBindingLimitContext,
   ) => Promise<EnterprisePolicyDecision>;
   authorizeVoiceServerShare?: (
     db: Database,
