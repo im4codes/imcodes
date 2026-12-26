@@ -6721,4 +6721,275 @@ describe('GlobalTaskModeView', () => {
 
     view.unmount();
   });
+
+  it('unmutes only pre-muted servers inside initialGroupId subtree once and preserves other mutes and subsequent manual mute', async () => {
+    const { GlobalTaskModeView } = await import('../../src/components/GlobalTaskModeView.js');
+    globalTaskModeStore.setMutedServerIds(['srv-pay', 'srv-other-muted']);
+    const now = Date.now();
+    const view = render(
+      <GlobalTaskModeView
+        onExit={vi.fn()}
+        onJumpToSession={vi.fn()}
+        initialGroupId="grp-pay"
+      />,
+    );
+
+    await waitFor(() => expect(MockWebSocket.instances.length).toBe(1));
+    const ws = MockWebSocket.instances[0]!;
+    await act(async () => {
+      ws.simulateOpen();
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+        ts: now,
+        servers: [
+          {
+            id: 'srv-pay',
+            name: 'Pay Host',
+            online: true,
+            accessScope: 'org_oversight',
+            shareRole: 'viewer',
+            hasOrgOversight: true,
+            groupId: 'grp-pay',
+            groupName: 'Payments',
+            groupAncestors: [{ id: 'grp-co', name: 'Company' }, { id: 'grp-rnd', name: 'R&D' }],
+          },
+          {
+            id: 'srv-other-muted',
+            name: 'Other Host',
+            online: true,
+            groupId: 'grp-other',
+            groupName: 'Other',
+          },
+        ],
+        brains: [],
+        tasks: [],
+        appliedFilter: { mutedServerIds: ['srv-pay', 'srv-other-muted'], mutedProjectKeys: [] },
+      });
+    });
+
+    // Only srv-pay is unmuted; srv-other-muted remains muted and SET_FILTER refreshes the subscription
+    await waitFor(() => {
+      expect(JSON.parse(localStorage.getItem(GLOBAL_TASK_MUTED_SERVERS_STORAGE_KEY)!)).toEqual(['srv-other-muted']);
+    });
+    expect(ws.sent.map((raw) => JSON.parse(raw))).toContainEqual({
+      type: GLOBAL_TASK_MODE_MSG.SET_FILTER,
+      mutedServerIds: ['srv-other-muted'],
+    });
+
+    // Server sends refreshed snapshot with grp-pay task -> immediately visible
+    await act(async () => {
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+        ts: now + 100,
+        servers: [
+          {
+            id: 'srv-pay',
+            name: 'Pay Host',
+            online: true,
+            accessScope: 'org_oversight',
+            shareRole: 'viewer',
+            hasOrgOversight: true,
+            groupId: 'grp-pay',
+            groupName: 'Payments',
+            groupAncestors: [{ id: 'grp-co', name: 'Company' }, { id: 'grp-rnd', name: 'R&D' }],
+          },
+          {
+            id: 'srv-other-muted',
+            name: 'Other Host',
+            online: true,
+            groupId: 'grp-other',
+            groupName: 'Other',
+          },
+        ],
+        brains: [],
+        tasks: [
+          {
+            serverId: 'srv-pay',
+            serverName: 'Pay Host',
+            serverOnline: true,
+            projectName: 'pay',
+            brainSession: 'deck_pay_brain',
+            brainLabel: 'Pay Brain',
+            taskId: 'tsk_pay_visible',
+            title: 'Deep group visible task',
+            status: 'working',
+            flags: [],
+            round: 0,
+            checklist: { total: 0, implemented: 0, audited: 0 },
+            createdAt: now - 1000,
+            updatedAt: now,
+            isTerminal: false,
+            needsAttention: false,
+            accessScope: 'org_oversight',
+            shareRole: 'viewer',
+            groupId: 'grp-pay',
+            groupName: 'Payments',
+          },
+        ],
+        appliedFilter: { mutedServerIds: ['srv-other-muted'], mutedProjectKeys: [] },
+      });
+    });
+    expect(screen.getByTestId('task-mode-card-tsk_pay_visible')).toBeTruthy();
+
+    // Subsequent manual mute MUST stay muted (one-time unmute never re-triggers)
+    fireEvent.click(screen.getByTestId('task-mode-server-filter-btn'));
+    fireEvent.click(screen.getByTestId('task-mode-server-toggle-srv-pay'));
+    expect(screen.queryByTestId('task-mode-card-tsk_pay_visible')).toBeNull();
+    expect(JSON.parse(localStorage.getItem(GLOBAL_TASK_MUTED_SERVERS_STORAGE_KEY)!)).toEqual([
+      'srv-other-muted',
+      'srv-pay',
+    ]);
+
+    view.unmount();
+  });
+
+  it('uses per-session share provenance for Mine tab and Open session on mixed direct + oversight servers', async () => {
+    const { GlobalTaskModeView } = await import('../../src/components/GlobalTaskModeView.js');
+    const now = Date.now();
+    const view = render(
+      <GlobalTaskModeView
+        onExit={vi.fn()}
+        onJumpToSession={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => expect(MockWebSocket.instances.length).toBe(1));
+    const ws = MockWebSocket.instances[0]!;
+    await act(async () => {
+      ws.simulateOpen();
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+        ts: now,
+        servers: [
+          {
+            id: 'srv-mixed-scoped',
+            name: 'Mixed Scoped',
+            online: true,
+            scope: 'sessions',
+            accessScope: 'session_share',
+            shareRole: 'participant',
+            hasDirectShare: true,
+            hasOrgOversight: true,
+            directSharedBrainSessions: ['deck_direct_a'],
+            allowedBrainSessions: ['deck_direct_a', 'deck_oversight_b'],
+            sessionRoles: { deck_direct_a: 'participant', deck_oversight_b: 'viewer' },
+            groupId: 'grp-mix',
+            groupName: 'Mix Dept',
+          },
+          {
+            id: 'srv-mixed-full-view',
+            name: 'Mixed Full Viewer',
+            online: true,
+            scope: 'full',
+            accessScope: 'org_oversight',
+            shareRole: 'viewer',
+            hasDirectShare: true,
+            hasOrgOversight: true,
+            directSharedBrainSessions: ['deck_view_a'],
+            groupId: 'grp-mix',
+            groupName: 'Mix Dept',
+          },
+        ],
+        brains: [],
+        tasks: [
+          {
+            serverId: 'srv-mixed-scoped',
+            serverName: 'Mixed Scoped',
+            serverOnline: true,
+            projectName: 'dir-a',
+            brainSession: 'deck_direct_a',
+            brainLabel: 'Direct A',
+            taskId: 'tsk_dir_a',
+            title: 'Direct session A',
+            status: 'working',
+            flags: [],
+            round: 0,
+            checklist: { total: 0, implemented: 0, audited: 0 },
+            createdAt: now - 1000,
+            updatedAt: now,
+            isTerminal: false,
+            needsAttention: false,
+            accessScope: 'session_share',
+            shareRole: 'participant',
+          },
+          {
+            serverId: 'srv-mixed-scoped',
+            serverName: 'Mixed Scoped',
+            serverOnline: true,
+            projectName: 'ovs-b',
+            brainSession: 'deck_oversight_b',
+            brainLabel: 'Oversight B',
+            taskId: 'tsk_ovs_b',
+            title: 'Oversight session B',
+            status: 'working',
+            flags: [],
+            round: 0,
+            checklist: { total: 0, implemented: 0, audited: 0 },
+            createdAt: now - 1000,
+            updatedAt: now,
+            isTerminal: false,
+            needsAttention: false,
+            accessScope: 'session_share',
+            shareRole: 'viewer',
+          },
+          {
+            serverId: 'srv-mixed-full-view',
+            serverName: 'Mixed Full Viewer',
+            serverOnline: true,
+            projectName: 'view-a',
+            brainSession: 'deck_view_a',
+            brainLabel: 'Direct Viewer A',
+            taskId: 'tsk_view_a',
+            title: 'Direct viewer session A',
+            status: 'working',
+            flags: [],
+            round: 0,
+            checklist: { total: 0, implemented: 0, audited: 0 },
+            createdAt: now - 1000,
+            updatedAt: now,
+            isTerminal: false,
+            needsAttention: false,
+            accessScope: 'org_oversight',
+            shareRole: 'viewer',
+          },
+          {
+            serverId: 'srv-mixed-full-view',
+            serverName: 'Mixed Full Viewer',
+            serverOnline: true,
+            projectName: 'sib',
+            brainSession: 'deck_ovs_sib',
+            brainLabel: 'Oversight Sib',
+            taskId: 'tsk_ovs_sib',
+            title: 'Oversight sibling',
+            status: 'working',
+            flags: [],
+            round: 0,
+            checklist: { total: 0, implemented: 0, audited: 0 },
+            createdAt: now - 1000,
+            updatedAt: now,
+            isTerminal: false,
+            needsAttention: false,
+            accessScope: 'org_oversight',
+            shareRole: 'viewer',
+          },
+        ],
+        mutedServerIds: [],
+      });
+    });
+
+    // All tab: direct sessions show Open session; oversight-only sessions hide Open session even when server accessScope is session_share
+    expect(screen.getByTestId('task-mode-running-jump-tsk_dir_a')).toBeTruthy();
+    expect(screen.queryByTestId('task-mode-running-jump-tsk_ovs_b')).toBeNull();
+    expect(screen.getByTestId('task-mode-running-jump-tsk_view_a')).toBeTruthy();
+    expect(screen.queryByTestId('task-mode-running-jump-tsk_ovs_sib')).toBeNull();
+
+    // Mine tab: only direct-granted sessions appear (tsk_dir_a + tsk_view_a), NOT oversight-only sessions (tsk_ovs_b + tsk_ovs_sib)
+    fireEvent.click(screen.getByTestId('task-mode-group-tab-mine'));
+    expect(screen.getByTestId('task-mode-card-tsk_dir_a')).toBeTruthy();
+    expect(screen.getByTestId('task-mode-card-tsk_view_a')).toBeTruthy();
+    expect(screen.queryByTestId('task-mode-card-tsk_ovs_b')).toBeNull();
+    expect(screen.queryByTestId('task-mode-card-tsk_ovs_sib')).toBeNull();
+
+    view.unmount();
+  });
 });

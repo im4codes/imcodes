@@ -440,8 +440,11 @@ function buildSnapshotAclSignature(
       const overrideKeys = Object.keys(srv.sessionRoles).sort();
       sessionsDesc = overrideKeys.map((k) => `${k}:${srv.sessionRoles![k]}`).join(',');
     }
+    const directSharedDesc = Array.isArray(srv.directSharedBrainSessions)
+      ? [...srv.directSharedBrainSessions].sort().join(',')
+      : '';
     parts.push(
-      `${srv.id}|${scoped ? 'sessions' : 'full'}|${srv.accessScope ?? 'owner'}|${srv.shareRole ?? 'owner'}|${srv.hasDirectShare ? '1' : '0'}|${sessionsDesc}`,
+      `${srv.id}|${scoped ? 'sessions' : 'full'}|${srv.accessScope ?? 'owner'}|${srv.shareRole ?? 'owner'}|${srv.hasDirectShare ? '1' : '0'}|${srv.hasDirectServerShare ? '1' : '0'}|${srv.hasOrgOversight ? '1' : '0'}|${directSharedDesc}|${sessionsDesc}`,
     );
   }
   return parts.join('||');
@@ -1446,6 +1449,15 @@ export class GlobalTaskModeStore {
       ? this.state.mutedServerIds.filter((id) => id !== trimmed)
       : [...this.state.mutedServerIds, trimmed];
     this.setMutedServerIds(next);
+  }
+
+  unmuteServers(serverIds: readonly string[]): boolean {
+    const toUnmute = new Set(serverIds.map((id) => id.trim()).filter(Boolean));
+    if (toUnmute.size === 0) return false;
+    const next = this.state.mutedServerIds.filter((id) => !toUnmute.has(id));
+    if (next.length === this.state.mutedServerIds.length) return false;
+    this.setMutedServerIds(next);
+    return true;
   }
 
   setMutedProjectKeys(projectKeys: readonly string[]): void {

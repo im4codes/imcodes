@@ -2434,35 +2434,41 @@ describe('global-task-mode shared participant/viewer & enterprise plugin seam', 
     const snap = await listGlobalTaskSnapshotForUser(db, 'member-proj-part');
     const byId = new Map(snap.servers.map((s) => [s.id, s]));
 
-    // 1. Full org_oversight + participant session_share: keeps scope=full, accessScope=org_oversight, shareRole=viewer, per-session role, and sets hasDirectShare=true
+    // 1. Full org_oversight + participant session_share: keeps scope=full, accessScope=org_oversight, shareRole=viewer, per-session role, and sets hasDirectShare=true + provenance
     expect(byId.get('srv-mixed-part')).toMatchObject({
       id: 'srv-mixed-part',
       scope: 'full',
       accessScope: 'org_oversight',
       shareRole: 'viewer',
       hasDirectShare: true,
+      hasOrgOversight: true,
+      directSharedBrainSessions: ['deck_projA_brain'],
       sessionRoles: { deck_projA_brain: 'participant' },
     });
     expect(byId.get('srv-mixed-part')?.allowedBrainSessions).toBeUndefined();
 
-    // 2. Full org_oversight + equal-level viewer session_share: still preserves hasDirectShare=true without changing scope/shareRole
+    // 2. Full org_oversight + equal-level viewer session_share: preserves hasDirectShare=true and directSharedBrainSessions without changing scope/shareRole
     expect(byId.get('srv-mixed-view')).toMatchObject({
       id: 'srv-mixed-view',
       scope: 'full',
       accessScope: 'org_oversight',
       shareRole: 'viewer',
       hasDirectShare: true,
+      hasOrgOversight: true,
+      directSharedBrainSessions: ['deck_viewA_brain'],
     });
     expect(byId.get('srv-mixed-view')?.sessionRoles).toBeUndefined();
 
-    // 3. Pure org_oversight: hasDirectShare remains absent
+    // 3. Pure org_oversight: hasDirectShare remains absent, hasOrgOversight=true
     expect(byId.get('srv-org-only')).toMatchObject({
       id: 'srv-org-only',
       scope: 'full',
       accessScope: 'org_oversight',
       shareRole: 'viewer',
+      hasOrgOversight: true,
     });
     expect(byId.get('srv-org-only')?.hasDirectShare).toBeUndefined();
+    expect(byId.get('srv-org-only')?.directSharedBrainSessions).toBeUndefined();
 
     // Sibling project on srv-mixed-part MUST NOT be elevated to participant
     const tasksById = new Map(snap.tasks.map((t) => [t.taskId, t]));

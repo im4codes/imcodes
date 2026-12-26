@@ -6,6 +6,7 @@ import { parseAliasMarkers } from '@shared/alias-types.js';
 import {
   cleanGlobalTaskCardSummary,
   computeGlobalTaskCompletionStats,
+  hasDirectGlobalTaskSessionShare,
   isGlobalTaskServerSessionScoped,
   isNoAuditorSentinel,
   type GlobalTaskAccessScope,
@@ -1288,10 +1289,12 @@ export function GlobalTaskModeView({
     return init ? { groupId: init } : 'all';
   });
   const prevInitialGroupIdRef = useRef<string | null | undefined>(initialGroupId);
+  const pendingInitialGroupUnmuteRef = useRef<string | null>(initialGroupId?.trim() || null);
   useEffect(() => {
     if (prevInitialGroupIdRef.current !== initialGroupId) {
       prevInitialGroupIdRef.current = initialGroupId;
       const init = initialGroupId?.trim();
+      pendingInitialGroupUnmuteRef.current = init || null;
       setSelectedGroupScope(init ? { groupId: init } : 'all');
     }
   }, [initialGroupId]);
@@ -1752,18 +1755,35 @@ export function GlobalTaskModeView({
   const groupTree = useMemo(() => buildGlobalTaskGroupTree(sortedServers), [sortedServers]);
   const hasGroupHierarchy = serverGroups.some((group) => group.depth > 0);
   const hasMineServers = useMemo(
-    () => state.servers.some((s) => s.accessScope !== 'org_oversight' || Boolean(s.hasDirectShare)),
+    () => state.servers.some((s) => (
+      s.accessScope !== 'org_oversight'
+      || Boolean(s.hasDirectShare)
+      || Boolean(s.hasDirectServerShare)
+      || Boolean(s.directSharedBrainSessions?.length)
+    )),
     [state.servers],
   );
   const hasOversightServers = useMemo(
-    () => state.servers.some((s) => s.accessScope === 'org_oversight'),
+    () => state.servers.some((s) => s.accessScope === 'org_oversight' || Boolean(s.hasOrgOversight)),
     [state.servers],
   );
   const showMineGroupTab = hasMineServers && hasOversightServers;
   useEffect(() => {
+    const pendingGroupId = pendingInitialGroupUnmuteRef.current;
+    if (pendingGroupId && groupTree.nodes.has(pendingGroupId)) {
+      pendingInitialGroupUnmuteRef.current = null;
+      const node = groupTree.nodes.get(pendingGroupId)!;
+      const liveMuted = globalTaskModeStore.getState().mutedServerIds;
+      if (liveMuted.some((id) => node.subtreeServerIds.includes(id))) {
+        globalTaskModeStore.unmuteServers(node.subtreeServerIds);
+      }
+    }
     if (typeof selectedGroupScope === 'object') {
       const hasLoadedServers = state.servers.length > 0 || (state.snapshotSeq > 0 && !state.loading) || state.lastSyncedAt !== null;
       if (hasLoadedServers && !groupTree.nodes.has(selectedGroupScope.groupId)) {
+        if (pendingInitialGroupUnmuteRef.current === selectedGroupScope.groupId) {
+          pendingInitialGroupUnmuteRef.current = null;
+        }
         setSelectedGroupScope('all');
       }
     } else if (selectedGroupScope === 'mine') {
@@ -1937,17 +1957,14 @@ export function GlobalTaskModeView({
     const srv = serversById.get(row.serverId);
     const brain = brainsByKey.get(brainKey(row.serverId, row.brainSession));
     const effectiveScope = brain?.accessScope ?? row.accessScope ?? srv?.accessScope ?? 'owner';
-    if (effectiveScope !== 'org_oversight') return true;
-    return Boolean(srv?.hasDirectShare && srv.sessionRoles?.[row.brainSession]);
+    return hasDirectGlobalTaskSessionShare(srv, row.brainSession, effectiveScope);
   }, [brainsByKey, serversById]);
 
   const canOpenTaskSession = useCallback((task: GlobalTaskSummaryRow): boolean => {
     const serverMeta = serversById.get(task.serverId);
     const brainMeta = brainsByKey.get(brainKey(task.serverId, task.brainSession));
     const effectiveScope: GlobalTaskAccessScope = brainMeta?.accessScope ?? task.accessScope ?? serverMeta?.accessScope ?? 'owner';
-    if (effectiveScope !== 'org_oversight') return true;
-    if (!serverMeta?.hasDirectShare) return false;
-    return Boolean(serverMeta.sessionRoles?.[task.brainSession]);
+    return hasDirectGlobalTaskSessionShare(serverMeta, task.brainSession, effectiveScope);
   }, [brainsByKey, serversById]);
 
   const unmutedTasks = useMemo(

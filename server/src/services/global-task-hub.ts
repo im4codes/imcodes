@@ -108,6 +108,10 @@ interface ClientServerAccessEntry extends GlobalTaskGroupMetadata {
   accessScope: GlobalTaskAccessScope;
   shareRole: GlobalTaskShareRole;
   hasDirectShare?: boolean;
+  hasDirectServerShare?: boolean;
+  directSharedBrainSessions?: Set<string>;
+  hasOversightFull?: boolean;
+  oversightBrainSessions?: Set<string>;
   allowedBrainSessions?: Set<string>;
   sessionRoles?: Map<string, GlobalTaskShareRole>;
 }
@@ -173,6 +177,10 @@ function toClientAccessMap(accesses: readonly ResolvedGlobalTaskServerAccess[]):
       accessScope: a.accessScope,
       shareRole: a.shareRole,
       ...(a.hasDirectShare ? { hasDirectShare: true } : {}),
+      ...(a.hasDirectServerShare ? { hasDirectServerShare: true } : {}),
+      ...(a.directSharedBrainSessions ? { directSharedBrainSessions: new Set(a.directSharedBrainSessions) } : {}),
+      ...(a.hasOversightFull ? { hasOversightFull: true } : {}),
+      ...(a.oversightBrainSessions ? { oversightBrainSessions: new Set(a.oversightBrainSessions) } : {}),
       ...(a.allowedBrainSessions ? { allowedBrainSessions: new Set(a.allowedBrainSessions) } : {}),
       ...(a.sessionRoles ? { sessionRoles: new Map(a.sessionRoles) } : {}),
       ...pickGlobalTaskGroupMetadata(a),
@@ -187,6 +195,8 @@ function cloneClientAccessMap(src: ReadonlyMap<string, ClientServerAccessEntry>)
     out.set(id, {
       ...entry,
       ...(entry.groupAncestors ? { groupAncestors: entry.groupAncestors.map((a) => ({ ...a })) } : {}),
+      ...(entry.directSharedBrainSessions ? { directSharedBrainSessions: new Set(entry.directSharedBrainSessions) } : {}),
+      ...(entry.oversightBrainSessions ? { oversightBrainSessions: new Set(entry.oversightBrainSessions) } : {}),
       ...(entry.allowedBrainSessions ? { allowedBrainSessions: new Set(entry.allowedBrainSessions) } : {}),
       ...(entry.sessionRoles ? { sessionRoles: new Map(entry.sessionRoles) } : {}),
     });
@@ -213,6 +223,30 @@ function diffClientAccessMaps(
 
     if (prevEntry.hasDirectShare && !nextEntry.hasDirectShare) lost = true;
     else if (!prevEntry.hasDirectShare && nextEntry.hasDirectShare) gained = true;
+
+    if (prevEntry.hasDirectServerShare && !nextEntry.hasDirectServerShare) lost = true;
+    else if (!prevEntry.hasDirectServerShare && nextEntry.hasDirectServerShare) gained = true;
+
+    if (prevEntry.hasOversightFull && !nextEntry.hasOversightFull) lost = true;
+    else if (!prevEntry.hasOversightFull && nextEntry.hasOversightFull) gained = true;
+
+    const prevDirect = prevEntry.directSharedBrainSessions ?? new Set<string>();
+    const nextDirect = nextEntry.directSharedBrainSessions ?? new Set<string>();
+    for (const s of prevDirect) {
+      if (!nextDirect.has(s)) lost = true;
+    }
+    for (const s of nextDirect) {
+      if (!prevDirect.has(s)) gained = true;
+    }
+
+    const prevOversight = prevEntry.oversightBrainSessions ?? new Set<string>();
+    const nextOversight = nextEntry.oversightBrainSessions ?? new Set<string>();
+    for (const s of prevOversight) {
+      if (!nextOversight.has(s)) lost = true;
+    }
+    for (const s of nextOversight) {
+      if (!prevOversight.has(s)) gained = true;
+    }
 
     if (prevEntry.accessScope !== nextEntry.accessScope
       || !isGlobalTaskGroupMetadataEqual(prevEntry, nextEntry)) {

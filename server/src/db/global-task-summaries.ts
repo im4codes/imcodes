@@ -176,6 +176,10 @@ export interface ResolvedGlobalTaskServerAccess extends GlobalTaskGroupMetadata 
   accessScope: GlobalTaskAccessScope;
   shareRole: GlobalTaskShareRole;
   hasDirectShare?: boolean;
+  hasDirectServerShare?: boolean;
+  directSharedBrainSessions?: Set<string>;
+  hasOversightFull?: boolean;
+  oversightBrainSessions?: Set<string>;
   allowedBrainSessions?: Set<string>;
   sessionRoles?: Map<string, GlobalTaskShareRole>;
 }
@@ -636,7 +640,15 @@ export async function resolveGlobalTaskAccessDetailsForUser(
     if (acc.serverShareRole || acc.pluginFullRole) {
       const baseRole: GlobalTaskShareRole = acc.serverShareRole ?? acc.pluginFullRole ?? 'viewer';
       const accessScope: GlobalTaskAccessScope = acc.serverShareRole ? 'server_share' : 'org_oversight';
-      const hasDirectShare = Boolean(acc.serverShareRole) || acc.sessionShareRoles.size > 0;
+      const hasDirectServerShare = Boolean(acc.serverShareRole);
+      const directSharedBrainSessions = acc.sessionShareRoles.size > 0
+        ? new Set(acc.sessionShareRoles.keys())
+        : undefined;
+      const hasDirectShare = hasDirectServerShare || Boolean(directSharedBrainSessions);
+      const hasOversightFull = Boolean(acc.pluginFullRole);
+      const oversightBrainSessions = !hasOversightFull && acc.pluginSessions.size > 0
+        ? new Set(acc.pluginSessions)
+        : undefined;
       const sessionRoles = new Map<string, GlobalTaskShareRole>();
       for (const [ses, role] of acc.sessionShareRoles) {
         if (roleRank[role] > roleRank[baseRole]) {
@@ -649,6 +661,10 @@ export async function resolveGlobalTaskAccessDetailsForUser(
         accessScope,
         shareRole: baseRole,
         ...(hasDirectShare ? { hasDirectShare: true } : {}),
+        ...(hasDirectServerShare ? { hasDirectServerShare: true } : {}),
+        ...(directSharedBrainSessions ? { directSharedBrainSessions } : {}),
+        ...(hasOversightFull ? { hasOversightFull: true } : {}),
+        ...(oversightBrainSessions ? { oversightBrainSessions } : {}),
         ...(sessionRoles.size > 0 ? { sessionRoles } : {}),
         ...groupFields,
       });
@@ -668,7 +684,13 @@ export async function resolveGlobalTaskAccessDetailsForUser(
       sessionRoles.set(ses, role);
       summaryRole = higherShareRole(summaryRole, role);
     }
-    const hasDirectShare = acc.sessionShareRoles.size > 0;
+    const directSharedBrainSessions = acc.sessionShareRoles.size > 0
+      ? new Set(acc.sessionShareRoles.keys())
+      : undefined;
+    const oversightBrainSessions = acc.pluginSessions.size > 0
+      ? new Set(acc.pluginSessions)
+      : undefined;
+    const hasDirectShare = Boolean(directSharedBrainSessions);
     const accessScope: GlobalTaskAccessScope = hasDirectShare ? 'session_share' : 'org_oversight';
     accesses.push({
       server: acc.server,
@@ -676,6 +698,8 @@ export async function resolveGlobalTaskAccessDetailsForUser(
       accessScope,
       shareRole: summaryRole,
       ...(hasDirectShare ? { hasDirectShare: true } : {}),
+      ...(directSharedBrainSessions ? { directSharedBrainSessions } : {}),
+      ...(oversightBrainSessions ? { oversightBrainSessions } : {}),
       allowedBrainSessions,
       sessionRoles,
       ...groupFields,
@@ -1299,12 +1323,19 @@ export async function listGlobalTaskSnapshotWithAccessForUser(
     const sessionRoles = access.sessionRoles && access.sessionRoles.size > 0
       ? Object.fromEntries([...access.sessionRoles.entries()].sort(([a], [b]) => a.localeCompare(b)))
       : undefined;
+    const directSharedBrainSessions = access.directSharedBrainSessions && access.directSharedBrainSessions.size > 0
+      ? [...access.directSharedBrainSessions].sort()
+      : undefined;
+    const hasOrgOversight = Boolean(access.hasOversightFull || (access.oversightBrainSessions && access.oversightBrainSessions.size > 0));
     return {
       id: access.server.id,
       name: access.server.name || access.server.id,
       online: access.server.status === 'online',
       ...(meta.accessScope || meta.shareRole || access.scope === 'sessions' ? { scope: access.scope } : {}),
       ...(access.hasDirectShare ? { hasDirectShare: true } : {}),
+      ...(access.hasDirectServerShare ? { hasDirectServerShare: true } : {}),
+      ...(directSharedBrainSessions ? { directSharedBrainSessions } : {}),
+      ...(hasOrgOversight ? { hasOrgOversight: true } : {}),
       ...(allowedSessions ? { allowedBrainSessions: allowedSessions } : {}),
       ...(sessionRoles ? { sessionRoles } : {}),
       ...meta,

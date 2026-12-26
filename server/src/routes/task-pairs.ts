@@ -16,7 +16,6 @@ import {
   TASK_PAIR_BRIEF_TIMEOUT_MS,
 } from '../../../shared/task-pair-brief.js';
 import {
-  isRowAllowedByAccess,
   resolveAuthorizedFullServersForUser,
   resolveGlobalTaskAccessForUser,
   upsertGlobalTaskSummaryWithChange,
@@ -56,16 +55,20 @@ taskPairsRoutes.get('/:id/task-pairs/:taskId/brief', requireAuth(), async (c) =>
   const membership = await resolveServerMembershipRole(c.env.DB, serverId, userId);
   if (membership === 'none') {
     const accesses = await resolveGlobalTaskAccessForUser(c.env.DB, userId);
-    const oversightAccess = accesses.find((a) => a.server.id === serverId && a.accessScope === 'org_oversight');
-    if (!oversightAccess) {
+    const access = accesses.find((a) => a.server.id === serverId);
+    if (!access) {
       return c.json({ ok: false, error: TASK_PAIR_BRIEF_ERROR.FORBIDDEN }, 403);
     }
-    if (oversightAccess.scope === 'sessions') {
+    if (!access.hasOversightFull) {
+      if (!access.oversightBrainSessions || access.oversightBrainSessions.size === 0) {
+        return c.json({ ok: false, error: TASK_PAIR_BRIEF_ERROR.FORBIDDEN }, 403);
+      }
       const summaryRow = await c.env.DB.queryOne<{ brain_session?: string | null }>(
         'SELECT brain_session FROM global_task_pair_summaries WHERE server_id = $1 AND task_id = $2',
         [serverId, taskId],
       );
-      if (!summaryRow || !isRowAllowedByAccess(oversightAccess, summaryRow.brain_session)) {
+      const brainSession = typeof summaryRow?.brain_session === 'string' ? summaryRow.brain_session.trim() : '';
+      if (!brainSession || !access.oversightBrainSessions.has(brainSession)) {
         return c.json({ ok: false, error: TASK_PAIR_BRIEF_ERROR.FORBIDDEN }, 403);
       }
     }

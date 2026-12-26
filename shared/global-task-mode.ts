@@ -266,6 +266,35 @@ export interface GlobalTaskServerSummary extends GlobalTaskGroupMetadata {
   accessScope?: GlobalTaskAccessScope;
   shareRole?: GlobalTaskShareRole;
   hasDirectShare?: boolean;
+  hasDirectServerShare?: boolean;
+  directSharedBrainSessions?: string[];
+  hasOrgOversight?: boolean;
+}
+
+export function hasDirectGlobalTaskSessionShare(
+  server: Pick<
+    GlobalTaskServerSummary,
+    'accessScope' | 'hasDirectShare' | 'hasDirectServerShare' | 'directSharedBrainSessions' | 'hasOrgOversight' | 'sessionRoles'
+  > | undefined,
+  sessionName: string | undefined,
+  effectiveScope?: GlobalTaskAccessScope,
+): boolean {
+  const scope = effectiveScope ?? server?.accessScope ?? 'owner';
+  if (scope === 'owner' || server?.accessScope === 'owner') return true;
+  const hasProvenance = Boolean(
+    server
+    && (server.hasDirectServerShare !== undefined
+      || Array.isArray(server.directSharedBrainSessions)
+      || server.hasOrgOversight !== undefined),
+  );
+  if (hasProvenance) {
+    if (server?.hasDirectServerShare) return true;
+    const trimmed = typeof sessionName === 'string' ? sessionName.trim() : '';
+    return Boolean(trimmed && server?.directSharedBrainSessions?.includes(trimmed));
+  }
+  if (scope !== 'org_oversight') return true;
+  const trimmed = typeof sessionName === 'string' ? sessionName.trim() : '';
+  return Boolean(trimmed && server?.hasDirectShare && server.sessionRoles?.[trimmed]);
 }
 
 export interface GlobalTaskAppliedFilter {
