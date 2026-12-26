@@ -289,12 +289,14 @@ describe('false-active daemon service recovery', () => {
     expect(h.stamp.value).toEqual({ attemptedAt: clock, pid: 0, startToken: 'failed:success' });
   });
 
-  it('recovers when user bus drops immediately after reset-failed and backs off when unit turns active/activating/disabled', async () => {
-    // Fault 1: reset-failed succeeds (unit becomes inactive at ts=200), then bus drops so
-    // the post-reset readUnit() returns null. Next tick after bus recovery MUST retry restart!
+  it('recovers when user bus drops immediately after reset-failed only when start generation is unchanged, and backs off on manual start+stop or missing evidence', async () => {
+    // Fault 1: reset-failed succeeds (unit becomes inactive at stateTs=200, inactiveExit=50, activeEnter=55 unchanged),
+    // then bus drops so post-reset readUnit() returns null.
     let busUp = true;
     let activeState = 'failed';
-    let stateTs = '100';
+    let stateTs: string | undefined = '100';
+    let inactiveExitTs: string | undefined = '50';
+    let activeEnterTs: string | undefined = '55';
     let result = 'start-limit-hit';
     let clock = 10_000_000;
     const ops: string[] = [];
@@ -307,7 +309,9 @@ describe('false-active daemon service recovery', () => {
         mainPid: 0,
         result,
         unitFileState: 'enabled',
-        stateChangeTimestampMonotonic: stateTs,
+        ...(stateTs !== undefined ? { stateChangeTimestampMonotonic: stateTs } : {}),
+        ...(inactiveExitTs !== undefined ? { inactiveExitTimestampMonotonic: inactiveExitTs } : {}),
+        ...(activeEnterTs !== undefined ? { activeEnterTimestampMonotonic: activeEnterTs } : {}),
       }
       : null);
     h.deps.resetFailedUnit = () => {
@@ -324,11 +328,35 @@ describe('false-active daemon service recovery', () => {
     };
 
     expect(await recoverFalseActiveDaemonService(h.deps)).toEqual({ action: 'none', reason: 'restart-failed' });
-    expect(h.stamp.value).toEqual({ attemptedAt: clock, pid: 0, startToken: 'failed:pending-unconfirmed:100' });
+    expect(h.stamp.value).toEqual({ attemptedAt: clock, pid: 0, startToken: 'failed:pending-unconfirmed:100:50:55' });
     expect(ops).toEqual(['reset-failed']); // did NOT blindly call restartUnit while bus was down
 
+    // Counterexample A: bus returns after admin manually started@300 and stopped@400
+    // (inactiveExit/activeEnter advanced -> MUST NOT restart!).
     busUp = true;
     clock += RECOVERY_MIN_INTERVAL_MS + 1;
+    stateTs = '400';
+    inactiveExitTs = '300';
+    activeEnterTs = '300';
+    expect(await recoverFalseActiveDaemonService(h.deps)).toEqual({ action: 'none', reason: 'unit-not-active:inactive' });
+    expect(ops).toEqual(['reset-failed']);
+
+    // Counterexample B: missing generation timestamp fails closed.
+    stateTs = '200';
+    inactiveExitTs = undefined;
+    activeEnterTs = '55';
+    expect(await recoverFalseActiveDaemonService(h.deps)).toEqual({ action: 'none', reason: 'unit-not-active:inactive' });
+    expect(ops).toEqual(['reset-failed']);
+
+    // Counterexample C: state-change timestamp did not strictly advance (still 100).
+    stateTs = '100';
+    inactiveExitTs = '50';
+    activeEnterTs = '55';
+    expect(await recoverFalseActiveDaemonService(h.deps)).toEqual({ action: 'none', reason: 'unit-not-active:inactive' });
+    expect(ops).toEqual(['reset-failed']);
+
+    // Positive case: pure reset (stateTs=200 > 100, inactiveExit=50, activeEnter=55 unchanged) retries restart!
+    stateTs = '200';
     const retried = await recoverFalseActiveDaemonService(h.deps);
     expect(retried).toMatchObject({ action: 'recovered', restarted: true, recoveryReason: 'failed-unit' });
     expect(ops).toEqual(['reset-failed', 'restart']);

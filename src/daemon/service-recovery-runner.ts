@@ -55,6 +55,8 @@ function readUnitView(): SystemdUnitView | null {
         '-p', 'Result',
         '-p', 'UnitFileState',
         '-p', 'StateChangeTimestampMonotonic',
+        '-p', 'InactiveExitTimestampMonotonic',
+        '-p', 'ActiveEnterTimestampMonotonic',
       ],
       { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: SYSTEMCTL_TIMEOUT_MS },
     );
@@ -68,6 +70,8 @@ function readUnitView(): SystemdUnitView | null {
     const result = props.get('Result');
     const unitFileState = props.get('UnitFileState');
     const stateChangeTimestampMonotonic = props.get('StateChangeTimestampMonotonic');
+    const inactiveExitTimestampMonotonic = props.get('InactiveExitTimestampMonotonic');
+    const activeEnterTimestampMonotonic = props.get('ActiveEnterTimestampMonotonic');
     return {
       activeState,
       subState: props.get('SubState') ?? '',
@@ -75,6 +79,8 @@ function readUnitView(): SystemdUnitView | null {
       ...(result ? { result } : {}),
       ...(unitFileState ? { unitFileState } : {}),
       ...(stateChangeTimestampMonotonic ? { stateChangeTimestampMonotonic } : {}),
+      ...(inactiveExitTimestampMonotonic ? { inactiveExitTimestampMonotonic } : {}),
+      ...(activeEnterTimestampMonotonic ? { activeEnterTimestampMonotonic } : {}),
     };
   } catch {
     return null;

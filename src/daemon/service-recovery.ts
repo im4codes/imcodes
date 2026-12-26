@@ -34,6 +34,10 @@ export interface SystemdUnitView {
   unitFileState?: string;
   /** Monotonic state-change timestamp from systemd (`StateChangeTimestampMonotonic`). */
   stateChangeTimestampMonotonic?: string;
+  /** Monotonic timestamp of the last transition out of `inactive` (`InactiveExitTimestampMonotonic`). */
+  inactiveExitTimestampMonotonic?: string;
+  /** Monotonic timestamp of the last entry into `active` (`ActiveEnterTimestampMonotonic`). */
+  activeEnterTimestampMonotonic?: string;
 }
 
 export interface ServiceRecoveryDeps {
@@ -84,7 +88,16 @@ function isDisabledOrMasked(unit: SystemdUnitView): boolean {
   return unit.unitFileState !== undefined && DISABLED_UNIT_FILE_STATES.has(unit.unitFileState);
 }
 
+const MONOTONIC_TS_RE = /^\d+$/u;
+
+function isMonotonicTs(value: string | undefined): value is string {
+  return typeof value === 'string' && MONOTONIC_TS_RE.test(value);
+}
+
 function pendingTokenFor(unit: SystemdUnitView, prefix = FAILED_PENDING_PREFIX): string {
+  if (prefix === FAILED_PENDING_UNCONFIRMED_PREFIX) {
+    return `${prefix}${unit.stateChangeTimestampMonotonic ?? ''}:${unit.inactiveExitTimestampMonotonic ?? ''}:${unit.activeEnterTimestampMonotonic ?? ''}`;
+  }
   return `${prefix}${unit.stateChangeTimestampMonotonic ?? ''}`;
 }
 
@@ -101,14 +114,28 @@ function matchesPendingGeneration(unit: SystemdUnitView, previous: ServiceRecove
   }
   if (previous.startToken.startsWith(FAILED_PENDING_UNCONFIRMED_PREFIX)) {
     // `reset-failed` ran, then the user bus dropped before we could read the
-    // post-reset timestamp. When the bus returns, retry once only if the unit
-    // is cleanly `inactive`/`dead`/`mainPid=0`/`result=success` at a newer
-    // generation than the pre-reset `failed` state.
-    const preResetTs = previous.startToken.slice(FAILED_PENDING_UNCONFIRMED_PREFIX.length);
+    // post-reset timestamp. Retry once only when:
+    //   1. unit is cleanly `inactive`/`dead`/`mainPid=0`/`result=success`,
+    //   2. all three monotonic timestamps (state-change, inactive-exit, active-enter)
+    //      are present and numeric both before reset and now,
+    //   3. `StateChangeTimestampMonotonic` strictly advanced past the failed state,
+    //   4. neither `InactiveExitTimestampMonotonic` nor `ActiveEnterTimestampMonotonic`
+    //      moved (proving no manual `start`/`stop` generation occurred in between).
+    const parts = previous.startToken.slice(FAILED_PENDING_UNCONFIRMED_PREFIX.length).split(':');
+    if (parts.length !== 3) return false;
+    const [preStateTs, preInactiveExitTs, preActiveEnterTs] = parts;
+    if (!isMonotonicTs(preStateTs) || !isMonotonicTs(preInactiveExitTs) || !isMonotonicTs(preActiveEnterTs)) {
+      return false;
+    }
+    if (!isMonotonicTs(unit.stateChangeTimestampMonotonic)
+      || !isMonotonicTs(unit.inactiveExitTimestampMonotonic)
+      || !isMonotonicTs(unit.activeEnterTimestampMonotonic)) {
+      return false;
+    }
     return unit.result === 'success'
-      && typeof unit.stateChangeTimestampMonotonic === 'string'
-      && unit.stateChangeTimestampMonotonic.length > 0
-      && unit.stateChangeTimestampMonotonic !== preResetTs;
+      && BigInt(unit.stateChangeTimestampMonotonic) > BigInt(preStateTs)
+      && unit.inactiveExitTimestampMonotonic === preInactiveExitTs
+      && unit.activeEnterTimestampMonotonic === preActiveEnterTs;
   }
   return false;
 }
