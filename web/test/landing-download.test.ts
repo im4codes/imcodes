@@ -701,4 +701,23 @@ describe('landing/index.html Liquid Glass UI, IM.codes pain-point narrative & de
       expect(raw, `${rel} still contains OCU`).not.toMatch(/\bOCU\b/);
     }
   });
+
+  it('states personal production use is permanently free across all 7 landing/guide/*.html files', () => {
+    const forbidden = /非生产使用永久免费|非生產使用永久免費|non-production use|非商用利用|비상업적 용도|некоммерческое применение|uso no productivo/;
+    const expectedByLang: Record<string, string> = {
+      'zh-CN': '个人使用（含个人生产、开发、学习与自托管）永久免费',
+      'zh-TW': '個人使用（含個人生產、開發、學習與自架設）永久免費',
+      en: 'including personal production, development, learning, research, and self-hosting',
+      ja: '個人の本番運用・開発・学習・研究・セルフホストを含む',
+      ko: '개인 프로덕션·개발·학습·연구·셀프호스팅 포함',
+      es: 'incluido uso personal en producción, desarrollo, aprendizaje, investigación y autoalojamiento',
+      ru: 'включая личный продакшн, разработку, обучение, исследования и self-hosting',
+    };
+    for (const [lang, expected] of Object.entries(expectedByLang)) {
+      const rel = `landing/guide/${lang}.html`;
+      const html = readFileSync(resolve(LANDING_DIR, `guide/${lang}.html`), 'utf8');
+      expect(html, `${rel} still has misleading non-production/non-commercial wording`).not.toMatch(forbidden);
+      expect(html, `${rel} missing personal production free wording`).toContain(expected);
+    }
+  });
 });
