@@ -134,12 +134,19 @@ describe('iframe-teardown dual-origin real Chromium WindowProxy preservation', (
   });
 
   afterAll(async () => {
+    if (browser) {
+      const b = browser;
+      browser = null;
+      await b.close();
+    }
     const closes: Array<Promise<void>> = [];
-    if (browser) closes.push(browser.close());
-    if (hostServer) closes.push(new Promise<void>((r) => hostServer!.close(() => r())));
-    if (crossServer) closes.push(new Promise<void>((r) => crossServer!.close(() => r())));
+    for (const s of [hostServer, crossServer]) {
+      if (!s) continue;
+      s.closeAllConnections?.();
+      closes.push(new Promise<void>((r) => s.close(() => r())));
+    }
     await Promise.all(closes);
-  });
+  }, 30_000);
 
   it('preserves exact WindowProxy across moveBefore unmount AND in-place !moveBefore offload until about:blank commits', async () => {
     if (!browser) return;
