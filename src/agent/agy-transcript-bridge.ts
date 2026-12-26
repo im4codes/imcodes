@@ -133,6 +133,7 @@ export function agyTranscriptFile(home: string, id: string): string | undefined 
 export class AgyTranscriptBridge {
   private watcher?: FSWatcher;
   private fileWatcher?: FSWatcher;
+  private fileWatcherGeneration = 0;
   private pendingFileProbe?: ReturnType<typeof setInterval>;
   private pendingFileProbing = false;
   private timer?: ReturnType<typeof setTimeout>;
@@ -187,30 +188,61 @@ export class AgyTranscriptBridge {
   }
 
   private ensurePendingFileProbe(): void {
-    if (this.closed || this.fileWatcher || this.pendingFileProbe) return;
+    const watchRotationWhileBound = process.platform === 'darwin';
+    if (this.closed || (!watchRotationWhileBound && this.fileWatcher) || this.pendingFileProbe) return;
     // Before this.file exists (or while waiting for a replacement after rename),
-    // directory fs.watch() relies on fseventsd on macOS, which can stall >5s under
-    // heavy CI load. Probe lightly until armFile() binds kernel kqueue EVFILT_VNODE.
+    // and on Darwin even while fileWatcher is bound (Darwin skips directory
+    // fs.watch() completely to avoid libuv uv__fsevents_init / FSEventStreamStop
+    // stalls), probe lightly with unref'd async stat(this.file) to detect creation
+    // or (dev, ino) / disappearance parent-directory rotation without re-reading
+    // unchanged files.
     this.pendingFileProbe = setInterval(() => {
-      if (this.closed || this.fileWatcher) {
+      if (this.closed || (!watchRotationWhileBound && this.fileWatcher)) {
         this.stopPendingFileProbe();
         return;
       }
       if (this.pendingFileProbing) return;
       this.pendingFileProbing = true;
+      const watcherAtStart = this.fileWatcher;
+      const watchedAtStart = this.fileWatched ? { ...this.fileWatched } : undefined;
+      const generationAtStart = this.fileWatcherGeneration;
       void stat(this.file)
         .then((info) => {
-          if (!this.closed && !this.fileWatcher && info.isFile()) {
+          if (this.closed || this.fileWatcherGeneration !== generationAtStart || this.fileWatcher !== watcherAtStart) {
+            return;
+          }
+          if (!watcherAtStart) {
+            if (info.isFile()) {
+              this.schedule();
+            }
+            return;
+          }
+          if (
+            !info.isFile()
+            || Number(info.ino) !== watchedAtStart?.ino
+            || Number(info.dev) !== watchedAtStart?.dev
+          ) {
+            this.closeFileWatcher();
             this.schedule();
           }
         })
-        .catch(() => { /* file not created yet */ })
+        .catch(() => {
+          if (
+            watcherAtStart
+            && !this.closed
+            && this.fileWatcherGeneration === generationAtStart
+            && this.fileWatcher === watcherAtStart
+          ) {
+            this.closeFileWatcher();
+          }
+        })
         .finally(() => { this.pendingFileProbing = false; });
     }, 150);
     this.pendingFileProbe.unref?.();
   }
 
   private closeFileWatcher(): void {
+    this.fileWatcherGeneration += 1;
     this.fileWatcher?.close();
     this.fileWatcher = undefined;
     this.fileWatched = undefined;
@@ -234,7 +266,8 @@ export class AgyTranscriptBridge {
     let ino = Number(info.ino);
     let dev = Number(info.dev);
     if (this.fileWatcher && this.fileWatched?.ino === ino && this.fileWatched.dev === dev) {
-      this.stopPendingFileProbe();
+      if (process.platform === 'darwin') this.ensurePendingFileProbe();
+      else this.stopPendingFileProbe();
       return false;
     }
     this.closeFileWatcher();
@@ -280,7 +313,12 @@ export class AgyTranscriptBridge {
       }
       this.fileWatcher = watcher;
       this.fileWatched = { ino, dev };
-      this.stopPendingFileProbe();
+      this.fileWatcherGeneration += 1;
+      if (process.platform === 'darwin') {
+        this.ensurePendingFileProbe();
+      } else {
+        this.stopPendingFileProbe();
+      }
       return true;
     } catch {
       this.closeFileWatcher();
@@ -300,6 +338,22 @@ export class AgyTranscriptBridge {
         const parent = path.dirname(dir); if (parent === dir) { this.closeFileWatcher(); return; } dir = parent;
       }
       if (this.closed || !identity) return;
+      if (process.platform === 'darwin') {
+        // Node/libuv v24 unconditionally invokes uv__fsevents_init() for ANY directory
+        // fs.watch() on Darwin even when recursive is false, blocking close() synchronously
+        // in FSEventStreamStop() under overloaded fseventsd. Never call fs.watch(dir) on
+        // Darwin; rely on regular-file kqueue watch plus the unref'd async stat probe.
+        this.watcher?.close();
+        this.watcher = undefined;
+        this.watched = undefined;
+        if (dir !== target) {
+          this.closeFileWatcher();
+        } else {
+          await this.armFile();
+        }
+        this.ensurePendingFileProbe();
+        return;
+      }
       if (dir !== target) this.closeFileWatcher();
       if (dir === this.watched?.dir && Number(identity.ino) === this.watched.ino && Number(identity.dev) === this.watched.dev) {
         if (dir === target) await this.armFile();
@@ -307,9 +361,13 @@ export class AgyTranscriptBridge {
       }
       this.watcher?.close(); this.watched = { dir, ino: Number(identity.ino), dev: Number(identity.dev) };
       try {
+        // Keep recursive: true solely for Windows ancestor watches before target exists.
+        const dirWatchOpts = process.platform === 'win32' && dir !== target
+          ? { persistent: false, recursive: true }
+          : { persistent: false };
         const watcher = watch(
           dir,
-          { persistent: false, recursive: process.platform === 'darwin' || process.platform === 'win32' },
+          dirWatchOpts,
           () => {
             if (this.closed || this.watcher !== watcher) return;
             this.schedule();
@@ -444,6 +502,7 @@ export class AgyTranscriptBridge {
   }
   close(): void {
     this.closed = true;
+    this.fileWatcherGeneration += 1;
     this.stopPendingFileProbe();
     this.watcher?.close(); this.watcher = undefined; this.watched = undefined;
     this.closeFileWatcher();

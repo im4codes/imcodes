@@ -297,12 +297,14 @@ describe('android-inputs-hash', () => {
     expect(excludedSet.has('shared/live-activity.ts')).toBe(false);
     expect(excludedSet.has('shared/workspace-aggregate.ts')).toBe(false);
     expect(excludedSet.has('shared/client-downloads.ts')).toBe(false);
+    expect(excludedSet.has('shared/onlyoffice-service.ts')).toBe(false);
 
     const collected = new Set(collectAndroidInputFiles(REPO_ROOT));
     expect(collected.has('shared/live-activity.ts')).toBe(true);
     expect(collected.has('shared/workspace-aggregate.ts')).toBe(true);
     expect(collected.has('shared/client-downloads.ts')).toBe(true);
     expect(collected.has('shared/locale-default-servers.ts')).toBe(true);
+    expect(collected.has('shared/onlyoffice-service.ts')).toBe(true);
 
     for (const rel of excludedSet) {
       expect(rel.startsWith('shared/')).toBe(true);
@@ -360,6 +362,7 @@ describe('android-inputs-hash', () => {
     const root = createFixtureRepo();
     const extraFiles: Record<string, string> = {
       'shared/live-activity.ts': 'export const live = 1;\n',
+      'shared/onlyoffice-service.ts': 'export const onlyoffice = 1;\n',
       'shared/daemon-r2-package.ts': 'export const r2 = 1;\n',
       'shared/controlled-node-install.ts': 'export const cni = 1;\n',
     };
@@ -369,6 +372,7 @@ describe('android-inputs-hash', () => {
 
     const collected = collectAndroidInputFiles(root);
     expect(collected).toContain('shared/live-activity.ts');
+    expect(collected).toContain('shared/onlyoffice-service.ts');
     expect(collected).toContain('shared/locale-default-servers.ts');
     expect(collected).not.toContain('shared/daemon-r2-package.ts');
     expect(collected).not.toContain('shared/controlled-node-install.ts');
@@ -379,6 +383,10 @@ describe('android-inputs-hash', () => {
     expect(computeAndroidInputsHash({ repoRoot: root })).toBe(baseline);
 
     writeFileSync(join(root, 'shared/live-activity.ts'), 'export const live = 2;\n', 'utf8');
-    expect(computeAndroidInputsHash({ repoRoot: root })).not.toBe(baseline);
+    const afterLive = computeAndroidInputsHash({ repoRoot: root });
+    expect(afterLive).not.toBe(baseline);
+
+    writeFileSync(join(root, 'shared/onlyoffice-service.ts'), 'export const onlyoffice = 2;\n', 'utf8');
+    expect(computeAndroidInputsHash({ repoRoot: root })).not.toBe(afterLive);
   });
 });

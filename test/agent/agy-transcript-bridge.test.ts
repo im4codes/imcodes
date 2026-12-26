@@ -1,6 +1,27 @@
 import {afterEach,describe,expect,it,vi} from 'vitest';
 import {mkdtemp,mkdir,writeFile,appendFile,rename,rm,unlink} from 'node:fs/promises';import {tmpdir} from 'node:os';import path from 'node:path';
 const streamGate=vi.hoisted(()=>({pauseNext:false,entered:false,release:undefined as undefined|(()=>void),reads:0}));
+const statGate=vi.hoisted(()=>({
+  pauseNext:false,
+  entered:false,
+  release:undefined as undefined|(()=>void),
+  calls:0,
+}));
+vi.mock('node:fs/promises',async original=>{
+  const actual=await original<typeof import('node:fs/promises')>();
+  return {
+    ...actual,
+    stat:(async(...args:Parameters<typeof actual.stat>)=>{
+      statGate.calls++;
+      if(statGate.pauseNext){
+        statGate.pauseNext=false;
+        statGate.entered=true;
+        await new Promise<void>(resolve=>{statGate.release=resolve;});
+      }
+      return actual.stat(...args);
+    }) as typeof actual.stat,
+  };
+});
 const watchGate=vi.hoisted(()=>({
   dropDirectoryEvents:false,
   dropFileEvents:false,
@@ -8,6 +29,7 @@ const watchGate=vi.hoisted(()=>({
   fileWatcherCloses:0,
   dirWatchCount:0,
   dirWatcherCloses:0,
+  dirWatchOpts:[] as Array<{filename:string;opts:unknown}>,
   lastFileWatchOpts:undefined as unknown,
   lastFileWatchCb:undefined as undefined|((eventType:'rename'|'change',changedFile:string|Buffer|null)=>void),
 }));
@@ -24,6 +46,7 @@ vi.mock('node:fs',async original=>{
         watchGate.lastFileWatchOpts=opts;
       }else{
         watchGate.dirWatchCount++;
+        watchGate.dirWatchOpts.push({filename:String(filename),opts});
       }
       const wrapped=cb
         ?(eventType:'rename'|'change',changedFile:string|Buffer|null)=>{
@@ -65,7 +88,7 @@ vi.mock('node:fs',async original=>{
 });
 import {AgyTranscriptBridge,agyTranscriptFile,extractAgyInteractiveAnswerPayload,isAgyAskQuestionGenericAnswerRow} from '../../src/agent/agy-transcript-bridge.js';
 const roots:string[]=[],bridges:AgyTranscriptBridge[]=[];
-afterEach(async()=>{watchGate.dropDirectoryEvents=false;watchGate.dropFileEvents=false;streamGate.pauseNext=false;streamGate.entered=false;streamGate.release?.();streamGate.release=undefined;for(const b of bridges.splice(0))b.close();for(const p of roots.splice(0))await rm(p,{recursive:true,force:true});});
+afterEach(async()=>{watchGate.dropDirectoryEvents=false;watchGate.dropFileEvents=false;watchGate.dirWatchOpts.length=0;statGate.pauseNext=false;statGate.entered=false;statGate.release?.();statGate.release=undefined;statGate.calls=0;streamGate.pauseNext=false;streamGate.entered=false;streamGate.release?.();streamGate.release=undefined;for(const b of bridges.splice(0))b.close();for(const p of roots.splice(0))await rm(p,{recursive:true,force:true});});
 const row=(step_index:number,content='reply',status='DONE')=>JSON.stringify({step_index,type:'PLANNER_RESPONSE',status,content})+'\n';
 const waitOpts={timeout:5000,interval:50};
 describe('AG native transcript event bridge',()=>{
@@ -421,6 +444,164 @@ describe('AG native transcript event bridge',()=>{
    expect(extractAgyInteractiveAnswerPayload({step_index:1,type:'GENERIC',source:'SYSTEM',status:'DONE',content:'Created At: t1\nCompleted At: t2\nDuration: 3s\nA1: ok'})).toBeUndefined();
    expect(isAgyAskQuestionGenericAnswerRow({step_index:1,type:'GENERIC',source:'MODEL',status:'DONE',content:'Created At: t1\nCompleted At: t2\nDuration: 3s\nA1: ok'})).toBe(true);
    expect(isAgyAskQuestionGenericAnswerRow({step_index:1,type:'GENERIC',source:'MODEL',status:'ERROR',content:'Created At: t1\nCompleted At: t2\nDuration: 3s\nA1: ok'})).toBe(false);
+ });
+
+ it('skips all fs.watch(dir) calls on Darwin (relying on file kqueue + rotation stat probe with zero close/rebind races), uses non-recursive on Linux, and recurses only for win32 ancestors',async()=>{
+   const origPlatformDesc=Object.getOwnPropertyDescriptor(process,'platform')!;
+   const withPlatform=async<T>(platform:NodeJS.Platform,fn:()=>Promise<T>):Promise<T>=>{
+     Object.defineProperty(process,'platform',{...origPlatformDesc,value:platform});
+     try{return await fn();}
+     finally{Object.defineProperty(process,'platform',origPlatformDesc);}
+   };
+
+   // 1. Darwin with existing target directory (dir === target):
+   //    - ZERO fs.watch(dir) calls
+   //    - Binds fs.watch(file, { persistent: false })
+   //    - Unchanged file under periodic stat probe causes zero extra reads or watcher closes
+   //    - In-flight stat probe resolving after close()+resume() never schedules or closes the new watcher
+   await withPlatform('darwin',async()=>{
+     const home=await mkdtemp(path.join(tmpdir(),'imcodes-ag-darwin-exact-'));roots.push(home);
+     const file=agyTranscriptFile(home,'exact-darwin')!;
+     const targetDir=path.dirname(file);
+     await mkdir(targetDir,{recursive:true});
+     await writeFile(file,row(0,'init'));
+     const baseDirOpts=watchGate.dirWatchOpts.length;
+     const baseFileWatches=watchGate.fileWatchCount;
+     const baseFileCloses=watchGate.fileWatcherCloses;
+
+     const cb=vi.fn(),b=new AgyTranscriptBridge(file,cb);bridges.push(b);
+     await b.start(false);
+     expect(watchGate.dirWatchOpts.slice(baseDirOpts)).toEqual([]);
+     expect(watchGate.fileWatchCount-baseFileWatches).toBe(1);
+     expect(watchGate.lastFileWatchOpts).toEqual({persistent:false});
+
+     const readsAfterStart=streamGate.reads;
+     const statsAfterStart=statGate.calls;
+     await new Promise(r=>setTimeout(r,380));
+     expect(statGate.calls).toBeGreaterThan(statsAfterStart);
+     expect(streamGate.reads).toBe(readsAfterStart);
+     expect(watchGate.fileWatcherCloses-baseFileCloses).toBe(0);
+     expect(cb).not.toHaveBeenCalled();
+
+     // Race test: pause an in-flight probe stat, replace file with a new inode, close() + resume()
+     // to bind a new watcher, then release the stale stat (which sees the old inode mismatch vs the
+     // resumed state or stale generation) -> must NOT close the new watcher or spuriously schedule.
+     statGate.pauseNext=true;statGate.entered=false;statGate.release=undefined;
+     await vi.waitFor(()=>expect(statGate.entered).toBe(true),waitOpts);
+     b.close();
+     await appendFile(file,row(1,'after-close-before-resume'));
+     await b.resume();
+     expect(cb).toHaveBeenCalledTimes(1);
+     const watchesAfterResume=watchGate.fileWatchCount;
+     const closesAfterResume=watchGate.fileWatcherCloses;
+     statGate.release?.();
+     await new Promise(r=>setTimeout(r,80));
+     expect(watchGate.fileWatcherCloses).toBe(closesAfterResume);
+     expect(watchGate.fileWatchCount).toBe(watchesAfterResume);
+     expect(cb).toHaveBeenCalledTimes(1);
+     expect(watchGate.dirWatchOpts.slice(baseDirOpts)).toEqual([]);
+
+     b.close();
+     expect(watchGate.fileWatcherCloses-baseFileCloses).toBe(watchGate.fileWatchCount-baseFileWatches);
+     // Post-close stat settling must not schedule a timer.
+     expect((b as any).timer).toBeUndefined();
+   });
+
+   // 2. Darwin with missing multi-level ancestors (dir !== target):
+   //    - ZERO fs.watch(dir) calls at every stage
+   //    - Discovers nested creation, appends, and parent-directory rotation even when file events are silent
+   await withPlatform('darwin',async()=>{
+     const home=await mkdtemp(path.join(tmpdir(),'imcodes-ag-darwin-ancestor-'));roots.push(home);
+     const file=agyTranscriptFile(home,'darwin-nested')!;
+     const targetDir=path.dirname(file);
+     const baseDirOpts=watchGate.dirWatchOpts.length;
+     const baseFileWatches=watchGate.fileWatchCount;
+     const baseFileCloses=watchGate.fileWatcherCloses;
+
+     const cb=vi.fn(),b=new AgyTranscriptBridge(file,cb);bridges.push(b);
+     await b.start(false);
+     expect(watchGate.dirWatchOpts.slice(baseDirOpts)).toEqual([]);
+
+     await mkdir(targetDir,{recursive:true});
+     await writeFile(file,row(0,'nested-created'));
+     await vi.waitFor(()=>expect(cb).toHaveBeenCalledTimes(1),waitOpts);
+     expect(cb.mock.calls[0][0]).toMatchObject({step_index:0,content:'nested-created'});
+     expect(watchGate.fileWatchCount-baseFileWatches).toBe(1);
+
+     // Parent-directory rotation with file events dropped proves the Darwin stat probe detects (dev, ino) change.
+     watchGate.dropFileEvents=true;
+     await rename(targetDir,targetDir+'.old');
+     await mkdir(targetDir);
+     await writeFile(file,row(1,'after-dir-rotation'));
+     await vi.waitFor(()=>expect(cb).toHaveBeenCalledTimes(2),waitOpts);
+     expect(cb.mock.calls[1][0]).toMatchObject({step_index:1,content:'after-dir-rotation'});
+     expect(watchGate.fileWatcherCloses-baseFileCloses).toBeGreaterThanOrEqual(1);
+     expect(watchGate.fileWatchCount-baseFileWatches).toBe(2);
+     expect(watchGate.dirWatchOpts.slice(baseDirOpts)).toEqual([]);
+     watchGate.dropFileEvents=false;
+
+     b.close();
+     expect(watchGate.fileWatcherCloses-baseFileCloses).toBe(watchGate.fileWatchCount-baseFileWatches);
+     expect(watchGate.dirWatchOpts.slice(baseDirOpts)).toEqual([]);
+   });
+
+   // 3. Linux keeps non-recursive { persistent: false } dir watch for both dir === target and dir !== target.
+   await withPlatform('linux',async()=>{
+     const home=await mkdtemp(path.join(tmpdir(),'imcodes-ag-linux-exact-'));roots.push(home);
+     const file=agyTranscriptFile(home,'linux-exact')!;
+     await mkdir(path.dirname(file),{recursive:true});
+     await writeFile(file,row(0,'init'));
+     const baseDirOpts=watchGate.dirWatchOpts.length;
+     const cb=vi.fn(),b=new AgyTranscriptBridge(file,cb);bridges.push(b);
+     await b.start(false);
+     expect(watchGate.dirWatchOpts.slice(baseDirOpts)).toEqual([
+       {filename:path.dirname(file),opts:{persistent:false}},
+     ]);
+     b.close();
+   });
+
+   await withPlatform('linux',async()=>{
+     const home=await mkdtemp(path.join(tmpdir(),'imcodes-ag-linux-ancestor-'));roots.push(home);
+     const file=agyTranscriptFile(home,'linux-nested')!;
+     const baseDirOpts=watchGate.dirWatchOpts.length;
+     const cb=vi.fn(),b=new AgyTranscriptBridge(file,cb);bridges.push(b);
+     await b.start(false);
+     expect(watchGate.dirWatchOpts.slice(baseDirOpts)).toEqual([
+       {filename:home,opts:{persistent:false}},
+     ]);
+     b.close();
+   });
+
+   // 4. Windows keeps { persistent: false, recursive: true } only for dir !== target,
+   //    and narrows to { persistent: false } once target directory exists.
+   await withPlatform('win32',async()=>{
+     const home=await mkdtemp(path.join(tmpdir(),'imcodes-ag-win32-ancestor-'));roots.push(home);
+     const file=agyTranscriptFile(home,'win32-nested')!;
+     const targetDir=path.dirname(file);
+     const baseDirOpts=watchGate.dirWatchOpts.length;
+     const baseDirWatches=watchGate.dirWatchCount;
+     const baseDirCloses=watchGate.dirWatcherCloses;
+     const baseFileWatches=watchGate.fileWatchCount;
+     const baseFileCloses=watchGate.fileWatcherCloses;
+
+     const cb=vi.fn(),b=new AgyTranscriptBridge(file,cb);bridges.push(b);
+     await b.start(false);
+     expect(watchGate.dirWatchOpts.slice(baseDirOpts)).toEqual([
+       {filename:home,opts:{persistent:false,recursive:true}},
+     ]);
+
+     await mkdir(targetDir,{recursive:true});
+     await writeFile(file,row(0,'win32-created'));
+     await vi.waitFor(()=>expect(cb).toHaveBeenCalledTimes(1),waitOpts);
+     expect(watchGate.dirWatchOpts.slice(baseDirOpts).at(-1)).toEqual({
+       filename:targetDir,
+       opts:{persistent:false},
+     });
+
+     b.close();
+     expect(watchGate.dirWatcherCloses-baseDirCloses).toBe(watchGate.dirWatchCount-baseDirWatches);
+     expect(watchGate.fileWatcherCloses-baseFileCloses).toBe(watchGate.fileWatchCount-baseFileWatches);
+   });
  });
 
 });

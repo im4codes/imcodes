@@ -176,7 +176,6 @@ export const ANDROID_EXCLUDED_SHARED_FILES = new Set([
   'shared/metrics.ts',
   'shared/muse-mcp.ts',
   'shared/npm-registry.ts',
-  'shared/onlyoffice-service.ts',
   'shared/openspec-prompt-templates.ts',
   'shared/p2p-execution-marker.ts',
   'shared/p2p-mcp-tools.ts',
