@@ -55,7 +55,7 @@ const USAGE_TEXT = [
   '    --target-host <host>      Target host behind targetNode (default: 127.0.0.1)',
   `    --ttl <seconds>           Tunnel TTL (${PORT_FORWARD_LIMITS.MIN_TTL_SECONDS}..${PORT_FORWARD_LIMITS.MAX_TTL_SECONDS}, default: ${PORT_FORWARD_LIMITS.DEFAULT_TTL_SECONDS})`,
   `    --transport <mode>        ${PORT_FORWARD_TRANSPORT_PREFS.join(' | ')} (default: auto)`,
-  '    --label <text>            Optional tunnel label',
+  '    --label <text>            Optional tunnel label (use --label=<val> for values starting with --)',
   '    --home <dir>              Scoped IM.codes state directory',
   '    --json                    Output JSON',
   '  imcodes port-forward list [--node <node>] [--home <dir>] [--json]',
@@ -69,10 +69,49 @@ const USAGE_TEXT = [
 
 const STRICT_INT_RE = /^\d+$/;
 
+const COMMON_VALUE_FLAGS = new Set(['--home']);
+const COMMON_BOOL_FLAGS = new Set(['--json', '--help']);
+const OPEN_VALUE_FLAGS = new Set([
+  ...COMMON_VALUE_FLAGS,
+  '--listen-port',
+  '--listen-node',
+  '--target-host',
+  '--ttl',
+  '--transport',
+  '--label',
+]);
+const LIST_VALUE_FLAGS = new Set([...COMMON_VALUE_FLAGS, '--node']);
+const CLOSE_VALUE_FLAGS = new Set([...COMMON_VALUE_FLAGS, '--node']);
+const CLOSE_BOOL_FLAGS = new Set([...COMMON_BOOL_FLAGS, '--all']);
+
+const ALL_KNOWN_FLAGS: ReadonlySet<string> = new Set([
+  ...OPEN_VALUE_FLAGS,
+  ...LIST_VALUE_FLAGS,
+  ...CLOSE_VALUE_FLAGS,
+  ...CLOSE_BOOL_FLAGS,
+  '-h',
+]);
+
 function parseStrictInt(raw: string): number | null {
   if (!STRICT_INT_RE.test(raw)) return null;
   const parsed = Number(raw);
   return Number.isSafeInteger(parsed) ? parsed : null;
+}
+
+function isKnownOptionToken(token: string): boolean {
+  if (token === '--' || token === '-h') return true;
+  if (!token.startsWith('--')) return false;
+  const eqIdx = token.indexOf('=');
+  const name = eqIdx >= 0 ? token.slice(0, eqIdx) : token;
+  return ALL_KNOWN_FLAGS.has(name);
+}
+
+function hasStandaloneJsonFlag(args: readonly string[]): boolean {
+  for (const token of args) {
+    if (token === '--') break;
+    if (token === '--json') return true;
+  }
+  return false;
 }
 
 async function readCredentialFromPath(credentialPath: string): Promise<DaemonCredential | null> {
@@ -90,6 +129,27 @@ interface ParsedArgs {
   positionals: string[];
   values: Map<string, string>;
   flags: Set<string>;
+}
+
+/**
+ * Consume a value flag's argument strictly:
+ * - Supports `--flag=value` (required for literal values starting with `--`).
+ * - Rejects missing values and space-separated tokens that match any known CLI option.
+ */
+function readFlagValue(
+  args: readonly string[],
+  index: number,
+  flagName: string,
+  inlineValue: string | undefined,
+): { ok: true; value: string; nextIndex: number } | { ok: false; error: string } {
+  if (inlineValue !== undefined) {
+    return { ok: true, value: inlineValue, nextIndex: index };
+  }
+  const next = args[index + 1];
+  if (next === undefined || isKnownOptionToken(next)) {
+    return { ok: false, error: `Missing value for ${flagName}` };
+  }
+  return { ok: true, value: next, nextIndex: index + 1 };
 }
 
 function parseFlags(
@@ -133,16 +193,10 @@ function parseFlags(
       continue;
     }
     if (valueFlags.has(flagName)) {
-      if (inlineValue !== undefined) {
-        values.set(flagName, inlineValue);
-      } else {
-        const next = args[i + 1];
-        if (next === undefined) {
-          return { ok: false, error: `Missing value for ${flagName}` };
-        }
-        values.set(flagName, next);
-        i += 1;
-      }
+      const read = readFlagValue(args, i, flagName, inlineValue);
+      if (!read.ok) return read;
+      values.set(flagName, read.value);
+      i = read.nextIndex;
       continue;
     }
     return { ok: false, error: `Unknown option: ${flagName}` };
@@ -151,13 +205,33 @@ function parseFlags(
   return { ok: true, value: { positionals, values, flags } };
 }
 
-function extractHomeArg(
+function extractLeadingHomeFlag(
+  args: readonly string[],
+): { ok: true; home?: string; rest: string[] } | { ok: false; error: string } {
+  let home: string | undefined;
+  let i = 0;
+  while (i < args.length) {
+    const token = args[i]!;
+    if (token !== '--home' && !token.startsWith('--home=')) break;
+    const eqIdx = token.indexOf('=');
+    const inlineValue = eqIdx >= 0 ? token.slice(eqIdx + 1) : undefined;
+    const read = readFlagValue(args, i, '--home', inlineValue);
+    if (!read.ok) return read;
+    if (!read.value.trim()) {
+      return { ok: false, error: 'Missing value for --home' };
+    }
+    home = read.value.trim();
+    i = read.nextIndex + 1;
+  }
+  return { ok: true, ...(home !== undefined ? { home } : {}), rest: args.slice(i) };
+}
+
+function extractHomeFlagForTrust(
   args: readonly string[],
 ): { ok: true; home?: string; rest: string[] } | { ok: false; error: string } {
   const rest: string[] = [];
   let home: string | undefined;
   let afterDoubleDash = false;
-
   for (let i = 0; i < args.length; i += 1) {
     const token = args[i]!;
     if (afterDoubleDash) {
@@ -169,27 +243,39 @@ function extractHomeArg(
       rest.push(token);
       continue;
     }
-    if (token === '--home') {
-      const next = args[i + 1];
-      if (!next || !next.trim()) {
+    if (token === '--home' || token.startsWith('--home=')) {
+      const eqIdx = token.indexOf('=');
+      const inlineValue = eqIdx >= 0 ? token.slice(eqIdx + 1) : undefined;
+      const read = readFlagValue(args, i, '--home', inlineValue);
+      if (!read.ok) return read;
+      if (!read.value.trim()) {
         return { ok: false, error: 'Missing value for --home' };
       }
-      home = next.trim();
-      i += 1;
-      continue;
-    }
-    if (token.startsWith('--home=')) {
-      const val = token.slice('--home='.length).trim();
-      if (!val) {
-        return { ok: false, error: 'Missing value for --home' };
-      }
-      home = val;
+      home = read.value.trim();
+      i = read.nextIndex;
       continue;
     }
     rest.push(token);
   }
-
   return { ok: true, ...(home !== undefined ? { home } : {}), rest };
+}
+
+function resolveHomeOverride(
+  leadingHome: string | undefined,
+  parsedValues: Map<string, string>,
+  defaultStateDir: string,
+  defaultCredentialPath: string,
+): { ok: true; stateDir: string; credentialPath: string } | { ok: false; error: string } {
+  const rawSubHome = parsedValues.get('--home');
+  if (rawSubHome !== undefined && !rawSubHome.trim()) {
+    return { ok: false, error: 'Missing value for --home' };
+  }
+  const effectiveHome = rawSubHome !== undefined ? rawSubHome.trim() : leadingHome;
+  if (effectiveHome !== undefined) {
+    const stateDir = resolve(effectiveHome);
+    return { ok: true, stateDir, credentialPath: join(stateDir, 'server.json') };
+  }
+  return { ok: true, stateDir: defaultStateDir, credentialPath: defaultCredentialPath };
 }
 
 function formatEndpoint(host: string, port: number): string {
@@ -215,7 +301,7 @@ export async function runFullPortForwardCli(
   const fail = (
     reason: MCPErrorReason,
     error: string,
-    useJson: boolean = argv.includes('--json'),
+    useJson: boolean = hasStandaloneJsonFlag(argv),
   ): FullPortForwardCliResult => {
     if (useJson) {
       writeStdout(`${JSON.stringify({ ok: false, reason, error })}\n`);
@@ -225,18 +311,14 @@ export async function runFullPortForwardCli(
     return { exitCode: 1, stdout, stderr };
   };
 
-  const homeExtracted = extractHomeArg(argv);
-  if (!homeExtracted.ok) {
-    return fail(MCP_ERROR_REASONS.VALIDATION_FAILED, homeExtracted.error);
-  }
-  const restArgs = homeExtracted.rest;
-  const effectiveStateDir = homeExtracted.home !== undefined
-    ? resolve(homeExtracted.home)
-    : (deps.stateDir ?? imcodesStateDir(env));
-  const effectiveCredentialPath = homeExtracted.home !== undefined
-    ? join(effectiveStateDir, 'server.json')
-    : (deps.credentialPath ?? join(effectiveStateDir, 'server.json'));
+  const defaultStateDir = deps.stateDir ?? imcodesStateDir(env);
+  const defaultCredentialPath = deps.credentialPath ?? join(defaultStateDir, 'server.json');
 
+  const leading = extractLeadingHomeFlag(argv);
+  if (!leading.ok) {
+    return fail(MCP_ERROR_REASONS.VALIDATION_FAILED, leading.error);
+  }
+  const restArgs = leading.rest;
   const sub = restArgs[0];
   if (!sub || sub === '--help' || sub === '-h') {
     writeStdout(USAGE_TEXT);
@@ -244,8 +326,17 @@ export async function runFullPortForwardCli(
   }
 
   if (sub === 'identity' || sub === 'trust') {
+    const trustHome = extractHomeFlagForTrust(restArgs);
+    if (!trustHome.ok) {
+      return fail(MCP_ERROR_REASONS.VALIDATION_FAILED, trustHome.error, hasStandaloneJsonFlag(restArgs));
+    }
+    const effectiveHome = trustHome.home ?? leading.home;
+    const effectiveStateDir = effectiveHome !== undefined ? resolve(effectiveHome) : defaultStateDir;
+    const effectiveCredentialPath = effectiveHome !== undefined
+      ? join(effectiveStateDir, 'server.json')
+      : defaultCredentialPath;
     const runTrust = deps.runTrustCli ?? runPortForwardCliCommand;
-    const code = await runTrust(restArgs, {
+    const code = await runTrust(trustHome.rest, {
       role: 'full',
       stateDir: effectiveStateDir,
       credentialPath: effectiveCredentialPath,
@@ -256,7 +347,7 @@ export async function runFullPortForwardCli(
   }
 
   const subArgs = restArgs.slice(1);
-  const buildMachineDeps = () => {
+  const buildMachineDeps = (effectiveStateDir: string, effectiveCredentialPath: string) => {
     const credLoader = deps.loadCredential
       ?? ((_stateDir: string, credPath: string) => readCredentialFromPath(credPath));
     // Always evaluate session authority against the real process env — --home
@@ -274,18 +365,17 @@ export async function runFullPortForwardCli(
   };
 
   if (sub === 'open') {
-    const parsed = parseFlags(
-      subArgs,
-      new Set(['--listen-port', '--listen-node', '--target-host', '--ttl', '--transport', '--label']),
-      new Set(['--json', '--help']),
-    );
-    if (!parsed.ok) return fail(MCP_ERROR_REASONS.VALIDATION_FAILED, parsed.error);
+    const parsed = parseFlags(subArgs, OPEN_VALUE_FLAGS, COMMON_BOOL_FLAGS);
+    if (!parsed.ok) return fail(MCP_ERROR_REASONS.VALIDATION_FAILED, parsed.error, hasStandaloneJsonFlag(subArgs));
     if (parsed.value.flags.has('--help')) {
       writeStdout(USAGE_TEXT);
       return { exitCode: 0, stdout, stderr };
     }
     const { positionals, values, flags } = parsed.value;
     const useJson = flags.has('--json');
+    const resolvedPaths = resolveHomeOverride(leading.home, values, defaultStateDir, defaultCredentialPath);
+    if (!resolvedPaths.ok) return fail(MCP_ERROR_REASONS.VALIDATION_FAILED, resolvedPaths.error, useJson);
+
     if (positionals.length !== 2) {
       return fail(MCP_ERROR_REASONS.VALIDATION_FAILED, 'Usage: imcodes port-forward open <targetNode> <targetPort> [options]', useJson);
     }
@@ -374,7 +464,7 @@ export async function runFullPortForwardCli(
     }
 
     try {
-      const machineDeps = buildMachineDeps();
+      const machineDeps = buildMachineDeps(resolvedPaths.stateDir, resolvedPaths.credentialPath);
       if (!machineDeps.portForwardOpen) {
         return fail(MCP_ERROR_REASONS.FEATURE_DISABLED, 'port forwarding is not available on this node', useJson);
       }
@@ -415,18 +505,21 @@ export async function runFullPortForwardCli(
   }
 
   if (sub === 'list') {
-    const parsed = parseFlags(subArgs, new Set(['--node']), new Set(['--json', '--help']));
-    if (!parsed.ok) return fail(MCP_ERROR_REASONS.VALIDATION_FAILED, parsed.error);
+    const parsed = parseFlags(subArgs, LIST_VALUE_FLAGS, COMMON_BOOL_FLAGS);
+    if (!parsed.ok) return fail(MCP_ERROR_REASONS.VALIDATION_FAILED, parsed.error, hasStandaloneJsonFlag(subArgs));
     if (parsed.value.flags.has('--help')) {
       writeStdout(USAGE_TEXT);
       return { exitCode: 0, stdout, stderr };
     }
-    const useJson = parsed.value.flags.has('--json');
-    if (parsed.value.positionals.length > 0) {
+    const { positionals, values, flags } = parsed.value;
+    const useJson = flags.has('--json');
+    const resolvedPaths = resolveHomeOverride(leading.home, values, defaultStateDir, defaultCredentialPath);
+    if (!resolvedPaths.ok) return fail(MCP_ERROR_REASONS.VALIDATION_FAILED, resolvedPaths.error, useJson);
+    if (positionals.length > 0) {
       return fail(MCP_ERROR_REASONS.VALIDATION_FAILED, 'Usage: imcodes port-forward list [--node <node>] [--home <dir>] [--json]', useJson);
     }
     let node: string | undefined;
-    const rawNode = parsed.value.values.get('--node');
+    const rawNode = values.get('--node');
     if (rawNode !== undefined) {
       const valid = validatePortForwardNodeRef(rawNode);
       if (!valid) return fail(MCP_ERROR_REASONS.VALIDATION_FAILED, `Invalid node filter: ${rawNode}`, useJson);
@@ -434,7 +527,7 @@ export async function runFullPortForwardCli(
     }
 
     try {
-      const machineDeps = buildMachineDeps();
+      const machineDeps = buildMachineDeps(resolvedPaths.stateDir, resolvedPaths.credentialPath);
       if (!machineDeps.portForwardList) {
         return fail(MCP_ERROR_REASONS.FEATURE_DISABLED, 'port forwarding is not available on this node', useJson);
       }
@@ -468,29 +561,43 @@ export async function runFullPortForwardCli(
   }
 
   if (sub === 'close') {
-    const parsed = parseFlags(subArgs, new Set(['--node']), new Set(['--all', '--json', '--help']));
-    if (!parsed.ok) return fail(MCP_ERROR_REASONS.VALIDATION_FAILED, parsed.error);
+    const parsed = parseFlags(subArgs, CLOSE_VALUE_FLAGS, CLOSE_BOOL_FLAGS);
+    if (!parsed.ok) return fail(MCP_ERROR_REASONS.VALIDATION_FAILED, parsed.error, hasStandaloneJsonFlag(subArgs));
     if (parsed.value.flags.has('--help')) {
       writeStdout(USAGE_TEXT);
       return { exitCode: 0, stdout, stderr };
     }
     const { positionals, values, flags } = parsed.value;
     const useJson = flags.has('--json');
+    const resolvedPaths = resolveHomeOverride(leading.home, values, defaultStateDir, defaultCredentialPath);
+    if (!resolvedPaths.ok) return fail(MCP_ERROR_REASONS.VALIDATION_FAILED, resolvedPaths.error, useJson);
     if (positionals.length > 1) {
       return fail(MCP_ERROR_REASONS.VALIDATION_FAILED, 'Usage: imcodes port-forward close [<tunnelId> | --all [--node <node>]] [--home <dir>] [--json]', useJson);
     }
-    const tunnelId = positionals[0]?.trim() || undefined;
+
+    const hasTunnelIdArg = positionals.length > 0;
     const all = flags.has('--all');
     const rawNode = values.get('--node');
 
-    if (tunnelId && all) {
+    // Enforce positional-vs-bulk mutual exclusion BEFORE trimming/validating so
+    // inputs like `close "   " --all` can never fall through to a bulk close.
+    if (hasTunnelIdArg && all) {
       return fail(MCP_ERROR_REASONS.VALIDATION_FAILED, 'Cannot combine <tunnelId> with --all', useJson);
     }
-    if (!tunnelId && !all) {
+    if (hasTunnelIdArg && rawNode !== undefined) {
+      return fail(MCP_ERROR_REASONS.VALIDATION_FAILED, 'Cannot combine <tunnelId> with --node', useJson);
+    }
+    if (!hasTunnelIdArg && !all) {
       return fail(MCP_ERROR_REASONS.VALIDATION_FAILED, 'Specify <tunnelId> or --all', useJson);
     }
-    if (tunnelId && rawNode !== undefined) {
-      return fail(MCP_ERROR_REASONS.VALIDATION_FAILED, 'Cannot combine <tunnelId> with --node', useJson);
+
+    let tunnelId: string | undefined;
+    if (hasTunnelIdArg) {
+      const trimmed = positionals[0]!.trim();
+      if (!trimmed) {
+        return fail(MCP_ERROR_REASONS.VALIDATION_FAILED, 'tunnelId must not be empty', useJson);
+      }
+      tunnelId = trimmed;
     }
 
     let node: string | undefined;
@@ -501,7 +608,7 @@ export async function runFullPortForwardCli(
     }
 
     try {
-      const machineDeps = buildMachineDeps();
+      const machineDeps = buildMachineDeps(resolvedPaths.stateDir, resolvedPaths.credentialPath);
       if (!machineDeps.portForwardClose) {
         return fail(MCP_ERROR_REASONS.FEATURE_DISABLED, 'port forwarding is not available on this node', useJson);
       }

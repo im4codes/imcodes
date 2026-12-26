@@ -141,15 +141,29 @@ describe('runFullPortForwardCli', () => {
     expect(JSON.parse(jsonRes.stdout)).toEqual({ ok: true, tunnel: sampleTunnel });
   });
 
-  it('keeps human output when --label literally equals --json', async () => {
-    const portForwardOpen = vi.fn(async () => ({ ok: false as const, reason: MCP_ERROR_REASONS.TARGET_UNAVAILABLE, error: 'boom' }));
-    const res = await runFullPortForwardCli(['open', '4668926325', '8080', '--label', '--json'], {
+  it('accepts literal -- values via explicit equals syntax while rejecting space-separated known flags', async () => {
+    const portForwardOpen = vi.fn(async () => ({ ok: true as const, tunnel: sampleTunnel }));
+    const eqRes = await runFullPortForwardCli(['open', '4668926325', '8080', '--label=--json'], {
       env: {},
       createDaemonMachineToolDeps: () => ({ portForwardOpen }),
     });
-    expect(res.exitCode).toBe(1);
-    expect(res.stdout).toBe('');
-    expect(res.stderr).toContain('boom');
+    expect(eqRes.exitCode).toBe(0);
+    expect(portForwardOpen).toHaveBeenCalledWith(expect.objectContaining({ label: '--json' }));
+    expect(eqRes.stdout).toContain(sampleTunnel.tunnelId);
+    expect(() => JSON.parse(eqRes.stdout)).toThrow();
+
+    portForwardOpen.mockClear();
+    const spaceRes = await runFullPortForwardCli(['open', '4668926325', '8080', '--label', '--json'], {
+      env: {},
+      createDaemonMachineToolDeps: () => ({ portForwardOpen }),
+    });
+    expect(spaceRes.exitCode).toBe(1);
+    expect(JSON.parse(spaceRes.stdout)).toMatchObject({
+      ok: false,
+      reason: MCP_ERROR_REASONS.VALIDATION_FAILED,
+      error: 'Missing value for --label',
+    });
+    expect(portForwardOpen).not.toHaveBeenCalled();
   });
 
   it('propagates open failure reason and guidance cleanly in human and --json modes', async () => {
@@ -295,9 +309,13 @@ describe('runFullPortForwardCli', () => {
     const invalidCases: string[][] = [
       ['close'],
       ['close', 'tun_1', '--all'],
+      ['close', '   ', '--all'],
+      ['close', '', '--all'],
       ['close', 'tun_1', '--node', '4668926325'],
+      ['close', '   ', '--node', '4668926325'],
       ['close', 'tun_1', 'tun_2'],
       ['close', ''],
+      ['close', '   '],
     ];
     portForwardClose.mockClear();
     for (const args of invalidCases) {
@@ -312,6 +330,43 @@ describe('runFullPortForwardCli', () => {
       });
     }
     expect(portForwardClose).not.toHaveBeenCalled();
+  });
+
+  it('rejects missing values followed by known options across open, list, close, identity, and trust with JSON errors', async () => {
+    const factory = vi.fn();
+    const runTrustCli = vi.fn();
+    const missingValueCases: Array<{ args: string[]; expectedError: string }> = [
+      { args: ['list', '--node', '--json'], expectedError: 'Missing value for --node' },
+      { args: ['list', '--home', '--json'], expectedError: 'Missing value for --home' },
+      { args: ['close', '--all', '--node', '--json'], expectedError: 'Missing value for --node' },
+      { args: ['close', '--home', '--all', '--json'], expectedError: 'Missing value for --home' },
+      { args: ['open', '4668926325', '8080', '--home', '--json'], expectedError: 'Missing value for --home' },
+      { args: ['open', '4668926325', '8080', '--transport', '--json'], expectedError: 'Missing value for --transport' },
+      { args: ['open', '4668926325', '8080', '--listen-port', '--json'], expectedError: 'Missing value for --listen-port' },
+      { args: ['open', '4668926325', '8080', '--target-host', '--json'], expectedError: 'Missing value for --target-host' },
+      { args: ['open', '4668926325', '8080', '--ttl', '--json'], expectedError: 'Missing value for --ttl' },
+      { args: ['open', '4668926325', '8080', '--listen-node', '--json'], expectedError: 'Missing value for --listen-node' },
+      { args: ['--home', '--json'], expectedError: 'Missing value for --home' },
+      { args: ['--home', '   ', 'list', '--json'], expectedError: 'Missing value for --home' },
+      { args: ['list', '--home=   ', '--json'], expectedError: 'Missing value for --home' },
+      { args: ['identity', '--home', '--json'], expectedError: 'Missing value for --home' },
+      { args: ['trust', 'list', '--home', '--json'], expectedError: 'Missing value for --home' },
+    ];
+    for (const { args, expectedError } of missingValueCases) {
+      const res = await runFullPortForwardCli(args, {
+        env: {},
+        createDaemonMachineToolDeps: factory,
+        runTrustCli,
+      });
+      expect(res.exitCode, `args=${JSON.stringify(args)}`).toBe(1);
+      expect(JSON.parse(res.stdout), `args=${JSON.stringify(args)}`).toEqual({
+        ok: false,
+        reason: MCP_ERROR_REASONS.VALIDATION_FAILED,
+        error: expectedError,
+      });
+    }
+    expect(factory).not.toHaveBeenCalled();
+    expect(runTrustCli).not.toHaveBeenCalled();
   });
 
   it('scopes identity, trust, and server.json cleanly with --home', async () => {
@@ -349,6 +404,23 @@ describe('runFullPortForwardCli', () => {
       }),
     });
     expect(capturedCred).toEqual({
+      serverUrl: 'http://127.0.0.1:9999',
+      serverId: 'srv_scoped_1',
+      token: 'tok_scoped_1',
+    });
+
+    let leadingCred: unknown = null;
+    const leadingRes = await runFullPortForwardCli(['--home', home, 'list', '--json'], {
+      env: {},
+      createDaemonMachineToolDeps: (overrides: DaemonMachineToolDepsOverrides) => ({
+        portForwardList: async () => {
+          leadingCred = await overrides.loadCredential?.();
+          return { ok: true, tunnels: [] };
+        },
+      }),
+    });
+    expect(leadingRes.exitCode).toBe(0);
+    expect(leadingCred).toEqual({
       serverUrl: 'http://127.0.0.1:9999',
       serverId: 'srv_scoped_1',
       token: 'tok_scoped_1',
