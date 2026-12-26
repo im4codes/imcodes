@@ -443,7 +443,7 @@ exit 0
 
   it('uses per-user log path in scripts/restart-daemon.sh to avoid multi-user /tmp collisions', () => {
     const sh = readFileSync(join(REPO_ROOT, 'scripts', 'restart-daemon.sh'), 'utf8');
-    expect(sh).toContain('LOG="${TMPDIR:-/tmp}/imcodes-restart-daemon-$(id -u).log"');
+    expect(sh).toContain('LOG="${TMPDIR:-/tmp}/imcodes-restart-daemon-${EUID:-${UID:-0}}.log"');
     expect(sh).not.toContain('LOG="${TMPDIR:-/tmp}/imcodes-restart-daemon.log"');
   });
 });

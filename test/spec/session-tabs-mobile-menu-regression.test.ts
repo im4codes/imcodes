@@ -28,7 +28,7 @@ describe('SessionTabs mobile context menu regression', () => {
       /const onTabPointerLeave\s*=\s*useCallback\([\s\S]*?if\s*\(pointerDragRef\.current\?\.pointerId\s*===\s*e\.pointerId\)\s*return;[\s\S]*?onTabPointerCancel\(e\)/,
     );
     expect(source).toContain('onContextMenu={(e) => openCtx(e, item)}');
-    expect(source).toContain('togglePin(ctx.session.name)');
+    expect(source).toContain('togglePin(ctxSession.name)');
   });
 
   it('prevents the mobile long-press menu from being swallowed by native callouts', () => {
