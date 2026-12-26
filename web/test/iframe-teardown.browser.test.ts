@@ -13,13 +13,7 @@ const WEB_DIR = resolve(TEST_DIR, '..');
 const require = createRequire(import.meta.url);
 const { chromium } = require('playwright') as typeof import('playwright');
 
-function resolveChromeExecutable(): string | undefined {
-  try {
-    const bundled = chromium.executablePath();
-    if (bundled && existsSync(bundled)) return bundled;
-  } catch {
-    // Fall back to system browser paths below.
-  }
+function resolveSystemChromeExecutable(): string | undefined {
   for (const p of [
     '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
     '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
@@ -28,6 +22,30 @@ function resolveChromeExecutable(): string | undefined {
     if (existsSync(p)) return p;
   }
   return undefined;
+}
+
+function isMissingBrowserError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return /Executable doesn't exist|Please run the following command to download new browsers/i.test(msg);
+}
+
+async function launchChromiumOrSkip(): Promise<import('playwright').Browser | null> {
+  const launchArgs = ['--no-sandbox', '--disable-gpu'];
+  // Use Playwright's default headless resolution first so CI runners with only
+  // chromium_headless_shell installed execute the full real-browser suite.
+  try {
+    return await chromium.launch({ headless: true, args: launchArgs });
+  } catch (err) {
+    if (!isMissingBrowserError(err)) throw err;
+  }
+  const systemExec = resolveSystemChromeExecutable();
+  if (!systemExec) return null;
+  try {
+    return await chromium.launch({ headless: true, executablePath: systemExec, args: launchArgs });
+  } catch (err) {
+    if (!isMissingBrowserError(err)) throw err;
+    return null;
+  }
 }
 
 function listen(server: Server): Promise<number> {
@@ -47,11 +65,11 @@ describe('iframe-teardown dual-origin real Chromium WindowProxy preservation', (
   let hostUrl = '';
   let crossUrl = '';
   let bundleJs = '';
-  let chromeExecutable: string | undefined;
+  let browser: import('playwright').Browser | null = null;
 
   beforeAll(async () => {
-    chromeExecutable = resolveChromeExecutable();
-    if (!chromeExecutable) return;
+    browser = await launchChromiumOrSkip();
+    if (!browser) return;
 
     hostServer = createServer((_req, res) => {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -117,20 +135,17 @@ describe('iframe-teardown dual-origin real Chromium WindowProxy preservation', (
 
   afterAll(async () => {
     const closes: Array<Promise<void>> = [];
+    if (browser) closes.push(browser.close());
     if (hostServer) closes.push(new Promise<void>((r) => hostServer!.close(() => r())));
     if (crossServer) closes.push(new Promise<void>((r) => crossServer!.close(() => r())));
     await Promise.all(closes);
   });
 
   it('preserves exact WindowProxy across moveBefore unmount AND in-place !moveBefore offload until about:blank commits', async () => {
-    if (!chromeExecutable) return;
-    const browser = await chromium.launch({
-      headless: true,
-      executablePath: chromeExecutable,
-      args: ['--no-sandbox', '--disable-gpu'],
-    });
+    if (!browser) return;
+    const activeBrowser = browser;
+    const page = await activeBrowser.newPage();
     try {
-      const page = await browser.newPage();
       await page.goto(hostUrl, { waitUntil: 'load' });
       await page.addScriptTag({ content: bundleJs });
 
@@ -672,7 +687,7 @@ describe('iframe-teardown dual-origin real Chromium WindowProxy preservation', (
         neverSawNullWs: true,
       });
     } finally {
-      await browser.close();
+      await page.close();
     }
   }, 30000);
 });
