@@ -3203,3 +3203,199 @@ describe('ChatView deliverable entry-point integration', () => {
     expect(optionTexts()).toContain('deliverables.cat_video (1)');
   });
 });
+
+describe('DeliverablesBar foreground overlay interaction & Escape guards', () => {
+  const makeOverlayBarProps = (overrides?: Partial<Parameters<typeof DeliverablesBar>[0]>) => ({
+    expanded: true,
+    onExpandedChange: vi.fn(),
+    items: [] as DeliverableRecord[],
+    total: 0,
+    page: 1,
+    totalPages: 1,
+    counts: { total: 0, pinned: 0, currentSession: 0 },
+    scope: DELIVERABLE_SCOPES.ALL,
+    category: 'all' as const,
+    pinnedOnly: false,
+    query: '',
+    loading: false,
+    mutating: false,
+    error: null,
+    currentServerId: 'srv_1',
+    currentProjectDir: '/work',
+    currentSessionName: 'deck_demo_brain',
+    servers: [
+      { id: 'srv_1', name: 'Box 1', online: true },
+      { id: 'srv_2', name: 'Box 2', online: false },
+    ],
+    onScopeChange: vi.fn(),
+    onCategoryChange: vi.fn(),
+    onPinnedOnlyChange: vi.fn(),
+    onQueryChange: vi.fn(),
+    onPageChange: vi.fn(),
+    onOpenItem: vi.fn(),
+    onJumpToSource: vi.fn(),
+    onUpdate: vi.fn().mockResolvedValue(makeDeliverable()),
+    onTogglePin: vi.fn(),
+    onDelete: vi.fn().mockResolvedValue(true),
+    onRefresh: vi.fn(),
+    onDismissError: vi.fn(),
+    onClearFocus: vi.fn(),
+    ...overrides,
+  });
+
+  it('keeps expanded when clicking inside or synchronously closing foreground preview overlays, dialogs, lightbox, and minimized dock', () => {
+    const onExpandedChange = vi.fn();
+    render(h(DeliverablesBar, makeOverlayBarProps({
+      items: [makeDeliverable({ id: 'del_ov_1', title: 'Overlay Item' })],
+      onExpandedChange,
+    })));
+
+    const cases: Array<{ label: string; create: () => { root: HTMLElement; closeBtn: HTMLButtonElement; bodyEl: HTMLElement } }> = [
+      {
+        label: 'desktop floating-panel',
+        create: () => {
+          const root = document.createElement('div');
+          root.className = 'floating-panel';
+          const bodyEl = document.createElement('div');
+          const closeBtn = document.createElement('button');
+          root.append(bodyEl, closeBtn);
+          document.body.appendChild(root);
+          return { root, closeBtn, bodyEl };
+        },
+      },
+      {
+        label: 'mobile floating-panel',
+        create: () => {
+          const root = document.createElement('div');
+          root.className = 'floating-panel is-mobile';
+          const bodyEl = document.createElement('div');
+          const closeBtn = document.createElement('button');
+          root.append(bodyEl, closeBtn);
+          document.body.appendChild(root);
+          return { root, closeBtn, bodyEl };
+        },
+      },
+      {
+        label: 'deliverable-file-browser-window',
+        create: () => {
+          const root = document.createElement('div');
+          root.dataset.testid = 'deliverable-file-browser-window';
+          const bodyEl = document.createElement('div');
+          const closeBtn = document.createElement('button');
+          root.append(bodyEl, closeBtn);
+          document.body.appendChild(root);
+          return { root, closeBtn, bodyEl };
+        },
+      },
+      {
+        label: 'minimized-doc-dock',
+        create: () => {
+          const root = document.createElement('div');
+          root.className = 'minimized-doc-dock';
+          root.dataset.testid = 'minimized-doc-dock';
+          const bodyEl = document.createElement('div');
+          const closeBtn = document.createElement('button');
+          root.append(bodyEl, closeBtn);
+          document.body.appendChild(root);
+          return { root, closeBtn, bodyEl };
+        },
+      },
+      {
+        label: 'image lightbox',
+        create: () => {
+          const root = document.createElement('div');
+          root.className = 'fb-lightbox';
+          root.setAttribute('role', 'dialog');
+          root.setAttribute('aria-modal', 'true');
+          const bodyEl = document.createElement('img');
+          const closeBtn = document.createElement('button');
+          root.append(bodyEl, closeBtn);
+          document.body.appendChild(root);
+          return { root, closeBtn, bodyEl };
+        },
+      },
+      {
+        label: 'foreground role=dialog',
+        create: () => {
+          const root = document.createElement('div');
+          root.setAttribute('role', 'dialog');
+          const bodyEl = document.createElement('div');
+          const closeBtn = document.createElement('button');
+          root.append(bodyEl, closeBtn);
+          document.body.appendChild(root);
+          return { root, closeBtn, bodyEl };
+        },
+      },
+    ];
+
+    for (const c of cases) {
+      const { root, closeBtn, bodyEl } = c.create();
+      // 1. Clicking inside overlay content keeps deliverables expanded
+      fireEvent.click(bodyEl);
+      expect(onExpandedChange, `${c.label} inner click`).not.toHaveBeenCalled();
+
+      // 2. Clicking close button that synchronously unmounts the entire overlay before
+      //    click bubbles to document still keeps deliverables expanded via composedPath()
+      closeBtn.addEventListener('click', () => {
+        root.remove();
+      });
+      const detachClick = new MouseEvent('click', { bubbles: true });
+      Object.defineProperty(detachClick, 'composedPath', {
+        value: () => [closeBtn, root, document.body, document, window],
+      });
+      closeBtn.dispatchEvent(detachClick);
+      expect(document.body.contains(root), `${c.label} detached`).toBe(false);
+      expect(onExpandedChange, `${c.label} synchronous close`).not.toHaveBeenCalled();
+    }
+
+    // 3. Clicking ordinary blank area outside closes DeliverablesBar normally
+    const chatBlank = document.createElement('div');
+    chatBlank.className = 'chat-view';
+    document.body.appendChild(chatBlank);
+    fireEvent.click(chatBlank);
+    expect(onExpandedChange).toHaveBeenCalledWith(false);
+    chatBlank.remove();
+  });
+
+  it('ignores Escape when a visible foreground overlay is open or just unmounted via composedPath, and closes once minimized or gone', () => {
+    const onExpandedChange = vi.fn();
+    render(h(DeliverablesBar, makeOverlayBarProps({
+      items: [makeDeliverable({ id: 'del_ov_esc', title: 'Escape Item' })],
+      onExpandedChange,
+    })));
+
+    // 1. Visible floating-panel blocks Escape
+    const panel = document.createElement('div');
+    panel.className = 'floating-panel';
+    const nested = document.createElement('div');
+    panel.appendChild(nested);
+    document.body.appendChild(panel);
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(onExpandedChange).not.toHaveBeenCalled();
+
+    // 2. Minimized floating-panel (even with nested dialog inside) does NOT block Escape
+    panel.classList.add('is-minimized');
+    const hiddenDialog = document.createElement('div');
+    hiddenDialog.setAttribute('role', 'dialog');
+    panel.appendChild(hiddenDialog);
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(onExpandedChange).toHaveBeenCalledTimes(1);
+    expect(onExpandedChange).toHaveBeenCalledWith(false);
+
+    // 3. Detached overlay in Escape composedPath (closed by its own keydown listener first) still blocks closing DeliverablesBar
+    onExpandedChange.mockClear();
+    panel.classList.remove('is-minimized');
+    panel.remove();
+    const escEvent = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true });
+    Object.defineProperty(escEvent, 'composedPath', {
+      value: () => [nested, panel, document.body, document, window],
+    });
+    document.dispatchEvent(escEvent);
+    expect(onExpandedChange).not.toHaveBeenCalled();
+
+    // 4. Plain Escape with no overlay closes DeliverablesBar normally
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(onExpandedChange).toHaveBeenCalledTimes(1);
+    expect(onExpandedChange).toHaveBeenCalledWith(false);
+  });
+});

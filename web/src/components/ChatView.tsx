@@ -6050,7 +6050,6 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       const revealBaseDir = rec.projectDir ?? workdir ?? null;
       const resolved = resolveDeliverableRevealPaths(targetPath, item.kind, revealBaseDir);
       if (onRevealDirectory) {
-        setHeaderPopover(null);
         onRevealDirectory({
           dir: resolved.dir,
           highlightPath: resolved.highlightPath,

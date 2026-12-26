@@ -270,6 +270,59 @@ function readIsMobileViewport(): boolean {
   return window.innerWidth <= 640;
 }
 
+const FOREGROUND_OVERLAY_SELECTOR = [
+  '.floating-panel',
+  '[data-testid="deliverable-file-browser-window"]',
+  '.deliverable-file-browser-window',
+  '.mobile-deliverable-fb-overlay',
+  '.minimized-doc-dock',
+  '[data-testid="minimized-doc-dock"]',
+  '.fb-lightbox',
+  '.image-lightbox',
+  '.modal-backdrop',
+  '[role="dialog"]:not([data-testid="deliverables-panel"])',
+  '[aria-modal="true"]',
+].join(', ');
+
+const BLOCKING_ESCAPE_OVERLAY_SELECTOR = [
+  '.floating-panel:not(.is-minimized)',
+  '[data-testid="deliverable-file-browser-window"]',
+  '.deliverable-file-browser-window',
+  '.mobile-deliverable-fb-overlay',
+  '.fb-lightbox',
+  '.image-lightbox',
+  '.modal-backdrop',
+  '[role="dialog"]:not([data-testid="deliverables-panel"])',
+  '[aria-modal="true"]',
+].join(', ');
+
+function isInsideSelectorInEvent(event: Event, selector: string, excludeMinimizedPanel = false): boolean {
+  const matches = (el: Element): boolean => {
+    if (!el.matches(selector)) return false;
+    if (excludeMinimizedPanel && el.closest('.floating-panel.is-minimized')) return false;
+    return true;
+  };
+  const path = typeof event.composedPath === 'function' ? event.composedPath() : null;
+  if (path) {
+    for (const node of path) {
+      if (node instanceof Element && matches(node)) return true;
+    }
+  }
+  const target = event.target;
+  if (target instanceof Element) {
+    const closest = target.closest(selector);
+    if (closest && matches(closest)) return true;
+  }
+  return false;
+}
+
+function hasBlockingEscapeOverlay(event: KeyboardEvent): boolean {
+  if (isInsideSelectorInEvent(event, BLOCKING_ESCAPE_OVERLAY_SELECTOR, true)) return true;
+  return Array.from(document.querySelectorAll(BLOCKING_ESCAPE_OVERLAY_SELECTOR)).some(
+    (el) => !el.closest('.floating-panel.is-minimized'),
+  );
+}
+
 export function DeliverablesBar({
   expanded,
   onExpandedChange,
@@ -448,10 +501,13 @@ export function DeliverablesBar({
           || (path && path.includes(panelRef.current))
         ),
       );
-      if (!inBar && !inPanel) onExpandedChange(false);
+      if (!inBar && !inPanel && !isInsideSelectorInEvent(event, FOREGROUND_OVERLAY_SELECTOR)) {
+        onExpandedChange(false);
+      }
     };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
+        if (hasBlockingEscapeOverlay(event)) return;
         if (editingId) setEditingId(null);
         else if (confirmDeleteId) setConfirmDeleteId(null);
         else onExpandedChange(false);

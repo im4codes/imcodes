@@ -199,9 +199,10 @@ describe('Deliverable standalone file reveal behavior', () => {
       canShare: false,
     });
     expect(v.container.querySelector('.chat-file-panel')).toBeNull();
+    // Same-server reveal keeps DeliverablesBar expanded so users can inspect multiple items continuously.
+    expect(v.queryByTestId('deliverables-panel')).not.toBeNull();
 
-    // 2. Re-open DeliverablesBar popover and click LOCAL_DIR -> highlightPath is undefined, still no right panel
-    fireEvent.click(await v.findByTestId('deliverables-trigger'));
+    // 2. Directly click LOCAL_DIR inside the still-open DeliverablesBar popover -> highlightPath is undefined, still no right panel
     const card2 = await v.findByTestId('deliverables-card');
     if (!card2.querySelector('.deliverable-item-open')) {
       fireEvent.click(card2.querySelector('.deliverables-card-title-btn')!);
@@ -771,8 +772,10 @@ describe('Deliverable standalone file reveal behavior', () => {
         highlightPath: '/custom-proj/docs/notes.md',
         rootPath: '/custom-proj',
       }));
-      // 2. Unknown cross-server target (not in machinePresence) is forwarded to app.tsx instead of failing offline.
-      fireEvent.click(await v.findByTestId('deliverables-trigger'));
+      // Same-server reveal keeps DeliverablesBar open.
+      expect(v.queryByTestId('deliverables-panel')).not.toBeNull();
+      // 2. Unknown cross-server target (not in machinePresence) is forwarded to app.tsx instead of failing offline,
+      //    and closes the DeliverablesBar popover.
       const card2 = await v.findByTestId('deliverables-card');
       if (!card2.querySelector('.deliverable-item-open')) {
         fireEvent.click(card2.querySelector('.deliverables-card-title-btn')!);
@@ -782,6 +785,7 @@ describe('Deliverable standalone file reveal behavior', () => {
       expect(remoteRequests).toEqual(['srv-shared-first-visit']);
       expect(peekPendingDeliverableOpenRemote()?.serverId).toBe('srv-shared-first-visit');
       expect(notices).toEqual([]);
+      expect(v.queryByTestId('deliverables-panel')).toBeNull();
       v.unmount();
     } finally {
       unsubRemote();
