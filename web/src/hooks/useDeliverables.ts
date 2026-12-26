@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import {
   DELIVERABLE_FILTER_CATEGORIES,
+  DELIVERABLE_FILTER_CATEGORY_LIST,
   DELIVERABLE_ITEM_KINDS,
   DELIVERABLE_LIMITS,
   DELIVERABLE_SCOPES,
   deliverableItemIdentityKey,
+  type DeliverableCategoryCounts,
   type DeliverableFilterCategory,
   type DeliverableRecord,
   type DeliverableScope,
@@ -26,6 +28,22 @@ export interface DeliverableCountsState {
   total: number;
   pinned: number;
   currentSession: number;
+  byCategory?: DeliverableCategoryCounts;
+}
+
+function normalizeByCategory(raw: unknown): DeliverableCategoryCounts | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const src = raw as Record<string, unknown>;
+  const out: DeliverableCategoryCounts = {};
+  let hasAny = false;
+  for (const cat of DELIVERABLE_FILTER_CATEGORY_LIST) {
+    const val = src[cat];
+    if (typeof val === 'number' && Number.isFinite(val) && val >= 0) {
+      out[cat] = Math.trunc(val);
+      hasAny = true;
+    }
+  }
+  return hasAny ? out : undefined;
 }
 
 export interface UseDeliverablesOptions {
@@ -104,6 +122,7 @@ function isEmptyIdlePanelState(prev: WindowPanelState, gen: number): boolean {
     && prev.counts.total === 0
     && prev.counts.pinned === 0
     && prev.counts.currentSession === 0
+    && prev.counts.byCategory === undefined
     && prev.loading === false
     && prev.error === null
   );
@@ -304,6 +323,7 @@ export function useDeliverables({
               currentSession: typeof res.counts?.currentSession === 'number'
                 ? res.counts.currentSession
                 : base.counts.currentSession,
+              byCategory: normalizeByCategory(res.counts?.byCategory),
             },
             error: null,
           };
@@ -327,6 +347,7 @@ export function useDeliverables({
             currentSession: typeof res.counts?.currentSession === 'number'
               ? res.counts.currentSession
               : base.counts.currentSession,
+            byCategory: normalizeByCategory(res.counts?.byCategory),
           },
           loading: false,
           error: null,
@@ -415,6 +436,7 @@ export function useDeliverables({
           return {
             ...base,
             counts: {
+              ...base.counts,
               total: typeof first.counts?.total === 'number' ? first.counts.total : base.counts.total,
               pinned: typeof first.counts?.pinned === 'number' ? first.counts.pinned : base.counts.pinned,
               currentSession: typeof first.counts?.currentSession === 'number'

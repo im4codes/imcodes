@@ -169,10 +169,13 @@ export interface DeliverableRecord {
   items: DeliverableItem[];
 }
 
+export type DeliverableCategoryCounts = Partial<Record<DeliverableFilterCategory, number>>;
+
 export interface DeliverableCounts {
   total: number;
   pinned: number;
   currentSession?: number;
+  byCategory?: DeliverableCategoryCounts;
 }
 
 export interface DeliverableListResponse {

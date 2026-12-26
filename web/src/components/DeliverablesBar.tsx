@@ -6,6 +6,7 @@ import {
   DELIVERABLE_ITEM_KINDS,
   DELIVERABLE_SCOPES,
   isSafeDeliverableUrl,
+  type DeliverableCategoryCounts,
   type DeliverableFilterCategory,
   type DeliverableItem,
   type DeliverableRecord,
@@ -42,7 +43,12 @@ export interface DeliverablesBarProps {
   total: number;
   page: number;
   totalPages: number;
-  counts: { total: number; pinned: number; currentSession: number };
+  counts: {
+    total: number;
+    pinned: number;
+    currentSession: number;
+    byCategory?: DeliverableCategoryCounts;
+  };
   scope: DeliverableScope;
   category: DeliverableFilterCategory;
   pinnedOnly: boolean;
@@ -1169,11 +1175,15 @@ export function DeliverablesBar({
                 onInput={(e) => onCategoryChange((e.currentTarget as HTMLSelectElement).value as DeliverableFilterCategory)}
                 aria-label={t('deliverables.categoryLabel')}
               >
-                {DELIVERABLE_FILTER_CATEGORY_LIST.map((cat) => (
-                  <option key={cat} value={cat}>
-                    {t(`deliverables.cat_${cat}`)}
-                  </option>
-                ))}
+                {DELIVERABLE_FILTER_CATEGORY_LIST.map((cat) => {
+                  const catCount = counts.byCategory?.[cat];
+                  const label = t(`deliverables.cat_${cat}`);
+                  return (
+                    <option key={cat} value={cat}>
+                      {typeof catCount === 'number' && Number.isFinite(catCount) ? `${label} (${catCount})` : label}
+                    </option>
+                  );
+                })}
               </select>
             </div>
 

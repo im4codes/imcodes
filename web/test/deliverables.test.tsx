@@ -2929,4 +2929,167 @@ describe('ChatView deliverable entry-point integration', () => {
     expect(lruRanges.some((r) => r.startTs === 10_000 && r.endTs === 10_500)).toBe(false);
     expect(lruRanges.filter((r) => r.endTs !== Number.POSITIVE_INFINITY)).toHaveLength(16);
   });
+
+  it('renders category counts in dropdown options and degrades gracefully when byCategory is absent', () => {
+    const props = {
+      expanded: true,
+      onExpandedChange: vi.fn(),
+      items: [] as DeliverableRecord[],
+      total: 0,
+      page: 1,
+      totalPages: 1,
+      counts: {
+        total: 12,
+        pinned: 2,
+        currentSession: 5,
+        byCategory: {
+          all: 12,
+          bundle: 2,
+          video: 3,
+          audio: 0,
+          image: 5,
+          document: 1,
+          archive: 0,
+          code: 1,
+          dir: 0,
+          cloud_doc: 2,
+          url: 0,
+          other: 0,
+        },
+      },
+      scope: DELIVERABLE_SCOPES.ALL,
+      category: 'video' as const,
+      pinnedOnly: false,
+      query: '',
+      loading: false,
+      mutating: false,
+      error: null,
+      currentServerId: 'srv_1',
+      currentProjectDir: '/work',
+      currentSessionName: 'deck_demo_brain',
+      onScopeChange: vi.fn(),
+      onCategoryChange: vi.fn(),
+      onPinnedOnlyChange: vi.fn(),
+      onQueryChange: vi.fn(),
+      onPageChange: vi.fn(),
+      onOpenItem: vi.fn(),
+      onJumpToSource: vi.fn(),
+      onUpdate: vi.fn().mockResolvedValue(makeDeliverable()),
+      onTogglePin: vi.fn(),
+      onDelete: vi.fn().mockResolvedValue(true),
+      onRefresh: vi.fn(),
+      onDismissError: vi.fn(),
+      onClearFocus: vi.fn(),
+    };
+    const withCounts = render(h(DeliverablesBar, props));
+    const select = withCounts.getByLabelText('deliverables.categoryLabel') as HTMLSelectElement;
+    const optionTexts = Array.from(select.options).map((o) => o.textContent);
+    expect(optionTexts).toContain('deliverables.cat_all (12)');
+    expect(optionTexts).toContain('deliverables.cat_bundle (2)');
+    expect(optionTexts).toContain('deliverables.cat_video (3)');
+    expect(optionTexts).toContain('deliverables.cat_image (5)');
+    expect(optionTexts).toContain('deliverables.cat_audio (0)');
+    expect(optionTexts).toContain('deliverables.cat_cloud_doc (2)');
+    expect(optionTexts.every((text) => !text?.includes('undefined') && !text?.includes('NaN'))).toBe(true);
+
+    // Rerender with legacy response omitting byCategory: falls back to plain labels.
+    withCounts.rerender(h(DeliverablesBar, {
+      ...props,
+      counts: { total: 12, pinned: 2, currentSession: 5 },
+    }));
+    const legacyTexts = Array.from(select.options).map((o) => o.textContent);
+    expect(legacyTexts).toContain('deliverables.cat_all');
+    expect(legacyTexts).toContain('deliverables.cat_video');
+    expect(legacyTexts.every((text) => !text?.includes('('))).toBe(true);
+  });
+
+  it('updates byCategory on filter changes and preserves it across background session refreshes', async () => {
+    apiMocks.listDeliverables.mockImplementation(async (params: {
+      scope?: string;
+      category?: string;
+      pinnedOnly?: boolean;
+      q?: string;
+      pageSize?: number;
+    }) => {
+      // Background session capsule fetch (MAX_PAGE_SIZE, no category/pinnedOnly/query).
+      if (params.pageSize === 50 && params.scope === DELIVERABLE_SCOPES.SESSION) {
+        return {
+          items: [],
+          total: 2,
+          page: 1,
+          pageSize: 50,
+          totalPages: 1,
+          counts: {
+            total: 10,
+            pinned: 1,
+            currentSession: 2,
+            byCategory: { all: 2, video: 1, image: 1 },
+          },
+        };
+      }
+      if (params.pinnedOnly) {
+        return {
+          items: [],
+          total: 1,
+          page: 1,
+          pageSize: 20,
+          totalPages: 1,
+          counts: {
+            total: 10,
+            pinned: 1,
+            currentSession: 2,
+            byCategory: { all: 1, video: 1, image: 0 },
+          },
+        };
+      }
+      if (params.scope === DELIVERABLE_SCOPES.ALL) {
+        return {
+          items: [],
+          total: 10,
+          page: 1,
+          pageSize: 20,
+          totalPages: 1,
+          counts: {
+            total: 10,
+            pinned: 1,
+            currentSession: 2,
+            byCategory: { all: 10, video: 4, image: 6 },
+          },
+        };
+      }
+      return {
+        items: [],
+        total: 2,
+        page: 1,
+        pageSize: 20,
+        totalPages: 1,
+        counts: {
+          total: 10,
+          pinned: 1,
+          currentSession: 2,
+          byCategory: { all: 2, video: 1, image: 1 },
+        },
+      };
+    });
+
+    let latest: ReturnType<typeof useDeliverables> | null = null;
+    function Harness() {
+      latest = useDeliverables({ serverId: 'srv_1', sessionName: 'deck_demo_brain', projectDir: '/work', enabled: true });
+      return h('div', null, `${latest.counts.byCategory?.all ?? 'none'}:${latest.counts.byCategory?.image ?? 'none'}`);
+    }
+    render(h(Harness, {}));
+    await waitFor(() => expect(latest?.counts.byCategory?.all).toBe(2));
+
+    latest!.setScope(DELIVERABLE_SCOPES.ALL);
+    await waitFor(() => expect(latest?.counts.byCategory).toEqual({ all: 10, video: 4, image: 6 }));
+
+    // Trigger background refresh: session fetch returns {all:2,video:1,image:1}, panel fetch returns {all:10,video:4,image:6}.
+    // Switch pinnedOnly=true and verify panel counts update cleanly to {all:1,video:1,image:0}.
+    latest!.setPinnedOnly(true);
+    await waitFor(() => expect(latest?.counts.byCategory).toEqual({ all: 1, video: 1, image: 0 }));
+
+    // Confirm background session fetch alone does not overwrite panel counts.
+    await latest!.refresh();
+    await waitFor(() => expect(latest?.counts.byCategory).toEqual({ all: 1, video: 1, image: 0 }));
+  });
 });
