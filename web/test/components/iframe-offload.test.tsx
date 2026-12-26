@@ -90,6 +90,11 @@ vi.mock('xlsx', () => ({
   utils: { sheet_to_html: () => '' },
 }));
 
+function makeTestDocToken(docVersion: number): string {
+  const b64 = (obj: Record<string, unknown>) => btoa(JSON.stringify(obj)).replace(/=+$/, '').replace(/\+/g, '-').replace(/\//g, '_');
+  return `${b64({ alg: 'HS256', typ: 'JWT' })}.${b64({ type: 'onlyoffice-cloud-doc', docVersion })}.sig`;
+}
+
 function installResizeObserver(): void {
   vi.stubGlobal('ResizeObserver', class {
     observe(): void {}
@@ -216,11 +221,14 @@ describe('FloatingPanel minimize iframe offload & fast resume', () => {
       publicUrl: 'https://docs.example.com/onlyoffice',
       scriptUrl: 'https://docs.example.com/onlyoffice/web-apps/apps/api/documents/api.js',
       fileUrl: 'https://docs.example.com/file.docx',
+      docToken: makeTestDocToken(1),
+      editorSessionKey: 'k-1',
       config: { document: { fileType: 'docx', title: 'Spec.docx', key: 'k-1' } },
     };
 
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
-      if (String(input).includes('/onlyoffice/config')) {
+      const url = String(input);
+      if (url.includes('/onlyoffice/config')) {
         configFetches += 1;
         return {
           ok: true,
@@ -228,6 +236,10 @@ describe('FloatingPanel minimize iframe offload & fast resume', () => {
           text: async () => JSON.stringify(ooPayload),
           json: async () => ooPayload,
         };
+      }
+      if (url.includes('doc-state')) {
+        const body = { docVersion: 1, saveSeq: 0, contentSha256: 'sha-k1' };
+        return { ok: true, status: 200, text: async () => JSON.stringify(body), json: async () => body };
       }
       return { ok: false, status: 404, text: async () => '' };
     }));
@@ -248,6 +260,13 @@ describe('FloatingPanel minimize iframe offload & fast resume', () => {
     await waitFor(() => expect(createdConfigs).toHaveLength(1));
     expect(view.getByTestId('onlyoffice-editor-holder')).not.toBeNull();
     expect(configFetches).toBe(1);
+    mocks.cloudDocSubHandlers.get('cdoc_oo')?.({
+      type: GLOBAL_TASK_MODE_MSG.DOC_SUBSCRIBE_ACK,
+      docId: 'cdoc_oo',
+      docVersion: 1,
+      saveSeq: 0,
+    });
+    await new Promise((r) => setTimeout(r, 10));
 
     // Minimize -> destroys DocEditor and unmounts holder while keeping config cached
     view.rerender(
@@ -1127,7 +1146,7 @@ describe('FloatingPanel minimize iframe offload & fast resume', () => {
     };
 
     let configFetches = 0;
-    const makePayload = (key: string) => ({
+    const makePayload = (key: string, docVersion: number) => ({
       enabled: true,
       engine: 'onlyoffice' as const,
       mode: 'edit' as const,
@@ -1135,6 +1154,7 @@ describe('FloatingPanel minimize iframe offload & fast resume', () => {
       publicUrl: 'https://docs.example.com/onlyoffice',
       scriptUrl: 'https://docs.example.com/onlyoffice/web-apps/apps/api/documents/api.js',
       fileUrl: 'https://docs.example.com/ver.docx',
+      docToken: makeTestDocToken(docVersion),
       editorSessionKey: key,
       config: { document: { fileType: 'docx', title: 'Ver.docx', key } },
     });
@@ -1143,7 +1163,7 @@ describe('FloatingPanel minimize iframe offload & fast resume', () => {
       const url = String(input);
       if (url.includes('/onlyoffice/config')) {
         configFetches += 1;
-        const payload = makePayload(configFetches === 1 ? 'key-v1' : 'key-v2');
+        const payload = makePayload(configFetches === 1 ? 'key-v1' : 'key-v2', configFetches === 1 ? 1 : 2);
         return { ok: true, status: 200, text: async () => JSON.stringify(payload), json: async () => payload };
       }
       if (url.includes('doc-state')) {
@@ -1212,6 +1232,145 @@ describe('FloatingPanel minimize iframe offload & fast resume', () => {
     view.rerender(renderPanel(false));
     await waitFor(() => expect(createdKeys).toEqual(['key-v1', 'key-v1', 'key-v2']));
     expect(configFetches).toBe(2);
+  });
+
+  it('refreshes ONLYOFFICE key when first version ACK arrives after minimize or remote activeKey changes, while reusing unchanged remote activeKey', async () => {
+    const createdKeys: string[] = [];
+    class FakeDocEditor {
+      constructor(_id: string, cfg: Record<string, unknown>) {
+        const doc = cfg.document as { key?: string } | undefined;
+        createdKeys.push(doc?.key ?? '');
+      }
+      destroyEditor = vi.fn();
+    }
+    (window as unknown as { DocsAPI: { DocEditor: typeof FakeDocEditor } }).DocsAPI = {
+      DocEditor: FakeDocEditor,
+    };
+
+    // Part A: Cloud doc minimized immediately BEFORE first DOC_SUBSCRIBE_ACK arrives (docToken absent -> unknown baseline -> refreshes;
+    //         docToken v1 present -> late ACK v1 then terminal v2 -> refreshes key-v2)
+    let cloudFetches = 0;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/onlyoffice/config')) {
+        cloudFetches += 1;
+        const key = cloudFetches === 1 ? 'late-k1' : 'late-k2';
+        const payload = {
+          enabled: true,
+          engine: 'onlyoffice' as const,
+          mode: 'edit' as const,
+          allowDownload: true,
+          publicUrl: 'https://docs.example.com/onlyoffice',
+          scriptUrl: 'https://docs.example.com/onlyoffice/web-apps/apps/api/documents/api.js',
+          fileUrl: 'https://docs.example.com/late.docx',
+          docToken: makeTestDocToken(cloudFetches === 1 ? 1 : 2),
+          editorSessionKey: key,
+          config: { document: { fileType: 'docx', title: 'Late.docx', key } },
+        };
+        return { ok: true, status: 200, text: async () => JSON.stringify(payload), json: async () => payload };
+      }
+      if (url.includes('doc-state')) {
+        const body = { docVersion: cloudFetches === 1 ? 1 : 2, saveSeq: 0, contentSha256: 'sha-late' };
+        return { ok: true, status: 200, text: async () => JSON.stringify(body), json: async () => body };
+      }
+      return { ok: false, status: 404, text: async () => '' };
+    }));
+
+    const { FloatingPanel } = await import('../../src/components/FloatingPanel.js');
+    const { default: OfficePreview } = await import('../../src/components/OfficePreview.js');
+
+    const renderCloud = (minimized: boolean) => (
+      <FloatingPanel id="oo-late" title="Late.docx" onClose={() => {}} minimized={minimized}>
+        <OfficePreview
+          cloudDocId="cdoc_oo_late"
+          path="Late.docx"
+          mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        />
+      </FloatingPanel>
+    );
+
+    const cloudView = render(renderCloud(false));
+    await waitFor(() => expect(createdKeys).toEqual(['late-k1']));
+    cloudView.rerender(renderCloud(true));
+    await waitFor(() => expect(cloudView.getByTestId('office-preview-offloaded')).not.toBeNull());
+    const lateListener = mocks.cloudDocSubHandlers.get('cdoc_oo_late');
+    expect(lateListener).toBeDefined();
+    lateListener!({
+      type: GLOBAL_TASK_MODE_MSG.DOC_SUBSCRIBE_ACK,
+      docId: 'cdoc_oo_late',
+      docVersion: 1,
+      saveSeq: 0,
+    });
+    lateListener!({
+      type: GLOBAL_TASK_MODE_MSG.CLOUD_DOC_UPDATED,
+      docId: 'cdoc_oo_late',
+      docVersion: 2,
+      saveSeq: 1,
+      contentSha256: 'sha-late-2',
+      originEditorSessionKey: 'late-k1',
+    });
+    cloudView.rerender(renderCloud(false));
+    await waitFor(() => expect(createdKeys).toEqual(['late-k1', 'late-k2']));
+    expect(cloudFetches).toBe(2);
+    cloudView.unmount();
+
+    // Part B: Remote file (serverId) ONLYOFFICE: unchanged activeKey fast-resumes (0 config refetch);
+    //         terminal save advancing activeKey refreshes config before mounting new instance.
+    createdKeys.length = 0;
+    let remoteFetches = 0;
+    let serverActiveKey = 'rf-key-0';
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/onlyoffice/config')) {
+        remoteFetches += 1;
+        const payload = {
+          enabled: true,
+          engine: 'onlyoffice' as const,
+          mode: 'edit' as const,
+          allowDownload: true,
+          publicUrl: 'https://docs.example.com/onlyoffice',
+          scriptUrl: 'https://docs.example.com/onlyoffice/web-apps/apps/api/documents/api.js',
+          fileUrl: 'https://docs.example.com/remote.docx',
+          editorSessionKey: serverActiveKey,
+          config: { document: { fileType: 'docx', title: 'Remote.docx', key: serverActiveKey } },
+        };
+        return { ok: true, status: 200, text: async () => JSON.stringify(payload), json: async () => payload };
+      }
+      if (url.includes('/doc-state')) {
+        const body = { contentSha256: 'rf-sha', sizeBytes: 100, mtimeMs: 1, activeKey: serverActiveKey, checkedAt: Date.now() };
+        return { ok: true, status: 200, text: async () => JSON.stringify(body), json: async () => body };
+      }
+      return { ok: false, status: 404, text: async () => '' };
+    }));
+
+    const renderRemote = (minimized: boolean) => (
+      <FloatingPanel id="oo-remote" title="Remote.docx" onClose={() => {}} minimized={minimized}>
+        <OfficePreview
+          serverId="srv-rf"
+          path="/docs/Remote.docx"
+          mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        />
+      </FloatingPanel>
+    );
+
+    const remoteView = render(renderRemote(false));
+    await waitFor(() => expect(createdKeys).toEqual(['rf-key-0']));
+    expect(remoteFetches).toBe(1);
+
+    // Same activeKey (e.g. forcesave status=6) -> fast resume with ZERO config refetch
+    remoteView.rerender(renderRemote(true));
+    await waitFor(() => expect(remoteView.getByTestId('office-preview-offloaded')).not.toBeNull());
+    remoteView.rerender(renderRemote(false));
+    await waitFor(() => expect(createdKeys).toEqual(['rf-key-0', 'rf-key-0']));
+    expect(remoteFetches).toBe(1);
+
+    // Terminal save advances server activeKey -> restore MUST refresh config and mount rf-key-1
+    remoteView.rerender(renderRemote(true));
+    await waitFor(() => expect(remoteView.getByTestId('office-preview-offloaded')).not.toBeNull());
+    serverActiveKey = 'rf-key-1';
+    remoteView.rerender(renderRemote(false));
+    await waitFor(() => expect(createdKeys).toEqual(['rf-key-0', 'rf-key-0', 'rf-key-1']));
+    expect(remoteFetches).toBe(2);
   });
 
   it('offloads local DOCX fallback iframe on minimize and remounts cached srcDoc without re-parsing', async () => {

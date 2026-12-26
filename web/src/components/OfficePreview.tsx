@@ -116,6 +116,23 @@ export interface LoadedDocRevision {
   docVersion?: number;
   saveSeq?: number;
   contentSha256?: string;
+  activeKey?: string;
+}
+
+function decodeDocVersionFromDocToken(docToken: string | undefined): number | null {
+  if (typeof docToken !== 'string' || !docToken) return null;
+  const parts = docToken.split('.');
+  if (parts.length < 2) return null;
+  try {
+    const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+    const json = JSON.parse(atob(padded)) as { docVersion?: unknown };
+    return typeof json.docVersion === 'number' && Number.isFinite(json.docVersion)
+      ? json.docVersion
+      : null;
+  } catch {
+    return null;
+  }
 }
 
 export function nextEditSyncStateOnEditorChange(
@@ -2818,31 +2835,71 @@ function OfficePreviewDocument({
       return;
     }
     const currentSlot = activeSlotRef.current;
-    const onlyofficeVersionSettled = Boolean(
-      currentSlot?.config.engine === 'onlyoffice'
-      && typeof configBaseDocVersionRef.current === 'number'
-      && typeof loadedRevisionRef.current?.docVersion === 'number'
-      && loadedRevisionRef.current.docVersion > configBaseDocVersionRef.current,
+    const isOnlyOfficeSlot = currentSlot?.config.engine === 'onlyoffice';
+    const cachedKey = currentSlot?.config.editorSessionKey ?? currentSlot?.config.config?.document?.key ?? '';
+    const onlyofficeCloudVersionState: 'fresh' | 'stale' | 'unknown' = (() => {
+      if (!isOnlyOfficeSlot || !cloudDocId) return 'fresh';
+      if (typeof configBaseDocVersionRef.current !== 'number' || typeof loadedRevisionRef.current?.docVersion !== 'number') {
+        return 'unknown';
+      }
+      return loadedRevisionRef.current.docVersion > configBaseDocVersionRef.current ? 'stale' : 'fresh';
+    })();
+    const onlyofficeRemoteKeyStale = Boolean(
+      isOnlyOfficeSlot
+      && !cloudDocId
+      && serverId
+      && loadedRevisionRef.current?.activeKey
+      && cachedKey
+      && loadedRevisionRef.current.activeKey !== cachedKey,
     );
     const needsRefresh = pendingRestoreNeedsRefreshRef.current
-      || onlyofficeVersionSettled
+      || onlyofficeCloudVersionState !== 'fresh'
+      || onlyofficeRemoteKeyStale
       || (currentSlot?.config.engine === 'collabora' && isCollaboraWopiTokenExpired(currentSlot.config));
     if (needsRefresh && hasRemoteTarget && !ooState.forceLocal) {
       pendingRestoreNeedsRefreshRef.current = false;
       setOoRetryKey((k) => k + 1);
       return;
     }
-    const restoreViewport = savedViewportRef.current;
-    savedViewportRef.current = null;
-    if (currentSlot && restoreViewport) {
-      setActiveSlot({
-        ...currentSlot,
-        slotKey: ++slotKeyCounterRef.current,
-        viewportToRestore: restoreViewport,
-      });
+    const finishRestore = () => {
+      const restoreViewport = savedViewportRef.current;
+      savedViewportRef.current = null;
+      if (currentSlot && restoreViewport) {
+        setActiveSlot({
+          ...currentSlot,
+          slotKey: ++slotKeyCounterRef.current,
+          viewportToRestore: restoreViewport,
+        });
+      }
+      setOffloadReady(false);
+    };
+    if (isOnlyOfficeSlot && !cloudDocId && serverId && !ooState.forceLocal) {
+      const restoreGen = offloadGenRef.current;
+      void fetchServerDocState(
+        { serverId, path, shareToken, deviceToken, sessionName },
+        { accountUserId },
+      )
+        .then((state) => {
+          if (restoreGen !== offloadGenRef.current || isOffloadedRef.current) return;
+          loadedRevisionRef.current = {
+            ...loadedRevisionRef.current,
+            contentSha256: state.contentSha256,
+            ...(state.activeKey ? { activeKey: state.activeKey } : {}),
+          };
+          if (cachedKey && state.activeKey && state.activeKey === cachedKey) {
+            finishRestore();
+            return;
+          }
+          setOoRetryKey((k) => k + 1);
+        })
+        .catch(() => {
+          if (restoreGen !== offloadGenRef.current || isOffloadedRef.current) return;
+          setOoRetryKey((k) => k + 1);
+        });
+      return;
     }
-    setOffloadReady(false);
-  }, [isOffloaded, beginOffloadHandoff, hasRemoteTarget, ooState.forceLocal]);
+    finishRestore();
+  }, [isOffloaded, beginOffloadHandoff, hasRemoteTarget, ooState.forceLocal, cloudDocId, serverId, path, shareToken, deviceToken, sessionName, accountUserId]);
 
   const triggerReloadLatest = useCallback(() => {
     if (isOffloadedRef.current) {
@@ -2917,9 +2974,13 @@ function OfficePreviewDocument({
         ...loadedRevisionRef.current,
         ...readyStaging.targetRevision,
       };
-      if (typeof readyStaging.targetRevision.docVersion === 'number') {
-        configBaseDocVersionRef.current = readyStaging.targetRevision.docVersion;
-      }
+      const decodedVersion = decodeDocVersionFromDocToken(readyStaging.config.docToken);
+      configBaseDocVersionRef.current = decodedVersion
+        ?? (typeof readyStaging.targetRevision.docVersion === 'number'
+          ? readyStaging.targetRevision.docVersion
+          : null);
+    } else {
+      configBaseDocVersionRef.current = decodeDocVersionFromDocToken(readyStaging.config.docToken);
     }
     pendingExternalRevisionRef.current = null;
     inflightRevisionRef.current = null;
@@ -3102,12 +3163,19 @@ function OfficePreviewDocument({
         && typeof remote.docVersion === 'number'
         && remote.docVersion > configBaseDocVersionRef.current,
       );
+      const remoteActiveKeyChanged = Boolean(
+        !cloudDocId
+        && serverId
+        && remote.activeKey
+        && currentEditorSessionKey
+        && remote.activeKey !== currentEditorSessionKey,
+      );
       loadedRevisionRef.current = {
         ...loadedRevisionRef.current,
         ...remote,
       };
       if (
-        terminalVersionAdvanced
+        (terminalVersionAdvanced || remoteActiveKeyChanged)
         && isOffloadedRef.current
         && activeSlotRef.current?.config.engine === 'onlyoffice'
       ) {
@@ -3170,7 +3238,10 @@ function OfficePreviewDocument({
         );
         if (controller.signal.aborted || gen !== docStateGenRef.current) return;
         applyRevisionUpdate(
-          { contentSha256: state.contentSha256 },
+          {
+            contentSha256: state.contentSha256,
+            ...(typeof state.activeKey === 'string' && state.activeKey ? { activeKey: state.activeKey } : {}),
+          },
           options,
         );
       }
@@ -3563,7 +3634,7 @@ function OfficePreviewDocument({
         }
         pendingExternalRevisionRef.current = null;
         loadedRevisionRef.current = null;
-        configBaseDocVersionRef.current = null;
+        configBaseDocVersionRef.current = decodeDocVersionFromDocToken(res.docToken);
         if (!usesEmbedded || resolvedConfigMode === 'view') {
           if (localPendingSession) {
             const unused = localPendingSession;
