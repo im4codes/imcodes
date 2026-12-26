@@ -71,25 +71,25 @@
     "no_results": "検索に一致するスキルはありません"
   },
   "machine": {
-    "feature_label": "マシン",
-    "category": "マシン",
-    "category_desc": "対象マシンのマーカーを挿入",
-    "empty": "利用可能なマシンがありません",
-    "empty_hint": "制御対象ノードを登録すると、^^(ID)-(名前) の参照でコマンドを送信できます。",
-    "usage_hint": "マシンをタップすると、正式な ^^(10 桁のノード ID)-(名前) 参照が挿入されます。入力欄で ^ を入力すると補完されます。オフラインのマシンも参照できます。",
-    "no_results": "検索に一致するマシンがありません",
-    "search_placeholder": "マシンを検索",
+    "feature_label": "管理ノード",
+    "category": "管理ノード",
+    "category_desc": "管理ノードのマーカーを挿入（AI リモート操作 / RCU 用）",
+    "empty": "利用可能な管理ノードがありません",
+    "empty_hint": "管理ノードを登録すると、^^(ID)-(名前) の参照でコマンド送信や RCU ができます。",
+    "usage_hint": "管理ノードをタップすると、正式な ^^(10 桁のノード ID)-(名前) 参照が挿入されます。入力欄で ^ を入力すると補完されます。オフラインのノードも参照できます。",
+    "no_results": "検索に一致する管理ノードがありません",
+    "search_placeholder": "管理ノードを検索",
     "online": "オンライン",
     "offline": "オフライン",
     "offline_hint": "オフライン — 選択できません",
     "error": {
-      "list_unavailable": "マシンを読み込み中か、読み込みに失敗しました。しばらくしてからもう一度お試しください。",
-      "machine_unresolved_failclosed": "このマシンを解決できなかったため送信されませんでした。"
+      "list_unavailable": "管理ノードを読み込み中か、読み込みに失敗しました。しばらくしてからもう一度お試しください。",
+      "machine_unresolved_failclosed": "この管理ノードを解決できなかったため送信されませんでした。"
     }
   },
   "server_ref": {
-    "category": "サーバー",
-    "category_desc": "サーバー間コラボ用にサーバーを参照",
+    "category": "サーバー（AI ノード）",
+    "category_desc": "サーバー間コラボ用に AI Daemon が稼働する AI ノードを参照",
     "empty": "利用可能なサーバーがありません",
     "no_results": "検索に一致するサーバーがありません",
     "current_badge": "現在",

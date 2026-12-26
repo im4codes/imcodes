@@ -71,25 +71,25 @@
     "no_results": "没有匹配的技能"
   },
   "machine": {
-    "feature_label": "机器",
-    "category": "机器",
-    "category_desc": "插入目标机器标记",
-    "empty": "暂无可用机器",
-    "empty_hint": "注册被控节点后，即可用 ^^(ID)-(备注) 引用向其发送命令。",
-    "usage_hint": "点按机器即可插入规范的 ^^(10 位节点 ID)-(备注) 引用。在输入框中输入 ^ 可自动补全。离线机器也可被引用。",
-    "no_results": "没有匹配的机器",
-    "search_placeholder": "搜索机器",
+    "feature_label": "受控节点",
+    "category": "受控节点",
+    "category_desc": "插入受控节点标记（供 AI 远程控机 / RCU）",
+    "empty": "暂无可用受控节点",
+    "empty_hint": "注册受控节点后，即可用 ^^(ID)-(备注) 引用向其发送命令或执行远程控机。",
+    "usage_hint": "点按受控节点即可插入规范的 ^^(10 位节点 ID)-(备注) 引用。在输入框中输入 ^ 可自动补全。离线节点也可被引用。",
+    "no_results": "没有匹配的受控节点",
+    "search_placeholder": "搜索受控节点",
     "online": "在线",
     "offline": "离线",
     "offline_hint": "离线 — 无法选择",
     "error": {
-      "list_unavailable": "机器列表仍在加载或加载失败，请稍后重试。",
-      "machine_unresolved_failclosed": "无法解析该机器，未发送。"
+      "list_unavailable": "受控节点列表仍在加载或加载失败，请稍后重试。",
+      "machine_unresolved_failclosed": "无法解析该受控节点，未发送。"
     }
   },
   "server_ref": {
-    "category": "服务器",
-    "category_desc": "引用服务器以进行跨服务器协作",
+    "category": "服务器（AI 节点）",
+    "category_desc": "引用运行 AI Daemon 的 AI 节点，用于跨服务器协作",
     "empty": "暂无可用服务器",
     "no_results": "没有匹配的服务器",
     "current_badge": "当前",

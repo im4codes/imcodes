@@ -71,25 +71,25 @@
     "no_results": "No skills match your search"
   },
   "machine": {
-    "feature_label": "Machine",
-    "category": "Machine",
-    "category_desc": "Insert a machine target marker",
-    "empty": "No machines available",
-    "empty_hint": "Enroll a controlled node to send it commands with a ^^(ID)-(name) reference.",
-    "usage_hint": "Tap a machine to insert its canonical ^^(10-digit node ID)-(name) reference. Type ^ in the composer to autocomplete. Offline machines can still be referenced.",
-    "no_results": "No machines match your search",
-    "search_placeholder": "Search machines",
+    "feature_label": "Controlled Node",
+    "category": "Controlled Nodes",
+    "category_desc": "Insert a controlled node marker (for AI Remote Computer Use / RCU)",
+    "empty": "No controlled nodes available",
+    "empty_hint": "Enroll a controlled node to run remote commands or RCU with a ^^(ID)-(name) reference.",
+    "usage_hint": "Tap a controlled node to insert its canonical ^^(10-digit node ID)-(name) reference. Type ^ in the composer to autocomplete. Offline nodes can still be referenced.",
+    "no_results": "No controlled nodes match your search",
+    "search_placeholder": "Search controlled nodes",
     "online": "Online",
     "offline": "Offline",
     "offline_hint": "Offline — cannot be selected",
     "error": {
-      "list_unavailable": "Machines are still loading or failed to load. Please try again in a moment.",
-      "machine_unresolved_failclosed": "This machine could not be resolved and was not sent."
+      "list_unavailable": "Controlled nodes are still loading or failed to load. Please try again in a moment.",
+      "machine_unresolved_failclosed": "This controlled node could not be resolved and was not sent."
     }
   },
   "server_ref": {
-    "category": "Servers",
-    "category_desc": "Reference a server for cross-server collaboration",
+    "category": "Servers (AI Nodes)",
+    "category_desc": "Reference an AI node running AI Daemon for cross-server collaboration",
     "empty": "No servers available",
     "no_results": "No servers match your search",
     "current_badge": "Current",

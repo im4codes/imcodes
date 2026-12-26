@@ -71,25 +71,25 @@
     "no_results": "Ninguna habilidad coincide con la búsqueda"
   },
   "machine": {
-    "feature_label": "Máquina",
-    "category": "Máquina",
-    "category_desc": "Insertar un marcador de máquina de destino",
-    "empty": "No hay máquinas disponibles",
-    "empty_hint": "Registra un nodo controlado para enviarle comandos con una referencia ^^(ID)-(nombre).",
-    "usage_hint": "Toca una máquina para insertar su referencia canónica ^^(ID de nodo de 10 dígitos)-(nombre). Escribe ^ en el redactor para autocompletar. Las máquinas sin conexión también se pueden referenciar.",
-    "no_results": "Ninguna máquina coincide con tu búsqueda",
-    "search_placeholder": "Buscar máquinas",
+    "feature_label": "Nodo controlado",
+    "category": "Nodos controlados",
+    "category_desc": "Insertar un marcador de nodo controlado (para control remoto IA / RCU)",
+    "empty": "No hay nodos controlados disponibles",
+    "empty_hint": "Registra un nodo controlado para ejecutar comandos remotos o RCU con una referencia ^^(ID)-(nombre).",
+    "usage_hint": "Toca un nodo controlado para insertar su referencia canónica ^^(ID de nodo de 10 dígitos)-(nombre). Escribe ^ en el redactor para autocompletar. Los nodos sin conexión también se pueden referenciar.",
+    "no_results": "Ningún nodo controlado coincide con tu búsqueda",
+    "search_placeholder": "Buscar nodos controlados",
     "online": "En línea",
     "offline": "Sin conexión",
     "offline_hint": "Sin conexión — no se puede seleccionar",
     "error": {
-      "list_unavailable": "Las máquinas aún se están cargando o no se pudieron cargar. Inténtalo de nuevo en un momento.",
-      "machine_unresolved_failclosed": "No se pudo resolver esta máquina y no se envió."
+      "list_unavailable": "Los nodos controlados aún se están cargando o no se pudieron cargar. Inténtalo de nuevo en un momento.",
+      "machine_unresolved_failclosed": "No se pudo resolver este nodo controlado y no se envió."
     }
   },
   "server_ref": {
-    "category": "Servidores",
-    "category_desc": "Referenciar un servidor para colaboración entre servidores",
+    "category": "Servidores (nodos IA)",
+    "category_desc": "Referenciar un nodo IA que ejecuta AI Daemon para colaboración entre servidores",
     "empty": "No hay servidores disponibles",
     "no_results": "Ningún servidor coincide con tu búsqueda",
     "current_badge": "Actual",
