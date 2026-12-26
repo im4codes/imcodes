@@ -607,7 +607,9 @@ describe('SupervisionTaskConsoleController', () => {
   it('persists snapshots immediately while coalescing rapid delta bursts and flushing on stop()', () => {
     vi.useFakeTimers();
     try {
-      const setItemSpy = vi.spyOn(Storage.prototype, 'setItem');
+      const proto = Object.getPrototypeOf(window.localStorage) as Partial<Storage> | null;
+      const spyTarget = (proto && typeof proto.setItem === 'function' ? proto : window.localStorage) as Storage;
+      const setItemSpy = vi.spyOn(spyTarget, 'setItem');
       const socket = new FakeSocket();
       const controller = new SupervisionTaskConsoleController(socket, SCOPE, AUTHORITY);
       controller.start();

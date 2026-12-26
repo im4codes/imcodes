@@ -2652,4 +2652,47 @@ describe('watch projection store', () => {
     expect(getSnapshotSpy).toHaveBeenCalled();
     store.dispose();
   });
+
+  it('skips getSnapshot and JSON.stringify on paired Watch when setGlobalTasks receives equivalent exported task data', async () => {
+    const { store, pushes } = makeSnapshotStore();
+    store.updateFromSessionListWithSubs(
+      { id: 'srv-1', name: 'Server One', status: 'online' },
+      [{ name: 'deck_a_brain', project: 'Alpha', role: 'brain', agentType: 'claude-code-sdk', state: 'running' }],
+      [],
+    );
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(pushes.length).toBe(1);
+
+    const taskBase = {
+      taskId: 'tsk_1',
+      title: 'Optimize WebView',
+      status: 'working',
+      project: 'Alpha',
+      serverId: 'srv-1',
+      serverName: 'Server One',
+      coordinatorSessionName: 'deck_a_brain',
+      isTerminal: false,
+      needsAttention: false,
+      flags: [],
+      updatedAt: 1000,
+    } as Parameters<typeof store.setGlobalTasks>[0][number];
+    store.setGlobalTasks([taskBase]);
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(pushes.length).toBe(2);
+
+    const stringifySpy = vi.spyOn(JSON, 'stringify');
+    const getSnapshotSpy = vi.spyOn(store, 'getSnapshot');
+    // New array/object references with only non-exported fields changed -> zero serialization!
+    store.setGlobalTasks([{ ...taskBase, executorLabel: 'changed-non-exported' } as typeof taskBase]);
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(getSnapshotSpy).not.toHaveBeenCalled();
+    expect(stringifySpy).not.toHaveBeenCalled();
+    expect(pushes.length).toBe(2);
+
+    // Changing an exported Watch field triggers a fresh push.
+    store.setGlobalTasks([{ ...taskBase, needsAttention: true }]);
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(pushes.length).toBe(3);
+    store.dispose();
+  });
 });

@@ -150,9 +150,24 @@ export interface DrainCursor {
   eventId: string;
 }
 
+const COMPACT_COOLDOWN_KEY = 'imcodes_timeline_compacted_v1';
+const COMPACT_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+const COMPACT_MIN_ESTIMATED_USAGE_BYTES = 200 * 1024 * 1024;
+const COMPACT_MAX_TOTAL_ROWS = 15_000;
+const COMPACT_MAX_SNAPSHOT_BYTES = 32 * 1024 * 1024;
+
+export interface TimelineCompactResult {
+  compacted: boolean;
+  reason?: string;
+  usageBefore?: number;
+  eventsRestored?: number;
+  signalsRestored?: number;
+}
+
 export class TimelineDB {
   private db: IDBDatabase | null = null;
   private openPromise: Promise<IDBDatabase | null> | null = null;
+  private compactPromise: Promise<TimelineCompactResult> | null = null;
   private memoryFallback = new Map<string, TimelineEvent[]>();
   private _memoryOnly = false;
   private lastOpenFailureAt = 0;
@@ -217,6 +232,9 @@ export class TimelineDB {
    * page reload.
    */
   private async ensureOpen(): Promise<IDBDatabase | null> {
+    if (this.compactPromise) {
+      await this.compactPromise.catch(() => {});
+    }
     if (this.db) return this.db;
     if (this._memoryOnly) {
       if (Date.now() - this.lastOpenFailureAt < OPEN_RETRY_BACKOFF_MS) return null;
@@ -955,33 +973,46 @@ export class TimelineDB {
    * Delete all signal rows for an evicted inactive session. Never touches
    * other sessions or conversation history.
    */
-  async clearSessionSignals(sessionId: string): Promise<void> {
+  async clearSessionSignals(
+    sessionId: string,
+    opts?: { shouldAbort?: () => boolean },
+  ): Promise<boolean> {
+    if (opts?.shouldAbort?.()) return false;
     const db = await this.ensureOpen();
-    if (!db) return;
+    if (!db || opts?.shouldAbort?.()) return false;
     try {
-      await runIdbTx<void>((resolve, reject, touch) => {
+      const deleted = await runIdbTx<boolean>((resolve, reject, touch) => {
         const tx = db.transaction(SIGNAL_STORE_NAME, 'readwrite');
         const store = tx.objectStore(SIGNAL_STORE_NAME);
+        if (opts?.shouldAbort?.()) {
+          tx.oncomplete = () => resolve(false);
+          tx.onabort = () => resolve(false);
+          return tx;
+        }
         const range = IDBKeyRange.bound([sessionId, ''], [sessionId, '\uffff']);
         const req = store.delete(range);
         req.onsuccess = () => touch();
-        tx.oncomplete = () => resolve();
+        tx.oncomplete = () => resolve(true);
         tx.onerror = () => reject(tx.error);
         tx.onabort = () => reject(tx.error);
         return tx;
       }, 'idb_clear_signals_timeout');
+      return deleted;
     } catch (error) {
       this.handleDbFailure(db, error);
+      return false;
     }
   }
 
   async pruneOldEvents(
     sessionId: string,
     keepCount: number,
-    opts?: { maxDeletions?: number },
+    opts?: { maxDeletions?: number; shouldAbort?: () => boolean },
   ): Promise<{ deleted: number; done: boolean } | null> {
+    if (opts?.shouldAbort?.()) return { deleted: 0, done: false };
     const db = await this.ensureOpen();
     if (!db) {
+      if (opts?.shouldAbort?.()) return { deleted: 0, done: false };
       const events = this.memoryFallback.get(sessionId);
       if (events && events.length > keepCount) {
         this.memoryFallback.set(sessionId, events.slice(-keepCount));
@@ -990,39 +1021,240 @@ export class TimelineDB {
     }
 
     try {
-      // Primary keys only, ordered by ts. Deleting needs the key and nothing
-      // else, so `getAllKeys` avoids structured-cloning payloads we are about
-      // to throw away — the old `getAll` made pruning cost as much as the
-      // unbounded read it exists to prevent.
-      const keys = await runIdbTx<IDBValidKey[]>((resolve, reject) => {
-        const tx = db.transaction(STORE_NAME, 'readonly');
+      // Read primary keys AND execute the bounded delete inside ONE readwrite
+      // transaction so a session opened mid-prune cannot suffer a TOCTOU race
+      // between a separate readonly key scan and a later delete tx.
+      return await runIdbTx<{ deleted: number; done: boolean }>((resolve, reject, touch) => {
+        const tx = db.transaction(STORE_NAME, 'readwrite');
         const store = tx.objectStore(STORE_NAME);
         const index = store.index('session_ts');
         const lower = [sessionId, 0];
         const upper = [sessionId, Infinity];
         const range = IDBKeyRange.bound(lower, upper);
+        let result: { deleted: number; done: boolean } = { deleted: 0, done: true };
         const req = index.getAllKeys(range);
-        req.onsuccess = () => resolve(req.result as IDBValidKey[]);
+        req.onsuccess = () => {
+          touch();
+          if (opts?.shouldAbort?.()) {
+            result = { deleted: 0, done: false };
+            return;
+          }
+          const keys = req.result as IDBValidKey[];
+          if (keys.length <= keepCount) {
+            result = { deleted: 0, done: true };
+            return;
+          }
+          const overflow = keys.slice(0, keys.length - keepCount);
+          const budget = Math.max(1, opts?.maxDeletions ?? overflow.length);
+          const toDelete = overflow.slice(0, budget);
+          deleteWithHeartbeat(store, toDelete, touch);
+          result = { deleted: toDelete.length, done: toDelete.length === overflow.length };
+        };
         req.onerror = () => reject(req.error);
+        tx.oncomplete = () => resolve(result);
+        tx.onerror = () => reject(tx.error);
+        tx.onabort = () => reject(tx.error);
         return tx;
       }, 'idb_prune_keys_timeout');
-
-      if (keys.length <= keepCount) return { deleted: 0, done: true };
-
-      // Oldest first, capped. Every timeline shares one connection, so a single
-      // unbounded delete transaction over a large store parks every other
-      // session's read behind it -- which is exactly how an earlier version of
-      // this made chats open blank and hang on "local cache".
-      const overflow = keys.slice(0, keys.length - keepCount);
-      const budget = Math.max(1, opts?.maxDeletions ?? overflow.length);
-      const toDelete = overflow.slice(0, budget);
-      await txWrite(db, STORE_NAME, (store, touch) => {
-        deleteWithHeartbeat(store, toDelete, touch);
-      });
-      return { deleted: toDelete.length, done: toDelete.length === overflow.length };
     } catch (error) {
       this.handleDbFailure(db, error);
       return null;
+    }
+  }
+
+  /**
+   * Reclaim multi-GB SQLite freelist pages left behind by WebKit IDB after
+   * bulk row deletion. Runs only when estimated storage usage is large while
+   * actual live rows are compact, guarded by a 24h cooldown and an open barrier
+   * so concurrent reads/writes wait cleanly and all retained events/signals survive.
+   */
+  async compactIfBloated(opts?: {
+    force?: boolean;
+    minEstimatedUsageBytes?: number;
+    maxTotalRows?: number;
+  }): Promise<TimelineCompactResult> {
+    if (this.compactPromise) return this.compactPromise;
+    const minUsage = opts?.minEstimatedUsageBytes ?? COMPACT_MIN_ESTIMATED_USAGE_BYTES;
+    const maxRows = opts?.maxTotalRows ?? COMPACT_MAX_TOTAL_ROWS;
+    if (!opts?.force) {
+      try {
+        const last = Number(localStorage.getItem(COMPACT_COOLDOWN_KEY) || '0');
+        if (Number.isFinite(last) && last > 0 && Date.now() - last < COMPACT_COOLDOWN_MS) {
+          return { compacted: false, reason: 'cooldown' };
+        }
+      } catch { /* ignore */ }
+    }
+
+    const work = (async (): Promise<TimelineCompactResult> => {
+      let usageBefore = 0;
+      try {
+        if (typeof navigator !== 'undefined' && navigator.storage?.estimate) {
+          const est = await navigator.storage.estimate();
+          usageBefore = Number(est.usage || 0);
+        }
+      } catch { /* ignore */ }
+      if (!opts?.force && usageBefore < minUsage) {
+        return { compacted: false, reason: 'below_usage_threshold', usageBefore };
+      }
+
+      const db = this.db ?? await this.openInternal().catch(() => null);
+      if (!db) return { compacted: false, reason: 'no_db', usageBefore };
+      this.db = db;
+
+      const counts = await runIdbTx<{ events: number; signals: number }>((resolve, reject) => {
+        const names = db.objectStoreNames.contains(SIGNAL_STORE_NAME)
+          ? [STORE_NAME, SIGNAL_STORE_NAME]
+          : [STORE_NAME];
+        const tx = db.transaction(names, 'readonly');
+        let events = 0;
+        let signals = 0;
+        const ec = tx.objectStore(STORE_NAME).count();
+        ec.onsuccess = () => { events = ec.result; };
+        if (names.length > 1) {
+          const sc = tx.objectStore(SIGNAL_STORE_NAME).count();
+          sc.onsuccess = () => { signals = sc.result; };
+        }
+        tx.oncomplete = () => resolve({ events, signals });
+        tx.onerror = () => reject(tx.error);
+        return tx;
+      }, 'idb_compact_count_timeout').catch(() => null);
+
+      if (!counts) return { compacted: false, reason: 'count_failed', usageBefore };
+      if (!opts?.force && counts.events + counts.signals > maxRows) {
+        return { compacted: false, reason: 'too_many_rows', usageBefore };
+      }
+
+      const exported = await runIdbTx<{ events: TimelineEvent[]; signals: unknown[]; bytes: number }>(
+        (resolve, reject, touch) => {
+          const names = db.objectStoreNames.contains(SIGNAL_STORE_NAME)
+            ? [STORE_NAME, SIGNAL_STORE_NAME]
+            : [STORE_NAME];
+          const tx = db.transaction(names, 'readonly');
+          const events: TimelineEvent[] = [];
+          const signals: unknown[] = [];
+          let bytes = 0;
+          let abortedForSize = false;
+
+          const er = tx.objectStore(STORE_NAME).openCursor();
+          er.onsuccess = () => {
+            touch();
+            const c = er.result;
+            if (!c) return;
+            const val = c.value as TimelineEvent;
+            try { bytes += JSON.stringify(val).length; } catch { bytes += 1024; }
+            if (bytes > COMPACT_MAX_SNAPSHOT_BYTES) {
+              abortedForSize = true;
+              try { tx.abort(); } catch { /* ignore */ }
+              return;
+            }
+            events.push(val);
+            c.continue();
+          };
+          if (names.length > 1) {
+            const sr = tx.objectStore(SIGNAL_STORE_NAME).openCursor();
+            sr.onsuccess = () => {
+              touch();
+              const c = sr.result;
+              if (!c) return;
+              const val = c.value as unknown;
+              try { bytes += JSON.stringify(val).length; } catch { bytes += 256; }
+              if (bytes > COMPACT_MAX_SNAPSHOT_BYTES) {
+                abortedForSize = true;
+                try { tx.abort(); } catch { /* ignore */ }
+                return;
+              }
+              signals.push(val);
+              c.continue();
+            };
+          }
+          tx.oncomplete = () => resolve({ events, signals, bytes });
+          tx.onerror = () => reject(abortedForSize ? new Error('compact_too_large') : tx.error);
+          tx.onabort = () => reject(abortedForSize ? new Error('compact_too_large') : tx.error);
+          return tx;
+        },
+        'idb_compact_export_timeout',
+      ).catch((err) => err instanceof Error && err.message === 'compact_too_large' ? 'too_large' as const : null);
+
+      if (!exported || exported === 'too_large') {
+        return { compacted: false, reason: exported === 'too_large' ? 'snapshot_too_large' : 'export_failed', usageBefore };
+      }
+
+      // Close current handle and physically unlink the bloated SQLite file.
+      this.openGen += 1;
+      try { db.close(); } catch { /* ignore */ }
+      this.db = null;
+      this.openPromise = null;
+
+      const deletedOk = await new Promise<boolean>((resolve) => {
+        try {
+          const req = indexedDB.deleteDatabase(DB_NAME);
+          const timer = setTimeout(() => resolve(false), IDB_OPEN_TIMEOUT_MS);
+          req.onsuccess = () => { clearTimeout(timer); resolve(true); };
+          req.onerror = () => { clearTimeout(timer); resolve(false); };
+          req.onblocked = () => { clearTimeout(timer); resolve(false); };
+        } catch {
+          resolve(false);
+        }
+      });
+
+      const reopened = await this.openInternal().catch(() => null);
+      if (!reopened) {
+        this._memoryOnly = true;
+        this.lastOpenFailureAt = Date.now();
+        return { compacted: false, reason: deletedOk ? 'reopen_failed' : 'delete_and_reopen_failed', usageBefore };
+      }
+      this.db = reopened;
+      this._memoryOnly = false;
+      this.lastOpenFailureAt = 0;
+
+      if (!deletedOk) {
+        return { compacted: false, reason: 'delete_blocked', usageBefore };
+      }
+
+      const CHUNK = 400;
+      for (let i = 0; i < exported.events.length; i += CHUNK) {
+        const slice = exported.events.slice(i, i + CHUNK);
+        await runIdbTx<void>((resolve, reject, touch) => {
+          const tx = reopened.transaction(STORE_NAME, 'readwrite');
+          const store = tx.objectStore(STORE_NAME);
+          for (const row of slice) store.put(row);
+          touch();
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error);
+          tx.onabort = () => reject(tx.error);
+          return tx;
+        }, 'idb_compact_restore_events_timeout');
+      }
+      if (exported.signals.length > 0 && reopened.objectStoreNames.contains(SIGNAL_STORE_NAME)) {
+        for (let i = 0; i < exported.signals.length; i += CHUNK) {
+          const slice = exported.signals.slice(i, i + CHUNK);
+          await runIdbTx<void>((resolve, reject, touch) => {
+            const tx = reopened.transaction(SIGNAL_STORE_NAME, 'readwrite');
+            const store = tx.objectStore(SIGNAL_STORE_NAME);
+            for (const row of slice) store.put(row);
+            touch();
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => reject(tx.error);
+            tx.onabort = () => reject(tx.error);
+            return tx;
+          }, 'idb_compact_restore_signals_timeout');
+        }
+      }
+
+      try { localStorage.setItem(COMPACT_COOLDOWN_KEY, String(Date.now())); } catch { /* ignore */ }
+      return {
+        compacted: true,
+        usageBefore,
+        eventsRestored: exported.events.length,
+        signalsRestored: exported.signals.length,
+      };
+    })();
+
+    this.compactPromise = work;
+    try {
+      return await work;
+    } finally {
+      if (this.compactPromise === work) this.compactPromise = null;
     }
   }
 

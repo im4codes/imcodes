@@ -41,7 +41,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
     private var resumeSnapshotState = ResumeSnapshotBridgeState()
     private var resumeSnapshotCoverView: ResumeSnapshotCoverView?
     private var resumeSnapshotTimeoutWorkItem: DispatchWorkItem?
-    private var backgroundTrimTaskId: UIBackgroundTaskIdentifier = .invalid
+    private var backgroundTrimTaskState = BackgroundTrimTaskState()
     private var backgroundTrimTimeoutWorkItem: DispatchWorkItem?
     private var awaitingContentAfterTermination = false
     private static let backgroundTrimTimeoutSeconds: TimeInterval = 2.5
@@ -276,11 +276,12 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         handleSceneDidEnterBackground()
     }
 
-    private func endBackgroundTrimTask() {
+    private func endBackgroundTrimTask(expectedGeneration: UInt64? = nil) {
+        guard let taskId = backgroundTrimTaskState.end(expectedGeneration: expectedGeneration) else {
+            return
+        }
         backgroundTrimTimeoutWorkItem?.cancel()
         backgroundTrimTimeoutWorkItem = nil
-        let taskId = backgroundTrimTaskId
-        backgroundTrimTaskId = .invalid
         if taskId != .invalid {
             UIApplication.shared.endBackgroundTask(taskId)
         }
@@ -290,18 +291,24 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         Self.recordBackgroundEnterForWarmLaunch()
         self.captureResumeSnapshotIfNeeded()
         let isMacDesktop = Self.currentMacHostFlags().isMacDesktop
+        let trimGeneration: UInt64?
         if !isMacDesktop {
             endBackgroundTrimTask()
-            backgroundTrimTaskId = UIApplication.shared.beginBackgroundTask(withName: "imcodes.backgroundTrim") { [weak self] in
+            let generation = backgroundTrimTaskState.nextGeneration()
+            trimGeneration = generation
+            let taskId = UIApplication.shared.beginBackgroundTask(withName: "imcodes.backgroundTrim") { [weak self] in
                 DispatchQueue.main.async {
-                    self?.endBackgroundTrimTask()
+                    self?.endBackgroundTrimTask(expectedGeneration: generation)
                 }
             }
+            backgroundTrimTaskState.bind(generation: generation, taskId: taskId)
             let timeoutItem = DispatchWorkItem { [weak self] in
-                self?.endBackgroundTrimTask()
+                self?.endBackgroundTrimTask(expectedGeneration: generation)
             }
             backgroundTrimTimeoutWorkItem = timeoutItem
             DispatchQueue.main.asyncAfter(deadline: .now() + Self.backgroundTrimTimeoutSeconds, execute: timeoutItem)
+        } else {
+            trimGeneration = nil
         }
         // Routine app switching only triggers lightweight background trimming so returning
         // to the foreground keeps active/recent chats warm instead of wiping caches.
@@ -309,7 +316,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
               let webView = vc.bridge?.webView else {
             if !isMacDesktop {
                 URLCache.shared.removeAllCachedResponses()
-                endBackgroundTrimTask()
+                endBackgroundTrimTask(expectedGeneration: trimGeneration)
             }
             return
         }
@@ -321,7 +328,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
                     modifiedSince: .distantPast
                 ) { [weak self] in
                     DispatchQueue.main.async {
-                        self?.endBackgroundTrimTask()
+                        self?.endBackgroundTrimTask(expectedGeneration: trimGeneration)
                     }
                 }
             }
@@ -989,8 +996,20 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
                 ? """
                 return await new Promise(function(resolve){
                   var deadline = Date.now() + 3600;
+                  function isVisibleEl(el){
+                    if (!el) return false;
+                    var r = el.getBoundingClientRect();
+                    if (r.width <= 0 || r.height <= 0) return false;
+                    var cs = getComputedStyle(el);
+                    return cs.display !== 'none' && cs.visibility !== 'hidden' && cs.opacity !== '0';
+                  }
                   function ready(){
-                    return Boolean(document.querySelector('.chat-view, .session-pane, .global-task-mode-view, [data-testid="desktop-workspace-bounds"], .login-container, .auth-screen'));
+                    if (window.__imcodesFirstContentReady === true) return true;
+                    var candidates = document.querySelectorAll('.chat-virtual-item, .chat-empty-state, .session-list .session-item, .dashboard-page .server-card, .global-task-mode-card, .login-container input, .auth-screen input');
+                    for (var i = 0; i < candidates.length; i++) {
+                      if (isVisibleEl(candidates[i])) return true;
+                    }
+                    return false;
                   }
                   function finish(){
                     requestAnimationFrame(function(){ requestAnimationFrame(function(){ resolve(true); }); });
@@ -1691,6 +1710,45 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
             reloadTimeout: TimeInterval
         ) -> TimeInterval {
             awaitingContentAfterTermination ? reloadTimeout : baseTimeout
+        }
+
+        static func isReloadContentReady(
+            explicitFirstContentReady: Bool,
+            hasVisibleContentNode: Bool,
+            hasShellOnly: Bool
+        ) -> Bool {
+            if explicitFirstContentReady { return true }
+            if hasVisibleContentNode { return true }
+            // An empty shell container alone (.chat-view / .session-pane) is NOT ready.
+            return false && hasShellOnly
+        }
+    }
+
+    final class BackgroundTrimTaskState {
+        private var currentGeneration: UInt64 = 0
+        private var activeTaskId: UIBackgroundTaskIdentifier = .invalid
+
+        var generation: UInt64 { currentGeneration }
+        var taskId: UIBackgroundTaskIdentifier { activeTaskId }
+
+        func nextGeneration() -> UInt64 {
+            currentGeneration &+= 1
+            return currentGeneration
+        }
+
+        func bind(generation: UInt64, taskId: UIBackgroundTaskIdentifier) {
+            guard generation == currentGeneration else { return }
+            activeTaskId = taskId
+        }
+
+        func end(expectedGeneration: UInt64? = nil) -> UIBackgroundTaskIdentifier? {
+            if let expected = expectedGeneration, expected != currentGeneration {
+                return nil
+            }
+            guard activeTaskId != .invalid else { return nil }
+            let id = activeTaskId
+            activeTaskId = .invalid
+            return id
         }
     }
 

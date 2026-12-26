@@ -300,9 +300,16 @@ export function writeCachedServerSessions(
     snapshots.push(snap);
   }
   const store = readCacheStore(target);
+  const existing = store[serverId];
   if (snapshots.length === 0) {
+    if (!existing) return;
     delete store[serverId];
   } else {
+    // Skip redundant localStorage writes when the persisted session directory fields
+    // are identical (ignoring updatedAt churn during idle session_list replays).
+    if (existing && Array.isArray(existing.sessions) && JSON.stringify(existing.sessions) === JSON.stringify(snapshots)) {
+      return;
+    }
     store[serverId] = { updatedAt: Date.now(), sessions: snapshots };
   }
   writeCacheStore(target, store, serverId);

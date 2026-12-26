@@ -353,4 +353,31 @@ describe('mergeRestSessionEntry', () => {
     expect(readCachedServerSessions('srv-A', storage)).toEqual([]);
     expect(readCachedServerSessions('srv-B', storage)).toEqual([]);
   });
+
+  it('skips redundant localStorage writes when replaying equivalent session lists (ignoring updatedAt churn)', () => {
+    const data = new Map<string, string>();
+    const storage: Storage = {
+      get length() { return data.size; },
+      clear: () => { data.clear(); },
+      getItem: (key) => data.get(key) ?? null,
+      key: (index) => [...data.keys()][index] ?? null,
+      removeItem: (key) => { data.delete(key); },
+      setItem: (key, value) => { data.set(key, value); },
+    };
+    const setItemSpy = vi.spyOn(storage, 'setItem');
+    const session = makeSession({ name: 'deck_idle_brain', project: 'idle', activeModel: 'gpt-6.2-sol' });
+
+    writeCachedServerSessions('srv-idle', [session], storage);
+    expect(setItemSpy).toHaveBeenCalledTimes(1);
+
+    setItemSpy.mockClear();
+    // Exact replay with fresh object reference produces zero storage writes.
+    writeCachedServerSessions('srv-idle', [{ ...session }], storage);
+    expect(setItemSpy).not.toHaveBeenCalled();
+
+    // Actual persisted metadata change DOES write.
+    writeCachedServerSessions('srv-idle', [{ ...session, activeModel: 'gpt-6.3-astra' }], storage);
+    expect(setItemSpy).toHaveBeenCalledTimes(1);
+    expect(readCachedServerSessions('srv-idle', storage)[0]?.activeModel).toBe('gpt-6.3-astra');
+  });
 });

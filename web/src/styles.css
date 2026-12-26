@@ -12165,7 +12165,9 @@ html.pro-unlocked .login-brand-logo {
   white-space: nowrap;
 }
 .chat-tool-duration.is-running {
-  display: inline-block;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
   contain: strict;
   width: 7.5ch;
   height: 1.25em;
@@ -13738,7 +13740,9 @@ html.mobile-nav-gesture-active .chat-view {
 .daemon-details-direct-refresh:disabled { opacity: 0.4; cursor: default; }
 .daemon-details-direct-refresh:not(:disabled):hover { border-color: #22d3ee; color: #ecfeff; }
 .daemon-details-clock {
-  display: inline-block;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
   justify-self: end;
   contain: strict;
   width: 20ch;
@@ -14423,7 +14427,7 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
 .session-live-status-emoji.robot.session-live-status-robot-avatar { transform: translateY(0.2px); }
 .session-live-status-text { color: #818cf8; font-size: 10px; line-height: 1.25; margin-left: 3px; min-width: 0; white-space: normal; overflow-wrap: anywhere; overflow: visible; text-overflow: clip; font-variant-numeric: tabular-nums; opacity: 0.92; }
 .session-live-status-text.session-live-status-thinking { display: inline-flex; align-items: center; flex: 0 0 auto; white-space: nowrap; overflow: visible; text-overflow: clip; }
-.session-live-status-thinking-sec { display: inline-block; contain: strict; width: 5.5ch; height: 1.25em; line-height: 1.25; text-align: left; font-variant-numeric: tabular-nums; transform: translateZ(0); white-space: nowrap; overflow: hidden; }
+.session-live-status-thinking-sec { display: inline-flex; align-items: center; justify-content: flex-start; contain: strict; width: 5.5ch; height: 1.25em; line-height: 1.25; text-align: left; font-variant-numeric: tabular-nums; transform: translateZ(0); white-space: nowrap; overflow: hidden; }
 .session-live-status-inline.running .session-live-status-emoji.gear { animation: status-gear-spin 0.8s linear infinite; transform-origin: 50% 50%; }
 .session-live-status-inline.thinking .session-live-status-emoji.thought { font-size: 10px; transform: translateY(-2px) translateX(-1px); opacity: 0.94; animation: status-thought-breathe 1.8s ease-in-out infinite; transform-origin: 50% 100%; }
 .session-live-status-inline.tool .session-live-status-emoji.tool { animation: status-tool-peek 1.15s ease-in-out infinite; transform-origin: 50% 50%; }

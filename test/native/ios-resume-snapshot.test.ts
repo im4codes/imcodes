@@ -61,7 +61,7 @@ describe('iOS foreground resume snapshot bridge', () => {
     expect(enterBgBlock).toContain('beginBackgroundTask(withName: "imcodes.backgroundTrim")');
     expect(enterBgBlock).toContain('URLCache.shared.removeAllCachedResponses()');
     expect(enterBgBlock).toContain('WKWebsiteDataTypeMemoryCache');
-    expect(appDelegate).toContain('private func endBackgroundTrimTask()');
+    expect(appDelegate).toContain('private func endBackgroundTrimTask(');
     expect(appDelegate).toContain('UIApplication.shared.endBackgroundTask(taskId)');
     expect(appDelegate).toContain('vc.view.insertSubview(coverView, aboveSubview: webView)');
     expect(appDelegate).toContain('UIGraphicsImageRenderer(bounds: bounds, format: format)');
@@ -119,6 +119,7 @@ describe('iOS foreground resume snapshot bridge', () => {
       const reasonBlock = extractSwiftBlock(appDelegate, /enum ResumeSnapshotClearReason:\s*String,\s*Equatable/);
       const probeBlock = extractSwiftBlock(appDelegate, /enum ResumeSnapshotPaintProbeResult:\s*Equatable/);
       const policyBlock = extractSwiftBlock(appDelegate, /struct ResumeSnapshotBridgePolicy/);
+      const trimStateBlock = extractSwiftBlock(appDelegate, /final class BackgroundTrimTaskState/);
       const stateBlock = extractSwiftBlock(appDelegate, /final class ResumeSnapshotBridgeState/);
 
       const tmpDir = mkdtempSync(join(tmpdir(), 'imcodes-resume-snap-'));
@@ -129,11 +130,18 @@ describe('iOS foreground resume snapshot bridge', () => {
           swiftFile,
           `import Foundation
 
+struct UIBackgroundTaskIdentifier: Equatable {
+    let rawValue: Int
+    static let invalid = UIBackgroundTaskIdentifier(rawValue: -1)
+}
+
 ${reasonBlock}
 
 ${probeBlock}
 
 ${policyBlock}
+
+${trimStateBlock}
 
 ${stateBlock}
 
@@ -232,6 +240,21 @@ require(ResumeSnapshotBridgePolicy.dismissTimeoutSeconds(awaitingContentAfterTer
 require(ResumeSnapshotBridgePolicy.dismissTimeoutSeconds(awaitingContentAfterTermination: true, baseTimeout: 1.2, reloadTimeout: 4.0) == 4.0, "post-termination reload extends cover timeout to 4.0s")
 require(ResumeSnapshotBridgePolicy.shouldClearCoverOnProcessTermination(isBackgrounded: false), "foreground crash clears stale cover")
 require(!ResumeSnapshotBridgePolicy.shouldClearCoverOnProcessTermination(isBackgrounded: true), "background Jetsam kill preserves cover for seamless reload")
+require(!ResumeSnapshotBridgePolicy.isReloadContentReady(explicitFirstContentReady: false, hasVisibleContentNode: false, hasShellOnly: true), "empty shell container alone must NOT dismiss post-termination cover")
+require(ResumeSnapshotBridgePolicy.isReloadContentReady(explicitFirstContentReady: false, hasVisibleContentNode: true, hasShellOnly: false), "visible content node dismisses post-termination cover")
+require(ResumeSnapshotBridgePolicy.isReloadContentReady(explicitFirstContentReady: true, hasVisibleContentNode: false, hasShellOnly: false), "explicit first-content-ready signal dismisses post-termination cover")
+
+// 7. BackgroundTrimTaskState generation isolation across consecutive background rounds
+let trimState = BackgroundTrimTaskState()
+let gen1 = trimState.nextGeneration()
+trimState.bind(generation: gen1, taskId: UIBackgroundTaskIdentifier(rawValue: 101))
+let gen2 = trimState.nextGeneration()
+trimState.bind(generation: gen2, taskId: UIBackgroundTaskIdentifier(rawValue: 202))
+require(trimState.end(expectedGeneration: gen1) == nil, "stale gen1 callback must NOT end gen2 background task")
+require(trimState.taskId == UIBackgroundTaskIdentifier(rawValue: 202), "gen2 background task stays active after stale gen1 callback")
+require(trimState.end(expectedGeneration: gen2) == UIBackgroundTaskIdentifier(rawValue: 202), "current gen2 callback ends its own taskId")
+require(trimState.end(expectedGeneration: gen2) == nil, "duplicate gen2 end must be a no-op")
+require(trimState.taskId == .invalid, "active taskId resets to invalid after end")
 
 print("ALL_IOS_RESUME_SNAPSHOT_CHECKS_OK")
 `,

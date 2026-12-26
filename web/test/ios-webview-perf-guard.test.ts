@@ -887,11 +887,14 @@ describe('iOS WKWebView render & animation isolation guard', () => {
     expect(usageFooterCode).toMatch(/useNowTicker\s*\(\s*visible\s*&&\s*nowOverride\s*===\s*undefined\s*\)/);
     expect(chatViewCode).toContain('getContainedDurationWidth');
 
-    // Every 1Hz ticking text leaf must own contain: strict, font-relative width/height, tabular-nums, and translateZ(0).
+    // Every 1Hz ticking text leaf must own contain: strict, font-relative width/height, tabular-nums, translateZ(0),
+    // and flex/inline-flex display (in iOS 27 WebKit, inline-block/block with contain: strict + translateZ(0) still
+    // invalidates the full-screen position: fixed <html> layer on every 1Hz text update).
     const blocks = parseCssBlocks(STYLES_CSS, 'base');
     for (const sel of ['.session-live-status-thinking-sec', '.daemon-details-clock', '.chat-tool-duration.is-running']) {
       const bodies = findRuleBodies(blocks, sel);
       expect(bodies.length, `${sel} CSS rule must exist`).toBeGreaterThan(0);
+      expect(getDeclarationValues(bodies, 'display').some((v) => /^(?:inline-)?flex$/i.test(v.trim())), `${sel} must use inline-flex/flex so iOS WebKit does not repaint root <html> on 1Hz ticks`).toBe(true);
       expect(getDeclarationValues(bodies, 'contain').some(isStrictContain), `${sel} must use contain: strict`).toBe(true);
       expect(getDeclarationValues(bodies, 'transform').some((v) => /translateZ\s*\(\s*0(?:px)?\s*\)|translate3d\s*\(/i.test(v)), `${sel} must use translateZ(0)`).toBe(true);
       expect(getDeclarationValues(bodies, 'font-variant-numeric').some((v) => /\btabular-nums\b/i.test(v)), `${sel} must use tabular-nums`).toBe(true);

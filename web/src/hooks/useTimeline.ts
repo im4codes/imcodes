@@ -1242,23 +1242,35 @@ function runGlobalTimelineCleanup(): Promise<void> {
       });
     };
 
+    const isSessionProtected = (sid: string): boolean => (
+      eventsCache.has(sid) || hasTimelineStoreSubscribers(sid)
+    );
+
     // Pass 1: Evict stale/overflow inactive sessions beyond global cap (keys only, zero payload clone).
+    // Re-check active protection before EVERY chunk AND inside the single readwrite tx so
+    // a session opened mid-sweep immediately halts full eviction and keeps recent rows/signals.
     for (let i = keepSessionCount; i < stored.length && chunksUsed < maxChunks; i += 1) {
       if (sharedDb.memoryOnly) return;
       const { sessionId } = stored[i]!;
-      if (eventsCache.has(sessionId) || hasTimelineStoreSubscribers(sessionId)) continue;
+      if (isSessionProtected(sessionId)) continue;
       for (let step = 0; step < 30 && chunksUsed < maxChunks; step += 1) {
-        if (sharedDb.memoryOnly) return;
+        if (sharedDb.memoryOnly || isSessionProtected(sessionId)) break;
         const res = await sharedDb
-          .pruneOldEvents(sessionId, 0, { maxDeletions: GLOBAL_SWEEP_DELETIONS_PER_CHUNK })
+          .pruneOldEvents(sessionId, 0, {
+            maxDeletions: GLOBAL_SWEEP_DELETIONS_PER_CHUNK,
+            shouldAbort: () => isSessionProtected(sessionId),
+          })
           .catch(() => null);
-        if (!res) break;
+        if (!res || isSessionProtected(sessionId)) break;
         if (res.deleted > 0) {
           deletedAny = true;
           await yieldChunk();
         }
+        if (isSessionProtected(sessionId)) break;
         if (res.done) {
-          await sharedDb.clearSessionSignals(sessionId).catch(() => {});
+          await sharedDb
+            .clearSessionSignals(sessionId, { shouldAbort: () => isSessionProtected(sessionId) })
+            .catch(() => false);
           break;
         }
       }
@@ -1318,6 +1330,8 @@ function runGlobalTimelineCleanup(): Promise<void> {
         void runGlobalTimelineCleanup();
       }, GLOBAL_SWEEP_CONTINUE_DELAY_MS);
       cont.unref?.();
+    } else if (isConstrainedMobileRuntime() && !globalTimelineCleanupDisabledForTests && !sharedDb.memoryOnly) {
+      void sharedDb.compactIfBloated().catch(() => {});
     }
   }).catch(() => {});
   localPruneChain = run;
@@ -2270,6 +2284,89 @@ function mixStringHash(hash: number, value: string): number {
   return h;
 }
 
+const SNAPSHOT_HASH_MAX_DEPTH = 6;
+
+function mixSnapshotValue(h1: number, h2: number, value: unknown, depth: number, seen: Set<object>): [number, number] {
+  if (value === null) return [Math.imul(h1 ^ 0x51, 16777619), Math.imul(h2 ^ 0x19, 2246822507)];
+  const t = typeof value;
+  if (t === 'undefined') return [Math.imul(h1 ^ 0x52, 16777619), Math.imul(h2 ^ 0x29, 2246822507)];
+  if (t === 'boolean') return [Math.imul(h1 ^ (value ? 0x53 : 0x54), 16777619), h2];
+  if (t === 'number') {
+    const n = value as number;
+    const str = Number.isFinite(n) ? String(n) : 'NaN';
+    return [mixStringHash(h1 ^ 0x55, str), mixStringHash(h2, str)];
+  }
+  if (t === 'string') {
+    const s = value as string;
+    return [mixStringHash(h1 ^ s.length, s), mixStringHash(h2 ^ Math.imul(s.length, 2654435761), s)];
+  }
+  if (t !== 'object') return [h1, h2];
+  const obj = value as object;
+  if (depth >= SNAPSHOT_HASH_MAX_DEPTH || seen.has(obj)) {
+    return [Math.imul(h1 ^ 0x5f, 16777619), Math.imul(h2 ^ depth, 2246822507)];
+  }
+  seen.add(obj);
+  let a = h1;
+  let b = h2;
+  if (Array.isArray(obj)) {
+    a = Math.imul(a ^ obj.length ^ 0x61, 16777619);
+    for (let i = 0; i < obj.length; i += 1) {
+      [a, b] = mixSnapshotValue(a, b, obj[i], depth + 1, seen);
+      a = Math.imul(a ^ i, 16777619);
+    }
+  } else {
+    const rec = obj as Record<string, unknown>;
+    const keys = Object.keys(rec).sort();
+    a = Math.imul(a ^ keys.length ^ 0x62, 16777619);
+    for (let i = 0; i < keys.length; i += 1) {
+      const k = keys[i]!;
+      const v = rec[k];
+      if (v === undefined) continue;
+      a = mixStringHash(a, k);
+      b = mixStringHash(b ^ 0x7e, k);
+      [a, b] = mixSnapshotValue(a, b, v, depth + 1, seen);
+    }
+  }
+  seen.delete(obj);
+  return [a, b];
+}
+
+function deepSnapshotEqual(a: unknown, b: unknown, depth: number, seenA: Set<object>): boolean {
+  if (Object.is(a, b)) return true;
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false;
+  if (depth >= SNAPSHOT_HASH_MAX_DEPTH) return false;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  if (seenA.has(a as object)) return false;
+  seenA.add(a as object);
+  try {
+    if (Array.isArray(a) && Array.isArray(b)) {
+      if (a.length !== b.length) return false;
+      for (let i = 0; i < a.length; i += 1) {
+        if (!deepSnapshotEqual(a[i], b[i], depth + 1, seenA)) return false;
+      }
+      return true;
+    }
+    const ra = a as Record<string, unknown>;
+    const rb = b as Record<string, unknown>;
+    const keysA = Object.keys(ra);
+    const keysB = Object.keys(rb);
+    let countA = 0;
+    for (let i = 0; i < keysA.length; i += 1) {
+      const k = keysA[i]!;
+      if (ra[k] === undefined) continue;
+      countA += 1;
+      if (!deepSnapshotEqual(ra[k], rb[k], depth + 1, seenA)) return false;
+    }
+    let countB = 0;
+    for (let i = 0; i < keysB.length; i += 1) {
+      if (rb[keysB[i]!] !== undefined) countB += 1;
+    }
+    return countA === countB;
+  } finally {
+    seenA.delete(a as object);
+  }
+}
+
 function isSameSnapshotEvent(a: TimelineEvent, b: TimelineEvent): boolean {
   if (a === b) return true;
   if (
@@ -2279,76 +2376,21 @@ function isSameSnapshotEvent(a: TimelineEvent, b: TimelineEvent): boolean {
     || a.seq !== b.seq
     || a.epoch !== b.epoch
   ) return false;
-  const ap = a.payload;
-  const bp = b.payload;
-  if (ap === bp) return true;
-  if (
-    ap.streaming !== bp.streaming
-    || ap.pending !== bp.pending
-    || ap.queued !== bp.queued
-    || ap.failed !== bp.failed
-    || ap.state !== bp.state
-    || ap.deleted !== bp.deleted
-    || ap._edited !== bp._edited
-    || ap.completeness !== bp.completeness
-    || ap.detailStatus !== bp.detailStatus
-    || ap.detailComplete !== bp.detailComplete
-    || ap.title !== bp.title
-    || ap.status !== bp.status
-    || ap.command !== bp.command
-    || ap.input !== bp.input
-    || ap.failureReason !== bp.failureReason
-    || ap.text !== bp.text
-    || ap.output !== bp.output
-    || ap.result !== bp.result
-  ) return false;
-  const aa = Array.isArray(ap.attachments) ? ap.attachments.length : 0;
-  const ba = Array.isArray(bp.attachments) ? bp.attachments.length : 0;
-  if (aa !== ba) return false;
-  const ar = Array.isArray(ap.reactions) ? ap.reactions.length : 0;
-  const br = Array.isArray(bp.reactions) ? bp.reactions.length : 0;
-  if (ar !== br) return false;
-  return true;
+  if (a.payload === b.payload) return true;
+  return deepSnapshotEqual(a.payload, b.payload, 0, new Set<object>());
 }
 
 function computeTimelineSnapshotFingerprint(tail: readonly TimelineEvent[]): string {
   let h1 = 2166136261;
   let h2 = 2246822507;
+  const seen = new Set<object>();
   for (let i = 0; i < tail.length; i += 1) {
     const ev = tail[i]!;
-    const p = ev.payload;
     h1 = mixStringHash(h1, ev.eventId);
     h2 = mixStringHash(h2, ev.type);
     h1 ^= (ev.ts | 0) ^ Math.imul(ev.seq | 0, 31) ^ Math.imul(ev.epoch | 0, 131);
     h1 = Math.imul(h1, 16777619);
-    const flags = (p.streaming === true ? 1 : 0)
-      | (p.pending === true ? 2 : 0)
-      | (p.queued === true ? 4 : 0)
-      | (p.failed === true ? 8 : 0)
-      | (p.deleted === true ? 16 : 0)
-      | (p._edited === true ? 32 : 0)
-      | (p.detailComplete === true ? 64 : 0);
-    h1 ^= flags;
-    h1 = Math.imul(h1, 16777619);
-    if (typeof p.state === 'string') h2 = mixStringHash(h2, p.state);
-    if (typeof p.completeness === 'string') h1 = mixStringHash(h1, p.completeness);
-    if (typeof p.detailStatus === 'string') h2 = mixStringHash(h2, p.detailStatus);
-    if (typeof p.status === 'string') h2 = mixStringHash(h2, p.status);
-    if (typeof p.title === 'string') h1 = mixStringHash(h1, p.title);
-    if (typeof p.failureReason === 'string') h2 = mixStringHash(h2, p.failureReason);
-    if (typeof p.text === 'string') {
-      h1 ^= p.text.length;
-      h1 = mixStringHash(h1, p.text);
-      h2 ^= Math.imul(p.text.length, 2654435761);
-      h2 = mixStringHash(h2, p.text);
-    }
-    if (typeof p.output === 'string') h2 = mixStringHash(h2, p.output);
-    if (typeof p.result === 'string') h1 = mixStringHash(h1, p.result);
-    if (typeof p.command === 'string') h2 = mixStringHash(h2, p.command);
-    if (typeof p.input === 'string') h1 = mixStringHash(h1, p.input);
-    h2 ^= (Array.isArray(p.attachments) ? p.attachments.length : 0)
-      ^ ((Array.isArray(p.reactions) ? p.reactions.length : 0) << 8);
-    h2 = Math.imul(h2, 2246822507);
+    [h1, h2] = mixSnapshotValue(h1, h2, ev.payload, 0, seen);
     h1 ^= 0x9e3779b9;
     h1 = Math.imul(h1, 16777619);
   }

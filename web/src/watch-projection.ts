@@ -596,6 +596,67 @@ function withoutQueueFields(row: WatchSessionRow): WatchSessionRow {
   return next;
 }
 
+function mixWatchHash(hash: number, value: string): number {
+  let h = hash;
+  for (let i = 0; i < value.length; i += 1) {
+    h ^= value.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h;
+}
+
+function hashWatchValue(h1: number, h2: number, value: unknown, depth: number): [number, number] {
+  if (value === null) return [Math.imul(h1 ^ 0x41, 16777619), h2];
+  const t = typeof value;
+  if (t === 'undefined') return [Math.imul(h1 ^ 0x42, 16777619), h2];
+  if (t === 'boolean') return [Math.imul(h1 ^ (value ? 0x43 : 0x44), 16777619), h2];
+  if (t === 'number') {
+    const s = String(value);
+    return [mixWatchHash(h1 ^ 0x45, s), mixWatchHash(h2, s)];
+  }
+  if (t === 'string') {
+    const s = value as string;
+    return [mixWatchHash(h1 ^ s.length, s), mixWatchHash(h2 ^ Math.imul(s.length, 2654435761), s)];
+  }
+  if (t !== 'object' || depth >= 6) return [h1, h2];
+  let a = h1;
+  let b = h2;
+  if (Array.isArray(value)) {
+    a = Math.imul(a ^ value.length ^ 0x51, 16777619);
+    for (let i = 0; i < value.length; i += 1) {
+      [a, b] = hashWatchValue(a, b, value[i], depth + 1);
+      a = Math.imul(a ^ i, 16777619);
+    }
+    return [a, b];
+  }
+  const rec = value as Record<string, unknown>;
+  const keys = Object.keys(rec).sort();
+  a = Math.imul(a ^ keys.length ^ 0x52, 16777619);
+  for (let i = 0; i < keys.length; i += 1) {
+    const k = keys[i]!;
+    const v = rec[k];
+    if (v === undefined) continue;
+    a = mixWatchHash(a, k);
+    b = mixWatchHash(b ^ 0x7a, k);
+    [a, b] = hashWatchValue(a, b, v, depth + 1);
+  }
+  return [a, b];
+}
+
+function computeWatchProjectionSignature(snapshot: WatchApplicationContext): string {
+  const [h1, h2] = hashWatchValue(2166136261, 2246822507, {
+    v: snapshot.v,
+    snapshotStatus: snapshot.snapshotStatus,
+    currentServerId: snapshot.currentServerId,
+    servers: snapshot.servers,
+    sessions: snapshot.sessions,
+    ...(snapshot.tasks ? { tasks: snapshot.tasks } : {}),
+    aiSummaryEnabled: snapshot.aiSummaryEnabled,
+    apiKey: snapshot.apiKey,
+  }, 0);
+  return `${(h1 >>> 0).toString(36)}:${(h2 >>> 0).toString(36)}`;
+}
+
 function buildComparableSnapshot(snapshot: WatchApplicationContext): string {
   return JSON.stringify({
     v: snapshot.v,
@@ -749,6 +810,8 @@ export class WatchProjectionStore {
   private apiKeyOverride: string | null | undefined = undefined;
 
   private lastComparableSnapshot = '';
+  private lastExportedSignature = '';
+  private lastExportedTasksSignature = '';
   private pushTimer: ReturnType<typeof setTimeout> | null = null;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private dirty = false;
@@ -870,6 +933,13 @@ export class WatchProjectionStore {
       this.latestBrainTexts = { ...latestBrainTexts };
     }
     this.enqueueAiSummaryEnrichment();
+    // Gate dirty/serialization by a lightweight hash of the exported Watch task rows
+    // so non-exported global_tasks churn never schedules or serializes the full snapshot.
+    const nextTasks = this.buildWatchTasks();
+    const [th1, th2] = hashWatchValue(2166136261, 2246822507, nextTasks, 0);
+    const nextTasksSig = `${nextTasks.length}:${(th1 >>> 0).toString(36)}:${(th2 >>> 0).toString(36)}`;
+    if (nextTasksSig === this.lastExportedTasksSignature) return;
+    this.lastExportedTasksSignature = nextTasksSig;
     this.maybePush();
   }
 
@@ -1027,6 +1097,7 @@ export class WatchProjectionStore {
     this.abortAiSummaryEnrichment();
     this.clearSessionProjectionMaps();
     this.lastSyncedPrefSignature = null;
+    this.lastExportedTasksSignature = '';
     this.snapshotStatus = 'stale';
     this.generatedAt = 0;
     this.notifyLiveActivityHints();
@@ -1533,16 +1604,23 @@ export class WatchProjectionStore {
     this.flushInFlight = true;
     const flushVersion = this.dirtyVersion;
     const snapshot = this.getSnapshot();
+    const signature = computeWatchProjectionSignature(snapshot);
+    if (signature === this.lastExportedSignature && this.lastComparableSnapshot !== '') {
+      if (this.dirtyVersion === flushVersion) this.dirty = false;
+      this.flushInFlight = false;
+      return;
+    }
     const comparable = buildComparableSnapshot(snapshot);
 
     if (comparable === this.lastComparableSnapshot) {
+      this.lastExportedSignature = signature;
       if (this.dirtyVersion === flushVersion) this.dirty = false;
       this.flushInFlight = false;
       return;
     }
 
     try {
-      await this.flushSnapshot(comparable, snapshot);
+      await this.flushSnapshot(comparable, snapshot, signature);
       if (this.dirtyVersion === flushVersion) this.dirty = false;
       this.clearRetryTimer();
     } catch {
@@ -1554,7 +1632,7 @@ export class WatchProjectionStore {
     }
   }
 
-  private async flushSnapshot(comparable: string, snapshot: WatchApplicationContext): Promise<void> {
+  private async flushSnapshot(comparable: string, snapshot: WatchApplicationContext, signature?: string): Promise<void> {
     if (comparable === this.lastComparableSnapshot) return;
     const emittedAt = this.now();
     const payload: WatchApplicationContext = {
@@ -1565,6 +1643,7 @@ export class WatchProjectionStore {
     await this.syncSnapshotFn(payload);
     this.generatedAt = emittedAt;
     this.lastComparableSnapshot = comparable;
+    if (signature !== undefined) this.lastExportedSignature = signature;
   }
 
   private upsertServer(server: WatchServerRow): void {

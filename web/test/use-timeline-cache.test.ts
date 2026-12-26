@@ -7339,6 +7339,42 @@ describe('useTimeline window-isolated cache bounds', () => {
         __flushTimelineSnapshotsBeforeFreezeForTests();
         expect(lsSetSpy.mock.calls.filter(([k]) => k === storageKey)).toHaveLength(0);
         expect(ssSetSpy.mock.calls.filter(([k]) => k === storageKey)).toHaveLength(0);
+
+        // Mutating nested attachments[0].daemonPath while keeping eventId, ts, seq, text, and
+        // attachments.length identical MUST trigger a fresh snapshot write with the new path!
+        const withAttA = {
+          eventId: 'fp-att',
+          sessionId,
+          ts: 3000,
+          epoch: 1,
+          seq: 3,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'user.message',
+          payload: { text: 'see img', attachments: [{ kind: 'image', name: 'a.png', daemonPath: '/repo/old.png' }] },
+        } as unknown as TimelineEvent;
+        ingestTimelineEventForCache(withAttA, serverId);
+        await vi.advanceTimersByTimeAsync(1_000);
+        __flushTimelineSnapshotsBeforeFreezeForTests();
+        expect(localStorage.getItem(storageKey)).toContain('/repo/old.png');
+
+        lsSetSpy.mockClear();
+        const withAttB = {
+          eventId: 'fp-att',
+          sessionId,
+          ts: 3000,
+          epoch: 1,
+          seq: 3,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'user.message',
+          payload: { text: 'see img', attachments: [{ kind: 'image', name: 'a.png', daemonPath: '/repo/new.png' }] },
+        } as unknown as TimelineEvent;
+        ingestTimelineEventForCache(withAttB, serverId);
+        await vi.advanceTimersByTimeAsync(1_000);
+        __flushTimelineSnapshotsBeforeFreezeForTests();
+        expect(lsSetSpy.mock.calls.filter(([k]) => k === storageKey).length).toBeGreaterThanOrEqual(1);
+        expect(localStorage.getItem(storageKey)).toContain('/repo/new.png');
       } finally {
         vi.useRealTimers();
       }

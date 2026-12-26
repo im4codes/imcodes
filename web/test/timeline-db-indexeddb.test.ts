@@ -776,5 +776,56 @@ describe('TimelineDB — timeout heartbeat, wedged stall abort & recovery', () =
     const gammaAfter = await db.getRecentEvents('srv2:gamma', { limit: 10 });
     expect(gammaAfter.map((e) => e.eventId)).toContain('g-state');
   });
+
+  it('aborts pruneOldEvents and clearSessionSignals cleanly when shouldAbort turns true mid-sweep, preserving rows and signals', async () => {
+    const db = new TimelineDB();
+    await db.open();
+    await db.putEvents([
+      ev('m1', 'srv1:mid', 1000),
+      ev('m2', 'srv1:mid', 2000),
+      ev('m3', 'srv1:mid', 3000),
+      { ...ev('m-state', 'srv1:mid', 4000), type: 'session.state' },
+    ]);
+
+    let active = false;
+    const chunk1 = await db.pruneOldEvents('srv1:mid', 0, {
+      maxDeletions: 1,
+      shouldAbort: () => active,
+    });
+    expect(chunk1).toEqual({ deleted: 1, done: false });
+
+    // Session becomes active right after chunk 1 completes.
+    active = true;
+    const chunk2 = await db.pruneOldEvents('srv1:mid', 0, {
+      maxDeletions: 10,
+      shouldAbort: () => active,
+    });
+    expect(chunk2).toEqual({ deleted: 0, done: false });
+    const sigCleared = await db.clearSessionSignals('srv1:mid', { shouldAbort: () => active });
+    expect(sigCleared).toBe(false);
+
+    const remaining = await db.getRecentEvents('srv1:mid', { limit: 10 });
+    expect(remaining.map((e) => e.eventId)).toEqual(['m2', 'm3', 'm-state']);
+  });
+
+  it('compactIfBloated deletes and recreates the backing DB while preserving all retained events and signals', async () => {
+    const db = new TimelineDB();
+    await db.open();
+    await db.putEvents([
+      ev('c1', 'srv1:keep', 1000),
+      ev('c2', 'srv1:keep', 2000),
+      { ...ev('c-state', 'srv1:keep', 3000), type: 'session.state' },
+    ]);
+
+    const res = await db.compactIfBloated({ force: true });
+    expect(res.compacted).toBe(true);
+    expect(res.eventsRestored).toBe(2);
+    expect(res.signalsRestored).toBe(1);
+
+    const restored = await db.getRecentEvents('srv1:keep', { limit: 10 });
+    expect(restored.map((e) => e.eventId)).toEqual(['c1', 'c2', 'c-state']);
+    const byEpoch = await db.getEvents('srv1:keep', 1, { limit: 10 });
+    expect(byEpoch.map((e) => e.eventId)).toEqual(['c1', 'c2']);
+  });
 });
 
