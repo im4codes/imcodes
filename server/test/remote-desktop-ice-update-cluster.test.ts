@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ClusterPubSubBus, PresenceRouteStore } from '../src/enterprise-contract.js';
+import type { ClusterPubSubBus } from '../src/enterprise-contract.js';
 import { __setLoadedEnterpriseServerPluginForTests } from '../src/enterprise-host.js';
 import {
   REMOTE_DESKTOP_ICE_UPDATE_ACK_CHANNEL,
@@ -29,7 +29,6 @@ function registerFakeBridge(serverId: string, returnCount = 1): FakeBridgeHandle
 function makeFakeBus(options: { withPublishToPod?: boolean } = {}) {
   const handlers = new Map<string, Set<(payload: string) => void>>();
   const published: Array<{ channel: string; payload: string; podId?: string }> = [];
-  const unsubCalls: string[] = [];
 
   const emit = (channel: string, payload: string) => {
     for (const h of handlers.get(channel) ?? []) {
@@ -56,13 +55,12 @@ function makeFakeBus(options: { withPublishToPod?: boolean } = {}) {
       }
       set.add(handler);
       return () => {
-        unsubCalls.push(channel);
         set!.delete(handler);
       };
     }),
   };
 
-  return { bus, published, unsubCalls, emit };
+  return { bus, published, emit };
 }
 
 describe('WsBridge.updateActiveRemoteDesktopIceServers cross-pod fan-out', () => {
@@ -94,67 +92,70 @@ describe('WsBridge.updateActiveRemoteDesktopIceServers cross-pod fan-out', () =>
     );
   });
 
-  it('skips cross-pod fan-out when the target serverId is hosted locally', async () => {
-    const local = registerFakeBridge('srv-local', 1);
-    const { bus, published } = makeFakeBus();
-    await WsBridge.startRemoteDesktopIceUpdateCluster({ bus, podId: 'pod-a' });
-
-    const updated = await WsBridge.updateActiveRemoteDesktopIceServers({
-      serverId: 'srv-local',
-      authority: { iceServers: [{ urls: 'stun:stun.example.test:3478' }] },
-      restartIce: false,
-    });
-    expect(updated).toBe(1);
-    expect(local.updateRouteIceServers).toHaveBeenCalledTimes(1);
-    expect(published).toHaveLength(0);
-  });
-
-  it('publishes cross-pod updates, ignores self-echo, and applies peer updates with ack', async () => {
-    const local = registerFakeBridge('srv-local', 1);
+  it('still broadcasts to peer pods when a local same-serverId bridge exists and returns 0 (no echo loop)', async () => {
+    // Regression: WsBridge.get can instantiate a local bridge with no active remote-desktop routes,
+    // or a stale bridge can linger during pod migration while the peer pod hosts the live session.
+    const localEmpty = registerFakeBridge('srv-migrated', 0);
     const { bus, published, emit } = makeFakeBus();
     await WsBridge.startRemoteDesktopIceUpdateCluster({ bus, podId: 'pod-a' });
 
     const p = WsBridge.updateActiveRemoteDesktopIceServers({
-      serverId: 'srv-remote',
-      sessionId: 'sess-r',
+      serverId: 'srv-migrated',
+      sessionId: 'sess-live',
       authority: { iceServers: [] },
       restartIce: true,
     });
 
-    // Wait until the publish call completes.
     await vi.waitFor(() => expect(published.length).toBe(1));
+    expect(localEmpty.updateRouteIceServers).toHaveBeenCalledTimes(1);
     const outgoing = published[0]!;
     expect(outgoing.channel).toBe(REMOTE_DESKTOP_ICE_UPDATE_CHANNEL);
-    const envelope = JSON.parse(outgoing.payload) as {
-      originPodId: string;
-      requestId: string;
-      params: { serverId: string; sessionId: string; authority: { iceServers: unknown[] }; restartIce: boolean };
-    };
-    expect(envelope.originPodId).toBe('pod-a');
-    expect(envelope.params).toEqual({
-      serverId: 'srv-remote',
-      sessionId: 'sess-r',
-      authority: { iceServers: [] },
+    const { originPodId, requestId } = JSON.parse(outgoing.payload) as { originPodId: string; requestId: string };
+    expect(originPodId).toBe('pod-a');
+
+    // Echoing our own published message back must NOT invoke the local router again or re-publish.
+    emit(REMOTE_DESKTOP_ICE_UPDATE_CHANNEL, outgoing.payload);
+    expect(localEmpty.updateRouteIceServers).toHaveBeenCalledTimes(1);
+    expect(published).toHaveLength(1);
+
+    // Peer pod updates 1 active session and acks back.
+    emit(
+      REMOTE_DESKTOP_ICE_UPDATE_ACK_CHANNEL,
+      JSON.stringify({ originPodId: 'pod-b', requestId, updated: 1 }),
+    );
+    expect(await p).toBe(1);
+  });
+
+  it('still fans out during pod-migration overlap when local same-serverId bridge also updates a route', async () => {
+    const local = registerFakeBridge('srv-overlap', 1);
+    const { bus, published, emit } = makeFakeBus();
+    await WsBridge.startRemoteDesktopIceUpdateCluster({ bus, podId: 'pod-a' });
+
+    const p = WsBridge.updateActiveRemoteDesktopIceServers({
+      serverId: 'srv-overlap',
+      authority: { iceServers: [{ urls: 'stun:stun.example.test:3478' }] },
       restartIce: true,
     });
 
-    // Self-echo must be ignored (no second local run or re-publish loop).
-    emit(REMOTE_DESKTOP_ICE_UPDATE_CHANNEL, outgoing.payload);
-    expect(local.updateRouteIceServers).not.toHaveBeenCalled();
-
-    // Deliver peer ack back to pod-a.
+    await vi.waitFor(() => expect(published.length).toBe(1));
+    expect(local.updateRouteIceServers).toHaveBeenCalledTimes(1);
+    const { requestId } = JSON.parse(published[0]!.payload) as { requestId: string };
     emit(
       REMOTE_DESKTOP_ICE_UPDATE_ACK_CHANNEL,
-      JSON.stringify({ originPodId: 'pod-b', requestId: envelope.requestId, updated: 3 }),
+      JSON.stringify({ originPodId: 'pod-b', requestId, updated: 1 }),
     );
-    expect(await p).toBe(3);
+    expect(await p).toBe(2);
+  });
 
-    // Malformed payloads are ignored safely.
+  it('applies peer-origin updates verbatim (including empty iceServers), ignores malformed payloads, and sends targeted ack', async () => {
+    const local = registerFakeBridge('srv-local', 1);
+    const { bus, published, emit } = makeFakeBus({ withPublishToPod: true });
+    await WsBridge.startRemoteDesktopIceUpdateCluster({ bus, podId: 'pod-a' });
+
     emit(REMOTE_DESKTOP_ICE_UPDATE_CHANNEL, '{not-json');
     emit(REMOTE_DESKTOP_ICE_UPDATE_CHANNEL, JSON.stringify({ originPodId: 'pod-b', requestId: 'r-bad', params: {} }));
     expect(local.updateRouteIceServers).not.toHaveBeenCalled();
 
-    // Valid peer-origin message targeting local bridge applies verbatim (including empty iceServers) and emits ack.
     emit(
       REMOTE_DESKTOP_ICE_UPDATE_CHANNEL,
       JSON.stringify({
@@ -168,6 +169,7 @@ describe('WsBridge.updateActiveRemoteDesktopIceServers cross-pod fan-out', () =>
         },
       }),
     );
+
     expect(local.updateRouteIceServers).toHaveBeenCalledTimes(1);
     expect(local.updateRouteIceServers).toHaveBeenCalledWith(
       { userId: 'u-1' },
@@ -177,54 +179,13 @@ describe('WsBridge.updateActiveRemoteDesktopIceServers cross-pod fan-out', () =>
     await vi.waitFor(() => {
       const ack = published.find((m) => m.channel === REMOTE_DESKTOP_ICE_UPDATE_ACK_CHANNEL);
       expect(ack).toBeDefined();
+      expect(ack!.podId).toBe('pod-b');
       expect(JSON.parse(ack!.payload)).toEqual({
         originPodId: 'pod-a',
         requestId: 'req-from-b',
         updated: 1,
       });
     });
-  });
-
-  it('uses publishToPod via presenceRouteStore and resolves immediately on target pod ack', async () => {
-    const { bus, published, emit } = makeFakeBus({ withPublishToPod: true });
-    const presenceRouteStore: PresenceRouteStore = {
-      recordLease: vi.fn(),
-      getRoute: vi.fn(async (id: string) => (id === 'srv-peer'
-        ? {
-            serverId: 'srv-peer',
-            podId: 'pod-b',
-            generation: 1,
-            status: 'online' as const,
-            ttlMs: 30_000,
-            updatedAt: Date.now(),
-          }
-        : null)),
-    };
-    __setLoadedEnterpriseServerPluginForTests({
-      name: 'ice-fanout-test-plugin',
-      schemaCompat: { minRequiredEeMigration: 0, maxSupportedEeMigration: 0 },
-      registerRoutes() {},
-      clusterPubSubBus: bus,
-      presenceRouteStore,
-    });
-    await WsBridge.startRemoteDesktopIceUpdateCluster({ bus, podId: 'pod-a' });
-
-    const p = WsBridge.updateActiveRemoteDesktopIceServers({
-      serverId: 'srv-peer',
-      authority: { iceServers: [{ urls: 'turn:relay.example.test:3478', username: 'u', credential: 'c' }] },
-      restartIce: true,
-    });
-
-    await vi.waitFor(() => expect(published.length).toBe(1));
-    expect(published[0]!.podId).toBe('pod-b');
-    expect(published[0]!.channel).toBe(REMOTE_DESKTOP_ICE_UPDATE_CHANNEL);
-    const { requestId } = JSON.parse(published[0]!.payload) as { requestId: string };
-
-    emit(
-      REMOTE_DESKTOP_ICE_UPDATE_ACK_CHANNEL,
-      JSON.stringify({ originPodId: 'pod-b', requestId, updated: 4 }),
-    );
-    expect(await p).toBe(4);
   });
 
   it('aggregates local + peer acks on broadcast updates and ignores self-echo acks', async () => {

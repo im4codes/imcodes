@@ -24558,28 +24558,10 @@ export class WsBridge {
     const bus = WsBridge.remoteDesktopIceUpdateBus ?? getClusterPubSubBus();
     if (!bus) return updated;
 
+    // Always fan out across peers when the cluster bus is active. A local
+    // WsBridge instance (e.g. created by WsBridge.get without an active route
+    // or left behind during pod migration) is never proof of sole ownership.
     const originPodId = WsBridge.remoteDesktopIceUpdatePodId ?? getPodIdentity();
-    const hasLocalServerMatch = params.serverId !== undefined
-      && Array.from(WsBridge.instances.values()).some((bridge) => bridge.serverId === params.serverId);
-    if (hasLocalServerMatch) {
-      return updated;
-    }
-
-    let targetPodId: string | null = null;
-    if (params.serverId !== undefined) {
-      const presenceStore = getPresenceRouteStore();
-      if (presenceStore) {
-        try {
-          const route = await presenceStore.getRoute(params.serverId);
-          if (route?.podId && route.podId !== originPodId) {
-            targetPodId = route.podId;
-          }
-        } catch {
-          // Fall through to broadcast publish.
-        }
-      }
-    }
-
     const requestId = randomUUID();
     const payload = JSON.stringify({
       originPodId,
@@ -24591,19 +24573,14 @@ export class WsBridge {
     let ackPromise: Promise<void> | null = null;
     let cleanupAck: (() => void) | null = null;
     if (awaitAck) {
-      let resolveWait: (() => void) | null = null;
       let timer: ReturnType<typeof setTimeout> | null = null;
       ackPromise = new Promise<void>((resolve) => {
-        resolveWait = resolve;
         timer = setTimeout(resolve, REMOTE_DESKTOP_ICE_UPDATE_ACK_TIMEOUT_MS);
         timer.unref?.();
       });
       WsBridge.pendingRemoteDesktopIceUpdateAcks.set(requestId, {
-        add: (count, fromPodId) => {
+        add: (count) => {
           updated += count;
-          if (targetPodId && fromPodId === targetPodId) {
-            resolveWait?.();
-          }
         },
       });
       cleanupAck = () => {
@@ -24613,11 +24590,7 @@ export class WsBridge {
     }
 
     try {
-      if (targetPodId && bus.publishToPod) {
-        await bus.publishToPod(targetPodId, REMOTE_DESKTOP_ICE_UPDATE_CHANNEL, payload);
-      } else {
-        await bus.publish(REMOTE_DESKTOP_ICE_UPDATE_CHANNEL, payload);
-      }
+      await bus.publish(REMOTE_DESKTOP_ICE_UPDATE_CHANNEL, payload);
       if (ackPromise) {
         await ackPromise;
       }
