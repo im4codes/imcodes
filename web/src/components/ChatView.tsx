@@ -98,7 +98,7 @@ import { attachmentDisplayName, attachmentDownloadId, isAbsoluteAttachmentPath }
 import { useNowTicker } from '../hooks/useNowTicker.js';
 import { getDomRectToLayoutScale, UI_SCALE_EVENT } from '../ui-scale.js';
 import { getChatTopActionsReserve } from '../chat-top-actions-reserve.js';
-import { formatToolDuration } from '../util/tool-duration.js';
+import { formatToolDuration, getContainedDurationWidth } from '../util/tool-duration.js';
 import {
   SDK_SUBAGENT_DIAGNOSTIC,
   SDK_SUBAGENT_PROVIDER_KINDS,
@@ -10296,11 +10296,18 @@ function LiveToolActivityDuration({
     ? Math.max(0, nowMs - startedAt)
     : fallbackDurationMs;
   if (durationMs === null) return null;
+  const text = formatToolDuration(durationMs);
+  const width = running
+    ? (className.includes('chat-tool-duration')
+        ? getContainedDurationWidth(text.length, 7, 'ch', 1.1)
+        : getContainedDurationWidth(text.length, 7, 'em', 0.8))
+    : undefined;
   return (
     <span
       class={`${className}${running ? ' is-running' : ''}`}
+      style={width ? { width } : undefined}
       {...(ariaHidden ? { 'aria-hidden': 'true' } : {})}
-    >{formatToolDuration(durationMs)}</span>
+    >{text}</span>
   );
 }
 

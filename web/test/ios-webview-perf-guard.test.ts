@@ -883,7 +883,9 @@ describe('iOS WKWebView render & animation isolation guard', () => {
     expect(usageFooterBody).toContain('<LiveThinkingStatusText');
     expect(usageFooterCode).toContain('session-live-status-thinking-sec');
     expect(usageFooterCode).toContain('<LiveThinkingElapsed');
+    expect(usageFooterCode).toContain('getContainedDurationWidth');
     expect(usageFooterCode).toMatch(/useNowTicker\s*\(\s*visible\s*&&\s*nowOverride\s*===\s*undefined\s*\)/);
+    expect(chatViewCode).toContain('getContainedDurationWidth');
 
     // Every 1Hz ticking text leaf must own contain: strict, font-relative width/height, tabular-nums, and translateZ(0).
     const blocks = parseCssBlocks(STYLES_CSS, 'base');

@@ -1108,6 +1108,61 @@ describe('UsageFooter', () => {
 
       expect(container.querySelector('.session-live-status-text')?.textContent).toBe('thinking 42');
       expect(getFooterRenderCount()).toBe(rendersWithOverride);
+
+      // Digit rollover (99999 -> 100000 -> 100001): width expands strictly once on digit jump, then stays constant.
+      // (This test mock formats chat.thinking_running as `thinking ${sec}` with no trailing 's'.)
+      rerender(
+        <UsageFooter
+          usage={usage}
+          sessionName="deck_test_brain"
+          sessionState="running"
+          activeThinkingTs={startTs}
+          visible={true}
+          now={startTs + 99_999_000}
+        />,
+      );
+      const rolloverLeaf = container.querySelector('.session-live-status-thinking-sec') as HTMLElement;
+      expect(rolloverLeaf.textContent).toBe('99999');
+      expect(rolloverLeaf.style.width).toBe('');
+
+      rerender(
+        <UsageFooter
+          usage={usage}
+          sessionName="deck_test_brain"
+          sessionState="running"
+          activeThinkingTs={startTs}
+          visible={true}
+          now={startTs + 100_000_000}
+        />,
+      );
+      expect(rolloverLeaf.textContent).toBe('100000');
+      expect(rolloverLeaf.style.width).toBe('7ch');
+
+      rerender(
+        <UsageFooter
+          usage={usage}
+          sessionName="deck_test_brain"
+          sessionState="running"
+          activeThinkingTs={startTs}
+          visible={true}
+          now={startTs + 100_001_000}
+        />,
+      );
+      expect(rolloverLeaf.textContent).toBe('100001');
+      expect(rolloverLeaf.style.width).toBe('7ch');
+
+      rerender(
+        <UsageFooter
+          usage={usage}
+          sessionName="deck_test_brain"
+          sessionState="running"
+          activeThinkingTs={startTs}
+          visible={true}
+          now={startTs + 1_234_567_000}
+        />,
+      );
+      expect(rolloverLeaf.textContent).toBe('1234567');
+      expect(rolloverLeaf.style.width).toBe('8.5ch');
     } finally {
       debugRoot.__imcodesRenderDebug = prevDebug;
       vi.useRealTimers();

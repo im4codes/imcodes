@@ -34,6 +34,7 @@ import {
 } from './ProviderQuotaLine.js';
 import { recordPerfRender } from '../perf-render-debug.js';
 import { useNowTicker } from '../hooks/useNowTicker.js';
+import { getContainedDurationWidth } from '../util/tool-duration.js';
 
 interface Props {
   usage: UsageData;
@@ -107,7 +108,9 @@ const LiveThinkingElapsed = memo(function LiveThinkingElapsed({
   const liveNow = useNowTicker(visible && nowOverride === undefined);
   const nowMs = nowOverride ?? liveNow;
   const sec = Math.max(0, Math.round((nowMs - activeThinkingTs) / 1000));
-  return <span class="session-live-status-thinking-sec">{sec}{suffix}</span>;
+  const text = `${sec}${suffix}`;
+  const width = getContainedDurationWidth(text.length, 5, 'ch', 1.15);
+  return <span class="session-live-status-thinking-sec" style={width ? { width } : undefined}>{text}</span>;
 });
 
 const LiveThinkingStatusText = memo(function LiveThinkingStatusText({

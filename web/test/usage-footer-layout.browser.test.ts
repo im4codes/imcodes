@@ -49,6 +49,9 @@ describe('UsageFooter responsive quota + stats row layout in real Chromium', () 
           import { render } from 'preact';
           import { UsageFooter } from ${JSON.stringify(usageFooterPath)};
           import { PREF_KEY_NON_DEVELOPER_MODE } from ${JSON.stringify(prefsPath)};
+          import { getContainedDurationWidth } from ${JSON.stringify(resolve(webDir, 'src/util/tool-duration.ts'))};
+
+          window.__getContainedDurationWidth = getContainedDurationWidth;
 
           let nonDev = null;
           window.__setNonDev = (val) => { nonDev = val; };
@@ -307,7 +310,7 @@ describe('UsageFooter responsive quota + stats row layout in real Chromium', () 
         '考え中 · {{sec}}s',
         '생각 중 · {{sec}}s',
       ]) {
-        for (const sec of [120, 9999]) {
+        for (const sec of [120, 9999, 10000, 10800, 1234567]) {
           await page.evaluate(async ({ template, elapsedSec }) => {
             window.__setNonDev(null);
             window.__setThinkingTemplate(template);
@@ -400,29 +403,48 @@ describe('UsageFooter responsive quota + stats row layout in real Chromium', () 
           <div class="chat-event chat-tool chat-tool-command-row" style="width:320px;display:flex;">
             <span class="chat-tool-name">Bash</span>
             <span class="chat-tool-meta">
-              <span class="chat-tool-duration is-running">999h59m</span>
+              <span class="chat-tool-duration is-running" data-case="base">999h59m</span>
+              <span class="chat-bubble-time">23:59</span>
+            </span>
+          </div>
+          <div class="chat-event chat-tool chat-tool-command-row" style="width:320px;display:flex;">
+            <span class="chat-tool-name">Bash</span>
+            <span class="chat-tool-meta">
+              <span class="chat-tool-duration is-running" data-case="rollover-4">1000h00m</span>
+              <span class="chat-bubble-time">23:59</span>
+            </span>
+          </div>
+          <div class="chat-event chat-tool chat-tool-command-row" style="width:320px;display:flex;">
+            <span class="chat-tool-name">Bash</span>
+            <span class="chat-tool-meta">
+              <span class="chat-tool-duration is-running" data-case="rollover-5">10000h00m</span>
               <span class="chat-bubble-time">23:59</span>
             </span>
           </div>
         `;
         const clock = host.querySelector('.daemon-details-clock') as HTMLElement;
-        const dur = host.querySelector('.chat-tool-duration.is-running') as HTMLElement;
         const cCs = getComputedStyle(clock);
-        const dCs = getComputedStyle(dur);
-        return {
+        const results: Record<string, { contain: string; transform: string; tabular: string; overflowPx: number }> = {
           clock: {
             contain: cCs.contain,
             transform: cCs.transform,
             tabular: cCs.fontVariantNumeric,
             overflowPx: clock.scrollWidth - clock.clientWidth,
           },
-          dur: {
+        };
+        for (const dur of Array.from(host.querySelectorAll('.chat-tool-duration.is-running')) as HTMLElement[]) {
+          const text = dur.textContent ?? '';
+          const w = window.__getContainedDurationWidth(text.length, 7, 'ch', 1.1);
+          if (w) dur.style.width = w;
+          const dCs = getComputedStyle(dur);
+          results[`dur:${text}`] = {
             contain: dCs.contain,
             transform: dCs.transform,
             tabular: dCs.fontVariantNumeric,
             overflowPx: dur.scrollWidth - dur.clientWidth,
-          },
-        };
+          };
+        }
+        return results;
       });
       for (const [name, info] of Object.entries(extraLeafChecks)) {
         expect(info.contain, name).toBe('strict');
