@@ -25611,8 +25611,10 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     const runScenario = async (opts: {
       deckServerUrl: string | null;
       cachedAuthBaseUrl: string;
-      warmUrl: string;
+      warmUrl?: string;
+      midInitWarmUrl?: string;
       staleWarmUrl?: string;
+      holdInitAuth?: boolean;
       launchUrl: string;
       resolvedServerUrl: string;
       expectWall: boolean;
@@ -25626,8 +25628,18 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
         localStorage.setItem('deck_server_url', opts.deckServerUrl);
       }
       localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: opts.cachedAuthBaseUrl }));
+      getAuthKeyMock.mockClear();
       getAuthKeyMock.mockResolvedValue('secret-key-1');
       getAuthKeyIdMock.mockResolvedValue('secret-key-id-1');
+      initializeServerScopedAuthMock.mockReset();
+      let resolveInitAuth: (() => void) | null = null;
+      if (opts.holdInitAuth) {
+        initializeServerScopedAuthMock.mockImplementationOnce(() => new Promise<void>((resolve) => {
+          resolveInitAuth = resolve;
+        }));
+      } else {
+        initializeServerScopedAuthMock.mockResolvedValue(undefined);
+      }
 
       const serverUrlResolvers: Array<(url: string) => void> = [];
       getServerUrlMock.mockImplementation(() => new Promise<string>((resolve) => {
@@ -25670,12 +25682,14 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
           expect(screen.queryByTestId('remote-desktop-wall')).toBeNull();
         }
 
-        // Warm link for the real server arrives AFTER 4500ms while getServerUrl() is still pending.
-        await act(async () => {
-          for (const listener of capacitorAppState.appUrlListeners) {
-            listener({ url: opts.warmUrl });
-          }
-        });
+        // Optional warm link arriving AFTER 4500ms while getServerUrl() is still pending.
+        if (opts.warmUrl) {
+          await act(async () => {
+            for (const listener of capacitorAppState.appUrlListeners) {
+              listener({ url: opts.warmUrl! });
+            }
+          });
+        }
         // Older cold-launch URL resolves before getServerUrl() settles.
         await act(async () => {
           resolveLaunch({ url: opts.launchUrl });
@@ -25688,8 +25702,41 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
           for (const resolve of serverUrlResolvers.splice(0)) resolve(opts.resolvedServerUrl);
         });
         await act(async () => { await vi.advanceTimersByTimeAsync(200); });
+
+        // While new server's initializeServerScopedAuth is STILL pending, old auth/nativeReady MUST NOT
+        // bind, consume, or open either the wall or task mode against the stale baseUrl!
+        if (opts.holdInitAuth) {
+          expect(resolveInitAuth).not.toBeNull();
+          expect(screen.queryByTestId('remote-desktop-wall')).toBeNull();
+          expect(screen.queryByTestId('global-task-mode-overlay')).toBeNull();
+          expect(JSON.parse(localStorage.getItem('rcc_auth') || '{}').baseUrl).toBe(opts.cachedAuthBaseUrl);
+          expect(getAuthKeyMock).not.toHaveBeenCalledWith(opts.resolvedServerUrl);
+
+          if (opts.midInitWarmUrl) {
+            await act(async () => {
+              for (const listener of capacitorAppState.appUrlListeners) {
+                listener({ url: opts.midInitWarmUrl! });
+              }
+            });
+            await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+            expect(screen.queryByTestId('remote-desktop-wall')).toBeNull();
+            expect(screen.queryByTestId('global-task-mode-overlay')).toBeNull();
+            expect(JSON.parse(localStorage.getItem('rcc_auth') || '{}').baseUrl).toBe(opts.cachedAuthBaseUrl);
+          }
+
+          await act(async () => {
+            resolveInitAuth!();
+          });
+        }
+
         // Switch back to real timers so dynamic imports / waitFor settle naturally.
         vi.useRealTimers();
+        if (opts.holdInitAuth) {
+          await waitFor(() => {
+            expect(getAuthKeyMock).toHaveBeenCalledWith(opts.resolvedServerUrl);
+            expect(JSON.parse(localStorage.getItem('rcc_auth') || '{}').baseUrl).toBe(opts.resolvedServerUrl);
+          }, { timeout: 3000 });
+        }
         if (opts.expectWall) {
           await waitFor(() => expect(screen.queryByTestId('remote-desktop-wall')).not.toBeNull(), { timeout: 3000 });
         } else {
@@ -25701,6 +25748,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
           expect(screen.queryByTestId('global-task-mode-overlay')).toBeNull();
         }
       } finally {
+        resolveInitAuth?.();
         view?.unmount();
         vi.useRealTimers();
         nativeState.value = false;
@@ -25718,13 +25766,29 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       expectTaskMode: false,
     });
 
-    // B. Stale deck_server_url + matching cached auth + valid key (triggers reconcile nativeReady=true at 4500ms!):
-    //    stale.old.example MUST NOT authorize, and real custom.selfhost.dev warm click MUST still win.
+    // B1. Stale deck_server_url + matching cached auth + valid key (triggers reconcile nativeReady=true at 4500ms!):
+    //     while new server's initializeServerScopedAuth is in flight, neither stale nor new link may dispatch
+    //     under the old account context; once new baseUrl auth commits, the real warm click wins.
     await runScenario({
       deckServerUrl: 'https://stale.old.example',
       cachedAuthBaseUrl: 'https://stale.old.example',
       staleWarmUrl: 'https://stale.old.example/open?action=remote-desktop-wall',
       warmUrl: 'https://custom.selfhost.dev/open?action=remote-desktop-wall',
+      holdInitAuth: true,
+      launchUrl: 'https://app.im.codes/open?action=task-mode',
+      resolvedServerUrl: 'https://custom.selfhost.dev',
+      expectWall: true,
+      expectTaskMode: false,
+    });
+
+    // B2. Warm click arriving INSIDE the mismatch window (after getServerUrl resolved custom.selfhost.dev,
+    //     while initializeServerScopedAuth is still pending and auth.baseUrl is still stale.old.example):
+    //     must NOT be bound to stale.old.example, and must replay & win once custom.selfhost.dev auth commits.
+    await runScenario({
+      deckServerUrl: 'https://stale.old.example',
+      cachedAuthBaseUrl: 'https://stale.old.example',
+      midInitWarmUrl: 'https://custom.selfhost.dev/open?action=remote-desktop-wall',
+      holdInitAuth: true,
       launchUrl: 'https://app.im.codes/open?action=task-mode',
       resolvedServerUrl: 'https://custom.selfhost.dev',
       expectWall: true,
@@ -25737,6 +25801,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       deckServerUrl: 'https://stale.old.example',
       cachedAuthBaseUrl: 'https://stale.old.example',
       warmUrl: 'https://stale.old.example/open?action=remote-desktop-wall',
+      holdInitAuth: true,
       launchUrl: 'https://app.im.codes/open?action=task-mode',
       resolvedServerUrl: 'https://real.selfhost.dev',
       expectWall: false,

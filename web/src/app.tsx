@@ -3746,6 +3746,19 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     pendingExternalDeepLinksRef.current = next;
     setPendingExternalDeepLinksState(next);
   }, []);
+  const isNativeDeepLinkIdentityReady = useCallback((
+    authBaseUrl: string | null | undefined,
+    serverUrlOverride?: string | null,
+  ): boolean => {
+    if (!isNative()) return true;
+    if (!nativeReadyRef.current || !nativeServerUrlLoadedRef.current) return false;
+    const authoritativeUrl = normalizeServerUrl(
+      nativeResolvedServerUrlRef.current ?? serverUrlOverride ?? nativeServerUrlRef.current,
+    );
+    if (!authoritativeUrl) return true;
+    const normalizedAuthUrl = normalizeServerUrl(authBaseUrl);
+    return Boolean(normalizedAuthUrl && normalizedAuthUrl === authoritativeUrl);
+  }, []);
   const resolveExternalDeepLinkTrustContext = useCallback((opts?: {
     baseUrlOverride?: string | null;
     nativeServerUrlOverride?: string | null;
@@ -3814,7 +3827,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         const verifiedReady = Boolean(
           authRef.current
           && !initialAuthVerificationPendingRef.current
-          && (!isNative() || (nativeReadyRef.current && nativeServerUrlLoadedRef.current)),
+          && isNativeDeepLinkIdentityReady(authRef.current.baseUrl),
         );
         const boundUserId = verifiedReady ? authRef.current!.userId : null;
         const boundBaseUrl = verifiedReady ? authRef.current!.baseUrl : null;
@@ -3865,7 +3878,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         }
       },
     });
-  }, [resolveExternalDeepLinkTrustContext, updatePendingExternalDeepLinks]);
+  }, [isNativeDeepLinkIdentityReady, resolveExternalDeepLinkTrustContext, updatePendingExternalDeepLinks]);
 
   const [nativePlatformSnapshot, setNativePlatformSnapshot] = useState(() => ({
     mobile: isMobileDevice(),
@@ -20045,7 +20058,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   useEffect(() => {
     if (pendingExternalDeepLinks.length === 0) return;
     if (!auth || initialAuthVerificationPending) return;
-    if (isNative() && (!nativeReady || !nativeServerUrlLoaded)) return;
+    if (isNative() && (!nativeReady || !nativeServerUrlLoaded || !isNativeDeepLinkIdentityReady(auth.baseUrl, nativeServerUrl))) return;
 
     const { allowedHosts, currentOrigin, apiOrigin } = resolveExternalDeepLinkTrustContext({
       baseUrlOverride: auth.baseUrl,
@@ -20344,6 +20357,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     hasAnyKnownServerInventory,
     initialAuthVerificationPending,
     isKnownExternalTargetServer,
+    isNativeDeepLinkIdentityReady,
     manualDashboard,
     nativeReady,
     nativeServerUrl,
@@ -22424,7 +22438,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       const bufferedLinks = pendingExternalDeepLinksRef.current;
       if (bufferedLinks.length > 0) {
         const trustContext = resolveExternalDeepLinkTrustContext();
-        if (trustContext.trustReady) {
+        if (trustContext.trustReady && isNativeDeepLinkIdentityReady(authRef.current?.baseUrl)) {
           let droppedAny = false;
           let droppedWarmOpen = false;
           const remainingLinks = bufferedLinks.filter((entry) => {
