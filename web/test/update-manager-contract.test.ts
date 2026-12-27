@@ -4763,7 +4763,8 @@ describe('update manager', () => {
     });
 
     currentBundleMock.mockResolvedValue({ bundle: { id: 'ent-bundle-7', version: '7' }, native: '1.5' });
-    // Cold start boots on the matching enterprise server first, keeping ent-bundle-7 active.
+    // Model a live enterprise OTA bundle booting on its matching enterprise server first.
+    (globalThis as any).__IMCODES_EDITION__ = 'enterprise';
     getServerUrlMock.mockResolvedValue('https://ent-old.example');
     let allowReload = false;
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
