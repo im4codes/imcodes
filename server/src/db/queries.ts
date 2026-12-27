@@ -1214,11 +1214,12 @@ export async function deleteDbSession(db: Database, serverId: string, name: stri
   await invalidateMachineAdmissionCacheAndNotify(db, { serverId, reason: 'session_binding_changed' });
 }
 
-export async function updateSessionLabel(db: Database, serverId: string, name: string, label: string | null): Promise<void> {
-  await db.execute(
+export async function updateSessionLabel(db: Database, serverId: string, name: string, label: string | null): Promise<{ updated: boolean }> {
+  const res = await db.execute(
     'UPDATE sessions SET label = $1, updated_at = GREATEST(COALESCE(updated_at, 0) + 1, $2) WHERE server_id = $3 AND name = $4',
     [label, Date.now(), serverId, name],
   );
+  return { updated: (res?.changes ?? 0) > 0 };
 }
 
 export async function updateProjectName(db: Database, serverId: string, sessionName: string, projectName: string): Promise<void> {

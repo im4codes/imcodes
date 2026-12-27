@@ -28,6 +28,8 @@ import { AGY_UNRECOVERABLE_SESSION_MESSAGE, isUnrecoverableAgySession } from '..
 import { CLAUDE_CODE_CLI_SDK_AGENT_TYPE } from '../../shared/agent-types.js';
 import { resolveTaskPairEngineState } from './task-pairs/engine.js';
 import { TASK_PAIR_ENGINE_ENV, type TaskPairEngineState } from '../../shared/task-pair.js';
+import type { SessionLabelVersion } from '../../shared/session-mcp-control.js';
+import { peekSessionLabelVersion } from './session-rename.js';
 import {
   scheduleBackgroundQuotaRefresh,
   serializeQuotaSnapshot,
@@ -72,6 +74,7 @@ export interface SessionListItem extends SessionContextBootstrapState, SessionIn
   serviceTier?: string;
   description?: string;
   label?: string;
+  labelVersion?: SessionLabelVersion;
   userCreated?: boolean;
   transportConfig?: Record<string, unknown>;
   queueSnapshot?: QueueSnapshot;
@@ -225,6 +228,7 @@ function baseItem(s: SessionRecord): SessionListItem {
     contextSharedPolicyOverride: s.contextSharedPolicyOverride,
     description: s.description,
     label: s.label,
+    labelVersion: peekSessionLabelVersion(s.name),
     userCreated: s.userCreated,
     transportConfig: s.transportConfig,
     supervisionHeartbeat: getSupervisionHeartbeatProjectionForWire(s.name),

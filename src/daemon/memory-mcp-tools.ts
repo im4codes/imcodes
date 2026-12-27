@@ -58,10 +58,12 @@ import {
 import { loadDaemonCredential } from './machine-mcp-deps.js';
 import {
   CollabClientError,
+  collabCreateSession as clientCollabCreateSession,
   collabGetSessionHistory as clientCollabGetSessionHistory,
   collabGetTask as clientCollabGetTask,
   collabListTargets as clientCollabListTargets,
   collabListTasks as clientCollabListTasks,
+  collabRenameSession as clientCollabRenameSession,
   collabSendMessage as clientCollabSendMessage,
   type CollabClientDeps,
   type CollabListTargetsResponse,
@@ -78,6 +80,18 @@ import {
   quickCollabMcpSend as clientQuickCollabSend,
   type QuickCollabDaemonDeps,
 } from './quick-collab.js';
+import {
+  SESSION_CREATE_ERROR,
+  SESSION_LABEL_MAX_CHARS,
+  SESSION_RENAME_ERROR,
+  normalizeSessionLabelInput,
+  type SessionCreateRequest,
+  type SessionCreateResult,
+  type SessionRenameRequest,
+  type SessionRenameResult,
+} from '../../shared/session-mcp-control.js';
+import { isSessionAgentType } from '../../shared/agent-types.js';
+import { isSubSessionName } from '../../shared/session-scope.js';
 import { emitTaskPairDaemonEvent, taskPairService } from './task-pairs/service.js';
 import { refreshPairIdentityForParticipants } from './task-pairs/pair-identity-refresh.js';
 import { isPairsEngineProject, isTaskPairsAvailable, projectBrainSession, projectOfSession, resolveTaskPairMaxConcurrency, taskPairSupervisionStatus } from './task-pairs/engine.js';
@@ -578,6 +592,10 @@ export interface MemoryMcpToolDeps {
    * nothing in flight without force), so this child only forwards the request.
    */
   closeSession?: (request: SessionCloseRequest) => Promise<SessionCloseResult> | SessionCloseResult;
+  /** Daemon-owned local rename of a sub-session or main session display label. */
+  renameSession?: (request: SessionRenameRequest) => Promise<SessionRenameResult> | SessionRenameResult;
+  /** Daemon-owned local creation of a main session (Brain-only). */
+  createSession?: (request: SessionCreateRequest) => Promise<SessionCreateResult> | SessionCreateResult;
   /** Daemon-owned model control by exact session name (no ownership check). */
   listSessionModels?: (target: string) => Promise<Record<string, unknown>>;
   setSessionModel?: (target: string, model?: string, thinking?: string) => Promise<Record<string, unknown>>;
@@ -635,6 +653,8 @@ export interface MemoryMcpToolDeps {
     getTask?: typeof clientCollabGetTask;
     sendMessage?: typeof clientCollabSendMessage;
     getSessionHistory?: typeof clientCollabGetSessionHistory;
+    renameSession?: typeof clientCollabRenameSession;
+    createSession?: typeof clientCollabCreateSession;
     clientDeps?: CollabClientDeps;
     isOwnerTurnAuthority?: () => Promise<boolean>;
     /** @deprecated No longer blocks participant turns; preserved only for test compatibility. */
@@ -5583,6 +5603,252 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
         return error(MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, sanitizeMcpErrorMessage(closeError));
       }
     },
+    [MEMORY_MCP_TOOL_NAMES.SESSION_RENAME]: async (input) => {
+      const args = pickAllowedMcpArgs(input, ['target', 'label', 'targetServer', 'targetServerId']);
+      if (!caller.sessionName) return error(MCP_ERROR_REASONS.IDENTITY_REJECTED, 'session_rename requires a scoped caller');
+      if (!('label' in args)) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'label is required (string or null)');
+      const normalized = normalizeSessionLabelInput(args.label);
+      if (!normalized.ok) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, normalized.error);
+      const target = stringArg(args, 'target')?.trim();
+      const targetServer = stringArg(args, 'targetServer')?.trim();
+      const targetServerId = stringArg(args, 'targetServerId')?.trim();
+      if (
+        (targetServer && targetServer.length > COLLAB_LIMITS.MAX_SERVER_CHARS)
+        || (targetServerId && targetServerId.length > COLLAB_LIMITS.MAX_SERVER_CHARS)
+      ) {
+        return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'targetServer identifier exceeds maximum length');
+      }
+
+      // Check whether explicit targetServer/targetServerId actually refers to the local server.
+      let isRemote = Boolean(targetServer || targetServerId);
+      if (isRemote) {
+        const creds = await (deps.collabDeps?.clientDeps?.loadCredential ?? loadDaemonCredential)().catch(() => null);
+        if (creds?.serverId) {
+          if (targetServerId) {
+            if (targetServerId === creds.serverId && (!targetServer || targetServer === creds.serverId)) {
+              isRemote = false;
+            }
+          } else if (targetServer === creds.serverId) {
+            isRemote = false;
+          }
+        }
+      }
+
+      if (isRemote) {
+        const hasRemoteExplicitId = Boolean(targetServerId);
+        if (hasRemoteExplicitId && isSubSessionName(caller.sessionName)) {
+          return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'Sub-sessions may not rename sessions on remote servers');
+        }
+        if (hasRemoteExplicitId && !target) {
+          return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'target is required for cross-server session_rename');
+        }
+        const {
+          assertCollabAllowed,
+          mapCollabError,
+          resolveCallerProjectHint,
+          resolveCallerProjectRootHint,
+        } = createCollabSupportHelpers(caller, deps);
+        const denied = assertCollabAllowed();
+        if (denied) return denied;
+        try {
+          const authorityToken = await deps.collabDeps?.clientDeps?.loadSharedMachineAuthority?.();
+          const renameFn = deps.collabDeps?.renameSession ?? clientCollabRenameSession;
+          const result = await renameFn({
+            targetSession: target ?? caller.sessionName,
+            label: normalized.label,
+            ...(targetServer ? { targetServer } : {}),
+            ...(targetServerId ? { targetServerId } : {}),
+            callerProject: resolveCallerProjectHint() ?? undefined,
+            callerProjectRoot: resolveCallerProjectRootHint() ?? undefined,
+            callerSessionName: caller.sessionName,
+            ...(authorityToken ? { sharedMachineAuthority: authorityToken } : {}),
+          }, deps.collabDeps?.clientDeps);
+          if (!result.ok) {
+            const reason = result.error === SESSION_RENAME_ERROR.SCOPE_FORBIDDEN
+              ? MCP_ERROR_REASONS.SCOPE_FORBIDDEN
+              : result.error === SESSION_RENAME_ERROR.SESSION_NOT_FOUND
+                ? MCP_ERROR_REASONS.TARGET_UNAVAILABLE
+                : MCP_ERROR_REASONS.VALIDATION_FAILED;
+            return error(reason, result.message);
+          }
+          return {
+            status: 'ok',
+            sessionName: result.sessionName,
+            sessionKind: result.sessionKind,
+            label: result.label,
+            ...(result.serverId ? { serverId: result.serverId } : {}),
+            ...(result.serverName ? { serverName: result.serverName } : {}),
+          };
+        } catch (err) {
+          if (err instanceof CollabClientError) {
+            return mapCollabError(err);
+          }
+          return error(MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, sanitizeMcpErrorMessage(err));
+        }
+      }
+
+      if (!deps.renameSession) {
+        return error(MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, 'daemon session rename control is unavailable');
+      }
+      try {
+        const result = await deps.renameSession({
+          ...(target ? { target } : {}),
+          label: normalized.label,
+        });
+        if (!result.ok) {
+          const reason = result.error === SESSION_RENAME_ERROR.SCOPE_FORBIDDEN
+            ? MCP_ERROR_REASONS.SCOPE_FORBIDDEN
+            : result.error === SESSION_RENAME_ERROR.SESSION_NOT_FOUND
+              ? MCP_ERROR_REASONS.TARGET_UNAVAILABLE
+              : MCP_ERROR_REASONS.VALIDATION_FAILED;
+          return error(reason, result.message);
+        }
+        return {
+          status: 'ok',
+          sessionName: result.sessionName,
+          sessionKind: result.sessionKind,
+          label: result.label,
+        };
+      } catch (renameError) {
+        return error(MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, sanitizeMcpErrorMessage(renameError));
+      }
+    },
+    [MEMORY_MCP_TOOL_NAMES.SESSION_CREATE]: async (input) => {
+      const args = pickAllowedMcpArgs(input, ['project', 'dir', 'agentType', 'label', 'model', 'effort', 'targetServer', 'targetServerId']);
+      if (!caller.sessionName) return error(MCP_ERROR_REASONS.IDENTITY_REJECTED, 'session_create requires a scoped caller');
+      if (isSubSessionName(caller.sessionName)) {
+        return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'Only main (Brain) sessions may create new main sessions');
+      }
+      const project = stringArg(args, 'project')?.trim();
+      if (!project) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'project is required');
+      if (project.length > COLLAB_LIMITS.MAX_PROJECT_CHARS) {
+        return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'project exceeds maximum length');
+      }
+      const dir = stringArg(args, 'dir');
+      if (args.dir !== undefined && (typeof args.dir !== 'string' || args.dir.includes('\0'))) {
+        return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'dir must be a valid path string');
+      }
+      const agentType = stringArg(args, 'agentType')?.trim();
+      if (agentType && !isSessionAgentType(agentType)) {
+        return error(MCP_ERROR_REASONS.VALIDATION_FAILED, `Unsupported agentType: ${agentType}`);
+      }
+      let label: string | null | undefined;
+      if ('label' in args && args.label !== undefined) {
+        const normalized = normalizeSessionLabelInput(args.label);
+        if (!normalized.ok) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, normalized.error);
+        label = normalized.label;
+      }
+      const model = stringArg(args, 'model')?.trim();
+      const effort = stringArg(args, 'effort')?.trim();
+      const targetServer = stringArg(args, 'targetServer')?.trim();
+      const targetServerId = stringArg(args, 'targetServerId')?.trim();
+      if (
+        (targetServer && targetServer.length > COLLAB_LIMITS.MAX_SERVER_CHARS)
+        || (targetServerId && targetServerId.length > COLLAB_LIMITS.MAX_SERVER_CHARS)
+      ) {
+        return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'targetServer identifier exceeds maximum length');
+      }
+
+      let isRemote = Boolean(targetServer || targetServerId);
+      if (isRemote) {
+        const creds = await (deps.collabDeps?.clientDeps?.loadCredential ?? loadDaemonCredential)().catch(() => null);
+        if (creds?.serverId) {
+          if (targetServerId) {
+            if (targetServerId === creds.serverId && (!targetServer || targetServer === creds.serverId)) {
+              isRemote = false;
+            }
+          } else if (targetServer === creds.serverId) {
+            isRemote = false;
+          }
+        }
+      }
+
+      if (isRemote) {
+        const {
+          assertCollabAllowed,
+          mapCollabError,
+          resolveCallerProjectHint,
+          resolveCallerProjectRootHint,
+        } = createCollabSupportHelpers(caller, deps);
+        const denied = assertCollabAllowed();
+        if (denied) return denied;
+        try {
+          const authorityToken = await deps.collabDeps?.clientDeps?.loadSharedMachineAuthority?.();
+          const createFn = deps.collabDeps?.createSession ?? clientCollabCreateSession;
+          const result = await createFn({
+            project,
+            ...(dir !== undefined ? { dir } : {}),
+            ...(agentType ? { agentType } : {}),
+            ...(label !== undefined ? { label } : {}),
+            ...(model ? { model } : {}),
+            ...(effort ? { effort } : {}),
+            ...(targetServer ? { targetServer } : {}),
+            ...(targetServerId ? { targetServerId } : {}),
+            callerProject: resolveCallerProjectHint() ?? undefined,
+            callerProjectRoot: resolveCallerProjectRootHint() ?? undefined,
+            callerSessionName: caller.sessionName,
+            ...(authorityToken ? { sharedMachineAuthority: authorityToken } : {}),
+          }, deps.collabDeps?.clientDeps);
+          if (!result.ok) {
+            const reason = result.error === SESSION_CREATE_ERROR.SCOPE_FORBIDDEN
+              ? MCP_ERROR_REASONS.SCOPE_FORBIDDEN
+              : MCP_ERROR_REASONS.VALIDATION_FAILED;
+            return error(reason, result.message);
+          }
+          return {
+            status: 'ok',
+            sessionName: result.sessionName,
+            projectName: result.projectName,
+            projectDir: result.projectDir,
+            agentType: result.agentType,
+            label: result.label,
+            model: result.model ?? null,
+            effort: result.effort ?? null,
+            ...(result.serverId ? { serverId: result.serverId } : {}),
+            ...(result.serverName ? { serverName: result.serverName } : {}),
+          };
+        } catch (err) {
+          if (err instanceof CollabClientError) {
+            return mapCollabError(err);
+          }
+          return error(MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, sanitizeMcpErrorMessage(err));
+        }
+      }
+
+      if (!deps.createSession) {
+        return error(MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, 'daemon session create control is unavailable');
+      }
+      try {
+        const result = await deps.createSession({
+          project,
+          ...(dir !== undefined ? { dir } : {}),
+          ...(agentType ? { agentType } : {}),
+          ...(label !== undefined ? { label } : {}),
+          ...(model ? { model } : {}),
+          ...(effort ? { effort } : {}),
+        });
+        if (!result.ok) {
+          const reason = result.error === SESSION_CREATE_ERROR.SCOPE_FORBIDDEN
+            ? MCP_ERROR_REASONS.SCOPE_FORBIDDEN
+            : result.error === SESSION_CREATE_ERROR.INTERNAL_ERROR
+              ? MCP_ERROR_REASONS.INTERNAL_ERROR
+              : MCP_ERROR_REASONS.VALIDATION_FAILED;
+          return error(reason, result.message);
+        }
+        return {
+          status: 'ok',
+          sessionName: result.sessionName,
+          projectName: result.projectName,
+          projectDir: result.projectDir,
+          agentType: result.agentType,
+          label: result.label,
+          model: result.model ?? null,
+          effort: result.effort ?? null,
+        };
+      } catch (createError) {
+        return error(MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, sanitizeMcpErrorMessage(createError));
+      }
+    },
     [MEMORY_MCP_TOOL_NAMES.SESSION_MODEL]: async (input) => {
       const args = pickAllowedMcpArgs(input, ['target', 'model', 'thinking']);
       const target = stringArg(args, 'target')?.trim() || caller.sessionName;
@@ -8800,6 +9066,22 @@ const schemas = {
     target: z.string().trim().min(1).optional(),
     model: z.string().trim().max(200).optional(),
     thinking: z.string().trim().max(40).optional(),
+  }).strict(),
+  [MEMORY_MCP_TOOL_NAMES.SESSION_RENAME]: z.object({
+    target: z.string().trim().min(1).max(COLLAB_LIMITS.MAX_SESSION_CHARS).optional(),
+    label: z.union([z.string().max(SESSION_LABEL_MAX_CHARS), z.null()]),
+    targetServer: z.string().trim().min(1).max(COLLAB_LIMITS.MAX_SERVER_CHARS).optional(),
+    targetServerId: z.string().trim().min(1).max(COLLAB_LIMITS.MAX_SERVER_CHARS).optional(),
+  }).strict(),
+  [MEMORY_MCP_TOOL_NAMES.SESSION_CREATE]: z.object({
+    project: z.string().trim().min(1).max(COLLAB_LIMITS.MAX_PROJECT_CHARS),
+    dir: z.string().max(1024).optional(),
+    agentType: z.string().trim().min(1).max(64).optional(),
+    label: z.union([z.string().max(SESSION_LABEL_MAX_CHARS), z.null()]).optional(),
+    model: z.string().trim().min(1).max(200).optional(),
+    effort: z.string().trim().min(1).max(40).optional(),
+    targetServer: z.string().trim().min(1).max(COLLAB_LIMITS.MAX_SERVER_CHARS).optional(),
+    targetServerId: z.string().trim().min(1).max(COLLAB_LIMITS.MAX_SERVER_CHARS).optional(),
   }).strict(),
   [MEMORY_MCP_TOOL_NAMES.VERIFICATION_MACHINE_LIST]: z.object({
     includeDisabled: z.boolean().optional(),

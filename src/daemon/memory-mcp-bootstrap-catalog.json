@@ -3667,6 +3667,111 @@
       }
     },
     {
+      "name": "session_rename",
+      "description": "Rename session display label without changing canonical deck_* id (local or remote; remote requires Brain; null/empty clears).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "target": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "label": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 128
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "targetServer": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "targetServerId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        },
+        "required": [
+          "label"
+        ],
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "session_create",
+      "description": "Create and launch main session deck_<project>_brain locally or on an authorized remote server (Brain-only).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "project": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "dir": {
+            "type": "string",
+            "maxLength": 1024
+          },
+          "agentType": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "label": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 128
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "model": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "effort": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 40
+          },
+          "targetServer": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "targetServerId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        },
+        "required": [
+          "project"
+        ],
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
       "name": "send_message",
       "description": "Send to exact send_list_targets target (Callers and labels are invalid targets). Inter-session sends append by default with durable FIFO fallback; queue is opt-in FIFO only; emergency=true force-stops non-append targets. Returns status.",
       "inputSchema": {

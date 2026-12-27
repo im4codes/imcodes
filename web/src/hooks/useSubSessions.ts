@@ -46,6 +46,7 @@ import { TRANSPORT_QUEUE_DELIVERY_EVENT_TYPE, type QueueEvent } from '@shared/tr
 import { isValidTransportQueueWireEvent } from '@shared/transport-queue-wire.js';
 import { isActiveTurnFinishedError, resolveTimelineSessionStatePatch } from '../session-live-status.js';
 import { SUBSESSION_CREATED_BATCH_MSG } from '@shared/scale-limits.js';
+import { SESSION_CONTROL_RPC_MSG } from '@shared/session-mcp-control.js';
 import { SESSION_INCOGNITO_UNSUPPORTED } from '@shared/session-incognito-types.js';
 import { forgetIncognitoTimelineSessions, registerIncognitoTimelineSession } from './useTimeline.js';
 
@@ -717,7 +718,7 @@ export function useSubSessions(
                   ...(m.sessionInstanceId !== undefined && { sessionInstanceId: m.sessionInstanceId }),
                   ...(m.runtimeEpoch !== undefined && { runtimeEpoch: m.runtimeEpoch }),
                   ...(m.cwd != null && { cwd: m.cwd }),
-                  ...(m.label != null && { label: m.label }),
+                  ...(m.label !== undefined && { label: m.label ?? null }),
                   ...(m.ccPresetId !== undefined && { ccPresetId: m.ccPresetId }),
                   ...(m.modelDisplay != null && { modelDisplay: m.modelDisplay }),
                   ...(m.requestedModel !== undefined && { requestedModel: m.requestedModel }),
@@ -803,6 +804,21 @@ export function useSubSessions(
             return cloned ? next : prev;
           });
         }
+        return;
+      }
+
+      // Targeted label-only update from confirmed remote session_rename (never creates a placeholder row).
+      if (msg.type === SESSION_CONTROL_RPC_MSG.SUBSESSION_LABEL_UPDATED) {
+        const m = msg as { id?: unknown; label?: unknown };
+        const targetId = typeof m.id === 'string' ? m.id : '';
+        if (!targetId) return;
+        const nextLabel = typeof m.label === 'string' ? m.label : null;
+        setSubSessions((prev) => {
+          const idx = prev.findIndex((s) => s.id === targetId);
+          if (idx === -1) return prev;
+          if ((prev[idx].label ?? null) === nextLabel) return prev;
+          return replaceAtIfChanged(prev, idx, { ...prev[idx], label: nextLabel, updatedAt: Date.now() });
+        });
         return;
       }
 

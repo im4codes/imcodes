@@ -69,9 +69,14 @@ export const MCP_INJECTED_EXECUTION_BLOCK = Object.freeze({ taskSupport: 'forbid
 // adding the compact eager `ask_user` interactive question tool adds ~0.7 KiB
 // (measured 67,559 raw / 57,619 authored bytes across the 99-tool static_full
 // bootstrap catalog); keep tight reviewable headroom above the measured surface.
-export const MCP_TOOL_SURFACE_AUTHORED_BUDGET_BYTES = 72_500;
-// Raw = authored + the MCP SDK framing (within 82,500 bytes across all groups).
-export const MCP_TOOL_SURFACE_RAW_BUDGET_BYTES = 82_500;
+// Adding the 2 on-demand session control tools (`session_rename`,
+// `session_create` in group:supervision) on top of the quick-collab @agent
+// tools brings the 114-tool static_full catalog to 84,868 raw / 73,132
+// authored bytes (87,016 raw on full stdio across all groups); keep bounded
+// reviewable headroom while leaving the dynamic bootstrap ceiling unchanged.
+export const MCP_TOOL_SURFACE_AUTHORED_BUDGET_BYTES = 76_000;
+// Raw = authored + the MCP SDK framing (within 88,000 bytes across all groups).
+export const MCP_TOOL_SURFACE_RAW_BUDGET_BYTES = 88_000;
 /**
  * Default model-visible surface: one discovery tool plus the stable minimal
  * delegation, supervision-task, basic-memory/source-expansion, scheduling,

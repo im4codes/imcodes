@@ -1238,6 +1238,17 @@ export class WatchProjectionStore {
     return true;
   }
 
+  /** Update ONLY the display title of an existing Watch sub-session row (preserves state/type/parent). */
+  updateSubSessionLabel(sessionName: string, label: string | null): boolean {
+    const prev = this.sessionsByName.get(sessionName);
+    if (!prev) return false;
+    const nextTitle = deriveTitle({ sessionName, label: label ?? undefined });
+    if (prev.title === nextTitle) return false;
+    this.sessionsByName.set(sessionName, { ...prev, title: nextTitle });
+    this.maybePush();
+    return true;
+  }
+
   removeSubSession(sessionName: string): boolean {
     const removed = this.sessionsByName.delete(sessionName);
     if (!removed) return false;

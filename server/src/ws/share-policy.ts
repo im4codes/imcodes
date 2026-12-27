@@ -40,6 +40,7 @@ import { REPO_MSG } from '../../../shared/repo-types.js';
 import { FS_SESSION_ROOT_PATH } from '../../../src/shared/transport/fs.js';
 import { TIMELINE_MESSAGES } from '../../../shared/timeline-protocol.js';
 import { TASK_PAIR_TIMELINE_EVENT } from '../../../shared/task-pair.js';
+import { SESSION_CONTROL_RPC_MSG } from '../../../shared/session-mcp-control.js';
 import {
   DIRECT_FILE_TRANSFER_DIRECTION,
   DIRECT_FILE_TRANSFER_MSG,
@@ -388,6 +389,7 @@ export const SHARE_SCOPED_DAEMON_MESSAGE_POLICY = new Map<string, DaemonMessageP
   ['subsession.response', { target: sessionNameFieldTarget }],
   ['subsession.created', { target: serverFieldTarget, redact: redactSubsessionCreated, scopesServerTargetInRedact: true }],
   ['subsession.removed', { target: serverFieldTarget, redact: redactSubsessionRemoved, scopesServerTargetInRedact: true }],
+  [SESSION_CONTROL_RPC_MSG.SUBSESSION_LABEL_UPDATED, { target: sessionNameFieldTarget }],
   ['timeline.event', {
     target: timelineEventTarget,
     redact: redactTimelineEventPairInfo,

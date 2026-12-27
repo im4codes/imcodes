@@ -170,6 +170,8 @@ export const MEMORY_MCP_TOOL_NAMES = {
   SESSION_RESTART: 'session_restart',
   SESSION_CLOSE: 'session_close',
   SESSION_MODEL: 'session_model',
+  SESSION_RENAME: 'session_rename',
+  SESSION_CREATE: 'session_create',
   SEND_MESSAGE: 'send_message',
   SEND_IM_MESSAGE: 'send_im_message',
   SUPERVISION_TASK_START: 'supervision_task_start',
@@ -279,6 +281,8 @@ export const MEMORY_MCP_TOOL_NAME_LIST = [
   MEMORY_MCP_TOOL_NAMES.SESSION_RESTART,
   MEMORY_MCP_TOOL_NAMES.SESSION_CLOSE,
   MEMORY_MCP_TOOL_NAMES.SESSION_MODEL,
+  MEMORY_MCP_TOOL_NAMES.SESSION_RENAME,
+  MEMORY_MCP_TOOL_NAMES.SESSION_CREATE,
   MEMORY_MCP_TOOL_NAMES.SEND_MESSAGE,
   MEMORY_MCP_TOOL_NAMES.SEND_IM_MESSAGE,
   MEMORY_MCP_TOOL_NAMES.PAIR_TASK_GET,
@@ -460,6 +464,10 @@ export const MEMORY_MCP_SESSION_CLOSE_HOOK_PATH = '/session/close' as const;
 /** Local daemon ingress for the model tools (list / switch by exact session name). */
 export const MEMORY_MCP_SESSION_MODEL_LIST_HOOK_PATH = '/session/models' as const;
 export const MEMORY_MCP_SESSION_MODEL_SET_HOOK_PATH = '/session/model' as const;
+/** Local daemon ingress for `session_rename` (sub-session or main session display label). */
+export const MEMORY_MCP_SESSION_RENAME_HOOK_PATH = '/session/rename' as const;
+/** Local daemon ingress for `session_create` (launch a new main session, Brain-only). */
+export const MEMORY_MCP_SESSION_CREATE_HOOK_PATH = '/session/create' as const;
 
 export const MEMORY_MCP_DISABLED_FLAGS = {
   MEMORY_SURFACE: MCP_FEATURE_FLAGS_BY_NAME.memorySurface,
@@ -1263,6 +1271,32 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
       model: stringSchema('Target model id; omit to keep.'),
       thinking: stringSchema('Target thinking level; omit to keep.', { enum: [...TRANSPORT_EFFORT_LEVELS] }),
     }),
+    outputSchema: statusSchema,
+  },
+  [MEMORY_MCP_TOOL_NAMES.SESSION_RENAME]: {
+    name: MEMORY_MCP_TOOL_NAMES.SESSION_RENAME,
+    description: 'Rename session display label without changing canonical deck_* id (local or remote; remote requires Brain; null/empty clears).',
+    inputSchema: objectSchema({
+      target: stringSchema('Exact session name; defaults to caller locally.'),
+      label: { type: ['string', 'null'], description: 'Display label (max 128 chars, Unicode ok); null/empty clears.' },
+      targetServer: stringSchema('Remote server name or id.'),
+      targetServerId: stringSchema('Exact remote server id.'),
+    }, ['label']),
+    outputSchema: statusSchema,
+  },
+  [MEMORY_MCP_TOOL_NAMES.SESSION_CREATE]: {
+    name: MEMORY_MCP_TOOL_NAMES.SESSION_CREATE,
+    description: 'Create and launch main session deck_<project>_brain locally or on an authorized remote server (Brain-only).',
+    inputSchema: objectSchema({
+      project: stringSchema('Project name (sanitized to deck_<project>_brain).'),
+      dir: stringSchema('Absolute working directory.'),
+      agentType: stringSchema('Canonical SessionAgentType.'),
+      label: { type: ['string', 'null'], description: 'Display label (max 128 chars, Unicode ok).' },
+      model: stringSchema('Model id.'),
+      effort: stringSchema('Effort level.', { enum: [...TRANSPORT_EFFORT_LEVELS] }),
+      targetServer: stringSchema('Remote server name or id.'),
+      targetServerId: stringSchema('Exact remote server id.'),
+    }, ['project']),
     outputSchema: statusSchema,
   },
   [MEMORY_MCP_TOOL_NAMES.SEND_MESSAGE]: {

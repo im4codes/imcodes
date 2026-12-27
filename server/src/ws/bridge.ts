@@ -561,7 +561,7 @@ import { resolveStandardServerTunnelAccess } from '../routes/share-http-auth.js'
 import { evaluateUserAccess, loadUserAccess } from '../security/user-status.js';
 import { mapWithConcurrency } from '../util/concurrency.js';
 import { getSessionRuntimeType } from '../../../shared/agent-types.js';
-import { updateServerHeartbeat, updateServerStatus, upsertDiscussion, insertDiscussionRound, upsertSubSessionWithResult, createSubSessionsBatch, getSubSessionById, deleteSubSession, isExecutionCloneRow, updateSubSession, updateSessionsQuotaBatch, updateSubSessionsQuotaBatch, updateSessionStatesBatch, getDbSessionStatesByNames, upsertOrchestrationRun, updateProviderStatus, clearProviderStatus, updateProviderRemoteSessions, upsertSessionTextTailCacheEvent, scheduleSessionTextTailCacheEvent, flushSessionTextTailCacheForServer, getUserPref, setUserPref, deleteUserPref, getDbSessionsByServer, getUserById, insertDiscussionComment, type CommittedSubSessionTransport, type SessionQuotaPersistItem } from '../db/queries.js';
+import { updateServerHeartbeat, updateServerStatus, upsertDiscussion, insertDiscussionRound, upsertSubSessionWithResult, createSubSessionsBatch, getSubSessionById, deleteSubSession, isExecutionCloneRow, updateSubSession, updateSessionLabel, updateSessionsQuotaBatch, updateSubSessionsQuotaBatch, updateSessionStatesBatch, getDbSessionStatesByNames, upsertOrchestrationRun, updateProviderStatus, clearProviderStatus, updateProviderRemoteSessions, upsertSessionTextTailCacheEvent, scheduleSessionTextTailCacheEvent, flushSessionTextTailCacheForServer, getUserPref, setUserPref, deleteUserPref, getDbSessionsByServer, getUserById, insertDiscussionComment, type CommittedSubSessionTransport, type SessionQuotaPersistItem } from '../db/queries.js';
 import {
   SUBSESSION_CREATED_BATCH_MSG,
   SUBSESSION_SYNC_BATCH_MAX_ITEMS,
@@ -665,6 +665,14 @@ import {
 } from '../../../shared/task-pair.js';
 import { TASK_PAIR_CLOSE_MSG } from '../../../shared/task-pair-close.js';
 import { TASK_PAIR_BRIEF_MSG } from '../../../shared/task-pair-brief.js';
+import {
+  SESSION_CONTROL_RPC_MSG,
+  SESSION_RENAME_COMMIT_LOCK_TIMEOUT_MS,
+  SESSION_RENAME_COMMIT_STATEMENT_TIMEOUT_MS,
+  classifySessionLabelVersion,
+  normalizeSessionLabelInput,
+  type SessionLabelVersion,
+} from '../../../shared/session-mcp-control.js';
 import { SUPERVISION_AUTO_RESOLVE_MSG } from '../../../shared/supervision-auto-resolve.js';
 import { EXECUTION_POOL_SWITCH_MODELS_MSG } from '../../../shared/execution-pool-mcp.js';
 import {
@@ -4150,6 +4158,169 @@ export class WsBridge {
   private sessionRestartEpochs = new Map<string, number>();
   private committedSessionRestartEpochs = new Map<string, number>();
   private lastObservedSubSessionRuntimeEpoch = new Map<string, string>();
+  private lastSessionLabelState = new Map<string, { version: SessionLabelVersion; label: string | null; sessionInstanceId?: string | null }>();
+  private pendingSessionLabelFinalizes = new Map<string, { label: string | null; labelVersion?: SessionLabelVersion; sessionInstanceId?: string | null }>();
+
+  private parseSessionLabelVersion(raw: unknown): SessionLabelVersion | undefined {
+    if (!raw || typeof raw !== 'object') return undefined;
+    const rec = raw as Record<string, unknown>;
+    if (typeof rec.epoch !== 'string' || !rec.epoch) return undefined;
+    if (typeof rec.seq !== 'number' || !Number.isFinite(rec.seq)) return undefined;
+    return { epoch: rec.epoch, seq: rec.seq };
+  }
+
+  private parseOptionalSessionInstanceId(raw: Record<string, unknown>): { present: boolean; value: string | null } {
+    if (!('sessionInstanceId' in raw)) return { present: false, value: null };
+    return { present: true, value: typeof raw.sessionInstanceId === 'string' && raw.sessionInstanceId ? raw.sessionInstanceId : null };
+  }
+
+  /** Notify the owning daemon whether a staged two-phase rename actually committed in Server DB. */
+  sendSessionRenameFinalize(params: {
+    targetSession: string;
+    label?: string | null;
+    labelVersion?: SessionLabelVersion;
+    sessionInstanceId?: string | null;
+    committed: boolean;
+  }): void {
+    if (params.committed) {
+      this.pendingSessionLabelFinalizes.set(params.targetSession, {
+        label: params.label ?? null,
+        labelVersion: params.labelVersion,
+        ...('sessionInstanceId' in params ? { sessionInstanceId: params.sessionInstanceId ?? null } : {}),
+      });
+    } else {
+      const pending = this.pendingSessionLabelFinalizes.get(params.targetSession);
+      if (
+        pending
+        && (!params.labelVersion
+          || (pending.labelVersion?.epoch === params.labelVersion.epoch
+            && pending.labelVersion?.seq === params.labelVersion.seq))
+      ) {
+        this.pendingSessionLabelFinalizes.delete(params.targetSession);
+      }
+    }
+    if (!this.isDaemonConnected()) return;
+    try {
+      this.sendToDaemon(JSON.stringify({
+        type: SESSION_CONTROL_RPC_MSG.RENAME_FINALIZE,
+        targetSession: params.targetSession,
+        ...('label' in params ? { label: params.label ?? null } : {}),
+        ...(params.labelVersion ? { labelVersion: params.labelVersion } : {}),
+        ...('sessionInstanceId' in params ? { sessionInstanceId: params.sessionInstanceId ?? null } : {}),
+        committed: params.committed,
+      }));
+    } catch {
+      // ignore disconnect race
+    }
+  }
+
+  /**
+   * Authoritatively commit a session label after Server RPC confirmation and
+   * post-RPC authz recheck (or directly on owning pod for cross-pod commit).
+   * Serializes per session and rejects stale/conflicting label versions while
+   * allowing idempotent retries carrying the exact same version and label.
+   * Advances `lastSessionLabelState` and live state ONLY after the DB write
+   * (and optional transaction + `afterWrite` receipt) commits.
+   * Never emits `get_sessions` here; callers send `RENAME_FINALIZE` first and
+   * the daemon pushes a fresh `session_list` after persisting SQLite.
+   */
+  async applyConfirmedSessionLabel(
+    db: Database,
+    params: {
+      sessionName: string;
+      sessionKind: 'main' | 'sub';
+      subId?: string;
+      label: string | null;
+      labelVersion?: SessionLabelVersion;
+      sessionInstanceId?: string | null;
+      /** Optional guard invoked inside the serialized session queue (and tx when transactional) immediately before the DB UPDATE. */
+      beforeWrite?: (writeDb: Database) => Promise<boolean>;
+      /** Optional hook run on the same DB client/transaction after UPDATE succeeds and before committing/broadcasting. */
+      afterWrite?: (writeDb: Database) => Promise<void>;
+      /** Run beforeWrite + label UPDATE + afterWrite inside `db.transaction()` with bounded PG lock/statement timeouts. */
+      transactional?: boolean;
+    },
+  ): Promise<{ applied: boolean; stale?: boolean; conflict?: boolean; aborted?: boolean; notFound?: boolean }> {
+    return this.runSerializedSessionDbMutation(params.sessionName, async () => {
+      const prev = this.lastSessionLabelState.get(params.sessionName);
+      const decision = classifySessionLabelVersion(prev, params.labelVersion, params.label);
+      if (decision === 'stale') {
+        return { applied: false, stale: true, conflict: true };
+      }
+      if (decision === 'idempotent') {
+        return { applied: true };
+      }
+
+      const txDeadlineAt = params.transactional ? Date.now() + SESSION_RENAME_COMMIT_STATEMENT_TIMEOUT_MS : null;
+      const enforceRemainingTxBudget = async (writeDb: Database): Promise<void> => {
+        if (txDeadlineAt === null) return;
+        const remaining = txDeadlineAt - Date.now();
+        if (remaining <= 0) {
+          const err = new Error('rename_tx_deadline_exceeded') as Error & { code?: string };
+          err.code = '57014';
+          throw err;
+        }
+        if (typeof writeDb.isInTransaction === 'function' && writeDb.isInTransaction()) {
+          const stmtMs = Math.max(1, Math.min(SESSION_RENAME_COMMIT_STATEMENT_TIMEOUT_MS, remaining));
+          const lockMs = Math.max(1, Math.min(SESSION_RENAME_COMMIT_LOCK_TIMEOUT_MS, remaining));
+          await writeDb.execute(`SET LOCAL lock_timeout = '${lockMs}ms'`);
+          await writeDb.execute(`SET LOCAL statement_timeout = '${stmtMs}ms'`);
+        }
+      };
+
+      const executeWrite = async (writeDb: Database): Promise<'ok' | 'aborted' | 'notFound'> => {
+        if (params.beforeWrite) {
+          const allowed = await params.beforeWrite(writeDb);
+          if (!allowed) return 'aborted';
+          await enforceRemainingTxBudget(writeDb);
+        }
+        if (params.sessionKind === 'sub' && params.subId) {
+          const res = await updateSubSession(writeDb, params.subId, this.serverId, { label: params.label });
+          if (!res?.updated) return 'notFound';
+        } else {
+          const res = await updateSessionLabel(writeDb, this.serverId, params.sessionName, params.label);
+          if (res && res.updated === false) return 'notFound';
+        }
+        if (params.afterWrite) {
+          await enforceRemainingTxBudget(writeDb);
+          await params.afterWrite(writeDb);
+        }
+        return 'ok';
+      };
+
+      const outcome = params.transactional && typeof db.transaction === 'function'
+        ? await db.transaction(executeWrite, {
+            lockTimeoutMs: SESSION_RENAME_COMMIT_LOCK_TIMEOUT_MS,
+            statementTimeoutMs: SESSION_RENAME_COMMIT_STATEMENT_TIMEOUT_MS,
+          })
+        : await executeWrite(db);
+
+      if (outcome === 'aborted') return { applied: false, aborted: true };
+      if (outcome === 'notFound') return { applied: false, notFound: true };
+
+      if (params.labelVersion) {
+        this.lastSessionLabelState.set(params.sessionName, {
+          version: params.labelVersion,
+          label: params.label,
+          ...('sessionInstanceId' in params ? { sessionInstanceId: params.sessionInstanceId ?? null } : {}),
+        });
+      }
+      if (params.sessionKind === 'sub' && params.subId) {
+        this.broadcastToBrowsers(JSON.stringify({
+          type: SESSION_CONTROL_RPC_MSG.SUBSESSION_LABEL_UPDATED,
+          id: params.subId,
+          sessionName: params.sessionName,
+          label: params.label ?? null,
+        }));
+      } else {
+        const active = this.activeMainSessions.get(params.sessionName);
+        if (active) {
+          active.label = params.label ?? undefined;
+        }
+      }
+      return { applied: true };
+    });
+  }
   private supersededSubSessionRuntimeEpochs = new Map<string, Set<string>>();
   private pendingRestartEntries = new Map<string, {
     sessionName: string;
@@ -14543,6 +14714,8 @@ export class WsBridge {
       || type === AGENT_MCP_MSG.LIST_RESPONSE || type === AGENT_MCP_MSG.RUN_RESPONSE
       || type === TASK_PAIR_CLOSE_MSG.RESPONSE
       || type === TASK_PAIR_BRIEF_MSG.RESPONSE
+      || type === SESSION_CONTROL_RPC_MSG.RENAME_RESPONSE
+      || type === SESSION_CONTROL_RPC_MSG.CREATE_RESPONSE
       || type === SUPERVISION_AUTO_RESOLVE_MSG.RESPONSE
       || type === EXECUTION_POOL_SWITCH_MODELS_MSG.RESPONSE) {
       const requestId = typeof msg.requestId === 'string' ? msg.requestId : undefined;
@@ -14681,11 +14854,70 @@ export class WsBridge {
         if (cached.hit && cached.agentType) priorAgentTypeSnapshot.set(name, cached.agentType);
       }
       this.taskPairEngineEnvDisabled = msg.taskPairEngineEnvDisabled === true;
-      this.replaceActiveMainSessions(msg.sessions);
-      this.pruneMainSessionRecentText(msg.sessions);
-      this.persistMainSessionsQuotaFromList(msg.sessions, priorAgentTypeSnapshot);
-        const sessions = Array.isArray(msg.sessions)
-          ? msg.sessions.map((rawSession) => {
+      const reconciledRawSessions = Array.isArray(msg.sessions)
+        ? msg.sessions.map((rawSession) => {
+            if (!rawSession || typeof rawSession !== 'object') return rawSession;
+            const session = rawSession as Record<string, unknown>;
+            const name = typeof session.name === 'string' ? session.name : '';
+            if (!name) return session;
+            const committed = this.lastSessionLabelState.get(name);
+            const pending = this.pendingSessionLabelFinalizes.get(name);
+            const incomingVersion = this.parseSessionLabelVersion(session.labelVersion);
+            const incomingInstance = this.parseOptionalSessionInstanceId(session);
+            const incomingLabel = typeof session.label === 'string' && session.label.trim() ? session.label : null;
+            // If the logical session was replaced (different sessionInstanceId), drop obsolete label state & pending finalize.
+            if (
+              incomingInstance.present
+              && ((committed?.sessionInstanceId !== undefined && incomingInstance.value !== committed.sessionInstanceId)
+                || (pending?.sessionInstanceId !== undefined && incomingInstance.value !== pending.sessionInstanceId))
+            ) {
+              this.lastSessionLabelState.delete(name);
+              this.pendingSessionLabelFinalizes.delete(name);
+              return session;
+            }
+            if (committed && incomingVersion) {
+              const decision = classifySessionLabelVersion(committed, incomingVersion, incomingLabel);
+              if (decision === 'stale' && committed.version.epoch === incomingVersion.epoch) {
+                this.sendSessionRenameFinalize({
+                  targetSession: name,
+                  label: committed.label,
+                  labelVersion: committed.version,
+                  ...(committed.sessionInstanceId !== undefined ? { sessionInstanceId: committed.sessionInstanceId } : {}),
+                  committed: true,
+                });
+                return { ...session, label: committed.label ?? undefined, labelVersion: committed.version };
+              }
+              if (committed.version.epoch !== incomingVersion.epoch) {
+                if (pending && incomingVersion.seq === 0 && incomingLabel !== pending.label) {
+                  // Daemon restarted with a lost finalize and no local rename in the new epoch yet:
+                  // preserve the confirmed Server DB label (including explicit null) until snapshot converges.
+                  return { ...session, label: pending.label ?? undefined };
+                }
+                this.pendingSessionLabelFinalizes.delete(name);
+              } else if (pending && decision === 'idempotent') {
+                this.pendingSessionLabelFinalizes.delete(name);
+              }
+            } else if (pending && !incomingVersion) {
+              if (incomingLabel !== pending.label) {
+                this.sendSessionRenameFinalize({
+                  targetSession: name,
+                  label: pending.label,
+                  labelVersion: pending.labelVersion,
+                  ...(pending.sessionInstanceId !== undefined ? { sessionInstanceId: pending.sessionInstanceId } : {}),
+                  committed: true,
+                });
+                return { ...session, label: pending.label ?? undefined };
+              }
+              this.pendingSessionLabelFinalizes.delete(name);
+            }
+            return session;
+          })
+        : msg.sessions;
+      this.replaceActiveMainSessions(reconciledRawSessions);
+      this.pruneMainSessionRecentText(reconciledRawSessions);
+      this.persistMainSessionsQuotaFromList(reconciledRawSessions, priorAgentTypeSnapshot);
+        const sessions = Array.isArray(reconciledRawSessions)
+          ? reconciledRawSessions.map((rawSession) => {
               if (!rawSession || typeof rawSession !== 'object') return rawSession;
               const session = rawSession as Record<string, unknown>;
               const name = typeof session.name === 'string' ? session.name : '';
@@ -14694,7 +14926,7 @@ export class WsBridge {
                 activeDispatchId: name ? this.activeDispatchIds.get(name) ?? null : null,
               };
             })
-          : msg.sessions;
+          : reconciledRawSessions;
         this.broadcastToBrowsers(JSON.stringify({
           ...msg,
           sessions,
@@ -15242,6 +15474,52 @@ export class WsBridge {
               return;
             }
             this.registerActiveSubSessionFromSync(single.item);
+            const incomingLabelVersion = this.parseSessionLabelVersion(single.item.labelVersion);
+            const incomingLabel = typeof single.item.label === 'string' && single.item.label.trim()
+              ? single.item.label
+              : null;
+            const incomingInstance = this.parseOptionalSessionInstanceId(single.item);
+            let prevSubLabelState = this.lastSessionLabelState.get(single.sessionName);
+            const pendingSubFinalize = this.pendingSessionLabelFinalizes.get(single.sessionName);
+            if (
+              incomingInstance.present
+              && ((prevSubLabelState?.sessionInstanceId !== undefined && incomingInstance.value !== prevSubLabelState.sessionInstanceId)
+                || (pendingSubFinalize?.sessionInstanceId !== undefined && incomingInstance.value !== pendingSubFinalize.sessionInstanceId))
+            ) {
+              this.lastSessionLabelState.delete(single.sessionName);
+              this.pendingSessionLabelFinalizes.delete(single.sessionName);
+              prevSubLabelState = undefined;
+            }
+            const labelDecision = (
+              prevSubLabelState
+              && pendingSubFinalize
+              && incomingLabelVersion
+              && incomingLabelVersion.epoch !== prevSubLabelState.version.epoch
+              && incomingLabelVersion.seq === 0
+              && incomingLabel !== pendingSubFinalize.label
+            )
+              ? 'stale'
+              : classifySessionLabelVersion(
+                  prevSubLabelState,
+                  incomingLabelVersion,
+                  incomingLabel,
+                );
+            if (labelDecision === 'stale') {
+              if (prevSubLabelState && incomingLabelVersion && prevSubLabelState.version.epoch === incomingLabelVersion.epoch) {
+                this.sendSessionRenameFinalize({
+                  targetSession: single.sessionName,
+                  label: prevSubLabelState.label,
+                  labelVersion: prevSubLabelState.version,
+                  ...(prevSubLabelState.sessionInstanceId !== undefined ? { sessionInstanceId: prevSubLabelState.sessionInstanceId } : {}),
+                  committed: true,
+                });
+              }
+              delete resolved.explicitClearFields.label;
+              resolved.row.label = null;
+              delete resolved.frame.label;
+            } else if (labelDecision === 'idempotent' || (pendingSubFinalize && incomingLabelVersion && prevSubLabelState && incomingLabelVersion.epoch !== prevSubLabelState.version.epoch && (incomingLabel === pendingSubFinalize.label || incomingLabelVersion.seq > 0))) {
+              this.pendingSessionLabelFinalizes.delete(single.sessionName);
+            }
             const upsertResult = await upsertSubSessionWithResult(
               db,
               resolved.row.id,
@@ -15265,8 +15543,21 @@ export class WsBridge {
               resolved.row.executionCloneMetadata ?? null,
             );
             const confirmedTransport = upsertResult.confirmedTransport;
+            const hasExplicitLabelClear = 'label' in resolved.explicitClearFields;
+            let clearLabelUpdated = true;
             if (Object.keys(resolved.explicitClearFields).length > 0) {
-              await updateSubSession(db, resolved.row.id, this.serverId, resolved.explicitClearFields);
+              const clearRes = await updateSubSession(db, resolved.row.id, this.serverId, resolved.explicitClearFields);
+              if (hasExplicitLabelClear) {
+                clearLabelUpdated = Boolean(clearRes?.updated);
+              }
+            }
+            if (
+              labelDecision === 'accept'
+              && incomingLabelVersion
+              && confirmedTransport !== null
+              && (!hasExplicitLabelClear || clearLabelUpdated)
+            ) {
+              this.lastSessionLabelState.set(single.sessionName, { version: incomingLabelVersion, label: incomingLabel });
             }
             const prevSubQuota = this.persistedSubSessionQuota.get(resolved.row.id);
             if (prevSubQuota?.agentType && resolved.row.type && prevSubQuota.agentType !== resolved.row.type) {
@@ -15320,6 +15611,61 @@ export class WsBridge {
           )).filter((entry): entry is NonNullable<typeof entry> => entry !== null);
           for (let i = 0; i < resolvedPairs.length; i += SUBSESSION_SYNC_BATCH_MAX_ITEMS) {
             const chunk = resolvedPairs.slice(i, i + SUBSESSION_SYNC_BATCH_MAX_ITEMS);
+            const pendingLabelUpdates = new Map<string, { sessionName: string; version: SessionLabelVersion; label: string | null }>();
+            for (const entry of chunk) {
+              const incomingLabelVersion = this.parseSessionLabelVersion(entry.item.labelVersion);
+              const incomingLabel = typeof entry.item.label === 'string' && entry.item.label.trim()
+                ? entry.item.label
+                : null;
+              const incomingInstance = this.parseOptionalSessionInstanceId(entry.item);
+              let prevSubLabelState = this.lastSessionLabelState.get(entry.sessionName);
+              const pendingSubFinalize = this.pendingSessionLabelFinalizes.get(entry.sessionName);
+              if (
+                incomingInstance.present
+                && ((prevSubLabelState?.sessionInstanceId !== undefined && incomingInstance.value !== prevSubLabelState.sessionInstanceId)
+                  || (pendingSubFinalize?.sessionInstanceId !== undefined && incomingInstance.value !== pendingSubFinalize.sessionInstanceId))
+              ) {
+                this.lastSessionLabelState.delete(entry.sessionName);
+                this.pendingSessionLabelFinalizes.delete(entry.sessionName);
+                prevSubLabelState = undefined;
+              }
+              const labelDecision = (
+                prevSubLabelState
+                && pendingSubFinalize
+                && incomingLabelVersion
+                && incomingLabelVersion.epoch !== prevSubLabelState.version.epoch
+                && incomingLabelVersion.seq === 0
+                && incomingLabel !== pendingSubFinalize.label
+              )
+                ? 'stale'
+                : classifySessionLabelVersion(
+                    prevSubLabelState,
+                    incomingLabelVersion,
+                    incomingLabel,
+                  );
+              if (labelDecision === 'stale') {
+                if (prevSubLabelState && incomingLabelVersion && prevSubLabelState.version.epoch === incomingLabelVersion.epoch) {
+                  this.sendSessionRenameFinalize({
+                    targetSession: entry.sessionName,
+                    label: prevSubLabelState.label,
+                    labelVersion: prevSubLabelState.version,
+                    ...(prevSubLabelState.sessionInstanceId !== undefined ? { sessionInstanceId: prevSubLabelState.sessionInstanceId } : {}),
+                    committed: true,
+                  });
+                }
+                delete entry.resolved.explicitClearFields.label;
+                entry.resolved.row.label = null;
+                delete entry.resolved.frame.label;
+              } else if (labelDecision === 'idempotent' || (pendingSubFinalize && incomingLabelVersion && prevSubLabelState && incomingLabelVersion.epoch !== prevSubLabelState.version.epoch && (incomingLabel === pendingSubFinalize.label || incomingLabelVersion.seq > 0))) {
+                this.pendingSessionLabelFinalizes.delete(entry.sessionName);
+              } else if (labelDecision === 'accept' && incomingLabelVersion) {
+                pendingLabelUpdates.set(entry.resolved.row.id, {
+                  sessionName: entry.sessionName,
+                  version: incomingLabelVersion,
+                  label: incomingLabel,
+                });
+              }
+            }
             const confirmedById = await createSubSessionsBatch(db, chunk.map((entry) => entry.resolved.row));
             const batchQuotaKeys: string[] = [];
             const batchResolvedTypes = new Map<string, string>();
@@ -15327,8 +15673,20 @@ export class WsBridge {
             for (const entry of chunk) {
               this.registerActiveSubSessionFromSync(entry.item);
               const confirmed = confirmedById.get(entry.resolved.row.id);
+              const hasExplicitLabelClear = 'label' in entry.resolved.explicitClearFields;
+              let clearLabelUpdated = true;
               if (Object.keys(entry.resolved.explicitClearFields).length > 0) {
-                await updateSubSession(db, entry.resolved.row.id, this.serverId, entry.resolved.explicitClearFields);
+                const clearRes = await updateSubSession(db, entry.resolved.row.id, this.serverId, entry.resolved.explicitClearFields);
+                if (hasExplicitLabelClear) {
+                  clearLabelUpdated = Boolean(clearRes?.updated);
+                }
+              }
+              const pendingLabel = pendingLabelUpdates.get(entry.resolved.row.id);
+              if (pendingLabel && confirmed && (!hasExplicitLabelClear || clearLabelUpdated)) {
+                this.lastSessionLabelState.set(pendingLabel.sessionName, {
+                  version: pendingLabel.version,
+                  label: pendingLabel.label,
+                });
               }
               if (confirmed) {
                 entry.resolved.frame.transportConfig = confirmed.transportConfig;
@@ -15375,6 +15733,32 @@ export class WsBridge {
       ).catch((e) => logger.error({ err: e, count: eligibleItems.length, type }, 'Failed to sync sub-sessions to DB'));
       return;
     }
+    if (type === SESSION_CONTROL_RPC_MSG.RELABEL_SYNC) {
+      if (!this.db || this.daemonNodeRole === NODE_ROLE.CONTROLLED) return;
+      const db = this.db;
+      const sessionName = typeof msg.sessionName === 'string' ? msg.sessionName.trim() : '';
+      if (!sessionName || sessionName.startsWith(SUBSESSION_NAME_PREFIX)) return;
+      if (this.incognitoSessions.has(sessionName)) return;
+      const normalized = normalizeSessionLabelInput(msg.label);
+      if (!normalized.ok) return;
+      const labelVersion = this.parseSessionLabelVersion(msg.labelVersion);
+      void this.runSerializedSessionDbMutation(sessionName, async () => {
+        const prev = this.lastSessionLabelState.get(sessionName);
+        const decision = classifySessionLabelVersion(prev, labelVersion, normalized.label);
+        if (decision === 'stale' || decision === 'idempotent') return;
+        const res = await updateSessionLabel(db, this.serverId, sessionName, normalized.label);
+        if (res && res.updated === false) return;
+        if (labelVersion) {
+          this.lastSessionLabelState.set(sessionName, { version: labelVersion, label: normalized.label });
+        }
+        const active = this.activeMainSessions.get(sessionName);
+        if (active) {
+          active.label = normalized.label ?? undefined;
+        }
+      }).catch((err) => logger.warn({ err, serverId: this.serverId, sessionName }, 'Failed to persist session.relabel_sync label'));
+      return;
+    }
+
     if (type === 'subsession.update_gemini_id' && this.db) {
       if (typeof msg.id === 'string' && this.incognitoSessions.has(`deck_sub_${msg.id}`)) return;
       void updateSubSession(this.db, msg.id as string, this.serverId, {
@@ -17802,7 +18186,7 @@ export class WsBridge {
   ): Promise<{
     row: import('../db/queries.js').SubSessionBatchUpsertInput;
     frame: Record<string, unknown>;
-    explicitClearFields: { cc_preset_id?: null; requested_model?: null; active_model?: null };
+    explicitClearFields: { cc_preset_id?: null; requested_model?: null; active_model?: null; label?: null };
   } | null> {
     if (typeof msg.id !== 'string' || !msg.id) return null;
     const requestedType = typeof msg.sessionType === 'string' && msg.sessionType.trim()
@@ -17830,7 +18214,8 @@ export class WsBridge {
         }
       : {};
     const activeModel = ((msg.activeModel as string) || (msg.modelDisplay as string)) || null;
-    const explicitClearFields: { cc_preset_id?: null; requested_model?: null; active_model?: null } = {};
+    const explicitClearFields: { cc_preset_id?: null; requested_model?: null; active_model?: null; label?: null } = {};
+    if ('label' in msg && msg.label == null) explicitClearFields.label = null;
     if ('ccPresetId' in msg && msg.ccPresetId == null) explicitClearFields.cc_preset_id = null;
     if ('requestedModel' in msg && msg.requestedModel == null) explicitClearFields.requested_model = null;
     if ('activeModel' in msg && activeModel == null) explicitClearFields.active_model = null;
@@ -17984,7 +18369,11 @@ export class WsBridge {
     if (!msg) return null;
     const filtered = filterShareDaemonMessage(msg, state);
     if (!filtered) return null;
-    if (filtered.type === 'subsession.created' || filtered.type === 'subsession.removed') {
+    if (
+      filtered.type === 'subsession.created'
+      || filtered.type === 'subsession.removed'
+      || filtered.type === SESSION_CONTROL_RPC_MSG.SUBSESSION_LABEL_UPDATED
+    ) {
       const subId = typeof filtered.id === 'string' ? filtered.id.trim() : '';
       const subName = typeof filtered.sessionName === 'string' && filtered.sessionName.trim()
         ? filtered.sessionName.trim()

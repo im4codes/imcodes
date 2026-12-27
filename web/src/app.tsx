@@ -106,6 +106,7 @@ import {
   WEB_AUTH_VERIFY_MIN_INTERVAL_MS,
   WEB_UNLOCK_COALESCE_MS,
 } from '@shared/scale-limits.js';
+import { SESSION_CONTROL_RPC_MSG } from '@shared/session-mcp-control.js';
 import { LOGIN_SESSION_NOT_STUCK_KEY } from './login-session-not-stuck.js';
 import { useTranslation } from 'react-i18next';
 import { ErrorBoundary } from './components/ErrorBoundary.js';
@@ -15455,6 +15456,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             parentSession: item.parentSession,
           }, selectedServerId);
         }
+      }
+      if (msg.type === SESSION_CONTROL_RPC_MSG.SUBSESSION_LABEL_UPDATED) {
+        watchProjectionStore.updateSubSessionLabel(msg.sessionName, msg.label ?? null);
       }
       if (msg.type === 'subsession.removed') {
         watchProjectionStore.removeSubSession(msg.sessionName);

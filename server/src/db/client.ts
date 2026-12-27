@@ -100,6 +100,13 @@ export interface DatabaseConnectionOptions {
   destroyOnError?: boolean;
 }
 
+export interface DatabaseTransactionOptions {
+  /** Apply `SET LOCAL lock_timeout` immediately after `BEGIN` on the transaction connection. */
+  lockTimeoutMs?: number;
+  /** Apply `SET LOCAL statement_timeout` immediately after `BEGIN` on the transaction connection. */
+  statementTimeoutMs?: number;
+}
+
 /**
  * Lightweight database wrapper backed by pg.Pool.
  * All SQL uses native PostgreSQL $1,$2,... placeholders.
@@ -117,6 +124,11 @@ export class Database {
   /** True when this wrapper owns a pg.Pool capable of lending dedicated physical clients. */
   hasPool(): boolean {
     return Boolean(this.pool);
+  }
+
+  /** True when this wrapper is currently inside an open transaction on a dedicated connection. */
+  isInTransaction(): boolean {
+    return this.inTransaction;
   }
 
   /** True when this wrapper is pinned to a single dedicated physical PoolClient. */
@@ -392,14 +404,20 @@ export class Database {
   }
 
   /** Execute multiple statements atomically on a single connection. */
-  async transaction<T>(fn: (tx: Database) => Promise<T>): Promise<T> {
+  async transaction<T>(fn: (tx: Database) => Promise<T>, options?: DatabaseTransactionOptions): Promise<T> {
     if (this.inTransaction || (!this.pool && !this.singleConnection)) return fn(this);
     if (this.pool) {
-      return this.withConnection((conn) => conn.transaction(fn));
+      return this.withConnection((conn) => conn.transaction(fn, options));
     }
     this.inTransaction = true;
     try {
       await this.queryable.query('BEGIN');
+      if (typeof options?.lockTimeoutMs === 'number' && Number.isFinite(options.lockTimeoutMs) && options.lockTimeoutMs > 0) {
+        await this.queryable.query(`SET LOCAL lock_timeout = '${Math.trunc(options.lockTimeoutMs)}ms'`);
+      }
+      if (typeof options?.statementTimeoutMs === 'number' && Number.isFinite(options.statementTimeoutMs) && options.statementTimeoutMs > 0) {
+        await this.queryable.query(`SET LOCAL statement_timeout = '${Math.trunc(options.statementTimeoutMs)}ms'`);
+      }
       const result = await fn(this);
       await this.queryable.query('COMMIT');
       return result;

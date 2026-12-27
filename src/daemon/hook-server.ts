@@ -93,6 +93,8 @@ import {
   MEMORY_MCP_SESSION_RESTART_HOOK_PATH,
   MEMORY_MCP_SESSION_RESTART_BATCH_HOOK_PATH,
   MEMORY_MCP_SESSION_CLOSE_HOOK_PATH,
+  MEMORY_MCP_SESSION_RENAME_HOOK_PATH,
+  MEMORY_MCP_SESSION_CREATE_HOOK_PATH,
   MEMORY_MCP_SESSION_MODEL_LIST_HOOK_PATH,
   MEMORY_MCP_SESSION_MODEL_SET_HOOK_PATH,
   MEMORY_MCP_SEND_DELIVERY_MODES,
@@ -1311,6 +1313,10 @@ export interface HookServerOptions {
   memoryMcpServerId?: string;
   /** Test seam; production is closeSessionOnBehalf (the daemon decides who may close what). */
   closeSession?: (callerSessionName: string, request: import('../../shared/session-close.js').SessionCloseRequest) => Promise<import('../../shared/session-close.js').SessionCloseResult>;
+  /** Test seam; production is renameSessionFromMcp. */
+  renameSession?: (callerSessionName: string, request: { target?: string; label: unknown }) => Promise<import('../../shared/session-mcp-control.js').SessionRenameResult>;
+  /** Test seam; production is createMainSessionFromMcp. */
+  createSession?: (callerSessionName: string, request: import('../../shared/session-mcp-control.js').SessionCreateRequest) => Promise<import('../../shared/session-mcp-control.js').SessionCreateResult>;
   /** Test seam; production schedules the command-handler's exclusive relaunch. */
   restartSession?: (sessionName: string, options: { reset: boolean }) => Promise<boolean> | boolean;
   /** Test seams for the session model MCP tools. */
@@ -2817,6 +2823,81 @@ export async function startHookServer(
         } else {
           res.end(JSON.stringify({ ok: true, accepted: true, target: targetRecords[0]!.name, reset: items[0]!.reset, ...(queued.length ? { queued: true } : {}) }));
         }
+      } catch (err) {
+        const status = (err as Error).message === 'body too large' ? 413 : 400;
+        res.writeHead(status, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: status === 413 ? 'request body too large' : 'bad request' }));
+      }
+      return;
+    }
+
+    if (url === MEMORY_MCP_SESSION_RENAME_HOOK_PATH) {
+      const contentType = req.headers['content-type'] ?? '';
+      if (!contentType.includes('application/json')) {
+        res.writeHead(415, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'Content-Type must be application/json' }));
+        return;
+      }
+      try {
+        const body = JSON.parse(await readBody(req, 16 * 1024)) as Record<string, unknown>;
+        const senderHeader = req.headers['x-imcodes-session'];
+        const authenticatedSender = Array.isArray(senderHeader) ? senderHeader[0] : senderHeader;
+        const from = typeof body.from === 'string' ? body.from.trim() : '';
+        if (!from || authenticatedSender !== from || !('label' in body)) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'invalid session rename request' }));
+          return;
+        }
+        const rename = options.renameSession ?? (async (callerName, request) => {
+          const { renameSessionFromMcp } = await import('./command-handler.js');
+          return renameSessionFromMcp({ callerName, target: request.target, label: request.label });
+        });
+        const result = await rename(from, {
+          ...(typeof body.target === 'string' && body.target.trim() ? { target: body.target.trim() } : {}),
+          label: body.label,
+        });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(result));
+      } catch (err) {
+        const status = (err as Error).message === 'body too large' ? 413 : 400;
+        res.writeHead(status, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: status === 413 ? 'request body too large' : 'bad request' }));
+      }
+      return;
+    }
+
+    if (url === MEMORY_MCP_SESSION_CREATE_HOOK_PATH) {
+      const contentType = req.headers['content-type'] ?? '';
+      if (!contentType.includes('application/json')) {
+        res.writeHead(415, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'Content-Type must be application/json' }));
+        return;
+      }
+      try {
+        const body = JSON.parse(await readBody(req, 16 * 1024)) as Record<string, unknown>;
+        const senderHeader = req.headers['x-imcodes-session'];
+        const authenticatedSender = Array.isArray(senderHeader) ? senderHeader[0] : senderHeader;
+        const from = typeof body.from === 'string' ? body.from.trim() : '';
+        const project = typeof body.project === 'string' ? body.project.trim() : '';
+        if (!from || authenticatedSender !== from || !project) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'invalid session create request' }));
+          return;
+        }
+        const create = options.createSession ?? (async (callerName, request) => {
+          const { createMainSessionFromMcp } = await import('./command-handler.js');
+          return createMainSessionFromMcp({ callerName, ...request });
+        });
+        const result = await create(from, {
+          project,
+          ...(body.dir !== undefined ? { dir: typeof body.dir === 'string' ? body.dir : '' } : {}),
+          ...(typeof body.agentType === 'string' ? { agentType: body.agentType } : {}),
+          ...('label' in body ? { label: body.label as string | null } : {}),
+          ...(typeof body.model === 'string' ? { model: body.model } : {}),
+          ...(typeof body.effort === 'string' ? { effort: body.effort } : {}),
+        });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(result));
       } catch (err) {
         const status = (err as Error).message === 'body too large' ? 413 : 400;
         res.writeHead(status, { 'Content-Type': 'application/json' });

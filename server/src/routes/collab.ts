@@ -19,7 +19,30 @@ import {
   type CollabSessionRecord,
 } from '../security/collab-access.js';
 import { loadUserAccess } from '../security/user-status.js';
-import { resolveEffectiveShareCoverage } from '../db/tab-sharing.js';
+import { resolveEffectiveShareCoverage, shareTargetFromSessionName } from '../db/tab-sharing.js';
+import { getDbSessionByName, getSubSessionById } from '../db/queries.js';
+import { resolveServerMembershipRole } from '../security/authorization.js';
+import { resolveHttpShareAccessForCoveredSession } from './share-http-auth.js';
+import { isSessionAgentType, unsupportedAgentTypeError } from '../../../shared/agent-types.js';
+import { sanitizeProjectName } from '../../../shared/sanitize-project-name.js';
+import { isSubSessionName } from '../../../shared/session-scope.js';
+import { SUBSESSION_NAME_PREFIX } from '../../../shared/task-pair.js';
+import { isKnownTestSessionLike } from '../../../shared/test-session-guard.js';
+import {
+  SESSION_CONTROL_COLLAB_PATHS,
+  SESSION_CONTROL_RPC_MSG,
+  SESSION_CREATE_ERROR,
+  SESSION_CREATE_RPC_TIMEOUT_MS,
+  SESSION_RENAME_COMMIT_DRAIN_MS,
+  SESSION_RENAME_COMMIT_LOCK_TIMEOUT_MS,
+  SESSION_RENAME_COMMIT_STATEMENT_TIMEOUT_MS,
+  SESSION_RENAME_ERROR,
+  SESSION_RENAME_RPC_TIMEOUT_MS,
+  normalizeSessionLabelInput,
+  type SessionCreateResult,
+  type SessionLabelVersion,
+  type SessionRenameResult,
+} from '../../../shared/session-mcp-control.js';
 import { buildHttpSharedActor } from '../share/http-shared-actor.js';
 import {
   issueSharedMachineAuthorityForSession,
@@ -918,12 +941,100 @@ interface CrossPodHistoryRpcRequest {
   timeoutMs: number;
 }
 
-type CrossPodCollabRpcRequest = CrossPodTaskRpcRequest | CrossPodHistoryRpcRequest;
+interface CrossPodSessionRenameRpcRequest {
+  kind: 'session_rename';
+  targetSession: string;
+  label: string | null;
+  callerSessionName?: string;
+  enforceLocalCallerAuth?: boolean;
+  phase?: 'prepare' | 'commit';
+  labelVersion?: SessionLabelVersion;
+  expectedSessionInstanceId?: string | null;
+  timeoutMs: number;
+}
+
+interface CrossPodSessionCreateRpcRequest {
+  kind: 'session_create';
+  project: string;
+  dir?: string;
+  agentType?: string;
+  label?: string | null;
+  model?: string;
+  effort?: string;
+  timeoutMs: number;
+}
+
+type CrossPodCollabRpcRequest =
+  | CrossPodTaskRpcRequest
+  | CrossPodHistoryRpcRequest
+  | CrossPodSessionRenameRpcRequest
+  | CrossPodSessionCreateRpcRequest;
 
 type CrossPodTaskRpcPayload = { ok: true; reply: Record<string, unknown> } | { ok: false; error: string };
+type CrossPodSessionControlRpcPayload = { ok: true; reply: Record<string, unknown> } | { ok: false; error: string };
 type CrossPodHistoryRpcPayload =
   | CollabHistoryRpcResult
   | { ok: false; reason: 'abandoned' | 'timeout' | 'offline' };
+
+async function executeLocalSessionRenameRpc(
+  targetServerId: string,
+  params: {
+    targetSession: string;
+    label: string | null;
+    callerSessionName?: string;
+    enforceLocalCallerAuth?: boolean;
+    phase?: 'prepare' | 'commit';
+    labelVersion?: SessionLabelVersion;
+    expectedSessionInstanceId?: string | null;
+  },
+  timeoutMs: number,
+  askFn: typeof askOwnedDaemon = getCollabPodRuntime().askOwnedDaemonFn ?? askOwnedDaemon,
+): Promise<{ reply: Record<string, unknown> } | { error: string }> {
+  return askFn(
+    targetServerId,
+    {
+      type: SESSION_CONTROL_RPC_MSG.RENAME_REQUEST,
+      requestId: `collab-rename-${randomUUID()}`,
+      targetSession: params.targetSession,
+      label: params.label,
+      ...(params.callerSessionName ? { callerSessionName: params.callerSessionName } : {}),
+      ...(params.enforceLocalCallerAuth ? { enforceLocalCallerAuth: true } : {}),
+      ...(params.phase ? { phase: params.phase } : {}),
+      ...(params.labelVersion ? { labelVersion: params.labelVersion } : {}),
+      ...('expectedSessionInstanceId' in params ? { expectedSessionInstanceId: params.expectedSessionInstanceId } : {}),
+    },
+    timeoutMs,
+  );
+}
+
+async function executeLocalSessionCreateRpc(
+  targetServerId: string,
+  params: {
+    project: string;
+    dir?: string;
+    agentType?: string;
+    label?: string | null;
+    model?: string;
+    effort?: string;
+  },
+  timeoutMs: number,
+  askFn: typeof askOwnedDaemon = getCollabPodRuntime().askOwnedDaemonFn ?? askOwnedDaemon,
+): Promise<{ reply: Record<string, unknown> } | { error: string }> {
+  return askFn(
+    targetServerId,
+    {
+      type: SESSION_CONTROL_RPC_MSG.CREATE_REQUEST,
+      requestId: `collab-create-${randomUUID()}`,
+      project: params.project,
+      ...(params.dir !== undefined ? { dir: params.dir } : {}),
+      ...(params.agentType ? { agentType: params.agentType } : {}),
+      ...('label' in params && params.label !== undefined ? { label: params.label } : {}),
+      ...(params.model ? { model: params.model } : {}),
+      ...(params.effort ? { effort: params.effort } : {}),
+    },
+    timeoutMs,
+  );
+}
 
 async function executeLocalTaskBriefRpc(
   targetServerId: string,
@@ -979,6 +1090,9 @@ async function executeLocalSessionHistoryRpc(
   return pending;
 }
 
+const COLLAB_RPC_COMMITTING_GRACE_MS = 60_000;
+const COLLAB_RPC_COMMIT_DRAIN_WAIT_MS = SESSION_RENAME_COMMIT_DRAIN_MS;
+
 async function executeCrossPodCollabRpc<T>(
   db: Database,
   targetServerId: string,
@@ -990,7 +1104,7 @@ async function executeCrossPodCollabRpc<T>(
   }
   const now = Date.now();
   const requestId = randomUUID();
-  const expiresAt = now + Math.max(1_000, request.timeoutMs + 5_000);
+  const expiresAt = now + Math.max(100, request.timeoutMs);
   try {
     await db.execute(
       `INSERT INTO cross_server_collab_rpc (id, target_server_id, kind, request_json, status, created_at, expires_at)
@@ -1014,21 +1128,122 @@ async function executeCrossPodCollabRpc<T>(
     return { available: false };
   }
 
-  const completed = await waiter;
-  const deleted = await db.queryOne<{ status: string; response_json: string | null }>(
-    'DELETE FROM cross_server_collab_rpc WHERE id = $1 RETURNING status, response_json',
-    [requestId],
-  ).catch(() => null);
-  void db.execute('DELETE FROM cross_server_collab_rpc WHERE expires_at < $1', [Date.now()]).catch(() => {});
+  const isLockOrStatementTimeoutError = (err: unknown): boolean => {
+    if (!err || typeof err !== 'object') return false;
+    const code = (err as { code?: unknown }).code;
+    return code === '55P03' || code === '57014';
+  };
 
-  if (!completed && (!deleted || deleted.status !== 'completed' || !deleted.response_json)) {
+  const completed = await waiter;
+  let finalRow: { status: string; response_json: string | null } | null = null;
+  if (request.kind === 'session_rename' && request.phase === 'commit') {
+    const drainDeadline = Date.now() + COLLAB_RPC_COMMIT_DRAIN_WAIT_MS;
+    const remainingDrainOpts = (capLockMs = SESSION_RENAME_COMMIT_LOCK_TIMEOUT_MS) => {
+      const rem = Math.max(1, drainDeadline - Date.now());
+      return {
+        lockTimeoutMs: Math.min(capLockMs, rem),
+        statementTimeoutMs: Math.min(SESSION_RENAME_COMMIT_STATEMENT_TIMEOUT_MS, rem),
+      };
+    };
+    const waiterTxOptions = {
+      lockTimeoutMs: SESSION_RENAME_COMMIT_LOCK_TIMEOUT_MS,
+      statementTimeoutMs: SESSION_RENAME_COMMIT_STATEMENT_TIMEOUT_MS,
+    };
+    let expireConfirmed = false;
+    let lockContended = false;
+    if (!completed) {
+      // Attempt to atomically expire pending/claimed rows with bounded timeouts.
+      // Under PostgreSQL READ COMMITTED MVCC, an uncommitted executor transaction holding the row
+      // lock leaves SELECT reading 'claimed' and fails this UPDATE with 55P03 (lock_not_available).
+      // Treat 55P03/57014 as IN-FLIGHT, never as confirmed expired/cancelled.
+      try {
+        const expireQuery = (qdb: Database) => qdb.queryOne<{ status: string }>(
+          `UPDATE cross_server_collab_rpc
+              SET status = 'expired'
+            WHERE id = $1
+              AND status IN ('pending', 'claimed')
+          RETURNING status`,
+          [requestId],
+        );
+        const expired = await (typeof db.transaction === 'function' ? db.transaction(expireQuery, remainingDrainOpts()) : expireQuery(db));
+        expireConfirmed = expired?.status === 'expired';
+      } catch (err) {
+        if (isLockOrStatementTimeoutError(err)) {
+          lockContended = true;
+        }
+      }
+    }
+    let row = await db.queryOne<{ status: string; response_json: string | null }>(
+      'SELECT status, response_json FROM cross_server_collab_rpc WHERE id = $1',
+      [requestId],
+    ).catch(() => null);
+    // Drain when the row is visibly 'committing' OR when expire hit lock contention while MVCC
+    // still shows 'claimed' (meaning an uncommitted executor transaction may commit right after).
+    if (!expireConfirmed && (row?.status === 'committing' || (lockContended && row?.status === 'claimed'))) {
+      while (Date.now() < drainDeadline && (!row || row.status === 'committing' || row.status === 'claimed')) {
+        await new Promise((r) => setTimeout(r, 25));
+        row = await db.queryOne<{ status: string; response_json: string | null }>(
+          'SELECT status, response_json FROM cross_server_collab_rpc WHERE id = $1',
+          [requestId],
+        ).catch(() => null);
+        if (row?.status === 'completed' || row?.status === 'expired') break;
+        if (row?.status === 'claimed' && Date.now() < drainDeadline) {
+          // If the executor rolled back and released the lock, confirm expire CAS wins before returning 504.
+          try {
+            const retryExpire = (qdb: Database) => qdb.queryOne<{ status: string }>(
+              `UPDATE cross_server_collab_rpc
+                  SET status = 'expired'
+                WHERE id = $1
+                  AND status IN ('pending', 'claimed')
+              RETURNING status`,
+              [requestId],
+            );
+            const expired = await (typeof db.transaction === 'function'
+              ? db.transaction(retryExpire, remainingDrainOpts(250))
+              : retryExpire(db));
+            if (expired?.status === 'expired') {
+              expireConfirmed = true;
+              row = { status: 'expired', response_json: null };
+              break;
+            }
+          } catch (err) {
+            if (!isLockOrStatementTimeoutError(err)) break;
+          }
+        }
+      }
+    }
+    const deleteQuery = (qdb: Database) => qdb.queryOne<{ status: string; response_json: string | null }>(
+      'DELETE FROM cross_server_collab_rpc WHERE id = $1 AND status <> $2 RETURNING status, response_json',
+      [requestId, 'committing'],
+    );
+    const deleted = await (typeof db.transaction === 'function' ? db.transaction(deleteQuery, waiterTxOptions) : deleteQuery(db)).catch(() => null);
+    const cleanupNow = Date.now();
+    void db.execute(
+      'DELETE FROM cross_server_collab_rpc WHERE expires_at < $1 AND (status <> $2 OR expires_at < $3)',
+      [cleanupNow, 'committing', cleanupNow - COLLAB_RPC_COMMITTING_GRACE_MS],
+    ).catch(() => {});
+    finalRow = (deleted && deleted.status === 'completed' ? deleted : row);
+  } else {
+    const deleted = await db.queryOne<{ status: string; response_json: string | null }>(
+      'DELETE FROM cross_server_collab_rpc WHERE id = $1 RETURNING status, response_json',
+      [requestId],
+    ).catch(() => null);
+    const cleanupNow = Date.now();
+    void db.execute(
+      'DELETE FROM cross_server_collab_rpc WHERE expires_at < $1 AND (status <> $2 OR expires_at < $3)',
+      [cleanupNow, 'committing', cleanupNow - COLLAB_RPC_COMMITTING_GRACE_MS],
+    ).catch(() => {});
+    finalRow = deleted;
+  }
+
+  if (!completed && (!finalRow || finalRow.status !== 'completed' || !finalRow.response_json)) {
     return { available: true, completed: false };
   }
-  if (!deleted?.response_json) {
+  if (!finalRow?.response_json) {
     return { available: true, completed: false };
   }
   try {
-    return { available: true, completed: true, payload: JSON.parse(deleted.response_json) as T };
+    return { available: true, completed: true, payload: JSON.parse(finalRow.response_json) as T };
   } catch {
     return { available: true, completed: false };
   }
@@ -1060,9 +1275,12 @@ export async function handleCollabRpcOnPod(
   );
   if (!claimed) return;
 
-  let responsePayload: CrossPodTaskRpcPayload | CrossPodHistoryRpcPayload;
+  let parsedReq: CrossPodCollabRpcRequest | null = null;
+  let alreadyCompletedInTx = false;
+  let responsePayload: CrossPodTaskRpcPayload | CrossPodHistoryRpcPayload | CrossPodSessionControlRpcPayload;
   try {
     const req = JSON.parse(claimed.request_json) as CrossPodCollabRpcRequest;
+    parsedReq = req;
     if (req.kind === 'task_brief') {
       const res = await executeLocalTaskBriefRpc(
         claimed.target_server_id,
@@ -1082,21 +1300,147 @@ export async function handleCollabRpcOnPod(
         },
         req.timeoutMs,
       );
+    } else if (req.kind === 'session_rename') {
+      const remainingMs = Math.min(req.timeoutMs, claimed.expires_at - Date.now());
+      if (remainingMs <= 0) {
+        if (req.phase === 'commit') {
+          bridge.sendSessionRenameFinalize({ targetSession: req.targetSession, labelVersion: req.labelVersion, committed: false });
+        }
+        responsePayload = { ok: false, error: 'timeout' };
+      } else {
+        const res = await executeLocalSessionRenameRpc(
+          claimed.target_server_id,
+          {
+            targetSession: req.targetSession,
+            label: req.label,
+            ...(req.callerSessionName ? { callerSessionName: req.callerSessionName } : {}),
+            ...(req.enforceLocalCallerAuth ? { enforceLocalCallerAuth: true } : {}),
+            ...(req.phase ? { phase: req.phase } : {}),
+            ...(req.labelVersion ? { labelVersion: req.labelVersion } : {}),
+            ...('expectedSessionInstanceId' in req ? { expectedSessionInstanceId: req.expectedSessionInstanceId } : {}),
+          },
+          remainingMs,
+        );
+        if ('error' in res) {
+          if (req.phase === 'commit') {
+            bridge.sendSessionRenameFinalize({ targetSession: req.targetSession, labelVersion: req.labelVersion, committed: false });
+          }
+          responsePayload = { ok: false, error: res.error };
+        } else if (req.phase === 'commit' && res.reply.ok === true) {
+          const targetBridge = getBridgeForPod(claimed.target_server_id);
+          const sessionKind = res.reply.sessionKind === 'sub' ? 'sub' : 'main';
+          const subId = sessionKind === 'sub' && req.targetSession.startsWith(SUBSESSION_NAME_PREFIX)
+            ? req.targetSession.slice(SUBSESSION_NAME_PREFIX.length)
+            : undefined;
+          const commitLabel = res.reply.label !== undefined ? (res.reply.label as string | null) : req.label;
+          const commitVersion = (res.reply.labelVersion as SessionLabelVersion | undefined) ?? req.labelVersion;
+          const hasInstanceId = 'sessionInstanceId' in res.reply || 'expectedSessionInstanceId' in req;
+          const commitInstanceId = 'sessionInstanceId' in res.reply
+            ? (typeof res.reply.sessionInstanceId === 'string' && res.reply.sessionInstanceId ? res.reply.sessionInstanceId : null)
+            : (req.expectedSessionInstanceId ?? null);
+          const successPayload: CrossPodSessionControlRpcPayload = { ok: true, reply: { ...res.reply, applied: true } };
+          let wroteReceiptInTx = false;
+          // Atomically guard `claimed -> committing`, write the label, AND write `status = 'completed'`
+          // receipt in ONE PostgreSQL transaction. Broadcast and finalize run strictly after COMMIT.
+          const commitRes = await targetBridge.applyConfirmedSessionLabel(db, {
+            sessionName: req.targetSession,
+            sessionKind,
+            subId,
+            label: commitLabel,
+            labelVersion: commitVersion,
+            ...(hasInstanceId ? { sessionInstanceId: commitInstanceId } : {}),
+            transactional: true,
+            beforeWrite: async (tx) => {
+              const commitGuard = await tx.queryOne<{ id: string }>(
+                `UPDATE cross_server_collab_rpc
+                    SET status = 'committing'
+                  WHERE id = $1
+                    AND status = 'claimed'
+                    AND expires_at > $2
+                  RETURNING id`,
+                [claimed.id, Date.now()],
+              );
+              return Boolean(commitGuard);
+            },
+            afterWrite: async (tx) => {
+              const receipt = await tx.execute(
+                `UPDATE cross_server_collab_rpc
+                    SET status = 'completed',
+                        response_json = $2,
+                        completed_at = $3
+                  WHERE id = $1
+                    AND status IN ('claimed', 'committing')`,
+                [claimed.id, JSON.stringify(successPayload), Date.now()],
+              );
+              if ((receipt?.changes ?? 0) === 0) {
+                throw new Error('collab_rpc_receipt_not_written');
+              }
+              wroteReceiptInTx = true;
+            },
+          });
+          if (commitRes.aborted) {
+            targetBridge.sendSessionRenameFinalize({ targetSession: req.targetSession, labelVersion: commitVersion, ...(hasInstanceId ? { sessionInstanceId: commitInstanceId } : {}), committed: false });
+            responsePayload = { ok: false, error: 'timeout' };
+          } else if (commitRes.conflict) {
+            targetBridge.sendSessionRenameFinalize({ targetSession: req.targetSession, labelVersion: commitVersion, ...(hasInstanceId ? { sessionInstanceId: commitInstanceId } : {}), committed: false });
+            responsePayload = { ok: true, reply: { ok: false, error: SESSION_RENAME_ERROR.CONFLICT, message: 'Rename conflicted with a newer or different label at the same version', ...commitRes } };
+          } else if (commitRes.notFound) {
+            targetBridge.sendSessionRenameFinalize({ targetSession: req.targetSession, labelVersion: commitVersion, ...(hasInstanceId ? { sessionInstanceId: commitInstanceId } : {}), committed: false });
+            responsePayload = { ok: true, reply: { ok: false, error: SESSION_RENAME_ERROR.SESSION_NOT_FOUND, message: `Session not found: ${req.targetSession}`, ...commitRes } };
+          } else {
+            alreadyCompletedInTx = wroteReceiptInTx;
+            targetBridge.sendSessionRenameFinalize({
+              targetSession: req.targetSession,
+              label: commitLabel,
+              labelVersion: commitVersion,
+              ...(hasInstanceId ? { sessionInstanceId: commitInstanceId } : {}),
+              committed: true,
+            });
+            responsePayload = { ok: true, reply: { ...res.reply, ...commitRes } };
+          }
+        } else {
+          responsePayload = { ok: true, reply: res.reply };
+        }
+      }
+    } else if (req.kind === 'session_create') {
+      const res = await executeLocalSessionCreateRpc(
+        claimed.target_server_id,
+        {
+          project: req.project,
+          ...(req.dir !== undefined ? { dir: req.dir } : {}),
+          ...(req.agentType ? { agentType: req.agentType } : {}),
+          ...('label' in req && req.label !== undefined ? { label: req.label } : {}),
+          ...(req.model ? { model: req.model } : {}),
+          ...(req.effort ? { effort: req.effort } : {}),
+        },
+        req.timeoutMs,
+      );
+      responsePayload = 'reply' in res ? { ok: true, reply: res.reply } : { ok: false, error: res.error };
     } else {
       responsePayload = { ok: false, reason: 'abandoned' };
     }
   } catch {
+    if (parsedReq?.kind === 'session_rename' && parsedReq.phase === 'commit') {
+      bridge.sendSessionRenameFinalize({
+        targetSession: parsedReq.targetSession,
+        labelVersion: parsedReq.labelVersion,
+        committed: false,
+      });
+    }
     responsePayload = { ok: false, reason: 'abandoned' };
   }
 
-  await db.execute(
-    `UPDATE cross_server_collab_rpc
-        SET status = 'completed',
-            response_json = $2,
-            completed_at = $3
-      WHERE id = $1`,
-    [claimed.id, JSON.stringify(responsePayload), Date.now()],
-  );
+  if (!alreadyCompletedInTx) {
+    await db.execute(
+      `UPDATE cross_server_collab_rpc
+          SET status = 'completed',
+              response_json = $2,
+              completed_at = $3
+        WHERE id = $1
+          AND status IN ('claimed', 'committing')`,
+      [claimed.id, JSON.stringify(responsePayload), Date.now()],
+    ).catch(() => {});
+  }
   await getCollabPodRuntime().rebalancer.publishCollabRpcNotify(db, {
     kind: 'res',
     requestId: claimed.id,
@@ -3151,6 +3495,748 @@ collabRoutes.post('/messages/:messageId/ack', async (c) => {
 });
 
 let collabHooksRegistered = false;
+export async function resolveSessionControlTargetServer(
+  db: Database,
+  actingUserId: string,
+  sourceServerId: string,
+  spec: ResolvedTargetSpec,
+  now = Date.now(),
+): Promise<
+  | { ok: true; access: CollabAuthorizedServerAccess; server: CollabServerRow }
+  | { ok: false; status: 400 | 403 | 404 | 409; error: CollabErrorCode; message: string }
+> {
+  // Always enforce sticky query consistency and canonical ID-first + full-candidate
+  // ambiguity checks across ALL authorized servers INCLUDING sourceServerId.
+  if (spec.stickyQueryServerId && spec.explicitTargetId && spec.stickyQueryServerId !== spec.explicitTargetId) {
+    return {
+      ok: false,
+      status: 400,
+      error: COLLAB_ERRORS.INVALID_REQUEST,
+      message: 'serverId query does not match targetServerId',
+    };
+  }
+
+  if (spec.explicitTargetId) {
+    const res = await resolveCollabServerAccess(db, spec.explicitTargetId, actingUserId, now);
+    if (!res.ok) return res;
+    const server = res.access.server;
+    if (
+      spec.targetNameOrRef
+      && spec.targetNameOrRef !== server.id
+      && spec.targetNameOrRef.trim().toLowerCase() !== server.name.trim().toLowerCase()
+    ) {
+      return {
+        ok: false,
+        status: 400,
+        error: COLLAB_ERRORS.INVALID_REQUEST,
+        message: 'targetServer does not match targetServerId',
+      };
+    }
+    return { ok: true, access: res.access, server };
+  }
+
+  if (spec.targetNameOrRef) {
+    const needle = spec.targetNameOrRef.trim();
+    const byId = await db.queryOne<CollabServerRow>(
+      'SELECT id, user_id, name, node_role, revoked_at, status, last_heartbeat_at FROM servers WHERE id = $1 LIMIT 1',
+      [needle],
+    );
+    if (byId) {
+      if (spec.stickyQueryServerId && spec.stickyQueryServerId !== byId.id && spec.stickyQueryServerId !== sourceServerId) {
+        return {
+          ok: false,
+          status: 400,
+          error: COLLAB_ERRORS.INVALID_REQUEST,
+          message: 'serverId query does not match resolved target server',
+        };
+      }
+      const res = await resolveCollabServerAccess(db, byId.id, actingUserId, now);
+      if (!res.ok) return res;
+      return { ok: true, access: res.access, server: res.access.server };
+    }
+
+    const authorizedAll = await listAuthorizedCollabServersForUser(db, actingUserId, null, now);
+    const matches = authorizedAll.filter((entry) => entry.server.name.trim().toLowerCase() === needle.toLowerCase());
+    if (matches.length > 1) {
+      return {
+        ok: false,
+        status: 409,
+        error: COLLAB_ERRORS.TARGET_AMBIGUOUS,
+        message: `Multiple authorized servers named "${needle}"; specify exact targetServerId`,
+      };
+    }
+    if (matches.length === 1) {
+      const only = matches[0]!;
+      if (spec.stickyQueryServerId && spec.stickyQueryServerId !== only.server.id && spec.stickyQueryServerId !== sourceServerId) {
+        return {
+          ok: false,
+          status: 400,
+          error: COLLAB_ERRORS.INVALID_REQUEST,
+          message: 'serverId query does not match resolved target server',
+        };
+      }
+      return { ok: true, access: only, server: only.server };
+    }
+  }
+
+  return resolveCollabTargetServerInput(db, actingUserId, sourceServerId, spec, now);
+}
+
+async function dbQueryOneServerRow(db: Database, serverId: string): Promise<CollabServerRow | null> {
+  return db.queryOne<CollabServerRow>(
+    'SELECT id, user_id, name, node_role, revoked_at, status, last_heartbeat_at FROM servers WHERE id = $1 LIMIT 1',
+    [serverId],
+  );
+}
+
+async function resolveSessionRenameTargetServer(
+  db: Database,
+  actingUserId: string,
+  sourceServerId: string,
+  targetSessionName: string,
+  spec: ResolvedTargetSpec,
+  now = Date.now(),
+): Promise<
+  | { ok: true; server: CollabServerRow; sessionKind: 'main' | 'sub'; subId?: string }
+  | { ok: false; status: 400 | 403 | 404 | 409; error: string; message: string }
+> {
+  if (spec.stickyQueryServerId && spec.explicitTargetId && spec.stickyQueryServerId !== spec.explicitTargetId) {
+    return { ok: false, status: 400, error: COLLAB_ERRORS.INVALID_REQUEST, message: 'serverId query does not match targetServerId' };
+  }
+
+  const checkCandidate = async (
+    server: CollabServerRow,
+  ): Promise<
+    | { ok: true; server: CollabServerRow; sessionKind: 'main' | 'sub'; subId?: string }
+    | { ok: false; status: 400 | 403 | 404; error: string; message: string }
+  > => {
+    if (server.revoked_at != null) {
+      return { ok: false, status: 404, error: COLLAB_ERRORS.TARGET_NOT_FOUND, message: 'Target server not found' };
+    }
+    if (server.node_role === NODE_ROLE.CONTROLLED) {
+      return { ok: false, status: 403, error: COLLAB_ERRORS.CONTROLLED_BLOCKED, message: 'Cannot rename sessions on a controlled node' };
+    }
+    const authz = await authorizeSessionRenameOnTarget(db, server.id, actingUserId, targetSessionName, now);
+    if (!authz.ok) return authz;
+    return { ok: true, server, sessionKind: authz.sessionKind, subId: authz.subId };
+  };
+
+  if (spec.explicitTargetId) {
+    const server = await db.queryOne<CollabServerRow>(
+      'SELECT id, user_id, name, node_role, revoked_at, status, last_heartbeat_at FROM servers WHERE id = $1 LIMIT 1',
+      [spec.explicitTargetId],
+    );
+    if (!server || server.revoked_at != null) {
+      return { ok: false, status: 404, error: COLLAB_ERRORS.TARGET_NOT_FOUND, message: 'Target server not found' };
+    }
+    if (
+      spec.targetNameOrRef
+      && spec.targetNameOrRef !== server.id
+      && spec.targetNameOrRef.trim().toLowerCase() !== server.name.trim().toLowerCase()
+    ) {
+      return { ok: false, status: 400, error: COLLAB_ERRORS.INVALID_REQUEST, message: 'targetServer does not match targetServerId' };
+    }
+    return checkCandidate(server);
+  }
+
+  if (!spec.targetNameOrRef) {
+    return { ok: false, status: 400, error: COLLAB_ERRORS.INVALID_REQUEST, message: 'targetServer or targetServerId is required' };
+  }
+
+  const needle = spec.targetNameOrRef.trim();
+  const byId = await db.queryOne<CollabServerRow>(
+    'SELECT id, user_id, name, node_role, revoked_at, status, last_heartbeat_at FROM servers WHERE id = $1 LIMIT 1',
+    [needle],
+  );
+  if (byId) {
+    if (spec.stickyQueryServerId && spec.stickyQueryServerId !== byId.id && spec.stickyQueryServerId !== sourceServerId) {
+      return { ok: false, status: 400, error: COLLAB_ERRORS.INVALID_REQUEST, message: 'serverId query does not match resolved target server' };
+    }
+    return checkCandidate(byId);
+  }
+
+  const namedRows = await db.query<CollabServerRow>(
+    `SELECT id, user_id, name, node_role, revoked_at, status, last_heartbeat_at
+       FROM servers
+      WHERE revoked_at IS NULL
+        AND LOWER(name) = LOWER($1)`,
+    [needle],
+  );
+  const authorizedMatches: Array<{ server: CollabServerRow; sessionKind: 'main' | 'sub'; subId?: string }> = [];
+  let sawControlled = false;
+  let sawForbidden = false;
+  let sawNotFoundSession = false;
+  for (const row of namedRows) {
+    const res = await checkCandidate(row);
+    if (res.ok) {
+      authorizedMatches.push({ server: res.server, sessionKind: res.sessionKind, subId: res.subId });
+    } else if (res.error === COLLAB_ERRORS.CONTROLLED_BLOCKED) {
+      sawControlled = true;
+    } else if (res.status === 403) {
+      sawForbidden = true;
+    } else if (res.status === 404 && res.error === COLLAB_ERRORS.SESSION_NOT_FOUND) {
+      sawNotFoundSession = true;
+    }
+  }
+  if (authorizedMatches.length > 1) {
+    return {
+      ok: false,
+      status: 409,
+      error: COLLAB_ERRORS.TARGET_AMBIGUOUS,
+      message: `Multiple authorized servers named "${needle}"; specify exact targetServerId`,
+    };
+  }
+  if (authorizedMatches.length === 1) {
+    const only = authorizedMatches[0]!;
+    if (spec.stickyQueryServerId && spec.stickyQueryServerId !== only.server.id && spec.stickyQueryServerId !== sourceServerId) {
+      return { ok: false, status: 400, error: COLLAB_ERRORS.INVALID_REQUEST, message: 'serverId query does not match resolved target server' };
+    }
+    return { ok: true, ...only };
+  }
+  if (sawControlled) {
+    return { ok: false, status: 403, error: COLLAB_ERRORS.CONTROLLED_BLOCKED, message: 'Cannot rename sessions on a controlled node' };
+  }
+  if (sawNotFoundSession) {
+    return { ok: false, status: 404, error: COLLAB_ERRORS.SESSION_NOT_FOUND, message: `Session "${targetSessionName}" not found` };
+  }
+  if (sawForbidden) {
+    return { ok: false, status: 403, error: COLLAB_ERRORS.PARTICIPANT_FORBIDDEN, message: 'Insufficient permission to rename target session' };
+  }
+  return { ok: false, status: 404, error: COLLAB_ERRORS.TARGET_NOT_FOUND, message: `Target server "${needle}" not found` };
+}
+
+async function authorizeSessionCreateOnTarget(
+  db: Database,
+  targetAccess: CollabAuthorizedServerAccess,
+  actingUserId: string,
+  now = Date.now(),
+): Promise<{ ok: true } | { ok: false; status: 403; error: CollabErrorCode; message: string }> {
+  if (targetAccess.server.node_role === NODE_ROLE.CONTROLLED) {
+    return {
+      ok: false,
+      status: 403,
+      error: COLLAB_ERRORS.CONTROLLED_BLOCKED,
+      message: 'Cannot create agent sessions on a controlled node',
+    };
+  }
+  if (targetAccess.scope !== 'full') {
+    return {
+      ok: false,
+      status: 403,
+      error: COLLAB_ERRORS.PARTICIPANT_FORBIDDEN,
+      message: 'Creating a main session requires owner, admin, or whole-server participant access',
+    };
+  }
+  if (targetAccess.accessKind === 'owner') {
+    return { ok: true };
+  }
+  if (targetAccess.accessKind === 'server_member') {
+    const role = await resolveServerMembershipRole(db, targetAccess.server.id, actingUserId);
+    if (role === 'owner' || role === 'admin') {
+      return { ok: true };
+    }
+    return {
+      ok: false,
+      status: 403,
+      error: COLLAB_ERRORS.PARTICIPANT_FORBIDDEN,
+      message: 'Creating a main session requires admin or owner server role',
+    };
+  }
+  if (targetAccess.accessKind === 'server_share') {
+    const coverage = await resolveEffectiveShareCoverage(db, {
+      userId: actingUserId,
+      target: { kind: 'server', serverId: targetAccess.server.id },
+      now,
+    });
+    if (coverage && coverage.effectiveRole === 'participant') {
+      return { ok: true };
+    }
+    return {
+      ok: false,
+      status: 403,
+      error: COLLAB_ERRORS.PARTICIPANT_FORBIDDEN,
+      message: 'Whole-server participant access is required to create a main session',
+    };
+  }
+  return {
+    ok: false,
+    status: 403,
+    error: COLLAB_ERRORS.PARTICIPANT_FORBIDDEN,
+    message: 'Insufficient permission to create a main session on target server',
+  };
+}
+
+async function authorizeSessionRenameOnTarget(
+  db: Database,
+  targetServerId: string,
+  actingUserId: string,
+  targetSessionName: string,
+  now = Date.now(),
+): Promise<
+  | { ok: true; sessionKind: 'main' | 'sub'; subId?: string }
+  | { ok: false; status: 400 | 403 | 404; error: string; message: string }
+> {
+  const shareTarget = shareTargetFromSessionName(targetServerId, targetSessionName);
+  if (!shareTarget || shareTarget.kind === 'server') {
+    return { ok: false, status: 400, error: SESSION_RENAME_ERROR.INVALID_REQUEST, message: 'Invalid session name' };
+  }
+  const shareAccess = await resolveHttpShareAccessForCoveredSession(db, {
+    serverId: targetServerId,
+    userId: actingUserId,
+    target: shareTarget,
+    now,
+  });
+  if (shareAccess.actor.kind === 'none') {
+    return { ok: false, status: 403, error: COLLAB_ERRORS.PARTICIPANT_FORBIDDEN, message: 'Insufficient permission to rename target session' };
+  }
+  if (shareAccess.actor.kind === 'server-member') {
+    if (shareAccess.membership !== 'owner' && shareAccess.membership !== 'admin') {
+      return { ok: false, status: 403, error: COLLAB_ERRORS.PARTICIPANT_FORBIDDEN, message: 'Renaming a session requires owner, admin, or participant access' };
+    }
+  } else if (shareAccess.actor.kind === 'share' && shareAccess.actor.effectiveActorRole !== 'participant') {
+    return { ok: false, status: 403, error: COLLAB_ERRORS.PARTICIPANT_FORBIDDEN, message: 'Viewer access cannot rename sessions' };
+  }
+
+  if (isSubSessionName(targetSessionName)) {
+    const subId = targetSessionName.slice(SUBSESSION_NAME_PREFIX.length);
+    const subRow = await getSubSessionById(db, subId, targetServerId);
+    if (!subRow || subRow.closed_at != null) {
+      return { ok: false, status: 404, error: COLLAB_ERRORS.SESSION_NOT_FOUND, message: `Sub-session "${targetSessionName}" not found` };
+    }
+    return { ok: true, sessionKind: 'sub', subId };
+  }
+  const mainRow = await getDbSessionByName(db, targetServerId, targetSessionName);
+  if (!mainRow || mainRow.state === 'stopped') {
+    return { ok: false, status: 404, error: COLLAB_ERRORS.SESSION_NOT_FOUND, message: `Session "${targetSessionName}" not found` };
+  }
+  return { ok: true, sessionKind: 'main' };
+}
+
+collabRoutes.post(SESSION_CONTROL_COLLAB_PATHS.RENAME, async (c) => {
+  const authResult = await authenticateDaemonServer(c, null);
+  if (!authResult.ok) return daemonAuthFailure(c, authResult);
+  const { serverId, userId } = authResult.auth;
+
+  let body: Record<string, unknown>;
+  try {
+    body = await c.req.json() as Record<string, unknown>;
+  } catch {
+    return c.json({ error: COLLAB_ERRORS.INVALID_REQUEST, message: 'Invalid JSON body' }, 400);
+  }
+
+  const now = Date.now();
+  const authorityToken = c.req.header(SHARED_MACHINE_AUTHORITY_HEADER)
+    ?? (typeof body[SHARED_MACHINE_AUTHORITY_FIELD] === 'string' ? body[SHARED_MACHINE_AUTHORITY_FIELD] : undefined);
+  const caller = await resolveCollabCallerContext(c.env.DB, {
+    sourceServerId: serverId,
+    authUserId: userId,
+    authorityToken,
+    signingKey: c.env.JWT_SIGNING_KEY,
+    now,
+  });
+  if (!caller.ok) {
+    return respondCollabCallerFailure(c, caller);
+  }
+  const { actingUserId } = caller;
+
+  const callerSessionName = typeof body.callerSessionName === 'string' ? body.callerSessionName.trim() : '';
+  const rawTargetSession = typeof body.targetSession === 'string' ? body.targetSession.trim() : '';
+  const explicitTargetId = typeof body.targetServerId === 'string' && body.targetServerId.trim()
+    ? body.targetServerId.trim()
+    : null;
+  const targetNameOrRef = typeof body.targetServer === 'string' && body.targetServer.trim()
+    ? body.targetServer.trim()
+    : null;
+  // Sub-session callers may only rename themselves on their own machine (resolved below);
+  // block explicit remote canonical ID immediately before lookup.
+  if (isSubSessionName(callerSessionName) && explicitTargetId && explicitTargetId !== serverId) {
+    return c.json({ error: SESSION_RENAME_ERROR.SCOPE_FORBIDDEN, message: 'Sub-sessions may not rename sessions via cross-server API' }, 403);
+  }
+
+  const targetSession = rawTargetSession || (isSubSessionName(callerSessionName) ? callerSessionName : '');
+  if (!targetSession || targetSession.length > COLLAB_LIMITS.MAX_SESSION_CHARS) {
+    return c.json({ error: SESSION_RENAME_ERROR.INVALID_REQUEST, message: 'targetSession is required' }, 400);
+  }
+  if (!('label' in body)) {
+    return c.json({ error: SESSION_RENAME_ERROR.INVALID_REQUEST, message: 'label is required' }, 400);
+  }
+  const normalizedLabel = normalizeSessionLabelInput(body.label);
+  if (!normalizedLabel.ok) {
+    return c.json({ error: SESSION_RENAME_ERROR.INVALID_REQUEST, message: normalizedLabel.error }, 400);
+  }
+
+  const queryServerId = parseQueryString(c.req.query('serverId'), COLLAB_LIMITS.MAX_SERVER_CHARS);
+  const targetResult = await resolveSessionRenameTargetServer(
+    c.env.DB,
+    actingUserId,
+    serverId,
+    targetSession,
+    { explicitTargetId, targetNameOrRef, stickyQueryServerId: queryServerId },
+    now,
+  );
+  if (!targetResult.ok) {
+    return c.json({ error: targetResult.error, message: targetResult.message }, targetResult.status);
+  }
+  const targetServer = targetResult.server;
+  const isSameServer = targetServer.id === serverId;
+  if (isSubSessionName(callerSessionName) && !isSameServer) {
+    return c.json({ error: SESSION_RENAME_ERROR.SCOPE_FORBIDDEN, message: 'Sub-sessions may not rename sessions on remote servers' }, 403);
+  }
+
+  // One shared deadline spans prepare + authz recheck + commit (always strictly less than client timeout).
+  const deadlineAt = now + SESSION_RENAME_RPC_TIMEOUT_MS;
+  const bridge = getBridgeForPod(targetServer.id);
+  const invokeRenamePhase = async (
+    phase: 'prepare' | 'commit',
+    labelVersion?: SessionLabelVersion,
+    expectedSessionInstanceId?: string | null,
+  ): Promise<{ reply: Record<string, unknown> } | { error: string }> => {
+    const remainingMs = deadlineAt - Date.now();
+    if (remainingMs <= 0) return { error: 'timeout' };
+    if (bridge.isDaemonConnected()) {
+      const res = await executeLocalSessionRenameRpc(
+        targetServer.id,
+        {
+          targetSession,
+          label: normalizedLabel.label,
+          phase,
+          ...(labelVersion ? { labelVersion } : {}),
+          ...(phase === 'commit' ? { expectedSessionInstanceId: expectedSessionInstanceId ?? null } : {}),
+          ...(isSameServer && callerSessionName ? { callerSessionName, enforceLocalCallerAuth: true } : {}),
+        },
+        remainingMs,
+      );
+      if ('error' in res || phase !== 'commit' || res.reply.ok !== true) {
+        if (phase === 'commit' && 'error' in res) {
+          bridge.sendSessionRenameFinalize({ targetSession, labelVersion, committed: false });
+        }
+        return res;
+      }
+      if (Date.now() >= deadlineAt) {
+        bridge.sendSessionRenameFinalize({ targetSession, labelVersion, committed: false });
+        return { error: 'timeout' };
+      }
+      const commitReply = res.reply as SessionRenameResult & { ok: true };
+      const commitLabel = commitReply.label !== undefined ? commitReply.label : normalizedLabel.label;
+      const commitVersion = commitReply.labelVersion ?? labelVersion;
+      const hasInstanceId = 'sessionInstanceId' in commitReply || expectedSessionInstanceId !== undefined;
+      const commitInstanceId = 'sessionInstanceId' in commitReply
+        ? (commitReply.sessionInstanceId ?? null)
+        : (expectedSessionInstanceId ?? null);
+      let commitRes: Awaited<ReturnType<typeof bridge.applyConfirmedSessionLabel>>;
+      try {
+        commitRes = await bridge.applyConfirmedSessionLabel(c.env.DB, {
+          sessionName: targetSession,
+          sessionKind: commitReply.sessionKind,
+          subId: targetSession.startsWith(SUBSESSION_NAME_PREFIX) ? targetSession.slice(SUBSESSION_NAME_PREFIX.length) : undefined,
+          label: commitLabel,
+          labelVersion: commitVersion,
+          ...(hasInstanceId ? { sessionInstanceId: commitInstanceId } : {}),
+          transactional: true,
+          beforeWrite: async () => Date.now() < deadlineAt,
+        });
+      } catch (err) {
+        bridge.sendSessionRenameFinalize({ targetSession, labelVersion: commitVersion, ...(hasInstanceId ? { sessionInstanceId: commitInstanceId } : {}), committed: false });
+        throw err;
+      }
+      if (commitRes.aborted) {
+        bridge.sendSessionRenameFinalize({ targetSession, labelVersion: commitVersion, ...(hasInstanceId ? { sessionInstanceId: commitInstanceId } : {}), committed: false });
+        return { error: 'timeout' };
+      }
+      if (commitRes.conflict) {
+        bridge.sendSessionRenameFinalize({ targetSession, labelVersion: commitVersion, ...(hasInstanceId ? { sessionInstanceId: commitInstanceId } : {}), committed: false });
+        return {
+          reply: {
+            ok: false,
+            error: SESSION_RENAME_ERROR.CONFLICT,
+            message: 'Rename conflicted with a newer or different label at the same version',
+            ...commitRes,
+          },
+        };
+      }
+      if (commitRes.notFound) {
+        bridge.sendSessionRenameFinalize({ targetSession, labelVersion: commitVersion, ...(hasInstanceId ? { sessionInstanceId: commitInstanceId } : {}), committed: false });
+        return {
+          reply: {
+            ok: false,
+            error: SESSION_RENAME_ERROR.SESSION_NOT_FOUND,
+            message: `Session not found: ${targetSession}`,
+            ...commitRes,
+          },
+        };
+      }
+      bridge.sendSessionRenameFinalize({
+        targetSession,
+        label: commitLabel,
+        labelVersion: commitVersion,
+        ...(hasInstanceId ? { sessionInstanceId: commitInstanceId } : {}),
+        committed: true,
+      });
+      return { reply: { ...res.reply, ...commitRes } };
+    }
+    const online = await resolveServerOnline(targetServer, Date.now());
+    if (!online) return { error: 'offline' };
+    const postOnlineRemaining = deadlineAt - Date.now();
+    if (postOnlineRemaining <= 0) return { error: 'timeout' };
+    const forwarded = await executeCrossPodCollabRpc<CrossPodSessionControlRpcPayload>(c.env.DB, targetServer.id, {
+      kind: 'session_rename',
+      targetSession,
+      label: normalizedLabel.label,
+      phase,
+      ...(labelVersion ? { labelVersion } : {}),
+      ...(phase === 'commit' ? { expectedSessionInstanceId: expectedSessionInstanceId ?? null } : {}),
+      ...(isSameServer && callerSessionName ? { callerSessionName, enforceLocalCallerAuth: true } : {}),
+      timeoutMs: postOnlineRemaining,
+    });
+    if (!forwarded.available) return { error: 'offline' };
+    if (!forwarded.completed) return { error: 'timeout' };
+    return forwarded.payload.ok ? { reply: forwarded.payload.reply } : { error: forwarded.payload.error };
+  };
+
+  // Phase 1: prepare on target daemon (validates + mints monotonic labelVersion; does NOT mutate SQLite or Server DB).
+  const rpcRes = await invokeRenamePhase('prepare');
+  if ('error' in rpcRes) {
+    if (rpcRes.error === 'timeout') {
+      return c.json({ error: COLLAB_ERRORS.TIMEOUT, message: `Timed out renaming session on "${targetServer.name}"` }, 504);
+    }
+    getCollabPodRuntime().rebalancer.requestDaemonRebalance(targetServer.id, c.env.DB);
+    return c.json({ error: COLLAB_ERRORS.TARGET_OFFLINE, message: `Target server "${targetServer.name}" is unavailable` }, 503);
+  }
+  const reply = rpcRes.reply as SessionRenameResult;
+  if (!reply.ok) {
+    const status = reply.error === SESSION_RENAME_ERROR.SESSION_NOT_FOUND
+      ? 404
+      : reply.error === SESSION_RENAME_ERROR.SCOPE_FORBIDDEN
+        ? 403
+        : reply.error === SESSION_RENAME_ERROR.CONFLICT
+          ? 409
+          : 400;
+    return c.json({ ok: false, error: reply.error, message: reply.message }, status);
+  }
+
+  // Post-RPC authority & exact-session access recheck before committing daemon SQLite, Server DB, or broadcasting.
+  const recheckNow = Date.now();
+  if (recheckNow >= deadlineAt) {
+    return c.json({ error: COLLAB_ERRORS.TIMEOUT, message: `Timed out renaming session on "${targetServer.name}"` }, 504);
+  }
+  const callerRecheck = await resolveCollabCallerContext(c.env.DB, {
+    sourceServerId: serverId,
+    authUserId: userId,
+    authorityToken,
+    signingKey: c.env.JWT_SIGNING_KEY,
+    now: recheckNow,
+  });
+  if (!callerRecheck.ok) return respondCollabCallerFailure(c, callerRecheck);
+  const serverRecheck = await dbQueryOneServerRow(c.env.DB, targetServer.id);
+  if (!serverRecheck || serverRecheck.revoked_at != null) {
+    return c.json({ error: COLLAB_ERRORS.TARGET_NOT_FOUND, message: 'Target server not found' }, 404);
+  }
+  if (serverRecheck.node_role === NODE_ROLE.CONTROLLED) {
+    return c.json({ error: COLLAB_ERRORS.CONTROLLED_BLOCKED, message: 'Cannot rename sessions on a controlled node' }, 403);
+  }
+  const authzRecheck = await authorizeSessionRenameOnTarget(c.env.DB, targetServer.id, callerRecheck.actingUserId, targetSession, recheckNow);
+  if (!authzRecheck.ok) {
+    return c.json({ error: authzRecheck.error, message: authzRecheck.message }, authzRecheck.status);
+  }
+
+  // Phase 2: commit through the owning pod's session_rename handler (SQLite + serialized version-checked DB + targeted broadcast).
+  const commitRes = await invokeRenamePhase('commit', reply.labelVersion, reply.sessionInstanceId ?? null);
+  if ('error' in commitRes) {
+    if (commitRes.error === 'timeout') {
+      return c.json({ error: COLLAB_ERRORS.TIMEOUT, message: `Timed out committing session rename on "${targetServer.name}"` }, 504);
+    }
+    return c.json({ error: COLLAB_ERRORS.TARGET_OFFLINE, message: `Failed to commit session rename on "${targetServer.name}"` }, 503);
+  }
+  const commitReply = commitRes.reply as SessionRenameResult & { applied?: boolean; stale?: boolean; conflict?: boolean };
+  if (!commitReply.ok) {
+    const status = commitReply.error === SESSION_RENAME_ERROR.SESSION_NOT_FOUND
+      ? 404
+      : commitReply.error === SESSION_RENAME_ERROR.SCOPE_FORBIDDEN
+        ? 403
+        : commitReply.error === SESSION_RENAME_ERROR.CONFLICT
+          ? 409
+          : 400;
+    return c.json({ ok: false, error: commitReply.error, message: commitReply.message }, status);
+  }
+
+  const committedLabel = commitReply.label !== undefined ? commitReply.label : normalizedLabel.label;
+  return c.json({
+    ok: true,
+    targetServerId: targetServer.id,
+    targetServerName: targetServer.name,
+    sessionName: commitReply.sessionName || targetSession,
+    sessionKind: commitReply.sessionKind || authzRecheck.sessionKind,
+    label: committedLabel,
+  });
+});
+
+collabRoutes.post(SESSION_CONTROL_COLLAB_PATHS.CREATE, async (c) => {
+  const authResult = await authenticateDaemonServer(c, null);
+  if (!authResult.ok) return daemonAuthFailure(c, authResult);
+  const { serverId, userId } = authResult.auth;
+
+  let body: Record<string, unknown>;
+  try {
+    body = await c.req.json() as Record<string, unknown>;
+  } catch {
+    return c.json({ error: COLLAB_ERRORS.INVALID_REQUEST, message: 'Invalid JSON body' }, 400);
+  }
+
+  const now = Date.now();
+  const authorityToken = c.req.header(SHARED_MACHINE_AUTHORITY_HEADER)
+    ?? (typeof body[SHARED_MACHINE_AUTHORITY_FIELD] === 'string' ? body[SHARED_MACHINE_AUTHORITY_FIELD] : undefined);
+  const caller = await resolveCollabCallerContext(c.env.DB, {
+    sourceServerId: serverId,
+    authUserId: userId,
+    authorityToken,
+    signingKey: c.env.JWT_SIGNING_KEY,
+    now,
+  });
+  if (!caller.ok) {
+    return respondCollabCallerFailure(c, caller);
+  }
+  const { actingUserId } = caller;
+
+  const callerSessionName = typeof body.callerSessionName === 'string' ? body.callerSessionName.trim() : '';
+  if (isSubSessionName(callerSessionName)) {
+    return c.json({ error: SESSION_CREATE_ERROR.SCOPE_FORBIDDEN, message: 'Only main (Brain) sessions may create new main sessions' }, 403);
+  }
+
+  const rawProject = typeof body.project === 'string' ? body.project.trim() : '';
+  if (!rawProject || rawProject.length > COLLAB_LIMITS.MAX_PROJECT_CHARS) {
+    return c.json({ error: SESSION_CREATE_ERROR.INVALID_REQUEST, message: 'project is required' }, 400);
+  }
+  const projectDir = typeof body.dir === 'string' ? body.dir : '';
+  if (body.dir !== undefined && (typeof body.dir !== 'string' || projectDir.includes('\0'))) {
+    return c.json({ error: SESSION_CREATE_ERROR.INVALID_REQUEST, message: 'dir must be a valid path string' }, 400);
+  }
+  const sanitizedProject = sanitizeProjectName(rawProject);
+  const expectedSessionName = `deck_${sanitizedProject}_brain`;
+  if (isKnownTestSessionLike({ name: expectedSessionName, projectName: rawProject, projectDir })) {
+    return c.json({ error: SESSION_CREATE_ERROR.TEST_SESSION_BLOCKED, message: 'Refusing to create known test session pattern' }, 400);
+  }
+  const agentType = typeof body.agentType === 'string' && body.agentType.trim() ? body.agentType.trim() : undefined;
+  if (agentType && !isSessionAgentType(agentType)) {
+    return c.json({ error: SESSION_CREATE_ERROR.UNSUPPORTED_AGENT_TYPE, message: unsupportedAgentTypeError(agentType).message }, 400);
+  }
+  let label: string | null | undefined;
+  if ('label' in body && body.label !== undefined) {
+    const normalized = normalizeSessionLabelInput(body.label);
+    if (!normalized.ok) {
+      return c.json({ error: SESSION_CREATE_ERROR.INVALID_REQUEST, message: normalized.error }, 400);
+    }
+    label = normalized.label;
+  }
+
+  const queryServerId = parseQueryString(c.req.query('serverId'), COLLAB_LIMITS.MAX_SERVER_CHARS);
+  const explicitTargetId = typeof body.targetServerId === 'string' && body.targetServerId.trim()
+    ? body.targetServerId.trim()
+    : null;
+  const targetNameOrRef = typeof body.targetServer === 'string' && body.targetServer.trim()
+    ? body.targetServer.trim()
+    : null;
+  const targetResult = await resolveSessionControlTargetServer(
+    c.env.DB,
+    actingUserId,
+    serverId,
+    { explicitTargetId, targetNameOrRef, stickyQueryServerId: queryServerId },
+    now,
+  );
+  if (!targetResult.ok) {
+    return c.json({ error: targetResult.error, message: targetResult.message }, targetResult.status);
+  }
+  const targetServer = targetResult.server;
+
+  const createAuthz = await authorizeSessionCreateOnTarget(c.env.DB, targetResult.access, actingUserId, now);
+  if (!createAuthz.ok) {
+    return c.json({ error: createAuthz.error, message: createAuthz.message }, createAuthz.status);
+  }
+
+  const rpcParams = {
+    project: rawProject,
+    ...(body.dir !== undefined ? { dir: projectDir } : {}),
+    ...(agentType ? { agentType } : {}),
+    ...(label !== undefined ? { label } : {}),
+    ...(typeof body.model === 'string' && body.model.trim() ? { model: body.model.trim() } : {}),
+    ...(typeof body.effort === 'string' && body.effort.trim() ? { effort: body.effort.trim() } : {}),
+  };
+
+  const timeoutMs = SESSION_CREATE_RPC_TIMEOUT_MS;
+  const bridge = getBridgeForPod(targetServer.id);
+  let rpcRes: { reply: Record<string, unknown> } | { error: string };
+  if (bridge.isDaemonConnected()) {
+    rpcRes = await executeLocalSessionCreateRpc(targetServer.id, rpcParams, timeoutMs);
+  } else {
+    const online = await resolveServerOnline(targetServer, now);
+    let forwardedRes: { reply: Record<string, unknown> } | { error: string } | null = null;
+    if (online) {
+      const forwarded = await executeCrossPodCollabRpc<CrossPodSessionControlRpcPayload>(c.env.DB, targetServer.id, {
+        kind: 'session_create',
+        ...rpcParams,
+        timeoutMs,
+      });
+      if (forwarded.available) {
+        forwardedRes = forwarded.completed
+          ? (forwarded.payload.ok ? { reply: forwarded.payload.reply } : { error: forwarded.payload.error })
+          : { error: 'timeout' };
+      }
+    }
+    if (!forwardedRes) {
+      getCollabPodRuntime().rebalancer.requestDaemonRebalance(targetServer.id, c.env.DB);
+      return c.json({ error: COLLAB_ERRORS.TARGET_OFFLINE, message: `Target server "${targetServer.name}" is offline` }, 503);
+    }
+    rpcRes = forwardedRes;
+  }
+
+  if ('error' in rpcRes) {
+    if (rpcRes.error === 'timeout') {
+      return c.json({ error: COLLAB_ERRORS.TIMEOUT, message: `Timed out creating session on "${targetServer.name}"` }, 504);
+    }
+    return c.json({ error: COLLAB_ERRORS.TARGET_OFFLINE, message: `Target server "${targetServer.name}" is unavailable` }, 503);
+  }
+  const reply = rpcRes.reply as SessionCreateResult;
+  if (!reply.ok) {
+    const status = reply.error === SESSION_CREATE_ERROR.SCOPE_FORBIDDEN
+      ? 403
+      : reply.error === SESSION_CREATE_ERROR.DUPLICATE_ACTIVE_SESSION
+        ? 409
+        : 400;
+    return c.json({ ok: false, error: reply.error, message: reply.message }, status);
+  }
+
+  // Post-RPC authority recheck.
+  const recheckNow = Date.now();
+  const callerRecheck = await resolveCollabCallerContext(c.env.DB, {
+    sourceServerId: serverId,
+    authUserId: userId,
+    authorityToken,
+    signingKey: c.env.JWT_SIGNING_KEY,
+    now: recheckNow,
+  });
+  if (!callerRecheck.ok) return respondCollabCallerFailure(c, callerRecheck);
+  const targetRecheck = await resolveCollabServerAccess(c.env.DB, targetServer.id, callerRecheck.actingUserId, recheckNow);
+  if (!targetRecheck.ok) {
+    return c.json({ error: targetRecheck.error, message: targetRecheck.message }, targetRecheck.status);
+  }
+  const createAuthzRecheck = await authorizeSessionCreateOnTarget(c.env.DB, targetRecheck.access, callerRecheck.actingUserId, recheckNow);
+  if (!createAuthzRecheck.ok) {
+    return c.json({ error: createAuthzRecheck.error, message: createAuthzRecheck.message }, createAuthzRecheck.status);
+  }
+
+  return c.json({
+    ok: true,
+    targetServerId: targetServer.id,
+    targetServerName: targetServer.name,
+    sessionName: reply.sessionName,
+    projectName: reply.projectName,
+    projectDir: reply.projectDir,
+    agentType: reply.agentType,
+    label: reply.label ?? null,
+    model: reply.model ?? null,
+    effort: reply.effort ?? null,
+  });
+});
+
 export function ensureCollabRuntimeHooksRegistered(): void {
   if (collabHooksRegistered) return;
   collabHooksRegistered = true;
