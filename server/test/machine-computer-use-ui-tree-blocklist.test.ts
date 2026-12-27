@@ -92,7 +92,19 @@ import { deliverSupervisionDefaultsPushLocally } from '../src/util/supervision-d
 
 function makePrefsDb(prefs: Map<string, string>, options?: { withTransaction?: boolean; locks?: string[] }): Database {
   const db: Record<string, unknown> = {
-    query: vi.fn(async () => []),
+    query: vi.fn(async (sql: string, params: unknown[]) => {
+      if (sql.includes('FROM user_preferences') && sql.includes('key IN')) {
+        const userId = String(params[0]);
+        const out: Array<{ key: string; value: string }> = [];
+        for (const rawKey of params.slice(1)) {
+          const key = String(rawKey);
+          const val = prefs.get(`${userId}:${key}`);
+          if (val !== undefined) out.push({ key, value: val });
+        }
+        return out;
+      }
+      return [];
+    }),
     queryOne: vi.fn(async (sql: string, params: unknown[]) => {
       if (sql.includes('pg_advisory_xact_lock')) {
         options?.locks?.push(String(params[0]));
@@ -109,6 +121,9 @@ function makePrefsDb(prefs: Map<string, string>, options?: { withTransaction?: b
       if (sql.includes('INSERT INTO user_preferences')) {
         const key = `${String(params[0])}:${String(params[1])}`;
         prefs.set(key, String(params[2]));
+      } else if (sql.includes('DELETE FROM user_preferences')) {
+        const key = `${String(params[0])}:${String(params[1])}`;
+        prefs.delete(key);
       }
       return { changes: 1 };
     }),
@@ -313,9 +328,13 @@ describe('machine computer use UI-tree blocklist routes', () => {
     });
     expect(JSON.parse(prefs.get(`u1:${COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY}`)!)).toEqual({ version: 1, apps: [] });
 
-    // GET reflects empty list and revision
+    // GET reflects empty list and revision using a SINGLE SQL snapshot query (no torn read)
+    (db.query as ReturnType<typeof vi.fn>).mockClear();
+    (db.queryOne as ReturnType<typeof vi.fn>).mockClear();
     const rGetEmpty = await app.request('/ui-tree-blocklist');
     expect(await rGetEmpty.json()).toEqual({ ok: true, apps: [], defaults: ['WeChat'], revision: 3 });
+    expect((db.query as ReturnType<typeof vi.fn>).mock.calls.filter(([sql]) => String(sql).includes('FROM user_preferences'))).toHaveLength(1);
+    expect((db.queryOne as ReturnType<typeof vi.fn>).mock.calls.filter(([sql]) => String(sql).includes('FROM user_preferences'))).toHaveLength(0);
 
     // User JWT resets back to ['WeChat']
     mockResolveAuth.mockResolvedValue({ userId: 'u1' });
@@ -395,6 +414,30 @@ describe('machine computer use UI-tree blocklist routes', () => {
     const mcpGet = await prefApp.request('/ui-tree-blocklist');
     expect(await mcpGet.json()).toEqual({ ok: true, apps: ['Discord', 'Signal'], defaults: ['WeChat'], revision: 5 });
 
+    // DELETE /api/preferences/:key advances revision, resets browsers to default ['WeChat'], and matches GET snapshot
+    mockBroadcastToUserBrowsers.mockClear();
+    mockPublishSupervisionDefaultsPush.mockClear();
+    const webDelete = await prefApp.request(`/api/preferences/${COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY}`, {
+      method: 'DELETE',
+    });
+    expect(webDelete.status).toBe(200);
+    expect(await webDelete.json()).toEqual({ ok: true, revision: 6 });
+    expect(prefs.has(`u1:${COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY}`)).toBe(false);
+    expect(mockBroadcastToUserBrowsers).toHaveBeenLastCalledWith('u1', {
+      type: USER_PREF_CHANGED_WS_TYPE,
+      key: COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY,
+      value: { version: 1, apps: ['WeChat'] },
+      userId: 'u1',
+      revision: 6,
+    });
+    expect(mockPublishSupervisionDefaultsPush).toHaveBeenLastCalledWith(db, {
+      userId: 'u1',
+      serverIds: [],
+      broadcastUiTreeBlocklistPref: true,
+    });
+    const getAfterDelete = await prefApp.request('/ui-tree-blocklist');
+    expect(await getAfterDelete.json()).toEqual({ ok: true, apps: ['WeChat'], defaults: ['WeChat'], revision: 6 });
+
     // Cross-pod concurrent deliveries serialize per owner: delayed 1st delivery waits, then both converge to latest committed state
     const deliveredEvents: Array<Record<string, unknown>> = [];
     mockBroadcastToUserBrowsers.mockImplementation(((_userId: unknown, payload: unknown) => {
@@ -404,15 +447,15 @@ describe('machine computer use UI-tree blocklist routes', () => {
     let releaseFirstRead!: () => void;
     const firstReadGate = new Promise<void>((res) => { releaseFirstRead = res; });
     let firstReadBlocked = false;
-    const baseQueryOne = db.queryOne as unknown as (sql: string, params: unknown[]) => Promise<unknown>;
+    const baseQuery = db.query as unknown as (sql: string, params: unknown[]) => Promise<unknown>;
     const racingDb = {
       ...db,
-      queryOne: vi.fn(async (sql: string, params: unknown[]) => {
-        if (!firstReadBlocked && sql.includes('FROM user_preferences') && params[1] === COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY) {
+      query: vi.fn(async (sql: string, params: unknown[]) => {
+        if (!firstReadBlocked && sql.includes('FROM user_preferences') && sql.includes('key IN')) {
           firstReadBlocked = true;
           await firstReadGate;
         }
-        return baseQueryOne(sql, params);
+        return baseQuery(sql, params);
       }),
       transaction: vi.fn(async (fn: (tx: Database) => Promise<unknown>) => fn(racingDb as unknown as Database)),
     } as unknown as Database;
@@ -431,7 +474,7 @@ describe('machine computer use UI-tree blocklist routes', () => {
       broadcastUiTreeBlocklistPref: true,
     }, () => undefined);
     prefs.set(`u1:${COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY}`, JSON.stringify({ version: 1, apps: ['WeChat', 'Slack', 'Telegram'] }));
-    prefs.set(`u1:${COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY}_revision`, '6');
+    prefs.set(`u1:${COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY}_revision`, '7');
     releaseFirstRead();
     await Promise.all([p1, p2]);
     expect(deliveredEvents).toHaveLength(2);
@@ -440,7 +483,7 @@ describe('machine computer use UI-tree blocklist routes', () => {
       key: COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY,
       value: { version: 1, apps: ['WeChat', 'Slack', 'Telegram'] },
       userId: 'u1',
-      revision: 6,
+      revision: 7,
     });
   });
 

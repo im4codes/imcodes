@@ -837,4 +837,152 @@ describe('daemon UI-tree blocklist resolver & runner interception', () => {
     }
     expect(ocuCalls).toHaveLength(0);
   });
+
+  it('accepts a newer authoritative GET revision even when started before SET, and rejects older revisions', async () => {
+    const ocuCalls: string[] = [];
+    setOcuMcpCallHookForTest(async (tool) => {
+      ocuCalls.push(tool);
+      return { content: [{ type: 'text', text: 'App: ok' }] };
+    });
+
+    const deferred = <T,>() => {
+      let resolve!: (value: T) => void;
+      const promise = new Promise<T>((res) => { resolve = res; });
+      return { promise, resolve };
+    };
+
+    // Case 1: explicit GET starts before SET (rev=1), then resolves with newer Web rev=2 -> MUST accept rev=2
+    const getNewer = deferred<Response>();
+    const getOlder = deferred<Response>();
+    let getIdx = 0;
+    let putIdx = 0;
+    const deps = createDaemonMachineToolDeps({
+      loadCredential: async () => ({ serverUrl: 'https://example.test', serverId: 'srv-get-rev', token: 'tok-1' }),
+      fetch: vi.fn<typeof globalThis.fetch>(async (_input, init) => {
+        if ((init?.method ?? 'GET') === 'GET') {
+          getIdx += 1;
+          return getIdx === 1 ? getNewer.promise : getOlder.promise;
+        }
+        putIdx += 1;
+        if (putIdx === 1) {
+          return new Response(JSON.stringify({
+            ok: true,
+            apps: ['WeChat', 'Slack'],
+            added: ['Slack'],
+            removed: [],
+            defaults: ['WeChat'],
+            revision: 1,
+          }), { status: 200 });
+        }
+        return new Response(JSON.stringify({
+          ok: true,
+          apps: ['WeChat', 'Slack', 'WebApp', 'NewApp'],
+          added: ['NewApp'],
+          removed: [],
+          defaults: ['WeChat'],
+          revision: 3,
+        }), { status: 200 });
+      }),
+    });
+
+    const pGetNewer = deps.uiTreeBlocklistGet!();
+    await vi.waitFor(() => expect(getIdx).toBe(1));
+    expect(await deps.uiTreeBlocklistSet!({ action: 'add', apps: ['Slack'] })).toMatchObject({
+      ok: true,
+      apps: ['WeChat', 'Slack'],
+    });
+    getNewer.resolve(new Response(JSON.stringify({
+      ok: true,
+      apps: ['WeChat', 'Slack', 'WebApp'],
+      defaults: ['WeChat'],
+      revision: 2,
+    }), { status: 200 }));
+    expect(await pGetNewer).toEqual({
+      ok: true,
+      apps: ['WeChat', 'Slack', 'WebApp'],
+      defaults: ['WeChat'],
+    });
+    const blockedWebApp = await deps.computerUseCall!({
+      machine: 'local',
+      tool: COMPUTER_USE_ACCESSIBILITY_TREE_TOOL,
+      arguments: { app: 'WebApp' },
+    });
+    expect(blockedWebApp.outcome).toBe('tool_error');
+    if (blockedWebApp.outcome === 'tool_error') {
+      expect(blockedWebApp.result.error).toBe('ui_tree_app_blocked:WebApp');
+    }
+
+    // Case 2: explicit GET starts before SET (rev=3), then resolves with older rev=2 -> MUST reject rev=2
+    const pGetOlder = deps.uiTreeBlocklistGet!();
+    await vi.waitFor(() => expect(getIdx).toBe(2));
+    expect(await deps.uiTreeBlocklistSet!({ action: 'add', apps: ['NewApp'] })).toMatchObject({
+      ok: true,
+      apps: ['WeChat', 'Slack', 'WebApp', 'NewApp'],
+    });
+    getOlder.resolve(new Response(JSON.stringify({
+      ok: true,
+      apps: ['WeChat', 'OldApp'],
+      defaults: ['WeChat'],
+      revision: 2,
+    }), { status: 200 }));
+    expect(await pGetOlder).toEqual({
+      ok: true,
+      apps: ['WeChat', 'Slack', 'WebApp', 'NewApp'],
+      defaults: ['WeChat'],
+    });
+    const stillBlockedNewApp = await deps.computerUseCall!({
+      machine: 'local',
+      tool: COMPUTER_USE_ACCESSIBILITY_TREE_TOOL,
+      arguments: { app: 'NewApp' },
+    });
+    expect(stillBlockedNewApp.outcome).toBe('tool_error');
+    if (stillBlockedNewApp.outcome === 'tool_error') {
+      expect(stillBlockedNewApp.result.error).toBe('ui_tree_app_blocked:NewApp');
+    }
+
+    // Case 3: cold resolve() starts before SET (rev=1), then resolves with newer rev=2 -> MUST accept rev=2
+    const coldNewer = deferred<Response>();
+    let coldGetIdx = 0;
+    const coldDeps = createDaemonMachineToolDeps({
+      loadCredential: async () => ({ serverUrl: 'https://example.test', serverId: 'srv-cold-rev', token: 'tok-1' }),
+      fetch: vi.fn<typeof globalThis.fetch>(async (_input, init) => {
+        if ((init?.method ?? 'GET') === 'GET') {
+          coldGetIdx += 1;
+          return coldNewer.promise;
+        }
+        return new Response(JSON.stringify({
+          ok: true,
+          apps: ['WeChat', 'Slack'],
+          added: ['Slack'],
+          removed: [],
+          defaults: ['WeChat'],
+          revision: 1,
+        }), { status: 200 });
+      }),
+    });
+    const pColdCall = coldDeps.computerUseCall!({
+      machine: 'local',
+      tool: COMPUTER_USE_ACCESSIBILITY_TREE_TOOL,
+      arguments: { app: 'Safari' },
+    });
+    await vi.waitFor(() => expect(coldGetIdx).toBe(1));
+    await coldDeps.uiTreeBlocklistSet!({ action: 'add', apps: ['Slack'] });
+    coldNewer.resolve(new Response(JSON.stringify({
+      ok: true,
+      apps: ['WeChat', 'Slack', 'ColdWeb'],
+      defaults: ['WeChat'],
+      revision: 2,
+    }), { status: 200 }));
+    await pColdCall;
+    const blockedColdWeb = await coldDeps.computerUseCall!({
+      machine: 'local',
+      tool: COMPUTER_USE_ACCESSIBILITY_TREE_TOOL,
+      arguments: { app: 'ColdWeb' },
+    });
+    expect(blockedColdWeb.outcome).toBe('tool_error');
+    if (blockedColdWeb.outcome === 'tool_error') {
+      expect(blockedColdWeb.result.error).toBe('ui_tree_app_blocked:ColdWeb');
+    }
+    expect(ocuCalls).toHaveLength(1);
+  });
 });

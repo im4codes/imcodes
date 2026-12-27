@@ -7,6 +7,7 @@ import { VOICE_HOTWORDS_PREF_KEY } from '../../../shared/voice-hotwords.js';
 import {
   COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY,
   COMPUTER_USE_UI_TREE_BLOCKLIST_REVISION_PREF_KEY,
+  DEFAULT_UI_TREE_BLOCKLIST_APPS,
   parseStoredUiTreeBlocklistPref,
   serializeUiTreeBlocklistPref,
 } from '../../../shared/computer-use.js';
@@ -25,6 +26,7 @@ import {
   readUserNonDeveloperMode,
   withOwnerSupervisionPrefsTransaction,
   withOwnerUiTreeBlocklistLock,
+  withOwnerUiTreeBlocklistTransaction,
 } from '../util/supervision-defaults-sync.js';
 import {
   NON_DEVELOPER_MODE_PREF_KEY,
@@ -150,18 +152,10 @@ preferencesRoutes.put('/:key', async (c) => {
     const normalizedPayload = serializeUiTreeBlocklistPref(parseStoredUiTreeBlocklistPref(serialized));
     const normalizedJson = JSON.stringify(normalizedPayload);
     const revision = await withOwnerUiTreeBlocklistLock(userId, async () => {
-      const write = async (tx: typeof c.env.DB) => {
+      const rev = await withOwnerUiTreeBlocklistTransaction(c.env.DB, userId, async (tx) => {
         await setUserPref(tx, userId, key, normalizedJson);
         return allocateUiTreeBlocklistRevision(tx, userId);
-      };
-      const rev = typeof c.env.DB.transaction === 'function'
-        ? await c.env.DB.transaction(async (tx) => {
-            await tx.queryOne('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [
-              JSON.stringify([userId, key]),
-            ]);
-            return write(tx);
-          })
-        : await write(c.env.DB);
+      });
       broadcastUserPrefChangedToBrowsers(userId, key, normalizedPayload, rev);
       return rev;
     });
@@ -240,6 +234,26 @@ preferencesRoutes.delete('/:key', async (c) => {
       findBridge: typeof WsBridge.find === 'function' ? (id) => WsBridge.find(id) : undefined,
       rebalancer: daemonPodRebalancer,
     });
+    return c.json({ ok: true, revision });
+  }
+
+  if (key === COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY) {
+    const defaultPayload = serializeUiTreeBlocklistPref([...DEFAULT_UI_TREE_BLOCKLIST_APPS]);
+    const revision = await withOwnerUiTreeBlocklistLock(userId, async () => {
+      const rev = await withOwnerUiTreeBlocklistTransaction(c.env.DB, userId, async (tx) => {
+        await deleteUserPref(tx, userId, key);
+        return allocateUiTreeBlocklistRevision(tx, userId);
+      });
+      broadcastUserPrefChangedToBrowsers(userId, key, defaultPayload, rev);
+      return rev;
+    });
+    if (typeof daemonPodRebalancer.publishSupervisionDefaultsPush === 'function') {
+      await daemonPodRebalancer.publishSupervisionDefaultsPush(c.env.DB, {
+        userId,
+        serverIds: [],
+        broadcastUiTreeBlocklistPref: true,
+      }).catch(() => false);
+    }
     return c.json({ ok: true, revision });
   }
 

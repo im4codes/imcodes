@@ -14,6 +14,7 @@ import {
   COMPUTER_USE_UI_TREE_BLOCKLIST_REVISION_PREF_KEY,
   parseStoredUiTreeBlocklistPref,
   serializeUiTreeBlocklistPref,
+  type UiTreeBlocklistPrefPayload,
 } from '../../../shared/computer-use.js';
 import {
   parseSupervisorDefaultsJson,
@@ -79,6 +80,28 @@ export async function withOwnerUiTreeBlocklistLock<T>(
   return runKeyedSerial(ownerUiTreeBlocklistQueues, ownerUserId, fn);
 }
 
+/** Execute a UI-tree blocklist DB operation under the owner advisory lock when transactions are available. */
+export async function withOwnerUiTreeBlocklistTransaction<T>(
+  db: Database,
+  ownerUserId: string,
+  fn: (tx: Database) => Promise<T>,
+): Promise<T> {
+  if (!db || typeof db.transaction !== 'function') {
+    return fn(db);
+  }
+  return db.transaction(async (tx) => {
+    const scopedDb = tx && typeof tx.queryOne === 'function' ? tx : db;
+    try {
+      await scopedDb.queryOne('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [
+        JSON.stringify([ownerUserId, COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY]),
+      ]);
+    } catch {
+      // Non-Postgres or mock DB without pg_advisory_xact_lock falls back to in-process lock + tx.
+    }
+    return fn(scopedDb);
+  });
+}
+
 function parseMonotonicRevision(raw: string | null | undefined): number | undefined {
   if (typeof raw !== 'string') return undefined;
   const trimmed = raw.trim();
@@ -97,6 +120,35 @@ export async function readUiTreeBlocklistRevision(
   } catch {
     return undefined;
   }
+}
+
+/**
+ * Read the UI-tree blocklist apps and monotonic revision in a SINGLE SQL statement
+ * so concurrent commits can never pair old apps with a newer revision.
+ */
+export async function readUiTreeBlocklistSnapshot(
+  db: Database,
+  ownerUserId: string,
+): Promise<{ apps: string[]; payload: UiTreeBlocklistPrefPayload; revision: number | undefined }> {
+  const rows = typeof db.query === 'function'
+    ? await db.query<{ key: string; value: string }>(
+        'SELECT key, value FROM user_preferences WHERE user_id = $1 AND key IN ($2, $3)',
+        [ownerUserId, COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY, COMPUTER_USE_UI_TREE_BLOCKLIST_REVISION_PREF_KEY],
+      )
+    : [];
+  let rawBlocklist: string | null = null;
+  let rawRevision: string | null = null;
+  for (const row of Array.isArray(rows) ? rows : []) {
+    if (row?.key === COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY) rawBlocklist = row.value ?? null;
+    if (row?.key === COMPUTER_USE_UI_TREE_BLOCKLIST_REVISION_PREF_KEY) rawRevision = row.value ?? null;
+  }
+  const apps = parseStoredUiTreeBlocklistPref(rawBlocklist);
+  const revision = parseMonotonicRevision(rawRevision);
+  return {
+    apps,
+    payload: serializeUiTreeBlocklistPref(apps),
+    revision,
+  };
 }
 
 export async function allocateUiTreeBlocklistRevision(
@@ -409,27 +461,7 @@ export async function deliverSupervisionDefaultsPushLocally(
   if (notification.broadcastUiTreeBlocklistPref) {
     try {
       await withOwnerUiTreeBlocklistLock(notification.userId, async () => {
-        const read = async (tx: Database) => {
-          const rawBlocklist = await getUserPref(tx, notification.userId, COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY);
-          const revision = await readUiTreeBlocklistRevision(tx, notification.userId);
-          return {
-            payload: serializeUiTreeBlocklistPref(parseStoredUiTreeBlocklistPref(rawBlocklist)),
-            revision,
-          };
-        };
-        const { payload, revision } = typeof db.transaction === 'function'
-          ? await db.transaction(async (tx) => {
-              const scopedDb = tx && typeof tx.queryOne === 'function' ? tx : db;
-              try {
-                await scopedDb.queryOne('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [
-                  JSON.stringify([notification.userId, COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY]),
-                ]);
-              } catch {
-                // Non-Postgres or mock DB without pg_advisory_xact_lock falls back to in-process lock.
-              }
-              return read(scopedDb);
-            })
-          : await read(db);
+        const { payload, revision } = await readUiTreeBlocklistSnapshot(db, notification.userId);
         broadcastUserPrefChangedToBrowsers(
           notification.userId,
           COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY,

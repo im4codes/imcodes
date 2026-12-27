@@ -43,8 +43,9 @@ import { getUserPref, setUserPref } from '../db/queries.js';
 import {
   allocateUiTreeBlocklistRevision,
   broadcastUserPrefChangedToBrowsers,
-  readUiTreeBlocklistRevision,
+  readUiTreeBlocklistSnapshot,
   withOwnerUiTreeBlocklistLock,
+  withOwnerUiTreeBlocklistTransaction,
 } from '../util/supervision-defaults-sync.js';
 import { CONTROLLED_NODE_AUTO_UNLOCK_CAPABILITY } from '../../../shared/controlled-node-auto-unlock.js';
 import { validateControlledNodeCapabilities } from '../../../shared/controlled-node-capabilities.js';
@@ -247,11 +248,10 @@ export function createMachineComputerUseRoutes(dispatcher?: ComputerUseDispatche
     const auth = await resolveAuth(c);
     if (!auth) return c.json({ error: COMPUTER_USE_HTTP_REASON.SCOPED_AUTH }, 401);
     if (auth.nodeRole === NODE_ROLE.CONTROLLED) return c.json({ error: COMPUTER_USE_HTTP_REASON.SCOPED_AUTH }, 403);
-    const raw = await getUserPref(c.env.DB, auth.userId, COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY);
-    const revision = await readUiTreeBlocklistRevision(c.env.DB, auth.userId);
+    const { apps, revision } = await readUiTreeBlocklistSnapshot(c.env.DB, auth.userId);
     return c.json({
       ok: true,
-      apps: parseStoredUiTreeBlocklistPref(raw),
+      apps,
       defaults: [...DEFAULT_UI_TREE_BLOCKLIST_APPS],
       ...(revision !== undefined ? { revision } : {}),
     });
@@ -301,15 +301,7 @@ export function createMachineComputerUseRoutes(dispatcher?: ComputerUseDispatche
       return { ...mutated, revision };
     };
     const outcome = await withOwnerUiTreeBlocklistLock(auth.userId, async () => {
-      const hasTx = typeof (c.env.DB as { transaction?: unknown }).transaction === 'function';
-      const result = hasTx
-        ? await c.env.DB.transaction(async (tx) => {
-            await tx.queryOne('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [
-              JSON.stringify([auth.userId, COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY]),
-            ]);
-            return applyWithDb(tx);
-          })
-        : await applyWithDb(c.env.DB);
+      const result = await withOwnerUiTreeBlocklistTransaction(c.env.DB, auth.userId, applyWithDb);
       if (!result.ok) return result;
       const persistedPayload = serializeUiTreeBlocklistPref(result.apps);
       broadcastUserPrefChangedToBrowsers(

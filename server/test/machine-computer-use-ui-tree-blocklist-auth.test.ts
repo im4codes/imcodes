@@ -19,7 +19,19 @@ describe('GET /api/machine/computer-use/ui-tree-blocklist with real daemon auth 
     prefs.set(`owner_real:${COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY}`, JSON.stringify({ version: 1, apps: ['Telegram'] }));
 
     const mockDb = {
-      query: vi.fn(async () => []),
+      query: vi.fn(async (sql: string, params: unknown[]) => {
+        if (sql.includes('FROM user_preferences') && sql.includes('key IN')) {
+          const userId = String(params[0]);
+          const out: Array<{ key: string; value: string }> = [];
+          for (const rawKey of params.slice(1)) {
+            const key = String(rawKey);
+            const val = prefs.get(`${userId}:${key}`);
+            if (val !== undefined) out.push({ key, value: val });
+          }
+          return out;
+        }
+        return [];
+      }),
       queryOne: vi.fn(async (sql: string, params: unknown[]) => {
         if (sql.includes('FROM servers') && sql.includes('id = $1')) {
           if (params[0] === 'srv_real_1') {

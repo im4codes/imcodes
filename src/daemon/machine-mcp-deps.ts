@@ -288,16 +288,12 @@ export function createUiTreeBlocklistResolver(
         return fallback;
       }
       const data = (await res.json().catch(() => null)) as Record<string, unknown> | null;
-      if (getGeneration(cacheKey) !== readGen) return currentFor(cacheKey);
       const rev = parseUiTreeBlocklistRevision(data?.revision);
-      if (rev !== undefined) {
-        const prevRev = revisions.get(cacheKey);
-        if (prevRev !== undefined && rev < prevRev) return currentFor(cacheKey);
-        revisions.set(cacheKey, rev);
-      }
       const apps = parseStoredUiTreeBlocklistPref(data);
-      cache = { key: cacheKey, apps, expiresAt: now() + UI_TREE_BLOCKLIST_CACHE_TTL_MS };
-      return [...apps];
+      return resolve.set(cacheKey, apps, {
+        expectedGeneration: readGen,
+        ...(rev !== undefined ? { revision: rev } : {}),
+      });
     } catch {
       if (getGeneration(cacheKey) !== readGen) return currentFor(cacheKey);
       const fallback = [...DEFAULT_UI_TREE_BLOCKLIST_APPS];
@@ -318,21 +314,26 @@ export function createUiTreeBlocklistResolver(
     const opts: UiTreeBlocklistSetOptions = typeof options === 'number'
       ? { expectedGeneration: options }
       : (options ?? {});
-    if (opts.expectedGeneration !== undefined && getGeneration(key) !== opts.expectedGeneration) {
-      return currentFor(key);
-    }
+    const genChanged = opts.expectedGeneration !== undefined && getGeneration(key) !== opts.expectedGeneration;
     if (opts.revision !== undefined) {
       const prevRev = revisions.get(key);
       if (prevRev !== undefined && opts.revision < prevRev) {
         return currentFor(key);
       }
-      revisions.set(key, opts.revision);
-    } else if (opts.writeSeq !== undefined) {
-      const prevAppliedSeq = appliedWriteSeqs.get(key) ?? 0;
-      if (opts.writeSeq < prevAppliedSeq) {
+      if (genChanged && (prevRev === undefined || opts.revision === prevRev)) {
         return currentFor(key);
       }
-      appliedWriteSeqs.set(key, opts.writeSeq);
+      revisions.set(key, opts.revision);
+    } else {
+      if (genChanged) {
+        return currentFor(key);
+      }
+      if (opts.writeSeq !== undefined) {
+        const prevAppliedSeq = appliedWriteSeqs.get(key) ?? 0;
+        if (opts.writeSeq < prevAppliedSeq) {
+          return currentFor(key);
+        }
+      }
     }
     if (opts.writeSeq !== undefined) {
       const prevAppliedSeq = appliedWriteSeqs.get(key) ?? 0;
