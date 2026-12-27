@@ -384,58 +384,64 @@ fn decimal_gt(a: &str, b: &str) -> bool {
     a_norm.len() > b_norm.len() || (a_norm.len() == b_norm.len() && a_norm > b_norm)
 }
 
-fn parse_quantifier_brace(chars: &[char], start: usize) -> Option<(usize, bool)> {
-    // Expects chars[start] == '{'. Returns Some((next_index_after_brace, valid_bounds))
+fn parse_quantifier_brace(units: &[u16], start: usize) -> Option<(usize, bool)> {
+    // Expects units[start] == b'{' as u16. Returns Some((next_index_after_brace, valid_bounds))
     // when the brace sequence is a JS RegExp brace quantifier, or None if it is literal '{'.
     let mut i = start + 1;
     let min_start = i;
-    while i < chars.len() && chars[i].is_ascii_digit() {
+    while i < units.len() && (b'0' as u16..=b'9' as u16).contains(&units[i]) {
         i += 1;
     }
     if i == min_start {
         return None;
     }
-    let min_str: String = chars[min_start..i].iter().collect();
-    if i < chars.len() && chars[i] == '}' {
+    let min_str: String = units[min_start..i]
+        .iter()
+        .map(|&u| u as u8 as char)
+        .collect();
+    if i < units.len() && units[i] == b'}' as u16 {
         return Some((i + 1, true));
     }
-    if i < chars.len() && chars[i] == ',' {
+    if i < units.len() && units[i] == b',' as u16 {
         i += 1;
         let max_start = i;
-        while i < chars.len() && chars[i].is_ascii_digit() {
+        while i < units.len() && (b'0' as u16..=b'9' as u16).contains(&units[i]) {
             i += 1;
         }
-        if i < chars.len() && chars[i] == '}' {
+        if i < units.len() && units[i] == b'}' as u16 {
             if i == max_start {
                 return Some((i + 1, true));
             }
-            let max_str: String = chars[max_start..i].iter().collect();
+            let max_str: String = units[max_start..i]
+                .iter()
+                .map(|&u| u as u8 as char)
+                .collect();
             return Some((i + 1, !decimal_gt(&min_str, &max_str)));
         }
     }
     None
 }
 
-fn parse_hex_digits(chars: &[char], start: usize, count: usize) -> Option<u32> {
-    if start + count > chars.len() {
+fn parse_hex_digits(units: &[u16], start: usize, count: usize) -> Option<u32> {
+    if start + count > units.len() {
         return None;
     }
     let mut val = 0u32;
-    for &c in &chars[start..start + count] {
-        let digit = c.to_digit(16)?;
+    for &u in &units[start..start + count] {
+        let digit = char::from_u32(u as u32)?.to_digit(16)?;
         val = (val << 4) | digit;
     }
     Some(val)
 }
 
-fn parse_legacy_octal(chars: &[char], first_digit: char, i: &mut usize) -> u32 {
-    let mut val = first_digit as u32 - '0' as u32;
-    let max_extra = if first_digit <= '3' { 2 } else { 1 };
+fn parse_legacy_octal(units: &[u16], first_digit: u16, i: &mut usize) -> u32 {
+    let mut val = (first_digit - b'0' as u16) as u32;
+    let max_extra = if first_digit <= b'3' as u16 { 2 } else { 1 };
     let mut count = 0;
     while count < max_extra {
-        if let Some(&c) = chars.get(*i) {
-            if ('0'..='7').contains(&c) {
-                val = (val << 3) | (c as u32 - '0' as u32);
+        if let Some(&u) = units.get(*i) {
+            if (b'0' as u16..=b'7' as u16).contains(&u) {
+                val = (val << 3) | (u - b'0' as u16) as u32;
                 *i += 1;
                 count += 1;
                 continue;
@@ -447,98 +453,83 @@ fn parse_legacy_octal(chars: &[char], first_digit: char, i: &mut usize) -> u32 {
 }
 
 fn parse_char_class_atom(
-    chars: &[char],
+    units: &[u16],
     i: &mut usize,
     saw_k_escape: &mut bool,
 ) -> Result<Option<u32>, ()> {
-    let ch = *chars.get(*i).ok_or(())?;
+    // Non-unicode JS RegExp character classes operate on UTF-16 code units:
+    // - Astral characters appear as two separate surrogate code units.
+    // - `\u{...}` is NOT a code-point escape; `\u` without 4 hex digits is literal `u`.
+    let ch = *units.get(*i).ok_or(())?;
     *i += 1;
-    if ch != '\\' {
+    if ch != b'\\' as u16 {
         return Ok(Some(ch as u32));
     }
-    let esc = *chars.get(*i).ok_or(())?;
+    let esc = *units.get(*i).ok_or(())?;
     *i += 1;
     match esc {
-        'd' | 'D' | 's' | 'S' | 'w' | 'W' => Ok(None),
-        'b' => Ok(Some(0x08)),
-        'f' => Ok(Some(0x0C)),
-        'n' => Ok(Some(0x0A)),
-        'r' => Ok(Some(0x0D)),
-        't' => Ok(Some(0x09)),
-        'v' => Ok(Some(0x0B)),
-        'k' => {
-            *saw_k_escape = true;
-            Ok(Some('k' as u32))
+        0x64 /* d */ | 0x44 /* D */ | 0x73 /* s */ | 0x53 /* S */ | 0x77 /* w */ | 0x57 /* W */ => {
+            Ok(None)
         }
-        '0'..='7' => Ok(Some(parse_legacy_octal(chars, esc, i))),
-        'x' => {
-            if let Some(code) = parse_hex_digits(chars, *i, 2) {
+        0x62 /* b */ => Ok(Some(0x08)),
+        0x66 /* f */ => Ok(Some(0x0C)),
+        0x6E /* n */ => Ok(Some(0x0A)),
+        0x72 /* r */ => Ok(Some(0x0D)),
+        0x74 /* t */ => Ok(Some(0x09)),
+        0x76 /* v */ => Ok(Some(0x0B)),
+        0x6B /* k */ => {
+            *saw_k_escape = true;
+            Ok(Some(b'k' as u32))
+        }
+        0x30..=0x37 /* 0..=7 */ => Ok(Some(parse_legacy_octal(units, esc, i))),
+        0x78 /* x */ => {
+            if let Some(code) = parse_hex_digits(units, *i, 2) {
                 *i += 2;
                 Ok(Some(code))
             } else {
-                Ok(Some('x' as u32))
+                Ok(Some(b'x' as u32))
             }
         }
-        'u' => {
-            if chars.get(*i) == Some(&'{') {
-                let mut j = *i + 1;
-                let mut val: u32 = 0;
-                let mut digits = 0usize;
-                let mut valid = true;
-                while j < chars.len() && chars[j] != '}' {
-                    if let Some(d) = chars[j].to_digit(16) {
-                        val = val.saturating_mul(16).saturating_add(d);
-                        if val > 0x10FFFF {
-                            valid = false;
-                        }
-                        digits += 1;
-                        j += 1;
-                    } else {
-                        valid = false;
-                        break;
-                    }
-                }
-                if valid && digits > 0 && chars.get(j) == Some(&'}') {
-                    *i = j + 1;
-                    Ok(Some(val))
-                } else {
-                    Ok(Some('u' as u32))
-                }
-            } else if let Some(code) = parse_hex_digits(chars, *i, 4) {
+        0x75 /* u */ => {
+            if let Some(code) = parse_hex_digits(units, *i, 4) {
                 *i += 4;
                 Ok(Some(code))
             } else {
-                Ok(Some('u' as u32))
+                Ok(Some(b'u' as u32))
             }
         }
-        'c' => {
-            if let Some(&ctrl) = chars.get(*i) {
-                if ctrl.is_ascii_alphabetic() {
+        0x63 /* c */ => {
+            if let Some(&ctrl) = units.get(*i) {
+                if (b'A' as u16..=b'Z' as u16).contains(&ctrl)
+                    || (b'a' as u16..=b'z' as u16).contains(&ctrl)
+                {
                     *i += 1;
                     Ok(Some((ctrl as u32) % 32))
                 } else {
-                    Ok(Some('c' as u32))
+                    Ok(Some(b'c' as u32))
                 }
             } else {
-                Ok(Some('c' as u32))
+                Ok(Some(b'c' as u32))
             }
         }
         other => Ok(Some(other as u32)),
     }
 }
 
-fn parse_unicode_escape_in_ident(chars: &[char], i: &mut usize) -> Option<char> {
-    // Expects chars[*i] == '\\' and chars[*i + 1] == 'u'.
-    if chars.get(*i) != Some(&'\\') || chars.get(*i + 1) != Some(&'u') {
+fn parse_unicode_escape_in_ident(units: &[u16], i: &mut usize) -> Option<char> {
+    // Expects units[*i] == '\\' and units[*i + 1] == 'u'.
+    // ECMAScript allows both `\uXXXX` (including surrogate pairs) and `\u{...}`
+    // inside `RegExpIdentifierName` even in non-unicode mode.
+    if units.get(*i) != Some(&(b'\\' as u16)) || units.get(*i + 1) != Some(&(b'u' as u16)) {
         return None;
     }
     let mut j = *i + 2;
-    let code = if chars.get(j) == Some(&'{') {
+    let code = if units.get(j) == Some(&(b'{' as u16)) {
         j += 1;
         let mut val: u32 = 0;
         let mut digits = 0usize;
-        while j < chars.len() && chars[j] != '}' {
-            let d = chars[j].to_digit(16)?;
+        while j < units.len() && units[j] != b'}' as u16 {
+            let d = char::from_u32(units[j] as u32)?.to_digit(16)?;
             val = val.saturating_mul(16).saturating_add(d);
             if val > 0x10FFFF {
                 return None;
@@ -546,17 +537,17 @@ fn parse_unicode_escape_in_ident(chars: &[char], i: &mut usize) -> Option<char> 
             digits += 1;
             j += 1;
         }
-        if digits == 0 || chars.get(j) != Some(&'}') {
+        if digits == 0 || units.get(j) != Some(&(b'}' as u16)) {
             return None;
         }
         j += 1;
         val
     } else {
-        let hi = parse_hex_digits(chars, j, 4)?;
+        let hi = parse_hex_digits(units, j, 4)?;
         j += 4;
         if (0xD800..=0xDBFF).contains(&hi) {
-            if chars.get(j) == Some(&'\\') && chars.get(j + 1) == Some(&'u') {
-                let lo = parse_hex_digits(chars, j + 2, 4)?;
+            if units.get(j) == Some(&(b'\\' as u16)) && units.get(j + 1) == Some(&(b'u' as u16)) {
+                let lo = parse_hex_digits(units, j + 2, 4)?;
                 if !(0xDC00..=0xDFFF).contains(&lo) {
                     return None;
                 }
@@ -575,30 +566,46 @@ fn parse_unicode_escape_in_ident(chars: &[char], i: &mut usize) -> Option<char> 
 }
 
 fn is_ident_start_char(c: char) -> bool {
-    c == '_' || c == '$' || c.is_alphabetic()
+    static ID_START: std::sync::OnceLock<icu_properties::CodePointSetDataBorrowed<'static>> =
+        std::sync::OnceLock::new();
+    let set =
+        ID_START.get_or_init(icu_properties::CodePointSetData::new::<icu_properties::props::IdStart>);
+    c == '_' || c == '$' || set.contains(c)
 }
 
 fn is_ident_part_char(c: char) -> bool {
-    c == '_' || c == '$' || c == '\u{200C}' || c == '\u{200D}' || c.is_alphanumeric()
+    static ID_CONTINUE: std::sync::OnceLock<icu_properties::CodePointSetDataBorrowed<'static>> =
+        std::sync::OnceLock::new();
+    let set = ID_CONTINUE
+        .get_or_init(icu_properties::CodePointSetData::new::<icu_properties::props::IdContinue>);
+    c == '_' || c == '$' || c == '\u{200C}' || c == '\u{200D}' || set.contains(c)
 }
 
-fn parse_regexp_identifier_name(chars: &[char], i: &mut usize, terminator: char) -> Option<String> {
+fn parse_regexp_identifier_name(units: &[u16], i: &mut usize, terminator: u16) -> Option<String> {
     let mut name = String::new();
     let mut is_first = true;
-    while *i < chars.len() {
-        let ch = chars[*i];
-        if ch == terminator {
+    while *i < units.len() {
+        let u = units[*i];
+        if u == terminator {
             if name.is_empty() {
                 return None;
             }
             *i += 1;
             return Some(name);
         }
-        let decoded = if ch == '\\' {
-            parse_unicode_escape_in_ident(chars, i)?
+        let decoded = if u == b'\\' as u16 {
+            parse_unicode_escape_in_ident(units, i)?
+        } else if (0xD800..=0xDBFF).contains(&u) {
+            let lo = *units.get(*i + 1)?;
+            if !(0xDC00..=0xDFFF).contains(&lo) {
+                return None;
+            }
+            *i += 2;
+            let code = 0x10000 + ((((u - 0xD800) as u32) << 10) | ((lo - 0xDC00) as u32));
+            char::from_u32(code)?
         } else {
             *i += 1;
-            ch
+            char::from_u32(u as u32)?
         };
         if is_first {
             if !is_ident_start_char(decoded) {
@@ -613,19 +620,19 @@ fn parse_regexp_identifier_name(chars: &[char], i: &mut usize, terminator: char)
     None
 }
 
-fn parse_inline_modifier_group(chars: &[char], i: &mut usize) -> bool {
-    // Expects chars[*i] to be the first char after "(?".
+fn parse_inline_modifier_group(units: &[u16], i: &mut usize) -> bool {
+    // Expects units[*i] to be the first code unit after "(?".
     let mut add_mask: u8 = 0;
     let mut remove_mask: u8 = 0;
     let mut in_remove = false;
-    while *i < chars.len() {
-        let ch = chars[*i];
+    while *i < units.len() {
+        let ch = units[*i];
         *i += 1;
         match ch {
-            'i' | 'm' | 's' => {
+            0x69 /* i */ | 0x6D /* m */ | 0x73 /* s */ => {
                 let bit = match ch {
-                    'i' => 1u8,
-                    'm' => 2u8,
+                    0x69 => 1u8,
+                    0x6D => 2u8,
                     _ => 4u8,
                 };
                 if ((add_mask | remove_mask) & bit) != 0 {
@@ -637,13 +644,13 @@ fn parse_inline_modifier_group(chars: &[char], i: &mut usize) -> bool {
                     add_mask |= bit;
                 }
             }
-            '-' => {
+            0x2D /* - */ => {
                 if in_remove {
                     return false;
                 }
                 in_remove = true;
             }
-            ':' => {
+            0x3A /* : */ => {
                 return (add_mask | remove_mask) != 0;
             }
             _ => return false,
@@ -662,13 +669,15 @@ struct RegexScope {
 }
 
 /// Zero-dependency ECMAScript `new RegExp(pattern)` (Annex B non-unicode mode, ES2025)
-/// syntax validator. Accepts valid JS features (lookaheads, lookbehinds, named groups
-/// including duplicate names across disjunction alternatives, `\k<name>` forward/backward
-/// references, inline pattern modifiers `(?ims-ims:...)`, non-capturing groups, lazy
-/// quantifiers) while rejecting syntax errors that would cause the server to reject the
-/// schema via `new RegExp(...)`.
+/// syntax validator. Operates on UTF-16 code units matching non-unicode JS semantics
+/// (surrogate-pair character class ranges, no `\u{...}` inside character classes,
+/// ECMAScript `ID_Start`/`ID_Continue` group names via `icu_properties`, lookaheads,
+/// lookbehinds, ES2025 duplicate named groups across disjunction alternatives, `\k<name>`
+/// forward/backward references, inline pattern modifiers `(?ims-ims:...)`, non-capturing
+/// groups, lazy quantifiers) so invalid patterns are filtered per-tool instead of causing
+/// the server to reject the whole catalog via `new RegExp(...)`.
 fn is_valid_ecmascript_regex(pattern: &str) -> bool {
-    let chars: Vec<char> = pattern.chars().collect();
+    let units: Vec<u16> = pattern.encode_utf16().collect();
     let mut i = 0usize;
     let mut scopes: Vec<RegexScope> = vec![RegexScope {
         own_name: None,
@@ -685,20 +694,22 @@ fn is_valid_ecmascript_regex(pattern: &str) -> bool {
     let mut saw_k_escape_in_class = false;
     let mut atom_quantifiable = false;
 
-    while i < chars.len() {
-        let ch = chars[i];
+    while i < units.len() {
+        let ch = units[i];
         match ch {
-            '\\' => {
+            0x5C /* \\ */ => {
                 i += 1;
-                let Some(&esc) = chars.get(i) else {
+                let Some(&esc) = units.get(i) else {
                     return false; // trailing unescaped backslash
                 };
                 i += 1;
-                if esc == 'k' {
-                    if chars.get(i) == Some(&'<') {
+                if esc == b'k' as u16 {
+                    if units.get(i) == Some(&(b'<' as u16)) {
                         let save_i = i;
                         i += 1;
-                        if let Some(name) = parse_regexp_identifier_name(&chars, &mut i, '>') {
+                        if let Some(name) =
+                            parse_regexp_identifier_name(&units, &mut i, b'>' as u16)
+                        {
                             named_refs.push(Some(name));
                         } else {
                             // If the pattern has no named capturing groups, JS treats `\k`
@@ -711,25 +722,25 @@ fn is_valid_ecmascript_regex(pattern: &str) -> bool {
                     }
                     atom_quantifiable = true;
                 } else {
-                    atom_quantifiable = !matches!(esc, 'b' | 'B');
+                    atom_quantifiable = esc != b'b' as u16 && esc != b'B' as u16;
                 }
             }
-            '[' => {
+            0x5B /* [ */ => {
                 i += 1;
-                if chars.get(i) == Some(&'^') {
+                if units.get(i) == Some(&(b'^' as u16)) {
                     i += 1;
                 }
                 let mut closed = false;
                 let mut prev_atom: Option<u32> = None;
                 let mut expect_range_end = false;
-                while i < chars.len() {
-                    if chars[i] == ']' {
+                while i < units.len() {
+                    if units[i] == b']' as u16 {
                         i += 1;
                         closed = true;
                         break;
                     }
-                    if chars[i] == '-' && !expect_range_end && prev_atom.is_some() {
-                        if chars.get(i + 1) == Some(&']') {
+                    if units[i] == b'-' as u16 && !expect_range_end && prev_atom.is_some() {
+                        if units.get(i + 1) == Some(&(b']' as u16)) {
                             // Trailing '-' before ']' is literal.
                             i += 1;
                             prev_atom = None;
@@ -739,7 +750,8 @@ fn is_valid_ecmascript_regex(pattern: &str) -> bool {
                         expect_range_end = true;
                         continue;
                     }
-                    let Ok(atom) = parse_char_class_atom(&chars, &mut i, &mut saw_k_escape_in_class)
+                    let Ok(atom) =
+                        parse_char_class_atom(&units, &mut i, &mut saw_k_escape_in_class)
                     else {
                         return false;
                     };
@@ -760,12 +772,12 @@ fn is_valid_ecmascript_regex(pattern: &str) -> bool {
                 }
                 atom_quantifiable = true;
             }
-            '(' => {
+            0x28 /* ( */ => {
                 i += 1;
-                if chars.get(i) == Some(&'?') {
+                if units.get(i) == Some(&(b'?' as u16)) {
                     i += 1;
-                    match chars.get(i) {
-                        Some(':') | Some('=') | Some('!') => {
+                    match units.get(i) {
+                        Some(0x3A /* : */) | Some(0x3D /* = */) | Some(0x21 /* ! */) => {
                             i += 1;
                             scopes.push(RegexScope {
                                 own_name: None,
@@ -774,8 +786,11 @@ fn is_valid_ecmascript_regex(pattern: &str) -> bool {
                                 quantifiable: true,
                             });
                         }
-                        Some('i') | Some('m') | Some('s') | Some('-') => {
-                            if !parse_inline_modifier_group(&chars, &mut i) {
+                        Some(0x69 /* i */)
+                        | Some(0x6D /* m */)
+                        | Some(0x73 /* s */)
+                        | Some(0x2D /* - */) => {
+                            if !parse_inline_modifier_group(&units, &mut i) {
                                 return false;
                             }
                             scopes.push(RegexScope {
@@ -785,10 +800,10 @@ fn is_valid_ecmascript_regex(pattern: &str) -> bool {
                                 quantifiable: true,
                             });
                         }
-                        Some('<') => {
+                        Some(0x3C /* < */) => {
                             i += 1;
-                            match chars.get(i) {
-                                Some('=') | Some('!') => {
+                            match units.get(i) {
+                                Some(0x3D /* = */) | Some(0x21 /* ! */) => {
                                     i += 1;
                                     scopes.push(RegexScope {
                                         own_name: None,
@@ -800,7 +815,7 @@ fn is_valid_ecmascript_regex(pattern: &str) -> bool {
                                 Some(_) => {
                                     // Named capturing group (?<name>...)
                                     let Some(name) =
-                                        parse_regexp_identifier_name(&chars, &mut i, '>')
+                                        parse_regexp_identifier_name(&units, &mut i, b'>' as u16)
                                     else {
                                         return false;
                                     };
@@ -834,7 +849,7 @@ fn is_valid_ecmascript_regex(pattern: &str) -> bool {
                 }
                 atom_quantifiable = false;
             }
-            ')' => {
+            0x29 /* ) */ => {
                 if scopes.len() <= 1 {
                     return false;
                 }
@@ -849,7 +864,7 @@ fn is_valid_ecmascript_regex(pattern: &str) -> bool {
                 }
                 atom_quantifiable = closed.quantifiable;
             }
-            '|' => {
+            0x7C /* | */ => {
                 i += 1;
                 if let Some(scope) = scopes.last_mut() {
                     scope
@@ -858,23 +873,23 @@ fn is_valid_ecmascript_regex(pattern: &str) -> bool {
                 }
                 atom_quantifiable = false;
             }
-            '*' | '+' | '?' => {
+            0x2A /* * */ | 0x2B /* + */ | 0x3F /* ? */ => {
                 if !atom_quantifiable {
                     return false;
                 }
                 i += 1;
-                if chars.get(i) == Some(&'?') {
+                if units.get(i) == Some(&(b'?' as u16)) {
                     i += 1;
                 }
                 atom_quantifiable = false;
             }
-            '{' => {
-                if let Some((next_i, valid_bounds)) = parse_quantifier_brace(&chars, i) {
+            0x7B /* { */ => {
+                if let Some((next_i, valid_bounds)) = parse_quantifier_brace(&units, i) {
                     if !atom_quantifiable || !valid_bounds {
                         return false;
                     }
                     i = next_i;
-                    if chars.get(i) == Some(&'?') {
+                    if units.get(i) == Some(&(b'?' as u16)) {
                         i += 1;
                     }
                     atom_quantifiable = false;
@@ -883,7 +898,7 @@ fn is_valid_ecmascript_regex(pattern: &str) -> bool {
                     atom_quantifiable = true;
                 }
             }
-            '^' | '$' => {
+            0x5E /* ^ */ | 0x24 /* $ */ => {
                 i += 1;
                 atom_quantifiable = false;
             }
@@ -3825,6 +3840,69 @@ mod tests {
                         }
                     },
                     {
+                        "name": "bad_astral_range",
+                        "description": "Astral character class range reversed in UTF-16",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "x": { "type": "string", "pattern": "[😀-🙏]" }
+                            }
+                        }
+                    },
+                    {
+                        "name": "bad_braced_u_range",
+                        "description": "Braced unicode escape range in non-u character class",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "x": { "type": "string", "pattern": "[\\u{1F600}-\\u{1F64F}]" }
+                            }
+                        }
+                    },
+                    {
+                        "name": "bad_braced_u_range_prop",
+                        "description": "Braced unicode escape range in patternProperties key",
+                        "inputSchema": {
+                            "type": "object",
+                            "patternProperties": {
+                                "[\\u{1F600}-\\u{1F64F}]": { "type": "string" }
+                            }
+                        }
+                    },
+                    {
+                        "name": "bad_ident_superscript",
+                        "description": "Non-ID_Continue superscript in capture group name",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "x": { "type": "string", "pattern": "(?<m²>x)\\k<m²>" }
+                            }
+                        }
+                    },
+                    {
+                        "name": "bad_ident_superscript_prop",
+                        "description": "Non-ID_Continue superscript in patternProperties key",
+                        "inputSchema": {
+                            "type": "object",
+                            "patternProperties": {
+                                "(?<m²>x)\\k<m²>": { "type": "string" }
+                            }
+                        }
+                    },
+                    {
+                        "name": "combining_ident_tool",
+                        "description": "Healthy tool using ID_Continue combining mark and BMP range",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "x": { "type": "string", "pattern": "(?<e\u{0301}>[\\u0061-\\u007a]+)-\\k<e\u{0301}>" }
+                            },
+                            "patternProperties": {
+                                "^(?<e\u{0301}>[a-z]+)-\\k<e\u{0301}>$": { "type": "string" }
+                            }
+                        }
+                    },
+                    {
                         "name": "inline_mod_tool",
                         "description": "Tool using valid ES2025 inline modifier and named backref",
                         "inputSchema": {
@@ -3858,9 +3936,10 @@ mod tests {
         let cat = parse_tools_list_response(resp.to_string().as_bytes(), "req-1", &desc, 128).unwrap();
         assert_eq!(cat.group_summary.len(), 240);
         let kept_names: Vec<&str> = cat.tools.iter().map(|t| t.name.as_str()).collect();
-        assert_eq!(kept_names, vec!["inline_mod_tool", "valid_tool"]);
+        assert_eq!(kept_names, vec!["combining_ident_tool", "inline_mod_tool", "valid_tool"]);
         assert_eq!(cat.tools[0].access_class, "execute");
         assert_eq!(cat.tools[1].access_class, "execute");
+        assert_eq!(cat.tools[2].access_class, "execute");
 
         // Direct JS regex validator coverage (ECMAScript 2025 Annex B non-unicode)
         for good in [
@@ -3872,6 +3951,13 @@ mod tests {
             "a{0,0}",
             "a{1,}",
             "a{not_a_quantifier}",
+            // UTF-16 character class & non-unicode \u{...} literal semantics
+            r"[\u0061-\u007a]",
+            r"[\uD800-\uDFFF]",
+            r"[\u{61}-~]",
+            r"[\u{61}-}]",
+            r"[\u{123456789}]",
+            "😀+",
             // Named backreferences (backward, forward, escaped, Annex B without named groups)
             r"(?<id>[0-9]+)-\k<id>",
             r"\k<id>-(?<id>[0-9]+)",
@@ -3879,6 +3965,15 @@ mod tests {
             r"(?<ab>x)-\k<a\u0062>",
             r"(?<a\u{62}>x)-\k<ab>",
             r"(?<a\u0031>x)-\k<a1>",
+            "(?<e\u{0301}>x)\\k<e\u{0301}>",
+            r"(?<e\u0301>x)\k<e\u0301>",
+            r"(?<a\u200C>x)\k<a\u200C>",
+            r"(?<a\u200D>x)\k<a\u200D>",
+            r"(?<a·b>x)\k<a·b>",
+            r"(?<𝐀>x)\k<𝐀>",
+            r"(?<\uD835\uDC00>x)\k<𝐀>",
+            r"(?<中文>x)\k<中文>",
+            r"(?<π_1>x)\k<π_1>",
             r"\k<typo>",
             r"\k",
             r"\k<>",
@@ -3926,6 +4021,13 @@ mod tests {
             r"(?<a>(?<b>x))(?<b>y)",
             r"((?<a>x)|(?<b>y))((?<b>z)|(?<a>w))",
             r"(?<a\u0062>x)(?<ab>y)",
+            // ECMAScript ID_Start / ID_Continue rejections
+            r"(?<m²>x)\k<m²>",
+            r"(?<a½>x)",
+            r"(?<a①>x)",
+            r"(?<·a>x)",
+            r"(?<\u200C>x)",
+            r"(?<\u0301>x)",
             // Invalid named backreferences when named capturing groups exist
             r"(?<id>[0-9]+)-\k<typo>",
             r"(?<id>[0-9]+)-\k",
@@ -3953,7 +4055,7 @@ mod tests {
             "(?d:abc)",
             "(?i)",
             "(?i:abc",
-            // Quantifiers & character class ranges
+            // Quantifiers & UTF-16 character class ranges
             "a{5,2}",
             "a{9999999999999999999999,1}",
             "a++",
@@ -3964,6 +4066,15 @@ mod tests {
             r"\b+",
             r"\B?",
             "[z-a]",
+            "[😀-🙏]",
+            "[🙏-a]",
+            r"[\u{1F600}-\u{1F64F}]",
+            r"[\uD83D\uDE00-\uD83D\uDE4F]",
+            r"[\uDFFF-\uD800]",
+            r"[\u{61}-z]",
+            r"[\u{61}-\u{62}]",
+            r"[\u{61}-|]",
+            r"[\u{10}-\x60]",
             r"[\08-\09]",
             r"[\77-\78]",
             r"[\100-\077]",
