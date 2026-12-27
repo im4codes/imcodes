@@ -14497,8 +14497,15 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     setDeletingAttachmentKeys((current) => new Set(current).add(attachmentKey));
     try {
       if (inferredId && (attachment.serverId || serverId)) {
+        const externalRelayOrigin = ws?.getExternalRelayOrigin?.() ?? null;
         if (isShareScopedSession && activeSession?.name) {
-          await deleteAttachment(attachment.serverId || serverId!, inferredId, activeSession.name);
+          if (externalRelayOrigin) {
+            await deleteAttachment(attachment.serverId || serverId!, inferredId, activeSession.name, { externalRelayOrigin });
+          } else {
+            await deleteAttachment(attachment.serverId || serverId!, inferredId, activeSession.name);
+          }
+        } else if (externalRelayOrigin) {
+          await deleteAttachment(attachment.serverId || serverId!, inferredId, undefined, { externalRelayOrigin });
         } else {
           await deleteAttachment(attachment.serverId || serverId!, inferredId);
         }
@@ -14516,7 +14523,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         return next;
       });
     }
-  }, [activeSession?.name, closeQuickSuggestions, composerUploadKey, deletingAttachmentKeys, isShareScopedSession, serverId, t]);
+  }, [activeSession?.name, closeQuickSuggestions, composerUploadKey, deletingAttachmentKeys, isShareScopedSession, serverId, t, ws]);
 
   // Voice notepad, after review. A short transcript is one ordinary message
   // through the same send path as dictation. A long one is uploaded as a
@@ -18028,6 +18035,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 {...(a.id ? { attachmentId: a.id } : {})}
                 {...((a.serverId || serverId) ? { serverId: a.serverId || serverId } : {})}
                 {...(isShareScopedSession && activeSession?.name ? { sessionName: activeSession.name } : {})}
+                {...(ws?.getExternalRelayOrigin?.() ? { externalRelayOrigin: ws.getExternalRelayOrigin() } : {})}
                 removing={deletingAttachmentKeys.has(a.id ?? a.path)}
                 onRemove={() => { void handleRemoveAttachment(a); }}
               />

@@ -636,10 +636,36 @@ function assertHttpFileRelayEnabled(): void {
   }
 }
 
-export async function buildAttachmentDownloadUrl(serverId: string, attachmentId: string, sessionName?: string): Promise<string> {
+export async function buildAttachmentDownloadUrl(
+  serverId: string,
+  attachmentId: string,
+  sessionName?: string,
+  options?: { externalRelayOrigin?: string | null },
+): Promise<string> {
   assertHttpFileRelayEnabled();
   const encodedServerId = encodeURIComponent(serverId);
   const encodedAttachmentId = encodeURIComponent(attachmentId);
+  const rawExternalRelay = options?.externalRelayOrigin?.trim() || '';
+  if (rawExternalRelay) {
+    const { normalizeRelayOrigin, relayApiFetch } = await import('./multi-relay.js');
+    const normalizedExternal = normalizeRelayOrigin(rawExternalRelay);
+    if (!normalizedExternal) {
+      throw new ApiError(0, 'invalid_relay_origin');
+    }
+    const normalizedPrimary = normalizeRelayOrigin(_baseUrl || (typeof window !== 'undefined' ? window.location.origin : ''));
+    if (!normalizedPrimary || normalizedExternal !== normalizedPrimary) {
+      const tokenRes = await relayApiFetch<{ token?: string }>(
+        normalizedExternal,
+        withSessionName(`/api/server/${encodedServerId}/uploads/${encodedAttachmentId}/download-token`, sessionName),
+        { method: 'POST' },
+      );
+      const downloadToken = tokenRes?.token;
+      if (!downloadToken || typeof downloadToken !== 'string' || downloadToken.length < 32) {
+        throw new Error('Failed to acquire download token');
+      }
+      return `${normalizedExternal}/api/server/${encodedServerId}/uploads/${encodedAttachmentId}/download?token=${encodeURIComponent(downloadToken)}`;
+    }
+  }
   const baseUrl = _baseUrl || window.location.origin;
   if (!isNative()) {
     return withSessionName(`${baseUrl}/api/server/${encodedServerId}/uploads/${encodedAttachmentId}/download`, sessionName);
@@ -3817,7 +3843,14 @@ export async function reorderSubSessions(serverId: string, ids: string[]): Promi
 export async function fetchTimelineHistoryHttp(
   serverId: string,
   sessionName: string,
-  opts: { afterTs?: number; beforeTs?: number; limit?: number; timeoutMs?: number; accountUserId?: string | null } = {},
+  opts: {
+    afterTs?: number;
+    beforeTs?: number;
+    limit?: number;
+    timeoutMs?: number;
+    accountUserId?: string | null;
+    externalRelayOrigin?: string | null;
+  } = {},
 ): Promise<(
   Omit<TimelinePayloadMetadata, 'nextCursor' | 'detailRefs'>
   & {
@@ -3836,30 +3869,54 @@ export async function fetchTimelineHistoryHttp(
   if (typeof opts.limit === 'number' && Number.isFinite(opts.limit)) params.set('limit', String(opts.limit));
   const timeout = createTimeoutSignal(opts.timeoutMs ?? 2_500);
   try {
-    const result = await apiFetch<{
-      sessionName: string;
-      epoch: number | null;
-      events: unknown[];
-      hasMore?: boolean;
-      nextCursor?: TimelineCursor | number | null;
-      legacyBeforeTs?: number;
-      earliestTs?: number;
-      status?: TimelinePayloadMetadata['status'];
-      errorReason?: string;
-      source?: TimelinePayloadMetadata['source'];
-      payloadBytes?: number;
-      actualPayloadBytes?: number;
-      payloadTruncated?: boolean;
-      cursorReset?: boolean;
-      droppedEvents?: number;
-      truncatedEvents?: number;
-      detailRefs?: TimelineDetailRef[];
-      recoverable?: boolean;
-    }>(`/api/server/${encodeURIComponent(serverId)}/timeline/history/full?${params.toString()}`, {
-      method: 'GET',
+    const reqPath = `/api/server/${encodeURIComponent(serverId)}/timeline/history/full?${params.toString()}`;
+    const reqOpts = {
+      method: 'GET' as const,
       signal: timeout.signal,
       ...(opts.accountUserId !== undefined ? { accountUserId: opts.accountUserId } : {}),
-    });
+      ...(typeof opts.timeoutMs === 'number' ? { timeoutMs: opts.timeoutMs } : {}),
+    };
+    const result = opts.externalRelayOrigin?.trim()
+      ? await (await import('./multi-relay.js')).relayApiFetch<{
+          sessionName: string;
+          epoch: number | null;
+          events: unknown[];
+          hasMore?: boolean;
+          nextCursor?: TimelineCursor | number | null;
+          legacyBeforeTs?: number;
+          earliestTs?: number;
+          status?: TimelinePayloadMetadata['status'];
+          errorReason?: string;
+          source?: TimelinePayloadMetadata['source'];
+          payloadBytes?: number;
+          actualPayloadBytes?: number;
+          payloadTruncated?: boolean;
+          cursorReset?: boolean;
+          droppedEvents?: number;
+          truncatedEvents?: number;
+          detailRefs?: TimelineDetailRef[];
+          recoverable?: boolean;
+        }>(opts.externalRelayOrigin, reqPath, reqOpts)
+      : await apiFetch<{
+          sessionName: string;
+          epoch: number | null;
+          events: unknown[];
+          hasMore?: boolean;
+          nextCursor?: TimelineCursor | number | null;
+          legacyBeforeTs?: number;
+          earliestTs?: number;
+          status?: TimelinePayloadMetadata['status'];
+          errorReason?: string;
+          source?: TimelinePayloadMetadata['source'];
+          payloadBytes?: number;
+          actualPayloadBytes?: number;
+          payloadTruncated?: boolean;
+          cursorReset?: boolean;
+          droppedEvents?: number;
+          truncatedEvents?: number;
+          detailRefs?: TimelineDetailRef[];
+          recoverable?: boolean;
+        }>(reqPath, reqOpts);
     return {
       events: Array.isArray(result.events) ? result.events : [],
       epoch: result.epoch ?? null,
@@ -3917,14 +3974,22 @@ export interface TimelineTextTailItem {
 export async function fetchTimelineTextTailHttp(
   serverId: string,
   sessionName: string,
+  opts?: { externalRelayOrigin?: string | null },
 ): Promise<{ events: TimelineTextTailItem[] } | null> {
   const params = new URLSearchParams();
   params.set('sessionName', sessionName);
+  const reqPath = `/api/server/${encodeURIComponent(serverId)}/timeline/text-tail?${params.toString()}`;
   try {
-    const result = await apiFetch<{ sessionName: string; events: TimelineTextTailItem[] }>(
-      `/api/server/${encodeURIComponent(serverId)}/timeline/text-tail?${params.toString()}`,
-      { method: 'GET' },
-    );
+    const result = opts?.externalRelayOrigin?.trim()
+      ? await (await import('./multi-relay.js')).relayApiFetch<{ sessionName: string; events: TimelineTextTailItem[] }>(
+          opts.externalRelayOrigin,
+          reqPath,
+          { method: 'GET' },
+        )
+      : await apiFetch<{ sessionName: string; events: TimelineTextTailItem[] }>(
+          reqPath,
+          { method: 'GET' },
+        );
     return {
       events: Array.isArray(result.events) ? result.events : [],
     };
@@ -4551,10 +4616,30 @@ export async function uploadFile(
   signal?: AbortSignal,
   sessionName?: string,
   destinationDirectory?: string,
-  options?: { skipR2Fallback?: boolean; preferRelay?: boolean },
+  options?: { skipR2Fallback?: boolean; preferRelay?: boolean; externalRelayOrigin?: string | null },
 ): Promise<{ ok: boolean; attachment: AttachmentRefResponse }> {
+  const externalRelayOrigin = options?.externalRelayOrigin?.trim() || null;
+  let externalBearer: string | null = null;
+  let resolvedExternalOrigin: string | null = null;
+  if (externalRelayOrigin) {
+    const { getPcAppRelaysBridge, normalizeRelayOrigin } = await import('./multi-relay.js');
+    const normalizedExt = normalizeRelayOrigin(externalRelayOrigin);
+    if (!normalizedExt) throw new ApiError(0, 'invalid_relay_origin');
+    const normalizedPrimary = normalizeRelayOrigin(_baseUrl || (typeof window !== 'undefined' ? window.location.origin : ''));
+    if (!normalizedPrimary || normalizedExt !== normalizedPrimary) {
+      resolvedExternalOrigin = normalizedExt;
+      if (getPcAppRelaysBridge() || !isNative()) {
+        throw new ApiError(503, 'external_relay_http_upload_unsupported');
+      }
+      const { getActiveAccountId, getSavedAccountCredentials } = await import('./biometric-auth-v3.js');
+      const activeUserId = await getActiveAccountId(normalizedExt);
+      const creds = activeUserId ? await getSavedAccountCredentials(normalizedExt, activeUserId) : null;
+      if (!creds?.apiKey) throw new ApiError(401, 'missing_credential');
+      externalBearer = creds.apiKey;
+    }
+  }
   return withBackgroundTransferKeepAlive(async () => {
-    const canUseR2 = !options?.skipR2Fallback && !destinationDirectory;
+    const canUseR2 = !resolvedExternalOrigin && !options?.skipR2Fallback && !destinationDirectory;
     const preferR2 = canUseR2 && options?.preferRelay;
     if (canUseR2 && (isServerR2RelayEnabled()
       || (preferR2 && hasSavedR2MultipartUpload(getExpectedUserId(), serverId, file, clientUploadId, sessionName)))) {
@@ -4587,6 +4672,7 @@ export async function uploadFile(
     if (!clientUploadId) {
       const result = await uploadFileRequest({
         serverId, file, wholeFile: file, offset: 0, emitProgress, signal, sessionName, destinationDirectory,
+        ...(resolvedExternalOrigin ? { externalRelayOrigin: resolvedExternalOrigin, externalBearer } : {}),
       });
       if (!('attachment' in result)) throw new ApiError(500, 'upload_incomplete');
       return result;
@@ -4610,6 +4696,7 @@ export async function uploadFile(
           signal,
           sessionName,
           destinationDirectory,
+          ...(resolvedExternalOrigin ? { externalRelayOrigin: resolvedExternalOrigin, externalBearer } : {}),
         });
         if ('attachment' in result) return result;
         if (!Number.isSafeInteger(result.committedBytes)
@@ -4675,6 +4762,8 @@ function uploadFileRequest(options: {
   signal?: AbortSignal;
   sessionName?: string;
   destinationDirectory?: string;
+  externalRelayOrigin?: string | null;
+  externalBearer?: string | null;
 }): Promise<UploadFileRequestResult> {
   assertHttpFileRelayEnabled();
   const maybeBlob = materializeBlob(options.file);
@@ -4701,6 +4790,8 @@ function sendUploadFileXhr(options: {
   signal?: AbortSignal;
   sessionName?: string;
   destinationDirectory?: string;
+  externalRelayOrigin?: string | null;
+  externalBearer?: string | null;
 }): Promise<UploadFileRequestResult> {
   const form = new FormData();
   form.append(FILE_TRANSFER_RESUMABLE_UPLOAD_FIELD.FILE, options.file, options.wholeFile.name);
@@ -4721,11 +4812,17 @@ function sendUploadFileXhr(options: {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     let uploadProgressObserved = false;
-    xhr.open('POST', withSessionName(`${_baseUrl}/api/server/${options.serverId}/upload`, options.sessionName));
+    const uploadBaseUrl = options.externalRelayOrigin || _baseUrl;
+    xhr.open('POST', withSessionName(`${uploadBaseUrl}/api/server/${options.serverId}/upload`, options.sessionName));
     xhr.setRequestHeader('Accept', 'application/x-ndjson, application/json');
 
-    // Auth headers (same as rawFetch)
-    if (_apiKey) {
+    // Auth headers — external relay uploads NEVER send primary _apiKey or cookies.
+    if (options.externalRelayOrigin) {
+      if (options.externalBearer) {
+        xhr.setRequestHeader('Authorization', `Bearer ${options.externalBearer}`);
+      }
+      xhr.withCredentials = false;
+    } else if (_apiKey) {
       xhr.setRequestHeader('Authorization', `Bearer ${_apiKey}`);
     } else {
       xhr.withCredentials = true;
@@ -4903,10 +5000,19 @@ function sendUploadFileXhr(options: {
   });
 }
 
-export async function deleteAttachment(serverId: string, attachmentId: string, sessionName?: string): Promise<void> {
-  await apiFetch(withSessionName(`/api/server/${encodeURIComponent(serverId)}/uploads/${encodeURIComponent(attachmentId)}`, sessionName), {
-    method: 'DELETE',
-  });
+export async function deleteAttachment(
+  serverId: string,
+  attachmentId: string,
+  sessionName?: string,
+  options?: { externalRelayOrigin?: string | null },
+): Promise<void> {
+  const path = withSessionName(`/api/server/${encodeURIComponent(serverId)}/uploads/${encodeURIComponent(attachmentId)}`, sessionName);
+  if (options?.externalRelayOrigin?.trim()) {
+    const { relayApiFetch } = await import('./multi-relay.js');
+    await relayApiFetch(options.externalRelayOrigin, path, { method: 'DELETE' });
+    return;
+  }
+  await apiFetch(path, { method: 'DELETE' });
 }
 
 export interface AttachmentDownloadWritable {
@@ -4972,10 +5078,16 @@ export async function streamAttachmentDownloadToWritable(
   signal?: AbortSignal,
   onProgress?: (progress: AttachmentDownloadProgress) => void,
   resumeFromBytes = 0,
+  options?: { externalRelayOrigin?: string | null },
 ): Promise<void> {
   throwIfDownloadAborted(signal);
   assertHttpFileRelayEnabled();
-  const path = withSessionName(`/api/server/${encodeURIComponent(serverId)}/uploads/${encodeURIComponent(attachmentId)}/download`, sessionName);
+  const externalRelayOrigin = options?.externalRelayOrigin?.trim() || null;
+  let path = withSessionName(`/api/server/${encodeURIComponent(serverId)}/uploads/${encodeURIComponent(attachmentId)}/download`, sessionName);
+  let externalDownloadUrl: string | null = null;
+  if (externalRelayOrigin) {
+    externalDownloadUrl = await buildAttachmentDownloadUrl(serverId, attachmentId, sessionName, { externalRelayOrigin });
+  }
   if (!Number.isSafeInteger(resumeFromBytes) || resumeFromBytes < 0) {
     throw new ApiError(400, 'download_resume_offset_invalid');
   }
@@ -4986,7 +5098,14 @@ export async function streamAttachmentDownloadToWritable(
     const before = state.loadedBytes;
     try {
       assertHttpFileRelayEnabled();
-      await streamAttachmentDownloadAttempt(path, writable, state, signal, onProgress);
+      await streamAttachmentDownloadAttempt(
+        externalDownloadUrl ?? path,
+        writable,
+        state,
+        signal,
+        onProgress,
+        Boolean(externalDownloadUrl),
+      );
       return;
     } catch (error) {
       throwIfDownloadAborted(signal);
@@ -4999,6 +5118,9 @@ export async function streamAttachmentDownloadToWritable(
       }
       const backoff = ATTACHMENT_DOWNLOAD_RESUME.BACKOFF_MS;
       await waitBeforeResume(backoff[Math.min(withoutProgress, backoff.length) - 1]!, signal);
+      if (externalRelayOrigin) {
+        externalDownloadUrl = await buildAttachmentDownloadUrl(serverId, attachmentId, sessionName, { externalRelayOrigin });
+      }
     }
   }
 }
@@ -5009,16 +5131,24 @@ async function streamAttachmentDownloadAttempt(
   state: { loadedBytes: number; totalBytes: number | null },
   signal: AbortSignal | undefined,
   onProgress: ((progress: AttachmentDownloadProgress) => void) | undefined,
+  isExternalUrl = false,
 ): Promise<void> {
   throwIfDownloadAborted(signal);
   assertHttpFileRelayEnabled();
   const resumeFrom = state.loadedBytes;
   let res: Response;
   try {
-    res = await rawFetch(path, {
-      signal,
-      ...(resumeFrom > 0 ? { headers: { Range: formatFileTransferRangeRequest(resumeFrom) } } : {}),
-    });
+    const rangeHeaders = resumeFrom > 0 ? { Range: formatFileTransferRangeRequest(resumeFrom) } : undefined;
+    res = isExternalUrl
+      ? await fetch(path, {
+          signal,
+          credentials: 'omit',
+          ...(rangeHeaders ? { headers: rangeHeaders } : {}),
+        })
+      : await rawFetch(path, {
+          signal,
+          ...(rangeHeaders ? { headers: rangeHeaders } : {}),
+        });
   } catch (error) {
     throwIfDownloadAborted(signal);
     throw new AttachmentDownloadInterrupted('download_request_failed', error);
@@ -5084,8 +5214,9 @@ async function openNativeAttachmentDownload(
   attachmentId: string,
   sessionName?: string,
   signal?: AbortSignal,
+  options?: { externalRelayOrigin?: string | null },
 ): Promise<void> {
-  const downloadUrl = await buildAttachmentDownloadUrl(serverId, attachmentId, sessionName);
+  const downloadUrl = await buildAttachmentDownloadUrl(serverId, attachmentId, sessionName, options);
   throwIfDownloadAborted(signal);
   const { Browser } = await import('@capacitor/browser');
   await Browser.open({ url: downloadUrl });
@@ -5096,11 +5227,12 @@ async function triggerAttachmentBrowserAnchor(
   attachmentId: string,
   sessionName?: string,
   signal?: AbortSignal,
+  options?: { externalRelayOrigin?: string | null },
 ): Promise<void> {
   // Let the browser stream the authenticated HTTP response itself.  The old
   // fetch→Blob→object-URL path made a large fallback consume the entire file
   // in renderer memory.
-  const url = await buildAttachmentDownloadUrl(serverId, attachmentId, sessionName);
+  const url = await buildAttachmentDownloadUrl(serverId, attachmentId, sessionName, options);
   throwIfDownloadAborted(signal);
   const anchor = document.createElement('a');
   anchor.href = url;
@@ -5138,10 +5270,13 @@ export async function downloadAttachment(
   attachmentId: string,
   sessionName?: string,
   signal?: AbortSignal,
-  options?: { preferRelay?: boolean; skipR2Fallback?: boolean },
+  options?: { preferRelay?: boolean; skipR2Fallback?: boolean; externalRelayOrigin?: string | null },
 ): Promise<void> {
   throwIfDownloadAborted(signal);
-  const { useR2, allowServerR2 } = resolveR2RelayDownloadPolicy(options);
+  const externalRelayOrigin = options?.externalRelayOrigin?.trim() || null;
+  const { useR2, allowServerR2 } = externalRelayOrigin
+    ? { useR2: false, allowServerR2: false }
+    : resolveR2RelayDownloadPolicy(options);
   if (useR2) {
     let relayTransfer: string | undefined;
     let transferSignal: AbortSignal | undefined;
@@ -5177,12 +5312,13 @@ export async function downloadAttachment(
   }
   // Native: acquire a one-time token and hand off to the system browser.
   assertHttpFileRelayEnabled();
+  const urlOpts = externalRelayOrigin ? { externalRelayOrigin } : undefined;
   if (isNative()) {
-    await openNativeAttachmentDownload(serverId, attachmentId, sessionName, signal);
+    await openNativeAttachmentDownload(serverId, attachmentId, sessionName, signal, urlOpts);
     return;
   }
 
-  await triggerAttachmentBrowserAnchor(serverId, attachmentId, sessionName, signal);
+  await triggerAttachmentBrowserAnchor(serverId, attachmentId, sessionName, signal, urlOpts);
 }
 
 /**
@@ -5196,8 +5332,10 @@ export async function downloadAttachmentToCenter(
   suggestedName?: string,
   sessionName?: string,
   preselectedDestination?: DirectPreviewDownloadDestination | null,
-  options?: { preferRelay?: boolean; skipR2Fallback?: boolean },
+  options?: { preferRelay?: boolean; skipR2Fallback?: boolean; externalRelayOrigin?: string | null },
 ): Promise<void> {
+  const externalRelayOrigin = options?.externalRelayOrigin?.trim() || null;
+  const urlOpts = externalRelayOrigin ? { externalRelayOrigin } : undefined;
   const displayName = suggestedName?.trim() || attachmentId;
   let destination = preselectedDestination;
   if (destination === undefined) {
@@ -5222,7 +5360,9 @@ export async function downloadAttachmentToCenter(
       return;
     }
     try {
-      const { useR2, allowServerR2 } = resolveR2RelayDownloadPolicy(options);
+      const { useR2, allowServerR2 } = externalRelayOrigin
+        ? { useR2: false, allowServerR2: false }
+        : resolveR2RelayDownloadPolicy(options);
       if (useR2) {
         let r2Url: string | null = null;
         try {
@@ -5298,14 +5438,14 @@ export async function downloadAttachmentToCenter(
       assertHttpFileRelayEnabled();
       if (isNative()) {
         updateDownloadTransfer(transfer.id, DOWNLOAD_TRANSFER_ROUTE.BROWSER, DOWNLOAD_TRANSFER_STATUS.PREPARING, Date.now(), signal);
-        await openNativeAttachmentDownload(serverId, attachmentId, sessionName, signal);
+        await openNativeAttachmentDownload(serverId, attachmentId, sessionName, signal, urlOpts);
         completeDownloadTransfer(transfer.id, true, Date.now(), signal);
         return;
       }
 
       if (!destination) {
         updateDownloadTransfer(transfer.id, DOWNLOAD_TRANSFER_ROUTE.BROWSER, DOWNLOAD_TRANSFER_STATUS.PREPARING, Date.now(), signal);
-        await triggerAttachmentBrowserAnchor(serverId, attachmentId, sessionName, signal);
+        await triggerAttachmentBrowserAnchor(serverId, attachmentId, sessionName, signal, urlOpts);
         completeDownloadTransfer(transfer.id, true, Date.now(), signal);
         return;
       }
@@ -5325,10 +5465,12 @@ export async function downloadAttachmentToCenter(
             ({ loadedBytes, totalBytes }) => {
               reportDownloadTransferProgress(transfer.id, loadedBytes, totalBytes, Date.now(), signal);
             },
+            0,
+            urlOpts,
           );
           return !signal.aborted;
         },
-        fallbackToBrowser: () => triggerAttachmentBrowserAnchor(serverId, attachmentId, sessionName, signal),
+        fallbackToBrowser: () => triggerAttachmentBrowserAnchor(serverId, attachmentId, sessionName, signal, urlOpts),
       });
     } catch (err) {
       if (isDownloadTransferPaused(transfer.id)) return;
@@ -5509,8 +5651,15 @@ export async function createControlledNodeInstallCommand(
     : mintControlledNodeInstallCommand(selection, hostServerId);
 }
 
-export async function previewAttachment(serverId: string, attachmentId: string, sessionName?: string): Promise<void> {
-  if (!isServerHttpFileRelayEnabled() && isServerR2RelayEnabled()) {
+export async function previewAttachment(
+  serverId: string,
+  attachmentId: string,
+  sessionName?: string,
+  options?: { externalRelayOrigin?: string | null },
+): Promise<void> {
+  const externalRelayOrigin = options?.externalRelayOrigin?.trim() || null;
+  const urlOpts = externalRelayOrigin ? { externalRelayOrigin } : undefined;
+  if (!externalRelayOrigin && !isServerHttpFileRelayEnabled() && isServerR2RelayEnabled()) {
     let r2Url: string | null = null;
     try {
       r2Url = await prepareR2AttachmentDownload(serverId, attachmentId, sessionName, undefined, undefined, {
@@ -5541,13 +5690,15 @@ export async function previewAttachment(serverId: string, attachmentId: string, 
   // The native shell hands the authenticated URL to the system browser (as downloadAttachment does): a blob: document opened in the app's
   // own WebView would belong to the app origin. The server's download headers (attachment/nosniff/sandbox CSP) apply there.
   if (isNative()) {
-    const nativeUrl = await buildAttachmentDownloadUrl(serverId, attachmentId, sessionName);
+    const nativeUrl = await buildAttachmentDownloadUrl(serverId, attachmentId, sessionName, urlOpts);
     const { Browser } = await import('@capacitor/browser');
     await Browser.open({ url: nativeUrl });
     return;
   }
-  const downloadUrl = await buildAttachmentDownloadUrl(serverId, attachmentId, sessionName);
-  const res = await rawFetchUrl(downloadUrl);
+  const downloadUrl = await buildAttachmentDownloadUrl(serverId, attachmentId, sessionName, urlOpts);
+  const res = externalRelayOrigin
+    ? await fetch(downloadUrl, { credentials: 'omit' })
+    : await rawFetchUrl(downloadUrl);
   if (!res.ok) {
     const body = await res.text().catch(() => '');
     throw new ApiError(res.status, body);

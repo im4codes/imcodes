@@ -2840,16 +2840,17 @@ export function uploadFileWithDirectFallback(options: {
   preferRelay?: boolean;
 }): Promise<{ ok: boolean; attachment: AttachmentRefResponse }> {
   return withBackgroundTransferKeepAlive(async () => {
+    const externalRelayOrigin = options.ws?.getExternalRelayOrigin?.() ?? null;
     const { clientUploadId, storageKey } = resumableUploadIdentity(options);
     // A newly requested upload can use the old-server path. An existing R2
     // ticket must survive a temporary feature/capability loss on reconnect.
-    const preferR2First = Boolean(options.preferRelay && !options.destinationDirectory && (
+    const preferR2First = Boolean(!externalRelayOrigin && options.preferRelay && !options.destinationDirectory && (
       isServerR2RelayEnabled()
       || hasSavedR2MultipartUpload(getFileRelayUser(), options.serverId, options.file, clientUploadId, options.sessionName)
     ));
     let r2Attempted = false;
     const tryR2Upload = async (): Promise<{ ok: boolean; attachment: AttachmentRefResponse } | null> => {
-      if (!isServerR2RelayEnabled() || options.destinationDirectory) return null;
+      if (externalRelayOrigin || !isServerR2RelayEnabled() || options.destinationDirectory) return null;
       r2Attempted = true;
       options.onMode?.(FILE_UPLOAD_TRANSPORT_MODE.RELAY);
       try {
@@ -2983,7 +2984,9 @@ export function uploadFileWithDirectFallback(options: {
     }
     options.onMode?.(FILE_UPLOAD_TRANSPORT_MODE.RELAY);
     const result = options.destinationDirectory !== undefined
-      ? await uploadFile(options.serverId, options.file, options.onProgress, clientUploadId, options.signal, options.sessionName, options.destinationDirectory)
+      ? await (externalRelayOrigin
+          ? uploadFile(options.serverId, options.file, options.onProgress, clientUploadId, options.signal, options.sessionName, options.destinationDirectory, { externalRelayOrigin })
+          : uploadFile(options.serverId, options.file, options.onProgress, clientUploadId, options.signal, options.sessionName, options.destinationDirectory))
       : uploadFile(
           options.serverId,
           options.file,
@@ -2992,7 +2995,7 @@ export function uploadFileWithDirectFallback(options: {
           options.signal,
           options.sessionName,
           undefined,
-          { skipR2Fallback: true },
+          { skipR2Fallback: true, ...(externalRelayOrigin ? { externalRelayOrigin } : {}) },
         );
     try {
       const settled = await result;
@@ -3182,8 +3185,9 @@ export async function downloadPreviewWithDirectFallback(options: {
   onSaveReady?: (save: () => Promise<void>) => void;
   preferRelay?: boolean;
 }): Promise<void> {
+  const externalRelayOrigin = options.ws?.getExternalRelayOrigin?.() ?? null;
   const tryPrepareR2 = async (): Promise<PrepareR2DownloadOutcome> => {
-    if (!isServerR2RelayEnabled()) return { status: 'inapplicable' };
+    if (externalRelayOrigin || !isServerR2RelayEnabled()) return { status: 'inapplicable' };
     try {
       const url = await prepareR2AttachmentDownload(
         options.serverId,
@@ -3315,7 +3319,7 @@ export async function downloadPreviewWithDirectFallback(options: {
     ? createNativeBlobDownloadSink()
     : null;
   const destination = callerDestination ?? nativeBlobSink?.destination ?? null;
-  if (preferR2Requested && isServerR2RelayEnabled()) {
+  if (preferR2Requested && !externalRelayOrigin && isServerR2RelayEnabled()) {
     r2FallbackAttempted = true;
     const prep = await tryPrepareR2();
     if (prep.status === 'ready') {
@@ -3328,7 +3332,7 @@ export async function downloadPreviewWithDirectFallback(options: {
     }
   }
   const runBrowserDownloadFallback = async () => {
-    if (!r2FallbackAttempted && isServerR2RelayEnabled()) {
+    if (!r2FallbackAttempted && !externalRelayOrigin && isServerR2RelayEnabled()) {
       r2FallbackAttempted = true;
       const prep = await tryPrepareR2();
       if (prep.status === 'ready') {
@@ -3346,7 +3350,7 @@ export async function downloadPreviewWithDirectFallback(options: {
       options.previewHandle,
       options.sessionName,
       options.signal,
-      { skipR2Fallback: true },
+      { skipR2Fallback: true, ...(externalRelayOrigin ? { externalRelayOrigin } : {}) },
     )))();
   };
   if (!destination) {
@@ -3398,6 +3402,7 @@ export async function downloadPreviewWithDirectFallback(options: {
           options.onProgress?.(progress);
         },
         resumeFromBytes,
+        externalRelayOrigin ? { externalRelayOrigin } : undefined,
       );
       await writer.close();
       clearDownloadResumeState(resumeStorageKey);
@@ -3468,7 +3473,7 @@ export async function downloadPreviewWithDirectFallback(options: {
         clearDownloadResumeState(resumeStorageKey);
         throw error;
       }
-      if (!r2FallbackAttempted && isServerR2RelayEnabled()) {
+      if (!r2FallbackAttempted && !externalRelayOrigin && isServerR2RelayEnabled()) {
         r2FallbackAttempted = true;
         options.onMode?.(FILE_DOWNLOAD_TRANSPORT_MODE.FALLING_BACK);
         const prep = await tryPrepareR2();
@@ -3495,7 +3500,7 @@ export async function downloadPreviewWithDirectFallback(options: {
     }
     return;
   }
-  if (!r2FallbackAttempted && isServerR2RelayEnabled()) {
+  if (!r2FallbackAttempted && !externalRelayOrigin && isServerR2RelayEnabled()) {
     r2FallbackAttempted = true;
     const prep = await tryPrepareR2();
     if (prep.status === 'ready' && await runR2Download(prep.url, callerDestination)) {

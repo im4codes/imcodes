@@ -211,6 +211,7 @@ import {
 } from '../../../src/shared/timeline/merge.js';
 import { TIMELINE_HISTORY_CONTENT_TYPES } from '../../../src/shared/timeline/types.js';
 import { fetchTimelineHistoryHttp } from '../api.js';
+import { normalizeRelayOrigin } from '../multi-relay.js';
 import { sendSessionViaHttpOptionalScope } from '../session-send-transport.js';
 import { MESSAGE_PIN_EVENT_TYPES, MESSAGE_PIN_LIMITS } from '@shared/message-pins.js';
 import { SESSION_SEND_DELIVERY_MODES } from '@shared/session-send-delivery.js';
@@ -1726,6 +1727,17 @@ function subscribeCache(cacheKey: string, listener: (events: TimelineEvent[]) =>
   return store.subscribe(wrapped);
 }
 
+function scopeRelayServerId(
+  serverId: string | null | undefined,
+  externalRelayOrigin?: string | null,
+): string | null | undefined {
+  const raw = typeof externalRelayOrigin === 'string' ? externalRelayOrigin.trim() : '';
+  if (!raw) return serverId;
+  const normalized = normalizeRelayOrigin(raw);
+  if (!normalized) return serverId;
+  return serverId ? `relay:${normalized}\0${serverId}` : `relay:${normalized}`;
+}
+
 function scopeCacheKey(serverId: string | null | undefined, sessionId: string): string {
   return scopeIncognitoTimelineCacheKey(serverId, sessionId);
 }
@@ -3209,6 +3221,7 @@ function applyVerifiedCursorToCache(
 export interface TimelinePrewarmTarget {
   serverId?: string | null;
   sessionId: string;
+  externalRelayOrigin?: string | null;
 }
 
 /**
@@ -3231,7 +3244,7 @@ export async function prewarmTimelineCacheFromDb(
     if (pendingTargets.length >= maxTargets) break;
     const sessionId = target.sessionId?.trim();
     if (!sessionId) continue;
-    const cacheKey = scopeCacheKey(target.serverId, sessionId);
+    const cacheKey = scopeCacheKey(scopeRelayServerId(target.serverId, target.externalRelayOrigin), sessionId);
     if (!cacheKey || seenKeys.has(cacheKey)) continue;
     seenKeys.add(cacheKey);
     if (isCacheKeyBlockedFromBarePromotion(cacheKey)) continue;
@@ -3304,24 +3317,24 @@ export async function prewarmTimelineSeedsFromHttp(
   const timeoutMs = options?.timeoutMs ?? 2_500;
   const startGen = prewarmGeneration;
   const seenKeys = new Set<string>();
-  const pendingTargets: { cacheKey: string; serverId: string; sessionId: string; accountUserId?: string | null }[] = [];
+  const pendingTargets: { cacheKey: string; serverId: string; sessionId: string; accountUserId?: string | null; externalRelayOrigin?: string | null }[] = [];
 
   for (const target of targets) {
     if (pendingTargets.length >= maxTargets) break;
     const serverId = target.serverId?.trim();
     const sessionId = target.sessionId?.trim();
     if (!serverId || !sessionId) continue;
-    const cacheKey = scopeCacheKey(serverId, sessionId);
+    const cacheKey = scopeCacheKey(scopeRelayServerId(serverId, target.externalRelayOrigin), sessionId);
     if (!cacheKey || seenKeys.has(cacheKey)) continue;
     seenKeys.add(cacheKey);
     if (isCacheKeyBlockedFromBarePromotion(cacheKey) || isCacheKeyIncognito(cacheKey)) continue;
     const cached = getCachedEvents(cacheKey);
     if (cached && cached.some(isGuaranteedVisibleTimelineEvent)) continue;
-    pendingTargets.push({ cacheKey, serverId, sessionId, accountUserId: target.accountUserId });
+    pendingTargets.push({ cacheKey, serverId, sessionId, accountUserId: target.accountUserId, externalRelayOrigin: target.externalRelayOrigin });
   }
 
   let warmedCount = 0;
-  for (const { cacheKey, serverId, sessionId, accountUserId } of pendingTargets) {
+  for (const { cacheKey, serverId, sessionId, accountUserId, externalRelayOrigin } of pendingTargets) {
     if (startGen !== prewarmGeneration || options?.signal?.aborted) break;
     let task = seedPrewarmInFlightByKey.get(cacheKey);
     if (!task) {
@@ -3331,6 +3344,7 @@ export async function prewarmTimelineSeedsFromHttp(
             limit: pageSize,
             timeoutMs,
             ...(accountUserId !== undefined ? { accountUserId } : {}),
+            ...(externalRelayOrigin ? { externalRelayOrigin } : {}),
           });
           if (!result || startGen !== prewarmGeneration || options?.signal?.aborted) return false;
           if (isCacheKeyBlockedFromBarePromotion(cacheKey) || isCacheKeyIncognito(cacheKey)) return false;
@@ -3813,6 +3827,8 @@ export interface UseTimelineResult {
 
 export interface UseTimelineOptions {
   incognito?: boolean;
+  /** External relay origin owning this timeline (defaults to `ws.getExternalRelayOrigin()`). */
+  externalRelayOrigin?: string | null;
   /**
    * Only the active timeline should trigger opportunistic HTTP
    * backfills. Inactive mounted timelines still stay warm via cache + WS
@@ -4269,12 +4285,17 @@ export function useTimeline(
   serverId?: string | null,
   options?: UseTimelineOptions,
 ): UseTimelineResult {
-  // IDB + memory cache key: scope by serverId to prevent cross-server pollution
-  // when different servers share the same session name (e.g. deck_cd_brain).
-  const cacheKey = sessionId ? scopeCacheKey(serverId, sessionId) : sessionId;
+  // IDB + memory cache key: scope by (relayOrigin, serverId) to prevent cross-relay
+  // and cross-server pollution when distinct relays/servers share the same IDs (e.g. srv-1 / deck_cd_brain).
+  // Primary relay keeps its existing serverId-scoped key unchanged for upgrade compatibility.
+  const externalRelayOrigin = options?.externalRelayOrigin !== undefined
+    ? (options.externalRelayOrigin ? normalizeRelayOrigin(options.externalRelayOrigin) : null)
+    : (ws?.getExternalRelayOrigin?.() ?? null);
+  const cacheServerId = scopeRelayServerId(serverId, externalRelayOrigin);
+  const cacheKey = sessionId ? scopeCacheKey(cacheServerId, sessionId) : sessionId;
   if (cacheKey && sessionId) {
-    if (options?.incognito === true) registerIncognitoTimelineSession(serverId, sessionId);
-    else if (options?.incognito === false) registerNormalTimelineSession(serverId, sessionId);
+    if (options?.incognito === true) registerIncognitoTimelineSession(cacheServerId, sessionId);
+    else if (options?.incognito === false) registerNormalTimelineSession(cacheServerId, sessionId);
   }
   const isIncognito = !!(options?.incognito || (cacheKey && isCacheKeyIncognito(cacheKey)));
   const isActiveSession = options?.isActiveSession ?? true;
@@ -4310,7 +4331,7 @@ export function useTimeline(
   // daemon WS) are still surfaced by the bootstrap effect.
   const [events, setEvents] = useState<TimelineEvent[]>(() => {
     if (!cacheKey) return markTimelineHistoryReset([]);
-    const rawSessionIdForFallback = !isIncognito && sessionId && sessionId !== cacheKey ? sessionId : undefined;
+    const rawSessionIdForFallback = !externalRelayOrigin && !isIncognito && sessionId && sessionId !== cacheKey ? sessionId : undefined;
     const seed = loadSynchronousTimelineSeed(cacheKey, rawSessionIdForFallback);
     if (seed.length === 0) return markTimelineHistoryReset([]);
     const memCached = getCachedEvents(cacheKey);
@@ -4835,7 +4856,7 @@ export function useTimeline(
       && cacheKey !== sessionId
       && !isCacheKeyBlockedFromBarePromotion(sessionId)
       && !isCacheKeyBlockedFromBarePromotion(cacheKey);
-    const rawSessionIdForFallback = !isIncognito && sessionId !== cacheKey ? sessionId : undefined;
+    const rawSessionIdForFallback = !externalRelayOrigin && !isIncognito && sessionId !== cacheKey ? sessionId : undefined;
     const seed = loadSynchronousTimelineSeed(cacheKey, rawSessionIdForFallback);
     localRestoredKeyRef.current = cacheKey;
     localRestoredIdsRef.current = new Set(seed.map((event) => event.eventId));
@@ -5103,7 +5124,7 @@ export function useTimeline(
     // tail snapshot for first paint; IndexedDB remains the fuller local source.
     // Use the fallback variant so cacheKey-scope shifts (early-mount
     // serverId resolution) still surface the prior snapshot.
-    const rawSessionIdForFallback = sessionId && sessionId !== cacheKey ? sessionId : undefined;
+    const rawSessionIdForFallback = !externalRelayOrigin && sessionId && sessionId !== cacheKey ? sessionId : undefined;
     // Keep the snapshot exactly as written (including a latest streaming text
     // saved during pagehide). Do NOT write this snapshot to the
     // GLOBAL eventsCache: a tail snapshot is low-completeness, and writing it
@@ -5190,7 +5211,7 @@ export function useTimeline(
       // when serverId resolved mid-session), status-aware so a read FAILURE is
       // never mistaken for "no history". `ensureOpen` is awaited inside the
       // read methods. See run 016f9b5b-c8f (split-key + fail-safe).
-      const rawSessionIdForFallback = sessionId && sessionId !== cacheKey ? sessionId : undefined;
+      const rawSessionIdForFallback = !externalRelayOrigin && sessionId && sessionId !== cacheKey ? sessionId : undefined;
       const hydrateCursorGen = protocolCursorGenRef.current;
       const localRead = readLocalTimelineMerged(
         db, cacheKey!, rawSessionIdForFallback, MAX_MEMORY_EVENTS,
@@ -6611,7 +6632,11 @@ export function useTimeline(
 
     try {
       const explicitAccountUserId = wsRef.current?.getExplicitAccountUserId?.();
-      const accountScopeOpts = explicitAccountUserId !== undefined ? { accountUserId: explicitAccountUserId } : {};
+      const currentRelayOrigin = wsRef.current?.getExternalRelayOrigin?.() ?? externalRelayOrigin;
+      const accountScopeOpts = {
+        ...(explicitAccountUserId !== undefined ? { accountUserId: explicitAccountUserId } : {}),
+        ...(currentRelayOrigin ? { externalRelayOrigin: currentRelayOrigin } : {}),
+      };
       const beforeResult = await fetchTimelineHistoryHttp(serverId, sessionId, {
         beforeTs: eventTs + 1,
         limit: MAX_FORWARD_PAGE_EVENTS,
@@ -7388,12 +7413,14 @@ export function useTimeline(
               ? Math.max(roundGap.lowerTs, preRefreshAnchorTs - TIMELINE_HISTORY_AFTER_TS_OVERLAP_MS)
               : roundGap.lowerTs;
             const explicitAccountUserId = wsRef.current?.getExplicitAccountUserId?.();
+            const currentRelayOrigin = wsRef.current?.getExternalRelayOrigin?.() ?? externalRelayOrigin;
             const step1FetchCursorGen = protocolCursorGenRef.current;
             const newestPage = await fetchTimelineHistoryHttp(serverId, backfillSessionId, {
               afterTs: checkAfterTs,
               limit: MAX_FORWARD_PAGE_EVENTS,
               timeoutMs: resolveBackfillTimeoutMs(opts),
               ...(explicitAccountUserId !== undefined ? { accountUserId: explicitAccountUserId } : {}),
+              ...(currentRelayOrigin ? { externalRelayOrigin: currentRelayOrigin } : {}),
             });
             if (scopeGenerationRef.current !== roundGeneration || cacheKeyRef.current !== backfillCacheKey || timelineCacheEpoch !== httpStartCacheEpoch) {
               return;
@@ -7487,12 +7514,14 @@ export function useTimeline(
                 pageBeforeTs = bt;
                 pageFetchCursorGen = protocolCursorGenRef.current;
                 const explicitAccountUserId = wsRef.current?.getExplicitAccountUserId?.();
+                const currentRelayOrigin = wsRef.current?.getExternalRelayOrigin?.() ?? externalRelayOrigin;
                 const page = await fetchTimelineHistoryHttp(serverId, backfillSessionId, {
                   afterTs: at,
                   ...(bt !== undefined ? { beforeTs: bt } : {}),
                   limit: MAX_FORWARD_PAGE_EVENTS,
                   timeoutMs: resolveBackfillTimeoutMs(opts),
                   ...(explicitAccountUserId !== undefined ? { accountUserId: explicitAccountUserId } : {}),
+                  ...(currentRelayOrigin ? { externalRelayOrigin: currentRelayOrigin } : {}),
                 });
                 currentPageEpoch = page ? page.epoch : null;
                 pageIncomplete = page ? pageIsIncomplete(page) : false;

@@ -20,7 +20,12 @@ export interface LoadFsLocalImagePreviewOptions {
   /** Optional `${size}:${floor(mtimeMs)}` fingerprint for zero-byte conditional validation. */
   cachedVersion?: string;
   /** Injectable for tests; defaults to the authenticated attachment URL builder. */
-  buildDownloadUrl?: (serverId: string, downloadId: string, sessionName?: string) => Promise<string>;
+  buildDownloadUrl?: (
+    serverId: string,
+    downloadId: string,
+    sessionName?: string,
+    options?: { externalRelayOrigin?: string | null },
+  ) => Promise<string>;
 }
 
 export interface LoadFsLocalImagePreviewResult extends ChatLocalImagePreviewResult {
@@ -113,8 +118,12 @@ export function loadFsLocalImagePreview(
         const downloadId = (message as { downloadId: string }).downloadId;
         const build = options.buildDownloadUrl ?? buildAttachmentDownloadUrl;
         const serverId = options.serverId;
+        const externalRelayOrigin = ws.getExternalRelayOrigin?.() ?? null;
         finish(() => {
-          build(serverId, downloadId, options.sessionName)
+          const request = externalRelayOrigin
+            ? build(serverId, downloadId, options.sessionName, { externalRelayOrigin })
+            : build(serverId, downloadId, options.sessionName);
+          request
             .then((dataUrl) => resolve({
               dataUrl,
               alt: pathBasename(path),

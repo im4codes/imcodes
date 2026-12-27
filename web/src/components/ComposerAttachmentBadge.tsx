@@ -28,6 +28,7 @@ export interface ComposerAttachmentBadgeProps {
   attachmentId?: string;
   serverId?: string;
   sessionName?: string;
+  externalRelayOrigin?: string | null;
   removing: boolean;
   onRemove(): void;
 }
@@ -38,7 +39,7 @@ export interface ComposerAttachmentBadgeProps {
  * chips can be told apart.
  */
 export function ComposerAttachmentBadge({
-  seq, name, path, attachmentId, serverId, sessionName, removing, onRemove,
+  seq, name, path, attachmentId, serverId, sessionName, externalRelayOrigin, removing, onRemove,
 }: ComposerAttachmentBadgeProps) {
   const { t } = useTranslation();
   // Keep the user-facing name untouched, but use the shared cross-platform
@@ -70,7 +71,10 @@ export function ComposerAttachmentBadge({
   function loadRemoteSource() {
     if (!attachmentId || !serverId || remoteTriedRef.current) { setSrc(null); setFailed(true); return; }
     remoteTriedRef.current = true;
-    void buildAttachmentDownloadUrl(serverId, attachmentId, sessionName)
+    const request = externalRelayOrigin
+      ? buildAttachmentDownloadUrl(serverId, attachmentId, sessionName, { externalRelayOrigin })
+      : buildAttachmentDownloadUrl(serverId, attachmentId, sessionName);
+    void request
       .then(setSrc)
       .catch(() => { setSrc(null); setFailed(true); });
   }

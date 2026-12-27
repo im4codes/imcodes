@@ -1519,7 +1519,11 @@ export function FileBrowser({
           dlHandleId: string,
           onUrl: (streamUrl: string) => void,
         ) => {
-          void buildAttachmentDownloadUrl(activeServerId, dlHandleId, sessionName)
+          const externalRelayOrigin = ws.getExternalRelayOrigin?.() ?? null;
+          const urlRequest = externalRelayOrigin
+            ? buildAttachmentDownloadUrl(activeServerId, dlHandleId, sessionName, { externalRelayOrigin })
+            : buildAttachmentDownloadUrl(activeServerId, dlHandleId, sessionName);
+          void urlRequest
             .then((streamUrl) => {
               if (!mountedRef.current) return;
               const stillActive = getActivePreviewCycle(filePath);
@@ -2930,13 +2934,16 @@ export function FileBrowser({
           sessionName,
           destination,
           ...(downloadOptions?.preferRelay ? { preferRelay: true } : {}),
-          httpFallback: () => downloadAttachment(
-            serverId,
-            handle,
-            sessionName,
-            signal,
-            { skipR2Fallback: true },
-          ),
+          httpFallback: () => {
+            const externalRelayOrigin = ws.getExternalRelayOrigin?.() ?? null;
+            return downloadAttachment(
+              serverId,
+              handle,
+              sessionName,
+              signal,
+              { skipR2Fallback: true, ...(externalRelayOrigin ? { externalRelayOrigin } : {}) },
+            );
+          },
           signal,
           onSaveReady: wiring.onSaveReady,
           onProgress: wiring.onProgress,

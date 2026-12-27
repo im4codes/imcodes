@@ -5156,9 +5156,13 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         suggestedName: fileName,
         sessionName: fileScopeSessionName,
         destination,
-        httpFallback: () => (sessionId
-          ? downloadAttachment(serverId, downloadId, sessionId, signal, { skipR2Fallback: true })
-          : downloadAttachment(serverId, downloadId, undefined, signal, { skipR2Fallback: true })),
+        httpFallback: () => {
+          const externalRelayOrigin = ws.getExternalRelayOrigin?.() ?? null;
+          const opts = { skipR2Fallback: true, ...(externalRelayOrigin ? { externalRelayOrigin } : {}) };
+          return sessionId
+            ? downloadAttachment(serverId, downloadId, sessionId, signal, opts)
+            : downloadAttachment(serverId, downloadId, undefined, signal, opts);
+        },
         signal,
         onSaveReady: wiring.onSaveReady,
         onProgress: wiring.onProgress,
@@ -9496,10 +9500,10 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
               );
             }
             if (item.type === 'tool-group') {
-              return <ToolCallGroup key={item.key} events={item.toolEvents!} visible={visible} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onUrlClick={urlClickHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} />;
+              return <ToolCallGroup key={item.key} events={item.toolEvents!} visible={visible} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onUrlClick={urlClickHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} externalRelayOrigin={ws?.getExternalRelayOrigin?.() ?? null} />;
             }
             if (item.type === 'tool-activity') {
-              return <ToolActivitySummary key={item.key} events={item.toolEvents!} visible={visible} nonDeveloperMode={nonDeveloperMode} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onUrlClick={urlClickHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} chatFontSize={!preview ? scaledChatFontSize : undefined} chatFontFamily={!preview ? chatFontPrefs.family : undefined} />;
+              return <ToolActivitySummary key={item.key} events={item.toolEvents!} visible={visible} nonDeveloperMode={nonDeveloperMode} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onUrlClick={urlClickHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} externalRelayOrigin={ws?.getExternalRelayOrigin?.() ?? null} chatFontSize={!preview ? scaledChatFontSize : undefined} chatFontFamily={!preview ? chatFontPrefs.family : undefined} />;
             }
             const linkedEvents = item.linkedEvents ?? [];
             if (linkedEvents.length === 0) {
@@ -9542,7 +9546,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
               ) : undefined;
               const eventNode = (
                 <ChatDeliverableBookmarkContext.Provider value={eventBookmarkCtx}>
-                  <ChatEvent event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} taskPairMergedEvents={item.taskPairMergedEvents} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onCollabJump={collabJumpHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} onResendFailed={onResendFailed} isPendingAskQuestion={isInlineTimelineAskPending(item.event!)} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} embeddedDeliverables={canEmbedInEventBubble ? eventCapsuleNode : undefined} />
+                  <ChatEvent event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} taskPairMergedEvents={item.taskPairMergedEvents} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onCollabJump={collabJumpHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} externalRelayOrigin={ws?.getExternalRelayOrigin?.() ?? null} onResendFailed={onResendFailed} isPendingAskQuestion={isInlineTimelineAskPending(item.event!)} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} embeddedDeliverables={canEmbedInEventBubble ? eventCapsuleNode : undefined} />
                 </ChatDeliverableBookmarkContext.Provider>
               );
               if (!canEmbedInEventBubble && eventCapsuleNode) {
@@ -9555,7 +9559,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
               }
               return (
                 <ChatDeliverableBookmarkContext.Provider key={item.key} value={eventBookmarkCtx}>
-                  <ChatEvent event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} taskPairMergedEvents={item.taskPairMergedEvents} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onCollabJump={collabJumpHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} onResendFailed={onResendFailed} isPendingAskQuestion={isInlineTimelineAskPending(item.event!)} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} embeddedDeliverables={canEmbedInEventBubble ? eventCapsuleNode : undefined} />
+                  <ChatEvent event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} taskPairMergedEvents={item.taskPairMergedEvents} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onCollabJump={collabJumpHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} externalRelayOrigin={ws?.getExternalRelayOrigin?.() ?? null} onResendFailed={onResendFailed} isPendingAskQuestion={isInlineTimelineAskPending(item.event!)} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} embeddedDeliverables={canEmbedInEventBubble ? eventCapsuleNode : undefined} />
                 </ChatDeliverableBookmarkContext.Provider>
               );
             }
@@ -9586,7 +9590,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
             return (
               <div key={item.key} class="chat-linked-event-group">
                 <ChatDeliverableBookmarkContext.Provider value={linkedBookmarkCtx}>
-                  <ChatEvent event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onCollabJump={collabJumpHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} onResendFailed={onResendFailed} isPendingAskQuestion={isInlineTimelineAskPending(item.event!)} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} embeddedDeliverables={canEmbedInLinkedBubble ? linkedCapsuleNode : undefined} />
+                  <ChatEvent event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onCollabJump={collabJumpHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} externalRelayOrigin={ws?.getExternalRelayOrigin?.() ?? null} onResendFailed={onResendFailed} isPendingAskQuestion={isInlineTimelineAskPending(item.event!)} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} embeddedDeliverables={canEmbedInLinkedBubble ? linkedCapsuleNode : undefined} />
                 </ChatDeliverableBookmarkContext.Provider>
                 {linkedEventRows()}
               </div>
@@ -9613,6 +9617,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
                       onImagePreview={imagePreviewHandler}
                       onOpenLocalWebPreview={onOpenLocalWebPreview}
                       serverId={serverId}
+                      externalRelayOrigin={ws?.getExternalRelayOrigin?.() ?? null}
                       onResendFailed={onResendFailed}
                       isPendingAskQuestion={isInlineTimelineAskPending(linkedEvent)}
                       answeredText={askAnswerMap.get(linkedEvent.eventId)}
@@ -10422,6 +10427,7 @@ function ToolActivitySummary({
   onImagePreview,
   onOpenLocalWebPreview,
   serverId,
+  externalRelayOrigin,
   chatFontSize,
   chatFontFamily,
 }: {
@@ -10438,6 +10444,7 @@ function ToolActivitySummary({
   onImagePreview?: ChatLocalImagePreviewLoader;
   onOpenLocalWebPreview?: ChatLocalWebPreviewOpenHandler;
   serverId?: string;
+  externalRelayOrigin?: string | null;
   chatFontSize?: string;
   chatFontFamily?: string;
 }) {
@@ -10658,6 +10665,7 @@ function ToolActivitySummary({
                 onImagePreview={onImagePreview}
                 onOpenLocalWebPreview={onOpenLocalWebPreview}
                 serverId={serverId}
+                externalRelayOrigin={externalRelayOrigin}
                 showTime
               />
             ))}
@@ -10696,6 +10704,7 @@ function ToolCallGroup({
   onImagePreview,
   onOpenLocalWebPreview,
   serverId,
+  externalRelayOrigin,
 }: {
   events: TimelineEvent[];
   visible?: boolean;
@@ -10709,6 +10718,7 @@ function ToolCallGroup({
   onImagePreview?: ChatLocalImagePreviewLoader;
   onOpenLocalWebPreview?: ChatLocalWebPreviewOpenHandler;
   serverId?: string;
+  externalRelayOrigin?: string | null;
 }) {
   const { t } = useTranslation();
   const [expanded, setExpanded] = useState(false);
@@ -10722,18 +10732,18 @@ function ToolCallGroup({
 
   return (
     <div class="chat-tool-group">
-      <ChatEvent event={first} visible={visible} onPathClick={onPathClick} onCloudDocClick={onCloudDocClick} onRemoteDesktopClick={onRemoteDesktopClick} onRemoteDesktopQuote={onRemoteDesktopQuote} onUrlClick={onUrlClick} onDownload={onDownload} onHtmlPreview={onHtmlPreview} onImagePreview={onImagePreview} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} />
+      <ChatEvent event={first} visible={visible} onPathClick={onPathClick} onCloudDocClick={onCloudDocClick} onRemoteDesktopClick={onRemoteDesktopClick} onRemoteDesktopQuote={onRemoteDesktopQuote} onUrlClick={onUrlClick} onDownload={onDownload} onHtmlPreview={onHtmlPreview} onImagePreview={onImagePreview} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} externalRelayOrigin={externalRelayOrigin} />
       <div class="chat-tool-group-indent">
         {middle.length > 0 && (
           expanded ? (
-            middle.map((ev) => <ChatEvent key={ev.eventId} event={ev} visible={visible} onPathClick={onPathClick} onCloudDocClick={onCloudDocClick} onRemoteDesktopClick={onRemoteDesktopClick} onRemoteDesktopQuote={onRemoteDesktopQuote} onUrlClick={onUrlClick} onDownload={onDownload} onHtmlPreview={onHtmlPreview} onImagePreview={onImagePreview} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} />)
+            middle.map((ev) => <ChatEvent key={ev.eventId} event={ev} visible={visible} onPathClick={onPathClick} onCloudDocClick={onCloudDocClick} onRemoteDesktopClick={onRemoteDesktopClick} onRemoteDesktopQuote={onRemoteDesktopQuote} onUrlClick={onUrlClick} onDownload={onDownload} onHtmlPreview={onHtmlPreview} onImagePreview={onImagePreview} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} externalRelayOrigin={externalRelayOrigin} />)
           ) : (
             <button type="button" class="chat-tool-fold-btn" data-copy-ignore="true" onClick={() => setExpanded(true)}>
               {t('chat.tool_group_more', { count: middle.length })}
             </button>
           )
         )}
-        {last && <ChatEvent event={last} visible={visible} onPathClick={onPathClick} onCloudDocClick={onCloudDocClick} onRemoteDesktopClick={onRemoteDesktopClick} onRemoteDesktopQuote={onRemoteDesktopQuote} onUrlClick={onUrlClick} onDownload={onDownload} onHtmlPreview={onHtmlPreview} onImagePreview={onImagePreview} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} showTime />}
+        {last && <ChatEvent event={last} visible={visible} onPathClick={onPathClick} onCloudDocClick={onCloudDocClick} onRemoteDesktopClick={onRemoteDesktopClick} onRemoteDesktopQuote={onRemoteDesktopQuote} onUrlClick={onUrlClick} onDownload={onDownload} onHtmlPreview={onHtmlPreview} onImagePreview={onImagePreview} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} externalRelayOrigin={externalRelayOrigin} showTime />}
         {expanded && middle.length > 0 && (
           <button type="button" class="chat-tool-fold-btn" data-copy-ignore="true" onClick={() => setExpanded(false)}>
             {t('chat.tool_group_collapse')}
@@ -10867,6 +10877,7 @@ export function AttachmentDownloadButton({
   onPathClick,
   onHtmlPreview,
   sessionName,
+  externalRelayOrigin,
 }: {
   att: { id?: string; originalName?: string; size?: number; daemonPath?: string };
   copyReference?: string;
@@ -10876,6 +10887,7 @@ export function AttachmentDownloadButton({
   onPathClick?: (p: string) => void;
   onHtmlPreview?: (p: string) => void;
   sessionName?: string;
+  externalRelayOrigin?: string | null;
 }) {
   const { t } = useTranslation();
   const [error, setError] = useState<string | null>(null);
@@ -10917,9 +10929,11 @@ export function AttachmentDownloadButton({
             return;
           }
           import('../api.js').then(({ previewAttachment }) => {
-            const request = sessionName
-              ? previewAttachment(serverId, downloadId, sessionName)
-              : previewAttachment(serverId, downloadId);
+            const request = externalRelayOrigin
+              ? previewAttachment(serverId, downloadId, sessionName, { externalRelayOrigin })
+              : sessionName
+                ? previewAttachment(serverId, downloadId, sessionName)
+                : previewAttachment(serverId, downloadId);
             request.catch(handleError);
           });
         }}
@@ -10958,7 +10972,16 @@ export function AttachmentDownloadButton({
             })
             .then((destination) =>
               import('../api.js').then(({ downloadAttachmentToCenter }) =>
-                downloadAttachmentToCenter(serverId, downloadId, label, sessionName, destination),
+                externalRelayOrigin
+                  ? downloadAttachmentToCenter(
+                      serverId,
+                      downloadId,
+                      label,
+                      sessionName,
+                      destination,
+                      { externalRelayOrigin },
+                    )
+                  : downloadAttachmentToCenter(serverId, downloadId, label, sessionName, destination),
               ),
             )
             .catch((err) => {
@@ -11311,6 +11334,7 @@ const ChatEvent = memo(function ChatEvent({
   onImagePreview,
   onOpenLocalWebPreview,
   serverId,
+  externalRelayOrigin,
   onResendFailed,
   showTime,
   isPendingAskQuestion,
@@ -11335,6 +11359,7 @@ const ChatEvent = memo(function ChatEvent({
   onImagePreview?: ChatLocalImagePreviewLoader;
   onOpenLocalWebPreview?: ChatLocalWebPreviewOpenHandler;
   serverId?: string;
+  externalRelayOrigin?: string | null;
   onResendFailed?: (commandId: string, text: string) => void;
   showTime?: boolean;
   isPendingAskQuestion?: boolean;
@@ -11501,7 +11526,7 @@ const ChatEvent = memo(function ChatEvent({
           {attachmentBadges && serverId && attachmentBadges.length > 0 && (
             <div class="chat-user-attachments">
               {attachmentBadges.map(({ att, copyReference, badgePrefix, taggedPath }) => (
-                <AttachmentDownloadButton key={att.id} att={att} copyReference={copyReference} badgePrefix={badgePrefix} taggedPath={taggedPath} serverId={serverId} sessionName={sessionName} onPathClick={onPathClick} onHtmlPreview={onHtmlPreview} />
+                <AttachmentDownloadButton key={att.id} att={att} copyReference={copyReference} badgePrefix={badgePrefix} taggedPath={taggedPath} serverId={serverId} sessionName={sessionName} externalRelayOrigin={externalRelayOrigin} onPathClick={onPathClick} onHtmlPreview={onHtmlPreview} />
               ))}
             </div>
           )}
