@@ -378,9 +378,9 @@ func orderCaptureDeviceCandidates(
         !clamshellClosed || !candidate.isBuiltIn
     }
 
-    // 1. Explicit requested device (unless auto or excluded)
+    // 1. Explicit requested device (unless auto, excluded, or clamshell-excluded built-in)
     if let explicitUID,
-       let requested = devices.first(where: { $0.uid == explicitUID && !excludingUIDs.contains($0.uid) }) {
+       let requested = devices.first(where: { $0.uid == explicitUID && eligibleNonBuiltIn($0) && !excludingUIDs.contains($0.uid) }) {
         appendUnique(requested)
     }
 
@@ -2401,6 +2401,16 @@ final class QwenStreamingSession {
         startupWatchdogWorkItem = nil
     }
 
+    private func emitIfActive(_ payload: [String: Any], allowAfterStop: Bool = false) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if aborted || finished || (!allowAfterStop && stopRequested) {
+            return false
+        }
+        emitJson(payload)
+        return true
+    }
+
     private func makeDecodeEngine(language: String?) -> QwenSegmentedDecodeEngine {
         let model = self.model
         let hotwordsContext = self.hotwordsContext
@@ -2435,13 +2445,17 @@ final class QwenStreamingSession {
                     expectLanguageHeader: expectLangHeader
                 )
             },
-            emitJsonFn: { payload in
-                emitJson(payload)
+            emitJsonFn: { [weak self] payload in
+                _ = self?.emitIfActive(payload, allowAfterStop: true)
             }
         )
     }
 
     private func failStart(code: String, message: String? = nil, emitEndOnStartFailure: Bool) {
+        var payload: [String: Any] = ["type": "error", "code": code]
+        if let message {
+            payload["message"] = message
+        }
         lock.lock()
         if finished || aborted || stopRequested {
             lock.unlock()
@@ -2451,31 +2465,24 @@ final class QwenStreamingSession {
         let engine = decodeEngine
         let workerRunning = startedWorker
         cancelStartupWatchdogLocked()
+        emitJson(payload)
+        if !workerRunning && !emitEndOnStartFailure && !finished {
+            finished = true
+            let cb = onFinishCallback
+            onFinishCallback = nil
+            lock.unlock()
+            cb?()
+            doneSemaphore.signal()
+            return
+        }
         lock.unlock()
 
-        var payload: [String: Any] = ["type": "error", "code": code]
-        if let message {
-            payload["message"] = message
-        }
-        emitJson(payload)
         if workerRunning {
             engine?.requestStop(abort: true, producerAlsoFinished: true)
             engine?.markProducerFinished()
             finish()
         } else if emitEndOnStartFailure {
             finish()
-        } else {
-            lock.lock()
-            if !finished {
-                finished = true
-                let cb = onFinishCallback
-                onFinishCallback = nil
-                lock.unlock()
-                cb?()
-                doneSemaphore.signal()
-            } else {
-                lock.unlock()
-            }
         }
     }
 
@@ -2672,10 +2679,10 @@ final class QwenStreamingSession {
             if shouldStart {
                 didEmitStart = true
                 startedWorker = true
+                emitJson(["type": "start"])
             }
             lock.unlock()
             if shouldStart {
-                emitJson(["type": "start"])
                 decodeQueue.async { [weak self] in
                     self?.workerLoop()
                 }
@@ -2730,6 +2737,14 @@ final class QwenStreamingSession {
             return
         }
         let beforeFirstBuffer = !gotFirstSampleBufferForAttempt
+        if !beforeFirstBuffer {
+            captureAttempt &+= 1
+            emitJson([
+                "type": "error",
+                "code": "audio_engine_failed",
+                "message": message,
+            ])
+        }
         lock.unlock()
 
         if beforeFirstBuffer {
@@ -2737,11 +2752,6 @@ final class QwenStreamingSession {
             return
         }
         healthTracker?.markUnhealthy(uid: deviceUID)
-        emitJson([
-            "type": "error",
-            "code": "audio_engine_failed",
-            "message": message,
-        ])
         stop(abort: true)
     }
 
@@ -2862,32 +2872,30 @@ final class QwenStreamingSession {
         _ = doneSemaphore.wait(timeout: timeout)
     }
 
-    private func enqueueCapturedSamples(_ samples: [Float]) {
+    private func enqueueCapturedSamples(_ samples: [Float], attempt: UInt64? = nil) {
         let frameCount = samples.count
         guard frameCount > 0 else { return }
         var sumSquares: Float = 0
         for s in samples {
             sumSquares += s * s
         }
+        let rms = sqrt(sumSquares / Float(frameCount))
+        let levelValue = min(1.0, Double(rms * 4.0))
 
         let now = Date()
         lock.lock()
-        if stopRequested || aborted || finished {
+        if stopRequested || aborted || finished || (attempt != nil && attempt != captureAttempt) {
             lock.unlock()
             return
         }
         let engine = decodeEngine
-        let shouldEmitLevel = now.timeIntervalSince(lastLevelEmit) >= 0.09
-        if shouldEmitLevel {
+        if now.timeIntervalSince(lastLevelEmit) >= 0.09 {
             lastLevelEmit = now
+            emitJson(["type": "level", "value": levelValue])
         }
         lock.unlock()
 
         _ = engine?.enqueue(samples)
-        if shouldEmitLevel {
-            let rms = sqrt(sumSquares / Float(frameCount))
-            emitJson(["type": "level", "value": min(1.0, Double(rms * 4.0))])
-        }
     }
 
     private func appendCaptureSampleBuffer(_ sampleBuffer: CMSampleBuffer, attempt: UInt64) {
@@ -2949,7 +2957,7 @@ final class QwenStreamingSession {
             guard sampleCount > 0, let rawData = buffer.mData else { return }
             let floatPtr = rawData.assumingMemoryBound(to: Float.self)
             let samples = Array(UnsafeBufferPointer(start: floatPtr, count: sampleCount))
-            enqueueCapturedSamples(samples)
+            enqueueCapturedSamples(samples, attempt: attempt)
             return
         }
 
@@ -2990,13 +2998,14 @@ final class QwenStreamingSession {
         } else {
             return
         }
-        appendAudioBuffer(pcmBuffer, converter: converter, targetFormat: targetFormat)
+        appendAudioBuffer(pcmBuffer, converter: converter, targetFormat: targetFormat, attempt: attempt)
     }
 
     private func appendAudioBuffer(
         _ buffer: AVAudioPCMBuffer,
         converter: AVAudioConverter,
-        targetFormat: AVAudioFormat
+        targetFormat: AVAudioFormat,
+        attempt: UInt64
     ) {
         let ratio = targetFormat.sampleRate / max(1.0, buffer.format.sampleRate)
         let capacity = AVAudioFrameCount(max(64, Int(ceil(Double(buffer.frameLength) * ratio)) + 16))
@@ -3019,7 +3028,7 @@ final class QwenStreamingSession {
         guard frameCount > 0 else { return }
 
         let samples = Array(UnsafeBufferPointer(start: channelData, count: frameCount))
-        enqueueCapturedSamples(samples)
+        enqueueCapturedSamples(samples, attempt: attempt)
     }
 
     private func workerLoop() {
@@ -3076,12 +3085,14 @@ final class QwenStreamingSession {
         let stillInStart = inStartRunning
         let cb = onFinishCallback
         onFinishCallback = nil
+        emitJson(["type": "end"])
         lock.unlock()
 
         if !pcmMode && !stillInStart {
-            teardownCaptureSession()
+            captureLifecycleQueue.async { [weak self] in
+                self?.teardownCaptureSession()
+            }
         }
-        emitJson(["type": "end"])
         cb?()
         doneSemaphore.signal()
     }

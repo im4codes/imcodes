@@ -12052,6 +12052,74 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       await Promise.resolve();
       await vi.advanceTimersByTimeAsync(10);
       expect(lateFallbackEntry.track.stop).toHaveBeenCalledTimes(1);
+
+      // Case 5 (Round 2 P0 #1): Adopt prime WHILE default getUserMedia fallback is in flight -> healthy default stream attaches to session; failure reports cleanly.
+      invalidateRemoteMicDeviceCache();
+      let resolveMidAdoptFallback!: (stream: MediaStream) => void;
+      const midAdoptEntry = createMockStream();
+      const onMidAdoptLevel = vi.fn();
+      const tokenMidAdopt = Symbol('adopt-mid-fallback');
+      FakeWebSocket.instances.length = 0;
+      apiMocks.fetchRemoteVoiceWsTicket.mockResolvedValueOnce({ ticket: 't-mid-adopt-ok' });
+      expect(primeRemoteVoiceCapture({ allowPrompt: true, ownerToken: tokenMidAdopt, onLevel: onMidAdoptLevel })).toBe(true);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(getUserMedia).toHaveBeenCalledTimes(9);
+
+      getUserMedia.mockImplementationOnce(() => new Promise<MediaStream>((resolve) => {
+        resolveMidAdoptFallback = resolve;
+      }));
+      createdStreams.at(-1)!.track.emitEnded();
+      await vi.advanceTimersByTimeAsync(5);
+      expect(getUserMedia).toHaveBeenCalledTimes(10);
+
+      const midSess = await openSessionReady({
+        targetDeviceId: 'dev-official',
+        primeOwnerToken: tokenMidAdopt,
+        onLevel: onMidAdoptLevel,
+        onResult: vi.fn(),
+      });
+      resolveMidAdoptFallback(midAdoptEntry.stream);
+      await Promise.resolve();
+      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(10);
+      expect(midAdoptEntry.track.stop).toHaveBeenCalledTimes(0);
+      processors.at(-1)?.cb?.({ inputBuffer: { getChannelData: () => new Float32Array(256).fill(0.3) } });
+      expect(onMidAdoptLevel).toHaveBeenCalled();
+      await abortSession(midSess);
+
+      invalidateRemoteMicDeviceCache();
+      let rejectMidAdoptFallback!: (err: Error) => void;
+      const onMidAdoptFallback = vi.fn();
+      const onMidAdoptError = vi.fn();
+      const tokenMidFail = Symbol('adopt-mid-fallback-fail');
+      FakeWebSocket.instances.length = 0;
+      apiMocks.fetchRemoteVoiceWsTicket.mockResolvedValueOnce({ ticket: 't-mid-adopt-fail' });
+      expect(primeRemoteVoiceCapture({ allowPrompt: true, ownerToken: tokenMidFail })).toBe(true);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(getUserMedia).toHaveBeenCalledTimes(11);
+
+      getUserMedia
+        .mockImplementationOnce(() => new Promise<MediaStream>((_resolve, reject) => {
+          rejectMidAdoptFallback = reject;
+        }))
+        .mockRejectedValueOnce(new Error('default mic retry unavailable'));
+      createdStreams.at(-1)!.track.emitEnded();
+      await vi.advanceTimersByTimeAsync(5);
+      expect(getUserMedia).toHaveBeenCalledTimes(12);
+
+      const midFailSess = await openSessionReady({
+        targetDeviceId: 'dev-official',
+        primeOwnerToken: tokenMidFail,
+        onFallback: onMidAdoptFallback,
+        onError: onMidAdoptError,
+        onResult: vi.fn(),
+      });
+      rejectMidAdoptFallback(new Error('default mic unavailable'));
+      await Promise.resolve();
+      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(20);
+      expect(onMidAdoptFallback.mock.calls.length + onMidAdoptError.mock.calls.length).toBeGreaterThan(0);
+      await abortSession(midFailSess);
     } finally {
       cancelRemoteVoiceCapturePrime();
       vi.useRealTimers();
@@ -12149,6 +12217,49 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       await vi.advanceTimersByTimeAsync(10);
       expect(enumerateDevicesMock).toHaveBeenCalledTimes(4);
       cancelRemoteVoiceCapturePrime(t5);
+
+      // 5 (Round 2 P0 #2): Late pre-devicechange slow enumerateDevices must NOT overwrite fresh post-devicechange cache.
+      currentUid = 'uid-replugged-race';
+      let resolveStaleEnum!: (list: Array<Pick<MediaDeviceInfo, 'kind' | 'deviceId' | 'label'>>) => void;
+      enumerateDevicesMock
+        .mockImplementationOnce(() => new Promise((resolve) => {
+          resolveStaleEnum = resolve;
+        }))
+        .mockImplementationOnce(async () => [
+          { kind: 'audioinput', deviceId: 'lg-usb-race', label: 'LG UltraFine Display Audio' },
+        ]);
+      pcDevices = [{ uid: 'uid-replugged-race', name: 'LG UltraFine Display Audio' }];
+
+      const tRace1 = Symbol('race-stale-start');
+      expect(primeRemoteVoiceCapture({ allowPrompt: true, ownerToken: tRace1 })).toBe(true);
+      await vi.advanceTimersByTimeAsync(REMOTE_MIC_RESOLVE_TIMEOUT_MS + 20);
+      expect(enumerateDevicesMock).toHaveBeenCalledTimes(5);
+      expect(((fake.getUserMedia.mock.calls[5]?.[0] as MediaStreamConstraints).audio as MediaTrackConstraints).deviceId).toBeUndefined();
+      // Active recording stays untouched across devicechange.
+      const stopCountBeforeDeviceChange = fake.stopTrack.mock.calls.length;
+      for (const fn of [...deviceChangeListeners]) fn();
+      expect(fake.stopTrack).toHaveBeenCalledTimes(stopCountBeforeDeviceChange);
+      cancelRemoteVoiceCapturePrime(tRace1);
+
+      const tRace2 = Symbol('race-fresh-after-devicechange');
+      expect(primeRemoteVoiceCapture({ allowPrompt: true, ownerToken: tRace2 })).toBe(true);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(enumerateDevicesMock).toHaveBeenCalledTimes(6);
+      expect(((fake.getUserMedia.mock.calls[6]?.[0] as MediaStreamConstraints).audio as MediaTrackConstraints).deviceId).toEqual({ ideal: 'lg-usb-race' });
+      cancelRemoteVoiceCapturePrime(tRace2);
+
+      // Release stale pre-devicechange enumerateDevices returning empty list -> must be ignored!
+      resolveStaleEnum([]);
+      await Promise.resolve();
+      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(10);
+
+      const tRace3 = Symbol('race-must-stay-fresh');
+      expect(primeRemoteVoiceCapture({ allowPrompt: true, ownerToken: tRace3 })).toBe(true);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(enumerateDevicesMock).toHaveBeenCalledTimes(6);
+      expect(((fake.getUserMedia.mock.calls[7]?.[0] as MediaStreamConstraints).audio as MediaTrackConstraints).deviceId).toEqual({ ideal: 'lg-usb-race' });
+      cancelRemoteVoiceCapturePrime(tRace3);
     } finally {
       cancelRemoteVoiceCapturePrime();
       vi.useRealTimers();

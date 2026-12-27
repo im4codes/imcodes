@@ -378,6 +378,7 @@ let _observedWebPermissionHandler: (() => void) | null = null;
 let _preferredBuiltInMicDeviceId: string | null = null;
 let _resolvedPcAppMicUid: string | null = null;
 let _micDeviceCacheEpoch = 0;
+let _micDeviceEnumEpoch = 0;
 let _micDeviceResolvedEpoch = -1;
 let _micDeviceResolvedAt = 0;
 let _observedMediaDevices: MediaDevices | null = null;
@@ -403,6 +404,7 @@ function attachMicDeviceChangeListener(mediaDevices: MediaDevices | undefined): 
   if (_observedMediaDevices === mediaDevices) return;
   detachMicDeviceChangeListener();
   const handler = () => {
+    _micDeviceEnumEpoch += 1;
     _micDeviceResolvedEpoch = -1;
     _micDeviceResolvedAt = 0;
     _preferredBuiltInMicDeviceId = null;
@@ -432,7 +434,7 @@ function markMicDeviceUnhealthy(deviceId: string | null | undefined, now = Date.
   if (!deviceId) return;
   _unhealthyMicDeviceUntil.set(deviceId, now + REMOTE_MIC_UNHEALTHY_COOLDOWN_MS);
 }
-let _inFlightMicDeviceRefresh: { epoch: number; uid: string | null; promise: Promise<string | undefined> } | null = null;
+let _inFlightMicDeviceRefresh: { epoch: number; enumEpoch: number; uid: string | null; promise: Promise<string | undefined> } | null = null;
 let _primedCapture: PrimedRemoteVoiceCapture | null = null;
 let _pendingNativeRawPcmStopPromise: Promise<void> | null = null;
 let _nativeStopBarrierEpoch = 0;
@@ -708,6 +710,7 @@ export function invalidateRemoteMicPermissionCache(): void {
 
 export function invalidateRemoteMicDeviceCache(pendingWrite?: Promise<unknown>): void {
   _micDeviceCacheEpoch += 1;
+  _micDeviceEnumEpoch += 1;
   _micDeviceResolvedEpoch = -1;
   _micDeviceResolvedAt = 0;
   _preferredBuiltInMicDeviceId = null;
@@ -1629,14 +1632,16 @@ function normalizePcAppMicUid(raw: unknown): string {
 async function refreshPreferredBuiltInMicDeviceId(
   expectedEpoch = _micDeviceCacheEpoch,
   knownPcUid?: string,
+  expectedEnumEpoch = _micDeviceEnumEpoch,
 ): Promise<string | undefined> {
   const mediaDevices = typeof navigator !== 'undefined' ? navigator.mediaDevices : undefined;
   attachMicDeviceChangeListener(mediaDevices);
+  const canCommit = () => expectedEpoch === _micDeviceCacheEpoch && expectedEnumEpoch === _micDeviceEnumEpoch;
   if (isPcAppDesktop()) {
     const voice = getPcAppBridge()?.voice;
     const readSelected = voice?.getInputDevice ?? voice?.getSelectedInputDevice;
     if (!readSelected || !mediaDevices || typeof mediaDevices.enumerateDevices !== 'function') {
-      if (expectedEpoch === _micDeviceCacheEpoch) {
+      if (canCommit()) {
         _resolvedPcAppMicUid = knownPcUid ?? 'auto';
         _preferredBuiltInMicDeviceId = null;
         _micDeviceResolvedEpoch = expectedEpoch;
@@ -1649,7 +1654,7 @@ async function refreshPreferredBuiltInMicDeviceId(
         ? knownPcUid
         : normalizePcAppMicUid(await readSelected().catch(() => 'auto'));
       if (selectedUid === 'auto') {
-        if (expectedEpoch === _micDeviceCacheEpoch) {
+        if (canCommit()) {
           _resolvedPcAppMicUid = 'auto';
           _preferredBuiltInMicDeviceId = null;
           _micDeviceResolvedEpoch = expectedEpoch;
@@ -1664,7 +1669,7 @@ async function refreshPreferredBuiltInMicDeviceId(
       const matched = Array.isArray(devices)
         ? matchPcAppMicDeviceId(selectedUid, Array.isArray(pcDevices) ? pcDevices : [], devices)
         : undefined;
-      if (expectedEpoch === _micDeviceCacheEpoch) {
+      if (canCommit()) {
         _resolvedPcAppMicUid = selectedUid;
         _preferredBuiltInMicDeviceId = matched ?? null;
         _micDeviceResolvedEpoch = expectedEpoch;
@@ -1673,7 +1678,7 @@ async function refreshPreferredBuiltInMicDeviceId(
       }
       return undefined;
     } catch {
-      if (expectedEpoch === _micDeviceCacheEpoch) {
+      if (canCommit()) {
         _resolvedPcAppMicUid = knownPcUid ?? null;
         _preferredBuiltInMicDeviceId = null;
         _micDeviceResolvedEpoch = expectedEpoch;
@@ -1684,7 +1689,7 @@ async function refreshPreferredBuiltInMicDeviceId(
   }
   if (isDesktopMicEnvironment()) {
     // Desktop browsers must follow the OS default input (never force a clamshell-muted built-in mic).
-    if (expectedEpoch === _micDeviceCacheEpoch) {
+    if (canCommit()) {
       _preferredBuiltInMicDeviceId = null;
       _micDeviceResolvedEpoch = expectedEpoch;
     }
@@ -1694,7 +1699,7 @@ async function refreshPreferredBuiltInMicDeviceId(
   try {
     const devices = await mediaDevices.enumerateDevices();
     const selected = Array.isArray(devices) ? selectPreferredBuiltInMicDeviceId(devices) : undefined;
-    if (expectedEpoch === _micDeviceCacheEpoch) {
+    if (canCommit()) {
       _preferredBuiltInMicDeviceId = selected ?? null;
       _micDeviceResolvedEpoch = expectedEpoch;
       return selected;
@@ -1720,12 +1725,13 @@ async function ensureRemoteMicDeviceResolved(
         await _pendingMicDeviceWrite;
       }
       const epoch = _micDeviceCacheEpoch;
+      const enumEpoch = _micDeviceEnumEpoch;
       const voice = getPcAppBridge()?.voice;
       const readSelected = voice?.getInputDevice ?? voice?.getSelectedInputDevice;
       const liveUid = readSelected
         ? normalizePcAppMicUid(await readSelected().catch(() => 'auto'))
         : 'auto';
-      if (epoch !== _micDeviceCacheEpoch || _pendingMicDeviceWrite) {
+      if (epoch !== _micDeviceCacheEpoch || enumEpoch !== _micDeviceEnumEpoch || _pendingMicDeviceWrite) {
         continue;
       }
       if (_resolvedPcAppMicUid !== null && _resolvedPcAppMicUid !== liveUid) {
@@ -1744,17 +1750,22 @@ async function ensureRemoteMicDeviceResolved(
         return { deviceId: isMicDeviceUnhealthy(cached) ? undefined : cached, epoch };
       }
       let inflight = _inFlightMicDeviceRefresh;
-      if (!inflight || inflight.epoch !== epoch || inflight.uid !== liveUid) {
-        const promise = refreshPreferredBuiltInMicDeviceId(epoch, liveUid).finally(() => {
+      if (!inflight || inflight.epoch !== epoch || inflight.enumEpoch !== enumEpoch || inflight.uid !== liveUid) {
+        const promise = refreshPreferredBuiltInMicDeviceId(epoch, liveUid, enumEpoch).finally(() => {
           if (_inFlightMicDeviceRefresh?.promise === promise) {
             _inFlightMicDeviceRefresh = null;
           }
         });
-        inflight = { epoch, uid: liveUid, promise };
+        inflight = { epoch, enumEpoch, uid: liveUid, promise };
         _inFlightMicDeviceRefresh = inflight;
       }
       const resolved = await inflight.promise;
-      if (epoch === _micDeviceCacheEpoch && !_pendingMicDeviceWrite && _resolvedPcAppMicUid === liveUid) {
+      if (
+        epoch === _micDeviceCacheEpoch
+        && enumEpoch === _micDeviceEnumEpoch
+        && !_pendingMicDeviceWrite
+        && _resolvedPcAppMicUid === liveUid
+      ) {
         return { deviceId: isMicDeviceUnhealthy(resolved) ? undefined : resolved, epoch };
       }
     }
@@ -3847,6 +3858,9 @@ export async function startRemoteVoiceSession(
           if (graph === stalled) graph = null;
         };
         prime.onFallbackGraphReady = (fallbackGraph) => {
+          if (adoptedPrime === prime) {
+            adoptedPrime = null;
+          }
           if (cancelled || terminated || setupFailed || stoppedByCaller || activeSink !== prime.sink) {
             return false;
           }
@@ -3854,6 +3868,9 @@ export async function startRemoteVoiceSession(
           return true;
         };
         prime.onFallbackGraphError = (reason) => {
+          if (adoptedPrime === prime) {
+            adoptedPrime = null;
+          }
           failAudioSetup(reason);
         };
       }
@@ -3899,7 +3916,7 @@ export async function startRemoteVoiceSession(
       candidatePrime.adopted = true;
       _primedCapture = null;
       adoptedPrime = candidatePrime;
-      if (candidatePrime.captureReady && (candidatePrime.graph || candidatePrime.native || candidatePrime.captureEnded)) {
+      if (candidatePrime.captureReady && (candidatePrime.graph || candidatePrime.native || candidatePrime.captureEnded || candidatePrime.fallbackGraphPending)) {
         if (candidatePrime.firstValidFrameReported) {
           sessionFirstValidFrameReported = true;
         }

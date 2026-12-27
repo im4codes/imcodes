@@ -408,9 +408,9 @@ func orderCaptureDeviceCandidates(
     !clamshellClosed || !candidate.isBuiltIn
   }
 
-  // 1. Explicit requested device (unless auto or excluded)
+  // 1. Explicit requested device (unless auto, excluded, or clamshell-excluded built-in)
   if let explicitUID,
-     let requested = devices.first(where: { $0.uid == explicitUID && !excludingUIDs.contains($0.uid) }) {
+     let requested = devices.first(where: { $0.uid == explicitUID && eligibleNonBuiltIn($0) && !excludingUIDs.contains($0.uid) }) {
     appendUnique(requested)
   }
 
@@ -749,20 +749,24 @@ final class SpeechSession {
         if let result = result {
           let text = result.bestTranscription.formattedString
           self.lock.lock()
+          if self.aborted || self.finishClaimed {
+            self.lock.unlock()
+            return
+          }
           let shouldLogFirst = !self.loggedFirstResult
           if shouldLogFirst {
             self.loggedFirstResult = true
           }
           self.latestText = text
-          self.lock.unlock()
-          if shouldLogFirst {
-            fputs("[imcodes-speech] recognition callback delivered first result (isFinal=\(result.isFinal), len=\(text.count))\n", stderr)
-          }
           emitJson([
             "type": "result",
             "text": text,
             "isFinal": result.isFinal,
           ])
+          self.lock.unlock()
+          if shouldLogFirst {
+            fputs("[imcodes-speech] recognition callback delivered first result (isFinal=\(result.isFinal), len=\(text.count))\n", stderr)
+          }
           if result.isFinal {
             self.finish(emitEnd: true)
             return
@@ -772,21 +776,22 @@ final class SpeechSession {
           let nsErr = error as NSError
           self.lock.lock()
           let wasStopped = self.stopped
+          let wasAborted = self.aborted || self.finishClaimed
           let shouldLogError = !self.loggedTaskError
           if shouldLogError {
             self.loggedTaskError = true
           }
-          self.lock.unlock()
-          if shouldLogError {
-            fputs("[imcodes-speech] recognition callback error: domain=\(nsErr.domain) code=\(nsErr.code) msg=\(nsErr.localizedDescription)\n", stderr)
-          }
           let isNoSpeechOrCancelled = (nsErr.domain == "kAFAssistantErrorDomain" && (nsErr.code == 1110 || nsErr.code == 216 || nsErr.code == 203))
-          if !wasStopped && !isNoSpeechOrCancelled {
+          if !wasAborted && !wasStopped && !isNoSpeechOrCancelled {
             emitJson([
               "type": "error",
               "code": "recognition_failed",
               "message": error.localizedDescription,
             ])
+          }
+          self.lock.unlock()
+          if shouldLogError {
+            fputs("[imcodes-speech] recognition callback error: domain=\(nsErr.domain) code=\(nsErr.code) msg=\(nsErr.localizedDescription)\n", stderr)
           }
           self.finish(emitEnd: true)
         }
@@ -798,10 +803,16 @@ final class SpeechSession {
         return
       }
       task = recognitionTask
+      emitJson(["type": "start"])
       lock.unlock()
+      return
     }
 
-    emitJson(["type": "start"])
+    lock.lock()
+    if !stopped && !aborted && !finishClaimed {
+      emitJson(["type": "start"])
+    }
+    lock.unlock()
   }
 
   private func startNextCaptureCandidate(previousFailedUID: String?, previousReason: String?) {
@@ -1058,7 +1069,7 @@ final class SpeechSession {
     }
 
     req.append(pcmBuffer)
-    maybeEmitLevel(buffer: pcmBuffer)
+    maybeEmitLevel(buffer: pcmBuffer, attempt: attempt)
   }
 
   private func handleCaptureRuntimeError(attempt: UInt64, deviceUID: String, message: String) {
@@ -1070,8 +1081,14 @@ final class SpeechSession {
     let beforeFirstBuffer = !gotFirstSampleBufferForAttempt
     if !beforeFirstBuffer {
       stopped = true
+      aborted = true
       cancelStartupWatchdogLocked()
       captureAttempt &+= 1
+      emitJson([
+        "type": "error",
+        "code": "audio_engine_failed",
+        "message": message,
+      ])
     }
     lock.unlock()
 
@@ -1080,11 +1097,6 @@ final class SpeechSession {
       return
     }
 
-    emitJson([
-      "type": "error",
-      "code": "audio_engine_failed",
-      "message": message,
-    ])
     request?.endAudio()
     task?.cancel()
     finish(emitEnd: true)
@@ -1145,11 +1157,8 @@ final class SpeechSession {
     teardownLocalCaptureSession(session: session, output: output, observer: observer)
   }
 
-  private func maybeEmitLevel(buffer: AVAudioPCMBuffer) {
+  private func maybeEmitLevel(buffer: AVAudioPCMBuffer, attempt: UInt64) {
     let now = Date()
-    if now.timeIntervalSince(lastLevelEmit) < 0.09 {
-      return
-    }
     let frameLength = Int(buffer.frameLength)
     if frameLength <= 0 { return }
     var sum: Double = 0
@@ -1173,10 +1182,14 @@ final class SpeechSession {
     } else {
       return
     }
-    lastLevelEmit = now
     let rms = sqrt(sum / Double(frameLength))
     let normalized = min(1.0, rms * 4.0)
-    emitJson(["type": "level", "value": normalized])
+    lock.lock()
+    if !stopped && !aborted && !finishClaimed && attempt == captureAttempt && now.timeIntervalSince(lastLevelEmit) >= 0.09 {
+      lastLevelEmit = now
+      emitJson(["type": "level", "value": normalized])
+    }
+    lock.unlock()
   }
 
   func stop(abort: Bool) {
@@ -1225,17 +1238,17 @@ final class SpeechSession {
     captureAttempt &+= 1
     cancelStartupWatchdogLocked()
     let stillInStart = inStartRunning
-    lock.unlock()
-
-    if !stillInStart {
-      teardownCaptureSession()
-    }
     if emitEnd {
       emitJson(["type": "end"])
     }
-    lock.lock()
     outputFlushed = true
     lock.unlock()
+
+    if !stillInStart {
+      captureLifecycleQueue.async { [weak self] in
+        self?.teardownCaptureSession()
+      }
+    }
     CFRunLoopStop(CFRunLoopGetMain())
   }
 }
