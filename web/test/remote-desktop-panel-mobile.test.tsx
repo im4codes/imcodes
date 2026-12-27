@@ -1416,16 +1416,23 @@ describe('RemoteDesktopPanel mobile gestures', () => {
       capabilities: [REMOTE_DESKTOP_CAPABILITY, FILE_TRANSFER_PATH_HANDLE_CAPABILITY, FILE_TRANSFER_DIRECTORY_CAPABILITY],
       accountUserId: 'usr-companion',
     };
+    const companionWs = {
+      targetsServer: (id: string) => id === 'server-1',
+      getExternalRelayOrigin: () => null,
+      getAccountUserId: () => 'usr-companion',
+      getExplicitAccountUserId: () => 'usr-companion',
+    };
     const compPanel = render(
       <RemoteDesktopPanel
         machine={compMachine}
+        ws={companionWs as never}
         active
         onClose={vi.fn()}
       />,
     );
     const companionAdapter = directoryAdapters.at(-1);
     expect(companionAdapter?.options).toEqual({ supportsQuery: false, accountUserId: 'usr-companion' });
-    compPanel.rerender(<RemoteDesktopPanel machine={compMachine} active={false} onClose={vi.fn()} />);
+    compPanel.rerender(<RemoteDesktopPanel machine={compMachine} ws={companionWs as never} active={false} onClose={vi.fn()} />);
     expect(directoryAdapters.at(-1)).toBe(companionAdapter);
     act(() => { (compPanel.getByRole('button', { name: 'remote_desktop.files' }) as HTMLButtonElement).click(); });
     act(() => { (compPanel.getByRole('button', { name: 'select-remote-file' }) as HTMLButtonElement).click(); });
@@ -7027,7 +7034,9 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
         await act(async () => {
           finishPendingCutCopy('copied across epoch boundary');
         });
-        await vi.waitFor(() => expect(pcWrite).toHaveBeenCalledWith('copied across epoch boundary'));
+        await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+        // RD-P2-12b: stale clipboard result from prior inputEpoch must not write to local clipboard or cut remote.
+        expect(pcWrite).not.toHaveBeenCalledWith('copied across epoch boundary');
         expect(tapChords).not.toHaveBeenCalled();
 
         // 6. Stale native clipboard write failure must NOT trigger browser fallback after newer update B or sync OFF.
@@ -9939,33 +9948,55 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
       }
     });
 
-    it('discards stale copyRemoteSelection result when inputEpoch changes mid-flight (RD-P2-12b)', async () => {
-      let resolveCopy!: (value: string) => void;
-      requestRemoteClipboard.mockImplementationOnce(() => new Promise<string>((resolve) => { resolveCopy = resolve; }));
-      const rendered = await renderPanel();
-      const copyBtn = rendered.getByRole('button', { name: 'common.copy' });
-      fireEvent.click(copyBtn);
+    it('rejects stale copyRemoteSelection promise without writing to clipboard and succeeds when fresh (RD-P2-12b)', async () => {
+      const prevClipboard = navigator.clipboard;
+      const writeText = vi.fn(async () => undefined);
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: { writeText, readText: vi.fn(async () => '') },
+      });
+      try {
+        let resolveCopy!: (value: string) => void;
+        requestRemoteClipboard.mockImplementationOnce(() => new Promise<string>((resolve) => { resolveCopy = resolve; }));
+        const rendered = await renderPanel();
+        const copyBtn = rendered.getByRole('button', { name: 'common.copy' });
+        fireEvent.click(copyBtn);
 
-      // Advance inputEpoch while remote clipboard fetch is in flight.
-      act(() => {
-        clientHooks[0]!.onSnapshot({
-          state: REMOTE_DESKTOP_STATE.DIRECT,
-          mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
-          inputEpoch: 2,
-          inputEnabled: true,
-          displays: [{ id: 'd1', label: 'D1', primary: true, available: true, width: 1920, height: 1080, dpiScale: 1, rotation: 0 }],
-          selectedDisplayId: 'd1',
-          layoutRevision: 1,
-          stream: null,
+        // Advance inputEpoch while remote clipboard fetch is in flight.
+        act(() => {
+          clientHooks.at(-1)!.onSnapshot({
+            state: REMOTE_DESKTOP_STATE.DIRECT,
+            mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+            inputEpoch: 2,
+            inputEnabled: true,
+            displays: [{ id: 'd1', label: 'D1', primary: true, available: true, width: 1920, height: 1080, dpiScale: 1, rotation: 0 }],
+            selectedDisplayId: 'd1',
+            layoutRevision: 1,
+            stream: null,
+          });
         });
-      });
-      await act(async () => {
-        resolveCopy('stale text');
-        await Promise.resolve();
-        await Promise.resolve();
-      });
-      expect(rendered.queryByText('remote_desktop.clipboard_copied')).toBeNull();
-      rendered.unmount();
+        await act(async () => {
+          resolveCopy('stale text');
+          await Promise.resolve();
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(writeText).not.toHaveBeenCalled();
+        expect(rendered.queryByText('remote_desktop.clipboard_copied')).toBeNull();
+
+        // Normal (non-stale) copy must write the remote text.
+        requestRemoteClipboard.mockResolvedValueOnce('fresh text');
+        await act(async () => {
+          fireEvent.click(copyBtn);
+          await Promise.resolve();
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(writeText).toHaveBeenCalledWith('fresh text');
+        rendered.unmount();
+      } finally {
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: prevClipboard });
+      }
     });
   });
 });

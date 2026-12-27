@@ -4149,9 +4149,14 @@ function WebRtcRemoteDesktopPanel({
     setClipboardStatus('copying');
     // Engage the clipboard with the promise, inside the tap. Waiting for the
     // remote machine to answer and only then writing is refused on iOS, where
-    // the write is only allowed while the tap still counts.
+    // the write is only allowed while the tap still counts. Reject inside the
+    // promise when stale so copyToClipboardWhenReady never writes old text or
+    // overwrites the local clipboard with an empty string.
     const pending = Promise.resolve(originatingClient.requestRemoteClipboard())
-      .then((text) => text ?? '');
+      .then((text) => {
+        if (isStale()) throw new Error('clipboard_copy_stale');
+        return text ?? '';
+      });
     const copied = new Promise<boolean>((resolve) => {
       copyToClipboardWhenReady(pending, () => resolve(true), () => resolve(false));
     });
@@ -4265,6 +4270,8 @@ function WebRtcRemoteDesktopPanel({
   };
 
   const sendFile = async (file: File) => {
+    const initiatedAccountUserId = machine.accountUserId?.trim() || null;
+    const transferWs = doesWsMatchRemoteDesktopHost(ws, machine.serverId, initiatedAccountUserId, null) ? ws : null;
     const id = crypto.randomUUID();
     const controller = new AbortController();
     transferControllersRef.current.set(id, controller);
@@ -4284,8 +4291,9 @@ function WebRtcRemoteDesktopPanel({
     setTransferError(null);
     try {
       await uploadFileWithDirectFallback({
-        ws: doesWsMatchRemoteDesktopHost(ws, machine.serverId, machine.accountUserId, null) ? ws : null,
+        ws: transferWs,
         serverId: machine.serverId,
+        accountUserId: initiatedAccountUserId,
         file,
         ...(supportsDirectoryTransfer && destinationDirectory ? { destinationDirectory } : {}),
         signal: controller.signal,
@@ -4569,11 +4577,18 @@ function WebRtcRemoteDesktopPanel({
     // file-handle creation keeps the initiating machine owner, while still re-evaluating
     // unannotated primary targets at send time if multi-account routing activates mid-flight.
     const initiatedAccountUserId = machine.accountUserId;
+    const companionAccountUserId = initiatedAccountUserId?.trim() || null;
     const initiatedAccountScope = resolveExplicitTargetAccountScope(
       initiatedAccountUserId,
       Boolean(machine.accountBadge),
     );
     const transferWs = doesWsMatchRemoteDesktopHost(ws, machine.serverId, initiatedAccountUserId, null) ? ws : null;
+    if (companionAccountUserId && !transferWs) {
+      // Companion HTTP/R2 download endpoints cannot express a companion accountUserId;
+      // fail closed instead of downloading with primary account credentials.
+      setTransferError(t('remote_desktop.file_transfer_failed'));
+      return;
+    }
     let destination: DirectPreviewDownloadDestination | null = null;
     if (transferWs) {
       try {
@@ -4613,10 +4628,13 @@ function WebRtcRemoteDesktopPanel({
         await downloadPreviewWithDirectFallback({
           ws: transferWs,
           serverId: machine.serverId,
+          accountUserId: companionAccountUserId,
           previewHandle: attachment.id,
           suggestedName: path.split(/[/\\]/).pop() || undefined,
           destination,
-          httpFallback: () => downloadAttachment(machine.serverId, attachment.id, undefined, controller.signal, { skipR2Fallback: true }),
+          ...(companionAccountUserId ? {} : {
+            httpFallback: () => downloadAttachment(machine.serverId, attachment.id, undefined, controller.signal, { skipR2Fallback: true }),
+          }),
           signal: controller.signal,
           onMode: (transport) => {
             if (transport === FILE_DOWNLOAD_TRANSPORT_MODE.BROWSER) handedOffToBrowser = true;

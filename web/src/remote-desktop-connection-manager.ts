@@ -195,7 +195,12 @@ export class RemoteDesktopConnectionManager {
 
   constructor(dependencies: RemoteDesktopConnectionManagerDependencies = {}) {
     this.createClient = dependencies.createClient
-      ?? ((serverId, hooks, deps) => new RemoteDesktopClient(serverId, hooks, deps));
+      ?? ((serverId, hooks, deps) => new RemoteDesktopClient(serverId, hooks, {
+        ...deps,
+        // Always pin the resolved hostKey account scope (null = primary, trimmed string = companion)
+        // so default ticket fetching never drifts into dynamic owner maps.
+        accountUserId: normalizeRemoteDesktopAccountUserId(deps?.accountUserId),
+      }));
     this.visibility = dependencies.visibility ?? documentPageVisibility();
   }
 
@@ -331,13 +336,14 @@ export class RemoteDesktopConnectionManager {
   }
 
   private newClient(entry: ManagedEntry, generation: number): RemoteDesktopConnectionClient {
+    const normalizedAccount = normalizeRemoteDesktopAccountUserId(entry.accountUserId);
     return this.createClient(
       entry.serverId,
       {
         onSnapshot: (snapshot) => this.receiveSnapshot(entry, generation, snapshot),
         onDaemonReconnected: () => this.receiveDaemonReconnected(entry, generation),
       },
-      ...(entry.accountUserId !== undefined ? [{ accountUserId: entry.accountUserId }] : []),
+      ...(entry.accountUserId !== undefined ? [{ accountUserId: normalizedAccount }] : []),
     );
   }
 

@@ -13,6 +13,7 @@ import {
   RemoteDesktopConnectionManager,
   remoteDesktopHostKey,
 } from '../src/remote-desktop-connection-manager.js';
+import * as api from '../src/api.js';
 import {
   REMOTE_DESKTOP_CLIENT_ERROR,
   type RemoteDesktopClientHooks,
@@ -796,5 +797,68 @@ describe('RemoteDesktopConnectionManager', () => {
     expect(connHostMoved).toBe(connHost);
     expect(connHostMoved.current().reconnectCount).toBe(0);
     vi.useRealTimers();
+  });
+
+  it('pins default-factory ticket fetches to normalized accountUserId even when dynamic owner map points elsewhere (RD-P1-5)', async () => {
+    const seenAuth: Array<string | null> = [];
+    const fetchSpy = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      seenAuth.push(new Headers(init?.headers).get('Authorization'));
+      return new Response(JSON.stringify({ ticket: `ticket-${seenAuth.length}` }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+    const prevWebSocket = globalThis.WebSocket;
+    const prevRTCPeerConnection = globalThis.RTCPeerConnection;
+    class StubWs {
+      static OPEN = 1;
+      readyState = 1;
+      addEventListener(type: string, cb: () => void) {
+        if (type === 'open') queueMicrotask(cb);
+      }
+      removeEventListener() {}
+      send() {}
+      close() {}
+    }
+    vi.stubGlobal('fetch', fetchSpy);
+    vi.stubGlobal('WebSocket', StubWs);
+    vi.stubGlobal('RTCPeerConnection', class {});
+    api.configure('https://app.example.com');
+    api.configureExpectedUserId('user_home');
+    api.setCompanionTokenEntries([
+      { userId: 'user-B', token: 'tok-B', expiresAt: Date.now() + 3_600_000 },
+    ]);
+    api.setCompanionControlledNodeOwners([['srv-dyn', 'user-B']]);
+
+    const manager = new RemoteDesktopConnectionManager();
+    try {
+      // Primary omitted accountUserId must fetch with primary creds (null), NOT dynamic owner user-B.
+      const primaryConn = manager.connection({ serverId: 'srv-dyn' });
+      await primaryConn.start();
+      expect(seenAuth).toEqual([null]);
+
+      // Explicit null must reuse the exact same primary connection without switching to user-B.
+      const primaryNullConn = manager.connection({ serverId: 'srv-dyn', accountUserId: null });
+      expect(primaryNullConn).toBe(primaryConn);
+      expect(seenAuth).toEqual([null]);
+
+      // Companion with surrounding whitespace must isolate key and fetch with trimmed user-B token.
+      const compConn = manager.connection({ serverId: 'srv-dyn', accountUserId: '  user-B  ' });
+      expect(compConn).not.toBe(primaryConn);
+      await compConn.start();
+      expect(seenAuth).toEqual([null, 'Bearer tok-B']);
+
+      // Retry / reconnect on companion keeps trimmed user-B token.
+      compConn.retry();
+      await vi.waitFor(() => expect(seenAuth).toHaveLength(3));
+      expect(seenAuth[2]).toBe('Bearer tok-B');
+
+      manager.stopAll(REMOTE_DESKTOP_STOP_ORIGIN.WORKSPACE_CLOSE);
+    } finally {
+      api.clearCompanionAccountState();
+      vi.stubGlobal('WebSocket', prevWebSocket);
+      vi.stubGlobal('RTCPeerConnection', prevRTCPeerConnection);
+      vi.unstubAllGlobals();
+    }
   });
 });

@@ -872,7 +872,9 @@ export class RemoteDesktopClient {
   private awaitingAnswer = false;
   private previousInboundStats: { bytes: number; timestamp: number } | null = null;
   private lastMediaBytesReceived: number | null = null;
+  private lastMediaStreamId: string | null = null;
   private mediaBaselineBytesReceived = 0;
+  private mediaBaselineStreamId: string | null = null;
   private lastMediaProgressAt: number | null = null;
   /** Media that never started is a different failure from media that stopped. */
   private mediaStarted = false;
@@ -903,6 +905,7 @@ export class RemoteDesktopClient {
     firstMediaWaitStartedAt: number | null;
     lastMediaProgressAt: number | null;
     mediaBaselineBytesReceived: number;
+    mediaBaselineStreamId: string | null;
   } | null = null;
   private channelsReady = false;
   private workerInputEnabled = false;
@@ -1923,6 +1926,7 @@ export class RemoteDesktopClient {
       this.previousPlaybackStats = null;
       this.latencyBaselineRttMs = null;
       this.mediaBaselineBytesReceived = this.lastMediaBytesReceived ?? 0;
+      this.mediaBaselineStreamId = this.lastMediaStreamId;
       this.lastMediaBytesReceived = null;
       this.lastMediaProgressAt = null;
       this.mediaStarted = false;
@@ -2175,11 +2179,12 @@ export class RemoteDesktopClient {
         // catch only protects the event callback from an unexpected exception.
       }
       if (this.stopped || this.peer !== peer || this.signalingEpoch !== answerEpoch) return;
-      // An ICE restart on an already-connected peer stays `connected` throughout,
-      // so no `connectionstatechange('connected')` edge fires after ANSWER.
+      // An ICE restart or RENEGOTIATE on an already-connected peer stays
+      // `connected` throughout, so no `connectionstatechange('connected')` edge
+      // fires after ANSWER. Clear startTimer and idempotently resume stats.
       if (peer.connectionState === 'connected') {
-        this.iceRestartInFlight = false;
         this.clearStartTimer();
+        this.finishConnectedPeer(peer);
       }
       if (this.pendingIceRestart
         && !this.reconcilingSignalingResume
@@ -2319,7 +2324,9 @@ export class RemoteDesktopClient {
   private async preparePeer(authority: Extract<RemoteDesktopServerMessage, { type: typeof REMOTE_DESKTOP_MSG.AUTHORIZED }>): Promise<void> {
     this.streamGeneration += 1;
     this.lastPresentedFrame = null;
+    this.lastMediaStreamId = null;
     this.mediaBaselineBytesReceived = 0;
+    this.mediaBaselineStreamId = null;
     this.layoutTransitionSnapshot = null;
     this.clearLayoutTransitionTimer();
     this.sessionId = authority.sessionId;
@@ -2466,10 +2473,7 @@ export class RemoteDesktopClient {
           this.publish({ state: REMOTE_DESKTOP_STATE.CONNECTING });
         }
       } else if (peer.connectionState === 'connected') {
-        this.clearDisconnectTimer();
-        this.seamlessHandover = false;
-        this.iceRestartInFlight = false;
-        this.startStats(peer);
+        this.finishConnectedPeer(peer);
         if (this.pendingIceRestart && !this.isPeerNegotiationBusy(peer)) {
           this.pendingIceRestart = false;
           void this.restartIce(peer);
@@ -3013,6 +3017,26 @@ export class RemoteDesktopClient {
         const now = this.deps.now?.() ?? Date.now();
         const visible = this.deps.isDocumentVisible?.()
           ?? (typeof document === 'undefined' || document.visibilityState === 'visible');
+        const streamId = typeof inbound.id === 'string' && inbound.id.length > 0
+          ? inbound.id
+          : typeof inbound.ssrc === 'number' && Number.isFinite(inbound.ssrc)
+            ? `ssrc:${inbound.ssrc}`
+            : null;
+        const streamReplaced = streamId !== null
+          && this.mediaBaselineStreamId !== null
+          && streamId !== this.mediaBaselineStreamId;
+        const counterRegressed = inbound.bytesReceived < this.mediaBaselineBytesReceived
+          || (this.lastMediaBytesReceived !== null && inbound.bytesReceived < this.lastMediaBytesReceived);
+        if (streamReplaced || counterRegressed) {
+          this.mediaBaselineStreamId = streamId;
+          this.mediaBaselineBytesReceived = inbound.bytesReceived;
+          this.lastMediaBytesReceived = inbound.bytesReceived;
+          this.previousInboundStats = null;
+          this.lastMediaProgressAt = visible ? now : null;
+        } else if (streamId !== null && this.mediaBaselineStreamId === null) {
+          this.mediaBaselineStreamId = streamId;
+        }
+        if (streamId !== null) this.lastMediaStreamId = streamId;
         if (inbound.bytesReceived > this.mediaBaselineBytesReceived) this.mediaStarted = true;
         if (!visible) {
           this.lastMediaBytesReceived = inbound.bytesReceived;
@@ -3798,7 +3822,9 @@ export class RemoteDesktopClient {
     this.previousPlaybackStats = null;
     this.latencyBaselineRttMs = null;
     this.lastMediaBytesReceived = null;
+    this.lastMediaStreamId = null;
     this.mediaBaselineBytesReceived = 0;
+    this.mediaBaselineStreamId = null;
     this.lastMediaProgressAt = null;
     this.clearInputAck();
     this.layoutTransitionSnapshot = null;
@@ -3858,6 +3884,13 @@ export class RemoteDesktopClient {
     }
   }
 
+  private finishConnectedPeer(peer: RTCPeerConnection): void {
+    this.clearDisconnectTimer();
+    this.seamlessHandover = false;
+    this.iceRestartInFlight = false;
+    this.startStats(peer);
+  }
+
   private clearStartTimer(): void {
     if (this.startTimer) clearTimeout(this.startTimer);
     this.startTimer = null;
@@ -3885,6 +3918,7 @@ export class RemoteDesktopClient {
       firstMediaWaitStartedAt: this.firstMediaWaitStartedAt,
       lastMediaProgressAt: this.lastMediaProgressAt,
       mediaBaselineBytesReceived: this.mediaBaselineBytesReceived,
+      mediaBaselineStreamId: this.mediaBaselineStreamId,
     };
     this.clearPointerDeliveryState();
     this.workerInputEnabled = false;
@@ -3899,6 +3933,7 @@ export class RemoteDesktopClient {
     // that judges it. This is a first frame again, bounded by the transition
     // budget below.
     this.mediaBaselineBytesReceived = this.lastMediaBytesReceived ?? 0;
+    this.mediaBaselineStreamId = this.lastMediaStreamId;
     this.mediaStarted = false;
     this.firstMediaWaitStartedAt = null;
     this.lastMediaProgressAt = null;
@@ -3927,6 +3962,7 @@ export class RemoteDesktopClient {
     this.firstMediaWaitStartedAt = saved.firstMediaWaitStartedAt;
     this.lastMediaProgressAt = saved.lastMediaProgressAt;
     this.mediaBaselineBytesReceived = saved.mediaBaselineBytesReceived;
+    this.mediaBaselineStreamId = saved.mediaBaselineStreamId;
     this.publish({
       state: saved.state,
       inputEnabled: this.channelsReady

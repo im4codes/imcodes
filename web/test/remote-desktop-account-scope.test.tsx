@@ -277,9 +277,16 @@ describe('RemoteDesktopPanel multi-account target pinning and single-account ari
     createMachineFileHandleSpy.mockClear();
     api.setCompanionTokenEntries([{ userId: 'user_b', token: 'tok_b', expiresAt: Date.now() + 60_000 }]);
     api.setSelectedServerAccountScope({ serverId: 'srv_overlap', accountUserId: null });
+    const companionWs = {
+      targetsServer: (id: string) => id === 'srv_overlap',
+      getExternalRelayOrigin: () => null,
+      getAccountUserId: () => 'user_b',
+      getExplicitAccountUserId: () => 'user_b',
+    };
     view.rerender(
       <RemoteDesktopPanel
         machine={{ ...primaryMachine, accountUserId: 'user_b' }}
+        ws={companionWs as never}
         onClose={vi.fn()}
       />,
     );
@@ -294,6 +301,20 @@ describe('RemoteDesktopPanel multi-account target pinning and single-account ari
       { accountUserId: 'user_b' },
     );
     expect(fetchRequests.every((r) => r.auth === 'Bearer tok_b')).toBe(true);
+    // Without a matching companion ws, fetch fails closed and never falls back to primary downloadAttachment.
+    downloadAttachmentSpy.mockClear();
+    createMachineFileHandleSpy.mockClear();
+    view.rerender(
+      <RemoteDesktopPanel
+        machine={{ ...primaryMachine, accountUserId: 'user_b' }}
+        ws={null}
+        onClose={vi.fn()}
+      />,
+    );
+    act(() => { (view.getByRole('button', { name: 'remote_desktop.fetch_to_local' }) as HTMLButtonElement).click(); });
+    await Promise.resolve();
+    expect(createMachineFileHandleSpy).not.toHaveBeenCalled();
+    expect(downloadAttachmentSpy).not.toHaveBeenCalled();
   });
 
   it('retains adapter instance across companion login/logout rerenders and keeps initiation-time account scope for deferred file-handle creation', async () => {

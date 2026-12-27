@@ -547,14 +547,16 @@ export function useKvmDeviceControls({
     });
     try {
       const activeWs = latestCtxRef.current.ws;
+      const initiatedAccountUserId = latestCtxRef.current.accountUserId?.trim() || null;
       await uploadFileWithDirectFallback({
         ws: doesWsMatchRemoteDesktopHost(
           activeWs,
           expectedServerId,
-          latestCtxRef.current.accountUserId,
+          initiatedAccountUserId,
           null,
         ) ? activeWs : null,
         serverId: expectedServerId,
+        accountUserId: initiatedAccountUserId,
         file,
         destinationDirectory,
         signal: controller.signal,
