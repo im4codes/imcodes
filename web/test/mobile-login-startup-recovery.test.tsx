@@ -4140,23 +4140,176 @@ describe('Mobile click-1 login & launch/resume hang regressions', () => {
     laSpy.mockRestore();
     expect(laDeleteCount).toBe(0);
 
-    // Part 4: late-settling schedulePendingHistoryPushRecoveryIfNeeded after reset arms ZERO retry timers
-    vi.useFakeTimers();
-    let releaseRecoveryRead!: (v: { value: string | null }) => void;
-    let recoveryReadHit!: () => void;
-    const recoveryReadHitPromise = new Promise<void>((resolve) => { recoveryReadHit = resolve; });
+    // Part 4: preparePushNotificationsForAccountSwitch delayed first DELETE -> reset -> release 401 -> ZERO Bearer retry!
+    await registry3.clearPendingPushUnregister(serverUrl, 'user-stale', 'stale-la-tok', 'live_activity', {
+      cleanupKind: 'history',
+    });
+    await registry3.recordPendingPushUnregister({
+      cleanupKind: 'history',
+      registrationGeneration: 1,
+      serverUrl,
+      userId: 'user-stale',
+      token: 'stale-prepare-tok',
+      platform: 'ios',
+      unregisterToken: 'stale-prepare-unreg-tok',
+      apiKey: 'stale-prepare-key',
+      revokeKeyId: null,
+      pushUnregistered: false,
+      keyRevoked: true,
+    });
+    let releasePrepareDelete!: (res: Response) => void;
+    let prepareDeleteStarted!: () => void;
+    const prepareDeleteStartedPromise = new Promise<void>((resolve) => { prepareDeleteStarted = resolve; });
+    const preparePushDeleteBodies: string[] = [];
+    let prepareKeyRevokeCount = 0;
+    fetchMock.mockImplementation(async (url: string, init?: { body?: BodyInit | null }) => {
+      const path = new URL(url, serverUrl).pathname;
+      if (path === '/api/push/unregister') {
+        preparePushDeleteBodies.push(String(init?.body ?? ''));
+        if (preparePushDeleteBodies.length === 1) {
+          prepareDeleteStarted();
+          return new Promise<Response>((resolve) => { releasePrepareDelete = resolve; });
+        }
+        return makeJsonResponse({ ok: true });
+      }
+      if (path.startsWith('/api/auth/user/me/keys/')) {
+        prepareKeyRevokeCount += 1;
+      }
+      return makeJsonResponse({ ok: true });
+    });
+    const preparePushPromise = pushSwitch2.preparePushNotificationsForAccountSwitch({
+      serverUrl,
+      fromUserId: 'user-stale',
+      fromApiKey: 'stale-key',
+      historyCleanupMode: 'best_effort',
+    });
+    await prepareDeleteStartedPromise;
+    expect(preparePushDeleteBodies).toHaveLength(1);
+    pushSwitch2.resetHistoryPushRetryTimersForTests();
+    releasePrepareDelete(makeJsonResponse({ error: 'unauthorized' }, 401));
+    const preparePushRes = await preparePushPromise;
+    expect(preparePushRes).toEqual({ ok: false, error: 'aborted_generation_change' });
+    expect(preparePushDeleteBodies).toHaveLength(1);
+    expect(prepareKeyRevokeCount).toBe(0);
+
+    // Part 5: preparePushNotificationsForAccountSwitch waiting on LA read -> reset -> ZERO LA/Push/key DELETE!
+    await registry3.recordPendingPushUnregister({
+      targetKind: 'live_activity',
+      cleanupKind: 'history',
+      registrationGeneration: 1,
+      liveActivityTokenKind: 'update',
+      serverUrl,
+      userId: 'user-stale',
+      token: 'stale-prepare-la-tok',
+      platform: 'ios',
+      apiKey: 'stale-prepare-la-key',
+      revokeKeyId: null,
+      pushUnregistered: false,
+      keyRevoked: true,
+    });
+    let prepareLaDeleteCount = 0;
+    let preparePushAfterLaCount = 0;
+    let prepareLaReadHit!: () => void;
+    const prepareLaReadHitPromise = new Promise<void>((resolve) => { prepareLaReadHit = resolve; });
+    let releasePrepareLaRead!: (v: string | null) => void;
+    fetchMock.mockImplementation(async (url: string) => {
+      const path = new URL(url, serverUrl).pathname;
+      if (path === '/api/push/live-activity/unregister') prepareLaDeleteCount += 1;
+      if (path === '/api/push/unregister') preparePushAfterLaCount += 1;
+      if (path.startsWith('/api/auth/user/me/keys/')) prepareKeyRevokeCount += 1;
+      return makeJsonResponse({ ok: true });
+    });
     const origGetImpl = prefsBehavior.getImpl;
     prefsBehavior.getImpl = async (key: string) => {
       if (key.startsWith('deck_live_activity_target_v1:')) {
-        recoveryReadHit();
-        return new Promise<{ value: string | null }>((resolve) => { releaseRecoveryRead = resolve; });
+        prepareLaReadHit();
+        return new Promise<string | null>((resolve) => { releasePrepareLaRead = resolve; });
       }
-      return origGetImpl ? origGetImpl(key) : { value: prefsStore.get(key) ?? null };
+      return origGetImpl ? origGetImpl(key) : (prefsStore.get(key) ?? null);
+    };
+    const prepareLaPromise = pushSwitch2.preparePushNotificationsForAccountSwitch({
+      serverUrl,
+      fromUserId: 'user-stale',
+      fromApiKey: 'stale-key',
+      historyCleanupMode: 'best_effort',
+    });
+    await prepareLaReadHitPromise;
+    pushSwitch2.resetHistoryPushRetryTimersForTests();
+    releasePrepareLaRead(prefsStore.get(`deck_live_activity_target_v1:${encodeURIComponent(serverUrl)}`) ?? null);
+    const prepareLaRes = await prepareLaPromise;
+    prefsBehavior.getImpl = origGetImpl;
+    expect(prepareLaRes).toEqual({ ok: false, error: 'aborted_generation_change' });
+    expect(prepareLaDeleteCount).toBe(0);
+    expect(preparePushAfterLaCount).toBe(0);
+    expect(prepareKeyRevokeCount).toBe(0);
+
+    // Part 6: preparePushNotificationsForAccountSwitch delayed key revoke DELETE -> reset -> release 401 -> ZERO second Bearer revoke!
+    await registry3.clearPendingPushUnregister(serverUrl, 'user-stale', 'stale-prepare-la-tok', 'live_activity', {
+      cleanupKind: 'history',
+    });
+    await registry3.clearPendingPushUnregister(serverUrl, 'user-stale', 'stale-prepare-tok', 'push', {
+      cleanupKind: 'history',
+    });
+    await registry3.recordPendingPushUnregister({
+      cleanupKind: 'logout_revoke',
+      registrationGeneration: 1,
+      serverUrl,
+      userId: 'user-stale',
+      token: 'stale-revoke-tok',
+      platform: 'ios',
+      unregisterToken: null,
+      apiKey: 'stale-revoke-key-1',
+      revokeKeyId: 'key-stale-1',
+      pushUnregistered: true,
+      keyRevoked: false,
+    });
+    let revokeStarted!: () => void;
+    const revokeStartedPromise = new Promise<void>((resolve) => { revokeStarted = resolve; });
+    let releaseRevoke!: (res: Response) => void;
+    const revokeAuthHeaders: string[] = [];
+    fetchMock.mockImplementation(async (url: string, init?: { headers?: HeadersInit }) => {
+      const path = new URL(url, serverUrl).pathname;
+      if (path.startsWith('/api/auth/user/me/keys/')) {
+        const auth = new Headers(init?.headers).get('Authorization') ?? '';
+        revokeAuthHeaders.push(auth);
+        if (revokeAuthHeaders.length === 1) {
+          revokeStarted();
+          return new Promise<Response>((resolve) => { releaseRevoke = resolve; });
+        }
+        return makeJsonResponse({ ok: true });
+      }
+      return makeJsonResponse({ ok: true });
+    });
+    const prepareRevokePromise = pushSwitch2.preparePushNotificationsForAccountSwitch({
+      serverUrl,
+      fromUserId: 'user-stale',
+      fromApiKey: 'stale-revoke-key-2',
+      historyCleanupMode: 'best_effort',
+    });
+    await revokeStartedPromise;
+    expect(revokeAuthHeaders).toHaveLength(1);
+    pushSwitch2.resetHistoryPushRetryTimersForTests();
+    releaseRevoke(makeJsonResponse({ error: 'unauthorized' }, 401));
+    const prepareRevokeRes = await prepareRevokePromise;
+    expect(prepareRevokeRes).toEqual({ ok: false, error: 'aborted_generation_change' });
+    expect(revokeAuthHeaders).toHaveLength(1);
+
+    // Part 7: late-settling schedulePendingHistoryPushRecoveryIfNeeded after reset arms ZERO retry timers
+    vi.useFakeTimers();
+    let releaseRecoveryRead!: (v: string | null) => void;
+    let recoveryReadHit!: () => void;
+    const recoveryReadHitPromise = new Promise<void>((resolve) => { recoveryReadHit = resolve; });
+    prefsBehavior.getImpl = async (key: string) => {
+      if (key.startsWith('deck_live_activity_target_v1:')) {
+        recoveryReadHit();
+        return new Promise<string | null>((resolve) => { releaseRecoveryRead = resolve; });
+      }
+      return origGetImpl ? origGetImpl(key) : (prefsStore.get(key) ?? null);
     };
     const recPromise = pushSwitch2.schedulePendingHistoryPushRecoveryIfNeeded(serverUrl);
     await recoveryReadHitPromise;
     pushSwitch2.resetHistoryPushRetryTimersForTests();
-    releaseRecoveryRead({ value: prefsStore.get(`deck_live_activity_target_v1:${encodeURIComponent(serverUrl)}`) ?? null });
+    releaseRecoveryRead(prefsStore.get(`deck_live_activity_target_v1:${encodeURIComponent(serverUrl)}`) ?? null);
     await recPromise;
     prefsBehavior.getImpl = origGetImpl;
     expect(vi.getTimerCount()).toBe(0);

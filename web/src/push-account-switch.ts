@@ -557,6 +557,11 @@ export async function preparePushNotificationsForAccountSwitch(
   options?: PushSwitchTeardownOptions,
 ): Promise<PushSwitchTeardownResult> {
   const expectedEpoch = getHistoryRetryRegistry().epoch;
+  const shouldAbort = () => isHistoryEpochStale(expectedEpoch);
+  const abortedResult: PushSwitchTeardownResult = {
+    ok: false,
+    error: 'aborted_generation_change',
+  };
   const bestEffortCleanup = !options?.requireConfirmed;
   const allowBestEffortHistory = bestEffortCleanup || options?.historyCleanupMode === 'best_effort';
   const pruneUnrecoverable = bestEffortCleanup || Boolean(options?.pruneUnrecoverable);
@@ -569,6 +574,7 @@ export async function preparePushNotificationsForAccountSwitch(
     ? options.toUserId
     : null;
 
+  if (shouldAbort()) return abortedResult;
   const prepCompleted = await raceWithTimeout(
     Promise.allSettled([
       stopAndroidBackgroundPushOnLogout(),
@@ -577,6 +583,7 @@ export async function preparePushNotificationsForAccountSwitch(
     PUSH_PREP_DEADLINE_MS,
     () => false,
   );
+  if (shouldAbort()) return abortedResult;
   if (!prepCompleted && options?.requireConfirmed && options?.historyCleanupMode !== 'best_effort') {
     return {
       ok: false,
@@ -602,6 +609,7 @@ export async function preparePushNotificationsForAccountSwitch(
 
   // Pass 1: Unregister all Live Activity tokens first.
   const laStatus = await getRegisteredLiveActivityTargetsWithStatus(options?.serverUrl, options?.fromUserId);
+  if (shouldAbort()) return abortedResult;
   if (laStatus.storageUnavailable) {
     if (allowBestEffortHistory && options?.serverUrl) {
       await recordPendingHistoryBucketRescan({
@@ -612,6 +620,7 @@ export async function preparePushNotificationsForAccountSwitch(
         includePush: false,
         includeLiveActivity: true,
       }).catch(() => {});
+      if (shouldAbort()) return abortedResult;
       serversNeedingHistoryRetry.add(options.serverUrl);
     } else if (!bestEffortCleanup) {
       markFailedForScope(options?.serverUrl ?? '', options?.fromUserId, {
@@ -622,6 +631,7 @@ export async function preparePushNotificationsForAccountSwitch(
     }
   }
   for (const laTarget of laStatus.targets) {
+    if (shouldAbort()) return abortedResult;
     const scopeUserId = laTarget.userId ?? options?.fromUserId ?? null;
     const isMandatoryLogoutPending = laTarget.cleanupKind === 'logout_revoke';
     const targetBestEffort = bestEffortCleanup || (allowBestEffortHistory && !isMandatoryLogoutPending);
@@ -641,6 +651,7 @@ export async function preparePushNotificationsForAccountSwitch(
       laTarget.userId,
       [sameUserFromKey, laTarget.apiKey],
     );
+    if (shouldAbort()) return abortedResult;
     const bearerKey = candidateBearers[0] ?? null;
 
     if (!bearerKey) {
@@ -685,20 +696,25 @@ export async function preparePushNotificationsForAccountSwitch(
       ? BEST_EFFORT_LOCK_WAIT_MS
       : Math.max(50, strictLockDeadline - Date.now());
     const lockRes = await runWithPushTargetLockWithTimeout(laTarget.serverUrl, laTarget.token, lockWaitMs, async () => {
+      if (shouldAbort()) return;
       let lastOutcome: { ok: boolean; status?: number; error?: string } = { ok: false };
       for (const candidateBearer of candidateBearers) {
+        if (shouldAbort()) return;
         lastOutcome = await performLiveActivityUnregisterWithFence({
           serverUrl: laTarget.serverUrl,
           userId: scopeUserId,
           token: laTarget.token,
           tokenKind: laTarget.tokenKind,
           bearerKey: candidateBearer,
+          shouldAbort,
         });
+        if (shouldAbort()) return;
         if (lastOutcome.ok) break;
         if (lastOutcome.status !== 401 && lastOutcome.status !== 403 && lastOutcome.status !== 404) {
           break;
         }
       }
+      if (shouldAbort()) return;
 
       if (!lastOutcome.ok) {
         if ((pruneUnrecoverable || targetBestEffort) && (lastOutcome.status === 401 || lastOutcome.status === 403 || lastOutcome.status === 404)) {
@@ -757,6 +773,7 @@ export async function preparePushNotificationsForAccountSwitch(
         await clearRegisteredLiveActivityTarget(laTarget.serverUrl, scopeUserId, laTarget.token, guard).catch(() => {});
       }
     });
+    if (shouldAbort()) return abortedResult;
     if (!lockRes.acquired) {
       if (useFastLockWait) {
         await recordPendingPushUnregister({
@@ -788,6 +805,7 @@ export async function preparePushNotificationsForAccountSwitch(
 
   // Pass 2: Unregister all standard APNs/FCM/JPush device tokens before revoking keys.
   const pushStatus = await getRegisteredPushTargetsWithStatus(options?.serverUrl, options?.fromUserId);
+  if (shouldAbort()) return abortedResult;
   if (pushStatus.storageUnavailable) {
     if (allowBestEffortHistory && options?.serverUrl) {
       await recordPendingHistoryBucketRescan({
@@ -798,6 +816,7 @@ export async function preparePushNotificationsForAccountSwitch(
         includePush: true,
         includeLiveActivity: false,
       }).catch(() => {});
+      if (shouldAbort()) return abortedResult;
       serversNeedingHistoryRetry.add(options.serverUrl);
     } else if (!bestEffortCleanup) {
       markFailedForScope(options?.serverUrl ?? '', options?.fromUserId, {
@@ -817,6 +836,7 @@ export async function preparePushNotificationsForAccountSwitch(
   }> = [];
 
   for (const target of targets) {
+    if (shouldAbort()) return abortedResult;
     const scopeUserId = target.userId ?? options?.fromUserId ?? null;
     const isMandatoryLogoutPending = target.cleanupKind === 'logout_revoke' || Boolean(target.revokeKeyId);
     const targetBestEffort = bestEffortCleanup || (allowBestEffortHistory && !isMandatoryLogoutPending);
@@ -836,6 +856,7 @@ export async function preparePushNotificationsForAccountSwitch(
       target.userId,
       [sameUserFromKey, target.apiKey],
     );
+    if (shouldAbort()) return abortedResult;
     const bearerKey = candidateBearers[0] ?? null;
 
     const keyEntry = {
@@ -889,13 +910,16 @@ export async function preparePushNotificationsForAccountSwitch(
         ? BEST_EFFORT_LOCK_WAIT_MS
         : Math.max(50, strictLockDeadline - Date.now());
       const lockRes = await runWithPushTargetLockWithTimeout(target.serverUrl, target.token, lockWaitMs, async () => {
+        if (shouldAbort()) return;
         const res = await performPushUnregisterWithCredentials({
           serverUrl: target.serverUrl,
           token: target.token,
           unregisterToken,
           candidateBearers,
           timeoutMs: fetchTimeoutMs,
+          shouldAbort,
         });
+        if (shouldAbort()) return;
 
         if (!res || !res.ok) {
           if ((pruneUnrecoverable || targetBestEffort) && res && (res.status === 401 || res.status === 403 || res.status === 404)) {
@@ -960,6 +984,7 @@ export async function preparePushNotificationsForAccountSwitch(
         await markPendingPushUnregistered(target.serverUrl, scopeUserId, target.token, guard);
         keyEntry.pushDone = true;
       });
+      if (shouldAbort()) return abortedResult;
       if (!lockRes.acquired) {
         if (useFastLockWait) {
           await recordPendingPushUnregister({
@@ -989,12 +1014,14 @@ export async function preparePushNotificationsForAccountSwitch(
   }
 
   // Pass 3: Revoke departing API keys ONLY after all token unregisters for that account succeeded.
+  if (shouldAbort()) return abortedResult;
   const persistDeferredKeyRevoke = async (
     target: (typeof targets)[number],
     scopeUserId: string | null,
     bearerKey: string | null,
     pushDone: boolean,
   ) => {
+    if (shouldAbort()) return;
     if (!pushDone || !target.revokeKeyId || target.keyRevoked) return;
     await recordPendingPushUnregister({
       cleanupKind: 'logout_revoke',
@@ -1010,6 +1037,7 @@ export async function preparePushNotificationsForAccountSwitch(
     });
   };
   for (const { target, bearerKey, candidateBearers, credentialsUnavailable, pushDone } of resolvedKeysByTarget) {
+    if (shouldAbort()) return abortedResult;
     const scopeUserId = target.userId ?? options?.fromUserId ?? null;
     if (!target.revokeKeyId || target.keyRevoked) continue;
     if (hasScopeFailure(target.serverUrl, scopeUserId)) {
@@ -1038,6 +1066,7 @@ export async function preparePushNotificationsForAccountSwitch(
 
     let revokeRes: Response | null = null;
     for (const candidateBearer of candidateBearers) {
+      if (shouldAbort()) return abortedResult;
       revokeRes = await fetchWithTimeout(
         `${target.serverUrl}/api/auth/user/me/keys/${encodeURIComponent(target.revokeKeyId)}`,
         {
@@ -1046,11 +1075,13 @@ export async function preparePushNotificationsForAccountSwitch(
         },
         fetchTimeoutMs,
       );
+      if (shouldAbort()) return abortedResult;
       if (revokeRes && revokeRes.ok) break;
       if (!revokeRes || (revokeRes.status !== 401 && revokeRes.status !== 403 && revokeRes.status !== 404)) {
         break;
       }
     }
+    if (shouldAbort()) return abortedResult;
 
     if (!revokeRes || !revokeRes.ok) {
       if (pruneUnrecoverable && revokeRes && (revokeRes.status === 401 || revokeRes.status === 403 || revokeRes.status === 404)) {
@@ -1079,10 +1110,9 @@ export async function preparePushNotificationsForAccountSwitch(
     );
   }
 
-  if (!isHistoryEpochStale(expectedEpoch)) {
-    for (const srv of serversNeedingHistoryRetry) {
-      scheduleBackgroundHistoryRetry(srv, 0, expectedEpoch);
-    }
+  if (shouldAbort()) return abortedResult;
+  for (const srv of serversNeedingHistoryRetry) {
+    scheduleBackgroundHistoryRetry(srv, 0, expectedEpoch);
   }
 
   if (deferredConfirmedFailure) {
