@@ -118,10 +118,23 @@ describe('multi-relay client facade', () => {
       body: MULTI_RELAY_UNSUPPORTED_ERROR,
     });
 
-    // Primary relay still delegates to apiFetch even on plain web browsers
+    // Invalid explicit relay origins must fail closed and never fall back to primary apiFetch
+    for (const badOrigin of ['http://insecure.example', 'not-a-url', 'javascript:alert(1)']) {
+      await expect(relayApiFetch(badOrigin, '/api/server')).rejects.toMatchObject({
+        status: 0,
+        body: 'invalid_relay_origin',
+      });
+      expect(resolveRelayDownloadUrl(badOrigin, '/api/files/1')).toBe('');
+    }
+    expect(mockApiFetch).not.toHaveBeenCalled();
+
+    // Omitted or valid primary relay still delegates to apiFetch
     mockApiFetch.mockResolvedValueOnce({ ok: true });
     expect(await relayApiFetch('https://relay-primary.example', '/api/server')).toEqual({ ok: true });
     expect(mockApiFetch).toHaveBeenCalledWith('/api/server', {});
+    mockApiFetch.mockResolvedValueOnce({ ok: true });
+    expect(await relayApiFetch(undefined, '/api/server')).toEqual({ ok: true });
+    expect(mockApiFetch).toHaveBeenCalledTimes(2);
   });
 
   it('routes PC App Electron calls through window.__IMCODES_PC_APP__.relays IPC bridge', async () => {
@@ -234,7 +247,8 @@ describe('multi-relay client facade', () => {
     // Download URL resolution
     expect(resolveRelayDownloadUrl('https://relay-b.example', '/api/files/1')).toBe('https://relay-b.example/api/files/1');
     expect(resolveRelayDownloadUrl('https://relay-primary.example', '/api/files/1')).toBe('/api/files/1');
-    expect(resolveRelayDownloadUrl('https://relay-b.example', '//evil.example/x')).toBe('//evil.example/x');
+    expect(resolveRelayDownloadUrl('https://relay-b.example', '//evil.example/x')).toBe('');
+    expect(resolveRelayDownloadUrl('http://insecure.example', '/api/files/1')).toBe('');
 
     // Path traversal rejected before hitting IPC
     await expect(relayApiFetch('https://relay-b.example', '/api/%2e%2e/admin')).rejects.toMatchObject({

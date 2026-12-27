@@ -72,7 +72,7 @@ export interface PcAppRelayFetchSuccess {
 export interface PcAppRelaysBridge {
   listSaved: () => Promise<{ ok: true; relays: PcAppSavedRelayInfo[] } | PcAppRelayErrorResult>;
   addRelay: (input: { url: string; label?: string }) => Promise<
-    { ok: true; origin: string; label?: string; addedAt: number } | PcAppRelayErrorResult
+    { ok: true; origin: string; label?: string; addedAt: number; cspReloadRequired?: boolean } | PcAppRelayErrorResult
   >;
   authorizeFromSession: (input: { origin: string }) => Promise<PcAppRelayAuthResult | PcAppRelayErrorResult>;
   loginWithPassword: (input: { origin: string; username: string; password: string }) => Promise<
@@ -102,7 +102,7 @@ export interface ExternalRelayProfile {
 }
 
 export type ExternalRelayAddResult =
-  | { ok: true; origin: string; label?: string; addedAt?: number }
+  | { ok: true; origin: string; label?: string; addedAt?: number; cspReloadRequired?: boolean }
   | { ok: false; error: string };
 
 export type ExternalRelayAuthResult =
@@ -586,23 +586,34 @@ function validateSafeRelayApiPath(origin: string, rawPath: string): string | nul
   return `${parsed.pathname}${parsed.search}`;
 }
 
+function isOmittedRelayOrigin(origin: string | null | undefined): boolean {
+  return origin === undefined || origin === null || (typeof origin === 'string' && origin.trim() === '');
+}
+
 /**
  * Perform an authenticated API request against either the primary relay
  * (delegated to `apiFetch`) or a configured external relay (never triggers
  * primary-session logout on external 401 errors).
+ *
+ * Explicitly provided invalid relay origins ALWAYS fail closed and never fall
+ * back to the primary relay.
  */
 export async function relayApiFetch<T = unknown>(
   origin: string | null | undefined,
   path: string,
   opts: RelayRequestInit = {},
 ): Promise<T> {
-  if (!origin || !isExternalRelayUrl(origin, safeGetPrimaryBaseUrl())) {
+  if (isOmittedRelayOrigin(origin)) {
     return apiFetch<T>(path, opts);
   }
 
   const normalized = normalizeRelayOrigin(origin);
   if (!normalized) {
     throw new ApiError(0, INVALID_RELAY_ORIGIN_ERROR);
+  }
+  const normalizedPrimary = normalizeRelayOrigin(safeGetPrimaryBaseUrl());
+  if (normalizedPrimary && normalized === normalizedPrimary) {
+    return apiFetch<T>(path, opts);
   }
   const safePath = validateSafeRelayApiPath(normalized, path);
   if (!safePath) {
@@ -782,15 +793,23 @@ export async function requestExternalRelayWsTicket(
   });
 }
 
-/** Resolve a relative server download path against an external relay origin when applicable. */
+/**
+ * Resolve a relative server download path against an external relay origin when applicable.
+ * Returns `''` when an explicit relay origin or relative path is invalid so callers never
+ * fall back to the primary relay.
+ */
 export function resolveRelayDownloadUrl(origin: string | null | undefined, relativePath: string): string {
-  if (!origin || !isExternalRelayUrl(origin, safeGetPrimaryBaseUrl())) {
+  if (isOmittedRelayOrigin(origin)) {
     return relativePath;
   }
   const normalized = normalizeRelayOrigin(origin);
-  if (!normalized) return relativePath;
-  if (!relativePath.startsWith('/') || relativePath.startsWith('//') || relativePath.includes('\\')) {
+  if (!normalized) return '';
+  const normalizedPrimary = normalizeRelayOrigin(safeGetPrimaryBaseUrl());
+  if (normalizedPrimary && normalized === normalizedPrimary) {
     return relativePath;
+  }
+  if (!relativePath.startsWith('/') || relativePath.startsWith('//') || relativePath.includes('\\')) {
+    return '';
   }
   return `${normalized}${relativePath}`;
 }

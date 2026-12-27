@@ -6,7 +6,6 @@ import type { TerminalDiff } from './types.js';
 import type { TransportPendingMessageEntry } from './transport-queue.js';
 import { apiFetch, ApiError, applyRemoteUserPrefChanged, getApiBaseUrl, getServerAccountUserId } from './api.js';
 import {
-  isExternalRelayUrl,
   normalizeRelayOrigin,
   relayApiFetch,
   requestExternalRelayWsTicket,
@@ -805,6 +804,7 @@ export class WsClient {
   private recentlyFlushedMachineTerminalCloses = new Set<string>();
 
   private readonly externalRelayOrigin: string | null;
+  private readonly invalidExternalRelayOrigin: boolean;
 
   constructor(
     baseUrl: string,
@@ -818,9 +818,18 @@ export class WsClient {
     this.baseUrl = baseUrl;
     this.serverId = serverId;
     this.shareTarget = options.shareTarget ?? null;
-    this.externalRelayOrigin = options.externalRelayOrigin
-      ? normalizeRelayOrigin(options.externalRelayOrigin)
-      : null;
+    if (
+      options.externalRelayOrigin === undefined
+      || options.externalRelayOrigin === null
+      || (typeof options.externalRelayOrigin === 'string' && !options.externalRelayOrigin.trim())
+    ) {
+      this.externalRelayOrigin = null;
+      this.invalidExternalRelayOrigin = false;
+    } else {
+      const normalized = normalizeRelayOrigin(options.externalRelayOrigin);
+      this.externalRelayOrigin = normalized;
+      this.invalidExternalRelayOrigin = normalized === null;
+    }
     if (options.accountUserId !== undefined) {
       this.explicitAccountUserId = typeof options.accountUserId === 'string'
         ? (options.accountUserId.trim() || null)
@@ -2870,8 +2879,23 @@ export class WsClient {
     const generation = ++this.socketGeneration;
     this.installVisibilityListener();
 
+    if (this.invalidExternalRelayOrigin) {
+      this._connecting = false;
+      this.attemptStartedAt = 0;
+      this.wsOpenStartedAt = 0;
+      this.dispatch({
+        type: 'session.event',
+        event: 'connect_error',
+        session: '',
+        state: 'error',
+        reason: 'ws_ticket_failed',
+      });
+      return;
+    }
+
+    const primaryOrigin = normalizeRelayOrigin(getApiBaseUrl());
     const isExternalRelay = Boolean(
-      this.externalRelayOrigin && isExternalRelayUrl(this.externalRelayOrigin, getApiBaseUrl()),
+      this.externalRelayOrigin && (!primaryOrigin || this.externalRelayOrigin !== primaryOrigin),
     );
     const effectiveBaseUrl = isExternalRelay ? this.externalRelayOrigin! : this.baseUrl;
     const wsUrl = effectiveBaseUrl

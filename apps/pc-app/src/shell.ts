@@ -1062,6 +1062,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     writeText: deps.writeClipboardText,
     readText: deps.readClipboardText,
   });
+  let pendingCspReload = false;
   const relayBridge = createPcAppRelayBridge({
     userDataDir: deps.userDataDir,
     store,
@@ -1082,8 +1083,17 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       const csrfCookie = csrfList.find((c) => c.name === COOKIE_CSRF && Boolean(c.value) && sameOriginNamedCookie(c, origin, COOKIE_CSRF));
       return csrfCookie?.value ?? null;
     },
-    onTrustedOriginsChanged: () => {
+    onTrustedOriginsChanged: (_origin, added) => {
       rebuildMenu();
+      if (!added || pendingCspReload) return;
+      if (!mainWindow || mainWindow.isDestroyed() || !controller.getActiveOrigin()) return;
+      pendingCspReload = true;
+      queueMicrotask(() => {
+        pendingCspReload = false;
+        if (mainWindow && !mainWindow.isDestroyed() && controller.getActiveOrigin()) {
+          mainWindow.webContents.reload();
+        }
+      });
     },
   });
   const authController = createPcAppAuthController({

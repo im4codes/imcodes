@@ -372,4 +372,124 @@ describe('relay-bridge security, encryption, and CSP', () => {
     const matches = out.match(/https:\/\/relay-a\.example/g) ?? [];
     expect(matches).toHaveLength(2); // once in connect-src, once in img-src
   });
+
+  it('does not resurrect deleted credentials or mark replaced credentials stale on delayed 401', async () => {
+    let releaseFirst401!: () => void;
+    let firstFetchStarted!: () => void;
+    const firstStartedPromise = new Promise<void>((resolve) => { firstFetchStarted = resolve; });
+    const firstGate = new Promise<void>((resolve) => { releaseFirst401 = resolve; });
+    let fetchCount = 0;
+
+    const netFetch = vi.fn(async (url: string) => {
+      if (url.endsWith('/api/auth/user/me')) {
+        return jsonResponse({ id: 'u-1', username: 'alice' });
+      }
+      fetchCount += 1;
+      if (fetchCount === 1) {
+        firstFetchStarted();
+        await firstGate;
+        return jsonResponse({ error: 'old_expired' }, 401);
+      }
+      return jsonResponse({ error: 'old_expired_2' }, 401);
+    });
+
+    const bridge = createPcAppRelayBridge({
+      userDataDir: tempDir,
+      store,
+      isTrustedSender: () => true,
+      safeStorage: createFakeSafeStorage(),
+      netFetch,
+    });
+
+    // Scenario A: delayed 401 arrives AFTER removeCredential -> must NOT resurrect credential
+    expect((await bridge.saveApiKey({ origin: 'https://relay-b.example', apiKey: 'key_old_1' })).ok).toBe(true);
+    const inFlightDelete = bridge.fetch({ origin: 'https://relay-b.example', path: '/api/server' });
+    await firstStartedPromise;
+    expect(await bridge.removeCredential({ origin: 'https://relay-b.example' })).toEqual({ ok: true });
+    releaseFirst401();
+    const resDelete = await inFlightDelete;
+    expect(resDelete).toMatchObject({ ok: true, status: 401 });
+
+    const listAfterDelete = bridge.listSaved();
+    expect(listAfterDelete.ok && listAfterDelete.relays.find((r) => r.origin === 'https://relay-b.example')?.hasCredential).toBe(false);
+    const diskAfterDelete = JSON.parse(readFileSync(path.join(tempDir, 'relay-credentials.json'), 'utf8')) as {
+      credentials: Record<string, unknown>;
+    };
+    expect(diskAfterDelete.credentials['https://relay-b.example']).toBeUndefined();
+
+    // Scenario B: delayed 401 arrives AFTER credential replacement -> new credential must stay non-stale
+    let releaseReplace401!: () => void;
+    let replaceStarted!: () => void;
+    const replaceStartedPromise = new Promise<void>((resolve) => { replaceStarted = resolve; });
+    const replaceGate = new Promise<void>((resolve) => { releaseReplace401 = resolve; });
+    netFetch.mockImplementationOnce(async () => jsonResponse({ id: 'u-1', username: 'alice' }));
+    expect((await bridge.saveApiKey({ origin: 'https://relay-b.example', apiKey: 'key_old_2' })).ok).toBe(true);
+    netFetch.mockImplementationOnce(async () => {
+      replaceStarted();
+      await replaceGate;
+      return jsonResponse({ error: 'old_2_expired' }, 401);
+    });
+    const inFlightReplace = bridge.fetch({ origin: 'https://relay-b.example', path: '/api/server' });
+    await replaceStartedPromise;
+    netFetch.mockImplementationOnce(async () => jsonResponse({ id: 'u-2', username: 'new_user' }));
+    expect((await bridge.saveApiKey({ origin: 'https://relay-b.example', apiKey: 'key_new_3' })).ok).toBe(true);
+    releaseReplace401();
+    const resReplace = await inFlightReplace;
+    expect(resReplace).toMatchObject({ ok: true, status: 401 });
+
+    const listAfterReplace = bridge.listSaved();
+    expect(listAfterReplace.ok && listAfterReplace.relays.find((r) => r.origin === 'https://relay-b.example')).toMatchObject({
+      hasCredential: true,
+      userId: 'u-2',
+      username: 'new_user',
+    });
+    expect(listAfterReplace.ok && listAfterReplace.relays.find((r) => r.origin === 'https://relay-b.example')?.stale).toBeUndefined();
+  });
+
+  it('enforces timeoutMs across response body reading when headers arrive immediately but body stalls', async () => {
+    vi.useFakeTimers();
+    try {
+      const streamCancelSpy = vi.fn();
+      const netFetch = vi.fn(async (url: string) => {
+        if (url.endsWith('/api/auth/user/me')) {
+          return jsonResponse({ id: 'u-1', username: 'alice' });
+        }
+        const stalledBody = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('{"partial":'));
+            // Never close or enqueue again
+          },
+          cancel() {
+            streamCancelSpy();
+          },
+        });
+        return new Response(stalledBody, {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      });
+
+      const bridge = createPcAppRelayBridge({
+        userDataDir: tempDir,
+        store,
+        isTrustedSender: () => true,
+        safeStorage: createFakeSafeStorage(),
+        netFetch,
+      });
+
+      expect((await bridge.saveApiKey({ origin: 'https://relay-b.example', apiKey: 'key_timeout' })).ok).toBe(true);
+
+      const fetchPromise = bridge.fetch({
+        origin: 'https://relay-b.example',
+        path: '/api/server',
+        timeoutMs: 1_000,
+      });
+      await vi.advanceTimersByTimeAsync(1_050);
+      const res = await fetchPromise;
+      expect(res).toEqual({ ok: false, error: 'request_timeout' });
+      expect(streamCancelSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

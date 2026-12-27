@@ -33,6 +33,7 @@ import {
   workspaceAggregateItemKey,
   WORKSPACE_AGGREGATE_SERVER_COLOR_PALETTE,
   hashWorkspaceServerId,
+  isWorkspaceAggregateTabUnavailableForShare,
   resolveWorkspaceAggregateServerColors,
   toggleWorkspaceAggregateItem,
   writeWorkspaceAggregateLastTarget,
@@ -1137,10 +1138,17 @@ describe('resolveWorkspaceAggregateNavigationTarget', () => {
       isExternalRelay: true,
       externalRelayUnsupported: true,
       serverOnline: false,
-      serverMissing: false,
-      sessionMissing: false,
+      serverMissing: true,
+      sessionMissing: true,
       state: 'unknown',
     });
+    expect(isWorkspaceAggregateTabUnavailableForShare(webTabs[0])).toBe(true);
+    expect(shouldHoldWorkspaceAggregateTargetForDiscovery({
+      tab: webTabs[0],
+      sharedEntriesLoaded: false,
+      sharedDiscoveryRetryPending: true,
+      isKnownSharedServer: true,
+    })).toBe(false);
     expect(webTabs[1]).toMatchObject({
       isExternalRelay: false,
       state: 'running',

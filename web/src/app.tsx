@@ -15988,7 +15988,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       ws.onLatency(null);
       ws.onPongLiveness?.(null);
       const stillOwnedOrCompanion = ownedServerIdsRef.current.has(targetServerId) || companionServerIdsRef.current.has(targetServerId);
-      const stillListedInAggregate = resolvedAggregateTabsRef.current.some((t) => t.serverId === targetServerId && !t.serverMissing);
+      const stillListedInAggregate = resolvedAggregateTabsRef.current.some((t) => !t.isExternalRelay && !t.externalRelayUnsupported && t.serverId === targetServerId && !t.serverMissing);
       const activePoolEntry = pooledEntry ?? (aggregateWsPool.get(wsPoolKey)?.ws === ws ? aggregateWsPool.get(wsPoolKey) : undefined);
       const shouldPark = Boolean(
         activePoolEntry
@@ -21642,7 +21642,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     }
     const keepOwnedServerIds = new Set<string>();
     for (const tab of resolvedAggregateTabs) {
-      if (tab.serverMissing || tab.isSharedIn) continue;
+      if (tab.serverMissing || tab.isSharedIn || tab.isExternalRelay || tab.externalRelayUnsupported) continue;
       if (ownedServerIdsRef.current.has(tab.serverId) || companionServerIdsRef.current.has(tab.serverId)) {
         keepOwnedServerIds.add(tab.serverId);
       }
@@ -21664,7 +21664,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const seenTimeline = new Set<string>();
 
     for (const tab of resolvedAggregateTabs) {
-      if (tab.serverMissing || tab.sessionMissing || tab.isSharedIn) continue;
+      if (tab.serverMissing || tab.sessionMissing || tab.isSharedIn || tab.isExternalRelay || tab.externalRelayUnsupported) continue;
       const isOwnedOrCompanion = ownedServerIdsRef.current.has(tab.serverId) || companionServerIdsRef.current.has(tab.serverId);
       if (!isOwnedOrCompanion) continue;
       if (tab.serverId !== selectedServerId) {
@@ -21699,7 +21699,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       const maxResidentPanes = getAggregatePaneResidentMax(isMobilePoolRuntime);
       const validResidentKeys = new Set<string>();
       for (const tab of resolvedAggregateTabs) {
-        if (tab.serverMissing || tab.sessionMissing || tab.isSharedIn) continue;
+        if (tab.serverMissing || tab.sessionMissing || tab.isSharedIn || tab.isExternalRelay || tab.externalRelayUnsupported) continue;
         if (!ownedServerIdsRef.current.has(tab.serverId) && !companionServerIdsRef.current.has(tab.serverId)) continue;
         validResidentKeys.add(buildPaneSessionKey(tab.serverId, tab.sessionName));
       }
@@ -21818,7 +21818,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const maxResident = getAggregatePaneResidentMax(isMobilePoolRuntime);
     const validKeys = new Set<string>();
     for (const tab of resolvedAggregateTabs) {
-      if (tab.serverMissing || tab.sessionMissing || tab.isSharedIn) continue;
+      if (tab.serverMissing || tab.sessionMissing || tab.isSharedIn || tab.isExternalRelay || tab.externalRelayUnsupported) continue;
       if (!ownedServerIdsRef.current.has(tab.serverId) && !companionServerIdsRef.current.has(tab.serverId)) continue;
       validKeys.add(buildPaneSessionKey(tab.serverId, tab.sessionName));
     }
@@ -22048,6 +22048,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     tab: ResolvedWorkspaceAggregateTab,
     options?: { preserveAutoFocusState?: boolean; fromStartupRestore?: boolean; preserveOverlays?: boolean },
   ) => {
+    if (tab.externalRelayUnsupported || tab.isExternalRelay) return;
     const isSharedServer = tab.isSharedIn || isWorkspaceSharedServer(tab.serverId);
     if (isNavDebugEnabled()) {
       recordNavDebug({
@@ -22278,7 +22279,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const launchKey = getPendingSharedUploadLaunchKey(pendingSharedUpload);
     if (pendingSharedUpload.preserveAggregateView) {
       const targetTab = resolvedAggregateTabs.find(
-        (t) => t.serverId === pendingSharedUpload.serverId
+        (t) => !t.isExternalRelay
+          && !t.externalRelayUnsupported
+          && t.serverId === pendingSharedUpload.serverId
           && t.sessionName === pendingSharedUpload.sessionName,
       );
       const latestFailedTarget = workspaceFailedTargetRef.current ?? workspaceFailedTarget;
@@ -22392,7 +22395,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const curServer = selectedServerIdRef.current;
     const curSession = activeSessionRef.current;
     const currentMatched = curServer && curSession
-      ? tabs.find((t) => t.serverId === curServer && t.sessionName === curSession && !t.serverMissing)
+      ? tabs.find((t) => !t.isExternalRelay && !t.externalRelayUnsupported && t.serverId === curServer && t.sessionName === curSession && !t.serverMissing)
       : undefined;
     // When returning from a single server / dashboard / task mode, OR while an
     // earlier Workspace restore/selection is still pending (hydration, discovery,
@@ -22786,7 +22789,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     );
     if (pendingDiscovery && hasWorkspaceAggregateItem(latestItems, pendingDiscovery.serverId, pendingDiscovery.sessionName)) {
       const pendingTab = resolvedAggregateTabs.find(
-        (t) => t.serverId === pendingDiscovery.serverId && t.sessionName === pendingDiscovery.sessionName,
+        (t) => !t.isExternalRelay
+          && !t.externalRelayUnsupported
+          && t.serverId === pendingDiscovery.serverId
+          && t.sessionName === pendingDiscovery.sessionName,
       );
       if (
         pendingTab
@@ -22808,7 +22814,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       }
     }
     const currentListed = selectedServerId && activeSession
-      ? resolvedAggregateTabs.find((t) => t.serverId === selectedServerId && t.sessionName === activeSession)
+      ? resolvedAggregateTabs.find((t) => !t.isExternalRelay && !t.externalRelayUnsupported && t.serverId === selectedServerId && t.sessionName === activeSession)
       : undefined;
     if (currentListed) return;
     if (restoredAggregateScopeRef.current !== serverPreferenceScope) {
@@ -22818,7 +22824,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const savedTargetForAutoSelect = lastAggregateTargetRef.current;
     const savedTabForAutoSelect = savedTargetForAutoSelect
       ? resolvedAggregateTabs.find(
-          (t) => t.serverId === savedTargetForAutoSelect.serverId && t.sessionName === savedTargetForAutoSelect.sessionName,
+          (t) => !t.isExternalRelay
+            && !t.externalRelayUnsupported
+            && t.serverId === savedTargetForAutoSelect.serverId
+            && t.sessionName === savedTargetForAutoSelect.sessionName,
         )
       : undefined;
     if (
@@ -22834,9 +22843,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       return;
     }
 
-    const nextTarget = resolvedAggregateTabs.find((t) => isSelectableTarget(t) && !t.sessionMissing && t.serverOnline)
-      ?? resolvedAggregateTabs.find((t) => isSelectableTarget(t) && !t.sessionMissing)
-      ?? resolvedAggregateTabs.find((t) => isSelectableTarget(t));
+    const nextTarget = resolvedAggregateTabs.find((t) => !t.isExternalRelay && !t.externalRelayUnsupported && isSelectableTarget(t) && !t.sessionMissing && t.serverOnline)
+      ?? resolvedAggregateTabs.find((t) => !t.isExternalRelay && !t.externalRelayUnsupported && isSelectableTarget(t) && !t.sessionMissing)
+      ?? resolvedAggregateTabs.find((t) => !t.isExternalRelay && !t.externalRelayUnsupported && isSelectableTarget(t));
     if (nextTarget) {
       selectAggregateTab(nextTarget, { preserveAutoFocusState: true, preserveOverlays: true });
       return;
@@ -22990,7 +22999,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (explicitHash.serverId) {
       const explicitTab = explicitHash.sessionName
         ? resolvedAggregateTabs.find(
-            (t) => t.serverId === explicitHash.serverId && t.sessionName === explicitHash.sessionName,
+            (t) => !t.isExternalRelay
+              && !t.externalRelayUnsupported
+              && t.serverId === explicitHash.serverId
+              && t.sessionName === explicitHash.sessionName,
           )
         : undefined;
       if (
@@ -23035,7 +23047,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
     const savedTarget = readWorkspaceAggregateLastTarget(serverPreferenceScope);
     const savedTab = savedTarget
-      ? resolvedAggregateTabs.find((t) => t.serverId === savedTarget.serverId && t.sessionName === savedTarget.sessionName)
+      ? resolvedAggregateTabs.find((t) => !t.isExternalRelay && !t.externalRelayUnsupported && t.serverId === savedTarget.serverId && t.sessionName === savedTarget.sessionName)
       : undefined;
     if (
       savedTab
@@ -23068,14 +23080,17 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
     const currentValid = selectedServerIdRef.current && activeSessionRef.current
       ? resolvedAggregateTabs.some(
-          (t) => t.serverId === selectedServerIdRef.current && t.sessionName === activeSessionRef.current,
+          (t) => !t.isExternalRelay
+            && !t.externalRelayUnsupported
+            && t.serverId === selectedServerIdRef.current
+            && t.sessionName === activeSessionRef.current,
         )
       : false;
     if (!currentValid && resolvedAggregateTabs.length > 0) {
-      const target = resolvedAggregateTabs.find((t) => !t.serverMissing && !t.sessionMissing && t.serverOnline)
-        ?? resolvedAggregateTabs.find((t) => !t.serverMissing && !t.sessionMissing)
-        ?? resolvedAggregateTabs.find((t) => !t.serverMissing)
-        ?? resolvedAggregateTabs[0];
+      const primaryTabs = resolvedAggregateTabs.filter((t) => !t.isExternalRelay && !t.externalRelayUnsupported);
+      const target = primaryTabs.find((t) => !t.serverMissing && !t.sessionMissing && t.serverOnline)
+        ?? primaryTabs.find((t) => !t.serverMissing && !t.sessionMissing)
+        ?? primaryTabs.find((t) => !t.serverMissing);
       if (target && !target.serverMissing) {
         selectAggregateTab(target, { preserveAutoFocusState: true, fromStartupRestore: true, preserveOverlays: true });
       }
@@ -23579,7 +23594,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     minCount = 1,
   ): boolean => {
     if (aggregateViewActiveRef.current && !manualDashboardRef.current) {
-      const aggTabs = resolvedAggregateTabsRef.current;
+      const aggTabs = resolvedAggregateTabsRef.current.filter(
+        (t) => !t.isExternalRelay && !t.externalRelayUnsupported,
+      );
       const normalizedStep = Number.isFinite(stepDelta) ? Math.trunc(stepDelta) : 0;
       if (aggTabs.length < minCount || normalizedStep === 0) return false;
       const curSid = selectedServerIdRef.current;

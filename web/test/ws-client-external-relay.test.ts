@@ -138,4 +138,31 @@ describe('WsClient externalRelayOrigin', () => {
     });
     client.disconnect();
   });
+
+  it('fails closed without touching primary relay fetch or WebSocket when explicit externalRelayOrigin is invalid', async () => {
+    const primaryFetchSpy = vi.fn();
+    vi.stubGlobal('fetch', primaryFetchSpy);
+
+    for (const badOrigin of ['http://insecure.example', 'not-a-url', 'ftp://relay.example']) {
+      const events: ServerMessage[] = [];
+      const client = new WsClient('https://relay-primary.example', 'srv-ext-bad', {
+        externalRelayOrigin: badOrigin,
+      });
+      expect(client.getExternalRelayOrigin()).toBeNull();
+      client.onMessage((msg) => events.push(msg));
+      client.connect();
+      await flushAsync();
+
+      expect(primaryFetchSpy).not.toHaveBeenCalled();
+      expect(openedUrls).toHaveLength(0);
+      expect(events).toContainEqual({
+        type: 'session.event',
+        event: 'connect_error',
+        session: '',
+        state: 'error',
+        reason: 'ws_ticket_failed',
+      });
+      client.disconnect();
+    }
+  });
 });

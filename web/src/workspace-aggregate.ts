@@ -137,6 +137,7 @@ export function isWorkspaceAggregateTabUnavailableForShare(
   failedTarget?: { serverId: string; sessionName: string } | null,
 ): boolean {
   if (!tab) return true;
+  if (tab.externalRelayUnsupported || tab.isExternalRelay) return true;
   if (tab.serverMissing || tab.sessionMissing) return true;
   if (
     failedTarget
@@ -636,8 +637,8 @@ export function resolveWorkspaceAggregateTabs(params: {
           externalRelayUnsupported: true,
           serverName: item.serverName || relayLabel || relayUrl,
           serverOnline: false,
-          serverMissing: false,
-          sessionMissing: false,
+          serverMissing: true,
+          sessionMissing: true,
           isSharedIn: false,
           displayLabel: deriveAggregateDisplayLabel({
             label: item.label || null,
@@ -876,7 +877,7 @@ export function shouldHoldWorkspaceAggregateTargetForDiscovery(params: {
     blockedTargetKeys,
     failedTarget,
   } = params;
-  if (!tab) return false;
+  if (!tab || tab.externalRelayUnsupported || tab.isExternalRelay) return false;
   const targetKey = workspaceAggregateItemKey(tab.serverId, tab.sessionName);
   if (blockedTargetKeys?.has(targetKey)) return false;
   if (failedTarget && failedTarget.serverId === tab.serverId && failedTarget.sessionName === tab.sessionName) {

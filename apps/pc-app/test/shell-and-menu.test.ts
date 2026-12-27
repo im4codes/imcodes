@@ -3932,4 +3932,86 @@ describe('PC App V1 shell lifecycle, server menu switcher, and sandboxed server 
     });
     await shell.dispose();
   });
+
+  it('reloads active document once when relayBridge.addRelay trusts a new relay origin so CSP allows direct WSS while preserving primary origin and allowlist', async () => {
+    let headersHandler: ((details: { url: string; resourceType?: string; responseHeaders?: Record<string, string | string[]> }, cb: (res: { responseHeaders?: Record<string, string | string[]> }) => void) => void) | null = null;
+    const reloadSpy = vi.fn();
+    let createdWin!: ReturnType<typeof createFakeShellWindow>;
+
+    const shell = createPcAppShell({
+      platform: 'darwin',
+      appName: 'IM.codes',
+      userDataDir: tempDir,
+      createMainWindow: (opts) => {
+        createdWin = createFakeShellWindow({ webPreferences: opts.webPreferences });
+        const webContents = createdWin.webContents as unknown as {
+          reload: typeof reloadSpy;
+          session: { webRequest: { onHeadersReceived: (fn: NonNullable<typeof headersHandler>) => void } };
+        };
+        webContents.reload = reloadSpy;
+        webContents.session.webRequest = {
+          onHeadersReceived: (fn) => {
+            headersHandler = fn;
+          },
+        };
+        return createdWin;
+      },
+      createPromptWindow: () => { throw new Error('unused'); },
+      setApplicationMenu: () => {},
+      openExternal: vi.fn(),
+      showSaveDialogSync: vi.fn(() => undefined),
+      showMessageBox: vi.fn(async () => ({ response: 1 })),
+    });
+
+    await shell.ensureWindow();
+    await shell.addAndSelectServer('https://primary.imcodes.test', 'Primary');
+    expect(shell.controller.getActiveOrigin()).toBe('https://primary.imcodes.test');
+    expect(headersHandler).not.toBeNull();
+
+    const readRewrittenCsp = (): string => {
+      let result = '';
+      headersHandler!(
+        {
+          url: 'https://primary.imcodes.test/',
+          resourceType: 'mainFrame',
+          responseHeaders: {
+            'Content-Security-Policy': "default-src 'self'; connect-src 'self' https://primary.imcodes.test; img-src 'self' data: blob:",
+          },
+        },
+        (out) => {
+          const csp = out.responseHeaders?.['Content-Security-Policy'];
+          result = typeof csp === 'string' ? csp : '';
+        },
+      );
+      return result;
+    };
+
+    // Before adding secondary relay: relay-b is absent from CSP
+    const beforeCsp = readRewrittenCsp();
+    expect(beforeCsp).not.toContain('relay-b.imcodes.test');
+    expect(reloadSpy).not.toHaveBeenCalled();
+
+    // Add secondary relay -> triggers exactly one reload handoff after microtask
+    const addRes = shell.relayBridge.addRelay({ url: 'https://relay-b.imcodes.test', label: 'Relay B' });
+    expect(addRes).toMatchObject({ ok: true, origin: 'https://relay-b.imcodes.test', cspReloadRequired: true });
+    await Promise.resolve();
+    expect(reloadSpy).toHaveBeenCalledTimes(1);
+
+    // Primary active origin remains intact
+    expect(shell.controller.getActiveOrigin()).toBe('https://primary.imcodes.test');
+
+    // Re-adding the same trusted relay does NOT reload again
+    const reAddRes = shell.relayBridge.addRelay({ url: 'https://relay-b.imcodes.test' });
+    expect(reAddRes).toMatchObject({ ok: true, origin: 'https://relay-b.imcodes.test', cspReloadRequired: false });
+    await Promise.resolve();
+    expect(reloadSpy).toHaveBeenCalledTimes(1);
+
+    // Reloaded document CSP now permits direct HTTPS/WSS to relay-b and still excludes untrusted origins
+    const afterCsp = readRewrittenCsp();
+    expect(afterCsp).toContain('https://relay-b.imcodes.test');
+    expect(afterCsp).toContain('wss://relay-b.imcodes.test');
+    expect(afterCsp).not.toContain('evil.example');
+
+    await shell.dispose();
+  });
 });

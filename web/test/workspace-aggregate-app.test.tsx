@@ -8152,4 +8152,54 @@ describe('App Workspace Aggregate integration', () => {
     });
     setSelectedServerAccountScope(null);
   }, 20_000);
+
+  it('keeps synced external relay items with colliding serverId/sessionName non-routable on plain web browsers', async () => {
+    const now = Date.now();
+    const extRelay = 'https://external-relay.example';
+    const extTabId = `relay::${encodeURIComponent(extRelay)}::srv-1::deck_cd_brain`;
+    srv1SessionsState.splice(0, srv1SessionsState.length, {
+      name: 'deck_cd_brain',
+      project_name: 'cd',
+      role: 'brain',
+      agent_type: 'codex-sdk',
+      runtime_type: 'transport',
+      state: 'running',
+      label: 'Primary CD',
+    });
+    serverPrefs.set(WORKSPACE_AGGREGATE_PREF_KEY, JSON.stringify({
+      v: {
+        version: 1,
+        items: [
+          { serverId: 'srv-1', sessionName: 'deck_cd_brain', relayUrl: extRelay, relayLabel: 'Ext Relay', serverName: 'Ext Srv', project: 'ext', label: 'Ext CD', agentType: 'codex-sdk', addedAt: 1 },
+        ],
+        lastTarget: { serverId: 'srv-1', sessionName: 'deck_cd_brain' },
+      },
+      t: now,
+    }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_cd_brain');
+
+    const { App } = await import('../src/app.js');
+    const view = render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('server-icon-workspace')).toBeTruthy();
+      expect(screen.getByTestId('server-icon-workspace-count').textContent).toBe('1');
+    });
+    fireEvent.click(screen.getByTestId('server-icon-workspace'));
+
+    await waitFor(() => {
+      expect(screen.getByTestId(`workspace-tab-server-${extTabId}`)).toBeTruthy();
+    });
+
+    const extTabButton = screen.getByTestId(`workspace-tab-server-${extTabId}`).closest('[role="tab"]')!;
+    fireEvent.click(extTabButton);
+    await new Promise((r) => setTimeout(r, 80));
+
+    // External tab with same serverId/sessionName must NOT mount or route into primary srv-1 pane
+    expect(view.container.querySelector('[data-testid="session-pane-deck_cd_brain"][data-server-id="srv-1"][data-active="true"]')).toBeNull();
+    // And clicking it must NOT spawn an aggregate pool WS for srv-1 via the external tab
+    const { aggregateWsPool } = await import('../src/aggregate-ws-pool.js');
+    expect(aggregateWsPool.getKeys()).toHaveLength(0);
+  }, 15_000);
 });

@@ -73,7 +73,7 @@ export type PcAppRelayListResult =
   | { ok: false; error: string };
 
 export type PcAppRelayAddResult =
-  | { ok: true; origin: string; label?: string; addedAt: number }
+  | { ok: true; origin: string; label?: string; addedAt: number; cspReloadRequired?: boolean }
   | { ok: false; error: string };
 
 export type PcAppRelayAuthResult =
@@ -102,7 +102,7 @@ export interface PcAppRelayBridgeDeps {
   netFetch?: PcAppFetchLike;
   sessionFetch?: (origin: string, url: string, init?: RequestInit) => Promise<Response>;
   getSessionCsrfCookie?: (origin: string) => Promise<string | null>;
-  onTrustedOriginsChanged?: () => void;
+  onTrustedOriginsChanged?: (origin: string, added: boolean) => void;
 }
 
 export interface PcAppRelayBridge {
@@ -342,26 +342,80 @@ function normalizeMethod(raw: unknown): string | null {
   return ALLOWED_HTTP_METHODS.has(upper) ? upper : null;
 }
 
-async function readBoundedResponseText(response: Response): Promise<string> {
+async function readBoundedResponseTextWithAbort(
+  response: Response,
+  signal: AbortSignal,
+): Promise<string> {
+  if (signal.aborted) {
+    throw new Error('request_timeout');
+  }
   if (response.body && typeof response.body.getReader === 'function') {
     const reader = response.body.getReader();
+    const onAbort = () => {
+      void reader.cancel('request_timeout').catch(() => {});
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
     const chunks: Uint8Array[] = [];
     let total = 0;
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value) {
-        total += value.byteLength;
-        if (total > MAX_RESPONSE_BODY_BYTES) {
-          await reader.cancel().catch(() => {});
-          throw new Error('response_too_large');
+    try {
+      while (true) {
+        if (signal.aborted) {
+          await reader.cancel('request_timeout').catch(() => {});
+          throw new Error('request_timeout');
         }
-        chunks.push(value);
+        const readPromise = reader.read();
+        const { done, value } = await new Promise<Awaited<ReturnType<typeof reader.read>>>((resolve, reject) => {
+          const abortReject = () => reject(new Error('request_timeout'));
+          if (signal.aborted) {
+            abortReject();
+            return;
+          }
+          signal.addEventListener('abort', abortReject, { once: true });
+          readPromise.then(
+            (res) => {
+              signal.removeEventListener('abort', abortReject);
+              resolve(res);
+            },
+            (err) => {
+              signal.removeEventListener('abort', abortReject);
+              reject(err);
+            },
+          );
+        });
+        if (done) break;
+        if (value) {
+          total += value.byteLength;
+          if (total > MAX_RESPONSE_BODY_BYTES) {
+            await reader.cancel().catch(() => {});
+            throw new Error('response_too_large');
+          }
+          chunks.push(value);
+        }
       }
+      return Buffer.concat(chunks, total).toString('utf8');
+    } finally {
+      signal.removeEventListener('abort', onAbort);
     }
-    return Buffer.concat(chunks, total).toString('utf8');
   }
-  const text = await response.text();
+  const textPromise = response.text();
+  const text = await new Promise<string>((resolve, reject) => {
+    const onAbort = () => reject(new Error('request_timeout'));
+    if (signal.aborted) {
+      onAbort();
+      return;
+    }
+    signal.addEventListener('abort', onAbort, { once: true });
+    textPromise.then(
+      (val) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
   if (Buffer.byteLength(text, 'utf8') > MAX_RESPONSE_BODY_BYTES) {
     throw new Error('response_too_large');
   }
@@ -383,17 +437,47 @@ function clampTimeoutMs(raw: unknown): number {
   return Math.max(MIN_FETCH_TIMEOUT_MS, Math.min(MAX_FETCH_TIMEOUT_MS, Math.round(raw)));
 }
 
-async function fetchWithTimeout(
+async function fetchAndReadBoundedText(
   fetcher: PcAppFetchLike,
   url: string,
   init: RequestInit,
   timeoutMs: number,
-): Promise<Response> {
+  options?: { skipBody?: boolean; skipBodyOnRedirect?: boolean; skipBodyOnAuthError?: boolean },
+): Promise<{ response: Response; bodyText: string }> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   if (typeof timer.unref === 'function') timer.unref();
   try {
-    return await fetcher(url, { ...init, redirect: 'manual', signal: controller.signal });
+    const fetchPromise = fetcher(url, { ...init, redirect: 'manual', signal: controller.signal });
+    const response = await new Promise<Response>((resolve, reject) => {
+      const onAbort = () => reject(new Error('request_timeout'));
+      if (controller.signal.aborted) {
+        onAbort();
+        return;
+      }
+      controller.signal.addEventListener('abort', onAbort, { once: true });
+      fetchPromise.then(
+        (res) => {
+          controller.signal.removeEventListener('abort', onAbort);
+          resolve(res);
+        },
+        (err) => {
+          controller.signal.removeEventListener('abort', onAbort);
+          reject(err);
+        },
+      );
+    });
+    if (options?.skipBody) {
+      return { response, bodyText: '' };
+    }
+    if (options?.skipBodyOnRedirect && response.status >= 300 && response.status < 400) {
+      return { response, bodyText: '' };
+    }
+    if (options?.skipBodyOnAuthError && (response.status === 401 || response.status === 403)) {
+      return { response, bodyText: '' };
+    }
+    const bodyText = await readBoundedResponseTextWithAbort(response, controller.signal);
+    return { response, bodyText };
   } finally {
     clearTimeout(timer);
   }
@@ -496,13 +580,15 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
   const addRelay = (input: { url: string; label?: string }): PcAppRelayAddResult => {
     try {
       const origin = normalizeAddedRelayUrl(input?.url);
+      const wasTrusted = deps.store.trustedOrigins().has(origin);
       const saved = deps.store.addServer(origin, input?.label);
-      deps.onTrustedOriginsChanged?.();
+      deps.onTrustedOriginsChanged?.(saved.origin, !wasTrusted);
       return {
         ok: true,
         origin: saved.origin,
         ...(saved.label ? { label: saved.label } : {}),
         addedAt: saved.addedAt,
+        cspReloadRequired: !wasTrusted,
       };
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : 'invalid_url' };
@@ -519,19 +605,25 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
     if (!deps.safeStorage || !deps.safeStorage.isEncryptionAvailable()) {
       return { ok: false, error: 'safe_storage_unavailable' };
     }
+    const sessionFetcher: PcAppFetchLike = (url, init) => deps.sessionFetch!(origin, url, init);
     try {
-      const meRes = await deps.sessionFetch(origin, `${origin}/api/auth/user/me`, {
-        method: 'GET',
-        redirect: 'manual',
-        headers: { Accept: 'application/json' },
-      });
+      const { response: meRes, bodyText: meText } = await fetchAndReadBoundedText(
+        sessionFetcher,
+        `${origin}/api/auth/user/me`,
+        {
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+        },
+        DEFAULT_FETCH_TIMEOUT_MS,
+        { skipBodyOnRedirect: true, skipBodyOnAuthError: true },
+      );
       if (meRes.status === 401 || meRes.status === 403 || (meRes.status >= 300 && meRes.status < 400)) {
         return { ok: false, error: 'not_signed_in' };
       }
       if (!meRes.ok) {
         return { ok: false, error: `http_${meRes.status}` };
       }
-      const meJson = JSON.parse(await readBoundedResponseText(meRes)) as unknown;
+      const meJson = JSON.parse(meText) as unknown;
       const profile = parseUserProfile(meJson);
       if (!profile.userId) {
         return { ok: false, error: 'not_signed_in' };
@@ -544,19 +636,24 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
         'X-Expected-User-Id': profile.userId,
         ...(csrfToken ? { 'X-CSRF-Token': csrfToken } : {}),
       };
-      const keyRes = await deps.sessionFetch(origin, `${origin}/api/auth/user/me/keys`, {
-        method: 'POST',
-        redirect: 'manual',
-        headers: keyHeaders,
-        body: JSON.stringify({ label: DESKTOP_MULTI_RELAY_KEY_LABEL }),
-      });
+      const { response: keyRes, bodyText: keyText } = await fetchAndReadBoundedText(
+        sessionFetcher,
+        `${origin}/api/auth/user/me/keys`,
+        {
+          method: 'POST',
+          headers: keyHeaders,
+          body: JSON.stringify({ label: DESKTOP_MULTI_RELAY_KEY_LABEL }),
+        },
+        DEFAULT_FETCH_TIMEOUT_MS,
+        { skipBodyOnRedirect: true, skipBodyOnAuthError: true },
+      );
       if (keyRes.status === 401 || keyRes.status === 403) {
         return { ok: false, error: 'not_signed_in' };
       }
       if (!keyRes.ok) {
         return { ok: false, error: `http_${keyRes.status}` };
       }
-      const keyJson = JSON.parse(await readBoundedResponseText(keyRes)) as { id?: unknown; apiKey?: unknown };
+      const keyJson = JSON.parse(keyText) as { id?: unknown; apiKey?: unknown };
       const apiKey = typeof keyJson.apiKey === 'string' ? keyJson.apiKey.trim() : '';
       const keyId = typeof keyJson.id === 'string' ? keyJson.id.trim() : undefined;
       if (!apiKey) {
@@ -587,7 +684,7 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
       return { ok: false, error: 'safe_storage_unavailable' };
     }
     try {
-      const loginRes = await fetchWithTimeout(
+      const { response: loginRes, bodyText: loginText } = await fetchAndReadBoundedText(
         netFetch,
         `${origin}/api/auth/password/login`,
         {
@@ -596,11 +693,11 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
           body: JSON.stringify({ username, password, native: true }),
         },
         DEFAULT_FETCH_TIMEOUT_MS,
+        { skipBodyOnRedirect: true },
       );
       if (loginRes.status >= 300 && loginRes.status < 400) {
         return { ok: false, error: 'unexpected_redirect' };
       }
-      const loginText = await readBoundedResponseText(loginRes);
       if (!loginRes.ok) {
         let code = `http_${loginRes.status}`;
         try {
@@ -629,7 +726,7 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
         username,
       };
       try {
-        const meRes = await fetchWithTimeout(
+        const { response: meRes, bodyText: meText } = await fetchAndReadBoundedText(
           netFetch,
           `${origin}/api/auth/user/me`,
           {
@@ -640,9 +737,10 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
             },
           },
           DEFAULT_FETCH_TIMEOUT_MS,
+          { skipBodyOnRedirect: true, skipBodyOnAuthError: true },
         );
         if (meRes.ok) {
-          const fetched = parseUserProfile(JSON.parse(await readBoundedResponseText(meRes)));
+          const fetched = parseUserProfile(JSON.parse(meText));
           profile = { ...profile, ...fetched };
         }
       } catch {
@@ -669,7 +767,7 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
       return { ok: false, error: 'safe_storage_unavailable' };
     }
     try {
-      const meRes = await fetchWithTimeout(
+      const { response: meRes, bodyText: meText } = await fetchAndReadBoundedText(
         netFetch,
         `${origin}/api/auth/user/me`,
         {
@@ -680,6 +778,7 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
           },
         },
         DEFAULT_FETCH_TIMEOUT_MS,
+        { skipBodyOnRedirect: true, skipBodyOnAuthError: true },
       );
       if (meRes.status >= 300 && meRes.status < 400) {
         return { ok: false, error: 'unexpected_redirect' };
@@ -690,7 +789,7 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
       if (!meRes.ok) {
         return { ok: false, error: `http_${meRes.status}` };
       }
-      const profile = parseUserProfile(JSON.parse(await readBoundedResponseText(meRes)));
+      const profile = parseUserProfile(JSON.parse(meText));
       if (!profile.userId) {
         return { ok: false, error: 'invalid_api_key' };
       }
@@ -717,7 +816,7 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
     if (existing.keyId) {
       const dec = decryptApiKey(existing.apiKeyEncrypted);
       if (dec.ok) {
-        await fetchWithTimeout(
+        await fetchAndReadBoundedText(
           netFetch,
           `${origin}/api/auth/user/me/keys/${encodeURIComponent(existing.keyId)}`,
           {
@@ -729,6 +828,7 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
             },
           },
           5_000,
+          { skipBody: true },
         ).catch(() => {});
       }
     }
@@ -768,7 +868,7 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
     };
     const body = method === 'GET' || method === 'HEAD' ? undefined : input?.body;
     try {
-      const response = await fetchWithTimeout(
+      const { response, bodyText } = await fetchAndReadBoundedText(
         netFetch,
         `${origin}${safePath}`,
         {
@@ -777,11 +877,12 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
           ...(body !== undefined ? { body } : {}),
         },
         clampTimeoutMs(input?.timeoutMs),
+        { skipBody: method === 'HEAD', skipBodyOnRedirect: true },
       );
       if (response.status >= 300 && response.status < 400) {
         return { ok: false, error: 'unexpected_redirect' };
       }
-      if (response.status === 401) {
+      if (response.status === 401 && state.credentials[origin] === cred && !cred.stale) {
         state = {
           version: 1,
           credentials: {
@@ -791,7 +892,6 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
         };
         try { persistCredentialsFile(filePath, state); } catch { /* ignore */ }
       }
-      const bodyText = await readBoundedResponseText(response);
       return {
         ok: true,
         status: response.status,
