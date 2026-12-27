@@ -21,6 +21,7 @@ import {
   MCP_EXTENSIONS_API_PATH,
   MCP_EXTENSIONS_INVOKE_API_PATH,
   REMOTE_MCP_EXTENSION_MAX_TEXT_CHARS,
+  normalizeRemoteMcpExtensionInvokeResponse,
   type RemoteMcpExtensionCatalogResponse,
   type RemoteMcpExtensionContentBlock,
   type RemoteMcpToolDescriptor,
@@ -1212,6 +1213,49 @@ describe('appendStructuredContentTextBlock and stdio remote extension JSON mirro
     const arr = [{ b: 2, a: 1 }];
     const prettyArr: RemoteMcpExtensionContentBlock[] = [{ type: 'text', text: '[ { "a": 1, "b": 2 } ]' }];
     expect(appendStructuredContentTextBlock(prettyArr, arr)).toBe(prettyArr);
+
+    // JSON numeric equivalence: -0.0 and 0 serialize identically and must deduplicate
+    const negZeroBlock: RemoteMcpExtensionContentBlock[] = [{ type: 'text', text: '{ "value": -0.0 }' }];
+    expect(appendStructuredContentTextBlock(negZeroBlock, { value: 0 })).toBe(negZeroBlock);
+    expect(appendStructuredContentTextBlock(negZeroBlock, { value: -0 })).toBe(negZeroBlock);
+
+    // Own key named "hasOwnProperty" and same-length distinct "__proto__" key
+    const protoOne = JSON.parse('{"__proto__":1}') as Record<string, unknown>;
+    const otherKey: RemoteMcpExtensionContentBlock[] = [{ type: 'text', text: '{"b":1}' }];
+    expect(appendStructuredContentTextBlock(otherKey, protoOne)).toHaveLength(2);
+    const hasOwnKey = { hasOwnProperty: 1 };
+    const prettyHasOwnKey: RemoteMcpExtensionContentBlock[] = [{ type: 'text', text: '{\n  "hasOwnProperty": 1\n}' }];
+    expect(appendStructuredContentTextBlock(prettyHasOwnKey, hasOwnKey)).toBe(prettyHasOwnKey);
+
+    // Deeply nested valid JSON candidate must not overflow stack or break mirroring/dedup
+    const deepText = `{"rows":${'['.repeat(5000)}1${']'.repeat(5000)}}`;
+    const normalizedDeep = normalizeRemoteMcpExtensionInvokeResponse({
+      content: [{ type: 'text', text: deepText }],
+      structuredContent: { value: 0 },
+    });
+    expect(normalizedDeep.ok).toBe(true);
+    if (!normalizedDeep.ok) throw new Error('expected deep response to pass normalization');
+    const deepAppended = appendStructuredContentTextBlock(
+      normalizedDeep.value.content,
+      normalizedDeep.value.structuredContent,
+    );
+    expect(deepAppended).toEqual([
+      { type: 'text', text: deepText },
+      { type: 'text', text: '{"value":0}' },
+    ]);
+
+    // Deeply nested non-matching candidate followed by a valid equivalent JSON block -> no throw & no duplicate
+    const deepThenEquivalent: RemoteMcpExtensionContentBlock[] = [
+      { type: 'text', text: deepText },
+      { type: 'text', text: '{ "value": -0.0 }' },
+    ];
+    expect(appendStructuredContentTextBlock(deepThenEquivalent, { value: 0 })).toBe(deepThenEquivalent);
+
+    // Deeply nested matching target & candidate (whitespace difference) -> iterative dedup without RangeError
+    const deepPrettyText = `{ "rows": ${'['.repeat(5000)}1${']'.repeat(5000)} }`;
+    const deepTarget = JSON.parse(deepText) as Record<string, unknown>;
+    const deepMatchingContent: RemoteMcpExtensionContentBlock[] = [{ type: 'text', text: deepPrettyText }];
+    expect(appendStructuredContentTextBlock(deepMatchingContent, deepTarget)).toBe(deepMatchingContent);
   });
 
   it('mirrors structuredContent into content for direct and fallbackCall stdio invocations across summary, image, dedup, empty, and error responses', async () => {

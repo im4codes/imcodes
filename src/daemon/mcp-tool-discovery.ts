@@ -1,4 +1,3 @@
-import { isDeepStrictEqual } from 'node:util';
 import type { McpServer, RegisteredTool } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { normalizeObjectSchema, safeParseAsync } from '@modelcontextprotocol/sdk/server/zod-compat.js';
 import { toJsonSchemaCompat } from '@modelcontextprotocol/sdk/server/zod-json-schema-compat.js';
@@ -122,12 +121,60 @@ export function cloneExtraPreservingSymbols(
 }
 
 /**
+ * Iteratively compare two parsed JSON values with exact JSON semantics (`-0 === 0`,
+ * own enumerable keys including `"__proto__"`, ordered arrays) without recursion so
+ * deeply nested valid JSON candidates never trigger `RangeError`.
+ */
+function areJsonValuesEqual(leftRoot: unknown, rightRoot: unknown): boolean {
+  const stack: Array<[unknown, unknown]> = [[leftRoot, rightRoot]];
+  while (stack.length > 0) {
+    const [left, right] = stack.pop()!;
+    if (left === right) continue;
+    if (
+      left === null
+      || right === null
+      || typeof left !== 'object'
+      || typeof right !== 'object'
+    ) {
+      return false;
+    }
+    const leftIsArray = Array.isArray(left);
+    if (leftIsArray !== Array.isArray(right)) {
+      return false;
+    }
+    if (leftIsArray) {
+      const rightArr = right as unknown[];
+      if (left.length !== rightArr.length) {
+        return false;
+      }
+      for (let i = 0; i < left.length; i += 1) {
+        stack.push([left[i], rightArr[i]]);
+      }
+      continue;
+    }
+    const leftObj = left as Record<string, unknown>;
+    const rightObj = right as Record<string, unknown>;
+    const leftKeys = Object.keys(leftObj);
+    if (leftKeys.length !== Object.keys(rightObj).length) {
+      return false;
+    }
+    for (const key of leftKeys) {
+      if (!Object.prototype.hasOwnProperty.call(rightObj, key)) {
+        return false;
+      }
+      stack.push([leftObj[key], rightObj[key]]);
+    }
+  }
+  return true;
+}
+
+/**
  * Append a serialized JSON text block for `structuredContent` on remote MCP extension
  * results when no existing text block already carries semantically equivalent JSON.
  * Preserves existing block order and immutability, skips oversized payloads exceeding
- * `REMOTE_MCP_EXTENSION_MAX_TEXT_CHARS`, and verifies exact structural equality with
- * `isDeepStrictEqual` after canonical comparison so JSON own `"__proto__"` keys cannot
- * cause false deduplication.
+ * `REMOTE_MCP_EXTENSION_MAX_TEXT_CHARS`, isolates candidate comparison errors (including
+ * deeply nested JSON stack overflows), and verifies equality iteratively with JSON
+ * semantics (`-0 === 0` and own `"__proto__"` keys preserved).
  */
 export function appendStructuredContentTextBlock(
   content: RemoteMcpExtensionContentBlock[],
@@ -150,20 +197,26 @@ export function appendStructuredContentTextBlock(
     return content;
   }
   let parsedTargetLoaded = false;
+  let targetParsedOk = false;
   let parsedTarget: unknown;
   let canonicalTarget: string | undefined;
   const ensureTargetComparison = (): boolean => {
     if (parsedTargetLoaded) {
-      return canonicalTarget !== undefined;
+      return targetParsedOk;
     }
     parsedTargetLoaded = true;
     try {
       parsedTarget = JSON.parse(serialized);
-      canonicalTarget = canonicalJsonStringify(parsedTarget);
-      return true;
+      targetParsedOk = true;
     } catch {
       return false;
     }
+    try {
+      canonicalTarget = canonicalJsonStringify(parsedTarget);
+    } catch {
+      canonicalTarget = undefined;
+    }
+    return true;
   };
   for (const block of content) {
     if (block.type !== 'text') continue;
@@ -186,7 +239,16 @@ export function appendStructuredContentTextBlock(
     if (!ensureTargetComparison()) {
       continue;
     }
-    if (canonicalJsonStringify(parsedBlock) === canonicalTarget && isDeepStrictEqual(parsedBlock, parsedTarget)) {
+    let blockCanonical: string | undefined;
+    try {
+      blockCanonical = canonicalJsonStringify(parsedBlock);
+    } catch {
+      blockCanonical = undefined;
+    }
+    if (blockCanonical !== undefined && canonicalTarget !== undefined && blockCanonical !== canonicalTarget) {
+      continue;
+    }
+    if (areJsonValuesEqual(parsedBlock, parsedTarget)) {
       return content;
     }
   }
