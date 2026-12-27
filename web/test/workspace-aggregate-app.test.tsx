@@ -8202,4 +8202,105 @@ describe('App Workspace Aggregate integration', () => {
     const { aggregateWsPool } = await import('../src/aggregate-ws-pool.js');
     expect(aggregateWsPool.getKeys()).toHaveLength(0);
   }, 15_000);
+
+  it('isolates context-menu remove and hides jump/live actions for external tabs colliding with a primary same-ID session (including supported client with serverMissing=false)', async () => {
+    const now = Date.now();
+    const extRelay = 'https://external-relay.example';
+    const extTabId = `relay::${encodeURIComponent(extRelay)}::srv-1::deck_cd_brain`;
+    const primaryTabId = 'srv-1::deck_cd_brain';
+    const prevPcApp = (globalThis as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__;
+    // Simulate Electron PC App so multiRelaySupported === true and external tab has serverMissing: false (no catalog loaded)
+    (globalThis as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__ = {
+      relays: {
+        listSaved: async () => ({ ok: true, relays: [] }),
+        addRelay: async ({ url }: { url: string }) => ({ ok: true, origin: url, addedAt: 1 }),
+        authorizeFromSession: async ({ origin }: { origin: string }) => ({ ok: true, origin }),
+        loginWithPassword: async ({ origin }: { origin: string }) => ({ ok: true, origin }),
+        saveApiKey: async ({ origin }: { origin: string }) => ({ ok: true, origin }),
+        removeCredential: async () => ({ ok: true }),
+        fetch: async () => ({ ok: false, error: 'unused' }),
+      },
+    };
+    try {
+      srv1SessionsState.splice(0, srv1SessionsState.length, {
+        name: 'deck_cd_brain',
+        project_name: 'cd',
+        role: 'brain',
+        agent_type: 'codex-sdk',
+        runtime_type: 'transport',
+        state: 'running',
+        label: 'Primary CD',
+      });
+      serverPrefs.set(WORKSPACE_AGGREGATE_PREF_KEY, JSON.stringify({
+        v: {
+          version: 1,
+          items: [
+            { serverId: 'srv-1', sessionName: 'deck_cd_brain', serverName: 'k1-srv', project: 'cd', label: 'Primary CD', agentType: 'codex-sdk', addedAt: 1 },
+            { serverId: 'srv-1', sessionName: 'deck_cd_brain', relayUrl: extRelay, relayLabel: 'Ext Relay', serverName: 'Ext Srv', project: 'ext', label: 'Ext CD', agentType: 'codex-sdk', addedAt: 2 },
+          ],
+          lastTarget: { serverId: 'srv-1', sessionName: 'deck_cd_brain' },
+        },
+        t: now,
+      }));
+      localStorage.setItem('rcc_server', 'srv-1');
+      localStorage.setItem('rcc_session', 'deck_cd_brain');
+
+      const { App } = await import('../src/app.js');
+      render(<App />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId('server-icon-workspace-count').textContent).toBe('2');
+      });
+      fireEvent.click(screen.getByTestId('server-icon-workspace'));
+
+      await waitFor(() => {
+        expect(screen.getByTestId(`workspace-tab-server-${primaryTabId}`)).toBeTruthy();
+        expect(screen.getByTestId(`workspace-tab-server-${extTabId}`)).toBeTruthy();
+      });
+
+      // Open context menu on the external tab
+      const extTabButton = screen.getByTestId(`workspace-tab-server-${extTabId}`).closest('[role="tab"]')!;
+      fireEvent.contextMenu(extTabButton, { clientX: 80, clientY: 80 });
+
+      await waitFor(() => {
+        expect(screen.getByTestId(`tab-ctx-workspace-remove-${extTabId}`)).toBeTruthy();
+      });
+      // Jump to server & primary live-server actions must NOT appear on the external tab even when serverMissing=false
+      expect(screen.queryByTestId(`tab-ctx-workspace-jump-${extTabId}`)).toBeNull();
+      expect(screen.queryByText('Restart')).toBeNull();
+      expect(screen.queryByText('Rename')).toBeNull();
+
+      // Remove external tab -> ONLY external item removed; primary item and remembered primary target survive intact
+      fireEvent.click(screen.getByTestId(`tab-ctx-workspace-remove-${extTabId}`));
+
+      await waitFor(() => {
+        expect(screen.queryByTestId(`workspace-tab-server-${extTabId}`)).toBeNull();
+        expect(screen.getByTestId(`workspace-tab-server-${primaryTabId}`)).toBeTruthy();
+        expect(screen.getByTestId('server-icon-workspace-count').textContent).toBe('1');
+      });
+
+      const savedPrefRaw = serverPrefs.get(WORKSPACE_AGGREGATE_PREF_KEY);
+      expect(savedPrefRaw).toBeTruthy();
+      const savedPref = JSON.parse(savedPrefRaw!) as {
+        v: { items: Array<{ serverId: string; sessionName: string; relayUrl?: string; label?: string }> };
+      };
+      expect(savedPref.v.items).toHaveLength(1);
+      expect(savedPref.v.items[0]).toMatchObject({ serverId: 'srv-1', sessionName: 'deck_cd_brain', label: 'Primary CD' });
+      expect(savedPref.v.items[0]?.relayUrl).toBeUndefined();
+      // Primary remembered target must remain intact (not wiped by removing colliding external tab)
+      const { WORKSPACE_AGGREGATE_LAST_TARGET_STORAGE_PREFIX } = await import('@shared/workspace-aggregate.js');
+      const lastTargetKey = Object.keys(localStorage).find((k) => k.startsWith(WORKSPACE_AGGREGATE_LAST_TARGET_STORAGE_PREFIX));
+      expect(lastTargetKey).toBeTruthy();
+      expect(JSON.parse(localStorage.getItem(lastTargetKey!)!)).toEqual({
+        serverId: 'srv-1',
+        sessionName: 'deck_cd_brain',
+      });
+    } finally {
+      if (prevPcApp === undefined) {
+        delete (globalThis as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__;
+      } else {
+        (globalThis as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__ = prevPcApp;
+      }
+    }
+  }, 15_000);
 });

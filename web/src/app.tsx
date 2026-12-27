@@ -22469,10 +22469,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       setRememberedAggregateTarget({ serverId: currentMatched.serverId, sessionName: currentMatched.sessionName });
       return;
     }
-    const target = tabs.find((t) => !t.serverMissing && !t.sessionMissing && t.serverOnline)
-      ?? tabs.find((t) => !t.serverMissing && !t.sessionMissing)
-      ?? tabs.find((t) => !t.serverMissing)
-      ?? tabs[0];
+    const primaryTabs = tabs.filter((t) => !t.isExternalRelay && !t.externalRelayUnsupported);
+    const target = primaryTabs.find((t) => !t.serverMissing && !t.sessionMissing && t.serverOnline)
+      ?? primaryTabs.find((t) => !t.serverMissing && !t.sessionMissing)
+      ?? primaryTabs.find((t) => !t.serverMissing);
     if (target && isWorkspaceTabPendingDiscoveryOrSync(target)) {
       setPendingWorkspaceDiscoveryTarget({
         serverId: target.serverId,
@@ -22488,11 +22488,19 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   });
 
   const handleRemoveWorkspaceAggregateTab = useStableCallback((tab: ResolvedWorkspaceAggregateTab) => {
-    bumpWorkspaceExternalSyncEpoch();
-    invalidateWorkspacePendingForTarget(tab.serverId, tab.sessionName);
-    const remaining = removeWorkspaceAggregateItem(workspaceAggregateItemsRef.current, tab.serverId, tab.sessionName);
+    const remaining = removeWorkspaceAggregateItem(
+      workspaceAggregateItemsRef.current,
+      tab.serverId,
+      tab.sessionName,
+      tab.relayUrl,
+    );
     workspaceAggregateItemsRef.current = remaining;
     setWorkspaceAggregateRawPref({ version: 1, items: remaining });
+    if (tab.isExternalRelay || tab.externalRelayUnsupported) {
+      return;
+    }
+    bumpWorkspaceExternalSyncEpoch();
+    invalidateWorkspacePendingForTarget(tab.serverId, tab.sessionName);
     if (
       remaining.length === 0
       || (
@@ -22505,7 +22513,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   });
 
   const handleJumpToServerFromWorkspace = useStableCallback((tab: ResolvedWorkspaceAggregateTab) => {
-    if (tab.serverMissing) return;
+    if (tab.isExternalRelay || tab.externalRelayUnsupported || tab.serverMissing) return;
     const isSharedServer = tab.isSharedIn || isWorkspaceSharedServer(tab.serverId);
     const resolvedSharedEntry = isSharedServer
       ? resolveSharedEntryForWorkspaceSession(
@@ -22553,11 +22561,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   });
 
   const handlePickerToggleWorkspaceItem = useStableCallback((input: WorkspaceAggregateItemInput) => {
+    const isExternal = Boolean(input.relayUrl?.trim());
     const currentItems = workspaceAggregateItemsRef.current;
     const wasEmpty = currentItems.length === 0;
     const next = toggleWorkspaceAggregateItem(currentItems, input);
     workspaceAggregateItemsRef.current = next.items;
     setWorkspaceAggregateRawPref({ version: 1, items: next.items });
+    if (isExternal) {
+      return;
+    }
     if (!next.added) {
       invalidateWorkspacePendingForTarget(input.serverId, input.sessionName);
       if (
@@ -22611,7 +22623,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   });
 
   const handleRetryWorkspaceDegradedTab = useStableCallback(async (aggTab: ResolvedWorkspaceAggregateTab) => {
-    if (aggTab.serverMissing) return;
+    if (aggTab.isExternalRelay || aggTab.externalRelayUnsupported || aggTab.serverMissing) return;
     const isSharedServer = aggTab.isSharedIn || isWorkspaceSharedServer(aggTab.serverId);
     if (isSharedServer) {
       const existing = resolveSharedEntryForWorkspaceSession(

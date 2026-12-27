@@ -1545,6 +1545,8 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
           const ctxSession = ctxAgg.liveSession ?? null;
           const isLiveActiveServer = Boolean(
             ctxSession
+            && !ctxAgg.isExternalRelay
+            && !ctxAgg.externalRelayUnsupported
             && workspaceAggregateMode.activeServerId === ctxAgg.serverId
             && !ctxAgg.serverMissing
             && !ctxAgg.sessionMissing,
@@ -1580,7 +1582,7 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
                 <SessionActionMenuIcon kind="workspace-remove" />
                 <span class="session-action-menu-label">{t('workspace.remove_from')}</span>
               </button>
-              {!ctxAgg.serverMissing && (
+              {!ctxAgg.isExternalRelay && !ctxAgg.externalRelayUnsupported && !ctxAgg.serverMissing && (
                 <button
                   class="menu-item session-action-menu-item"
                   data-testid={`tab-ctx-workspace-jump-${ctxAgg.tabId}`}
