@@ -17,6 +17,7 @@ import {
   splitTextByQuickCollabReferences,
   type QuickCollabDeliverPayload,
 } from '../../shared/quick-collab-agents.js';
+import { MEMORY_MCP_TOOL_CONTRACTS } from '../../shared/memory-mcp-contracts.js';
 import { isEligibleCollabTargetSession } from '../../shared/cross-server-collab.js';
 import { MCP_TOOL_GROUPS } from '../../shared/mcp-tool-discovery.js';
 import {
@@ -28,6 +29,7 @@ import {
   handleQuickCollabMirrorReplyFrame,
   handleQuickCollabOutboundFrame,
   handleQuickCollabTimelineEvent,
+  quickCollabDispatchMessageId,
 } from '../../src/daemon/quick-collab.js';
 import { createMemoryMcpToolHandlers } from '../../src/daemon/memory-mcp-tools.js';
 import type { SessionRecord } from '../../src/store/session-store.js';
@@ -132,10 +134,21 @@ describe('Quick-Collab @Agent shared protocol', () => {
       'srv-1',
     );
     expect(preamble).toContain('<imcodes-referenced-agents>');
-    expect(preamble).toContain('send_im_message(target="deck_sub_w1"');
-    expect(preamble).toContain('collab_send(targetServerId="srv-2", targetSession="deck_ops_brain"');
-    // Canonical marker works even without out-of-band hints
-    expect(preamble).toContain('collab_send(targetServerId="srv-3", targetSession="deck_extra_brain"');
+    expect(preamble).toContain('send_im_message(target="deck_sub_w1", message=...)');
+    expect(preamble).toContain('collab_send(targetServer="srv-2", targetSession="deck_ops_brain", message=...)');
+    expect(preamble).toContain('collab_send(targetServer="srv-3", targetSession="deck_extra_brain", message=...)');
+
+    // Canonical remote sub-session marker MUST route to registered quick_collab_send (NOT legacy collab_send!)
+    const subPreamble = buildReferencedQuickCollabAgentsPreamble(
+      'Ask @(srv-3/deck_sub_abc)-(SubQA) to check.',
+      undefined,
+      'srv-1',
+    );
+    expect(subPreamble).toContain('quick_collab_send(targetServerId="srv-3", targetSessionKey="deck_sub_abc", message=...)');
+    const collabContractProps = Object.keys(MEMORY_MCP_TOOL_CONTRACTS.collab_send.inputSchema.properties ?? {});
+    const qcSendContractProps = Object.keys(MEMORY_MCP_TOOL_CONTRACTS.quick_collab_send.inputSchema.properties ?? {});
+    expect(collabContractProps).toEqual(expect.arrayContaining(['targetServer', 'targetSession', 'message']));
+    expect(qcSendContractProps).toEqual(expect.arrayContaining(['targetServerId', 'targetSessionKey', 'message']));
 
     // Legacy collab eligibility remains strict against deck_sub_*
     expect(isEligibleCollabTargetSession({ name: 'deck_sub_w1' })).toBe(false);
@@ -235,6 +248,12 @@ describe('Quick-Collab daemon runtime & MCP tools', () => {
     expect(dispatched[0]!.target).toBe('deck_sub_qa1');
     expect(getPendingQuickCollabMirrorCount('deck_sub_qa1')).toBe(1);
 
+    // Turn starts strictly when matching clientMessageId fires
+    handleQuickCollabTimelineEvent({
+      sessionId: 'deck_sub_qa1',
+      type: 'user.message',
+      payload: { text: 'run smoke test', clientMessageId: quickCollabDispatchMessageId('qcm_sub_1') },
+    } as any, deps);
     // Streaming/automation events are ignored; final assistant.text is captured and mirrored once on idle
     handleQuickCollabTimelineEvent({
       sessionId: 'deck_sub_qa1',
@@ -339,7 +358,7 @@ describe('Quick-Collab daemon runtime & MCP tools', () => {
       dispatchMessage: async (target) => { dispatched.push(target.name); },
       loadCredential: async () => ({ serverUrl: 'https://im.test', serverId: 'srv-1', token: 'tok-1' }),
       fetchImpl: (async (url: string | URL | Request) => {
-        if (String(url).endsWith('/pending')) {
+        if (String(url).includes('/pending')) {
           return new Response(JSON.stringify({
             messages: [{
               messageId: 'qcm_off_1',
@@ -424,5 +443,249 @@ describe('Quick-Collab daemon runtime & MCP tools', () => {
       { hostSessionKey: 'deck_cd_brain', alias: 'qa2' },
       expect.anything(),
     );
+  });
+
+  it('binds mirror replies strictly to their turn across busy queues, interleaved turns, and concurrent sends (P0 #1)', async () => {
+    const mirrorCalls: Array<Record<string, unknown>> = [];
+    const processHooks: Array<{ delivered?: () => void; aborted?: () => void }> = [];
+    const target = makeSession('deck_sub_busy');
+    const deps = {
+      getSession: (name: string) => (name === 'deck_sub_busy' ? target : null),
+      dispatchMessage: async (_t: SessionRecord, _text: string, opts: any) => {
+        processHooks.push({ delivered: opts.onProcessDelivered, aborted: opts.onProcessAborted });
+        return 'queued' as const;
+      },
+      loadCredential: async () => ({ serverUrl: 'https://im.test', serverId: 'srv-2', token: 'tok-2' }),
+      fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
+        if (String(url).endsWith('/mirror-reply')) {
+          mirrorCalls.push(JSON.parse(String(init?.body)));
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }) as typeof fetch,
+      now: () => 10_000,
+    };
+
+    const makeMsg = (id: string, body: string): QuickCollabDeliverPayload => ({
+      messageId: id,
+      correlationId: `qcc_${id}`,
+      originServerId: 'srv-1',
+      originServerName: 'mini',
+      originSessionKey: 'deck_cd_brain',
+      originAlias: 'mini:cd',
+      targetServerId: 'srv-2',
+      targetSessionKey: 'deck_sub_busy',
+      targetKind: 'sub',
+      targetAlias: 'busy',
+      body,
+      hopCount: 1,
+      expiresAt: 100_000,
+      createdAt: 10_000,
+    });
+
+    expect(await deliverQuickCollabPayload(makeMsg('qcm_c1', 'first'), deps)).toBe('delivered');
+    expect(await deliverQuickCollabPayload(makeMsg('qcm_c2', 'second'), deps)).toBe('delivered');
+    expect(getPendingQuickCollabMirrorCount('deck_sub_busy')).toBe(2);
+
+    // Target finishes its PREVIOUS unrelated turn -> MUST NOT mirror!
+    handleQuickCollabTimelineEvent({ sessionId: 'deck_sub_busy', type: 'assistant.text', payload: { text: 'old turn reply', streaming: false } } as any, deps);
+    handleQuickCollabTimelineEvent({ sessionId: 'deck_sub_busy', type: 'session.state', payload: { state: 'idle' } } as any, deps);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(mirrorCalls).toHaveLength(0);
+
+    // Normal human message runs next -> MUST NOT mirror either!
+    handleQuickCollabTimelineEvent({ sessionId: 'deck_sub_busy', type: 'user.message', payload: { text: 'human hi', clientMessageId: 'human-1' } } as any, deps);
+    handleQuickCollabTimelineEvent({ sessionId: 'deck_sub_busy', type: 'assistant.text', payload: { text: 'human reply', streaming: false } } as any, deps);
+    handleQuickCollabTimelineEvent({ sessionId: 'deck_sub_busy', type: 'session.state', payload: { state: 'idle' } } as any, deps);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(mirrorCalls).toHaveLength(0);
+
+    // First quick-collab turn starts via user.message (transport) -> reply 1 mirrors!
+    handleQuickCollabTimelineEvent({ sessionId: 'deck_sub_busy', type: 'user.message', payload: { text: 'first', clientMessageId: quickCollabDispatchMessageId('qcm_c1') } } as any, deps);
+    handleQuickCollabTimelineEvent({ sessionId: 'deck_sub_busy', type: 'assistant.text', payload: { text: 'reply-for-c1', streaming: false } } as any, deps);
+    handleQuickCollabTimelineEvent({ sessionId: 'deck_sub_busy', type: 'session.state', payload: { state: 'idle' } } as any, deps);
+
+    // Second quick-collab turn starts via onProcessDelivered (process) -> reply 2 mirrors!
+    processHooks[1]!.delivered?.();
+    handleQuickCollabTimelineEvent({ sessionId: 'deck_sub_busy', type: 'assistant.text', payload: { text: 'reply-for-c2', streaming: false } } as any, deps);
+    handleQuickCollabTimelineEvent({ sessionId: 'deck_sub_busy', type: 'session.state', payload: { state: 'idle' } } as any, deps);
+    await new Promise((r) => setTimeout(r, 10));
+
+    expect(mirrorCalls.map((m) => [m.messageId, m.replyText])).toEqual([
+      ['qcm_c1', 'reply-for-c1'],
+      ['qcm_c2', 'reply-for-c2'],
+    ]);
+    expect(getPendingQuickCollabMirrorCount('deck_sub_busy')).toBe(0);
+
+    // Process abort cleans waiting mirror
+    expect(await deliverQuickCollabPayload(makeMsg('qcm_abort', 'will abort'), deps)).toBe('delivered');
+    expect(getPendingQuickCollabMirrorCount('deck_sub_busy')).toBe(1);
+    processHooks[2]!.aborted?.();
+    expect(getPendingQuickCollabMirrorCount('deck_sub_busy')).toBe(0);
+  });
+
+  it('never ACKs unaccepted dispatches or in-flight duplicates, and drains across cursor pages + mirrorReplies (P0 #2/#3)', async () => {
+    const ackedIds: string[] = [];
+    const mirrorAckedIds: string[] = [];
+    const emitted: Array<{ type: string; payload: Record<string, unknown>; meta?: { eventId?: string } }> = [];
+    const target = makeSession('deck_w1');
+
+    let resolveInFlight!: (v: 'sent') => void;
+    let mode: 'aborted' | 'capacity_exhausted' | 'in_flight' | 'sent' = 'aborted';
+
+    const baseDeps = {
+      getSession: (name: string) => (name === 'deck_w1' ? target : null),
+      dispatchMessage: async () => {
+        if (mode === 'in_flight') {
+          return new Promise<'sent'>((resolve) => { resolveInFlight = resolve; });
+        }
+        return mode;
+      },
+      emitTimeline: (_s: string, type: any, payload: Record<string, unknown>, meta?: { eventId?: string }) => {
+        emitted.push({ type, payload, meta });
+      },
+      loadCredential: async () => ({ serverUrl: 'https://im.test', serverId: 'srv-1', token: 'tok-1' }),
+      fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
+        const u = String(url);
+        if (u.endsWith('/ack')) {
+          ackedIds.push(JSON.parse(String(init?.body)).messageId);
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        if (u.endsWith('/mirror-ack')) {
+          mirrorAckedIds.push(JSON.parse(String(init?.body)).messageId);
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }) as typeof fetch,
+      now: () => 10_000,
+    };
+
+    const msg = (id: string, targetKey = 'deck_w1'): QuickCollabDeliverPayload => ({
+      messageId: id,
+      correlationId: `qcc_${id}`,
+      originServerId: 'srv-2',
+      originServerName: 'r2',
+      originSessionKey: 'deck_ops_brain',
+      originAlias: 'r2:ops',
+      targetServerId: 'srv-1',
+      targetSessionKey: targetKey,
+      targetKind: 'main',
+      targetAlias: 'w1',
+      body: 'hi',
+      hopCount: 1,
+      expiresAt: 100_000,
+      createdAt: 10_000,
+    });
+
+    // Aborted & capacity_exhausted MUST NOT ACK or register mirror
+    mode = 'aborted';
+    expect(await deliverQuickCollabPayload(msg('qcm_rej1'), baseDeps)).toBe('failed');
+    mode = 'capacity_exhausted';
+    expect(await deliverQuickCollabPayload(msg('qcm_rej2'), baseDeps)).toBe('failed');
+    expect(ackedIds).toEqual([]);
+    expect(getPendingQuickCollabMirrorCount('deck_w1')).toBe(0);
+
+    // In-flight duplicate MUST NOT ACK before initial dispatch settles
+    mode = 'in_flight';
+    const firstPromise = deliverQuickCollabPayload(msg('qcm_fly'), baseDeps);
+    expect(await deliverQuickCollabPayload(msg('qcm_fly'), baseDeps)).toBe('in_flight');
+    expect(ackedIds).toEqual([]);
+    resolveInFlight('sent');
+    expect(await firstPromise).toBe('delivered');
+    await new Promise((r) => setTimeout(r, 10));
+    expect(ackedIds).toEqual(['qcm_fly']);
+
+    // Paged drain: page 1 has only missing target (fails), page 2 has valid target + mirrorReply!
+    let pageCalls = 0;
+    const pagedDeps = {
+      ...baseDeps,
+      dispatchMessage: async () => 'sent' as const,
+      fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
+        const u = String(url);
+        if (u.includes('/pending')) {
+          pageCalls += 1;
+          if (!u.includes('afterId=qcm_p1')) {
+            return new Response(JSON.stringify({
+              messages: [msg('qcm_p1', 'deck_missing')],
+              nextCursor: { afterCreatedAt: 10_000, afterId: 'qcm_p1' },
+              mirrorReplies: [{
+                messageId: 'qcm_mr1',
+                correlationId: 'qcc_mr1',
+                originServerId: 'srv-1',
+                originSessionKey: 'deck_w1',
+                fromServerId: 'srv-2',
+                fromServerName: 'srv2',
+                fromSessionKey: 'deck_sub_qa',
+                fromKind: 'sub',
+                fromAlias: 'qa',
+                replyText: 'offline reply delivered on reconnect',
+                hopCount: 1,
+                createdAt: 11_000,
+              }],
+              mirrorRepliesNextCursor: null,
+            }), { status: 200 });
+          }
+          return new Response(JSON.stringify({
+            messages: [msg('qcm_p2', 'deck_w1')],
+            nextCursor: null,
+            mirrorReplies: [],
+            mirrorRepliesNextCursor: null,
+          }), { status: 200 });
+        }
+        if (u.endsWith('/ack')) ackedIds.push(JSON.parse(String(init?.body)).messageId);
+        if (u.endsWith('/mirror-ack')) mirrorAckedIds.push(JSON.parse(String(init?.body)).messageId);
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }) as typeof fetch,
+    };
+
+    const drained = await drainPendingQuickCollabMessages(pagedDeps);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(pageCalls).toBe(2);
+    expect(drained).toBe(1);
+    expect(ackedIds).toContain('qcm_p2');
+    expect(ackedIds).not.toContain('qcm_p1');
+    expect(mirrorAckedIds).toEqual(['qcm_mr1']);
+    expect(emitted[0]).toMatchObject({
+      type: QUICK_COLLAB_TIMELINE_EVENTS.REPLY,
+      payload: {
+        messageId: 'qcm_mr1',
+        replyText: 'offline reply delivered on reconnect',
+        displayOnly: true,
+        memoryExcluded: true,
+      },
+      meta: { eventId: 'quick-collab-reply:qcm_mr1' },
+    });
+  });
+
+  it('registers quick_collab_send MCP handler and routes errors cleanly (P0 #5)', async () => {
+    const sendSpy = vi.fn(async (params: any) => {
+      if (params.targetSessionKey === 'deck_denied') {
+        throw new QuickCollabClientError(QUICK_COLLAB_ERRORS.FORBIDDEN, 'Forbidden', 403);
+      }
+      return { correlationId: 'qcc_mcp_1', messageId: 'qcm_mcp_1', deliveryStatus: 'delivered' as const };
+    });
+    const handlers = createMemoryMcpToolHandlers(
+      { userId: 'u1', sessionName: 'deck_cd_brain' },
+      { quickCollabDeps: { send: sendSpy } },
+    );
+    const ok = await handlers.quick_collab_send({
+      targetServerId: 'srv-2',
+      targetSessionKey: 'deck_sub_qa',
+      message: 'run tests',
+    });
+    expect(ok).toEqual({
+      status: 'ok',
+      correlationId: 'qcc_mcp_1',
+      messageId: 'qcm_mcp_1',
+      deliveryStatus: 'delivered',
+    });
+    expect(sendSpy).toHaveBeenCalledWith(
+      { hostSessionKey: 'deck_cd_brain', targetServerId: 'srv-2', targetSessionKey: 'deck_sub_qa', message: 'run tests' },
+      expect.anything(),
+    );
+    const err = await handlers.quick_collab_send({
+      targetSessionKey: 'deck_denied',
+      message: 'nope',
+    });
+    expect(err).toMatchObject({ status: 'error', reason: 'scope_forbidden' });
   });
 });

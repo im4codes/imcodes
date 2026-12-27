@@ -75,6 +75,7 @@ import {
   quickCollabMcpList as clientQuickCollabList,
   quickCollabMcpAdd as clientQuickCollabAdd,
   quickCollabMcpRemove as clientQuickCollabRemove,
+  quickCollabMcpSend as clientQuickCollabSend,
   type QuickCollabDaemonDeps,
 } from './quick-collab.js';
 import { emitTaskPairDaemonEvent, taskPairService } from './task-pairs/service.js';
@@ -644,6 +645,7 @@ export interface MemoryMcpToolDeps {
     list?: typeof clientQuickCollabList;
     add?: typeof clientQuickCollabAdd;
     remove?: typeof clientQuickCollabRemove;
+    send?: typeof clientQuickCollabSend;
     daemonDeps?: QuickCollabDaemonDeps;
   };
   /**
@@ -8411,6 +8413,59 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
             return mapCollabError(err);
           }
         },
+        [MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_SEND]: async (input) => {
+          const denied = assertCollabAllowed();
+          if (denied) return denied;
+          if (!caller.sessionName) {
+            return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'Caller session identity is required');
+          }
+          const args = pickAllowedMcpArgs(input, [
+            'targetServerId',
+            'targetSessionKey',
+            'message',
+            'alias',
+          ]);
+          const targetServerId = stringArg(args, 'targetServerId');
+          const targetSessionKey = stringArg(args, 'targetSessionKey');
+          const message = stringArg(args, 'message');
+          const alias = stringArg(args, 'alias');
+          if (!targetSessionKey || !message) {
+            return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'targetSessionKey and message are required');
+          }
+          try {
+            const sendFn = deps.quickCollabDeps?.send ?? clientQuickCollabSend;
+            const res = await sendFn(
+              {
+                hostSessionKey: caller.sessionName,
+                ...(targetServerId ? { targetServerId } : {}),
+                targetSessionKey,
+                message,
+                ...(alias ? { alias } : {}),
+              },
+              { ...(deps.quickCollabDeps?.daemonDeps ?? {}), ...authorityOption() },
+            );
+            return {
+              status: 'ok',
+              correlationId: res.correlationId,
+              messageId: res.messageId,
+              deliveryStatus: res.deliveryStatus,
+            };
+          } catch (err) {
+            if (err instanceof QuickCollabClientError) {
+              const reason: MCPErrorReason = err.code === QUICK_COLLAB_ERRORS.FORBIDDEN
+                ? MCP_ERROR_REASONS.SCOPE_FORBIDDEN
+                : err.code === QUICK_COLLAB_ERRORS.TARGET_NOT_FOUND
+                  ? MCP_ERROR_REASONS.MACHINE_NOT_FOUND
+                  : err.code === QUICK_COLLAB_ERRORS.INVALID_REQUEST
+                    || err.code === QUICK_COLLAB_ERRORS.LIMIT_EXCEEDED
+                    || err.code === QUICK_COLLAB_ERRORS.BODY_TOO_LARGE
+                    ? MCP_ERROR_REASONS.VALIDATION_FAILED
+                    : MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE;
+              return error(reason, err.message);
+            }
+            return mapCollabError(err);
+          }
+        },
       };
     })(),
   };
@@ -9165,6 +9220,12 @@ const schemas = {
       });
     }
   }),
+  [MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_SEND]: z.strictObject({
+    targetServerId: z.string().min(1).max(QUICK_COLLAB_LIMITS.MAX_SERVER_ID_CHARS).optional(),
+    targetSessionKey: z.string().min(1).max(QUICK_COLLAB_LIMITS.MAX_SESSION_KEY_CHARS),
+    message: z.string().min(1),
+    alias: z.string().max(QUICK_COLLAB_LIMITS.MAX_ALIAS_CHARS).optional(),
+  }),
 } as const;
 
 /**
@@ -9431,6 +9492,12 @@ const machineToolOutputSchemas: Partial<Record<MemoryMcpToolName, z.ZodTypeAny>>
     id: z.string().min(1),
     removedAlias: z.string().optional(),
     count: z.number().int().min(0),
+  }),
+  [MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_SEND]: z.strictObject({
+    status: z.literal('ok'),
+    correlationId: z.string().min(1),
+    messageId: z.string().min(1),
+    deliveryStatus: z.enum(['delivered', 'queued', 'failed']),
   }),
 } as const;
 

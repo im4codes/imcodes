@@ -223,6 +223,7 @@ export const MEMORY_MCP_TOOL_NAMES = {
   QUICK_COLLAB_LIST: QUICK_COLLAB_MCP_TOOLS.LIST,
   QUICK_COLLAB_ADD: QUICK_COLLAB_MCP_TOOLS.ADD,
   QUICK_COLLAB_REMOVE: QUICK_COLLAB_MCP_TOOLS.REMOVE,
+  QUICK_COLLAB_SEND: QUICK_COLLAB_MCP_TOOLS.SEND,
 } as const;
 
 /** Structured pair close actions; lifecycle semantics are delegated to the marker state machine. */
@@ -324,6 +325,7 @@ export const MEMORY_MCP_TOOL_NAME_LIST = [
   MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_LIST,
   MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_ADD,
   MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_REMOVE,
+  MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_SEND,
 ] as const satisfies readonly MemoryMcpToolName[];
 
 /**
@@ -399,6 +401,7 @@ export const FULL_ONLY_MCP_TOOLS: ReadonlySet<MemoryMcpToolName> = new Set([
   MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_LIST,
   MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_ADD,
   MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_REMOVE,
+  MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_SEND,
 ]);
 
 /** Whether a tool is available to a node of the given role. */
@@ -2072,6 +2075,22 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
       removedAlias: stringSchema('Removed alias.'),
       count: numberSchema('Roster count.'),
     }, ['status', 'id', 'count']),
+  },
+  [MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_SEND]: {
+    name: MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_SEND,
+    description: 'Send a session-authorized 1-hop quick-collab message to a main or deck_sub_* target.',
+    inputSchema: objectSchema({
+      targetServerId: stringSchema('Target server id (default self).', { minLength: 1, maxLength: QUICK_COLLAB_LIMITS.MAX_SERVER_ID_CHARS }),
+      targetSessionKey: stringSchema('Canonical session or deck_sub_<id>.', { minLength: 1, maxLength: QUICK_COLLAB_LIMITS.MAX_SESSION_KEY_CHARS }),
+      message: stringSchema('Message body (<=32 KiB).', { minLength: 1 }),
+      alias: stringSchema('Optional display alias.', { maxLength: QUICK_COLLAB_LIMITS.MAX_ALIAS_CHARS }),
+    }, ['targetSessionKey', 'message']),
+    outputSchema: objectSchema({
+      status: stringSchema('ok.', { enum: ['ok'] }),
+      correlationId: stringSchema('Correlation id.'),
+      messageId: stringSchema('Message id.'),
+      deliveryStatus: stringSchema('Outcome.', { enum: ['delivered', 'queued', 'failed'] }),
+    }, ['status', 'correlationId', 'messageId', 'deliveryStatus']),
   },
 };
 

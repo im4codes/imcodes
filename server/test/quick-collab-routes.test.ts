@@ -80,9 +80,23 @@ interface MessageRow {
   status: string;
   hop_count: number;
   mirrored_at: number | null;
+  origin_reply_acked_at: number | null;
   expires_at: number;
   created_at: number;
   updated_at: number;
+}
+
+interface SessionShareRow {
+  id: string;
+  server_id: string;
+  session_name: string;
+  target_user_id: string;
+  role: 'viewer' | 'participant';
+  created_by: string;
+  created_at: number;
+  updated_at: number;
+  expires_at: number | null;
+  revoked_at: number | null;
 }
 
 function createFakeQuickCollabDb() {
@@ -91,12 +105,51 @@ function createFakeQuickCollabDb() {
   const subSessions: SubSessionRow[] = [];
   const agents: AgentRow[] = [];
   const messages: MessageRow[] = [];
+  const sessionShares: SessionShareRow[] = [];
 
   const runQuery = async <T = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T[]> => {
     const s = sql.replace(/\s+/g, ' ').trim();
     const userStatus = activeUserAnswer(s);
     if (userStatus) return [userStatus] as T[];
 
+    if (s.includes('UNION ALL') && s.includes('FROM session_shares')) {
+      const uid = params[1] as string;
+      const nowParam = params[0] as number;
+      return sessionShares
+        .filter((r) => r.target_user_id === uid && r.revoked_at == null && (r.expires_at == null || r.expires_at > nowParam))
+        .map((r) => ({ target_kind: 'main', ...r, sub_session_id: null })) as T[];
+    }
+    if (s.includes('FROM session_shares') && s.includes("role = 'viewer'")) {
+      const sid = params[0] as string;
+      const uid = params[1] as string;
+      const nowParam = (s.includes('session_name = $3') ? params[3] : params[2]) as number;
+      const sessName = s.includes('session_name = $3') ? params[2] as string : null;
+      const matched = sessionShares.filter(
+        (r) => r.server_id === sid
+          && r.target_user_id === uid
+          && r.role === 'viewer'
+          && r.revoked_at == null
+          && (r.expires_at == null || r.expires_at > nowParam)
+          && (sessName === null || r.session_name === sessName),
+      );
+      if (s.includes('AS exists')) return [{ exists: matched.length > 0 }] as T[];
+      return matched.map((r) => ({ session_name: r.session_name })) as T[];
+    }
+    if (s.includes('FROM session_shares') && s.includes('session_name = $4')) {
+      const nowParam = params[0] as number;
+      const uid = params[1] as string;
+      const sid = params[2] as string;
+      const sessName = params[3] as string;
+      return sessionShares
+        .filter(
+          (r) => r.server_id === sid
+            && r.target_user_id === uid
+            && r.session_name === sessName
+            && r.revoked_at == null
+            && (r.expires_at == null || r.expires_at > nowParam),
+        )
+        .map((r) => ({ target_kind: 'main', ...r, sub_session_id: null })) as T[];
+    }
     if (s.includes('FROM server_shares') || s.includes('FROM session_shares') || s.includes('FROM sub_session_shares')
       || s.includes('FROM team_members') || s.includes('FROM server_members') || s.includes('FROM shares')
       || s.includes('FROM user_team_memberships') || s.includes('FROM user_settings') || s.includes('FROM server_cli_control')) {
@@ -127,6 +180,18 @@ function createFakeQuickCollabDb() {
     }
     if (s.startsWith('SELECT id, user_id, token_hash') && s.includes('FROM servers')) {
       return servers.filter((r) => r.id === params[0]) as T[];
+    }
+    if (s.includes('SELECT EXISTS (SELECT 1 FROM sessions WHERE server_id = $1 AND name = $2) AS exists')) {
+      return [{ exists: sessions.some((r) => r.server_id === params[0] && r.name === params[1]) }] as T[];
+    }
+    if (s.includes('SELECT EXISTS (SELECT 1 FROM sub_sessions WHERE server_id = $1 AND id = $2')) {
+      return [{ exists: subSessions.some((r) => r.server_id === params[0] && r.id === params[1] && r.closed_at == null) }] as T[];
+    }
+    if (s.includes('SELECT EXISTS (SELECT 1 FROM servers WHERE id = $1) AS exists')) {
+      return [{ exists: servers.some((r) => r.id === params[0]) }] as T[];
+    }
+    if (s.startsWith('SELECT user_id FROM servers WHERE id = $1')) {
+      return servers.filter((r) => r.id === params[0]).map((r) => ({ user_id: r.user_id })) as T[];
     }
     if (s.includes('FROM sessions WHERE server_id = $1 AND name = $2')) {
       return sessions.filter((r) => r.server_id === params[0] && r.name === params[1]) as T[];
@@ -248,6 +313,7 @@ function createFakeQuickCollabDb() {
         status: params[12] as string,
         hop_count: 1,
         mirrored_at: null,
+        origin_reply_acked_at: null,
         expires_at: params[13] as number,
         created_at: params[14] as number,
         updated_at: params[14] as number,
@@ -262,13 +328,41 @@ function createFakeQuickCollabDb() {
     }
     if (s.includes('FROM quick_collab_messages WHERE id = $1 AND origin_server_id = $2 AND status = $3')) {
       return messages.filter(
-        (r) => r.id === params[0] && r.origin_server_id === params[1] && r.status === params[2],
+        (r) => r.id === params[0] && r.origin_server_id === params[1] && r.status === params[2]
+          && (!s.includes('origin_reply_acked_at IS NULL') || r.origin_reply_acked_at == null),
       ) as T[];
     }
     if (s.includes('FROM quick_collab_messages WHERE target_server_id = $1 AND status = $2 AND expires_at > $3')) {
-      return messages.filter(
-        (r) => r.target_server_id === params[0] && r.status === params[1] && r.expires_at > (params[2] as number),
-      ) as T[];
+      const hasCursor = s.includes('created_at > $4');
+      const afterTs = hasCursor ? (params[3] as number) : 0;
+      const afterId = hasCursor ? (params[4] as string) : '';
+      const lim = (hasCursor ? params[5] : params[3]) as number;
+      return messages
+        .filter(
+          (r) => r.target_server_id === params[0]
+            && r.status === params[1]
+            && r.expires_at > (params[2] as number)
+            && (!hasCursor || r.created_at > afterTs || (r.created_at === afterTs && r.id > afterId)),
+        )
+        .sort((a, b) => a.created_at - b.created_at || a.id.localeCompare(b.id))
+        .slice(0, lim) as T[];
+    }
+    if (s.includes('FROM quick_collab_messages WHERE origin_server_id = $1 AND status = $2 AND origin_reply_acked_at IS NULL')) {
+      const hasCursor = s.includes('created_at > $4');
+      const afterTs = hasCursor ? (params[3] as number) : 0;
+      const afterId = hasCursor ? (params[4] as string) : '';
+      const lim = (hasCursor ? params[5] : params[3]) as number;
+      return messages
+        .filter(
+          (r) => r.origin_server_id === params[0]
+            && r.status === params[1]
+            && r.origin_reply_acked_at == null
+            && r.reply_text != null
+            && r.expires_at > (params[2] as number)
+            && (!hasCursor || r.created_at > afterTs || (r.created_at === afterTs && r.id > afterId)),
+        )
+        .sort((a, b) => a.created_at - b.created_at || a.id.localeCompare(b.id))
+        .slice(0, lim) as T[];
     }
     if (s.includes('FROM quick_collab_messages WHERE id = $1 AND correlation_id = $2 AND origin_server_id = $3 AND origin_session_key = $4 AND target_server_id = $5 AND target_session_key = $6')) {
       return messages.filter(
@@ -279,6 +373,32 @@ function createFakeQuickCollabDb() {
           && r.target_server_id === params[4]
           && r.target_session_key === params[5],
       ) as T[];
+    }
+    if (s.startsWith('UPDATE quick_collab_messages SET origin_reply_acked_at = $1, updated_at = $1 WHERE origin_server_id = $2')) {
+      const ids = params[2] as string[];
+      for (const r of messages) {
+        if (r.origin_server_id === params[1] && ids.includes(r.id) && r.status === params[3] && r.origin_reply_acked_at == null) {
+          r.origin_reply_acked_at = params[0] as number;
+          r.updated_at = params[0] as number;
+        }
+      }
+      return [] as T[];
+    }
+    if (s.startsWith('UPDATE quick_collab_messages SET origin_reply_acked_at = $1, updated_at = $1 WHERE id = $2')) {
+      const row = messages.find((r) => r.id === params[1] && r.origin_reply_acked_at == null);
+      if (row) {
+        row.origin_reply_acked_at = params[0] as number;
+        row.updated_at = params[0] as number;
+      }
+      return [] as T[];
+    }
+    if (s.startsWith('UPDATE quick_collab_messages SET status = $1, updated_at = $2 WHERE id = $3')) {
+      const row = messages.find((r) => r.id === params[2] && r.status === params[3]);
+      if (row) {
+        row.status = params[0] as string;
+        row.updated_at = params[1] as number;
+      }
+      return [] as T[];
     }
     if (s.startsWith('UPDATE quick_collab_messages SET status = $1, updated_at = $2')) {
       const ids = params[3] as string[];
@@ -318,7 +438,7 @@ function createFakeQuickCollabDb() {
     transaction: async <T>(fn: (tx: Database) => Promise<T>) => fn(db as unknown as Database),
   } as unknown as Database;
 
-  return { db, servers, sessions, subSessions, agents, messages };
+  return { db, servers, sessions, subSessions, agents, messages, sessionShares };
 }
 
 describe('Quick-Collab @Agent server routes', () => {
@@ -752,5 +872,147 @@ describe('Quick-Collab @Agent server routes', () => {
     });
     expect(overRes.status).toBe(400);
     expect(await overRes.json()).toMatchObject({ error: QUICK_COLLAB_ERRORS.LIMIT_EXCEEDED });
+  });
+
+  it('re-validates session-level share revocation on directory enrichment and pending delivery while keeping sibling shares intact (P0 #4)', async () => {
+    // Give u2 a second session on srv-other; share BOTH sessions with u1 as participant
+    fake.sessions.push({
+      id: 'sess-u2-b', server_id: 'srv-other', name: 'deck_priv_b', project_name: 'priv-b',
+      label: 'PrivB', role: 'brain', agent_type: 'codex-sdk', state: 'idle', created_at: 6,
+    });
+    fake.sessionShares.push(
+      {
+        id: 'sh-a', server_id: 'srv-other', session_name: 'deck_priv_brain', target_user_id: 'u1',
+        role: 'participant', created_by: 'u2', created_at: now, updated_at: now, expires_at: null, revoked_at: null,
+      },
+      {
+        id: 'sh-b', server_id: 'srv-other', session_name: 'deck_priv_b', target_user_id: 'u1',
+        role: 'participant', created_by: 'u2', created_at: now, updated_at: now, expires_at: null, revoked_at: null,
+      },
+    );
+
+    // Pin both shared sessions
+    expect((await app.request(`${QUICK_COLLAB_API_PATH}/agents`, {
+      method: 'POST', headers: userHeaders(user1Jwt),
+      body: JSON.stringify({ hostServerId: 'srv-1', hostSessionKey: 'deck_cd_brain', targetServerId: 'srv-other', targetSessionKey: 'deck_priv_brain' }),
+    })).status).toBe(201);
+    expect((await app.request(`${QUICK_COLLAB_API_PATH}/agents`, {
+      method: 'POST', headers: userHeaders(user1Jwt),
+      body: JSON.stringify({ hostServerId: 'srv-1', hostSessionKey: 'deck_cd_brain', targetServerId: 'srv-other', targetSessionKey: 'deck_priv_b' }),
+    })).status).toBe(201);
+
+    // Queue pending messages to both while srv-other is offline
+    connectedServers.delete('srv-other');
+    const sendBoth = await app.request(`${QUICK_COLLAB_API_PATH}/send?serverId=srv-1`, {
+      method: 'POST', headers: userHeaders(user1Jwt),
+      body: JSON.stringify({
+        hostServerId: 'srv-1', hostSessionKey: 'deck_cd_brain', body: 'check',
+        targets: [
+          { serverId: 'srv-other', sessionKey: 'deck_priv_brain', alias: 'a' },
+          { serverId: 'srv-other', sessionKey: 'deck_priv_b', alias: 'b' },
+        ],
+      }),
+    });
+    expect(sendBoth.status).toBe(200);
+
+    // Revoke ONLY deck_priv_brain share while keeping deck_priv_b active!
+    fake.sessionShares.find((s) => s.id === 'sh-a')!.revoked_at = now;
+
+    // Directory enrichment MUST mark deck_priv_brain missing & scrub metadata, while deck_priv_b stays live
+    const dirRes = await app.request(
+      `${QUICK_COLLAB_API_PATH}/agents?hostServerId=srv-1&hostSessionKey=deck_cd_brain`,
+      { headers: userHeaders(user1Jwt) },
+    );
+    expect(dirRes.status).toBe(200);
+    const list = ((await dirRes.json()) as any).agents as any[];
+    const revoked = list.find((a) => a.targetSessionKey === 'deck_priv_brain');
+    const kept = list.find((a) => a.targetSessionKey === 'deck_priv_b');
+    expect(revoked.missing).toBe(true);
+    expect(revoked.sessionLabel).toBeNull();
+    expect(revoked.projectName).toBeNull();
+    expect(revoked.state).toBeNull();
+    expect(revoked.agentType).toBeNull();
+    expect(kept.missing).toBe(false);
+    expect(kept.sessionLabel).toBe('PrivB');
+
+    // Pending drain MUST drop revoked message (mark expired) and deliver ONLY deck_priv_b
+    const pendingRes = await app.request(`${QUICK_COLLAB_API_PATH}/pending`, {
+      headers: daemonHeaders('srv-other', 'tok-srv-other'),
+    });
+    expect(pendingRes.status).toBe(200);
+    const pendingJson = (await pendingRes.json()) as any;
+    expect(pendingJson.messages.map((m: any) => m.targetSessionKey)).toEqual(['deck_priv_b']);
+    expect(fake.messages.find((m) => m.target_session_key === 'deck_priv_brain')?.status).toBe('expired');
+  });
+
+  it('persists mirrored replies for offline origin windows, redelivers via /pending, clears via /mirror-ack, and supports /mcp/send to remote sub-sessions (P0 #2/#3/#5)', async () => {
+    // 1. MCP send to remote sub-session succeeds and delivers to srv-2
+    const mcpSendRes = await app.request(`${QUICK_COLLAB_API_PATH}/mcp/send`, {
+      method: 'POST', headers: daemonHeaders('srv-1', 'tok-srv-1'),
+      body: JSON.stringify({
+        hostSessionKey: 'deck_cd_brain',
+        targetServerId: 'srv-2',
+        targetSessionKey: 'deck_sub_subrem',
+        message: 'run targeted check',
+      }),
+    });
+    expect(mcpSendRes.status).toBe(200);
+    const mcpSendJson = (await mcpSendRes.json()) as any;
+    expect(mcpSendJson.deliveryStatus).toBe('delivered');
+
+    // Unauthorized MCP send rejected
+    const badMcpSend = await app.request(`${QUICK_COLLAB_API_PATH}/mcp/send`, {
+      method: 'POST', headers: daemonHeaders('srv-1', 'tok-srv-1'),
+      body: JSON.stringify({
+        hostSessionKey: 'deck_cd_brain',
+        targetServerId: 'srv-other',
+        targetSessionKey: 'deck_priv_brain',
+        message: 'no access',
+      }),
+    });
+    expect([403, 404]).toContain(badMcpSend.status);
+
+    // 2. Origin srv-1 goes OFFLINE before srv-2 posts its 1-hop mirror reply
+    connectedServers.delete('srv-1');
+    const mirrorRes = await app.request(`${QUICK_COLLAB_API_PATH}/mirror-reply`, {
+      method: 'POST', headers: daemonHeaders('srv-2', 'tok-srv-2'),
+      body: JSON.stringify({
+        messageId: mcpSendJson.messageId,
+        correlationId: mcpSendJson.correlationId,
+        originServerId: 'srv-1',
+        originSessionKey: 'deck_cd_brain',
+        fromServerId: 'srv-2',
+        fromSessionKey: 'deck_sub_subrem',
+        replyText: 'checks green while you were offline',
+        hopCount: 1,
+      }),
+    });
+    expect(mirrorRes.status).toBe(200);
+    expect((await mirrorRes.json()) as any).toMatchObject({ ok: true, deliveredLocally: false });
+
+    // 3. Origin srv-1 reconnects and pulls /pending -> receives unacked mirrorReply
+    const drain1 = await app.request(`${QUICK_COLLAB_API_PATH}/pending?limit=1`, {
+      headers: daemonHeaders('srv-1', 'tok-srv-1'),
+    });
+    expect(drain1.status).toBe(200);
+    const drain1Json = (await drain1.json()) as any;
+    expect(drain1Json.mirrorReplies).toHaveLength(1);
+    expect(drain1Json.mirrorReplies[0]).toMatchObject({
+      messageId: mcpSendJson.messageId,
+      replyText: 'checks green while you were offline',
+      fromKind: 'sub',
+    });
+
+    // 4. Origin ACKs via /mirror-ack -> subsequent /pending returns empty mirrorReplies
+    const ackRes = await app.request(`${QUICK_COLLAB_API_PATH}/mirror-ack`, {
+      method: 'POST', headers: daemonHeaders('srv-1', 'tok-srv-1'),
+      body: JSON.stringify({ messageId: mcpSendJson.messageId }),
+    });
+    expect(ackRes.status).toBe(200);
+
+    const drain2 = await app.request(`${QUICK_COLLAB_API_PATH}/pending`, {
+      headers: daemonHeaders('srv-1', 'tok-srv-1'),
+    });
+    expect(((await drain2.json()) as any).mirrorReplies).toHaveLength(0);
   });
 });

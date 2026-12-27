@@ -7032,6 +7032,75 @@
       }
     },
     {
+      "name": "quick_collab_send",
+      "description": "Send a session-authorized 1-hop quick-collab message to a main or deck_sub_* target.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "targetServerId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "targetSessionKey": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "message": {
+            "type": "string",
+            "minLength": 1
+          },
+          "alias": {
+            "type": "string",
+            "maxLength": 64
+          }
+        },
+        "required": [
+          "targetSessionKey",
+          "message"
+        ],
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "const": "ok"
+          },
+          "correlationId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "messageId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "deliveryStatus": {
+            "type": "string",
+            "enum": [
+              "delivered",
+              "queued",
+              "failed"
+            ]
+          }
+        },
+        "required": [
+          "status",
+          "correlationId",
+          "messageId",
+          "deliveryStatus"
+        ],
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
       "name": "resolve_alias",
       "description": "Resolve exact case-sensitive NFC alias (not memory; missing -> found:false).",
       "inputSchema": {

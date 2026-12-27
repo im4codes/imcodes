@@ -39,14 +39,18 @@ CREATE TABLE IF NOT EXISTS quick_collab_messages (
   reply_text          TEXT,
   status              TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'delivered', 'mirrored', 'expired')),
   hop_count           INTEGER NOT NULL DEFAULT 1 CHECK (hop_count = 1),
-  mirrored_at         BIGINT,
-  expires_at          BIGINT NOT NULL,
-  created_at          BIGINT NOT NULL,
-  updated_at          BIGINT NOT NULL
+  mirrored_at           BIGINT,
+  origin_reply_acked_at BIGINT,
+  expires_at            BIGINT NOT NULL,
+  created_at            BIGINT NOT NULL,
+  updated_at            BIGINT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_quick_collab_messages_pending
-  ON quick_collab_messages (target_server_id, status, expires_at);
+  ON quick_collab_messages (target_server_id, status, expires_at, created_at, id);
+
+CREATE INDEX IF NOT EXISTS idx_quick_collab_messages_origin_unacked
+  ON quick_collab_messages (origin_server_id, status, origin_reply_acked_at, expires_at, created_at, id);
 
 CREATE INDEX IF NOT EXISTS idx_quick_collab_messages_corr
   ON quick_collab_messages (correlation_id, target_server_id, target_session_key);

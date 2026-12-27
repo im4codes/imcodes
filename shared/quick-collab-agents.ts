@@ -50,6 +50,7 @@ export const QUICK_COLLAB_MCP_TOOLS = Object.freeze({
   LIST: 'quick_collab_list',
   ADD: 'quick_collab_add',
   REMOVE: 'quick_collab_remove',
+  SEND: 'quick_collab_send',
 } as const);
 
 export type QuickCollabMcpToolName =
@@ -59,6 +60,7 @@ export const QUICK_COLLAB_MCP_TOOL_NAME_LIST = Object.freeze([
   QUICK_COLLAB_MCP_TOOLS.LIST,
   QUICK_COLLAB_MCP_TOOLS.ADD,
   QUICK_COLLAB_MCP_TOOLS.REMOVE,
+  QUICK_COLLAB_MCP_TOOLS.SEND,
 ] as const);
 
 export const QUICK_COLLAB_WS_MSG = Object.freeze({
@@ -801,9 +803,11 @@ export function buildReferencedQuickCollabAgentsPreamble(
     const onlineTag = typeof agent.online === 'boolean'
       ? (agent.online ? 'online' : 'offline')
       : 'unknown';
-    const toolHint = isRemote
-      ? `use collab_send(targetServerId=${JSON.stringify(agent.serverId)}, targetSession=${JSON.stringify(agent.sessionKey)}, ...)`
-      : `use send_im_message(target=${JSON.stringify(agent.sessionKey)}, ...)`;
+    const toolHint = !isRemote
+      ? `use send_im_message(target=${JSON.stringify(agent.sessionKey)}, message=...)`
+      : agent.kind === QUICK_COLLAB_TARGET_KINDS.SUB
+        ? `use ${QUICK_COLLAB_MCP_TOOLS.SEND}(targetServerId=${JSON.stringify(agent.serverId)}, targetSessionKey=${JSON.stringify(agent.sessionKey)}, message=...)`
+        : `use collab_send(targetServer=${JSON.stringify(agent.serverId)}, targetSession=${JSON.stringify(agent.sessionKey)}, message=...)`;
     return `- @${agent.alias}: serverId=${agent.serverId}, session=${agent.sessionKey}, kind=${agent.kind}, status=${onlineTag} -> ${toolHint}`;
   });
   return [

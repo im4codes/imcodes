@@ -84,6 +84,7 @@ interface QuickCollabMessageRow {
   status: string;
   hop_count: number;
   mirrored_at: number | string | null;
+  origin_reply_acked_at?: number | string | null;
   expires_at: number | string;
   created_at: number | string;
   updated_at: number | string;
@@ -414,16 +415,19 @@ async function enrichQuickCollabAgents(
     }
   }
 
-  // Re-check server authorization so revoked/removed shares flip to missing without leaking live metadata.
-  const authorizedCache = new Map<string, boolean>();
+  // Re-check server AND session-level authorization so revoked/removed shares
+  // flip to missing without leaking live metadata from other sessions on the same server.
+  const accessCache = new Map<string, CollabAuthorizedServerAccess | null>();
+  const viewerDowngradesCache = new Map<string, Set<string>>();
   const results: QuickCollabAgentDto[] = [];
   for (const row of rows) {
-    let serverAuthorized = authorizedCache.get(row.target_server_id);
-    if (serverAuthorized === undefined) {
+    let access = accessCache.get(row.target_server_id);
+    if (access === undefined) {
       const res = await resolveCollabServerAccess(db, row.target_server_id, userId, now);
-      serverAuthorized = res.ok;
-      authorizedCache.set(row.target_server_id, serverAuthorized);
+      access = res.ok ? res.access : null;
+      accessCache.set(row.target_server_id, access);
     }
+    const serverAuthorized = access !== null;
     const server = serverAuthorized ? serverMap.get(row.target_server_id) : undefined;
     const serverName = server && server.revoked_at == null ? server.name : row.target_server_id;
     const online = server && server.revoked_at == null ? (onlineMap.get(server.id) ?? false) : false;
@@ -436,33 +440,72 @@ async function enrichQuickCollabAgents(
     let state: string | null = null;
     let agentType: string | null = null;
 
-    if (!missing && row.target_kind === QUICK_COLLAB_TARGET_KINDS.SUB) {
-      const subId = row.target_session_id || extractQuickCollabSubSessionId(row.target_session_key);
-      const sub = subId ? subByKey.get(`${row.target_server_id}\0${subId}`) : undefined;
-      if (!sub || sub.closed_at != null) {
-        missing = true;
-      } else {
-        subLabel = sub.label ?? sub.type;
-        parentSession = sub.parent_session;
-        agentType = sub.type;
-        const parent = sub.parent_session
-          ? sessionByKey.get(`${row.target_server_id}\0${sub.parent_session}`)
-          : undefined;
-        if (parent) {
-          sessionLabel = parent.label;
-          projectName = parent.project_name;
-          state = parent.state;
+    if (!missing && access) {
+      const isFull = access.accessKind === 'owner' || access.accessKind === 'server_member';
+      let viewerDowngrades: Set<string> | undefined;
+      if (!isFull) {
+        viewerDowngrades = viewerDowngradesCache.get(row.target_server_id);
+        if (!viewerDowngrades) {
+          viewerDowngrades = await loadDirectViewerDowngradedSessions(db, row.target_server_id, userId, now);
+          viewerDowngradesCache.set(row.target_server_id, viewerDowngrades);
         }
       }
-    } else if (!missing) {
-      const main = sessionByKey.get(`${row.target_server_id}\0${row.target_session_key}`);
-      if (!main) {
-        missing = true;
+
+      if (row.target_kind === QUICK_COLLAB_TARGET_KINDS.SUB) {
+        const subId = row.target_session_id || extractQuickCollabSubSessionId(row.target_session_key);
+        const sub = subId ? subByKey.get(`${row.target_server_id}\0${subId}`) : undefined;
+        if (!sub || sub.closed_at != null) {
+          missing = true;
+        } else {
+          let allowed = isFull;
+          if (!allowed) {
+            const parentOk = sub.parent_session
+              ? await canUserAccessCollabSession(db, access, userId, sub.parent_session, now, viewerDowngrades)
+              : false;
+            if (parentOk) {
+              allowed = true;
+            } else {
+              const direct = await resolveEffectiveShareCoverage(db, {
+                userId,
+                target: { kind: 'subsession', serverId: row.target_server_id, subSessionId: sub.id },
+                now,
+              });
+              allowed = direct?.effectiveRole === 'participant';
+            }
+          }
+          if (!allowed) {
+            missing = true;
+          } else {
+            subLabel = sub.label ?? sub.type;
+            parentSession = sub.parent_session;
+            agentType = sub.type;
+            const parent = sub.parent_session
+              ? sessionByKey.get(`${row.target_server_id}\0${sub.parent_session}`)
+              : undefined;
+            if (parent) {
+              sessionLabel = parent.label;
+              projectName = parent.project_name;
+              state = parent.state;
+            }
+          }
+        }
       } else {
-        sessionLabel = main.label;
-        projectName = main.project_name;
-        state = main.state;
-        agentType = main.agent_type;
+        const main = sessionByKey.get(`${row.target_server_id}\0${row.target_session_key}`);
+        if (!main) {
+          missing = true;
+        } else {
+          const allowed = isFull
+            ? true
+            : await canUserAccessCollabSession(db, access, userId, main.name, now, viewerDowngrades);
+          if (!allowed) {
+            missing = true;
+          } else {
+            sessionLabel = main.label;
+            projectName = main.project_name;
+            state = main.state;
+            agentType = main.agent_type;
+          }
+        }
       }
     }
 
@@ -562,6 +605,25 @@ async function deliverQuickCollabMessageOnPod(
     [messageId, targetServerId, QUICK_COLLAB_MESSAGE_STATUS.PENDING, now],
   );
   if (!row) return false;
+  // Re-validate session-level authorization at delivery time so revoked shares
+  // never receive queued or cross-pod forwarded messages.
+  const targetAuth = await authorizeQuickCollabSession(
+    db,
+    row.user_id,
+    row.target_server_id,
+    row.target_session_key,
+    now,
+  );
+  if (!targetAuth.ok) {
+    await db.execute(
+      `UPDATE quick_collab_messages
+          SET status = $1, updated_at = $2
+        WHERE id = $3
+          AND status = $4`,
+      [QUICK_COLLAB_MESSAGE_STATUS.EXPIRED, now, row.id, QUICK_COLLAB_MESSAGE_STATUS.PENDING],
+    );
+    return false;
+  }
   const frame: QuickCollabDeliverFrame = {
     type: QUICK_COLLAB_WS_MSG.DELIVER,
     message: buildDeliverPayloadFromRow(row),
@@ -573,6 +635,7 @@ async function deliverQuickCollabMirrorReplyOnPod(
   db: Database,
   messageId: string,
   originServerId: string,
+  now = runtimeDeps.now(),
 ): Promise<boolean> {
   const bridge = runtimeDeps.getBridge(originServerId);
   if (!bridge.isDaemonConnected()) return false;
@@ -582,10 +645,29 @@ async function deliverQuickCollabMirrorReplyOnPod(
       WHERE id = $1
         AND origin_server_id = $2
         AND status = $3
+        AND origin_reply_acked_at IS NULL
       LIMIT 1`,
     [messageId, originServerId, QUICK_COLLAB_MESSAGE_STATUS.MIRRORED],
   );
   if (!row || !row.reply_text) return false;
+  const originAuth = await authorizeQuickCollabSession(
+    db,
+    row.user_id,
+    row.origin_server_id,
+    row.origin_session_key,
+    now,
+    { allowMissingHost: true },
+  );
+  if (!originAuth.ok) {
+    await db.execute(
+      `UPDATE quick_collab_messages
+          SET origin_reply_acked_at = $1, updated_at = $1
+        WHERE id = $2
+          AND origin_reply_acked_at IS NULL`,
+      [now, row.id],
+    );
+    return false;
+  }
   const fromServer = await db.queryOne<{ name: string }>(
     'SELECT name FROM servers WHERE id = $1 LIMIT 1',
     [row.target_server_id],
@@ -1247,22 +1329,182 @@ quickCollabRoutes.post('/send', requireAuth(), async (c) => {
   return c.json(response);
 });
 
-// 7. Daemon-authenticated: drain pending quick-collab messages on reconnect.
+// 7. Daemon-authenticated: drain pending quick-collab messages AND unacked mirror replies on reconnect (cursor-paged).
 quickCollabRoutes.get('/pending', async (c) => {
   const authResult = await authenticateDaemonServer(c, null);
   if (!authResult.ok) return daemonAuthFailure(c, authResult);
   const now = runtimeDeps.now();
-  const rows = await c.env.DB.query<QuickCollabMessageRow>(
-    `SELECT *
-       FROM quick_collab_messages
-      WHERE target_server_id = $1
-        AND status = $2
-        AND expires_at > $3
-      ORDER BY created_at ASC
-      LIMIT 50`,
-    [authResult.auth.serverId, QUICK_COLLAB_MESSAGE_STATUS.PENDING, now],
+  const serverId = authResult.auth.serverId;
+
+  const rawLimit = Number(c.req.query('limit') ?? 50);
+  const limit = Number.isFinite(rawLimit) ? Math.min(100, Math.max(1, Math.floor(rawLimit))) : 50;
+  const includeMessages = c.req.query('includeMessages') !== '0';
+  const includeReplies = c.req.query('includeReplies') !== '0';
+
+  const afterCreatedAtRaw = c.req.query('afterCreatedAt');
+  const afterIdRaw = c.req.query('afterId') ?? '';
+  const hasMsgCursor = afterCreatedAtRaw !== undefined && Number.isFinite(Number(afterCreatedAtRaw)) && afterIdRaw.length > 0;
+  const afterCreatedAt = hasMsgCursor ? Math.floor(Number(afterCreatedAtRaw)) : 0;
+
+  const replyAfterCreatedAtRaw = c.req.query('replyAfterCreatedAt');
+  const replyAfterIdRaw = c.req.query('replyAfterId') ?? '';
+  const hasReplyCursor = replyAfterCreatedAtRaw !== undefined && Number.isFinite(Number(replyAfterCreatedAtRaw)) && replyAfterIdRaw.length > 0;
+  const replyAfterCreatedAt = hasReplyCursor ? Math.floor(Number(replyAfterCreatedAtRaw)) : 0;
+
+  const messages: QuickCollabDeliverPayload[] = [];
+  let nextCursor: { afterCreatedAt: number; afterId: string } | null = null;
+  if (includeMessages) {
+    const rawRows = await c.env.DB.query<QuickCollabMessageRow>(
+      hasMsgCursor
+        ? `SELECT *
+             FROM quick_collab_messages
+            WHERE target_server_id = $1
+              AND status = $2
+              AND expires_at > $3
+              AND (created_at > $4 OR (created_at = $4 AND id > $5))
+            ORDER BY created_at ASC, id ASC
+            LIMIT $6`
+        : `SELECT *
+             FROM quick_collab_messages
+            WHERE target_server_id = $1
+              AND status = $2
+              AND expires_at > $3
+            ORDER BY created_at ASC, id ASC
+            LIMIT $4`,
+      hasMsgCursor
+        ? [serverId, QUICK_COLLAB_MESSAGE_STATUS.PENDING, now, afterCreatedAt, afterIdRaw, limit + 1]
+        : [serverId, QUICK_COLLAB_MESSAGE_STATUS.PENDING, now, limit + 1],
+    );
+    const hasMore = rawRows.length > limit;
+    const pageRows = hasMore ? rawRows.slice(0, limit) : rawRows;
+    for (const row of pageRows) {
+      const targetAuth = await authorizeQuickCollabSession(
+        c.env.DB,
+        row.user_id,
+        row.target_server_id,
+        row.target_session_key,
+        now,
+      );
+      if (!targetAuth.ok) {
+        await c.env.DB.execute(
+          `UPDATE quick_collab_messages
+              SET status = $1, updated_at = $2
+            WHERE id = $3
+              AND status = $4`,
+          [QUICK_COLLAB_MESSAGE_STATUS.EXPIRED, now, row.id, QUICK_COLLAB_MESSAGE_STATUS.PENDING],
+        );
+        continue;
+      }
+      messages.push(buildDeliverPayloadFromRow(row));
+    }
+    if (hasMore && pageRows.length > 0) {
+      const last = pageRows[pageRows.length - 1]!;
+      nextCursor = { afterCreatedAt: toNum(last.created_at), afterId: last.id };
+    }
+  }
+
+  const mirrorReplies: QuickCollabMirrorReplyPayload[] = [];
+  let mirrorRepliesNextCursor: { afterCreatedAt: number; afterId: string } | null = null;
+  if (includeReplies) {
+    const rawReplyRows = await c.env.DB.query<QuickCollabMessageRow>(
+      hasReplyCursor
+        ? `SELECT *
+             FROM quick_collab_messages
+            WHERE origin_server_id = $1
+              AND status = $2
+              AND origin_reply_acked_at IS NULL
+              AND reply_text IS NOT NULL
+              AND expires_at > $3
+              AND (created_at > $4 OR (created_at = $4 AND id > $5))
+            ORDER BY created_at ASC, id ASC
+            LIMIT $6`
+        : `SELECT *
+             FROM quick_collab_messages
+            WHERE origin_server_id = $1
+              AND status = $2
+              AND origin_reply_acked_at IS NULL
+              AND reply_text IS NOT NULL
+              AND expires_at > $3
+            ORDER BY created_at ASC, id ASC
+            LIMIT $4`,
+      hasReplyCursor
+        ? [serverId, QUICK_COLLAB_MESSAGE_STATUS.MIRRORED, now, replyAfterCreatedAt, replyAfterIdRaw, limit + 1]
+        : [serverId, QUICK_COLLAB_MESSAGE_STATUS.MIRRORED, now, limit + 1],
+    );
+    const hasMoreReplies = rawReplyRows.length > limit;
+    const replyPage = hasMoreReplies ? rawReplyRows.slice(0, limit) : rawReplyRows;
+    const fromServerNameCache = new Map<string, string>();
+    for (const row of replyPage) {
+      if (!row.reply_text) continue;
+      const originAuth = await authorizeQuickCollabSession(
+        c.env.DB,
+        row.user_id,
+        row.origin_server_id,
+        row.origin_session_key,
+        now,
+        { allowMissingHost: true },
+      );
+      if (!originAuth.ok) {
+        await c.env.DB.execute(
+          `UPDATE quick_collab_messages
+              SET origin_reply_acked_at = $1, updated_at = $1
+            WHERE id = $2
+              AND origin_reply_acked_at IS NULL`,
+          [now, row.id],
+        );
+        continue;
+      }
+      let fromName = fromServerNameCache.get(row.target_server_id);
+      if (fromName === undefined) {
+        const srv = await c.env.DB.queryOne<{ name: string }>(
+          'SELECT name FROM servers WHERE id = $1 LIMIT 1',
+          [row.target_server_id],
+        );
+        fromName = srv?.name ?? row.target_server_id;
+        fromServerNameCache.set(row.target_server_id, fromName);
+      }
+      mirrorReplies.push(buildMirrorReplyPayloadFromRow(row, fromName));
+    }
+    if (hasMoreReplies && replyPage.length > 0) {
+      const last = replyPage[replyPage.length - 1]!;
+      mirrorRepliesNextCursor = { afterCreatedAt: toNum(last.created_at), afterId: last.id };
+    }
+  }
+
+  return c.json({
+    messages,
+    nextCursor,
+    hasMore: nextCursor !== null,
+    mirrorReplies,
+    mirrorRepliesNextCursor,
+  });
+});
+
+// 8b. Daemon-authenticated: acknowledge receipt of mirrored replies delivered to the origin window.
+quickCollabRoutes.post('/mirror-ack', async (c) => {
+  const authResult = await authenticateDaemonServer(c, null);
+  if (!authResult.ok) return daemonAuthFailure(c, authResult);
+  const body = await c.req.json().catch(() => null) as Record<string, unknown> | null;
+  const rawIds = Array.isArray(body?.messageIds)
+    ? body.messageIds
+    : typeof body?.messageId === 'string'
+      ? [body.messageId]
+      : [];
+  const messageIds = [...new Set(rawIds.filter((x): x is string => typeof x === 'string' && x.trim().length > 0))].slice(0, 100);
+  if (messageIds.length === 0) {
+    return c.json({ error: QUICK_COLLAB_ERRORS.INVALID_REQUEST }, 400);
+  }
+  const now = runtimeDeps.now();
+  await c.env.DB.execute(
+    `UPDATE quick_collab_messages
+        SET origin_reply_acked_at = $1, updated_at = $1
+      WHERE origin_server_id = $2
+        AND id = ANY($3::text[])
+        AND status = $4
+        AND origin_reply_acked_at IS NULL`,
+    [now, authResult.auth.serverId, messageIds, QUICK_COLLAB_MESSAGE_STATUS.MIRRORED],
   );
-  return c.json({ messages: rows.map(buildDeliverPayloadFromRow) });
+  return c.json({ ok: true, count: messageIds.length });
 });
 
 // 8. Daemon-authenticated: acknowledge receipt of delivered quick-collab messages.
@@ -1619,4 +1861,99 @@ quickCollabRoutes.post('/mcp/remove', async (c) => {
     removedAlias: matchRow.custom_alias ?? matchRow.target_session_key,
     count,
   });
+});
+
+// 13. Daemon-authenticated MCP send: session-authorized 1-hop delivery to main or deck_sub_* targets (incl. cross-server).
+quickCollabRoutes.post('/mcp/send', async (c) => {
+  const body = await c.req.json().catch(() => null) as Record<string, unknown> | null;
+  if (!body || typeof body !== 'object') {
+    return c.json({ error: QUICK_COLLAB_ERRORS.INVALID_REQUEST }, 400);
+  }
+  const hostSessionKey = typeof body.hostSessionKey === 'string' ? body.hostSessionKey : '';
+  const resolved = await resolveMcpQuickCollabCaller(c, hostSessionKey);
+  if (!resolved.ok) return resolved.response;
+
+  const targetSessionKey = typeof body.targetSessionKey === 'string' ? body.targetSessionKey.trim() : '';
+  const targetServerId = typeof body.targetServerId === 'string' && body.targetServerId.trim()
+    ? body.targetServerId.trim()
+    : resolved.serverId;
+  const messageBody = typeof body.message === 'string' ? body.message.trim() : '';
+  if (!targetSessionKey || !messageBody) {
+    return c.json({ error: QUICK_COLLAB_ERRORS.INVALID_REQUEST, message: 'targetSessionKey and message are required' }, 400);
+  }
+  if (quickCollabUtf8ByteLength(messageBody) > QUICK_COLLAB_LIMITS.MAX_BODY_BYTES) {
+    return c.json({ error: QUICK_COLLAB_ERRORS.BODY_TOO_LARGE }, 413);
+  }
+
+  const hostAuth = await authorizeQuickCollabSession(
+    c.env.DB,
+    resolved.actingUserId,
+    resolved.serverId,
+    resolved.hostSessionKey,
+    resolved.now,
+    { allowMissingHost: true },
+  );
+  if (!hostAuth.ok) {
+    return c.json({ error: hostAuth.error, message: hostAuth.message }, hostAuth.status);
+  }
+  const targetAuth = await authorizeQuickCollabSession(
+    c.env.DB,
+    resolved.actingUserId,
+    targetServerId,
+    targetSessionKey,
+    resolved.now,
+  );
+  if (!targetAuth.ok) {
+    return c.json({ error: targetAuth.error, message: targetAuth.message }, targetAuth.status);
+  }
+
+  const correlationId = `qcc_${randomUUID()}`;
+  const messageId = `qcm_${randomUUID()}`;
+  const alias = sanitizeQuickCollabAlias(body.alias) ?? targetAuth.info.defaultName;
+  const expiresAt = resolved.now + QUICK_COLLAB_LIMITS.OFFLINE_TTL_MS;
+
+  const inserted = await c.env.DB.queryOne<QuickCollabMessageRow>(
+    `INSERT INTO quick_collab_messages (
+       id, correlation_id, user_id,
+       origin_server_id, origin_server_name, origin_session_key, origin_alias,
+       target_server_id, target_session_key, target_kind, target_alias,
+       body, status, hop_count, expires_at, created_at, updated_at
+     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 1, $14, $15, $15)
+     RETURNING *`,
+    [
+      messageId,
+      correlationId,
+      resolved.actingUserId,
+      resolved.serverId,
+      hostAuth.info.access.server.name,
+      resolved.hostSessionKey,
+      hostAuth.info.defaultName,
+      targetAuth.info.access.server.id,
+      targetAuth.info.sessionKey,
+      targetAuth.info.kind,
+      alias,
+      messageBody,
+      QUICK_COLLAB_MESSAGE_STATUS.PENDING,
+      expiresAt,
+      resolved.now,
+    ],
+  );
+
+  let deliveryStatus: QuickCollabSendStatus = QUICK_COLLAB_SEND_STATUS.QUEUED;
+  const localSent = inserted
+    ? await deliverQuickCollabMessageOnPod(c.env.DB, messageId, targetAuth.info.access.server.id, resolved.now)
+    : false;
+  if (localSent) {
+    deliveryStatus = QUICK_COLLAB_SEND_STATUS.DELIVERED;
+  } else if (await resolveServerOnline(targetAuth.info.access.server, resolved.now)) {
+    await runtimeDeps.publishNotify(c.env.DB, {
+      kind: QUICK_COLLAB_NOTIFY_KINDS.DELIVER,
+      messageId,
+      serverId: targetAuth.info.access.server.id,
+      correlationId,
+    }).catch(() => false);
+    deliveryStatus = QUICK_COLLAB_SEND_STATUS.QUEUED;
+  }
+
+  return c.json({ correlationId, messageId, deliveryStatus });
 });
