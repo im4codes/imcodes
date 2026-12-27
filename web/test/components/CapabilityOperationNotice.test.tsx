@@ -343,4 +343,130 @@ describe('CapabilityOperationNotice', () => {
       Storage.prototype.setItem = origSet;
     }
   });
+
+  it('keeps an undismissed session-local terminal card visible when polling returns a newer historical terminal op', async () => {
+    vi.useFakeTimers();
+    const opA: CapabilityOperation = { ...queued, id: 'op-a', displayName: 'Op A cancelled', updatedAt: 10 };
+    const opACancelled: CapabilityOperation = { ...opA, state: 'cancelled', revision: 2, terminal: true, updatedAt: 20 };
+    const opBHistorical: CapabilityOperation = {
+      ...queued,
+      id: 'op-b-hist',
+      displayName: 'Op B historical',
+      state: 'cancelled',
+      revision: 3,
+      terminal: true,
+      updatedAt: 99,
+    };
+
+    capabilityApi.list.mockResolvedValue({ items: [], operations: [opA] });
+    capabilityApi.cancel.mockResolvedValue(opACancelled);
+    render(<CapabilityOperationNotice serverId="server-1" />);
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    expect(screen.getByText('Op A cancelled')).toBeDefined();
+
+    fireEvent.click(screen.getByRole('button', { name: 'common.cancel' }));
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    expect(screen.getByText('Op A cancelled')).toBeDefined();
+    expect(screen.getByText('capabilities.state.cancelled')).toBeDefined();
+
+    // Next 4s discovery poll returns newer historical opB alongside opA; opA MUST stay visible!
+    capabilityApi.list.mockResolvedValue({ items: [], operations: [opBHistorical, opACancelled] });
+    await act(async () => { await vi.advanceTimersByTimeAsync(4_000); });
+    expect(screen.getByText('Op A cancelled')).toBeDefined();
+    expect(screen.queryByText('Op B historical')).toBeNull();
+
+    // Closing opA dismisses it cleanly and opB historical never pops up
+    fireEvent.click(document.querySelector('.capability-operation-close') as HTMLButtonElement);
+    expect(screen.queryByText('Op A cancelled')).toBeNull();
+    expect(screen.queryByText('Op B historical')).toBeNull();
+  });
+
+  it('reveals another active confirmation immediately when dismissing a newer queued op and keeps polling the hidden op', async () => {
+    vi.useFakeTimers();
+    const newerQueued: CapabilityOperation = {
+      ...queued,
+      id: 'op-queued-newer',
+      displayName: 'Newer queued op',
+      revision: 1,
+      updatedAt: 20,
+    };
+    const otherConfirm: CapabilityOperation = {
+      ...awaitingConfirmation,
+      id: 'op-confirm-older',
+      displayName: 'Older awaiting confirmation',
+      revision: 2,
+      updatedAt: 10,
+    };
+    capabilityApi.list.mockResolvedValue({ items: [], operations: [newerQueued, otherConfirm] });
+    capabilityApi.getOperation.mockImplementation(async (id: string) => (
+      id === newerQueued.id ? newerQueued : otherConfirm
+    ));
+
+    render(<CapabilityOperationNotice serverId="server-1" />);
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    expect(screen.getByText('Newer queued op')).toBeDefined();
+
+    // Dismissing newer queued rev 1 MUST immediately surface the independent confirmation op!
+    fireEvent.click(document.querySelector('.capability-operation-close') as HTMLButtonElement);
+    expect(screen.queryByText('Newer queued op')).toBeNull();
+    expect(screen.getByText('Older awaiting confirmation')).toBeDefined();
+    expect(screen.getByRole('button', { name: 'capabilities.installConfirm' })).toBeDefined();
+
+    // Polling MUST still check both active ops so when the hidden op advances to rev 2 it re-appears!
+    const newerAdvanced: CapabilityOperation = {
+      ...newerQueued,
+      state: 'awaiting_confirmation',
+      revision: 2,
+      artifactDigest: 'artifact-2',
+      auditDigest: 'audit-2',
+    };
+    capabilityApi.getOperation.mockImplementation(async (id: string) => (
+      id === newerQueued.id ? newerAdvanced : otherConfirm
+    ));
+    await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
+    expect(capabilityApi.getOperation).toHaveBeenCalledWith(newerQueued.id, 'server-1');
+    expect(capabilityApi.getOperation).toHaveBeenCalledWith(otherConfirm.id, 'server-1');
+    expect(screen.getByText('Newer queued op')).toBeDefined();
+  });
+
+  it('does not resurrect a historical terminal card when a stale lower-revision active response arrives later', async () => {
+    vi.useFakeTimers();
+    const histCancelled: CapabilityOperation = {
+      ...queued,
+      id: 'op-stale-race',
+      displayName: 'Stale race op',
+      state: 'cancelled',
+      revision: 2,
+      terminal: true,
+      updatedAt: 20,
+    };
+    const staleQueued: CapabilityOperation = {
+      ...queued,
+      id: 'op-stale-race',
+      displayName: 'Stale race op',
+      state: 'queued',
+      revision: 1,
+      terminal: false,
+      updatedAt: 10,
+    };
+
+    // Cold start returns historical cancelled rev 2 -> hidden.
+    capabilityApi.list.mockResolvedValue({ items: [], operations: [histCancelled] });
+    capabilityApi.getOperation.mockResolvedValue(staleQueued);
+    localStorage.setItem(`${LAST_OP_PREFIX}server-1`, histCancelled.id);
+    render(<CapabilityOperationNotice serverId="server-1" />);
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    expect(screen.queryByText('Stale race op')).toBeNull();
+    expect(localStorage.getItem(`${LAST_OP_PREFIX}server-1`)).toBeNull();
+
+    // Delayed 4s discovery poll returns stale queued rev 1 (also test savedId race).
+    localStorage.setItem(`${LAST_OP_PREFIX}server-1`, histCancelled.id);
+    capabilityApi.list.mockResolvedValue({ items: [], operations: [staleQueued] });
+    await act(async () => { await vi.advanceTimersByTimeAsync(4_000); });
+
+    // Store keeps cancelled rev 2, and controller MUST NOT mark it active, persist it, or pop it up!
+    expect(getCapabilityOperationSnapshot('server-1')).toMatchObject({ state: 'cancelled', revision: 2 });
+    expect(screen.queryByText('Stale race op')).toBeNull();
+    expect(localStorage.getItem(`${LAST_OP_PREFIX}server-1`)).toBeNull();
+  });
 });
