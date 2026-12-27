@@ -55,7 +55,7 @@ import { isAutoLoginCapableAgentType, type AutoLoginCapableAgentType } from '@sh
 import { PROVIDER_ERROR_CODES } from '@shared/provider-error-codes.js';
 import { doesWsMatchTarget } from '../ws-target-guard.js';
 import { normalizeRelayOrigin } from '../multi-relay.js';
-import { getCurrentAuthScope, resolveWsCacheAccountUserId } from '../stores/auth-scope.js';
+import { buildTargetAccountKey, getCurrentAuthScope, resolveStickyTargetAccountUserId, type StickyTargetAccountEntry } from '../stores/auth-scope.js';
 /**
  * ChatView — renders TimelineEvent[] as a chat-style view.
  * Merges consecutive streaming assistant.text events into single blocks.
@@ -4159,7 +4159,16 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   const resolvedExternalRelayOrigin = normalizedPropRelayOrigin !== undefined
     ? normalizedPropRelayOrigin
     : (matchedWs?.getExternalRelayOrigin?.() ? normalizeRelayOrigin(matchedWs.getExternalRelayOrigin()) : null);
-  const resolvedAccountUserId = resolveWsCacheAccountUserId(matchedWs);
+  const accountTargetKey = buildTargetAccountKey(resolvedExternalRelayOrigin, serverId, sessionId);
+  const lastMatchedAccountRef = useRef<StickyTargetAccountEntry | null>(null);
+  const {
+    accountUserId: resolvedAccountUserId,
+    resolved: resolvedAccountReady,
+  } = resolveStickyTargetAccountUserId(lastMatchedAccountRef, {
+    targetKey: accountTargetKey,
+    ws,
+    matchedWs,
+  });
   recordPerfRender('ChatView');
   const { t, i18n } = useTranslation();
   const locale = resolveI18nLocale(i18n);
@@ -4798,8 +4807,9 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     const base = isIncognitoChat
       ? `incognito:${serverId ?? 'local'}:${sessionId ?? 'unknown'}`
       : (serverId ? `server:${serverId}` : `session:${sessionId ?? 'unknown'}`);
-    return `${base}:relay:${encodeURIComponent(authScope.origin)}:acct:${encodeURIComponent(authScope.userId ?? '')}:sess:${encodeURIComponent(fileScopeSessionName ?? '')}`;
-  }, [fileScopeSessionName, isIncognitoChat, resolvedAccountUserId, resolvedExternalRelayOrigin, serverId, sessionId]);
+    const acctKey = resolvedAccountReady ? encodeURIComponent(authScope.userId ?? '') : '__unresolved__';
+    return `${base}:relay:${encodeURIComponent(authScope.origin)}:acct:${acctKey}:sess:${encodeURIComponent(fileScopeSessionName ?? '')}`;
+  }, [fileScopeSessionName, isIncognitoChat, resolvedAccountReady, resolvedAccountUserId, resolvedExternalRelayOrigin, serverId, sessionId]);
 
   // tsk_5rf: this used to carry its own copy of the fs.read_response loader and
   // accepted ONLY base64. After 6a169ad3c the daemon answers image previews with

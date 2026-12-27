@@ -110,6 +110,9 @@ export function recordCost(sessionId: string, totalCostUsd: number, scope?: Cost
     if (v) prev = Number(v);
   } catch { /* ignore */ }
 
+  // Equal cumulative observations (e.g. switching A -> B -> A, remount, or a
+  // different eventId carrying the same cumulative total) produce zero delta.
+  if (Math.abs(totalCostUsd - prev) <= 0.000001) return;
   // totalCostUsd is cumulative within a CC session run.
   // If it's higher → delta = increase. If lower → new session started, delta = full amount.
   const delta = totalCostUsd > prev ? totalCostUsd - prev : totalCostUsd;

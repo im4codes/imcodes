@@ -24,7 +24,7 @@ import { hasActiveTimelineTurn, hasPendingUserSend } from '../timeline-running.j
 import { recordCost, type CostTrackerScope } from '../cost-tracker.js';
 import { doesWsMatchTarget } from '../ws-target-guard.js';
 import { normalizeRelayOrigin } from '../multi-relay.js';
-import { resolveWsCacheAccountUserId } from '../stores/auth-scope.js';
+import { buildTargetAccountKey, resolveStickyTargetAccountUserId, type StickyTargetAccountEntry } from '../stores/auth-scope.js';
 import { resolveAuthoritativeTimelineSignals, resolveTimelineBackedSessionState } from '../session-live-status.js';
 import type { UseQuickDataResult } from './QuickInputPanel.js';
 import { formatLabel } from '../format-label.js';
@@ -428,19 +428,17 @@ export function SessionPane({
   const resolvedExternalRelayOrigin = normalizedPropRelayOrigin !== undefined
     ? normalizedPropRelayOrigin
     : (matchedWs ? normalizeRelayOrigin(matchedWs.getExternalRelayOrigin?.() ?? null) : null);
-  const costTargetKey = `${resolvedExternalRelayOrigin ?? ''}\0${serverId}\0${sessionName}`;
-  const lastMatchedCostAccountRef = useRef<{ targetKey: string; accountUserId: string | undefined }>({
-    targetKey: '',
-    accountUserId: undefined,
-  });
+  const costTargetKey = buildTargetAccountKey(resolvedExternalRelayOrigin, serverId, sessionName);
+  const lastMatchedCostAccountRef = useRef<StickyTargetAccountEntry | null>(null);
   const lastRecordedCostKeyRef = useRef<string>('');
-  let resolvedAccountUserId: string | undefined;
-  if (matchedWs) {
-    resolvedAccountUserId = resolveWsCacheAccountUserId(matchedWs);
-    lastMatchedCostAccountRef.current = { targetKey: costTargetKey, accountUserId: resolvedAccountUserId };
-  } else if (!ws && lastMatchedCostAccountRef.current.targetKey === costTargetKey) {
-    resolvedAccountUserId = lastMatchedCostAccountRef.current.accountUserId;
-  }
+  const {
+    accountUserId: resolvedAccountUserId,
+    resolved: costAccountResolved,
+  } = resolveStickyTargetAccountUserId(lastMatchedCostAccountRef, {
+    targetKey: costTargetKey,
+    ws,
+    matchedWs,
+  });
   const costScope = useMemo<CostTrackerScope>(() => ({
     serverId,
     externalRelayOrigin: resolvedExternalRelayOrigin,
@@ -449,12 +447,13 @@ export function SessionPane({
 
   useEffect(() => {
     if (!lastCostEvent?.costUsd) return;
+    if (!costAccountResolved) return;
     if (ws && !matchedWs) return;
     const dedupeKey = `${costTargetKey}\0${resolvedAccountUserId ?? '__primary__'}\0${lastCostEvent.eventId}\0${lastCostEvent.costUsd}`;
     if (lastRecordedCostKeyRef.current === dedupeKey) return;
     lastRecordedCostKeyRef.current = dedupeKey;
     recordCost(sessionName, lastCostEvent.costUsd, costScope);
-  }, [costScope, costTargetKey, lastCostEvent?.costUsd, lastCostEvent?.eventId, matchedWs, resolvedAccountUserId, sessionName, ws]);
+  }, [costAccountResolved, costScope, costTargetKey, lastCostEvent?.costUsd, lastCostEvent?.eventId, matchedWs, resolvedAccountUserId, sessionName, ws]);
 
   const rawActiveThinkingTs = useMemo(() => getActiveThinkingTs(timelineEvents), [timelineEvents]);
   const rawStatusText = useMemo(() => getActiveStatusText(timelineEvents), [timelineEvents]);
@@ -727,7 +726,7 @@ export function SessionPane({
           quotaMeta={session.quotaMeta}
           codexCreditsBalance={session.codexCreditsBalance}
           codexCreditsUnlimited={session.codexCreditsUnlimited}
-          showCost={!!lastCostEvent}
+          showCost={Boolean(lastCostEvent) && costAccountResolved}
           activeThinkingTs={activeThinkingTs}
           statusText={statusText}
           activeToolCall={activeToolCall}

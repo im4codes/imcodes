@@ -139,6 +139,68 @@ export function resolveWsCacheAccountUserId(
   return undefined;
 }
 
+export interface StickyTargetAccountEntry {
+  targetKey: string;
+  authEpoch: number;
+  accountUserId: string | undefined;
+}
+
+export interface StickyTargetAccountResult {
+  accountUserId: string | undefined;
+  resolved: boolean;
+}
+
+export function buildTargetAccountKey(
+  externalRelayOrigin: string | null | undefined,
+  serverId: string | null | undefined,
+  sessionName: string | null | undefined,
+): string {
+  return `${externalRelayOrigin ?? ''}\0${serverId ?? ''}\0${sessionName ?? ''}`;
+}
+
+/**
+ * Resolve the effective cache/ledger `accountUserId` for a target across
+ * live, disconnected (`ws == null`), and temporarily mismatched WS renders.
+ *
+ * - When `matchedWs` matches the target, store `{ targetKey, authEpoch, accountUserId }`
+ *   (normalizing primary `null` to `undefined` while preserving trimmed companion IDs)
+ *   and return `resolved: true`.
+ * - When `matchedWs` is absent (disconnected or wrong-server WS) and the sticky slot
+ *   matches the exact same `(targetKey, authEpoch)`, keep the last verified account
+ *   (`resolved: true`) so a companion target never flips back to primary.
+ * - When `ws` is non-null but mismatched and no verified match exists for this
+ *   `(targetKey, authEpoch)`, return `resolved: false` so callers avoid reading,
+ *   deleting, or displaying another account's cache/cost data.
+ * - When `ws` is absent/null and no verified match exists yet (cold start on primary),
+ *   return `{ accountUserId: undefined, resolved: true }`.
+ */
+export function resolveStickyTargetAccountUserId(
+  ref: { current: StickyTargetAccountEntry | null },
+  params: {
+    targetKey: string;
+    ws: unknown;
+    matchedWs: { getExplicitAccountUserId?: () => string | null | undefined } | null | undefined;
+  },
+): StickyTargetAccountResult {
+  const authEpoch = getCurrentAuthEpoch();
+  if (params.matchedWs) {
+    const accountUserId = resolveWsCacheAccountUserId(params.matchedWs);
+    ref.current = { targetKey: params.targetKey, authEpoch, accountUserId };
+    return { accountUserId, resolved: true };
+  }
+  const last = ref.current;
+  if (last && last.targetKey === params.targetKey && last.authEpoch === authEpoch) {
+    return { accountUserId: last.accountUserId, resolved: true };
+  }
+  if (last && last.authEpoch !== authEpoch) {
+    ref.current = null;
+  }
+  if (params.ws) {
+    return { accountUserId: undefined, resolved: false };
+  }
+  return { accountUserId: undefined, resolved: true };
+}
+
 export function getCurrentAuthEpoch(): number {
   try {
     const fn = (api as { getAuthIdentityEpoch?: () => number }).getAuthIdentityEpoch;

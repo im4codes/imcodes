@@ -7,6 +7,7 @@ import type { SessionInfo } from '../../src/types.js';
 import type { TimelineEvent, WsClient } from '../../src/ws-client.js';
 
 const mockBuildAttachmentDownloadUrl = vi.fn(async () => 'https://download.example/file.png');
+const mockDeleteAttachment = vi.fn(async () => undefined);
 const mockGetUserPref = vi.fn(async () => null);
 const mockSaveUserPref = vi.fn(async () => undefined);
 const mockTimelineEvents = new Map<string, TimelineEvent[]>();
@@ -30,6 +31,7 @@ vi.mock('../../src/api.js', async (importOriginal) => {
   return {
     ...actual,
     buildAttachmentDownloadUrl: (...args: unknown[]) => mockBuildAttachmentDownloadUrl(...(args as [])),
+    deleteAttachment: (...args: unknown[]) => mockDeleteAttachment(...(args as [])),
     fetchTimelineHistoryHttp: vi.fn(async () => ({ events: [] })),
     getUserPref: (...args: unknown[]) => mockGetUserPref(...(args as [])),
     saveUserPref: (...args: unknown[]) => mockSaveUserPref(...(args as [])),
@@ -85,6 +87,7 @@ vi.mock('../../src/components/StableSessionControls.js', () => ({
 import { configure, configureExpectedUserId } from '../../src/api.js';
 import {
   clearAttachmentPreviewCache,
+  forgetAttachmentPreview,
   getAttachmentPreview,
   getAttachmentPreviewScopeKey,
   rememberAttachmentPreview,
@@ -96,11 +99,17 @@ import {
   getWeeklyCost,
   recordCost,
 } from '../../src/cost-tracker.js';
-import { resolveWsCacheAccountUserId } from '../../src/stores/auth-scope.js';
+import {
+  buildTargetAccountKey,
+  resolveStickyTargetAccountUserId,
+  resolveWsCacheAccountUserId,
+  type StickyTargetAccountEntry,
+} from '../../src/stores/auth-scope.js';
 import { ComposerAttachmentBadge } from '../../src/components/ComposerAttachmentBadge.js';
 import { ChatView } from '../../src/components/ChatView.js';
 import { UsageFooter } from '../../src/components/UsageFooter.js';
 import { SessionPane } from '../../src/components/SessionPane.js';
+import { SessionControls } from '../../src/components/SessionControls.js';
 import { SubSessionWindow } from '../../src/components/SubSessionWindow.js';
 import type { SubSession } from '../../src/hooks/useSubSessions.js';
 
@@ -746,6 +755,272 @@ describe('attachment-preview-cache and cost-tracker component scope wiring', () 
     await waitFor(() => {
       expect(subView.container.textContent).toContain('$3.25 · wk $3.25 · mo $3.25');
     });
+  });
+
+  it('retains companion account across disconnect and mismatched WS in real SessionControls without touching primary preview, and hides preview when unresolved', async () => {
+    const sharedPath = '/tmp/same.png';
+    const primaryScope = { externalRelayOrigin: null, serverId: 'srv-a', sessionName: 'deck_cd_brain' };
+    const companionScope = { externalRelayOrigin: null, accountUserId: 'acct-srv-a', serverId: 'srv-a', sessionName: 'deck_cd_brain' };
+
+    rememberAttachmentPreview(sharedPath, new File(['primary'], 'same.png', { type: 'image/png' }), primaryScope);
+    rememberAttachmentPreview(sharedPath, new File(['companion'], 'same.png', { type: 'image/png' }), companionScope);
+    const urlPrimary = getAttachmentPreview(sharedPath, primaryScope)!;
+    const urlCompanion = getAttachmentPreview(sharedPath, companionScope)!;
+    expect(urlPrimary).not.toBe(urlCompanion);
+
+    sessionStorage.setItem(
+      'rcc_draft_attachments_srv-a:session:deck_cd_brain',
+      JSON.stringify([{ path: sharedPath, name: 'same.png', seq: 1, id: 'att-comp', serverId: 'srv-a' }]),
+    );
+
+    const activeSession: SessionInfo = {
+      name: 'deck_cd_brain',
+      project: 'cd',
+      role: 'brain',
+      agentType: 'claude-code',
+      state: 'idle',
+      projectDir: '/work/cd',
+    };
+    const quickData = {
+      data: { history: [], commands: [], phrases: [] },
+      loaded: true,
+      loading: false,
+      history: [],
+      commands: [],
+      phrases: [],
+      reload: vi.fn(),
+      recordHistory: vi.fn(),
+      addCommand: vi.fn(),
+      updateCommand: vi.fn(),
+      removeCommand: vi.fn(),
+      addPhrase: vi.fn(),
+      removePhrase: vi.fn(),
+      clearHistory: vi.fn(),
+      removeHistoryEntry: vi.fn(),
+    } as any;
+    const makeControlsWs = (sid: string, acct: string | null) => ({
+      ...makeWs(sid, null, acct),
+      sendSessionMessage: vi.fn(() => true),
+      sendSessionCommandUrgent: vi.fn(),
+      onSessionMessage: vi.fn(() => () => {}),
+      onDaemonCapabilitySnapshot: vi.fn(() => () => {}),
+      getDaemonCapabilitySnapshot: vi.fn(() => null),
+      isDaemonCapabilityStale: vi.fn(() => false),
+    } as unknown as WsClient);
+
+    const baseProps = {
+      activeSession,
+      inputRef: { current: null },
+      quickData,
+      onDiff: () => {},
+      onHistory: () => {},
+      onStopProject: () => {},
+      onRestart: () => {},
+      onRename: () => {},
+      onSettings: () => {},
+      serverId: 'srv-a',
+      externalRelayOrigin: null as string | null,
+    };
+
+    const view = render(<SessionControls {...baseProps} ws={makeControlsWs('srv-a', 'acct-srv-a')} connected={true} />);
+    await waitFor(() => {
+      expect(view.container.querySelector('.attachment-badge-main')).not.toBeNull();
+    });
+    fireEvent.click(view.container.querySelector('.attachment-badge-main')!);
+    expect(document.body.querySelector('img')?.getAttribute('src')).toBe(urlCompanion);
+
+    // Disconnect: MUST keep companion preview (NOT fall back to primary urlPrimary)
+    view.rerender(<SessionControls {...baseProps} ws={null} connected={false} />);
+    fireEvent.click(view.container.querySelector('.attachment-badge-main')!);
+    expect(document.body.querySelector('img')?.getAttribute('src')).toBe(urlCompanion);
+
+    // Non-null mismatched wrong-server WS: MUST still keep verified companion preview
+    view.rerender(<SessionControls {...baseProps} ws={makeControlsWs('srv-b', 'acct-srv-b')} connected={true} />);
+    fireEvent.click(view.container.querySelector('.attachment-badge-main')!);
+    expect(document.body.querySelector('img')?.getAttribute('src')).toBe(urlCompanion);
+
+    // Removing while mismatched forgets ONLY companion preview; primary stays untouched
+    const removeBtn = view.container.querySelector('.attachment-badge-remove') as HTMLButtonElement;
+    expect(removeBtn).not.toBeNull();
+    fireEvent.click(removeBtn);
+    await waitFor(() => {
+      expect(getAttachmentPreview(sharedPath, companionScope)).toBeUndefined();
+    });
+    expect(getAttachmentPreview(sharedPath, primaryScope)).toBe(urlPrimary);
+    view.unmount();
+
+    // Unresolved cold-start mismatched WS (no prior verified match for srv-a): MUST NOT read primary preview
+    sessionStorage.setItem(
+      'rcc_draft_attachments_srv-a:session:deck_cd_brain',
+      JSON.stringify([{ path: sharedPath, name: 'same.png', seq: 1, id: 'att-unres', serverId: 'srv-a' }]),
+    );
+    const unresolvedView = render(<SessionControls {...baseProps} ws={makeControlsWs('srv-b', 'acct-srv-b')} connected={true} />);
+    await waitFor(() => {
+      expect(unresolvedView.container.querySelector('.attachment-badge')).not.toBeNull();
+    });
+    expect(unresolvedView.container.querySelector('.attachment-badge-main')).toBeNull();
+    expect(document.body.querySelector('img')).toBeNull();
+    unresolvedView.unmount();
+
+    // Auth epoch change invalidates sticky companion slot so old companion account never leaks across accounts
+    const stickyRef: { current: StickyTargetAccountEntry | null } = { current: null };
+    const keyA = buildTargetAccountKey(null, 'srv-a', 'deck_cd_brain');
+    expect(resolveStickyTargetAccountUserId(stickyRef, { targetKey: keyA, ws: makeControlsWs('srv-a', 'acct-srv-a'), matchedWs: makeControlsWs('srv-a', 'acct-srv-a') })).toEqual({
+      accountUserId: 'acct-srv-a',
+      resolved: true,
+    });
+    configureExpectedUserId('user-c');
+    expect(resolveStickyTargetAccountUserId(stickyRef, { targetKey: keyA, ws: null, matchedWs: null })).toEqual({
+      accountUserId: undefined,
+      resolved: true,
+    });
+    expect(stickyRef.current).toBeNull();
+    // Cleanup helper reference sanity
+    forgetAttachmentPreview(sharedPath, undefined, primaryScope);
+  });
+
+  it('keeps companion cost display on non-null mismatched WS, hides cost when identity is unresolved, and never double-counts equal cumulative totals across A->B->A or eventId changes', async () => {
+    const baseSession: SessionInfo = {
+      name: 'deck_cd_brain',
+      project: 'cd',
+      role: 'brain',
+      agentType: 'claude-code',
+      state: 'idle',
+    };
+    const paneCommon = {
+      externalRelayOrigin: null as string | null,
+      session: baseSession,
+      sessions: [baseSession],
+      subSessions: [],
+      isActive: true,
+      viewMode: 'chat' as const,
+      quickData: {} as any,
+      onFitFn: () => {},
+      onScrollBottomFn: () => {},
+      onFocusFn: () => {},
+      onChatScrollFn: () => {},
+      onInputRef: () => {},
+      onDiff: () => {},
+      onHistory: () => {},
+      onStopProject: () => {},
+      onRestart: () => {},
+      onRename: () => {},
+      onSettings: () => {},
+    };
+
+    // Pre-seed primary srv-a ($1.50) and companion user-b srv-a ($2.25)
+    recordCost('deck_cd_brain', 1.5, { serverId: 'srv-a', externalRelayOrigin: null });
+    mockTimelineEvents.set('primary|srv-a|deck_cd_brain', [makeCostEvent('c-comp-x', 2.25)]);
+
+    const compPane = render(<SessionPane {...paneCommon} serverId="srv-a" ws={makeWs('srv-a', null, 'user-b')} connected={true} />);
+    await waitFor(() => {
+      expect(getSessionCost('deck_cd_brain', { serverId: 'srv-a', externalRelayOrigin: null, accountUserId: 'user-b' })).toBe(2.25);
+    });
+    compPane.rerender(<SessionPane {...paneCommon} serverId="srv-a" ws={makeWs('srv-a', null, 'user-b')} connected={true} session={{ ...baseSession, state: 'running' }} />);
+    await waitFor(() => {
+      expect(compPane.container.textContent).toContain('$2.25 · wk $2.25 · mo $2.25');
+    });
+
+    // Switch ONLY ws to non-null wrong-server ws(srv-b): MUST keep $2.25 and MUST NOT show primary $1.50
+    compPane.rerender(<SessionPane {...paneCommon} serverId="srv-a" ws={makeWs('srv-b', null, 'acct-srv-b')} connected={true} session={{ ...baseSession, state: 'idle' }} />);
+    await act(async () => { await Promise.resolve(); });
+    expect(compPane.container.textContent).toContain('$2.25 · wk $2.25 · mo $2.25');
+    expect(compPane.container.textContent).not.toContain('$1.50');
+    expect(getWeeklyCost({ serverId: 'srv-a', externalRelayOrigin: null })).toBeCloseTo(1.5, 6);
+    expect(getWeeklyCost({ serverId: 'srv-a', externalRelayOrigin: null, accountUserId: 'user-b' })).toBeCloseTo(2.25, 6);
+    expect(getWeeklyCost({ serverId: 'srv-b', externalRelayOrigin: null, accountUserId: 'acct-srv-b' })).toBe(0);
+    compPane.unmount();
+
+    // Cold-start mismatched WS (never verified srv-a): MUST hide cost rather than displaying primary $1.50
+    const unresPane = render(<SessionPane {...paneCommon} serverId="srv-a" ws={makeWs('srv-b', null, 'acct-srv-b')} connected={true} />);
+    await act(async () => { await Promise.resolve(); });
+    expect(unresPane.container.querySelector('.session-usage-cost')).toBeNull();
+    expect(unresPane.container.textContent).not.toContain('$1.50');
+    unresPane.unmount();
+
+    // SubSessionWindow companion mismatch check
+    const sub: SubSession = {
+      id: 'sub-comp-mismatch',
+      serverId: 'srv-a',
+      sessionName: 'deck_cd_brain',
+      type: 'claude-code',
+      runtimeType: 'process',
+      label: 'Sub Comp',
+      state: 'idle',
+      createdAt: 1,
+      updatedAt: 1,
+    } as SubSession;
+    const subBaseProps = {
+      sub,
+      connected: true,
+      active: true,
+      visible: true,
+      serverId: 'srv-a',
+      externalRelayOrigin: null as string | null,
+      onClose: () => {},
+      onMinimize: () => {},
+      onViewModeChange: () => {},
+      onDiff: () => {},
+      onHistory: () => {},
+      onRestart: () => {},
+      onRename: () => {},
+      onSettings: () => {},
+      onFocus: () => {},
+      onChatScrollFn: () => {},
+      onInputRef: () => {},
+      sessions: [baseSession],
+      subSessions: [sub],
+    };
+    const subView = render(<SubSessionWindow {...subBaseProps} ws={makeWs('srv-a', null, 'user-b')} />);
+    await waitFor(() => {
+      expect(subView.container.textContent).toContain('$2.25 · wk $2.25 · mo $2.25');
+    });
+    subView.rerender(<SubSessionWindow {...subBaseProps} ws={makeWs('srv-b', null, 'acct-srv-b')} />);
+    await act(async () => { await Promise.resolve(); });
+    expect(subView.container.textContent).toContain('$2.25 · wk $2.25 · mo $2.25');
+    expect(subView.container.textContent).not.toContain('$1.50');
+    subView.unmount();
+
+    // A -> B -> A equal cumulative replay, new eventId equal replay, cumulative growth, and new-run drop
+    clearCostTracker();
+    mockTimelineEvents.set('primary|srv-a|deck_cd_brain', [makeCostEvent('c-primary-1', 1.5, 1000)]);
+    mockTimelineEvents.set('primary|srv-b|deck_cd_brain', [makeCostEvent('c-b-1', 6.0, 1001)]);
+
+    const switchPane = render(<SessionPane {...paneCommon} serverId="srv-a" ws={makeWs('srv-a', null, null)} connected={true} />);
+    await waitFor(() => {
+      expect(getWeeklyCost({ serverId: 'srv-a', externalRelayOrigin: null })).toBeCloseTo(1.5, 6);
+    });
+    switchPane.rerender(<SessionPane {...paneCommon} serverId="srv-b" ws={makeWs('srv-b', null, null)} connected={true} />);
+    await waitFor(() => {
+      expect(getWeeklyCost({ serverId: 'srv-b', externalRelayOrigin: null })).toBeCloseTo(6.0, 6);
+      expect(getWeeklyCost({ serverId: 'srv-a', externalRelayOrigin: null })).toBeCloseTo(1.5, 6);
+    });
+    switchPane.rerender(<SessionPane {...paneCommon} serverId="srv-a" ws={makeWs('srv-a', null, null)} connected={true} />);
+    await waitFor(() => {
+      expect(switchPane.container.textContent).toContain('$1.50 · wk $1.50 · mo $1.50');
+    });
+    expect(getWeeklyCost({ serverId: 'srv-a', externalRelayOrigin: null })).toBeCloseTo(1.5, 6);
+    expect(getMonthlyCost({ serverId: 'srv-a', externalRelayOrigin: null })).toBeCloseTo(1.5, 6);
+
+    // Same cumulative $1.50 with a DIFFERENT eventId MUST still add zero delta
+    mockTimelineEvents.set('primary|srv-a|deck_cd_brain', [makeCostEvent('c-primary-2', 1.5, 1002)]);
+    switchPane.rerender(<SessionPane {...paneCommon} serverId="srv-a" ws={makeWs('srv-a', null, null)} connected={true} session={{ ...baseSession, state: 'running' }} />);
+    await act(async () => { await Promise.resolve(); });
+    expect(getWeeklyCost({ serverId: 'srv-a', externalRelayOrigin: null })).toBeCloseTo(1.5, 6);
+    expect(getMonthlyCost({ serverId: 'srv-a', externalRelayOrigin: null })).toBeCloseTo(1.5, 6);
+
+    // Cumulative growth ($1.50 -> $2.25) adds ONLY the $0.75 delta
+    mockTimelineEvents.set('primary|srv-a|deck_cd_brain', [makeCostEvent('c-primary-3', 2.25, 1003)]);
+    switchPane.rerender(<SessionPane {...paneCommon} serverId="srv-a" ws={makeWs('srv-a', null, null)} connected={true} session={{ ...baseSession, state: 'idle' }} />);
+    await waitFor(() => {
+      expect(getWeeklyCost({ serverId: 'srv-a', externalRelayOrigin: null })).toBeCloseTo(2.25, 6);
+      expect(getMonthlyCost({ serverId: 'srv-a', externalRelayOrigin: null })).toBeCloseTo(2.25, 6);
+    });
+
+    // Genuine new run drop ($2.25 -> $0.40) still records the new run's $0.40
+    recordCost('deck_cd_brain', 0.4, { serverId: 'srv-a', externalRelayOrigin: null });
+    expect(getWeeklyCost({ serverId: 'srv-a', externalRelayOrigin: null })).toBeCloseTo(2.65, 6);
+    expect(getMonthlyCost({ serverId: 'srv-a', externalRelayOrigin: null })).toBeCloseTo(2.65, 6);
   });
 
   it('records and displays isolated costs in SessionPane and SubSessionWindow even when ws is disconnected on external relay', async () => {

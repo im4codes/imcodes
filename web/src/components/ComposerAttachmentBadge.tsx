@@ -38,6 +38,8 @@ export interface ComposerAttachmentBadgeProps {
   previewSessionName?: string | null;
   externalRelayOrigin?: string | null;
   accountUserId?: string | null;
+  /** True when the target account cannot be verified yet (e.g. mismatched WS with no prior match). */
+  previewDisabled?: boolean;
   removing: boolean;
   onRemove(): void;
 }
@@ -48,7 +50,7 @@ export interface ComposerAttachmentBadgeProps {
  * chips can be told apart.
  */
 export function ComposerAttachmentBadge({
-  seq, name, path, attachmentId, serverId, sessionName, previewSessionName, externalRelayOrigin, accountUserId, removing, onRemove,
+  seq, name, path, attachmentId, serverId, sessionName, previewSessionName, externalRelayOrigin, accountUserId, previewDisabled = false, removing, onRemove,
 }: ComposerAttachmentBadgeProps) {
   const { t } = useTranslation();
   const previewScope: AttachmentPreviewScope = {
@@ -57,11 +59,11 @@ export function ComposerAttachmentBadge({
     serverId: serverId ?? null,
     sessionName: (previewSessionName ?? sessionName) ?? null,
   };
-  const targetIdentityKey = getAttachmentPreviewScopeKey(path, previewScope);
+  const targetIdentityKey = `${previewDisabled ? '__unresolved__\0' : ''}${getAttachmentPreviewScopeKey(path, previewScope)}`;
   // Keep the user-facing name untouched, but use the shared cross-platform
   // basename when deciding whether a restored upload is previewable.
   const storageName = sanitizeUploadFilename(name);
-  const isImage = isPreviewableImageName(name) || isPreviewableImageName(storageName) || isPreviewableImageName(path);
+  const isImage = !previewDisabled && (isPreviewableImageName(name) || isPreviewableImageName(storageName) || isPreviewableImageName(path));
   const badgeRef = useRef<HTMLSpanElement | null>(null);
   const hoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const requestEpochRef = useRef(0);

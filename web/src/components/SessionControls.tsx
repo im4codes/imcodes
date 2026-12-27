@@ -240,7 +240,7 @@ import { doesWsMatchTarget } from '../ws-target-guard.js';
 import { SHARE_CANCEL_FAILED_EVENT, notifyShareCancelFailure, shareCancelFailureFromHttpError, trackShareCancelCommand } from '../share-cancel-feedback.js';
 import { ComposerAttachmentBadge } from './ComposerAttachmentBadge.js';
 import { forgetAttachmentPreview, getAttachmentPreviewScopeKey, rememberAttachmentPreview } from '../attachment-preview-cache.js';
-import { resolveWsCacheAccountUserId } from '../stores/auth-scope.js';
+import { buildTargetAccountKey, resolveStickyTargetAccountUserId, type StickyTargetAccountEntry } from '../stores/auth-scope.js';
 import { safeSessionStorageGetItem, safeSessionStorageRemoveItem, safeSessionStorageSetItem } from '../local-storage-quota.js';
 import { attachmentDownloadId } from '../attachment-refs.js';
 import { formatTransferBytes, formatTransferDuration } from '../util/transfer-format.js';
@@ -5813,7 +5813,16 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const matchedExternalRelayOrigin = normalizedPropRelayOrigin !== undefined
     ? normalizedPropRelayOrigin
     : (matchedWs ? normalizeRelayOrigin(matchedWs.getExternalRelayOrigin?.() ?? null) : null);
-  const attachmentPreviewAccountUserId = resolveWsCacheAccountUserId(matchedWs);
+  const attachmentPreviewTargetKey = buildTargetAccountKey(matchedExternalRelayOrigin, serverId, activeSession?.name);
+  const lastMatchedAttachmentAccountRef = useRef<StickyTargetAccountEntry | null>(null);
+  const {
+    accountUserId: attachmentPreviewAccountUserId,
+    resolved: attachmentPreviewAccountResolved,
+  } = resolveStickyTargetAccountUserId(lastMatchedAttachmentAccountRef, {
+    targetKey: attachmentPreviewTargetKey,
+    ws,
+    matchedWs,
+  });
   const composerDraftScope = buildComposerDraftScope(activeSession, subSessionId, serverId, matchedExternalRelayOrigin);
   composerDraftScopeRef.current = composerDraftScope;
   const composerPasteServerIdRef = useRef<string | null>(null);
@@ -14442,6 +14451,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     const uploadSessionName = activeSession?.name || undefined;
     const uploadExternalRelayOrigin = matchedExternalRelayOrigin;
     const uploadAccountUserId = attachmentPreviewAccountUserId;
+    const uploadAccountResolved = attachmentPreviewAccountResolved;
     const prepared = entries.map((entry) => {
       const now = Date.now();
       const id = createComposerUploadId();
@@ -14586,12 +14596,14 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           ...(result.attachment.id ? { id: result.attachment.id } : {}),
           ...(result.attachment.serverId ? { serverId: result.attachment.serverId } : { serverId }),
         };
-        rememberAttachmentPreview(daemonPath, effectiveFile, {
-          externalRelayOrigin: uploadExternalRelayOrigin,
-          ...(uploadAccountUserId !== undefined ? { accountUserId: uploadAccountUserId } : {}),
-          serverId: attachment.serverId || serverId,
-          sessionName: uploadSessionName ?? null,
-        });
+        if (uploadAccountResolved) {
+          rememberAttachmentPreview(daemonPath, effectiveFile, {
+            externalRelayOrigin: uploadExternalRelayOrigin,
+            ...(uploadAccountUserId !== undefined ? { accountUserId: uploadAccountUserId } : {}),
+            serverId: attachment.serverId || serverId,
+            sessionName: uploadSessionName ?? null,
+          });
+        }
         completedAttachments.set(uploadItem.id, attachment);
         const orderedCompleted = prepared
           .map((preparedEntry) => completedAttachments.get(preparedEntry.item.id))
@@ -14705,7 +14717,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       composerUploadClientIds.delete(id);
     }
     return successfulAttachments.length > 0;
-  }, [activeSession?.name, activeSessionIncognito, attachmentDraftKey, attachmentPreviewAccountUserId, composerUploadKey, matchedExternalRelayOrigin, serverId, t, ws]);
+  }, [activeSession?.name, activeSessionIncognito, attachmentDraftKey, attachmentPreviewAccountResolved, attachmentPreviewAccountUserId, composerUploadKey, matchedExternalRelayOrigin, serverId, t, ws]);
 
   const uploadAttachmentFiles = useCallback(async (
     files: readonly File[],
@@ -14905,12 +14917,14 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         }
       }
       setAttachments((current) => renumberAttachments(current.filter((entry) => entry !== attachment)));
-      forgetAttachmentPreview(attachment.path, undefined, {
-        externalRelayOrigin: matchedExternalRelayOrigin,
-        ...(attachmentPreviewAccountUserId !== undefined ? { accountUserId: attachmentPreviewAccountUserId } : {}),
-        serverId: attachment.serverId || serverId || null,
-        sessionName: activeSession?.name ?? null,
-      });
+      if (attachmentPreviewAccountResolved) {
+        forgetAttachmentPreview(attachment.path, undefined, {
+          externalRelayOrigin: matchedExternalRelayOrigin,
+          ...(attachmentPreviewAccountUserId !== undefined ? { accountUserId: attachmentPreviewAccountUserId } : {}),
+          serverId: attachment.serverId || serverId || null,
+          sessionName: activeSession?.name ?? null,
+        });
+      }
     } catch (error) {
       console.error('[upload] delete failed:', error);
       updateComposerUploadSnapshot(composerUploadKey, { error: t('upload.delete_failed') });
@@ -14922,7 +14936,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         return next;
       });
     }
-  }, [activeSession?.name, attachmentPreviewAccountUserId, closeQuickSuggestions, composerUploadKey, deletingAttachmentKeys, isShareScopedSession, matchedExternalRelayOrigin, serverId, t]);
+  }, [activeSession?.name, attachmentPreviewAccountResolved, attachmentPreviewAccountUserId, closeQuickSuggestions, composerUploadKey, deletingAttachmentKeys, isShareScopedSession, matchedExternalRelayOrigin, serverId, t]);
 
   // Voice notepad, after review. A short transcript is one ordinary message
   // through the same send path as dictation. A long one is uploaded as a
@@ -18427,12 +18441,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           <div class={`attachment-badges attachment-badges-list${shouldCollapse && attachmentsExpanded ? ' is-expanded' : ''}`}>
             {visibleAttachments.map((a) => {
               const badgeServerId = a.serverId || serverId;
-              const badgePreviewKey = getAttachmentPreviewScopeKey(a.path, {
+              const badgePreviewKey = `${attachmentPreviewAccountResolved ? '' : '__unresolved__\0'}${getAttachmentPreviewScopeKey(a.path, {
                 ...(matchedExternalRelayOrigin !== undefined ? { externalRelayOrigin: matchedExternalRelayOrigin } : {}),
                 ...(attachmentPreviewAccountUserId !== undefined ? { accountUserId: attachmentPreviewAccountUserId } : {}),
                 serverId: badgeServerId ?? null,
                 sessionName: activeSession?.name ?? null,
-              });
+              })}`;
               return (
               <ComposerAttachmentBadge
                 key={badgePreviewKey}
@@ -18445,6 +18459,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 {...(activeSession?.name ? { previewSessionName: activeSession.name } : {})}
                 {...(matchedExternalRelayOrigin !== undefined ? { externalRelayOrigin: matchedExternalRelayOrigin } : {})}
                 {...(attachmentPreviewAccountUserId !== undefined ? { accountUserId: attachmentPreviewAccountUserId } : {})}
+                {...(!attachmentPreviewAccountResolved ? { previewDisabled: true } : {})}
                 removing={deletingAttachmentKeys.has(a.id ?? a.path)}
                 onRemove={() => { void handleRemoveAttachment(a); }}
               />
