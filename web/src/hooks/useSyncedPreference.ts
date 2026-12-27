@@ -24,9 +24,7 @@ function readLocal<T>(storageKey: string): SyncedPreferencePayload<T> | null {
 function writeLocal<T>(storageKey: string, payload: SyncedPreferencePayload<T>, ownerScopeKey: string | null): boolean {
   if (ownerScopeKey) {
     try {
-      const existing = localStorage.getItem(SYNCED_PREF_OWNER_STORAGE_KEY);
-      if (existing && existing !== ownerScopeKey) return false;
-      if (!existing) localStorage.setItem(SYNCED_PREF_OWNER_STORAGE_KEY, ownerScopeKey);
+      if (localStorage.getItem(SYNCED_PREF_OWNER_STORAGE_KEY) !== ownerScopeKey) return false;
     } catch {
       return false;
     }
@@ -127,8 +125,7 @@ function claimSyncedPrefOwnerOnce(authEpoch: number, ownerScopeKey: string | nul
 function doesDiskOwnerMatch(ownerScopeKey: string | null): boolean {
   if (!ownerScopeKey) return true;
   try {
-    const existing = localStorage.getItem(SYNCED_PREF_OWNER_STORAGE_KEY);
-    return !existing || existing === ownerScopeKey;
+    return localStorage.getItem(SYNCED_PREF_OWNER_STORAGE_KEY) === ownerScopeKey;
   } catch {
     return false;
   }
@@ -331,7 +328,7 @@ export function useSyncedPreference<T>(
     const visible = () => { if (document.visibilityState === 'visible') wake(); };
     const storage = (event: StorageEvent) => {
       if (event.storageArea !== null && event.storageArea !== localStorage) return;
-      if (event.key === SYNCED_PREF_OWNER_STORAGE_KEY) {
+      if (event.key === null || event.key === SYNCED_PREF_OWNER_STORAGE_KEY) {
         if (ownerScopeKey && !doesDiskOwnerMatch(ownerScopeKey)) cancelInstance();
         return;
       }

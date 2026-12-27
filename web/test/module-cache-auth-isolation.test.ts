@@ -1433,4 +1433,104 @@ describe('module-level cache & singleton cross-account / cross-relay isolation',
     expect(saveSpy).not.toHaveBeenCalled();
     view.unmount();
   });
+
+  it('STG-P0-2: cross-tab logout removing owner cancels late GET, old setter, debounced save, focus, and same-epoch remount without re-stamping', async () => {
+    const ownerA = `${encodeURIComponent('https://relay-1.example.test')}|user-a`;
+    const tabKey = `${SYNCED_PREF_STORAGE_PREFIX}tab_order`;
+
+    // 1. First-time unowned migration still preserves existing cache and stamps owner once.
+    configureExpectedUserId(null);
+    localStorage.setItem(tabKey, JSON.stringify({ v: ['migrated-a'], t: 10 }));
+    vi.spyOn(api, 'getUserPref').mockRejectedValueOnce(new Error('offline'));
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    configureExpectedUserId('user-a');
+    let migratedTabs: string[] = [];
+    function MigrateProbe() {
+      [migratedTabs] = useSyncedPreference<string[]>('tab_order', [], 0);
+      return null;
+    }
+    const migrateView = render(h(MigrateProbe, {}));
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    expect(migratedTabs).toEqual(['migrated-a']);
+    expect(localStorage.getItem(SYNCED_PREF_OWNER_STORAGE_KEY)).toBe(ownerA);
+    migrateView.unmount();
+
+    // 2. Active Account A has a hanging GET; another tab logs out (deletes rcc_sync_* including owner).
+    let resolveLateGet!: (val: string | null) => void;
+    let capturedSignal: AbortSignal | undefined;
+    const getSpy = vi.spyOn(api, 'getUserPref').mockImplementation((_k: string, opts?: { signal?: AbortSignal }) => {
+      capturedSignal = opts?.signal;
+      return new Promise((resolve) => { resolveLateGet = resolve; });
+    });
+    const saveSpy = vi.spyOn(api, 'saveUserPref').mockResolvedValue(undefined);
+
+    vi.useFakeTimers();
+    let setTabs!: (v: string[]) => void;
+    let tabs: string[] = [];
+    function ActiveProbe() {
+      [tabs, setTabs] = useSyncedPreference<string[]>('tab_order', [], 200);
+      return null;
+    }
+    const view = render(h(ActiveProbe, {}));
+    const oldSetter = setTabs;
+
+    // Schedule a debounced save before cross-tab logout happens.
+    act(() => { oldSetter(['a-pending']); });
+    expect(localStorage.getItem(tabKey)).toContain('a-pending');
+
+    // Simulate another tab running handleLogout() synchronous sweep before /api/auth/logout returns.
+    localStorage.removeItem(tabKey);
+    localStorage.removeItem(SYNCED_PREF_OWNER_STORAGE_KEY);
+    await act(async () => {
+      window.dispatchEvent(new StorageEvent('storage', {
+        key: SYNCED_PREF_OWNER_STORAGE_KEY,
+        oldValue: ownerA,
+        newValue: null,
+      }));
+    });
+    expect(capturedSignal?.aborted).toBe(true);
+
+    // Late GET, old setter, timer flush, and focus must all refuse to write or re-stamp owner.
+    await act(async () => {
+      resolveLateGet(JSON.stringify({ v: ['a-only'], t: 500 }));
+      oldSetter(['a-late']);
+      window.dispatchEvent(new Event('focus'));
+      await vi.advanceTimersByTimeAsync(500);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(localStorage.getItem(SYNCED_PREF_OWNER_STORAGE_KEY)).toBeNull();
+    expect(localStorage.getItem(tabKey)).toBeNull();
+    expect(saveSpy).not.toHaveBeenCalled();
+    expect(tabs).toEqual(['a-pending']); // stale unmount/state never updated with a-only/a-late
+    view.unmount();
+
+    // Same-epoch remount after cross-tab owner deletion must not re-stamp or call GET/PUT.
+    getSpy.mockClear();
+    saveSpy.mockClear();
+    const remount = render(h(ActiveProbe, {}));
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    expect(localStorage.getItem(SYNCED_PREF_OWNER_STORAGE_KEY)).toBeNull();
+    expect(localStorage.getItem(tabKey)).toBeNull();
+    expect(getSpy).not.toHaveBeenCalled();
+    expect(saveSpy).not.toHaveBeenCalled();
+    remount.unmount();
+
+    // Also verify storage clear event (event.key === null) cancels active instance.
+    configureExpectedUserId(null);
+    configureExpectedUserId('user-a');
+    let clearSignal: AbortSignal | undefined;
+    getSpy.mockImplementationOnce((_k: string, opts?: { signal?: AbortSignal }) => {
+      clearSignal = opts?.signal;
+      return new Promise(() => undefined);
+    });
+    const clearView = render(h(ActiveProbe, {}));
+    localStorage.clear();
+    await act(async () => {
+      window.dispatchEvent(new StorageEvent('storage', { key: null }));
+    });
+    expect(clearSignal?.aborted).toBe(true);
+    clearView.unmount();
+    vi.useRealTimers();
+  });
 });
