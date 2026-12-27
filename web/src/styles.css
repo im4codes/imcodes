@@ -27869,6 +27869,21 @@ button.quick-agent-delegation-preset.active {
 .layout-mobile-expanded .supervision-task-console.is-mobile { left: auto; right: 0; width: min(440px, 48vw); border-left: 1px solid var(--chrome-line); box-shadow: -12px 0 34px rgba(0, 0, 0, 0.36); }
 .layout-mobile-expanded:has(.supervision-task-console.is-mobile) > .main { margin-right: min(440px, 48vw); min-width: 0; }
 .supervision-task-console.is-mobile .supervision-task-console-body { padding-bottom: max(14px, env(safe-area-inset-bottom, 0px)); }
+/* Inside [data-testid="desktop-workspace-bounds"], CSS containment traps
+   position: fixed descendants to the workspace box below .layout safe areas,
+   .mobile-server-bar, and .tab-bar; avoid doubling safe-area insets or sizing
+   by full-viewport --vvh/--imcodes-ui-vw. */
+[data-testid="desktop-workspace-bounds"] .supervision-task-console.is-mobile {
+  height: 100%;
+  max-height: 100%;
+  padding-top: 0;
+  padding-bottom: 0;
+  padding-left: 0;
+  padding-right: 0;
+}
+.layout:not(.layout-mobile-expanded) [data-testid="desktop-workspace-bounds"] .supervision-task-console.is-mobile {
+  width: 100%;
+}
 
 @media (horizontal-viewport-segments: 2) {
   .session-usage-backdrop {
@@ -28750,6 +28765,25 @@ button.quick-agent-delegation-preset.active {
 }
 .task-pair-status-panel.is-mobile.is-fullscreen:not(.is-collapsed) .task-pair-status-rows {
   padding: 4px max(10px, env(safe-area-inset-right, 0px)) max(16px, env(safe-area-inset-bottom, 0px)) max(10px, env(safe-area-inset-left, 0px));
+}
+/* Inside [data-testid="desktop-workspace-bounds"], contain: layout style paint
+   makes that box the containing/clipping block for position: fixed children.
+   .layout already applies top/left/right safe areas and sits above the server
+   and tab bars, so fill 100% of the workspace box without doubling insets. */
+[data-testid="desktop-workspace-bounds"] .task-pair-status-panel.is-mobile.is-fullscreen:not(.is-collapsed),
+[data-testid="desktop-workspace-bounds"] .chat-titlebar > .task-pair-status-panel.is-mobile.is-fullscreen:not(.is-collapsed),
+[data-testid="desktop-workspace-bounds"] .chat-main > .task-pair-status-panel.is-mobile.is-fullscreen:not(.is-collapsed) {
+  width: 100%;
+  height: 100%;
+  max-height: 100%;
+  padding-top: 0;
+  padding-bottom: 0;
+}
+[data-testid="desktop-workspace-bounds"] .task-pair-status-panel.is-mobile.is-fullscreen:not(.is-collapsed) > .task-pair-status-toggle {
+  padding: 10px 12px;
+}
+[data-testid="desktop-workspace-bounds"] .task-pair-status-panel.is-mobile.is-fullscreen:not(.is-collapsed) .task-pair-status-rows {
+  padding: 4px 10px max(16px, env(safe-area-inset-bottom, 0px)) 10px;
 }
 /* Expanded foldable / tablet mobile main-chat task panel docks side-by-side on
    the right of .chat-main instead of covering the viewport fullscreen, and
