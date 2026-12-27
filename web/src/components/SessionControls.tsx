@@ -10312,6 +10312,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         serverId?: string | null;
         externalRelayOrigin?: string | null;
         accountUserId?: string | null;
+        shareTargetKey?: string | null;
       }>).detail;
       if (!detail || !detail.serverId || detail.serverId !== serverId) return;
       if (detail.externalRelayOrigin === undefined || (detail.externalRelayOrigin ?? null) !== (matchedExternalRelayOrigin ?? null)) return;
@@ -10319,11 +10320,17 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         ? null
         : (ws?.getExplicitAccountUserId?.() ?? (typeof getFileRelayUser() === 'string' ? getFileRelayUser() : null));
       if (detail.accountUserId === undefined || (detail.accountUserId ?? null) !== (expectedAccountUserId ?? null)) return;
+      if (activeSession?.sharedState && detail.shareTargetKey === undefined) return;
+      if (detail.shareTargetKey !== undefined) {
+        const currentShareKind = activeSession?.sharedState?.targetKind ?? null;
+        if (currentShareKind === null && detail.shareTargetKey !== null) return;
+        if (currentShareKind !== null && detail.shareTargetKey === null) return;
+      }
       if (detail.session && detail.session === activeSession?.name) setStopRequested(false);
     };
     window.addEventListener(SHARE_CANCEL_FAILED_EVENT, onRefused);
     return () => window.removeEventListener(SHARE_CANCEL_FAILED_EVENT, onRefused);
-  }, [activeSession?.name, matchedExternalRelayOrigin, serverId, ws]);
+  }, [activeSession?.name, activeSession?.sharedState, matchedExternalRelayOrigin, serverId, ws]);
 
   const handleStopPress = useCallback((options?: { haptic?: boolean }) => {
     const now = Date.now();

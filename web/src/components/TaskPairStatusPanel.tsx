@@ -1,4 +1,6 @@
 import { TaskPairDecisionPanel } from './TaskPairDecisionPanel.js';
+import { getShareCancelActiveContext } from '../share-cancel-feedback.js';
+import { getCurrentAuthUserId } from '../stores/auth-scope.js';
 import type { SupervisionConsolePairInfo } from '@shared/supervision-task-console.js';
 import { readPairScheduling, TASK_PAIR_WAIT_KINDS, type TaskPairScheduling } from '@shared/task-pair-suspension.js';
 import { taskPairDisplayTitle, taskPairResolveDisplaySessionLabel, collectTaskPairTitlesFromSnapshot, formatTaskPairDependencyTasks } from '@shared/task-pair-display.js';
@@ -1102,11 +1104,14 @@ export function TaskPairStatusPanel({
     const compactModel = resolveCompactModel(resolvedModel);
     return <button type="button" class="task-pair-status-session" data-session-name={id} onClick={() => {
       if (isFullscreen) persistCollapsed(true);
+      const activeScope = getShareCancelActiveContext();
       window.dispatchEvent(new CustomEvent('deck:navigate', {
         detail: {
           ...(serverId ? { serverId } : {}),
           session: id,
           preferWorkspaceAggregate: true,
+          externalRelayOrigin: activeScope?.externalRelayOrigin ?? null,
+          accountUserId: activeScope?.externalRelayOrigin ? null : (activeScope?.accountUserId ?? getCurrentAuthUserId()),
         },
       }));
     }}>
@@ -1264,6 +1269,7 @@ export function TaskPairStatusPanel({
                   aria-label={splitLabel}
                   onClick={(e) => {
                     e.stopPropagation();
+                    const activeScope = getShareCancelActiveContext();
                     window.dispatchEvent(new CustomEvent('deck:pair-split', {
                       detail: {
                         taskId: taskIdStr,
@@ -1271,6 +1277,9 @@ export function TaskPairStatusPanel({
                         executor: payload.executor,
                         auditor: payload.auditor,
                         action: 'open',
+                        ...(serverId ? { serverId } : {}),
+                        externalRelayOrigin: activeScope?.externalRelayOrigin ?? null,
+                        accountUserId: activeScope?.externalRelayOrigin ? null : (activeScope?.accountUserId ?? getCurrentAuthUserId()),
                       },
                     }));
                   }}

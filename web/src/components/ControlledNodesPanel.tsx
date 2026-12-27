@@ -1,4 +1,5 @@
 import { ConfirmButton } from './ConfirmButton.js';
+import { getCurrentAuthUserId } from '../stores/auth-scope.js';
 import { MachineGroupTabs } from './MachineGroupTabs.js';
 import { createPortal } from 'preact/compat';
 import {
@@ -718,9 +719,16 @@ export function ControlledNodesPanel({
       if (!detail || typeof detail.serverId !== 'string' || typeof detail.attemptId !== 'string'
         || typeof detail.phase !== 'string' || typeof detail.recordedAt !== 'number') return;
       if (!['started', 'deferred', 'succeeded', 'failed'].includes(detail.phase)) return;
-      // Ignore refresh statuses emitted by an external relay socket so colliding
-      // serverIds cannot overwrite primary controlled-node rows.
+      // Ignore refresh statuses emitted by an external relay socket or another account
+      // so colliding serverIds cannot overwrite primary controlled-node rows.
       if (typeof detail.externalRelayOrigin === 'string' && detail.externalRelayOrigin.trim()) return;
+      const currentAccountUserId = getCurrentAuthUserId();
+      if (detail.accountUserId !== undefined) {
+        const incomingAccount = typeof detail.accountUserId === 'string' && detail.accountUserId.trim()
+          ? detail.accountUserId.trim()
+          : null;
+        if (currentAccountUserId && incomingAccount !== currentAccountUserId) return;
+      }
       const serverId = detail.serverId;
       const attemptId = detail.attemptId;
       const recordedAt = detail.recordedAt;

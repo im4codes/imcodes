@@ -931,7 +931,7 @@ import {
 import { setServerLatencyMs } from './server-latency-store.js';
 import { useStableCallback } from './hooks/useStableCallback.js';
 import { MSG_DAEMON_ONLINE, MSG_DAEMON_OFFLINE, MSG_COMMAND_FAILED } from '@shared/ack-protocol.js';
-import { SHARE_CANCEL_FAILED_EVENT, doesShareCancelFailureMatchScope, notifyShareCancelFailure, setShareCancelActiveContextGetter, shareCancelFailureReasonKey, takeTrackedShareCancel, type ShareCancelFailure } from './share-cancel-feedback.js';
+import { SHARE_CANCEL_FAILED_EVENT, doesShareCancelFailureMatchScope, notifyShareCancelFailure, setShareCancelActiveContextGetter, shareCancelFailureReasonKey, takeTrackedShareCancelScope, type ShareCancelFailure } from './share-cancel-feedback.js';
 import {
   REMOTE_DESKTOP_LOCAL_MANAGEMENT,
   REMOTE_DESKTOP_LOCAL_WEB_ACTION,
@@ -1287,17 +1287,59 @@ function buildScopedTargetKey(
   });
 }
 
+const LEGACY_SESSION_PREF_OWNER_STORAGE_KEY = 'rcc_legacy_session_pref_owner_v1';
+
+interface LegacySessionPrefOwner {
+  serverId: string | null;
+  accountUserId: string | null;
+}
+
+function readOrFreezeLegacySessionPrefOwner(fallbackServerId: string | null, fallbackAccountUserId: string | null): LegacySessionPrefOwner {
+  try {
+    const existingRaw = localStorage.getItem(LEGACY_SESSION_PREF_OWNER_STORAGE_KEY);
+    if (existingRaw) {
+      const parsed = JSON.parse(existingRaw) as { serverId?: unknown; accountUserId?: unknown };
+      return {
+        serverId: typeof parsed.serverId === 'string' && parsed.serverId.trim() ? parsed.serverId.trim() : null,
+        accountUserId: typeof parsed.accountUserId === 'string' && parsed.accountUserId.trim() ? parsed.accountUserId.trim() : null,
+      };
+    }
+    const hasLegacy = Boolean(
+      localStorage.getItem('rcc_tab_pinned')
+      || localStorage.getItem('rcc_tab_order')
+      || localStorage.getItem('rcc_viewModes'),
+    );
+    if (hasLegacy && fallbackServerId) {
+      const owner: LegacySessionPrefOwner = {
+        serverId: fallbackServerId,
+        accountUserId: fallbackAccountUserId,
+      };
+      localStorage.setItem(LEGACY_SESSION_PREF_OWNER_STORAGE_KEY, JSON.stringify(owner));
+      return owner;
+    }
+  } catch { /* ignore storage errors */ }
+  return { serverId: null, accountUserId: null };
+}
+
 function canUseLegacyBareSessionPref(
   serverId: string | null | undefined,
   relayOrigin: string | null | undefined,
   legacyServerId: string | null | undefined,
+  accountUserId?: string | null,
+  legacyAccountUserId?: string | null,
 ): boolean {
   if (relayOrigin) return false;
   if (!serverId) return false;
-  if (legacyServerId !== undefined && legacyServerId !== null) {
-    return serverId === legacyServerId;
+  if (legacyServerId !== undefined && legacyServerId !== null && serverId !== legacyServerId) {
+    return false;
   }
-  return false;
+  if (legacyServerId === undefined || legacyServerId === null) {
+    return false;
+  }
+  if (legacyAccountUserId && accountUserId && accountUserId !== legacyAccountUserId) {
+    return false;
+  }
+  return true;
 }
 
 function resolveSessionViewMode(
@@ -1308,10 +1350,11 @@ function resolveSessionViewMode(
   fallback: ViewMode,
   accountUserId?: string | null,
   legacyServerId?: string | null,
+  legacyAccountUserId?: string | null,
 ): ViewMode {
   const fullKey = buildScopedTargetKey(serverId, sessionName, relayOrigin, accountUserId);
   if (fullKey in modes) return modes[fullKey]!;
-  if (canUseLegacyBareSessionPref(serverId, relayOrigin, legacyServerId) && sessionName in modes) {
+  if (canUseLegacyBareSessionPref(serverId, relayOrigin, legacyServerId, accountUserId, legacyAccountUserId) && sessionName in modes) {
     return modes[sessionName]!;
   }
   return fallback;
@@ -1324,9 +1367,10 @@ function isSessionTabPinnedScoped(
   relayOrigin?: string | null,
   accountUserId?: string | null,
   legacyServerId?: string | null,
+  legacyAccountUserId?: string | null,
 ): boolean {
   if (pinnedTabs.has(buildScopedTargetKey(serverId, sessionName, relayOrigin, accountUserId))) return true;
-  return canUseLegacyBareSessionPref(serverId, relayOrigin, legacyServerId) && pinnedTabs.has(sessionName);
+  return canUseLegacyBareSessionPref(serverId, relayOrigin, legacyServerId, accountUserId, legacyAccountUserId) && pinnedTabs.has(sessionName);
 }
 
 function loadPersistedMaximizedSubSessionIds(
@@ -6191,13 +6235,33 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     sessionsLoadedRef.current = next;
     setSessionsLoadedRaw(next);
   }, []);
-  const legacySessionPrefServerIdRef = useRef<string | null>((() => {
+  const legacySessionPrefOwnerRef = useRef<LegacySessionPrefOwner | null>(null);
+  if (legacySessionPrefOwnerRef.current === null) {
+    legacySessionPrefOwnerRef.current = readOrFreezeLegacySessionPrefOwner(
+      (() => {
+        try {
+          return localStorage.getItem('rcc_server') || initialHashStateRef.current.serverId || null;
+        } catch {
+          return initialHashStateRef.current.serverId || null;
+        }
+      })(),
+      auth?.userId ?? null,
+    );
+  }
+  const legacySessionPrefServerIdRef = useRef<string | null>(legacySessionPrefOwnerRef.current.serverId);
+  const legacySessionPrefAccountUserIdRef = useRef<string | null>(legacySessionPrefOwnerRef.current.accountUserId);
+  useEffect(() => {
+    const nextAcct = auth?.userId ?? null;
+    if (!nextAcct) return;
+    const owner = legacySessionPrefOwnerRef.current;
+    if (!owner || !owner.serverId || owner.accountUserId) return;
+    const frozen: LegacySessionPrefOwner = { serverId: owner.serverId, accountUserId: nextAcct };
+    legacySessionPrefOwnerRef.current = frozen;
+    legacySessionPrefAccountUserIdRef.current = nextAcct;
     try {
-      return localStorage.getItem('rcc_server') || initialHashStateRef.current.serverId || null;
-    } catch {
-      return initialHashStateRef.current.serverId || null;
-    }
-  })());
+      localStorage.setItem(LEGACY_SESSION_PREF_OWNER_STORAGE_KEY, JSON.stringify(frozen));
+    } catch { /* ignore storage errors */ }
+  }, [auth?.userId]);
   const [pinnedTabsArr, setPinnedTabsArr] = useSyncedPreference<string[]>(
     'tab_pinned',
     readLegacyPinnedSessionTabs(),
@@ -6212,7 +6276,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const scopedPinnedTabs = useMemo(() => {
     const next = new Set<string>();
     const prefix = buildScopedTargetKey(selectedServerId, '', activeAggregateRelayUrl, activePinnedAccountUserId);
-    const allowLegacy = canUseLegacyBareSessionPref(selectedServerId, activeAggregateRelayUrl, legacySessionPrefServerIdRef.current);
+    const allowLegacy = canUseLegacyBareSessionPref(
+      selectedServerId,
+      activeAggregateRelayUrl,
+      legacySessionPrefServerIdRef.current,
+      activePinnedAccountUserId,
+      legacySessionPrefAccountUserIdRef.current,
+    );
     for (const entry of pinnedTabs) {
       if (entry.startsWith(prefix)) {
         const name = entry.slice(prefix.length);
@@ -6230,7 +6300,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const relay = activeAggregateRelayUrlRef.current;
     const acct = relay ? null : (activeAskAccountUserIdRef.current ?? authRef.current?.userId ?? null);
     const prefix = buildScopedTargetKey(srvId, '', relay, acct);
-    const allowLegacy = canUseLegacyBareSessionPref(srvId, relay, legacySessionPrefServerIdRef.current);
+    const allowLegacy = canUseLegacyBareSessionPref(
+      srvId,
+      relay,
+      legacySessionPrefServerIdRef.current,
+      acct,
+      legacySessionPrefAccountUserIdRef.current,
+    );
     setPinnedTabsArr((prev) => {
       const currentScoped: string[] = [];
       const currentScopedSet = new Set<string>();
@@ -6268,7 +6344,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   );
   const scopedTabOrder = useMemo(() => {
     const prefix = buildScopedTargetKey(selectedServerId, '', activeAggregateRelayUrl, activePinnedAccountUserId);
-    const allowLegacy = canUseLegacyBareSessionPref(selectedServerId, activeAggregateRelayUrl, legacySessionPrefServerIdRef.current);
+    const allowLegacy = canUseLegacyBareSessionPref(
+      selectedServerId,
+      activeAggregateRelayUrl,
+      legacySessionPrefServerIdRef.current,
+      activePinnedAccountUserId,
+      legacySessionPrefAccountUserIdRef.current,
+    );
     const next: string[] = [];
     const seen = new Set<string>();
     for (const entry of tabOrder) {
@@ -6292,7 +6374,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const relay = activeAggregateRelayUrlRef.current;
     const acct = relay ? null : (activeAskAccountUserIdRef.current ?? authRef.current?.userId ?? null);
     const prefix = buildScopedTargetKey(srvId, '', relay, acct);
-    const allowLegacy = canUseLegacyBareSessionPref(srvId, relay, legacySessionPrefServerIdRef.current);
+    const allowLegacy = canUseLegacyBareSessionPref(
+      srvId,
+      relay,
+      legacySessionPrefServerIdRef.current,
+      acct,
+      legacySessionPrefAccountUserIdRef.current,
+    );
     setTabOrder((prev) => {
       const currentScoped: string[] = [];
       const currentScopedSet = new Set<string>();
@@ -6323,10 +6411,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       return retained;
     });
   });
-  const tabOrderRef = useRef(tabOrder);
-  tabOrderRef.current = tabOrder;
-  const pinnedTabsRef = useRef(pinnedTabs);
-  pinnedTabsRef.current = pinnedTabs;
+  const tabOrderRef = useRef(scopedTabOrder);
+  tabOrderRef.current = scopedTabOrder;
+  const pinnedTabsRef = useRef(scopedPinnedTabs);
+  pinnedTabsRef.current = scopedPinnedTabs;
   const initialActiveSessionFallbackRef = useRef<{ serverId: string; sessionName: string } | null>(null);
   const [activeSession, setActiveSessionState] = useState<string | null>(() => {
     initialActiveSessionFallbackRef.current = null;
@@ -6343,14 +6431,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const navigableCached = sessions.filter(isNavigableMainSession);
     if (navigableCached.length === 0) return null;
     const remembered = readServerSession(initialServerId);
-    const tabPreference = { tabOrder, pinnedTabs };
+    const tabPreference = { tabOrder: scopedTabOrder, pinnedTabs: scopedPinnedTabs };
     const resolved = resolveServerSessionSnapshot(
       initialServerId,
       remembered,
       navigableCached.map((s) => ({ serverId: initialServerId, sessionName: s.name })),
       remembered,
       tabPreference,
-    ) ?? pickPreferredMainSession(navigableCached, tabOrder, pinnedTabs)!.name;
+    ) ?? pickPreferredMainSession(navigableCached, scopedTabOrder, scopedPinnedTabs)!.name;
     if (!remembered || !navigableCached.some((s) => s.name === remembered)) {
       initialActiveSessionFallbackRef.current = { serverId: initialServerId, sessionName: resolved };
     }
@@ -6969,8 +7057,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   // Panels pinned to the sidebar — synced to server, write-through cache
   const [pinnedPanels, setPinnedPanels] = useSyncedPreference<PinnedPanel[]>('sidebar_pinned_panels', [], 0);
   const orderedVisibleMainSessions = useMemo(
-    () => sortSessionsByTabOrder(visibleMainSessions, tabOrder, pinnedTabs),
-    [visibleMainSessions, tabOrder, pinnedTabs],
+    () => sortSessionsByTabOrder(visibleMainSessions, scopedTabOrder, scopedPinnedTabs),
+    [visibleMainSessions, scopedTabOrder, scopedPinnedTabs],
   );
   const unifiedServersNavRef = useRef<UnifiedServerItem[]>([]);
   const unfoldedServersNavRef = useRef<UnifiedServerItem[]>([]);
@@ -14485,6 +14573,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             effectiveDefault,
             activePinnedAccountUserId,
             legacySessionPrefServerIdRef.current,
+            legacySessionPrefAccountUserIdRef.current,
           )
         : effectiveDefault);
   const toggleViewMode = useStableCallback(() => {
@@ -14494,7 +14583,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const acct = relay ? null : (activeAskAccountUserIdRef.current ?? authRef.current?.userId ?? null);
     const modeKey = buildScopedTargetKey(srvId, activeSession, relay, acct);
     setViewModes((prev) => {
-      const current = resolveSessionViewMode(prev, srvId, activeSession, relay, defaultViewMode, acct, legacySessionPrefServerIdRef.current);
+      const current = resolveSessionViewMode(
+        prev,
+        srvId,
+        activeSession,
+        relay,
+        defaultViewMode,
+        acct,
+        legacySessionPrefServerIdRef.current,
+        legacySessionPrefAccountUserIdRef.current,
+      );
       const next: ViewMode = current === 'terminal' ? 'chat' : 'terminal';
       const updated = { ...prev, [modeKey]: next };
       localStorage.setItem('rcc_viewModes', JSON.stringify(updated));
@@ -16538,17 +16636,33 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       }
       // A refused Stop must never look like nothing happened (shared participants:
       // rate limit, the turn changed, access ended...).
-      if (msg.type === MSG_COMMAND_FAILED && takeTrackedShareCancel(msg.commandId)) {
-        notifyShareCancelFailure({
-          commandId: msg.commandId,
-          reason: msg.reason,
-          activeDispatchId: msg.activeDispatchId,
-          session: msg.session,
-          serverId: targetServerId,
-          externalRelayOrigin: activeRelayOriginForSocket ?? null,
-          accountUserId: activeRelayOriginForSocket ? null : (activeAskAccountUserIdRef.current ?? authRef.current?.userId ?? null),
-          shareTargetKey: selectedShareTarget ? shareTargetKey(selectedShareTarget) : null,
-        });
+      if (msg.type === MSG_COMMAND_FAILED) {
+        const tracked = takeTrackedShareCancelScope(msg.commandId);
+        if (tracked.found) {
+          const currentAccountUserId = activeRelayOriginForSocket ? null : (activeAskAccountUserIdRef.current ?? authRef.current?.userId ?? null);
+          const currentShareTargetKey = selectedShareTarget ? shareTargetKey(selectedShareTarget) : null;
+          const incomingScope = {
+            serverId: targetServerId,
+            externalRelayOrigin: activeRelayOriginForSocket ?? null,
+            accountUserId: currentAccountUserId,
+            shareTargetKey: currentShareTargetKey,
+          };
+          const matchesSaved = !tracked.scope || (
+            (!tracked.scope.serverId || tracked.scope.serverId === incomingScope.serverId)
+            && (tracked.scope.externalRelayOrigin === undefined || (tracked.scope.externalRelayOrigin ?? null) === incomingScope.externalRelayOrigin)
+            && (tracked.scope.accountUserId === undefined || (tracked.scope.accountUserId ?? null) === incomingScope.accountUserId)
+            && (tracked.scope.shareTargetKey === undefined || (tracked.scope.shareTargetKey ?? null) === incomingScope.shareTargetKey)
+          );
+          if (matchesSaved) {
+            notifyShareCancelFailure({
+              commandId: msg.commandId,
+              reason: msg.reason,
+              activeDispatchId: msg.activeDispatchId,
+              session: msg.session,
+              ...incomingScope,
+            });
+          }
+        }
       }
       if (msg.type === 'command.ack' && selectedShareTarget) {
         setSharedActiveDispatchIds((previous) => {
@@ -17100,6 +17214,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           defaultViewMode,
           activeAggregateRelayUrlRef.current ? null : (activeAskAccountUserIdRef.current ?? authRef.current?.userId ?? null),
           legacySessionPrefServerIdRef.current,
+          legacySessionPrefAccountUserIdRef.current,
         ),
       });
       if (currentViewMode === 'chat') {
@@ -17199,6 +17314,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           defaultViewMode,
           activeAggregateRelayUrlRef.current ? null : (activeAskAccountUserIdRef.current ?? authRef.current?.userId ?? null),
           legacySessionPrefServerIdRef.current,
+          legacySessionPrefAccountUserIdRef.current,
         ),
       });
       if (currentViewMode !== 'terminal') return;
@@ -17282,6 +17398,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     safeLocalStorageRemoveItem('rcc_viewModes');
     safeLocalStorageRemoveItem('rcc_tab_pinned');
     safeLocalStorageRemoveItem('rcc_tab_order');
+    safeLocalStorageRemoveItem(LEGACY_SESSION_PREF_OWNER_STORAGE_KEY);
     safeLocalStorageRemoveItem('rcc_push_target');
     safeLocalStorageRemoveItem('rcc_push_quote');
     safeLocalStorageRemoveItem('rcc_login_username');
@@ -21531,6 +21648,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       activeAggregateRelayUrl,
       activeAggregateRelayUrl ? null : (activeAskAccountUserIdRef.current ?? authRef.current?.userId ?? null),
       legacySessionPrefServerIdRef.current,
+      legacySessionPrefAccountUserIdRef.current,
     ))) {
       showErrorToast(trans('session.unpin_to_stop'));
       return;
@@ -22435,8 +22553,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     hasBlockingOverlay: hasBlockingNavigationOverlay,
   });
   useEffect(() => () => setActiveAppShortcutConfig(null), []);
-  tabOrderRef.current = tabOrder;
-  pinnedTabsRef.current = pinnedTabs;
+  tabOrderRef.current = scopedTabOrder;
+  pinnedTabsRef.current = scopedPinnedTabs;
   const showTaskModeRef = useRef(showTaskMode);
   showTaskModeRef.current = showTaskMode;
   useEffect(() => {
@@ -28344,6 +28462,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   defaultViewMode,
                   paneExternalRelayOrigin ? null : (isCrossServerResident ? (serversRef.current.find((srv) => srv.id === paneServerId)?.accountUserId ?? auth?.userId ?? null) : activePinnedAccountUserId),
                   legacySessionPrefServerIdRef.current,
+                  legacySessionPrefAccountUserIdRef.current,
                 )}
                 quickData={quickData}
                 detectedModel={isCurrentServerPane ? detectedModels.get(s.name) : undefined}
@@ -28396,6 +28515,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   paneExternalRelayOrigin,
                   paneExternalRelayOrigin ? null : (isCrossServerResident ? (serversRef.current.find((srv) => srv.id === paneServerId)?.accountUserId ?? auth?.userId ?? null) : activePinnedAccountUserId),
                   legacySessionPrefServerIdRef.current,
+                  legacySessionPrefAccountUserIdRef.current,
                 )}
                 stopBlockedByPinned={paneSessions.some((session) => session.project === s.project && isSessionTabPinnedScoped(
                   pinnedTabs,
@@ -28404,6 +28524,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   paneExternalRelayOrigin,
                   paneExternalRelayOrigin ? null : (isCrossServerResident ? (serversRef.current.find((srv) => srv.id === paneServerId)?.accountUserId ?? auth?.userId ?? null) : activePinnedAccountUserId),
                   legacySessionPrefServerIdRef.current,
+                  legacySessionPrefAccountUserIdRef.current,
                 ))}
                 onToggleSessionPin={(name) => {
                   if (paneServerId !== selectedServerIdRef.current) return;
@@ -29639,7 +29760,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 setShowCronManager(false);
                 setShowCcPresetManager(false);
                 window.dispatchEvent(new CustomEvent('deck:navigate', {
-                  detail: { session: sessionName, quote, preferWorkspaceAggregate: true },
+                  detail: {
+                    session: sessionName,
+                    quote,
+                    preferWorkspaceAggregate: true,
+                    serverId: selectedServerIdRef.current ?? undefined,
+                    externalRelayOrigin: activeAggregateRelayUrlRef.current ?? null,
+                    accountUserId: activeAggregateRelayUrlRef.current ? null : (activeAskAccountUserIdRef.current ?? authRef.current?.userId ?? null),
+                  },
                 }));
               }}
               onBack={() => setShowCronManager(false)}
@@ -30038,9 +30166,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             }}
             onJumpToSession={handleJumpToGlobalTaskSession}
             pinnedServerIds={pinnedServerIds}
-            pinnedSessionNames={pinnedTabs}
+            pinnedSessionNames={scopedPinnedTabs}
             serverOrder={serverOrder}
-            tabOrder={tabOrder}
+            tabOrder={scopedTabOrder}
             proUnlocked={nativeProUnlocked}
             initialGroupId={taskModeInitialGroupId}
           />
@@ -30890,7 +31018,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 if (t.sessionName) {
                   // Reuse push notification navigation — handles sub-sessions, parent activation, etc.
                   window.dispatchEvent(new CustomEvent('deck:navigate', {
-                    detail: { session: t.sessionName, serverId: selectedServerId, preferWorkspaceAggregate: true },
+                    detail: {
+                      session: t.sessionName,
+                      serverId: selectedServerId,
+                      preferWorkspaceAggregate: true,
+                      externalRelayOrigin: activeAggregateRelayUrlRef.current ?? null,
+                      accountUserId: activeAggregateRelayUrlRef.current ? null : (activeAskAccountUserIdRef.current ?? authRef.current?.userId ?? null),
+                    },
                   }));
                 }
                 if (t.sessionName) {

@@ -115,6 +115,10 @@ export function doesShareCancelFailureMatchScope(
   return true;
 }
 
+export function getShareCancelActiveContext(): ShareCancelCommandScope | null {
+  return activeContextGetter?.() ?? null;
+}
+
 export function notifyShareCancelFailure(failure: ShareCancelFailure): void {
   if (typeof window === 'undefined') return;
   let enriched: ShareCancelFailure = failure;
@@ -153,6 +157,16 @@ export function notifyShareCancelFailure(failure: ShareCancelFailure): void {
         shareTargetKey: failure.shareTargetKey !== undefined ? failure.shareTargetKey : saved.shareTargetKey,
       };
     }
+  }
+  const activeCtx = activeContextGetter?.() ?? null;
+  if (activeCtx) {
+    const matchesActive = doesShareCancelFailureMatchScope(enriched, {
+      serverId: activeCtx.serverId ?? null,
+      externalRelayOrigin: activeCtx.externalRelayOrigin ?? null,
+      accountUserId: activeCtx.accountUserId ?? null,
+      shareTargetKey: activeCtx.shareTargetKey ?? null,
+    });
+    if (!matchesActive) return;
   }
   window.dispatchEvent(new CustomEvent<ShareCancelFailure>(SHARE_CANCEL_FAILED_EVENT, { detail: enriched }));
 }

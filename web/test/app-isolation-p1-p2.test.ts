@@ -147,6 +147,53 @@ describe('app.tsx cross-server / cross-relay P1/P2 isolation regressions', () =>
     expect(src).toContain('externalRelayOrigin: eventRelayOrigin');
     const nodesSrc = readFileSync(CONTROLLED_NODES_PATH, 'utf8');
     expect(nodesSrc).toContain("if (typeof detail.externalRelayOrigin === 'string' && detail.externalRelayOrigin.trim()) return;");
+    expect(nodesSrc).toContain('if (currentAccountUserId && incomingAccount !== currentAccountUserId) return;');
+    // Immutable legacy owner record + scoped tabOrder/pinnedTabs refs & sorts (Round 3 P0 #2)
+    expect(src).toContain("const LEGACY_SESSION_PREF_OWNER_STORAGE_KEY = 'rcc_legacy_session_pref_owner_v1';");
+    expect(src).toContain('tabOrderRef.current = scopedTabOrder;');
+    expect(src).toContain('pinnedTabsRef.current = scopedPinnedTabs;');
+    expect(src).toContain('sortSessionsByTabOrder(visibleMainSessions, scopedTabOrder, scopedPinnedTabs)');
+    expect(src).toContain('takeTrackedShareCancelScope(msg.commandId)');
+    // TaskPairStatusPanel producers emit full target scope (Round 3 P0 #3)
+    const panelSrc = readFileSync(path.resolve(__dirname, '../src/components/TaskPairStatusPanel.tsx'), 'utf8');
+    expect(panelSrc).toContain('externalRelayOrigin: activeScope?.externalRelayOrigin ?? null');
+    expect(panelSrc).toContain('...(serverId ? { serverId } : {}),');
+  });
+
+  it('drops Share A late cancel refusal at dispatch boundary after switching to Share B on the same account/server/session (Round 3 P0 #1)', () => {
+    let activeShare = 'share-A';
+    const unregister = setShareCancelActiveContextGetter(() => ({
+      serverId: 'srv-1',
+      externalRelayOrigin: null,
+      accountUserId: 'user-a',
+      shareTargetKey: activeShare,
+    }));
+    const received: ShareCancelFailure[] = [];
+    const listener = (e: Event) => {
+      received.push((e as CustomEvent<ShareCancelFailure>).detail);
+    };
+    window.addEventListener(SHARE_CANCEL_FAILED_EVENT, listener);
+    try {
+      trackShareCancelCommand('cmd-share-a', {
+        session: 'deck_cd_brain',
+        serverId: 'srv-1',
+        externalRelayOrigin: null,
+        accountUserId: 'user-a',
+      });
+      // Switch to Share B before Share A's HTTP/WS refusal arrives
+      activeShare = 'share-B';
+      notifyShareCancelFailure({
+        commandId: 'cmd-share-a',
+        reason: 'share-dispatch-changed',
+        activeDispatchId: 'd-old',
+        session: 'deck_cd_brain',
+      });
+      // MUST NOT dispatch onto window at all so Share B's stopRequested stays active
+      expect(received).toHaveLength(0);
+    } finally {
+      unregister();
+      window.removeEventListener(SHARE_CANCEL_FAILED_EVENT, listener);
+    }
   });
 
   it('share-cancel-feedback fails closed on missing scope and preserves tracked initiation scope across server switch (P0 #1)', () => {

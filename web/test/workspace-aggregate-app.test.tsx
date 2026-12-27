@@ -338,7 +338,16 @@ vi.mock('../src/components/Sidebar.js', () => ({
   loadSidebarCollapsed: vi.fn(() => false),
   saveSidebarCollapsed: vi.fn(),
 }));
-vi.mock('../src/components/SessionTree.js', () => ({ SessionTree: () => null }));
+vi.mock('../src/components/SessionTree.js', () => ({
+  SessionTree: ({ serverId, unreadCounts, idleFlashTokens }: any) => (
+    <div
+      data-testid="session-tree-mock"
+      data-server-id={serverId ?? ''}
+      data-unread={JSON.stringify(Object.fromEntries(unreadCounts instanceof Map ? unreadCounts.entries() : Object.entries(unreadCounts ?? {})))}
+      data-idle={JSON.stringify(Object.fromEntries(idleFlashTokens instanceof Map ? idleFlashTokens.entries() : Object.entries(idleFlashTokens ?? {})))}
+    />
+  ),
+}));
 vi.mock('../src/components/SessionPane.js', () => ({
   SessionPane: ({ isActive, serverId, session, onRevealDirectory }: any) => {
     if (onRevealDirectory) sessionRevealCallbacks.set(session.name, onRevealDirectory);
@@ -10010,6 +10019,99 @@ describe('App Workspace Aggregate integration', () => {
       expect(chatScrollBottomCalls.filter((c) => c.id.startsWith('diff:')).map((c) => c.id)).toEqual([
         `diff:${extRelay}:srv-1:deck_cd_brain`,
       ]);
+
+      // Immutable legacy owner record stays anchored to srv-1 even after switching to srv-2 / extRelay (Round 3 P0 #2)
+      const legacyOwner = JSON.parse(localStorage.getItem('rcc_legacy_session_pref_owner_v1') || '{}');
+      expect(legacyOwner.serverId).toBe('srv-1');
+
+      // Stale cross-relay deck:navigate quote MUST be rejected (Round 3 P0 #3)
+      act(() => {
+        window.dispatchEvent(new CustomEvent('deck:navigate', {
+          detail: {
+            serverId: 'srv-1',
+            session: 'deck_cd_brain',
+            quote: 'WRONG_RELAY_QUOTE',
+            externalRelayOrigin: 'https://stale-relay.example',
+            accountUserId: null,
+          },
+        }));
+      });
+      await act(async () => { await Promise.resolve(); });
+      const extPaneAfterStale = view.container.querySelector(`[data-testid="session-pane-deck_cd_brain"][data-server-id="srv-1"][data-relay-origin="${extRelay}"]`);
+      expect(extPaneAfterStale?.getAttribute('data-pending-prefill') ?? '').toBe('');
+
+      // Matching extRelay deck:navigate quote lands strictly on active ext target, never leaking onto srv-1 or srv-2 panes (Round 3 P0 #4)
+      act(() => {
+        window.dispatchEvent(new CustomEvent('deck:navigate', {
+          detail: {
+            serverId: 'srv-1',
+            session: 'deck_cd_brain',
+            quote: 'scoped quote snippet',
+            externalRelayOrigin: extRelay,
+            accountUserId: null,
+          },
+        }));
+      });
+      await waitFor(() => {
+        const extPane = view.container.querySelector(`[data-testid="session-pane-deck_cd_brain"][data-server-id="srv-1"][data-relay-origin="${extRelay}"]`);
+        expect(extPane?.getAttribute('data-pending-prefill')).toContain('scoped quote snippet');
+      });
+      const srv1PaneAfterQuote = view.container.querySelector('[data-testid="session-pane-deck_cd_brain"][data-server-id="srv-1"][data-relay-origin=""]');
+      const srv2PaneAfterQuote = view.container.querySelector('[data-testid="session-pane-deck_cd_brain"][data-server-id="srv-2"][data-relay-origin=""]');
+      expect(srv1PaneAfterQuote?.getAttribute('data-pending-prefill') ?? '').toBe('');
+      expect(srv2PaneAfterQuote?.getAttribute('data-pending-prefill') ?? '').toBe('');
+
+      // Live idle + unread events on colliding extWs vs primaryWs stay independently tracked (Round 3 P0 #4)
+      act(() => {
+        primaryWs.emitMessage({
+          type: 'timeline.event',
+          event: {
+            eventId: 'ev-idle-p1',
+            sessionId: 'deck_cd_brain',
+            ts: 5000,
+            seq: 5,
+            epoch: 1,
+            type: 'session.state',
+            payload: { state: 'idle' },
+          },
+        });
+        extWs.emitMessage({
+          type: 'timeline.event',
+          event: {
+            eventId: 'ev-idle-ext',
+            sessionId: 'deck_cd_brain',
+            ts: 100,
+            seq: 1,
+            epoch: 1,
+            type: 'session.state',
+            payload: { state: 'idle' },
+          },
+        });
+        extWs.emitMessage({
+          type: 'timeline.event',
+          event: {
+            eventId: 'ev-msg-ext',
+            sessionId: 'deck_cd_brain',
+            ts: 101,
+            seq: 2,
+            epoch: 1,
+            type: 'assistant.text',
+            payload: { text: 'ext message', streaming: false },
+          },
+        });
+      });
+      // Confirm ext pane stays strictly active and SessionTree unread/idle props never absorb primaryWs idle/unread bleed
+      await act(async () => { await Promise.resolve(); });
+      expect(
+        view.container.querySelector(`[data-testid="session-pane-deck_cd_brain"][data-server-id="srv-1"][data-relay-origin="${extRelay}"]`)?.getAttribute('data-active'),
+      ).toBe('true');
+      const treeMock = view.container.querySelector('[data-testid="session-tree-mock"]');
+      if (treeMock) {
+        const unreadMap = JSON.parse(treeMock.getAttribute('data-unread') || '{}') as Record<string, number>;
+        expect(unreadMap.deck_cd_brain ?? 0).toBe(0);
+      }
+      const unreadKeys = Object.keys(localStorage).filter((k) => k.includes('unread'));
+      expect(unreadKeys.every((k) => !k.startsWith('deck_cd_brain'))).toBe(true);
     } finally {
       if (prevPcApp === undefined) {
         delete (globalThis as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__;
