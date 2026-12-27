@@ -1524,6 +1524,67 @@ describe('pc-voice-active-target', () => {
       wsPrimary.emitMsg({ type: MSG_COMMAND_ACK, commandId: sentPrimary.commandId, status: 'accepted' });
       expect(await pPrimary).toEqual({ ok: true, sessionLabel: 'Brain' });
 
+      // 1b. External relay same-target send succeeds without requiring primary accountUserId
+      const wsExtOk = createMockWs({ serverId: 'srv-1', externalRelayOrigin: 'https://relay-b.example', explicitAccount: undefined });
+      const pExtOk = dispatchGlobalVoiceTextToActiveSession({
+        ws: wsExtOk,
+        serverId: 'srv-1',
+        externalRelayOrigin: 'https://relay-b.example',
+        liveTarget: {
+          relayOrigin: 'https://relay-b.example',
+          serverId: 'srv-1',
+          serverName: 'ExtBox',
+          sessionName: 'deck_proj_brain',
+          label: 'Ext Brain',
+          isSub: false,
+          state: 'idle',
+          recentMessages: [],
+        },
+        requestTarget: {
+          relayOrigin: 'https://relay-b.example',
+          serverId: 'srv-1',
+          serverName: 'ExtBox',
+          sessionName: 'deck_proj_brain',
+          label: 'Ext Brain',
+          isSub: false,
+          state: 'idle',
+          recentMessages: [],
+        },
+        text: 'external same-target ok',
+      });
+      const sentExtOk = (wsExtOk.sendSessionCommandUrgent as ReturnType<typeof vi.fn>).mock.calls[0]![1] as { commandId: string };
+      wsExtOk.emitMsg({ type: MSG_COMMAND_ACK, commandId: sentExtOk.commandId, status: 'accepted' });
+      expect(await pExtOk).toEqual({ ok: true, sessionLabel: 'Ext Brain' });
+
+      // 1c. Switching between two external relays cancels without sending
+      expect(await dispatchGlobalVoiceTextToActiveSession({
+        ws: wsExtOk,
+        serverId: 'srv-1',
+        externalRelayOrigin: 'https://relay-c.example',
+        liveTarget: {
+          relayOrigin: 'https://relay-c.example',
+          serverId: 'srv-1',
+          serverName: 'ExtBoxC',
+          sessionName: 'deck_proj_brain',
+          label: 'Ext C',
+          isSub: false,
+          state: 'idle',
+          recentMessages: [],
+        },
+        requestTarget: {
+          relayOrigin: 'https://relay-b.example',
+          serverId: 'srv-1',
+          serverName: 'ExtBox',
+          sessionName: 'deck_proj_brain',
+          label: 'Ext Brain',
+          isSub: false,
+          state: 'idle',
+          recentMessages: [],
+        },
+        text: 'must not cross external relays',
+      })).toEqual({ ok: false, error: 'no_active_session' });
+      expect(wsExtOk.sendSessionCommandUrgent).toHaveBeenCalledTimes(1);
+
       // 2. Cross-relay mismatch (requestTarget from relay-a, liveTarget/externalRelayOrigin on relay-b) -> rejected
       const wsExt = createMockWs({ serverId: 'srv-1', externalRelayOrigin: 'https://relay-b.example', explicitAccount: undefined });
       expect(await dispatchGlobalVoiceTextToActiveSession({

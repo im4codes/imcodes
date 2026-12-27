@@ -612,4 +612,70 @@ describe('PC App download IPC controller', () => {
     expect(unlinkSpy).toHaveBeenCalledTimes(1);
     expect(downloads.activeCounts()).toEqual({ handles: 0, writers: 0 });
   });
+
+  it('closes existingFd and skips fallback wx+ create when stat rejects after keepExistingData open under concurrent cleanup', async () => {
+    for (const errCode of ['EIO', 'ENOENT']) {
+      const trusted = new Set(['https://app.im.codes']);
+      const mainWc = new MockWebContents();
+      const targetPath = path.join(tempDir, `keep-${errCode}.bin`);
+      const closeSpy = vi.fn(async () => {});
+      let statStarted!: () => void;
+      let releaseStat!: () => void;
+      const statStartedP = new Promise<void>((r) => { statStarted = r; });
+      const statGate = new Promise<void>((r) => { releaseStat = r; });
+      const existingFd = {
+        write: vi.fn(async () => ({ bytesWritten: 0 })),
+        truncate: vi.fn(async () => {}),
+        sync: vi.fn(async () => {}),
+        close: closeSpy,
+        stat: vi.fn(async () => {
+          statStarted();
+          await statGate;
+          throw Object.assign(new Error(`stat failed ${errCode}`), { code: errCode });
+        }),
+      };
+      const openSpy = vi.fn(async (_p: string, flags: string) => {
+        if (flags === 'r+') return existingFd;
+        throw new Error(`unexpected fallback open with flags=${flags}`);
+      });
+
+      const downloads = createPcAppDownloadController({
+        isAllowedWebContents: (wc) => wc === mainWc,
+        getCurrentTrustedOrigin: () => 'https://app.im.codes',
+        getActiveOrigin: () => 'https://app.im.codes',
+        getTrustedOrigins: () => trusted,
+        showSaveDialog: async () => ({ canceled: false, filePath: targetPath }),
+        showItemInFolder: vi.fn(),
+        fsOps: {
+          open: openSpy as never,
+          rename: vi.fn(async () => {}),
+          stat: vi.fn(async () => ({ size: 0 })) as never,
+          unlink: vi.fn(async () => {}),
+        },
+      });
+      const { ipcMain, invoke } = createMockIpcMain();
+      downloads.registerIpc(ipcMain);
+
+      const ev: PcAppIpcInvokeEventLike = {
+        sender: mainWc,
+        senderFrame: { url: 'https://app.im.codes/chat' },
+      };
+      const { handleId } = (await invoke(PC_APP_DOWNLOAD_CHANNELS.pickSaveFile, ev, {
+        suggestedName: `keep-${errCode}.bin`,
+      })) as { handleId: string };
+
+      const openPromise = invoke(PC_APP_DOWNLOAD_CHANNELS.openWriter, ev, {
+        handleId,
+        keepExistingData: true,
+      });
+      await statStartedP;
+      await downloads.cleanupOriginMismatch('https://other.im.codes');
+      releaseStat();
+
+      await expect(openPromise).rejects.toThrow(`stat failed ${errCode}`);
+      expect(closeSpy, errCode).toHaveBeenCalledTimes(1);
+      expect(openSpy, errCode).toHaveBeenCalledTimes(1);
+      expect(downloads.activeCounts()).toEqual({ handles: 0, writers: 0 });
+    }
+  });
 });

@@ -140,7 +140,9 @@ export interface PcAppRelayBridgeDeps {
   getActivePrimaryOrigin?: () => string | null;
   /** Resolve the active primary account userId owning the current signed-in session. */
   getActivePrimaryAccountUserId?: () => string | null;
-  /** Notify shell when renderer updates the active primary account userId. */
+  /** Verify the active primary account userId directly against the trusted primary relay session. */
+  verifyPrimaryAccountUserId?: (primaryOrigin: string) => Promise<string | null>;
+  /** Notify shell when the main process verifies or clears the active primary account userId. */
   onActivePrimaryAccountChanged?: (userId: string | null) => void;
   onTrustedOriginsChanged?: (origin: string, added: boolean) => void;
 }
@@ -148,7 +150,7 @@ export interface PcAppRelayBridgeDeps {
 export interface PcAppRelayBridge {
   registerIpc: (ipcMain: PcAppIpcMainLike) => void;
   unregisterIpc: (ipcMain: PcAppIpcMainLike) => void;
-  setActivePrimaryAccount: (input: { userId: string | null }) => PcAppRelayRemoveResult;
+  setActivePrimaryAccount: (input: { userId: string | null }) => Promise<PcAppRelayRemoveResult>;
   onActiveScopeChanged: () => void;
   abortAllFetches: (reason?: string) => void;
   removeCredentialsForOrigin: (rawOrigin: string) => void;
@@ -581,7 +583,9 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
   let state = loadCredentialsFile(filePath);
   const inFlightFetches = new Map<string, { credKey: string; origin: string; controller: AbortController }>();
   const epochByKey = new Map<string, number>();
+  const originEpoch = new Map<string, number>();
   let globalScopeEpoch = 0;
+  let verifyAccountSeq = 0;
   let internalPrimaryAccountUserId: string | null = null;
   let lastObservedScopeKey: string | null = null;
 
@@ -592,6 +596,14 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
   };
 
   const getKeyEpoch = (credKey: string): number => epochByKey.get(credKey) ?? 0;
+
+  const bumpOriginEpoch = (origin: string): number => {
+    const next = (originEpoch.get(origin) ?? 0) + 1;
+    originEpoch.set(origin, next);
+    return next;
+  };
+
+  const getOriginEpoch = (origin: string): number => originEpoch.get(origin) ?? 0;
 
   const abortFetchesMatching = (
     predicate: (entry: { credKey: string; origin: string; controller: AbortController }) => boolean,
@@ -647,22 +659,138 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
   };
 
   const onActiveScopeChanged = (): void => {
+    verifyAccountSeq += 1;
     globalScopeEpoch += 1;
     lastObservedScopeKey = null;
     abortAllFetches(RELAY_BRIDGE_ERRORS.REQUEST_CANCELED);
   };
 
-  const setActivePrimaryAccount = (input: { userId: string | null }): PcAppRelayRemoveResult => {
-    const nextUserId = typeof input?.userId === 'string' && input.userId.trim()
+  const verifyPrimarySessionUserId = async (primaryOrigin: string): Promise<string | null> => {
+    if (deps.verifyPrimaryAccountUserId) {
+      const verified = await deps.verifyPrimaryAccountUserId(primaryOrigin);
+      return typeof verified === 'string' && verified.trim() ? verified.trim() : null;
+    }
+    if (!deps.sessionFetch) {
+      return null;
+    }
+    const { response: meRes, bodyText: meText } = await fetchAndReadBoundedText(
+      (url, init) => deps.sessionFetch!(primaryOrigin, url, init),
+      `${primaryOrigin}/api/auth/user/me`,
+      {
+        method: 'GET',
+        credentials: 'include',
+        headers: { Accept: 'application/json' },
+      },
+      DEFAULT_FETCH_TIMEOUT_MS,
+      { skipBodyOnRedirect: true, skipBodyOnAuthError: true },
+    );
+    if (!meRes.ok || (meRes.status >= 300 && meRes.status < 400)) {
+      return null;
+    }
+    const profile = parseUserProfile(JSON.parse(meText) as unknown);
+    return profile.userId?.trim() || null;
+  };
+
+  const setActivePrimaryAccount = async (input: { userId: string | null }): Promise<PcAppRelayRemoveResult> => {
+    const reportedUserId = typeof input?.userId === 'string' && input.userId.trim()
       ? input.userId.trim()
       : null;
     const prevUserId = deps.getActivePrimaryAccountUserId
       ? (deps.getActivePrimaryAccountUserId() ?? null)
       : internalPrimaryAccountUserId;
-    internalPrimaryAccountUserId = nextUserId;
-    if (prevUserId !== nextUserId) {
-      onActiveScopeChanged();
-      deps.onActivePrimaryAccountChanged?.(nextUserId);
+    const myVerifySeq = ++verifyAccountSeq;
+
+    if (!reportedUserId) {
+      internalPrimaryAccountUserId = null;
+      if (prevUserId !== null) {
+        globalScopeEpoch += 1;
+        lastObservedScopeKey = null;
+        abortAllFetches(RELAY_BRIDGE_ERRORS.REQUEST_CANCELED);
+        deps.onActivePrimaryAccountChanged?.(null);
+      }
+      return { ok: true };
+    }
+
+    const rawPrimary = deps.getActivePrimaryOrigin?.() ?? null;
+    let primaryOrigin: string | null = null;
+    if (rawPrimary) {
+      try {
+        primaryOrigin = normalizeServerOrigin(rawPrimary);
+      } catch {
+        primaryOrigin = null;
+      }
+    }
+    if (!primaryOrigin || !deps.store.trustedOrigins().has(primaryOrigin)) {
+      internalPrimaryAccountUserId = null;
+      if (prevUserId !== null) {
+        globalScopeEpoch += 1;
+        lastObservedScopeKey = null;
+        abortAllFetches(RELAY_BRIDGE_ERRORS.REQUEST_CANCELED);
+        deps.onActivePrimaryAccountChanged?.(null);
+      }
+      return { ok: false, error: RELAY_BRIDGE_ERRORS.NOT_SIGNED_IN };
+    }
+
+    // Fail closed immediately while switching away from a previous account.
+    if (prevUserId !== reportedUserId && prevUserId !== null) {
+      internalPrimaryAccountUserId = null;
+      globalScopeEpoch += 1;
+      lastObservedScopeKey = null;
+      abortAllFetches(RELAY_BRIDGE_ERRORS.REQUEST_CANCELED);
+      deps.onActivePrimaryAccountChanged?.(null);
+    }
+
+    const startScopeEpoch = globalScopeEpoch;
+    const startOriginEpoch = getOriginEpoch(primaryOrigin);
+    let verifiedUserId: string | null = null;
+    try {
+      verifiedUserId = await verifyPrimarySessionUserId(primaryOrigin);
+    } catch {
+      verifiedUserId = null;
+    }
+
+    let currentPrimary: string | null = null;
+    const rawCurrentPrimary = deps.getActivePrimaryOrigin?.() ?? null;
+    if (rawCurrentPrimary) {
+      try {
+        currentPrimary = normalizeServerOrigin(rawCurrentPrimary);
+      } catch {
+        currentPrimary = null;
+      }
+    }
+    if (
+      myVerifySeq !== verifyAccountSeq
+      || globalScopeEpoch !== startScopeEpoch
+      || getOriginEpoch(primaryOrigin) !== startOriginEpoch
+      || currentPrimary !== primaryOrigin
+      || !deps.store.trustedOrigins().has(primaryOrigin)
+    ) {
+      return { ok: false, error: RELAY_BRIDGE_ERRORS.REQUEST_CANCELED };
+    }
+
+    if (!verifiedUserId || verifiedUserId !== reportedUserId) {
+      internalPrimaryAccountUserId = null;
+      const latestUserId = deps.getActivePrimaryAccountUserId
+        ? (deps.getActivePrimaryAccountUserId() ?? null)
+        : null;
+      if (latestUserId !== null || (prevUserId !== null && prevUserId === reportedUserId)) {
+        globalScopeEpoch += 1;
+        lastObservedScopeKey = null;
+        abortAllFetches(RELAY_BRIDGE_ERRORS.REQUEST_CANCELED);
+        deps.onActivePrimaryAccountChanged?.(null);
+      }
+      return { ok: false, error: RELAY_BRIDGE_ERRORS.NOT_SIGNED_IN };
+    }
+
+    const effectiveBeforeCommit = deps.getActivePrimaryAccountUserId
+      ? (deps.getActivePrimaryAccountUserId() ?? null)
+      : internalPrimaryAccountUserId;
+    internalPrimaryAccountUserId = verifiedUserId;
+    if (effectiveBeforeCommit !== verifiedUserId) {
+      globalScopeEpoch += 1;
+      lastObservedScopeKey = null;
+      abortAllFetches(RELAY_BRIDGE_ERRORS.REQUEST_CANCELED);
+      deps.onActivePrimaryAccountChanged?.(verifiedUserId);
     }
     return { ok: true };
   };
@@ -673,6 +801,17 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
       targetOrigin = normalizeServerOrigin(rawOrigin);
     } catch {
       return;
+    }
+    // Always bump origin epoch even when no credential has been persisted yet,
+    // so in-flight first-time save/login/authorize writes cannot resurrect after remove + re-add.
+    bumpOriginEpoch(targetOrigin);
+    const rawPrimary = deps.getActivePrimaryOrigin?.() ?? null;
+    if (rawPrimary) {
+      try {
+        if (normalizeServerOrigin(rawPrimary) === targetOrigin) {
+          verifyAccountSeq += 1;
+        }
+      } catch { /* ignore */ }
     }
     let changed = false;
     const nextCredentials: Record<string, StoredRelayCredentialRecord> = { ...state.credentials };
@@ -706,14 +845,36 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
     return { ok: true, ...scope };
   };
 
+  const captureWriteGuard = (
+    credKey: string,
+    scope: { primaryOrigin: string; scopeKey: string },
+    relayOrigin: string,
+  ) => ({
+    credKey,
+    keyEpoch: getKeyEpoch(credKey),
+    relayOrigin,
+    relayOriginEpoch: getOriginEpoch(relayOrigin),
+    primaryOrigin: scope.primaryOrigin,
+    primaryOriginEpoch: getOriginEpoch(scope.primaryOrigin),
+    scopeEpoch: globalScopeEpoch,
+    scopeKey: scope.scopeKey,
+  });
+
   const isWriteStillValid = (expected: {
     credKey: string;
     keyEpoch: number;
+    relayOrigin: string;
+    relayOriginEpoch: number;
+    primaryOrigin: string;
+    primaryOriginEpoch: number;
     scopeEpoch: number;
     scopeKey: string;
   }): boolean => {
     if (globalScopeEpoch !== expected.scopeEpoch) return false;
     if (getKeyEpoch(expected.credKey) !== expected.keyEpoch) return false;
+    if (getOriginEpoch(expected.relayOrigin) !== expected.relayOriginEpoch) return false;
+    if (getOriginEpoch(expected.primaryOrigin) !== expected.primaryOriginEpoch) return false;
+    if (!deps.store.trustedOrigins().has(expected.relayOrigin)) return false;
     const current = resolveActiveScope();
     return Boolean(current && current.scopeKey === expected.scopeKey);
   };
@@ -833,12 +994,7 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
     if (!checked.ok) return checked;
     const { origin } = checked;
     const credKey = makeCredentialKey(scope.primaryOrigin, scope.primaryAccountUserId, origin);
-    const writeGuard = {
-      credKey,
-      keyEpoch: getKeyEpoch(credKey),
-      scopeEpoch: globalScopeEpoch,
-      scopeKey: scope.scopeKey,
-    };
+    const writeGuard = captureWriteGuard(credKey, scope, origin);
     if (!deps.sessionFetch) {
       return { ok: false, error: 'session_fetch_unavailable' };
     }
@@ -924,12 +1080,7 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
     if (!checked.ok) return checked;
     const { origin } = checked;
     const credKey = makeCredentialKey(scope.primaryOrigin, scope.primaryAccountUserId, origin);
-    const writeGuard = {
-      credKey,
-      keyEpoch: getKeyEpoch(credKey),
-      scopeEpoch: globalScopeEpoch,
-      scopeKey: scope.scopeKey,
-    };
+    const writeGuard = captureWriteGuard(credKey, scope, origin);
     const username = typeof input?.username === 'string' ? input.username.trim() : '';
     const password = typeof input?.password === 'string' ? input.password : '';
     if (!username || !password) {
@@ -1020,12 +1171,7 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
     if (!checked.ok) return checked;
     const { origin } = checked;
     const credKey = makeCredentialKey(scope.primaryOrigin, scope.primaryAccountUserId, origin);
-    const writeGuard = {
-      credKey,
-      keyEpoch: getKeyEpoch(credKey),
-      scopeEpoch: globalScopeEpoch,
-      scopeKey: scope.scopeKey,
-    };
+    const writeGuard = captureWriteGuard(credKey, scope, origin);
     const apiKey = typeof input?.apiKey === 'string' ? input.apiKey.trim() : '';
     if (!apiKey) {
       return { ok: false, error: RELAY_BRIDGE_ERRORS.INVALID_API_KEY };
@@ -1172,8 +1318,7 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
     const prev = inFlightFetches.get(inFlightKey);
     if (prev) prev.controller.abort(RELAY_BRIDGE_ERRORS.REQUEST_CANCELED);
     inFlightFetches.set(inFlightKey, { credKey, origin, controller: externalController });
-    const startScopeEpoch = globalScopeEpoch;
-    const startKeyEpoch = getKeyEpoch(credKey);
+    const writeGuard = captureWriteGuard(credKey, scope, origin);
 
     const headers: Record<string, string> = {
       ...sanitizeOutgoingHeaders(input?.headers),
@@ -1201,8 +1346,7 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
       }
       if (
         response.status === 401
-        && globalScopeEpoch === startScopeEpoch
-        && getKeyEpoch(credKey) === startKeyEpoch
+        && isWriteStillValid(writeGuard)
         && state.credentials[credKey] === cred
         && !cred.stale
       ) {

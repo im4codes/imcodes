@@ -1494,10 +1494,22 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
         const stampTargetScope = (value: unknown): unknown => {
           if (!value || typeof value !== 'object') return value;
           const rec = value as Record<string, unknown>;
+          const rawRelay = typeof rec.relayOrigin === 'string' && rec.relayOrigin.trim()
+            ? rec.relayOrigin.trim()
+            : null;
+          let normalizedRelay: string | null = null;
+          if (rawRelay) {
+            try {
+              normalizedRelay = normalizeServerOrigin(rawRelay);
+            } catch {
+              normalizedRelay = null;
+            }
+          }
+          const isNonPrimary = Boolean(rawRelay && (!normalizedRelay || !activeOrigin || normalizedRelay !== activeOrigin));
           const stamped: Record<string, unknown> = {
             ...rec,
             ...(rec.relayOrigin == null && activeOrigin ? { relayOrigin: activeOrigin } : {}),
-            ...(rec.accountUserId == null && activePrimaryAccountUserId ? { accountUserId: activePrimaryAccountUserId } : {}),
+            ...(!isNonPrimary && rec.accountUserId == null && activePrimaryAccountUserId ? { accountUserId: activePrimaryAccountUserId } : {}),
           };
           if (rec.statusTarget && typeof rec.statusTarget === 'object') {
             stamped.statusTarget = stampTargetScope(rec.statusTarget);

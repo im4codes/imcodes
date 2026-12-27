@@ -747,6 +747,7 @@ describe('relay-bridge security, encryption, and CSP', () => {
     store.addServer('https://relay-c.example', 'Relay C');
     let activePrimary: string | null = 'https://relay-a.example';
     let activeAccount: string | null = 'primary-a';
+    let sessionUser: string | null = 'primary-a';
     const onAccountChanged = vi.fn();
 
     let releaseSave!: () => void;
@@ -771,6 +772,7 @@ describe('relay-bridge security, encryption, and CSP', () => {
       isTrustedSender: () => true,
       getActivePrimaryOrigin: () => activePrimary,
       getActivePrimaryAccountUserId: () => activeAccount,
+      verifyPrimaryAccountUserId: async () => sessionUser,
       onActivePrimaryAccountChanged: (next) => {
         activeAccount = next;
         onAccountChanged(next);
@@ -782,19 +784,32 @@ describe('relay-bridge security, encryption, and CSP', () => {
     // 1. Stale async saveApiKey completing after account switch must NOT write credential
     const staleSave = bridge.saveApiKey({ origin: 'https://relay-b.example', apiKey: 'stale-key' });
     await saveStartedP;
-    bridge.setActivePrimaryAccount({ userId: 'primary-b' });
+    sessionUser = 'primary-b';
+    expect(await bridge.setActivePrimaryAccount({ userId: 'primary-b' })).toEqual({ ok: true });
     expect(onAccountChanged).toHaveBeenCalledWith('primary-b');
     releaseSave();
     expect((await staleSave).ok).toBe(false);
 
     // Switch back to primary-a: stale credential must NOT exist
-    bridge.setActivePrimaryAccount({ userId: 'primary-a' });
+    sessionUser = 'primary-a';
+    expect(await bridge.setActivePrimaryAccount({ userId: 'primary-a' })).toEqual({ ok: true });
     const listAfterStale = bridge.listSaved();
     expect(listAfterStale.ok && listAfterStale.relays.find((r) => r.origin === 'https://relay-b.example')?.hasCredential).toBe(false);
 
-    // 2. Duplicate setActivePrimaryAccount with same userId does not fire spurious callback
+    // 1b. Renderer claiming another userId than the verified primary session must fail closed
+    sessionUser = 'primary-b';
+    expect(await bridge.setActivePrimaryAccount({ userId: 'primary-a' })).toEqual({
+      ok: false,
+      error: RELAY_BRIDGE_ERRORS.NOT_SIGNED_IN,
+    });
+    expect(activeAccount).toBeNull();
+    expect(bridge.listSaved()).toEqual({ ok: true, relays: [] });
+    sessionUser = 'primary-a';
+    expect(await bridge.setActivePrimaryAccount({ userId: 'primary-a' })).toEqual({ ok: true });
+
+    // 2. Duplicate setActivePrimaryAccount with same verified userId does not fire spurious callback
     const callsBefore = onAccountChanged.mock.calls.length;
-    bridge.setActivePrimaryAccount({ userId: 'primary-a' });
+    expect(await bridge.setActivePrimaryAccount({ userId: 'primary-a' })).toEqual({ ok: true });
     expect(onAccountChanged.mock.calls.length).toBe(callsBefore);
 
     // 3. Save a credential, start fetches WITHOUT requestId, then verify onActiveScopeChanged aborts all
@@ -835,5 +850,102 @@ describe('relay-bridge security, encryption, and CSP', () => {
       credentials: Record<string, unknown>;
     };
     expect(Object.keys(persisted.credentials)).toEqual([]);
+  });
+
+  it('cancels unpersisted first-time saveApiKey and loginWithPassword writes when origin is removed and re-added mid-flight', async () => {
+    const newOrigin = 'https://relay-first-time.example';
+    store.addServer(newOrigin, 'First Time');
+
+    let releaseFirst!: () => void;
+    let firstStarted!: () => void;
+    const firstStartedP = new Promise<void>((r) => { firstStarted = r; });
+    const firstGate = new Promise<void>((r) => { releaseFirst = r; });
+
+    let releaseLogin!: () => void;
+    let loginStarted!: () => void;
+    const loginStartedP = new Promise<void>((r) => { loginStarted = r; });
+    const loginGate = new Promise<void>((r) => { releaseLogin = r; });
+
+    const netFetch = vi.fn(async (url: string) => {
+      if (url === `${newOrigin}/api/auth/user/me`) {
+        firstStarted();
+        await firstGate;
+        return jsonResponse({ id: 'ext-1', username: 'ext1' });
+      }
+      if (url === `${newOrigin}/api/auth/password/login`) {
+        loginStarted();
+        await loginGate;
+        return jsonResponse({ ok: true, apiKey: 'k-login-first', keyId: 'kid-1', userId: 'ext-1' });
+      }
+      return jsonResponse({}, 404);
+    });
+
+    const bridge = createPcAppRelayBridge({
+      userDataDir: tempDir,
+      store,
+      isTrustedSender: () => true,
+      getActivePrimaryOrigin: () => 'https://relay-a.example',
+      getActivePrimaryAccountUserId: () => 'primary-a',
+      verifyPrimaryAccountUserId: async () => 'primary-a',
+      safeStorage: createFakeSafeStorage(),
+      netFetch,
+    });
+
+    // No credential has ever been persisted for newOrigin yet.
+    const pendingSave = bridge.saveApiKey({ origin: newOrigin, apiKey: 'k-first' });
+    await firstStartedP;
+    const pendingLogin = bridge.loginWithPassword({ origin: newOrigin, username: 'u', password: 'p' });
+    await loginStartedP;
+
+    store.removeServer(newOrigin);
+    bridge.removeCredentialsForOrigin(newOrigin);
+    store.addServer(newOrigin, 'First Time Re-added');
+
+    releaseFirst();
+    releaseLogin();
+    expect(await pendingSave).toEqual({ ok: false, error: RELAY_BRIDGE_ERRORS.REQUEST_CANCELED });
+    expect(await pendingLogin).toEqual({ ok: false, error: RELAY_BRIDGE_ERRORS.REQUEST_CANCELED });
+
+    const listed = bridge.listSaved();
+    expect(listed.ok && listed.relays.find((r) => r.origin === newOrigin)?.hasCredential).toBe(false);
+  });
+
+  it('rejects setActivePrimaryAccount when no verifier is configured or when primary session fails verification', async () => {
+    const bridgeNoVerifier = createPcAppRelayBridge({
+      userDataDir: tempDir,
+      store,
+      isTrustedSender: () => true,
+      getActivePrimaryOrigin: () => 'https://relay-a.example',
+      safeStorage: createFakeSafeStorage(),
+    });
+    expect(await bridgeNoVerifier.setActivePrimaryAccount({ userId: 'spoofed-u' })).toEqual({
+      ok: false,
+      error: RELAY_BRIDGE_ERRORS.NOT_SIGNED_IN,
+    });
+    expect(bridgeNoVerifier.listSaved()).toEqual({ ok: true, relays: [] });
+
+    // Stale async verification completing after onActiveScopeChanged must be discarded
+    let releaseVerify!: () => void;
+    let verifyStarted!: () => void;
+    const verifyStartedP = new Promise<void>((r) => { verifyStarted = r; });
+    const verifyGate = new Promise<void>((r) => { releaseVerify = r; });
+    const bridgeRace = createPcAppRelayBridge({
+      userDataDir: tempDir,
+      store,
+      isTrustedSender: () => true,
+      getActivePrimaryOrigin: () => 'https://relay-a.example',
+      verifyPrimaryAccountUserId: async () => {
+        verifyStarted();
+        await verifyGate;
+        return 'primary-a';
+      },
+      safeStorage: createFakeSafeStorage(),
+    });
+    const pendingVerify = bridgeRace.setActivePrimaryAccount({ userId: 'primary-a' });
+    await verifyStartedP;
+    bridgeRace.onActiveScopeChanged();
+    releaseVerify();
+    expect(await pendingVerify).toEqual({ ok: false, error: RELAY_BRIDGE_ERRORS.REQUEST_CANCELED });
+    expect(bridgeRace.listSaved()).toEqual({ ok: true, relays: [] });
   });
 });

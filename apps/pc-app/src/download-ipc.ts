@@ -320,14 +320,24 @@ export function createPcAppDownloadController(deps: PcAppDownloadControllerDeps)
 
     try {
       if (keepExistingData) {
+        let existingFd: fs.FileHandle | null = null;
         try {
-          fd = await fsOps.open(handle.filePath, 'r+');
-          const stat = await fd.stat();
-          initialSize = Number.isSafeInteger(stat.size) && stat.size >= 0 ? stat.size : 0;
+          existingFd = await fsOps.open(handle.filePath, 'r+');
         } catch (err) {
           if (!isErrnoWithCode(err, 'ENOENT')) {
             throw err;
           }
+        }
+        if (existingFd) {
+          try {
+            const stat = await existingFd.stat();
+            initialSize = Number.isSafeInteger(stat.size) && stat.size >= 0 ? stat.size : 0;
+            fd = existingFd;
+          } catch (err) {
+            await existingFd.close().catch(() => {});
+            throw err;
+          }
+        } else {
           fd = await fsOps.open(handle.filePath, 'wx+', 0o600);
           createdNewTarget = true;
           initialSize = 0;

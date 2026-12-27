@@ -4151,6 +4151,17 @@ describe('PC App V1 shell lifecycle, server menu switcher, and sandboxed server 
       },
       createMainWindow: (opts) => {
         const win = createFakeShellWindow({ webPreferences: opts.webPreferences });
+        Object.assign(win.webContents.session, {
+          fetch: async (url: string) => {
+            if (url === 'https://relay-a.example/api/auth/user/me') {
+              return new Response(JSON.stringify({ id: 'primary-u1', username: 'alice' }), {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+              });
+            }
+            return new Response('not found', { status: 404 });
+          },
+        });
         mainWin = win;
         return win;
       },
@@ -4168,8 +4179,12 @@ describe('PC App V1 shell lifecycle, server menu switcher, and sandboxed server 
       Object.assign(mainWin!.webContents, { mainFrame: trustedFrame });
       const ev: PcAppIpcInvokeEventLike = { sender: mainWin!.webContents, senderFrame: trustedFrame };
 
-      // Register active primary account via IPC
+      // Spoofed accountUserId mismatching verified primary session fails closed
       const setAccount = handlers.get('imcodes:pc-relay:set-active-account')!;
+      expect(await setAccount(ev, { userId: 'spoofed-u2' })).toEqual({ ok: false, error: 'not_signed_in' });
+      expect(shell.relayBridge.listSaved()).toEqual({ ok: true, relays: [] });
+
+      // Verified active primary account succeeds via main-process session fetch
       expect(await setAccount(ev, { userId: 'primary-u1' })).toEqual({ ok: true });
 
       // setActiveTarget stamps activeOrigin and activePrimaryAccountUserId when omitted by renderer
@@ -4189,6 +4204,24 @@ describe('PC App V1 shell lifecycle, server menu switcher, and sandboxed server 
         serverId: 'srv-1',
         sessionName: 'deck_a',
       });
+
+      // External relay target MUST NOT be stamped with activePrimaryAccountUserId
+      expect(await setActiveTarget(ev, {
+        relayOrigin: 'https://relay-b.example',
+        serverId: 'srv-1',
+        serverName: 'SrvB',
+        sessionName: 'deck_a',
+        label: 'B',
+        isSub: false,
+        state: 'idle',
+        recentMessages: [],
+      })).toBe(true);
+      expect(latestTarget).toMatchObject({
+        relayOrigin: 'https://relay-b.example',
+        serverId: 'srv-1',
+        sessionName: 'deck_a',
+      });
+      expect((latestTarget as { accountUserId?: unknown })?.accountUserId).toBeUndefined();
 
       // Save external credential and start an in-flight fetch (no requestId)
       expect((await shell.relayBridge.saveApiKey({ origin: 'https://relay-b.example', apiKey: 'k-b' })).ok).toBe(true);
