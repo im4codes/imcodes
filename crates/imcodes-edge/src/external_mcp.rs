@@ -428,7 +428,29 @@ fn parse_hex_digits(chars: &[char], start: usize, count: usize) -> Option<u32> {
     Some(val)
 }
 
-fn parse_char_class_atom(chars: &[char], i: &mut usize) -> Result<Option<u32>, ()> {
+fn parse_legacy_octal(chars: &[char], first_digit: char, i: &mut usize) -> u32 {
+    let mut val = first_digit as u32 - '0' as u32;
+    let max_extra = if first_digit <= '3' { 2 } else { 1 };
+    let mut count = 0;
+    while count < max_extra {
+        if let Some(&c) = chars.get(*i) {
+            if ('0'..='7').contains(&c) {
+                val = (val << 3) | (c as u32 - '0' as u32);
+                *i += 1;
+                count += 1;
+                continue;
+            }
+        }
+        break;
+    }
+    val
+}
+
+fn parse_char_class_atom(
+    chars: &[char],
+    i: &mut usize,
+    saw_k_escape: &mut bool,
+) -> Result<Option<u32>, ()> {
     let ch = *chars.get(*i).ok_or(())?;
     *i += 1;
     if ch != '\\' {
@@ -444,27 +466,11 @@ fn parse_char_class_atom(chars: &[char], i: &mut usize) -> Result<Option<u32>, (
         'r' => Ok(Some(0x0D)),
         't' => Ok(Some(0x09)),
         'v' => Ok(Some(0x0B)),
-        '0' => {
-            if chars.get(*i).is_some_and(|c| ('0'..='7').contains(c)) {
-                // Legacy octal escape inside character class.
-                let mut val = 0u32;
-                let mut digits = 0;
-                while digits < 2 {
-                    if let Some(&c) = chars.get(*i) {
-                        if ('0'..='7').contains(&c) {
-                            val = (val << 3) | (c as u32 - '0' as u32);
-                            *i += 1;
-                            digits += 1;
-                            continue;
-                        }
-                    }
-                    break;
-                }
-                Ok(Some(val))
-            } else {
-                Ok(Some(0))
-            }
+        'k' => {
+            *saw_k_escape = true;
+            Ok(Some('k' as u32))
         }
+        '0'..='7' => Ok(Some(parse_legacy_octal(chars, esc, i))),
         'x' => {
             if let Some(code) = parse_hex_digits(chars, *i, 2) {
                 *i += 2;
@@ -474,7 +480,31 @@ fn parse_char_class_atom(chars: &[char], i: &mut usize) -> Result<Option<u32>, (
             }
         }
         'u' => {
-            if let Some(code) = parse_hex_digits(chars, *i, 4) {
+            if chars.get(*i) == Some(&'{') {
+                let mut j = *i + 1;
+                let mut val: u32 = 0;
+                let mut digits = 0usize;
+                let mut valid = true;
+                while j < chars.len() && chars[j] != '}' {
+                    if let Some(d) = chars[j].to_digit(16) {
+                        val = val.saturating_mul(16).saturating_add(d);
+                        if val > 0x10FFFF {
+                            valid = false;
+                        }
+                        digits += 1;
+                        j += 1;
+                    } else {
+                        valid = false;
+                        break;
+                    }
+                }
+                if valid && digits > 0 && chars.get(j) == Some(&'}') {
+                    *i = j + 1;
+                    Ok(Some(val))
+                } else {
+                    Ok(Some('u' as u32))
+                }
+            } else if let Some(code) = parse_hex_digits(chars, *i, 4) {
                 *i += 4;
                 Ok(Some(code))
             } else {
@@ -497,17 +527,162 @@ fn parse_char_class_atom(chars: &[char], i: &mut usize) -> Result<Option<u32>, (
     }
 }
 
-/// Zero-dependency ECMAScript `new RegExp(pattern)` (non-unicode mode) syntax validator.
-/// Accepts valid JS features (lookaheads, lookbehinds, named groups, non-capturing groups,
-/// lazy quantifiers) while rejecting syntax errors that would cause the server to reject
-/// the schema via `new RegExp(...)`.
+fn parse_unicode_escape_in_ident(chars: &[char], i: &mut usize) -> Option<char> {
+    // Expects chars[*i] == '\\' and chars[*i + 1] == 'u'.
+    if chars.get(*i) != Some(&'\\') || chars.get(*i + 1) != Some(&'u') {
+        return None;
+    }
+    let mut j = *i + 2;
+    let code = if chars.get(j) == Some(&'{') {
+        j += 1;
+        let mut val: u32 = 0;
+        let mut digits = 0usize;
+        while j < chars.len() && chars[j] != '}' {
+            let d = chars[j].to_digit(16)?;
+            val = val.saturating_mul(16).saturating_add(d);
+            if val > 0x10FFFF {
+                return None;
+            }
+            digits += 1;
+            j += 1;
+        }
+        if digits == 0 || chars.get(j) != Some(&'}') {
+            return None;
+        }
+        j += 1;
+        val
+    } else {
+        let hi = parse_hex_digits(chars, j, 4)?;
+        j += 4;
+        if (0xD800..=0xDBFF).contains(&hi) {
+            if chars.get(j) == Some(&'\\') && chars.get(j + 1) == Some(&'u') {
+                let lo = parse_hex_digits(chars, j + 2, 4)?;
+                if !(0xDC00..=0xDFFF).contains(&lo) {
+                    return None;
+                }
+                j += 6;
+                0x10000 + (((hi - 0xD800) << 10) | (lo - 0xDC00))
+            } else {
+                return None;
+            }
+        } else {
+            hi
+        }
+    };
+    let ch = char::from_u32(code)?;
+    *i = j;
+    Some(ch)
+}
+
+fn is_ident_start_char(c: char) -> bool {
+    c == '_' || c == '$' || c.is_alphabetic()
+}
+
+fn is_ident_part_char(c: char) -> bool {
+    c == '_' || c == '$' || c == '\u{200C}' || c == '\u{200D}' || c.is_alphanumeric()
+}
+
+fn parse_regexp_identifier_name(chars: &[char], i: &mut usize, terminator: char) -> Option<String> {
+    let mut name = String::new();
+    let mut is_first = true;
+    while *i < chars.len() {
+        let ch = chars[*i];
+        if ch == terminator {
+            if name.is_empty() {
+                return None;
+            }
+            *i += 1;
+            return Some(name);
+        }
+        let decoded = if ch == '\\' {
+            parse_unicode_escape_in_ident(chars, i)?
+        } else {
+            *i += 1;
+            ch
+        };
+        if is_first {
+            if !is_ident_start_char(decoded) {
+                return None;
+            }
+            is_first = false;
+        } else if !is_ident_part_char(decoded) {
+            return None;
+        }
+        name.push(decoded);
+    }
+    None
+}
+
+fn parse_inline_modifier_group(chars: &[char], i: &mut usize) -> bool {
+    // Expects chars[*i] to be the first char after "(?".
+    let mut add_mask: u8 = 0;
+    let mut remove_mask: u8 = 0;
+    let mut in_remove = false;
+    while *i < chars.len() {
+        let ch = chars[*i];
+        *i += 1;
+        match ch {
+            'i' | 'm' | 's' => {
+                let bit = match ch {
+                    'i' => 1u8,
+                    'm' => 2u8,
+                    _ => 4u8,
+                };
+                if ((add_mask | remove_mask) & bit) != 0 {
+                    return false;
+                }
+                if in_remove {
+                    remove_mask |= bit;
+                } else {
+                    add_mask |= bit;
+                }
+            }
+            '-' => {
+                if in_remove {
+                    return false;
+                }
+                in_remove = true;
+            }
+            ':' => {
+                return (add_mask | remove_mask) != 0;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+struct RegexScope {
+    own_name: Option<String>,
+    committed_names: HashSet<String>,
+    current_alt_names: HashSet<String>,
+    // Whether the closing `)` produces a quantifiable atom
+    // (false for lookbehind assertions `(?<=...)` and `(?<!...)`).
+    quantifiable: bool,
+}
+
+/// Zero-dependency ECMAScript `new RegExp(pattern)` (Annex B non-unicode mode, ES2025)
+/// syntax validator. Accepts valid JS features (lookaheads, lookbehinds, named groups
+/// including duplicate names across disjunction alternatives, `\k<name>` forward/backward
+/// references, inline pattern modifiers `(?ims-ims:...)`, non-capturing groups, lazy
+/// quantifiers) while rejecting syntax errors that would cause the server to reject the
+/// schema via `new RegExp(...)`.
 fn is_valid_ecmascript_regex(pattern: &str) -> bool {
     let chars: Vec<char> = pattern.chars().collect();
     let mut i = 0usize;
-    // Stack entries represent whether the closing `)` produces a quantifiable atom
-    // (false for lookbehind assertions `(?<=...)` and `(?<!...)`).
-    let mut group_stack: Vec<bool> = Vec::new();
-    let mut seen_group_names: HashSet<String> = HashSet::new();
+    let mut scopes: Vec<RegexScope> = vec![RegexScope {
+        own_name: None,
+        committed_names: HashSet::new(),
+        current_alt_names: HashSet::new(),
+        quantifiable: false,
+    }];
+    let mut all_group_names: HashSet<String> = HashSet::new();
+    // Each `\k` outside a character class records Some(decoded_name) if it has valid
+    // `\k<RegExpIdentifierName>` syntax, or None otherwise. When any named capturing
+    // group exists in the pattern, every entry must be Some(name) in `all_group_names`,
+    // and `\k` inside a character class is also a SyntaxError.
+    let mut named_refs: Vec<Option<String>> = Vec::new();
+    let mut saw_k_escape_in_class = false;
     let mut atom_quantifiable = false;
 
     while i < chars.len() {
@@ -519,7 +694,25 @@ fn is_valid_ecmascript_regex(pattern: &str) -> bool {
                     return false; // trailing unescaped backslash
                 };
                 i += 1;
-                atom_quantifiable = !matches!(esc, 'b' | 'B');
+                if esc == 'k' {
+                    if chars.get(i) == Some(&'<') {
+                        let save_i = i;
+                        i += 1;
+                        if let Some(name) = parse_regexp_identifier_name(&chars, &mut i, '>') {
+                            named_refs.push(Some(name));
+                        } else {
+                            // If the pattern has no named capturing groups, JS treats `\k`
+                            // as an identity escape and continues parsing `<...>` normally.
+                            named_refs.push(None);
+                            i = save_i;
+                        }
+                    } else {
+                        named_refs.push(None);
+                    }
+                    atom_quantifiable = true;
+                } else {
+                    atom_quantifiable = !matches!(esc, 'b' | 'B');
+                }
             }
             '[' => {
                 i += 1;
@@ -546,7 +739,8 @@ fn is_valid_ecmascript_regex(pattern: &str) -> bool {
                         expect_range_end = true;
                         continue;
                     }
-                    let Ok(atom) = parse_char_class_atom(&chars, &mut i) else {
+                    let Ok(atom) = parse_char_class_atom(&chars, &mut i, &mut saw_k_escape_in_class)
+                    else {
                         return false;
                     };
                     if expect_range_end {
@@ -573,43 +767,57 @@ fn is_valid_ecmascript_regex(pattern: &str) -> bool {
                     match chars.get(i) {
                         Some(':') | Some('=') | Some('!') => {
                             i += 1;
-                            group_stack.push(true);
+                            scopes.push(RegexScope {
+                                own_name: None,
+                                committed_names: HashSet::new(),
+                                current_alt_names: HashSet::new(),
+                                quantifiable: true,
+                            });
+                        }
+                        Some('i') | Some('m') | Some('s') | Some('-') => {
+                            if !parse_inline_modifier_group(&chars, &mut i) {
+                                return false;
+                            }
+                            scopes.push(RegexScope {
+                                own_name: None,
+                                committed_names: HashSet::new(),
+                                current_alt_names: HashSet::new(),
+                                quantifiable: true,
+                            });
                         }
                         Some('<') => {
                             i += 1;
                             match chars.get(i) {
                                 Some('=') | Some('!') => {
                                     i += 1;
-                                    group_stack.push(false);
+                                    scopes.push(RegexScope {
+                                        own_name: None,
+                                        committed_names: HashSet::new(),
+                                        current_alt_names: HashSet::new(),
+                                        quantifiable: false,
+                                    });
                                 }
                                 Some(_) => {
                                     // Named capturing group (?<name>...)
-                                    let name_start = i;
-                                    while i < chars.len() && chars[i] != '>' {
-                                        i += 1;
-                                    }
-                                    if i >= chars.len() || i == name_start {
-                                        return false;
-                                    }
-                                    let name: String = chars[name_start..i].iter().collect();
-                                    let mut name_chars = name.chars();
-                                    let Some(first) = name_chars.next() else {
+                                    let Some(name) =
+                                        parse_regexp_identifier_name(&chars, &mut i, '>')
+                                    else {
                                         return false;
                                     };
-                                    let valid_start = first == '_'
-                                        || first == '$'
-                                        || first.is_alphabetic();
-                                    let valid_rest = name_chars.all(|c| {
-                                        c == '_' || c == '$' || c.is_alphanumeric()
+                                    let dup = scopes.iter().any(|s| {
+                                        s.own_name.as_deref() == Some(name.as_str())
+                                            || s.current_alt_names.contains(&name)
                                     });
-                                    if !valid_start || !valid_rest {
+                                    if dup {
                                         return false;
                                     }
-                                    if !seen_group_names.insert(name) {
-                                        return false;
-                                    }
-                                    i += 1; // consume '>'
-                                    group_stack.push(true);
+                                    all_group_names.insert(name.clone());
+                                    scopes.push(RegexScope {
+                                        own_name: Some(name),
+                                        committed_names: HashSet::new(),
+                                        current_alt_names: HashSet::new(),
+                                        quantifiable: true,
+                                    });
                                 }
                                 None => return false,
                             }
@@ -617,16 +825,38 @@ fn is_valid_ecmascript_regex(pattern: &str) -> bool {
                         _ => return false,
                     }
                 } else {
-                    group_stack.push(true);
+                    scopes.push(RegexScope {
+                        own_name: None,
+                        committed_names: HashSet::new(),
+                        current_alt_names: HashSet::new(),
+                        quantifiable: true,
+                    });
                 }
                 atom_quantifiable = false;
             }
             ')' => {
-                let Some(quantifiable) = group_stack.pop() else {
+                if scopes.len() <= 1 {
                     return false;
-                };
+                }
+                let closed = scopes.pop().expect("len > 1 checked");
                 i += 1;
-                atom_quantifiable = quantifiable;
+                if let Some(parent) = scopes.last_mut() {
+                    if let Some(name) = closed.own_name {
+                        parent.current_alt_names.insert(name);
+                    }
+                    parent.current_alt_names.extend(closed.committed_names);
+                    parent.current_alt_names.extend(closed.current_alt_names);
+                }
+                atom_quantifiable = closed.quantifiable;
+            }
+            '|' => {
+                i += 1;
+                if let Some(scope) = scopes.last_mut() {
+                    scope
+                        .committed_names
+                        .extend(scope.current_alt_names.drain());
+                }
+                atom_quantifiable = false;
             }
             '*' | '+' | '?' => {
                 if !atom_quantifiable {
@@ -653,7 +883,7 @@ fn is_valid_ecmascript_regex(pattern: &str) -> bool {
                     atom_quantifiable = true;
                 }
             }
-            '^' | '$' | '|' => {
+            '^' | '$' => {
                 i += 1;
                 atom_quantifiable = false;
             }
@@ -664,7 +894,25 @@ fn is_valid_ecmascript_regex(pattern: &str) -> bool {
         }
     }
 
-    group_stack.is_empty()
+    if scopes.len() != 1 {
+        return false;
+    }
+
+    if !all_group_names.is_empty() {
+        if saw_k_escape_in_class {
+            return false;
+        }
+        for r in named_refs {
+            let Some(name) = r else {
+                return false;
+            };
+            if !all_group_names.contains(&name) {
+                return false;
+            }
+        }
+    }
+
+    true
 }
 
 fn check_allowed_keys(obj: &Map<String, Value>, required: &[&str], optional: &[&str]) -> bool {
@@ -3547,6 +3795,49 @@ mod tests {
                         "accessClass": "admin"
                     },
                     {
+                        "name": "bad_named_backref",
+                        "description": "Missing named backreference target",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "x": { "type": "string", "pattern": "(?<id>[0-9]+)-\\k<typo>" }
+                            }
+                        }
+                    },
+                    {
+                        "name": "bad_incomplete_k",
+                        "description": "Incomplete \\k with named group",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "x": { "type": "string", "pattern": "(?<id>[0-9]+)-\\k" }
+                            }
+                        }
+                    },
+                    {
+                        "name": "bad_named_backref_prop",
+                        "description": "Invalid named backref in patternProperties key",
+                        "inputSchema": {
+                            "type": "object",
+                            "patternProperties": {
+                                "(?<id>[a-z]+)-\\k<missing>": { "type": "string" }
+                            }
+                        }
+                    },
+                    {
+                        "name": "inline_mod_tool",
+                        "description": "Tool using valid ES2025 inline modifier and named backref",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "code": { "type": "string", "pattern": "(?i:abc)-(?<id>[0-9]+)-\\k<id>" }
+                            },
+                            "patternProperties": {
+                                "^(?i:x_)[a-z]+$": { "type": "string" }
+                            }
+                        }
+                    },
+                    {
                         "name": "valid_tool",
                         "description": "Healthy tool",
                         "inputSchema": {
@@ -3566,19 +3857,58 @@ mod tests {
         });
         let cat = parse_tools_list_response(resp.to_string().as_bytes(), "req-1", &desc, 128).unwrap();
         assert_eq!(cat.group_summary.len(), 240);
-        assert_eq!(cat.tools.len(), 1);
-        assert_eq!(cat.tools[0].name, "valid_tool");
+        let kept_names: Vec<&str> = cat.tools.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(kept_names, vec!["inline_mod_tool", "valid_tool"]);
         assert_eq!(cat.tools[0].access_class, "execute");
+        assert_eq!(cat.tools[1].access_class, "execute");
 
-        // Direct JS regex validator coverage
-        assert!(is_valid_ecmascript_regex(""));
-        assert!(is_valid_ecmascript_regex("^(?=.*[a-z])[a-z0-9]+$"));
-        assert!(is_valid_ecmascript_regex("(?<=pre)foo(?:bar|baz)+?"));
-        assert!(is_valid_ecmascript_regex("(?<tok>[a-f0-9]{2,4}?)"));
-        assert!(is_valid_ecmascript_regex(r"[a-z\]\\]+"));
-        assert!(is_valid_ecmascript_regex("a{0,0}"));
-        assert!(is_valid_ecmascript_regex("a{1,}"));
-        assert!(is_valid_ecmascript_regex("a{not_a_quantifier}"));
+        // Direct JS regex validator coverage (ECMAScript 2025 Annex B non-unicode)
+        for good in [
+            "",
+            "^(?=.*[a-z])[a-z0-9]+$",
+            "(?<=pre)foo(?:bar|baz)+?",
+            "(?<tok>[a-f0-9]{2,4}?)",
+            r"[a-z\]\\]+",
+            "a{0,0}",
+            "a{1,}",
+            "a{not_a_quantifier}",
+            // Named backreferences (backward, forward, escaped, Annex B without named groups)
+            r"(?<id>[0-9]+)-\k<id>",
+            r"\k<id>-(?<id>[0-9]+)",
+            r"(?<a\u0062>x)-\k<ab>",
+            r"(?<ab>x)-\k<a\u0062>",
+            r"(?<a\u{62}>x)-\k<ab>",
+            r"(?<a\u0031>x)-\k<a1>",
+            r"\k<typo>",
+            r"\k",
+            r"\k<>",
+            r"\k<id",
+            r"\k<1bad>",
+            r"[\k]",
+            r"[\k<x>]",
+            // ES2025 duplicate named groups across alternatives
+            r"(?<a>x)|(?<a>y)",
+            r"((?<a>x)|(?<a>y))-\k<a>",
+            r"(?:(?<a>x)(?<b>y))|(?:(?<a>z)(?<b>w))",
+            r"(?<a>x(?<b>y))|(?<b>z)",
+            r"(?<a>(?<b>x))|(?<b>(?<a>y))",
+            r"(?<=a(?<x>b))\k<x>",
+            // ES2025 inline pattern modifiers
+            "(?i:abc)",
+            "(?-i:abc)",
+            "(?ims:abc)",
+            "(?im-s:abc)",
+            "(?-ims:abc)",
+            "(?i-:abc)",
+            "(?i:a(?-i:b))",
+            "(?i:abc)+",
+            "(?m-s:^a.b$)",
+            // Annex B lookahead quantifiers
+            "(?=a)+",
+            "(?!a)*",
+        ] {
+            assert!(is_valid_ecmascript_regex(good), "expected valid regex: {good}");
+        }
         for bad in [
             "[",
             "(abc",
@@ -3591,13 +3921,55 @@ mod tests {
             "(?<bad",
             "(?<>a)",
             "(?<n>a)(?<n>b)",
+            r"(?<a>x|(?<a>y))",
+            r"((?<a>x)|(?<a>y))(?<a>z)",
+            r"(?<a>(?<b>x))(?<b>y)",
+            r"((?<a>x)|(?<b>y))((?<b>z)|(?<a>w))",
+            r"(?<a\u0062>x)(?<ab>y)",
+            // Invalid named backreferences when named capturing groups exist
+            r"(?<id>[0-9]+)-\k<typo>",
+            r"(?<id>[0-9]+)-\k",
+            r"(?<id>[0-9]+)-\k<>",
+            r"(?<id>[0-9]+)-\k<id",
+            r"(?<id>[0-9]+)-\k<1bad>",
+            r"(?<id>[0-9]+)-[\k<id>]",
+            r"(?<id>[0-9]+)-[\k]",
+            r"[\k<id>](?<id>a)",
+            r"(?<id>[0-9]+)-\k<a-b>",
+            r"(?<a-b>x)",
+            r"(?<\u0031>x)",
+            r"(?<\x41>x)",
+            // Invalid ES2025 inline pattern modifiers
+            "(?-:abc)",
+            "(?ii:abc)",
+            "(?i-i:abc)",
+            "(?ims-ims:abc)",
+            "(?i--s:abc)",
+            "(?-i-m-s:x)",
+            "(?g:abc)",
+            "(?u:abc)",
+            "(?v:abc)",
+            "(?y:abc)",
+            "(?d:abc)",
+            "(?i)",
+            "(?i:abc",
+            // Quantifiers & character class ranges
             "a{5,2}",
             "a{9999999999999999999999,1}",
             "a++",
             "a??+",
             "a{1,2}+",
             "(?<=a)+",
+            "(?<!a)?",
+            r"\b+",
+            r"\B?",
             "[z-a]",
+            r"[\08-\09]",
+            r"[\77-\78]",
+            r"[\100-\077]",
+            r"[\u0062-a]",
+            r"[\u{62}-a]",
+            r"\k<a(b>",
         ] {
             assert!(!is_valid_ecmascript_regex(bad), "expected invalid regex: {bad}");
         }
