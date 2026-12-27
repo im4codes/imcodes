@@ -273,4 +273,124 @@ describe('CollabMessageCard via ChatView', () => {
     )).toBe(false);
     expect(notifyUnavailable).toHaveBeenCalledWith('Offline Box');
   });
+
+  it('prefers switching aggregate tab inside Aggregate Workspace and falls back cleanly for misses, invalid names, sub-sessions, and single-server mode', () => {
+    const navigateToTargetServerAndSession = vi.fn();
+    const notifyUnavailable = vi.fn();
+    const trySelectAggregateTab = vi.fn((sid: string, session: string) => sid === 'srv_k1' && session === 'deck_cd_brain');
+
+    // 1. In Aggregate Workspace, pinned main session switches tab directly without calling server navigation
+    expect(dispatchCollabJump(
+      { serverId: 'srv_k1', serverName: 'k1-srv', sessionName: 'deck_cd_brain', project: 'cd' },
+      {
+        servers: [{ id: 'srv_k1' }, { id: 'srv_mini' }],
+        isAggregateViewActive: true,
+        trySelectAggregateTab,
+        navigateToTargetServerAndSession,
+        notifyUnavailable,
+      },
+    )).toBe(true);
+    expect(trySelectAggregateTab).toHaveBeenCalledWith('srv_k1', 'deck_cd_brain');
+    expect(navigateToTargetServerAndSession).not.toHaveBeenCalled();
+    expect(notifyUnavailable).not.toHaveBeenCalled();
+
+    // 2. In Aggregate Workspace, unpinned main session falls back to single-server navigation (no preferWorkspaceAggregate)
+    trySelectAggregateTab.mockClear();
+    navigateToTargetServerAndSession.mockClear();
+    expect(dispatchCollabJump(
+      { serverId: 'srv_mini', serverName: 'mini', sessionName: 'deck_other_brain', project: 'other' },
+      {
+        servers: [{ id: 'srv_k1' }, { id: 'srv_mini' }],
+        isAggregateViewActive: true,
+        trySelectAggregateTab,
+        navigateToTargetServerAndSession,
+        notifyUnavailable,
+      },
+    )).toBe(true);
+    expect(trySelectAggregateTab).toHaveBeenCalledWith('srv_mini', 'deck_other_brain');
+    expect(navigateToTargetServerAndSession).toHaveBeenCalledWith('srv_mini', 'deck_other_brain');
+
+    // 3. In Aggregate Workspace, invalid sessionName falls back to server navigation with null session
+    trySelectAggregateTab.mockClear();
+    navigateToTargetServerAndSession.mockClear();
+    expect(dispatchCollabJump(
+      { serverId: 'srv_k1', serverName: 'k1-srv', sessionName: 'deck_bad', project: 'cd' },
+      {
+        servers: [{ id: 'srv_k1' }],
+        isAggregateViewActive: true,
+        trySelectAggregateTab,
+        navigateToTargetServerAndSession,
+        notifyUnavailable,
+      },
+    )).toBe(true);
+    expect(trySelectAggregateTab).not.toHaveBeenCalled();
+    expect(navigateToTargetServerAndSession).toHaveBeenCalledWith('srv_k1', null);
+
+    // 4. In Aggregate Workspace, sub-session routes with preferWorkspaceAggregate: true
+    trySelectAggregateTab.mockClear();
+    navigateToTargetServerAndSession.mockClear();
+    expect(dispatchCollabJump(
+      { serverId: 'srv_k1', serverName: 'k1-srv', sessionName: 'deck_sub_worker1', project: 'cd' },
+      {
+        servers: [{ id: 'srv_k1' }],
+        isAggregateViewActive: true,
+        trySelectAggregateTab,
+        navigateToTargetServerAndSession,
+        notifyUnavailable,
+      },
+    )).toBe(true);
+    expect(trySelectAggregateTab).not.toHaveBeenCalled();
+    expect(navigateToTargetServerAndSession).toHaveBeenCalledWith('srv_k1', 'deck_sub_worker1', { preferWorkspaceAggregate: true });
+
+    // 5. Outside Aggregate Workspace, pinned target still uses single-server navigation and never touches aggregate tab switcher
+    trySelectAggregateTab.mockClear();
+    navigateToTargetServerAndSession.mockClear();
+    expect(dispatchCollabJump(
+      { serverId: 'srv_k1', serverName: 'k1-srv', sessionName: 'deck_cd_brain', project: 'cd' },
+      {
+        servers: [{ id: 'srv_k1' }],
+        isAggregateViewActive: false,
+        trySelectAggregateTab,
+        navigateToTargetServerAndSession,
+        notifyUnavailable,
+      },
+    )).toBe(true);
+    expect(trySelectAggregateTab).not.toHaveBeenCalled();
+    expect(navigateToTargetServerAndSession).toHaveBeenCalledWith('srv_k1', 'deck_cd_brain');
+
+    // 6. In Aggregate Workspace, missing server not in aggregate tabs reports unavailable
+    trySelectAggregateTab.mockClear();
+    navigateToTargetServerAndSession.mockClear();
+    expect(dispatchCollabJump(
+      { serverId: 'srv_ghost', serverName: 'Ghost Box', sessionName: 'deck_cd_brain', project: 'cd' },
+      {
+        servers: [{ id: 'srv_k1' }],
+        isAggregateViewActive: true,
+        trySelectAggregateTab,
+        navigateToTargetServerAndSession,
+        notifyUnavailable,
+      },
+    )).toBe(false);
+    expect(trySelectAggregateTab).toHaveBeenCalledWith('srv_ghost', 'deck_cd_brain');
+    expect(navigateToTargetServerAndSession).not.toHaveBeenCalled();
+    expect(notifyUnavailable).toHaveBeenCalledWith('Ghost Box');
+
+    // 7. In Aggregate Workspace, shared-in server absent from deps.servers still succeeds when trySelectAggregateTab hits an available tab
+    const hitSharedAgg = vi.fn((sid: string, session: string) => sid === 'srv_shared' && session === 'deck_shared_brain');
+    notifyUnavailable.mockClear();
+    navigateToTargetServerAndSession.mockClear();
+    expect(dispatchCollabJump(
+      { serverId: 'srv_shared', serverName: 'Shared Box', sessionName: 'deck_shared_brain', project: 'shared' },
+      {
+        servers: [{ id: 'srv_k1' }],
+        isAggregateViewActive: true,
+        trySelectAggregateTab: hitSharedAgg,
+        navigateToTargetServerAndSession,
+        notifyUnavailable,
+      },
+    )).toBe(true);
+    expect(hitSharedAgg).toHaveBeenCalledWith('srv_shared', 'deck_shared_brain');
+    expect(navigateToTargetServerAndSession).not.toHaveBeenCalled();
+    expect(notifyUnavailable).not.toHaveBeenCalled();
+  });
 });

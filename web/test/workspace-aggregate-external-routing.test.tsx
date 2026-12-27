@@ -27,6 +27,7 @@ const {
   appUrlListeners,
   watchCommandHandlers,
   taskModeHandlers,
+  collabJumpHandlers,
   deferredControllers,
 } = vi.hoisted(() => ({
   nativeState: {
@@ -57,6 +58,7 @@ const {
   taskModeHandlers: {
     onJumpToSession: null as null | ((serverId: string, sessionName: string, taskContext?: Record<string, unknown>) => void),
   },
+  collabJumpHandlers: new Map<string, (target: Record<string, unknown>) => void>(),
   deferredControllers: {
     deferShares: false,
     resolveShares: null as null | ((res: Response) => void),
@@ -231,24 +233,30 @@ vi.mock('../src/components/SessionPane.js', () => ({
   ),
 }));
 vi.mock('../src/components/StableSessionPane.js', () => ({
-  StableSessionPane: ({ isActive, session, pendingPrefillText, pendingTaskQuote }: any) => (
-    <div
-      data-testid={`session-pane-${session.name}`}
-      data-active={String(Boolean(isActive))}
-      data-pending-prefill={pendingPrefillText ?? ''}
-      data-task-quote={pendingTaskQuote?.quote ?? ''}
-    />
-  ),
+  StableSessionPane: ({ isActive, session, pendingPrefillText, pendingTaskQuote, onCollabJump }: any) => {
+    if (onCollabJump && session?.name) collabJumpHandlers.set(session.name, onCollabJump);
+    return (
+      <div
+        data-testid={`session-pane-${session.name}`}
+        data-active={String(Boolean(isActive))}
+        data-pending-prefill={pendingPrefillText ?? ''}
+        data-task-quote={pendingTaskQuote?.quote ?? ''}
+      />
+    );
+  },
 }));
 vi.mock('../src/components/StableSubSessionWindow.js', () => ({
-  StableSubSessionWindow: ({ sub, visible, pendingPrefillText, pendingTaskQuote }: any) => (
-    <div
-      data-testid={`subsession-window-${sub.id}`}
-      data-visible={String(Boolean(visible))}
-      data-pending-prefill={pendingPrefillText ?? ''}
-      data-task-quote={pendingTaskQuote?.quote ?? ''}
-    />
-  ),
+  StableSubSessionWindow: ({ sub, visible, pendingPrefillText, pendingTaskQuote, onCollabJump }: any) => {
+    if (onCollabJump && sub?.sessionName) collabJumpHandlers.set(sub.sessionName, onCollabJump);
+    return (
+      <div
+        data-testid={`subsession-window-${sub.id}`}
+        data-visible={String(Boolean(visible))}
+        data-pending-prefill={pendingPrefillText ?? ''}
+        data-task-quote={pendingTaskQuote?.quote ?? ''}
+      />
+    );
+  },
 }));
 vi.mock('../src/components/SubSessionBar.js', () => ({
   SUBSESSION_BAR_COLLAPSED_STORAGE_KEY: 'subsession_bar_collapsed',
@@ -334,6 +342,7 @@ describe('Workspace Aggregate external routing P0 regressions', () => {
     appUrlListeners.clear();
     watchCommandHandlers.clear();
     taskModeHandlers.onJumpToSession = null;
+    collabJumpHandlers.clear();
     nativeState.isNative = false;
     nativeState.platform = 'web';
     nativeState.serverUrl = null;
@@ -2024,5 +2033,171 @@ describe('Workspace Aggregate external routing P0 regressions', () => {
     expect(openedShareTargets.filter((t) => t.kind === 'server')).toHaveLength(1);
     expect(screen.queryByTestId('subsession-window-shared2')?.getAttribute('data-visible')).not.toBe('true');
     expect(screen.queryByTestId('subsession-window-shared2')?.getAttribute('data-pending-prefill') ?? '').toBe('');
+  }, 15_000);
+
+  it('Collab jump in Aggregate Workspace switches directly to pinned cross-server tab (and stays on active tab) without exiting', async () => {
+    const { App } = await import('../src/app.js');
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
+    });
+
+    fireEvent.click(screen.getByTestId('server-icon-workspace'));
+    await waitFor(() => {
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+      expect(collabJumpHandlers.has('deck_alpha_brain')).toBe(true);
+    });
+
+    act(() => {
+      collabJumpHandlers.get('deck_alpha_brain')!({
+        serverId: 'srv-2',
+        serverName: 'mini',
+        sessionName: 'deck_beta_brain',
+        project: 'beta',
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+      expect(screen.getByTestId('session-pane-deck_beta_brain').getAttribute('data-active')).toBe('true');
+    });
+
+    // Jumping to the already-active aggregate tab stays safely in Aggregate Workspace
+    act(() => {
+      collabJumpHandlers.get('deck_beta_brain')!({
+        serverId: 'srv-2',
+        serverName: 'mini',
+        sessionName: 'deck_beta_brain',
+        project: 'beta',
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+      expect(screen.getByTestId('session-pane-deck_beta_brain').getAttribute('data-active')).toBe('true');
+    });
+  }, 15_000);
+
+  it('Collab jump in Aggregate Workspace falls back to single-server view for an unpinned main session', async () => {
+    const { App } = await import('../src/app.js');
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
+    });
+
+    fireEvent.click(screen.getByTestId('server-icon-workspace'));
+    await waitFor(() => {
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+      expect(collabJumpHandlers.has('deck_alpha_brain')).toBe(true);
+    });
+
+    act(() => {
+      collabJumpHandlers.get('deck_alpha_brain')!({
+        serverId: 'srv-2',
+        serverName: 'mini',
+        sessionName: 'deck_decoy_brain',
+        project: 'decoy',
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('false');
+      expect(screen.getByTestId('session-pane-deck_decoy_brain').getAttribute('data-active')).toBe('true');
+    });
+  }, 15_000);
+
+  it('Collab jump in Aggregate Workspace keeps aggregate mode for a sub-session under a pinned parent and exits for an unpinned parent', async () => {
+    subSessionsByServerState.set('srv-2', [
+      {
+        id: 'pinnedsub',
+        server_id: 'srv-2',
+        session_name: 'deck_sub_pinnedsub',
+        parent_session: 'deck_beta_brain',
+        label: 'Pinned Sub',
+        type: 'codex-sdk',
+        runtime_type: 'transport',
+        state: 'idle',
+        closed_at: null,
+      },
+      {
+        id: 'unpinnedsub',
+        server_id: 'srv-2',
+        session_name: 'deck_sub_unpinnedsub',
+        parent_session: 'deck_decoy_brain',
+        label: 'Unpinned Sub',
+        type: 'codex-sdk',
+        runtime_type: 'transport',
+        state: 'idle',
+        closed_at: null,
+      },
+    ]);
+
+    const { App } = await import('../src/app.js');
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
+    });
+
+    fireEvent.click(screen.getByTestId('server-icon-workspace'));
+    await waitFor(() => {
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+      expect(collabJumpHandlers.has('deck_alpha_brain')).toBe(true);
+    });
+
+    // Sub-session whose parent (deck_beta_brain) IS pinned -> stays in Aggregate Workspace
+    act(() => {
+      collabJumpHandlers.get('deck_alpha_brain')!({
+        serverId: 'srv-2',
+        serverName: 'mini',
+        sessionName: 'deck_sub_pinnedsub',
+        project: 'beta',
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+      expect(screen.getByTestId('session-pane-deck_beta_brain').getAttribute('data-active')).toBe('true');
+      expect(screen.getByTestId('subsession-window-pinnedsub').getAttribute('data-visible')).toBe('true');
+    });
+
+    // Sub-session whose parent (deck_decoy_brain) is NOT pinned -> exits Aggregate Workspace
+    act(() => {
+      collabJumpHandlers.get('deck_sub_pinnedsub')!({
+        serverId: 'srv-2',
+        serverName: 'mini',
+        sessionName: 'deck_sub_unpinnedsub',
+        project: 'decoy',
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('false');
+      expect(screen.getByTestId('session-pane-deck_decoy_brain').getAttribute('data-active')).toBe('true');
+      expect(screen.getByTestId('subsession-window-unpinnedsub').getAttribute('data-visible')).toBe('true');
+    });
+  }, 15_000);
+
+  it('Collab jump outside Aggregate Workspace stays in single-server view even when target is pinned in Aggregate Workspace', async () => {
+    const { App } = await import('../src/app.js');
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('false');
+      expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
+      expect(collabJumpHandlers.has('deck_alpha_brain')).toBe(true);
+    });
+
+    act(() => {
+      collabJumpHandlers.get('deck_alpha_brain')!({
+        serverId: 'srv-2',
+        serverName: 'mini',
+        sessionName: 'deck_beta_brain',
+        project: 'beta',
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('false');
+      expect(screen.getByTestId('session-pane-deck_beta_brain').getAttribute('data-active')).toBe('true');
+    });
   }, 15_000);
 });

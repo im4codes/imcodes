@@ -19550,7 +19550,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           preferAggregate: true,
           ...(options?.bypassAggregateHydrationWait ? { bypassAggregateHydrationWait: true } : {}),
         });
-        void handleSelectServer(sid, undefined, (wasAggregateView || options?.scrollToBottom !== undefined)
+        const targetServerName = serversRef.current.find((s) => s.id === sid)?.name;
+        void handleSelectServer(sid, targetServerName, (wasAggregateView || options?.scrollToBottom !== undefined)
           ? {
               ...(wasAggregateView ? { preserveAggregateView: true, skipLeavePersist: true } : {}),
               ...(options?.scrollToBottom !== undefined ? { scrollToBottom: options.scrollToBottom } : {}),
@@ -19578,7 +19579,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         ...(options?.bypassAggregateHydrationWait ? { bypassAggregateHydrationWait: true } : {}),
       });
       if (needsServerSwitch && sid) {
-        void handleSelectServer(sid, undefined, (wasAggregateView || options?.scrollToBottom !== undefined)
+        const targetServerName = serversRef.current.find((s) => s.id === sid)?.name;
+        void handleSelectServer(sid, targetServerName, (wasAggregateView || options?.scrollToBottom !== undefined)
           ? {
               ...(wasAggregateView ? { skipLeavePersist: true } : {}),
               ...(options?.scrollToBottom !== undefined ? { scrollToBottom: options.scrollToBottom } : {}),
@@ -19633,7 +19635,35 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const handleCollabJump = useStableCallback((target: CollabJumpTarget) => {
     dispatchCollabJump(target, {
       servers: serversRef.current,
-      navigateToTargetServerAndSession,
+      isAggregateViewActive: aggregateViewActiveRef.current,
+      trySelectAggregateTab: (targetServerId, targetSession) => {
+        const tab = resolvedAggregateTabsRef.current.find(
+          (item) => item.serverId === targetServerId
+            && item.sessionName === targetSession
+            && !item.serverMissing,
+        );
+        if (!tab) return false;
+        dismissNotificationBlockingViews();
+        selectAggregateTabRef.current(tab);
+        return true;
+      },
+      navigateToTargetServerAndSession: (targetServerId, targetSession, options) => {
+        if (options?.preferWorkspaceAggregate) {
+          navigateToTargetServerAndSession(
+            targetServerId,
+            targetSession,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            { preferWorkspaceAggregate: true },
+          );
+        } else {
+          navigateToTargetServerAndSession(targetServerId, targetSession);
+        }
+      },
       notifyUnavailable: (server) => {
         showErrorToast(trans('collab.card.server_unavailable', { server }));
       },
