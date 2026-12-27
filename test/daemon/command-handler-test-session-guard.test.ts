@@ -1,6 +1,3 @@
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const {
@@ -146,38 +143,34 @@ describe('command-handler test-session guard', () => {
   });
 
   it('allows normal project names with temp e2e dirs inside Vitest while still blocking test project names', async () => {
-    const tempE2eDir = mkdtempSync(join(tmpdir(), 'imcodes-e2e-vitest-ok-'));
-    try {
-      handleWebCommand({
-        type: 'session.start',
-        project: 'normal-vitest-app',
+    const tempE2eDir = '/tmp/imcodes-e2e-vitest-ok';
+    handleWebCommand({
+      type: 'session.start',
+      project: 'normal-vitest-app',
+      dir: tempE2eDir,
+      agentType: 'claude-code',
+    }, serverLink as any);
+    await vi.waitFor(() => {
+      expect(startProjectMock).toHaveBeenCalledWith(expect.objectContaining({
+        name: 'normal_vitest_app',
         dir: tempE2eDir,
-        agentType: 'claude-code',
-      }, serverLink as any);
-      await vi.waitFor(() => {
-        expect(startProjectMock).toHaveBeenCalledWith(expect.objectContaining({
-          name: 'normal_vitest_app',
-          dir: tempE2eDir,
-        }));
-      });
-
-      startProjectMock.mockClear();
-      serverLink.send.mockClear();
-      handleWebCommand({
-        type: 'session.start',
-        project: 'bootmainabc123',
-        dir: tempE2eDir,
-        agentType: 'claude-code',
-      }, serverLink as any);
-      await flushAsync();
-      expect(startProjectMock).not.toHaveBeenCalled();
-      expect(serverLink.send).toHaveBeenCalledWith(expect.objectContaining({
-        type: 'session.error',
-        project: 'bootmainabc123',
       }));
-    } finally {
-      rmSync(tempE2eDir, { recursive: true, force: true });
-    }
+    });
+
+    startProjectMock.mockClear();
+    serverLink.send.mockClear();
+    handleWebCommand({
+      type: 'session.start',
+      project: 'bootmainabc123',
+      dir: tempE2eDir,
+      agentType: 'claude-code',
+    }, serverLink as any);
+    await flushAsync();
+    expect(startProjectMock).not.toHaveBeenCalled();
+    expect(serverLink.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'session.error',
+      project: 'bootmainabc123',
+    }));
   });
 
   it('enforces the projectDir test-session guard on createMainSessionFromMcp even inside Vitest', async () => {
