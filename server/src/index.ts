@@ -259,12 +259,14 @@ import { revokeAllGuestLinksForOwnerTx } from './services/remote-desktop-guest-l
 import {
   assertEnterpriseSchemaGuardInTx,
   checkEnterpriseSchemaAtStartup,
+  getClusterPubSubBus,
   getLoadedEnterpriseServerPlugin,
   isEnterpriseDrainRequested,
   isEnterpriseSchemaGuardHttpError,
   loadEnterpriseServerPlugin,
   withEnterpriseGuardedTransaction,
 } from './enterprise-host.js';
+import { resolveClusterPubSubBusForStartup } from './ws/pg-cluster-pubsub-bus.js';
 import type { EnterpriseHostDeps, EnterpriseWsUpgradeContext } from './enterprise-contract.js';
 import { parseAndNormalizeCanonicalRepoId } from '../../shared/canonical-repo.js';
 
@@ -2456,8 +2458,17 @@ async function main() {
     lookupBridge: (serverId) => WsBridge.find(serverId),
   });
   await defaultPortForwardRouter.startCluster();
-  await WsBridge.startRemoteDesktopIceUpdateCluster({ podId });
-  await WsBridge.startRemoteDesktopControlCluster({ podId });
+  const clusterPubSub = resolveClusterPubSubBusForStartup(
+    db,
+    envConfig.DATABASE_URL,
+    getClusterPubSubBus(),
+  );
+  const fallbackClusterBus = clusterPubSub.fallbackBus;
+  if (fallbackClusterBus) {
+    await fallbackClusterBus.start(podId);
+  }
+  await WsBridge.startRemoteDesktopIceUpdateCluster({ bus: clusterPubSub.bus, podId });
+  await WsBridge.startRemoteDesktopControlCluster({ bus: clusterPubSub.bus, podId });
   const guestOutboxAdapter = new PostgresRemoteDesktopGuestOutboxDeliveryAdapter(
     db,
     (serverId) => WsBridge.remoteDesktopGuestOutboxTarget(serverId),
@@ -2555,6 +2566,9 @@ async function main() {
     await defaultPortForwardRouter.stopCluster();
     await WsBridge.stopRemoteDesktopIceUpdateCluster();
     await WsBridge.stopRemoteDesktopControlCluster();
+    if (fallbackClusterBus) {
+      await fallbackClusterBus.stop();
+    }
     await globalTaskHub.stop();
     await daemonPodRebalancer.stop();
     pushStreamHub.stop();
