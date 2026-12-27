@@ -7822,6 +7822,7 @@ Connection: close\r\n\r\n"
 
         let invoke_frame = json!({
             "type": EXTERNAL_MCP_INVOKE_MSG,
+            "version": 1,
             "correlationId": "corr_ws_ext_01",
             "sourceId": "ws-test-src",
             "toolName": "ping_tool",
@@ -7857,9 +7858,41 @@ Connection: close\r\n\r\n"
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(out_rx.try_recv().is_err(), "pre-auth external_mcp.invoke must emit nothing");
 
-        // 2. Authenticated invoke dispatches asynchronously and emits external_mcp.result
-        session.authenticated = true;
-        let _ = auth_tx.send(true);
+        // 2. Real heartbeat_ack transitions watch from false -> true WITHOUT consuming auth_rx
+        let ack_frame = json!({
+            "type": "heartbeat_ack",
+            "abiProfile": ABI_PROFILE_EDGE,
+            "serverId": "srv_ext_mcp",
+            "nodeId": "1234567890",
+        })
+        .to_string();
+        let ack_dec = handle_inbound_text_frame_with_managers_and_kvm_and_ext_and_mcp(
+            &ack_frame,
+            &mut session,
+            &auth_tx,
+            &auth_rx,
+            &cred_shared,
+            &cfg,
+            &exec_worker,
+            &file_state,
+            &pf_manager,
+            &upgrader,
+            &bridge,
+            &out_tx,
+            &shutdown_tx,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&external_mcp),
+        )
+        .await;
+        assert_eq!(ack_dec, InboundDecision::Continue);
+        assert!(session.authenticated && *auth_rx.borrow());
+
+        // 3. Unknown source emits v1 string `error` (never an object)
         let post = handle_inbound_text_frame_with_managers_and_kvm_and_ext_and_mcp(
             &invoke_frame,
             &mut session,
@@ -7891,9 +7924,117 @@ Connection: close\r\n\r\n"
         assert_eq!(reply["type"], crate::external_mcp::EXTERNAL_MCP_RESULT_MSG);
         assert_eq!(reply["correlationId"], "corr_ws_ext_01");
         assert_eq!(reply["ok"], false);
-        assert_eq!(reply["error"]["code"], "unknown_source");
+        assert!(reply["error"].as_str().is_some_and(|s| s.starts_with("unknown_source")), "{reply}");
 
-        // 3. Bad heartbeat_ack revokes authority and cancels external_mcp watcher
+        // 4. On Unix, invoke against a real mock UDS provider right after real heartbeat_ack succeeds!
+        #[cfg(unix)]
+        {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+            use tokio::net::UnixListener;
+
+            let sock_path = crate::external_mcp::derive_unix_socket_path(&dir, "ws-live-src").unwrap();
+            let listener = UnixListener::bind(&sock_path).unwrap();
+            let server_task = tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    tokio::spawn(async move {
+                        let (r, mut w) = stream.into_split();
+                        let mut br = BufReader::new(r);
+                        let mut line = String::new();
+                        if br.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let req: Value = serde_json::from_str(&line).unwrap();
+                        let id = req["id"].as_str().unwrap_or("");
+                        let resp = if req["method"] == "tools/list" {
+                            json!({
+                                "version": 1, "id": id, "ok": true,
+                                "result": {
+                                    "tools": [{
+                                        "name": "ping_tool",
+                                        "description": "Live ping",
+                                        "inputSchema": { "type": "object" },
+                                        "accessClass": "view"
+                                    }]
+                                }
+                            })
+                        } else {
+                            json!({
+                                "version": 1, "id": id, "ok": true,
+                                "result": { "content": [{ "type": "text", "text": "ws-ok" }] }
+                            })
+                        };
+                        let mut bytes = serde_json::to_vec(&resp).unwrap();
+                        bytes.push(b'\n');
+                        let _ = w.write_all(&bytes).await;
+                        let _ = w.flush().await;
+                    });
+                }
+            });
+            let desc_path = dir.join("ws-live-src.json");
+            std::fs::write(
+                &desc_path,
+                serde_json::to_vec(&json!({
+                    "version": 1,
+                    "sourceId": "ws-live-src",
+                    "pid": std::process::id(),
+                    "groupId": "ws_group",
+                    "groupSummary": "WS live test",
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+
+            let cat = external_mcp.refresh_and_emit(&out_tx, &auth_rx).await.unwrap();
+            assert_eq!(cat["type"], crate::external_mcp::EXTERNAL_MCP_CATALOG_MSG);
+            let _ = out_rx.recv().await.unwrap();
+
+            let live_invoke = json!({
+                "type": EXTERNAL_MCP_INVOKE_MSG,
+                "version": 1,
+                "correlationId": "corr_ws_ext_live",
+                "sourceId": "ws-live-src",
+                "toolName": "ping_tool",
+                "arguments": {},
+            })
+            .to_string();
+            let live_dec = handle_inbound_text_frame_with_managers_and_kvm_and_ext_and_mcp(
+                &live_invoke,
+                &mut session,
+                &auth_tx,
+                &auth_rx,
+                &cred_shared,
+                &cfg,
+                &exec_worker,
+                &file_state,
+                &pf_manager,
+                &upgrader,
+                &bridge,
+                &out_tx,
+                &shutdown_tx,
+                false,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(&external_mcp),
+            )
+            .await;
+            assert_eq!(live_dec, InboundDecision::Continue);
+            let live_reply = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(live_reply["ok"], true, "{live_reply}");
+            assert_eq!(live_reply["correlationId"], "corr_ws_ext_live");
+            assert_eq!(live_reply["result"]["content"][0]["text"], "ws-ok");
+            server_task.abort();
+        }
+
+        // 5. Bad heartbeat_ack revokes authority and cancels external_mcp watcher
         external_mcp
             .on_authenticated(out_tx.clone(), auth_rx.clone(), shutdown_tx.subscribe())
             .await;

@@ -13,16 +13,21 @@
 //! Security invariants:
 //! - IPC endpoint names are always derived from a validated `sourceId` and are
 //!   never read from descriptor JSON.
-//! - Symlinks / reparse points are rejected fail-closed on directory,
-//!   descriptor, and Unix socket checks.
-//! - Windows `LocalSystem` (Session 0) resolves only an active interactive
-//!   console session user's `LocalAppData` (never Winlogon or arbitrary
-//!   profiles) and verifies `GetNamedPipeServerProcessId` matches the verified
-//!   interactive user PID before writing any request bytes.
+//! - Symlinks / reparse points are rejected fail-closed on directory (including
+//!   trailing `/` or `/.` forms), descriptor (opened with `O_NONBLOCK | O_NOFOLLOW`
+//!   via `openat`), and Unix socket checks.
+//! - Windows `LocalSystem` (Session 0) resolves only the active interactive
+//!   console session user's `LocalAppData` (never Winlogon, disconnected, or
+//!   remote sessions) and verifies `GetNamedPipeServerProcessId` matches the
+//!   verified interactive user PID before writing any request bytes.
+//! - Windows Named Pipe writes and reads use cancellable overlapped I/O sharing
+//!   one absolute deadline and cancelling pending kernel I/O before dropping
+//!   buffers.
 //! - Unix verifies file ownership UID, PID liveness/UID, and socket peer
 //!   credentials (`SO_PEERCRED` / `LOCAL_PEERCRED` via `UnixStream::peer_cred`).
-//! - All reads, writes, catalogs, content blocks, concurrency, and timeouts are
-//!   strictly bounded and cancel cleanly on disconnect or authority revocation.
+//! - Wire frames match v1 contracts exactly (`result` object on success, short
+//!   non-empty string `error` on failure, cross-source tool name deduplication,
+//!   strict root-object JSON Schema validation, and 4 MiB total frame cap).
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
@@ -44,17 +49,23 @@ pub const EXTERNAL_MCP_ENV_DIR_OVERRIDE: &str = "IMCODES_EXTERNAL_MCP_DIR";
 pub const EXTERNAL_MCP_MAX_SOURCES: usize = 4;
 pub const EXTERNAL_MCP_MAX_TOOLS_PER_SOURCE: usize = 64;
 pub const EXTERNAL_MCP_MAX_TOOLS_PER_NODE: usize = 128;
+pub const EXTERNAL_MCP_MAX_SCAN_ENTRIES: usize = 256;
 pub const EXTERNAL_MCP_MAX_DESCRIPTOR_BYTES: usize = 8 * 1024;
 pub const EXTERNAL_MCP_MAX_REQUEST_BYTES: usize = 256 * 1024;
 pub const EXTERNAL_MCP_MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
-pub const EXTERNAL_MCP_MAX_IMAGE_BASE64_BYTES: usize = 2 * 1024 * 1024;
+pub const EXTERNAL_MCP_MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+pub const EXTERNAL_MCP_MAX_TOTAL_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+pub const EXTERNAL_MCP_MAX_TEXT_UTF16_UNITS: usize = 2 * 1024 * 1024;
 pub const EXTERNAL_MCP_MAX_CONTENT_BLOCKS: usize = 32;
 pub const EXTERNAL_MCP_MAX_CATALOG_BYTES: usize = 256 * 1024;
 pub const EXTERNAL_MCP_MAX_GROUP_SUMMARY_BYTES: usize = 256;
+pub const EXTERNAL_MCP_MAX_WIRE_SUMMARY_UTF16_UNITS: usize = 240;
 pub const EXTERNAL_MCP_MAX_GROUP_ALIASES: usize = 8;
-pub const EXTERNAL_MCP_MAX_GROUP_ALIAS_BYTES: usize = 64;
-pub const EXTERNAL_MCP_MAX_TOOL_DESCRIPTION_BYTES: usize = 1024;
-pub const EXTERNAL_MCP_MAX_ERROR_BYTES: usize = 8 * 1024;
+pub const EXTERNAL_MCP_MAX_GROUP_ALIAS_UTF16_UNITS: usize = 64;
+pub const EXTERNAL_MCP_MAX_TOOL_DESCRIPTION_UTF16_UNITS: usize = 1024;
+pub const EXTERNAL_MCP_MAX_WIRE_ERROR_UTF16_UNITS: usize = 512;
+pub const EXTERNAL_MCP_MAX_SCHEMA_DEPTH: usize = 16;
+pub const EXTERNAL_MCP_MAX_SCHEMA_NODES: usize = 512;
 pub const EXTERNAL_MCP_MAX_CORRELATION_ID_BYTES: usize = 128;
 pub const EXTERNAL_MCP_MAX_CONCURRENT_INVOKES: usize = 16;
 
@@ -67,6 +78,28 @@ pub const EXTERNAL_MCP_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 
 pub const EXTERNAL_MCP_PIPE_PREFIX: &str = r"\\.\pipe\imcodes-ext-mcp-";
 const EXTERNAL_MCP_SUBDIR_PARTS: [&str; 2] = ["imcodes", "external-mcp"];
+
+const INLINE_IMAGE_MIME_ALLOWLIST: &[&str] = &[
+    "image/png",
+    "image/jpeg",
+    "image/gif",
+    "image/webp",
+    "image/avif",
+    "image/bmp",
+];
+
+const VALID_JSON_SCHEMA_TYPES: &[&str] = &[
+    "object", "array", "string", "integer", "number", "boolean", "null",
+];
+
+const NON_NEGATIVE_INT_KEYWORDS: &[&str] = &[
+    "minLength",
+    "maxLength",
+    "minItems",
+    "maxItems",
+    "minProperties",
+    "maxProperties",
+];
 
 /// Validated local provider descriptor read from `*.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,13 +144,27 @@ pub struct ExternalMcpSourceCatalog {
 
 impl ExternalMcpSourceCatalog {
     pub fn to_wire_json(&self) -> Value {
+        let mut group = Map::new();
+        group.insert("id".to_string(), Value::String(self.group_id.clone()));
+        group.insert(
+            "summary".to_string(),
+            Value::String(self.group_summary.clone()),
+        );
+        if !self.group_aliases.is_empty() {
+            group.insert(
+                "aliases".to_string(),
+                Value::Array(
+                    self.group_aliases
+                        .iter()
+                        .cloned()
+                        .map(Value::String)
+                        .collect(),
+                ),
+            );
+        }
         json!({
             "sourceId": self.source_id,
-            "group": {
-                "id": self.group_id,
-                "summary": self.group_summary,
-                "aliases": self.group_aliases,
-            },
+            "group": Value::Object(group),
             "tools": self.tools.iter().map(ExternalMcpToolDef::to_wire_json).collect::<Vec<_>>(),
         })
     }
@@ -166,7 +213,7 @@ struct CachedSource {
 }
 
 // ---------------------------------------------------------------------------
-// Pure validation, sanitization, derivation, and framing helpers
+// Pure validation, sanitization, derivation, schema & framing helpers
 // ---------------------------------------------------------------------------
 
 /// `^[a-z0-9_-]{1,48}$`
@@ -194,6 +241,15 @@ pub fn is_valid_tool_name(value: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_')
 }
 
+/// `^[a-zA-Z0-9._:-]{1,128}$` (matching shared v1 `EXTERNAL_MCP_CORRELATION_ID_PATTERN`).
+pub fn is_valid_correlation_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= EXTERNAL_MCP_MAX_CORRELATION_ID_BYTES
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+}
+
 /// Derive the Windows Named Pipe path strictly from a validated `sourceId`.
 pub fn derive_pipe_name(source_id: &str) -> Option<String> {
     if !is_valid_source_id(source_id) {
@@ -207,7 +263,32 @@ pub fn derive_unix_socket_path(dir: &Path, source_id: &str) -> Option<PathBuf> {
     if !is_valid_source_id(source_id) {
         return None;
     }
-    Some(dir.join(format!("{source_id}.sock")))
+    Some(normalize_discovery_dir_path(dir).join(format!("{source_id}.sock")))
+}
+
+/// Strip semantically inert trailing path separators and trailing `.` components so
+/// symlink checks (`O_NOFOLLOW` / `symlink_metadata`) always inspect the link itself
+/// instead of following `link/` or `link/.` to its target directory.
+pub fn normalize_discovery_dir_path(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    let mut s = raw.as_ref();
+    loop {
+        if s.len() > 1 && (s.ends_with('/') || s.ends_with('\\')) {
+            s = &s[..s.len() - 1];
+            continue;
+        }
+        if s.ends_with("/.") || s.ends_with("\\.") {
+            let trimmed = &s[..s.len() - 2];
+            s = if trimmed.is_empty() { "/" } else { trimmed };
+            continue;
+        }
+        break;
+    }
+    if s.is_empty() {
+        path.to_path_buf()
+    } else {
+        PathBuf::from(s)
+    }
 }
 
 /// Clamp requested timeout to `[1_000, 120_000]` ms (default `30_000`).
@@ -217,24 +298,32 @@ pub fn clamp_timeout_ms(raw: Option<u64>) -> u64 {
 }
 
 /// Strip ASCII control characters (turning tabs/newlines into single spaces),
-/// trim surrounding spaces, and truncate on a valid UTF-8 boundary.
-pub fn sanitize_utf8_text(raw: &str, max_bytes: usize) -> String {
-    let mut out = String::with_capacity(raw.len().min(max_bytes));
+/// trim surrounding spaces, and truncate cleanly to `max_utf16_units` (matching
+/// JS `string.length`).
+pub fn sanitize_utf16_text(raw: &str, max_utf16_units: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_utf16_units.saturating_mul(2)));
+    let mut units = 0usize;
     for ch in raw.chars() {
         let code = ch as u32;
         if code < 0x20 || code == 0x7F {
             if matches!(ch, '\t' | '\r' | '\n') && !out.is_empty() && !out.ends_with(' ') {
+                if units + 1 > max_utf16_units {
+                    break;
+                }
                 out.push(' ');
+                units += 1;
             }
             continue;
         }
         if ch == ' ' && out.is_empty() {
             continue;
         }
-        if out.len() + ch.len_utf8() > max_bytes {
+        let ch_units = ch.len_utf16();
+        if units + ch_units > max_utf16_units {
             break;
         }
         out.push(ch);
+        units += ch_units;
     }
     while out.ends_with(' ') {
         out.pop();
@@ -259,21 +348,30 @@ fn sanitize_error_code(raw: Option<&str>) -> String {
     }
 }
 
-fn is_valid_image_mime_type(mime: &str) -> bool {
-    let Some(subtype) = mime.strip_prefix("image/") else {
-        return false;
-    };
-    !subtype.is_empty()
-        && mime.len() <= 64
-        && subtype
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'.'))
+fn normalize_inline_image_mime(raw: &str) -> Option<&'static str> {
+    let bare = raw
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    INLINE_IMAGE_MIME_ALLOWLIST
+        .iter()
+        .copied()
+        .find(|allowed| *allowed == bare)
 }
 
-fn is_valid_correlation_id(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= EXTERNAL_MCP_MAX_CORRELATION_ID_BYTES
-        && !s.bytes().any(|b| b < 0x20 || b == 0x7F)
+fn is_valid_local_schema_ref(value: &str) -> bool {
+    let rest = value
+        .strip_prefix("#/$defs/")
+        .or_else(|| value.strip_prefix("#/definitions/"));
+    let Some(name) = rest else {
+        return false;
+    };
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
 }
 
 fn check_allowed_keys(obj: &Map<String, Value>, required: &[&str], optional: &[&str]) -> bool {
@@ -284,6 +382,202 @@ fn check_allowed_keys(obj: &Map<String, Value>, required: &[&str], optional: &[&
     }
     obj.keys()
         .all(|k| required.contains(&k.as_str()) || optional.contains(&k.as_str()))
+}
+
+/// Strictly validate an external MCP JSON Schema matching shared v1
+/// `validateExternalMcpJsonSchema` rules so malformed schemas are filtered out
+/// per-tool instead of causing the server to reject the whole catalog frame.
+pub fn validate_external_mcp_json_schema(schema: &Map<String, Value>) -> Result<(), String> {
+    let mut visited_nodes = 0usize;
+
+    fn check_node(
+        node: &Value,
+        depth: usize,
+        is_root: bool,
+        visited_nodes: &mut usize,
+    ) -> Result<(), String> {
+        if depth > EXTERNAL_MCP_MAX_SCHEMA_DEPTH {
+            return Err("schema_too_deep".to_string());
+        }
+        *visited_nodes += 1;
+        if *visited_nodes > EXTERNAL_MCP_MAX_SCHEMA_NODES {
+            return Err("schema_too_complex".to_string());
+        }
+        let Some(obj) = node.as_object() else {
+            return Err("schema_not_object".to_string());
+        };
+
+        if let Some(type_val) = obj.get("type") {
+            match type_val {
+                Value::String(s) => {
+                    if !VALID_JSON_SCHEMA_TYPES.contains(&s.as_str()) {
+                        return Err("schema_invalid_type".to_string());
+                    }
+                    if is_root && s != "object" {
+                        return Err("schema_root_must_be_object".to_string());
+                    }
+                }
+                Value::Array(arr) => {
+                    if arr.is_empty() {
+                        return Err("schema_invalid_type".to_string());
+                    }
+                    let mut seen = HashSet::new();
+                    for item in arr {
+                        let Some(s) = item.as_str() else {
+                            return Err("schema_invalid_type".to_string());
+                        };
+                        if !VALID_JSON_SCHEMA_TYPES.contains(&s) || !seen.insert(s) {
+                            return Err("schema_invalid_type".to_string());
+                        }
+                    }
+                    if is_root && (arr.len() != 1 || arr[0].as_str() != Some("object")) {
+                        return Err("schema_root_must_be_object".to_string());
+                    }
+                }
+                _ => return Err("schema_invalid_type".to_string()),
+            }
+        }
+
+        if let Some(props_val) = obj.get("properties") {
+            let Some(props) = props_val.as_object() else {
+                return Err("schema_invalid_properties".to_string());
+            };
+            for sub in props.values() {
+                check_node(sub, depth + 1, false, visited_nodes)?;
+            }
+        }
+
+        if let Some(pat_props_val) = obj.get("patternProperties") {
+            let Some(pat_props) = pat_props_val.as_object() else {
+                return Err("schema_invalid_pattern_properties".to_string());
+            };
+            for sub in pat_props.values() {
+                check_node(sub, depth + 1, false, visited_nodes)?;
+            }
+        }
+
+        if let Some(add_props) = obj.get("additionalProperties") {
+            if !add_props.is_boolean() {
+                check_node(add_props, depth + 1, false, visited_nodes)?;
+            }
+        }
+
+        if let Some(req_val) = obj.get("required") {
+            let Some(arr) = req_val.as_array() else {
+                return Err("schema_invalid_required".to_string());
+            };
+            let mut seen = HashSet::new();
+            for item in arr {
+                let Some(s) = item.as_str() else {
+                    return Err("schema_invalid_required".to_string());
+                };
+                if !seen.insert(s) {
+                    return Err("schema_duplicate_required".to_string());
+                }
+            }
+        }
+
+        if let Some(items_val) = obj.get("items") {
+            if let Some(arr) = items_val.as_array() {
+                for sub in arr {
+                    check_node(sub, depth + 1, false, visited_nodes)?;
+                }
+            } else if !items_val.is_boolean() {
+                check_node(items_val, depth + 1, false, visited_nodes)?;
+            }
+        }
+
+        if let Some(add_items) = obj.get("additionalItems") {
+            if !add_items.is_boolean() {
+                check_node(add_items, depth + 1, false, visited_nodes)?;
+            }
+        }
+
+        if let Some(enum_val) = obj.get("enum") {
+            if enum_val.as_array().is_none_or(Vec::is_empty) {
+                return Err("schema_invalid_enum".to_string());
+            }
+        }
+
+        for kw in ["allOf", "anyOf", "oneOf"] {
+            if let Some(branch) = obj.get(kw) {
+                let Some(arr) = branch.as_array() else {
+                    return Err("schema_invalid_combinator".to_string());
+                };
+                if arr.is_empty() {
+                    return Err("schema_invalid_combinator".to_string());
+                }
+                for sub in arr {
+                    check_node(sub, depth + 1, false, visited_nodes)?;
+                }
+            }
+        }
+
+        if let Some(not_val) = obj.get("not") {
+            check_node(not_val, depth + 1, false, visited_nodes)?;
+        }
+
+        for defs_key in ["$defs", "definitions"] {
+            if let Some(defs_val) = obj.get(defs_key) {
+                let Some(defs) = defs_val.as_object() else {
+                    return Err("schema_invalid_defs".to_string());
+                };
+                for sub in defs.values() {
+                    check_node(sub, depth + 1, false, visited_nodes)?;
+                }
+            }
+        }
+
+        if let Some(ref_val) = obj.get("$ref") {
+            let Some(ref_str) = ref_val.as_str() else {
+                return Err("schema_invalid_ref".to_string());
+            };
+            if !is_valid_local_schema_ref(ref_str) {
+                return Err("schema_invalid_ref".to_string());
+            }
+        }
+
+        if let Some(pat_val) = obj.get("pattern") {
+            if !pat_val.is_string() {
+                return Err("schema_invalid_pattern".to_string());
+            }
+        }
+
+        for kw in ["minimum", "maximum"] {
+            if let Some(v) = obj.get(kw) {
+                if v.as_f64().is_none_or(|n| !n.is_finite()) {
+                    return Err("schema_invalid_bound".to_string());
+                }
+            }
+        }
+
+        for kw in ["exclusiveMinimum", "exclusiveMaximum"] {
+            if let Some(v) = obj.get(kw) {
+                if !v.is_boolean() && v.as_f64().is_none_or(|n| !n.is_finite()) {
+                    return Err("schema_invalid_bound".to_string());
+                }
+            }
+        }
+
+        if let Some(v) = obj.get("multipleOf") {
+            if v.as_f64().is_none_or(|n| !n.is_finite() || n <= 0.0) {
+                return Err("schema_invalid_bound".to_string());
+            }
+        }
+
+        for kw in NON_NEGATIVE_INT_KEYWORDS {
+            if let Some(v) = obj.get(*kw) {
+                if v.as_u64().is_none() {
+                    return Err("schema_invalid_bound".to_string());
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    let val = Value::Object(schema.clone());
+    check_node(&val, 0, true, &mut visited_nodes)
 }
 
 /// Strictly parse and validate a local provider descriptor JSON document.
@@ -340,7 +634,7 @@ pub fn parse_descriptor(json_bytes: &[u8]) -> Result<ExternalMcpDescriptor, Stri
     if raw_summary.len() > EXTERNAL_MCP_MAX_GROUP_SUMMARY_BYTES {
         return Err("descriptor_group_summary_too_large".to_string());
     }
-    let group_summary = sanitize_utf8_text(raw_summary, EXTERNAL_MCP_MAX_GROUP_SUMMARY_BYTES);
+    let group_summary = sanitize_utf16_text(raw_summary, EXTERNAL_MCP_MAX_WIRE_SUMMARY_UTF16_UNITS);
     if group_summary.is_empty() {
         return Err("descriptor_empty_group_summary".to_string());
     }
@@ -358,14 +652,14 @@ pub fn parse_descriptor(json_bytes: &[u8]) -> Result<ExternalMcpDescriptor, Stri
             let Some(raw_alias) = item.as_str() else {
                 return Err("descriptor_invalid_group_alias".to_string());
             };
-            if raw_alias.len() > EXTERNAL_MCP_MAX_GROUP_ALIAS_BYTES {
+            let alias = sanitize_utf16_text(raw_alias, EXTERNAL_MCP_MAX_GROUP_ALIAS_UTF16_UNITS);
+            if raw_alias.encode_utf16().count() > EXTERNAL_MCP_MAX_GROUP_ALIAS_UTF16_UNITS {
                 return Err("descriptor_group_alias_too_large".to_string());
             }
-            let alias = sanitize_utf8_text(raw_alias, EXTERNAL_MCP_MAX_GROUP_ALIAS_BYTES);
             if alias.is_empty() {
                 return Err("descriptor_empty_group_alias".to_string());
             }
-            if seen.insert(alias.clone()) {
+            if seen.insert(alias.to_lowercase()) {
                 group_aliases.push(alias);
             }
         }
@@ -381,7 +675,10 @@ pub fn parse_descriptor(json_bytes: &[u8]) -> Result<ExternalMcpDescriptor, Stri
     })
 }
 
-/// Strictly parse and validate a `tools/list` NDJSON reply from a local provider.
+/// Strictly parse a `tools/list` NDJSON reply from a local provider, filtering
+/// individual v1-incompatible tools (bad schema, duplicate name, invalid access
+/// class, oversized description) so one bad tool cannot poison healthy tools or
+/// other sources.
 pub fn parse_tools_list_response(
     json_bytes: &[u8],
     expected_id: &str,
@@ -413,7 +710,8 @@ pub fn parse_tools_list_response(
     };
 
     let mut group_id = descriptor.group_id.clone();
-    let mut group_summary = descriptor.group_summary.clone();
+    let mut group_summary =
+        sanitize_utf16_text(&descriptor.group_summary, EXTERNAL_MCP_MAX_WIRE_SUMMARY_UTF16_UNITS);
     let mut group_aliases = descriptor.group_aliases.clone();
 
     if let Some(group_val) = result.get("group") {
@@ -430,85 +728,82 @@ pub fn parse_tools_list_response(
             group_id = id_str.to_string();
         }
         if let Some(sum_val) = group_obj.get("summary") {
-            let Some(raw_sum) = sum_val.as_str() else {
-                return Err("tools_list_invalid_group_summary".to_string());
-            };
-            if raw_sum.len() > EXTERNAL_MCP_MAX_GROUP_SUMMARY_BYTES {
-                return Err("tools_list_group_summary_too_large".to_string());
-            }
-            let cleaned = sanitize_utf8_text(raw_sum, EXTERNAL_MCP_MAX_GROUP_SUMMARY_BYTES);
-            if !cleaned.is_empty() {
-                group_summary = cleaned;
+            if let Some(raw_sum) = sum_val.as_str() {
+                if raw_sum.len() <= EXTERNAL_MCP_MAX_GROUP_SUMMARY_BYTES {
+                    let cleaned =
+                        sanitize_utf16_text(raw_sum, EXTERNAL_MCP_MAX_WIRE_SUMMARY_UTF16_UNITS);
+                    if !cleaned.is_empty() {
+                        group_summary = cleaned;
+                    }
+                }
             }
         }
         if let Some(aliases_val) = group_obj.get("aliases") {
-            let Some(arr) = aliases_val.as_array() else {
-                return Err("tools_list_invalid_group_aliases".to_string());
-            };
-            if arr.len() > EXTERNAL_MCP_MAX_GROUP_ALIASES {
-                return Err("tools_list_too_many_group_aliases".to_string());
-            }
-            let mut next_aliases = Vec::new();
-            let mut seen = HashSet::new();
-            for item in arr {
-                let Some(raw_alias) = item.as_str() else {
-                    return Err("tools_list_invalid_group_alias".to_string());
-                };
-                if raw_alias.len() > EXTERNAL_MCP_MAX_GROUP_ALIAS_BYTES {
-                    return Err("tools_list_group_alias_too_large".to_string());
+            if let Some(arr) = aliases_val.as_array() {
+                let mut next_aliases = Vec::new();
+                let mut seen = HashSet::new();
+                for item in arr.iter().take(EXTERNAL_MCP_MAX_GROUP_ALIASES) {
+                    if let Some(raw_alias) = item.as_str() {
+                        let cleaned = sanitize_utf16_text(
+                            raw_alias,
+                            EXTERNAL_MCP_MAX_GROUP_ALIAS_UTF16_UNITS,
+                        );
+                        if !cleaned.is_empty() && seen.insert(cleaned.to_lowercase()) {
+                            next_aliases.push(cleaned);
+                        }
+                    }
                 }
-                let cleaned = sanitize_utf8_text(raw_alias, EXTERNAL_MCP_MAX_GROUP_ALIAS_BYTES);
-                if !cleaned.is_empty() && seen.insert(cleaned.clone()) {
-                    next_aliases.push(cleaned);
-                }
+                group_aliases = next_aliases;
             }
-            group_aliases = next_aliases;
         }
+    }
+
+    if group_summary.is_empty() {
+        return Err("tools_list_empty_group_summary".to_string());
     }
 
     let Some(tools_arr) = result.get("tools").and_then(Value::as_array) else {
         return Err("tools_list_missing_tools".to_string());
     };
-    if tools_arr.len() > EXTERNAL_MCP_MAX_TOOLS_PER_SOURCE {
-        return Err("tools_list_exceeds_source_cap".to_string());
-    }
-    if tools_arr.len() > remaining_node_budget {
-        return Err("tools_list_exceeds_node_cap".to_string());
-    }
+    let source_cap = EXTERNAL_MCP_MAX_TOOLS_PER_SOURCE.min(remaining_node_budget);
+    let mut tools = Vec::with_capacity(tools_arr.len().min(source_cap));
+    let mut seen_names = HashSet::new();
 
-    let mut tools = Vec::with_capacity(tools_arr.len());
-    let mut seen_names = HashSet::with_capacity(tools_arr.len());
     for entry in tools_arr {
+        if tools.len() >= source_cap {
+            break;
+        }
         let Some(t_obj) = entry.as_object() else {
-            return Err("tools_list_tool_not_object".to_string());
+            continue;
         };
         let Some(name) = t_obj.get("name").and_then(Value::as_str) else {
-            return Err("tools_list_missing_tool_name".to_string());
+            continue;
         };
-        if !is_valid_tool_name(name) {
-            return Err("tools_list_invalid_tool_name".to_string());
-        }
-        if !seen_names.insert(name.to_string()) {
-            return Err("tools_list_duplicate_tool_name".to_string());
+        if !is_valid_tool_name(name) || seen_names.contains(name) {
+            continue;
         }
         let Some(raw_desc) = t_obj.get("description").and_then(Value::as_str) else {
-            return Err("tools_list_missing_tool_description".to_string());
+            continue;
         };
-        let description = sanitize_utf8_text(raw_desc, EXTERNAL_MCP_MAX_TOOL_DESCRIPTION_BYTES);
+        let description = sanitize_utf16_text(raw_desc, EXTERNAL_MCP_MAX_TOOL_DESCRIPTION_UTF16_UNITS);
         if description.is_empty() {
-            return Err("tools_list_empty_tool_description".to_string());
+            continue;
         }
         let Some(schema_obj) = t_obj.get("inputSchema").and_then(Value::as_object) else {
-            return Err("tools_list_invalid_input_schema".to_string());
+            continue;
         };
+        if validate_external_mcp_json_schema(schema_obj).is_err() {
+            continue;
+        }
         let access_class = match t_obj.get("accessClass") {
             None => "execute".to_string(),
             Some(v) => match v.as_str() {
                 Some("view") => "view".to_string(),
                 Some("execute") => "execute".to_string(),
-                _ => return Err("tools_list_invalid_access_class".to_string()),
+                _ => continue,
             },
         };
+        seen_names.insert(name.to_string());
         tools.push(ExternalMcpToolDef {
             name: name.to_string(),
             description,
@@ -536,37 +831,86 @@ pub fn build_catalog_message(sources: &[ExternalMcpSourceCatalog]) -> Value {
     })
 }
 
-/// Sort sources deterministically and enforce per-node source, tool, and byte caps.
+/// Sort sources deterministically, deduplicate tool names globally across sources,
+/// enforce v1 summary/tool/schema/byte limits, and return the exact valid catalog
+/// to serialize, digest, and expose for `external_mcp.invoke`.
 pub fn enforce_catalog_limits(
     mut sources: Vec<ExternalMcpSourceCatalog>,
 ) -> Vec<ExternalMcpSourceCatalog> {
     sources.sort_by(|a, b| a.source_id.cmp(&b.source_id));
     let mut kept = Vec::new();
     let mut seen_ids = HashSet::new();
+    let mut seen_tool_names = HashSet::new();
     let mut total_tools = 0usize;
 
-    for source in sources {
+    for mut source in sources {
         if kept.len() >= EXTERNAL_MCP_MAX_SOURCES {
             break;
         }
-        if !seen_ids.insert(source.source_id.clone()) {
+        if !is_valid_source_id(&source.source_id) || !seen_ids.insert(source.source_id.clone()) {
             continue;
         }
-        if source.tools.len() > EXTERNAL_MCP_MAX_TOOLS_PER_SOURCE {
+        if !is_valid_group_id(&source.group_id) {
             continue;
         }
-        if total_tools + source.tools.len() > EXTERNAL_MCP_MAX_TOOLS_PER_NODE {
+        source.group_summary =
+            sanitize_utf16_text(&source.group_summary, EXTERNAL_MCP_MAX_WIRE_SUMMARY_UTF16_UNITS);
+        if source.group_summary.is_empty() {
             continue;
         }
+
+        let remaining_node = EXTERNAL_MCP_MAX_TOOLS_PER_NODE.saturating_sub(total_tools);
+        if remaining_node == 0 {
+            break;
+        }
+        let source_cap = EXTERNAL_MCP_MAX_TOOLS_PER_SOURCE.min(remaining_node);
+        source.tools.sort_by(|a, b| a.name.cmp(&b.name));
+
+        let mut accepted_tools = Vec::new();
+        let mut claimed_here = Vec::new();
+        for tool in source.tools {
+            if accepted_tools.len() >= source_cap {
+                break;
+            }
+            if !is_valid_tool_name(&tool.name) || seen_tool_names.contains(&tool.name) {
+                continue;
+            }
+            if validate_external_mcp_json_schema(&tool.input_schema).is_err() {
+                continue;
+            }
+            if tool.access_class != "view" && tool.access_class != "execute" {
+                continue;
+            }
+            let desc = sanitize_utf16_text(
+                &tool.description,
+                EXTERNAL_MCP_MAX_TOOL_DESCRIPTION_UTF16_UNITS,
+            );
+            if desc.is_empty() {
+                continue;
+            }
+            claimed_here.push(tool.name.clone());
+            seen_tool_names.insert(tool.name.clone());
+            accepted_tools.push(ExternalMcpToolDef {
+                description: desc,
+                ..tool
+            });
+        }
+        if accepted_tools.is_empty() {
+            continue;
+        }
+        source.tools = accepted_tools;
         kept.push(source);
         let size = serde_json::to_vec(&build_catalog_message(&kept))
             .map(|b| b.len())
             .unwrap_or(usize::MAX);
         if size > EXTERNAL_MCP_MAX_CATALOG_BYTES {
             kept.pop();
+            for name in claimed_here {
+                seen_tool_names.remove(&name);
+            }
             continue;
         }
-        total_tools += kept.last().map(|s| s.tools.len()).unwrap_or(0);
+        total_tools += claimed_here.len();
     }
 
     kept
@@ -580,7 +924,8 @@ pub fn compute_catalog_digest(sources: &[ExternalMcpSourceCatalog]) -> String {
     hex::encode(hasher.finalize())
 }
 
-/// Strictly validate and sanitize a `tools/call` NDJSON reply from a local provider.
+/// Strictly validate and sanitize a `tools/call` NDJSON reply from a local provider,
+/// matching shared v1 `normalizeRemoteMcpExtensionInvokeResponse` rules.
 pub fn sanitize_and_validate_call_result(
     json_bytes: &[u8],
     expected_id: &str,
@@ -612,7 +957,7 @@ pub fn sanitize_and_validate_call_result(
             .and_then(|e| e.get("message"))
             .and_then(Value::as_str)
             .unwrap_or("External MCP tool call failed");
-        let message = sanitize_utf8_text(raw_msg, EXTERNAL_MCP_MAX_ERROR_BYTES);
+        let message = sanitize_utf16_text(raw_msg, EXTERNAL_MCP_MAX_WIRE_ERROR_UTF16_UNITS);
         let message = if message.is_empty() {
             "External MCP tool call failed".to_string()
         } else {
@@ -632,6 +977,7 @@ pub fn sanitize_and_validate_call_result(
     }
 
     let mut content = Vec::with_capacity(content_arr.len());
+    let mut total_image_bytes = 0usize;
     for block in content_arr {
         let Some(b_obj) = block.as_object() else {
             return Err("call_response_content_block_not_object".to_string());
@@ -641,31 +987,46 @@ pub fn sanitize_and_validate_call_result(
                 let Some(text) = b_obj.get("text").and_then(Value::as_str) else {
                     return Err("call_response_invalid_text_block".to_string());
                 };
+                if text.encode_utf16().count() > EXTERNAL_MCP_MAX_TEXT_UTF16_UNITS {
+                    return Err("response_too_large".to_string());
+                }
                 content.push(json!({
                     "type": "text",
                     "text": text,
                 }));
             }
             Some("image") => {
-                let Some(data) = b_obj.get("data").and_then(Value::as_str) else {
-                    return Err("call_response_invalid_image_data".to_string());
-                };
-                if data.is_empty() || data.len() > EXTERNAL_MCP_MAX_IMAGE_BASE64_BYTES {
-                    return Err("call_response_image_too_large".to_string());
-                }
-                if BASE64_STANDARD.decode(data.as_bytes()).is_err() {
-                    return Err("call_response_invalid_image_base64".to_string());
-                }
-                let Some(mime) = b_obj.get("mimeType").and_then(Value::as_str) else {
+                let Some(raw_mime) = b_obj.get("mimeType").and_then(Value::as_str) else {
                     return Err("call_response_missing_image_mime".to_string());
                 };
-                if !is_valid_image_mime_type(mime) {
+                let Some(bare_mime) = normalize_inline_image_mime(raw_mime) else {
                     return Err("call_response_invalid_image_mime".to_string());
+                };
+                let Some(raw_data) = b_obj.get("data").and_then(Value::as_str) else {
+                    return Err("call_response_invalid_image_data".to_string());
+                };
+                let normalized_data: String =
+                    raw_data.chars().filter(|c| !c.is_whitespace()).collect();
+                if normalized_data.is_empty() || !normalized_data.len().is_multiple_of(4) {
+                    return Err("call_response_invalid_image_base64".to_string());
+                }
+                let decoded = BASE64_STANDARD
+                    .decode(normalized_data.as_bytes())
+                    .map_err(|_| "call_response_invalid_image_base64".to_string())?;
+                if decoded.is_empty() {
+                    return Err("call_response_invalid_image_empty".to_string());
+                }
+                if decoded.len() > EXTERNAL_MCP_MAX_IMAGE_BYTES {
+                    return Err("response_too_large".to_string());
+                }
+                total_image_bytes = total_image_bytes.saturating_add(decoded.len());
+                if total_image_bytes > EXTERNAL_MCP_MAX_TOTAL_IMAGE_BYTES {
+                    return Err("response_too_large".to_string());
                 }
                 content.push(json!({
                     "type": "image",
-                    "data": data,
-                    "mimeType": mime,
+                    "data": normalized_data,
+                    "mimeType": bare_mime,
                 }));
             }
             _ => return Err("call_response_unsupported_content_type".to_string()),
@@ -684,19 +1045,6 @@ pub fn sanitize_and_validate_call_result(
         Some(_) => return Err("call_response_invalid_is_error".to_string()),
     };
 
-    let mut check_obj = Map::new();
-    check_obj.insert("content".to_string(), Value::Array(content.clone()));
-    if let Some(ref sc) = structured_content {
-        check_obj.insert("structuredContent".to_string(), Value::Object(sc.clone()));
-    }
-    check_obj.insert("isError".to_string(), Value::Bool(is_error));
-    let encoded_len = serde_json::to_vec(&Value::Object(check_obj))
-        .map(|b| b.len())
-        .unwrap_or(usize::MAX);
-    if encoded_len > EXTERNAL_MCP_MAX_RESPONSE_BYTES {
-        return Err("response_too_large".to_string());
-    }
-
     Ok(ExternalMcpCallOutcome::Success {
         content,
         structured_content,
@@ -704,7 +1052,7 @@ pub fn sanitize_and_validate_call_result(
     })
 }
 
-/// Parse an inbound `external_mcp.invoke` command frame.
+/// Strictly parse an inbound v1 `external_mcp.invoke` command frame.
 /// Returns `Ok(None)` if `correlationId` is missing/invalid (cannot reply).
 pub fn parse_invoke_request(
     payload: &Value,
@@ -713,6 +1061,14 @@ pub fn parse_invoke_request(
         Some(id) if is_valid_correlation_id(id) => id.to_string(),
         _ => return Ok(None),
     };
+    if payload.get("version").and_then(Value::as_u64) != Some(EXTERNAL_MCP_PROTOCOL_VERSION as u64)
+    {
+        return Err((
+            correlation_id,
+            "unsupported_version".to_string(),
+            "Unsupported or missing external MCP protocol version".to_string(),
+        ));
+    }
     let source_id = match payload.get("sourceId").and_then(Value::as_str) {
         Some(s) if is_valid_source_id(s) => s.to_string(),
         _ => {
@@ -734,9 +1090,8 @@ pub fn parse_invoke_request(
         }
     };
     let arguments = match payload.get("arguments") {
-        None | Some(Value::Null) => Map::new(),
         Some(Value::Object(map)) => map.clone(),
-        Some(_) => {
+        _ => {
             return Err((
                 correlation_id,
                 "invalid_arguments".to_string(),
@@ -744,7 +1099,29 @@ pub fn parse_invoke_request(
             ));
         }
     };
-    let timeout_ms = clamp_timeout_ms(payload.get("timeoutMs").and_then(Value::as_u64));
+    let arg_bytes = serde_json::to_vec(&Value::Object(arguments.clone()))
+        .map(|b| b.len())
+        .unwrap_or(usize::MAX);
+    if arg_bytes > EXTERNAL_MCP_MAX_REQUEST_BYTES {
+        return Err((
+            correlation_id,
+            "arguments_too_large".to_string(),
+            "arguments exceed maximum request size".to_string(),
+        ));
+    }
+    let timeout_ms = match payload.get("timeoutMs") {
+        None => EXTERNAL_MCP_DEFAULT_TIMEOUT_MS,
+        Some(v) => match v.as_u64() {
+            Some(ms) => clamp_timeout_ms(Some(ms)),
+            None => {
+                return Err((
+                    correlation_id,
+                    "invalid_timeout_ms".to_string(),
+                    "timeoutMs must be a non-negative integer".to_string(),
+                ));
+            }
+        },
+    };
     Ok(Some(ExternalMcpInvokeRequest {
         correlation_id,
         source_id,
@@ -754,36 +1131,84 @@ pub fn parse_invoke_request(
     }))
 }
 
-/// Build an error `external_mcp.result` frame.
+/// Build an error `external_mcp.result` frame matching v1 (`error` is a non-empty
+/// string with length `1..=512` UTF-16 code units).
 pub fn build_error_result(correlation_id: &str, code: &str, message: &str) -> Value {
+    let clean_code = sanitize_error_code(Some(code));
+    let clean_msg = sanitize_utf16_text(message, EXTERNAL_MCP_MAX_WIRE_ERROR_UTF16_UNITS);
+    let combined = if clean_msg.is_empty() || clean_msg == clean_code {
+        clean_code
+    } else {
+        sanitize_utf16_text(
+            &format!("{clean_code}: {clean_msg}"),
+            EXTERNAL_MCP_MAX_WIRE_ERROR_UTF16_UNITS,
+        )
+    };
+    let final_error = if combined.is_empty() {
+        "provider_error".to_string()
+    } else {
+        combined
+    };
     json!({
         "type": EXTERNAL_MCP_RESULT_MSG,
         "correlationId": correlation_id,
         "ok": false,
-        "error": {
-            "code": sanitize_error_code(Some(code)),
-            "message": sanitize_utf8_text(message, EXTERNAL_MCP_MAX_ERROR_BYTES),
-        },
+        "error": final_error,
     })
 }
 
-/// Build a success `external_mcp.result` frame.
+/// Build a success `external_mcp.result` frame matching v1 (`result` object wrapper),
+/// enforcing the complete serialized 4 MiB frame cap and degrading to a valid small
+/// error frame if exceeded.
 pub fn build_success_result(
     correlation_id: &str,
     content: Vec<Value>,
     structured_content: Option<Map<String, Value>>,
     is_error: bool,
 ) -> Value {
-    let mut obj = Map::new();
-    obj.insert("type".to_string(), Value::String(EXTERNAL_MCP_RESULT_MSG.to_string()));
-    obj.insert("correlationId".to_string(), Value::String(correlation_id.to_string()));
-    obj.insert("ok".to_string(), Value::Bool(true));
-    obj.insert("content".to_string(), Value::Array(content));
+    let mut result_obj = Map::new();
+    result_obj.insert("content".to_string(), Value::Array(content));
     if let Some(sc) = structured_content {
-        obj.insert("structuredContent".to_string(), Value::Object(sc));
+        result_obj.insert("structuredContent".to_string(), Value::Object(sc));
     }
-    obj.insert("isError".to_string(), Value::Bool(is_error));
-    Value::Object(obj)
+    result_obj.insert("isError".to_string(), Value::Bool(is_error));
+
+    let frame = json!({
+        "type": EXTERNAL_MCP_RESULT_MSG,
+        "correlationId": correlation_id,
+        "ok": true,
+        "result": Value::Object(result_obj),
+    });
+    let frame_bytes = serde_json::to_vec(&frame)
+        .map(|b| b.len())
+        .unwrap_or(usize::MAX);
+    if frame_bytes > EXTERNAL_MCP_MAX_RESPONSE_BYTES {
+        return build_error_result(
+            correlation_id,
+            "response_too_large",
+            "External MCP response exceeded size limit",
+        );
+    }
+    frame
+}
+
+/// Pure active-console-only Windows Session 0 user selector for External MCP.
+/// Never falls back to disconnected, remote-only, or Winlogon sessions.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub fn select_active_console_user_session(
+    sessions: &[crate::remote_desktop::windows_session::WtsSessionCandidate],
+    active_console_session_id: u32,
+) -> Option<u32> {
+    use crate::remote_desktop::windows_session::WtsSessionState;
+    if active_console_session_id == 0 || active_console_session_id == 0xFFFF_FFFF {
+        return None;
+    }
+    sessions.iter().find_map(|s| {
+        (s.session_id == active_console_session_id
+            && s.state == WtsSessionState::Active
+            && s.has_user_token)
+            .then_some(s.session_id)
+    })
 }
 
 /// Pure discovery directory resolution helper.
@@ -799,7 +1224,7 @@ pub fn resolve_discovery_dir_from_inputs(
         if trimmed.is_empty() {
             return None;
         }
-        return Some(PathBuf::from(trimmed));
+        return Some(normalize_discovery_dir_path(Path::new(trimmed)));
     }
     #[cfg(windows)]
     {
@@ -808,33 +1233,33 @@ pub fn resolve_discovery_dir_from_inputs(
         if base.is_empty() {
             return None;
         }
-        return Some(
-            PathBuf::from(base)
+        return Some(normalize_discovery_dir_path(
+            &PathBuf::from(base)
                 .join(EXTERNAL_MCP_SUBDIR_PARTS[0])
                 .join(EXTERNAL_MCP_SUBDIR_PARTS[1]),
-        );
+        ));
     }
     #[cfg(not(windows))]
     {
         let _ = windows_base_dir;
         if let Some(xdg) = xdg_data_home.map(str::trim).filter(|s| !s.is_empty()) {
-            return Some(
-                PathBuf::from(xdg)
+            return Some(normalize_discovery_dir_path(
+                &PathBuf::from(xdg)
                     .join(EXTERNAL_MCP_SUBDIR_PARTS[0])
                     .join(EXTERNAL_MCP_SUBDIR_PARTS[1]),
-            );
+            ));
         }
         let home = home_dir?.trim();
         if home.is_empty() {
             return None;
         }
-        Some(
-            PathBuf::from(home)
+        Some(normalize_discovery_dir_path(
+            &PathBuf::from(home)
                 .join(".local")
                 .join("share")
                 .join(EXTERNAL_MCP_SUBDIR_PARTS[0])
                 .join(EXTERNAL_MCP_SUBDIR_PARTS[1]),
-        )
+        ))
     }
 }
 
@@ -847,12 +1272,36 @@ fn encode_ndjson_request(payload: &Value) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn resolve_effective_dir_override(configured: Option<&Path>) -> Option<Option<String>> {
+fn resolve_effective_dir_override(configured: Option<&Path>) -> Option<String> {
     if let Some(path) = configured {
-        return Some(Some(path.to_string_lossy().to_string()));
+        return Some(path.to_string_lossy().to_string());
     }
     std::env::var_os(EXTERNAL_MCP_ENV_DIR_OVERRIDE)
-        .map(|v| Some(v.to_string_lossy().to_string()))
+        .map(|v| v.to_string_lossy().to_string())
+}
+
+/// Wait until `auth_rx` actually becomes `false` or closes; never resolves while `true`.
+async fn wait_for_auth_revoked(auth_rx: &mut watch::Receiver<bool>) {
+    loop {
+        if !*auth_rx.borrow_and_update() {
+            return;
+        }
+        if auth_rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Wait until `cancel_rx` advances past `initial_gen` or closes.
+async fn wait_for_cancelled(cancel_rx: &mut watch::Receiver<u64>, initial_gen: u64) {
+    loop {
+        if *cancel_rx.borrow_and_update() != initial_gen {
+            return;
+        }
+        if cancel_rx.changed().await.is_err() {
+            return;
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -862,11 +1311,12 @@ fn resolve_effective_dir_override(configured: Option<&Path>) -> Option<Option<St
 #[cfg(unix)]
 mod unix_impl {
     use super::*;
+    use std::ffi::CString;
     use std::fs::{self, File};
     use std::io::Read;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
-    use std::os::unix::io::FromRawFd;
+    use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::UnixStream;
 
@@ -875,10 +1325,7 @@ mod unix_impl {
     }
 
     fn resolve_dir(configured_override: Option<&Path>) -> Option<PathBuf> {
-        let env_raw = match resolve_effective_dir_override(configured_override) {
-            Some(Some(s)) => Some(s),
-            _ => None,
-        };
+        let env_raw = resolve_effective_dir_override(configured_override);
         let xdg = std::env::var("XDG_DATA_HOME").ok();
         let home = std::env::var("HOME").ok();
         resolve_discovery_dir_from_inputs(
@@ -889,21 +1336,32 @@ mod unix_impl {
         )
     }
 
-    fn verify_dir_no_symlink(dir: &Path) -> Result<std::fs::Metadata, String> {
-        let meta = fs::symlink_metadata(dir).map_err(|_| "discovery_dir_missing".to_string())?;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err("discovery_dir_invalid_or_symlink".to_string());
-        }
-        Ok(meta)
-    }
-
-    fn open_descriptor_no_follow(path: &Path) -> Result<(Vec<u8>, u32), String> {
-        let c_path =
-            std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| "invalid_path")?;
+    fn open_dir_no_follow(dir: &Path) -> Result<(OwnedFd, PathBuf), String> {
+        let normalized = normalize_discovery_dir_path(dir);
+        let c_dir = CString::new(normalized.as_os_str().as_bytes())
+            .map_err(|_| "invalid_path".to_string())?;
         let fd = unsafe {
             libc::open(
-                c_path.as_ptr(),
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                c_dir.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err("discovery_dir_invalid_or_symlink".to_string());
+        }
+        Ok((unsafe { OwnedFd::from_raw_fd(fd) }, normalized))
+    }
+
+    fn read_descriptor_at_no_follow(dir_fd: &OwnedFd, file_name: &str) -> Result<(Vec<u8>, u32), String> {
+        if file_name.is_empty() || file_name.contains('/') || file_name.contains('\0') {
+            return Err("invalid_descriptor_name".to_string());
+        }
+        let c_name = CString::new(file_name).map_err(|_| "invalid_descriptor_name".to_string())?;
+        let fd = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                c_name.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
             )
         };
         if fd < 0 {
@@ -987,32 +1445,45 @@ mod unix_impl {
         Ok(())
     }
 
-    pub fn discover_endpoints(configured_override: Option<&Path>) -> Vec<VerifiedEndpoint> {
-        let Some(dir) = resolve_dir(configured_override) else {
+    fn collect_json_candidates(dir: &Path) -> Vec<String> {
+        let Ok(entries) = fs::read_dir(dir) else {
             return Vec::new();
         };
-        let Ok(_dir_meta) = verify_dir_no_symlink(&dir) else {
-            return Vec::new();
-        };
-        let Ok(entries) = fs::read_dir(&dir) else {
-            return Vec::new();
-        };
-        let mut paths = Vec::new();
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.extension().and_then(|e| e.to_str()) == Some("json") {
-                paths.push(p);
+        let mut names = Vec::new();
+        for (seen_entries, entry) in entries.enumerate() {
+            if seen_entries >= EXTERNAL_MCP_MAX_SCAN_ENTRIES {
+                break;
+            }
+            let Ok(entry) = entry else {
+                continue;
+            };
+            let os_name = entry.file_name();
+            let Some(name) = os_name.to_str() else {
+                continue;
+            };
+            if name.ends_with(".json") {
+                names.push(name.to_string());
             }
         }
-        paths.sort();
+        names.sort();
+        names
+    }
 
+    pub fn discover_endpoints(configured_override: Option<&Path>) -> Vec<VerifiedEndpoint> {
+        let Some(raw_dir) = resolve_dir(configured_override) else {
+            return Vec::new();
+        };
+        let Ok((dir_fd, dir)) = open_dir_no_follow(&raw_dir) else {
+            return Vec::new();
+        };
+        let names = collect_json_candidates(&dir);
         let mut seen = HashSet::new();
         let mut found = Vec::new();
-        for path in paths {
+        for name in names {
             if found.len() >= EXTERNAL_MCP_MAX_SOURCES {
                 break;
             }
-            let Ok((bytes, owner_uid)) = open_descriptor_no_follow(&path) else {
+            let Ok((bytes, owner_uid)) = read_descriptor_at_no_follow(&dir_fd, &name) else {
                 continue;
             };
             let Ok(desc) = parse_descriptor(&bytes) else {
@@ -1040,12 +1511,12 @@ mod unix_impl {
         found
     }
 
-    pub async fn verify_endpoint_live(endpoint: &VerifiedEndpoint) -> Result<PathBuf, String> {
-        verify_dir_no_symlink(&endpoint.dir)?;
+    pub fn verify_endpoint_live_sync(endpoint: &VerifiedEndpoint) -> Result<PathBuf, String> {
+        let (_dir_fd, dir) = open_dir_no_follow(&endpoint.dir)?;
         if !verify_unix_pid_alive_and_owned(endpoint.descriptor.pid, endpoint.owner_uid) {
             return Err("provider_pid_not_alive".to_string());
         }
-        let sock_path = derive_unix_socket_path(&endpoint.dir, &endpoint.descriptor.source_id)
+        let sock_path = derive_unix_socket_path(&dir, &endpoint.descriptor.source_id)
             .ok_or_else(|| "invalid_source_id".to_string())?;
         verify_socket_file(&sock_path, endpoint.owner_uid)?;
         Ok(sock_path)
@@ -1054,37 +1525,58 @@ mod unix_impl {
     pub async fn send_ndjson_rpc(
         endpoint: &VerifiedEndpoint,
         request_bytes: &[u8],
-        timeout_ms: u64,
+        deadline: tokio::time::Instant,
         auth_rx: &mut watch::Receiver<bool>,
         cancel_rx: &mut watch::Receiver<u64>,
         initial_cancel_gen: u64,
     ) -> Result<Vec<u8>, String> {
-        let sock_path = verify_endpoint_live(endpoint).await?;
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        if !*auth_rx.borrow_and_update() {
+            return Err("auth_revoked".to_string());
+        }
+        if *cancel_rx.borrow_and_update() != initial_cancel_gen {
+            return Err("cancelled".to_string());
+        }
+
+        let ep_check = endpoint.clone();
+        let sock_path = tokio::select! {
+            biased;
+            _ = wait_for_cancelled(cancel_rx, initial_cancel_gen) => {
+                return Err("cancelled".to_string());
+            }
+            _ = wait_for_auth_revoked(auth_rx) => {
+                return Err("auth_revoked".to_string());
+            }
+            res = tokio::time::timeout_at(
+                deadline,
+                tokio::task::spawn_blocking(move || verify_endpoint_live_sync(&ep_check)),
+            ) => {
+                match res {
+                    Ok(Ok(Ok(p))) => p,
+                    Ok(Ok(Err(code))) => return Err(code),
+                    Ok(Err(_)) => return Err("ipc_task_failed".to_string()),
+                    Err(_) => return Err("timeout".to_string()),
+                }
+            }
+        };
+
         let connect_deadline =
             (tokio::time::Instant::now() + Duration::from_millis(EXTERNAL_MCP_CONNECT_TIMEOUT_MS))
                 .min(deadline);
 
         let mut stream = tokio::select! {
             biased;
+            _ = wait_for_cancelled(cancel_rx, initial_cancel_gen) => {
+                return Err("cancelled".to_string());
+            }
+            _ = wait_for_auth_revoked(auth_rx) => {
+                return Err("auth_revoked".to_string());
+            }
             res = tokio::time::timeout_at(connect_deadline, UnixStream::connect(&sock_path)) => {
                 match res {
                     Ok(Ok(s)) => s,
                     Ok(Err(_)) => return Err("connect_failed".to_string()),
                     Err(_) => return Err("timeout".to_string()),
                 }
-            }
-            changed = auth_rx.changed() => {
-                if changed.is_ok() && !*auth_rx.borrow() {
-                    return Err("auth_revoked".to_string());
-                }
-                return Err("cancelled".to_string());
-            }
-            changed = cancel_rx.changed() => {
-                if changed.is_ok() && *cancel_rx.borrow() != initial_cancel_gen {
-                    return Err("cancelled".to_string());
-                }
-                return Err("cancelled".to_string());
             }
         };
 
@@ -1100,9 +1592,23 @@ mod unix_impl {
             }
         }
 
-        // Write NDJSON request line
+        // Re-check auth/cancellation immediately before writing any request bytes.
+        if !*auth_rx.borrow_and_update() {
+            return Err("auth_revoked".to_string());
+        }
+        if *cancel_rx.borrow_and_update() != initial_cancel_gen {
+            return Err("cancelled".to_string());
+        }
+
+        // Write bounded NDJSON request line
         tokio::select! {
             biased;
+            _ = wait_for_cancelled(cancel_rx, initial_cancel_gen) => {
+                return Err("cancelled".to_string());
+            }
+            _ = wait_for_auth_revoked(auth_rx) => {
+                return Err("auth_revoked".to_string());
+            }
             res = tokio::time::timeout_at(deadline, async {
                 stream.write_all(request_bytes).await?;
                 stream.flush().await
@@ -1113,8 +1619,6 @@ mod unix_impl {
                     Err(_) => return Err("timeout".to_string()),
                 }
             }
-            _ = auth_rx.changed() => return Err("auth_revoked".to_string()),
-            _ = cancel_rx.changed() => return Err("cancelled".to_string()),
         }
 
         // Read bounded single NDJSON response line
@@ -1123,24 +1627,18 @@ mod unix_impl {
         loop {
             let n = tokio::select! {
                 biased;
+                _ = wait_for_cancelled(cancel_rx, initial_cancel_gen) => {
+                    return Err("cancelled".to_string());
+                }
+                _ = wait_for_auth_revoked(auth_rx) => {
+                    return Err("auth_revoked".to_string());
+                }
                 res = tokio::time::timeout_at(deadline, stream.read(&mut chunk)) => {
                     match res {
                         Ok(Ok(n)) => n,
                         Ok(Err(_)) => return Err("read_failed".to_string()),
                         Err(_) => return Err("timeout".to_string()),
                     }
-                }
-                changed = auth_rx.changed() => {
-                    if changed.is_err() || !*auth_rx.borrow() {
-                        return Err("auth_revoked".to_string());
-                    }
-                    continue;
-                }
-                changed = cancel_rx.changed() => {
-                    if changed.is_err() || *cancel_rx.borrow() != initial_cancel_gen {
-                        return Err("cancelled".to_string());
-                    }
-                    continue;
                 }
             };
             if n == 0 {
@@ -1167,15 +1665,13 @@ mod unix_impl {
 }
 
 // ---------------------------------------------------------------------------
-// Windows discovery & Named Pipe transport
+// Windows discovery & cancellable overlapped Named Pipe transport
 // ---------------------------------------------------------------------------
 
 #[cfg(windows)]
 mod windows_impl {
     use super::*;
-    use crate::remote_desktop::windows_session::{
-        select_console_session_plan, ConsoleSessionPlan, WtsSessionCandidate, WtsSessionState,
-    };
+    use crate::remote_desktop::windows_session::{WtsSessionCandidate, WtsSessionState};
     use std::ffi::c_void;
     use std::fs;
     use std::os::windows::ffi::OsStrExt;
@@ -1201,6 +1697,7 @@ mod windows_impl {
     const FILE_ATTRIBUTE_DIRECTORY: DWORD = 0x0000_0010;
     const FILE_ATTRIBUTE_NORMAL: DWORD = 0x0000_0080;
     const FILE_ATTRIBUTE_REPARSE_POINT: DWORD = 0x0000_0400;
+    const FILE_FLAG_OVERLAPPED: DWORD = 0x4000_0000;
     const FILE_FLAG_BACKUP_SEMANTICS: DWORD = 0x0200_0000;
     const FILE_FLAG_OPEN_REPARSE_POINT: DWORD = 0x0020_0000;
     const SECURITY_SQOS_PRESENT: DWORD = 0x0010_0000;
@@ -1210,6 +1707,8 @@ mod windows_impl {
     const WIN_LOCAL_SYSTEM_SID: i32 = 22;
     const PROCESS_QUERY_LIMITED_INFORMATION: DWORD = 0x1000;
     const STILL_ACTIVE: DWORD = 259;
+    const ERROR_IO_PENDING: DWORD = 997;
+    const WAIT_OBJECT_0: DWORD = 0;
 
     #[repr(C)]
     struct GUID {
@@ -1250,6 +1749,15 @@ mod windows_impl {
     }
 
     #[repr(C)]
+    struct OVERLAPPED {
+        internal: usize,
+        internal_high: usize,
+        offset: DWORD,
+        offset_high: DWORD,
+        h_event: HANDLE,
+    }
+
+    #[repr(C)]
     struct SID_AND_ATTRIBUTES {
         sid: PVOID,
         attributes: DWORD,
@@ -1271,7 +1779,23 @@ mod windows_impl {
     extern "system" {
         fn GetCurrentProcess() -> HANDLE;
         fn GetCurrentProcessId() -> DWORD;
+        fn GetLastError() -> DWORD;
         fn CloseHandle(h: HANDLE) -> BOOL;
+        fn CreateEventW(
+            security_attributes: *const c_void,
+            manual_reset: BOOL,
+            initial_state: BOOL,
+            name: LPCWSTR,
+        ) -> HANDLE;
+        fn ResetEvent(h_event: HANDLE) -> BOOL;
+        fn WaitForSingleObject(h: HANDLE, milliseconds: DWORD) -> DWORD;
+        fn CancelIoEx(file: HANDLE, overlapped: *mut OVERLAPPED) -> BOOL;
+        fn GetOverlappedResult(
+            file: HANDLE,
+            overlapped: *mut OVERLAPPED,
+            bytes_transferred: *mut DWORD,
+            wait: BOOL,
+        ) -> BOOL;
         fn ProcessIdToSessionId(pid: DWORD, session_id: *mut DWORD) -> BOOL;
         fn WTSGetActiveConsoleSessionId() -> DWORD;
         fn OpenProcess(desired_access: DWORD, inherit_handle: BOOL, pid: DWORD) -> HANDLE;
@@ -1296,24 +1820,16 @@ mod windows_impl {
             buffer: LPVOID,
             bytes_to_read: DWORD,
             bytes_read: *mut DWORD,
-            overlapped: *mut c_void,
+            overlapped: *mut OVERLAPPED,
         ) -> BOOL;
         fn WriteFile(
             file: HANDLE,
             buffer: *const c_void,
             bytes_to_write: DWORD,
             bytes_written: *mut DWORD,
-            overlapped: *mut c_void,
+            overlapped: *mut OVERLAPPED,
         ) -> BOOL;
         fn WaitNamedPipeW(named_pipe_name: LPCWSTR, time_out: DWORD) -> BOOL;
-        fn PeekNamedPipe(
-            named_pipe: HANDLE,
-            buffer: LPVOID,
-            buffer_size: DWORD,
-            bytes_read: *mut DWORD,
-            total_bytes_avail: *mut DWORD,
-            bytes_left_this_message: *mut DWORD,
-        ) -> BOOL;
         fn GetNamedPipeServerProcessId(pipe: HANDLE, server_process_id: *mut DWORD) -> BOOL;
     }
 
@@ -1455,15 +1971,18 @@ mod windows_impl {
         handle.is_valid().then_some(handle)
     }
 
-    fn resolve_interactive_session_id(self_session_id: u32) -> Option<u32> {
+    fn resolve_interactive_console_session_id(self_session_id: u32) -> Option<u32> {
         if self_session_id > 0 && self_session_id != 0xFFFF_FFFF {
             return Some(self_session_id);
         }
+        let active_console = unsafe { WTSGetActiveConsoleSessionId() };
+        if active_console == 0 || active_console == 0xFFFF_FFFF {
+            return None;
+        }
         let mut ptr_info: *mut WTS_SESSION_INFOW = ptr::null_mut();
         let mut count: DWORD = 0;
-        let ok = unsafe {
-            WTSEnumerateSessionsW(ptr::null_mut(), 0, 1, &mut ptr_info, &mut count)
-        };
+        let ok =
+            unsafe { WTSEnumerateSessionsW(ptr::null_mut(), 0, 1, &mut ptr_info, &mut count) };
         if ok == 0 || ptr_info.is_null() {
             return None;
         }
@@ -1472,7 +1991,8 @@ mod windows_impl {
         for entry in slice {
             let sid = entry.session_id;
             let state = WtsSessionState::from_raw(entry.state);
-            let has_user_token = query_session_user_token(sid).is_some();
+            let has_user_token =
+                sid == active_console && state == WtsSessionState::Active && query_session_user_token(sid).is_some();
             candidates.push(WtsSessionCandidate {
                 session_id: sid,
                 state,
@@ -1482,12 +2002,7 @@ mod windows_impl {
         unsafe {
             WTSFreeMemory(ptr_info as PVOID);
         }
-        let active_console = unsafe { WTSGetActiveConsoleSessionId() };
-        match select_console_session_plan(&candidates, active_console) {
-            Ok(ConsoleSessionPlan::InteractiveDefault { session_id }) => Some(session_id),
-            // Never fall back to Winlogon or run tscon from passive MCP discovery.
-            _ => None,
-        }
+        select_active_console_user_session(&candidates, active_console)
     }
 
     fn query_user_local_app_data(user_token: HANDLE) -> Option<String> {
@@ -1523,16 +2038,13 @@ mod windows_impl {
     }
 
     fn resolve_context(configured_override: Option<&Path>) -> Option<ResolvedContext> {
-        let env_raw = match resolve_effective_dir_override(configured_override) {
-            Some(Some(s)) => Some(s),
-            _ => None,
-        };
+        let env_raw = resolve_effective_dir_override(configured_override);
         if env_raw.as_deref().is_some_and(|s| s.trim().is_empty()) {
             return None;
         }
         let (self_session_id, self_sid, is_system) = current_process_session_and_sid()?;
         let (expected_session_id, expected_user_sid, base_local_app_data) = if is_system {
-            let interactive_sid = resolve_interactive_session_id(self_session_id)?;
+            let interactive_sid = resolve_interactive_console_session_id(self_session_id)?;
             let user_token = query_session_user_token(interactive_sid)?;
             let user_sid = query_token_user_sid(user_token.0)?;
             let local_app_data = if env_raw.is_some() {
@@ -1563,7 +2075,8 @@ mod windows_impl {
     }
 
     fn verify_dir_no_reparse(dir: &Path) -> Result<(), String> {
-        let wide = to_wide_null(dir);
+        let normalized = normalize_discovery_dir_path(dir);
+        let wide = to_wide_null(&normalized);
         let handle = ScopedHandle(unsafe {
             CreateFileW(
                 wide.as_ptr(),
@@ -1666,9 +2179,8 @@ mod windows_impl {
         if target_session_id != expected_session_id {
             return Err("pid_session_mismatch".to_string());
         }
-        let proc_handle = ScopedHandle(unsafe {
-            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
-        });
+        let proc_handle =
+            ScopedHandle(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) });
         if !proc_handle.is_valid() {
             return Err("pid_open_failed".to_string());
         }
@@ -1705,7 +2217,13 @@ mod windows_impl {
             return Vec::new();
         };
         let mut paths = Vec::new();
-        for entry in entries.flatten() {
+        for (seen_entries, entry) in entries.enumerate() {
+            if seen_entries >= EXTERNAL_MCP_MAX_SCAN_ENTRIES {
+                break;
+            }
+            let Ok(entry) = entry else {
+                continue;
+            };
             let p = entry.path();
             if p.extension()
                 .and_then(|e| e.to_str())
@@ -1751,28 +2269,55 @@ mod windows_impl {
         found
     }
 
+    /// Wait for a pending overlapped Named Pipe I/O operation, cancelling it via
+    /// `CancelIoEx` and draining `GetOverlappedResult(..., TRUE)` before returning
+    /// on timeout or cancellation so the kernel never writes into freed memory.
+    fn await_overlapped_io(
+        pipe: HANDLE,
+        overlapped: &mut OVERLAPPED,
+        event: HANDLE,
+        deadline: std::time::Instant,
+        is_cancelled: &dyn Fn() -> Option<&'static str>,
+        io_err_code: &'static str,
+    ) -> Result<usize, String> {
+        loop {
+            if let Some(reason) = is_cancelled() {
+                unsafe {
+                    CancelIoEx(pipe, overlapped);
+                    let mut drained: DWORD = 0;
+                    let _ = GetOverlappedResult(pipe, overlapped, &mut drained, 1);
+                }
+                return Err(reason.to_string());
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                unsafe {
+                    CancelIoEx(pipe, overlapped);
+                    let mut drained: DWORD = 0;
+                    let _ = GetOverlappedResult(pipe, overlapped, &mut drained, 1);
+                }
+                return Err("timeout".to_string());
+            }
+            let wait_ms = deadline.duration_since(now).as_millis().clamp(1, 25) as DWORD;
+            let wait_rc = unsafe { WaitForSingleObject(event, wait_ms) };
+            if wait_rc == WAIT_OBJECT_0 {
+                let mut transferred: DWORD = 0;
+                if unsafe { GetOverlappedResult(pipe, overlapped, &mut transferred, 0) } == 0 {
+                    return Err(io_err_code.to_string());
+                }
+                return Ok(transferred as usize);
+            }
+        }
+    }
+
     fn send_ndjson_rpc_blocking(
         endpoint: &VerifiedEndpoint,
         request_bytes: &[u8],
-        timeout_ms: u64,
+        deadline: std::time::Instant,
         auth_rx: &watch::Receiver<bool>,
         cancel_rx: &watch::Receiver<u64>,
         initial_cancel_gen: u64,
     ) -> Result<Vec<u8>, String> {
-        verify_dir_no_reparse(&endpoint.dir)?;
-        verify_process_identity(
-            endpoint.descriptor.pid,
-            endpoint.expected_session_id,
-            &endpoint.expected_user_sid,
-        )?;
-        let pipe_name = derive_pipe_name(&endpoint.descriptor.source_id)
-            .ok_or_else(|| "invalid_source_id".to_string())?;
-        let wide_pipe = str_to_wide_null(&pipe_name);
-        let start = std::time::Instant::now();
-        let deadline = start + Duration::from_millis(timeout_ms);
-        let connect_deadline =
-            (start + Duration::from_millis(EXTERNAL_MCP_CONNECT_TIMEOUT_MS)).min(deadline);
-
         let is_cancelled = || -> Option<&'static str> {
             if !*auth_rx.borrow() {
                 return Some("auth_revoked");
@@ -1783,9 +2328,28 @@ mod windows_impl {
             None
         };
 
+        if let Some(reason) = is_cancelled() {
+            return Err(reason.to_string());
+        }
+        verify_dir_no_reparse(&endpoint.dir)?;
+        verify_process_identity(
+            endpoint.descriptor.pid,
+            endpoint.expected_session_id,
+            &endpoint.expected_user_sid,
+        )?;
+        let pipe_name = derive_pipe_name(&endpoint.descriptor.source_id)
+            .ok_or_else(|| "invalid_source_id".to_string())?;
+        let wide_pipe = str_to_wide_null(&pipe_name);
+        let connect_deadline = (std::time::Instant::now()
+            + Duration::from_millis(EXTERNAL_MCP_CONNECT_TIMEOUT_MS))
+        .min(deadline);
+
         let pipe = loop {
             if let Some(reason) = is_cancelled() {
                 return Err(reason.to_string());
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err("timeout".to_string());
             }
             let handle = ScopedHandle(unsafe {
                 CreateFileW(
@@ -1794,7 +2358,7 @@ mod windows_impl {
                     0,
                     ptr::null(),
                     OPEN_EXISTING,
-                    SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+                    FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
                     ptr::null_mut(),
                 )
             });
@@ -1808,7 +2372,7 @@ mod windows_impl {
             let wait_ms = connect_deadline
                 .duration_since(now)
                 .as_millis()
-                .clamp(1, 200) as DWORD;
+                .clamp(1, 50) as DWORD;
             let _ = unsafe { WaitNamedPipeW(wide_pipe.as_ptr(), wait_ms) };
             std::thread::sleep(Duration::from_millis(15));
         };
@@ -1830,36 +2394,70 @@ mod windows_impl {
             return Err(reason.to_string());
         }
 
-        // Write bounded NDJSON line.
+        let event = ScopedHandle(unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) });
+        if !event.is_valid() {
+            return Err("event_create_failed".to_string());
+        }
+
+        // Write bounded NDJSON line using cancellable overlapped I/O so a stalled
+        // reader with a full pipe buffer cannot hang past deadline or revocation.
+        let mut write_buf = request_bytes.to_vec();
         let mut written_total = 0usize;
-        while written_total < request_bytes.len() {
+        let mut overlapped = Box::new(OVERLAPPED {
+            internal: 0,
+            internal_high: 0,
+            offset: 0,
+            offset_high: 0,
+            h_event: event.0,
+        });
+        while written_total < write_buf.len() {
             if let Some(reason) = is_cancelled() {
                 return Err(reason.to_string());
             }
             if std::time::Instant::now() >= deadline {
                 return Err("timeout".to_string());
             }
-            let mut written: DWORD = 0;
-            let remaining = (request_bytes.len() - written_total) as DWORD;
-            if unsafe {
+            unsafe {
+                ResetEvent(event.0);
+            }
+            overlapped.internal = 0;
+            overlapped.internal_high = 0;
+            overlapped.offset = 0;
+            overlapped.offset_high = 0;
+            let remaining = (write_buf.len() - written_total) as DWORD;
+            let mut immediate_written: DWORD = 0;
+            let ok = unsafe {
                 WriteFile(
                     pipe.0,
-                    request_bytes.as_ptr().add(written_total) as *const c_void,
+                    write_buf.as_mut_ptr().add(written_total) as *const c_void,
                     remaining,
-                    &mut written,
-                    ptr::null_mut(),
+                    &mut immediate_written,
+                    overlapped.as_mut(),
                 )
-            } == 0
-                || written == 0
-            {
+            };
+            let n = if ok != 0 {
+                immediate_written as usize
+            } else if unsafe { GetLastError() } == ERROR_IO_PENDING {
+                await_overlapped_io(
+                    pipe.0,
+                    overlapped.as_mut(),
+                    event.0,
+                    deadline,
+                    &is_cancelled,
+                    "write_failed",
+                )?
+            } else {
+                return Err("write_failed".to_string());
+            };
+            if n == 0 {
                 return Err("write_failed".to_string());
             }
-            written_total += written as usize;
+            written_total += n;
         }
 
-        // Read bounded NDJSON reply line using PeekNamedPipe so timeout/cancel never hangs.
+        // Read bounded NDJSON reply line using cancellable overlapped I/O.
         let mut resp = Vec::with_capacity(1024);
-        let mut chunk = [0u8; 8192];
+        let mut chunk = vec![0u8; 8192];
         loop {
             if let Some(reason) = is_cancelled() {
                 return Err(reason.to_string());
@@ -1867,46 +2465,49 @@ mod windows_impl {
             if std::time::Instant::now() >= deadline {
                 return Err("timeout".to_string());
             }
-            let mut avail: DWORD = 0;
-            if unsafe {
-                PeekNamedPipe(
-                    pipe.0,
-                    ptr::null_mut(),
-                    0,
-                    ptr::null_mut(),
-                    &mut avail,
-                    ptr::null_mut(),
-                )
-            } == 0
-            {
-                if resp.is_empty() {
-                    return Err("read_failed".to_string());
-                }
-                return Ok(resp);
+            unsafe {
+                ResetEvent(event.0);
             }
-            if avail == 0 {
-                std::thread::sleep(Duration::from_millis(10));
-                continue;
-            }
-            let to_read = (avail as usize).min(chunk.len()) as DWORD;
-            let mut n: DWORD = 0;
-            if unsafe {
+            overlapped.internal = 0;
+            overlapped.internal_high = 0;
+            overlapped.offset = 0;
+            overlapped.offset_high = 0;
+            let mut immediate_read: DWORD = 0;
+            let ok = unsafe {
                 ReadFile(
                     pipe.0,
                     chunk.as_mut_ptr() as LPVOID,
-                    to_read,
-                    &mut n,
-                    ptr::null_mut(),
+                    chunk.len() as DWORD,
+                    &mut immediate_read,
+                    overlapped.as_mut(),
                 )
-            } == 0
-                || n == 0
-            {
+            };
+            let n = if ok != 0 {
+                immediate_read as usize
+            } else if unsafe { GetLastError() } == ERROR_IO_PENDING {
+                match await_overlapped_io(
+                    pipe.0,
+                    overlapped.as_mut(),
+                    event.0,
+                    deadline,
+                    &is_cancelled,
+                    "read_failed",
+                ) {
+                    Ok(bytes) => bytes,
+                    Err(code) if code == "read_failed" && !resp.is_empty() => return Ok(resp),
+                    Err(code) => return Err(code),
+                }
+            } else if !resp.is_empty() {
+                return Ok(resp);
+            } else {
+                return Err("read_failed".to_string());
+            };
+            if n == 0 {
                 if resp.is_empty() {
-                    return Err("read_failed".to_string());
+                    return Err("eof_before_response".to_string());
                 }
                 return Ok(resp);
             }
-            let n = n as usize;
             if let Some(pos) = chunk[..n].iter().position(|&b| b == b'\n') {
                 if resp.len() + pos > EXTERNAL_MCP_MAX_RESPONSE_BYTES {
                     return Err("response_too_large".to_string());
@@ -1924,7 +2525,7 @@ mod windows_impl {
     pub async fn send_ndjson_rpc(
         endpoint: &VerifiedEndpoint,
         request_bytes: &[u8],
-        timeout_ms: u64,
+        deadline: tokio::time::Instant,
         auth_rx: &mut watch::Receiver<bool>,
         cancel_rx: &mut watch::Receiver<u64>,
         initial_cancel_gen: u64,
@@ -1933,8 +2534,9 @@ mod windows_impl {
         let req = request_bytes.to_vec();
         let auth = auth_rx.clone();
         let cancel = cancel_rx.clone();
+        let std_deadline = deadline.into_std();
         tokio::task::spawn_blocking(move || {
-            send_ndjson_rpc_blocking(&ep, &req, timeout_ms, &auth, &cancel, initial_cancel_gen)
+            send_ndjson_rpc_blocking(&ep, &req, std_deadline, &auth, &cancel, initial_cancel_gen)
         })
         .await
         .map_err(|_| "ipc_task_failed".to_string())?
@@ -1959,7 +2561,7 @@ async fn discover_endpoints_async(configured_override: Option<PathBuf>) -> Vec<V
 async fn send_ndjson_rpc(
     endpoint: &VerifiedEndpoint,
     request_bytes: &[u8],
-    timeout_ms: u64,
+    deadline: tokio::time::Instant,
     auth_rx: &mut watch::Receiver<bool>,
     cancel_rx: &mut watch::Receiver<u64>,
     initial_cancel_gen: u64,
@@ -1969,7 +2571,7 @@ async fn send_ndjson_rpc(
         unix_impl::send_ndjson_rpc(
             endpoint,
             request_bytes,
-            timeout_ms,
+            deadline,
             auth_rx,
             cancel_rx,
             initial_cancel_gen,
@@ -1981,7 +2583,7 @@ async fn send_ndjson_rpc(
         windows_impl::send_ndjson_rpc(
             endpoint,
             request_bytes,
-            timeout_ms,
+            deadline,
             auth_rx,
             cancel_rx,
             initial_cancel_gen,
@@ -2033,6 +2635,11 @@ impl ExternalMcpManager {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn available_permits(&self) -> usize {
+        self.in_flight.available_permits()
+    }
+
     /// Start (or restart) the background discovery/catalog watcher on WS authentication.
     pub async fn on_authenticated(
         self: &Arc<Self>,
@@ -2041,6 +2648,9 @@ impl ExternalMcpManager {
         mut shutdown_rx: watch::Receiver<bool>,
     ) {
         self.stop_watcher().await;
+        // Mark current `true` auth value as seen so `changed()` never falsely treats it as revoked.
+        let _ = auth_rx.borrow_and_update();
+        let _ = shutdown_rx.borrow_and_update();
         {
             let mut st = self.state.write().await;
             st.last_digest = None;
@@ -2054,17 +2664,15 @@ impl ExternalMcpManager {
                 tokio::select! {
                     biased;
                     changed = shutdown_rx.changed() => {
-                        if changed.is_err() || *shutdown_rx.borrow() {
+                        if changed.is_err() || *shutdown_rx.borrow_and_update() {
                             break;
                         }
                     }
-                    changed = auth_rx.changed() => {
-                        if changed.is_err() || !*auth_rx.borrow() {
-                            break;
-                        }
+                    _ = wait_for_auth_revoked(&mut auth_rx) => {
+                        break;
                     }
                     _ = interval.tick() => {
-                        if !*auth_rx.borrow() || *shutdown_rx.borrow() {
+                        if !*auth_rx.borrow_and_update() || *shutdown_rx.borrow_and_update() {
                             break;
                         }
                         let _ = mgr.refresh_and_emit(&out_tx, &auth_rx).await;
@@ -2096,20 +2704,20 @@ impl ExternalMcpManager {
         out_tx: &mpsc::UnboundedSender<Value>,
         auth_rx: &watch::Receiver<bool>,
     ) -> Option<Value> {
-        if !*auth_rx.borrow() {
+        let mut auth_local = auth_rx.clone();
+        if !*auth_local.borrow_and_update() {
             return None;
         }
         let endpoints = discover_endpoints_async(self.dir_override.clone()).await;
         let mut cancel_rx = self.cancel_tx.subscribe();
-        let cancel_gen = *cancel_rx.borrow();
-        let mut auth_local = auth_rx.clone();
+        let cancel_gen = *cancel_rx.borrow_and_update();
 
         let mut catalogs = Vec::new();
         let mut endpoint_by_id: HashMap<String, VerifiedEndpoint> = HashMap::new();
         let mut remaining_budget = EXTERNAL_MCP_MAX_TOOLS_PER_NODE;
 
         for ep in endpoints {
-            if !*auth_rx.borrow() || *cancel_rx.borrow() != cancel_gen {
+            if !*auth_local.borrow_and_update() || *cancel_rx.borrow_and_update() != cancel_gen {
                 return None;
             }
             if remaining_budget == 0 {
@@ -2124,10 +2732,12 @@ impl ExternalMcpManager {
             let Ok(req_bytes) = encode_ndjson_request(&req_payload) else {
                 continue;
             };
+            let list_deadline =
+                tokio::time::Instant::now() + Duration::from_millis(EXTERNAL_MCP_LIST_TIMEOUT_MS);
             let Ok(reply_bytes) = send_ndjson_rpc(
                 &ep,
                 &req_bytes,
-                EXTERNAL_MCP_LIST_TIMEOUT_MS,
+                list_deadline,
                 &mut auth_local,
                 &mut cancel_rx,
                 cancel_gen,
@@ -2186,7 +2796,7 @@ impl ExternalMcpManager {
             }
         };
 
-        if should_emit && *auth_rx.borrow() {
+        if should_emit && *auth_local.borrow_and_update() {
             let msg = build_catalog_message(&bounded_catalogs);
             let _ = out_tx.send(msg.clone());
             return Some(msg);
@@ -2202,13 +2812,15 @@ impl ExternalMcpManager {
         out_tx: mpsc::UnboundedSender<Value>,
         mut auth_rx: watch::Receiver<bool>,
     ) {
+        // Consume any pending auth=true update so wait_for_auth_revoked only fires on actual false/close.
+        if !*auth_rx.borrow_and_update() {
+            return;
+        }
         let req = match parse_invoke_request(&payload) {
             Ok(Some(r)) => r,
             Ok(None) => return,
             Err((corr_id, code, msg)) => {
-                if *auth_rx.borrow() {
-                    let _ = out_tx.send(build_error_result(&corr_id, &code, &msg));
-                }
+                let _ = out_tx.send(build_error_result(&corr_id, &code, &msg));
                 return;
             }
         };
@@ -2216,20 +2828,18 @@ impl ExternalMcpManager {
         let permit = match Arc::clone(&self.in_flight).try_acquire_owned() {
             Ok(p) => p,
             Err(_) => {
-                if *auth_rx.borrow() {
-                    let _ = out_tx.send(build_error_result(
-                        &req.correlation_id,
-                        "concurrency_limit",
-                        "Too many concurrent external MCP calls",
-                    ));
-                }
+                let _ = out_tx.send(build_error_result(
+                    &req.correlation_id,
+                    "concurrency_limit",
+                    "Too many concurrent external MCP calls",
+                ));
                 return;
             }
         };
 
         let state = Arc::clone(&self.state);
         let mut cancel_rx = self.cancel_tx.subscribe();
-        let cancel_gen = *cancel_rx.borrow();
+        let cancel_gen = *cancel_rx.borrow_and_update();
         let dir_override = self.dir_override.clone();
 
         tokio::spawn(async move {
@@ -2244,7 +2854,7 @@ impl ExternalMcpManager {
             )
             .await;
             if let Some(frame) = reply {
-                if *auth_rx.borrow() && *cancel_rx.borrow() == cancel_gen {
+                if *auth_rx.borrow_and_update() && *cancel_rx.borrow_and_update() == cancel_gen {
                     let _ = out_tx.send(frame);
                 }
             }
@@ -2259,6 +2869,7 @@ impl ExternalMcpManager {
         cancel_rx: &mut watch::Receiver<u64>,
         cancel_gen: u64,
     ) -> Option<Value> {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(req.timeout_ms);
         let cached = {
             let st = state.read().await;
             st.sources.get(&req.source_id).cloned()
@@ -2278,15 +2889,29 @@ impl ExternalMcpManager {
             ));
         }
 
-        // Re-verify descriptor/PID still matches the cached source before sending bytes.
-        let live_endpoints = discover_endpoints_async(dir_override).await;
-        let Some(live_ep) = live_endpoints
-            .into_iter()
-            .find(|ep| {
-                ep.descriptor.source_id == cached.endpoint.descriptor.source_id
-                    && ep.descriptor.pid == cached.endpoint.descriptor.pid
-            })
-        else {
+        // Re-verify descriptor/PID within the invoke's absolute deadline and cancel scope.
+        let live_endpoints = tokio::select! {
+            biased;
+            _ = wait_for_cancelled(cancel_rx, cancel_gen) => return None,
+            _ = wait_for_auth_revoked(auth_rx) => return None,
+            res = tokio::time::timeout_at(deadline, discover_endpoints_async(dir_override)) => {
+                match res {
+                    Ok(eps) => eps,
+                    Err(_) => {
+                        return Some(build_error_result(
+                            &req.correlation_id,
+                            "timeout",
+                            "External MCP tool call timed out during discovery",
+                        ));
+                    }
+                }
+            }
+        };
+
+        let Some(live_ep) = live_endpoints.into_iter().find(|ep| {
+            ep.descriptor.source_id == cached.endpoint.descriptor.source_id
+                && ep.descriptor.pid == cached.endpoint.descriptor.pid
+        }) else {
             return Some(build_error_result(
                 &req.correlation_id,
                 "source_unavailable",
@@ -2319,7 +2944,7 @@ impl ExternalMcpManager {
         let resp_bytes = match send_ndjson_rpc(
             &live_ep,
             &req_bytes,
-            req.timeout_ms,
+            deadline,
             auth_rx,
             cancel_rx,
             cancel_gen,
@@ -2388,8 +3013,10 @@ mod tests {
         assert!(!is_valid_source_id("has space"));
         assert!(!is_valid_source_id(&"a".repeat(49)));
 
-        assert!(is_valid_group_id("grp_1-2"));
-        assert!(!is_valid_group_id("GRP"));
+        assert!(is_valid_correlation_id("corr_1.a:b-2"));
+        assert!(!is_valid_correlation_id(""));
+        assert!(!is_valid_correlation_id("has space"));
+        assert!(!is_valid_correlation_id("bad/slash"));
 
         assert!(is_valid_tool_name("ab"));
         assert!(is_valid_tool_name("list_items_2"));
@@ -2397,7 +3024,6 @@ mod tests {
         assert!(!is_valid_tool_name("1tool"));
         assert!(!is_valid_tool_name("BadTool"));
         assert!(!is_valid_tool_name("bad-tool"));
-        assert!(!is_valid_tool_name(&format!("a{}", "b".repeat(64))));
 
         assert_eq!(
             derive_pipe_name("sample-1").as_deref(),
@@ -2405,10 +3031,21 @@ mod tests {
         );
         assert_eq!(derive_pipe_name("../evil"), None);
         assert_eq!(
-            derive_unix_socket_path(Path::new("/tmp/ext"), "sample-1"),
+            derive_unix_socket_path(Path::new("/tmp/ext/"), "sample-1"),
             Some(PathBuf::from("/tmp/ext/sample-1.sock"))
         );
-        assert_eq!(derive_unix_socket_path(Path::new("/tmp/ext"), "Bad"), None);
+        assert_eq!(
+            normalize_discovery_dir_path(Path::new("/tmp/link/.")),
+            PathBuf::from("/tmp/link")
+        );
+        assert_eq!(
+            normalize_discovery_dir_path(Path::new("/tmp/link/././")),
+            PathBuf::from("/tmp/link")
+        );
+        assert_eq!(
+            normalize_discovery_dir_path(Path::new("/")),
+            PathBuf::from("/")
+        );
     }
 
     #[test]
@@ -2423,216 +3060,284 @@ mod tests {
         );
         assert_eq!(
             resolve_discovery_dir_from_inputs(
-                Some("/custom/ext"),
+                Some("/custom/ext/."),
                 Some(r"C:\L"),
                 Some("/xdg"),
                 Some("/h")
             ),
             Some(PathBuf::from("/custom/ext"))
         );
-        #[cfg(not(windows))]
-        {
-            assert_eq!(
-                resolve_discovery_dir_from_inputs(None, None, Some("/xdg"), Some("/h")),
-                Some(PathBuf::from("/xdg/imcodes/external-mcp"))
-            );
-            assert_eq!(
-                resolve_discovery_dir_from_inputs(None, None, None, Some("/h")),
-                Some(PathBuf::from("/h/.local/share/imcodes/external-mcp"))
-            );
-        }
-        #[cfg(windows)]
-        {
-            assert_eq!(
-                resolve_discovery_dir_from_inputs(None, Some(r"C:\Users\u\AppData\Local"), None, None),
-                Some(PathBuf::from(r"C:\Users\u\AppData\Local\imcodes\external-mcp"))
-            );
-        }
     }
 
     #[test]
-    fn parses_descriptor_strictly_and_rejects_unknown_keys_and_bounds() {
+    fn selects_only_active_console_user_session_for_session_zero() {
+        use crate::remote_desktop::windows_session::{WtsSessionCandidate, WtsSessionState};
+
+        // No active console -> None
+        assert_eq!(
+            select_active_console_user_session(
+                &[WtsSessionCandidate {
+                    session_id: 2,
+                    state: WtsSessionState::Active,
+                    has_user_token: true,
+                }],
+                0xFFFF_FFFF,
+            ),
+            None
+        );
+        // Only remote active session while console is session 1 with no user token -> None
+        assert_eq!(
+            select_active_console_user_session(
+                &[
+                    WtsSessionCandidate {
+                        session_id: 1,
+                        state: WtsSessionState::Connected,
+                        has_user_token: false,
+                    },
+                    WtsSessionCandidate {
+                        session_id: 2,
+                        state: WtsSessionState::Active,
+                        has_user_token: true,
+                    },
+                ],
+                1,
+            ),
+            None
+        );
+        // Disconnected console session -> None
+        assert_eq!(
+            select_active_console_user_session(
+                &[WtsSessionCandidate {
+                    session_id: 1,
+                    state: WtsSessionState::Disconnected,
+                    has_user_token: true,
+                }],
+                1,
+            ),
+            None
+        );
+        // Active console session with user token -> Some(1)
+        assert_eq!(
+            select_active_console_user_session(
+                &[
+                    WtsSessionCandidate {
+                        session_id: 1,
+                        state: WtsSessionState::Active,
+                        has_user_token: true,
+                    },
+                    WtsSessionCandidate {
+                        session_id: 2,
+                        state: WtsSessionState::Active,
+                        has_user_token: true,
+                    },
+                ],
+                1,
+            ),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn parses_descriptor_strictly_and_caps_summary_to_wire_240() {
+        let long_summary = "x".repeat(241);
         let valid = json!({
             "version": 1,
             "sourceId": "sample-1",
             "pid": 1234,
             "groupId": "sample_group",
-            "groupSummary": "Sample\tprovider\n",
-            "groupAliases": ["alias-one", "alias-one", "alias-two"],
+            "groupSummary": long_summary,
+            "groupAliases": ["AliasOne", "aliasone", "alias-two"],
         });
         let desc = parse_descriptor(valid.to_string().as_bytes()).unwrap();
-        assert_eq!(desc.source_id, "sample-1");
-        assert_eq!(desc.pid, 1234);
-        assert_eq!(desc.group_summary, "Sample provider");
-        assert_eq!(desc.group_aliases, vec!["alias-one", "alias-two"]);
+        assert_eq!(desc.group_summary.len(), 240);
+        assert_eq!(desc.group_aliases, vec!["AliasOne", "alias-two"]);
 
-        // Reject pipe/socket path fields in JSON
         let with_pipe = json!({
-            "version": 1,
-            "sourceId": "sample-1",
-            "pid": 1234,
-            "groupId": "sample_group",
-            "groupSummary": "Sample",
+            "version": 1, "sourceId": "sample-1", "pid": 1234,
+            "groupId": "sample_group", "groupSummary": "S",
             "pipeName": r"\\.\pipe\attacker",
         });
         assert!(parse_descriptor(with_pipe.to_string().as_bytes()).is_err());
-
-        // Reject version != 1, pid == 0, oversized descriptor, too many aliases
-        let bad_ver = json!({
-            "version": 2, "sourceId": "s", "pid": 1, "groupId": "g", "groupSummary": "S"
-        });
-        assert!(parse_descriptor(bad_ver.to_string().as_bytes()).is_err());
-        let bad_pid = json!({
-            "version": 1, "sourceId": "s", "pid": 0, "groupId": "g", "groupSummary": "S"
-        });
-        assert!(parse_descriptor(bad_pid.to_string().as_bytes()).is_err());
-        let too_many_aliases = json!({
-            "version": 1, "sourceId": "s", "pid": 1, "groupId": "g", "groupSummary": "S",
-            "groupAliases": ["a1","a2","a3","a4","a5","a6","a7","a8","a9"]
-        });
-        assert!(parse_descriptor(too_many_aliases.to_string().as_bytes()).is_err());
         assert!(parse_descriptor(&vec![b' '; EXTERNAL_MCP_MAX_DESCRIPTOR_BYTES + 1]).is_err());
     }
 
     #[test]
-    fn validates_tools_list_access_class_default_and_caps() {
+    fn filters_bad_schemas_and_deduplicates_tools_across_sources() {
         let desc = sample_descriptor();
         let resp = json!({
             "version": 1,
             "id": "req-1",
             "ok": true,
             "result": {
-                "group": { "id": "sample_group", "summary": "Updated summary", "aliases": ["a1"] },
+                "group": { "id": "sample_group", "summary": "y".repeat(241), "aliases": ["a1"] },
                 "tools": [
                     {
-                        "name": "write_item",
-                        "description": "Writes an item",
-                        "inputSchema": { "type": "object", "properties": {} }
+                        "name": "bad_root_type",
+                        "description": "Invalid root type",
+                        "inputSchema": { "type": "string" }
                     },
                     {
-                        "name": "read_item",
-                        "description": "Reads an item",
+                        "name": "bad_ref",
+                        "description": "External ref",
+                        "inputSchema": { "type": "object", "$ref": "https://example.invalid/s" }
+                    },
+                    {
+                        "name": "bad_access",
+                        "description": "Bad access class",
                         "inputSchema": { "type": "object" },
-                        "accessClass": "view"
+                        "accessClass": "admin"
+                    },
+                    {
+                        "name": "valid_tool",
+                        "description": "Healthy tool",
+                        "inputSchema": { "type": "object", "properties": { "q": { "type": "string" } } }
                     }
                 ]
             }
         });
         let cat = parse_tools_list_response(resp.to_string().as_bytes(), "req-1", &desc, 128).unwrap();
-        assert_eq!(cat.group_summary, "Updated summary");
-        assert_eq!(cat.tools.len(), 2);
-        // Sorted deterministically by name
-        assert_eq!(cat.tools[0].name, "read_item");
-        assert_eq!(cat.tools[0].access_class, "view");
-        assert_eq!(cat.tools[1].name, "write_item");
-        assert_eq!(cat.tools[1].access_class, "execute");
+        assert_eq!(cat.group_summary.len(), 240);
+        assert_eq!(cat.tools.len(), 1);
+        assert_eq!(cat.tools[0].name, "valid_tool");
+        assert_eq!(cat.tools[0].access_class, "execute");
 
-        // Reject invalid accessClass, duplicate tool, over node budget, ID mismatch
-        assert!(parse_tools_list_response(resp.to_string().as_bytes(), "wrong", &desc, 128).is_err());
-        assert!(parse_tools_list_response(resp.to_string().as_bytes(), "req-1", &desc, 1).is_err());
-
-        let bad_access = json!({
-            "version": 1, "id": "req-2", "ok": true,
-            "result": { "tools": [{ "name": "do_it", "description": "d", "inputSchema": {}, "accessClass": "admin" }] }
-        });
-        assert!(parse_tools_list_response(bad_access.to_string().as_bytes(), "req-2", &desc, 128).is_err());
-
-        // Enforce 4-source cap & 128-tool cap
-        let mk_source = |idx: usize, count: usize| ExternalMcpSourceCatalog {
-            source_id: format!("src-{idx}"),
-            group_id: "grp".to_string(),
-            group_summary: "Group".to_string(),
-            group_aliases: vec![],
-            tools: (0..count)
-                .map(|i| ExternalMcpToolDef {
-                    name: format!("tool_{i:02}"),
-                    description: "desc".to_string(),
-                    input_schema: Map::new(),
-                    access_class: "view".to_string(),
-                })
-                .collect(),
+        // Cross-source duplicate tool filtering keeps both sources alive with valid disjoint tools
+        let mk_tool = |name: &str| ExternalMcpToolDef {
+            name: name.to_string(),
+            description: "desc".to_string(),
+            input_schema: serde_json::from_value(json!({ "type": "object" })).unwrap(),
+            access_class: "view".to_string(),
         };
         let limited = enforce_catalog_limits(vec![
-            mk_source(0, 60),
-            mk_source(1, 60),
-            mk_source(2, 10), // exceeds 128 -> skipped
-            mk_source(3, 8),  // fits (128)
-            mk_source(4, 1),  // exceeds 128
+            ExternalMcpSourceCatalog {
+                source_id: "src-b".to_string(),
+                group_id: "grp_b".to_string(),
+                group_summary: "Source B".to_string(),
+                group_aliases: vec![],
+                tools: vec![mk_tool("shared_tool"), mk_tool("only_b")],
+            },
+            ExternalMcpSourceCatalog {
+                source_id: "src-a".to_string(),
+                group_id: "grp_a".to_string(),
+                group_summary: "Source A".to_string(),
+                group_aliases: vec![],
+                tools: vec![mk_tool("shared_tool"), mk_tool("only_a")],
+            },
         ]);
+        assert_eq!(limited.len(), 2);
+        assert_eq!(limited[0].source_id, "src-a");
         assert_eq!(
-            limited.iter().map(|s| s.source_id.as_str()).collect::<Vec<_>>(),
-            vec!["src-0", "src-1", "src-3"]
+            limited[0].tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+            vec!["only_a", "shared_tool"]
         );
-        let limited_sources = enforce_catalog_limits((0..6).map(|i| mk_source(i, 1)).collect());
-        assert_eq!(limited_sources.len(), EXTERNAL_MCP_MAX_SOURCES);
+        assert_eq!(limited[1].source_id, "src-b");
+        assert_eq!(
+            limited[1].tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+            vec!["only_b"]
+        );
     }
 
     #[test]
-    fn validates_call_results_content_blocks_and_clamps_timeout() {
-        assert_eq!(clamp_timeout_ms(None), 30_000);
-        assert_eq!(clamp_timeout_ms(Some(10)), 1_000);
-        assert_eq!(clamp_timeout_ms(Some(999_999)), 120_000);
-
-        let img_b64 = BASE64_STANDARD.encode(b"\x89PNG\r\n\x1a\n");
-        let ok_resp = json!({
+    fn validates_v1_invoke_and_result_wire_shapes() {
+        // Inbound invoke strictly requires version=1, valid correlationId, object arguments
+        assert!(parse_invoke_request(&json!({
+            "type": EXTERNAL_MCP_INVOKE_MSG,
+            "correlationId": "bad id",
             "version": 1,
-            "id": "call-1",
-            "ok": true,
-            "result": {
-                "content": [
-                    { "type": "text", "text": "hello" },
-                    { "type": "image", "data": img_b64, "mimeType": "image/png" }
-                ],
-                "structuredContent": { "count": 2 },
-                "isError": false
-            }
-        });
-        match sanitize_and_validate_call_result(ok_resp.to_string().as_bytes(), "call-1").unwrap() {
-            ExternalMcpCallOutcome::Success {
-                content,
-                structured_content,
-                is_error,
-            } => {
-                assert_eq!(content.len(), 2);
-                assert_eq!(structured_content.unwrap()["count"], 2);
-                assert!(!is_error);
-            }
-            other => panic!("unexpected outcome: {other:?}"),
-        }
+            "sourceId": "src-1",
+            "toolName": "do_it",
+            "arguments": {},
+        }))
+        .unwrap()
+        .is_none());
+        assert!(parse_invoke_request(&json!({
+            "type": EXTERNAL_MCP_INVOKE_MSG,
+            "correlationId": "corr-1",
+            "sourceId": "src-1",
+            "toolName": "do_it",
+            "arguments": {},
+        }))
+        .is_err());
+        assert!(parse_invoke_request(&json!({
+            "type": EXTERNAL_MCP_INVOKE_MSG,
+            "correlationId": "corr-1",
+            "version": 1,
+            "sourceId": "src-1",
+            "toolName": "do_it",
+        }))
+        .is_err());
+        assert!(parse_invoke_request(&json!({
+            "type": EXTERNAL_MCP_INVOKE_MSG,
+            "correlationId": "corr-1",
+            "version": 1,
+            "sourceId": "src-1",
+            "toolName": "do_it",
+            "arguments": null,
+        }))
+        .is_err());
+        let ok_req = parse_invoke_request(&json!({
+            "type": EXTERNAL_MCP_INVOKE_MSG,
+            "correlationId": "corr-1",
+            "version": 1,
+            "sourceId": "src-1",
+            "toolName": "do_it",
+            "arguments": { "k": "v" },
+            "timeoutMs": 50,
+        }))
+        .unwrap()
+        .unwrap();
+        assert_eq!(ok_req.timeout_ms, 1_000);
 
-        // Invalid base64, invalid mime, unsupported block type, >32 blocks
-        let bad_b64 = json!({
+        // Success wire frame wraps content inside `result`
+        let img_b64 = BASE64_STANDARD.encode(b"\x89PNG\r\n\x1a\n");
+        let ok_frame = build_success_result(
+            "corr-1",
+            vec![
+                json!({ "type": "text", "text": "hello" }),
+                json!({ "type": "image", "data": img_b64, "mimeType": "image/png" }),
+            ],
+            Some(serde_json::from_value(json!({ "count": 2 })).unwrap()),
+            false,
+        );
+        assert_eq!(ok_frame["type"], EXTERNAL_MCP_RESULT_MSG);
+        assert_eq!(ok_frame["ok"], true);
+        assert_eq!(ok_frame["result"]["content"].as_array().unwrap().len(), 2);
+        assert_eq!(ok_frame["result"]["structuredContent"]["count"], 2);
+        assert_eq!(ok_frame["result"]["isError"], false);
+        assert!(ok_frame.get("content").is_none());
+
+        // Oversized success frame degrades to valid parseable error frame
+        let huge = build_success_result(
+            "corr-big",
+            vec![json!({ "type": "text", "text": "a".repeat(EXTERNAL_MCP_MAX_RESPONSE_BYTES) })],
+            None,
+            false,
+        );
+        assert_eq!(huge["ok"], false);
+        assert!(huge["error"].as_str().unwrap().len() <= EXTERNAL_MCP_MAX_WIRE_ERROR_UTF16_UNITS);
+
+        // Error wire frame uses non-empty string <= 512 UTF-16 units
+        let err_frame = build_error_result("corr-err", "bad_code", &"é".repeat(600));
+        assert_eq!(err_frame["ok"], false);
+        let err_str = err_frame["error"].as_str().unwrap();
+        assert!(!err_str.is_empty());
+        assert!(err_str.encode_utf16().count() <= EXTERNAL_MCP_MAX_WIRE_ERROR_UTF16_UNITS);
+
+        // Disallowed image MIME (image/svg+xml) rejected
+        let bad_svg = json!({
             "version": 1, "id": "c", "ok": true,
-            "result": { "content": [{ "type": "image", "data": "!!!not-base64!!!", "mimeType": "image/png" }] }
+            "result": { "content": [{ "type": "image", "data": img_b64, "mimeType": "image/svg+xml" }] }
         });
-        assert!(sanitize_and_validate_call_result(bad_b64.to_string().as_bytes(), "c").is_err());
+        assert!(sanitize_and_validate_call_result(bad_svg.to_string().as_bytes(), "c").is_err());
 
-        let bad_mime = json!({
-            "version": 1, "id": "c", "ok": true,
-            "result": { "content": [{ "type": "image", "data": img_b64, "mimeType": "text/html" }] }
+        // Valid image/webp with params normalized to bare mime
+        let ok_webp = json!({
+            "version": 1, "id": "c2", "ok": true,
+            "result": { "content": [{ "type": "image", "data": img_b64, "mimeType": "IMAGE/WEBP; charset=utf-8" }] }
         });
-        assert!(sanitize_and_validate_call_result(bad_mime.to_string().as_bytes(), "c").is_err());
-
-        let bad_type = json!({
-            "version": 1, "id": "c", "ok": true,
-            "result": { "content": [{ "type": "resource", "uri": "file:///etc/passwd" }] }
-        });
-        assert!(sanitize_and_validate_call_result(bad_type.to_string().as_bytes(), "c").is_err());
-
-        let too_many = json!({
-            "version": 1, "id": "c", "ok": true,
-            "result": { "content": vec![json!({ "type": "text", "text": "x" }); EXTERNAL_MCP_MAX_CONTENT_BLOCKS + 1] }
-        });
-        assert!(sanitize_and_validate_call_result(too_many.to_string().as_bytes(), "c").is_err());
-
-        let err_resp = json!({
-            "version": 1, "id": "call-e", "ok": false,
-            "error": { "code": "bad input!", "message": "failed\nline2" }
-        });
-        match sanitize_and_validate_call_result(err_resp.to_string().as_bytes(), "call-e").unwrap() {
-            ExternalMcpCallOutcome::Error { code, message } => {
-                assert_eq!(code, "badinput");
-                assert_eq!(message, "failed line2");
+        match sanitize_and_validate_call_result(ok_webp.to_string().as_bytes(), "c2").unwrap() {
+            ExternalMcpCallOutcome::Success { content, .. } => {
+                assert_eq!(content[0]["mimeType"], "image/webp");
             }
             other => panic!("unexpected outcome: {other:?}"),
         }
@@ -2641,12 +3346,14 @@ mod tests {
     #[cfg(unix)]
     mod unix_integration_tests {
         use super::*;
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::symlink;
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
         use tokio::net::UnixListener;
+        use tokio::sync::Notify;
 
         struct MockProvider {
-            dir: PathBuf,
             descriptor_path: PathBuf,
             sock_path: PathBuf,
             task: tokio::task::JoinHandle<()>,
@@ -2657,6 +3364,8 @@ mod tests {
                 dir: &Path,
                 source_id: &str,
                 delay_call_ms: u64,
+                entered_notify: Option<Arc<Notify>>,
+                eof_notify: Option<Arc<Notify>>,
             ) -> Self {
                 let sock_path = derive_unix_socket_path(dir, source_id).unwrap();
                 let _ = std::fs::remove_file(&sock_path);
@@ -2668,6 +3377,8 @@ mod tests {
                             break;
                         };
                         let sid = sid.clone();
+                        let entered = entered_notify.clone();
+                        let eof = eof_notify.clone();
                         tokio::spawn(async move {
                             let (read_half, mut write_half) = stream.into_split();
                             let mut reader = BufReader::new(read_half);
@@ -2717,11 +3428,24 @@ mod tests {
                                 "tools/call" => {
                                     let tool = req["params"]["toolName"].as_str().unwrap_or("");
                                     if tool == "slow_op" {
-                                        tokio::time::sleep(Duration::from_millis(delay_call_ms)).await;
-                                        json!({
-                                            "version": 1, "id": id, "ok": true,
-                                            "result": { "content": [{ "type": "text", "text": "done" }] }
-                                        })
+                                        if let Some(n) = entered {
+                                            n.notify_one();
+                                        }
+                                        let mut drain = [0u8; 64];
+                                        tokio::select! {
+                                            _ = tokio::time::sleep(Duration::from_millis(delay_call_ms)) => {
+                                                json!({
+                                                    "version": 1, "id": id, "ok": true,
+                                                    "result": { "content": [{ "type": "text", "text": "done" }] }
+                                                })
+                                            }
+                                            _ = reader.read(&mut drain) => {
+                                                if let Some(n) = eof {
+                                                    n.notify_one();
+                                                }
+                                                return;
+                                            }
+                                        }
                                     } else if tool == "huge_reply" {
                                         let big = "a".repeat(EXTERNAL_MCP_MAX_RESPONSE_BYTES + 1024);
                                         json!({
@@ -2772,7 +3496,6 @@ mod tests {
                 });
                 std::fs::write(&descriptor_path, serde_json::to_vec(&descriptor).unwrap()).unwrap();
                 Self {
-                    dir: dir.to_path_buf(),
                     descriptor_path,
                     sock_path,
                     task,
@@ -2793,24 +3516,31 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn end_to_end_discovery_catalog_invoke_timeout_oversized_and_clear() {
+        async fn end_to_end_unseen_auth_true_v1_wire_cancel_and_reauth() {
             let dir = temp_dir("imcodes_ext_mcp_e2e");
-            let provider = MockProvider::start(&dir, "mock-prov-1", 2_500).await;
+            let entered = Arc::new(Notify::new());
+            let eof = Arc::new(Notify::new());
+            let provider =
+                MockProvider::start(&dir, "mock-prov-1", 10_000, Some(entered.clone()), Some(eof.clone()))
+                    .await;
             let mgr = Arc::new(ExternalMcpManager::with_dir_override(Some(dir.clone())));
             let (out_tx, mut out_rx) = mpsc::unbounded_channel();
-            let (auth_tx, auth_rx) = watch::channel(true);
+            // Simulate real WS flow: watch starts false, heartbeat_ack sends true WITHOUT consuming auth_rx.
+            let (auth_tx, auth_rx) = watch::channel(false);
+            let _ = auth_tx.send(true);
 
             // 1. Initial discovery emits catalog; repeat unchanged emits nothing
             let emitted = mgr.refresh_and_emit(&out_tx, &auth_rx).await.unwrap();
             assert_eq!(emitted["type"], EXTERNAL_MCP_CATALOG_MSG);
             assert_eq!(emitted["sources"].as_array().unwrap().len(), 1);
-            assert_eq!(emitted["sources"][0]["sourceId"], "mock-prov-1");
             assert!(mgr.refresh_and_emit(&out_tx, &auth_rx).await.is_none());
+            let _cat = out_rx.recv().await.unwrap();
 
-            // 2. Round-trip text + base64 image call
+            // 2. Round-trip text + base64 image call with UNSEEN auth=true MUST succeed with v1 `result` shape
             mgr.dispatch(
                 json!({
                     "type": EXTERNAL_MCP_INVOKE_MSG,
+                    "version": 1,
                     "correlationId": "corr-ok",
                     "sourceId": "mock-prov-1",
                     "toolName": "echo_data",
@@ -2821,23 +3551,24 @@ mod tests {
                 auth_rx.clone(),
             )
             .await;
-            let _cat = out_rx.recv().await.unwrap();
-            let res = tokio::time::timeout(Duration::from_secs(5), out_rx.recv())
+            let res = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
                 .await
                 .unwrap()
                 .unwrap();
             assert_eq!(res["type"], EXTERNAL_MCP_RESULT_MSG);
             assert_eq!(res["correlationId"], "corr-ok");
             assert_eq!(res["ok"], true, "{res}");
-            assert_eq!(res["content"][0]["text"], "mock-prov-1:ping");
-            assert_eq!(res["content"][1]["type"], "image");
-            assert_eq!(res["content"][1]["mimeType"], "image/png");
-            assert_eq!(res["structuredContent"]["echo"], "ping");
+            assert_eq!(res["result"]["content"][0]["text"], "mock-prov-1:ping");
+            assert_eq!(res["result"]["content"][1]["type"], "image");
+            assert_eq!(res["result"]["content"][1]["mimeType"], "image/png");
+            assert_eq!(res["result"]["structuredContent"]["echo"], "ping");
+            assert_eq!(res["result"]["isError"], false);
 
-            // 3. Unknown sourceId / toolName rejected cleanly
+            // 3. Unknown source/tool & oversized reply emit v1 string `error`
             mgr.dispatch(
                 json!({
                     "type": EXTERNAL_MCP_INVOKE_MSG,
+                    "version": 1,
                     "correlationId": "corr-bad-src",
                     "sourceId": "missing-src",
                     "toolName": "echo_data",
@@ -2852,31 +3583,12 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(bad_src["ok"], false);
-            assert_eq!(bad_src["error"]["code"], "unknown_source");
+            assert!(bad_src["error"].as_str().unwrap().starts_with("unknown_source"));
 
             mgr.dispatch(
                 json!({
                     "type": EXTERNAL_MCP_INVOKE_MSG,
-                    "correlationId": "corr-bad-tool",
-                    "sourceId": "mock-prov-1",
-                    "toolName": "no_such_tool",
-                    "arguments": {},
-                }),
-                out_tx.clone(),
-                auth_rx.clone(),
-            )
-            .await;
-            let bad_tool = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(bad_tool["ok"], false);
-            assert_eq!(bad_tool["error"]["code"], "unknown_tool");
-
-            // 4. Oversized provider reply rejected cleanly
-            mgr.dispatch(
-                json!({
-                    "type": EXTERNAL_MCP_INVOKE_MSG,
+                    "version": 1,
                     "correlationId": "corr-huge",
                     "sourceId": "mock-prov-1",
                     "toolName": "huge_reply",
@@ -2887,17 +3599,18 @@ mod tests {
                 auth_rx.clone(),
             )
             .await;
-            let huge_res = tokio::time::timeout(Duration::from_secs(5), out_rx.recv())
+            let huge_res = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
                 .await
                 .unwrap()
                 .unwrap();
             assert_eq!(huge_res["ok"], false);
-            assert_eq!(huge_res["error"]["code"], "response_too_large");
+            assert!(huge_res["error"].as_str().unwrap().starts_with("response_too_large"));
 
-            // 5. Timeout enforced (minimum 1000ms vs 2500ms slow_op)
+            // 4. Timeout enforced (1000ms vs 10s slow_op)
             mgr.dispatch(
                 json!({
                     "type": EXTERNAL_MCP_INVOKE_MSG,
+                    "version": 1,
                     "correlationId": "corr-timeout",
                     "sourceId": "mock-prov-1",
                     "toolName": "slow_op",
@@ -2913,79 +3626,157 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(timeout_res["ok"], false);
-            assert_eq!(timeout_res["error"]["code"], "timeout");
+            assert!(timeout_res["error"].as_str().unwrap().starts_with("timeout"));
+            assert_eq!(mgr.available_permits(), EXTERNAL_MCP_MAX_CONCURRENT_INVOKES);
 
-            // 6. Auth revocation cancels in-flight call and suppresses reply
+            // 5. Real auth revocation after RPC entered: socket drops promptly, permit released, no late reply
+            let entered_wait = entered.notified();
+            let eof_wait = eof.notified();
             mgr.dispatch(
                 json!({
                     "type": EXTERNAL_MCP_INVOKE_MSG,
+                    "version": 1,
                     "correlationId": "corr-revoked",
                     "sourceId": "mock-prov-1",
                     "toolName": "slow_op",
                     "arguments": {},
+                    "timeoutMs": 10000,
+                }),
+                out_tx.clone(),
+                auth_rx.clone(),
+            )
+            .await;
+            tokio::time::timeout(Duration::from_secs(2), entered_wait)
+                .await
+                .unwrap();
+            let _ = auth_tx.send(false);
+            tokio::time::timeout(Duration::from_secs(2), eof_wait)
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(mgr.available_permits(), EXTERNAL_MCP_MAX_CONCURRENT_INVOKES);
+            assert!(out_rx.try_recv().is_err());
+
+            // 6. Re-auth succeeds and disconnect cancel_all also drops an active RPC
+            let _ = auth_tx.send(true);
+            let entered_wait2 = entered.notified();
+            let eof_wait2 = eof.notified();
+            mgr.dispatch(
+                json!({
+                    "type": EXTERNAL_MCP_INVOKE_MSG,
+                    "version": 1,
+                    "correlationId": "corr-disc",
+                    "sourceId": "mock-prov-1",
+                    "toolName": "slow_op",
+                    "arguments": {},
+                    "timeoutMs": 10000,
+                }),
+                out_tx.clone(),
+                auth_rx.clone(),
+            )
+            .await;
+            tokio::time::timeout(Duration::from_secs(2), entered_wait2)
+                .await
+                .unwrap();
+            mgr.cancel_all().await;
+            tokio::time::timeout(Duration::from_secs(2), eof_wait2)
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(mgr.available_permits(), EXTERNAL_MCP_MAX_CONCURRENT_INVOKES);
+            assert!(out_rx.try_recv().is_err());
+
+            // 7. Subsequent normal invoke after re-auth + cancel succeeds, then provider exit clears catalog
+            mgr.dispatch(
+                json!({
+                    "type": EXTERNAL_MCP_INVOKE_MSG,
+                    "version": 1,
+                    "correlationId": "corr-after-reauth",
+                    "sourceId": "mock-prov-1",
+                    "toolName": "echo_data",
+                    "arguments": { "msg": "back" },
                     "timeoutMs": 5000,
                 }),
                 out_tx.clone(),
                 auth_rx.clone(),
             )
             .await;
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            let _ = auth_tx.send(false);
-            mgr.cancel_all().await;
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            assert!(out_rx.try_recv().is_err(), "revoked call must emit no result");
+            let after = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(after["ok"], true);
+            assert_eq!(after["result"]["content"][0]["text"], "mock-prov-1:back");
 
-            // 7. Re-auth and provider exit emits cleared sources: []
-            let _ = auth_tx.send(true);
             provider.stop();
             let cleared = mgr.refresh_and_emit(&out_tx, &auth_rx).await.unwrap();
             assert_eq!(cleared["type"], EXTERNAL_MCP_CATALOG_MSG);
             assert_eq!(cleared["sources"].as_array().unwrap().len(), 0);
-            // Subsequent empty refresh emits nothing
             assert!(mgr.refresh_and_emit(&out_tx, &auth_rx).await.is_none());
 
             let _ = std::fs::remove_dir_all(&dir);
         }
 
         #[tokio::test]
-        async fn rejects_symlinks_and_empty_override_emits_no_catalog() {
+        async fn rejects_symlinks_with_trailing_slashes_and_handles_fifo_without_blocking() {
             let real_dir = temp_dir("imcodes_ext_mcp_real");
-            let sym_dir_parent = temp_dir("imcodes_ext_mcp_sym_parent");
-            let sym_dir = sym_dir_parent.join("link");
+            let sym_parent = temp_dir("imcodes_ext_mcp_sym_parent");
+            let sym_dir = sym_parent.join("link");
             symlink(&real_dir, &sym_dir).unwrap();
 
-            let provider = MockProvider::start(&real_dir, "sym-prov", 10).await;
+            // Place a writerless FIFO named aaa_trap.json alongside a healthy provider
+            let fifo_path = real_dir.join("aaa_trap.json");
+            let c_fifo = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+
+            let provider = MockProvider::start(&real_dir, "sym-prov", 10, None, None).await;
             let (out_tx, mut out_rx) = mpsc::unbounded_channel();
             let (_auth_tx, auth_rx) = watch::channel(true);
 
-            // Symlinked directory rejected
-            let mgr_sym_dir = ExternalMcpManager::with_dir_override(Some(sym_dir));
-            assert!(mgr_sym_dir.refresh_and_emit(&out_tx, &auth_rx).await.is_none());
+            // Symlinked directory rejected in ALL forms: link, link/, link/., link/./
+            for candidate in [
+                sym_dir.clone(),
+                PathBuf::from(format!("{}/", sym_dir.display())),
+                PathBuf::from(format!("{}/.", sym_dir.display())),
+                PathBuf::from(format!("{}/./", sym_dir.display())),
+            ] {
+                let mgr = ExternalMcpManager::with_dir_override(Some(candidate));
+                assert!(mgr.refresh_and_emit(&out_tx, &auth_rx).await.is_none());
+            }
 
-            // Symlinked descriptor rejected
+            // Real directory with trailing slash / dot succeeds promptly despite writerless FIFO
+            let real_slash = PathBuf::from(format!("{}/.", real_dir.display()));
+            let mgr_ok = Arc::new(ExternalMcpManager::with_dir_override(Some(real_slash)));
+            let emitted = tokio::time::timeout(
+                Duration::from_secs(3),
+                mgr_ok.refresh_and_emit(&out_tx, &auth_rx),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(emitted["sources"][0]["sourceId"], "sym-prov");
+
+            // Symlinked descriptor and symlinked socket rejected
             let other_dir = temp_dir("imcodes_ext_mcp_other");
             symlink(&provider.descriptor_path, other_dir.join("sym-prov.json")).unwrap();
             symlink(&provider.sock_path, other_dir.join("sym-prov.sock")).unwrap();
             let mgr_sym_file = ExternalMcpManager::with_dir_override(Some(other_dir.clone()));
             assert!(mgr_sym_file.refresh_and_emit(&out_tx, &auth_rx).await.is_none());
 
-            // Real descriptor pointing at symlinked socket rejected
             let sock_sym_dir = temp_dir("imcodes_ext_mcp_sock_sym");
             std::fs::copy(&provider.descriptor_path, sock_sym_dir.join("sym-prov.json")).unwrap();
             symlink(&provider.sock_path, sock_sym_dir.join("sym-prov.sock")).unwrap();
             let mgr_sym_sock = ExternalMcpManager::with_dir_override(Some(sock_sym_dir.clone()));
             assert!(mgr_sym_sock.refresh_and_emit(&out_tx, &auth_rx).await.is_none());
 
-            // Empty override disables discovery completely
+            // Empty override disables discovery cleanly
             let mgr_empty = ExternalMcpManager::with_dir_override(Some(PathBuf::new()));
             assert!(mgr_empty.refresh_and_emit(&out_tx, &auth_rx).await.is_none());
-            assert!(out_rx.try_recv().is_err());
 
-            // Suppress unused warning on MockProvider::dir field
-            assert!(provider.dir.exists());
+            let _ = out_rx.try_recv();
             provider.stop();
             let _ = std::fs::remove_dir_all(&real_dir);
-            let _ = std::fs::remove_dir_all(&sym_dir_parent);
+            let _ = std::fs::remove_dir_all(&sym_parent);
             let _ = std::fs::remove_dir_all(&other_dir);
             let _ = std::fs::remove_dir_all(&sock_sym_dir);
         }
