@@ -289,7 +289,11 @@ export async function startPcApp(): Promise<void> {
         : undefined,
       openSystemUrl: (url) => shell.openExternal(url),
       useResidentMlxWorker: true,
-      onVoiceEvent: (ev) => voiceHud.handleEvent(ev),
+      onVoiceEvent: (ev) => {
+        if (!globalVoice?.isActive()) {
+          voiceHud.handleEvent(ev);
+        }
+      },
     },
     createMainWindow: (opts) =>
       new BrowserWindow({
@@ -469,6 +473,7 @@ export async function startPcApp(): Promise<void> {
     getMainWindow: () => pcShell.getMainWindow(),
     getSpeechHelperPath: () => pcShell.voice.getSpeechHelperPath(),
     voice: pcShell.voice,
+    remoteDictation: pcShell.globalDictationBridge,
     createOverlayWindow: (opts) => new BrowserWindow(opts),
     getOverlayWorkArea: () => screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea,
     onStateChanged: () => pcShell.rebuildMenu(),

@@ -5,6 +5,10 @@ import {
   type PcAppAutoUpdateStatus,
 } from '@shared/pc-app-updater.js';
 import type {
+  GlobalVoiceDictationAck,
+  GlobalVoiceDictationCommand,
+  GlobalVoiceDictationEventEnvelope,
+  GlobalVoiceEnginePreference,
   GlobalVoiceSendRequest,
   GlobalVoiceSendResult,
   PcAppActiveTargetIpcPayload,
@@ -281,6 +285,10 @@ export interface PcAppBridge {
     setActiveTarget?: (target: PcAppActiveTargetIpcPayload) => Promise<boolean> | void;
     subscribeSendToActive?: (listener: (payload: GlobalVoiceSendRequest) => void) => () => void;
     ackSendToActive?: (requestId: string, result: GlobalVoiceSendResult) => Promise<boolean> | void;
+    setEnginePreference?: (preference: GlobalVoiceEnginePreference) => Promise<boolean> | void;
+    subscribeGlobalDictationCommand?: (listener: (command: GlobalVoiceDictationCommand) => void) => () => void;
+    sendGlobalDictationEvent?: (envelope: GlobalVoiceDictationEventEnvelope) => Promise<boolean> | void;
+    ackGlobalDictation?: (ack: GlobalVoiceDictationAck) => Promise<boolean> | void;
   };
 }
 

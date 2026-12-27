@@ -4014,4 +4014,104 @@ describe('PC App V1 shell lifecycle, server menu switcher, and sandboxed server 
 
     await shell.dispose();
   });
+
+  it('enforces trusted sender on global dictation engine/event/ack IPC, isolates sessionIds, and resets on navigation', async () => {
+    const userDataDir = mkdtempSync(path.join(os.tmpdir(), 'imcodes-shell-gd-'));
+    const handlers = new Map<string, (...args: unknown[]) => unknown>();
+    const sentToRenderer: Array<{ channel: string; payload: unknown }> = [];
+    let mainWin: ReturnType<typeof createFakeShellWindow> | null = null;
+    const ipcMain = {
+      handle: (ch: string, fn: (event: unknown, ...args: unknown[]) => unknown) => { handlers.set(ch, fn); },
+      removeHandler: (ch: string) => { handlers.delete(ch); },
+    };
+    const shell = createPcAppShell({
+      appName: 'IM.codes',
+      userDataDir,
+      platform: 'darwin',
+      ipcMain,
+      createMainWindow: (opts) => {
+        const win = createFakeShellWindow({ webPreferences: opts.webPreferences });
+        win.webContents.send = (channel: string, payload?: unknown) => {
+          sentToRenderer.push({ channel, payload });
+        };
+        mainWin = win;
+        return win;
+      },
+      createPromptWindow: () => {
+        throw new Error('unused');
+      },
+      setApplicationMenu: () => {},
+      openExternal: () => {},
+      showSaveDialogSync: () => undefined,
+      showMessageBox: async () => ({ response: 0 }),
+    });
+    await shell.addAndSelectServer('https://trusted.imcodes.test');
+    const trustedFrame = { url: 'https://trusted.imcodes.test/' };
+    const untrustedFrame = { url: 'https://evil.example/' };
+    Object.assign(mainWin!.webContents, { mainFrame: trustedFrame });
+    const setPref = handlers.get(PC_APP_VOICE_CHANNELS.setEnginePreference)!;
+    const ackCmd = handlers.get(PC_APP_VOICE_CHANNELS.ackGlobalDictation)!;
+    const sendEv = handlers.get(PC_APP_VOICE_CHANNELS.globalDictationEvent)!;
+
+    // Default is local; untrusted senders rejected
+    expect(shell.globalDictationBridge.getPreferredEngine()).toEqual({ mode: 'local' });
+    expect(await setPref({ sender: mainWin!.webContents, senderFrame: untrustedFrame }, { mode: 'remote', providerId: 'official' })).toBe(false);
+    expect(shell.globalDictationBridge.getPreferredEngine()).toEqual({ mode: 'local' });
+
+    // Trusted sender updates engine preference
+    expect(await setPref({ sender: mainWin!.webContents, senderFrame: trustedFrame }, { mode: 'remote', providerId: 'official' })).toBe(true);
+    expect(shell.globalDictationBridge.getPreferredEngine()).toEqual({ mode: 'remote', providerId: 'official' });
+
+    // Start routes command & accepts events only for active sessionId
+    const events: unknown[] = [];
+    const startPromise = shell.globalDictationBridge.start({
+      sessionId: 'gd-1',
+      locale: 'zh-CN',
+      onEvent: (ev) => events.push(ev),
+    });
+    expect(sentToRenderer).toContainEqual({
+      channel: PC_APP_VOICE_CHANNELS.globalDictationCommand,
+      payload: { action: 'start', sessionId: 'gd-1', locale: 'zh-CN' },
+    });
+    expect(await ackCmd({ sender: mainWin!.webContents, senderFrame: untrustedFrame }, { sessionId: 'gd-1', action: 'start', ok: true })).toBe(false);
+    expect(await ackCmd({ sender: mainWin!.webContents, senderFrame: trustedFrame }, { sessionId: 'gd-1', action: 'start', ok: true })).toBe(true);
+    expect(await startPromise).toEqual({ ok: true });
+
+    // Stale sessionId event rejected; matching sessionId delivered
+    expect(await sendEv({ sender: mainWin!.webContents, senderFrame: trustedFrame }, { sessionId: 'stale', event: { type: 'result', text: 'bad', isFinal: false } })).toBe(false);
+    expect(await sendEv({ sender: mainWin!.webContents, senderFrame: trustedFrame }, { sessionId: 'gd-1', event: { type: 'result', text: 'good', isFinal: false } })).toBe(true);
+    expect(events).toEqual([{ type: 'result', text: 'good', isFinal: false }]);
+
+    // Navigation resets preference to local, revokes renderer native captures, and emits error to tear down active global dictation
+    const revokeSpy = vi.spyOn(shell.voice, 'revokeRendererCaptures');
+    mainWin!.webContentsEmitter.emit('did-navigate');
+    expect(revokeSpy).toHaveBeenCalledTimes(1);
+    expect(shell.globalDictationBridge.getPreferredEngine()).toEqual({ mode: 'local' });
+    expect(events[events.length - 1]).toMatchObject({ type: 'error', code: 'navigation' });
+
+    mainWin!.webContentsEmitter.emit('render-process-gone');
+    expect(revokeSpy).toHaveBeenCalledTimes(2);
+    mainWin!.emitter.emit('closed');
+    expect(revokeSpy).toHaveBeenCalledTimes(3);
+
+    // Graceful stop (abort: false) during pending start keeps activeGlobalDictation alive for trailing results/end
+    revokeSpy.mockRestore();
+    await shell.ensureWindow();
+    const reWin = mainWin!;
+    Object.assign(reWin.webContents, { mainFrame: trustedFrame });
+    await setPref({ sender: reWin.webContents, senderFrame: trustedFrame }, { mode: 'remote', providerId: 'official' });
+    const drainEvents: unknown[] = [];
+    const drainStartPromise = shell.globalDictationBridge.start({
+      sessionId: 'gd-drain',
+      onEvent: (ev) => drainEvents.push(ev),
+    });
+    const drainStopPromise = shell.globalDictationBridge.stop({ sessionId: 'gd-drain', abort: false });
+    expect(await drainStartPromise).toEqual({ ok: false, error: 'drain_requested' });
+    expect(await sendEv({ sender: reWin.webContents, senderFrame: trustedFrame }, { sessionId: 'gd-drain', event: { type: 'result', text: 'tail text', isFinal: true } })).toBe(true);
+    expect(drainEvents).toEqual([{ type: 'result', text: 'tail text', isFinal: true }]);
+    expect(await ackCmd({ sender: reWin.webContents, senderFrame: trustedFrame }, { sessionId: 'gd-drain', action: 'stop', ok: true })).toBe(true);
+    await drainStopPromise;
+
+    await shell.dispose();
+  });
 });

@@ -4561,4 +4561,113 @@ describe('PC App voice permissions, Settings deep-link, and Swift helper IPC', (
     expect(ctx2.helperCalls.filter((c) => c.args[0] === 'request')).toHaveLength(1);
     await ctx2.voice.dispose();
   });
+
+  it('revokeRendererCaptures aborts active renderer MLX fallback and stale rendererEpoch starts while preserving global captures', async () => {
+    const userDataDir = path.join(tempDir, 'revoke-renderer');
+    const modelDir = path.join(userDataDir, 'speech-models', '0.6b');
+    mkdirSync(modelDir, { recursive: true });
+    const weights = Buffer.from('mock-weights-revoke');
+    const sha = createHash('sha256').update(weights).digest('hex');
+    writeFileSync(path.join(modelDir, 'weights.safetensors'), weights);
+    writeFileSync(path.join(modelDir, '.verified-main'), '');
+    writeFileSync(path.join(userDataDir, 'speech-model.json'), JSON.stringify({ version: 1, model: 'qwen3-0.6b' }));
+    const manifests: Record<PcAppSpeechVariant, PcAppSpeechModelManifest> = {
+      '0.6b': {
+        choice: 'qwen3-0.6b',
+        variant: '0.6b',
+        repoId: 'mock/0.6b',
+        revision: 'main',
+        files: [{ filename: 'weights.safetensors', expectedSize: weights.length, expectedSha256: sha }],
+      },
+      '1.7b': { choice: 'qwen3-1.7b', variant: '1.7b', repoId: 'mock/1.7b', revision: 'main', files: [] },
+    };
+    const mlxHelperPath = path.join(userDataDir, 'imcodes-speech-mlx');
+    writeFileSync(mlxHelperPath, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    const speechHelperPath = path.join(userDataDir, 'imcodes-speech');
+    writeFileSync(speechHelperPath, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+
+    const makeCtx = (opts?: { isMlxSupported?: boolean | (() => Promise<boolean> | boolean) }) => {
+      const spawned: ReturnType<typeof createFakeChildProcess>[] = [];
+      const writtenLines: string[] = [];
+      const handlers = new Map<string, (event: PcAppIpcInvokeEventLike, ...args: unknown[]) => unknown>();
+      const ipcMain: PcAppIpcMainLike = {
+        handle: (ch, fn) => { handlers.set(ch, fn as (event: PcAppIpcInvokeEventLike, ...args: unknown[]) => unknown); },
+        removeHandler: (ch) => { handlers.delete(ch); },
+      };
+      const voice = createPcAppVoiceController({
+        platform: 'darwin',
+        arch: 'arm64',
+        userDataDir,
+        speechHelperPath,
+        mlxHelperPath,
+        useResidentMlxWorker: true,
+        isMlxSupported: opts?.isMlxSupported ?? true,
+        manifests,
+        isMainWebContents: () => true,
+        getCurrentTrustedOrigin: () => 'https://app.im.codes',
+        getActiveOrigin: () => 'https://app.im.codes',
+        getTrustedOrigins: () => new Set(['https://app.im.codes']),
+        getSenderUrl: () => 'https://app.im.codes/',
+        sendToRenderer: () => {},
+        getMediaAccessStatus: () => 'granted',
+        askForMediaAccess: vi.fn(async () => true),
+        runHelperAsync: async () => JSON.stringify({ mic: 'granted', speech: 'granted', speechAvailable: true }),
+        spawnHelper: () => {
+          const proc = createFakeChildProcess();
+          const origWrite = proc.stdin.write;
+          proc.stdin.write = vi.fn((chunk: unknown) => {
+            const text = typeof chunk === 'string' ? chunk : String(chunk);
+            writtenLines.push(text);
+            if (text.includes('"cmd":"abort"')) {
+              queueMicrotask(() => {
+                proc.stdout.emit('data', '{"type":"end"}\n');
+              });
+            }
+            return origWrite(chunk);
+          }) as unknown as typeof proc.stdin.write;
+          spawned.push(proc);
+          return proc as unknown as ChildProcess;
+        },
+      });
+      voice.registerIpc(ipcMain);
+      return { voice, spawned, writtenLines, startIpc: handlers.get(PC_APP_VOICE_CHANNELS.startListening)! };
+    };
+
+    const trustedEvent: PcAppIpcInvokeEventLike = {
+      sender: { getURL: () => 'https://app.im.codes/' } as unknown as PcAppIpcInvokeEventLike['sender'],
+      senderFrame: { url: 'https://app.im.codes/' } as unknown as PcAppIpcInvokeEventLike['senderFrame'],
+    };
+
+    // 1. Active renderer-originated (in-app / MLX fallback) capture is aborted by revokeRendererCaptures()
+    const ctx1 = makeCtx();
+    const started = await ctx1.startIpc(trustedEvent, { locale: 'zh-CN' });
+    expect(started).toEqual({ ok: true });
+    const worker = ctx1.spawned[0]!;
+    worker.stdout.emit('data', '{"type":"ready","variant":"0.6b"}\n');
+    await vi.waitFor(() => expect(ctx1.voice.isLocalModelReadySync()).toBe(true));
+    ctx1.writtenLines.length = 0;
+
+    await ctx1.voice.revokeRendererCaptures();
+    expect(ctx1.writtenLines).toContain('{"cmd":"abort"}\n');
+
+    // 2. Independent main-process global capture is NOT aborted by revokeRendererCaptures()
+    ctx1.writtenLines.length = 0;
+    const globalRes = await ctx1.voice.startListening({ source: 'global', locale: 'zh-CN' });
+    expect(globalRes).toEqual({ ok: true });
+    await ctx1.voice.revokeRendererCaptures();
+    expect(ctx1.writtenLines.some((line) => line.includes('"cmd":"abort"'))).toBe(false);
+    await ctx1.voice.stopListening({ abort: true, source: 'global' });
+    await ctx1.voice.dispose();
+
+    // 3. Delayed in-flight renderer startListening from before revoke is rejected without spawning capture
+    let resolveGate!: (ok: boolean) => void;
+    const ctx2 = makeCtx({ isMlxSupported: () => new Promise<boolean>((resolve) => { resolveGate = resolve; }) });
+    const delayedStart = ctx2.startIpc(trustedEvent, { locale: 'zh-CN' });
+    await vi.waitFor(() => expect(typeof resolveGate).toBe('function'));
+    await ctx2.voice.revokeRendererCaptures();
+    resolveGate(true);
+    expect(await delayedStart).toEqual({ ok: false, error: 'cancelled' });
+    expect(ctx2.spawned).toHaveLength(0);
+    await ctx2.voice.dispose();
+  });
 });

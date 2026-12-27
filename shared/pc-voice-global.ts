@@ -1082,8 +1082,55 @@ export interface GlobalVoiceSendResult {
   error?: string;
 }
 
+export type GlobalVoiceEnginePreference =
+  | { mode: 'local' }
+  | { mode: 'remote'; providerId: string };
+
+export type GlobalVoiceDictationCommand =
+  | { action: 'start'; sessionId: string; locale?: string }
+  | { action: 'stop'; sessionId: string; abort?: boolean };
+
+export interface GlobalVoiceDictationAck {
+  sessionId: string;
+  action: 'start' | 'stop';
+  ok: boolean;
+  error?: string;
+  fallbackLocal?: boolean;
+}
+
+export type GlobalVoiceDictationEvent =
+  | { type: 'loading'; variant?: string }
+  | { type: 'ready' }
+  | { type: 'start' }
+  | { type: 'level'; value: number }
+  | { type: 'result'; text: string; isFinal: boolean }
+  | { type: 'error'; code: string; message?: string }
+  | { type: 'end' };
+
+export interface GlobalVoiceDictationEventEnvelope {
+  sessionId: string;
+  event: GlobalVoiceDictationEvent;
+}
+
+/** Validate and normalize a renderer-supplied voice engine preference; defaults safely to local. */
+export function normalizeGlobalVoiceEnginePreference(raw: unknown): GlobalVoiceEnginePreference {
+  if (!raw || typeof raw !== 'object') return { mode: 'local' };
+  const rec = raw as Record<string, unknown>;
+  if (rec.mode === 'remote' && typeof rec.providerId === 'string') {
+    const providerId = rec.providerId.trim();
+    if (providerId.length > 0 && providerId.length <= 256) {
+      return { mode: 'remote', providerId };
+    }
+  }
+  return { mode: 'local' };
+}
+
 export const GLOBAL_VOICE_IPC_CHANNELS = Object.freeze({
   setActiveTarget: 'imcodes:pc-voice:set-active-target',
   sendToActive: 'imcodes:pc-voice:send-to-active',
   ackSendToActive: 'imcodes:pc-voice:ack-send-to-active',
+  setEnginePreference: 'imcodes:pc-voice:set-engine-preference',
+  globalDictationCommand: 'imcodes:pc-voice:global-dictation-command',
+  globalDictationEvent: 'imcodes:pc-voice:global-dictation-event',
+  ackGlobalDictation: 'imcodes:pc-voice:ack-global-dictation',
 } as const);

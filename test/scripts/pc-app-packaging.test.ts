@@ -1780,8 +1780,16 @@ exit 0
     writeFileSync(macExe, '#!/bin/sh\necho 0.1.0\n', { mode: 0o755 });
     writeFileSync(macSpeech, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
 
+    const buildOrder: string[] = [];
     const execCalls: string[] = [];
-    const writeConfigSpy = vi.fn(() => ({ localeDefaultServers: [] }));
+    const writeConfigSpy = vi.fn(() => {
+      buildOrder.push('writeBuildConfig');
+      return { localeDefaultServers: [] };
+    });
+    const injectPreloadSpy = vi.fn(() => {
+      buildOrder.push('injectPreload');
+      return '';
+    });
 
     await runBuildPcApp(
       {
@@ -1800,6 +1808,9 @@ exit 0
         platform: 'darwin',
         execFn: (cmd: string, args: string[] = []) => {
           execCalls.push(cmd);
+          if (cmd.includes('tsc')) {
+            buildOrder.push('tsc');
+          }
           if (cmd === '/usr/bin/ditto') {
             cpSync(args[0]!, args[1]!, { recursive: true });
           } else if (cmd === '/usr/bin/pkgbuild' && args[0] === '--analyze') {
@@ -1810,6 +1821,7 @@ exit 0
           return Buffer.alloc(0);
         },
         writeBuildConfigFn: writeConfigSpy,
+        injectPreloadGlobalVoiceChannelsFn: injectPreloadSpy,
         ensureBuiltNodeExeFn: () => macExe,
         ensureBuiltDaemonRuntimeFn: () => null,
         ensureBuiltBundledTmuxFn: async () => tmuxDir,
@@ -1838,6 +1850,12 @@ exit 0
 
     expect(execCalls.length).toBeGreaterThanOrEqual(1);
     expect(writeConfigSpy).toHaveBeenCalledTimes(1);
+    expect(injectPreloadSpy).toHaveBeenCalledTimes(1);
+    expect(injectPreloadSpy).toHaveBeenCalledWith({
+      preloadJsPath: expect.stringMatching(/apps\/pc-app\/dist\/src\/preload\.cjs$/),
+      jsonPath: expect.stringMatching(/apps\/pc-app\/dist\/src\/shared-pc-voice-global\.json$/),
+    });
+    expect(buildOrder).toEqual(['writeBuildConfig', 'tsc', 'injectPreload']);
   });
 
   it('configures universal x64ArchFiles and conditional nested signing for imcodes-speech-mlx', async () => {

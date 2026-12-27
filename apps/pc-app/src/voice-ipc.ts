@@ -227,6 +227,10 @@ export const PC_APP_VOICE_CHANNELS = Object.freeze({
   setActiveTarget: GLOBAL_VOICE_IPC_CHANNELS.setActiveTarget,
   sendToActive: GLOBAL_VOICE_IPC_CHANNELS.sendToActive,
   ackSendToActive: GLOBAL_VOICE_IPC_CHANNELS.ackSendToActive,
+  setEnginePreference: GLOBAL_VOICE_IPC_CHANNELS.setEnginePreference,
+  globalDictationCommand: GLOBAL_VOICE_IPC_CHANNELS.globalDictationCommand,
+  globalDictationEvent: GLOBAL_VOICE_IPC_CHANNELS.globalDictationEvent,
+  ackGlobalDictation: GLOBAL_VOICE_IPC_CHANNELS.ackGlobalDictation,
 } as const);
 
 export type PcAppRemoteVoiceModelChoice = 'qwen3-0.6b' | 'qwen3-1.7b';
@@ -776,9 +780,11 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
   let mlxWorker: ResidentMlxWorker | null = null;
   let activeWorkerUtterance: ActiveWorkerUtterance | null = null;
   let startRequestSeq = 0;
+  let rendererEpoch = 0;
   interface PendingStartRequest {
     seq: number;
     source?: 'in-app' | 'global';
+    rendererEpoch?: number;
     finalizeOnly: boolean;
     aborted: boolean;
     onEvent?: (event: PcAppVoiceEvent) => void;
@@ -2522,9 +2528,13 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
     finalizeOnly?: boolean;
     hotwords?: string[];
     source?: 'in-app' | 'global';
+    rendererEpoch?: number;
     onEvent?: (event: PcAppVoiceEvent) => void;
   }): Promise<{ ok: boolean; error?: string; target?: 'mic' | 'speech' }> => {
     const isGlobalSource = options?.source === 'global';
+    if (options?.rendererEpoch !== undefined && options.rendererEpoch !== rendererEpoch) {
+      return { ok: false, error: 'cancelled' };
+    }
     if (!isDarwin && !isOnnxPlatform) {
       return { ok: false, error: 'unsupported_platform' };
     }
@@ -2548,6 +2558,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
     const myStartReq: PendingStartRequest = {
       seq: ++startRequestSeq,
       source: options?.source,
+      rendererEpoch: options?.rendererEpoch,
       finalizeOnly,
       aborted: false,
       onEvent: options?.onEvent,
@@ -2567,7 +2578,10 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
     }
     pendingStartRequest = myStartReq;
     const isCancelledBeforeDispatch = (): boolean =>
-      controllerDisposed || myStartReq.aborted || pendingStartRequest !== myStartReq;
+      controllerDisposed
+      || myStartReq.aborted
+      || pendingStartRequest !== myStartReq
+      || (myStartReq.rendererEpoch !== undefined && myStartReq.rendererEpoch !== rendererEpoch);
     const clearPendingStartIfCurrent = () => {
       if (pendingStartRequest === myStartReq) {
         pendingStartRequest = null;
@@ -3626,6 +3640,8 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
         initialPcmBase64: typeof obj.initialPcmBase64 === 'string' ? obj.initialPcmBase64 : undefined,
         finalizeOnly: obj.finalizeOnly === true,
         hotwords: Array.isArray(obj.hotwords) ? obj.hotwords.filter((item): item is string => typeof item === 'string') : undefined,
+        source: 'in-app',
+        rendererEpoch,
       });
     });
     ipcMain.handle(PC_APP_VOICE_CHANNELS.stopListening, async (event, opts) => {
@@ -3641,6 +3657,8 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
         initialPcmBase64: typeof obj.pcmBase64 === 'string' ? obj.pcmBase64 : undefined,
         finalizeOnly: true,
         hotwords: Array.isArray(obj.hotwords) ? obj.hotwords.filter((item): item is string => typeof item === 'string') : undefined,
+        source: 'in-app',
+        rendererEpoch,
       });
     });
     ipcMain.handle(PC_APP_VOICE_CHANNELS.getSpeechModel, async (event) => {
@@ -3733,6 +3751,10 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
     openPrivacySettings,
     startListening,
     stopListening,
+    revokeRendererCaptures: async (): Promise<void> => {
+      rendererEpoch += 1;
+      await stopListening({ abort: true, source: 'in-app' });
+    },
     getSpeechModel,
     setSpeechModel,
     getSpeechModelStatus,

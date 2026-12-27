@@ -881,6 +881,7 @@ import {
   resolveGlobalVoiceActiveTarget,
   resolvePcAppDesktopStatusPayload,
 } from './pc-voice-active-target.js';
+import { mountPcGlobalVoiceBridge } from './pc-global-voice-bridge.js';
 import { useMacInputInset } from './mac-input-inset.js';
 import { boundedVisualViewportHeight, createSettledViewportUpdater } from './visual-viewport.js';
 import { pickReadableSessionDisplay } from '@shared/session-display.js';
@@ -25622,6 +25623,19 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     });
   }, []);
 
+  const pcVoiceAuthActiveRef = useRef<boolean>(Boolean(auth));
+  pcVoiceAuthActiveRef.current = Boolean(auth);
+  const pcVoiceHotwordProjectKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    const voiceBridge = getPcAppBridge()?.voice;
+    if (!voiceBridge) return;
+    return mountPcGlobalVoiceBridge({
+      voiceBridge,
+      isAuthenticated: () => pcVoiceAuthActiveRef.current,
+      getProjectKey: () => pcVoiceHotwordProjectKeyRef.current ?? undefined,
+    });
+  }, [auth?.userId, auth?.baseUrl]);
+
   const [hasActiveGlobalTask, setHasActiveGlobalTask] = useState<boolean>(() => (
     globalTaskModeStore.getState().tasks.some((t) => !t.isTerminal)
   ));
@@ -25858,6 +25872,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     () => (activeSessionProject ? encodeVoiceHotwordProjectKey(activeSessionProject, selectedServerId) : null),
     [activeSessionProject, selectedServerId],
   );
+  pcVoiceHotwordProjectKeyRef.current = activeVoiceHotwordProjectKey;
   const voiceHotwordServerNamesById = useMemo(() => {
     const map: Record<string, string> = {};
     for (const srv of unifiedServers) {

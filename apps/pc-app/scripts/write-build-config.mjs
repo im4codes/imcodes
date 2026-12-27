@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
@@ -11,6 +11,38 @@ import {
 } from '../../../shared/locale-default-servers.ts';
 import { writePcAppSharedApiKeyBindJson } from '../src/shared-api-key-bind.ts';
 import { writePcAppSharedUpdaterJson } from '../src/shared-pc-app-updater.ts';
+import { writePcAppSharedGlobalVoiceJson } from '../src/shared-pc-voice-global.ts';
+
+const GLOBAL_VOICE_PRELOAD_PLACEHOLDERS = Object.freeze({
+  setEnginePreference: '__IMCODES_SHARED_GLOBAL_VOICE_SET_ENGINE_PREFERENCE__',
+  globalDictationCommand: '__IMCODES_SHARED_GLOBAL_VOICE_GLOBAL_DICTATION_COMMAND__',
+  globalDictationEvent: '__IMCODES_SHARED_GLOBAL_VOICE_GLOBAL_DICTATION_EVENT__',
+  ackGlobalDictation: '__IMCODES_SHARED_GLOBAL_VOICE_ACK_GLOBAL_DICTATION__',
+});
+
+export function injectPreloadGlobalVoiceChannels({
+  preloadJsPath = join(dirname(DEFAULT_PC_APP_BUILD_CONFIG_PATH), 'src', 'preload.cjs'),
+  jsonPath = join(dirname(DEFAULT_PC_APP_BUILD_CONFIG_PATH), 'src', 'shared-pc-voice-global.json'),
+} = {}) {
+  const payload = JSON.parse(readFileSync(jsonPath, 'utf8'));
+  const channels = payload?.GLOBAL_VOICE_IPC_CHANNELS;
+  if (!channels || typeof channels !== 'object') {
+    throw new Error(`Missing GLOBAL_VOICE_IPC_CHANNELS in ${jsonPath}`);
+  }
+  let content = readFileSync(preloadJsPath, 'utf8');
+  for (const [key, placeholder] of Object.entries(GLOBAL_VOICE_PRELOAD_PLACEHOLDERS)) {
+    const channel = channels[key];
+    if (typeof channel !== 'string' || !channel.trim()) {
+      throw new Error(`Missing GLOBAL_VOICE_IPC_CHANNELS.${key} in ${jsonPath}`);
+    }
+    if (!content.includes(placeholder)) {
+      throw new Error(`Missing placeholder ${placeholder} in ${preloadJsPath}`);
+    }
+    content = content.replaceAll(placeholder, channel);
+  }
+  writeFileSync(preloadJsPath, content, 'utf8');
+  return content;
+}
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 export const PC_APP_DIR = resolve(SCRIPT_DIR, '..');
@@ -347,9 +379,16 @@ export function writePcAppBuildConfig({
   writePcAppSharedUpdaterJson({
     outFile: join(dirname(outFile), 'src', 'shared-pc-app-updater.json'),
   });
+  writePcAppSharedGlobalVoiceJson({
+    outFile: join(dirname(outFile), 'src', 'shared-pc-voice-global.json'),
+  });
   return payload;
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  writePcAppBuildConfig();
+  if (process.argv.includes('--inject-preload')) {
+    injectPreloadGlobalVoiceChannels();
+  } else {
+    writePcAppBuildConfig();
+  }
 }

@@ -988,6 +988,21 @@ let _onLevel: ((level: number) => void) | null = null;
 let _onModelLoading: ((loading: boolean, variant?: string) => void) | null = null;
 let _modelLoadingActive = false;
 let _onError: ((error: string) => void) | null = null;
+let _scopedCallbacks: {
+  intent: number;
+  onLevel?: (level: number) => void;
+  onModelLoading?: (loading: boolean, variant?: string) => void;
+} | null = null;
+
+function emitAudioLevel(level: number): void {
+  (_scopedCallbacks?.onLevel ?? _onLevel)?.(level);
+}
+
+function clearScopedCallbacks(intent?: number): void {
+  if (!_scopedCallbacks) return;
+  if (intent !== undefined && _scopedCallbacks.intent !== intent) return;
+  _scopedCallbacks = null;
+}
 let _lastError: string | null = null;
 
 let _activeService: ActiveVoiceServiceInfo | null = null;
@@ -1142,7 +1157,7 @@ function refreshPcAppSpeechModelForSession(
 function setModelLoadingState(loading: boolean, variant?: string): void {
   if (!loading && !_modelLoadingActive) return;
   _modelLoadingActive = loading;
-  _onModelLoading?.(loading, variant);
+  (_scopedCallbacks?.onModelLoading ?? _onModelLoading)?.(loading, variant);
 }
 
 function clearPrewarmCaches(): void {
@@ -1772,6 +1787,9 @@ function setOwnerListening(owner: CaptureOwner | null, next: boolean): void {
   if (owner!.notifiedListening === next) return;
   owner!.notifiedListening = next;
   owner!.onListeningChange?.(next);
+  if (!next && !_activeOwner && !_pendingStart && !_activeRemoteSession) {
+    clearScopedCallbacks();
+  }
 }
 
 const SILENT_AUDIO_LEVEL_THRESHOLD = 0.03;
@@ -2274,7 +2292,7 @@ async function attachSessionListeners(
         });
       }
       recordOwnerAudioLevel(session.owner, level);
-      _onLevel?.(level);
+      emitAudioLevel(level);
     }],
     ['listeningState', (data: {
       status?: string;
@@ -3852,7 +3870,7 @@ async function startWebLevelMeter(generation: number): Promise<void> {
       if (_webSession?.generation === generation) {
         recordOwnerAudioLevel(_webSession.owner, level);
       }
-      _onLevel?.(level);
+      emitAudioLevel(level);
       if (isCapturing()) _webLevelRAF = requestAnimationFrame(tick);
     };
     _webLevelRAF = requestAnimationFrame(tick);
@@ -5031,6 +5049,14 @@ function beginPendingRemoteStop(
 export interface StartListeningOptions {
   projectKey?: VoiceHotwordProjectInput;
   interruptPendingStop?: boolean;
+  /** Atomically refuse to start if any voice session is starting, active, handing off, or draining. */
+  rejectIfBusy?: boolean;
+  /** Called synchronously when `rejectIfBusy` prevents interrupting an active session. */
+  onBusy?: () => void;
+  /** Optional per-session audio level callback; never overwrites global `onAudioLevel` listeners. */
+  onLevel?: (level: number) => void;
+  /** Optional per-session model loading callback; never overwrites global `onModelLoading` listeners. */
+  onModelLoading?: (loading: boolean, variant?: string) => void;
 }
 
 export async function startListening(
@@ -5039,6 +5065,10 @@ export async function startListening(
   onError?: (error: string) => void,
   options?: StartListeningOptions,
 ): Promise<boolean> {
+  if (options?.rejectIfBusy && hasActiveVoiceSession()) {
+    options.onBusy?.();
+    return false;
+  }
   const { compiledHotwords, context: sessionCtx } = captureHotwordsSessionContext(options);
   const remotePrimary = getRemoteVoiceState().primaryDeviceId;
   if (!isAvailable() && !remotePrimary) {
@@ -5052,6 +5082,13 @@ export async function startListening(
   const attemptToken = claimLatencyAttemptTokenForStart();
   const startIntent = ++_intentSeq;
   _latestStartIntent = startIntent;
+  _scopedCallbacks = (options?.onLevel || options?.onModelLoading)
+    ? {
+        intent: startIntent,
+        ...(options.onLevel ? { onLevel: options.onLevel } : {}),
+        ...(options.onModelLoading ? { onModelLoading: options.onModelLoading } : {}),
+      }
+    : null;
   forceAbortPreviousForFreshStart({ preservePrimed: true });
   const startFreshEpoch = _freshStartEpoch;
   const entryPrimeToken = getActiveRemoteVoiceCapturePrimeOwnerToken();
@@ -5240,7 +5277,7 @@ export async function startListening(
           if (eager.adoptedOwner) {
             recordOwnerAudioLevel(eager.adoptedOwner, level);
           }
-          _onLevel?.(lvl);
+          emitAudioLevel(lvl);
         },
         onValidAudioFrame: (info) => {
           noteVoiceFirstValidAudioFrame(attemptToken, info.backend, {
@@ -5862,7 +5899,7 @@ export async function startListening(
           onLevel: (lvl) => {
             if (generation === _generation && _listening) {
               recordOwnerAudioLevel(owner, lvl);
-              _onLevel?.(lvl);
+              emitAudioLevel(lvl);
             }
           },
           onEnd: () => {
@@ -7049,6 +7086,9 @@ export async function stopListening(options?: StopListeningOptions): Promise<voi
     await stopPromise;
   } finally {
     clearPendingStopIfCurrent(stopPromise);
+    if (!_listening && !_activeOwner && !_pendingStart && !_activeRemoteSession) {
+      clearScopedCallbacks();
+    }
     const releaseToken = session?.owner.latencyAttemptToken ?? owner?.latencyAttemptToken;
     if (session?.supportsNativeCaptureSignal) {
       retireVoiceLatencyAttemptWithoutReleaseStamp(releaseToken);
@@ -7095,4 +7135,29 @@ export function getLastError(): string | null {
 
 export function isListening(): boolean {
   return _listening;
+}
+
+/**
+ * True when any voice session owns the capture pipeline (starting, listening,
+ * handing off between engines, primed for an active gesture, or draining final text).
+ */
+export function hasActiveVoiceSession(): boolean {
+  const activeWeb = Boolean(_webSession && !_webSession.retired && !_webSession.ended);
+  const activeNative = Boolean(_nativeSession && !_nativeSession.retired && !_nativeSession.aborted);
+  return Boolean(
+    _listening
+    || _activeOwner
+    || _pendingStart
+    || _pendingStop
+    || _pendingRemoteStart
+    || _activeRemoteSession
+    || _pendingRemoteStop
+    || _pendingLocalHandoff
+    || _pendingSelfRouteAbort
+    || _pendingFinalizeAbort
+    || _pendingFinalizePromise
+    || activeWeb
+    || _webDrainCancel
+    || activeNative,
+  );
 }

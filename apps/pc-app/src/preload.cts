@@ -22,6 +22,10 @@ const VOICE_CHANNELS = {
   setActiveTarget: 'imcodes:pc-voice:set-active-target',
   sendToActive: 'imcodes:pc-voice:send-to-active',
   ackSendToActive: 'imcodes:pc-voice:ack-send-to-active',
+  setEnginePreference: '__IMCODES_SHARED_GLOBAL_VOICE_SET_ENGINE_PREFERENCE__',
+  globalDictationCommand: '__IMCODES_SHARED_GLOBAL_VOICE_GLOBAL_DICTATION_COMMAND__',
+  globalDictationEvent: '__IMCODES_SHARED_GLOBAL_VOICE_GLOBAL_DICTATION_EVENT__',
+  ackGlobalDictation: '__IMCODES_SHARED_GLOBAL_VOICE_ACK_GLOBAL_DICTATION__',
 } as const;
 
 const DOWNLOAD_CHANNELS = {
@@ -172,6 +176,22 @@ if (isHttpContext) {
       const payload = result && typeof result === 'object' ? { requestId, ...(result as Record<string, unknown>) } : { requestId, ok: false };
       return ipcRenderer.invoke(VOICE_CHANNELS.ackSendToActive, payload).catch(() => false);
     },
+    setEnginePreference: (preference: unknown) =>
+      ipcRenderer.invoke(VOICE_CHANNELS.setEnginePreference, preference ?? { mode: 'local' }).catch(() => false),
+    subscribeGlobalDictationCommand: (listener: (payload: unknown) => void) => {
+      if (typeof listener !== 'function') return () => {};
+      const handler = (_ipcEvent: unknown, payload: unknown) => {
+        listener(payload);
+      };
+      ipcRenderer.on(VOICE_CHANNELS.globalDictationCommand, handler);
+      return () => {
+        ipcRenderer.removeListener(VOICE_CHANNELS.globalDictationCommand, handler);
+      };
+    },
+    sendGlobalDictationEvent: (envelope: unknown) =>
+      ipcRenderer.invoke(VOICE_CHANNELS.globalDictationEvent, envelope ?? null).catch(() => false),
+    ackGlobalDictation: (ack: unknown) =>
+      ipcRenderer.invoke(VOICE_CHANNELS.ackGlobalDictation, ack ?? null).catch(() => false),
   });
 
   const downloadsBridge = Object.freeze({

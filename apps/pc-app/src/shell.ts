@@ -100,11 +100,17 @@ import {
   type PcAppIpcInvokeEventLike,
   type PcAppIpcMainLike,
   type PcAppVoiceControllerDeps,
+  type PcAppVoiceEvent,
 } from './voice-ipc.js';
 import {
   GLOBAL_VOICE_SEND_ACK_TIMEOUT_MS,
   normalizeGlobalVoiceActiveTarget,
+  normalizeGlobalVoiceEnginePreference,
   type GlobalVoiceActiveTarget,
+  type GlobalVoiceDictationAck,
+  type GlobalVoiceDictationCommand,
+  type GlobalVoiceDictationEvent,
+  type GlobalVoiceEnginePreference,
   type GlobalVoiceSendRequest,
   type GlobalVoiceSendResult,
 } from './global-voice.js';
@@ -395,6 +401,15 @@ export interface PcAppShellInstance {
   getWindow: () => ShellWindowLike | null;
   getMainWindow: () => ShellWindowLike | null;
   sendGlobalVoiceToActive: (request: GlobalVoiceSendRequest) => Promise<GlobalVoiceSendResult>;
+  globalDictationBridge: {
+    getPreferredEngine: () => GlobalVoiceEnginePreference;
+    start: (opts: {
+      sessionId: string;
+      locale?: string;
+      onEvent: (ev: PcAppVoiceEvent) => void;
+    }) => Promise<{ ok: boolean; error?: string; fallbackLocal?: boolean }>;
+    stop: (opts: { sessionId: string; abort?: boolean }) => Promise<void>;
+  };
   ensureWindow: () => Promise<ShellWindowLike>;
   focusWindow: () => Promise<ShellWindowLike | null>;
   handleExternalDeepLink: (rawUrl: string, source?: PcAppDeepLinkSource) => Promise<boolean>;
@@ -1213,16 +1228,214 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     { timer: ReturnType<typeof setTimeout>; resolve: (result: GlobalVoiceSendResult) => void }
   >();
   const statusTickerSupported = deps.platform === 'darwin' || deps.platform === 'win32';
+  const GLOBAL_DICTATION_START_ACK_TIMEOUT_MS = 2_000;
+  const GLOBAL_DICTATION_STOP_ACK_TIMEOUT_MS = 8_000;
+  const GLOBAL_DICTATION_ABORT_ACK_TIMEOUT_MS = 1_500;
+  let preferredVoiceEngine: GlobalVoiceEnginePreference = { mode: 'local' };
+  const pendingGlobalDictationAcks = new Map<
+    string,
+    { action: 'start' | 'stop'; timer: ReturnType<typeof setTimeout>; resolve: (ack: GlobalVoiceDictationAck) => void }
+  >();
+  let activeGlobalDictation: {
+    sessionId: string;
+    onEvent: (ev: PcAppVoiceEvent) => void;
+  } | null = null;
+
+  const normalizeIncomingGlobalDictationEvent = (raw: unknown): PcAppVoiceEvent | null => {
+    if (!raw || typeof raw !== 'object') return null;
+    const rec = raw as Record<string, unknown>;
+    switch (rec.type) {
+      case 'loading':
+        return {
+          type: 'loading',
+          ...(typeof rec.variant === 'string' && rec.variant.trim() ? { variant: rec.variant.trim() } : {}),
+        };
+      case 'ready':
+        return { type: 'ready' };
+      case 'start':
+        return { type: 'start' };
+      case 'level':
+        return typeof rec.value === 'number' && Number.isFinite(rec.value)
+          ? { type: 'level', value: rec.value }
+          : null;
+      case 'result':
+        return typeof rec.text === 'string'
+          ? { type: 'result', text: rec.text, isFinal: rec.isFinal === true }
+          : null;
+      case 'error':
+        return typeof rec.code === 'string' && rec.code.trim()
+          ? {
+              type: 'error',
+              code: rec.code.trim(),
+              ...(typeof rec.message === 'string' ? { message: rec.message } : {}),
+            }
+          : null;
+      case 'end':
+        return { type: 'end' };
+      default:
+        return null;
+    }
+  };
+
+  const pendingGlobalDictationKey = (sessionId: string, action: 'start' | 'stop') => `${sessionId}\0${action}`;
+
   const clearGlobalVoiceTargetAndPending = (error = 'window_unavailable') => {
     deps.onGlobalVoiceActiveTarget?.(null);
     if (statusTickerSupported) {
       deps.onDesktopStatusSnapshot?.({ target: null, activeTasks: [] });
+    }
+    preferredVoiceEngine = { mode: 'local' };
+    for (const [key, entry] of pendingGlobalDictationAcks) {
+      clearTimeout(entry.timer);
+      entry.resolve({
+        sessionId: key.split('\0')[0] ?? '',
+        action: entry.action,
+        ok: false,
+        error,
+        ...(entry.action === 'start' ? { fallbackLocal: true } : {}),
+      });
+      pendingGlobalDictationAcks.delete(key);
+    }
+    if (activeGlobalDictation) {
+      const current = activeGlobalDictation;
+      activeGlobalDictation = null;
+      current.onEvent({ type: 'error', code: error, message: error });
     }
     for (const [reqId, entry] of pendingGlobalVoiceSends) {
       clearTimeout(entry.timer);
       entry.resolve({ ok: false, error });
       pendingGlobalVoiceSends.delete(reqId);
     }
+  };
+
+  const globalDictationBridge = {
+    getPreferredEngine: (): GlobalVoiceEnginePreference => preferredVoiceEngine,
+    start: (opts: {
+      sessionId: string;
+      locale?: string;
+      onEvent: (ev: PcAppVoiceEvent) => void;
+    }): Promise<{ ok: boolean; error?: string; fallbackLocal?: boolean }> => {
+      const sessionId = typeof opts.sessionId === 'string' ? opts.sessionId.trim() : '';
+      if (!sessionId) {
+        return Promise.resolve({ ok: false, fallbackLocal: true, error: 'invalid_session' });
+      }
+      if (!mainWindow || mainWindow.isDestroyed() || !controller.currentTrustedOrigin()) {
+        return Promise.resolve({ ok: false, fallbackLocal: true, error: 'renderer_unavailable' });
+      }
+      if (preferredVoiceEngine.mode !== 'remote') {
+        return Promise.resolve({ ok: false, fallbackLocal: true, error: 'local_engine_selected' });
+      }
+      activeGlobalDictation = { sessionId, onEvent: opts.onEvent };
+      const key = pendingGlobalDictationKey(sessionId, 'start');
+      return new Promise((resolveOut) => {
+        const timer = setTimeout(() => {
+          pendingGlobalDictationAcks.delete(key);
+          if (activeGlobalDictation?.sessionId === sessionId) {
+            activeGlobalDictation = null;
+          }
+          try {
+            const abortCmd: GlobalVoiceDictationCommand = { action: 'stop', sessionId, abort: true };
+            mainWindow?.webContents.send?.(PC_APP_VOICE_CHANNELS.globalDictationCommand, abortCmd);
+          } catch {
+            // ignore disconnect race
+          }
+          resolveOut({ ok: false, fallbackLocal: true, error: 'renderer_timeout' });
+        }, GLOBAL_DICTATION_START_ACK_TIMEOUT_MS);
+        if (typeof timer.unref === 'function') timer.unref();
+        pendingGlobalDictationAcks.set(key, {
+          action: 'start',
+          timer,
+          resolve: (ack) => {
+            if (!ack.ok && ack.error !== 'drain_requested' && activeGlobalDictation?.sessionId === sessionId) {
+              activeGlobalDictation = null;
+            }
+            resolveOut({
+              ok: ack.ok,
+              ...(ack.error ? { error: ack.error } : {}),
+              ...(ack.fallbackLocal ? { fallbackLocal: true } : {}),
+            });
+          },
+        });
+        try {
+          const cmd: GlobalVoiceDictationCommand = {
+            action: 'start',
+            sessionId,
+            ...(opts.locale ? { locale: opts.locale } : {}),
+          };
+          mainWindow?.webContents.send?.(PC_APP_VOICE_CHANNELS.globalDictationCommand, cmd);
+        } catch (err) {
+          clearTimeout(timer);
+          pendingGlobalDictationAcks.delete(key);
+          if (activeGlobalDictation?.sessionId === sessionId) {
+            activeGlobalDictation = null;
+          }
+          resolveOut({
+            ok: false,
+            fallbackLocal: true,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      });
+    },
+    stop: (opts: { sessionId: string; abort?: boolean }): Promise<void> => {
+      const sessionId = typeof opts.sessionId === 'string' ? opts.sessionId.trim() : '';
+      if (!sessionId) return Promise.resolve();
+      const startKey = pendingGlobalDictationKey(sessionId, 'start');
+      const pendingStart = pendingGlobalDictationAcks.get(startKey);
+      if (pendingStart) {
+        clearTimeout(pendingStart.timer);
+        pendingGlobalDictationAcks.delete(startKey);
+        pendingStart.resolve({
+          sessionId,
+          action: 'start',
+          ok: false,
+          error: opts.abort ? 'aborted' : 'drain_requested',
+        });
+      }
+      if (!mainWindow || mainWindow.isDestroyed() || !controller.currentTrustedOrigin()) {
+        if (activeGlobalDictation?.sessionId === sessionId) {
+          activeGlobalDictation = null;
+        }
+        return Promise.resolve();
+      }
+      const key = pendingGlobalDictationKey(sessionId, 'stop');
+      const timeoutMs = opts.abort ? GLOBAL_DICTATION_ABORT_ACK_TIMEOUT_MS : GLOBAL_DICTATION_STOP_ACK_TIMEOUT_MS;
+      return new Promise((resolveOut) => {
+        const timer = setTimeout(() => {
+          pendingGlobalDictationAcks.delete(key);
+          if (activeGlobalDictation?.sessionId === sessionId) {
+            activeGlobalDictation = null;
+          }
+          resolveOut();
+        }, timeoutMs);
+        if (typeof timer.unref === 'function') timer.unref();
+        pendingGlobalDictationAcks.set(key, {
+          action: 'stop',
+          timer,
+          resolve: () => {
+            if (activeGlobalDictation?.sessionId === sessionId) {
+              activeGlobalDictation = null;
+            }
+            resolveOut();
+          },
+        });
+        try {
+          const cmd: GlobalVoiceDictationCommand = {
+            action: 'stop',
+            sessionId,
+            ...(opts.abort ? { abort: true } : {}),
+          };
+          mainWindow?.webContents.send?.(PC_APP_VOICE_CHANNELS.globalDictationCommand, cmd);
+        } catch {
+          clearTimeout(timer);
+          pendingGlobalDictationAcks.delete(key);
+          if (activeGlobalDictation?.sessionId === sessionId) {
+            activeGlobalDictation = null;
+          }
+          resolveOut();
+        }
+      });
+    },
   };
   const sendGlobalVoiceToActive = (request: GlobalVoiceSendRequest): Promise<GlobalVoiceSendResult> => {
     if (!mainWindow || mainWindow.isDestroyed() || !controller.currentTrustedOrigin() || !request?.target) {
@@ -1302,6 +1515,63 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
             ? { error: rec.error.trim() }
             : {}),
         });
+        return true;
+      },
+    );
+    deps.ipcMain.removeHandler?.(PC_APP_VOICE_CHANNELS.setEnginePreference);
+    deps.ipcMain.handle(
+      PC_APP_VOICE_CHANNELS.setEnginePreference,
+      async (event: PcAppIpcInvokeEventLike, rawPref: unknown): Promise<boolean> => {
+        if (!isTrustedMainWindowTopFrameSender(event)) {
+          return false;
+        }
+        preferredVoiceEngine = normalizeGlobalVoiceEnginePreference(rawPref);
+        return true;
+      },
+    );
+    deps.ipcMain.removeHandler?.(PC_APP_VOICE_CHANNELS.ackGlobalDictation);
+    deps.ipcMain.handle(
+      PC_APP_VOICE_CHANNELS.ackGlobalDictation,
+      async (event: PcAppIpcInvokeEventLike, rawAck: unknown): Promise<boolean> => {
+        if (!isTrustedMainWindowTopFrameSender(event)) {
+          return false;
+        }
+        if (!rawAck || typeof rawAck !== 'object') return false;
+        const rec = rawAck as Record<string, unknown>;
+        const sessionId = typeof rec.sessionId === 'string' ? rec.sessionId.trim() : '';
+        const action = rec.action === 'start' || rec.action === 'stop' ? rec.action : null;
+        if (!sessionId || !action) return false;
+        const key = pendingGlobalDictationKey(sessionId, action);
+        const pending = pendingGlobalDictationAcks.get(key);
+        if (!pending || pending.action !== action) return false;
+        clearTimeout(pending.timer);
+        pendingGlobalDictationAcks.delete(key);
+        pending.resolve({
+          sessionId,
+          action,
+          ok: rec.ok === true,
+          ...(typeof rec.error === 'string' && rec.error.trim() ? { error: rec.error.trim() } : {}),
+          ...(rec.fallbackLocal === true ? { fallbackLocal: true } : {}),
+        });
+        return true;
+      },
+    );
+    deps.ipcMain.removeHandler?.(PC_APP_VOICE_CHANNELS.globalDictationEvent);
+    deps.ipcMain.handle(
+      PC_APP_VOICE_CHANNELS.globalDictationEvent,
+      async (event: PcAppIpcInvokeEventLike, rawEnvelope: unknown): Promise<boolean> => {
+        if (!isTrustedMainWindowTopFrameSender(event)) {
+          return false;
+        }
+        if (!rawEnvelope || typeof rawEnvelope !== 'object') return false;
+        const rec = rawEnvelope as Record<string, unknown>;
+        const sessionId = typeof rec.sessionId === 'string' ? rec.sessionId.trim() : '';
+        if (!sessionId || !activeGlobalDictation || activeGlobalDictation.sessionId !== sessionId) {
+          return false;
+        }
+        const normalizedEvent = normalizeIncomingGlobalDictationEvent(rec.event as GlobalVoiceDictationEvent);
+        if (!normalizedEvent) return false;
+        activeGlobalDictation.onEvent(normalizedEvent);
         return true;
       },
     );
@@ -1690,6 +1960,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       reconcileChildShortcutCapture();
       deepLinkController.onDidNavigate(controller.currentTrustedOrigin());
       void voice.stopRemoteSession({ sessionId: '*', abort: true });
+      void voice.revokeRendererCaptures?.();
       if (!controller.currentTrustedOrigin()) {
         void voice.stopListening({ abort: true });
       }
@@ -1708,6 +1979,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       deepLinkController.clearRendererReady();
       clearGlobalVoiceTargetAndPending('renderer_gone');
       void voice.stopRemoteSession({ sessionId: '*', abort: true });
+      void voice.revokeRendererCaptures?.();
       void authController.dispose('renderer_gone');
       void tcpTunnelController.closeAll();
     });
@@ -1843,6 +2115,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       clearGlobalVoiceTargetAndPending('window_closed');
       void micTest.dispose();
       void voice.stopRemoteSession({ sessionId: '*', abort: true });
+      void voice.revokeRendererCaptures?.();
       void downloads.cleanupOriginMismatch(null);
       void authController.dispose();
       void tcpTunnelController.closeAll();
@@ -1903,6 +2176,9 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
         deps.ipcMain.removeHandler?.(PC_APP_THEME_CHANNELS.syncTheme);
         deps.ipcMain.removeHandler?.(PC_APP_VOICE_CHANNELS.setActiveTarget);
         deps.ipcMain.removeHandler?.(PC_APP_VOICE_CHANNELS.ackSendToActive);
+        deps.ipcMain.removeHandler?.(PC_APP_VOICE_CHANNELS.setEnginePreference);
+        deps.ipcMain.removeHandler?.(PC_APP_VOICE_CHANNELS.ackGlobalDictation);
+        deps.ipcMain.removeHandler?.(PC_APP_VOICE_CHANNELS.globalDictationEvent);
       }
       resetMenuShortcutSuppression();
       bind.dispose();
@@ -1928,6 +2204,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     getWindow: () => mainWindow,
     getMainWindow: () => mainWindow,
     sendGlobalVoiceToActive,
+    globalDictationBridge,
     ensureWindow,
     focusWindow,
     handleExternalDeepLink: (rawUrl, source = 'open') => deepLinkController.handleExternalUrl(rawUrl, source),
