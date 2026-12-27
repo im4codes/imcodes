@@ -2603,6 +2603,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const nativeServerUrlRef = useRef<string | null>(null);
   nativeServerUrlRef.current = nativeServerUrl;
   const nativeResolvedServerUrlRef = useRef<string | null>(null);
+  const [nativeServerUrlLoaded, setNativeServerUrlLoaded] = useState(!isNative());
   const nativeServerUrlLoadedRef = useRef(!isNative());
   const [nativeReady, setNativeReady] = useState(!isNative()); // web is immediately ready
   const nativeReadyRef = useRef(nativeReady);
@@ -2620,6 +2621,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const attempt = beginAuthAttempt();
     nativeResolvedServerUrlRef.current = url;
     nativeServerUrlLoadedRef.current = true;
+    setNativeServerUrlLoaded(true);
     nativeServerUrlRef.current = url;
     setNativeServerUrl(url);
     configureApi(url);
@@ -3751,10 +3753,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   }) => {
     const trustReady = opts?.requireTrustReady === false
       ? true
-      : (!isNative() || nativeServerUrlLoadedRef.current || nativeReadyRef.current);
+      : (!isNative() || nativeServerUrlLoadedRef.current);
     const allowedHosts: string[] = [];
     const configuredServerUrl = isNative()
-      ? (nativeResolvedServerUrlRef.current || opts?.nativeServerUrlOverride || nativeServerUrlRef.current)
+      ? (nativeResolvedServerUrlRef.current || opts?.nativeServerUrlOverride || (nativeServerUrlLoadedRef.current ? nativeServerUrlRef.current : null))
       : (getApiBaseUrl() || opts?.baseUrlOverride || authRef.current?.baseUrl);
     if (trustReady) {
       if (!isNative() && typeof window !== 'undefined' && window.location.host) {
@@ -3812,7 +3814,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         const verifiedReady = Boolean(
           authRef.current
           && !initialAuthVerificationPendingRef.current
-          && (!isNative() || nativeReadyRef.current),
+          && (!isNative() || (nativeReadyRef.current && nativeServerUrlLoadedRef.current)),
         );
         const boundUserId = verifiedReady ? authRef.current!.userId : null;
         const boundBaseUrl = verifiedReady ? authRef.current!.baseUrl : null;
@@ -4180,6 +4182,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       nativeReadyMarked = true;
       nativeServerUrlLoadedRef.current = true;
       if (appMountedRef.current) {
+        setNativeServerUrlLoaded(true);
         setNativeProbeDone(true);
         if (isCurrentAuthGeneration() && (!authRef.current || startupTokenConfigured)) setNativeReady(true);
       }
@@ -4194,8 +4197,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         try {
           fallbackUrl = normalizeServerUrl(localStorage.getItem('deck_server_url'));
         } catch { /* ignore */ }
-        nativeResolvedServerUrlRef.current = fallbackUrl;
-        nativeServerUrlLoadedRef.current = true;
+        // Keep `nativeResolvedServerUrlRef` and `nativeServerUrlLoadedRef` unset until
+        // authoritative `getServerUrl()` resolves so external deep-link host trust stays deferred.
         nativeServerUrlRef.current = fallbackUrl;
         if (fallbackUrl && appMountedRef.current) {
           setNativeServerUrl(fallbackUrl);
@@ -4213,6 +4216,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         nativeResolvedServerUrlRef.current = url;
         nativeServerUrlLoadedRef.current = true;
         nativeServerUrlRef.current = url;
+        setNativeServerUrlLoaded(true);
         setNativeServerUrl(url);
         if (url) configureApi(url);
 
@@ -20041,12 +20045,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   useEffect(() => {
     if (pendingExternalDeepLinks.length === 0) return;
     if (!auth || initialAuthVerificationPending) return;
-    if (isNative() && !nativeReady) return;
+    if (isNative() && (!nativeReady || !nativeServerUrlLoaded)) return;
 
     const { allowedHosts, currentOrigin, apiOrigin } = resolveExternalDeepLinkTrustContext({
       baseUrlOverride: auth.baseUrl,
       nativeServerUrlOverride: nativeServerUrl,
-      requireTrustReady: false,
     });
 
     let activeEntry: PendingExternalDeepLinkState | null = null;
@@ -20344,6 +20347,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     manualDashboard,
     nativeReady,
     nativeServerUrl,
+    nativeServerUrlLoaded,
     navigateToTargetServerAndSession,
     openCloudDocPreview,
     openRemoteDesktopWall,
@@ -22420,33 +22424,35 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       const bufferedLinks = pendingExternalDeepLinksRef.current;
       if (bufferedLinks.length > 0) {
         const trustContext = resolveExternalDeepLinkTrustContext();
-        let droppedAny = false;
-        let droppedWarmOpen = false;
-        const remainingLinks = bufferedLinks.filter((entry) => {
-          const parsed = parseExternalDeepLink(entry.rawUrl, trustContext);
-          const isConflictingTarget = Boolean(
-            parsed
-            && (parsed.kind === 'session' || parsed.kind === 'voice')
-            && (
-              (parsed.serverId && parsed.serverId !== tab.serverId)
-              || (parsed.sessionName && parsed.sessionName !== tab.sessionName)
-            ),
-          );
-          if (isConflictingTarget) {
-            droppedAny = true;
-            if (entry.source === 'open') droppedWarmOpen = true;
-            return false;
+        if (trustContext.trustReady) {
+          let droppedAny = false;
+          let droppedWarmOpen = false;
+          const remainingLinks = bufferedLinks.filter((entry) => {
+            const parsed = parseExternalDeepLink(entry.rawUrl, trustContext);
+            const isConflictingTarget = Boolean(
+              parsed
+              && (parsed.kind === 'session' || parsed.kind === 'voice')
+              && (
+                (parsed.serverId && parsed.serverId !== tab.serverId)
+                || (parsed.sessionName && parsed.sessionName !== tab.sessionName)
+              ),
+            );
+            if (isConflictingTarget) {
+              droppedAny = true;
+              if (entry.source === 'open') droppedWarmOpen = true;
+              return false;
+            }
+            return true;
+          });
+          if (droppedWarmOpen) {
+            markExternalLaunchSuperseded();
           }
-          return true;
-        });
-        if (droppedWarmOpen) {
-          markExternalLaunchSuperseded();
-        }
-        if (droppedAny) {
-          if (!remainingLinks.some((entry) => entry.source === 'web')) {
-            clearPendingWebDeepLink();
+          if (droppedAny) {
+            if (!remainingLinks.some((entry) => entry.source === 'web')) {
+              clearPendingWebDeepLink();
+            }
+            updatePendingExternalDeepLinks(remainingLinks);
           }
-          updatePendingExternalDeepLinks(remainingLinks);
         }
       }
     };

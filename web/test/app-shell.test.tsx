@@ -25604,6 +25604,146 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     nativeState.value = false;
   }, 20000);
 
+  it('defers custom-host warm deep links past the 4500ms startup failsafe (missing or stale deck_server_url + reconcile bypass) until authoritative getServerUrl settles', async () => {
+    const capAppMod = await import('@capacitor/app');
+    const getLaunchUrlSpy = vi.mocked(capAppMod.App.getLaunchUrl);
+
+    const runScenario = async (opts: {
+      deckServerUrl: string | null;
+      cachedAuthBaseUrl: string;
+      warmUrl: string;
+      staleWarmUrl?: string;
+      launchUrl: string;
+      resolvedServerUrl: string;
+      expectWall: boolean;
+      expectTaskMode: boolean;
+    }) => {
+      vi.resetModules();
+      capacitorAppState.appUrlListeners.clear();
+      localStorage.clear();
+      nativeState.value = true;
+      if (opts.deckServerUrl !== null) {
+        localStorage.setItem('deck_server_url', opts.deckServerUrl);
+      }
+      localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: opts.cachedAuthBaseUrl }));
+      getAuthKeyMock.mockResolvedValue('secret-key-1');
+      getAuthKeyIdMock.mockResolvedValue('secret-key-id-1');
+
+      const serverUrlResolvers: Array<(url: string) => void> = [];
+      getServerUrlMock.mockImplementation(() => new Promise<string>((resolve) => {
+        serverUrlResolvers.push(resolve);
+      }));
+      let resolveLaunch!: (val: { url: string }) => void;
+      getLaunchUrlSpy.mockImplementationOnce(() => new Promise((resolve) => {
+        resolveLaunch = resolve;
+      }));
+      apiFetchMock.mockImplementation((path: string) => {
+        if (path === '/api/auth/user/me') return Promise.resolve({ id: 'user-1' });
+        if (path === '/api/server') return Promise.resolve({ servers: [] });
+        if (path === '/api/machines') return Promise.resolve({ machines: [] });
+        return Promise.resolve({});
+      });
+
+      vi.useFakeTimers();
+      let view: ReturnType<typeof render> | undefined;
+      try {
+        const { App } = await importApp();
+        view = render(<App />);
+        await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+        expect(capacitorAppState.appUrlListeners.size).toBeGreaterThanOrEqual(1);
+        expect(typeof resolveLaunch).toBe('function');
+        expect(serverUrlResolvers.length).toBeGreaterThanOrEqual(1);
+
+        // Advance past NATIVE_STARTUP_HARD_TIMEOUT_MS (4500ms) while getServerUrl() is STILL pending.
+        // For stale matching cached auth + valid key, the reconcile effect also flips nativeReady=true here!
+        await act(async () => { await vi.advanceTimersByTimeAsync(4600); });
+        await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+
+        if (opts.staleWarmUrl) {
+          await act(async () => {
+            for (const listener of capacitorAppState.appUrlListeners) {
+              listener({ url: opts.staleWarmUrl! });
+            }
+          });
+          await act(async () => { await vi.advanceTimersByTimeAsync(50); });
+          // Stale host must NEVER open wall before authoritative getServerUrl() resolves!
+          expect(screen.queryByTestId('remote-desktop-wall')).toBeNull();
+        }
+
+        // Warm link for the real server arrives AFTER 4500ms while getServerUrl() is still pending.
+        await act(async () => {
+          for (const listener of capacitorAppState.appUrlListeners) {
+            listener({ url: opts.warmUrl });
+          }
+        });
+        // Older cold-launch URL resolves before getServerUrl() settles.
+        await act(async () => {
+          resolveLaunch({ url: opts.launchUrl });
+        });
+        await act(async () => { await vi.advanceTimersByTimeAsync(50); });
+
+        // Authoritative getServerUrl() finally resolves (switch mock to resolved value for any later call).
+        getServerUrlMock.mockResolvedValue(opts.resolvedServerUrl);
+        await act(async () => {
+          for (const resolve of serverUrlResolvers.splice(0)) resolve(opts.resolvedServerUrl);
+        });
+        await act(async () => { await vi.advanceTimersByTimeAsync(200); });
+        // Switch back to real timers so dynamic imports / waitFor settle naturally.
+        vi.useRealTimers();
+        if (opts.expectWall) {
+          await waitFor(() => expect(screen.queryByTestId('remote-desktop-wall')).not.toBeNull(), { timeout: 3000 });
+        } else {
+          await waitFor(() => expect(screen.queryByTestId('remote-desktop-wall')).toBeNull(), { timeout: 500 });
+        }
+        if (opts.expectTaskMode) {
+          await waitFor(() => expect(screen.queryByTestId('global-task-mode-overlay')).not.toBeNull(), { timeout: 3000 });
+        } else {
+          expect(screen.queryByTestId('global-task-mode-overlay')).toBeNull();
+        }
+      } finally {
+        view?.unmount();
+        vi.useRealTimers();
+        nativeState.value = false;
+      }
+    };
+
+    // A. Missing deck_server_url past 4500ms: custom-host warm click must stay deferred and beat cold launch.
+    await runScenario({
+      deckServerUrl: null,
+      cachedAuthBaseUrl: 'https://custom.selfhost.dev',
+      warmUrl: 'https://custom.selfhost.dev/open?action=remote-desktop-wall',
+      launchUrl: 'https://app.im.codes/open?action=task-mode',
+      resolvedServerUrl: 'https://custom.selfhost.dev',
+      expectWall: true,
+      expectTaskMode: false,
+    });
+
+    // B. Stale deck_server_url + matching cached auth + valid key (triggers reconcile nativeReady=true at 4500ms!):
+    //    stale.old.example MUST NOT authorize, and real custom.selfhost.dev warm click MUST still win.
+    await runScenario({
+      deckServerUrl: 'https://stale.old.example',
+      cachedAuthBaseUrl: 'https://stale.old.example',
+      staleWarmUrl: 'https://stale.old.example/open?action=remote-desktop-wall',
+      warmUrl: 'https://custom.selfhost.dev/open?action=remote-desktop-wall',
+      launchUrl: 'https://app.im.codes/open?action=task-mode',
+      resolvedServerUrl: 'https://custom.selfhost.dev',
+      expectWall: true,
+      expectTaskMode: false,
+    });
+
+    // C. Stale deck_server_url + matching cached auth + valid key, only stale warm link vs built-in cold launch:
+    //    stale host must be rejected once real server URL resolves differently, and built-in cold launch wins.
+    await runScenario({
+      deckServerUrl: 'https://stale.old.example',
+      cachedAuthBaseUrl: 'https://stale.old.example',
+      warmUrl: 'https://stale.old.example/open?action=remote-desktop-wall',
+      launchUrl: 'https://app.im.codes/open?action=task-mode',
+      resolvedServerUrl: 'https://real.selfhost.dev',
+      expectWall: false,
+      expectTaskMode: true,
+    });
+  }, 30000);
+
   it('prevents a late getLaunchUrl from re-navigating after a deferred warm click already dispatched, and ignores stale cached auth baseUrl before real server URL resolves', async () => {
     const capAppMod = await import('@capacitor/app');
     const getLaunchUrlSpy = vi.mocked(capAppMod.App.getLaunchUrl);
