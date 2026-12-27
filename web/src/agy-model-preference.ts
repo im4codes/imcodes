@@ -26,7 +26,7 @@ export function clearAgyModelPreferences(): void {
 function ensureAuthCleanup(): void {
   if (authCleanupRegistered) return;
   authCleanupRegistered = true;
-  registerAuthScopedCleanup(clearAgyModelPreferences);
+  registerAuthScopedCleanup(clearAgyModelPreferences, { scope: 'storage' });
 }
 
 function readStorageValue(key: string): string | null {

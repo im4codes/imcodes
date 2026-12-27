@@ -59,7 +59,7 @@ const clearedUsers = new Set<string>();
 function ensureAuthCleanup(): void {
   if (authCleanupRegistered) return;
   authCleanupRegistered = true;
-  registerAuthScopedCleanup(clearAllSupervisionTaskConsoleCaches);
+  registerAuthScopedCleanup(clearAllSupervisionTaskConsoleCaches, { scope: 'storage' });
 }
 
 const PAIR_STATUS_SET = new Set<string>(TASK_PAIR_STATUSES);

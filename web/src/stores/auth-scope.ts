@@ -15,9 +15,24 @@ export interface CurrentAuthScope {
   scopeKey: string;
 }
 
-const cleanupListeners = new Set<() => void>();
+export type AuthScopedCleanupScope = 'memory' | 'storage';
+
+export interface AuthScopedCleanupOptions {
+  /**
+   * - `'memory'` (default): resets on every auth identity transition, including
+   *   cold-start hydration (`null -> userId`) and unauthenticated `configure()`.
+   * - `'storage'`: only runs on real logout (`userId -> null`), account switch
+   *   (`userA -> userB`), signed-in primary origin switch, or explicit test trigger.
+   */
+  scope?: AuthScopedCleanupScope;
+}
+
+const cleanupListeners = new Map<() => void, AuthScopedCleanupScope>();
 let apiSubscription: (() => void) | null = null;
 let fallbackEpoch = 0;
+let lastOrigin = '';
+let lastUserId: string | null = null;
+let hasTrackedAuthState = false;
 
 function normalizeOrigin(raw: string | null | undefined): string {
   const trimmed = typeof raw === 'string' ? raw.trim().replace(/\/+$/, '') : '';
@@ -107,9 +122,10 @@ export function getCurrentAuthEpoch(): number {
   return fallbackEpoch;
 }
 
-function runCleanupListeners(): void {
+function runCleanupListeners(mode: AuthScopedCleanupScope): void {
   fallbackEpoch += 1;
-  for (const listener of Array.from(cleanupListeners)) {
+  for (const [listener, scope] of Array.from(cleanupListeners.entries())) {
+    if (mode === 'memory' && scope === 'storage') continue;
     try {
       listener();
     } catch {
@@ -118,12 +134,55 @@ function runCleanupListeners(): void {
   }
 }
 
+function handleAuthIdentityChange(): void {
+  const nextOrigin = getCurrentPrimaryOrigin();
+  const nextUserId = getCurrentAuthUserId();
+  const prevOrigin = lastOrigin;
+  const prevUserId = lastUserId;
+  const wasTracked = hasTrackedAuthState;
+
+  lastOrigin = nextOrigin;
+  lastUserId = nextUserId;
+  hasTrackedAuthState = true;
+
+  if (!wasTracked) {
+    runCleanupListeners('memory');
+    return;
+  }
+
+  const isLogout = prevUserId !== null && nextUserId === null;
+  const isAccountSwitch = prevUserId !== null && nextUserId !== null && prevUserId !== nextUserId;
+  const isSignedInOriginSwitch = (
+    prevUserId !== null
+    && prevOrigin !== ''
+    && nextOrigin !== ''
+    && prevOrigin !== nextOrigin
+  );
+
+  if (isLogout || isAccountSwitch || isSignedInOriginSwitch) {
+    runCleanupListeners('storage');
+    return;
+  }
+
+  if (prevOrigin === nextOrigin && prevUserId === nextUserId) {
+    return;
+  }
+
+  // Cold-start hydration (null -> userId) or unauthenticated initial configure()
+  // (originA + null -> originB + null): reset memory-only caches & bump epoch,
+  // never wipe persistent localStorage / IndexedDB data.
+  runCleanupListeners('memory');
+}
+
 function ensureApiSubscription(): void {
   if (apiSubscription) return;
+  lastOrigin = getCurrentPrimaryOrigin();
+  lastUserId = getCurrentAuthUserId();
+  hasTrackedAuthState = true;
   try {
     const fn = (api as { subscribeAuthIdentityChange?: (listener: () => void) => () => void }).subscribeAuthIdentityChange;
     if (typeof fn === 'function') {
-      apiSubscription = fn(runCleanupListeners);
+      apiSubscription = fn(handleAuthIdentityChange);
       return;
     }
   } catch {
@@ -133,12 +192,18 @@ function ensureApiSubscription(): void {
 }
 
 /**
- * Subscribe a module-level cache reset to every auth identity transition
- * (logout, login, account switch, or primary relay baseUrl change).
+ * Subscribe a module-level cache reset to auth identity transitions.
+ * Defaults to `scope: 'memory'` (runs on every transition including cold-start
+ * hydration); pass `{ scope: 'storage' }` for cleanups that delete persistent
+ * `localStorage`, `sessionStorage`, or `IndexedDB` state so they only run on
+ * logout, account switch, or signed-in primary relay origin change.
  */
-export function registerAuthScopedCleanup(cleanup: () => void): () => void {
+export function registerAuthScopedCleanup(
+  cleanup: () => void,
+  opts?: AuthScopedCleanupOptions,
+): () => void {
   ensureApiSubscription();
-  cleanupListeners.add(cleanup);
+  cleanupListeners.set(cleanup, opts?.scope ?? 'memory');
   return () => {
     cleanupListeners.delete(cleanup);
   };
@@ -150,5 +215,8 @@ export function isAuthEpochCurrent(capturedEpoch: number): boolean {
 }
 
 export function __triggerAuthScopedCleanupsForTests(): void {
-  runCleanupListeners();
+  lastOrigin = getCurrentPrimaryOrigin();
+  lastUserId = getCurrentAuthUserId();
+  hasTrackedAuthState = true;
+  runCleanupListeners('storage');
 }

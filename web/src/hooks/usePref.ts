@@ -155,18 +155,25 @@ let prefDispatcherUnsubscribe: (() => void) | null = null;
 let prefAuthCleanupRegistered = false;
 
 function resetPrefCacheForAuthChange(): void {
-  const entries = Array.from(prefEntries.values());
-  prefEntries.clear();
-  for (const entry of entries) {
+  const entries = Array.from(prefEntries.entries());
+  for (const [key, entry] of entries) {
     entry.disposeGeneration += 1;
     clearPrefRetryState(entry);
-    entry.consumerCount = 0;
     entry.primaryAuthoritative = false;
     entry.hasLocalPrimaryWrite = false;
     entry.migrationAttempted = false;
     entry.needsLegacyRetry = false;
     entry.recentLocalWrites.length = 0;
-    entry.resource.reset();
+    if (entry.resource.hasSubscribers()) {
+      // Keep actively subscribed entries registered so synchronous remote pref
+      // updates arriving right after an auth transition are not dropped before
+      // Preact re-renders (matching SharedResource.reset() semantics).
+      entry.resource.reset();
+    } else {
+      entry.consumerCount = 0;
+      prefEntries.delete(key);
+      entry.resource.reset();
+    }
   }
 }
 

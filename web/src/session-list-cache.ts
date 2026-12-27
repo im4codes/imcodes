@@ -14,7 +14,7 @@ function ensureAuthCleanup(): void {
   authCleanupRegistered = true;
   registerAuthScopedCleanup(() => {
     clearCachedServerSessions();
-  });
+  }, { scope: 'storage' });
 }
 
 function scopedServerBucketKey(
@@ -295,8 +295,10 @@ export function readCachedServerSessions(
   const store = readCacheStore(target);
   const scopedKey = scopedServerBucketKey(serverId, scope);
   const hasExplicitScope = Boolean(scope?.externalRelayOrigin || scope?.accountUserId);
+  const unauthScopedKey = scopedServerBucketKey(serverId, { externalRelayOrigin: undefined, accountUserId: null });
   const bucket = store[scopedKey]
-    ?? (!hasExplicitScope && getCurrentAuthUserId() === null ? store[serverId] : undefined);
+    ?? (!hasExplicitScope && getCurrentAuthUserId() !== null ? store[unauthScopedKey] : undefined)
+    ?? (!hasExplicitScope ? store[serverId] : undefined);
   if (!bucket || !Array.isArray(bucket.sessions)) return [];
   const hydrated: SessionInfo[] = [];
   for (const item of bucket.sessions) {

@@ -11,7 +11,7 @@
  * Storage is bounded: separate MRU indexes for owned vs shared servers cap how
  * many snapshots are kept per scope, evicting the least recently used key. */
 import { writeCriticalStorageItemDetailed } from './local-storage-quota.js';
-import { getCurrentAuthScopeKey, getCurrentAuthUserId, registerAuthScopedCleanup } from './stores/auth-scope.js';
+import { getCurrentAuthScopeKey, registerAuthScopedCleanup } from './stores/auth-scope.js';
 
 export interface ServerTabStateScope {
   externalRelayOrigin?: string | null;
@@ -33,7 +33,7 @@ function ensureAuthCleanup(): void {
   authCleanupRegistered = true;
   registerAuthScopedCleanup(() => {
     clearServerTabState();
-  });
+  }, { scope: 'storage' });
 }
 
 export type ServerTabScope = 'owned' | 'shared';
@@ -158,10 +158,10 @@ function readScopedServerSession(
     const hasExplicitScope = Boolean(scope?.externalRelayOrigin || scope?.accountUserId);
     const key = scopedSessionStorageKey(spec, serverId, scope);
     // For owned servers without an explicit scope, read the pre-scoped
-    // unencoded spelling once for backwards compatibility when unauthenticated
-    // (authenticated switches always purge via registerAuthScopedCleanup).
+    // unencoded spelling for backwards compatibility (logout, account switch,
+    // and signed-in origin switch purge all legacy keys via clearServerTabState).
     const legacyKey = `${spec.keyPrefix}${serverId}`;
-    const allowLegacy = !hasExplicitScope && spec.allowLegacyUnencoded && getCurrentAuthUserId() === null;
+    const allowLegacy = !hasExplicitScope && spec.allowLegacyUnencoded;
     const value = storage.getItem(key)
       ?? (allowLegacy && isSafeUnencodedLegacyKey(serverId, key, legacyKey)
         ? storage.getItem(legacyKey)

@@ -18,7 +18,7 @@ let authCleanupRegistered = false;
 function ensureAuthCleanup(): void {
   if (authCleanupRegistered) return;
   authCleanupRegistered = true;
-  registerAuthScopedCleanup(clearCostTracker);
+  registerAuthScopedCleanup(clearCostTracker, { scope: 'storage' });
 }
 
 function ledgerKeyForScope(scope?: CostTrackerScope): string {

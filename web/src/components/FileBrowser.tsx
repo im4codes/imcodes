@@ -355,7 +355,7 @@ export function clearFileBrowserSnapshots(): void {
 function ensureFileBrowserSnapshotCleanup(): void {
   if (fileBrowserSnapshotCleanupRegistered) return;
   fileBrowserSnapshotCleanupRegistered = true;
-  registerAuthScopedCleanup(clearFileBrowserSnapshots);
+  registerAuthScopedCleanup(clearFileBrowserSnapshots, { scope: 'storage' });
 }
 
 function buildFileBrowserSnapshotKey(

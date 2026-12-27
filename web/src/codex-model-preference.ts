@@ -27,7 +27,7 @@ export function clearCodexModelPreferences(): void {
 function ensureAuthCleanup(): void {
   if (authCleanupRegistered) return;
   authCleanupRegistered = true;
-  registerAuthScopedCleanup(clearCodexModelPreferences);
+  registerAuthScopedCleanup(clearCodexModelPreferences, { scope: 'storage' });
 }
 
 interface CodexPreferenceSession extends SessionModelMetadata {

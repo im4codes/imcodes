@@ -64,12 +64,16 @@ const providerAuthSuccessListeners = new Set<(agentId: string) => void>();
 let catalogCacheGeneration = 0;
 let authCleanupRegistered = false;
 
+function clearTransportModelMemoryCache(): void {
+  catalogCacheGeneration += 1;
+  memoryModelCatalogCache.clear();
+}
+
 function ensureAuthCleanup(): void {
   if (authCleanupRegistered) return;
   authCleanupRegistered = true;
-  registerAuthScopedCleanup(() => {
-    clearTransportModelCache();
-  });
+  registerAuthScopedCleanup(clearTransportModelMemoryCache, { scope: 'memory' });
+  registerAuthScopedCleanup(clearTransportModelCache, { scope: 'storage' });
 }
 
 function getScopedStorageKey(rawKey: string, explicitTargetScope?: string | null): string {

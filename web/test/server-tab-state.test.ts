@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { configureExpectedUserId } from '../src/api.js';
 import {
   MAX_REMEMBERED_SERVER_SESSIONS,
   SERVER_SESSION_INDEX_STORAGE_KEY,
@@ -59,6 +60,17 @@ describe('server tab state', () => {
     const storage = new MemoryStorage();
     storage.setItem('rcc_session_srv-legacy', 'deck_legacy_brain');
     expect(readServerSession('srv-legacy', storage)).toBe('deck_legacy_brain');
+    storage.setItem('rcc_session_a/b', 'deck_legacy_slash');
+    expect(readServerSession('a/b', storage)).toBe('deck_legacy_slash');
+
+    // Cold-start hydration into a signed-in user must preserve legacy fallback reads.
+    configureExpectedUserId('user-legacy-test');
+    try {
+      expect(readServerSession('srv-legacy', storage)).toBe('deck_legacy_brain');
+      expect(readServerSession('a/b', storage)).toBe('deck_legacy_slash');
+    } finally {
+      configureExpectedUserId(null);
+    }
   });
 
   it('tracks the most recently remembered server first (the "last server")', () => {

@@ -65,6 +65,7 @@ import {
 import {
   clearCachedServerSessions,
   readCachedServerSessions,
+  SESSION_LIST_CACHE_STORAGE_KEY,
   writeCachedServerSessions,
 } from '../src/session-list-cache.js';
 import {
@@ -100,8 +101,13 @@ import {
 import {
   clearServerTabState,
   readServerSession,
+  readSharedServerSession,
   writeServerSession,
 } from '../src/server-tab-state.js';
+import {
+  registerAuthScopedCleanup,
+  __triggerAuthScopedCleanupsForTests,
+} from '../src/stores/auth-scope.js';
 import {
   readFileRelayMode,
   readServerDefaultUploadTransport,
@@ -639,5 +645,190 @@ describe('module-level cache & singleton cross-account / cross-relay isolation',
       coordinatorSessionName: 'deck_proj_brain',
       relayOrigin: 'https://relay-1.example.test',
     })).toBeNull();
+  });
+
+  it('auth-scope runs memory cleanups on cold-start hydration and unauth configure(), and storage cleanups only on logout/switch/signed-in origin change', () => {
+    configure('capacitor://localhost');
+    configureExpectedUserId(null);
+
+    const memorySpy = vi.fn();
+    const storageSpy = vi.fn();
+    const unsubMem = registerAuthScopedCleanup(memorySpy);
+    const unsubStore = registerAuthScopedCleanup(storageSpy, { scope: 'storage' });
+    try {
+      // Unauthenticated initial configureApi: memory only, never storage.
+      configure('https://app.im.codes');
+      expect(memorySpy).toHaveBeenCalledTimes(1);
+      expect(storageSpy).toHaveBeenCalledTimes(0);
+
+      // Cold-start hydration (null -> user-a): memory only, never storage.
+      configureExpectedUserId('user-a');
+      expect(memorySpy).toHaveBeenCalledTimes(2);
+      expect(storageSpy).toHaveBeenCalledTimes(0);
+
+      // Signed-in case/trailing-slash equivalent origin: no-op.
+      configure('https://APP.im.codes/');
+      expect(memorySpy).toHaveBeenCalledTimes(2);
+      expect(storageSpy).toHaveBeenCalledTimes(0);
+
+      // Signed-in primary origin switch: BOTH memory and storage.
+      configure('https://other.im.codes');
+      expect(memorySpy).toHaveBeenCalledTimes(3);
+      expect(storageSpy).toHaveBeenCalledTimes(1);
+
+      // Direct account switch: BOTH memory and storage.
+      configureExpectedUserId('user-b');
+      expect(memorySpy).toHaveBeenCalledTimes(4);
+      expect(storageSpy).toHaveBeenCalledTimes(2);
+
+      // Logout: BOTH memory and storage.
+      configureExpectedUserId(null);
+      expect(memorySpy).toHaveBeenCalledTimes(5);
+      expect(storageSpy).toHaveBeenCalledTimes(3);
+
+      // Explicit test trigger always purges storage too.
+      __triggerAuthScopedCleanupsForTests();
+      expect(memorySpy).toHaveBeenCalledTimes(6);
+      expect(storageSpy).toHaveBeenCalledTimes(4);
+    } finally {
+      unsubMem();
+      unsubStore();
+    }
+  });
+
+  it('preserves persistent caches & legacy reads across Capacitor cold-start hydration, then purges all on logout / signed-in origin switch', async () => {
+    // Begin signed out on native Capacitor shell before configure() and user hydration.
+    configureExpectedUserId(null);
+    configure('capacitor://localhost');
+
+    // Seed persistent caches as they exist on disk before cold-start hydration.
+    const sampleSession: SessionInfo = {
+      name: 'deck_alpha_brain',
+      project: 'alpha',
+      role: 'brain',
+      agentType: 'claude-code-sdk',
+      state: 'idle',
+    };
+    const appOrigin = 'https://app.im.codes';
+    localStorage.setItem('rcc_session_srv-1', 'deck_alpha_brain');
+    localStorage.setItem('rcc_session_a/b', 'deck_legacy_slash');
+    localStorage.setItem('rcc_shared_session_srv-shared', 'deck_shared_saved');
+    localStorage.setItem(SESSION_LIST_CACHE_STORAGE_KEY, JSON.stringify({
+      [`${encodeURIComponent(appOrigin)}|\0srv-prehydrate`]: { updatedAt: 1, sessions: [sampleSession] },
+      'srv-bare-legacy': { updatedAt: 1, sessions: [sampleSession] },
+      [`${encodeURIComponent(appOrigin)}|user-a\0srv-scoped`]: { updatedAt: 1, sessions: [sampleSession] },
+    }));
+
+    const repoKey = makeRepoPageCacheKey({
+      serverId: 'srv-1',
+      projectDir: '/repo',
+      externalRelayOrigin: appOrigin,
+      accountUserId: 'user-a',
+    });
+    setRepoPageCache(repoKey, {
+      context: { owner: 'user-a' },
+      tabs: {
+        issues: { items: [], page: 1, hasMore: false, loading: false, refreshing: false, error: null, fetched: false },
+        prs: { items: [], page: 1, hasMore: false, loading: false, refreshing: false, error: null, fetched: false },
+        branches: { items: [], page: 1, hasMore: false, loading: false, refreshing: false, error: null, fetched: false },
+        commits: { items: [], page: 1, hasMore: false, loading: false, refreshing: false, error: null, fetched: false },
+        actions: { items: [], page: 1, hasMore: false, loading: false, refreshing: false, error: null, fetched: false },
+      },
+      expandedKey: null,
+      detailData: [],
+      callbacks: [],
+      callbackRuntimeEnabled: false,
+      updatedAt: 1,
+    });
+    recordCost('deck_alpha_brain', 2.5, { serverId: 'srv-1', externalRelayOrigin: appOrigin, accountUserId: 'user-a' });
+    saveCodexModelPreference('gpt-6.2-sol', 'deck_alpha_brain', { externalRelayOrigin: appOrigin, accountUserId: 'user-a' });
+    saveAgyModelPreference('gemini-helium-high', 'deck_alpha_brain', { externalRelayOrigin: appOrigin, accountUserId: 'user-a' });
+    const consoleAuth = {
+      userId: 'user-a',
+      serverId: 'srv-1',
+      projectName: 'proj',
+      coordinatorSessionName: 'deck_proj_brain',
+      relayOrigin: appOrigin,
+    };
+    writeSupervisionTaskConsoleCache(consoleAuth, {
+      ...createSupervisionTaskConsoleState({ projectName: 'proj', coordinatorSessionName: 'deck_proj_brain' }),
+      hasAuthoritativeSnapshot: true,
+    });
+    writeCachedTransportModels('sess-1\0codex-sdk\0', 'codex-sdk', {
+      models: [{ id: 'custom-cold-model' }],
+      isAuthenticated: true,
+    });
+    const sessionStorageCountBefore = sessionStorage.length;
+    expect(sessionStorageCountBefore).toBeGreaterThan(0);
+    await persistPendingUploadFile({
+      clientUploadId: 'upl-cold-a',
+      serverId: 'srv-1',
+      sessionName: 'deck_alpha_brain',
+      composerKey: 'composer:srv-1:session:deck_alpha_brain',
+      accountUserId: 'user-a',
+      file: makeFile('cold-start-bytes', 'cold.bin', 'application/octet-stream'),
+    });
+
+    // Touch read paths while unauthenticated so cleanups are guaranteed registered before transitions.
+    expect(readServerSession('srv-1')).toBe('deck_alpha_brain');
+    expect(readCachedServerSessions('srv-bare-legacy')).toHaveLength(1);
+
+    // Step 1: Native initial configureApi(url) while userId is still null.
+    configure(appOrigin);
+    expect(localStorage.getItem('rcc_session_srv-1')).toBe('deck_alpha_brain');
+    expect(localStorage.getItem('rcc_shared_session_srv-shared')).toBe('deck_shared_saved');
+    expect(sessionStorage.length).toBe(sessionStorageCountBefore);
+
+    // Step 2: Cold-start hydration (null -> user-a).
+    configureExpectedUserId('user-a');
+
+    // Every persistent store & legacy fallback read remains intact for user-a.
+    expect(readServerSession('srv-1')).toBe('deck_alpha_brain');
+    expect(readServerSession('a/b')).toBe('deck_legacy_slash');
+    expect(readSharedServerSession('srv-shared')).toBe('deck_shared_saved');
+    expect(readCachedServerSessions('srv-prehydrate')).toHaveLength(1);
+    expect(readCachedServerSessions('srv-bare-legacy')).toHaveLength(1);
+    expect(readCachedServerSessions('srv-scoped')).toHaveLength(1);
+    // Explicit foreign scope must NEVER fall back to unauth or bare legacy buckets.
+    expect(readCachedServerSessions('srv-prehydrate', undefined, { externalRelayOrigin: 'https://other.im.codes' })).toEqual([]);
+    expect(readCachedServerSessions('srv-bare-legacy', undefined, { accountUserId: 'user-b' })).toEqual([]);
+    expect(getRepoPageCache(repoKey)).not.toBeNull();
+    expect(getSessionCost('deck_alpha_brain', { serverId: 'srv-1' })).toBeCloseTo(2.5);
+    expect(loadCodexModelPreference('deck_alpha_brain')).toBe('gpt-6.2-sol');
+    expect(loadAgyModelPreference('deck_alpha_brain')).toBe('gemini-helium-high');
+    expect(readSupervisionTaskConsoleCache(consoleAuth)).not.toBeNull();
+    expect(sessionStorage.length).toBe(sessionStorageCountBefore);
+    expect(await listPendingUploadsForKey('composer:srv-1:session:deck_alpha_brain', 'srv-1')).toHaveLength(1);
+
+    // Step 3: Real logout (user-a -> null) followed by cold start as user-b leaves ZERO user-a data.
+    configureExpectedUserId(null);
+    expect(localStorage.getItem('rcc_session_srv-1')).toBeNull();
+    expect(localStorage.getItem('rcc_session_a/b')).toBeNull();
+    expect(localStorage.getItem('rcc_shared_session_srv-shared')).toBeNull();
+    expect(localStorage.getItem(SESSION_LIST_CACHE_STORAGE_KEY)).toBeNull();
+    expect(sessionStorage.length).toBe(0);
+
+    configureExpectedUserId('user-b');
+    expect(readServerSession('srv-1')).toBeNull();
+    expect(readServerSession('a/b')).toBeNull();
+    expect(readSharedServerSession('srv-shared')).toBeNull();
+    expect(readCachedServerSessions('srv-prehydrate')).toEqual([]);
+    expect(readCachedServerSessions('srv-bare-legacy')).toEqual([]);
+    expect(readCachedServerSessions('srv-scoped')).toEqual([]);
+    expect(getRepoPageCache(repoKey)).toBeNull();
+    expect(getSessionCost('deck_alpha_brain', { serverId: 'srv-1' })).toBe(0);
+    expect(loadCodexModelPreference('deck_alpha_brain')).toBeNull();
+    expect(loadAgyModelPreference('deck_alpha_brain')).toBeNull();
+    expect(readSupervisionTaskConsoleCache(consoleAuth)).toBeNull();
+    expect(await listPendingUploadsForKey('composer:srv-1:session:deck_alpha_brain', 'srv-1')).toEqual([]);
+
+    // Step 4: Signed-in primary origin switch (https://app.im.codes -> https://other.im.codes while user-b) purges everything.
+    localStorage.setItem('rcc_session_srv-b', 'deck_b_brain');
+    writeCachedServerSessions('srv-b', [sampleSession]);
+    recordCost('deck_b_brain', 1.0, { serverId: 'srv-b' });
+    configure('https://other.im.codes');
+    expect(localStorage.getItem('rcc_session_srv-b')).toBeNull();
+    expect(localStorage.getItem(SESSION_LIST_CACHE_STORAGE_KEY)).toBeNull();
+    expect(getSessionCost('deck_b_brain', { serverId: 'srv-b', externalRelayOrigin: appOrigin, accountUserId: 'user-b' })).toBe(0);
   });
 });

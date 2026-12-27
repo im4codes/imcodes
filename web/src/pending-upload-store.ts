@@ -85,7 +85,7 @@ function ensureAuthCleanup(): void {
   authCleanupRegistered = true;
   registerAuthScopedCleanup(() => {
     void clearAllPendingUploads();
-  });
+  }, { scope: 'storage' });
 }
 
 function addInFlightPersist(clientUploadId: string): void {

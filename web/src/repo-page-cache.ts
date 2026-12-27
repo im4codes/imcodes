@@ -62,7 +62,7 @@ let authCleanupRegistered = false;
 function ensureAuthCleanup(): void {
   if (authCleanupRegistered) return;
   authCleanupRegistered = true;
-  registerAuthScopedCleanup(clearRepoPageCache);
+  registerAuthScopedCleanup(clearRepoPageCache, { scope: 'storage' });
 }
 
 function readStorage(): Storage | null {
