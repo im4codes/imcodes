@@ -518,8 +518,12 @@ std::vector<DisplayInfo> EnumerateDisplays() {
 
 std::string DisplaySourceKey(const DisplayInfo& display) {
   if (display.external_source) {
-    return std::string(kExternalDisplaySourceKeyPrefix) +
-           display.external_source_id;
+    std::ostringstream key;
+    key << kExternalDisplaySourceKeyPrefix << display.external_source_id
+        << ':' << display.external_pid << ':' << display.width << 'x'
+        << display.height << ':'
+        << (display.external_use_keyed_mutex ? 1 : 0);
+    return key.str();
   }
   std::ostringstream key;
   key << display.id << ':' << display.desktop_rect.left << ':'
@@ -894,10 +898,12 @@ void DxgiDesktopSource::ExternalCaptureLoop() {
   Microsoft::WRL::ComPtr<ID3D11Texture2D> shared_texture;
   Microsoft::WRL::ComPtr<IDXGIKeyedMutex> keyed_mutex;
   HANDLE frame_event = nullptr;
+  bool needs_initial_frame = false;
   auto next_retry = std::chrono::steady_clock::now();
   auto next_pid_check = next_retry;
 
   auto reset_external = [&]() {
+    needs_initial_frame = false;
     keyed_mutex.Reset();
     shared_texture.Reset();
     device1.Reset();
@@ -1009,13 +1015,21 @@ void DxgiDesktopSource::ExternalCaptureLoop() {
         sleep_with_stop(25);
         continue;
       }
+      // Grab the initial frame immediately after opening a new shared texture
+      // so static external displays do not stall waiting for frame_event.
+      needs_initial_frame = true;
     }
 
     const int target_fps =
         std::clamp(target_fps_.load(std::memory_order_relaxed), 5, 240);
     const DWORD wait_ms =
         static_cast<DWORD>(std::clamp(1000 / target_fps, 4, 200));
-    if (frame_event) {
+    if (needs_initial_frame) {
+      if (external_stop_event_ &&
+          WaitForSingleObject(external_stop_event_, 0) == WAIT_OBJECT_0) {
+        break;
+      }
+    } else if (frame_event) {
       DWORD wait_result = WAIT_TIMEOUT;
       if (external_stop_event_) {
         HANDLE wait_handles[2] = {external_stop_event_, frame_event};
@@ -1061,6 +1075,7 @@ void DxgiDesktopSource::ExternalCaptureLoop() {
     if (local_pool->IsSaturatedForDevice(local_device.Get())) {
       last_capture_saturated_ = true;
       ++dropped_frames_;
+      if (needs_initial_frame) sleep_with_stop(wait_ms);
       continue;
     }
 
@@ -1080,6 +1095,9 @@ void DxgiDesktopSource::ExternalCaptureLoop() {
       const HRESULT lock_hr =
           keyed_mutex->AcquireSync(0, kExternalDisplayKeyedMutexTimeoutMs);
       if (lock_hr == WAIT_TIMEOUT) {
+        // Keep retrying at frame cadence before the first frame succeeds so
+        // static screens recover without busy-spinning or blocking forever.
+        if (needs_initial_frame) sleep_with_stop(wait_ms);
         continue;
       }
       if (lock_hr == WAIT_ABANDONED || FAILED(lock_hr)) {
@@ -1109,6 +1127,7 @@ void DxgiDesktopSource::ExternalCaptureLoop() {
         local_pool->Acquire(local_device.Get(), desc.Width, desc.Height);
     if (!acquired_slot.texture) {
       ++dropped_frames_;
+      if (needs_initial_frame) sleep_with_stop(wait_ms);
       continue;
     }
     local_context->CopyResource(acquired_slot.texture.Get(),
@@ -1137,9 +1156,11 @@ void DxgiDesktopSource::ExternalCaptureLoop() {
                               acquired_slot.generation);
       if (!cpu_i420) {
         ++dropped_frames_;
+        if (needs_initial_frame) sleep_with_stop(wait_ms);
         continue;
       }
       StoreAndBroadcastFrame(cpu_i420);
+      needs_initial_frame = false;
       continue;
     }
 
@@ -1150,9 +1171,11 @@ void DxgiDesktopSource::ExternalCaptureLoop() {
         acquired_slot.slot_index, acquired_slot.generation);
     if (!native_buffer) {
       ++dropped_frames_;
+      if (needs_initial_frame) sleep_with_stop(wait_ms);
       continue;
     }
     StoreAndBroadcastFrame(native_buffer);
+    needs_initial_frame = false;
     ++native_dxgi_frames_;
   }
 

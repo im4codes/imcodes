@@ -1257,7 +1257,24 @@ TEST(DxgiDesktopSourceTest, ExternalDisplayKeyAndPrivacyShieldEnforcedAtBroadcas
   display.external_source = true;
   display.external_source_id = "panel_1";
   display.external_pid = static_cast<uint32_t>(GetCurrentProcessId());
-  EXPECT_EQ(DisplaySourceKey(display), "ext:panel_1");
+  display.external_use_keyed_mutex = true;
+  const std::string base_key = DisplaySourceKey(display);
+  EXPECT_EQ(base_key,
+            "ext:panel_1:" + std::to_string(display.external_pid) +
+                ":640x480:1");
+
+  DisplayInfo restarted = display;
+  restarted.external_pid += 1;
+  EXPECT_NE(DisplaySourceKey(restarted), base_key);
+
+  DisplayInfo resized = display;
+  resized.width = 1280;
+  resized.height = 720;
+  EXPECT_NE(DisplaySourceKey(resized), base_key);
+
+  DisplayInfo no_mutex = display;
+  no_mutex.external_use_keyed_mutex = false;
+  EXPECT_NE(DisplaySourceKey(no_mutex), base_key);
 
   auto source = DxgiDesktopSource::Create(display);
   HoldingFrameSink sink;

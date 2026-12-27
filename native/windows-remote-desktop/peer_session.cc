@@ -1549,7 +1549,7 @@ bool PeerSession::RefreshDisplays(std::vector<DisplayInfo> displays) {
   // as a hard fail here would short-circuit that grace window and surface a
   // premature `media_unavailable` to the caller.
   if (displays.empty()) return true;
-  if (SameTopology(displays_, displays)) return true;
+  if (source_ && SameTopology(displays_, displays)) return true;
   const std::string previous_id =
       source_ ? std::string(source_->display_id())
               : displays_[selected_display_].id;
@@ -1600,25 +1600,56 @@ bool PeerSession::RefreshDisplays(std::vector<DisplayInfo> displays) {
     // Dropping it first turns a transient display change into a terminal
     // media_unavailable for the whole remote-control session.
     if (!video_sender) return true;
-    auto next_source = capture_adapter_->Acquire(ToCommonDisplayTopology(
-        *selected, CommonIdentity().daemon_generation));
-    if (!next_source) return true;
-    if (!next_source->Start()) return true;
+    bool released_stale_external = false;
+    const auto remember_released_target = [&]() {
+      if (released_stale_external) {
+        selected_display_ = selected_index;
+        displays_ = std::move(displays);
+        selection_required_ = true;
+      }
+      return true;
+    };
+    const std::string expected_key = DisplaySourceKey(*selected);
+    bool identity_mismatch = false;
+    const auto acquire_matching =
+        [&]() -> std::unique_ptr<common::NativeVideoSourceLease> {
+      auto candidate = capture_adapter_->Acquire(ToCommonDisplayTopology(
+          *selected, CommonIdentity().daemon_generation));
+      if (candidate && candidate->source_identity() != expected_key) {
+        identity_mismatch = true;
+        return nullptr;
+      }
+      return candidate;
+    };
+    auto next_source = acquire_matching();
+    if (!next_source && !identity_mismatch && source_ &&
+        selected->external_source && source_->display_id() == selected->id) {
+      // At the 4-source capture cap, Acquire-before-Release rejects a new
+      // PID/geometry key for this same external display. Release the stale
+      // source first to free its slot, then retry once.
+      source_.reset();
+      released_stale_external = true;
+      next_source = acquire_matching();
+    }
+    if (!next_source) return remember_released_target();
+    if (!next_source->Start()) return remember_released_target();
     webrtc::scoped_refptr<webrtc::VideoTrackSourceInterface>
         next_native_source(next_source->source());
-    if (!next_native_source) return true;
+    if (!next_native_source) return remember_released_target();
     auto next_track = factory_->CreateVideoTrack(next_native_source,
                                                  "imcodes-remote-desktop");
-    if (!next_track) return true;
+    if (!next_track) return remember_released_target();
     const bool replaced = video_sender->SetTrack(next_track.get()) &&
                           video_sender->GenerateKeyFrame({}).ok();
     if (!replaced) {
-      return true;
+      return remember_released_target();
     }
     auto previous_source = std::move(source_);
     source_ = std::move(next_source);
     track_ = std::move(next_track);
     previous_source.reset();
+    // Re-emit the cached first frame if capture produced it before SetTrack.
+    source_->RequestImmediateFrame();
     ResetMediaProgressWatchdog();
   }
   selected_display_ = static_cast<size_t>(selected - displays.begin());
@@ -2781,9 +2812,10 @@ bool PeerSession::SelectDisplay(const std::string& id) {
   ReleaseInput();
   const bool previous_layout_acknowledged = layout_acknowledged_;
   layout_acknowledged_ = false;
+  const std::string expected_key = DisplaySourceKey(*found);
   auto next_source = capture_adapter_->Acquire(ToCommonDisplayTopology(
       *found, CommonIdentity().daemon_generation));
-  if (!next_source) {
+  if (!next_source || next_source->source_identity() != expected_key) {
     layout_acknowledged_ = previous_layout_acknowledged;
     SendTopology();
     SendQuality();
@@ -2829,6 +2861,7 @@ bool PeerSession::SelectDisplay(const std::string& id) {
   track_ = std::move(next_track);
   ResetMediaProgressWatchdog();
   previous_source.reset();
+  source_->RequestImmediateFrame();
   ++layout_revision_;
   if (!RefreshCommonTopology()) return false;
   last_sequence_by_channel_.clear();
@@ -3052,13 +3085,13 @@ std::string PeerSession::InputControllerId(const std::string& channel) const {
 }
 
 bool PeerSession::ReleaseInput() {
-  if (active_external_input_target_.has_value()) {
-    if (external_input_) {
+  if (external_input_) {
+    if (active_external_input_target_.has_value()) {
       external_input_->SendReleaseAll(*active_external_input_target_);
-      external_input_->Disconnect();
     }
-    active_external_input_target_.reset();
+    external_input_->Disconnect();
   }
+  active_external_input_target_.reset();
   bool released = input_->ReleaseOwner(authority_.session_id);
   released = input_->ReleaseOwner(authority_.session_id + ":clipboard") &&
              released;

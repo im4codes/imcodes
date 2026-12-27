@@ -261,6 +261,101 @@ class PeerSessionTestAccessor {
   static bool StallHwFallbackAttempted(const PeerSession& session) {
     return session.stall_hw_fallback_attempted_for_episode_;
   }
+
+  static std::shared_ptr<PeerSession> CreateWithCaptureForTest(
+      webrtc::scoped_refptr<webrtc::PeerConnectionFactoryInterface> factory,
+      std::vector<DisplayInfo> displays,
+      AcquireSource acquire_source,
+      ReleaseSource release_source,
+      InputArbiter* input,
+      std::function<common::TransportTime()> now_clock,
+      std::vector<Json::Value>* sent_control_frames) {
+    Authority authority;
+    authority.request_id = "req-ext-recovery";
+    authority.session_id = "session-ext-recovery";
+    authority.capability = "0123456789abcdef0123456789abcdef0123456789a";
+    authority.mode = kControlMode;
+    authority.input_epoch = 1;
+    authority.daemon_generation = 1;
+    authority.route_generation = 1;
+    authority.expires_at_ms = 60'000;
+    authority.lease_expires_at_ms = 30'000;
+
+    auto session = PeerSession::Create(
+        std::move(authority),
+        std::move(factory),
+        std::move(displays),
+        std::move(acquire_source),
+        std::move(release_source),
+        input,
+        []() -> DWORD { return 1; },
+        [](DWORD) -> std::optional<std::u16string> { return std::nullopt; },
+        {},
+        /*signaling_thread=*/nullptr,
+        [](const Json::Value&) {},
+        {},
+        WindowsDefaultTransportLimits());
+    session->now_clock_ = std::move(now_clock);
+    session->bypass_webrtc_for_testing_ = true;
+    session->emit_transport_terminal_ = true;
+    session->send_control_override_ =
+        [sent_control_frames](const std::string& raw) {
+          Json::Value parsed;
+          if (!ParseJson(raw, &parsed)) return false;
+          sent_control_frames->push_back(std::move(parsed));
+          return true;
+        };
+    const common::TransportTime start_time = session->NowTransportTime();
+    EXPECT_TRUE(session->transport_core_.Start(
+        session->CommonAuthority(session->authority_), start_time));
+    EXPECT_TRUE(session->transport_core_.SetRemoteDescriptionReady(
+        session->CallbackStamp()));
+    EXPECT_TRUE(session->transport_core_.SetLocalIceEmissionReady(
+        session->CallbackStamp()));
+    EXPECT_TRUE(session->transport_core_.OnPeerConnectionState(
+        session->CallbackStamp(), common::PeerConnectionState::kConnected,
+        start_time));
+    for (const auto channel : {common::DataChannelKind::kControl,
+                               common::DataChannelKind::kKeyboard,
+                               common::DataChannelKind::kPointer}) {
+      EXPECT_TRUE(session->transport_core_.OnDataChannelState(
+          session->CallbackStamp(), channel, common::DataChannelState::kOpen));
+    }
+    session->layout_acknowledged_ = true;
+    return session;
+  }
+
+  static bool SelectionRequired(const PeerSession& session) {
+    return session.selection_required_;
+  }
+
+  static int LayoutRevision(const PeerSession& session) {
+    return session.layout_revision_;
+  }
+
+  static size_t SelectedDisplayIndex(const PeerSession& session) {
+    return session.selected_display_;
+  }
+
+  static std::string CurrentSourceIdentity(const PeerSession& session) {
+    return session.source_ ? std::string(session.source_->source_identity())
+                           : std::string{};
+  }
+
+  static ExternalDisplayTarget ActiveExternalTarget(
+      const PeerSession& session) {
+    return session.ActiveExternalTarget();
+  }
+
+  static void SetExternalInputTargetForTest(
+      PeerSession& session,
+      std::optional<ExternalDisplayTarget> target) {
+    session.active_external_input_target_ = std::move(target);
+  }
+
+  static bool HasActiveExternalInputTarget(const PeerSession& session) {
+    return session.active_external_input_target_.has_value();
+  }
 };
 
 namespace {
@@ -2548,6 +2643,242 @@ TEST(PeerSessionTest, ExternalDisplayRoutesInputOverPipeWithoutSendInputAndRelea
   EXPECT_EQ(p["code"].asString(), "KeyA");
   ASSERT_TRUE(ParseJson(received_lines[2], &p));
   EXPECT_EQ(p["type"].asString(), "release_all");
+}
+
+TEST(PeerSessionTest, ExternalDisplayAutoRecoversOnPidRestartResizeSlotCapAndRespectsManualSwitch) {
+  webrtc::WinsockInitializer winsock;
+  ASSERT_EQ(winsock.error(), 0);
+  webrtc::InitializeSSL();
+  auto network_thread = webrtc::Thread::CreateWithSocketServer();
+  auto worker_thread = webrtc::Thread::Create();
+  auto signaling_thread = webrtc::Thread::Create();
+  ASSERT_TRUE(network_thread->Start());
+  ASSERT_TRUE(worker_thread->Start());
+  ASSERT_TRUE(signaling_thread->Start());
+
+  auto buffer = std::make_shared<AudioLoopbackBuffer>();
+  auto adm = webrtc::make_ref_counted<LoopbackAudioDeviceModule>(buffer);
+  webrtc::PeerConnectionFactoryDependencies deps;
+  deps.network_thread = network_thread.get();
+  deps.worker_thread = worker_thread.get();
+  deps.signaling_thread = signaling_thread.get();
+  deps.env = webrtc::CreateTestEnvironment();
+  deps.adm = adm;
+  deps.audio_encoder_factory = webrtc::CreateBuiltinAudioEncoderFactory();
+  deps.audio_decoder_factory = webrtc::CreateBuiltinAudioDecoderFactory();
+  deps.video_encoder_factory = std::make_unique<MfH264EncoderFactory>("test");
+  deps.video_decoder_factory = webrtc::CreateBuiltinVideoDecoderFactory();
+  webrtc::EnableMedia(deps);
+  auto factory = webrtc::CreateModularPeerConnectionFactory(std::move(deps));
+  ASSERT_NE(factory, nullptr);
+
+  struct DummyPcObserver : public webrtc::PeerConnectionObserver {
+    void OnSignalingChange(
+        webrtc::PeerConnectionInterface::SignalingState) override {}
+    void OnDataChannel(
+        webrtc::scoped_refptr<webrtc::DataChannelInterface>) override {}
+    void OnIceGatheringChange(
+        webrtc::PeerConnectionInterface::IceGatheringState) override {}
+    void OnIceCandidate(const webrtc::IceCandidate*) override {}
+  };
+
+  auto make_primary = []() {
+    DisplayInfo d;
+    d.id = "display-primary";
+    d.label = "Primary";
+    d.primary = true;
+    d.available = true;
+    d.width = 1920;
+    d.height = 1080;
+    d.desktop_rect = {0, 0, 1920, 1080};
+    d.dpi_scale = 1.0;
+    return d;
+  };
+  auto make_ext = [](uint32_t pid, int width, int height) {
+    DisplayInfo d;
+    d.id = "ext_panel_1";
+    d.label = "External Panel";
+    d.primary = false;
+    d.available = true;
+    d.external_source = true;
+    d.external_source_id = "panel_1";
+    d.external_pid = pid;
+    d.external_use_keyed_mutex = true;
+    d.width = width;
+    d.height = height;
+    d.desktop_rect = {0, 0, width, height};
+    d.dpi_scale = 1.0;
+    d.modes = {{width, height}};
+    return d;
+  };
+
+  const DisplayInfo primary = make_primary();
+  const DisplayInfo ext_old = make_ext(1001, 1080, 1920);
+  const DisplayInfo ext_new = make_ext(2002, 1080, 1920);
+  const DisplayInfo ext_resized = make_ext(2002, 1440, 2560);
+
+  std::vector<DisplayInfo> live_displays = {primary, ext_old};
+  std::vector<std::string> acquired_keys;
+  std::vector<std::string> released_keys;
+  bool simulate_slot_cap_once = false;
+  std::optional<DisplayInfo> spoofed_display;
+
+  auto acquire_cb = [&](const common::DisplayTopology& requested)
+      -> webrtc::scoped_refptr<DxgiDesktopSource> {
+    if (simulate_slot_cap_once) {
+      simulate_slot_cap_once = false;
+      return nullptr;
+    }
+    if (spoofed_display.has_value()) {
+      DisplayInfo d = *spoofed_display;
+      spoofed_display.reset();
+      acquired_keys.push_back(DisplaySourceKey(d));
+      return DxgiDesktopSource::Create(d);
+    }
+    for (const auto& d : live_displays) {
+      if (d.id == requested.display_id &&
+          static_cast<uint32_t>(d.width) == requested.encoded_pixels.width &&
+          static_cast<uint32_t>(d.height) == requested.encoded_pixels.height) {
+        acquired_keys.push_back(DisplaySourceKey(d));
+        return DxgiDesktopSource::Create(d);
+      }
+    }
+    return nullptr;
+  };
+  auto release_cb = [&](const DisplayInfo& d) {
+    released_keys.push_back(DisplaySourceKey(d));
+  };
+
+  {
+    DummyPcObserver pc_obs;
+    webrtc::PeerConnectionInterface::RTCConfiguration cfg;
+    cfg.sdp_semantics = webrtc::SdpSemantics::kUnifiedPlan;
+    cfg.bundle_policy =
+        webrtc::PeerConnectionInterface::kBundlePolicyMaxBundle;
+    auto peer = factory->CreatePeerConnectionOrError(
+        cfg, webrtc::PeerConnectionDependencies(&pc_obs));
+    ASSERT_TRUE(peer.ok());
+
+    auto initial_src = DxgiDesktopSource::Create(ext_old);
+    ASSERT_NE(initial_src, nullptr);
+    webrtc::scoped_refptr<webrtc::VideoTrackSourceInterface> initial_track_src(
+        initial_src.get());
+    auto initial_track =
+        factory->CreateVideoTrack(initial_track_src, "imcodes-remote-desktop");
+    ASSERT_TRUE(peer.value()->AddTrack(initial_track, {"imcodes-remote-desktop"}).ok());
+
+    InputArbiter input([](UINT count, LPINPUT, int) { return count; },
+                       []() { return true; });
+    int64_t clock_ms = 10'000;
+    std::vector<Json::Value> sent_frames;
+    auto session = PeerSessionTestAccessor::CreateWithCaptureForTest(
+        factory, live_displays, acquire_cb, release_cb, &input,
+        [&clock_ms]() { return common::TransportTime{clock_ms, clock_ms}; },
+        &sent_frames);
+    PeerSessionTestAccessor::AttachPeerForTest(*session, peer.value());
+    WindowsDxgiCaptureTrackAdapter initial_adapter(acquire_cb, release_cb);
+    auto initial_lease =
+        initial_adapter.Acquire(ToCommonDisplayTopology(ext_old, 1));
+    ASSERT_NE(initial_lease, nullptr);
+    PeerSessionTestAccessor::AttachSourceForTest(*session, std::move(initial_lease));
+    PeerSessionTestAccessor::SetDisplaysForTest(*session, live_displays, 1, true);
+    PeerSessionTestAccessor::SetExternalInputTargetForTest(
+        *session, ExternalDisplayTarget{"panel_1", ext_old.external_pid});
+
+    signaling_thread->BlockingCall([&] {
+      // (a) External display exits -> selection_required_ = true, old input target cleared.
+      live_displays = {primary};
+      ASSERT_TRUE(session->RefreshDisplays(live_displays));
+      EXPECT_TRUE(PeerSessionTestAccessor::SelectionRequired(*session));
+      EXPECT_FALSE(PeerSessionTestAccessor::HasActiveExternalInputTarget(*session));
+
+      // Reappears with NEW PID -> auto-replaces source, clears selection_required_,
+      // bumps layout_revision_, emits topology with selectedDisplayId = ext_panel_1.
+      const int rev_before_return = PeerSessionTestAccessor::LayoutRevision(*session);
+      sent_frames.clear();
+      live_displays = {primary, ext_new};
+      ASSERT_TRUE(session->RefreshDisplays(live_displays));
+      EXPECT_FALSE(PeerSessionTestAccessor::SelectionRequired(*session));
+      EXPECT_EQ(PeerSessionTestAccessor::SelectedDisplayIndex(*session), 1u);
+      EXPECT_EQ(PeerSessionTestAccessor::LayoutRevision(*session),
+                rev_before_return + 1);
+      EXPECT_EQ(PeerSessionTestAccessor::CurrentSourceIdentity(*session),
+                DisplaySourceKey(ext_new));
+      const ExternalDisplayTarget new_input_target =
+          PeerSessionTestAccessor::ActiveExternalTarget(*session);
+      EXPECT_EQ(new_input_target.source_id, "panel_1");
+      EXPECT_EQ(new_input_target.expected_pid, 2002u);
+      EXPECT_NE(std::find(released_keys.begin(), released_keys.end(),
+                          DisplaySourceKey(ext_old)),
+                released_keys.end());
+      EXPECT_TRUE(std::any_of(
+          sent_frames.begin(), sent_frames.end(), [](const Json::Value& f) {
+            return f["type"].asString() == kTopologyType &&
+                   f["selectedDisplayId"].asString() == "ext_panel_1";
+          }));
+
+      // (b) Direct PID restart in a single RefreshDisplays call.
+      const DisplayInfo ext_pid3 = make_ext(3003, 1080, 1920);
+      live_displays = {primary, ext_pid3};
+      ASSERT_TRUE(session->RefreshDisplays(live_displays));
+      EXPECT_EQ(PeerSessionTestAccessor::CurrentSourceIdentity(*session),
+                DisplaySourceKey(ext_pid3));
+      EXPECT_NE(std::find(released_keys.begin(), released_keys.end(),
+                          DisplaySourceKey(ext_new)),
+                released_keys.end());
+
+      // (c) Same-PID resize in a single RefreshDisplays call.
+      const DisplayInfo ext_pid3_big = make_ext(3003, 1440, 2560);
+      live_displays = {primary, ext_pid3_big};
+      ASSERT_TRUE(session->RefreshDisplays(live_displays));
+      EXPECT_EQ(PeerSessionTestAccessor::CurrentSourceIdentity(*session),
+                DisplaySourceKey(ext_pid3_big));
+      EXPECT_NE(std::find(released_keys.begin(), released_keys.end(),
+                          DisplaySourceKey(ext_pid3)),
+                released_keys.end());
+
+      // (d) Slot-cap 4 fallback: first Acquire returns nullptr, old source is
+      // released first, retry Acquire succeeds.
+      const DisplayInfo ext_pid4 = make_ext(4004, 1440, 2560);
+      live_displays = {primary, ext_pid4};
+      simulate_slot_cap_once = true;
+      ASSERT_TRUE(session->RefreshDisplays(live_displays));
+      EXPECT_EQ(PeerSessionTestAccessor::CurrentSourceIdentity(*session),
+                DisplaySourceKey(ext_pid4));
+
+      // (e) Mid-Acquire PID race: mismatched source_identity is rejected cleanly.
+      const DisplayInfo ext_pid5 = make_ext(5005, 1440, 2560);
+      spoofed_display = make_ext(9999, 1440, 2560);
+      live_displays = {primary, ext_pid5};
+      ASSERT_TRUE(session->RefreshDisplays(live_displays));
+      EXPECT_EQ(PeerSessionTestAccessor::CurrentSourceIdentity(*session),
+                DisplaySourceKey(ext_pid4));
+      EXPECT_NE(std::find(released_keys.begin(), released_keys.end(),
+                          DisplaySourceKey(make_ext(9999, 1440, 2560))),
+                released_keys.end());
+
+      // (f) User explicitly selects primary while external is gone -> returning
+      // external display must NOT hijack selection away from primary.
+      live_displays = {primary};
+      ASSERT_TRUE(session->RefreshDisplays(live_displays));
+      EXPECT_TRUE(PeerSessionTestAccessor::SelectionRequired(*session));
+      ASSERT_TRUE(session->SelectDisplay(primary.id));
+      EXPECT_EQ(PeerSessionTestAccessor::SelectedDisplayIndex(*session), 0u);
+      EXPECT_FALSE(PeerSessionTestAccessor::SelectionRequired(*session));
+      live_displays = {primary, ext_resized};
+      ASSERT_TRUE(session->RefreshDisplays(live_displays));
+      EXPECT_EQ(PeerSessionTestAccessor::SelectedDisplayIndex(*session), 0u);
+      EXPECT_EQ(PeerSessionTestAccessor::CurrentSourceIdentity(*session),
+                DisplaySourceKey(primary));
+
+      PeerSessionTestAccessor::DetachPeerForTest(*session);
+    });
+  }
+  factory = nullptr;
+  signaling_thread->Stop();
+  worker_thread->Stop();
+  network_thread->Stop();
+  webrtc::CleanupSSL();
 }
 
 }  // namespace
