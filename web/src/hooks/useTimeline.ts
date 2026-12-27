@@ -1559,9 +1559,11 @@ function flushAndEvictCacheKeyResources(cacheKey: string): void {
       const merged = mergeTimelineEventsForWindow(existing, incoming, retainedTimelineMergeLimit(existing));
       if (merged !== existing && !isCacheKeyIncognito(cacheKey)) {
         const tail = getPersistableTimelineTail(merged);
-        const fingerprint = tail.length > 0 ? computeTimelineSnapshotFingerprint(tail) : null;
-        if (tail.length > 0 && (fingerprint === null || fingerprint !== lastWrittenTimelineSnapshotFingerprints.get(cacheKey))) {
-          pendingTimelineSnapshotTails.set(cacheKey, tail);
+        if (tail.length > 0) {
+          const fingerprint = computeTimelineSnapshotFingerprint(tail);
+          if (fingerprint === null || fingerprint !== lastWrittenTimelineSnapshotFingerprints.get(cacheKey)) {
+            pendingTimelineSnapshotTails.set(cacheKey, tail);
+          }
         }
       }
       persistTimelineEvents(cacheKey, incoming);
@@ -2620,8 +2622,10 @@ function scheduleTimelineSnapshotPersist(cacheKey: string, events: TimelineEvent
   const tail = getPersistableTimelineTail(events);
   const pendingTail = pendingTimelineSnapshotTails.get(cacheKey);
   if (areTimelineSnapshotTailsSame(pendingTail, tail)) return;
-  const fingerprint = computeTimelineSnapshotFingerprint(tail);
-  if (!pendingTail && fingerprint !== null && fingerprint === lastWrittenTimelineSnapshotFingerprints.get(cacheKey)) return;
+  if (!pendingTail) {
+    const fingerprint = computeTimelineSnapshotFingerprint(tail);
+    if (fingerprint !== null && fingerprint === lastWrittenTimelineSnapshotFingerprints.get(cacheKey)) return;
+  }
   pendingTimelineSnapshotTails.set(cacheKey, tail);
   if (pendingTimelineSnapshotTimers.has(cacheKey)) return;
   pendingTimelineSnapshotTimers.set(cacheKey, setTimeout(() => {

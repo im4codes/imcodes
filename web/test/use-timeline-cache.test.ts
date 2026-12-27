@@ -7611,6 +7611,62 @@ describe('useTimeline window-isolated cache bounds', () => {
         __setTimelineCacheForTests(cacheKey, [{ ...base, type: { nested: 'weird' } } as unknown as TimelineEvent]);
         await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
         __flushTimelineSnapshotsBeforeFreezeForTests();
+
+        // 7) Short-circuit hot-path guard: when a pendingTail is already queued during the
+        // 750ms debounce window and only the last event changes, scheduleTimelineSnapshotPersist
+        // must NOT call computeTimelineSnapshotFingerprint over the shared prefix payload.
+        let nestedPrefixReads = 0;
+        const prefixPayload: Record<string, unknown> = { text: 'prefix-body' };
+        Object.defineProperty(prefixPayload, 'nestedDetail', {
+          enumerable: true,
+          get() {
+            nestedPrefixReads += 1;
+            return { k: 'v' };
+          },
+        });
+        const prefixEvent = {
+          eventId: 'sc-prefix-1',
+          sessionId,
+          ts: 3000,
+          epoch: 1,
+          seq: 10,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'assistant.text',
+          payload: prefixPayload,
+        } as unknown as TimelineEvent;
+        const tailV1 = {
+          eventId: 'sc-tail',
+          sessionId,
+          ts: 3100,
+          epoch: 1,
+          seq: 11,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'assistant.text',
+          payload: { text: 'tail-v1' },
+        } as unknown as TimelineEvent;
+        const tailV2 = {
+          ...tailV1,
+          ts: 3200,
+          payload: { text: 'tail-v2-latest' },
+        } as unknown as TimelineEvent;
+
+        // First call has no pendingTail -> fingerprints once (reads nestedDetail once)
+        __setTimelineCacheForTests(cacheKey, [prefixEvent, tailV1]);
+        expect(nestedPrefixReads).toBe(1);
+        nestedPrefixReads = 0;
+
+        // Second call while pendingTail is already armed (only tail changed) ->
+        // areTimelineSnapshotTailsSame short-circuits on identical prefixEvent reference
+        // (never enters deepSnapshotEqual) and MUST NOT run computeTimelineSnapshotFingerprint.
+        __setTimelineCacheForTests(cacheKey, [prefixEvent, tailV2]);
+        expect(nestedPrefixReads).toBe(0);
+
+        // Flush still persists the latest tailV2 content (and hashes once during flush)
+        await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+        __flushTimelineSnapshotsBeforeFreezeForTests();
+        expect(localStorage.getItem(storageKey)).toContain('tail-v2-latest');
       } finally {
         vi.useRealTimers();
       }
