@@ -37,6 +37,7 @@ import { useSharedGitChangesCount } from '../git-status-store.js';
 import type { WsClient } from '../ws-client.js';
 import { doesWsMatchTarget } from '../ws-target-guard.js';
 import { normalizeRelayOrigin } from '../multi-relay.js';
+import { resolveWsCacheAccountUserId } from '../stores/auth-scope.js';
 import { dispatchSessionSend } from '../session-send-transport.js';
 import type { TerminalDiff, SessionInfo } from '../types.js';
 import type { AppliedSessionRestartState } from '@shared/session-restart-contract.js';
@@ -362,10 +363,11 @@ export function SubSessionWindow({
   sub, ws, connected, active, visible = true, taskPairPanelVisitKey, showTaskPairPanel = true, pairTaskTitle = null, pairRole = null, onPendingQuestion, onReconcilePendingQuestions, onAskAnswer, onViewModeChange, idleFlashToken, onDiff, onHistory, onMinimize, onClosePairSplit, onClose, maximized = false, onToggleMaximized, onRestoreBeforeClose, getMaximizeBounds, desktopLayoutCapable = true, onRestart, onRename, onSettings, onShareSession, onErrorToast, onSuccessToast, onViewRepo, onTransportConfigSaved, onSessionSaved, getLatestSession, onSessionSwitchCommit, onOpenCcPresetManager, onLiveSessionStateChange, onPreviewFile, onRevealDirectory, onOpenLocalWebPreview, onCloudDocClick, onRemoteDesktopClick, onCollabJump, zIndex, onFocus, onChatScrollFn, desktopFileBrowserZIndex, onDesktopFileBrowserOpen, onDesktopFileBrowserFocus, onDesktopFileBrowserClose, onInputRef, onPin, sessions, subSessions, serverId, externalRelayOrigin: externalRelayOriginProp, pendingPrefillText, onPendingPrefillApplied, pendingTaskQuote, onPendingTaskQuoteConsumed, pendingVoiceOpenNonce, onPendingVoiceOpenConsumed, onVersionSensitiveAction, detectedModelHint, inP2p, sharedState, accentColor = DEFAULT_SUBSESSION_ACCENT_COLOR, daemonOnline, onOpenRemoteDesktop, remoteDesktopCanSetUp = true, canManageFileShares = true, accountScope, pendingCollapseOverlay, onPendingCollapseConsumed,
 }: Props) {
   recordPerfRender(visible ? 'SubSessionWindow:visible' : 'SubSessionWindow:hidden');
+  const effectiveCostServerId = serverId ?? sub.serverId ?? null;
   const normalizedPropRelayOrigin = externalRelayOriginProp !== undefined
     ? (externalRelayOriginProp ? normalizeRelayOrigin(externalRelayOriginProp) : null)
     : undefined;
-  const matchedWs = ws && doesWsMatchTarget(ws, serverId, normalizedPropRelayOrigin) ? ws : null;
+  const matchedWs = ws && doesWsMatchTarget(ws, effectiveCostServerId ?? undefined, normalizedPropRelayOrigin) ? ws : null;
   const [quickCollabOpenNonce, setQuickCollabOpenNonce] = useState(0);
   const handleOpenQuickCollabManager = useCallback(() => {
     setQuickCollabOpenNonce((n) => n + 1);
@@ -1030,17 +1032,31 @@ export function SubSessionWindow({
   const lastCostEvent = useMemo(() => {
     for (let i = events.length - 1; i >= 0; i--) {
       if (events[i].type === 'usage.update' && events[i].payload.costUsd) {
-        return events[i].payload as { costUsd: number };
+        return {
+          eventId: events[i].eventId,
+          costUsd: (events[i].payload as { costUsd: number }).costUsd,
+        };
       }
     }
     return null;
   }, [events]);
 
-  const effectiveCostServerId = serverId ?? sub.serverId ?? null;
   const resolvedExternalRelayOrigin = normalizedPropRelayOrigin !== undefined
     ? normalizedPropRelayOrigin
     : (matchedWs ? normalizeRelayOrigin(matchedWs.getExternalRelayOrigin?.() ?? null) : null);
-  const resolvedAccountUserId = matchedWs?.getExplicitAccountUserId?.();
+  const costTargetKey = `${resolvedExternalRelayOrigin ?? ''}\0${effectiveCostServerId ?? ''}\0${sub.sessionName}`;
+  const lastMatchedCostAccountRef = useRef<{ targetKey: string; accountUserId: string | undefined }>({
+    targetKey: '',
+    accountUserId: undefined,
+  });
+  const lastRecordedCostKeyRef = useRef<string>('');
+  let resolvedAccountUserId: string | undefined;
+  if (matchedWs) {
+    resolvedAccountUserId = resolveWsCacheAccountUserId(matchedWs);
+    lastMatchedCostAccountRef.current = { targetKey: costTargetKey, accountUserId: resolvedAccountUserId };
+  } else if (!ws && lastMatchedCostAccountRef.current.targetKey === costTargetKey) {
+    resolvedAccountUserId = lastMatchedCostAccountRef.current.accountUserId;
+  }
   const costScope = useMemo<CostTrackerScope>(() => ({
     serverId: effectiveCostServerId,
     externalRelayOrigin: resolvedExternalRelayOrigin,
@@ -1049,10 +1065,13 @@ export function SubSessionWindow({
 
   // Record cost delta to ledger whenever costUsd increases
   useEffect(() => {
-    if (lastCostEvent?.costUsd) {
-      recordCost(sub.sessionName, lastCostEvent.costUsd, costScope);
-    }
-  }, [costScope, lastCostEvent?.costUsd, sub.sessionName]);
+    if (!lastCostEvent?.costUsd) return;
+    if (ws && !matchedWs) return;
+    const dedupeKey = `${costTargetKey}\0${resolvedAccountUserId ?? '__primary__'}\0${lastCostEvent.eventId}\0${lastCostEvent.costUsd}`;
+    if (lastRecordedCostKeyRef.current === dedupeKey) return;
+    lastRecordedCostKeyRef.current = dedupeKey;
+    recordCost(sub.sessionName, lastCostEvent.costUsd, costScope);
+  }, [costScope, costTargetKey, lastCostEvent?.costUsd, lastCostEvent?.eventId, matchedWs, resolvedAccountUserId, sub.sessionName, ws]);
 
   const [vvh, setVvh] = useState(() => window.visualViewport?.height ?? window.innerHeight);
   const [, setUiZoomTick] = useState(0);

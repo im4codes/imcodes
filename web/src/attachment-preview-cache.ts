@@ -51,6 +51,10 @@ function buildPreviewKey(path: string, scope?: AttachmentPreviewScope): string {
   ]);
 }
 
+export function getAttachmentPreviewScopeKey(path: string, scope?: AttachmentPreviewScope): string {
+  return buildPreviewKey(path, scope);
+}
+
 export function isPreviewableImageName(name: string): boolean {
   return IMAGE_NAME_PATTERN.test(name.trim());
 }

@@ -53,6 +53,17 @@ interface LedgerEntry {
   week: string;   // YYYY-WW
   month: string;  // YYYY-MM
   delta: number;
+  serverId?: string;
+}
+
+function normalizeServerId(serverId?: string | null): string {
+  return typeof serverId === 'string' ? serverId.trim() : '';
+}
+
+function matchesLedgerServer(entry: LedgerEntry, scope?: CostTrackerScope): boolean {
+  const targetServerId = normalizeServerId(scope?.serverId);
+  if (!targetServerId) return true;
+  return entry.serverId === targetServerId;
 }
 
 function todayStr(): string {
@@ -107,8 +118,15 @@ export function recordCost(sessionId: string, totalCostUsd: number, scope?: Cost
   try { localStorage.setItem(hwmKey, String(Math.max(totalCostUsd, prev))); } catch { /* ignore */ }
 
   const now = new Date();
+  const normalizedServerId = normalizeServerId(scope?.serverId);
   const entries = loadLedger(scope);
-  entries.push({ date: todayStr(), week: isoWeek(now), month: monthStr(now), delta });
+  entries.push({
+    date: todayStr(),
+    week: isoWeek(now),
+    month: monthStr(now),
+    delta,
+    ...(normalizedServerId ? { serverId: normalizedServerId } : {}),
+  });
   saveLedger(entries, scope);
 }
 
@@ -125,13 +143,17 @@ export function getSessionCost(sessionId: string, scope?: CostTrackerScope): num
 export function getWeeklyCost(scope?: CostTrackerScope): number {
   ensureAuthCleanup();
   const wk = isoWeek(new Date());
-  return loadLedger(scope).filter((e) => e.week === wk).reduce((s, e) => s + e.delta, 0);
+  return loadLedger(scope)
+    .filter((e) => e.week === wk && matchesLedgerServer(e, scope))
+    .reduce((s, e) => s + e.delta, 0);
 }
 
 export function getMonthlyCost(scope?: CostTrackerScope): number {
   ensureAuthCleanup();
   const mk = monthStr(new Date());
-  return loadLedger(scope).filter((e) => e.month === mk).reduce((s, e) => s + e.delta, 0);
+  return loadLedger(scope)
+    .filter((e) => e.month === mk && matchesLedgerServer(e, scope))
+    .reduce((s, e) => s + e.delta, 0);
 }
 
 export function formatCost(usd: number): string {

@@ -86,9 +86,17 @@ import { configure, configureExpectedUserId } from '../../src/api.js';
 import {
   clearAttachmentPreviewCache,
   getAttachmentPreview,
+  getAttachmentPreviewScopeKey,
   rememberAttachmentPreview,
 } from '../../src/attachment-preview-cache.js';
-import { clearCostTracker, getSessionCost, recordCost } from '../../src/cost-tracker.js';
+import {
+  clearCostTracker,
+  getMonthlyCost,
+  getSessionCost,
+  getWeeklyCost,
+  recordCost,
+} from '../../src/cost-tracker.js';
+import { resolveWsCacheAccountUserId } from '../../src/stores/auth-scope.js';
 import { ComposerAttachmentBadge } from '../../src/components/ComposerAttachmentBadge.js';
 import { ChatView } from '../../src/components/ChatView.js';
 import { UsageFooter } from '../../src/components/UsageFooter.js';
@@ -332,8 +340,9 @@ describe('attachment-preview-cache and cost-tracker component scope wiring', () 
         showCost={true}
       />,
     );
-    expect(container.textContent).toContain('$1.25');
+    expect(container.textContent).toContain('$1.25 · wk $1.25 · mo $1.25');
     expect(container.textContent).not.toContain('$4.50');
+    expect(container.textContent).not.toContain('$5.75');
 
     rerender(
       <UsageFooter
@@ -344,8 +353,9 @@ describe('attachment-preview-cache and cost-tracker component scope wiring', () 
         showCost={true}
       />,
     );
-    expect(container.textContent).toContain('$4.50');
+    expect(container.textContent).toContain('$4.50 · wk $4.50 · mo $4.50');
     expect(container.textContent).not.toContain('$1.25');
+    expect(container.textContent).not.toContain('$5.75');
 
     rerender(
       <UsageFooter
@@ -356,7 +366,7 @@ describe('attachment-preview-cache and cost-tracker component scope wiring', () 
         showCost={true}
       />,
     );
-    expect(container.textContent).toContain('$9.90');
+    expect(container.textContent).toContain('$9.90 · wk $9.90 · mo $9.90');
     expect(container.textContent).not.toContain('$1.25');
 
     rerender(
@@ -369,8 +379,373 @@ describe('attachment-preview-cache and cost-tracker component scope wiring', () 
         showCost={true}
       />,
     );
-    expect(container.textContent).toContain('$2.75');
+    expect(container.textContent).toContain('$2.75 · wk $2.75 · mo $2.75');
     expect(container.textContent).not.toContain('$1.25');
+
+    // Legacy entry with no serverId must be excluded from server-scoped weekly/monthly totals,
+    // while unscoped (account-wide) queries keep summing every entry in the account ledger.
+    recordCost('legacy-sess', 3.0);
+    expect(getWeeklyCost({ serverId: 'srv-a', externalRelayOrigin: null })).toBeCloseTo(1.25, 6);
+    expect(getMonthlyCost({ serverId: 'srv-a', externalRelayOrigin: null })).toBeCloseTo(1.25, 6);
+    expect(getWeeklyCost({ serverId: 'srv-b', externalRelayOrigin: null })).toBeCloseTo(4.5, 6);
+    expect(getMonthlyCost({ serverId: 'srv-b', externalRelayOrigin: null })).toBeCloseTo(4.5, 6);
+    expect(getWeeklyCost()).toBeCloseTo(8.75, 6);
+    expect(getMonthlyCost()).toBeCloseTo(8.75, 6);
+  });
+
+  it('resets ComposerAttachmentBadge preview immediately on same-instance relay switch and ignores stale async download URLs', async () => {
+    const sharedPath = '/tmp/uploads/switched.png';
+    const primaryScope = { externalRelayOrigin: null, serverId: 'srv-a', sessionName: 'deck_cd_brain' };
+    const extScope = { externalRelayOrigin: 'https://relay-ext.example', serverId: 'srv-a', sessionName: 'deck_cd_brain' };
+
+    rememberAttachmentPreview(sharedPath, new File(['p'], 'switched.png', { type: 'image/png' }), primaryScope);
+    rememberAttachmentPreview(sharedPath, new File(['e'], 'switched.png', { type: 'image/png' }), extScope);
+    const urlPrimary = getAttachmentPreview(sharedPath, primaryScope)!;
+    const urlExt = getAttachmentPreview(sharedPath, extScope)!;
+    expect(urlPrimary).not.toBe(urlExt);
+
+    // Same component instance & same path switches from primary relay to external relay
+    const badgeView = render(
+      <ComposerAttachmentBadge
+        seq={1}
+        name="switched.png"
+        path={sharedPath}
+        attachmentId="att-p"
+        serverId="srv-a"
+        previewSessionName="deck_cd_brain"
+        externalRelayOrigin={null}
+        removing={false}
+        onRemove={() => {}}
+      />,
+    );
+    fireEvent.click(badgeView.container.querySelector('.attachment-badge-main')!);
+    expect(document.body.querySelector('img')?.getAttribute('src')).toBe(urlPrimary);
+
+    badgeView.rerender(
+      <ComposerAttachmentBadge
+        seq={1}
+        name="switched.png"
+        path={sharedPath}
+        attachmentId="att-e"
+        serverId="srv-a"
+        previewSessionName="deck_cd_brain"
+        externalRelayOrigin="https://relay-ext.example"
+        removing={false}
+        onRemove={() => {}}
+      />,
+    );
+    // Lightbox closes on target switch and reopening shows strictly the external preview
+    expect(document.body.querySelector('img')).toBeNull();
+    fireEvent.click(badgeView.container.querySelector('.attachment-badge-main')!);
+    expect(document.body.querySelector('img')?.getAttribute('src')).toBe(urlExt);
+    badgeView.unmount();
+
+    // Delayed async download URL from primary target MUST NOT overwrite external target after switch
+    let resolveStale!: (url: string) => void;
+    mockBuildAttachmentDownloadUrl.mockImplementationOnce(
+      () => new Promise<string>((resolve) => { resolveStale = resolve; }),
+    );
+    const uncachedPath = '/tmp/uploads/delayed.png';
+    rememberAttachmentPreview(uncachedPath, new File(['ext-only'], 'delayed.png', { type: 'image/png' }), extScope);
+    const delayedExtUrl = getAttachmentPreview(uncachedPath, extScope)!;
+
+    const delayedView = render(
+      <ComposerAttachmentBadge
+        seq={2}
+        name="delayed.png"
+        path={uncachedPath}
+        attachmentId="att-delayed"
+        serverId="srv-a"
+        previewSessionName="deck_cd_brain"
+        externalRelayOrigin={null}
+        removing={false}
+        onRemove={() => {}}
+      />,
+    );
+    await act(async () => {
+      const badge = delayedView.container.querySelector('.attachment-badge')!;
+      const type = 'onpointerenter' in badge ? 'pointerenter' : 'PointerEnter';
+      const ev = new MouseEvent(type, { bubbles: false });
+      Object.defineProperty(ev, 'pointerType', { value: 'mouse' });
+      badge.dispatchEvent(ev);
+      await new Promise((r) => setTimeout(r, 180));
+    });
+    expect(mockBuildAttachmentDownloadUrl).toHaveBeenCalledTimes(1);
+
+    delayedView.rerender(
+      <ComposerAttachmentBadge
+        seq={2}
+        name="delayed.png"
+        path={uncachedPath}
+        attachmentId="att-delayed-ext"
+        serverId="srv-a"
+        previewSessionName="deck_cd_brain"
+        externalRelayOrigin="https://relay-ext.example"
+        removing={false}
+        onRemove={() => {}}
+      />,
+    );
+    await act(async () => {
+      resolveStale('https://stale-primary.example/wrong.png');
+      await Promise.resolve();
+    });
+    fireEvent.click(delayedView.container.querySelector('.attachment-badge-main')!);
+    expect(document.body.querySelector('img')?.getAttribute('src')).toBe(delayedExtUrl);
+    expect(document.body.querySelector('img')?.getAttribute('src')).not.toBe('https://stale-primary.example/wrong.png');
+  });
+
+  it('switches ChatView local image previews on same-instance relay change and issues zero fsReadFile calls for mismatched WS', async () => {
+    const sharedPath = '/tmp/uploads/same-instance.png';
+    rememberAttachmentPreview(sharedPath, new File(['p'], 'same-instance.png', { type: 'image/png' }), {
+      externalRelayOrigin: null,
+      serverId: 'srv-a',
+      sessionName: 'deck_cd_brain',
+    });
+    rememberAttachmentPreview(sharedPath, new File(['e'], 'same-instance.png', { type: 'image/png' }), {
+      externalRelayOrigin: 'https://relay-ext.example',
+      serverId: 'srv-a',
+      sessionName: 'deck_cd_brain',
+    });
+    const urlPrimary = getAttachmentPreview(sharedPath, { externalRelayOrigin: null, serverId: 'srv-a', sessionName: 'deck_cd_brain' })!;
+    const urlExt = getAttachmentPreview(sharedPath, { externalRelayOrigin: 'https://relay-ext.example', serverId: 'srv-a', sessionName: 'deck_cd_brain' })!;
+
+    const msgEvents: TimelineEvent[] = [{
+      eventId: 'ev-switch-1',
+      sessionId: 'deck_cd_brain',
+      ts: 3000,
+      seq: 1,
+      epoch: 1,
+      source: 'daemon',
+      confidence: 'high',
+      type: 'user.message',
+      payload: {
+        text: `#1:(${sharedPath}) Compare`,
+        attachments: [{ id: 'att-sw-1', originalName: 'same-instance.png', mime: 'image/png', size: 123, daemonPath: sharedPath }],
+      },
+    }];
+    const wsPrimary = makeWs('srv-a', null, null);
+    const wsExt = makeWs('srv-a', 'https://relay-ext.example', null);
+
+    const view = render(
+      <ChatView
+        events={msgEvents}
+        loading={false}
+        sessionState="idle"
+        sessionId="deck_cd_brain"
+        serverId="srv-a"
+        externalRelayOrigin={null}
+        ws={wsPrimary}
+      />,
+    );
+    await waitFor(() => {
+      expect(view.container.querySelector('.chat-local-image-preview-img')?.getAttribute('src')).toBe(urlPrimary);
+    });
+
+    // Rerender SAME ChatView instance switching to external relay with matching external WS
+    view.rerender(
+      <ChatView
+        events={msgEvents}
+        loading={false}
+        sessionState="idle"
+        sessionId="deck_cd_brain"
+        serverId="srv-a"
+        externalRelayOrigin="https://relay-ext.example"
+        ws={wsExt}
+      />,
+    );
+    await waitFor(() => {
+      expect(view.container.querySelector('.chat-local-image-preview-img')?.getAttribute('src')).toBe(urlExt);
+    });
+    view.unmount();
+
+    // Uncached path with mismatched wrong-server WS MUST trigger zero fsReadFile calls
+    const uncachedPath = '/tmp/uploads/uncached-wrong-ws.png';
+    const uncachedEvents: TimelineEvent[] = [{
+      eventId: 'ev-wrong-ws-1',
+      sessionId: 'deck_cd_brain',
+      ts: 4000,
+      seq: 1,
+      epoch: 1,
+      source: 'daemon',
+      confidence: 'high',
+      type: 'user.message',
+      payload: {
+        text: `#1:(${uncachedPath}) Inspect`,
+        attachments: [{ id: 'att-w-1', originalName: 'uncached-wrong-ws.png', mime: 'image/png', size: 123, daemonPath: uncachedPath }],
+      },
+    }];
+    const wsWrong = makeWs('srv-b', null, null);
+    const wrongView = render(
+      <ChatView
+        events={uncachedEvents}
+        loading={false}
+        sessionState="idle"
+        sessionId="deck_cd_brain"
+        serverId="srv-a"
+        externalRelayOrigin="https://relay-ext.example"
+        ws={wsWrong}
+      />,
+    );
+    await act(async () => { await Promise.resolve(); });
+    expect(wsWrong.fsReadFile).not.toHaveBeenCalled();
+    expect(Array.from(wrongView.container.querySelectorAll('img')).map((el) => el.getAttribute('src'))).not.toContain(urlPrimary);
+    wrongView.unmount();
+
+    // Sanity positive path: matching external WS DOES call fsReadFile for the uncached path
+    const wsExtUncached = makeWs('srv-a', 'https://relay-ext.example', null);
+    render(
+      <ChatView
+        events={uncachedEvents}
+        loading={false}
+        sessionState="idle"
+        sessionId="deck_cd_brain"
+        serverId="srv-a"
+        externalRelayOrigin="https://relay-ext.example"
+        ws={wsExtUncached}
+      />,
+    );
+    await waitFor(() => {
+      expect(wsExtUncached.fsReadFile).toHaveBeenCalled();
+    });
+  });
+
+  it('normalizes primary explicitAccountUserId null with absent WS, preserves companion account on disconnect, and rejects wrong WS when only sub.serverId is set', async () => {
+    const wsPrimaryNull = makeWs('srv-a', null, null);
+    expect(resolveWsCacheAccountUserId(wsPrimaryNull)).toBeUndefined();
+    expect(resolveWsCacheAccountUserId(null)).toBeUndefined();
+
+    const sharedPath = '/tmp/uploads/primary-reconnect.png';
+    const keyWithNullWs = getAttachmentPreviewScopeKey(sharedPath, {
+      externalRelayOrigin: null,
+      accountUserId: resolveWsCacheAccountUserId(wsPrimaryNull),
+      serverId: 'srv-a',
+      sessionName: 'deck_cd_brain',
+    });
+    const keyWithoutWs = getAttachmentPreviewScopeKey(sharedPath, {
+      externalRelayOrigin: null,
+      accountUserId: resolveWsCacheAccountUserId(null),
+      serverId: 'srv-a',
+      sessionName: 'deck_cd_brain',
+    });
+    expect(keyWithNullWs).toBe(keyWithoutWs);
+
+    // SessionPane primary null -> disconnected -> reconnected null must record cost ONCE
+    const baseSession: SessionInfo = {
+      name: 'deck_cd_brain',
+      project: 'cd',
+      role: 'brain',
+      agentType: 'claude-code',
+      state: 'idle',
+    };
+    mockTimelineEvents.set('primary|srv-a|deck_cd_brain', [makeCostEvent('c-primary-1', 1.5)]);
+    const paneBaseProps = {
+      serverId: 'srv-a',
+      externalRelayOrigin: null as string | null,
+      session: baseSession,
+      sessions: [baseSession],
+      subSessions: [],
+      connected: true,
+      isActive: true,
+      viewMode: 'chat' as const,
+      quickData: {} as any,
+      onFitFn: () => {},
+      onScrollBottomFn: () => {},
+      onFocusFn: () => {},
+      onChatScrollFn: () => {},
+      onInputRef: () => {},
+      onDiff: () => {},
+      onHistory: () => {},
+      onStopProject: () => {},
+      onRestart: () => {},
+      onRename: () => {},
+      onSettings: () => {},
+    };
+    const pane = render(<SessionPane {...paneBaseProps} ws={wsPrimaryNull} />);
+    await waitFor(() => {
+      expect(getSessionCost('deck_cd_brain', { serverId: 'srv-a', externalRelayOrigin: null })).toBe(1.5);
+      expect(getWeeklyCost({ serverId: 'srv-a', externalRelayOrigin: null })).toBeCloseTo(1.5, 6);
+    });
+    pane.rerender(<SessionPane {...paneBaseProps} ws={null} connected={false} />);
+    await waitFor(() => {
+      expect(getSessionCost('deck_cd_brain', { serverId: 'srv-a', externalRelayOrigin: null })).toBe(1.5);
+      expect(getWeeklyCost({ serverId: 'srv-a', externalRelayOrigin: null })).toBeCloseTo(1.5, 6);
+    });
+    pane.rerender(<SessionPane {...paneBaseProps} ws={makeWs('srv-a', null, null)} connected={true} />);
+    await waitFor(() => {
+      expect(getSessionCost('deck_cd_brain', { serverId: 'srv-a', externalRelayOrigin: null })).toBe(1.5);
+      expect(getWeeklyCost({ serverId: 'srv-a', externalRelayOrigin: null })).toBeCloseTo(1.5, 6);
+      expect(pane.container.textContent).toContain('$1.50 · wk $1.50 · mo $1.50');
+    });
+    pane.unmount();
+
+    // Companion account disconnect retains companion account identity & never leaks into primary
+    clearCostTracker();
+    const wsCompanion = makeWs('srv-a', null, 'user-b');
+    mockTimelineEvents.set('primary|srv-a|deck_cd_brain', [makeCostEvent('c-comp-1', 2.25)]);
+    const compPane = render(<SessionPane {...paneBaseProps} ws={wsCompanion} />);
+    await waitFor(() => {
+      expect(getSessionCost('deck_cd_brain', { serverId: 'srv-a', externalRelayOrigin: null, accountUserId: 'user-b' })).toBe(2.25);
+      expect(getSessionCost('deck_cd_brain', { serverId: 'srv-a', externalRelayOrigin: null })).toBe(0);
+    });
+    compPane.rerender(<SessionPane {...paneBaseProps} ws={null} connected={false} />);
+    await waitFor(() => {
+      expect(compPane.container.textContent).toContain('$2.25 · wk $2.25 · mo $2.25');
+      expect(getWeeklyCost({ serverId: 'srv-a', externalRelayOrigin: null, accountUserId: 'user-b' })).toBeCloseTo(2.25, 6);
+      expect(getSessionCost('deck_cd_brain', { serverId: 'srv-a', externalRelayOrigin: null })).toBe(0);
+    });
+    compPane.unmount();
+
+    // SubSessionWindow with only sub.serverId (serverId prop undefined) & wrong-server WS must skip recordCost
+    clearCostTracker();
+    const sub: SubSession = {
+      id: 'sub-only-serverid',
+      serverId: 'srv-a',
+      sessionName: 'deck_cd_brain',
+      type: 'claude-code',
+      runtimeType: 'process',
+      label: 'Sub A',
+      state: 'idle',
+      createdAt: 1,
+      updatedAt: 1,
+    } as SubSession;
+    // SubSessionWindow calls useTimeline(sub.sessionName, ws, serverId, ...); keep the event
+    // present even when the serverId prop is omitted so the wrong-server WS guard is exercised non-vacuously.
+    mockTimelineEvents.set('primary||deck_cd_brain', [makeCostEvent('c-sub-1', 3.25)]);
+    const subProps = {
+      sub,
+      connected: true,
+      active: true,
+      visible: true,
+      serverId: undefined,
+      externalRelayOrigin: null as string | null,
+      onClose: () => {},
+      onMinimize: () => {},
+      onViewModeChange: () => {},
+      onDiff: () => {},
+      onHistory: () => {},
+      onRestart: () => {},
+      onRename: () => {},
+      onSettings: () => {},
+      onFocus: () => {},
+      onChatScrollFn: () => {},
+      onInputRef: () => {},
+      sessions: [baseSession],
+      subSessions: [sub],
+    };
+    const subView = render(<SubSessionWindow {...subProps} ws={makeWs('srv-b', null, 'user-b')} />);
+    await act(async () => { await Promise.resolve(); });
+    expect(getSessionCost('deck_cd_brain', { serverId: 'srv-a', externalRelayOrigin: null })).toBe(0);
+    expect(getSessionCost('deck_cd_brain', { serverId: 'srv-a', externalRelayOrigin: null, accountUserId: 'user-b' })).toBe(0);
+    expect(getSessionCost('deck_cd_brain', { serverId: 'srv-b', externalRelayOrigin: null, accountUserId: 'user-b' })).toBe(0);
+
+    subView.rerender(<SubSessionWindow {...subProps} ws={makeWs('srv-a', null, null)} />);
+    await waitFor(() => {
+      expect(getSessionCost('deck_cd_brain', { serverId: 'srv-a', externalRelayOrigin: null })).toBe(3.25);
+    });
+    subView.rerender(<SubSessionWindow {...subProps} ws={makeWs('srv-a', null, null)} sub={{ ...sub, state: 'running' }} />);
+    await waitFor(() => {
+      expect(subView.container.textContent).toContain('$3.25 · wk $3.25 · mo $3.25');
+    });
   });
 
   it('records and displays isolated costs in SessionPane and SubSessionWindow even when ws is disconnected on external relay', async () => {

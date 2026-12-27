@@ -122,6 +122,23 @@ export function getCurrentAuthScopeKey(explicitRelayOrigin?: string | null, expl
   return getCurrentAuthScope(explicitRelayOrigin, explicitUserId).scopeKey;
 }
 
+/**
+ * Resolve the explicit `accountUserId` passed into cache/ledger scopes:
+ * - A non-empty string (companion/secondary account) is preserved trimmed.
+ * - `null` (primary WS sentinel) and `undefined` (WS absent/disconnected) both
+ *   return `undefined` so `getCurrentAuthScope` consistently resolves to the
+ *   signed-in primary account (`getCurrentAuthUserId()`).
+ */
+export function resolveWsCacheAccountUserId(
+  matchedWs: { getExplicitAccountUserId?: () => string | null | undefined } | null | undefined,
+): string | undefined {
+  const explicit = matchedWs?.getExplicitAccountUserId?.();
+  if (typeof explicit === 'string' && explicit.trim()) {
+    return explicit.trim();
+  }
+  return undefined;
+}
+
 export function getCurrentAuthEpoch(): number {
   try {
     const fn = (api as { getAuthIdentityEpoch?: () => number }).getAuthIdentityEpoch;

@@ -5,6 +5,7 @@ import { buildAttachmentDownloadUrl } from '../api.js';
 import {
   forgetAttachmentPreview,
   getAttachmentPreview,
+  getAttachmentPreviewScopeKey,
   isPreviewableImageName,
   type AttachmentPreviewScope,
 } from '../attachment-preview-cache.js';
@@ -56,12 +57,16 @@ export function ComposerAttachmentBadge({
     serverId: serverId ?? null,
     sessionName: (previewSessionName ?? sessionName) ?? null,
   };
+  const targetIdentityKey = getAttachmentPreviewScopeKey(path, previewScope);
   // Keep the user-facing name untouched, but use the shared cross-platform
   // basename when deciding whether a restored upload is previewable.
   const storageName = sanitizeUploadFilename(name);
   const isImage = isPreviewableImageName(name) || isPreviewableImageName(storageName) || isPreviewableImageName(path);
   const badgeRef = useRef<HTMLSpanElement | null>(null);
   const hoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const requestEpochRef = useRef(0);
+  const mountedRef = useRef(true);
+  const lastTargetKeyRef = useRef(targetIdentityKey);
   const [src, setSrc] = useState<string | null>(() => (isImage ? getAttachmentPreview(path, previewScope) ?? null : null));
   const [failed, setFailed] = useState(false);
   // The local copy is tried first; when the page cannot show it (a policy that blocks blob: images, a codec the webview lacks)
@@ -73,10 +78,44 @@ export function ComposerAttachmentBadge({
   const [natural, setNatural] = useState<{ src: string; width: number; height: number } | null>(null);
   const [lightbox, setLightbox] = useState(false);
 
+  // Reset per-target preview state immediately when relay/account/server/session/path changes
+  // even if the parent reuses the same component instance.
+  const targetChanged = lastTargetKeyRef.current !== targetIdentityKey;
+  if (targetChanged) {
+    lastTargetKeyRef.current = targetIdentityKey;
+    requestEpochRef.current += 1;
+    remoteTriedRef.current = false;
+  }
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      requestEpochRef.current += 1;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (hoverTimerRef.current) {
+      clearTimeout(hoverTimerRef.current);
+      hoverTimerRef.current = null;
+    }
+    remoteTriedRef.current = false;
+    setSrc(isImage ? getAttachmentPreview(path, previewScope) ?? null : null);
+    setFailed(false);
+    setHover(null);
+    setNatural(null);
+    setLightbox(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [targetIdentityKey, isImage]);
+
+  const effectiveSrc = targetChanged ? (isImage ? getAttachmentPreview(path, previewScope) ?? null : null) : src;
+  const effectiveFailed = targetChanged ? false : failed;
+
   // Resolve a source lazily: the local object URL if we still have one, else
   // the authenticated download URL of the uploaded file.
   const ensureSource = () => {
-    if (!isImage || src || failed) return;
+    if (!isImage || effectiveSrc || effectiveFailed) return;
     const local = getAttachmentPreview(path, previewScope);
     if (local) { setSrc(local); return; }
     loadRemoteSource();
@@ -85,18 +124,27 @@ export function ComposerAttachmentBadge({
   function loadRemoteSource() {
     if (!attachmentId || !serverId || remoteTriedRef.current) { setSrc(null); setFailed(true); return; }
     remoteTriedRef.current = true;
+    const reqEpoch = requestEpochRef.current;
+    const reqKey = targetIdentityKey;
     const request = externalRelayOrigin
       ? buildAttachmentDownloadUrl(serverId, attachmentId, sessionName, { externalRelayOrigin })
       : buildAttachmentDownloadUrl(serverId, attachmentId, sessionName);
     void request
-      .then(setSrc)
-      .catch(() => { setSrc(null); setFailed(true); });
+      .then((nextUrl) => {
+        if (!mountedRef.current || requestEpochRef.current !== reqEpoch || lastTargetKeyRef.current !== reqKey) return;
+        setSrc(nextUrl);
+      })
+      .catch(() => {
+        if (!mountedRef.current || requestEpochRef.current !== reqEpoch || lastTargetKeyRef.current !== reqKey) return;
+        setSrc(null);
+        setFailed(true);
+      });
   }
 
   // The <img> reported an error for the current source.
   const onImageError = () => {
-    if (src && src.startsWith('blob:')) {
-      forgetAttachmentPreview(path, src, previewScope);
+    if (effectiveSrc && effectiveSrc.startsWith('blob:')) {
+      forgetAttachmentPreview(path, effectiveSrc, previewScope);
       setSrc(null);
       loadRemoteSource();
       return;
@@ -181,8 +229,8 @@ export function ComposerAttachmentBadge({
           title={removing ? t('upload.deleting') : t('common.delete')}
         >×</button>
       </span>
-      {hover && isImage && toBody((() => {
-        const known = src && natural && natural.src === src ? natural : null;
+      {hover && isImage && !targetChanged && toBody((() => {
+        const known = effectiveSrc && natural && natural.src === effectiveSrc ? natural : null;
         const box = known
           ? attachmentPreviewSize({
             viewport: hover.viewport,
@@ -200,33 +248,33 @@ export function ComposerAttachmentBadge({
             aria-label={name}
             style={{ left: `${left}px`, bottom: `${hover.bottom}px` }}
           >
-            {src && (
+            {effectiveSrc && (
               // The original picture (never a pre-shrunk copy), decoded off the main thread, shown at the size computed from its own pixels.
               <img
-                src={src}
+                src={effectiveSrc}
                 alt={name}
                 decoding="async"
                 class={box ? undefined : 'is-measuring'}
                 style={box ? { width: `${box.width}px`, height: `${box.height}px` } : undefined}
                 onLoad={(event) => {
                   const img = event.currentTarget as HTMLImageElement;
-                  if (img.naturalWidth > 0 && img.naturalHeight > 0) setNatural({ src, width: img.naturalWidth, height: img.naturalHeight });
+                  if (img.naturalWidth > 0 && img.naturalHeight > 0) setNatural({ src: effectiveSrc, width: img.naturalWidth, height: img.naturalHeight });
                 }}
                 onError={onImageError}
               />
             )}
             {!box && (
               <span class="attachment-hover-preview-state">
-                {failed ? t('upload.preview_unavailable') : t('upload.preview_loading')}
+                {effectiveFailed ? t('upload.preview_unavailable') : t('upload.preview_loading')}
               </span>
             )}
             <span class="attachment-hover-preview-caption">#{seq} {name}</span>
           </div>
         );
       })())}
-      {lightbox && src && (
+      {lightbox && !targetChanged && effectiveSrc && (
         <ImageLightbox
-          src={src}
+          src={effectiveSrc}
           alt={name}
           fileName={name}
           onClose={() => setLightbox(false)}

@@ -239,7 +239,8 @@ import { dispatchSessionSend } from '../session-send-transport.js';
 import { doesWsMatchTarget } from '../ws-target-guard.js';
 import { SHARE_CANCEL_FAILED_EVENT, notifyShareCancelFailure, shareCancelFailureFromHttpError, trackShareCancelCommand } from '../share-cancel-feedback.js';
 import { ComposerAttachmentBadge } from './ComposerAttachmentBadge.js';
-import { forgetAttachmentPreview, rememberAttachmentPreview } from '../attachment-preview-cache.js';
+import { forgetAttachmentPreview, getAttachmentPreviewScopeKey, rememberAttachmentPreview } from '../attachment-preview-cache.js';
+import { resolveWsCacheAccountUserId } from '../stores/auth-scope.js';
 import { safeSessionStorageGetItem, safeSessionStorageRemoveItem, safeSessionStorageSetItem } from '../local-storage-quota.js';
 import { attachmentDownloadId } from '../attachment-refs.js';
 import { formatTransferBytes, formatTransferDuration } from '../util/transfer-format.js';
@@ -5812,7 +5813,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const matchedExternalRelayOrigin = normalizedPropRelayOrigin !== undefined
     ? normalizedPropRelayOrigin
     : (matchedWs ? normalizeRelayOrigin(matchedWs.getExternalRelayOrigin?.() ?? null) : null);
-  const attachmentPreviewAccountUserId = matchedWs?.getExplicitAccountUserId?.();
+  const attachmentPreviewAccountUserId = resolveWsCacheAccountUserId(matchedWs);
   const composerDraftScope = buildComposerDraftScope(activeSession, subSessionId, serverId, matchedExternalRelayOrigin);
   composerDraftScopeRef.current = composerDraftScope;
   const composerPasteServerIdRef = useRef<string | null>(null);
@@ -18424,14 +18425,22 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           : t('upload.attachments_collapse_title', { total: attachments.length });
         return (
           <div class={`attachment-badges attachment-badges-list${shouldCollapse && attachmentsExpanded ? ' is-expanded' : ''}`}>
-            {visibleAttachments.map((a) => (
+            {visibleAttachments.map((a) => {
+              const badgeServerId = a.serverId || serverId;
+              const badgePreviewKey = getAttachmentPreviewScopeKey(a.path, {
+                ...(matchedExternalRelayOrigin !== undefined ? { externalRelayOrigin: matchedExternalRelayOrigin } : {}),
+                ...(attachmentPreviewAccountUserId !== undefined ? { accountUserId: attachmentPreviewAccountUserId } : {}),
+                serverId: badgeServerId ?? null,
+                sessionName: activeSession?.name ?? null,
+              });
+              return (
               <ComposerAttachmentBadge
-                key={a.path}
+                key={badgePreviewKey}
                 seq={a.seq}
                 name={a.name}
                 path={a.path}
                 {...(a.id ? { attachmentId: a.id } : {})}
-                {...((a.serverId || serverId) ? { serverId: a.serverId || serverId } : {})}
+                {...(badgeServerId ? { serverId: badgeServerId } : {})}
                 {...(isShareScopedSession && activeSession?.name ? { sessionName: activeSession.name } : {})}
                 {...(activeSession?.name ? { previewSessionName: activeSession.name } : {})}
                 {...(matchedExternalRelayOrigin !== undefined ? { externalRelayOrigin: matchedExternalRelayOrigin } : {})}
@@ -18439,7 +18448,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 removing={deletingAttachmentKeys.has(a.id ?? a.path)}
                 onRemove={() => { void handleRemoveAttachment(a); }}
               />
-            ))}
+              );
+            })}
             {shouldCollapse && (
               <button
                 type="button"

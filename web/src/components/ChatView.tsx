@@ -55,6 +55,7 @@ import { isAutoLoginCapableAgentType, type AutoLoginCapableAgentType } from '@sh
 import { PROVIDER_ERROR_CODES } from '@shared/provider-error-codes.js';
 import { doesWsMatchTarget } from '../ws-target-guard.js';
 import { normalizeRelayOrigin } from '../multi-relay.js';
+import { getCurrentAuthScope, resolveWsCacheAccountUserId } from '../stores/auth-scope.js';
 /**
  * ChatView — renders TimelineEvent[] as a chat-style view.
  * Merges consecutive streaming assistant.text events into single blocks.
@@ -4158,7 +4159,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   const resolvedExternalRelayOrigin = normalizedPropRelayOrigin !== undefined
     ? normalizedPropRelayOrigin
     : (matchedWs?.getExternalRelayOrigin?.() ? normalizeRelayOrigin(matchedWs.getExternalRelayOrigin()) : null);
-  const resolvedAccountUserId = matchedWs?.getExplicitAccountUserId?.();
+  const resolvedAccountUserId = resolveWsCacheAccountUserId(matchedWs);
   recordPerfRender('ChatView');
   const { t, i18n } = useTranslation();
   const locale = resolveI18nLocale(i18n);
@@ -4792,6 +4793,13 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     () => !!incognito || isIncognitoSession(sessions?.find((s) => s.name === sessionId)) || tailIncognito,
     [incognito, sessionId, sessions, tailIncognito],
   );
+  const imageCacheScope = useMemo(() => {
+    const authScope = getCurrentAuthScope(resolvedExternalRelayOrigin, resolvedAccountUserId);
+    const base = isIncognitoChat
+      ? `incognito:${serverId ?? 'local'}:${sessionId ?? 'unknown'}`
+      : (serverId ? `server:${serverId}` : `session:${sessionId ?? 'unknown'}`);
+    return `${base}:relay:${encodeURIComponent(authScope.origin)}:acct:${encodeURIComponent(authScope.userId ?? '')}:sess:${encodeURIComponent(fileScopeSessionName ?? '')}`;
+  }, [fileScopeSessionName, isIncognitoChat, resolvedAccountUserId, resolvedExternalRelayOrigin, serverId, sessionId]);
 
   // tsk_5rf: this used to carry its own copy of the fs.read_response loader and
   // accepted ONLY base64. After 6a169ad3c the daemon answers image previews with
@@ -4817,12 +4825,8 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   }, []);
 
   const handleImagePreview = useMemo<ChatLocalImagePreviewLoader>(() => {
-    const cacheScope = isIncognitoChat
-      ? `incognito:${serverId ?? 'local'}:${sessionId ?? 'unknown'}`
-      : (serverId ? `server:${serverId}` : `session:${sessionId ?? 'unknown'}`);
-    const scopeKey = isIncognitoChat
-      ? `${cacheScope}:cwd:${workdir ?? ''}`
-      : (serverId ? `${cacheScope}:cwd:${workdir ?? ''}` : cacheScope);
+    const cacheScope = imageCacheScope;
+    const scopeKey = `${cacheScope}:cwd:${workdir ?? ''}`;
     const resolveKey = (path: string) => buildChatImageCacheKey(cacheScope, path, workdir);
     const ATTACHMENT_PREVIEW_REVALIDATE_AFTER_MS = 10_000;
     const persist = !isIncognitoChat;
@@ -4841,10 +4845,10 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       return getCachedChatLocalImagePreview(
         cacheKey,
         () => {
-          if (!ws || typeof ws.fsReadFile !== 'function' || typeof ws.onMessage !== 'function') {
+          if (!matchedWs || typeof matchedWs.fsReadFile !== 'function' || typeof matchedWs.onMessage !== 'function') {
             return Promise.reject(new Error(t('file_browser.preview_error')));
           }
-          return loadFsLocalImagePreview(ws, path, {
+          return loadFsLocalImagePreview(matchedWs, path, {
             sessionName: fileScopeSessionName,
             serverId: serverId ?? undefined,
             chatFileReference: true,
@@ -4882,7 +4886,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       markChatLocalImagePreviewLoaded(resolveKey(path));
     };
     loader.revalidate = (path: string, opts?: { force?: boolean }) => {
-      if (!ws || typeof ws.fsReadFile !== 'function' || typeof ws.onMessage !== 'function') {
+      if (!matchedWs || typeof matchedWs.fsReadFile !== 'function' || typeof matchedWs.onMessage !== 'function') {
         return Promise.resolve({ status: 'error' });
       }
       const now = Date.now();
@@ -4914,7 +4918,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       const capturedAttachmentUrl = attachmentMeta?.url;
       return revalidateCachedChatLocalImagePreview(
         cacheKey,
-        (cachedVersion) => loadFsLocalImagePreview(ws, path, {
+        (cachedVersion) => loadFsLocalImagePreview(matchedWs, path, {
           sessionName: fileScopeSessionName,
           serverId: serverId ?? undefined,
           chatFileReference: true,
@@ -4942,15 +4946,13 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       subscribeChatLocalImagePreview(resolveKey(path), listener)
     );
     return loader;
-  }, [attachmentPreviewScope, clearAttachmentGraceTimer, fileScopeSessionName, isIncognitoChat, serverId, sessionId, t, workdir, ws]);
+  }, [attachmentPreviewScope, clearAttachmentGraceTimer, fileScopeSessionName, imageCacheScope, isIncognitoChat, matchedWs, serverId, t, workdir]);
 
   // Coalesced foreground resume revalidation for currently mounted local images
   // (covers tab switches, app resume, and window focus without polling).
   const lastResumeImageRevalidateAtRef = useRef(0);
   useEffect(() => {
-    const cacheScope = isIncognitoChat
-      ? `incognito:${serverId ?? 'local'}:${sessionId ?? 'unknown'}`
-      : (serverId ? `server:${serverId}` : `session:${sessionId ?? 'unknown'}`);
+    const cacheScope = imageCacheScope;
     const onForegroundResume = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       const now = Date.now();
@@ -4978,7 +4980,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         window.removeEventListener('pageshow', onForegroundResume);
       }
     };
-  }, [handleImagePreview, isIncognitoChat, serverId, sessionId]);
+  }, [handleImagePreview, imageCacheScope]);
 
   // Clean up only the departing scope's upload grace timers on scope switch or unmount,
   // never wiping timers freshly registered by child effects in the active scope.
@@ -5014,9 +5016,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     };
 
     const scope = handleImagePreview.scopeKey ?? '';
-    const cacheScope = isIncognitoChat
-      ? `incognito:${serverId ?? 'local'}:${sessionId ?? 'unknown'}`
-      : (serverId ? `server:${serverId}` : `session:${sessionId ?? 'unknown'}`);
+    const cacheScope = imageCacheScope;
 
     if (lastAssistantScopeRef.current !== scope) {
       lastAssistantScopeRef.current = scope;
@@ -5178,7 +5178,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     for (const targetPath of toRevalidate) {
       void handleImagePreview.revalidate?.(targetPath, { force: true });
     }
-  }, [attachmentPreviewScope, events, handleImagePreview, isIncognitoChat, serverId, sessionId]);
+  }, [attachmentPreviewScope, events, handleImagePreview, imageCacheScope]);
 
   const handleDownload = useCallback<ChatPathDownloadHandler>(async (path: string) => {
     if (!serverId || !ws) throw new Error(t('upload.daemon_offline'));
@@ -5281,7 +5281,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   const remoteDesktopQuoteHandler = !preview ? onQuote : undefined;
   const collabJumpHandler = !preview ? onCollabJump : undefined;
   const htmlPreviewHandler = ws && typeof ws.fsReadFile === 'function' && !preview ? handleHtmlPreview : undefined;
-  const imagePreviewHandler = ws && typeof ws.fsReadFile === 'function' && !preview ? handleImagePreview : undefined;
+  const imagePreviewHandler = matchedWs && typeof matchedWs.fsReadFile === 'function' && !preview ? handleImagePreview : undefined;
   const fileChangeOpenHandler = ws && !preview && onPreviewFile ? handleFileChangeOpen : undefined;
   const urlClickHandler = !preview ? handleUrlClick : undefined;
   const downloadHandler = serverId && ws ? handleDownload : undefined;
