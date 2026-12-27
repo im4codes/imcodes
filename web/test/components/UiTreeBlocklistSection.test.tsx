@@ -11,9 +11,13 @@ import {
 
 const prefState = vi.hoisted(() => ({
   rawValue: null as unknown,
+  loaded: true,
+  loading: false,
+  error: null as unknown,
   save: vi.fn(async (val: unknown) => {
     prefState.rawValue = val;
   }),
+  reload: vi.fn(async () => prefState.rawValue),
 }));
 
 vi.mock('../../src/hooks/usePref.js', () => ({
@@ -22,13 +26,13 @@ vi.mock('../../src/hooks/usePref.js', () => ({
     return {
       value: prefState.rawValue,
       rawValue: prefState.rawValue,
-      loaded: true,
-      loading: false,
+      loaded: prefState.loaded,
+      loading: prefState.loading,
       stale: false,
-      error: null,
+      error: prefState.error,
       save: prefState.save,
-      set: (val: unknown) => { prefState.rawValue = val; },
-      reload: async () => prefState.rawValue,
+      set: (val: unknown) => { prefState.rawValue = val; prefState.error = null; },
+      reload: prefState.reload,
     };
   },
 }));
@@ -47,7 +51,13 @@ import { UiTreeBlocklistSection } from '../../src/components/UiTreeBlocklistSect
 describe('UiTreeBlocklistSection', () => {
   beforeEach(() => {
     prefState.rawValue = null;
-    prefState.save.mockClear();
+    prefState.loaded = true;
+    prefState.loading = false;
+    prefState.error = null;
+    prefState.save.mockReset().mockImplementation(async (val: unknown) => {
+      prefState.rawValue = val;
+    });
+    prefState.reload.mockReset().mockImplementation(async () => prefState.rawValue);
   });
 
   afterEach(() => {
@@ -121,5 +131,71 @@ describe('UiTreeBlocklistSection', () => {
     const view = render(<UiTreeBlocklistSection compact />);
     const root = view.getByTestId('ui-tree-blocklist-section');
     expect(root.tagName.toLowerCase()).toBe('details');
+  });
+
+  it('does not overwrite the existing policy while initial preference load is pending or failed', () => {
+    prefState.loaded = false;
+    prefState.loading = true;
+    prefState.rawValue = null;
+    const view = render(<UiTreeBlocklistSection />);
+
+    const removeBtn = view.getByTestId('ui-tree-blocklist-remove-WeChat') as HTMLButtonElement;
+    const addBtn = view.getByTestId('ui-tree-blocklist-add') as HTMLButtonElement;
+    const resetBtn = view.getByTestId('ui-tree-blocklist-reset') as HTMLButtonElement;
+    const input = view.getByTestId('ui-tree-blocklist-input') as HTMLInputElement;
+
+    expect(removeBtn.disabled).toBe(true);
+    expect(addBtn.disabled).toBe(true);
+    expect(resetBtn.disabled).toBe(true);
+    expect(input.disabled).toBe(true);
+
+    fireEvent.click(removeBtn);
+    fireEvent.click(addBtn);
+    fireEvent.click(resetBtn);
+    expect(prefState.save).not.toHaveBeenCalled();
+
+    // Failed initial load also keeps mutations disabled
+    prefState.loading = false;
+    prefState.error = new Error('network_down');
+    view.rerender(<UiTreeBlocklistSection />);
+    expect((view.getByTestId('ui-tree-blocklist-remove-WeChat') as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(view.getByTestId('ui-tree-blocklist-remove-WeChat'));
+    expect(prefState.save).not.toHaveBeenCalled();
+  });
+
+  it('reverts optimistic state via reload and preserves user input when save fails, allowing retry', async () => {
+    prefState.rawValue = { version: 1, apps: ['WeChat'] };
+    prefState.save
+      .mockImplementationOnce(async (val: unknown) => {
+        // Simulate usePref optimistic mutation before server failure
+        prefState.rawValue = val;
+        throw new Error('save_500');
+      })
+      .mockImplementationOnce(async (val: unknown) => {
+        prefState.rawValue = val;
+      });
+    prefState.reload.mockImplementationOnce(async () => {
+      prefState.rawValue = { version: 1, apps: ['WeChat'] };
+      return prefState.rawValue;
+    });
+
+    const view = render(<UiTreeBlocklistSection />);
+    const input = view.getByTestId('ui-tree-blocklist-input') as HTMLInputElement;
+    fireEvent.input(input, { target: { value: 'Telegram' } });
+    fireEvent.click(view.getByTestId('ui-tree-blocklist-add'));
+
+    await waitFor(() => {
+      expect(view.getByTestId('ui-tree-blocklist-error').textContent).toContain('error_save_failed');
+    });
+    expect(prefState.reload).toHaveBeenCalledTimes(1);
+    expect(view.queryByTestId('ui-tree-blocklist-chip-Telegram')).toBeNull();
+    expect(input.value).toBe('Telegram');
+
+    // Retry succeeds with preserved input
+    fireEvent.click(view.getByTestId('ui-tree-blocklist-add'));
+    await waitFor(() => {
+      expect(view.getByTestId('ui-tree-blocklist-chip-Telegram')).toBeTruthy();
+    });
+    expect(input.value).toBe('');
   });
 });

@@ -172,7 +172,87 @@ describe('machine computer use UI-tree blocklist routes', () => {
     expect(dispatched).toHaveLength(0);
   });
 
-  it('omits uiTreeBlocklist and downgrades returnStateAfter on legacy nodes, attaches uiTreeBlocklist on capable nodes', async () => {
+  it('preflight-blocks action_batch UI-tree steps targeting blocked apps while rejecting non-blocked/disallowed steps and unauthorized callers', async () => {
+    const prefs = new Map<string, string>();
+    prefs.set(`owner_1:${COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY}`, JSON.stringify({ version: 1, apps: ['WeChat'] }));
+    const db = makePrefsDb(prefs);
+    const dispatched: ComputerUseFrame[] = [];
+    const app = makeApp(db, dispatched);
+
+    mockResolveAuth.mockResolvedValue({ userId: 'owner_1', serverId: 'srv_src', nodeRole: NODE_ROLE.FULL });
+    mockGateMachineAction.mockResolvedValue({
+      ok: true,
+      admission: {
+        target: { user_id: 'owner_1', access_source: 'owner', controlled_capabilities: [] },
+      },
+    });
+
+    // Blocked get_app_state step inside action_batch -> 200 tool_error ui_tree_app_blocked:WeChat
+    const rBlockedBatch = await app.request('/?serverId=srv_target', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        tool: 'action_batch',
+        arguments: {
+          steps: [{ tool: 'get_app_state', arguments: { app: 'Weixin.exe' } }],
+        },
+      }),
+    });
+    expect(rBlockedBatch.status).toBe(200);
+    const envBlocked = await rBlockedBatch.json() as { outcome: string; result?: { ok: boolean; error?: string } };
+    expect(envBlocked.outcome).toBe('tool_error');
+    expect(envBlocked.result?.ok).toBe(false);
+    expect(envBlocked.result?.error).toBe('ui_tree_app_blocked:WeChat');
+    expect(dispatched).toHaveLength(0);
+
+    // Non-blocked get_app_state step inside action_batch -> still 400 invalid_request
+    const rUnblockedBatch = await app.request('/?serverId=srv_target', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        tool: 'action_batch',
+        arguments: {
+          steps: [{ tool: 'get_app_state', arguments: { app: 'Safari' } }],
+        },
+      }),
+    });
+    expect(rUnblockedBatch.status).toBe(400);
+
+    // Disallowed shell_session1 step -> still 400 invalid_request
+    const rShellBatch = await app.request('/?serverId=srv_target', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        tool: 'action_batch',
+        arguments: {
+          steps: [{ tool: 'shell_session1', arguments: { command: 'whoami' } }],
+        },
+      }),
+    });
+    expect(rShellBatch.status).toBe(400);
+
+    // Unauthorized caller cannot probe blocklist via action_batch
+    mockGateMachineAction.mockResolvedValueOnce({
+      ok: false,
+      status: 403,
+      reason: 'no_access',
+      wireReason: 'target_forbidden',
+    });
+    const rForbidden = await app.request('/?serverId=srv_target', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        tool: 'action_batch',
+        arguments: {
+          steps: [{ tool: 'accessibility_tree', arguments: { app: 'WeChat' } }],
+        },
+      }),
+    });
+    expect(rForbidden.status).toBe(403);
+    expect(dispatched).toHaveLength(0);
+  });
+
+  it('omits uiTreeBlocklist and downgrades returnStateAfter on legacy nodes (including step-level batch app), attaches uiTreeBlocklist on capable nodes', async () => {
     const prefs = new Map<string, string>();
     const db = makePrefsDb(prefs);
     const dispatched: ComputerUseFrame[] = [];
@@ -198,7 +278,28 @@ describe('machine computer use UI-tree blocklist routes', () => {
     expect('uiTreeBlocklist' in dispatched[0]!).toBe(false);
     expect(dispatched[0]?.arguments?.returnStateAfter).toBe('none');
 
-    // Legacy node action_batch with omitted returnStateAfter (defaults to app_state) downgraded to 'none'
+    // Legacy node action_batch with omitted outer app & returnStateAfter, blocked app on step
+    mockGateMachineAction.mockResolvedValueOnce({
+      ok: true,
+      admission: {
+        target: { user_id: 'owner_1', access_source: 'owner', controlled_capabilities: [] },
+      },
+    });
+    const rLegacyBatchStep = await app.request('/?serverId=srv_legacy', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        tool: 'action_batch',
+        arguments: {
+          steps: [{ tool: 'click', arguments: { app: 'Weixin.exe', x: 10, y: 20 } }],
+        },
+      }),
+    });
+    expect(rLegacyBatchStep.status).toBe(200);
+    expect('uiTreeBlocklist' in dispatched[1]!).toBe(false);
+    expect(dispatched[1]?.arguments?.returnStateAfter).toBe('none');
+
+    // Legacy node action_batch with outer app
     mockGateMachineAction.mockResolvedValueOnce({
       ok: true,
       admission: {
@@ -217,8 +318,8 @@ describe('machine computer use UI-tree blocklist routes', () => {
       }),
     });
     expect(rLegacyBatch.status).toBe(200);
-    expect('uiTreeBlocklist' in dispatched[1]!).toBe(false);
-    expect(dispatched[1]?.arguments?.returnStateAfter).toBe('none');
+    expect('uiTreeBlocklist' in dispatched[2]!).toBe(false);
+    expect(dispatched[2]?.arguments?.returnStateAfter).toBe('none');
 
     // Capable node receives uiTreeBlocklist (including explicit empty list)
     prefs.set(`owner_1:${COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY}`, JSON.stringify({ version: 1, apps: [] }));
@@ -241,6 +342,6 @@ describe('machine computer use UI-tree blocklist routes', () => {
       }),
     });
     expect(rCapable.status).toBe(200);
-    expect(dispatched[2]?.uiTreeBlocklist).toEqual([]);
+    expect(dispatched[3]?.uiTreeBlocklist).toEqual([]);
   });
 });

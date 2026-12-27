@@ -34,6 +34,7 @@ import {
   parseStoredUiTreeBlocklistPref,
   type ComputerUseHttpReason,
 } from '../../shared/computer-use.js';
+import { daemonServerAuthHeaders } from '../../shared/daemon-server-auth.js';
 import { FS_GENERIC_ERROR_CODES } from '../../shared/fs-error-codes.js';
 import { FILE_PATH_HANDLE_ERROR } from '../../shared/transport/file-transfer.js';
 import {
@@ -235,9 +236,7 @@ export function createUiTreeBlocklistResolver(
       const base = creds.serverUrl.replace(/\/+$/u, '');
       const res = await fetchImpl(`${base}${COMPUTER_USE_UI_TREE_BLOCKLIST_API_PATH}`, {
         method: 'GET',
-        headers: {
-          Authorization: `Bearer ${creds.token}`,
-        },
+        headers: daemonServerAuthHeaders(creds),
         signal: controller.signal,
       });
       if (!res.ok) {

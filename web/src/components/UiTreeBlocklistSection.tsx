@@ -28,6 +28,7 @@ export function UiTreeBlocklistSection({ compact = false }: UiTreeBlocklistSecti
     () => parseStoredUiTreeBlocklistPref(pref.rawValue),
     [pref.rawValue],
   );
+  const canMutate = pref.loaded && !pref.error && !saving;
 
   const isDefault = useMemo(
     () => apps.length === DEFAULT_UI_TREE_BLOCKLIST_APPS.length
@@ -37,19 +38,29 @@ export function UiTreeBlocklistSection({ compact = false }: UiTreeBlocklistSecti
     [apps],
   );
 
-  const persistApps = async (nextApps: readonly string[]) => {
+  const persistApps = async (nextApps: readonly string[]): Promise<boolean> => {
+    if (!pref.loaded || pref.error) return false;
+    const previousRaw = pref.rawValue;
     setSaving(true);
     setErrorMsg(null);
     try {
       await pref.save(serializeUiTreeBlocklistPref(nextApps));
+      return true;
     } catch {
+      try {
+        await pref.reload();
+      } catch {
+        pref.set(previousRaw as UiTreeBlocklistPrefPayload);
+      }
       setErrorMsg(t('settings.ui_tree_blocklist.error_save_failed'));
+      return false;
     } finally {
       setSaving(false);
     }
   };
 
   const handleAdd = async () => {
+    if (!canMutate) return;
     const trimmed = input.trim();
     const norm = normalizeUiTreeAppIdentifier(trimmed);
     if (!trimmed || !norm) {
@@ -69,17 +80,19 @@ export function UiTreeBlocklistSection({ compact = false }: UiTreeBlocklistSecti
       return;
     }
     const nextApps = [...apps, trimmed];
-    setInput('');
-    await persistApps(nextApps);
+    const ok = await persistApps(nextApps);
+    if (ok) setInput('');
   };
 
   const handleRemove = async (targetApp: string) => {
+    if (!canMutate) return;
     const targetNorm = normalizeUiTreeAppIdentifier(targetApp);
     const nextApps = apps.filter((existing) => normalizeUiTreeAppIdentifier(existing) !== targetNorm);
     await persistApps(nextApps);
   };
 
   const handleReset = async () => {
+    if (!canMutate) return;
     await persistApps(DEFAULT_UI_TREE_BLOCKLIST_APPS);
   };
 
@@ -89,7 +102,10 @@ export function UiTreeBlocklistSection({ compact = false }: UiTreeBlocklistSecti
         {t('settings.ui_tree_blocklist.hint')}
       </p>
 
-      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', marginBottom: '12px' }}>
+      <div
+        aria-busy={!pref.loaded && !pref.error ? 'true' : undefined}
+        style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', marginBottom: '12px', opacity: pref.loaded ? 1 : 0.6 }}
+      >
         {apps.length === 0 ? (
           <span
             data-testid="ui-tree-blocklist-empty"
@@ -119,17 +135,17 @@ export function UiTreeBlocklistSection({ compact = false }: UiTreeBlocklistSecti
                 type="button"
                 data-testid={`ui-tree-blocklist-remove-${app}`}
                 aria-label={t('settings.ui_tree_blocklist.remove_aria', { app })}
-                disabled={saving}
+                disabled={!canMutate}
                 onClick={() => { void handleRemove(app); }}
                 style={{
                   border: 'none',
                   background: 'transparent',
                   color: 'inherit',
-                  cursor: saving ? 'not-allowed' : 'pointer',
+                  cursor: !canMutate ? 'not-allowed' : 'pointer',
                   padding: 0,
                   fontSize: '14px',
                   lineHeight: 1,
-                  opacity: saving ? 0.5 : 0.85,
+                  opacity: !canMutate ? 0.5 : 0.85,
                 }}
               >
                 ×
@@ -144,7 +160,7 @@ export function UiTreeBlocklistSection({ compact = false }: UiTreeBlocklistSecti
           type="text"
           data-testid="ui-tree-blocklist-input"
           value={input}
-          disabled={saving}
+          disabled={!canMutate}
           placeholder={t('settings.ui_tree_blocklist.placeholder')}
           onInput={(e) => {
             setInput((e.target as HTMLInputElement).value);
@@ -165,20 +181,20 @@ export function UiTreeBlocklistSection({ compact = false }: UiTreeBlocklistSecti
         <button
           type="button"
           data-testid="ui-tree-blocklist-add"
-          disabled={saving}
+          disabled={!canMutate}
           onClick={() => { void handleAdd(); }}
           class="settings-btn-primary"
-          style={{ whiteSpace: 'nowrap', flexShrink: 0 }}
+          style={{ whiteSpace: 'nowrap', flexShrink: 0, opacity: !canMutate ? 0.5 : 1 }}
         >
           {t('settings.ui_tree_blocklist.add')}
         </button>
         <button
           type="button"
           data-testid="ui-tree-blocklist-reset"
-          disabled={saving || isDefault}
+          disabled={!canMutate || isDefault}
           onClick={() => { void handleReset(); }}
           class="settings-btn-secondary"
-          style={{ whiteSpace: 'nowrap', flexShrink: 0, opacity: (saving || isDefault) ? 0.5 : 1 }}
+          style={{ whiteSpace: 'nowrap', flexShrink: 0, opacity: (!canMutate || isDefault) ? 0.5 : 1 }}
         >
           {t('settings.ui_tree_blocklist.reset_default')}
         </button>

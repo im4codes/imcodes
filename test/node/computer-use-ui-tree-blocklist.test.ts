@@ -8,19 +8,24 @@ import {
   createUiTreeBlocklistResolver,
 } from '../../src/daemon/machine-mcp-deps.js';
 import {
+  buildWindowsForegroundProbeScriptForTest,
+  openComputerUseCallArgs,
   runComputerUseTool,
   setForegroundAppProbeForTest,
   setOcuMcpCallHookForTest,
+  setOcuMcpClientCallHookForTest,
 } from '../../src/node/computer-use-runner.js';
 
 describe('daemon UI-tree blocklist resolver & runner interception', () => {
   beforeEach(() => {
     setOcuMcpCallHookForTest(null);
+    setOcuMcpClientCallHookForTest(null);
     setForegroundAppProbeForTest(null);
   });
 
   afterEach(() => {
     setOcuMcpCallHookForTest(null);
+    setOcuMcpClientCallHookForTest(null);
     setForegroundAppProbeForTest(null);
   });
 
@@ -37,11 +42,13 @@ describe('daemon UI-tree blocklist resolver & runner interception', () => {
       () => clock,
     );
 
-    // First call hits API
+    // First call hits API with both Authorization and X-Server-Id headers
     expect(await resolver()).toEqual(['Telegram']);
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(fetchMock.mock.calls[0]?.[0]).toBe(`https://example.test${COMPUTER_USE_UI_TREE_BLOCKLIST_API_PATH}`);
-    expect((fetchMock.mock.calls[0]?.[1]?.headers as Record<string, string>)?.Authorization).toBe('Bearer tok-1');
+    const reqHeaders = new Headers(fetchMock.mock.calls[0]?.[1]?.headers);
+    expect(reqHeaders.get('authorization')).toBe('Bearer tok-1');
+    expect(reqHeaders.get('x-server-id')).toBe('srv-1');
 
     // Within TTL uses cache
     clock += UI_TREE_BLOCKLIST_CACHE_TTL_MS - 1;
@@ -149,5 +156,114 @@ describe('daemon UI-tree blocklist resolver & runner interception', () => {
     expect(batchRes.ok).toBe(false);
     expect(batchRes.error).toContain('ui_tree_app_blocked:WeChat');
     expect(ocuCalls.some((c) => c.tool === 'get_app_state')).toBe(false);
+
+    // action_batch direct call with blocked get_app_state step returns ui_tree_app_blocked
+    ocuCalls.length = 0;
+    const batchBlockedStep = await runComputerUseTool({
+      correlationId: 'test-batch-blocked-step',
+      tool: 'action_batch',
+      arguments: {
+        steps: [{ tool: 'get_app_state', arguments: { app: 'Weixin.exe' } }],
+      },
+    });
+    expect(batchBlockedStep.ok).toBe(false);
+    expect(batchBlockedStep.error).toBe('ui_tree_app_blocked:WeChat');
+    expect(ocuCalls).toHaveLength(0);
+  });
+
+  it('guards real MCP no_app_state auto-refresh and CLI preload args, and emits valid PowerShell quoting', async () => {
+    const clientCalls: Array<{ tool: string; args: Record<string, unknown> }> = [];
+    setOcuMcpClientCallHookForTest(async (tool, args) => {
+      clientCalls.push({ tool, args });
+      if (tool === 'press_key') {
+        return { isError: true, content: [{ type: 'text', text: 'No app state is available' }] };
+      }
+      return { content: [{ type: 'text', text: 'App: Safari' }] };
+    });
+
+    // Blocked app: no get_app_state refresh called, original error kept with block hint
+    const blockedRetry = await runComputerUseTool({
+      correlationId: 'test-mcp-retry-blocked',
+      tool: 'press_key',
+      arguments: { app: 'WeChat.exe', key: 'Return' },
+    });
+    expect(blockedRetry.ok).toBe(false);
+    expect(clientCalls.map((c) => c.tool)).toEqual(['press_key']);
+    expect(blockedRetry.content.some((c) => c.type === 'text' && c.text?.includes('ui_tree_app_blocked:WeChat'))).toBe(true);
+
+    // Unblocked app: normal get_app_state refresh + retry still runs
+    clientCalls.length = 0;
+    await runComputerUseTool({
+      correlationId: 'test-mcp-retry-unblocked',
+      tool: 'press_key',
+      arguments: { app: 'Safari', key: 'Return' },
+    });
+    expect(clientCalls.map((c) => c.tool)).toEqual(['press_key', 'get_app_state', 'press_key']);
+
+    // CLI fallback skips get_app_state preload when skipAppStatePreload is true
+    const skippedArgs = openComputerUseCallArgs(
+      'press_key',
+      JSON.stringify({ app: 'WeChat.exe', key: 'Return' }),
+      { skipAppStatePreload: true },
+    );
+    expect(skippedArgs[0]).toBe('call');
+    expect(skippedArgs[1]).toBe('press_key');
+    expect(skippedArgs).not.toContain('--calls');
+
+    const defaultArgs = openComputerUseCallArgs(
+      'press_key',
+      JSON.stringify({ app: 'Safari', key: 'Return' }),
+    );
+    expect(defaultArgs[1]).toBe('--calls');
+    expect(defaultArgs[2]).toContain('get_app_state');
+
+    // PowerShell Win32 fallback script uses single quotes around DllImport (no backslash escaping)
+    const ps = buildWindowsForegroundProbeScriptForTest();
+    expect(ps).toContain(`$sig = '[DllImport("user32.dll")]`);
+    expect(ps).not.toContain('\\"');
+  });
+
+  it('blocks get_app_state title fallback and trailing state read when foreground switches to WeChat mid-batch', async () => {
+    const prevExe = process.env.IMCODES_COMPUTER_USE_EXE;
+    process.env.IMCODES_COMPUTER_USE_EXE = '/fake/open-computer-use';
+    try {
+      let listCalls = 0;
+      const ocuCalls: string[] = [];
+      setOcuMcpCallHookForTest(async (tool) => {
+        ocuCalls.push(tool);
+        if (tool === 'list_apps') {
+          listCalls += 1;
+          return listCalls === 1
+            ? { content: [{ type: 'text', text: 'Safari \u2014 com.apple.Safari [frontmost, running]' }] }
+            : { content: [{ type: 'text', text: 'WeChat \u2014 com.tencent.xinwechat [frontmost, running]' }] };
+        }
+        if (tool === 'get_app_state') {
+          return { content: [{ type: 'text', text: 'App=com.apple.Safari (pid 10)\nWindow: "Home", App: Safari.' }] };
+        }
+        return { content: [{ type: 'text', text: 'ok' }] };
+      });
+
+      const res = await runComputerUseTool({
+        correlationId: 'test-batch-fg-switch',
+        tool: 'action_batch',
+        arguments: {
+          stopOnWindowChange: true,
+          returnStateAfter: 'app_state',
+          steps: [
+            { tool: 'click', arguments: { x: 10, y: 10 } },
+            { tool: 'click', arguments: { x: 20, y: 20 } },
+          ],
+        },
+      });
+      expect(res.ok).toBe(false);
+      // Title fallback for WeChat was skipped, so guard fails closed without reading WeChat's UI tree
+      expect(res.error).toContain('foreground_identity_unavailable:missing_window_title');
+      // Only step 0 (Safari) may call get_app_state; step 1 title fallback and trailing state read (WeChat) must not
+      expect(ocuCalls.filter((t) => t === 'get_app_state')).toHaveLength(1);
+      expect(res.content.some((c) => c.type === 'text' && c.text?.includes('ui_tree_app_blocked:WeChat'))).toBe(true);
+    } finally {
+      if (prevExe === undefined) delete process.env.IMCODES_COMPUTER_USE_EXE;
+      else process.env.IMCODES_COMPUTER_USE_EXE = prevExe;
+    }
   });
 });

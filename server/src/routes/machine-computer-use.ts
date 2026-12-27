@@ -10,6 +10,8 @@ import { DAEMON_COMMAND_TYPES } from '../../../shared/daemon-command-types.js';
 import {
   COMPUTER_USE_ACCESSIBILITY_TREE_TOOL,
   COMPUTER_USE_HTTP_REASON,
+  COMPUTER_USE_MAX_ARGUMENT_BYTES,
+  COMPUTER_USE_MIN_TIMEOUT_MS,
   COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY,
   COMPUTER_USE_UNLOCK_SCREEN_TOOL,
   CONTROLLED_NODE_UI_TREE_BLOCKLIST_CAPABILITY,
@@ -21,6 +23,7 @@ import {
   matchBlockedUiTreeApp,
   parseStoredUiTreeBlocklistPref,
   parseUnlockScreenResult,
+  utf8ByteLength,
   validateComputerUseFrame,
   validateComputerUseResultFrame,
   type ComputerUseFrame,
@@ -28,6 +31,7 @@ import {
   type ComputerUseOutcome,
   type ComputerUseResult,
 } from '../../../shared/computer-use.js';
+import { isSessionResourceOwnerIdentity } from '../../../shared/session-resource-lifecycle.js';
 import { getUserPref } from '../db/queries.js';
 import { CONTROLLED_NODE_AUTO_UNLOCK_CAPABILITY } from '../../../shared/controlled-node-auto-unlock.js';
 import { validateControlledNodeCapabilities } from '../../../shared/controlled-node-capabilities.js';
@@ -166,24 +170,33 @@ function optionalStringValue(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim().length > 0 ? value.trim() : undefined;
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function hasPreflightUiTreeStepInBatch(steps: readonly unknown[]): boolean {
+  return steps.some((step) => (
+    isPlainRecord(step)
+    && (step.tool === COMPUTER_USE_ACCESSIBILITY_TREE_TOOL || step.tool === 'get_app_state')
+    && (step.arguments === undefined || isPlainRecord(step.arguments))
+  ));
+}
+
 function findPreflightBlockedUiTreeApp(
-  frame: ComputerUseFrame,
+  tool: unknown,
+  args: Record<string, unknown> | undefined,
   blocklist: readonly string[],
 ): string | null {
   if (blocklist.length === 0) return null;
-  const args = frame.arguments;
-  if (frame.tool === COMPUTER_USE_ACCESSIBILITY_TREE_TOOL || frame.tool === 'get_app_state') {
+  if (tool === COMPUTER_USE_ACCESSIBILITY_TREE_TOOL || tool === 'get_app_state') {
     return matchBlockedUiTreeApp([optionalStringValue(args?.app)], blocklist);
   }
-  if (frame.tool === 'action_batch' && Array.isArray(args?.steps)) {
+  if (tool === 'action_batch' && Array.isArray(args?.steps)) {
     const topApp = optionalStringValue(args.app) ?? optionalStringValue(args.expectedApp);
     for (const step of args.steps) {
-      if (!step || typeof step !== 'object' || Array.isArray(step)) continue;
-      const stepRec = step as Record<string, unknown>;
-      if (stepRec.tool !== COMPUTER_USE_ACCESSIBILITY_TREE_TOOL && stepRec.tool !== 'get_app_state') continue;
-      const stepArgs = stepRec.arguments && typeof stepRec.arguments === 'object' && !Array.isArray(stepRec.arguments)
-        ? stepRec.arguments as Record<string, unknown>
-        : undefined;
+      if (!isPlainRecord(step)) continue;
+      if (step.tool !== COMPUTER_USE_ACCESSIBILITY_TREE_TOOL && step.tool !== 'get_app_state') continue;
+      const stepArgs = isPlainRecord(step.arguments) ? step.arguments : undefined;
       const matched = matchBlockedUiTreeApp([optionalStringValue(stepArgs?.app) ?? topApp], blocklist);
       if (matched) return matched;
     }
@@ -200,10 +213,18 @@ function downgradeLegacyBlockedReturnState(
   const rawReturnState = typeof args.returnStateAfter === 'string' ? args.returnStateAfter : undefined;
   const effectiveReturnState = rawReturnState ?? (frame.tool === 'action_batch' ? 'app_state' : 'none');
   if (effectiveReturnState !== 'app_state' && effectiveReturnState !== 'snapshot') return frame;
-  const explicitHit = matchBlockedUiTreeApp(
-    [optionalStringValue(args.app), optionalStringValue(args.expectedApp)],
-    blocklist,
-  );
+  const candidates: Array<string | undefined> = [
+    optionalStringValue(args.app),
+    optionalStringValue(args.expectedApp),
+  ];
+  if (frame.tool === 'action_batch' && Array.isArray(args.steps)) {
+    for (const step of args.steps) {
+      if (!isPlainRecord(step) || !isPlainRecord(step.arguments)) continue;
+      const stepApp = optionalStringValue(step.arguments.app);
+      if (stepApp) candidates.push(stepApp);
+    }
+  }
+  const explicitHit = matchBlockedUiTreeApp(candidates, blocklist);
   if (!explicitHit) return frame;
   return {
     ...frame,
@@ -246,16 +267,37 @@ export function createMachineComputerUseRoutes(dispatcher?: ComputerUseDispatche
 
     const correlationId = randomBytes(16).toString('hex');
     const v = validateComputerUseFrame({ type: DAEMON_COMMAND_TYPES.COMPUTER_USE, ...(body ?? {}), correlationId });
-    if (!v.ok) return c.json(pre(COMPUTER_USE_HTTP_REASON.INVALID_REQUEST), 400);
+    const rawTool = body?.tool;
+    const rawArgs = isPlainRecord(body?.arguments) ? body.arguments : undefined;
+    const rawTimeoutMs = body?.timeoutMs;
+    const rawResourceOwner = body?.resourceOwner;
+    const preflightBatchCandidate = !v.ok
+      && rawTool === 'action_batch'
+      && rawArgs !== undefined
+      && Array.isArray(rawArgs.steps)
+      && utf8ByteLength(JSON.stringify(rawArgs)) <= COMPUTER_USE_MAX_ARGUMENT_BYTES
+      && (rawTimeoutMs === undefined || (
+        typeof rawTimeoutMs === 'number'
+        && Number.isInteger(rawTimeoutMs)
+        && rawTimeoutMs >= COMPUTER_USE_MIN_TIMEOUT_MS
+        && rawTimeoutMs <= computerUseMaxTimeoutMs('action_batch')
+      ))
+      && (rawResourceOwner === undefined || isSessionResourceOwnerIdentity(rawResourceOwner))
+      && hasPreflightUiTreeStepInBatch(rawArgs.steps);
+    if (!v.ok && !preflightBatchCandidate) {
+      return c.json(pre(COMPUTER_USE_HTTP_REASON.INVALID_REQUEST), 400);
+    }
 
+    const effectiveTool = v.ok ? v.value.tool : 'action_batch';
+    const effectiveArgs = v.ok ? v.value.arguments : rawArgs;
     const now = Date.now();
-    const isUnlockScreen = v.value.tool === COMPUTER_USE_UNLOCK_SCREEN_TOOL;
+    const isUnlockScreen = effectiveTool === COMPUTER_USE_UNLOCK_SCREEN_TOOL;
     const payloadSummary = describeActionPayload(
-      JSON.stringify({ tool: v.value.tool, arguments: v.value.arguments ?? null }),
+      JSON.stringify({ tool: effectiveTool, arguments: effectiveArgs ?? null }),
     );
     // The verb decides: reading the screen is VIEW; a shell, a click, a keystroke, a navigation is EXECUTE-class
     // (shared/machine-access-policy.ts). What is typed or run is never logged: a hash and a length.
-    const action = machineActionForComputerUseTool(v.value.tool);
+    const action = machineActionForComputerUseTool(effectiveTool);
     const admissionInput = {
       token: c.req.header(SHARED_MACHINE_AUTHORITY_HEADER),
       signingKey: c.env.JWT_SIGNING_KEY,
@@ -342,7 +384,7 @@ export function createMachineComputerUseRoutes(dispatcher?: ComputerUseDispatche
     const targetCaps = validateControlledNodeCapabilities(operational.target.controlled_capabilities);
     const targetSupportsUiTreeBlocklist = targetCaps.ok
       && targetCaps.value.includes(CONTROLLED_NODE_UI_TREE_BLOCKLIST_CAPABILITY);
-    let outboundFrame: ComputerUseFrame = v.value;
+    let outboundFrame: ComputerUseFrame;
     if (!isUnlockScreen) {
       const rawBlocklist = await getUserPref(
         c.env.DB,
@@ -350,22 +392,28 @@ export function createMachineComputerUseRoutes(dispatcher?: ComputerUseDispatche
         COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY,
       );
       const blocklist = parseStoredUiTreeBlocklistPref(rawBlocklist);
-      const preflightBlockedApp = findPreflightBlockedUiTreeApp(v.value, blocklist);
+      const preflightBlockedApp = findPreflightBlockedUiTreeApp(effectiveTool, effectiveArgs, blocklist);
       if (preflightBlockedApp) {
         return c.json(encodeComputerUseHttpEnvelope('tool_error', {
           correlationId,
           ok: false,
-          tool: v.value.tool,
+          tool: effectiveTool,
           content: [{ type: 'text', text: formatUiTreeAppBlockedMessage(preflightBlockedApp) }],
           durationMs: 0,
           error: formatUiTreeAppBlockedError(preflightBlockedApp),
         }));
       }
-      if (targetSupportsUiTreeBlocklist) {
-        outboundFrame = { ...v.value, uiTreeBlocklist: blocklist };
-      } else {
-        outboundFrame = downgradeLegacyBlockedReturnState(v.value, blocklist);
+      if (!v.ok) {
+        return c.json(pre(COMPUTER_USE_HTTP_REASON.INVALID_REQUEST), 400);
       }
+      outboundFrame = targetSupportsUiTreeBlocklist
+        ? { ...v.value, uiTreeBlocklist: blocklist }
+        : downgradeLegacyBlockedReturnState(v.value, blocklist);
+    } else {
+      if (!v.ok) {
+        return c.json(pre(COMPUTER_USE_HTTP_REASON.INVALID_REQUEST), 400);
+      }
+      outboundFrame = v.value;
     }
 
     const requiresExecuteAudit = machineActionRequiresExecute(action);
