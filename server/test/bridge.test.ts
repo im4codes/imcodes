@@ -457,6 +457,8 @@ describe('WsBridge', () => {
         redeemGuestBootstrap,
         handleGuestBrowser,
         dropSocket: vi.fn(),
+        hasActiveSessions: () => false,
+        stopAll: vi.fn(),
       },
     });
     bridge.handleGuestRemoteDesktopConnection(ws as never, makeDb('valid-hash'));
@@ -488,6 +490,8 @@ describe('WsBridge', () => {
         redeemGuestBootstrap,
         handleGuestBrowser,
         dropSocket: vi.fn(),
+        hasActiveSessions: () => false,
+        stopAll: vi.fn(),
       },
     });
     bridge.handleGuestRemoteDesktopConnection(ws as never, makeDb('valid-hash'), '203.0.113.55');
@@ -528,6 +532,8 @@ describe('WsBridge', () => {
         redeemGuestBootstrap: vi.fn(),
         handleGuestBrowser,
         dropSocket: vi.fn(),
+        hasActiveSessions: () => false,
+        stopAll: vi.fn(),
       },
     });
     bridge.handleGuestRemoteDesktopConnection(ws as never, makeDb('valid-hash'));
@@ -557,6 +563,8 @@ describe('WsBridge', () => {
         redeemGuestBootstrap: vi.fn(),
         handleGuestBrowser: vi.fn(),
         dropSocket,
+        hasActiveSessions: () => false,
+        stopAll: vi.fn(),
       },
     });
     bridge.handleGuestRemoteDesktopConnection(ws as never, makeDb('valid-hash'));

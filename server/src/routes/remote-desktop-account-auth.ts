@@ -70,7 +70,7 @@ const stepUpBeginSchema = z.object({
 
 const stepUpCompleteSchema = z.object({
   challengeId: z.string().min(20).max(128),
-  response: z.any(),
+  response: z.record(z.string(), z.unknown()),
 }).strict();
 
 const nativeStepUpClaimSchema = z.object({
@@ -285,8 +285,10 @@ remoteDesktopAccountAuthRoutes.post('/step-up/complete', async (c) => {
     return c.json({ error: 'invalid_step_up_challenge' }, 400);
   }
 
-  const response = parsed.data.response as { id?: unknown };
-  if (typeof response.id !== 'string') return c.json({ error: 'verification_failed' }, 400);
+  const response = parsed.data.response as { id?: unknown } | null;
+  if (!response || typeof response !== 'object' || typeof response.id !== 'string') {
+    return c.json({ error: 'verification_failed' }, 400);
+  }
   const credential = await c.env.DB.queryOne<StoredCredential>(
     `SELECT id, user_id, public_key, counter, transports
        FROM passkey_credentials
@@ -298,7 +300,7 @@ remoteDesktopAccountAuthRoutes.post('/step-up/complete', async (c) => {
   let verification;
   try {
     verification = await verifyAuthenticationResponse({
-      response: parsed.data.response,
+      response: parsed.data.response as unknown as Parameters<typeof verifyAuthenticationResponse>[0]['response'],
       expectedChallenge: challenge.challenge,
       expectedOrigin: challenge.origin,
       expectedRPID: challenge.rp_id,
@@ -338,8 +340,10 @@ remoteDesktopAccountAuthRoutes.post('/step-up/complete-native', async (c) => {
     return c.json({ error: 'invalid_step_up_challenge' }, 400);
   }
 
-  const response = parsed.data.response as { id?: unknown };
-  if (typeof response.id !== 'string') return c.json({ error: 'verification_failed' }, 400);
+  const response = parsed.data.response as { id?: unknown } | null;
+  if (!response || typeof response !== 'object' || typeof response.id !== 'string') {
+    return c.json({ error: 'verification_failed' }, 400);
+  }
   const credential = await c.env.DB.queryOne<StoredCredential>(
     `SELECT id, user_id, public_key, counter, transports
        FROM passkey_credentials
@@ -351,7 +355,7 @@ remoteDesktopAccountAuthRoutes.post('/step-up/complete-native', async (c) => {
   let verification;
   try {
     verification = await verifyAuthenticationResponse({
-      response: parsed.data.response,
+      response: parsed.data.response as unknown as Parameters<typeof verifyAuthenticationResponse>[0]['response'],
       expectedChallenge: challenge.challenge,
       expectedOrigin: challenge.origin,
       expectedRPID: challenge.rp_id,

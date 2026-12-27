@@ -400,7 +400,7 @@ describe('Workspace Aggregate external routing P0 regressions', () => {
         }
         return makeJsonResponse({ entries: sharedEntriesState });
       }
-      if (url.endsWith('/api/shares/open')) {
+      if (url.split('?')[0].endsWith('/api/shares/open')) {
         const body = init?.body ? JSON.parse(String(init.body)) as { target: Record<string, unknown> } : { target: {} };
         const target = body.target;
         openedShareTargets.push(target);

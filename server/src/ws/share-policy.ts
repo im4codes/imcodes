@@ -647,6 +647,28 @@ function parseOptionalCanonicalField(
   return { ok: true, value: raw };
 }
 
+function hasConflictingSessionAliases(
+  msg: Record<string, unknown>,
+  options?: { includeParentSession?: boolean },
+): boolean {
+  const keys = options?.includeParentSession === false
+    ? (['sessionName', 'session', 'sessionId'] as const)
+    : (['sessionName', 'session', 'sessionId', 'parentSession'] as const);
+  let canonical: string | null = null;
+  for (const key of keys) {
+    const parsed = parseOptionalCanonicalField(msg, key);
+    if (!parsed.ok) return true;
+    if (parsed.value !== null) {
+      if (canonical === null) {
+        canonical = parsed.value;
+      } else if (canonical !== parsed.value) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function lifecycleActionId(msg: Record<string, unknown>, now: number): string {
   if (typeof msg.actionId === 'string' && msg.actionId.trim()) return msg.actionId.trim();
   if (typeof msg.commandId === 'string' && msg.commandId.trim()) return msg.commandId.trim();
@@ -889,12 +911,18 @@ export function evaluateShareCommand(input: {
       && rawSessionName.trim() === rawSessionName
       ? rawSessionName
       : null;
-    if (!canonicalSessionName) {
+    if (!canonicalSessionName || hasConflictingSessionAliases(input.msg)) {
       return { allowed: false, reason: SHARE_REASONS.DIRECT_SURFACE_DENIED };
     }
     return shareStateCoversSession(input.state, canonicalSessionName)
       ? { allowed: true }
       : { allowed: false, reason: SHARE_REASONS.DIRECT_SURFACE_DENIED };
+  }
+
+  // Lifecycle commands validate parentSession separately (a sub-session's
+  // parentSession legitimately differs from its own sessionName/id).
+  if (!SHARE_LIFECYCLE_ACTOR_COMMANDS.has(type) && hasConflictingSessionAliases(input.msg)) {
+    return { allowed: false, reason: SHARE_REASONS.DIRECT_SURFACE_DENIED };
   }
 
   const sessionName = commandSessionName(input.msg);

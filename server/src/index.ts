@@ -242,7 +242,10 @@ import {
   reconcileRemoteDesktopEndpointOnReconnect,
 } from './services/remote-desktop-guest-outbox-worker.js';
 import { RemoteDesktopManagementPrivacyWorker } from './services/remote-desktop-management-privacy-worker.js';
-import { setRemoteDesktopManagementPrivacyDispatcher } from './services/remote-desktop-management-privacy.js';
+import {
+  setRemoteDesktopManagementPrivacyDispatcher,
+  setRemoteDesktopPendingRouteCancellationDispatcher,
+} from './services/remote-desktop-management-privacy.js';
 import {
   createLazyPostgresUnattendedPasswordProofService,
   selectUnattendedPasswordServerSecret,
@@ -1850,9 +1853,14 @@ export function setupWebSocketUpgrade(server: import('node:http').Server, env: E
           counted = false;
           unauthenticatedDaemonCount = Math.max(0, unauthenticatedDaemonCount - 1);
         };
-        WsBridge.get(serverId).handleGuestRemoteDesktopConnection(ws, env.DB, ip);
         ws.once('close', decrement);
         ws.once('error', decrement);
+        const bridge = WsBridge.find(serverId);
+        if (!bridge) {
+          try { ws.close(1008, 'unavailable'); } catch { /* socket already gone */ }
+          return;
+        }
+        bridge.handleGuestRemoteDesktopConnection(ws, env.DB, ip);
       });
       return;
     }
@@ -2449,6 +2457,7 @@ async function main() {
   });
   await defaultPortForwardRouter.startCluster();
   await WsBridge.startRemoteDesktopIceUpdateCluster({ podId });
+  await WsBridge.startRemoteDesktopControlCluster({ podId });
   const guestOutboxAdapter = new PostgresRemoteDesktopGuestOutboxDeliveryAdapter(
     db,
     (serverId) => WsBridge.remoteDesktopGuestOutboxTarget(serverId),
@@ -2480,7 +2489,10 @@ async function main() {
     (error) => logger.error({ error, podId }, 'Remote desktop privacy worker failed'),
   );
   setRemoteDesktopManagementPrivacyDispatcher((command) => (
-    WsBridge.dispatchRemoteDesktopManagementPrivacy(command)
+    WsBridge.dispatchRemoteDesktopManagementPrivacyCluster(command)
+  ));
+  setRemoteDesktopPendingRouteCancellationDispatcher((command) => (
+    WsBridge.dispatchRemoteDesktopPendingRouteCancellationCluster(command)
   ));
   setRemoteDesktopShellLaunchContextDispatcher(
     WsBridge.remoteDesktopShellLaunchContextDispatcher(),
@@ -2536,11 +2548,13 @@ async function main() {
       throw new Error('remote_desktop_outbox_shutting_down');
     });
     setRemoteDesktopManagementPrivacyDispatcher(null);
+    setRemoteDesktopPendingRouteCancellationDispatcher(null);
     setRemoteDesktopShellLaunchContextDispatcher(null);
     stopAccountWatch();
     stopSessionIdentityNotify();
     await defaultPortForwardRouter.stopCluster();
     await WsBridge.stopRemoteDesktopIceUpdateCluster();
+    await WsBridge.stopRemoteDesktopControlCluster();
     await globalTaskHub.stop();
     await daemonPodRebalancer.stop();
     pushStreamHub.stop();

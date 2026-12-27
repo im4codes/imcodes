@@ -537,6 +537,10 @@ remoteDesktopGuestAccessRoutes.post('/remote-desktop/guest/privacy/begin', async
   if (!body || !isRemoteDesktopId(body.hostId)) {
     return c.json({ error: 'request_invalid' }, 400);
   }
+  const queryServerId = c.req.query('serverId');
+  if (queryServerId !== undefined && !/^[A-Za-z0-9_-]{1,128}$/.test(queryServerId)) {
+    return c.json({ error: 'request_invalid' }, 400);
+  }
   try {
     if (accountSession.kind === 'native') {
       const dispatcher = getRemoteDesktopShellLaunchContextDispatcher();
@@ -552,6 +556,9 @@ remoteDesktopGuestAccessRoutes.post('/remote-desktop/guest/privacy/begin', async
         onRedeemedTx: async (tx, binding) => {
           if (binding.hostId !== body.hostId) {
             throw new PrivacyBarrierError(PRIVACY_REFUSAL.EPOCH_MISMATCH);
+          }
+          if (queryServerId !== undefined && binding.executionServerId !== queryServerId) {
+            throw new PrivacyBarrierError(PRIVACY_REFUSAL.WRONG_POD);
           }
           const beginInput = {
             hostId: binding.hostId,
@@ -590,7 +597,9 @@ remoteDesktopGuestAccessRoutes.post('/remote-desktop/guest/privacy/begin', async
       hostId: body.hostId,
       fullEndpointEligible: async () => true,
     });
-    if (!endpoint) return c.json({ error: 'privacy_unavailable' }, 409);
+    if (!endpoint || (queryServerId !== undefined && endpoint.serverId !== queryServerId)) {
+      return c.json({ error: 'privacy_unavailable' }, 409);
+    }
     const now = await c.env.DB.transaction(readDatabaseClock);
     const epoch = await beginPrivacyEpoch(c.env.DB, {
       hostId: body.hostId,
@@ -627,6 +636,10 @@ remoteDesktopGuestAccessRoutes.post('/remote-desktop/guest/privacy/end', async (
     || !Number.isSafeInteger(body.revision) || (body.revision as number) <= 0) {
     return c.json({ error: 'request_invalid' }, 400);
   }
+  const queryServerId = c.req.query('serverId');
+  if (queryServerId !== undefined && !/^[A-Za-z0-9_-]{1,128}$/.test(queryServerId)) {
+    return c.json({ error: 'request_invalid' }, 400);
+  }
   try {
     await getOwnerRemoteDesktopHostSummary(c.env.DB, { accountSession, hostId: body.hostId });
     const now = await c.env.DB.transaction(readDatabaseClock);
@@ -636,6 +649,7 @@ remoteDesktopGuestAccessRoutes.post('/remote-desktop/guest/privacy/end', async (
         epochId: body.epochId,
         revision: body.revision as number,
         now,
+        ...(queryServerId !== undefined ? { expectedExecutionServerId: queryServerId } : {}),
       })
       : await endManagementWebPrivacy(c.env.DB, {
         hostId: body.hostId,

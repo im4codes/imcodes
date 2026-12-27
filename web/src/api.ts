@@ -3078,7 +3078,7 @@ export async function openSharedEntry(
   }
 
   try {
-    return await apiFetch<OpenSharedEntryResponse>('/api/shares/open', {
+    return await apiFetch<OpenSharedEntryResponse>(`/api/shares/open?serverId=${encodeURIComponent(sanitizedTarget.serverId)}`, {
       method: 'POST',
       body: JSON.stringify({ target: sanitizedTarget }),
       signal: controller.signal,

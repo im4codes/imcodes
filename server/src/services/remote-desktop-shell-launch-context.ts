@@ -187,6 +187,7 @@ export async function issueRemoteDesktopShellLaunchContext(input: {
   accountSession: AccountSession;
   hostId: string;
   dispatcher: RemoteDesktopShellLaunchContextDispatcher;
+  expectedExecutionServerId?: string;
   now?: number;
   ttlMs?: number;
 }): Promise<{
@@ -209,6 +210,9 @@ export async function issueRemoteDesktopShellLaunchContext(input: {
       hostId: input.hostId,
     });
     if (!isEndpointAuthority(endpoint)) return null;
+    if (input.expectedExecutionServerId && endpoint.serverId !== input.expectedExecutionServerId) {
+      return null;
+    }
     if (!await lockControlledEndpoint(tx, {
       ownerUserId: input.accountSession.userId,
       hostId: input.hostId,

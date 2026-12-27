@@ -548,7 +548,7 @@ describe('App Workspace Aggregate integration', () => {
       if (url.endsWith('/api/shares')) {
         return makeJsonResponse({ entries: sharedEntriesState });
       }
-      if (url.endsWith('/api/shares/open')) {
+      if (url.split('?')[0].endsWith('/api/shares/open')) {
         const body = init?.body ? JSON.parse(String(init.body)) as { target: Record<string, unknown> } : { target: {} };
         const target = body.target;
         openedShareTargets.push(target);
@@ -2000,7 +2000,7 @@ describe('App Workspace Aggregate integration', () => {
     const origFetch = fetchMock.getMockImplementation()!;
     fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input.toString();
-      if (url.endsWith('/api/shares/open')) {
+      if (url.split('?')[0].endsWith('/api/shares/open')) {
         const body = init?.body ? JSON.parse(String(init.body)) as { target: Record<string, unknown> } : { target: {} };
         const target = body.target;
         openedShareTargets.push(target);
@@ -4016,7 +4016,7 @@ describe('App Workspace Aggregate integration', () => {
     let resolveStaleShareOpen!: (res: Response) => void;
     fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input.toString();
-      if (url.endsWith('/api/shares/open')) {
+      if (url.split('?')[0].endsWith('/api/shares/open')) {
         return await new Promise<Response>((resolve) => {
           resolveStaleShareOpen = resolve;
         });
@@ -6485,7 +6485,7 @@ describe('App Workspace Aggregate integration', () => {
     const origFetch = fetchMock.getMockImplementation()!;
     fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input.toString();
-      if (url.endsWith('/api/shares/open')) {
+      if (url.split('?')[0].endsWith('/api/shares/open')) {
         const body = init?.body ? JSON.parse(String(init.body)) as { target: Record<string, unknown> } : { target: {} };
         const target = body.target;
         if (target.kind === 'subsession' && target.subSessionId === 'shchild1') {
@@ -6657,7 +6657,7 @@ describe('App Workspace Aggregate integration', () => {
     const origFetch = fetchMock.getMockImplementation()!;
     fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input.toString();
-      if (url.endsWith('/api/shares/open')) {
+      if (url.split('?')[0].endsWith('/api/shares/open')) {
         const body = init?.body ? JSON.parse(String(init.body)) as { target: Record<string, unknown> } : { target: {} };
         const target = body.target;
         if (target.kind === 'subsession' && target.subSessionId === 'rvchild1') {
@@ -6803,7 +6803,7 @@ describe('App Workspace Aggregate integration', () => {
     const origFetch = fetchMock.getMockImplementation()!;
     fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input.toString();
-      if (url.endsWith('/api/shares/open')) {
+      if (url.split('?')[0].endsWith('/api/shares/open')) {
         const body = init?.body ? JSON.parse(String(init.body)) as { target: { serverId?: string } } : { target: {} };
         if (body.target.serverId === 'srv-delayed-b') {
           bOpenCalls += 1;
@@ -6919,7 +6919,7 @@ describe('App Workspace Aggregate integration', () => {
     const origFetch = fetchMock.getMockImplementation()!;
     fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input.toString();
-      if (url.endsWith('/api/shares/open')) {
+      if (url.split('?')[0].endsWith('/api/shares/open')) {
         const body = init?.body ? JSON.parse(String(init.body)) as { target: { serverId?: string } } : { target: {} };
         if (body.target.serverId === 'srv-delayed-race') {
           bOpenCalls += 1;
@@ -7064,7 +7064,7 @@ describe('App Workspace Aggregate integration', () => {
     };
     fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input.toString();
-      if (url.endsWith('/api/shares/open')) {
+      if (url.split('?')[0].endsWith('/api/shares/open')) {
         const body = init?.body ? JSON.parse(String(init.body)) as { target: { serverId?: string } } : { target: {} };
         if (body.target.serverId === 'srv-probe-b') {
           bOpenCalls += 1;
@@ -7189,7 +7189,7 @@ describe('App Workspace Aggregate integration', () => {
     const origFetch = fetchMock.getMockImplementation()!;
     fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input.toString();
-      if (url.endsWith('/api/shares/open')) {
+      if (url.split('?')[0].endsWith('/api/shares/open')) {
         const body = init?.body ? JSON.parse(String(init.body)) as { target: { serverId?: string } } : { target: {} };
         if (body.target.serverId === 'srv-unc-win') {
           return makeJsonResponse({
@@ -7880,7 +7880,7 @@ describe('App Workspace Aggregate integration', () => {
       if (url.endsWith('/api/shares')) {
         return makeJsonResponse({ entries: expectedUser === 'user-comp-2' ? sharedEntriesState : [] });
       }
-      if (url.endsWith('/api/shares/open')) {
+      if (url.split('?')[0].endsWith('/api/shares/open')) {
         return makeJsonResponse({
           server: { id: 'srv-1', name: 'k1-srv-comp', status: 'active', lastHeartbeatAt: now },
           target: { kind: 'main', serverId: 'srv-1', sessionName: 'deck_shared_comp' },
@@ -8154,7 +8154,7 @@ describe('App Workspace Aggregate integration', () => {
       if (url.endsWith('/api/shares')) {
         return makeJsonResponse({ entries: expectedUser === 'user-comp-2' ? sharedEntriesState : [] });
       }
-      if (url.endsWith('/api/shares/open')) {
+      if (url.split('?')[0].endsWith('/api/shares/open')) {
         return makeJsonResponse({
           server: { id: 'srv-1', name: 'k1-srv-comp', status: 'active', lastHeartbeatAt: now },
           target: { kind: 'main', serverId: 'srv-1', sessionName: 'deck_shared_comp' },

@@ -2751,6 +2751,51 @@ export const REMOTE_DESKTOP_ICE_UPDATE_CHANNEL = 'remote_desktop.ice_servers_upd
 export const REMOTE_DESKTOP_ICE_UPDATE_ACK_CHANNEL = 'remote_desktop.ice_servers_update_ack';
 const REMOTE_DESKTOP_ICE_UPDATE_ACK_TIMEOUT_MS = 150;
 
+export const REMOTE_DESKTOP_CONTROL_CLUSTER_CHANNEL = 'remote_desktop.control_cluster';
+export const REMOTE_DESKTOP_CONTROL_CLUSTER_ACK_CHANNEL = 'remote_desktop.control_cluster_ack';
+export const BOT_INBOUND_ROUTE_CLUSTER_CHANNEL = 'bot.inbound_route';
+const REMOTE_DESKTOP_CONTROL_CLUSTER_ACK_TIMEOUT_MS = 500;
+
+type RemoteDesktopControlClusterEnvelope =
+  | {
+      kind: 'privacy_command';
+      originPodId: string;
+      requestId: string;
+      command: RemoteDesktopManagementPrivacyCommand;
+    }
+  | {
+      kind: 'pending_route_cancel';
+      originPodId: string;
+      requestId: string;
+      command: RemoteDesktopPendingRouteCancellationCommand;
+    }
+  | {
+      kind: 'shell_endpoint_query';
+      originPodId: string;
+      requestId: string;
+      input: { ownerUserId: string; hostId: string };
+    }
+  | {
+      kind: 'shell_launch_dispatch';
+      originPodId: string;
+      requestId: string;
+      input: Parameters<RemoteDesktopShellLaunchContextDispatcher['dispatch']>[0];
+    };
+
+type RemoteDesktopControlClusterAckEnvelope = {
+  originPodId: string;
+  requestId: string;
+  ok: boolean;
+  endpoint?: RemoteDesktopShellEndpointAuthority | null;
+  ambiguous?: boolean;
+};
+
+type BotInboundRouteClusterEnvelope = {
+  originPodId: string;
+  serverId: string;
+  payload: string;
+};
+
 interface RemoteDesktopIceUpdateParams {
   serverId?: string;
   sessionId?: string;
@@ -5570,26 +5615,128 @@ export class WsBridge {
     return {
       currentControlledEndpoint: async (input) => {
         let selected: RemoteDesktopShellEndpointAuthority | null = null;
+        let ambiguous = false;
         for (const bridge of WsBridge.instances.values()) {
           const candidate = await bridge.currentRemoteDesktopShellEndpoint(input);
           if (!candidate) continue;
           // More than one live controlled endpoint for one canonical host is
           // ambiguous presentation identity, not a reason to pick the first.
-          if (selected) return null;
+          if (selected) {
+            ambiguous = true;
+            selected = null;
+            break;
+          }
           selected = candidate;
         }
-        return selected;
+        const bus = WsBridge.remoteDesktopControlBus ?? getClusterPubSubBus();
+        if (!bus) return ambiguous ? null : selected;
+        const originPodId = WsBridge.remoteDesktopControlPodId ?? getPodIdentity();
+        const requestId = randomUUID();
+        const envelope: RemoteDesktopControlClusterEnvelope = {
+          kind: 'shell_endpoint_query',
+          originPodId,
+          requestId,
+          input,
+        };
+        const awaitAck = WsBridge.remoteDesktopControlAckUnsub !== null;
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        const ackPromise = awaitAck
+          ? new Promise<void>((resolve) => {
+              timer = setTimeout(resolve, REMOTE_DESKTOP_CONTROL_CLUSTER_ACK_TIMEOUT_MS);
+              timer.unref?.();
+            })
+          : null;
+        if (awaitAck) {
+          WsBridge.pendingRemoteDesktopControlAcks.set(requestId, {
+            onAck: (ack) => {
+              if (ack.ambiguous) {
+                ambiguous = true;
+                selected = null;
+                return;
+              }
+              if (ack.endpoint) {
+                if (selected && (
+                  selected.serverId !== ack.endpoint.serverId
+                  || selected.endpointGeneration !== ack.endpoint.endpointGeneration
+                )) {
+                  ambiguous = true;
+                  selected = null;
+                } else if (!selected && !ambiguous) {
+                  selected = ack.endpoint;
+                }
+              }
+            },
+          });
+        }
+        try {
+          await bus.publish(REMOTE_DESKTOP_CONTROL_CLUSTER_CHANNEL, JSON.stringify(envelope));
+          if (ackPromise) await ackPromise;
+        } catch (err) {
+          logger.warn({ err, hostId: input.hostId }, 'Remote desktop shell endpoint cross-pod query failed');
+        } finally {
+          if (timer) clearTimeout(timer);
+          WsBridge.pendingRemoteDesktopControlAcks.delete(requestId);
+        }
+        return ambiguous ? null : selected;
       },
       dispatch: async (input) => {
-        const bridge = WsBridge.instances.get(input.executionServerId);
-        return bridge?.trySendRemoteDesktopShellLaunchContext(
+        const localBridge = WsBridge.instances.get(input.executionServerId);
+        if (await localBridge?.trySendRemoteDesktopShellLaunchContext(
           input.ownerUserId,
           input.hostId,
           input.context,
           input.endpointGeneration,
-        ) ?? false;
+        )) {
+          return true;
+        }
+        return WsBridge.requestRemoteDesktopControlCluster({
+          kind: 'shell_launch_dispatch',
+          input,
+        });
       },
     };
+  }
+
+  static async dispatchRemoteDesktopManagementPrivacyCluster(
+    command: RemoteDesktopManagementPrivacyCommand,
+  ): Promise<boolean> {
+    if (WsBridge.dispatchRemoteDesktopManagementPrivacy(command)) return true;
+    return WsBridge.requestRemoteDesktopControlCluster({
+      kind: 'privacy_command',
+      command,
+    });
+  }
+
+  static async dispatchRemoteDesktopPendingRouteCancellationCluster(
+    command: RemoteDesktopPendingRouteCancellationCommand,
+  ): Promise<boolean> {
+    if (WsBridge.dispatchRemoteDesktopPendingRouteCancellation(command)) return true;
+    return WsBridge.requestRemoteDesktopControlCluster({
+      kind: 'pending_route_cancel',
+      command,
+    });
+  }
+
+  static async dispatchInboundRouteCluster(serverId: string, payload: string): Promise<boolean> {
+    const localBridge = WsBridge.find(serverId);
+    if (localBridge?.isDaemonConnected()) {
+      localBridge.sendToDaemon(payload);
+      return true;
+    }
+    const bus = WsBridge.remoteDesktopControlBus ?? getClusterPubSubBus();
+    if (!bus) {
+      logger.info({ serverId }, 'No connected daemon on pod and no cluster bus for routeInbound');
+      return false;
+    }
+    const originPodId = WsBridge.remoteDesktopControlPodId ?? getPodIdentity();
+    const envelope: BotInboundRouteClusterEnvelope = { originPodId, serverId, payload };
+    try {
+      await bus.publish(BOT_INBOUND_ROUTE_CLUSTER_CHANNEL, JSON.stringify(envelope));
+      return true;
+    } catch (err) {
+      logger.warn({ err, serverId }, 'routeInbound cross-pod publish failed');
+      return false;
+    }
   }
 
   static dispatchRemoteDesktopPendingRouteCancellation(
@@ -10798,6 +10945,7 @@ export class WsBridge {
       quarantineTimer = null;
       this.remoteDesktopRouter.dropSocket(ws);
       try { ws.close(1008, 'unavailable'); } catch { /* socket already gone */ }
+      this.maybeCleanup();
     };
     quarantineTimer = setTimeout(
       closeUniformly,
@@ -10871,6 +11019,7 @@ export class WsBridge {
       if (quarantineTimer) clearTimeout(quarantineTimer);
       quarantineTimer = null;
       this.remoteDesktopRouter.dropSocket(ws);
+      this.maybeCleanup();
     });
     ws.once('error', closeUniformly);
   }
@@ -11448,6 +11597,9 @@ export class WsBridge {
       // Track terminal subscriptions for binary routing + ref-counted daemon forwarding
       if (msg.type === 'terminal.subscribe' && typeof msg.session === 'string') {
         const sessionName = msg.session;
+        if (shareState && !shareStateCoversSession(shareState, sessionName)) {
+          return;
+        }
         const rawMode = typeof msg.raw === 'boolean' ? msg.raw : true;
         const revision = this.bumpTerminalSubscriptionRevision(ws, sessionName);
         let socketPendingSubs = this.pendingTerminalSubscribes.get(ws);
@@ -11462,6 +11614,8 @@ export class WsBridge {
               return;
             }
             if (!this.isCurrentTerminalSubscriptionRevision(ws, sessionName, revision)) return;
+            const shareNow = this.browserShareStates.get(ws);
+            if (shareNow && !shareStateCoversSession(shareNow, sessionName)) return;
             this.addBrowserSessionSubscription(ws, sessionName, rawMode, raw, revision);
           })
           .finally(() => {
@@ -11474,6 +11628,9 @@ export class WsBridge {
         socketPendingSubs.set(sessionName, subPromise);
         return;
       } else if (msg.type === 'terminal.unsubscribe' && typeof msg.session === 'string') {
+        if (shareState && !shareStateCoversSession(shareState, msg.session)) {
+          return;
+        }
         this.removeBrowserSessionSubscription(ws, msg.session);
         return; // forwarding handled inside (only on 1→0)
       }
@@ -11521,6 +11678,9 @@ export class WsBridge {
       // Track transport (chat) subscriptions for session-scoped transport event delivery
       if (msg.type === TRANSPORT_MSG.CHAT_SUBSCRIBE && typeof msg.sessionId === 'string') {
         const sessionId = msg.sessionId;
+        if (shareState && !shareStateCoversSession(shareState, sessionId)) {
+          return;
+        }
         const hasForceHistoryFlag = Object.prototype.hasOwnProperty.call(msg, 'forceHistory');
         const forceHistory = (msg as { forceHistory?: unknown }).forceHistory === true;
         const alreadySubscribed = this.transportSubscriptions.get(ws)?.has(sessionId) ?? false;
@@ -11532,6 +11692,8 @@ export class WsBridge {
           }
           if (!this.isCurrentTransportSubscriptionRevision(ws, sessionId, revision)) return;
           if (ws.readyState !== WebSocket.OPEN) return;
+          const shareNow = this.browserShareStates.get(ws);
+          if (shareNow && !shareStateCoversSession(shareNow, sessionId)) return;
           this.transportSubscriptions.get(ws)?.add(sessionId);
           // Client v2 can explicitly send forceHistory:false to repair the
           // transport live subscription after a foreground probe without
@@ -11544,6 +11706,9 @@ export class WsBridge {
         return;
       }
       if (msg.type === TRANSPORT_MSG.CHAT_UNSUBSCRIBE && typeof msg.sessionId === 'string') {
+        if (shareState && !shareStateCoversSession(shareState, msg.sessionId)) {
+          return;
+        }
         this.bumpTransportSubscriptionRevision(ws, msg.sessionId);
         this.transportSubscriptions.get(ws)?.delete(msg.sessionId);
         return;
@@ -18769,6 +18934,7 @@ export class WsBridge {
       this.emitInflightFailure(entry, ACK_FAILURE_DAEMON_OFFLINE);
       this.removeInflight(entry.commandId);
     }
+    this.remoteDesktopRouter.stopAll(REMOTE_DESKTOP_TERMINAL_REASON.CAPABILITY_UNAVAILABLE);
     this.maybeCleanup();
   }
 
@@ -25194,6 +25360,192 @@ export class WsBridge {
   private static remoteDesktopIceUpdateAckUnsub: (() => Promise<void> | void) | null = null;
   private static pendingRemoteDesktopIceUpdateAcks = new Map<string, { add: (count: number, fromPodId: string) => void }>();
 
+  private static remoteDesktopControlBus: ClusterPubSubBus | null = null;
+  private static remoteDesktopControlPodId: string | null = null;
+  private static remoteDesktopControlUnsub: (() => Promise<void> | void) | null = null;
+  private static remoteDesktopControlAckUnsub: (() => Promise<void> | void) | null = null;
+  private static botInboundRouteUnsub: (() => Promise<void> | void) | null = null;
+  private static pendingRemoteDesktopControlAcks = new Map<string, { onAck: (ack: RemoteDesktopControlClusterAckEnvelope) => void }>();
+
+  private static async requestRemoteDesktopControlCluster(
+    payload:
+      | { kind: 'privacy_command'; command: RemoteDesktopManagementPrivacyCommand }
+      | { kind: 'pending_route_cancel'; command: RemoteDesktopPendingRouteCancellationCommand }
+      | { kind: 'shell_launch_dispatch'; input: Parameters<RemoteDesktopShellLaunchContextDispatcher['dispatch']>[0] },
+  ): Promise<boolean> {
+    const bus = WsBridge.remoteDesktopControlBus ?? getClusterPubSubBus();
+    if (!bus) return false;
+    const originPodId = WsBridge.remoteDesktopControlPodId ?? getPodIdentity();
+    const requestId = randomUUID();
+    const envelope: RemoteDesktopControlClusterEnvelope = {
+      ...payload,
+      originPodId,
+      requestId,
+    };
+    const awaitAck = WsBridge.remoteDesktopControlAckUnsub !== null;
+    if (!awaitAck) {
+      try {
+        await bus.publish(REMOTE_DESKTOP_CONTROL_CLUSTER_CHANNEL, JSON.stringify(envelope));
+        return false;
+      } catch {
+        return false;
+      }
+    }
+    let resolved = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const ackPromise = new Promise<boolean>((resolve) => {
+      const done = (ok: boolean) => {
+        if (resolved) return;
+        resolved = true;
+        if (timer) clearTimeout(timer);
+        WsBridge.pendingRemoteDesktopControlAcks.delete(requestId);
+        resolve(ok);
+      };
+      timer = setTimeout(() => done(false), REMOTE_DESKTOP_CONTROL_CLUSTER_ACK_TIMEOUT_MS);
+      timer.unref?.();
+      WsBridge.pendingRemoteDesktopControlAcks.set(requestId, {
+        onAck: (ack) => {
+          if (ack.ok) done(true);
+        },
+      });
+    });
+    try {
+      await bus.publish(REMOTE_DESKTOP_CONTROL_CLUSTER_CHANNEL, JSON.stringify(envelope));
+      return await ackPromise;
+    } catch (err) {
+      logger.warn({ err, kind: payload.kind }, 'Remote desktop control cluster publish failed');
+      if (timer) clearTimeout(timer);
+      WsBridge.pendingRemoteDesktopControlAcks.delete(requestId);
+      return false;
+    }
+  }
+
+  static async startRemoteDesktopControlCluster(options?: {
+    bus?: ClusterPubSubBus | null;
+    podId?: string;
+  }): Promise<() => Promise<void>> {
+    await WsBridge.stopRemoteDesktopControlCluster();
+    const bus = options?.bus !== undefined ? options.bus : getClusterPubSubBus();
+    if (!bus) return async () => {};
+    const podId = options?.podId?.trim() || getPodIdentity();
+    const sendAck = (targetPodId: string, ack: RemoteDesktopControlClusterAckEnvelope) => {
+      const ackPayload = JSON.stringify(ack);
+      const publishAck = bus.publishToPod
+        ? bus.publishToPod(targetPodId, REMOTE_DESKTOP_CONTROL_CLUSTER_ACK_CHANNEL, ackPayload)
+        : bus.publish(REMOTE_DESKTOP_CONTROL_CLUSTER_ACK_CHANNEL, ackPayload);
+      void Promise.resolve(publishAck).catch((err) => {
+        logger.warn({ err, requestId: ack.requestId }, 'Remote desktop control cluster ack publish failed');
+      });
+    };
+    const unsubControl = await bus.subscribe(REMOTE_DESKTOP_CONTROL_CLUSTER_CHANNEL, (raw) => {
+      void (async () => {
+        let msg: RemoteDesktopControlClusterEnvelope;
+        try {
+          msg = JSON.parse(raw) as RemoteDesktopControlClusterEnvelope;
+        } catch {
+          return;
+        }
+        if (!msg || typeof msg !== 'object' || msg.originPodId === podId || !msg.requestId) return;
+        if (msg.kind === 'privacy_command') {
+          const ok = WsBridge.dispatchRemoteDesktopManagementPrivacy(msg.command);
+          if (ok) sendAck(msg.originPodId, { originPodId: podId, requestId: msg.requestId, ok: true });
+          return;
+        }
+        if (msg.kind === 'pending_route_cancel') {
+          const ok = WsBridge.dispatchRemoteDesktopPendingRouteCancellation(msg.command);
+          if (ok) sendAck(msg.originPodId, { originPodId: podId, requestId: msg.requestId, ok: true });
+          return;
+        }
+        if (msg.kind === 'shell_launch_dispatch') {
+          const bridge = WsBridge.instances.get(msg.input.executionServerId);
+          const ok = (await bridge?.trySendRemoteDesktopShellLaunchContext(
+            msg.input.ownerUserId,
+            msg.input.hostId,
+            msg.input.context,
+            msg.input.endpointGeneration,
+          )) ?? false;
+          if (ok) sendAck(msg.originPodId, { originPodId: podId, requestId: msg.requestId, ok: true });
+          return;
+        }
+        if (msg.kind === 'shell_endpoint_query') {
+          let selected: RemoteDesktopShellEndpointAuthority | null = null;
+          let ambiguous = false;
+          for (const bridge of WsBridge.instances.values()) {
+            const candidate = await bridge.currentRemoteDesktopShellEndpoint(msg.input);
+            if (!candidate) continue;
+            if (selected) {
+              ambiguous = true;
+              selected = null;
+              break;
+            }
+            selected = candidate;
+          }
+          if (ambiguous || selected) {
+            sendAck(msg.originPodId, {
+              originPodId: podId,
+              requestId: msg.requestId,
+              ok: true,
+              endpoint: selected,
+              ...(ambiguous ? { ambiguous: true } : {}),
+            });
+          }
+        }
+      })();
+    });
+    let unsubAck: (() => Promise<void> | void) | null = null;
+    let unsubInbound: (() => Promise<void> | void) | null = null;
+    try {
+      unsubAck = await bus.subscribe(REMOTE_DESKTOP_CONTROL_CLUSTER_ACK_CHANNEL, (raw) => {
+        let ack: RemoteDesktopControlClusterAckEnvelope;
+        try {
+          ack = JSON.parse(raw) as RemoteDesktopControlClusterAckEnvelope;
+        } catch {
+          return;
+        }
+        if (!ack || typeof ack !== 'object' || ack.originPodId === podId || !ack.requestId) return;
+        WsBridge.pendingRemoteDesktopControlAcks.get(ack.requestId)?.onAck(ack);
+      });
+      unsubInbound = await bus.subscribe(BOT_INBOUND_ROUTE_CLUSTER_CHANNEL, (raw) => {
+        let env: BotInboundRouteClusterEnvelope;
+        try {
+          env = JSON.parse(raw) as BotInboundRouteClusterEnvelope;
+        } catch {
+          return;
+        }
+        if (!env || typeof env !== 'object' || env.originPodId === podId || !env.serverId || typeof env.payload !== 'string') return;
+        const bridge = WsBridge.find(env.serverId);
+        if (bridge?.isDaemonConnected()) {
+          bridge.sendToDaemon(env.payload);
+        }
+      });
+    } catch (err) {
+      await Promise.resolve(unsubControl()).catch(() => {});
+      if (unsubAck) await Promise.resolve(unsubAck()).catch(() => {});
+      throw err;
+    }
+    WsBridge.remoteDesktopControlBus = bus;
+    WsBridge.remoteDesktopControlPodId = podId;
+    WsBridge.remoteDesktopControlUnsub = unsubControl;
+    WsBridge.remoteDesktopControlAckUnsub = unsubAck;
+    WsBridge.botInboundRouteUnsub = unsubInbound;
+    return () => WsBridge.stopRemoteDesktopControlCluster();
+  }
+
+  static async stopRemoteDesktopControlCluster(): Promise<void> {
+    const unsubControl = WsBridge.remoteDesktopControlUnsub;
+    const unsubAck = WsBridge.remoteDesktopControlAckUnsub;
+    const unsubInbound = WsBridge.botInboundRouteUnsub;
+    WsBridge.remoteDesktopControlBus = null;
+    WsBridge.remoteDesktopControlPodId = null;
+    WsBridge.remoteDesktopControlUnsub = null;
+    WsBridge.remoteDesktopControlAckUnsub = null;
+    WsBridge.botInboundRouteUnsub = null;
+    WsBridge.pendingRemoteDesktopControlAcks.clear();
+    if (unsubControl) await Promise.resolve(unsubControl()).catch(() => {});
+    if (unsubAck) await Promise.resolve(unsubAck()).catch(() => {});
+    if (unsubInbound) await Promise.resolve(unsubInbound()).catch(() => {});
+  }
+
   static async startRemoteDesktopIceUpdateCluster(options?: {
     bus?: ClusterPubSubBus | null;
     podId?: string;
@@ -27023,6 +27375,7 @@ export class WsBridge {
       && this.tcpTunnelSessions.size === 0
       && this.pendingTcpTunnelRegistrations.size === 0
       && this.tcpTunnelStreams.size === 0
+      && !this.remoteDesktopRouter.hasActiveSessions()
       && !this.hasPendingAutoBootstrapWork()
     ) {
       this.dispose();
@@ -27052,6 +27405,7 @@ export class WsBridge {
     this.clearAutoUpgradeRetryTimer();
     this.clearPendingIdlePushes();
     this.closeAllTcpTunnels(1001, 'bridge_disposed');
+    this.remoteDesktopRouter.stopAll(REMOTE_DESKTOP_TERMINAL_REASON.INTERNAL_ERROR);
     this.clearPendingDaemonTunnelAbortsForGeneration();
     for (const pending of this.pendingTerminalReplayRequests.values()) {
       clearTimeout(pending.timer);
