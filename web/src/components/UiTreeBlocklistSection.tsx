@@ -229,7 +229,7 @@ export function UiTreeBlocklistSection({ compact = false }: UiTreeBlocklistSecti
           disabled={!canMutate || isDefault}
           onClick={() => { void handleReset(); }}
           class="settings-btn-secondary"
-          style={{ whiteSpace: 'nowrap', flexShrink: 0, opacity: (!canMutate || isDefault) ? 0.5 : 1 }}
+          style={{ whiteSpace: 'nowrap', flexShrink: 0 }}
         >
           {t('settings.ui_tree_blocklist.reset_default')}
         </button>

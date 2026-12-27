@@ -29685,6 +29685,11 @@ button.quick-agent-delegation-preset.active {
   font-weight: 500;
 }
 
+.settings-btn-secondary:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
 .settings-back-btn {
   flex: 0 0 auto;
   padding: 8px 14px;

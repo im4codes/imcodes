@@ -11,6 +11,8 @@ import {
   writeSharedServerSession,
 } from '../src/server-tab-state.js';
 import { writeCachedServerSessions } from '../src/session-list-cache.js';
+import { buildPaneSessionKey } from '../src/aggregate-ws-pool.js';
+import { getCurrentAuthScopeKey } from '../src/stores/auth-scope.js';
 
 const {
   apiFetchMock,
@@ -1217,7 +1219,9 @@ describe('Server switch tab restoration race', () => {
     });
     expect(readServerSession('srv-a')).toBe('deck_own_2');
     expect(readSharedServerSession('vm-124-pub')).toBe('deck_shared_2');
-    expect(JSON.parse(localStorage.getItem('rcc_open_subs_deck_shared_2') ?? '[]')).toEqual(['sub_shared_2']);
+    const scopedOpenSubsKey = `rcc_open_subs_v2_${encodeURIComponent(getCurrentAuthScopeKey())}_vm-124-pub_deck_shared_2`;
+    expect(JSON.parse(localStorage.getItem(scopedOpenSubsKey) ?? '[]')).toEqual(['sub_shared_2']);
+    expect(localStorage.getItem('rcc_open_subs_deck_shared_2')).toBeNull();
 
     // Switch back to shared server vm-124-pub: must restore deck_shared_2 AND subwin-sub_shared_2!
     const sharedServerBtnAgain = Array.from(view.container.querySelectorAll('button')).find((b) =>
@@ -1666,13 +1670,24 @@ describe('Server switch tab restoration race', () => {
     history.replaceState(null, '', '/#/srv-a');
     localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: window.location.origin }));
     localStorage.setItem('rcc_server', 'srv-a');
-    // Pinned tab is deck_hotwave_brain (and deck_shared_hotwave for shared server, plus deck_b_only on srv-b).
+    // Pinned tab uses legacy bare entry for owner srv-a, and account+server scoped keys for vm-124-pub and srv-b.
     localStorage.setItem('rcc_sync_tab_pinned', JSON.stringify({
-      v: ['deck_hotwave_brain', 'deck_shared_hotwave', 'deck_b_only'],
+      v: [
+        'deck_hotwave_brain',
+        buildPaneSessionKey('vm-124-pub', 'deck_shared_hotwave', { accountUserId: 'user-1' }),
+        buildPaneSessionKey('srv-b', 'deck_b_only', { accountUserId: 'user-1' }),
+      ],
       t: 1,
     }));
     localStorage.setItem('rcc_sync_tab_order', JSON.stringify({
-      v: ['deck_welcome_brain', 'deck_alpha_brain', 'deck_hotwave_brain', 'deck_shared_welcome', 'deck_shared_alpha', 'deck_shared_hotwave'],
+      v: [
+        'deck_welcome_brain',
+        'deck_alpha_brain',
+        'deck_hotwave_brain',
+        buildPaneSessionKey('vm-124-pub', 'deck_shared_welcome', { accountUserId: 'user-1' }),
+        buildPaneSessionKey('vm-124-pub', 'deck_shared_alpha', { accountUserId: 'user-1' }),
+        buildPaneSessionKey('vm-124-pub', 'deck_shared_hotwave', { accountUserId: 'user-1' }),
+      ],
       t: 1,
     }));
     // Cached sessions on srv-a have raw/alphabetical order BEFORE deck_hotwave_brain, and NO remembered tab.
@@ -1791,5 +1806,62 @@ describe('Server switch tab restoration race', () => {
       expect(view.queryByTestId('pane-srv-b-deck_b_only')?.getAttribute('data-active')).toBe('true');
     });
     expect(readServerSession('srv-a')).toBe('target-tab');
+  }, 15_000);
+
+  it('freezes legacy rcc_sync_tab_pinned owner to srv-a and does not leak bare pins to a different server', async () => {
+    history.replaceState(null, '', '/#/srv-a');
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: window.location.origin }));
+    localStorage.setItem('rcc_server', 'srv-a');
+    // Only bare synced legacy keys exist (no rcc_tab_pinned / rcc_tab_order / rcc_viewModes).
+    localStorage.setItem('rcc_sync_tab_pinned', JSON.stringify({
+      v: ['deck_hotwave_brain', 'deck_b_hotwave'],
+      t: 1,
+    }));
+    writeCachedServerSessions('srv-a', [
+      { name: 'deck_alpha_brain', project: 'Alpha', role: 'brain', state: 'idle', agentType: 'codex-sdk', runtimeType: 'transport' } as any,
+      { name: 'deck_hotwave_brain', project: 'Hotwave', role: 'brain', state: 'idle', agentType: 'codex-sdk', runtimeType: 'transport' } as any,
+    ]);
+    writeCachedServerSessions('srv-b', [
+      { name: 'deck_b_alpha', project: 'BAlpha', role: 'brain', state: 'idle', agentType: 'codex-sdk', runtimeType: 'transport' } as any,
+      { name: 'deck_b_hotwave', project: 'BHotwave', role: 'brain', state: 'idle', agentType: 'codex-sdk', runtimeType: 'transport' } as any,
+    ]);
+
+    apiFetchMock.mockImplementation((path: string) => {
+      if (path === '/api/auth/user/me') return Promise.resolve({ id: 'user-1' });
+      if (path.startsWith('/api/watch/sessions')) return Promise.resolve({ sessions: [] });
+      if (path === '/api/server') {
+        return Promise.resolve({
+          servers: [
+            { id: 'srv-a', name: 'Server A', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 1 },
+            { id: 'srv-b', name: 'Server B', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 2 },
+          ],
+        });
+      }
+      if (path === '/api/server/srv-a/sessions') {
+        return Promise.resolve({
+          sessions: [restRow('deck_alpha_brain', 'Alpha'), restRow('deck_hotwave_brain', 'Hotwave')],
+        });
+      }
+      if (path === '/api/server/srv-b/sessions') {
+        return Promise.resolve({
+          sessions: [restRow('deck_b_alpha', 'BAlpha'), restRow('deck_b_hotwave', 'BHotwave')],
+        });
+      }
+      return Promise.resolve({});
+    });
+
+    const { App } = await import('../src/app.js');
+    const view = render(<App />);
+
+    // Owner server srv-a honors bare legacy rcc_sync_tab_pinned entry.
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-srv-a-deck_hotwave_brain')?.getAttribute('data-active')).toBe('true');
+    });
+
+    // Different server srv-b must NOT inherit bare 'deck_b_hotwave' pin -> picks alphabetical deck_b_alpha.
+    fireEvent.click(view.container.querySelector('button.server-icon-server[aria-label="Server B"]') as HTMLButtonElement);
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-srv-b-deck_b_alpha')?.getAttribute('data-active')).toBe('true');
+    });
   }, 15_000);
 });

@@ -1310,7 +1310,9 @@ function readOrFreezeLegacySessionPrefOwner(fallbackServerId: string | null, fal
     const hasLegacy = Boolean(
       localStorage.getItem('rcc_tab_pinned')
       || localStorage.getItem('rcc_tab_order')
-      || localStorage.getItem('rcc_viewModes'),
+      || localStorage.getItem('rcc_viewModes')
+      || localStorage.getItem('rcc_sync_tab_pinned')
+      || localStorage.getItem('rcc_sync_tab_order'),
     );
     if (hasLegacy && fallbackServerId) {
       const owner: LegacySessionPrefOwner = {
@@ -1374,6 +1376,67 @@ function isSessionTabPinnedScoped(
 ): boolean {
   if (pinnedTabs.has(buildScopedTargetKey(serverId, sessionName, relayOrigin, accountUserId))) return true;
   return canUseLegacyBareSessionPref(serverId, relayOrigin, legacyServerId, accountUserId, legacyAccountUserId) && pinnedTabs.has(sessionName);
+}
+
+function scopePinnedSessionTabsForServer(
+  rawPinned: ReadonlySet<string>,
+  serverId: string | null | undefined,
+  relayOrigin: string | null | undefined,
+  accountUserId: string | null | undefined,
+  legacyServerId: string | null | undefined,
+  legacyAccountUserId: string | null | undefined,
+): Set<string> {
+  const next = new Set<string>();
+  const prefix = buildScopedTargetKey(serverId, '', relayOrigin, accountUserId);
+  const allowLegacy = canUseLegacyBareSessionPref(
+    serverId,
+    relayOrigin,
+    legacyServerId,
+    accountUserId,
+    legacyAccountUserId,
+  );
+  for (const entry of rawPinned) {
+    if (entry.startsWith(prefix)) {
+      const name = entry.slice(prefix.length);
+      if (name) next.add(name);
+    } else if (allowLegacy && !entry.includes('\0') && !entry.includes('\u0001') && !entry.includes('\u0002')) {
+      next.add(entry);
+    }
+  }
+  return next;
+}
+
+function scopeSessionTabOrderForServer(
+  rawOrder: readonly string[],
+  serverId: string | null | undefined,
+  relayOrigin: string | null | undefined,
+  accountUserId: string | null | undefined,
+  legacyServerId: string | null | undefined,
+  legacyAccountUserId: string | null | undefined,
+): string[] {
+  const prefix = buildScopedTargetKey(serverId, '', relayOrigin, accountUserId);
+  const allowLegacy = canUseLegacyBareSessionPref(
+    serverId,
+    relayOrigin,
+    legacyServerId,
+    accountUserId,
+    legacyAccountUserId,
+  );
+  const next: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of rawOrder) {
+    if (entry.startsWith(prefix)) {
+      const name = entry.slice(prefix.length);
+      if (name && !seen.has(name)) {
+        seen.add(name);
+        next.push(name);
+      }
+    } else if (allowLegacy && !entry.includes('\0') && !entry.includes('\u0001') && !entry.includes('\u0002') && !seen.has(entry)) {
+      seen.add(entry);
+      next.push(entry);
+    }
+  }
+  return next;
 }
 
 function loadPersistedMaximizedSubSessionIds(
@@ -6271,31 +6334,21 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     0,
   );
   const pinnedTabs = useMemo(() => new Set(pinnedTabsArr), [pinnedTabsArr]);
+  const rawPinnedTabsRef = useRef(pinnedTabs);
+  rawPinnedTabsRef.current = pinnedTabs;
   const activePinnedAccountUserId: string | null = activeAggregateRelayUrl
     ? null
     : (selectedServerId && !ownedServerIdsRef.current.has(selectedServerId)
         ? (servers.find((srv) => srv.id === selectedServerId)?.accountUserId ?? auth?.userId ?? null)
         : (auth?.userId ?? null));
-  const scopedPinnedTabs = useMemo(() => {
-    const next = new Set<string>();
-    const prefix = buildScopedTargetKey(selectedServerId, '', activeAggregateRelayUrl, activePinnedAccountUserId);
-    const allowLegacy = canUseLegacyBareSessionPref(
-      selectedServerId,
-      activeAggregateRelayUrl,
-      legacySessionPrefServerIdRef.current,
-      activePinnedAccountUserId,
-      legacySessionPrefAccountUserIdRef.current,
-    );
-    for (const entry of pinnedTabs) {
-      if (entry.startsWith(prefix)) {
-        const name = entry.slice(prefix.length);
-        if (name) next.add(name);
-      } else if (allowLegacy && !entry.includes('\0') && !entry.includes('\u0001') && !entry.includes('\u0002')) {
-        next.add(entry);
-      }
-    }
-    return next;
-  }, [activeAggregateRelayUrl, activePinnedAccountUserId, pinnedTabs, selectedServerId]);
+  const scopedPinnedTabs = useMemo(() => scopePinnedSessionTabsForServer(
+    pinnedTabs,
+    selectedServerId,
+    activeAggregateRelayUrl,
+    activePinnedAccountUserId,
+    legacySessionPrefServerIdRef.current,
+    legacySessionPrefAccountUserIdRef.current,
+  ), [activeAggregateRelayUrl, activePinnedAccountUserId, pinnedTabs, selectedServerId]);
   const setScopedPinnedTabsArr = useStableCallback((
     value: string[] | ((prev: string[]) => string[]),
   ) => {
@@ -6345,31 +6398,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     readLegacyTabOrder(),
     0,
   );
-  const scopedTabOrder = useMemo(() => {
-    const prefix = buildScopedTargetKey(selectedServerId, '', activeAggregateRelayUrl, activePinnedAccountUserId);
-    const allowLegacy = canUseLegacyBareSessionPref(
-      selectedServerId,
-      activeAggregateRelayUrl,
-      legacySessionPrefServerIdRef.current,
-      activePinnedAccountUserId,
-      legacySessionPrefAccountUserIdRef.current,
-    );
-    const next: string[] = [];
-    const seen = new Set<string>();
-    for (const entry of tabOrder) {
-      if (entry.startsWith(prefix)) {
-        const name = entry.slice(prefix.length);
-        if (name && !seen.has(name)) {
-          seen.add(name);
-          next.push(name);
-        }
-      } else if (allowLegacy && !entry.includes('\0') && !entry.includes('\u0001') && !entry.includes('\u0002') && !seen.has(entry)) {
-        seen.add(entry);
-        next.push(entry);
-      }
-    }
-    return next;
-  }, [activeAggregateRelayUrl, activePinnedAccountUserId, selectedServerId, tabOrder]);
+  const rawTabOrderRef = useRef(tabOrder);
+  rawTabOrderRef.current = tabOrder;
+  const scopedTabOrder = useMemo(() => scopeSessionTabOrderForServer(
+    tabOrder,
+    selectedServerId,
+    activeAggregateRelayUrl,
+    activePinnedAccountUserId,
+    legacySessionPrefServerIdRef.current,
+    legacySessionPrefAccountUserIdRef.current,
+  ), [activeAggregateRelayUrl, activePinnedAccountUserId, selectedServerId, tabOrder]);
   const setScopedTabOrder = useStableCallback((
     value: string[] | ((prev: string[]) => string[]),
   ) => {
@@ -10457,7 +10495,26 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const matchedExplicitHash = Boolean(explicitHashSession && scopedNavigableNames.includes(explicitHashSession));
     const matchedRemembered = Boolean(remembered && scopedNavigableNames.includes(remembered));
     const usedFallback = !incogHit && !(explicitHashSession ? matchedExplicitHash : matchedRemembered);
-    const tabPreference = { tabOrder: tabOrderRef.current, pinnedTabs: pinnedTabsRef.current };
+    const targetRelay = activeAggregateRelayUrlRef.current;
+    const targetAcct = targetRelay ? null : (activeAskAccountUserIdRef.current ?? authRef.current?.userId ?? null);
+    const tabPreference = {
+      tabOrder: scopeSessionTabOrderForServer(
+        rawTabOrderRef.current,
+        serverId,
+        targetRelay,
+        targetAcct,
+        legacySessionPrefServerIdRef.current,
+        legacySessionPrefAccountUserIdRef.current,
+      ),
+      pinnedTabs: scopePinnedSessionTabsForServer(
+        rawPinnedTabsRef.current,
+        serverId,
+        targetRelay,
+        targetAcct,
+        legacySessionPrefServerIdRef.current,
+        legacySessionPrefAccountUserIdRef.current,
+      ),
+    };
     const preferred = incogHit
       ?? resolveServerSessionSnapshot(
         serverId,
@@ -10793,7 +10850,26 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       const rememberedTab = fallback ? readServerSession(fallback.serverId) : null;
       const rememberedStillThere = fallback && rememberedTab
         && resolveServerSessionSnapshot(fallback.serverId, rememberedTab, rows) === rememberedTab;
-      const tabPreference = { tabOrder: tabOrderRef.current, pinnedTabs: pinnedTabsRef.current };
+        const targetRelay = activeAggregateRelayUrlRef.current;
+      const targetAcct = targetRelay ? null : (activeAskAccountUserIdRef.current ?? authRef.current?.userId ?? null);
+      const tabPreference = {
+        tabOrder: scopeSessionTabOrderForServer(
+          rawTabOrderRef.current,
+          fallback?.serverId,
+          targetRelay,
+          targetAcct,
+          legacySessionPrefServerIdRef.current,
+          legacySessionPrefAccountUserIdRef.current,
+        ),
+        pinnedTabs: scopePinnedSessionTabsForServer(
+          rawPinnedTabsRef.current,
+          fallback?.serverId,
+          targetRelay,
+          targetAcct,
+          legacySessionPrefServerIdRef.current,
+          legacySessionPrefAccountUserIdRef.current,
+        ),
+      };
       const savedFallbackSession = fallback
         ? resolveServerSessionSnapshot(
             fallback.serverId,
@@ -12025,10 +12101,26 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         rememberedSharedSession
         && mappedSessions.some((session) => session.name === rememberedSharedSession && isNavigableMainSession(session)),
       );
+      const sharedRelay = activeAggregateRelayUrlRef.current;
+      const sharedAcct = sharedRelay ? null : (authRef.current?.userId ?? null);
       const orderedFallbackSharedSession = pickPreferredMainSession(
         mappedSessions,
-        tabOrderRef.current,
-        pinnedTabsRef.current,
+        scopeSessionTabOrderForServer(
+          rawTabOrderRef.current,
+          opened.server.id,
+          sharedRelay,
+          sharedAcct,
+          legacySessionPrefServerIdRef.current,
+          legacySessionPrefAccountUserIdRef.current,
+        ),
+        scopePinnedSessionTabsForServer(
+          rawPinnedTabsRef.current,
+          opened.server.id,
+          sharedRelay,
+          sharedAcct,
+          legacySessionPrefServerIdRef.current,
+          legacySessionPrefAccountUserIdRef.current,
+        ),
         isNavigableMainSession,
       )?.name ?? null;
       const activeFromTarget = matchedPreferred

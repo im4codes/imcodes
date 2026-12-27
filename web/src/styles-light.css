@@ -363,6 +363,14 @@ html[data-theme="light"] .settings-btn-secondary:hover:not(:disabled) {
   color: var(--light-text);
 }
 
+html[data-theme="light"] .settings-btn-secondary:disabled {
+  opacity: 1;
+  cursor: not-allowed;
+  background: var(--light-bg-muted);
+  border-color: var(--light-border);
+  color: var(--light-text-muted);
+}
+
 html[data-theme="light"] .settings-theme-btn.is-active {
   background: #e0f2fe !important;
   border-color: #0369a1 !important;
