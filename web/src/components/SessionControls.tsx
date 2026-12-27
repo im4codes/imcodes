@@ -361,7 +361,8 @@ const VOICE_HOLD_SLIDE_MAX_PX = 84;
 const VOICE_HOLD_START_TIMEOUT_MS = 10_000;
 const VOICE_HOLD_FAILED_DRAIN_TIMEOUT_MS = 2500;
 const VOICE_HOLD_SEND_DRAIN_TIMEOUT_MS = 30_000;
-const VOICE_HOLD_FALLBACK_FINALIZE_DRAIN_MS = 20_000; // Local PCM finalize headroom when remote HTTP ASR falls back near stop-drain end.
+const VOICE_HOLD_FALLBACK_FINALIZE_DRAIN_MS = 20_000; // Minimum local PCM finalize headroom on remote fallback.
+const VOICE_HOLD_MAX_FALLBACK_FINALIZE_DRAIN_MS = 48_000; // Covers PC App 46s Qwen finalize ceiling + 2s slack.
 const VOICE_HOLD_ORPHANED_DRAIN_MS = 28_000; // Allow the remote HTTP ASR final tail before a re-tap intervenes.
 const VOICE_HOLD_DROP_ANIMATION_MS = 300;
 export const VOICE_HOLD_COMPOSER_CLEARANCE_GAP_PX = 16;
@@ -4362,7 +4363,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       if (info && (voiceHoldActiveRef.current || voiceHoldTxRef.current !== null)) {
         setVoiceHoldService(info);
         if (info.isFallback && voiceHoldTxRef.current?.phase === 'draining') {
-          voiceHoldTxRef.current.extendDrainForFallback?.();
+          const fallbackBudget = typeof (VoiceInput as { getPendingFallbackDrainBudgetMs?: () => number }).getPendingFallbackDrainBudgetMs === 'function'
+            ? (VoiceInput as { getPendingFallbackDrainBudgetMs: () => number }).getPendingFallbackDrainBudgetMs() + 2_000
+            : VOICE_HOLD_FALLBACK_FINALIZE_DRAIN_MS;
+          voiceHoldTxRef.current.extendDrainForFallback?.(fallbackBudget);
         }
       }
     });
@@ -4559,8 +4563,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     drainStartedAt: number | null;
     interruptDrain: (() => void) | null;
     shrinkDrainToFailed: (() => void) | null;
-    extendDrainForFallback: (() => void) | null;
-    fallbackDrainExtended: boolean;
+    extendDrainForFallback: ((budgetMs?: number) => void) | null;
+    fallbackDrainTargetMs: number;
   } | null>(null);
   const composerDraftScopeRef = useRef<string | null>(null);
   const voiceHoldLiveAudioRef = useRef(false);
@@ -12513,12 +12517,19 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               const remaining = Math.max(0, VOICE_HOLD_FAILED_DRAIN_TIMEOUT_MS - elapsed);
               drainTimer = setTimeout(() => resolve('timeout'), remaining);
             };
-            tx.extendDrainForFallback = () => {
-              if (tx.fallbackDrainExtended || tx.settled || voiceHoldTxRef.current !== tx) return;
+            tx.extendDrainForFallback = (budgetMs?: number) => {
+              if (tx.settled || voiceHoldTxRef.current !== tx) return;
+              const targetBudgetMs = Math.min(
+                VOICE_HOLD_MAX_FALLBACK_FINALIZE_DRAIN_MS,
+                Math.max(VOICE_HOLD_FALLBACK_FINALIZE_DRAIN_MS, budgetMs ?? VOICE_HOLD_FALLBACK_FINALIZE_DRAIN_MS),
+              );
               const elapsed = tx.drainStartedAt != null ? Date.now() - tx.drainStartedAt : 0;
-              const remaining = Math.max(0, VOICE_HOLD_SEND_DRAIN_TIMEOUT_MS - elapsed);
-              if (remaining >= VOICE_HOLD_FALLBACK_FINALIZE_DRAIN_MS) return;
-              tx.fallbackDrainExtended = true;
+              const currentDeadlineMs = tx.fallbackDrainTargetMs > 0
+                ? tx.fallbackDrainTargetMs
+                : VOICE_HOLD_SEND_DRAIN_TIMEOUT_MS;
+              const remaining = Math.max(0, currentDeadlineMs - elapsed);
+              if (remaining >= targetBudgetMs) return;
+              tx.fallbackDrainTargetMs = elapsed + targetBudgetMs;
               if (startWatchdogTimer !== null) {
                 clearTimeout(startWatchdogTimer);
                 startWatchdogTimer = null;
@@ -12527,12 +12538,18 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 clearTimeout(drainTimer);
                 drainTimer = null;
               }
-              drainTimer = setTimeout(() => resolve('timeout'), VOICE_HOLD_FALLBACK_FINALIZE_DRAIN_MS);
+              drainTimer = setTimeout(() => resolve('timeout'), targetBudgetMs);
             };
             drainTimer = setTimeout(
               () => resolve('timeout'),
               outcome === 'failed' ? VOICE_HOLD_FAILED_DRAIN_TIMEOUT_MS : VOICE_HOLD_SEND_DRAIN_TIMEOUT_MS,
             );
+            if (outcome !== 'failed' && getActiveVoiceServiceFrom(VoiceInput)?.isFallback) {
+              const fallbackBudget = typeof (VoiceInput as { getPendingFallbackDrainBudgetMs?: () => number }).getPendingFallbackDrainBudgetMs === 'function'
+                ? (VoiceInput as { getPendingFallbackDrainBudgetMs: () => number }).getPendingFallbackDrainBudgetMs() + 2_000
+                : VOICE_HOLD_FALLBACK_FINALIZE_DRAIN_MS;
+              tx.extendDrainForFallback(fallbackBudget);
+            }
             if (
               outcome !== 'failed'
               && !hasRecoverableVoiceHoldData(tx)
@@ -12825,8 +12842,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       drainStartedAt: null as number | null,
       interruptDrain: null as (() => void) | null,
       shrinkDrainToFailed: null as (() => void) | null,
-      extendDrainForFallback: null as (() => void) | null,
-      fallbackDrainExtended: false,
+      extendDrainForFallback: null as ((budgetMs?: number) => void) | null,
+      fallbackDrainTargetMs: 0,
     };
     voiceHoldTxRef.current = tx;
     voiceHoldActiveRef.current = true;

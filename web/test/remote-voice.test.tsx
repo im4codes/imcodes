@@ -11912,6 +11912,174 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
         expect((pcStartArgs?.initialPcmBase64 ?? '').length).toBeGreaterThan(0);
         await VoiceInput.stopListening({ abort: true });
       }
+
+      // 4. Live stop() rejection MUST NOT trigger post-stop transcribeSystemPcm retry;
+      //    and live empty isFinal: true MUST NOT erase lastTrustedLiveLocalText when retry runs.
+      const transcribeSystemPcm2 = vi.fn()
+        .mockRejectedValueOnce(new Error('busy1'))
+        .mockResolvedValueOnce({ text: '前缀。' });
+      vi.stubGlobal('Capacitor', {
+        getPlatform: () => 'ios',
+        isNativePlatform: () => true,
+        isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+        PluginHeaders: [
+          {
+            name: 'StreamingSpeech',
+            methods: [
+              { name: 'available', rtype: 'promise' },
+              { name: 'checkPermissions', rtype: 'promise' },
+              { name: 'requestPermissions', rtype: 'promise' },
+              { name: 'start', rtype: 'promise' },
+              { name: 'stop', rtype: 'promise' },
+              { name: 'transcribePcm', rtype: 'promise' },
+              { name: 'transcribeSystemPcm', rtype: 'promise' },
+            ],
+          },
+        ],
+      });
+      (streamingBridge as Record<string, unknown>).transcribeSystemPcm = transcribeSystemPcm2;
+      platformBridge.stop.mockRejectedValueOnce(new Error('stop failed'));
+      FakeWebSocket.instances.length = 0;
+      resetRemoteVoiceClientForTesting({
+        primaryDeviceId: 'pc-1',
+        providers: [{ deviceId: 'pc-1', displayName: 'PC', model: 'm', modelLabel: 'm', ready: true, busy: false, shareScope: 'account', isOwnDevice: true }],
+        fetchedAt: Date.now(),
+      });
+      apiMocks.fetchRemoteVoiceWsTicket.mockResolvedValueOnce({ ticket: 't-stop-reject' });
+      const rejectStartP = VoiceInput.startListening(vi.fn());
+      await vi.advanceTimersByTimeAsync(10);
+      const wsRej = FakeWebSocket.instances[0]!;
+      wsRej.emitOpen();
+      const sRej = JSON.parse(wsRej.sent[0]!) as { sessionId: string };
+      wsRej.emitMessage({ type: 'voice.session.ready', sessionId: sRej.sessionId });
+      expect(await rejectStartP).toBe(true);
+      audio2.emitSamples(new Float32Array(1_600).fill(0.25));
+      window.dispatchEvent(new Event('offline'));
+      await vi.advanceTimersByTimeAsync(20);
+      platformListeners.listeningState?.({ status: 'started' });
+      await VoiceInput.stopListening({ abort: false });
+      expect(transcribeSystemPcm2).toHaveBeenCalledTimes(1); // MUST NOT retry when live stop() threw!
+
+      // Empty isFinal: true on live recognizer still preserves lastTrustedLiveLocalText during retry merge
+      transcribeSystemPcm2.mockReset()
+        .mockRejectedValueOnce(new Error('busy'))
+        .mockResolvedValueOnce({ text: '前缀。' });
+      platformBridge.stop.mockImplementation(async () => {
+        platformListeners.listeningState?.({ status: 'stopped' });
+      });
+      FakeWebSocket.instances.length = 0;
+      resetRemoteVoiceClientForTesting({
+        primaryDeviceId: 'pc-1',
+        providers: [{ deviceId: 'pc-1', displayName: 'PC', model: 'm', modelLabel: 'm', ready: true, busy: false, shareScope: 'account', isOwnDevice: true }],
+        fetchedAt: Date.now(),
+      });
+      apiMocks.fetchRemoteVoiceWsTicket.mockResolvedValueOnce({ ticket: 't-empty-final' });
+      const emptyFinalResults: Array<{ text: string; isFinal: boolean }> = [];
+      const efStartP = VoiceInput.startListening((t, f) => emptyFinalResults.push({ text: t, isFinal: f }));
+      await vi.advanceTimersByTimeAsync(10);
+      const wsEf = FakeWebSocket.instances[0]!;
+      wsEf.emitOpen();
+      const sEf = JSON.parse(wsEf.sent[0]!) as { sessionId: string };
+      wsEf.emitMessage({ type: 'voice.session.ready', sessionId: sEf.sessionId });
+      expect(await efStartP).toBe(true);
+      audio2.emitSamples(new Float32Array(1_600).fill(0.25));
+      window.dispatchEvent(new Event('offline'));
+      await vi.advanceTimersByTimeAsync(20);
+      platformListeners.listeningState?.({ status: 'started' });
+      platformListeners.partialResults?.({ matches: ['实时正文'], isFinal: false });
+      platformListeners.partialResults?.({ matches: [''], isFinal: true });
+      await VoiceInput.stopListening({ abort: false });
+      expect(transcribeSystemPcm2).toHaveBeenCalledTimes(2);
+      expect(emptyFinalResults[emptyFinalResults.length - 1]).toEqual({ text: '前缀。实时正文', isFinal: true });
+
+      // 5. Normal stopListening() (no args) during pending non-PCM local handoff emits preFallbackText instead of aborting
+      vi.stubGlobal('Capacitor', undefined);
+      vi.stubGlobal('__IMCODES_PC_APP__', undefined);
+      const fakeSpeech = {
+        lang: '',
+        interimResults: true,
+        continuous: true,
+        onstart: null as (() => void) | null,
+        onresult: null as ((ev: any) => void) | null,
+        onerror: null as ((ev: any) => void) | null,
+        onend: null as (() => void) | null,
+        start: vi.fn(),
+        stop: vi.fn(),
+        abort: vi.fn(),
+      };
+      vi.stubGlobal('SpeechRecognition', vi.fn(() => fakeSpeech));
+      FakeWebSocket.instances.length = 0;
+      resetRemoteVoiceClientForTesting({
+        primaryDeviceId: 'pc-1',
+        providers: [{ deviceId: 'pc-1', displayName: 'PC', model: 'm', modelLabel: 'm', ready: true, busy: false, shareScope: 'account', isOwnDevice: true }],
+        fetchedAt: Date.now(),
+      });
+      apiMocks.fetchRemoteVoiceWsTicket.mockResolvedValueOnce({ ticket: 't-web-handoff' });
+      const webResults: Array<{ text: string; isFinal: boolean }> = [];
+      const webStartP = VoiceInput.startListening((t, f) => webResults.push({ text: t, isFinal: f }));
+      await vi.advanceTimersByTimeAsync(10);
+      const wsWeb = FakeWebSocket.instances[0]!;
+      wsWeb.emitOpen();
+      const sWeb = JSON.parse(wsWeb.sent[0]!) as { sessionId: string };
+      wsWeb.emitMessage({ type: 'voice.session.ready', sessionId: sWeb.sessionId });
+      expect(await webStartP).toBe(true);
+      wsWeb.emitMessage({ type: 'voice.session.result', sessionId: sWeb.sessionId, text: '远端已说文本', isFinal: false });
+      window.dispatchEvent(new Event('offline'));
+      await vi.advanceTimersByTimeAsync(50);
+      const webStopP = VoiceInput.stopListening();
+      await vi.advanceTimersByTimeAsync(100);
+      fakeSpeech.onend?.();
+      await vi.advanceTimersByTimeAsync(5_000);
+      await webStopP;
+      expect(webResults).toContainEqual({ text: '远端已说文本', isFinal: true });
+
+      // 6. Ready stop failure with no PCM emits preserved remote text as isFinal: true; explicit abort emits nothing
+      FakeWebSocket.instances.length = 0;
+      resetRemoteVoiceClientForTesting({
+        primaryDeviceId: 'pc-1',
+        providers: [{ deviceId: 'pc-1', displayName: 'PC', model: 'm', modelLabel: 'm', ready: true, busy: false, shareScope: 'account', isOwnDevice: true }],
+        fetchedAt: Date.now(),
+      });
+      apiMocks.fetchRemoteVoiceWsTicket.mockResolvedValueOnce({ ticket: 't-stop-fail-no-pcm' });
+      const noPcmResults: Array<{ text: string; isFinal: boolean }> = [];
+      const noPcmStartP = VoiceInput.startListening((t, f) => noPcmResults.push({ text: t, isFinal: f }));
+      await vi.advanceTimersByTimeAsync(10);
+      const wsNoPcm = FakeWebSocket.instances[0]!;
+      wsNoPcm.emitOpen();
+      const sNoPcm = JSON.parse(wsNoPcm.sent[0]!) as { sessionId: string };
+      wsNoPcm.emitMessage({ type: 'voice.session.ready', sessionId: sNoPcm.sessionId });
+      expect(await noPcmStartP).toBe(true);
+      wsNoPcm.emitMessage({ type: 'voice.session.result', sessionId: sNoPcm.sessionId, text: '停止失败保留文本', isFinal: false });
+      const noPcmStopP = VoiceInput.stopListening({ abort: false });
+      await vi.advanceTimersByTimeAsync(10);
+      wsNoPcm.emitMessage({ type: 'voice.session.error', sessionId: sNoPcm.sessionId, code: 'upstream_error' });
+      await vi.advanceTimersByTimeAsync(50);
+      await noPcmStopP;
+      expect(noPcmResults).toContainEqual({ text: '停止失败保留文本', isFinal: true });
+
+      // Explicit abort: true during pending handoff MUST NOT emit preserved text
+      FakeWebSocket.instances.length = 0;
+      resetRemoteVoiceClientForTesting({
+        primaryDeviceId: 'pc-1',
+        providers: [{ deviceId: 'pc-1', displayName: 'PC', model: 'm', modelLabel: 'm', ready: true, busy: false, shareScope: 'account', isOwnDevice: true }],
+        fetchedAt: Date.now(),
+      });
+      apiMocks.fetchRemoteVoiceWsTicket.mockResolvedValueOnce({ ticket: 't-explicit-abort' });
+      const explicitAbortResults: Array<{ text: string; isFinal: boolean }> = [];
+      const eaStartP = VoiceInput.startListening((t, f) => explicitAbortResults.push({ text: t, isFinal: f }));
+      await vi.advanceTimersByTimeAsync(10);
+      const wsEa = FakeWebSocket.instances[0]!;
+      wsEa.emitOpen();
+      const sEa = JSON.parse(wsEa.sent[0]!) as { sessionId: string };
+      wsEa.emitMessage({ type: 'voice.session.ready', sessionId: sEa.sessionId });
+      expect(await eaStartP).toBe(true);
+      wsEa.emitMessage({ type: 'voice.session.result', sessionId: sEa.sessionId, text: '不应发出', isFinal: false });
+      window.dispatchEvent(new Event('offline'));
+      await vi.advanceTimersByTimeAsync(10);
+      const eaStopP = VoiceInput.stopListening({ abort: true });
+      await vi.advanceTimersByTimeAsync(50);
+      await eaStopP;
+      expect(explicitAbortResults.some((r) => r.isFinal)).toBe(false);
     } finally {
       if (prevPlatformAddListener) platformBridge.addListener.mockImplementation(prevPlatformAddListener);
       if (prevStreamingAddListener) streamingBridge.addListener.mockImplementation(prevStreamingAddListener);
@@ -11922,6 +12090,130 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       vi.useRealTimers();
       vi.unstubAllGlobals();
       resetRemoteVoiceClientForTesting();
+    }
+  });
+
+  it('extends SessionControls hold-to-talk drain for PC App 46s Qwen fallback finalize when remote fails at t=28s', async () => {
+    vi.useFakeTimers();
+    const audio = setupFakeWebAudio({ sampleRate: 16_000 });
+    const pcListeners = new Set<(ev: any) => void>();
+    const pcFinalize = vi.fn(async () => ({ ok: true }));
+    const pcStop = vi.fn(async () => {});
+    try {
+      vi.stubGlobal('Capacitor', undefined);
+      vi.stubGlobal('__IMCODES_PC_APP__', {
+        platform: 'darwin',
+        isElectron: true,
+        voice: {
+          isNativeSpeechSupported: () => true,
+          getPermissions: vi.fn(async () => ({ mic: 'granted', speech: 'granted', speechAvailable: true })),
+          requestPermissions: vi.fn(async () => ({ mic: 'granted', speech: 'granted', speechAvailable: true })),
+          getSpeechModel: vi.fn(async () => 'qwen3-0.6b'),
+          getSpeechModelStatus: vi.fn(async () => ({ selectedModel: 'qwen3-0.6b', activeBackend: 'qwen3-0.6b', state: 'ready', mlxSupported: true })),
+          supportsPcmFinalize: true,
+          supportsSystemPcmFinalize: true,
+          finalizePcmListening: pcFinalize,
+          startListening: vi.fn(async () => ({ ok: true })),
+          stopListening: pcStop,
+          subscribe: (fn: (ev: any) => void) => {
+            pcListeners.add(fn);
+            return () => pcListeners.delete(fn);
+          },
+        },
+      });
+      FakeWebSocket.instances.length = 0;
+      resetRemoteVoiceClientForTesting({
+        primaryDeviceId: 'dev-official',
+        fetchedAt: Date.now(),
+        providers: [
+          { deviceId: 'dev-official', displayName: 'Official', model: 'm', modelLabel: 'm', ready: true, busy: false, shareScope: 'account', isOwnDevice: false, providerKind: 'http_asr' },
+        ],
+      });
+      apiMocks.fetchRemoteVoiceWsTicket.mockResolvedValueOnce({ ticket: 't-late-fb-46s' });
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+      Object.defineProperty(window, 'innerHeight', { configurable: true, value: 844 });
+
+      const ws = { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) } as any;
+      render(
+        <SessionControls
+          ws={ws}
+          activeSession={{
+            name: 'deck_main',
+            project: 'main',
+            role: 'main',
+            agentType: 'claude-code-sdk',
+            state: 'idle',
+            runtimeType: 'transport',
+            projectDir: '/tmp/project',
+          }}
+          quickData={{
+            data: { history: [], sessionHistory: {}, commands: [], phrases: [] },
+            loaded: true,
+            recordHistory: vi.fn(),
+            addCommand: vi.fn(),
+            addPhrase: vi.fn(),
+            removeCommand: vi.fn(),
+            removePhrase: vi.fn(),
+            removeHistory: vi.fn(),
+            removeSessionHistory: vi.fn(),
+            clearHistory: vi.fn(),
+            clearSessionHistory: vi.fn(),
+          } as any}
+          sessions={[]}
+          subSessions={[]}
+          serverId="srv-1"
+        />,
+      );
+
+      const input = document.querySelector('.controls-input') as HTMLElement;
+      input.blur();
+      fireEvent.blur(input);
+      await vi.advanceTimersByTimeAsync(0);
+
+      fireEvent(input, Object.assign(new Event('pointerdown', { bubbles: true, cancelable: true }), {
+        clientX: 180, clientY: 500, pointerId: 99, button: 0, buttons: 1, pointerType: 'touch', isPrimary: true,
+      }));
+      await vi.advanceTimersByTimeAsync(400);
+      expect(FakeWebSocket.instances).toHaveLength(1);
+      const clientWs = FakeWebSocket.instances[0]!;
+      clientWs.emitOpen();
+      const s = JSON.parse(clientWs.sent[0]!) as { sessionId: string };
+      clientWs.emitMessage({ type: 'voice.session.ready', sessionId: s.sessionId });
+      await vi.advanceTimersByTimeAsync(10);
+      audio.emitSamples(new Float32Array(1_600).fill(0.25));
+
+      // User releases to send -> enters draining phase
+      fireEvent(input, Object.assign(new Event('pointerup', { bubbles: true, cancelable: true }), {
+        clientX: 180, clientY: 500, pointerId: 99, button: 0, buttons: 0, pointerType: 'touch', isPrimary: true,
+      }));
+      // Remote fails late at t=27.5s during draining (inside 28s http_asr stop drain).
+      // Reply to client pings every 4s so heartbeat timeout (10s) does not preempt the late upstream error.
+      for (let t = 0; t < 27_500; t += 4_000) {
+        const step = Math.min(4_000, 27_500 - t);
+        await vi.advanceTimersByTimeAsync(step);
+        clientWs.emitMessage({ type: 'pong' });
+      }
+      expect(pcFinalize).not.toHaveBeenCalled();
+      clientWs.emitMessage({ type: 'voice.session.error', sessionId: s.sessionId, code: 'upstream_error' });
+      await vi.advanceTimersByTimeAsync(200);
+      expect(pcFinalize).toHaveBeenCalledTimes(1);
+
+      // Advance to t=53s (25.3s after late fallback, well past old 48s cap) -> local Qwen resolves and sends cleanly!
+      await vi.advanceTimersByTimeAsync(25_300);
+      expect(ws.sendSessionCommand).not.toHaveBeenCalled();
+      for (const cb of pcListeners) {
+        cb({ type: 'start' });
+        cb({ type: 'result', text: '晚到回退仍完整发送', isFinal: true });
+        cb({ type: 'end' });
+      }
+      await vi.advanceTimersByTimeAsync(500);
+      expect(ws.sendSessionCommand).toHaveBeenCalledWith('send', expect.objectContaining({ sessionName: 'deck_main', text: '晚到回退仍完整发送' }));
+    } finally {
+      vi.useRealTimers();
+      await VoiceInput.stopListening({ abort: true }).catch(() => {});
+      cleanup();
+      resetRemoteVoiceClientForTesting();
+      vi.unstubAllGlobals();
     }
   });
 });

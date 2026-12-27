@@ -4348,5 +4348,91 @@ describe('joinRemoteVoiceTranscriptSegments & HTTP ASR segmented streaming', () 
       expect(sent.find((f) => f.type === 'voice.session.error')?.code).toBe(REMOTE_VOICE_ERROR_CODES.UPSTREAM_ERROR);
       hub.stop();
     }
+
+    // 5. HTTP 415 deterministic fast-fail on zero-text PCM (all 4xx except 429)
+    {
+      let calls = 0;
+      const hub = new RemoteVoiceHub({
+        idleTimeoutMs: 5_000,
+        httpAsrTimeoutMs: 2_000,
+        httpAsrInitialStrideMs: 200,
+        httpAsrStrideMs: 200,
+        fetchFn: vi.fn(async () => {
+          calls += 1;
+          return new Response('unsupported media type', { status: 415 });
+        }) as unknown as typeof fetch,
+      });
+      hub.setServerAsrServices([
+        { id: 'asr_415', name: 'A415', baseUrl: 'https://asr.internal/v1', apiKey: '', model: 'whisper-1', enabled: true, source: 'admin' },
+      ], false);
+      const sent: Array<Record<string, unknown>> = [];
+      const ws = mkWs(sent);
+      hub.handleConnection(ws, 'u-415');
+      const proto = hub as unknown as { handleRawMessage: (ws: WebSocket, u: string, raw: string) => Promise<void> };
+      await proto.handleRawMessage(ws, 'u-415', JSON.stringify({
+        type: 'voice.session.start', sessionId: 's-415', targetDeviceId: 'asr_415', sampleRate: REMOTE_VOICE_SAMPLE_RATE,
+      }));
+      await proto.handleRawMessage(ws, 'u-415', JSON.stringify({
+        type: 'voice.session.audio', sessionId: 's-415', pcmBase64: makeAudiblePcm(3_200).toString('base64'),
+      }));
+      await waitFor(() => sent.some((f) => f.type === 'voice.session.error'));
+      // Note: OGG 415 transparently falls back to WAV once in requestHttpAsrTranscription; WAV 415 returns to hub and fast-fails on 1st hub attempt.
+      expect(calls).toBeLessThanOrEqual(2);
+      expect(sent.find((f) => f.type === 'voice.session.error')?.code).toBe(REMOTE_VOICE_ERROR_CODES.UPSTREAM_ERROR);
+      hub.stop();
+    }
+
+    // 6. Segment 2 rollover with committedText (empty segmentText) survives 1st 502; stop failure with new speech emits non-final + UPSTREAM_ERROR (no final+end clearing PCM)
+    {
+      let calls = 0;
+      const hub = new RemoteVoiceHub({
+        idleTimeoutMs: 5_000,
+        httpAsrTimeoutMs: 2_000,
+        httpAsrInitialStrideMs: 200,
+        httpAsrStrideMs: 200,
+        httpAsrMaxSegmentMs: 400,
+        fetchFn: vi.fn(async () => {
+          calls += 1;
+          if (calls === 1) {
+            return new Response(JSON.stringify({ text: '第一段' }), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            });
+          }
+          return new Response('bad gateway', { status: 502 });
+        }) as unknown as typeof fetch,
+      });
+      hub.setServerAsrServices([
+        { id: 'asr_roll', name: 'ARoll', baseUrl: 'https://asr.internal/v1', apiKey: '', model: 'whisper-1', enabled: true, source: 'admin' },
+      ], false);
+      const sent: Array<Record<string, unknown>> = [];
+      const ws = mkWs(sent);
+      hub.handleConnection(ws, 'u-roll');
+      const proto = hub as unknown as { handleRawMessage: (ws: WebSocket, u: string, raw: string) => Promise<void> };
+      await proto.handleRawMessage(ws, 'u-roll', JSON.stringify({
+        type: 'voice.session.start', sessionId: 's-roll', targetDeviceId: 'asr_roll', sampleRate: REMOTE_VOICE_SAMPLE_RATE,
+      }));
+      // Commit segment 1 with text '第一段'
+      await proto.handleRawMessage(ws, 'u-roll', JSON.stringify({
+        type: 'voice.session.audio', sessionId: 's-roll', pcmBase64: makeAudiblePcm(9_600).toString('base64'),
+      }));
+      await waitFor(() => calls >= 1 && sent.some((f) => f.type === 'voice.session.result' && f.text === '第一段'));
+      // Segment 2 rollover fails with 502 -> must NOT kill session on 1st transient failure while committedText exists.
+      // Queue 6,600 samples total for segment 2 (6,400 fills maxSegmentMs=400ms + 200 pending < initialStride 3,200)
+      // so exactly 1 rollover request runs (calls === 2) without immediately firing calls 3 & 4 in the same loop.
+      await proto.handleRawMessage(ws, 'u-roll', JSON.stringify({
+        type: 'voice.session.audio', sessionId: 's-roll', pcmBase64: makeAudiblePcm(3_400).toString('base64'),
+      }));
+      await waitFor(() => calls >= 2);
+      await new Promise((r) => setTimeout(r, 25));
+      expect(sent.some((f) => f.type === 'voice.session.error')).toBe(false);
+      // Stop with pending tail speech failing -> emits UPSTREAM_ERROR (NOT final+end) while keeping '第一段' non-final
+      await proto.handleRawMessage(ws, 'u-roll', JSON.stringify({ type: 'voice.session.stop', sessionId: 's-roll' }));
+      await waitFor(() => sent.some((f) => f.type === 'voice.session.error'));
+      expect(sent.some((f) => f.type === 'voice.session.end')).toBe(false);
+      expect(sent.some((f) => f.type === 'voice.session.result' && f.isFinal === true)).toBe(false);
+      expect(sent.find((f) => f.type === 'voice.session.error')?.code).toBe(REMOTE_VOICE_ERROR_CODES.UPSTREAM_ERROR);
+      hub.stop();
+    }
   });
 });

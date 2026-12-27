@@ -4323,7 +4323,12 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                 }
                 state.lock.unlock()
                 if result.isFinal {
-                    settle(.success(text))
+                    state.lock.lock()
+                    let finalText = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        ? state.latestText
+                        : text
+                    state.lock.unlock()
+                    settle(.success(finalText))
                     return
                 }
             }

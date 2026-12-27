@@ -128,14 +128,22 @@ function decodeBase64PcmBuffer(raw: string, maxBytes: number): Buffer | null {
   const trimmed = raw.trim();
   if (!trimmed) return Buffer.alloc(0);
   if (trimmed.length % 4 !== 0 || !REMOTE_VOICE_BASE64_RE.test(trimmed)) return null;
-  const buf = Buffer.from(trimmed, 'base64');
+  // Validate/bound on the encoded string BEFORE allocating a Buffer so oversized inputs never spike heap.
+  // Align tail slice start to an 8-char base64 boundary (6 decoded bytes = 3 exact Int16LE samples).
+  const maxEncodedChars = Math.floor(maxBytes / 6) * 8;
+  let boundedB64 = trimmed;
+  if (trimmed.length > maxEncodedChars && maxEncodedChars > 0) {
+    const rawStart = trimmed.length - maxEncodedChars;
+    const alignedStart = Math.ceil(rawStart / 8) * 8;
+    boundedB64 = trimmed.slice(alignedStart);
+    if (!boundedB64) return null;
+  }
+  const buf = Buffer.from(boundedB64, 'base64');
   if (buf.length === 0 || buf.length % 2 !== 0) return null;
   return buf.length > maxBytes ? buf.subarray(buf.length - maxBytes) : buf;
 }
 
-function splitBase64PcmIntoChunks(raw: string): string[] | null {
-  const bounded = decodeBase64PcmBuffer(raw, PC_LOCAL_MAX_PREFILL_PCM_BYTES);
-  if (!bounded) return null;
+function splitPcmBufferIntoBase64Chunks(bounded: Buffer): string[] {
   if (bounded.length === 0) return [];
   const chunks: string[] = [];
   for (let offset = 0; offset < bounded.length; offset += REMOTE_VOICE_MAX_PCM_CHUNK_BYTES) {
@@ -2520,17 +2528,21 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
       return { ok: false, error: 'unsupported_platform' };
     }
     const finalizeOnly = options?.finalizeOnly === true;
-    let prefillChunks: string[] = [];
+    const pcmLimitBytes = finalizeOnly ? PC_LOCAL_MAX_FINALIZE_PCM_BYTES : PC_LOCAL_MAX_PREFILL_PCM_BYTES;
+    let decodedPcmBuffer: Buffer = Buffer.alloc(0);
     if (typeof options?.initialPcmBase64 === 'string' && options.initialPcmBase64.trim()) {
-      const parsedChunks = splitBase64PcmIntoChunks(options.initialPcmBase64);
-      if (!parsedChunks) {
+      const parsed = decodeBase64PcmBuffer(options.initialPcmBase64, pcmLimitBytes);
+      if (!parsed) {
         return { ok: false, error: 'invalid_pcm' };
       }
-      prefillChunks = parsedChunks;
+      decodedPcmBuffer = parsed;
     }
-    if (finalizeOnly && prefillChunks.length === 0) {
+    if (finalizeOnly && decodedPcmBuffer.length === 0) {
       return { ok: false, error: 'empty_pcm' };
     }
+    const prefillChunks = decodedPcmBuffer.length > 0 && (selectedModel !== 'system' || finalizeOnly)
+      ? splitPcmBufferIntoBase64Chunks(decodedPcmBuffer)
+      : [];
     let perms: PcAppVoicePermissions | null = null;
     const myStartReq: PendingStartRequest = {
       seq: ++startRequestSeq,
@@ -2789,9 +2801,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
           appendVoiceLog(`startListening finalizeOnly speech_helper_unavailable selectedModel=${selectedModel}`);
           return { ok: false, error: 'speech_helper_unavailable' };
         }
-        systemFinalizePcmBuffer = typeof options?.initialPcmBase64 === 'string'
-          ? decodeBase64PcmBuffer(options.initialPcmBase64, PC_LOCAL_MAX_FINALIZE_PCM_BYTES)
-          : null;
+        systemFinalizePcmBuffer = decodedPcmBuffer.length > 0 ? decodedPcmBuffer : null;
         if (!systemFinalizePcmBuffer || systemFinalizePcmBuffer.length === 0) {
           clearPendingStartIfCurrent();
           if (!isGlobalSource) notifyVoiceEvent({ type: 'end' });
@@ -2822,17 +2832,19 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
         if (selectedInputDevice !== 'auto') {
           args.push('--device', selectedInputDevice);
         }
-        if (prefillChunks.length > 0) {
-          const prefillBuf = decodeBase64PcmBuffer(options?.initialPcmBase64 ?? '', PC_LOCAL_MAX_PREFILL_PCM_BYTES);
-          if (prefillBuf && prefillBuf.length > 0) {
-            const candidatePath = join(osTmpdir(), `imcodes-speech-prefill-${process.pid}-${randomUUID()}.pcm`);
-            try {
-              writeFileSync(candidatePath, prefillBuf, { mode: 0o600 });
-              tempPrefillPcmPath = candidatePath;
-              args.push('--prefill-pcm-file', candidatePath);
-            } catch {
-              try { rmSync(candidatePath, { force: true }); } catch { /* ignore */ }
-            }
+        if (decodedPcmBuffer.length > 0) {
+          const candidatePath = join(osTmpdir(), `imcodes-speech-prefill-${process.pid}-${randomUUID()}.pcm`);
+          try {
+            writeFileSync(candidatePath, decodedPcmBuffer, { mode: 0o600 });
+            tempPrefillPcmPath = candidatePath;
+            args.push('--prefill-pcm-file', candidatePath);
+          } catch (err) {
+            try { rmSync(candidatePath, { force: true }); } catch { /* ignore */ }
+            clearPendingStartIfCurrent();
+            if (!isGlobalSource) notifyVoiceEvent({ type: 'end' });
+            const msg = err instanceof Error ? err.message : String(err ?? 'write failed');
+            appendVoiceLog(`startListening prefill_write_failed selectedModel=${selectedModel} error=${msg}`);
+            return { ok: false, error: 'prefill_write_failed' };
           }
         }
       }

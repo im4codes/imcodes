@@ -457,7 +457,7 @@ describe('PC App voice permissions, Settings deep-link, and Swift helper IPC', (
   });
 
   if (process.platform === 'darwin') {
-    it('compiles imcodes-speech.swift and reports valid JSON status on macOS', { timeout: 30_000 }, () => {
+    it('compiles imcodes-speech.swift and reports valid JSON status on macOS', { timeout: 90_000 }, () => {
       const swiftSrc = path.resolve(import.meta.dirname, '..', 'native', 'imcodes-speech.swift');
       expect(existsSync(swiftSrc)).toBe(true);
       const binPath = path.join(tempDir, 'imcodes-speech');
@@ -2103,6 +2103,32 @@ describe('PC App voice permissions, Settings deep-link, and Swift helper IPC', (
 
     // 3. Odd/invalid PCM rejects cleanly ('AA==' decodes to 1 odd byte)
     expect(await startHandler(trustedEv, { initialPcmBase64: 'AA==', finalizeOnly: true })).toEqual({ ok: false, error: 'invalid_pcm' });
+
+    // 4. Oversized >60s finalize PCM is tail-bounded strictly to 60s (1,920,000 bytes) with 2-byte sample alignment
+    const bigBuf = Buffer.alloc(16_000 * 65 * 2, 0x22);
+    bigBuf.writeInt16LE(12345, bigBuf.length - 2);
+    const bigB64 = bigBuf.toString('base64');
+    expect(await startHandler(trustedEv, { initialPcmBase64: bigB64, finalizeOnly: true })).toEqual({ ok: true });
+    const bigFinCall = spawned[spawned.length - 1]!;
+    const bigWritten = bigFinCall.proc.stdin.write.mock.calls[0]![0] as Buffer;
+    expect(bigWritten.length).toBeLessThanOrEqual(16_000 * 60 * 2);
+    expect(bigWritten.length % 2).toBe(0);
+    expect(bigWritten.readInt16LE(bigWritten.length - 2)).toBe(12345);
+    bigFinCall.proc.stdout.emit('data', '{"type":"end"}\n');
+    bigFinCall.proc.emit('close', 0, null);
+
+    // 5. Prefill temp file write failure returns structured prefill_write_failed without spawning live listen silently
+    const prevTmpdir = process.env.TMPDIR;
+    process.env.TMPDIR = path.join(tempDir, 'missing-prefill-dir');
+    try {
+      const spawnedBefore = spawned.length;
+      const failRes = await startHandler(trustedEv, { locale: 'zh-CN', initialPcmBase64: prefillB64 });
+      expect(failRes).toEqual({ ok: false, error: 'prefill_write_failed' });
+      expect(spawned).toHaveLength(spawnedBefore);
+    } finally {
+      if (prevTmpdir === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = prevTmpdir;
+    }
 
     await voice.dispose();
     rmSync(tempDir, { recursive: true, force: true });

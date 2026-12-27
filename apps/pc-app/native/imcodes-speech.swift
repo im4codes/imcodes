@@ -459,7 +459,8 @@ final class SpeechSession {
   private var task: SFSpeechRecognitionTask?
   private let lock = NSLock()
   private var stopped = false
-  private var finished = false
+  private var finishClaimed = false
+  private var outputFlushed = false
   private var loggedFirstResult = false
   private var loggedTaskError = false
   private var lastLevelEmit = Date.distantPast
@@ -468,7 +469,7 @@ final class SpeechSession {
   private func isFinished() -> Bool {
     lock.lock()
     defer { lock.unlock() }
-    return finished
+    return outputFlushed
   }
 
   func run(localeTag: String?, deviceUID: String?, prefillPcmFile: String? = nil) -> Int32 {
@@ -688,7 +689,7 @@ final class SpeechSession {
     request req: SFSpeechAudioBufferRecognitionRequest
   ) {
     lock.lock()
-    let active = !stopped && !finished
+    let active = !stopped && !finishClaimed
     lock.unlock()
     guard active else { return }
 
@@ -755,7 +756,7 @@ final class SpeechSession {
 
   private func handleCaptureRuntimeError(message: String) {
     lock.lock()
-    let alreadyEnding = stopped || finished
+    let alreadyEnding = stopped || finishClaimed
     if !alreadyEnding {
       stopped = true
     }
@@ -861,17 +862,20 @@ final class SpeechSession {
 
   private func finish(emitEnd: Bool) {
     lock.lock()
-    if finished {
+    if finishClaimed {
       lock.unlock()
       return
     }
-    finished = true
+    finishClaimed = true
     lock.unlock()
 
     teardownCaptureSession()
     if emitEnd {
       emitJson(["type": "end"])
     }
+    lock.lock()
+    outputFlushed = true
+    lock.unlock()
     CFRunLoopStop(CFRunLoopGetMain())
   }
 }
@@ -2538,7 +2542,8 @@ private func runTranscribePcmCommand(args: [String]) -> Int32 {
 
   final class TranscribeSettleState: @unchecked Sendable {
     let lock = NSLock()
-    var finished = false
+    var claimed = false
+    var outputFlushed = false
     var latestText = ""
     var task: SFSpeechRecognitionTask?
     var exitCode: Int32 = 0
@@ -2547,11 +2552,11 @@ private func runTranscribePcmCommand(args: [String]) -> Int32 {
 
   let finish: (String?, (String, String)?, Int32) -> Void = { finalText, errPair, code in
     state.lock.lock()
-    if state.finished {
+    if state.claimed {
       state.lock.unlock()
       return
     }
-    state.finished = true
+    state.claimed = true
     state.exitCode = code
     let task = state.task
     state.task = nil
@@ -2564,6 +2569,10 @@ private func runTranscribePcmCommand(args: [String]) -> Int32 {
       emitJson(["type": "result", "text": finalText ?? "", "isFinal": true])
     }
     emitJson(["type": "end"])
+    state.lock.lock()
+    state.outputFlushed = true
+    state.lock.unlock()
+    CFRunLoopStop(CFRunLoopGetMain())
   }
 
   signal(SIGTERM, SIG_IGN)
@@ -2622,14 +2631,21 @@ private func runTranscribePcmCommand(args: [String]) -> Int32 {
   }
 
   state.lock.lock()
-  let alreadyDone = state.finished
+  let alreadyDone = state.claimed
   if !alreadyDone {
     state.task = task
   }
   state.lock.unlock()
   if alreadyDone {
     task.cancel()
-    return state.exitCode
+    while true {
+      state.lock.lock()
+      let flushed = state.outputFlushed
+      let code = state.exitCode
+      state.lock.unlock()
+      if flushed { return code }
+      Thread.sleep(forTimeInterval: 0.005)
+    }
   }
 
   req.append(pcmBuffer)
@@ -2640,10 +2656,10 @@ private func runTranscribePcmCommand(args: [String]) -> Int32 {
   defer { keepAliveTimer.invalidate() }
   while true {
     state.lock.lock()
-    let done = state.finished
+    let flushed = state.outputFlushed
     let code = state.exitCode
     state.lock.unlock()
-    if done { return code }
+    if flushed { return code }
     RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.1))
   }
 }
