@@ -79,6 +79,8 @@ interface QuickCollabMessageRow {
   batch_id?: string | null;
   wake_host_on_reply?: boolean | null;
   turn_seq?: number | string | null;
+  fan_in_deadline_at?: number | string | null;
+  fan_in_flushed_at?: number | string | null;
   user_id: string;
   origin_server_id: string;
   origin_server_name: string;
@@ -152,6 +154,57 @@ export function __clearQuickCollabFanInTimersForTests(): void {
   }
   pendingFanInTimers.clear();
   flushedFanInBatches.clear();
+  stopQuickCollabFanInSweeper();
+}
+
+let fanInSweeperTimer: ReturnType<typeof setInterval> | null = null;
+const DEFAULT_FAN_IN_SWEEP_INTERVAL_MS = 15_000;
+
+export function startQuickCollabFanInSweeper(
+  db: Database,
+  intervalMs = DEFAULT_FAN_IN_SWEEP_INTERVAL_MS,
+): void {
+  if (fanInSweeperTimer) return;
+  fanInSweeperTimer = setInterval(() => {
+    void sweepDueQuickCollabFanInBatches(db).catch((err) => {
+      logger.warn({ err }, 'Quick-collab fan-in sweeper failed');
+    });
+  }, Math.max(1_000, intervalMs));
+  fanInSweeperTimer.unref?.();
+}
+
+export function stopQuickCollabFanInSweeper(): void {
+  if (!fanInSweeperTimer) return;
+  clearInterval(fanInSweeperTimer);
+  fanInSweeperTimer = null;
+}
+
+/**
+ * Recover and flush any overdue fan-in batches whose in-memory timer was lost
+ * across a pod restart or failover. Safe across concurrent pods via DB claim.
+ */
+export async function sweepDueQuickCollabFanInBatches(
+  db: Database,
+  now = runtimeDeps.now(),
+): Promise<number> {
+  const dueRows = await db.query<{ batch_id: string }>(
+    `SELECT DISTINCT batch_id
+       FROM quick_collab_messages
+      WHERE wake_host_on_reply = TRUE
+        AND fan_in_flushed_at IS NULL
+        AND fan_in_deadline_at IS NOT NULL
+        AND fan_in_deadline_at <= $1
+        AND batch_id IS NOT NULL
+      LIMIT 50`,
+    [now],
+  );
+  let flushed = 0;
+  for (const row of dueRows) {
+    if (!row.batch_id) continue;
+    const ok = await flushFanInBatch(db, row.batch_id, 'timeout');
+    if (ok) flushed += 1;
+  }
+  return flushed;
 }
 
 async function runWithConcurrency<T>(
@@ -841,6 +894,16 @@ async function deliverQuickCollabMessageOnPod(
     return false;
   }
   const threadCtx = await loadThreadContext(db, row, now);
+  if (threadCtx.thread && threadCtx.thread.status === QUICK_COLLAB_THREAD_STATUS.CLOSED) {
+    await db.execute(
+      `UPDATE quick_collab_messages
+          SET status = $1, updated_at = $2
+        WHERE id = $3
+          AND status = $4`,
+      [QUICK_COLLAB_MESSAGE_STATUS.EXPIRED, now, row.id, QUICK_COLLAB_MESSAGE_STATUS.PENDING],
+    );
+    return false;
+  }
   const frame: QuickCollabDeliverFrame = {
     type: QUICK_COLLAB_WS_MSG.DELIVER,
     message: buildDeliverPayloadFromRow(row, {
@@ -1031,52 +1094,74 @@ async function dispatchWakeupRow(
     body: string;
     now: number;
   },
-): Promise<{ inserted: boolean; messageId: string }> {
-  const dedup = await db.queryOne<{ id: string }>(
-    `SELECT id
-       FROM quick_collab_messages
-      WHERE thread_id = $1
-        AND batch_id = $2
-        AND target_server_id = $3
-        AND target_session_key = $4
-      LIMIT 1`,
-    [input.threadId, input.batchId, input.targetServerId, input.targetSessionKey],
-  );
-  if (dedup) {
-    return { inserted: false, messageId: dedup.id };
+): Promise<{ inserted: boolean; messageId: string; threadClosed?: boolean }> {
+  const txResult = await db.transaction(async (tx) => {
+    const thread = await tx.queryOne<{ status: string }>(
+      `SELECT status
+         FROM quick_collab_threads
+        WHERE thread_id = $1
+        FOR UPDATE`,
+      [input.threadId],
+    );
+    if (!thread || thread.status !== QUICK_COLLAB_THREAD_STATUS.ACTIVE) {
+      return { inserted: false, messageId: '', threadClosed: true };
+    }
+    const dedup = await tx.queryOne<{ id: string }>(
+      `SELECT id
+         FROM quick_collab_messages
+        WHERE thread_id = $1
+          AND batch_id = $2
+          AND target_server_id = $3
+          AND target_session_key = $4
+        LIMIT 1`,
+      [input.threadId, input.batchId, input.targetServerId, input.targetSessionKey],
+    );
+    if (dedup) {
+      return { inserted: false, messageId: dedup.id };
+    }
+    const messageId = `qcm_${randomUUID()}`;
+    const expiresAt = input.now + QUICK_COLLAB_LIMITS.OFFLINE_TTL_MS;
+    const insertedRow = await tx.queryOne<QuickCollabMessageRow>(
+      `INSERT INTO quick_collab_messages (
+         id, correlation_id, thread_id, batch_id, wake_host_on_reply, turn_seq, user_id,
+         origin_server_id, origin_server_name, origin_session_key, origin_alias,
+         target_server_id, target_session_key, target_kind, target_alias,
+         body, status, hop_count, expires_at, created_at, updated_at
+       ) VALUES ($1, $2, $3, $4, FALSE, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, 1, $17, $18, $18)
+       ON CONFLICT DO NOTHING
+       RETURNING *`,
+      [
+        messageId,
+        input.correlationId,
+        input.threadId,
+        input.batchId,
+        input.turnSeq,
+        input.userId,
+        input.originServerId,
+        input.originServerName,
+        input.originSessionKey,
+        input.originAlias,
+        input.targetServerId,
+        input.targetSessionKey,
+        input.targetKind,
+        input.targetAlias,
+        clampUtf8Chars(input.body, QUICK_COLLAB_LIMITS.MAX_REPLY_CHARS),
+        QUICK_COLLAB_MESSAGE_STATUS.PENDING,
+        expiresAt,
+        input.now,
+      ],
+    );
+    if (!insertedRow) {
+      return { inserted: false, messageId: '' };
+    }
+    return { inserted: true, messageId: insertedRow.id };
+  });
+
+  if (!txResult.inserted || !txResult.messageId) {
+    return txResult;
   }
-  const messageId = `qcm_${randomUUID()}`;
-  const expiresAt = input.now + QUICK_COLLAB_LIMITS.OFFLINE_TTL_MS;
-  await db.queryOne<QuickCollabMessageRow>(
-    `INSERT INTO quick_collab_messages (
-       id, correlation_id, thread_id, batch_id, wake_host_on_reply, turn_seq, user_id,
-       origin_server_id, origin_server_name, origin_session_key, origin_alias,
-       target_server_id, target_session_key, target_kind, target_alias,
-       body, status, hop_count, expires_at, created_at, updated_at
-     ) VALUES ($1, $2, $3, $4, FALSE, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, 1, $17, $18, $18)
-     RETURNING *`,
-    [
-      messageId,
-      input.correlationId,
-      input.threadId,
-      input.batchId,
-      input.turnSeq,
-      input.userId,
-      input.originServerId,
-      input.originServerName,
-      input.originSessionKey,
-      input.originAlias,
-      input.targetServerId,
-      input.targetSessionKey,
-      input.targetKind,
-      input.targetAlias,
-      clampUtf8Chars(input.body, QUICK_COLLAB_LIMITS.MAX_REPLY_CHARS),
-      QUICK_COLLAB_MESSAGE_STATUS.PENDING,
-      expiresAt,
-      input.now,
-    ],
-  );
-  const localSent = await deliverQuickCollabMessageOnPod(db, messageId, input.targetServerId, input.now);
+
+  const localSent = await deliverQuickCollabMessageOnPod(db, txResult.messageId, input.targetServerId, input.now);
   if (!localSent) {
     const targetServer = await db.queryOne<CollabServerRecord>(
       `SELECT id, node_id, user_id, name, node_role, revoked_at, status, last_heartbeat_at
@@ -1088,14 +1173,14 @@ async function dispatchWakeupRow(
     if (targetServer && await resolveServerOnline(targetServer, input.now)) {
       await runtimeDeps.publishNotify(db, {
         kind: QUICK_COLLAB_NOTIFY_KINDS.DELIVER,
-        messageId,
+        messageId: txResult.messageId,
         serverId: input.targetServerId,
         correlationId: input.correlationId,
         threadId: input.threadId,
       }).catch(() => false);
     }
   }
-  return { inserted: true, messageId };
+  return txResult;
 }
 
 async function flushFanInBatch(
@@ -1105,67 +1190,160 @@ async function flushFanInBatch(
 ): Promise<boolean> {
   if (!batchId || flushedFanInBatches.has(batchId)) return false;
   cancelFanInTimer(batchId);
-  const rows = await db.query<QuickCollabMessageRow>(
-    `SELECT *
-       FROM quick_collab_messages
-      WHERE batch_id = $1
-        AND wake_host_on_reply = TRUE
-      ORDER BY created_at ASC, id ASC`,
-    [batchId],
-  );
-  if (rows.length === 0) return false;
-  const first = rows[0]!;
-  if (!first.thread_id) return false;
-  const thread = await db.queryOne<QuickCollabThreadRow>(
-    `SELECT * FROM quick_collab_threads WHERE thread_id = $1 LIMIT 1`,
-    [first.thread_id],
-  );
-  if (!thread || thread.status === QUICK_COLLAB_THREAD_STATUS.CLOSED) {
+  const now = runtimeDeps.now();
+
+  const claimed = await db.transaction(async (tx) => {
+    const seed = await tx.queryOne<{ thread_id: string | null }>(
+      `SELECT thread_id
+         FROM quick_collab_messages
+        WHERE batch_id = $1
+          AND wake_host_on_reply = TRUE
+        LIMIT 1`,
+      [batchId],
+    );
+    if (!seed?.thread_id) return null;
+
+    const thread = await tx.queryOne<QuickCollabThreadRow>(
+      `SELECT *
+         FROM quick_collab_threads
+        WHERE thread_id = $1
+        FOR UPDATE`,
+      [seed.thread_id],
+    );
+    if (!thread || thread.status !== QUICK_COLLAB_THREAD_STATUS.ACTIVE) {
+      await tx.execute(
+        `UPDATE quick_collab_messages
+            SET fan_in_flushed_at = COALESCE(fan_in_flushed_at, $1),
+                updated_at = $1
+          WHERE batch_id = $2
+            AND wake_host_on_reply = TRUE
+            AND fan_in_flushed_at IS NULL`,
+        [now, batchId],
+      );
+      return { skipReason: 'closed' as const };
+    }
+
+    const rows = await tx.query<QuickCollabMessageRow>(
+      `SELECT *
+         FROM quick_collab_messages
+        WHERE batch_id = $1
+          AND wake_host_on_reply = TRUE
+        ORDER BY created_at ASC, id ASC`,
+      [batchId],
+    );
+    if (rows.length === 0) return null;
+    if (rows.some((r) => r.fan_in_flushed_at != null)) {
+      return { skipReason: 'already_flushed' as const };
+    }
+
+    const replied = rows.filter((r) => r.reply_text && r.reply_text.trim().length > 0);
+    const pending = rows.filter((r) => !r.reply_text || r.reply_text.trim().length === 0);
+    if (reason === 'complete' && pending.length > 0) {
+      return null;
+    }
+
+    const claimedRows = await tx.query<{ id: string }>(
+      `UPDATE quick_collab_messages
+          SET fan_in_flushed_at = $1,
+              updated_at = $1
+        WHERE batch_id = $2
+          AND wake_host_on_reply = TRUE
+          AND fan_in_flushed_at IS NULL
+        RETURNING id`,
+      [now, batchId],
+    );
+    if (claimedRows.length === 0) {
+      return { skipReason: 'already_flushed' as const };
+    }
+    if (replied.length === 0) {
+      return { skipReason: 'no_replies' as const };
+    }
+
+    const first = rows[0]!;
+    const maxTurn = rows.reduce((m, r) => Math.max(m, toNum(r.turn_seq) || 1), 1);
+    const summaryLines = [
+      reason === 'timeout'
+        ? `Fan-in summary (${replied.length}/${rows.length} replied before timeout):`
+        : `Fan-in summary (all ${replied.length} replied):`,
+      ...replied.map((r) => `- @${r.target_alias}: ${clampUtf8Chars(r.reply_text!.trim(), 1_200)}`),
+    ];
+    if (pending.length > 0) {
+      summaryLines.push(`- Pending/no reply: ${pending.map((r) => `@${r.target_alias}`).join(', ')}`);
+    }
+
+    const messageId = `qcm_${randomUUID()}`;
+    const expiresAt = now + QUICK_COLLAB_LIMITS.OFFLINE_TTL_MS;
+    const insertedWakeup = await tx.queryOne<QuickCollabMessageRow>(
+      `INSERT INTO quick_collab_messages (
+         id, correlation_id, thread_id, batch_id, wake_host_on_reply, turn_seq, user_id,
+         origin_server_id, origin_server_name, origin_session_key, origin_alias,
+         target_server_id, target_session_key, target_kind, target_alias,
+         body, status, hop_count, expires_at, created_at, updated_at
+       ) VALUES ($1, $2, $3, $4, FALSE, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, 1, $17, $18, $18)
+       ON CONFLICT DO NOTHING
+       RETURNING *`,
+      [
+        messageId,
+        first.correlation_id,
+        thread.thread_id,
+        `fanin:${batchId}`,
+        maxTurn + 1,
+        thread.user_id,
+        thread.host_server_id,
+        first.origin_server_name || thread.host_server_id,
+        thread.host_session_key,
+        'group-fan-in',
+        thread.host_server_id,
+        thread.host_session_key,
+        isQuickCollabSubSessionKey(thread.host_session_key)
+          ? QUICK_COLLAB_TARGET_KINDS.SUB
+          : QUICK_COLLAB_TARGET_KINDS.MAIN,
+        first.origin_alias || thread.host_session_key,
+        clampUtf8Chars(summaryLines.join('\n'), QUICK_COLLAB_LIMITS.MAX_REPLY_CHARS),
+        QUICK_COLLAB_MESSAGE_STATUS.PENDING,
+        expiresAt,
+        now,
+      ],
+    );
+    if (!insertedWakeup) {
+      return { skipReason: 'already_flushed' as const };
+    }
+    return {
+      skipReason: null,
+      messageId: insertedWakeup.id,
+      correlationId: first.correlation_id,
+      threadId: thread.thread_id,
+      targetServerId: thread.host_server_id,
+    };
+  });
+
+  if (!claimed) return false;
+  if (claimed.skipReason) {
     rememberFlushedBatch(batchId);
-    return false;
-  }
-  const replied = rows.filter((r) => r.reply_text && r.reply_text.trim().length > 0);
-  if (replied.length === 0) {
-    if (reason === 'timeout') rememberFlushedBatch(batchId);
-    return false;
-  }
-  const pending = rows.filter((r) => !r.reply_text || r.reply_text.trim().length === 0);
-  if (reason === 'complete' && pending.length > 0) {
     return false;
   }
   rememberFlushedBatch(batchId);
 
-  const now = runtimeDeps.now();
-  const maxTurn = rows.reduce((m, r) => Math.max(m, toNum(r.turn_seq) || 1), 1);
-  const summaryLines = [
-    reason === 'timeout'
-      ? `Fan-in summary (${replied.length}/${rows.length} replied before timeout):`
-      : `Fan-in summary (all ${replied.length} replied):`,
-    ...replied.map((r) => `- @${r.target_alias}: ${clampUtf8Chars(r.reply_text!.trim(), 1_200)}`),
-  ];
-  if (pending.length > 0) {
-    summaryLines.push(`- Pending/no reply: ${pending.map((r) => `@${r.target_alias}`).join(', ')}`);
+  const localSent = await deliverQuickCollabMessageOnPod(db, claimed.messageId, claimed.targetServerId, now);
+  if (!localSent) {
+    const targetServer = await db.queryOne<CollabServerRecord>(
+      `SELECT id, node_id, user_id, name, node_role, revoked_at, status, last_heartbeat_at
+         FROM servers
+        WHERE id = $1
+        LIMIT 1`,
+      [claimed.targetServerId],
+    );
+    if (targetServer && await resolveServerOnline(targetServer, now)) {
+      await runtimeDeps.publishNotify(db, {
+        kind: QUICK_COLLAB_NOTIFY_KINDS.DELIVER,
+        messageId: claimed.messageId,
+        serverId: claimed.targetServerId,
+        correlationId: claimed.correlationId,
+        threadId: claimed.threadId,
+      }).catch(() => false);
+    }
   }
-  const res = await dispatchWakeupRow(db, {
-    userId: thread.user_id,
-    correlationId: first.correlation_id,
-    threadId: thread.thread_id,
-    batchId: `fanin:${batchId}`,
-    turnSeq: maxTurn + 1,
-    originServerId: thread.host_server_id,
-    originServerName: first.origin_server_name || thread.host_server_id,
-    originSessionKey: thread.host_session_key,
-    originAlias: 'group-fan-in',
-    targetServerId: thread.host_server_id,
-    targetSessionKey: thread.host_session_key,
-    targetKind: isQuickCollabSubSessionKey(thread.host_session_key)
-      ? QUICK_COLLAB_TARGET_KINDS.SUB
-      : QUICK_COLLAB_TARGET_KINDS.MAIN,
-    targetAlias: first.origin_alias || thread.host_session_key,
-    body: summaryLines.join('\n'),
-    now,
-  });
-  return res.inserted;
+  return true;
 }
 
 function armFanInTimer(
@@ -1216,43 +1394,73 @@ async function closeQuickCollabThread(
     now: number;
   },
 ): Promise<QuickCollabThreadRow | null> {
-  const existing = input.hostServerId && input.hostSessionKey
-    ? await db.queryOne<QuickCollabThreadRow>(
-        `SELECT *
-           FROM quick_collab_threads
-          WHERE thread_id = $1
-            AND user_id = $2
-            AND host_server_id = $3
-            AND host_session_key = $4
-          LIMIT 1`,
-        [input.threadId, input.userId, input.hostServerId, input.hostSessionKey],
-      )
-    : await db.queryOne<QuickCollabThreadRow>(
-        `SELECT * FROM quick_collab_threads WHERE thread_id = $1 AND user_id = $2 LIMIT 1`,
-        [input.threadId, input.userId],
-      );
-  if (!existing) return null;
-  const updated = existing.status === QUICK_COLLAB_THREAD_STATUS.CLOSED
-    ? existing
-    : await db.queryOne<QuickCollabThreadRow>(
-        `UPDATE quick_collab_threads
-            SET status = $1,
-                closed_by = COALESCE(closed_by, $2),
-                closed_reason = COALESCE(closed_reason, $3),
-                closed_at = COALESCE(closed_at, $4)
-          WHERE thread_id = $5
-            AND user_id = $6
-          RETURNING *`,
-        [
-          QUICK_COLLAB_THREAD_STATUS.CLOSED,
-          input.closedBy,
-          input.closedReason ?? null,
-          input.now,
-          input.threadId,
-          input.userId,
-        ],
-      );
-  const row = updated ?? existing;
+  const row = await db.transaction(async (tx) => {
+    const existing = input.hostServerId && input.hostSessionKey
+      ? await tx.queryOne<QuickCollabThreadRow>(
+          `SELECT *
+             FROM quick_collab_threads
+            WHERE thread_id = $1
+              AND user_id = $2
+              AND host_server_id = $3
+              AND host_session_key = $4
+            FOR UPDATE`,
+          [input.threadId, input.userId, input.hostServerId, input.hostSessionKey],
+        )
+      : await tx.queryOne<QuickCollabThreadRow>(
+          `SELECT *
+             FROM quick_collab_threads
+            WHERE thread_id = $1
+              AND user_id = $2
+            FOR UPDATE`,
+          [input.threadId, input.userId],
+        );
+    if (!existing) return null;
+    const updated = existing.status === QUICK_COLLAB_THREAD_STATUS.CLOSED
+      ? existing
+      : await tx.queryOne<QuickCollabThreadRow>(
+          `UPDATE quick_collab_threads
+              SET status = $1,
+                  closed_by = COALESCE(closed_by, $2),
+                  closed_reason = COALESCE(closed_reason, $3),
+                  closed_at = COALESCE(closed_at, $4)
+            WHERE thread_id = $5
+              AND user_id = $6
+            RETURNING *`,
+          [
+            QUICK_COLLAB_THREAD_STATUS.CLOSED,
+            input.closedBy,
+            input.closedReason ?? null,
+            input.now,
+            input.threadId,
+            input.userId,
+          ],
+        );
+    // Cancel pending fan-in batches and expire all unsent pending deliveries/wakeups atomically.
+    await tx.execute(
+      `UPDATE quick_collab_messages
+          SET fan_in_flushed_at = COALESCE(fan_in_flushed_at, $1),
+              updated_at = $1
+        WHERE thread_id = $2
+          AND wake_host_on_reply = TRUE
+          AND fan_in_flushed_at IS NULL`,
+      [input.now, input.threadId],
+    );
+    await tx.execute(
+      `UPDATE quick_collab_messages
+          SET status = $1,
+              updated_at = $2
+        WHERE thread_id = $3
+          AND status = $4`,
+      [
+        QUICK_COLLAB_MESSAGE_STATUS.EXPIRED,
+        input.now,
+        input.threadId,
+        QUICK_COLLAB_MESSAGE_STATUS.PENDING,
+      ],
+    );
+    return updated ?? existing;
+  });
+  if (!row) return null;
   const frame: QuickCollabThreadClosedFrame = {
     type: QUICK_COLLAB_WS_MSG.THREAD_CLOSED,
     threadId: row.thread_id,
@@ -1854,13 +2062,15 @@ async function executeQuickCollabSendBatch(
 
   await runWithConcurrency(resolvedTargets, QUICK_COLLAB_LIMITS.DISPATCH_CONCURRENCY, async ({ info, alias }, idx) => {
     const messageId = `qcm_${randomUUID()}`;
+    const fanInDeadlineAt = shouldFanIn ? now + QUICK_COLLAB_LIMITS.FAN_IN_TIMEOUT_MS : null;
     const inserted = await db.queryOne<QuickCollabMessageRow>(
       `INSERT INTO quick_collab_messages (
-         id, correlation_id, thread_id, batch_id, wake_host_on_reply, turn_seq, user_id,
+         id, correlation_id, thread_id, batch_id, wake_host_on_reply, turn_seq,
+         fan_in_deadline_at, user_id,
          origin_server_id, origin_server_name, origin_session_key, origin_alias,
          target_server_id, target_session_key, target_kind, target_alias,
          body, status, hop_count, expires_at, created_at, updated_at
-       ) VALUES ($1, $2, $3, $4, $5, 1, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, 1, $17, $18, $18)
+       ) VALUES ($1, $2, $3, $4, $5, 1, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, 1, $18, $19, $19)
        RETURNING *`,
       [
         messageId,
@@ -1868,6 +2078,7 @@ async function executeQuickCollabSendBatch(
         thread.thread_id,
         batchId ?? null,
         shouldFanIn,
+        fanInDeadlineAt,
         userId,
         hostServerId,
         originServerName,
@@ -2030,6 +2241,8 @@ quickCollabRoutes.post('/threads/:threadId/close', async (c) => {
 
   let userId: string | null = null;
   let closedBy = 'user';
+  let hostServerIdConstraint: string | undefined;
+  let hostSessionKeyConstraint: string | undefined;
   const authHeader = c.req.header('Authorization');
   if (authHeader && authHeader.toLowerCase().startsWith('bearer ')) {
     const daemonAuth = await authenticateDaemonServer(c, null);
@@ -2044,7 +2257,57 @@ quickCollabRoutes.post('/threads/:threadId/close', async (c) => {
       if (!caller.ok) {
         return c.json({ error: QUICK_COLLAB_ERRORS.FORBIDDEN, message: caller.message }, caller.status);
       }
+      const targetThread = await c.env.DB.queryOne<QuickCollabThreadRow>(
+        `SELECT * FROM quick_collab_threads WHERE thread_id = $1 AND user_id = $2 LIMIT 1`,
+        [threadId, caller.actingUserId],
+      );
+      if (!targetThread) {
+        return c.json({ error: QUICK_COLLAB_ERRORS.THREAD_NOT_FOUND }, 404);
+      }
+      if (targetThread.host_server_id !== daemonAuth.auth.serverId) {
+        return c.json(
+          { error: QUICK_COLLAB_ERRORS.FORBIDDEN, message: 'Daemon may only close threads hosted on its own server' },
+          403,
+        );
+      }
+      const requestedHostSessionKey = typeof body?.hostSessionKey === 'string' && body.hostSessionKey.trim()
+        ? body.hostSessionKey.trim()
+        : '';
+      if (requestedHostSessionKey && requestedHostSessionKey !== targetThread.host_session_key) {
+        return c.json(
+          { error: QUICK_COLLAB_ERRORS.FORBIDDEN, message: 'hostSessionKey does not match thread host' },
+          403,
+        );
+      }
+      const hostAuth = await authorizeQuickCollabSession(
+        c.env.DB,
+        caller.actingUserId,
+        targetThread.host_server_id,
+        targetThread.host_session_key,
+        now,
+        { allowMissingHost: true },
+      );
+      if (!hostAuth.ok) {
+        return c.json({ error: hostAuth.error, message: hostAuth.message }, hostAuth.status);
+      }
+      if (
+        caller.authorityKind === 'participant'
+        && (
+          !caller.authoritativeRootSession
+          || (
+            targetThread.host_session_key !== caller.authoritativeRootSession
+            && hostAuth.info.parentSession !== caller.authoritativeRootSession
+          )
+        )
+      ) {
+        return c.json(
+          { error: QUICK_COLLAB_ERRORS.FORBIDDEN, message: 'Participants may only close their own window thread' },
+          403,
+        );
+      }
       userId = caller.actingUserId;
+      hostServerIdConstraint = daemonAuth.auth.serverId;
+      hostSessionKeyConstraint = targetThread.host_session_key;
       closedBy = closedReason === 'user_stop' ? 'user_stop' : `daemon:${daemonAuth.auth.serverId}`;
     } else if (daemonAuth.status === 403) {
       return daemonAuthFailure(c, daemonAuth);
@@ -2067,6 +2330,8 @@ quickCollabRoutes.post('/threads/:threadId/close', async (c) => {
   const closed = await closeQuickCollabThread(c.env.DB, {
     threadId,
     userId,
+    ...(hostServerIdConstraint ? { hostServerId: hostServerIdConstraint } : {}),
+    ...(hostSessionKeyConstraint ? { hostSessionKey: hostSessionKeyConstraint } : {}),
     closedBy,
     closedReason: closedReason ?? (closedBy.startsWith('user') ? 'user_closed' : 'host_closed'),
     now,
@@ -2130,13 +2395,36 @@ quickCollabRoutes.get('/pending', async (c) => {
     );
     const hasMore = rawRows.length > limit;
     const pageRows = hasMore ? rawRows.slice(0, limit) : rawRows;
+    const threadStatusCache = new Map<string, string>();
     for (const row of pageRows) {
+      if (row.thread_id) {
+        let thrStatus = threadStatusCache.get(row.thread_id);
+        if (thrStatus === undefined) {
+          const thr = await c.env.DB.queryOne<{ status: string }>(
+            'SELECT status FROM quick_collab_threads WHERE thread_id = $1 LIMIT 1',
+            [row.thread_id],
+          );
+          thrStatus = thr?.status ?? QUICK_COLLAB_THREAD_STATUS.ACTIVE;
+          threadStatusCache.set(row.thread_id, thrStatus);
+        }
+        if (thrStatus === QUICK_COLLAB_THREAD_STATUS.CLOSED) {
+          await c.env.DB.execute(
+            `UPDATE quick_collab_messages
+                SET status = $1, updated_at = $2
+              WHERE id = $3
+                AND status = $4`,
+            [QUICK_COLLAB_MESSAGE_STATUS.EXPIRED, now, row.id, QUICK_COLLAB_MESSAGE_STATUS.PENDING],
+          );
+          continue;
+        }
+      }
       const targetAuth = await authorizeQuickCollabSession(
         c.env.DB,
         row.user_id,
         row.target_server_id,
         row.target_session_key,
         now,
+        { allowMissingHost: isWakeupBatchId(row.batch_id) },
       );
       if (!targetAuth.ok) {
         await c.env.DB.execute(
@@ -2416,15 +2704,18 @@ quickCollabRoutes.post('/mirror-reply', async (c) => {
       const nextTurnSeq = (toNum(updated.turn_seq) || 1) + 1;
       const wakeupBatchId = `wakeup:${updated.id}`;
       await runWithConcurrency(mentioned, QUICK_COLLAB_LIMITS.DISPATCH_CONCURRENCY, async (member) => {
+        // Anchor ALL thread relay rows' origin to thread.host_* so every peer reply
+        // mirrors directly onto the host window timeline (live, /pending, and session_history),
+        // while preserving speaker attribution in originServerName/originAlias.
         const res = await dispatchWakeupRow(c.env.DB, {
           userId: threadCtx.thread!.user_id,
           correlationId: updated.correlation_id,
           threadId: threadCtx.thread!.thread_id,
           batchId: wakeupBatchId,
           turnSeq: nextTurnSeq,
-          originServerId: updated.target_server_id,
+          originServerId: threadCtx.thread!.host_server_id,
           originServerName: fromServer?.name ?? updated.target_server_id,
-          originSessionKey: updated.target_session_key,
+          originSessionKey: threadCtx.thread!.host_session_key,
           originAlias: updated.target_alias,
           targetServerId: member.serverId,
           targetSessionKey: member.sessionKey,

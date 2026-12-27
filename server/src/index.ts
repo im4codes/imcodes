@@ -155,7 +155,7 @@ import { tabSharingRoutes } from './routes/tab-sharing.js';
 import { onlyofficeRoutes } from './routes/onlyoffice.js';
 import { collabRoutes } from './routes/collab.js';
 import { COLLAB_API_PATH } from '../../shared/cross-server-collab.js';
-import { quickCollabRoutes } from './routes/quick-collab.js';
+import { quickCollabRoutes, startQuickCollabFanInSweeper } from './routes/quick-collab.js';
 import { QUICK_COLLAB_API_PATH } from '../../shared/quick-collab-agents.js';
 import { createCloudDocsRoutes, registerCloudDocSummaryRuntimeDeps } from './routes/cloud-docs.js';
 import { createWopiRoutes } from './routes/wopi.js';
@@ -2435,6 +2435,7 @@ async function main() {
   // Listener setup runs asynchronously with bounded connect/LISTEN timeouts so
   // startup HTTP readiness is never delayed if the dedicated LISTEN socket stalls.
   void daemonPodRebalancer.start(envConfig.DATABASE_URL, db);
+  startQuickCollabFanInSweeper(db);
   await Promise.all([
     remoteVoiceHub.refreshServerSharedProviders(db),
     remoteVoiceHub.refreshServerAsrServices(db, env),

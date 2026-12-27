@@ -29,5 +29,23 @@ ALTER TABLE quick_collab_messages
 ALTER TABLE quick_collab_messages
   ADD COLUMN IF NOT EXISTS turn_seq INTEGER NOT NULL DEFAULT 1;
 
+ALTER TABLE quick_collab_messages
+  ADD COLUMN IF NOT EXISTS fan_in_deadline_at BIGINT;
+
+ALTER TABLE quick_collab_messages
+  ADD COLUMN IF NOT EXISTS fan_in_flushed_at BIGINT;
+
 CREATE INDEX IF NOT EXISTS idx_quick_collab_messages_thread
   ON quick_collab_messages (thread_id, batch_id, created_at);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_quick_collab_messages_wakeup_dedup
+  ON quick_collab_messages (thread_id, batch_id, target_server_id, target_session_key)
+  WHERE thread_id IS NOT NULL
+    AND batch_id IS NOT NULL
+    AND (batch_id LIKE 'fanin:%' OR batch_id LIKE 'wakeup:%');
+
+CREATE INDEX IF NOT EXISTS idx_quick_collab_messages_fanin_due
+  ON quick_collab_messages (fan_in_deadline_at)
+  WHERE wake_host_on_reply = TRUE
+    AND fan_in_flushed_at IS NULL
+    AND fan_in_deadline_at IS NOT NULL;

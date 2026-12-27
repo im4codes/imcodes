@@ -13,7 +13,14 @@ import {
 import {
   __clearQuickCollabFanInTimersForTests,
   __setQuickCollabRuntimeDepsForTests,
+  sweepDueQuickCollabFanInBatches,
 } from '../src/routes/quick-collab.js';
+import {
+  SHARED_MACHINE_AUTHORITY_HEADER,
+} from '../../shared/shared-machine-authority.js';
+import {
+  issueSharedMachineAuthorityForSession,
+} from '../src/share/shared-machine-authority.js';
 import { activeUserAnswer } from './helpers/user-status.js';
 
 interface ServerRow {
@@ -73,6 +80,8 @@ interface MessageRow {
   batch_id: string | null;
   wake_host_on_reply: boolean;
   turn_seq: number;
+  fan_in_deadline_at: number | null;
+  fan_in_flushed_at: number | null;
   user_id: string;
   origin_server_id: string;
   origin_server_name: string;
@@ -355,89 +364,201 @@ function createFakeQuickCollabDb() {
     }
 
     // quick_collab_messages
+    if (s.startsWith('SELECT DISTINCT batch_id FROM quick_collab_messages')) {
+      const nowParam = params[0] as number;
+      const seen = new Set<string>();
+      for (const m of messages) {
+        if (
+          m.wake_host_on_reply
+          && m.fan_in_flushed_at == null
+          && m.fan_in_deadline_at != null
+          && m.fan_in_deadline_at <= nowParam
+          && m.batch_id
+        ) {
+          seen.add(m.batch_id);
+        }
+      }
+      return [...seen].map((batch_id) => ({ batch_id })) as T[];
+    }
+    if (s.startsWith('SELECT thread_id FROM quick_collab_messages WHERE batch_id = $1')) {
+      const found = messages.find((m) => m.batch_id === params[0] && m.wake_host_on_reply);
+      return found ? [{ thread_id: found.thread_id }] as T[] : [] as T[];
+    }
+    if (s.startsWith('UPDATE quick_collab_messages SET fan_in_flushed_at = COALESCE(fan_in_flushed_at, $1), updated_at = $1 WHERE thread_id = $2')) {
+      for (const m of messages) {
+        if (m.thread_id === params[1] && m.wake_host_on_reply && m.fan_in_flushed_at == null) {
+          m.fan_in_flushed_at = params[0] as number;
+          m.updated_at = params[0] as number;
+        }
+      }
+      return [] as T[];
+    }
+    if (s.startsWith('UPDATE quick_collab_messages SET fan_in_flushed_at = COALESCE(fan_in_flushed_at, $1), updated_at = $1 WHERE batch_id = $2')) {
+      for (const m of messages) {
+        if (m.batch_id === params[1] && m.wake_host_on_reply && m.fan_in_flushed_at == null) {
+          m.fan_in_flushed_at = params[0] as number;
+          m.updated_at = params[0] as number;
+        }
+      }
+      return [] as T[];
+    }
+    if (s.startsWith('UPDATE quick_collab_messages SET fan_in_flushed_at = $1, updated_at = $1 WHERE batch_id = $2')) {
+      const claimed: Array<{ id: string }> = [];
+      for (const m of messages) {
+        if (m.batch_id === params[1] && m.wake_host_on_reply && m.fan_in_flushed_at == null) {
+          m.fan_in_flushed_at = params[0] as number;
+          m.updated_at = params[0] as number;
+          claimed.push({ id: m.id });
+        }
+      }
+      return claimed as T[];
+    }
+    if (s.startsWith('UPDATE quick_collab_messages SET status = $1, updated_at = $2 WHERE thread_id = $3 AND status = $4')) {
+      for (const m of messages) {
+        if (m.thread_id === params[2] && m.status === params[3]) {
+          m.status = params[0] as string;
+          m.updated_at = params[1] as number;
+        }
+      }
+      return [] as T[];
+    }
     if (s.startsWith('INSERT INTO quick_collab_messages')) {
+      const hasDeadlineCol = s.includes('fan_in_deadline_at');
       const hasWakeCol = s.includes('thread_id, batch_id, wake_host_on_reply, turn_seq');
-      const hasLiteralTurn = s.includes('wake_host_on_reply, turn_seq, user_id') && s.includes(', 1, $6,');
-      const row: MessageRow = hasWakeCol && hasLiteralTurn
-        ? {
-            id: params[0] as string,
-            correlation_id: params[1] as string,
-            thread_id: params[2] as string | null,
-            batch_id: params[3] as string | null,
-            wake_host_on_reply: Boolean(params[4]),
-            turn_seq: 1,
-            user_id: params[5] as string,
-            origin_server_id: params[6] as string,
-            origin_server_name: params[7] as string,
-            origin_session_key: params[8] as string,
-            origin_alias: params[9] as string,
-            target_server_id: params[10] as string,
-            target_session_key: params[11] as string,
-            target_kind: params[12] as 'main' | 'sub',
-            target_alias: params[13] as string,
-            body: params[14] as string,
-            reply_text: null,
-            status: params[15] as string,
-            hop_count: 1,
-            mirrored_at: null,
-            origin_reply_acked_at: null,
-            expires_at: params[16] as number,
-            created_at: params[17] as number,
-            updated_at: params[17] as number,
-          }
-        : hasWakeCol
-          ? {
-              id: params[0] as string,
-              correlation_id: params[1] as string,
-              thread_id: params[2] as string | null,
-              batch_id: params[3] as string | null,
-              wake_host_on_reply: false,
-              turn_seq: Number(params[4] ?? 1),
-              user_id: params[5] as string,
-              origin_server_id: params[6] as string,
-              origin_server_name: params[7] as string,
-              origin_session_key: params[8] as string,
-              origin_alias: params[9] as string,
-              target_server_id: params[10] as string,
-              target_session_key: params[11] as string,
-              target_kind: params[12] as 'main' | 'sub',
-              target_alias: params[13] as string,
-              body: params[14] as string,
-              reply_text: null,
-              status: params[15] as string,
-              hop_count: 1,
-              mirrored_at: null,
-              origin_reply_acked_at: null,
-              expires_at: params[16] as number,
-              created_at: params[17] as number,
-              updated_at: params[17] as number,
-            }
-          : {
-              id: params[0] as string,
-              correlation_id: params[1] as string,
-              thread_id: null,
-              batch_id: null,
-              wake_host_on_reply: false,
-              turn_seq: 1,
-              user_id: params[2] as string,
-              origin_server_id: params[3] as string,
-              origin_server_name: params[4] as string,
-              origin_session_key: params[5] as string,
-              origin_alias: params[6] as string,
-              target_server_id: params[7] as string,
-              target_session_key: params[8] as string,
-              target_kind: params[9] as 'main' | 'sub',
-              target_alias: params[10] as string,
-              body: params[11] as string,
-              reply_text: null,
-              status: params[12] as string,
-              hop_count: 1,
-              mirrored_at: null,
-              origin_reply_acked_at: null,
-              expires_at: params[13] as number,
-              created_at: params[14] as number,
-              updated_at: params[14] as number,
-            };
+      const hasLiteralTurn = s.includes('wake_host_on_reply, turn_seq') && s.includes(', 1, $6,');
+      let row: MessageRow;
+      if (hasDeadlineCol) {
+        row = {
+          id: params[0] as string,
+          correlation_id: params[1] as string,
+          thread_id: params[2] as string | null,
+          batch_id: params[3] as string | null,
+          wake_host_on_reply: Boolean(params[4]),
+          turn_seq: 1,
+          fan_in_deadline_at: params[5] != null ? Number(params[5]) : null,
+          fan_in_flushed_at: null,
+          user_id: params[6] as string,
+          origin_server_id: params[7] as string,
+          origin_server_name: params[8] as string,
+          origin_session_key: params[9] as string,
+          origin_alias: params[10] as string,
+          target_server_id: params[11] as string,
+          target_session_key: params[12] as string,
+          target_kind: params[13] as 'main' | 'sub',
+          target_alias: params[14] as string,
+          body: params[15] as string,
+          reply_text: null,
+          status: params[16] as string,
+          hop_count: 1,
+          mirrored_at: null,
+          origin_reply_acked_at: null,
+          expires_at: params[17] as number,
+          created_at: params[18] as number,
+          updated_at: params[18] as number,
+        };
+      } else if (hasWakeCol && hasLiteralTurn) {
+        row = {
+          id: params[0] as string,
+          correlation_id: params[1] as string,
+          thread_id: params[2] as string | null,
+          batch_id: params[3] as string | null,
+          wake_host_on_reply: Boolean(params[4]),
+          turn_seq: 1,
+          fan_in_deadline_at: null,
+          fan_in_flushed_at: null,
+          user_id: params[5] as string,
+          origin_server_id: params[6] as string,
+          origin_server_name: params[7] as string,
+          origin_session_key: params[8] as string,
+          origin_alias: params[9] as string,
+          target_server_id: params[10] as string,
+          target_session_key: params[11] as string,
+          target_kind: params[12] as 'main' | 'sub',
+          target_alias: params[13] as string,
+          body: params[14] as string,
+          reply_text: null,
+          status: params[15] as string,
+          hop_count: 1,
+          mirrored_at: null,
+          origin_reply_acked_at: null,
+          expires_at: params[16] as number,
+          created_at: params[17] as number,
+          updated_at: params[17] as number,
+        };
+      } else if (hasWakeCol) {
+        row = {
+          id: params[0] as string,
+          correlation_id: params[1] as string,
+          thread_id: params[2] as string | null,
+          batch_id: params[3] as string | null,
+          wake_host_on_reply: false,
+          turn_seq: Number(params[4] ?? 1),
+          fan_in_deadline_at: null,
+          fan_in_flushed_at: null,
+          user_id: params[5] as string,
+          origin_server_id: params[6] as string,
+          origin_server_name: params[7] as string,
+          origin_session_key: params[8] as string,
+          origin_alias: params[9] as string,
+          target_server_id: params[10] as string,
+          target_session_key: params[11] as string,
+          target_kind: params[12] as 'main' | 'sub',
+          target_alias: params[13] as string,
+          body: params[14] as string,
+          reply_text: null,
+          status: params[15] as string,
+          hop_count: 1,
+          mirrored_at: null,
+          origin_reply_acked_at: null,
+          expires_at: params[16] as number,
+          created_at: params[17] as number,
+          updated_at: params[17] as number,
+        };
+      } else {
+        row = {
+          id: params[0] as string,
+          correlation_id: params[1] as string,
+          thread_id: null,
+          batch_id: null,
+          wake_host_on_reply: false,
+          turn_seq: 1,
+          fan_in_deadline_at: null,
+          fan_in_flushed_at: null,
+          user_id: params[2] as string,
+          origin_server_id: params[3] as string,
+          origin_server_name: params[4] as string,
+          origin_session_key: params[5] as string,
+          origin_alias: params[6] as string,
+          target_server_id: params[7] as string,
+          target_session_key: params[8] as string,
+          target_kind: params[9] as 'main' | 'sub',
+          target_alias: params[10] as string,
+          body: params[11] as string,
+          reply_text: null,
+          status: params[12] as string,
+          hop_count: 1,
+          mirrored_at: null,
+          origin_reply_acked_at: null,
+          expires_at: params[13] as number,
+          created_at: params[14] as number,
+          updated_at: params[14] as number,
+        };
+      }
+      // Enforce unique partial index idx_quick_collab_messages_wakeup_dedup
+      if (
+        s.includes('ON CONFLICT DO NOTHING')
+        && row.thread_id
+        && row.batch_id
+        && (row.batch_id.startsWith('fanin:') || row.batch_id.startsWith('wakeup:'))
+      ) {
+        const dup = messages.some(
+          (m) => m.thread_id === row.thread_id
+            && m.batch_id === row.batch_id
+            && m.target_server_id === row.target_server_id
+            && m.target_session_key === row.target_session_key,
+        );
+        if (dup) return [] as T[];
+      }
       messages.push(row);
       return [row] as T[];
     }
@@ -1275,7 +1396,6 @@ describe('Quick-Collab @Agent server routes', () => {
     });
     const chainJson = (await chainSend.json()) as any;
     let currentMsgId = chainJson.results[0].messageId;
-    let currentOrigin = 'deck_cd_brain';
     let currentFrom = 'deck_sub_b1';
     for (let turn = 1; turn <= 10; turn += 1) {
       const nextIdx = (turn % 2) + 1;
@@ -1289,7 +1409,7 @@ describe('Quick-Collab @Agent server routes', () => {
           messageId: currentMsgId,
           correlationId: chainJson.correlationId,
           originServerId: 'srv-1',
-          originSessionKey: currentOrigin,
+          originSessionKey: 'deck_cd_brain',
           fromServerId: 'srv-1',
           fromSessionKey: currentFrom,
           replyText: `turn-${turn} handing to @${nextAlias}`,
@@ -1303,10 +1423,19 @@ describe('Quick-Collab @Agent server routes', () => {
       expect(deliveries.length).toBe(beforeCount + 1);
       const latest = deliveries[deliveries.length - 1]!.message;
       expect(latest.turnSeq).toBe(turn + 1);
+      // Peer relay rows stay anchored to host window so host timeline receives every reply
+      expect(latest.originServerId).toBe('srv-1');
+      expect(latest.originSessionKey).toBe('deck_cd_brain');
       currentMsgId = latest.messageId;
-      currentOrigin = currentFrom;
       currentFrom = nextKey;
     }
+
+    // Mark the last delivered turn as ACKed (in-flight on peer daemon) before closing thread
+    await app.request(`${QUICK_COLLAB_API_PATH}/ack`, {
+      method: 'POST',
+      headers: daemonHeaders('srv-1', 'tok-srv-1'),
+      body: JSON.stringify({ messageId: currentMsgId }),
+    });
 
     // 4. Force-close thread via Web route: broadcasts THREAD_CLOSED, blocks new sends (409), and late reply wakes 0 agents
     const closeRes = await app.request(`${QUICK_COLLAB_API_PATH}/threads/${chainJson.threadId}/close?serverId=srv-1`, {
@@ -1342,7 +1471,7 @@ describe('Quick-Collab @Agent server routes', () => {
         messageId: currentMsgId,
         correlationId: chainJson.correlationId,
         originServerId: 'srv-1',
-        originSessionKey: currentOrigin,
+        originSessionKey: 'deck_cd_brain',
         fromServerId: 'srv-1',
         fromSessionKey: currentFrom,
         replyText: 'late reply calling @bot1 @bot2',
@@ -1353,5 +1482,242 @@ describe('Quick-Collab @Agent server routes', () => {
     expect((await lateReply.json()) as any).toMatchObject({ threadClosed: true, wokeTargets: [] });
     const afterLateDeliveries = (framesByServer.get('srv-1') ?? []).filter((f) => f.type === QUICK_COLLAB_WS_MSG.DELIVER).length;
     expect(afterLateDeliveries).toBe(beforeLateDeliveries);
+  });
+
+  it('Round 1 REWORK guards: durable single fan-in across restart/pods, closed thread blocks pending drains, cross-server relay mirrors to host timeline, and daemon close checks host authorization', async () => {
+    // Seed remote peer qa (srv-2) and offline peer bak (srv-offline) on host roster
+    await app.request(`${QUICK_COLLAB_API_PATH}/agents`, {
+      method: 'POST',
+      headers: userHeaders(user1Jwt),
+      body: JSON.stringify({
+        hostServerId: 'srv-1',
+        hostSessionKey: 'deck_cd_brain',
+        targetServerId: 'srv-1',
+        targetSessionKey: 'deck_sub_sub1',
+        customAlias: 'rev',
+      }),
+    });
+    await app.request(`${QUICK_COLLAB_API_PATH}/agents`, {
+      method: 'POST',
+      headers: userHeaders(user1Jwt),
+      body: JSON.stringify({
+        hostServerId: 'srv-1',
+        hostSessionKey: 'deck_cd_brain',
+        targetServerId: 'srv-2',
+        targetSessionKey: 'deck_sub_subrem',
+        customAlias: 'qa',
+      }),
+    });
+    await app.request(`${QUICK_COLLAB_API_PATH}/agents`, {
+      method: 'POST',
+      headers: userHeaders(user1Jwt),
+      body: JSON.stringify({
+        hostServerId: 'srv-1',
+        hostSessionKey: 'deck_cd_brain',
+        targetServerId: 'srv-offline',
+        targetSessionKey: 'deck_bak_brain',
+        customAlias: 'bak',
+      }),
+    });
+    framesByServer.clear();
+
+    // --- P0 #1: Durable Fan-In single-wakeup across simulated restart & concurrent pod sweeps ---
+    const fiSend = await app.request(`${QUICK_COLLAB_API_PATH}/send?serverId=srv-1`, {
+      method: 'POST',
+      headers: userHeaders(user1Jwt),
+      body: JSON.stringify({
+        hostServerId: 'srv-1',
+        hostSessionKey: 'deck_cd_brain',
+        body: 'check fan-in recovery',
+        all: true,
+        wakeHostOnReply: true,
+      }),
+    });
+    expect(fiSend.status).toBe(200);
+    const fiJson = (await fiSend.json()) as any;
+    // Only rev replies; qa & bak stay silent
+    const revTarget = fiJson.results.find((r: any) => r.alias === 'rev');
+    await app.request(`${QUICK_COLLAB_API_PATH}/mirror-reply`, {
+      method: 'POST',
+      headers: daemonHeaders('srv-1', 'tok-srv-1'),
+      body: JSON.stringify({
+        messageId: revTarget.messageId,
+        correlationId: fiJson.correlationId,
+        originServerId: 'srv-1',
+        originSessionKey: 'deck_cd_brain',
+        fromServerId: 'srv-1',
+        fromSessionKey: 'deck_sub_sub1',
+        replyText: 'partial reply before crash',
+        hopCount: 1,
+      }),
+    });
+    // Simulate pod restart: wipe in-memory timers & flushed Set, then run two concurrent sweeps past deadline
+    __clearQuickCollabFanInTimersForTests();
+    const afterDeadline = now + QUICK_COLLAB_LIMITS.FAN_IN_TIMEOUT_MS + 5_000;
+    const [sweptA, sweptB] = await Promise.all([
+      sweepDueQuickCollabFanInBatches(fake.db, afterDeadline),
+      sweepDueQuickCollabFanInBatches(fake.db, afterDeadline),
+    ]);
+    expect(sweptA + sweptB).toBe(1);
+    const fanInRows = fake.messages.filter((m) => m.batch_id === `fanin:${fiJson.batchId}`);
+    expect(fanInRows).toHaveLength(1);
+    expect(fanInRows[0]!.body).toContain('partial reply before crash');
+    // Re-running sweep again creates zero duplicates
+    expect(await sweepDueQuickCollabFanInBatches(fake.db, afterDeadline + 10_000)).toBe(0);
+
+    // --- P0 #2: Closing a thread expires queued offline deliveries so /pending returns empty ---
+    const offSend = await app.request(`${QUICK_COLLAB_API_PATH}/send?serverId=srv-1`, {
+      method: 'POST',
+      headers: userHeaders(user1Jwt),
+      body: JSON.stringify({
+        hostServerId: 'srv-1',
+        hostSessionKey: 'deck_cd_brain',
+        body: 'queued before close',
+        targets: [{ serverId: 'srv-offline', sessionKey: 'deck_bak_brain', alias: 'bak' }],
+      }),
+    });
+    const offJson = (await offSend.json()) as any;
+    expect(offJson.results[0].status).toBe('queued');
+
+    // --- P0 #4: Daemon close endpoint enforces host server, hostSessionKey, and participant isolation ---
+    // Another server belonging to the SAME owner -> 403
+    const wrongSrvClose = await app.request(`${QUICK_COLLAB_API_PATH}/threads/${offJson.threadId}/close`, {
+      method: 'POST',
+      headers: daemonHeaders('srv-2', 'tok-srv-2'),
+      body: JSON.stringify({ closedReason: 'hijack' }),
+    });
+    expect(wrongSrvClose.status).toBe(403);
+
+    // Right server, wrong hostSessionKey -> 403
+    const wrongSessClose = await app.request(`${QUICK_COLLAB_API_PATH}/threads/${offJson.threadId}/close`, {
+      method: 'POST',
+      headers: daemonHeaders('srv-1', 'tok-srv-1'),
+      body: JSON.stringify({ hostSessionKey: 'deck_ops_brain', closedReason: 'wrong_sess' }),
+    });
+    expect(wrongSessClose.status).toBe(403);
+
+    // Restricted participant token scoped to deck_ops_brain trying to close a deck_cd_brain thread (same actingUserId) -> 403
+    fake.sessionShares.push({
+      id: 'ss-part-1',
+      server_id: 'srv-1',
+      session_name: 'deck_ops_brain',
+      target_user_id: 'u2',
+      role: 'participant',
+      created_by: 'u1',
+      created_at: now,
+      updated_at: now,
+      expires_at: null,
+      revoked_at: null,
+    });
+    const partToken = await issueSharedMachineAuthorityForSession(fake.db, {
+      actorUserId: 'u2',
+      sourceServerId: 'srv-1',
+      sessionName: 'deck_ops_brain',
+      shareTarget: { kind: 'main', serverId: 'srv-1', sessionName: 'deck_ops_brain' },
+      actionId: 'act-qc-close-deny',
+    });
+    expect(partToken).toBeTruthy();
+    const partClose = await app.request(`${QUICK_COLLAB_API_PATH}/threads/${offJson.threadId}/close`, {
+      method: 'POST',
+      headers: {
+        ...daemonHeaders('srv-1', 'tok-srv-1'),
+        [SHARED_MACHINE_AUTHORITY_HEADER]: partToken!,
+      },
+      body: JSON.stringify({ hostSessionKey: 'deck_cd_brain' }),
+    });
+    expect([403, 404]).toContain(partClose.status);
+    // Participant trying to close a thread owned by u2 itself on a DIFFERENT session (deck_cd_brain vs deck_ops_brain) -> strictly 403
+    const u2OtherThreadId = 'qct_u2_other_win';
+    await fake.db.query(
+      `INSERT INTO quick_collab_threads (thread_id, user_id, host_server_id, host_session_key, status, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6)`,
+      [u2OtherThreadId, 'u2', 'srv-1', 'deck_cd_brain', 'active', now],
+    );
+    const partCloseSameOwnerOtherWin = await app.request(`${QUICK_COLLAB_API_PATH}/threads/${u2OtherThreadId}/close`, {
+      method: 'POST',
+      headers: {
+        ...daemonHeaders('srv-1', 'tok-srv-1'),
+        [SHARED_MACHINE_AUTHORITY_HEADER]: partToken!,
+      },
+      body: JSON.stringify({ hostSessionKey: 'deck_cd_brain' }),
+    });
+    expect(partCloseSameOwnerOtherWin.status).toBe(403);
+
+    // True host daemon -> 200 and expires queued offline message!
+    const hostClose = await app.request(`${QUICK_COLLAB_API_PATH}/threads/${offJson.threadId}/close`, {
+      method: 'POST',
+      headers: daemonHeaders('srv-1', 'tok-srv-1'),
+      body: JSON.stringify({ hostSessionKey: 'deck_cd_brain', closedReason: 'user_stop' }),
+    });
+    expect(hostClose.status).toBe(200);
+
+    // Offline target reconnects AFTER close -> receives 0 queued messages from the closed thread!
+    const drainAfterClose = await app.request(`${QUICK_COLLAB_API_PATH}/pending`, {
+      headers: daemonHeaders('srv-offline', 'tok-srv-off'),
+    });
+    expect(drainAfterClose.status).toBe(200);
+    expect(((await drainAfterClose.json()) as any).messages.filter((m: any) => m.threadId === offJson.threadId)).toEqual([]);
+
+    // --- P0 #3: Cross-server peer relay (srv-1:rev -> srv-2:qa) mirrors qa's reply directly to host window (srv-1:deck_cd_brain) ---
+    framesByServer.clear();
+    const relayStart = await app.request(`${QUICK_COLLAB_API_PATH}/send?serverId=srv-1`, {
+      method: 'POST',
+      headers: userHeaders(user1Jwt),
+      body: JSON.stringify({
+        hostServerId: 'srv-1',
+        hostSessionKey: 'deck_cd_brain',
+        body: 'rev please ask qa',
+        targets: [{ serverId: 'srv-1', sessionKey: 'deck_sub_sub1', alias: 'rev' }],
+      }),
+    });
+    const relayStartJson = (await relayStart.json()) as any;
+    const revReply = await app.request(`${QUICK_COLLAB_API_PATH}/mirror-reply`, {
+      method: 'POST',
+      headers: daemonHeaders('srv-1', 'tok-srv-1'),
+      body: JSON.stringify({
+        messageId: relayStartJson.results[0].messageId,
+        correlationId: relayStartJson.correlationId,
+        originServerId: 'srv-1',
+        originSessionKey: 'deck_cd_brain',
+        fromServerId: 'srv-1',
+        fromSessionKey: 'deck_sub_sub1',
+        replyText: 'Handing off to @qa for cross-host check',
+        hopCount: 1,
+      }),
+    });
+    expect(revReply.status).toBe(200);
+    const qaDeliver = (framesByServer.get('srv-2') ?? []).find((f) => f.type === QUICK_COLLAB_WS_MSG.DELIVER) as any;
+    expect(qaDeliver).toBeTruthy();
+    expect(qaDeliver.message.originServerId).toBe('srv-1');
+    expect(qaDeliver.message.originSessionKey).toBe('deck_cd_brain');
+    expect(qaDeliver.message.originAlias).toBe('rev');
+
+    framesByServer.clear();
+    const qaReply = await app.request(`${QUICK_COLLAB_API_PATH}/mirror-reply`, {
+      method: 'POST',
+      headers: daemonHeaders('srv-2', 'tok-srv-2'),
+      body: JSON.stringify({
+        messageId: qaDeliver.message.messageId,
+        correlationId: qaDeliver.message.correlationId,
+        originServerId: qaDeliver.message.originServerId,
+        originSessionKey: qaDeliver.message.originSessionKey,
+        fromServerId: 'srv-2',
+        fromSessionKey: 'deck_sub_subrem',
+        replyText: 'Cross-host QA passed 100%',
+        hopCount: 1,
+      }),
+    });
+    expect(qaReply.status).toBe(200);
+    // Host window on srv-1 receives MIRROR_REPLY attributed to @qa on srv-2!
+    const hostMirror = (framesByServer.get('srv-1') ?? []).find((f) => f.type === QUICK_COLLAB_WS_MSG.MIRROR_REPLY) as any;
+    expect(hostMirror).toBeTruthy();
+    expect(hostMirror.payload).toMatchObject({
+      originServerId: 'srv-1',
+      originSessionKey: 'deck_cd_brain',
+      fromServerId: 'srv-2',
+      fromSessionKey: 'deck_sub_subrem',
+      fromAlias: 'qa',
+      replyText: 'Cross-host QA passed 100%',
+    });
   });
 });

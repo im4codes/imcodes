@@ -275,11 +275,15 @@ export async function closeQuickCollabThreadHttp(
   threadId: string,
   closedReason: string,
   deps?: QuickCollabDaemonDeps,
+  hostSessionKey?: string,
 ): Promise<boolean> {
   if (!threadId) return false;
   return postDaemonQuickCollabJson(
     `/threads/${encodeURIComponent(threadId)}/close`,
-    { closedReason },
+    {
+      closedReason,
+      ...(hostSessionKey ? { hostSessionKey } : {}),
+    },
     deps,
   );
 }

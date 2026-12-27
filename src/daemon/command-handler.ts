@@ -6259,7 +6259,7 @@ async function handleSendBound(
   if (trimmedText === '/stop') {
     const activeThreadId = getActiveQuickCollabThreadId(sessionName);
     if (activeThreadId) {
-      void closeQuickCollabThreadHttp(activeThreadId, 'user_stop');
+      void closeQuickCollabThreadHttp(activeThreadId, 'user_stop', undefined, sessionName);
     }
     if (cancelTransportTurnNow(sessionName, effectiveId, serverLink)) {
       receiptAcked = true;
