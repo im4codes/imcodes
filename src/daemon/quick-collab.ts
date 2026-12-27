@@ -62,6 +62,7 @@ export interface QuickCollabDaemonDeps {
   readActivityEpoch?: (sessionId: string) => number | null | undefined;
   fetchImpl?: typeof fetch;
   now?: () => number;
+  retryDelayMs?: number;
 }
 
 interface PendingMirrorEntry extends QuickCollabMirrorContext {
@@ -86,6 +87,24 @@ const inFlightDeliveries = new Set<string>();
 // Bounded cache of thread IDs observed closed via THREAD_CLOSED or atomic claim rejection.
 const MAX_CLOSED_THREADS = 2_000;
 const closedThreadIds = new Set<string>();
+// Single deduplicated retry timer to recover expired leases online without requiring WS reconnect.
+let onlinePendingDrainRetryTimer: ReturnType<typeof setTimeout> | null = null;
+
+function scheduleOnlinePendingDrainRetry(deps?: QuickCollabDaemonDeps): void {
+  if (onlinePendingDrainRetryTimer) return;
+  const delayMs = deps?.retryDelayMs ?? (QUICK_COLLAB_LIMITS.CLAIM_LEASE_MS + 1_000);
+  onlinePendingDrainRetryTimer = setTimeout(() => {
+    onlinePendingDrainRetryTimer = null;
+    void drainPendingQuickCollabMessages(deps).catch(() => {});
+  }, Math.max(0, delayMs));
+  onlinePendingDrainRetryTimer.unref?.();
+}
+
+export function clearOnlinePendingDrainRetryTimerForTests(): void {
+  if (!onlinePendingDrainRetryTimer) return;
+  clearTimeout(onlinePendingDrainRetryTimer);
+  onlinePendingDrainRetryTimer = null;
+}
 
 function rememberClosedThread(threadId: string): void {
   if (!threadId) return;
@@ -161,6 +180,7 @@ export function __resetQuickCollabDaemonStateForTests(): void {
   seenDeliveries.clear();
   inFlightDeliveries.clear();
   closedThreadIds.clear();
+  clearOnlinePendingDrainRetryTimerForTests();
   hostRosterCache.clear();
   hostRosterRefreshInFlight.clear();
   ensureQuickCollabResendRestoreHook();
@@ -642,6 +662,7 @@ export async function deliverQuickCollabPayload(
     }
     if (claimResult.state === 'error') {
       inFlightDeliveries.delete(payload.messageId);
+      scheduleOnlinePendingDrainRetry(deps);
       return 'failed';
     }
     if (claimResult.state === 'claimed') {
@@ -712,7 +733,10 @@ export async function deliverQuickCollabPayload(
       cancelWaitingQuickCollabMirror(dispatchMessageId, target.name, true);
     }
     if (claimToken) {
-      void postDaemonQuickCollabJson('/ack', { messageId: payload.messageId, claimToken, mode: 'release' }, deps);
+      void postDaemonQuickCollabJson('/ack', { messageId: payload.messageId, claimToken, mode: 'release' }, deps)
+        .then((released) => {
+          if (!released) scheduleOnlinePendingDrainRetry(deps);
+        });
     }
     logger.warn({ err, messageId: payload.messageId }, 'Quick-collab dispatch into target session failed');
     return 'failed';
@@ -724,7 +748,10 @@ export async function deliverQuickCollabPayload(
       cancelWaitingQuickCollabMirror(dispatchMessageId, target.name, true);
     }
     if (claimToken) {
-      void postDaemonQuickCollabJson('/ack', { messageId: payload.messageId, claimToken, mode: 'release' }, deps);
+      void postDaemonQuickCollabJson('/ack', { messageId: payload.messageId, claimToken, mode: 'release' }, deps)
+        .then((released) => {
+          if (!released) scheduleOnlinePendingDrainRetry(deps);
+        });
     }
     logger.warn(
       { messageId: payload.messageId, targetSessionKey: target.name, dispatchResult },

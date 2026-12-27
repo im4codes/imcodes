@@ -38,6 +38,7 @@ import { MCP_TOOL_GROUPS } from '../../shared/mcp-tool-discovery.js';
 import {
   QuickCollabClientError,
   __resetQuickCollabDaemonStateForTests,
+  clearOnlinePendingDrainRetryTimerForTests,
   deliverQuickCollabPayload,
   drainPendingQuickCollabMessages,
   getActiveQuickCollabThreadId,
@@ -1392,5 +1393,82 @@ describe('Quick-Collab daemon runtime & MCP tools', () => {
     expect(outcomeE).toBe('failed');
     expect(relBodies).toHaveLength(2);
     expect(relBodies[1]).toEqual({ messageId: 'qcm_race_5', mode: 'release', claimToken: relBodies[0]!.claimToken });
+
+    // Case F (Round 4 P0 #2): Dropped claim response while WS stays online triggers bounded retry drain & delivers ONCE
+    clearOnlinePendingDrainRetryTimerForTests();
+    const onlineDispatched: string[] = [];
+    let claimAttempts = 0;
+    const onlineRetryDeps = {
+      getSession: (name: string) => (name === 'deck_sub_online_retry' ? makeSession('deck_sub_online_retry') : null),
+      dispatchMessage: async (t: SessionRecord) => {
+        onlineDispatched.push(t.name);
+        return 'sent' as const;
+      },
+      loadCredential: async () => ({ serverUrl: 'https://im.test', serverId: 'srv-2', token: 'tok-2' }),
+      retryDelayMs: 10,
+      fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
+        const u = String(url);
+        if (u.includes('/pending')) {
+          return new Response(JSON.stringify({
+            messages: [{
+              messageId: 'qcm_online_rec',
+              correlationId: 'qcc_online_rec',
+              threadId: 'qct_online_rec',
+              originServerId: 'srv-1',
+              originServerName: 'mini',
+              originSessionKey: 'deck_cd_brain',
+              originAlias: 'mini:cd',
+              targetServerId: 'srv-2',
+              targetSessionKey: 'deck_sub_online_retry',
+              targetKind: 'sub',
+              targetAlias: 'retry',
+              body: 'recover without WS reconnect',
+              hopCount: 1,
+              expiresAt: 100_000,
+              createdAt: 10_000,
+            }],
+          }), { status: 200 });
+        }
+        const body = init?.body ? JSON.parse(String(init.body)) : {};
+        if (body.mode === 'claim') {
+          claimAttempts += 1;
+          if (claimAttempts === 1) {
+            throw new Error('dropped claim HTTP response');
+          }
+          return new Response(JSON.stringify({
+            ok: true,
+            accepted: true,
+            claimedIds: [body.messageId],
+            closedIds: [],
+            busyIds: [],
+            claimTokens: { [body.messageId]: body.claimToken },
+          }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ ok: true, count: 1 }), { status: 200 });
+      }) as typeof fetch,
+      now: () => 10_000,
+    };
+    const firstTry = await deliverQuickCollabPayload({
+      messageId: 'qcm_online_rec',
+      correlationId: 'qcc_online_rec',
+      threadId: 'qct_online_rec',
+      originServerId: 'srv-1',
+      originServerName: 'mini',
+      originSessionKey: 'deck_cd_brain',
+      originAlias: 'mini:cd',
+      targetServerId: 'srv-2',
+      targetSessionKey: 'deck_sub_online_retry',
+      targetKind: 'sub',
+      targetAlias: 'retry',
+      body: 'recover without WS reconnect',
+      hopCount: 1,
+      expiresAt: 100_000,
+      createdAt: 10_000,
+    }, onlineRetryDeps);
+    expect(firstTry).toBe('failed');
+    expect(onlineDispatched).toEqual([]);
+    await new Promise((r) => setTimeout(r, 60));
+    expect(claimAttempts).toBe(2);
+    expect(onlineDispatched).toEqual(['deck_sub_online_retry']);
   });
 });

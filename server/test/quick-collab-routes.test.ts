@@ -14,6 +14,7 @@ import {
   __clearQuickCollabFanInTimersForTests,
   __setQuickCollabRuntimeDepsForTests,
   sweepDueQuickCollabFanInBatches,
+  sweepExpiredQuickCollabClaims,
 } from '../src/routes/quick-collab.js';
 import {
   SHARED_MACHINE_AUTHORITY_HEADER,
@@ -414,6 +415,79 @@ function createFakeQuickCollabDb() {
         }
       }
       return claimed as T[];
+    }
+    if (s.startsWith('SELECT thread_id FROM quick_collab_messages WHERE id = $1 AND target_server_id = $2')) {
+      return messages
+        .filter((r) => r.id === params[0] && r.target_server_id === params[1])
+        .map((r) => ({ thread_id: r.thread_id })) as T[];
+    }
+    if (s.startsWith('SELECT * FROM quick_collab_messages WHERE status = $1 AND expires_at > $2 AND claim_expires_at IS NOT NULL AND claim_expires_at <= $2')) {
+      const nowParam = params[1] as number;
+      return messages
+        .filter(
+          (r) => r.status === params[0]
+            && r.expires_at > nowParam
+            && r.claim_expires_at != null
+            && r.claim_expires_at <= nowParam,
+        )
+        .sort((a, b) => (a.claim_expires_at ?? 0) - (b.claim_expires_at ?? 0) || a.id.localeCompare(b.id))
+        .slice(0, 50) as T[];
+    }
+    if (s.startsWith('UPDATE quick_collab_messages SET claim_token = NULL, claim_expires_at = NULL, updated_at = $1 WHERE id = $2 AND status = $3 AND claim_expires_at IS NOT NULL AND claim_expires_at <= $1 RETURNING *')) {
+      const nowParam = params[0] as number;
+      const row = messages.find(
+        (r) => r.id === params[1]
+          && r.status === params[2]
+          && r.claim_expires_at != null
+          && r.claim_expires_at <= nowParam,
+      );
+      if (!row) return [] as T[];
+      row.claim_token = null;
+      row.claim_expires_at = null;
+      row.updated_at = nowParam;
+      return [row] as T[];
+    }
+    if (s.startsWith('UPDATE quick_collab_messages SET claim_token = $1, claim_expires_at = $2, updated_at = $3 WHERE id = $4 AND target_server_id = $5 AND status = $6 AND (claim_token IS NULL')) {
+      const nowParam = params[2] as number;
+      const row = messages.find(
+        (r) => r.id === params[3]
+          && r.target_server_id === params[4]
+          && r.status === params[5]
+          && (
+            r.claim_token == null
+            || r.claim_expires_at == null
+            || r.claim_expires_at <= nowParam
+            || r.claim_token === params[0]
+          ),
+      );
+      if (!row) return [] as T[];
+      row.claim_token = params[0] as string;
+      row.claim_expires_at = Number(params[1]);
+      row.updated_at = nowParam;
+      return [{ id: row.id }] as T[];
+    }
+    if (s.startsWith('UPDATE quick_collab_messages SET status = $1, claim_token = NULL, claim_expires_at = NULL, updated_at = $2 WHERE id = $3 AND target_server_id = $4 AND status = $5 AND (claim_token IS NULL OR claim_token = $6) RETURNING id')) {
+      const row = messages.find(
+        (r) => r.id === params[2]
+          && r.target_server_id === params[3]
+          && r.status === params[4]
+          && (r.claim_token == null || r.claim_token === params[5]),
+      );
+      if (!row) return [] as T[];
+      row.status = params[0] as string;
+      row.claim_token = null;
+      row.claim_expires_at = null;
+      row.updated_at = params[1] as number;
+      return [{ id: row.id }] as T[];
+    }
+    if (s.startsWith('UPDATE quick_collab_messages SET status = $1, claim_token = NULL, claim_expires_at = NULL, updated_at = $2 WHERE id = $3 AND target_server_id = $4 AND status = $5 RETURNING id')) {
+      const row = messages.find((r) => r.id === params[2] && r.target_server_id === params[3] && r.status === params[4]);
+      if (!row) return [] as T[];
+      row.status = params[0] as string;
+      row.claim_token = null;
+      row.claim_expires_at = null;
+      row.updated_at = params[1] as number;
+      return [{ id: row.id }] as T[];
     }
     if (s.startsWith('UPDATE quick_collab_messages SET status = $1, claim_token = NULL, claim_expires_at = NULL, updated_at = $2 WHERE thread_id = $3 AND status = $4')) {
       for (const m of messages) {
@@ -2075,5 +2149,46 @@ describe('Quick-Collab @Agent server routes', () => {
     });
     expect(await ackAfterMidLeaseClose.json()).toMatchObject({ ok: true, count: 0, closedIds: [lcMsgId] });
     expect(fake.messages.find((m) => m.id === lcMsgId)?.status).toBe('expired');
+
+    // --- Round 4 REWORK P0 #1: Two concurrent claims race -> strictly ONE wins, other gets busyIds ---
+    const raceClaimSend = await app.request(`${QUICK_COLLAB_API_PATH}/send?serverId=srv-1`, {
+      method: 'POST',
+      headers: userHeaders(user1Jwt),
+      body: JSON.stringify({
+        hostServerId: 'srv-1',
+        hostSessionKey: 'deck_cd_brain',
+        body: 'concurrent claim race',
+        targets: [{ serverId: 'srv-1', sessionKey: 'deck_sub_sub1', alias: 'rev' }],
+      }),
+    });
+    const raceClaimMsgId = ((await raceClaimSend.json()) as any).results[0].messageId;
+    const [claimA, claimB] = await Promise.all([
+      app.request(`${QUICK_COLLAB_API_PATH}/ack`, {
+        method: 'POST',
+        headers: daemonHeaders('srv-1', 'tok-srv-1'),
+        body: JSON.stringify({ messageId: raceClaimMsgId, mode: 'claim', claimToken: 'tok-A' }),
+      }).then((r) => r.json() as Promise<any>),
+      app.request(`${QUICK_COLLAB_API_PATH}/ack`, {
+        method: 'POST',
+        headers: daemonHeaders('srv-1', 'tok-srv-1'),
+        body: JSON.stringify({ messageId: raceClaimMsgId, mode: 'claim', claimToken: 'tok-B' }),
+      }).then((r) => r.json() as Promise<any>),
+    ]);
+    const winners = [claimA, claimB].filter((x) => x.accepted === true);
+    const losers = [claimA, claimB].filter((x) => x.accepted === false && x.busyIds?.includes(raceClaimMsgId));
+    expect(winners).toHaveLength(1);
+    expect(losers).toHaveLength(1);
+    expect(fake.messages.find((m) => m.id === raceClaimMsgId)?.claim_token).toBe(winners[0]!.claimTokens[raceClaimMsgId]);
+
+    // --- Round 4 REWORK P0 #2: Online daemon (WS connected, no reconnect) recovers expired lease via sweeper push ---
+    framesByServer.clear();
+    const afterRaceLease = mockNow + QUICK_COLLAB_LIMITS.CLAIM_LEASE_MS + 2_000;
+    const sweptCount = await sweepExpiredQuickCollabClaims(fake.db, afterRaceLease);
+    expect(sweptCount).toBe(1);
+    expect(fake.messages.find((m) => m.id === raceClaimMsgId)?.claim_token).toBeNull();
+    const pushedFrame = (framesByServer.get('srv-1') ?? []).find(
+      (f) => f.type === QUICK_COLLAB_WS_MSG.DELIVER && (f as any).message.messageId === raceClaimMsgId,
+    );
+    expect(pushedFrame).toBeTruthy();
   });
 });

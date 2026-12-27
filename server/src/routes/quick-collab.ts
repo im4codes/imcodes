@@ -168,11 +168,73 @@ export function startQuickCollabFanInSweeper(
 ): void {
   if (fanInSweeperTimer) return;
   fanInSweeperTimer = setInterval(() => {
-    void sweepDueQuickCollabFanInBatches(db).catch((err) => {
-      logger.warn({ err }, 'Quick-collab fan-in sweeper failed');
+    void Promise.all([
+      sweepDueQuickCollabFanInBatches(db),
+      sweepExpiredQuickCollabClaims(db),
+    ]).catch((err) => {
+      logger.warn({ err }, 'Quick-collab sweeper failed');
     });
   }, Math.max(1_000, intervalMs));
   fanInSweeperTimer.unref?.();
+}
+
+/**
+ * Recover and redeliver pending quick-collab rows whose claim lease expired
+ * (e.g. dropped HTTP claim response, crash before dispatch, or failed release)
+ * even when the target daemon's WebSocket never reconnected.
+ */
+export async function sweepExpiredQuickCollabClaims(
+  db: Database,
+  now = runtimeDeps.now(),
+): Promise<number> {
+  const expiredRows = await db.query<QuickCollabMessageRow>(
+    `SELECT *
+       FROM quick_collab_messages
+      WHERE status = $1
+        AND expires_at > $2
+        AND claim_expires_at IS NOT NULL
+        AND claim_expires_at <= $2
+      ORDER BY claim_expires_at ASC, id ASC
+      LIMIT 50`,
+    [QUICK_COLLAB_MESSAGE_STATUS.PENDING, now],
+  );
+  let recovered = 0;
+  for (const row of expiredRows) {
+    const cleared = await db.queryOne<QuickCollabMessageRow>(
+      `UPDATE quick_collab_messages
+          SET claim_token = NULL,
+              claim_expires_at = NULL,
+              updated_at = $1
+        WHERE id = $2
+          AND status = $3
+          AND claim_expires_at IS NOT NULL
+          AND claim_expires_at <= $1
+        RETURNING *`,
+      [now, row.id, QUICK_COLLAB_MESSAGE_STATUS.PENDING],
+    );
+    if (!cleared) continue;
+    const localSent = await deliverQuickCollabMessageOnPod(db, cleared.id, cleared.target_server_id, now);
+    if (!localSent) {
+      const targetServer = await db.queryOne<CollabServerRecord>(
+        `SELECT id, node_id, user_id, name, node_role, revoked_at, status, last_heartbeat_at
+           FROM servers
+          WHERE id = $1
+          LIMIT 1`,
+        [cleared.target_server_id],
+      );
+      if (targetServer && await resolveServerOnline(targetServer, now)) {
+        await runtimeDeps.publishNotify(db, {
+          kind: QUICK_COLLAB_NOTIFY_KINDS.DELIVER,
+          messageId: cleared.id,
+          serverId: cleared.target_server_id,
+          correlationId: cleared.correlation_id,
+          ...(cleared.thread_id ? { threadId: cleared.thread_id } : {}),
+        }).catch(() => false);
+      }
+    }
+    recovered += 1;
+  }
+  return recovered;
 }
 
 export function stopQuickCollabFanInSweeper(): void {
@@ -2617,64 +2679,73 @@ quickCollabRoutes.post('/ack', async (c) => {
     for (const id of messageIds) {
       const tokenToUse = (messageIds.length === 1 && providedClaimToken) ? providedClaimToken : `qcl_${randomUUID()}`;
       const outcome = await c.env.DB.transaction(async (tx) => {
-        const msg = await tx.queryOne<QuickCollabMessageRow>(
-          `SELECT id, thread_id, status, claim_token, claim_expires_at
+        // 1. Read immutable thread_id, then lock thread row FIRST to serialize with closeQuickCollabThread.
+        const meta = await tx.queryOne<{ thread_id: string | null }>(
+          `SELECT thread_id
              FROM quick_collab_messages
             WHERE id = $1
               AND target_server_id = $2
             LIMIT 1`,
           [id, authResult.auth.serverId],
         );
-        if (!msg) return { state: 'missing' as const };
-        if (msg.thread_id) {
+        if (!meta) return { state: 'missing' as const };
+        if (meta.thread_id) {
           const thr = await tx.queryOne<{ status: string }>(
             `SELECT status
                FROM quick_collab_threads
               WHERE thread_id = $1
               FOR UPDATE`,
-            [msg.thread_id],
+            [meta.thread_id],
           );
           if (!thr || thr.status !== QUICK_COLLAB_THREAD_STATUS.ACTIVE) {
-            if (msg.status === QUICK_COLLAB_MESSAGE_STATUS.PENDING) {
-              await tx.execute(
-                `UPDATE quick_collab_messages
-                    SET status = $1, claim_token = NULL, claim_expires_at = NULL, updated_at = $2
-                  WHERE id = $3
-                    AND status = $4`,
-                [QUICK_COLLAB_MESSAGE_STATUS.EXPIRED, now, msg.id, QUICK_COLLAB_MESSAGE_STATUS.PENDING],
-              );
-            }
+            await tx.execute(
+              `UPDATE quick_collab_messages
+                  SET status = $1, claim_token = NULL, claim_expires_at = NULL, updated_at = $2
+                WHERE id = $3
+                  AND status = $4`,
+              [QUICK_COLLAB_MESSAGE_STATUS.EXPIRED, now, id, QUICK_COLLAB_MESSAGE_STATUS.PENDING],
+            );
             return { state: 'closed' as const };
           }
         }
-        if (msg.status === QUICK_COLLAB_MESSAGE_STATUS.PENDING) {
-          const existingExp = msg.claim_expires_at != null ? toNum(msg.claim_expires_at) : 0;
-          if (msg.claim_token && existingExp > now && msg.claim_token !== tokenToUse) {
-            return { state: 'busy' as const };
-          }
-          // Keep status='pending' with a bounded lease so dropped responses, crashes,
-          // or failed releases recover automatically via GET /pending after claim_expires_at.
-          await tx.execute(
-            `UPDATE quick_collab_messages
-                SET claim_token = $1, claim_expires_at = $2, updated_at = $3
-              WHERE id = $4
-                AND target_server_id = $5
-                AND status = $6`,
-            [
-              tokenToUse,
-              claimExpiresAt,
-              now,
-              msg.id,
-              authResult.auth.serverId,
-              QUICK_COLLAB_MESSAGE_STATUS.PENDING,
-            ],
-          );
-          return { state: 'claimed' as const, token: tokenToUse };
-        }
+        // 2. Re-read & lock message row AFTER acquiring thread lock so we never inspect a stale lease snapshot.
+        const msg = await tx.queryOne<QuickCollabMessageRow>(
+          `SELECT id, thread_id, status, claim_token, claim_expires_at
+             FROM quick_collab_messages
+            WHERE id = $1
+              AND target_server_id = $2
+            FOR UPDATE`,
+          [id, authResult.auth.serverId],
+        );
+        if (!msg) return { state: 'missing' as const };
         if (msg.status === QUICK_COLLAB_MESSAGE_STATUS.DELIVERED) {
           return { state: 'claimed' as const, token: tokenToUse };
         }
-        return { state: 'closed' as const };
+        if (msg.status !== QUICK_COLLAB_MESSAGE_STATUS.PENDING) {
+          return { state: 'closed' as const };
+        }
+        // 3. Conditional UPDATE ... RETURNING guarantees at most ONE claimant per live lease.
+        const claimed = await tx.queryOne<{ id: string }>(
+          `UPDATE quick_collab_messages
+              SET claim_token = $1, claim_expires_at = $2, updated_at = $3
+            WHERE id = $4
+              AND target_server_id = $5
+              AND status = $6
+              AND (claim_token IS NULL OR claim_expires_at IS NULL OR claim_expires_at <= $3 OR claim_token = $1)
+            RETURNING id`,
+          [
+            tokenToUse,
+            claimExpiresAt,
+            now,
+            msg.id,
+            authResult.auth.serverId,
+            QUICK_COLLAB_MESSAGE_STATUS.PENDING,
+          ],
+        );
+        if (claimed) {
+          return { state: 'claimed' as const, token: tokenToUse };
+        }
+        return { state: 'busy' as const };
       });
       if (outcome.state === 'claimed') {
         claimedIds.push(id);
@@ -2723,24 +2794,22 @@ quickCollabRoutes.post('/ack', async (c) => {
   const closedIds: string[] = [];
   for (const id of messageIds) {
     const res = await c.env.DB.transaction(async (tx) => {
-      const msg = await tx.queryOne<QuickCollabMessageRow>(
-        `SELECT id, thread_id, status, claim_token, claim_expires_at
+      const meta = await tx.queryOne<{ thread_id: string | null }>(
+        `SELECT thread_id
            FROM quick_collab_messages
           WHERE id = $1
             AND target_server_id = $2
           LIMIT 1`,
         [id, authResult.auth.serverId],
       );
-      if (!msg) return 'missing' as const;
-      if (msg.status === QUICK_COLLAB_MESSAGE_STATUS.DELIVERED) return 'ok' as const;
-      if (msg.status !== QUICK_COLLAB_MESSAGE_STATUS.PENDING) return 'closed' as const;
-      if (msg.thread_id) {
+      if (!meta) return 'missing' as const;
+      if (meta.thread_id) {
         const thr = await tx.queryOne<{ status: string }>(
           `SELECT status
              FROM quick_collab_threads
             WHERE thread_id = $1
             FOR UPDATE`,
-          [msg.thread_id],
+          [meta.thread_id],
         );
         if (!thr || thr.status !== QUICK_COLLAB_THREAD_STATUS.ACTIVE) {
           await tx.execute(
@@ -2748,29 +2817,56 @@ quickCollabRoutes.post('/ack', async (c) => {
                 SET status = $1, claim_token = NULL, claim_expires_at = NULL, updated_at = $2
               WHERE id = $3
                 AND status = $4`,
-            [QUICK_COLLAB_MESSAGE_STATUS.EXPIRED, now, msg.id, QUICK_COLLAB_MESSAGE_STATUS.PENDING],
+            [QUICK_COLLAB_MESSAGE_STATUS.EXPIRED, now, id, QUICK_COLLAB_MESSAGE_STATUS.PENDING],
           );
           return 'closed' as const;
         }
       }
-      if (providedClaimToken && msg.claim_token && msg.claim_token !== providedClaimToken) {
-        return 'stale_lease' as const;
-      }
-      await tx.execute(
-        `UPDATE quick_collab_messages
-            SET status = $1, claim_token = NULL, claim_expires_at = NULL, updated_at = $2
-          WHERE id = $3
-            AND target_server_id = $4
-            AND status = $5`,
-        [
-          QUICK_COLLAB_MESSAGE_STATUS.DELIVERED,
-          now,
-          msg.id,
-          authResult.auth.serverId,
-          QUICK_COLLAB_MESSAGE_STATUS.PENDING,
-        ],
+      const msg = await tx.queryOne<QuickCollabMessageRow>(
+        `SELECT id, thread_id, status, claim_token, claim_expires_at
+           FROM quick_collab_messages
+          WHERE id = $1
+            AND target_server_id = $2
+          FOR UPDATE`,
+        [id, authResult.auth.serverId],
       );
-      return 'ok' as const;
+      if (!msg) return 'missing' as const;
+      if (msg.status === QUICK_COLLAB_MESSAGE_STATUS.DELIVERED) return 'ok' as const;
+      if (msg.status !== QUICK_COLLAB_MESSAGE_STATUS.PENDING) return 'closed' as const;
+      const updated = providedClaimToken
+        ? await tx.queryOne<{ id: string }>(
+            `UPDATE quick_collab_messages
+                SET status = $1, claim_token = NULL, claim_expires_at = NULL, updated_at = $2
+              WHERE id = $3
+                AND target_server_id = $4
+                AND status = $5
+                AND (claim_token IS NULL OR claim_token = $6)
+              RETURNING id`,
+            [
+              QUICK_COLLAB_MESSAGE_STATUS.DELIVERED,
+              now,
+              msg.id,
+              authResult.auth.serverId,
+              QUICK_COLLAB_MESSAGE_STATUS.PENDING,
+              providedClaimToken,
+            ],
+          )
+        : await tx.queryOne<{ id: string }>(
+            `UPDATE quick_collab_messages
+                SET status = $1, claim_token = NULL, claim_expires_at = NULL, updated_at = $2
+              WHERE id = $3
+                AND target_server_id = $4
+                AND status = $5
+              RETURNING id`,
+            [
+              QUICK_COLLAB_MESSAGE_STATUS.DELIVERED,
+              now,
+              msg.id,
+              authResult.auth.serverId,
+              QUICK_COLLAB_MESSAGE_STATUS.PENDING,
+            ],
+          );
+      return updated ? ('ok' as const) : ('stale_lease' as const);
     });
     if (res === 'ok') ackCount += 1;
     else if (res === 'closed') closedIds.push(id);
