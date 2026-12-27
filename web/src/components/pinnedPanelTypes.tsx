@@ -148,7 +148,16 @@ function SubSessionContent({ panel, ctx }: { panel: PinnedPanel; ctx: PanelRende
   return (
     <>
       {mode === 'terminal' ? (
-        <TerminalView sessionName={sessionName} ws={ctx.ws} connected={ctx.connected} autoFocus={false} mobileInput={isShell} desktopPasteShortcut={isShell} />
+        <TerminalView
+          sessionName={sessionName}
+          ws={ctx.ws}
+          connected={ctx.connected}
+          autoFocus={false}
+          mobileInput={isShell}
+          desktopPasteShortcut={isShell}
+          onDiff={ctx.onDiff ? (apply) => ctx.onDiff!(sessionName, apply) : undefined}
+          onHistory={ctx.onHistory ? (apply) => ctx.onHistory!(sessionName, apply) : undefined}
+        />
       ) : (
         <ChatView
           events={events}
@@ -162,6 +171,7 @@ function SubSessionContent({ panel, ctx }: { panel: PinnedPanel; ctx: PanelRende
           ws={ctx.ws}
           workdir={liveSub.cwd ?? null}
           serverId={ctx.serverId}
+          {...(ctx.externalRelayOrigin !== undefined ? { externalRelayOrigin: ctx.externalRelayOrigin } : {})}
           onPreviewFile={ctx.onPreviewFile}
           onRevealDirectory={ctx.onRevealDirectory}
           onOpenLocalWebPreview={ctx.onOpenLocalWebPreview}
@@ -331,6 +341,7 @@ registerPanelType('cronmanager', {
         key={`${ctx.serverId}:${projectName}`}
         ws={ctx.ws}
         serverId={ctx.serverId}
+        {...(ctx.externalRelayOrigin !== undefined ? { externalRelayOrigin: ctx.externalRelayOrigin } : {})}
         projectName={projectName}
         sessions={(ctx.sessions ?? []) as any}
         subSessions={subSessionsSlim}

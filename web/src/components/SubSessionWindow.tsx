@@ -35,6 +35,8 @@ import { getActiveCssZoom, UI_SCALE_EVENT } from '../ui-scale.js';
 import { useQuickData } from './QuickInputPanel.js';
 import { useSharedGitChangesCount } from '../git-status-store.js';
 import type { WsClient } from '../ws-client.js';
+import { doesWsMatchTarget } from '../ws-target-guard.js';
+import { normalizeRelayOrigin } from '../multi-relay.js';
 import { dispatchSessionSend } from '../session-send-transport.js';
 import type { TerminalDiff, SessionInfo } from '../types.js';
 import type { AppliedSessionRestartState } from '@shared/session-restart-contract.js';
@@ -181,6 +183,7 @@ interface Props {
     executionTemplateIneligibleReason?: string;
   }>;
   serverId?: string;
+  externalRelayOrigin?: string | null;
   pendingPrefillText?: string | null;
   onPendingPrefillApplied?: () => void;
   pendingTaskQuote?: PendingTaskQuotePayload | null;
@@ -356,9 +359,12 @@ function saveLocal(id: string, geom: WindowGeometry, viewMode: ViewMode) {
 }
 
 export function SubSessionWindow({
-  sub, ws, connected, active, visible = true, taskPairPanelVisitKey, showTaskPairPanel = true, pairTaskTitle = null, pairRole = null, onPendingQuestion, onReconcilePendingQuestions, onAskAnswer, onViewModeChange, idleFlashToken, onDiff, onHistory, onMinimize, onClosePairSplit, onClose, maximized = false, onToggleMaximized, onRestoreBeforeClose, getMaximizeBounds, desktopLayoutCapable = true, onRestart, onRename, onSettings, onShareSession, onErrorToast, onSuccessToast, onViewRepo, onTransportConfigSaved, onSessionSaved, getLatestSession, onSessionSwitchCommit, onOpenCcPresetManager, onLiveSessionStateChange, onPreviewFile, onRevealDirectory, onOpenLocalWebPreview, onCloudDocClick, onRemoteDesktopClick, onCollabJump, zIndex, onFocus, onChatScrollFn, desktopFileBrowserZIndex, onDesktopFileBrowserOpen, onDesktopFileBrowserFocus, onDesktopFileBrowserClose, onInputRef, onPin, sessions, subSessions, serverId, pendingPrefillText, onPendingPrefillApplied, pendingTaskQuote, onPendingTaskQuoteConsumed, pendingVoiceOpenNonce, onPendingVoiceOpenConsumed, onVersionSensitiveAction, detectedModelHint, inP2p, sharedState, accentColor = DEFAULT_SUBSESSION_ACCENT_COLOR, daemonOnline, onOpenRemoteDesktop, remoteDesktopCanSetUp = true, canManageFileShares = true, accountScope, pendingCollapseOverlay, onPendingCollapseConsumed,
+  sub, ws, connected, active, visible = true, taskPairPanelVisitKey, showTaskPairPanel = true, pairTaskTitle = null, pairRole = null, onPendingQuestion, onReconcilePendingQuestions, onAskAnswer, onViewModeChange, idleFlashToken, onDiff, onHistory, onMinimize, onClosePairSplit, onClose, maximized = false, onToggleMaximized, onRestoreBeforeClose, getMaximizeBounds, desktopLayoutCapable = true, onRestart, onRename, onSettings, onShareSession, onErrorToast, onSuccessToast, onViewRepo, onTransportConfigSaved, onSessionSaved, getLatestSession, onSessionSwitchCommit, onOpenCcPresetManager, onLiveSessionStateChange, onPreviewFile, onRevealDirectory, onOpenLocalWebPreview, onCloudDocClick, onRemoteDesktopClick, onCollabJump, zIndex, onFocus, onChatScrollFn, desktopFileBrowserZIndex, onDesktopFileBrowserOpen, onDesktopFileBrowserFocus, onDesktopFileBrowserClose, onInputRef, onPin, sessions, subSessions, serverId, externalRelayOrigin: externalRelayOriginProp, pendingPrefillText, onPendingPrefillApplied, pendingTaskQuote, onPendingTaskQuoteConsumed, pendingVoiceOpenNonce, onPendingVoiceOpenConsumed, onVersionSensitiveAction, detectedModelHint, inP2p, sharedState, accentColor = DEFAULT_SUBSESSION_ACCENT_COLOR, daemonOnline, onOpenRemoteDesktop, remoteDesktopCanSetUp = true, canManageFileShares = true, accountScope, pendingCollapseOverlay, onPendingCollapseConsumed,
 }: Props) {
   recordPerfRender(visible ? 'SubSessionWindow:visible' : 'SubSessionWindow:hidden');
+  const normalizedPropRelayOrigin = externalRelayOriginProp !== undefined
+    ? (externalRelayOriginProp ? normalizeRelayOrigin(externalRelayOriginProp) : null)
+    : undefined;
   const effectiveCanManageFileShares = canManageFileShares && !isShareScopedState(sharedState);
   const { t } = useTranslation();
   const activeIdleFlashToken = useIdleFlashPlayback(idleFlashToken, visible);
@@ -580,6 +586,7 @@ export function SubSessionWindow({
     if (isMobile) return;
     const handler = (e: Event) => {
       const detail = (e as CustomEvent).detail;
+      if (detail?.serverId && serverId && detail.serverId !== serverId) return;
       if (detail?.subId === sub.id && detail?.geom) {
         setGeom(clampDesktopGeom(detail.geom, {
           minW: Math.min(MIN_W, Math.max(200, detail.geom.w)),
@@ -589,7 +596,7 @@ export function SubSessionWindow({
     };
     window.addEventListener('deck:subsession-geom', handler);
     return () => window.removeEventListener('deck:subsession-geom', handler);
-  }, [isMobile, sub.id]);
+  }, [isMobile, serverId, sub.id]);
   const [viewMode, setViewMode] = useState<ViewMode>(isShell ? 'terminal' : isTransport ? 'chat' : initial.viewMode);
   useLayoutEffect(() => {
     onViewModeChange?.(sub.sessionName, viewMode);
@@ -755,14 +762,14 @@ export function SubSessionWindow({
     if (viewMode === 'terminal') {
       const frame = requestAnimationFrame(() => {
         termFitFnRef.current?.();
-        if (ws && connected && active) {
+        if (ws && connected && active && doesWsMatchTarget(ws, serverId, normalizedPropRelayOrigin)) {
           try { ws.sendSnapshotRequest(sub.sessionName); } catch { /* ignore */ }
         }
       });
       return () => cancelAnimationFrame(frame);
     }
     return undefined;
-  }, [viewMode, ws, connected, active, sub.sessionName, visible]);
+  }, [viewMode, ws, connected, active, sub.sessionName, visible, serverId, normalizedPropRelayOrigin]);
 
   // Shell/script window: hold the raw PTY stream for the window's ENTIRE
   // visible lifetime — NOT just while focused. Users often keep one at the
@@ -795,13 +802,14 @@ export function SubSessionWindow({
   // Re-subscribe on mount/restore so the server sends a fresh snapshot.
   useEffect(() => {
     if (!visible || !ws || !connected || isTransport || isShell) return;
+    if (!doesWsMatchTarget(ws, serverId, normalizedPropRelayOrigin)) return;
     const raw = active;
     try { ws.subscribeTerminal(sub.sessionName, raw); } catch { /* ignore */ }
     if (!raw) return;
     return () => {
       try { ws.subscribeTerminal(sub.sessionName, false); } catch { /* ignore */ }
     };
-  }, [ws, connected, sub.sessionName, active, visible, isTransport, isShell]);
+  }, [ws, connected, sub.sessionName, active, visible, isTransport, isShell, serverId, normalizedPropRelayOrigin]);
 
   const scrollToBottom = useCallback(() => {
     setTimeout(() => {
@@ -1355,7 +1363,8 @@ export function SubSessionWindow({
                 ws={ws}
                 connected={connected}
                 transport={shellTransport}
-                active={(isShell || active) && viewMode === 'terminal'}
+                active={visible && viewMode === 'terminal'}
+                focused={active && viewMode === 'terminal'}
                 autoFocus={active && viewMode === 'terminal'}
                 onDiff={(apply) => onDiff(sub.sessionName, apply)}
                 onHistory={(apply) => onHistory(sub.sessionName, apply)}
@@ -1396,6 +1405,7 @@ export function SubSessionWindow({
             onRemoteDesktopClick={onRemoteDesktopClick ? stableOnRemoteDesktopClick : undefined}
             onCollabJump={onCollabJump ? stableOnCollabJump : undefined}
             serverId={serverId}
+            {...(externalRelayOriginProp !== undefined ? { externalRelayOrigin: externalRelayOriginProp } : {})}
             scopeTaskPairs={showTaskPairPanel}
             hideTaskPairPanel={!showTaskPairPanel}
             taskPairPanelVisitKey={taskPairPanelVisitKey}
@@ -1463,6 +1473,7 @@ export function SubSessionWindow({
       {visible ? <SessionControls
         ws={ws}
         connected={connected}
+        {...(externalRelayOriginProp !== undefined ? { externalRelayOrigin: externalRelayOriginProp } : {})}
         activeSession={controlsSessionInfo}
         inputRef={inputRef}
         quickData={quickData}

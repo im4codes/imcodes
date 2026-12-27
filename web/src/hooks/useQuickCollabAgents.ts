@@ -315,9 +315,14 @@ export function useQuickCollabAgents(
 /** Lightweight event fired when clicking an `@all` capsule to open QuickCollabAgentsModal without App() root state. */
 export const QUICK_COLLAB_OPEN_MANAGER_EVENT = 'imcodes:open-quick-collab-manager' as const;
 
-export function dispatchOpenQuickCollabManager(): void {
+export interface QuickCollabOpenManagerDetail {
+  serverId?: string;
+  sessionName?: string;
+}
+
+export function dispatchOpenQuickCollabManager(detail?: QuickCollabOpenManagerDetail): void {
   if (typeof window === 'undefined' || typeof window.dispatchEvent !== 'function') return;
-  window.dispatchEvent(new CustomEvent(QUICK_COLLAB_OPEN_MANAGER_EVENT));
+  window.dispatchEvent(new CustomEvent(QUICK_COLLAB_OPEN_MANAGER_EVENT, detail ? { detail } : undefined));
 }
 
 // Fine-grained external store for closed quick-collab thread IDs (avoids App() root state).

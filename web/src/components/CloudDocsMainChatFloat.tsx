@@ -1618,6 +1618,7 @@ export function CloudDocsMainChatFloat({
               workdir={session.projectDir}
               ws={mainChat.connected ? mainChat.ws : null}
               serverId={mainChat.serverId}
+              {...(mainChat.externalRelayOrigin !== undefined ? { externalRelayOrigin: mainChat.externalRelayOrigin } : {})}
               scopeFilesToSession={!!session.sharedState && session.sharedState.targetKind !== 'server'}
               readOnlyFiles={!!session.sharedState && session.sharedState.effectiveRole !== 'participant'}
               canManageFileShares={!isShareScopedState(session.sharedState)}

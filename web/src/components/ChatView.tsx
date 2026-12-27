@@ -48,6 +48,8 @@ import { CopiedIcon, CopyIcon, QuoteIcon } from './ActionIcons.js';
 import { ConfirmButton } from './ConfirmButton.js';
 import { isAutoLoginCapableAgentType, type AutoLoginCapableAgentType } from '@shared/provider-auth.js';
 import { PROVIDER_ERROR_CODES } from '@shared/provider-error-codes.js';
+import { doesWsMatchTarget } from '../ws-target-guard.js';
+import { normalizeRelayOrigin } from '../multi-relay.js';
 /**
  * ChatView — renders TimelineEvent[] as a chat-style view.
  * Merges consecutive streaming assistant.text events into single blocks.
@@ -376,6 +378,8 @@ interface Props {
   agentType?: string | null;
   /** Server ID for file transfer download API. */
   serverId?: string;
+  /** Explicit external relay origin (null = primary relay) independent of WS connected state. */
+  externalRelayOrigin?: string | null;
   /** Opens loopback HTTP links in the shared local-web-preview window. */
   onOpenLocalWebPreview?: ChatLocalWebPreviewOpenHandler;
   /** Shared viewers may browse/preview/download but cannot mutate files. */
@@ -2439,8 +2443,10 @@ function useTouchChatGestures(): boolean {
  *  iOS callout heuristic so users with muscle memory from native chat
  *  apps see the menu at the expected moment. */
 const LONG_PRESS_MS = 400;
-const panelWidthKey = (id: string | null | undefined) => `chatFilePanelWidth:${id ?? '_'}`;
-const panelOpenKey  = (id: string | null | undefined) => `chatFilePanelOpen:${id ?? '_'}`;
+const panelWidthKey = (id: string | null | undefined, serverId?: string | null) =>
+  serverId ? `chatFilePanelWidth:${serverId}:${id ?? '_'}` : `chatFilePanelWidth:${id ?? '_'}`;
+const panelOpenKey = (id: string | null | undefined, serverId?: string | null) =>
+  serverId ? `chatFilePanelOpen:${serverId}:${id ?? '_'}` : `chatFilePanelOpen:${id ?? '_'}`;
 // SDK agents panel toggle. GLOBAL within a device class — one switch shared by
 // every chat window + tab, synced live — but SEPARATE for touch/phone vs desktop
 // (the key is suffixed by platform) so "手机开关手机, 电脑开关电脑". Default OPEN
@@ -2458,11 +2464,11 @@ function sdkAgentsOpenKey(): string {
   return `${SDK_AGENTS_OPEN_KEY}:${platform}`;
 }
 
-function readPanelWidth(id: string | null | undefined): number {
-  try { return parseInt(localStorage.getItem(panelWidthKey(id)) ?? String(FILE_PANEL_DEFAULT), 10); } catch { return FILE_PANEL_DEFAULT; }
+function readPanelWidth(id: string | null | undefined, serverId?: string | null): number {
+  try { return parseInt(localStorage.getItem(panelWidthKey(id, serverId)) ?? String(FILE_PANEL_DEFAULT), 10); } catch { return FILE_PANEL_DEFAULT; }
 }
-function readPanelOpen(id: string | null | undefined): boolean {
-  try { return localStorage.getItem(panelOpenKey(id)) === '1'; } catch { return false; }
+function readPanelOpen(id: string | null | undefined, serverId?: string | null): boolean {
+  try { return localStorage.getItem(panelOpenKey(id, serverId)) === '1'; } catch { return false; }
 }
 function readSdkAgentsOpen(): boolean {
   // Default OPEN when never set; only an explicit '0' means the user closed it.
@@ -4136,7 +4142,13 @@ interface DockedPendingAskEntry {
   toolUseIdOverride?: string;
 }
 
-function ChatViewImpl({ events: eventsProp, loading, refreshing = false, historyStatus, loadingOlder, hasOlderHistory = true, historyGap, onLoadOlder, sessionState, sessionId, incognito, sessions, onScrollBottomFn, preview, visible = true, preserveScrollOnReveal = false, onPreviewFile, onRevealDirectory, onCloudDocClick, onRemoteDesktopClick, onCollabJump, ws, onInsertPath, workdir, onViewRepo, serverId, onOpenLocalWebPreview, readOnlyFiles = false, scopeFilesToSession = false, canManageFileShares = true, scopeTaskPairs = false, taskPairPanelVisitKey, onQuote, onResendFailed, onForceSync, onLoadMessageContext, loadedTimelineRanges, messagePinsEnabled = false, deliverablesEnabled: deliverablesEnabledProp, hideFilePanel = false, hideTaskPairPanel = false, pendingCollapseOverlay, onPendingCollapseConsumed, onAskAnswer, agentType }: Props) {
+function ChatViewImpl({ events: eventsProp, loading, refreshing = false, historyStatus, loadingOlder, hasOlderHistory = true, historyGap, onLoadOlder, sessionState, sessionId, incognito, sessions, onScrollBottomFn, preview, visible = true, preserveScrollOnReveal = false, onPreviewFile, onRevealDirectory, onCloudDocClick, onRemoteDesktopClick, onCollabJump, ws, onInsertPath, workdir, onViewRepo, serverId, externalRelayOrigin: externalRelayOriginProp, onOpenLocalWebPreview, readOnlyFiles = false, scopeFilesToSession = false, canManageFileShares = true, scopeTaskPairs = false, taskPairPanelVisitKey, onQuote, onResendFailed, onForceSync, onLoadMessageContext, loadedTimelineRanges, messagePinsEnabled = false, deliverablesEnabled: deliverablesEnabledProp, hideFilePanel = false, hideTaskPairPanel = false, pendingCollapseOverlay, onPendingCollapseConsumed, onAskAnswer, agentType }: Props) {
+  const normalizedPropRelayOrigin = externalRelayOriginProp !== undefined
+    ? (externalRelayOriginProp ? normalizeRelayOrigin(externalRelayOriginProp) : null)
+    : undefined;
+  const resolvedExternalRelayOrigin = normalizedPropRelayOrigin !== undefined
+    ? normalizedPropRelayOrigin
+    : (ws?.getExternalRelayOrigin?.() ? normalizeRelayOrigin(ws.getExternalRelayOrigin()) : null);
   recordPerfRender('ChatView');
   const { t, i18n } = useTranslation();
   const locale = resolveI18nLocale(i18n);
@@ -4537,9 +4549,9 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     }
   }, [historySignals.latestToolOrFileTs]);
 
-  // Split-screen file panel — width and open state are per-session
-  const [showFilePanel, setShowFilePanel] = useState(() => readPanelOpen(sessionId));
-  const [filePanelWidth, setFilePanelWidth] = useState(() => readPanelWidth(sessionId));
+  // Split-screen file panel — width and open state are per-(serverId, sessionId)
+  const [showFilePanel, setShowFilePanel] = useState(() => readPanelOpen(sessionId, serverId));
+  const [filePanelWidth, setFilePanelWidth] = useState(() => readPanelWidth(sessionId, serverId));
   // GLOBAL toggle (not per-session): defaults open, synced across windows/tabs.
   const [desiredAgentsOpen, setDesiredAgentsOpen] = useState(readSdkAgentsOpen);
   // Explicit manual inspection of recent terminal/diagnostic rows when runningCount === 0.
@@ -4573,23 +4585,24 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     };
   }, []);
 
-  // Re-load per-session values when sessionId changes
-  const prevSessionIdRef = useRef(sessionId);
+  // Re-load per-session values when (serverId, sessionId) changes
+  const panelScopeKey = `${serverId ?? ''}\0${sessionId ?? ''}`;
+  const prevPanelScopeKeyRef = useRef(panelScopeKey);
   useEffect(() => {
-    if (sessionId === prevSessionIdRef.current) return;
-    prevSessionIdRef.current = sessionId;
-    setShowFilePanel(readPanelOpen(sessionId));
-    setFilePanelWidth(readPanelWidth(sessionId));
+    if (panelScopeKey === prevPanelScopeKeyRef.current) return;
+    prevPanelScopeKeyRef.current = panelScopeKey;
+    setShowFilePanel(readPanelOpen(sessionId, serverId));
+    setFilePanelWidth(readPanelWidth(sessionId, serverId));
     setInspectRecentAgentsOpen(false);
-  }, [sessionId]);
+  }, [panelScopeKey, serverId, sessionId]);
 
   const toggleFilePanel = useCallback(() => {
     setShowFilePanel((v) => {
       const next = !v;
-      try { localStorage.setItem(panelOpenKey(sessionId), next ? '1' : '0'); } catch { /* ignore */ }
+      try { localStorage.setItem(panelOpenKey(sessionId, serverId), next ? '1' : '0'); } catch { /* ignore */ }
       return next;
     });
-  }, [sessionId]);
+  }, [serverId, sessionId]);
 
   const setDesiredAgentsPanelOpen = useCallback((next: boolean) => {
     // Persist + broadcast; every window's listener (incl. this one) updates state.
@@ -4607,14 +4620,14 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       setFilePanelWidth(newW);
     };
     const onUp = () => {
-      try { localStorage.setItem(panelWidthKey(sessionId), String(filePanelWidthRef.current)); } catch { /* ignore */ }
+      try { localStorage.setItem(panelWidthKey(sessionId, serverId), String(filePanelWidthRef.current)); } catch { /* ignore */ }
       dragStateRef.current = null;
       document.removeEventListener('mousemove', onMove);
       document.removeEventListener('mouseup', onUp);
     };
     document.addEventListener('mousemove', onMove);
     document.addEventListener('mouseup', onUp);
-  }, [sessionId]);
+  }, [serverId, sessionId]);
 
   const openFilePreview = useCallback((
     path: string,
@@ -4677,8 +4690,9 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   }, []);
 
   useEffect(() => {
-    if (!ws || typeof ws.onMessage !== 'function') return undefined;
+    if (!ws || typeof ws.onMessage !== 'function' || !doesWsMatchTarget(ws, serverId, normalizedPropRelayOrigin)) return undefined;
     return ws.onMessage((msg) => {
+      if (!doesWsMatchTarget(ws, serverId, normalizedPropRelayOrigin)) return;
       if ((msg as { type?: unknown }).type === QUICK_COLLAB_WS_MSG.THREAD_CLOSED) {
         const tid = (msg as { threadId?: unknown }).threadId;
         if (typeof tid === 'string' && tid) markQuickCollabThreadClosed(tid);
@@ -4697,7 +4711,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         return openHtmlPreviewInNewWindow(next) ? null : next;
       });
     });
-  }, [t, ws]);
+  }, [normalizedPropRelayOrigin, serverId, t, ws]);
 
   const handleUrlClick = useCallback((url: string) => {
     setCopiedExternalUrl(null);
@@ -5176,7 +5190,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         sessionName: fileScopeSessionName,
         destination,
         httpFallback: () => {
-          const externalRelayOrigin = ws.getExternalRelayOrigin?.() ?? null;
+          const externalRelayOrigin = resolvedExternalRelayOrigin;
           const opts = { skipR2Fallback: true, ...(externalRelayOrigin ? { externalRelayOrigin } : {}) };
           return sessionId
             ? downloadAttachment(serverId, downloadId, sessionId, signal, opts)
@@ -9513,17 +9527,20 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
                     onToggleSpeak={!preview && ttsSupported ? handleToggleSpeak : undefined}
                     providerErrorCode={item.providerErrorCode}
                     providerErrorAgentId={signInAgentId}
-                    onSignInProvider={signInAgentId && ws ? (id) => { ws.startProviderAuth(id, sessionId ?? undefined, 'manual'); } : undefined}
+                    onSignInProvider={signInAgentId && ws ? (id) => {
+                      if (!doesWsMatchTarget(ws, serverId, normalizedPropRelayOrigin)) return;
+                      ws.startProviderAuth(id, sessionId ?? undefined, 'manual');
+                    } : undefined}
                     embeddedDeliverables={embeddedBlockDeliverables}
                   />
                 </ChatDeliverableBookmarkContext.Provider>
               );
             }
             if (item.type === 'tool-group') {
-              return <ToolCallGroup key={item.key} events={item.toolEvents!} visible={visible} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onUrlClick={urlClickHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} externalRelayOrigin={ws?.getExternalRelayOrigin?.() ?? null} />;
+              return <ToolCallGroup key={item.key} events={item.toolEvents!} visible={visible} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onUrlClick={urlClickHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} externalRelayOrigin={resolvedExternalRelayOrigin} />;
             }
             if (item.type === 'tool-activity') {
-              return <ToolActivitySummary key={item.key} events={item.toolEvents!} visible={visible} nonDeveloperMode={nonDeveloperMode} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onUrlClick={urlClickHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} externalRelayOrigin={ws?.getExternalRelayOrigin?.() ?? null} chatFontSize={!preview ? scaledChatFontSize : undefined} chatFontFamily={!preview ? chatFontPrefs.family : undefined} />;
+              return <ToolActivitySummary key={item.key} events={item.toolEvents!} visible={visible} nonDeveloperMode={nonDeveloperMode} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onUrlClick={urlClickHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} externalRelayOrigin={resolvedExternalRelayOrigin} chatFontSize={!preview ? scaledChatFontSize : undefined} chatFontFamily={!preview ? chatFontPrefs.family : undefined} />;
             }
             const linkedEvents = item.linkedEvents ?? [];
             if (linkedEvents.length === 0) {
@@ -9566,7 +9583,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
               ) : undefined;
               const eventNode = (
                 <ChatDeliverableBookmarkContext.Provider value={eventBookmarkCtx}>
-                  <ChatEvent event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} taskPairMergedEvents={item.taskPairMergedEvents} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onCollabJump={collabJumpHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} externalRelayOrigin={ws?.getExternalRelayOrigin?.() ?? null} onResendFailed={onResendFailed} isPendingAskQuestion={isInlineTimelineAskPending(item.event!)} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} embeddedDeliverables={canEmbedInEventBubble ? eventCapsuleNode : undefined} />
+                  <ChatEvent event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} taskPairMergedEvents={item.taskPairMergedEvents} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onCollabJump={collabJumpHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} externalRelayOrigin={resolvedExternalRelayOrigin} onResendFailed={onResendFailed} isPendingAskQuestion={isInlineTimelineAskPending(item.event!)} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} embeddedDeliverables={canEmbedInEventBubble ? eventCapsuleNode : undefined} />
                 </ChatDeliverableBookmarkContext.Provider>
               );
               if (!canEmbedInEventBubble && eventCapsuleNode) {
@@ -9579,7 +9596,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
               }
               return (
                 <ChatDeliverableBookmarkContext.Provider key={item.key} value={eventBookmarkCtx}>
-                  <ChatEvent event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} taskPairMergedEvents={item.taskPairMergedEvents} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onCollabJump={collabJumpHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} externalRelayOrigin={ws?.getExternalRelayOrigin?.() ?? null} onResendFailed={onResendFailed} isPendingAskQuestion={isInlineTimelineAskPending(item.event!)} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} embeddedDeliverables={canEmbedInEventBubble ? eventCapsuleNode : undefined} />
+                  <ChatEvent event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} taskPairMergedEvents={item.taskPairMergedEvents} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onCollabJump={collabJumpHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} externalRelayOrigin={resolvedExternalRelayOrigin} onResendFailed={onResendFailed} isPendingAskQuestion={isInlineTimelineAskPending(item.event!)} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} embeddedDeliverables={canEmbedInEventBubble ? eventCapsuleNode : undefined} />
                 </ChatDeliverableBookmarkContext.Provider>
               );
             }
@@ -9610,7 +9627,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
             return (
               <div key={item.key} class="chat-linked-event-group">
                 <ChatDeliverableBookmarkContext.Provider value={linkedBookmarkCtx}>
-                  <ChatEvent event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onCollabJump={collabJumpHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} externalRelayOrigin={ws?.getExternalRelayOrigin?.() ?? null} onResendFailed={onResendFailed} isPendingAskQuestion={isInlineTimelineAskPending(item.event!)} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} embeddedDeliverables={canEmbedInLinkedBubble ? linkedCapsuleNode : undefined} />
+                  <ChatEvent event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onCollabJump={collabJumpHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} externalRelayOrigin={resolvedExternalRelayOrigin} onResendFailed={onResendFailed} isPendingAskQuestion={isInlineTimelineAskPending(item.event!)} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} embeddedDeliverables={canEmbedInLinkedBubble ? linkedCapsuleNode : undefined} />
                 </ChatDeliverableBookmarkContext.Provider>
                 {linkedEventRows()}
               </div>
@@ -9637,7 +9654,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
                       onImagePreview={imagePreviewHandler}
                       onOpenLocalWebPreview={onOpenLocalWebPreview}
                       serverId={serverId}
-                      externalRelayOrigin={ws?.getExternalRelayOrigin?.() ?? null}
+                      externalRelayOrigin={resolvedExternalRelayOrigin}
                       onResendFailed={onResendFailed}
                       isPendingAskQuestion={isInlineTimelineAskPending(linkedEvent)}
                       answeredText={askAnswerMap.get(linkedEvent.eventId)}
@@ -9891,10 +9908,10 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
           <div class="chat-file-panel" style={{ width: `${filePanelWidth}px`, flexShrink: 0 }}>
             <div style={{ display: 'flex', alignItems: 'center', padding: '4px 8px', background: 'var(--light-bg-elevated, #1e293b)', borderBottom: '1px solid var(--light-border, #334155)' }}>
               <span style={{ flex: 1, fontSize: 11, color: 'var(--light-text-muted, #64748b)' }}>{t('picker.files')}</span>
-              <button onClick={() => { setShowFilePanel(false); try { localStorage.setItem(panelOpenKey(sessionId), '0'); } catch { /* ignore */ } }} style={{ background: 'none', border: 'none', color: 'var(--light-text-muted, #64748b)', cursor: 'pointer', fontSize: 14, padding: '2px 6px' }}>✕</button>
+              <button onClick={() => { setShowFilePanel(false); try { localStorage.setItem(panelOpenKey(sessionId, serverId), '0'); } catch { /* ignore */ } }} style={{ background: 'none', border: 'none', color: 'var(--light-text-muted, #64748b)', cursor: 'pointer', fontSize: 14, padding: '2px 6px' }}>✕</button>
             </div>
             <FileBrowser
-              key="default"
+              key={`${serverId ?? '_'}:${sessionId ?? '_'}`}
               ws={ws}
               serverId={serverId}
               sessionName={sessionId ?? undefined}

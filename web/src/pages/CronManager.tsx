@@ -3,6 +3,7 @@ import { createPortal } from 'preact/compat';
 import type { ComponentChildren } from 'preact';
 import { useTranslation } from 'react-i18next';
 import { apiFetch } from '../api.js';
+import { normalizeRelayOrigin, relayApiFetch } from '../multi-relay.js';
 import type { CronAction, CronCompletionPolicy, CronJobStatus, CronScriptPreCheck } from '@shared/cron-types';
 import {
   CRON_COMPLETION_POLICY,
@@ -117,6 +118,10 @@ interface Props {
   servers?: ServerSlim[];
   /** WS client used to subscribe to server-pushed cron `resource.changed` events. */
   ws?: WsClient | null;
+  /** Optional explicit external relay origin (null = primary relay). */
+  externalRelayOrigin?: string | null;
+  /** Optional explicit companion account userId (primary relay only). */
+  accountUserId?: string | null;
   /** Concrete covered session used to authorize a received share. */
   sharedSessionName?: string;
   /** Any incoming share (server-wide or session-scoped), used to keep list scope fixed. */
@@ -370,7 +375,45 @@ function canManageCronJob(
 
 // ── Component ────────────────────────────────────────────────────────────
 
-export function CronManager({ serverId, projectName, sessions, subSessions = [], activeSession, onBack: _onBack, onViewDiscussion, onNavigateSession, servers = [], ws, sharedSessionName, sharedScope = false, readOnly = false, windowZIndex, onWindowFocus, portalSubPanels = false }: Props) {
+function cronFetch<T = unknown>(
+  path: string,
+  init: RequestInit | undefined,
+  externalRelayOrigin: string | null | undefined,
+  accountUserId: string | null | undefined,
+): Promise<T> {
+  if (externalRelayOrigin) {
+    return relayApiFetch<T>(externalRelayOrigin, path, init);
+  }
+  if (init === undefined && accountUserId === undefined) {
+    return apiFetch<T>(path);
+  }
+  return apiFetch<T>(path, {
+    ...(init ?? {}),
+    ...(accountUserId !== undefined ? { accountUserId } : {}),
+  });
+}
+
+export function CronManager({ serverId, projectName, sessions, subSessions = [], activeSession, onBack: _onBack, onViewDiscussion, onNavigateSession, servers = [], ws, externalRelayOrigin: externalRelayOriginProp, accountUserId: accountUserIdProp, sharedSessionName, sharedScope = false, readOnly = false, windowZIndex, onWindowFocus, portalSubPanels = false }: Props) {
+  const normalizedPropRelayOrigin = externalRelayOriginProp !== undefined
+    ? (externalRelayOriginProp ? normalizeRelayOrigin(externalRelayOriginProp) : null)
+    : undefined;
+  const resolvedExternalRelayOrigin = normalizedPropRelayOrigin !== undefined
+    ? normalizedPropRelayOrigin
+    : (ws?.getExternalRelayOrigin?.() ? normalizeRelayOrigin(ws.getExternalRelayOrigin()) : null);
+  const resolvedAccountUserId = resolvedExternalRelayOrigin
+    ? undefined
+    : (accountUserIdProp !== undefined ? accountUserIdProp : ws?.getExplicitAccountUserId?.());
+  const jobsGenRef = useRef(0);
+  const execsGenRef = useRef(0);
+  const historyGenRef = useRef(0);
+  const scopeToken = `${resolvedExternalRelayOrigin ?? ''}\0${resolvedAccountUserId ?? ''}\0${serverId}\0${projectName}\0${sharedSessionName ?? ''}`;
+  const prevScopeTokenRef = useRef(scopeToken);
+  if (prevScopeTokenRef.current !== scopeToken) {
+    prevScopeTokenRef.current = scopeToken;
+    jobsGenRef.current += 1;
+    execsGenRef.current += 1;
+    historyGenRef.current += 1;
+  }
   const subPanelZIndex = windowZIndex !== undefined
     ? windowZIndex + 1
     : portalSubPanels ? PINNED_CRON_SUBPANEL_Z_INDEX : undefined;
@@ -418,6 +461,7 @@ export function CronManager({ serverId, projectName, sessions, subSessions = [],
 
   // ── Load jobs ──────────────────────────────────────────────────────────
   const loadJobs = useCallback(async (silent = false) => {
+    const reqGen = ++jobsGenRef.current;
     try {
       const url = buildCronListUrl({
         serverId,
@@ -430,17 +474,19 @@ export function CronManager({ serverId, projectName, sessions, subSessions = [],
           ? (effectiveShowAllServers ? '/api/cron?' : `/api/cron?serverId=${encodeURIComponent(serverId)}`)
           : `/api/cron?serverId=${encodeURIComponent(serverId)}&projectName=${encodeURIComponent(projectName)}`,
       );
-      const res = await apiFetch<{ jobs: CronJob[] }>(url);
+      const res = await cronFetch<{ jobs: CronJob[] }>(url, undefined, resolvedExternalRelayOrigin, resolvedAccountUserId);
+      if (reqGen !== jobsGenRef.current) return;
       setJobs(res.jobs);
       setError(null);
     } catch (err) {
+      if (reqGen !== jobsGenRef.current) return;
       // A background poll/focus refetch must not flash an error banner; only the
       // foreground (mount / explicit) load surfaces failures.
       if (!silent) setError(String(err));
     } finally {
-      setLoading(false);
+      if (reqGen === jobsGenRef.current) setLoading(false);
     }
-  }, [serverId, projectName, effectiveShowAllServers, wholeServerSharedScope, scopedUrl]);
+  }, [serverId, projectName, sharedSessionName, sharedScope, showAllServers, effectiveShowAllServers, wholeServerSharedScope, scopedUrl, resolvedExternalRelayOrigin, resolvedAccountUserId]);
 
   useEffect(() => { loadJobs(); }, [loadJobs]);
 
@@ -467,19 +513,27 @@ export function CronManager({ serverId, projectName, sessions, subSessions = [],
 
   // ── Load cross-job executions ──────────────────────────────────────────
   const loadCrossExecs = useCallback(async () => {
+    const reqGen = ++execsGenRef.current;
     setCrossExecsLoading(true);
     try {
       const q = effectiveShowAllServers ? `mode=${execMode}` : `mode=${execMode}&serverId=${encodeURIComponent(serverId)}`;
-      const res = await apiFetch<{ executions: CrossJobExecution[] }>(scopedUrl(`/api/cron/executions?${q}`));
+      const res = await cronFetch<{ executions: CrossJobExecution[] }>(
+        scopedUrl(`/api/cron/executions?${q}`),
+        undefined,
+        resolvedExternalRelayOrigin,
+        resolvedAccountUserId,
+      );
+      if (reqGen !== execsGenRef.current) return;
       // Keep the browser compatible with an older server during rolling
       // deploys, and immediately repair legacy rows already stored in history.
       setCrossExecs(res.executions.map(normalizeExecution));
     } catch (err) {
+      if (reqGen !== execsGenRef.current) return;
       setError(String(err));
     } finally {
-      setCrossExecsLoading(false);
+      if (reqGen === execsGenRef.current) setCrossExecsLoading(false);
     }
-  }, [serverId, effectiveShowAllServers, execMode, scopedUrl]);
+  }, [serverId, effectiveShowAllServers, execMode, scopedUrl, resolvedExternalRelayOrigin, resolvedAccountUserId]);
 
   useEffect(() => { if (tab === 'executions') loadCrossExecs(); }, [tab, loadCrossExecs]);
 
@@ -487,7 +541,12 @@ export function CronManager({ serverId, projectName, sessions, subSessions = [],
   const handlePauseResume = async (job: CronJob) => {
     const newStatus = job.status === CRON_STATUS.ACTIVE ? CRON_STATUS.PAUSED : CRON_STATUS.ACTIVE;
     try {
-      await apiFetch(scopedUrl(`/api/cron/${job.id}/status`), { method: 'PATCH', body: JSON.stringify({ status: newStatus }) });
+      await cronFetch(
+        scopedUrl(`/api/cron/${job.id}/status`),
+        { method: 'PATCH', body: JSON.stringify({ status: newStatus }) },
+        resolvedExternalRelayOrigin,
+        resolvedAccountUserId,
+      );
       await loadJobs();
     } catch (err) {
       setError(String(err));
@@ -500,7 +559,12 @@ export function CronManager({ serverId, projectName, sessions, subSessions = [],
       allowCrossProjectOnCurrentServer: wholeServerSharedScope || effectiveShowAllServers,
     })) return;
     try {
-      await apiFetch(scopedUrl(`/api/cron/${job.id}`), { method: 'DELETE' });
+      await cronFetch(
+        scopedUrl(`/api/cron/${job.id}`),
+        { method: 'DELETE' },
+        resolvedExternalRelayOrigin,
+        resolvedAccountUserId,
+      );
       setJobs(prev => prev.filter(j => j.id !== job.id));
     } catch (err) {
       setError(String(err));
@@ -513,7 +577,12 @@ export function CronManager({ serverId, projectName, sessions, subSessions = [],
       allowCrossProjectOnCurrentServer: wholeServerSharedScope || effectiveShowAllServers,
     })) return;
     try {
-      await apiFetch(scopedUrl(`/api/cron/${job.id}/trigger`), { method: 'POST' });
+      await cronFetch(
+        scopedUrl(`/api/cron/${job.id}/trigger`),
+        { method: 'POST' },
+        resolvedExternalRelayOrigin,
+        resolvedAccountUserId,
+      );
       await loadJobs();
     } catch (err) {
       setError(String(err));
@@ -534,8 +603,15 @@ export function CronManager({ serverId, projectName, sessions, subSessions = [],
   const openHistory = async (jobId: string) => {
     setSubPanel(`history:${jobId}`);
     if (!historyData[jobId]) {
+      const reqGen = ++historyGenRef.current;
       try {
-        const res = await apiFetch<{ executions: CronExecution[] }>(scopedUrl(`/api/cron/${jobId}/executions?limit=20`));
+        const res = await cronFetch<{ executions: CronExecution[] }>(
+          scopedUrl(`/api/cron/${jobId}/executions?limit=20`),
+          undefined,
+          resolvedExternalRelayOrigin,
+          resolvedAccountUserId,
+        );
+        if (reqGen !== historyGenRef.current) return;
         setHistoryData(prev => ({ ...prev, [jobId]: res.executions.map(normalizeExecution) }));
       } catch { /* ignore */ }
     }
@@ -771,6 +847,8 @@ export function CronManager({ serverId, projectName, sessions, subSessions = [],
               subSessions={formScopedSubs}
               activeSession={activeSession}
               sharedSessionName={sharedSessionName}
+              externalRelayOrigin={resolvedExternalRelayOrigin}
+              accountUserId={resolvedAccountUserId}
               job={editingJob}
               onDone={handleFormDone}
               onCancel={() => { setSubPanel(null); setEditingJob(null); }}
@@ -1498,6 +1576,8 @@ interface CronFormProps {
   subSessions?: SubSessionSlim[];
   activeSession?: string | null;
   sharedSessionName?: string;
+  externalRelayOrigin?: string | null;
+  accountUserId?: string | null;
   job: CronJob | null; // null = create, non-null = edit
   onDone: () => void;
   onCancel: () => void;
@@ -1516,7 +1596,7 @@ function parseSecondsInputToMs(raw: string): number | undefined {
   return Number.isFinite(sec) ? Math.round(sec * 1000) : Number.NaN;
 }
 
-function CronForm({ serverId, projectName, sessions, subSessions = [], activeSession, sharedSessionName, job, onDone, onCancel }: CronFormProps) {
+function CronForm({ serverId, projectName, sessions, subSessions = [], activeSession, sharedSessionName, externalRelayOrigin, accountUserId, job, onDone, onCancel }: CronFormProps) {
   const { t } = useTranslation();
   const isEdit = !!job;
   const existingAction = job ? parseAction(job.action) : null;
@@ -1722,9 +1802,9 @@ function CronForm({ serverId, projectName, sessions, subSessions = [], activeSes
     try {
       const sharedQuery = sharedSessionName ? `?sessionName=${encodeURIComponent(sharedSessionName)}` : '';
       if (isEdit) {
-        await apiFetch(`/api/cron/${job.id}${sharedQuery}`, { method: 'PUT', body: JSON.stringify(payload) });
+        await cronFetch(`/api/cron/${job.id}${sharedQuery}`, { method: 'PUT', body: JSON.stringify(payload) }, externalRelayOrigin, accountUserId);
       } else {
-        await apiFetch(`/api/cron${sharedQuery}`, { method: 'POST', body: JSON.stringify(payload) });
+        await cronFetch(`/api/cron${sharedQuery}`, { method: 'POST', body: JSON.stringify(payload) }, externalRelayOrigin, accountUserId);
       }
       onDone();
     } catch (err: unknown) {

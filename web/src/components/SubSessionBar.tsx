@@ -30,7 +30,9 @@ import type { SubSession } from '../hooks/useSubSessions.js';
 import type { WsClient } from '../ws-client.js';
 import type { TerminalDiff } from '../types.js';
 import { isVisuallyBusy } from '../thinking-utils.js';
-import { reorderSubSessions } from '../api.js';
+import { apiFetch, reorderSubSessions } from '../api.js';
+import { normalizeRelayOrigin, relayApiFetch } from '../multi-relay.js';
+import { doesWsMatchTarget } from '../ws-target-guard.js';
 import { formatLabel } from '../format-label.js';
 import { getAgentBadgeLabel } from '../agent-display.js';
 import { resolveContextWindow } from '../model-context.js';
@@ -209,6 +211,7 @@ interface Props {
   onDiff: (sessionName: string, apply: (d: TerminalDiff) => void) => void | (() => void);
   onHistory: (sessionName: string, apply: (c: string) => void) => void;
   serverId?: string;
+  externalRelayOrigin?: string | null;
   /** Main-session identity used to isolate the temporary quick-collapse stash. */
   quickClosePersistenceScope?: string;
   /** Per-sub-session usage data (ctx tokens, model) collected from timeline events. */
@@ -905,7 +908,7 @@ function DaemonStatsModal({
   );
 }
 
-export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayoutCapable = true, desktopLayout: requestedDesktopLayout, onDesktopLayoutChange, desktopDockSide = SUBSESSION_DESKTOP_DOCK_SIDE.LEFT, onDesktopDockSideChange, verticalRailHost, teamDiscussionLayout = TEAM_DISCUSSION_LAYOUT.BOTTOM, onTeamDiscussionLayoutChange, teamDiscussionRailHost, idleFlashTokens, sharedSubSessionStates, onOpen, onFocus, onClose, onCloseAllOpen, onRestoreQuickClosed, onOpenMaximized, onMaximize, onRestore, onRestoreThenClose, onRestart, onRenameSubSession, pinnedSubSessionIds, onToggleSubSessionPin, onNew, onViewDiscussions, onViewDiscussion, onViewRepo, onViewCron, cronJobCount = 0, discussions = [], nonDevActiveDiscussions, nonDevStoppingDiscussionIds, nonDevFailedStopDiscussionIds, totalRunningDiscussions = 0, onStopDiscussion, ws, connected, onDiff, onHistory, serverId, quickClosePersistenceScope, subUsages, detectedModels, focusedSubId, collapsed: controlledCollapsed, onCollapsedChange, onVisualOrderChange, quickData, sessions, allSubSessions, p2pSessionLabels, onSubTransportConfigSaved, daemonBadgeState, onSuccessToast, onErrorToast }: Props) {
+export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayoutCapable = true, desktopLayout: requestedDesktopLayout, onDesktopLayoutChange, desktopDockSide = SUBSESSION_DESKTOP_DOCK_SIDE.LEFT, onDesktopDockSideChange, verticalRailHost, teamDiscussionLayout = TEAM_DISCUSSION_LAYOUT.BOTTOM, onTeamDiscussionLayoutChange, teamDiscussionRailHost, idleFlashTokens, sharedSubSessionStates, onOpen, onFocus, onClose, onCloseAllOpen, onRestoreQuickClosed, onOpenMaximized, onMaximize, onRestore, onRestoreThenClose, onRestart, onRenameSubSession, pinnedSubSessionIds, onToggleSubSessionPin, onNew, onViewDiscussions, onViewDiscussion, onViewRepo, onViewCron, cronJobCount = 0, discussions = [], nonDevActiveDiscussions, nonDevStoppingDiscussionIds, nonDevFailedStopDiscussionIds, totalRunningDiscussions = 0, onStopDiscussion, ws, connected, onDiff, onHistory, serverId, externalRelayOrigin: externalRelayOriginProp, quickClosePersistenceScope, subUsages, detectedModels, focusedSubId, collapsed: controlledCollapsed, onCollapsedChange, onVisualOrderChange, quickData, sessions, allSubSessions, p2pSessionLabels, onSubTransportConfigSaved, daemonBadgeState, onSuccessToast, onErrorToast }: Props) {
   const { enabled: nonDeveloperMode } = useNonDeveloperMode();
   const activeDiscussions = useMemo(
     () => (nonDevActiveDiscussions ?? discussions).filter(isBarActiveDiscussion),
@@ -1215,12 +1218,36 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
     }
   }, [sessionIdList]);
 
+  const normalizedPropRelayOrigin = externalRelayOriginProp !== undefined
+    ? (externalRelayOriginProp ? normalizeRelayOrigin(externalRelayOriginProp) : null)
+    : undefined;
+  const resolvedExternalRelayOrigin = normalizedPropRelayOrigin !== undefined
+    ? normalizedPropRelayOrigin
+    : (ws?.getExternalRelayOrigin?.() ? normalizeRelayOrigin(ws.getExternalRelayOrigin()) : null);
   const syncOrderToServer = useCallback((ids: string[]) => {
     if (reorderTimerRef.current) clearTimeout(reorderTimerRef.current);
     reorderTimerRef.current = setTimeout(() => {
-      if (serverId) reorderSubSessions(serverId, ids).catch(() => {});
+      if (!serverId) return;
+      if (resolvedExternalRelayOrigin) {
+        relayApiFetch(resolvedExternalRelayOrigin, `/api/server/${encodeURIComponent(serverId)}/sub-sessions/reorder`, {
+          method: 'PATCH',
+          body: JSON.stringify({ ids }),
+        }).catch(() => {});
+        return;
+      }
+      const wsMatches = ws ? doesWsMatchTarget(ws, serverId, normalizedPropRelayOrigin) : false;
+      const explicitAccountUserId = wsMatches ? ws?.getExplicitAccountUserId?.() : undefined;
+      if (explicitAccountUserId !== undefined) {
+        apiFetch(`/api/server/${encodeURIComponent(serverId)}/sub-sessions/reorder`, {
+          method: 'PATCH',
+          body: JSON.stringify({ ids }),
+          accountUserId: explicitAccountUserId,
+        }).catch(() => {});
+        return;
+      }
+      reorderSubSessions(serverId, ids).catch(() => {});
     }, 150);
-  }, [serverId]);
+  }, [normalizedPropRelayOrigin, resolvedExternalRelayOrigin, serverId, ws]);
 
   // Use drag order if active, otherwise DB order (subSessions is pre-sorted).
   // Pinning is a stable partition over that authority: it never creates or
@@ -1739,8 +1766,9 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
     // Another server (or socket) never inherits this one's disks, embedding,
     // handle alert or direct status; the first frame of the new one fills in.
     setStats(null);
-    if (!ws) return;
+    if (!ws || !doesWsMatchTarget(ws, serverId, normalizedPropRelayOrigin)) return;
     return ws.onMessage((msg) => {
+      if (!doesWsMatchTarget(ws, serverId, normalizedPropRelayOrigin)) return;
       // Frames fold into the last snapshot (see mergeDaemonStats): a partial or
       // liveness-only frame must never blank the card or turn a number into NaN.
       if (msg.type === DAEMON_STATS_MSG) {
@@ -1749,7 +1777,7 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
         setStats((prev) => mergeDaemonLiveness<DaemonStats>(prev, msg as unknown as Record<string, unknown>));
       }
     });
-  }, [ws]);
+  }, [normalizedPropRelayOrigin, serverId, ws]);
 
   useEffect(() => {
     setStats(null);
@@ -2550,6 +2578,7 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
                     sessions={sessions}
                     subSessions={allSubSessions}
                     serverId={serverId}
+                    {...(externalRelayOriginProp !== undefined ? { externalRelayOrigin: externalRelayOriginProp } : {})}
                     onTransportConfigSaved={onSubTransportConfigSaved}
                     sharedState={sharedSubSessionStates?.get(sub.id) ?? sharedSubSessionStates?.get(sub.sessionName)}
                     inP2p={!!p2pSessionLabels?.has(sub.sessionName)}

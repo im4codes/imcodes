@@ -51,6 +51,8 @@ import { AGY_SDK_PROVIDER_ID } from '@shared/agy-agent.js';
 import { CLAUDE_CODE_CLI_SDK_AGENT_TYPE } from '@shared/agent-types.js';
 import { recordPerfRender } from '../perf-render-debug.js';
 import { triggerHaptic } from '../util/haptics.js';
+import { doesWsMatchTarget } from '../ws-target-guard.js';
+import { normalizeRelayOrigin } from '../multi-relay.js';
 
 const TYPE_ICON: Record<string, string> = {
   'claude-code': '⚡',
@@ -106,6 +108,7 @@ interface Props {
   sessions?: import('../types.js').SessionInfo[];
   subSessions?: Array<{ sessionName: string; type: string; label?: string | null; state: string; parentSession?: string | null }>;
   serverId?: string;
+  externalRelayOrigin?: string | null;
   onTransportConfigSaved?: (subId: string, transportConfig: Record<string, unknown> | null) => void;
   /** Whether this sub-session is participating in an active P2P discussion. */
   inP2p?: boolean;
@@ -159,9 +162,16 @@ function buildCompactSessionInfo(sub: SubSession): SessionInfo {
   };
 }
 
-function SubSessionCardImpl({ sub, ws, connected, isOpen, isFocused, idleFlashToken, onOpen, onClose, onRestart, onDiff, onHistory, cardW = 350, cardH = 250, quickData, sessions, subSessions, serverId, onTransportConfigSaved, inP2p, sharedState, accentColor = DEFAULT_SUBSESSION_ACCENT_COLOR, previewHydrateDelayMs = 160, sequenceNumber }: Props) {
+function SubSessionCardImpl({ sub, ws, connected, isOpen, isFocused, idleFlashToken, onOpen, onClose, onRestart, onDiff, onHistory, cardW = 350, cardH = 250, quickData, sessions, subSessions, serverId, externalRelayOrigin: externalRelayOriginProp, onTransportConfigSaved, inP2p, sharedState, accentColor = DEFAULT_SUBSESSION_ACCENT_COLOR, previewHydrateDelayMs = 160, sequenceNumber }: Props) {
   recordPerfRender('SubSessionCard');
   const { t } = useTranslation();
+  const normalizedPropRelayOrigin = externalRelayOriginProp !== undefined
+    ? (externalRelayOriginProp ? normalizeRelayOrigin(externalRelayOriginProp) : null)
+    : undefined;
+  const resolvedExternalRelayOrigin = normalizedPropRelayOrigin !== undefined
+    ? normalizedPropRelayOrigin
+    : (ws?.getExternalRelayOrigin?.() ? normalizeRelayOrigin(ws.getExternalRelayOrigin()) : null);
+  const wsMatchesTarget = ws ? doesWsMatchTarget(ws, serverId, normalizedPropRelayOrigin) : false;
   // Shared alias data so the compact card's plain-text composer resolves
   // `;;(name)` markers the same way the main SessionControls composer does
   // (audit finding Cx1-2). The value map rides out-of-band in `extra`; markers
@@ -346,7 +356,7 @@ function SubSessionCardImpl({ sub, ws, connected, isOpen, isFocused, idleFlashTo
     };
     trackShareCancelCommand(payload.commandId);
     let wsThrown: unknown = null;
-    if (ws) {
+    if (ws && doesWsMatchTarget(ws, serverId, normalizedPropRelayOrigin)) {
       try {
         ws.sendSessionCommandUrgent('cancel', payload);
         requestActiveTimelineRefreshAfterUserAction();
@@ -356,11 +366,17 @@ function SubSessionCardImpl({ sub, ws, connected, isOpen, isFocused, idleFlashTo
       }
     }
     if (serverId) {
-      const explicitAccountUserId = ws?.getExplicitAccountUserId?.();
+      const explicitAccountUserId = !resolvedExternalRelayOrigin && wsMatchesTarget
+        ? ws?.getExplicitAccountUserId?.()
+        : undefined;
       void cancelSessionViaHttp(
         serverId,
         payload,
-        ...(explicitAccountUserId !== undefined ? [{ accountUserId: explicitAccountUserId }] : []),
+        ...(resolvedExternalRelayOrigin
+          ? [{ externalRelayOrigin: resolvedExternalRelayOrigin }]
+          : explicitAccountUserId !== undefined
+            ? [{ accountUserId: explicitAccountUserId }]
+            : []),
       ).catch((httpErr) => {
         const refusal = shareCancelFailureFromHttpError(httpErr);
         if (refusal) notifyShareCancelFailure({ ...refusal, session: sub.sessionName });
@@ -373,7 +389,7 @@ function SubSessionCardImpl({ sub, ws, connected, isOpen, isFocused, idleFlashTo
     // No WS, no serverId → nowhere to send. Surface so it's not invisible.
     // eslint-disable-next-line no-console
     console.warn('handleTransportStop: no transport available', { wsThrown });
-  }, [ws, sub.sessionName, sub.state, serverId, sharedState?.activeDispatchId]);
+  }, [ws, wsMatchesTarget, sub.sessionName, sub.state, serverId, normalizedPropRelayOrigin, resolvedExternalRelayOrigin, sharedState?.activeDispatchId]);
 
   const timelineLastEventTs = events.length > 0 ? (events[events.length - 1]?.ts ?? null) : null;
   const busy = useMemo(() => {
@@ -557,7 +573,10 @@ function SubSessionCardImpl({ sub, ws, connected, isOpen, isFocused, idleFlashTo
               incognito={isIncognitoSession(sub)}
               onForceSync={forceRefresh}
               onScrollBottomFn={setChatScrollFn}
+              {...(externalRelayOriginProp !== undefined ? { externalRelayOrigin: externalRelayOriginProp } : {})}
               preview
+              serverId={serverId}
+              {...(externalRelayOriginProp !== undefined ? { externalRelayOrigin: externalRelayOriginProp } : {})}
               scopeTaskPairs
               agentType={sub.type}
               onResendFailed={handleResendFailed}
@@ -620,6 +639,7 @@ function SubSessionCardImpl({ sub, ws, connected, isOpen, isFocused, idleFlashTo
                 sessions={sessions}
                 subSessions={subSessions}
                 serverId={serverId}
+                {...(externalRelayOriginProp !== undefined ? { externalRelayOrigin: externalRelayOriginProp } : {})}
                 detectedModel={effectiveModel}
                 onTransportConfigSaved={(transportConfig) => onTransportConfigSaved?.(sub.id, transportConfig)}
                 onQuickOpenChange={setQuickPanelOpen}

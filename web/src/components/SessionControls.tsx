@@ -4920,6 +4920,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     const onSnapshot = (event: Event) => {
       const detail = (event as CustomEvent).detail;
       if (detail?.authoritative === false) return;
+      if (detail?.serverId && detail.serverId !== serverId) return;
       if (detail?.scopeReset || detail?.authorityUnavailable) {
         setTaskPairReferences([]);
         clearButtonPickerSelection('task_pair');
@@ -4927,7 +4928,6 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         setTaskPairQuery('');
         return;
       }
-      if (detail?.serverId && detail.serverId !== serverId) return;
       setTaskPairReferences(openTaskPairReferences(detail));
     };
     window.addEventListener('supervision:task-pairs', onSnapshot);
@@ -4988,6 +4988,14 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   useEffect(() => {
     closeCloudDocPicker();
   }, [serverId, activeSession?.name, closeCloudDocPicker]);
+  const cloudDocPropRelayOrigin = externalRelayOriginProp !== undefined
+    ? (externalRelayOriginProp ? normalizeRelayOrigin(externalRelayOriginProp) : null)
+    : undefined;
+  const cloudDocMatchedWs = ws && doesWsMatchTarget(ws, serverId, cloudDocPropRelayOrigin) ? ws : null;
+  const cloudDocRelayOrigin = cloudDocPropRelayOrigin !== undefined
+    ? cloudDocPropRelayOrigin
+    : (cloudDocMatchedWs?.getExternalRelayOrigin?.() ? normalizeRelayOrigin(cloudDocMatchedWs.getExternalRelayOrigin()) : null);
+  const cloudDocAccountUserId = !cloudDocRelayOrigin ? cloudDocMatchedWs?.getExplicitAccountUserId?.() : undefined;
   useEffect(() => {
     if (!cloudDocPickerOpen || !activeSession) {
       cloudDocInitialAbortRef.current?.abort();
@@ -4999,7 +5007,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     cloudDocInitialAbortRef.current = controller;
     setCloudDocLoading(true);
     setCloudDocError(null);
-    void listCloudDocsApi({ allFolders: true, signal: controller.signal })
+    void listCloudDocsApi({
+      allFolders: true,
+      signal: controller.signal,
+      ...(cloudDocAccountUserId !== undefined ? { accountUserId: cloudDocAccountUserId } : {}),
+    })
       .then((res) => {
         if (controller.signal.aborted || !mountedRef.current) return;
         const normalized = normalizeCloudDocReferences(res);
@@ -5020,7 +5032,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         cloudDocInitialAbortRef.current = null;
       }
     };
-  }, [cloudDocPickerOpen, serverId, activeSession?.name]);
+  }, [cloudDocPickerOpen, serverId, activeSession?.name, cloudDocAccountUserId]);
   useEffect(() => {
     if (!cloudDocPickerOpen || !activeSession) {
       cloudDocSearchAbortRef.current?.abort();
@@ -5042,7 +5054,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     const timer = setTimeout(() => {
       if (controller.signal.aborted || !mountedRef.current) return;
       setCloudDocLoading(true);
-      void listCloudDocsApi({ allFolders: true, search: trimmed, signal: controller.signal })
+      void listCloudDocsApi({
+        allFolders: true,
+        search: trimmed,
+        signal: controller.signal,
+        ...(cloudDocAccountUserId !== undefined ? { accountUserId: cloudDocAccountUserId } : {}),
+      })
         .then((res) => {
           if (controller.signal.aborted || !mountedRef.current) return;
           const normalized = normalizeCloudDocReferences(res);
@@ -5065,7 +5082,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         cloudDocSearchAbortRef.current = null;
       }
     };
-  }, [cloudDocPickerOpen, cloudDocQuery, serverId, activeSession?.name]);
+  }, [cloudDocPickerOpen, cloudDocQuery, serverId, activeSession?.name, cloudDocAccountUserId]);
   const filteredCloudDocs = useMemo(
     () => filterCloudDocReferences(cloudDocItems, cloudDocQuery),
     [cloudDocItems, cloudDocQuery],
@@ -5928,10 +5945,16 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   }, [quickCollabAvailable, quickCollabModalOpen]);
   useEffect(() => {
     if (!quickCollabAvailable || typeof window === 'undefined') return undefined;
-    const onOpenManager = () => setQuickCollabModalOpen(true);
+    const onOpenManager = (event: Event) => {
+      if (keyboardActive === false) return;
+      const detail = (event as CustomEvent<{ serverId?: string; sessionName?: string } | undefined>).detail;
+      if (detail?.serverId && detail.serverId !== serverId) return;
+      if (detail?.sessionName && detail.sessionName !== activeSession?.name) return;
+      setQuickCollabModalOpen(true);
+    };
     window.addEventListener(QUICK_COLLAB_OPEN_MANAGER_EVENT, onOpenManager);
     return () => window.removeEventListener(QUICK_COLLAB_OPEN_MANAGER_EVENT, onOpenManager);
-  }, [quickCollabAvailable]);
+  }, [activeSession?.name, keyboardActive, quickCollabAvailable, serverId]);
   const currentUploadChoiceScope: UploadScope = {
     userId: currentRelayUserId,
     serverId: serverId ?? null,
@@ -6445,9 +6468,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   }, [activeSession?.name, connected, serverId, ws]);
 
   useEffect(() => {
-    if (!ws) return;
+    if (!ws || !doesWsMatchTarget(ws, serverId, normalizedPropRelayOrigin)) return;
     return ws.onMessage((msg) => {
       if (!activeSession || effectiveRuntimeType !== 'transport') return;
+      if (!doesWsMatchTarget(ws, serverId, normalizedPropRelayOrigin)) return;
       if (msg.type === TRANSPORT_MSG.CHAT_APPROVAL && msg.sessionId === activeSession.name) {
         setPendingTransportApproval({
           sessionId: msg.sessionId,
@@ -6469,7 +6493,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         ));
       }
     });
-  }, [activeSession, effectiveRuntimeType, ws]);
+  }, [activeSession, effectiveRuntimeType, normalizedPropRelayOrigin, serverId, ws]);
 
   // Auto-sync model selector with detected model from terminal/ctx
   // Detection is the real-time truth — always override the selector
@@ -7119,6 +7143,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     const sessionName = activeSession?.name;
     if (!ws || !sessionName) return;
     const handleRealtimeQueueMessage = (msg: ServerMessage) => {
+      if (!doesWsMatchTarget(ws, serverId, normalizedPropRelayOrigin)) return;
       const applyRealtimeQueueSnapshot = (payload: Record<string, unknown>, snapshotSessionName: string): boolean => {
         if (snapshotSessionName !== sessionName || !hasTransportPendingSyncSnapshot(payload)) return false;
         const current = realtimeQueueStateRef.current;
@@ -7497,7 +7522,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       }
     };
     return ws.onMessage(handleRealtimeQueueMessage);
-  }, [activeSession?.name, onRemoveOptimisticMessage, showAppendSuccessNotice, showSendWarning, transportQueueAppendFailedLabel, ws]);
+  }, [activeSession?.name, normalizedPropRelayOrigin, onRemoveOptimisticMessage, serverId, showAppendSuccessNotice, showSendWarning, transportQueueAppendFailedLabel, ws]);
 
   // Reset P2P mode, delegation target, and pending combo confirmation across server/session context changes
   useEffect(() => { setP2pMode('solo'); setP2pOpen(false); }, [mountedSkillsContextKey]);
@@ -10384,17 +10409,18 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   // effort is no longer supported after switching models, immediately clamp
   // it and tell the daemon so the next turn cannot send an invalid value.
   useEffect(() => {
+    if (keyboardActive === false) return;
     const supported = selectedDynamicModel?.supportedEffortLevels;
     const current = activeSession?.effort as TransportEffortLevel | undefined;
     if (activeSession?.agentType !== 'codex-sdk' || !supported?.length || !current) return;
     const clamped = clampTransportEffort(current, supported);
     if (!clamped || clamped === current) return;
-    const key = `${activeSession.name}:${selectedDynamicModel?.id}:${current}->${clamped}`;
+    const key = `${matchedExternalRelayOrigin ?? ''}:${serverId ?? ''}:${activeSession.name}:${selectedDynamicModel?.id}:${current}->${clamped}`;
     if (effortClampAppliedRef.current === key) return;
     effortClampAppliedRef.current = key;
     sendSessionMessage(`/thinking ${clamped}`);
     showEffortClampNotice(current, clamped);
-  }, [activeSession?.agentType, activeSession?.effort, activeSession?.name, selectedDynamicModel?.id, selectedDynamicModel?.supportedEffortLevels, sendSessionMessage, showEffortClampNotice]);
+  }, [activeSession?.agentType, activeSession?.effort, activeSession?.name, keyboardActive, matchedExternalRelayOrigin, selectedDynamicModel?.id, selectedDynamicModel?.supportedEffortLevels, sendSessionMessage, serverId, showEffortClampNotice]);
 
   const sendQueuedMessageMutation = useCallback((
     type: 'session.edit_queued_message' | 'session.undo_queued_message' | typeof TRANSPORT_QUEUE_COMMANDS.APPEND_MESSAGES,
@@ -15432,8 +15458,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   applyTerminalClipboardPasteResultRef.current = applyTerminalClipboardPasteResult;
 
   const handleShortcut = (data: string) => {
-    if (!ws || !activeSession || inputDisabled) return;
-    ws.sendInput(activeSession.name, data);
+    if (!matchedWs || !activeSession || inputDisabled) return;
+    matchedWs.sendInput(activeSession.name, data);
     onAfterAction?.();
   };
 
@@ -15451,7 +15477,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   };
 
   const handleMenuAction = (action: MenuAction) => {
-    if (!ws || !activeSession) return;
+    if (!matchedWs || !activeSession) return;
     const isSub = !!onSubStop;
     const isStop = action === 'stop';
 
@@ -15461,9 +15487,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       if (action === 'stop') {
         onSubStop();
       } else if (action === 'restart') {
-        onSubRestart ? onSubRestart() : ws.sendSessionCommand('restart', { project: activeSession.project });
+        onSubRestart ? onSubRestart() : matchedWs.sendSessionCommand('restart', { project: activeSession.project });
       } else {
-        onSubNew ? onSubNew() : ws.sendSessionCommand('restart', { project: activeSession.project, fresh: true });
+        onSubNew ? onSubNew() : matchedWs.sendSessionCommand('restart', { project: activeSession.project, fresh: true });
       }
       setMenuOpen(false); resetConfirm(); onAfterAction?.();
       return;
@@ -15481,21 +15507,21 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       if (confirmLevel < 2) { startConfirm(action, 2); return; }
       onStopProject
         ? onStopProject(activeSession.project)
-        : ws.sendSessionCommand('stop', { project: activeSession.project });
+        : matchedWs.sendSessionCommand('stop', { project: activeSession.project });
       requestActiveTimelineRefreshAfterUserAction();
     } else {
       // Main session restart/new: 2-click inline confirmation
       if (confirm !== action) { startConfirm(action, 1); return; }
-      ws.sendSessionCommand('restart', { project: activeSession.project, ...(action === 'new' ? { fresh: true } : {}) });
+      matchedWs.sendSessionCommand('restart', { project: activeSession.project, ...(action === 'new' ? { fresh: true } : {}) });
     }
     setMenuOpen(false); resetConfirm(); onAfterAction?.();
   };
 
   const dispatchModelSwitch = (nextModel: string): boolean => {
-    if (!ws || !activeSession || effectiveModelSwitchDisabled) return false;
+    if (!matchedWs || !activeSession || effectiveModelSwitchDisabled) return false;
     dispatchSessionModelSwitch({
       sendMessage: (text) => sendSessionMessage(text),
-      setSubSessionModel: (sessionName, modelId, cwd) => ws.subSessionSetModel(sessionName, modelId, cwd),
+      setSubSessionModel: (sessionName, modelId, cwd) => matchedWs.subSessionSetModel(sessionName, modelId, cwd),
     }, {
       sessionName: activeSession.name,
       agentType: activeSession.agentType,
@@ -18015,9 +18041,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               style={{ minWidth: 64, padding: '4px 8px', fontSize: 12 }}
               disabled={disabled}
               onClick={() => {
-                if (!ws || !activeSession || effectiveRuntimeType !== 'transport') return;
+                if (!matchedWs || !activeSession || effectiveRuntimeType !== 'transport') return;
                 try {
-                  ws.respondTransportApproval(activeSession.name, pendingTransportApproval.requestId, true);
+                  matchedWs.respondTransportApproval(activeSession.name, pendingTransportApproval.requestId, true);
                   setPendingTransportApproval(null);
                 } catch {
                   // leave the approval visible so the user can retry
@@ -18031,9 +18057,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               style={{ minWidth: 64, padding: '4px 8px', fontSize: 12 }}
               disabled={disabled}
               onClick={() => {
-                if (!ws || !activeSession || effectiveRuntimeType !== 'transport') return;
+                if (!matchedWs || !activeSession || effectiveRuntimeType !== 'transport') return;
                 try {
-                  ws.respondTransportApproval(activeSession.name, pendingTransportApproval.requestId, false);
+                  matchedWs.respondTransportApproval(activeSession.name, pendingTransportApproval.requestId, false);
                   setPendingTransportApproval(null);
                 } catch {
                   // leave the approval visible so the user can retry
@@ -18381,7 +18407,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 {...(a.id ? { attachmentId: a.id } : {})}
                 {...((a.serverId || serverId) ? { serverId: a.serverId || serverId } : {})}
                 {...(isShareScopedSession && activeSession?.name ? { sessionName: activeSession.name } : {})}
-                {...(ws?.getExternalRelayOrigin?.() ? { externalRelayOrigin: ws.getExternalRelayOrigin() } : {})}
+                {...(matchedExternalRelayOrigin ? { externalRelayOrigin: matchedExternalRelayOrigin } : {})}
                 removing={deletingAttachmentKeys.has(a.id ?? a.path)}
                 onRemove={() => { void handleRemoveAttachment(a); }}
               />
@@ -20911,18 +20937,18 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           onClose={() => setShellKeyboardOpen(false)}
           voiceAvailable={false}
           onImeText={(text) => {
-            if (!ws || !activeSession || disabled || inputDisabled) return;
-            ws.sendInput(activeSession.name, text);
+            if (!matchedWs || !activeSession || disabled || inputDisabled) return;
+            matchedWs.sendInput(activeSession.name, text);
           }}
           onImeEditingKey={(editingKey) => {
-            if (!ws || !activeSession || disabled || inputDisabled) return;
+            if (!matchedWs || !activeSession || disabled || inputDisabled) return;
             const seq = encodeImeEditingKeyToTerminalInput(editingKey);
-            if (seq) ws.sendInput(activeSession.name, seq);
+            if (seq) matchedWs.sendInput(activeSession.name, seq);
           }}
           onKeyPress={(spec, heldModifiers, capitals) => {
-            if (!ws || !activeSession || disabled || inputDisabled) return;
+            if (!matchedWs || !activeSession || disabled || inputDisabled) return;
             const seq = encodeRemoteDesktopKeyToTerminalInput(spec, heldModifiers, capitals);
-            if (seq) ws.sendInput(activeSession.name, seq);
+            if (seq) matchedWs.sendInput(activeSession.name, seq);
           }}
         />
       )}

@@ -653,6 +653,7 @@ export function SessionPane({
           onCollabJump={onCollabJump}
           ws={connected ? ws : null}
           serverId={serverId}
+          {...(externalRelayOrigin !== undefined ? { externalRelayOrigin } : {})}
           scopeFilesToSession={!!session.sharedState && session.sharedState.targetKind !== 'server'}
           readOnlyFiles={!!session.sharedState && session.sharedState.effectiveRole !== 'participant'}
           canManageFileShares={effectiveCanManageFileShares}

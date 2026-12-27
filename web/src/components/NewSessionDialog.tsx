@@ -597,6 +597,7 @@ export function NewSessionDialog({
   useEffect(() => {
     if (!ws || typeof ws.onMessage !== "function") return;
     const finishStart = (sessionName: string) => {
+      const finishOwner = currentOwnerRef.current;
       pendingStartRef.current = null;
       setError("");
       setStarting(false);
@@ -609,11 +610,14 @@ export function NewSessionDialog({
               content: normalizeSessionIdentityContent(pendingSessionIdentity),
               ...(pendingSessionIdentitySourceFile ? { sourceFile: pendingSessionIdentitySourceFile } : {}),
             }, { serverId, sessionName });
+            if (!isSameConnectionOwner(currentOwnerRef.current, finishOwner)) return;
             await requestSessionIdentityRefresh(ws, sessionName);
           } catch {
+            if (!isSameConnectionOwner(currentOwnerRef.current, finishOwner)) return;
             onToast?.(t('session.identityCreateApplyFailed'));
           }
         }
+        if (!isSameConnectionOwner(currentOwnerRef.current, finishOwner)) return;
         if (incognito) {
           setIncognitoTimelineKeyActive(scopeIncognitoTimelineCacheKey(serverId, sessionName), true);
         }

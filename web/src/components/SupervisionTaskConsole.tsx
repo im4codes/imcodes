@@ -155,13 +155,19 @@ export function SupervisionTaskPairSnapshotBridge(props: {
   const authorityScopeKey = `${props.userId}\u0000${scopeKey}`;
   const latestAuthorityScopeRef = useRef(authorityScopeKey);
   latestAuthorityScopeRef.current = authorityScopeKey;
+  const latestServerIdRef = useRef(props.serverId);
+  latestServerIdRef.current = props.serverId;
   useEffect(() => () => {
     if (typeof window === 'undefined') return;
     const win = window as Window & { __imcodesTaskPairSnapshot?: { authorityScopeKey?: string } };
     if (win.__imcodesTaskPairSnapshot?.authorityScopeKey === latestAuthorityScopeRef.current) {
       win.__imcodesTaskPairSnapshot = undefined;
       window.dispatchEvent(new CustomEvent('supervision:task-pairs', {
-        detail: { scopeReset: true, authorityScopeKey: latestAuthorityScopeRef.current },
+        detail: {
+          scopeReset: true,
+          authorityScopeKey: latestAuthorityScopeRef.current,
+          serverId: latestServerIdRef.current,
+        },
       }));
     }
   }, []);
