@@ -11512,5 +11512,141 @@ ${PREFERENCE_CONTEXT_END}`;
         await qRuntime.kill().catch(() => {});
       }
     });
+
+    it('uses the durable lease ask-question policy on second drainResend after exact retry: keeps deferred internal APPEND+QUEUED_MESSAGE on FIFO and restores cleared human APPEND', async () => {
+      const { enqueueResend, drainResend, clearAllResend } = await import('../../src/daemon/transport-resend-queue.js');
+      const { deliverTransportResendEntry } = await import('../../src/agent/transport-resend-delivery.js');
+      clearAllResend();
+      const store = getTransportQueueStore();
+
+      // 1. Internal APPEND + QUEUED_MESSAGE deferred in handoff -> exact retry -> release -> preserve -> question answered
+      // -> 2nd drainResend MUST deliver through FIFO send() with both isolation flags, NEVER appendExternalMessageToActiveTurn.
+      const sessionKey1 = 'deck_test_second_drain_internal';
+      store.reset(sessionKey1, 'user_clear');
+      const mock1 = makeMockProvider('claude-code-sdk');
+      mock1.provider.capabilities.activeDelegationNotification = AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE;
+      mock1.provider.notifyActiveDelegation = vi.fn().mockResolvedValue(AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED);
+      (mock1.provider as { resolvePendingQuestion?: () => 'resolved' }).resolvePendingQuestion = vi.fn(() => 'resolved');
+      const runtime1 = new TransportSessionRuntime(mock1.provider, sessionKey1);
+      await runtime1.initialize({ sessionKey: sessionKey1 });
+      try {
+        expect(runtime1.send('turn 1', 'sd-t1')).toBe('sent');
+        await waitForProviderSendCount(mock1.provider, 1);
+        mock1.fireTool('sess-1', { id: 'sd-q1', name: 'AskUserQuestion', status: 'running', input: { questions: [{ question: 'Pick?' }] } });
+
+        expect(enqueueResend(sessionKey1, {
+          text: 'internal append retry',
+          commandId: 'sd-int-1',
+          clientMessageId: 'sd-int-1',
+          messageOrigin: CHAT_MESSAGE_ORIGINS.USER,
+          deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
+          activeTurnDeliveryKind: PROVIDER_ACTIVE_TURN_DELIVERY_KINDS.QUEUED_MESSAGE,
+          queuedAt: Date.now(),
+        }).accepted).toBe(true);
+
+        let handoffId1 = '';
+        expect(await drainResend(sessionKey1, async (entry, ownership) => {
+          handoffId1 = ownership?.handoffId ?? '';
+          return deliverTransportResendEntry(runtime1, entry, ownership);
+        })).toBe(1);
+
+        // Exact retry while deferred must NOT overwrite the durable FIFO isolation policy on next drain.
+        expect(enqueueResend(sessionKey1, {
+          text: 'internal append retry',
+          commandId: 'sd-int-1',
+          clientMessageId: 'sd-int-1',
+          messageOrigin: CHAT_MESSAGE_ORIGINS.USER,
+          deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
+          activeTurnDeliveryKind: PROVIDER_ACTIVE_TURN_DELIVERY_KINDS.QUEUED_MESSAGE,
+          queuedAt: Date.now(),
+        }).accepted).toBe(true);
+
+        store.releaseHandoff(sessionKey1, handoffId1, ['sd-int-1']);
+        expect(preserveTransportRuntimeQueuesToResend(sessionKey1, runtime1, { includeActive: false }).rejectedCount).toBe(0);
+
+        // Answer question in place, then run second drainResend through a spying adapter.
+        runtime1.resumeDeferredAppendsAfterAskAnswer('sd-q1');
+        expect(runtime1.hasPendingAskQuestion()).toBe(false);
+        const spyAppend1 = vi.fn(async () => 'appended' as const);
+        const spySend1 = vi.fn(() => 'queued' as const);
+        expect(await drainResend(sessionKey1, async (entry, ownership) => (
+          deliverTransportResendEntry(
+            { appendExternalMessageToActiveTurn: spyAppend1, send: spySend1, hasPendingAskQuestion: () => false },
+            entry,
+            ownership,
+          )
+        ))).toBe(1);
+        expect(spyAppend1).not.toHaveBeenCalled();
+        expect(spySend1).toHaveBeenCalledTimes(1);
+        expect(spySend1.mock.calls[0]?.[4]).toMatchObject({
+          askQuestionBlocked: true,
+          askDeferredInternal: true,
+          messageOrigin: CHAT_MESSAGE_ORIGINS.USER,
+        });
+        expect(spySend1.mock.calls[0]?.[4]).not.toHaveProperty('deliveryMode');
+      } finally {
+        clearAllResend();
+        await runtime1.kill().catch(() => {});
+      }
+
+      // 2. Human APPEND on native-append provider -> deferred in handoff -> exact retry -> release
+      // -> cleared via clearAskQuestionDeferred({ restoreAppendMode: true }) -> 2nd drainResend routes through native append.
+      const sessionKey2 = 'deck_test_second_drain_human';
+      const store2 = getTransportQueueStore();
+      store2.reset(sessionKey2, 'user_clear');
+      const mock2 = makeMockProvider('claude-code-sdk');
+      mock2.provider.capabilities.activeDelegationNotification = AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE;
+      mock2.provider.notifyActiveDelegation = vi.fn().mockResolvedValue(AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED);
+      (mock2.provider as { resolvePendingQuestion?: () => 'resolved' }).resolvePendingQuestion = vi.fn(() => 'resolved');
+      const runtime2 = new TransportSessionRuntime(mock2.provider, sessionKey2);
+      await runtime2.initialize({ sessionKey: sessionKey2 });
+      try {
+        expect(runtime2.send('turn 1', 'sdh-t1')).toBe('sent');
+        await waitForProviderSendCount(mock2.provider, 1);
+        mock2.fireTool('sess-1', { id: 'sdh-q1', name: 'AskUserQuestion', status: 'running', input: { questions: [{ question: 'Pick?' }] } });
+
+        expect(enqueueResend(sessionKey2, {
+          text: 'human append retry',
+          commandId: 'sdh-h1',
+          clientMessageId: 'sdh-h1',
+          messageOrigin: CHAT_MESSAGE_ORIGINS.USER,
+          deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
+          queuedAt: Date.now(),
+        }).accepted).toBe(true);
+
+        let handoffId2 = '';
+        expect(await drainResend(sessionKey2, async (entry, ownership) => {
+          handoffId2 = ownership?.handoffId ?? '';
+          return deliverTransportResendEntry(runtime2, entry, ownership);
+        })).toBe(1);
+
+        expect(enqueueResend(sessionKey2, {
+          text: 'human append retry',
+          commandId: 'sdh-h1',
+          clientMessageId: 'sdh-h1',
+          messageOrigin: CHAT_MESSAGE_ORIGINS.USER,
+          deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
+          queuedAt: Date.now(),
+        }).accepted).toBe(true);
+
+        store2.releaseHandoff(sessionKey2, handoffId2, ['sdh-h1']);
+        store2.clearAskQuestionDeferred(sessionKey2, 'sdh-h1', { restoreAppendMode: true }, null);
+
+        const spyAppend2 = vi.fn(async () => 'appended' as const);
+        const spySend2 = vi.fn(() => 'queued' as const);
+        expect(await drainResend(sessionKey2, async (entry, ownership) => (
+          deliverTransportResendEntry(
+            { appendExternalMessageToActiveTurn: spyAppend2, send: spySend2, hasPendingAskQuestion: () => false },
+            entry,
+            ownership,
+          )
+        ))).toBe(1);
+        expect(spyAppend2).toHaveBeenCalledTimes(1);
+        expect(spySend2).not.toHaveBeenCalled();
+      } finally {
+        clearAllResend();
+        await runtime2.kill().catch(() => {});
+      }
+    });
   });
 });

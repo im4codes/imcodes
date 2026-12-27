@@ -23,7 +23,7 @@ import type { ChatMessageOrigin } from '../../shared/chat-message-origin.js';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { AliasSendAudit } from '../../shared/alias-types.js';
-import type { MemoryMcpSendDeliveryMode } from '../../shared/memory-mcp-contracts.js';
+import { MEMORY_MCP_SEND_DELIVERY_MODES, type MemoryMcpSendDeliveryMode } from '../../shared/memory-mcp-contracts.js';
 import type { TransportAppendFallbackReason } from '../../shared/session-send-delivery.js';
 import logger from '../util/logger.js';
 import type { TransportAttachment } from '../../shared/transport-attachments.js';
@@ -35,7 +35,7 @@ import {
 } from './transport-queue-revision.js';
 import { getTransportQueueStore, resetTransportQueueStoreForTests } from './transport-queue-store.js';
 import type { QueueRecipientIdentity } from './transport-queue-store.js';
-import type { ProviderActiveTurnDeliveryKind } from '../agent/transport-provider.js';
+import { PROVIDER_ACTIVE_TURN_DELIVERY_KINDS, type ProviderActiveTurnDeliveryKind } from '../agent/transport-provider.js';
 import { captureTurnAuthorityFence, notifyRootTreeBusyReleased } from './shared-machine-authority-context.js';
 
 /** Queued entry age limit. Matches hook-server.ts QUEUE_EXPIRY_MS (5 minutes). */
@@ -282,6 +282,68 @@ function supervisionReferencesMatch(
  * deferral flags and `undefined` keys so SQLite, in-memory resend, and
  * preservation comparisons all enforce the exact same idempotency contract.
  */
+/**
+ * Overlay ONLY daemon-managed ask-question deferral and effective delivery
+ * policy fields from the authoritative SQLite row onto an in-memory resend
+ * entry. Never touches request identity, text, recipient, or RAM-only tokens.
+ */
+function applyDurableAskDispatchPolicy(
+  entry: ResendEntry,
+  durableMaterialJson: string | undefined,
+): ResendEntry {
+  if (!durableMaterialJson) return entry;
+  try {
+    const parsed = JSON.parse(durableMaterialJson) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return entry;
+    const hasAskPolicy = parsed.askQuestionBlocked === true
+      || parsed.restoreAppendAfterAsk === true
+      || parsed.askDeferredInternal === true
+      || Object.prototype.hasOwnProperty.call(parsed, 'askOriginalDeliveryMode')
+      || Object.prototype.hasOwnProperty.call(parsed, 'askOriginalActiveTurnDeliveryKind');
+    if (!hasAskPolicy) return entry;
+    const next: ResendEntry = { ...entry };
+    delete next.deliveryMode;
+    delete next.activeTurnDeliveryKind;
+    delete next.askQuestionBlocked;
+    delete next.restoreAppendAfterAsk;
+    delete next.askDeferredInternal;
+    delete next.askOriginalDeliveryMode;
+    delete next.askOriginalActiveTurnDeliveryKind;
+    if (
+      parsed.deliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.APPEND
+      || parsed.deliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE
+    ) {
+      next.deliveryMode = parsed.deliveryMode;
+    }
+    if (Object.values(PROVIDER_ACTIVE_TURN_DELIVERY_KINDS).includes(
+      parsed.activeTurnDeliveryKind as ProviderActiveTurnDeliveryKind,
+    )) {
+      next.activeTurnDeliveryKind = parsed.activeTurnDeliveryKind as ProviderActiveTurnDeliveryKind;
+    }
+    if (parsed.askQuestionBlocked === true) next.askQuestionBlocked = true;
+    if (parsed.restoreAppendAfterAsk === true) next.restoreAppendAfterAsk = true;
+    if (parsed.askDeferredInternal === true) next.askDeferredInternal = true;
+    if (Object.prototype.hasOwnProperty.call(parsed, 'askOriginalDeliveryMode')) {
+      next.askOriginalDeliveryMode = (
+        parsed.askOriginalDeliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.APPEND
+        || parsed.askOriginalDeliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE
+      )
+        ? parsed.askOriginalDeliveryMode
+        : null;
+    }
+    if (Object.prototype.hasOwnProperty.call(parsed, 'askOriginalActiveTurnDeliveryKind')) {
+      next.askOriginalActiveTurnDeliveryKind = Object.values(PROVIDER_ACTIVE_TURN_DELIVERY_KINDS).includes(
+        parsed.askOriginalActiveTurnDeliveryKind as ProviderActiveTurnDeliveryKind,
+      )
+        ? parsed.askOriginalActiveTurnDeliveryKind as ProviderActiveTurnDeliveryKind
+        : null;
+    }
+    return next;
+  } catch {
+    return entry;
+  }
+}
+
 export function canonicalizeOriginalAskPolicy(raw: Record<string, unknown>): Record<string, unknown> {
   const copy: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(raw)) {
@@ -504,7 +566,7 @@ function enqueueResendInternal(
         };
       }
       if (retainInMemory && !local) {
-        list.push(normalizedEntry);
+        list.push(applyDurableAskDispatchPolicy(normalizedEntry, existingPrivateMaterial));
         queues.set(sessionName, list);
       }
       if (retainInMemory) {
@@ -1015,7 +1077,7 @@ export async function drainResend(
     logger.warn({ sessionName }, 'transport resend drain blocked: entry missing clientMessageId');
     return 0;
   }
-  let handoffs = new Map<string, string>();
+  let handoffs = new Map<string, { handoffId: string; privateMaterialJson?: string }>();
   try {
     const leased = getTransportQueueStore().markHandoffInFlight(
       sessionName,
@@ -1030,7 +1092,10 @@ export async function drainResend(
       logger.warn({ sessionName, requested: freshEntries.length, leased: leased.length }, 'transport queue sqlite handoff lease incomplete for resend drain');
       return 0;
     }
-    handoffs = new Map(leased.map((item) => [item.entry.clientMessageId, item.handoffId]));
+    handoffs = new Map(leased.map((item) => [
+      item.entry.clientMessageId,
+      { handoffId: item.handoffId, privateMaterialJson: item.privateMaterialJson },
+    ]));
   } catch (err) {
     logger.warn({ err, sessionName }, 'transport queue sqlite handoff mark failed for resend drain; preserving resend queue');
     return 0;
@@ -1079,7 +1144,8 @@ export async function drainResend(
           logger.warn({ sessionName, commandId: entry.commandId }, 'transport resend dispatch finalized as failed: missing clientMessageId');
           continue;
         }
-        const handoffId = handoffs.get(clientMessageId);
+        const leasedHandoff = handoffs.get(clientMessageId);
+        const handoffId = leasedHandoff?.handoffId;
         if (!handoffId) {
           failedCount += 1;
           logger.warn({ sessionName, commandId: entry.commandId, clientMessageId }, 'transport resend dispatch missing committed handoff ownership');
@@ -1095,12 +1161,16 @@ export async function drainResend(
             continue;
           }
         }
+        // Apply only the durable row's effective ask-question deferral policy so
+        // an exact retry sitting in memory cannot override FIFO isolation or
+        // bypass a cleared/restored delivery mode on the next drain.
+        const dispatchEntry = applyDurableAskDispatchPolicy(entry, leasedHandoff.privateMaterialJson);
         // This is the only ownership transfer edge.  The durable row stays
         // handoff_inflight while the callback either delivers it directly or
         // stages it in the runtime under this exact capability.  Making the row
         // queued before dispatch lets restore/reconnect rehydrate it a second
         // time; forcing the runtime to acquire another lease parks APPEND rows.
-        const dispatchResult = await dispatch(entry, { clientMessageId, handoffId });
+        const dispatchResult = await dispatch(dispatchEntry, { clientMessageId, handoffId });
         if (dispatchResult === RESEND_DISPATCH_CONTROL.RETRY) {
           getTransportQueueStore().releaseHandoff(sessionName, handoffId, [clientMessageId]);
           handoffs.delete(clientMessageId);

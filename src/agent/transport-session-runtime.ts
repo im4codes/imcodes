@@ -4727,11 +4727,20 @@ export class TransportSessionRuntime implements SessionRuntime {
       // interactive question, and never return 'unsupported' (which callers treat
       // as a cancel-and-preempt trigger).
       // Enqueue durably in plain FIFO (never APPEND) so it stays queued until the turn ends.
+      // For queueHandoff replays, preserve the original row's APPEND identity and
+      // timelineCommitted flag so later preservation/retries never see a fake conflict.
       return this.send(message, clientMessageId, undefined, undefined, {
         ...privateMetadata,
         ...(privateMetadata?.askAnswer !== true ? { askDeferredInternal: true as const } : {}),
         deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE,
-        timelineCommitted: privateMetadata?.timelineCommitted ?? true,
+        ...(queueHandoff
+          ? {
+              askOriginalDeliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
+              ...(privateMetadata?.timelineCommitted ? { timelineCommitted: true } : {}),
+            }
+          : {
+              timelineCommitted: privateMetadata?.timelineCommitted ?? true,
+            }),
         ...(supervisionReference ? { supervisionReference } : {}),
         ...(queueHandoff ? { queueHandoff } : {}),
       });
