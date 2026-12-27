@@ -160,7 +160,7 @@ export function UiTreeBlocklistSection({ compact = false }: UiTreeBlocklistSecti
                 padding: '4px 10px',
                 borderRadius: '999px',
                 fontSize: '13px',
-                background: 'var(--light-surface-2, rgba(148, 163, 184, 0.14))',
+                background: 'var(--light-bg-muted, rgba(148, 163, 184, 0.14))',
                 border: '1px solid var(--light-border, rgba(148, 163, 184, 0.28))',
                 color: 'var(--light-text, #e2e8f0)',
               }}

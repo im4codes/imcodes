@@ -13,6 +13,13 @@ import {
   SHARED_MACHINE_AUTHORITY_HEADER,
   SHARED_MACHINE_AUTHORITY_TYPE,
 } from '../../shared/shared-machine-authority.js';
+import { KVM_CAPABILITY, KVM_OCU_TOOL } from '../../shared/kvm.js';
+import { REMOTE_DESKTOP_CAPABILITY, REMOTE_DESKTOP_SESSION_CAPABILITY } from '../../shared/remote-desktop.js';
+import {
+  REMOTE_DESKTOP_CAPTURE_CAPABILITY,
+  REMOTE_DESKTOP_ENCODER_CAPABILITY,
+  REMOTE_DESKTOP_PLATFORM_CAPABILITY,
+} from '../../shared/remote-desktop-platform.js';
 import type { Database } from '../src/db/client.js';
 import { signJwt } from '../src/security/crypto.js';
 
@@ -714,5 +721,204 @@ describe('machine computer use UI-tree blocklist routes', () => {
     });
     expect(rCapable.status).toBe(200);
     expect(dispatched[3]?.uiTreeBlocklist).toEqual([]);
+  });
+
+  it('skips UI-tree blocklist pref loading only for headless KVM nodes running KVM OCU tools', async () => {
+    const prefs = new Map<string, string>([
+      [`owner_1:${COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY}`, JSON.stringify({ version: 1, apps: ['WeChat'] })],
+    ]);
+    const db = makePrefsDb(prefs);
+    const dispatched: ComputerUseFrame[] = [];
+    const app = makeApp(db, dispatched);
+
+    // 1. Headless KVM target + KVM OCU tool skips user_preferences lookup completely.
+    mockGateMachineAction.mockResolvedValueOnce({
+      ok: true,
+      admission: {
+        target: {
+          user_id: 'owner_1',
+          access_source: 'owner',
+          controlled_capabilities: [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.VIDEO_MJPEG, KVM_CAPABILITY.HID],
+        },
+      },
+    });
+    const rKvmShot = await app.request('/?serverId=srv_kvm_headless', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ tool: KVM_OCU_TOOL.SCREENSHOT }),
+    });
+    expect(rKvmShot.status).toBe(200);
+    expect(db.queryOne).not.toHaveBeenCalled();
+
+    // 2. Headless KVM target + accessibility_tree / get_app_state / action_batch still enforces blocklist.
+    for (const body of [
+      { tool: 'accessibility_tree', arguments: { app: 'WeChat' } },
+      { tool: 'get_app_state', arguments: { app: 'WeChat' } },
+      { tool: 'action_batch', arguments: { app: 'WeChat', steps: [{ tool: 'get_app_state', arguments: { app: 'WeChat' } }] } },
+    ]) {
+      mockGateMachineAction.mockResolvedValueOnce({
+        ok: true,
+        admission: {
+          target: {
+            user_id: 'owner_1',
+            access_source: 'owner',
+            controlled_capabilities: [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.VIDEO_MJPEG, KVM_CAPABILITY.HID],
+          },
+        },
+      });
+      const res = await app.request('/?serverId=srv_kvm_headless', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      expect(res.status, JSON.stringify(body)).toBe(200);
+      expect(await res.json()).toMatchObject({ outcome: 'tool_error', result: { ok: false } });
+    }
+    expect(db.queryOne).toHaveBeenCalledTimes(3);
+
+    // 3. Mixed-capability node advertising KVM + ui_tree_blocklist injects blocklist even for screenshot.
+    mockGateMachineAction.mockResolvedValueOnce({
+      ok: true,
+      admission: {
+        target: {
+          user_id: 'owner_1',
+          access_source: 'owner',
+          controlled_capabilities: [KVM_CAPABILITY.AIKVM, CONTROLLED_NODE_UI_TREE_BLOCKLIST_CAPABILITY],
+        },
+      },
+    });
+    const rMixedBlocklist = await app.request('/?serverId=srv_mixed_cap', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ tool: KVM_OCU_TOOL.SCREENSHOT }),
+    });
+    expect(rMixedBlocklist.status).toBe(200);
+    expect(dispatched.at(-1)?.uiTreeBlocklist).toEqual(['WeChat']);
+
+    // 4. Pure headless KVM H.264 (session.v3 + linux platform + capture.kvm.v1) still skips pref lookup.
+    (db.queryOne as ReturnType<typeof vi.fn>).mockClear();
+    mockGateMachineAction.mockResolvedValueOnce({
+      ok: true,
+      admission: {
+        target: {
+          user_id: 'owner_1',
+          access_source: 'owner',
+          controlled_capabilities: [
+            KVM_CAPABILITY.AIKVM,
+            KVM_CAPABILITY.VIDEO_H264,
+            KVM_CAPABILITY.HID,
+            REMOTE_DESKTOP_SESSION_CAPABILITY,
+            REMOTE_DESKTOP_PLATFORM_CAPABILITY.LINUX,
+            REMOTE_DESKTOP_CAPTURE_CAPABILITY.KVM,
+          ],
+        },
+      },
+    });
+    const rKvmH264 = await app.request('/?serverId=srv_kvm_h264', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ tool: KVM_OCU_TOOL.SCREENSHOT }),
+    });
+    expect(rKvmH264.status).toBe(200);
+    expect(db.queryOne).not.toHaveBeenCalled();
+
+    // 5. Mixed Windows, Linux X11, Linux PipeWire, and macOS SCK desktops advertising KVM
+    //    must all query prefs and downgrade click(returnStateAfter: 'snapshot') to 'none'.
+    const mixedDesktopCases: Array<{ label: string; caps: string[] }> = [
+      {
+        label: 'mixed-windows',
+        caps: [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.HID, REMOTE_DESKTOP_CAPABILITY],
+      },
+      {
+        label: 'mixed-windows-dxgi',
+        caps: [
+          KVM_CAPABILITY.AIKVM,
+          KVM_CAPABILITY.HID,
+          REMOTE_DESKTOP_SESSION_CAPABILITY,
+          REMOTE_DESKTOP_PLATFORM_CAPABILITY.WINDOWS,
+          REMOTE_DESKTOP_CAPTURE_CAPABILITY.WINDOWS_DXGI,
+        ],
+      },
+      {
+        label: 'mixed-linux-x11',
+        caps: [
+          KVM_CAPABILITY.AIKVM,
+          KVM_CAPABILITY.HID,
+          REMOTE_DESKTOP_SESSION_CAPABILITY,
+          REMOTE_DESKTOP_PLATFORM_CAPABILITY.LINUX,
+          REMOTE_DESKTOP_CAPTURE_CAPABILITY.LINUX_X11,
+          REMOTE_DESKTOP_ENCODER_CAPABILITY.H264,
+        ],
+      },
+      {
+        label: 'mixed-linux-pipewire',
+        caps: [
+          KVM_CAPABILITY.AIKVM,
+          KVM_CAPABILITY.HID,
+          REMOTE_DESKTOP_SESSION_CAPABILITY,
+          REMOTE_DESKTOP_PLATFORM_CAPABILITY.LINUX,
+          REMOTE_DESKTOP_CAPTURE_CAPABILITY.LINUX_PORTAL_PIPEWIRE,
+        ],
+      },
+      {
+        label: 'mixed-macos-sck',
+        caps: [
+          KVM_CAPABILITY.AIKVM,
+          KVM_CAPABILITY.HID,
+          REMOTE_DESKTOP_SESSION_CAPABILITY,
+          REMOTE_DESKTOP_PLATFORM_CAPABILITY.MACOS,
+          REMOTE_DESKTOP_CAPTURE_CAPABILITY.MACOS_SCREEN_CAPTURE_KIT,
+          REMOTE_DESKTOP_ENCODER_CAPABILITY.H264,
+        ],
+      },
+      {
+        label: 'incomplete-caps-with-return-state',
+        caps: [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.HID],
+      },
+    ];
+    for (const tc of mixedDesktopCases) {
+      (db.queryOne as ReturnType<typeof vi.fn>).mockClear();
+      mockGateMachineAction.mockResolvedValueOnce({
+        ok: true,
+        admission: {
+          target: {
+            user_id: 'owner_1',
+            access_source: 'owner',
+            controlled_capabilities: tc.caps,
+          },
+        },
+      });
+      const res = await app.request(`/?serverId=srv_${tc.label}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          tool: KVM_OCU_TOOL.CLICK,
+          arguments: { x: 10, y: 20, app: 'WeChat', returnStateAfter: 'snapshot' },
+        }),
+      });
+      expect(res.status, tc.label).toBe(200);
+      expect(db.queryOne, tc.label).toHaveBeenCalledTimes(1);
+      expect('uiTreeBlocklist' in dispatched.at(-1)!, tc.label).toBe(false);
+      expect(dispatched.at(-1)?.arguments?.returnStateAfter, tc.label).toBe('none');
+    }
+
+    // 6. Mixed-capability desktop still enforces get_app_state blocklist rejection.
+    mockGateMachineAction.mockResolvedValueOnce({
+      ok: true,
+      admission: {
+        target: {
+          user_id: 'owner_1',
+          access_source: 'owner',
+          controlled_capabilities: [KVM_CAPABILITY.AIKVM, REMOTE_DESKTOP_CAPABILITY],
+        },
+      },
+    });
+    const rMixedDesktop = await app.request('/?serverId=srv_mixed_desktop', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ tool: 'get_app_state', arguments: { app: 'WeChat' } }),
+    });
+    expect(rMixedDesktop.status).toBe(200);
+    expect(await rMixedDesktop.json()).toMatchObject({ outcome: 'tool_error', result: { ok: false } });
   });
 });

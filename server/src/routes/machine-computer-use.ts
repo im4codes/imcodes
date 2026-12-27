@@ -49,6 +49,9 @@ import {
 } from '../util/supervision-defaults-sync.js';
 import { CONTROLLED_NODE_AUTO_UNLOCK_CAPABILITY } from '../../../shared/controlled-node-auto-unlock.js';
 import { validateControlledNodeCapabilities } from '../../../shared/controlled-node-capabilities.js';
+import { KVM_CAPABILITY, KVM_OCU_TOOLS } from '../../../shared/kvm.js';
+import { REMOTE_DESKTOP_CAPABILITY } from '../../../shared/remote-desktop.js';
+import { REMOTE_DESKTOP_CAPTURE_CAPABILITY } from '../../../shared/remote-desktop-platform.js';
 import { DAEMON_MSG } from '../../../shared/daemon-events.js';
 import { NODE_ROLE } from '../../../shared/remote-exec.js';
 import {
@@ -79,6 +82,8 @@ import { resolveMachineTargetServerId } from '../share/machine-access.js';
 
 const DEFAULT_RELAY_DEADLINE_BUFFER_MS = 30_000;
 const ALLOWED_BODY_KEYS = new Set(['tool', 'arguments', 'timeoutMs', 'resourceOwner']);
+const DESKTOP_CAPTURE_CAPABILITIES: readonly string[] = Object.values(REMOTE_DESKTOP_CAPTURE_CAPABILITY)
+  .filter((cap) => cap !== REMOTE_DESKTOP_CAPTURE_CAPABILITY.KVM);
 
 export type ComputerUseDispatcher = (
   targetServerId: string,
@@ -470,8 +475,26 @@ export function createMachineComputerUseRoutes(dispatcher?: ComputerUseDispatche
     const targetCaps = validateControlledNodeCapabilities(operational.target.controlled_capabilities);
     const targetSupportsUiTreeBlocklist = targetCaps.ok
       && targetCaps.value.includes(CONTROLLED_NODE_UI_TREE_BLOCKLIST_CAPABILITY);
+    const hasDesktopCaptureCapability = targetCaps.ok && targetCaps.value.some((cap) => (
+      cap === REMOTE_DESKTOP_CAPABILITY || DESKTOP_CAPTURE_CAPABILITIES.includes(cap)
+    ));
+    const isKvmOcuTool = (KVM_OCU_TOOLS as readonly string[]).includes(effectiveTool);
+    const requestedReturnState = typeof effectiveArgs?.returnStateAfter === 'string'
+      ? effectiveArgs.returnStateAfter
+      : undefined;
+    const requestsUiReturnState = requestedReturnState === 'app_state' || requestedReturnState === 'snapshot';
+    const isHeadlessKvmTarget = targetCaps.ok
+      && targetCaps.value.includes(KVM_CAPABILITY.AIKVM)
+      && !targetSupportsUiTreeBlocklist
+      && !hasDesktopCaptureCapability;
+    // Headless KVM nodes have no OS accessibility tree; desktop/mixed-capability
+    // nodes (Windows, Linux X11/PipeWire, macOS SCK), non-KVM tools (UI-tree /
+    // action_batch), and requests asking for app_state/snapshot returnStateAfter
+    // always keep full blocklist checks and legacy downgrade protection.
+    const skipUiTreeBlocklist = isUnlockScreen
+      || (isHeadlessKvmTarget && isKvmOcuTool && !requestsUiReturnState);
     let outboundFrame: ComputerUseFrame;
-    if (!isUnlockScreen) {
+    if (!skipUiTreeBlocklist) {
       const rawBlocklist = await getUserPref(
         c.env.DB,
         blocklistOwnerUserId,
