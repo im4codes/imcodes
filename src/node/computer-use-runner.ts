@@ -1160,19 +1160,34 @@ function resolveEffectiveUiTreeBlocklist(request: ComputerUseRequest): string[] 
     : [...DEFAULT_UI_TREE_BLOCKLIST_APPS];
 }
 
+async function resolveUiTreeScanTarget(
+  explicitApps: readonly (string | null | undefined)[],
+  blocklist: readonly string[],
+  deadlineMs: number,
+  signal?: AbortSignal,
+): Promise<{ blocked: string | null; resolvedApp?: string }> {
+  const nonEmptyExplicit = explicitApps.filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
+  if (nonEmptyExplicit.length > 0) {
+    return {
+      blocked: blocklist.length > 0 ? matchBlockedUiTreeApp(nonEmptyExplicit, blocklist) : null,
+      resolvedApp: nonEmptyExplicit[0]!.trim(),
+    };
+  }
+  if (blocklist.length === 0) return { blocked: null };
+  const probed = await probeForegroundAppForBlocklist(deadlineMs, signal);
+  return {
+    blocked: matchBlockedUiTreeApp(probed, blocklist),
+    ...(probed[0] ? { resolvedApp: probed[0] } : {}),
+  };
+}
+
 async function checkUiTreeScanBlocked(
   explicitApps: readonly (string | null | undefined)[],
   blocklist: readonly string[],
   deadlineMs: number,
   signal?: AbortSignal,
 ): Promise<string | null> {
-  if (blocklist.length === 0) return null;
-  const nonEmptyExplicit = explicitApps.filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
-  if (nonEmptyExplicit.length > 0) {
-    return matchBlockedUiTreeApp(nonEmptyExplicit, blocklist);
-  }
-  const probed = await probeForegroundAppForBlocklist(deadlineMs, signal);
-  return matchBlockedUiTreeApp(probed, blocklist);
+  return (await resolveUiTreeScanTarget(explicitApps, blocklist, deadlineMs, signal)).blocked;
 }
 
 function uiTreeBlockedResult(
@@ -7306,25 +7321,26 @@ async function runActionBatchTool(
             }
           }
           if (needsAppStateRefresh) {
-            const refreshBlocked = await checkUiTreeScanBlocked(
+            const refreshTarget = await resolveUiTreeScanTarget(
               [optionalStringArg(stepArgs, 'app'), latestCtx.app, latestCtx.appId],
               uiTreeBlocklist,
               deadlineMs,
               signal,
             );
-            if (refreshBlocked) {
+            if (refreshTarget.blocked) {
               stoppedEarly = true;
-              stopReason = formatUiTreeAppBlockedError(refreshBlocked);
+              stopReason = formatUiTreeAppBlockedError(refreshTarget.blocked);
               failedStepIndex = idx;
               break;
             }
+            const refreshApp = refreshTarget.resolvedApp ?? stepArgs.app;
             try {
               throwIfSignalAborted(signal);
               const remState = deadlineMs - Date.now();
               if (remState <= 0) throw new Error(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED);
               const stateRefresh = await callOpenComputerUseMcpTool(
                 'get_app_state',
-                { app: stepArgs.app, text_limit: 1_000, max_tree_nodes: 1_500, max_tree_depth: 80 },
+                { ...(refreshApp ? { app: refreshApp } : {}), text_limit: 1_000, max_tree_nodes: 1_500, max_tree_depth: 80 },
                 remState,
                 owner,
                 { deadlineMs, signal },
@@ -7429,20 +7445,21 @@ async function runActionBatchTool(
             // Best-effort post-batch foreground probe.
           }
         }
-        const postBlocked = await checkUiTreeScanBlocked(
+        const postTarget = await resolveUiTreeScanTarget(
           [latestCtx.app, latestCtx.appId, batchApp],
           uiTreeBlocklist,
           deadlineMs,
           signal,
         );
         const remFetch = deadlineMs - Date.now();
-        if (postBlocked) {
-          postStateContent = [{ type: 'text', text: formatUiTreeAppBlockedMessage(postBlocked) }];
+        if (postTarget.blocked) {
+          postStateContent = [{ type: 'text', text: formatUiTreeAppBlockedMessage(postTarget.blocked) }];
         } else if (remFetch > 100 && !signal?.aborted) {
+          const boundPostApp = postTarget.resolvedApp ?? latestCtx.app ?? batchApp;
           const stateRaw = await callOpenComputerUseMcpTool(
             'get_app_state',
             forwardedComputerUseArgs('get_app_state', {
-              ...(latestCtx.app ?? batchApp ? { app: latestCtx.app ?? batchApp } : {}),
+              ...(boundPostApp ? { app: boundPostApp } : {}),
               ...(argsObject.maxNodes !== undefined ? { maxNodes: argsObject.maxNodes } : {}),
               ...(argsObject.maxDepth !== undefined ? { maxDepth: argsObject.maxDepth } : {}),
             }),
@@ -8187,23 +8204,24 @@ export async function runComputerUseTool(request: ComputerUseRequest, runContext
     const returnOptions = parseReturnOptions(request.tool, argsObject);
     if ((returnOptions.includeState || returnOptions.includeImage) && !signal?.aborted) {
       try {
-        const blocked = await checkUiTreeScanBlocked(
+        const target = await resolveUiTreeScanTarget(
           [optionalStringArg(argsObject, 'app')],
           uiTreeBlocklist,
           started + timeoutMs,
           signal,
         );
-        if (blocked) {
+        if (target.blocked) {
           return {
             correlationId: request.correlationId,
             ok: true,
             tool: request.tool,
-            content: [{ type: 'text', text: `${doneLabel}\n${formatUiTreeAppBlockedMessage(blocked)}` }],
+            content: [{ type: 'text', text: `${doneLabel}\n${formatUiTreeAppBlockedMessage(target.blocked)}` }],
             durationMs: Date.now() - started,
           };
         }
+        const boundApp = target.resolvedApp ?? optionalStringArg(argsObject, 'app');
         const snapshotArgs = forwardedComputerUseArgs('get_app_state', {
-          ...(typeof argsObject.app === 'string' && argsObject.app.trim() ? { app: argsObject.app } : {}),
+          ...(boundApp ? { app: boundApp } : {}),
           ...(argsObject.maxNodes !== undefined ? { maxNodes: argsObject.maxNodes } : {}),
           ...(argsObject.maxDepth !== undefined ? { maxDepth: argsObject.maxDepth } : {}),
         });
@@ -8456,20 +8474,21 @@ export async function runComputerUseTool(request: ComputerUseRequest, runContext
         const remMs = deadlineMs - Date.now();
         if (needFollowUp && !signal?.aborted && remMs > 100) {
           try {
-            const blocked = await checkUiTreeScanBlocked(
+            const target = await resolveUiTreeScanTarget(
               [optionalStringArg(argsObject, 'app')],
               uiTreeBlocklist,
               deadlineMs,
               signal,
             );
-            if (blocked) {
-              normalizedResult.content.push({ type: 'text', text: formatUiTreeAppBlockedMessage(blocked) });
+            if (target.blocked) {
+              normalizedResult.content.push({ type: 'text', text: formatUiTreeAppBlockedMessage(target.blocked) });
             } else {
+              const boundApp = target.resolvedApp ?? optionalStringArg(argsObject, 'app');
               const owner = request.resourceOwner ?? sessionResourceOwnerFromEnv();
               const stateRaw = await callOpenComputerUseMcpTool(
                 'get_app_state',
                 forwardedComputerUseArgs('get_app_state', {
-                  ...(typeof argsObject.app === 'string' && argsObject.app.trim() ? { app: argsObject.app.trim() } : {}),
+                  ...(boundApp ? { app: boundApp } : {}),
                   ...(argsObject.maxNodes !== undefined ? { maxNodes: argsObject.maxNodes } : {}),
                   ...(argsObject.maxDepth !== undefined ? { maxDepth: argsObject.maxDepth } : {}),
                 }),

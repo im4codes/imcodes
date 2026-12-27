@@ -923,4 +923,59 @@ describe('usePref', () => {
 
     view.unmount();
   });
+
+  it('rolls back overlapping same-account rollbackOnError saves to the last server-confirmed value', async () => {
+    const drain = async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    };
+    function DualRollbackProbe({ prefKey }: { prefKey: string }) {
+      const a = usePref<string>(prefKey, { parse: parseString });
+      const b = usePref<string>(prefKey, { parse: parseString });
+      return (
+        <div>
+          <div data-testid="dual-a">{String(a.value ?? '')}</div>
+          <div data-testid="dual-b">{String(b.value ?? '')}</div>
+          <button
+            data-testid="dual-save-a"
+            onClick={() => { void a.save('unsaved-a', { rollbackOnError: true }).catch(() => undefined); }}
+          >a</button>
+          <button
+            data-testid="dual-save-b"
+            onClick={() => { void b.save('unsaved-b', { rollbackOnError: true }).catch(() => undefined); }}
+          >b</button>
+        </div>
+      );
+    }
+
+    getUserPrefMock.mockResolvedValue('confirmed-initial');
+    const saveA = deferred<void>();
+    const saveB = deferred<void>();
+    saveUserPrefMock.mockReturnValueOnce(saveA.promise).mockReturnValueOnce(saveB.promise);
+
+    const view = render(<DualRollbackProbe prefKey="dual-rollback-key" />);
+    await waitFor(() => expect(screen.getByTestId('dual-a').textContent).toBe('confirmed-initial'));
+
+    fireEvent.click(screen.getByTestId('dual-save-a'));
+    await waitFor(() => expect(screen.getByTestId('dual-b').textContent).toBe('unsaved-a'));
+
+    fireEvent.click(screen.getByTestId('dual-save-b'));
+    await waitFor(() => expect(screen.getByTestId('dual-a').textContent).toBe('unsaved-b'));
+
+    // Both fail (A first, then B): MUST revert to 'confirmed-initial', never 'unsaved-a'
+    await act(async () => {
+      saveA.reject(new Error('a_failed'));
+      await drain();
+    });
+    expect(screen.getByTestId('dual-a').textContent).toBe('unsaved-b');
+
+    await act(async () => {
+      saveB.reject(new Error('b_failed'));
+      await drain();
+    });
+    await waitFor(() => expect(screen.getByTestId('dual-a').textContent).toBe('confirmed-initial'));
+    expect(screen.getByTestId('dual-b').textContent).toBe('confirmed-initial');
+
+    view.unmount();
+  });
 });

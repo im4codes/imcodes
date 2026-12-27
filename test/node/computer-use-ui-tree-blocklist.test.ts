@@ -393,4 +393,39 @@ describe('daemon UI-tree blocklist resolver & runner interception', () => {
     expect(JSON.stringify(unblockedRes)).toContain('invalid_step_tool:0');
     expect(ocuCalls).toHaveLength(0);
   });
+
+  it('binds the post-action read to the probed foreground app so mid-flight switches never scan WeChat', async () => {
+    let fg = ['Safari'];
+    setForegroundAppProbeForTest(() => fg);
+
+    const stateArgsSeen: Array<Record<string, unknown>> = [];
+    setOcuMcpCallHookForTest(async (tool, args) => {
+      if (tool === 'get_app_state') {
+        stateArgsSeen.push(args);
+        return { content: [{ type: 'text', text: 'App: Safari' }] };
+      }
+      // Simulate foreground switching to WeChat right as the action completes
+      fg = ['WeChat'];
+      return { content: [{ type: 'text', text: 'ok' }] };
+    });
+
+    // Wait: probe runs AFTER action completes; also simulate switch BETWEEN probe return and helper call
+    let probeCount = 0;
+    setForegroundAppProbeForTest(() => {
+      probeCount += 1;
+      fg = ['WeChat'];
+      return ['Safari'];
+    });
+
+    const res = await runComputerUseTool({
+      correlationId: 'test-post-action-bind',
+      tool: 'press_key',
+      arguments: { key: 'Return', returnStateAfter: 'app_state' },
+    });
+    expect(res.ok).toBe(true);
+    expect(probeCount).toBeGreaterThanOrEqual(1);
+    expect(stateArgsSeen).toHaveLength(1);
+    // The actual get_app_state call MUST bind the checked target ('Safari'), never leave app undefined
+    expect(stateArgsSeen[0]?.app).toBe('Safari');
+  });
 });
