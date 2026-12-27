@@ -247,7 +247,8 @@ describe('SubSessionBar mobile footer status real Chromium layout & base/head he
               barHeight: br.height,
               toolbarPaddingTop: tbStyle.paddingTop,
               toolbarPaddingBottom: tbStyle.paddingBottom,
-              toolbarGap: tbStyle.gap,
+              toolbarColumnGap: tbStyle.columnGap,
+              toolbarRowGap: tbStyle.rowGap,
               rowBottom: rr?.bottom ?? null,
               subBarBottom: sbr?.bottom ?? null,
               seqMaxBottom,
@@ -294,7 +295,8 @@ describe('SubSessionBar mobile footer status real Chromium layout & base/head he
           expect(geom.badgeRight).toBeLessThan(geom.verLeft);
           expect(geom.toolbarPaddingTop, `${item.name} sab=${sab} compact toolbar top`).toBe('0px');
           expect(geom.toolbarPaddingBottom, `${item.name} sab=${sab} compact toolbar bottom`).toBe('0px');
-          expect(geom.toolbarGap, `${item.name} sab=${sab} compact toolbar gap`).toBe(item.inline ? '2px' : '6px');
+          expect(geom.toolbarColumnGap, `${item.name} sab=${sab} compact toolbar columnGap`).toBe(item.inline ? '2px' : '6px');
+          expect(geom.toolbarRowGap, `${item.name} sab=${sab} compact toolbar rowGap`).toBe('0px');
           expect(geom.barHeight, `${item.name} sab=${sab} height`).toBeLessThanOrEqual(baseHeight + 0.01);
           const expectedCenterX = item.inline ? geom.slotCenterX : geom.barCenterX;
           expect(Math.abs(geom.groupCenterX - expectedCenterX), `${item.name} sab=${sab} centered`).toBeLessThanOrEqual(2);
