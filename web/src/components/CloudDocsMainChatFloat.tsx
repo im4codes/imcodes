@@ -36,6 +36,7 @@ export interface CloudDocsMainChatContext {
   ws: WsClient | null;
   connected: boolean;
   serverId: string;
+  externalRelayOrigin?: string | null;
   quickData: UseQuickDataResult;
   detectedModel?: string;
   onRevealDirectory?: (request: FileBrowserRevealRequest) => void;
@@ -1335,6 +1336,7 @@ export function CloudDocsMainChatFloat({
     retryOptimisticMessage,
     forceRefresh: timelineForceRefresh,
   } = useTimeline(sessionName, mainChat.ws, mainChat.serverId, {
+    ...(mainChat.externalRelayOrigin !== undefined ? { externalRelayOrigin: mainChat.externalRelayOrigin } : {}),
     incognito: session.incognito,
     // SessionPane owns keyboard/recovery timers for activeSession. Keep this card
     // secondary so it stays synced live without competing on recovery work.
@@ -1478,7 +1480,7 @@ export function CloudDocsMainChatFloat({
         commandId: newCommandId,
       }, (err) => {
         markOptimisticFailed(newCommandId, err instanceof Error ? err.message : String(err || 'Send failed'));
-      });
+      }, undefined, mainChat.externalRelayOrigin !== undefined ? { externalRelayOrigin: mainChat.externalRelayOrigin } : undefined);
       requestActiveTimelineRefreshAfterUserAction();
     } catch {
       return;
@@ -1487,7 +1489,7 @@ export function CloudDocsMainChatFloat({
       ...(attachmentsFromFailure ? { attachments: attachmentsFromFailure } : {}),
       ...(resendExtra ? { resendExtra } : {}),
     });
-  }, [mainChat.serverId, mainChat.ws, markOptimisticFailed, retryOptimisticMessage, sessionName]);
+  }, [mainChat.externalRelayOrigin, mainChat.serverId, mainChat.ws, markOptimisticFailed, retryOptimisticMessage, sessionName]);
 
   const overlayClassSuffix = overlayClassName ? ` ${overlayClassName}` : '';
   const miniChatStyle = useMemo(() => {

@@ -1,4 +1,5 @@
 import { INCOGNITO_TIMELINE_PAYLOAD, isIncognitoSession } from '@shared/session-incognito-types.js';
+import { doesWsMatchTarget } from '../ws-target-guard.js';
 import {
   MCP_EVENT_ANCHOR_TOLERANCE_MS,
   isDeliverableTurnBoundaryEvent,
@@ -3708,9 +3709,10 @@ export function __setTimelineCacheForTests(cacheKey: string, events: TimelineEve
 export function ingestTimelineEventForCache(
   event: TimelineEvent,
   serverId?: string | null,
-  opts?: { live?: boolean },
+  opts?: { live?: boolean; externalRelayOrigin?: string | null },
 ): void {
-  const cacheKey = scopeCacheKey(serverId, event.sessionId);
+  const cacheServerId = scopeRelayServerId(serverId, opts?.externalRelayOrigin ?? null);
+  const cacheKey = scopeCacheKey(cacheServerId, event.sessionId);
   if (shouldDropIncomingTimelineEvent(cacheKey, event)) return;
   let persistVerified = true;
   if (opts?.live === true || verifiedCursorByCacheKey.has(cacheKey)) {
@@ -3737,7 +3739,7 @@ export function ingestTimelineEventForCache(
   if (isIncognitoSession(event.payload)) {
     const state = incognitoCacheState.get(cacheKey);
     if (!state || state.mode !== 'incognito' || event.sessionInstanceId || event.runtimeEpoch) {
-      registerIncognitoTimelineSession(serverId, event.sessionId, {
+      registerIncognitoTimelineSession(cacheServerId, event.sessionId, {
         ...(event.sessionInstanceId ? { sessionInstanceId: event.sessionInstanceId } : {}),
         ...(event.runtimeEpoch ? { runtimeEpoch: event.runtimeEpoch } : {}),
       });
@@ -4281,10 +4283,16 @@ function hydrateTimelineDetailEvent(
 
 export function useTimeline(
   sessionId: string | null,
-  ws: WsClient | null,
+  rawWs: WsClient | null,
   serverId?: string | null,
   options?: UseTimelineOptions,
 ): UseTimelineResult {
+  // Hard target fence: never subscribe, request history, register listeners, or
+  // read relay/account metadata from a WsClient that targets a different server
+  // or external relay origin.
+  const ws = rawWs && doesWsMatchTarget(rawWs, serverId, options?.externalRelayOrigin)
+    ? rawWs
+    : null;
   // IDB + memory cache key: scope by (relayOrigin, serverId) to prevent cross-relay
   // and cross-server pollution when distinct relays/servers share the same IDs (e.g. srv-1 / deck_cd_brain).
   // Primary relay keeps its existing serverId-scoped key unchanged for upgrade compatibility.

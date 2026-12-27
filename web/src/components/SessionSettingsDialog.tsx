@@ -2,6 +2,7 @@
  * SessionSettingsDialog — edit metadata and view cwd for main or sub sessions.
  */
 import { isSessionAgentTypeSelectable } from './session-agent-options.js';
+import { doesWsMatchTarget } from '../ws-target-guard.js';
 import { AUDIT_SEVERITY_LEVELS, normalizeAuditBlockingSeverities, type AuditSeverity } from '@shared/audit-convergence.js';
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { createPortal } from 'preact/compat';
@@ -1420,7 +1421,7 @@ export function SessionSettingsDialog({
       // Commit the applying state before the existing fire-and-forget runtime
       // command is dispatched, so slow mobile taps get deterministic feedback.
       await Promise.resolve();
-      if (ws.connected === false) {
+      if (ws.connected === false || !doesWsMatchTarget(ws, serverId)) {
         throw new Error(t('session.modelSettings.disconnected'));
       }
       dispatchSessionModelSwitch({

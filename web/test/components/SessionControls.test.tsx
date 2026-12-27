@@ -11524,7 +11524,7 @@ afterEach(() => {
       },
     });
     await waitFor(() => expect(document.querySelector('.attachment-badge-name')?.textContent).toBe('keep.txt'));
-    const draftKey = 'rcc_draft_attachments_session:my-session';
+    const draftKey = 'rcc_draft_attachments_srv-1:session:my-session';
     await waitFor(() => expect(sessionStorage.getItem(draftKey)).toContain('keep-on-failure.txt'));
     const savedDraft = sessionStorage.getItem(draftKey);
 

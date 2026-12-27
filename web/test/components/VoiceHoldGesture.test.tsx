@@ -4330,7 +4330,7 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
     expect(document.querySelector('.voice-hold-hud')).toBeNull();
     expect(document.body.textContent).toContain('upload.uploading');
     expect(input.textContent).toBe('上传期间语音');
-    expect(sessionStorage.getItem('rcc_draft_session:deck_upload_voice')).toBe('上传期间语音');
+    expect(sessionStorage.getItem('rcc_draft_srv-1:session:deck_upload_voice')).toBe('上传期间语音');
     expect(onComposerTextChange).toHaveBeenLastCalledWith('上传期间语音');
     expect(input.getAttribute('contenteditable')).toBe('true');
     expect(document.activeElement).toBe(input);
@@ -4398,7 +4398,7 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
     expect(ws.sendSessionCommand).toHaveBeenCalledTimes(1);
     expect(document.body.textContent).toContain('upload.send_blocked_failed');
     expect(input.textContent).toBe('现有前缀 追加指令');
-    expect(sessionStorage.getItem('rcc_draft_session:deck_upload_voice')).toBe('现有前缀 追加指令');
+    expect(sessionStorage.getItem('rcc_draft_srv-1:session:deck_upload_voice')).toBe('现有前缀 追加指令');
     expect(input.getAttribute('contenteditable')).toBe('true');
     expect(document.activeElement).toBe(input);
 
@@ -4527,7 +4527,7 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
 
     expect(document.body.textContent).not.toContain('p2p.combo_send_confirm_title');
     expect(input.textContent).toBe('@@all(audit>review>plan) 团队语音任务');
-    expect(sessionStorage.getItem('rcc_draft_session:deck_combo_voice')).toBe('@@all(audit>review>plan) 团队语音任务');
+    expect(sessionStorage.getItem('rcc_draft_srv-1:session:deck_combo_voice')).toBe('@@all(audit>review>plan) 团队语音任务');
     expect(input.getAttribute('contenteditable')).toBe('true');
     expect(document.activeElement).toBe(input);
 
@@ -4569,7 +4569,7 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
     expect(ws.sendSessionCommand).toHaveBeenCalledTimes(1);
     expect(document.body.textContent).toContain('upload.uploading');
     expect(input.textContent).toBe('@@all(audit>review>plan) 确认失败语音');
-    expect(sessionStorage.getItem('rcc_draft_session:deck_combo_voice')).toBe('@@all(audit>review>plan) 确认失败语音');
+    expect(sessionStorage.getItem('rcc_draft_srv-1:session:deck_combo_voice')).toBe('@@all(audit>review>plan) 确认失败语音');
     expect(input.getAttribute('contenteditable')).toBe('true');
     expect(document.activeElement).toBe(input);
 

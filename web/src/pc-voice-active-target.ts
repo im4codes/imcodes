@@ -37,6 +37,7 @@ import { projectAssistantTextForDisplay, type TimelineEvent } from '../../src/sh
 import { getPendingQuestionClosureDisposition, type AskQuestionDisposition } from './ask-question-dismiss.js';
 import { findPendingAsyncQuestions, findTrailingAskQuestion } from './find-pending-question.js';
 import { sendSessionViaHttpOptionalScope, type SessionSendClient } from './session-send-transport.js';
+import { doesWsMatchTarget } from './ws-target-guard.js';
 import type { WsClient } from './ws-client.js';
 import { requestActiveTimelineRefreshAfterUserAction } from './hooks/useTimeline.js';
 import type { SubSession } from './hooks/useSubSessions.js';
@@ -807,6 +808,7 @@ export interface DispatchGlobalVoiceTextParams {
   serverId: string | null | undefined;
   liveTarget: GlobalVoiceActiveTarget | null;
   requestTarget?: GlobalVoiceActiveTarget | null;
+  externalRelayOrigin?: string | null;
   text: string;
   uiLocale?: string;
   ackTimeoutMs?: number;
@@ -929,6 +931,14 @@ export async function dispatchGlobalVoiceTextToActiveSession(
     ...(uiLocale ? { uiLocale } : {}),
     commandId,
   };
+
+  if (ws && !doesWsMatchTarget(ws, serverId, params.externalRelayOrigin)) {
+    return {
+      ok: false,
+      sessionLabel: liveTarget.label,
+      error: 'ws_target_mismatch',
+    };
+  }
 
   if (ws) {
     let wsSyncThrew = false;

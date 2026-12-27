@@ -234,8 +234,9 @@ import { PREF_KEY_AUTO_DICTATE_ON_FOCUS, PREF_KEY_P2P_COMBO_CONFIRM_SKIP, p2pSes
 import { VoiceMicIcon, type VoiceMicVisualMode } from './ActionIcons.js';
 import { parseP2pSavedConfig, serializeP2pSavedConfig } from '../preferences/p2p-config-pref.js';
 import { cancelSessionViaHttp, deleteAttachment, listCloudDocsApi } from '../api.js';
-import { getPrimaryRelayOrigin } from '../multi-relay.js';
+import { getPrimaryRelayOrigin, normalizeRelayOrigin } from '../multi-relay.js';
 import { dispatchSessionSend } from '../session-send-transport.js';
+import { doesWsMatchTarget } from '../ws-target-guard.js';
 import { SHARE_CANCEL_FAILED_EVENT, notifyShareCancelFailure, shareCancelFailureFromHttpError, trackShareCancelCommand } from '../share-cancel-feedback.js';
 import { ComposerAttachmentBadge } from './ComposerAttachmentBadge.js';
 import { forgetAttachmentPreview, rememberAttachmentPreview } from '../attachment-preview-cache.js';
@@ -2202,10 +2203,22 @@ function renumberAttachments(list: ComposerAttachmentRecord[]): ComposerAttachme
   return list.map((entry, index) => ({ ...entry, seq: index + 1 }));
 }
 
-function buildComposerDraftScope(activeSession: SessionInfo | null, subSessionId?: string): string | null {
-  if (subSessionId && subSessionId.trim()) return `sub:${subSessionId.trim()}`;
-  if (activeSession?.name?.trim()) return `session:${activeSession.name.trim()}`;
-  return null;
+function buildComposerDraftScope(
+  activeSession: SessionInfo | null,
+  subSessionId?: string,
+  serverId?: string | null,
+  externalRelayOrigin?: string | null,
+): string | null {
+  const sessionScope = subSessionId && subSessionId.trim()
+    ? `sub:${subSessionId.trim()}`
+    : (activeSession?.name?.trim() ? `session:${activeSession.name.trim()}` : null);
+  if (!sessionScope) return null;
+  const trimmedServerId = serverId?.trim() ?? '';
+  const normalizedRelay = externalRelayOrigin ? normalizeRelayOrigin(externalRelayOrigin) : null;
+  const prefix = normalizedRelay
+    ? `relay:${normalizedRelay}:${trimmedServerId}`
+    : trimmedServerId;
+  return prefix ? `${prefix}:${sessionScope}` : sessionScope;
 }
 
 function buildPastedTextFileName(now = new Date()): string {
@@ -5771,13 +5784,17 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const activeSessionIncognito = isIncognitoSession(activeSession)
     || (activeSession?.name ? isIncognitoTimelineSession(serverId ?? null, activeSession.name) : false);
   activeSessionIncognitoRef.current = activeSessionIncognito;
-  const composerDraftScope = buildComposerDraftScope(activeSession, subSessionId);
+  const matchedWs = ws && doesWsMatchTarget(ws, serverId) ? ws : null;
+  const matchedExternalRelayOrigin = matchedWs
+    ? normalizeRelayOrigin(matchedWs.getExternalRelayOrigin?.() ?? null)
+    : null;
+  const composerDraftScope = buildComposerDraftScope(activeSession, subSessionId, serverId, matchedExternalRelayOrigin);
   composerDraftScopeRef.current = composerDraftScope;
   const composerPasteServerIdRef = useRef<string | null>(null);
   composerPasteServerIdRef.current = serverId ?? null;
   const composerPasteSessionNameRef = useRef<string | null>(null);
   composerPasteSessionNameRef.current = activeSession?.name ?? null;
-  const composerPasteOwnerKey = `${String(getFileRelayUser() ?? '')}\0${serverId ?? ''}\0${activeSession?.name ?? ''}\0${composerDraftScope ?? ''}\0${activeSessionIncognito ? '1' : '0'}`;
+  const composerPasteOwnerKey = `${String(getFileRelayUser() ?? '')}\0${matchedExternalRelayOrigin ?? ''}\0${serverId ?? ''}\0${activeSession?.name ?? ''}\0${composerDraftScope ?? ''}\0${activeSessionIncognito ? '1' : '0'}`;
   const composerPasteOwnerKeyRef = useRef<string>(composerPasteOwnerKey);
   const composerPasteEpochRef = useRef<number>(0);
   if (composerPasteOwnerKeyRef.current !== composerPasteOwnerKey) {
@@ -5797,16 +5814,16 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const attachmentDraftKeyRef = useRef<string | null>(attachmentDraftKey);
   attachmentDraftKeyRef.current = attachmentDraftKey;
   const skillDraftKey = !activeSessionIncognito && composerDraftScope
-    ? `rcc_draft_skills_${serverId ? `${serverId}:` : ''}${composerDraftScope}`
+    ? `rcc_draft_skills_${composerDraftScope}`
     : null;
-  const mountedSkillsContextKey = `${serverId ?? ''}\0${composerDraftScope ?? activeSession?.name ?? ''}\0${activeSessionIncognito ? 'incognito' : 'persisted'}`;
+  const mountedSkillsContextKey = `${matchedExternalRelayOrigin ?? ''}\0${serverId ?? ''}\0${composerDraftScope ?? activeSession?.name ?? ''}\0${activeSessionIncognito ? 'incognito' : 'persisted'}`;
   const mountedRef = useRef(true);
   const composerUploadKey = composerDraftScope ? `composer:${composerDraftScope}` : 'composer:global';
   // A voice notepad's local draft is kept per session exactly like the
   // composer's own draft (main sessions and sub-sessions alike), and per
-  // server, so two servers' same-named sessions never share one.
+  // (relay, server), so two servers' same-named sessions never share one.
   const voiceNotepadDraftScope = !activeSessionIncognito && composerDraftScope
-    ? (serverId ? `${serverId}:${composerDraftScope}` : composerDraftScope)
+    ? composerDraftScope
     : null;
   const [hasVoiceNotepadDraft, setHasVoiceNotepadDraft] = useState(false);
   useEffect(() => {
@@ -5872,8 +5889,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   // server/account transitions never reuse the previous machine's or account's transport default.
   const r2RelayAvailable = isServerR2RelayEnabled();
   const currentRelayUserId = getFileRelayUser();
-  const quickCollabExternalRelayOrigin = ws?.getExternalRelayOrigin?.() ?? null;
-  const quickCollabExplicitAccountUserId = ws?.getExplicitAccountUserId?.();
+  const quickCollabExternalRelayOrigin = matchedExternalRelayOrigin;
+  const quickCollabExplicitAccountUserId = matchedWs?.getExplicitAccountUserId?.();
   const quickCollabAccountScope = quickCollabExplicitAccountUserId !== undefined
     ? (quickCollabExplicitAccountUserId ?? currentRelayUserId)
     : currentRelayUserId;
@@ -5892,7 +5909,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   liveQuickCollabWindowKeyRef.current = quickCollabWindowKey;
   const liveDraftKeyRef = useRef(draftKey);
   liveDraftKeyRef.current = draftKey;
-  const quickCollab = useQuickCollabAgents(ws, serverId, activeSession?.name, {
+  const quickCollab = useQuickCollabAgents(matchedWs, serverId, activeSession?.name, {
     accountScope: quickCollabAccountScope,
     ...(quickCollabExplicitAccountUserId !== undefined ? { accountUserId: quickCollabExplicitAccountUserId } : {}),
     relayOrigin: quickCollabExternalRelayOrigin,
@@ -9578,11 +9595,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   // contrast to the generic dispatch above. Reuses the plain cross-session send.
   // The change is now always known per-row (passed in by the Execute button).
   const dispatchOpenSpecExecution = useCallback((target: string, changeNameArg: string) => {
-    if (!ws || !openSpecChangesPath || !changeNameArg) return;
+    if (!ws || !openSpecChangesPath || !changeNameArg || !doesWsMatchTarget(ws, serverId)) return;
     const reference = toComposerReference(`${openSpecChangesPath}/${changeNameArg}`);
     const prompt = t('openspec.implement_prompt', { reference });
     ws.sendSessionMessage(target, prompt);
-  }, [ws, openSpecChangesPath, toComposerReference, t]);
+  }, [ws, serverId, openSpecChangesPath, toComposerReference, t]);
 
   // Build the per-change Execute dropdown content. Same dispatch/set-default/
   // clear menu the global footer used to render, but the change is bound per
@@ -9707,7 +9724,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     config: P2pSavedConfig,
     options?: { awaitAck?: boolean },
   ): Promise<P2pConfigPersistResult> => {
-    if (!ws || !canSharedSessionSend) return Promise.resolve({ ok: false, error: P2P_CONFIG_ERROR.SAVE_TIMEOUT });
+    if (!ws || !canSharedSessionSend || !doesWsMatchTarget(ws, serverId)) {
+      return Promise.resolve({ ok: false, error: P2P_CONFIG_ERROR.SAVE_TIMEOUT });
+    }
     const requestId = globalThis.crypto?.randomUUID?.() ?? `p2p-config-${Date.now()}-${Math.random().toString(16).slice(2)}`;
     const awaitAck = options?.awaitAck !== false;
     if (!awaitAck) {
@@ -9729,7 +9748,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         resolvePendingP2pConfigSave(requestId, { ok: false, error: P2P_CONFIG_ERROR.SAVE_TIMEOUT });
       }
     });
-  }, [canSharedSessionSend, resolvePendingP2pConfigSave, ws]);
+  }, [canSharedSessionSend, resolvePendingP2pConfigSave, serverId, ws]);
 
   const handleP2pDropdownRoundsChange = useCallback((nextRounds: number) => {
     const cfg: P2pSavedConfig = sanitizeP2pSavedConfig({
@@ -10330,6 +10349,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       onSendFailed?.(commandId, err instanceof Error ? err.message : String(err || 'Send failed'));
       callbacks?.onHttpFailure?.(err);
     };
+    if (ws && !doesWsMatchTarget(ws, serverId)) {
+      markSendFailed(new Error('WebSocket target server mismatch'));
+      return null;
+    }
     const transport = dispatchSessionSend(ws, serverId, payload, markSendFailed, callbacks?.onHttpSuccess);
     callbacks?.onDispatched?.(transport);
     requestActiveTimelineRefreshAfterUserAction();
@@ -10356,7 +10379,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     type: 'session.edit_queued_message' | 'session.undo_queued_message' | typeof TRANSPORT_QUEUE_COMMANDS.APPEND_MESSAGES,
     payload: Record<string, unknown>,
   ) => {
-    if (!ws || !activeSession) return false;
+    if (!ws || !activeSession || !doesWsMatchTarget(ws, serverId)) return false;
     const commandId = globalThis.crypto?.randomUUID?.() ?? `cmd-${Date.now()}-${Math.random().toString(16).slice(2)}`;
     ws.send({
       type,
@@ -10365,7 +10388,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       ...payload,
     });
     return commandId;
-  }, [activeSession, ws]);
+  }, [activeSession, serverId, ws]);
 
   const getUploadSendWarning = useCallback(() => {
     const { uploads } = getComposerUploadSnapshot(composerUploadKey);

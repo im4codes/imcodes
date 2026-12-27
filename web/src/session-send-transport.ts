@@ -1,8 +1,14 @@
 import { sendSessionViaHttp } from './api.js';
 import type { WsClient } from './ws-client.js';
+import { doesWsMatchTarget } from './ws-target-guard.js';
 
 export type SessionSendClient = Pick<WsClient, 'sendSessionCommand'>
-  & Partial<Pick<WsClient, 'sendSessionCommandUrgent' | 'getExplicitAccountUserId'>>;
+  & Partial<Pick<WsClient, 'sendSessionCommandUrgent' | 'getExplicitAccountUserId' | 'targetsServer' | 'getExternalRelayOrigin'>>;
+
+export interface DispatchSessionSendOptions {
+  /** Expected external relay origin (`null` for primary relay). */
+  externalRelayOrigin?: string | null;
+}
 
 /**
  * Calls `sendSessionViaHttp` with `{ accountUserId }` only when an explicit
@@ -30,8 +36,12 @@ export function dispatchSessionSend(
   payload: Record<string, unknown>,
   onHttpFailure?: (err: unknown) => void,
   onHttpSuccess?: () => void,
+  options?: DispatchSessionSendOptions,
 ): 'ws' | 'http' {
   if (ws) {
+    if (!doesWsMatchTarget(ws, serverId, options?.externalRelayOrigin)) {
+      throw new Error('WebSocket target server mismatch');
+    }
     try {
       if (typeof ws.sendSessionCommandUrgent === 'function') {
         ws.sendSessionCommandUrgent('send', payload);

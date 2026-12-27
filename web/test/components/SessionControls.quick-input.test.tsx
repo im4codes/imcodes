@@ -857,7 +857,7 @@ describe('SessionControls quick input integration', () => {
   });
 
   it('closes an open quick phrase list when repeated attachment badges are removed', async () => {
-    sessionStorage.setItem('rcc_draft_attachments_session:deck_main', JSON.stringify([
+    sessionStorage.setItem('rcc_draft_attachments_srv-1:session:deck_main', JSON.stringify([
       { path: '/tmp/first/same.png', name: 'same.png', seq: 1, id: 'first.png', serverId: 'srv-1' },
       { path: '/tmp/second/same.png', name: 'same.png', seq: 2, id: 'second.png', serverId: 'srv-1' },
     ]));
