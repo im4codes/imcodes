@@ -29,7 +29,9 @@ export interface QuickCollabAgentsModalProps {
   hostServerId: string;
   hostSessionKey: string;
   accountScope?: string | null;
+  accountUserId?: string | null;
   relayOrigin?: string | null;
+  relayCacheScope?: string | null;
   agents: QuickCollabAgentDto[];
   loading?: boolean;
   onClose: () => void;
@@ -64,7 +66,9 @@ export function QuickCollabAgentsModal({
   hostServerId,
   hostSessionKey,
   accountScope = null,
+  accountUserId,
   relayOrigin = null,
+  relayCacheScope = null,
   agents,
   loading = false,
   onClose,
@@ -94,7 +98,7 @@ export function QuickCollabAgentsModal({
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const scopeKey = `${relayOrigin ?? ''}\0${accountScope ?? ''}\0${hostServerId}\0${hostSessionKey}`;
+  const scopeKey = `${relayCacheScope ?? relayOrigin ?? ''}\0${accountScope ?? ''}\0${accountUserId ?? ''}\0${hostServerId}\0${hostSessionKey}`;
   const scopeKeyRef = useRef(scopeKey);
   scopeKeyRef.current = scopeKey;
   const candSeqRef = useRef(0);
@@ -106,7 +110,10 @@ export function QuickCollabAgentsModal({
     if (!opts?.silent) setCandLoading(true);
     setErrorMsg(null);
     try {
-      const data = await listQuickCollabCandidates(hostServerId, hostSessionKey, { relayOrigin });
+      const data = await listQuickCollabCandidates(hostServerId, hostSessionKey, {
+        relayOrigin,
+        ...(accountUserId !== undefined ? { accountUserId } : {}),
+      });
       if (candSeqRef.current === seq && scopeKeyRef.current === reqScope) {
         setCandidates(data);
       }
@@ -119,7 +126,7 @@ export function QuickCollabAgentsModal({
         setCandLoading(false);
       }
     }
-  }, [hostServerId, hostSessionKey, relayOrigin, scopeKey]);
+  }, [hostServerId, hostSessionKey, relayOrigin, accountUserId, scopeKey]);
 
   useEffect(() => {
     if (!open) return;

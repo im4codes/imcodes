@@ -1005,11 +1005,12 @@ vi.mock('../src/components/SessionTabs.js', () => ({
 let inlineAskChatView: typeof import('../src/components/ChatView.js').ChatView | null = null;
 let inlineAskFixtureEvents: Array<Record<string, unknown>> | null = null;
 
-function InlineAskFixture({ serverId, sessionId, eventId, onAskAnswer }: {
+function InlineAskFixture({ serverId, sessionId, eventId, onAskAnswer, onCollabJump }: {
   serverId: string;
   sessionId: string;
   eventId: string;
   onAskAnswer: (toolUseId: string, answer: string, eventId?: string) => boolean | void;
+  onCollabJump?: (target: { serverId: string; sessionName?: string | null; serverName?: string | null; requireOnline?: boolean }) => void;
 }) {
   const ChatView = inlineAskChatView;
   if (!ChatView) return null;
@@ -1019,7 +1020,7 @@ function InlineAskFixture({ serverId, sessionId, eventId, onAskAnswer }: {
   }]) as never;
   return (
     <div data-testid={`inline-ask-${sessionId}`}>
-      <ChatView serverId={serverId} sessionId={sessionId} loading={false} onAskAnswer={onAskAnswer} events={events} />
+      <ChatView serverId={serverId} sessionId={sessionId} loading={false} onAskAnswer={onAskAnswer} onCollabJump={onCollabJump} events={events} />
     </div>
   );
 }
@@ -1045,6 +1046,7 @@ vi.mock('../src/components/SessionPane.js', () => ({
     onPendingTaskQuoteConsumed,
     onPreviewFile,
     onOpenLocalWebPreview,
+    onCollabJump,
     onRenameSession,
     onScrollBottomFn,
     onSettings,
@@ -1150,7 +1152,7 @@ vi.mock('../src/components/SessionPane.js', () => ({
       <button onClick={onRenameSession}>pane-rename</button>
       {onAskAnswer && (
         <>
-          <InlineAskFixture serverId={serverId} sessionId={session.name} eventId="evt-alpha-inline-a" onAskAnswer={onAskAnswer} />
+          <InlineAskFixture serverId={serverId} sessionId={session.name} eventId="evt-alpha-inline-a" onAskAnswer={onAskAnswer} onCollabJump={onCollabJump} />
           <button onClick={() => onAskAnswer('toolu_inline', 'inline answer')}>
             pane-ask-inline-{session.name}
           </button>
@@ -31912,6 +31914,122 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     } finally {
       view?.unmount();
       vi.doUnmock('../src/update-manager.js');
+    }
+  }, 20_000);
+
+  it('quick-collab capsule clicks inside real App open same-server sub-window, switch cross-server main & sub-session, and toast on known-offline server', async () => {
+    const { ChatView } = await import('../src/components/ChatView.js');
+    inlineAskChatView = ChatView;
+    const now = Date.now();
+    inlineAskFixtureEvents = [
+      {
+        eventId: 'evt-qc-nav',
+        sessionId: 'deck_alpha_brain',
+        ts: now,
+        epoch: 1,
+        seq: 1,
+        source: 'daemon',
+        confidence: 'high',
+        type: 'quick_collab.outbound',
+        payload: {
+          correlationId: 'corr-nav',
+          originServerId: 'srv-1',
+          originSessionKey: 'deck_alpha_brain',
+          displayText: 'check all targets',
+          body: 'check all targets',
+          targets: [
+            { messageId: 'm1', serverId: 'srv-1', sessionKey: 'deck_sub_w1', kind: 'sub', alias: 'LocalSub', status: 'delivered' },
+            { messageId: 'm2', serverId: 'srv-2', sessionKey: 'deck_ops_brain', kind: 'main', alias: 'RemoteMain', status: 'delivered' },
+            { messageId: 'm3', serverId: 'srv-2', sessionKey: 'deck_sub_w2', kind: 'sub', alias: 'RemoteSub', status: 'delivered' },
+            { messageId: 'm4', serverId: 'srv-off', sessionKey: 'deck_off_brain', kind: 'main', alias: 'OfflineSrv', status: 'queued' },
+          ],
+          createdAt: now,
+        },
+      },
+    ];
+
+    const subSrv1 = { id: 'w1', sessionName: 'deck_sub_w1', parentSession: 'deck_alpha_brain', label: 'LocalSub', agentType: 'codex', state: 'idle', runtimeType: 'process', closedAt: null };
+    const subSrv2 = { id: 'w2', sessionName: 'deck_sub_w2', parentSession: 'deck_ops_brain', label: 'RemoteSub', agentType: 'codex', state: 'idle', runtimeType: 'process', closedAt: null };
+    useSubSessionsState.subSessions = [subSrv1];
+    useSubSessionsState.visibleSubSessions = [subSrv1];
+    useSubSessionsState.loadedServerId = 'srv-1';
+
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path === '/api/auth/user/me') return { id: 'user-1' };
+      if (path === '/api/server') {
+        const base = serverList().servers[0];
+        return {
+          servers: [
+            { ...base, id: 'srv-1', name: 'AlphaSrv', status: 'online', lastHeartbeatAt: now },
+            { ...base, id: 'srv-2', name: 'BravoSrv', status: 'online', lastHeartbeatAt: now },
+            { ...base, id: 'srv-off', name: 'OfflineSrvBox', status: 'offline', lastHeartbeatAt: 1000 },
+          ],
+        };
+      }
+      if (path === '/api/server/srv-1/sessions') {
+        return { sessions: sessionList().sessions.map((s) => ({ ...s, runtime_type: 'transport' })) };
+      }
+      if (path === '/api/server/srv-2/sessions') {
+        return {
+          sessions: [{ name: 'deck_ops_brain', project: 'ops', role: 'brain', agentType: 'claude-code', state: 'idle', runtime_type: 'transport' }],
+        };
+      }
+      if (path === '/api/server/srv-1/sub-sessions') {
+        return { subSessions: [subSrv1] };
+      }
+      if (path === '/api/server/srv-2/sub-sessions') {
+        return { subSessions: [subSrv2] };
+      }
+      return {};
+    });
+
+    try {
+      const { App } = await importApp();
+      render(<App />);
+      await screen.findByTestId('session-pane-deck_alpha_brain');
+
+      const clickChip = async (serverId: string, sessionKey: string) => {
+        const chip = await waitFor(() => {
+          const el = document.querySelector(
+            `[data-testid="chat-quick-collab-chip"][data-quick-collab-server-id="${serverId}"][data-quick-collab-session-key="${sessionKey}"]`,
+          ) as HTMLButtonElement | null;
+          expect(el).not.toBeNull();
+          return el!;
+        });
+        fireEvent.click(chip);
+      };
+
+      // 1. Same-server sub-session capsule -> opens sub-session window w1
+      await clickChip('srv-1', 'deck_sub_w1');
+      expect(await screen.findByTestId('sub-session-window-w1')).toBeTruthy();
+
+      // 2. Known-but-offline server capsule -> shows unavailable toast, stays on srv-1
+      await clickChip('srv-off', 'deck_off_brain');
+      await waitFor(() => {
+        expect(document.body.textContent ?? '').toContain('collab.card.server_unavailable');
+      });
+      expect(localStorage.getItem('rcc_server')).toBe('srv-1');
+
+      // 3. Cross-server main session capsule -> switches server to srv-2 and activates deck_ops_brain
+      useSubSessionsState.subSessions = [subSrv2];
+      useSubSessionsState.visibleSubSessions = [subSrv2];
+      useSubSessionsState.loadedServerId = 'srv-2';
+      await clickChip('srv-2', 'deck_ops_brain');
+      await waitFor(() => {
+        expect(localStorage.getItem('rcc_server')).toBe('srv-2');
+        expect(screen.getByTestId('session-pane-deck_ops_brain').getAttribute('data-is-active')).toBe('true');
+      });
+
+      // 4. Cross-server sub-session capsule -> opens sub-session window w2 on srv-2
+      await clickChip('srv-2', 'deck_sub_w2');
+      expect(await screen.findByTestId('sub-session-window-w2')).toBeTruthy();
+    } finally {
+      inlineAskChatView = null;
+      inlineAskFixtureEvents = null;
     }
   }, 20_000);
 });

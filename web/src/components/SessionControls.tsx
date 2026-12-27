@@ -229,6 +229,7 @@ import { PREF_KEY_AUTO_DICTATE_ON_FOCUS, PREF_KEY_P2P_COMBO_CONFIRM_SKIP, p2pSes
 import { VoiceMicIcon, type VoiceMicVisualMode } from './ActionIcons.js';
 import { parseP2pSavedConfig, serializeP2pSavedConfig } from '../preferences/p2p-config-pref.js';
 import { cancelSessionViaHttp, deleteAttachment, listCloudDocsApi } from '../api.js';
+import { getPrimaryRelayOrigin } from '../multi-relay.js';
 import { dispatchSessionSend } from '../session-send-transport.js';
 import { SHARE_CANCEL_FAILED_EVENT, notifyShareCancelFailure, shareCancelFailureFromHttpError, trackShareCancelCommand } from '../share-cancel-feedback.js';
 import { ComposerAttachmentBadge } from './ComposerAttachmentBadge.js';
@@ -5863,22 +5864,30 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const r2RelayAvailable = isServerR2RelayEnabled();
   const currentRelayUserId = getFileRelayUser();
   const quickCollabExternalRelayOrigin = ws?.getExternalRelayOrigin?.() ?? null;
+  const quickCollabExplicitAccountUserId = ws?.getExplicitAccountUserId?.();
+  const quickCollabAccountScope = quickCollabExplicitAccountUserId !== undefined
+    ? (quickCollabExplicitAccountUserId ?? currentRelayUserId)
+    : currentRelayUserId;
+  const quickCollabPrimaryOrigin = getPrimaryRelayOrigin();
+  const quickCollabRelayCacheScope = quickCollabExternalRelayOrigin ?? quickCollabPrimaryOrigin;
   const quickCollabAvailable = activeSession?.agentType !== 'shell'
     && activeSession?.agentType !== 'script'
     && Boolean(serverId)
     && Boolean(activeSession?.name)
     && !quickCollabExternalRelayOrigin
-    && Boolean(currentRelayUserId);
+    && Boolean(quickCollabAccountScope);
   const quickCollabWindowKey = quickCollabAvailable
-    ? `${currentRelayUserId ?? ''}\0${quickCollabExternalRelayOrigin ?? ''}\0${serverId ?? ''}\0${activeSession?.name ?? ''}`
+    ? `${quickCollabRelayCacheScope}\0${quickCollabAccountScope ?? ''}\0${serverId ?? ''}\0${activeSession?.name ?? ''}`
     : '';
   const liveQuickCollabWindowKeyRef = useRef(quickCollabWindowKey);
   liveQuickCollabWindowKeyRef.current = quickCollabWindowKey;
   const liveDraftKeyRef = useRef(draftKey);
   liveDraftKeyRef.current = draftKey;
   const quickCollab = useQuickCollabAgents(ws, serverId, activeSession?.name, {
-    accountScope: currentRelayUserId,
+    accountScope: quickCollabAccountScope,
+    ...(quickCollabExplicitAccountUserId !== undefined ? { accountUserId: quickCollabExplicitAccountUserId } : {}),
     relayOrigin: quickCollabExternalRelayOrigin,
+    relayCacheScope: quickCollabRelayCacheScope,
     enabled: quickCollabAvailable,
   });
   useEffect(() => {
@@ -11181,7 +11190,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 alias: tgt.effectiveAlias,
               })),
             },
-            { relayOrigin: quickCollabExternalRelayOrigin },
+            {
+              relayOrigin: quickCollabExternalRelayOrigin,
+              ...(quickCollabExplicitAccountUserId !== undefined ? { accountUserId: quickCollabExplicitAccountUserId } : {}),
+            },
           ).then((res) => {
             const sameWindow = liveQuickCollabWindowKeyRef.current === sentWindowKey;
             const currentBody = divRef.current ? readComposerElementText(divRef.current).trim() : '';
@@ -11225,7 +11237,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         focusComposerForTyping({ moveCursorToEnd: true });
       }
     }
-  }, [activeSession?.name, attachments.length, buildSendPayload, clearSendWarning, draftKey, editingQueuedMessageId, focusComposerForTyping, mountedSkills.length, onSuccessToast, pendingDelegateTarget, publishComposerText, quickCollab.agents, quickCollabAvailable, quickCollabExternalRelayOrigin, quotes?.length, requestSend, serverId, showSendWarning, t, taskQuote, uploading]);
+  }, [activeSession?.name, attachments.length, buildSendPayload, clearSendWarning, draftKey, editingQueuedMessageId, focusComposerForTyping, mountedSkills.length, onSuccessToast, pendingDelegateTarget, publishComposerText, quickCollab.agents, quickCollabAvailable, quickCollabExplicitAccountUserId, quickCollabExternalRelayOrigin, quotes?.length, requestSend, serverId, showSendWarning, t, taskQuote, uploading]);
 
   const handleQuickAgentDelegationDispatch = useCallback((input: {
     sessionName: string;
@@ -21003,8 +21015,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         open={quickCollabModalOpen}
         hostServerId={serverId}
         hostSessionKey={activeSession.name}
-        accountScope={currentRelayUserId}
+        accountScope={quickCollabAccountScope}
+        {...(quickCollabExplicitAccountUserId !== undefined ? { accountUserId: quickCollabExplicitAccountUserId } : {})}
         relayOrigin={quickCollabExternalRelayOrigin}
+        relayCacheScope={quickCollabRelayCacheScope}
         agents={quickCollab.agents}
         loading={quickCollab.loading}
         onClose={() => setQuickCollabModalOpen(false)}

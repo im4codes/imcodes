@@ -11,7 +11,10 @@ import {
 import type { SessionInfo } from '../src/types.js';
 import type { TimelineEvent } from '../src/ws-client.js';
 
-const relayApiFetchMock = vi.fn();
+const { relayApiFetchMock, mockPrimaryBaseUrl } = vi.hoisted(() => ({
+  relayApiFetchMock: vi.fn(),
+  mockPrimaryBaseUrl: { value: 'https://primary-a.example' },
+}));
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
@@ -29,6 +32,7 @@ vi.mock('react-i18next', () => ({
 
 vi.mock('../src/api.js', () => ({
   apiFetch: vi.fn().mockResolvedValue({}),
+  getApiBaseUrl: () => mockPrimaryBaseUrl.value,
   deleteAttachment: vi.fn().mockResolvedValue(undefined),
   fetchSessionSupervisorDefaults: vi.fn().mockResolvedValue(null),
   fetchSupervisorDefaults: vi.fn().mockResolvedValue(null),
@@ -146,6 +150,7 @@ function deferred<T>() {
 beforeEach(() => {
   __resetQuickCollabAgentsCacheForTests();
   relayApiFetchMock.mockReset();
+  mockPrimaryBaseUrl.value = 'https://primary-a.example';
   setFileRelayUser('user-a');
 });
 
@@ -395,6 +400,7 @@ describe('Quick-Collab Phase 2 entry-level causal tests', () => {
     expect(relayApiFetchMock).toHaveBeenCalledWith(
       'https://relay-b.example',
       expect.stringContaining(`${QUICK_COLLAB_API_PATH}/agents?`),
+      expect.any(Object),
     );
 
     // Invalid relay origin fails closed (makes zero new requests)
@@ -419,6 +425,94 @@ describe('Quick-Collab Phase 2 entry-level causal tests', () => {
     expect(extView.queryByTestId('quick-collab-trigger-desktop')).toBeNull();
     expect(extView.queryByTestId('quick-collab-trigger-mobile')).toBeNull();
     expect(relayApiFetchMock).not.toHaveBeenCalled();
+  });
+
+  it('isolates real SessionControls across switchable primary relays and forwards explicit WsClient accountUserId', async () => {
+    const aPrimaryA = makeAgent({ id: 'qca_pa', effectiveAlias: 'PrimaryABot' });
+    const aPrimaryB = makeAgent({ id: 'qca_pb', effectiveAlias: 'PrimaryBBot' });
+    const aCompanion = makeAgent({ id: 'qca_comp', effectiveAlias: 'CompanionBot' });
+
+    relayApiFetchMock.mockImplementation(async (_origin: unknown, path: string, init?: { accountUserId?: string | null }) => {
+      if (path.startsWith(`${QUICK_COLLAB_API_PATH}/send?`)) {
+        return {
+          correlationId: 'corr-scope',
+          results: [{
+            serverId: 'srv-2',
+            sessionKey: 'deck_api_brain',
+            kind: 'main',
+            alias: 'CompanionBot',
+            messageId: 'msg-scope',
+            status: QUICK_COLLAB_SEND_STATUS.DELIVERED,
+          }],
+        };
+      }
+      if (init?.accountUserId === 'companion-1') return { agents: [aCompanion] };
+      if (mockPrimaryBaseUrl.value === 'https://primary-b.example') return { agents: [aPrimaryB] };
+      return { agents: [aPrimaryA] };
+    });
+
+    const primaryWs = { ...makeWs(null), getExplicitAccountUserId: () => undefined as string | null | undefined };
+    const view = render(
+      <SessionControls
+        ws={primaryWs as any}
+        activeSession={makeSession('deck_app_brain')}
+        connected
+        serverId="srv-host"
+        quickData={quickData as any}
+      />,
+    );
+    await waitFor(() => expect(view.getByTestId('quick-collab-badge-count').textContent).toBe('1'));
+    const callsOnPrimaryA = relayApiFetchMock.mock.calls.filter((c) => String(c[1]).includes('/agents?')).length;
+    expect(callsOnPrimaryA).toBe(1);
+
+    // Switching primary relay URL with identical userId/serverId/sessionKey MUST refetch (never reuse __primary__ cache)
+    mockPrimaryBaseUrl.value = 'https://primary-b.example';
+    view.rerender(
+      <SessionControls
+        ws={{ ...primaryWs }}
+        activeSession={makeSession('deck_app_brain')}
+        connected
+        serverId="srv-host"
+        quickData={quickData as any}
+      />,
+    );
+    await waitFor(() => {
+      const calls = relayApiFetchMock.mock.calls.filter((c) => String(c[1]).includes('/agents?'));
+      expect(calls.length).toBeGreaterThanOrEqual(2);
+    });
+
+    // Explicit companion accountUserId on WsClient MUST forward accountUserId on both list and send
+    const companionWs = { ...makeWs(null), getExplicitAccountUserId: () => 'companion-1' };
+    relayApiFetchMock.mockClear();
+    view.rerender(
+      <SessionControls
+        ws={companionWs as any}
+        activeSession={makeSession('deck_app_brain')}
+        connected
+        serverId="srv-host"
+        quickData={quickData as any}
+      />,
+    );
+    await waitFor(() => {
+      expect(relayApiFetchMock).toHaveBeenCalledWith(
+        null,
+        expect.stringContaining(`${QUICK_COLLAB_API_PATH}/agents?`),
+        expect.objectContaining({ accountUserId: 'companion-1' }),
+      );
+    });
+
+    const input = view.container.querySelector('.controls-input[contenteditable="true"]') as HTMLDivElement;
+    input.textContent = '@CompanionBot ping';
+    fireEvent.input(input);
+    fireEvent.keyDown(input, { key: 'Enter' });
+
+    await waitFor(() => {
+      expect(relayApiFetchMock).toHaveBeenCalledWith(
+        null,
+        `${QUICK_COLLAB_API_PATH}/send?serverId=srv-host`,
+        expect.objectContaining({ method: 'POST', accountUserId: 'companion-1' }),
+      );
+    });
   });
 
   it('notifies unavailable when clicking a quick-collab capsule targeting a known-but-offline server, while preserving legacy jumps and aggregate navigation', () => {

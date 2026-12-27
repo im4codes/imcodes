@@ -213,6 +213,13 @@ function safeGetPrimaryBaseUrl(): string {
   }
 }
 
+/** Normalized origin of the currently configured primary relay (empty string when unavailable). */
+export function getPrimaryRelayOrigin(): string {
+  const raw = safeGetPrimaryBaseUrl().trim();
+  if (!raw) return '';
+  return normalizeRelayOrigin(raw) ?? raw;
+}
+
 function normalizeExtraHeaders(headers: HeadersInit | undefined): Record<string, string> {
   const out: Record<string, string> = {};
   if (!headers) return out;

@@ -14,6 +14,18 @@ import { relayApiFetch } from '../multi-relay.js';
 export interface QuickCollabRequestOptions {
   /** External relay origin owning this window; omitted/null routes to the primary relay. */
   relayOrigin?: string | null;
+  /** Explicit account scope for companion/annotated windows on the primary relay. */
+  accountUserId?: string | null;
+}
+
+function buildRequestInit(
+  base: RequestInit | undefined,
+  opts: QuickCollabRequestOptions | undefined,
+): RequestInit & { accountUserId?: string | null } {
+  return {
+    ...(base ?? {}),
+    ...(opts?.accountUserId !== undefined ? { accountUserId: opts.accountUserId } : {}),
+  };
 }
 
 export interface AddQuickCollabAgentInput {
@@ -46,6 +58,7 @@ export async function listQuickCollabAgents(
   const res = await relayApiFetch<{ agents?: QuickCollabAgentDto[] }>(
     opts?.relayOrigin,
     `${QUICK_COLLAB_API_PATH}/agents?${params.toString()}`,
+    buildRequestInit(undefined, opts),
   );
   return Array.isArray(res?.agents) ? res.agents : [];
 }
@@ -59,6 +72,7 @@ export async function listQuickCollabCandidates(
   const res = await relayApiFetch<Partial<QuickCollabCandidatesResponse>>(
     opts?.relayOrigin,
     `${QUICK_COLLAB_API_PATH}/candidates?${params.toString()}`,
+    buildRequestInit(undefined, opts),
   );
   return {
     currentSubs: Array.isArray(res?.currentSubs) ? res.currentSubs : [],
@@ -74,11 +88,11 @@ export async function addQuickCollabAgent(
   return relayApiFetch<{ agent: QuickCollabAgentDto; duplicated?: boolean; count?: number }>(
     opts?.relayOrigin,
     `${QUICK_COLLAB_API_PATH}/agents`,
-    {
+    buildRequestInit({
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(input),
-    },
+    }, opts),
   );
 }
 
@@ -90,11 +104,11 @@ export async function updateQuickCollabAgent(
   return relayApiFetch<{ agent: QuickCollabAgentDto }>(
     opts?.relayOrigin,
     `${QUICK_COLLAB_API_PATH}/agents/${encodeURIComponent(id)}`,
-    {
+    buildRequestInit({
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(patch),
-    },
+    }, opts),
   );
 }
 
@@ -105,7 +119,7 @@ export async function removeQuickCollabAgent(
   return relayApiFetch<{ ok: boolean; id: string }>(
     opts?.relayOrigin,
     `${QUICK_COLLAB_API_PATH}/agents/${encodeURIComponent(id)}`,
-    { method: 'DELETE' },
+    buildRequestInit({ method: 'DELETE' }, opts),
   );
 }
 
@@ -121,10 +135,10 @@ export async function sendQuickCollabMessage(
   return relayApiFetch<QuickCollabSendResponse>(
     opts?.relayOrigin,
     `${QUICK_COLLAB_API_PATH}/send?${params.toString()}`,
-    {
+    buildRequestInit({
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(input),
-    },
+    }, opts),
   );
 }
