@@ -541,11 +541,12 @@ export function handleQuickCollabTimelineEvent(
 async function claimThreadedDeliveryBeforeDispatch(
   messageId: string,
   threadId: string,
+  claimToken: string,
   deps?: QuickCollabDaemonDeps,
-): Promise<'claimed' | 'closed' | 'skip_no_cred' | 'error'> {
+): Promise<{ state: 'claimed'; claimToken: string } | { state: 'closed' | 'busy' | 'skip_no_cred' | 'error' }> {
   const loadCred = deps?.loadCredential ?? loadDaemonCredential;
   const cred = await loadCred();
-  if (!cred?.serverUrl || !cred?.serverId || !cred?.token) return 'skip_no_cred';
+  if (!cred?.serverUrl || !cred?.serverId || !cred?.token) return { state: 'skip_no_cred' };
   const fetchFn = deps?.fetchImpl ?? fetch;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), DEFAULT_HTTP_TIMEOUT_MS);
@@ -557,22 +558,31 @@ async function claimThreadedDeliveryBeforeDispatch(
     const res = await fetchFn(`${cred.serverUrl.replace(/\/+$/, '')}${QUICK_COLLAB_API_PATH}/ack`, {
       method: 'POST',
       headers,
-      body: JSON.stringify({ messageId, mode: 'claim' }),
+      body: JSON.stringify({ messageId, mode: 'claim', claimToken }),
       signal: controller.signal,
     });
-    if (!res.ok) return 'error';
+    if (!res.ok) return { state: 'error' };
     const json = (await res.json().catch(() => ({}))) as {
       accepted?: boolean;
       closedIds?: string[];
+      busyIds?: string[];
+      claimTokens?: Record<string, string>;
     };
-    if (json.accepted === false || (Array.isArray(json.closedIds) && json.closedIds.includes(messageId))) {
+    if (Array.isArray(json.closedIds) && json.closedIds.includes(messageId)) {
       rememberClosedThread(threadId);
-      return 'closed';
+      return { state: 'closed' };
     }
-    return 'claimed';
+    if (Array.isArray(json.busyIds) && json.busyIds.includes(messageId)) {
+      return { state: 'busy' };
+    }
+    if (json.accepted === false) {
+      rememberClosedThread(threadId);
+      return { state: 'closed' };
+    }
+    return { state: 'claimed', claimToken: json.claimTokens?.[messageId] ?? claimToken };
   } catch (err) {
     logger.debug({ err, messageId, threadId }, 'Quick-collab atomic thread claim failed');
-    return 'error';
+    return { state: 'error' };
   } finally {
     clearTimeout(timer);
   }
@@ -612,19 +622,31 @@ export async function deliverQuickCollabPayload(
     return 'target_not_found';
   }
 
-  let claimedOnServer = false;
+  let claimToken: string | null = null;
   if (payload.threadId) {
     inFlightDeliveries.add(payload.messageId);
-    const claimResult = await claimThreadedDeliveryBeforeDispatch(payload.messageId, payload.threadId, deps);
-    if (claimResult === 'closed') {
+    const requestedToken = `qcl_${createSendDispatchId()}`;
+    const claimResult = await claimThreadedDeliveryBeforeDispatch(
+      payload.messageId,
+      payload.threadId,
+      requestedToken,
+      deps,
+    );
+    if (claimResult.state === 'closed') {
       inFlightDeliveries.delete(payload.messageId);
       return 'thread_closed';
     }
-    if (claimResult === 'error') {
+    if (claimResult.state === 'busy') {
+      inFlightDeliveries.delete(payload.messageId);
+      return 'in_flight';
+    }
+    if (claimResult.state === 'error') {
       inFlightDeliveries.delete(payload.messageId);
       return 'failed';
     }
-    claimedOnServer = claimResult === 'claimed';
+    if (claimResult.state === 'claimed') {
+      claimToken = claimResult.claimToken;
+    }
   }
 
   const isSelfHostWakeup = Boolean(
@@ -689,8 +711,8 @@ export async function deliverQuickCollabPayload(
     if (!isSelfHostWakeup) {
       cancelWaitingQuickCollabMirror(dispatchMessageId, target.name, true);
     }
-    if (claimedOnServer) {
-      void postDaemonQuickCollabJson('/ack', { messageId: payload.messageId, mode: 'release' }, deps);
+    if (claimToken) {
+      void postDaemonQuickCollabJson('/ack', { messageId: payload.messageId, claimToken, mode: 'release' }, deps);
     }
     logger.warn({ err, messageId: payload.messageId }, 'Quick-collab dispatch into target session failed');
     return 'failed';
@@ -701,8 +723,8 @@ export async function deliverQuickCollabPayload(
     if (!isSelfHostWakeup) {
       cancelWaitingQuickCollabMirror(dispatchMessageId, target.name, true);
     }
-    if (claimedOnServer) {
-      void postDaemonQuickCollabJson('/ack', { messageId: payload.messageId, mode: 'release' }, deps);
+    if (claimToken) {
+      void postDaemonQuickCollabJson('/ack', { messageId: payload.messageId, claimToken, mode: 'release' }, deps);
     }
     logger.warn(
       { messageId: payload.messageId, targetSessionKey: target.name, dispatchResult },
@@ -712,9 +734,11 @@ export async function deliverQuickCollabPayload(
   }
 
   seenDeliveries.set(payload.messageId, payload.expiresAt);
-  if (!claimedOnServer) {
-    void postDaemonQuickCollabJson('/ack', { messageId: payload.messageId }, deps);
-  }
+  void postDaemonQuickCollabJson(
+    '/ack',
+    claimToken ? { messageId: payload.messageId, claimToken } : { messageId: payload.messageId },
+    deps,
+  );
   return 'delivered';
 }
 

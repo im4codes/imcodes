@@ -35,6 +35,12 @@ ALTER TABLE quick_collab_messages
 ALTER TABLE quick_collab_messages
   ADD COLUMN IF NOT EXISTS fan_in_flushed_at BIGINT;
 
+ALTER TABLE quick_collab_messages
+  ADD COLUMN IF NOT EXISTS claim_token TEXT;
+
+ALTER TABLE quick_collab_messages
+  ADD COLUMN IF NOT EXISTS claim_expires_at BIGINT;
+
 CREATE INDEX IF NOT EXISTS idx_quick_collab_messages_thread
   ON quick_collab_messages (thread_id, batch_id, created_at);
 

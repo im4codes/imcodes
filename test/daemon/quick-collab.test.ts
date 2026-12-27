@@ -1278,5 +1278,119 @@ describe('Quick-Collab daemon runtime & MCP tools', () => {
     expect(outcomeB).toBe('thread_closed');
     expect(ackBodies.length).toBe(ackCountBefore);
     expect(dispatchSpy).not.toHaveBeenCalled();
+
+    // Case C: Successful claim -> dispatch -> final /ack carrying the exact same claimToken
+    const okBodies: Array<Record<string, unknown>> = [];
+    const okDeps = {
+      ...deps,
+      fetchImpl: (async (_url: string | URL | Request, init?: RequestInit) => {
+        const body = init?.body ? JSON.parse(String(init.body)) : {};
+        okBodies.push(body);
+        if (body.mode === 'claim') {
+          return new Response(JSON.stringify({
+            ok: true,
+            accepted: true,
+            claimedIds: [body.messageId],
+            closedIds: [],
+            busyIds: [],
+            claimTokens: { [body.messageId]: body.claimToken },
+          }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ ok: true, count: 1 }), { status: 200 });
+      }) as typeof fetch,
+    };
+    const outcomeC = await deliverQuickCollabPayload({
+      messageId: 'qcm_race_3',
+      correlationId: 'qcc_race_3',
+      threadId: 'qct_race_3',
+      originServerId: 'srv-1',
+      originServerName: 'mini',
+      originSessionKey: 'deck_cd_brain',
+      originAlias: 'mini:cd',
+      targetServerId: 'srv-2',
+      targetSessionKey: 'deck_sub_race',
+      targetKind: 'sub',
+      targetAlias: 'race',
+      body: 'run with lease',
+      hopCount: 1,
+      expiresAt: 100_000,
+      createdAt: 10_000,
+    }, okDeps);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(outcomeC).toBe('delivered');
+    expect(okBodies).toHaveLength(2);
+    expect(okBodies[0]).toMatchObject({ messageId: 'qcm_race_3', mode: 'claim' });
+    expect(typeof okBodies[0]!.claimToken).toBe('string');
+    expect(okBodies[1]).toEqual({ messageId: 'qcm_race_3', claimToken: okBodies[0]!.claimToken });
+
+    // Case D: Dropped claim response -> fails cleanly without marking seen or dispatching
+    const dropDeps = {
+      ...deps,
+      fetchImpl: (async () => {
+        throw new Error('connection reset after server commit');
+      }) as typeof fetch,
+    };
+    const dispatchBeforeDrop = dispatchSpy.mock.calls.length;
+    const outcomeD = await deliverQuickCollabPayload({
+      messageId: 'qcm_race_4',
+      correlationId: 'qcc_race_4',
+      threadId: 'qct_race_4',
+      originServerId: 'srv-1',
+      originServerName: 'mini',
+      originSessionKey: 'deck_cd_brain',
+      originAlias: 'mini:cd',
+      targetServerId: 'srv-2',
+      targetSessionKey: 'deck_sub_race',
+      targetKind: 'sub',
+      targetAlias: 'race',
+      body: 'dropped claim',
+      hopCount: 1,
+      expiresAt: 100_000,
+      createdAt: 10_000,
+    }, dropDeps);
+    expect(outcomeD).toBe('failed');
+    expect(dispatchSpy.mock.calls.length).toBe(dispatchBeforeDrop);
+
+    // Case E: Runtime rejects after claim -> daemon sends mode='release' with the exact claimToken
+    const relBodies: Array<Record<string, unknown>> = [];
+    const relDeps = {
+      ...okDeps,
+      dispatchMessage: async () => 'capacity_exhausted' as const,
+      fetchImpl: (async (_url: string | URL | Request, init?: RequestInit) => {
+        const body = init?.body ? JSON.parse(String(init.body)) : {};
+        relBodies.push(body);
+        if (body.mode === 'claim') {
+          return new Response(JSON.stringify({
+            ok: true,
+            accepted: true,
+            claimedIds: [body.messageId],
+            closedIds: [],
+            claimTokens: { [body.messageId]: body.claimToken },
+          }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }) as typeof fetch,
+    };
+    const outcomeE = await deliverQuickCollabPayload({
+      messageId: 'qcm_race_5',
+      correlationId: 'qcc_race_5',
+      threadId: 'qct_race_5',
+      originServerId: 'srv-1',
+      originServerName: 'mini',
+      originSessionKey: 'deck_cd_brain',
+      originAlias: 'mini:cd',
+      targetServerId: 'srv-2',
+      targetSessionKey: 'deck_sub_race',
+      targetKind: 'sub',
+      targetAlias: 'race',
+      body: 'release me',
+      hopCount: 1,
+      expiresAt: 100_000,
+      createdAt: 10_000,
+    }, relDeps);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(outcomeE).toBe('failed');
+    expect(relBodies).toHaveLength(2);
+    expect(relBodies[1]).toEqual({ messageId: 'qcm_race_5', mode: 'release', claimToken: relBodies[0]!.claimToken });
   });
 });
