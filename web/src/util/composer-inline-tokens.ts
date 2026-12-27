@@ -12,7 +12,10 @@
  * - Pure DOM creation (`createElement` / `createElementNS` / `textContent`):
  *   zero `innerHTML` usage with any string, eliminating XSS injection.
  * - Composer capsules contain ONLY icon + label (no copy/quote/bookmark/terminal/delete buttons).
- * - No zero-width space (`\u200B`) sentinels are ever inserted into text nodes.
+ * - When a capsule edge has no adjacent non-empty editable text node, a single
+ *   DOM-only zero-width caret anchor (`\u200B`) is placed there so iOS WebKit
+ *   exposes a valid caret rect next to `contenteditable="false"`. It is stripped
+ *   at every read/offset/sync/copy/cut boundary and never appears in plain text.
  */
 import {
   mayContainInlineReferenceToken,
@@ -24,6 +27,106 @@ import {
 export const COMPOSER_TOKEN_RAW_ATTR = 'data-composer-token-raw';
 export const COMPOSER_TOKEN_KIND_ATTR = 'data-composer-token-kind';
 export const COMPOSER_TOKEN_CHIP_CLASS = 'composer-token-chip';
+export const COMPOSER_CARET_ANCHOR = '\u200B';
+const COMPOSER_CARET_ANCHOR_RE = /\u200B/g;
+
+/** Strip DOM-only zero-width caret anchors so callers always see clean logical text. */
+export function stripComposerCaretAnchors(text: string): string {
+  return text.indexOf(COMPOSER_CARET_ANCHOR) === -1
+    ? text
+    : text.replace(COMPOSER_CARET_ANCHOR_RE, '');
+}
+
+/**
+ * Convert a logical offset (ignoring `\u200B` caret anchors) inside a DOM Text node's
+ * raw `data` string into its exact DOM UTF-16 offset.
+ */
+export function logicalOffsetToDomTextOffset(raw: string, logicalOffset: number): number {
+  if (raw.indexOf(COMPOSER_CARET_ANCHOR) === -1) {
+    return Math.max(0, Math.min(logicalOffset, raw.length));
+  }
+  const target = Math.max(0, logicalOffset);
+  let seen = 0;
+  let i = 0;
+  while (i < raw.length && raw[i] === COMPOSER_CARET_ANCHOR) {
+    i += 1;
+  }
+  if (target === 0) return i;
+  while (i < raw.length) {
+    if (raw[i] === COMPOSER_CARET_ANCHOR) {
+      i += 1;
+      continue;
+    }
+    seen += 1;
+    i += 1;
+    if (seen >= target) {
+      return i;
+    }
+  }
+  return raw.length;
+}
+
+/**
+ * Ensure every atomic composer token chip inside `root` has a non-empty editable
+ * `Text` node on both sides (inserting a DOM-only `\u200B` caret anchor where missing)
+ * so iOS WebKit always computes a valid caret rect next to `contenteditable="false"`.
+ * Returns `true` if any anchor node was inserted.
+ */
+export function ensureComposerTokenCaretAnchors(root: HTMLElement): boolean {
+  const doc = root.ownerDocument ?? document;
+  const chips = root.querySelectorAll(`[${COMPOSER_TOKEN_RAW_ATTR}]`);
+  let inserted = false;
+  for (let i = 0; i < chips.length; i += 1) {
+    const chip = chips[i]!;
+    const parent = chip.parentNode;
+    if (!parent) continue;
+    const prev = chip.previousSibling;
+    if (!prev || prev.nodeType !== 3 || (prev.textContent ?? '').length === 0) {
+      parent.insertBefore(doc.createTextNode(COMPOSER_CARET_ANCHOR), chip);
+      inserted = true;
+    }
+    const next = chip.nextSibling;
+    if (!next || next.nodeType !== 3 || (next.textContent ?? '').length === 0) {
+      parent.insertBefore(doc.createTextNode(COMPOSER_CARET_ANCHOR), next);
+      inserted = true;
+    }
+  }
+  return inserted;
+}
+
+/**
+ * Return the adjacent non-empty `Text` node on `side` of an atomic chip, or `null`
+ * if none exists. Maps pure `\u200B` anchor nodes to the edge beside the chip and
+ * real text nodes to their logical boundary (`prev.end` / `next.start`).
+ */
+export function resolveAdjacentTokenTextPoint(
+  chip: Node,
+  side: 'before' | 'after',
+): { node: Text; offset: number } | null {
+  if (side === 'before') {
+    const prev = chip.previousSibling;
+    if (prev && prev.nodeType === 3 && (prev.textContent ?? '').length > 0) {
+      const textNode = prev as Text;
+      const clean = stripComposerCaretAnchors(textNode.data);
+      if (clean.length === 0) {
+        const afterPrevChip = isComposerTokenElement(textNode.previousSibling);
+        return { node: textNode, offset: afterPrevChip ? textNode.data.length : 0 };
+      }
+      return { node: textNode, offset: logicalOffsetToDomTextOffset(textNode.data, clean.length) };
+    }
+    return null;
+  }
+  const next = chip.nextSibling;
+  if (next && next.nodeType === 3 && (next.textContent ?? '').length > 0) {
+    const textNode = next as Text;
+    const clean = stripComposerCaretAnchors(textNode.data);
+    if (clean.length === 0) {
+      return { node: textNode, offset: textNode.data.length };
+    }
+    return { node: textNode, offset: logicalOffsetToDomTextOffset(textNode.data, 0) };
+  }
+  return null;
+}
 
 export type ComposerMachinePresence = 'online' | 'offline' | 'unknown';
 
@@ -345,11 +448,20 @@ export function renderTextIntoComposerElement(
     root.removeChild(root.firstChild);
   }
   const frag = doc.createDocumentFragment();
-  for (const seg of segments) {
+  for (let i = 0; i < segments.length; i += 1) {
+    const seg = segments[i]!;
     if (seg.type === 'token') {
+      const prevSeg = segments[i - 1];
+      if (!prevSeg || prevSeg.type === 'token' || !prevSeg.raw) {
+        frag.appendChild(doc.createTextNode(COMPOSER_CARET_ANCHOR));
+      }
       frag.appendChild(createComposerTokenElement(doc, seg, {
         machinePresence: resolvePresenceForToken(seg, options),
       }));
+      const nextSeg = segments[i + 1];
+      if (!nextSeg || (nextSeg.type !== 'token' && !nextSeg.raw)) {
+        frag.appendChild(doc.createTextNode(COMPOSER_CARET_ANCHOR));
+      }
     } else if (seg.raw) {
       frag.appendChild(doc.createTextNode(seg.raw));
     }
@@ -367,8 +479,9 @@ export function needsComposerTokenDomSync(
   rawText: string,
   options?: ComposerTokenRenderOptions,
 ): boolean {
-  const expectedTokens = mayContainInlineReferenceToken(rawText)
-    ? splitInlineReferenceTokens(rawText).filter((seg): seg is InlineReferenceTokenSegment => seg.type === 'token')
+  const cleanRawText = stripComposerCaretAnchors(rawText);
+  const expectedTokens = mayContainInlineReferenceToken(cleanRawText)
+    ? splitInlineReferenceTokens(cleanRawText).filter((seg): seg is InlineReferenceTokenSegment => seg.type === 'token')
     : [];
   const domChips = Array.from(root.querySelectorAll(`[${COMPOSER_TOKEN_RAW_ATTR}]`)) as HTMLElement[];
 
@@ -410,7 +523,7 @@ export function needsComposerTokenDomSync(
   const walk = (node: Node): void => {
     if (mismatch) return;
     if (node.nodeType === 3 /* Node.TEXT_NODE */) {
-      const value = node.textContent ?? '';
+      const value = stripComposerCaretAnchors(node.textContent ?? '');
       if (pendingBlockBreak && value.length > 0) {
         offset += 1;
         pendingBlockBreak = false;
@@ -449,7 +562,7 @@ export function needsComposerTokenDomSync(
       let nextSibling: Node | null = el.nextSibling;
       let hasFollowing = false;
       while (nextSibling) {
-        if ((nextSibling.textContent ?? '').length > 0 || isComposerTokenElement(nextSibling) || (nextSibling.nodeType === 1 && (nextSibling as HTMLElement).tagName === 'BR')) {
+        if (stripComposerCaretAnchors(nextSibling.textContent ?? '').length > 0 || isComposerTokenElement(nextSibling) || (nextSibling.nodeType === 1 && (nextSibling as HTMLElement).tagName === 'BR')) {
           hasFollowing = true;
           break;
         }

@@ -18245,9 +18245,7 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
   margin: 0;
 }
 .controls-input .composer-token-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
+  display: inline-block;
   max-width: min(260px, 75%);
   padding: 1px 6px;
   margin: 0 2px;
@@ -18259,12 +18257,14 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
   overflow: hidden;
   text-overflow: ellipsis;
   cursor: default;
-  user-select: all;
-  -webkit-user-select: all;
+  user-select: none;
+  -webkit-user-select: none;
   transition: none;
 }
 .controls-input .composer-token-chip > svg {
-  flex-shrink: 0;
+  display: inline-block;
+  vertical-align: -2px;
+  margin-right: 4px;
   width: 12px;
   height: 12px;
 }
@@ -18273,7 +18273,9 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
 .controls-input .composer-token-chip .chat-server-ref-chip-label,
 .controls-input .composer-token-chip .chat-skill-chip-label,
 .controls-input .composer-token-chip .chat-alias-ref-chip-label {
-  min-width: 0;
+  display: inline-block;
+  vertical-align: bottom;
+  max-width: calc(100% - 16px);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

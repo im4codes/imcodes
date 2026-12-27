@@ -191,7 +191,7 @@ describe('SessionControls composer inline reference capsules (real Chromium)', (
       await page.evaluate((text) => (window as unknown as { __prefill: (t: string) => void }).__prefill(text), allFive);
       await page.waitForFunction(() => document.querySelectorAll('.controls-input .composer-token-chip').length === 5);
 
-      // Verify dark & light theme rendering, zero buttons, no overflow beyond composer width
+      // Verify dark & light theme rendering, inline-block + user-select: none, zero buttons, no overflow beyond composer width
       for (const theme of ['dark', 'light'] as const) {
         await page.evaluate((t) => {
           if (t === 'light') document.documentElement.setAttribute('data-theme', 'light');
@@ -208,12 +208,16 @@ describe('SessionControls composer inline reference capsules (real Chromium)', (
             composerWidth: elRect.width,
             cloudDocBg: getComputedStyle(chips[0]!).backgroundColor,
             aliasBg: getComputedStyle(chips[4]!).backgroundColor,
+            aliasDisplay: getComputedStyle(chips[4]!).display,
+            aliasUserSelect: getComputedStyle(chips[4]!).userSelect,
             textContent: el.textContent ?? '',
           };
         });
         expect(layout.chipCount).toBe(5);
         expect(layout.buttonCount).toBe(0);
         expect(layout.maxChipWidth).toBeLessThanOrEqual(layout.composerWidth);
+        expect(layout.aliasDisplay).toBe('inline-block');
+        expect(layout.aliasUserSelect).toBe('none');
         expect(layout.textContent).not.toContain('SUPER_SECRET_VALUE');
         expect(layout.cloudDocBg).not.toBe('rgba(0, 0, 0, 0)');
         expect(layout.aliasBg).not.toBe('rgba(0, 0, 0, 0)');
@@ -222,7 +226,7 @@ describe('SessionControls composer inline reference capsules (real Chromium)', (
         }
       }
 
-      // 2. Real ArrowLeft / ArrowRight navigation jumps cleanly across chip boundary
+      // 2. Real ArrowLeft / ArrowRight navigation jumps cleanly across chip boundary into an editable Text node (never element boundary)
       await page.evaluate(() => {
         const el = document.querySelector('.controls-input') as HTMLElement;
         el.focus();
@@ -240,7 +244,14 @@ describe('SessionControls composer inline reference capsules (real Chromium)', (
         const sel = window.getSelection()!;
         const r = sel.getRangeAt(0);
         const chips = el.querySelectorAll('.composer-token-chip');
-        return r.collapsed && r.startContainer === el && el.childNodes[r.startOffset] === chips[4];
+        const rects = r.getClientRects();
+        const chipRect = chips[4]!.getBoundingClientRect();
+        return r.collapsed
+          && r.startContainer.nodeType === Node.TEXT_NODE
+          && r.startContainer.nextSibling === chips[4]
+          && rects.length > 0
+          && rects[0]!.height > 10
+          && rects[0]!.left <= chipRect.left + 1;
       });
       expect(caretBeforeAlias).toBe(true);
       await page.keyboard.press('ArrowRight');
@@ -248,9 +259,18 @@ describe('SessionControls composer inline reference capsules (real Chromium)', (
         const el = document.querySelector('.controls-input') as HTMLElement;
         const sel = window.getSelection()!;
         const r = sel.getRangeAt(0);
-        return r.collapsed && r.startContainer === el && r.startOffset === el.childNodes.length;
+        const chips = el.querySelectorAll('.composer-token-chip');
+        const rects = r.getClientRects();
+        const chipRect = chips[4]!.getBoundingClientRect();
+        return r.collapsed
+          && r.startContainer.nodeType === Node.TEXT_NODE
+          && r.startContainer.previousSibling === chips[4]
+          && rects.length > 0
+          && rects[0]!.height > 10
+          && rects[0]!.left >= chipRect.right - 1;
       });
       expect(caretAfterAlias).toBe(true);
+      expect(await page.evaluate(() => (window as unknown as { __readComposer: () => string }).__readComposer())).not.toContain('\u200B');
 
       // 3. Real Backspace deletes all 5 adjacent chips atomically one by one
       for (let expectedRemaining = 4; expectedRemaining >= 0; expectedRemaining -= 1) {
