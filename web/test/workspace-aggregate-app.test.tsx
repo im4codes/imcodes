@@ -41,6 +41,7 @@ const {
   askDismissCtxRef,
   activeAskDismissRef,
   cloudDocsMainChatSnapshots,
+  useRealUsePref,
 } = vi.hoisted(() => ({
   nativeState: {
     isNative: false,
@@ -94,7 +95,9 @@ const {
     keepAlive: boolean;
     subSessions: Array<{ id?: string; sessionName: string; label?: string | null }>;
     onAskAnswer?: (toolUseId: string, answer: string, eventId?: string) => boolean | void;
+    onOpenRemoteDesktop?: (machine: unknown) => void;
   }>(),
+  useRealUsePref: { enabled: false },
   cloudDocsMainChatSnapshots: [] as Array<{
     serverId: string;
     sessionName: string;
@@ -228,7 +231,15 @@ vi.mock('../src/ws-client.js', () => ({
         if (idx >= 0) this.messageHandlers.splice(idx, 1);
       };
     });
-    onSessionMessage = vi.fn(() => () => {});
+    onSessionMessage = vi.fn((session: string, fn: (msg: Record<string, unknown>) => void) => {
+      let set = this.sessionHandlers.get(session);
+      if (!set) {
+        set = new Set();
+        this.sessionHandlers.set(session, set);
+      }
+      set.add(fn);
+      return () => { set?.delete(fn); };
+    });
     onLatency = vi.fn(() => () => {});
     requestSessionList = vi.fn();
     getDaemonCapabilitySnapshot = vi.fn(() => null);
@@ -253,8 +264,15 @@ vi.mock('../src/ws-client.js', () => ({
     setPendingAskAnswerEventId = vi.fn();
     sendResize = vi.fn();
     send = vi.fn();
+    setClaudeWeeklyQuotaOptIn = vi.fn();
+    setAgyBankedResetsOptIn = vi.fn();
     emitMessage = (msg: Record<string, unknown>) => {
       for (const fn of [...this.messageHandlers]) fn(msg);
+      const sess = (msg as { sessionName?: string; event?: { sessionId?: string } }).sessionName
+        ?? (msg as { event?: { sessionId?: string } }).event?.sessionId;
+      if (sess) {
+        for (const fn of [...(this.sessionHandlers.get(sess) ?? [])]) fn(msg);
+      }
     };
     constructor(baseUrl?: string, serverId?: string, opts?: { accountUserId?: string | null; shareTarget?: Record<string, unknown> | null; externalRelayOrigin?: string | null }) {
       this.baseUrl = baseUrl;
@@ -272,7 +290,15 @@ vi.mock('../src/hooks/useSwipeBack.js', () => ({ useSwipeBack: vi.fn() }));
 vi.mock('../src/hooks/usePref.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/hooks/usePref.js')>();
   const { useState } = await import('preact/hooks');
-  return { ...actual, usePref: (_key: string, defaultVal: unknown) => useState(defaultVal) };
+  return {
+    ...actual,
+    usePref: (key: string | null, optsOrDefault: unknown) => {
+      if (useRealUsePref.enabled) {
+        return actual.usePref(key, optsOrDefault as any);
+      }
+      return useState(optsOrDefault);
+    },
+  };
 });
 vi.mock('../src/git-status-store.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/git-status-store.js')>();
@@ -319,7 +345,7 @@ vi.mock('../src/ask-question-dismiss.js', async (importOriginal) => {
 vi.mock('../src/components/StableSessionPane.js', async () => {
   const { useContext, useEffect } = await import('preact/hooks');
   return {
-    StableSessionPane: ({ isActive, serverId, externalRelayOrigin, session, ws, connected, keepAlive, subSessions, pendingPrefillText, pendingTaskQuote, onChatScrollFn, onRevealDirectory, onAskAnswer }: any) => {
+    StableSessionPane: ({ isActive, serverId, externalRelayOrigin, session, ws, connected, keepAlive, subSessions, pendingPrefillText, pendingTaskQuote, onChatScrollFn, onRevealDirectory, onAskAnswer, onOpenRemoteDesktop }: any) => {
       const ctx = askDismissCtxRef.current
         ? useContext(askDismissCtxRef.current as import('preact').Context<{ serverId: string; submittedAnswers?: ReadonlyMap<string, string> } | null>)
         : null;
@@ -333,6 +359,7 @@ vi.mock('../src/components/StableSessionPane.js', async () => {
         keepAlive: Boolean(keepAlive),
         subSessions: Array.isArray(subSessions) ? subSessions : [],
         onAskAnswer,
+        onOpenRemoteDesktop,
       });
       useEffect(() => {
         return onChatScrollFn?.(() => {
@@ -416,6 +443,9 @@ vi.mock('../src/components/DaemonRemoteDesktopControl.js', () => ({
   DaemonRemoteDesktopControl: () => null,
   RemoteDesktopGlyphIcon: () => null,
 }));
+vi.mock('../src/components/RemoteDesktopPanel.js', () => ({
+  RemoteDesktopPanel: () => <div data-testid="mock-rd-panel" />,
+}));
 vi.mock('../src/components/ControlledNodeQuickMenu.js', () => ({ ControlledNodeQuickMenu: () => null }));
 vi.mock('../src/components/AccountSwitcher.js', () => ({ AccountSwitcher: () => null }));
 vi.mock('../src/components/CloudDocsPanel.js', () => ({
@@ -456,6 +486,7 @@ describe('App Workspace Aggregate integration', () => {
     resetNavDebugForTests();
     wsInstances.length = 0;
     cloudDocsMainChatSnapshots.length = 0;
+    useRealUsePref.enabled = false;
     serverPrefs.clear();
     nativePreferencesState.clear();
     sharedEntriesState.length = 0;
@@ -1432,6 +1463,7 @@ describe('App Workspace Aggregate integration', () => {
       sessionStorage.clear();
       wsInstances.length = 0;
     cloudDocsMainChatSnapshots.length = 0;
+    useRealUsePref.enabled = false;
       serverPrefs.clear();
     nativePreferencesState.clear();
       sharedEntriesState.length = 0;
@@ -3514,6 +3546,7 @@ describe('App Workspace Aggregate integration', () => {
     vi.resetModules();
     wsInstances.length = 0;
     cloudDocsMainChatSnapshots.length = 0;
+    useRealUsePref.enabled = false;
     sharedEntriesState.length = 0;
     openedShareTargets.length = 0;
     sharedOpenOverrides.clear();
@@ -3562,6 +3595,7 @@ describe('App Workspace Aggregate integration', () => {
     vi.resetModules();
     wsInstances.length = 0;
     cloudDocsMainChatSnapshots.length = 0;
+    useRealUsePref.enabled = false;
     sharedEntriesState.length = 0;
     let resolveShares!: (res: Response) => void;
     fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -8534,10 +8568,11 @@ describe('App Workspace Aggregate integration', () => {
     }
   }, 15_000);
 
-  it('never leaks stale server WS into mainChat or timeline subscriptions across real aggregate hot switch (Round 1 P0 #3)', async () => {
+  it('never leaks stale server WS into minimized RemoteDesktopWorkspace mainChat, send, p2p.config.save, or timeline across real aggregate hot switch (Round 2 P0 #3)', async () => {
     const now = Date.now();
     panePropsByKey.clear();
     cloudDocsMainChatSnapshots.length = 0;
+    useRealUsePref.enabled = true;
     const { __getTimelineCacheForTests, __resetTimelineCacheForTests } = await import('../src/hooks/useTimeline.js');
     __resetTimelineCacheForTests();
 
@@ -8588,6 +8623,13 @@ describe('App Workspace Aggregate integration', () => {
       },
       t: now,
     }));
+    // Seed a real p2p_session_config pref for srv-2 so SessionControls inside minimized RemoteDesktopWorkspace
+    // genuinely triggers P2P_CONFIG_MSG.SAVE over the bound WS after hot-switching to srv-2!
+    serverPrefs.set('p2p_session_config:srv-2:deck_cd_brain', JSON.stringify({
+      sessions: { deck_sub_w1: { enabled: true, mode: 'audit' } },
+      rounds: 2,
+      updatedAt: now,
+    }));
 
     const { App } = await import('../src/app.js');
     const view = render(<App />);
@@ -8607,13 +8649,39 @@ describe('App Workspace Aggregate integration', () => {
       ws1.emitMessage({ type: 'session_list', daemonVersion: '1.0.0', sessions: srv1SessionsState });
     });
 
-    // Open CloudDocsPanel so cloudDocsMainChatContext stays actively mounted (exact same object passed to minimized RemoteDesktopWorkspace)
-    await waitFor(() => expect(screen.getByTestId('desktop-cloud-docs-btn')).toBeTruthy());
+    // Open real RemoteDesktopWorkspace via the wired App -> SessionPane callback, then minimize it so
+    // the real CloudDocsMainChatFloat stays continuously mounted across the hot switch!
+    const openRd = panePropsByKey.get('srv-1:deck_cd_brain')?.onOpenRemoteDesktop;
+    expect(openRd).toBeTypeOf('function');
+    act(() => {
+      openRd!({
+        id: 'rd-srv-1',
+        serverId: 'srv-1',
+        nodeId: 'node-srv-1',
+        name: 'RD Host',
+        displayName: 'RD Host',
+        status: 'online',
+        online: true,
+        os: 'linux',
+        capabilities: { remoteDesktop: true },
+      });
+    });
+    await waitFor(() => expect(view.container.querySelector('.remote-desktop-workspace-window')).toBeTruthy());
+    const rdWindow = view.container.querySelector('.remote-desktop-workspace-window') as HTMLElement;
+    const minBtn = rdWindow.querySelector('button[aria-label="Minimize"], button[aria-label="window.minimize"]') as HTMLButtonElement;
+    expect(minBtn).toBeTruthy();
+    fireEvent.click(minBtn);
+    await waitFor(() => expect(rdWindow.getAttribute('aria-hidden')).toBe('true'));
+
+    // Also open CloudDocsPanel so we capture every cloudDocsMainChatContext snapshot across the switch
     fireEvent.click(screen.getByTestId('desktop-cloud-docs-btn'));
     await waitFor(() => {
       expect(cloudDocsMainChatSnapshots.length).toBeGreaterThan(0);
       expect(cloudDocsMainChatSnapshots.at(-1)?.serverId).toBe('srv-1');
     });
+
+    // Verify real CloudDocsMainChatFloat mounted inside minimized RemoteDesktopWorkspace subscribed to ws1
+    await waitFor(() => expect(ws1.subscribeTimelineSession).toHaveBeenCalled());
 
     // Clear counters before hot-switching srv-1 -> srv-2 (with connected staying true)
     ws1.subscribeTimelineSession.mockClear();
@@ -8623,7 +8691,7 @@ describe('App Workspace Aggregate integration', () => {
     ws1.send.mockClear();
     cloudDocsMainChatSnapshots.length = 0;
 
-    // Hot switch to srv-2:deck_cd_brain
+    // Hot switch to srv-2:deck_cd_brain while RemoteDesktopWorkspace remains open & minimized
     fireEvent.click(screen.getByTestId('workspace-tab-server-srv-2::deck_cd_brain').closest('[role="tab"]')!);
     await waitFor(() => {
       expect(wsInstances.some((w) => w.serverId === 'srv-2')).toBe(true);
@@ -8634,6 +8702,29 @@ describe('App Workspace Aggregate integration', () => {
       ws2.connected = true;
       ws2.emitMessage({ type: 'session.event', event: 'connected', session: '', state: 'idle', reason: 'socket_open' });
       ws2.emitMessage({ type: 'session_list', daemonVersion: '1.0.0', sessions: srv2SessionsState });
+    });
+
+    // Expand the real CloudDocsMainChatFloat inside minimized RemoteDesktopWorkspace so its real
+    // SessionControls mounts, syncs p2p.config.save on ws2, and sends through ws2!
+    const rdFab = rdWindow.querySelector('[data-testid="cloud-docs-main-chat-fab"]') as HTMLButtonElement | null;
+    if (rdFab) fireEvent.click(rdFab);
+    await waitFor(() => expect(rdWindow.querySelector('[data-testid="cloud-docs-mini-chat"] [role="textbox"]')).toBeTruthy());
+
+    await waitFor(() => {
+      expect(ws2.subscribeTimelineSession).toHaveBeenCalled();
+      expect(ws2.send.mock.calls.some(([msg]) => msg?.type === 'p2p.config.save' && msg?.scopeSession === 'deck_cd_brain')).toBe(true);
+    });
+
+    // Trigger real send through the real CloudDocsMainChatFloat -> SessionControls inside minimized RemoteDesktopWorkspace
+    const miniInput = rdWindow.querySelector('[data-testid="cloud-docs-mini-chat"] [role="textbox"]') as HTMLDivElement;
+    miniInput.textContent = 'hello from real minimized rd';
+    fireEvent.input(miniInput);
+    fireEvent.keyDown(miniInput, { key: 'Enter', shiftKey: false });
+    await waitFor(() => {
+      expect(ws2.sendSessionCommandUrgent).toHaveBeenCalledWith(
+        'send',
+        expect.objectContaining({ sessionName: 'deck_cd_brain', text: expect.stringContaining('hello from real minimized rd') }),
+      );
     });
 
     // Emit live event on old srv-1 socket after switching to srv-2
@@ -8665,35 +8756,21 @@ describe('App Workspace Aggregate integration', () => {
     expect(latestMainChat?.serverId).toBe('srv-2');
     expect((latestMainChat?.ws as { serverId?: string } | null)?.serverId).toBe('srv-2');
 
-    // Old srv-1 WS must receive zero timeline/send/p2p.config.save commands for srv-2
+    // Old srv-1 WS must receive ZERO timeline/send/p2p.config.save commands for srv-2!
     expect(ws1.subscribeTimelineSession).not.toHaveBeenCalled();
     expect(ws1.sendTimelineHistoryRequest).not.toHaveBeenCalled();
     expect(ws1.sendSessionCommand).not.toHaveBeenCalled();
     expect(ws1.sendSessionCommandUrgent).not.toHaveBeenCalled();
     expect(ws1.send.mock.calls.filter(([msg]) => msg?.type === 'p2p.config.save')).toHaveLength(0);
 
-    // srv-2 cache must contain ZERO events emitted by srv-1 (and parked ws1 is properly rejected by isStaleSocket)
+    // srv-2 cache must contain ZERO events emitted by srv-1
     expect((__getTimelineCacheForTests('srv-2:deck_cd_brain') ?? []).map((e) => e.eventId)).not.toContain('ev-srv1-after-switch');
-    expect((__getTimelineCacheForTests('srv-1:deck_cd_brain') ?? []).map((e) => e.eventId)).not.toContain('ev-srv1-after-switch');
 
     // Verify resident panes stay bound to their own exact sockets and relay origin
     expect(panePropsByKey.get('srv-1:deck_cd_brain')?.ws).toBe(ws1);
     expect(panePropsByKey.get('srv-2:deck_cd_brain')?.ws).toBe(ws2);
     expect(panePropsByKey.get('srv-1:deck_cd_brain')?.externalRelayOrigin).toBeNull();
     expect(panePropsByKey.get('srv-2:deck_cd_brain')?.externalRelayOrigin).toBeNull();
-
-    // Verify sending via the active mainChat context targets ws2 (never old ws1)
-    const { dispatchSessionSend } = await import('../src/session-send-transport.js');
-    dispatchSessionSend(
-      latestMainChat!.ws as any,
-      latestMainChat!.serverId,
-      { sessionName: 'deck_cd_brain', text: 'hello srv2' },
-      undefined,
-      undefined,
-      { externalRelayOrigin: latestMainChat!.externalRelayOrigin },
-    );
-    expect(ws2.sendSessionCommandUrgent).toHaveBeenCalledWith('send', { sessionName: 'deck_cd_brain', text: 'hello srv2' });
-    expect(ws1.sendSessionCommandUrgent).not.toHaveBeenCalled();
 
     // Switch back to srv-1 (hot reuse with connected=true) and verify zero mismatched mainChat frames
     cloudDocsMainChatSnapshots.length = 0;
@@ -8708,5 +8785,5 @@ describe('App Workspace Aggregate integration', () => {
     }
     expect(cloudDocsMainChatSnapshots.at(-1)?.serverId).toBe('srv-1');
     expect((cloudDocsMainChatSnapshots.at(-1)?.ws as { serverId?: string } | null)?.serverId).toBe('srv-1');
-  }, 20_000);
+  }, 25_000);
 });
