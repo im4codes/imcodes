@@ -7,7 +7,7 @@ import {
   type SyncedPreferencePayload,
 } from '@shared/synced-preference.js';
 import * as api from '../api.js';
-import { getCurrentAuthEpoch, getCurrentAuthScope } from '../stores/auth-scope.js';
+import { getCurrentAuthEpoch, getCurrentAuthScope, registerAuthScopedCleanup } from '../stores/auth-scope.js';
 import { safeLocalStorageSetItem } from '../local-storage-quota.js';
 
 export interface UseSyncedPreferenceOptions {
@@ -21,16 +21,19 @@ function lsKey(key: string, scope?: string): string {
 function readLocal<T>(storageKey: string): SyncedPreferencePayload<T> | null {
   try { return parseSyncedPreference<T>(localStorage.getItem(storageKey)); } catch { return null; }
 }
-function localValue<T>(storageKey: string, fallback: T): T {
-  const local = readLocal<T>(storageKey);
-  return local === null ? fallback : local.v;
-}
-function writeLocal<T>(storageKey: string, payload: SyncedPreferencePayload<T>, ownerScopeKey: string | null): void {
+function writeLocal<T>(storageKey: string, payload: SyncedPreferencePayload<T>, ownerScopeKey: string | null): boolean {
   if (ownerScopeKey) {
-    ensureSyncedPrefOwnerFence(ownerScopeKey);
+    try {
+      const existing = localStorage.getItem(SYNCED_PREF_OWNER_STORAGE_KEY);
+      if (existing && existing !== ownerScopeKey) return false;
+      if (!existing) localStorage.setItem(SYNCED_PREF_OWNER_STORAGE_KEY, ownerScopeKey);
+    } catch {
+      return false;
+    }
   }
   // Preferences are durable intent: quota recovery evicts volatile snapshots first.
   safeLocalStorageSetItem(storageKey, JSON.stringify(payload));
+  return true;
 }
 function samePrefValue(a: unknown, b: unknown): boolean {
   if (Object.is(a, b)) return true;
@@ -75,15 +78,34 @@ function isApiAuthStillAuthenticated(): boolean {
   return !state.hasFn || state.userId !== null;
 }
 
+let claimedAuthEpoch: number | null = null;
+let claimedOwnerScopeKey: string | null = null;
+let ownerClaimCleanupRegistered = false;
+
 /**
- * Detect out-of-band account swaps on cold start (e.g. session cookie replaced
- * without clicking UI Logout). If a different authenticated owner stamped
- * `SYNCED_PREF_OWNER_STORAGE_KEY`, purge all `rcc_sync_*` keys before reading
- * or reconciling so the previous account's preferences can never be read or
- * uploaded into the new account's server DB.
+ * Claim `SYNCED_PREF_OWNER_STORAGE_KEY` once per authenticated `(authEpoch, ownerScopeKey)`
+ * initialization (cold start, login, or SPA account switch in this tab).
+ *
+ * - If another authenticated owner already stamped disk, purge all `rcc_sync_*`
+ *   keys before reading or reconciling so stale preferences can never be read
+ *   or uploaded into the new account's server DB.
+ * - Subsequent renders, mounts, writes, or reconnects under the same already-
+ *   initialized `(authEpoch, ownerScopeKey)` NEVER purge or reclaim disk — if
+ *   another tab switched owner in the meantime, this tab stands down instead
+ *   of wiping the new owner's offline edits.
  */
-function ensureSyncedPrefOwnerFence(ownerScopeKey: string | null): void {
+function claimSyncedPrefOwnerOnce(authEpoch: number, ownerScopeKey: string | null): void {
   if (!ownerScopeKey) return;
+  if (!ownerClaimCleanupRegistered) {
+    ownerClaimCleanupRegistered = true;
+    registerAuthScopedCleanup(() => {
+      claimedAuthEpoch = null;
+      claimedOwnerScopeKey = null;
+    }, { scope: 'storage' });
+  }
+  if (claimedAuthEpoch === authEpoch && claimedOwnerScopeKey === ownerScopeKey) return;
+  claimedAuthEpoch = authEpoch;
+  claimedOwnerScopeKey = ownerScopeKey;
   try {
     const existing = localStorage.getItem(SYNCED_PREF_OWNER_STORAGE_KEY);
     if (existing && existing !== ownerScopeKey) {
@@ -146,48 +168,79 @@ export function useSyncedPreference<T>(
     ? getCurrentAuthScope(undefined, apiAuth.userId).scopeKey
     : null;
 
-  // Enforce cold-start out-of-band owner fence BEFORE reading localStorage.
+  // Claim owner ONCE per authenticated (authEpoch, ownerScopeKey) initialization.
+  // Subsequent renders under the same identity do zero localStorage reads and
+  // never reclaim ownership after a cross-tab switch.
   if (enabled && ownerScopeKey) {
-    ensureSyncedPrefOwnerFence(ownerScopeKey);
+    claimSyncedPrefOwnerOnce(authEpoch, ownerScopeKey);
   }
 
   const storageKey = lsKey(key, localScope);
   const owner = useRef<SyncedPrefIdentity>({ storageKey, key, enabled, authEpoch, ownerScopeKey });
-  if (
+  const identityChanged = (
     owner.current.storageKey !== storageKey
     || owner.current.key !== key
     || owner.current.enabled !== enabled
     || owner.current.authEpoch !== authEpoch
     || owner.current.ownerScopeKey !== ownerScopeKey
-  ) {
+  );
+  if (identityChanged) {
     owner.current = { storageKey, key, enabled, authEpoch, ownerScopeKey };
   }
   const identity = owner.current;
 
-  const [state, setState] = useState(() => ({
-    identity,
-    value: enabled ? localValue(storageKey, defaultValue) : defaultValue,
-  }));
+  const readInitialLocal = () => (
+    enabled && (!ownerScopeKey || doesDiskOwnerMatch(ownerScopeKey))
+      ? readLocal<T>(storageKey)
+      : null
+  );
+  const [state, setState] = useState(() => {
+    const initial = readInitialLocal();
+    return {
+      identity,
+      value: initial === null ? defaultValue : initial.v,
+    };
+  });
   const [hydratedOwner, setHydratedOwner] = useState<SyncedPrefIdentity | null>(null);
   const latest = useRef<{ identity: SyncedPrefIdentity; payload: SyncedPreferencePayload<T> | null } | null>(null);
   if (latest.current?.identity !== identity) {
-    latest.current = { identity, payload: enabled ? readLocal<T>(storageKey) : null };
+    latest.current = { identity, payload: readInitialLocal() };
   }
-  const isIdentityLive = (target: SyncedPrefIdentity): boolean => (
-    owner.current === target
-    && target.enabled
-    && getCurrentAuthEpoch() === target.authEpoch
-    && isApiAuthStillAuthenticated()
-    && (!target.ownerScopeKey || doesDiskOwnerMatch(target.ownerScopeKey))
-  );
-  const readLatest = () => {
-    if (!isIdentityLive(identity)) return null;
+  const debounceTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const controller = useRef<AbortController | null>(null);
+  const invalidateCurrentInstance = (target: SyncedPrefIdentity) => {
+    controller.current?.abort();
+    if (debounceTimer.current !== null) {
+      clearTimeout(debounceTimer.current);
+      debounceTimer.current = null;
+    }
+    if (latest.current?.identity === target) {
+      latest.current = { identity: target, payload: null };
+    }
+  };
+  const isIdentityLive = (target: SyncedPrefIdentity, onInvalid?: () => void): boolean => {
+    if (
+      owner.current !== target
+      || !target.enabled
+      || getCurrentAuthEpoch() !== target.authEpoch
+      || !isApiAuthStillAuthenticated()
+    ) {
+      onInvalid?.();
+      return false;
+    }
+    if (target.ownerScopeKey && !doesDiskOwnerMatch(target.ownerScopeKey)) {
+      invalidateCurrentInstance(target);
+      onInvalid?.();
+      return false;
+    }
+    return true;
+  };
+  const readLatest = (onInvalid?: () => void) => {
+    if (!isIdentityLive(identity, onInvalid)) return null;
     const local = readLocal<T>(storageKey);
     const memory = latest.current?.identity === identity ? latest.current.payload : null;
     return local && (!memory || local.t >= memory.t) ? local : memory;
   };
-  const debounceTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const controller = useRef<AbortController | null>(null);
 
   useEffect(() => {
     if (debounceTimer.current !== null) {
@@ -208,9 +261,7 @@ export function useSyncedPreference<T>(
     let cancelled = false;
     let running = false;
     let queued = false;
-    const active = () => !cancelled && isIdentityLive(identity);
-    const cancelForAuthTransition = () => {
-      if (getCurrentAuthEpoch() === identity.authEpoch && isApiAuthStillAuthenticated()) return;
+    const cancelInstance = () => {
       cancelled = true;
       abort.abort();
       if (debounceTimer.current !== null) {
@@ -221,6 +272,11 @@ export function useSyncedPreference<T>(
         latest.current = { identity, payload: null };
       }
     };
+    const active = () => !cancelled && isIdentityLive(identity, cancelInstance);
+    const cancelForAuthTransition = () => {
+      if (getCurrentAuthEpoch() === identity.authEpoch && isApiAuthStillAuthenticated()) return;
+      cancelInstance();
+    };
     const unsubscribeAuthCancel = subscribeApiAuthIdentityChange(cancelForAuthTransition);
     const apply = (payload: SyncedPreferencePayload<T>, writeToDisk: boolean) => {
       if (!active()) return;
@@ -230,7 +286,10 @@ export function useSyncedPreference<T>(
       const matchesDisk = diskLocal !== null && samePrefValue(payload.v, diskLocal.v);
       latest.current = { identity, payload };
       if (writeToDisk && !matchesDisk) {
-        writeLocal(storageKey, payload, ownerScopeKey);
+        if (!writeLocal(storageKey, payload, ownerScopeKey)) {
+          cancelInstance();
+          return;
+        }
       }
       if (matchesPrev) return;
       setState((prev) => (
@@ -239,11 +298,14 @@ export function useSyncedPreference<T>(
           : { identity, value: payload.v }
       ));
     };
-    setState((prev) => (prev.identity === identity ? prev : { identity, value: localValue(storageKey, defaultValue) }));
+    setState((prev) => {
+      if (prev.identity === identity) return prev;
+      const initial = latest.current?.identity === identity ? latest.current.payload : readInitialLocal();
+      return { identity, value: initial === null ? defaultValue : initial.v };
+    });
 
     const reconcile = async () => {
       if (!active()) return;
-      if (ownerScopeKey) ensureSyncedPrefOwnerFence(ownerScopeKey);
       if (running) { queued = true; return; }
       running = true;
       do {
@@ -252,7 +314,8 @@ export function useSyncedPreference<T>(
           const raw = await api.getUserPref(key, { strict: true, signal: abort.signal });
           if (!active()) return;
           const remote = parseSyncedPreference<T>(raw);
-          const local = readLatest();
+          const local = readLatest(cancelInstance);
+          if (!active()) return;
           if (raw != null && !remote) continue; // corrupt/legacy data is not a reset
           if (remote && (!local || remote.t >= local.t)) apply(remote, true);
           else if (local && active()) await api.saveUserPref(key, JSON.stringify(local), { signal: abort.signal });
@@ -267,14 +330,22 @@ export function useSyncedPreference<T>(
     const wake = () => { void reconcile(); };
     const visible = () => { if (document.visibilityState === 'visible') wake(); };
     const storage = (event: StorageEvent) => {
+      if (event.storageArea !== null && event.storageArea !== localStorage) return;
+      if (event.key === SYNCED_PREF_OWNER_STORAGE_KEY) {
+        if (ownerScopeKey && !doesDiskOwnerMatch(ownerScopeKey)) cancelInstance();
+        return;
+      }
       if (!active() || event.key !== storageKey) return;
-      const incoming = parseSyncedPreference<T>(event.newValue);
-      const local = readLatest();
-      if (incoming && (!local || incoming.t >= local.t)) apply(incoming, false);
-      else if (local && incoming && incoming.t < local.t && active()) {
-        // An older tab may have overwritten the shared storage row already.
+      // Treat StorageEvent strictly as a refresh signal: never ingest unverified
+      // event.newValue (e.g. a queued event from before an account switch).
+      const disk = readLocal<T>(storageKey);
+      if (!disk) return;
+      const memory = latest.current?.identity === identity ? latest.current.payload : null;
+      if (!memory || disk.t >= memory.t) apply(disk, false);
+      else if (!samePrefValue(disk.v, memory.v) && active()) {
+        // An older tab of the same owner may have overwritten the shared storage row already.
         // Restore known intent too, so an offline reload cannot resurrect it.
-        writeLocal(storageKey, local, ownerScopeKey);
+        if (!writeLocal(storageKey, memory, ownerScopeKey)) cancelInstance();
       }
     };
     wake();
@@ -299,8 +370,8 @@ export function useSyncedPreference<T>(
 
   const setValue = useCallback((updater: T | ((prev: T) => T)): void => {
     if (!isIdentityLive(identity)) return;
-    if (ownerScopeKey) ensureSyncedPrefOwnerFence(ownerScopeKey);
     const previous = readLatest();
+    if (!isIdentityLive(identity)) return;
     const priorValue = previous ? previous.v : (state.identity === identity ? state.value : defaultValue);
     const next = typeof updater === 'function' ? (updater as (prev: T) => T)(priorValue) : updater;
     if (previous && samePrefValue(next, previous.v)) {
@@ -313,8 +384,11 @@ export function useSyncedPreference<T>(
       return;
     }
     const payload: SyncedPreferencePayload<T> = { v: next, t: Math.max(Date.now(), (previous?.t ?? 0) + 1) };
+    if (!writeLocal(storageKey, payload, ownerScopeKey)) {
+      invalidateCurrentInstance(identity);
+      return;
+    }
     latest.current = { identity, payload };
-    writeLocal(storageKey, payload, ownerScopeKey);
     setState({ identity, value: next });
     if (debounceTimer.current !== null) clearTimeout(debounceTimer.current);
     const savedIdentity = identity;
@@ -331,6 +405,11 @@ export function useSyncedPreference<T>(
 
   const currentValue = !enabled
     ? defaultValue
-    : (state.identity === identity ? state.value : localValue(storageKey, defaultValue));
+    : (state.identity === identity
+      ? state.value
+      : (() => {
+        const initial = readInitialLocal();
+        return initial === null ? defaultValue : initial.v;
+      })());
   return [currentValue, setValue, enabled && hydratedOwner === identity];
 }
