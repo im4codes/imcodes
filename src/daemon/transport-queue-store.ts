@@ -1880,8 +1880,11 @@ export class TransportQueueStore {
 
   /**
    * Clear ask-question FIFO deferral on a resolved human queue entry and
-   * restore its original delivery intent (`append` when eligible, or `queue` /
-   * omitted) without writing any RAM-only authority tokens to SQLite.
+   * restore its effective delivery mode (`append` when eligible, `queue` when
+   * originally explicit queue, else FIFO) while keeping the immutable original
+   * delivery identity snapshots until the queue row terminates so exact retries
+   * remain idempotent across fallback and restart. RAM-only authority tokens
+   * are never written to SQLite.
    */
   clearAskQuestionDeferred(
     sessionName: string,
@@ -1902,8 +1905,6 @@ export class TransportQueueStore {
         parsed.askQuestionBlocked === undefined
         && parsed.restoreAppendAfterAsk === undefined
         && parsed.askDeferredInternal === undefined
-        && !hasOriginalSnapshot
-        && !Object.prototype.hasOwnProperty.call(parsed, 'askOriginalActiveTurnDeliveryKind')
         && parsed.deliveryMode === nextDeliveryMode
       ) {
         return false;
@@ -1911,8 +1912,6 @@ export class TransportQueueStore {
       delete parsed.askQuestionBlocked;
       delete parsed.restoreAppendAfterAsk;
       delete parsed.askDeferredInternal;
-      delete parsed.askOriginalDeliveryMode;
-      delete parsed.askOriginalActiveTurnDeliveryKind;
       if (nextDeliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.APPEND
         || nextDeliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE) {
         parsed.deliveryMode = nextDeliveryMode;

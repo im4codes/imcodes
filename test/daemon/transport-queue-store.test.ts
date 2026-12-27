@@ -1957,17 +1957,19 @@ describe('dropTaskPairEntries', () => {
     expect(clearedOwnerMaterial).toMatchObject({
       ownerMachineAuthority: ownerSentinel,
       deliveryMode: 'append',
+      askOriginalDeliveryMode: 'append',
+      askOriginalActiveTurnDeliveryKind: null,
     });
     expect(clearedOwnerMaterial.askQuestionBlocked).toBeUndefined();
     expect(clearedOwnerMaterial.restoreAppendAfterAsk).toBeUndefined();
-    expect(clearedOwnerMaterial.askOriginalDeliveryMode).toBeUndefined();
-    expect(clearedOwnerMaterial.askOriginalActiveTurnDeliveryKind).toBeUndefined();
     const clearedPartMaterial = JSON.parse(ramStore.readPrivateDispatchMaterial('launch-part', 'msg-launch-part', recipient2)!);
-    expect(clearedPartMaterial).toMatchObject({ sharedMachineAuthority: sharedSentinel });
+    expect(clearedPartMaterial).toMatchObject({
+      sharedMachineAuthority: sharedSentinel,
+      askOriginalDeliveryMode: null,
+      askOriginalActiveTurnDeliveryKind: null,
+    });
     expect(clearedPartMaterial.askQuestionBlocked).toBeUndefined();
     expect(clearedPartMaterial.askDeferredInternal).toBeUndefined();
-    expect(clearedPartMaterial.askOriginalDeliveryMode).toBeUndefined();
-    expect(clearedPartMaterial.askOriginalActiveTurnDeliveryKind).toBeUndefined();
     expect(clearedPartMaterial.deliveryMode).toBeUndefined();
     ramStore.scrubAllMemoryAuthorities();
     expect(JSON.parse(ramStore.readPrivateDispatchMaterial('launch-owner', 'msg-launch-owner', recipient2)!).ownerMachineAuthority).toBeUndefined();

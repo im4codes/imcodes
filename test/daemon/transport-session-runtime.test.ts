@@ -11375,10 +11375,141 @@ ${PREFERENCE_CONTEXT_END}`;
           deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
           activeTurnDeliveryKind: PROVIDER_ACTIVE_TURN_DELIVERY_KINDS.MCP_MESSAGE,
           queuedAt: Date.now(),
+        }).accepted).toBe(false);
+        expect(enqueueResend(sessionKey, {
+          text: 'internal kind',
+          commandId: 'rex-kind',
+          clientMessageId: 'rex-kind',
+          messageOrigin: CHAT_MESSAGE_ORIGINS.USER,
+          deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
+          activeTurnDeliveryKind: PROVIDER_ACTIVE_TURN_DELIVERY_KINDS.MCP_MESSAGE,
+          queuedAt: Date.now(),
         })).toMatchObject({ accepted: false, reason: 'idempotency_conflict' });
       } finally {
         clearAllResend();
         await runtime.kill().catch(() => {});
+      }
+    });
+
+    it('accepts exact APPEND retry after FIFO fallback release on non-native provider and accepts preserveTransportRuntimeQueuesToResend after QUEUE retry in memory list', async () => {
+      const { enqueueResend, drainResend, clearAllResend } = await import('../../src/daemon/transport-resend-queue.js');
+      const { deliverTransportResendEntry } = await import('../../src/agent/transport-resend-delivery.js');
+      clearAllResend();
+      const store = getTransportQueueStore();
+
+      // Counterexample 1: Original APPEND on a provider WITHOUT native append support.
+      const sessionKey1 = 'deck_test_append_fallback_replay';
+      store.reset(sessionKey1, 'user_clear');
+      const fbMock = makeMockProvider('claude-code-sdk');
+      fbMock.provider.capabilities.activeDelegationNotification = AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.UNSUPPORTED;
+      fbMock.provider.notifyActiveDelegation = undefined;
+      (fbMock.provider as { resolvePendingQuestion?: () => 'resolved' }).resolvePendingQuestion = vi.fn(() => 'resolved');
+      const fbRuntime = new TransportSessionRuntime(fbMock.provider, sessionKey1);
+      await fbRuntime.initialize({ sessionKey: sessionKey1 });
+      try {
+        expect(fbRuntime.send('turn 1', 'fb-t1')).toBe('sent');
+        await waitForProviderSendCount(fbMock.provider, 1);
+        fbMock.fireTool('sess-1', { id: 'fb-q1', name: 'AskUserQuestion', status: 'running', input: { questions: [{ question: 'Pick?' }] } });
+
+        expect(enqueueResend(sessionKey1, {
+          text: 'fallback append msg',
+          commandId: 'fb-m1',
+          clientMessageId: 'fb-m1',
+          messageOrigin: CHAT_MESSAGE_ORIGINS.USER,
+          deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
+          queuedAt: Date.now(),
+        }).accepted).toBe(true);
+        expect(await drainResend(sessionKey1, async (entry, ownership) => deliverTransportResendEntry(fbRuntime, entry, ownership))).toBe(1);
+
+        // Resolve while Turn 1 is still active -> restoreAppendMode=false keeps effective FIFO (no APPEND deliveryMode).
+        fbRuntime.resumeDeferredAppendsAfterAskAnswer('fb-q1');
+        const fbInternal = (fbRuntime as unknown as { _pendingMessages: Array<Record<string, unknown>> })._pendingMessages;
+        const fbEntry = fbInternal.find((e) => e.clientMessageId === 'fb-m1')!;
+        expect(fbEntry.askQuestionBlocked).toBeUndefined();
+        expect(fbEntry.deliveryMode).toBeUndefined();
+
+        // Exact original APPEND retry MUST still be accepted after release; mutated QUEUE MUST conflict; single durable row.
+        expect(enqueueResend(sessionKey1, {
+          text: 'fallback append msg',
+          commandId: 'fb-m1',
+          clientMessageId: 'fb-m1',
+          messageOrigin: CHAT_MESSAGE_ORIGINS.USER,
+          deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
+          queuedAt: Date.now(),
+        }).accepted).toBe(true);
+        expect(enqueueResend(sessionKey1, {
+          text: 'fallback append msg',
+          commandId: 'fb-m1',
+          clientMessageId: 'fb-m1',
+          messageOrigin: CHAT_MESSAGE_ORIGINS.USER,
+          deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE,
+          queuedAt: Date.now(),
+        })).toMatchObject({ accepted: false, reason: 'idempotency_conflict' });
+        expect(store.readSnapshot(sessionKey1).pendingMessageEntries.filter((e) => e.clientMessageId === 'fb-m1')).toHaveLength(1);
+      } finally {
+        clearAllResend();
+        await fbRuntime.kill().catch(() => {});
+      }
+
+      // Counterexample 2: Original QUEUE deferred in handoff -> exact retry populates memory list in original shape
+      // -> lease released -> preserveTransportRuntimeQueuesToResend saves deferred runtime shape without rejection.
+      const sessionKey2 = 'deck_test_queue_handoff_preserve';
+      const store2 = getTransportQueueStore();
+      store2.reset(sessionKey2, 'user_clear');
+      const qMock = makeMockProvider('claude-code-sdk');
+      qMock.provider.capabilities.activeDelegationNotification = AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE;
+      qMock.provider.notifyActiveDelegation = vi.fn().mockResolvedValue(AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED);
+      (qMock.provider as { resolvePendingQuestion?: () => 'resolved' }).resolvePendingQuestion = vi.fn(() => 'resolved');
+      const qRuntime = new TransportSessionRuntime(qMock.provider, sessionKey2);
+      await qRuntime.initialize({ sessionKey: sessionKey2 });
+      try {
+        expect(qRuntime.send('turn 1', 'qh-t1')).toBe('sent');
+        await waitForProviderSendCount(qMock.provider, 1);
+        qMock.fireTool('sess-1', { id: 'qh-q1', name: 'AskUserQuestion', status: 'running', input: { questions: [{ question: 'Pick?' }] } });
+
+        expect(enqueueResend(sessionKey2, {
+          text: 'handoff queue msg',
+          commandId: 'qh-m1',
+          clientMessageId: 'qh-m1',
+          messageOrigin: CHAT_MESSAGE_ORIGINS.USER,
+          deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE,
+          queuedAt: Date.now(),
+        }).accepted).toBe(true);
+
+        let handoffId = '';
+        expect(await drainResend(sessionKey2, async (entry, ownership) => {
+          handoffId = ownership?.handoffId ?? '';
+          return deliverTransportResendEntry(qRuntime, entry, ownership);
+        })).toBe(1);
+        expect(handoffId).toBeTruthy();
+
+        // Retry exact original QUEUE while deferred -> populates in-memory resend list with original shape.
+        expect(enqueueResend(sessionKey2, {
+          text: 'handoff queue msg',
+          commandId: 'qh-m1',
+          clientMessageId: 'qh-m1',
+          messageOrigin: CHAT_MESSAGE_ORIGINS.USER,
+          deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE,
+          queuedAt: Date.now(),
+        }).accepted).toBe(true);
+
+        // Release lease and preserve runtime's deferred shape -> MUST succeed with rejectedCount=0 and single row.
+        store2.releaseHandoff(sessionKey2, handoffId, ['qh-m1']);
+        const preserved = preserveTransportRuntimeQueuesToResend(sessionKey2, qRuntime, { includeActive: false });
+        expect(preserved.rejectedCount).toBe(0);
+        expect(store2.readSnapshot(sessionKey2).pendingMessageEntries.filter((e) => e.clientMessageId === 'qh-m1')).toHaveLength(1);
+
+        // Mutated mode against the same id MUST still be rejected.
+        expect(enqueueResend(sessionKey2, {
+          text: 'handoff queue msg',
+          commandId: 'qh-m1',
+          clientMessageId: 'qh-m1',
+          messageOrigin: CHAT_MESSAGE_ORIGINS.USER,
+          queuedAt: Date.now(),
+        })).toMatchObject({ accepted: false, reason: 'idempotency_conflict' });
+      } finally {
+        clearAllResend();
+        await qRuntime.kill().catch(() => {});
       }
     });
   });

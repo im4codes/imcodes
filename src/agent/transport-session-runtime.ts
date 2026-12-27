@@ -2947,7 +2947,7 @@ export class TransportSessionRuntime implements SessionRuntime {
               ...(material.askQuestionBlocked === true && material.askDeferredInternal === true
                 ? { askDeferredInternal: true as const }
                 : {}),
-              ...(material.askQuestionBlocked === true && Object.prototype.hasOwnProperty.call(material, 'askOriginalDeliveryMode')
+              ...(Object.prototype.hasOwnProperty.call(material, 'askOriginalDeliveryMode')
                 ? {
                     askOriginalDeliveryMode: (
                       material.askOriginalDeliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.APPEND
@@ -2957,7 +2957,7 @@ export class TransportSessionRuntime implements SessionRuntime {
                       : null,
                   }
                 : {}),
-              ...(material.askQuestionBlocked === true && Object.prototype.hasOwnProperty.call(material, 'askOriginalActiveTurnDeliveryKind')
+              ...(Object.prototype.hasOwnProperty.call(material, 'askOriginalActiveTurnDeliveryKind')
                 ? {
                     askOriginalActiveTurnDeliveryKind: Object.values(PROVIDER_ACTIVE_TURN_DELIVERY_KINDS).includes(
                       material.askOriginalActiveTurnDeliveryKind as ProviderActiveTurnDeliveryKind,
@@ -5759,8 +5759,6 @@ export class TransportSessionRuntime implements SessionRuntime {
       const originalDeliveryMode = entry.askOriginalDeliveryMode;
       delete entry.askQuestionBlocked;
       delete entry.restoreAppendAfterAsk;
-      delete entry.askOriginalDeliveryMode;
-      delete entry.askOriginalActiveTurnDeliveryKind;
       if (shouldRestoreAppend) {
         entry.deliveryMode = MEMORY_MCP_SEND_DELIVERY_MODES.APPEND;
         restoredAnyAppend = true;
@@ -6910,11 +6908,11 @@ export class TransportSessionRuntime implements SessionRuntime {
         ...(entry.askQuestionBlocked ? { askQuestionBlocked: true } : {}),
         ...(entry.restoreAppendAfterAsk ? { restoreAppendAfterAsk: true } : {}),
         ...(entry.askDeferredInternal ? { askDeferredInternal: true } : {}),
-        ...(entry.askQuestionBlocked && Object.prototype.hasOwnProperty.call(entry, 'askOriginalDeliveryMode')
-          ? {
-              askOriginalDeliveryMode: entry.askOriginalDeliveryMode ?? null,
-              askOriginalActiveTurnDeliveryKind: entry.askOriginalActiveTurnDeliveryKind ?? null,
-            }
+        ...(Object.prototype.hasOwnProperty.call(entry, 'askOriginalDeliveryMode')
+          ? { askOriginalDeliveryMode: entry.askOriginalDeliveryMode ?? null }
+          : {}),
+        ...(Object.prototype.hasOwnProperty.call(entry, 'askOriginalActiveTurnDeliveryKind')
+          ? { askOriginalActiveTurnDeliveryKind: entry.askOriginalActiveTurnDeliveryKind ?? null }
           : {}),
         ...(entry.askQuestionAutoNudge ? { askQuestionAutoNudge: true } : {}),
         ...(entry.supervisionReference ? { supervisionReference: entry.supervisionReference } : {}),

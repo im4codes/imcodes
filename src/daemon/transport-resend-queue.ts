@@ -275,6 +275,40 @@ function supervisionReferencesMatch(
  * private delegation/supervision marker. Accept only that bounded legacy shape;
  * a metadata-less replay of a stronger durable row remains a conflict.
  */
+/**
+ * Canonicalize a queue entry / private-material object back to its original
+ * delivery identity (`deliveryMode` and `activeTurnDeliveryKind`) whenever
+ * immutable ask-deferral snapshots are present, stripping daemon-managed
+ * deferral flags and `undefined` keys so SQLite, in-memory resend, and
+ * preservation comparisons all enforce the exact same idempotency contract.
+ */
+export function canonicalizeOriginalAskPolicy(raw: Record<string, unknown>): Record<string, unknown> {
+  const copy: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (value !== undefined) copy[key] = value;
+  }
+  const hasOrigMode = Object.prototype.hasOwnProperty.call(copy, 'askOriginalDeliveryMode');
+  const hasOrigKind = Object.prototype.hasOwnProperty.call(copy, 'askOriginalActiveTurnDeliveryKind');
+  if (hasOrigMode) {
+    const origMode = copy.askOriginalDeliveryMode;
+    if (origMode === null || origMode === undefined) delete copy.deliveryMode;
+    else copy.deliveryMode = origMode;
+    delete copy.askOriginalDeliveryMode;
+  }
+  if (hasOrigKind) {
+    const origKind = copy.askOriginalActiveTurnDeliveryKind;
+    if (origKind === null || origKind === undefined) delete copy.activeTurnDeliveryKind;
+    else copy.activeTurnDeliveryKind = origKind;
+    delete copy.askOriginalActiveTurnDeliveryKind;
+  }
+  if (hasOrigMode || hasOrigKind) {
+    delete copy.askQuestionBlocked;
+    delete copy.restoreAppendAfterAsk;
+    delete copy.askDeferredInternal;
+  }
+  return copy;
+}
+
 function privateMaterialMatchesReplay(
   durableJson: string | undefined,
   replayJson: string,
@@ -303,30 +337,13 @@ function privateMaterialMatchesReplay(
         durable.activeTurnDeliveryKind = 'mcp_message';
       }
     }
-    // When a durable row was deferred by ask_question, compare replays strictly
-    // against its snapshotted original deliveryMode/activeTurnDeliveryKind so
-    // identical retries remain idempotent while any mutation conflicts.
-    const restoreOriginalAskPolicy = (obj: Record<string, unknown>): void => {
-      if (
-        obj.askQuestionBlocked === true
-        && Object.prototype.hasOwnProperty.call(obj, 'askOriginalDeliveryMode')
-      ) {
-        const origMode = obj.askOriginalDeliveryMode;
-        const origKind = obj.askOriginalActiveTurnDeliveryKind;
-        if (origMode === null || origMode === undefined) delete obj.deliveryMode;
-        else obj.deliveryMode = origMode;
-        if (origKind === null || origKind === undefined) delete obj.activeTurnDeliveryKind;
-        else obj.activeTurnDeliveryKind = origKind;
-        delete obj.askQuestionBlocked;
-        delete obj.restoreAppendAfterAsk;
-        delete obj.askDeferredInternal;
-        delete obj.askOriginalDeliveryMode;
-        delete obj.askOriginalActiveTurnDeliveryKind;
-      }
-    };
-    restoreOriginalAskPolicy(durable);
-    restoreOriginalAskPolicy(replay);
-    return isDeepStrictEqual(durable, replay);
+    // Compare replays strictly against the snapshotted original delivery identity
+    // (retained until the queue row terminates) so exact retries stay idempotent
+    // across deferral, FIFO fallback, and release while any mutation conflicts.
+    return isDeepStrictEqual(
+      canonicalizeOriginalAskPolicy(durable),
+      canonicalizeOriginalAskPolicy(replay),
+    );
   } catch {
     return false;
   }
@@ -453,7 +470,9 @@ function enqueueResendInternal(
         ? list.find((candidate) => candidate.clientMessageId === clientMessageId)
         : undefined;
       const localMatches = !local || (() => {
-        const canonical = ({ queuedAt: _q, authorityIssueSeq: _seq, preserveExistingOnFull: _p, nonEvictable: _n, ...rest }: ResendEntry) => rest;
+        const canonical = ({ queuedAt: _q, authorityIssueSeq: _seq, preserveExistingOnFull: _p, nonEvictable: _n, ...rest }: ResendEntry) => (
+          canonicalizeOriginalAskPolicy(rest as Record<string, unknown>)
+        );
         return isDeepStrictEqual(canonical(local), canonical(normalizedEntry));
       })();
       const durableReference = existing.supervisionReference;
