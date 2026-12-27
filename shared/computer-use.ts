@@ -128,6 +128,9 @@ function validateUiTreeBlocklistInputApps(
   if (options.requireNonEmpty && apps.length === 0) {
     return { ok: false, error: 'apps must be a non-empty array' };
   }
+  if (apps.length > UI_TREE_BLOCKLIST_MAX_APPS) {
+    return { ok: false, error: `UI-tree blocklist supports at most ${UI_TREE_BLOCKLIST_MAX_APPS} apps` };
+  }
   const seen = new Set<string>();
   const entries: Array<{ display: string; norm: string; isWechat: boolean }> = [];
   for (const raw of apps) {
@@ -176,6 +179,10 @@ export function applyUiTreeBlocklistMutation(
     return { ok: false, error: `action must be one of ${UI_TREE_BLOCKLIST_ACTION_LIST.join(', ')}` };
   }
   if (action === UI_TREE_BLOCKLIST_ACTIONS.RESET) {
+    if (mutation.apps !== undefined) {
+      const validated = validateUiTreeBlocklistInputApps(mutation.apps, { requireNonEmpty: false });
+      if (!validated.ok) return validated;
+    }
     const next = [...DEFAULT_UI_TREE_BLOCKLIST_APPS];
     const currentKeys = new Set(current.map((item) => normalizeUiTreeAppIdentifier(item)));
     const nextKeys = new Set(next.map((item) => normalizeUiTreeAppIdentifier(item)));

@@ -226,7 +226,8 @@ export function uiTreeBlocklistCacheKey(creds: Pick<DaemonCredential, 'serverUrl
 
 export interface UiTreeBlocklistResolver {
   (signal?: AbortSignal): Promise<string[]>;
-  set: (key: string, apps: readonly string[]) => void;
+  getGeneration: (key: string) => number;
+  set: (key: string, apps: readonly string[], expectedGeneration?: number) => string[];
   invalidate: (key?: string) => void;
 }
 
@@ -236,6 +237,16 @@ export function createUiTreeBlocklistResolver(
   now: () => number = Date.now,
 ): UiTreeBlocklistResolver {
   let cache: { key: string; apps: string[]; expiresAt: number } | null = null;
+  const generations = new Map<string, number>();
+  const getGeneration = (key: string): number => generations.get(key) ?? 0;
+  const bumpGeneration = (key: string): number => {
+    const next = getGeneration(key) + 1;
+    generations.set(key, next);
+    return next;
+  };
+  const currentFor = (key: string): string[] => (
+    cache && cache.key === key ? [...cache.apps] : [...DEFAULT_UI_TREE_BLOCKLIST_APPS]
+  );
   const resolve = (async (signal?: AbortSignal): Promise<string[]> => {
     const creds = await load().catch(() => null);
     if (!creds) return [...DEFAULT_UI_TREE_BLOCKLIST_APPS];
@@ -244,6 +255,7 @@ export function createUiTreeBlocklistResolver(
     if (cache && cache.key === cacheKey && ts < cache.expiresAt) {
       return [...cache.apps];
     }
+    const readGen = getGeneration(cacheKey);
     const controller = new AbortController();
     const onParentAbort = () => controller.abort();
     signal?.addEventListener('abort', onParentAbort, { once: true });
@@ -256,15 +268,18 @@ export function createUiTreeBlocklistResolver(
         signal: controller.signal,
       });
       if (!res.ok) {
+        if (getGeneration(cacheKey) !== readGen) return currentFor(cacheKey);
         const fallback = [...DEFAULT_UI_TREE_BLOCKLIST_APPS];
         cache = { key: cacheKey, apps: fallback, expiresAt: now() + UI_TREE_BLOCKLIST_CACHE_TTL_MS };
         return fallback;
       }
       const data = await res.json().catch(() => null);
+      if (getGeneration(cacheKey) !== readGen) return currentFor(cacheKey);
       const apps = parseStoredUiTreeBlocklistPref(data);
       cache = { key: cacheKey, apps, expiresAt: now() + UI_TREE_BLOCKLIST_CACHE_TTL_MS };
       return [...apps];
     } catch {
+      if (getGeneration(cacheKey) !== readGen) return currentFor(cacheKey);
       const fallback = [...DEFAULT_UI_TREE_BLOCKLIST_APPS];
       cache = { key: cacheKey, apps: fallback, expiresAt: now() + UI_TREE_BLOCKLIST_CACHE_TTL_MS };
       return fallback;
@@ -273,15 +288,29 @@ export function createUiTreeBlocklistResolver(
       signal?.removeEventListener('abort', onParentAbort);
     }
   }) as UiTreeBlocklistResolver;
-  resolve.set = (key: string, apps: readonly string[]) => {
+  resolve.getGeneration = getGeneration;
+  resolve.set = (key: string, apps: readonly string[], expectedGeneration?: number): string[] => {
+    if (expectedGeneration !== undefined && getGeneration(key) !== expectedGeneration) {
+      return currentFor(key);
+    }
+    bumpGeneration(key);
+    const normalized = normalizeUiTreeBlocklistApps([...apps]);
     cache = {
       key,
-      apps: normalizeUiTreeBlocklistApps([...apps]),
+      apps: normalized,
       expiresAt: now() + UI_TREE_BLOCKLIST_CACHE_TTL_MS,
     };
+    return [...normalized];
   };
   resolve.invalidate = (key?: string) => {
-    if (!key || cache?.key === key) cache = null;
+    if (key) {
+      bumpGeneration(key);
+      if (cache?.key === key) cache = null;
+      return;
+    }
+    if (cache) bumpGeneration(cache.key);
+    for (const existingKey of generations.keys()) bumpGeneration(existingKey);
+    cache = null;
   };
   return resolve;
 }
@@ -1579,6 +1608,8 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
         async uiTreeBlocklistGet({ signal } = {}): Promise<UiTreeBlocklistGetToolResult> {
           const creds = await load();
           if (!creds) return { ok: false, reason: MCP_ERROR_REASONS.FEATURE_DISABLED, error: 'daemon is not bound to a server' };
+          const cacheKey = uiTreeBlocklistCacheKey(creds);
+          const readGen = resolveUiTreeBlocklist.getGeneration(cacheKey);
           const fetchImpl = overrides.fetch ?? globalThis.fetch;
           const controller = new AbortController();
           const onParentAbort = () => controller.abort();
@@ -1606,8 +1637,8 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
                   : `HTTP ${res.status}`;
               return { ok: false, reason, error: errMsg };
             }
-            const apps = parseStoredUiTreeBlocklistPref(data);
-            resolveUiTreeBlocklist.set(uiTreeBlocklistCacheKey(creds), apps);
+            const parsedApps = parseStoredUiTreeBlocklistPref(data);
+            const apps = resolveUiTreeBlocklist.set(cacheKey, parsedApps, readGen);
             const defaults = Array.isArray(data?.defaults) && data.defaults.every((item) => typeof item === 'string')
               ? [...(data.defaults as string[])]
               : [...DEFAULT_UI_TREE_BLOCKLIST_APPS];

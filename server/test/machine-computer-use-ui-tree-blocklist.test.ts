@@ -3,9 +3,12 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY,
   CONTROLLED_NODE_UI_TREE_BLOCKLIST_CAPABILITY,
+  UI_TREE_BLOCKLIST_MAX_APP_LENGTH,
+  UI_TREE_BLOCKLIST_MAX_APPS,
   type ComputerUseFrame,
 } from '../../shared/computer-use.js';
 import { NODE_ROLE } from '../../shared/remote-exec.js';
+import { USER_PREF_CHANGED_WS_TYPE } from '../../shared/non-developer-mode.js';
 import {
   SHARED_MACHINE_AUTHORITY_HEADER,
   SHARED_MACHINE_AUTHORITY_TYPE,
@@ -17,14 +20,52 @@ const {
   mockResolveAuth,
   mockResolveTarget,
   mockGateMachineAction,
+  mockResolveSharedMachineAuthority,
+  mockBroadcastToUserBrowsers,
+  mockPublishSupervisionDefaultsPush,
 } = vi.hoisted(() => ({
   mockResolveAuth: vi.fn(),
   mockResolveTarget: vi.fn(async (_db: unknown, ref: string) => ref),
   mockGateMachineAction: vi.fn(),
+  mockResolveSharedMachineAuthority: vi.fn(),
+  mockBroadcastToUserBrowsers: vi.fn(() => 1),
+  mockPublishSupervisionDefaultsPush: vi.fn(async () => true),
 }));
 
 vi.mock('../src/security/authorization.js', () => ({
   resolveAuth: mockResolveAuth,
+  requireAuth: () => async (c: { set: (k: string, v: unknown) => void }, next: () => Promise<void>) => {
+    const auth = await mockResolveAuth(c);
+    if (!auth) return new Response(JSON.stringify({ error: 'unauthorized' }), { status: 401 });
+    c.set('userId', auth.userId);
+    await next();
+  },
+}));
+
+vi.mock('../src/share/shared-machine-authority.js', async (importOriginal) => {
+  const orig = await importOriginal<typeof import('../src/share/shared-machine-authority.js')>();
+  return {
+    ...orig,
+    resolveSharedMachineAuthority: (...args: unknown[]) => (
+      mockResolveSharedMachineAuthority.getMockImplementation()
+        ? mockResolveSharedMachineAuthority(...args)
+        : (orig.resolveSharedMachineAuthority as (...a: unknown[]) => unknown)(...args)
+    ),
+  };
+});
+
+vi.mock('../src/ws/bridge.js', () => ({
+  WsBridge: {
+    broadcastToUserBrowsers: (...args: unknown[]) => mockBroadcastToUserBrowsers(...(args as [])),
+  },
+}));
+
+vi.mock('../src/ws/daemon-pod-rebalance.js', () => ({
+  daemonPodRebalancer: {
+    publishSupervisionDefaultsPush: (...args: unknown[]) => mockPublishSupervisionDefaultsPush(...(args as [])),
+    requestDaemonRebalance: vi.fn(),
+  },
+  setDefaultSupervisionDefaultsPushHandler: vi.fn(),
 }));
 
 vi.mock('../src/share/machine-access.js', () => ({
@@ -46,6 +87,8 @@ vi.mock('../src/security/machine-exec-audit.js', () => ({
 }));
 
 import { createMachineComputerUseRoutes } from '../src/routes/machine-computer-use.js';
+import { preferencesRoutes } from '../src/routes/preferences.js';
+import { deliverSupervisionDefaultsPushLocally } from '../src/util/supervision-defaults-sync.js';
 
 function makePrefsDb(prefs: Map<string, string>, options?: { withTransaction?: boolean; locks?: string[] }): Database {
   const db: Record<string, unknown> = {
@@ -157,17 +200,19 @@ describe('machine computer use UI-tree blocklist routes', () => {
 
     // Invalid/forged shared-machine authority header -> 403 without mutating prefs
     mockResolveAuth.mockResolvedValueOnce({ userId: 'u1', serverId: 's1', nodeRole: NODE_ROLE.FULL });
-    expect((await app.request('/ui-tree-blocklist', {
+    const rForged = await app.request('/ui-tree-blocklist', {
       method: 'PUT',
       headers: {
         'content-type': 'application/json',
         [SHARED_MACHINE_AUTHORITY_HEADER]: 'forged-token',
       },
       body: JSON.stringify({ action: 'replace', apps: [] }),
-    })).status).toBe(403);
+    });
+    expect(rForged.status).toBe(403);
+    expect(await rForged.json()).toMatchObject({ error: 'forbidden', reason: 'shared_machine_authority_invalid' });
     expect(prefs.size).toBe(0);
 
-    // Signed participant authority token -> 403 without mutating prefs
+    // Recognized valid participant authority decision -> 403 shared_participant_forbidden without mutating prefs
     const participantToken = signJwt(
       {
         type: SHARED_MACHINE_AUTHORITY_TYPE,
@@ -182,16 +227,28 @@ describe('machine computer use UI-tree blocklist routes', () => {
       'test-signing-key',
       300,
     );
+    mockResolveSharedMachineAuthority.mockImplementationOnce(async () => ({
+      kind: 'participant',
+      actorUserId: 'guest_9',
+      sessionName: 'deck_proj_brain',
+      projectName: 'proj',
+      shareTarget: { kind: 'main', serverId: 's1', sessionName: 'deck_proj_brain' },
+      actionId: 'act-put-blocklist',
+    }));
     mockResolveAuth.mockResolvedValueOnce({ userId: 'u1', serverId: 's1', nodeRole: NODE_ROLE.FULL });
-    expect((await app.request('/ui-tree-blocklist', {
+    const rParticipant = await app.request('/ui-tree-blocklist', {
       method: 'PUT',
       headers: {
         'content-type': 'application/json',
         [SHARED_MACHINE_AUTHORITY_HEADER]: participantToken,
       },
       body: JSON.stringify({ action: 'replace', apps: [] }),
-    })).status).toBe(403);
+    });
+    expect(rParticipant.status).toBe(403);
+    expect(await rParticipant.json()).toMatchObject({ error: 'forbidden', reason: 'shared_participant_forbidden' });
     expect(prefs.size).toBe(0);
+    expect(mockBroadcastToUserBrowsers).not.toHaveBeenCalled();
+    expect(mockPublishSupervisionDefaultsPush).not.toHaveBeenCalled();
 
     // Owner FULL daemon adds Telegram & dedupes wechat.exe
     mockResolveAuth.mockResolvedValue({ userId: 'u1', serverId: 's1', nodeRole: NODE_ROLE.FULL });
@@ -209,6 +266,17 @@ describe('machine computer use UI-tree blocklist routes', () => {
       defaults: ['WeChat'],
     });
     expect(locks.length).toBe(1);
+    expect(mockBroadcastToUserBrowsers).toHaveBeenLastCalledWith('u1', {
+      type: USER_PREF_CHANGED_WS_TYPE,
+      key: COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY,
+      value: { version: 1, apps: ['WeChat', 'Telegram'] },
+      userId: 'u1',
+    });
+    expect(mockPublishSupervisionDefaultsPush).toHaveBeenLastCalledWith(db, {
+      userId: 'u1',
+      serverIds: [],
+      broadcastUiTreeBlocklistPref: true,
+    });
 
     // Removing WeChat via zh alias removes WeChat
     const rRemoveZh = await app.request('/ui-tree-blocklist', {
@@ -261,13 +329,19 @@ describe('machine computer use UI-tree blocklist routes', () => {
       defaults: ['WeChat'],
     });
 
-    // Invalid payloads return 400 and do not overwrite prefs
+    // Invalid payloads return 400 and do not overwrite prefs or broadcast
     const snapshot = prefs.get(`u1:${COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY}`);
+    const broadcastCountBefore = mockBroadcastToUserBrowsers.mock.calls.length;
+    const dup65 = Array.from({ length: UI_TREE_BLOCKLIST_MAX_APPS + 1 }, () => 'Slack');
     for (const badBody of [
       { action: 'add' },
       { action: 'add', apps: [] },
       { action: 'add', apps: ['   '] },
+      { action: 'add', apps: dup65 },
       { action: 'replace' },
+      { action: 'replace', apps: dup65 },
+      { action: 'reset', apps: ['x'.repeat(UI_TREE_BLOCKLIST_MAX_APP_LENGTH + 1)] },
+      { action: 'reset', apps: dup65 },
       { action: 'invalid' },
       { action: 'reset', extra: true },
       'not-an-object',
@@ -280,6 +354,39 @@ describe('machine computer use UI-tree blocklist routes', () => {
       expect(rBad.status).toBe(400);
       expect(prefs.get(`u1:${COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY}`)).toBe(snapshot);
     }
+    expect(mockBroadcastToUserBrowsers.mock.calls.length).toBe(broadcastCountBefore);
+
+    // Cross-pod delivery re-reads DB and broadcasts normalized user_pref.changed
+    mockBroadcastToUserBrowsers.mockClear();
+    await deliverSupervisionDefaultsPushLocally(db, {
+      userId: 'u1',
+      serverIds: [],
+      broadcastUiTreeBlocklistPref: true,
+    }, () => undefined);
+    expect(mockBroadcastToUserBrowsers).toHaveBeenCalledWith('u1', {
+      type: USER_PREF_CHANGED_WS_TYPE,
+      key: COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY,
+      value: { version: 1, apps: ['WeChat'] },
+      userId: 'u1',
+    });
+
+    // Reverse sync: Web PUT /api/preferences/:key -> GET /ui-tree-blocklist sees latest immediately
+    const prefApp = new Hono<{ Bindings: { DB: Database; JWT_SIGNING_KEY: string } }>();
+    prefApp.use('*', async (c, next) => {
+      c.env = { DB: db, JWT_SIGNING_KEY: 'test-signing-key' };
+      await next();
+    });
+    prefApp.route('/api/preferences', preferencesRoutes);
+    prefApp.route('/', createMachineComputerUseRoutes());
+    mockResolveAuth.mockResolvedValue({ userId: 'u1' });
+    const webPut = await prefApp.request(`/api/preferences/${COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY}`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ value: { version: 1, apps: ['Discord', 'Signal'] } }),
+    });
+    expect(webPut.status).toBe(200);
+    const mcpGet = await prefApp.request('/ui-tree-blocklist');
+    expect(await mcpGet.json()).toEqual({ ok: true, apps: ['Discord', 'Signal'], defaults: ['WeChat'] });
   });
 
   it('rejects caller-supplied uiTreeBlocklist in POST body with 400', async () => {

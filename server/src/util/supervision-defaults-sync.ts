@@ -10,6 +10,11 @@ import {
 } from '../../../shared/non-developer-mode.js';
 import { WsBridge } from '../ws/bridge.js';
 import {
+  COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY,
+  parseStoredUiTreeBlocklistPref,
+  serializeUiTreeBlocklistPref,
+} from '../../../shared/computer-use.js';
+import {
   parseSupervisorDefaultsJson,
   parseSupervisorServerOverrideJson,
   resolveEffectiveSupervisorDefaults,
@@ -332,7 +337,7 @@ export async function deliverSupervisionDefaultsPushLocally(
   db: Database,
   notification: Pick<
     SupervisionDefaultsPushPodNotification,
-    'userId' | 'serverIds' | 'sourceServerId' | 'includeDeviceOverrideServers' | 'broadcastNonDeveloperModePref'
+    'userId' | 'serverIds' | 'sourceServerId' | 'includeDeviceOverrideServers' | 'broadcastNonDeveloperModePref' | 'broadcastUiTreeBlocklistPref'
   >,
   findBridge: (serverId: string) => RebalanceBridgeTarget | undefined,
 ): Promise<number> {
@@ -351,6 +356,19 @@ export async function deliverSupervisionDefaultsPushLocally(
       );
     } catch (err) {
       logger.warn({ err, userId: notification.userId }, 'Failed cross-pod nonDeveloperMode browser pref broadcast');
+    }
+  }
+  if (notification.broadcastUiTreeBlocklistPref) {
+    try {
+      const rawBlocklist = await getUserPref(db, notification.userId, COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY);
+      const payload = serializeUiTreeBlocklistPref(parseStoredUiTreeBlocklistPref(rawBlocklist));
+      broadcastUserPrefChangedToBrowsers(
+        notification.userId,
+        COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY,
+        payload,
+      );
+    } catch (err) {
+      logger.warn({ err, userId: notification.userId }, 'Failed cross-pod UI-tree blocklist browser pref broadcast');
     }
   }
   for (const serverId of notification.serverIds) {

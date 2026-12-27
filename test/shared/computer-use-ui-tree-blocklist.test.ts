@@ -212,6 +212,24 @@ describe('shared UI-tree app blocklist contract', () => {
     expect(applyUiTreeBlocklistMutation(['WeChat'], { action: 'add', apps: ['a'.repeat(UI_TREE_BLOCKLIST_MAX_APP_LENGTH + 1)] }).ok).toBe(false);
     const full = Array.from({ length: UI_TREE_BLOCKLIST_MAX_APPS }, (_, i) => `App${i}`);
     expect(applyUiTreeBlocklistMutation(full, { action: 'add', apps: ['OneMore'] }).ok).toBe(false);
+    const dup65 = Array.from({ length: UI_TREE_BLOCKLIST_MAX_APPS + 1 }, () => 'Slack');
+    expect(applyUiTreeBlocklistMutation(['WeChat'], { action: 'add', apps: dup65 }).ok).toBe(false);
+    expect(applyUiTreeBlocklistMutation(['WeChat'], { action: 'remove', apps: dup65 }).ok).toBe(false);
+    expect(applyUiTreeBlocklistMutation(['WeChat'], { action: 'replace', apps: dup65 }).ok).toBe(false);
+    expect(applyUiTreeBlocklistMutation(['WeChat'], { action: 'reset', apps: dup65 }).ok).toBe(false);
+    expect(applyUiTreeBlocklistMutation(['Slack'], {
+      action: 'reset',
+      apps: ['x'.repeat(UI_TREE_BLOCKLIST_MAX_APP_LENGTH + 1)],
+    }).ok).toBe(false);
+    expect(applyUiTreeBlocklistMutation(['Slack'], {
+      action: 'reset',
+      apps: ['Telegram'],
+    })).toEqual({
+      ok: true,
+      apps: ['WeChat'],
+      added: ['WeChat'],
+      removed: ['Slack'],
+    });
     expect(applyUiTreeBlocklistMutation([], {
       action: 'replace',
       apps: Array.from({ length: UI_TREE_BLOCKLIST_MAX_APPS + 1 }, (_, i) => `App${i}`),

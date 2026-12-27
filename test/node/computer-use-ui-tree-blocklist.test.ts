@@ -608,4 +608,130 @@ describe('daemon UI-tree blocklist resolver & runner interception', () => {
     expect(JSON.stringify(denied)).toContain('scope_forbidden');
     expect(setSpy).toHaveBeenCalledTimes(1);
   });
+
+  it('prevents stale in-flight cold reads, error fallbacks, and explicit GETs from overwriting newer SET cache', async () => {
+    const ocuCalls: string[] = [];
+    setOcuMcpCallHookForTest(async (tool) => {
+      ocuCalls.push(tool);
+      return { content: [{ type: 'text', text: 'App: ok' }] };
+    });
+
+    const deferred = <T,>() => {
+      let resolve!: (value: T) => void;
+      let reject!: (err: unknown) => void;
+      const promise = new Promise<T>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      return { promise, resolve, reject };
+    };
+
+    // Case 1: stale cold GET resolves with ['WeChat'] AFTER SET added 'Slack'
+    const coldGet = deferred<Response>();
+    let getCount = 0;
+    const fetchMock = vi.fn<typeof globalThis.fetch>(async (_input, init) => {
+      if ((init?.method ?? 'GET') === 'GET') {
+        getCount += 1;
+        if (getCount === 1) return coldGet.promise;
+        throw new Error('unexpected GET');
+      }
+      const body = JSON.parse(String(init?.body)) as { action: string; apps?: string[] };
+      const apps = body.action === 'add' ? ['WeChat', ...(body.apps ?? [])] : ['WeChat'];
+      return new Response(JSON.stringify({ ok: true, apps, added: body.apps ?? [], removed: [], defaults: ['WeChat'] }), { status: 200 });
+    });
+
+    const deps = createDaemonMachineToolDeps({
+      loadCredential: async () => ({ serverUrl: 'https://example.test', serverId: 'srv-race-1', token: 'tok-1' }),
+      fetch: fetchMock,
+    });
+
+    const coldCallPromise = deps.computerUseCall!({
+      machine: 'local',
+      tool: COMPUTER_USE_ACCESSIBILITY_TREE_TOOL,
+      arguments: { app: 'Safari' },
+    });
+    // Wait until cold GET is actually in flight
+    await vi.waitFor(() => expect(getCount).toBe(1));
+
+    // SET completes while cold GET is still pending
+    expect((await deps.uiTreeBlocklistSet!({ action: 'add', apps: ['Slack'] })).ok).toBe(true);
+
+    // Stale cold GET finishes with old ['WeChat'] list -> must NOT overwrite cache
+    coldGet.resolve(new Response(JSON.stringify({ ok: true, apps: ['WeChat'], defaults: ['WeChat'] }), { status: 200 }));
+    await coldCallPromise;
+
+    const afterStaleSuccess = await deps.computerUseCall!({
+      machine: 'local',
+      tool: COMPUTER_USE_ACCESSIBILITY_TREE_TOOL,
+      arguments: { app: 'Slack' },
+    });
+    expect(afterStaleSuccess.outcome).toBe('tool_error');
+    if (afterStaleSuccess.outcome === 'tool_error') {
+      expect(afterStaleSuccess.result.error).toBe('ui_tree_app_blocked:Slack');
+    }
+
+    // Case 2: stale cold GET rejects (error fallback) AFTER SET added 'Telegram'
+    const failingGet = deferred<Response>();
+    let failGetCount = 0;
+    const failFetch = vi.fn<typeof globalThis.fetch>(async (_input, init) => {
+      if ((init?.method ?? 'GET') === 'GET') {
+        failGetCount += 1;
+        return failingGet.promise;
+      }
+      return new Response(JSON.stringify({ ok: true, apps: ['WeChat', 'Telegram'], added: ['Telegram'], removed: [], defaults: ['WeChat'] }), { status: 200 });
+    });
+    const failDeps = createDaemonMachineToolDeps({
+      loadCredential: async () => ({ serverUrl: 'https://example.test', serverId: 'srv-race-2', token: 'tok-2' }),
+      fetch: failFetch,
+    });
+    const failColdCall = failDeps.computerUseCall!({
+      machine: 'local',
+      tool: COMPUTER_USE_ACCESSIBILITY_TREE_TOOL,
+      arguments: { app: 'Safari' },
+    });
+    await vi.waitFor(() => expect(failGetCount).toBe(1));
+    expect((await failDeps.uiTreeBlocklistSet!({ action: 'add', apps: ['Telegram'] })).ok).toBe(true);
+    failingGet.reject(new Error('network_down'));
+    await failColdCall;
+
+    const afterStaleError = await failDeps.computerUseCall!({
+      machine: 'local',
+      tool: COMPUTER_USE_ACCESSIBILITY_TREE_TOOL,
+      arguments: { app: 'Telegram' },
+    });
+    expect(afterStaleError.outcome).toBe('tool_error');
+    if (afterStaleError.outcome === 'tool_error') {
+      expect(afterStaleError.result.error).toBe('ui_tree_app_blocked:Telegram');
+    }
+
+    // Case 3: explicit uiTreeBlocklistGet finishes AFTER SET -> keeps & returns confirmed newer list
+    const slowGet = deferred<Response>();
+    let explicitGetCount = 0;
+    const explicitFetch = vi.fn<typeof globalThis.fetch>(async (_input, init) => {
+      if ((init?.method ?? 'GET') === 'GET') {
+        explicitGetCount += 1;
+        return slowGet.promise;
+      }
+      return new Response(JSON.stringify({ ok: true, apps: ['WeChat', 'Discord'], added: ['Discord'], removed: [], defaults: ['WeChat'] }), { status: 200 });
+    });
+    const explicitDeps = createDaemonMachineToolDeps({
+      loadCredential: async () => ({ serverUrl: 'https://example.test', serverId: 'srv-race-3', token: 'tok-3' }),
+      fetch: explicitFetch,
+    });
+    const pendingGet = explicitDeps.uiTreeBlocklistGet!();
+    await vi.waitFor(() => expect(explicitGetCount).toBe(1));
+    expect((await explicitDeps.uiTreeBlocklistSet!({ action: 'add', apps: ['Discord'] })).ok).toBe(true);
+    slowGet.resolve(new Response(JSON.stringify({ ok: true, apps: ['WeChat'], defaults: ['WeChat'] }), { status: 200 }));
+    expect(await pendingGet).toEqual({ ok: true, apps: ['WeChat', 'Discord'], defaults: ['WeChat'] });
+
+    const afterStaleExplicit = await explicitDeps.computerUseCall!({
+      machine: 'local',
+      tool: COMPUTER_USE_ACCESSIBILITY_TREE_TOOL,
+      arguments: { app: 'Discord' },
+    });
+    expect(afterStaleExplicit.outcome).toBe('tool_error');
+    if (afterStaleExplicit.outcome === 'tool_error') {
+      expect(afterStaleExplicit.result.error).toBe('ui_tree_app_blocked:Discord');
+    }
+  });
 });

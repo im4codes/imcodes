@@ -209,6 +209,7 @@ export interface SupervisionDefaultsPushPodNotification {
   sourceServerId?: string;
   includeDeviceOverrideServers?: boolean;
   broadcastNonDeveloperModePref?: boolean;
+  broadcastUiTreeBlocklistPref?: boolean;
 }
 
 export interface CloudDocAutoSummaryPodNotification {
@@ -1205,10 +1206,16 @@ export class DaemonPodRebalancer {
       sourceServerId?: string;
       includeDeviceOverrideServers?: boolean;
       broadcastNonDeveloperModePref?: boolean;
+      broadcastUiTreeBlocklistPref?: boolean;
     },
   ): Promise<boolean> {
     const serverIds = [...new Set(input.serverIds.filter((id) => typeof id === 'string' && id.trim().length > 0))];
-    if (!input.userId.trim() || (serverIds.length === 0 && !input.broadcastNonDeveloperModePref)) return false;
+    if (
+      !input.userId.trim()
+      || (serverIds.length === 0 && !input.broadcastNonDeveloperModePref && !input.broadcastUiTreeBlocklistPref)
+    ) {
+      return false;
+    }
     const envelope: SupervisionDefaultsPushPodNotification = {
       originPodId: this.getPodId(),
       ts: this.getNow(),
@@ -1217,6 +1224,7 @@ export class DaemonPodRebalancer {
       ...(input.sourceServerId?.trim() ? { sourceServerId: input.sourceServerId.trim() } : {}),
       ...(input.includeDeviceOverrideServers ? { includeDeviceOverrideServers: true } : {}),
       ...(input.broadcastNonDeveloperModePref ? { broadcastNonDeveloperModePref: true } : {}),
+      ...(input.broadcastUiTreeBlocklistPref ? { broadcastUiTreeBlocklistPref: true } : {}),
     };
     return this.publishChannelMessage(
       db,
@@ -1513,7 +1521,11 @@ export class DaemonPodRebalancer {
     const handler = defaultSupervisionDefaultsPushHandler;
     if (!db || !handler) return false;
     const serverIds = candidate.serverIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0);
-    if (serverIds.length === 0 && candidate.broadcastNonDeveloperModePref !== true) return false;
+    if (
+      serverIds.length === 0
+      && candidate.broadcastNonDeveloperModePref !== true
+      && candidate.broadcastUiTreeBlocklistPref !== true
+    ) return false;
     await handler(
       db,
       {
@@ -1529,6 +1541,9 @@ export class DaemonPodRebalancer {
           : {}),
         ...(candidate.broadcastNonDeveloperModePref === true
           ? { broadcastNonDeveloperModePref: true }
+          : {}),
+        ...(candidate.broadcastUiTreeBlocklistPref === true
+          ? { broadcastUiTreeBlocklistPref: true }
           : {}),
       },
       this.findBridge,

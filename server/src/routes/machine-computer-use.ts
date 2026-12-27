@@ -40,6 +40,7 @@ import {
 } from '../../../shared/computer-use.js';
 import { isSessionResourceOwnerIdentity } from '../../../shared/session-resource-lifecycle.js';
 import { getUserPref, setUserPref } from '../db/queries.js';
+import { broadcastUserPrefChangedToBrowsers } from '../util/supervision-defaults-sync.js';
 import { CONTROLLED_NODE_AUTO_UNLOCK_CAPABILITY } from '../../../shared/controlled-node-auto-unlock.js';
 import { validateControlledNodeCapabilities } from '../../../shared/controlled-node-capabilities.js';
 import { DAEMON_MSG } from '../../../shared/daemon-events.js';
@@ -302,6 +303,19 @@ export function createMachineComputerUseRoutes(dispatcher?: ComputerUseDispatche
       : await applyWithDb(c.env.DB);
     if (!result.ok) {
       return c.json({ error: COMPUTER_USE_HTTP_REASON.INVALID_REQUEST, message: result.error }, 400);
+    }
+    const persistedPayload = serializeUiTreeBlocklistPref(result.apps);
+    broadcastUserPrefChangedToBrowsers(
+      auth.userId,
+      COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY,
+      persistedPayload,
+    );
+    if (typeof daemonPodRebalancer.publishSupervisionDefaultsPush === 'function') {
+      await daemonPodRebalancer.publishSupervisionDefaultsPush(c.env.DB, {
+        userId: auth.userId,
+        serverIds: [],
+        broadcastUiTreeBlocklistPref: true,
+      }).catch(() => false);
     }
     return c.json({
       ok: true,
