@@ -99,6 +99,7 @@ const RELAY_CHANNELS = {
   saveApiKey: 'imcodes:pc-relay:save-api-key',
   removeCredential: 'imcodes:pc-relay:remove-credential',
   fetch: 'imcodes:pc-relay:fetch',
+  cancelFetch: 'imcodes:pc-relay:cancel-fetch',
 } as const;
 
 const currentProtocol = (globalThis as { location?: { protocol?: string } }).location?.protocol ?? '';
@@ -395,8 +396,12 @@ if (isHttpContext) {
       method?: string;
       headers?: Record<string, string>;
       body?: string;
+      bodyBytes?: Uint8Array;
+      requestId?: string;
       timeoutMs?: number;
     }) => ipcRenderer.invoke(RELAY_CHANNELS.fetch, input),
+    cancelFetch: (input: { origin: string; requestId: string }) =>
+      ipcRenderer.invoke(RELAY_CHANNELS.cancelFetch, input),
   });
 
   const rawAppVersion = typeof process !== 'undefined' && typeof process.env?.IMCODES_PC_APP_VERSION === 'string'

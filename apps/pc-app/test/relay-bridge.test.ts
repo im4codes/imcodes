@@ -492,4 +492,111 @@ describe('relay-bridge security, encryption, and CSP', () => {
       vi.useRealTimers();
     }
   });
+
+  it('proxies binary bodyBytes uploads with relay auth and validates body constraints', async () => {
+    store.addServer('https://relay-b.example', 'Relay B');
+    let capturedInit: RequestInit | undefined;
+    let capturedUrl = '';
+    const netFetch = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.endsWith('/api/auth/user/me')) {
+        return jsonResponse({ id: 'u-1', username: 'alice' });
+      }
+      capturedUrl = url;
+      capturedInit = init;
+      return new Response(JSON.stringify({ ok: true, attachment: { id: 'att-bin-1', originalName: 'a.bin' } }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    const bridge = createPcAppRelayBridge({
+      userDataDir: tempDir,
+      store,
+      isTrustedSender: () => true,
+      safeStorage: createFakeSafeStorage(),
+      netFetch,
+    });
+    expect((await bridge.saveApiKey({ origin: 'https://relay-b.example', apiKey: 'key_bin' })).ok).toBe(true);
+
+    const payload = new Uint8Array([0, 1, 2, 254, 255]);
+    const res = await bridge.fetch({
+      origin: 'https://relay-b.example',
+      path: '/api/server/srv-1/upload',
+      method: 'POST',
+      headers: { 'Content-Type': 'multipart/form-data; boundary=abc' },
+      bodyBytes: payload,
+    });
+    expect(res.ok).toBe(true);
+    expect(capturedUrl).toBe('https://relay-b.example/api/server/srv-1/upload');
+    expect((capturedInit?.headers as Record<string, string>)?.Authorization).toBe('Bearer key_bin');
+    expect((capturedInit?.headers as Record<string, string>)?.['Content-Type']).toBe('multipart/form-data; boundary=abc');
+    expect(Array.from(capturedInit?.body as Uint8Array)).toEqual([0, 1, 2, 254, 255]);
+
+    const mixed = await bridge.fetch({
+      origin: 'https://relay-b.example',
+      path: '/api/server/srv-1/upload',
+      method: 'POST',
+      body: 'text',
+      bodyBytes: payload,
+    });
+    expect(mixed).toEqual({ ok: false, error: 'invalid_body' });
+
+    const invalidType = await bridge.fetch({
+      origin: 'https://relay-b.example',
+      path: '/api/server/srv-1/upload',
+      method: 'POST',
+      bodyBytes: 'not-bytes' as unknown as Uint8Array,
+    });
+    expect(invalidType).toEqual({ ok: false, error: 'invalid_body' });
+
+    const tooLarge = await bridge.fetch({
+      origin: 'https://relay-b.example',
+      path: '/api/server/srv-1/upload',
+      method: 'POST',
+      bodyBytes: new Uint8Array(32 * 1024 * 1024 + 1),
+    });
+    expect(tooLarge).toEqual({ ok: false, error: 'body_too_large' });
+  });
+
+  it('cancels an in-flight upload by requestId only for the matching trusted origin', async () => {
+    store.addServer('https://relay-b.example', 'Relay B');
+    store.addServer('https://relay-c.example', 'Relay C');
+    let observedSignal: AbortSignal | undefined;
+    const netFetch = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.endsWith('/api/auth/user/me')) {
+        return jsonResponse({ id: 'u-1', username: 'alice' });
+      }
+      observedSignal = init?.signal ?? undefined;
+      return new Promise<Response>(() => {});
+    });
+
+    const bridge = createPcAppRelayBridge({
+      userDataDir: tempDir,
+      store,
+      isTrustedSender: () => true,
+      safeStorage: createFakeSafeStorage(),
+      netFetch,
+    });
+    expect((await bridge.saveApiKey({ origin: 'https://relay-b.example', apiKey: 'key_cancel' })).ok).toBe(true);
+
+    const inflight = bridge.fetch({
+      origin: 'https://relay-b.example',
+      path: '/api/server/srv-1/upload',
+      method: 'POST',
+      bodyBytes: new Uint8Array([1, 2, 3]),
+      requestId: 'req-upload-1',
+    });
+
+    await new Promise((r) => setTimeout(r, 10));
+    expect(observedSignal?.aborted).toBe(false);
+
+    // Mismatched origin MUST NOT cancel Relay B's upload.
+    expect(bridge.cancelFetch({ origin: 'https://relay-c.example', requestId: 'req-upload-1' })).toEqual({ ok: true });
+    expect(observedSignal?.aborted).toBe(false);
+
+    // Matching origin cancels it immediately.
+    expect(bridge.cancelFetch({ origin: 'https://relay-b.example', requestId: 'req-upload-1' })).toEqual({ ok: true });
+    expect(observedSignal?.aborted).toBe(true);
+    expect(await inflight).toEqual({ ok: false, error: 'request_canceled' });
+  });
 });

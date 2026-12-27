@@ -86,8 +86,11 @@ export interface PcAppRelaysBridge {
     method?: string;
     headers?: Record<string, string>;
     body?: string;
+    bodyBytes?: Uint8Array;
+    requestId?: string;
     timeoutMs?: number;
   }) => Promise<PcAppRelayFetchSuccess | PcAppRelayErrorResult>;
+  cancelFetch?: (input: { origin: string; requestId: string }) => Promise<{ ok: true } | PcAppRelayErrorResult>;
 }
 
 export interface ExternalRelayProfile {

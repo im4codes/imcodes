@@ -374,8 +374,88 @@ describe('Multi-relay timeline & attachment isolation (Round 2 P0 closure)', () 
     });
     expect(anchorClicks[anchorClicks.length - 1]).toContain(EXTERNAL_ORIGIN);
 
-    // 8. uploadFile on PC App fails closed for external relay without touching primary relay.
-    const file = new File(['hello'], 'hello.txt', { type: 'text/plain' });
+    // 8. uploadFile on PC App uploads binary multipart bodyBytes through the authorized external relay bridge.
+    let capturedUploadBody: Uint8Array | undefined;
+    let capturedUploadContentType = '';
+    const cancelFetch = vi.fn(async () => ({ ok: true as const }));
+    const uploadBridge = makeBridge(async ({ origin, path, method, headers, bodyBytes, requestId }) => {
+      expect(origin).toBe(EXTERNAL_ORIGIN);
+      if (path.includes('/upload') && method === 'POST') {
+        expect(typeof requestId).toBe('string');
+        capturedUploadContentType = headers?.['Content-Type'] ?? '';
+        capturedUploadBody = bodyBytes;
+        return {
+          ok: true as const,
+          status: 200,
+          statusText: 'OK',
+          headers: { 'content-type': 'application/x-ndjson' },
+          bodyText: `${JSON.stringify({ type: 'file.upload_progress', loaded: 5, total: 5 })}\n${JSON.stringify({
+            type: 'file.upload_done',
+            attachment: { id: 'att-ext-uploaded', originalName: 'hello.txt', size: 5 },
+          })}\n`,
+        };
+      }
+      return bridge.fetch({ origin, path, method, headers, bodyBytes, requestId });
+    });
+    uploadBridge.cancelFetch = cancelFetch;
+    (globalThis as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__ = { relays: uploadBridge };
+
+    const file = new File([new Uint8Array([0x00, 0x01, 0x68, 0x65, 0x6c, 0x6c, 0x6f, 0xfe, 0xff])], 'hello.bin', { type: 'application/octet-stream' });
+    const progressEvents: number[] = [];
+    const uploadRes = await uploadFile(
+      SERVER_ID,
+      file,
+      (pct) => progressEvents.push(pct),
+      undefined,
+      undefined,
+      SESSION_NAME,
+      undefined,
+      { externalRelayOrigin: EXTERNAL_ORIGIN },
+    );
+    expect(uploadRes).toEqual({
+      ok: true,
+      attachment: { id: 'att-ext-uploaded', originalName: 'hello.txt', size: 5 },
+    });
+    expect(capturedUploadContentType).toMatch(/^multipart\/form-data; boundary=/);
+    expect(capturedUploadBody).toBeInstanceOf(Uint8Array);
+    const decodedUpload = new TextDecoder().decode(capturedUploadBody!);
+    expect(decodedUpload).toContain('filename="hello.bin"');
+    // Verify exact raw binary bytes survived multipart serialization without UTF-8 corruption.
+    const raw = capturedUploadBody!;
+    const marker = [0x00, 0x01, 0x68, 0x65, 0x6c, 0x6c, 0x6f, 0xfe, 0xff];
+    const foundBinary = raw.some((_, idx) => marker.every((b, j) => raw[idx + j] === b));
+    expect(foundBinary).toBe(true);
+    expect(progressEvents[progressEvents.length - 1]).toBe(100);
+
+    // 8b. Aborting an in-flight PC App external upload invokes cancelFetch and rejects with AbortError.
+    let cancelRequestId = '';
+    const stallBridge = makeBridge(async ({ requestId }) => {
+      cancelRequestId = requestId ?? '';
+      return new Promise(() => {});
+    });
+    stallBridge.cancelFetch = cancelFetch;
+    (globalThis as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__ = { relays: stallBridge };
+    const abortCtrl = new AbortController();
+    const abortedUpload = uploadFile(
+      SERVER_ID,
+      file,
+      undefined,
+      undefined,
+      abortCtrl.signal,
+      SESSION_NAME,
+      undefined,
+      { externalRelayOrigin: EXTERNAL_ORIGIN },
+    );
+    await waitFor(() => expect(cancelRequestId).not.toBe(''));
+    abortCtrl.abort();
+    await expect(abortedUpload).rejects.toMatchObject({ name: 'AbortError' });
+    expect(cancelFetch).toHaveBeenCalledWith({ origin: EXTERNAL_ORIGIN, requestId: cancelRequestId });
+
+    // Restore standard bridge for UI checks below.
+    (globalThis as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__ = { relays: bridge };
+
+    // 8c. Plain web (no PC App bridge, non-native) still fails closed without touching primary relay.
+    delete (globalThis as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__;
     await expect(
       uploadFile(SERVER_ID, file, undefined, undefined, undefined, SESSION_NAME, undefined, {
         externalRelayOrigin: EXTERNAL_ORIGIN,
@@ -384,6 +464,7 @@ describe('Multi-relay timeline & attachment isolation (Round 2 P0 closure)', () 
       status: 503,
       body: 'external_relay_http_upload_unsupported',
     });
+    (globalThis as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__ = { relays: bridge };
 
     // Zero calls to primary relay across the entire test!
     for (const call of fetchSpy.mock.calls) {

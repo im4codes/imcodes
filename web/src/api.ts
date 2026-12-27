@@ -4621,6 +4621,7 @@ export async function uploadFile(
   const externalRelayOrigin = options?.externalRelayOrigin?.trim() || null;
   let externalBearer: string | null = null;
   let resolvedExternalOrigin: string | null = null;
+  let usePcBridgeUpload = false;
   if (externalRelayOrigin) {
     const { getPcAppRelaysBridge, normalizeRelayOrigin } = await import('./multi-relay.js');
     const normalizedExt = normalizeRelayOrigin(externalRelayOrigin);
@@ -4628,14 +4629,17 @@ export async function uploadFile(
     const normalizedPrimary = normalizeRelayOrigin(_baseUrl || (typeof window !== 'undefined' ? window.location.origin : ''));
     if (!normalizedPrimary || normalizedExt !== normalizedPrimary) {
       resolvedExternalOrigin = normalizedExt;
-      if (getPcAppRelaysBridge() || !isNative()) {
+      if (getPcAppRelaysBridge()) {
+        usePcBridgeUpload = true;
+      } else if (!isNative()) {
         throw new ApiError(503, 'external_relay_http_upload_unsupported');
+      } else {
+        const { getActiveAccountId, getSavedAccountCredentials } = await import('./biometric-auth-v3.js');
+        const activeUserId = await getActiveAccountId(normalizedExt);
+        const creds = activeUserId ? await getSavedAccountCredentials(normalizedExt, activeUserId) : null;
+        if (!creds?.apiKey) throw new ApiError(401, 'missing_credential');
+        externalBearer = creds.apiKey;
       }
-      const { getActiveAccountId, getSavedAccountCredentials } = await import('./biometric-auth-v3.js');
-      const activeUserId = await getActiveAccountId(normalizedExt);
-      const creds = activeUserId ? await getSavedAccountCredentials(normalizedExt, activeUserId) : null;
-      if (!creds?.apiKey) throw new ApiError(401, 'missing_credential');
-      externalBearer = creds.apiKey;
     }
   }
   return withBackgroundTransferKeepAlive(async () => {
@@ -4672,7 +4676,7 @@ export async function uploadFile(
     if (!clientUploadId) {
       const result = await uploadFileRequest({
         serverId, file, wholeFile: file, offset: 0, emitProgress, signal, sessionName, destinationDirectory,
-        ...(resolvedExternalOrigin ? { externalRelayOrigin: resolvedExternalOrigin, externalBearer } : {}),
+        ...(resolvedExternalOrigin ? { externalRelayOrigin: resolvedExternalOrigin, externalBearer, usePcBridgeUpload } : {}),
       });
       if (!('attachment' in result)) throw new ApiError(500, 'upload_incomplete');
       return result;
@@ -4696,7 +4700,7 @@ export async function uploadFile(
           signal,
           sessionName,
           destinationDirectory,
-          ...(resolvedExternalOrigin ? { externalRelayOrigin: resolvedExternalOrigin, externalBearer } : {}),
+          ...(resolvedExternalOrigin ? { externalRelayOrigin: resolvedExternalOrigin, externalBearer, usePcBridgeUpload } : {}),
         });
         if ('attachment' in result) return result;
         if (!Number.isSafeInteger(result.committedBytes)
@@ -4764,8 +4768,10 @@ function uploadFileRequest(options: {
   destinationDirectory?: string;
   externalRelayOrigin?: string | null;
   externalBearer?: string | null;
+  usePcBridgeUpload?: boolean;
 }): Promise<UploadFileRequestResult> {
   assertHttpFileRelayEnabled();
+  const send = options.usePcBridgeUpload ? sendUploadFileViaPcBridge : sendUploadFileXhr;
   const maybeBlob = materializeBlob(options.file);
   if (maybeBlob instanceof Promise) {
     return maybeBlob.then((realBlob) => {
@@ -4774,10 +4780,244 @@ function uploadFileRequest(options: {
         error.name = 'AbortError';
         throw error;
       }
-      return sendUploadFileXhr({ ...options, file: realBlob });
+      return send({ ...options, file: realBlob });
     });
   }
-  return sendUploadFileXhr({ ...options, file: maybeBlob });
+  return send({ ...options, file: maybeBlob });
+}
+
+function buildUploadFormData(options: {
+  file: Blob;
+  wholeFile: File;
+  offset: number;
+  clientUploadId?: string;
+  destinationDirectory?: string;
+}): FormData {
+  const form = new FormData();
+  form.append(FILE_TRANSFER_RESUMABLE_UPLOAD_FIELD.FILE, options.file, options.wholeFile.name);
+  if (options.clientUploadId) {
+    form.append(FILE_TRANSFER_RESUMABLE_UPLOAD_FIELD.CLIENT_UPLOAD_ID, options.clientUploadId);
+    form.append(FILE_TRANSFER_RESUMABLE_UPLOAD_FIELD.OFFSET, String(options.offset));
+    form.append(FILE_TRANSFER_RESUMABLE_UPLOAD_FIELD.TOTAL_SIZE, String(options.wholeFile.size));
+    form.append(FILE_TRANSFER_RESUMABLE_UPLOAD_FIELD.ORIGINAL_NAME, options.wholeFile.name || 'file');
+    form.append(FILE_TRANSFER_RESUMABLE_UPLOAD_FIELD.LAST_MODIFIED, String(options.wholeFile.lastModified));
+  }
+  if (options.destinationDirectory) {
+    form.append(FILE_TRANSFER_RESUMABLE_UPLOAD_FIELD.DESTINATION_DIRECTORY, options.destinationDirectory);
+  }
+  return form;
+}
+
+function parseUploadHttpError(status: number, responseText: string): ApiError {
+  let committedBytes = -1;
+  try {
+    const parsed = JSON.parse(responseText) as { committedBytes?: unknown };
+    if (typeof parsed.committedBytes === 'number' && Number.isSafeInteger(parsed.committedBytes)) {
+      committedBytes = parsed.committedBytes;
+    }
+  } catch { /* ApiError retains the raw response below */ }
+  return status === 409 && committedBytes >= 0
+    ? new ResumableUploadOffsetError(status, responseText, committedBytes)
+    : new ApiError(status, responseText);
+}
+
+function createUploadAbortError(): Error {
+  const error = new Error('upload_canceled');
+  error.name = 'AbortError';
+  return error;
+}
+
+function sanitizeMultipartHeaderParam(value: string): string {
+  return value.replace(/[\r\n"]/g, '_');
+}
+
+async function readBlobBytes(blob: Blob): Promise<Uint8Array> {
+  if (typeof blob.arrayBuffer === 'function') {
+    return new Uint8Array(await blob.arrayBuffer());
+  }
+  return new Promise<Uint8Array>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (reader.result instanceof ArrayBuffer) {
+        resolve(new Uint8Array(reader.result));
+      } else {
+        reject(new ApiError(500, 'upload_read_failed'));
+      }
+    };
+    reader.onerror = () => reject(reader.error ?? new ApiError(500, 'upload_read_failed'));
+    reader.readAsArrayBuffer(blob);
+  });
+}
+
+async function encodeMultipartUploadBody(options: {
+  file: Blob;
+  wholeFile: File;
+  offset: number;
+  clientUploadId?: string;
+  destinationDirectory?: string;
+}): Promise<{ contentType: string; bodyBytes: Uint8Array }> {
+  const encoder = new TextEncoder();
+  const boundary = `----imcodes-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+  const parts: Uint8Array[] = [];
+  const pushField = (name: string, value: string) => {
+    parts.push(encoder.encode(
+      `--${boundary}\r\nContent-Disposition: form-data; name="${sanitizeMultipartHeaderParam(name)}"\r\n\r\n${value}\r\n`,
+    ));
+  };
+
+  if (options.clientUploadId) {
+    pushField(FILE_TRANSFER_RESUMABLE_UPLOAD_FIELD.CLIENT_UPLOAD_ID, options.clientUploadId);
+    pushField(FILE_TRANSFER_RESUMABLE_UPLOAD_FIELD.OFFSET, String(options.offset));
+    pushField(FILE_TRANSFER_RESUMABLE_UPLOAD_FIELD.TOTAL_SIZE, String(options.wholeFile.size));
+    pushField(FILE_TRANSFER_RESUMABLE_UPLOAD_FIELD.ORIGINAL_NAME, options.wholeFile.name || 'file');
+    pushField(FILE_TRANSFER_RESUMABLE_UPLOAD_FIELD.LAST_MODIFIED, String(options.wholeFile.lastModified));
+  }
+  if (options.destinationDirectory) {
+    pushField(FILE_TRANSFER_RESUMABLE_UPLOAD_FIELD.DESTINATION_DIRECTORY, options.destinationDirectory);
+  }
+
+  const fileName = sanitizeMultipartHeaderParam(options.wholeFile.name || 'file');
+  const fileMime = (options.file.type || options.wholeFile.type || 'application/octet-stream').replace(/[\r\n]/g, '');
+  parts.push(encoder.encode(
+    `--${boundary}\r\nContent-Disposition: form-data; name="${sanitizeMultipartHeaderParam(FILE_TRANSFER_RESUMABLE_UPLOAD_FIELD.FILE)}"; filename="${fileName}"\r\nContent-Type: ${fileMime}\r\n\r\n`,
+  ));
+  parts.push(await readBlobBytes(options.file));
+  parts.push(encoder.encode(`\r\n--${boundary}--\r\n`));
+
+  let totalLength = 0;
+  for (const part of parts) totalLength += part.byteLength;
+  const bodyBytes = new Uint8Array(totalLength);
+  let cursor = 0;
+  for (const part of parts) {
+    bodyBytes.set(part, cursor);
+    cursor += part.byteLength;
+  }
+  return {
+    contentType: `multipart/form-data; boundary=${boundary}`,
+    bodyBytes,
+  };
+}
+
+async function sendUploadFileViaPcBridge(options: {
+  serverId: string;
+  file: Blob;
+  wholeFile: File;
+  offset: number;
+  clientUploadId?: string;
+  emitProgress: (pct: number) => void;
+  signal?: AbortSignal;
+  sessionName?: string;
+  destinationDirectory?: string;
+  externalRelayOrigin?: string | null;
+}): Promise<UploadFileRequestResult> {
+  if (options.signal?.aborted) throw createUploadAbortError();
+  const origin = options.externalRelayOrigin;
+  if (!origin) throw new ApiError(0, 'invalid_relay_origin');
+  const { getPcAppRelaysBridge } = await import('./multi-relay.js');
+  const bridge = getPcAppRelaysBridge();
+  if (!bridge) throw new ApiError(503, 'external_relay_http_upload_unsupported');
+  if (options.signal?.aborted) throw createUploadAbortError();
+
+  const { contentType, bodyBytes } = await encodeMultipartUploadBody(options);
+  if (options.signal?.aborted) throw createUploadAbortError();
+
+  const path = withSessionName(`/api/server/${encodeURIComponent(options.serverId)}/upload`, options.sessionName);
+  const requestId = `upload-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  let settled = false;
+  const res = await new Promise<Awaited<ReturnType<typeof bridge.fetch>>>((resolve, reject) => {
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      void bridge.cancelFetch?.({ origin, requestId });
+      reject(createUploadAbortError());
+    };
+    options.signal?.addEventListener('abort', onAbort, { once: true });
+    bridge.fetch({
+      origin,
+      path,
+      method: 'POST',
+      headers: {
+        Accept: 'application/x-ndjson, application/json',
+        'Content-Type': contentType,
+      },
+      bodyBytes,
+      requestId,
+      timeoutMs: 120_000,
+    }).then(
+      (result) => {
+        options.signal?.removeEventListener('abort', onAbort);
+        if (settled) return;
+        settled = true;
+        resolve(result);
+      },
+      (err) => {
+        options.signal?.removeEventListener('abort', onAbort);
+        if (settled) return;
+        settled = true;
+        reject(err);
+      },
+    );
+  });
+
+  if (!res.ok) {
+    if (res.error === 'request_canceled' || options.signal?.aborted) {
+      throw createUploadAbortError();
+    }
+    const status = res.error === 'body_too_large'
+      ? 413
+      : res.error === 'missing_credential'
+        ? 401
+        : res.error === 'untrusted_origin'
+          ? 403
+          : 0;
+    throw new ApiError(status, res.error || 'upload_failed');
+  }
+  if (res.status < 200 || res.status >= 300) {
+    throw parseUploadHttpError(res.status, res.bodyText);
+  }
+  const browserUploadWeight = 50;
+  const daemonDownloadWeight = 50;
+  let finalPayload: UploadFileRequestResult | null = null;
+  let streamError: ApiError | null = null;
+  for (const line of res.bodyText.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    let msg: Record<string, unknown>;
+    try {
+      msg = JSON.parse(trimmed) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    if (msg.type === 'file.upload_progress') {
+      const loaded = typeof msg.loaded === 'number' ? msg.loaded : 0;
+      const total = typeof msg.total === 'number' && msg.total > 0 ? msg.total : options.wholeFile.size;
+      const daemonPct = total > 0 ? Math.min(1, loaded / total) : 0;
+      options.emitProgress(Math.min(99, browserUploadWeight + daemonPct * daemonDownloadWeight));
+      continue;
+    }
+    if (msg.type === 'file.upload_done' && msg.attachment) {
+      finalPayload = { ok: true, attachment: msg.attachment as AttachmentRefResponse };
+      options.emitProgress(100);
+      continue;
+    }
+    if (msg.type === 'file.upload_error') {
+      const message = typeof msg.error === 'string'
+        ? msg.error
+        : typeof msg.message === 'string'
+          ? msg.message
+          : 'upload_failed';
+      streamError = new ApiError(res.status >= 400 ? res.status : 500, message);
+    }
+  }
+  if (finalPayload) return finalPayload;
+  if (streamError) throw streamError;
+  try {
+    const parsed = JSON.parse(res.bodyText) as UploadFileRequestResult;
+    if ('attachment' in parsed) options.emitProgress(100);
+    return parsed;
+  } catch {
+    throw new ApiError(res.status, 'Invalid JSON response');
+  }
 }
 
 function sendUploadFileXhr(options: {
@@ -4793,18 +5033,7 @@ function sendUploadFileXhr(options: {
   externalRelayOrigin?: string | null;
   externalBearer?: string | null;
 }): Promise<UploadFileRequestResult> {
-  const form = new FormData();
-  form.append(FILE_TRANSFER_RESUMABLE_UPLOAD_FIELD.FILE, options.file, options.wholeFile.name);
-  if (options.clientUploadId) {
-    form.append(FILE_TRANSFER_RESUMABLE_UPLOAD_FIELD.CLIENT_UPLOAD_ID, options.clientUploadId);
-    form.append(FILE_TRANSFER_RESUMABLE_UPLOAD_FIELD.OFFSET, String(options.offset));
-    form.append(FILE_TRANSFER_RESUMABLE_UPLOAD_FIELD.TOTAL_SIZE, String(options.wholeFile.size));
-    form.append(FILE_TRANSFER_RESUMABLE_UPLOAD_FIELD.ORIGINAL_NAME, options.wholeFile.name || 'file');
-    form.append(FILE_TRANSFER_RESUMABLE_UPLOAD_FIELD.LAST_MODIFIED, String(options.wholeFile.lastModified));
-  }
-  if (options.destinationDirectory) {
-    form.append(FILE_TRANSFER_RESUMABLE_UPLOAD_FIELD.DESTINATION_DIRECTORY, options.destinationDirectory);
-  }
+  const form = buildUploadFormData(options);
   const browserUploadWeight = 50;
   const daemonDownloadWeight = 50;
 
@@ -4963,16 +5192,7 @@ function sendUploadFileXhr(options: {
         }
         catch { reject(new ApiError(xhr.status, 'Invalid JSON response')); }
       } else {
-        let committedBytes = -1;
-        try {
-          const parsed = JSON.parse(xhr.responseText) as { committedBytes?: unknown };
-          if (typeof parsed.committedBytes === 'number' && Number.isSafeInteger(parsed.committedBytes)) {
-            committedBytes = parsed.committedBytes;
-          }
-        } catch { /* ApiError retains the raw response below */ }
-        reject(xhr.status === 409 && committedBytes >= 0
-          ? new ResumableUploadOffsetError(xhr.status, xhr.responseText, committedBytes)
-          : new ApiError(xhr.status, xhr.responseText));
+        reject(parseUploadHttpError(xhr.status, xhr.responseText));
       }
     };
 

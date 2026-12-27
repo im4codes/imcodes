@@ -11,6 +11,7 @@ export const PC_APP_RELAY_CHANNELS = Object.freeze({
   saveApiKey: 'imcodes:pc-relay:save-api-key',
   removeCredential: 'imcodes:pc-relay:remove-credential',
   fetch: 'imcodes:pc-relay:fetch',
+  cancelFetch: 'imcodes:pc-relay:cancel-fetch',
 } as const);
 
 const RELAY_CREDENTIALS_FILE = 'relay-credentials.json';
@@ -19,6 +20,7 @@ const DEFAULT_FETCH_TIMEOUT_MS = 30_000;
 const MAX_FETCH_TIMEOUT_MS = 120_000;
 const MIN_FETCH_TIMEOUT_MS = 1_000;
 const MAX_RESPONSE_BODY_BYTES = 16 * 1024 * 1024;
+const MAX_UPLOAD_BODY_BYTES = 32 * 1024 * 1024;
 const ALLOWED_HTTP_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD']);
 const FORBIDDEN_RENDERER_HEADERS = new Set([
   'authorization',
@@ -120,8 +122,11 @@ export interface PcAppRelayBridge {
     method?: string;
     headers?: Record<string, string>;
     body?: string;
+    bodyBytes?: Uint8Array;
+    requestId?: string;
     timeoutMs?: number;
   }) => Promise<PcAppRelayFetchResult>;
+  cancelFetch: (input: { origin: string; requestId: string }) => PcAppRelayRemoveResult;
 }
 
 /**
@@ -442,15 +447,21 @@ async function fetchAndReadBoundedText(
   url: string,
   init: RequestInit,
   timeoutMs: number,
-  options?: { skipBody?: boolean; skipBodyOnRedirect?: boolean; skipBodyOnAuthError?: boolean },
+  options?: {
+    skipBody?: boolean;
+    skipBodyOnRedirect?: boolean;
+    skipBodyOnAuthError?: boolean;
+    externalController?: AbortController;
+  },
 ): Promise<{ response: Response; bodyText: string }> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const controller = options?.externalController ?? new AbortController();
+  const abortErrorMessage = () => (controller.signal.reason === 'request_canceled' ? 'request_canceled' : 'request_timeout');
+  const timer = setTimeout(() => controller.abort('request_timeout'), timeoutMs);
   if (typeof timer.unref === 'function') timer.unref();
   try {
     const fetchPromise = fetcher(url, { ...init, redirect: 'manual', signal: controller.signal });
     const response = await new Promise<Response>((resolve, reject) => {
-      const onAbort = () => reject(new Error('request_timeout'));
+      const onAbort = () => reject(new Error(abortErrorMessage()));
       if (controller.signal.aborted) {
         onAbort();
         return;
@@ -492,6 +503,7 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
   const filePath = path.join(deps.userDataDir, RELAY_CREDENTIALS_FILE);
   const netFetch: PcAppFetchLike = deps.netFetch ?? ((input, init) => globalThis.fetch(input, init));
   let state = loadCredentialsFile(filePath);
+  const inFlightFetches = new Map<string, { origin: string; controller: AbortController }>();
 
   const requireTrustedOrigin = (rawOrigin: unknown): { ok: true; origin: string } | { ok: false; error: string } => {
     if (typeof rawOrigin !== 'string' || !rawOrigin.trim()) {
@@ -841,6 +853,8 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
     method?: string;
     headers?: Record<string, string>;
     body?: string;
+    bodyBytes?: Uint8Array;
+    requestId?: string;
     timeoutMs?: number;
   }): Promise<PcAppRelayFetchResult> => {
     const checked = requireTrustedOrigin(input?.origin);
@@ -861,12 +875,45 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
     const dec = decryptApiKey(cred.apiKeyEncrypted);
     if (!dec.ok) return dec;
 
+    const canHaveBody = method !== 'GET' && method !== 'HEAD';
+    if (canHaveBody && input?.body !== undefined && input?.bodyBytes !== undefined) {
+      return { ok: false, error: 'invalid_body' };
+    }
+    let body: RequestInit['body'];
+    if (canHaveBody && input?.bodyBytes !== undefined) {
+      const rawBytes = input.bodyBytes;
+      const isUint8 = rawBytes instanceof Uint8Array
+        || Object.prototype.toString.call(rawBytes) === '[object Uint8Array]';
+      if (!isUint8) {
+        return { ok: false, error: 'invalid_body' };
+      }
+      if (rawBytes.byteLength > MAX_UPLOAD_BODY_BYTES) {
+        return { ok: false, error: 'body_too_large' };
+      }
+      body = Uint8Array.from(rawBytes);
+    } else if (canHaveBody && input?.body !== undefined) {
+      if (typeof input.body !== 'string') {
+        return { ok: false, error: 'invalid_body' };
+      }
+      body = input.body;
+    }
+
+    const requestId = typeof input?.requestId === 'string' && input.requestId.trim().length > 0 && input.requestId.trim().length <= 128
+      ? input.requestId.trim()
+      : null;
+    const externalController = requestId ? new AbortController() : undefined;
+    const inFlightKey = requestId ? `${origin}\0${requestId}` : null;
+    if (inFlightKey && externalController) {
+      const prev = inFlightFetches.get(inFlightKey);
+      if (prev) prev.controller.abort('request_canceled');
+      inFlightFetches.set(inFlightKey, { origin, controller: externalController });
+    }
+
     const headers: Record<string, string> = {
       ...sanitizeOutgoingHeaders(input?.headers),
       Authorization: `Bearer ${dec.apiKey}`,
       ...(cred.userId ? { 'X-Expected-User-Id': cred.userId } : {}),
     };
-    const body = method === 'GET' || method === 'HEAD' ? undefined : input?.body;
     try {
       const { response, bodyText } = await fetchAndReadBoundedText(
         netFetch,
@@ -877,7 +924,11 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
           ...(body !== undefined ? { body } : {}),
         },
         clampTimeoutMs(input?.timeoutMs),
-        { skipBody: method === 'HEAD', skipBodyOnRedirect: true },
+        {
+          skipBody: method === 'HEAD',
+          skipBodyOnRedirect: true,
+          ...(externalController ? { externalController } : {}),
+        },
       );
       if (response.status >= 300 && response.status < 400) {
         return { ok: false, error: 'unexpected_redirect' };
@@ -901,7 +952,27 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
       };
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : 'fetch_failed' };
+    } finally {
+      if (inFlightKey && inFlightFetches.get(inFlightKey)?.controller === externalController) {
+        inFlightFetches.delete(inFlightKey);
+      }
     }
+  };
+
+  const cancelFetch = (input: { origin: string; requestId: string }): PcAppRelayRemoveResult => {
+    const checked = requireTrustedOrigin(input?.origin);
+    if (!checked.ok) return checked;
+    const requestId = typeof input?.requestId === 'string' ? input.requestId.trim() : '';
+    if (!requestId || requestId.length > 128) {
+      return { ok: false, error: 'invalid_request_id' };
+    }
+    const key = `${checked.origin}\0${requestId}`;
+    const active = inFlightFetches.get(key);
+    if (active && active.origin === checked.origin) {
+      inFlightFetches.delete(key);
+      active.controller.abort('request_canceled');
+    }
+    return { ok: true };
   };
 
   const guard = <TArgs, TRes extends { ok: false; error: string } | { ok: true }>(
@@ -927,8 +998,14 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
       method?: string;
       headers?: Record<string, string>;
       body?: string;
+      bodyBytes?: Uint8Array;
+      requestId?: string;
       timeoutMs?: number;
     }) => relayFetch(args)));
+    ipcMain.handle(PC_APP_RELAY_CHANNELS.cancelFetch, guard((args: {
+      origin: string;
+      requestId: string;
+    }) => cancelFetch(args)));
   };
 
   const unregisterIpc = (ipcMain: PcAppIpcMainLike): void => {
@@ -947,5 +1024,6 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
     saveApiKey,
     removeCredential,
     fetch: relayFetch,
+    cancelFetch,
   };
 }
