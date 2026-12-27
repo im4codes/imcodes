@@ -392,7 +392,7 @@ function defaultRunHelperAsync(binPath: string, args: string[]): Promise<string>
 }
 
 function defaultBuildDevHelper(outPath: string, arch = process.arch === 'x64' ? 'x86_64' : 'arm64'): string | null {
-  if (process.platform !== 'darwin') return null;
+  if (process.platform !== 'darwin' || process.env.VITEST) return null;
   const moduleDir = dirname(fileURLToPath(import.meta.url));
   const candidates = [
     resolve(moduleDir, '../../native/imcodes-speech.swift'),

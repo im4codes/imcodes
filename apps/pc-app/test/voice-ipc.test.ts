@@ -457,6 +457,72 @@ describe('PC App voice permissions, Settings deep-link, and Swift helper IPC', (
   });
 
   if (process.platform === 'darwin') {
+    it('skips implicit defaultBuildDevHelper under Vitest while honoring explicit helper overrides', async () => {
+      expect(process.env.VITEST).toBeTruthy();
+      const baseDeps = {
+        platform: 'darwin' as const,
+        arch: process.arch,
+        isMainWebContents: () => false,
+        getCurrentTrustedOrigin: () => null,
+        getActiveOrigin: () => null,
+        getTrustedOrigins: () => new Set<string>(),
+        getSenderUrl: () => '',
+        sendToRenderer: () => {},
+        getMediaAccessStatus: () => 'granted' as const,
+        askForMediaAccess: async () => true,
+        openSystemUrl: async () => {},
+      };
+
+      const defaultDir = mkdtempSync(path.join(tempDir, 'default-helper-'));
+      const defaultVoice = createPcAppVoiceController({
+        ...baseDeps,
+        userDataDir: defaultDir,
+      });
+      expect(defaultVoice.getSpeechHelperPath()).toBeNull();
+      expect(existsSync(path.join(defaultDir, 'bin', 'imcodes-speech'))).toBe(false);
+      await defaultVoice.dispose();
+
+      const customBuildDir = mkdtempSync(path.join(tempDir, 'custom-build-'));
+      const customBuiltPath = path.join(customBuildDir, 'custom-imcodes-speech');
+      const buildDevHelper = vi.fn(() => customBuiltPath);
+      const customBuildVoice = createPcAppVoiceController({
+        ...baseDeps,
+        userDataDir: customBuildDir,
+        buildDevHelper,
+      });
+      expect(customBuildVoice.getSpeechHelperPath()).toBe(customBuiltPath);
+      expect(buildDevHelper).toHaveBeenCalledTimes(1);
+      expect(buildDevHelper).toHaveBeenCalledWith(path.join(customBuildDir, 'bin', 'imcodes-speech'));
+      await customBuildVoice.dispose();
+
+      const explicitPathDir = mkdtempSync(path.join(tempDir, 'explicit-path-'));
+      const explicitPath = path.join(explicitPathDir, 'imcodes-speech');
+      const explicitBuildSpy = vi.fn(() => null);
+      const explicitPathVoice = createPcAppVoiceController({
+        ...baseDeps,
+        userDataDir: explicitPathDir,
+        speechHelperPath: explicitPath,
+        buildDevHelper: explicitBuildSpy,
+      });
+      expect(explicitPathVoice.getSpeechHelperPath()).toBe(explicitPath);
+      expect(explicitBuildSpy).not.toHaveBeenCalled();
+      await explicitPathVoice.dispose();
+
+      const resourcesDir = mkdtempSync(path.join(tempDir, 'resources-helper-'));
+      const packagedPath = path.join(resourcesDir, 'imcodes-speech');
+      writeFileSync(packagedPath, '');
+      const resourcesBuildSpy = vi.fn(() => null);
+      const resourcesVoice = createPcAppVoiceController({
+        ...baseDeps,
+        userDataDir: mkdtempSync(path.join(tempDir, 'resources-userdata-')),
+        resourcesPath: resourcesDir,
+        buildDevHelper: resourcesBuildSpy,
+      });
+      expect(resourcesVoice.getSpeechHelperPath()).toBe(packagedPath);
+      expect(resourcesBuildSpy).not.toHaveBeenCalled();
+      await resourcesVoice.dispose();
+    });
+
     it('compiles imcodes-speech.swift and reports valid JSON status on macOS', { timeout: 90_000 }, () => {
       const swiftSrc = path.resolve(import.meta.dirname, '..', 'native', 'imcodes-speech.swift');
       expect(existsSync(swiftSrc)).toBe(true);
