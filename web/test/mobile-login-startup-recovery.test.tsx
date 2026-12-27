@@ -4294,7 +4294,20 @@ describe('Mobile click-1 login & launch/resume hang regressions', () => {
     expect(prepareRevokeRes).toEqual({ ok: false, error: 'aborted_generation_change' });
     expect(revokeAuthHeaders).toHaveLength(1);
 
-    // Part 7: late-settling schedulePendingHistoryPushRecoveryIfNeeded after reset arms ZERO retry timers
+    // Part 7: late-settling schedulePendingHistoryPushRecoveryIfNeeded after reset arms ZERO retry timers (with positive control)
+    await registry3.recordPendingPushUnregister({
+      cleanupKind: 'history',
+      registrationGeneration: 1,
+      serverUrl,
+      userId: 'user-stale',
+      token: 'stale-recovery-tok',
+      platform: 'ios',
+      unregisterToken: 'stale-recovery-unreg-tok',
+      apiKey: 'stale-recovery-key',
+      revokeKeyId: null,
+      pushUnregistered: false,
+      keyRevoked: true,
+    });
     vi.useFakeTimers();
     let releaseRecoveryRead!: (v: string | null) => void;
     let recoveryReadHit!: () => void;
@@ -4312,6 +4325,11 @@ describe('Mobile click-1 login & launch/resume hang regressions', () => {
     releaseRecoveryRead(prefsStore.get(`deck_live_activity_target_v1:${encodeURIComponent(serverUrl)}`) ?? null);
     await recPromise;
     prefsBehavior.getImpl = origGetImpl;
+    expect(vi.getTimerCount()).toBe(0);
+    // Positive control: on the exact same stored history record without reset, exactly 1 retry timer is armed.
+    await pushSwitch2.schedulePendingHistoryPushRecoveryIfNeeded(serverUrl);
+    expect(vi.getTimerCount()).toBe(1);
+    pushSwitch2.resetHistoryPushRetryTimersForTests();
     expect(vi.getTimerCount()).toBe(0);
   }, 15_000);
 });
