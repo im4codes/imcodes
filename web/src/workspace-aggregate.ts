@@ -343,6 +343,8 @@ export function resolveWorkspaceAggregateNavigationTarget(params: {
   inAggregateView: boolean;
   activeMainSessionName?: string | null;
   preferWorkspaceAggregate?: boolean;
+  /** When true, never attach a parentless/legacy sub-session to the active aggregate tab. */
+  requirePinnedParent?: boolean;
 }): WorkspaceAggregateSessionMatch | null {
   if (!params.preferWorkspaceAggregate) return null;
   const direct = resolveWorkspaceAggregateTargetForSession(
@@ -352,6 +354,7 @@ export function resolveWorkspaceAggregateNavigationTarget(params: {
     params.subSessions,
   );
   if (direct) return direct;
+  if (params.requirePinnedParent) return null;
   const sid = typeof params.serverId === 'string' ? params.serverId.trim() : '';
   const target = typeof params.sessionName === 'string' ? params.sessionName.trim() : '';
   const activeMain = typeof params.activeMainSessionName === 'string' ? params.activeMainSessionName.trim() : '';

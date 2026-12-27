@@ -326,7 +326,7 @@ describe('CollabMessageCard via ChatView', () => {
     expect(trySelectAggregateTab).not.toHaveBeenCalled();
     expect(navigateToTargetServerAndSession).toHaveBeenCalledWith('srv_k1', null);
 
-    // 4. In Aggregate Workspace, sub-session routes with preferWorkspaceAggregate: true
+    // 4. In Aggregate Workspace, sub-session routes with preferWorkspaceAggregate + requirePinnedParent
     trySelectAggregateTab.mockClear();
     navigateToTargetServerAndSession.mockClear();
     expect(dispatchCollabJump(
@@ -340,7 +340,49 @@ describe('CollabMessageCard via ChatView', () => {
       },
     )).toBe(true);
     expect(trySelectAggregateTab).not.toHaveBeenCalled();
-    expect(navigateToTargetServerAndSession).toHaveBeenCalledWith('srv_k1', 'deck_sub_worker1', { preferWorkspaceAggregate: true });
+    expect(navigateToTargetServerAndSession).toHaveBeenCalledWith('srv_k1', 'deck_sub_worker1', {
+      preferWorkspaceAggregate: true,
+      requirePinnedParent: true,
+    });
+
+    // 4b. In Aggregate Workspace, shared-in sub-session absent from deps.servers proceeds when canResolveAggregateServer hits
+    navigateToTargetServerAndSession.mockClear();
+    notifyUnavailable.mockClear();
+    const canResolveShared = vi.fn((sid: string) => sid === 'srv_shared');
+    expect(dispatchCollabJump(
+      { serverId: 'srv_shared', serverName: 'Shared Box', sessionName: 'deck_sub_shared1', project: 'shared' },
+      {
+        servers: [{ id: 'srv_k1' }],
+        isAggregateViewActive: true,
+        trySelectAggregateTab,
+        canResolveAggregateServer: canResolveShared,
+        navigateToTargetServerAndSession,
+        notifyUnavailable,
+      },
+    )).toBe(true);
+    expect(canResolveShared).toHaveBeenCalledWith('srv_shared');
+    expect(navigateToTargetServerAndSession).toHaveBeenCalledWith('srv_shared', 'deck_sub_shared1', {
+      preferWorkspaceAggregate: true,
+      requirePinnedParent: true,
+    });
+    expect(notifyUnavailable).not.toHaveBeenCalled();
+
+    // 4c. In Aggregate Workspace, unauthorized/missing server sub-session reports unavailable without navigating
+    navigateToTargetServerAndSession.mockClear();
+    notifyUnavailable.mockClear();
+    expect(dispatchCollabJump(
+      { serverId: 'srv_ghost', serverName: 'Ghost Box', sessionName: 'deck_sub_ghost1', project: 'ghost' },
+      {
+        servers: [{ id: 'srv_k1' }],
+        isAggregateViewActive: true,
+        trySelectAggregateTab,
+        canResolveAggregateServer: canResolveShared,
+        navigateToTargetServerAndSession,
+        notifyUnavailable,
+      },
+    )).toBe(false);
+    expect(navigateToTargetServerAndSession).not.toHaveBeenCalled();
+    expect(notifyUnavailable).toHaveBeenCalledWith('Ghost Box');
 
     // 5. Outside Aggregate Workspace, pinned target still uses single-server navigation and never touches aggregate tab switcher
     trySelectAggregateTab.mockClear();

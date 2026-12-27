@@ -1179,4 +1179,57 @@ describe('resolveWorkspaceAggregateNavigationTarget', () => {
       state: 'idle',
     });
   });
+
+  it('rejects parentless legacy sub-sessions when requirePinnedParent is true while keeping default deck:navigate attachment', () => {
+    const items = [
+      { serverId: 'srv-1', sessionName: 'deck_alpha_brain', addedAt: 1 },
+    ];
+    const subSessions = [
+      { id: 'orphan1', sessionName: 'deck_sub_orphan1', parentSession: null },
+      { id: 'pinned1', sessionName: 'deck_sub_pinned1', parentSession: 'deck_alpha_brain' },
+    ];
+
+    // Default behavior preserved (attaches parentless sub-session to active pinned main tab)
+    expect(resolveWorkspaceAggregateNavigationTarget({
+      items,
+      serverId: 'srv-1',
+      sessionName: 'deck_sub_orphan1',
+      subSessions,
+      inAggregateView: true,
+      activeMainSessionName: 'deck_alpha_brain',
+      preferWorkspaceAggregate: true,
+    })).toEqual({
+      serverId: 'srv-1',
+      mainSessionName: 'deck_alpha_brain',
+      subSessionName: 'deck_sub_orphan1',
+    });
+
+    // Collab jump with requirePinnedParent: true rejects parentless sub-session
+    expect(resolveWorkspaceAggregateNavigationTarget({
+      items,
+      serverId: 'srv-1',
+      sessionName: 'deck_sub_orphan1',
+      subSessions,
+      inAggregateView: true,
+      activeMainSessionName: 'deck_alpha_brain',
+      preferWorkspaceAggregate: true,
+      requirePinnedParent: true,
+    })).toBeNull();
+
+    // Explicit pinned parent still matches under requirePinnedParent: true
+    expect(resolveWorkspaceAggregateNavigationTarget({
+      items,
+      serverId: 'srv-1',
+      sessionName: 'deck_sub_pinned1',
+      subSessions,
+      inAggregateView: true,
+      activeMainSessionName: 'deck_alpha_brain',
+      preferWorkspaceAggregate: true,
+      requirePinnedParent: true,
+    })).toEqual({
+      serverId: 'srv-1',
+      mainSessionName: 'deck_alpha_brain',
+      subSessionName: 'deck_sub_pinned1',
+    });
+  });
 });

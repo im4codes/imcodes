@@ -9360,6 +9360,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     timeoutMs?: number;
     nativeProOrigin?: NativeProOrigin;
     preferWorkspaceAggregate?: boolean;
+    requirePinnedParent?: boolean;
     awaitingTargetDispatch?: boolean;
     awaitingAggregateHydration?: boolean;
     bypassAggregateHydrationWait?: boolean;
@@ -18708,6 +18709,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         (pendingNav.preferWorkspaceAggregate || pendingNav.scrollToBottom !== undefined)
           ? {
               ...(pendingNav.preferWorkspaceAggregate ? { preferWorkspaceAggregate: true } : {}),
+              ...(pendingNav.preferWorkspaceAggregate && pendingNav.requirePinnedParent ? { requirePinnedParent: true } : {}),
               ...(pendingNav.preferWorkspaceAggregate && (pendingNav.awaitingAggregateHydration || pendingNav.bypassAggregateHydrationWait)
                 ? { bypassAggregateHydrationWait: true }
                 : {}),
@@ -18778,6 +18780,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             inAggregateView: aggregateViewActiveRef.current,
             activeMainSessionName: activeSessionRef.current,
             preferWorkspaceAggregate: Boolean(pendingNav.preferWorkspaceAggregate),
+            ...(pendingNav.requirePinnedParent ? { requirePinnedParent: true } : {}),
           })
         : null;
       if (!aggMatch) {
@@ -19057,6 +19060,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     nativeProOrigin?: NativeProOrigin,
     options?: {
       preferWorkspaceAggregate?: boolean;
+      requirePinnedParent?: boolean;
       bypassAggregateHydrationWait?: boolean;
       scrollToBottom?: boolean;
     },
@@ -19084,6 +19088,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       });
     }
     const preferWorkspaceAggregate = Boolean(options?.preferWorkspaceAggregate);
+    const requirePinnedParent = Boolean(options?.requirePinnedParent);
     const needsServerSwitch = Boolean(sid) && (
       sid !== selectedServerIdRef.current
       || selectedSharedEntryId !== null
@@ -19127,6 +19132,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           ...(timeoutMs !== undefined ? { timeoutMs } : {}),
           ...(nativeProOrigin ? { nativeProOrigin } : {}),
           ...(opts?.preferAggregate ? { preferWorkspaceAggregate: true } : {}),
+          ...(opts?.preferAggregate && requirePinnedParent ? { requirePinnedParent: true } : {}),
           ...(opts?.awaitingTargetDispatch ? { awaitingTargetDispatch: true } : {}),
           ...(opts?.awaitingAggregateHydration ? { awaitingAggregateHydration: true } : {}),
           ...(opts?.bypassAggregateHydrationWait ? { bypassAggregateHydrationWait: true } : {}),
@@ -19174,6 +19180,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             inAggregateView: wasAggregateView && scopedServerId === selectedServerIdRef.current,
             activeMainSessionName: activeSessionRef.current,
             preferWorkspaceAggregate,
+            ...(requirePinnedParent ? { requirePinnedParent: true } : {}),
           })
         : null
     );
@@ -19647,6 +19654,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         selectAggregateTabRef.current(tab);
         return true;
       },
+      canResolveAggregateServer: (targetServerId) => resolvedAggregateTabsRef.current.some(
+        (item) => item.serverId === targetServerId && !item.serverMissing,
+      ),
       navigateToTargetServerAndSession: (targetServerId, targetSession, options) => {
         if (options?.preferWorkspaceAggregate) {
           navigateToTargetServerAndSession(
@@ -19658,7 +19668,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             undefined,
             undefined,
             undefined,
-            { preferWorkspaceAggregate: true },
+            {
+              preferWorkspaceAggregate: true,
+              ...(options.requirePinnedParent ? { requirePinnedParent: true } : {}),
+            },
           );
         } else {
           navigateToTargetServerAndSession(targetServerId, targetSession);

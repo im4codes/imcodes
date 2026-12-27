@@ -2200,4 +2200,121 @@ describe('Workspace Aggregate external routing P0 regressions', () => {
       expect(screen.getByTestId('session-pane-deck_beta_brain').getAttribute('data-active')).toBe('true');
     });
   }, 15_000);
+
+  it('Collab jump in Aggregate Workspace resolves an unvisited shared-server sub-session under a pinned shared parent and rejects unshared server', async () => {
+    const now = Date.now();
+    sharedEntriesState.push({
+      id: 'share-main-pinned',
+      serverId: 'srv-shared',
+      serverName: 'Partner Box',
+      ownerUserId: 'owner-2',
+      ownerUsername: 'alice',
+      target: { kind: 'main', sessionName: 'deck_shared_main' },
+      targetLabel: 'Shared Main',
+      role: 'participant',
+      status: 'active',
+      createdAt: now,
+    });
+    serverPrefs.set(WORKSPACE_AGGREGATE_PREF_KEY, JSON.stringify({
+      v: {
+        version: 1,
+        items: [
+          { serverId: 'srv-1', sessionName: 'deck_alpha_brain', serverName: 'k1-srv', label: 'Alpha', project: 'alpha', agentType: 'claude-code', addedAt: 1 },
+          { serverId: 'srv-shared', sessionName: 'deck_shared_main', serverName: 'Partner Box', label: 'Shared Main', project: 'shared', agentType: 'claude-code', addedAt: 2 },
+        ],
+      },
+      t: now,
+    }));
+    sharedOpenOverrides.set('deck_shared_main', async () => makeJsonResponse({
+      server: { id: 'srv-shared', name: 'Partner Box', status: 'active', lastHeartbeatAt: now },
+      target: { serverId: 'srv-shared', kind: 'main', sessionName: 'deck_shared_main' },
+      coverage: { effectiveRole: 'participant', historyCutoffAt: 0, nextCoverageRecheckAt: null, coveringShareIds: ['share-main-pinned'], primaryShareId: 'share-main-pinned', authorizedAt: now },
+      sessions: [{ sessionName: 'deck_shared_main', title: 'Shared Main', state: 'idle', agentType: 'claude-code' }],
+      subSessions: [{ subSessionId: 'shared1', sessionName: 'deck_sub_shared1', parentSessionName: 'deck_shared_main', type: 'claude-code', state: 'idle', title: 'Shared Sub 1' }],
+    }));
+
+    const { App } = await import('../src/app.js');
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
+    });
+
+    fireEvent.click(screen.getByTestId('server-icon-workspace'));
+    await waitFor(() => {
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+      expect(collabJumpHandlers.has('deck_alpha_brain')).toBe(true);
+    });
+
+    // Control: unauthorized/unshared server sub-session must NOT call /api/shares/open and must keep current tab
+    act(() => {
+      collabJumpHandlers.get('deck_alpha_brain')!({
+        serverId: 'srv-unshared',
+        serverName: 'No Access',
+        sessionName: 'deck_sub_secret',
+        project: 'secret',
+      });
+    });
+    expect(openedShareTargets).toHaveLength(0);
+    expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+    expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
+
+    // Authorized unvisited shared server with pinned parent tab -> stays in Aggregate Workspace and opens sub-window
+    act(() => {
+      collabJumpHandlers.get('deck_alpha_brain')!({
+        serverId: 'srv-shared',
+        serverName: 'Partner Box',
+        sessionName: 'deck_sub_shared1',
+        project: 'shared',
+      });
+    });
+
+    await waitFor(() => {
+      expect(openedShareTargets.length).toBeGreaterThanOrEqual(1);
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+      expect(screen.getByTestId('session-pane-deck_shared_main').getAttribute('data-active')).toBe('true');
+      expect(screen.getByTestId('subsession-window-shared1').getAttribute('data-visible')).toBe('true');
+    });
+  }, 15_000);
+
+  it('Collab jump in Aggregate Workspace exits to single-server view for a same-server parentless legacy sub-session', async () => {
+    subSessionsByServerState.set('srv-1', [
+      {
+        id: 'orphan1',
+        server_id: 'srv-1',
+        session_name: 'deck_sub_orphan1',
+        parent_session: null,
+        label: 'Orphan Sub',
+        type: 'claude-code',
+        runtime_type: 'process',
+        state: 'idle',
+        closed_at: null,
+      },
+    ]);
+
+    const { App } = await import('../src/app.js');
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
+    });
+
+    fireEvent.click(screen.getByTestId('server-icon-workspace'));
+    await waitFor(() => {
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+      expect(collabJumpHandlers.has('deck_alpha_brain')).toBe(true);
+    });
+
+    act(() => {
+      collabJumpHandlers.get('deck_alpha_brain')!({
+        serverId: 'srv-1',
+        serverName: 'k1-srv',
+        sessionName: 'deck_sub_orphan1',
+        project: 'alpha',
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('false');
+      expect(screen.getByTestId('subsession-window-orphan1').getAttribute('data-visible')).toBe('true');
+    });
+  }, 15_000);
 });
