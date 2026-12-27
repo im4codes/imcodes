@@ -18,6 +18,7 @@ import { TerminalView } from './TerminalView.js';
 import { TerminalTextPreview } from './TerminalTextPreview.js';
 import { requestActiveTimelineRefreshAfterUserAction, useTimeline } from '../hooks/useTimeline.js';
 import { cancelSessionViaHttp } from '../api.js';
+import { getCurrentAuthUserId } from '../stores/auth-scope.js';
 import { dispatchSessionSend } from '../session-send-transport.js';
 import { notifyShareCancelFailure, shareCancelFailureFromHttpError, trackShareCancelCommand } from '../share-cancel-feedback.js';
 import type { WsClient } from '../ws-client.js';
@@ -359,7 +360,19 @@ function SubSessionCardImpl({ sub, ws, connected, isOpen, isFocused, idleFlashTo
       commandId: globalThis.crypto?.randomUUID?.() ?? `cancel-${Date.now()}-${Math.random().toString(16).slice(2)}`,
       ...(sharedState?.activeDispatchId ? { observedDispatchId: sharedState.activeDispatchId } : {}),
     };
-    trackShareCancelCommand(payload.commandId);
+    const explicitAccountUserId = !resolvedExternalRelayOrigin && wsMatchesTarget
+      ? ws?.getExplicitAccountUserId?.()
+      : undefined;
+    const cancelAccountUserId = resolvedExternalRelayOrigin
+      ? null
+      : (explicitAccountUserId ?? getCurrentAuthUserId());
+    const cancelScope = {
+      session: sub.sessionName,
+      serverId: serverId ?? null,
+      externalRelayOrigin: resolvedExternalRelayOrigin ?? null,
+      accountUserId: cancelAccountUserId ?? null,
+    };
+    trackShareCancelCommand(payload.commandId, cancelScope);
     let wsThrown: unknown = null;
     if (ws && doesWsMatchTarget(ws, serverId, normalizedPropRelayOrigin)) {
       try {
@@ -371,9 +384,6 @@ function SubSessionCardImpl({ sub, ws, connected, isOpen, isFocused, idleFlashTo
       }
     }
     if (serverId) {
-      const explicitAccountUserId = !resolvedExternalRelayOrigin && wsMatchesTarget
-        ? ws?.getExplicitAccountUserId?.()
-        : undefined;
       void cancelSessionViaHttp(
         serverId,
         payload,
@@ -387,9 +397,8 @@ function SubSessionCardImpl({ sub, ws, connected, isOpen, isFocused, idleFlashTo
         if (refusal) {
           notifyShareCancelFailure({
             ...refusal,
-            session: sub.sessionName,
-            serverId: serverId ?? null,
-            externalRelayOrigin: resolvedExternalRelayOrigin ?? null,
+            commandId: payload.commandId,
+            ...cancelScope,
           });
         }
         // eslint-disable-next-line no-console

@@ -718,6 +718,9 @@ export function ControlledNodesPanel({
       if (!detail || typeof detail.serverId !== 'string' || typeof detail.attemptId !== 'string'
         || typeof detail.phase !== 'string' || typeof detail.recordedAt !== 'number') return;
       if (!['started', 'deferred', 'succeeded', 'failed'].includes(detail.phase)) return;
+      // Ignore refresh statuses emitted by an external relay socket so colliding
+      // serverIds cannot overwrite primary controlled-node rows.
+      if (typeof detail.externalRelayOrigin === 'string' && detail.externalRelayOrigin.trim()) return;
       const serverId = detail.serverId;
       const attemptId = detail.attemptId;
       const recordedAt = detail.recordedAt;

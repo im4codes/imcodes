@@ -769,6 +769,7 @@ export class WatchProjectionStore {
   private snapshotStatus: WatchSnapshotStatus = 'stale';
   private generatedAt = 0;
   private currentServerId: string | null = null;
+  private currentServerScopeKey: string | null = null;
   private proUnlocked = false;
   private proUnlockEpoch = 0;
   private locale = 'en';
@@ -1060,9 +1061,54 @@ export class WatchProjectionStore {
     this.maybePush();
   }
 
-  setCurrentServerId(serverId: string | null): void {
-    if (this.currentServerId === serverId) return;
+  private buildServerScopeKey(
+    serverId: string | null | undefined,
+    scope?: { externalRelayOrigin?: string | null; accountUserId?: string | null },
+  ): string | null {
+    if (!serverId) return null;
+    const rawRelay = typeof scope?.externalRelayOrigin === 'string' ? scope.externalRelayOrigin.trim().replace(/\/+$/, '') : '';
+    let relay = 'primary';
+    if (rawRelay) {
+      try {
+        relay = new URL(rawRelay).origin.toLowerCase();
+      } catch {
+        relay = rawRelay.toLowerCase();
+      }
+    }
+    const acct = typeof scope?.accountUserId === 'string' ? scope.accountUserId.trim() : '';
+    return `${relay}\0${acct}\0${serverId}`;
+  }
+
+  private matchesCurrentScope(
+    serverId?: string | null,
+    scope?: { externalRelayOrigin?: string | null; accountUserId?: string | null },
+  ): boolean {
+    if (!serverId && !scope) return true;
+    const resolvedServerId = serverId ?? this.currentServerId;
+    if (!resolvedServerId) return false;
+    if (scope) {
+      const incoming = this.buildServerScopeKey(resolvedServerId, scope);
+      return this.currentServerScopeKey === incoming;
+    }
+    return this.currentServerId === resolvedServerId;
+  }
+
+  setCurrentServerId(
+    serverId: string | null,
+    scope?: { externalRelayOrigin?: string | null; accountUserId?: string | null },
+  ): void {
+    const nextScopeKey = scope ? this.buildServerScopeKey(serverId, scope) : (serverId ? this.currentServerScopeKey : null);
+    if (this.currentServerId === serverId && (!scope || this.currentServerScopeKey === nextScopeKey)) return;
+    const scopeChanged = Boolean(scope && this.currentServerScopeKey && this.currentServerScopeKey !== nextScopeKey);
     this.currentServerId = serverId;
+    this.currentServerScopeKey = scope ? nextScopeKey : (serverId === null ? null : this.currentServerScopeKey);
+    if (scopeChanged) {
+      this.clearSessionProjectionMaps();
+      this.lastSyncedPrefSignature = null;
+      this.generatedAt = 0;
+      this.notifyLiveActivityHints();
+      this.refreshSessionSummariesAndNotify();
+    }
     this.maybePush();
   }
 
@@ -1090,6 +1136,7 @@ export class WatchProjectionStore {
     this.apiKeyOverride = null;
     this.servers = [];
     this.currentServerId = null;
+    this.currentServerScopeKey = null;
     this.globalTasks = [];
     this.latestBrainTexts = {};
     this.proUnlockEpoch += 1;
@@ -1129,16 +1176,32 @@ export class WatchProjectionStore {
     this.liveActivityLastTerminalTsBySession.clear();
   }
 
-  beginServerSwitch(serverId: string): void {
+  beginServerSwitch(
+    serverId: string,
+    scope?: { externalRelayOrigin?: string | null; accountUserId?: string | null },
+  ): void {
     this.currentServerId = serverId;
+    this.currentServerScopeKey = scope ? this.buildServerScopeKey(serverId, scope) : this.buildServerScopeKey(serverId);
     this.setSnapshotStatus('switching');
   }
 
-  updateFromSessionList(server: WatchServerRow, sessions: WatchSessionInput[]): void {
-    this.updateFromSessionListWithSubs(server, sessions, []);
+  updateFromSessionList(
+    server: WatchServerRow,
+    sessions: WatchSessionInput[],
+    scope?: { externalRelayOrigin?: string | null; accountUserId?: string | null },
+  ): void {
+    this.updateFromSessionListWithSubs(server, sessions, [], scope);
   }
 
-  updateFromSessionListWithSubs(server: WatchServerRow, sessions: WatchSessionInput[], subs: WatchSubSessionInput[]): void {
+  updateFromSessionListWithSubs(
+    server: WatchServerRow,
+    sessions: WatchSessionInput[],
+    subs: WatchSubSessionInput[],
+    scope?: { externalRelayOrigin?: string | null; accountUserId?: string | null },
+  ): void {
+    if (scope && this.currentServerScopeKey !== null && this.buildServerScopeKey(server.id, scope) !== this.currentServerScopeKey) {
+      return;
+    }
     const prevServers = this.servers;
     const prevServerId = this.currentServerId;
     const prevStatus = this.snapshotStatus;
@@ -1146,6 +1209,7 @@ export class WatchProjectionStore {
     const prevParents = this.parentSessionByName;
     this.upsertServer(server);
     this.currentServerId = server.id;
+    if (scope) this.currentServerScopeKey = this.buildServerScopeKey(server.id, scope);
     const serverChanged = prevServerId !== server.id || !sameServerRows(prevServers, this.servers);
 
     const nextSessions = new Map<string, WatchSessionRow>();
@@ -1215,7 +1279,10 @@ export class WatchProjectionStore {
     state: string,
     trackLiveActivity = true,
     timestamp = this.now(),
+    serverId?: string | null,
+    scope?: { externalRelayOrigin?: string | null; accountUserId?: string | null },
   ): boolean {
+    if (!this.matchesCurrentScope(serverId, scope)) return false;
     if (trackLiveActivity && this.syncLiveActivityStartedAt(sessionName, state, timestamp)) {
       this.notifyLiveActivityHints();
     }
@@ -1302,7 +1369,13 @@ export class WatchProjectionStore {
     return true;
   }
 
-  onSessionIdle(sessionName: string, timestamp = this.now()): boolean {
+  onSessionIdle(
+    sessionName: string,
+    timestamp = this.now(),
+    serverId?: string | null,
+    scope?: { externalRelayOrigin?: string | null; accountUserId?: string | null },
+  ): boolean {
+    if (!this.matchesCurrentScope(serverId, scope)) return false;
     const prevTerminal = this.liveActivityLastTerminalTsBySession.get(sessionName);
     if (typeof timestamp === 'number' && Number.isFinite(timestamp) && (prevTerminal === undefined || timestamp > prevTerminal)) {
       this.liveActivityLastTerminalTsBySession.set(sessionName, timestamp);
@@ -1355,7 +1428,12 @@ export class WatchProjectionStore {
     return true;
   }
 
-  handleTimelineEvent(event: TimelineEvent): boolean {
+  handleTimelineEvent(
+    event: TimelineEvent,
+    serverId?: string | null,
+    scope?: { externalRelayOrigin?: string | null; accountUserId?: string | null },
+  ): boolean {
+    if (!this.matchesCurrentScope(serverId, scope)) return false;
     let changed = false;
     let liveHintChanged = false;
     const isPrivateEvent = isIncognitoSession(event.payload);

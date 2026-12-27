@@ -2746,4 +2746,61 @@ describe('watch projection store', () => {
       vi.useRealTimers();
     }
   });
+
+  it('isolates colliding serverId across primary and external relays on switch and drops late events (P0 #5)', () => {
+    const store = createWatchProjectionStore({
+      now: () => 50_000,
+      debounceMs: 10,
+      syncSnapshot: async () => {},
+    });
+    try {
+      const primaryScope = { externalRelayOrigin: null, accountUserId: 'user-a' };
+      const relayBScope = { externalRelayOrigin: 'https://relay-b.example', accountUserId: null };
+      const server = { id: 'srv-same', name: 'Colliding', baseUrl: 'https://primary.example' };
+
+      store.setCurrentServerId('srv-same', primaryScope);
+      store.updateFromSessionListWithSubs(
+        server,
+        [{ name: 'deck_cd_brain', project: 'Primary', role: 'brain', agentType: 'claude-code', state: 'idle' }],
+        [],
+        primaryScope,
+      );
+      expect(store.getSnapshot().sessions.map((s) => s.sessionName)).toEqual(['deck_cd_brain']);
+
+      // Switching to external relay with the SAME serverId must clear old primary rows
+      store.setCurrentServerId('srv-same', relayBScope);
+      expect(store.getSnapshot().sessions).toEqual([]);
+
+      // Late updates/events from primary colliding serverId must be dropped
+      store.updateFromSessionListWithSubs(
+        server,
+        [{ name: 'deck_primary_ghost', project: 'Primary', role: 'brain', agentType: 'claude-code', state: 'running' }],
+        [],
+        primaryScope,
+      );
+      expect(store.getSnapshot().sessions).toEqual([]);
+      expect(store.updateSessionState('deck_cd_brain', 'running', true, 51_000, 'srv-same', primaryScope)).toBe(false);
+      expect(store.onSessionIdle('deck_cd_brain', 52_000, 'srv-same', primaryScope)).toBe(false);
+      expect(store.handleTimelineEvent({
+        eventId: 'ev-stale',
+        sessionId: 'deck_cd_brain',
+        ts: 53_000,
+        seq: 1,
+        epoch: 1,
+        type: 'assistant.text',
+        payload: { text: 'stale primary text', streaming: false },
+      }, 'srv-same', primaryScope)).toBe(false);
+
+      // Matching relay B updates succeed normally
+      store.updateFromSessionListWithSubs(
+        { id: 'srv-same', name: 'Relay B', baseUrl: 'https://relay-b.example' },
+        [{ name: 'deck_relay_b_brain', project: 'RelayB', role: 'brain', agentType: 'codex-sdk', state: 'running' }],
+        [],
+        relayBScope,
+      );
+      expect(store.getSnapshot().sessions.map((s) => s.sessionName)).toEqual(['deck_relay_b_brain']);
+    } finally {
+      store.dispose();
+    }
+  });
 });

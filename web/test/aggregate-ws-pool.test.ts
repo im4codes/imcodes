@@ -807,5 +807,28 @@ describe('AggregateWsPool', () => {
     expect(pool.evictByServer('srv-same', { externalRelayOrigin: 'https://relay-a.example' })).toBe(1);
     expect(pool.getSnapshot(poolKeyRelayA)).toBeNull();
     expect(pool.getSnapshot(poolKeyPrimary)).not.toBeNull();
+
+    // Bidirectional check: explicit externalRelayOrigin: null evicts ONLY primary relay entries,
+    // leaving colliding external-relay entries intact (P0 #4).
+    const poolKeyRelayB = buildAggregateWsPoolKey(scopeRelayA, 'srv-same', null);
+    pool.acquire({
+      key: poolKeyPrimary,
+      serverId: 'srv-same',
+      accountScopeKey: scopePrimary,
+      externalRelayOrigin: null,
+      maxEntries: 6,
+      create: () => createMockWs('srv-same', true),
+    });
+    pool.acquire({
+      key: poolKeyRelayB,
+      serverId: 'srv-same',
+      accountScopeKey: scopeRelayA,
+      externalRelayOrigin: 'https://relay-a.example',
+      maxEntries: 6,
+      create: () => createMockWs('srv-same', true),
+    });
+    expect(pool.evictByServer('srv-same', { externalRelayOrigin: null })).toBe(1);
+    expect(pool.getSnapshot(poolKeyPrimary)).toBeNull();
+    expect(pool.getSnapshot(poolKeyRelayB)).not.toBeNull();
   });
 });

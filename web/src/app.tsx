@@ -931,7 +931,7 @@ import {
 import { setServerLatencyMs } from './server-latency-store.js';
 import { useStableCallback } from './hooks/useStableCallback.js';
 import { MSG_DAEMON_ONLINE, MSG_DAEMON_OFFLINE, MSG_COMMAND_FAILED } from '@shared/ack-protocol.js';
-import { SHARE_CANCEL_FAILED_EVENT, notifyShareCancelFailure, shareCancelFailureReasonKey, takeTrackedShareCancel, type ShareCancelFailure } from './share-cancel-feedback.js';
+import { SHARE_CANCEL_FAILED_EVENT, doesShareCancelFailureMatchScope, notifyShareCancelFailure, setShareCancelActiveContextGetter, shareCancelFailureReasonKey, takeTrackedShareCancel, type ShareCancelFailure } from './share-cancel-feedback.js';
 import {
   REMOTE_DESKTOP_LOCAL_MANAGEMENT,
   REMOTE_DESKTOP_LOCAL_WEB_ACTION,
@@ -1275,15 +1275,46 @@ function readPersistedOpenSubIds(
   return [];
 }
 
+function buildScopedTargetKey(
+  serverId: string | null | undefined,
+  sessionName: string,
+  relayOrigin?: string | null,
+  accountUserId?: string | null,
+): string {
+  return buildPaneSessionKey(serverId, sessionName, {
+    externalRelayOrigin: relayOrigin ?? null,
+    accountUserId: accountUserId ?? null,
+  });
+}
+
+function canUseLegacyBareSessionPref(
+  serverId: string | null | undefined,
+  relayOrigin: string | null | undefined,
+  legacyServerId: string | null | undefined,
+): boolean {
+  if (relayOrigin) return false;
+  if (!serverId) return false;
+  if (legacyServerId !== undefined && legacyServerId !== null) {
+    return serverId === legacyServerId;
+  }
+  return false;
+}
+
 function resolveSessionViewMode(
   modes: Readonly<Record<string, ViewMode>>,
   serverId: string | null | undefined,
   sessionName: string,
   relayOrigin: string | null | undefined,
   fallback: ViewMode,
+  accountUserId?: string | null,
+  legacyServerId?: string | null,
 ): ViewMode {
-  const scopedKey = buildPaneSessionKey(serverId, sessionName, relayOrigin);
-  return modes[scopedKey] ?? (!relayOrigin ? modes[sessionName] : undefined) ?? fallback;
+  const fullKey = buildScopedTargetKey(serverId, sessionName, relayOrigin, accountUserId);
+  if (fullKey in modes) return modes[fullKey]!;
+  if (canUseLegacyBareSessionPref(serverId, relayOrigin, legacyServerId) && sessionName in modes) {
+    return modes[sessionName]!;
+  }
+  return fallback;
 }
 
 function isSessionTabPinnedScoped(
@@ -1291,9 +1322,11 @@ function isSessionTabPinnedScoped(
   serverId: string | null | undefined,
   sessionName: string,
   relayOrigin?: string | null,
+  accountUserId?: string | null,
+  legacyServerId?: string | null,
 ): boolean {
-  if (pinnedTabs.has(buildPaneSessionKey(serverId, sessionName, relayOrigin))) return true;
-  return !relayOrigin && pinnedTabs.has(sessionName);
+  if (pinnedTabs.has(buildScopedTargetKey(serverId, sessionName, relayOrigin, accountUserId))) return true;
+  return canUseLegacyBareSessionPref(serverId, relayOrigin, legacyServerId) && pinnedTabs.has(sessionName);
 }
 
 function loadPersistedMaximizedSubSessionIds(
@@ -3314,16 +3347,27 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         watchProjectionStore.setApiKey(getApiKey() ?? watchKey);
       });
     }
-    watchProjectionStore.setCurrentServerId(selectedServerId);
+    const watchScope = {
+      externalRelayOrigin: activeAggregateRelayUrl ?? null,
+      accountUserId: activeAggregateRelayUrl
+        ? null
+        : (activeAskAccountUserIdRef.current ?? auth.userId ?? null),
+    };
+    watchProjectionStore.setCurrentServerId(selectedServerId, watchScope);
     return () => {
       cancelled = true;
     };
-  }, [auth, selectedServerId]);
+  }, [activeAggregateRelayUrl, auth, selectedServerId]);
 
   useEffect(() => {
     if (!selectedServerId) return;
-    watchProjectionStore.beginServerSwitch(selectedServerId);
-  }, [selectedServerId]);
+    watchProjectionStore.beginServerSwitch(selectedServerId, {
+      externalRelayOrigin: activeAggregateRelayUrl ?? null,
+      accountUserId: activeAggregateRelayUrl
+        ? null
+        : (activeAskAccountUserIdRef.current ?? auth?.userId ?? null),
+    });
+  }, [activeAggregateRelayUrl, auth?.userId, selectedServerId]);
 
   // The "daemon upgrading…" badge is not server-scoped state, so drop it when
   // the selected server changes (its target belonged to the previous device),
@@ -6147,31 +6191,46 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     sessionsLoadedRef.current = next;
     setSessionsLoadedRaw(next);
   }, []);
+  const legacySessionPrefServerIdRef = useRef<string | null>((() => {
+    try {
+      return localStorage.getItem('rcc_server') || initialHashStateRef.current.serverId || null;
+    } catch {
+      return initialHashStateRef.current.serverId || null;
+    }
+  })());
   const [pinnedTabsArr, setPinnedTabsArr] = useSyncedPreference<string[]>(
     'tab_pinned',
     readLegacyPinnedSessionTabs(),
     0,
   );
   const pinnedTabs = useMemo(() => new Set(pinnedTabsArr), [pinnedTabsArr]);
+  const activePinnedAccountUserId: string | null = activeAggregateRelayUrl
+    ? null
+    : (selectedServerId && !ownedServerIdsRef.current.has(selectedServerId)
+        ? (servers.find((srv) => srv.id === selectedServerId)?.accountUserId ?? auth?.userId ?? null)
+        : (auth?.userId ?? null));
   const scopedPinnedTabs = useMemo(() => {
     const next = new Set<string>();
-    const prefix = buildPaneSessionKey(selectedServerId, '', activeAggregateRelayUrl);
+    const prefix = buildScopedTargetKey(selectedServerId, '', activeAggregateRelayUrl, activePinnedAccountUserId);
+    const allowLegacy = canUseLegacyBareSessionPref(selectedServerId, activeAggregateRelayUrl, legacySessionPrefServerIdRef.current);
     for (const entry of pinnedTabs) {
       if (entry.startsWith(prefix)) {
         const name = entry.slice(prefix.length);
         if (name) next.add(name);
-      } else if (!activeAggregateRelayUrl && !entry.includes('\0')) {
+      } else if (allowLegacy && !entry.includes('\0') && !entry.includes('\u0001') && !entry.includes('\u0002')) {
         next.add(entry);
       }
     }
     return next;
-  }, [activeAggregateRelayUrl, pinnedTabs, selectedServerId]);
+  }, [activeAggregateRelayUrl, activePinnedAccountUserId, pinnedTabs, selectedServerId]);
   const setScopedPinnedTabsArr = useStableCallback((
     value: string[] | ((prev: string[]) => string[]),
   ) => {
     const srvId = selectedServerIdRef.current;
     const relay = activeAggregateRelayUrlRef.current;
-    const prefix = buildPaneSessionKey(srvId, '', relay);
+    const acct = relay ? null : (activeAskAccountUserIdRef.current ?? authRef.current?.userId ?? null);
+    const prefix = buildScopedTargetKey(srvId, '', relay, acct);
+    const allowLegacy = canUseLegacyBareSessionPref(srvId, relay, legacySessionPrefServerIdRef.current);
     setPinnedTabsArr((prev) => {
       const currentScoped: string[] = [];
       const currentScopedSet = new Set<string>();
@@ -6182,7 +6241,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             currentScopedSet.add(name);
             currentScoped.push(name);
           }
-        } else if (!relay && !entry.includes('\0') && !currentScopedSet.has(entry)) {
+        } else if (allowLegacy && !entry.includes('\0') && !entry.includes('\u0001') && !entry.includes('\u0002') && !currentScopedSet.has(entry)) {
           currentScopedSet.add(entry);
           currentScoped.push(entry);
         }
@@ -6190,14 +6249,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       const nextScoped = typeof value === 'function' ? value(currentScoped) : value;
       const retained = prev.filter((entry) => {
         if (entry.startsWith(prefix)) return false;
-        if (!relay && !entry.includes('\0')) return false;
+        if (allowLegacy && !entry.includes('\0') && !entry.includes('\u0001') && !entry.includes('\u0002')) return false;
         return true;
       });
       const added = new Set<string>();
       for (const name of nextScoped) {
         if (!name || added.has(name)) continue;
         added.add(name);
-        retained.push(buildPaneSessionKey(srvId, name, relay));
+        retained.push(buildScopedTargetKey(srvId, name, relay, acct));
       }
       return retained;
     });
@@ -6207,6 +6266,63 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     readLegacyTabOrder(),
     0,
   );
+  const scopedTabOrder = useMemo(() => {
+    const prefix = buildScopedTargetKey(selectedServerId, '', activeAggregateRelayUrl, activePinnedAccountUserId);
+    const allowLegacy = canUseLegacyBareSessionPref(selectedServerId, activeAggregateRelayUrl, legacySessionPrefServerIdRef.current);
+    const next: string[] = [];
+    const seen = new Set<string>();
+    for (const entry of tabOrder) {
+      if (entry.startsWith(prefix)) {
+        const name = entry.slice(prefix.length);
+        if (name && !seen.has(name)) {
+          seen.add(name);
+          next.push(name);
+        }
+      } else if (allowLegacy && !entry.includes('\0') && !entry.includes('\u0001') && !entry.includes('\u0002') && !seen.has(entry)) {
+        seen.add(entry);
+        next.push(entry);
+      }
+    }
+    return next;
+  }, [activeAggregateRelayUrl, activePinnedAccountUserId, selectedServerId, tabOrder]);
+  const setScopedTabOrder = useStableCallback((
+    value: string[] | ((prev: string[]) => string[]),
+  ) => {
+    const srvId = selectedServerIdRef.current;
+    const relay = activeAggregateRelayUrlRef.current;
+    const acct = relay ? null : (activeAskAccountUserIdRef.current ?? authRef.current?.userId ?? null);
+    const prefix = buildScopedTargetKey(srvId, '', relay, acct);
+    const allowLegacy = canUseLegacyBareSessionPref(srvId, relay, legacySessionPrefServerIdRef.current);
+    setTabOrder((prev) => {
+      const currentScoped: string[] = [];
+      const currentScopedSet = new Set<string>();
+      for (const entry of prev) {
+        if (entry.startsWith(prefix)) {
+          const name = entry.slice(prefix.length);
+          if (name && !currentScopedSet.has(name)) {
+            currentScopedSet.add(name);
+            currentScoped.push(name);
+          }
+        } else if (allowLegacy && !entry.includes('\0') && !entry.includes('\u0001') && !entry.includes('\u0002') && !currentScopedSet.has(entry)) {
+          currentScopedSet.add(entry);
+          currentScoped.push(entry);
+        }
+      }
+      const nextScoped = typeof value === 'function' ? value(currentScoped) : value;
+      const retained = prev.filter((entry) => {
+        if (entry.startsWith(prefix)) return false;
+        if (allowLegacy && !entry.includes('\0') && !entry.includes('\u0001') && !entry.includes('\u0002')) return false;
+        return true;
+      });
+      const added = new Set<string>();
+      for (const name of nextScoped) {
+        if (!name || added.has(name)) continue;
+        added.add(name);
+        retained.push(buildScopedTargetKey(srvId, name, relay, acct));
+      }
+      return retained;
+    });
+  });
   const tabOrderRef = useRef(tabOrder);
   tabOrderRef.current = tabOrder;
   const pinnedTabsRef = useRef(pinnedTabs);
@@ -9735,20 +9851,44 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   };
   const pendingNavSeqRef = useRef(1);
   const [pendingNav, setPendingNavState] = useState<PendingNavigationTarget | null>(() => {
-    // Post-reload fallback: pick up pending push target from localStorage if present
-    const scopeSuffix = encodeURIComponent(getCurrentAuthScopeKey(activeAggregateRelayUrlRef.current, auth?.userId ?? null));
-    const scopedTargetKey = `rcc_push_target_${scopeSuffix}`;
-    const scopedQuoteKey = `rcc_push_quote_${scopeSuffix}`;
-    const target = localStorage.getItem(scopedTargetKey) ?? localStorage.getItem('rcc_push_target');
-    if (!target) return null;
-    localStorage.removeItem(scopedTargetKey);
-    localStorage.removeItem('rcc_push_target');
-    const quote = localStorage.getItem(scopedQuoteKey) ?? localStorage.getItem('rcc_push_quote') ?? undefined;
-    if (quote) {
-      localStorage.removeItem(scopedQuoteKey);
-      localStorage.removeItem('rcc_push_quote');
+    // Post-reload fallback: consume one atomic scoped push intent record without
+    // splicing target and quote from different sources/accounts/servers.
+    const relayOrigin = activeAggregateRelayUrlRef.current ?? null;
+    const accountUserId = relayOrigin ? null : (auth?.userId ?? null);
+    const scopeSuffix = encodeURIComponent(getCurrentAuthScopeKey(relayOrigin, accountUserId));
+    const scopedIntentKey = `rcc_push_intent_${scopeSuffix}`;
+    const rawIntent = localStorage.getItem(scopedIntentKey);
+    if (rawIntent) {
+      localStorage.removeItem(scopedIntentKey);
+      try {
+        const parsed = JSON.parse(rawIntent) as {
+          serverId?: unknown;
+          session?: unknown;
+          quote?: unknown;
+          relayOrigin?: unknown;
+          accountUserId?: unknown;
+        };
+        const session = typeof parsed?.session === 'string' && parsed.session.trim() ? parsed.session.trim() : null;
+        if (!session) return null;
+        const parsedRelay = typeof parsed.relayOrigin === 'string' ? parsed.relayOrigin.trim() || null : null;
+        const parsedAcct = typeof parsed.accountUserId === 'string' ? parsed.accountUserId.trim() || null : null;
+        if (parsedRelay !== relayOrigin) return null;
+        if (parsedAcct !== null && accountUserId !== null && parsedAcct !== accountUserId) return null;
+        const serverId = typeof parsed.serverId === 'string' && parsed.serverId.trim() ? parsed.serverId.trim() : undefined;
+        const quote = typeof parsed.quote === 'string' && parsed.quote ? parsed.quote : undefined;
+        return { ...(serverId ? { serverId } : {}), session, quote, preferWorkspaceAggregate: true, navSeq: 1 };
+      } catch {
+        return null;
+      }
     }
-    return { session: target, quote, preferWorkspaceAggregate: true, navSeq: 1 };
+    if (relayOrigin) return null;
+    const legacyTarget = localStorage.getItem('rcc_push_target');
+    if (!legacyTarget) return null;
+    const legacyQuote = localStorage.getItem('rcc_push_quote') ?? undefined;
+    const legacyServerId = legacySessionPrefServerIdRef.current ?? undefined;
+    localStorage.removeItem('rcc_push_target');
+    localStorage.removeItem('rcc_push_quote');
+    return { ...(legacyServerId ? { serverId: legacyServerId } : {}), session: legacyTarget, quote: legacyQuote, preferWorkspaceAggregate: true, navSeq: 1 };
   });
   const pendingNavRef = useRef<PendingNavigationTarget | null>(pendingNav);
   const updatePendingNav = useCallback((
@@ -10762,16 +10902,26 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   // A shared participant's Stop was refused: say why, and when the cause is that
   // the turn changed, adopt the running turn so the next tap names the right one.
   useEffect(() => {
+    const unregisterCtx = setShareCancelActiveContextGetter(() => {
+      const currentRelay = activeAggregateRelayUrlRef.current ?? null;
+      return {
+        serverId: selectedServerIdRef.current,
+        externalRelayOrigin: currentRelay,
+        accountUserId: currentRelay ? null : (activeAskAccountUserIdRef.current ?? authRef.current?.userId ?? null),
+        shareTargetKey: selectedShareTargetRef.current ? shareTargetKey(selectedShareTargetRef.current) : null,
+      };
+    });
     const onShareCancelFailed = (event: Event) => {
       const failure = (event as CustomEvent<ShareCancelFailure>).detail;
-      const currentServerId = selectedServerIdRef.current;
+      if (!failure) return;
       const currentRelay = activeAggregateRelayUrlRef.current ?? null;
-      const currentShareTargetKey = selectedShareTargetRef.current
-        ? shareTargetKey(selectedShareTargetRef.current)
-        : null;
-      if (failure.serverId && failure.serverId !== currentServerId) return;
-      if (failure.externalRelayOrigin !== undefined && (failure.externalRelayOrigin ?? null) !== currentRelay) return;
-      if (failure.shareTargetKey && failure.shareTargetKey !== currentShareTargetKey) return;
+      const matches = doesShareCancelFailureMatchScope(failure, {
+        serverId: selectedServerIdRef.current,
+        externalRelayOrigin: currentRelay,
+        accountUserId: currentRelay ? null : (activeAskAccountUserIdRef.current ?? authRef.current?.userId ?? null),
+        shareTargetKey: selectedShareTargetRef.current ? shareTargetKey(selectedShareTargetRef.current) : null,
+      });
+      if (!matches) return;
       const t = transRef.current;
       if (failure.session && failure.activeDispatchId) {
         const { session, activeDispatchId } = failure;
@@ -10786,7 +10936,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       setTimeout(() => setToasts((prev) => prev.filter((x) => x.id !== id)), 8000);
     };
     window.addEventListener(SHARE_CANCEL_FAILED_EVENT, onShareCancelFailed);
-    return () => window.removeEventListener(SHARE_CANCEL_FAILED_EVENT, onShareCancelFailed);
+    return () => {
+      unregisterCtx();
+      window.removeEventListener(SHARE_CANCEL_FAILED_EVENT, onShareCancelFailed);
+    };
   }, []);
 
   // App owns the optimistic launch state and mints the requestId so the
@@ -14324,15 +14477,24 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const viewMode: ViewMode = isTransportSession
     ? 'chat'
     : (activeSession
-        ? resolveSessionViewMode(viewModes, selectedServerId, activeSession, activeAggregateRelayUrl, effectiveDefault)
+        ? resolveSessionViewMode(
+            viewModes,
+            selectedServerId,
+            activeSession,
+            activeAggregateRelayUrl,
+            effectiveDefault,
+            activePinnedAccountUserId,
+            legacySessionPrefServerIdRef.current,
+          )
         : effectiveDefault);
   const toggleViewMode = useStableCallback(() => {
     if (!activeSession) return;
     const srvId = selectedServerIdRef.current;
     const relay = activeAggregateRelayUrlRef.current;
-    const modeKey = buildPaneSessionKey(srvId, activeSession, relay);
+    const acct = relay ? null : (activeAskAccountUserIdRef.current ?? authRef.current?.userId ?? null);
+    const modeKey = buildScopedTargetKey(srvId, activeSession, relay, acct);
     setViewModes((prev) => {
-      const current = resolveSessionViewMode(prev, srvId, activeSession, relay, defaultViewMode);
+      const current = resolveSessionViewMode(prev, srvId, activeSession, relay, defaultViewMode, acct, legacySessionPrefServerIdRef.current);
       const next: ViewMode = current === 'terminal' ? 'chat' : 'terminal';
       const updated = { ...prev, [modeKey]: next };
       localStorage.setItem('rcc_viewModes', JSON.stringify(updated));
@@ -14463,6 +14625,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         key: wsPoolKey,
         serverId: targetServerId,
         accountScopeKey: wsAccountScopeKey,
+        externalRelayOrigin: isExternalActive ? activeRelayOriginForSocket : null,
         shareTarget: wsShareTarget,
         maxEntries: maxPoolEntries,
         create: () => (isExternalActive && activeRelayOriginForSocket
@@ -14835,7 +14998,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         && selectedServerId
         && typeof window !== 'undefined') {
         window.dispatchEvent(new CustomEvent('controlled-node-worker-refresh-status', {
-          detail: { serverId: selectedServerId, externalRelayOrigin: activeRelayOriginForSocket ?? null, ...msg },
+          detail: {
+            serverId: selectedServerId,
+            externalRelayOrigin: activeRelayOriginForSocket ?? null,
+            accountUserId: activeRelayOriginForSocket ? null : (activeAskAccountUserIdRef.current ?? authRef.current?.userId ?? null),
+            ...msg,
+          },
         }));
       }
       if (msg.type === 'subsession.removed') {
@@ -14953,7 +15121,17 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           }
         }
         if (msg.session) {
-          watchProjectionStore.updateSessionState(msg.session, msg.state);
+          watchProjectionStore.updateSessionState(
+            msg.session,
+            msg.state,
+            true,
+            undefined,
+            targetServerId,
+            {
+              externalRelayOrigin: activeRelayOriginForSocket ?? null,
+              accountUserId: activeRelayOriginForSocket ? null : (activeAskAccountUserIdRef.current ?? authRef.current?.userId ?? null),
+            },
+          );
         }
         if (msg.event === 'connected') {
           setConnected(true);
@@ -15119,6 +15297,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           { id: selectedServerId, name: watchServerName, baseUrl: auth.baseUrl },
           watchSessions,
           watchSubInputs,
+          {
+            externalRelayOrigin: activeRelayOriginForSocket ?? null,
+            accountUserId: activeRelayOriginForSocket ? null : (activeAskAccountUserIdRef.current ?? auth.userId ?? null),
+          },
         );
         // Daemon is connected — mark this server as online now. Also cancel
         // any pending disconnect→offline timer: receiving a session_list is
@@ -15319,7 +15501,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           live: true,
           ...(activeRelayOriginForSocket ? { externalRelayOrigin: activeRelayOriginForSocket } : {}),
         });
-        watchProjectionStore.handleTimelineEvent(event);
+        watchProjectionStore.handleTimelineEvent(
+          event,
+          targetServerId,
+          {
+            externalRelayOrigin: activeRelayOriginForSocket ?? null,
+            accountUserId: activeRelayOriginForSocket ? null : (activeAskAccountUserIdRef.current ?? authRef.current?.userId ?? null),
+          },
+        );
         if (isRunningTimelineEvent(event) && !event.sessionId.startsWith('deck_sub_')) {
           const current = sessionsRef.current.find((session) => session.name === event.sessionId);
           const incomingGeneration = event.payload?.activityGeneration as ActivityGenerationLike;
@@ -15634,7 +15823,19 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         }
         if (event.type === 'session.state') {
           const liveState = String(event.payload.state ?? '');
-          if (liveState) watchProjectionStore.updateSessionState(event.sessionId, liveState, false);
+          if (liveState) {
+            watchProjectionStore.updateSessionState(
+              event.sessionId,
+              liveState,
+              false,
+              undefined,
+              targetServerId,
+              {
+                externalRelayOrigin: activeRelayOriginForSocket ?? null,
+                accountUserId: activeRelayOriginForSocket ? null : (activeAskAccountUserIdRef.current ?? authRef.current?.userId ?? null),
+              },
+            );
+          }
         }
         if (event.type === 'usage.update') {
           const currentRawTarget = event.sessionId.startsWith('deck_sub_')
@@ -15699,7 +15900,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       if (msg.type === 'session.idle') {
         const sessionName = msg.session as string;
         if (!sessionName) return;
-        watchProjectionStore.onSessionIdle(sessionName);
+        watchProjectionStore.onSessionIdle(
+          sessionName,
+          undefined,
+          targetServerId,
+          {
+            externalRelayOrigin: activeRelayOriginForSocket ?? null,
+            accountUserId: activeRelayOriginForSocket ? null : (activeAskAccountUserIdRef.current ?? authRef.current?.userId ?? null),
+          },
+        );
         void watchProjectionStore.pushDurableEvent({
           type: 'session.idle',
           session: sessionName,
@@ -16331,11 +16540,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       // rate limit, the turn changed, access ended...).
       if (msg.type === MSG_COMMAND_FAILED && takeTrackedShareCancel(msg.commandId)) {
         notifyShareCancelFailure({
+          commandId: msg.commandId,
           reason: msg.reason,
           activeDispatchId: msg.activeDispatchId,
           session: msg.session,
           serverId: targetServerId,
           externalRelayOrigin: activeRelayOriginForSocket ?? null,
+          accountUserId: activeRelayOriginForSocket ? null : (activeAskAccountUserIdRef.current ?? authRef.current?.userId ?? null),
           shareTargetKey: selectedShareTarget ? shareTargetKey(selectedShareTarget) : null,
         });
       }
@@ -16887,6 +17098,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           session,
           activeAggregateRelayUrlRef.current,
           defaultViewMode,
+          activeAggregateRelayUrlRef.current ? null : (activeAskAccountUserIdRef.current ?? authRef.current?.userId ?? null),
+          legacySessionPrefServerIdRef.current,
         ),
       });
       if (currentViewMode === 'chat') {
@@ -16978,7 +17191,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         focusedSubType: focusedSubRecord?.type ?? null,
         focusedSubSessionName: focusedSubRecord?.sessionName ?? null,
         inputRefs: inputRefsMap.current,
-        fallbackMainViewMode: viewModesRef.current[session] ?? defaultViewMode,
+        fallbackMainViewMode: resolveSessionViewMode(
+          viewModesRef.current,
+          selectedServerIdRef.current,
+          session,
+          activeAggregateRelayUrlRef.current,
+          defaultViewMode,
+          activeAggregateRelayUrlRef.current ? null : (activeAskAccountUserIdRef.current ?? authRef.current?.userId ?? null),
+          legacySessionPrefServerIdRef.current,
+        ),
       });
       if (currentViewMode !== 'terminal') return;
       const mainSession = sessionsRef.current.find((item) => item.name === session);
@@ -17074,6 +17295,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           || k.startsWith('rcc_maximized_subs_')
           || k.startsWith('rcc_push_target_')
           || k.startsWith('rcc_push_quote_')
+          || k.startsWith('rcc_push_intent_')
           || k.startsWith('rcc_sub_max_')
           || k.startsWith('rcc_sub_desktop_')
         ) {
@@ -20586,7 +20808,20 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   // Push notification tap → navigate to the right server + session.
   useEffect(() => {
     const handler = (e: Event) => {
-      const { serverId: sid, session, quote, taskContext, taskPanelCollapseNonce, preferWorkspaceAggregate } = (e as CustomEvent).detail ?? {};
+      const {
+        serverId: sid,
+        session,
+        quote,
+        taskContext,
+        taskPanelCollapseNonce,
+        preferWorkspaceAggregate,
+        externalRelayOrigin: eventRelayOrigin,
+        accountUserId: eventAccountUserId,
+      } = (e as CustomEvent).detail ?? {};
+      const currentRelay = activeAggregateRelayUrlRef.current ?? null;
+      const currentAcct = currentRelay ? null : (activeAskAccountUserIdRef.current ?? authRef.current?.userId ?? null);
+      if (eventRelayOrigin !== undefined && (eventRelayOrigin ?? null) !== currentRelay) return;
+      if (eventAccountUserId !== undefined && (eventAccountUserId ?? null) !== (currentAcct ?? null)) return;
       let nextTaskQuote: PendingTaskQuotePayload | undefined;
       const cleanTitle = (taskContext as GlobalTaskJumpContext | undefined)?.title?.trim() ?? '';
       let collapseTarget: PendingTaskPanelCollapseTarget | undefined;
@@ -21025,8 +21260,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     executor: string;
     auditor: string;
     action?: 'open' | 'close' | 'toggle';
+    serverId?: string | null;
+    externalRelayOrigin?: string | null;
+    accountUserId?: string | null;
   }) => {
     if (isMobileRef.current) return;
+    if (detail.serverId !== undefined && detail.serverId !== selectedServerIdRef.current) return;
+    const currentRelay = activeAggregateRelayUrlRef.current ?? null;
+    if (detail.externalRelayOrigin !== undefined && (detail.externalRelayOrigin ?? null) !== currentRelay) return;
+    const currentAcct = currentRelay ? null : (activeAskAccountUserIdRef.current ?? authRef.current?.userId ?? null);
+    if (detail.accountUserId !== undefined && (detail.accountUserId ?? null) !== (currentAcct ?? null)) return;
     const { taskId, executor, auditor, action = 'toggle' } = detail;
     const title = typeof detail.title === 'string' && detail.title.trim() ? detail.title.trim() : taskId;
     if (!taskId || !executor || !auditor || auditor === 'none') return;
@@ -21281,7 +21524,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     // Pinned tabs are protected — refuse to stop a project that has any
     // pinned session. User must unpin first. Defense-in-depth so all stop
     // paths (tab context menu, session-controls menu) honor this.
-    if (sessions.some((s) => s.project === project && isSessionTabPinnedScoped(pinnedTabs, selectedServerId, s.name, activeAggregateRelayUrl))) {
+    if (sessions.some((s) => s.project === project && isSessionTabPinnedScoped(
+      pinnedTabs,
+      selectedServerId,
+      s.name,
+      activeAggregateRelayUrl,
+      activeAggregateRelayUrl ? null : (activeAskAccountUserIdRef.current ?? authRef.current?.userId ?? null),
+      legacySessionPrefServerIdRef.current,
+    ))) {
       showErrorToast(trans('session.unpin_to_stop'));
       return;
     }
@@ -21312,8 +21562,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     externalRelayOrigin?: string | null,
   ): (() => void) => {
     if (!serverId) return () => undefined;
+    const resolvedRelay = externalRelayOrigin !== undefined ? externalRelayOrigin : activeAggregateRelayUrlRef.current;
     return diffApplyersRef.current.register(
-      buildPaneSessionKey(serverId, sessionName, externalRelayOrigin ?? activeAggregateRelayUrlRef.current),
+      buildPaneSessionKey(serverId, sessionName, resolvedRelay),
       apply,
     );
   }, []);
@@ -21325,8 +21576,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     externalRelayOrigin?: string | null,
   ): (() => void) => {
     if (!serverId) return () => undefined;
+    const resolvedRelay = externalRelayOrigin !== undefined ? externalRelayOrigin : activeAggregateRelayUrlRef.current;
     return historyApplyersRef.current.set(
-      buildPaneSessionKey(serverId, sessionName, externalRelayOrigin ?? activeAggregateRelayUrlRef.current),
+      buildPaneSessionKey(serverId, sessionName, resolvedRelay),
       apply,
     );
   }, []);
@@ -22452,7 +22704,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       const isTransport = main ? resolveSessionInfoRuntimeType(main) === 'transport' : false;
       if (!isTransport) {
         setViewModes((prev) => {
-          const modeKey = buildPaneSessionKey(selectedServerIdRef.current, sessionName, activeAggregateRelayUrlRef.current);
+          const relay = activeAggregateRelayUrlRef.current;
+          const acct = relay ? null : (activeAskAccountUserIdRef.current ?? authRef.current?.userId ?? null);
+          const modeKey = buildScopedTargetKey(selectedServerIdRef.current, sessionName, relay, acct);
           if (prev[modeKey] === 'chat') return prev;
           const updated: Record<string, ViewMode> = { ...prev, [modeKey]: 'chat' };
           safeLocalStorageSetItem('rcc_viewModes', JSON.stringify(updated));
@@ -27785,8 +28039,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               sessionsLoaded={sessionsLoaded}
               pinned={scopedPinnedTabs}
               setPinnedArr={setScopedPinnedTabsArr}
-              tabOrder={tabOrder}
-              setTabOrder={setTabOrder}
+              tabOrder={scopedTabOrder}
+              setTabOrder={setScopedTabOrder}
               tabOrderHydrated={tabOrderHydrated}
               workspaceAggregateMode={workspaceAggregateModeProps}
               workspaceAggregateServerId={selectedServerId}
@@ -28082,7 +28336,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 keepAlive={Boolean(aggregateViewActive && !selectedShareTarget && (isCrossServerResident || isActiveServerOwnedOrCompanion))}
                 prewarmMount={Boolean(aggregateViewActive && !selectedShareTarget && isCrossServerResident)}
                 keyboardActive={isActivePane && openSubIds.size === 0}
-                viewMode={resolveSessionViewMode(viewModes, paneServerId, s.name, paneExternalRelayOrigin, defaultViewMode)}
+                viewMode={resolveSessionViewMode(
+                  viewModes,
+                  paneServerId,
+                  s.name,
+                  paneExternalRelayOrigin,
+                  defaultViewMode,
+                  paneExternalRelayOrigin ? null : (isCrossServerResident ? (serversRef.current.find((srv) => srv.id === paneServerId)?.accountUserId ?? auth?.userId ?? null) : activePinnedAccountUserId),
+                  legacySessionPrefServerIdRef.current,
+                )}
                 quickData={quickData}
                 detectedModel={isCurrentServerPane ? detectedModels.get(s.name) : undefined}
                 onFitFn={(fn) => termFitFnsRef.current.set(paneSessionKey, fn)}
@@ -28127,8 +28389,22 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   setSettingsTarget({ sessionName: s.name, sessionInstanceId: s.sessionInstanceId, runtimeEpoch: s.runtimeEpoch, activeModel: s.activeModel, requestedModel: s.requestedModel, modelDisplay: s.modelDisplay, providerId: s.providerId, label: s.label || '', description: s.description || '', cwd: s.projectDir || '', type: s.agentType || '', parentSession: null, transportConfig: s.transportConfig ?? null, supervisionMode: s.supervisionMode ?? null, openIntent, canControlAutomaticSupervision: canSharedActorControlSession(s.sharedState) && canSessionRoleOwnAutomaticSupervision(s.role) });
                 }}
                 onShareSession={isCurrentServerPane && !selectedShareTarget ? openShareDialogForSession : undefined}
-                sessionPinned={isSessionTabPinnedScoped(pinnedTabs, paneServerId, s.name, paneExternalRelayOrigin)}
-                stopBlockedByPinned={paneSessions.some((session) => session.project === s.project && isSessionTabPinnedScoped(pinnedTabs, paneServerId, session.name, paneExternalRelayOrigin))}
+                sessionPinned={isSessionTabPinnedScoped(
+                  pinnedTabs,
+                  paneServerId,
+                  s.name,
+                  paneExternalRelayOrigin,
+                  paneExternalRelayOrigin ? null : (isCrossServerResident ? (serversRef.current.find((srv) => srv.id === paneServerId)?.accountUserId ?? auth?.userId ?? null) : activePinnedAccountUserId),
+                  legacySessionPrefServerIdRef.current,
+                )}
+                stopBlockedByPinned={paneSessions.some((session) => session.project === s.project && isSessionTabPinnedScoped(
+                  pinnedTabs,
+                  paneServerId,
+                  session.name,
+                  paneExternalRelayOrigin,
+                  paneExternalRelayOrigin ? null : (isCrossServerResident ? (serversRef.current.find((srv) => srv.id === paneServerId)?.accountUserId ?? auth?.userId ?? null) : activePinnedAccountUserId),
+                  legacySessionPrefServerIdRef.current,
+                ))}
                 onToggleSessionPin={(name) => {
                   if (paneServerId !== selectedServerIdRef.current) return;
                   togglePinnedTab(name);

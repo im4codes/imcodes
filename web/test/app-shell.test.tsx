@@ -27454,11 +27454,16 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       });
       expect(vi.mocked(watchProjectionStore.handleTimelineEvent)).toHaveBeenCalledWith(
         expect.objectContaining({ eventId: 'evt-auto-state-check' }),
+        'srv-1',
+        { externalRelayOrigin: null, accountUserId: 'user-1' },
       );
       expect(vi.mocked(watchProjectionStore.updateSessionState)).toHaveBeenCalledWith(
         'deck_srv1_a',
         'running',
         false,
+        undefined,
+        'srv-1',
+        { externalRelayOrigin: null, accountUserId: 'user-1' },
       );
     } finally {
       clearGlobalTaskModeSessionState();

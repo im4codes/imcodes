@@ -10227,7 +10227,16 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
 
   const cancelActiveTransportTurn = useCallback((commandId = makeCommandId(), stopQueueIds?: string[]): string | null => {
     if (!activeSession) return null;
-    trackShareCancelCommand(commandId);
+    const cancelAccountUserId = matchedExternalRelayOrigin
+      ? null
+      : (ws?.getExplicitAccountUserId?.() ?? (typeof getFileRelayUser() === 'string' ? getFileRelayUser() : null));
+    const cancelScope = {
+      session: activeSession.name,
+      serverId: serverId ?? null,
+      externalRelayOrigin: matchedExternalRelayOrigin ?? null,
+      accountUserId: cancelAccountUserId,
+    };
+    trackShareCancelCommand(commandId, cancelScope);
     const payload = {
       sessionName: activeSession.name,
       commandId,
@@ -10242,7 +10251,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         ...(matchedExternalRelayOrigin ? [{ externalRelayOrigin: matchedExternalRelayOrigin }] : []),
       ).catch((fallbackErr) => {
         const refusal = shareCancelFailureFromHttpError(fallbackErr);
-        if (refusal) notifyShareCancelFailure({ ...refusal, session: activeSession.name });
+        if (refusal) notifyShareCancelFailure({ ...refusal, commandId, ...cancelScope });
         console.warn('session.cancel HTTP fallback failed', fallbackErr);
       });
       requestActiveTimelineRefreshAfterUserAction();
@@ -10265,7 +10274,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           : (explicitAccountUserId !== undefined ? [{ accountUserId: explicitAccountUserId }] : [])),
       ).catch((fallbackErr) => {
         const refusal = shareCancelFailureFromHttpError(fallbackErr);
-        if (refusal) notifyShareCancelFailure({ ...refusal, session: activeSession.name });
+        if (refusal) notifyShareCancelFailure({ ...refusal, commandId, ...cancelScope });
         console.warn('session.cancel HTTP fallback failed', fallbackErr);
       });
       requestActiveTimelineRefreshAfterUserAction();
@@ -10298,12 +10307,23 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   // why, and the button is ready for another tap.
   useEffect(() => {
     const onRefused = (event: Event) => {
-      const failedSession = (event as CustomEvent<{ session?: string }>).detail?.session;
-      if (!failedSession || failedSession === activeSession?.name) setStopRequested(false);
+      const detail = (event as CustomEvent<{
+        session?: string;
+        serverId?: string | null;
+        externalRelayOrigin?: string | null;
+        accountUserId?: string | null;
+      }>).detail;
+      if (!detail || !detail.serverId || detail.serverId !== serverId) return;
+      if (detail.externalRelayOrigin === undefined || (detail.externalRelayOrigin ?? null) !== (matchedExternalRelayOrigin ?? null)) return;
+      const expectedAccountUserId = matchedExternalRelayOrigin
+        ? null
+        : (ws?.getExplicitAccountUserId?.() ?? (typeof getFileRelayUser() === 'string' ? getFileRelayUser() : null));
+      if (detail.accountUserId === undefined || (detail.accountUserId ?? null) !== (expectedAccountUserId ?? null)) return;
+      if (detail.session && detail.session === activeSession?.name) setStopRequested(false);
     };
     window.addEventListener(SHARE_CANCEL_FAILED_EVENT, onRefused);
     return () => window.removeEventListener(SHARE_CANCEL_FAILED_EVENT, onRefused);
-  }, [activeSession?.name]);
+  }, [activeSession?.name, matchedExternalRelayOrigin, serverId, ws]);
 
   const handleStopPress = useCallback((options?: { haptic?: boolean }) => {
     const now = Date.now();

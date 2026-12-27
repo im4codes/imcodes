@@ -354,7 +354,7 @@ vi.mock('../src/ask-question-dismiss.js', async (importOriginal) => {
 vi.mock('../src/components/StableSessionPane.js', async () => {
   const { useContext, useEffect } = await import('preact/hooks');
   return {
-    StableSessionPane: ({ isActive, serverId, externalRelayOrigin, session, ws, connected, keepAlive, subSessions, pendingPrefillText, pendingTaskQuote, onChatScrollFn, onRevealDirectory, onAskAnswer, onOpenRemoteDesktop }: any) => {
+    StableSessionPane: ({ isActive, serverId, externalRelayOrigin, session, ws, connected, keepAlive, subSessions, viewMode, sessionPinned, stopBlockedByPinned, pendingPrefillText, pendingTaskQuote, onChatScrollFn, onRevealDirectory, onAskAnswer, onOpenRemoteDesktop, onDiff, onHistory }: any) => {
       const ctx = askDismissCtxRef.current
         ? useContext(askDismissCtxRef.current as import('preact').Context<{ serverId: string; submittedAnswers?: ReadonlyMap<string, string> } | null>)
         : null;
@@ -371,6 +371,16 @@ vi.mock('../src/components/StableSessionPane.js', async () => {
         onOpenRemoteDesktop,
       });
       useEffect(() => {
+        return onDiff?.((d: unknown) => {
+          chatScrollBottomCalls.push({ kind: 'main', id: `diff:${externalRelayOrigin ?? 'primary'}:${serverId ?? ''}:${(d as { sessionName?: string })?.sessionName ?? ''}` });
+        });
+      }, [externalRelayOrigin, onDiff, serverId]);
+      useEffect(() => {
+        return onHistory?.(() => {
+          chatScrollBottomCalls.push({ kind: 'main', id: `history:${externalRelayOrigin ?? 'primary'}:${serverId ?? ''}` });
+        });
+      }, [externalRelayOrigin, onHistory, serverId]);
+      useEffect(() => {
         return onChatScrollFn?.(() => {
           chatScrollBottomCalls.push({ kind: 'main', id: session.name });
         });
@@ -382,6 +392,10 @@ vi.mock('../src/components/StableSessionPane.js', async () => {
         <div
           data-testid={`session-pane-${session.name}`}
           data-server-id={serverId ?? ''}
+          data-relay-origin={externalRelayOrigin ?? ''}
+          data-view-mode={viewMode ?? ''}
+          data-session-pinned={String(Boolean(sessionPinned))}
+          data-stop-blocked={String(Boolean(stopBlockedByPinned))}
           data-active={String(Boolean(isActive))}
           data-keep-alive={String(Boolean(keepAlive))}
           data-pending-prefill={pendingPrefillText ?? ''}
@@ -9813,6 +9827,189 @@ describe('App Workspace Aggregate integration', () => {
         );
       });
       expect(primaryWs.sendSessionCommandUrgent).not.toHaveBeenCalled();
+    } finally {
+      if (prevPcApp === undefined) {
+        delete (globalThis as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__;
+      } else {
+        (globalThis as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__ = prevPcApp;
+      }
+    }
+  }, 25_000);
+
+  it('isolates 3 same-named deck_cd_brain targets (srv-1, srv-2, colliding relay::srv-1) across legacy pins, viewModes, diff/history dispatch, and atomic push intent', async () => {
+    const now = Date.now();
+    const extRelay = 'https://relay-three.example';
+    const extTabId = `relay::${encodeURIComponent(extRelay)}::srv-1::deck_cd_brain`;
+    const prevPcApp = (globalThis as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__;
+    (globalThis as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__ = {
+      relays: {
+        listSaved: async () => ({
+          ok: true,
+          relays: [{
+            origin: extRelay,
+            label: 'Relay Three',
+            addedAt: now,
+            hasCredential: true,
+            userId: 'ext-three-user',
+            username: 'three',
+          }],
+        }),
+        addRelay: async ({ url }: { url: string }) => ({ ok: true, origin: url, addedAt: now }),
+        authorizeFromSession: async ({ origin }: { origin: string }) => ({ ok: true, origin }),
+        loginWithPassword: async ({ origin }: { origin: string }) => ({ ok: true, origin }),
+        saveApiKey: async ({ origin }: { origin: string }) => ({ ok: true, origin }),
+        removeCredential: async () => ({ ok: true }),
+        fetch: async ({ path }: { path: string }) => {
+          if (path === '/api/server') {
+            return {
+              ok: true,
+              status: 200,
+              statusText: 'OK',
+              headers: { 'content-type': 'application/json' },
+              bodyText: JSON.stringify({
+                servers: [{ id: 'srv-1', name: 'Ext Three Srv', status: 'online', lastHeartbeatAt: now }],
+              }),
+            };
+          }
+          if (path === '/api/server/srv-1/sub-sessions') {
+            return {
+              ok: true,
+              status: 200,
+              statusText: 'OK',
+              headers: { 'content-type': 'application/json' },
+              bodyText: JSON.stringify({ subSessions: [] }),
+            };
+          }
+          return {
+            ok: true,
+            status: 200,
+            statusText: 'OK',
+            headers: { 'content-type': 'application/json' },
+            bodyText: '{}',
+          };
+        },
+      },
+    };
+    try {
+      // Seed legacy bare pin + viewMode owned by srv-1 ONLY, plus a bare push quote that must NOT splice
+      localStorage.setItem('rcc_server', 'srv-1');
+      localStorage.setItem('rcc_session', 'deck_cd_brain');
+      localStorage.setItem('rcc_tab_pinned', JSON.stringify(['deck_cd_brain']));
+      localStorage.setItem('rcc_viewModes', JSON.stringify({ deck_cd_brain: 'chat' }));
+      localStorage.setItem('rcc_push_quote', 'SHOULD_NOT_SPLICE');
+
+      srv1SessionsState.splice(0, srv1SessionsState.length, {
+        name: 'deck_cd_brain',
+        project_name: 'cd',
+        role: 'brain',
+        agent_type: 'claude-code',
+        runtime_type: 'process',
+        state: 'idle',
+        label: 'Primary-1',
+      });
+      srv2SessionsState.splice(0, srv2SessionsState.length, {
+        name: 'deck_cd_brain',
+        project_name: 'cd',
+        role: 'brain',
+        agent_type: 'claude-code',
+        runtime_type: 'process',
+        state: 'idle',
+        label: 'Primary-2',
+      });
+      serverPrefs.set(WORKSPACE_AGGREGATE_PREF_KEY, JSON.stringify({
+        v: {
+          version: 1,
+          items: [
+            { serverId: 'srv-1', sessionName: 'deck_cd_brain', serverName: 'k1-srv', project: 'cd', label: 'Primary-1', agentType: 'claude-code', addedAt: 1 },
+            { serverId: 'srv-2', sessionName: 'deck_cd_brain', serverName: 'mini', project: 'cd', label: 'Primary-2', agentType: 'claude-code', addedAt: 2 },
+            { serverId: 'srv-1', sessionName: 'deck_cd_brain', relayUrl: extRelay, relayLabel: 'Relay Three', serverName: 'Ext Three Srv', project: 'cd', label: 'Ext-3', agentType: 'claude-code', addedAt: 3 },
+          ],
+          lastTarget: { serverId: 'srv-1', sessionName: 'deck_cd_brain' },
+        },
+        t: now,
+      }));
+
+      const { App } = await import('../src/app.js');
+      const view = render(<App />);
+
+      await waitFor(() => expect(screen.getByTestId('server-icon-workspace')).toBeTruthy());
+      fireEvent.click(screen.getByTestId('server-icon-workspace'));
+
+      // Target 1: srv-1 owns legacy bare pin + chat viewMode
+      await waitFor(() => {
+        const pane1 = view.container.querySelector('[data-testid="session-pane-deck_cd_brain"][data-server-id="srv-1"][data-relay-origin=""]');
+        expect(pane1?.getAttribute('data-active')).toBe('true');
+        expect(pane1?.getAttribute('data-session-pinned')).toBe('true');
+        expect(pane1?.getAttribute('data-stop-blocked')).toBe('true');
+        expect(pane1?.getAttribute('data-view-mode')).toBe('chat');
+      });
+
+      // Target 2: srv-2 MUST NOT inherit srv-1's legacy bare pin or chat viewMode
+      fireEvent.click(screen.getByTestId('workspace-tab-server-srv-2::deck_cd_brain').closest('[role="tab"]')!);
+      await waitFor(() => {
+        const pane2 = view.container.querySelector('[data-testid="session-pane-deck_cd_brain"][data-server-id="srv-2"][data-relay-origin=""]');
+        expect(pane2?.getAttribute('data-active')).toBe('true');
+        expect(pane2?.getAttribute('data-session-pinned')).toBe('false');
+        expect(pane2?.getAttribute('data-stop-blocked')).toBe('false');
+        expect(pane2?.getAttribute('data-view-mode')).toBe('terminal');
+      });
+
+      // Target 3: colliding external relay::srv-1 MUST NOT inherit srv-1's legacy bare pin or chat viewMode
+      fireEvent.click(screen.getByTestId(`workspace-tab-server-${extTabId}`).closest('[role="tab"]')!);
+      await waitFor(() => {
+        expect(wsInstances.some((w) => w.serverId === 'srv-1' && w.externalRelayOrigin === extRelay)).toBe(true);
+      });
+      const extWs = wsInstances.find((w) => w.serverId === 'srv-1' && w.externalRelayOrigin === extRelay)!;
+      act(() => {
+        extWs.connected = true;
+        extWs.emitMessage({ type: 'session.event', event: 'connected', session: '', state: 'idle', reason: 'socket_open' });
+        extWs.emitMessage({
+          type: 'session_list',
+          daemonVersion: '1.0.0',
+          sessions: [{
+            name: 'deck_cd_brain',
+            project_name: 'cd',
+            role: 'brain',
+            agent_type: 'claude-code',
+            runtime_type: 'process',
+            state: 'idle',
+            label: 'Ext-3',
+          }],
+        });
+      });
+      await waitFor(() => {
+        const pane3 = view.container.querySelector(`[data-testid="session-pane-deck_cd_brain"][data-server-id="srv-1"][data-relay-origin="${extRelay}"]`);
+        expect(pane3?.getAttribute('data-active')).toBe('true');
+        expect(pane3?.getAttribute('data-session-pinned')).toBe('false');
+        expect(pane3?.getAttribute('data-stop-blocked')).toBe('false');
+        expect(pane3?.getAttribute('data-view-mode')).toBe('terminal');
+      });
+
+      // Diff dispatch on extWs must hit ONLY ext pane (never resident primary srv-1 pane)
+      chatScrollBottomCalls.length = 0;
+      act(() => {
+        extWs.emitMessage({
+          type: 'terminal.diff',
+          diff: { sessionName: 'deck_cd_brain', lines: [], cols: 80, rowCount: 24, full: true },
+        });
+      });
+      expect(chatScrollBottomCalls.some((c) => c.id === `diff:${extRelay}:srv-1:deck_cd_brain`)).toBe(true);
+      expect(chatScrollBottomCalls.some((c) => c.id === 'diff:primary:srv-1:deck_cd_brain')).toBe(false);
+
+      // Bidirectional check: explicit externalRelayOrigin: null registered primary resident pane receives
+      // zero cross-talk from extWs and still resolves cleanly under primary scope.
+      const primaryWs = wsInstances.find((w) => w.serverId === 'srv-1' && !w.externalRelayOrigin)!;
+      expect(primaryWs).toBeTruthy();
+      chatScrollBottomCalls.length = 0;
+      act(() => {
+        extWs.emitMessage({
+          type: 'terminal.diff',
+          diff: { sessionName: 'deck_cd_brain', lines: [[0, 'ext-only']], cols: 80, rowCount: 24, full: true },
+        });
+      });
+      expect(chatScrollBottomCalls.filter((c) => c.id.startsWith('diff:')).map((c) => c.id)).toEqual([
+        `diff:${extRelay}:srv-1:deck_cd_brain`,
+      ]);
     } finally {
       if (prevPcApp === undefined) {
         delete (globalThis as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__;

@@ -4,11 +4,19 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { noteLiveIdleSignal } from '../src/timeline-running.js';
 import { TerminalDiffRegistry } from '../src/terminal-diff-registry.js';
-import { notifyShareCancelFailure, SHARE_CANCEL_FAILED_EVENT, type ShareCancelFailure } from '../src/share-cancel-feedback.js';
+import {
+  doesShareCancelFailureMatchScope,
+  notifyShareCancelFailure,
+  setShareCancelActiveContextGetter,
+  SHARE_CANCEL_FAILED_EVENT,
+  trackShareCancelCommand,
+  type ShareCancelFailure,
+} from '../src/share-cancel-feedback.js';
 import { resolveGlobalVoiceActiveTarget } from '../src/pc-voice-active-target.js';
 import type { TimelineEvent } from '../src/types.js';
 
 const APP_TSX_PATH = path.resolve(__dirname, '../src/app.tsx');
+const CONTROLLED_NODES_PATH = path.resolve(__dirname, '../src/components/ControlledNodesPanel.tsx');
 
 describe('app.tsx cross-server / cross-relay P1/P2 isolation regressions', () => {
   beforeEach(() => {
@@ -131,5 +139,72 @@ describe('app.tsx cross-server / cross-relay P1/P2 isolation regressions', () =>
     expect(src).toContain("k.startsWith('rcc_maximized_subs_')");
     expect(src).toContain("k.startsWith('rcc_push_target_')");
     expect(src).toContain("k.startsWith('rcc_push_quote_')");
+    expect(src).toContain("k.startsWith('rcc_push_intent_')");
+    // Explicit null primary relay must not fall back to activeAggregateRelayUrlRef (P0 #4)
+    expect(src).toContain('externalRelayOrigin !== undefined ? externalRelayOrigin : activeAggregateRelayUrlRef.current');
+    // Global events validate relay/account/server scope (P0 #6)
+    expect(src).toContain('if (detail.serverId !== undefined && detail.serverId !== selectedServerIdRef.current) return;');
+    expect(src).toContain('externalRelayOrigin: eventRelayOrigin');
+    const nodesSrc = readFileSync(CONTROLLED_NODES_PATH, 'utf8');
+    expect(nodesSrc).toContain("if (typeof detail.externalRelayOrigin === 'string' && detail.externalRelayOrigin.trim()) return;");
+  });
+
+  it('share-cancel-feedback fails closed on missing scope and preserves tracked initiation scope across server switch (P0 #1)', () => {
+    const received: ShareCancelFailure[] = [];
+    const listener = (e: Event) => {
+      received.push((e as CustomEvent<ShareCancelFailure>).detail);
+    };
+    const unregister = setShareCancelActiveContextGetter(() => ({
+      serverId: 'srv-a',
+      externalRelayOrigin: null,
+      accountUserId: 'user-a',
+      shareTargetKey: 'share-a',
+    }));
+    window.addEventListener(SHARE_CANCEL_FAILED_EVENT, listener);
+    try {
+      // Missing scope MUST fail closed (never match active target)
+      expect(doesShareCancelFailureMatchScope(
+        { reason: 'share-dispatch-changed', session: 'deck_cd_brain' },
+        { serverId: 'srv-b', externalRelayOrigin: null, accountUserId: 'user-a', shareTargetKey: 'share-a' },
+      )).toBe(false);
+
+      // Track command on srv-a (captures full initiation scope incl. shareTargetKey)
+      trackShareCancelCommand('cmd-srv-a', {
+        session: 'deck_cd_brain',
+        serverId: 'srv-a',
+        externalRelayOrigin: null,
+        accountUserId: 'user-a',
+      });
+
+      // Late HTTP refusal after switching to srv-b MUST preserve srv-a scope and NOT match srv-b
+      notifyShareCancelFailure({
+        commandId: 'cmd-srv-a',
+        reason: 'share-dispatch-changed',
+        activeDispatchId: 'd-stale',
+        session: 'deck_cd_brain',
+      });
+      expect(received).toHaveLength(1);
+      expect(received[0]).toMatchObject({
+        serverId: 'srv-a',
+        externalRelayOrigin: null,
+        accountUserId: 'user-a',
+        shareTargetKey: 'share-a',
+      });
+      expect(doesShareCancelFailureMatchScope(received[0]!, {
+        serverId: 'srv-b',
+        externalRelayOrigin: null,
+        accountUserId: 'user-a',
+        shareTargetKey: 'share-a',
+      })).toBe(false);
+      expect(doesShareCancelFailureMatchScope(received[0]!, {
+        serverId: 'srv-a',
+        externalRelayOrigin: null,
+        accountUserId: 'user-a',
+        shareTargetKey: 'share-a',
+      })).toBe(true);
+    } finally {
+      unregister();
+      window.removeEventListener(SHARE_CANCEL_FAILED_EVENT, listener);
+    }
   });
 });
