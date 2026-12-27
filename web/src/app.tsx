@@ -19654,8 +19654,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         selectAggregateTabRef.current(tab);
         return true;
       },
-      canResolveAggregateServer: (targetServerId) => resolvedAggregateTabsRef.current.some(
-        (item) => item.serverId === targetServerId && !item.serverMissing,
+      canResolveAggregateServer: (targetServerId) => (
+        resolvedAggregateTabsRef.current.some((item) => item.serverId === targetServerId && !item.serverMissing)
+        || sharedEntriesRef.current.some((entry) => (
+          entry.serverId === targetServerId
+          && entry.status === 'active'
+          && !deniedSharedEntryIdsRef.current.has(entry.id)
+        ))
       ),
       navigateToTargetServerAndSession: (targetServerId, targetSession, options) => {
         if (options?.preferWorkspaceAggregate) {
