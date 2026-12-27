@@ -9409,6 +9409,18 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
     });
 
     it('restores desktop focus across transient SWITCHING_DISPLAY without stealing focus moved to another control, and keeps touch taps on stage', async () => {
+      const pcAppWin = window as unknown as {
+        __IMCODES_PC_APP__?: {
+          isElectron: boolean;
+          shortcuts?: { setRemoteDesktopCapture?: (active: boolean) => Promise<boolean> };
+        };
+      };
+      const originalPcApp = pcAppWin.__IMCODES_PC_APP__;
+      const setRemoteDesktopCapture = vi.fn(async () => true);
+      pcAppWin.__IMCODES_PC_APP__ = {
+        isElectron: true,
+        shortcuts: { setRemoteDesktopCapture },
+      };
       const externalButton = document.createElement('button');
       document.body.appendChild(externalButton);
       try {
@@ -9416,8 +9428,9 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
         // A) ext_* -> SWITCHING_DISPLAY (inputEnabled: false) -> physical display (inputEnabled: true)
         pushDisplaySnapshot({ selectedDisplayId: EXTERNAL_DISPLAY_ID, inputEnabled: true });
         const imeInput = getImeInput(rendered.container)!;
-        mousePointer(rendered.stage, 'pointerdown', { pointerId: 10, clientX: 40, clientY: 40 });
+        act(() => mousePointer(rendered.stage, 'pointerdown', { pointerId: 10, clientX: 40, clientY: 40 }));
         expect(document.activeElement).toBe(imeInput);
+        expect(setRemoteDesktopCapture).toHaveBeenLastCalledWith(true);
 
         pushDisplaySnapshot({
           state: REMOTE_DESKTOP_STATE.SWITCHING_DISPLAY,
@@ -9425,6 +9438,7 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
           inputEnabled: false,
         });
         expect(getImeInput(rendered.container)).toBeNull();
+        expect(setRemoteDesktopCapture).toHaveBeenLastCalledWith(false);
 
         pushDisplaySnapshot({
           state: REMOTE_DESKTOP_STATE.DIRECT,
@@ -9433,6 +9447,7 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
         });
         expect(getImeInput(rendered.container)).toBeNull();
         expect(document.activeElement).toBe(rendered.stage);
+        expect(setRemoteDesktopCapture).toHaveBeenLastCalledWith(true);
 
         // B) physical display -> SWITCHING_DISPLAY (inputEnabled: false) -> ext_* (inputEnabled: true)
         pushDisplaySnapshot({
@@ -9440,6 +9455,7 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
           selectedDisplayId: 'display-primary',
           inputEnabled: false,
         });
+        expect(setRemoteDesktopCapture).toHaveBeenLastCalledWith(false);
         pushDisplaySnapshot({
           state: REMOTE_DESKTOP_STATE.DIRECT,
           selectedDisplayId: EXTERNAL_DISPLAY_ID,
@@ -9447,14 +9463,16 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
         });
         const restoredIme = getImeInput(rendered.container)!;
         expect(document.activeElement).toBe(restoredIme);
+        expect(setRemoteDesktopCapture).toHaveBeenLastCalledWith(true);
 
-        // C) User actively focuses another control during SWITCHING_DISPLAY -> must NOT steal focus back
+        // C) User actively focuses another control during SWITCHING_DISPLAY -> must NOT steal focus or re-enable PC capture
         pushDisplaySnapshot({
           state: REMOTE_DESKTOP_STATE.SWITCHING_DISPLAY,
           selectedDisplayId: EXTERNAL_DISPLAY_ID,
           inputEnabled: false,
         });
-        externalButton.focus();
+        expect(setRemoteDesktopCapture).toHaveBeenLastCalledWith(false);
+        act(() => externalButton.focus());
         expect(document.activeElement).toBe(externalButton);
         pushDisplaySnapshot({
           state: REMOTE_DESKTOP_STATE.DIRECT,
@@ -9462,17 +9480,59 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
           inputEnabled: true,
         });
         expect(document.activeElement).toBe(externalButton);
+        expect(setRemoteDesktopCapture).toHaveBeenLastCalledWith(false);
+
+        // Re-clicking stage restores focus and PC shortcut capture
+        act(() => mousePointer(rendered.stage, 'pointerdown', { pointerId: 13, clientX: 45, clientY: 45 }));
+        expect(document.activeElement).toBe(rendered.stage);
+        expect(setRemoteDesktopCapture).toHaveBeenLastCalledWith(true);
+
+        // C2) Focusing another control then blurring back to body during SWITCHING_DISPLAY still cancels restore & capture
+        pushDisplaySnapshot({
+          state: REMOTE_DESKTOP_STATE.SWITCHING_DISPLAY,
+          selectedDisplayId: 'display-primary',
+          inputEnabled: false,
+        });
+        act(() => externalButton.focus());
+        act(() => externalButton.blur());
+        expect(document.activeElement).toBe(document.body);
+        pushDisplaySnapshot({
+          state: REMOTE_DESKTOP_STATE.DIRECT,
+          selectedDisplayId: EXTERNAL_DISPLAY_ID,
+          inputEnabled: true,
+        });
+        expect(document.activeElement).toBe(document.body);
+        expect(setRemoteDesktopCapture).toHaveBeenLastCalledWith(false);
+
+        // C3) Window blur during SWITCHING_DISPLAY cancels pending restore & keeps capture false
+        const imeForWinBlur = getImeInput(rendered.container)!;
+        act(() => mousePointer(rendered.stage, 'pointerdown', { pointerId: 14, clientX: 45, clientY: 45 }));
+        expect(document.activeElement).toBe(imeForWinBlur);
+        expect(setRemoteDesktopCapture).toHaveBeenLastCalledWith(true);
+        pushDisplaySnapshot({
+          state: REMOTE_DESKTOP_STATE.SWITCHING_DISPLAY,
+          selectedDisplayId: EXTERNAL_DISPLAY_ID,
+          inputEnabled: false,
+        });
+        act(() => window.dispatchEvent(new Event('blur')));
+        pushDisplaySnapshot({
+          state: REMOTE_DESKTOP_STATE.DIRECT,
+          selectedDisplayId: 'display-primary',
+          inputEnabled: true,
+        });
+        expect(setRemoteDesktopCapture).toHaveBeenLastCalledWith(false);
+        expect(document.activeElement).not.toBe(rendered.stage);
 
         // D) Touch tap on ext_* focuses stage, never the proxy textarea (avoids opening mobile soft keyboard)
         pushDisplaySnapshot({ selectedDisplayId: EXTERNAL_DISPLAY_ID, inputEnabled: true });
         const touchIme = getImeInput(rendered.container)!;
-        pointer(rendered.stage, 'pointerdown', { pointerId: 11, clientX: 60, clientY: 60 });
+        act(() => pointer(rendered.stage, 'pointerdown', { pointerId: 11, clientX: 60, clientY: 60 }));
         expect(document.activeElement).toBe(rendered.stage);
         expect(document.activeElement).not.toBe(touchIme);
 
         // E) Direct blur clears composition state and releases held input
         releaseAll.mockClear();
-        mousePointer(rendered.stage, 'pointerdown', { pointerId: 12, clientX: 60, clientY: 60 });
+        act(() => mousePointer(rendered.stage, 'pointerdown', { pointerId: 12, clientX: 60, clientY: 60 }));
         expect(document.activeElement).toBe(touchIme);
         act(() => touchIme.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true })));
         touchIme.value = 'pending';
@@ -9480,7 +9540,9 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
         expect(document.activeElement).toBe(externalButton);
         expect(touchIme.value).toBe('');
         expect(releaseAll).toHaveBeenCalled();
+        expect(setRemoteDesktopCapture).toHaveBeenLastCalledWith(false);
       } finally {
+        pcAppWin.__IMCODES_PC_APP__ = originalPcApp;
         externalButton.remove();
       }
     });

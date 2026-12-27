@@ -930,6 +930,8 @@ export function isExternalRemoteDesktopDisplayId(displayId: string | null | unde
     && displayId.length > REMOTE_DESKTOP_EXTERNAL_DISPLAY_ID_PREFIX.length;
 }
 
+export { isExternalRemoteDesktopDisplayId as isRemoteDesktopExternalDisplayId };
+
 export interface RemoteDesktopDisplayOperations {
   setMode: boolean;
   setScale: boolean;

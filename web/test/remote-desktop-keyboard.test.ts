@@ -42,6 +42,7 @@ import {
 } from '../src/remote-desktop-keyboard.js';
 import {
   isExternalRemoteDesktopDisplayId,
+  isRemoteDesktopExternalDisplayId,
   REMOTE_DESKTOP_EXTERNAL_DISPLAY_ID_PREFIX,
 } from '@shared/remote-desktop.js';
 
@@ -742,13 +743,14 @@ describe('encodeRemoteDesktopKeyToTerminalInput', () => {
 
   it('identifies external display IDs strictly via the shared ext_ prefix', () => {
     expect(REMOTE_DESKTOP_EXTERNAL_DISPLAY_ID_PREFIX).toBe('ext_');
-    expect(isExternalRemoteDesktopDisplayId('ext_1')).toBe(true);
-    expect(isExternalRemoteDesktopDisplayId('ext_virtual_2')).toBe(true);
-    expect(isExternalRemoteDesktopDisplayId('ext_')).toBe(false);
-    expect(isExternalRemoteDesktopDisplayId('display-primary')).toBe(false);
-    expect(isExternalRemoteDesktopDisplayId('')).toBe(false);
-    expect(isExternalRemoteDesktopDisplayId(null)).toBe(false);
-    expect(isExternalRemoteDesktopDisplayId(undefined)).toBe(false);
+    expect(isRemoteDesktopExternalDisplayId).toBe(isExternalRemoteDesktopDisplayId);
+    expect(isRemoteDesktopExternalDisplayId('ext_1')).toBe(true);
+    expect(isRemoteDesktopExternalDisplayId('ext_virtual_2')).toBe(true);
+    expect(isRemoteDesktopExternalDisplayId('ext_')).toBe(false);
+    expect(isRemoteDesktopExternalDisplayId('display-primary')).toBe(false);
+    expect(isRemoteDesktopExternalDisplayId('')).toBe(false);
+    expect(isRemoteDesktopExternalDisplayId(null)).toBe(false);
+    expect(isRemoteDesktopExternalDisplayId(undefined)).toBe(false);
   });
 
   it('detects composing keyboard events for the desktop external-display IME proxy', () => {

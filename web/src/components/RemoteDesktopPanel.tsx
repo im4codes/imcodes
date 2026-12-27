@@ -22,7 +22,7 @@ import {
   REMOTE_DESKTOP_STATE,
   REMOTE_DESKTOP_STOP_ORIGIN,
   REMOTE_DESKTOP_TERMINAL_REASON,
-  isExternalRemoteDesktopDisplayId,
+  isRemoteDesktopExternalDisplayId,
   mapRemoteDesktopVideoPoint,
   type RemoteDesktopNormalizedPoint,
   type RemoteDesktopQualityMode,
@@ -923,7 +923,7 @@ function WebRtcRemoteDesktopPanel({
   const lastDesktopPointerTypeRef = useRef<string>('mouse');
   const DESKTOP_EXTERNAL_IME_DEDUPE_MS = 200;
   const selectedDisplay = snapshot.displays.find((display) => display.id === snapshot.selectedDisplayId);
-  const isExternalDisplaySelected = isExternalRemoteDesktopDisplayId(selectedDisplay?.id ?? snapshot.selectedDisplayId);
+  const isExternalDisplaySelected = isRemoteDesktopExternalDisplayId(selectedDisplay?.id ?? snapshot.selectedDisplayId);
   const desktopExternalImeActive = snapshot.inputEnabled
     && !mobileTextOpen
     && isExternalDisplaySelected;
@@ -2243,6 +2243,8 @@ function WebRtcRemoteDesktopPanel({
 
   useEffect(() => {
     const release = () => {
+      pendingDesktopFocusRestoreRef.current = false;
+      stageFocusedRef.current = false;
       setStageFocused(false);
       releaseInputState();
     };
@@ -2276,7 +2278,11 @@ function WebRtcRemoteDesktopPanel({
   useEffect(() => {
     if (
       typeof document === 'undefined'
-      || (snapshot.state !== REMOTE_DESKTOP_STATE.SWITCHING_DISPLAY && !pendingDesktopFocusRestoreRef.current)
+      || (
+        snapshot.state !== REMOTE_DESKTOP_STATE.SWITCHING_DISPLAY
+        && !pendingDesktopFocusRestoreRef.current
+        && !stageFocused
+      )
     ) {
       return;
     }
@@ -2284,21 +2290,29 @@ function WebRtcRemoteDesktopPanel({
       const target = event.target;
       if (target !== stageRef.current && target !== desktopExternalImeInputRef.current) {
         pendingDesktopFocusRestoreRef.current = false;
+        if (stageFocusedRef.current) {
+          stageFocusedRef.current = false;
+          setStageFocused(false);
+          releaseInputState();
+        }
       }
     };
     document.addEventListener('focusin', onFocusIn, true);
     return () => document.removeEventListener('focusin', onFocusIn, true);
-  }, [snapshot.state, snapshot.inputEnabled, desktopExternalImeActive]);
+  }, [snapshot.state, snapshot.inputEnabled, desktopExternalImeActive, stageFocused]);
 
   useEffect(() => {
-    const shouldCapture = stageFocused && snapshot.inputEnabled && isSurfaceVisible;
+    const shouldCapture = stageFocused
+      && isDesktopInputFocused()
+      && snapshot.inputEnabled
+      && isSurfaceVisible;
     if (shouldCapture === remoteDesktopCaptureSentRef.current) return;
     remoteDesktopCaptureSentRef.current = shouldCapture;
     const setCapture = getPcAppBridge()?.shortcuts?.setRemoteDesktopCapture;
     if (typeof setCapture === 'function') {
       void Promise.resolve(setCapture(shouldCapture)).catch(() => {});
     }
-  }, [isSurfaceVisible, snapshot.inputEnabled, stageFocused]);
+  }, [isSurfaceVisible, snapshot.inputEnabled, stageFocused, desktopExternalImeActive]);
 
   useEffect(() => () => {
     if (remoteDesktopCaptureSentRef.current) {
@@ -3477,6 +3491,10 @@ function WebRtcRemoteDesktopPanel({
       if (wasActive && !desktopExternalImeActive) {
         resetDesktopExternalImeState();
       }
+      if (!isDesktopInputFocused() && stageFocusedRef.current) {
+        stageFocusedRef.current = false;
+        setStageFocused(false);
+      }
       return;
     }
 
@@ -3484,9 +3502,11 @@ function WebRtcRemoteDesktopPanel({
       pendingDesktopFocusRestoreRef.current = false;
       if (wasActive) {
         resetDesktopExternalImeState();
-        if (stageFocusedRef.current) {
-          stageFocusedRef.current = false;
-          setStageFocused(false);
+      }
+      if (stageFocusedRef.current && (!isDesktopInputFocused() || !snapshot.inputEnabled || mobileTextOpen || !isSurfaceVisible)) {
+        stageFocusedRef.current = false;
+        setStageFocused(false);
+        if (wasActive && snapshot.inputEnabled) {
           releaseInputState();
         }
       }
@@ -3496,23 +3516,41 @@ function WebRtcRemoteDesktopPanel({
     if (pendingDesktopFocusRestoreRef.current) {
       const canRestore = snapshot.state === REMOTE_DESKTOP_STATE.DIRECT
         || snapshot.state === REMOTE_DESKTOP_STATE.RELAYED;
+      pendingDesktopFocusRestoreRef.current = false;
       if (canRestore) {
-        pendingDesktopFocusRestoreRef.current = false;
         resetDesktopExternalImeState();
         if (isDesktopFocusRestoreEligible()) {
           focusDesktopInputTarget();
+          const nowFocused = isDesktopInputFocused();
+          stageFocusedRef.current = nowFocused;
+          setStageFocused(nowFocused);
+        } else {
+          stageFocusedRef.current = false;
+          setStageFocused(false);
         }
         return;
       }
-      pendingDesktopFocusRestoreRef.current = false;
+      if (!isDesktopInputFocused() && stageFocusedRef.current) {
+        stageFocusedRef.current = false;
+        setStageFocused(false);
+      }
     }
 
     if (wasActive === desktopExternalImeActive) return;
     resetDesktopExternalImeState();
     const wasFocused = stageFocusedRef.current || isDesktopInputFocused();
-    if (!wasFocused || !isDesktopFocusRestoreEligible()) return;
+    if (!wasFocused || !isDesktopFocusRestoreEligible()) {
+      if (!isDesktopInputFocused() && stageFocusedRef.current) {
+        stageFocusedRef.current = false;
+        setStageFocused(false);
+      }
+      return;
+    }
     releaseInputState();
     focusDesktopInputTarget();
+    const nowFocused = isDesktopInputFocused();
+    stageFocusedRef.current = nowFocused;
+    setStageFocused(nowFocused);
   }, [desktopExternalImeActive, isSurfaceVisible, mobileTextOpen, snapshot.inputEnabled, snapshot.state]);
 
   const onPointerButton = (event: PointerEvent, down: boolean) => {
