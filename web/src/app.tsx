@@ -10915,7 +10915,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     }
     return null;
   }, []);
-  const getCurrentBoundWs = useCallback((
+  const getCurrentBoundWs = useStableCallback((
     targetServerIdOverride?: string | null,
     opts?: { externalRelayOrigin?: string | null; accountUserId?: string | null; shareTarget?: ShareTarget | null; isShare?: boolean },
   ): WsClient | null => {
@@ -10956,7 +10956,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     return bound && doesWsMatchTarget(bound, targetServerId, scope.externalRelayOrigin)
       ? bound
       : null;
-  }, [getBoundWsForTarget]);
+  });
   getCurrentBoundWsRef.current = getCurrentBoundWs;
 
   // ── Classic discussion startup feedback (optimistic launch + failure UX) ──
@@ -18179,7 +18179,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     return refresh;
   }, []);
 
-  const snapshotLeavingPrimaryServerForPool = useCallback((leavingWs: WsClient | null) => {
+  const snapshotLeavingPrimaryServerForPool = useStableCallback((leavingWs: WsClient | null) => {
     const leavingServerIdForPool = selectedServerIdRef.current;
     const activeAuth = authRef.current;
     if (
@@ -18261,7 +18261,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         updatedAt: Date.now(),
       }));
     }
-  }, [attachBackgroundSubSessionRefresher, loadedServerId]);
+  });
 
   const commitOwnedServerSwitch = useStableCallback((
     serverId: string,
@@ -21698,9 +21698,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     requestActiveTimelineRefreshAfterUserAction();
   });
 
-  const handleRestartProject = useCallback((project: string, fresh?: boolean) => {
+  const handleRestartProject = useStableCallback((project: string, fresh?: boolean) => {
     getCurrentBoundWs()?.sendSessionCommand('restart', { project, ...(fresh ? { fresh: true } : {}) });
-  }, [getCurrentBoundWs]);
+  });
 
   const registerDiffApplyer = useCallback((
     sessionName: string,
@@ -21730,16 +21730,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     );
   }, []);
 
-  const registerActiveServerDiffApplyer = useCallback(
+  const registerActiveServerDiffApplyer = useStableCallback(
     (sessionName: string, apply: (d: TerminalDiff) => void): (() => void) =>
       registerDiffApplyer(sessionName, apply, selectedServerIdRef.current, activeAggregateRelayUrlRef.current),
-    [registerDiffApplyer],
   );
 
-  const registerActiveServerHistoryApplyer = useCallback(
+  const registerActiveServerHistoryApplyer = useStableCallback(
     (sessionName: string, apply: (content: string) => void): (() => void) =>
       registerHistoryApplyer(sessionName, apply, selectedServerIdRef.current, activeAggregateRelayUrlRef.current),
-    [registerHistoryApplyer],
   );
 
   // Web page opened by native app via ASWebAuthenticationSession for passkey login.

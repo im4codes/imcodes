@@ -492,7 +492,7 @@ describe('Cross-server & cross-relay WS target isolation', () => {
     // Shared target-scope resolver must be reused by both getCurrentBoundWs and boundRenderWs (zero duplicate scope math)
     const getCurrentBoundWsRange = findRange(
       'getCurrentBoundWs',
-      'const getCurrentBoundWs = useCallback(',
+      'const getCurrentBoundWs = useStableCallback(',
       'getCurrentBoundWsRef.current = getCurrentBoundWs;',
     );
     expect(source.slice(...getCurrentBoundWsRange)).toContain('resolveBoundWsTargetScope(');

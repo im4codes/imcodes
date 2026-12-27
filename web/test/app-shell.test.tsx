@@ -19609,6 +19609,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
   }, 20_000);
 
   it('keeps cached tabs on early REST [] until authoritative WS session_list, and rejects late REST rollback after WS [A,C] and rapid A->B->A switch', async () => {
+    apiConfigState.baseUrl = window.location.origin;
     writeCachedServerSessions('srv-1', [
       {
         name: 'deck_a_brain',
@@ -19672,7 +19673,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       return Promise.resolve({});
     });
 
-    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: window.location.origin }));
     localStorage.setItem('rcc_server', 'srv-1');
     localStorage.setItem(serverSessionStorageKey('srv-1'), 'deck_a_brain');
 
@@ -20888,6 +20889,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
 
   it('does not treat another server incognito session with the same name as incognito on the target server', async () => {
     const sharedName = 'deck_shared_x_brain';
+    apiConfigState.baseUrl = window.location.origin;
     writeCachedServerSessions('srv-2', [
       {
         name: 'deck_srv2_other_brain',
@@ -20935,7 +20937,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       return Promise.resolve({});
     });
 
-    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: window.location.origin }));
     localStorage.setItem('rcc_server', 'srv-1');
     localStorage.setItem('rcc_session', 'deck_alpha_brain');
 
@@ -27750,6 +27752,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
 
     nativeState.value = true;
     document.documentElement.setAttribute('data-native-platform', 'ios');
+    apiConfigState.baseUrl = 'https://srv-a.example';
     localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'https://srv-a.example' }));
     localStorage.setItem('rcc_server', 'srv-1');
     localStorage.setItem('rcc_session', 'deck_alpha_brain');
@@ -27968,6 +27971,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
 
   it('commits cached native UI before removing a warm logo while Preferences is still pending', async () => {
     nativeState.value = true;
+    apiConfigState.baseUrl = 'https://native.example.com';
     localStorage.setItem('deck_server_url', 'https://native.example.com');
     localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'https://native.example.com' }));
     localStorage.setItem('rcc_server', 'srv-1');
