@@ -518,6 +518,7 @@ import {
   isKnownTestProjectName,
   isKnownTestSessionLike,
   isKnownTestSessionName,
+  isTestSessionGuardedEnvironment,
 } from '../../shared/test-session-guard.js';
 import {
   buildAutoFallbackCompressionTiers,
@@ -757,6 +758,7 @@ const processRecallRepositoryIdentityService = new GitOriginRepositoryIdentitySe
 const processPreferenceContextSignatures = new Map<string, string>();
 const TAGGED_ATTACHMENT_REFERENCE_RE = /#(\d+):\(([^)\r\n]+)\)/g;
 const pendingSessionRelaunches = new Map<string, Promise<void>>();
+const activeMainSessionStarts = new Set<string>();
 const pendingMcpSessionRestarts = new Map<string, { reset: boolean; result: Promise<boolean> }>();
 const shellBootstrapRecoveryAttempts = new Map<string, number[]>();
 const SHELL_BOOTSTRAP_RECOVERY_WINDOW_MS = 60_000;
@@ -4143,7 +4145,7 @@ export async function createMainSessionFromMcp(
     ...(input.effort ? { effort: input.effort } : {}),
   };
   const link = serverLinkOverride !== undefined ? serverLinkOverride : (getActiveServerLink() as ServerLink | null);
-  return startMainSessionOnDaemon(cmd, link, { strictAgentType: true });
+  return startMainSessionOnDaemon(cmd, link, { strictAgentType: true, strictTestDirGuard: true });
 }
 
 async function handleTaskPairBriefRequest(cmd: Record<string, unknown>, serverLink: ServerLink): Promise<void> {
@@ -4411,12 +4413,10 @@ async function handleStart(cmd: Record<string, unknown>, serverLink: ServerLink)
   }
 }
 
-const activeMainSessionStarts = new Set<string>();
-
 export async function startMainSessionOnDaemon(
   cmd: Record<string, unknown>,
   serverLink: ServerLink | null,
-  options: { strictAgentType?: boolean } = {},
+  options: { strictAgentType?: boolean; strictTestDirGuard?: boolean } = {},
 ): Promise<SessionCreateResult> {
   const rawProject = cmd.project as string | undefined;
   const agentType = (cmd.agentType as string) || 'claude-code';
@@ -4479,10 +4479,11 @@ export async function startMainSessionOnDaemon(
   } else {
     label = project !== rawProject.trim().toLowerCase() ? rawProject.trim() : undefined;
   }
+  const enforceTestDirGuard = !isTestSessionGuardedEnvironment() || options.strictTestDirGuard === true;
   if (
     isKnownTestSessionName(sessionName)
     || isKnownTestProjectName(rawProject)
-    || isKnownTestSessionLike({ name: sessionName, projectName: rawProject, projectDir: requestedDir })
+    || (enforceTestDirGuard && isKnownTestSessionLike({ name: sessionName, projectName: rawProject, projectDir: requestedDir }))
   ) {
     const message = `Refusing to start known test session pattern: ${sessionName}`;
     logger.warn({ rawProject, project, dir: requestedDir, agentType }, 'session.start rejected by test-session guard');

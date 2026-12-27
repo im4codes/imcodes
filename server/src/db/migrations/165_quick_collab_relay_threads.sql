@@ -1,3 +1,4 @@
+-- imcodes:no-transaction
 -- 165_quick_collab_relay_threads.sql
 -- Phase 3 Quick-Collab relay threads, fan-in batching, and force-termination.
 -- Zero arbitrary hop caps: Host Brain or user autonomously concludes or closes threads.
@@ -13,9 +14,6 @@ CREATE TABLE IF NOT EXISTS quick_collab_threads (
   created_at       BIGINT NOT NULL,
   closed_at        BIGINT
 );
-
-CREATE INDEX IF NOT EXISTS idx_quick_collab_threads_host
-  ON quick_collab_threads (user_id, host_server_id, host_session_key, status);
 
 ALTER TABLE quick_collab_messages
   ADD COLUMN IF NOT EXISTS thread_id TEXT;
@@ -41,16 +39,42 @@ ALTER TABLE quick_collab_messages
 ALTER TABLE quick_collab_messages
   ADD COLUMN IF NOT EXISTS claim_expires_at BIGINT;
 
-CREATE INDEX IF NOT EXISTS idx_quick_collab_messages_thread
+-- Drop ONLY an INVALID interrupted concurrent build so retries recover cleanly.
+DO $$
+DECLARE
+  idx RECORD;
+BEGIN
+  FOR idx IN
+    SELECT n.nspname, c.relname
+      FROM pg_index i
+      JOIN pg_class c ON c.oid = i.indexrelid
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+     WHERE n.nspname = current_schema()
+       AND c.relname IN (
+         'idx_quick_collab_threads_host',
+         'idx_quick_collab_messages_thread',
+         'idx_quick_collab_messages_wakeup_dedup',
+         'idx_quick_collab_messages_fanin_due'
+       )
+       AND NOT i.indisvalid
+  LOOP
+    EXECUTE format('DROP INDEX IF EXISTS %I.%I', idx.nspname, idx.relname);
+  END LOOP;
+END $$;
+
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_quick_collab_threads_host
+  ON quick_collab_threads (user_id, host_server_id, host_session_key, status);
+
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_quick_collab_messages_thread
   ON quick_collab_messages (thread_id, batch_id, created_at);
 
-CREATE UNIQUE INDEX IF NOT EXISTS idx_quick_collab_messages_wakeup_dedup
+CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS idx_quick_collab_messages_wakeup_dedup
   ON quick_collab_messages (thread_id, batch_id, target_server_id, target_session_key)
   WHERE thread_id IS NOT NULL
     AND batch_id IS NOT NULL
     AND (batch_id LIKE 'fanin:%' OR batch_id LIKE 'wakeup:%');
 
-CREATE INDEX IF NOT EXISTS idx_quick_collab_messages_fanin_due
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_quick_collab_messages_fanin_due
   ON quick_collab_messages (fan_in_deadline_at)
   WHERE wake_host_on_reply = TRUE
     AND fan_in_flushed_at IS NULL

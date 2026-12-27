@@ -27,6 +27,7 @@ import {
   stripHeavyIgnoredDirs,
   toAbsoluteCandidate,
   type DiskReading,
+  type TaskPairHygieneDeps,
 } from '../../../src/daemon/task-pairs/workspace-hygiene.js';
 import { TASK_PAIR_DISK_LEVEL_META_KEY, type TaskPairState } from '../../../shared/task-pair.js';
 
@@ -333,6 +334,10 @@ const diskNotices = () => sent.filter((entry) => entry.target === BRAIN && entry
 
 describe('workspace hygiene through the pair service', () => {
   const previousEngine = process.env.IMCODES_SUPERVISION_ENGINE;
+  const noProcessInside = async () => false;
+  const setHygieneDeps = (overrides: TaskPairHygieneDeps = {}) => {
+    setTaskPairHygieneDepsForTests({ hasProcessInside: noProcessInside, ...overrides });
+  };
 
   beforeEach(() => {
     process.env.IMCODES_SUPERVISION_ENGINE = 'pairs';
@@ -344,7 +349,11 @@ describe('workspace hygiene through the pair service', () => {
     project = join(base, 'project');
     worktreesRoot = join(base, 'worktrees');
     initRepo(project, IGNORE);
-    setTaskPairWorkspaceDepsForTests({ env: { ...process.env, IMCODES_WORKTREES_ROOT: worktreesRoot } });
+    setTaskPairWorkspaceDepsForTests({
+      env: { ...process.env, IMCODES_WORKTREES_ROOT: worktreesRoot },
+      hasProcessInside: noProcessInside,
+    });
+    setHygieneDeps();
     for (const record of [session(BRAIN, 'brain', project), session(EXEC, 'w1', project), session(EXEC2, 'w3', project), session(AUD, 'w2', project), session(AUD2, 'w4', project)]) upsertSession(record);
     taskPairService.setScheduler(testScheduler);
   });
@@ -406,7 +415,7 @@ describe('workspace hygiene through the pair service', () => {
     const done = await closedForReclaim('DONE1');
     weigh(done);
     await resetFinishedForReclaim('DONE1');
-    setTaskPairHygieneDepsForTests({ worktreesRoot, readSpace: async () => ({ freeBytes: 1 * GIB, totalBytes: TOTAL }) });
+    setHygieneDeps({ worktreesRoot, readSpace: async () => ({ freeBytes: 1 * GIB, totalBytes: TOTAL }) });
 
     await taskPairService.checkDiskPressure(Date.now(), { force: true, waitMs: 10_000 });
     await taskPairService.waitForIdle();
@@ -432,7 +441,7 @@ describe('workspace hygiene through the pair service', () => {
     const { removeTree: realRemove } = await import('../../../src/daemon/task-pairs/workspace-hygiene.js');
     // 3 GiB of free space comes back per stripped worktree; 100 GiB volume, "low" below 10 GiB, "ok" again from 12.5 GiB.
     const free = () => 4 * GIB + [a, b, c].filter((wt) => !existsSync(join(wt, 'node_modules'))).length * 3 * GIB;
-    setTaskPairHygieneDepsForTests({
+    setHygieneDeps({
       worktreesRoot,
       readSpace: async () => ({ freeBytes: free(), totalBytes: TOTAL }),
       remove: async (target) => { if (target.endsWith(`${path.sep}node_modules`) && !target.includes(`${path.sep}web${path.sep}`)) order.push(target); await realRemove(target); },
@@ -453,7 +462,7 @@ describe('workspace hygiene through the pair service', () => {
     expect(diskNotices()).toHaveLength(1);
 
     // A second crossing (nothing left to strip) is announced once, then not again while it stays low.
-    setTaskPairHygieneDepsForTests({ worktreesRoot, readSpace: async () => ({ freeBytes: 6 * GIB, totalBytes: TOTAL }) });
+    setHygieneDeps({ worktreesRoot, readSpace: async () => ({ freeBytes: 6 * GIB, totalBytes: TOTAL }) });
     await taskPairService.checkDiskPressure(Date.now(), { force: true, waitMs: 5_000 });
     expect(diskNotices()).toHaveLength(2);
     expect(diskNotices()[1]!.text).toContain('No finished pair had anything left to strip');
@@ -461,7 +470,7 @@ describe('workspace hygiene through the pair service', () => {
     expect(diskNotices()).toHaveLength(2);
 
     // Getting worse is a new crossing.
-    setTaskPairHygieneDepsForTests({ worktreesRoot, readSpace: async () => ({ freeBytes: 2 * GIB, totalBytes: TOTAL }) });
+    setHygieneDeps({ worktreesRoot, readSpace: async () => ({ freeBytes: 2 * GIB, totalBytes: TOTAL }) });
     await taskPairService.checkDiskPressure(Date.now(), { force: true, waitMs: 5_000 });
     expect(diskNotices()).toHaveLength(3);
     expect(diskNotices()[2]!.text).toContain('critically low');
@@ -470,7 +479,7 @@ describe('workspace hygiene through the pair service', () => {
 
   it('a heartbeat check that is not forced is throttled and never waits for the reclaim', async () => {
     const reads = vi.fn(async () => ({ freeBytes: 50 * GIB, totalBytes: TOTAL }));
-    setTaskPairHygieneDepsForTests({ worktreesRoot, readSpace: reads });
+    setHygieneDeps({ worktreesRoot, readSpace: reads });
     // The service is a process-wide singleton: start past any earlier test's throttle window.
     const now = Date.now() + 24 * 60 * 60_000;
     await taskPairService.checkDiskPressure(now);
@@ -488,7 +497,7 @@ describe('workspace hygiene through the pair service', () => {
     weigh(stale);
     await resetFinishedForReclaim('STALE1');
     const free = () => (existsSync(join(stale, 'node_modules')) ? 4 : 20) * GIB;
-    setTaskPairHygieneDepsForTests({ worktreesRoot, readSpace: async () => ({ freeBytes: free(), totalBytes: TOTAL }) });
+    setHygieneDeps({ worktreesRoot, readSpace: async () => ({ freeBytes: free(), totalBytes: TOTAL }) });
 
     const fresh = await opened('FRESH1');
     await taskPairService.checkDiskPressure(Date.now(), { force: true, waitMs: 20_000 });
@@ -510,7 +519,7 @@ describe('workspace hygiene through the pair service', () => {
 
     // The executor reinstalls; a low-disk sweep leaves the open pair alone.
     weigh(wt);
-    setTaskPairHygieneDepsForTests({ worktreesRoot, readSpace: async () => ({ freeBytes: 1 * GIB, totalBytes: TOTAL }) });
+    setHygieneDeps({ worktreesRoot, readSpace: async () => ({ freeBytes: 1 * GIB, totalBytes: TOTAL }) });
     await taskPairService.checkDiskPressure(Date.now(), { force: true, waitMs: 10_000 });
     await taskPairService.sweepWorkspaces(Date.now(), { force: true });
     await taskPairService.waitForIdle();
@@ -527,7 +536,7 @@ describe('workspace hygiene through the pair service', () => {
   it('a strip interrupted by a failure leaves the pair unstripped, and the sweep finishes it (restart mid-strip)', async () => {
     let failOn = 'web/node_modules';
     const { removeTree: realRemove } = await import('../../../src/daemon/task-pairs/workspace-hygiene.js');
-    setTaskPairHygieneDepsForTests({
+    setHygieneDeps({
       remove: async (target) => {
         if (failOn && target.split(path.sep).join('/').endsWith(failOn)) throw new Error('daemon killed mid-strip');
         await realRemove(target);
@@ -653,5 +662,25 @@ describe('workspace hygiene through the pair service', () => {
     } finally {
       spy.mockRestore();
     }
+  });
+
+  it('refuses to strip heavy directories when hasProcessInside reports an active process', async () => {
+    const wt = await opened('PROC1');
+    weigh(wt);
+    const seenPaths: string[] = [];
+    setHygieneDeps({
+      hasProcessInside: async (targetPath) => {
+        seenPaths.push(targetPath);
+        return true;
+      },
+    });
+
+    marker(BRAIN, '<!-- IMCODES_TASK DONE PROC1 force=true -->');
+    await waitForTerminalWorkspace('PROC1');
+    await taskPairService.waitForIdle();
+
+    expect(seenPaths).toContain(wt);
+    expect(weighed(wt)).toHaveLength(3);
+    expect(pair('PROC1').workspace?.strippedAt).toBeUndefined();
   });
 });

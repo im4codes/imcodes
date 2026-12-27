@@ -29,6 +29,10 @@ import {
   SHARED_CONTEXT_RUNTIME_CONFIG_NOTIFY_CHANNEL,
   SUPERVISION_DEFAULTS_NOTIFY_CHANNEL,
 } from '../src/ws/daemon-pod-rebalance.js';
+import {
+  QUICK_COLLAB_NOTIFY_CHANNEL,
+  QUICK_COLLAB_NOTIFY_KINDS,
+} from '../../shared/quick-collab-agents.js';
 import { broadcastSharedContextAclInvalidated } from '../src/util/memory-delete.js';
 import { Hono } from 'hono';
 import { sha256Hex, signJwt } from '../src/security/crypto.js';
@@ -138,7 +142,7 @@ describe('Enterprise cluster extension contracts', () => {
   });
 
   describe('1. ClusterPubSubBus delegation in DaemonPodRebalancer & ACL invalidation', () => {
-    it('subscribes all 10 channels via ClusterPubSubBus without opening PG LISTEN, delivers rebalance events, and cleans up on stop()', async () => {
+    it('subscribes all 13 channels via ClusterPubSubBus without opening PG LISTEN, delivers rebalance events, and cleans up on stop()', async () => {
       const bus = makeMemoryClusterBus();
       const pgClientFactory = vi.fn();
       const pgQueries: string[] = [];
@@ -172,6 +176,7 @@ describe('Enterprise cluster extension contracts', () => {
         DAEMON_REBALANCE_NOTIFY_CHANNEL,
         MACHINE_ADMISSION_CACHE_NOTIFY_CHANNEL,
         MACHINE_STOP_EXECUTION_NOTIFY_CHANNEL,
+        QUICK_COLLAB_NOTIFY_CHANNEL,
         SHARED_CONTEXT_ACL_NOTIFY_CHANNEL,
         SHARED_CONTEXT_RUNTIME_CONFIG_NOTIFY_CHANNEL,
         SUPERVISION_DEFAULTS_NOTIFY_CHANNEL,
@@ -196,6 +201,11 @@ describe('Enterprise cluster extension contracts', () => {
         serverId: 'srv-1',
       });
       await rebalancer.publishCollabNotify(db, { messageId: 'msg-1', toServerId: 'srv-1' });
+      await rebalancer.publishQuickCollabNotify(db, {
+        kind: QUICK_COLLAB_NOTIFY_KINDS.DELIVER,
+        messageId: 'qc-1',
+        serverId: 'srv-1',
+      });
 
       __setLoadedEnterpriseServerPluginForTests({
         name: 'ee-bus',
@@ -222,6 +232,7 @@ describe('Enterprise cluster extension contracts', () => {
         CLOUD_DOC_AUTO_SUMMARY_NOTIFY_CHANNEL,
         CLOUD_DOC_AUTO_SUMMARY_ACK_CHANNEL,
         CROSS_SERVER_COLLAB_NOTIFY_CHANNEL,
+        QUICK_COLLAB_NOTIFY_CHANNEL,
         SHARED_CONTEXT_ACL_NOTIFY_CHANNEL,
       ]);
 
@@ -260,7 +271,7 @@ describe('Enterprise cluster extension contracts', () => {
       await rebalancerWithBridge.stop();
       expect(rebalancer.isPgListening()).toBe(false);
       expect(rebalancer.isClusterBusListening()).toBe(false);
-      expect(bus.unsubCalls).toBe(24);
+      expect(bus.unsubCalls).toBe(26);
       expect(bus.stopCalls).toBe(2);
     });
 
@@ -319,7 +330,7 @@ describe('Enterprise cluster extension contracts', () => {
       await rebalancer.stop();
       await rebalancer.start(undefined, undefined);
       expect(rebalancer.isClusterBusListening()).toBe(true);
-      expect(activeSubs.size).toBe(12);
+      expect(activeSubs.size).toBe(13);
       const stopCallsBeforeGen1Unblocks = stopCalls;
 
       // Unblocking gen-1's delayed start must NOT call bus.stop() on gen-2's active bus or remove gen-2 subs
@@ -327,7 +338,7 @@ describe('Enterprise cluster extension contracts', () => {
       await gen1Start;
       expect(stopCalls).toBe(stopCallsBeforeGen1Unblocks);
       expect(rebalancer.isClusterBusListening()).toBe(true);
-      expect(activeSubs.size).toBe(12);
+      expect(activeSubs.size).toBe(13);
 
       // Cleanup on stop() runs every unsubscribe despite sync throw + async rejection, then calls bus.stop()
       await rebalancer.stop();
@@ -345,7 +356,7 @@ describe('Enterprise cluster extension contracts', () => {
       await flush();
       expect(rebalancer.isClusterBusListening()).toBe(true);
       expect(rebalancer.isPgListening()).toBe(true);
-      expect(activeSubs.size).toBe(12);
+      expect(activeSubs.size).toBe(13);
 
       await rebalancer.stop();
       expect(activeSubs.size).toBe(0);

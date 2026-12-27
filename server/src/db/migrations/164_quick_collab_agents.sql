@@ -1,3 +1,4 @@
+-- imcodes:no-transaction
 -- 164_quick_collab_agents.sql
 -- Quick-Collab @Agent per-window directory and 1-hop delivery/mirror ledger.
 -- Immutable routing identity: (target_server_id, target_session_key) + target_session_id.
@@ -19,9 +20,6 @@ CREATE TABLE IF NOT EXISTS quick_collab_agents (
   updated_at         BIGINT NOT NULL,
   UNIQUE (user_id, host_server_id, host_session_key, target_server_id, target_session_key)
 );
-
-CREATE INDEX IF NOT EXISTS idx_quick_collab_agents_host
-  ON quick_collab_agents (user_id, host_server_id, host_session_key);
 
 CREATE TABLE IF NOT EXISTS quick_collab_messages (
   id                  TEXT PRIMARY KEY,
@@ -46,11 +44,37 @@ CREATE TABLE IF NOT EXISTS quick_collab_messages (
   updated_at            BIGINT NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_quick_collab_messages_pending
+-- Drop ONLY an INVALID interrupted concurrent build so retries recover cleanly.
+DO $$
+DECLARE
+  idx RECORD;
+BEGIN
+  FOR idx IN
+    SELECT n.nspname, c.relname
+      FROM pg_index i
+      JOIN pg_class c ON c.oid = i.indexrelid
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+     WHERE n.nspname = current_schema()
+       AND c.relname IN (
+         'idx_quick_collab_agents_host',
+         'idx_quick_collab_messages_pending',
+         'idx_quick_collab_messages_origin_unacked',
+         'idx_quick_collab_messages_corr'
+       )
+       AND NOT i.indisvalid
+  LOOP
+    EXECUTE format('DROP INDEX IF EXISTS %I.%I', idx.nspname, idx.relname);
+  END LOOP;
+END $$;
+
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_quick_collab_agents_host
+  ON quick_collab_agents (user_id, host_server_id, host_session_key);
+
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_quick_collab_messages_pending
   ON quick_collab_messages (target_server_id, status, expires_at, created_at, id);
 
-CREATE INDEX IF NOT EXISTS idx_quick_collab_messages_origin_unacked
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_quick_collab_messages_origin_unacked
   ON quick_collab_messages (origin_server_id, status, origin_reply_acked_at, expires_at, created_at, id);
 
-CREATE INDEX IF NOT EXISTS idx_quick_collab_messages_corr
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_quick_collab_messages_corr
   ON quick_collab_messages (correlation_id, target_server_id, target_session_key);

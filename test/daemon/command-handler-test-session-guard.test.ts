@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const {
@@ -57,7 +60,8 @@ vi.mock('../../src/daemon/git-remote-clone.js', () => ({
   maybeCloneGitRemoteToDirectory: maybeCloneGitRemoteToDirectoryMock,
 }));
 
-import { handleWebCommand } from '../../src/daemon/command-handler.js';
+import { createMainSessionFromMcp, handleWebCommand } from '../../src/daemon/command-handler.js';
+import { SESSION_CREATE_ERROR } from '../../shared/session-mcp-control.js';
 
 const flushAsync = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 
@@ -112,5 +116,79 @@ describe('command-handler test-session guard', () => {
       label: 'remote-app',
       dir: '/work/remote-app',
     }));
+  });
+
+  it('still blocks temp e2e project dirs in production when all test-env markers are unset', async () => {
+    const keys = ['VITEST', 'NODE_ENV', 'IMCODES_TEST_MODE', 'IMCODES_TEST_HOME'] as const;
+    const saved = new Map<string, string | undefined>(keys.map((key) => [key, process.env[key]]));
+    for (const key of keys) delete process.env[key];
+    try {
+      handleWebCommand({
+        type: 'session.start',
+        project: 'my-prod-app',
+        dir: '/tmp/imcodes-e2e-prod-leak',
+        agentType: 'claude-code',
+      }, serverLink as any);
+      await flushAsync();
+    } finally {
+      for (const [key, value] of saved) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+
+    expect(startProjectMock).not.toHaveBeenCalled();
+    expect(launchTransportSessionMock).not.toHaveBeenCalled();
+    expect(serverLink.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'session.error',
+      project: 'my_prod_app',
+    }));
+  });
+
+  it('allows normal project names with temp e2e dirs inside Vitest while still blocking test project names', async () => {
+    const tempE2eDir = mkdtempSync(join(tmpdir(), 'imcodes-e2e-vitest-ok-'));
+    try {
+      handleWebCommand({
+        type: 'session.start',
+        project: 'normal-vitest-app',
+        dir: tempE2eDir,
+        agentType: 'claude-code',
+      }, serverLink as any);
+      await vi.waitFor(() => {
+        expect(startProjectMock).toHaveBeenCalledWith(expect.objectContaining({
+          name: 'normal_vitest_app',
+          dir: tempE2eDir,
+        }));
+      });
+
+      startProjectMock.mockClear();
+      serverLink.send.mockClear();
+      handleWebCommand({
+        type: 'session.start',
+        project: 'bootmainabc123',
+        dir: tempE2eDir,
+        agentType: 'claude-code',
+      }, serverLink as any);
+      await flushAsync();
+      expect(startProjectMock).not.toHaveBeenCalled();
+      expect(serverLink.send).toHaveBeenCalledWith(expect.objectContaining({
+        type: 'session.error',
+        project: 'bootmainabc123',
+      }));
+    } finally {
+      rmSync(tempE2eDir, { recursive: true, force: true });
+    }
+  });
+
+  it('enforces the projectDir test-session guard on createMainSessionFromMcp even inside Vitest', async () => {
+    const result = await createMainSessionFromMcp({
+      bypassCallerAuth: true,
+      project: 'my-mcp-app',
+      dir: '/tmp/imcodes-e2e-guard',
+    }, null);
+
+    expect(result).toMatchObject({ ok: false, error: SESSION_CREATE_ERROR.TEST_SESSION_BLOCKED });
+    expect(startProjectMock).not.toHaveBeenCalled();
+    expect(launchTransportSessionMock).not.toHaveBeenCalled();
   });
 });
