@@ -560,4 +560,72 @@ describe('CapabilityOperationNotice', () => {
     expect(screen.getByText('Install Op A')).toBeDefined();
     expect(screen.getByText('capabilities.confirmationError')).toBeDefined();
   });
+
+  it('never downgrades a retained evicted terminal card when a delayed initial list response arrives with lower revision', async () => {
+    vi.useFakeTimers();
+    const opAQueued: CapabilityOperation = {
+      ...queued,
+      id: 'op-evict-stale',
+      displayName: 'Op A stale test',
+      state: 'queued',
+      revision: 1,
+      terminal: false,
+      updatedAt: 1,
+    };
+    const opACancelled: CapabilityOperation = {
+      ...opAQueued,
+      state: 'cancelled',
+      revision: 2,
+      terminal: true,
+      updatedAt: 2,
+    };
+    const twelveNewerHistorical: CapabilityOperation[] = Array.from({ length: 12 }, (_, idx) => ({
+      ...queued,
+      id: `op-hist-late-${idx + 1}`,
+      displayName: `Late Historical ${idx + 1}`,
+      state: 'cancelled' as const,
+      revision: 3,
+      terminal: true,
+      updatedAt: 200 + idx,
+    }));
+
+    // Seed opA rev 1 into store so user can cancel it while the first list request stays in flight!
+    setCapabilityOperationSnapshot('server-1', opAQueued);
+    let resolveDelayedList!: (value: { items: unknown[]; operations: CapabilityOperation[] }) => void;
+    let listCall = 0;
+    capabilityApi.list.mockImplementation(() => {
+      listCall += 1;
+      if (listCall === 1) {
+        return new Promise((resolve) => { resolveDelayedList = resolve; });
+      }
+      return Promise.resolve({ items: [], operations: twelveNewerHistorical });
+    });
+    capabilityApi.cancel.mockResolvedValue(opACancelled);
+
+    render(<CapabilityOperationNotice serverId="server-1" />);
+    await act(async () => { await Promise.resolve(); });
+    expect(screen.getByText('Op A stale test')).toBeDefined();
+
+    // Step 2: Cancel A -> cancelled rev 2.
+    fireEvent.click(screen.getByRole('button', { name: 'common.cancel' }));
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    expect(screen.getByText('capabilities.state.cancelled')).toBeDefined();
+    expect(localStorage.getItem(`${LAST_OP_PREFIX}server-1`)).toBeNull();
+
+    // Step 3: 4s discovery returns 12 newer historical terminals omitting A -> A stays via retained cache!
+    await act(async () => { await vi.advanceTimersByTimeAsync(4_000); });
+    expect(screen.getByText('Op A stale test')).toBeDefined();
+    expect(screen.getByText('capabilities.state.cancelled')).toBeDefined();
+
+    // Step 4: Delayed first list request finally resolves with stale queued rev 1!
+    resolveDelayedList({ items: [], operations: [opAQueued] });
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+
+    // Store & UI MUST stay at cancelled rev 2, and localStorage recovery pointer MUST stay empty!
+    expect(getCapabilityOperationSnapshot('server-1')).toMatchObject({ id: opAQueued.id, state: 'cancelled', revision: 2 });
+    expect(screen.getByText('Op A stale test')).toBeDefined();
+    expect(screen.getByText('capabilities.state.cancelled')).toBeDefined();
+    expect(screen.queryByRole('button', { name: 'common.cancel' })).toBeNull();
+    expect(localStorage.getItem(`${LAST_OP_PREFIX}server-1`)).toBeNull();
+  });
 });

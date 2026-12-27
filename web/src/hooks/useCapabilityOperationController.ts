@@ -185,16 +185,35 @@ export function useCapabilityOperationController(serverId?: string | null) {
       ?? null;
   })();
 
+  const highestKnownOperation = useCallback((
+    sid: string,
+    candidate: CapabilityOperationView,
+  ): CapabilityOperationView => {
+    const storeMatch = getCapabilityOperationSnapshots(sid).find((item) => item.id === candidate.id);
+    const retainedMatch = retainedTerminalByServerRef.current.get(sid)?.get(candidate.id);
+    let best = candidate;
+    if (storeMatch && storeMatch.revision >= best.revision) best = storeMatch;
+    if (retainedMatch && retainedMatch.revision >= best.revision) best = retainedMatch;
+    return best;
+  }, []);
+
   const syncAcceptedMetadata = useCallback((
     sid: string,
     accepted: CapabilityOperationView,
   ): void => {
+    const retainedMap = getRetainedTerminals(sid);
+    const retained = retainedMap.get(accepted.id);
+    if (retained && accepted.revision <= retained.revision && !isOperationTerminal(accepted)) {
+      // Never let a stale lower/equal-revision non-terminal snapshot clear a retained terminal.
+      if (safeGetItem(storageKey(sid)) === accepted.id) safeRemoveItem(storageKey(sid));
+      return;
+    }
     if (isOperationTerminal(accepted)) {
       if (safeGetItem(storageKey(sid)) === accepted.id) safeRemoveItem(storageKey(sid));
       retainIfSessionTerminal(sid, accepted);
     } else {
       getObservedActiveIds(sid).add(accepted.id);
-      getRetainedTerminals(sid).delete(accepted.id);
+      if (retained && accepted.revision > retained.revision) retainedMap.delete(accepted.id);
       safeSetItem(storageKey(sid), accepted.id);
     }
   }, [getObservedActiveIds, getRetainedTerminals, retainIfSessionTerminal]);
@@ -203,16 +222,19 @@ export function useCapabilityOperationController(serverId?: string | null) {
     sid: string | null | undefined,
     next: CapabilityOperationView | null,
   ): CapabilityOperationView | null => {
-    setCapabilityOperationSnapshot(sid, next);
-    if (!sid || !next) return null;
-    // Always derive observedActive, retained terminal, & persistence from the
-    // authoritative post-merge snapshot in the store so stale lower-revision
-    // responses rejected by monotonic merging can NEVER resurrect history.
-    const accepted = getCapabilityOperationSnapshots(sid).find((item) => item.id === next.id) ?? null;
-    if (!accepted) return null;
+    if (!sid || !next) {
+      setCapabilityOperationSnapshot(sid, next);
+      return null;
+    }
+    // Compare against BOTH the store and retained session terminals before
+    // writing so a lower-revision response arriving after bounded-list eviction
+    // can NEVER downgrade a retained terminal back to active.
+    const effective = highestKnownOperation(sid, next);
+    setCapabilityOperationSnapshot(sid, effective);
+    const accepted = getCapabilityOperationSnapshots(sid).find((item) => item.id === effective.id) ?? effective;
     syncAcceptedMetadata(sid, accepted);
     return accepted;
-  }, [syncAcceptedMetadata]);
+  }, [highestKnownOperation, syncAcceptedMetadata]);
 
   const publish = useCallback(
     (next: CapabilityOperationView | null): CapabilityOperationView | null => publishFor(serverId, next),
@@ -226,19 +248,23 @@ export function useCapabilityOperationController(serverId?: string | null) {
       const response = await listCapabilities(sid);
       let acceptedList = getCapabilityOperationSnapshots(sid);
       if (response.operations) {
-        // Merge FIRST, then inspect the authoritative accepted snapshots.
-        setCapabilityOperationSnapshots(sid, response.operations, true);
+        // Normalize against BOTH store and retained terminals before replacing
+        // the store snapshot so stale delayed responses never regress revision.
+        const normalized = response.operations.map((item) => highestKnownOperation(sid, item));
+        setCapabilityOperationSnapshots(sid, normalized, true);
         acceptedList = getCapabilityOperationSnapshots(sid);
         const observedActive = getObservedActiveIds(sid);
+        const retainedMap = getRetainedTerminals(sid);
         const acceptedActiveIds: string[] = [];
         const savedId = safeGetItem(storageKey(sid));
         for (const accepted of acceptedList) {
-          if (isOperationTerminal(accepted)) {
+          const retained = retainedMap.get(accepted.id);
+          if (isOperationTerminal(accepted) || (retained && accepted.revision <= retained.revision)) {
             if (savedId === accepted.id) safeRemoveItem(storageKey(sid));
-            retainIfSessionTerminal(sid, accepted);
+            retainIfSessionTerminal(sid, retained && retained.revision > accepted.revision ? retained : accepted);
           } else {
             observedActive.add(accepted.id);
-            getRetainedTerminals(sid).delete(accepted.id);
+            if (retained && accepted.revision > retained.revision) retainedMap.delete(accepted.id);
             acceptedActiveIds.push(accepted.id);
           }
         }
@@ -280,7 +306,7 @@ export function useCapabilityOperationController(serverId?: string | null) {
     } catch {
       setErrorState({ serverId: sid, operationId: null, code: 'load' });
     }
-  }, [getObservedActiveIds, getRetainedTerminals, online, publishFor, retainIfSessionTerminal, serverId]);
+  }, [getObservedActiveIds, getRetainedTerminals, highestKnownOperation, online, publishFor, retainIfSessionTerminal, serverId]);
 
   const refresh = useCallback(async () => {
     if (!serverId || !online || activeOperations.length === 0) return;
