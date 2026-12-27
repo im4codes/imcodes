@@ -402,7 +402,7 @@ describe('Server switch tab restoration race', () => {
 
   it('upgrades a temporary fallback tab to the remembered tab when REST later delivers the full list after A -> B -> A switch', async () => {
     history.replaceState(null, '', '/#/srv-a/deck_a_target');
-    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: window.location.origin }));
     localStorage.setItem('rcc_server', 'srv-a');
     writeServerSession('srv-a', 'deck_a_target');
     writeServerSession('srv-b', 'deck_b_only');
@@ -476,7 +476,7 @@ describe('Server switch tab restoration race', () => {
 
   it('upgrades from incomplete cache AND incomplete REST fallback once authoritative WS session_list delivers remembered tab', async () => {
     history.replaceState(null, '', '/#/srv-a/deck_a_target');
-    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: window.location.origin }));
     localStorage.setItem('rcc_server', 'srv-a');
     writeServerSession('srv-a', 'deck_a_target');
     writeServerSession('srv-b', 'deck_b_only');
@@ -554,7 +554,7 @@ describe('Server switch tab restoration race', () => {
 
   it('restores remembered tab when stale cached fallback is removed in authoritative WS session_list', async () => {
     history.replaceState(null, '', '/#/srv-a/deck_a_target');
-    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: window.location.origin }));
     localStorage.setItem('rcc_server', 'srv-a');
     writeServerSession('srv-a', 'deck_a_target');
     writeServerSession('srv-b', 'deck_b_only');
@@ -627,7 +627,7 @@ describe('Server switch tab restoration race', () => {
 
   it('preserves explicit user tab click made before authoritative REST/WS session_list arrives', async () => {
     history.replaceState(null, '', '/#/srv-a/deck_a_target');
-    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: window.location.origin }));
     localStorage.setItem('rcc_server', 'srv-a');
     writeServerSession('srv-a', 'deck_a_target');
     writeServerSession('srv-b', 'deck_b_only');
@@ -718,7 +718,7 @@ describe('Server switch tab restoration race', () => {
 
   it('stays safely on fallback without re-triggering selection when remembered tab is genuinely absent from complete WS session_list', async () => {
     history.replaceState(null, '', '/#/srv-a');
-    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: window.location.origin }));
     localStorage.setItem('rcc_server', 'srv-a');
     writeServerSession('srv-a', 'deck_a_deleted');
     writeCachedServerSessions('srv-a', [
@@ -760,7 +760,7 @@ describe('Server switch tab restoration race', () => {
 
   it('restores remembered incognito tab once WS session_list delivers it after switching back', async () => {
     history.replaceState(null, '', '/#/srv-a/deck_a_normal');
-    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: window.location.origin }));
     localStorage.setItem('rcc_server', 'srv-a');
     writeServerSession('srv-a', 'deck_a_normal');
     writeServerSession('srv-b', 'deck_b_only');
@@ -851,7 +851,7 @@ describe('Server switch tab restoration race', () => {
 
   it('recovers remembered tab across empty cache, rapid A -> B -> A before B REST settles, partial REST fallback, and full WS session_list', async () => {
     history.replaceState(null, '', '/#/srv-a/deck_a_target');
-    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: window.location.origin }));
     localStorage.setItem('rcc_server', 'srv-a');
     writeServerSession('srv-a', 'deck_a_target');
 
@@ -929,7 +929,7 @@ describe('Server switch tab restoration race', () => {
 
   it('restores remembered tab over same-project replacement when an unconfirmed cached fallback turns into a hidden worker on WS session_list', async () => {
     history.replaceState(null, '', '/#/srv-a/deck_a_target');
-    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: window.location.origin }));
     localStorage.setItem('rcc_server', 'srv-a');
     writeServerSession('srv-a', 'deck_a_target');
     writeServerSession('srv-b', 'deck_b_only');
@@ -1008,7 +1008,7 @@ describe('Server switch tab restoration race', () => {
 
   it('restores remembered tab when a pendingDashboardTabCandidate is rejected by authoritative WS session_list', async () => {
     history.replaceState(null, '', '/#/srv-a/deck_a_target');
-    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: window.location.origin }));
     localStorage.setItem('rcc_server', 'srv-a');
     writeServerSession('srv-a', 'deck_a_target');
 
@@ -1099,7 +1099,7 @@ describe('Server switch tab restoration race', () => {
 
   it('remembers and restores the last deliberately opened tab and open sub-windows on a server-kind shared server across server switches', async () => {
     history.replaceState(null, '', '/#/srv-a/deck_own_1');
-    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: window.location.origin }));
     localStorage.setItem('rcc_server', 'srv-a');
 
     const sharedServerEntry = {
@@ -1247,7 +1247,7 @@ describe('Server switch tab restoration race', () => {
 
   it('keeps scoped main/subsession shares isolated from full-share and owned memory (including same serverId) and keeps owned auto-entry MRU unpolluted', async () => {
     history.replaceState(null, '', '/#/srv-a/deck_own_1');
-    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: window.location.origin }));
     localStorage.setItem('rcc_server', 'srv-a');
     writeServerSession('srv-a', 'deck_own_a');
     writeServerSession('srv-b', 'deck_own_b');
@@ -1441,7 +1441,7 @@ describe('Server switch tab restoration race', () => {
 
   it('persists re-clicking an already-active tab over a stale remembered tab on both owned and server-kind shared servers across A -> B -> A', async () => {
     history.replaceState(null, '', '/#/srv-a/deck_hotwave_brain');
-    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: window.location.origin }));
     localStorage.setItem('rcc_server', 'srv-a');
     // Stale older remembered tabs differ from the active tab being worked in.
     writeServerSession('srv-a', 'deck_welcome_brain');
@@ -1565,7 +1565,7 @@ describe('Server switch tab restoration race', () => {
 
   it('preserves autoEntry and external-route active tabs across A -> B -> A without a second tab click', async () => {
     history.replaceState(null, '', '/');
-    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: window.location.origin }));
     // No rcc_server so autoEntry runs; srv-a has stale rcc_session = deck_welcome_brain while recent activity is on deck_hotwave_brain.
     writeServerSession('srv-a', 'deck_welcome_brain');
     writeServerSession('srv-b', 'deck_b_only');
@@ -1664,7 +1664,7 @@ describe('Server switch tab restoration race', () => {
 
   it('honors pinnedTabs + tabOrder for fallback selection across initial hydration, server switch, and shared server open while preserving PR #72 fallback race guard', async () => {
     history.replaceState(null, '', '/#/srv-a');
-    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: window.location.origin }));
     localStorage.setItem('rcc_server', 'srv-a');
     // Pinned tab is deck_hotwave_brain (and deck_shared_hotwave for shared server, plus deck_b_only on srv-b).
     localStorage.setItem('rcc_sync_tab_pinned', JSON.stringify({

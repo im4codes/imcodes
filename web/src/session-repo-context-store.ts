@@ -168,6 +168,12 @@ function notify(key: string): void {
   for (const listener of globalListeners) listener();
 }
 
+function sessionRepoContextPrefix(sessionId: string, serverId?: string | null): string {
+  const authKey = getCurrentAuthScopeKey();
+  const server = serverId?.trim() || undefined;
+  return server ? `${authKey}::${server}::${sessionId}::` : `${authKey}::${sessionId}::`;
+}
+
 export function ingestSessionRepoContext(input: IngestSessionRepoContextInput): boolean {
   if (!input.projectDir.trim()) return false;
   const sessionId = input.sessionId?.trim() || PROJECT_REPO_CONTEXT_SESSION_ID;
@@ -193,7 +199,7 @@ export function ingestSessionRepoContext(input: IngestSessionRepoContextInput): 
       }
       notify(makeSessionRepoContextKey(sessionId, FS_SESSION_ROOT_PATH, serverId));
     } else {
-      const prefix = serverId ? `${serverId}::${sessionId}::` : `${sessionId}::`;
+      const prefix = sessionRepoContextPrefix(sessionId, serverId);
       for (const existingKey of contextsByKey.keys()) {
         if (existingKey.startsWith(prefix) && !existingKey.endsWith(`::${FS_SESSION_ROOT_PATH}`)) {
           notify(existingKey);
@@ -219,7 +225,7 @@ export function getSessionRepoContext(
   let best = freshestContext(exact, project);
   if (!best && sessionId && sessionId !== PROJECT_REPO_CONTEXT_SESSION_ID) {
     if (projectDir === FS_SESSION_ROOT_PATH) {
-      const prefix = trimmedServer ? `${trimmedServer}::${sessionId}::` : `${sessionId}::`;
+      const prefix = sessionRepoContextPrefix(sessionId, trimmedServer);
       for (const [key, ctx] of contextsByKey) {
         if (key.startsWith(prefix) && !key.endsWith(`::${FS_SESSION_ROOT_PATH}`)) {
           best = freshestContext(best ?? undefined, ctx);

@@ -17,6 +17,7 @@ import {
 import {
   applyCompletedQuickSwitchesSince,
   applyCompletedQuickSwitchToPools,
+  buildExecutionPoolQuickSwitchScopeKey,
   buildQuickSwitchTaskKey,
   enqueueScopedDefaultsSave,
   findInFlightQuickSwitch,
@@ -1450,7 +1451,7 @@ export function SessionSettingsDialog({
     sessionName,
   });
 
-  const defaultsScopeKey = isSupportedTransport ? `${serverId.trim()}\0${sessionName.trim()}` : '';
+  const defaultsScopeKey = isSupportedTransport ? buildExecutionPoolQuickSwitchScopeKey(serverId, sessionName) : '';
   const supervisorDefaultsLoadedOk = isSupportedTransport
     && supervisorDefaultsPref.loaded
     && !supervisorDefaultsPref.loading

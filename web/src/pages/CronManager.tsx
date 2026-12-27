@@ -394,7 +394,7 @@ function cronFetch<T = unknown>(
 }
 
 export function CronManager(props: Props) {
-  const { serverId, projectName, ws, externalRelayOrigin: externalRelayOriginProp, accountUserId: accountUserIdProp, sharedSessionName, sharedScope = false, readOnly = false } = props;
+  const { serverId, projectName, ws, externalRelayOrigin: externalRelayOriginProp, accountUserId: accountUserIdProp, sharedSessionName, sharedScope = false } = props;
   const normalizedPropRelayOrigin = externalRelayOriginProp !== undefined
     ? (externalRelayOriginProp ? normalizeRelayOrigin(externalRelayOriginProp) : null)
     : undefined;
@@ -404,7 +404,7 @@ export function CronManager(props: Props) {
   const resolvedAccountUserId = resolvedExternalRelayOrigin
     ? undefined
     : (accountUserIdProp !== undefined ? accountUserIdProp : ws?.getExplicitAccountUserId?.());
-  const scopeKey = `${resolvedExternalRelayOrigin ?? ''}\0${resolvedAccountUserId ?? ''}\0${serverId}\0${projectName}\0${sharedSessionName ?? ''}\0${sharedScope ? '1' : '0'}\0${readOnly ? '1' : '0'}`;
+  const scopeKey = `${resolvedExternalRelayOrigin ?? ''}\0${resolvedAccountUserId ?? ''}\0${serverId}\0${projectName}\0${sharedSessionName ?? ''}\0${sharedScope ? '1' : '0'}`;
   return (
     <CronManagerInner
       key={scopeKey}

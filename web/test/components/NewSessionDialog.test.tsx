@@ -8,6 +8,7 @@ import { render, screen, fireEvent, cleanup, waitFor, act } from '@testing-libra
 import { GIT_REMOTE_CLONE_CAPABILITY_V1 } from '../../../shared/git-remote-url.js';
 import { CODEX_MODEL_IDS, selectLatestCodexSolModel } from '../../../src/shared/models/options.js';
 import { AGY_DEFAULT_MODEL_ID, AGY_SDK_PROVIDER_ID } from '../../../shared/agy-agent.js';
+import { loadAgyModelPreference } from '../../src/agy-model-preference.js';
 import { __clearTransportModelCacheForTests } from '../../src/hooks/useTransportModels.js';
 import { HERMES_AGENT_PROVIDER_ID } from '../../../shared/hermes-agent.js';
 import { DOUBAO_CLI_PROVIDER_ID } from '../../../shared/doubao-cli.js';
@@ -1545,7 +1546,7 @@ describe('NewSessionDialog', () => {
       agentType: AGY_SDK_PROVIDER_ID,
       requestedModel: 'gemini-2.5-pro',
     }));
-    expect(localStorage.getItem('imcodes-agy-model')).toBe('gemini-2.5-pro');
+    expect(loadAgyModelPreference()).toBe('gemini-2.5-pro');
   });
 
   it('defaults agy-sdk to gemini-helium-high over upstream carbon-medium when no preference exists, then remembers user-selected AGY models on reopen', async () => {
@@ -1582,7 +1583,7 @@ describe('NewSessionDialog', () => {
       agentType: AGY_SDK_PROVIDER_ID,
       requestedModel: 'gemini-4-argon-high',
     }));
-    expect(localStorage.getItem('imcodes-agy-model')).toBe('gemini-4-argon-high');
+    expect(loadAgyModelPreference()).toBe('gemini-4-argon-high');
 
     first.unmount();
 

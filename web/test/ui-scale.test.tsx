@@ -617,22 +617,33 @@ describe('whole-page UI scale (%) setting & onboarding', () => {
       nativeHost: { isMacDesktop: true, pageZoomApplied: false, scaleMode: 'designed-for-ipad' },
     });
 
-    render(
-      <TerminalView
-        sessionName="deck_test"
-        ws={ws as never}
-        active={true}
-      />,
-    );
+    const origClientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientWidth');
+    const origClientHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientHeight');
+    Object.defineProperty(HTMLElement.prototype, 'clientWidth', { configurable: true, get: () => 800 });
+    Object.defineProperty(HTMLElement.prototype, 'clientHeight', { configurable: true, get: () => 600 });
+    try {
+      render(
+        <TerminalView
+          sessionName="deck_test"
+          ws={ws as never}
+          active={true}
+        />,
+      );
 
-    const beforeFitCount = termMockState.fitCalls;
-    expect(termMockState.instances[0].options.fontSize).toBe(13);
+      const beforeFitCount = termMockState.fitCalls;
+      expect(termMockState.instances[0].options.fontSize).toBe(13);
 
-    act(() => {
-      writeUiScale(135);
-    });
-    expect(termMockState.fitCalls).toBeGreaterThan(beforeFitCount);
-    expect(termMockState.instances[0].options.fontSize).toBe(13);
+      act(() => {
+        writeUiScale(135);
+      });
+      expect(termMockState.fitCalls).toBeGreaterThan(beforeFitCount);
+      expect(termMockState.instances[0].options.fontSize).toBe(13);
+    } finally {
+      if (origClientWidth) Object.defineProperty(HTMLElement.prototype, 'clientWidth', origClientWidth);
+      else delete (HTMLElement.prototype as { clientWidth?: unknown }).clientWidth;
+      if (origClientHeight) Object.defineProperty(HTMLElement.prototype, 'clientHeight', origClientHeight);
+      else delete (HTMLElement.prototype as { clientHeight?: unknown }).clientHeight;
+    }
   });
 
   it('all 7 locale files translate the new UI scale and onboarding keys', () => {

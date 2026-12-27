@@ -8,6 +8,7 @@
  * Heavy hljs/marked imports are mocked to prevent OOM in jsdom.
  */
 import { MINIMAL_DOCX_MIME, MINIMAL_DOCX_TEXT, buildMinimalDocx } from '../fixtures/minimal-docx.js';
+import { buildFileBrowserSnapshotKey } from '../../src/components/FileBrowser.js';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { h } from 'preact';
 import { render, screen, fireEvent, act, cleanup, waitFor } from '@testing-library/preact';
@@ -1135,7 +1136,7 @@ describe('FileBrowser', () => {
 
   it('renders cached root entries immediately before refreshing live data', () => {
     localStorage.setItem(
-      'rcc_fb_snapshot_v1:local:dirs:hidden:/home/user',
+      buildFileBrowserSnapshotKey('/home/user', false, true),
       JSON.stringify({
         savedAt: Date.now(),
         currentLabel: '/home/user',
@@ -3795,7 +3796,7 @@ describe('getParentDir', () => {
 describe('FileBrowser — file-manager preview/folder sync', () => {
   it('previewing a file already present in the current tree does not collapse sibling branches', async () => {
     localStorage.setItem(
-      'rcc_fb_snapshot_v1:local:files:hidden:/home/user',
+      buildFileBrowserSnapshotKey('/home/user', true, true),
       JSON.stringify({
         savedAt: Date.now(),
         currentLabel: '/home/user',

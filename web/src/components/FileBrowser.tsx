@@ -359,7 +359,7 @@ function ensureFileBrowserSnapshotCleanup(): void {
 }
 ensureFileBrowserSnapshotCleanup();
 
-function buildFileBrowserSnapshotKey(
+export function buildFileBrowserSnapshotKey(
   startPath: string,
   includeFiles: boolean,
   showHidden: boolean,

@@ -392,6 +392,11 @@ describe('global font scaling', () => {
       value: MockResizeObserver,
     });
 
+    const origClientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientWidth');
+    const origClientHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientHeight');
+    Object.defineProperty(HTMLElement.prototype, 'clientWidth', { configurable: true, get: () => 800 });
+    Object.defineProperty(HTMLElement.prototype, 'clientHeight', { configurable: true, get: () => 600 });
+
     try {
       function TermHarness() {
         const [, setDelta] = useGlobalFontDelta();
@@ -418,6 +423,10 @@ describe('global font scaling', () => {
       fireEvent.click(screen.getByRole('button', { name: 'step-down' }));
       await waitFor(() => expect(term.options.fontSize).toBe(12));
     } finally {
+      if (origClientWidth) Object.defineProperty(HTMLElement.prototype, 'clientWidth', origClientWidth);
+      else delete (HTMLElement.prototype as { clientWidth?: unknown }).clientWidth;
+      if (origClientHeight) Object.defineProperty(HTMLElement.prototype, 'clientHeight', origClientHeight);
+      else delete (HTMLElement.prototype as { clientHeight?: unknown }).clientHeight;
       Object.defineProperty(globalThis, 'ResizeObserver', {
         configurable: true,
         writable: true,

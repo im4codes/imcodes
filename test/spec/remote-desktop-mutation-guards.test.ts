@@ -1102,7 +1102,7 @@ const contracts: Contract[] = [
     guards: [
       {
         path: 'web/src/remote-desktop-client.ts',
-        needle: 'if (inbound.bytesReceived > 0) this.mediaStarted = true;',
+        needle: 'if (inbound.bytesReceived > this.mediaBaselineBytesReceived) this.mediaStarted = true;',
       },
       {
         path: 'web/src/remote-desktop-client.ts',
@@ -1829,7 +1829,7 @@ const mutations: Mutation[] = [
     name: 'apply the stall rule before media has started',
     contract: 'media that has not started is not treated as media that stalled',
     path: 'web/src/remote-desktop-client.ts',
-    needle: 'if (inbound.bytesReceived > 0) this.mediaStarted = true;',
+    needle: 'if (inbound.bytesReceived > this.mediaBaselineBytesReceived) this.mediaStarted = true;',
   },
   {
     name: 'send the picture before the input channels are up',

@@ -6,6 +6,7 @@ import { h } from 'preact';
 import { render, screen, cleanup, fireEvent, waitFor, act } from '@testing-library/preact';
 import { CODEX_MODEL_IDS, selectLatestCodexSolModel } from '../../../src/shared/models/options.js';
 import { AGY_DEFAULT_MODEL_ID, AGY_SDK_PROVIDER_ID } from '../../../shared/agy-agent.js';
+import { loadAgyModelPreference } from '../../src/agy-model-preference.js';
 import { __clearTransportModelCacheForTests } from '../../src/hooks/useTransportModels.js';
 import { HERMES_AGENT_PROVIDER_ID } from '../../../shared/hermes-agent.js';
 import { CLAUDE_CODE_CLI_SDK_AGENT_TYPE } from '../../../shared/agent-types.js';
@@ -1468,7 +1469,7 @@ describe('StartSubSessionDialog', () => {
     expect(onStart1).toHaveBeenCalledWith(AGY_SDK_PROVIDER_ID, undefined, '/tmp', undefined, {
       requestedModel: 'claude-opus-5-5-high',
     });
-    expect(localStorage.getItem('imcodes-agy-model')).toBe('claude-opus-5-5-high');
+    expect(loadAgyModelPreference()).toBe('claude-opus-5-5-high');
 
     first.unmount();
 

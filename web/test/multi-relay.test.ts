@@ -3,6 +3,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '../src/api.js';
+import { EXTERNAL_RELAY_BRIDGE_ERRORS } from '@shared/relay-bridge-errors.js';
 
 const mockApiFetch = vi.fn();
 const mockGetApiBaseUrl = vi.fn(() => 'https://relay-primary.example');
@@ -439,7 +440,7 @@ describe('multi-relay client facade', () => {
       resolveOld({ ok: true });
 
       expect(await staleList).toEqual([]);
-      await expect(staleFetch).rejects.toMatchObject({ status: 0, body: 'request_canceled' });
+      await expect(staleFetch).rejects.toMatchObject({ status: 0, body: EXTERNAL_RELAY_BRIDGE_ERRORS.REQUEST_CANCELED });
       expect(switchListSaved).not.toHaveBeenCalled();
       expect(switchFetch).not.toHaveBeenCalled();
     } finally {

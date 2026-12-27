@@ -11,6 +11,7 @@ import {
   ingestSessionRepoContext,
 } from '../src/session-repo-context-store.js';
 import { FS_SESSION_ROOT_PATH } from '../../src/shared/transport/fs.js';
+import { configureExpectedUserId } from '../src/api.js';
 import { SessionRepoBranchSummary } from '../src/components/SessionRepoBranchSummary.js';
 
 vi.mock('react-i18next', () => ({
@@ -242,6 +243,21 @@ describe('session repo context store and summary', () => {
     );
     expect(screen.queryByText('branch-srv1')).toBeNull();
     expect(screen.queryByText('branch-srv2')).toBeNull();
+  });
+
+  it('isolates FS_SESSION_ROOT_PATH concrete fallback across accounts', () => {
+    configureExpectedUserId('user-a');
+    ingestSessionRepoContext({
+      sessionId: 'deck_proj_cross',
+      projectDir: '/real/host/a',
+      serverId: 'srv-1',
+      context: { status: 'ok', info: { currentBranch: 'branch-user-a' }, repoGeneration: 10 },
+    });
+    expect(getSessionRepoContext('deck_proj_cross', FS_SESSION_ROOT_PATH, 'srv-1')?.currentBranch).toBe('branch-user-a');
+
+    configureExpectedUserId('user-b');
+    expect(getSessionRepoContext('deck_proj_cross', FS_SESSION_ROOT_PATH, 'srv-1')).toBeNull();
+    configureExpectedUserId(null);
   });
 });
 

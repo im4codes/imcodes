@@ -78,10 +78,36 @@ function ensureAuthCleanup(): void {
 }
 ensureAuthCleanup();
 
+function isAuthPrefixedScope(scope: string): boolean {
+  const firstSeg = scope.split('\0', 1)[0] ?? '';
+  if (!firstSeg.includes('|')) return false;
+  if (firstSeg === getCurrentAuthScopeKey()) return true;
+  return /^https?%3A%2F%2F/i.test(firstSeg);
+}
+
+function extractAuthScopeAndNodeFlag(explicitTargetScope?: string | null): { authScope: string; hasNodeTargetScope: boolean } {
+  const scope = explicitTargetScope?.trim() ?? '';
+  if (!scope) {
+    return { authScope: getCurrentAuthScopeKey(), hasNodeTargetScope: false };
+  }
+  if (isAuthPrefixedScope(scope)) {
+    const sepIdx = scope.indexOf('\0');
+    return {
+      authScope: sepIdx >= 0 ? scope.slice(0, sepIdx) : scope,
+      hasNodeTargetScope: sepIdx >= 0 && scope.slice(sepIdx + 1).trim().length > 0,
+    };
+  }
+  return { authScope: getCurrentAuthScopeKey(), hasNodeTargetScope: true };
+}
+
 function getScopedStorageKey(rawKey: string, explicitTargetScope?: string | null): string {
-  const scope = explicitTargetScope?.trim();
-  if (scope) return rawKey;
-  return `${getCurrentAuthScopeKey()}\0${rawKey}`;
+  const scope = explicitTargetScope?.trim() ?? '';
+  if (scope && isAuthPrefixedScope(scope) && rawKey.startsWith(`${scope}\0`)) {
+    return rawKey;
+  }
+  const { authScope } = extractAuthScopeAndNodeFlag(scope);
+  if (rawKey.startsWith(`${authScope}\0`)) return rawKey;
+  return `${authScope}\0${rawKey}`;
 }
 
 export function clearTransportModelCache(): void {
@@ -235,6 +261,25 @@ export function buildTransportModelCatalogIdentity(options: {
   return scope ? `${scope}\0${baseIdentity}` : baseIdentity;
 }
 
+function readStoredCatalogEntry(
+  key: string,
+  agentType: string | undefined | null,
+  storage: Storage | null,
+): CachedTransportModelCatalog | null {
+  const cached = memoryModelCatalogCache.get(key);
+  if (cached) return cached;
+  if (!storage) return null;
+  try {
+    const raw = storage.getItem(STORAGE_PREFIX + key);
+    const parsed = raw ? normalizeCatalog(JSON.parse(raw), agentType) : null;
+    if (parsed) {
+      memoryModelCatalogCache.set(key, parsed);
+      return parsed;
+    }
+  } catch { /* corrupt or inaccessible storage: fall through */ }
+  return null;
+}
+
 export function readCachedTransportModels(
   catalogIdentity: string,
   agentType?: string | null,
@@ -243,20 +288,20 @@ export function readCachedTransportModels(
   ensureAuthCleanup();
   const storage = getSessionStorage();
   const hasPreset = hasNonEmptyPresetSuffix(catalogIdentity);
+  const { authScope, hasNodeTargetScope } = extractAuthScopeAndNodeFlag(targetScope);
   // Always isolate catalogs strictly by full catalogIdentity scoped to the
-  // active auth identity (never read/write a global `\0${agentType}\0` key).
+  // active auth identity (never read/write a global unscoped key).
   const key = getScopedStorageKey(catalogIdentity, targetScope);
-  const cached = memoryModelCatalogCache.get(key);
-  if (cached) return { ...cached, hasLiveCatalog: true };
-  if (storage) {
-    try {
-      const raw = storage.getItem(STORAGE_PREFIX + key);
-      const parsed = raw ? normalizeCatalog(JSON.parse(raw), agentType) : null;
-      if (parsed) {
-        memoryModelCatalogCache.set(key, parsed);
-        return { ...parsed, hasLiveCatalog: true };
-      }
-    } catch { /* corrupt or inaccessible storage: fall through to static fallback */ }
+  const exact = readStoredCatalogEntry(key, agentType, storage);
+  if (exact) return { ...exact, hasLiveCatalog: true };
+  // Preserve auth-scoped same-provider fallback for unscoped non-preset sessions
+  // (e.g. `\0agy-sdk\0` written under the same authScope) without crossing accounts or nodes.
+  if (!hasNodeTargetScope && !hasPreset && agentType) {
+    const fallbackKey = `${authScope}\0\0${agentType}\0`;
+    if (fallbackKey !== key) {
+      const providerFallback = readStoredCatalogEntry(fallbackKey, agentType, storage);
+      if (providerFallback) return { ...providerFallback, hasLiveCatalog: true };
+    }
   }
   // Custom presets resolve their own third-party endpoints and model IDs from
   // the daemon; never synthesize first-party static models on a cold preset cache.
