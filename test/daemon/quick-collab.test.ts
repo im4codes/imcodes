@@ -1,4 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { TransportProvider } from '../../src/agent/transport-provider.js';
+import { TransportSessionRuntime } from '../../src/agent/transport-session-runtime.js';
+import { getTransportQueueStore, resetTransportQueueStoreForTests } from '../../src/daemon/transport-queue-store.js';
+import { clearAllResend, drainResend, enqueueResend } from '../../src/daemon/transport-resend-queue.js';
+import { deliverTransportResendEntry } from '../../src/agent/transport-resend-delivery.js';
 import {
   QUICK_COLLAB_ERRORS,
   QUICK_COLLAB_MARKER_PREFIX,
@@ -852,5 +860,151 @@ describe('Quick-Collab daemon runtime & MCP tools', () => {
       hopCount: 1,
     });
     expect(getPendingQuickCollabMirrorCount('deck_sub_restart')).toBe(0);
+  });
+
+  it('preserves quickCollabMirror across real SQLite resend handoff, runtime capacity requeue, and restart rehydration (Round 3 P0)', async () => {
+    const tempHome = mkdtempSync(join(tmpdir(), 'imcodes-qc-sqlite-'));
+    const prevHome = process.env.IMCODES_HOME;
+    process.env.IMCODES_HOME = tempHome;
+    resetTransportQueueStoreForTests();
+    clearAllResend();
+    const mirrorCalls: Array<Record<string, unknown>> = [];
+    const sessionKey = 'deck_sub_qc_requeue';
+    const dispatchId = quickCollabDispatchMessageId('qcm_rq_1');
+    const mirror = {
+      correlationId: 'qcc_rq_1',
+      messageId: 'qcm_rq_1',
+      originServerId: 'srv-1',
+      originSessionKey: 'deck_cd_brain',
+      targetServerId: 'srv-2',
+      targetSessionKey: sessionKey,
+      targetAlias: 'rq',
+      hopCount: 1 as const,
+      expiresAt: Date.now() + 60_000,
+    };
+    const makeProvider = (): TransportProvider => ({
+      id: 'test-qc-provider',
+      connectionMode: 'persistent',
+      sessionOwnership: 'provider',
+      capabilities: {
+        streaming: true,
+        toolCalling: false,
+        approval: false,
+        sessionRestore: false,
+        multiTurn: true,
+        attachments: false,
+        contextSupport: 'full-normalized-context-injection',
+      },
+      connect: vi.fn().mockResolvedValue(undefined),
+      disconnect: vi.fn().mockResolvedValue(undefined),
+      createSession: vi.fn().mockResolvedValue('prov-qc-1'),
+      endSession: vi.fn().mockResolvedValue(undefined),
+      cancel: vi.fn().mockResolvedValue(undefined),
+      respondApproval: vi.fn().mockResolvedValue(undefined),
+      send: vi.fn(async () => new Promise<void>(() => {})),
+      onDelta: () => () => undefined,
+      onComplete: () => () => undefined,
+      onError: () => () => undefined,
+      onApprovalRequest: () => undefined,
+      onStatus: () => () => undefined,
+      onUsage: () => () => undefined,
+      onToolCall: () => () => undefined,
+    } as unknown as TransportProvider);
+
+    let rt1: TransportSessionRuntime | null = null;
+    let rt2: TransportSessionRuntime | null = null;
+    try {
+      // 1. Enqueue durably into real SQLite resend queue with quickCollabMirror
+      const enq = enqueueResend(sessionKey, {
+        text: 'queued before handoff',
+        commandId: dispatchId,
+        clientMessageId: dispatchId,
+        quickCollabMirror: mirror,
+        queuedAt: Date.now(),
+      });
+      expect(enq.accepted).toBe(true);
+
+      // 2. Drain resend handoff into TransportSessionRuntime (real runtime ownership transfer)
+      rt1 = new TransportSessionRuntime(makeProvider(), sessionKey);
+      await rt1.initialize({ sessionName: sessionKey, agentType: 'claude-code-sdk' } as any);
+      await drainResend(sessionKey, (entry, ownership) => deliverTransportResendEntry(rt1!, entry, ownership));
+
+      // Verify runtime holds quickCollabMirror and preserves it across requeueAndScheduleCapacityRetry -> enqueueEntryDurably!
+      const runtimeAny = rt1 as any;
+      if (runtimeAny._activeDispatchEntries.length === 0) {
+        const queuedEntry = runtimeAny._pendingMessages.find((e: any) => e.clientMessageId === dispatchId);
+        expect(queuedEntry?.quickCollabMirror).toMatchObject({ messageId: 'qcm_rq_1', correlationId: 'qcc_rq_1' });
+        runtimeAny._pendingMessages = runtimeAny._pendingMessages.filter((e: any) => e.clientMessageId !== dispatchId);
+        runtimeAny._activeDispatchEntries = [queuedEntry];
+      }
+      expect(runtimeAny.requeueAndScheduleCapacityRetry({
+        code: 'OVERLOADED',
+        message: '429 rate limit overloaded',
+        recoverable: true,
+      })).toBe(true);
+
+      // Verify real SQLite privateMaterialJson STILL carries quickCollabMirror after runtime capacity requeue!
+      const rawMaterial = getTransportQueueStore().readPrivateDispatchMaterial(sessionKey, dispatchId, null);
+      expect(rawMaterial).toBeTruthy();
+      expect(JSON.parse(rawMaterial!).quickCollabMirror).toMatchObject({
+        messageId: 'qcm_rq_1',
+        correlationId: 'qcc_rq_1',
+        hopCount: 1,
+      });
+
+      await rt1.kill({ preserveTransportQueue: true });
+      rt1 = null;
+
+      // 3. Simulate FULL daemon restart: wipe all RAM maps & reopen runtime from same SQLite DB
+      __resetQuickCollabDaemonStateForTests();
+      expect(getPendingQuickCollabMirrorCount(sessionKey)).toBe(0);
+
+      rt2 = new TransportSessionRuntime(makeProvider(), sessionKey);
+      await rt2.initialize({ sessionName: sessionKey, agentType: 'claude-code-sdk' } as any);
+      expect(rt2.rehydratePendingFromStore('restart')).toBe(1);
+      expect(getPendingQuickCollabMirrorCount(sessionKey)).toBe(1);
+
+      const deps = {
+        loadCredential: async () => ({ serverUrl: 'https://im.test', serverId: 'srv-2', token: 'tok-2' }),
+        fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
+          if (String(url).endsWith('/mirror-reply')) mirrorCalls.push(JSON.parse(String(init?.body)));
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }) as typeof fetch,
+      };
+      // 4. Turn runs & finishes idle -> mirrors reply EXACTLY once!
+      handleQuickCollabTimelineEvent({
+        sessionId: sessionKey,
+        type: 'user.message',
+        payload: { text: 'queued before handoff', clientMessageId: dispatchId },
+      } as any, deps);
+      handleQuickCollabTimelineEvent({
+        sessionId: sessionKey,
+        type: 'assistant.text',
+        payload: { text: 'reply after requeue and restart', streaming: false },
+      } as any, deps);
+      handleQuickCollabTimelineEvent({
+        sessionId: sessionKey,
+        type: 'session.state',
+        payload: { state: 'idle' },
+      } as any, deps);
+      await new Promise((r) => setTimeout(r, 15));
+
+      expect(mirrorCalls).toHaveLength(1);
+      expect(mirrorCalls[0]).toMatchObject({
+        messageId: 'qcm_rq_1',
+        correlationId: 'qcc_rq_1',
+        replyText: 'reply after requeue and restart',
+        hopCount: 1,
+      });
+      expect(getPendingQuickCollabMirrorCount(sessionKey)).toBe(0);
+    } finally {
+      await rt1?.kill().catch(() => {});
+      await rt2?.kill().catch(() => {});
+      clearAllResend();
+      resetTransportQueueStoreForTests();
+      if (prevHome === undefined) delete process.env.IMCODES_HOME;
+      else process.env.IMCODES_HOME = prevHome;
+      rmSync(tempHome, { recursive: true, force: true });
+    }
   });
 });

@@ -195,7 +195,7 @@ import {
   notifyQuickCollabMirrorRestored,
   RESEND_EXPIRY_MS,
 } from '../daemon/transport-resend-queue.js';
-import { parseQuickCollabMirrorContext } from '../../shared/quick-collab-agents.js';
+import { parseQuickCollabMirrorContext, type QuickCollabMirrorContext } from '../../shared/quick-collab-agents.js';
 import { notifyRootTreeBusyReleased } from '../daemon/shared-machine-authority-context.js';
 import {
   clearPreEvaluatedParticipantToolDecisions,
@@ -272,6 +272,8 @@ export interface PendingTransportMessage {
   targetMachineNodeId?: string;
   /** Cross-server collaboration messageId awaiting provider admission. */
   collabMessageId?: string;
+  /** Durable 1-hop quick-collab reply mirror context preserved across requeue & restart. */
+  quickCollabMirror?: QuickCollabMirrorContext;
   attachments?: TransportAttachment[];
   /** Server-authored share actor for attribution only; never injected into provider prompts. */
   sharedActor?: SharedActorEnvelope;
@@ -461,6 +463,8 @@ export interface TransportSendMetadata {
   sharedActor?: SharedActorEnvelope;
   /** Cross-server collaboration messageId awaiting provider admission. */
   collabMessageId?: string;
+  /** Durable 1-hop quick-collab reply mirror context preserved across requeue & restart. */
+  quickCollabMirror?: QuickCollabMirrorContext;
   /** @internal: opaque server-signed device authority for this exact shared turn. */
   sharedMachineAuthority?: string;
   /** @internal: opaque server-signed owner-turn device authority for this exact owner turn. */
@@ -2909,6 +2913,7 @@ export class TransportSessionRuntime implements SessionRuntime {
                 return resolvedNodeId ? { targetMachineNodeId: resolvedNodeId } : {};
               })(),
               ...(materialCollabMessageId ? { collabMessageId: materialCollabMessageId } : {}),
+              ...(rehydratedQuickCollabMirror ? { quickCollabMirror: rehydratedQuickCollabMirror } : {}),
               ...(Array.isArray(material.attachmentRefs) && material.attachmentRefs.length ? { attachments: material.attachmentRefs as TransportAttachment[] } : {}),
               ...(material.sharedActorEnvelope ? { sharedActor: material.sharedActorEnvelope as SharedActorEnvelope } : {}),
               ...(rehydratedIssueSeq !== undefined && typeof material.sharedMachineAuthority === 'string' && material.sharedMachineAuthority
@@ -4542,6 +4547,12 @@ export class TransportSessionRuntime implements SessionRuntime {
       ...(queueHandoff ? { queueHandoff: { ...queueHandoff } } : {}),
       ...(typeof metadata?.collabMessageId === 'string' && metadata.collabMessageId.trim()
         ? { collabMessageId: metadata.collabMessageId.trim() }
+        : {}),
+      ...(metadata?.quickCollabMirror
+        ? (() => {
+            const parsed = parseQuickCollabMirrorContext(metadata.quickCollabMirror);
+            return parsed ? { quickCollabMirror: parsed } : {};
+          })()
         : {}),
       ...(metadata?.registeredSystemContract
         ? { registeredSystemContract: { ...metadata.registeredSystemContract } }
@@ -6896,6 +6907,7 @@ export class TransportSessionRuntime implements SessionRuntime {
       privateMaterialJson: JSON.stringify({
         clientMessageId: entry.clientMessageId,
         ...(entry.collabMessageId ? { collabMessageId: entry.collabMessageId } : {}),
+        ...(entry.quickCollabMirror ? { quickCollabMirror: entry.quickCollabMirror } : {}),
         text: entry.text,
         ...(entry.providerText != null ? { providerText: entry.providerText } : {}),
         ...(entry.aliasAudit ? { aliasAudit: entry.aliasAudit } : {}),
