@@ -53,6 +53,7 @@ pub const EXTERNAL_MCP_MAX_SCAN_ENTRIES: usize = 256;
 pub const EXTERNAL_MCP_MAX_DESCRIPTOR_BYTES: usize = 8 * 1024;
 pub const EXTERNAL_MCP_MAX_REQUEST_BYTES: usize = 256 * 1024;
 pub const EXTERNAL_MCP_MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+pub const EXTERNAL_MCP_MAX_LOCAL_IMAGE_BYTES: usize = 2 * 1024 * 1024;
 pub const EXTERNAL_MCP_MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 pub const EXTERNAL_MCP_MAX_TOTAL_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 pub const EXTERNAL_MCP_MAX_TEXT_UTF16_UNITS: usize = 2 * 1024 * 1024;
@@ -61,6 +62,7 @@ pub const EXTERNAL_MCP_MAX_CATALOG_BYTES: usize = 256 * 1024;
 pub const EXTERNAL_MCP_MAX_GROUP_SUMMARY_BYTES: usize = 256;
 pub const EXTERNAL_MCP_MAX_WIRE_SUMMARY_UTF16_UNITS: usize = 240;
 pub const EXTERNAL_MCP_MAX_GROUP_ALIASES: usize = 8;
+pub const EXTERNAL_MCP_MAX_GROUP_ALIAS_BYTES: usize = 64;
 pub const EXTERNAL_MCP_MAX_GROUP_ALIAS_UTF16_UNITS: usize = 64;
 pub const EXTERNAL_MCP_MAX_TOOL_DESCRIPTION_UTF16_UNITS: usize = 1024;
 pub const EXTERNAL_MCP_MAX_WIRE_ERROR_UTF16_UNITS: usize = 512;
@@ -374,6 +376,297 @@ fn is_valid_local_schema_ref(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
 }
 
+fn decimal_gt(a: &str, b: &str) -> bool {
+    let a_trim = a.trim_start_matches('0');
+    let b_trim = b.trim_start_matches('0');
+    let a_norm = if a_trim.is_empty() { "0" } else { a_trim };
+    let b_norm = if b_trim.is_empty() { "0" } else { b_trim };
+    a_norm.len() > b_norm.len() || (a_norm.len() == b_norm.len() && a_norm > b_norm)
+}
+
+fn parse_quantifier_brace(chars: &[char], start: usize) -> Option<(usize, bool)> {
+    // Expects chars[start] == '{'. Returns Some((next_index_after_brace, valid_bounds))
+    // when the brace sequence is a JS RegExp brace quantifier, or None if it is literal '{'.
+    let mut i = start + 1;
+    let min_start = i;
+    while i < chars.len() && chars[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == min_start {
+        return None;
+    }
+    let min_str: String = chars[min_start..i].iter().collect();
+    if i < chars.len() && chars[i] == '}' {
+        return Some((i + 1, true));
+    }
+    if i < chars.len() && chars[i] == ',' {
+        i += 1;
+        let max_start = i;
+        while i < chars.len() && chars[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i < chars.len() && chars[i] == '}' {
+            if i == max_start {
+                return Some((i + 1, true));
+            }
+            let max_str: String = chars[max_start..i].iter().collect();
+            return Some((i + 1, !decimal_gt(&min_str, &max_str)));
+        }
+    }
+    None
+}
+
+fn parse_hex_digits(chars: &[char], start: usize, count: usize) -> Option<u32> {
+    if start + count > chars.len() {
+        return None;
+    }
+    let mut val = 0u32;
+    for &c in &chars[start..start + count] {
+        let digit = c.to_digit(16)?;
+        val = (val << 4) | digit;
+    }
+    Some(val)
+}
+
+fn parse_char_class_atom(chars: &[char], i: &mut usize) -> Result<Option<u32>, ()> {
+    let ch = *chars.get(*i).ok_or(())?;
+    *i += 1;
+    if ch != '\\' {
+        return Ok(Some(ch as u32));
+    }
+    let esc = *chars.get(*i).ok_or(())?;
+    *i += 1;
+    match esc {
+        'd' | 'D' | 's' | 'S' | 'w' | 'W' => Ok(None),
+        'b' => Ok(Some(0x08)),
+        'f' => Ok(Some(0x0C)),
+        'n' => Ok(Some(0x0A)),
+        'r' => Ok(Some(0x0D)),
+        't' => Ok(Some(0x09)),
+        'v' => Ok(Some(0x0B)),
+        '0' => {
+            if chars.get(*i).is_some_and(|c| ('0'..='7').contains(c)) {
+                // Legacy octal escape inside character class.
+                let mut val = 0u32;
+                let mut digits = 0;
+                while digits < 2 {
+                    if let Some(&c) = chars.get(*i) {
+                        if ('0'..='7').contains(&c) {
+                            val = (val << 3) | (c as u32 - '0' as u32);
+                            *i += 1;
+                            digits += 1;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                Ok(Some(val))
+            } else {
+                Ok(Some(0))
+            }
+        }
+        'x' => {
+            if let Some(code) = parse_hex_digits(chars, *i, 2) {
+                *i += 2;
+                Ok(Some(code))
+            } else {
+                Ok(Some('x' as u32))
+            }
+        }
+        'u' => {
+            if let Some(code) = parse_hex_digits(chars, *i, 4) {
+                *i += 4;
+                Ok(Some(code))
+            } else {
+                Ok(Some('u' as u32))
+            }
+        }
+        'c' => {
+            if let Some(&ctrl) = chars.get(*i) {
+                if ctrl.is_ascii_alphabetic() {
+                    *i += 1;
+                    Ok(Some((ctrl as u32) % 32))
+                } else {
+                    Ok(Some('c' as u32))
+                }
+            } else {
+                Ok(Some('c' as u32))
+            }
+        }
+        other => Ok(Some(other as u32)),
+    }
+}
+
+/// Zero-dependency ECMAScript `new RegExp(pattern)` (non-unicode mode) syntax validator.
+/// Accepts valid JS features (lookaheads, lookbehinds, named groups, non-capturing groups,
+/// lazy quantifiers) while rejecting syntax errors that would cause the server to reject
+/// the schema via `new RegExp(...)`.
+fn is_valid_ecmascript_regex(pattern: &str) -> bool {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut i = 0usize;
+    // Stack entries represent whether the closing `)` produces a quantifiable atom
+    // (false for lookbehind assertions `(?<=...)` and `(?<!...)`).
+    let mut group_stack: Vec<bool> = Vec::new();
+    let mut seen_group_names: HashSet<String> = HashSet::new();
+    let mut atom_quantifiable = false;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        match ch {
+            '\\' => {
+                i += 1;
+                let Some(&esc) = chars.get(i) else {
+                    return false; // trailing unescaped backslash
+                };
+                i += 1;
+                atom_quantifiable = !matches!(esc, 'b' | 'B');
+            }
+            '[' => {
+                i += 1;
+                if chars.get(i) == Some(&'^') {
+                    i += 1;
+                }
+                let mut closed = false;
+                let mut prev_atom: Option<u32> = None;
+                let mut expect_range_end = false;
+                while i < chars.len() {
+                    if chars[i] == ']' {
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                    if chars[i] == '-' && !expect_range_end && prev_atom.is_some() {
+                        if chars.get(i + 1) == Some(&']') {
+                            // Trailing '-' before ']' is literal.
+                            i += 1;
+                            prev_atom = None;
+                            continue;
+                        }
+                        i += 1;
+                        expect_range_end = true;
+                        continue;
+                    }
+                    let Ok(atom) = parse_char_class_atom(&chars, &mut i) else {
+                        return false;
+                    };
+                    if expect_range_end {
+                        if let (Some(lo), Some(hi)) = (prev_atom, atom) {
+                            if lo > hi {
+                                return false; // character class range out of order
+                            }
+                        }
+                        expect_range_end = false;
+                        prev_atom = None;
+                    } else {
+                        prev_atom = atom;
+                    }
+                }
+                if !closed {
+                    return false;
+                }
+                atom_quantifiable = true;
+            }
+            '(' => {
+                i += 1;
+                if chars.get(i) == Some(&'?') {
+                    i += 1;
+                    match chars.get(i) {
+                        Some(':') | Some('=') | Some('!') => {
+                            i += 1;
+                            group_stack.push(true);
+                        }
+                        Some('<') => {
+                            i += 1;
+                            match chars.get(i) {
+                                Some('=') | Some('!') => {
+                                    i += 1;
+                                    group_stack.push(false);
+                                }
+                                Some(_) => {
+                                    // Named capturing group (?<name>...)
+                                    let name_start = i;
+                                    while i < chars.len() && chars[i] != '>' {
+                                        i += 1;
+                                    }
+                                    if i >= chars.len() || i == name_start {
+                                        return false;
+                                    }
+                                    let name: String = chars[name_start..i].iter().collect();
+                                    let mut name_chars = name.chars();
+                                    let Some(first) = name_chars.next() else {
+                                        return false;
+                                    };
+                                    let valid_start = first == '_'
+                                        || first == '$'
+                                        || first.is_alphabetic();
+                                    let valid_rest = name_chars.all(|c| {
+                                        c == '_' || c == '$' || c.is_alphanumeric()
+                                    });
+                                    if !valid_start || !valid_rest {
+                                        return false;
+                                    }
+                                    if !seen_group_names.insert(name) {
+                                        return false;
+                                    }
+                                    i += 1; // consume '>'
+                                    group_stack.push(true);
+                                }
+                                None => return false,
+                            }
+                        }
+                        _ => return false,
+                    }
+                } else {
+                    group_stack.push(true);
+                }
+                atom_quantifiable = false;
+            }
+            ')' => {
+                let Some(quantifiable) = group_stack.pop() else {
+                    return false;
+                };
+                i += 1;
+                atom_quantifiable = quantifiable;
+            }
+            '*' | '+' | '?' => {
+                if !atom_quantifiable {
+                    return false;
+                }
+                i += 1;
+                if chars.get(i) == Some(&'?') {
+                    i += 1;
+                }
+                atom_quantifiable = false;
+            }
+            '{' => {
+                if let Some((next_i, valid_bounds)) = parse_quantifier_brace(&chars, i) {
+                    if !atom_quantifiable || !valid_bounds {
+                        return false;
+                    }
+                    i = next_i;
+                    if chars.get(i) == Some(&'?') {
+                        i += 1;
+                    }
+                    atom_quantifiable = false;
+                } else {
+                    i += 1;
+                    atom_quantifiable = true;
+                }
+            }
+            '^' | '$' | '|' => {
+                i += 1;
+                atom_quantifiable = false;
+            }
+            _ => {
+                i += 1;
+                atom_quantifiable = true;
+            }
+        }
+    }
+
+    group_stack.is_empty()
+}
+
 fn check_allowed_keys(obj: &Map<String, Value>, required: &[&str], optional: &[&str]) -> bool {
     for &key in required {
         if !obj.contains_key(key) {
@@ -389,12 +682,14 @@ fn check_allowed_keys(obj: &Map<String, Value>, required: &[&str], optional: &[&
 /// per-tool instead of causing the server to reject the whole catalog frame.
 pub fn validate_external_mcp_json_schema(schema: &Map<String, Value>) -> Result<(), String> {
     let mut visited_nodes = 0usize;
+    let mut local_refs: Vec<String> = Vec::new();
 
     fn check_node(
         node: &Value,
         depth: usize,
         is_root: bool,
         visited_nodes: &mut usize,
+        local_refs: &mut Vec<String>,
     ) -> Result<(), String> {
         if depth > EXTERNAL_MCP_MAX_SCHEMA_DEPTH {
             return Err("schema_too_deep".to_string());
@@ -443,7 +738,7 @@ pub fn validate_external_mcp_json_schema(schema: &Map<String, Value>) -> Result<
                 return Err("schema_invalid_properties".to_string());
             };
             for sub in props.values() {
-                check_node(sub, depth + 1, false, visited_nodes)?;
+                check_node(sub, depth + 1, false, visited_nodes, local_refs)?;
             }
         }
 
@@ -451,14 +746,17 @@ pub fn validate_external_mcp_json_schema(schema: &Map<String, Value>) -> Result<
             let Some(pat_props) = pat_props_val.as_object() else {
                 return Err("schema_invalid_pattern_properties".to_string());
             };
-            for sub in pat_props.values() {
-                check_node(sub, depth + 1, false, visited_nodes)?;
+            for (pat_key, sub) in pat_props {
+                if !is_valid_ecmascript_regex(pat_key) {
+                    return Err("schema_invalid_pattern".to_string());
+                }
+                check_node(sub, depth + 1, false, visited_nodes, local_refs)?;
             }
         }
 
         if let Some(add_props) = obj.get("additionalProperties") {
             if !add_props.is_boolean() {
-                check_node(add_props, depth + 1, false, visited_nodes)?;
+                check_node(add_props, depth + 1, false, visited_nodes, local_refs)?;
             }
         }
 
@@ -480,16 +778,16 @@ pub fn validate_external_mcp_json_schema(schema: &Map<String, Value>) -> Result<
         if let Some(items_val) = obj.get("items") {
             if let Some(arr) = items_val.as_array() {
                 for sub in arr {
-                    check_node(sub, depth + 1, false, visited_nodes)?;
+                    check_node(sub, depth + 1, false, visited_nodes, local_refs)?;
                 }
             } else if !items_val.is_boolean() {
-                check_node(items_val, depth + 1, false, visited_nodes)?;
+                check_node(items_val, depth + 1, false, visited_nodes, local_refs)?;
             }
         }
 
         if let Some(add_items) = obj.get("additionalItems") {
             if !add_items.is_boolean() {
-                check_node(add_items, depth + 1, false, visited_nodes)?;
+                check_node(add_items, depth + 1, false, visited_nodes, local_refs)?;
             }
         }
 
@@ -508,13 +806,13 @@ pub fn validate_external_mcp_json_schema(schema: &Map<String, Value>) -> Result<
                     return Err("schema_invalid_combinator".to_string());
                 }
                 for sub in arr {
-                    check_node(sub, depth + 1, false, visited_nodes)?;
+                    check_node(sub, depth + 1, false, visited_nodes, local_refs)?;
                 }
             }
         }
 
         if let Some(not_val) = obj.get("not") {
-            check_node(not_val, depth + 1, false, visited_nodes)?;
+            check_node(not_val, depth + 1, false, visited_nodes, local_refs)?;
         }
 
         for defs_key in ["$defs", "definitions"] {
@@ -523,7 +821,7 @@ pub fn validate_external_mcp_json_schema(schema: &Map<String, Value>) -> Result<
                     return Err("schema_invalid_defs".to_string());
                 };
                 for sub in defs.values() {
-                    check_node(sub, depth + 1, false, visited_nodes)?;
+                    check_node(sub, depth + 1, false, visited_nodes, local_refs)?;
                 }
             }
         }
@@ -535,10 +833,14 @@ pub fn validate_external_mcp_json_schema(schema: &Map<String, Value>) -> Result<
             if !is_valid_local_schema_ref(ref_str) {
                 return Err("schema_invalid_ref".to_string());
             }
+            local_refs.push(ref_str.to_string());
         }
 
         if let Some(pat_val) = obj.get("pattern") {
-            if !pat_val.is_string() {
+            let Some(pat_str) = pat_val.as_str() else {
+                return Err("schema_invalid_pattern".to_string());
+            };
+            if !is_valid_ecmascript_regex(pat_str) {
                 return Err("schema_invalid_pattern".to_string());
             }
         }
@@ -577,7 +879,25 @@ pub fn validate_external_mcp_json_schema(schema: &Map<String, Value>) -> Result<
     }
 
     let val = Value::Object(schema.clone());
-    check_node(&val, 0, true, &mut visited_nodes)
+    check_node(&val, 0, true, &mut visited_nodes, &mut local_refs)?;
+
+    for ref_str in local_refs {
+        let (container_key, def_key) = if let Some(rest) = ref_str.strip_prefix("#/$defs/") {
+            ("$defs", rest)
+        } else if let Some(rest) = ref_str.strip_prefix("#/definitions/") {
+            ("definitions", rest)
+        } else {
+            return Err("schema_invalid_ref".to_string());
+        };
+        let Some(defs) = schema.get(container_key).and_then(Value::as_object) else {
+            return Err("schema_invalid_ref".to_string());
+        };
+        if !defs.contains_key(def_key) {
+            return Err("schema_invalid_ref".to_string());
+        }
+    }
+
+    Ok(())
 }
 
 /// Strictly parse and validate a local provider descriptor JSON document.
@@ -652,10 +972,12 @@ pub fn parse_descriptor(json_bytes: &[u8]) -> Result<ExternalMcpDescriptor, Stri
             let Some(raw_alias) = item.as_str() else {
                 return Err("descriptor_invalid_group_alias".to_string());
             };
-            let alias = sanitize_utf16_text(raw_alias, EXTERNAL_MCP_MAX_GROUP_ALIAS_UTF16_UNITS);
-            if raw_alias.encode_utf16().count() > EXTERNAL_MCP_MAX_GROUP_ALIAS_UTF16_UNITS {
+            if raw_alias.len() > EXTERNAL_MCP_MAX_GROUP_ALIAS_BYTES
+                || raw_alias.encode_utf16().count() > EXTERNAL_MCP_MAX_GROUP_ALIAS_UTF16_UNITS
+            {
                 return Err("descriptor_group_alias_too_large".to_string());
             }
+            let alias = sanitize_utf16_text(raw_alias, EXTERNAL_MCP_MAX_GROUP_ALIAS_UTF16_UNITS);
             if alias.is_empty() {
                 return Err("descriptor_empty_group_alias".to_string());
             }
@@ -1016,7 +1338,7 @@ pub fn sanitize_and_validate_call_result(
                 if decoded.is_empty() {
                     return Err("call_response_invalid_image_empty".to_string());
                 }
-                if decoded.len() > EXTERNAL_MCP_MAX_IMAGE_BYTES {
+                if decoded.len() > EXTERNAL_MCP_MAX_LOCAL_IMAGE_BYTES {
                     return Err("response_too_large".to_string());
                 }
                 total_image_bytes = total_image_bytes.saturating_add(decoded.len());
@@ -2714,14 +3036,10 @@ impl ExternalMcpManager {
 
         let mut catalogs = Vec::new();
         let mut endpoint_by_id: HashMap<String, VerifiedEndpoint> = HashMap::new();
-        let mut remaining_budget = EXTERNAL_MCP_MAX_TOOLS_PER_NODE;
 
         for ep in endpoints {
             if !*auth_local.borrow_and_update() || *cancel_rx.borrow_and_update() != cancel_gen {
                 return None;
-            }
-            if remaining_budget == 0 {
-                break;
             }
             let req_id = Uuid::new_v4().to_string();
             let req_payload = json!({
@@ -2750,11 +3068,10 @@ impl ExternalMcpManager {
                 &reply_bytes,
                 &req_id,
                 &ep.descriptor,
-                remaining_budget,
+                EXTERNAL_MCP_MAX_TOOLS_PER_SOURCE,
             ) else {
                 continue;
             };
-            remaining_budget = remaining_budget.saturating_sub(catalog.tools.len());
             endpoint_by_id.insert(catalog.source_id.clone(), ep);
             catalogs.push(catalog);
         }
@@ -3159,6 +3476,23 @@ mod tests {
         });
         assert!(parse_descriptor(with_pipe.to_string().as_bytes()).is_err());
         assert!(parse_descriptor(&vec![b' '; EXTERNAL_MCP_MAX_DESCRIPTOR_BYTES + 1]).is_err());
+
+        // Alias UTF-8 byte cap: ASCII 64 OK / 65 ERR; multibyte (3 bytes/char) 63 OK / 66 ERR.
+        let mk_alias = |alias: String| {
+            json!({
+                "version": 1, "sourceId": "sample-1", "pid": 1234,
+                "groupId": "sample_group", "groupSummary": "S",
+                "groupAliases": [alias],
+            })
+        };
+        assert!(parse_descriptor(mk_alias("a".repeat(64)).to_string().as_bytes()).is_ok());
+        assert!(parse_descriptor(mk_alias("a".repeat(65)).to_string().as_bytes()).is_err());
+        let mb_63 = "中".repeat(21);
+        assert_eq!(mb_63.len(), 63);
+        let mb_66 = "中".repeat(22);
+        assert_eq!(mb_66.len(), 66);
+        assert!(parse_descriptor(mk_alias(mb_63).to_string().as_bytes()).is_ok());
+        assert!(parse_descriptor(mk_alias(mb_66).to_string().as_bytes()).is_err());
     }
 
     #[test]
@@ -3182,6 +3516,31 @@ mod tests {
                         "inputSchema": { "type": "object", "$ref": "https://example.invalid/s" }
                     },
                     {
+                        "name": "dangling_ref",
+                        "description": "Dangling local ref",
+                        "inputSchema": {
+                            "type": "object",
+                            "$defs": { "other": { "type": "string" } },
+                            "properties": { "x": { "$ref": "#/$defs/missing" } }
+                        }
+                    },
+                    {
+                        "name": "bad_pattern",
+                        "description": "Invalid regex pattern",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": { "x": { "type": "string", "pattern": "[" } }
+                        }
+                    },
+                    {
+                        "name": "bad_pattern_prop",
+                        "description": "Invalid regex patternProperties key",
+                        "inputSchema": {
+                            "type": "object",
+                            "patternProperties": { "(": { "type": "string" } }
+                        }
+                    },
+                    {
                         "name": "bad_access",
                         "description": "Bad access class",
                         "inputSchema": { "type": "object" },
@@ -3190,7 +3549,17 @@ mod tests {
                     {
                         "name": "valid_tool",
                         "description": "Healthy tool",
-                        "inputSchema": { "type": "object", "properties": { "q": { "type": "string" } } }
+                        "inputSchema": {
+                            "type": "object",
+                            "$defs": {
+                                "item": {
+                                    "type": "string",
+                                    "pattern": "^(?=.*[a-z])[a-z0-9]+$"
+                                }
+                            },
+                            "properties": { "q": { "$ref": "#/$defs/item" } },
+                            "patternProperties": { "^x_[a-z]+$": { "type": "string" } }
+                        }
                     }
                 ]
             }
@@ -3200,6 +3569,38 @@ mod tests {
         assert_eq!(cat.tools.len(), 1);
         assert_eq!(cat.tools[0].name, "valid_tool");
         assert_eq!(cat.tools[0].access_class, "execute");
+
+        // Direct JS regex validator coverage
+        assert!(is_valid_ecmascript_regex(""));
+        assert!(is_valid_ecmascript_regex("^(?=.*[a-z])[a-z0-9]+$"));
+        assert!(is_valid_ecmascript_regex("(?<=pre)foo(?:bar|baz)+?"));
+        assert!(is_valid_ecmascript_regex("(?<tok>[a-f0-9]{2,4}?)"));
+        assert!(is_valid_ecmascript_regex(r"[a-z\]\\]+"));
+        assert!(is_valid_ecmascript_regex("a{0,0}"));
+        assert!(is_valid_ecmascript_regex("a{1,}"));
+        assert!(is_valid_ecmascript_regex("a{not_a_quantifier}"));
+        for bad in [
+            "[",
+            "(abc",
+            "abc)",
+            "*foo",
+            "+bar",
+            "?baz",
+            "abc\\",
+            "(?invalid)",
+            "(?<bad",
+            "(?<>a)",
+            "(?<n>a)(?<n>b)",
+            "a{5,2}",
+            "a{9999999999999999999999,1}",
+            "a++",
+            "a??+",
+            "a{1,2}+",
+            "(?<=a)+",
+            "[z-a]",
+        ] {
+            assert!(!is_valid_ecmascript_regex(bad), "expected invalid regex: {bad}");
+        }
 
         // Cross-source duplicate tool filtering keeps both sources alive with valid disjoint tools
         let mk_tool = |name: &str| ExternalMcpToolDef {
@@ -3341,6 +3742,27 @@ mod tests {
             }
             other => panic!("unexpected outcome: {other:?}"),
         }
+
+        // Single local image cap: exactly 2 MiB decoded OK, 2 MiB + 1 byte REJECTED
+        // (even though base64 + wrapper stays well below the 4 MiB full-frame cap).
+        let img_ok_b64 = BASE64_STANDARD.encode(vec![0x5Au8; EXTERNAL_MCP_MAX_LOCAL_IMAGE_BYTES]);
+        let img_ok_reply = json!({
+            "version": 1, "id": "c-img-ok", "ok": true,
+            "result": { "content": [{ "type": "image", "data": img_ok_b64, "mimeType": "image/png" }] }
+        });
+        let img_ok_bytes = img_ok_reply.to_string();
+        assert!(img_ok_bytes.len() < EXTERNAL_MCP_MAX_RESPONSE_BYTES);
+        assert!(sanitize_and_validate_call_result(img_ok_bytes.as_bytes(), "c-img-ok").is_ok());
+
+        let img_over_b64 =
+            BASE64_STANDARD.encode(vec![0x5Au8; EXTERNAL_MCP_MAX_LOCAL_IMAGE_BYTES + 1]);
+        let img_over_reply = json!({
+            "version": 1, "id": "c-img-over", "ok": true,
+            "result": { "content": [{ "type": "image", "data": img_over_b64, "mimeType": "image/png" }] }
+        });
+        let img_over_bytes = img_over_reply.to_string();
+        assert!(img_over_bytes.len() < EXTERNAL_MCP_MAX_RESPONSE_BYTES);
+        assert!(sanitize_and_validate_call_result(img_over_bytes.as_bytes(), "c-img-over").is_err());
     }
 
     #[cfg(unix)]
@@ -3349,14 +3771,20 @@ mod tests {
         use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::symlink;
+        use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
         use tokio::net::UnixListener;
         use tokio::sync::Notify;
+
+        type OpNotifyPair = (Arc<Notify>, Arc<Notify>);
 
         struct MockProvider {
             descriptor_path: PathBuf,
             sock_path: PathBuf,
             task: tokio::task::JoinHandle<()>,
+            op_notifiers: Arc<Mutex<HashMap<String, OpNotifyPair>>>,
+            tool_call_count: Arc<AtomicUsize>,
+            slow_op_entered_count: Arc<AtomicUsize>,
         }
 
         impl MockProvider {
@@ -3364,21 +3792,62 @@ mod tests {
                 dir: &Path,
                 source_id: &str,
                 delay_call_ms: u64,
-                entered_notify: Option<Arc<Notify>>,
-                eof_notify: Option<Arc<Notify>>,
+            ) -> Self {
+                let tools = vec![
+                    json!({
+                        "name": "echo_data",
+                        "description": "Echo text and sample image",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": { "msg": { "type": "string" } }
+                        },
+                        "accessClass": "view"
+                    }),
+                    json!({
+                        "name": "slow_op",
+                        "description": "Sleeps before responding",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": { "opId": { "type": "string" } }
+                        }
+                    }),
+                    json!({
+                        "name": "huge_reply",
+                        "description": "Returns oversized reply",
+                        "inputSchema": { "type": "object" }
+                    }),
+                ];
+                Self::start_with_tools(dir, source_id, delay_call_ms, tools).await
+            }
+
+            async fn start_with_tools(
+                dir: &Path,
+                source_id: &str,
+                delay_call_ms: u64,
+                tools: Vec<Value>,
             ) -> Self {
                 let sock_path = derive_unix_socket_path(dir, source_id).unwrap();
                 let _ = std::fs::remove_file(&sock_path);
                 let listener = UnixListener::bind(&sock_path).unwrap();
                 let sid = source_id.to_string();
+                let op_notifiers: Arc<Mutex<HashMap<String, OpNotifyPair>>> =
+                    Arc::new(Mutex::new(HashMap::new()));
+                let tool_call_count = Arc::new(AtomicUsize::new(0));
+                let slow_op_entered_count = Arc::new(AtomicUsize::new(0));
+                let notifiers_loop = op_notifiers.clone();
+                let call_cnt_loop = tool_call_count.clone();
+                let slow_cnt_loop = slow_op_entered_count.clone();
+                let tools_arc = Arc::new(tools);
                 let task = tokio::spawn(async move {
                     loop {
                         let Ok((stream, _)) = listener.accept().await else {
                             break;
                         };
                         let sid = sid.clone();
-                        let entered = entered_notify.clone();
-                        let eof = eof_notify.clone();
+                        let notifiers = notifiers_loop.clone();
+                        let call_cnt = call_cnt_loop.clone();
+                        let slow_cnt = slow_cnt_loop.clone();
+                        let tools_resp = tools_arc.clone();
                         tokio::spawn(async move {
                             let (read_half, mut write_half) = stream.into_split();
                             let mut reader = BufReader::new(read_half);
@@ -3402,34 +3871,24 @@ mod tests {
                                             "summary": "Demo provider",
                                             "aliases": ["demo"]
                                         },
-                                        "tools": [
-                                            {
-                                                "name": "echo_data",
-                                                "description": "Echo text and sample image",
-                                                "inputSchema": {
-                                                    "type": "object",
-                                                    "properties": { "msg": { "type": "string" } }
-                                                },
-                                                "accessClass": "view"
-                                            },
-                                            {
-                                                "name": "slow_op",
-                                                "description": "Sleeps before responding",
-                                                "inputSchema": { "type": "object" }
-                                            },
-                                            {
-                                                "name": "huge_reply",
-                                                "description": "Returns oversized reply",
-                                                "inputSchema": { "type": "object" }
-                                            }
-                                        ]
+                                        "tools": tools_resp.as_ref()
                                     }
                                 }),
                                 "tools/call" => {
+                                    call_cnt.fetch_add(1, Ordering::SeqCst);
                                     let tool = req["params"]["toolName"].as_str().unwrap_or("");
                                     if tool == "slow_op" {
-                                        if let Some(n) = entered {
-                                            n.notify_one();
+                                        slow_cnt.fetch_add(1, Ordering::SeqCst);
+                                        let op_id = req["params"]["arguments"]["opId"]
+                                            .as_str()
+                                            .unwrap_or("")
+                                            .to_string();
+                                        let pair = {
+                                            let map = notifiers.lock().await;
+                                            map.get(&op_id).cloned()
+                                        };
+                                        if let Some((entered, _)) = &pair {
+                                            entered.notify_one();
                                         }
                                         let mut drain = [0u8; 64];
                                         tokio::select! {
@@ -3440,8 +3899,8 @@ mod tests {
                                                 })
                                             }
                                             _ = reader.read(&mut drain) => {
-                                                if let Some(n) = eof {
-                                                    n.notify_one();
+                                                if let Some((_, eof)) = &pair {
+                                                    eof.notify_one();
                                                 }
                                                 return;
                                             }
@@ -3463,7 +3922,7 @@ mod tests {
                                             "ok": true,
                                             "result": {
                                                 "content": [
-                                                    { "type": "text", "text": format!("{sid}:{msg}") },
+                                                    { "type": "text", "text": format!("{sid}:{tool}:{msg}") },
                                                     { "type": "image", "data": img, "mimeType": "image/png" }
                                                 ],
                                                 "structuredContent": { "echo": msg },
@@ -3499,7 +3958,19 @@ mod tests {
                     descriptor_path,
                     sock_path,
                     task,
+                    op_notifiers,
+                    tool_call_count,
+                    slow_op_entered_count,
                 }
+            }
+
+            async fn register_op(&self, op_id: &str) -> OpNotifyPair {
+                let pair = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+                self.op_notifiers
+                    .lock()
+                    .await
+                    .insert(op_id.to_string(), pair.clone());
+                pair
             }
 
             fn stop(self) {
@@ -3518,11 +3989,7 @@ mod tests {
         #[tokio::test]
         async fn end_to_end_unseen_auth_true_v1_wire_cancel_and_reauth() {
             let dir = temp_dir("imcodes_ext_mcp_e2e");
-            let entered = Arc::new(Notify::new());
-            let eof = Arc::new(Notify::new());
-            let provider =
-                MockProvider::start(&dir, "mock-prov-1", 10_000, Some(entered.clone()), Some(eof.clone()))
-                    .await;
+            let provider = MockProvider::start(&dir, "mock-prov-1", 10_000).await;
             let mgr = Arc::new(ExternalMcpManager::with_dir_override(Some(dir.clone())));
             let (out_tx, mut out_rx) = mpsc::unbounded_channel();
             // Simulate real WS flow: watch starts false, heartbeat_ack sends true WITHOUT consuming auth_rx.
@@ -3558,13 +4025,13 @@ mod tests {
             assert_eq!(res["type"], EXTERNAL_MCP_RESULT_MSG);
             assert_eq!(res["correlationId"], "corr-ok");
             assert_eq!(res["ok"], true, "{res}");
-            assert_eq!(res["result"]["content"][0]["text"], "mock-prov-1:ping");
+            assert_eq!(res["result"]["content"][0]["text"], "mock-prov-1:echo_data:ping");
             assert_eq!(res["result"]["content"][1]["type"], "image");
             assert_eq!(res["result"]["content"][1]["mimeType"], "image/png");
             assert_eq!(res["result"]["structuredContent"]["echo"], "ping");
             assert_eq!(res["result"]["isError"], false);
 
-            // 3. Unknown source/tool & oversized reply emit v1 string `error`
+            // 3. Unknown source, unknown tool (blocked before reaching provider), & oversized reply
             mgr.dispatch(
                 json!({
                     "type": EXTERNAL_MCP_INVOKE_MSG,
@@ -3584,6 +4051,32 @@ mod tests {
                 .unwrap();
             assert_eq!(bad_src["ok"], false);
             assert!(bad_src["error"].as_str().unwrap().starts_with("unknown_source"));
+
+            let calls_before_unknown_tool = provider.tool_call_count.load(Ordering::SeqCst);
+            mgr.dispatch(
+                json!({
+                    "type": EXTERNAL_MCP_INVOKE_MSG,
+                    "version": 1,
+                    "correlationId": "corr-bad-tool",
+                    "sourceId": "mock-prov-1",
+                    "toolName": "no_such_tool",
+                    "arguments": {},
+                }),
+                out_tx.clone(),
+                auth_rx.clone(),
+            )
+            .await;
+            let bad_tool = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(bad_tool["ok"], false);
+            assert!(bad_tool["error"].as_str().unwrap().starts_with("unknown_tool"));
+            assert_eq!(
+                provider.tool_call_count.load(Ordering::SeqCst),
+                calls_before_unknown_tool,
+                "unknown_tool must be rejected by edge allowlist without calling provider"
+            );
 
             mgr.dispatch(
                 json!({
@@ -3606,7 +4099,9 @@ mod tests {
             assert_eq!(huge_res["ok"], false);
             assert!(huge_res["error"].as_str().unwrap().starts_with("response_too_large"));
 
-            // 4. Timeout enforced (1000ms vs 10s slow_op)
+            // 4. Timeout enforced (1000ms vs 10s slow_op) with its own per-RPC notifier pair
+            let (timeout_entered, _timeout_eof) = provider.register_op("timeout-op").await;
+            let timeout_entered_wait = timeout_entered.notified();
             mgr.dispatch(
                 json!({
                     "type": EXTERNAL_MCP_INVOKE_MSG,
@@ -3614,13 +4109,17 @@ mod tests {
                     "correlationId": "corr-timeout",
                     "sourceId": "mock-prov-1",
                     "toolName": "slow_op",
-                    "arguments": {},
+                    "arguments": { "opId": "timeout-op" },
                     "timeoutMs": 1000,
                 }),
                 out_tx.clone(),
                 auth_rx.clone(),
             )
             .await;
+            tokio::time::timeout(Duration::from_secs(2), timeout_entered_wait)
+                .await
+                .unwrap();
+            assert_eq!(provider.slow_op_entered_count.load(Ordering::SeqCst), 1);
             let timeout_res = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
                 .await
                 .unwrap()
@@ -3630,8 +4129,9 @@ mod tests {
             assert_eq!(mgr.available_permits(), EXTERNAL_MCP_MAX_CONCURRENT_INVOKES);
 
             // 5. Real auth revocation after RPC entered: socket drops promptly, permit released, no late reply
-            let entered_wait = entered.notified();
-            let eof_wait = eof.notified();
+            let (revoke_entered, revoke_eof) = provider.register_op("revoke-op").await;
+            let entered_wait = revoke_entered.notified();
+            let eof_wait = revoke_eof.notified();
             mgr.dispatch(
                 json!({
                     "type": EXTERNAL_MCP_INVOKE_MSG,
@@ -3639,7 +4139,7 @@ mod tests {
                     "correlationId": "corr-revoked",
                     "sourceId": "mock-prov-1",
                     "toolName": "slow_op",
-                    "arguments": {},
+                    "arguments": { "opId": "revoke-op" },
                     "timeoutMs": 10000,
                 }),
                 out_tx.clone(),
@@ -3649,6 +4149,7 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(2), entered_wait)
                 .await
                 .unwrap();
+            assert_eq!(provider.slow_op_entered_count.load(Ordering::SeqCst), 2);
             let _ = auth_tx.send(false);
             tokio::time::timeout(Duration::from_secs(2), eof_wait)
                 .await
@@ -3659,8 +4160,9 @@ mod tests {
 
             // 6. Re-auth succeeds and disconnect cancel_all also drops an active RPC
             let _ = auth_tx.send(true);
-            let entered_wait2 = entered.notified();
-            let eof_wait2 = eof.notified();
+            let (disc_entered, disc_eof) = provider.register_op("disconnect-op").await;
+            let entered_wait2 = disc_entered.notified();
+            let eof_wait2 = disc_eof.notified();
             mgr.dispatch(
                 json!({
                     "type": EXTERNAL_MCP_INVOKE_MSG,
@@ -3668,7 +4170,7 @@ mod tests {
                     "correlationId": "corr-disc",
                     "sourceId": "mock-prov-1",
                     "toolName": "slow_op",
-                    "arguments": {},
+                    "arguments": { "opId": "disconnect-op" },
                     "timeoutMs": 10000,
                 }),
                 out_tx.clone(),
@@ -3678,6 +4180,7 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(2), entered_wait2)
                 .await
                 .unwrap();
+            assert_eq!(provider.slow_op_entered_count.load(Ordering::SeqCst), 3);
             mgr.cancel_all().await;
             tokio::time::timeout(Duration::from_secs(2), eof_wait2)
                 .await
@@ -3706,7 +4209,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(after["ok"], true);
-            assert_eq!(after["result"]["content"][0]["text"], "mock-prov-1:back");
+            assert_eq!(after["result"]["content"][0]["text"], "mock-prov-1:echo_data:back");
 
             provider.stop();
             let cleared = mgr.refresh_and_emit(&out_tx, &auth_rx).await.unwrap();
@@ -3715,6 +4218,95 @@ mod tests {
             assert!(mgr.refresh_and_emit(&out_tx, &auth_rx).await.is_none());
 
             let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[tokio::test]
+        async fn refresh_and_emit_deduplicates_before_global_tool_budget_and_caps_at_128() {
+            let mk_tools = |prefix: &str, count: usize| -> Vec<Value> {
+                (0..count)
+                    .map(|i| {
+                        json!({
+                            "name": format!("{prefix}_{i:02}"),
+                            "description": "d",
+                            "inputSchema": { "type": "object" },
+                        })
+                    })
+                    .collect()
+            };
+
+            // Case 1: 64 shared tools in src-a & src-b + 1 unique tool in src-c -> MUST publish 65 tools
+            let dedup_dir = temp_dir("imcodes_ext_mcp_dedup_65");
+            let prov_a =
+                MockProvider::start_with_tools(&dedup_dir, "src-a", 10, mk_tools("shared", 64))
+                    .await;
+            let prov_b =
+                MockProvider::start_with_tools(&dedup_dir, "src-b", 10, mk_tools("shared", 64))
+                    .await;
+            let prov_c =
+                MockProvider::start_with_tools(&dedup_dir, "src-c", 10, mk_tools("only_c", 1))
+                    .await;
+            let mgr = Arc::new(ExternalMcpManager::with_dir_override(Some(dedup_dir.clone())));
+            let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+            let (_auth_tx, auth_rx) = watch::channel(true);
+
+            let emitted = mgr.refresh_and_emit(&out_tx, &auth_rx).await.unwrap();
+            let _ = out_rx.recv().await.unwrap();
+            let sources = emitted["sources"].as_array().unwrap();
+            assert_eq!(sources.len(), 2, "src-b should be omitted after dedup: {sources:?}");
+            assert_eq!(sources[0]["sourceId"], "src-a");
+            assert_eq!(sources[0]["tools"].as_array().unwrap().len(), 64);
+            assert_eq!(sources[1]["sourceId"], "src-c");
+            assert_eq!(sources[1]["tools"].as_array().unwrap().len(), 1);
+            assert_eq!(sources[1]["tools"][0]["name"], "only_c_00");
+
+            // Invoking src-c's unique tool succeeds
+            mgr.dispatch(
+                json!({
+                    "type": EXTERNAL_MCP_INVOKE_MSG,
+                    "version": 1,
+                    "correlationId": "corr-src-c",
+                    "sourceId": "src-c",
+                    "toolName": "only_c_00",
+                    "arguments": { "msg": "ok" },
+                    "timeoutMs": 3000,
+                }),
+                out_tx.clone(),
+                auth_rx.clone(),
+            )
+            .await;
+            let c_res = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(c_res["ok"], true, "{c_res}");
+            assert_eq!(c_res["result"]["content"][0]["text"], "src-c:only_c_00:ok");
+
+            prov_a.stop();
+            prov_b.stop();
+            prov_c.stop();
+            let _ = std::fs::remove_dir_all(&dedup_dir);
+
+            // Case 2: 64 unique in src-a + 64 unique in src-b + 1 unique in src-c -> MUST cap at 128
+            let cap_dir = temp_dir("imcodes_ext_mcp_cap_128");
+            let cap_a =
+                MockProvider::start_with_tools(&cap_dir, "src-a", 10, mk_tools("tool_a", 64)).await;
+            let cap_b =
+                MockProvider::start_with_tools(&cap_dir, "src-b", 10, mk_tools("tool_b", 64)).await;
+            let cap_c =
+                MockProvider::start_with_tools(&cap_dir, "src-c", 10, mk_tools("tool_c", 1)).await;
+            let mgr_cap = Arc::new(ExternalMcpManager::with_dir_override(Some(cap_dir.clone())));
+            let cap_emitted = mgr_cap.refresh_and_emit(&out_tx, &auth_rx).await.unwrap();
+            let cap_sources = cap_emitted["sources"].as_array().unwrap();
+            assert_eq!(cap_sources.len(), 2, "src-c must be dropped at 128-tool cap");
+            assert_eq!(cap_sources[0]["sourceId"], "src-a");
+            assert_eq!(cap_sources[0]["tools"].as_array().unwrap().len(), 64);
+            assert_eq!(cap_sources[1]["sourceId"], "src-b");
+            assert_eq!(cap_sources[1]["tools"].as_array().unwrap().len(), 64);
+
+            cap_a.stop();
+            cap_b.stop();
+            cap_c.stop();
+            let _ = std::fs::remove_dir_all(&cap_dir);
         }
 
         #[tokio::test]
@@ -3729,7 +4321,7 @@ mod tests {
             let c_fifo = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
             assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
 
-            let provider = MockProvider::start(&real_dir, "sym-prov", 10, None, None).await;
+            let provider = MockProvider::start(&real_dir, "sym-prov", 10).await;
             let (out_tx, mut out_rx) = mpsc::unbounded_channel();
             let (_auth_tx, auth_rx) = watch::channel(true);
 
