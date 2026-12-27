@@ -474,8 +474,12 @@ describe('Mobile click-1 login & launch/resume hang regressions', () => {
     }));
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     cleanup();
+    try {
+      const { resetHistoryPushRetryTimersForTests } = await import('../src/push-account-switch.js');
+      resetHistoryPushRetryTimersForTests();
+    } catch { /* ignore if mocked narrowly */ }
     vi.useRealTimers();
     delete (globalThis as Record<string, unknown>).__PUSH_FCM__;
     document.getElementById('splash')?.remove();
@@ -3997,5 +4001,164 @@ describe('Mobile click-1 login & launch/resume hang regressions', () => {
       getLaSpy.mockRestore();
       subLaSpy.mockRestore();
     }
+  }, 15_000);
+
+  it('deduplicates concurrent Preferences imports under frozen Capacitor without returning unavailable or arming retry timers', async () => {
+    nativeState.isNative = true;
+    nativeState.platform = 'ios';
+    const storage = await import('../src/biometric-auth-storage.js');
+    const pushSwitch = await import('../src/push-account-switch.js');
+    const serverUrl = 'https://native.example';
+
+    vi.useFakeTimers();
+    const [r1, r2, r3, r4] = await Promise.all([
+      storage.readStoredValueWithStatus('deck_push_users_v1'),
+      storage.readStoredValueWithStatus('deck_active_account_v3:https%3A%2F%2Fnative.example'),
+      storage.readStoredValueWithStatus('deck_push_target_v1'),
+      storage.readStoredValueWithStatus('deck_push_pending_unregister_v1'),
+      pushSwitch.schedulePendingHistoryPushRecoveryIfNeeded(serverUrl),
+    ]);
+    expect([r1, r2, r3, r4]).toEqual([
+      { status: 'ok', value: null },
+      { status: 'ok', value: null },
+      { status: 'ok', value: null },
+      { status: 'ok', value: null },
+    ]);
+    expect(vi.getTimerCount()).toBe(0);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(16_000);
+    });
+    expect(fetchCalls.filter((c) => new URL(c.url).pathname === '/api/push/unregister')).toHaveLength(0);
+  });
+
+  it('cancels history retry timers across vi.resetModules() and fences nested DELETE retries after reset', async () => {
+    nativeState.isNative = true;
+    nativeState.platform = 'ios';
+    const serverUrl = 'https://native.example';
+
+    // Part 1: real timer armed before vi.resetModules() is cancelled by fresh module resetHistoryPushRetryTimersForTests()
+    const registry1 = await import('../src/push-token-registry.js');
+    const pushSwitch1 = await import('../src/push-account-switch.js');
+    await registry1.recordPendingPushUnregister({
+      cleanupKind: 'history',
+      registrationGeneration: 1,
+      serverUrl,
+      userId: 'user-stale',
+      token: 'stale-timer-tok',
+      platform: 'ios',
+      unregisterToken: 'stale-unreg-tok',
+      apiKey: 'stale-key',
+      revokeKeyId: null,
+      pushUnregistered: false,
+      keyRevoked: true,
+    });
+    await pushSwitch1.schedulePendingHistoryPushRecoveryIfNeeded(serverUrl);
+
+    const snapshotPrefs = new Map(prefsStore);
+    vi.resetModules();
+    snapshotPrefs.forEach((v, k) => prefsStore.set(k, v));
+
+    const pushSwitch2 = await import('../src/push-account-switch.js');
+    pushSwitch2.resetHistoryPushRetryTimersForTests();
+
+    await new Promise<void>((resolve) => setTimeout(resolve, 1_650));
+    expect(fetchCalls.filter((c) => new URL(c.url).pathname === '/api/push/unregister')).toHaveLength(0);
+
+    // Part 2: nested await inside performPushUnregisterWithCredentials (first DELETE returns 401 after reset -> NO Bearer retry!)
+    let releaseFirstDelete!: (res: Response) => void;
+    let firstDeleteStarted!: () => void;
+    const firstDeleteStartedPromise = new Promise<void>((resolve) => { firstDeleteStarted = resolve; });
+    const pushDeleteBodies: string[] = [];
+    fetchMock.mockImplementation(async (url: string, init?: { body?: BodyInit | null }) => {
+      const path = new URL(url, serverUrl).pathname;
+      if (path === '/api/push/unregister') {
+        pushDeleteBodies.push(String(init?.body ?? ''));
+        if (pushDeleteBodies.length === 1) {
+          firstDeleteStarted();
+          return new Promise<Response>((resolve) => { releaseFirstDelete = resolve; });
+        }
+        return makeJsonResponse({ ok: true });
+      }
+      return makeJsonResponse({ ok: true });
+    });
+
+    const drainPromise = pushSwitch2.drainPendingHistoryTargetsForTests(serverUrl);
+    await firstDeleteStartedPromise;
+    expect(pushDeleteBodies).toHaveLength(1);
+    pushSwitch2.resetHistoryPushRetryTimersForTests();
+    releaseFirstDelete(makeJsonResponse({ error: 'unauthorized' }, 401));
+    await drainPromise;
+    expect(pushDeleteBodies).toHaveLength(1);
+
+    // Part 3: nested await inside performLiveActivityUnregisterWithFence (delayed getRegisteredLiveActivityTargets -> reset -> ZERO LA DELETE!)
+    const registry3 = await import('../src/push-token-registry.js');
+    await registry3.clearPendingPushUnregister(serverUrl, 'user-stale', 'stale-timer-tok', 'push', {
+      cleanupKind: 'history',
+    });
+    await registry3.recordPendingPushUnregister({
+      targetKind: 'live_activity',
+      cleanupKind: 'history',
+      registrationGeneration: 1,
+      liveActivityTokenKind: 'update',
+      serverUrl,
+      userId: 'user-stale',
+      token: 'stale-la-tok',
+      platform: 'ios',
+      apiKey: 'stale-la-key',
+      revokeKeyId: null,
+      pushUnregistered: false,
+      keyRevoked: true,
+    });
+    let laDeleteCount = 0;
+    let laReadHit!: () => void;
+    const laReadHitPromise = new Promise<void>((resolve) => { laReadHit = resolve; });
+    let releaseLaRead!: (v: Awaited<ReturnType<typeof registry3.getRegisteredLiveActivityTargets>>) => void;
+    fetchMock.mockImplementation(async (url: string) => {
+      const path = new URL(url, serverUrl).pathname;
+      if (path === '/api/push/live-activity/unregister') {
+        laDeleteCount += 1;
+      }
+      return makeJsonResponse({ ok: true });
+    });
+    const laSpy = vi.spyOn(registry3, 'getRegisteredLiveActivityTargets').mockImplementation(async () => {
+      laReadHit();
+      return new Promise((resolve) => { releaseLaRead = resolve; });
+    });
+    const laDrainPromise = pushSwitch2.drainPendingHistoryTargetsForTests(serverUrl);
+    await laReadHitPromise;
+    pushSwitch2.resetHistoryPushRetryTimersForTests();
+    releaseLaRead([{
+      serverUrl,
+      userId: 'user-stale',
+      token: 'stale-la-tok',
+      tokenKind: 'update',
+      apiKey: 'stale-la-key',
+      updatedAt: Date.now(),
+      generation: 1,
+    }]);
+    await laDrainPromise;
+    laSpy.mockRestore();
+    expect(laDeleteCount).toBe(0);
+
+    // Part 4: late-settling schedulePendingHistoryPushRecoveryIfNeeded after reset arms ZERO retry timers
+    vi.useFakeTimers();
+    let releaseRecoveryRead!: (v: { value: string | null }) => void;
+    let recoveryReadHit!: () => void;
+    const recoveryReadHitPromise = new Promise<void>((resolve) => { recoveryReadHit = resolve; });
+    const origGetImpl = prefsBehavior.getImpl;
+    prefsBehavior.getImpl = async (key: string) => {
+      if (key.startsWith('deck_live_activity_target_v1:')) {
+        recoveryReadHit();
+        return new Promise<{ value: string | null }>((resolve) => { releaseRecoveryRead = resolve; });
+      }
+      return origGetImpl ? origGetImpl(key) : { value: prefsStore.get(key) ?? null };
+    };
+    const recPromise = pushSwitch2.schedulePendingHistoryPushRecoveryIfNeeded(serverUrl);
+    await recoveryReadHitPromise;
+    pushSwitch2.resetHistoryPushRetryTimersForTests();
+    releaseRecoveryRead({ value: prefsStore.get(`deck_live_activity_target_v1:${encodeURIComponent(serverUrl)}`) ?? null });
+    await recPromise;
+    prefsBehavior.getImpl = origGetImpl;
+    expect(vi.getTimerCount()).toBe(0);
   }, 15_000);
 });

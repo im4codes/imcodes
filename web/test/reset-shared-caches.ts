@@ -29,4 +29,8 @@ export async function resetWebSharedCachesForTests(): Promise<void> {
     const { __resetDaemonCapabilityCacheForTests } = await import('../src/daemon-capability-cache.js');
     __resetDaemonCapabilityCacheForTests();
   } catch { /* optional */ }
+  try {
+    const { resetHistoryPushRetryTimersForTests } = await import('../src/push-account-switch.js');
+    resetHistoryPushRetryTimersForTests();
+  } catch { /* optional; some suites mock push-account-switch dependencies narrowly */ }
 }

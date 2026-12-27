@@ -1216,8 +1216,9 @@ async function fetchPushWithJsonDeadline(options: {
   readJsonOnOk?: boolean;
   timeoutMs?: number;
   abortSet?: Set<AbortController>;
+  shouldAbort?: () => boolean;
 }): Promise<{ res: Response | null; json: unknown; dispatched: boolean; timedOut: boolean }> {
-  if (options.generation !== undefined && options.generation !== nativePushGeneration) {
+  if ((options.generation !== undefined && options.generation !== nativePushGeneration) || options.shouldAbort?.()) {
     return { res: null, json: null, dispatched: false, timedOut: false };
   }
   const abortSet = options.abortSet ?? liveActivityInFlightControllers;
@@ -1280,6 +1281,7 @@ async function fetchLiveActivityWithJsonDeadline(options: {
   init: RequestInit;
   generation?: number;
   readJsonOnOk?: boolean;
+  shouldAbort?: () => boolean;
 }): Promise<{ res: Response | null; json: unknown; dispatched: boolean; timedOut: boolean }> {
   return fetchPushWithJsonDeadline({
     ...options,
@@ -1311,9 +1313,16 @@ export async function performLiveActivityUnregisterWithFence(options: {
   tokenKind: LiveActivityTokenKind;
   bearerKey: string;
   generation?: number;
+  shouldAbort?: () => boolean;
 }): Promise<LiveActivityUnregisterOutcome> {
+  if (options.shouldAbort?.()) {
+    return { ok: false, error: 'aborted_generation_change' };
+  }
   const normalizedUrl = options.serverUrl.replace(/\/+$/, '');
   const existingTargets = await getRegisteredLiveActivityTargets(normalizedUrl, options.userId).catch(() => []);
+  if (options.shouldAbort?.()) {
+    return { ok: false, error: 'aborted_generation_change' };
+  }
   const lowerToken = options.token.toLowerCase();
   const matchedTargets = existingTargets.filter((t) => t.token.toLowerCase() === lowerToken);
   const fencedOpIdsSet = new Set<string>();
@@ -1336,6 +1345,9 @@ export async function performLiveActivityUnregisterWithFence(options: {
 
   let clearedAll = false;
   for (const chunk of chunks) {
+    if (options.shouldAbort?.()) {
+      return { ok: false, error: 'aborted_generation_change' };
+    }
     const attempt = await fetchLiveActivityWithJsonDeadline({
       url: `${normalizedUrl}${LIVE_ACTIVITY_UNREGISTER_PATH}`,
       init: {
@@ -1352,9 +1364,10 @@ export async function performLiveActivityUnregisterWithFence(options: {
       },
       generation: options.generation,
       readJsonOnOk: chunk.length > 0,
+      shouldAbort: options.shouldAbort,
     });
 
-    if (!attempt.dispatched) {
+    if (!attempt.dispatched || options.shouldAbort?.()) {
       return { ok: false, error: 'aborted_generation_change' };
     }
     const { res, json } = attempt;
@@ -1366,6 +1379,9 @@ export async function performLiveActivityUnregisterWithFence(options: {
       };
     }
     if (res.status === 404) {
+      if (options.shouldAbort?.()) {
+        return { ok: false, error: 'aborted_generation_change' };
+      }
       await clearRegisteredLiveActivityTarget(normalizedUrl, options.userId, options.token);
       return { ok: true };
     }
@@ -1374,6 +1390,9 @@ export async function performLiveActivityUnregisterWithFence(options: {
     }
     if (chunk.length > 0 && !isLiveActivityFenceConfirmed(json, chunk)) {
       return { ok: false, error: 'live_activity_register_unconfirmed' };
+    }
+    if (options.shouldAbort?.()) {
+      return { ok: false, error: 'aborted_generation_change' };
     }
     clearedAll = await clearLiveActivityFencedTargets({
       serverUrl: normalizedUrl,

@@ -49,6 +49,39 @@ export interface PushSwitchTeardownResult {
   error?: string;
 }
 
+const HISTORY_RETRY_REGISTRY_KEY = Symbol.for('imcodes.pushAccountSwitch.historyRetryRegistry');
+
+interface HistoryRetryRegistry {
+  epoch: number;
+  timers: Set<ReturnType<typeof setTimeout>>;
+}
+
+function getHistoryRetryRegistry(): HistoryRetryRegistry {
+  const host = globalThis as Record<PropertyKey, unknown>;
+  const existing = host[HISTORY_RETRY_REGISTRY_KEY] as HistoryRetryRegistry | undefined;
+  if (existing && typeof existing.epoch === 'number' && existing.timers instanceof Set) {
+    return existing;
+  }
+  const created: HistoryRetryRegistry = {
+    epoch: 0,
+    timers: new Set<ReturnType<typeof setTimeout>>(),
+  };
+  host[HISTORY_RETRY_REGISTRY_KEY] = created;
+  return created;
+}
+
+function isHistoryEpochStale(expectedEpoch: number): boolean {
+  return getHistoryRetryRegistry().epoch !== expectedEpoch;
+}
+
+function safeClearTimeout(timer: ReturnType<typeof setTimeout>): void {
+  try {
+    clearTimeout(timer);
+  } catch {
+    // ignore mismatches across fake/real timer regimes in tests
+  }
+}
+
 const historyRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const activeHistoryDrainPromises = new Set<Promise<void>>();
 
@@ -96,11 +129,14 @@ async function performPushUnregisterWithCredentials(params: {
   unregisterToken: string | null;
   candidateBearers: string[];
   timeoutMs: number;
+  shouldAbort?: () => boolean;
 }): Promise<Response | null> {
-  const { serverUrl, token, unregisterToken, candidateBearers, timeoutMs } = params;
+  const { serverUrl, token, unregisterToken, candidateBearers, timeoutMs, shouldAbort } = params;
   const endpoint = `${serverUrl}/api/push/unregister`;
   const primaryBearer = candidateBearers[0] ?? null;
   let lastRes: Response | null = null;
+
+  if (shouldAbort?.()) return null;
 
   // 1. Primary attempt: preserve historical wire shape ({ token, unregisterToken } + optional primary bearer)
   if (unregisterToken) {
@@ -112,6 +148,7 @@ async function performPushUnregisterWithCredentials(params: {
       },
       body: JSON.stringify({ token, unregisterToken }),
     }, timeoutMs);
+    if (shouldAbort?.()) return null;
     if (lastRes && lastRes.ok) return lastRes;
     // Server /api/push/unregister prioritizes unregisterToken in body and rejects stale token
     // with 401/403 before inspecting Bearer. Fall back to Bearer-only for every same-owner key!
@@ -122,6 +159,7 @@ async function performPushUnregisterWithCredentials(params: {
 
   // 2. Bearer-only attempts (skipping unregisterToken so server authenticates Authorization: Bearer)
   for (const bearer of candidateBearers) {
+    if (shouldAbort?.()) return null;
     const res = await fetchWithTimeout(endpoint, {
       method: 'DELETE',
       headers: {
@@ -130,6 +168,7 @@ async function performPushUnregisterWithCredentials(params: {
       },
       body: JSON.stringify({ token }),
     }, timeoutMs);
+    if (shouldAbort?.()) return null;
     lastRes = res;
     if (res && res.ok) return res;
     if (!res || (res.status !== 401 && res.status !== 403 && res.status !== 404)) {
@@ -167,29 +206,43 @@ async function resolveCandidateBearersWithStatus(
   };
 }
 
-function scheduleBackgroundHistoryRetry(serverUrl: string, attempt = 0): void {
-  if (!serverUrl || historyRetryTimers.has(serverUrl)) return;
+function scheduleBackgroundHistoryRetry(
+  serverUrl: string,
+  attempt = 0,
+  expectedEpoch = getHistoryRetryRegistry().epoch,
+): void {
+  if (!serverUrl || isHistoryEpochStale(expectedEpoch) || historyRetryTimers.has(serverUrl)) return;
+  const registry = getHistoryRetryRegistry();
   const delay = Math.min(HISTORY_RETRY_DELAY_MS * Math.max(1, attempt + 1), HISTORY_RETRY_MAX_DELAY_MS);
   const timer = setTimeout(() => {
     historyRetryTimers.delete(serverUrl);
-    const p = drainPendingHistoryTargets(serverUrl, attempt);
+    registry.timers.delete(timer);
+    if (isHistoryEpochStale(expectedEpoch)) return;
+    const p = drainPendingHistoryTargets(serverUrl, attempt, expectedEpoch);
     activeHistoryDrainPromises.add(p);
     void p.finally(() => {
       activeHistoryDrainPromises.delete(p);
     });
   }, delay);
   historyRetryTimers.set(serverUrl, timer);
+  registry.timers.add(timer);
 }
 
-async function resolvePendingHistoryBucketRescans(serverUrl: string): Promise<{ hasUnavailable: boolean }> {
+async function resolvePendingHistoryBucketRescans(
+  serverUrl: string,
+  expectedEpoch: number,
+): Promise<{ hasUnavailable: boolean }> {
+  if (isHistoryEpochStale(expectedEpoch)) return { hasUnavailable: false };
   let hasUnavailable = false;
   const rescanRes = await getPendingHistoryBucketRescansStatus(serverUrl).catch(() => ({
     status: 'unavailable' as const,
   }));
+  if (isHistoryEpochStale(expectedEpoch)) return { hasUnavailable: false };
   if (rescanRes.status === 'unavailable') {
     return { hasUnavailable: true };
   }
   for (const rescan of rescanRes.items) {
+    if (isHistoryEpochStale(expectedEpoch)) return { hasUnavailable: false };
     let pushResolved = !rescan.includePush;
     let laResolved = !rescan.includeLiveActivity;
     if (rescan.includeLiveActivity) {
@@ -201,10 +254,12 @@ async function resolvePendingHistoryBucketRescans(serverUrl: string): Promise<{ 
         targets: [],
         storageUnavailable: true,
       }));
+      if (isHistoryEpochStale(expectedEpoch)) return { hasUnavailable: false };
       if (laStatus.storageUnavailable) {
         hasUnavailable = true;
       } else {
         for (const t of laStatus.targets) {
+          if (isHistoryEpochStale(expectedEpoch)) return { hasUnavailable: false };
           if (t.cleanupKind === 'history' || t.cleanupKind === 'logout_revoke' || !t.token) continue;
           const effectiveAt = t.lastConfirmedAt ?? (t.updatedAt ?? 0);
           const effectiveGen = t.lastConfirmedGeneration ?? t.generation;
@@ -239,10 +294,12 @@ async function resolvePendingHistoryBucketRescans(serverUrl: string): Promise<{ 
         targets: [],
         storageUnavailable: true,
       }));
+      if (isHistoryEpochStale(expectedEpoch)) return { hasUnavailable: false };
       if (pushStatus.storageUnavailable) {
         hasUnavailable = true;
       } else {
         for (const t of pushStatus.targets) {
+          if (isHistoryEpochStale(expectedEpoch)) return { hasUnavailable: false };
           if (t.cleanupKind === 'history' || t.cleanupKind === 'logout_revoke' || Boolean(t.revokeKeyId) || t.pushUnregistered || !t.token) continue;
           const effectiveAt = t.lastConfirmedAt ?? (t.updatedAt ?? 0);
           const effectiveGen = t.lastConfirmedGeneration ?? t.generation;
@@ -266,7 +323,7 @@ async function resolvePendingHistoryBucketRescans(serverUrl: string): Promise<{ 
         pushResolved = true;
       }
     }
-    if (pushResolved && laResolved) {
+    if (pushResolved && laResolved && !isHistoryEpochStale(expectedEpoch)) {
       await clearPendingHistoryBucketRescan(rescan.serverUrl, {
         userId: rescan.userId,
         excludeUserId: rescan.excludeUserId,
@@ -277,21 +334,31 @@ async function resolvePendingHistoryBucketRescans(serverUrl: string): Promise<{ 
   return { hasUnavailable };
 }
 
-async function drainPendingHistoryTargets(serverUrl: string, attempt: number): Promise<void> {
+async function drainPendingHistoryTargets(
+  serverUrl: string,
+  attempt: number,
+  expectedEpoch = getHistoryRetryRegistry().epoch,
+): Promise<void> {
+  if (isHistoryEpochStale(expectedEpoch)) return;
+  const shouldAbort = () => isHistoryEpochStale(expectedEpoch);
   const timeoutMs = BEST_EFFORT_UNREGISTER_FETCH_TIMEOUT_MS;
   let hasRemainingTransient = false;
 
-  const rescanState = await resolvePendingHistoryBucketRescans(serverUrl);
+  const rescanState = await resolvePendingHistoryBucketRescans(serverUrl, expectedEpoch);
+  if (shouldAbort()) return;
   if (rescanState.hasUnavailable) hasRemainingTransient = true;
 
   const laStatus = await getRegisteredLiveActivityTargetsWithStatus(serverUrl).catch(() => ({
     targets: [],
     storageUnavailable: true,
   }));
+  if (shouldAbort()) return;
   if (laStatus.storageUnavailable) hasRemainingTransient = true;
   const laTargets = laStatus.targets.filter((t) => t.cleanupKind === 'history');
   for (const laTarget of laTargets) {
+    if (shouldAbort()) return;
     const lockRes = await runWithPushTargetLockWithTimeout(laTarget.serverUrl, laTarget.token, BEST_EFFORT_LOCK_WAIT_MS, async () => {
+      if (shouldAbort()) return;
       const laGuard = {
         maxGeneration: laTarget.registrationGeneration ?? laTarget.generation,
         ...(laTarget.registrationConfirmedSeq !== undefined || laTarget.lastConfirmedSeq !== undefined
@@ -300,18 +367,21 @@ async function drainPendingHistoryTargets(serverUrl: string, attempt: number): P
         recordedBeforeAt: laTarget.updatedAt,
       };
       if (await isHistoryTargetSuperseded('live_activity', laTarget)) {
+        if (shouldAbort()) return;
         await clearPendingPushUnregister(laTarget.serverUrl, laTarget.userId ?? null, laTarget.token, 'live_activity', {
           cleanupKind: 'history',
           ...laGuard,
         }).catch(() => {});
         return;
       }
+      if (shouldAbort()) return;
       const scopeUserId = laTarget.userId ?? null;
       const { candidateBearers, storageUnavailable } = await resolveCandidateBearersWithStatus(
         laTarget.serverUrl,
         scopeUserId,
         [laTarget.apiKey],
       );
+      if (shouldAbort()) return;
       if (candidateBearers.length === 0) {
         if (storageUnavailable) {
           hasRemainingTransient = true;
@@ -323,13 +393,16 @@ async function drainPendingHistoryTargets(serverUrl: string, attempt: number): P
       let settled = false;
       let unrecoverable = false;
       for (const bearerKey of candidateBearers) {
+        if (shouldAbort()) return;
         const outcome = await performLiveActivityUnregisterWithFence({
           serverUrl: laTarget.serverUrl,
           userId: scopeUserId,
           token: laTarget.token,
           tokenKind: laTarget.tokenKind,
           bearerKey,
+          shouldAbort,
         });
+        if (shouldAbort()) return;
         if (outcome.ok) {
           settled = true;
           break;
@@ -341,12 +414,14 @@ async function drainPendingHistoryTargets(serverUrl: string, attempt: number): P
         unrecoverable = false;
         break;
       }
+      if (shouldAbort()) return;
       if (settled || unrecoverable) {
         await clearRegisteredLiveActivityTarget(laTarget.serverUrl, scopeUserId, laTarget.token, laGuard).catch(() => {});
       } else {
         hasRemainingTransient = true;
       }
     });
+    if (shouldAbort()) return;
     if (!lockRes.acquired) {
       hasRemainingTransient = true;
     }
@@ -356,10 +431,13 @@ async function drainPendingHistoryTargets(serverUrl: string, attempt: number): P
     targets: [],
     storageUnavailable: true,
   }));
+  if (shouldAbort()) return;
   if (pushStatus.storageUnavailable) hasRemainingTransient = true;
   const pushTargets = pushStatus.targets.filter((t) => t.cleanupKind === 'history' && !t.pushUnregistered && t.token);
   for (const target of pushTargets) {
+    if (shouldAbort()) return;
     const lockRes = await runWithPushTargetLockWithTimeout(target.serverUrl, target.token, BEST_EFFORT_LOCK_WAIT_MS, async () => {
+      if (shouldAbort()) return;
       const pushGuard = {
         maxGeneration: target.registrationGeneration ?? target.generation,
         ...(target.registrationConfirmedSeq !== undefined || target.lastConfirmedSeq !== undefined
@@ -368,18 +446,21 @@ async function drainPendingHistoryTargets(serverUrl: string, attempt: number): P
         recordedBeforeAt: target.updatedAt,
       };
       if (await isHistoryTargetSuperseded('push', target)) {
+        if (shouldAbort()) return;
         await clearPendingPushUnregister(target.serverUrl, target.userId ?? null, target.token, 'push', {
           cleanupKind: 'history',
           ...pushGuard,
         }).catch(() => {});
         return;
       }
+      if (shouldAbort()) return;
       const scopeUserId = target.userId ?? null;
       const { candidateBearers, storageUnavailable } = await resolveCandidateBearersWithStatus(
         target.serverUrl,
         scopeUserId,
         [target.apiKey],
       );
+      if (shouldAbort()) return;
       const unregisterToken = target.unregisterToken?.trim() || null;
       if (!unregisterToken && candidateBearers.length === 0) {
         if (storageUnavailable) {
@@ -395,7 +476,9 @@ async function drainPendingHistoryTargets(serverUrl: string, attempt: number): P
         unregisterToken,
         candidateBearers,
         timeoutMs,
+        shouldAbort,
       });
+      if (shouldAbort()) return;
       if (res && res.ok) {
         await markPendingPushUnregistered(target.serverUrl, scopeUserId, target.token, pushGuard).catch(() => {});
       } else if (res && (res.status === 401 || res.status === 403 || res.status === 404)) {
@@ -408,19 +491,26 @@ async function drainPendingHistoryTargets(serverUrl: string, attempt: number): P
         hasRemainingTransient = true;
       }
     });
+    if (shouldAbort()) return;
     if (!lockRes.acquired) {
       hasRemainingTransient = true;
     }
   }
 
-  if (hasRemainingTransient && attempt < 4) {
-    scheduleBackgroundHistoryRetry(serverUrl, attempt + 1);
+  if (!shouldAbort() && hasRemainingTransient && attempt < 4) {
+    scheduleBackgroundHistoryRetry(serverUrl, attempt + 1, expectedEpoch);
   }
 }
 
 export function resetHistoryPushRetryTimersForTests(): void {
+  const registry = getHistoryRetryRegistry();
+  registry.epoch += 1;
+  for (const timer of registry.timers) {
+    safeClearTimeout(timer);
+  }
+  registry.timers.clear();
   for (const timer of historyRetryTimers.values()) {
-    clearTimeout(timer);
+    safeClearTimeout(timer);
   }
   historyRetryTimers.clear();
 }
@@ -437,11 +527,13 @@ export async function waitForInFlightHistoryPushRetriesForTests(): Promise<void>
 
 export async function schedulePendingHistoryPushRecoveryIfNeeded(serverUrl: string | null | undefined): Promise<void> {
   if (!serverUrl) return;
+  const expectedEpoch = getHistoryRetryRegistry().epoch;
   const [rescanRes, laStatus, pushStatus] = await Promise.all([
     getPendingHistoryBucketRescansStatus(serverUrl).catch(() => ({ status: 'unavailable' as const })),
     getRegisteredLiveActivityTargetsWithStatus(serverUrl).catch(() => ({ targets: [], storageUnavailable: true })),
     getRegisteredPushTargetsWithStatus(serverUrl).catch(() => ({ targets: [], storageUnavailable: true })),
   ]);
+  if (isHistoryEpochStale(expectedEpoch)) return;
   const hasWork = (rescanRes.status === 'ok' && rescanRes.items.length > 0)
     || rescanRes.status === 'unavailable'
     || laStatus.storageUnavailable
@@ -449,7 +541,7 @@ export async function schedulePendingHistoryPushRecoveryIfNeeded(serverUrl: stri
     || laStatus.targets.some((t) => t.cleanupKind === 'history')
     || pushStatus.targets.some((t) => t.cleanupKind === 'history' && !t.pushUnregistered && Boolean(t.token));
   if (hasWork) {
-    scheduleBackgroundHistoryRetry(serverUrl, 0);
+    scheduleBackgroundHistoryRetry(serverUrl, 0, expectedEpoch);
   }
 }
 
@@ -464,6 +556,7 @@ export async function schedulePendingHistoryPushRecoveryIfNeeded(serverUrl: stri
 export async function preparePushNotificationsForAccountSwitch(
   options?: PushSwitchTeardownOptions,
 ): Promise<PushSwitchTeardownResult> {
+  const expectedEpoch = getHistoryRetryRegistry().epoch;
   const bestEffortCleanup = !options?.requireConfirmed;
   const allowBestEffortHistory = bestEffortCleanup || options?.historyCleanupMode === 'best_effort';
   const pruneUnrecoverable = bestEffortCleanup || Boolean(options?.pruneUnrecoverable);
@@ -986,8 +1079,10 @@ export async function preparePushNotificationsForAccountSwitch(
     );
   }
 
-  for (const srv of serversNeedingHistoryRetry) {
-    scheduleBackgroundHistoryRetry(srv, 0);
+  if (!isHistoryEpochStale(expectedEpoch)) {
+    for (const srv of serversNeedingHistoryRetry) {
+      scheduleBackgroundHistoryRetry(srv, 0, expectedEpoch);
+    }
   }
 
   if (deferredConfirmedFailure) {
