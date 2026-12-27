@@ -1304,7 +1304,8 @@ Write-Output 'REMOVE_HELPER_OK'
     expect(macBuildStep?.run).toContain('--require-mlx');
     const winBuildStep = parsed.jobs['build-windows'].steps?.find((s) => s.name?.includes('Windows PC App .exe'));
     expect(winBuildStep?.env?.IMCODES_PC_APP_UPDATE_URL).toBe('${{ needs.check-shell.outputs.update_url }}');
-    expect(String(parsed.jobs['build-macos']['runs-on'])).toContain('self-hosted');
+    expect(String(parsed.jobs['build-macos']['runs-on'])).toContain('fromJSON(\'["self-hosted","macOS","ARM64","m3"]\')');
+    expect(String(parsed.jobs['build-macos']['runs-on'])).toContain('fromJSON(\'["self-hosted","macOS","ARM64","mini"]\')');
     expect(String(parsed.jobs['build-macos']['runs-on'])).toContain('macos-26');
     expect(parsed.jobs['build-macos'].steps?.some((s) => s.run?.includes('xcodebuild -version'))).toBe(true);
     expect(parsed.jobs['build-macos'].steps?.some((s) => s.run?.includes('xcodebuild -downloadComponent MetalToolchain'))).toBe(true);

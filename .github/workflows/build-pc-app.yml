@@ -177,7 +177,7 @@ jobs:
           )
         )
       }}
-    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.macos_runner == 'macos-26' && 'macos-26' || (github.event_name == 'workflow_dispatch' && inputs.macos_runner == 'mini' && fromJSON('["self-hosted","macOS","ARM64","mini"]') || fromJSON('["self-hosted","macOS","ARM64"]')) }}
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.macos_runner == 'macos-26' && 'macos-26' || (github.event_name == 'workflow_dispatch' && inputs.macos_runner == 'mini' && fromJSON('["self-hosted","macOS","ARM64","mini"]') || fromJSON('["self-hosted","macOS","ARM64","m3"]')) }}
     env:
       COPYFILE_DISABLE: '1'
     outputs:

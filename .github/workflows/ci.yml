@@ -266,7 +266,7 @@ jobs:
     # macOS remote-desktop components on master/main/dev; keep this check for PRs and repro/**.
     if: github.ref != 'refs/heads/master' && github.ref != 'refs/heads/main' && github.ref != 'refs/heads/dev'
     needs: [macos-unit-tests, macos-remote-desktop-tests]
-    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'macos-15' || fromJSON('["self-hosted","macOS","ARM64"]') }}
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'macos-15' || fromJSON('["self-hosted","macOS","ARM64","m3"]') }}
     # Bounds a hung execution well below GitHub's 6 h default (normal ~2-4 min).
     timeout-minutes: 60
     steps:
@@ -1297,7 +1297,7 @@ jobs:
           # Windows 2025 no longer includes the WDK/Inf2Cat tool required to
           # produce the signed IddCx catalog. Keep the release toolchain on
           # the current GitHub image that publishes WDK 10.1.26100.4202.
-          CONTROLLED_NODE_MATRIX='[{"key":"linux","runner":"ubuntu-latest","artifact":"imcodes-node-linux"},{"key":"macos","runner":["self-hosted","macOS","ARM64"],"artifact":"imcodes-node-macos"},{"key":"windows","runner":"windows-2022","artifact":"imcodes-node.exe"}]'
+          CONTROLLED_NODE_MATRIX='[{"key":"linux","runner":"ubuntu-latest","artifact":"imcodes-node-linux"},{"key":"macos","runner":["self-hosted","macOS","ARM64","m3"],"artifact":"imcodes-node-macos"},{"key":"windows","runner":"windows-2022","artifact":"imcodes-node.exe"}]'
 
           APP_VERSION="$APP_VERSION" \
           CONTROLLED_NODE_MATRIX="$CONTROLLED_NODE_MATRIX" \
@@ -2680,7 +2680,7 @@ jobs:
             rust_target: armv7-unknown-linux-musleabihf
             artifact: imcodes-edge-linux-armv7
           - target: macos
-            runner: [self-hosted, macOS, ARM64]
+            runner: [self-hosted, macOS, ARM64, m3]
             rust_target: aarch64-apple-darwin,x86_64-apple-darwin
             artifact: imcodes-edge-macos
           - target: win-x64

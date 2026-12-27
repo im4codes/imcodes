@@ -75,8 +75,11 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
   );
 
 const SELF_HOSTED_MAC_RUNNER = ['self-hosted', 'macOS', 'ARM64'] as const;
+const SELF_HOSTED_M3_MAC_RUNNER = ['self-hosted', 'macOS', 'ARM64', 'm3'] as const;
 const FORK_PR_FALLBACK_RUNS_ON_EXPR =
   "${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'macos-15' || fromJSON('[\"self-hosted\",\"macOS\",\"ARM64\"]') }}";
+const FORK_PR_FALLBACK_M3_RUNS_ON_EXPR =
+  "${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'macos-15' || fromJSON('[\"self-hosted\",\"macOS\",\"ARM64\",\"m3\"]') }}";
 const MATRIX_FORK_PR_FALLBACK_RUNS_ON_EXPR =
   "${{ (matrix.os == 'macos-self-hosted' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'macos-15' || matrix.runner }}";
 
@@ -94,6 +97,9 @@ function evalPrSafeMacRunsOn(
   const isForkPr = ctx.eventName === 'pull_request' && (ctx.headRepoFullName ?? '') !== ctx.repository;
   if (rawRunsOn === FORK_PR_FALLBACK_RUNS_ON_EXPR) {
     return isForkPr ? 'macos-15' : [...SELF_HOSTED_MAC_RUNNER];
+  }
+  if (rawRunsOn === FORK_PR_FALLBACK_M3_RUNS_ON_EXPR) {
+    return isForkPr ? 'macos-15' : [...SELF_HOSTED_M3_MAC_RUNNER];
   }
   if (rawRunsOn === MATRIX_FORK_PR_FALLBACK_RUNS_ON_EXPR) {
     return ctx.matrixOs === 'macos-self-hosted' && isForkPr ? 'macos-15' : ctx.matrixRunner;
@@ -458,11 +464,9 @@ function evalPrSafeMacRunsOn(
 
     const scripts = JSON.parse(readFileSync('package.json', 'utf8')).scripts;
     expect(scripts['test:unit']).toContain('--maxWorkers=3 --project daemon');
-    expect(scripts['test:unit:macos']).toContain('--maxWorkers=2 --project daemon');
-    expect(scripts['test:unit:macos:core']).toContain('--config vitest.macos.config.ts');
-    expect(scripts['test:unit:macos:core']).toContain('--maxWorkers=2 --project daemon-macos-core');
-    expect(scripts['test:unit:macos:remote-desktop']).toContain('--config vitest.macos.config.ts');
-    expect(scripts['test:unit:macos:remote-desktop']).toContain('--maxWorkers=2 --project daemon-macos-remote-desktop');
+    expect(scripts['test:unit:macos']).toBe('node scripts/run-vitest-macos.mjs --minWorkers=1 --maxWorkers=2 --project daemon');
+    expect(scripts['test:unit:macos:core']).toBe('node scripts/run-vitest-macos.mjs --config vitest.macos.config.ts --minWorkers=1 --maxWorkers=2 --project daemon-macos-core');
+    expect(scripts['test:unit:macos:remote-desktop']).toBe('node scripts/run-vitest-macos.mjs --config vitest.macos.config.ts --minWorkers=1 --maxWorkers=2 --project daemon-macos-remote-desktop');
   });
 
   it('rejects invalid job-level if contexts and invalid/cyclic needs across all GitHub workflow files', () => {
@@ -603,6 +607,7 @@ function evalPrSafeMacRunsOn(
 
   it('caps simultaneous macOS jobs on dev pushes below GitHub 5-runner limit while keeping PR/repro RD builds and Windows dev exclusion', () => {
     const selfHostedMacRunner = [...SELF_HOSTED_MAC_RUNNER];
+    const selfHostedM3MacRunner = [...SELF_HOSTED_M3_MAC_RUNNER];
     const isArm64MacRunner = (label?: string | string[]) => {
       const resolved = evalPrSafeMacRunsOn(label, { eventName: 'push', repository: 'im4codes/imcodes' });
       if (Array.isArray(resolved)) {
@@ -612,16 +617,20 @@ function evalPrSafeMacRunsOn(
       if (resolved.includes('self-hosted') && resolved.includes('macOS') && resolved.includes('ARM64')) return true;
       return resolved.startsWith('macos-') && !resolved.endsWith('-intel');
     };
-    const assertForkPrMacFallback = (rawRunsOn: string | string[] | undefined, matrixCtx?: { matrixOs: string; matrixRunner: string | string[] }) => {
+    const assertForkPrMacFallback = (
+      rawRunsOn: string | string[] | undefined,
+      matrixCtx?: { matrixOs: string; matrixRunner: string | string[] },
+      expectedRunner: string[] = selfHostedMacRunner,
+    ) => {
       expect(evalPrSafeMacRunsOn(rawRunsOn, {
         eventName: 'push', repository: 'im4codes/imcodes', ...matrixCtx,
-      })).toEqual(selfHostedMacRunner);
+      })).toEqual(expectedRunner);
       expect(evalPrSafeMacRunsOn(rawRunsOn, {
         eventName: 'workflow_dispatch', repository: 'im4codes/imcodes', ...matrixCtx,
-      })).toEqual(selfHostedMacRunner);
+      })).toEqual(expectedRunner);
       expect(evalPrSafeMacRunsOn(rawRunsOn, {
         eventName: 'pull_request', repository: 'im4codes/imcodes', headRepoFullName: 'im4codes/imcodes', ...matrixCtx,
-      })).toEqual(selfHostedMacRunner);
+      })).toEqual(expectedRunner);
       expect(evalPrSafeMacRunsOn(rawRunsOn, {
         eventName: 'pull_request', repository: 'im4codes/imcodes', headRepoFullName: 'external/imcodes', ...matrixCtx,
       })).toBe('macos-15');
@@ -633,7 +642,8 @@ function evalPrSafeMacRunsOn(
     const jobs = workflow.jobs;
     const rd = jobs['macos-remote-desktop-components']!;
     expect(rd.if).toBe("github.ref != 'refs/heads/master' && github.ref != 'refs/heads/main' && github.ref != 'refs/heads/dev'");
-    assertForkPrMacFallback(rd['runs-on']);
+    expect(rd['runs-on']).toBe(FORK_PR_FALLBACK_M3_RUNS_ON_EXPR);
+    assertForkPrMacFallback(rd['runs-on'], undefined, selfHostedM3MacRunner);
     expect(rd['timeout-minutes']).toBe(60);
     const rdRestoreLlvm = rd.steps.find((s) => s.name === 'Restore the pinned Chromium LLVM Intel host toolchain');
     const rdInstallLlvm = rd.steps.find((s) => s.name === 'Install the pinned Chromium LLVM Intel host toolchain');
@@ -784,12 +794,12 @@ function evalPrSafeMacRunsOn(
     const edgeTestMac = edgeTestMatrix.find((entry) => entry.rust_targets?.includes('apple-darwin'));
     expect(typeof edgeTestMac?.os).toBe('string');
     expect(edgeTestMac?.os).toBe('macos-self-hosted');
-    expect(edgeTestMac?.runner).toEqual(selfHostedMacRunner);
+    expect(edgeTestMac?.runner).toEqual(selfHostedM3MacRunner);
     expect(edgeTestMatrix.some((entry) => entry.os === 'macos-latest' || entry.os === 'macos-15')).toBe(false);
     assertForkPrMacFallback(buildEdgeNode.jobs['test-edge']!['runs-on'], {
       matrixOs: edgeTestMac!.os!,
       matrixRunner: edgeTestMac!.runner!,
-    });
+    }, selfHostedM3MacRunner);
     expect(evalPrSafeMacRunsOn(buildEdgeNode.jobs['test-edge']!['runs-on'], {
       eventName: 'pull_request', repository: 'im4codes/imcodes', headRepoFullName: 'external/imcodes',
       matrixOs: 'ubuntu-latest', matrixRunner: 'ubuntu-latest',
@@ -800,7 +810,7 @@ function evalPrSafeMacRunsOn(
     expect(edgeBuildJob.if).toBe("github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/edge-node-v')");
     const edgeBuildMatrix = edgeBuildJob.strategy!.matrix!.include!;
     const edgeBuildMac = edgeBuildMatrix.find((entry) => entry.target === 'macos');
-    expect(edgeBuildMac?.runner).toEqual(selfHostedMacRunner);
+    expect(edgeBuildMac?.runner).toEqual(selfHostedM3MacRunner);
     expect(edgeBuildMac?.rust_target).toBe('aarch64-apple-darwin,x86_64-apple-darwin');
     expect(edgeBuildMatrix.some((entry) => entry.runner === 'macos-latest' || entry.runner === 'macos-15')).toBe(false);
 
@@ -808,7 +818,7 @@ function evalPrSafeMacRunsOn(
     expect(edgeExecutablesJob.needs).toEqual(['release_version', 'macos-unit-tests', 'macos-remote-desktop-tests']);
     const edgeExecInclude = edgeExecutablesJob.strategy!.matrix.include!;
     const edgeExecMac = edgeExecInclude.find((entry) => entry.target === 'macos');
-    expect(edgeExecMac?.runner).toEqual(selfHostedMacRunner);
+    expect(edgeExecMac?.runner).toEqual(selfHostedM3MacRunner);
     expect(edgeExecMac?.rust_target).toBe('aarch64-apple-darwin,x86_64-apple-darwin');
     expect(edgeExecInclude.some((entry) => entry.runner === 'macos-latest' || entry.runner === 'macos-15')).toBe(false);
 
@@ -883,7 +893,8 @@ function evalPrSafeMacRunsOn(
       jobs: Record<string, Job>;
     };
     const pcAppMacJob = buildPcApp.jobs['build-macos']!;
-    expect(String(pcAppMacJob['runs-on'])).toContain('self-hosted');
+    expect(String(pcAppMacJob['runs-on'])).toContain('fromJSON(\'["self-hosted","macOS","ARM64","m3"]\')');
+    expect(String(pcAppMacJob['runs-on'])).toContain('fromJSON(\'["self-hosted","macOS","ARM64","mini"]\')');
     expect(String(pcAppMacJob['runs-on'])).toContain('macos-26');
     expect(buildPcApp.on?.push?.branches).toBeUndefined();
     expect(buildPcApp.on?.push?.tags).toEqual(['pc-app-v*']);
@@ -900,6 +911,7 @@ function evalPrSafeMacRunsOn(
       expect(raw, `${wfPath} must not reference macos-15-intel`).not.toContain('macos-15-intel');
       const strippedFallback = raw
         .replaceAll(FORK_PR_FALLBACK_RUNS_ON_EXPR, '__FORK_PR_FALLBACK__')
+        .replaceAll(FORK_PR_FALLBACK_M3_RUNS_ON_EXPR, '__FORK_PR_FALLBACK_M3__')
         .replaceAll(MATRIX_FORK_PR_FALLBACK_RUNS_ON_EXPR, '__MATRIX_FORK_PR_FALLBACK__');
       expect(strippedFallback, `${wfPath} must only reference macos-15 in fork-PR fallback`).not.toContain('macos-15');
       if (wfPath !== '.github/workflows/build-pc-app.yml' && wfPath !== '.github/workflows/mobile-speech.yml') {
@@ -907,10 +919,10 @@ function evalPrSafeMacRunsOn(
       }
     }
 
-    // Controlled-node executable matrix stays enabled across dev, main, and master, and macOS leg uses self-hosted ARM64.
+    // Controlled-node executable matrix stays enabled across dev, main, and master, and macOS leg is pinned to m3.
     const releaseVersionScript = jobs.release_version!.steps.map((s) => s.run ?? '').join('\n');
     expect(releaseVersionScript).toMatch(
-      /CONTROLLED_NODE_MATRIX='\[\{"key":"linux"[^'\n]*\{"key":"macos","runner":\["self-hosted","macOS","ARM64"\][^'\n]*\{"key":"windows"[^'\n]*\]'/u,
+      /CONTROLLED_NODE_MATRIX='\[\{"key":"linux"[^'\n]*\{"key":"macos","runner":\["self-hosted","macOS","ARM64","m3"\][^'\n]*\{"key":"windows"[^'\n]*\]'/u,
     );
     expect(releaseVersionScript).not.toContain('"runner":"macos-15-intel"');
     expect(releaseVersionScript).not.toContain('"runner":"macos-15"');
@@ -1055,7 +1067,7 @@ function evalPrSafeMacRunsOn(
     const cneMatrixMatch = releaseVersionScript.match(/CONTROLLED_NODE_MATRIX='([^']+)'/u);
     const cneMatrixParsed = JSON.parse(cneMatrixMatch?.[1] ?? '[]') as Array<{ key: string; runner: string | string[]; artifact: string }>;
     const cneMacRunner = cneMatrixParsed.find((e) => e.key === 'macos')?.runner;
-    expect(cneMacRunner).toEqual(selfHostedMacRunner);
+    expect(cneMacRunner).toEqual(selfHostedM3MacRunner);
 
     type OverlapDrop = Partial<Record<'edgeTest' | 'installSmoke' | 'mobileSpeech' | 'buildPcApp', boolean>>;
     const countWorstCaseConcurrentMacosRunners = (
@@ -1154,7 +1166,7 @@ function evalPrSafeMacRunsOn(
     const macBuildEntry = buildNodeExe.jobs.build.strategy.matrix.include.find((entry) => entry.artifact === 'imcodes-node-macos');
     expect(typeof macBuildEntry?.os).toBe('string');
     expect(macBuildEntry?.os).toBe('macos-self-hosted');
-    expect(macBuildEntry?.runner).toEqual(selfHostedMacRunner);
+    expect(macBuildEntry?.runner).toEqual(selfHostedM3MacRunner);
     const bneRestoreLlvm = buildNodeExe.jobs.build.steps.find((s) => s.name === 'Restore the pinned Chromium LLVM Intel host toolchain');
     const bneInstallLlvm = buildNodeExe.jobs.build.steps.find((s) => s.name === 'Install the pinned Chromium LLVM Intel host toolchain');
     expect(bneRestoreLlvm?.if).toBe("runner.os == 'macOS' && runner.arch == 'X64'");

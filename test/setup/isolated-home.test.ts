@@ -9,6 +9,13 @@ import { randomUUID } from 'node:crypto';
 // daemon.log. Only isolation that already happened by then can redirect it, so
 // this import is the assertion that the harness acts at the earliest point.
 import staticallyImportedLogger from '../../src/util/logger.js';
+import { DAEMON_WORKER_MAX_OLD_SPACE_SIZE_MB } from '../../vitest.config.js';
+// @ts-expect-error ESM script module
+import {
+  LOW_RAM_MACOS_THRESHOLD_BYTES,
+  resolveDaemonWorkerMaxOldSpaceSizeMb,
+  resolveVitestMainMaxOldSpaceSizeMb,
+} from '../../scripts/vitest-memory-cap.mjs';
 
 /**
  * Tests must not write into the developer's real ~/.imcodes.
@@ -457,9 +464,40 @@ export default defineConfig({
 });
 
 describe('root Vitest forks worker heap limit', () => {
-  it('spawns daemon project fork workers with --max-old-space-size=4096 in process.execArgv', async () => {
-    expect(process.execArgv).toContain('--max-old-space-size=4096');
+  it('spawns daemon project fork workers with the resolved --max-old-space-size in process.execArgv', async () => {
+    expect(process.execArgv).toContain(`--max-old-space-size=${DAEMON_WORKER_MAX_OLD_SPACE_SIZE_MB}`);
     const v8 = await import('node:v8');
-    expect(v8.getHeapStatistics().heap_size_limit).toBeGreaterThanOrEqual(4096 * 1024 * 1024);
+    expect(v8.getHeapStatistics().heap_size_limit).toBeGreaterThanOrEqual(
+      DAEMON_WORKER_MAX_OLD_SPACE_SIZE_MB * 1024 * 1024,
+    );
+  });
+
+  it('caps main and worker heaps on <= 24 GiB macOS while preserving defaults elsewhere', () => {
+    const GiB = 1024 * 1024 * 1024;
+    expect(LOW_RAM_MACOS_THRESHOLD_BYTES).toBe(24 * GiB);
+
+    // Low-RAM macOS (<= 24 GiB)
+    for (const totalMemBytes of [16 * GiB, 24 * GiB]) {
+      expect(resolveVitestMainMaxOldSpaceSizeMb({ platform: 'darwin', totalMemBytes })).toBe(2048);
+      expect(resolveDaemonWorkerMaxOldSpaceSizeMb({ platform: 'darwin', totalMemBytes })).toBe(1536);
+    }
+
+    // High-RAM macOS (> 24 GiB)
+    for (const totalMemBytes of [24 * GiB + 1, 32 * GiB, 128 * GiB]) {
+      expect(resolveVitestMainMaxOldSpaceSizeMb({ platform: 'darwin', totalMemBytes })).toBe(8192);
+      expect(resolveDaemonWorkerMaxOldSpaceSizeMb({ platform: 'darwin', totalMemBytes })).toBe(4096);
+    }
+
+    // Non-macOS platforms preserve full limits even at 16 GiB
+    for (const platform of ['linux', 'win32']) {
+      expect(resolveVitestMainMaxOldSpaceSizeMb({ platform, totalMemBytes: 16 * GiB })).toBe(8192);
+      expect(resolveDaemonWorkerMaxOldSpaceSizeMb({ platform, totalMemBytes: 16 * GiB })).toBe(4096);
+    }
+
+    // Invalid/zero/non-finite totalMemBytes safely fall back to defaults without throwing
+    for (const totalMemBytes of [0, -1, Number.NaN, Number.POSITIVE_INFINITY, null]) {
+      expect(resolveVitestMainMaxOldSpaceSizeMb({ platform: 'darwin', totalMemBytes })).toBe(8192);
+      expect(resolveDaemonWorkerMaxOldSpaceSizeMb({ platform: 'darwin', totalMemBytes })).toBe(4096);
+    }
   });
 });
