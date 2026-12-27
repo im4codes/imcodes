@@ -110,8 +110,11 @@ if (rtc_include_tests) {
       "d3d11.lib",
       "dxgi.lib",
       "gdi32.lib",
+      "ole32.lib",
       "shcore.lib",
+      "shell32.lib",
       "user32.lib",
+      "uuid.lib",
       "winmm.lib",
       "wtsapi32.lib",
     ]
@@ -136,6 +139,10 @@ if (rtc_include_tests) {
     libs = [
       "advapi32.lib",
       "kernel32.lib",
+      "ole32.lib",
+      "shell32.lib",
+      "uuid.lib",
+      "wtsapi32.lib",
     ]
   }
 
@@ -197,8 +204,11 @@ if (rtc_include_tests) {
       "d3d11.lib",
       "dxgi.lib",
       "gdi32.lib",
+      "ole32.lib",
       "shcore.lib",
+      "shell32.lib",
       "user32.lib",
+      "uuid.lib",
       "winmm.lib",
       "wtsapi32.lib",
     ]
@@ -267,8 +277,11 @@ if (rtc_include_tests) {
       "d3d11.lib",
       "dxgi.lib",
       "gdi32.lib",
+      "ole32.lib",
       "shcore.lib",
+      "shell32.lib",
       "user32.lib",
+      "uuid.lib",
       "winmm.lib",
       "wtsapi32.lib",
     ]
@@ -401,6 +414,7 @@ if (rtc_include_tests) {
       "shell32.lib",
       "user32.lib",
       "swdevice.lib",
+      "uuid.lib",
       "winmm.lib",
       "wtsapi32.lib",
       "wmcodecdspuuid.lib",
