@@ -13629,32 +13629,32 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (!sel || sel.rangeCount === 0) return;
     const range = sel.getRangeAt(0);
     if (range.collapsed || !el.contains(range.startContainer) || !el.contains(range.endContainer)) return;
-    if (!rangeIntersectsComposerToken(el, range)) {
-      const plainSelected = range.toString();
-      if (plainSelected.indexOf(COMPOSER_CARET_ANCHOR) !== -1 && ce.clipboardData) {
-        const cleaned = stripComposerCaretAnchors(plainSelected);
-        ce.clipboardData.setData('text/plain', cleaned);
-        ce.preventDefault();
-        if (isCut) {
-          range.deleteContents();
-          ensureComposerTokenCaretAnchors(el);
-        }
-      }
+    const intersectsToken = rangeIntersectsComposerToken(el, range);
+    if (!intersectsToken && range.toString().indexOf(COMPOSER_CARET_ANCHOR) === -1) {
       return;
     }
     const mapped = measureComposerRangeOffsets(el, range);
     if (!mapped) return;
     const currentText = readComposerElementText(el, { preserveEditingLines: true });
-    const expanded = expandSelectionToTokenBoundaries(currentText, mapped.start, mapped.end);
-    const raw = currentText.slice(expanded.start, expanded.end);
-    if (ce.clipboardData) {
-      ce.clipboardData.setData('text/plain', raw);
+    if (!ce.clipboardData) return;
+    if (!intersectsToken) {
+      const cleaned = currentText.slice(mapped.start, mapped.end);
+      ce.clipboardData.setData('text/plain', cleaned);
       ce.preventDefault();
       if (isCut) {
-        const deletion = computeAtomicTokenDeletion(currentText, mapped.start, mapped.end, 'backward');
-        if (deletion) {
-          applyAtomicComposerDeletion(el, deletion.nextText, deletion.nextCaret);
-        }
+        const nextText = `${currentText.slice(0, mapped.start)}${currentText.slice(mapped.end)}`;
+        applyAtomicComposerDeletion(el, nextText, mapped.start);
+      }
+      return;
+    }
+    const expanded = expandSelectionToTokenBoundaries(currentText, mapped.start, mapped.end);
+    const raw = currentText.slice(expanded.start, expanded.end);
+    ce.clipboardData.setData('text/plain', raw);
+    ce.preventDefault();
+    if (isCut) {
+      const deletion = computeAtomicTokenDeletion(currentText, mapped.start, mapped.end, 'backward');
+      if (deletion) {
+        applyAtomicComposerDeletion(el, deletion.nextText, deletion.nextCaret);
       }
     }
   };
@@ -19398,6 +19398,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               if (divRef.current && !inputIsComposing && !programmaticVoiceWriteRef.current && !inlineVoiceActiveRef.current) {
                 if (needsComposerTokenDomSync(divRef.current, editingText, composerTokenRenderOptionsRef.current)) {
                   renderTextIntoComposerElement(divRef.current, editingText, composerTokenRenderOptionsRef.current);
+                  if (liveSel) {
+                    setComposerSelectionOffsets(divRef.current, liveSel.start, liveSel.end);
+                  }
+                } else if (divRef.current.querySelector(`[${COMPOSER_TOKEN_RAW_ATTR}]`) && ensureComposerTokenCaretAnchors(divRef.current)) {
                   if (liveSel) {
                     setComposerSelectionOffsets(divRef.current, liveSel.start, liveSel.end);
                   }

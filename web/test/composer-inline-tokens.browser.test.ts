@@ -19,6 +19,10 @@ function resolveChromiumExecutable(chromium: typeof import('playwright').chromiu
   } catch {
     /* ignore */
   }
+  if (process.platform === 'darwin') {
+    const systemChrome = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+    if (existsSync(systemChrome)) return systemChrome;
+  }
   if (process.platform === 'linux') {
     for (const candidate of ['/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser']) {
       if (existsSync(candidate)) return candidate;
@@ -106,6 +110,7 @@ describe('SessionControls composer inline reference capsules (real Chromium)', (
           };
 
           let setPrefillGlobal = null;
+          window.__lastPublishedText = '';
           function Harness() {
             const [prefill, setPrefill] = useState(null);
             setPrefillGlobal = setPrefill;
@@ -120,6 +125,7 @@ describe('SessionControls composer inline reference capsules (real Chromium)', (
                   quickData={quickData}
                   pendingPrefillText={prefill}
                   onPendingPrefillApplied={() => setPrefill(null)}
+                  onComposerTextChange={(t) => { window.__lastPublishedText = t; }}
                 />
               </div>
             );
@@ -370,6 +376,95 @@ describe('SessionControls composer inline reference capsules (real Chromium)', (
       expect(biResult.prevented).toBe(true);
       expect(biResult.remainingChips).toBe(0);
       expect(await page.evaluate(() => (window as unknown as { __readComposer: () => string }).__readComposer())).toBe('pre st');
+
+      // 8. Round-2 P0 #1 regression: deleting trailing space after chip repairs caret anchor on normal onInput
+      await page.evaluate(() => {
+        const el = document.querySelector('.controls-input') as HTMLElement;
+        el.focus();
+        const r = document.createRange();
+        r.selectNodeContents(el);
+        const s = window.getSelection()!;
+        s.removeAllRanges();
+        s.addRange(r);
+        const dt = new DataTransfer();
+        dt.setData('text/plain', ';;(deploy_key) ');
+        el.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt }));
+      });
+      await page.waitForFunction(() => document.querySelectorAll('.controls-input .composer-token-chip').length === 1);
+      await page.evaluate(() => {
+        const el = document.querySelector('.controls-input') as HTMLElement;
+        el.focus();
+        const r = document.createRange();
+        r.setStart(el.lastChild!, (el.lastChild!.textContent ?? '').length);
+        r.collapse(true);
+        const s = window.getSelection()!;
+        s.removeAllRanges();
+        s.addRange(r);
+      });
+      await page.keyboard.press('Backspace');
+      const afterSpaceDelete = await page.evaluate(() => {
+        const el = document.querySelector('.controls-input') as HTMLElement;
+        const chip = el.querySelector('.composer-token-chip')!;
+        const sel = window.getSelection()!;
+        const r = sel.getRangeAt(0);
+        const next = chip.nextSibling;
+        const rects = r.getClientRects();
+        return {
+          hasAnchorAfterChip: Boolean(next && next.nodeType === Node.TEXT_NODE && (next.textContent ?? '').length > 0),
+          caretInTextNode: r.collapsed && r.startContainer.nodeType === Node.TEXT_NODE,
+          caretHeight: rects[0]?.height ?? 0,
+        };
+      });
+      expect(afterSpaceDelete.hasAnchorAfterChip).toBe(true);
+      expect(afterSpaceDelete.caretInTextNode).toBe(true);
+      expect(afterSpaceDelete.caretHeight).toBeGreaterThan(10);
+      await page.keyboard.type('ok');
+      expect(await page.evaluate(() => (window as unknown as { __readComposer: () => string }).__readComposer())).toBe(';;(deploy_key)ok');
+      expect(await page.evaluate(() => (window as unknown as { __lastPublishedText: string }).__lastPublishedText)).toBe(';;(deploy_key)ok');
+
+      // 9. Round-2 P0 #2 regression: cutting anchor-containing multiline plain text syncs clipboard, DOM, and draft callback
+      const multilinePaste = ';;(deploy_key)line1\nline2';
+      await page.evaluate((text) => {
+        const el = document.querySelector('.controls-input') as HTMLElement;
+        el.focus();
+        const r = document.createRange();
+        r.selectNodeContents(el);
+        const s = window.getSelection()!;
+        s.removeAllRanges();
+        s.addRange(r);
+        const dt = new DataTransfer();
+        dt.setData('text/plain', text);
+        el.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt }));
+      }, multilinePaste);
+      await page.waitForFunction(() => (window as unknown as { __readComposer: () => string }).__readComposer() === ';;(deploy_key)line1\nline2');
+      const anchorCut = await page.evaluate(() => {
+        const el = document.querySelector('.controls-input') as HTMLElement;
+        const chip = el.querySelector('.composer-token-chip')!;
+        // Inject a leading ZWSP right before 'line1' to simulate typing directly into a chip anchor node.
+        const trail = chip.nextSibling as Text;
+        if (!trail.data.startsWith('\u200B')) {
+          trail.data = `\u200B${trail.data}`;
+        }
+        const r = document.createRange();
+        r.setStart(trail, 0);
+        r.setEnd(trail, trail.data.indexOf('line2') + 2);
+        const sel = window.getSelection()!;
+        sel.removeAllRanges();
+        sel.addRange(r);
+        const dt = new DataTransfer();
+        const ev = new ClipboardEvent('cut', { bubbles: true, cancelable: true, clipboardData: dt });
+        el.dispatchEvent(ev);
+        return {
+          prevented: ev.defaultPrevented,
+          clipboard: dt.getData('text/plain'),
+          published: (window as unknown as { __lastPublishedText: string }).__lastPublishedText,
+          domText: (window as unknown as { __readComposer: () => string }).__readComposer(),
+        };
+      });
+      expect(anchorCut.prevented).toBe(true);
+      expect(anchorCut.clipboard).toBe('line1\nli');
+      expect(anchorCut.domText).toBe(';;(deploy_key)ne2');
+      expect(anchorCut.published).toBe(';;(deploy_key)ne2');
     } finally {
       await browser.close();
     }
