@@ -17,7 +17,7 @@ const forwardedSignals = ['SIGINT', 'SIGTERM', 'SIGHUP'];
 const signalHandlers = new Map();
 for (const sig of forwardedSignals) {
   const handler = () => {
-    if (!child.killed) {
+    if (child.exitCode === null && child.signalCode === null) {
       try {
         child.kill(sig);
       } catch {
