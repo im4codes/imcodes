@@ -7388,6 +7388,7 @@
     "send_queued": "En cola para {{count}} agente(s) sin conexión.",
     "send_partial_failed": "Error al entregar a {{count}} agente(s).",
     "error_too_many_targets": "Puedes mencionar como máximo {{max}} agentes por mensaje.",
+    "error_unsupported_attachments": "Los envíos grupales de colaboración rápida aún no admiten archivos adjuntos, citas ni habilidades montadas.",
     "error_generic": "Falló la solicitud de colaboración rápida."
   }
 }

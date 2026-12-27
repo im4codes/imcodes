@@ -9,7 +9,12 @@ import {
   type QuickCollabSendResponse,
   type QuickCollabSendTargetInput,
 } from '@shared/quick-collab-agents.js';
-import { apiFetch } from '../api.js';
+import { relayApiFetch } from '../multi-relay.js';
+
+export interface QuickCollabRequestOptions {
+  /** External relay origin owning this window; omitted/null routes to the primary relay. */
+  relayOrigin?: string | null;
+}
 
 export interface AddQuickCollabAgentInput {
   hostServerId: string;
@@ -35,9 +40,11 @@ export interface SendQuickCollabMessageInput {
 export async function listQuickCollabAgents(
   hostServerId: string,
   hostSessionKey: string,
+  opts?: QuickCollabRequestOptions,
 ): Promise<QuickCollabAgentDto[]> {
   const params = new URLSearchParams({ hostServerId, hostSessionKey });
-  const res = await apiFetch<{ agents?: QuickCollabAgentDto[] }>(
+  const res = await relayApiFetch<{ agents?: QuickCollabAgentDto[] }>(
+    opts?.relayOrigin,
     `${QUICK_COLLAB_API_PATH}/agents?${params.toString()}`,
   );
   return Array.isArray(res?.agents) ? res.agents : [];
@@ -46,9 +53,11 @@ export async function listQuickCollabAgents(
 export async function listQuickCollabCandidates(
   hostServerId: string,
   hostSessionKey: string,
+  opts?: QuickCollabRequestOptions,
 ): Promise<QuickCollabCandidatesResponse> {
   const params = new URLSearchParams({ hostServerId, hostSessionKey });
-  const res = await apiFetch<Partial<QuickCollabCandidatesResponse>>(
+  const res = await relayApiFetch<Partial<QuickCollabCandidatesResponse>>(
+    opts?.relayOrigin,
     `${QUICK_COLLAB_API_PATH}/candidates?${params.toString()}`,
   );
   return {
@@ -60,8 +69,10 @@ export async function listQuickCollabCandidates(
 
 export async function addQuickCollabAgent(
   input: AddQuickCollabAgentInput,
+  opts?: QuickCollabRequestOptions,
 ): Promise<{ agent: QuickCollabAgentDto; duplicated?: boolean; count?: number }> {
-  return apiFetch<{ agent: QuickCollabAgentDto; duplicated?: boolean; count?: number }>(
+  return relayApiFetch<{ agent: QuickCollabAgentDto; duplicated?: boolean; count?: number }>(
+    opts?.relayOrigin,
     `${QUICK_COLLAB_API_PATH}/agents`,
     {
       method: 'POST',
@@ -74,8 +85,10 @@ export async function addQuickCollabAgent(
 export async function updateQuickCollabAgent(
   id: string,
   patch: UpdateQuickCollabAgentInput,
+  opts?: QuickCollabRequestOptions,
 ): Promise<{ agent: QuickCollabAgentDto }> {
-  return apiFetch<{ agent: QuickCollabAgentDto }>(
+  return relayApiFetch<{ agent: QuickCollabAgentDto }>(
+    opts?.relayOrigin,
     `${QUICK_COLLAB_API_PATH}/agents/${encodeURIComponent(id)}`,
     {
       method: 'PATCH',
@@ -85,8 +98,12 @@ export async function updateQuickCollabAgent(
   );
 }
 
-export async function removeQuickCollabAgent(id: string): Promise<{ ok: boolean; id: string }> {
-  return apiFetch<{ ok: boolean; id: string }>(
+export async function removeQuickCollabAgent(
+  id: string,
+  opts?: QuickCollabRequestOptions,
+): Promise<{ ok: boolean; id: string }> {
+  return relayApiFetch<{ ok: boolean; id: string }>(
+    opts?.relayOrigin,
     `${QUICK_COLLAB_API_PATH}/agents/${encodeURIComponent(id)}`,
     { method: 'DELETE' },
   );
@@ -98,9 +115,11 @@ export async function removeQuickCollabAgent(id: string): Promise<{ ok: boolean;
  */
 export async function sendQuickCollabMessage(
   input: SendQuickCollabMessageInput,
+  opts?: QuickCollabRequestOptions,
 ): Promise<QuickCollabSendResponse> {
   const params = new URLSearchParams({ serverId: input.hostServerId });
-  return apiFetch<QuickCollabSendResponse>(
+  return relayApiFetch<QuickCollabSendResponse>(
+    opts?.relayOrigin,
     `${QUICK_COLLAB_API_PATH}/send?${params.toString()}`,
     {
       method: 'POST',

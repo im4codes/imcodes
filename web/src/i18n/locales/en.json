@@ -7388,6 +7388,7 @@
     "send_queued": "Queued for {{count}} offline agent(s).",
     "send_partial_failed": "Failed to deliver to {{count}} agent(s).",
     "error_too_many_targets": "You can @ at most {{max}} agents per message.",
+    "error_unsupported_attachments": "Quick-collab group sends do not support attachments, quotes, or mounted skills yet.",
     "error_generic": "Quick-collab request failed."
   }
 }

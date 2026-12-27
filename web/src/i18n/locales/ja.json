@@ -7388,6 +7388,7 @@
     "send_queued": "{{count}} 件のオフライン先へキュー登録しました。",
     "send_partial_failed": "{{count}} 件のエージェントへの送信に失敗しました。",
     "error_too_many_targets": "1 回のメッセージで @ できるのは最大 {{max}} 件です。",
+    "error_unsupported_attachments": "クイック連携の一斉送信は、添付ファイル・引用・マウント済みスキルにまだ対応していません。",
     "error_generic": "クイック連携リクエストに失敗しました。"
   }
 }

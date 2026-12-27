@@ -7388,6 +7388,7 @@
     "send_queued": "已為 {{count}} 個離線智能體排隊。",
     "send_partial_failed": "{{count}} 個智能體傳送失敗。",
     "error_too_many_targets": "單則訊息最多同時 @ {{max}} 個智能體。",
+    "error_unsupported_attachments": "快速協作群發暫不支援附件、引用或已掛載技能。",
     "error_generic": "快速協作請求失敗。"
   }
 }

@@ -1010,7 +1010,7 @@ function ChatQuickCollabRefChip({
         onClick={(e) => {
           e.stopPropagation();
           if (canJump) {
-            onCollabJump?.({ serverId, sessionName: sessionKey });
+            onCollabJump?.({ serverId, sessionName: sessionKey, requireOnline: true });
           }
         }}
       >

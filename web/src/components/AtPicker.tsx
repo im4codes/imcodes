@@ -82,6 +82,8 @@ interface AtPickerProps {
   onSelectQuickCollabAgent?: (agent: QuickCollabAgentDto) => void;
   /** Open the QuickCollabAgentsModal manager (triggered by the trailing `+` chip). */
   onOpenQuickCollabManager?: () => void;
+  /** Hide the quick-collab horizontal strip when the current scope does not support it (e.g. external relay). */
+  showQuickCollabStrip?: boolean;
   serverId?: string;
   onSelectAllConfig?: (config: P2pSavedConfig, rounds: number, modeOverride: string) => void;
   /** Launch a Team discussion directly with the chosen combo/mode and round count. */
@@ -220,6 +222,7 @@ export function AtPicker({
   quickCollabAgents = [],
   onSelectQuickCollabAgent,
   onOpenQuickCollabManager,
+  showQuickCollabStrip = true,
   serverId,
   onLaunchTeam,
   onClose,
@@ -245,7 +248,7 @@ export function AtPicker({
     [chooserCategories],
   );
   const [category, setCategory] = useState<Category>('choose');
-  const [focusZone, setFocusZone] = useState<'quick_agents' | 'categories'>('quick_agents');
+  const [focusZone, setFocusZone] = useState<'quick_agents' | 'categories'>(showQuickCollabStrip ? 'quick_agents' : 'categories');
   const [quickAgentIdx, setQuickAgentIdx] = useState(0);
   const quickStripRef = useRef<HTMLDivElement>(null);
   const filteredQuickAgents = useMemo(
@@ -439,11 +442,11 @@ export function AtPicker({
   useLayoutEffect(() => {
     if (!visible) return;
     setCategory('choose');
-    setFocusZone('quick_agents');
+    setFocusZone(showQuickCollabStrip ? 'quick_agents' : 'categories');
     setQuickAgentIdx(0);
     setHighlightIdx(0);
     setFileResults([]);
-  }, [visible]);
+  }, [visible, showQuickCollabStrip]);
 
   const returnToChooser = useCallback((targetIdx = 0) => {
     setCategory('choose');
@@ -460,10 +463,10 @@ export function AtPicker({
     if (!visible) return;
     setHighlightIdx(0);
     setQuickAgentIdx(0);
-    if (categoryRef.current === 'choose' && query) {
+    if (categoryRef.current === 'choose' && query && showQuickCollabStrip) {
       setFocusZone('quick_agents');
     }
-  }, [query, visible]);
+  }, [query, visible, showQuickCollabStrip]);
 
   // Keep the focused horizontal quick-collab chip scrolled into view.
   useEffect(() => {
@@ -499,7 +502,7 @@ export function AtPicker({
       // Category chooser with top horizontal quick-collab strip
       if (category === 'choose') {
         if (e.key === 'Escape') { consumeEscapeKey(e); onClose(); return; }
-        if (focusZone === 'quick_agents') {
+        if (showQuickCollabStrip && focusZone === 'quick_agents') {
           if (e.key === 'ArrowLeft') {
             e.preventDefault(); e.stopPropagation();
             setQuickAgentIdx((i) => (i <= 0 ? quickSlotCount - 1 : i - 1));
@@ -535,7 +538,7 @@ export function AtPicker({
           return;
         }
         // Lower categories zone: ↑ from index 0 returns to the top horizontal quick-collab row.
-        if (e.key === 'ArrowUp' && activeNavigationIndex <= 0) {
+        if (showQuickCollabStrip && e.key === 'ArrowUp' && activeNavigationIndex <= 0) {
           e.preventDefault(); e.stopPropagation();
           setFocusZone('quick_agents');
           setQuickAgentIdx(0);
@@ -654,7 +657,7 @@ export function AtPicker({
         }
       }
     },
-    [visible, category, focusZone, quickAgentIdx, quickSlotCount, filteredQuickAgents, query, activeNavigationIndex, chooserCategories, fileResults, delegateAgents, aliasResults, machineResults, machineAll, machineGroups.length, activeMachineGroup, setMachineGroup, serverResults, filteredSkills, teamRoundsIdx, teamComboOptions, chooserIndexFor, returnToChooser, handleNavigationKey, onClose, onSelectFile, onSelectDelegateAgent, onSelectAlias, onSelectMachine, onSelectServer, onSelectSkill, onSelectQuickCollabAgent, onOpenQuickCollabManager, onLaunchTeam],
+    [visible, category, focusZone, showQuickCollabStrip, quickAgentIdx, quickSlotCount, filteredQuickAgents, query, activeNavigationIndex, chooserCategories, fileResults, delegateAgents, aliasResults, machineResults, machineAll, machineGroups.length, activeMachineGroup, setMachineGroup, serverResults, filteredSkills, teamRoundsIdx, teamComboOptions, chooserIndexFor, returnToChooser, handleNavigationKey, onClose, onSelectFile, onSelectDelegateAgent, onSelectAlias, onSelectMachine, onSelectServer, onSelectSkill, onSelectQuickCollabAgent, onOpenQuickCollabManager, onLaunchTeam],
   );
 
   // Keep one capture listener for the lifetime of the open picker. Rebinding a
@@ -675,9 +678,11 @@ export function AtPicker({
 
   // ── Category chooser + top horizontal quick-collab strip ──
   if (category === 'choose') {
-    const isQuickZone = focusZone === 'quick_agents';
+    const isQuickZone = showQuickCollabStrip && focusZone === 'quick_agents';
     return (
       <div ref={containerRef} class="at-picker" role="listbox" aria-label="@" style={containerStyle}>
+        {showQuickCollabStrip && (
+        <>
         <div
           ref={quickStripRef}
           class="quick-collab-strip"
@@ -732,6 +737,8 @@ export function AtPicker({
           </button>
         </div>
         <div class="quick-collab-strip-divider" aria-hidden="true" />
+        </>
+        )}
         {chooserCategories.map((opt, idx) => {
           const hl = !isQuickZone && activeNavigationIndex === idx;
           return (

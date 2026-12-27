@@ -20,15 +20,29 @@ import {
   type AddQuickCollabAgentInput,
   type UpdateQuickCollabAgentInput,
 } from '../api/quick-collab.js';
+import { normalizeRelayOrigin } from '../multi-relay.js';
 
 const EMPTY_AGENTS: QuickCollabAgentDto[] = [];
 const windowAgentsCache = new Map<string, QuickCollabAgentDto[]>();
 
-function makeWindowKey(hostServerId: string | undefined, hostSessionKey: string | undefined): string | null {
+function makeWindowKey(
+  accountScope: string | null | undefined,
+  relayOrigin: string | null | undefined,
+  hostServerId: string | undefined,
+  hostSessionKey: string | undefined,
+): string | null {
   const sid = hostServerId?.trim() ?? '';
   const skey = hostSessionKey?.trim() ?? '';
   if (!sid || !skey) return null;
-  return `${sid}\0${skey}`;
+  const rawRelay = relayOrigin?.trim() ?? '';
+  let relayKey = '__primary__';
+  if (rawRelay) {
+    const normalized = normalizeRelayOrigin(rawRelay);
+    if (!normalized) return null; // invalid relay origin fails closed
+    relayKey = normalized;
+  }
+  const accountKey = accountScope?.trim() || '__default__';
+  return `${relayKey}\0${accountKey}\0${sid}\0${skey}`;
 }
 
 /** Case-insensitive live filter over a window's pinned quick-collab agents. */
@@ -54,6 +68,15 @@ export interface QuickCollabWsLike {
   onMessage?: (handler: (msg: unknown) => void) => () => void;
 }
 
+export interface UseQuickCollabAgentsOptions {
+  /** Active account identifier (prevents cross-account cache bleed on the same server/session). */
+  accountScope?: string | null;
+  /** External relay origin owning this window (omitted/null = primary relay). */
+  relayOrigin?: string | null;
+  /** When false, suppresses network requests and WS refetches and returns an empty roster. */
+  enabled?: boolean;
+}
+
 export interface UseQuickCollabAgentsResult {
   agents: QuickCollabAgentDto[];
   loading: boolean;
@@ -68,8 +91,12 @@ export function useQuickCollabAgents(
   ws: QuickCollabWsLike | null | undefined,
   hostServerId: string | undefined,
   hostSessionKey: string | undefined,
+  options?: UseQuickCollabAgentsOptions,
 ): UseQuickCollabAgentsResult {
-  const windowKey = makeWindowKey(hostServerId, hostSessionKey);
+  const enabled = options?.enabled !== false;
+  const accountScope = options?.accountScope ?? null;
+  const relayOrigin = options?.relayOrigin ?? null;
+  const windowKey = enabled ? makeWindowKey(accountScope, relayOrigin, hostServerId, hostSessionKey) : null;
   const [state, setState] = useState<{
     key: string | null;
     agents: QuickCollabAgentDto[];
@@ -89,7 +116,7 @@ export function useQuickCollabAgents(
   const fetchLatest = useCallback(async (): Promise<QuickCollabAgentDto[]> => {
     const sid = hostServerId?.trim() ?? '';
     const skey = hostSessionKey?.trim() ?? '';
-    const key = makeWindowKey(sid, skey);
+    const key = enabled ? makeWindowKey(accountScope, relayOrigin, sid, skey) : null;
     if (!key) {
       setState({ key: null, agents: EMPTY_AGENTS, loading: false, error: null });
       return EMPTY_AGENTS;
@@ -101,7 +128,7 @@ export function useQuickCollabAgents(
         : { key, agents: windowAgentsCache.get(key) ?? EMPTY_AGENTS, loading: true, error: null }
     ));
     try {
-      const next = await listQuickCollabAgents(sid, skey);
+      const next = await listQuickCollabAgents(sid, skey, { relayOrigin });
       windowAgentsCache.set(key, next);
       if (seqRef.current === seq && windowKeyRef.current === key) {
         setState({ key, agents: next, loading: false, error: null });
@@ -118,7 +145,7 @@ export function useQuickCollabAgents(
       }
       return windowAgentsCache.get(key) ?? EMPTY_AGENTS;
     }
-  }, [hostServerId, hostSessionKey]);
+  }, [enabled, accountScope, relayOrigin, hostServerId, hostSessionKey]);
 
   useEffect(() => {
     if (!windowKey) {
@@ -151,27 +178,38 @@ export function useQuickCollabAgents(
   ): Promise<QuickCollabAgentDto | null> => {
     const sid = hostServerId?.trim() ?? '';
     const skey = hostSessionKey?.trim() ?? '';
-    const key = makeWindowKey(sid, skey);
+    const key = enabled ? makeWindowKey(accountScope, relayOrigin, sid, skey) : null;
     if (!key) return null;
-    const res = await addQuickCollabAgent({
-      hostServerId: sid,
-      hostSessionKey: skey,
-      ...input,
-    });
+    const res = await addQuickCollabAgent(
+      {
+        hostServerId: sid,
+        hostSessionKey: skey,
+        ...input,
+      },
+      { relayOrigin },
+    );
     if (res?.agent) {
-      setState((prev) => {
-        const current = prev.key === key ? prev.agents : (windowAgentsCache.get(key) ?? EMPTY_AGENTS);
-        const idx = current.findIndex((a) => a.id === res.agent.id);
-        const next = idx >= 0
-          ? current.map((a, i) => (i === idx ? res.agent : a))
-          : [...current, res.agent];
-        windowAgentsCache.set(key, next);
-        return { key, agents: next, loading: false, error: null };
-      });
+      const cached = windowAgentsCache.get(key) ?? EMPTY_AGENTS;
+      const idx = cached.findIndex((a) => a.id === res.agent.id);
+      const nextCached = idx >= 0
+        ? cached.map((a, i) => (i === idx ? res.agent : a))
+        : [...cached, res.agent];
+      windowAgentsCache.set(key, nextCached);
+      if (windowKeyRef.current === key) {
+        setState((prev) => {
+          const current = prev.key === key ? prev.agents : (windowAgentsCache.get(key) ?? EMPTY_AGENTS);
+          const curIdx = current.findIndex((a) => a.id === res.agent.id);
+          const next = curIdx >= 0
+            ? current.map((a, i) => (i === curIdx ? res.agent : a))
+            : [...current, res.agent];
+          windowAgentsCache.set(key, next);
+          return { key, agents: next, loading: false, error: null };
+        });
+      }
       return res.agent;
     }
     return null;
-  }, [hostServerId, hostSessionKey]);
+  }, [enabled, accountScope, relayOrigin, hostServerId, hostSessionKey]);
 
   const updateAgent = useCallback(async (
     id: string,
@@ -179,11 +217,12 @@ export function useQuickCollabAgents(
   ): Promise<QuickCollabAgentDto | null> => {
     const key = windowKeyRef.current;
     if (!key) return null;
-    const res = await updateQuickCollabAgent(id, patch);
+    const res = await updateQuickCollabAgent(id, patch, { relayOrigin });
     if (res?.agent) {
       const cached = windowAgentsCache.get(key) ?? EMPTY_AGENTS;
-      const nextCached = cached.map((a) => (a.id === res.agent.id ? res.agent : a));
-      if (cached.length > 0) windowAgentsCache.set(key, nextCached);
+      if (cached.length > 0) {
+        windowAgentsCache.set(key, cached.map((a) => (a.id === res.agent.id ? res.agent : a)));
+      }
       if (windowKeyRef.current === key) {
         setState((prev) => {
           const current = prev.key === key ? prev.agents : (windowAgentsCache.get(key) ?? EMPTY_AGENTS);
@@ -195,12 +234,12 @@ export function useQuickCollabAgents(
       return res.agent;
     }
     return null;
-  }, []);
+  }, [relayOrigin]);
 
   const removeAgent = useCallback(async (id: string): Promise<boolean> => {
     const key = windowKeyRef.current;
     if (!key) return false;
-    await removeQuickCollabAgent(id);
+    await removeQuickCollabAgent(id, { relayOrigin });
     const cached = windowAgentsCache.get(key) ?? EMPTY_AGENTS;
     if (cached.length > 0) windowAgentsCache.set(key, cached.filter((a) => a.id !== id));
     if (windowKeyRef.current === key) {
@@ -212,7 +251,7 @@ export function useQuickCollabAgents(
       });
     }
     return true;
-  }, []);
+  }, [relayOrigin]);
 
   const agents = state.key === windowKey ? state.agents : (windowKey ? (windowAgentsCache.get(windowKey) ?? EMPTY_AGENTS) : EMPTY_AGENTS);
   return {

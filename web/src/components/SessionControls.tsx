@@ -4181,9 +4181,8 @@ const ComposerDesktopVoiceTrigger = memo(function ComposerDesktopVoiceTrigger({
 });
 
 export function SessionControls({ ws, activeSession, connected: connectedProp, inputRef, onAfterAction, onErrorToast, onSuccessToast, onOpenTaskConsole, onCollabJump, onStopProject, onRenameSession, onSettings, onOpenVoiceHotwordsSettings, onShareSession, sessionPinned = false, stopBlockedByPinned = false, onToggleSessionPin, subSessionId, sessionDisplayName, quickData, detectedModel, hideShortcuts, hideWorkflowControls = false, onSend, onRemoveOptimisticMessage, onSendFailed, onSubRestart, onSubNew, onSubStop, activeThinking = false, activeTransportTurn = false, transportTimelineEvents, timelineSettledQueuedIds: timelineSettledQueuedIdsProp, mobileFileBrowserOpen, mobileFileBrowserInitialPath, onMobileFileBrowserClose, onOpenNodeGroups, sessions, subSessions, serverId, serverName, onOpenRemoteDesktop, fileDropTargetRef, quotes, onRemoveQuote, taskQuote, onRemoveTaskQuote, pendingPrefillText, onPendingPrefillApplied, pendingSharedUpload, onPendingSharedUploadConsumed, pendingVoiceOpenNonce, onPendingVoiceOpenConsumed, compact, keyboardActive, onQuickOpenChange, onOverlayOpenChange, onTransportConfigSaved, onSessionSaved, getLatestSession, onSessionSwitchCommit, onOpenCcPresetManager, onVersionSensitiveAction, onComposerTextChange, canManageFileShares = true }: Props) {
-  const quickCollab = useQuickCollabAgents(ws, serverId, activeSession?.name);
   const [quickCollabModalOpen, setQuickCollabModalOpen] = useState(false);
-  const quickCollabSendingRef = useRef(false);
+  const quickCollabInFlightKeysRef = useRef<Set<string>>(new Set());
   const latestActiveSessionRef = useRef<SessionInfo | null | undefined>(activeSession);
   latestActiveSessionRef.current = activeSession;
   const resolveLiveSession = useCallback(
@@ -5863,6 +5862,30 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   // server/account transitions never reuse the previous machine's or account's transport default.
   const r2RelayAvailable = isServerR2RelayEnabled();
   const currentRelayUserId = getFileRelayUser();
+  const quickCollabExternalRelayOrigin = ws?.getExternalRelayOrigin?.() ?? null;
+  const quickCollabAvailable = activeSession?.agentType !== 'shell'
+    && activeSession?.agentType !== 'script'
+    && Boolean(serverId)
+    && Boolean(activeSession?.name)
+    && !quickCollabExternalRelayOrigin
+    && Boolean(currentRelayUserId);
+  const quickCollabWindowKey = quickCollabAvailable
+    ? `${currentRelayUserId ?? ''}\0${quickCollabExternalRelayOrigin ?? ''}\0${serverId ?? ''}\0${activeSession?.name ?? ''}`
+    : '';
+  const liveQuickCollabWindowKeyRef = useRef(quickCollabWindowKey);
+  liveQuickCollabWindowKeyRef.current = quickCollabWindowKey;
+  const liveDraftKeyRef = useRef(draftKey);
+  liveDraftKeyRef.current = draftKey;
+  const quickCollab = useQuickCollabAgents(ws, serverId, activeSession?.name, {
+    accountScope: currentRelayUserId,
+    relayOrigin: quickCollabExternalRelayOrigin,
+    enabled: quickCollabAvailable,
+  });
+  useEffect(() => {
+    if (!quickCollabAvailable && quickCollabModalOpen) {
+      setQuickCollabModalOpen(false);
+    }
+  }, [quickCollabAvailable, quickCollabModalOpen]);
   const currentUploadChoiceScope: UploadScope = {
     userId: currentRelayUserId,
     serverId: serverId ?? null,
@@ -10050,7 +10073,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (!isShellLike) {
       Object.assign(extra, buildMachineSendExtra(composerBody, machineAll, liveSelectedTargetMachine));
       Object.assign(extra, buildServerSendExtra(composerBody, collabServers));
-      Object.assign(extra, buildQuickCollabSendExtra(composerBody, quickCollab.agents));
+      if (quickCollabAvailable) Object.assign(extra, buildQuickCollabSendExtra(composerBody, quickCollab.agents));
     }
     return {
       text,
@@ -10096,7 +10119,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (!isShellLike) {
       Object.assign(extra, buildMachineSendExtra(cleanText, machineAll, liveSelectedTargetMachine));
       Object.assign(extra, buildServerSendExtra(cleanText, collabServers));
-      Object.assign(extra, buildQuickCollabSendExtra(cleanText, quickCollab.agents));
+      if (quickCollabAvailable) Object.assign(extra, buildQuickCollabSendExtra(cleanText, quickCollab.agents));
     }
     return { text: cleanText, extra };
   }, [activeSession, aliasAll, aliasError, aliasLoaded, collabServers, isShellLike, liveSelectedTargetMachine, machineAll, quickCollab.agents, applySavedP2pConfigSelection, i18n?.language, p2pExcludeSameType, p2pMode, p2pSavedConfig, refetchAliases, sessions, showSendWarning, subSessions, t]);
@@ -11108,7 +11131,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     // Leading `@alias` / canonical `@(server/session)-(alias)` group send:
     // dispatches directly via POST /api/quick-collab/send?serverId=... without waking current window AI.
     if (
-      !isShellLike
+      quickCollabAvailable
       && !editingQueuedMessageId
       && !pendingDelegateTarget
       && serverId
@@ -11125,31 +11148,52 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         }));
         const parsedLead = parseLeadingQuickCollabMentions(rawBody, parsedMembers);
         if (parsedLead.targets.length > 0 && parsedLead.body.length > 0) {
-          if (quickCollabSendingRef.current) return;
+          if (
+            attachments.length > 0
+            || uploading
+            || (quotes?.length ?? 0) > 0
+            || Boolean(taskQuote)
+            || mountedSkills.length > 0
+          ) {
+            showSendWarning(t('quick_collab.error_unsupported_attachments'));
+            return;
+          }
+          const sentWindowKey = liveQuickCollabWindowKeyRef.current;
+          if (!sentWindowKey || quickCollabInFlightKeysRef.current.has(sentWindowKey)) return;
           if (parsedLead.targets.length > QUICK_COLLAB_LIMITS.MAX_TARGETS_PER_SEND) {
             showSendWarning(t('quick_collab.error_too_many_targets', { max: QUICK_COLLAB_LIMITS.MAX_TARGETS_PER_SEND }));
             return;
           }
-          quickCollabSendingRef.current = true;
+          quickCollabInFlightKeysRef.current.add(sentWindowKey);
           const hostServerId = serverId;
           const hostSessionKey = activeSession.name;
-          void sendQuickCollabMessage({
-            hostServerId,
-            hostSessionKey,
-            body: parsedLead.body,
-            displayText: parsedLead.displayText,
-            targets: parsedLead.targets.map((tgt) => ({
-              serverId: tgt.serverId,
-              sessionKey: tgt.sessionKey,
-              alias: tgt.effectiveAlias,
-            })),
-          }).then((res) => {
-            if (divRef.current) writeComposerManualText(divRef.current, '');
-            lastComposerSelectionRef.current = null;
-            hasTextRef.current = false;
-            setHasText(false);
-            publishComposerText('');
-            if (draftKey) safeSessionStorageRemoveItem(draftKey);
+          const sentDraftKey = draftKey;
+          const sentRawBody = rawBody;
+          void sendQuickCollabMessage(
+            {
+              hostServerId,
+              hostSessionKey,
+              body: parsedLead.body,
+              displayText: parsedLead.displayText,
+              targets: parsedLead.targets.map((tgt) => ({
+                serverId: tgt.serverId,
+                sessionKey: tgt.sessionKey,
+                alias: tgt.effectiveAlias,
+              })),
+            },
+            { relayOrigin: quickCollabExternalRelayOrigin },
+          ).then((res) => {
+            const sameWindow = liveQuickCollabWindowKeyRef.current === sentWindowKey;
+            const currentBody = divRef.current ? readComposerElementText(divRef.current).trim() : '';
+            if (sameWindow && liveDraftKeyRef.current === sentDraftKey && currentBody === sentRawBody) {
+              if (divRef.current) writeComposerManualText(divRef.current, '');
+              lastComposerSelectionRef.current = null;
+              hasTextRef.current = false;
+              setHasText(false);
+              publishComposerText('');
+              if (sentDraftKey) safeSessionStorageRemoveItem(sentDraftKey);
+            }
+            if (!sameWindow) return;
             clearSendWarning();
             const failed = res.results.filter((r) => r.status === QUICK_COLLAB_SEND_STATUS.FAILED);
             const queued = res.results.filter((r) => r.status === QUICK_COLLAB_SEND_STATUS.QUEUED);
@@ -11159,9 +11203,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               onSuccessToast?.(t('quick_collab.send_queued', { count: queued.length }));
             }
           }).catch((err) => {
-            showSendWarning(err instanceof Error ? err.message : t('quick_collab.error_generic'));
+            if (liveQuickCollabWindowKeyRef.current === sentWindowKey) {
+              showSendWarning(err instanceof Error ? err.message : t('quick_collab.error_generic'));
+            }
           }).finally(() => {
-            quickCollabSendingRef.current = false;
+            quickCollabInFlightKeysRef.current.delete(sentWindowKey);
           });
           return;
         }
@@ -11179,7 +11225,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         focusComposerForTyping({ moveCursorToEnd: true });
       }
     }
-  }, [activeSession?.name, buildSendPayload, clearSendWarning, draftKey, editingQueuedMessageId, focusComposerForTyping, isShellLike, onSuccessToast, pendingDelegateTarget, publishComposerText, quickCollab.agents, requestSend, serverId, showSendWarning, t]);
+  }, [activeSession?.name, attachments.length, buildSendPayload, clearSendWarning, draftKey, editingQueuedMessageId, focusComposerForTyping, mountedSkills.length, onSuccessToast, pendingDelegateTarget, publishComposerText, quickCollab.agents, quickCollabAvailable, quickCollabExternalRelayOrigin, quotes?.length, requestSend, serverId, showSendWarning, t, taskQuote, uploading]);
 
   const handleQuickAgentDelegationDispatch = useCallback((input: {
     sessionName: string;
@@ -13841,7 +13887,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         || e.key === 'ArrowUp'
         || e.key === 'ArrowDown'
         || e.key === 'Escape'
-        || (atPickerStageRef.current === 'choose' && (e.key === 'ArrowLeft' || e.key === 'ArrowRight'))
+        || (quickCollabAvailable && atPickerStageRef.current === 'choose' && (e.key === 'ArrowLeft' || e.key === 'ArrowRight'))
       )
     ) {
       e.preventDefault();
@@ -18830,8 +18876,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               atJustClosedRef.current = true;
               setTimeout(() => { atJustClosedRef.current = false; atSelectionLockRef.current = false; }, 150);
             }}
+            showQuickCollabStrip={quickCollabAvailable}
             quickCollabAgents={quickCollab.agents}
-            onSelectQuickCollabAgent={(agent) => {
+            onSelectQuickCollabAgent={quickCollabAvailable ? (agent) => {
               const savedButtonSelection = consumeButtonPickerSelection('at');
               const activeTrigger = consumeActiveButtonTrigger('at');
               const recordedRange = consumeInlineTriggerRange('at', ['at']);
@@ -18851,12 +18898,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               setAtPickerStage('choose');
               atJustClosedRef.current = true;
               setTimeout(() => { atJustClosedRef.current = false; atSelectionLockRef.current = false; }, 150);
-            }}
-            onOpenQuickCollabManager={() => {
+            } : undefined}
+            onOpenQuickCollabManager={quickCollabAvailable ? () => {
               setAtPickerOpen(false);
               setAtPickerStage('choose');
               setQuickCollabModalOpen(true);
-            }}
+            } : undefined}
             serverId={serverId}
             p2pConfig={p2pSavedConfig}
             onClose={() => { clearButtonPickerSelection('at'); setAtPickerOpen(false); setAtPickerStage('choose'); }}
@@ -19513,7 +19560,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                     const targetServerId = clickedChip.getAttribute('data-quick-collab-server-id') ?? '';
                     const targetSessionKey = clickedChip.getAttribute('data-quick-collab-session-key') ?? '';
                     if (targetServerId && targetSessionKey) {
-                      onCollabJump({ serverId: targetServerId, sessionName: targetSessionKey });
+                      onCollabJump({ serverId: targetServerId, sessionName: targetSessionKey, requireOnline: true });
                       return;
                     }
                   }
@@ -20110,7 +20157,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                   </svg>
                 </button>
               )}
-              {!isShellLike && (
+              {quickCollabAvailable && (
                 <button
                   type="button"
                   class={`controls-composer-quick-trigger quick-collab-badge-btn${quickCollabModalOpen ? ' is-active' : ''}`}
@@ -20273,7 +20320,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             )}
             {!isMobileLayout && (
               <>
-                {!isShellLike && activeSession && (
+                {quickCollabAvailable && (
                   <button
                     type="button"
                     class={`btn btn-voice quick-collab-badge-btn${quickCollabModalOpen ? ' is-active' : ''}`}
@@ -20951,11 +20998,13 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         } : null}
       />
     )}
-    {quickCollabModalOpen && serverId && activeSession && (
+    {quickCollabAvailable && quickCollabModalOpen && serverId && activeSession && (
       <QuickCollabAgentsModal
         open={quickCollabModalOpen}
         hostServerId={serverId}
         hostSessionKey={activeSession.name}
+        accountScope={currentRelayUserId}
+        relayOrigin={quickCollabExternalRelayOrigin}
         agents={quickCollab.agents}
         loading={quickCollab.loading}
         onClose={() => setQuickCollabModalOpen(false)}

@@ -149,6 +149,7 @@ describe('Quick-Collab Phase 2', () => {
     expect(onCollabJump).toHaveBeenCalledWith({
       serverId: 'srv-remote',
       sessionName: 'deck_sub_xyz99',
+      requireOnline: true,
     });
   });
 

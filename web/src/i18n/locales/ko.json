@@ -7388,6 +7388,7 @@
     "send_queued": "오프라인 에이전트 {{count}}개에 대기열로 추가되었습니다.",
     "send_partial_failed": "에이전트 {{count}}개 전송에 실패했습니다.",
     "error_too_many_targets": "메시지당 최대 {{max}}개의 에이전트만 @ 할 수 있습니다.",
+    "error_unsupported_attachments": "빠른 협업 그룹 전송은 아직 첨부 파일, 인용, 마운트된 스킬을 지원하지 않습니다.",
     "error_generic": "빠른 협업 요청에 실패했습니다."
   }
 }

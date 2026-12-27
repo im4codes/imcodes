@@ -28,6 +28,8 @@ export interface QuickCollabAgentsModalProps {
   open: boolean;
   hostServerId: string;
   hostSessionKey: string;
+  accountScope?: string | null;
+  relayOrigin?: string | null;
   agents: QuickCollabAgentDto[];
   loading?: boolean;
   onClose: () => void;
@@ -61,6 +63,8 @@ export function QuickCollabAgentsModal({
   open,
   hostServerId,
   hostSessionKey,
+  accountScope = null,
+  relayOrigin = null,
   agents,
   loading = false,
   onClose,
@@ -90,24 +94,39 @@ export function QuickCollabAgentsModal({
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  const scopeKey = `${relayOrigin ?? ''}\0${accountScope ?? ''}\0${hostServerId}\0${hostSessionKey}`;
+  const scopeKeyRef = useRef(scopeKey);
+  scopeKeyRef.current = scopeKey;
+  const candSeqRef = useRef(0);
+
   const loadCandidates = useCallback(async (opts?: { silent?: boolean }) => {
     if (!hostServerId || !hostSessionKey) return;
+    const reqScope = scopeKey;
+    const seq = ++candSeqRef.current;
     if (!opts?.silent) setCandLoading(true);
     setErrorMsg(null);
     try {
-      const data = await listQuickCollabCandidates(hostServerId, hostSessionKey);
-      setCandidates(data);
+      const data = await listQuickCollabCandidates(hostServerId, hostSessionKey, { relayOrigin });
+      if (candSeqRef.current === seq && scopeKeyRef.current === reqScope) {
+        setCandidates(data);
+      }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : tRef.current('quick_collab.error_generic'));
+      if (candSeqRef.current === seq && scopeKeyRef.current === reqScope) {
+        setErrorMsg(err instanceof Error ? err.message : tRef.current('quick_collab.error_generic'));
+      }
     } finally {
-      if (!opts?.silent) setCandLoading(false);
+      if (!opts?.silent && candSeqRef.current === seq && scopeKeyRef.current === reqScope) {
+        setCandLoading(false);
+      }
     }
-  }, [hostServerId, hostSessionKey]);
+  }, [hostServerId, hostSessionKey, relayOrigin, scopeKey]);
 
   useEffect(() => {
     if (!open) return;
     setSearch('');
     setEditingId(null);
+    setAliasDraft({});
+    setCandidates({ currentSubs: [], sameServer: [], remoteServers: [] });
     setErrorMsg(null);
     void loadCandidates();
     void onRefreshAgentsRef.current?.();
@@ -386,7 +405,7 @@ export function QuickCollabAgentsModal({
                               class="quick-collab-pinned-jump"
                               title={t('quick_collab.jump_title', { target: a.effectiveAlias })}
                               onClick={() => {
-                                onJump?.({ serverId: a.targetServerId, sessionName: a.targetSessionKey });
+                                onJump?.({ serverId: a.targetServerId, sessionName: a.targetSessionKey, serverName: a.serverName, requireOnline: true });
                                 onClose();
                               }}
                             >

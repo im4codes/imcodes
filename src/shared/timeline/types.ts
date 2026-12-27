@@ -141,6 +141,8 @@ export const TIMELINE_CHAT_RENDERABLE_TYPES: readonly string[] = [
   'terminal.snapshot',
   TIMELINE_EVENT_FILE_CHANGE,
   TASK_PAIR_TIMELINE_EVENT,
+  QUICK_COLLAB_TIMELINE_EVENTS.OUTBOUND,
+  QUICK_COLLAB_TIMELINE_EVENTS.REPLY,
   'ask.question',
 ];
 
@@ -275,6 +277,8 @@ export const TIMELINE_HISTORY_CONTENT_TYPES = [
   // the assignment's live status instead of the status frozen at send time.
   SUPERVISION_ASSIGNMENT_STATUS_TIMELINE_EVENT,
   TASK_PAIR_TIMELINE_EVENT,
+  QUICK_COLLAB_TIMELINE_EVENTS.OUTBOUND,
+  QUICK_COLLAB_TIMELINE_EVENTS.REPLY,
   'memory.compression',
 ] as const satisfies readonly TimelineEventType[];
 
