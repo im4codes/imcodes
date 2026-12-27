@@ -978,4 +978,59 @@ describe('usePref', () => {
 
     view.unmount();
   });
+
+  it('reconciles a newer failed save when an older overlapping save succeeds afterward', async () => {
+    const drain = async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    };
+    function MixedRollbackProbe({ prefKey }: { prefKey: string }) {
+      const a = usePref<string>(prefKey, { parse: parseString });
+      const b = usePref<string>(prefKey, { parse: parseString });
+      return (
+        <div>
+          <div data-testid="mix-a">{String(a.value ?? '')}</div>
+          <div data-testid="mix-b">{String(b.value ?? '')}</div>
+          <button
+            data-testid="mix-save-a"
+            onClick={() => { void a.save('confirmed-a', { rollbackOnError: true }).catch(() => undefined); }}
+          >a</button>
+          <button
+            data-testid="mix-save-b"
+            onClick={() => { void b.save('failed-b', { rollbackOnError: true }).catch(() => undefined); }}
+          >b</button>
+        </div>
+      );
+    }
+
+    getUserPrefMock.mockResolvedValue('initial');
+    const saveA = deferred<void>();
+    const saveB = deferred<void>();
+    saveUserPrefMock.mockReturnValueOnce(saveA.promise).mockReturnValueOnce(saveB.promise);
+
+    const view = render(<MixedRollbackProbe prefKey="mixed-rollback-key" />);
+    await waitFor(() => expect(screen.getByTestId('mix-a').textContent).toBe('initial'));
+
+    fireEvent.click(screen.getByTestId('mix-save-a'));
+    await waitFor(() => expect(screen.getByTestId('mix-b').textContent).toBe('confirmed-a'));
+
+    fireEvent.click(screen.getByTestId('mix-save-b'));
+    await waitFor(() => expect(screen.getByTestId('mix-a').textContent).toBe('failed-b'));
+
+    // Newer B fails first, then older A succeeds -> both consumers MUST converge to 'confirmed-a'
+    await act(async () => {
+      saveB.reject(new Error('b_failed'));
+      await drain();
+    });
+    expect(screen.getByTestId('mix-a').textContent).toBe('failed-b');
+
+    await act(async () => {
+      saveA.resolve();
+      await drain();
+    });
+    await waitFor(() => expect(screen.getByTestId('mix-a').textContent).toBe('confirmed-a'));
+    expect(screen.getByTestId('mix-b').textContent).toBe('confirmed-a');
+
+    view.unmount();
+  });
 });

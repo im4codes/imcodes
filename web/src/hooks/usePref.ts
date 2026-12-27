@@ -543,25 +543,28 @@ export function usePref<T = unknown>(key: string | null, opts?: UsePrefOptions<T
     entry.hasLocalPrimaryWrite = true;
     clearPrefRetryState(entry);
     entry.resource.mutate(raw);
+    const settleRollbackSave = () => {
+      entry.pendingRollbackSaves = Math.max(0, entry.pendingRollbackSaves - 1);
+      if (
+        entry.pendingRollbackSaves === 0
+        && entry.hasConfirmedValue
+        && entry.lastConfirmedWriteVersion < entry.authoritativeWriteVersion
+      ) {
+        entry.primaryAuthoritative = entry.confirmedPrimaryAuthoritative;
+        entry.hasLocalPrimaryWrite = entry.confirmedHasLocalPrimaryWrite;
+        entry.resource.mutate(entry.confirmedValue);
+      }
+    };
     try {
       await saveUserPref(key, raw);
       if (prefEntries.get(key) === entry && entry.disposeGeneration === startDisposeGen) {
-        if (trackRollback) {
-          entry.pendingRollbackSaves = Math.max(0, entry.pendingRollbackSaves - 1);
-        }
         recordConfirmedValue(entry, raw, saveWriteVersion);
+        if (trackRollback) settleRollbackSave();
       }
     } catch (error) {
       if (prefEntries.get(key) === entry && entry.disposeGeneration === startDisposeGen) {
         if (trackRollback) {
-          entry.pendingRollbackSaves = Math.max(0, entry.pendingRollbackSaves - 1);
-          if (entry.pendingRollbackSaves === 0
-            && entry.hasConfirmedValue
-            && entry.lastConfirmedWriteVersion < entry.authoritativeWriteVersion) {
-            entry.primaryAuthoritative = entry.confirmedPrimaryAuthoritative;
-            entry.hasLocalPrimaryWrite = entry.confirmedHasLocalPrimaryWrite;
-            entry.resource.mutate(entry.confirmedValue);
-          }
+          settleRollbackSave();
         } else {
           entry.primaryAuthoritative = previousPrimaryAuthoritative;
           entry.hasLocalPrimaryWrite = previousHasLocalPrimaryWrite;

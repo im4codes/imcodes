@@ -8364,11 +8364,10 @@ export async function runComputerUseTool(request: ComputerUseRequest, runContext
         let effectiveArgsJson = argsJson;
         const isStandaloneUiTreeRead = request.tool === COMPUTER_USE_ACCESSIBILITY_TREE_TOOL || request.tool === 'get_app_state';
         if (isStandaloneUiTreeRead && !explicitUiTreeApp && uiTreeBlocklist.length > 0) {
-          const probed = await probeForegroundAppForBlocklist(deadlineMs, signal);
-          const blocked = matchBlockedUiTreeApp(probed, uiTreeBlocklist);
-          if (blocked) return uiTreeBlockedResult(request, started, blocked);
-          if (probed[0]) {
-            effectiveArgsObject = { ...argsObject, app: probed[0] };
+          const initTarget = await resolveUiTreeScanTarget([], uiTreeBlocklist, deadlineMs, signal);
+          if (initTarget.blocked) return uiTreeBlockedResult(request, started, initTarget.blocked);
+          if (initTarget.resolvedApp) {
+            effectiveArgsObject = { ...argsObject, app: initTarget.resolvedApp };
             effectiveArgsJson = JSON.stringify(effectiveArgsObject);
           }
         }
@@ -8385,21 +8384,28 @@ export async function runComputerUseTool(request: ComputerUseRequest, runContext
           if (signal?.aborted) throw mcpErr;
           const remFallback = deadlineMs - Date.now();
           if (remFallback <= 0) throw mcpErr;
-          if (isStandaloneUiTreeRead && !optionalStringArg(effectiveArgsObject, 'app') && uiTreeBlocklist.length > 0) {
-            const retryProbed = await probeForegroundAppForBlocklist(deadlineMs, signal);
-            const retryBlocked = matchBlockedUiTreeApp(retryProbed, uiTreeBlocklist);
-            if (retryBlocked) return uiTreeBlockedResult(request, started, retryBlocked);
-            if (retryProbed[0]) {
-              effectiveArgsObject = { ...effectiveArgsObject, app: retryProbed[0] };
+          let cliSkipPreload = false;
+          if (isStandaloneUiTreeRead) {
+            const retryTarget = await resolveUiTreeScanTarget(
+              [optionalStringArg(effectiveArgsObject, 'app')],
+              uiTreeBlocklist,
+              deadlineMs,
+              signal,
+            );
+            if (retryTarget.blocked) return uiTreeBlockedResult(request, started, retryTarget.blocked);
+            if (!optionalStringArg(effectiveArgsObject, 'app') && retryTarget.resolvedApp) {
+              effectiveArgsObject = { ...effectiveArgsObject, app: retryTarget.resolvedApp };
               effectiveArgsJson = JSON.stringify(effectiveArgsObject);
             }
+          } else if (isActionTool(request.tool)) {
+            const cliTarget = await resolveUiTreeScanTarget(
+              [optionalStringArg(effectiveArgsObject, 'app')],
+              uiTreeBlocklist,
+              deadlineMs,
+              signal,
+            );
+            cliSkipPreload = Boolean(cliTarget.blocked);
           }
-          const cliSkipPreload = Boolean(await checkUiTreeScanBlocked(
-            [optionalStringArg(effectiveArgsObject, 'app')],
-            uiTreeBlocklist,
-            deadlineMs,
-            signal,
-          ));
           const bin = await resolveOpenComputerUseBinary();
           throwIfSignalAborted(signal);
           const proc = await execFileBounded(

@@ -1,3 +1,4 @@
+import { useSyncExternalStore } from 'preact/compat';
 import { useMemo, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import {
@@ -12,6 +13,38 @@ import {
 } from '@shared/computer-use.js';
 import { usePref } from '../hooks/usePref.js';
 import { isImeComposingKeyEvent } from '../ime-keyboard.js';
+import { registerAuthScopedCleanup } from '../stores/auth-scope.js';
+
+let sharedSavingCount = 0;
+let sharedSaveEpoch = 0;
+const sharedSavingListeners = new Set<() => void>();
+let sharedSavingCleanupRegistered = false;
+
+function notifySharedSaving(): void {
+  for (const listener of sharedSavingListeners) listener();
+}
+
+function ensureSharedSavingCleanup(): void {
+  if (sharedSavingCleanupRegistered) return;
+  sharedSavingCleanupRegistered = true;
+  registerAuthScopedCleanup(() => {
+    sharedSaveEpoch += 1;
+    if (sharedSavingCount !== 0) {
+      sharedSavingCount = 0;
+      notifySharedSaving();
+    }
+  });
+}
+
+function subscribeSharedSaving(listener: () => void): () => void {
+  ensureSharedSavingCleanup();
+  sharedSavingListeners.add(listener);
+  return () => { sharedSavingListeners.delete(listener); };
+}
+
+function getSharedSaving(): boolean {
+  return sharedSavingCount > 0;
+}
 
 export interface UiTreeBlocklistSectionProps {
   compact?: boolean;
@@ -22,7 +55,7 @@ export function UiTreeBlocklistSection({ compact = false }: UiTreeBlocklistSecti
   const pref = usePref<UiTreeBlocklistPrefPayload>(COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY);
   const [input, setInput] = useState('');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [saving, setSaving] = useState(false);
+  const saving = useSyncExternalStore(subscribeSharedSaving, getSharedSaving);
 
   const apps = useMemo(
     () => parseStoredUiTreeBlocklistPref(pref.rawValue),
@@ -39,17 +72,25 @@ export function UiTreeBlocklistSection({ compact = false }: UiTreeBlocklistSecti
   );
 
   const persistApps = async (nextApps: readonly string[]): Promise<boolean> => {
-    if (!pref.loaded || pref.error) return false;
-    setSaving(true);
+    if (!pref.loaded || pref.error || sharedSavingCount > 0) return false;
+    ensureSharedSavingCleanup();
+    const saveEpoch = sharedSaveEpoch;
+    sharedSavingCount += 1;
+    notifySharedSaving();
     setErrorMsg(null);
     try {
       await pref.save(serializeUiTreeBlocklistPref(nextApps), { rollbackOnError: true });
       return true;
     } catch {
-      setErrorMsg(t('settings.ui_tree_blocklist.error_save_failed'));
+      if (sharedSaveEpoch === saveEpoch) {
+        setErrorMsg(t('settings.ui_tree_blocklist.error_save_failed'));
+      }
       return false;
     } finally {
-      setSaving(false);
+      if (sharedSaveEpoch === saveEpoch) {
+        sharedSavingCount = Math.max(0, sharedSavingCount - 1);
+        notifySharedSaving();
+      }
     }
   };
 

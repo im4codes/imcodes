@@ -195,4 +195,46 @@ describe('UiTreeBlocklistSection', () => {
     });
     expect(input.value).toBe('');
   });
+
+  it('shares in-flight saving state across SettingsPage and ControlledNodesPanel mounts', async () => {
+    let resolveSave!: () => void;
+    prefState.rawValue = { version: 1, apps: ['WeChat'] };
+    prefState.save.mockImplementationOnce((val: unknown) => new Promise<void>((resolve) => {
+      resolveSave = () => {
+        prefState.rawValue = val;
+        resolve();
+      };
+    }));
+
+    const view = render(
+      <div>
+        <div data-testid="mount-a"><UiTreeBlocklistSection /></div>
+        <div data-testid="mount-b"><UiTreeBlocklistSection compact /></div>
+      </div>,
+    );
+
+    const inputA = view.getByTestId('mount-a').querySelector('[data-testid="ui-tree-blocklist-input"]') as HTMLInputElement;
+    const addA = view.getByTestId('mount-a').querySelector('[data-testid="ui-tree-blocklist-add"]') as HTMLButtonElement;
+    const addB = view.getByTestId('mount-b').querySelector('[data-testid="ui-tree-blocklist-add"]') as HTMLButtonElement;
+    const removeB = view.getByTestId('mount-b').querySelector('[data-testid="ui-tree-blocklist-remove-WeChat"]') as HTMLButtonElement;
+    const resetB = view.getByTestId('mount-b').querySelector('[data-testid="ui-tree-blocklist-reset"]') as HTMLButtonElement;
+
+    fireEvent.input(inputA, { target: { value: 'Slack' } });
+    fireEvent.click(addA);
+
+    await waitFor(() => {
+      expect(prefState.save).toHaveBeenCalledTimes(1);
+      expect(addB.disabled).toBe(true);
+      expect(removeB.disabled).toBe(true);
+      expect(resetB.disabled).toBe(true);
+    });
+
+    fireEvent.click(removeB);
+    expect(prefState.save).toHaveBeenCalledTimes(1);
+
+    resolveSave();
+    await waitFor(() => {
+      expect(addB.disabled).toBe(false);
+    });
+  });
 });

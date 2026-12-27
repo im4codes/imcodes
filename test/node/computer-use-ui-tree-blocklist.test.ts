@@ -428,4 +428,33 @@ describe('daemon UI-tree blocklist resolver & runner interception', () => {
     // The actual get_app_state call MUST bind the checked target ('Safari'), never leave app undefined
     expect(stateArgsSeen[0]?.app).toBe('Safari');
   });
+
+  it('blocks unbound CLI fallback UI-tree read when foreground probe recovers with WeChat after MCP transport failure', async () => {
+    const prevExe = process.env.IMCODES_COMPUTER_USE_EXE;
+    process.env.IMCODES_COMPUTER_USE_EXE = '/nonexistent/should-never-spawn-ocu';
+    try {
+      let probeCalls = 0;
+      setForegroundAppProbeForTest(() => {
+        probeCalls += 1;
+        // First probe under lock temporarily misses foreground; CLI retry probe catches WeChat
+        return probeCalls === 1 ? [] : ['WeChat'];
+      });
+      setOcuMcpCallHookForTest(async () => {
+        throw new Error('mcp_transport_down');
+      });
+
+      const res = await runComputerUseTool({
+        correlationId: 'test-cli-retry-blocked',
+        tool: 'get_app_state',
+        arguments: {},
+      });
+      expect(res.ok).toBe(false);
+      expect(res.error).toBe('ui_tree_app_blocked:WeChat');
+      // Only 2 probes (initial + CLI retry), never a 3rd unguarded skipAppStatePreload probe
+      expect(probeCalls).toBe(2);
+    } finally {
+      if (prevExe === undefined) delete process.env.IMCODES_COMPUTER_USE_EXE;
+      else process.env.IMCODES_COMPUTER_USE_EXE = prevExe;
+    }
+  });
 });
