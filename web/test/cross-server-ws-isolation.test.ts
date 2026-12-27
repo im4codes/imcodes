@@ -499,11 +499,15 @@ describe('Cross-server & cross-relay WS target isolation', () => {
 
     const boundRenderWsRange = findRange(
       'boundRenderWs',
-      'const renderScope = resolveBoundWsTargetScope({',
+      'const renderTarget: ActiveBoundTargetSnapshot = {',
       'const boundRenderConnected =',
     );
     expect(source.slice(...boundRenderWsRange)).toContain('resolveBoundWsTargetScope(');
     expect(source.slice(...boundRenderWsRange)).toContain('getBoundWsForTarget(');
+
+    // No split selectedServerAccountUserIdRef allowed — target identity must stay in one atomic activeBoundTargetRef
+    expect(source).not.toMatch(/\bselectedServerAccountUserIdRef\b/);
+    expect(source).toContain('syncActiveBoundTargetSnapshot(');
 
     // Key imperative & effect callers must bind through getCurrentBoundWs / boundRenderWs
     const requireSnippet = (label: string, startAnchor: string, endAnchor: string, expectedSnippet: string) => {
@@ -511,13 +515,16 @@ describe('Cross-server & cross-relay WS target isolation', () => {
       expect(source.slice(start, end), `${label} must use ${expectedSnippet}`).toContain(expectedSnippet);
     };
 
+    requireSnippet('handleOpenRemoteDesktopRef', 'const handleOpenRemoteDesktopRef = useStableCallback(', 'const handleOpenEnterpriseRemoteDesktop =', 'getCurrentBoundWsRef.current(resolvedServerId, liveTarget)');
     requireSnippet('weeklyQuotaOptIn', 'const weeklyQuotaOptIn = usePref', '}, [boundRenderWs, connected, weeklyQuotaOptIn', 'boundRenderWs.setClaudeWeeklyQuotaOptIn(');
     requireSnippet('agyBankedResetsOptIn', 'const agyBankedResetsOptIn = usePref', '}, [boundRenderWs, connected, daemonOnline, agyBankedResetsOptIn', 'boundRenderWs.setAgyBankedResetsOptIn?.(');
     requireSnippet('cancelPendingQuestion', 'const cancelPendingQuestion = useStableCallback(', 'const submitAskQuestionAnswer =', 'getCurrentBoundWs(options?.guardServerId)?.sendAskCancel(');
     requireSnippet('applyRemoteOpen', 'const applyRemoteOpen = (req: DeliverableOpenRemoteRequest) => {', 'const isPendingOpenReady =', 'getCurrentBoundWs(req.serverId)');
     requireSnippet('isPendingOpenReady', 'const isPendingOpenReady = (req: DeliverableOpenRemoteRequest): boolean => {', 'const handleOpenRemote =', 'getCurrentBoundWs(req.serverId)');
-    requireSnippet('scheduleResubscribe', 'function scheduleResubscribe(', 'resubscribeTimersRef.current.add(timer);', 'getCurrentBoundWs(targetServerId)');
-    requireSnippet('dispatchGlobalVoiceTextToActiveSession', 'dispatchGlobalVoiceTextToActiveSession({', 'if (req?.requestId)', 'ws: getCurrentBoundWs(targetServerId)');
+    requireSnippet('scheduleResubscribe', 'function scheduleResubscribe(', 'resubscribeTimersRef.current.add(timer);', 'getCurrentBoundWs(target.serverId, target)');
+    requireSnippet('dispatchGlobalVoiceTextToActiveSession', 'dispatchGlobalVoiceTextToActiveSession({', 'if (req?.requestId)', 'ws: getCurrentBoundWs(liveTarget.serverId, liveTarget)');
     requireSnippet('askAnswerFailure', 'failure={askAnswerFailure}', 'recordSubmittedQuestionAnswer(', 'getCurrentBoundWs(targetServerId)');
+    requireSnippet('global-keydown-listener', 'if (isImeComposingKeyEvent(e)) return;', 'document.addEventListener(\'keydown\', handler);', 'isSameBoundTargetSnapshot(activeBoundTargetRef.current, boundTarget)');
+    requireSnippet('global-paste-listener', 'const handler = (e: ClipboardEvent) => {', 'document.addEventListener(\'paste\', handler);', 'isSameBoundTargetSnapshot(activeBoundTargetRef.current, boundTarget)');
   });
 });

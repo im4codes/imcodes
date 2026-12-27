@@ -73,6 +73,7 @@ const {
     targetsServer: (id: string) => boolean;
     askAnswer: ReturnType<typeof vi.fn>;
     sendAskCancel: ReturnType<typeof vi.fn>;
+    sendInput: ReturnType<typeof vi.fn>;
     fsReadFile: ReturnType<typeof vi.fn>;
     setClaudeWeeklyQuotaOptIn: ReturnType<typeof vi.fn>;
     setAgyBankedResetsOptIn: ReturnType<typeof vi.fn>;
@@ -267,6 +268,7 @@ vi.mock('../src/ws-client.js', () => ({
     targetsServer = (id: string) => id === this.serverId;
     askAnswer = vi.fn(() => ({ ok: true, commandId: `cmd-${this.serverId}` }));
     sendAskCancel = vi.fn();
+    sendInput = vi.fn();
     fsReadFile = vi.fn(() => `req-fs-${this.serverId}`);
     setPendingAskAnswerEventId = vi.fn();
     sendResize = vi.fn();
@@ -9012,6 +9014,369 @@ describe('App Workspace Aggregate integration', () => {
       } else {
         (globalThis as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__ = prevPcApp;
       }
+    }
+  }, 25_000);
+
+  it('keeps companion <-> owned pre-warmed WS pool lookup atomic across hot switches (Round 1 REWORK P0 #1)', async () => {
+    const now = Date.now();
+    const { CLAUDE_WEEKLY_QUOTA_PREF_KEY } = await import('@shared/claude-quota.js');
+    const { requestDeliverableOpenRemote, clearPendingDeliverableOpenRemote } = await import('../src/deliverable-navigation.js');
+    serverPrefs.set(CLAUDE_WEEKLY_QUOTA_PREF_KEY, 'true');
+    useRealUsePref.enabled = true;
+
+    srv1SessionsState.splice(0, srv1SessionsState.length, {
+      name: 'deck_owned_brain',
+      project_name: 'owned',
+      role: 'brain',
+      agent_type: 'codex-sdk',
+      runtime_type: 'transport',
+      state: 'idle',
+      label: 'Owned',
+    });
+    const compSessions = [{
+      name: 'deck_comp_brain',
+      project_name: 'comp',
+      role: 'brain',
+      agent_type: 'codex-sdk',
+      runtime_type: 'transport',
+      state: 'idle',
+      label: 'Comp',
+    }];
+    writeCachedServerSessions('srv-1', [{
+      name: 'deck_owned_brain',
+      project: 'owned',
+      role: 'brain',
+      agentType: 'codex-sdk',
+      runtimeType: 'transport',
+      state: 'idle',
+      label: 'Owned',
+    }]);
+    writeCachedServerSessions('srv-comp', [{
+      name: 'deck_comp_brain',
+      project: 'comp',
+      role: 'brain',
+      agentType: 'codex-sdk',
+      runtimeType: 'transport',
+      state: 'idle',
+      label: 'Comp',
+    }]);
+    serverPrefs.set(WORKSPACE_AGGREGATE_PREF_KEY, JSON.stringify({
+      v: {
+        version: 1,
+        items: [
+          { serverId: 'srv-1', sessionName: 'deck_owned_brain', serverName: 'k1-srv', project: 'owned', label: 'Owned', agentType: 'codex-sdk', addedAt: 1 },
+          { serverId: 'srv-comp', sessionName: 'deck_comp_brain', serverName: 'comp-srv', project: 'comp', label: 'Comp', agentType: 'codex-sdk', addedAt: 2 },
+        ],
+        lastTarget: { serverId: 'srv-1', sessionName: 'deck_owned_brain' },
+      },
+      t: now,
+    }));
+
+    const baseFetch = fetchMock.getMockImplementation();
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const headers = new Headers(init?.headers);
+      const expectedUser = headers.get('X-IMCodes-Expected-User-Id');
+      if (url.endsWith('/api/auth/accounts')) {
+        return makeJsonResponse({
+          accounts: [],
+          companionAccounts: [{ userId: 'user-comp-2', username: 'companion', displayName: 'Companion', source: 'plugin' }],
+        });
+      }
+      if (url.endsWith('/api/auth/companion-tokens')) {
+        return makeJsonResponse({
+          tokens: {
+            'user-comp-2': {
+              userId: 'user-comp-2',
+              token: 'tok_comp_2',
+              expiresAt: now + 300_000,
+              source: 'plugin',
+            },
+          },
+        });
+      }
+      if (url.endsWith('/api/server') && expectedUser === 'user-comp-2') {
+        return makeJsonResponse({
+          servers: [{ id: 'srv-comp', name: 'comp-srv', status: 'online', lastHeartbeatAt: now, createdAt: now }],
+        });
+      }
+      if (url.includes('/api/server/srv-comp/sessions')) {
+        return makeJsonResponse({ sessions: compSessions });
+      }
+      if (url.includes('/api/server/srv-comp/sub-sessions')) {
+        return makeJsonResponse({ subSessions: [] });
+      }
+      return baseFetch ? baseFetch(input, init) : makeJsonResponse({});
+    });
+
+    try {
+      const { App } = await import('../src/app.js');
+      const view = render(<App />);
+
+      await waitFor(() => expect(screen.getByTestId('server-icon-workspace')).toBeTruthy());
+      fireEvent.click(screen.getByTestId('server-icon-workspace'));
+
+      await waitFor(() => {
+        expect(wsInstances.some((w) => w.serverId === 'srv-1' && !w.accountUserId)).toBe(true);
+        expect(view.container.querySelector('[data-testid="session-pane-deck_owned_brain"][data-server-id="srv-1"]')?.getAttribute('data-active')).toBe('true');
+      });
+      const wsOwned = wsInstances.find((w) => w.serverId === 'srv-1' && !w.accountUserId)!;
+      act(() => {
+        wsOwned.connected = true;
+        wsOwned.emitMessage({ type: 'session.event', event: 'connected', session: '', state: 'idle', reason: 'socket_open' });
+        wsOwned.emitMessage({ type: 'session_list', daemonVersion: '1.0.0', sessions: srv1SessionsState });
+      });
+      await waitFor(() => {
+        expect(wsOwned.setClaudeWeeklyQuotaOptIn).toHaveBeenCalledWith(true);
+        expect(activeAskDismissRef.current?.serverId).toBe('srv-1');
+      });
+      const staleOwnedDismiss = activeAskDismissRef.current!;
+
+      // Wait for companion server inventory AND pre-warmed tab, then switch owned -> companion
+      await waitFor(() => {
+        expect(screen.getByRole('button', { name: 'comp-srv' })).toBeTruthy();
+        expect(screen.getByTestId('workspace-tab-server-srv-comp::deck_comp_brain')).toBeTruthy();
+      });
+      wsOwned.setClaudeWeeklyQuotaOptIn.mockClear();
+      wsOwned.sendAskCancel.mockClear();
+      wsOwned.fsReadFile.mockClear();
+
+      fireEvent.click(screen.getByTestId('workspace-tab-server-srv-comp::deck_comp_brain').closest('[role="tab"]')!);
+      await waitFor(() => {
+        expect(wsInstances.some((w) => w.serverId === 'srv-comp' && w.accountUserId === 'user-comp-2')).toBe(true);
+        expect(view.container.querySelector('[data-testid="session-pane-deck_comp_brain"][data-server-id="srv-comp"]')?.getAttribute('data-active')).toBe('true');
+      });
+      const wsComp = wsInstances.find((w) => w.serverId === 'srv-comp' && w.accountUserId === 'user-comp-2')!;
+      act(() => {
+        wsComp.connected = true;
+        wsComp.emitMessage({ type: 'session.event', event: 'connected', session: '', state: 'idle', reason: 'socket_open' });
+        wsComp.emitMessage({ type: 'session_list', daemonVersion: '1.0.0', sessions: compSessions });
+      });
+      await waitFor(() => {
+        expect(wsComp.setClaudeWeeklyQuotaOptIn).toHaveBeenCalledWith(true);
+        expect(activeAskDismissRef.current?.serverId).toBe('srv-comp');
+      });
+
+      // Verify imperative calls resolve wsComp (never null and never wsOwned)
+      act(() => {
+        activeAskDismissRef.current!.dismissInline?.('deck_comp_brain', 'tu-comp', 'ev-comp');
+        staleOwnedDismiss.dismissInline?.('deck_owned_brain', 'tu-stale-owned', 'ev-stale-owned');
+        requestDeliverableOpenRemote({
+          serverId: 'srv-comp',
+          mode: 'download',
+          deliverable: {
+            id: 'deliv-comp',
+            serverId: 'srv-comp',
+            serverName: 'comp-srv',
+            sessionName: 'deck_comp_brain',
+            projectDir: '/tmp',
+            title: 'Comp Report',
+            kind: 'file',
+            createdAt: now,
+            items: [],
+          } as any,
+          item: {
+            id: 'item-comp',
+            kind: 'local_file',
+            label: 'comp.txt',
+            targetPath: '/tmp/comp.txt',
+          } as any,
+        });
+      });
+      await waitFor(() => {
+        expect(wsComp.sendAskCancel).toHaveBeenCalledWith('deck_comp_brain', { toolUseId: 'tu-comp', eventId: 'ev-comp' });
+        expect(wsComp.fsReadFile).toHaveBeenCalledWith('/tmp/comp.txt', 'deck_comp_brain', { chatFileReference: true });
+      });
+      expect(wsOwned.setClaudeWeeklyQuotaOptIn).not.toHaveBeenCalled();
+      expect(wsOwned.sendAskCancel).not.toHaveBeenCalled();
+      expect(wsOwned.fsReadFile).not.toHaveBeenCalled();
+      clearPendingDeliverableOpenRemote();
+
+      // Now hot-switch back companion -> owned (both pre-warmed in pool with different accountUserId!)
+      wsOwned.setClaudeWeeklyQuotaOptIn.mockClear();
+      wsOwned.sendAskCancel.mockClear();
+      wsOwned.fsReadFile.mockClear();
+      wsComp.setClaudeWeeklyQuotaOptIn.mockClear();
+      wsComp.sendAskCancel.mockClear();
+      wsComp.fsReadFile.mockClear();
+
+      fireEvent.click(screen.getByTestId('workspace-tab-server-srv-1::deck_owned_brain').closest('[role="tab"]')!);
+      await waitFor(() => {
+        expect(view.container.querySelector('[data-testid="session-pane-deck_owned_brain"][data-server-id="srv-1"]')?.getAttribute('data-active')).toBe('true');
+        expect(wsOwned.setClaudeWeeklyQuotaOptIn).toHaveBeenCalledWith(true);
+        expect(activeAskDismissRef.current?.serverId).toBe('srv-1');
+      });
+      act(() => {
+        activeAskDismissRef.current!.dismissInline?.('deck_owned_brain', 'tu-owned-2', 'ev-owned-2');
+        requestDeliverableOpenRemote({
+          serverId: 'srv-1',
+          mode: 'download',
+          deliverable: {
+            id: 'deliv-owned',
+            serverId: 'srv-1',
+            serverName: 'k1-srv',
+            sessionName: 'deck_owned_brain',
+            projectDir: '/tmp',
+            title: 'Owned Report',
+            kind: 'file',
+            createdAt: now,
+            items: [],
+          } as any,
+          item: {
+            id: 'item-owned',
+            kind: 'local_file',
+            label: 'owned.txt',
+            targetPath: '/tmp/owned.txt',
+          } as any,
+        });
+      });
+      await waitFor(() => {
+        expect(wsOwned.sendAskCancel).toHaveBeenCalledWith('deck_owned_brain', { toolUseId: 'tu-owned-2', eventId: 'ev-owned-2' });
+        expect(wsOwned.fsReadFile).toHaveBeenCalledWith('/tmp/owned.txt', 'deck_owned_brain', { chatFileReference: true });
+      });
+      expect(wsComp.setClaudeWeeklyQuotaOptIn).not.toHaveBeenCalled();
+      expect(wsComp.sendAskCancel).not.toHaveBeenCalled();
+      expect(wsComp.fsReadFile).not.toHaveBeenCalled();
+      // Both pooled sockets stayed alive and reused without recreation
+      expect(wsInstances.filter((w) => w.serverId === 'srv-1' && !w.accountUserId)).toHaveLength(1);
+      expect(wsInstances.filter((w) => w.serverId === 'srv-comp' && w.accountUserId === 'user-comp-2')).toHaveLength(1);
+    } finally {
+      clearPendingDeliverableOpenRemote();
+    }
+  }, 25_000);
+
+  it('blocks stale global keydown and paste listeners from sending an old session name to a pre-warmed target server across hot switch (Round 1 REWORK P0 #2)', async () => {
+    const now = Date.now();
+    const keydownListeners: Array<(e: KeyboardEvent) => void> = [];
+    const pasteListeners: Array<(e: ClipboardEvent) => void> = [];
+    const origAdd = document.addEventListener.bind(document);
+    const origRemove = document.removeEventListener.bind(document);
+    const addSpy = vi.spyOn(document, 'addEventListener').mockImplementation((type: string, listener: any, opts?: any) => {
+      if (type === 'keydown' && typeof listener === 'function') keydownListeners.push(listener);
+      if (type === 'paste' && typeof listener === 'function') pasteListeners.push(listener);
+      return origAdd(type, listener, opts);
+    });
+    const removeSpy = vi.spyOn(document, 'removeEventListener').mockImplementation((type: string, listener: any, opts?: any) => {
+      return origRemove(type, listener, opts);
+    });
+
+    try {
+      srv1SessionsState.splice(0, srv1SessionsState.length, {
+        name: 'deck_cd_brain',
+        project_name: 'cd',
+        role: 'brain',
+        agent_type: 'claude-code',
+        runtime_type: 'process',
+        state: 'idle',
+        label: 'CD-1',
+      });
+      srv2SessionsState.splice(0, srv2SessionsState.length, {
+        name: 'deck_cd_brain',
+        project_name: 'cd',
+        role: 'brain',
+        agent_type: 'claude-code',
+        runtime_type: 'process',
+        state: 'idle',
+        label: 'CD-2',
+      });
+      writeCachedServerSessions('srv-1', [{
+        name: 'deck_cd_brain',
+        project: 'cd',
+        role: 'brain',
+        agentType: 'claude-code',
+        runtimeType: 'process',
+        state: 'idle',
+        label: 'CD-1',
+      }]);
+      writeCachedServerSessions('srv-2', [{
+        name: 'deck_cd_brain',
+        project: 'cd',
+        role: 'brain',
+        agentType: 'claude-code',
+        runtimeType: 'process',
+        state: 'idle',
+        label: 'CD-2',
+      }]);
+      serverPrefs.set(WORKSPACE_AGGREGATE_PREF_KEY, JSON.stringify({
+        v: {
+          version: 1,
+          items: [
+            { serverId: 'srv-1', sessionName: 'deck_cd_brain', serverName: 'k1-srv', project: 'cd', label: 'CD-1', agentType: 'claude-code', addedAt: 1 },
+            { serverId: 'srv-2', sessionName: 'deck_cd_brain', serverName: 'mini', project: 'cd', label: 'CD-2', agentType: 'claude-code', addedAt: 2 },
+          ],
+          lastTarget: { serverId: 'srv-1', sessionName: 'deck_cd_brain' },
+        },
+        t: now,
+      }));
+
+      const { App } = await import('../src/app.js');
+      const view = render(<App />);
+
+      await waitFor(() => expect(screen.getByTestId('server-icon-workspace')).toBeTruthy());
+      fireEvent.click(screen.getByTestId('server-icon-workspace'));
+
+      await waitFor(() => {
+        expect(wsInstances.some((w) => w.serverId === 'srv-1')).toBe(true);
+        expect(view.container.querySelector('[data-testid="session-pane-deck_cd_brain"][data-server-id="srv-1"]')?.getAttribute('data-active')).toBe('true');
+      });
+      const ws1 = wsInstances.find((w) => w.serverId === 'srv-1')!;
+      act(() => {
+        ws1.connected = true;
+        ws1.emitMessage({ type: 'session.event', event: 'connected', session: '', state: 'idle', reason: 'socket_open' });
+        ws1.emitMessage({ type: 'session_list', daemonVersion: '1.0.0', sessions: srv1SessionsState });
+      });
+
+      // Baseline sanity check: live srv-1 listener sends keydown & paste to ws1
+      const makeKeyEvent = (key: string) => new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
+      const makePasteEvent = (text: string) => {
+        const ev = new Event('paste', { bubbles: true, cancelable: true }) as ClipboardEvent;
+        Object.defineProperty(ev, 'clipboardData', { value: { getData: () => text } });
+        return ev;
+      };
+      await waitFor(() => expect(keydownListeners.length).toBeGreaterThan(0));
+      document.dispatchEvent(makeKeyEvent('a'));
+      document.dispatchEvent(makePasteEvent('xyz'));
+      expect(ws1.sendInput).toHaveBeenCalledWith('deck_cd_brain', 'a');
+      expect(ws1.sendInput).toHaveBeenCalledWith('deck_cd_brain', 'xyz');
+
+      // Capture the exact srv-1 closures before switching to srv-2
+      const staleSrv1Keydowns = [...keydownListeners];
+      const staleSrv1Pastes = [...pasteListeners];
+      ws1.sendInput.mockClear();
+
+      // Hot-switch to pre-warmed/new srv-2 carrying the exact same session name deck_cd_brain
+      fireEvent.click(screen.getByTestId('workspace-tab-server-srv-2::deck_cd_brain').closest('[role="tab"]')!);
+      await waitFor(() => {
+        expect(wsInstances.some((w) => w.serverId === 'srv-2')).toBe(true);
+        expect(view.container.querySelector('[data-testid="session-pane-deck_cd_brain"][data-server-id="srv-2"]')?.getAttribute('data-active')).toBe('true');
+      });
+      const ws2 = wsInstances.find((w) => w.serverId === 'srv-2')!;
+      act(() => {
+        ws2.connected = true;
+        ws2.emitMessage({ type: 'session.event', event: 'connected', session: '', state: 'idle', reason: 'socket_open' });
+        ws2.emitMessage({ type: 'session_list', daemonVersion: '1.0.0', sessions: srv2SessionsState });
+      });
+      ws2.sendInput.mockClear();
+
+      // Replicate the transition race: invoke captured stale srv-1 listeners while activeBoundTargetRef points to srv-2
+      for (const fn of staleSrv1Keydowns) {
+        fn(makeKeyEvent('x'));
+      }
+      for (const fn of staleSrv1Pastes) {
+        fn(makePasteEvent('LEAKED-FROM-SRV1'));
+      }
+      expect(ws2.sendInput).not.toHaveBeenCalled();
+      expect(ws1.sendInput).not.toHaveBeenCalled();
+
+      // Current srv-2 listeners continue delivering terminal input cleanly to ws2
+      document.dispatchEvent(makeKeyEvent('b'));
+      document.dispatchEvent(makePasteEvent('ok'));
+      expect(ws2.sendInput).toHaveBeenCalledWith('deck_cd_brain', 'b');
+      expect(ws2.sendInput).toHaveBeenCalledWith('deck_cd_brain', 'ok');
+      expect(ws1.sendInput).not.toHaveBeenCalled();
+    } finally {
+      addSpy.mockRestore();
+      removeSpy.mockRestore();
     }
   }, 25_000);
 });
