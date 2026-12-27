@@ -66,6 +66,17 @@ import {
   type CollabClientDeps,
   type CollabListTargetsResponse,
 } from './collab-client.js';
+import {
+  QUICK_COLLAB_ERRORS,
+  QUICK_COLLAB_LIMITS,
+} from '../../shared/quick-collab-agents.js';
+import {
+  QuickCollabClientError,
+  quickCollabMcpList as clientQuickCollabList,
+  quickCollabMcpAdd as clientQuickCollabAdd,
+  quickCollabMcpRemove as clientQuickCollabRemove,
+  type QuickCollabDaemonDeps,
+} from './quick-collab.js';
 import { emitTaskPairDaemonEvent, taskPairService } from './task-pairs/service.js';
 import { refreshPairIdentityForParticipants } from './task-pairs/pair-identity-refresh.js';
 import { isPairsEngineProject, isTaskPairsAvailable, projectBrainSession, projectOfSession, resolveTaskPairMaxConcurrency, taskPairSupervisionStatus } from './task-pairs/engine.js';
@@ -627,6 +638,13 @@ export interface MemoryMcpToolDeps {
     isOwnerTurnAuthority?: () => Promise<boolean>;
     /** @deprecated No longer blocks participant turns; preserved only for test compatibility. */
     hasParticipantSharedMachineAuthority?: () => Promise<boolean>;
+  };
+  /** Quick-collab @agent roster MCP deps (auto pull/kick scoped to caller window). */
+  quickCollabDeps?: {
+    list?: typeof clientQuickCollabList;
+    add?: typeof clientQuickCollabAdd;
+    remove?: typeof clientQuickCollabRemove;
+    daemonDeps?: QuickCollabDaemonDeps;
   };
   /**
    * The node's own role. Only FULL nodes advertise the machine tools; a
@@ -8257,6 +8275,142 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
             return mapCollabError(err);
           }
         },
+        [MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_LIST]: async (input) => {
+          const denied = assertCollabAllowed();
+          if (denied) return denied;
+          if (!caller.sessionName) {
+            return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'Caller session identity is required');
+          }
+          const args = pickAllowedMcpArgs(input, ['includeCandidates']);
+          const includeCandidates = args.includeCandidates === true;
+          try {
+            const listFn = deps.quickCollabDeps?.list ?? clientQuickCollabList;
+            const res = await listFn(
+              { hostSessionKey: caller.sessionName, includeCandidates },
+              { ...(deps.quickCollabDeps?.daemonDeps ?? {}), ...authorityOption() },
+            );
+            return {
+              status: 'ok',
+              agents: res.agents,
+              ...(res.candidates ? { candidates: res.candidates } : {}),
+            };
+          } catch (err) {
+            if (err instanceof QuickCollabClientError) {
+              const reason: MCPErrorReason = err.code === QUICK_COLLAB_ERRORS.FORBIDDEN
+                ? MCP_ERROR_REASONS.SCOPE_FORBIDDEN
+                : err.code === QUICK_COLLAB_ERRORS.TARGET_NOT_FOUND
+                  ? MCP_ERROR_REASONS.MACHINE_NOT_FOUND
+                  : err.code === QUICK_COLLAB_ERRORS.INVALID_REQUEST
+                    || err.code === QUICK_COLLAB_ERRORS.LIMIT_EXCEEDED
+                    ? MCP_ERROR_REASONS.VALIDATION_FAILED
+                    : MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE;
+              return error(reason, err.message);
+            }
+            return mapCollabError(err);
+          }
+        },
+        [MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_ADD]: async (input) => {
+          const denied = assertCollabAllowed();
+          if (denied) return denied;
+          if (!caller.sessionName) {
+            return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'Caller session identity is required');
+          }
+          const args = pickAllowedMcpArgs(input, [
+            'targetSessionKey',
+            'targetSession',
+            'targetServerId',
+            'customAlias',
+          ]);
+          const targetSessionKey = stringArg(args, 'targetSessionKey') ?? stringArg(args, 'targetSession');
+          if (!targetSessionKey) {
+            return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'targetSessionKey or targetSession is required');
+          }
+          const targetServerId = stringArg(args, 'targetServerId');
+          const customAlias = stringArg(args, 'customAlias');
+          try {
+            const addFn = deps.quickCollabDeps?.add ?? clientQuickCollabAdd;
+            const res = await addFn(
+              {
+                hostSessionKey: caller.sessionName,
+                targetSessionKey,
+                ...(targetServerId ? { targetServerId } : {}),
+                ...(customAlias ? { customAlias } : {}),
+              },
+              { ...(deps.quickCollabDeps?.daemonDeps ?? {}), ...authorityOption() },
+            );
+            return {
+              status: 'ok',
+              agent: res.agent,
+              ...(res.duplicated ? { duplicated: true } : {}),
+              count: res.count,
+            };
+          } catch (err) {
+            if (err instanceof QuickCollabClientError) {
+              const reason: MCPErrorReason = err.code === QUICK_COLLAB_ERRORS.FORBIDDEN
+                ? MCP_ERROR_REASONS.SCOPE_FORBIDDEN
+                : err.code === QUICK_COLLAB_ERRORS.TARGET_NOT_FOUND
+                  ? MCP_ERROR_REASONS.MACHINE_NOT_FOUND
+                  : err.code === QUICK_COLLAB_ERRORS.INVALID_REQUEST
+                    || err.code === QUICK_COLLAB_ERRORS.LIMIT_EXCEEDED
+                    ? MCP_ERROR_REASONS.VALIDATION_FAILED
+                    : MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE;
+              return error(reason, err.message);
+            }
+            return mapCollabError(err);
+          }
+        },
+        [MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_REMOVE]: async (input) => {
+          const denied = assertCollabAllowed();
+          if (denied) return denied;
+          if (!caller.sessionName) {
+            return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'Caller session identity is required');
+          }
+          const args = pickAllowedMcpArgs(input, [
+            'agentId',
+            'targetServerId',
+            'targetSessionKey',
+            'alias',
+          ]);
+          const agentId = stringArg(args, 'agentId');
+          const targetServerId = stringArg(args, 'targetServerId');
+          const targetSessionKey = stringArg(args, 'targetSessionKey');
+          const alias = stringArg(args, 'alias');
+          if (!agentId && !targetSessionKey && !alias) {
+            return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'agentId, targetSessionKey, or alias is required');
+          }
+          try {
+            const removeFn = deps.quickCollabDeps?.remove ?? clientQuickCollabRemove;
+            const res = await removeFn(
+              {
+                hostSessionKey: caller.sessionName,
+                ...(agentId ? { agentId } : {}),
+                ...(targetServerId ? { targetServerId } : {}),
+                ...(targetSessionKey ? { targetSessionKey } : {}),
+                ...(alias ? { alias } : {}),
+              },
+              { ...(deps.quickCollabDeps?.daemonDeps ?? {}), ...authorityOption() },
+            );
+            return {
+              status: 'ok',
+              id: res.id,
+              ...(res.removedAlias ? { removedAlias: res.removedAlias } : {}),
+              count: res.count,
+            };
+          } catch (err) {
+            if (err instanceof QuickCollabClientError) {
+              const reason: MCPErrorReason = err.code === QUICK_COLLAB_ERRORS.FORBIDDEN
+                ? MCP_ERROR_REASONS.SCOPE_FORBIDDEN
+                : err.code === QUICK_COLLAB_ERRORS.TARGET_NOT_FOUND
+                  ? MCP_ERROR_REASONS.MACHINE_NOT_FOUND
+                  : err.code === QUICK_COLLAB_ERRORS.INVALID_REQUEST
+                    || err.code === QUICK_COLLAB_ERRORS.LIMIT_EXCEEDED
+                    ? MCP_ERROR_REASONS.VALIDATION_FAILED
+                    : MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE;
+              return error(reason, err.message);
+            }
+            return mapCollabError(err);
+          }
+        },
       };
     })(),
   };
@@ -8982,6 +9136,35 @@ const schemas = {
       });
     }
   }),
+  [MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_LIST]: z.strictObject({
+    includeCandidates: z.boolean().optional(),
+  }),
+  [MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_ADD]: z.strictObject({
+    targetSessionKey: z.string().min(1).max(QUICK_COLLAB_LIMITS.MAX_SESSION_KEY_CHARS).optional(),
+    targetSession: z.string().min(1).max(QUICK_COLLAB_LIMITS.MAX_SESSION_KEY_CHARS).optional(),
+    targetServerId: z.string().min(1).max(QUICK_COLLAB_LIMITS.MAX_SERVER_ID_CHARS).optional(),
+    customAlias: z.string().max(QUICK_COLLAB_LIMITS.MAX_ALIAS_CHARS).optional(),
+  }).superRefine((value, ctx) => {
+    if (!value.targetSessionKey?.trim() && !value.targetSession?.trim()) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'targetSessionKey or targetSession is required',
+      });
+    }
+  }),
+  [MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_REMOVE]: z.strictObject({
+    agentId: z.string().min(1).max(128).optional(),
+    targetServerId: z.string().min(1).max(QUICK_COLLAB_LIMITS.MAX_SERVER_ID_CHARS).optional(),
+    targetSessionKey: z.string().min(1).max(QUICK_COLLAB_LIMITS.MAX_SESSION_KEY_CHARS).optional(),
+    alias: z.string().min(1).max(QUICK_COLLAB_LIMITS.MAX_ALIAS_CHARS).optional(),
+  }).superRefine((value, ctx) => {
+    if (!value.agentId?.trim() && !value.targetSessionKey?.trim() && !value.alias?.trim()) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'agentId, targetSessionKey, or alias is required',
+      });
+    }
+  }),
 } as const;
 
 /**
@@ -9231,6 +9414,23 @@ const machineToolOutputSchemas: Partial<Record<MemoryMcpToolName, z.ZodTypeAny>>
     messages: z.array(z.record(z.string(), z.unknown())).optional(),
     items: z.array(z.record(z.string(), z.unknown())).optional(),
     events: z.array(z.record(z.string(), z.unknown())).optional(),
+  }),
+  [MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_LIST]: z.strictObject({
+    status: z.literal('ok'),
+    agents: z.array(z.record(z.string(), z.unknown())),
+    candidates: z.record(z.string(), z.unknown()).optional(),
+  }),
+  [MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_ADD]: z.strictObject({
+    status: z.literal('ok'),
+    agent: z.record(z.string(), z.unknown()),
+    duplicated: z.boolean().optional(),
+    count: z.number().int().min(0),
+  }),
+  [MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_REMOVE]: z.strictObject({
+    status: z.literal('ok'),
+    id: z.string().min(1),
+    removedAlias: z.string().optional(),
+    count: z.number().int().min(0),
   }),
 } as const;
 

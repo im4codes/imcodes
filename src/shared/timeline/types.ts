@@ -14,6 +14,7 @@ import type {
 import { TIMELINE_EVENT_FILE_CHANGE } from '../../../shared/file-change.js';
 import { EXECUTION_CLONE_TIMELINE } from '../../../shared/execution-clone.js';
 import { AGENT_DELEGATION_REPLY_TIMELINE_EVENT } from '../../../shared/agent-delegation.js';
+import { QUICK_COLLAB_TIMELINE_EVENTS } from '../../../shared/quick-collab-agents.js';
 import { NATIVE_COLLABORATION_POLICY_TIMELINE_EVENT } from '../../../shared/native-collaboration-policy.js';
 import { SUPERVISION_ASSIGNMENT_STATUS_TIMELINE_EVENT } from '../../../shared/supervision-assignment-start.js';
 import { TASK_PAIR_TIMELINE_EVENT, stripTaskPairMarkersForDisplay } from '../../../shared/task-pair.js';
@@ -67,6 +68,10 @@ export type TimelineEventType =
   | typeof SUPERVISION_ASSIGNMENT_STATUS_TIMELINE_EVENT
   // Marker-driven task pair event (applied or recorded marker), rendered as a chip.
   | typeof TASK_PAIR_TIMELINE_EVENT
+  // Quick-Collab @Agent display-only outbound group echo and 1-hop mirrored reply.
+  // Never fed back as model input and never wakes the origin session AI.
+  | typeof QUICK_COLLAB_TIMELINE_EVENTS.OUTBOUND
+  | typeof QUICK_COLLAB_TIMELINE_EVENTS.REPLY
   // Emitted once per memory-compression call (NOT manual /compact, which is
   // forwarded to the SDK transport unchanged). Carries the backend+model that
   // did the compression plus token telemetry. Persisted to JSONL history for

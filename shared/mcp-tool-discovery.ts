@@ -8,6 +8,7 @@ import { P2P_MCP_TOOL_NAME_LIST } from './p2p-mcp-tools.js';
 import { REMOTE_EXEC_MAX_TIMEOUT_MS } from './remote-exec.js';
 import { VOICE_HOTWORDS_MCP_TOOLS } from './voice-hotwords.js';
 import { COLLAB_MCP_TOOL_NAME_LIST } from './cross-server-collab.js';
+import { QUICK_COLLAB_MCP_TOOL_NAME_LIST } from './quick-collab-agents.js';
 export {
   MCP_TOOL_DISCOVERY_DESCRIPTION,
   MCP_TOOL_DISCOVERY_REFRESH_INSTRUCTIONS,
@@ -199,9 +200,9 @@ export const MCP_TOOL_GROUPS: readonly McpToolGroupDefinition[] = Object.freeze(
   }),
   Object.freeze({
     id: 'collab',
-    aliases: Object.freeze(['cross server', 'cross machine', 'collab', '跨机器', '跨server', '跨机协作']),
-    summary: 'Cross-machine tasks, messaging & history on owner/participant FULL servers (collab_list_targets, collab_list_tasks, collab_get_task, collab_send, collab_session_history).',
-    tools: Object.freeze([...COLLAB_MCP_TOOL_NAME_LIST]),
+    aliases: Object.freeze(['cross server', 'cross machine', 'collab', 'quick collab', '@agent', '跨机器', '跨server', '跨机协作', '拉人', '踢人', '快速协作']),
+    summary: 'Cross-machine tasks, messaging, history & quick-collab @agent roster (collab_*, quick_collab_list, quick_collab_add, quick_collab_remove).',
+    tools: Object.freeze([...COLLAB_MCP_TOOL_NAME_LIST, ...QUICK_COLLAB_MCP_TOOL_NAME_LIST]),
   }),
 ]);
 

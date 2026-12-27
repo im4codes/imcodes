@@ -123,6 +123,11 @@ import {
   sanitizeResolvedServers,
 } from '../../shared/server-reference.js';
 import {
+  QUICK_COLLAB_SEND_FIELD,
+  buildReferencedQuickCollabAgentsPreamble,
+  sanitizeResolvedQuickCollabAgents,
+} from '../../shared/quick-collab-agents.js';
+import {
   recordFsWorkerMetric,
   recordTimelineBudgetShape,
   recordTransportListModelsStaleCompletion,
@@ -6807,12 +6812,20 @@ async function handleSendBound(
         sanitizeResolvedServers((cmd as Record<string, unknown>)[SERVER_SEND_FIELD]),
         preferenceServerId,
       );
+  const referencedQuickCollabPreamble = isControlOrVerbatimCommand
+    ? undefined
+    : buildReferencedQuickCollabAgentsPreamble(
+        displayText,
+        sanitizeResolvedQuickCollabAgents((cmd as Record<string, unknown>)[QUICK_COLLAB_SEND_FIELD]),
+        preferenceServerId,
+      );
   const targetMachineNodeId = targetMachinePreamble
     ? extractTargetMachineNodeIdFromPreamble(targetMachinePreamble)
     : undefined;
   const processAgentPreamble = mergeAgentMessagePreambles(
     targetMachinePreamble,
     referencedServersPreamble,
+    referencedQuickCollabPreamble,
     attachmentRetentionPreamble,
   );
   const persistedSupervisionSnapshot = isSupportedSupervisionTargetSessionType(record?.agentType)
@@ -6849,6 +6862,7 @@ async function handleSendBound(
   const agentMessagePreamble = mergeAgentMessagePreambles(
     targetMachinePreamble,
     referencedServersPreamble,
+    referencedQuickCollabPreamble,
     preferenceMessagePreamble,
     attachmentRetentionPreamble,
     shouldTrackSupervisionTaskRun && supervisionSnapshot

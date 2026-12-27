@@ -20957,6 +20957,31 @@ export class WsBridge {
     }
   }
 
+  /** Deliver a quick-collab frame (deliver / outbound echo / 1-hop mirror reply) to a live FULL daemon socket. */
+  trySendQuickCollabFrame(frame: Record<string, unknown>, expectedGeneration?: number): boolean {
+    if (!this.daemonWs || !this.authenticated || this.daemonWs.readyState !== WebSocket.OPEN) return false;
+    if (expectedGeneration !== undefined && this.daemonGeneration !== expectedGeneration) return false;
+    if (this.daemonNodeRole === NODE_ROLE.CONTROLLED || this.daemonClaimState === SERVER_CLAIM_STATE.UNCLAIMED) {
+      return false;
+    }
+    try {
+      this.daemonWs.send(JSON.stringify(frame));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Broadcast a lightweight JSON event (e.g. quick-collab roster update) to connected browser clients. */
+  tryBroadcastToBrowsers(payload: Record<string, unknown>): boolean {
+    try {
+      this.broadcastToBrowsers(JSON.stringify(payload), payload);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   /** Non-queueing, generation-bound request RPC for cross-server remote session history. */
   trySendCollabHistoryRequest(
     frame: CollabHistoryRequestFrame,

@@ -119,6 +119,7 @@ import {
 } from './verification-machine.js';
 import { CALLBACK_MAX_METADATA_BYTES, CALLBACK_MAX_RELATED_TASK_ID_CHARS, CALLBACK_MAX_SOURCE_CHARS, CALLBACK_MAX_SUMMARY_CHARS, CALLBACK_MCP_TOOLS, CALLBACK_UPDATE_STATUSES } from './callback-types.js';
 import { COLLAB_LIMITS, COLLAB_MCP_TOOLS, COLLAB_SEND_OUTCOMES } from './cross-server-collab.js';
+import { QUICK_COLLAB_LIMITS, QUICK_COLLAB_MCP_TOOLS } from './quick-collab-agents.js';
 export {
   MEMORY_MCP_SEND_DELIVERY_MODES,
   type MemoryMcpSendDeliveryMode,
@@ -219,6 +220,9 @@ export const MEMORY_MCP_TOOL_NAMES = {
   COLLAB_GET_TASK: COLLAB_MCP_TOOLS.GET_TASK,
   COLLAB_SEND: COLLAB_MCP_TOOLS.SEND,
   COLLAB_SESSION_HISTORY: COLLAB_MCP_TOOLS.SESSION_HISTORY,
+  QUICK_COLLAB_LIST: QUICK_COLLAB_MCP_TOOLS.LIST,
+  QUICK_COLLAB_ADD: QUICK_COLLAB_MCP_TOOLS.ADD,
+  QUICK_COLLAB_REMOVE: QUICK_COLLAB_MCP_TOOLS.REMOVE,
 } as const;
 
 /** Structured pair close actions; lifecycle semantics are delegated to the marker state machine. */
@@ -317,6 +321,9 @@ export const MEMORY_MCP_TOOL_NAME_LIST = [
   MEMORY_MCP_TOOL_NAMES.COLLAB_GET_TASK,
   MEMORY_MCP_TOOL_NAMES.COLLAB_SEND,
   MEMORY_MCP_TOOL_NAMES.COLLAB_SESSION_HISTORY,
+  MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_LIST,
+  MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_ADD,
+  MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_REMOVE,
 ] as const satisfies readonly MemoryMcpToolName[];
 
 /**
@@ -389,6 +396,9 @@ export const FULL_ONLY_MCP_TOOLS: ReadonlySet<MemoryMcpToolName> = new Set([
   MEMORY_MCP_TOOL_NAMES.COLLAB_GET_TASK,
   MEMORY_MCP_TOOL_NAMES.COLLAB_SEND,
   MEMORY_MCP_TOOL_NAMES.COLLAB_SESSION_HISTORY,
+  MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_LIST,
+  MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_ADD,
+  MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_REMOVE,
 ]);
 
 /** Whether a tool is available to a node of the given role. */
@@ -2018,6 +2028,50 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
       items: { type: 'array', description: 'Summaries.', items: { type: 'object', additionalProperties: true } },
       events: { type: 'array', description: 'Events.', items: { type: 'object', additionalProperties: true } },
     }, ['status', 'targetServerId', 'targetServerName', 'sessionName', 'kind', 'requested', 'count']),
+  },
+  [MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_LIST]: {
+    name: MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_LIST,
+    description: 'List pinned quick-collab @agents for this window.',
+    inputSchema: objectSchema({
+      includeCandidates: booleanSchema('Include selectable candidates.'),
+    }),
+    outputSchema: objectSchema({
+      status: stringSchema('ok.', { enum: ['ok'] }),
+      agents: { type: 'array', description: 'Pinned agents.', items: { type: 'object', additionalProperties: true } },
+      candidates: { type: 'object', description: 'Candidate groups.', additionalProperties: true },
+    }, ['status', 'agents']),
+  },
+  [MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_ADD]: {
+    name: MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_ADD,
+    description: 'Add an authorized session/sub-session to this window @agent roster (idempotent).',
+    inputSchema: objectSchema({
+      targetSessionKey: stringSchema('Canonical session or deck_sub_<id>.', { minLength: 1, maxLength: QUICK_COLLAB_LIMITS.MAX_SESSION_KEY_CHARS }),
+      targetSession: stringSchema('Alias of targetSessionKey.', { minLength: 1, maxLength: QUICK_COLLAB_LIMITS.MAX_SESSION_KEY_CHARS }),
+      targetServerId: stringSchema('Server id (default self).', { minLength: 1, maxLength: QUICK_COLLAB_LIMITS.MAX_SERVER_ID_CHARS }),
+      customAlias: stringSchema('Optional custom alias.', { maxLength: QUICK_COLLAB_LIMITS.MAX_ALIAS_CHARS }),
+    }),
+    outputSchema: objectSchema({
+      status: stringSchema('ok.', { enum: ['ok'] }),
+      agent: { type: 'object', description: 'Added agent.', additionalProperties: true },
+      duplicated: booleanSchema('Already present.'),
+      count: numberSchema('Roster count.'),
+    }, ['status', 'agent', 'count']),
+  },
+  [MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_REMOVE]: {
+    name: MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_REMOVE,
+    description: 'Remove an @agent from this window roster by agentId, session, or alias.',
+    inputSchema: objectSchema({
+      agentId: stringSchema('Pinned agent row id.', { minLength: 1, maxLength: 128 }),
+      targetServerId: stringSchema('Server id (default self).', { minLength: 1, maxLength: QUICK_COLLAB_LIMITS.MAX_SERVER_ID_CHARS }),
+      targetSessionKey: stringSchema('Canonical session key.', { minLength: 1, maxLength: QUICK_COLLAB_LIMITS.MAX_SESSION_KEY_CHARS }),
+      alias: stringSchema('Current alias or default name.', { minLength: 1, maxLength: QUICK_COLLAB_LIMITS.MAX_ALIAS_CHARS }),
+    }),
+    outputSchema: objectSchema({
+      status: stringSchema('ok.', { enum: ['ok'] }),
+      id: stringSchema('Removed id.'),
+      removedAlias: stringSchema('Removed alias.'),
+      count: numberSchema('Roster count.'),
+    }, ['status', 'id', 'count']),
   },
 };
 
