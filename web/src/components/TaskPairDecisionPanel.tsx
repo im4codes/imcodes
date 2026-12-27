@@ -59,10 +59,28 @@ export function resolveDecisionCategory(
   return 'legacy_unknown';
 }
 
+import { getCurrentAuthScopeKey, registerAuthScopedCleanup } from '../stores/auth-scope.js';
+
 const activeRulingCache = new Map<string, string>();
+let activeRulingCleanupRegistered = false;
+
+export function clearActiveRulingCache(): void {
+  activeRulingCache.clear();
+}
+
+function ensureActiveRulingCleanup(): void {
+  if (activeRulingCleanupRegistered) return;
+  activeRulingCleanupRegistered = true;
+  registerAuthScopedCleanup(clearActiveRulingCache);
+}
 
 export function resetActiveRulingCacheForTests(): void {
-  activeRulingCache.clear();
+  clearActiveRulingCache();
+}
+
+function buildActiveRulingKey(taskId: string, revision: string | undefined, questionId: string | undefined): string {
+  ensureActiveRulingCleanup();
+  return `${getCurrentAuthScopeKey()}:${taskId}:${revision ?? ''}:${questionId ?? ''}`;
 }
 
 export function getScopedRulingId(
@@ -71,7 +89,7 @@ export function getScopedRulingId(
   questionId: string | undefined,
   latestDecision?: TaskPairDecisionRecord | null,
 ): string | undefined {
-  const scopeKey = `${taskId}:${revision ?? ''}:${questionId ?? ''}`;
+  const scopeKey = buildActiveRulingKey(taskId, revision, questionId);
   if (latestDecision?.kind === TASK_PAIR_DECISION_KIND.DECISION) {
     if (activeRulingCache.size > 200) {
       const oldestKey = activeRulingCache.keys().next().value;
@@ -98,7 +116,7 @@ export function TaskPairDecisionPanel(props: {
   // Remount all local state on a new task/question/ruling. A string comparison
   // alone cannot isolate late replies when navigation goes A → B → A.
   // A live feedback event may precede its ack: keep that in-flight reply locked.
-  const scopeKey = `${taskId}:${pair.decisionRevision ?? ''}:${pair.decisionRequest?.id ?? ''}`;
+  const scopeKey = buildActiveRulingKey(taskId, pair.decisionRevision, pair.decisionRequest?.id);
   const lastRulingRef = useRef<{ scope: string; rulingId: string | undefined } | null>(null);
 
   let rulingId: string | undefined;

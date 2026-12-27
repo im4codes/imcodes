@@ -190,6 +190,18 @@ function mutedProjectsStorageKeyForScope(scopeKey: string | null): string {
     : GLOBAL_TASK_MUTED_PROJECTS_STORAGE_KEY;
 }
 
+function pinnedBrainsStorageKeyForScope(scopeKey: string | null): string {
+  return scopeKey
+    ? `${GLOBAL_TASK_PINNED_BRAINS_STORAGE_KEY}.v2:${encodeURIComponent(scopeKey)}`
+    : GLOBAL_TASK_PINNED_BRAINS_STORAGE_KEY;
+}
+
+function recentBrainsStorageKeyForScope(scopeKey: string | null): string {
+  return scopeKey
+    ? `${GLOBAL_TASK_RECENT_BRAINS_STORAGE_KEY}.v2:${encodeURIComponent(scopeKey)}`
+    : GLOBAL_TASK_RECENT_BRAINS_STORAGE_KEY;
+}
+
 function readStorageJson<T>(key: string, fallback: T): T {
   try {
     if (typeof localStorage === 'undefined') return fallback;
@@ -336,10 +348,10 @@ function parsePinnedBrainsLocalValue(rawText: string | null): SyncedPreferencePa
   return null;
 }
 
-function readLocalPinnedBrainsPayload(): SyncedPreferencePayload<GlobalTaskPinnedBrain[]> | null {
+function readLocalPinnedBrainsPayload(scopeKey: string | null = null): SyncedPreferencePayload<GlobalTaskPinnedBrain[]> | null {
   try {
     if (typeof localStorage === 'undefined') return null;
-    return parsePinnedBrainsLocalValue(localStorage.getItem(GLOBAL_TASK_PINNED_BRAINS_STORAGE_KEY));
+    return parsePinnedBrainsLocalValue(localStorage.getItem(pinnedBrainsStorageKeyForScope(scopeKey)));
   } catch {
     return null;
   }
@@ -354,8 +366,8 @@ function samePinnedBrains(a: readonly GlobalTaskPinnedBrain[], b: readonly Globa
   }
 }
 
-function loadRecentBrains(): GlobalTaskRecentBrain[] {
-  const raw = readStorageJson<unknown>(GLOBAL_TASK_RECENT_BRAINS_STORAGE_KEY, []);
+function loadRecentBrains(scopeKey: string | null = null): GlobalTaskRecentBrain[] {
+  const raw = readStorageJson<unknown>(recentBrainsStorageKeyForScope(scopeKey), []);
   if (!Array.isArray(raw)) return [];
   const out: GlobalTaskRecentBrain[] = [];
   const seen = new Set<string>();
@@ -1087,14 +1099,15 @@ export class GlobalTaskModeStore {
   };
 
   private readonly handleStorageEvent = (event: StorageEvent): void => {
-    if (!this.running || event.key !== GLOBAL_TASK_PINNED_BRAINS_STORAGE_KEY) return;
+    const pinnedKey = pinnedBrainsStorageKeyForScope(this.authScopeKey);
+    if (!this.running || event.key !== pinnedKey) return;
     const incoming = parsePinnedBrainsLocalValue(event.newValue);
     const local = this.readLatestPinnedPayload();
     if (incoming && (!local || incoming.t >= local.t)) {
       this.pinnedLocalWriteSeq += 1;
       this.applySyncedPinnedPayload(incoming, false);
     } else if (local && incoming && incoming.t < local.t) {
-      writeStorageJson(GLOBAL_TASK_PINNED_BRAINS_STORAGE_KEY, local);
+      writeStorageJson(pinnedKey, local);
     }
   };
 
@@ -1125,7 +1138,7 @@ export class GlobalTaskModeStore {
   }
 
   private readLatestPinnedPayload(): SyncedPreferencePayload<GlobalTaskPinnedBrain[]> | null {
-    const disk = readLocalPinnedBrainsPayload();
+    const disk = readLocalPinnedBrainsPayload(this.authScopeKey);
     const memory = this.pinnedBrainsPayload;
     return disk && (!memory || disk.t > memory.t) ? disk : memory;
   }
@@ -1133,7 +1146,7 @@ export class GlobalTaskModeStore {
   private applySyncedPinnedPayload(payload: SyncedPreferencePayload<GlobalTaskPinnedBrain[]>, writeDisk: boolean): void {
     this.pinnedBrainsPayload = payload;
     if (writeDisk) {
-      writeStorageJson(GLOBAL_TASK_PINNED_BRAINS_STORAGE_KEY, payload);
+      writeStorageJson(pinnedBrainsStorageKeyForScope(this.authScopeKey), payload);
     }
     if (!samePinnedBrains(this.state.pinnedBrains, payload.v)) {
       this.setState({ pinnedBrains: payload.v });
@@ -1367,10 +1380,21 @@ export class GlobalTaskModeStore {
     const nextScopeKey = buildStoreAuthScopeKey(scope);
     if (nextScopeKey === this.authScopeKey) return;
     this.authScopeKey = nextScopeKey;
+    this.pinnedLocalWriteSeq += 1;
+    this.pinnedSaveEpoch += 1;
+    this.pinnedSaveToken += 1;
+    this.pinnedSaveInFlight = false;
+    this.pinnedSaveQueued = false;
+    this.seenBrainEventIds.clear();
+    this.seenNotificationEventIds.clear();
+    this.brainStateEventSeq = 0;
+    this.brainStateEvents.clear();
+    this.brainTextOrder = [];
     this.filterRevision += 1;
     this.aclRevision += 1;
     this.lastAcceptedAclSignature = null;
     this.wsFilterSentForRevision = false;
+    this.wsSnapshotGeneration += 1;
     if (this.httpSnapshotAbort) {
       this.httpSnapshotAbort.abort();
       this.httpSnapshotAbort = null;
@@ -1380,9 +1404,21 @@ export class GlobalTaskModeStore {
       this.hasExplicitMutedFilter = hasStoredMutedServerFilter(nextScopeKey);
       const nextMutedServers = loadMutedServerIds(nextScopeKey);
       const nextMutedProjects = loadMutedProjectKeys(nextScopeKey);
+      const nextPinnedPayload = readLocalPinnedBrainsPayload(nextScopeKey);
+      this.pinnedBrainsPayload = nextPinnedPayload;
+      const nextRecentBrains = loadRecentBrains(nextScopeKey);
       this.setState({
+        tasks: [],
+        brains: [],
+        servers: [],
+        stats: null,
+        latestBrainTexts: {},
+        lastSyncedAt: null,
+        snapshotSeq: 0,
         mutedServerIds: nextMutedServers,
         mutedProjectKeys: nextMutedProjects,
+        pinnedBrains: nextPinnedPayload?.v ?? [],
+        recentBrains: nextRecentBrains,
       });
       if (options?.sync !== false) {
         this.syncFilterWithFallback();
@@ -1391,9 +1427,19 @@ export class GlobalTaskModeStore {
       this.hasExplicitMutedFilter = hasStoredMutedServerFilter(null);
       const nextMutedServers = loadMutedServerIds(null);
       const nextMutedProjects = loadMutedProjectKeys(null);
+      this.pinnedBrainsPayload = null;
       this.setState({
+        tasks: [],
+        brains: [],
+        servers: [],
+        stats: null,
+        latestBrainTexts: {},
+        lastSyncedAt: null,
+        snapshotSeq: 0,
         mutedServerIds: nextMutedServers,
         mutedProjectKeys: nextMutedProjects,
+        pinnedBrains: [],
+        recentBrains: [],
       });
     }
   }
@@ -1525,7 +1571,7 @@ export class GlobalTaskModeStore {
     };
     this.pinnedLocalWriteSeq += 1;
     this.pinnedBrainsPayload = payload;
-    writeStorageJson(GLOBAL_TASK_PINNED_BRAINS_STORAGE_KEY, payload);
+    writeStorageJson(pinnedBrainsStorageKeyForScope(this.authScopeKey), payload);
     this.setState({ pinnedBrains: next });
     void this.flushPinnedSaveQueue();
   }
@@ -1547,7 +1593,7 @@ export class GlobalTaskModeStore {
       nextEntry,
       ...this.state.recentBrains.filter((r) => brainKey(r.serverId, r.sessionName) !== key),
     ].slice(0, MAX_RECENT_BRAINS);
-    writeStorageJson(GLOBAL_TASK_RECENT_BRAINS_STORAGE_KEY, next);
+    writeStorageJson(recentBrainsStorageKeyForScope(this.authScopeKey), next);
     this.setState({ recentBrains: next });
   }
 
@@ -1660,12 +1706,17 @@ export class GlobalTaskModeStore {
     this.hasExplicitMutedFilter = false;
     this.sentProjectFilter = false;
     const hadAuthScope = this.authScopeKey !== null;
+    const prevScopeKey = this.authScopeKey;
     this.authScopeKey = null;
     try {
       if (typeof localStorage !== 'undefined') {
         if (!hadAuthScope) {
           localStorage.removeItem(GLOBAL_TASK_MUTED_SERVERS_STORAGE_KEY);
           localStorage.removeItem(GLOBAL_TASK_MUTED_PROJECTS_STORAGE_KEY);
+        }
+        if (prevScopeKey) {
+          localStorage.removeItem(pinnedBrainsStorageKeyForScope(prevScopeKey));
+          localStorage.removeItem(recentBrainsStorageKeyForScope(prevScopeKey));
         }
         localStorage.removeItem(GLOBAL_TASK_PINNED_BRAINS_STORAGE_KEY);
         localStorage.removeItem(GLOBAL_TASK_RECENT_BRAINS_STORAGE_KEY);

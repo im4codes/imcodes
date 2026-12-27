@@ -1,4 +1,5 @@
 import type { CallbackTaskRecord } from '@shared/callback-types.js';
+import { getCurrentAuthScopeKey, registerAuthScopedCleanup } from './stores/auth-scope.js';
 
 export type CachedRepoTabKey = 'issues' | 'prs' | 'branches' | 'commits' | 'actions';
 
@@ -56,6 +57,13 @@ const TAB_KEYS: readonly CachedRepoTabKey[] = ['issues', 'prs', 'branches', 'com
 
 const repoPageCache = new Map<string, RepoPageMemoryCacheEntry>();
 let storageHydrated = false;
+let authCleanupRegistered = false;
+
+function ensureAuthCleanup(): void {
+  if (authCleanupRegistered) return;
+  authCleanupRegistered = true;
+  registerAuthScopedCleanup(clearRepoPageCache);
+}
 
 function readStorage(): Storage | null {
   try {
@@ -470,11 +478,15 @@ export function makeRepoPageCacheKey(opts: {
   serverId?: string | null;
   sessionId?: string | null;
   scopeToSessionRoot?: boolean;
+  externalRelayOrigin?: string | null;
+  accountUserId?: string | null;
   projectDir: string;
 }): string {
+  ensureAuthCleanup();
+  const authKey = getCurrentAuthScopeKey(opts.externalRelayOrigin, opts.accountUserId);
   const server = opts.serverId?.trim() || 'local';
   const session = opts.scopeToSessionRoot ? (opts.sessionId?.trim() || '') : '';
-  return JSON.stringify([server, session, normalizeProjectDir(opts.projectDir)]);
+  return JSON.stringify([authKey, server, session, normalizeProjectDir(opts.projectDir)]);
 }
 
 export function getRepoPageCache(key: string): RepoPageMemoryCacheEntry | null {

@@ -27,6 +27,7 @@ import {
   type SessionIdentityProfileWithMeta,
 } from './api.js';
 import { getSessionIdentityDirect, setSessionIdentityDirect, supportsSessionIdentityDirect } from './direct-file-transfer.js';
+import { getCurrentAuthScopeKey, registerAuthScopedCleanup } from './stores/auth-scope.js';
 import type { WsClient } from './ws-client.js';
 
 function shouldUseDirectIdentityPath(
@@ -79,25 +80,58 @@ function withDirectAttemptBudget<T>(attempt: Promise<T>): Promise<T> {
  */
 const DIRECT_UNAVAILABLE_WINDOW_MS = 5 * 60 * 1000;
 const directUnavailableUntil = new Map<string, number>();
+/** Content-addressed cache: skips a bytes fetch when the server's current hash already matches. */
+const identityCache = new Map<string, { contentHash: string; content: string }>();
+let identityCacheGeneration = 0;
+let authCleanupRegistered = false;
 
-function isDirectRecentlyUnavailable(serverId: string): boolean {
-  const until = directUnavailableUntil.get(serverId);
+export function clearSessionIdentityDirectCache(): void {
+  identityCacheGeneration += 1;
+  directUnavailableUntil.clear();
+  identityCache.clear();
+}
+
+function ensureAuthCleanup(): void {
+  if (authCleanupRegistered) return;
+  authCleanupRegistered = true;
+  registerAuthScopedCleanup(clearSessionIdentityDirectCache);
+}
+
+function contextScopeKey(context: SessionIdentityAccessContext, ws?: WsClient | null): string {
+  const relayOrigin = (context as { externalRelayOrigin?: string | null }).externalRelayOrigin
+    ?? ws?.getExternalRelayOrigin?.()
+    ?? null;
+  const ctxAccount = (context as { accountUserId?: string | null }).accountUserId;
+  const accountUserId = ctxAccount !== undefined ? ctxAccount : ws?.getExplicitAccountUserId?.();
+  return getCurrentAuthScopeKey(relayOrigin, accountUserId);
+}
+
+function unavailableKey(context: SessionIdentityAccessContext, ws?: WsClient | null): string {
+  return `${contextScopeKey(context, ws)}\u0000${context.serverId}`;
+}
+
+function isDirectRecentlyUnavailable(context: SessionIdentityAccessContext, ws?: WsClient | null): boolean {
+  const until = directUnavailableUntil.get(unavailableKey(context, ws));
   return until !== undefined && until > Date.now();
 }
 
-function markDirectAvailable(serverId: string): void {
-  directUnavailableUntil.delete(serverId);
+function markDirectAvailable(context: SessionIdentityAccessContext, ws: WsClient | null | undefined, startGen: number): void {
+  if (identityCacheGeneration !== startGen) return;
+  directUnavailableUntil.delete(unavailableKey(context, ws));
 }
 
-function markDirectUnavailable(serverId: string): void {
-  directUnavailableUntil.set(serverId, Date.now() + DIRECT_UNAVAILABLE_WINDOW_MS);
+function markDirectUnavailable(context: SessionIdentityAccessContext, ws: WsClient | null | undefined, startGen: number): void {
+  if (identityCacheGeneration !== startGen) return;
+  directUnavailableUntil.set(unavailableKey(context, ws), Date.now() + DIRECT_UNAVAILABLE_WINDOW_MS);
 }
 
-/** Content-addressed cache: skips a bytes fetch when the server's current hash already matches. */
-const identityCache = new Map<string, { contentHash: string; content: string }>();
-
-function cacheKey(serverId: string, scope: SessionIdentityScope, scopeKey: string): string {
-  return `${serverId}\u0000${scope}\u0000${scopeKey}`;
+function cacheKey(
+  context: SessionIdentityAccessContext,
+  scope: SessionIdentityScope,
+  scopeKey: string,
+  ws?: WsClient | null,
+): string {
+  return `${contextScopeKey(context, ws)}\u0000${context.serverId}\u0000${scope}\u0000${scopeKey}`;
 }
 
 interface ResolvedIdentityMetadata {
@@ -173,22 +207,24 @@ export function fetchSessionIdentityProfileDirectFirst(
   ws?: WsClient | null,
   localOnly?: boolean,
 ): Promise<SessionIdentityProfileWithMeta | null> {
+  ensureAuthCleanup();
   if (localOnly) {
     return fetchSessionIdentityProfile(scope, scopeKey, context, true);
   }
-  if (!ws || !shouldUseDirectIdentityPath(scope, scopeKey, localOnly) || !supportsSessionIdentityDirect(ws) || !context.sessionName || isDirectRecentlyUnavailable(context.serverId)) {
+  if (!ws || !shouldUseDirectIdentityPath(scope, scopeKey, localOnly) || !supportsSessionIdentityDirect(ws) || !context.sessionName || isDirectRecentlyUnavailable(context, ws)) {
     return fetchSessionIdentityProfile(scope, scopeKey, context);
   }
+  const startGen = identityCacheGeneration;
   const sessionName = context.sessionName;
   const attempt = (async () => {
     const resolved = await resolveIdentityDirect(ws, scope, context);
     // Denied (viewer, uncovered session), timed out, or unknown: let the HTTP
     // route answer authoritatively rather than reporting an empty identity.
     if (!resolved) throw new Error('session_identity_resolve_failed');
-    const key = cacheKey(context.serverId, scope, resolved.scopeKey);
-    const cached = identityCache.get(key);
+    const key = cacheKey(context, scope, resolved.scopeKey, ws);
+    const cached = identityCacheGeneration === startGen ? identityCache.get(key) : undefined;
     if (!resolved.contentHash) {
-      identityCache.delete(key);
+      if (identityCacheGeneration === startGen) identityCache.delete(key);
       return null;
     }
     if (cached && cached.contentHash === resolved.contentHash) {
@@ -198,15 +234,17 @@ export function fetchSessionIdentityProfileDirectFirst(
       });
     }
     const direct = await getSessionIdentityDirect(ws, context.serverId, scope, resolved.scopeKey, sessionName);
-    identityCache.set(key, { contentHash: resolved.contentHash, content: direct.content });
+    if (identityCacheGeneration === startGen) {
+      identityCache.set(key, { contentHash: resolved.contentHash, content: direct.content });
+    }
     return toProfile(scope, resolved.scopeKey, {
       content: direct.content, contentHash: resolved.contentHash,
       revision: resolved.revision ?? 0, updatedAt: resolved.updatedAt ?? 0,
     });
   })();
   return withDirectAttemptBudget(attempt).then(
-    (value) => { markDirectAvailable(context.serverId); return value; },
-    () => { markDirectUnavailable(context.serverId); return fetchSessionIdentityProfile(scope, scopeKey, context); },
+    (value) => { markDirectAvailable(context, ws, startGen); return value; },
+    () => { markDirectUnavailable(context, ws, startGen); return fetchSessionIdentityProfile(scope, scopeKey, context); },
   );
 }
 
@@ -215,9 +253,11 @@ export function saveSessionIdentityProfileDirectFirst(
   input: { scope: SessionIdentityScope; scopeKey: string; content: string; sourceFile?: string; localOnly?: boolean },
   context: SessionIdentityAccessContext, ws?: WsClient | null,
 ): Promise<SessionIdentityProfile> {
-  if (!ws || !shouldUseDirectIdentityPath(input.scope, input.scopeKey, input.localOnly) || !supportsSessionIdentityDirect(ws) || !context.sessionName || isDirectRecentlyUnavailable(context.serverId)) {
+  ensureAuthCleanup();
+  if (!ws || !shouldUseDirectIdentityPath(input.scope, input.scopeKey, input.localOnly) || !supportsSessionIdentityDirect(ws) || !context.sessionName || isDirectRecentlyUnavailable(context, ws)) {
     return saveSessionIdentityProfile(input, context);
   }
+  const startGen = identityCacheGeneration;
   const sessionName = context.sessionName;
   const attempt = (async () => {
     const resolved = await resolveIdentityDirect(ws, input.scope as 'project' | 'session', context);
@@ -225,12 +265,14 @@ export function saveSessionIdentityProfileDirectFirst(
     // hash/revision -- only a totally unknown session/scope returns null.
     if (!resolved) throw new Error('session_identity_resolve_failed');
     const direct = await setSessionIdentityDirect(ws, context.serverId, input.scope as 'project' | 'session', resolved.scopeKey, input.content, sessionName);
-    identityCache.set(cacheKey(context.serverId, input.scope, resolved.scopeKey), { contentHash: direct.contentHash, content: input.content });
+    if (identityCacheGeneration === startGen) {
+      identityCache.set(cacheKey(context, input.scope, resolved.scopeKey, ws), { contentHash: direct.contentHash, content: input.content });
+    }
     return toProfile(input.scope, resolved.scopeKey, { content: input.content, ...direct });
   })();
   return withDirectAttemptBudget(attempt).then(
-    (value) => { markDirectAvailable(context.serverId); return value; },
-    () => { markDirectUnavailable(context.serverId); return saveSessionIdentityProfile(input, context); },
+    (value) => { markDirectAvailable(context, ws, startGen); return value; },
+    () => { markDirectUnavailable(context, ws, startGen); return saveSessionIdentityProfile(input, context); },
   );
 }
 

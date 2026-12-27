@@ -1,4 +1,5 @@
 import { attachStagedFileIdentity, getStagedFileIdentity } from './util/blob-materialize.js';
+import { getCurrentAuthUserId, registerAuthScopedCleanup } from './stores/auth-scope.js';
 
 export const PENDING_UPLOAD_CHUNK_BYTES = 4 * 1024 * 1024;
 export const PENDING_UPLOAD_MAX_FILE_BYTES = 128 * 1024 * 1024;
@@ -16,6 +17,8 @@ export interface PendingUploadMeta {
   serverId: string;
   sessionName: string;
   composerKey: string;
+  accountUserId?: string;
+  externalRelayOrigin?: string;
   name: string;
   mimeType: string;
   size: number;
@@ -40,8 +43,50 @@ export interface PendingUploadEntry {
 }
 
 let cachedDbPromise: Promise<IDBDatabase> | null = null;
+let storeGeneration = 0;
+let authCleanupRegistered = false;
 const inFlightPersistCounts = new Map<string, number>();
 const inFlightPersistQueues = new Map<string, Promise<void>>();
+
+function normalizeAccountUserId(explicit?: string | null): string | null {
+  if (explicit !== undefined) {
+    const trimmed = typeof explicit === 'string' ? explicit.trim() : '';
+    return trimmed || null;
+  }
+  return getCurrentAuthUserId();
+}
+
+function normalizeExternalRelayOrigin(explicit?: string | null): string | null {
+  const raw = typeof explicit === 'string' ? explicit.trim().replace(/\/+$/, '') : '';
+  if (!raw) return null;
+  try {
+    return new URL(raw).origin.toLowerCase();
+  } catch {
+    return raw.toLowerCase();
+  }
+}
+
+export async function clearAllPendingUploads(): Promise<void> {
+  storeGeneration += 1;
+  if (!hasIndexedDb()) return;
+  try {
+    const db = await openPendingDb();
+    const tx = db.transaction([META_STORE_NAME, CHUNK_STORE_NAME], 'readwrite');
+    tx.objectStore(META_STORE_NAME).clear();
+    tx.objectStore(CHUNK_STORE_NAME).clear();
+    await awaitTx(tx);
+  } catch {
+    // Best-effort purge; listPendingUploadsForKey also enforces accountUserId matching.
+  }
+}
+
+function ensureAuthCleanup(): void {
+  if (authCleanupRegistered) return;
+  authCleanupRegistered = true;
+  registerAuthScopedCleanup(() => {
+    void clearAllPendingUploads();
+  });
+}
 
 function addInFlightPersist(clientUploadId: string): void {
   inFlightPersistCounts.set(clientUploadId, (inFlightPersistCounts.get(clientUploadId) ?? 0) + 1);
@@ -76,6 +121,7 @@ function readBlobArrayBuffer(blob: Blob): Promise<ArrayBuffer> {
 }
 
 export function resetPendingUploadStoreForTests(): void {
+  storeGeneration += 1;
   cachedDbPromise = null;
   inFlightPersistCounts.clear();
   inFlightPersistQueues.clear();
@@ -220,10 +266,13 @@ export async function persistPendingUploadFile(options: {
   serverId: string;
   sessionName: string;
   composerKey: string;
+  accountUserId?: string | null;
+  externalRelayOrigin?: string | null;
   file: File;
   signal?: AbortSignal;
   preferRelay?: boolean;
 }): Promise<{ persisted: boolean; snapshotFile: File | null }> {
+  ensureAuthCleanup();
   const { clientUploadId, signal } = options;
   if (signal?.aborted) throw createAbortError();
   if (!hasIndexedDb()) return { persisted: false, snapshotFile: null };
@@ -236,6 +285,7 @@ export async function persistPendingUploadFile(options: {
 
   // Serialize persists sharing one clientUploadId so a concurrent retry/re-pick
   // never sweeps the active writer's incomplete metadata/chunks mid-stream.
+  const startGeneration = storeGeneration;
   const prior = inFlightPersistQueues.get(clientUploadId) ?? Promise.resolve();
   let releaseQueue!: () => void;
   const queueTail = new Promise<void>((resolve) => {
@@ -246,7 +296,8 @@ export async function persistPendingUploadFile(options: {
   try {
     await prior;
     if (signal?.aborted) throw createAbortError();
-    return await persistPendingUploadFileSerial(options);
+    if (storeGeneration !== startGeneration) return { persisted: false, snapshotFile: null };
+    return await persistPendingUploadFileSerial(options, startGeneration);
   } finally {
     removeInFlightPersist(clientUploadId);
     if (inFlightPersistQueues.get(clientUploadId) === queueTail) {
@@ -261,17 +312,22 @@ async function persistPendingUploadFileSerial(options: {
   serverId: string;
   sessionName: string;
   composerKey: string;
+  accountUserId?: string | null;
+  externalRelayOrigin?: string | null;
   file: File;
   signal?: AbortSignal;
   preferRelay?: boolean;
-}): Promise<{ persisted: boolean; snapshotFile: File | null }> {
+}, startGeneration: number): Promise<{ persisted: boolean; snapshotFile: File | null }> {
   const { clientUploadId, serverId, sessionName, composerKey, file, signal, preferRelay } = options;
+  const accountUserId = normalizeAccountUserId(options.accountUserId);
+  const externalRelayOrigin = normalizeExternalRelayOrigin(options.externalRelayOrigin);
   let db: IDBDatabase;
   try {
     db = await openPendingDb();
   } catch {
     return { persisted: false, snapshotFile: null };
   }
+  if (storeGeneration !== startGeneration) return { persisted: false, snapshotFile: null };
 
   const mimeType = file.type || 'application/octet-stream';
   const chunkCount = file.size === 0 ? 0 : Math.ceil(file.size / PENDING_UPLOAD_CHUNK_BYTES);
@@ -282,6 +338,8 @@ async function persistPendingUploadFileSerial(options: {
     serverId,
     sessionName,
     composerKey,
+    ...(accountUserId ? { accountUserId } : {}),
+    ...(externalRelayOrigin ? { externalRelayOrigin } : {}),
     name: file.name,
     mimeType,
     size: file.size,
@@ -344,6 +402,10 @@ async function persistPendingUploadFileSerial(options: {
         await deletePendingUpload(clientUploadId);
         throw createAbortError();
       }
+      if (storeGeneration !== startGeneration) {
+        await deletePendingUpload(clientUploadId);
+        return { persisted: false, snapshotFile: null };
+      }
       const chunkTx = db.transaction(CHUNK_STORE_NAME, 'readwrite');
       chunkTx.objectStore(CHUNK_STORE_NAME).put({
         clientUploadId,
@@ -357,11 +419,19 @@ async function persistPendingUploadFileSerial(options: {
       await deletePendingUpload(clientUploadId);
       throw createAbortError();
     }
+    if (storeGeneration !== startGeneration) {
+      await deletePendingUpload(clientUploadId);
+      return { persisted: false, snapshotFile: null };
+    }
 
     const completeMeta: PendingUploadMeta = { ...meta, complete: true };
     const finalizeTx = db.transaction(META_STORE_NAME, 'readwrite');
     finalizeTx.objectStore(META_STORE_NAME).put(completeMeta);
     await awaitTx(finalizeTx);
+    if (storeGeneration !== startGeneration) {
+      await deletePendingUpload(clientUploadId);
+      return { persisted: false, snapshotFile: null };
+    }
 
     const snapshotFile = await readChunkedFileFromDb(db, completeMeta);
     if (signal?.aborted) throw createAbortError();
@@ -378,8 +448,13 @@ async function persistPendingUploadFileSerial(options: {
 export async function listPendingUploadsForKey(
   composerKey: string,
   serverId: string,
+  options?: { accountUserId?: string | null; externalRelayOrigin?: string | null },
 ): Promise<PendingUploadEntry[]> {
+  ensureAuthCleanup();
   if (!hasIndexedDb() || !composerKey || !serverId) return [];
+  const startGeneration = storeGeneration;
+  const expectedAccountUserId = normalizeAccountUserId(options?.accountUserId);
+  const expectedRelayOrigin = normalizeExternalRelayOrigin(options?.externalRelayOrigin);
   try {
     const db = await openPendingDb();
     const tx = db.transaction([META_STORE_NAME, CHUNK_STORE_NAME], 'readwrite');
@@ -399,16 +474,32 @@ export async function listPendingUploadsForKey(
         deleteUploadChunks(chunkStore, item.clientUploadId);
         continue;
       }
+      const itemAccountUserId = typeof item.accountUserId === 'string' && item.accountUserId.trim()
+        ? item.accountUserId.trim()
+        : null;
+      if (expectedAccountUserId !== null) {
+        // Fail closed: reject records belonging to another account or lacking account ownership.
+        if (itemAccountUserId !== expectedAccountUserId) continue;
+      } else if (itemAccountUserId !== null) {
+        // Unauthenticated context must never recover an authenticated user's files.
+        continue;
+      }
+      const itemRelayOrigin = normalizeExternalRelayOrigin(item.externalRelayOrigin);
+      if (expectedRelayOrigin !== null || itemRelayOrigin !== null) {
+        if (itemRelayOrigin !== expectedRelayOrigin) continue;
+      }
       if (item.composerKey === composerKey && item.serverId === serverId) {
         candidates.push(item);
       }
     }
     await awaitTx(tx);
+    if (storeGeneration !== startGeneration) return [];
 
     candidates.sort((a, b) => a.createdAt - b.createdAt);
     const entries: PendingUploadEntry[] = [];
     for (const meta of candidates) {
       const file = await readChunkedFileFromDb(db, meta);
+      if (storeGeneration !== startGeneration) return [];
       if (!file) {
         if (!isPersistInFlight(meta.clientUploadId)) {
           await deletePendingUpload(meta.clientUploadId);

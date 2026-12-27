@@ -21,9 +21,20 @@ import {
   type UpdateQuickCollabAgentInput,
 } from '../api/quick-collab.js';
 import { getPrimaryRelayOrigin, normalizeRelayOrigin } from '../multi-relay.js';
+import { getCurrentAuthScopeKey, registerAuthScopedCleanup } from '../stores/auth-scope.js';
 
 const EMPTY_AGENTS: QuickCollabAgentDto[] = [];
 const windowAgentsCache = new Map<string, QuickCollabAgentDto[]>();
+let quickCollabCacheGeneration = 0;
+let authCleanupRegistered = false;
+
+function ensureAuthCleanup(): void {
+  if (authCleanupRegistered) return;
+  authCleanupRegistered = true;
+  registerAuthScopedCleanup(() => {
+    clearQuickCollabAgentsCache();
+  });
+}
 
 function resolveRelayCacheKey(
   relayCacheScope: string | null | undefined,
@@ -118,6 +129,7 @@ export function useQuickCollabAgents(
   const relayOrigin = options?.relayOrigin ?? null;
   const relayCacheScope = options?.relayCacheScope ?? null;
   const windowKey = enabled ? makeWindowKey(accountScope, relayCacheScope, relayOrigin, hostServerId, hostSessionKey) : null;
+  ensureAuthCleanup();
   const [state, setState] = useState<{
     key: string | null;
     agents: QuickCollabAgentDto[];
@@ -148,6 +160,7 @@ export function useQuickCollabAgents(
       return EMPTY_AGENTS;
     }
     const seq = ++seqRef.current;
+    const startGen = quickCollabCacheGeneration;
     setState((prev) => (
       prev.key === key
         ? (prev.loading ? prev : { ...prev, loading: true, error: null })
@@ -155,12 +168,14 @@ export function useQuickCollabAgents(
     ));
     try {
       const next = await listQuickCollabAgents(sid, skey, requestOpts());
+      if (quickCollabCacheGeneration !== startGen) return EMPTY_AGENTS;
       windowAgentsCache.set(key, next);
       if (seqRef.current === seq && windowKeyRef.current === key) {
         setState({ key, agents: next, loading: false, error: null });
       }
       return next;
     } catch (err) {
+      if (quickCollabCacheGeneration !== startGen) return EMPTY_AGENTS;
       if (seqRef.current === seq && windowKeyRef.current === key) {
         setState((prev) => ({
           key,
@@ -206,6 +221,7 @@ export function useQuickCollabAgents(
     const skey = hostSessionKey?.trim() ?? '';
     const key = enabled ? makeWindowKey(accountScope, relayCacheScope, relayOrigin, sid, skey) : null;
     if (!key) return null;
+    const startGen = quickCollabCacheGeneration;
     const res = await addQuickCollabAgent(
       {
         hostServerId: sid,
@@ -214,6 +230,7 @@ export function useQuickCollabAgents(
       },
       requestOpts(),
     );
+    if (quickCollabCacheGeneration !== startGen) return null;
     if (res?.agent) {
       const cached = windowAgentsCache.get(key) ?? EMPTY_AGENTS;
       const idx = cached.findIndex((a) => a.id === res.agent.id);
@@ -243,7 +260,9 @@ export function useQuickCollabAgents(
   ): Promise<QuickCollabAgentDto | null> => {
     const key = windowKeyRef.current;
     if (!key) return null;
+    const startGen = quickCollabCacheGeneration;
     const res = await updateQuickCollabAgent(id, patch, requestOpts());
+    if (quickCollabCacheGeneration !== startGen) return null;
     if (res?.agent) {
       const cached = windowAgentsCache.get(key) ?? EMPTY_AGENTS;
       if (cached.length > 0) {
@@ -265,7 +284,9 @@ export function useQuickCollabAgents(
   const removeAgent = useCallback(async (id: string): Promise<boolean> => {
     const key = windowKeyRef.current;
     if (!key) return false;
+    const startGen = quickCollabCacheGeneration;
     await removeQuickCollabAgent(id, requestOpts());
+    if (quickCollabCacheGeneration !== startGen) return false;
     const cached = windowAgentsCache.get(key) ?? EMPTY_AGENTS;
     if (cached.length > 0) windowAgentsCache.set(key, cached.filter((a) => a.id !== id));
     if (windowKeyRef.current === key) {
@@ -303,37 +324,73 @@ export function dispatchOpenQuickCollabManager(): void {
 const closedThreadIds = new Set<string>();
 const closedThreadListeners = new Set<() => void>();
 
-export function markQuickCollabThreadClosed(threadId: string | null | undefined): void {
-  if (!threadId || closedThreadIds.has(threadId)) return;
-  closedThreadIds.add(threadId);
+export interface QuickCollabThreadScope {
+  relayOrigin?: string | null;
+  accountUserId?: string | null;
+  serverId?: string | null;
+}
+
+function closedThreadKey(threadId: string, scope?: QuickCollabThreadScope): string {
+  const authKey = getCurrentAuthScopeKey(scope?.relayOrigin, scope?.accountUserId);
+  const srv = scope?.serverId?.trim() ?? '';
+  return `${authKey}\0${srv}\0${threadId}`;
+}
+
+export function markQuickCollabThreadClosed(
+  threadId: string | null | undefined,
+  scope?: QuickCollabThreadScope,
+): void {
+  ensureAuthCleanup();
+  if (!threadId) return;
+  const key = closedThreadKey(threadId, scope);
+  if (closedThreadIds.has(key)) return;
+  closedThreadIds.add(key);
   for (const listener of closedThreadListeners) listener();
 }
 
-export function isQuickCollabThreadClosed(threadId: string | null | undefined): boolean {
-  return Boolean(threadId && closedThreadIds.has(threadId));
+export function isQuickCollabThreadClosed(
+  threadId: string | null | undefined,
+  scope?: QuickCollabThreadScope,
+): boolean {
+  ensureAuthCleanup();
+  return Boolean(threadId && closedThreadIds.has(closedThreadKey(threadId, scope)));
 }
 
 export function subscribeQuickCollabClosedThreads(listener: () => void): () => void {
+  ensureAuthCleanup();
   closedThreadListeners.add(listener);
   return () => {
     closedThreadListeners.delete(listener);
   };
 }
 
-export function useQuickCollabThreadClosed(threadId: string | undefined): boolean {
-  const [closed, setClosed] = useState(() => isQuickCollabThreadClosed(threadId));
+export function useQuickCollabThreadClosed(
+  threadId: string | undefined,
+  scope?: QuickCollabThreadScope,
+): boolean {
+  const relayOrigin = scope?.relayOrigin ?? null;
+  const accountUserId = scope?.accountUserId;
+  const serverId = scope?.serverId ?? null;
+  const [closed, setClosed] = useState(() => isQuickCollabThreadClosed(threadId, { relayOrigin, accountUserId, serverId }));
   useEffect(() => {
-    setClosed(isQuickCollabThreadClosed(threadId));
+    const resolvedScope = { relayOrigin, accountUserId, serverId };
+    setClosed(isQuickCollabThreadClosed(threadId, resolvedScope));
     if (!threadId) return;
     return subscribeQuickCollabClosedThreads(() => {
-      if (isQuickCollabThreadClosed(threadId)) setClosed(true);
+      setClosed(isQuickCollabThreadClosed(threadId, resolvedScope));
     });
-  }, [threadId]);
+  }, [threadId, relayOrigin, accountUserId, serverId]);
   return closed;
+}
+
+export function clearQuickCollabAgentsCache(): void {
+  quickCollabCacheGeneration += 1;
+  windowAgentsCache.clear();
+  closedThreadIds.clear();
+  for (const listener of closedThreadListeners) listener();
 }
 
 /** Test-only helper to clear the per-window cache between test cases. */
 export function __resetQuickCollabAgentsCacheForTests(): void {
-  windowAgentsCache.clear();
-  closedThreadIds.clear();
+  clearQuickCollabAgentsCache();
 }

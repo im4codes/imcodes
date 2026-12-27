@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from 'preact/compat';
 import { useEffect, useMemo } from 'preact/hooks';
 import { getUserPref, onUserPrefChanged, saveUserPref, type UserPrefChangedMeta } from '../api.js';
+import { registerAuthScopedCleanup } from '../stores/auth-scope.js';
 import { createSharedResource, type SharedResource } from '../stores/shared-resource.js';
 
 export interface UsePrefOptions<T> {
@@ -151,6 +152,29 @@ function schedulePrefRetry(entry: PrefEntry, error: unknown): void {
 
 const prefEntries = new Map<string, PrefEntry>();
 let prefDispatcherUnsubscribe: (() => void) | null = null;
+let prefAuthCleanupRegistered = false;
+
+function resetPrefCacheForAuthChange(): void {
+  const entries = Array.from(prefEntries.values());
+  prefEntries.clear();
+  for (const entry of entries) {
+    entry.disposeGeneration += 1;
+    clearPrefRetryState(entry);
+    entry.consumerCount = 0;
+    entry.primaryAuthoritative = false;
+    entry.hasLocalPrimaryWrite = false;
+    entry.migrationAttempted = false;
+    entry.needsLegacyRetry = false;
+    entry.recentLocalWrites.length = 0;
+    entry.resource.reset();
+  }
+}
+
+function ensurePrefAuthCleanup(): void {
+  if (prefAuthCleanupRegistered) return;
+  prefAuthCleanupRegistered = true;
+  registerAuthScopedCleanup(resetPrefCacheForAuthChange);
+}
 
 const noopSubscribe = () => () => undefined;
 const nullSnapshot = { value: null, loaded: false, loading: false, stale: false, error: null };
@@ -355,6 +379,7 @@ function createPrefEntry(key: string, legacyKeys: string[]): PrefEntry {
 }
 
 function getPrefEntry(key: string, legacyKey?: string | readonly string[]): PrefEntry {
+  ensurePrefAuthCleanup();
   ensurePrefDispatcher();
   const legacyKeys = normalizeLegacyKeys(key, legacyKey);
   let entry = prefEntries.get(key);
@@ -460,6 +485,7 @@ export function usePref<T = unknown>(key: string | null, opts?: UsePrefOptions<T
   };
 
   const save = async (value: T) => {
+    const startDisposeGen = entry.disposeGeneration;
     const raw = serializeForSave(value, opts?.serialize);
     const previousPrimaryAuthoritative = entry.primaryAuthoritative;
     const previousHasLocalPrimaryWrite = entry.hasLocalPrimaryWrite;
@@ -472,8 +498,10 @@ export function usePref<T = unknown>(key: string | null, opts?: UsePrefOptions<T
     try {
       await saveUserPref(key, raw);
     } catch (error) {
-      entry.primaryAuthoritative = previousPrimaryAuthoritative;
-      entry.hasLocalPrimaryWrite = previousHasLocalPrimaryWrite;
+      if (prefEntries.get(key) === entry && entry.disposeGeneration === startDisposeGen) {
+        entry.primaryAuthoritative = previousPrimaryAuthoritative;
+        entry.hasLocalPrimaryWrite = previousHasLocalPrimaryWrite;
+      }
       throw error;
     }
   };

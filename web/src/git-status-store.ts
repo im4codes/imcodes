@@ -17,6 +17,7 @@
  * idempotent — safe to request concurrently from many consumers.
  */
 import { useEffect, useState } from 'preact/hooks';
+import { getCurrentAuthScopeKey, registerAuthScopedCleanup } from './stores/auth-scope.js';
 import type { WsClient, ServerMessage } from './ws-client.js';
 
 export type ChangeFile = { path: string; code: string; additions?: number; deletions?: number };
@@ -67,6 +68,13 @@ const checkoutRefreshGenerationByKey = new Map<string, number>();
 const wsIds = new WeakMap<WsClient, number>();
 const wsBridges = new WeakMap<WsClient, () => void>();
 let nextWsId = 1;
+let authCleanupRegistered = false;
+
+function ensureAuthCleanup(): void {
+  if (authCleanupRegistered) return;
+  authCleanupRegistered = true;
+  registerAuthScopedCleanup(clearSharedChangesCache);
+}
 
 export function clearSharedChangesCache(): void {
   for (const entry of sharedChangesByKey.values()) {
@@ -98,12 +106,17 @@ export function getSharedChangesKey(
   serverId?: string | null,
   sessionName?: string | null,
 ): string {
+  ensureAuthCleanup();
+  const authKey = getCurrentAuthScopeKey(
+    ws?.getExternalRelayOrigin?.() ?? null,
+    ws?.getExplicitAccountUserId?.(),
+  );
   const trimmedServer = serverId?.trim();
   const trimmedSession = sessionName?.trim();
   const wsOrServer = trimmedServer ? `srv:${trimmedServer}` : `${getWsId(ws)}`;
   return trimmedSession
-    ? `${wsOrServer}::ses:${trimmedSession}::${repoPath}`
-    : `${wsOrServer}::${repoPath}`;
+    ? `${authKey}::${wsOrServer}::ses:${trimmedSession}::${repoPath}`
+    : `${authKey}::${wsOrServer}::${repoPath}`;
 }
 
 function touchSharedEntry(key: string, entry: SharedChangesEntry): void {

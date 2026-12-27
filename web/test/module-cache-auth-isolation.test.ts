@@ -1,0 +1,643 @@
+// @vitest-environment jsdom
+import 'fake-indexeddb/auto';
+import { IDBFactory } from 'fake-indexeddb';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+vi.mock('react-i18next', () => ({
+  useTranslation: () => ({
+    t: (key: string, opts?: { defaultValue?: string }) => opts?.defaultValue ?? key,
+    i18n: { language: 'en', resolvedLanguage: 'en' },
+  }),
+}));
+
+import * as api from '../src/api.js';
+import { configure, configureExpectedUserId } from '../src/api.js';
+import { usePref, __resetPrefCacheForTests } from '../src/hooks/usePref.js';
+import {
+  clearMessagePinsCache,
+  useMessagePins,
+} from '../src/hooks/useMessagePins.js';
+import {
+  clearAllSupervisionTaskConsoleCaches,
+  readSupervisionTaskConsoleCache,
+  writeSupervisionTaskConsoleCache,
+} from '../src/supervision-task-console-cache.js';
+import { createSupervisionTaskConsoleState } from '../src/supervision-task-console-reducer.js';
+import { createSharedResource, __resetSharedResourcesForTests } from '../src/stores/shared-resource.js';
+import {
+  listPendingUploadsForKey,
+  persistPendingUploadFile,
+  resetPendingUploadStoreForTests,
+} from '../src/pending-upload-store.js';
+import {
+  clearAttachmentPreviewCache,
+  getAttachmentPreview,
+  rememberAttachmentPreview,
+} from '../src/attachment-preview-cache.js';
+import {
+  readCachedTransportModels,
+  writeCachedTransportModels,
+  __clearTransportModelCacheForTests,
+} from '../src/hooks/useTransportModels.js';
+import {
+  isQuickCollabThreadClosed,
+  markQuickCollabThreadClosed,
+  __resetQuickCollabAgentsCacheForTests,
+} from '../src/hooks/useQuickCollabAgents.js';
+import {
+  getCachedTaskPairBrief,
+  receiveTaskPairBrief,
+  resetTaskPairBriefStoreForTests,
+  setTaskPairBriefRequester,
+} from '../src/task-pair-brief-store.js';
+import {
+  clearFileBrowserCache,
+  getFileBrowserCache,
+  makeFileBrowserCacheKey,
+  setFileBrowserCache,
+} from '../src/file-browser-cache.js';
+import {
+  clearRepoPageCache,
+  getRepoPageCache,
+  makeRepoPageCacheKey,
+  setRepoPageCache,
+} from '../src/repo-page-cache.js';
+import {
+  clearCachedServerSessions,
+  readCachedServerSessions,
+  writeCachedServerSessions,
+} from '../src/session-list-cache.js';
+import {
+  GLOBAL_TASK_PINNED_BRAINS_STORAGE_KEY,
+  clearGlobalTaskModeSessionState,
+  globalTaskModeStore,
+  setGlobalTaskModeAuthScope,
+} from '../src/global-task-mode-store.js';
+import {
+  clearCostTracker,
+  getMonthlyCost,
+  getSessionCost,
+  recordCost,
+} from '../src/cost-tracker.js';
+import {
+  getSharedChangesKey,
+  __resetSharedChangesForTests,
+} from '../src/git-status-store.js';
+import {
+  getSessionRepoContext,
+  ingestSessionRepoContext,
+  makeSessionRepoContextKey,
+  __resetSessionRepoContextStoreForTests,
+} from '../src/session-repo-context-store.js';
+import {
+  clearActiveRulingCache,
+  getScopedRulingId,
+} from '../src/components/TaskPairDecisionPanel.js';
+import {
+  buildExecutionPoolQuickSwitchScopeKey,
+  resetExecutionPoolQuickSwitchStoreForTests,
+} from '../src/execution-pool-quick-switch-store.js';
+import {
+  clearServerTabState,
+  readServerSession,
+  writeServerSession,
+} from '../src/server-tab-state.js';
+import {
+  readFileRelayMode,
+  readServerDefaultUploadTransport,
+  saveFileRelayMode,
+  saveServerDefaultUploadTransport,
+} from '../src/r2-relay-preference.js';
+import {
+  clearCodexModelPreferences,
+  loadCodexModelPreference,
+  saveCodexModelPreference,
+} from '../src/codex-model-preference.js';
+import {
+  clearAgyModelPreferences,
+  loadAgyModelPreference,
+  saveAgyModelPreference,
+} from '../src/agy-model-preference.js';
+import {
+  readPendingMachineTerminalCloses,
+  recordPendingMachineTerminalClose,
+} from '../src/controlled-node-terminal.js';
+import {
+  getServerAgentSkillOps,
+  markServerSkillInstalled,
+  resetAgentSkillsStoreForTests,
+  syncServerAgentSkillOps,
+  useServerRecentlyInstalledSkills,
+} from '../src/api/agent-skills-store.js';
+import { render, cleanup } from '@testing-library/preact';
+import { h } from 'preact';
+import { FILE_RELAY_MODE } from '@shared/r2-relay.js';
+import type { SessionInfo } from '../src/types.js';
+import { TASK_PAIR_DECISION_KIND } from '@shared/task-pair-decision.js';
+import { AGENT_SKILLS_ACTION, AGENT_SKILL_OP_PHASE } from '@shared/agent-skills.js';
+import type { WsClient } from '../src/ws-client.js';
+
+function makeFile(content: string, name: string, type = 'image/png'): File {
+  return new File([content], name, { type, lastModified: 1000 });
+}
+
+function makeMockWs(origin: string | null = null, accountUserId?: string | null): WsClient {
+  return {
+    getExternalRelayOrigin: () => origin,
+    getExplicitAccountUserId: () => accountUserId,
+  } as unknown as WsClient;
+}
+
+describe('module-level cache & singleton cross-account / cross-relay isolation', () => {
+  beforeEach(() => {
+    localStorage.clear();
+    sessionStorage.clear();
+    vi.stubGlobal('indexedDB', new IDBFactory());
+    configure('https://relay-1.example.test');
+    configureExpectedUserId('user-a');
+    __resetSharedResourcesForTests();
+    resetPendingUploadStoreForTests();
+    clearAttachmentPreviewCache();
+    __clearTransportModelCacheForTests();
+    __resetQuickCollabAgentsCacheForTests();
+    resetTaskPairBriefStoreForTests();
+    clearFileBrowserCache();
+    clearRepoPageCache();
+    clearCachedServerSessions();
+    clearGlobalTaskModeSessionState();
+    clearCostTracker();
+    __resetSharedChangesForTests();
+    __resetSessionRepoContextStoreForTests();
+    clearActiveRulingCache();
+    resetExecutionPoolQuickSwitchStoreForTests();
+    clearServerTabState();
+    clearCodexModelPreferences();
+    clearAgyModelPreferences();
+    resetAgentSkillsStoreForTests();
+    __resetPrefCacheForTests();
+    clearMessagePinsCache();
+    clearAllSupervisionTaskConsoleCaches();
+  });
+
+  afterEach(() => {
+    cleanup();
+    configureExpectedUserId(null);
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('SharedResource resets on native account switch, preserves subscribers, and drops stale in-flight replies', async () => {
+    let resolveFirst!: (val: string[] | null) => void;
+    let callCount = 0;
+    const resource = createSharedResource<string[]>({
+      fetcher: () => {
+        callCount += 1;
+        if (callCount === 1) {
+          return new Promise<string[] | null>((resolve) => {
+            resolveFirst = resolve;
+          });
+        }
+        return Promise.resolve(['user-b-alias']);
+      },
+    });
+
+    const listener = vi.fn();
+    const unsub = resource.subscribe(listener);
+    const firstPromise = resource.reload();
+    expect(resource.peek().loading).toBe(true);
+
+    // Switch account while Account A's fetch is still in flight.
+    configureExpectedUserId('user-b');
+    expect(resource.peek()).toEqual({
+      value: null,
+      loaded: false,
+      loading: false,
+      stale: false,
+      error: null,
+    });
+    expect(listener).toHaveBeenCalled();
+
+    // Late resolution from Account A must be dropped completely.
+    resolveFirst(['user-a-secret-alias']);
+    await firstPromise;
+    expect(resource.peek().value).toBeNull();
+    expect(resource.peek().loaded).toBe(false);
+
+    // Subscriber is still attached and reload for Account B succeeds cleanly.
+    const second = await resource.reload();
+    expect(second).toEqual(['user-b-alias']);
+    expect(resource.peek().value).toEqual(['user-b-alias']);
+    unsub();
+  });
+
+  it('pending-upload-store isolates accountUserId & externalRelayOrigin and wipes on account switch', async () => {
+    const fileA = makeFile('secret-from-user-a', 'secret.bin', 'application/octet-stream');
+    const saved = await persistPendingUploadFile({
+      clientUploadId: 'upl-a-1',
+      serverId: 'srv-1',
+      sessionName: 'deck_cd_brain',
+      composerKey: 'composer:srv-1:session:deck_cd_brain',
+      file: fileA,
+    });
+    expect(saved.persisted).toBe(true);
+
+    // Same account sees the file.
+    const sameUser = await listPendingUploadsForKey('composer:srv-1:session:deck_cd_brain', 'srv-1');
+    expect(sameUser).toHaveLength(1);
+    expect(sameUser[0]!.meta.accountUserId).toBe('user-a');
+
+    // Different external relay origin cannot see primary relay upload.
+    const otherRelay = await listPendingUploadsForKey(
+      'composer:srv-1:session:deck_cd_brain',
+      'srv-1',
+      { externalRelayOrigin: 'https://relay-2.example.test' },
+    );
+    expect(otherRelay).toEqual([]);
+
+    // Switching to Account B prevents recovery IMMEDIATELY (even synchronously before wipe completes).
+    configureExpectedUserId('user-b');
+    const userBEntries = await listPendingUploadsForKey('composer:srv-1:session:deck_cd_brain', 'srv-1');
+    expect(userBEntries).toEqual([]);
+
+    // Switching back to Account A also finds nothing because auth change wiped the store.
+    configureExpectedUserId('user-a');
+    const backToA = await listPendingUploadsForKey('composer:srv-1:session:deck_cd_brain', 'srv-1');
+    expect(backToA).toEqual([]);
+  });
+
+  it('pending-upload-store rejects unowned legacy records when authenticated and rejects auth records when signed out', async () => {
+    const unowned = await persistPendingUploadFile({
+      clientUploadId: 'upl-legacy',
+      serverId: 'srv-1',
+      sessionName: 'deck_cd_brain',
+      composerKey: 'composer:srv-1:session:deck_cd_brain',
+      accountUserId: null,
+      file: makeFile('legacy', 'legacy.txt', 'text/plain'),
+    });
+    expect(unowned.persisted).toBe(true);
+
+    // Authenticated user MUST fail closed on unowned record.
+    expect(await listPendingUploadsForKey('composer:srv-1:session:deck_cd_brain', 'srv-1')).toEqual([]);
+
+    // Authenticated upload MUST NOT be visible after logout.
+    await persistPendingUploadFile({
+      clientUploadId: 'upl-auth-a',
+      serverId: 'srv-1',
+      sessionName: 'deck_cd_brain',
+      composerKey: 'composer:srv-1:session:deck_cd_brain',
+      file: makeFile('auth-data', 'secret.txt', 'text/plain'),
+    });
+    configureExpectedUserId(null);
+    expect(await listPendingUploadsForKey('composer:srv-1:session:deck_cd_brain', 'srv-1')).toEqual([]);
+  });
+
+  it('attachment-preview-cache scopes by (relay, account, server, session, path) and revokes Object URLs on logout', () => {
+    let seq = 0;
+    const origCreate = Object.getOwnPropertyDescriptor(URL, 'createObjectURL');
+    const origRevoke = Object.getOwnPropertyDescriptor(URL, 'revokeObjectURL');
+    const createSpy = vi.fn(() => `blob:mock-${++seq}`);
+    const revokeSpy = vi.fn();
+    Object.defineProperty(URL, 'createObjectURL', { value: createSpy, configurable: true, writable: true });
+    Object.defineProperty(URL, 'revokeObjectURL', { value: revokeSpy, configurable: true, writable: true });
+
+    try {
+      const file = makeFile('png-bytes', 'shot.png', 'image/png');
+      rememberAttachmentPreview('/uploads/abc/shot.png', file, { serverId: 'srv-1', sessionName: 'deck_a' });
+      expect(createSpy).toHaveBeenCalledTimes(1);
+      expect(getAttachmentPreview('/uploads/abc/shot.png', { serverId: 'srv-1', sessionName: 'deck_a' })).toBe('blob:mock-1');
+      expect(getAttachmentPreview('/uploads/abc/shot.png', { serverId: 'srv-2', sessionName: 'deck_a' })).toBeUndefined();
+      expect(getAttachmentPreview('/uploads/abc/shot.png', {
+        serverId: 'srv-1',
+        sessionName: 'deck_a',
+        externalRelayOrigin: 'https://relay-2.example.test',
+      })).toBeUndefined();
+
+      // Logout must purge map and revoke Object URLs.
+      configureExpectedUserId(null);
+      expect(getAttachmentPreview('/uploads/abc/shot.png', { serverId: 'srv-1', sessionName: 'deck_a' })).toBeUndefined();
+      expect(revokeSpy).toHaveBeenCalledWith('blob:mock-1');
+    } finally {
+      if (origCreate) Object.defineProperty(URL, 'createObjectURL', origCreate);
+      else delete (URL as unknown as { createObjectURL?: unknown }).createObjectURL;
+      if (origRevoke) Object.defineProperty(URL, 'revokeObjectURL', origRevoke);
+      else delete (URL as unknown as { revokeObjectURL?: unknown }).revokeObjectURL;
+    }
+  });
+
+  it('useTransportModels removes global bare provider fallback and clears cache on auth change', () => {
+    writeCachedTransportModels('sess-1\0codex-sdk\0', 'codex-sdk', {
+      models: [{ id: 'custom-model-a' }],
+      isAuthenticated: true,
+    });
+    // Another session must NOT inherit custom-model-a via a bare `\0codex-sdk\0` key.
+    const otherSession = readCachedTransportModels('sess-2\0codex-sdk\0', 'codex-sdk');
+    expect(otherSession?.hasLiveCatalog).toBeFalsy();
+    expect(otherSession?.models.some((m) => m.id === 'custom-model-a')).toBe(false);
+
+    // Same session hits live cache under Account A.
+    expect(readCachedTransportModels('sess-1\0codex-sdk\0', 'codex-sdk')?.hasLiveCatalog).toBe(true);
+
+    // Switching to Account B clears memory + sessionStorage.
+    configureExpectedUserId('user-b');
+    const afterSwitch = readCachedTransportModels('sess-1\0codex-sdk\0', 'codex-sdk');
+    expect(afterSwitch?.hasLiveCatalog).toBeFalsy();
+    expect(sessionStorage.length).toBe(0);
+  });
+
+  it('useQuickCollabAgents & task-pair-brief-store scope and clear on auth switch', () => {
+    markQuickCollabThreadClosed('thread-1', { serverId: 'srv-1' });
+    expect(isQuickCollabThreadClosed('thread-1', { serverId: 'srv-1' })).toBe(true);
+    expect(isQuickCollabThreadClosed('thread-1', { serverId: 'srv-2' })).toBe(false);
+    expect(isQuickCollabThreadClosed('thread-1', {
+      serverId: 'srv-1',
+      relayOrigin: 'https://relay-2.example.test',
+    })).toBe(false);
+
+    const requester = vi.fn();
+    setTaskPairBriefRequester(requester);
+    receiveTaskPairBrief('tsk_1', 'rev_same', 'Account A brief');
+    expect(getCachedTaskPairBrief('rev_same')).toBe('Account A brief');
+
+    configureExpectedUserId('user-b');
+    expect(isQuickCollabThreadClosed('thread-1', { serverId: 'srv-1' })).toBe(false);
+    expect(getCachedTaskPairBrief('rev_same')).toBeUndefined();
+  });
+
+  it('file-browser-cache, repo-page-cache, and session-list-cache isolate auth scope & relay origin', () => {
+    const fbA = makeFileBrowserCacheKey({ serverId: 'srv-1', startPath: '/repo', includeFiles: true, showHidden: false });
+    const fbRelay2 = makeFileBrowserCacheKey({
+      serverId: 'srv-1',
+      externalRelayOrigin: 'https://relay-2.example.test',
+      startPath: '/repo',
+      includeFiles: true,
+      showHidden: false,
+    });
+    expect(fbA).not.toBe(fbRelay2);
+    setFileBrowserCache(fbA, { data: [], currentLabel: '/repo', expandedPaths: [], modifiedFiles: [], updatedAt: 1 });
+    expect(getFileBrowserCache(fbA)).not.toBeNull();
+
+    const repoA = makeRepoPageCacheKey({ serverId: 'srv-1', projectDir: '/repo' });
+    const repoRelay2 = makeRepoPageCacheKey({
+      serverId: 'srv-1',
+      externalRelayOrigin: 'https://relay-2.example.test',
+      projectDir: '/repo',
+    });
+    expect(repoA).not.toBe(repoRelay2);
+    setRepoPageCache(repoA, {
+      context: { owner: 'a' },
+      tabs: {
+        issues: { items: [], page: 1, hasMore: false, loading: false, refreshing: false, error: null, fetched: false },
+        prs: { items: [], page: 1, hasMore: false, loading: false, refreshing: false, error: null, fetched: false },
+        branches: { items: [], page: 1, hasMore: false, loading: false, refreshing: false, error: null, fetched: false },
+        commits: { items: [], page: 1, hasMore: false, loading: false, refreshing: false, error: null, fetched: false },
+        actions: { items: [], page: 1, hasMore: false, loading: false, refreshing: false, error: null, fetched: false },
+      },
+      expandedKey: null,
+      detailData: [],
+      callbacks: [],
+      callbackRuntimeEnabled: false,
+      updatedAt: 1,
+    });
+    expect(getRepoPageCache(repoA)).not.toBeNull();
+
+    const sampleSession: SessionInfo = {
+      name: 'deck_app_brain',
+      project: 'app',
+      role: 'brain',
+      agentType: 'claude-code-sdk',
+      state: 'idle',
+    };
+    writeCachedServerSessions('srv-1', [sampleSession]);
+    expect(readCachedServerSessions('srv-1')).toHaveLength(1);
+    expect(readCachedServerSessions('srv-1', undefined, { externalRelayOrigin: 'https://relay-2.example.test' })).toEqual([]);
+
+    configureExpectedUserId('user-b');
+    expect(getFileBrowserCache(fbA)).toBeNull();
+    expect(getRepoPageCache(repoA)).toBeNull();
+    expect(readCachedServerSessions('srv-1')).toEqual([]);
+  });
+
+  it('global-task-mode-store partitions pinnedBrains/recentBrains by authScopeKey and clears memory on setAuthScope', () => {
+    setGlobalTaskModeAuthScope({ baseUrl: 'https://relay-1.example.test', userId: 'user-a' }, { sync: false });
+    globalTaskModeStore.togglePinnedBrain({ serverId: 'srv-1', sessionName: 'deck_a_brain' });
+    globalTaskModeStore.recordRecentBrain({ serverId: 'srv-1', sessionName: 'deck_a_brain' });
+    expect(globalTaskModeStore.getState().pinnedBrains).toHaveLength(1);
+    expect(globalTaskModeStore.getState().recentBrains).toHaveLength(1);
+
+    // Switching to Account B clears in-memory state and loads Account B's empty pinned/recent lists.
+    setGlobalTaskModeAuthScope({ baseUrl: 'https://relay-1.example.test', userId: 'user-b' }, { sync: false });
+    expect(globalTaskModeStore.getState().pinnedBrains).toEqual([]);
+    expect(globalTaskModeStore.getState().recentBrains).toEqual([]);
+
+    // Unscoped/foreign storage event must be ignored while running.
+    const foreignHandler = (globalTaskModeStore as unknown as {
+      handleStorageEvent: (e: StorageEvent) => void;
+      running: boolean;
+    });
+    const prevRunning = foreignHandler.running;
+    foreignHandler.running = true;
+    try {
+      foreignHandler.handleStorageEvent(new StorageEvent('storage', {
+        key: GLOBAL_TASK_PINNED_BRAINS_STORAGE_KEY,
+        newValue: JSON.stringify({ v: [{ serverId: 'srv-evil', sessionName: 'deck_evil' }], t: Date.now() }),
+      }));
+      expect(globalTaskModeStore.getState().pinnedBrains).toEqual([]);
+    } finally {
+      foreignHandler.running = prevRunning;
+    }
+
+    // Switching back to Account A restores Account A's partitioned lists.
+    setGlobalTaskModeAuthScope({ baseUrl: 'https://relay-1.example.test', userId: 'user-a' }, { sync: false });
+    expect(globalTaskModeStore.getState().pinnedBrains).toHaveLength(1);
+    expect(globalTaskModeStore.getState().recentBrains).toHaveLength(1);
+  });
+
+  it('P2 caches (cost-tracker, git-status, repo-context, ruling, quick-switch, tab-state, model prefs, r2 prefs, controlled-node, agent-skills) isolate and clean up', () => {
+    // cost-tracker
+    recordCost('deck_cd_brain', 1.25, { serverId: 'srv-1' });
+    expect(getSessionCost('deck_cd_brain', { serverId: 'srv-1' })).toBeCloseTo(1.25);
+    expect(getSessionCost('deck_cd_brain', { serverId: 'srv-2' })).toBe(0);
+    expect(getMonthlyCost()).toBeCloseTo(1.25);
+
+    // git-status-store & session-repo-context-store
+    const key1 = getSharedChangesKey(makeMockWs('https://relay-1.example.test'), '/repo', 'srv-1');
+    const key2 = getSharedChangesKey(makeMockWs('https://relay-2.example.test'), '/repo', 'srv-1');
+    expect(key1).not.toBe(key2);
+    ingestSessionRepoContext({ sessionId: 'deck_a', projectDir: '/repo', serverId: 'srv-1', context: { owner: 'user-a' } });
+    expect(getSessionRepoContext('deck_a', '/repo', 'srv-1')?.info?.owner).toBe('user-a');
+
+    // TaskPairDecisionPanel ruling cache
+    expect(getScopedRulingId('tsk_1', 'r1', 'q1', {
+      id: 'dec-a',
+      project: 'p',
+      taskId: 'tsk_1',
+      round: 1,
+      kind: TASK_PAIR_DECISION_KIND.DECISION,
+      conclusion: 'ok',
+      summary: 'ok',
+      author: 'user-a',
+      at: 1,
+    })).toBe('dec-a');
+
+    // execution-pool-quick-switch-store key
+    const qsA = buildExecutionPoolQuickSwitchScopeKey('srv-1', 'deck_cd_brain');
+    const qsRelay2 = buildExecutionPoolQuickSwitchScopeKey('srv-1', 'deck_cd_brain', {
+      externalRelayOrigin: 'https://relay-2.example.test',
+    });
+    expect(qsA).not.toBe(qsRelay2);
+
+    // server-tab-state
+    writeServerSession('srv-1', 'deck_a_brain');
+    expect(readServerSession('srv-1')).toBe('deck_a_brain');
+
+    // r2-relay-preference (origin + userId + serverId)
+    saveFileRelayMode('user-a', FILE_RELAY_MODE.R2, 'https://relay-1.example.test');
+    saveServerDefaultUploadTransport('user-a', 'srv-1', FILE_RELAY_MODE.R2, 'https://relay-1.example.test');
+    expect(readFileRelayMode('user-a', 'https://relay-1.example.test')).toBe(FILE_RELAY_MODE.R2);
+    expect(readFileRelayMode('user-a', 'https://relay-2.example.test')).toBe(FILE_RELAY_MODE.DIRECT);
+    expect(readServerDefaultUploadTransport('user-a', 'srv-1', 'https://relay-2.example.test')).toBeNull();
+
+    // codex / agy model preferences
+    saveCodexModelPreference('gpt-6.2-sol', 'deck_cd_brain');
+    saveAgyModelPreference('gemini-helium-high', 'deck_cd_brain');
+    expect(loadCodexModelPreference('deck_cd_brain')).toBe('gpt-6.2-sol');
+    expect(loadAgyModelPreference('deck_cd_brain')).toBe('gemini-helium-high');
+
+    // controlled-node-terminal encodeURIComponent collision safety
+    recordPendingMachineTerminalClose({
+      terminalId: 't1',
+      reason: 'close',
+      serverId: 'a:b',
+      accountScope: 'user',
+    });
+    recordPendingMachineTerminalClose({
+      terminalId: 't2',
+      reason: 'close',
+      serverId: 'b',
+      accountScope: 'user:a',
+    });
+    expect(readPendingMachineTerminalCloses({ serverId: 'a:b', accountScope: 'user' }).map((r) => r.terminalId)).toEqual(['t1']);
+    expect(readPendingMachineTerminalCloses({ serverId: 'b', accountScope: 'user:a' }).map((r) => r.terminalId)).toEqual(['t2']);
+
+    // agent-skills-store
+    markServerSkillInstalled('srv-1', 'repo:skill-a');
+    syncServerAgentSkillOps('srv-1', [{
+      opId: 'op-1',
+      action: AGENT_SKILLS_ACTION.ADD,
+      source: 'repo',
+      names: ['skill-a'],
+      phase: AGENT_SKILL_OP_PHASE.QUEUED,
+      startedAt: Date.now(),
+    }]);
+    expect(getServerAgentSkillOps('srv-1')).toHaveLength(1);
+    let capturedInstalled: ReadonlySet<string> = new Set();
+    function Probe() {
+      capturedInstalled = useServerRecentlyInstalledSkills('srv-1');
+      return null;
+    }
+    render(h(Probe, {}));
+    expect(capturedInstalled.has('repo:skill-a')).toBe(true);
+
+    // Switch account -> every P2 cache clears cleanly.
+    configureExpectedUserId('user-b');
+    expect(getSessionCost('deck_cd_brain', { serverId: 'srv-1' })).toBe(0);
+    expect(getMonthlyCost()).toBe(0);
+    expect(getSessionRepoContext('deck_a', '/repo', 'srv-1')).toBeNull();
+    expect(getScopedRulingId('tsk_1', 'r1', 'q1')).toBeUndefined();
+    expect(readServerSession('srv-1')).toBeNull();
+    expect(loadCodexModelPreference('deck_cd_brain')).toBeNull();
+    expect(loadAgyModelPreference('deck_cd_brain')).toBeNull();
+    expect(getServerAgentSkillOps('srv-1')).toEqual([]);
+  });
+
+  it('usePref resets on native account switch and discards in-flight Account A reads', async () => {
+    let resolveA!: (val: unknown) => void;
+    const getUserPrefSpy = vi.spyOn(api, 'getUserPref').mockImplementation((key) => {
+      if (key !== 'pref.test.scope') return Promise.resolve(null);
+      if (getUserPrefSpy.mock.calls.length === 1) {
+        return new Promise((resolve) => { resolveA = resolve; });
+      }
+      return Promise.resolve('value-for-b');
+    });
+
+    let latest: { value: unknown; loaded: boolean } = { value: null, loaded: false };
+    function PrefProbe() {
+      const res = usePref<string>('pref.test.scope');
+      latest = { value: res.value, loaded: res.loaded };
+      return null;
+    }
+
+    const { rerender } = render(h(PrefProbe, {}));
+    await vi.waitFor(() => expect(getUserPrefSpy).toHaveBeenCalledTimes(1));
+
+    // Switch account before Account A's read finishes.
+    configureExpectedUserId('user-b');
+    rerender(h(PrefProbe, {}));
+    resolveA('secret-value-for-a');
+    await Promise.resolve();
+    await Promise.resolve();
+
+    await vi.waitFor(() => expect(latest.value).toBe('value-for-b'));
+    expect(latest.loaded).toBe(true);
+  });
+
+  it('useMessagePins & supervision-task-console-cache isolate relayOrigin/account and clear on auth change', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(
+      JSON.stringify({ pins: [{ id: 'pin-a', serverId: 'srv-1', sessionName: 'deck_a', eventId: 'e1', previewText: 'secret-a', createdAt: 1 }] }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    ));
+    let pinsCount = 0;
+    function PinProbe(props: { relay?: string | null }) {
+      const res = useMessagePins('srv-1', 'deck_a', true, props.relay ? { externalRelayOrigin: props.relay } : undefined);
+      pinsCount = res.pins.length;
+      return null;
+    }
+    const view = render(h(PinProbe, {}));
+    await vi.waitFor(() => expect(pinsCount).toBe(1));
+    fetchSpy.mockClear();
+
+    // Switching account purges cached pins immediately.
+    configureExpectedUserId('user-b');
+    view.unmount();
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // supervision-task-console-cache isolates relayOrigin and clears on auth switch.
+    const baseState = {
+      ...createSupervisionTaskConsoleState({
+        projectName: 'proj',
+        coordinatorSessionName: 'deck_proj_brain',
+      }),
+      hasAuthoritativeSnapshot: true,
+    };
+    writeSupervisionTaskConsoleCache({
+      userId: 'user-b',
+      serverId: 'srv-1',
+      projectName: 'proj',
+      coordinatorSessionName: 'deck_proj_brain',
+      relayOrigin: 'https://relay-1.example.test',
+    }, baseState);
+    expect(readSupervisionTaskConsoleCache({
+      userId: 'user-b',
+      serverId: 'srv-1',
+      projectName: 'proj',
+      coordinatorSessionName: 'deck_proj_brain',
+      relayOrigin: 'https://relay-1.example.test',
+    })).not.toBeNull();
+    expect(readSupervisionTaskConsoleCache({
+      userId: 'user-b',
+      serverId: 'srv-1',
+      projectName: 'proj',
+      coordinatorSessionName: 'deck_proj_brain',
+      relayOrigin: 'https://relay-2.example.test',
+    })).toBeNull();
+
+    configureExpectedUserId('user-c');
+    expect(readSupervisionTaskConsoleCache({
+      userId: 'user-b',
+      serverId: 'srv-1',
+      projectName: 'proj',
+      coordinatorSessionName: 'deck_proj_brain',
+      relayOrigin: 'https://relay-1.example.test',
+    })).toBeNull();
+  });
+});

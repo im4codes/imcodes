@@ -128,6 +128,7 @@ import {
   setFileBrowserCache,
 } from '../file-browser-cache.js';
 import { FILE_BROWSER_SNAPSHOT_KEY_PREFIX } from '../local-storage-quota.js';
+import { getCurrentAuthScopeKey, registerAuthScopedCleanup } from '../stores/auth-scope.js';
 import { loadFsLocalImagePreview } from '../fs-local-image-preview.js';
 import { prewarmOnlyOfficeComponents } from '../onlyoffice-preload.js';
 import { resizeHandleHoverEvents } from './window-resize.js';
@@ -331,16 +332,47 @@ interface FileBrowserSnapshot {
 
 const FILE_BROWSER_SNAPSHOT_TTL_MS = 5 * 60_000;
 const FILE_BROWSER_SNAPSHOT_MAX_NODES = 400;
+let fileBrowserSnapshotCleanupRegistered = false;
+
+export function clearFileBrowserSnapshots(): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    const keys: string[] = [];
+    for (let i = 0; i < localStorage.length; i += 1) {
+      const key = localStorage.key(i);
+      if (key && key.startsWith(`${FILE_BROWSER_SNAPSHOT_KEY_PREFIX}:`)) {
+        keys.push(key);
+      }
+    }
+    for (const key of keys) {
+      localStorage.removeItem(key);
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+function ensureFileBrowserSnapshotCleanup(): void {
+  if (fileBrowserSnapshotCleanupRegistered) return;
+  fileBrowserSnapshotCleanupRegistered = true;
+  registerAuthScopedCleanup(clearFileBrowserSnapshots);
+}
 
 function buildFileBrowserSnapshotKey(
   startPath: string,
   includeFiles: boolean,
   showHidden: boolean,
   serverId?: string,
+  externalRelayOrigin?: string | null,
+  scopedSessionName?: string | null,
 ): string {
+  ensureFileBrowserSnapshotCleanup();
+  const authKey = getCurrentAuthScopeKey(externalRelayOrigin);
   return [
     FILE_BROWSER_SNAPSHOT_KEY_PREFIX,
+    encodeURIComponent(authKey),
     serverId || 'local',
+    scopedSessionName ? encodeURIComponent(scopedSessionName) : '',
     includeFiles ? 'files' : 'dirs',
     showHidden ? 'hidden' : 'visible',
     startPath,
@@ -364,9 +396,11 @@ function loadFileBrowserSnapshot(
   includeFiles: boolean,
   showHidden: boolean,
   serverId?: string,
+  externalRelayOrigin?: string | null,
+  scopedSessionName?: string | null,
 ): FileBrowserSnapshot | null {
   try {
-    const raw = localStorage.getItem(buildFileBrowserSnapshotKey(startPath, includeFiles, showHidden, serverId));
+    const raw = localStorage.getItem(buildFileBrowserSnapshotKey(startPath, includeFiles, showHidden, serverId, externalRelayOrigin, scopedSessionName));
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<FileBrowserSnapshot>;
     if (!parsed || typeof parsed !== 'object') return null;
@@ -389,6 +423,8 @@ function saveFileBrowserSnapshot(
   currentLabel: string,
   rootChildren: FsNode[],
   serverId?: string,
+  externalRelayOrigin?: string | null,
+  scopedSessionName?: string | null,
 ): void {
   try {
     if (countFsNodes(rootChildren) > FILE_BROWSER_SNAPSHOT_MAX_NODES) return;
@@ -398,7 +434,7 @@ function saveFileBrowserSnapshot(
       rootChildren,
     };
     localStorage.setItem(
-      buildFileBrowserSnapshotKey(startPath, includeFiles, showHidden, serverId),
+      buildFileBrowserSnapshotKey(startPath, includeFiles, showHidden, serverId, externalRelayOrigin, scopedSessionName),
       JSON.stringify(snapshot),
     );
   } catch {
@@ -733,6 +769,7 @@ export function FileBrowser({
   const uiLocale = i18n?.language || 'en';
   const includeFiles = mode !== 'dir-only';
   const scopedSessionName = scopeToSessionRoot ? sessionName : undefined;
+  const externalRelayOrigin = ws?.getExternalRelayOrigin?.() ?? null;
   const isMulti = mode === 'file-multi';
 
   const startPath = scopeToSessionRoot && (!initialPath || initialPath === '~')
@@ -743,10 +780,15 @@ export function FileBrowser({
   ));
   // A cached tree has no file details and no record of how it was listed, so
   // the table view always lists afresh.
-  const loadSnapshot: typeof loadFileBrowserSnapshot = (...args) => (listView || scopedSessionName ? null : loadFileBrowserSnapshot(...args));
+  const loadSnapshot: typeof loadFileBrowserSnapshot = (s, inc, hid, srv, ext, ses) => (
+    listView || scopedSessionName
+      ? null
+      : loadFileBrowserSnapshot(s, inc, hid, srv, ext ?? externalRelayOrigin, ses ?? scopedSessionName)
+  );
   const initialCacheKey = makeFileBrowserCacheKey({
     serverId,
     scopedSessionName,
+    externalRelayOrigin,
     startPath,
     includeFiles,
     showHidden: DEFAULT_SHOW_HIDDEN_FILES,
@@ -1171,7 +1213,7 @@ export function FileBrowser({
   useEffect(() => {
     const root = data[0];
     if (!root || root.isLoading || !root.children) return;
-    if (!listView && !scopedSessionName) saveFileBrowserSnapshot(startPath, includeFiles, showHidden, currentLabel, root.children, serverId);
+    if (!listView && !scopedSessionName) saveFileBrowserSnapshot(startPath, includeFiles, showHidden, currentLabel, root.children, serverId, externalRelayOrigin, scopedSessionName);
   }, [currentLabel, data, includeFiles, listView, serverId, showHidden, startPath]);
 
   const getActivePreviewCycle = useCallback((path?: string): PendingPreviewRequest | null => {

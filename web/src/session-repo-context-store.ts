@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'preact/hooks';
 import { FS_SESSION_ROOT_PATH } from '../../src/shared/transport/fs.js';
+import { getCurrentAuthScopeKey, registerAuthScopedCleanup } from './stores/auth-scope.js';
 
 export const PROJECT_REPO_CONTEXT_SESSION_ID = '*';
 
@@ -38,15 +39,25 @@ const SESSION_REPO_CONTEXT_MAX_ENTRIES = 60;
 const contextsByKey = new Map<string, SessionRepoContextSnapshot>();
 const listenersByKey = new Map<string, Set<Listener>>();
 const globalListeners = new Set<Listener>();
+let authCleanupRegistered = false;
+
+function ensureAuthCleanup(): void {
+  if (authCleanupRegistered) return;
+  authCleanupRegistered = true;
+  registerAuthScopedCleanup(clearSessionRepoContexts);
+}
 
 export function makeSessionRepoContextKey(
   sessionId: string | null | undefined,
   projectDir: string,
   serverId?: string | null,
+  scope?: { externalRelayOrigin?: string | null; accountUserId?: string | null },
 ): string {
+  ensureAuthCleanup();
+  const authKey = getCurrentAuthScopeKey(scope?.externalRelayOrigin, scope?.accountUserId);
   const session = sessionId?.trim() || PROJECT_REPO_CONTEXT_SESSION_ID;
   const server = serverId?.trim();
-  return server ? `${server}::${session}::${projectDir}` : `${session}::${projectDir}`;
+  return server ? `${authKey}::${server}::${session}::${projectDir}` : `${authKey}::${session}::${projectDir}`;
 }
 
 function setContextEntry(key: string, snapshot: SessionRepoContextSnapshot): void {

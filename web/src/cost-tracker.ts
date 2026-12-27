@@ -3,9 +3,48 @@
  * Stores deltas in localStorage, aggregated by week and month.
  * Only Claude Code emits costUsd; Codex and Gemini are token-only.
  */
+import { getCurrentAuthScopeKey, registerAuthScopedCleanup } from './stores/auth-scope.js';
+
+export interface CostTrackerScope {
+  serverId?: string | null;
+  externalRelayOrigin?: string | null;
+  accountUserId?: string | null;
+}
 
 const LEDGER_KEY = 'rcc_cost_ledger';
-const sessionHwmKey = (id: string) => `rcc_cost_s_${id}`;
+const SESSION_HWM_PREFIX = 'rcc_cost_s_';
+let authCleanupRegistered = false;
+
+function ensureAuthCleanup(): void {
+  if (authCleanupRegistered) return;
+  authCleanupRegistered = true;
+  registerAuthScopedCleanup(clearCostTracker);
+}
+
+function ledgerKeyForScope(scope?: CostTrackerScope): string {
+  const authKey = getCurrentAuthScopeKey(scope?.externalRelayOrigin, scope?.accountUserId);
+  return `${LEDGER_KEY}:${encodeURIComponent(authKey)}`;
+}
+
+function sessionHwmKey(id: string, scope?: CostTrackerScope): string {
+  const authKey = getCurrentAuthScopeKey(scope?.externalRelayOrigin, scope?.accountUserId);
+  const server = scope?.serverId?.trim() ?? '';
+  return `${SESSION_HWM_PREFIX}${encodeURIComponent(authKey)}:${encodeURIComponent(server)}:${encodeURIComponent(id)}`;
+}
+
+export function clearCostTracker(): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    const keys: string[] = [];
+    for (let i = 0; i < localStorage.length; i += 1) {
+      const k = localStorage.key(i);
+      if (k && (k === LEDGER_KEY || k.startsWith(`${LEDGER_KEY}:`) || k.startsWith(SESSION_HWM_PREFIX))) {
+        keys.push(k);
+      }
+    }
+    for (const k of keys) localStorage.removeItem(k);
+  } catch { /* ignore */ }
+}
 
 interface LedgerEntry {
   date: string;   // YYYY-MM-DD
@@ -31,26 +70,27 @@ function monthStr(d: Date): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
 }
 
-function loadLedger(): LedgerEntry[] {
+function loadLedger(scope?: CostTrackerScope): LedgerEntry[] {
   try {
-    const v = localStorage.getItem(LEDGER_KEY);
+    const v = localStorage.getItem(ledgerKeyForScope(scope));
     if (v) return JSON.parse(v) as LedgerEntry[];
   } catch { /* ignore */ }
   return [];
 }
 
-function saveLedger(entries: LedgerEntry[]): void {
+function saveLedger(entries: LedgerEntry[], scope?: CostTrackerScope): void {
   // Keep at most 400 entries (~13 months of daily activity)
   const trimmed = entries.length > 400 ? entries.slice(-400) : entries;
-  try { localStorage.setItem(LEDGER_KEY, JSON.stringify(trimmed)); } catch { /* ignore */ }
+  try { localStorage.setItem(ledgerKeyForScope(scope), JSON.stringify(trimmed)); } catch { /* ignore */ }
 }
 
 /**
  * Record a new total_cost_usd observation for a session.
  * Computes delta vs previous high-water mark and appends to ledger.
  */
-export function recordCost(sessionId: string, totalCostUsd: number): void {
-  const hwmKey = sessionHwmKey(sessionId);
+export function recordCost(sessionId: string, totalCostUsd: number, scope?: CostTrackerScope): void {
+  ensureAuthCleanup();
+  const hwmKey = sessionHwmKey(sessionId, scope);
   let prev = 0;
   try {
     const v = localStorage.getItem(hwmKey);
@@ -65,28 +105,31 @@ export function recordCost(sessionId: string, totalCostUsd: number): void {
   try { localStorage.setItem(hwmKey, String(Math.max(totalCostUsd, prev))); } catch { /* ignore */ }
 
   const now = new Date();
-  const entries = loadLedger();
+  const entries = loadLedger(scope);
   entries.push({ date: todayStr(), week: isoWeek(now), month: monthStr(now), delta });
-  saveLedger(entries);
+  saveLedger(entries, scope);
 }
 
 /** Latest known total cost for a session (current run high-water mark). */
-export function getSessionCost(sessionId: string): number {
+export function getSessionCost(sessionId: string, scope?: CostTrackerScope): number {
+  ensureAuthCleanup();
   try {
-    const v = localStorage.getItem(sessionHwmKey(sessionId));
+    const v = localStorage.getItem(sessionHwmKey(sessionId, scope));
     if (v) return Number(v);
   } catch { /* ignore */ }
   return 0;
 }
 
-export function getWeeklyCost(): number {
+export function getWeeklyCost(scope?: CostTrackerScope): number {
+  ensureAuthCleanup();
   const wk = isoWeek(new Date());
-  return loadLedger().filter((e) => e.week === wk).reduce((s, e) => s + e.delta, 0);
+  return loadLedger(scope).filter((e) => e.week === wk).reduce((s, e) => s + e.delta, 0);
 }
 
-export function getMonthlyCost(): number {
+export function getMonthlyCost(scope?: CostTrackerScope): number {
+  ensureAuthCleanup();
   const mk = monthStr(new Date());
-  return loadLedger().filter((e) => e.month === mk).reduce((s, e) => s + e.delta, 0);
+  return loadLedger(scope).filter((e) => e.month === mk).reduce((s, e) => s + e.delta, 0);
 }
 
 export function formatCost(usd: number): string {

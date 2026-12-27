@@ -1,7 +1,34 @@
 import { resolveEffectiveSessionModel, type SessionModelMetadata } from '@shared/session-model.js';
+import { getCurrentAuthScopeKey, registerAuthScopedCleanup } from './stores/auth-scope.js';
 
 export const CODEX_MODEL_STORAGE_KEY = 'imcodes-codex-model';
 const CODEX_MODEL_SESSION_STORAGE_PREFIX = `${CODEX_MODEL_STORAGE_KEY}:`;
+let authCleanupRegistered = false;
+
+export interface ModelPreferenceScope {
+  externalRelayOrigin?: string | null;
+  accountUserId?: string | null;
+}
+
+export function clearCodexModelPreferences(): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    const keys: string[] = [];
+    for (let i = 0; i < localStorage.length; i += 1) {
+      const k = localStorage.key(i);
+      if (k && (k === CODEX_MODEL_STORAGE_KEY || k.startsWith(CODEX_MODEL_SESSION_STORAGE_PREFIX))) {
+        keys.push(k);
+      }
+    }
+    for (const k of keys) localStorage.removeItem(k);
+  } catch { /* ignore */ }
+}
+
+function ensureAuthCleanup(): void {
+  if (authCleanupRegistered) return;
+  authCleanupRegistered = true;
+  registerAuthScopedCleanup(clearCodexModelPreferences);
+}
 
 interface CodexPreferenceSession extends SessionModelMetadata {
   name?: string | null;
@@ -28,25 +55,33 @@ function writeStorageValue(key: string, value: string): void {
   }
 }
 
-function getSessionPreferenceKey(sessionName: string | null | undefined): string | null {
-  const trimmed = sessionName?.trim();
-  return trimmed ? `${CODEX_MODEL_SESSION_STORAGE_PREFIX}${trimmed}` : null;
+function getScopedDefaultKey(scope?: ModelPreferenceScope): string {
+  return `${CODEX_MODEL_SESSION_STORAGE_PREFIX}scope:${encodeURIComponent(getCurrentAuthScopeKey(scope?.externalRelayOrigin, scope?.accountUserId))}`;
 }
 
-export function loadCodexModelPreference(sessionName?: string | null): string | null {
-  const sessionKey = getSessionPreferenceKey(sessionName);
+function getSessionPreferenceKey(sessionName: string | null | undefined, scope?: ModelPreferenceScope): string | null {
+  const trimmed = sessionName?.trim();
+  if (!trimmed) return null;
+  const authKey = encodeURIComponent(getCurrentAuthScopeKey(scope?.externalRelayOrigin, scope?.accountUserId));
+  return `${CODEX_MODEL_SESSION_STORAGE_PREFIX}scope:${authKey}:${encodeURIComponent(trimmed)}`;
+}
+
+export function loadCodexModelPreference(sessionName?: string | null, scope?: ModelPreferenceScope): string | null {
+  ensureAuthCleanup();
+  const sessionKey = getSessionPreferenceKey(sessionName, scope);
   if (sessionKey) {
     const sessionValue = readStorageValue(sessionKey);
     if (sessionValue) return sessionValue;
   }
-  return readStorageValue(CODEX_MODEL_STORAGE_KEY);
+  return readStorageValue(getScopedDefaultKey(scope));
 }
 
-export function saveCodexModelPreference(model: string, sessionName?: string | null): void {
+export function saveCodexModelPreference(model: string, sessionName?: string | null, scope?: ModelPreferenceScope): void {
+  ensureAuthCleanup();
   const trimmed = model.trim();
   if (!trimmed) return;
-  writeStorageValue(CODEX_MODEL_STORAGE_KEY, trimmed);
-  const sessionKey = getSessionPreferenceKey(sessionName);
+  writeStorageValue(getScopedDefaultKey(scope), trimmed);
+  const sessionKey = getSessionPreferenceKey(sessionName, scope);
   if (sessionKey) writeStorageValue(sessionKey, trimmed);
 }
 

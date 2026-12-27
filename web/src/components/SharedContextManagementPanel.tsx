@@ -1328,11 +1328,15 @@ export function SharedContextManagementPanel({ serverId, ws, memoryProjectCandid
     ws ?? null,
     supportsDynamicTransportModels(processingPrimaryBackend) ? processingPrimaryBackend : null,
     CUSTOM_PROVIDER_SDK_AGENT_TYPES.has(processingPrimaryBackend) ? (processingPrimaryPreset || undefined) : undefined,
+    undefined,
+    serverId ? `srv:${serverId}` : undefined,
   );
   const processingBackupDynamicModels = useTransportModels(
     ws ?? null,
     supportsDynamicTransportModels(processingBackupBackend) ? processingBackupBackend : null,
     CUSTOM_PROVIDER_SDK_AGENT_TYPES.has(processingBackupBackend) ? (processingBackupPreset || undefined) : undefined,
+    undefined,
+    serverId ? `srv:${serverId}` : undefined,
   );
   const hasActivePrimaryPreset = Boolean(
     processingPrimaryPreset.trim()

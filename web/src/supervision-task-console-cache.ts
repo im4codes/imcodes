@@ -23,12 +23,14 @@ import {
   type SupervisionTaskConsoleEventEvidence,
   type SupervisionTaskConsoleReducerState,
 } from './supervision-task-console-reducer.js';
+import { getCurrentPrimaryOrigin, registerAuthScopedCleanup } from './stores/auth-scope.js';
 
 export interface SupervisionTaskConsoleAuthority {
   userId: string;
   serverId: string;
   projectName: string;
   coordinatorSessionName: string;
+  relayOrigin?: string;
 }
 
 interface CachedProjection {
@@ -50,8 +52,15 @@ let storageOutOfSync = false;
 let persistTimer: ReturnType<typeof setTimeout> | null = null;
 let persistDirty = false;
 let lifecycleListenersBound = false;
+let authCleanupRegistered = false;
 const clearedAuthorities = new Set<string>();
 const clearedUsers = new Set<string>();
+
+function ensureAuthCleanup(): void {
+  if (authCleanupRegistered) return;
+  authCleanupRegistered = true;
+  registerAuthScopedCleanup(clearAllSupervisionTaskConsoleCaches);
+}
 
 const PAIR_STATUS_SET = new Set<string>(TASK_PAIR_STATUSES);
 const SESSION_STATE_SET = new Set<string>(SUPERVISION_CONSOLE_SESSION_STATES);
@@ -60,7 +69,10 @@ const DELTA_OP_SET = new Set<string>(SUPERVISION_CONSOLE_DELTA_OPS);
 const DECISION_KIND_SET = new Set<string>(Object.values(TASK_PAIR_DECISION_KIND));
 
 function authorityKey(authority: SupervisionTaskConsoleAuthority): string {
+  ensureAuthCleanup();
+  const origin = authority.relayOrigin?.trim() || getCurrentPrimaryOrigin();
   return JSON.stringify([
+    origin,
     authority.userId,
     authority.serverId,
     authority.projectName,
