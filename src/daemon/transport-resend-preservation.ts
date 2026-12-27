@@ -42,6 +42,8 @@ function canonicalResendComparisonShape(entry: Pick<
   | 'askQuestionBlocked'
   | 'restoreAppendAfterAsk'
   | 'askDeferredInternal'
+  | 'askOriginalDeliveryMode'
+  | 'askOriginalActiveTurnDeliveryKind'
   | 'askQuestionAutoNudge'
   | 'supervisionReference'
   | 'timelineCommitted'
@@ -74,6 +76,8 @@ function canonicalResendComparisonShape(entry: Pick<
     askQuestionBlocked: entry.askQuestionBlocked,
     restoreAppendAfterAsk: entry.restoreAppendAfterAsk,
     askDeferredInternal: entry.askDeferredInternal,
+    askOriginalDeliveryMode: entry.askOriginalDeliveryMode,
+    askOriginalActiveTurnDeliveryKind: entry.askOriginalActiveTurnDeliveryKind,
     askQuestionAutoNudge: entry.askQuestionAutoNudge,
     supervisionReference: entry.supervisionReference,
     timelineCommitted: entry.timelineCommitted,
@@ -159,6 +163,12 @@ function preserveEntries(
       ...(entry.askQuestionBlocked ? { askQuestionBlocked: true as const } : {}),
       ...(entry.restoreAppendAfterAsk ? { restoreAppendAfterAsk: true as const } : {}),
       ...(entry.askDeferredInternal ? { askDeferredInternal: true as const } : {}),
+      ...(Object.prototype.hasOwnProperty.call(entry, 'askOriginalDeliveryMode')
+        ? { askOriginalDeliveryMode: entry.askOriginalDeliveryMode ?? null }
+        : {}),
+      ...(Object.prototype.hasOwnProperty.call(entry, 'askOriginalActiveTurnDeliveryKind')
+        ? { askOriginalActiveTurnDeliveryKind: entry.askOriginalActiveTurnDeliveryKind ?? null }
+        : {}),
       ...(entry.askQuestionAutoNudge ? { askQuestionAutoNudge: true as const } : {}),
       ...(entry.supervisionReference
         ? { supervisionReference: entry.supervisionReference }

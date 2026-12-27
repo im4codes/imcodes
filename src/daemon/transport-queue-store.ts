@@ -1850,14 +1850,20 @@ export class TransportQueueStore {
     this.updatePrivateDispatchPolicy(sessionName, clientMessageId, recipient, (parsed) => {
       const nextRestoreAppend = restoreAppendAfterAsk ? true : parsed.restoreAppendAfterAsk;
       const nextInternal = askDeferredInternal ? true : parsed.askDeferredInternal;
+      const needsOriginalSnapshot = !Object.prototype.hasOwnProperty.call(parsed, 'askOriginalDeliveryMode');
       if (
-        parsed.askQuestionBlocked === true
+        !needsOriginalSnapshot
+        && parsed.askQuestionBlocked === true
         && parsed.deliveryMode === undefined
         && parsed.activeTurnDeliveryKind === undefined
         && parsed.restoreAppendAfterAsk === nextRestoreAppend
         && parsed.askDeferredInternal === nextInternal
       ) {
         return false;
+      }
+      if (needsOriginalSnapshot) {
+        parsed.askOriginalDeliveryMode = parsed.deliveryMode ?? null;
+        parsed.askOriginalActiveTurnDeliveryKind = parsed.activeTurnDeliveryKind ?? null;
       }
       parsed.askQuestionBlocked = true;
       if (restoreAppendAfterAsk) {
@@ -1874,8 +1880,8 @@ export class TransportQueueStore {
 
   /**
    * Clear ask-question FIFO deferral on a resolved human queue entry and
-   * optionally restore its original `append` delivery intent without writing
-   * any RAM-only authority tokens to SQLite.
+   * restore its original delivery intent (`append` when eligible, or `queue` /
+   * omitted) without writing any RAM-only authority tokens to SQLite.
    */
   clearAskQuestionDeferred(
     sessionName: string,
@@ -1885,13 +1891,19 @@ export class TransportQueueStore {
   ): void {
     const restoreAppendMode = options?.restoreAppendMode === true;
     this.updatePrivateDispatchPolicy(sessionName, clientMessageId, recipient, (parsed) => {
+      const hasOriginalSnapshot = Object.prototype.hasOwnProperty.call(parsed, 'askOriginalDeliveryMode');
+      const originalDeliveryMode = parsed.askOriginalDeliveryMode;
       const nextDeliveryMode = restoreAppendMode
         ? MEMORY_MCP_SEND_DELIVERY_MODES.APPEND
-        : parsed.deliveryMode;
+        : hasOriginalSnapshot && originalDeliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE
+          ? MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE
+          : parsed.deliveryMode;
       if (
         parsed.askQuestionBlocked === undefined
         && parsed.restoreAppendAfterAsk === undefined
         && parsed.askDeferredInternal === undefined
+        && !hasOriginalSnapshot
+        && !Object.prototype.hasOwnProperty.call(parsed, 'askOriginalActiveTurnDeliveryKind')
         && parsed.deliveryMode === nextDeliveryMode
       ) {
         return false;
@@ -1899,8 +1911,11 @@ export class TransportQueueStore {
       delete parsed.askQuestionBlocked;
       delete parsed.restoreAppendAfterAsk;
       delete parsed.askDeferredInternal;
-      if (restoreAppendMode) {
-        parsed.deliveryMode = MEMORY_MCP_SEND_DELIVERY_MODES.APPEND;
+      delete parsed.askOriginalDeliveryMode;
+      delete parsed.askOriginalActiveTurnDeliveryKind;
+      if (nextDeliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.APPEND
+        || nextDeliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE) {
+        parsed.deliveryMode = nextDeliveryMode;
       }
       return true;
     });

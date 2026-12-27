@@ -10677,5 +10677,37 @@ rl.on('line', (line) => {
     expect(state.agyPendingNativeQuestion).toBeUndefined();
     expect(provider.hasPendingQuestion?.(id)).toBe(false);
     expect(statuses).toContain(null);
+
+    // 4. Normal (non-bridging) ACP settleTurn() preserves ONLY the pending Q2 tool-order entry
+    //    (dropping earlier Q1 and non-interactive sibling tools), so an out-of-order Q2 GENERIC(DONE)
+    //    after normal settle still clears Q2 and emits idle status.
+    state.replaying = false;
+    state.agyBridging = false;
+    state.promptInFlight = true;
+    state.activePromptGenerations = new Set([950]);
+    state.settledGeneration = 949;
+    state.agyPendingNativeQuestionAtTurnStart = undefined;
+    state.agyNativeToolOrder = [
+      { name: 'ask_question', input: { question: 'Old Q1?' }, step: 110, index: 0 },
+      { name: 'read_file', input: { path: '/tmp/a' }, step: 120, index: 0 },
+      { name: 'ask_question', input: { question: 'Current Q2?' }, step: 125, index: 1 },
+    ];
+    state.agyLastNativeTranscriptStep = 130;
+    state.agyPendingNativeQuestion = { stepIndex: 125 };
+    (provider as any).settleTurn(id, state, 950, 'end_turn');
+    expect(state.agyPendingNativeQuestion).toEqual({ stepIndex: 125 });
+    expect(state.agyNativeToolOrder).toEqual([
+      { name: 'ask_question', input: { question: 'Current Q2?' }, step: 125, index: 1 },
+    ]);
+    statuses.length = 0;
+    (provider as any).handleAgyTranscriptRow(id, state, nativeId, {
+      step_index: 126,
+      type: 'GENERIC',
+      status: 'DONE',
+      content: 'Q2 answered after normal settle',
+    });
+    expect(state.agyPendingNativeQuestion).toBeUndefined();
+    expect(provider.hasPendingQuestion?.(id)).toBe(false);
+    expect(statuses).toContain(null);
   });
 });

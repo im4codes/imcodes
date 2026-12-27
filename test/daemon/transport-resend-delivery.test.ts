@@ -354,4 +354,42 @@ describe('transport resend delivery policy', () => {
       },
     );
   });
+
+  it('preserves nonEvictable/preserveExistingOnFull across both native append and FIFO fallback resend metadata', async () => {
+    const appendHarness = runtimeHarness();
+    appendHarness.appendExternalMessageToActiveTurn.mockResolvedValue('queued');
+    await expect(deliverTransportResendEntry(appendHarness.runtime, {
+      text: 'protected append',
+      commandId: 'cmd-prot-append',
+      clientMessageId: 'msg-prot-append',
+      deliveryMode: 'append',
+      nonEvictable: true,
+      queuedAt: Date.now(),
+    })).resolves.toBe('queued');
+    expect(appendHarness.appendExternalMessageToActiveTurn).toHaveBeenCalledWith(
+      'protected append',
+      'msg-prot-append',
+      undefined,
+      undefined,
+      { nonEvictable: true },
+    );
+
+    const fallbackHarness = runtimeHarness();
+    fallbackHarness.send.mockReturnValue('queued');
+    await expect(deliverTransportResendEntry(fallbackHarness.runtime, {
+      text: 'protected fallback',
+      commandId: 'cmd-prot-fb',
+      clientMessageId: 'msg-prot-fb',
+      deliveryMode: 'queue',
+      preserveExistingOnFull: true,
+      queuedAt: Date.now(),
+    })).resolves.toBe('queued');
+    expect(fallbackHarness.send).toHaveBeenCalledWith(
+      'protected fallback',
+      'msg-prot-fb',
+      undefined,
+      undefined,
+      { deliveryMode: 'queue', nonEvictable: true },
+    );
+  });
 });

@@ -23,7 +23,7 @@ import type { ChatMessageOrigin } from '../../shared/chat-message-origin.js';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { AliasSendAudit } from '../../shared/alias-types.js';
-import { MEMORY_MCP_SEND_DELIVERY_MODES, type MemoryMcpSendDeliveryMode } from '../../shared/memory-mcp-contracts.js';
+import type { MemoryMcpSendDeliveryMode } from '../../shared/memory-mcp-contracts.js';
 import type { TransportAppendFallbackReason } from '../../shared/session-send-delivery.js';
 import logger from '../util/logger.js';
 import type { TransportAttachment } from '../../shared/transport-attachments.js';
@@ -118,6 +118,10 @@ export interface ResendEntry {
   restoreAppendAfterAsk?: true;
   /** @internal: marks an internal/external append deferred across ask_question so it stays isolated even with explicit USER origin. */
   askDeferredInternal?: true;
+  /** @internal: immutable original deliveryMode captured on ask_question deferral for exact replay idempotency. */
+  askOriginalDeliveryMode?: MemoryMcpSendDeliveryMode | null;
+  /** @internal: immutable original activeTurnDeliveryKind captured on ask_question deferral for exact replay idempotency. */
+  askOriginalActiveTurnDeliveryKind?: ProviderActiveTurnDeliveryKind | null;
   /** @internal: single-shot runtime auto-nudge for a missed ask_question tool call in the preceding turn. */
   askQuestionAutoNudge?: true;
   /** @internal: this logical user event has already been written to the timeline. */
@@ -299,50 +303,29 @@ function privateMaterialMatchesReplay(
         durable.activeTurnDeliveryKind = 'mcp_message';
       }
     }
-    // Bounded daemon-applied ask_question deferral/release transitions must not
-    // cause idempotency_conflict when the exact original entry is replayed.
-    const normalizeAskDeferralShape = (a: Record<string, unknown>, b: Record<string, unknown>): void => {
+    // When a durable row was deferred by ask_question, compare replays strictly
+    // against its snapshotted original deliveryMode/activeTurnDeliveryKind so
+    // identical retries remain idempotent while any mutation conflicts.
+    const restoreOriginalAskPolicy = (obj: Record<string, unknown>): void => {
       if (
-        a.askQuestionBlocked === true
-        && a.restoreAppendAfterAsk === true
-        && a.askDeferredInternal === undefined
-        && a.deliveryMode === undefined
-        && b.deliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.APPEND
-        && b.askQuestionBlocked === undefined
-        && b.restoreAppendAfterAsk === undefined
-        && b.askDeferredInternal === undefined
+        obj.askQuestionBlocked === true
+        && Object.prototype.hasOwnProperty.call(obj, 'askOriginalDeliveryMode')
       ) {
-        delete a.askQuestionBlocked;
-        delete a.restoreAppendAfterAsk;
-        a.deliveryMode = MEMORY_MCP_SEND_DELIVERY_MODES.APPEND;
-      } else if (
-        a.askQuestionBlocked === true
-        && a.askDeferredInternal === true
-        && a.activeTurnDeliveryKind === undefined
-        && b.activeTurnDeliveryKind !== undefined
-        && b.askDeferredInternal === undefined
-      ) {
-        delete a.askQuestionBlocked;
-        delete a.askDeferredInternal;
-        if (b.deliveryMode === undefined) delete a.deliveryMode;
-        else a.deliveryMode = b.deliveryMode;
-        a.activeTurnDeliveryKind = b.activeTurnDeliveryKind;
-      } else if (
-        a.askQuestionBlocked === true
-        && a.restoreAppendAfterAsk === undefined
-        && a.askDeferredInternal === undefined
-        && a.deliveryMode === undefined
-        && b.deliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE
-        && b.askQuestionBlocked === undefined
-        && b.restoreAppendAfterAsk === undefined
-        && b.askDeferredInternal === undefined
-      ) {
-        delete a.askQuestionBlocked;
-        a.deliveryMode = MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE;
+        const origMode = obj.askOriginalDeliveryMode;
+        const origKind = obj.askOriginalActiveTurnDeliveryKind;
+        if (origMode === null || origMode === undefined) delete obj.deliveryMode;
+        else obj.deliveryMode = origMode;
+        if (origKind === null || origKind === undefined) delete obj.activeTurnDeliveryKind;
+        else obj.activeTurnDeliveryKind = origKind;
+        delete obj.askQuestionBlocked;
+        delete obj.restoreAppendAfterAsk;
+        delete obj.askDeferredInternal;
+        delete obj.askOriginalDeliveryMode;
+        delete obj.askOriginalActiveTurnDeliveryKind;
       }
     };
-    normalizeAskDeferralShape(durable, replay);
-    normalizeAskDeferralShape(replay, durable);
+    restoreOriginalAskPolicy(durable);
+    restoreOriginalAskPolicy(replay);
     return isDeepStrictEqual(durable, replay);
   } catch {
     return false;
@@ -435,6 +418,12 @@ function enqueueResendInternal(
     ...(normalizedEntry.askQuestionBlocked ? { askQuestionBlocked: true } : {}),
     ...(normalizedEntry.restoreAppendAfterAsk ? { restoreAppendAfterAsk: true } : {}),
     ...(normalizedEntry.askDeferredInternal ? { askDeferredInternal: true } : {}),
+    ...(Object.prototype.hasOwnProperty.call(normalizedEntry, 'askOriginalDeliveryMode')
+      ? { askOriginalDeliveryMode: normalizedEntry.askOriginalDeliveryMode ?? null }
+      : {}),
+    ...(Object.prototype.hasOwnProperty.call(normalizedEntry, 'askOriginalActiveTurnDeliveryKind')
+      ? { askOriginalActiveTurnDeliveryKind: normalizedEntry.askOriginalActiveTurnDeliveryKind ?? null }
+      : {}),
     ...(normalizedEntry.askQuestionAutoNudge ? { askQuestionAutoNudge: true } : {}),
     ...(normalizedEntry.timelineCommitted ? { timelineCommitted: true } : {}),
     ...(normalizedEntry.historyCommitted ? { historyCommitted: true } : {}),

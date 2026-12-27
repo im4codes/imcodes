@@ -11247,5 +11247,139 @@ ${PREFERENCE_CONTEXT_END}`;
         await runtime.kill().catch(() => {});
       }
     });
+
+    it('keeps idempotent replay exact for omitted, explicit QUEUE, and internal activeTurnDeliveryKind rows across deferral and release while rejecting mutated delivery metadata', async () => {
+      const { enqueueResend, drainResend, clearAllResend } = await import('../../src/daemon/transport-resend-queue.js');
+      const { deliverTransportResendEntry } = await import('../../src/agent/transport-resend-delivery.js');
+      clearAllResend();
+      const sessionKey = 'deck_test_ask_replay_exact';
+      const store = getTransportQueueStore();
+      store.reset(sessionKey, 'user_clear');
+
+      const mock = makeMockProvider('claude-code-sdk');
+      mock.provider.capabilities.activeDelegationNotification = AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE;
+      mock.provider.notifyActiveDelegation = vi.fn().mockResolvedValue(AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED);
+      (mock.provider as { resolvePendingQuestion?: () => 'resolved' }).resolvePendingQuestion = vi.fn(() => 'resolved');
+
+      const runtime = new TransportSessionRuntime(mock.provider, sessionKey);
+      await runtime.initialize({ sessionKey });
+      try {
+        expect(runtime.send('turn 1', 'rex-t1')).toBe('sent');
+        await waitForProviderSendCount(mock.provider, 1);
+        mock.fireTool('sess-1', { id: 'rex-q1', name: 'AskUserQuestion', status: 'running', input: { questions: [{ question: 'Pick?' }] } });
+
+        // 1. Omitted deliveryMode entry -> deferred -> same omitted replay accepted; explicit QUEUE replay rejected.
+        expect(enqueueResend(sessionKey, {
+          text: 'omitted mode',
+          commandId: 'rex-omit',
+          clientMessageId: 'rex-omit',
+          messageOrigin: CHAT_MESSAGE_ORIGINS.USER,
+          queuedAt: Date.now(),
+        }).accepted).toBe(true);
+        // 2. Explicit QUEUE entry -> deferred -> same QUEUE replay accepted; omitted replay rejected.
+        expect(enqueueResend(sessionKey, {
+          text: 'explicit queue',
+          commandId: 'rex-queue',
+          clientMessageId: 'rex-queue',
+          messageOrigin: CHAT_MESSAGE_ORIGINS.USER,
+          deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE,
+          queuedAt: Date.now(),
+        }).accepted).toBe(true);
+        // 3. Internal APPEND + QUEUED_MESSAGE + USER -> deferred -> same replay accepted; mutated MCP_MESSAGE rejected.
+        expect(enqueueResend(sessionKey, {
+          text: 'internal kind',
+          commandId: 'rex-kind',
+          clientMessageId: 'rex-kind',
+          messageOrigin: CHAT_MESSAGE_ORIGINS.USER,
+          deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
+          activeTurnDeliveryKind: PROVIDER_ACTIVE_TURN_DELIVERY_KINDS.QUEUED_MESSAGE,
+          queuedAt: Date.now(),
+        }).accepted).toBe(true);
+
+        expect(await drainResend(sessionKey, async (entry, ownership) => deliverTransportResendEntry(runtime, entry, ownership))).toBe(3);
+
+        // While deferred: exact replays pass, mutated deliveryMode / activeTurnDeliveryKind conflict!
+        expect(enqueueResend(sessionKey, {
+          text: 'omitted mode',
+          commandId: 'rex-omit',
+          clientMessageId: 'rex-omit',
+          messageOrigin: CHAT_MESSAGE_ORIGINS.USER,
+          queuedAt: Date.now(),
+        }).accepted).toBe(true);
+        expect(enqueueResend(sessionKey, {
+          text: 'omitted mode',
+          commandId: 'rex-omit',
+          clientMessageId: 'rex-omit',
+          messageOrigin: CHAT_MESSAGE_ORIGINS.USER,
+          deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE,
+          queuedAt: Date.now(),
+        })).toMatchObject({ accepted: false, reason: 'idempotency_conflict' });
+
+        expect(enqueueResend(sessionKey, {
+          text: 'explicit queue',
+          commandId: 'rex-queue',
+          clientMessageId: 'rex-queue',
+          messageOrigin: CHAT_MESSAGE_ORIGINS.USER,
+          deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE,
+          queuedAt: Date.now(),
+        }).accepted).toBe(true);
+        expect(enqueueResend(sessionKey, {
+          text: 'explicit queue',
+          commandId: 'rex-queue',
+          clientMessageId: 'rex-queue',
+          messageOrigin: CHAT_MESSAGE_ORIGINS.USER,
+          queuedAt: Date.now(),
+        })).toMatchObject({ accepted: false, reason: 'idempotency_conflict' });
+
+        expect(enqueueResend(sessionKey, {
+          text: 'internal kind',
+          commandId: 'rex-kind',
+          clientMessageId: 'rex-kind',
+          messageOrigin: CHAT_MESSAGE_ORIGINS.USER,
+          deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
+          activeTurnDeliveryKind: PROVIDER_ACTIVE_TURN_DELIVERY_KINDS.QUEUED_MESSAGE,
+          queuedAt: Date.now(),
+        }).accepted).toBe(true);
+        expect(enqueueResend(sessionKey, {
+          text: 'internal kind',
+          commandId: 'rex-kind',
+          clientMessageId: 'rex-kind',
+          messageOrigin: CHAT_MESSAGE_ORIGINS.USER,
+          deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
+          activeTurnDeliveryKind: PROVIDER_ACTIVE_TURN_DELIVERY_KINDS.MCP_MESSAGE,
+          queuedAt: Date.now(),
+        })).toMatchObject({ accepted: false, reason: 'idempotency_conflict' });
+
+        // Resolve question while Turn 1 is still active -> human entries clear (QUEUE restored to SQLite!), internal stays isolated.
+        runtime.resumeDeferredAppendsAfterAskAnswer('rex-q1');
+        expect(enqueueResend(sessionKey, {
+          text: 'omitted mode',
+          commandId: 'rex-omit',
+          clientMessageId: 'rex-omit',
+          messageOrigin: CHAT_MESSAGE_ORIGINS.USER,
+          queuedAt: Date.now(),
+        }).accepted).toBe(true);
+        expect(enqueueResend(sessionKey, {
+          text: 'explicit queue',
+          commandId: 'rex-queue',
+          clientMessageId: 'rex-queue',
+          messageOrigin: CHAT_MESSAGE_ORIGINS.USER,
+          deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE,
+          queuedAt: Date.now(),
+        }).accepted).toBe(true);
+        expect(enqueueResend(sessionKey, {
+          text: 'internal kind',
+          commandId: 'rex-kind',
+          clientMessageId: 'rex-kind',
+          messageOrigin: CHAT_MESSAGE_ORIGINS.USER,
+          deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
+          activeTurnDeliveryKind: PROVIDER_ACTIVE_TURN_DELIVERY_KINDS.MCP_MESSAGE,
+          queuedAt: Date.now(),
+        })).toMatchObject({ accepted: false, reason: 'idempotency_conflict' });
+      } finally {
+        clearAllResend();
+        await runtime.kill().catch(() => {});
+      }
+    });
   });
 });

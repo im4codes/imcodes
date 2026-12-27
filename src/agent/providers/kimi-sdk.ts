@@ -5187,7 +5187,9 @@ export class KimiSdkProvider implements TransportProvider {
     }
     if (!state.promptInFlight) {
       state.agySuppressedAcpText = undefined;
-      if (!(state.agyBridging && state.agyPendingNativeQuestion)) {
+      if (this.id === AGY_SDK_PROVIDER_ID && state.agyPendingNativeQuestion) {
+        clearAgyNativeToolOrderPreservingPendingQuestion(state);
+      } else {
         clearAgyNativeToolOrder(state);
       }
       const preTurnPendingQuestion = state.agyPendingNativeQuestionAtTurnStart;
@@ -5199,6 +5201,7 @@ export class KimiSdkProvider implements TransportProvider {
         && state.agyPendingNativeQuestion.stepIndex <= preTurnPendingQuestion.stepIndex
       ) {
         state.agyPendingNativeQuestion = undefined;
+        clearAgyNativeToolOrder(state);
       }
       if (
         steeringFailure !== undefined
@@ -7340,6 +7343,19 @@ function clearAgyNativeToolOrder(state: KimiSdkSessionState): void {
   state.agySettledAcpToolCallIds?.clear();
   state.agyUnmatchedAcpSettlements = [];
   state.agyLastToolPlannerStep = undefined;
+}
+
+function clearAgyNativeToolOrderPreservingPendingQuestion(state: KimiSdkSessionState): void {
+  const pendingStep = state.agyPendingNativeQuestion?.stepIndex;
+  const kept = pendingStep !== undefined
+    ? (state.agyNativeToolOrder ?? []).filter((entry) => (
+        entry.step >= pendingStep && isAgyInteractiveToolCall(entry.name, entry.input)
+      ))
+    : [];
+  clearAgyNativeToolOrder(state);
+  if (kept.length > 0) {
+    state.agyNativeToolOrder = kept;
+  }
 }
 
 function normalizeAgyAcpDisplayTitle(title: string): string {

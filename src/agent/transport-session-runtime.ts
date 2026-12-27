@@ -324,6 +324,10 @@ export interface PendingTransportMessage {
   restoreAppendAfterAsk?: true;
   /** @internal: internal/external append deferred across ask_question; stays isolated even when messageOrigin is USER. */
   askDeferredInternal?: true;
+  /** @internal: immutable original deliveryMode captured on ask_question deferral for exact replay idempotency. */
+  askOriginalDeliveryMode?: MemoryMcpSendDeliveryMode | null;
+  /** @internal: immutable original activeTurnDeliveryKind captured on ask_question deferral for exact replay idempotency. */
+  askOriginalActiveTurnDeliveryKind?: ProviderActiveTurnDeliveryKind | null;
   /** @internal: single-shot runtime auto-nudge for missed interactive question tool calls; excluded from public snapshots. */
   askQuestionAutoNudge?: true;
   /** @internal: daemon-owned lifecycle authority, never inferred from text. */
@@ -427,6 +431,8 @@ function publicPendingEntry(entry: PendingTransportMessage): PendingTransportMes
   delete publicEntry.askQuestionBlocked;
   delete publicEntry.restoreAppendAfterAsk;
   delete publicEntry.askDeferredInternal;
+  delete publicEntry.askOriginalDeliveryMode;
+  delete publicEntry.askOriginalActiveTurnDeliveryKind;
   delete publicEntry.askQuestionAutoNudge;
   delete publicEntry.supervisionReference;
   delete publicEntry.queueHandoff;
@@ -516,6 +522,10 @@ export interface TransportSendMetadata {
   restoreAppendAfterAsk?: true;
   /** @internal: preserve internal/external isolation across ask-question deferral/replay. */
   askDeferredInternal?: true;
+  /** @internal: preserve immutable original deliveryMode across ask-question deferral/replay. */
+  askOriginalDeliveryMode?: MemoryMcpSendDeliveryMode | null;
+  /** @internal: preserve immutable original activeTurnDeliveryKind across ask-question deferral/replay. */
+  askOriginalActiveTurnDeliveryKind?: ProviderActiveTurnDeliveryKind | null;
   /** @internal: single-shot runtime auto-nudge for a missed ask_question tool call in the preceding turn. */
   askQuestionAutoNudge?: true;
   /** @internal: daemon-owned lifecycle authority revalidated before provider admission. */
@@ -2859,6 +2869,8 @@ export class TransportSessionRuntime implements SessionRuntime {
             askQuestionBlocked?: unknown;
             restoreAppendAfterAsk?: unknown;
             askDeferredInternal?: unknown;
+            askOriginalDeliveryMode?: unknown;
+            askOriginalActiveTurnDeliveryKind?: unknown;
             askQuestionAutoNudge?: unknown;
             supervisionReference?: unknown;
             registeredSystemContract?: unknown;
@@ -2934,6 +2946,25 @@ export class TransportSessionRuntime implements SessionRuntime {
                 : {}),
               ...(material.askQuestionBlocked === true && material.askDeferredInternal === true
                 ? { askDeferredInternal: true as const }
+                : {}),
+              ...(material.askQuestionBlocked === true && Object.prototype.hasOwnProperty.call(material, 'askOriginalDeliveryMode')
+                ? {
+                    askOriginalDeliveryMode: (
+                      material.askOriginalDeliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.APPEND
+                      || material.askOriginalDeliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE
+                    )
+                      ? material.askOriginalDeliveryMode
+                      : null,
+                  }
+                : {}),
+              ...(material.askQuestionBlocked === true && Object.prototype.hasOwnProperty.call(material, 'askOriginalActiveTurnDeliveryKind')
+                ? {
+                    askOriginalActiveTurnDeliveryKind: Object.values(PROVIDER_ACTIVE_TURN_DELIVERY_KINDS).includes(
+                      material.askOriginalActiveTurnDeliveryKind as ProviderActiveTurnDeliveryKind,
+                    )
+                      ? material.askOriginalActiveTurnDeliveryKind as ProviderActiveTurnDeliveryKind
+                      : null,
+                  }
                 : {}),
               ...(material.askQuestionAutoNudge === true ? { askQuestionAutoNudge: true as const } : {}),
               ...((material.supervisionReference && typeof material.supervisionReference === 'object'
@@ -4486,6 +4517,16 @@ export class TransportSessionRuntime implements SessionRuntime {
       ...(deferForPendingAskQuestion ? { askQuestionBlocked: true as const } : {}),
       ...(deferForPendingAskQuestion && restoreAppendAfterAsk ? { restoreAppendAfterAsk: true as const } : {}),
       ...(deferForPendingAskQuestion && askDeferredInternal ? { askDeferredInternal: true as const } : {}),
+      ...(deferForPendingAskQuestion
+        ? {
+            askOriginalDeliveryMode: metadata && Object.prototype.hasOwnProperty.call(metadata, 'askOriginalDeliveryMode')
+              ? (metadata.askOriginalDeliveryMode ?? null)
+              : (metadata?.deliveryMode ?? null),
+            askOriginalActiveTurnDeliveryKind: metadata && Object.prototype.hasOwnProperty.call(metadata, 'askOriginalActiveTurnDeliveryKind')
+              ? (metadata.askOriginalActiveTurnDeliveryKind ?? null)
+              : (metadata?.activeTurnDeliveryKind ?? null),
+          }
+        : {}),
       ...(metadata?.askQuestionAutoNudge ? { askQuestionAutoNudge: true as const } : {}),
       ...(metadata?.emergency ? { emergency: true as const } : {}),
       ...(metadata?.supervisionReference
@@ -4750,14 +4791,24 @@ export class TransportSessionRuntime implements SessionRuntime {
         && (entry.deliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.APPEND || entry.restoreAppendAfterAsk === true);
       const shouldMarkInternal = entry.askDeferredInternal === true
         || (entry.activeTurnDeliveryKind !== undefined && entry.askAnswer !== true);
+      const needsOriginalSnapshot = !Object.prototype.hasOwnProperty.call(entry, 'askOriginalDeliveryMode');
+      const capturedOriginalMode = needsOriginalSnapshot ? (entry.deliveryMode ?? null) : entry.askOriginalDeliveryMode;
+      const capturedOriginalKind = needsOriginalSnapshot
+        ? (entry.activeTurnDeliveryKind ?? null)
+        : entry.askOriginalActiveTurnDeliveryKind;
       const needsUpdate = entry.deliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.APPEND
         || entry.activeTurnDeliveryKind !== undefined
         || entry.askQuestionBlocked !== true
+        || needsOriginalSnapshot
         || (shouldRestoreAppend && entry.restoreAppendAfterAsk !== true)
         || (shouldMarkInternal && entry.askDeferredInternal !== true);
       delete entry.deliveryMode;
       delete entry.activeTurnDeliveryKind;
       entry.askQuestionBlocked = true;
+      if (needsOriginalSnapshot) {
+        entry.askOriginalDeliveryMode = capturedOriginalMode ?? null;
+        entry.askOriginalActiveTurnDeliveryKind = capturedOriginalKind ?? null;
+      }
       if (shouldRestoreAppend) {
         entry.restoreAppendAfterAsk = true;
       }
@@ -4769,6 +4820,10 @@ export class TransportSessionRuntime implements SessionRuntime {
         delete live.deliveryMode;
         delete live.activeTurnDeliveryKind;
         live.askQuestionBlocked = true;
+        if (needsOriginalSnapshot) {
+          live.askOriginalDeliveryMode = capturedOriginalMode ?? null;
+          live.askOriginalActiveTurnDeliveryKind = capturedOriginalKind ?? null;
+        }
         if (shouldRestoreAppend) {
           live.restoreAppendAfterAsk = true;
         }
@@ -5701,11 +5756,16 @@ export class TransportSessionRuntime implements SessionRuntime {
       if (!this.isManualHumanAskDeferrableEntry(entry.text, entry.clientMessageId, entry)) continue;
       const shouldRestoreAppend = entry.restoreAppendAfterAsk === true
         && this.canSupportNativeAppend(entry.text, entry.attachments);
+      const originalDeliveryMode = entry.askOriginalDeliveryMode;
       delete entry.askQuestionBlocked;
       delete entry.restoreAppendAfterAsk;
+      delete entry.askOriginalDeliveryMode;
+      delete entry.askOriginalActiveTurnDeliveryKind;
       if (shouldRestoreAppend) {
         entry.deliveryMode = MEMORY_MCP_SEND_DELIVERY_MODES.APPEND;
         restoredAnyAppend = true;
+      } else if (originalDeliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE) {
+        entry.deliveryMode = MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE;
       }
       mutated = true;
       try {
@@ -6850,6 +6910,12 @@ export class TransportSessionRuntime implements SessionRuntime {
         ...(entry.askQuestionBlocked ? { askQuestionBlocked: true } : {}),
         ...(entry.restoreAppendAfterAsk ? { restoreAppendAfterAsk: true } : {}),
         ...(entry.askDeferredInternal ? { askDeferredInternal: true } : {}),
+        ...(entry.askQuestionBlocked && Object.prototype.hasOwnProperty.call(entry, 'askOriginalDeliveryMode')
+          ? {
+              askOriginalDeliveryMode: entry.askOriginalDeliveryMode ?? null,
+              askOriginalActiveTurnDeliveryKind: entry.askOriginalActiveTurnDeliveryKind ?? null,
+            }
+          : {}),
         ...(entry.askQuestionAutoNudge ? { askQuestionAutoNudge: true } : {}),
         ...(entry.supervisionReference ? { supervisionReference: entry.supervisionReference } : {}),
         ...(entry.registeredSystemContract ? { registeredSystemContract: entry.registeredSystemContract } : {}),

@@ -52,6 +52,12 @@ function buildResendMetadata(
     ...(entry.askQuestionBlocked ? { askQuestionBlocked: true as const } : {}),
     ...(entry.restoreAppendAfterAsk ? { restoreAppendAfterAsk: true as const } : {}),
     ...(entry.askDeferredInternal ? { askDeferredInternal: true as const } : {}),
+    ...(Object.prototype.hasOwnProperty.call(entry, 'askOriginalDeliveryMode')
+      ? { askOriginalDeliveryMode: entry.askOriginalDeliveryMode ?? null }
+      : {}),
+    ...(Object.prototype.hasOwnProperty.call(entry, 'askOriginalActiveTurnDeliveryKind')
+      ? { askOriginalActiveTurnDeliveryKind: entry.askOriginalActiveTurnDeliveryKind ?? null }
+      : {}),
     ...(entry.askQuestionAutoNudge ? { askQuestionAutoNudge: true as const } : {}),
     ...(entry.supervisionReference
       ? { supervisionReference: entry.supervisionReference }
@@ -61,8 +67,7 @@ function buildResendMetadata(
       : {}),
     ...(entry.targetMachineNodeId ? { targetMachineNodeId: entry.targetMachineNodeId } : {}),
     ...(entry.collabMessageId ? { collabMessageId: entry.collabMessageId } : {}),
-    ...(entry.askQuestionBlocked ? { askQuestionBlocked: true as const } : {}),
-    ...(entry.askDeferredInternal ? { askDeferredInternal: true as const } : {}),
+    ...(entry.nonEvictable || entry.preserveExistingOnFull ? { nonEvictable: true as const } : {}),
     ...(ownership ? { queueHandoff: ownership } : {}),
   };
 }
@@ -89,8 +94,8 @@ function buildAppendPrivateMetadata(
     ...(entry.askToolUseId ? { askToolUseId: entry.askToolUseId } : {}),
     ...(entry.askQuestionEventId ? { askQuestionEventId: entry.askQuestionEventId } : {}),
     ...(entry.askAnswerCommandId ? { askAnswerCommandId: entry.askAnswerCommandId } : {}),
-    ...(entry.askQuestionBlocked ? { askQuestionBlocked: true as const } : {}),
     ...(entry.askDeferredInternal ? { askDeferredInternal: true as const } : {}),
+    ...(entry.nonEvictable || entry.preserveExistingOnFull ? { nonEvictable: true as const } : {}),
   };
   return Object.keys(metadata).length > 0 ? metadata : undefined;
 }
