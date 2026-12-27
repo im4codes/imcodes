@@ -8,6 +8,11 @@
  * imported yet when an identity transition fires.
  */
 import { FILE_BROWSER_SNAPSHOT_KEY_PREFIX } from '../local-storage-quota.js';
+import { SYNCED_PREF_STORAGE_PREFIX } from '@shared/synced-preference.js';
+import {
+  WORKSPACE_AGGREGATE_ACTIVE_STORAGE_PREFIX,
+  WORKSPACE_AGGREGATE_LAST_TARGET_STORAGE_PREFIX,
+} from '@shared/workspace-aggregate.js';
 
 export const SERVER_SESSION_INDEX_STORAGE_KEY = 'rcc_session_index_v1';
 export const SHARED_SERVER_SESSION_INDEX_STORAGE_KEY = 'rcc_shared_session_index_v1';
@@ -27,6 +32,7 @@ export const AGY_MODEL_STORAGE_KEY = 'imcodes-agy-model';
 export const SUPERVISION_TASK_CONSOLE_CACHE_STORAGE_KEY = 'rcc_supervision_console_cache_v1';
 
 export const TRANSPORT_MODELS_STORAGE_PREFIX = 'imcodes:transport-models:';
+export const PUSH_BIND_PROMPTED_STORAGE_PREFIX = 'imcodes.push_bind_prompted:';
 
 export const PENDING_UPLOAD_DB_NAME = 'imcodes_pending_uploads_v2';
 
@@ -56,6 +62,10 @@ export const AUTH_SCOPED_LOCAL_STORAGE_PREFIXES: readonly string[] = [
   `${FILE_BROWSER_SNAPSHOT_KEY_PREFIX}:`,
   `${GLOBAL_TASK_PINNED_BRAINS_STORAGE_KEY}.v2:`,
   `${GLOBAL_TASK_RECENT_BRAINS_STORAGE_KEY}.v2:`,
+  SYNCED_PREF_STORAGE_PREFIX,
+  WORKSPACE_AGGREGATE_ACTIVE_STORAGE_PREFIX,
+  WORKSPACE_AGGREGATE_LAST_TARGET_STORAGE_PREFIX,
+  PUSH_BIND_PROMPTED_STORAGE_PREFIX,
 ];
 
 export const AUTH_SCOPED_SESSION_STORAGE_PREFIXES: readonly string[] = [

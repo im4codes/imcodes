@@ -625,6 +625,8 @@ import {
 import { isAskQuestionSessionVisible, type AskQuestionSessionVisibilityState } from './ask-question-visibility.js';
 import { resolveSessionInfoRuntimeType, resolveSubSessionRuntimeType } from './runtime-type.js';
 import { useSyncedPreference } from './hooks/useSyncedPreference.js';
+import { SYNCED_PREF_ANONYMOUS_SCOPE, SYNCED_PREF_STORAGE_PREFIX } from '@shared/synced-preference.js';
+import { AUTH_SCOPED_LOCAL_STORAGE_PREFIXES, PUSH_BIND_PROMPTED_STORAGE_PREFIX } from './stores/auth-storage-keys.js';
 import { appendMissingServerOrder, normalizePinnedServers, partitionServersByFold, sameOrderIds, setServerListMembership, sortServersByPreference, toggleServerPin } from './server-order.js';
 import { parseString, parseBooleanish, usePref } from './hooks/usePref.js';
 import { CLAUDE_WEEKLY_QUOTA_PREF_KEY } from '@shared/claude-quota.js';
@@ -1192,7 +1194,7 @@ type PendingNewDevicePushPrompt = NewDevicePushPromptServer & {
 
 function pushBindPromptedStorageKey(auth: { userId?: string; baseUrl?: string } | null): string | null {
   if (!auth?.userId) return null;
-  return `imcodes.push_bind_prompted:${auth.baseUrl ?? ''}:${auth.userId}`;
+  return `${PUSH_BIND_PROMPTED_STORAGE_PREFIX}${auth.baseUrl ?? ''}:${auth.userId}`;
 }
 
 function readHandledNewDevicePushIds(auth: { userId?: string; baseUrl?: string } | null): Set<string> {
@@ -1311,8 +1313,8 @@ function readOrFreezeLegacySessionPrefOwner(fallbackServerId: string | null, fal
       localStorage.getItem('rcc_tab_pinned')
       || localStorage.getItem('rcc_tab_order')
       || localStorage.getItem('rcc_viewModes')
-      || localStorage.getItem('rcc_sync_tab_pinned')
-      || localStorage.getItem('rcc_sync_tab_order'),
+      || localStorage.getItem(`${SYNCED_PREF_STORAGE_PREFIX}tab_pinned`)
+      || localStorage.getItem(`${SYNCED_PREF_STORAGE_PREFIX}tab_order`),
     );
     if (hasLegacy && fallbackServerId) {
       const owner: LegacySessionPrefOwner = {
@@ -2258,7 +2260,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       const raw = localStorage.getItem('rcc_auth');
       const state = raw ? (JSON.parse(raw) as AuthState) : null;
       if (state) {
-        configureApi(state.baseUrl);
+        const effectiveBaseUrl = !isNative() && typeof window !== 'undefined' && window.location?.origin
+          ? window.location.origin
+          : state.baseUrl;
+        configureApi(effectiveBaseUrl);
         configureExpectedUserId(state.userId);
       }
       return state;
@@ -5150,7 +5155,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     }
     prevOnlyOfficeAuthScopeRef.current = nextAuthScope;
     if (auth) {
-      configureApi(auth.baseUrl);
+      const effectiveBaseUrl = !isNative() && typeof window !== 'undefined' && window.location?.origin
+        ? window.location.origin
+        : auth.baseUrl;
+      configureApi(effectiveBaseUrl);
       startProactiveRefresh();
       cancelPrewarm = scheduleOnlyOfficePrewarm();
     } else {
@@ -6332,6 +6340,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     'tab_pinned',
     readLegacyPinnedSessionTabs(),
     0,
+    undefined,
+    { enabled: Boolean(auth?.userId) },
   );
   const pinnedTabs = useMemo(() => new Set(pinnedTabsArr), [pinnedTabsArr]);
   const rawPinnedTabsRef = useRef(pinnedTabs);
@@ -6397,6 +6407,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     'tab_order',
     readLegacyTabOrder(),
     0,
+    undefined,
+    { enabled: Boolean(auth?.userId) },
   );
   const rawTabOrderRef = useRef(tabOrder);
   rawTabOrderRef.current = tabOrder;
@@ -7096,7 +7108,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   }, []);
 
   // Panels pinned to the sidebar — synced to server, write-through cache
-  const [pinnedPanels, setPinnedPanels] = useSyncedPreference<PinnedPanel[]>('sidebar_pinned_panels', [], 0);
+  const [pinnedPanels, setPinnedPanels] = useSyncedPreference<PinnedPanel[]>('sidebar_pinned_panels', [], 0, undefined, { enabled: Boolean(auth?.userId) });
   const orderedVisibleMainSessions = useMemo(
     () => sortSessionsByTabOrder(visibleMainSessions, scopedTabOrder, scopedPinnedTabs),
     [visibleMainSessions, scopedTabOrder, scopedPinnedTabs],
@@ -7121,6 +7133,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     KEYBOARD_SHORTCUTS_PREF_KEY,
     {},
     0,
+    undefined,
+    { enabled: Boolean(auth?.userId) },
   );
   const resolvedShortcutSlots = useMemo(
     () => resolveKeyboardShortcutSlots(shortcutOverrides, isMacPlatform()),
@@ -7146,7 +7160,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     () => resolveMacVoiceInlineModifier(shortcutOverrides),
     [shortcutOverrides],
   );
-  const [pinnedSubSessionArr, setPinnedSubSessionArr] = useSyncedPreference<string[]>('subsession_pinned', [], 0);
+  const [pinnedSubSessionArr, setPinnedSubSessionArr] = useSyncedPreference<string[]>('subsession_pinned', [], 0, undefined, { enabled: Boolean(auth?.userId) });
   const pinnedSubSessionIds = useMemo(() => new Set(pinnedSubSessionArr), [pinnedSubSessionArr]);
   const togglePinnedSubSession = useStableCallback((id: string) => {
     setPinnedSubSessionArr((prev) => {
@@ -7166,31 +7180,36 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   // Server navigation order and pin priority are user preferences, so they
   // follow the same cross-device sync path as session tabs. Scope the browser
   // cache by user to avoid briefly showing another account's arrangement.
-  const serverPreferenceScope = auth?.userId ?? 'anonymous';
+  const syncedPrefEnabled = Boolean(auth?.userId);
+  const serverPreferenceScope = auth?.userId ?? SYNCED_PREF_ANONYMOUS_SCOPE;
   serverPreferenceScopeRef.current = serverPreferenceScope;
   const [serverOrder, setServerOrder, serverOrderHydrated] = useSyncedPreference<string[]>(
     'server_order',
     [],
     0,
     serverPreferenceScope,
+    { enabled: syncedPrefEnabled },
   );
   const [serverPinned, setServerPinned, serverPinnedHydrated] = useSyncedPreference<string[]>(
     'server_pinned',
     [],
     0,
     serverPreferenceScope,
+    { enabled: syncedPrefEnabled },
   );
   const [serverFolded, setServerFolded] = useSyncedPreference<string[]>(
     'server_folded',
     [],
     0,
     serverPreferenceScope,
+    { enabled: syncedPrefEnabled },
   );
   const [foldedOpenPreference, setFoldedOpen] = useSyncedPreference<boolean>(
     'server_folded_open',
     false,
     0,
     serverPreferenceScope,
+    { enabled: syncedPrefEnabled },
   );
   const foldedOpen = foldedOpenPreference === true;
   const foldedServerIds = useMemo(
@@ -7229,6 +7248,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     DEFAULT_WORKSPACE_AGGREGATE_PREFERENCE,
     0,
     serverPreferenceScope,
+    { enabled: syncedPrefEnabled },
   );
   const workspaceAggregatePref = useMemo(
     () => normalizeWorkspaceAggregatePreference(workspaceAggregateRawPref, auth?.baseUrl),
@@ -7463,7 +7483,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     return groupParticipantServers.some((srv) => srv.id === selectedServerId);
   }, [selectedServerId, groupParticipantServers]);
   useEffect(() => {
-    if (!serversSynced || !serversLoaded || !serverOrderHydrated || !serverPinnedHydrated || servers.length === 0) return;
+    if (!auth?.userId || !serversSynced || !serversLoaded || !serverOrderHydrated || !serverPinnedHydrated || servers.length === 0) return;
     const nextOrder = appendMissingServerOrder(servers, serverOrder);
     if (sameOrderIds(nextOrder, serverOrder)) return;
     setServerOrder((previous) => {
@@ -7473,7 +7493,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     // Inventory may be partial (owned/shared discovery or an offline refresh).
     // Filter pins only for rendering, never persist that projection as intent.
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [servers, serversLoaded, serversSynced, serverOrder, serverOrderHydrated, serverPinnedHydrated]);
+  }, [auth?.userId, servers, serversLoaded, serversSynced, serverOrder, serverOrderHydrated, serverPinnedHydrated]);
   const toggleServerPinned = useStableCallback((serverId: string) => {
     if (foldedServerIds.has(serverId)) {
       setServerFolded((previous) => setServerListMembership(previous, serverId, false));
@@ -7559,8 +7579,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       setNewDevicePushSaving(false);
     }
   });
-  const [newUserGuidePref, setNewUserGuidePref] = useSyncedPreference<NewUserGuidePref>('new_user_guide', DEFAULT_NEW_USER_GUIDE_PREF, 0);
-  const [teamDiscussionGuidePref, setTeamDiscussionGuidePref] = useSyncedPreference<TeamDiscussionGuidePref>('team_discussion_guide', DEFAULT_TEAM_DISCUSSION_GUIDE_PREF, 0);
+  const [newUserGuidePref, setNewUserGuidePref] = useSyncedPreference<NewUserGuidePref>('new_user_guide', DEFAULT_NEW_USER_GUIDE_PREF, 0, undefined, { enabled: syncedPrefEnabled });
+  const [teamDiscussionGuidePref, setTeamDiscussionGuidePref] = useSyncedPreference<TeamDiscussionGuidePref>('team_discussion_guide', DEFAULT_TEAM_DISCUSSION_GUIDE_PREF, 0, undefined, { enabled: syncedPrefEnabled });
   const [featureAnnouncementsPending, setFeatureAnnouncementsPending] = useState(true);
   const [showNewUserGuidePrompt, setShowNewUserGuidePrompt] = useState(false);
   const [showNewUserGuide, setShowNewUserGuide] = useState(false);
@@ -17544,6 +17564,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           || k.startsWith('rcc_push_intent_')
           || k.startsWith('rcc_sub_max_')
           || k.startsWith('rcc_sub_desktop_')
+          || AUTH_SCOPED_LOCAL_STORAGE_PREFIXES.some((prefix) => k.startsWith(prefix))
         ) {
           localStorage.removeItem(k);
         }

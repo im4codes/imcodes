@@ -135,8 +135,18 @@ import {
   syncServerAgentSkillOps,
   useServerRecentlyInstalledSkills,
 } from '../src/api/agent-skills-store.js';
-import { render, cleanup } from '@testing-library/preact';
+import { render, cleanup, act, waitFor } from '@testing-library/preact';
 import { h } from 'preact';
+import { useSyncedPreference } from '../src/hooks/useSyncedPreference.js';
+import {
+  SYNCED_PREF_OWNER_STORAGE_KEY,
+  SYNCED_PREF_STORAGE_PREFIX,
+} from '@shared/synced-preference.js';
+import {
+  WORKSPACE_AGGREGATE_ACTIVE_STORAGE_PREFIX,
+  WORKSPACE_AGGREGATE_LAST_TARGET_STORAGE_PREFIX,
+} from '@shared/workspace-aggregate.js';
+import { PUSH_BIND_PROMPTED_STORAGE_PREFIX } from '../src/stores/auth-storage-keys.js';
 import { FILE_RELAY_MODE } from '@shared/r2-relay.js';
 import type { SessionInfo } from '../src/types.js';
 import { TASK_PAIR_DECISION_KIND } from '@shared/task-pair-decision.js';
@@ -1004,5 +1014,200 @@ describe('module-level cache & singleton cross-account / cross-relay isolation',
       expect(freshAgy.loadAgyModelPreference('deck_a_agy')).toBeNull();
       expect(freshAgy.loadAgyModelPreference()).toBeNull();
     }
+  });
+
+  it('STG-P0-2: purges rcc_sync_*, workspace aggregate, and push-bind keys on logout/account switch/origin switch while keeping same-user cold start', () => {
+    const seed = () => {
+      localStorage.setItem(`${SYNCED_PREF_STORAGE_PREFIX}user-a:server_order`, JSON.stringify({ v: ['srv-uniq-a', 'srv-1'], t: 10 }));
+      localStorage.setItem(`${SYNCED_PREF_STORAGE_PREFIX}anonymous:server_order`, JSON.stringify({ v: ['srv-uniq-a'], t: 10 }));
+      localStorage.setItem(`${SYNCED_PREF_STORAGE_PREFIX}tab_order`, JSON.stringify({ v: ['tab-a'], t: 10 }));
+      localStorage.setItem(`${SYNCED_PREF_STORAGE_PREFIX}sidebar_pinned_panels`, JSON.stringify({ v: [{ id: 'p1' }], t: 10 }));
+      localStorage.setItem(`${WORKSPACE_AGGREGATE_ACTIVE_STORAGE_PREFIX}user-a`, '1');
+      localStorage.setItem(`${WORKSPACE_AGGREGATE_LAST_TARGET_STORAGE_PREFIX}user-a`, 'srv-1');
+      localStorage.setItem(`${PUSH_BIND_PROMPTED_STORAGE_PREFIX}https://relay-1.example.test:user-a`, '["srv-1"]');
+    };
+    seed();
+
+    // Same-user cold-start hydration (null -> user-a) must NOT wipe persisted keys.
+    configureExpectedUserId(null);
+    seed();
+    configureExpectedUserId('user-a');
+    expect(localStorage.getItem(`${SYNCED_PREF_STORAGE_PREFIX}user-a:server_order`)).toBeTruthy();
+    expect(localStorage.getItem(`${WORKSPACE_AGGREGATE_ACTIVE_STORAGE_PREFIX}user-a`)).toBe('1');
+    expect(localStorage.getItem(`${PUSH_BIND_PROMPTED_STORAGE_PREFIX}https://relay-1.example.test:user-a`)).toBeTruthy();
+
+    // Real logout (user-a -> null) MUST sweep every single one.
+    configureExpectedUserId(null);
+    expect(localStorage.getItem(`${SYNCED_PREF_STORAGE_PREFIX}user-a:server_order`)).toBeNull();
+    expect(localStorage.getItem(`${SYNCED_PREF_STORAGE_PREFIX}anonymous:server_order`)).toBeNull();
+    expect(localStorage.getItem(`${SYNCED_PREF_STORAGE_PREFIX}tab_order`)).toBeNull();
+    expect(localStorage.getItem(`${SYNCED_PREF_STORAGE_PREFIX}sidebar_pinned_panels`)).toBeNull();
+    expect(localStorage.getItem(`${WORKSPACE_AGGREGATE_ACTIVE_STORAGE_PREFIX}user-a`)).toBeNull();
+    expect(localStorage.getItem(`${WORKSPACE_AGGREGATE_LAST_TARGET_STORAGE_PREFIX}user-a`)).toBeNull();
+    expect(localStorage.getItem(`${PUSH_BIND_PROMPTED_STORAGE_PREFIX}https://relay-1.example.test:user-a`)).toBeNull();
+
+    // Signed-in origin switch also sweeps everything.
+    configureExpectedUserId('user-a');
+    seed();
+    configure('https://relay-2.example.test');
+    expect(localStorage.getItem(`${SYNCED_PREF_STORAGE_PREFIX}user-a:server_order`)).toBeNull();
+    expect(localStorage.getItem(`${WORKSPACE_AGGREGATE_LAST_TARGET_STORAGE_PREFIX}user-a`)).toBeNull();
+    expect(localStorage.getItem(`${PUSH_BIND_PROMPTED_STORAGE_PREFIX}https://relay-1.example.test:user-a`)).toBeNull();
+  });
+
+  it('STG-P0-2: prevents Account A server_order/tab_order/sidebar_pinned_panels from poisoning Account B on pre-auth mount, SPA transition, and out-of-band swap', async () => {
+    const getUserPrefSpy = vi.spyOn(api, 'getUserPref').mockResolvedValue(null);
+    const saveUserPrefSpy = vi.spyOn(api, 'saveUserPref').mockResolvedValue(undefined);
+
+    // 1. Pre-/api/auth/me cookie-auth reload (getExpectedUserId() === null): zero API calls & zero anonymous writes.
+    configureExpectedUserId(null);
+    let preAuthOrder: string[] = ['sentinel'];
+    function PreAuthProbe() {
+      [preAuthOrder] = useSyncedPreference<string[]>('server_order', [], 0, 'anonymous');
+      return null;
+    }
+    const preView = render(h(PreAuthProbe, {}));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(preAuthOrder).toEqual([]);
+    expect(getUserPrefSpy).not.toHaveBeenCalled();
+    expect(saveUserPrefSpy).not.toHaveBeenCalled();
+    expect(localStorage.getItem(`${SYNCED_PREF_STORAGE_PREFIX}anonymous:server_order`)).toBeNull();
+    preView.unmount();
+
+    // 2. SPA mounted transition: Account A -> logout (null) -> Account B (unscoped + scoped keys).
+    configureExpectedUserId('user-a');
+    getUserPrefSpy.mockImplementation(async (key: string) => {
+      if (key === 'server_order') return JSON.stringify({ v: ['srv-uniq-a', 'srv-1'], t: 100 });
+      if (key === 'tab_order') return JSON.stringify({ v: ['tab-a'], t: 100 });
+      if (key === 'sidebar_pinned_panels') return JSON.stringify({ v: ['panel-a'], t: 100 });
+      return null;
+    });
+
+    let serverOrder: string[] = [];
+    let tabOrder: string[] = [];
+    let pinnedPanels: string[] = [];
+    function SpaProbe({ scope }: { scope: string }) {
+      [serverOrder] = useSyncedPreference<string[]>('server_order', [], 0, scope);
+      [tabOrder] = useSyncedPreference<string[]>('tab_order', [], 0);
+      [pinnedPanels] = useSyncedPreference<string[]>('sidebar_pinned_panels', [], 0);
+      return null;
+    }
+    const spaView = render(h(SpaProbe, { scope: 'user-a' }));
+    await waitFor(() => {
+      expect(serverOrder).toEqual(['srv-uniq-a', 'srv-1']);
+      expect(tabOrder).toEqual(['tab-a']);
+      expect(pinnedPanels).toEqual(['panel-a']);
+    });
+
+    // Account B has empty server preferences.
+    getUserPrefSpy.mockResolvedValue(null);
+    saveUserPrefSpy.mockClear();
+
+    await act(async () => {
+      configureExpectedUserId(null);
+      spaView.rerender(h(SpaProbe, { scope: 'anonymous' }));
+    });
+    expect(serverOrder).toEqual([]);
+    expect(tabOrder).toEqual([]);
+    expect(pinnedPanels).toEqual([]);
+
+    await act(async () => {
+      configureExpectedUserId('user-b');
+      spaView.rerender(h(SpaProbe, { scope: 'user-b' }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(serverOrder).toEqual([]);
+    expect(tabOrder).toEqual([]);
+    expect(pinnedPanels).toEqual([]);
+    expect(saveUserPrefSpy).not.toHaveBeenCalled();
+    expect(localStorage.getItem(`${SYNCED_PREF_STORAGE_PREFIX}user-b:server_order`)).toBeNull();
+    spaView.unmount();
+
+    // 3. Out-of-band cookie swap (cold start as user-b with user-a's owner stamp + unscoped keys left on disk).
+    localStorage.clear();
+    localStorage.setItem(SYNCED_PREF_OWNER_STORAGE_KEY, `${encodeURIComponent('https://relay-1.example.test')}|user-a`);
+    localStorage.setItem(`${SYNCED_PREF_STORAGE_PREFIX}tab_order`, JSON.stringify({ v: ['tab-from-a'], t: 200 }));
+    localStorage.setItem(`${SYNCED_PREF_STORAGE_PREFIX}user-a:server_order`, JSON.stringify({ v: ['srv-uniq-a'], t: 200 }));
+    saveUserPrefSpy.mockClear();
+    getUserPrefSpy.mockResolvedValue(null);
+
+    let coldBTabOrder: string[] = ['sentinel'];
+    let coldBServerOrder: string[] = ['sentinel'];
+    function ColdBProbe() {
+      [coldBServerOrder] = useSyncedPreference<string[]>('server_order', [], 0, 'user-b');
+      [coldBTabOrder] = useSyncedPreference<string[]>('tab_order', [], 0);
+      return null;
+    }
+    const coldBView = render(h(ColdBProbe, {}));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(coldBServerOrder).toEqual([]);
+    expect(coldBTabOrder).toEqual([]);
+    expect(saveUserPrefSpy).not.toHaveBeenCalled();
+    expect(localStorage.getItem(`${SYNCED_PREF_STORAGE_PREFIX}tab_order`)).toBeNull();
+    expect(localStorage.getItem(`${SYNCED_PREF_STORAGE_PREFIX}user-a:server_order`)).toBeNull();
+    expect(localStorage.getItem(SYNCED_PREF_OWNER_STORAGE_KEY)).toBe(`${encodeURIComponent('https://relay-1.example.test')}|user-b`);
+    coldBView.unmount();
+
+    // 4. Logout transition race: in-flight getUserPref & debounced saveUserPref aborted cleanly.
+    let resolveInFlight!: (val: string | null) => void;
+    let capturedSignal: AbortSignal | undefined;
+    getUserPrefSpy.mockImplementationOnce((_key: string, opts?: { signal?: AbortSignal }) => {
+      capturedSignal = opts?.signal;
+      return new Promise((resolve) => { resolveInFlight = resolve; });
+    });
+    saveUserPrefSpy.mockClear();
+    vi.useFakeTimers();
+    let setRaceVal!: (v: string[]) => void;
+    function RaceProbe() {
+      const [, setV] = useSyncedPreference<string[]>('server_order', [], 500, 'user-b');
+      setRaceVal = setV;
+      return null;
+    }
+    const raceView = render(h(RaceProbe, {}));
+    await act(async () => {
+      setRaceVal(['srv-b-temp']);
+      configureExpectedUserId(null);
+      resolveInFlight(JSON.stringify({ v: ['srv-b-late'], t: 9999 }));
+      await vi.advanceTimersByTimeAsync(1000);
+    });
+    expect(capturedSignal?.aborted).toBe(true);
+    expect(saveUserPrefSpy).not.toHaveBeenCalled();
+    expect(localStorage.getItem(`${SYNCED_PREF_STORAGE_PREFIX}user-b:server_order`)).toBeNull();
+    vi.useRealTimers();
+    raceView.unmount();
+  });
+
+  it('STG-P0-2: ignores cross-tab storage events when disk owner mismatches current auth scope', async () => {
+    vi.spyOn(api, 'getUserPref').mockResolvedValue(null);
+    vi.spyOn(api, 'saveUserPref').mockResolvedValue(undefined);
+    configureExpectedUserId('user-b');
+
+    let tabOrder: string[] = [];
+    function Probe() {
+      [tabOrder] = useSyncedPreference<string[]>('tab_order', [], 0);
+      return null;
+    }
+    render(h(Probe, {}));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Simulate another tab having switched to user-a and emitted a storage event.
+    localStorage.setItem(SYNCED_PREF_OWNER_STORAGE_KEY, `${encodeURIComponent('https://relay-1.example.test')}|user-a`);
+    await act(async () => {
+      window.dispatchEvent(new StorageEvent('storage', {
+        key: `${SYNCED_PREF_STORAGE_PREFIX}tab_order`,
+        newValue: JSON.stringify({ v: ['tab-from-a'], t: 999 }),
+      }));
+    });
+    expect(tabOrder).toEqual([]);
   });
 });

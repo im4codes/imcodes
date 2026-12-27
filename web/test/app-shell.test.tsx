@@ -108,6 +108,9 @@ const {
   auditI18nKeys: {} as Record<string, string>,
   apiConfigState: {
     baseUrl: 'http://localhost',
+    expectedUserId: null as string | null,
+    authEpoch: 0,
+    authListeners: new Set<() => void>(),
   },
   syncedPrefs: { enabled: false, get: vi.fn(), save: vi.fn() },
   apiFetchMock: vi.fn(),
@@ -271,9 +274,19 @@ vi.mock('../src/api.js', () => {
     configure: vi.fn((baseUrl: string) => {
       apiConfigState.baseUrl = (baseUrl || 'http://localhost').replace(/\/$/, '');
     }),
-    configureExpectedUserId: vi.fn(),
-    getExpectedUserId: vi.fn(() => null),
-    subscribeAuthIdentityChange: vi.fn(() => () => {}),
+    configureExpectedUserId: vi.fn((userId: string | null) => {
+      const normalized = typeof userId === 'string' && userId.trim() ? userId.trim() : null;
+      if (apiConfigState.expectedUserId === normalized) return;
+      apiConfigState.expectedUserId = normalized;
+      apiConfigState.authEpoch += 1;
+      for (const listener of Array.from(apiConfigState.authListeners)) listener();
+    }),
+    getExpectedUserId: vi.fn(() => apiConfigState.expectedUserId),
+    getAuthIdentityEpoch: vi.fn(() => apiConfigState.authEpoch),
+    subscribeAuthIdentityChange: vi.fn((listener: () => void) => {
+      apiConfigState.authListeners.add(listener);
+      return () => { apiConfigState.authListeners.delete(listener); };
+    }),
     configureApiKey: (...args: unknown[]) => configureApiKeyMock(...args),
     discoverSharedEntries: (...args: unknown[]) => discoverSharedEntriesMock(...args),
     fetchMe: (...args: unknown[]) => fetchMeMock(...args),
@@ -638,9 +651,9 @@ vi.mock('../src/hooks/useSyncedPreference.js', async () => {
   const actual = await vi.importActual<typeof import('../src/hooks/useSyncedPreference.js')>('../src/hooks/useSyncedPreference.js');
   const { WORKSPACE_AGGREGATE_PREF_KEY: aggKey } = await vi.importActual<typeof import('@shared/workspace-aggregate.js')>('@shared/workspace-aggregate.js');
   return {
-    useSyncedPreference: (_key: string, initial: unknown, debounce?: number, scope?: string) => {
+    useSyncedPreference: (_key: string, initial: unknown, debounce?: number, scope?: string, options?: { enabled?: boolean }) => {
       if (syncedPrefs.enabled && (_key.startsWith('server_') || _key === 'keyboard_shortcuts_v1' || _key === aggKey)) {
-        return actual.useSyncedPreference(_key, initial, debounce, scope);
+        return actual.useSyncedPreference(_key, initial, debounce, scope, options);
       }
       const [value, setValue] = useState(initial);
       return [value, setValue, true];
@@ -2125,6 +2138,7 @@ beforeEach(() => {
   loginState.userId = 'user-1';
   loginState.baseUrl = 'http://localhost';
   apiConfigState.baseUrl = 'http://localhost';
+  apiConfigState.expectedUserId = null;
   nativeState.value = false;
   __resetExternalDeepLinkStateForTests();
   capacitorAppState.launchUrl = null;

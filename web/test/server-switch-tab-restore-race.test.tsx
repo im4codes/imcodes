@@ -13,6 +13,7 @@ import {
 import { writeCachedServerSessions } from '../src/session-list-cache.js';
 import { buildPaneSessionKey } from '../src/aggregate-ws-pool.js';
 import { getCurrentAuthScopeKey } from '../src/stores/auth-scope.js';
+import { configureExpectedUserId } from '../src/api.js';
 
 const {
   apiFetchMock,
@@ -379,6 +380,7 @@ describe('Server switch tab restoration race', () => {
     Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 1440 });
     localStorage.clear();
     sessionStorage.clear();
+    configureExpectedUserId(null);
     wsInstances.length = 0;
     sessionPaneRenderCounts.clear();
     fetchMeMock.mockResolvedValue({ id: 'user-1', is_admin: true, display_name: 'Ada', username: 'ada', has_password: true });
@@ -1866,6 +1868,7 @@ describe('Server switch tab restoration race', () => {
   }, 15_000);
 
   it('scopes shared server fallback prefs to entry.accountUserId so primary account A bare pins do not apply to companion account B while B scoped pins do', async () => {
+    fetchMeMock.mockResolvedValue({ id: 'user-a', is_admin: true, display_name: 'A', username: 'a', has_password: true });
     history.replaceState(null, '', '/#/srv-a');
     localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-a', baseUrl: window.location.origin }));
     localStorage.setItem('rcc_server', 'srv-a');

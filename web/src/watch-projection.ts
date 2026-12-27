@@ -8,6 +8,7 @@ import { DOUBAO_CLI_PROVIDER_ID } from '@shared/doubao-cli.js';
 import { HERMES_AGENT_PROVIDER_ID } from '@shared/hermes-agent.js';
 import { TRAE_CLI_PROVIDER_ID } from '@shared/trae-cli.js';
 import { AGY_SDK_PROVIDER_ID } from '@shared/agy-agent.js';
+import { SYNCED_PREF_STORAGE_PREFIX } from '@shared/synced-preference.js';
 import { CLAUDE_CODE_CLI_SDK_AGENT_TYPE } from '@shared/agent-types.js';
 import { isRunningTimelineEvent, isSdkSubagentTimelineEvent } from './timeline-running.js';
 import {
@@ -1043,8 +1044,8 @@ export class WatchProjectionStore {
   }
 
   private getCurrentPrefSignature(): string {
-    const orderRaw = this.readCachedPrefEntry('rcc_sync_tab_order').raw;
-    const pinnedRaw = this.readCachedPrefEntry('rcc_sync_tab_pinned').raw;
+    const orderRaw = this.readCachedPrefEntry(`${SYNCED_PREF_STORAGE_PREFIX}tab_order`).raw;
+    const pinnedRaw = this.readCachedPrefEntry(`${SYNCED_PREF_STORAGE_PREFIX}tab_pinned`).raw;
     return `${orderRaw === null ? 'N' : `S${orderRaw.length}:${orderRaw}`}|${pinnedRaw === null ? 'N' : `S${pinnedRaw.length}:${pinnedRaw}`}`;
   }
 
@@ -1824,8 +1825,8 @@ export class WatchProjectionStore {
   }
 
   private buildSessions(): WatchSessionRow[] {
-    const orderIndex = this.readCachedPrefEntry('rcc_sync_tab_order').index;
-    const pinnedSet = this.readCachedPrefEntry('rcc_sync_tab_pinned').set;
+    const orderIndex = this.readCachedPrefEntry(`${SYNCED_PREF_STORAGE_PREFIX}tab_order`).index;
+    const pinnedSet = this.readCachedPrefEntry(`${SYNCED_PREF_STORAGE_PREFIX}tab_pinned`).set;
 
     return [...this.sessionsByName.values()]
       .map((row) => ({ ...row, isPinned: pinnedSet.has(row.sessionName) || undefined }))

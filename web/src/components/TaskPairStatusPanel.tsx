@@ -1,6 +1,7 @@
 import { TaskPairDecisionPanel } from './TaskPairDecisionPanel.js';
 import { getShareCancelActiveContext } from '../share-cancel-feedback.js';
 import { getCurrentAuthUserId } from '../stores/auth-scope.js';
+import { SYNCED_PREF_STORAGE_PREFIX } from '@shared/synced-preference.js';
 import type { SupervisionConsolePairInfo } from '@shared/supervision-task-console.js';
 import { readPairScheduling, TASK_PAIR_WAIT_KINDS, type TaskPairScheduling } from '@shared/task-pair-suspension.js';
 import { taskPairDisplayTitle, taskPairResolveDisplaySessionLabel, collectTaskPairTitlesFromSnapshot, formatTaskPairDependencyTasks } from '@shared/task-pair-display.js';
@@ -112,7 +113,7 @@ function readTaskPairSplitModifiers(): ShortcutModifierKey[] {
     return win.__imcodesTaskPairSplitModifiers;
   }
   try {
-    const raw = localStorage.getItem(`rcc_sync_${KEYBOARD_SHORTCUTS_PREF_KEY}`);
+    const raw = localStorage.getItem(`${SYNCED_PREF_STORAGE_PREFIX}${KEYBOARD_SHORTCUTS_PREF_KEY}`);
     if (raw) {
       const parsed = JSON.parse(raw) as { v?: KeyboardShortcutOverrides } | KeyboardShortcutOverrides;
       const overrides = (parsed && typeof parsed === 'object' && 'v' in parsed ? parsed.v : parsed) as KeyboardShortcutOverrides | undefined;

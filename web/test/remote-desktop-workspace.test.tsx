@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/preact';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { configureExpectedUserId } from '../src/api.js';
 import { REMOTE_DESKTOP_INPUT_CAPABILITY, REMOTE_DESKTOP_LOCAL_DISCLOSURE_CAPABILITY } from '@shared/remote-desktop-access.js';
 import { RemoteDesktopConnectionManager } from '../src/remote-desktop-connection-manager.js';
 import {
@@ -1649,6 +1650,7 @@ describe('RemoteDesktopWorkspace', () => {
   it('supports macOS secondary Ctrl+A/Ctrl+D and live custom overrides from KEYBOARD_SHORTCUTS_PREF_KEY in standalone mode', async () => {
     const origPlatform = Object.getOwnPropertyDescriptor(window.navigator, 'platform');
     Object.defineProperty(window.navigator, 'platform', { value: 'MacIntel', configurable: true });
+    configureExpectedUserId('user-1');
     try {
       const { manager } = setupManager();
       let state = createRemoteDesktopWorkspaceState();
@@ -1713,6 +1715,7 @@ describe('RemoteDesktopWorkspace', () => {
       });
       expect(onActivateTab).toHaveBeenLastCalledWith('b');
     } finally {
+      configureExpectedUserId(null);
       if (origPlatform) Object.defineProperty(window.navigator, 'platform', origPlatform);
       else delete (window.navigator as { platform?: string }).platform;
     }
