@@ -737,4 +737,46 @@ describe('AggregateWsPool', () => {
     ws.emitMessage({ type: 'session.event', event: 'connected', session: '', state: 'idle' } as ServerMessage);
     expect(onReady).toHaveBeenCalledTimes(2);
   });
+
+  it('evicts outside allowed auth prefixes and unlisted owned servers per scope without colliding same serverId across relays', () => {
+    const scopeA = buildAggregateWsAccountScope('https://relay-a.example', 'u1', 'u1');
+    const scopeB = buildAggregateWsAccountScope('https://relay-b.example', 'u2', 'u2');
+    const scopeC = buildAggregateWsAccountScope('https://relay-c.example', 'u3', 'u3');
+
+    const keyA1 = buildAggregateWsPoolKey(scopeA, 'srv-same', null);
+    const keyA2 = buildAggregateWsPoolKey(scopeA, 'srv-stale-a', null);
+    const keyB1 = buildAggregateWsPoolKey(scopeB, 'srv-same', null);
+    const keyB2 = buildAggregateWsPoolKey(scopeB, 'srv-stale-b', null);
+    const keyC1 = buildAggregateWsPoolKey(scopeC, 'srv-same', null);
+
+    for (const [key, sid, scope] of [
+      [keyA1, 'srv-same', scopeA],
+      [keyA2, 'srv-stale-a', scopeA],
+      [keyB1, 'srv-same', scopeB],
+      [keyB2, 'srv-stale-b', scopeB],
+      [keyC1, 'srv-same', scopeC],
+    ] as const) {
+      pool.acquire({ key, serverId: sid, accountScopeKey: scope, maxEntries: 10, create: () => createMockWs(sid, true) });
+      pool.park(key, undefined, 10);
+    }
+
+    // Evict scope C only; keep A and B
+    expect(pool.evictOutsideAllowedAuthPrefixes(new Set([
+      'https://relay-a.example#u1#',
+      'https://relay-b.example#u2#',
+    ]))).toBe(1);
+    expect(pool.getSnapshot(keyC1)).toBeNull();
+    expect(pool.getSnapshot(keyA1)).not.toBeNull();
+    expect(pool.getSnapshot(keyB1)).not.toBeNull();
+
+    // Multi-scope unlisted owned server eviction removes only unlisted servers within each scope
+    expect(pool.evictUnlistedOwnedServersMultiScope(new Map([
+      ['https://relay-a.example#u1#', new Set(['srv-same'])],
+      ['https://relay-b.example#u2#', new Set(['srv-same'])],
+    ]))).toBe(2);
+    expect(pool.getSnapshot(keyA1)).not.toBeNull();
+    expect(pool.getSnapshot(keyB1)).not.toBeNull();
+    expect(pool.getSnapshot(keyA2)).toBeNull();
+    expect(pool.getSnapshot(keyB2)).toBeNull();
+  });
 });

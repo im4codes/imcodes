@@ -799,6 +799,24 @@ export class AggregateWsPool<T extends AggregatePooledWsLike = AggregatePooledWs
     return removed;
   }
 
+  /** Evict entries whose `accountScopeKey` does not match any prefix in `allowedPrefixes`. */
+  evictOutsideAllowedAuthPrefixes(allowedPrefixes: ReadonlySet<string>): number {
+    let removed = 0;
+    for (const [key, entry] of [...this.entries.entries()]) {
+      let allowed = false;
+      for (const prefix of allowedPrefixes) {
+        if (entry.accountScopeKey.startsWith(prefix)) {
+          allowed = true;
+          break;
+        }
+      }
+      if (!allowed) {
+        if (this.evict(key)) removed += 1;
+      }
+    }
+    return removed;
+  }
+
   evictUnlistedOwnedServers(authPrefix: string, keepServerIds: ReadonlySet<string>): number {
     let removed = 0;
     for (const [key, entry] of [...this.entries.entries()]) {
@@ -809,6 +827,27 @@ export class AggregateWsPool<T extends AggregatePooledWsLike = AggregatePooledWs
         && !keepServerIds.has(entry.serverId)
       ) {
         if (this.evict(key)) removed += 1;
+      }
+    }
+    return removed;
+  }
+
+  /**
+   * Multi-relay counterpart of `evictUnlistedOwnedServers`: for each scope prefix
+   * in `keepByScopePrefix`, evict parked owned entries whose `serverId` is no
+   * longer listed under that scope. Entries under other scopes are untouched.
+   */
+  evictUnlistedOwnedServersMultiScope(
+    keepByScopePrefix: ReadonlyMap<string, ReadonlySet<string>>,
+  ): number {
+    let removed = 0;
+    for (const [key, entry] of [...this.entries.entries()]) {
+      if (entry.active || entry.shareTargetKey !== 'owned') continue;
+      for (const [scopePrefix, keepServerIds] of keepByScopePrefix.entries()) {
+        if (entry.accountScopeKey.startsWith(scopePrefix) && !keepServerIds.has(entry.serverId)) {
+          if (this.evict(key)) removed += 1;
+          break;
+        }
       }
     }
     return removed;

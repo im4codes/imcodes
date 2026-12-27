@@ -4,7 +4,13 @@
  */
 import type { TerminalDiff } from './types.js';
 import type { TransportPendingMessageEntry } from './transport-queue.js';
-import { apiFetch, ApiError, applyRemoteUserPrefChanged, getServerAccountUserId } from './api.js';
+import { apiFetch, ApiError, applyRemoteUserPrefChanged, getApiBaseUrl, getServerAccountUserId } from './api.js';
+import {
+  isExternalRelayUrl,
+  normalizeRelayOrigin,
+  relayApiFetch,
+  requestExternalRelayWsTicket,
+} from './multi-relay.js';
 import { USER_PREF_CHANGED_WS_TYPE, type UserPrefChangedWsMessage } from '@shared/non-developer-mode.js';
 import type { TimelineEvent } from '../../src/shared/timeline/types.js';
 import { markPerfFrame } from './perf-render-debug.js';
@@ -798,14 +804,23 @@ export class WsClient {
   /** IDs sent by flushPendingMachineTerminalCloses so out-of-panel storage cleanup avoids duplicate CLOSE frames. */
   private recentlyFlushedMachineTerminalCloses = new Set<string>();
 
+  private readonly externalRelayOrigin: string | null;
+
   constructor(
     baseUrl: string,
     serverId: string,
-    options: { shareTarget?: ShareTarget | null; accountUserId?: string | null } = {},
+    options: {
+      shareTarget?: ShareTarget | null;
+      accountUserId?: string | null;
+      externalRelayOrigin?: string | null;
+    } = {},
   ) {
     this.baseUrl = baseUrl;
     this.serverId = serverId;
     this.shareTarget = options.shareTarget ?? null;
+    this.externalRelayOrigin = options.externalRelayOrigin
+      ? normalizeRelayOrigin(options.externalRelayOrigin)
+      : null;
     if (options.accountUserId !== undefined) {
       this.explicitAccountUserId = typeof options.accountUserId === 'string'
         ? (options.accountUserId.trim() || null)
@@ -815,6 +830,10 @@ export class WsClient {
       this.explicitAccountUserId = undefined;
       this.accountUserId = null;
     }
+  }
+
+  getExternalRelayOrigin(): string | null {
+    return this.externalRelayOrigin;
   }
 
   getExplicitAccountUserId(): string | null | undefined {
@@ -2851,7 +2870,11 @@ export class WsClient {
     const generation = ++this.socketGeneration;
     this.installVisibilityListener();
 
-    const wsUrl = this.baseUrl
+    const isExternalRelay = Boolean(
+      this.externalRelayOrigin && isExternalRelayUrl(this.externalRelayOrigin, getApiBaseUrl()),
+    );
+    const effectiveBaseUrl = isExternalRelay ? this.externalRelayOrigin! : this.baseUrl;
+    const wsUrl = effectiveBaseUrl
       .replace(/^http/, 'ws')
       .replace(/\/$/, '');
 
@@ -2870,22 +2893,40 @@ export class WsClient {
         this.wsTicketTimer = ticketTimer;
       });
       const ticketAccountUserId = this.getExplicitAccountUserId();
+      const ticketPromise = isExternalRelay
+        ? (this.shareTarget
+            ? relayApiFetch<{ ticket: string; claims?: ShareScopedTicketClaims }>(
+                this.externalRelayOrigin!,
+                '/api/shares/ws-ticket',
+                {
+                  method: 'POST',
+                  body: JSON.stringify({ target: this.shareTarget }),
+                  signal: ticketAbort.signal,
+                  timeoutMs: false,
+                },
+              )
+            : requestExternalRelayWsTicket(
+                this.externalRelayOrigin!,
+                this.serverId,
+                ticketAbort.signal,
+              ))
+        : (this.shareTarget
+            ? apiFetch<{ ticket: string; claims?: ShareScopedTicketClaims }>('/api/shares/ws-ticket', {
+                method: 'POST',
+                body: JSON.stringify({ target: this.shareTarget }),
+                signal: ticketAbort.signal,
+                timeoutMs: false,
+                ...(ticketAccountUserId !== undefined ? { accountUserId: ticketAccountUserId } : {}),
+              })
+            : apiFetch<{ ticket: string }>('/api/auth/ws-ticket', {
+                method: 'POST',
+                body: JSON.stringify({ serverId: this.serverId }),
+                signal: ticketAbort.signal,
+                timeoutMs: false,
+                ...(ticketAccountUserId !== undefined ? { accountUserId: ticketAccountUserId } : {}),
+              }));
       const data = await Promise.race<{ ticket: string; claims?: ShareScopedTicketClaims }>([
-        this.shareTarget
-          ? apiFetch<{ ticket: string; claims?: ShareScopedTicketClaims }>('/api/shares/ws-ticket', {
-            method: 'POST',
-            body: JSON.stringify({ target: this.shareTarget }),
-            signal: ticketAbort.signal,
-            timeoutMs: false,
-            ...(ticketAccountUserId !== undefined ? { accountUserId: ticketAccountUserId } : {}),
-          })
-          : apiFetch<{ ticket: string }>('/api/auth/ws-ticket', {
-            method: 'POST',
-            body: JSON.stringify({ serverId: this.serverId }),
-            signal: ticketAbort.signal,
-            timeoutMs: false,
-            ...(ticketAccountUserId !== undefined ? { accountUserId: ticketAccountUserId } : {}),
-          }),
+        ticketPromise,
         ticketTimeout,
       ]);
       ticket = data.ticket;

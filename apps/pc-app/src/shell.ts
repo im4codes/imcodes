@@ -76,6 +76,13 @@ import {
   type PcAppDeepLinkSource,
 } from './deep-link.js';
 import {
+  appendTrustedRelayOriginsToCsp,
+  createPcAppRelayBridge,
+  type PcAppFetchLike,
+  type PcAppRelayBridge,
+  type PcAppSafeStorageLike,
+} from './relay-bridge.js';
+import {
   PC_APP_TCP_TUNNEL_CHANNELS,
   appendLoopbackFrameSrcToCsp,
   createPcAppTcpTunnelController,
@@ -268,6 +275,8 @@ export interface PcAppShellDeps {
   autoUpdater?: PcAppAutoUpdaterController | null;
   writeClipboardText?: (text: string) => Promise<void> | void;
   readClipboardText?: () => Promise<string> | string;
+  safeStorage?: PcAppSafeStorageLike | null;
+  relayFetch?: PcAppFetchLike;
   voiceDeps?: Partial<
     Pick<
       PcAppVoiceControllerDeps,
@@ -380,6 +389,7 @@ export interface PcAppShellInstance {
   auth: PcAppAuthController;
   tcpTunnel: PcAppTcpTunnelController;
   localNode: PcAppLocalNodeController;
+  relayBridge: PcAppRelayBridge;
   webBundle: PcAppWebBundleController;
   getLocale: () => PcAppLocale;
   getWindow: () => ShellWindowLike | null;
@@ -1052,6 +1062,30 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     writeText: deps.writeClipboardText,
     readText: deps.readClipboardText,
   });
+  const relayBridge = createPcAppRelayBridge({
+    userDataDir: deps.userDataDir,
+    store,
+    isTrustedSender: isTrustedMainWindowTopFrameSender,
+    safeStorage: deps.safeStorage,
+    netFetch: deps.relayFetch,
+    sessionFetch: async (_origin, url, init) => {
+      const ses = mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents.session : null;
+      if (!ses?.fetch) {
+        throw new Error('session_fetch_unavailable');
+      }
+      return ses.fetch(url, { ...init, bypassCustomProtocolHandlers: true });
+    },
+    getSessionCsrfCookie: async (origin) => {
+      const cookiesApi = mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents.session.cookies : undefined;
+      if (!cookiesApi) return null;
+      const csrfList = await cookiesApi.get({ url: origin, name: COOKIE_CSRF });
+      const csrfCookie = csrfList.find((c) => c.name === COOKIE_CSRF && Boolean(c.value) && sameOriginNamedCookie(c, origin, COOKIE_CSRF));
+      return csrfCookie?.value ?? null;
+    },
+    onTrustedOriginsChanged: () => {
+      rebuildMenu();
+    },
+  });
   const authController = createPcAppAuthController({
     isTrustedSender: (event, expectedOrigin) => {
       if (!isTrustedMainWindowTopFrameSender(event)) return false;
@@ -1214,6 +1248,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     authController.registerIpc(deps.ipcMain);
     tcpTunnelController.registerIpc(deps.ipcMain);
     localNodeController.registerIpc(deps.ipcMain);
+    relayBridge.registerIpc(deps.ipcMain);
     webBundle.registerIpc(deps.ipcMain, isTrustedMainWindowTopFrameSender);
     deps.ipcMain.removeHandler?.(PC_APP_VOICE_CHANNELS.setActiveTarget);
     deps.ipcMain.handle(
@@ -1494,8 +1529,9 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
             headers['X-Content-Type-Options'] = 'nosniff';
             headers['Referrer-Policy'] = 'no-referrer';
             headers['Permissions-Policy'] = DEFAULT_PC_APP_PERMISSIONS_POLICY;
-            headers['Content-Security-Policy'] = appendLoopbackFrameSrcToCsp(
-              asset.cspHeader ?? DEFAULT_PC_APP_CSP,
+            headers['Content-Security-Policy'] = appendTrustedRelayOriginsToCsp(
+              appendLoopbackFrameSrcToCsp(asset.cspHeader ?? DEFAULT_PC_APP_CSP),
+              store.trustedOrigins(),
             );
           } else if (asset.isImmutable) {
             headers['Cache-Control'] = 'public, max-age=31536000, immutable';
@@ -1535,10 +1571,16 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
           const lowerKey = key.toLowerCase();
           if (lowerKey === 'content-security-policy') {
             if (typeof val === 'string') {
-              nextHeaders[key] = appendLoopbackFrameSrcToCsp(val);
+              nextHeaders[key] = appendTrustedRelayOriginsToCsp(
+                appendLoopbackFrameSrcToCsp(val),
+                trustedOrigins,
+              );
               changed = true;
             } else if (Array.isArray(val) && val.length > 0) {
-              nextHeaders[key] = val.map((entry) => appendLoopbackFrameSrcToCsp(entry));
+              nextHeaders[key] = val.map((entry) => appendTrustedRelayOriginsToCsp(
+                appendLoopbackFrameSrcToCsp(entry),
+                trustedOrigins,
+              ));
               changed = true;
             }
           } else if (lowerKey === 'permissions-policy') {
@@ -1844,6 +1886,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
         authController.unregisterIpc(deps.ipcMain);
         tcpTunnelController.unregisterIpc(deps.ipcMain);
         localNodeController.unregisterIpc(deps.ipcMain);
+        relayBridge.unregisterIpc(deps.ipcMain);
         webBundle.unregisterIpc(deps.ipcMain);
         deps.ipcMain.removeHandler?.(PC_APP_SHORTCUTS_CHANNELS.setRecording);
         deps.ipcMain.removeHandler?.(PC_APP_SHORTCUTS_CHANNELS.setRemoteDesktopCapture);
@@ -1869,6 +1912,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     auth: authController,
     tcpTunnel: tcpTunnelController,
     localNode: localNodeController,
+    relayBridge,
     webBundle,
     getLocale: () => activeLocale,
     getWindow: () => mainWindow,

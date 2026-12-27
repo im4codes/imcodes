@@ -1,0 +1,851 @@
+import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+import { normalizeServerOrigin, type ServerStore } from './servers.js';
+import type { PcAppIpcInvokeEventLike, PcAppIpcMainLike } from './voice-ipc.js';
+
+export const PC_APP_RELAY_CHANNELS = Object.freeze({
+  listSaved: 'imcodes:pc-relay:list-saved',
+  addRelay: 'imcodes:pc-relay:add-relay',
+  authorizeFromSession: 'imcodes:pc-relay:authorize-from-session',
+  loginWithPassword: 'imcodes:pc-relay:login-with-password',
+  saveApiKey: 'imcodes:pc-relay:save-api-key',
+  removeCredential: 'imcodes:pc-relay:remove-credential',
+  fetch: 'imcodes:pc-relay:fetch',
+} as const);
+
+const RELAY_CREDENTIALS_FILE = 'relay-credentials.json';
+const DESKTOP_MULTI_RELAY_KEY_LABEL = 'IM.codes Desktop Multi-Relay';
+const DEFAULT_FETCH_TIMEOUT_MS = 30_000;
+const MAX_FETCH_TIMEOUT_MS = 120_000;
+const MIN_FETCH_TIMEOUT_MS = 1_000;
+const MAX_RESPONSE_BODY_BYTES = 16 * 1024 * 1024;
+const ALLOWED_HTTP_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD']);
+const FORBIDDEN_RENDERER_HEADERS = new Set([
+  'authorization',
+  'cookie',
+  'host',
+  'origin',
+  'referer',
+  'x-expected-user-id',
+  'x-csrf-token',
+  'content-length',
+]);
+
+export interface PcAppSafeStorageLike {
+  isEncryptionAvailable: () => boolean;
+  encryptString: (plainText: string) => Buffer;
+  decryptString: (encrypted: Buffer) => string;
+}
+
+export type PcAppFetchLike = (
+  input: string,
+  init?: RequestInit,
+) => Promise<Response>;
+
+export interface StoredRelayCredentialRecord {
+  apiKeyEncrypted: string;
+  keyId?: string;
+  userId?: string;
+  username?: string;
+  displayName?: string;
+  stale?: boolean;
+  updatedAt: number;
+}
+
+interface PersistedRelayCredentialsFile {
+  version: 1;
+  credentials: Record<string, StoredRelayCredentialRecord>;
+}
+
+export interface PcAppSavedRelayInfo {
+  origin: string;
+  label?: string;
+  addedAt: number;
+  hasCredential: boolean;
+  userId?: string;
+  username?: string;
+  displayName?: string;
+  stale?: boolean;
+}
+
+export type PcAppRelayListResult =
+  | { ok: true; relays: PcAppSavedRelayInfo[] }
+  | { ok: false; error: string };
+
+export type PcAppRelayAddResult =
+  | { ok: true; origin: string; label?: string; addedAt: number }
+  | { ok: false; error: string };
+
+export type PcAppRelayAuthResult =
+  | { ok: true; origin: string; userId?: string; username?: string; displayName?: string }
+  | { ok: false; error: string };
+
+export type PcAppRelayRemoveResult =
+  | { ok: true }
+  | { ok: false; error: string };
+
+export type PcAppRelayFetchResult =
+  | {
+      ok: true;
+      status: number;
+      statusText: string;
+      bodyText: string;
+      headers: Record<string, string>;
+    }
+  | { ok: false; error: string };
+
+export interface PcAppRelayBridgeDeps {
+  userDataDir: string;
+  store: Pick<ServerStore, 'list' | 'trustedOrigins' | 'addServer'>;
+  isTrustedSender: (event: PcAppIpcInvokeEventLike) => boolean;
+  safeStorage?: PcAppSafeStorageLike | null;
+  netFetch?: PcAppFetchLike;
+  sessionFetch?: (origin: string, url: string, init?: RequestInit) => Promise<Response>;
+  getSessionCsrfCookie?: (origin: string) => Promise<string | null>;
+  onTrustedOriginsChanged?: () => void;
+}
+
+export interface PcAppRelayBridge {
+  registerIpc: (ipcMain: PcAppIpcMainLike) => void;
+  unregisterIpc: (ipcMain: PcAppIpcMainLike) => void;
+  listSaved: () => PcAppRelayListResult;
+  addRelay: (input: { url: string; label?: string }) => PcAppRelayAddResult;
+  authorizeFromSession: (input: { origin: string }) => Promise<PcAppRelayAuthResult>;
+  loginWithPassword: (input: { origin: string; username: string; password: string }) => Promise<PcAppRelayAuthResult>;
+  saveApiKey: (input: { origin: string; apiKey: string }) => Promise<PcAppRelayAuthResult>;
+  removeCredential: (input: { origin: string }) => Promise<PcAppRelayRemoveResult>;
+  fetch: (input: {
+    origin: string;
+    path: string;
+    method?: string;
+    headers?: Record<string, string>;
+    body?: string;
+    timeoutMs?: number;
+  }) => Promise<PcAppRelayFetchResult>;
+}
+
+/**
+ * Derive both HTTP(S) and WS(S) CSP source tokens for a single validated server origin.
+ */
+function cspSourcesForOrigin(rawOrigin: string): string[] {
+  let normalized: string;
+  try {
+    normalized = normalizeServerOrigin(rawOrigin);
+  } catch {
+    return [];
+  }
+  const parsed = new URL(normalized);
+  const wsOrigin = `${parsed.protocol === 'https:' ? 'wss:' : 'ws:'}//${parsed.host}`;
+  return [normalized, wsOrigin];
+}
+
+/**
+ * Append saved trusted relay origins (HTTPS/WSS, plus loopback HTTP/WS for local dev)
+ * to `connect-src` and `img-src` in the main-frame CSP header so PC App renderer
+ * WebSockets can connect directly to trusted secondary relays.
+ */
+export function appendTrustedRelayOriginsToCsp(
+  cspHeader: string,
+  trustedOrigins: Iterable<string>,
+): string {
+  const connectAdditions: string[] = [];
+  const imgAdditions: string[] = [];
+  const seenConnect = new Set<string>();
+  const seenImg = new Set<string>();
+
+  for (const raw of trustedOrigins) {
+    const sources = cspSourcesForOrigin(raw);
+    if (sources.length === 0) continue;
+    const [httpOrigin, wsOrigin] = sources as [string, string];
+    if (!seenConnect.has(httpOrigin)) {
+      seenConnect.add(httpOrigin);
+      connectAdditions.push(httpOrigin);
+    }
+    if (!seenConnect.has(wsOrigin)) {
+      seenConnect.add(wsOrigin);
+      connectAdditions.push(wsOrigin);
+    }
+    if (!seenImg.has(httpOrigin)) {
+      seenImg.add(httpOrigin);
+      imgAdditions.push(httpOrigin);
+    }
+  }
+
+  if (connectAdditions.length === 0 && imgAdditions.length === 0) {
+    return cspHeader;
+  }
+
+  const directives = cspHeader
+    .split(';')
+    .map((d) => d.trim())
+    .filter(Boolean);
+
+  let foundConnectSrc = false;
+  let foundImgSrc = false;
+
+  const updated = directives.map((directive) => {
+    const lower = directive.toLowerCase();
+    if (lower === 'connect-src' || lower.startsWith('connect-src ')) {
+      foundConnectSrc = true;
+      const existingTokens = new Set(directive.split(/\s+/).slice(1));
+      const toAdd = connectAdditions.filter((tok) => !existingTokens.has(tok));
+      return toAdd.length > 0 ? `${directive} ${toAdd.join(' ')}` : directive;
+    }
+    if (lower === 'img-src' || lower.startsWith('img-src ')) {
+      foundImgSrc = true;
+      const existingTokens = new Set(directive.split(/\s+/).slice(1));
+      const toAdd = imgAdditions.filter((tok) => !existingTokens.has(tok));
+      return toAdd.length > 0 ? `${directive} ${toAdd.join(' ')}` : directive;
+    }
+    return directive;
+  });
+
+  if (!foundConnectSrc && connectAdditions.length > 0) {
+    updated.push(`connect-src 'self' ${connectAdditions.join(' ')}`);
+  }
+  if (!foundImgSrc && imgAdditions.length > 0) {
+    updated.push(`img-src 'self' data: blob: ${imgAdditions.join(' ')}`);
+  }
+
+  return updated.join('; ');
+}
+
+function emptyCredentialsFile(): PersistedRelayCredentialsFile {
+  return { version: 1, credentials: {} };
+}
+
+function loadCredentialsFile(filePath: string): PersistedRelayCredentialsFile {
+  try {
+    const raw = readFileSync(filePath, 'utf8');
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object') return emptyCredentialsFile();
+    const record = parsed as { credentials?: unknown };
+    if (!record.credentials || typeof record.credentials !== 'object' || Array.isArray(record.credentials)) {
+      return emptyCredentialsFile();
+    }
+    const clean: Record<string, StoredRelayCredentialRecord> = {};
+    for (const [rawOrigin, value] of Object.entries(record.credentials as Record<string, unknown>)) {
+      let origin: string;
+      try {
+        origin = normalizeServerOrigin(rawOrigin);
+      } catch {
+        continue;
+      }
+      if (!value || typeof value !== 'object') continue;
+      const entry = value as Record<string, unknown>;
+      if (typeof entry.apiKeyEncrypted !== 'string' || !entry.apiKeyEncrypted) continue;
+      clean[origin] = {
+        apiKeyEncrypted: entry.apiKeyEncrypted,
+        ...(typeof entry.keyId === 'string' && entry.keyId.trim() ? { keyId: entry.keyId.trim() } : {}),
+        ...(typeof entry.userId === 'string' && entry.userId.trim() ? { userId: entry.userId.trim() } : {}),
+        ...(typeof entry.username === 'string' && entry.username.trim() ? { username: entry.username.trim() } : {}),
+        ...(typeof entry.displayName === 'string' && entry.displayName.trim() ? { displayName: entry.displayName.trim() } : {}),
+        ...(entry.stale === true ? { stale: true } : {}),
+        updatedAt: typeof entry.updatedAt === 'number' && Number.isFinite(entry.updatedAt) ? entry.updatedAt : Date.now(),
+      };
+    }
+    return { version: 1, credentials: clean };
+  } catch {
+    return emptyCredentialsFile();
+  }
+}
+
+function persistCredentialsFile(filePath: string, data: PersistedRelayCredentialsFile): void {
+  const dir = path.dirname(filePath);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  try {
+    writeFileSync(tmpPath, JSON.stringify(data, null, 2), { encoding: 'utf8', mode: 0o600 });
+    renameSync(tmpPath, filePath);
+    try { chmodSync(filePath, 0o600); } catch { /* ignore on platforms without POSIX mode */ }
+  } catch (err) {
+    rmSync(tmpPath, { force: true });
+    throw err;
+  }
+}
+
+function normalizeAddedRelayUrl(rawUrl: string): string {
+  const trimmed = String(rawUrl ?? '').trim();
+  if (!trimmed) {
+    throw new Error('Server URL cannot be empty');
+  }
+  return normalizeServerOrigin(trimmed);
+}
+
+/**
+ * Strictly validate an `/api/...` path relative to `origin`:
+ * - Must begin with `/api/` (rejects protocol-relative `//`, schemes, backslashes).
+ * - Rejects `..` traversal segments before and after URL parsing.
+ * - Confirms resolved URL keeps exact same `origin` and starts with `/api/`.
+ */
+export function validateRelayApiPath(origin: string, rawPath: string): string | null {
+  if (typeof rawPath !== 'string' || !rawPath.startsWith('/api/')) return null;
+  if (rawPath.startsWith('//') || rawPath.includes('\\') || rawPath.includes('\0')) return null;
+  if (/[\r\n]/.test(rawPath)) return null;
+  const pathPart = rawPath.split(/[?#]/, 1)[0] ?? '';
+  const decodedSegments = pathPart.split('/');
+  for (const seg of decodedSegments) {
+    if (seg === '..' || seg === '.') return null;
+    try {
+      const dec = decodeURIComponent(seg);
+      if (dec === '..' || dec === '.' || dec.includes('/') || dec.includes('\\')) return null;
+    } catch {
+      return null;
+    }
+  }
+  let resolved: URL;
+  try {
+    resolved = new URL(rawPath, origin);
+  } catch {
+    return null;
+  }
+  if (resolved.origin !== origin) return null;
+  if (!resolved.pathname.startsWith('/api/')) return null;
+  return `${resolved.pathname}${resolved.search}`;
+}
+
+function sanitizeOutgoingHeaders(raw: unknown): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof v !== 'string') continue;
+    const lower = k.trim().toLowerCase();
+    if (!lower || FORBIDDEN_RENDERER_HEADERS.has(lower)) continue;
+    if (/[\r\n]/.test(k) || /[\r\n]/.test(v)) continue;
+    out[k.trim()] = v;
+  }
+  return out;
+}
+
+function parseUserProfile(json: unknown): { userId?: string; username?: string; displayName?: string } {
+  if (!json || typeof json !== 'object') return {};
+  const rec = json as Record<string, unknown>;
+  const userId = typeof rec.id === 'string' && rec.id.trim()
+    ? rec.id.trim()
+    : (typeof rec.userId === 'string' && rec.userId.trim() ? rec.userId.trim() : undefined);
+  const username = typeof rec.username === 'string' && rec.username.trim() ? rec.username.trim() : undefined;
+  const rawDisplay = typeof rec.displayName === 'string'
+    ? rec.displayName
+    : (typeof rec.display_name === 'string' ? rec.display_name : undefined);
+  const displayName = rawDisplay && rawDisplay.trim() ? rawDisplay.trim() : undefined;
+  return {
+    ...(userId ? { userId } : {}),
+    ...(username ? { username } : {}),
+    ...(displayName ? { displayName } : {}),
+  };
+}
+
+function normalizeMethod(raw: unknown): string | null {
+  if (raw === undefined || raw === null) return 'GET';
+  if (typeof raw !== 'string') return null;
+  const upper = raw.trim().toUpperCase();
+  return ALLOWED_HTTP_METHODS.has(upper) ? upper : null;
+}
+
+async function readBoundedResponseText(response: Response): Promise<string> {
+  if (response.body && typeof response.body.getReader === 'function') {
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > MAX_RESPONSE_BODY_BYTES) {
+          await reader.cancel().catch(() => {});
+          throw new Error('response_too_large');
+        }
+        chunks.push(value);
+      }
+    }
+    return Buffer.concat(chunks, total).toString('utf8');
+  }
+  const text = await response.text();
+  if (Buffer.byteLength(text, 'utf8') > MAX_RESPONSE_BODY_BYTES) {
+    throw new Error('response_too_large');
+  }
+  return text;
+}
+
+function extractResponseHeaders(response: Response): Record<string, string> {
+  const out: Record<string, string> = {};
+  response.headers.forEach((value, key) => {
+    const lower = key.toLowerCase();
+    if (lower === 'set-cookie' || lower === 'set-cookie2') return;
+    out[lower] = value;
+  });
+  return out;
+}
+
+function clampTimeoutMs(raw: unknown): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return DEFAULT_FETCH_TIMEOUT_MS;
+  return Math.max(MIN_FETCH_TIMEOUT_MS, Math.min(MAX_FETCH_TIMEOUT_MS, Math.round(raw)));
+}
+
+async function fetchWithTimeout(
+  fetcher: PcAppFetchLike,
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  if (typeof timer.unref === 'function') timer.unref();
+  try {
+    return await fetcher(url, { ...init, redirect: 'manual', signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Create the Electron main-process multi-relay credential & HTTP proxy bridge.
+ * Renderer never receives raw API keys and can only communicate with origins in
+ * `store.trustedOrigins()` over validated `/api/...` paths.
+ */
+export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBridge {
+  const filePath = path.join(deps.userDataDir, RELAY_CREDENTIALS_FILE);
+  const netFetch: PcAppFetchLike = deps.netFetch ?? ((input, init) => globalThis.fetch(input, init));
+  let state = loadCredentialsFile(filePath);
+
+  const requireTrustedOrigin = (rawOrigin: unknown): { ok: true; origin: string } | { ok: false; error: string } => {
+    if (typeof rawOrigin !== 'string' || !rawOrigin.trim()) {
+      return { ok: false, error: 'invalid_origin' };
+    }
+    let origin: string;
+    try {
+      origin = normalizeServerOrigin(rawOrigin);
+    } catch {
+      return { ok: false, error: 'invalid_origin' };
+    }
+    if (!deps.store.trustedOrigins().has(origin)) {
+      return { ok: false, error: 'untrusted_origin' };
+    }
+    return { ok: true, origin };
+  };
+
+  const encryptApiKey = (apiKey: string): { ok: true; encrypted: string } | { ok: false; error: string } => {
+    if (!deps.safeStorage || !deps.safeStorage.isEncryptionAvailable()) {
+      return { ok: false, error: 'safe_storage_unavailable' };
+    }
+    try {
+      return { ok: true, encrypted: deps.safeStorage.encryptString(apiKey).toString('base64') };
+    } catch {
+      return { ok: false, error: 'safe_storage_encrypt_failed' };
+    }
+  };
+
+  const decryptApiKey = (encryptedBase64: string): { ok: true; apiKey: string } | { ok: false; error: string } => {
+    if (!deps.safeStorage || !deps.safeStorage.isEncryptionAvailable()) {
+      return { ok: false, error: 'safe_storage_unavailable' };
+    }
+    try {
+      const apiKey = deps.safeStorage.decryptString(Buffer.from(encryptedBase64, 'base64'));
+      return apiKey ? { ok: true, apiKey } : { ok: false, error: 'credential_corrupt' };
+    } catch {
+      return { ok: false, error: 'safe_storage_decrypt_failed' };
+    }
+  };
+
+  const saveCredentialRecord = (origin: string, record: {
+    apiKey: string;
+    keyId?: string;
+    userId?: string;
+    username?: string;
+    displayName?: string;
+  }): { ok: true } | { ok: false; error: string } => {
+    const enc = encryptApiKey(record.apiKey);
+    if (!enc.ok) return enc;
+    state = {
+      version: 1,
+      credentials: {
+        ...state.credentials,
+        [origin]: {
+          apiKeyEncrypted: enc.encrypted,
+          ...(record.keyId ? { keyId: record.keyId } : {}),
+          ...(record.userId ? { userId: record.userId } : {}),
+          ...(record.username ? { username: record.username } : {}),
+          ...(record.displayName ? { displayName: record.displayName } : {}),
+          stale: false,
+          updatedAt: Date.now(),
+        },
+      },
+    };
+    persistCredentialsFile(filePath, state);
+    return { ok: true };
+  };
+
+  const listSaved = (): PcAppRelayListResult => {
+    const relays: PcAppSavedRelayInfo[] = deps.store.list().map((srv) => {
+      const cred = state.credentials[srv.origin];
+      return {
+        origin: srv.origin,
+        ...(srv.label ? { label: srv.label } : {}),
+        addedAt: srv.addedAt,
+        hasCredential: Boolean(cred),
+        ...(cred?.userId ? { userId: cred.userId } : {}),
+        ...(cred?.username ? { username: cred.username } : {}),
+        ...(cred?.displayName ? { displayName: cred.displayName } : {}),
+        ...(cred?.stale ? { stale: true } : {}),
+      };
+    });
+    return { ok: true, relays };
+  };
+
+  const addRelay = (input: { url: string; label?: string }): PcAppRelayAddResult => {
+    try {
+      const origin = normalizeAddedRelayUrl(input?.url);
+      const saved = deps.store.addServer(origin, input?.label);
+      deps.onTrustedOriginsChanged?.();
+      return {
+        ok: true,
+        origin: saved.origin,
+        ...(saved.label ? { label: saved.label } : {}),
+        addedAt: saved.addedAt,
+      };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'invalid_url' };
+    }
+  };
+
+  const authorizeFromSession = async (input: { origin: string }): Promise<PcAppRelayAuthResult> => {
+    const checked = requireTrustedOrigin(input?.origin);
+    if (!checked.ok) return checked;
+    const { origin } = checked;
+    if (!deps.sessionFetch) {
+      return { ok: false, error: 'session_fetch_unavailable' };
+    }
+    if (!deps.safeStorage || !deps.safeStorage.isEncryptionAvailable()) {
+      return { ok: false, error: 'safe_storage_unavailable' };
+    }
+    try {
+      const meRes = await deps.sessionFetch(origin, `${origin}/api/auth/user/me`, {
+        method: 'GET',
+        redirect: 'manual',
+        headers: { Accept: 'application/json' },
+      });
+      if (meRes.status === 401 || meRes.status === 403 || (meRes.status >= 300 && meRes.status < 400)) {
+        return { ok: false, error: 'not_signed_in' };
+      }
+      if (!meRes.ok) {
+        return { ok: false, error: `http_${meRes.status}` };
+      }
+      const meJson = JSON.parse(await readBoundedResponseText(meRes)) as unknown;
+      const profile = parseUserProfile(meJson);
+      if (!profile.userId) {
+        return { ok: false, error: 'not_signed_in' };
+      }
+
+      const csrfToken = await deps.getSessionCsrfCookie?.(origin).catch(() => null);
+      const keyHeaders: Record<string, string> = {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+        'X-Expected-User-Id': profile.userId,
+        ...(csrfToken ? { 'X-CSRF-Token': csrfToken } : {}),
+      };
+      const keyRes = await deps.sessionFetch(origin, `${origin}/api/auth/user/me/keys`, {
+        method: 'POST',
+        redirect: 'manual',
+        headers: keyHeaders,
+        body: JSON.stringify({ label: DESKTOP_MULTI_RELAY_KEY_LABEL }),
+      });
+      if (keyRes.status === 401 || keyRes.status === 403) {
+        return { ok: false, error: 'not_signed_in' };
+      }
+      if (!keyRes.ok) {
+        return { ok: false, error: `http_${keyRes.status}` };
+      }
+      const keyJson = JSON.parse(await readBoundedResponseText(keyRes)) as { id?: unknown; apiKey?: unknown };
+      const apiKey = typeof keyJson.apiKey === 'string' ? keyJson.apiKey.trim() : '';
+      const keyId = typeof keyJson.id === 'string' ? keyJson.id.trim() : undefined;
+      if (!apiKey) {
+        return { ok: false, error: 'invalid_key_response' };
+      }
+      const saved = saveCredentialRecord(origin, { apiKey, keyId, ...profile });
+      if (!saved.ok) return saved;
+      return { ok: true, origin, ...profile };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'authorize_failed' };
+    }
+  };
+
+  const loginWithPassword = async (input: {
+    origin: string;
+    username: string;
+    password: string;
+  }): Promise<PcAppRelayAuthResult> => {
+    const checked = requireTrustedOrigin(input?.origin);
+    if (!checked.ok) return checked;
+    const { origin } = checked;
+    const username = typeof input?.username === 'string' ? input.username.trim() : '';
+    const password = typeof input?.password === 'string' ? input.password : '';
+    if (!username || !password) {
+      return { ok: false, error: 'missing_credentials' };
+    }
+    if (!deps.safeStorage || !deps.safeStorage.isEncryptionAvailable()) {
+      return { ok: false, error: 'safe_storage_unavailable' };
+    }
+    try {
+      const loginRes = await fetchWithTimeout(
+        netFetch,
+        `${origin}/api/auth/password/login`,
+        {
+          method: 'POST',
+          headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username, password, native: true }),
+        },
+        DEFAULT_FETCH_TIMEOUT_MS,
+      );
+      if (loginRes.status >= 300 && loginRes.status < 400) {
+        return { ok: false, error: 'unexpected_redirect' };
+      }
+      const loginText = await readBoundedResponseText(loginRes);
+      if (!loginRes.ok) {
+        let code = `http_${loginRes.status}`;
+        try {
+          const parsed = JSON.parse(loginText) as { error?: unknown };
+          if (typeof parsed.error === 'string' && parsed.error.trim()) code = parsed.error.trim();
+        } catch { /* ignore */ }
+        return { ok: false, error: code };
+      }
+      const loginJson = JSON.parse(loginText) as {
+        apiKey?: unknown;
+        keyId?: unknown;
+        userId?: unknown;
+        passwordMustChange?: unknown;
+      };
+      if (loginJson.passwordMustChange === true) {
+        return { ok: false, error: 'password_change_required' };
+      }
+      const apiKey = typeof loginJson.apiKey === 'string' ? loginJson.apiKey.trim() : '';
+      const keyId = typeof loginJson.keyId === 'string' ? loginJson.keyId.trim() : undefined;
+      if (!apiKey) {
+        return { ok: false, error: 'invalid_login_response' };
+      }
+
+      let profile: { userId?: string; username?: string; displayName?: string } = {
+        ...(typeof loginJson.userId === 'string' && loginJson.userId.trim() ? { userId: loginJson.userId.trim() } : {}),
+        username,
+      };
+      try {
+        const meRes = await fetchWithTimeout(
+          netFetch,
+          `${origin}/api/auth/user/me`,
+          {
+            method: 'GET',
+            headers: {
+              Accept: 'application/json',
+              Authorization: `Bearer ${apiKey}`,
+            },
+          },
+          DEFAULT_FETCH_TIMEOUT_MS,
+        );
+        if (meRes.ok) {
+          const fetched = parseUserProfile(JSON.parse(await readBoundedResponseText(meRes)));
+          profile = { ...profile, ...fetched };
+        }
+      } catch {
+        // Keep login-supplied userId/username if profile enrichment fails transiently.
+      }
+
+      const saved = saveCredentialRecord(origin, { apiKey, keyId, ...profile });
+      if (!saved.ok) return saved;
+      return { ok: true, origin, ...profile };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'login_failed' };
+    }
+  };
+
+  const saveApiKey = async (input: { origin: string; apiKey: string }): Promise<PcAppRelayAuthResult> => {
+    const checked = requireTrustedOrigin(input?.origin);
+    if (!checked.ok) return checked;
+    const { origin } = checked;
+    const apiKey = typeof input?.apiKey === 'string' ? input.apiKey.trim() : '';
+    if (!apiKey) {
+      return { ok: false, error: 'invalid_api_key' };
+    }
+    if (!deps.safeStorage || !deps.safeStorage.isEncryptionAvailable()) {
+      return { ok: false, error: 'safe_storage_unavailable' };
+    }
+    try {
+      const meRes = await fetchWithTimeout(
+        netFetch,
+        `${origin}/api/auth/user/me`,
+        {
+          method: 'GET',
+          headers: {
+            Accept: 'application/json',
+            Authorization: `Bearer ${apiKey}`,
+          },
+        },
+        DEFAULT_FETCH_TIMEOUT_MS,
+      );
+      if (meRes.status >= 300 && meRes.status < 400) {
+        return { ok: false, error: 'unexpected_redirect' };
+      }
+      if (meRes.status === 401 || meRes.status === 403) {
+        return { ok: false, error: 'invalid_api_key' };
+      }
+      if (!meRes.ok) {
+        return { ok: false, error: `http_${meRes.status}` };
+      }
+      const profile = parseUserProfile(JSON.parse(await readBoundedResponseText(meRes)));
+      if (!profile.userId) {
+        return { ok: false, error: 'invalid_api_key' };
+      }
+      const saved = saveCredentialRecord(origin, { apiKey, ...profile });
+      if (!saved.ok) return saved;
+      return { ok: true, origin, ...profile };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'verify_failed' };
+    }
+  };
+
+  const removeCredential = async (input: { origin: string }): Promise<PcAppRelayRemoveResult> => {
+    const checked = requireTrustedOrigin(input?.origin);
+    if (!checked.ok) return checked;
+    const { origin } = checked;
+    const existing = state.credentials[origin];
+    if (!existing) return { ok: true };
+
+    const nextCredentials = { ...state.credentials };
+    delete nextCredentials[origin];
+    state = { version: 1, credentials: nextCredentials };
+    persistCredentialsFile(filePath, state);
+
+    if (existing.keyId) {
+      const dec = decryptApiKey(existing.apiKeyEncrypted);
+      if (dec.ok) {
+        await fetchWithTimeout(
+          netFetch,
+          `${origin}/api/auth/user/me/keys/${encodeURIComponent(existing.keyId)}`,
+          {
+            method: 'DELETE',
+            headers: {
+              Accept: 'application/json',
+              Authorization: `Bearer ${dec.apiKey}`,
+              ...(existing.userId ? { 'X-Expected-User-Id': existing.userId } : {}),
+            },
+          },
+          5_000,
+        ).catch(() => {});
+      }
+    }
+    return { ok: true };
+  };
+
+  const relayFetch = async (input: {
+    origin: string;
+    path: string;
+    method?: string;
+    headers?: Record<string, string>;
+    body?: string;
+    timeoutMs?: number;
+  }): Promise<PcAppRelayFetchResult> => {
+    const checked = requireTrustedOrigin(input?.origin);
+    if (!checked.ok) return checked;
+    const { origin } = checked;
+    const safePath = validateRelayApiPath(origin, input?.path);
+    if (!safePath) {
+      return { ok: false, error: 'invalid_path' };
+    }
+    const method = normalizeMethod(input?.method);
+    if (!method) {
+      return { ok: false, error: 'invalid_method' };
+    }
+    const cred = state.credentials[origin];
+    if (!cred) {
+      return { ok: false, error: 'missing_credential' };
+    }
+    const dec = decryptApiKey(cred.apiKeyEncrypted);
+    if (!dec.ok) return dec;
+
+    const headers: Record<string, string> = {
+      ...sanitizeOutgoingHeaders(input?.headers),
+      Authorization: `Bearer ${dec.apiKey}`,
+      ...(cred.userId ? { 'X-Expected-User-Id': cred.userId } : {}),
+    };
+    const body = method === 'GET' || method === 'HEAD' ? undefined : input?.body;
+    try {
+      const response = await fetchWithTimeout(
+        netFetch,
+        `${origin}${safePath}`,
+        {
+          method,
+          headers,
+          ...(body !== undefined ? { body } : {}),
+        },
+        clampTimeoutMs(input?.timeoutMs),
+      );
+      if (response.status >= 300 && response.status < 400) {
+        return { ok: false, error: 'unexpected_redirect' };
+      }
+      if (response.status === 401) {
+        state = {
+          version: 1,
+          credentials: {
+            ...state.credentials,
+            [origin]: { ...cred, stale: true },
+          },
+        };
+        try { persistCredentialsFile(filePath, state); } catch { /* ignore */ }
+      }
+      const bodyText = await readBoundedResponseText(response);
+      return {
+        ok: true,
+        status: response.status,
+        statusText: response.statusText,
+        bodyText,
+        headers: extractResponseHeaders(response),
+      };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'fetch_failed' };
+    }
+  };
+
+  const guard = <TArgs, TRes extends { ok: false; error: string } | { ok: true }>(
+    fn: (args: TArgs) => TRes | Promise<TRes>,
+  ) => async (event: PcAppIpcInvokeEventLike, args: unknown): Promise<TRes | { ok: false; error: string }> => {
+    if (!deps.isTrustedSender(event)) {
+      return { ok: false, error: 'untrusted_sender' };
+    }
+    return fn(args as TArgs);
+  };
+
+  const registerIpc = (ipcMain: PcAppIpcMainLike): void => {
+    unregisterIpc(ipcMain);
+    ipcMain.handle(PC_APP_RELAY_CHANNELS.listSaved, guard(() => listSaved()));
+    ipcMain.handle(PC_APP_RELAY_CHANNELS.addRelay, guard((args: { url: string; label?: string }) => addRelay(args)));
+    ipcMain.handle(PC_APP_RELAY_CHANNELS.authorizeFromSession, guard((args: { origin: string }) => authorizeFromSession(args)));
+    ipcMain.handle(PC_APP_RELAY_CHANNELS.loginWithPassword, guard((args: { origin: string; username: string; password: string }) => loginWithPassword(args)));
+    ipcMain.handle(PC_APP_RELAY_CHANNELS.saveApiKey, guard((args: { origin: string; apiKey: string }) => saveApiKey(args)));
+    ipcMain.handle(PC_APP_RELAY_CHANNELS.removeCredential, guard((args: { origin: string }) => removeCredential(args)));
+    ipcMain.handle(PC_APP_RELAY_CHANNELS.fetch, guard((args: {
+      origin: string;
+      path: string;
+      method?: string;
+      headers?: Record<string, string>;
+      body?: string;
+      timeoutMs?: number;
+    }) => relayFetch(args)));
+  };
+
+  const unregisterIpc = (ipcMain: PcAppIpcMainLike): void => {
+    for (const channel of Object.values(PC_APP_RELAY_CHANNELS)) {
+      ipcMain.removeHandler?.(channel);
+    }
+  };
+
+  return {
+    registerIpc,
+    unregisterIpc,
+    listSaved,
+    addRelay,
+    authorizeFromSession,
+    loginWithPassword,
+    saveApiKey,
+    removeCredential,
+    fetch: relayFetch,
+  };
+}

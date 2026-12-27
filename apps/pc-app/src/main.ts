@@ -11,7 +11,9 @@ import {
   Menu,
   nativeImage,
   nativeTheme,
+  net,
   Notification,
+  safeStorage,
   screen,
   shell,
   systemPreferences,
@@ -232,6 +234,8 @@ export async function startPcApp(): Promise<void> {
     autoUpdater: autoUpdaterController,
     writeClipboardText: (text) => clipboard.writeText(text),
     readClipboardText: () => clipboard.readText(),
+    safeStorage,
+    relayFetch: (input, init) => net.fetch(input, init),
     onLocaleChanged: (locale) => {
       voiceHud.setLocale(locale);
       statusTicker?.setLocale(locale);

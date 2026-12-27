@@ -91,6 +91,16 @@ const THEME_CHANNELS = {
   syncTheme: 'imcodes:pc-theme:sync',
 } as const;
 
+const RELAY_CHANNELS = {
+  listSaved: 'imcodes:pc-relay:list-saved',
+  addRelay: 'imcodes:pc-relay:add-relay',
+  authorizeFromSession: 'imcodes:pc-relay:authorize-from-session',
+  loginWithPassword: 'imcodes:pc-relay:login-with-password',
+  saveApiKey: 'imcodes:pc-relay:save-api-key',
+  removeCredential: 'imcodes:pc-relay:remove-credential',
+  fetch: 'imcodes:pc-relay:fetch',
+} as const;
+
 const currentProtocol = (globalThis as { location?: { protocol?: string } }).location?.protocol ?? '';
 const isHttpContext = currentProtocol === 'https:' || currentProtocol === 'http:';
 
@@ -367,6 +377,28 @@ if (isHttpContext) {
       ipcRenderer.invoke(THEME_CHANNELS.syncTheme, { mode, resolved }).catch(() => false),
   });
 
+  const relaysBridge = Object.freeze({
+    listSaved: () => ipcRenderer.invoke(RELAY_CHANNELS.listSaved),
+    addRelay: (input: { url: string; label?: string }) =>
+      ipcRenderer.invoke(RELAY_CHANNELS.addRelay, input),
+    authorizeFromSession: (input: { origin: string }) =>
+      ipcRenderer.invoke(RELAY_CHANNELS.authorizeFromSession, input),
+    loginWithPassword: (input: { origin: string; username: string; password: string }) =>
+      ipcRenderer.invoke(RELAY_CHANNELS.loginWithPassword, input),
+    saveApiKey: (input: { origin: string; apiKey: string }) =>
+      ipcRenderer.invoke(RELAY_CHANNELS.saveApiKey, input),
+    removeCredential: (input: { origin: string }) =>
+      ipcRenderer.invoke(RELAY_CHANNELS.removeCredential, input),
+    fetch: (input: {
+      origin: string;
+      path: string;
+      method?: string;
+      headers?: Record<string, string>;
+      body?: string;
+      timeoutMs?: number;
+    }) => ipcRenderer.invoke(RELAY_CHANNELS.fetch, input),
+  });
+
   const rawAppVersion = typeof process !== 'undefined' && typeof process.env?.IMCODES_PC_APP_VERSION === 'string'
     ? process.env.IMCODES_PC_APP_VERSION.trim()
     : '';
@@ -388,5 +420,6 @@ if (isHttpContext) {
     deepLink: deepLinkBridge,
     shortcuts: shortcutsBridge,
     theme: themeBridge,
+    relays: relaysBridge,
   }));
 }
