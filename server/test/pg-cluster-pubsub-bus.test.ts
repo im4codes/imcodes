@@ -489,6 +489,125 @@ describe('PostgresClusterPubSubBus & validation helpers', () => {
     expect(handles[0]!.listened.size).toBe(0);
   });
 
+  it('does not leak a listener client when delayed disconnect cleanup resolves after stop() and start()', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    const oldEndGate = createDeferred<void>();
+    const handles: FakeClientHandle[] = [];
+
+    const bus = new PostgresClusterPubSubBus(
+      { execute: vi.fn(async () => ({ changes: 0 })) },
+      'postgres://localhost/test',
+      {
+        reconnectInitialMs: 20,
+        reconnectMaxMs: 100,
+        createClient: () => {
+          const isFirst = handles.length === 0;
+          const h = createFakeClient({
+            onEnd: isFirst
+              ? async () => {
+                  await oldEndGate.promise;
+                }
+              : undefined,
+          });
+          handles.push(h);
+          return h.client;
+        },
+      },
+    );
+
+    await bus.subscribe('chan.cross-gen', () => {});
+    await bus.start('pod-gen');
+    expect(handles).toHaveLength(1);
+
+    // Trigger end with delayed client.end(), then stop() and restart before old end finishes.
+    handles[0]!.emitEnd();
+    await bus.stop();
+    await bus.start('pod-gen');
+    expect(handles).toHaveLength(2);
+
+    // Releasing the stale disconnect must NOT schedule a reconnect or replace client #2.
+    oldEndGate.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(200);
+    expect(handles).toHaveLength(2);
+
+    await bus.stop();
+    expect(handles).toHaveLength(2);
+    expect(handles[0]!.endCalls).toBe(1);
+    expect(handles[1]!.endCalls).toBe(1);
+  });
+
+  it('keeps exponential backoff when connect succeeds but re-LISTEN fails repeatedly, resetting only after full LISTEN success', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    const handles: FakeClientHandle[] = [];
+    let attempt = 0;
+
+    const bus = new PostgresClusterPubSubBus(
+      { execute: vi.fn(async () => ({ changes: 0 })) },
+      'postgres://localhost/test',
+      {
+        reconnectInitialMs: 50,
+        reconnectMaxMs: 200,
+        createClient: () => {
+          attempt += 1;
+          const idx = attempt;
+          const h = createFakeClient({
+            onQuery: async (sql) => {
+              // Fail LISTEN on attempts 1, 2, 3 even though connect() succeeds.
+              if (sql.startsWith('LISTEN ') && idx <= 3) {
+                throw new Error(`listen fail ${idx}`);
+              }
+            },
+          });
+          handles.push(h);
+          return h.client;
+        },
+      },
+    );
+
+    await bus.subscribe('chan.backoff.1', () => {});
+    await bus.subscribe('chan.backoff.2', () => {});
+    await bus.start('pod-backoff');
+    expect(attempt).toBe(1);
+
+    // Attempt 1 failed LISTEN -> wait 50ms for attempt 2.
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(49);
+    expect(attempt).toBe(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(attempt).toBe(2);
+
+    // Attempt 2 connected OK then failed LISTEN -> backoff MUST double to 100ms (not reset to 50ms!).
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(99);
+    expect(attempt).toBe(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(attempt).toBe(3);
+
+    // Attempt 3 connected OK then failed LISTEN -> backoff MUST double to 200ms (capped at reconnectMaxMs).
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(199);
+    expect(attempt).toBe(3);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(attempt).toBe(4);
+
+    // Attempt 4 succeeds all LISTENs -> next disconnect resets delay back to 50ms.
+    await Promise.resolve();
+    expect(handles[3]!.listened).toEqual(new Set(['chan.backoff.1', 'chan.backoff.2']));
+
+    handles[3]!.emitError(new Error('drop after recovery'));
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(49);
+    expect(attempt).toBe(4);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(attempt).toBe(5);
+
+    await bus.stop();
+  });
+
   it('resolves startup ClusterPubSubBus with strict external-plugin precedence', () => {
     const db = { execute: vi.fn(async () => ({ changes: 0 })) };
     const externalBus: ClusterPubSubBus = {
@@ -574,6 +693,85 @@ describe('WsBridge cluster startup warnings & race-safe stop()', () => {
 
     expect(unsubCtrl).toHaveBeenCalledTimes(1);
     expect(unsubIce).toHaveBeenCalledTimes(1);
+  });
+
+  it('cancels same-tick start() calls cleanly when stop() runs before the first await', async () => {
+    let activeCount = 0;
+    const makeCountingBus = (): ClusterPubSubBus => ({
+      publish: vi.fn(async () => {}),
+      subscribe: vi.fn(async () => {
+        activeCount += 1;
+        let removed = false;
+        return async () => {
+          if (removed) return;
+          removed = true;
+          activeCount -= 1;
+        };
+      }),
+    });
+    const bus = makeCountingBus();
+
+    await Promise.all([
+      WsBridge.startRemoteDesktopControlCluster({ bus, podId: 'pod-tick' }),
+      WsBridge.stopRemoteDesktopControlCluster(),
+      WsBridge.startRemoteDesktopIceUpdateCluster({ bus, podId: 'pod-tick' }),
+      WsBridge.stopRemoteDesktopIceUpdateCluster(),
+    ]);
+    expect(activeCount).toBe(0);
+  });
+
+  it('handles delayed old unsubscribe during superseding start() without leaving stale subscriptions', async () => {
+    const oldCtrlUnsubGate = createDeferred<void>();
+    const oldIceUnsubGate = createDeferred<void>();
+    let activeOld = 0;
+    let activeNew = 0;
+
+    const oldBus: ClusterPubSubBus = {
+      publish: vi.fn(async () => {}),
+      subscribe: vi.fn(async (channel) => {
+        activeOld += 1;
+        let removed = false;
+        return async () => {
+          if (channel === REMOTE_DESKTOP_CONTROL_CLUSTER_CHANNEL) await oldCtrlUnsubGate.promise;
+          if (channel === REMOTE_DESKTOP_ICE_UPDATE_CHANNEL) await oldIceUnsubGate.promise;
+          if (removed) return;
+          removed = true;
+          activeOld -= 1;
+        };
+      }),
+    };
+    const newBus: ClusterPubSubBus = {
+      publish: vi.fn(async () => {}),
+      subscribe: vi.fn(async () => {
+        activeNew += 1;
+        let removed = false;
+        return async () => {
+          if (removed) return;
+          removed = true;
+          activeNew -= 1;
+        };
+      }),
+    };
+
+    await WsBridge.startRemoteDesktopControlCluster({ bus: oldBus, podId: 'pod-old' });
+    await WsBridge.startRemoteDesktopIceUpdateCluster({ bus: oldBus, podId: 'pod-old' });
+    expect(activeOld).toBe(5);
+
+    const pStaleCtrl = WsBridge.startRemoteDesktopControlCluster({ bus: oldBus, podId: 'pod-stale' });
+    const pNewCtrl = WsBridge.startRemoteDesktopControlCluster({ bus: newBus, podId: 'pod-new' });
+    const pStaleIce = WsBridge.startRemoteDesktopIceUpdateCluster({ bus: oldBus, podId: 'pod-stale' });
+    const pNewIce = WsBridge.startRemoteDesktopIceUpdateCluster({ bus: newBus, podId: 'pod-new' });
+
+    oldCtrlUnsubGate.resolve();
+    oldIceUnsubGate.resolve();
+    await Promise.all([pStaleCtrl, pNewCtrl, pStaleIce, pNewIce]);
+
+    expect(activeOld).toBe(0);
+    expect(activeNew).toBe(5);
+
+    await WsBridge.stopRemoteDesktopControlCluster();
+    await WsBridge.stopRemoteDesktopIceUpdateCluster();
+    expect(activeNew).toBe(0);
   });
 });
 

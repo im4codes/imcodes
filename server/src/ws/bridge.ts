@@ -25422,11 +25422,32 @@ export class WsBridge {
     }
   }
 
+  private static async teardownRemoteDesktopControlCluster(): Promise<void> {
+    const unsubControl = WsBridge.remoteDesktopControlUnsub;
+    const unsubAck = WsBridge.remoteDesktopControlAckUnsub;
+    const unsubInbound = WsBridge.botInboundRouteUnsub;
+    WsBridge.remoteDesktopControlBus = null;
+    WsBridge.remoteDesktopControlPodId = null;
+    WsBridge.remoteDesktopControlUnsub = null;
+    WsBridge.remoteDesktopControlAckUnsub = null;
+    WsBridge.botInboundRouteUnsub = null;
+    WsBridge.pendingRemoteDesktopControlAcks.clear();
+    if (unsubControl) await Promise.resolve(unsubControl()).catch(() => {});
+    if (unsubAck) await Promise.resolve(unsubAck()).catch(() => {});
+    if (unsubInbound) await Promise.resolve(unsubInbound()).catch(() => {});
+  }
+
   static async startRemoteDesktopControlCluster(options?: {
     bus?: ClusterPubSubBus | null;
     podId?: string;
   }): Promise<() => Promise<void>> {
-    await WsBridge.stopRemoteDesktopControlCluster();
+    // Capture generation synchronously BEFORE the first await so a same-tick
+    // stop() or superseding start() invalidates this invocation immediately.
+    const gen = ++WsBridge.remoteDesktopControlGen;
+    await WsBridge.teardownRemoteDesktopControlCluster();
+    if (WsBridge.remoteDesktopControlGen !== gen) {
+      return async () => {};
+    }
     const bus = options?.bus !== undefined ? options.bus : getClusterPubSubBus();
     if (!bus) {
       if (options?.bus === undefined) {
@@ -25437,7 +25458,6 @@ export class WsBridge {
       }
       return async () => {};
     }
-    const gen = ++WsBridge.remoteDesktopControlGen;
     const podId = options?.podId?.trim() || getPodIdentity();
     const sendAck = (targetPodId: string, ack: RemoteDesktopControlClusterAckEnvelope) => {
       const ackPayload = JSON.stringify(ack);
@@ -25550,25 +25570,36 @@ export class WsBridge {
 
   static async stopRemoteDesktopControlCluster(): Promise<void> {
     WsBridge.remoteDesktopControlGen += 1;
-    const unsubControl = WsBridge.remoteDesktopControlUnsub;
-    const unsubAck = WsBridge.remoteDesktopControlAckUnsub;
-    const unsubInbound = WsBridge.botInboundRouteUnsub;
-    WsBridge.remoteDesktopControlBus = null;
-    WsBridge.remoteDesktopControlPodId = null;
-    WsBridge.remoteDesktopControlUnsub = null;
-    WsBridge.remoteDesktopControlAckUnsub = null;
-    WsBridge.botInboundRouteUnsub = null;
-    WsBridge.pendingRemoteDesktopControlAcks.clear();
-    if (unsubControl) await Promise.resolve(unsubControl()).catch(() => {});
-    if (unsubAck) await Promise.resolve(unsubAck()).catch(() => {});
-    if (unsubInbound) await Promise.resolve(unsubInbound()).catch(() => {});
+    await WsBridge.teardownRemoteDesktopControlCluster();
+  }
+
+  private static async teardownRemoteDesktopIceUpdateCluster(): Promise<void> {
+    const unsubUpdate = WsBridge.remoteDesktopIceUpdateUnsub;
+    const unsubAck = WsBridge.remoteDesktopIceUpdateAckUnsub;
+    WsBridge.remoteDesktopIceUpdateBus = null;
+    WsBridge.remoteDesktopIceUpdatePodId = null;
+    WsBridge.remoteDesktopIceUpdateUnsub = null;
+    WsBridge.remoteDesktopIceUpdateAckUnsub = null;
+    WsBridge.pendingRemoteDesktopIceUpdateAcks.clear();
+    if (unsubUpdate) {
+      await Promise.resolve(unsubUpdate()).catch(() => {});
+    }
+    if (unsubAck) {
+      await Promise.resolve(unsubAck()).catch(() => {});
+    }
   }
 
   static async startRemoteDesktopIceUpdateCluster(options?: {
     bus?: ClusterPubSubBus | null;
     podId?: string;
   }): Promise<() => Promise<void>> {
-    await WsBridge.stopRemoteDesktopIceUpdateCluster();
+    // Capture generation synchronously BEFORE the first await so a same-tick
+    // stop() or superseding start() invalidates this invocation immediately.
+    const gen = ++WsBridge.remoteDesktopIceUpdateGen;
+    await WsBridge.teardownRemoteDesktopIceUpdateCluster();
+    if (WsBridge.remoteDesktopIceUpdateGen !== gen) {
+      return async () => {};
+    }
     const bus = options?.bus !== undefined ? options.bus : getClusterPubSubBus();
     if (!bus) {
       if (options?.bus === undefined) {
@@ -25579,7 +25610,6 @@ export class WsBridge {
       }
       return async () => {};
     }
-    const gen = ++WsBridge.remoteDesktopIceUpdateGen;
     const podId = options?.podId?.trim() || getPodIdentity();
     const unsubUpdate = await bus.subscribe(REMOTE_DESKTOP_ICE_UPDATE_CHANNEL, (raw) => {
       const msg = parseRemoteDesktopIceUpdateEnvelope(raw);
@@ -25623,19 +25653,7 @@ export class WsBridge {
 
   static async stopRemoteDesktopIceUpdateCluster(): Promise<void> {
     WsBridge.remoteDesktopIceUpdateGen += 1;
-    const unsubUpdate = WsBridge.remoteDesktopIceUpdateUnsub;
-    const unsubAck = WsBridge.remoteDesktopIceUpdateAckUnsub;
-    WsBridge.remoteDesktopIceUpdateBus = null;
-    WsBridge.remoteDesktopIceUpdatePodId = null;
-    WsBridge.remoteDesktopIceUpdateUnsub = null;
-    WsBridge.remoteDesktopIceUpdateAckUnsub = null;
-    WsBridge.pendingRemoteDesktopIceUpdateAcks.clear();
-    if (unsubUpdate) {
-      await Promise.resolve(unsubUpdate()).catch(() => {});
-    }
-    if (unsubAck) {
-      await Promise.resolve(unsubAck()).catch(() => {});
-    }
+    await WsBridge.teardownRemoteDesktopIceUpdateCluster();
   }
 
   private static updateActiveRemoteDesktopIceServersLocal(params: RemoteDesktopIceUpdateParams): number {

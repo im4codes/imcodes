@@ -259,8 +259,12 @@ export class PostgresClusterPubSubBus implements ClusterPubSubBus {
     }
   }
 
-  private async listenChannelSafe(client: PgPubSubListenerClient, channel: string): Promise<boolean> {
-    if (this.stopped || this.client !== client || !this.connected) return false;
+  private async listenChannelSafe(
+    client: PgPubSubListenerClient,
+    channel: string,
+    expectedGen: number = this.generation,
+  ): Promise<boolean> {
+    if (this.stopped || this.generation !== expectedGen || this.client !== client || !this.connected) return false;
     if (this.listenedChannels.has(channel)) return true;
     const quoted = quotePgIdentifier(channel);
     try {
@@ -269,9 +273,9 @@ export class PostgresClusterPubSubBus implements ClusterPubSubBus {
         this.listenTimeoutMs,
         `LISTEN ${channel}`,
       );
-      if (!this.stopped && this.client === client && this.subscribers.has(channel)) {
+      if (!this.stopped && this.generation === expectedGen && this.client === client && this.subscribers.has(channel)) {
         this.listenedChannels.add(channel);
-      } else if (!this.stopped && this.client === client && !this.subscribers.has(channel)) {
+      } else if (!this.stopped && this.generation === expectedGen && this.client === client && !this.subscribers.has(channel)) {
         void withTimeout(
           Promise.resolve(client.query(`UNLISTEN ${quoted}`)),
           this.listenTimeoutMs,
@@ -284,8 +288,8 @@ export class PostgresClusterPubSubBus implements ClusterPubSubBus {
         { err, channel, podId: this.podId },
         'PostgresClusterPubSubBus LISTEN failed — scheduling reconnect',
       );
-      if (this.client === client && !this.stopped) {
-        void this.handleDisconnect(client);
+      if (this.generation === expectedGen && this.client === client && !this.stopped) {
+        void this.handleDisconnect(client, expectedGen);
       }
       return false;
     }
@@ -300,18 +304,18 @@ export class PostgresClusterPubSubBus implements ClusterPubSubBus {
     this.listenedChannels.clear();
 
     client.on('notification', (notification) => {
-      if (this.client !== client || this.stopped) return;
+      if (this.generation !== gen || this.client !== client || this.stopped) return;
       this.dispatchNotification(notification);
     });
     client.on('error', (err) => {
-      if (this.client !== client || this.stopped) return;
+      if (this.generation !== gen || this.client !== client || this.stopped) return;
       logger.warn({ err, podId: this.podId }, 'PostgresClusterPubSubBus LISTEN client error');
-      void this.handleDisconnect(client);
+      void this.handleDisconnect(client, gen);
     });
     client.on('end', () => {
-      if (this.client !== client || this.stopped) return;
+      if (this.generation !== gen || this.client !== client || this.stopped) return;
       logger.warn({ podId: this.podId }, 'PostgresClusterPubSubBus LISTEN connection closed — reconnecting');
-      void this.handleDisconnect(client);
+      void this.handleDisconnect(client, gen);
     });
 
     try {
@@ -322,17 +326,21 @@ export class PostgresClusterPubSubBus implements ClusterPubSubBus {
         return;
       }
       this.connected = true;
-      this.reconnectDelayMs = this.reconnectInitialMs;
 
       // Re-LISTEN all subscribed channels, looping once more if new subscriptions
       // arrived while earlier LISTEN calls were in flight.
-      while (!this.stopped && this.client === client && this.connected) {
+      while (!this.stopped && this.generation === gen && this.client === client && this.connected) {
         const pending = [...this.subscribers.keys()].filter((ch) => !this.listenedChannels.has(ch));
         if (pending.length === 0) break;
         for (const ch of pending) {
-          const ok = await this.listenChannelSafe(client, ch);
+          const ok = await this.listenChannelSafe(client, ch, gen);
           if (!ok) return;
         }
+      }
+      // Reset exponential backoff ONLY after the full re-LISTEN pass succeeds
+      // for this generation; repeated connect-OK + LISTEN-fail must keep backing off.
+      if (!this.stopped && this.generation === gen && this.client === client && this.connected) {
+        this.reconnectDelayMs = this.reconnectInitialMs;
       }
     } catch (err) {
       logger.warn(
@@ -345,30 +353,30 @@ export class PostgresClusterPubSubBus implements ClusterPubSubBus {
         this.listenedChannels.clear();
       }
       await this.retireClient(client);
-      if (!this.stopped && this.generation === gen) {
-        this.scheduleReconnect();
+      if (!this.stopped && this.generation === gen && !this.client) {
+        this.scheduleReconnect(gen);
       }
     }
   }
 
-  private async handleDisconnect(client: PgPubSubListenerClient): Promise<void> {
-    if (this.client !== client) return;
+  private async handleDisconnect(client: PgPubSubListenerClient, expectedGen: number = this.generation): Promise<void> {
+    if (this.generation !== expectedGen || this.client !== client) return;
     this.client = null;
     this.connected = false;
     this.listenedChannels.clear();
     await this.retireClient(client);
-    if (!this.stopped) {
-      this.scheduleReconnect();
+    if (!this.stopped && this.generation === expectedGen && !this.client) {
+      this.scheduleReconnect(expectedGen);
     }
   }
 
-  private scheduleReconnect(): void {
-    if (this.stopped || this.reconnectTimer) return;
+  private scheduleReconnect(expectedGen: number = this.generation): void {
+    if (this.stopped || this.generation !== expectedGen || this.client || this.reconnectTimer) return;
     const delayMs = this.reconnectDelayMs;
     this.reconnectDelayMs = Math.min(this.reconnectMaxMs, this.reconnectDelayMs * 2);
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
-      if (this.stopped) return;
+      if (this.stopped || this.generation !== expectedGen || this.client) return;
       const run = this.connect();
       this.connectPromise = run;
       void run.finally(() => {
