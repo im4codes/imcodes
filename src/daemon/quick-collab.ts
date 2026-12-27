@@ -28,6 +28,11 @@ import {
   type SessionDispatchMessageOptions,
   type SessionDispatchMessageResult,
 } from './session-dispatch.js';
+import { setQuickCollabResendRestoreHook } from './transport-resend-queue.js';
+import {
+  readProcessSharedMachineActivityEpoch,
+  readTimelineEventActivityEpoch,
+} from './shared-machine-authority-context.js';
 import { timelineEmitter } from './timeline-emitter.js';
 import type { TimelineEvent } from './timeline-event.js';
 
@@ -50,6 +55,7 @@ export interface QuickCollabDaemonDeps {
     meta?: { source: 'daemon'; confidence: 'high'; eventId?: string },
   ) => unknown;
   loadCredential?: () => Promise<DaemonCredential | null>;
+  readActivityEpoch?: (sessionId: string) => number | null | undefined;
   fetchImpl?: typeof fetch;
   now?: () => number;
 }
@@ -126,7 +132,18 @@ export function __resetQuickCollabDaemonStateForTests(): void {
   activeMirrorBySession.clear();
   seenDeliveries.clear();
   inFlightDeliveries.clear();
+  ensureQuickCollabResendRestoreHook();
 }
+
+export function ensureQuickCollabResendRestoreHook(): void {
+  setQuickCollabResendRestoreHook((sessionKey, dispatchMessageId, mirror) => {
+    registerWaitingQuickCollabMirror(sessionKey, dispatchMessageId, mirror);
+  });
+}
+
+// Register immediately so durable transport queue rehydration on daemon restart
+// restores pending quick-collab reply mirrors before any queued message drains.
+ensureQuickCollabResendRestoreHook();
 
 export function quickCollabDispatchMessageId(messageId: string): string {
   return deterministicSendMessageId(`quick_collab:${messageId}`);
@@ -321,8 +338,22 @@ export function handleQuickCollabTimelineEvent(
   }
 
   if (event.type === 'session.state') {
-    const state = (event.payload as Record<string, unknown> | undefined)?.state;
+    const payloadObj = event.payload as Record<string, unknown> | undefined;
+    const state = payloadObj?.state;
     if (state === 'idle') {
+      const trackedEpoch = readTimelineEventActivityEpoch(event);
+      const hasPayloadEpoch = payloadObj !== undefined
+        && Object.prototype.hasOwnProperty.call(payloadObj, 'activityEpoch')
+        && (typeof payloadObj.activityEpoch === 'number' || payloadObj.activityEpoch === null);
+      if (trackedEpoch !== undefined || hasPayloadEpoch) {
+        const expectedEpoch = trackedEpoch !== undefined
+          ? trackedEpoch
+          : (payloadObj?.activityEpoch as number | null);
+        const readEpoch = deps?.readActivityEpoch ?? readProcessSharedMachineActivityEpoch;
+        if (readEpoch(event.sessionId) !== expectedEpoch) {
+          return;
+        }
+      }
       activeMirrorBySession.delete(event.sessionId);
       if (active.latestReplyText) {
         void sendMirrorReplyAsync(active, active.latestReplyText, deps);
@@ -371,23 +402,19 @@ export async function deliverQuickCollabPayload(
   }
 
   const dispatchMessageId = quickCollabDispatchMessageId(payload.messageId);
+  const mirrorContext = {
+    correlationId: payload.correlationId,
+    messageId: payload.messageId,
+    originServerId: payload.originServerId,
+    originSessionKey: payload.originSessionKey,
+    targetServerId: payload.targetServerId,
+    targetSessionKey: payload.targetSessionKey,
+    targetAlias: payload.targetAlias,
+    hopCount: 1 as const,
+    expiresAt: Math.min(payload.expiresAt, now + QUICK_COLLAB_LIMITS.MIRROR_TTL_MS),
+  };
   inFlightDeliveries.add(payload.messageId);
-  registerWaitingQuickCollabMirror(
-    target.name,
-    dispatchMessageId,
-    {
-      correlationId: payload.correlationId,
-      messageId: payload.messageId,
-      originServerId: payload.originServerId,
-      originSessionKey: payload.originSessionKey,
-      targetServerId: payload.targetServerId,
-      targetSessionKey: payload.targetSessionKey,
-      targetAlias: payload.targetAlias,
-      hopCount: 1,
-      expiresAt: Math.min(payload.expiresAt, now + QUICK_COLLAB_LIMITS.MIRROR_TTL_MS),
-    },
-    now,
-  );
+  registerWaitingQuickCollabMirror(target.name, dispatchMessageId, mirrorContext, now);
 
   const dispatchFn = deps?.dispatchMessage ?? dispatchSessionMessage;
   const inboundText = buildQuickCollabInboundText(payload);
@@ -399,6 +426,7 @@ export async function deliverQuickCollabPayload(
       durableQueue: true,
       preserveExistingOnFull: true,
       messageOrigin: CHAT_MESSAGE_ORIGINS.AGENT,
+      quickCollabMirror: mirrorContext,
       onProcessDelivered: () => {
         activateQuickCollabMirrorTurn(target.name, dispatchMessageId, (deps?.now ?? Date.now)());
       },

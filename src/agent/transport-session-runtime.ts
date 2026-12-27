@@ -192,8 +192,10 @@ import {
   getResendEntries,
   notifyCollabResendCancelled,
   notifyCollabResendScrubbed,
+  notifyQuickCollabMirrorRestored,
   RESEND_EXPIRY_MS,
 } from '../daemon/transport-resend-queue.js';
+import { parseQuickCollabMirrorContext } from '../../shared/quick-collab-agents.js';
 import { notifyRootTreeBusyReleased } from '../daemon/shared-machine-authority-context.js';
 import {
   clearPreEvaluatedParticipantToolDecisions,
@@ -2843,6 +2845,7 @@ export class TransportSessionRuntime implements SessionRuntime {
         if (materialJson) {
           const material = JSON.parse(materialJson) as {
             collabMessageId?: unknown;
+            quickCollabMirror?: unknown;
             text?: unknown;
             providerText?: unknown;
             aliasAudit?: unknown;
@@ -2878,6 +2881,10 @@ export class TransportSessionRuntime implements SessionRuntime {
           };
           if (typeof material.collabMessageId === 'string' && material.collabMessageId.trim()) {
             materialCollabMessageId = material.collabMessageId.trim();
+          }
+          const rehydratedQuickCollabMirror = parseQuickCollabMirrorContext(material.quickCollabMirror);
+          if (rehydratedQuickCollabMirror) {
+            notifyQuickCollabMirrorRestored(this.sessionKey, clientMessageId, rehydratedQuickCollabMirror);
           }
           if (typeof material.text === 'string') {
             const rehydratedIssueSeq = typeof material.authorityIssueSeq === 'number'

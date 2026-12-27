@@ -11,6 +11,7 @@ import {
   buildReferencedQuickCollabAgentsPreamble,
   extractQuickCollabReferences,
   parseLeadingQuickCollabMentions,
+  parseQuickCollabMirrorContext,
   parseQuickCollabMirrorPayload,
   sanitizeQuickCollabAlias,
   sanitizeResolvedQuickCollabAgents,
@@ -31,6 +32,9 @@ import {
   handleQuickCollabTimelineEvent,
   quickCollabDispatchMessageId,
 } from '../../src/daemon/quick-collab.js';
+import {
+  notifyQuickCollabMirrorRestored,
+} from '../../src/daemon/transport-resend-queue.js';
 import { createMemoryMcpToolHandlers } from '../../src/daemon/memory-mcp-tools.js';
 import type { SessionRecord } from '../../src/store/session-store.js';
 
@@ -687,5 +691,166 @@ describe('Quick-Collab daemon runtime & MCP tools', () => {
       message: 'nope',
     });
     expect(err).toMatchObject({ status: 'error', reason: 'scope_forbidden' });
+  });
+
+  it('ignores stale activityEpoch idle events so a new quick-collab turn only mirrors once on its own epoch (Round 2 P0 #1)', async () => {
+    const mirrorCalls: Array<Record<string, unknown>> = [];
+    const target = makeSession('deck_sub_epoch');
+    let currentEpoch = 2;
+    const deps = {
+      getSession: (name: string) => (name === 'deck_sub_epoch' ? target : null),
+      dispatchMessage: async () => 'sent' as const,
+      readActivityEpoch: () => currentEpoch,
+      loadCredential: async () => ({ serverUrl: 'https://im.test', serverId: 'srv-2', token: 'tok-2' }),
+      fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
+        if (String(url).endsWith('/mirror-reply')) {
+          mirrorCalls.push(JSON.parse(String(init?.body)));
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }) as typeof fetch,
+      now: () => 10_000,
+    };
+
+    const payload: QuickCollabDeliverPayload = {
+      messageId: 'qcm_epoch_1',
+      correlationId: 'qcc_epoch_1',
+      originServerId: 'srv-1',
+      originServerName: 'mini',
+      originSessionKey: 'deck_cd_brain',
+      originAlias: 'mini:cd',
+      targetServerId: 'srv-2',
+      targetSessionKey: 'deck_sub_epoch',
+      targetKind: 'sub',
+      targetAlias: 'ep',
+      body: 'new turn',
+      hopCount: 1,
+      expiresAt: 100_000,
+      createdAt: 10_000,
+    };
+
+    expect(await deliverQuickCollabPayload(payload, deps)).toBe('delivered');
+    handleQuickCollabTimelineEvent({
+      sessionId: 'deck_sub_epoch',
+      type: 'user.message',
+      payload: { text: 'new turn', clientMessageId: quickCollabDispatchMessageId('qcm_epoch_1') },
+    } as any, deps);
+    handleQuickCollabTimelineEvent({
+      sessionId: 'deck_sub_epoch',
+      type: 'assistant.text',
+      payload: { text: 'in-progress partial', streaming: false },
+    } as any, deps);
+
+    // Delayed idle from EARLIER epoch (1 !== 2) MUST be ignored — neither close nor mirror!
+    handleQuickCollabTimelineEvent({
+      sessionId: 'deck_sub_epoch',
+      type: 'session.state',
+      payload: { state: 'idle', activityEpoch: 1 },
+    } as any, deps);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(mirrorCalls).toHaveLength(0);
+    expect(getPendingQuickCollabMirrorCount('deck_sub_epoch')).toBe(1);
+
+    // Final reply arrives, then matching epoch=2 idle completes and mirrors EXACTLY once
+    handleQuickCollabTimelineEvent({
+      sessionId: 'deck_sub_epoch',
+      type: 'assistant.text',
+      payload: { text: 'final epoch-2 reply', streaming: false },
+    } as any, deps);
+    handleQuickCollabTimelineEvent({
+      sessionId: 'deck_sub_epoch',
+      type: 'session.state',
+      payload: { state: 'idle', activityEpoch: 2 },
+    } as any, deps);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(mirrorCalls).toHaveLength(1);
+    expect(mirrorCalls[0]).toMatchObject({
+      messageId: 'qcm_epoch_1',
+      replyText: 'final epoch-2 reply',
+      hopCount: 1,
+    });
+    expect(getPendingQuickCollabMirrorCount('deck_sub_epoch')).toBe(0);
+  });
+
+  it('recovers a queued quick-collab mirror context after daemon restart and mirrors exactly once (Round 2 P0 #2)', async () => {
+    const mirrorCalls: Array<Record<string, unknown>> = [];
+    let capturedMirror: unknown = null;
+    let capturedDispatchId = '';
+    const ackedIds: string[] = [];
+    const target = makeSession('deck_sub_restart');
+    const deps = {
+      getSession: (name: string) => (name === 'deck_sub_restart' ? target : null),
+      dispatchMessage: async (_t: SessionRecord, _text: string, opts: any) => {
+        capturedMirror = JSON.parse(JSON.stringify(opts.quickCollabMirror));
+        capturedDispatchId = opts.messageId;
+        return 'queued' as const;
+      },
+      loadCredential: async () => ({ serverUrl: 'https://im.test', serverId: 'srv-2', token: 'tok-2' }),
+      fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
+        const u = String(url);
+        if (u.endsWith('/ack')) ackedIds.push(JSON.parse(String(init?.body)).messageId);
+        if (u.endsWith('/mirror-reply')) mirrorCalls.push(JSON.parse(String(init?.body)));
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }) as typeof fetch,
+      now: () => 10_000,
+    };
+
+    const payload: QuickCollabDeliverPayload = {
+      messageId: 'qcm_rst_1',
+      correlationId: 'qcc_rst_1',
+      originServerId: 'srv-1',
+      originServerName: 'mini',
+      originSessionKey: 'deck_cd_brain',
+      originAlias: 'mini:cd',
+      targetServerId: 'srv-2',
+      targetSessionKey: 'deck_sub_restart',
+      targetKind: 'sub',
+      targetAlias: 'rst',
+      body: 'run after restart',
+      hopCount: 1,
+      expiresAt: 100_000,
+      createdAt: 10_000,
+    };
+
+    // Queued & ACKed before restart; durable resend entry holds quickCollabMirror JSON
+    expect(await deliverQuickCollabPayload(payload, deps)).toBe('delivered');
+    await new Promise((r) => setTimeout(r, 10));
+    expect(ackedIds).toEqual(['qcm_rst_1']);
+    const persisted = parseQuickCollabMirrorContext(capturedMirror);
+    expect(persisted).toMatchObject({ messageId: 'qcm_rst_1', correlationId: 'qcc_rst_1', hopCount: 1 });
+
+    // Simulate FULL daemon restart (all RAM maps wiped!)
+    __resetQuickCollabDaemonStateForTests();
+    expect(getPendingQuickCollabMirrorCount('deck_sub_restart')).toBe(0);
+
+    // Durable resend rehydration restores mirror context onto the exact dispatchMessageId
+    notifyQuickCollabMirrorRestored('deck_sub_restart', capturedDispatchId, persisted!);
+    expect(getPendingQuickCollabMirrorCount('deck_sub_restart')).toBe(1);
+
+    // Rehydrated queued message executes and mirrors reply back EXACTLY once
+    handleQuickCollabTimelineEvent({
+      sessionId: 'deck_sub_restart',
+      type: 'user.message',
+      payload: { text: 'run after restart', clientMessageId: capturedDispatchId },
+    } as any, deps);
+    handleQuickCollabTimelineEvent({
+      sessionId: 'deck_sub_restart',
+      type: 'assistant.text',
+      payload: { text: 'completed after restart', streaming: false },
+    } as any, deps);
+    handleQuickCollabTimelineEvent({
+      sessionId: 'deck_sub_restart',
+      type: 'session.state',
+      payload: { state: 'idle' },
+    } as any, deps);
+    await new Promise((r) => setTimeout(r, 10));
+
+    expect(mirrorCalls).toHaveLength(1);
+    expect(mirrorCalls[0]).toMatchObject({
+      messageId: 'qcm_rst_1',
+      correlationId: 'qcc_rst_1',
+      replyText: 'completed after restart',
+      hopCount: 1,
+    });
+    expect(getPendingQuickCollabMirrorCount('deck_sub_restart')).toBe(0);
   });
 });

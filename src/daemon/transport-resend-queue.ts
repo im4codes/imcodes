@@ -27,6 +27,7 @@ import { MEMORY_MCP_SEND_DELIVERY_MODES, type MemoryMcpSendDeliveryMode } from '
 import type { TransportAppendFallbackReason } from '../../shared/session-send-delivery.js';
 import logger from '../util/logger.js';
 import type { TransportAttachment } from '../../shared/transport-attachments.js';
+import { parseQuickCollabMirrorContext, type QuickCollabMirrorContext } from '../../shared/quick-collab-agents.js';
 import type { SharedActorEnvelope } from '../../shared/tab-sharing.js';
 import type { QueueDeliveryFact, QueueDropReason, QueueResetReason, QueueSnapshot, QueueSupervisionReference } from '../../shared/transport-queue-types.js';
 import {
@@ -89,6 +90,8 @@ export interface ResendEntry {
   clientMessageId?: string;
   /** Cross-server collaboration messageId awaiting provider admission before ACK/seen commit. */
   collabMessageId?: string;
+  /** Durable 1-hop quick-collab reply mirror context surviving restart while queued. */
+  quickCollabMirror?: QuickCollabMirrorContext;
   /** Attachment refs at enqueue time. Not resolved lazily — we do not re-walk the store. */
   attachments?: TransportAttachment[];
   /** Server-authored share actor for attribution only; never injected into provider prompts. */
@@ -165,6 +168,30 @@ let collabResendHooks: CollabResendLifecycleHooks | null = null;
 
 export function setCollabResendLifecycleHooks(hooks: CollabResendLifecycleHooks | null): void {
   collabResendHooks = hooks;
+}
+
+export type QuickCollabResendRestoreHook = (
+  sessionName: string,
+  dispatchMessageId: string,
+  mirror: QuickCollabMirrorContext,
+) => void;
+
+let quickCollabResendRestoreHook: QuickCollabResendRestoreHook | null = null;
+
+export function setQuickCollabResendRestoreHook(hook: QuickCollabResendRestoreHook | null): void {
+  quickCollabResendRestoreHook = hook;
+}
+
+export function notifyQuickCollabMirrorRestored(
+  sessionName: string,
+  dispatchMessageId: string,
+  mirror: QuickCollabMirrorContext,
+): void {
+  try {
+    quickCollabResendRestoreHook?.(sessionName, dispatchMessageId, mirror);
+  } catch (err) {
+    logger.warn({ err, sessionName, dispatchMessageId }, 'quick-collab mirror restore hook threw');
+  }
 }
 
 export function hasPendingCollabQueueDelivery(collabMessageId: string): boolean {
@@ -295,13 +322,18 @@ function applyDurableAskDispatchPolicy(
   try {
     const parsed = JSON.parse(durableMaterialJson) as Record<string, unknown>;
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return entry;
+    const parsedQuickCollabMirror = parseQuickCollabMirrorContext(parsed.quickCollabMirror);
     const hasAskPolicy = parsed.askQuestionBlocked === true
       || parsed.restoreAppendAfterAsk === true
       || parsed.askDeferredInternal === true
       || Object.prototype.hasOwnProperty.call(parsed, 'askOriginalDeliveryMode')
       || Object.prototype.hasOwnProperty.call(parsed, 'askOriginalActiveTurnDeliveryKind');
-    if (!hasAskPolicy) return entry;
+    if (!hasAskPolicy && (!parsedQuickCollabMirror || entry.quickCollabMirror)) return entry;
     const next: ResendEntry = { ...entry };
+    if (parsedQuickCollabMirror && !next.quickCollabMirror) {
+      next.quickCollabMirror = parsedQuickCollabMirror;
+    }
+    if (!hasAskPolicy) return next;
     delete next.deliveryMode;
     delete next.activeTurnDeliveryKind;
     delete next.askQuestionBlocked;
@@ -469,6 +501,7 @@ function enqueueResendInternal(
   const privateMaterialJson = JSON.stringify({
     clientMessageId: normalizedEntry.clientMessageId,
     ...(normalizedEntry.collabMessageId ? { collabMessageId: normalizedEntry.collabMessageId } : {}),
+    ...(normalizedEntry.quickCollabMirror ? { quickCollabMirror: normalizedEntry.quickCollabMirror } : {}),
     text: normalizedEntry.text,
     ...(normalizedEntry.providerText != null ? { providerText: normalizedEntry.providerText } : {}),
     ...(normalizedEntry.aliasAudit ? { aliasAudit: normalizedEntry.aliasAudit } : {}),
@@ -1212,6 +1245,9 @@ export async function drainResend(
         // an exact retry sitting in memory cannot override FIFO isolation or
         // bypass a cleared/restored delivery mode on the next drain.
         const dispatchEntry = applyDurableAskDispatchPolicy(entry, leasedHandoff.privateMaterialJson);
+        if (dispatchEntry.quickCollabMirror && dispatchEntry.clientMessageId) {
+          notifyQuickCollabMirrorRestored(sessionName, dispatchEntry.clientMessageId, dispatchEntry.quickCollabMirror);
+        }
         // This is the only ownership transfer edge.  The durable row stays
         // handoff_inflight while the callback either delivers it directly or
         // stages it in the runtime under this exact capability.  Making the row

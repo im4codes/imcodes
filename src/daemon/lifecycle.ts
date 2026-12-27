@@ -1608,26 +1608,37 @@ export async function startup(): Promise<DaemonContext> {
     // days and flooding the user with notifications. Remote consumers still get
     // the event; local listeners must ignore it.
     if (e.type === 'session.state' && isServerLinkResyncStatePayload(e.payload)) return;
-    handleQuickCollabTimelineEvent(e);
+    // Reject stale process activityEpoch idle transitions BEFORE quick-collab
+    // observes them, so a delayed idle from an earlier turn can never close a
+    // newly started quick-collab turn or emit a partial reply.
+    let staleProcessIdle = false;
+    let resolvedExpectedEpoch: number | null | undefined = undefined;
+    if (e.type === 'session.state' && (e.payload as Record<string, unknown>).state === 'idle') {
+      const trackedEpoch = readTimelineEventActivityEpoch(e);
+      const payloadObj = e.payload as { activityEpoch?: unknown } | undefined;
+      const hasPayloadEpoch = payloadObj !== undefined
+        && Object.prototype.hasOwnProperty.call(payloadObj, 'activityEpoch')
+        && (typeof payloadObj.activityEpoch === 'number' || payloadObj.activityEpoch === null);
+      if (trackedEpoch !== undefined || hasPayloadEpoch) {
+        resolvedExpectedEpoch = trackedEpoch !== undefined
+          ? trackedEpoch
+          : (payloadObj?.activityEpoch as number | null);
+        staleProcessIdle = readProcessSharedMachineActivityEpoch(e.sessionId) !== resolvedExpectedEpoch;
+      }
+    }
+    if (!staleProcessIdle) {
+      handleQuickCollabTimelineEvent(e);
+    }
     liveContextIngestion.handleTimelineEvent(e);
     if (e.type === 'session.state') {
       const state = (e.payload as Record<string, unknown>).state;
       if (state === 'idle') {
-        const trackedEpoch = readTimelineEventActivityEpoch(e);
-        const payloadObj = e.payload as { activityEpoch?: unknown } | undefined;
-        const hasPayloadEpoch = payloadObj !== undefined
-          && Object.prototype.hasOwnProperty.call(payloadObj, 'activityEpoch')
-          && (typeof payloadObj.activityEpoch === 'number' || payloadObj.activityEpoch === null);
-        const hasExplicitEpoch = trackedEpoch !== undefined || hasPayloadEpoch;
-        if (hasExplicitEpoch) {
-          const expectedEpoch = trackedEpoch !== undefined
-            ? trackedEpoch
-            : (payloadObj?.activityEpoch as number | null);
-          if (readProcessSharedMachineActivityEpoch(e.sessionId) !== expectedEpoch) {
+        if (resolvedExpectedEpoch !== undefined) {
+          if (staleProcessIdle) {
             return;
           }
           notifySessionIdle(e.sessionId);
-          releaseProcessSharedMachineAuthority(e.sessionId, { expectedActivityEpoch: expectedEpoch });
+          releaseProcessSharedMachineAuthority(e.sessionId, { expectedActivityEpoch: resolvedExpectedEpoch });
         } else {
           notifySessionIdle(e.sessionId);
           // The turn is over: a participant's machine-authority window on a process session ends here.

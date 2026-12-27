@@ -855,6 +855,46 @@ export function buildQuickCollabOriginMirrorBanner(payload: Pick<
   return `${server} · @${alias} (${payload.fromKind})`;
 }
 
+/** Validate and normalize a persisted 1-hop `QuickCollabMirrorContext`. */
+export function parseQuickCollabMirrorContext(raw: unknown): QuickCollabMirrorContext | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const correlationId = typeof obj.correlationId === 'string' ? obj.correlationId.trim() : '';
+  const messageId = typeof obj.messageId === 'string' ? obj.messageId.trim() : '';
+  const originServerId = typeof obj.originServerId === 'string' ? obj.originServerId.trim() : '';
+  const originSessionKey = typeof obj.originSessionKey === 'string' ? obj.originSessionKey.trim() : '';
+  const targetServerId = typeof obj.targetServerId === 'string' ? obj.targetServerId.trim() : '';
+  const targetSessionKey = typeof obj.targetSessionKey === 'string' ? obj.targetSessionKey.trim() : '';
+  const targetAlias = sanitizeQuickCollabAlias(obj.targetAlias) ?? targetSessionKey;
+  const hopCount = obj.hopCount === 1 ? 1 : null;
+  const expiresAt = typeof obj.expiresAt === 'number' && Number.isFinite(obj.expiresAt)
+    ? Math.floor(obj.expiresAt)
+    : 0;
+  if (
+    !correlationId
+    || !messageId
+    || !originServerId
+    || !originSessionKey
+    || !targetServerId
+    || !targetSessionKey
+    || hopCount !== 1
+    || expiresAt <= 0
+  ) {
+    return null;
+  }
+  return {
+    correlationId,
+    messageId,
+    originServerId,
+    originSessionKey,
+    targetServerId,
+    targetSessionKey,
+    targetAlias,
+    hopCount: 1,
+    expiresAt,
+  };
+}
+
 /** Validate and normalize a mirror-reply payload received by a host daemon. */
 export function parseQuickCollabMirrorPayload(raw: unknown): QuickCollabMirrorReplyPayload | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
