@@ -3802,7 +3802,8 @@ describe('joinRemoteVoiceTranscriptSegments & HTTP ASR segmented streaming', () 
       type: 'voice.session.audio', sessionId: 's-r4', pcmBase64: makeAudiblePcm(9_600).toString('base64'),
     }));
     await waitFor(() => s4.some((f) => f.type === 'voice.session.error'));
-    expect(c4).toBe(1);
+    // Zero-text rollover allows 1 transient HTTP 500 retry (shared threshold with partial), then emits UPSTREAM_ERROR.
+    expect(c4).toBe(2);
     expect(s4.find((f) => f.type === 'voice.session.error')?.code).toBe(REMOTE_VOICE_ERROR_CODES.UPSTREAM_ERROR);
     expect(hub4.getActiveSessionCount()).toBe(0);
     hub4.stop();
@@ -4382,7 +4383,7 @@ describe('joinRemoteVoiceTranscriptSegments & HTTP ASR segmented streaming', () 
       hub.stop();
     }
 
-    // 6. Segment 2 rollover with committedText (empty segmentText) survives 1st 502; stop failure with new speech emits non-final + UPSTREAM_ERROR (no final+end clearing PCM)
+    // 6. PCM rollover 1st 502 retries preserving segment audio (both zero-text & with committedText), and stop tail failure emits non-final + UPSTREAM_ERROR
     {
       let calls = 0;
       const hub = new RemoteVoiceHub({
@@ -4395,6 +4396,15 @@ describe('joinRemoteVoiceTranscriptSegments & HTTP ASR segmented streaming', () 
           calls += 1;
           if (calls === 1) {
             return new Response(JSON.stringify({ text: '第一段' }), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            });
+          }
+          if (calls === 2) {
+            return new Response('bad gateway', { status: 502 });
+          }
+          if (calls === 3) {
+            return new Response(JSON.stringify({ text: '第二段' }), {
               status: 200,
               headers: { 'content-type': 'application/json' },
             });
@@ -4412,26 +4422,128 @@ describe('joinRemoteVoiceTranscriptSegments & HTTP ASR segmented streaming', () 
       await proto.handleRawMessage(ws, 'u-roll', JSON.stringify({
         type: 'voice.session.start', sessionId: 's-roll', targetDeviceId: 'asr_roll', sampleRate: REMOTE_VOICE_SAMPLE_RATE,
       }));
-      // Commit segment 1 with text '第一段'
+      // Commit segment 1 with text '第一段' (6,400 maxSegment + 3,200 pending)
       await proto.handleRawMessage(ws, 'u-roll', JSON.stringify({
         type: 'voice.session.audio', sessionId: 's-roll', pcmBase64: makeAudiblePcm(9_600).toString('base64'),
       }));
       await waitFor(() => calls >= 1 && sent.some((f) => f.type === 'voice.session.result' && f.text === '第一段'));
-      // Segment 2 rollover fails with 502 -> must NOT kill session on 1st transient failure while committedText exists.
-      // Queue 6,600 samples total for segment 2 (6,400 fills maxSegmentMs=400ms + 200 pending < initialStride 3,200)
-      // so exactly 1 rollover request runs (calls === 2) without immediately firing calls 3 & 4 in the same loop.
+      // Segment 2 rollover hits 1st 502 (calls=2), preserves PCM and retries (calls=3) -> recovers '第一段第二段'!
       await proto.handleRawMessage(ws, 'u-roll', JSON.stringify({
-        type: 'voice.session.audio', sessionId: 's-roll', pcmBase64: makeAudiblePcm(3_400).toString('base64'),
+        type: 'voice.session.audio', sessionId: 's-roll', pcmBase64: makeAudiblePcm(6_600).toString('base64'),
       }));
-      await waitFor(() => calls >= 2);
-      await new Promise((r) => setTimeout(r, 25));
+      await waitFor(() => calls >= 3 && sent.some((f) => f.type === 'voice.session.result' && f.text === '第一段第二段'));
       expect(sent.some((f) => f.type === 'voice.session.error')).toBe(false);
-      // Stop with pending tail speech failing -> emits UPSTREAM_ERROR (NOT final+end) while keeping '第一段' non-final
+      // Stop with new audible tail speech failing -> emits UPSTREAM_ERROR (NOT final+end) while keeping '第一段第二段' non-final
+      await proto.handleRawMessage(ws, 'u-roll', JSON.stringify({
+        type: 'voice.session.audio', sessionId: 's-roll', pcmBase64: makeAudiblePcm(1_600).toString('base64'),
+      }));
       await proto.handleRawMessage(ws, 'u-roll', JSON.stringify({ type: 'voice.session.stop', sessionId: 's-roll' }));
       await waitFor(() => sent.some((f) => f.type === 'voice.session.error'));
       expect(sent.some((f) => f.type === 'voice.session.end')).toBe(false);
       expect(sent.some((f) => f.type === 'voice.session.result' && f.isFinal === true)).toBe(false);
       expect(sent.find((f) => f.type === 'voice.session.error')?.code).toBe(REMOTE_VOICE_ERROR_CODES.UPSTREAM_ERROR);
+      hub.stop();
+    }
+
+    // 7. PCM zero-text rollover 1st 502 survives and retries preserving segment 1 audio
+    {
+      let calls = 0;
+      const hub = new RemoteVoiceHub({
+        idleTimeoutMs: 5_000,
+        httpAsrTimeoutMs: 2_000,
+        httpAsrInitialStrideMs: 200,
+        httpAsrStrideMs: 200,
+        httpAsrMaxSegmentMs: 400,
+        fetchFn: vi.fn(async () => {
+          calls += 1;
+          if (calls === 1) return new Response('bad gateway', { status: 502 });
+          if (calls === 2) {
+            return new Response(JSON.stringify({ text: '恢复首段' }), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            });
+          }
+          return new Response(JSON.stringify({ text: '' }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }) as unknown as typeof fetch,
+      });
+      hub.setServerAsrServices([
+        { id: 'asr_roll0', name: 'ARoll0', baseUrl: 'https://asr.internal/v1', apiKey: '', model: 'whisper-1', enabled: true, source: 'admin' },
+      ], false);
+      const sent: Array<Record<string, unknown>> = [];
+      const ws = mkWs(sent);
+      hub.handleConnection(ws, 'u-roll0');
+      const proto = hub as unknown as { handleRawMessage: (ws: WebSocket, u: string, raw: string) => Promise<void> };
+      await proto.handleRawMessage(ws, 'u-roll0', JSON.stringify({
+        type: 'voice.session.start', sessionId: 's-roll0', targetDeviceId: 'asr_roll0', sampleRate: REMOTE_VOICE_SAMPLE_RATE,
+      }));
+      await proto.handleRawMessage(ws, 'u-roll0', JSON.stringify({
+        type: 'voice.session.audio', sessionId: 's-roll0', pcmBase64: makeAudiblePcm(6_600).toString('base64'),
+      }));
+      await waitFor(() => calls >= 2 && sent.some((f) => f.type === 'voice.session.result' && f.text === '恢复首段'));
+      expect(sent.some((f) => f.type === 'voice.session.error')).toBe(false);
+      await proto.handleRawMessage(ws, 'u-roll0', JSON.stringify({ type: 'voice.session.stop', sessionId: 's-roll0' }));
+      await waitFor(() => sent.some((f) => f.type === 'voice.session.end'));
+      expect(sent.find((f) => f.type === 'voice.session.result' && f.isFinal === true)?.text).toBe('恢复首段');
+      hub.stop();
+    }
+
+    // 8. Opus rollover 1st 502 survives and retries preserving segment 2 audio
+    {
+      let calls = 0;
+      const hub = new RemoteVoiceHub({
+        idleTimeoutMs: 5_000,
+        httpAsrTimeoutMs: 2_000,
+        httpAsrInitialStrideMs: 200,
+        httpAsrStrideMs: 200,
+        httpAsrMaxSegmentMs: 400,
+        fetchFn: vi.fn(async () => {
+          calls += 1;
+          if (calls === 1) {
+            return new Response(JSON.stringify({ text: '第一段' }), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            });
+          }
+          if (calls === 2) return new Response('bad gateway', { status: 502 });
+          if (calls === 3) {
+            return new Response(JSON.stringify({ text: '第二段' }), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            });
+          }
+          return new Response(JSON.stringify({ text: '' }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }) as unknown as typeof fetch,
+      });
+      hub.setServerAsrServices([
+        { id: 'asr_opus_roll', name: 'AOpusRoll', baseUrl: 'https://asr.internal/v1', apiKey: '', model: 'whisper-1', enabled: true, source: 'admin' },
+      ], false);
+      const sent: Array<Record<string, unknown>> = [];
+      const ws = mkWs(sent);
+      hub.handleConnection(ws, 'u-opus-roll');
+      const proto = hub as unknown as { handleRawMessage: (ws: WebSocket, u: string, raw: string) => Promise<void> };
+      await proto.handleRawMessage(ws, 'u-opus-roll', JSON.stringify({
+        type: 'voice.session.start', sessionId: 's-opus-roll', targetDeviceId: 'asr_opus_roll', sampleRate: REMOTE_VOICE_SAMPLE_RATE, supportedCodecs: ['opus', 'pcm16'],
+      }));
+      const fakeOpusA = Buffer.from([0x01, 0x02, 0x03, 0x04]).toString('base64');
+      const fakeOpusB = Buffer.from([0x01, 0x05, 0x06, 0x07]).toString('base64');
+      await proto.handleRawMessage(ws, 'u-opus-roll', JSON.stringify({
+        type: 'voice.session.audio', sessionId: 's-opus-roll', codec: 'opus', opusPacketsBase64: Array(22).fill(fakeOpusA), frameDurationMs: 20,
+      })); // 440ms > 400ms maxSegmentMs
+      await waitFor(() => calls >= 1 && sent.some((f) => f.type === 'voice.session.result' && f.text === '第一段'));
+      await proto.handleRawMessage(ws, 'u-opus-roll', JSON.stringify({
+        type: 'voice.session.audio', sessionId: 's-opus-roll', codec: 'opus', opusPacketsBase64: Array(21).fill(fakeOpusB), frameDurationMs: 20,
+      })); // 420ms > 400ms maxSegmentMs
+      await waitFor(() => calls >= 3 && sent.some((f) => f.type === 'voice.session.result' && f.text === '第一段第二段'));
+      expect(sent.some((f) => f.type === 'voice.session.error')).toBe(false);
+      await proto.handleRawMessage(ws, 'u-opus-roll', JSON.stringify({ type: 'voice.session.stop', sessionId: 's-opus-roll' }));
+      await waitFor(() => sent.some((f) => f.type === 'voice.session.end'));
+      expect(sent.find((f) => f.type === 'voice.session.result' && f.isFinal === true)?.text).toBe('第一段第二段');
       hub.stop();
     }
   });

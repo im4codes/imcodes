@@ -1575,27 +1575,29 @@ export class RemoteVoiceHub {
       return true;
     }
 
-    if (phase === 'rollover') {
-      if (!hasText) {
-        this.failSession(session.sessionId, REMOTE_VOICE_ERROR_CODES.UPSTREAM_ERROR, message);
-        return true;
-      }
-      this.emitPreservedHttpAsrPartial(session, fullText);
-      if (res.reason === 'timeout' || failures >= HTTP_ASR_TRANSIENT_FAST_FAIL_WITH_TEXT) {
-        this.failSession(session.sessionId, REMOTE_VOICE_ERROR_CODES.UPSTREAM_ERROR, message);
-        return true;
-      }
-      logger.warn(
-        { sessionId: session.sessionId, serviceId, codecLabel, reason: res.reason, status: res.status, failures },
-        'HTTP ASR segment commit failed; keeping best partial text',
-      );
-      return false;
-    }
-
     const deterministic = isDeterministicHttpAsrFailure(res);
     const shouldFastFail = !hasText
       ? (deterministic || failures >= HTTP_ASR_TRANSIENT_FAST_FAIL_NO_TEXT)
       : (res.reason === 'timeout' || failures >= HTTP_ASR_TRANSIENT_FAST_FAIL_WITH_TEXT);
+
+    if (phase === 'rollover') {
+      if (shouldFastFail) {
+        this.emitPreservedHttpAsrPartial(session, fullText);
+        logger.warn(
+          { sessionId: session.sessionId, serviceId, codecLabel, reason: res.reason, status: res.status, failures, hasText },
+          'HTTP ASR segment commit fast-failing session for local fallback',
+        );
+        this.failSession(session.sessionId, REMOTE_VOICE_ERROR_CODES.UPSTREAM_ERROR, message);
+        return true;
+      }
+      this.emitPreservedHttpAsrPartial(session, fullText);
+      logger.warn(
+        { sessionId: session.sessionId, serviceId, codecLabel, reason: res.reason, status: res.status, failures, hasText },
+        'HTTP ASR segment commit failed transiently; preserving segment audio for retry',
+      );
+      return false;
+    }
+
     if (!session.stopping && shouldFastFail) {
       this.emitPreservedHttpAsrPartial(session, fullText);
       logger.warn(
@@ -1694,6 +1696,7 @@ export class RemoteVoiceHub {
               if (this.handleHttpAsrRequestFailure(session, svc.id, res, 'rollover', { codecLabel: 'PCM' })) {
                 return;
               }
+              continue;
             } else {
               session.httpAsrConsecutivePartialFailures = 0;
               session.httpAsrHadZeroTextFailure = false;
@@ -1927,6 +1930,7 @@ export class RemoteVoiceHub {
               if (this.handleHttpAsrRequestFailure(session, svc.id, res, 'rollover', { codecLabel: 'Opus' })) {
                 return;
               }
+              continue;
             } else {
               session.httpAsrConsecutivePartialFailures = 0;
               session.httpAsrHadZeroTextFailure = false;

@@ -5908,7 +5908,7 @@ export async function startListening(
                 _activeRemoteSession = null;
               }
               _generation++;
-              if (!owner.normalStopRequested || code === 'ws_closed' || !emitPreservedOwnerTextFinalIfAvailable(owner)) {
+              if (!owner.normalStopRequested || !emitPreservedOwnerTextFinalIfAvailable(owner)) {
                 reportOwnerError(owner, code);
               }
               setOwnerListening(owner, false);
@@ -5936,7 +5936,7 @@ export async function startListening(
               owner.fallbackReason = reason;
               setRemoteVoiceFallbackNotice(reason);
               if (!isLocalAvailable() || !bufferedPcm || bufferedPcm.length === 0 || !canFinalizeBufferedPcm()) {
-                return reason === 'ws_closed' ? false : emitPreservedOwnerTextFinalIfAvailable(owner);
+                return emitPreservedOwnerTextFinalIfAvailable(owner);
               }
               freezeOwnerPreFallbackBaseline(owner);
               const finalizeCtrl = new AbortController();
@@ -6360,7 +6360,7 @@ function startSystemInitialPcmPrefixTranscription(
         : prefixText;
       owner.initialPcmRecovered = true;
       owner.unrecoveredInitialPcm = undefined;
-      const liveText = owner.rawLocalText?.trim() ? owner.rawLocalText : owner.lastTrustedLiveLocalText;
+      const liveText = owner.lastTrustedLiveLocalText;
       if (liveText && liveText.trim().length > 0) {
         emitOwnerResult(owner, liveText, Boolean(owner.rawLocalIsFinal), { trackRawLocal: false });
       } else {
@@ -6418,7 +6418,7 @@ async function retrySystemInitialPcmPrefixAfterLiveStop(
       : prefixText;
     owner.initialPcmRecovered = true;
     owner.unrecoveredInitialPcm = undefined;
-    const liveText = owner.rawLocalText?.trim() ? owner.rawLocalText : owner.lastTrustedLiveLocalText;
+    const liveText = owner.lastTrustedLiveLocalText;
     if (liveText && liveText.trim().length > 0) {
       emitOwnerResult(owner, liveText, true, { trackRawLocal: false });
     } else {

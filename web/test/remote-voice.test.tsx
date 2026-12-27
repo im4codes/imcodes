@@ -6304,8 +6304,13 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       await waitFor(() => expect(wsA.sent.some((raw) => JSON.parse(raw).type === 'voice.session.stop')).toBe(true));
       wsA.close(1006, 'unexpected_drop');
       await stopDeliveredP;
-      expect(eDelivered).toEqual(['ws_closed']);
-      expect(rDelivered).toEqual([{ text: '已出字前缀', isFinal: false }]);
+      // On normal caller release with trusted partial text and no PCM finalize, VoiceInput settles text as final
+      // (direct startRemoteVoiceSession below still surfaces ws_closed via onError instead of onEnd).
+      expect(eDelivered).toEqual([]);
+      expect(rDelivered).toEqual([
+        { text: '已出字前缀', isFinal: false },
+        { text: '已出字前缀', isFinal: true },
+      ]);
 
       // Direct startRemoteVoiceSession close without voice.session.end also triggers onError('ws_closed') instead of onEnd
       FakeWebSocket.instances.length = 0;
@@ -11992,6 +11997,47 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       expect(transcribeSystemPcm2).toHaveBeenCalledTimes(2);
       expect(emptyFinalResults[emptyFinalResults.length - 1]).toEqual({ text: '前缀。实时正文', isFinal: true });
 
+      // Silent hotword tail hallucination frame MUST NOT clobber lastTrustedLiveLocalText or drop recovered prefix (0 Qwen calls)
+      setProjectVoiceHotwordsRaw('proj-sys-hw', '库伯');
+      setActiveVoiceHotwordProject('proj-sys-hw');
+      transcribeSystemPcm2.mockReset()
+        .mockRejectedValueOnce(new Error('busy'))
+        .mockResolvedValueOnce({ text: '前缀。' });
+      platformBridge.stop.mockImplementation(async () => {
+        platformListeners.listeningState?.({ status: 'stopped' });
+      });
+      FakeWebSocket.instances.length = 0;
+      resetRemoteVoiceClientForTesting({
+        primaryDeviceId: 'pc-1',
+        providers: [{ deviceId: 'pc-1', displayName: 'PC', model: 'm', modelLabel: 'm', ready: true, busy: false, shareScope: 'account', isOwnDevice: true }],
+        fetchedAt: Date.now(),
+      });
+      apiMocks.fetchRemoteVoiceWsTicket.mockResolvedValueOnce({ ticket: 't-hotword-tail' });
+      const hwTailResults: Array<{ text: string; isFinal: boolean }> = [];
+      const hwStartP = VoiceInput.startListening(
+        (t, f) => hwTailResults.push({ text: t, isFinal: f }),
+        undefined,
+        undefined,
+        { projectKey: 'proj-sys-hw' },
+      );
+      await vi.advanceTimersByTimeAsync(10);
+      const wsHw = FakeWebSocket.instances[0]!;
+      wsHw.emitOpen();
+      const sHw = JSON.parse(wsHw.sent[0]!) as { sessionId: string };
+      wsHw.emitMessage({ type: 'voice.session.ready', sessionId: sHw.sessionId });
+      expect(await hwStartP).toBe(true);
+      audio2.emitSamples(new Float32Array(1_600).fill(0.25));
+      window.dispatchEvent(new Event('offline'));
+      await vi.advanceTimersByTimeAsync(20);
+      platformListeners.listeningState?.({ status: 'started' });
+      platformListeners.partialResults?.({ matches: ['实时正文'], isFinal: false });
+      platformListeners.partialResults?.({ matches: ['库伯'], isFinal: true });
+      await VoiceInput.stopListening({ abort: false });
+      expect(transcribeSystemPcm2).toHaveBeenCalledTimes(2);
+      expect(transcribePcm).not.toHaveBeenCalled();
+      expect(hwTailResults[hwTailResults.length - 1]).toEqual({ text: '前缀。实时正文', isFinal: true });
+      resetVoiceHotwordsScopeForTesting();
+
       // 5. Normal stopListening() (no args) during pending non-PCM local handoff emits preFallbackText instead of aborting
       vi.stubGlobal('Capacitor', undefined);
       vi.stubGlobal('__IMCODES_PC_APP__', undefined);
@@ -12208,6 +12254,85 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       }
       await vi.advanceTimersByTimeAsync(500);
       expect(ws.sendSessionCommand).toHaveBeenCalledWith('send', expect.objectContaining({ sessionName: 'deck_main', text: '晚到回退仍完整发送' }));
+    } finally {
+      vi.useRealTimers();
+      await VoiceInput.stopListening({ abort: true }).catch(() => {});
+      cleanup();
+      resetRemoteVoiceClientForTesting();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('settles and sends trusted partial text on normal release when WS closes (1006) without PCM finalize', async () => {
+    vi.useFakeTimers();
+    try {
+      setupFakeWebAudio({ sampleRate: 16_000 });
+      vi.stubGlobal('Capacitor', undefined);
+      vi.stubGlobal('__IMCODES_PC_APP__', undefined);
+      vi.stubGlobal('SpeechRecognition', undefined);
+      FakeWebSocket.instances.length = 0;
+      resetRemoteVoiceClientForTesting({
+        primaryDeviceId: 'dev-official',
+        fetchedAt: Date.now(),
+        providers: [
+          { deviceId: 'dev-official', displayName: 'Official', model: 'm', modelLabel: 'm', ready: true, busy: false, shareScope: 'account', isOwnDevice: false, providerKind: 'http_asr' },
+        ],
+      });
+      apiMocks.fetchRemoteVoiceWsTicket.mockResolvedValueOnce({ ticket: 't-1006-send' });
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+      Object.defineProperty(window, 'innerHeight', { configurable: true, value: 844 });
+      const ws = { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) } as any;
+      render(
+        <SessionControls
+          ws={ws}
+          activeSession={{
+            name: 'deck_main',
+            project: 'main',
+            role: 'main',
+            agentType: 'claude-code-sdk',
+            state: 'idle',
+            runtimeType: 'transport',
+            projectDir: '/tmp/project',
+          }}
+          quickData={{
+            data: { history: [], sessionHistory: {}, commands: [], phrases: [] },
+            loaded: true,
+            recordHistory: vi.fn(),
+            addCommand: vi.fn(),
+            addPhrase: vi.fn(),
+            removeCommand: vi.fn(),
+            removePhrase: vi.fn(),
+            removeHistory: vi.fn(),
+            removeSessionHistory: vi.fn(),
+            clearHistory: vi.fn(),
+            clearSessionHistory: vi.fn(),
+          } as any}
+          sessions={[]}
+          subSessions={[]}
+          serverId="srv-1"
+        />,
+      );
+      const input = document.querySelector('.controls-input') as HTMLElement;
+      input.blur();
+      fireEvent.blur(input);
+      await vi.advanceTimersByTimeAsync(0);
+      fireEvent(input, Object.assign(new Event('pointerdown', { bubbles: true, cancelable: true }), {
+        clientX: 180, clientY: 500, pointerId: 77, button: 0, buttons: 1, pointerType: 'touch', isPrimary: true,
+      }));
+      await vi.advanceTimersByTimeAsync(400);
+      const clientWs = FakeWebSocket.instances[0]!;
+      clientWs.emitOpen();
+      const s = JSON.parse(clientWs.sent[0]!) as { sessionId: string };
+      clientWs.emitMessage({ type: 'voice.session.ready', sessionId: s.sessionId });
+      await vi.advanceTimersByTimeAsync(10);
+      clientWs.emitMessage({ type: 'voice.session.result', sessionId: s.sessionId, text: '断线保留文本', isFinal: false });
+      fireEvent(input, Object.assign(new Event('pointerup', { bubbles: true, cancelable: true }), {
+        clientX: 180, clientY: 500, pointerId: 77, button: 0, buttons: 0, pointerType: 'touch', isPrimary: true,
+      }));
+      await vi.advanceTimersByTimeAsync(10);
+      clientWs.close(1006, 'unexpected_drop');
+      await vi.advanceTimersByTimeAsync(500);
+      expect(ws.sendSessionCommand).toHaveBeenCalledWith('send', expect.objectContaining({ sessionName: 'deck_main', text: '断线保留文本' }));
     } finally {
       vi.useRealTimers();
       await VoiceInput.stopListening({ abort: true }).catch(() => {});

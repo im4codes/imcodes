@@ -2495,6 +2495,12 @@ private func makeFloatPcmBuffer(
   return pcmBuffer
 }
 
+func resolveTranscribeFinalText(finalText: String, latestText: String) -> String {
+  return finalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    ? latestText
+    : finalText
+}
+
 private func runTranscribePcmCommand(args: [String]) -> Int32 {
   var localeTag: String?
   var idx = 1
@@ -2610,7 +2616,10 @@ private func runTranscribePcmCommand(args: [String]) -> Int32 {
       }
       state.lock.unlock()
       if result.isFinal {
-        finish(text, nil, 0)
+        state.lock.lock()
+        let finalText = resolveTranscribeFinalText(finalText: text, latestText: state.latestText)
+        state.lock.unlock()
+        finish(finalText, nil, 0)
         return
       }
     }
