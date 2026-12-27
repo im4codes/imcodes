@@ -95,17 +95,21 @@ function persistDismissedMap(serverId: string, map: Map<string, number>): void {
   safeSetItem(dismissedStorageKey(serverId), JSON.stringify(obj));
 }
 
+function opKey(serverId: string, operationId: string): string {
+  return `${serverId}\0${operationId}`;
+}
+
 export function useCapabilityOperationController(serverId?: string | null) {
   const snapshots = useCapabilityOperationSnapshots(serverId);
-  const [busy, setBusy] = useState(false);
-  const [installing, setInstalling] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [pendingActions, setPendingActions] = useState<Record<string, { installing: boolean }>>({});
+  const [errorState, setErrorState] = useState<{ serverId: string; operationId: string | null; code: string } | null>(null);
   const [online, setOnline] = useState(() => typeof navigator === 'undefined' || navigator.onLine);
   const [, setDismissedVersion] = useState(0);
   const [pollTick, setPollTick] = useState(0);
   const timerRef = useRef<number | null>(null);
   const verifiedOperationIdsRef = useRef(new Set<string>());
   const observedActiveByServerRef = useRef(new Map<string, Set<string>>());
+  const retainedTerminalByServerRef = useRef(new Map<string, Map<string, CapabilityOperationView>>());
   const dismissedByServerRef = useRef(new Map<string, Map<string, number>>());
 
   const getObservedActiveIds = useCallback((sid: string): Set<string> => {
@@ -117,6 +121,15 @@ export function useCapabilityOperationController(serverId?: string | null) {
     return set;
   }, []);
 
+  const getRetainedTerminals = useCallback((sid: string): Map<string, CapabilityOperationView> => {
+    let map = retainedTerminalByServerRef.current.get(sid);
+    if (!map) {
+      map = new Map<string, CapabilityOperationView>();
+      retainedTerminalByServerRef.current.set(sid, map);
+    }
+    return map;
+  }, []);
+
   const getDismissedMap = useCallback((sid: string): Map<string, number> => {
     let map = dismissedByServerRef.current.get(sid);
     if (!map) {
@@ -126,9 +139,21 @@ export function useCapabilityOperationController(serverId?: string | null) {
     return map;
   }, []);
 
-  // Filter BEFORE selecting the displayed card so a newer historical terminal
-  // or a dismissed revision never shadows an open session-local terminal result
-  // or another independent active operation awaiting confirmation.
+  const retainIfSessionTerminal = useCallback((sid: string, op: CapabilityOperationView): void => {
+    if (!isOperationTerminal(op)) return;
+    if (!getObservedActiveIds(sid).has(op.id)) return;
+    const dismissedRev = getDismissedMap(sid).get(op.id);
+    if (dismissedRev !== undefined && op.revision <= dismissedRev) return;
+    const retained = getRetainedTerminals(sid);
+    const existing = retained.get(op.id);
+    if (!existing || op.revision >= existing.revision) {
+      retained.set(op.id, op);
+    }
+  }, [getDismissedMap, getObservedActiveIds, getRetainedTerminals]);
+
+  // Filter BEFORE selecting the displayed card, and merge any undismissed
+  // session-local terminal results that rolled off the server's bounded
+  // recent-history window so they stay visible until explicitly dismissed.
   const activeOperations = serverId
     ? snapshots.filter((candidate) => !isOperationTerminal(candidate))
     : [];
@@ -136,7 +161,20 @@ export function useCapabilityOperationController(serverId?: string | null) {
     if (!serverId) return null;
     const dismissedMap = getDismissedMap(serverId);
     const observedActive = getObservedActiveIds(serverId);
-    const visibleCandidates = snapshots.filter((candidate) => {
+    const mergedById = new Map<string, CapabilityOperationView>();
+    for (const candidate of snapshots) mergedById.set(candidate.id, candidate);
+    const retained = retainedTerminalByServerRef.current.get(serverId);
+    if (retained) {
+      for (const [id, retainedOp] of retained.entries()) {
+        const current = mergedById.get(id);
+        if (!current || retainedOp.revision > current.revision) {
+          mergedById.set(id, retainedOp);
+        }
+      }
+    }
+    const candidatePool = [...mergedById.values()]
+      .sort((left, right) => right.updatedAt - left.updatedAt || left.id.localeCompare(right.id));
+    const visibleCandidates = candidatePool.filter((candidate) => {
       const dismissedRev = dismissedMap.get(candidate.id);
       if (dismissedRev !== undefined && candidate.revision <= dismissedRev) return false;
       if (isOperationTerminal(candidate) && !observedActive.has(candidate.id)) return false;
@@ -153,98 +191,111 @@ export function useCapabilityOperationController(serverId?: string | null) {
   ): void => {
     if (isOperationTerminal(accepted)) {
       if (safeGetItem(storageKey(sid)) === accepted.id) safeRemoveItem(storageKey(sid));
+      retainIfSessionTerminal(sid, accepted);
     } else {
       getObservedActiveIds(sid).add(accepted.id);
+      getRetainedTerminals(sid).delete(accepted.id);
       safeSetItem(storageKey(sid), accepted.id);
     }
-  }, [getObservedActiveIds]);
+  }, [getObservedActiveIds, getRetainedTerminals, retainIfSessionTerminal]);
 
-  const publish = useCallback((next: CapabilityOperationView | null): CapabilityOperationView | null => {
-    setCapabilityOperationSnapshot(serverId, next);
-    if (!serverId || !next) return null;
-    // Always derive observedActive & persistence from the authoritative
-    // post-merge snapshot in the store so stale lower-revision responses rejected
-    // by monotonic merging can NEVER resurrect historical terminal cards.
-    const accepted = getCapabilityOperationSnapshots(serverId).find((item) => item.id === next.id) ?? null;
+  const publishFor = useCallback((
+    sid: string | null | undefined,
+    next: CapabilityOperationView | null,
+  ): CapabilityOperationView | null => {
+    setCapabilityOperationSnapshot(sid, next);
+    if (!sid || !next) return null;
+    // Always derive observedActive, retained terminal, & persistence from the
+    // authoritative post-merge snapshot in the store so stale lower-revision
+    // responses rejected by monotonic merging can NEVER resurrect history.
+    const accepted = getCapabilityOperationSnapshots(sid).find((item) => item.id === next.id) ?? null;
     if (!accepted) return null;
-    syncAcceptedMetadata(serverId, accepted);
+    syncAcceptedMetadata(sid, accepted);
     return accepted;
-  }, [serverId, syncAcceptedMetadata]);
+  }, [syncAcceptedMetadata]);
+
+  const publish = useCallback(
+    (next: CapabilityOperationView | null): CapabilityOperationView | null => publishFor(serverId, next),
+    [publishFor, serverId],
+  );
 
   const discover = useCallback(async () => {
     if (!serverId || !online) return;
+    const sid = serverId;
     try {
-      const response = await listCapabilities(serverId);
-      let acceptedList = getCapabilityOperationSnapshots(serverId);
+      const response = await listCapabilities(sid);
+      let acceptedList = getCapabilityOperationSnapshots(sid);
       if (response.operations) {
         // Merge FIRST, then inspect the authoritative accepted snapshots.
-        setCapabilityOperationSnapshots(serverId, response.operations, true);
-        acceptedList = getCapabilityOperationSnapshots(serverId);
-        const observedActive = getObservedActiveIds(serverId);
+        setCapabilityOperationSnapshots(sid, response.operations, true);
+        acceptedList = getCapabilityOperationSnapshots(sid);
+        const observedActive = getObservedActiveIds(sid);
         const acceptedActiveIds: string[] = [];
-        const savedId = safeGetItem(storageKey(serverId));
+        const savedId = safeGetItem(storageKey(sid));
         for (const accepted of acceptedList) {
           if (isOperationTerminal(accepted)) {
-            if (savedId === accepted.id) safeRemoveItem(storageKey(serverId));
+            if (savedId === accepted.id) safeRemoveItem(storageKey(sid));
+            retainIfSessionTerminal(sid, accepted);
           } else {
             observedActive.add(accepted.id);
+            getRetainedTerminals(sid).delete(accepted.id);
             acceptedActiveIds.push(accepted.id);
           }
         }
         if (acceptedActiveIds.length > 0) {
-          safeSetItem(storageKey(serverId), acceptedActiveIds[0]!);
+          safeSetItem(storageKey(sid), acceptedActiveIds[0]!);
           for (const id of acceptedActiveIds) verifiedOperationIdsRef.current.add(id);
-          setError(null);
+          setErrorState((prev) => (prev && prev.serverId === sid && prev.operationId === null ? null : prev));
           return;
         }
       }
       const unverified = acceptedList.find((item) => !verifiedOperationIdsRef.current.has(item.id));
       if (unverified && !isOperationTerminal(unverified)) {
         try {
-          const verified = await getCapabilityOperation(unverified.id, serverId);
-          const accepted = publish(verified);
+          const verified = await getCapabilityOperation(unverified.id, sid);
+          const accepted = publishFor(sid, verified);
           if (accepted) verifiedOperationIdsRef.current.add(accepted.id);
         } catch {
-          publish(null);
-          safeRemoveItem(storageKey(serverId));
+          publishFor(sid, null);
+          safeRemoveItem(storageKey(sid));
         }
       }
       const hasAnyActive = acceptedList.some((item) => !isOperationTerminal(item));
       if (!hasAnyActive) {
-        const savedId = safeGetItem(storageKey(serverId));
+        const savedId = safeGetItem(storageKey(sid));
         if (savedId) {
           try {
-            const restored = await getCapabilityOperation(savedId, serverId);
-            const accepted = publish(restored);
+            const restored = await getCapabilityOperation(savedId, sid);
+            const accepted = publishFor(sid, restored);
             if (accepted) verifiedOperationIdsRef.current.add(accepted.id);
             if (!accepted || isOperationTerminal(accepted)) {
-              if (safeGetItem(storageKey(serverId)) === savedId) safeRemoveItem(storageKey(serverId));
+              if (safeGetItem(storageKey(sid)) === savedId) safeRemoveItem(storageKey(sid));
             }
           } catch {
-            safeRemoveItem(storageKey(serverId));
+            safeRemoveItem(storageKey(sid));
           }
         }
       }
-      setError(null);
+      setErrorState((prev) => (prev && prev.serverId === sid && prev.operationId === null ? null : prev));
     } catch {
-      setError('load');
+      setErrorState({ serverId: sid, operationId: null, code: 'load' });
     }
-  }, [getObservedActiveIds, online, publish, serverId]);
+  }, [getObservedActiveIds, getRetainedTerminals, online, publishFor, retainIfSessionTerminal, serverId]);
 
   const refresh = useCallback(async () => {
     if (!serverId || !online || activeOperations.length === 0) return;
-    let sawError = false;
+    const sid = serverId;
     await Promise.all(activeOperations.map(async (activeOp) => {
       try {
-        const next = await getCapabilityOperation(activeOp.id, serverId);
-        const accepted = publish(next);
+        const next = await getCapabilityOperation(activeOp.id, sid);
+        const accepted = publishFor(sid, next);
         if (accepted) verifiedOperationIdsRef.current.add(accepted.id);
+        setErrorState((prev) => (prev && prev.serverId === sid && prev.operationId === activeOp.id && prev.code === 'status' ? null : prev));
       } catch {
-        sawError = true;
+        setErrorState({ serverId: sid, operationId: activeOp.id, code: 'status' });
       }
     }));
-    setError(sawError ? 'status' : null);
-  }, [activeOperations, online, publish, serverId]);
+  }, [activeOperations, online, publishFor, serverId]);
 
   const dismiss = useCallback(() => {
     if (!serverId || !operation) return;
@@ -253,10 +304,15 @@ export function useCapabilityOperationController(serverId?: string | null) {
     map.delete(operation.id);
     map.set(operation.id, operation.revision);
     persistDismissedMap(serverId, map);
+    retainedTerminalByServerRef.current.get(serverId)?.delete(operation.id);
     if (isOperationTerminal(operation) && safeGetItem(storageKey(serverId)) === operation.id) {
       safeRemoveItem(storageKey(serverId));
     }
-    setError(null);
+    setErrorState((prev) => (
+      prev && prev.serverId === serverId && (prev.operationId === null || prev.operationId === operation.id)
+        ? null
+        : prev
+    ));
     setDismissedVersion((v) => v + 1);
   }, [getDismissedMap, operation, serverId]);
 
@@ -272,7 +328,6 @@ export function useCapabilityOperationController(serverId?: string | null) {
 
   useEffect(() => {
     verifiedOperationIdsRef.current.clear();
-    setError(null);
   }, [serverId]);
 
   useEffect(() => {
@@ -283,12 +338,14 @@ export function useCapabilityOperationController(serverId?: string | null) {
     for (const item of snapshots) {
       if (!isOperationTerminal(item)) {
         observedActive.add(item.id);
-      } else if (savedId === item.id) {
-        safeRemoveItem(storageKey(serverId));
+        getRetainedTerminals(serverId).delete(item.id);
+      } else {
+        if (savedId === item.id) safeRemoveItem(storageKey(serverId));
+        retainIfSessionTerminal(serverId, item);
       }
     }
     if (firstActive) safeSetItem(storageKey(serverId), firstActive.id);
-  }, [getObservedActiveIds, serverId, snapshots]);
+  }, [getObservedActiveIds, getRetainedTerminals, retainIfSessionTerminal, serverId, snapshots]);
 
   useEffect(() => {
     if (online) void discover();
@@ -314,34 +371,55 @@ export function useCapabilityOperationController(serverId?: string | null) {
 
   const install = useCallback(async () => {
     if (!operation || !serverId || !online) return;
-    setBusy(true);
-    setInstalling(true);
-    setError(null);
+    const sid = serverId;
+    const targetOp = operation;
+    const actionKey = opKey(sid, targetOp.id);
+    setPendingActions((prev) => ({ ...prev, [actionKey]: { installing: true } }));
+    setErrorState((prev) => (prev && prev.serverId === sid && prev.operationId === targetOp.id ? null : prev));
     try {
-      publish(await decideCapabilityOperation(operation, CAPABILITY_CONFIRMATION_DECISION.INSTALL, serverId));
+      publishFor(sid, await decideCapabilityOperation(targetOp, CAPABILITY_CONFIRMATION_DECISION.INSTALL, sid));
     } catch {
-      try { publish(await getCapabilityOperation(operation.id, serverId)); } catch { /* Status polling retains the uncertain irreversible boundary. */ }
-      setError('confirmation');
+      try { publishFor(sid, await getCapabilityOperation(targetOp.id, sid)); } catch { /* Status polling retains the uncertain irreversible boundary. */ }
+      setErrorState({ serverId: sid, operationId: targetOp.id, code: 'confirmation' });
     } finally {
-      setInstalling(false);
-      setBusy(false);
+      setPendingActions((prev) => {
+        if (!(actionKey in prev)) return prev;
+        const next = { ...prev };
+        delete next[actionKey];
+        return next;
+      });
     }
-  }, [online, operation, publish, serverId]);
+  }, [online, operation, publishFor, serverId]);
 
   const cancel = useCallback(async () => {
     if (!operation || !serverId || !isCapabilityInstallCancellable(operation.state)) return;
-    setBusy(true);
-    setError(null);
+    const sid = serverId;
+    const targetOp = operation;
+    const actionKey = opKey(sid, targetOp.id);
+    setPendingActions((prev) => ({ ...prev, [actionKey]: { installing: false } }));
+    setErrorState((prev) => (prev && prev.serverId === sid && prev.operationId === targetOp.id ? null : prev));
     try {
-      publish(await cancelCapabilityOperation(operation, serverId));
+      publishFor(sid, await cancelCapabilityOperation(targetOp, sid));
     } catch {
-      try { publish(await getCapabilityOperation(operation.id, serverId)); } catch { /* Keep the last authoritative server snapshot. */ }
-      setError('confirmation');
+      try { publishFor(sid, await getCapabilityOperation(targetOp.id, sid)); } catch { /* Keep the last authoritative server snapshot. */ }
+      setErrorState({ serverId: sid, operationId: targetOp.id, code: 'confirmation' });
     } finally {
-      setBusy(false);
+      setPendingActions((prev) => {
+        if (!(actionKey in prev)) return prev;
+        const next = { ...prev };
+        delete next[actionKey];
+        return next;
+      });
     }
-  }, [operation, publish, serverId]);
+  }, [operation, publishFor, serverId]);
 
+  const activePending = serverId && operation ? pendingActions[opKey(serverId, operation.id)] : undefined;
+  const busy = Boolean(activePending);
+  const installing = Boolean(activePending?.installing);
+  const error = errorState && serverId && errorState.serverId === serverId
+    && (errorState.operationId === null || errorState.operationId === operation?.id)
+    ? errorState.code
+    : null;
   const visibleOperation = operation && installing ? {
     ...operation,
     state: CAPABILITY_INSTALL_STATE.INSTALLING,

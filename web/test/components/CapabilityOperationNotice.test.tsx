@@ -469,4 +469,95 @@ describe('CapabilityOperationNotice', () => {
     expect(screen.queryByText('Stale race op')).toBeNull();
     expect(localStorage.getItem(`${LAST_OP_PREFIX}server-1`)).toBeNull();
   });
+
+  it('retains an undismissed session-local terminal card even after 12 newer historical terminal ops roll it out of the list', async () => {
+    vi.useFakeTimers();
+    const opA: CapabilityOperation = { ...queued, id: 'op-a-evicted', displayName: 'Op A kept open', updatedAt: 1 };
+    const opACancelled: CapabilityOperation = { ...opA, state: 'cancelled', revision: 2, terminal: true, updatedAt: 2 };
+    const twelveNewerHistorical: CapabilityOperation[] = Array.from({ length: 12 }, (_, idx) => ({
+      ...queued,
+      id: `op-hist-${idx + 1}`,
+      displayName: `Historical ${idx + 1}`,
+      state: 'cancelled' as const,
+      revision: 3,
+      terminal: true,
+      updatedAt: 100 + idx,
+    }));
+
+    capabilityApi.list.mockResolvedValue({ items: [], operations: [opA] });
+    capabilityApi.cancel.mockResolvedValue(opACancelled);
+    render(<CapabilityOperationNotice serverId="server-1" />);
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    fireEvent.click(screen.getByRole('button', { name: 'common.cancel' }));
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    expect(screen.getByText('Op A kept open')).toBeDefined();
+
+    // Next 4s discovery returns 12 newer historical terminals that omit opA completely.
+    capabilityApi.list.mockResolvedValue({ items: [], operations: twelveNewerHistorical });
+    await act(async () => { await vi.advanceTimersByTimeAsync(4_000); });
+    expect(screen.getByText('Op A kept open')).toBeDefined();
+    expect(screen.queryByText('Historical 12')).toBeNull();
+
+    // Explicit dismiss closes opA cleanly and subsequent polls stay empty.
+    fireEvent.click(document.querySelector('.capability-operation-close') as HTMLButtonElement);
+    expect(screen.queryByText('Op A kept open')).toBeNull();
+    await act(async () => { await vi.advanceTimersByTimeAsync(4_000); });
+    expect(screen.queryByText('Op A kept open')).toBeNull();
+  });
+
+  it('scopes installing, busy, and confirmation errors to the originating operationId when another awaiting_confirmation op takes over', async () => {
+    vi.useFakeTimers();
+    const opA: CapabilityOperation = {
+      ...awaitingConfirmation,
+      id: 'op-install-a',
+      displayName: 'Install Op A',
+      revision: 2,
+      updatedAt: 20,
+    };
+    const opB: CapabilityOperation = {
+      ...awaitingConfirmation,
+      id: 'op-confirm-b',
+      displayName: 'Confirm Op B',
+      revision: 2,
+      updatedAt: 10,
+    };
+    const opBNewer: CapabilityOperation = {
+      ...opB,
+      revision: 3,
+      updatedAt: 30,
+    };
+    let rejectInstallA!: (err: unknown) => void;
+    capabilityApi.list.mockResolvedValue({ items: [], operations: [opA, opB] });
+    capabilityApi.decide.mockReturnValue(new Promise((_, reject) => { rejectInstallA = reject; }));
+    capabilityApi.getOperation.mockImplementation(async (id: string) => (id === opA.id ? opA : opBNewer));
+
+    render(<CapabilityOperationNotice serverId="server-1" />);
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    expect(screen.getByText('Install Op A')).toBeDefined();
+
+    // Start installing Op A (stays in-flight).
+    fireEvent.click(screen.getByRole('button', { name: 'capabilities.installConfirm' }));
+    await act(async () => { await Promise.resolve(); });
+    expect(screen.getByText('capabilities.state.installing')).toBeDefined();
+
+    // Parallel 2s poll advances Op B to a newer updatedAt -> Op B becomes displayed!
+    // Op B MUST display its own awaiting_confirmation state with an enabled Install button.
+    await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
+    expect(screen.getByText('Confirm Op B')).toBeDefined();
+    expect(screen.getByText('capabilities.state.awaiting_confirmation')).toBeDefined();
+    expect(screen.queryByText('capabilities.state.installing')).toBeNull();
+    const opBInstallBtn = screen.getByRole('button', { name: 'capabilities.installConfirm' }) as HTMLButtonElement;
+    expect(opBInstallBtn.disabled).toBe(false);
+
+    // Even when Op A's install fails, the error alert must NOT bleed onto Op B!
+    rejectInstallA(new Error('network error'));
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    expect(screen.getByText('Confirm Op B')).toBeDefined();
+    expect(screen.queryByText('capabilities.confirmationError')).toBeNull();
+
+    // Dismissing Op B reveals Op A along with Op A's own confirmationError!
+    fireEvent.click(document.querySelector('.capability-operation-close') as HTMLButtonElement);
+    expect(screen.getByText('Install Op A')).toBeDefined();
+    expect(screen.getByText('capabilities.confirmationError')).toBeDefined();
+  });
 });
