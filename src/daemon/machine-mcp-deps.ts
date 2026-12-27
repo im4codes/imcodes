@@ -14,9 +14,11 @@ import { join } from 'node:path';
 import { resolveImcodesHome } from '../util/windows-daemon-lock.js';
 import { MCP_ERROR_REASONS, type MCPErrorReason } from '../../shared/memory-mcp-errors.js';
 import {
+  AUTHORITY_DENIAL_HEADER,
   OWNER_MACHINE_AUTHORITY_TYPE,
   PERMISSION_DENIED_REASON,
   SHARED_HOST_DAEMON_AUTHORITY_REQUIRED_REASON,
+  SHARED_MACHINE_AUTHORITY_HEADER,
   SHARED_MACHINE_AUTHORITY_INVALID_REASON,
   TURN_AUTHORITY_INVALIDATED_REASON,
 } from '../../shared/shared-machine-authority.js';
@@ -31,8 +33,10 @@ import {
   COMPUTER_USE_UI_TREE_BLOCKLIST_API_PATH,
   COMPUTER_USE_UNLOCK_SCREEN_TOOL,
   DEFAULT_UI_TREE_BLOCKLIST_APPS,
+  normalizeUiTreeBlocklistApps,
   parseStoredUiTreeBlocklistPref,
   type ComputerUseHttpReason,
+  type UiTreeBlocklistAction,
 } from '../../shared/computer-use.js';
 import { daemonServerAuthHeaders } from '../../shared/daemon-server-auth.js';
 import { FS_GENERIC_ERROR_CODES } from '../../shared/fs-error-codes.js';
@@ -77,6 +81,8 @@ import type {
   MachineToolDeps,
   RenameMachineToolResult,
   SetMachineRemarkToolResult,
+  UiTreeBlocklistGetToolResult,
+  UiTreeBlocklistSetToolResult,
 } from './memory-mcp-tools.js';
 import { classifyMachineTarget, isLocalComputerUseAlias, LOCAL_COMPUTER_USE_TARGETS } from '../../shared/machine-reference.js';
 import type { MachineListItem } from './machine-exec-client.js';
@@ -214,16 +220,26 @@ function machineDispatchFailureReason(
 export const UI_TREE_BLOCKLIST_CACHE_TTL_MS = 15_000;
 const UI_TREE_BLOCKLIST_FETCH_TIMEOUT_MS = 2_500;
 
+export function uiTreeBlocklistCacheKey(creds: Pick<DaemonCredential, 'serverUrl' | 'serverId'>): string {
+  return `${creds.serverUrl}|${creds.serverId}`;
+}
+
+export interface UiTreeBlocklistResolver {
+  (signal?: AbortSignal): Promise<string[]>;
+  set: (key: string, apps: readonly string[]) => void;
+  invalidate: (key?: string) => void;
+}
+
 export function createUiTreeBlocklistResolver(
   load: () => Promise<DaemonCredential | null>,
   fetchImpl: typeof globalThis.fetch = globalThis.fetch,
   now: () => number = Date.now,
-): (signal?: AbortSignal) => Promise<string[]> {
+): UiTreeBlocklistResolver {
   let cache: { key: string; apps: string[]; expiresAt: number } | null = null;
-  return async (signal?: AbortSignal): Promise<string[]> => {
+  const resolve = (async (signal?: AbortSignal): Promise<string[]> => {
     const creds = await load().catch(() => null);
     if (!creds) return [...DEFAULT_UI_TREE_BLOCKLIST_APPS];
-    const cacheKey = `${creds.serverUrl}|${creds.serverId}`;
+    const cacheKey = uiTreeBlocklistCacheKey(creds);
     const ts = now();
     if (cache && cache.key === cacheKey && ts < cache.expiresAt) {
       return [...cache.apps];
@@ -256,7 +272,18 @@ export function createUiTreeBlocklistResolver(
       clearTimeout(timer);
       signal?.removeEventListener('abort', onParentAbort);
     }
+  }) as UiTreeBlocklistResolver;
+  resolve.set = (key: string, apps: readonly string[]) => {
+    cache = {
+      key,
+      apps: normalizeUiTreeBlocklistApps([...apps]),
+      expiresAt: now() + UI_TREE_BLOCKLIST_CACHE_TTL_MS,
+    };
   };
+  resolve.invalidate = (key?: string) => {
+    if (!key || cache?.key === key) cache = null;
+  };
+  return resolve;
 }
 
 async function defaultLocalComputerUseCall(input: { tool: Parameters<NonNullable<MachineToolDeps['computerUseCall']>>[0]['tool']; arguments?: Record<string, unknown>; timeoutMs?: number; signal?: AbortSignal; resourceOwner?: SessionResourceOwnerIdentity; uiTreeBlocklist?: string[] }): Promise<ComputerUseToolResult> {
@@ -1548,6 +1575,147 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
 
         addMachineToGroup: (input) => changeGroupMembership(input, true),
         removeMachineFromGroup: (input) => changeGroupMembership(input, false),
+
+        async uiTreeBlocklistGet({ signal } = {}): Promise<UiTreeBlocklistGetToolResult> {
+          const creds = await load();
+          if (!creds) return { ok: false, reason: MCP_ERROR_REASONS.FEATURE_DISABLED, error: 'daemon is not bound to a server' };
+          const fetchImpl = overrides.fetch ?? globalThis.fetch;
+          const controller = new AbortController();
+          const onParentAbort = () => controller.abort();
+          signal?.addEventListener('abort', onParentAbort, { once: true });
+          const timer = setTimeout(() => controller.abort(), UI_TREE_BLOCKLIST_FETCH_TIMEOUT_MS);
+          try {
+            const base = creds.serverUrl.replace(/\/+$/u, '');
+            const res = await fetchImpl(`${base}${COMPUTER_USE_UI_TREE_BLOCKLIST_API_PATH}`, {
+              method: 'GET',
+              headers: daemonServerAuthHeaders(creds),
+              signal: controller.signal,
+            });
+            const data = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+            if (!res.ok) {
+              const denial = res.headers.get(AUTHORITY_DENIAL_HEADER) === TURN_AUTHORITY_INVALIDATED_REASON;
+              const reason = denial
+                ? MCP_ERROR_REASONS.IDENTITY_REJECTED
+                : res.status === 401 || res.status === 403
+                  ? MCP_ERROR_REASONS.SCOPE_FORBIDDEN
+                  : MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE;
+              const errMsg = typeof data?.message === 'string'
+                ? data.message
+                : typeof data?.error === 'string'
+                  ? data.error
+                  : `HTTP ${res.status}`;
+              return { ok: false, reason, error: errMsg };
+            }
+            const apps = parseStoredUiTreeBlocklistPref(data);
+            resolveUiTreeBlocklist.set(uiTreeBlocklistCacheKey(creds), apps);
+            const defaults = Array.isArray(data?.defaults) && data.defaults.every((item) => typeof item === 'string')
+              ? [...(data.defaults as string[])]
+              : [...DEFAULT_UI_TREE_BLOCKLIST_APPS];
+            return { ok: true, apps, defaults };
+          } catch (err) {
+            return {
+              ok: false,
+              reason: MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE,
+              error: err instanceof Error ? err.message : 'failed to fetch UI-tree blocklist',
+            };
+          } finally {
+            clearTimeout(timer);
+            signal?.removeEventListener('abort', onParentAbort);
+          }
+        },
+
+        async uiTreeBlocklistSet({ action, apps, signal }: {
+          action: UiTreeBlocklistAction;
+          apps?: string[];
+          signal?: AbortSignal;
+        }): Promise<UiTreeBlocklistSetToolResult> {
+          const participantTurn = await (async () => {
+            if (!overrides.participantTurnRequired) return false;
+            try {
+              return (await overrides.participantTurnRequired()) === true;
+            } catch {
+              return true;
+            }
+          })();
+          if (participantTurn) {
+            return {
+              ok: false,
+              reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN,
+              error: 'UI-tree blocklist is owner-scoped and forbidden during participant turns',
+            };
+          }
+          const creds = await load();
+          if (!creds) return { ok: false, reason: MCP_ERROR_REASONS.FEATURE_DISABLED, error: 'daemon is not bound to a server' };
+          const sharedMachineAuthority = await loadSharedMachineAuthority();
+          const isOwnerTurn = overrides.isOwnerTurnAuthority
+            ? await (async () => {
+                try {
+                  return (await overrides.isOwnerTurnAuthority!()) === true;
+                } catch {
+                  return false;
+                }
+              })()
+            : isOwnerMachineAuthorityToken(sharedMachineAuthority);
+          if (sharedMachineAuthority && !isOwnerTurn) {
+            return {
+              ok: false,
+              reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN,
+              error: 'UI-tree blocklist is owner-scoped and forbidden during participant turns',
+            };
+          }
+          const fetchImpl = overrides.fetch ?? globalThis.fetch;
+          const controller = new AbortController();
+          const onParentAbort = () => controller.abort();
+          signal?.addEventListener('abort', onParentAbort, { once: true });
+          const timer = setTimeout(() => controller.abort(), UI_TREE_BLOCKLIST_FETCH_TIMEOUT_MS);
+          try {
+            const base = creds.serverUrl.replace(/\/+$/u, '');
+            const res = await fetchImpl(`${base}${COMPUTER_USE_UI_TREE_BLOCKLIST_API_PATH}`, {
+              method: 'PUT',
+              headers: {
+                ...daemonServerAuthHeaders(creds),
+                ...(sharedMachineAuthority ? { [SHARED_MACHINE_AUTHORITY_HEADER]: sharedMachineAuthority } : {}),
+                'content-type': 'application/json',
+              },
+              body: JSON.stringify({ action, ...(apps !== undefined ? { apps } : {}) }),
+              signal: controller.signal,
+            });
+            const data = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+            if (!res.ok) {
+              const denial = res.headers.get(AUTHORITY_DENIAL_HEADER) === TURN_AUTHORITY_INVALIDATED_REASON;
+              const reason = denial
+                ? MCP_ERROR_REASONS.IDENTITY_REJECTED
+                : res.status === 400
+                  ? MCP_ERROR_REASONS.VALIDATION_FAILED
+                  : res.status === 401 || res.status === 403
+                    ? MCP_ERROR_REASONS.SCOPE_FORBIDDEN
+                    : MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE;
+              const errMsg = typeof data?.message === 'string'
+                ? data.message
+                : typeof data?.error === 'string'
+                  ? data.error
+                  : `HTTP ${res.status}`;
+              return { ok: false, reason, error: errMsg };
+            }
+            const nextApps = parseStoredUiTreeBlocklistPref(data);
+            resolveUiTreeBlocklist.set(uiTreeBlocklistCacheKey(creds), nextApps);
+            const added = Array.isArray(data?.added) ? data.added.filter((item): item is string => typeof item === 'string') : [];
+            const removed = Array.isArray(data?.removed) ? data.removed.filter((item): item is string => typeof item === 'string') : [];
+            const defaults = Array.isArray(data?.defaults) && data.defaults.every((item) => typeof item === 'string')
+              ? [...(data.defaults as string[])]
+              : [...DEFAULT_UI_TREE_BLOCKLIST_APPS];
+            return { ok: true, apps: nextApps, added, removed, defaults };
+          } catch (err) {
+            return {
+              ok: false,
+              reason: MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE,
+              error: err instanceof Error ? err.message : 'failed to update UI-tree blocklist',
+            };
+          } finally {
+            clearTimeout(timer);
+            signal?.removeEventListener('abort', onParentAbort);
+          }
+        },
       };
     })(),
   };

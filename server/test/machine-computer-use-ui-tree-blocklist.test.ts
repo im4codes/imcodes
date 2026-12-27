@@ -6,7 +6,12 @@ import {
   type ComputerUseFrame,
 } from '../../shared/computer-use.js';
 import { NODE_ROLE } from '../../shared/remote-exec.js';
+import {
+  SHARED_MACHINE_AUTHORITY_HEADER,
+  SHARED_MACHINE_AUTHORITY_TYPE,
+} from '../../shared/shared-machine-authority.js';
 import type { Database } from '../src/db/client.js';
+import { signJwt } from '../src/security/crypto.js';
 
 const {
   mockResolveAuth,
@@ -42,10 +47,14 @@ vi.mock('../src/security/machine-exec-audit.js', () => ({
 
 import { createMachineComputerUseRoutes } from '../src/routes/machine-computer-use.js';
 
-function makePrefsDb(prefs: Map<string, string>): Database {
-  return {
+function makePrefsDb(prefs: Map<string, string>, options?: { withTransaction?: boolean; locks?: string[] }): Database {
+  const db: Record<string, unknown> = {
     query: vi.fn(async () => []),
     queryOne: vi.fn(async (sql: string, params: unknown[]) => {
+      if (sql.includes('pg_advisory_xact_lock')) {
+        options?.locks?.push(String(params[0]));
+        return { ok: true };
+      }
       if (sql.includes('FROM user_preferences')) {
         const key = `${String(params[0])}:${String(params[1])}`;
         const val = prefs.get(key);
@@ -53,8 +62,18 @@ function makePrefsDb(prefs: Map<string, string>): Database {
       }
       return null;
     }),
-    execute: vi.fn(async () => ({ changes: 1 })),
-  } as unknown as Database;
+    execute: vi.fn(async (sql: string, params: unknown[]) => {
+      if (sql.includes('INSERT INTO user_preferences')) {
+        const key = `${String(params[0])}:${String(params[1])}`;
+        prefs.set(key, String(params[2]));
+      }
+      return { changes: 1 };
+    }),
+  };
+  if (options?.withTransaction) {
+    db.transaction = vi.fn(async (fn: (tx: Database) => Promise<unknown>) => fn(db as unknown as Database));
+  }
+  return db as unknown as Database;
 }
 
 function makeApp(db: Database, dispatched: ComputerUseFrame[]) {
@@ -99,21 +118,168 @@ describe('machine computer use UI-tree blocklist routes', () => {
     mockResolveAuth.mockResolvedValueOnce({ userId: 'u1', serverId: 's1', nodeRole: NODE_ROLE.FULL });
     const rDefault = await app.request('/ui-tree-blocklist');
     expect(rDefault.status).toBe(200);
-    expect(await rDefault.json()).toEqual({ apps: ['WeChat'] });
+    expect(await rDefault.json()).toEqual({ ok: true, apps: ['WeChat'], defaults: ['WeChat'] });
 
     // Custom list
     prefs.set(`u1:${COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY}`, JSON.stringify({ version: 1, apps: ['Telegram', 'Slack'] }));
     mockResolveAuth.mockResolvedValueOnce({ userId: 'u1' });
     const rCustom = await app.request('/ui-tree-blocklist');
     expect(rCustom.status).toBe(200);
-    expect(await rCustom.json()).toEqual({ apps: ['Telegram', 'Slack'] });
+    expect(await rCustom.json()).toEqual({ ok: true, apps: ['Telegram', 'Slack'], defaults: ['WeChat'] });
 
     // Explicit empty stays empty
     prefs.set(`u1:${COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY}`, JSON.stringify({ version: 1, apps: [] }));
     mockResolveAuth.mockResolvedValueOnce({ userId: 'u1', serverId: 's1', nodeRole: NODE_ROLE.FULL });
     const rEmpty = await app.request('/ui-tree-blocklist');
     expect(rEmpty.status).toBe(200);
-    expect(await rEmpty.json()).toEqual({ apps: [] });
+    expect(await rEmpty.json()).toEqual({ ok: true, apps: [], defaults: ['WeChat'] });
+  });
+
+  it('supports PUT /ui-tree-blocklist round-trip with advisory lock, validation, and participant denial', async () => {
+    const prefs = new Map<string, string>();
+    const locks: string[] = [];
+    const db = makePrefsDb(prefs, { withTransaction: true, locks });
+    const app = makeApp(db, []);
+
+    mockResolveAuth.mockResolvedValueOnce(null);
+    expect((await app.request('/ui-tree-blocklist', {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'reset' }),
+    })).status).toBe(401);
+
+    mockResolveAuth.mockResolvedValueOnce({ userId: 'u1', serverId: 'c1', nodeRole: NODE_ROLE.CONTROLLED });
+    expect((await app.request('/ui-tree-blocklist', {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'reset' }),
+    })).status).toBe(403);
+
+    // Invalid/forged shared-machine authority header -> 403 without mutating prefs
+    mockResolveAuth.mockResolvedValueOnce({ userId: 'u1', serverId: 's1', nodeRole: NODE_ROLE.FULL });
+    expect((await app.request('/ui-tree-blocklist', {
+      method: 'PUT',
+      headers: {
+        'content-type': 'application/json',
+        [SHARED_MACHINE_AUTHORITY_HEADER]: 'forged-token',
+      },
+      body: JSON.stringify({ action: 'replace', apps: [] }),
+    })).status).toBe(403);
+    expect(prefs.size).toBe(0);
+
+    // Signed participant authority token -> 403 without mutating prefs
+    const participantToken = signJwt(
+      {
+        type: SHARED_MACHINE_AUTHORITY_TYPE,
+        sub: 'guest_9',
+        sourceServerId: 's1',
+        sessionName: 'deck_proj_brain',
+        projectName: 'proj',
+        shareTarget: { kind: 'main', serverId: 's1', sessionName: 'deck_proj_brain' },
+        actionId: 'act-put-blocklist',
+        iat: Math.floor(Date.now() / 1000),
+      },
+      'test-signing-key',
+      300,
+    );
+    mockResolveAuth.mockResolvedValueOnce({ userId: 'u1', serverId: 's1', nodeRole: NODE_ROLE.FULL });
+    expect((await app.request('/ui-tree-blocklist', {
+      method: 'PUT',
+      headers: {
+        'content-type': 'application/json',
+        [SHARED_MACHINE_AUTHORITY_HEADER]: participantToken,
+      },
+      body: JSON.stringify({ action: 'replace', apps: [] }),
+    })).status).toBe(403);
+    expect(prefs.size).toBe(0);
+
+    // Owner FULL daemon adds Telegram & dedupes wechat.exe
+    mockResolveAuth.mockResolvedValue({ userId: 'u1', serverId: 's1', nodeRole: NODE_ROLE.FULL });
+    const rAdd = await app.request('/ui-tree-blocklist', {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'add', apps: ['Telegram', 'wechat.exe'] }),
+    });
+    expect(rAdd.status).toBe(200);
+    expect(await rAdd.json()).toEqual({
+      ok: true,
+      apps: ['WeChat', 'Telegram'],
+      added: ['Telegram'],
+      removed: [],
+      defaults: ['WeChat'],
+    });
+    expect(locks.length).toBe(1);
+
+    // Removing WeChat via zh alias removes WeChat
+    const rRemoveZh = await app.request('/ui-tree-blocklist', {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'remove', apps: ['微信'] }),
+    });
+    expect(rRemoveZh.status).toBe(200);
+    expect(await rRemoveZh.json()).toEqual({
+      ok: true,
+      apps: ['Telegram'],
+      added: [],
+      removed: ['WeChat'],
+      defaults: ['WeChat'],
+    });
+
+    // Removing Telegram persists explicit empty { version: 1, apps: [] }
+    const rEmpty = await app.request('/ui-tree-blocklist', {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'remove', apps: ['Telegram.app'] }),
+    });
+    expect(rEmpty.status).toBe(200);
+    expect(await rEmpty.json()).toEqual({
+      ok: true,
+      apps: [],
+      added: [],
+      removed: ['Telegram'],
+      defaults: ['WeChat'],
+    });
+    expect(JSON.parse(prefs.get(`u1:${COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY}`)!)).toEqual({ version: 1, apps: [] });
+
+    // GET reflects empty list
+    const rGetEmpty = await app.request('/ui-tree-blocklist');
+    expect(await rGetEmpty.json()).toEqual({ ok: true, apps: [], defaults: ['WeChat'] });
+
+    // User JWT resets back to ['WeChat']
+    mockResolveAuth.mockResolvedValue({ userId: 'u1' });
+    const rReset = await app.request('/ui-tree-blocklist', {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'reset' }),
+    });
+    expect(rReset.status).toBe(200);
+    expect(await rReset.json()).toEqual({
+      ok: true,
+      apps: ['WeChat'],
+      added: ['WeChat'],
+      removed: [],
+      defaults: ['WeChat'],
+    });
+
+    // Invalid payloads return 400 and do not overwrite prefs
+    const snapshot = prefs.get(`u1:${COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY}`);
+    for (const badBody of [
+      { action: 'add' },
+      { action: 'add', apps: [] },
+      { action: 'add', apps: ['   '] },
+      { action: 'replace' },
+      { action: 'invalid' },
+      { action: 'reset', extra: true },
+      'not-an-object',
+    ]) {
+      const rBad = await app.request('/ui-tree-blocklist', {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(badBody),
+      });
+      expect(rBad.status).toBe(400);
+      expect(prefs.get(`u1:${COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY}`)).toBe(snapshot);
+    }
   });
 
   it('rejects caller-supplied uiTreeBlocklist in POST body with 400', async () => {

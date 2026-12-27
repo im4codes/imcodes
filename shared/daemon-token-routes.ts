@@ -100,6 +100,7 @@ export const DAEMON_TOKEN_ROUTES: readonly DaemonTokenRoute[] = [
   full('POST', '/api/machine/exec/stop'),
   full('POST', '/api/machine/computer-use'),
   full('GET', COMPUTER_USE_UI_TREE_BLOCKLIST_API_PATH),
+  full('PUT', COMPUTER_USE_UI_TREE_BLOCKLIST_API_PATH),
   full('POST', PORT_FORWARD_API_PATH),
   full('GET', PORT_FORWARD_API_PATH),
   full('DELETE', PORT_FORWARD_API_PATH),

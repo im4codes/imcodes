@@ -111,11 +111,10 @@ describe('memory MCP bootstrap catalog', () => {
     expect(brief?.description).toContain('verified Proven files/logs, step-by-step Plan');
     expect(brief?.description).toContain('"- [ ][ ]"');
     expect(brief?.description).toContain('required when audited');
-    // Measured after combining quick-collab @agent tools (quick_collab_list/add/remove/send)
-    // and on-demand session_rename/session_create: 84,868 bytes raw / 73,132 bytes authored
-    // (dynamic bootstrap 29,869 <= 34,000 bytes).
-    expect(Buffer.byteLength(JSON.stringify(catalog.static_full))).toBeLessThanOrEqual(85_500);
-    expect(Buffer.byteLength(JSON.stringify(projectAuthoredMcpToolSurface(catalog.static_full).authored))).toBeLessThanOrEqual(74_000);
+    // Measured after adding ui_tree_blocklist_get/set to file-transfer-computer-use:
+    // 86,260 bytes raw / 74,236 bytes authored (dynamic bootstrap 29,869 <= 34,000 bytes).
+    expect(Buffer.byteLength(JSON.stringify(catalog.static_full))).toBeLessThanOrEqual(86_500);
+    expect(Buffer.byteLength(JSON.stringify(projectAuthoredMcpToolSurface(catalog.static_full).authored))).toBeLessThanOrEqual(74_500);
     const cronCreateSelfCatalog = catalog.static_full.find((entry) => entry.name === MEMORY_MCP_TOOL_NAMES.CRON_CREATE_SELF) as {
       description?: string;
       inputSchema?: { properties?: { preCheck?: { description?: string; properties?: Record<string, { description?: string }> } } };

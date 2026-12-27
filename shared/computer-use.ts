@@ -23,6 +23,24 @@ export const CONTROLLED_NODE_UI_TREE_BLOCKLIST_CAPABILITY = 'computer_use.ui_tre
 export const DEFAULT_UI_TREE_BLOCKLIST_APPS = Object.freeze(['WeChat'] as const);
 export const UI_TREE_BLOCKLIST_MAX_APPS = 64;
 export const UI_TREE_BLOCKLIST_MAX_APP_LENGTH = 80;
+export const UI_TREE_BLOCKLIST_MCP_TOOLS = Object.freeze({
+  GET: 'ui_tree_blocklist_get',
+  SET: 'ui_tree_blocklist_set',
+} as const);
+export type UiTreeBlocklistMcpToolName = (typeof UI_TREE_BLOCKLIST_MCP_TOOLS)[keyof typeof UI_TREE_BLOCKLIST_MCP_TOOLS];
+export const UI_TREE_BLOCKLIST_ACTIONS = Object.freeze({
+  ADD: 'add',
+  REMOVE: 'remove',
+  REPLACE: 'replace',
+  RESET: 'reset',
+} as const);
+export const UI_TREE_BLOCKLIST_ACTION_LIST = Object.freeze([
+  UI_TREE_BLOCKLIST_ACTIONS.ADD,
+  UI_TREE_BLOCKLIST_ACTIONS.REMOVE,
+  UI_TREE_BLOCKLIST_ACTIONS.REPLACE,
+  UI_TREE_BLOCKLIST_ACTIONS.RESET,
+] as const);
+export type UiTreeBlocklistAction = (typeof UI_TREE_BLOCKLIST_ACTION_LIST)[number];
 export const UI_TREE_APP_BLOCKED_ERROR_PREFIX = 'ui_tree_app_blocked' as const;
 export const UI_TREE_BLOCKLIST_WECHAT_ALIASES = Object.freeze([
   'wechat',
@@ -91,6 +109,127 @@ export function serializeUiTreeBlocklistPref(apps: readonly string[]): UiTreeBlo
   };
 }
 
+export interface UiTreeBlocklistMutationInput {
+  action: UiTreeBlocklistAction;
+  apps?: readonly string[];
+}
+
+export type UiTreeBlocklistMutationResult =
+  | { ok: true; apps: string[]; added: string[]; removed: string[] }
+  | { ok: false; error: string };
+
+function validateUiTreeBlocklistInputApps(
+  apps: readonly string[],
+  options: { requireNonEmpty: boolean },
+): { ok: true; entries: Array<{ display: string; norm: string; isWechat: boolean }> } | { ok: false; error: string } {
+  if (!Array.isArray(apps)) {
+    return { ok: false, error: 'apps must be an array of app names' };
+  }
+  if (options.requireNonEmpty && apps.length === 0) {
+    return { ok: false, error: 'apps must be a non-empty array' };
+  }
+  const seen = new Set<string>();
+  const entries: Array<{ display: string; norm: string; isWechat: boolean }> = [];
+  for (const raw of apps) {
+    if (typeof raw !== 'string') {
+      return { ok: false, error: 'each app name must be a string' };
+    }
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      return { ok: false, error: 'app name must not be empty' };
+    }
+    if (trimmed.length > UI_TREE_BLOCKLIST_MAX_APP_LENGTH) {
+      return { ok: false, error: `app name must be at most ${UI_TREE_BLOCKLIST_MAX_APP_LENGTH} characters` };
+    }
+    const norm = normalizeUiTreeAppIdentifier(trimmed);
+    if (!norm) {
+      return { ok: false, error: 'app name must not be empty' };
+    }
+    if (seen.has(norm)) continue;
+    seen.add(norm);
+    entries.push({
+      display: trimmed,
+      norm,
+      isWechat: UI_TREE_BLOCKLIST_WECHAT_ALIAS_SET.has(norm),
+    });
+  }
+  if (options.requireNonEmpty && entries.length === 0) {
+    return { ok: false, error: 'apps must contain at least one valid app name' };
+  }
+  if (entries.length > UI_TREE_BLOCKLIST_MAX_APPS) {
+    return { ok: false, error: `UI-tree blocklist supports at most ${UI_TREE_BLOCKLIST_MAX_APPS} apps` };
+  }
+  return { ok: true, entries };
+}
+
+/**
+ * Pure mutation helper for UI-tree blocklist updates shared across server routes and MCP tools.
+ * Supports add, remove (with WeChat alias-group removal equivalence), replace, and reset.
+ */
+export function applyUiTreeBlocklistMutation(
+  currentApps: readonly string[],
+  mutation: UiTreeBlocklistMutationInput,
+): UiTreeBlocklistMutationResult {
+  const current = normalizeUiTreeBlocklistApps([...currentApps]);
+  const action = mutation?.action;
+  if (!(UI_TREE_BLOCKLIST_ACTION_LIST as readonly string[]).includes(action)) {
+    return { ok: false, error: `action must be one of ${UI_TREE_BLOCKLIST_ACTION_LIST.join(', ')}` };
+  }
+  if (action === UI_TREE_BLOCKLIST_ACTIONS.RESET) {
+    const next = [...DEFAULT_UI_TREE_BLOCKLIST_APPS];
+    const currentKeys = new Set(current.map((item) => normalizeUiTreeAppIdentifier(item)));
+    const nextKeys = new Set(next.map((item) => normalizeUiTreeAppIdentifier(item)));
+    const added = next.filter((item) => !currentKeys.has(normalizeUiTreeAppIdentifier(item)));
+    const removed = current.filter((item) => !nextKeys.has(normalizeUiTreeAppIdentifier(item)));
+    return { ok: true, apps: next, added, removed };
+  }
+  if (action === UI_TREE_BLOCKLIST_ACTIONS.ADD) {
+    const validated = validateUiTreeBlocklistInputApps(mutation.apps as readonly string[], { requireNonEmpty: true });
+    if (!validated.ok) return validated;
+    const next = [...current];
+    const existingKeys = new Set(current.map((item) => normalizeUiTreeAppIdentifier(item)));
+    const added: string[] = [];
+    for (const entry of validated.entries) {
+      if (existingKeys.has(entry.norm)) continue;
+      existingKeys.add(entry.norm);
+      next.push(entry.display);
+      added.push(entry.display);
+    }
+    if (next.length > UI_TREE_BLOCKLIST_MAX_APPS) {
+      return { ok: false, error: `UI-tree blocklist supports at most ${UI_TREE_BLOCKLIST_MAX_APPS} apps` };
+    }
+    return { ok: true, apps: next, added, removed: [] };
+  }
+  if (action === UI_TREE_BLOCKLIST_ACTIONS.REMOVE) {
+    const validated = validateUiTreeBlocklistInputApps(mutation.apps as readonly string[], { requireNonEmpty: true });
+    if (!validated.ok) return validated;
+    const removeNorms = new Set(validated.entries.map((entry) => entry.norm));
+    const removeWechat = validated.entries.some((entry) => entry.isWechat);
+    const next: string[] = [];
+    const removed: string[] = [];
+    for (const item of current) {
+      const norm = normalizeUiTreeAppIdentifier(item);
+      if (removeNorms.has(norm) || (removeWechat && UI_TREE_BLOCKLIST_WECHAT_ALIAS_SET.has(norm))) {
+        removed.push(item);
+      } else {
+        next.push(item);
+      }
+    }
+    return { ok: true, apps: next, added: [], removed };
+  }
+  if (mutation.apps === undefined) {
+    return { ok: false, error: 'apps is required for replace' };
+  }
+  const validated = validateUiTreeBlocklistInputApps(mutation.apps, { requireNonEmpty: false });
+  if (!validated.ok) return validated;
+  const next = validated.entries.map((entry) => entry.display);
+  const currentKeys = new Set(current.map((item) => normalizeUiTreeAppIdentifier(item)));
+  const nextKeys = new Set(validated.entries.map((entry) => entry.norm));
+  const added = next.filter((item) => !currentKeys.has(normalizeUiTreeAppIdentifier(item)));
+  const removed = current.filter((item) => !nextKeys.has(normalizeUiTreeAppIdentifier(item)));
+  return { ok: true, apps: next, added, removed };
+}
+
 /**
  * Return the matching blocklist display name when any candidate matches the blocklist.
  * Any WeChat alias in the blocklist matches all built-in WeChat aliases (3.x, 4.x, zh name, macOS bundle ID).
@@ -133,7 +272,7 @@ export function formatUiTreeAppBlockedError(app: string): string {
 
 export function formatUiTreeAppBlockedMessage(app: string): string {
   const safeApp = app.trim() || 'unknown';
-  return `${formatUiTreeAppBlockedError(safeApp)}: UI tree / accessibility scan is blocked for "${safeApp}". Do not retry accessibility_tree or get_app_state for this app; use screenshot or AIKVMbox instead.`;
+  return `${formatUiTreeAppBlockedError(safeApp)}: UI tree / accessibility scan is blocked for "${safeApp}". Do not retry accessibility_tree or get_app_state for this app; use screenshot or AIKVMbox instead. You can inspect or adjust the list via ${UI_TREE_BLOCKLIST_MCP_TOOLS.GET} / ${UI_TREE_BLOCKLIST_MCP_TOOLS.SET} (only modify when the user explicitly asks).`;
 }
 
 export function isUiTreeAppBlockedError(error: string | null | undefined): boolean {
@@ -1428,7 +1567,7 @@ export function computerUseDocs(topic: ComputerUseDocTopic): string {
         'action_batch and browser_batch are GUI_INPUT (execute-class) actions, not read-only; shell_session1 and nested batches are rejected inside action_batch, overall timeoutMs deadline cuts off slow steps, and server audit logs hash/redact all step text/value/script inputs without storing plaintext.',
         `Shell is intentionally split: exec_remote is session-0/SYSTEM; shell_session1 is active-user/session-1. Both are explicit typed methods with bounded JSON arguments/results. exec_remote accepts timeoutMs=${REMOTE_EXEC_MIN_TIMEOUT_MS}..${REMOTE_EXEC_MAX_TIMEOUT_MS} ms and rejects timeout; also put a shell-native timeout in command so the command self-limits.`,
         'If the UI state is ambiguous, call accessibility_tree or get_app_state again instead of guessing.',
-        `If a call returns ${UI_TREE_APP_BLOCKED_ERROR_PREFIX}:<app>, UI tree scanning is disabled for that app by the user's blocklist (WeChat by default). Do not retry accessibility_tree or get_app_state for it; use screenshot or AIKVMbox instead.`,
+        `If a call returns ${UI_TREE_APP_BLOCKED_ERROR_PREFIX}:<app>, UI tree scanning is disabled for that app by the user's blocklist (WeChat by default). Do not retry accessibility_tree or get_app_state for it; use screenshot or AIKVMbox instead. Inspect or update the list via ${UI_TREE_BLOCKLIST_MCP_TOOLS.GET} / ${UI_TREE_BLOCKLIST_MCP_TOOLS.SET} (modify only when the user explicitly asks).`,
         `${COMPUTER_USE_UNLOCK_SCREEN_TOOL} is EXECUTE-class and disabled unless the controlling host explicitly enables both CLI control and MCP auto-unlock. Plaintext unlock passwords are never accepted or transmitted; actually unlocking a locked screen triggers a critical owner push alert and audit entry.`,
       ].join('\n');
   }

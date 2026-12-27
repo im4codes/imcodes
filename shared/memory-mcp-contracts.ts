@@ -40,6 +40,8 @@ import {
   COMPUTER_USE_SHELL_SESSION1_MAX_TIMEOUT_MS,
   COMPUTER_USE_OUTCOMES,
   COMPUTER_USE_TOOLS,
+  UI_TREE_BLOCKLIST_ACTION_LIST,
+  UI_TREE_BLOCKLIST_MCP_TOOLS,
 } from './computer-use.js';
 import { FILE_TRANSFER_PATH_MAX_BYTES } from './transport/file-transfer.js';
 import {
@@ -207,6 +209,8 @@ export const MEMORY_MCP_TOOL_NAMES = {
   FETCH_FILE_FROM_MACHINE: 'fetch_file_from_machine',
   COMPUTER_USE_DOCS: 'computer_use_docs',
   COMPUTER_USE_CALL: 'computer_use_call',
+  UI_TREE_BLOCKLIST_GET: UI_TREE_BLOCKLIST_MCP_TOOLS.GET,
+  UI_TREE_BLOCKLIST_SET: UI_TREE_BLOCKLIST_MCP_TOOLS.SET,
   CLOUD_DOCS: 'cloud_docs',
   PORT_FORWARD_OPEN: 'port_forward_open',
   PORT_FORWARD_LIST: 'port_forward_list',
@@ -311,6 +315,8 @@ export const MEMORY_MCP_TOOL_NAME_LIST = [
   MEMORY_MCP_TOOL_NAMES.FETCH_FILE_FROM_MACHINE,
   MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_DOCS,
   MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_CALL,
+  MEMORY_MCP_TOOL_NAMES.UI_TREE_BLOCKLIST_GET,
+  MEMORY_MCP_TOOL_NAMES.UI_TREE_BLOCKLIST_SET,
   MEMORY_MCP_TOOL_NAMES.CLOUD_DOCS,
   MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_OPEN,
   MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_LIST,
@@ -388,6 +394,8 @@ export const FULL_ONLY_MCP_TOOLS: ReadonlySet<MemoryMcpToolName> = new Set([
   MEMORY_MCP_TOOL_NAMES.FETCH_FILE_FROM_MACHINE,
   MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_DOCS,
   MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_CALL,
+  MEMORY_MCP_TOOL_NAMES.UI_TREE_BLOCKLIST_GET,
+  MEMORY_MCP_TOOL_NAMES.UI_TREE_BLOCKLIST_SET,
   MEMORY_MCP_TOOL_NAMES.CLOUD_DOCS,
   MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_OPEN,
   MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_LIST,
@@ -1771,6 +1779,31 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
       summary: { type: 'object' },
       results: { type: 'array', items: { type: 'object' } },
     }, ['status']),
+  },
+  [MEMORY_MCP_TOOL_NAMES.UI_TREE_BLOCKLIST_GET]: {
+    name: MEMORY_MCP_TOOL_NAMES.UI_TREE_BLOCKLIST_GET,
+    description: 'Read UI-tree blocklist apps.',
+    inputSchema: objectSchema({}),
+    outputSchema: objectSchema({
+      status: { type: 'string', enum: ['ok'] },
+      apps: { type: 'array', items: { type: 'string' } },
+      defaults: { type: 'array', items: { type: 'string' } },
+    }, ['status', 'apps', 'defaults']),
+  },
+  [MEMORY_MCP_TOOL_NAMES.UI_TREE_BLOCKLIST_SET]: {
+    name: MEMORY_MCP_TOOL_NAMES.UI_TREE_BLOCKLIST_SET,
+    description: 'Update UI-tree blocklist (owner only).',
+    inputSchema: objectSchema({
+      action: { type: 'string', enum: [...UI_TREE_BLOCKLIST_ACTION_LIST] },
+      apps: { type: 'array', items: { type: 'string' } },
+    }, ['action']),
+    outputSchema: objectSchema({
+      status: { type: 'string', enum: ['ok'] },
+      apps: { type: 'array', items: { type: 'string' } },
+      added: { type: 'array', items: { type: 'string' } },
+      removed: { type: 'array', items: { type: 'string' } },
+      defaults: { type: 'array', items: { type: 'string' } },
+    }, ['status', 'apps', 'added', 'removed', 'defaults']),
   },
   [MEMORY_MCP_TOOL_NAMES.CLOUD_DOCS]: {
     name: MEMORY_MCP_TOOL_NAMES.CLOUD_DOCS,

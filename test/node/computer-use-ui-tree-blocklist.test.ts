@@ -5,6 +5,7 @@ import {
 } from '../../shared/computer-use.js';
 import {
   UI_TREE_BLOCKLIST_CACHE_TTL_MS,
+  createDaemonMachineToolDeps,
   createUiTreeBlocklistResolver,
 } from '../../src/daemon/machine-mcp-deps.js';
 import {
@@ -456,5 +457,155 @@ describe('daemon UI-tree blocklist resolver & runner interception', () => {
       if (prevExe === undefined) delete process.env.IMCODES_COMPUTER_USE_EXE;
       else process.env.IMCODES_COMPUTER_USE_EXE = prevExe;
     }
+  });
+
+  it('refreshes local blocklist cache immediately after uiTreeBlocklistSet and blocks participant turns', async () => {
+    const ocuCalls: string[] = [];
+    setOcuMcpCallHookForTest(async (tool) => {
+      ocuCalls.push(tool);
+      return { content: [{ type: 'text', text: 'App: ok' }] };
+    });
+
+    let stored = ['WeChat'];
+    const fetchMock = vi.fn<typeof globalThis.fetch>(async (input, init) => {
+      const method = init?.method ?? 'GET';
+      expect(String(input)).toBe(`https://example.test${COMPUTER_USE_UI_TREE_BLOCKLIST_API_PATH}`);
+      if (method === 'GET') {
+        return new Response(JSON.stringify({ ok: true, apps: stored, defaults: ['WeChat'] }), { status: 200 });
+      }
+      const body = JSON.parse(String(init?.body)) as { action: string; apps?: string[] };
+      if (body.action === 'add') {
+        const added = (body.apps ?? []).filter((a) => !stored.includes(a));
+        stored = [...stored, ...added];
+        return new Response(JSON.stringify({ ok: true, apps: stored, added, removed: [], defaults: ['WeChat'] }), { status: 200 });
+      }
+      stored = [];
+      return new Response(JSON.stringify({ ok: true, apps: stored, added: [], removed: ['WeChat'], defaults: ['WeChat'] }), { status: 200 });
+    });
+
+    const deps = createDaemonMachineToolDeps({
+      loadCredential: async () => ({ serverUrl: 'https://example.test', serverId: 'srv-1', token: 'tok-1' }),
+      fetch: fetchMock,
+    });
+
+    // Initial local read populates cache with ['WeChat'] -> Slack allowed
+    const before = await deps.computerUseCall!({
+      machine: 'local',
+      tool: COMPUTER_USE_ACCESSIBILITY_TREE_TOOL,
+      arguments: { app: 'Slack' },
+    });
+    expect(before.outcome).toBe('completed');
+    expect(ocuCalls).toHaveLength(1);
+
+    // Add Slack via uiTreeBlocklistSet -> immediately blocked on next local call (no TTL wait!)
+    const addRes = await deps.uiTreeBlocklistSet!({ action: 'add', apps: ['Slack'] });
+    expect(addRes).toEqual({ ok: true, apps: ['WeChat', 'Slack'], added: ['Slack'], removed: [], defaults: ['WeChat'] });
+    const afterAdd = await deps.computerUseCall!({
+      machine: 'local',
+      tool: COMPUTER_USE_ACCESSIBILITY_TREE_TOOL,
+      arguments: { app: 'Slack' },
+    });
+    expect(afterAdd.outcome).toBe('tool_error');
+    if (afterAdd.outcome === 'tool_error') {
+      expect(afterAdd.result.error).toBe('ui_tree_app_blocked:Slack');
+    }
+    expect(ocuCalls).toHaveLength(1);
+
+    // Remove via alias immediately unblocks WeChat locally
+    const rmRes = await deps.uiTreeBlocklistSet!({ action: 'remove', apps: ['WeChat.exe'] });
+    expect(rmRes.ok).toBe(true);
+    const afterRm = await deps.computerUseCall!({
+      machine: 'local',
+      tool: COMPUTER_USE_ACCESSIBILITY_TREE_TOOL,
+      arguments: { app: 'WeChat' },
+    });
+    expect(afterRm.outcome).toBe('completed');
+    expect(ocuCalls).toHaveLength(2);
+
+    // GET fetches fresh server state
+    stored = ['DingTalk'];
+    const getRes = await deps.uiTreeBlocklistGet!();
+    expect(getRes).toEqual({ ok: true, apps: ['DingTalk'], defaults: ['WeChat'] });
+
+    // Participant turn and non-owner authority are blocked before HTTP
+    const callsBefore = fetchMock.mock.calls.length;
+    const participantDeps = createDaemonMachineToolDeps({
+      loadCredential: async () => ({ serverUrl: 'https://example.test', serverId: 'srv-1', token: 'tok-1' }),
+      fetch: fetchMock,
+      participantTurnRequired: async () => true,
+    });
+    const deniedParticipant = await participantDeps.uiTreeBlocklistSet!({ action: 'replace', apps: [] });
+    expect(deniedParticipant).toMatchObject({ ok: false, reason: 'scope_forbidden' });
+
+    const throwingDeps = createDaemonMachineToolDeps({
+      loadCredential: async () => ({ serverUrl: 'https://example.test', serverId: 'srv-1', token: 'tok-1' }),
+      fetch: fetchMock,
+      participantTurnRequired: async () => { throw new Error('boom'); },
+    });
+    const deniedThrow = await throwingDeps.uiTreeBlocklistSet!({ action: 'reset' });
+    expect(deniedThrow).toMatchObject({ ok: false, reason: 'scope_forbidden' });
+
+    const nonOwnerDeps = createDaemonMachineToolDeps({
+      loadCredential: async () => ({ serverUrl: 'https://example.test', serverId: 'srv-1', token: 'tok-1' }),
+      fetch: fetchMock,
+      loadSharedMachineAuthority: async () => 'non-owner-token',
+    });
+    const deniedNonOwner = await nonOwnerDeps.uiTreeBlocklistSet!({ action: 'reset' });
+    expect(deniedNonOwner).toMatchObject({ ok: false, reason: 'scope_forbidden' });
+    expect(fetchMock.mock.calls.length).toBe(callsBefore);
+  });
+
+  it('registers ui_tree_blocklist_get/set in memory MCP tools with validation and participant-turn refusal', async () => {
+    const registered = new Map<string, { inputSchema: { safeParse: (v: unknown) => { success: boolean } }; handler: (args: unknown, extra: unknown) => Promise<unknown> }>();
+    const fakeServer = {
+      registerTool: (name: string, meta: { inputSchema: { safeParse: (v: unknown) => { success: boolean } } }, handler: (args: unknown, extra: unknown) => Promise<unknown>) => {
+        registered.set(name, { inputSchema: meta.inputSchema, handler });
+        return {};
+      },
+    } as unknown as McpServer;
+
+    const getSpy = vi.fn(async () => ({ ok: true as const, apps: ['WeChat'], defaults: ['WeChat'] }));
+    const setSpy = vi.fn(async () => ({ ok: true as const, apps: [], added: [], removed: ['WeChat'], defaults: ['WeChat'] }));
+    let isParticipant = false;
+    registerMemoryMcpTools(
+      fakeServer,
+      { sessionName: 'deck_test_brain', projectName: 'test' } as never,
+      {
+        participantTurnRequired: async () => isParticipant,
+        machineDeps: {
+          uiTreeBlocklistGet: getSpy,
+          uiTreeBlocklistSet: setSpy,
+        } as never,
+      } as never,
+    );
+
+    const getTool = registered.get(MEMORY_MCP_TOOL_NAMES.UI_TREE_BLOCKLIST_GET)!;
+    const setTool = registered.get(MEMORY_MCP_TOOL_NAMES.UI_TREE_BLOCKLIST_SET)!;
+    const extra = { sendNotification: async () => undefined };
+
+    expect(getTool).toBeTruthy();
+    expect(setTool).toBeTruthy();
+    expect(getTool.inputSchema.safeParse({}).success).toBe(true);
+    expect(getTool.inputSchema.safeParse({ extra: 1 }).success).toBe(false);
+    expect(await getTool.handler({}, extra)).toMatchObject({
+      structuredContent: { status: 'ok', apps: ['WeChat'], defaults: ['WeChat'] },
+    });
+
+    expect(await setTool.handler({ action: 'remove', apps: ['WeChat.exe'] }, extra)).toMatchObject({
+      structuredContent: { status: 'ok', apps: [], added: [], removed: ['WeChat'], defaults: ['WeChat'] },
+    });
+    expect(setSpy).toHaveBeenCalledTimes(1);
+
+    // Validation errors fail without calling deps
+    expect(JSON.stringify(await setTool.handler({ action: 'add', apps: [] }, extra))).toContain('validation_failed');
+    expect(JSON.stringify(await setTool.handler({ action: 'replace' }, extra))).toContain('validation_failed');
+    expect(JSON.stringify(await setTool.handler({ action: 'bogus' }, extra))).toContain('validation_failed');
+    expect(setSpy).toHaveBeenCalledTimes(1);
+
+    // Participant turn refused before calling deps
+    isParticipant = true;
+    const denied = await setTool.handler({ action: 'reset' }, extra);
+    expect(JSON.stringify(denied)).toContain('scope_forbidden');
+    expect(setSpy).toHaveBeenCalledTimes(1);
   });
 });

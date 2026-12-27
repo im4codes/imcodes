@@ -3,6 +3,7 @@ import { randomBytes } from 'node:crypto';
 import type { Env } from '../env.js';
 import type { Database } from '../db/client.js';
 import { resolveAuth } from '../security/authorization.js';
+import { daemonScopeFailure, resolveDaemonCallerAuthority } from '../security/daemon-scope.js';
 import { WsBridge } from '../ws/bridge.js';
 import { daemonPodRebalancer } from '../ws/daemon-pod-rebalance.js';
 import { registerPendingComputerUse, cancelPendingComputerUse } from '../ws/computer-use-registry.js';
@@ -15,6 +16,9 @@ import {
   COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY,
   COMPUTER_USE_UNLOCK_SCREEN_TOOL,
   CONTROLLED_NODE_UI_TREE_BLOCKLIST_CAPABILITY,
+  DEFAULT_UI_TREE_BLOCKLIST_APPS,
+  UI_TREE_BLOCKLIST_ACTION_LIST,
+  applyUiTreeBlocklistMutation,
   computerUseDefaultTimeoutMs,
   computerUseMaxTimeoutMs,
   encodeComputerUseHttpEnvelope,
@@ -24,6 +28,7 @@ import {
   matchBlockedUiTreeApp,
   parseStoredUiTreeBlocklistPref,
   parseUnlockScreenResult,
+  serializeUiTreeBlocklistPref,
   utf8ByteLength,
   validateComputerUseFrame,
   validateComputerUseResultFrame,
@@ -31,9 +36,10 @@ import {
   type ComputerUseHttpEnvelope,
   type ComputerUseOutcome,
   type ComputerUseResult,
+  type UiTreeBlocklistAction,
 } from '../../../shared/computer-use.js';
 import { isSessionResourceOwnerIdentity } from '../../../shared/session-resource-lifecycle.js';
-import { getUserPref } from '../db/queries.js';
+import { getUserPref, setUserPref } from '../db/queries.js';
 import { CONTROLLED_NODE_AUTO_UNLOCK_CAPABILITY } from '../../../shared/controlled-node-auto-unlock.js';
 import { validateControlledNodeCapabilities } from '../../../shared/controlled-node-capabilities.js';
 import { DAEMON_MSG } from '../../../shared/daemon-events.js';
@@ -229,14 +235,81 @@ function downgradeLegacyBlockedReturnState(
 }
 
 export function createMachineComputerUseRoutes(dispatcher?: ComputerUseDispatcher) {
-  const routes = new Hono<{ Bindings: Env }>();
+  const routes = new Hono<{ Bindings: Env; Variables: { userId?: string; authServerId?: string } }>();
 
   routes.get('/ui-tree-blocklist', async (c) => {
     const auth = await resolveAuth(c);
     if (!auth) return c.json({ error: COMPUTER_USE_HTTP_REASON.SCOPED_AUTH }, 401);
     if (auth.nodeRole === NODE_ROLE.CONTROLLED) return c.json({ error: COMPUTER_USE_HTTP_REASON.SCOPED_AUTH }, 403);
     const raw = await getUserPref(c.env.DB, auth.userId, COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY);
-    return c.json({ apps: parseStoredUiTreeBlocklistPref(raw) });
+    return c.json({
+      ok: true,
+      apps: parseStoredUiTreeBlocklistPref(raw),
+      defaults: [...DEFAULT_UI_TREE_BLOCKLIST_APPS],
+    });
+  });
+
+  routes.put('/ui-tree-blocklist', async (c) => {
+    const auth = await resolveAuth(c);
+    if (!auth) return c.json({ error: COMPUTER_USE_HTTP_REASON.SCOPED_AUTH }, 401);
+    if (auth.nodeRole === NODE_ROLE.CONTROLLED) return c.json({ error: COMPUTER_USE_HTTP_REASON.SCOPED_AUTH }, 403);
+    if (auth.serverId) {
+      c.set('userId', auth.userId);
+      c.set('authServerId', auth.serverId);
+      const caller = await resolveDaemonCallerAuthority(c, { denyParticipant: true });
+      if (!caller.ok) return daemonScopeFailure(c, caller);
+    }
+    const body = (await c.req.json().catch(() => null)) as unknown;
+    if (!isPlainRecord(body)) {
+      return c.json({ error: COMPUTER_USE_HTTP_REASON.INVALID_REQUEST, message: 'request body must be a JSON object' }, 400);
+    }
+    for (const key of Object.keys(body)) {
+      if (key !== 'action' && key !== 'apps') {
+        return c.json({ error: COMPUTER_USE_HTTP_REASON.INVALID_REQUEST, message: `unknown argument: ${key}` }, 400);
+      }
+    }
+    const action = body.action;
+    if (typeof action !== 'string' || !(UI_TREE_BLOCKLIST_ACTION_LIST as readonly string[]).includes(action)) {
+      return c.json({
+        error: COMPUTER_USE_HTTP_REASON.INVALID_REQUEST,
+        message: `action must be one of ${UI_TREE_BLOCKLIST_ACTION_LIST.join(', ')}`,
+      }, 400);
+    }
+    const mutationApps = body.apps;
+    if (mutationApps !== undefined && !Array.isArray(mutationApps)) {
+      return c.json({ error: COMPUTER_USE_HTTP_REASON.INVALID_REQUEST, message: 'apps must be an array of app names' }, 400);
+    }
+    const applyWithDb = async (tx: Database) => {
+      const raw = await getUserPref(tx, auth.userId, COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY);
+      const current = parseStoredUiTreeBlocklistPref(raw);
+      const mutated = applyUiTreeBlocklistMutation(current, {
+        action: action as UiTreeBlocklistAction,
+        ...(mutationApps !== undefined ? { apps: mutationApps as readonly string[] } : {}),
+      });
+      if (!mutated.ok) return mutated;
+      const serialized = JSON.stringify(serializeUiTreeBlocklistPref(mutated.apps));
+      await setUserPref(tx, auth.userId, COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY, serialized);
+      return mutated;
+    };
+    const hasTx = typeof (c.env.DB as { transaction?: unknown }).transaction === 'function';
+    const result = hasTx
+      ? await c.env.DB.transaction(async (tx) => {
+          await tx.queryOne('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [
+            JSON.stringify([auth.userId, COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY]),
+          ]);
+          return applyWithDb(tx);
+        })
+      : await applyWithDb(c.env.DB);
+    if (!result.ok) {
+      return c.json({ error: COMPUTER_USE_HTTP_REASON.INVALID_REQUEST, message: result.error }, 400);
+    }
+    return c.json({
+      ok: true,
+      apps: result.apps,
+      added: result.added,
+      removed: result.removed,
+      defaults: [...DEFAULT_UI_TREE_BLOCKLIST_APPS],
+    });
   });
 
   routes.post('/', async (c) => {

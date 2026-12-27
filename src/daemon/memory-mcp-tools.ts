@@ -190,6 +190,8 @@ import {
   COMPUTER_USE_MAX_IMAGE_BASE64_BYTES,
   COMPUTER_USE_MAX_ERROR_BYTES,
   COMPUTER_USE_IMAGE_MIME_TYPES,
+  UI_TREE_BLOCKLIST_ACTION_LIST,
+  applyUiTreeBlocklistMutation,
   computerUseDocs,
   computerUseMaxTimeoutMs,
   isUiTreeBatchPreflightCandidate,
@@ -198,6 +200,7 @@ import {
   type ComputerUseToolName,
   type ComputerUseOutcome,
   type ComputerUseResult,
+  type UiTreeBlocklistAction,
 } from '../../shared/computer-use.js';
 import { FILE_TRANSFER_LIMITS, FILE_TRANSFER_PATH_MAX_BYTES } from '../../shared/transport/file-transfer.js';
 import { MACHINE_FILE_TRANSFER_TRANSPORT, type MachineFileTransferTransport } from '../../shared/machine-direct-file-transfer.js';
@@ -787,6 +790,14 @@ export type MachineGroupMembershipToolResult =
   | { ok: true; machine: string; serverId: string; teamId: string; groupName?: string; member: boolean }
   | { ok: false; reason: MCPErrorReason; error?: string };
 
+export type UiTreeBlocklistGetToolResult =
+  | { ok: true; apps: string[]; defaults: string[] }
+  | { ok: false; reason: MCPErrorReason; error?: string };
+
+export type UiTreeBlocklistSetToolResult =
+  | { ok: true; apps: string[]; added: string[]; removed: string[]; defaults: string[] }
+  | { ok: false; reason: MCPErrorReason; error?: string };
+
 export interface MachineToolDeps {
   listMachines: (input: { includeOffline?: boolean; signal?: AbortSignal }) => Promise<MachineSummaryForTool[]> | MachineSummaryForTool[];
   execRemote: (input: {
@@ -888,6 +899,14 @@ export interface MachineToolDeps {
     groupName?: string;
     signal?: AbortSignal;
   }) => Promise<MachineGroupMembershipToolResult> | MachineGroupMembershipToolResult;
+  uiTreeBlocklistGet?: (input?: {
+    signal?: AbortSignal;
+  }) => Promise<UiTreeBlocklistGetToolResult> | UiTreeBlocklistGetToolResult;
+  uiTreeBlocklistSet?: (input: {
+    action: UiTreeBlocklistAction;
+    apps?: string[];
+    signal?: AbortSignal;
+  }) => Promise<UiTreeBlocklistSetToolResult> | UiTreeBlocklistSetToolResult;
 }
 
 export interface MachineListToolSuccess extends Record<string, unknown> {
@@ -7784,6 +7803,68 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       }
       return { status: 'ok', topic: topicRaw, text: computerUseDocs(topicRaw as ComputerUseDocTopic) };
     },
+    [MEMORY_MCP_TOOL_NAMES.UI_TREE_BLOCKLIST_GET]: async (input, context) => {
+      if (!deps.machineDeps?.uiTreeBlocklistGet) {
+        return error(MCP_ERROR_REASONS.FEATURE_DISABLED, 'UI-tree blocklist is not available on this node');
+      }
+      if (input !== undefined && (typeof input !== 'object' || input === null || Array.isArray(input))) {
+        return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'arguments must be an object');
+      }
+      const extraKeys = input ? Object.keys(input as Record<string, unknown>) : [];
+      if (extraKeys.length > 0) {
+        return error(MCP_ERROR_REASONS.VALIDATION_FAILED, `unknown argument: ${extraKeys[0]}`);
+      }
+      const result = await deps.machineDeps.uiTreeBlocklistGet({
+        ...(context?.signal ? { signal: context.signal } : {}),
+      });
+      if (!result.ok) return error(result.reason, result.error);
+      return { status: 'ok', apps: result.apps, defaults: result.defaults };
+    },
+    [MEMORY_MCP_TOOL_NAMES.UI_TREE_BLOCKLIST_SET]: async (input, context) => {
+      if (await participantViewRequired()) {
+        return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'UI-tree blocklist is owner-scoped and forbidden during participant turns');
+      }
+      if (!deps.machineDeps?.uiTreeBlocklistSet) {
+        return error(MCP_ERROR_REASONS.FEATURE_DISABLED, 'UI-tree blocklist is not available on this node');
+      }
+      if (input === undefined || typeof input !== 'object' || input === null || Array.isArray(input)) {
+        return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'arguments must be an object');
+      }
+      const raw = input as Record<string, unknown>;
+      for (const key of Object.keys(raw)) {
+        if (key !== 'action' && key !== 'apps') {
+          return error(MCP_ERROR_REASONS.VALIDATION_FAILED, `unknown argument: ${key}`);
+        }
+      }
+      const actionRaw = stringArg(raw, 'action');
+      if (!actionRaw || !(UI_TREE_BLOCKLIST_ACTION_LIST as readonly string[]).includes(actionRaw)) {
+        return error(MCP_ERROR_REASONS.VALIDATION_FAILED, `action must be one of ${UI_TREE_BLOCKLIST_ACTION_LIST.join(', ')}`);
+      }
+      const action = actionRaw as UiTreeBlocklistAction;
+      if (raw.apps !== undefined && !Array.isArray(raw.apps)) {
+        return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'apps must be an array of app names');
+      }
+      const check = applyUiTreeBlocklistMutation([], {
+        action,
+        ...(raw.apps !== undefined ? { apps: raw.apps as readonly string[] } : {}),
+      });
+      if (!check.ok) {
+        return error(MCP_ERROR_REASONS.VALIDATION_FAILED, check.error);
+      }
+      const result = await deps.machineDeps.uiTreeBlocklistSet({
+        action,
+        ...(raw.apps !== undefined ? { apps: raw.apps as string[] } : {}),
+        ...(context?.signal ? { signal: context.signal } : {}),
+      });
+      if (!result.ok) return error(result.reason, result.error);
+      return {
+        status: 'ok',
+        apps: result.apps,
+        added: result.added,
+        removed: result.removed,
+        defaults: result.defaults,
+      };
+    },
     [MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_CALL]: async (input, context) => {
       if (!deps.machineDeps?.computerUseCall) return error(MCP_ERROR_REASONS.FEATURE_DISABLED, 'computer use control is not available on this node');
       const args = pickAllowedMcpArgs(input, ['machine', 'machines', 'tool', 'arguments', 'timeoutMs', 'maxConcurrency', 'continueOnError']);
@@ -9399,6 +9480,11 @@ const schemas = {
   [MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_DOCS]: z.strictObject({
     topic: z.enum(COMPUTER_USE_DOC_TOPICS),
   }),
+  [MEMORY_MCP_TOOL_NAMES.UI_TREE_BLOCKLIST_GET]: z.strictObject({}),
+  [MEMORY_MCP_TOOL_NAMES.UI_TREE_BLOCKLIST_SET]: z.strictObject({
+    action: z.enum(UI_TREE_BLOCKLIST_ACTION_LIST),
+    apps: z.array(z.string()).optional(),
+  }),
   [MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_CALL]: z.strictObject({
     machine: machineTargetRuntimeSchema.optional(),
     machines: z.array(machineTargetRuntimeSchema).min(1).max(COMPUTER_USE_MULTI_MACHINE_MAX_TARGETS).optional(),
@@ -9647,6 +9733,18 @@ const machineToolOutputSchemas: Partial<Record<MemoryMcpToolName, z.ZodTypeAny>>
     status: z.literal('ok'),
     topic: z.enum(COMPUTER_USE_DOC_TOPICS),
     text: z.string(),
+  }),
+  [MEMORY_MCP_TOOL_NAMES.UI_TREE_BLOCKLIST_GET]: z.strictObject({
+    status: z.literal('ok'),
+    apps: z.array(z.string()),
+    defaults: z.array(z.string()),
+  }),
+  [MEMORY_MCP_TOOL_NAMES.UI_TREE_BLOCKLIST_SET]: z.strictObject({
+    status: z.literal('ok'),
+    apps: z.array(z.string()),
+    added: z.array(z.string()),
+    removed: z.array(z.string()),
+    defaults: z.array(z.string()),
   }),
   [MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_CALL]: z.strictObject({
     status: z.literal('ok'),

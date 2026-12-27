@@ -151,6 +151,8 @@ describe('memory MCP shared contracts', () => {
       'fetch_file_from_machine',
       'computer_use_docs',
       'computer_use_call',
+      'ui_tree_blocklist_get',
+      'ui_tree_blocklist_set',
       'cloud_docs',
       'port_forward_open',
       'port_forward_list',

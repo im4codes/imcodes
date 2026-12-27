@@ -5,8 +5,11 @@ import {
   CONTROLLED_NODE_UI_TREE_BLOCKLIST_CAPABILITY,
   DEFAULT_UI_TREE_BLOCKLIST_APPS,
   UI_TREE_APP_BLOCKED_ERROR_PREFIX,
+  UI_TREE_BLOCKLIST_ACTIONS,
   UI_TREE_BLOCKLIST_MAX_APP_LENGTH,
   UI_TREE_BLOCKLIST_MAX_APPS,
+  UI_TREE_BLOCKLIST_MCP_TOOLS,
+  applyUiTreeBlocklistMutation,
   computerUseDocs,
   formatUiTreeAppBlockedError,
   formatUiTreeAppBlockedMessage,
@@ -135,6 +138,84 @@ describe('shared UI-tree app blocklist contract', () => {
       value: [CONTROLLED_NODE_UI_TREE_BLOCKLIST_CAPABILITY],
     });
     expect(matchDaemonTokenRoute('GET', COMPUTER_USE_UI_TREE_BLOCKLIST_API_PATH, NODE_ROLE.FULL)).toBeTruthy();
+    expect(matchDaemonTokenRoute('PUT', COMPUTER_USE_UI_TREE_BLOCKLIST_API_PATH, NODE_ROLE.FULL)).toBeTruthy();
     expect(matchDaemonTokenRoute('GET', COMPUTER_USE_UI_TREE_BLOCKLIST_API_PATH, NODE_ROLE.CONTROLLED)).toBeUndefined();
+    expect(matchDaemonTokenRoute('PUT', COMPUTER_USE_UI_TREE_BLOCKLIST_API_PATH, NODE_ROLE.CONTROLLED)).toBeUndefined();
+    expect(formatUiTreeAppBlockedMessage('WeChat')).toContain(UI_TREE_BLOCKLIST_MCP_TOOLS.GET);
+    expect(formatUiTreeAppBlockedMessage('WeChat')).toContain(UI_TREE_BLOCKLIST_MCP_TOOLS.SET);
+    expect(computerUseDocs('safety')).toContain(UI_TREE_BLOCKLIST_MCP_TOOLS.SET);
+  });
+
+  it('applies add/remove/replace/reset mutations with dedup, WeChat alias removal, and validation', () => {
+    // add: dedupes case/.exe/.app and preserves existing order
+    expect(applyUiTreeBlocklistMutation(['WeChat'], {
+      action: UI_TREE_BLOCKLIST_ACTIONS.ADD,
+      apps: ['wechat.exe', 'Slack', 'SLACK.app', 'Telegram'],
+    })).toEqual({
+      ok: true,
+      apps: ['WeChat', 'Slack', 'Telegram'],
+      added: ['Slack', 'Telegram'],
+      removed: [],
+    });
+
+    // remove: any WeChat alias removes WeChat and allows empty []
+    for (const alias of ['WeChat.exe', '微信', 'Weixin', 'com.tencent.xinwechat']) {
+      expect(applyUiTreeBlocklistMutation(['WeChat'], {
+        action: UI_TREE_BLOCKLIST_ACTIONS.REMOVE,
+        apps: [alias],
+      })).toEqual({
+        ok: true,
+        apps: [],
+        added: [],
+        removed: ['WeChat'],
+      });
+    }
+
+    // replace: allows empty [] to clear all, or replaces with deduped list
+    expect(applyUiTreeBlocklistMutation(['WeChat', 'Slack'], {
+      action: UI_TREE_BLOCKLIST_ACTIONS.REPLACE,
+      apps: [],
+    })).toEqual({
+      ok: true,
+      apps: [],
+      added: [],
+      removed: ['WeChat', 'Slack'],
+    });
+    expect(applyUiTreeBlocklistMutation(['WeChat', 'Slack'], {
+      action: UI_TREE_BLOCKLIST_ACTIONS.REPLACE,
+      apps: ['Discord', 'discord.exe'],
+    })).toEqual({
+      ok: true,
+      apps: ['Discord'],
+      added: ['Discord'],
+      removed: ['WeChat', 'Slack'],
+    });
+
+    // reset: restores ['WeChat']
+    expect(applyUiTreeBlocklistMutation(['Slack', 'Discord'], {
+      action: UI_TREE_BLOCKLIST_ACTIONS.RESET,
+    })).toEqual({
+      ok: true,
+      apps: ['WeChat'],
+      added: ['WeChat'],
+      removed: ['Slack', 'Discord'],
+    });
+
+    // validation errors
+    expect(applyUiTreeBlocklistMutation(['WeChat'], { action: 'add' }).ok).toBe(false);
+    expect(applyUiTreeBlocklistMutation(['WeChat'], { action: 'add', apps: [] }).ok).toBe(false);
+    expect(applyUiTreeBlocklistMutation(['WeChat'], { action: 'add', apps: ['   '] }).ok).toBe(false);
+    expect(applyUiTreeBlocklistMutation(['WeChat'], { action: 'add', apps: ['.exe'] }).ok).toBe(false);
+    expect(applyUiTreeBlocklistMutation(['WeChat'], { action: 'remove' }).ok).toBe(false);
+    expect(applyUiTreeBlocklistMutation(['WeChat'], { action: 'remove', apps: [] }).ok).toBe(false);
+    expect(applyUiTreeBlocklistMutation(['WeChat'], { action: 'replace' }).ok).toBe(false);
+    expect(applyUiTreeBlocklistMutation(['WeChat'], { action: 'add', apps: ['a'.repeat(UI_TREE_BLOCKLIST_MAX_APP_LENGTH + 1)] }).ok).toBe(false);
+    const full = Array.from({ length: UI_TREE_BLOCKLIST_MAX_APPS }, (_, i) => `App${i}`);
+    expect(applyUiTreeBlocklistMutation(full, { action: 'add', apps: ['OneMore'] }).ok).toBe(false);
+    expect(applyUiTreeBlocklistMutation([], {
+      action: 'replace',
+      apps: Array.from({ length: UI_TREE_BLOCKLIST_MAX_APPS + 1 }, (_, i) => `App${i}`),
+    }).ok).toBe(false);
+    expect(applyUiTreeBlocklistMutation(['WeChat'], { action: 'bogus' as never }).ok).toBe(false);
   });
 });
