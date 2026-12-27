@@ -6742,7 +6742,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     ? activeSession!.agentType
     : null;
   const dynamicTransportModels = useTransportModels(
-    ws,
+    matchedWs,
     dynamicModelsAgentType,
     activeSession && CUSTOM_PROVIDER_SDK_AGENT_TYPES.has(activeSession.agentType)
       ? activeSession.ccPreset
