@@ -1206,4 +1206,77 @@ describe('Quick-Collab daemon runtime & MCP tools', () => {
       expect.anything(),
     );
   });
+
+  it('Round 2 REWORK: daemon refuses already-fetched threaded frames when claim returns closed or THREAD_CLOSED was already received', async () => {
+    const dispatchSpy = vi.fn(async () => 'sent' as const);
+    const ackBodies: Array<Record<string, unknown>> = [];
+    const target = makeSession('deck_sub_race');
+    const deps = {
+      getSession: (name: string) => (name === 'deck_sub_race' ? target : null),
+      dispatchMessage: dispatchSpy,
+      loadCredential: async () => ({ serverUrl: 'https://im.test', serverId: 'srv-2', token: 'tok-2' }),
+      fetchImpl: (async (_url: string | URL | Request, init?: RequestInit) => {
+        const body = init?.body ? JSON.parse(String(init.body)) : {};
+        ackBodies.push(body);
+        if (body.mode === 'claim') {
+          return new Response(JSON.stringify({ ok: true, accepted: false, closedIds: [body.messageId], claimedIds: [] }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }) as typeof fetch,
+      now: () => 10_000,
+    };
+
+    // Case A: Server closes thread between frame delivery/fetch and daemon admission claim
+    const outcomeA = await deliverQuickCollabPayload({
+      messageId: 'qcm_race_1',
+      correlationId: 'qcc_race_1',
+      threadId: 'qct_race_1',
+      originServerId: 'srv-1',
+      originServerName: 'mini',
+      originSessionKey: 'deck_cd_brain',
+      originAlias: 'mini:cd',
+      targetServerId: 'srv-2',
+      targetSessionKey: 'deck_sub_race',
+      targetKind: 'sub',
+      targetAlias: 'race',
+      body: 'should never run',
+      hopCount: 1,
+      expiresAt: 100_000,
+      createdAt: 10_000,
+    }, deps);
+    expect(outcomeA).toBe('thread_closed');
+    expect(ackBodies[0]).toMatchObject({ messageId: 'qcm_race_1', mode: 'claim' });
+    expect(dispatchSpy).not.toHaveBeenCalled();
+    expect(getPendingQuickCollabMirrorCount('deck_sub_race')).toBe(0);
+
+    // Case B: Daemon already received THREAD_CLOSED -> skips even before hitting network
+    handleQuickCollabThreadClosedFrame({
+      type: 'quick_collab.thread_closed',
+      threadId: 'qct_race_2',
+      hostServerId: 'srv-1',
+      hostSessionKey: 'deck_cd_brain',
+      closedAt: 10_000,
+    }, deps);
+    const ackCountBefore = ackBodies.length;
+    const outcomeB = await deliverQuickCollabPayload({
+      messageId: 'qcm_race_2',
+      correlationId: 'qcc_race_2',
+      threadId: 'qct_race_2',
+      originServerId: 'srv-1',
+      originServerName: 'mini',
+      originSessionKey: 'deck_cd_brain',
+      originAlias: 'mini:cd',
+      targetServerId: 'srv-2',
+      targetSessionKey: 'deck_sub_race',
+      targetKind: 'sub',
+      targetAlias: 'race',
+      body: 'already closed',
+      hopCount: 1,
+      expiresAt: 100_000,
+      createdAt: 10_000,
+    }, deps);
+    expect(outcomeB).toBe('thread_closed');
+    expect(ackBodies.length).toBe(ackCountBefore);
+    expect(dispatchSpy).not.toHaveBeenCalled();
+  });
 });

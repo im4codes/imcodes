@@ -2060,45 +2060,86 @@ async function executeQuickCollabSendBatch(
   const results = new Array<QuickCollabSendTargetResult>(resolvedTargets.length);
   const outboundTargets = new Array<QuickCollabOutboundFrame['payload']['targets'][number]>(resolvedTargets.length);
 
-  await runWithConcurrency(resolvedTargets, QUICK_COLLAB_LIMITS.DISPATCH_CONCURRENCY, async ({ info, alias }, idx) => {
-    const messageId = `qcm_${randomUUID()}`;
-    const fanInDeadlineAt = shouldFanIn ? now + QUICK_COLLAB_LIMITS.FAN_IN_TIMEOUT_MS : null;
-    const inserted = await db.queryOne<QuickCollabMessageRow>(
-      `INSERT INTO quick_collab_messages (
-         id, correlation_id, thread_id, batch_id, wake_host_on_reply, turn_seq,
-         fan_in_deadline_at, user_id,
-         origin_server_id, origin_server_name, origin_session_key, origin_alias,
-         target_server_id, target_session_key, target_kind, target_alias,
-         body, status, hop_count, expires_at, created_at, updated_at
-       ) VALUES ($1, $2, $3, $4, $5, 1, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, 1, $18, $19, $19)
-       RETURNING *`,
-      [
-        messageId,
-        correlationId,
-        thread.thread_id,
-        batchId ?? null,
-        shouldFanIn,
-        fanInDeadlineAt,
-        userId,
-        hostServerId,
-        originServerName,
-        hostSessionKey,
-        originAlias,
-        info.access.server.id,
-        info.sessionKey,
-        info.kind,
-        alias,
-        messageBody,
-        QUICK_COLLAB_MESSAGE_STATUS.PENDING,
-        expiresAt,
-        now,
-      ],
+  // Phase A: atomically verify thread is still active (FOR UPDATE) and insert ALL
+  // batch rows in ONE transaction BEFORE dispatching any target. This guarantees
+  // wave 1 replies can never observe a partial batch and flush an incomplete fan-in.
+  const fanInDeadlineAt = shouldFanIn ? now + QUICK_COLLAB_LIMITS.FAN_IN_TIMEOUT_MS : null;
+  const insertedBatch = await db.transaction(async (tx) => {
+    const lockedThread = await tx.queryOne<{ status: string }>(
+      `SELECT status
+         FROM quick_collab_threads
+        WHERE thread_id = $1
+        FOR UPDATE`,
+      [thread.thread_id],
     );
+    if (!lockedThread || lockedThread.status !== QUICK_COLLAB_THREAD_STATUS.ACTIVE) {
+      return null;
+    }
+    const rows: Array<{ messageId: string; info: AuthorizedTargetInfo; alias: string }> = [];
+    for (const { info, alias } of resolvedTargets) {
+      const messageId = `qcm_${randomUUID()}`;
+      const inserted = await tx.queryOne<QuickCollabMessageRow>(
+        `INSERT INTO quick_collab_messages (
+           id, correlation_id, thread_id, batch_id, wake_host_on_reply, turn_seq,
+           fan_in_deadline_at, user_id,
+           origin_server_id, origin_server_name, origin_session_key, origin_alias,
+           target_server_id, target_session_key, target_kind, target_alias,
+           body, status, hop_count, expires_at, created_at, updated_at
+         ) VALUES ($1, $2, $3, $4, $5, 1, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, 1, $18, $19, $19)
+         RETURNING *`,
+        [
+          messageId,
+          correlationId,
+          thread.thread_id,
+          batchId ?? null,
+          shouldFanIn,
+          fanInDeadlineAt,
+          userId,
+          hostServerId,
+          originServerName,
+          hostSessionKey,
+          originAlias,
+          info.access.server.id,
+          info.sessionKey,
+          info.kind,
+          alias,
+          messageBody,
+          QUICK_COLLAB_MESSAGE_STATUS.PENDING,
+          expiresAt,
+          now,
+        ],
+      );
+      if (inserted) {
+        rows.push({ messageId, info, alias });
+      }
+    }
+    return rows;
+  });
 
+  if (!insertedBatch) {
+    return {
+      ok: false,
+      status: 409,
+      error: QUICK_COLLAB_ERRORS.THREAD_CLOSED,
+      message: 'Quick-collab thread is already closed',
+    };
+  }
+
+  // Arm deadline timer after full batch commit (before dispatch begins).
+  if (shouldFanIn && batchId) {
+    armFanInTimer(db, {
+      batchId,
+      threadId: thread.thread_id,
+      userId,
+      originServerId: hostServerId,
+      originSessionKey: hostSessionKey,
+    });
+  }
+
+  // Phase B: dispatch all committed rows concurrently (bounded concurrency).
+  await runWithConcurrency(insertedBatch, QUICK_COLLAB_LIMITS.DISPATCH_CONCURRENCY, async ({ messageId, info, alias }, idx) => {
     let status: QuickCollabSendStatus = QUICK_COLLAB_SEND_STATUS.QUEUED;
-    const localSent = inserted
-      ? await deliverQuickCollabMessageOnPod(db, messageId, info.access.server.id, now, { isAll: Boolean(all) })
-      : false;
+    const localSent = await deliverQuickCollabMessageOnPod(db, messageId, info.access.server.id, now, { isAll: Boolean(all) });
     if (localSent) {
       status = QUICK_COLLAB_SEND_STATUS.DELIVERED;
     } else if (await resolveServerOnline(info.access.server, now)) {
@@ -2129,16 +2170,6 @@ async function executeQuickCollabSendBatch(
       status,
     };
   });
-
-  if (shouldFanIn && batchId) {
-    armFanInTimer(db, {
-      batchId,
-      threadId: thread.thread_id,
-      userId,
-      originServerId: hostServerId,
-      originSessionKey: hostSessionKey,
-    });
-  }
 
   const canonicalDisplayText = rawDisplayText && rawDisplayText.includes('@(')
     ? rawDisplayText
@@ -2548,7 +2579,7 @@ quickCollabRoutes.post('/mirror-ack', async (c) => {
   return c.json({ ok: true, count: messageIds.length });
 });
 
-// 8. Daemon-authenticated: acknowledge receipt of delivered quick-collab messages.
+// 8. Daemon-authenticated: acknowledge, atomically claim (thread-active admission gate), or release quick-collab messages.
 quickCollabRoutes.post('/ack', async (c) => {
   const authResult = await authenticateDaemonServer(c, null);
   if (!authResult.ok) return daemonAuthFailure(c, authResult);
@@ -2562,7 +2593,97 @@ quickCollabRoutes.post('/ack', async (c) => {
   if (messageIds.length === 0) {
     return c.json({ error: QUICK_COLLAB_ERRORS.INVALID_REQUEST }, 400);
   }
+  const mode = body?.mode === 'claim' ? 'claim' : body?.mode === 'release' ? 'release' : 'ack';
   const now = runtimeDeps.now();
+
+  if (mode === 'claim') {
+    const claimedIds: string[] = [];
+    const closedIds: string[] = [];
+    for (const id of messageIds) {
+      const outcome = await c.env.DB.transaction(async (tx) => {
+        const msg = await tx.queryOne<{ id: string; thread_id: string | null; status: string }>(
+          `SELECT id, thread_id, status
+             FROM quick_collab_messages
+            WHERE id = $1
+              AND target_server_id = $2
+            LIMIT 1`,
+          [id, authResult.auth.serverId],
+        );
+        if (!msg) return 'missing' as const;
+        if (msg.thread_id) {
+          const thr = await tx.queryOne<{ status: string }>(
+            `SELECT status
+               FROM quick_collab_threads
+              WHERE thread_id = $1
+              FOR UPDATE`,
+            [msg.thread_id],
+          );
+          if (!thr || thr.status !== QUICK_COLLAB_THREAD_STATUS.ACTIVE) {
+            if (msg.status === QUICK_COLLAB_MESSAGE_STATUS.PENDING) {
+              await tx.execute(
+                `UPDATE quick_collab_messages
+                    SET status = $1, updated_at = $2
+                  WHERE id = $3
+                    AND status = $4`,
+                [QUICK_COLLAB_MESSAGE_STATUS.EXPIRED, now, msg.id, QUICK_COLLAB_MESSAGE_STATUS.PENDING],
+              );
+            }
+            return 'closed' as const;
+          }
+        }
+        if (msg.status === QUICK_COLLAB_MESSAGE_STATUS.PENDING) {
+          await tx.execute(
+            `UPDATE quick_collab_messages
+                SET status = $1, updated_at = $2
+              WHERE id = $3
+                AND target_server_id = $4
+                AND status = $5`,
+            [
+              QUICK_COLLAB_MESSAGE_STATUS.DELIVERED,
+              now,
+              msg.id,
+              authResult.auth.serverId,
+              QUICK_COLLAB_MESSAGE_STATUS.PENDING,
+            ],
+          );
+          return 'claimed' as const;
+        }
+        if (msg.status === QUICK_COLLAB_MESSAGE_STATUS.DELIVERED) {
+          return 'claimed' as const;
+        }
+        return 'closed' as const;
+      });
+      if (outcome === 'claimed') claimedIds.push(id);
+      else if (outcome === 'closed') closedIds.push(id);
+    }
+    return c.json({
+      ok: true,
+      count: claimedIds.length,
+      claimedIds,
+      closedIds,
+      accepted: messageIds.length === 1 ? claimedIds.length === 1 : undefined,
+    });
+  }
+
+  if (mode === 'release') {
+    await c.env.DB.execute(
+      `UPDATE quick_collab_messages
+          SET status = $1, updated_at = $2
+        WHERE target_server_id = $3
+          AND id = ANY($4::text[])
+          AND status = $5
+          AND mirrored_at IS NULL`,
+      [
+        QUICK_COLLAB_MESSAGE_STATUS.PENDING,
+        now,
+        authResult.auth.serverId,
+        messageIds,
+        QUICK_COLLAB_MESSAGE_STATUS.DELIVERED,
+      ],
+    );
+    return c.json({ ok: true, count: messageIds.length });
+  }
+
   await c.env.DB.execute(
     `UPDATE quick_collab_messages
         SET status = $1, updated_at = $2

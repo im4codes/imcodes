@@ -664,6 +664,29 @@ function createFakeQuickCollabDb() {
       }
       return [] as T[];
     }
+    if (s.startsWith('SELECT id, thread_id, status FROM quick_collab_messages WHERE id = $1 AND target_server_id = $2')) {
+      return messages
+        .filter((r) => r.id === params[0] && r.target_server_id === params[1])
+        .map((r) => ({ id: r.id, thread_id: r.thread_id, status: r.status })) as T[];
+    }
+    if (s.startsWith('UPDATE quick_collab_messages SET status = $1, updated_at = $2 WHERE id = $3 AND target_server_id = $4 AND status = $5')) {
+      const row = messages.find((r) => r.id === params[2] && r.target_server_id === params[3] && r.status === params[4]);
+      if (row) {
+        row.status = params[0] as string;
+        row.updated_at = params[1] as number;
+      }
+      return [] as T[];
+    }
+    if (s.startsWith('UPDATE quick_collab_messages SET status = $1, updated_at = $2 WHERE target_server_id = $3 AND id = ANY($4::text[]) AND status = $5 AND mirrored_at IS NULL')) {
+      const ids = params[3] as string[];
+      for (const r of messages) {
+        if (r.target_server_id === params[2] && ids.includes(r.id) && r.status === params[4] && r.mirrored_at == null) {
+          r.status = params[0] as string;
+          r.updated_at = params[1] as number;
+        }
+      }
+      return [] as T[];
+    }
     if (s.startsWith('UPDATE quick_collab_messages SET status = $1, updated_at = $2 WHERE id = $3')) {
       const row = messages.find((r) => r.id === params[2] && r.status === params[3]);
       if (row) {
@@ -1719,5 +1742,153 @@ describe('Quick-Collab @Agent server routes', () => {
       fromAlias: 'qa',
       replyText: 'Cross-host QA passed 100%',
     });
+  });
+
+  it('Round 2 REWORK guards: commits ALL >concurrency batch rows before first dispatch, and rejects claim after thread close even for already-fetched frames', async () => {
+    // Seed 10 targets (> DISPATCH_CONCURRENCY=8) on srv-1
+    for (let i = 1; i <= 10; i += 1) {
+      fake.subSessions.push({
+        id: `w${i}`,
+        server_id: 'srv-1',
+        type: 'codex-sdk',
+        label: `Wave${i}`,
+        parent_session: 'deck_cd_brain',
+        closed_at: null,
+        created_at: 200 + i,
+      });
+      await app.request(`${QUICK_COLLAB_API_PATH}/agents`, {
+        method: 'POST',
+        headers: userHeaders(user1Jwt),
+        body: JSON.stringify({
+          hostServerId: 'srv-1',
+          hostSessionKey: 'deck_cd_brain',
+          targetServerId: 'srv-1',
+          targetSessionKey: `deck_sub_w${i}`,
+          customAlias: `wave${i}`,
+        }),
+      });
+    }
+
+    // Observe DB batch row count AT the instant the very first DELIVER frame leaves the server
+    let rowCountOnFirstDeliver = -1;
+    let firstBatchId = '';
+    __setQuickCollabRuntimeDepsForTests({
+      getBridge: (serverId) => ({
+        isDaemonConnected: () => connectedServers.has(serverId),
+        trySendQuickCollabFrame: (frame: Record<string, unknown>) => {
+          if (!connectedServers.has(serverId)) return false;
+          if (frame.type === QUICK_COLLAB_WS_MSG.DELIVER && rowCountOnFirstDeliver === -1) {
+            const msg = frame.message as { batchId?: string };
+            firstBatchId = msg.batchId ?? '';
+            rowCountOnFirstDeliver = fake.messages.filter((m) => m.batch_id === firstBatchId).length;
+          }
+          const list = framesByServer.get(serverId) ?? [];
+          list.push(frame);
+          framesByServer.set(serverId, list);
+          return true;
+        },
+        tryBroadcastToBrowsers: (payload: Record<string, unknown>) => {
+          const list = broadcastsByServer.get(serverId) ?? [];
+          list.push(payload);
+          broadcastsByServer.set(serverId, list);
+          return true;
+        },
+      }) as any,
+      publishNotify: async () => true,
+      now: () => now,
+    });
+
+    const batchRes = await app.request(`${QUICK_COLLAB_API_PATH}/send?serverId=srv-1`, {
+      method: 'POST',
+      headers: userHeaders(user1Jwt),
+      body: JSON.stringify({
+        hostServerId: 'srv-1',
+        hostSessionKey: 'deck_cd_brain',
+        body: 'wave fan-in test',
+        all: true,
+        wakeHostOnReply: true,
+      }),
+    });
+    expect(batchRes.status).toBe(200);
+    const batchJson = (await batchRes.json()) as any;
+    expect(batchJson.results).toHaveLength(10);
+    // ALL 10 rows MUST already be committed before the very first frame is dispatched!
+    expect(firstBatchId).toBe(batchJson.batchId);
+    expect(rowCountOnFirstDeliver).toBe(10);
+
+    // --- P0 #2: Frame fetched via /pending while active -> thread closes -> daemon claim MUST reject ---
+    const raceSend = await app.request(`${QUICK_COLLAB_API_PATH}/send?serverId=srv-1`, {
+      method: 'POST',
+      headers: userHeaders(user1Jwt),
+      body: JSON.stringify({
+        hostServerId: 'srv-1',
+        hostSessionKey: 'deck_cd_brain',
+        body: 'in-flight fetch race',
+        targets: [{ serverId: 'srv-offline', sessionKey: 'deck_bak_brain', alias: 'bak' }],
+      }),
+    });
+    const raceJson = (await raceSend.json()) as any;
+    const raceMsgId = raceJson.results[0].messageId;
+
+    // Offline daemon fetches the frame BEFORE thread closes
+    const fetchedWhileActive = await app.request(`${QUICK_COLLAB_API_PATH}/pending`, {
+      headers: daemonHeaders('srv-offline', 'tok-srv-off'),
+    });
+    expect(((await fetchedWhileActive.json()) as any).messages.some((m: any) => m.messageId === raceMsgId)).toBe(true);
+
+    // Thread closes while daemon is holding the already-fetched frame
+    const closeRaceRes = await app.request(`${QUICK_COLLAB_API_PATH}/threads/${raceJson.threadId}/close?serverId=srv-1`, {
+      method: 'POST',
+      headers: userHeaders(user1Jwt),
+      body: JSON.stringify({ closedReason: 'race_close' }),
+    });
+    expect(closeRaceRes.status).toBe(200);
+
+    // Daemon attempts atomic admission claim BEFORE dispatching -> REJECTED!
+    const lateClaim = await app.request(`${QUICK_COLLAB_API_PATH}/ack`, {
+      method: 'POST',
+      headers: daemonHeaders('srv-offline', 'tok-srv-off'),
+      body: JSON.stringify({ messageId: raceMsgId, mode: 'claim' }),
+    });
+    expect(lateClaim.status).toBe(200);
+    expect(await lateClaim.json()).toMatchObject({
+      ok: true,
+      accepted: false,
+      closedIds: [raceMsgId],
+      claimedIds: [],
+    });
+
+    // Active thread claim succeeds and release restores pending cleanly
+    const activeSend = await app.request(`${QUICK_COLLAB_API_PATH}/send?serverId=srv-1`, {
+      method: 'POST',
+      headers: userHeaders(user1Jwt),
+      body: JSON.stringify({
+        hostServerId: 'srv-1',
+        hostSessionKey: 'deck_cd_brain',
+        body: 'active claim test',
+        targets: [{ serverId: 'srv-offline', sessionKey: 'deck_bak_brain', alias: 'bak' }],
+      }),
+    });
+    const activeMsgId = ((await activeSend.json()) as any).results[0].messageId;
+    const okClaim = await app.request(`${QUICK_COLLAB_API_PATH}/ack`, {
+      method: 'POST',
+      headers: daemonHeaders('srv-offline', 'tok-srv-off'),
+      body: JSON.stringify({ messageId: activeMsgId, mode: 'claim' }),
+    });
+    expect(await okClaim.json()).toMatchObject({
+      ok: true,
+      accepted: true,
+      claimedIds: [activeMsgId],
+      closedIds: [],
+    });
+    expect(fake.messages.find((m) => m.id === activeMsgId)?.status).toBe('delivered');
+
+    const releaseRes = await app.request(`${QUICK_COLLAB_API_PATH}/ack`, {
+      method: 'POST',
+      headers: daemonHeaders('srv-offline', 'tok-srv-off'),
+      body: JSON.stringify({ messageId: activeMsgId, mode: 'release' }),
+    });
+    expect(releaseRes.status).toBe(200);
+    expect(fake.messages.find((m) => m.id === activeMsgId)?.status).toBe('pending');
   });
 });

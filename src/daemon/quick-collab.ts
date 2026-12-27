@@ -83,6 +83,19 @@ const activeMirrorBySession = new Map<string, PendingMirrorEntry>();
 const seenDeliveries = new Map<string, number>();
 // Deliveries currently awaiting dispatchMessage() settlement (replay must NOT ACK yet).
 const inFlightDeliveries = new Set<string>();
+// Bounded cache of thread IDs observed closed via THREAD_CLOSED or atomic claim rejection.
+const MAX_CLOSED_THREADS = 2_000;
+const closedThreadIds = new Set<string>();
+
+function rememberClosedThread(threadId: string): void {
+  if (!threadId) return;
+  closedThreadIds.add(threadId);
+  while (closedThreadIds.size > MAX_CLOSED_THREADS) {
+    const oldest = closedThreadIds.values().next().value;
+    if (oldest === undefined) break;
+    closedThreadIds.delete(oldest);
+  }
+}
 
 interface HostRosterCacheEntry {
   serverId: string;
@@ -147,6 +160,7 @@ export function __resetQuickCollabDaemonStateForTests(): void {
   activeMirrorBySession.clear();
   seenDeliveries.clear();
   inFlightDeliveries.clear();
+  closedThreadIds.clear();
   hostRosterCache.clear();
   hostRosterRefreshInFlight.clear();
   ensureQuickCollabResendRestoreHook();
@@ -260,6 +274,7 @@ export function handleQuickCollabThreadClosedFrame(
   if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return false;
   const frame = msg as Partial<QuickCollabThreadClosedFrame>;
   if (!frame.threadId || !frame.hostSessionKey) return false;
+  rememberClosedThread(frame.threadId);
   const prev = hostRosterCache.get(frame.hostSessionKey);
   if (prev && prev.activeThreadId === frame.threadId) {
     updateQuickCollabHostRosterCache(
@@ -523,10 +538,50 @@ export function handleQuickCollabTimelineEvent(
  * eligibility rules. Only ACKs after the target runtime genuinely accepts
  * the message (`sent` or `queued`).
  */
+async function claimThreadedDeliveryBeforeDispatch(
+  messageId: string,
+  threadId: string,
+  deps?: QuickCollabDaemonDeps,
+): Promise<'claimed' | 'closed' | 'skip_no_cred' | 'error'> {
+  const loadCred = deps?.loadCredential ?? loadDaemonCredential;
+  const cred = await loadCred();
+  if (!cred?.serverUrl || !cred?.serverId || !cred?.token) return 'skip_no_cred';
+  const fetchFn = deps?.fetchImpl ?? fetch;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), DEFAULT_HTTP_TIMEOUT_MS);
+  try {
+    const headers = await resolveDaemonServerAuthHeaders(
+      { serverId: cred.serverId, token: cred.token },
+      { extraHeaders: { 'Content-Type': 'application/json' } },
+    );
+    const res = await fetchFn(`${cred.serverUrl.replace(/\/+$/, '')}${QUICK_COLLAB_API_PATH}/ack`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ messageId, mode: 'claim' }),
+      signal: controller.signal,
+    });
+    if (!res.ok) return 'error';
+    const json = (await res.json().catch(() => ({}))) as {
+      accepted?: boolean;
+      closedIds?: string[];
+    };
+    if (json.accepted === false || (Array.isArray(json.closedIds) && json.closedIds.includes(messageId))) {
+      rememberClosedThread(threadId);
+      return 'closed';
+    }
+    return 'claimed';
+  } catch (err) {
+    logger.debug({ err, messageId, threadId }, 'Quick-collab atomic thread claim failed');
+    return 'error';
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function deliverQuickCollabPayload(
   payload: QuickCollabDeliverPayload,
   deps?: QuickCollabDaemonDeps,
-): Promise<'delivered' | 'deduplicated' | 'in_flight' | 'expired' | 'target_not_found' | 'failed'> {
+): Promise<'delivered' | 'deduplicated' | 'in_flight' | 'expired' | 'thread_closed' | 'target_not_found' | 'failed'> {
   const now = (deps?.now ?? Date.now)();
   if (!payload || payload.hopCount !== 1 || !payload.messageId || !payload.targetSessionKey) {
     return 'failed';
@@ -544,6 +599,9 @@ export async function deliverQuickCollabPayload(
     // Do NOT ACK while the initial dispatch is still settling.
     return 'in_flight';
   }
+  if (payload.threadId && closedThreadIds.has(payload.threadId)) {
+    return 'thread_closed';
+  }
   const getSessionFn = deps?.getSession ?? defaultGetSession;
   const target = getSessionFn(payload.targetSessionKey);
   if (!target) {
@@ -552,6 +610,21 @@ export async function deliverQuickCollabPayload(
       'Quick-collab target session not found locally',
     );
     return 'target_not_found';
+  }
+
+  let claimedOnServer = false;
+  if (payload.threadId) {
+    inFlightDeliveries.add(payload.messageId);
+    const claimResult = await claimThreadedDeliveryBeforeDispatch(payload.messageId, payload.threadId, deps);
+    if (claimResult === 'closed') {
+      inFlightDeliveries.delete(payload.messageId);
+      return 'thread_closed';
+    }
+    if (claimResult === 'error') {
+      inFlightDeliveries.delete(payload.messageId);
+      return 'failed';
+    }
+    claimedOnServer = claimResult === 'claimed';
   }
 
   const isSelfHostWakeup = Boolean(
@@ -616,6 +689,9 @@ export async function deliverQuickCollabPayload(
     if (!isSelfHostWakeup) {
       cancelWaitingQuickCollabMirror(dispatchMessageId, target.name, true);
     }
+    if (claimedOnServer) {
+      void postDaemonQuickCollabJson('/ack', { messageId: payload.messageId, mode: 'release' }, deps);
+    }
     logger.warn({ err, messageId: payload.messageId }, 'Quick-collab dispatch into target session failed');
     return 'failed';
   }
@@ -625,6 +701,9 @@ export async function deliverQuickCollabPayload(
     if (!isSelfHostWakeup) {
       cancelWaitingQuickCollabMirror(dispatchMessageId, target.name, true);
     }
+    if (claimedOnServer) {
+      void postDaemonQuickCollabJson('/ack', { messageId: payload.messageId, mode: 'release' }, deps);
+    }
     logger.warn(
       { messageId: payload.messageId, targetSessionKey: target.name, dispatchResult },
       'Quick-collab dispatch not accepted by target runtime; leaving pending for retry',
@@ -633,7 +712,9 @@ export async function deliverQuickCollabPayload(
   }
 
   seenDeliveries.set(payload.messageId, payload.expiresAt);
-  void postDaemonQuickCollabJson('/ack', { messageId: payload.messageId }, deps);
+  if (!claimedOnServer) {
+    void postDaemonQuickCollabJson('/ack', { messageId: payload.messageId }, deps);
+  }
   return 'delivered';
 }
 
