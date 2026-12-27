@@ -109,7 +109,7 @@ describe('useTimeline cross-server / external-relay / account isolation', () => 
     checkDb.close();
   });
 
-  it('P0-04: fresh mount for Server B never reads, merges, or migrates bare deck_cd_brain history, while same-hook null->serverA promotes cleanly', async () => {
+  it('P0-04: neither fresh mount nor null->serverB transition steals bare deck_cd_brain history, while self-produced bare WS events promote cleanly', async () => {
     const sessionName = 'deck_cd_brain';
     const bareSnap = [makeEvent(sessionName, 'bare-s1', 'bare snapshot history', 100, 1)];
     const bareIdb = [makeEvent(sessionName, 'bare-i1', 'bare idb history', 200, 2)];
@@ -121,28 +121,60 @@ describe('useTimeline cross-server / external-relay / account isolation', () => 
     seedDb.close();
 
     const migrateSpy = vi.spyOn(TimelineDB.prototype, 'migrateRawToScoped');
+
+    // 1. Fresh mount for Server B.
     let seenB: TimelineEvent[] = [];
-    function ProbeB() {
-      seenB = useTimeline(sessionName, null, 'server-B', { isActiveSession: true }).events;
+    function ProbeB({ sid }: { sid: string | null }) {
+      seenB = useTimeline(sessionName, null, sid, { isActiveSession: true }).events;
       return null;
     }
-
-    const viewB = render(h(ProbeB));
+    const viewB = render(h(ProbeB, { sid: 'server-B' }));
     await new Promise((r) => setTimeout(r, 40));
     expect(seenB).toEqual([]);
     expect(migrateSpy).not.toHaveBeenCalled();
     expect(localStorage.getItem(`rcc_timeline_snapshot:${sessionName}`)).toBeTruthy();
     viewB.unmount();
 
-    // Legitimate single-hook bare -> scoped transition (serverId resolves mid-mount) still promotes.
+    // 2. Round2 P0-3 counterexample: Server B mounts with serverId=null first, then resolves null -> server-B.
+    const viewBTransition = render(h(ProbeB, { sid: null }));
+    viewBTransition.rerender(h(ProbeB, { sid: 'server-B' }));
+    await new Promise((r) => setTimeout(r, 40));
+    expect(seenB).toEqual([]);
+    expect(migrateSpy).not.toHaveBeenCalled();
+    expect(localStorage.getItem(`rcc_timeline_snapshot:${sessionName}`)).toBeTruthy();
+    const verifyDb = new TimelineDB();
+    await verifyDb.open();
+    expect((await verifyDb.getRecentEvents(sessionName, { limit: 10 })).map((e) => e.eventId)).toEqual(['bare-i1']);
+    verifyDb.close();
+    viewBTransition.unmount();
+
+    // 3. Self-produced live WS event received on THIS hook while serverId=null DOES promote on null -> server-A,
+    // without touching the unrelated pre-existing bare rows on disk.
+    let handler: ((msg: ServerMessage) => void) | undefined;
+    const ws = {
+      connected: true,
+      onMessage: (fn: typeof handler) => { handler = fn; return () => { handler = undefined; }; },
+      sendTimelineHistoryRequest: vi.fn(),
+    } as unknown as WsClient;
     let seenA: TimelineEvent[] = [];
     function ProbeA({ sid }: { sid: string | null }) {
-      seenA = useTimeline(sessionName, null, sid, { isActiveSession: true }).events;
+      seenA = useTimeline(sessionName, ws, sid, { isActiveSession: true }).events;
       return null;
     }
     const viewA = render(h(ProbeA, { sid: null }));
+    act(() => {
+      handler?.({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: makeEvent(sessionName, 'own-bare-ws-1', 'self-produced live event', 300, 3),
+      } as ServerMessage);
+    });
+    await waitFor(() => expect(seenA.some((e) => e.eventId === 'own-bare-ws-1')).toBe(true));
+
     viewA.rerender(h(ProbeA, { sid: 'server-A' }));
-    await waitFor(() => expect(seenA.some((e) => e.eventId === 'bare-s1')).toBe(true));
+    await waitFor(() => expect(seenA.map((e) => e.eventId)).toEqual(['own-bare-ws-1']));
+    expect(migrateSpy).not.toHaveBeenCalled();
+    expect(localStorage.getItem(`rcc_timeline_snapshot:${sessionName}`)).toBeTruthy();
+    viewA.unmount();
   });
 
   it('P0-05: runTimelineAccountCleanup wipes persisted IDB rows through registered cleanup', async () => {

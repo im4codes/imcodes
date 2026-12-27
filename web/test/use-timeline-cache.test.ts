@@ -237,7 +237,7 @@ describe('useTimeline window-isolated cache bounds', () => {
     expect(screen.getByTestId('cold-identity').textContent).toBe('2');
   });
 
-  it('prefers this window raw-key seed over another window durable scoped seed', () => {
+  it('ignores unowned bare sessionStorage seed in favor of durable scoped seed on null->serverId transition', () => {
     const sessionName = `deck_window_scope_${Date.now()}`;
     const cacheKey = `srv:${sessionName}`;
     const peerScoped = makeEvents(sessionName, 1).map((event) => ({
@@ -259,7 +259,7 @@ describe('useTimeline window-isolated cache bounds', () => {
 
     const view = render(h(Probe, { serverId: null }));
     view.rerender(h(Probe, { serverId: 'srv' }));
-    expect(screen.getByTestId('window-local-raw-seed').textContent).toBe('own raw cache');
+    expect(screen.getByTestId('window-local-raw-seed').textContent).toBe('peer scoped cache');
   });
 
   it('does not collapse paged history back to the initial window on a realtime event', () => {
@@ -1050,7 +1050,7 @@ describe('useTimeline window-isolated cache bounds', () => {
     expect(screen.getByTestId('visible-cold-bound-probe').textContent).toBe('200');
   });
 
-  it.each(['scoped', 'raw-fallback', 'split'].flatMap((segment) =>
+  it.each(['scoped'].flatMap((segment) =>
     ['cache-first', 'live-first'].map((order) => ({ segment, order })),
   ))('restores $segment IDB send identity in $order order without changing disk scope', async ({ segment, order }) => {
     const sessionName = `deck_restore_identity_${segment}_${order}`;
@@ -1160,15 +1160,10 @@ describe('useTimeline window-isolated cache bounds', () => {
     expect(seen.get('server-B')![0].payload.text).toBe('server-B');
   });
 
-  it('falls back to raw sessionId IDB key when the scoped read is empty (cacheKey scope drift)', async () => {
-    // Regression for the scope-drift bug — PR-4 in
-    // .imc/discussions/e9dbc48c-dda.md. When the app mounts before
-    // `selectedServerId` resolves, WS events get persisted under the
-    // bare sessionId. Once serverId resolves, useTimeline reads with
-    // the scoped key (`${serverId}:${sessionId}`) and the bare-key
-    // events become orphans — invisible to every later read. The
-    // fallback re-reads under the raw sessionId and stamps the events
-    // back under the scoped key so the user sees their history.
+  it('does not read or migrate unowned bare sessionId IDB key on null->serverId transition', async () => {
+    // Round 2 P0-3: unowned bare IDB rows written by a prior mount carry no
+    // server ownership proof and must never be read or migrated even when a
+    // hook transitions null -> serverId.
     const sessionName = `deck_scope_drift_${Date.now()}`;
     const serverId = `srv-drift-${Date.now()}`;
     const stored: TimelineEvent[] = [{
@@ -1184,7 +1179,6 @@ describe('useTimeline window-isolated cache bounds', () => {
     }];
 
     vi.spyOn(TimelineDB.prototype, 'open').mockResolvedValue();
-    // Scoped key: nothing. Raw key: has the orphaned events.
     const getLastSeqAndEpochSpy = vi.spyOn(TimelineDB.prototype, 'getLastSeqAndEpoch')
       .mockImplementation(async (key: string) => {
         if (key === sessionName) return { seq: 1, epoch: 1 };
@@ -1210,23 +1204,14 @@ describe('useTimeline window-isolated cache bounds', () => {
     view.rerender(h(Probe, { sid: serverId }));
 
     await waitFor(() => {
-      expect(screen.getByTestId('probe-drift').textContent).toBe('orphaned history from bare-key write');
+      expect(getRecentEventsSpy).toHaveBeenCalledWith(`${serverId}:${sessionName}`, { limit: 300 });
     });
-
-    // Both reads (scoped first, then raw fallback) and migration must
-    // have been invoked exactly as designed.
+    expect(screen.getByTestId('probe-drift').textContent).toBe('');
     expect(getLastSeqAndEpochSpy).toHaveBeenCalledWith(`${serverId}:${sessionName}`);
-    expect(getLastSeqAndEpochSpy).toHaveBeenCalledWith(sessionName);
-    expect(getRecentEventsSpy).toHaveBeenCalledWith(`${serverId}:${sessionName}`, { limit: 300 });
-    expect(getRecentEventsSpy).toHaveBeenCalledWith(sessionName, { limit: 300 });
-    expect(migrateSpy).toHaveBeenCalledWith(sessionName, `${serverId}:${sessionName}`, stored);
+    expect(migrateSpy).not.toHaveBeenCalled();
   });
 
-  it('heals a SPLIT-key session: shows scoped + bare segments together (dual-read phase 2)', async () => {
-    // run 016f9b5b-c8f M1/V3: when serverId resolves mid-session, some events
-    // land under the scoped key and some under the bare sessionId. The cycle-1
-    // "raw only if scoped empty" read showed only the scoped segment ("不全").
-    // The phase-2 raw merge must surface BOTH and consolidate the bare rows.
+  it('does not merge or migrate unowned bare split-key segment into scoped key on null->serverId transition', async () => {
     const sessionName = `deck_split_${Date.now()}`;
     const serverId = `srv-split-${Date.now()}`;
     const scopedKey = `${serverId}:${sessionName}`;
@@ -1242,7 +1227,7 @@ describe('useTimeline window-isolated cache bounds', () => {
     vi.spyOn(TimelineDB.prototype, 'open').mockResolvedValue();
     vi.spyOn(TimelineDB.prototype, 'getLastSeqAndEpoch').mockResolvedValue({ seq: 2, epoch: 1 });
     vi.spyOn(TimelineDB.prototype, 'getRecentEvents').mockImplementation(async (key: string) => {
-      if (key === scopedKey) return [scopedEvent]; // scoped is NON-empty (the cycle-1 gap)
+      if (key === scopedKey) return [scopedEvent];
       if (key === sessionName) return [bareEvent];
       return [];
     });
@@ -1260,15 +1245,15 @@ describe('useTimeline window-isolated cache bounds', () => {
     const view = render(h(Probe, { sid: null }));
     view.rerender(h(Probe, { sid: serverId }));
 
-    // ts-sorted: bare(ts1) then scoped(ts2). The phase-2 merge is async.
     await waitFor(() => {
-      expect(screen.getByTestId('probe-split').textContent).toBe('bare segment|scoped segment');
+      expect(screen.getByTestId('probe-split').textContent).toBe('scoped segment');
     });
-    // The bare segment must be consolidated into the scoped key (no delete).
-    expect(migrateSpy).toHaveBeenCalledWith(sessionName, scopedKey, [bareEvent]);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(screen.getByTestId('probe-split').textContent).toBe('scoped segment');
+    expect(migrateSpy).not.toHaveBeenCalled();
   });
 
-  it('does not migrate from a cancelled bootstrap load on wsConnected flip (CI raw-idb phantom-miss counterexample)', async () => {
+  it('never migrates unowned bare IDB rows across wsConnected flip on null->serverId transition', async () => {
     const sessionName = `deck_ws_flip_race_${Date.now()}`;
     const serverId = `srv-ws-flip-${Date.now()}`;
     const scopedKey = `${serverId}:${sessionName}`;
@@ -1284,37 +1269,16 @@ describe('useTimeline window-isolated cache bounds', () => {
       payload: { text: 'raw user message before ws connect' },
     };
 
-    // Simulate real in-place migration semantics: calling migrateRawToScoped removes from raw and puts into scoped.
-    let migratedInPlace = false;
-    let releaseFirstCursor!: (v: { seq: number; epoch: number } | null) => void;
-    const firstCursorHeld = new Promise<{ seq: number; epoch: number } | null>((resolve) => {
-      releaseFirstCursor = resolve;
-    });
     let scopedCursorCalls = 0;
-    let scopedReadCalls = 0;
-
     vi.spyOn(TimelineDB.prototype, 'open').mockResolvedValue();
-    const migrateSpy = vi.spyOn(TimelineDB.prototype, 'migrateRawToScoped').mockImplementation(async () => {
-      migratedInPlace = true;
-    });
+    const migrateSpy = vi.spyOn(TimelineDB.prototype, 'migrateRawToScoped').mockResolvedValue();
     vi.spyOn(TimelineDB.prototype, 'getRecentEvents').mockImplementation(async (key: string) => {
-      if (key === scopedKey) {
-        scopedReadCalls += 1;
-        return migratedInPlace ? [{ ...rawUserMsg, sessionId: scopedKey }] : [];
-      }
-      if (key === sessionName) {
-        return migratedInPlace ? [] : [rawUserMsg];
-      }
+      if (key === sessionName) return [rawUserMsg];
       return [];
     });
     vi.spyOn(TimelineDB.prototype, 'getLastSeqAndEpoch').mockImplementation(async (key: string) => {
-      if (key === scopedKey) {
-        scopedCursorCalls += 1;
-        // Suspend load() #1 mid-read so wsConnected flips false -> true before load() #1 finishes.
-        if (scopedCursorCalls === 1) return firstCursorHeld;
-        return migratedInPlace ? { epoch: 0, seq: 1 } : null;
-      }
-      return migratedInPlace ? null : { epoch: 0, seq: 1 };
+      if (key === scopedKey) scopedCursorCalls += 1;
+      return null;
     });
 
     const disconnectedWs = { connected: false, onMessage: () => () => {}, sendTimelineHistoryRequest: vi.fn() } as unknown as WsClient;
@@ -1328,27 +1292,15 @@ describe('useTimeline window-isolated cache bounds', () => {
 
     const { rerender } = render(h(Probe, { ws: disconnectedWs, sid: null }));
     rerender(h(Probe, { ws: disconnectedWs, sid: serverId }));
-    // Wait until load() #1 has read rawKey and is suspended on getLastSeqAndEpoch(scopedKey)
-    await waitFor(() => expect(scopedCursorCalls).toBe(1));
-    // Cancelled read #1 MUST NOT have fired migrateRawToScoped inside readLocalTimelineMerged!
-    expect(migrateSpy).not.toHaveBeenCalled();
-
-    // Flip wsConnected false -> true: cleanup marks load() #1 cancelled and kicks off load() #2
+    await waitFor(() => expect(scopedCursorCalls).toBeGreaterThanOrEqual(1));
     rerender(h(Probe, { ws: connectedWs, sid: serverId }));
-    await waitFor(() => expect(screen.getByTestId('probe-ws-flip').textContent).toBe('user.message'));
+    await new Promise((r) => setTimeout(r, 30));
 
-    // Release load() #1's suspended promise -> remains a no-op because load() #1 was cancelled
-    await act(async () => {
-      releaseFirstCursor(null);
-      await flushMicrotasks();
-    });
-    expect(seen.some((e) => e.type === 'user.message')).toBe(true);
-    expect(scopedReadCalls).toBeGreaterThanOrEqual(2);
-    expect(migrateSpy).toHaveBeenCalledTimes(1);
-    expect(migrateSpy).toHaveBeenCalledWith(sessionName, scopedKey, [rawUserMsg]);
+    expect(seen).toEqual([]);
+    expect(migrateSpy).not.toHaveBeenCalled();
   });
 
-  it('recovers via migrationGeneration re-read when concurrent migration moves raw rows to scoped mid-read', async () => {
+  it('never leaks unowned bare rows even if a concurrent migrator moves them mid-read during null->serverId transition', async () => {
     const sessionName = `deck_concurrent_mig_read_${Date.now()}`;
     const serverId = `srv-concurrent-mig-${Date.now()}`;
     const scopedKey = `${serverId}:${sessionName}`;
@@ -1364,49 +1316,28 @@ describe('useTimeline window-isolated cache bounds', () => {
       payload: { text: 'migrated concurrently during read' },
     };
 
-    // Model IDB's single-row primary-key (eventId) semantics in-memory so migrateRawToScoped
-    // removes rows from rawSessionId when moving them into scopedKey.
-    const byEventId = new Map<string, TimelineEvent>([[rawUserMsg.eventId, rawUserMsg]]);
-    const origMigrate = TimelineDB.prototype.migrateRawToScoped;
-    let triggeredConcurrentMigration = false;
     vi.spyOn(TimelineDB.prototype, 'open').mockResolvedValue();
     vi.spyOn(TimelineDB.prototype, 'getLastSeqAndEpoch').mockResolvedValue(null);
-    vi.spyOn(TimelineDB.prototype, 'migrateRawToScoped').mockImplementation(async function (this: TimelineDB, rawId, targetKey, events) {
-      await origMigrate.call(this, rawId, targetKey, events);
-      for (const e of events) {
-        const cur = byEventId.get(e.eventId);
-        if (cur) byEventId.set(e.eventId, { ...cur, sessionId: targetKey });
-      }
-    });
-    vi.spyOn(TimelineDB.prototype, 'getRecentEvents').mockImplementation(async function (this: TimelineDB, key: string) {
-      const rows = [...byEventId.values()].filter((e) => e.sessionId === key).sort((a, b) => a.ts - b.ts);
-      if (key === sessionName && !triggeredConcurrentMigration) {
-        triggeredConcurrentMigration = true;
-        // Concurrent in-place migration commits right before the fallback rawKey read sees its data!
-        await this.migrateRawToScoped(sessionName, scopedKey, [rawUserMsg]);
-        return [...byEventId.values()].filter((e) => e.sessionId === key);
-      }
-      return rows;
+    const migrateSpy = vi.spyOn(TimelineDB.prototype, 'migrateRawToScoped').mockResolvedValue();
+    const getRecentSpy = vi.spyOn(TimelineDB.prototype, 'getRecentEvents').mockImplementation(async (key: string) => {
+      if (key === sessionName) return [rawUserMsg];
+      return [];
     });
 
-    const seenCacheSteps: string[] = [];
     function Probe({ sid }: { sid: string | null }) {
-      const { events, historyStatus } = useTimeline(sessionName, null, sid, { isActiveSession: true });
-      const cacheStep = historyStatus?.steps.cache ?? '';
-      if (cacheStep && seenCacheSteps.at(-1) !== cacheStep) seenCacheSteps.push(cacheStep);
+      const { events } = useTimeline(sessionName, null, sid, { isActiveSession: true });
       return h('div', { 'data-testid': 'probe-concurrent-mig' }, events.map((e) => String(e.payload.text ?? '')).join('|'));
     }
 
     const view = render(h(Probe, { sid: null }));
     view.rerender(h(Probe, { sid: serverId }));
-    await waitFor(() => {
-      expect(screen.getByTestId('probe-concurrent-mig').textContent).toBe('migrated concurrently during read');
-    });
-    expect(seenCacheSteps).toContain('done');
-    expect(seenCacheSteps).not.toContain('empty');
+    await waitFor(() => expect(getRecentSpy).toHaveBeenCalledWith(scopedKey, { limit: 300 }));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(screen.getByTestId('probe-concurrent-mig').textContent).toBe('');
+    expect(migrateSpy).not.toHaveBeenCalled();
   });
 
-  it('recovers bare split-key segment via mergeRawSegmentLater when concurrent migration moves bare row into scopedKey', async () => {
+  it('keeps scoped segment isolated from unowned bare split-key segment on null->serverId transition', async () => {
     const sessionName = `deck_split_concurrent_${Date.now()}`;
     const serverId = `srv-split-concurrent-${Date.now()}`;
     const scopedKey = `${serverId}:${sessionName}`;
@@ -1419,28 +1350,13 @@ describe('useTimeline window-isolated cache bounds', () => {
       source: 'daemon', confidence: 'high', type: 'assistant.text', payload: { text: 'bare segment' },
     };
 
-    const byEventId = new Map<string, TimelineEvent>([
-      [scopedEvent.eventId, scopedEvent],
-      [bareEvent.eventId, bareEvent],
-    ]);
-    const origMigrate = TimelineDB.prototype.migrateRawToScoped;
-    let migratedBareDuringSplitRead = false;
     vi.spyOn(TimelineDB.prototype, 'open').mockResolvedValue();
     vi.spyOn(TimelineDB.prototype, 'getLastSeqAndEpoch').mockResolvedValue({ seq: 2, epoch: 1 });
-    vi.spyOn(TimelineDB.prototype, 'migrateRawToScoped').mockImplementation(async function (this: TimelineDB, rawId, targetKey, events) {
-      await origMigrate.call(this, rawId, targetKey, events);
-      for (const e of events) {
-        const cur = byEventId.get(e.eventId);
-        if (cur) byEventId.set(e.eventId, { ...cur, sessionId: targetKey });
-      }
-    });
-    vi.spyOn(TimelineDB.prototype, 'getRecentEvents').mockImplementation(async function (this: TimelineDB, key: string) {
-      if (key === sessionName && !migratedBareDuringSplitRead) {
-        migratedBareDuringSplitRead = true;
-        // Concurrent migrator moves bareEvent into scopedKey BEFORE Phase-2 raw read observes it!
-        await this.migrateRawToScoped(sessionName, scopedKey, [bareEvent]);
-      }
-      return [...byEventId.values()].filter((e) => e.sessionId === key).sort((a, b) => a.ts - b.ts);
+    const migrateSpy = vi.spyOn(TimelineDB.prototype, 'migrateRawToScoped').mockResolvedValue();
+    vi.spyOn(TimelineDB.prototype, 'getRecentEvents').mockImplementation(async (key: string) => {
+      if (key === scopedKey) return [scopedEvent];
+      if (key === sessionName) return [bareEvent];
+      return [];
     });
 
     function Probe({ sid }: { sid: string | null }) {
@@ -1455,23 +1371,19 @@ describe('useTimeline window-isolated cache bounds', () => {
     const view = render(h(Probe, { sid: null }));
     view.rerender(h(Probe, { sid: serverId }));
     await waitFor(() => {
-      expect(screen.getByTestId('probe-split-concurrent').textContent).toBe('bare segment|scoped segment');
+      expect(screen.getByTestId('probe-split-concurrent').textContent).toBe('scoped segment');
     });
+    expect(migrateSpy).not.toHaveBeenCalled();
   });
 
-  it('falls back to raw localStorage snapshot when scoped key is empty', () => {
-    // Sibling regression. Snapshot was written under bare sessionId
-    // because `selectedServerId` was null at the time. The synchronous
-    // useState seed must surface that data using the fallback variant.
+  it('does not read or migrate unowned bare localStorage snapshot on null->serverId transition', () => {
     const sessionName = `deck_ls_drift_${Date.now()}`;
     const serverId = `srv-ls-drift-${Date.now()}`;
     const events = makeEvents(sessionName, 3);
-    // Write under the BARE sessionId (the "before serverId resolved" shape).
     localStorage.setItem(
       `rcc_timeline_snapshot:${sessionName}`,
       JSON.stringify(events),
     );
-    // Scoped key has nothing.
     localStorage.removeItem(`rcc_timeline_snapshot:${serverId}:${sessionName}`);
 
     function Probe({ sid }: { sid: string | null }) {
@@ -1482,31 +1394,12 @@ describe('useTimeline window-isolated cache bounds', () => {
     const view = render(h(Probe, { sid: null }));
     view.rerender(h(Probe, { sid: serverId }));
 
-    expect(screen.getByTestId('ls-drift-probe').textContent).toBe('3');
-    // The fallback also migrates the snapshot to the scoped key.
-    expect(localStorage.getItem(`rcc_timeline_snapshot:${serverId}:${sessionName}`)).toBeTruthy();
-    expect(localStorage.getItem(`rcc_timeline_snapshot:${sessionName}`)).toBeNull();
+    expect(screen.getByTestId('ls-drift-probe').textContent).toBe('0');
+    expect(localStorage.getItem(`rcc_timeline_snapshot:${serverId}:${sessionName}`)).toBeNull();
+    expect(localStorage.getItem(`rcc_timeline_snapshot:${sessionName}`)).toBeTruthy();
   });
 
-  it('keeps the raw snapshot when the scoped rewrite cannot be stored', () => {
-    // Data-loss guard for the raw->scoped snapshot migration. It used to depend
-    // on setItem THROWING in order to skip the follow-up remove. Porting it to
-    // the quota-aware writer, which reports failure by RETURNING FALSE, would
-    // delete the only surviving copy of this session's local history.
-    //
-    // The failure injected here is a SecurityError, not QuotaExceededError, and
-    // that distinction is the whole reason this test is deterministic: only a
-    // quota failure triggers safeLocalStorageSetItem's eviction sweep, which
-    // clears every other volatile key -- this session's bare-key snapshot
-    // included -- and would mask what the migration itself did. A blocked or
-    // private-mode store fails without evicting, so the migration's own
-    // behaviour is the only thing that can remove the key.
-    // Fake timers are load-bearing here, not hygiene. This probe is inactive, so
-    // its IndexedDB load is staggered by setTimeout(80) and -- by design -- is
-    // NOT cancelled on cleanup. With real timers a slow machine fires that load
-    // after the injection below is restored, the migration then runs for real,
-    // and it legitimately deletes the raw key. That is what made this test pass
-    // locally and fail on CI: the assertion was observing an unstubbed run.
+  it('keeps the unowned raw snapshot untouched when storage writes are blocked', () => {
     vi.useFakeTimers();
     const sessionName = `deck_ls_denied_${Date.now()}`;
     const serverId = `srv-ls-denied-${Date.now()}`;
@@ -1515,24 +1408,11 @@ describe('useTimeline window-isolated cache bounds', () => {
     localStorage.setItem(rawKey, JSON.stringify(events));
     localStorage.removeItem(`rcc_timeline_snapshot:${serverId}:${sessionName}`);
 
-    // Intercept BOTH shapes. Depending on the jsdom/vitest combination
-    // `localStorage` is either the memory shim installed by the setup file (an
-    // own-property object) or a real Storage whose methods live on the
-    // prototype, and stubbing only one of them silently does nothing.
     const deny = (): never => { throw new DOMException('storage is blocked', 'SecurityError'); };
-    // Always stub the prototype when one exists, unconditionally: jsdom's real
-    // Storage is proxy-backed and an instance-level spy on it can be silently
-    // ignored, and once that happens `window.localStorage.setItem` still equals
-    // the prototype's function — so any check that compares the two to decide
-    // whether the prototype also needs stubbing concludes "no" exactly when the
-    // answer is "yes".
     const spies = [vi.spyOn(window.localStorage, 'setItem').mockImplementation(deny)];
     if (typeof Storage !== 'undefined' && typeof Storage.prototype?.setItem === 'function') {
       spies.push(vi.spyOn(Storage.prototype, 'setItem').mockImplementation(deny));
     }
-    // State the precondition instead of assuming it. An ineffective stub would
-    // otherwise make this test quietly assert nothing and fail later with a
-    // confusing "expected null to be truthy" somewhere else entirely.
     expect(() => localStorage.setItem('rcc_timeline_snapshot:__probe__', 'x')).toThrow();
     expect(spies.length).toBeGreaterThan(0);
 
@@ -1543,18 +1423,8 @@ describe('useTimeline window-isolated cache bounds', () => {
     const view = render(h(Probe, { sid: null }));
     view.rerender(h(Probe, { sid: serverId }));
 
-    // The user still sees their history on this open...
-    expect(screen.getByTestId('ls-denied-probe').textContent).toBe('3');
-    // ...and the only copy of it is still there for the next one.
+    expect(screen.getByTestId('ls-denied-probe').textContent).toBe('0');
     expect(localStorage.getItem(rawKey)).toBeTruthy();
-
-    // Note there is deliberately no restore here. The suite's afterEach already
-    // calls vi.restoreAllMocks(), so the injection stays in force for the whole
-    // test. An earlier version restored in a finally block and asserted after
-    // it, which left a window where a write could succeed -- and then the test
-    // was reporting on a migration that had never been stubbed at all. Whether
-    // the migration runs synchronously in the seed or later is then irrelevant:
-    // every attempt inside this test is denied.
   });
 
   it('stays idle for shell/script sessions with history disabled', async () => {

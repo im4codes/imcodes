@@ -185,6 +185,36 @@ function deleteIndexedDb(name: string): Promise<boolean> {
   });
 }
 
+function upgradeStagingDbSchema(db: IDBDatabase, upgradeTx: IDBTransaction | null): void {
+  if (!db.objectStoreNames.contains(STORE_NAME)) {
+    db.createObjectStore(STORE_NAME, { keyPath: ['sessionId', 'eventId'] });
+  } else if (upgradeTx) {
+    const existingStore = upgradeTx.objectStore(STORE_NAME);
+    if (!Array.isArray(existingStore.keyPath)) {
+      const getAllReq = existingStore.getAll();
+      getAllReq.onsuccess = () => {
+        const rows = Array.isArray(getAllReq.result) ? getAllReq.result as TimelineEvent[] : [];
+        db.deleteObjectStore(STORE_NAME);
+        const nextStore = db.createObjectStore(STORE_NAME, { keyPath: ['sessionId', 'eventId'] });
+        for (const row of rows) {
+          if (row && typeof row.sessionId === 'string' && typeof row.eventId === 'string') {
+            nextStore.put(row);
+          }
+        }
+      };
+      getAllReq.onerror = () => {
+        try { upgradeTx.abort(); } catch { /* ignore */ }
+      };
+    }
+  }
+  if (!db.objectStoreNames.contains(SIGNAL_STORE_NAME)) {
+    db.createObjectStore(SIGNAL_STORE_NAME, { keyPath: ['sessionId', 'type'] });
+  }
+  if (!db.objectStoreNames.contains(COMPACT_STAGING_META_STORE)) {
+    db.createObjectStore(COMPACT_STAGING_META_STORE, { keyPath: 'key' });
+  }
+}
+
 function openStagingDbIfPresent(): Promise<IDBDatabase | null> {
   return new Promise<IDBDatabase | null>((resolve, reject) => {
     let settled = false;
@@ -209,9 +239,16 @@ function openStagingDbIfPresent(): Promise<IDBDatabase | null> {
       return;
     }
     const timer = setTimeout(() => finishReject(new Error('idb_staging_open_timeout')), IDB_OPEN_TIMEOUT_MS);
-    req.onupgradeneeded = () => {
-      created = true;
-      try { req.transaction?.abort(); } catch { /* ignore */ }
+    req.onupgradeneeded = (ev) => {
+      // Only abort when the staging database did not exist (oldVersion === 0).
+      // An existing legacy v1 staging DB (oldVersion > 0) must be upgraded in
+      // place so an interrupted prior compaction backup is never discarded.
+      if (ev.oldVersion === 0) {
+        created = true;
+        try { req.transaction?.abort(); } catch { /* ignore */ }
+        return;
+      }
+      upgradeStagingDbSchema(req.result, req.transaction);
     };
     req.onsuccess = () => {
       if (created) {
@@ -246,32 +283,7 @@ function createStagingDb(): Promise<IDBDatabase | null> {
     }
     const timer = setTimeout(() => resolve(null), IDB_OPEN_TIMEOUT_MS);
     req.onupgradeneeded = () => {
-      const db = req.result;
-      const upgradeTx = req.transaction;
-      if (!db.objectStoreNames.contains(STORE_NAME)) {
-        db.createObjectStore(STORE_NAME, { keyPath: ['sessionId', 'eventId'] });
-      } else if (upgradeTx) {
-        const existingStore = upgradeTx.objectStore(STORE_NAME);
-        if (!Array.isArray(existingStore.keyPath)) {
-          const getAllReq = existingStore.getAll();
-          getAllReq.onsuccess = () => {
-            const rows = Array.isArray(getAllReq.result) ? getAllReq.result as TimelineEvent[] : [];
-            db.deleteObjectStore(STORE_NAME);
-            const nextStore = db.createObjectStore(STORE_NAME, { keyPath: ['sessionId', 'eventId'] });
-            for (const row of rows) {
-              if (row && typeof row.sessionId === 'string' && typeof row.eventId === 'string') {
-                nextStore.put(row);
-              }
-            }
-          };
-        }
-      }
-      if (!db.objectStoreNames.contains(SIGNAL_STORE_NAME)) {
-        db.createObjectStore(SIGNAL_STORE_NAME, { keyPath: ['sessionId', 'type'] });
-      }
-      if (!db.objectStoreNames.contains(COMPACT_STAGING_META_STORE)) {
-        db.createObjectStore(COMPACT_STAGING_META_STORE, { keyPath: 'key' });
-      }
+      upgradeStagingDbSchema(req.result, req.transaction);
     };
     req.onsuccess = () => {
       clearTimeout(timer);
@@ -397,6 +409,8 @@ export class TimelineDB {
   private openPromise: Promise<IDBDatabase | null> | null = null;
   private compactPromise: Promise<TimelineCompactResult> | null = null;
   private cleanupPromise: Promise<void> | null = null;
+  private cleanupGen = 0;
+  private cleanupFailed = false;
   private memoryFallback = new Map<string, TimelineEvent[]>();
   private _memoryOnly = false;
   private lastOpenFailureAt = 0;
@@ -484,9 +498,10 @@ export class TimelineDB {
   }
 
   private async ensureOpen(): Promise<IDBDatabase | null> {
-    if (this.cleanupPromise) {
+    while (this.cleanupPromise) {
       await this.cleanupPromise.catch(() => {});
     }
+    if (this.cleanupFailed) return null;
     if (!this.compactPromise && this.db) return this.db;
     if (this.compactPromise) {
       await this.compactPromise.catch(() => {});
@@ -1475,6 +1490,8 @@ export class TimelineDB {
     maxTotalRows?: number;
   }): Promise<TimelineCompactResult> {
     if (this.compactPromise) return this.compactPromise;
+    const startCleanupGen = this.cleanupGen;
+    const isCleanupSuperseded = () => this.cleanupGen !== startCleanupGen;
     const minUsage = opts?.minEstimatedUsageBytes ?? COMPACT_MIN_ESTIMATED_USAGE_BYTES;
     const maxRows = opts?.maxTotalRows ?? COMPACT_MAX_TOTAL_ROWS;
     if (!opts?.force) {
@@ -1493,6 +1510,9 @@ export class TimelineDB {
         return { compacted: false, reason: 'no_lock_api' };
       }
       const lockedResult = await withOptionalCompactLock('exclusive', async (): Promise<TimelineCompactResult> => {
+        if (isCleanupSuperseded()) {
+          return { compacted: false, reason: 'account_cleanup' };
+        }
         let usageBefore = 0;
         try {
           if (typeof navigator !== 'undefined' && navigator.storage?.estimate) {
@@ -1500,12 +1520,20 @@ export class TimelineDB {
             usageBefore = Number(est.usage || 0);
           }
         } catch { /* ignore */ }
+        if (isCleanupSuperseded()) {
+          return { compacted: false, reason: 'account_cleanup', usageBefore };
+        }
         if (!opts?.force && usageBefore < minUsage) {
           return { compacted: false, reason: 'below_usage_threshold', usageBefore };
         }
 
         const db = this.db ?? await this.openInternal().catch(() => null);
         if (!db) return { compacted: false, reason: 'no_db', usageBefore };
+        if (isCleanupSuperseded()) {
+          try { db.close(); } catch { /* ignore */ }
+          if (this.db === db) { this.db = null; this.openPromise = null; }
+          return { compacted: false, reason: 'account_cleanup', usageBefore };
+        }
 
         // Finish any interrupted prior compaction BEFORE publishing `this.db`
         // so ordinary readers can never observe an unrecovered empty handle.
@@ -1520,6 +1548,11 @@ export class TimelineDB {
           this._memoryOnly = true;
           this.lastOpenFailureAt = 0;
           return { compacted: false, reason: 'recovery_failed', usageBefore };
+        }
+        if (isCleanupSuperseded()) {
+          try { db.close(); } catch { /* ignore */ }
+          if (this.db === db) { this.db = null; this.openPromise = null; }
+          return { compacted: false, reason: 'account_cleanup', usageBefore };
         }
         this.db = db;
 
@@ -1580,17 +1613,32 @@ export class TimelineDB {
           'idb_compact_export_timeout',
         ).catch((err) => err instanceof Error && err.message === 'compact_too_large' ? 'too_large' as const : null);
 
+        if (isCleanupSuperseded()) {
+          try { db.close(); } catch { /* ignore */ }
+          if (this.db === db) { this.db = null; this.openPromise = null; }
+          return { compacted: false, reason: 'account_cleanup', usageBefore };
+        }
         if (!exported || exported === 'too_large') {
           return { compacted: false, reason: exported === 'too_large' ? 'snapshot_too_large' : 'export_failed', usageBefore };
         }
 
         // Persist and verify durable staging backup BEFORE closing or deleting source DB.
         await deleteIndexedDb(COMPACT_STAGING_DB_NAME);
+        if (isCleanupSuperseded()) {
+          try { db.close(); } catch { /* ignore */ }
+          if (this.db === db) { this.db = null; this.openPromise = null; }
+          return { compacted: false, reason: 'account_cleanup', usageBefore };
+        }
         const stagingDb = await createStagingDb();
         if (!stagingDb) {
           return { compacted: false, reason: 'staging_open_failed', usageBefore };
         }
         try {
+          if (isCleanupSuperseded()) {
+            try { stagingDb.close(); } catch { /* ignore */ }
+            await deleteIndexedDb(COMPACT_STAGING_DB_NAME);
+            return { compacted: false, reason: 'account_cleanup', usageBefore };
+          }
           const initialMeta: CompactStagingMeta = {
             key: COMPACT_STAGING_META_KEY,
             status: 'staging',
@@ -1617,6 +1665,11 @@ export class TimelineDB {
           if (stagedCounts.events !== exported.events.length || stagedCounts.signals !== exported.signals.length) {
             throw new Error('idb_staging_count_mismatch');
           }
+          if (isCleanupSuperseded()) {
+            try { stagingDb.close(); } catch { /* ignore */ }
+            await deleteIndexedDb(COMPACT_STAGING_DB_NAME);
+            return { compacted: false, reason: 'account_cleanup', usageBefore };
+          }
           // Re-check source counts just before marking ready so concurrent writes aren't dropped.
           const liveCountsBeforeDelete = await readStoreCounts(db);
           if (liveCountsBeforeDelete.events !== counts.events || liveCountsBeforeDelete.signals !== counts.signals) {
@@ -1640,6 +1693,13 @@ export class TimelineDB {
           return { compacted: false, reason: 'staging_failed', usageBefore };
         }
 
+        if (isCleanupSuperseded()) {
+          try { db.close(); } catch { /* ignore */ }
+          if (this.db === db) { this.db = null; this.openPromise = null; }
+          await deleteIndexedDb(COMPACT_STAGING_DB_NAME);
+          return { compacted: false, reason: 'account_cleanup', usageBefore };
+        }
+
         // Close current handle and physically unlink the bloated SQLite file.
         this.openGen += 1;
         try { db.close(); } catch { /* ignore */ }
@@ -1647,6 +1707,11 @@ export class TimelineDB {
         this.openPromise = null;
 
         const deletedOk = await deleteIndexedDb(DB_NAME);
+
+        if (isCleanupSuperseded()) {
+          await deleteIndexedDb(COMPACT_STAGING_DB_NAME);
+          return { compacted: false, reason: 'account_cleanup', usageBefore };
+        }
 
         if (!deletedOk) {
           // NEVER delete the ready staging DB when deleteDatabase was blocked or
@@ -1670,6 +1735,11 @@ export class TimelineDB {
           this.lastOpenFailureAt = 0;
           return { compacted: false, reason: 'reopen_failed', usageBefore };
         }
+        if (isCleanupSuperseded()) {
+          try { reopened.close(); } catch { /* ignore */ }
+          await deleteIndexedDb(COMPACT_STAGING_DB_NAME);
+          return { compacted: false, reason: 'account_cleanup', usageBefore };
+        }
 
         // Restore idempotently from the durable staging database BEFORE publishing
         // `this.db`. On any failure (e.g. QuotaExceededError), close the partial
@@ -1684,6 +1754,12 @@ export class TimelineDB {
           this._memoryOnly = true;
           this.lastOpenFailureAt = 0;
           throw err;
+        }
+        if (isCleanupSuperseded()) {
+          try { reopened.close(); } catch { /* ignore */ }
+          this.db = null;
+          this.openPromise = null;
+          return { compacted: false, reason: 'account_cleanup', usageBefore };
         }
         this.db = reopened;
         this._memoryOnly = false;
@@ -1710,46 +1786,84 @@ export class TimelineDB {
 
   /**
    * Purge all in-memory and IndexedDB timeline data across account switch or
-   * full sign-out. Clears live stores before deleting the database so rows are
-   * wiped immediately even if another handle momentarily blocks deleteDatabase.
+   * full sign-out. Synchronously bumps `cleanupGen` to abort any in-flight
+   * compaction, serializes with the compaction exclusive lock, clears live
+   * stores, deletes both main and staging databases, and fails closed
+   * (`cleanupFailed`) if deletion does not complete so a new account can never
+   * read the prior account's database.
    */
   async clearAllForAccountCleanup(): Promise<void> {
+    this.cleanupGen += 1;
+    this.openGen += 1;
+    this.memoryFallback.clear();
+    this.pendingMigrations.clear();
+    this.migrationGenerations.clear();
     const prev = this.cleanupPromise ?? Promise.resolve();
+    const capturedDb = this.db;
+    this.db = null;
+    this.openPromise = null;
+    this._memoryOnly = false;
+    this.lastOpenFailureAt = 0;
+
     const run = prev
       .catch(() => {})
       .then(async () => {
-        this.openGen += 1;
-        this.memoryFallback.clear();
-        this.pendingMigrations.clear();
-        this.migrationGenerations.clear();
-        const existingDb = this.db;
-        this.db = null;
-        this.openPromise = null;
-        this._memoryOnly = false;
-        this.lastOpenFailureAt = 0;
+        const performCleanup = async (): Promise<void> => {
+          this.memoryFallback.clear();
+          this.pendingMigrations.clear();
+          this.migrationGenerations.clear();
+          const existingDb = this.db ?? capturedDb;
+          this.db = null;
+          this.openPromise = null;
 
-        if (typeof indexedDB === 'undefined') return;
-        if (existingDb) {
-          const storeNames = [STORE_NAME, SIGNAL_STORE_NAME].filter((name) => (
-            existingDb.objectStoreNames.contains(name)
-          ));
-          if (storeNames.length > 0) {
-            await runIdbTx<void>((resolve, reject, touch) => {
-              const tx = existingDb.transaction(storeNames, 'readwrite');
-              for (const name of storeNames) {
-                tx.objectStore(name).clear();
-              }
-              touch();
-              tx.oncomplete = () => resolve();
-              tx.onerror = () => reject(tx.error);
-              tx.onabort = () => reject(tx.error);
-              return tx;
-            }, 'idb_account_clear_timeout').catch(() => {});
+          if (typeof indexedDB === 'undefined') {
+            this.cleanupFailed = false;
+            return;
           }
-          try { existingDb.close(); } catch { /* ignore */ }
+          if (existingDb) {
+            const storeNames = [STORE_NAME, SIGNAL_STORE_NAME].filter((name) => {
+              try {
+                return existingDb.objectStoreNames.contains(name);
+              } catch {
+                return false;
+              }
+            });
+            if (storeNames.length > 0) {
+              await runIdbTx<void>((resolve, reject, touch) => {
+                const tx = existingDb.transaction(storeNames, 'readwrite');
+                for (const name of storeNames) {
+                  tx.objectStore(name).clear();
+                }
+                touch();
+                tx.oncomplete = () => resolve();
+                tx.onerror = () => reject(tx.error);
+                tx.onabort = () => reject(tx.error);
+                return tx;
+              }, 'idb_account_clear_timeout').catch(() => {});
+            }
+            try { existingDb.close(); } catch { /* ignore */ }
+          }
+          const deletedStaging = await deleteIndexedDb(COMPACT_STAGING_DB_NAME).catch(() => false);
+          const deletedMain = await deleteIndexedDb(DB_NAME).catch(() => false);
+          if (!deletedStaging || !deletedMain) {
+            // Fail closed so the next account cannot open and read an undeleted DB.
+            this.cleanupFailed = true;
+            this._memoryOnly = true;
+            this.lastOpenFailureAt = 0;
+          } else {
+            this.cleanupFailed = false;
+            this._memoryOnly = false;
+            this.lastOpenFailureAt = 0;
+          }
+        };
+
+        const hasLockApi = typeof navigator !== 'undefined'
+          && typeof (navigator as Navigator & { locks?: { request?: unknown } }).locks?.request === 'function';
+        if (hasLockApi) {
+          await withOptionalCompactLock('exclusive-wait', performCleanup);
+        } else {
+          await performCleanup();
         }
-        await deleteIndexedDb(COMPACT_STAGING_DB_NAME).catch(() => false);
-        await deleteIndexedDb(DB_NAME).catch(() => false);
       });
     this.cleanupPromise = run;
     try {

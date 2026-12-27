@@ -1553,5 +1553,161 @@ describe('TimelineDB — timeout heartbeat, wedged stall abort & recovery', () =
     expect(await reopened.getRecentEvents('srvA:deck_cd_brain', { limit: 10 })).toEqual([]);
     reopened.close();
   });
+
+  it('Round2 P0-1: recovers legacy v1 ready compaction staging backup into empty v3 source DB', async () => {
+    await Promise.all([
+      new Promise<void>((resolve) => {
+        const req = indexedDB.deleteDatabase('imcodes-timeline');
+        req.onsuccess = () => resolve();
+        req.onerror = () => resolve();
+        req.onblocked = () => resolve();
+      }),
+      new Promise<void>((resolve) => {
+        const req = indexedDB.deleteDatabase('imcodes-timeline-compact-staging');
+        req.onsuccess = () => resolve();
+        req.onerror = () => resolve();
+        req.onblocked = () => resolve();
+      }),
+    ]);
+
+    // Seed a legacy v1 staging DB (keyPath: 'eventId') with status='ready'.
+    await new Promise<void>((resolve, reject) => {
+      const req = indexedDB.open('imcodes-timeline-compact-staging', 1);
+      req.onupgradeneeded = () => {
+        const sdb = req.result;
+        sdb.createObjectStore('events', { keyPath: 'eventId' });
+        sdb.createObjectStore('signals', { keyPath: ['sessionId', 'type'] });
+        sdb.createObjectStore('meta', { keyPath: 'key' });
+      };
+      req.onsuccess = () => {
+        const sdb = req.result;
+        const tx = sdb.transaction(['events', 'signals', 'meta'], 'readwrite');
+        tx.objectStore('events').put(ev('v1-staged-1', 'srvA:deck_cd_brain', 1000));
+        tx.objectStore('signals').put({ ...ev('v1-staged-sig', 'srvA:deck_cd_brain', 2000), type: 'session.state' });
+        tx.objectStore('meta').put({
+          key: 'state',
+          status: 'ready',
+          sourceDbName: 'imcodes-timeline',
+          eventCount: 1,
+          signalCount: 1,
+          createdAt: Date.now(),
+        });
+        tx.oncomplete = () => { sdb.close(); resolve(); };
+        tx.onerror = () => reject(tx.error);
+      };
+      req.onerror = () => reject(req.error);
+    });
+
+    const db = new TimelineDB();
+    await db.open();
+    const restored = await db.getRecentEvents('srvA:deck_cd_brain', { limit: 10 });
+    expect(restored.map((e) => e.eventId)).toEqual(['v1-staged-1', 'v1-staged-sig']);
+
+    // Verify v3 composite keyPath works after recovery (same eventId under another scope coexists).
+    await db.putEvents([{ ...ev('v1-staged-1', 'srvB:deck_cd_brain', 3000), payload: { text: 'srvB-after-recover' } }]);
+    expect((await db.getRecentEvents('srvA:deck_cd_brain', { limit: 10 })).find((e) => e.eventId === 'v1-staged-1')?.payload.text).toBe('v1-staged-1');
+    expect((await db.getRecentEvents('srvB:deck_cd_brain', { limit: 10 })).map((e) => e.payload.text)).toEqual(['srvB-after-recover']);
+    db.close();
+  });
+
+  it('Round2 P0-2: aborts in-flight compaction when account cleanup runs after export pause so old history is never restored', async () => {
+    const db = new TimelineDB();
+    await db.open();
+    await db.putEvents([ev('acct-a-compact', 'srvA:deck_cd_brain', 1000)]);
+
+    const prevLocks = (navigator as Navigator & { locks?: unknown }).locks;
+    let lockChain = Promise.resolve();
+    Object.defineProperty(navigator, 'locks', {
+      configurable: true,
+      value: {
+        request: async (_name: string, opts: { mode?: string; ifAvailable?: boolean }, cb: (lock: unknown) => Promise<unknown>) => {
+          if (opts.ifAvailable && opts.mode === 'exclusive') {
+            return cb({});
+          }
+          const run = lockChain.then(() => cb({}));
+          lockChain = run.then(() => undefined, () => undefined);
+          return run;
+        },
+      },
+    });
+
+    const origTx = IDBDatabase.prototype.transaction;
+    let paused = false;
+    let exportPausedResolve!: () => void;
+    const exportPaused = new Promise<void>((r) => { exportPausedResolve = r; });
+    let releaseCompact!: () => void;
+    IDBDatabase.prototype.transaction = function (this: IDBDatabase, storeNames: string | Iterable<string>, mode?: IDBTransactionMode, options?: IDBTransactionOptions) {
+      const tx = origTx.call(this, storeNames as string, mode, options);
+      if (!paused && this.name === 'imcodes-timeline' && mode === 'readonly') {
+        paused = true;
+        let realOnComplete: IDBTransaction['oncomplete'] = null;
+        let wrappedOnComplete: IDBTransaction['oncomplete'] = null;
+        Object.defineProperty(tx, 'oncomplete', {
+          configurable: true,
+          get: () => wrappedOnComplete,
+          set: (fn: IDBTransaction['oncomplete']) => {
+            realOnComplete = fn;
+            wrappedOnComplete = fn
+              ? function (this: IDBTransaction, evObj: Event) {
+                exportPausedResolve();
+                void new Promise<void>((r) => { releaseCompact = r; }).then(() => {
+                  realOnComplete?.call(this, evObj);
+                });
+              }
+              : null;
+          },
+        });
+      }
+      return tx;
+    };
+
+    try {
+      const compactPromise = db.compactIfBloated({ force: true });
+      await exportPaused;
+
+      // Trigger account cleanup while compaction is paused mid-flight after export.
+      const cleanupPromise = db.clearAllForAccountCleanup();
+      releaseCompact();
+      const [compactRes] = await Promise.all([compactPromise, cleanupPromise]);
+      expect(compactRes.compacted).toBe(false);
+      expect(compactRes.reason).toBe('account_cleanup');
+
+      const reopened = new TimelineDB();
+      await reopened.open();
+      expect(await reopened.getRecentEvents('srvA:deck_cd_brain', { limit: 10 })).toEqual([]);
+      reopened.close();
+    } finally {
+      releaseCompact?.();
+      IDBDatabase.prototype.transaction = origTx;
+      Object.defineProperty(navigator, 'locks', { configurable: true, value: prevLocks });
+    }
+  });
+
+  it('Round2 P0-2: fails closed so new account cannot read old DB when deleteDatabase fails during cleanup', async () => {
+    const db = new TimelineDB();
+    await db.open();
+    await db.putEvents([ev('undeleted-secret', 'srvA:deck_cd_brain', 1000)]);
+
+    const origDelete = indexedDB.deleteDatabase.bind(indexedDB);
+    indexedDB.deleteDatabase = (() => {
+      const fakeReq: Record<string, unknown> = {};
+      setTimeout(() => {
+        if (typeof fakeReq.onerror === 'function') (fakeReq.onerror as () => void)();
+      }, 0);
+      return fakeReq as unknown as IDBOpenDBRequest;
+    }) as typeof indexedDB.deleteDatabase;
+
+    try {
+      await db.clearAllForAccountCleanup();
+      expect(await db.getRecentEvents('srvA:deck_cd_brain', { limit: 10 })).toEqual([]);
+    } finally {
+      indexedDB.deleteDatabase = origDelete;
+    }
+    // Subsequent successful cleanup lifts the fail-closed latch cleanly.
+    await db.clearAllForAccountCleanup();
+    await db.open();
+    expect(await db.getRecentEvents('srvA:deck_cd_brain', { limit: 10 })).toEqual([]);
+    db.close();
+  });
 });
 
