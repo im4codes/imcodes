@@ -21,7 +21,9 @@ import { usePendingDaemonModelSwitch } from '../hooks/usePendingDaemonModelSwitc
 import { collectHistoryAskQuestionSnapshot, type HistoryAskQuestionSnapshot, type TrailingAskQuestion } from '../find-pending-question.js';
 import { getActiveThinkingTs, getActiveStatusText, getTailSessionStateInfo, hasActiveToolCall } from '../thinking-utils.js';
 import { hasActiveTimelineTurn, hasPendingUserSend } from '../timeline-running.js';
-import { recordCost } from '../cost-tracker.js';
+import { recordCost, type CostTrackerScope } from '../cost-tracker.js';
+import { doesWsMatchTarget } from '../ws-target-guard.js';
+import { normalizeRelayOrigin } from '../multi-relay.js';
 import { resolveAuthoritativeTimelineSignals, resolveTimelineBackedSessionState } from '../session-live-status.js';
 import type { UseQuickDataResult } from './QuickInputPanel.js';
 import { formatLabel } from '../format-label.js';
@@ -415,11 +417,25 @@ export function SessionPane({
     return null;
   }, [timelineEvents]);
 
+  const normalizedPropRelayOrigin = externalRelayOrigin !== undefined
+    ? (externalRelayOrigin ? normalizeRelayOrigin(externalRelayOrigin) : null)
+    : undefined;
+  const matchedWs = ws && doesWsMatchTarget(ws, serverId, normalizedPropRelayOrigin) ? ws : null;
+  const resolvedExternalRelayOrigin = normalizedPropRelayOrigin !== undefined
+    ? normalizedPropRelayOrigin
+    : (matchedWs ? normalizeRelayOrigin(matchedWs.getExternalRelayOrigin?.() ?? null) : null);
+  const resolvedAccountUserId = matchedWs?.getExplicitAccountUserId?.();
+  const costScope = useMemo<CostTrackerScope>(() => ({
+    serverId,
+    externalRelayOrigin: resolvedExternalRelayOrigin,
+    ...(resolvedAccountUserId !== undefined ? { accountUserId: resolvedAccountUserId } : {}),
+  }), [resolvedAccountUserId, resolvedExternalRelayOrigin, serverId]);
+
   useEffect(() => {
     if (lastCostEvent?.costUsd) {
-      recordCost(sessionName, lastCostEvent.costUsd);
+      recordCost(sessionName, lastCostEvent.costUsd, costScope);
     }
-  }, [lastCostEvent?.costUsd, sessionName]);
+  }, [costScope, lastCostEvent?.costUsd, sessionName]);
 
   const rawActiveThinkingTs = useMemo(() => getActiveThinkingTs(timelineEvents), [timelineEvents]);
   const rawStatusText = useMemo(() => getActiveStatusText(timelineEvents), [timelineEvents]);
@@ -678,6 +694,9 @@ export function SessionPane({
         <UsageFooter
           usage={lastUsage ?? { inputTokens: 0, cacheTokens: 0, contextWindow: 0 }}
           sessionName={sessionName}
+          serverId={serverId}
+          externalRelayOrigin={resolvedExternalRelayOrigin}
+          {...(resolvedAccountUserId !== undefined ? { accountUserId: resolvedAccountUserId } : {})}
           sessionState={liveSessionState}
           agentType={session.agentType}
           wsClient={ws}

@@ -7,7 +7,7 @@ import { useState, useRef, useCallback, useEffect, useLayoutEffect, useMemo } fr
 import { createPortal } from 'preact/compat';
 import { useTranslation } from 'react-i18next';
 import { getActiveThinkingTs, getActiveStatusText, getTailSessionStateInfo, hasActiveToolCall } from '../thinking-utils.js';
-import { recordCost } from '../cost-tracker.js';
+import { recordCost, type CostTrackerScope } from '../cost-tracker.js';
 import { resolveAuthoritativeTimelineSignals, resolveTimelineBackedSessionState } from '../session-live-status.js';
 import { formatLabel } from '../format-label.js';
 import { TerminalView } from './TerminalView.js';
@@ -1036,12 +1036,23 @@ export function SubSessionWindow({
     return null;
   }, [events]);
 
+  const effectiveCostServerId = serverId ?? sub.serverId ?? null;
+  const resolvedExternalRelayOrigin = normalizedPropRelayOrigin !== undefined
+    ? normalizedPropRelayOrigin
+    : (matchedWs ? normalizeRelayOrigin(matchedWs.getExternalRelayOrigin?.() ?? null) : null);
+  const resolvedAccountUserId = matchedWs?.getExplicitAccountUserId?.();
+  const costScope = useMemo<CostTrackerScope>(() => ({
+    serverId: effectiveCostServerId,
+    externalRelayOrigin: resolvedExternalRelayOrigin,
+    ...(resolvedAccountUserId !== undefined ? { accountUserId: resolvedAccountUserId } : {}),
+  }), [effectiveCostServerId, resolvedAccountUserId, resolvedExternalRelayOrigin]);
+
   // Record cost delta to ledger whenever costUsd increases
   useEffect(() => {
     if (lastCostEvent?.costUsd) {
-      recordCost(sub.sessionName, lastCostEvent.costUsd);
+      recordCost(sub.sessionName, lastCostEvent.costUsd, costScope);
     }
-  }, [lastCostEvent?.costUsd, sub.sessionName]);
+  }, [costScope, lastCostEvent?.costUsd, sub.sessionName]);
 
   const [vvh, setVvh] = useState(() => window.visualViewport?.height ?? window.innerHeight);
   const [, setUiZoomTick] = useState(0);
@@ -1435,6 +1446,9 @@ export function SubSessionWindow({
         <UsageFooter
           usage={lastUsage ?? { inputTokens: 0, cacheTokens: 0, contextWindow: 0 }}
           sessionName={sub.sessionName}
+          serverId={effectiveCostServerId}
+          externalRelayOrigin={resolvedExternalRelayOrigin}
+          {...(resolvedAccountUserId !== undefined ? { accountUserId: resolvedAccountUserId } : {})}
           sessionState={liveSessionState}
           agentType={sessionInfo?.agentType}
           wsClient={ws}

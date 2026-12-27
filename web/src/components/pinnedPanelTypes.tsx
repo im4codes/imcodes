@@ -189,6 +189,8 @@ function SubSessionContent({ panel, ctx }: { panel: PinnedPanel; ctx: PanelRende
         <UsageFooter
           usage={lastUsage ?? { inputTokens: 0, cacheTokens: 0, contextWindow: 0 }}
           sessionName={sessionName}
+          serverId={ctx.serverId}
+          {...(ctx.externalRelayOrigin !== undefined ? { externalRelayOrigin: ctx.externalRelayOrigin } : {})}
           sessionState={liveSessionState}
           agentType={liveSub.type}
           wsClient={ctx.ws}

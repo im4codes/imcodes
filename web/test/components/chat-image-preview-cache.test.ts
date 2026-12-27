@@ -1073,7 +1073,7 @@ describe('chat local image preview cache boundary (tsk_5rf R2)', () => {
     } = await import('../../src/attachment-preview-cache.js');
 
     const daemonPath = '/repo/live-shot.png';
-    rememberAttachmentPreview(daemonPath, new File(['v1'], 'live-shot.png', { type: 'image/png' }));
+    rememberAttachmentPreview(daemonPath, new File(['v1'], 'live-shot.png', { type: 'image/png' }), { serverId: 'srv-cv', sessionName: 'deck_cv_test' });
     const fsReadFile = vi.fn();
     const handlers = new Set<(msg: any) => void>();
     let seq = 0;
@@ -1191,7 +1191,7 @@ describe('chat local image preview cache boundary (tsk_5rf R2)', () => {
         expect(document.querySelector('.fb-lightbox img')?.getAttribute('src')).toBe('data:image/png;base64,VjQ=');
       });
     } finally {
-      forgetAttachmentPreview(daemonPath);
+      forgetAttachmentPreview(daemonPath, undefined, { serverId: 'srv-cv', sessionName: 'deck_cv_test' });
     }
   });
 
@@ -1275,7 +1275,7 @@ describe('chat local image preview cache boundary (tsk_5rf R2)', () => {
     const origNow = Date.now;
     let fakeNow = 1_000_000;
     Date.now = () => fakeNow;
-    rememberAttachmentPreview(daemonPath, new File(['v1'], 'grace-shot.png', { type: 'image/png' }));
+    rememberAttachmentPreview(daemonPath, new File(['v1'], 'grace-shot.png', { type: 'image/png' }), { serverId: 'srv-grace', sessionName: 'deck_grace_test' });
 
     const fsReadFile = vi.fn(() => 'req-grace');
     const handlers = new Set<(msg: any) => void>();
@@ -1319,7 +1319,7 @@ describe('chat local image preview cache boundary (tsk_5rf R2)', () => {
       // Scope switch preserves freshly registered grace timer in the new scope
       fsReadFile.mockClear();
       const scope2Path = '/repo/grace-scope2.png';
-      rememberAttachmentPreview(scope2Path, new File(['s2'], 'grace-scope2.png', { type: 'image/png' }));
+      rememberAttachmentPreview(scope2Path, new File(['s2'], 'grace-scope2.png', { type: 'image/png' }), { serverId: 'srv-grace', sessionName: 'deck_grace_scope2' });
       rerender(renderChat([
         {
           eventId: 'u-grace-2',
@@ -1339,16 +1339,16 @@ describe('chat local image preview cache boundary (tsk_5rf R2)', () => {
       expect(fsReadFile).toHaveBeenCalledWith(scope2Path, 'deck_grace_scope2', { chatFileReference: true });
 
       unmount();
-      forgetAttachmentPreview(scope2Path);
+      forgetAttachmentPreview(scope2Path, undefined, { serverId: 'srv-grace', sessionName: 'deck_grace_scope2' });
     } finally {
       vi.useRealTimers();
       Date.now = origNow;
-      forgetAttachmentPreview(daemonPath);
+      forgetAttachmentPreview(daemonPath, undefined, { serverId: 'srv-grace', sessionName: 'deck_grace_test' });
     }
 
     // B. Streaming assistant.text completing in the same render batch as an appended tool.result AND after prepended history
     const streamPath = '/repo/stream-done.png';
-    rememberAttachmentPreview(streamPath, new File(['s1'], 'stream-done.png', { type: 'image/png' }));
+    rememberAttachmentPreview(streamPath, new File(['s1'], 'stream-done.png', { type: 'image/png' }), { serverId: 'srv-stream', sessionName: 'deck_stream_test' });
     const streamRead = vi.fn(() => 'req-stream');
     const streamWs = {
       connected: true,
@@ -1389,7 +1389,7 @@ describe('chat local image preview cache boundary (tsk_5rf R2)', () => {
       ]));
       await waitFor(() => expect(streamRead.mock.calls.filter((c) => c[0] === streamPath)).toHaveLength(1));
     } finally {
-      forgetAttachmentPreview(streamPath);
+      forgetAttachmentPreview(streamPath, undefined, { serverId: 'srv-stream', sessionName: 'deck_stream_test' });
     }
   });
 });

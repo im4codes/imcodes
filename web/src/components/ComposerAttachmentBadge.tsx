@@ -2,7 +2,12 @@ import { createPortal } from 'preact/compat';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import { buildAttachmentDownloadUrl } from '../api.js';
-import { forgetAttachmentPreview, getAttachmentPreview, isPreviewableImageName } from '../attachment-preview-cache.js';
+import {
+  forgetAttachmentPreview,
+  getAttachmentPreview,
+  isPreviewableImageName,
+  type AttachmentPreviewScope,
+} from '../attachment-preview-cache.js';
 import { ATTACHMENT_PREVIEW_CHROME, ATTACHMENT_PREVIEW_MARGIN_PX, attachmentPreviewLeft, attachmentPreviewSize } from '../attachment-preview-size.js';
 import { isHoverPreviewSuppressed, onHoverPreviewSuppressed } from '../hover-preview-gate.js';
 import { ImageLightbox } from './ImageLightbox.js';
@@ -28,7 +33,10 @@ export interface ComposerAttachmentBadgeProps {
   attachmentId?: string;
   serverId?: string;
   sessionName?: string;
+  /** Session name used for local attachment preview cache scoping (independent of download share scoping). */
+  previewSessionName?: string | null;
   externalRelayOrigin?: string | null;
+  accountUserId?: string | null;
   removing: boolean;
   onRemove(): void;
 }
@@ -39,16 +47,22 @@ export interface ComposerAttachmentBadgeProps {
  * chips can be told apart.
  */
 export function ComposerAttachmentBadge({
-  seq, name, path, attachmentId, serverId, sessionName, externalRelayOrigin, removing, onRemove,
+  seq, name, path, attachmentId, serverId, sessionName, previewSessionName, externalRelayOrigin, accountUserId, removing, onRemove,
 }: ComposerAttachmentBadgeProps) {
   const { t } = useTranslation();
+  const previewScope: AttachmentPreviewScope = {
+    ...(externalRelayOrigin !== undefined ? { externalRelayOrigin } : {}),
+    ...(accountUserId !== undefined ? { accountUserId } : {}),
+    serverId: serverId ?? null,
+    sessionName: (previewSessionName ?? sessionName) ?? null,
+  };
   // Keep the user-facing name untouched, but use the shared cross-platform
   // basename when deciding whether a restored upload is previewable.
   const storageName = sanitizeUploadFilename(name);
   const isImage = isPreviewableImageName(name) || isPreviewableImageName(storageName) || isPreviewableImageName(path);
   const badgeRef = useRef<HTMLSpanElement | null>(null);
   const hoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const [src, setSrc] = useState<string | null>(() => (isImage ? getAttachmentPreview(path) ?? null : null));
+  const [src, setSrc] = useState<string | null>(() => (isImage ? getAttachmentPreview(path, previewScope) ?? null : null));
   const [failed, setFailed] = useState(false);
   // The local copy is tried first; when the page cannot show it (a policy that blocks blob: images, a codec the webview lacks)
   // the uploaded file's authenticated download URL is tried once before giving up.
@@ -63,7 +77,7 @@ export function ComposerAttachmentBadge({
   // the authenticated download URL of the uploaded file.
   const ensureSource = () => {
     if (!isImage || src || failed) return;
-    const local = getAttachmentPreview(path);
+    const local = getAttachmentPreview(path, previewScope);
     if (local) { setSrc(local); return; }
     loadRemoteSource();
   };
@@ -82,7 +96,7 @@ export function ComposerAttachmentBadge({
   // The <img> reported an error for the current source.
   const onImageError = () => {
     if (src && src.startsWith('blob:')) {
-      forgetAttachmentPreview(path);
+      forgetAttachmentPreview(path, src, previewScope);
       setSrc(null);
       loadRemoteSource();
       return;

@@ -102,7 +102,7 @@ describe('ComposerAttachmentBadge', () => {
   // The live server's CSP had no `blob:` in img-src, so a chip's local preview <img src="blob:..."> never loaded (the
   // browser blocks it and fires `error`). The chip must then use the uploaded file's download URL instead of staying blank.
   it('hover: a local preview the page refuses to load falls back to the download URL', async () => {
-    rememberAttachmentPreview(base.path, new File(['x'], 'image.png', { type: 'image/png' }));
+    rememberAttachmentPreview(base.path, new File(['x'], 'image.png', { type: 'image/png' }), { serverId: 's1', sessionName: 'deck_x' });
     const { container } = render(<ComposerAttachmentBadge {...base} attachmentId="att1" serverId="s1" sessionName="deck_x" />);
     enter(container.querySelector('.attachment-badge')!, 'mouse');
     act(() => { vi.advanceTimersByTime(200); });
@@ -118,7 +118,7 @@ describe('ComposerAttachmentBadge', () => {
   });
 
   it('tap: the full preview falls back the same way, and once the download URL fails too it says so', async () => {
-    rememberAttachmentPreview(base.path, new File(['x'], 'image.png', { type: 'image/png' }));
+    rememberAttachmentPreview(base.path, new File(['x'], 'image.png', { type: 'image/png' }), { serverId: 's1' });
     const { container, getByRole, getByTestId } = render(<ComposerAttachmentBadge {...base} attachmentId="att1" serverId="s1" />);
     fireEvent.click(getByRole('button', { name: /upload\.preview_attachment/ }));
     expect(getByTestId('lightbox').getAttribute('data-src')).toBe('blob:local-1');
@@ -146,7 +146,7 @@ describe('ComposerAttachmentBadge', () => {
     const paths = ['/tmp/up/a/one.png', '/tmp/up/b/two.jpg'];
     let counter = 0;
     (URL as unknown as { createObjectURL: unknown }).createObjectURL = vi.fn(() => `blob:local-${++counter}`);
-    for (const path of paths) rememberAttachmentPreview(path, new File(['x'], path.split('/').pop()!, { type: 'image/png' }));
+    for (const path of paths) rememberAttachmentPreview(path, new File(['x'], path.split('/').pop()!, { type: 'image/png' }), { serverId: 's1' });
     const { container } = render(
       <>
         <ComposerAttachmentBadge {...base} seq={1} name="one.png" path={paths[0]!} attachmentId="aaa" serverId="s1" />
@@ -163,7 +163,7 @@ describe('ComposerAttachmentBadge', () => {
       expect((document.querySelector('.attachment-hover-preview img') as HTMLImageElement).getAttribute('src')).toBe(`https://srv/dl/${index === 0 ? 'aaa' : 'bbb'}`);
       firePointer(badge, 'leave', 'mouse');
     }
-    for (const path of paths) forgetAttachmentPreview(path);
+    for (const path of paths) forgetAttachmentPreview(path, undefined, { serverId: 's1' });
   });
 
   it('keeps the serverId in the restored preview URL instead of using a host-global route', async () => {
@@ -365,7 +365,7 @@ describe('ComposerAttachmentBadge', () => {
 
     it('the size follows the source: after a fallback to the download URL the new picture is measured again', async () => {
       setViewport(1440, 900);
-      rememberAttachmentPreview(base.path, new File(['x'], 'image.png', { type: 'image/png' }));
+      rememberAttachmentPreview(base.path, new File(['x'], 'image.png', { type: 'image/png' }), { serverId: 's1' });
       const { container } = render(<ComposerAttachmentBadge {...base} attachmentId="att1" serverId="s1" />);
       enter(chipAt(container, { left: 40, top: 840 }), 'mouse');
       act(() => { vi.advanceTimersByTime(200); });

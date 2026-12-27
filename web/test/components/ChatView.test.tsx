@@ -5709,7 +5709,10 @@ describe('ChatView', () => {
     };
 
     try {
-      rememberAttachmentPreview(daemonPath, new File(['png'], 'shot.png', { type: 'image/png' }));
+      rememberAttachmentPreview(daemonPath, new File(['png'], 'shot.png', { type: 'image/png' }), {
+        serverId: 'srv-img',
+        sessionName: 'deck_img_test',
+      });
 
       const { container } = render(
         <ChatView
@@ -5762,7 +5765,10 @@ describe('ChatView', () => {
       });
       await waitFor(() => expect(container.querySelector('.chat-local-image-preview-img')?.getAttribute('src')).toBe('data:image/png;base64,AAAA'));
     } finally {
-      forgetAttachmentPreview(daemonPath);
+      forgetAttachmentPreview(daemonPath, undefined, {
+        serverId: 'srv-img',
+        sessionName: 'deck_img_test',
+      });
       if (origCreateObjectURL) Object.defineProperty(URL, 'createObjectURL', origCreateObjectURL);
       else delete (URL as unknown as Record<string, unknown>).createObjectURL;
       if (origRevokeObjectURL) Object.defineProperty(URL, 'revokeObjectURL', origRevokeObjectURL);

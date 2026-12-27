@@ -43,7 +43,12 @@ import {
 } from '../util/haptics.js';
 import { WEB_UNLOCK_COALESCE_MS } from '@shared/scale-limits.js';
 import { isPreviewHandleRefreshableFailure } from '@shared/direct-file-transfer.js';
-import { forgetAttachmentPreview, getAttachmentPreview, getAttachmentPreviewMeta } from '../attachment-preview-cache.js';
+import {
+  forgetAttachmentPreview,
+  getAttachmentPreview,
+  getAttachmentPreviewMeta,
+  type AttachmentPreviewScope,
+} from '../attachment-preview-cache.js';
 import { CopiedIcon, CopyIcon, QuoteIcon } from './ActionIcons.js';
 import { ConfirmButton } from './ConfirmButton.js';
 import { isAutoLoginCapableAgentType, type AutoLoginCapableAgentType } from '@shared/provider-auth.js';
@@ -4149,9 +4154,11 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   const normalizedPropRelayOrigin = externalRelayOriginProp !== undefined
     ? (externalRelayOriginProp ? normalizeRelayOrigin(externalRelayOriginProp) : null)
     : undefined;
+  const matchedWs = ws && doesWsMatchTarget(ws, serverId, normalizedPropRelayOrigin) ? ws : null;
   const resolvedExternalRelayOrigin = normalizedPropRelayOrigin !== undefined
     ? normalizedPropRelayOrigin
-    : (ws?.getExternalRelayOrigin?.() ? normalizeRelayOrigin(ws.getExternalRelayOrigin()) : null);
+    : (matchedWs?.getExternalRelayOrigin?.() ? normalizeRelayOrigin(matchedWs.getExternalRelayOrigin()) : null);
+  const resolvedAccountUserId = matchedWs?.getExplicitAccountUserId?.();
   recordPerfRender('ChatView');
   const { t, i18n } = useTranslation();
   const locale = resolveI18nLocale(i18n);
@@ -4228,6 +4235,12 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   // which restricts *unscoped* file-browser access for shared/guest viewers --
   // that stays wired separately into the embedded FileBrowser panel below.
   const fileScopeSessionName = sessionId ?? undefined;
+  const attachmentPreviewScope = useMemo<AttachmentPreviewScope>(() => ({
+    externalRelayOrigin: resolvedExternalRelayOrigin,
+    ...(resolvedAccountUserId !== undefined ? { accountUserId: resolvedAccountUserId } : {}),
+    serverId: serverId ?? null,
+    sessionName: fileScopeSessionName ?? null,
+  }), [fileScopeSessionName, resolvedAccountUserId, resolvedExternalRelayOrigin, serverId]);
   const [syncDisabled, setSyncDisabled] = useState(false);
   const handleForceSync = useCallback(() => {
     if (syncDisabled || !onForceSync) return;
@@ -4815,13 +4828,13 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     const persist = !isIncognitoChat;
     const loader: ChatLocalImagePreviewLoader = (path: string) => {
       const cacheKey = resolveKey(path);
-      const localPreviewUrl = getAttachmentPreview(path);
+      const localPreviewUrl = getAttachmentPreview(path, attachmentPreviewScope);
       if (localPreviewUrl) {
         return Promise.resolve({
           dataUrl: localPreviewUrl,
           alt: path.split(/[/\\]/).pop() || path,
           onLoadFailed: () => {
-            forgetAttachmentPreview(path, localPreviewUrl);
+            forgetAttachmentPreview(path, localPreviewUrl, attachmentPreviewScope);
           },
         });
       }
@@ -4849,14 +4862,14 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     };
     loader.scopeKey = scopeKey;
     loader.peek = (path: string) => {
-      const localPreviewUrl = getAttachmentPreview(path);
+      const localPreviewUrl = getAttachmentPreview(path, attachmentPreviewScope);
       if (localPreviewUrl) {
         return {
           result: {
             dataUrl: localPreviewUrl,
             alt: path.split(/[/\\]/).pop() || path,
             onLoadFailed: () => {
-              forgetAttachmentPreview(path, localPreviewUrl);
+              forgetAttachmentPreview(path, localPreviewUrl, attachmentPreviewScope);
             },
           },
           isMaterialized: true,
@@ -4873,7 +4886,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         return Promise.resolve({ status: 'error' });
       }
       const now = Date.now();
-      const attachmentMeta = getAttachmentPreviewMeta(path);
+      const attachmentMeta = getAttachmentPreviewMeta(path, attachmentPreviewScope);
       // Avoid redundant round-trips for freshly uploaded composer attachments
       // unless explicitly forced (e.g. new message, foreground return, or manual retry)
       // or aged. Schedule one follow-up check when the grace window expires if still mounted.
@@ -4917,10 +4930,10 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
           materializeStream: true,
           hasVisibleFallback: Boolean(capturedAttachmentUrl),
           onReplaced: capturedAttachmentUrl
-            ? () => { forgetAttachmentPreview(path, capturedAttachmentUrl); }
+            ? () => { forgetAttachmentPreview(path, capturedAttachmentUrl, attachmentPreviewScope); }
             : undefined,
           onDeleted: capturedAttachmentUrl
-            ? () => { forgetAttachmentPreview(path, capturedAttachmentUrl); }
+            ? () => { forgetAttachmentPreview(path, capturedAttachmentUrl, attachmentPreviewScope); }
             : undefined,
         },
       );
@@ -4929,7 +4942,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       subscribeChatLocalImagePreview(resolveKey(path), listener)
     );
     return loader;
-  }, [clearAttachmentGraceTimer, fileScopeSessionName, isIncognitoChat, serverId, sessionId, t, workdir, ws]);
+  }, [attachmentPreviewScope, clearAttachmentGraceTimer, fileScopeSessionName, isIncognitoChat, serverId, sessionId, t, workdir, ws]);
 
   // Coalesced foreground resume revalidation for currently mounted local images
   // (covers tab switches, app resume, and window focus without polling).
@@ -5071,7 +5084,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
           const matchesAttachment = attachmentPaths.includes(candidate);
           if (!matchesText && !matchesAttachment) continue;
           if (ev.type === 'user.message') {
-            const attachmentMeta = getAttachmentPreviewMeta(candidate);
+            const attachmentMeta = getAttachmentPreviewMeta(candidate, attachmentPreviewScope);
             const isFreshFirstUpload = !priorPaths.has(candidate)
               && Boolean(attachmentMeta)
               && now - (attachmentMeta?.createdAt ?? now) < 10_000;
@@ -5165,7 +5178,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     for (const targetPath of toRevalidate) {
       void handleImagePreview.revalidate?.(targetPath, { force: true });
     }
-  }, [events, handleImagePreview, isIncognitoChat, serverId, sessionId]);
+  }, [attachmentPreviewScope, events, handleImagePreview, isIncognitoChat, serverId, sessionId]);
 
   const handleDownload = useCallback<ChatPathDownloadHandler>(async (path: string) => {
     if (!serverId || !ws) throw new Error(t('upload.daemon_offline'));

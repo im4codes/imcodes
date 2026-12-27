@@ -5812,6 +5812,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const matchedExternalRelayOrigin = normalizedPropRelayOrigin !== undefined
     ? normalizedPropRelayOrigin
     : (matchedWs ? normalizeRelayOrigin(matchedWs.getExternalRelayOrigin?.() ?? null) : null);
+  const attachmentPreviewAccountUserId = matchedWs?.getExplicitAccountUserId?.();
   const composerDraftScope = buildComposerDraftScope(activeSession, subSessionId, serverId, matchedExternalRelayOrigin);
   composerDraftScopeRef.current = composerDraftScope;
   const composerPasteServerIdRef = useRef<string | null>(null);
@@ -14438,6 +14439,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     const uploadAttachmentDraftKey = attachmentDraftKey;
     const uploadScope: UploadScope = { userId: getFileRelayUser(), serverId, sessionName: activeSession?.name ?? null };
     const uploadSessionName = activeSession?.name || undefined;
+    const uploadExternalRelayOrigin = matchedExternalRelayOrigin;
+    const uploadAccountUserId = attachmentPreviewAccountUserId;
     const prepared = entries.map((entry) => {
       const now = Date.now();
       const id = createComposerUploadId();
@@ -14582,7 +14585,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           ...(result.attachment.id ? { id: result.attachment.id } : {}),
           ...(result.attachment.serverId ? { serverId: result.attachment.serverId } : { serverId }),
         };
-        rememberAttachmentPreview(daemonPath, effectiveFile);
+        rememberAttachmentPreview(daemonPath, effectiveFile, {
+          externalRelayOrigin: uploadExternalRelayOrigin,
+          ...(uploadAccountUserId !== undefined ? { accountUserId: uploadAccountUserId } : {}),
+          serverId: attachment.serverId || serverId,
+          sessionName: uploadSessionName ?? null,
+        });
         completedAttachments.set(uploadItem.id, attachment);
         const orderedCompleted = prepared
           .map((preparedEntry) => completedAttachments.get(preparedEntry.item.id))
@@ -14696,7 +14704,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       composerUploadClientIds.delete(id);
     }
     return successfulAttachments.length > 0;
-  }, [activeSession?.name, activeSessionIncognito, attachmentDraftKey, composerUploadKey, serverId, t, ws]);
+  }, [activeSession?.name, activeSessionIncognito, attachmentDraftKey, attachmentPreviewAccountUserId, composerUploadKey, matchedExternalRelayOrigin, serverId, t, ws]);
 
   const uploadAttachmentFiles = useCallback(async (
     files: readonly File[],
@@ -14896,7 +14904,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         }
       }
       setAttachments((current) => renumberAttachments(current.filter((entry) => entry !== attachment)));
-      forgetAttachmentPreview(attachment.path);
+      forgetAttachmentPreview(attachment.path, undefined, {
+        externalRelayOrigin: matchedExternalRelayOrigin,
+        ...(attachmentPreviewAccountUserId !== undefined ? { accountUserId: attachmentPreviewAccountUserId } : {}),
+        serverId: attachment.serverId || serverId || null,
+        sessionName: activeSession?.name ?? null,
+      });
     } catch (error) {
       console.error('[upload] delete failed:', error);
       updateComposerUploadSnapshot(composerUploadKey, { error: t('upload.delete_failed') });
@@ -14908,7 +14921,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         return next;
       });
     }
-  }, [activeSession?.name, closeQuickSuggestions, composerUploadKey, deletingAttachmentKeys, isShareScopedSession, matchedExternalRelayOrigin, serverId, t]);
+  }, [activeSession?.name, attachmentPreviewAccountUserId, closeQuickSuggestions, composerUploadKey, deletingAttachmentKeys, isShareScopedSession, matchedExternalRelayOrigin, serverId, t]);
 
   // Voice notepad, after review. A short transcript is one ordinary message
   // through the same send path as dictation. A long one is uploaded as a
@@ -18420,7 +18433,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 {...(a.id ? { attachmentId: a.id } : {})}
                 {...((a.serverId || serverId) ? { serverId: a.serverId || serverId } : {})}
                 {...(isShareScopedSession && activeSession?.name ? { sessionName: activeSession.name } : {})}
-                {...(matchedExternalRelayOrigin ? { externalRelayOrigin: matchedExternalRelayOrigin } : {})}
+                {...(activeSession?.name ? { previewSessionName: activeSession.name } : {})}
+                {...(matchedExternalRelayOrigin !== undefined ? { externalRelayOrigin: matchedExternalRelayOrigin } : {})}
+                {...(attachmentPreviewAccountUserId !== undefined ? { accountUserId: attachmentPreviewAccountUserId } : {})}
                 removing={deletingAttachmentKeys.has(a.id ?? a.path)}
                 onRemove={() => { void handleRemoveAttachment(a); }}
               />
