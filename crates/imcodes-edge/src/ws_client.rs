@@ -1,4 +1,6 @@
-use crate::computer_use::{ComputerUseManager, COMPUTER_USE_MSG};
+use crate::computer_use::{
+    ComputerUseManager, COMPUTER_USE_MSG, COMPUTER_USE_UI_TREE_BLOCKLIST_CAPABILITY,
+};
 use crate::config::{now_epoch_ms, runtime_arch, ABI_PROFILE_EDGE, DAEMON_VERSION, EdgeConfig};
 use crate::enrollment::{
     is_valid_node_id, normalize_server_origin, persist_credential_and_identity,
@@ -1033,6 +1035,7 @@ pub fn build_advertised_capabilities_for_with_extension(
         "controlled-node.safe-self-upgrade.v2".to_string(),
         MACHINE_TERMINAL_CAPABILITY.to_string(),
         MACHINE_TERMINAL_REATTACH_CAPABILITY.to_string(),
+        COMPUTER_USE_UI_TREE_BLOCKLIST_CAPABILITY.to_string(),
     ];
     if posix_edge_supported {
         caps.extend([
@@ -2562,6 +2565,7 @@ mod tests {
                 "controlled-node.safe-self-upgrade.v2",
                 MACHINE_TERMINAL_CAPABILITY,
                 MACHINE_TERMINAL_REATTACH_CAPABILITY,
+                COMPUTER_USE_UI_TREE_BLOCKLIST_CAPABILITY,
             ]
         );
         assert!(
@@ -2573,6 +2577,7 @@ mod tests {
         assert!(posix_caps.contains(&"controlled-node.safe-self-upgrade.v2".to_string()));
         assert!(posix_caps.contains(&MACHINE_TERMINAL_CAPABILITY.to_string()));
         assert!(posix_caps.contains(&MACHINE_TERMINAL_REATTACH_CAPABILITY.to_string()));
+        assert!(posix_caps.contains(&COMPUTER_USE_UI_TREE_BLOCKLIST_CAPABILITY.to_string()));
         assert!(posix_caps.contains(&"file.transfer.upload_fetch.v1".to_string()));
         assert!(posix_caps.contains(&"file.transfer.download_stream.v1".to_string()));
         assert!(posix_caps.contains(&"file.transfer.path_handle.v1".to_string()));
@@ -2580,7 +2585,7 @@ mod tests {
         assert!(posix_caps.contains(&"file.transfer.directory.query.v1".to_string()));
         assert!(posix_caps.contains(&"file.transfer.machine_direct.v1".to_string()));
         assert!(posix_caps.contains(&"file.transfer.machine_direct_fetch.v1".to_string()));
-        assert_eq!(posix_caps.len(), 10);
+        assert_eq!(posix_caps.len(), 11);
 
         let noop_obj = auth.as_object().unwrap();
         assert!(!noop_obj.contains_key(CONTROLLED_NODE_WORKER_VERSION_FIELD));
@@ -3584,6 +3589,10 @@ mod tests {
             assert!(
                 full.iter().any(|c| c == "file.transfer.upload_fetch.v1"),
                 "expected file.transfer.upload_fetch.v1 to be advertised"
+            );
+            assert!(
+                full.iter().any(|c| c == COMPUTER_USE_UI_TREE_BLOCKLIST_CAPABILITY),
+                "expected {COMPUTER_USE_UI_TREE_BLOCKLIST_CAPABILITY} to be advertised"
             );
         }
 
