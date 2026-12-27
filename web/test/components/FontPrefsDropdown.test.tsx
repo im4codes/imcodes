@@ -4,6 +4,7 @@
 import { h } from 'preact';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/preact';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { spyOnStorageSetItem } from '../storage-spy.js';
 import {
   applyGlobalFontPrefs,
   DEFAULT_CHAT_FONT,
@@ -108,14 +109,19 @@ describe('FontPrefsDropdown', () => {
   });
 
   it('keeps click activation safe when storage is unavailable and legacy prefs are absent', () => {
-    const setItem = vi.spyOn(localStorage, 'setItem').mockImplementation(() => { throw new Error('quota'); });
-    const onChange = vi.fn();
-    render(<FontPrefsDropdown prefs={readFontPrefs('missing', DEFAULT_CHAT_FONT)} onChange={onChange} />);
-    fireEvent.click(screen.getByRole('button', { name: 'Aa' }));
-    fireEvent.click(screen.getByRole('button', { name: '+' }));
-    expect(onChange).toHaveBeenCalledExactlyOnceWith({ ...DEFAULT_CHAT_FONT, size: 15 });
-    expect(readFontPrefs('missing', DEFAULT_CHAT_FONT)).toEqual(DEFAULT_CHAT_FONT);
-    setItem.mockRestore();
+    const setItem = spyOnStorageSetItem(localStorage, () => { throw new Error('quota'); });
+    try {
+      expect(() => localStorage.setItem('__font_prefs_probe__', '1')).toThrow('quota');
+      setItem.mockClear();
+      const onChange = vi.fn();
+      render(<FontPrefsDropdown prefs={readFontPrefs('missing', DEFAULT_CHAT_FONT)} onChange={onChange} />);
+      fireEvent.click(screen.getByRole('button', { name: 'Aa' }));
+      fireEvent.click(screen.getByRole('button', { name: '+' }));
+      expect(onChange).toHaveBeenCalledExactlyOnceWith({ ...DEFAULT_CHAT_FONT, size: 15 });
+      expect(readFontPrefs('missing', DEFAULT_CHAT_FONT)).toEqual(DEFAULT_CHAT_FONT);
+    } finally {
+      setItem.mockRestore();
+    }
   });
 
   it('keeps click as a fallback for non-pointer environments', () => {

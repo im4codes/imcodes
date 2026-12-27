@@ -25,9 +25,13 @@ vi.mock('../src/native.js', () => ({
   isNative: () => true,
 }));
 
-vi.mock('../src/native-platform.js', () => ({
-  getPcAppBridge: () => null,
-}));
+vi.mock('../src/native-platform.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/native-platform.js')>();
+  return {
+    ...actual,
+    getPcAppBridge: () => null,
+  };
+});
 
 vi.mock('../src/plugins/auth-session.js', () => ({
   default: {

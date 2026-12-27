@@ -1559,7 +1559,8 @@ function flushAndEvictCacheKeyResources(cacheKey: string): void {
       const merged = mergeTimelineEventsForWindow(existing, incoming, retainedTimelineMergeLimit(existing));
       if (merged !== existing && !isCacheKeyIncognito(cacheKey)) {
         const tail = getPersistableTimelineTail(merged);
-        if (tail.length > 0 && computeTimelineSnapshotFingerprint(tail) !== lastWrittenTimelineSnapshotFingerprints.get(cacheKey)) {
+        const fingerprint = tail.length > 0 ? computeTimelineSnapshotFingerprint(tail) : null;
+        if (tail.length > 0 && (fingerprint === null || fingerprint !== lastWrittenTimelineSnapshotFingerprints.get(cacheKey))) {
           pendingTimelineSnapshotTails.set(cacheKey, tail);
         }
       }
@@ -2284,6 +2285,27 @@ function mixStringHash(hash: number, value: string): number {
   return h;
 }
 
+/**
+ * Safely mixes an event identifier/type field into an FNV-1a hash using
+ * distinct type tags so `''`, `undefined`, `null`, numbers, booleans, and
+ * bigints never collide or throw on legacy/partial WS frames. Returns `null`
+ * for object/symbol/function values so callers fall back to serialized hashing.
+ */
+function mixSnapshotField(hash: number, value: unknown): number | null {
+  if (typeof value === 'string') {
+    return mixStringHash(Math.imul(hash ^ value.length ^ 0x11, 16777619), value);
+  }
+  if (value === undefined) return Math.imul(hash ^ 0x22, 16777619);
+  if (value === null) return Math.imul(hash ^ 0x33, 16777619);
+  if (typeof value === 'number') {
+    const str = Number.isFinite(value) ? String(value) : 'NaN';
+    return mixStringHash(Math.imul(hash ^ 0x44, 16777619), str);
+  }
+  if (typeof value === 'boolean') return Math.imul(hash ^ (value ? 0x55 : 0x56), 16777619);
+  if (typeof value === 'bigint') return mixStringHash(Math.imul(hash ^ 0x57, 16777619), value.toString());
+  return null;
+}
+
 const SNAPSHOT_HASH_MAX_DEPTH = 32;
 const SNAPSHOT_HASH_MAX_NODES = 4_096;
 
@@ -2399,6 +2421,11 @@ function isSameSnapshotEvent(a: TimelineEvent, b: TimelineEvent): boolean {
     || a.seq !== b.seq
     || a.epoch !== b.epoch
   ) return false;
+  if (a.eventId === undefined || a.eventId === null) {
+    const aLegacyId = (a as unknown as { id?: unknown }).id;
+    const bLegacyId = (b as unknown as { id?: unknown }).id;
+    if (!Object.is(aLegacyId, bLegacyId)) return false;
+  }
   if (a.payload === b.payload) return true;
   return deepSnapshotEqual(a.payload, b.payload, 0, new Set<object>());
 }
@@ -2410,8 +2437,18 @@ function computeTimelineSnapshotFingerprint(tail: readonly TimelineEvent[]): str
   const budget = { nodes: 0 };
   for (let i = 0; i < tail.length; i += 1) {
     const ev = tail[i]!;
-    h1 = mixStringHash(h1, ev.eventId);
-    h2 = mixStringHash(h2, ev.type);
+    const h1Id = mixSnapshotField(h1, ev.eventId);
+    if (h1Id === null) return null;
+    h1 = h1Id;
+    if (ev.eventId === undefined || ev.eventId === null) {
+      const legacyId = (ev as unknown as { id?: unknown }).id;
+      const h1Legacy = mixSnapshotField(h1, legacyId);
+      if (h1Legacy === null) return null;
+      h1 = h1Legacy;
+    }
+    const h2Type = mixSnapshotField(h2, ev.type);
+    if (h2Type === null) return null;
+    h2 = h2Type;
     h1 ^= (ev.ts | 0) ^ Math.imul(ev.seq | 0, 31) ^ Math.imul(ev.epoch | 0, 131);
     h1 = Math.imul(h1, 16777619);
     const next = mixSnapshotValue(h1, h2, ev.payload, 0, seen, budget);
@@ -2568,12 +2605,23 @@ export function __flushTimelineSnapshotsBeforeFreezeForTests(): number {
   return flushTimelineSnapshotsBeforeFreeze();
 }
 
+/** Test seam for snapshot fingerprint collision and legacy-frame hardening. */
+export function __computeTimelineSnapshotFingerprintForTests(tail: readonly TimelineEvent[]): string | null {
+  return computeTimelineSnapshotFingerprint(tail);
+}
+
+/** Test seam for snapshot event equality checks on legacy frames. */
+export function __isSameSnapshotEventForTests(a: TimelineEvent, b: TimelineEvent): boolean {
+  return isSameSnapshotEvent(a, b);
+}
+
 function scheduleTimelineSnapshotPersist(cacheKey: string, events: TimelineEvent[]): void {
   if (isCacheKeyIncognito(cacheKey)) return;
   const tail = getPersistableTimelineTail(events);
   const pendingTail = pendingTimelineSnapshotTails.get(cacheKey);
   if (areTimelineSnapshotTailsSame(pendingTail, tail)) return;
-  if (!pendingTail && computeTimelineSnapshotFingerprint(tail) === lastWrittenTimelineSnapshotFingerprints.get(cacheKey)) return;
+  const fingerprint = computeTimelineSnapshotFingerprint(tail);
+  if (!pendingTail && fingerprint !== null && fingerprint === lastWrittenTimelineSnapshotFingerprints.get(cacheKey)) return;
   pendingTimelineSnapshotTails.set(cacheKey, tail);
   if (pendingTimelineSnapshotTimers.has(cacheKey)) return;
   pendingTimelineSnapshotTimers.set(cacheKey, setTimeout(() => {

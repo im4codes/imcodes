@@ -9,6 +9,7 @@ import { TIMELINE_CURSOR_DIRECTIONS, TIMELINE_MESSAGES, TIMELINE_RESPONSE_STATUS
 import { TIMELINE_DETAIL_ERROR_REASONS, TIMELINE_HISTORY_ERROR_REASONS } from '../../shared/timeline-history-errors.js';
 import { TimelineDB } from '../src/timeline-db.js';
 import { mergeTimelineEvents } from '../../src/shared/timeline/merge.js';
+import { spyOnStorageMethods } from './storage-spy.js';
 const fetchHistorySpy = vi.hoisted(() => vi.fn());
 const fetchTextTailSpy = vi.hoisted(() => vi.fn());
 vi.mock('../src/api.js', () => ({
@@ -17,7 +18,9 @@ vi.mock('../src/api.js', () => ({
 }));
 import {
   __clearPersistedTimelineSnapshotsForTests,
+  __computeTimelineSnapshotFingerprintForTests,
   __flushTimelineSnapshotsBeforeFreezeForTests,
+  __isSameSnapshotEventForTests,
   __getTimelineCacheForTests,
   __getVerifiedTimelineCursorForTests,
   __getUnverifiedLiveEventIdsForTests,
@@ -7309,9 +7312,22 @@ describe('useTimeline window-isolated cache bounds', () => {
       { eventId: 'fp-1', sessionId, ts: 1000, epoch: 1, seq: 1, source: 'daemon', confidence: 'high', type: 'user.message', payload: { text: 'hello' } },
       { eventId: 'fp-2', sessionId, ts: 2000, epoch: 1, seq: 2, source: 'daemon', confidence: 'high', type: 'assistant.text', payload: { text: 'world response' } },
     ] as TimelineEvent[]);
-    const lsSetSpy = vi.spyOn(localStorage, 'setItem');
-    const ssSetSpy = vi.spyOn(sessionStorage, 'setItem');
+    const { spies: [lsSetSpy, ssSetSpy], restore: restoreStorageSpies } = spyOnStorageMethods(
+      [localStorage, sessionStorage],
+      'setItem',
+    );
     try {
+      // Precondition: prove both spies actively intercept writes (prevents silent jsdom Storage no-op)
+      const probeKey = `${storageKey}:__probe__`;
+      localStorage.setItem(probeKey, '1');
+      sessionStorage.setItem(probeKey, '1');
+      expect(lsSetSpy.mock.calls.filter(([k]) => k === probeKey)).toHaveLength(1);
+      expect(ssSetSpy.mock.calls.filter(([k]) => k === probeKey)).toHaveLength(1);
+      localStorage.removeItem(probeKey);
+      sessionStorage.removeItem(probeKey);
+      lsSetSpy.mockClear();
+      ssSetSpy.mockClear();
+
       document.documentElement.setAttribute('data-native-platform', 'ios');
       // Seed stale duplicate in sessionStorage to ensure mobile persist cleans it up
       sessionStorage.setItem(storageKey, '[{"eventId":"stale"}]');
@@ -7452,12 +7468,156 @@ describe('useTimeline window-isolated cache bounds', () => {
         vi.useRealTimers();
       }
     } finally {
-      lsSetSpy.mockRestore();
-      ssSetSpy.mockRestore();
+      restoreStorageSpies();
       localStorage.removeItem(storageKey);
       sessionStorage.removeItem(storageKey);
       if (prevPlatform === null) document.documentElement.removeAttribute('data-native-platform');
       else document.documentElement.setAttribute('data-native-platform', prevPlatform);
+    }
+  });
+
+  it('handles legacy timeline events with missing eventId, id-only frames, empty string vs undefined, and non-string type without crashing or colliding', async () => {
+    const serverId = 'srv_legacy_fp';
+    const sessionId = `sess_legacy_${Date.now()}`;
+    const cacheKey = `${serverId}:${sessionId}`;
+    const storageKey = `rcc_timeline_snapshot:${cacheKey}`;
+    const { spies: [lsSetSpy], restore: restoreStorageSpies } = spyOnStorageMethods(
+      [localStorage],
+      'setItem',
+    );
+    try {
+      const probeKey = `${storageKey}:__probe__`;
+      localStorage.setItem(probeKey, '1');
+      expect(lsSetSpy.mock.calls.filter(([k]) => k === probeKey)).toHaveLength(1);
+      localStorage.removeItem(probeKey);
+      lsSetSpy.mockClear();
+
+      vi.useFakeTimers();
+      try {
+        // 1) Legacy id-only frame (eventId === undefined) must not throw and must persist
+        const legacyA = {
+          id: 'legacy-1',
+          sessionId,
+          ts: 1000,
+          epoch: 1,
+          seq: 1,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'ask.question',
+          payload: { text: 'q1' },
+        } as unknown as TimelineEvent;
+        __setTimelineCacheForTests(cacheKey, [legacyA]);
+        await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+        __flushTimelineSnapshotsBeforeFreezeForTests();
+        expect(lsSetSpy.mock.calls.filter(([k]) => k === storageKey).length).toBeGreaterThanOrEqual(1);
+        expect(localStorage.getItem(storageKey)).toContain('legacy-1');
+
+        // 2) Identical legacy content with new object ref skips redundant write
+        lsSetSpy.mockClear();
+        __setTimelineCacheForTests(cacheKey, [{ ...legacyA, payload: { text: 'q1' } }]);
+        await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+        __flushTimelineSnapshotsBeforeFreezeForTests();
+        expect(lsSetSpy.mock.calls.filter(([k]) => k === storageKey)).toHaveLength(0);
+
+        // 3) Distinct legacy id (still eventId === undefined) must NOT collide -> triggers fresh write
+        lsSetSpy.mockClear();
+        const legacyB = { ...legacyA, id: 'legacy-2' } as unknown as TimelineEvent;
+        __setTimelineCacheForTests(cacheKey, [legacyB]);
+        await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+        __flushTimelineSnapshotsBeforeFreezeForTests();
+        expect(lsSetSpy.mock.calls.filter(([k]) => k === storageKey).length).toBeGreaterThanOrEqual(1);
+        expect(localStorage.getItem(storageKey)).toContain('legacy-2');
+
+        // 4) eventId: '' vs eventId: undefined must NOT collide
+        lsSetSpy.mockClear();
+        const emptyId = {
+          eventId: '',
+          sessionId,
+          ts: 1000,
+          epoch: 1,
+          seq: 1,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'ask.question',
+          payload: { text: 'q1' },
+        } as unknown as TimelineEvent;
+        __setTimelineCacheForTests(cacheKey, [emptyId]);
+        await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+        __flushTimelineSnapshotsBeforeFreezeForTests();
+        expect(lsSetSpy.mock.calls.filter(([k]) => k === storageKey).length).toBeGreaterThanOrEqual(1);
+
+        // 5) Missing both eventId & id with persistable type must not throw and differentiates payload
+        lsSetSpy.mockClear();
+        const noIdAsk = {
+          sessionId,
+          ts: 2000,
+          epoch: 1,
+          seq: 2,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'ask.question',
+          payload: { text: 'p1' },
+        } as unknown as TimelineEvent;
+        __setTimelineCacheForTests(cacheKey, [noIdAsk]);
+        await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+        __flushTimelineSnapshotsBeforeFreezeForTests();
+        expect(lsSetSpy.mock.calls.filter(([k]) => k === storageKey).length).toBeGreaterThanOrEqual(1);
+        expect(localStorage.getItem(storageKey)).toContain('p1');
+
+        lsSetSpy.mockClear();
+        const noIdAsk2 = {
+          ...noIdAsk,
+          payload: { text: 'p2' },
+        } as unknown as TimelineEvent;
+        __setTimelineCacheForTests(cacheKey, [noIdAsk2]);
+        await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+        __flushTimelineSnapshotsBeforeFreezeForTests();
+        expect(lsSetSpy.mock.calls.filter(([k]) => k === storageKey).length).toBeGreaterThanOrEqual(1);
+        expect(localStorage.getItem(storageKey)).toContain('p2');
+
+        // 6) Direct fingerprint/equality checks: distinct sentinel tags for undefined/null/''/number,
+        // non-string object type returns null safely (triggers serialized fallback) without throwing
+        const base = { sessionId, ts: 2000, epoch: 1, seq: 2, payload: { text: 'x' } } as unknown as TimelineEvent;
+        const fpUndefId = __computeTimelineSnapshotFingerprintForTests([{ ...base, type: 'ask.question' }]);
+        const fpNullId = __computeTimelineSnapshotFingerprintForTests([{ ...base, eventId: null, type: 'ask.question' } as unknown as TimelineEvent]);
+        const fpEmptyId = __computeTimelineSnapshotFingerprintForTests([{ ...base, eventId: '', type: 'ask.question' } as unknown as TimelineEvent]);
+        const fpLegacyA = __computeTimelineSnapshotFingerprintForTests([{ ...base, id: 'a', type: 'ask.question' } as unknown as TimelineEvent]);
+        const fpLegacyB = __computeTimelineSnapshotFingerprintForTests([{ ...base, id: 'b', type: 'ask.question' } as unknown as TimelineEvent]);
+        const fpEventIdA = __computeTimelineSnapshotFingerprintForTests([{ ...base, eventId: 'a', type: 'ask.question' } as unknown as TimelineEvent]);
+        const fpNumId = __computeTimelineSnapshotFingerprintForTests([{ ...base, eventId: 1, type: 'ask.question' } as unknown as TimelineEvent]);
+        const fpStrNumId = __computeTimelineSnapshotFingerprintForTests([{ ...base, eventId: '1', type: 'ask.question' } as unknown as TimelineEvent]);
+        const distinct = new Set([fpUndefId, fpNullId, fpEmptyId, fpLegacyA, fpLegacyB, fpEventIdA, fpNumId, fpStrNumId]);
+        expect(distinct.size).toBe(8);
+        expect(distinct.has(null)).toBe(false);
+
+        const fpUndefType = __computeTimelineSnapshotFingerprintForTests([{ ...base, eventId: 't1', type: undefined } as unknown as TimelineEvent]);
+        const fpNullType = __computeTimelineSnapshotFingerprintForTests([{ ...base, eventId: 't1', type: null } as unknown as TimelineEvent]);
+        const fpEmptyType = __computeTimelineSnapshotFingerprintForTests([{ ...base, eventId: 't1', type: '' } as unknown as TimelineEvent]);
+        expect(new Set([fpUndefType, fpNullType, fpEmptyType]).size).toBe(3);
+        expect(__computeTimelineSnapshotFingerprintForTests([{ ...base, eventId: 't1', type: { nested: 'weird' } } as unknown as TimelineEvent])).toBeNull();
+        expect(__computeTimelineSnapshotFingerprintForTests([{ ...base, eventId: { nested: 'id' }, type: 'ask.question' } as unknown as TimelineEvent])).toBeNull();
+        expect(__isSameSnapshotEventForTests(
+          { ...base, id: 'legacy-1', type: 'ask.question' } as unknown as TimelineEvent,
+          { ...base, id: 'legacy-2', type: 'ask.question' } as unknown as TimelineEvent,
+        )).toBe(false);
+        expect(__isSameSnapshotEventForTests(
+          { ...base, id: 'legacy-1', type: 'ask.question' } as unknown as TimelineEvent,
+          { ...base, id: 'legacy-1', type: 'ask.question' } as unknown as TimelineEvent,
+        )).toBe(true);
+        // Missing type/non-string type never throws on cache ingest/flush either
+        __setTimelineCacheForTests(cacheKey, [{ ...base, type: undefined } as unknown as TimelineEvent]);
+        await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+        __flushTimelineSnapshotsBeforeFreezeForTests();
+        __setTimelineCacheForTests(cacheKey, [{ ...base, type: { nested: 'weird' } } as unknown as TimelineEvent]);
+        await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+        __flushTimelineSnapshotsBeforeFreezeForTests();
+      } finally {
+        vi.useRealTimers();
+      }
+    } finally {
+      restoreStorageSpies();
+      localStorage.removeItem(storageKey);
+      sessionStorage.removeItem(storageKey);
     }
   });
 });

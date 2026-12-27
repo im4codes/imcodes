@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, render, screen, waitFor } from '@testing-library/preact';
 import { useSyncedPreference } from '../../src/hooks/useSyncedPreference.js';
+import { spyOnStorageGetItem } from '../storage-spy.js';
 
 const api = vi.hoisted(() => ({ get: vi.fn(), save: vi.fn() }));
 vi.mock('../../src/api.js', () => ({
@@ -143,12 +144,19 @@ describe('useSyncedPreference durable intent', () => {
   it('does not read storage or refetch on unrelated app renders', async () => {
     const view = render(<Probe />);
     await ready();
-    const get = vi.spyOn(localStorage, 'getItem');
-    get.mockClear();
-    const requests = api.get.mock.calls.length;
-    for (let index = 0; index < 100; index++) view.rerender(<Probe />);
-    expect(get).not.toHaveBeenCalled();
-    expect(api.get).toHaveBeenCalledTimes(requests);
+    const get = spyOnStorageGetItem(localStorage);
+    try {
+      const probeKey = '__sync_pref_probe__';
+      localStorage.getItem(probeKey);
+      expect(get).toHaveBeenCalledWith(probeKey);
+      get.mockClear();
+      const requests = api.get.mock.calls.length;
+      for (let index = 0; index < 100; index++) view.rerender(<Probe />);
+      expect(get).not.toHaveBeenCalled();
+      expect(api.get).toHaveBeenCalledTimes(requests);
+    } finally {
+      get.mockRestore();
+    }
   });
 
   it('rejects malformed envelopes rather than resetting pins', async () => {

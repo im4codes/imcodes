@@ -5,6 +5,7 @@ import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 import { h } from 'preact';
 import { act, cleanup, render } from '@testing-library/preact';
 import { parseSyncedPreference } from '@shared/synced-preference.js';
+import { spyOnStorageSetItem, type StorageMethodSpy } from './storage-spy.js';
 
 const getUserPrefMock = vi.fn().mockResolvedValue(null);
 const saveUserPrefMock = vi.fn().mockResolvedValue(undefined);
@@ -27,7 +28,7 @@ describe('synced preference wire envelope', () => {
 });
 
 describe('useSyncedPreference render/write deduplication', () => {
-  let setItemSpy: ReturnType<typeof vi.spyOn>;
+  let setItemSpy: StorageMethodSpy<'setItem'>;
 
   beforeEach(() => {
     if (typeof globalThis.localStorage === 'undefined' || typeof globalThis.localStorage.setItem !== 'function') {
@@ -48,7 +49,7 @@ describe('useSyncedPreference render/write deduplication', () => {
     localStorage.clear();
     getUserPrefMock.mockReset().mockResolvedValue(null);
     saveUserPrefMock.mockReset().mockResolvedValue(undefined);
-    setItemSpy = vi.spyOn(localStorage, 'setItem');
+    setItemSpy = spyOnStorageSetItem(localStorage);
   });
 
   afterEach(() => {

@@ -261,6 +261,17 @@ vi.mock('../src/components/GlobalTaskModeView.js', () => ({
     taskModeHandlers.onJumpToSession = onJumpToSession;
     return <div data-testid="global-task-mode" />;
   },
+  GlobalTaskModeEntryButton: ({ className, testId, active, title, ariaLabel, onClick }: any) => (
+    <button
+      type="button"
+      class={className}
+      data-testid={testId}
+      title={title}
+      aria-label={ariaLabel}
+      aria-pressed={active}
+      onClick={onClick}
+    />
+  ),
   TaskModeGlyphIcon: () => null,
 }));
 vi.mock('../src/components/SupervisionTaskConsole.js', () => ({
