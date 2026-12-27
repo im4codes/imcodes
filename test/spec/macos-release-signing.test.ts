@@ -2489,4 +2489,143 @@ describe('macOS notarytool submit bounded backoff retry', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('never retries or sleeps on NSURLErrorDomain auth codes or HTTP 401/403 wrapped with transport wording (async + sync)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'imcodes-notary-nsurl-auth-'));
+    const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      const binaryPath = join(dir, 'worker');
+      writeFileSync(binaryPath, 'binary-bytes');
+      const authCases = [
+        {
+          label: 'NSURLErrorDomain -1013',
+          stderr: 'Error Domain=NSURLErrorDomain Code=-1013 "User authentication required."',
+          match: /Code=-1013/u,
+        },
+        {
+          label: 'NSURLErrorDomain -1012',
+          stderr: 'Error Domain=NSURLErrorDomain Code=-1012 "User cancelled authentication."',
+          match: /Code=-1012/u,
+        },
+        {
+          label: 'multiline NSURLErrorDomain -1013',
+          stderr: 'domain: NSURLErrorDomain\ncode: -1013\nlocalizedDescription: Authentication failed',
+          match: /code: -1013/u,
+        },
+        {
+          label: 'NSURLErrorDomain wrapping HTTP 401',
+          stderr: 'Error: HTTPClientError.connectionLost — Error Domain=NSURLErrorDomain Code=-1005 "HTTP status code: 401. Invalid credentials."',
+          match: /401\. Invalid credentials/u,
+        },
+        {
+          label: 'connectTimeout wrapping HTTP 403',
+          stderr: 'Error: HTTPClientError.connectTimeout — HTTP status code: 403. Forbidden.',
+          match: /403\. Forbidden/u,
+        },
+        {
+          label: 'NSURLErrorDomain -1200 mixed with -1013',
+          stderr: 'Error Domain=NSURLErrorDomain Code=-1200; nested Error Domain=NSURLErrorDomain Code=-1013',
+          match: /Code=-1013/u,
+        },
+      ];
+
+      for (const tc of authCases) {
+        const asyncSleeps: number[] = [];
+        const asyncRemoved: string[] = [];
+        let asyncSubmits = 0;
+        await expect(
+          notarizeExecutableAsync(
+            {
+              artifactPath: binaryPath,
+              apiKeyPath: '/tmp/key.p8',
+              apiKeyId: 'KEY1234567',
+              apiIssuer: '00000000-0000-0000-0000-000000000000',
+            },
+            {
+              runAsync: async (tool: string) => {
+                if (tool.endsWith('ditto')) return '';
+                asyncSubmits += 1;
+                const err = new Error(tc.stderr) as Error & { stderr?: string };
+                err.stderr = tc.stderr;
+                throw err;
+              },
+              sleepAsync: async (seconds: number) => {
+                asyncSleeps.push(seconds);
+              },
+              rm: async (path: string) => {
+                asyncRemoved.push(path);
+              },
+            },
+          ),
+        ).rejects.toThrow(tc.match);
+        expect(asyncSubmits, `async ${tc.label}`).toBe(1);
+        expect(asyncSleeps, `async ${tc.label} sleeps`).toEqual([]);
+        expect(asyncRemoved, `async ${tc.label} cleanup`).toEqual([`${binaryPath}.notarize.zip`]);
+
+        const syncSleeps: number[] = [];
+        const syncRemoved: string[] = [];
+        let syncSubmits = 0;
+        expect(() => notarizeExecutable(
+          {
+            artifactPath: binaryPath,
+            apiKeyPath: '/tmp/key.p8',
+            apiKeyId: 'KEY1234567',
+            apiIssuer: '00000000-0000-0000-0000-000000000000',
+          },
+          {
+            run: (tool: string) => {
+              if (tool.endsWith('ditto')) return '';
+              syncSubmits += 1;
+              const err = new Error(tc.stderr) as Error & { stderr?: string };
+              err.stderr = tc.stderr;
+              throw err;
+            },
+            sleepSeconds: (seconds: number) => {
+              syncSleeps.push(seconds);
+            },
+            rm: (path: string) => {
+              syncRemoved.push(path);
+            },
+          },
+        )).toThrow(tc.match);
+        expect(syncSubmits, `sync ${tc.label}`).toBe(1);
+        expect(syncSleeps, `sync ${tc.label} sleeps`).toEqual([]);
+        expect(syncRemoved, `sync ${tc.label} cleanup`).toEqual([`${binaryPath}.notarize.zip`]);
+      }
+
+      // Positive control: TLS key-exchange wording under NSURLErrorDomain -1200 must still retry
+      const tlsKeySleeps: number[] = [];
+      let tlsKeySubmits = 0;
+      const tlsKeyRecord = await notarizeExecutableAsync(
+        {
+          artifactPath: binaryPath,
+          apiKeyPath: '/tmp/key.p8',
+          apiKeyId: 'KEY1234567',
+          apiIssuer: '00000000-0000-0000-0000-000000000000',
+        },
+        {
+          runAsync: async (tool: string) => {
+            if (tool.endsWith('ditto')) return '';
+            tlsKeySubmits += 1;
+            if (tlsKeySubmits <= 2) {
+              const err = new Error('notarytool submit failed') as Error & { stderr?: string };
+              err.stderr = 'Error: HTTPClientError.connectionLost — Error Domain=NSURLErrorDomain Code=-1200 "TLS key exchange failed"';
+              throw err;
+            }
+            return JSON.stringify({ id: 'sub-tls-key-ok', status: 'Accepted' });
+          },
+          sleepAsync: async (seconds: number) => {
+            tlsKeySleeps.push(seconds);
+          },
+          rm: async () => {},
+        },
+      );
+      expect(tlsKeySubmits).toBe(3);
+      expect(tlsKeySleeps).toEqual([5, 15]);
+      expect(tlsKeyRecord.submissionId).toBe('sub-tls-key-ok');
+    } finally {
+      stderrSpy.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

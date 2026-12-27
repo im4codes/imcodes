@@ -899,6 +899,11 @@ export async function notarizeExecutableAsync(input, dependencies = {}) {
 const NOTARIZATION_TRANSPORT_FAILURE =
   /HTTPClientError\.(?:connectTimeout|connectionLost|deadlineExceeded)|NSURLErrorDomain|The request timed out|Could not connect to the server|connection was lost/iu;
 
+const NOTARIZATION_NSURL_AUTH_CODE = /\bcode\s*[:=]\s*-(?:1012|1013)\b/iu;
+
+const NOTARIZATION_AUTH_FAILURE =
+  /\bNSURLErrorUser(?:AuthenticationRequired|CancelledAuthentication)\b|\bUser (?:authentication required|cancelled authentication)\b|\bHTTP status(?: code)?\s*[:=]?\s*(?:401|403)\b|\bstatus(?: code)?\s*[:=]\s*(?:401|403)\b|\b(?:401\s+Unauthorized|403\s+Forbidden)\b|\b(?:invalid|missing|expired|revoked|bad|incorrect|unauthorized)\s+(?:credentials?|API\s+key|auth(?:entication)?|issuer|JWT|bearer)\b|\b(?:authentication|authorization)\s+(?:failed|required|error|rejected|denied)\b|\b(?:NOT_AUTHORIZED|INVALID_CREDENTIALS|PERMISSION_DENIED)\b|\bnot\s+authorized\b|\bunauthorized\b|\bforbidden\b/iu;
+
 /**
  * Apple can accept a submission before the ticket is visible to stapler's
  * CloudKit edge. Keep this window bounded, but longer than the 75 seconds that
@@ -1143,7 +1148,14 @@ function prepareNotarizationSubmission(input) {
 }
 
 function isRetryableNotarizationTransportError(error) {
-  return NOTARIZATION_TRANSPORT_FAILURE.test(errorText(error));
+  const text = errorText(error);
+  if (NOTARIZATION_AUTH_FAILURE.test(text)) {
+    return false;
+  }
+  if (/\bNSURLErrorDomain\b/iu.test(text) && NOTARIZATION_NSURL_AUTH_CODE.test(text)) {
+    return false;
+  }
+  return NOTARIZATION_TRANSPORT_FAILURE.test(text);
 }
 
 function* notarizationSubmissionSteps(input) {
