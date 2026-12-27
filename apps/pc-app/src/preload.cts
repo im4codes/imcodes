@@ -96,6 +96,7 @@ const THEME_CHANNELS = {
 } as const;
 
 const RELAY_CHANNELS = {
+  setActiveAccount: 'imcodes:pc-relay:set-active-account',
   listSaved: 'imcodes:pc-relay:list-saved',
   addRelay: 'imcodes:pc-relay:add-relay',
   authorizeFromSession: 'imcodes:pc-relay:authorize-from-session',
@@ -400,6 +401,8 @@ if (isHttpContext) {
   });
 
   const relaysBridge = Object.freeze({
+    setActiveAccount: (input: { userId: string | null }) =>
+      ipcRenderer.invoke(RELAY_CHANNELS.setActiveAccount, input),
     listSaved: () => ipcRenderer.invoke(RELAY_CHANNELS.listSaved),
     addRelay: (input: { url: string; label?: string }) =>
       ipcRenderer.invoke(RELAY_CHANNELS.addRelay, input),

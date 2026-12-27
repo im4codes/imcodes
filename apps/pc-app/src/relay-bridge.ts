@@ -1,9 +1,11 @@
+import { randomUUID } from 'node:crypto';
 import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { normalizeServerOrigin, type ServerStore } from './servers.js';
 import type { PcAppIpcInvokeEventLike, PcAppIpcMainLike } from './voice-ipc.js';
 
 export const PC_APP_RELAY_CHANNELS = Object.freeze({
+  setActiveAccount: 'imcodes:pc-relay:set-active-account',
   listSaved: 'imcodes:pc-relay:list-saved',
   addRelay: 'imcodes:pc-relay:add-relay',
   authorizeFromSession: 'imcodes:pc-relay:authorize-from-session',
@@ -84,7 +86,8 @@ export interface StoredRelayCredentialRecord {
 }
 
 interface PersistedRelayCredentialsFile {
-  version: 1;
+  version: 2;
+  /** Keyed strictly by `${primaryOrigin}\0${primaryAccountUserId}\0${relayOrigin}`. */
   credentials: Record<string, StoredRelayCredentialRecord>;
 }
 
@@ -133,12 +136,22 @@ export interface PcAppRelayBridgeDeps {
   netFetch?: PcAppFetchLike;
   sessionFetch?: (origin: string, url: string, init?: RequestInit) => Promise<Response>;
   getSessionCsrfCookie?: (origin: string) => Promise<string | null>;
+  /** Resolve the active primary relay origin owning the current signed-in session. */
+  getActivePrimaryOrigin?: () => string | null;
+  /** Resolve the active primary account userId owning the current signed-in session. */
+  getActivePrimaryAccountUserId?: () => string | null;
+  /** Notify shell when renderer updates the active primary account userId. */
+  onActivePrimaryAccountChanged?: (userId: string | null) => void;
   onTrustedOriginsChanged?: (origin: string, added: boolean) => void;
 }
 
 export interface PcAppRelayBridge {
   registerIpc: (ipcMain: PcAppIpcMainLike) => void;
   unregisterIpc: (ipcMain: PcAppIpcMainLike) => void;
+  setActivePrimaryAccount: (input: { userId: string | null }) => PcAppRelayRemoveResult;
+  onActiveScopeChanged: () => void;
+  abortAllFetches: (reason?: string) => void;
+  removeCredentialsForOrigin: (rawOrigin: string) => void;
   listSaved: () => PcAppRelayListResult;
   addRelay: (input: { url: string; label?: string }) => PcAppRelayAddResult;
   authorizeFromSession: (input: { origin: string }) => Promise<PcAppRelayAuthResult>;
@@ -244,8 +257,35 @@ export function appendTrustedRelayOriginsToCsp(
   return updated.join('; ');
 }
 
+function makeCredentialKey(
+  primaryOrigin: string,
+  primaryAccountUserId: string,
+  relayOrigin: string,
+): string {
+  return `${primaryOrigin}\0${primaryAccountUserId}\0${relayOrigin}`;
+}
+
+function parseCredentialKey(rawKey: string): {
+  primaryOrigin: string;
+  primaryAccountUserId: string;
+  relayOrigin: string;
+} | null {
+  const parts = rawKey.split('\0');
+  if (parts.length !== 3) return null;
+  const [rawPrimary, rawUserId, rawRelay] = parts as [string, string, string];
+  const primaryAccountUserId = rawUserId.trim();
+  if (!primaryAccountUserId) return null;
+  try {
+    const primaryOrigin = normalizeServerOrigin(rawPrimary);
+    const relayOrigin = normalizeServerOrigin(rawRelay);
+    return { primaryOrigin, primaryAccountUserId, relayOrigin };
+  } catch {
+    return null;
+  }
+}
+
 function emptyCredentialsFile(): PersistedRelayCredentialsFile {
-  return { version: 1, credentials: {} };
+  return { version: 2, credentials: {} };
 }
 
 function loadCredentialsFile(filePath: string): PersistedRelayCredentialsFile {
@@ -253,22 +293,25 @@ function loadCredentialsFile(filePath: string): PersistedRelayCredentialsFile {
     const raw = readFileSync(filePath, 'utf8');
     const parsed = JSON.parse(raw) as unknown;
     if (!parsed || typeof parsed !== 'object') return emptyCredentialsFile();
-    const record = parsed as { credentials?: unknown };
+    const record = parsed as { version?: unknown; credentials?: unknown };
+    // Never expose legacy unowned v1 credentials to any subsequent account.
+    if (record.version !== 2) return emptyCredentialsFile();
     if (!record.credentials || typeof record.credentials !== 'object' || Array.isArray(record.credentials)) {
       return emptyCredentialsFile();
     }
     const clean: Record<string, StoredRelayCredentialRecord> = {};
-    for (const [rawOrigin, value] of Object.entries(record.credentials as Record<string, unknown>)) {
-      let origin: string;
-      try {
-        origin = normalizeServerOrigin(rawOrigin);
-      } catch {
-        continue;
-      }
+    for (const [rawKey, value] of Object.entries(record.credentials as Record<string, unknown>)) {
+      const parsedKey = parseCredentialKey(rawKey);
+      if (!parsedKey) continue;
       if (!value || typeof value !== 'object') continue;
       const entry = value as Record<string, unknown>;
       if (typeof entry.apiKeyEncrypted !== 'string' || !entry.apiKeyEncrypted) continue;
-      clean[origin] = {
+      const canonicalKey = makeCredentialKey(
+        parsedKey.primaryOrigin,
+        parsedKey.primaryAccountUserId,
+        parsedKey.relayOrigin,
+      );
+      clean[canonicalKey] = {
         apiKeyEncrypted: entry.apiKeyEncrypted,
         ...(typeof entry.keyId === 'string' && entry.keyId.trim() ? { keyId: entry.keyId.trim() } : {}),
         ...(typeof entry.userId === 'string' && entry.userId.trim() ? { userId: entry.userId.trim() } : {}),
@@ -278,7 +321,7 @@ function loadCredentialsFile(filePath: string): PersistedRelayCredentialsFile {
         updatedAt: typeof entry.updatedAt === 'number' && Number.isFinite(entry.updatedAt) ? entry.updatedAt : Date.now(),
       };
     }
-    return { version: 1, credentials: clean };
+    return { version: 2, credentials: clean };
   } catch {
     return emptyCredentialsFile();
   }
@@ -536,7 +579,144 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
   const filePath = path.join(deps.userDataDir, RELAY_CREDENTIALS_FILE);
   const netFetch: PcAppFetchLike = deps.netFetch ?? ((input, init) => globalThis.fetch(input, init));
   let state = loadCredentialsFile(filePath);
-  const inFlightFetches = new Map<string, { origin: string; controller: AbortController }>();
+  const inFlightFetches = new Map<string, { credKey: string; origin: string; controller: AbortController }>();
+  const epochByKey = new Map<string, number>();
+  let globalScopeEpoch = 0;
+  let internalPrimaryAccountUserId: string | null = null;
+  let lastObservedScopeKey: string | null = null;
+
+  const bumpKeyEpoch = (credKey: string): number => {
+    const next = (epochByKey.get(credKey) ?? 0) + 1;
+    epochByKey.set(credKey, next);
+    return next;
+  };
+
+  const getKeyEpoch = (credKey: string): number => epochByKey.get(credKey) ?? 0;
+
+  const abortFetchesMatching = (
+    predicate: (entry: { credKey: string; origin: string; controller: AbortController }) => boolean,
+    reason: string = RELAY_BRIDGE_ERRORS.REQUEST_CANCELED,
+  ): void => {
+    for (const [mapKey, entry] of inFlightFetches.entries()) {
+      if (!predicate(entry)) continue;
+      inFlightFetches.delete(mapKey);
+      entry.controller.abort(reason);
+    }
+  };
+
+  const abortAllFetches = (reason: string = RELAY_BRIDGE_ERRORS.REQUEST_CANCELED): void => {
+    abortFetchesMatching(() => true, reason);
+  };
+
+  const resolveActiveScope = (): {
+    primaryOrigin: string;
+    primaryAccountUserId: string;
+    scopeKey: string;
+  } | null => {
+    const rawPrimary = deps.getActivePrimaryOrigin?.() ?? null;
+    const rawAccount = deps.getActivePrimaryAccountUserId
+      ? deps.getActivePrimaryAccountUserId()
+      : internalPrimaryAccountUserId;
+    const accountUserId = typeof rawAccount === 'string' ? rawAccount.trim() : '';
+    if (!rawPrimary || !accountUserId) {
+      if (lastObservedScopeKey !== null) {
+        lastObservedScopeKey = null;
+        globalScopeEpoch += 1;
+        abortAllFetches(RELAY_BRIDGE_ERRORS.REQUEST_CANCELED);
+      }
+      return null;
+    }
+    let primaryOrigin: string;
+    try {
+      primaryOrigin = normalizeServerOrigin(rawPrimary);
+    } catch {
+      if (lastObservedScopeKey !== null) {
+        lastObservedScopeKey = null;
+        globalScopeEpoch += 1;
+        abortAllFetches(RELAY_BRIDGE_ERRORS.REQUEST_CANCELED);
+      }
+      return null;
+    }
+    const scopeKey = `${primaryOrigin}\0${accountUserId}`;
+    if (lastObservedScopeKey !== scopeKey) {
+      lastObservedScopeKey = scopeKey;
+      globalScopeEpoch += 1;
+      abortAllFetches(RELAY_BRIDGE_ERRORS.REQUEST_CANCELED);
+    }
+    return { primaryOrigin, primaryAccountUserId: accountUserId, scopeKey };
+  };
+
+  const onActiveScopeChanged = (): void => {
+    globalScopeEpoch += 1;
+    lastObservedScopeKey = null;
+    abortAllFetches(RELAY_BRIDGE_ERRORS.REQUEST_CANCELED);
+  };
+
+  const setActivePrimaryAccount = (input: { userId: string | null }): PcAppRelayRemoveResult => {
+    const nextUserId = typeof input?.userId === 'string' && input.userId.trim()
+      ? input.userId.trim()
+      : null;
+    const prevUserId = deps.getActivePrimaryAccountUserId
+      ? (deps.getActivePrimaryAccountUserId() ?? null)
+      : internalPrimaryAccountUserId;
+    internalPrimaryAccountUserId = nextUserId;
+    if (prevUserId !== nextUserId) {
+      onActiveScopeChanged();
+      deps.onActivePrimaryAccountChanged?.(nextUserId);
+    }
+    return { ok: true };
+  };
+
+  const removeCredentialsForOrigin = (rawOrigin: string): void => {
+    let targetOrigin: string;
+    try {
+      targetOrigin = normalizeServerOrigin(rawOrigin);
+    } catch {
+      return;
+    }
+    let changed = false;
+    const nextCredentials: Record<string, StoredRelayCredentialRecord> = { ...state.credentials };
+    for (const key of Object.keys(nextCredentials)) {
+      const parsed = parseCredentialKey(key);
+      if (!parsed || (parsed.relayOrigin !== targetOrigin && parsed.primaryOrigin !== targetOrigin)) continue;
+      delete nextCredentials[key];
+      bumpKeyEpoch(key);
+      changed = true;
+    }
+    abortFetchesMatching(
+      (entry) => entry.origin === targetOrigin || parseCredentialKey(entry.credKey)?.primaryOrigin === targetOrigin,
+      RELAY_BRIDGE_ERRORS.REQUEST_CANCELED,
+    );
+    if (changed) {
+      state = { version: 2, credentials: nextCredentials };
+      try { persistCredentialsFile(filePath, state); } catch { /* ignore */ }
+    }
+  };
+
+  const requireActiveScope = (): {
+    ok: true;
+    primaryOrigin: string;
+    primaryAccountUserId: string;
+    scopeKey: string;
+  } | { ok: false; error: string } => {
+    const scope = resolveActiveScope();
+    if (!scope) {
+      return { ok: false, error: RELAY_BRIDGE_ERRORS.NOT_SIGNED_IN };
+    }
+    return { ok: true, ...scope };
+  };
+
+  const isWriteStillValid = (expected: {
+    credKey: string;
+    keyEpoch: number;
+    scopeEpoch: number;
+    scopeKey: string;
+  }): boolean => {
+    if (globalScopeEpoch !== expected.scopeEpoch) return false;
+    if (getKeyEpoch(expected.credKey) !== expected.keyEpoch) return false;
+    const current = resolveActiveScope();
+    return Boolean(current && current.scopeKey === expected.scopeKey);
+  };
 
   const requireTrustedOrigin = (rawOrigin: unknown): { ok: true; origin: string } | { ok: false; error: string } => {
     if (typeof rawOrigin !== 'string' || !rawOrigin.trim()) {
@@ -577,7 +757,7 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
     }
   };
 
-  const saveCredentialRecord = (origin: string, record: {
+  const saveCredentialRecord = (credKey: string, record: {
     apiKey: string;
     keyId?: string;
     userId?: string;
@@ -586,11 +766,12 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
   }): { ok: true } | { ok: false; error: string } => {
     const enc = encryptApiKey(record.apiKey);
     if (!enc.ok) return enc;
+    bumpKeyEpoch(credKey);
     state = {
-      version: 1,
+      version: 2,
       credentials: {
         ...state.credentials,
-        [origin]: {
+        [credKey]: {
           apiKeyEncrypted: enc.encrypted,
           ...(record.keyId ? { keyId: record.keyId } : {}),
           ...(record.userId ? { userId: record.userId } : {}),
@@ -606,8 +787,13 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
   };
 
   const listSaved = (): PcAppRelayListResult => {
+    const scope = resolveActiveScope();
+    if (!scope) {
+      return { ok: true, relays: [] };
+    }
     const relays: PcAppSavedRelayInfo[] = deps.store.list().map((srv) => {
-      const cred = state.credentials[srv.origin];
+      const key = makeCredentialKey(scope.primaryOrigin, scope.primaryAccountUserId, srv.origin);
+      const cred = state.credentials[key];
       return {
         origin: srv.origin,
         ...(srv.label ? { label: srv.label } : {}),
@@ -641,9 +827,18 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
   };
 
   const authorizeFromSession = async (input: { origin: string }): Promise<PcAppRelayAuthResult> => {
+    const scope = requireActiveScope();
+    if (!scope.ok) return scope;
     const checked = requireTrustedOrigin(input?.origin);
     if (!checked.ok) return checked;
     const { origin } = checked;
+    const credKey = makeCredentialKey(scope.primaryOrigin, scope.primaryAccountUserId, origin);
+    const writeGuard = {
+      credKey,
+      keyEpoch: getKeyEpoch(credKey),
+      scopeEpoch: globalScopeEpoch,
+      scopeKey: scope.scopeKey,
+    };
     if (!deps.sessionFetch) {
       return { ok: false, error: 'session_fetch_unavailable' };
     }
@@ -675,6 +870,9 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
       }
 
       const csrfToken = await deps.getSessionCsrfCookie?.(origin).catch(() => null);
+      if (!isWriteStillValid(writeGuard)) {
+        return { ok: false, error: RELAY_BRIDGE_ERRORS.REQUEST_CANCELED };
+      }
       const keyHeaders: Record<string, string> = {
         Accept: 'application/json',
         'Content-Type': 'application/json',
@@ -704,7 +902,10 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
       if (!apiKey) {
         return { ok: false, error: 'invalid_key_response' };
       }
-      const saved = saveCredentialRecord(origin, { apiKey, keyId, ...profile });
+      if (!isWriteStillValid(writeGuard)) {
+        return { ok: false, error: RELAY_BRIDGE_ERRORS.REQUEST_CANCELED };
+      }
+      const saved = saveCredentialRecord(credKey, { apiKey, keyId, ...profile });
       if (!saved.ok) return saved;
       return { ok: true, origin, ...profile };
     } catch (err) {
@@ -717,9 +918,18 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
     username: string;
     password: string;
   }): Promise<PcAppRelayAuthResult> => {
+    const scope = requireActiveScope();
+    if (!scope.ok) return scope;
     const checked = requireTrustedOrigin(input?.origin);
     if (!checked.ok) return checked;
     const { origin } = checked;
+    const credKey = makeCredentialKey(scope.primaryOrigin, scope.primaryAccountUserId, origin);
+    const writeGuard = {
+      credKey,
+      keyEpoch: getKeyEpoch(credKey),
+      scopeEpoch: globalScopeEpoch,
+      scopeKey: scope.scopeKey,
+    };
     const username = typeof input?.username === 'string' ? input.username.trim() : '';
     const password = typeof input?.password === 'string' ? input.password : '';
     if (!username || !password) {
@@ -792,7 +1002,10 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
         // Keep login-supplied userId/username if profile enrichment fails transiently.
       }
 
-      const saved = saveCredentialRecord(origin, { apiKey, keyId, ...profile });
+      if (!isWriteStillValid(writeGuard)) {
+        return { ok: false, error: RELAY_BRIDGE_ERRORS.REQUEST_CANCELED };
+      }
+      const saved = saveCredentialRecord(credKey, { apiKey, keyId, ...profile });
       if (!saved.ok) return saved;
       return { ok: true, origin, ...profile };
     } catch (err) {
@@ -801,9 +1014,18 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
   };
 
   const saveApiKey = async (input: { origin: string; apiKey: string }): Promise<PcAppRelayAuthResult> => {
+    const scope = requireActiveScope();
+    if (!scope.ok) return scope;
     const checked = requireTrustedOrigin(input?.origin);
     if (!checked.ok) return checked;
     const { origin } = checked;
+    const credKey = makeCredentialKey(scope.primaryOrigin, scope.primaryAccountUserId, origin);
+    const writeGuard = {
+      credKey,
+      keyEpoch: getKeyEpoch(credKey),
+      scopeEpoch: globalScopeEpoch,
+      scopeKey: scope.scopeKey,
+    };
     const apiKey = typeof input?.apiKey === 'string' ? input.apiKey.trim() : '';
     if (!apiKey) {
       return { ok: false, error: RELAY_BRIDGE_ERRORS.INVALID_API_KEY };
@@ -838,7 +1060,10 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
       if (!profile.userId) {
         return { ok: false, error: RELAY_BRIDGE_ERRORS.INVALID_API_KEY };
       }
-      const saved = saveCredentialRecord(origin, { apiKey, ...profile });
+      if (!isWriteStillValid(writeGuard)) {
+        return { ok: false, error: RELAY_BRIDGE_ERRORS.REQUEST_CANCELED };
+      }
+      const saved = saveCredentialRecord(credKey, { apiKey, ...profile });
       if (!saved.ok) return saved;
       return { ok: true, origin, ...profile };
     } catch (err) {
@@ -847,15 +1072,20 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
   };
 
   const removeCredential = async (input: { origin: string }): Promise<PcAppRelayRemoveResult> => {
+    const scope = requireActiveScope();
+    if (!scope.ok) return scope;
     const checked = requireTrustedOrigin(input?.origin);
     if (!checked.ok) return checked;
     const { origin } = checked;
-    const existing = state.credentials[origin];
+    const credKey = makeCredentialKey(scope.primaryOrigin, scope.primaryAccountUserId, origin);
+    bumpKeyEpoch(credKey);
+    abortFetchesMatching((entry) => entry.credKey === credKey, RELAY_BRIDGE_ERRORS.REQUEST_CANCELED);
+    const existing = state.credentials[credKey];
     if (!existing) return { ok: true };
 
     const nextCredentials = { ...state.credentials };
-    delete nextCredentials[origin];
-    state = { version: 1, credentials: nextCredentials };
+    delete nextCredentials[credKey];
+    state = { version: 2, credentials: nextCredentials };
     persistCredentialsFile(filePath, state);
 
     if (existing.keyId) {
@@ -890,6 +1120,8 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
     requestId?: string;
     timeoutMs?: number;
   }): Promise<PcAppRelayFetchResult> => {
+    const scope = requireActiveScope();
+    if (!scope.ok) return scope;
     const checked = requireTrustedOrigin(input?.origin);
     if (!checked.ok) return checked;
     const { origin } = checked;
@@ -901,7 +1133,8 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
     if (!method) {
       return { ok: false, error: RELAY_BRIDGE_ERRORS.INVALID_METHOD };
     }
-    const cred = state.credentials[origin];
+    const credKey = makeCredentialKey(scope.primaryOrigin, scope.primaryAccountUserId, origin);
+    const cred = state.credentials[credKey];
     if (!cred) {
       return { ok: false, error: RELAY_BRIDGE_ERRORS.MISSING_CREDENTIAL };
     }
@@ -934,13 +1167,13 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
     const requestId = typeof input?.requestId === 'string' && input.requestId.trim().length > 0 && input.requestId.trim().length <= 128
       ? input.requestId.trim()
       : null;
-    const externalController = requestId ? new AbortController() : undefined;
-    const inFlightKey = requestId ? `${origin}\0${requestId}` : null;
-    if (inFlightKey && externalController) {
-      const prev = inFlightFetches.get(inFlightKey);
-      if (prev) prev.controller.abort(RELAY_BRIDGE_ERRORS.REQUEST_CANCELED);
-      inFlightFetches.set(inFlightKey, { origin, controller: externalController });
-    }
+    const externalController = new AbortController();
+    const inFlightKey = requestId ? `${credKey}\0${requestId}` : `${credKey}\0__auto__:${randomUUID()}`;
+    const prev = inFlightFetches.get(inFlightKey);
+    if (prev) prev.controller.abort(RELAY_BRIDGE_ERRORS.REQUEST_CANCELED);
+    inFlightFetches.set(inFlightKey, { credKey, origin, controller: externalController });
+    const startScopeEpoch = globalScopeEpoch;
+    const startKeyEpoch = getKeyEpoch(credKey);
 
     const headers: Record<string, string> = {
       ...sanitizeOutgoingHeaders(input?.headers),
@@ -960,18 +1193,24 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
         {
           skipBody: method === 'HEAD',
           skipBodyOnRedirect: true,
-          ...(externalController ? { externalController } : {}),
+          externalController,
         },
       );
       if (response.status >= 300 && response.status < 400) {
         return { ok: false, error: RELAY_BRIDGE_ERRORS.UNEXPECTED_REDIRECT };
       }
-      if (response.status === 401 && state.credentials[origin] === cred && !cred.stale) {
+      if (
+        response.status === 401
+        && globalScopeEpoch === startScopeEpoch
+        && getKeyEpoch(credKey) === startKeyEpoch
+        && state.credentials[credKey] === cred
+        && !cred.stale
+      ) {
         state = {
-          version: 1,
+          version: 2,
           credentials: {
             ...state.credentials,
-            [origin]: { ...cred, stale: true },
+            [credKey]: { ...cred, stale: true },
           },
         };
         try { persistCredentialsFile(filePath, state); } catch { /* ignore */ }
@@ -986,22 +1225,25 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : RELAY_BRIDGE_ERRORS.FETCH_FAILED };
     } finally {
-      if (inFlightKey && inFlightFetches.get(inFlightKey)?.controller === externalController) {
+      if (inFlightFetches.get(inFlightKey)?.controller === externalController) {
         inFlightFetches.delete(inFlightKey);
       }
     }
   };
 
   const cancelFetch = (input: { origin: string; requestId: string }): PcAppRelayRemoveResult => {
+    const scope = requireActiveScope();
+    if (!scope.ok) return scope;
     const checked = requireTrustedOrigin(input?.origin);
     if (!checked.ok) return checked;
     const requestId = typeof input?.requestId === 'string' ? input.requestId.trim() : '';
     if (!requestId || requestId.length > 128) {
       return { ok: false, error: RELAY_BRIDGE_ERRORS.INVALID_REQUEST_ID };
     }
-    const key = `${checked.origin}\0${requestId}`;
+    const credKey = makeCredentialKey(scope.primaryOrigin, scope.primaryAccountUserId, checked.origin);
+    const key = `${credKey}\0${requestId}`;
     const active = inFlightFetches.get(key);
-    if (active && active.origin === checked.origin) {
+    if (active && active.credKey === credKey) {
       inFlightFetches.delete(key);
       active.controller.abort(RELAY_BRIDGE_ERRORS.REQUEST_CANCELED);
     }
@@ -1019,6 +1261,7 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
 
   const registerIpc = (ipcMain: PcAppIpcMainLike): void => {
     unregisterIpc(ipcMain);
+    ipcMain.handle(PC_APP_RELAY_CHANNELS.setActiveAccount, guard((args: { userId: string | null }) => setActivePrimaryAccount(args)));
     ipcMain.handle(PC_APP_RELAY_CHANNELS.listSaved, guard(() => listSaved()));
     ipcMain.handle(PC_APP_RELAY_CHANNELS.addRelay, guard((args: { url: string; label?: string }) => addRelay(args)));
     ipcMain.handle(PC_APP_RELAY_CHANNELS.authorizeFromSession, guard((args: { origin: string }) => authorizeFromSession(args)));
@@ -1050,6 +1293,10 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
   return {
     registerIpc,
     unregisterIpc,
+    setActivePrimaryAccount,
+    onActiveScopeChanged,
+    abortAllFetches,
+    removeCredentialsForOrigin,
     listSaved,
     addRelay,
     authorizeFromSession,

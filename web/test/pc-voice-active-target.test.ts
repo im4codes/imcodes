@@ -1467,4 +1467,154 @@ describe('pc-voice-active-target', () => {
       needsAttention: false,
     });
   });
+
+  it('validates relayOrigin and accountUserId on dispatch, normalizes primary relay for ws matching, and blocks cross-relay sends', async () => {
+    const createMockWs = (opts: { serverId: string; externalRelayOrigin?: string | null; explicitAccount?: string | null } ) => {
+      const listeners = new Set<(msg: Record<string, unknown>) => void>();
+      const ws: GlobalVoiceWsClient & { emitMsg: (m: Record<string, unknown>) => void } = {
+        sendSessionCommand: vi.fn(),
+        sendSessionCommandUrgent: vi.fn(),
+        getTargetServerId: () => opts.serverId,
+        getExternalRelayOrigin: () => opts.externalRelayOrigin ?? null,
+        getExplicitAccountUserId: () => opts.explicitAccount,
+        onMessage: (fn) => {
+          listeners.add(fn);
+          return () => listeners.delete(fn);
+        },
+        emitMsg: (m) => {
+          for (const fn of [...listeners]) fn(m);
+        },
+      };
+      return ws;
+    };
+
+    const { configure, configureExpectedUserId } = await import('../src/api.js');
+    configure('https://relay-primary.example');
+    configureExpectedUserId('user-a');
+    try {
+      // 1. Primary relay app.tsx shape: shell stamped relayOrigin + accountUserId, liveTarget omits them -> matches and succeeds
+      const wsPrimary = createMockWs({ serverId: 'srv-1', externalRelayOrigin: null, explicitAccount: undefined });
+      const pPrimary = dispatchGlobalVoiceTextToActiveSession({
+        ws: wsPrimary,
+        serverId: 'srv-1',
+        externalRelayOrigin: null,
+        liveTarget: {
+          serverId: 'srv-1',
+          serverName: 'DevBox',
+          sessionName: 'deck_proj_brain',
+          label: 'Brain',
+          isSub: false,
+          state: 'idle',
+          recentMessages: [],
+        },
+        requestTarget: {
+          relayOrigin: 'https://relay-primary.example',
+          accountUserId: 'user-a',
+          serverId: 'srv-1',
+          serverName: 'DevBox',
+          sessionName: 'deck_proj_brain',
+          label: 'Brain',
+          isSub: false,
+          state: 'idle',
+          recentMessages: [],
+        },
+        text: 'primary ok',
+      });
+      const sentPrimary = (wsPrimary.sendSessionCommandUrgent as ReturnType<typeof vi.fn>).mock.calls[0]![1] as { commandId: string };
+      wsPrimary.emitMsg({ type: MSG_COMMAND_ACK, commandId: sentPrimary.commandId, status: 'accepted' });
+      expect(await pPrimary).toEqual({ ok: true, sessionLabel: 'Brain' });
+
+      // 2. Cross-relay mismatch (requestTarget from relay-a, liveTarget/externalRelayOrigin on relay-b) -> rejected
+      const wsExt = createMockWs({ serverId: 'srv-1', externalRelayOrigin: 'https://relay-b.example', explicitAccount: undefined });
+      expect(await dispatchGlobalVoiceTextToActiveSession({
+        ws: wsExt,
+        serverId: 'srv-1',
+        externalRelayOrigin: 'https://relay-b.example',
+        liveTarget: {
+          relayOrigin: 'https://relay-b.example',
+          serverId: 'srv-1',
+          serverName: 'DevBox',
+          sessionName: 'deck_proj_brain',
+          label: 'Brain',
+          isSub: false,
+          state: 'idle',
+          recentMessages: [],
+        },
+        requestTarget: {
+          relayOrigin: 'https://relay-primary.example',
+          serverId: 'srv-1',
+          serverName: 'DevBox',
+          sessionName: 'deck_proj_brain',
+          label: 'Brain',
+          isSub: false,
+          state: 'idle',
+          recentMessages: [],
+        },
+        text: 'must not cross relay',
+      })).toEqual({ ok: false, error: 'no_active_session' });
+      expect(wsExt.sendSessionCommandUrgent).not.toHaveBeenCalled();
+
+      // 3. Account mismatch (requestTarget user-a, liveTarget/ws user-b) -> rejected
+      expect(await dispatchGlobalVoiceTextToActiveSession({
+        ws: wsPrimary,
+        serverId: 'srv-1',
+        liveTarget: {
+          relayOrigin: 'https://relay-primary.example',
+          accountUserId: 'user-b',
+          serverId: 'srv-1',
+          serverName: 'DevBox',
+          sessionName: 'deck_proj_brain',
+          label: 'Brain',
+          isSub: false,
+          state: 'idle',
+          recentMessages: [],
+        },
+        requestTarget: {
+          relayOrigin: 'https://relay-primary.example',
+          accountUserId: 'user-a',
+          serverId: 'srv-1',
+          serverName: 'DevBox',
+          sessionName: 'deck_proj_brain',
+          label: 'Brain',
+          isSub: false,
+          state: 'idle',
+          recentMessages: [],
+        },
+        text: 'must not cross account',
+      })).toEqual({ ok: false, error: 'no_active_session' });
+
+      // 4. Same target with explicit ws account mismatch -> rejected
+      const wsWrongAcct = createMockWs({ serverId: 'srv-1', externalRelayOrigin: null, explicitAccount: 'user-b' });
+      expect(await dispatchGlobalVoiceTextToActiveSession({
+        ws: wsWrongAcct,
+        serverId: 'srv-1',
+        liveTarget: {
+          relayOrigin: 'https://relay-primary.example',
+          accountUserId: 'user-a',
+          serverId: 'srv-1',
+          serverName: 'DevBox',
+          sessionName: 'deck_proj_brain',
+          label: 'Brain',
+          isSub: false,
+          state: 'idle',
+          recentMessages: [],
+        },
+        requestTarget: {
+          relayOrigin: 'https://relay-primary.example',
+          accountUserId: 'user-a',
+          serverId: 'srv-1',
+          serverName: 'DevBox',
+          sessionName: 'deck_proj_brain',
+          label: 'Brain',
+          isSub: false,
+          state: 'idle',
+          recentMessages: [],
+        },
+        text: 'ws wrong account',
+      })).toEqual({ ok: false, sessionLabel: 'Brain', error: 'ws_target_mismatch' });
+    } finally {
+      configure('');
+      configureExpectedUserId(null);
+    }
+  });
 });

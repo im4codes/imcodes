@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -115,6 +115,8 @@ describe('relay-bridge security, encryption, and CSP', () => {
       userDataDir: tempDir,
       store,
       isTrustedSender: () => true,
+      getActivePrimaryOrigin: () => 'https://relay-a.example',
+      getActivePrimaryAccountUserId: () => 'primary-u1',
       safeStorage: createFakeSafeStorage(false),
       netFetch: vi.fn(async () => jsonResponse({ id: 'u1', username: 'alice' })),
     });
@@ -136,6 +138,8 @@ describe('relay-bridge security, encryption, and CSP', () => {
       userDataDir: tempDir,
       store,
       isTrustedSender: () => true,
+      getActivePrimaryOrigin: () => 'https://relay-a.example',
+      getActivePrimaryAccountUserId: () => 'primary-u1',
       safeStorage: createFakeSafeStorage(),
       netFetch: vi.fn(),
       onTrustedOriginsChanged: onChanged,
@@ -177,6 +181,8 @@ describe('relay-bridge security, encryption, and CSP', () => {
       userDataDir: tempDir,
       store,
       isTrustedSender: () => true,
+      getActivePrimaryOrigin: () => 'https://relay-a.example',
+      getActivePrimaryAccountUserId: () => 'primary-u1',
       safeStorage: createFakeSafeStorage(),
       sessionFetch,
       getSessionCsrfCookie: async () => 'csrf-tok-1',
@@ -216,6 +222,8 @@ describe('relay-bridge security, encryption, and CSP', () => {
       userDataDir: tempDir,
       store,
       isTrustedSender: () => true,
+      getActivePrimaryOrigin: () => 'https://relay-a.example',
+      getActivePrimaryAccountUserId: () => 'primary-u1',
       safeStorage: createFakeSafeStorage(),
       sessionFetch: vi.fn(async () => new Response('unauthorized', { status: 401 })),
     });
@@ -245,6 +253,8 @@ describe('relay-bridge security, encryption, and CSP', () => {
       userDataDir: tempDir,
       store,
       isTrustedSender: () => true,
+      getActivePrimaryOrigin: () => 'https://relay-a.example',
+      getActivePrimaryAccountUserId: () => 'primary-u1',
       safeStorage: createFakeSafeStorage(),
       netFetch,
     });
@@ -300,6 +310,8 @@ describe('relay-bridge security, encryption, and CSP', () => {
       userDataDir: tempDir,
       store,
       isTrustedSender: () => true,
+      getActivePrimaryOrigin: () => 'https://relay-a.example',
+      getActivePrimaryAccountUserId: () => 'primary-u1',
       safeStorage: createFakeSafeStorage(),
       netFetch,
     });
@@ -399,6 +411,8 @@ describe('relay-bridge security, encryption, and CSP', () => {
       userDataDir: tempDir,
       store,
       isTrustedSender: () => true,
+      getActivePrimaryOrigin: () => 'https://relay-a.example',
+      getActivePrimaryAccountUserId: () => 'primary-u1',
       safeStorage: createFakeSafeStorage(),
       netFetch,
     });
@@ -410,7 +424,7 @@ describe('relay-bridge security, encryption, and CSP', () => {
     expect(await bridge.removeCredential({ origin: 'https://relay-b.example' })).toEqual({ ok: true });
     releaseFirst401();
     const resDelete = await inFlightDelete;
-    expect(resDelete).toMatchObject({ ok: true, status: 401 });
+    expect(resDelete).toEqual({ ok: false, error: RELAY_BRIDGE_ERRORS.REQUEST_CANCELED });
 
     const listAfterDelete = bridge.listSaved();
     expect(listAfterDelete.ok && listAfterDelete.relays.find((r) => r.origin === 'https://relay-b.example')?.hasCredential).toBe(false);
@@ -475,6 +489,8 @@ describe('relay-bridge security, encryption, and CSP', () => {
         userDataDir: tempDir,
         store,
         isTrustedSender: () => true,
+        getActivePrimaryOrigin: () => 'https://relay-a.example',
+        getActivePrimaryAccountUserId: () => 'primary-u1',
         safeStorage: createFakeSafeStorage(),
         netFetch,
       });
@@ -515,6 +531,8 @@ describe('relay-bridge security, encryption, and CSP', () => {
       userDataDir: tempDir,
       store,
       isTrustedSender: () => true,
+      getActivePrimaryOrigin: () => 'https://relay-a.example',
+      getActivePrimaryAccountUserId: () => 'primary-u1',
       safeStorage: createFakeSafeStorage(),
       netFetch,
     });
@@ -580,6 +598,8 @@ describe('relay-bridge security, encryption, and CSP', () => {
       userDataDir: tempDir,
       store,
       isTrustedSender: () => true,
+      getActivePrimaryOrigin: () => 'https://relay-a.example',
+      getActivePrimaryAccountUserId: () => 'primary-u1',
       safeStorage: createFakeSafeStorage(),
       netFetch,
     });
@@ -604,5 +624,216 @@ describe('relay-bridge security, encryption, and CSP', () => {
     expect(bridge.cancelFetch({ origin: 'https://relay-b.example', requestId: 'req-upload-1' })).toEqual({ ok: true });
     expect(observedSignal?.aborted).toBe(true);
     expect(await inflight).toEqual({ ok: false, error: EXTERNAL_RELAY_BRIDGE_ERRORS.REQUEST_CANCELED });
+  });
+
+  it('partitions credentials strictly by (primaryOrigin, primaryAccountUserId, relayOrigin), drops legacy v1, and fails closed when signed out', async () => {
+    store.addServer('https://relay-c.example', 'Relay C');
+
+    // Legacy v1 flat file must be dropped cleanly on load
+    const credPath = path.join(tempDir, 'relay-credentials.json');
+    writeFileSync(
+      credPath,
+      JSON.stringify({
+        version: 1,
+        credentials: {
+          'https://relay-b.example': {
+            apiKeyEncrypted: Buffer.from('enc:bGVnYWN5').toString('base64'),
+            userId: 'legacy-u',
+            username: 'legacy',
+          },
+        },
+      }),
+    );
+
+    let activePrimary: string | null = 'https://relay-a.example';
+    let activeAccount: string | null = null;
+    const deletedKeys: string[] = [];
+    const netFetch = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.endsWith('/api/auth/user/me')) {
+        const auth = (init?.headers as Record<string, string>)?.Authorization ?? '';
+        if (auth === 'Bearer key-user-a') return jsonResponse({ id: 'ext-a', username: 'extA' });
+        if (auth === 'Bearer key-user-b') return jsonResponse({ id: 'ext-b', username: 'extB' });
+        return jsonResponse({ id: 'ext-c', username: 'extC' });
+      }
+      if (init?.method === 'DELETE') {
+        deletedKeys.push(url);
+        return new Response(null, { status: 204 });
+      }
+      const auth = (init?.headers as Record<string, string>)?.Authorization ?? '';
+      return jsonResponse({ usedAuth: auth });
+    });
+
+    const bridge = createPcAppRelayBridge({
+      userDataDir: tempDir,
+      store,
+      isTrustedSender: () => true,
+      getActivePrimaryOrigin: () => activePrimary,
+      getActivePrimaryAccountUserId: () => activeAccount,
+      safeStorage: createFakeSafeStorage(),
+      netFetch,
+    });
+
+    // Signed out: fail closed
+    expect(bridge.listSaved()).toEqual({ ok: true, relays: [] });
+    expect(await bridge.fetch({ origin: 'https://relay-b.example', path: '/api/server' })).toEqual({
+      ok: false,
+      error: RELAY_BRIDGE_ERRORS.NOT_SIGNED_IN,
+    });
+    expect(await bridge.saveApiKey({ origin: 'https://relay-b.example', apiKey: 'k' })).toEqual({
+      ok: false,
+      error: RELAY_BRIDGE_ERRORS.NOT_SIGNED_IN,
+    });
+    expect(await bridge.removeCredential({ origin: 'https://relay-b.example' })).toEqual({
+      ok: false,
+      error: RELAY_BRIDGE_ERRORS.NOT_SIGNED_IN,
+    });
+
+    // Sign in as User A on relay-a -> save credential for relay-b
+    activeAccount = 'primary-a';
+    const listV1Dropped = bridge.listSaved();
+    expect(listV1Dropped.ok && listV1Dropped.relays.find((r) => r.origin === 'https://relay-b.example')?.hasCredential).toBe(false);
+
+    expect((await bridge.saveApiKey({ origin: 'https://relay-b.example', apiKey: 'key-user-a' })).ok).toBe(true);
+    const listA = bridge.listSaved();
+    expect(listA.ok && listA.relays.find((r) => r.origin === 'https://relay-b.example')).toMatchObject({
+      hasCredential: true,
+      userId: 'ext-a',
+      username: 'extA',
+    });
+    const fetchA = await bridge.fetch({ origin: 'https://relay-b.example', path: '/api/server' });
+    expect(fetchA.ok && JSON.parse(fetchA.bodyText)).toEqual({ usedAuth: 'Bearer key-user-a' });
+
+    // Switch to User B on relay-a -> User A's credential is invisible, un-fetchable, un-deletable, un-overwriteable
+    activeAccount = 'primary-b';
+    const listB = bridge.listSaved();
+    expect(listB.ok && listB.relays.find((r) => r.origin === 'https://relay-b.example')?.hasCredential).toBe(false);
+    expect(await bridge.fetch({ origin: 'https://relay-b.example', path: '/api/server' })).toEqual({
+      ok: false,
+      error: RELAY_BRIDGE_ERRORS.MISSING_CREDENTIAL,
+    });
+    expect(await bridge.removeCredential({ origin: 'https://relay-b.example' })).toEqual({ ok: true });
+    expect(deletedKeys).toHaveLength(0);
+
+    // User B saves its own credential for relay-b without overwriting User A
+    expect((await bridge.saveApiKey({ origin: 'https://relay-b.example', apiKey: 'key-user-b' })).ok).toBe(true);
+    const fetchB = await bridge.fetch({ origin: 'https://relay-b.example', path: '/api/server' });
+    expect(fetchB.ok && JSON.parse(fetchB.bodyText)).toEqual({ usedAuth: 'Bearer key-user-b' });
+
+    // Switch primary origin to relay-c with SAME User A account -> still isolated
+    activePrimary = 'https://relay-c.example';
+    activeAccount = 'primary-a';
+    const listPrimaryC = bridge.listSaved();
+    expect(listPrimaryC.ok && listPrimaryC.relays.find((r) => r.origin === 'https://relay-b.example')?.hasCredential).toBe(false);
+    expect(await bridge.fetch({ origin: 'https://relay-b.example', path: '/api/server' })).toEqual({
+      ok: false,
+      error: RELAY_BRIDGE_ERRORS.MISSING_CREDENTIAL,
+    });
+
+    // Switch back to (relay-a, primary-a) -> User A's original credential is intact
+    activePrimary = 'https://relay-a.example';
+    const fetchAAgain = await bridge.fetch({ origin: 'https://relay-b.example', path: '/api/server' });
+    expect(fetchAAgain.ok && JSON.parse(fetchAAgain.bodyText)).toEqual({ usedAuth: 'Bearer key-user-a' });
+
+    // Verify persisted file schema is v2 with composite keys
+    const persisted = JSON.parse(readFileSync(credPath, 'utf8')) as { version: number; credentials: Record<string, unknown> };
+    expect(persisted.version).toBe(2);
+    expect(Object.keys(persisted.credentials).sort()).toEqual([
+      'https://relay-a.example\0primary-a\0https://relay-b.example',
+      'https://relay-a.example\0primary-b\0https://relay-b.example',
+    ]);
+  });
+
+  it('prevents stale async save/login/auth writes after delete or scope switch, aborts all in-flight fetches, and purges removed origins', async () => {
+    store.addServer('https://relay-c.example', 'Relay C');
+    let activePrimary: string | null = 'https://relay-a.example';
+    let activeAccount: string | null = 'primary-a';
+    const onAccountChanged = vi.fn();
+
+    let releaseSave!: () => void;
+    let saveStarted!: () => void;
+    const saveStartedP = new Promise<void>((r) => { saveStarted = r; });
+    const saveGate = new Promise<void>((r) => { releaseSave = r; });
+
+    const observedSignals: AbortSignal[] = [];
+    const netFetch = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.endsWith('/api/auth/user/me')) {
+        saveStarted();
+        await saveGate;
+        return jsonResponse({ id: 'stale-u', username: 'stale' });
+      }
+      if (init?.signal) observedSignals.push(init.signal);
+      return new Promise<Response>(() => {});
+    });
+
+    const bridge = createPcAppRelayBridge({
+      userDataDir: tempDir,
+      store,
+      isTrustedSender: () => true,
+      getActivePrimaryOrigin: () => activePrimary,
+      getActivePrimaryAccountUserId: () => activeAccount,
+      onActivePrimaryAccountChanged: (next) => {
+        activeAccount = next;
+        onAccountChanged(next);
+      },
+      safeStorage: createFakeSafeStorage(),
+      netFetch,
+    });
+
+    // 1. Stale async saveApiKey completing after account switch must NOT write credential
+    const staleSave = bridge.saveApiKey({ origin: 'https://relay-b.example', apiKey: 'stale-key' });
+    await saveStartedP;
+    bridge.setActivePrimaryAccount({ userId: 'primary-b' });
+    expect(onAccountChanged).toHaveBeenCalledWith('primary-b');
+    releaseSave();
+    expect((await staleSave).ok).toBe(false);
+
+    // Switch back to primary-a: stale credential must NOT exist
+    bridge.setActivePrimaryAccount({ userId: 'primary-a' });
+    const listAfterStale = bridge.listSaved();
+    expect(listAfterStale.ok && listAfterStale.relays.find((r) => r.origin === 'https://relay-b.example')?.hasCredential).toBe(false);
+
+    // 2. Duplicate setActivePrimaryAccount with same userId does not fire spurious callback
+    const callsBefore = onAccountChanged.mock.calls.length;
+    bridge.setActivePrimaryAccount({ userId: 'primary-a' });
+    expect(onAccountChanged.mock.calls.length).toBe(callsBefore);
+
+    // 3. Save a credential, start fetches WITHOUT requestId, then verify onActiveScopeChanged aborts all
+    netFetch.mockImplementationOnce(async () => jsonResponse({ id: 'u1', username: 'alice' }));
+    expect((await bridge.saveApiKey({ origin: 'https://relay-b.example', apiKey: 'live-key' })).ok).toBe(true);
+    const noReqIdFetch = bridge.fetch({ origin: 'https://relay-b.example', path: '/api/server' });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(observedSignals[0]?.aborted).toBe(false);
+    bridge.onActiveScopeChanged();
+    expect(observedSignals[0]?.aborted).toBe(true);
+    expect(await noReqIdFetch).toEqual({ ok: false, error: RELAY_BRIDGE_ERRORS.REQUEST_CANCELED });
+
+    // 4. Scoped cancelFetch: primary-b with same requestId/origin cannot cancel primary-a's fetch
+    const fetchA = bridge.fetch({ origin: 'https://relay-b.example', path: '/api/server', requestId: 'shared-req' });
+    await new Promise((r) => setTimeout(r, 10));
+    const sigA = observedSignals[1]!;
+    expect(sigA.aborted).toBe(false);
+    activeAccount = 'primary-b';
+    // Directly invoke cancelFetch without switching via setActivePrimaryAccount
+    // (Note: resolveActiveScope sees the scope change and aborts all — verifying isolation!)
+    expect(bridge.cancelFetch({ origin: 'https://relay-b.example', requestId: 'shared-req' })).toEqual({ ok: true });
+    expect(sigA.aborted).toBe(true);
+    expect(await fetchA).toEqual({ ok: false, error: RELAY_BRIDGE_ERRORS.REQUEST_CANCELED });
+
+    // 5. removeCredentialsForOrigin purges credentials keyed as relayOrigin OR primaryOrigin
+    activeAccount = 'primary-a';
+    netFetch.mockImplementationOnce(async () => jsonResponse({ id: 'u1', username: 'alice' }));
+    expect((await bridge.saveApiKey({ origin: 'https://relay-b.example', apiKey: 'k-b' })).ok).toBe(true);
+    bridge.removeCredentialsForOrigin('https://relay-b.example');
+    const afterRemoveB = bridge.listSaved();
+    expect(afterRemoveB.ok && afterRemoveB.relays.find((r) => r.origin === 'https://relay-b.example')?.hasCredential).toBe(false);
+
+    // Also purge when the removed origin is the primaryOrigin
+    netFetch.mockImplementationOnce(async () => jsonResponse({ id: 'u1', username: 'alice' }));
+    expect((await bridge.saveApiKey({ origin: 'https://relay-c.example', apiKey: 'k-c' })).ok).toBe(true);
+    bridge.removeCredentialsForOrigin('https://relay-a.example');
+    const persisted = JSON.parse(readFileSync(path.join(tempDir, 'relay-credentials.json'), 'utf8')) as {
+      credentials: Record<string, unknown>;
+    };
+    expect(Object.keys(persisted.credentials)).toEqual([]);
   });
 });

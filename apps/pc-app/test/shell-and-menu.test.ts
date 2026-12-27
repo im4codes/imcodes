@@ -4114,4 +4114,103 @@ describe('PC App V1 shell lifecycle, server menu switcher, and sandboxed server 
 
     await shell.dispose();
   });
+
+  it('purges relay credentials on removeServer, stamps active target scope, and aborts in-flight fetches on navigation/renderer-gone/dispose', async () => {
+    const userDataDir = mkdtempSync(path.join(os.tmpdir(), 'imcodes-pc-shell-relay-iso-'));
+    const handlers = new Map<string, (event: PcAppIpcInvokeEventLike, ...args: unknown[]) => unknown>();
+    let mainWin: ReturnType<typeof createFakeShellWindow> | null = null;
+    const observedSignals: AbortSignal[] = [];
+    let latestTarget: unknown = null;
+
+    const shell = createPcAppShell({
+      userDataDir,
+      appName: 'IM.codes',
+      preloadPath: '/tmp/preload.cjs',
+      platform: 'darwin',
+      ipcMain: {
+        handle: (channel, handler) => { handlers.set(channel, handler); },
+        removeHandler: (channel) => { handlers.delete(channel); },
+      },
+      safeStorage: {
+        isEncryptionAvailable: () => true,
+        encryptString: (plain) => Buffer.from(`enc:${Buffer.from(plain, 'utf8').toString('base64')}`, 'utf8'),
+        decryptString: (buf) => Buffer.from(buf.toString('utf8').slice(4), 'base64').toString('utf8'),
+      },
+      relayFetch: async (url, init) => {
+        if (url.endsWith('/api/auth/user/me')) {
+          return new Response(JSON.stringify({ id: 'ext-u1', username: 'ext' }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        if (init?.signal) observedSignals.push(init.signal);
+        return new Promise<Response>(() => {});
+      },
+      onGlobalVoiceActiveTarget: (target) => {
+        latestTarget = target;
+      },
+      createMainWindow: (opts) => {
+        const win = createFakeShellWindow({ webPreferences: opts.webPreferences });
+        mainWin = win;
+        return win;
+      },
+      createPromptWindow: () => { throw new Error('unused'); },
+      setApplicationMenu: () => {},
+      openExternal: () => {},
+      showSaveDialogSync: () => undefined,
+      showMessageBox: async () => ({ response: 1 }),
+    });
+
+    try {
+      await shell.addAndSelectServer('https://relay-a.example', 'A');
+      shell.store.addServer('https://relay-b.example', 'B');
+      const trustedFrame = { url: 'https://relay-a.example/' };
+      Object.assign(mainWin!.webContents, { mainFrame: trustedFrame });
+      const ev: PcAppIpcInvokeEventLike = { sender: mainWin!.webContents, senderFrame: trustedFrame };
+
+      // Register active primary account via IPC
+      const setAccount = handlers.get('imcodes:pc-relay:set-active-account')!;
+      expect(await setAccount(ev, { userId: 'primary-u1' })).toEqual({ ok: true });
+
+      // setActiveTarget stamps activeOrigin and activePrimaryAccountUserId when omitted by renderer
+      const setActiveTarget = handlers.get(PC_APP_VOICE_CHANNELS.setActiveTarget)!;
+      expect(await setActiveTarget(ev, {
+        serverId: 'srv-1',
+        serverName: 'Srv',
+        sessionName: 'deck_a',
+        label: 'A',
+        isSub: false,
+        state: 'idle',
+        recentMessages: [],
+      })).toBe(true);
+      expect(latestTarget).toMatchObject({
+        relayOrigin: 'https://relay-a.example',
+        accountUserId: 'primary-u1',
+        serverId: 'srv-1',
+        sessionName: 'deck_a',
+      });
+
+      // Save external credential and start an in-flight fetch (no requestId)
+      expect((await shell.relayBridge.saveApiKey({ origin: 'https://relay-b.example', apiKey: 'k-b' })).ok).toBe(true);
+      const pendingFetch = shell.relayBridge.fetch({ origin: 'https://relay-b.example', path: '/api/server' });
+      await new Promise((r) => setTimeout(r, 15));
+      expect(observedSignals[0]?.aborted).toBe(false);
+
+      // did-navigate aborts in-flight fetches and clears active account (fails closed)
+      mainWin!.webContentsEmitter.emit('did-navigate');
+      expect(observedSignals[0]?.aborted).toBe(true);
+      expect(await pendingFetch).toMatchObject({ ok: false, error: 'request_canceled' });
+      expect(shell.relayBridge.listSaved()).toEqual({ ok: true, relays: [] });
+
+      // Re-sign in and confirm removeServer purges credentials for removed origin
+      expect(await setAccount(ev, { userId: 'primary-u1' })).toEqual({ ok: true });
+      expect(await shell.removeServer('https://relay-b.example')).toBe(true);
+      shell.store.addServer('https://relay-b.example', 'B-readded');
+      const afterReadd = shell.relayBridge.listSaved();
+      expect(afterReadd.ok && afterReadd.relays.find((r) => r.origin === 'https://relay-b.example')?.hasCredential).toBe(false);
+    } finally {
+      await shell.dispose();
+      rmSync(userDataDir, { recursive: true, force: true });
+    }
+  });
 });

@@ -2589,4 +2589,110 @@ describe('createPcAppGlobalVoice', () => {
 
     await controller.dispose();
   });
+
+  it('cancels sendToActive if server, relayOrigin, accountUserId, sessionName, or active target changes during draining', async () => {
+    const cases: Array<{
+      label: string;
+      initial: GlobalVoiceActiveTarget;
+      nextDuringDrain: GlobalVoiceActiveTarget | null;
+    }> = [
+      {
+        label: 'switch serverId',
+        initial: { relayOrigin: 'https://relay-a.example', accountUserId: 'u1', serverId: 'srv-1', serverName: 'S1', sessionName: 'deck_a', label: 'A', isSub: false, state: 'idle', recentMessages: [] },
+        nextDuringDrain: { relayOrigin: 'https://relay-a.example', accountUserId: 'u1', serverId: 'srv-2', serverName: 'S2', sessionName: 'deck_a', label: 'A', isSub: false, state: 'idle', recentMessages: [] },
+      },
+      {
+        label: 'switch relayOrigin',
+        initial: { relayOrigin: 'https://relay-a.example', accountUserId: 'u1', serverId: 'srv-1', serverName: 'S1', sessionName: 'deck_a', label: 'A', isSub: false, state: 'idle', recentMessages: [] },
+        nextDuringDrain: { relayOrigin: 'https://relay-b.example', accountUserId: 'u1', serverId: 'srv-1', serverName: 'S1', sessionName: 'deck_a', label: 'A', isSub: false, state: 'idle', recentMessages: [] },
+      },
+      {
+        label: 'switch accountUserId',
+        initial: { relayOrigin: 'https://relay-a.example', accountUserId: 'u1', serverId: 'srv-1', serverName: 'S1', sessionName: 'deck_a', label: 'A', isSub: false, state: 'idle', recentMessages: [] },
+        nextDuringDrain: { relayOrigin: 'https://relay-a.example', accountUserId: 'u2', serverId: 'srv-1', serverName: 'S1', sessionName: 'deck_a', label: 'A', isSub: false, state: 'idle', recentMessages: [] },
+      },
+      {
+        label: 'switch sessionName',
+        initial: { relayOrigin: 'https://relay-a.example', accountUserId: 'u1', serverId: 'srv-1', serverName: 'S1', sessionName: 'deck_a', label: 'A', isSub: false, state: 'idle', recentMessages: [] },
+        nextDuringDrain: { relayOrigin: 'https://relay-a.example', accountUserId: 'u1', serverId: 'srv-1', serverName: 'S1', sessionName: 'deck_b', label: 'B', isSub: false, state: 'idle', recentMessages: [] },
+      },
+      {
+        label: 'clear target',
+        initial: { relayOrigin: 'https://relay-a.example', accountUserId: 'u1', serverId: 'srv-1', serverName: 'S1', sessionName: 'deck_a', label: 'A', isSub: false, state: 'idle', recentMessages: [] },
+        nextDuringDrain: null,
+      },
+    ];
+
+    for (const tc of cases) {
+      const userDataDir = makeTempDir('imcodes-gv-drain-switch-');
+      const helpers: FakeHelperProcess[] = [];
+      let capturedOnEvent: ((event: PcAppVoiceEvent) => void) | undefined;
+      let releaseStop!: () => void;
+      let markStopStarted!: () => void;
+      const stopStartedP = new Promise<void>((r) => { markStopStarted = r; });
+      const stopGate = new Promise<void>((r) => { releaseStop = r; });
+      const sendToActiveSession = vi.fn(async () => ({ ok: true, sessionLabel: 'A' }));
+      const onSendToActiveFallback = vi.fn();
+
+      let clock = 50_000;
+      const controller = createPcAppGlobalVoice({
+        platform: 'darwin',
+        userDataDir,
+        iconPath: null,
+        getLocale: () => 'en',
+        getMainWindow: () => ({ isDestroyed: () => false, isFocused: () => false }),
+        getSpeechHelperPath: () => '/usr/local/bin/imcodes-speech',
+        voice: {
+          startListening: async (opts) => {
+            capturedOnEvent = opts?.onEvent;
+            return { ok: true };
+          },
+          stopListening: async () => {
+            markStopStarted();
+            await stopGate;
+            capturedOnEvent?.({ type: 'end' });
+          },
+        },
+        spawnHelper: () => {
+          const h = createFakeHelper();
+          helpers.push(h);
+          return h.proc;
+        },
+        runPasteHelper: async () => '{"type":"ok"}\n',
+        sendToActiveSession,
+        onSendToActiveFallback,
+        now: () => clock,
+      });
+
+      controller.setActiveTarget(tc.initial);
+      controller.start();
+      const hotkey = helpers[0]!;
+      hotkey.stdout.write('{"type":"double_tap"}\n');
+      await new Promise((r) => setTimeout(r, 10));
+      capturedOnEvent?.({ type: 'start' });
+      capturedOnEvent?.({ type: 'result', text: 'old dictation text', isFinal: false });
+
+      // Double-Tab to enter draining -> send_active
+      clock += 500;
+      hotkey.stdout.write('{"type":"tab_press"}\n');
+      await new Promise((r) => setTimeout(r, 10));
+      clock += GLOBAL_VOICE_TAB_DOUBLE_TAP_MS - 50;
+      hotkey.stdout.write('{"type":"tab_press"}\n');
+      await stopStartedP;
+
+      // Switch target during draining before stopListening settles
+      controller.setActiveTarget(tc.nextDuringDrain);
+      releaseStop();
+      await new Promise((r) => setTimeout(r, 25));
+
+      expect(sendToActiveSession, tc.label).not.toHaveBeenCalled();
+      expect(onSendToActiveFallback, tc.label).toHaveBeenCalledWith(
+        'old dictation text',
+        'no_active_session',
+        undefined,
+        'target_changed',
+      );
+      await controller.dispose();
+    }
+  });
 });

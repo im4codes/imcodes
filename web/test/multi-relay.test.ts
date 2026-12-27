@@ -307,4 +307,30 @@ describe('multi-relay client facade', () => {
     expect(await disconnectExternalRelay('https://relay-cap.example')).toEqual({ ok: true });
     expect(mockClearAllSavedAccounts).toHaveBeenCalledWith('https://relay-cap.example');
   });
+
+  it('syncs primary account userId to PC App relay bridge on attach and auth identity changes', async () => {
+    const api = await import('../src/api.js');
+    api.configureExpectedUserId('acct-1');
+    const setActiveAccount = vi.fn(async () => ({ ok: true as const }));
+    setPcAppRelays({
+      setActiveAccount,
+      listSaved: vi.fn(async () => ({ ok: true as const, relays: [] })),
+      addRelay: vi.fn(async ({ url }) => ({ ok: true as const, origin: url, addedAt: 1 })),
+      authorizeFromSession: vi.fn(async ({ origin }) => ({ ok: true as const, origin })),
+      loginWithPassword: vi.fn(async ({ origin }) => ({ ok: true as const, origin })),
+      saveApiKey: vi.fn(async ({ origin }) => ({ ok: true as const, origin })),
+      removeCredential: vi.fn(async () => ({ ok: true as const })),
+      fetch: vi.fn(async () => ({ ok: true as const, status: 200, statusText: 'OK', headers: {}, bodyText: '{}' })),
+    });
+    try {
+      expect(isMultiRelayClientSupported()).toBe(true);
+      expect(setActiveAccount).toHaveBeenCalledWith({ userId: 'acct-1' });
+      api.configureExpectedUserId('acct-2');
+      expect(setActiveAccount).toHaveBeenLastCalledWith({ userId: 'acct-2' });
+      api.configureExpectedUserId(null);
+      expect(setActiveAccount).toHaveBeenLastCalledWith({ userId: null });
+    } finally {
+      api.configureExpectedUserId(null);
+    }
+  });
 });

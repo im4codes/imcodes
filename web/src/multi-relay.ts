@@ -11,7 +11,7 @@
  * and fail closed with `multi_relay_unsupported` — there is no cross-relay
  * server proxying.
  */
-import { ApiError, apiFetch, getApiBaseUrl, type ServerSessionRow, type SubSessionData } from './api.js';
+import { ApiError, apiFetch, getApiBaseUrl, getExpectedUserId, subscribeAuthIdentityChange, type ServerSessionRow, type SubSessionData } from './api.js';
 
 export type RelayRequestInit = RequestInit & {
   bearerToken?: string;
@@ -71,6 +71,7 @@ export interface PcAppRelayFetchSuccess {
 }
 
 export interface PcAppRelaysBridge {
+  setActiveAccount?: (input: { userId: string | null }) => Promise<{ ok: true } | PcAppRelayErrorResult>;
   listSaved: () => Promise<{ ok: true; relays: PcAppSavedRelayInfo[] } | PcAppRelayErrorResult>;
   addRelay: (input: { url: string; label?: string }) => Promise<
     { ok: true; origin: string; label?: string; addedAt: number; cspReloadRequired?: boolean } | PcAppRelayErrorResult
@@ -153,6 +154,33 @@ interface RawSubSessionRow {
   transport_config: Record<string, unknown> | string | null;
 }
 
+let _lastSyncedRelayBridge: Partial<PcAppRelaysBridge> | null = null;
+let _lastSyncedPrimaryAccountUserId: string | null | undefined;
+let _unsubscribeAuthIdentityForPcRelays: (() => void) | null = null;
+
+function syncPrimaryAccountToPcRelayBridge(bridge: Partial<PcAppRelaysBridge>): void {
+  if (typeof bridge.setActiveAccount !== 'function') return;
+  let userId: string | null = null;
+  try {
+    userId = getExpectedUserId() ?? null;
+  } catch {
+    userId = null;
+  }
+  if (_lastSyncedRelayBridge === bridge && _lastSyncedPrimaryAccountUserId === userId) {
+    return;
+  }
+  _lastSyncedRelayBridge = bridge;
+  _lastSyncedPrimaryAccountUserId = userId;
+  try {
+    const result = bridge.setActiveAccount({ userId });
+    if (result && typeof (result as Promise<unknown>).catch === 'function') {
+      void (result as Promise<unknown>).catch(() => {});
+    }
+  } catch {
+    // Ignore mock/bridge sync errors so callers stay resilient.
+  }
+}
+
 /** Return the PC App Electron multi-relay IPC bridge when present and well-formed. */
 export function getPcAppRelaysBridge(): PcAppRelaysBridge | null {
   const runtime = globalThis as { __IMCODES_PC_APP__?: { relays?: unknown } };
@@ -166,6 +194,21 @@ export function getPcAppRelaysBridge(): PcAppRelaysBridge | null {
   ) {
     return null;
   }
+  if (!_unsubscribeAuthIdentityForPcRelays) {
+    try {
+      _unsubscribeAuthIdentityForPcRelays = subscribeAuthIdentityChange(() => {
+        const current = (globalThis as { __IMCODES_PC_APP__?: { relays?: unknown } }).__IMCODES_PC_APP__?.relays as
+          | Partial<PcAppRelaysBridge>
+          | undefined;
+        if (current && typeof current === 'object') {
+          syncPrimaryAccountToPcRelayBridge(current);
+        }
+      });
+    } catch {
+      // Partial test mocks of ./api.js may omit subscribeAuthIdentityChange.
+    }
+  }
+  syncPrimaryAccountToPcRelayBridge(relays);
   return relays as PcAppRelaysBridge;
 }
 

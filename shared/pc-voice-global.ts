@@ -36,6 +36,7 @@ export interface PcAppTaskCounts {
 }
 
 export interface PcAppActiveTaskSummary {
+  relayOrigin?: string;
   serverId: string;
   serverName: string;
   brainLabel: string;
@@ -161,6 +162,8 @@ export interface GlobalVoiceRecentMessage {
 }
 
 export interface GlobalVoiceActiveTarget {
+  relayOrigin?: string | null;
+  accountUserId?: string | null;
   serverId: string;
   serverName: string;
   sessionName: string;

@@ -13,7 +13,7 @@ import {
   sliceUnicodeSafe,
 } from './global-voice.js';
 export { createRateLimitedHelperErrorLogger, formatSpeechHelperExitCode };
-import { isSameActiveOrigin } from './security.js';
+import { isTrustedTopLevelFrameEvent } from './security.js';
 
 const REMOTE_VOICE_MAX_PCM_CHUNK_BYTES = 64 * 1024;
 const PC_LOCAL_MAX_PREFILL_PCM_BYTES = 16_000 * 30 * 2; // 30s @ 16kHz Int16 = 960KB
@@ -1436,8 +1436,13 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
   const isTrustedSender = (event: PcAppIpcInvokeEventLike): boolean => {
     if (!deps.isMainWebContents(event.sender)) return false;
     if (!deps.getCurrentTrustedOrigin()) return false;
-    const frameUrl = event.senderFrame?.url || deps.getSenderUrl();
-    return isSameActiveOrigin(frameUrl, deps.getActiveOrigin(), deps.getTrustedOrigins());
+    return isTrustedTopLevelFrameEvent({
+      sender: event.sender,
+      senderFrame: event.senderFrame,
+      activeOrigin: deps.getActiveOrigin(),
+      trustedOrigins: deps.getTrustedOrigins(),
+      senderUrl: deps.getSenderUrl(),
+    });
   };
 
   const assertTrustedSender = (event: PcAppIpcInvokeEventLike): void => {

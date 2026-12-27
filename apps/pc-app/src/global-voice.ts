@@ -131,6 +131,8 @@ export interface GlobalVoiceRecentMessage {
 }
 
 export interface GlobalVoiceActiveTarget {
+  relayOrigin?: string | null;
+  accountUserId?: string | null;
   serverId: string;
   serverName: string;
   sessionName: string;
@@ -138,6 +140,19 @@ export interface GlobalVoiceActiveTarget {
   isSub: boolean;
   state: GlobalVoiceActiveSessionState;
   recentMessages: GlobalVoiceRecentMessage[];
+}
+
+export function isSameGlobalVoiceTargetIdentity(
+  a: GlobalVoiceActiveTarget | null | undefined,
+  b: GlobalVoiceActiveTarget | null | undefined,
+): boolean {
+  if (!a || !b) return false;
+  return (
+    (a.relayOrigin ?? '') === (b.relayOrigin ?? '')
+    && (a.accountUserId ?? '') === (b.accountUserId ?? '')
+    && a.serverId === b.serverId
+    && a.sessionName === b.sessionName
+  );
 }
 
 export interface GlobalVoiceSendRequest {
@@ -211,6 +226,19 @@ export function normalizeGlobalVoiceActiveTarget(raw: unknown): GlobalVoiceActiv
   const serverId = normalizeBoundedString(obj.serverId, 160);
   const sessionName = normalizeBoundedString(obj.sessionName, 256);
   if (!serverId || !sessionName) return null;
+  let relayOrigin: string | undefined;
+  const rawRelayOrigin = normalizeBoundedString(obj.relayOrigin, 256);
+  if (rawRelayOrigin) {
+    try {
+      const parsed = new URL(rawRelayOrigin);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        relayOrigin = parsed.origin;
+      }
+    } catch {
+      relayOrigin = undefined;
+    }
+  }
+  const accountUserId = normalizeBoundedString(obj.accountUserId, 160) || undefined;
   const serverName = normalizeBoundedString(obj.serverName, 128) || serverId;
   const label = normalizeBoundedString(obj.label, 128) || sessionName;
   const isSub = obj.isSub === true;
@@ -231,6 +259,8 @@ export function normalizeGlobalVoiceActiveTarget(raw: unknown): GlobalVoiceActiv
   }
   const boundedMessages = recentMessages.slice(-GLOBAL_VOICE_RECENT_MESSAGES_MAX);
   return {
+    ...(relayOrigin ? { relayOrigin } : {}),
+    ...(accountUserId ? { accountUserId } : {}),
     serverId,
     serverName,
     sessionName,
@@ -1593,8 +1623,12 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
     errorDetail?: string,
   ): void => {
     if (!hadActiveTarget || !targetSnapshot) {
-      deps.log?.(`global-voice send_active fallback reason=no_active_session len=${text.length}`);
-      deps.onSendToActiveFallback?.(text, 'no_active_session');
+      deps.log?.(`global-voice send_active fallback reason=${errorDetail ?? 'no_active_session'} len=${text.length}`);
+      if (errorDetail === 'target_changed') {
+        deps.onSendToActiveFallback?.(text, 'no_active_session', undefined, errorDetail);
+      } else {
+        deps.onSendToActiveFallback?.(text, 'no_active_session');
+      }
       return;
     }
     const sessionLabel = targetSnapshot.label || targetSnapshot.sessionName;
@@ -1710,10 +1744,17 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
       }
 
       if (textToSend && !disposed && enabled) {
-        phase = 'sending';
         if (!hadActiveTarget || !targetSnapshot || !deps.sendToActiveSession) {
           emitSendActiveFallbackOnce(textToSend, null, false);
+        } else if (!isSameGlobalVoiceTargetIdentity(targetSnapshot, activeTarget)) {
+          // Target switched server/relay/account/session (or cleared) while draining:
+          // refuse to send the old dictation into a different session.
+          deps.log?.(
+            `global-voice send_active aborted reason=target_changed from=${targetSnapshot.serverId}/${targetSnapshot.sessionName} to=${activeTarget ? `${activeTarget.serverId}/${activeTarget.sessionName}` : 'none'}`,
+          );
+          emitSendActiveFallbackOnce(textToSend, null, false, 'target_changed');
         } else {
+          phase = 'sending';
           try {
             const result = await deps.sendToActiveSession({
               requestId: randomUUID(),

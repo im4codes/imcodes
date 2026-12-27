@@ -178,6 +178,22 @@ describe('PC App voice permissions, Settings deep-link, and Swift helper IPC', (
       }),
     ).rejects.toThrow(/Untrusted origin/);
 
+    // Subframe, empty senderFrame URL, empty senderUrl, and mismatched mainFrame must all be rejected
+    ctx.setNavigationState({ trusted: 'https://app.im.codes', active: 'https://app.im.codes', url: 'https://app.im.codes/session/1' });
+    const reqPerm = ctx.handlers.get(PC_APP_VOICE_CHANNELS.requestPermissions)!;
+    await expect(reqPerm({ sender: ctx.mainWc, senderFrame: { url: 'https://app.im.codes/session/1', parent: {} } }, 'microphone')).rejects.toThrow(/Untrusted origin/);
+    await expect(reqPerm({ sender: ctx.mainWc, senderFrame: { url: 'https://app.im.codes/session/1', top: {} } }, 'microphone')).rejects.toThrow(/Untrusted origin/);
+    await expect(reqPerm({ sender: ctx.mainWc, senderFrame: { url: '' } }, 'microphone')).rejects.toThrow(/Untrusted origin/);
+    ctx.setNavigationState({ trusted: 'https://app.im.codes', active: 'https://app.im.codes', url: '' });
+    await expect(reqPerm({ sender: ctx.mainWc, senderFrame: { url: 'https://app.im.codes/session/1' } }, 'microphone')).rejects.toThrow(/Untrusted origin/);
+    ctx.setNavigationState({ trusted: 'https://app.im.codes', active: 'https://app.im.codes', url: 'https://app.im.codes/session/1' });
+    const mainFrameObj = { url: 'https://app.im.codes/session/1' };
+    const wcWithMainFrame = { id: 'main-with-frame', mainFrame: mainFrameObj };
+    Object.assign(ctx.mainWc, { mainFrame: mainFrameObj });
+    await expect(reqPerm({ sender: ctx.mainWc, senderFrame: { url: 'https://app.im.codes/session/1' } }, 'microphone')).rejects.toThrow(/Untrusted origin/);
+    delete (ctx.mainWc as { mainFrame?: unknown }).mainFrame;
+    void wcWithMainFrame;
+
     expect(ctx.askForMediaAccess).not.toHaveBeenCalled();
     expect(ctx.openSystemUrl).not.toHaveBeenCalled();
     expect(ctx.spawnHelper).not.toHaveBeenCalled();

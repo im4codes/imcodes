@@ -114,6 +114,54 @@ export function isSameOriginDownloadUrl(
   }
 }
 
+export interface TopLevelFrameLike {
+  url?: unknown;
+  parent?: unknown;
+  top?: unknown;
+  detached?: unknown;
+  isDestroyed?: () => boolean;
+}
+
+/**
+ * Shared IPC sender guard enforcing top-level main-frame identity and non-empty
+ * active-origin URLs on both the WebContents and the invoking frame.
+ */
+export function isTrustedTopLevelFrameEvent(params: {
+  sender: unknown;
+  senderFrame: TopLevelFrameLike | null | undefined;
+  activeOrigin: string | null;
+  trustedOrigins: ReadonlySet<string>;
+  senderUrl: string;
+}): boolean {
+  const { sender, senderFrame, activeOrigin, trustedOrigins, senderUrl } = params;
+  if (!sender || typeof sender !== 'object') return false;
+  if (
+    typeof (sender as { isDestroyed?: unknown }).isDestroyed === 'function'
+    && (sender as { isDestroyed: () => boolean }).isDestroyed()
+  ) {
+    return false;
+  }
+  if (!activeOrigin || !trustedOrigins.has(activeOrigin)) return false;
+  if (!senderUrl || !isSameActiveOrigin(senderUrl, activeOrigin, trustedOrigins)) return false;
+  if (!senderFrame || typeof senderFrame !== 'object') return false;
+  if (senderFrame.detached === true) return false;
+  if (typeof senderFrame.isDestroyed === 'function' && senderFrame.isDestroyed()) return false;
+  const frameUrl = typeof senderFrame.url === 'string' ? senderFrame.url : '';
+  if (!frameUrl || !isSameActiveOrigin(frameUrl, activeOrigin, trustedOrigins)) return false;
+  if (senderFrame.parent != null) return false;
+  if (senderFrame.top !== undefined && senderFrame.top !== senderFrame) return false;
+  if ('mainFrame' in sender) {
+    let mainFrame: unknown;
+    try {
+      mainFrame = (sender as { mainFrame?: unknown }).mainFrame;
+    } catch {
+      return false;
+    }
+    if (!mainFrame || senderFrame !== mainFrame) return false;
+  }
+  return true;
+}
+
 /**
  * External-link policy for opening URLs in the system default browser (§4.7):
  * - Permits valid `https:` and `http:` URLs with a non-empty host and no embedded credentials.

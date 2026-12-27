@@ -529,4 +529,87 @@ describe('PC App download IPC controller', () => {
     expect(readFileSync(targetPath, 'utf8')).toBe('NEW_BINARY');
     expect(readdirSync(tempDir).filter((name) => name.endsWith('.part') || name.endsWith('.bak'))).toHaveLength(0);
   });
+
+  it('rejects subframe and empty-URL IPC senders and closes/unlinks fd opened across concurrent cleanup', async () => {
+    const trusted = new Set(['https://app.im.codes']);
+    const mainWc = new MockWebContents();
+    const targetPath = path.join(tempDir, 'concurrent.bin');
+    let openStarted!: () => void;
+    let releaseOpen!: () => void;
+    const openStartedP = new Promise<void>((r) => { openStarted = r; });
+    const openGate = new Promise<void>((r) => { releaseOpen = r; });
+    const closeSpy = vi.fn(async () => {});
+    const unlinkSpy = vi.fn(async () => {});
+    const fakeFd = {
+      write: vi.fn(async () => ({ bytesWritten: 0 })),
+      truncate: vi.fn(async () => {}),
+      sync: vi.fn(async () => {}),
+      close: closeSpy,
+      stat: vi.fn(async () => ({ size: 0 })),
+    };
+
+    const downloads = createPcAppDownloadController({
+      isAllowedWebContents: (wc) => wc === mainWc,
+      getCurrentTrustedOrigin: () => 'https://app.im.codes',
+      getActiveOrigin: () => 'https://app.im.codes',
+      getTrustedOrigins: () => trusted,
+      showSaveDialog: async () => ({ canceled: false, filePath: targetPath }),
+      showItemInFolder: vi.fn(),
+      fsOps: {
+        open: vi.fn(async () => {
+          openStarted();
+          await openGate;
+          return fakeFd;
+        }) as never,
+        rename: vi.fn(async () => {}),
+        stat: vi.fn(async () => {
+          throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+        }) as never,
+        unlink: unlinkSpy,
+      },
+    });
+    const { ipcMain, invoke } = createMockIpcMain();
+    downloads.registerIpc(ipcMain);
+
+    // Reject subframe (parent != null), empty frame URL, and empty WebContents URL
+    await expect(
+      invoke(PC_APP_DOWNLOAD_CHANNELS.pickSaveFile, {
+        sender: mainWc,
+        senderFrame: { url: 'https://app.im.codes/chat', parent: {} },
+      }, {}),
+    ).rejects.toThrow('Untrusted origin');
+    await expect(
+      invoke(PC_APP_DOWNLOAD_CHANNELS.pickSaveFile, {
+        sender: mainWc,
+        senderFrame: { url: '' },
+      }, {}),
+    ).rejects.toThrow('Untrusted origin');
+    mainWc.url = '';
+    await expect(
+      invoke(PC_APP_DOWNLOAD_CHANNELS.pickSaveFile, {
+        sender: mainWc,
+        senderFrame: { url: 'https://app.im.codes/chat' },
+      }, {}),
+    ).rejects.toThrow('Untrusted origin');
+    mainWc.url = 'https://app.im.codes/chat';
+
+    const validEv: PcAppIpcInvokeEventLike = {
+      sender: mainWc,
+      senderFrame: { url: 'https://app.im.codes/chat' },
+    };
+    const { handleId } = (await invoke(PC_APP_DOWNLOAD_CHANNELS.pickSaveFile, validEv, {
+      suggestedName: 'concurrent.bin',
+    })) as { handleId: string };
+
+    // Trigger concurrent cleanup while fsOps.open is awaiting
+    const openPromise = invoke(PC_APP_DOWNLOAD_CHANNELS.openWriter, validEv, { handleId });
+    await openStartedP;
+    await downloads.cleanupOriginMismatch('https://other.im.codes');
+    releaseOpen();
+
+    await expect(openPromise).rejects.toThrow('Download canceled');
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+    expect(unlinkSpy).toHaveBeenCalledTimes(1);
+    expect(downloads.activeCounts()).toEqual({ handles: 0, writers: 0 });
+  });
 });

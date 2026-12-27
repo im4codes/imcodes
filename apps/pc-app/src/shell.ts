@@ -31,6 +31,7 @@ import {
   attachWindowSecurityGuards,
   isAllowedExternalUrl,
   isSameActiveOrigin,
+  isTrustedTopLevelFrameEvent,
   MAIN_WINDOW_WEB_PREFERENCES,
   type SecuritySessionLike,
   type SecurityWebContentsLike,
@@ -438,6 +439,8 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
   const controller = new TrustedOriginController(store, () => mainWindow);
   let localNodeControllerRef: PcAppLocalNodeController | null = null;
   let deepLinkControllerRef: PcAppDeepLinkController | null = null;
+  let relayBridgeRef: PcAppRelayBridge | null = null;
+  let activePrimaryAccountUserId: string | null = null;
   let bypassLocalBundleOnce = false;
 
   const handleGlobalVoiceBeforeInput = (
@@ -630,6 +633,8 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       // Never block server startup/selection on local bundle cache promotion errors.
     }
     localNodeControllerRef?.invalidateOriginContext();
+    activePrimaryAccountUserId = null;
+    relayBridgeRef?.onActiveScopeChanged();
     try {
       return await controller.selectServer(origin);
     } finally {
@@ -644,6 +649,8 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     bypassLocalBundleOnce = false;
     resetMenuShortcutSuppression();
     localNodeControllerRef?.invalidateOriginContext();
+    activePrimaryAccountUserId = null;
+    relayBridgeRef?.onActiveScopeChanged();
     controller.clearActiveOrigin();
     await win.loadURL(
       buildWelcomeDataUrl({
@@ -778,6 +785,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     const wasActive = controller.getActiveOrigin() === origin;
     const removed = store.removeServer(origin);
     if (!removed) return;
+    relayBridgeRef?.removeCredentialsForOrigin(origin);
 
     if (wasActive && mainWindow && !mainWindow.isDestroyed()) {
       const next = store.getLastOrigin();
@@ -1018,21 +1026,16 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
   });
   const isTrustedMainWindowSender = (event: PcAppIpcInvokeEventLike): boolean => {
     const sender = event?.sender;
-    if (!sender || typeof sender !== 'object') return false;
-    if (typeof (sender as { isDestroyed?: unknown }).isDestroyed === 'function' && (sender as { isDestroyed: () => boolean }).isDestroyed()) {
-      return false;
-    }
     if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents !== sender) return false;
     if (!controller.currentTrustedOrigin()) return false;
-    const activeOrigin = controller.getActiveOrigin();
-    const trustedOrigins = store.trustedOrigins();
-    if (!activeOrigin || !trustedOrigins.has(activeOrigin)) return false;
-    const frameUrl = typeof event.senderFrame?.url === 'string' ? event.senderFrame.url : '';
-    const wcUrl = mainWindow.webContents.getURL();
-    if (!frameUrl && !wcUrl) return false;
-    if (frameUrl && !isSameActiveOrigin(frameUrl, activeOrigin, trustedOrigins)) return false;
-    if (wcUrl && !isSameActiveOrigin(wcUrl, activeOrigin, trustedOrigins)) return false;
-    return true;
+    const wcUrl = typeof mainWindow.webContents.getURL === 'function' ? mainWindow.webContents.getURL() : '';
+    return isTrustedTopLevelFrameEvent({
+      sender,
+      senderFrame: event.senderFrame,
+      activeOrigin: controller.getActiveOrigin(),
+      trustedOrigins: store.trustedOrigins(),
+      senderUrl: wcUrl,
+    });
   };
   const isTrustedTopLevelWindowSender = (event: PcAppIpcInvokeEventLike): TrustedShortcutWebContentsLike | null => {
     const sender = event?.sender as TrustedShortcutWebContentsLike | undefined;
@@ -1082,6 +1085,12 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     userDataDir: deps.userDataDir,
     store,
     isTrustedSender: isTrustedMainWindowTopFrameSender,
+    getActivePrimaryOrigin: () => controller.getActiveOrigin(),
+    getActivePrimaryAccountUserId: () => activePrimaryAccountUserId,
+    onActivePrimaryAccountChanged: (nextUserId) => {
+      activePrimaryAccountUserId = nextUserId;
+      clearGlobalVoiceTargetAndPending('account_changed');
+    },
     safeStorage: deps.safeStorage,
     netFetch: deps.relayFetch,
     sessionFetch: async (_origin, url, init) => {
@@ -1191,6 +1200,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     },
   });
   deepLinkControllerRef = deepLinkController;
+  relayBridgeRef = relayBridge;
   const webBundle = createPcAppWebBundleController({
     userDataDir: deps.userDataDir,
     getCurrentOrigin: () => controller.currentTrustedOrigin(),
@@ -1480,12 +1490,27 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
         if (!isTrustedMainWindowTopFrameSender(event)) {
           return false;
         }
-        const normalizedTarget = normalizeGlobalVoiceActiveTarget(rawTarget);
+        const activeOrigin = controller.getActiveOrigin();
+        const stampTargetScope = (value: unknown): unknown => {
+          if (!value || typeof value !== 'object') return value;
+          const rec = value as Record<string, unknown>;
+          const stamped: Record<string, unknown> = {
+            ...rec,
+            ...(rec.relayOrigin == null && activeOrigin ? { relayOrigin: activeOrigin } : {}),
+            ...(rec.accountUserId == null && activePrimaryAccountUserId ? { accountUserId: activePrimaryAccountUserId } : {}),
+          };
+          if (rec.statusTarget && typeof rec.statusTarget === 'object') {
+            stamped.statusTarget = stampTargetScope(rec.statusTarget);
+          }
+          return stamped;
+        };
+        const scopedRawTarget = stampTargetScope(rawTarget);
+        const normalizedTarget = normalizeGlobalVoiceActiveTarget(scopedRawTarget);
         deps.onGlobalVoiceActiveTarget?.(normalizedTarget);
         if (statusTickerSupported) {
-          const activeTasks = normalizePcAppActiveTasks(rawTarget);
-          const taskCounts = normalizePcAppTaskCounts(rawTarget, activeTasks);
-          const statusTarget = resolvePcAppDesktopStatusTarget(rawTarget, normalizedTarget);
+          const activeTasks = normalizePcAppActiveTasks(scopedRawTarget);
+          const taskCounts = normalizePcAppTaskCounts(scopedRawTarget, activeTasks);
+          const statusTarget = resolvePcAppDesktopStatusTarget(scopedRawTarget, normalizedTarget);
           deps.onDesktopStatusSnapshot?.({ target: statusTarget, activeTasks, taskCounts });
         }
         return true;
@@ -1941,7 +1966,9 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
           try {
             const origin = normalizeServerOrigin(rawUrl);
             if (!isDefaultServerOrigin(origin, activeLocale, deps.localeDefaultServers)) {
-              store.removeServer(origin);
+              if (store.removeServer(origin)) {
+                relayBridgeRef?.removeCredentialsForOrigin(origin);
+              }
             }
           } catch {
             // Ignore malformed remove target
@@ -1965,6 +1992,8 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
         void voice.stopListening({ abort: true });
       }
       clearGlobalVoiceTargetAndPending('navigation');
+      activePrimaryAccountUserId = null;
+      relayBridgeRef?.onActiveScopeChanged();
       void downloads.cleanupOriginMismatch(controller.currentTrustedOrigin());
       void authController.dispose('navigation');
       void tcpTunnelController.closeAll();
@@ -1978,6 +2007,8 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       reconcileChildShortcutCapture();
       deepLinkController.clearRendererReady();
       clearGlobalVoiceTargetAndPending('renderer_gone');
+      activePrimaryAccountUserId = null;
+      relayBridgeRef?.onActiveScopeChanged();
       void voice.stopRemoteSession({ sessionId: '*', abort: true });
       void voice.revokeRendererCaptures?.();
       void authController.dispose('renderer_gone');
@@ -2113,6 +2144,8 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       // across macOS window closes and is disposed by shell.dispose() on app quit.
       deepLinkController.clearRendererReady();
       clearGlobalVoiceTargetAndPending('window_closed');
+      activePrimaryAccountUserId = null;
+      relayBridgeRef?.onActiveScopeChanged();
       void micTest.dispose();
       void voice.stopRemoteSession({ sessionId: '*', abort: true });
       void voice.revokeRendererCaptures?.();
@@ -2151,6 +2184,8 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     disposePromise = (async () => {
       deepLinkController.clearPending();
       clearGlobalVoiceTargetAndPending('disposed');
+      activePrimaryAccountUserId = null;
+      relayBridgeRef?.onActiveScopeChanged();
       allowedDownloadWebContents.clear();
       mainWindow = null;
       await Promise.allSettled([
@@ -2221,7 +2256,10 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     selectServer: handleSelectServer,
     removeServer: async (origin) => {
       const removed = store.removeServer(origin);
-      if (removed) rebuildMenu();
+      if (removed) {
+        relayBridgeRef?.removeCredentialsForOrigin(origin);
+        rebuildMenu();
+      }
       return removed;
     },
     rebuildMenu,

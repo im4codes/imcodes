@@ -2672,4 +2672,52 @@ describe('PC App status ticker core, macOS Tray ticker, and Windows status pill'
     expect(winWin.calls.some((c) => c.method === 'show')).toBe(true);
     expect(winPopover.isVisible()).toBe(true);
   });
+
+  it('preserves relayOrigin in active tasks and isolates status message modeKey by relayOrigin', () => {
+    const tasks = normalizePcAppActiveTasks({
+      activeTasks: [
+        makeTask({ relayOrigin: 'https://relay-a.example', serverId: 'srv-1', title: 'Task A' }),
+        makeTask({ relayOrigin: 'https://relay-b.example', serverId: 'srv-1', title: 'Task B' }),
+      ],
+    });
+    expect(tasks.map((t) => t.relayOrigin)).toEqual(['https://relay-a.example', 'https://relay-b.example']);
+
+    const snapA = formatPcAppStatusSnapshot(
+      {
+        target: {
+          relayOrigin: 'https://relay-a.example',
+          serverId: 'srv-1',
+          serverName: 'Srv',
+          sessionName: 'deck_proj_brain',
+          label: 'Brain',
+          isSub: false,
+          state: 'running',
+          recentMessages: [{ role: 'assistant', text: 'Reply from A' }],
+        },
+        activeTasks: [],
+      },
+      'en',
+    );
+    const snapB = formatPcAppStatusSnapshot(
+      {
+        target: {
+          relayOrigin: 'https://relay-b.example',
+          serverId: 'srv-1',
+          serverName: 'Srv',
+          sessionName: 'deck_proj_brain',
+          label: 'Brain',
+          isSub: false,
+          state: 'running',
+          recentMessages: [{ role: 'assistant', text: 'Reply from B' }],
+        },
+        activeTasks: [],
+      },
+      'en',
+    );
+    expect(snapA.mode).toBe('message');
+    expect(snapB.mode).toBe('message');
+    expect(snapA.modeKey).not.toBe(snapB.modeKey);
+    expect(snapA.modeKey).toContain('https://relay-a.example');
+    expect(snapB.modeKey).toContain('https://relay-b.example');
+  });
 });
