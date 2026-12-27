@@ -814,6 +814,7 @@ export function readWorkspaceAggregateViewActive(scope: string): boolean {
 export interface WorkspaceAggregateTarget {
   serverId: string;
   sessionName: string;
+  relayUrl?: string;
 }
 
 function lastTargetStorageKey(scope: string): string {
@@ -830,7 +831,10 @@ export function readWorkspaceAggregateLastTarget(scope: string): WorkspaceAggreg
     if (!serverId || !isWorkspaceAggregateEligibleSessionName(sessionName)) {
       return null;
     }
-    return { serverId, sessionName };
+    const relayUrl = normalizeWorkspaceAggregateRelayUrl(
+      typeof parsed?.relayUrl === 'string' ? parsed.relayUrl : undefined,
+    );
+    return { serverId, sessionName, ...(relayUrl ? { relayUrl } : {}) };
   } catch {
     return null;
   }
@@ -850,9 +854,10 @@ export function writeWorkspaceAggregateLastTarget(
   if (!serverId || !isWorkspaceAggregateEligibleSessionName(sessionName)) {
     return;
   }
+  const relayUrl = normalizeWorkspaceAggregateRelayUrl(target.relayUrl);
   safeCriticalLocalStorageSetItem(
     key,
-    JSON.stringify({ serverId, sessionName }),
+    JSON.stringify({ serverId, sessionName, ...(relayUrl ? { relayUrl } : {}) }),
     { preferredServerId: serverId },
   );
 }

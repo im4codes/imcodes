@@ -123,6 +123,12 @@ import { SessionTabs, type WorkspaceAggregateTabsProps } from './components/Sess
 import { WorkspaceIcon } from './components/SessionActionMenuIcon.js';
 import { WorkspaceSessionPickerModal } from './components/WorkspaceSessionPickerModal.js';
 import {
+  fetchExternalRelayServers,
+  isMultiRelayClientSupported,
+  listExternalRelays,
+  type ExternalRelayProfile,
+} from './multi-relay.js';
+import {
   WORKSPACE_AGGREGATE_PREF_KEY,
   WORKSPACE_AGGREGATE_VIRTUAL_SERVER_ID,
 } from '@shared/workspace-aggregate.js';
@@ -144,6 +150,7 @@ import {
   resolveWorkspaceAggregateTargetForSession,
   shouldHoldWorkspaceAggregateTargetForDiscovery,
   toggleWorkspaceAggregateItem,
+  workspaceAggregateExternalServerKey,
   workspaceAggregateItemKey,
   writeWorkspaceAggregateLastTarget,
   writeWorkspaceAggregateViewActive,
@@ -151,6 +158,7 @@ import {
   type WorkspaceAggregateItemInput,
   type WorkspaceAggregatePreference,
   type WorkspaceAggregateSessionMatch,
+  type WorkspaceAggregateTarget,
 } from './workspace-aggregate.js';
 // TransportChatView removed — transport sessions use unified ChatView via timelineEmitter
 import { StableSessionPane as SessionPane } from './components/StableSessionPane.js';
@@ -2202,10 +2210,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const pendingExternalDeepLinkSeqRef = useRef(1);
   const lastExplicitAggIntentRef = useRef<{ seq: number; serverId: string; sessionName: string } | null>(null);
   const serverPreferenceScopeRef = useRef(auth?.userId ?? 'anonymous');
-  const lastAggregateTargetRef = useRef<{ serverId: string; sessionName: string } | null>(
+  const lastAggregateTargetRef = useRef<WorkspaceAggregateTarget | null>(
     readWorkspaceAggregateLastTarget(serverPreferenceScopeRef.current),
   );
-  const setRememberedAggregateTarget = useCallback((target: { serverId: string; sessionName: string } | null) => {
+  const setRememberedAggregateTarget = useCallback((target: WorkspaceAggregateTarget | null) => {
     lastAggregateTargetRef.current = target;
     writeWorkspaceAggregateLastTarget(serverPreferenceScopeRef.current, target);
   }, []);
@@ -2292,6 +2300,17 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   aggregateViewActiveRef.current = aggregateViewActive;
   const [showWorkspacePicker, setShowWorkspacePicker] = useState(false);
   const [workspaceCachedSessions, setWorkspaceCachedSessions] = useState<Map<string, SessionInfo[]>>(() => new Map());
+  const multiRelaySupported = useMemo(() => isMultiRelayClientSupported(), []);
+  const [externalRelays, setExternalRelays] = useState<ExternalRelayProfile[]>([]);
+  const [externalRelayServers, setExternalRelayServers] = useState<Map<string, UnifiedServerItem[]>>(() => new Map());
+  const [externalRelayCachedSessions, setExternalRelayCachedSessions] = useState<Map<string, SessionInfo[]>>(() => new Map());
+  const [activeAggregateRelayUrl, setActiveAggregateRelayUrl] = useState<string | null>(null);
+  const externalRelaysRef = useRef<ExternalRelayProfile[]>(externalRelays);
+  externalRelaysRef.current = externalRelays;
+  const externalRelayServersRef = useRef<Map<string, UnifiedServerItem[]>>(externalRelayServers);
+  externalRelayServersRef.current = externalRelayServers;
+  const activeAggregateRelayUrlRef = useRef<string | null>(activeAggregateRelayUrl);
+  activeAggregateRelayUrlRef.current = activeAggregateRelayUrl;
   const restoredAggregateScopeRef = useRef<string | null>(null);
   const initialAggregateRestoreTarget =
     aggregateViewActive
@@ -2395,6 +2414,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setAuth(null);
     authRef.current = null;
     aggregateWsPool.evictAll();
+    activeAggregateRelayUrlRef.current = null;
+    setActiveAggregateRelayUrl(null);
+    setExternalRelays([]);
+    setExternalRelayServers(new Map());
+    setExternalRelayCachedSessions(new Map());
     clearCompanionAccountState();
     setRenameServerTarget(null);
     primarySharedEntriesRef.current = [];
@@ -6610,10 +6634,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     serverPreferenceScope,
   );
   const workspaceAggregatePref = useMemo(
-    () => normalizeWorkspaceAggregatePreference(workspaceAggregateRawPref),
-    [workspaceAggregateRawPref],
+    () => normalizeWorkspaceAggregatePreference(workspaceAggregateRawPref, auth?.baseUrl),
+    [workspaceAggregateRawPref, auth?.baseUrl],
   );
   const workspaceAggregateItems = workspaceAggregatePref.items;
+  const hasExternalRelayAggregateItems = useMemo(
+    () => workspaceAggregateItems.some((item) => Boolean(item.relayUrl)),
+    [workspaceAggregateItems],
+  );
   // Scoped subscription: only track globalTaskBrains while aggregate workspace
   // tabs are configured so unrelated global_tasks updates never re-render App().
   const hasWorkspaceAggregateItems = workspaceAggregateItems.length > 0;
@@ -6699,9 +6727,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   }, [auth?.userId, serverPreferenceScope, workspaceAggregateItems.length]);
 
   const handleToggleWorkspaceAggregate = useStableCallback((input: WorkspaceAggregateItemInput) => {
+    const primaryUrl = authRef.current?.baseUrl;
     setWorkspaceAggregateRawPref((prev) => {
-      const normalized = normalizeWorkspaceAggregatePreference(prev);
-      const result = toggleWorkspaceAggregateItem(normalized.items, input);
+      const normalized = normalizeWorkspaceAggregatePreference(prev, primaryUrl);
+      const result = toggleWorkspaceAggregateItem(normalized.items, input, primaryUrl);
       return { version: 1, items: result.items };
     });
   });
@@ -6710,11 +6739,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const fromKey = decodeWorkspaceAggregateTabId(fromTabId);
     const toKey = decodeWorkspaceAggregateTabId(toTabId);
     if (!fromKey || !toKey) return;
+    const primaryUrl = authRef.current?.baseUrl;
     setWorkspaceAggregateRawPref((prev) => {
-      const normalized = normalizeWorkspaceAggregatePreference(prev);
+      const normalized = normalizeWorkspaceAggregatePreference(prev, primaryUrl);
       return {
         version: 1,
-        items: reorderWorkspaceAggregateItems(normalized.items, fromKey, toKey, insertAfter),
+        items: reorderWorkspaceAggregateItems(normalized.items, fromKey, toKey, insertAfter, primaryUrl),
       };
     });
   });
@@ -10451,6 +10481,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     subSessions: rawSubSessions,
     visibleSubSessions: rawVisibleSubSessions,
     loadedServerId,
+    loadedRelayOrigin,
     authoritativeLoadedServerId,
     create: createSubSession,
     close: closeSubSession,
@@ -10465,8 +10496,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     boundRenderWs,
     boundRenderConnected,
     activeSession || canonicalSharedSessionName || null,
-    Boolean(selectedShareTarget),
+    Boolean(selectedShareTarget) && !activeAggregateRelayUrl,
     showErrorToast,
+    activeAggregateRelayUrl,
   );
   rawSubSessionsRef.current = rawSubSessions;
   useEffect(() => {
@@ -10477,8 +10509,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const activeScopedSession = activeSession || canonicalSharedSessionName || null;
   const subSessionsScopedToServer = Boolean(selectedServerId)
     && loadedServerId === selectedServerId
+    && (loadedRelayOrigin ?? null) === activeAggregateRelayUrl
     && rawSubSessions !== staleSubSessionsSnapshotRef.current;
   const subSessionsAuthoritativelyLoaded = Boolean(selectedServerId)
+    && (loadedRelayOrigin ?? null) === activeAggregateRelayUrl
     && (authoritativeLoadedServerId === undefined
       ? loadedServerId === selectedServerId
       : authoritativeLoadedServerId === selectedServerId);
@@ -13887,18 +13921,29 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (!auth || !selectedServerId || sharedHashRestorePending || selectedCompanionInvalidated) return;
 
     const targetServerId = selectedServerId;
+    const activeRelayOriginForSocket = activeAggregateRelayUrl;
+    const isExternalActive = Boolean(activeRelayOriginForSocket);
     const wsOwnedEpoch = ownedServerEpochRef.current;
     selectedServerIdRef.current = targetServerId;
     let effectDisposed = false;
     const isStaleSocket = () => (
-      effectDisposed || wsRef.current !== ws || selectedServerIdRef.current !== targetServerId
+      effectDisposed
+      || wsRef.current !== ws
+      || selectedServerIdRef.current !== targetServerId
+      || activeAggregateRelayUrlRef.current !== activeRelayOriginForSocket
     );
-    const wsAccountScopeKey = buildAggregateWsAccountScope(auth.baseUrl, auth.userId, selectedServerAccountUserId);
-    const wsPoolKey = buildAggregateWsPoolKey(wsAccountScopeKey, targetServerId, selectedShareTarget);
+    const extRelayUserId = isExternalActive
+      ? (externalRelaysRef.current.find((r) => r.origin === activeRelayOriginForSocket)?.userId ?? null)
+      : null;
+    const wsAccountScopeKey = isExternalActive
+      ? buildAggregateWsAccountScope(activeRelayOriginForSocket, extRelayUserId, null)
+      : buildAggregateWsAccountScope(auth.baseUrl, auth.userId, selectedServerAccountUserId);
+    const wsShareTarget = isExternalActive ? null : selectedShareTarget;
+    const wsPoolKey = buildAggregateWsPoolKey(wsAccountScopeKey, targetServerId, wsShareTarget);
     const isMobilePoolRuntime = isConstrainedMobileRuntime() || isMobileDevice() || (isNative() && !isNativeMacDesktop());
     const maxPoolEntries = getAggregateWsPoolMax(isMobilePoolRuntime);
     const isOwnedOrCompanionServer = ownedServerIdsRef.current.has(targetServerId) || companionServerIdsRef.current.has(targetServerId);
-    const canPoolSocket = Boolean(aggregateViewActiveRef.current && !selectedShareTarget && isOwnedOrCompanionServer);
+    const canPoolSocket = Boolean(aggregateViewActiveRef.current && (isExternalActive || (!selectedShareTarget && isOwnedOrCompanionServer)));
     let reusedFromPool = false;
     let pooledEntry: ReturnType<typeof aggregateWsPool.get> = undefined;
     let ws: WsClient;
@@ -13907,21 +13952,29 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         key: wsPoolKey,
         serverId: targetServerId,
         accountScopeKey: wsAccountScopeKey,
-        shareTarget: selectedShareTarget,
+        shareTarget: wsShareTarget,
         maxEntries: maxPoolEntries,
-        create: () => new WsClient(auth.baseUrl, targetServerId, {
-          shareTarget: selectedShareTarget,
-          accountUserId: selectedServerAccountUserId,
-        }),
+        create: () => (isExternalActive && activeRelayOriginForSocket
+          ? new WsClient(activeRelayOriginForSocket, targetServerId, {
+              externalRelayOrigin: activeRelayOriginForSocket,
+            })
+          : new WsClient(auth.baseUrl, targetServerId, {
+              shareTarget: selectedShareTarget,
+              accountUserId: selectedServerAccountUserId,
+            })),
       });
       ws = acquired.ws as WsClient;
       reusedFromPool = acquired.reused;
       pooledEntry = acquired.entry;
     } else {
-      ws = new WsClient(auth.baseUrl, targetServerId, {
-        shareTarget: selectedShareTarget,
-        accountUserId: selectedServerAccountUserId,
-      });
+      ws = isExternalActive && activeRelayOriginForSocket
+        ? new WsClient(activeRelayOriginForSocket, targetServerId, {
+            externalRelayOrigin: activeRelayOriginForSocket,
+          })
+        : new WsClient(auth.baseUrl, targetServerId, {
+            shareTarget: selectedShareTarget,
+            accountUserId: selectedServerAccountUserId,
+          });
     }
     wsRef.current = ws;
     wsOwnerRef.current = {
@@ -13929,19 +13982,21 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       poolKey: canPoolSocket ? wsPoolKey : null,
       serverId: targetServerId,
       accountScopeKey: wsAccountScopeKey,
-      shareTargetKey: selectedShareTarget ? `share:${shareTargetKey(selectedShareTarget)}` : 'owned',
+      shareTargetKey: wsShareTarget ? `share:${shareTargetKey(wsShareTarget)}` : 'owned',
     };
     setActiveBoundWs(ws);
     if (hotServerSwitchRef.current?.poolKey === wsPoolKey) {
       hotServerSwitchRef.current = null;
     }
-    const unregisterPendingTerminalCloses = registerAppWsForPendingMachineTerminalCloses({
-      ws,
-      serverId: targetServerId,
-      authUserId: auth.userId ?? null,
-      accountUserId: selectedServerAccountUserId,
-      baseUrl: auth.baseUrl,
-    });
+    const unregisterPendingTerminalCloses = isExternalActive
+      ? () => {}
+      : registerAppWsForPendingMachineTerminalCloses({
+          ws,
+          serverId: targetServerId,
+          authUserId: auth.userId ?? null,
+          accountUserId: selectedServerAccountUserId,
+          baseUrl: auth.baseUrl,
+        });
     let hasOpenedMainSocket = false;
     // Test-only, opt-in via an explicit query param: lets the identity-over-lease
     // real-machine harness (test/perf/browser/identity-p2p.spec.mjs) call
@@ -14335,6 +14390,21 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         }
       }
       if (msg.type === 'session.event') {
+        if (
+          msg.event === 'connect_error'
+          && (msg.reason === 'ws_auth_401' || msg.reason === 'ws_auth_403')
+          && activeRelayOriginForSocket
+        ) {
+          aggregateWsPool.evict(wsPoolKey);
+          setExternalRelays((prev) => prev.map((r) => (
+            r.origin === activeRelayOriginForSocket ? { ...r, connected: false, stale: true } : r
+          )));
+          setConnected(false);
+          setConnecting(false);
+          setDaemonOnline(false);
+          showErrorToast(trans('workspace.multiRelay.sessionExpired'));
+          return;
+        }
         const stoppedSession = msg.event === 'stopped' ? msg.session : undefined;
         const targetSession = stoppedSession ?? msg.session;
         const isIncognitoEventSession = Boolean(
@@ -15987,13 +16057,19 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       unregisterPendingTerminalCloses();
       ws.onLatency(null);
       ws.onPongLiveness?.(null);
-      const stillOwnedOrCompanion = ownedServerIdsRef.current.has(targetServerId) || companionServerIdsRef.current.has(targetServerId);
-      const stillListedInAggregate = resolvedAggregateTabsRef.current.some((t) => !t.isExternalRelay && !t.externalRelayUnsupported && t.serverId === targetServerId && !t.serverMissing);
+      const stillOwnedOrCompanion = isExternalActive
+        || ownedServerIdsRef.current.has(targetServerId)
+        || companionServerIdsRef.current.has(targetServerId);
+      const stillListedInAggregate = resolvedAggregateTabsRef.current.some((t) => (
+        isExternalActive
+          ? (t.isExternalRelay && !t.externalRelayUnsupported && t.relayUrl === activeRelayOriginForSocket && t.serverId === targetServerId && !t.serverMissing)
+          : (!t.isExternalRelay && !t.externalRelayUnsupported && t.serverId === targetServerId && !t.serverMissing)
+      ));
       const activePoolEntry = pooledEntry ?? (aggregateWsPool.get(wsPoolKey)?.ws === ws ? aggregateWsPool.get(wsPoolKey) : undefined);
       const shouldPark = Boolean(
         activePoolEntry
         && aggregateViewActiveRef.current
-        && !selectedShareTarget
+        && (isExternalActive || !selectedShareTarget)
         && stillOwnedOrCompanion
         && stillListedInAggregate
         && authRef.current?.userId === auth.userId
@@ -16046,7 +16122,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       for (const timer of resubscribeTimersRef.current) clearTimeout(timer);
       resubscribeTimersRef.current.clear();
     };
-  }, [auth, selectedServerId, selectedShareTarget, selectedServerAccountUserId, selectedCompanionInvalidated, sharedHashRestorePending, requestP2pStatusWithCachedRunConfirmation, remoteDesktopConnectionManager]);
+  }, [auth, selectedServerId, activeAggregateRelayUrl, selectedShareTarget, selectedServerAccountUserId, selectedCompanionInvalidated, sharedHashRestorePending, requestP2pStatusWithCachedRunConfirmation, remoteDesktopConnectionManager]);
 
   useEffect(() => {
     const activeAuthUserId = auth?.userId ?? null;
@@ -17438,6 +17514,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       bumpWorkspaceExternalSyncEpoch();
       pendingAggregateTargetRef.current = null;
       setAggregateViewActive(false);
+    }
+    if (activeAggregateRelayUrlRef.current !== null) {
+      activeAggregateRelayUrlRef.current = null;
+      setActiveAggregateRelayUrl(null);
     }
     if (!options?.preserveDashboardTabCandidate) {
       pendingDashboardTabCandidateRef.current = null;
@@ -21591,16 +21671,60 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const viewModeNavRef = useRef(viewMode);
   viewModeNavRef.current = viewMode;
 
+  // Lazily load external relay profiles & catalogs strictly on PC App / Capacitor mobile
+  // when Aggregate Workbench is active, picker is open, or synced external items exist.
+  useEffect(() => {
+    if (!multiRelaySupported || !auth) return;
+    if (!aggregateViewActive && !showWorkspacePicker && !hasExternalRelayAggregateItems) return;
+    const ctrl = new AbortController();
+    let cancelled = false;
+    void listExternalRelays(auth.baseUrl)
+      .then(async (relays) => {
+        if (cancelled) return;
+        setExternalRelays(relays);
+        const neededOrigins = new Set<string>();
+        for (const item of workspaceAggregateItemsRef.current) {
+          if (item.relayUrl) neededOrigins.add(item.relayUrl);
+        }
+        if (activeAggregateRelayUrlRef.current) {
+          neededOrigins.add(activeAggregateRelayUrlRef.current);
+        }
+        const toLoad = relays.filter((r) => r.connected && neededOrigins.has(r.origin));
+        await Promise.allSettled(toLoad.map(async (relay) => {
+          try {
+            const list = await fetchExternalRelayServers(relay.origin, ctrl.signal);
+            if (cancelled) return;
+            setExternalRelayServers((prev) => {
+              const next = new Map(prev);
+              next.set(relay.origin, list);
+              return next;
+            });
+          } catch {
+            // Keep existing cached state if an external relay is temporarily offline
+          }
+        }));
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      ctrl.abort();
+    };
+  }, [multiRelaySupported, auth, aggregateViewActive, showWorkspacePicker, hasExternalRelayAggregateItems]);
+
   const resolvedAggregateTabs = useMemo(
     () => resolveWorkspaceAggregateTabs({
       items: workspaceAggregateItems,
       servers: unifiedServers,
       serversLoaded,
       brains: aggregateGlobalBrains,
-      activeServerId: selectedServerId,
-      activeServerSessions: visibleMainSessions,
-      activeServerSessionsLoaded: sessionsLoaded,
+      activeServerId: activeAggregateRelayUrl ? null : selectedServerId,
+      activeServerSessions: activeAggregateRelayUrl ? [] : visibleMainSessions,
+      activeServerSessionsLoaded: activeAggregateRelayUrl ? false : sessionsLoaded,
       cachedServerSessions: workspaceCachedSessions,
+      externalRelayServers,
+      externalRelayCachedSessions,
+      primaryRelayUrl: auth?.baseUrl,
+      multiRelaySupported,
       sharedEntries,
       sharedEntriesLoaded,
       deniedSharedEntryIds,
@@ -21611,10 +21735,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       unifiedServers,
       serversLoaded,
       aggregateGlobalBrains,
+      activeAggregateRelayUrl,
       selectedServerId,
       visibleMainSessions,
       sessionsLoaded,
       workspaceCachedSessions,
+      externalRelayServers,
+      externalRelayCachedSessions,
+      auth?.baseUrl,
+      multiRelaySupported,
       sharedEntries,
       sharedEntriesLoaded,
       deniedSharedEntryIds,
@@ -21633,13 +21762,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       return;
     }
     const authPrefix = `${auth.baseUrl.trim().toLowerCase()}#${auth.userId.trim()}#`;
-    aggregateWsPool.evictOutsideAuthPrefix(authPrefix);
-    if (!aggregateViewActive) {
-      aggregateWsPool.evictParked();
-      aggregateResidentPanesRef.current = [];
-      setAggregateResidentPanes((prev) => (prev.length === 0 ? prev : []));
-      return;
-    }
     const keepOwnedServerIds = new Set<string>();
     for (const tab of resolvedAggregateTabs) {
       if (tab.serverMissing || tab.isSharedIn || tab.isExternalRelay || tab.externalRelayUnsupported) continue;
@@ -21647,8 +21769,36 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         keepOwnedServerIds.add(tab.serverId);
       }
     }
-    aggregateWsPool.evictUnlistedOwnedServers(authPrefix, keepOwnedServerIds);
-  }, [auth, aggregateViewActive, resolvedAggregateTabs]);
+    const allowedPrefixes = new Set<string>([authPrefix]);
+    const keepByScopePrefix = new Map<string, ReadonlySet<string>>([[authPrefix, keepOwnedServerIds]]);
+    if (multiRelaySupported) {
+      for (const relay of externalRelays) {
+        if (!relay.connected && activeAggregateRelayUrl !== relay.origin) continue;
+        const extPrefix = `${relay.origin.trim().toLowerCase()}#${(relay.userId ?? '').trim()}#`;
+        allowedPrefixes.add(extPrefix);
+        keepByScopePrefix.set(extPrefix, new Set<string>());
+      }
+      for (const tab of resolvedAggregateTabs) {
+        if (!tab.isExternalRelay || tab.externalRelayUnsupported || !tab.relayUrl || tab.serverMissing) continue;
+        const relay = externalRelays.find((r) => r.origin === tab.relayUrl);
+        if (!relay?.connected && activeAggregateRelayUrl !== tab.relayUrl) continue;
+        const extPrefix = `${tab.relayUrl.trim().toLowerCase()}#${(relay?.userId ?? '').trim()}#`;
+        allowedPrefixes.add(extPrefix);
+        const existingSet = keepByScopePrefix.get(extPrefix) ?? new Set<string>();
+        const nextSet = new Set(existingSet);
+        nextSet.add(tab.serverId);
+        keepByScopePrefix.set(extPrefix, nextSet);
+      }
+    }
+    aggregateWsPool.evictOutsideAllowedAuthPrefixes(allowedPrefixes);
+    if (!aggregateViewActive) {
+      aggregateWsPool.evictParked();
+      aggregateResidentPanesRef.current = [];
+      setAggregateResidentPanes((prev) => (prev.length === 0 ? prev : []));
+      return;
+    }
+    aggregateWsPool.evictUnlistedOwnedServersMultiScope(keepByScopePrefix);
+  }, [auth, aggregateViewActive, resolvedAggregateTabs, multiRelaySupported, externalRelays, activeAggregateRelayUrl]);
 
   // Idle staggered preconnect & bounded Timeline prewarm for aggregate workbench tabs
   // (including bounded mobile prewarm strictly within MAX_MOBILE_CACHED_SESSIONS).
@@ -22048,7 +22198,96 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     tab: ResolvedWorkspaceAggregateTab,
     options?: { preserveAutoFocusState?: boolean; fromStartupRestore?: boolean; preserveOverlays?: boolean },
   ) => {
-    if (tab.externalRelayUnsupported || tab.isExternalRelay) return;
+    if (tab.externalRelayUnsupported) return;
+    if (tab.isExternalRelay) {
+      if (!multiRelaySupported || !tab.relayUrl || tab.serverMissing) {
+        if (tab.serverMissing) showErrorToast(trans('workspace.server_missing'));
+        return;
+      }
+      const targetRelayOrigin = tab.relayUrl;
+      const relayProfile = externalRelaysRef.current.find((r) => r.origin === targetRelayOrigin);
+      if (relayProfile && !relayProfile.connected) {
+        showErrorToast(trans('workspace.multiRelay.sessionExpired'));
+        return;
+      }
+      cancelMismatchedWorkspaceSharedOpen();
+      setPendingWorkspaceDiscoveryTarget(null);
+      setWorkspaceFailedTarget(null);
+      pendingAggregateTargetRef.current = null;
+      setRememberedAggregateTarget({ serverId: tab.serverId, sessionName: tab.sessionName, relayUrl: targetRelayOrigin });
+      setShowTaskMode(false);
+      setManualDashboard(false);
+      setAggregateViewActive(true);
+      // Park/evict cleanly when switching away from a different relay or server (even if serverId matches!)
+      const isSwitchingRelayOrServer = activeAggregateRelayUrlRef.current !== targetRelayOrigin
+        || selectedServerIdRef.current !== tab.serverId;
+      if (isSwitchingRelayOrServer) {
+        const extUserId = relayProfile?.userId ?? null;
+        const targetScope = buildAggregateWsAccountScope(targetRelayOrigin, extUserId, null);
+        const targetPoolKey = buildAggregateWsPoolKey(targetScope, tab.serverId, null);
+        const hotSnap = aggregateWsPool.getSnapshot(targetPoolKey);
+        if (hotSnap && hotSnap.sessionsLoaded) {
+          setSessions(hotSnap.sessions);
+          sessionsRef.current = hotSnap.sessions;
+          setSessionsLoaded(true);
+          sessionsLoadedRef.current = true;
+          setDaemonOnline(hotSnap.daemonOnline ?? false);
+          daemonOnlineRef.current = hotSnap.daemonOnline ?? false;
+          setConnected(hotSnap.connected);
+          setConnecting(!hotSnap.connected);
+        } else {
+          setSessions([]);
+          sessionsRef.current = [];
+          setSessionsLoaded(false);
+          sessionsLoadedRef.current = false;
+          setDaemonOnline(false);
+          daemonOnlineRef.current = false;
+          setConnected(false);
+          setConnecting(true);
+        }
+        setSelectedShareTarget(null);
+        setSelectedShareCoverageRole(null);
+        selectedSharedEntryIdRef.current = null;
+        setSelectedSharedEntryId(null);
+        activeAggregateRelayUrlRef.current = targetRelayOrigin;
+        setActiveAggregateRelayUrl(targetRelayOrigin);
+        selectedServerIdRef.current = tab.serverId;
+        setSelectedServerId(tab.serverId);
+      }
+      setActiveSession(tab.sessionName, { remember: false, preserveSingleServerMemory: true });
+      return;
+    }
+    if (activeAggregateRelayUrlRef.current !== null) {
+      activeAggregateRelayUrlRef.current = null;
+      setActiveAggregateRelayUrl(null);
+      const primaryAuth = authRef.current;
+      const primaryAcct = ownedServerIdsRef.current.has(tab.serverId)
+        ? null
+        : (serversRef.current.find((srv) => srv.id === tab.serverId)?.accountUserId ?? null);
+      const primaryPoolKey = primaryAuth
+        ? buildAggregateWsPoolKey(buildAggregateWsAccountScope(primaryAuth.baseUrl, primaryAuth.userId, primaryAcct), tab.serverId, null)
+        : null;
+      const primarySnap = primaryPoolKey ? aggregateWsPool.getSnapshot(primaryPoolKey) : null;
+      if (primarySnap && primarySnap.sessionsLoaded) {
+        setSessions(primarySnap.sessions);
+        sessionsRef.current = primarySnap.sessions;
+        setSessionsLoaded(true);
+        sessionsLoadedRef.current = true;
+        setDaemonOnline(primarySnap.daemonOnline ?? false);
+        daemonOnlineRef.current = primarySnap.daemonOnline ?? false;
+        setConnected(primarySnap.connected);
+        setConnecting(!primarySnap.connected);
+      } else {
+        setSessions([]);
+        sessionsRef.current = [];
+        setSessionsLoaded(false);
+        sessionsLoadedRef.current = false;
+        setDaemonOnline(false);
+        daemonOnlineRef.current = false;
+        setConnected(false);
+        setConnecting(true);
+      }
+    }
     const isSharedServer = tab.isSharedIn || isWorkspaceSharedServer(tab.serverId);
     if (isNavDebugEnabled()) {
       recordNavDebug({
@@ -22497,6 +22736,21 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     workspaceAggregateItemsRef.current = remaining;
     setWorkspaceAggregateRawPref({ version: 1, items: remaining });
     if (tab.isExternalRelay || tab.externalRelayUnsupported) {
+      const stillOnRelayServer = remaining.some(
+        (it) => it.relayUrl === tab.relayUrl && it.serverId === tab.serverId,
+      );
+      if (!stillOnRelayServer && tab.relayUrl) {
+        const relayProfile = externalRelaysRef.current.find((r) => r.origin === tab.relayUrl);
+        const scope = buildAggregateWsAccountScope(tab.relayUrl, relayProfile?.userId ?? null, null);
+        aggregateWsPool.evict(buildAggregateWsPoolKey(scope, tab.serverId, null));
+      }
+      if (
+        lastAggregateTargetRef.current?.relayUrl === tab.relayUrl
+        && lastAggregateTargetRef.current?.serverId === tab.serverId
+        && lastAggregateTargetRef.current?.sessionName === tab.sessionName
+      ) {
+        setRememberedAggregateTarget(null);
+      }
       return;
     }
     bumpWorkspaceExternalSyncEpoch();
@@ -22658,7 +22912,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     && !hasSelectableSharedEntry;
 
   const handleOpenWorkspacePicker = useStableCallback(() => {
-    if (hasNoAvailableServers) {
+    if (hasNoAvailableServers && !multiRelaySupported) {
       setShowWorkspacePicker(false);
       handleOpenBindServer();
       return;
@@ -22667,10 +22921,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   });
 
   useEffect(() => {
-    if (!showWorkspacePicker || !hasNoAvailableServers) return;
+    if (!showWorkspacePicker || !hasNoAvailableServers || multiRelaySupported) return;
     setShowWorkspacePicker(false);
     handleOpenBindServer();
-  }, [showWorkspacePicker, hasNoAvailableServers, handleOpenBindServer]);
+  }, [showWorkspacePicker, hasNoAvailableServers, multiRelaySupported, handleOpenBindServer]);
 
   const handleCloseWorkspacePicker = useCallback(() => {
     setShowWorkspacePicker(false);
@@ -22684,11 +22938,29 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     });
   }, []);
 
+  const handleExternalRelayServersLoaded = useCallback((origin: string, list: UnifiedServerItem[]) => {
+    setExternalRelayServers((prev) => {
+      const next = new Map(prev);
+      next.set(origin, list);
+      return next;
+    });
+  }, []);
+
+  const handleExternalRelaySessionsLoaded = useCallback((origin: string, serverId: string, loaded: SessionInfo[]) => {
+    const key = workspaceAggregateExternalServerKey(origin, serverId);
+    setExternalRelayCachedSessions((prev) => {
+      const next = new Map(prev);
+      next.set(key, loaded);
+      return next;
+    });
+  }, []);
+
   const workspaceAggregateModeProps = useMemo<WorkspaceAggregateTabsProps | null>(() => {
     if (!aggregateViewActive) return null;
     return {
       tabs: resolvedAggregateTabs,
       activeServerId: workspaceFailedTarget?.serverId ?? selectedServerId,
+      activeRelayUrl: activeAggregateRelayUrl,
       onSelectTab: selectAggregateTab,
       onReorder: handleReorderWorkspaceAggregate,
       onRemoveTab: handleRemoveWorkspaceAggregateTab,
@@ -22700,6 +22972,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     resolvedAggregateTabs,
     workspaceFailedTarget?.serverId,
     selectedServerId,
+    activeAggregateRelayUrl,
     selectAggregateTab,
     handleReorderWorkspaceAggregate,
     handleRemoveWorkspaceAggregateTab,
@@ -25719,7 +25992,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       ) ?? null
     : null;
   const activeListedAggregateTab = aggregateViewActive && !activeFailedAggTab
-    ? resolvedAggregateTabs.find((t) => t.serverId === selectedServerId && t.sessionName === activeSession) ?? null
+    ? resolvedAggregateTabs.find(
+        (t) => (t.relayUrl ?? null) === activeAggregateRelayUrl
+          && t.serverId === selectedServerId
+          && t.sessionName === activeSession,
+      ) ?? null
     : null;
   const effectiveResolvedActiveSessionExists = aggregateViewActive
     ? Boolean(
@@ -25734,7 +26011,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     ? (activeFailedAggTab || !effectiveResolvedActiveSessionExists
         ? []
         : visibleMainSessions.filter((s) => {
-            const listed = resolvedAggregateTabs.find((t) => t.serverId === selectedServerId && t.sessionName === s.name);
+            const listed = resolvedAggregateTabs.find(
+              (t) => (t.relayUrl ?? null) === activeAggregateRelayUrl
+                && t.serverId === selectedServerId
+                && t.sessionName === s.name,
+            );
             return Boolean(listed && !listed.serverMissing && !listed.sessionMissing);
           }))
     : visibleMainSessions;
@@ -26655,7 +26936,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               })}
               onCloneSession={(session) => setCloneSessionTarget(session)}
               canCloneSession={(_session) => !selectedShareTarget || isSharedServerParticipant}
-              onShareSession={selectedShareTarget ? undefined : openShareDialogForSession}
+              onShareSession={selectedShareTarget || activeAggregateRelayUrl ? undefined : openShareDialogForSession}
               onErrorToast={showErrorToast}
               onSuccessToast={showSuccessToast}
               renameRequest={renameRequest}
@@ -26806,11 +27087,18 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 };
                 const descriptors: RenderPaneDescriptor[] = [];
                 const activeServerIdNow = selectedServerId ?? '';
-                const activeAccountScopeNow = auth
-                  ? buildAggregateWsAccountScope(auth.baseUrl, auth.userId, selectedServerAccountUserId)
+                const activeExtUserIdNow = activeAggregateRelayUrl
+                  ? (externalRelays.find((r) => r.origin === activeAggregateRelayUrl)?.userId ?? null)
                   : null;
-                const activeShareTokenNow = selectedShareTarget ? `share:${shareTargetKey(selectedShareTarget)}` : 'owned';
-                const activePoolKeyNow = activeAccountScopeNow && activeServerIdNow && !selectedShareTarget
+                const activeAccountScopeNow = auth
+                  ? (activeAggregateRelayUrl
+                      ? buildAggregateWsAccountScope(activeAggregateRelayUrl, activeExtUserIdNow, null)
+                      : buildAggregateWsAccountScope(auth.baseUrl, auth.userId, selectedServerAccountUserId))
+                  : null;
+                const activeShareTokenNow = !activeAggregateRelayUrl && selectedShareTarget
+                  ? `share:${shareTargetKey(selectedShareTarget)}`
+                  : 'owned';
+                const activePoolKeyNow = activeAccountScopeNow && activeServerIdNow && (activeAggregateRelayUrl || !selectedShareTarget)
                   ? buildAggregateWsPoolKey(activeAccountScopeNow, activeServerIdNow, null)
                   : null;
                 const activeBoundWsNow = getBoundWsForTarget(
@@ -26844,7 +27132,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   renderedKeys.add(buildPaneSessionKey(activeServerIdNow, s.name));
                   descriptors.push({
                     paneServerId: activeServerIdNow,
-                    paneServerName: selectedServerInfo?.name,
+                    paneServerName: activeAggregateRelayUrl
+                      ? (activeListedAggregateTab?.serverName ?? activeServerIdNow)
+                      : selectedServerInfo?.name,
                     paneSession,
                     paneSessions: quickDelegationSessions,
                     paneSubSessions: subSessionsSlim,
@@ -26919,10 +27209,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   const s = paneSession;
                   const paneSessionKey = buildPaneSessionKey(paneServerId, s.name);
                   const isCurrentServerPane = !isCrossServerResident && paneServerId === activeServerIdNow;
+                  const paneRelayScopeKey = !isCrossServerResident && activeAggregateRelayUrl
+                    ? `relay:${activeAggregateRelayUrl}\0`
+                    : '';
                   return (
-              <ErrorBoundary key={`eb-${paneServerId}:${s.name}`}>
+              <ErrorBoundary key={`eb-${paneRelayScopeKey}${paneServerId}:${s.name}`}>
               <SessionPane
-                key={`${paneServerId}:${s.name}`}
+                key={`${paneRelayScopeKey}${paneServerId}:${s.name}`}
                 serverId={paneServerId}
                 serverName={paneServerName}
                 onOpenRemoteDesktop={openRemoteDesktop}
@@ -28781,7 +29074,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 setRenameSubTarget({ id: sub.id, label: sub.label ?? null });
               }}
               onSettings={(openIntent) => setSettingsTarget({ sessionName: sub.sessionName, sessionInstanceId: sub.sessionInstanceId ?? undefined, runtimeEpoch: sub.runtimeEpoch ?? undefined, activeModel: sub.activeModel, requestedModel: sub.requestedModel, modelDisplay: sub.modelDisplay, providerId: sub.providerId, subId: sub.id, label: sub.label || '', description: sub.description || '', cwd: sub.cwd || '', type: sub.type, parentSession: sub.parentSession, transportConfig: sub.transportConfig ?? null, supervisionMode: sub.supervisionMode ?? null, openIntent, canControlAutomaticSupervision: false })}
-              onShareSession={selectedShareTarget ? undefined : openShareDialogForSession}
+              onShareSession={selectedShareTarget || activeAggregateRelayUrl ? undefined : openShareDialogForSession}
               onErrorToast={showErrorToast}
               onSuccessToast={showSuccessToast}
               onViewRepo={() => openRepoPage({ sessionId: sub.sessionName, projectDir: sub.cwd, initialTab: 'branches', parentSubId: sub.id })}
@@ -29251,14 +29544,20 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           open={showWorkspacePicker}
           onClose={handleCloseWorkspacePicker}
           servers={unifiedServers}
-          activeServerId={selectedServerId}
-          activeServerSessions={visibleMainSessions}
+          activeServerId={activeAggregateRelayUrl ? null : selectedServerId}
+          activeServerSessions={activeAggregateRelayUrl ? [] : visibleMainSessions}
           brains={globalTaskModeStore.getState().brains}
           sharedEntries={sharedEntries}
           deniedSharedEntryIds={deniedSharedEntryIds}
           selectedItems={workspaceAggregateItems}
           onToggleItem={handlePickerToggleWorkspaceItem}
           onFetchedServerSessions={handleWorkspaceFetchedSessions}
+          primaryRelayUrl={auth?.baseUrl ?? null}
+          externalRelays={externalRelays}
+          externalRelayServers={externalRelayServers}
+          onExternalRelaysChanged={setExternalRelays}
+          onExternalRelayServersLoaded={handleExternalRelayServersLoaded}
+          onExternalRelaySessionsLoaded={handleExternalRelaySessionsLoaded}
         />
       )}
 

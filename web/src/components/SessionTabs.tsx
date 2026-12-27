@@ -34,11 +34,23 @@ import {
 export interface WorkspaceAggregateTabsProps {
   tabs: ResolvedWorkspaceAggregateTab[];
   activeServerId: string | null;
+  activeRelayUrl?: string | null;
   onSelectTab: (tab: ResolvedWorkspaceAggregateTab) => void;
   onReorder: (fromTabId: string, toTabId: string, insertAfter: boolean) => void;
   onRemoveTab: (tab: ResolvedWorkspaceAggregateTab) => void;
   onJumpToServer: (tab: ResolvedWorkspaceAggregateTab) => void;
   onOpenPicker: () => void;
+}
+
+function formatRelayBadgeHost(relayUrl?: string, relayLabel?: string): string {
+  const trimmedLabel = relayLabel?.trim();
+  if (trimmedLabel) return trimmedLabel;
+  if (!relayUrl) return '';
+  try {
+    return new URL(relayUrl).host;
+  } catch {
+    return relayUrl;
+  }
 }
 
 interface Props {
@@ -465,7 +477,11 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
       if (tabBar.scrollLeft !== 0 || !isNavDebugEnabled()) return;
       const idx = renderItems.findIndex((item) => (
         item.aggregateTab
-          ? (workspaceAggregateMode?.activeServerId === item.aggregateTab.serverId && activeSession === item.aggregateTab.sessionName)
+          ? (
+              workspaceAggregateMode?.activeServerId === item.aggregateTab.serverId
+              && (workspaceAggregateMode?.activeRelayUrl ?? null) === (item.aggregateTab.relayUrl ?? null)
+              && activeSession === item.aggregateTab.sessionName
+            )
           : item.session.name === activeSession
       ));
       if (idx > 0) {
@@ -677,7 +693,11 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
       if (tabBarNow.scrollLeft === 0 && isNavDebugEnabled()) {
         const idx = renderItems.findIndex((item) => (
           item.aggregateTab
-            ? (workspaceAggregateMode?.activeServerId === item.aggregateTab.serverId && activeSession === item.aggregateTab.sessionName)
+            ? (
+                workspaceAggregateMode?.activeServerId === item.aggregateTab.serverId
+                && (workspaceAggregateMode?.activeRelayUrl ?? null) === (item.aggregateTab.relayUrl ?? null)
+                && activeSession === item.aggregateTab.sessionName
+              )
             : item.session.name === activeSession
         ));
         if (idx > 0) {
@@ -703,7 +723,7 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
   // not affect which tab should be scrolled into view. Re-running this DOM
   // measurement for every status frame creates a cross-window layout pass;
   // only the active tab or tab-count change can require it.
-  }, [activeSession, workspaceAggregateMode?.activeServerId, renderItems.length]);
+  }, [activeSession, workspaceAggregateMode?.activeServerId, workspaceAggregateMode?.activeRelayUrl, renderItems.length]);
 
   // Mouse-wheel → horizontal scroll for the tab bar. On Windows/Linux a plain
   // mouse wheel only emits vertical `deltaY`, and the browser will NOT translate
@@ -739,7 +759,13 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
     if (!renameRequest) return;
     const matchedItem = renderItems.find((it) => (
       it.session.name === renameRequest
-      && (!it.aggregateTab || it.aggregateTab.serverId === workspaceAggregateMode?.activeServerId)
+      && (
+        !it.aggregateTab
+        || (
+          it.aggregateTab.serverId === workspaceAggregateMode?.activeServerId
+          && (it.aggregateTab.relayUrl ?? null) === (workspaceAggregateMode?.activeRelayUrl ?? null)
+        )
+      )
     ));
     if (matchedItem) startRename(matchedItem.session, matchedItem.tabKey);
     onRenameHandled?.();
@@ -772,9 +798,13 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
     if (aggMode) {
       const targetItem = renderItemsRef.current.find((it) => it.tabKey === tabKey);
       if (targetItem?.aggregateTab) {
+        if (targetItem.aggregateTab.externalRelayUnsupported) {
+          return;
+        }
         aggMode.onSelectTab(targetItem.aggregateTab);
         if (
           targetItem.aggregateTab.serverId === aggMode.activeServerId
+          && (targetItem.aggregateTab.relayUrl ?? null) === (aggMode.activeRelayUrl ?? null)
           && idleAlerts?.has(targetItem.aggregateTab.sessionName)
         ) {
           onAlertDismiss?.(targetItem.aggregateTab.sessionName);
@@ -1307,7 +1337,9 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
 
   const aggregateServerColorMap = useMemo(() => (
     workspaceAggregateMode
-      ? resolveWorkspaceAggregateServerColors(workspaceAggregateMode.tabs.map((tab) => tab.serverId))
+      ? resolveWorkspaceAggregateServerColors(
+          workspaceAggregateMode.tabs.map((tab) => (tab.relayUrl ? `${tab.relayUrl}\0${tab.serverId}` : tab.serverId)),
+        )
       : null
   ), [workspaceAggregateMode]);
 
@@ -1339,12 +1371,19 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
         const s = item.session;
         const aggTab = item.aggregateTab;
         const isActive = aggTab
-          ? (workspaceAggregateMode?.activeServerId === aggTab.serverId && activeSession === aggTab.sessionName)
+          ? (
+              workspaceAggregateMode?.activeServerId === aggTab.serverId
+              && (workspaceAggregateMode?.activeRelayUrl ?? null) === (aggTab.relayUrl ?? null)
+              && activeSession === aggTab.sessionName
+            )
           : s.name === activeSession;
         const isBrain = s.role === 'brain';
         const isPinned = aggTab ? false : pinned.has(s.name);
         const effectiveState = aggTab ? aggTab.state : s.state;
-        const alertAllowed = !aggTab || workspaceAggregateMode?.activeServerId === aggTab.serverId;
+        const alertAllowed = !aggTab || (
+          workspaceAggregateMode?.activeServerId === aggTab.serverId
+          && (workspaceAggregateMode?.activeRelayUrl ?? null) === (aggTab.relayUrl ?? null)
+        );
         const alertInProp = alertAllowed && effectiveState === 'idle' && (idleAlerts?.has(s.name) ?? false);
         const alertKey = item.tabKey;
         if (!alertInProp) {
@@ -1361,8 +1400,9 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
         const offlineClass = aggTab && (!aggTab.serverOnline || aggTab.serverMissing || aggTab.sessionMissing)
           ? 'tab-workspace-offline'
           : '';
+        const unsupportedClass = aggTab?.externalRelayUnsupported ? 'tab-workspace-unsupported' : '';
         const aggStatusKind = aggTab
-          ? (aggTab.serverMissing || aggTab.sessionMissing || !aggTab.serverOnline)
+          ? (aggTab.externalRelayUnsupported || aggTab.serverMissing || aggTab.sessionMissing || !aggTab.serverOnline)
               ? 'offline'
               : isWorkingSessionState(aggTab.state)
                 ? 'busy'
@@ -1372,17 +1412,23 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
                     ? 'error'
                     : 'stopped'
           : null;
-        const classes = ['tab', isBrain ? 'brain' : '', s.incognito ? 'incognito' : '', isActive ? 'active' : '', stateClass, hasAlert ? 'alert' : '', isPinned ? 'pinned' : '', offlineClass].filter(Boolean).join(' ');
+        const classes = ['tab', isBrain ? 'brain' : '', s.incognito ? 'incognito' : '', isActive ? 'active' : '', stateClass, hasAlert ? 'alert' : '', isPinned ? 'pinned' : '', offlineClass, unsupportedClass].filter(Boolean).join(' ');
         const dropClass = dragIndicator?.idx === idx
           ? (dragIndicator.position === 'after' ? ' tab-drop-target-after' : ' tab-drop-target')
           : '';
         const draggingClass = draggingSession === item.tabKey ? ' tab-dragging' : '';
+        const aggRelayBadgeText = aggTab?.isExternalRelay
+          ? formatRelayBadgeHost(aggTab.relayUrl, aggTab.relayLabel)
+          : '';
         const tabTitle = aggTab
-          ? `${aggTab.serverName} · ${s.agentType}${s.agentVersion ? ` ${s.agentVersion}` : ''} — ${aggTab.serverMissing ? t('workspace.server_missing') : aggTab.sessionMissing ? t('workspace.session_missing') : !aggTab.serverOnline ? t('workspace.server_offline') : aggTab.state}`
+          ? aggTab.externalRelayUnsupported
+            ? `${aggRelayBadgeText || aggTab.relayUrl || aggTab.serverName} · ${t('workspace.externalRelayNativeOnly')}`
+            : `${aggRelayBadgeText ? `${aggRelayBadgeText} · ` : ''}${aggTab.serverName} · ${s.agentType}${s.agentVersion ? ` ${s.agentVersion}` : ''} — ${aggTab.serverMissing ? t('workspace.server_missing') : aggTab.sessionMissing ? t('workspace.session_missing') : !aggTab.serverOnline ? t('workspace.server_offline') : aggTab.state}`
           : `${s.agentType}${s.agentVersion ? ` ${s.agentVersion}` : ''} — ${s.state}${isPinned ? ' (pinned)' : ''}`;
         const aggServerBadgeText = aggTab ? formatWorkspaceAggregateServerBadge(aggTab.serverName) : '';
+        const aggColorKey = aggTab ? (aggTab.relayUrl ? `${aggTab.relayUrl}\0${aggTab.serverId}` : aggTab.serverId.trim()) : '';
         const aggServerColor = aggTab && aggregateServerColorMap
-          ? aggregateServerColorMap.get(aggTab.serverId.trim()) ?? null
+          ? aggregateServerColorMap.get(aggColorKey) ?? null
           : null;
         const aggBadgeStyle = aggServerColor
           ? ({
@@ -1426,6 +1472,7 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
                 class={classes}
                 role="tab"
                 aria-selected={isActive}
+                aria-disabled={aggTab?.externalRelayUnsupported ? 'true' : undefined}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' || e.key === ' ') {
                     clearSuppressNextClick();
@@ -1439,6 +1486,7 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
                     }
                     return;
                   }
+                  if (aggTab?.externalRelayUnsupported) return;
                   selectTab(item.tabKey);
                 }}
                 onContextMenu={(e) => openCtx(e, item)}
@@ -1470,6 +1518,17 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
                       style={aggBadgeStyle}
                     >
                       {aggServerBadgeText}
+                    </span>
+                  )}
+                  {aggTab?.isExternalRelay && (
+                    <span
+                      class={`tab-relay-badge${aggTab.externalRelayUnsupported ? ' is-unsupported' : ''}`}
+                      data-testid={`workspace-tab-relay-${aggTab.tabId}`}
+                      title={aggTab.externalRelayUnsupported ? t('workspace.externalRelayNativeOnly') : (aggTab.relayUrl ?? aggRelayBadgeText)}
+                    >
+                      {aggTab.externalRelayUnsupported
+                        ? t('workspace.externalRelayNativeOnly')
+                        : t('workspace.multiRelay.sourceBadge', { relay: aggRelayBadgeText })}
                     </span>
                   )}
                   <SharedStateIndicator state={s.sharedState} compact iconOnly />
@@ -1891,6 +1950,7 @@ function sameAggregateMode(
   if (a === b) return true;
   if (!a || !b) return false;
   return a.activeServerId === b.activeServerId
+    && (a.activeRelayUrl ?? null) === (b.activeRelayUrl ?? null)
     && a.tabs === b.tabs
     && a.onSelectTab === b.onSelectTab
     && a.onReorder === b.onReorder

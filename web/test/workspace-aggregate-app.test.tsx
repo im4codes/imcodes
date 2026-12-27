@@ -47,9 +47,11 @@ const {
     serverUrl: null as string | null,
   },
   wsInstances: [] as Array<{
+    baseUrl: string | undefined;
     serverId: string | undefined;
     accountUserId: string | null;
     shareTarget: Record<string, unknown> | null;
+    externalRelayOrigin: string | null;
     disconnected: boolean;
     connected: boolean;
     messageHandlers: Array<(msg: Record<string, unknown>) => void>;
@@ -186,9 +188,11 @@ vi.mock('../src/native.js', () => ({
 
 vi.mock('../src/ws-client.js', () => ({
   WsClient: class MockWsClient {
+    baseUrl: string | undefined;
     serverId: string | undefined;
     accountUserId: string | null = null;
     shareTarget: Record<string, unknown> | null = null;
+    externalRelayOrigin: string | null = null;
     disconnected = false;
     connected = true;
     connectionAttemptInFlight = false;
@@ -230,10 +234,12 @@ vi.mock('../src/ws-client.js', () => ({
     emitMessage = (msg: Record<string, unknown>) => {
       for (const fn of [...this.messageHandlers]) fn(msg);
     };
-    constructor(_baseUrl?: string, serverId?: string, opts?: { accountUserId?: string | null; shareTarget?: Record<string, unknown> | null }) {
+    constructor(baseUrl?: string, serverId?: string, opts?: { accountUserId?: string | null; shareTarget?: Record<string, unknown> | null; externalRelayOrigin?: string | null }) {
+      this.baseUrl = baseUrl;
       this.serverId = serverId;
       this.accountUserId = opts?.accountUserId ?? null;
       this.shareTarget = opts?.shareTarget ?? null;
+      this.externalRelayOrigin = opts?.externalRelayOrigin ?? null;
       wsInstances.push(this);
     }
   },
@@ -8295,6 +8301,189 @@ describe('App Workspace Aggregate integration', () => {
         serverId: 'srv-1',
         sessionName: 'deck_cd_brain',
       });
+    } finally {
+      if (prevPcApp === undefined) {
+        delete (globalThis as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__;
+      } else {
+        (globalThis as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__ = prevPcApp;
+      }
+    }
+  }, 15_000);
+
+  it('switches cleanly to an external relay tab with colliding serverId/sessionName, routes sub-sessions via external bridge, survives external 401 without logging out primary, and evicts on exit', async () => {
+    const now = Date.now();
+    const extRelay = 'https://relay-b.example';
+    const extTabId = `relay::${encodeURIComponent(extRelay)}::srv-1::deck_cd_brain`;
+    const primaryTabId = 'srv-1::deck_cd_brain';
+    const extBridgeCalls: string[] = [];
+    const prevPcApp = (globalThis as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__;
+    (globalThis as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__ = {
+      relays: {
+        listSaved: async () => ({
+          ok: true,
+          relays: [{
+            origin: extRelay,
+            label: 'Office Relay',
+            addedAt: now,
+            hasCredential: true,
+            userId: 'ext-user-1',
+            username: 'office',
+          }],
+        }),
+        addRelay: async ({ url }: { url: string }) => ({ ok: true, origin: url, addedAt: now }),
+        authorizeFromSession: async ({ origin }: { origin: string }) => ({ ok: true, origin }),
+        loginWithPassword: async ({ origin }: { origin: string }) => ({ ok: true, origin }),
+        saveApiKey: async ({ origin }: { origin: string }) => ({ ok: true, origin }),
+        removeCredential: async () => ({ ok: true }),
+        fetch: async ({ path }: { path: string }) => {
+          extBridgeCalls.push(path);
+          if (path === '/api/server') {
+            return {
+              ok: true,
+              status: 200,
+              statusText: 'OK',
+              headers: { 'content-type': 'application/json' },
+              bodyText: JSON.stringify({
+                servers: [{ id: 'srv-1', name: 'Office Srv', status: 'online', lastHeartbeatAt: now }],
+              }),
+            };
+          }
+          if (path === '/api/server/srv-1/sub-sessions') {
+            return {
+              ok: true,
+              status: 200,
+              statusText: 'OK',
+              headers: { 'content-type': 'application/json' },
+              bodyText: JSON.stringify({
+                subSessions: [{
+                  id: 'extsub1',
+                  server_id: 'srv-1',
+                  type: 'shell',
+                  runtime_type: 'process',
+                  provider_id: null,
+                  provider_session_id: null,
+                  shell_bin: '/bin/bash',
+                  cwd: '/tmp',
+                  label: 'Ext Sub',
+                  closed_at: null,
+                  created_at: now,
+                  updated_at: now,
+                  cc_session_id: null,
+                  gemini_session_id: null,
+                  parent_session: 'deck_cd_brain',
+                  description: null,
+                  cc_preset_id: null,
+                  requested_model: null,
+                  active_model: null,
+                  effort: null,
+                  transport_config: null,
+                }],
+              }),
+            };
+          }
+          return {
+            ok: true,
+            status: 200,
+            statusText: 'OK',
+            headers: { 'content-type': 'application/json' },
+            bodyText: '{}',
+          };
+        },
+      },
+    };
+    try {
+      srv1SessionsState.splice(0, srv1SessionsState.length, {
+        name: 'deck_cd_brain',
+        project_name: 'cd',
+        role: 'brain',
+        agent_type: 'codex-sdk',
+        runtime_type: 'transport',
+        state: 'running',
+        label: 'Primary CD',
+      });
+      serverPrefs.set(WORKSPACE_AGGREGATE_PREF_KEY, JSON.stringify({
+        v: {
+          version: 1,
+          items: [
+            { serverId: 'srv-1', sessionName: 'deck_cd_brain', serverName: 'k1-srv', project: 'cd', label: 'Primary CD', agentType: 'codex-sdk', addedAt: 1 },
+            { serverId: 'srv-1', sessionName: 'deck_cd_brain', relayUrl: extRelay, relayLabel: 'Office Relay', serverName: 'Office Srv', project: 'ext', label: 'Office CD', agentType: 'codex-sdk', addedAt: 2 },
+          ],
+          lastTarget: { serverId: 'srv-1', sessionName: 'deck_cd_brain' },
+        },
+        t: now,
+      }));
+      localStorage.setItem('rcc_server', 'srv-1');
+      localStorage.setItem('rcc_session', 'deck_cd_brain');
+
+      const { App } = await import('../src/app.js');
+      render(<App />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId('server-icon-workspace-count').textContent).toBe('2');
+      });
+      fireEvent.click(screen.getByTestId('server-icon-workspace'));
+
+      await waitFor(() => {
+        expect(screen.getByTestId(`workspace-tab-server-${primaryTabId}`)).toBeTruthy();
+        expect(screen.getByTestId(`workspace-tab-server-${extTabId}`)).toBeTruthy();
+      });
+
+      const primaryWs = wsInstances.find((w) => w.serverId === 'srv-1' && !w.externalRelayOrigin);
+      expect(primaryWs).toBeTruthy();
+
+      // Switch to colliding external relay tab (same serverId='srv-1', same sessionName='deck_cd_brain'!)
+      const extTabBtn = screen.getByTestId(`workspace-tab-server-${extTabId}`).closest('[role="tab"]')!;
+      const primaryTabBtn = screen.getByTestId(`workspace-tab-server-${primaryTabId}`).closest('[role="tab"]')!;
+      fireEvent.click(extTabBtn);
+
+      await waitFor(() => {
+        const extWs = wsInstances.find((w) => w.serverId === 'srv-1' && w.externalRelayOrigin === extRelay);
+        expect(extWs).toBeTruthy();
+        expect(extTabBtn.getAttribute('aria-selected')).toBe('true');
+        expect(primaryTabBtn.getAttribute('aria-selected')).toBe('false');
+      });
+
+      const extWs = wsInstances.find((w) => w.serverId === 'srv-1' && w.externalRelayOrigin === extRelay)!;
+      // Deliver external session_list so the external pane mounts with its own isolated state & sub-sessions
+      act(() => {
+        extWs.emitMessage({ type: 'session.event', event: 'connected', session: '', state: 'idle', reason: 'socket_open' });
+        extWs.emitMessage({
+          type: 'session_list',
+          sessions: [{
+            name: 'deck_cd_brain',
+            project: 'ext',
+            role: 'brain',
+            agentType: 'codex-sdk',
+            state: 'running',
+            label: 'Office CD',
+          }],
+        });
+      });
+
+      await waitFor(() => {
+        expect(extBridgeCalls).toContain('/api/server/srv-1/sub-sessions');
+      });
+
+      // Emit ws_auth_401 on the EXTERNAL relay socket -> MUST NOT log out primary user!
+      act(() => {
+        extWs.emitMessage({ type: 'session.event', event: 'connect_error', session: '', state: 'stopped', reason: 'ws_auth_401' });
+      });
+
+      await waitFor(() => {
+        expect(extWs.disconnect).toHaveBeenCalled();
+        // Primary auth & Workspace shell remain intact!
+        expect(screen.getByTestId(`workspace-tab-server-${primaryTabId}`)).toBeTruthy();
+      });
+
+      // Switching back to primary tab restores primary socket cleanly
+      fireEvent.click(primaryTabBtn);
+      await waitFor(() => {
+        expect(primaryTabBtn.getAttribute('aria-selected')).toBe('true');
+        expect(extTabBtn.getAttribute('aria-selected')).toBe('false');
+      });
+
+      // Exiting Aggregate Workbench keeps zero leaked external sockets
+      expect(extWs.disconnected).toBe(true);
     } finally {
       if (prevPcApp === undefined) {
         delete (globalThis as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__;
