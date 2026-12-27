@@ -171,7 +171,7 @@ export function clampExternalMcpTimeoutMs(raw: unknown): number {
 
 /**
  * Strictly validate an external MCP JSON Schema before persistence and registration so malformed
- * schemas (invalid `type`, non-array `required`, invalid regexes, external `$ref`, deep nesting)
+ * schemas (invalid `type`, non-array `required`, invalid regexes, external/dangling `$ref`, deep nesting)
  * fail closed instead of throwing inside AJV during tool discovery.
  */
 export function validateExternalMcpJsonSchema(
@@ -179,6 +179,7 @@ export function validateExternalMcpJsonSchema(
   isRoot = true,
 ): ExternalMcpValidationResult<Record<string, unknown>> {
   let visitedNodes = 0;
+  const localRefs: string[] = [];
 
   const checkNode = (node: unknown, depth: number, root: boolean): string | null => {
     if (depth > EXTERNAL_MCP_MAX_SCHEMA_DEPTH) {
@@ -318,6 +319,7 @@ export function validateExternalMcpJsonSchema(
       if (typeof node.$ref !== 'string' || !LOCAL_SCHEMA_REF_PATTERN.test(node.$ref)) {
         return 'invalid_external_mcp_tool_schema_ref';
       }
+      localRefs.push(node.$ref);
     }
 
     if (node.pattern !== undefined) {
@@ -360,6 +362,17 @@ export function validateExternalMcpJsonSchema(
 
   const err = checkNode(schema, 0, isRoot);
   if (err) return { ok: false, error: err };
+  if (isRoot && localRefs.length > 0 && isPlainObject(schema)) {
+    for (const ref of localRefs) {
+      const parts = ref.slice(2).split('/');
+      const containerKey = parts[0]!;
+      const defKey = parts[1]!;
+      const container = schema[containerKey];
+      if (!isPlainObject(container) || !Object.prototype.hasOwnProperty.call(container, defKey)) {
+        return { ok: false, error: 'invalid_external_mcp_tool_schema_ref_target' };
+      }
+    }
+  }
   return { ok: true, value: schema as Record<string, unknown> };
 }
 
@@ -690,19 +703,39 @@ export function providerSchemaDeclaresTargetMachineArg(inputSchema: Record<strin
     && Object.prototype.hasOwnProperty.call(inputSchema.properties, EXTERNAL_MCP_TARGET_MACHINE_ARG);
 }
 
+function rewriteLocalRefsForBranch(node: unknown, branchPrefix: string): unknown {
+  if (Array.isArray(node)) {
+    return node.map((item) => rewriteLocalRefsForBranch(item, branchPrefix));
+  }
+  if (!isPlainObject(node)) {
+    return node;
+  }
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(node)) {
+    if (key === '$ref' && typeof value === 'string' && LOCAL_SCHEMA_REF_PATTERN.test(value)) {
+      out[key] = `${branchPrefix}/${value.slice(2)}`;
+    } else {
+      out[key] = rewriteLocalRefsForBranch(value, branchPrefix);
+    }
+  }
+  return out;
+}
+
 /**
  * Build a deterministic `oneOf` schema when multiple controlled nodes advertise the same tool name
  * with distinct parameter schemas. Each branch accepts that target's canonical `nodeId` or `serverId`
- * via `machine` and preserves that node's exact validation rules.
+ * via `machine`, preserves that node's exact validation rules, and rewrites local `$ref` pointers to
+ * `#/oneOf/<index>/...` so branch-local `$defs`/`definitions` stay isolated and valid in AJV.
  */
 export function buildHeterogeneousExternalMcpSchema(
   targets: readonly RemoteMcpToolTargetMachine[],
 ): Record<string, unknown> {
   const sorted = sortTargetMachines(targets);
-  const branches = sorted.map((target) => {
-    const base = target.inputSchema && isPlainObject(target.inputSchema)
+  const branches = sorted.map((target, index) => {
+    const rawBase = target.inputSchema && isPlainObject(target.inputSchema)
       ? target.inputSchema
       : { type: 'object', properties: {} };
+    const base = rewriteLocalRefsForBranch(rawBase, `#/oneOf/${index}`) as Record<string, unknown>;
     const existingProps = isPlainObject(base.properties) ? base.properties : {};
     const existingRequired = Array.isArray(base.required)
       ? base.required.filter((item): item is string => typeof item === 'string')

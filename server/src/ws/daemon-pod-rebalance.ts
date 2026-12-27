@@ -710,7 +710,8 @@ export class DaemonPodRebalancer {
           await (db as Database).query(
             `UPDATE servers
                 SET external_mcp_catalog = NULL,
-                    external_mcp_catalog_owner = NULL
+                    external_mcp_catalog_owner = NULL,
+                    external_mcp_catalog_epoch = GREATEST(COALESCE(external_mcp_catalog_epoch, 0), 0) + 1
               WHERE id = ANY($1::text[])
                 AND node_role = $2`,
             [ids, NODE_ROLE.CONTROLLED],

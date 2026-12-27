@@ -403,6 +403,116 @@ describe('daemon external MCP routing & TTL refresh', () => {
     }
   });
 
+  it('compiles and routes heterogeneous multi-node tools that use colliding local definitions and $defs $ref pointers', async () => {
+    const targetMachines = [
+      {
+        serverId: 'srv-a',
+        nodeId: 'node-a',
+        sourceId: 'src-1',
+        inputSchema: {
+          type: 'object',
+          definitions: { value: { type: 'string' } },
+          properties: { x: { $ref: '#/definitions/value' }, machine: { type: 'string' } },
+          required: ['x'],
+          additionalProperties: false,
+        },
+      },
+      {
+        serverId: 'srv-b',
+        nodeId: 'node-b',
+        sourceId: 'src-1',
+        inputSchema: {
+          type: 'object',
+          $defs: { value: { type: 'number' } },
+          properties: { x: { $ref: '#/$defs/value' }, machine: { type: 'string' } },
+          required: ['x'],
+          additionalProperties: false,
+        },
+      },
+    ];
+    const seen: Array<{ serverId: string | undefined; args: Record<string, unknown> }> = [];
+    const fetchImpl = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(String(input));
+      if (url.pathname === MCP_EXTENSIONS_API_PATH) {
+        return new Response(JSON.stringify({
+          groups: [{ id: 'ref_tools', summary: 'Ref tools' }],
+          tools: [{
+            name: 'ref_op',
+            groupId: 'ref_tools',
+            description: 'Local $ref per node',
+            inputSchema: buildHeterogeneousExternalMcpSchema(targetMachines),
+            targetMachines,
+          }],
+        } satisfies RemoteMcpExtensionCatalogResponse), { status: 200 });
+      }
+      if (url.pathname === MCP_EXTENSIONS_INVOKE_API_PATH) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { arguments?: Record<string, unknown> };
+        seen.push({ serverId: url.searchParams.get('serverId') ?? undefined, args: body.arguments ?? {} });
+        return new Response(JSON.stringify({ content: [{ type: 'text', text: 'ref-ok' }] }), { status: 200 });
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    const remoteClient = createRemoteMcpExtensionsClient({
+      serverUrl: 'https://example.test',
+      serverId: 'srv-full-1',
+      token: 'tok-123',
+      catalogTtlMs: 0,
+      fetchImpl: fetchImpl as typeof fetch,
+    });
+    const { client, server } = await connectHarness(remoteClient);
+    try {
+      const fbA = await client.callTool({
+        name: MCP_TOOL_DISCOVERY_NAME,
+        arguments: {
+          query: 'ref_op',
+          fallbackCall: { name: 'ref_op', arguments: { machine: 'node-a', x: 'hello' } },
+        },
+      });
+      expect(fbA.isError).toBeUndefined();
+      expect(seen.at(-1)?.serverId).toBe('srv-a');
+
+      const fbB = await client.callTool({
+        name: MCP_TOOL_DISCOVERY_NAME,
+        arguments: {
+          query: 'ref_op',
+          fallbackCall: { name: 'ref_op', arguments: { machine: 'node-b', x: 99 } },
+        },
+      });
+      expect(fbB.isError).toBeUndefined();
+      expect(seen.at(-1)?.serverId).toBe('srv-b');
+
+      const directA = await client.callTool({
+        name: 'ref_op',
+        arguments: { machine: 'node-a', x: 'world' },
+      });
+      expect(directA.isError).toBeUndefined();
+      expect(seen.at(-1)?.serverId).toBe('srv-a');
+
+      const directB = await client.callTool({
+        name: 'ref_op',
+        arguments: { machine: 'node-b', x: 7 },
+      });
+      expect(directB.isError).toBeUndefined();
+      expect(seen.at(-1)?.serverId).toBe('srv-b');
+
+      const wrongA = await client.callTool({
+        name: 'ref_op',
+        arguments: { machine: 'node-a', x: 123 },
+      });
+      expect(wrongA.isError).toBe(true);
+
+      const wrongB = await client.callTool({
+        name: 'ref_op',
+        arguments: { machine: 'node-b', x: 'nope' },
+      });
+      expect(wrongB.isError).toBe(true);
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
   it('uses extended nodeInvokeTimeoutMs for targetServerId invokes (11s succeeds) while keeping legacy timeoutMs and active abort', async () => {
     vi.useFakeTimers();
     const fetchImpl = vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {

@@ -165,12 +165,13 @@ type BridgeInternals = {
   authenticated: boolean;
   daemonNodeRole: string;
   externalMcpCatalogOwnerToken: string | null;
+  externalMcpCatalogEpoch: string | null;
   externalMcpCatalogDigest: string | null;
   externalMcpCatalogSnapshot: ExternalMcpCatalogFrame | null;
   externalMcpCatalogPersistChain: Promise<void>;
-  enqueueExternalMcpCatalogClaimReset: (d: Database, owner: string, gen: number) => void;
-  enqueueExternalMcpCatalogPersist: (d: Database, owner: string, json: string | null, gen: number) => void;
-  enqueueExternalMcpCatalogClear: (d: Database, owner: string) => void;
+  enqueueExternalMcpCatalogClaimReset: (d: Database, owner: string, epoch: string, gen: number) => void;
+  enqueueExternalMcpCatalogPersist: (d: Database, owner: string, epoch: string, json: string | null, gen: number) => void;
+  enqueueExternalMcpCatalogClear: (d: Database, owner: string, epoch: string) => void;
   trySendExternalMcpInvoke: (json: string, gen: number, binding?: ExternalMcpDispatchBinding) => string;
   kickDaemon: (close?: { code: number; reason: string; terminate?: boolean }) => void;
 };
@@ -243,37 +244,56 @@ describe('external-mcp registry & controlled-node /api/mcp/extensions', () => {
     expect(externalMcpRegistryStats().inFlight).toBe(0);
   });
 
-  it('guards catalog ownership across pods, resets on claim, clears on kickDaemon, and clears on revoke', async () => {
-    const pgRow: { catalog: string | null; owner: string | null } = {
-      catalog: '{"stale":true}',
-      owner: '1:pod-a',
+  it('blocks delayed old-Pod claimReset, write, and clear using monotonic DB epoch; clears on kickDaemon and revoke', async () => {
+    const pgRow: { catalog: string | null; owner: string | null; epoch: bigint } = {
+      catalog: null,
+      owner: null,
+      epoch: 0n,
     };
-    const sqlLog: string[] = [];
+
+    let podAClaimEntered!: () => void;
+    const podAClaimStarted = new Promise<void>((resolve) => { podAClaimEntered = resolve; });
+    let releasePodAClaim!: () => void;
+    const podAClaimGate = new Promise<void>((resolve) => { releasePodAClaim = resolve; });
 
     const sharedDb = {
       query: vi.fn(async (sql: string, params?: unknown[]) => {
-        sqlLog.push(sql);
         if (sql.includes('SET external_mcp_catalog = NULL') && sql.includes('external_mcp_catalog_owner = $2')) {
-          // Claim-reset on controlled-node auth
-          pgRow.catalog = null;
-          pgRow.owner = String(params?.[1] ?? null);
+          const owner = String(params?.[1] ?? '');
+          const epoch = BigInt(String(params?.[2] ?? '0'));
+          if (owner === '1:pod-a') {
+            podAClaimEntered();
+            await podAClaimGate;
+          }
+          if (epoch > pgRow.epoch) {
+            pgRow.catalog = null;
+            pgRow.owner = owner;
+            pgRow.epoch = epoch;
+            return [{ external_mcp_catalog_owner: owner }];
+          }
           return [];
         }
         if (sql.includes('SET external_mcp_catalog = NULL') && sql.includes('external_mcp_catalog_owner = NULL')) {
           if (sql.includes('AND external_mcp_catalog_owner = $3')) {
-            if (pgRow.owner === String(params?.[2] ?? '')) {
+            const owner = String(params?.[2] ?? '');
+            const epoch = BigInt(String(params?.[3] ?? '0'));
+            if (pgRow.owner === owner && pgRow.epoch === epoch) {
               pgRow.catalog = null;
               pgRow.owner = null;
+              // epoch stays monotonically intact!
             }
           } else {
-            // Revoke clear
+            // Revoke clear bumps epoch so prior in-flight claims also fail closed
             pgRow.catalog = null;
             pgRow.owner = null;
+            pgRow.epoch = pgRow.epoch + 1n;
           }
           return [];
         }
         if (sql.includes('SET external_mcp_catalog = $2::jsonb')) {
-          if (pgRow.owner === String(params?.[3] ?? '')) {
+          const owner = String(params?.[3] ?? '');
+          const epoch = BigInt(String(params?.[4] ?? '0'));
+          if (pgRow.owner === owner && pgRow.epoch === epoch) {
             pgRow.catalog = String(params?.[1] ?? null);
           }
           return [];
@@ -282,54 +302,119 @@ describe('external-mcp registry & controlled-node /api/mcp/extensions', () => {
       }),
     } as unknown as Database;
 
-    // Two distinct bridge instances simulating Pod A and Pod B
-    const podA = WsBridge.get('srv-pod-a-owner-test') as unknown as BridgeInternals;
-    const podB = WsBridge.get('srv-pod-b-owner-test') as unknown as BridgeInternals;
+    const podA = WsBridge.get('srv-epoch-pod-a') as unknown as BridgeInternals;
+    const podB = WsBridge.get('srv-epoch-pod-b') as unknown as BridgeInternals;
 
-    // Configure Pod A owning `1:pod-a`
+    // Pod A gets epoch 1, enters db.query() for claimReset, and stalls in the PG connection pool!
     podA.db = sharedDb;
     podA.daemonGeneration = 1;
     podA.authenticated = true;
     podA.daemonNodeRole = NODE_ROLE.CONTROLLED;
     podA.externalMcpCatalogOwnerToken = '1:pod-a';
-    podA.daemonWs = { readyState: 1, send: vi.fn(), close: vi.fn() };
+    podA.externalMcpCatalogEpoch = '1';
+    podA.enqueueExternalMcpCatalogClaimReset(sharedDb, '1:pod-a', '1', 1);
+    await podAClaimStarted;
 
-    // Pod B authenticates and claims ownership -> MUST atomically reset stale catalog immediately even with no catalog published!
+    // While Pod A's claimReset is IN FLIGHT inside DB, Pod B gets epoch 2, completes claimReset, AND publishes!
     podB.db = sharedDb;
     podB.daemonGeneration = 1;
     podB.authenticated = true;
     podB.daemonNodeRole = NODE_ROLE.CONTROLLED;
-    podB.externalMcpCatalogOwnerToken = '1:pod-b';
-    podB.enqueueExternalMcpCatalogClaimReset(sharedDb, '1:pod-b', 1);
+    podB.externalMcpCatalogOwnerToken = '2:pod-b';
+    podB.externalMcpCatalogEpoch = '2';
+    podB.enqueueExternalMcpCatalogClaimReset(sharedDb, '2:pod-b', '2', 1);
+    podB.enqueueExternalMcpCatalogPersist(sharedDb, '2:pod-b', '2', '{"pod":"b"}', 1);
     await podB.externalMcpCatalogPersistChain;
-    expect(pgRow).toEqual({ catalog: null, owner: '1:pod-b' });
+    expect(pgRow).toEqual({ catalog: '{"pod":"b"}', owner: '2:pod-b', epoch: 2n });
 
-    // Pod B writes its catalog (even if claimReset was followed immediately by persist!)
-    podB.enqueueExternalMcpCatalogClaimReset(sharedDb, '1:pod-b', 1);
-    podB.enqueueExternalMcpCatalogPersist(sharedDb, '1:pod-b', '{"pod":"b"}', 1);
-    await podB.externalMcpCatalogPersistChain;
-    expect(pgRow).toEqual({ catalog: '{"pod":"b"}', owner: '1:pod-b' });
-
-    // Delayed Pod A write & Pod A disconnect-clear carry stale owner `1:pod-a` -> MUST affect 0 rows!
-    podA.enqueueExternalMcpCatalogPersist(sharedDb, '1:pod-a', '{"pod":"a-stale"}', 1);
-    podA.enqueueExternalMcpCatalogClear(sharedDb, '1:pod-a');
+    // Release Pod A's stalled claimReset, plus delayed persist and disconnect clear!
+    releasePodAClaim();
+    podA.enqueueExternalMcpCatalogPersist(sharedDb, '1:pod-a', '1', '{"pod":"a-stale"}', 1);
+    podA.enqueueExternalMcpCatalogClear(sharedDb, '1:pod-a', '1');
     await podA.externalMcpCatalogPersistChain;
-    expect(pgRow).toEqual({ catalog: '{"pod":"b"}', owner: '1:pod-b' });
 
-    // kickDaemon on Pod B (even though daemonWs is nulled before close!) clears pending RPCs AND DB row!
-    const pendingOnB = registerPendingExternalMcp('srv-pod-b-owner-test', 'kick-c1', 1, 5_000);
+    // Pod A lost ownership (local token cleared) AND Pod B's catalog/owner/epoch remain completely untouched!
+    expect(podA.externalMcpCatalogOwnerToken).toBeNull();
+    expect(podA.externalMcpCatalogEpoch).toBeNull();
+    expect(pgRow).toEqual({ catalog: '{"pod":"b"}', owner: '2:pod-b', epoch: 2n });
+
+    // Pod B can still update its catalog cleanly!
+    podB.enqueueExternalMcpCatalogPersist(sharedDb, '2:pod-b', '2', '{"pod":"b-updated"}', 1);
+    await podB.externalMcpCatalogPersistChain;
+    expect(pgRow).toEqual({ catalog: '{"pod":"b-updated"}', owner: '2:pod-b', epoch: 2n });
+
+    // kickDaemon on Pod B clears pending RPCs + DB catalog + owner while keeping epoch=2
+    const pendingOnB = registerPendingExternalMcp('srv-epoch-pod-b', 'kick-c1', 1, 5_000);
     podB.daemonWs = { readyState: 1, send: vi.fn(), close: vi.fn() };
     podB.kickDaemon();
     await podB.externalMcpCatalogPersistChain;
     expect(await pendingOnB).toBeNull();
     expect(podB.externalMcpCatalogOwnerToken).toBeNull();
-    expect(pgRow).toEqual({ catalog: null, owner: null });
+    expect(pgRow).toEqual({ catalog: null, owner: null, epoch: 2n });
 
-    // Revoke via daemonPodRebalancer clears catalog even without a live local bridge
+    // Revoke via daemonPodRebalancer clears catalog + owner AND bumps epoch
     pgRow.catalog = '{"revoked":true}';
     pgRow.owner = '9:pod-c';
+    pgRow.epoch = 9n;
     await daemonPodRebalancer.stopMachineExecution(sharedDb, ['srv-revoked-no-bridge'], true);
-    expect(pgRow).toEqual({ catalog: null, owner: null });
+    expect(pgRow).toEqual({ catalog: null, owner: null, epoch: 10n });
+  });
+
+  it('fetches presence before gateMachineAction so disabling exec during a stalled presence lookup fails closed with zero dispatch', async () => {
+    const now = Date.now();
+    const cat = makeCatalog('src_ctl', [
+      { name: 'gated_tool', description: 'Gated', inputSchema: { type: 'object', properties: {} }, accessClass: 'execute' },
+    ]);
+    mockState.serverRowsById.set('srv-presence-race', {
+      id: 'srv-presence-race',
+      node_id: 'node-race',
+      node_role: 'controlled',
+      status: 'online',
+      last_heartbeat_at: now,
+      revoked_at: null,
+      external_mcp_catalog: cat,
+      external_mcp_catalog_owner: '1:race-owner',
+    });
+
+    let presenceStarted!: () => void;
+    const presenceStartedPromise = new Promise<void>((resolve) => { presenceStarted = resolve; });
+    let releasePresence!: () => void;
+    const presenceGate = new Promise<void>((resolve) => { releasePresence = resolve; });
+
+    __setLoadedEnterpriseServerPluginForTests({
+      presenceRouteStore: {
+        getRoute: async () => {
+          presenceStarted();
+          await presenceGate;
+          return { serverId: 'srv-presence-race', status: 'online', generation: 1, ttlMs: 60_000, updatedAt: now };
+        },
+      },
+    } as unknown as EnterpriseServerPlugin);
+
+    const dispatcher = vi.fn(async () => ({ online: true }));
+    const auditInserts: Array<unknown[]> = [];
+    const db = makeDb(auditInserts);
+    const app = makeApp(dispatcher);
+    const env = { DB: db, JWT_SIGNING_KEY: 'test-key' } as unknown as Env;
+
+    const reqPromise = app.request('/api/mcp/extensions/invoke?serverId=srv-presence-race', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ toolName: 'gated_tool', arguments: {} }),
+    }, env);
+
+    await presenceStartedPromise;
+    // While presence is suspended, owner disables execution -> gateMachineAction MUST run AFTER presence resolves!
+    mockState.admitDecision = { ok: false, reason: MACHINE_DENIAL_REASON.EXEC_DISABLED };
+    releasePresence();
+
+    const res = await reqPromise;
+    await flushMachineExecAuditBuffer(db);
+    expect(res.status).toBe(403);
+    expect(await res.json()).toEqual({ error: 'exec_disabled' });
+    expect(dispatcher).not.toHaveBeenCalled();
+    expect(mockState.admitCalls).toHaveLength(1);
+    expect(auditInserts.flat()).toContain(MACHINE_DENIAL_REASON.EXEC_DISABLED);
   });
 
   it('rejects stale admission binding when catalog changes view->execute or ownerToken changes before send', async () => {
@@ -346,7 +431,7 @@ describe('external-mcp registry & controlled-node /api/mcp/extensions', () => {
     bridge.daemonGeneration = 7;
     bridge.authenticated = true;
     bridge.daemonNodeRole = NODE_ROLE.CONTROLLED;
-    bridge.daemonWs = { readyState: 1, send: (s: string) => sentFrames.push(s) };
+    bridge.daemonWs = { readyState: 1, send: (s: string) => sentFrames.push(s), close: vi.fn() };
     bridge.externalMcpCatalogOwnerToken = '7:tok-v1';
     bridge.externalMcpCatalogSnapshot = viewCat;
     bridge.externalMcpCatalogDigest = digestCatalog(viewCat);
@@ -359,13 +444,11 @@ describe('external-mcp registry & controlled-node /api/mcp/extensions', () => {
       expectedAccessClass: EXTERNAL_MCP_ACCESS_CLASS.VIEW,
     };
 
-    // Same-generation view->execute upgrade MUST return catalog_changed with zero send!
     bridge.externalMcpCatalogSnapshot = execCat;
     bridge.externalMcpCatalogDigest = digestCatalog(execCat);
     expect(bridge.trySendExternalMcpInvoke('{"x":1}', 7, viewBinding)).toBe('catalog_changed');
     expect(sentFrames).toHaveLength(0);
 
-    // Owner token mismatch (reconnect) MUST return generation_changed / catalog_changed with zero send!
     bridge.externalMcpCatalogSnapshot = viewCat;
     bridge.externalMcpCatalogDigest = digestCatalog(viewCat);
     bridge.daemonGeneration = 8;
@@ -374,18 +457,16 @@ describe('external-mcp registry & controlled-node /api/mcp/extensions', () => {
     expect(bridge.trySendExternalMcpInvoke('{"x":1}', 8, viewBinding)).toBe('catalog_changed');
     expect(sentFrames).toHaveLength(0);
 
-    // Matching owner + digest + accessClass sends cleanly
-    const execBinding: ExternalMcpDispatchBinding = {
+    const validBinding: ExternalMcpDispatchBinding = {
       expectedOwnerToken: '8:tok-v2',
       expectedCatalogDigest: digestCatalog(viewCat),
       sourceId: 'src_ctl',
       toolName: 'mutating_tool',
       expectedAccessClass: EXTERNAL_MCP_ACCESS_CLASS.VIEW,
     };
-    expect(bridge.trySendExternalMcpInvoke('{"ok":true}', 8, execBinding)).toBe('sent');
+    expect(bridge.trySendExternalMcpInvoke('{"ok":true}', 8, validBinding)).toBe('sent');
     expect(sentFrames).toEqual(['{"ok":true}']);
 
-    // Route-level 409 extension_catalog_changed when catalog shifts while gateMachineAction is pending
     mockState.serverRowsById.set('srv-route-bind', {
       id: 'srv-route-bind',
       node_id: 'node-bind',
@@ -407,7 +488,7 @@ describe('external-mcp registry & controlled-node /api/mcp/extensions', () => {
     expect(await res.json()).toEqual({ error: 'extension_catalog_changed' });
   });
 
-  it('runs gateMachineAction before exposing 404/503 on explicit targets and records denial audits', async () => {
+  it('runs gateMachineAction before exposing 404/503 on explicit targets and records coalesced denial audits', async () => {
     const now = Date.now();
     const cat = makeCatalog('src_ctl', [
       { name: 'real_tool', description: 'Real', inputSchema: { type: 'object', properties: {} }, accessClass: 'view' },
@@ -440,30 +521,22 @@ describe('external-mcp registry & controlled-node /api/mcp/extensions', () => {
     const env = { DB: db, JWT_SIGNING_KEY: 'test-key' } as unknown as Env;
 
     mockState.admitDecision = { ok: false, reason: MACHINE_DENIAL_REASON.NO_ACCESS };
-
-    // Probing nonexistent tool, offline node, AND real online tool MUST ALL return 403 (zero oracle leak)
-    const missingTool = await app.request('/api/mcp/extensions/invoke?serverId=srv-victim-online', {
+    expect((await app.request('/api/mcp/extensions/invoke?serverId=srv-victim-online', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ toolName: 'probe_nonexistent', arguments: {} }),
-    }, env);
-    expect(missingTool.status).toBe(403);
-
-    const offlineTarget = await app.request('/api/mcp/extensions/invoke?serverId=srv-victim-offline', {
+    }, env)).status).toBe(403);
+    expect((await app.request('/api/mcp/extensions/invoke?serverId=srv-victim-offline', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ toolName: 'real_tool', arguments: {} }),
-    }, env);
-    expect(offlineTarget.status).toBe(403);
-
-    const validOnline = await app.request('/api/mcp/extensions/invoke?serverId=srv-victim-online', {
+    }, env)).status).toBe(403);
+    expect((await app.request('/api/mcp/extensions/invoke?serverId=srv-victim-online', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ toolName: 'real_tool', arguments: {} }),
-    }, env);
-    expect(validOnline.status).toBe(403);
+    }, env)).status).toBe(403);
 
-    // exec_disabled also denies with zero dispatch
     mockState.admitDecision = { ok: false, reason: MACHINE_DENIAL_REASON.EXEC_DISABLED };
     const execOff = await app.request('/api/mcp/extensions/invoke?serverId=srv-victim-online', {
       method: 'POST',
@@ -477,12 +550,7 @@ describe('external-mcp registry & controlled-node /api/mcp/extensions', () => {
     expect(dispatcher).not.toHaveBeenCalled();
     expect(mockState.admitCalls[0]!.action).toBe(MACHINE_ACTION.EXEC);
     expect(mockState.admitCalls[2]!.action).toBe(MACHINE_ACTION.VIEW);
-    // All 4 denials are coalesced into one batched INSERT (12+ bound params per row).
-    expect(auditInserts.length).toBeGreaterThanOrEqual(1);
-    const totalDenialReasons = auditInserts
-      .flat()
-      .filter((value) => value === MACHINE_DENIAL_REASON.NO_ACCESS || value === MACHINE_DENIAL_REASON.EXEC_DISABLED);
-    expect(totalDenialReasons).toEqual([
+    expect(auditInserts.flat().filter((v) => v === MACHINE_DENIAL_REASON.NO_ACCESS || v === MACHINE_DENIAL_REASON.EXEC_DISABLED)).toEqual([
       MACHINE_DENIAL_REASON.NO_ACCESS,
       MACHINE_DENIAL_REASON.NO_ACCESS,
       MACHINE_DENIAL_REASON.NO_ACCESS,
@@ -490,56 +558,47 @@ describe('external-mcp registry & controlled-node /api/mcp/extensions', () => {
     ]);
   });
 
-  it('merges homogeneous and heterogeneous multi-node schemas deterministically regardless of DB row order', async () => {
+  it('merges homogeneous multi-node catalogs, excludes offline/stale/revoked/disabled/unowned nodes, and preserves plugin precedence', async () => {
     const now = Date.now();
-    const catA = makeCatalog('src_alpha', [
-      {
-        name: 'hetero_tool',
-        description: 'Requires x on A',
-        inputSchema: { type: 'object', properties: { x: { type: 'string' } }, required: ['x'], additionalProperties: false },
-        accessClass: 'view',
-      },
+    const catSharedA = makeCatalog('src_alpha', [
+      { name: 'shared_tool', description: 'Shared tool', inputSchema: { type: 'object', properties: { x: { type: 'string' } }, additionalProperties: false }, accessClass: 'view' },
       { name: 'plugin_wins', description: 'Node A shadowed', inputSchema: { type: 'object', properties: {} } },
     ]);
-    const catB = makeCatalog('src_alpha', [
-      {
-        name: 'hetero_tool',
-        description: 'Requires y on B',
-        inputSchema: { type: 'object', properties: { y: { type: 'number' } }, required: ['y'], additionalProperties: false },
-        accessClass: 'view',
-      },
+    const catSharedB = makeCatalog('src_alpha', [
+      { name: 'shared_tool', description: 'Shared tool', inputSchema: { type: 'object', properties: { x: { type: 'string' } }, additionalProperties: false }, accessClass: 'view' },
       { name: 'only_b', description: 'Only on B', inputSchema: { type: 'object', properties: {} }, accessClass: 'execute' },
     ]);
 
-    const rowA = { id: 'srv-a', node_id: 'node-a', display_name: 'Alpha', node_role: 'controlled', status: 'online', last_heartbeat_at: now, revoked_at: null, exec_enabled: true, external_mcp_catalog: catA, external_mcp_catalog_owner: '1:a' };
-    const rowB = { id: 'srv-b', node_id: 'node-b', display_name: 'Beta', node_role: 'controlled', status: 'online', last_heartbeat_at: now, revoked_at: null, exec_enabled: true, external_mcp_catalog: catB, external_mcp_catalog_owner: '1:b' };
+    mockState.accessibleRows = [
+      { id: 'srv-b', node_id: 'node-b', display_name: 'Beta', status: 'online', last_heartbeat_at: now, revoked_at: null, exec_enabled: true },
+      { id: 'srv-a', node_id: 'node-a', display_name: 'Alpha', status: 'online', last_heartbeat_at: now, revoked_at: null, exec_enabled: true },
+      { id: 'srv-offline', node_id: 'node-off', display_name: 'Off', status: 'offline', last_heartbeat_at: now, revoked_at: null, exec_enabled: true },
+      { id: 'srv-stale', node_id: 'node-stale', display_name: 'Stale', status: 'online', last_heartbeat_at: now - 600_000, revoked_at: null, exec_enabled: true },
+      { id: 'srv-disabled', node_id: 'node-dis', display_name: 'Dis', status: 'online', last_heartbeat_at: now, revoked_at: null, exec_enabled: false },
+      { id: 'srv-revoked', node_id: 'node-rev', display_name: 'Rev', status: 'online', last_heartbeat_at: now, revoked_at: now - 1000, exec_enabled: true },
+      { id: 'srv-unowned', node_id: 'node-unowned', display_name: 'Unowned', status: 'online', last_heartbeat_at: now, revoked_at: null, exec_enabled: true },
+    ];
+    mockState.serverRowsById.set('srv-a', { id: 'srv-a', node_id: 'node-a', display_name: 'Alpha', node_role: 'controlled', status: 'online', last_heartbeat_at: now, revoked_at: null, external_mcp_catalog: catSharedA, external_mcp_catalog_owner: '1:a' });
+    mockState.serverRowsById.set('srv-b', { id: 'srv-b', node_id: 'node-b', display_name: 'Beta', node_role: 'controlled', status: 'online', last_heartbeat_at: now, revoked_at: null, external_mcp_catalog: catSharedB, external_mcp_catalog_owner: '1:b' });
+    mockState.serverRowsById.set('srv-offline', { id: 'srv-offline', node_id: 'node-off', node_role: 'controlled', status: 'offline', last_heartbeat_at: now, revoked_at: null, external_mcp_catalog: makeCatalog('src_off', [{ name: 'off_tool', description: 'Off', inputSchema: { type: 'object', properties: {} } }]), external_mcp_catalog_owner: '1:off' });
+    mockState.serverRowsById.set('srv-stale', { id: 'srv-stale', node_id: 'node-stale', node_role: 'controlled', status: 'online', last_heartbeat_at: now - 600_000, revoked_at: null, external_mcp_catalog: makeCatalog('src_stale', [{ name: 'stale_tool', description: 'Stale', inputSchema: { type: 'object', properties: {} } }]), external_mcp_catalog_owner: '1:stale' });
+    mockState.serverRowsById.set('srv-disabled', { id: 'srv-disabled', node_id: 'node-dis', node_role: 'controlled', status: 'online', last_heartbeat_at: now, revoked_at: null, external_mcp_catalog: makeCatalog('src_dis', [{ name: 'dis_tool', description: 'Dis', inputSchema: { type: 'object', properties: {} } }]), external_mcp_catalog_owner: '1:dis' });
+    mockState.serverRowsById.set('srv-revoked', { id: 'srv-revoked', node_id: 'node-rev', node_role: 'controlled', status: 'online', last_heartbeat_at: now, revoked_at: now - 1000, external_mcp_catalog: makeCatalog('src_rev', [{ name: 'rev_tool', description: 'Rev', inputSchema: { type: 'object', properties: {} } }]), external_mcp_catalog_owner: '1:rev' });
+    mockState.serverRowsById.set('srv-unowned', { id: 'srv-unowned', node_id: 'node-unowned', node_role: 'controlled', status: 'online', last_heartbeat_at: now, revoked_at: null, external_mcp_catalog: makeCatalog('src_u', [{ name: 'unowned_tool', description: 'Unowned', inputSchema: { type: 'object', properties: {} } }]), external_mcp_catalog_owner: null });
 
-    mockState.serverRowsById.set('srv-a', rowA);
-    mockState.serverRowsById.set('srv-b', rowB);
     const db = makeDb();
     const app = makeApp();
     const env = { DB: db, JWT_SIGNING_KEY: 'test-key' } as unknown as Env;
 
-    // Order [B, A]
-    mockState.accessibleRows = [rowB, rowA];
-    const resBA = await app.request('/api/mcp/extensions', {}, env);
-    expect(resBA.status).toBe(200);
-    const bodyBA = await resBA.json() as { tools: Array<{ name: string; inputSchema: Record<string, unknown>; targetMachines?: Array<{ nodeId?: string; inputSchema?: Record<string, unknown> }> }> };
+    const commRes = await app.request('/api/mcp/extensions', {}, env);
+    expect(commRes.status).toBe(200);
+    const commBody = await commRes.json() as { groups: Array<{ id: string }>; tools: Array<{ name: string; inputSchema: { properties: Record<string, unknown> }; targetMachines?: Array<{ nodeId?: string }> }> };
+    expect(commBody.groups.map((g) => g.id)).toEqual(['src_alpha']);
+    expect(commBody.tools.map((t) => t.name)).toEqual(['only_b', 'plugin_wins', 'shared_tool']);
+    const sharedTool = commBody.tools.find((t) => t.name === 'shared_tool')!;
+    expect(sharedTool.targetMachines?.map((m) => m.nodeId)).toEqual(['node-a', 'node-b']);
+    expect(sharedTool.inputSchema.properties.machine).toBeDefined();
 
-    // Order [A, B]
-    mockState.accessibleRows = [rowA, rowB];
-    const resAB = await app.request('/api/mcp/extensions', {}, env);
-    expect(resAB.status).toBe(200);
-    const bodyAB = await resAB.json() as typeof bodyBA;
-
-    expect(canonicalJsonStringify(bodyBA)).toBe(canonicalJsonStringify(bodyAB));
-    const hetero = bodyAB.tools.find((t) => t.name === 'hetero_tool')!;
-    expect(Array.isArray(hetero.inputSchema.oneOf)).toBe(true);
-    expect(hetero.targetMachines?.map((m) => m.nodeId)).toEqual(['node-a', 'node-b']);
-    expect(hetero.targetMachines?.[0]?.inputSchema?.required).toEqual(['x']);
-    expect(hetero.targetMachines?.[1]?.inputSchema?.required).toEqual(['y']);
-
-    // Enterprise plugin precedence (no duplicate tool name)
     __setLoadedEnterpriseServerPluginForTests({
       listRemoteMcpExtensions: async () => ({
         groups: [{ id: 'ent_grp', summary: 'Enterprise' }],
@@ -554,7 +613,48 @@ describe('external-mcp registry & controlled-node /api/mcp/extensions', () => {
     expect(pluginMatches[0]!.description).toBe('Enterprise authoritative');
   });
 
-  it('routes pod-sticky invoke with VIEW vs fail-closed EXECUTE gating, strips synthetic machine arg, and normalizes multimodal responses', async () => {
+  it('merges heterogeneous multi-node schemas deterministically regardless of DB row order', async () => {
+    const now = Date.now();
+    const catA = makeCatalog('src_alpha', [
+      {
+        name: 'hetero_tool',
+        description: 'Requires x on A',
+        inputSchema: { type: 'object', properties: { x: { type: 'string' } }, required: ['x'], additionalProperties: false },
+        accessClass: 'view',
+      },
+    ]);
+    const catB = makeCatalog('src_alpha', [
+      {
+        name: 'hetero_tool',
+        description: 'Requires y on B',
+        inputSchema: { type: 'object', properties: { y: { type: 'number' } }, required: ['y'], additionalProperties: false },
+        accessClass: 'view',
+      },
+    ]);
+
+    const rowA = { id: 'srv-a', node_id: 'node-a', display_name: 'Alpha', node_role: 'controlled', status: 'online', last_heartbeat_at: now, revoked_at: null, exec_enabled: true, external_mcp_catalog: catA, external_mcp_catalog_owner: '1:a' };
+    const rowB = { id: 'srv-b', node_id: 'node-b', display_name: 'Beta', node_role: 'controlled', status: 'online', last_heartbeat_at: now, revoked_at: null, exec_enabled: true, external_mcp_catalog: catB, external_mcp_catalog_owner: '1:b' };
+
+    mockState.serverRowsById.set('srv-a', rowA);
+    mockState.serverRowsById.set('srv-b', rowB);
+    const db = makeDb();
+    const app = makeApp();
+    const env = { DB: db, JWT_SIGNING_KEY: 'test-key' } as unknown as Env;
+
+    mockState.accessibleRows = [rowB, rowA];
+    const bodyBA = await (await app.request('/api/mcp/extensions', {}, env)).json() as { tools: Array<{ name: string; inputSchema: Record<string, unknown>; targetMachines?: Array<{ nodeId?: string; inputSchema?: Record<string, unknown> }> }> };
+    mockState.accessibleRows = [rowA, rowB];
+    const bodyAB = await (await app.request('/api/mcp/extensions', {}, env)).json() as typeof bodyBA;
+
+    expect(canonicalJsonStringify(bodyBA)).toBe(canonicalJsonStringify(bodyAB));
+    const hetero = bodyAB.tools.find((t) => t.name === 'hetero_tool')!;
+    expect(Array.isArray(hetero.inputSchema.oneOf)).toBe(true);
+    expect(hetero.targetMachines?.map((m) => m.nodeId)).toEqual(['node-a', 'node-b']);
+    expect(hetero.targetMachines?.[0]?.inputSchema?.required).toEqual(['x']);
+    expect(hetero.targetMachines?.[1]?.inputSchema?.required).toEqual(['y']);
+  });
+
+  it('routes pod-sticky invoke with VIEW vs fail-closed EXECUTE gating, 404/400 errors, machine stripping, and normalized multimodal text+image responses', async () => {
     const now = Date.now();
     const pngBase64 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4]).toString('base64');
     const catalog = makeCatalog('src_ctl', [
@@ -571,6 +671,16 @@ describe('external-mcp registry & controlled-node /api/mcp/extensions', () => {
       revoked_at: null,
       external_mcp_catalog: catalog,
       external_mcp_catalog_owner: '1:owner-1',
+    });
+    mockState.serverRowsById.set('srv-node-2', {
+      id: 'srv-node-2',
+      node_id: 'node-2',
+      node_role: 'controlled',
+      status: 'online',
+      last_heartbeat_at: now,
+      revoked_at: null,
+      external_mcp_catalog: catalog,
+      external_mcp_catalog_owner: '2:owner-2',
     });
     mockState.targetAliases.set('node-1', 'srv-node-1');
     mockState.accessibleRows = [
@@ -611,6 +721,14 @@ describe('external-mcp registry & controlled-node /api/mcp/extensions', () => {
       body: JSON.stringify({ toolName: 'view_screen', arguments: { quality: 'high', machine: 'node-1' } }),
     }, env);
     expect(viewRes.status).toBe(200);
+    expect(await viewRes.json()).toEqual({
+      content: [
+        { type: 'text', text: 'ok' },
+        { type: 'image', data: pngBase64, mimeType: 'image/png' },
+      ],
+    });
+    expect(dispatched[0]!.frame.type).toBe(DAEMON_COMMAND_TYPES.EXTERNAL_MCP_INVOKE);
+    expect(dispatched[0]!.frame.sourceId).toBe('src_ctl');
     expect(dispatched[0]!.frame.arguments).toEqual({ quality: 'high' });
     expect(dispatched[0]!.binding).toEqual({
       expectedOwnerToken: '1:owner-1',
@@ -639,6 +757,24 @@ describe('external-mcp registry & controlled-node /api/mcp/extensions', () => {
     expect(ownMachineRes.status).toBe(200);
     expect(dispatched[2]!.frame.arguments).toEqual({ machine: 'node-1' });
 
+    // Conflicting query serverId vs body targetServerId -> 400
+    const conflictRes = await app.request('/api/mcp/extensions/invoke?serverId=srv-node-1', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ toolName: 'view_screen', targetServerId: 'srv-node-2', arguments: {} }),
+    }, env);
+    expect(conflictRes.status).toBe(400);
+    expect(await conflictRes.json()).toEqual({ error: 'conflicting_target_server_id' });
+
+    // Authorized caller invoking unknown tool -> 404
+    const missingToolRes = await app.request('/api/mcp/extensions/invoke?serverId=srv-node-1', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ toolName: 'not_in_catalog', arguments: {} }),
+    }, env);
+    expect(missingToolRes.status).toBe(404);
+    expect(await missingToolRes.json()).toEqual({ error: 'extension_tool_not_found' });
+
     nextDispatchResult = { online: false };
     expect((await app.request('/api/mcp/extensions/invoke?serverId=srv-node-1', {
       method: 'POST',
@@ -660,7 +796,9 @@ describe('external-mcp registry & controlled-node /api/mcp/extensions', () => {
       body: JSON.stringify({ toolName: 'view_screen', arguments: {} }),
     }, env);
     expect(toolErrRes.status).toBe(200);
-    expect(((await toolErrRes.json()) as { isError: boolean }).isError).toBe(true);
+    const toolErrBody = await toolErrRes.json() as { isError: boolean; structuredContent: { status: string; error: string } };
+    expect(toolErrBody.isError).toBe(true);
+    expect(toolErrBody.structuredContent).toEqual({ status: 'error', error: 'device_busy' });
   });
 
   it('rejects ambiguous single-name call without serverId and preserves enterprise plugin invoke path', async () => {

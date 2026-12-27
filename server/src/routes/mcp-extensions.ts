@@ -515,14 +515,25 @@ export function createMcpExtensionsRoutes(dispatcher?: ExternalMcpDispatcher) {
       return c.json({ error: 'scoped_auth' }, 403);
     }
 
-    // Read target metadata internally BEFORE admission, but NEVER reveal 404/503 until
-    // `gateMachineAction` succeeds so unauthorized callers cannot probe foreign catalogs or presence.
+    // Read target metadata AND presence internally BEFORE admission, keeping ZERO async gaps
+    // between `gateMachineAction` returning `{ ok: true }` and dispatch, and NEVER revealing
+    // 404/503 until `gateMachineAction` succeeds.
     const targetRow = await c.env.DB.queryOne<TargetCatalogServerRow>(
       `SELECT id, node_role, status, last_heartbeat_at, revoked_at, external_mcp_catalog, external_mcp_catalog_owner
          FROM servers
         WHERE id = $1`,
       [targetId],
     );
+    const presence = targetRow
+      ? await resolveEffectivePresenceState({
+          serverId: targetRow.id,
+          dbStatus: targetRow.status,
+          dbLastHeartbeatAt: targetRow.last_heartbeat_at,
+          now,
+          maxStalenessMs: MACHINE_PRESENCE_STALENESS_MS,
+          presenceStore: getPresenceRouteStore(),
+        })
+      : { online: false, lastHeartbeatAt: null, lease: null, storeError: false };
     const declared = (
       targetRow
       && targetRow.revoked_at == null
@@ -563,7 +574,8 @@ export function createMcpExtensionsRoutes(dispatcher?: ExternalMcpDispatcher) {
       return c.json({ error: gate.wireReason }, gate.status);
     }
 
-    // Admission passed: now safe to expose target-specific 404 / 503 outcomes.
+    // Admission passed: synchronously verify target/presence/frame and immediately dispatch
+    // with ZERO async waits between admission approval and dispatch registration.
     if (!targetRow || targetRow.revoked_at != null || targetRow.node_role !== NODE_ROLE.CONTROLLED || !declared) {
       return c.json({ error: 'extension_tool_not_found' }, 404);
     }
@@ -572,14 +584,6 @@ export function createMcpExtensionsRoutes(dispatcher?: ExternalMcpDispatcher) {
       && targetRow.external_mcp_catalog_owner.trim()
       ? targetRow.external_mcp_catalog_owner
       : null;
-    const presence = await resolveEffectivePresenceState({
-      serverId: targetRow.id,
-      dbStatus: targetRow.status,
-      dbLastHeartbeatAt: targetRow.last_heartbeat_at,
-      now,
-      maxStalenessMs: MACHINE_PRESENCE_STALENESS_MS,
-      presenceStore: getPresenceRouteStore(),
-    });
     if (!presence.online || !ownerToken) {
       return c.json({ error: 'target_unavailable' }, 503);
     }

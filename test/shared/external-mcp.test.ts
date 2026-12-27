@@ -295,6 +295,8 @@ describe('shared external-mcp protocol constants & validators', () => {
 
     expect(validateExternalMcpJsonSchema({ type: 'object', properties: { s: { type: 'string', pattern: '[unclosed' } } }).ok).toBe(false);
     expect(validateExternalMcpJsonSchema({ type: 'object', properties: { r: { $ref: 'https://evil.example/schema.json' } } }).ok).toBe(false);
+    expect(validateExternalMcpJsonSchema({ type: 'object', properties: { r: { $ref: '#/definitions/missing' } } }).ok).toBe(false);
+    expect(validateExternalMcpJsonSchema({ type: 'object', properties: { r: { $ref: '#/$defs/missing' } } }).ok).toBe(false);
     expect(validateExternalMcpJsonSchema({ type: 'object', oneOf: [] }).ok).toBe(false);
     expect(validateExternalMcpJsonSchema({ type: 'object', properties: { x: { type: ['string', 'null'] } }, required: ['x'] }).ok).toBe(true);
     expect(validateExternalMcpJsonSchema({
@@ -302,9 +304,14 @@ describe('shared external-mcp protocol constants & validators', () => {
       $defs: { item: { type: 'string' } },
       properties: { items: { type: 'array', items: { $ref: '#/$defs/item' } } },
     }).ok).toBe(true);
+    expect(validateExternalMcpJsonSchema({
+      type: 'object',
+      definitions: { value: { type: 'string' } },
+      properties: { x: { $ref: '#/definitions/value' } },
+    }).ok).toBe(true);
   });
 
-  it('produces key-order-invariant canonical JSON and deterministic heterogeneous oneOf schemas', () => {
+  it('produces key-order-invariant canonical JSON, deterministic heterogeneous oneOf schemas, and rewrites branch-local $ref pointers', () => {
     expect(canonicalJsonStringify({ b: 2, a: { d: 4, c: 3 } }))
       .toBe(canonicalJsonStringify({ a: { c: 3, d: 4 }, b: 2 }));
 
@@ -312,15 +319,31 @@ describe('shared external-mcp protocol constants & validators', () => {
       serverId: 'srv-a',
       nodeId: 'node-a',
       sourceId: 'src-1',
-      inputSchema: { type: 'object', properties: { x: { type: 'string' } }, required: ['x'], additionalProperties: false },
+      inputSchema: {
+        type: 'object',
+        definitions: { value: { type: 'string' } },
+        properties: { x: { $ref: '#/definitions/value' } },
+        required: ['x'],
+        additionalProperties: false,
+      },
     };
     const tB = {
       serverId: 'srv-b',
       nodeId: 'node-b',
       sourceId: 'src-1',
-      inputSchema: { type: 'object', properties: { y: { type: 'number' } }, required: ['y'], additionalProperties: false },
+      inputSchema: {
+        type: 'object',
+        $defs: { value: { type: 'number' } },
+        properties: { x: { $ref: '#/$defs/value' } },
+        required: ['x'],
+        additionalProperties: false,
+      },
     };
-    expect(canonicalJsonStringify(buildHeterogeneousExternalMcpSchema([tA, tB])))
-      .toBe(canonicalJsonStringify(buildHeterogeneousExternalMcpSchema([tB, tA])));
+    const mergedAB = buildHeterogeneousExternalMcpSchema([tA, tB]);
+    const mergedBA = buildHeterogeneousExternalMcpSchema([tB, tA]);
+    expect(canonicalJsonStringify(mergedAB)).toBe(canonicalJsonStringify(mergedBA));
+    const oneOf = mergedAB.oneOf as Array<{ properties: { x: { $ref: string } } }>;
+    expect(oneOf[0]!.properties.x.$ref).toBe('#/oneOf/0/definitions/value');
+    expect(oneOf[1]!.properties.x.$ref).toBe('#/oneOf/1/$defs/value');
   });
 });
