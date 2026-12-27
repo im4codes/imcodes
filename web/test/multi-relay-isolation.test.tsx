@@ -15,6 +15,7 @@ import {
   fetchTimelineHistoryHttp,
   fetchTimelineTextTailHttp,
   previewAttachment,
+  setServerHttpFileRelayEnabled,
   streamAttachmentDownloadToWritable,
   uploadFile,
   type AttachmentDownloadWritable,
@@ -23,7 +24,10 @@ import {
   prewarmTimelineSeedsFromHttp,
   useTimeline,
 } from '../src/hooks/useTimeline.js';
-import { downloadPreviewWithDirectFallback } from '../src/direct-file-transfer.js';
+import {
+  downloadPreviewWithDirectFallback,
+  uploadFileWithDirectFallback,
+} from '../src/direct-file-transfer.js';
 import { AttachmentDownloadButton } from '../src/components/ChatView.js';
 import { ComposerAttachmentBadge } from '../src/components/ComposerAttachmentBadge.js';
 import type { PcAppRelaysBridge } from '../src/multi-relay.js';
@@ -133,12 +137,14 @@ function makeBridge(handler: PcAppRelaysBridge['fetch']): PcAppRelaysBridge {
 describe('Multi-relay timeline & attachment isolation (Round 2 P0 closure)', () => {
   beforeEach(() => {
     nativeState.isNative = false;
+    setServerHttpFileRelayEnabled(true);
     configure(PRIMARY_ORIGIN);
     localStorage.clear();
     delete (globalThis as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__;
   });
 
   afterEach(() => {
+    setServerHttpFileRelayEnabled(true);
     delete (globalThis as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__;
     cleanup();
     localStorage.clear();
@@ -380,7 +386,7 @@ describe('Multi-relay timeline & attachment isolation (Round 2 P0 closure)', () 
     const cancelFetch = vi.fn(async () => ({ ok: true as const }));
     const uploadBridge = makeBridge(async ({ origin, path, method, headers, bodyBytes, requestId }) => {
       expect(origin).toBe(EXTERNAL_ORIGIN);
-      if (path.includes('/upload') && method === 'POST') {
+      if ((path.endsWith('/upload') || path.includes('/upload?')) && method === 'POST') {
         expect(typeof requestId).toBe('string');
         capturedUploadContentType = headers?.['Content-Type'] ?? '';
         capturedUploadBody = bodyBytes;
@@ -512,6 +518,151 @@ describe('Multi-relay timeline & attachment isolation (Round 2 P0 closure)', () 
     } finally {
       URL.createObjectURL = origCreateObjectURL;
       URL.revokeObjectURL = origRevokeObjectURL;
+    }
+  });
+
+  it('keeps external relay uploads and downloads working when primary relay disables HTTP file relay', async () => {
+    setServerHttpFileRelayEnabled(false);
+    const bridge = makeBridge(async ({ origin, path, method }) => {
+      expect(origin).toBe(EXTERNAL_ORIGIN);
+      if ((path.endsWith('/upload') || path.includes('/upload?')) && method === 'POST') {
+        return {
+          ok: true as const,
+          status: 200,
+          statusText: 'OK',
+          headers: { 'content-type': 'application/x-ndjson' },
+          bodyText: `${JSON.stringify({
+            type: 'file.upload_done',
+            attachment: { id: 'att-ext-policy-ok', originalName: 'ext.bin', size: 3 },
+          })}\n`,
+        };
+      }
+      if (path.includes(`/uploads/${ATTACHMENT_ID}/download-token`) && method === 'POST') {
+        return {
+          ok: true as const,
+          status: 200,
+          statusText: 'OK',
+          headers: { 'content-type': 'application/json' },
+          bodyText: JSON.stringify({ token: FAKE_TOKEN }),
+        };
+      }
+      return {
+        ok: true as const,
+        status: 404,
+        statusText: 'Not Found',
+        headers: { 'content-type': 'application/json' },
+        bodyText: '{}',
+      };
+    });
+    (globalThis as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__ = { relays: bridge };
+
+    const anchorClicks: string[] = [];
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+      anchorClicks.push(this.href);
+    });
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url.startsWith(PRIMARY_ORIGIN)) {
+        throw new Error(`PRIMARY_RELAY_LEAK: ${url}`);
+      }
+      expect(init?.credentials).toBe('omit');
+      return new Response(new Uint8Array([9, 8, 7]), {
+        status: 200,
+        headers: { 'content-type': 'application/octet-stream', 'content-length': '3' },
+      });
+    });
+
+    const extWs = makeMockWs(EXTERNAL_ORIGIN);
+    const file = new File([new Uint8Array([1, 2, 3])], 'ext.bin', { type: 'application/octet-stream' });
+
+    // External upload succeeds via direct-fallback -> desktop bridge even when primary disables HTTP relay.
+    const up = await uploadFileWithDirectFallback({
+      ws: extWs,
+      serverId: SERVER_ID,
+      file,
+      sessionName: SESSION_NAME,
+    });
+    expect(up.attachment.id).toBe('att-ext-policy-ok');
+
+    // External download token, anchor fallback, stream download, center download, and direct-fallback all succeed.
+    const url = await buildAttachmentDownloadUrl(SERVER_ID, ATTACHMENT_ID, SESSION_NAME, {
+      externalRelayOrigin: EXTERNAL_ORIGIN,
+    });
+    expect(url).toContain(`${EXTERNAL_ORIGIN}/api/server/${SERVER_ID}/uploads/${ATTACHMENT_ID}/download?token=`);
+
+    await downloadAttachment(SERVER_ID, ATTACHMENT_ID, SESSION_NAME, undefined, {
+      externalRelayOrigin: EXTERNAL_ORIGIN,
+    });
+    expect(anchorClicks[anchorClicks.length - 1]).toContain(EXTERNAL_ORIGIN);
+
+    const chunks: Uint8Array[] = [];
+    await streamAttachmentDownloadToWritable(
+      SERVER_ID,
+      ATTACHMENT_ID,
+      {
+        write: async (chunk) => { chunks.push(chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk)); },
+        close: async () => {},
+        abort: async () => {},
+      },
+      SESSION_NAME,
+      undefined,
+      undefined,
+      0,
+      { externalRelayOrigin: EXTERNAL_ORIGIN },
+    );
+    expect(Array.from(chunks[0]!)).toEqual([9, 8, 7]);
+
+    await downloadAttachmentToCenter(SERVER_ID, ATTACHMENT_ID, 'ext.bin', SESSION_NAME, null, {
+      externalRelayOrigin: EXTERNAL_ORIGIN,
+    });
+    await downloadPreviewWithDirectFallback({
+      ws: extWs,
+      serverId: SERVER_ID,
+      previewHandle: ATTACHMENT_ID,
+      suggestedName: 'ext.bin',
+      sessionName: SESSION_NAME,
+      destination: null,
+    });
+
+    // External relay authoritative 403 http_file_relay_disabled propagates cleanly.
+    const disabledBridge = makeBridge(async () => ({
+      ok: true as const,
+      status: 403,
+      statusText: 'Forbidden',
+      headers: { 'content-type': 'application/json' },
+      bodyText: JSON.stringify({ error: 'http_file_relay_disabled' }),
+    }));
+    (globalThis as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__ = { relays: disabledBridge };
+    await expect(
+      uploadFile(SERVER_ID, file, undefined, undefined, undefined, SESSION_NAME, undefined, {
+        externalRelayOrigin: EXTERNAL_ORIGIN,
+      }),
+    ).rejects.toMatchObject<Partial<ApiError>>({ status: 403 });
+
+    // Primary relay paths (and explicit externalRelayOrigin matching primary) remain blocked by primary flag.
+    await expect(uploadFile(SERVER_ID, file)).rejects.toMatchObject<Partial<ApiError>>({ status: 403 });
+    await expect(
+      buildAttachmentDownloadUrl(SERVER_ID, ATTACHMENT_ID, SESSION_NAME, { externalRelayOrigin: PRIMARY_ORIGIN }),
+    ).rejects.toMatchObject<Partial<ApiError>>({ status: 403 });
+    await expect(
+      downloadAttachment(SERVER_ID, ATTACHMENT_ID, SESSION_NAME, undefined, { externalRelayOrigin: PRIMARY_ORIGIN }),
+    ).rejects.toMatchObject<Partial<ApiError>>({ status: 403 });
+    await expect(
+      streamAttachmentDownloadToWritable(
+        SERVER_ID,
+        ATTACHMENT_ID,
+        { write: async () => {}, close: async () => {}, abort: async () => {} },
+        SESSION_NAME,
+        undefined,
+        undefined,
+        0,
+        { externalRelayOrigin: PRIMARY_ORIGIN },
+      ),
+    ).rejects.toMatchObject<Partial<ApiError>>({ status: 403 });
+
+    for (const call of fetchSpy.mock.calls) {
+      const reqUrl = typeof call[0] === 'string' ? call[0] : call[0] instanceof URL ? call[0].href : call[0].url;
+      expect(reqUrl.startsWith(PRIMARY_ORIGIN)).toBe(false);
     }
   });
 });

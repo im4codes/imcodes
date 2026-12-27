@@ -2979,7 +2979,7 @@ export function uploadFileWithDirectFallback(options: {
     if (options.file.size > FILE_TRANSFER_LIMITS.MAX_FILE_SIZE) {
       throw directError(DIRECT_FILE_TRANSFER_ERROR.INTERNAL_ERROR, false, 'relay_size_limit');
     }
-    if (!isServerHttpFileRelayEnabled()) {
+    if (!externalRelayOrigin && !isServerHttpFileRelayEnabled()) {
       throw new ApiError(403, httpFileRelayDisabledBody());
     }
     options.onMode?.(FILE_UPLOAD_TRANSPORT_MODE.RELAY);
@@ -3341,7 +3341,7 @@ export async function downloadPreviewWithDirectFallback(options: {
         return;
       }
     }
-    if (!isServerHttpFileRelayEnabled()) {
+    if (!externalRelayOrigin && !isServerHttpFileRelayEnabled()) {
       throw new ApiError(403, httpFileRelayDisabledBody());
     }
     options.onMode?.(FILE_DOWNLOAD_TRANSPORT_MODE.BROWSER);
@@ -3368,7 +3368,7 @@ export async function downloadPreviewWithDirectFallback(options: {
     : null;
   if (storedResume && !initialResume) clearDownloadResumeState(resumeStorageKey);
   const runHttpToDestination = async (resumeFromBytes: number, emitFallingBack: boolean): Promise<void> => {
-    if (!isServerHttpFileRelayEnabled()) {
+    if (!externalRelayOrigin && !isServerHttpFileRelayEnabled()) {
       throw new ApiError(403, httpFileRelayDisabledBody());
     }
     let writer: FileSystemWritableFileStreamLike;

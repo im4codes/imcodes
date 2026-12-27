@@ -636,36 +636,41 @@ function assertHttpFileRelayEnabled(): void {
   }
 }
 
+async function resolveDistinctExternalRelayOrigin(rawExternalRelay: string | null | undefined): Promise<string | null> {
+  const trimmed = rawExternalRelay?.trim() || '';
+  if (!trimmed) return null;
+  const { normalizeRelayOrigin } = await import('./multi-relay.js');
+  const normalizedExternal = normalizeRelayOrigin(trimmed);
+  if (!normalizedExternal) {
+    throw new ApiError(0, 'invalid_relay_origin');
+  }
+  const normalizedPrimary = normalizeRelayOrigin(_baseUrl || (typeof window !== 'undefined' ? window.location.origin : ''));
+  return !normalizedPrimary || normalizedExternal !== normalizedPrimary ? normalizedExternal : null;
+}
+
 export async function buildAttachmentDownloadUrl(
   serverId: string,
   attachmentId: string,
   sessionName?: string,
   options?: { externalRelayOrigin?: string | null },
 ): Promise<string> {
-  assertHttpFileRelayEnabled();
   const encodedServerId = encodeURIComponent(serverId);
   const encodedAttachmentId = encodeURIComponent(attachmentId);
-  const rawExternalRelay = options?.externalRelayOrigin?.trim() || '';
-  if (rawExternalRelay) {
-    const { normalizeRelayOrigin, relayApiFetch } = await import('./multi-relay.js');
-    const normalizedExternal = normalizeRelayOrigin(rawExternalRelay);
-    if (!normalizedExternal) {
-      throw new ApiError(0, 'invalid_relay_origin');
+  const normalizedExternal = await resolveDistinctExternalRelayOrigin(options?.externalRelayOrigin);
+  if (normalizedExternal) {
+    const { relayApiFetch } = await import('./multi-relay.js');
+    const tokenRes = await relayApiFetch<{ token?: string }>(
+      normalizedExternal,
+      withSessionName(`/api/server/${encodedServerId}/uploads/${encodedAttachmentId}/download-token`, sessionName),
+      { method: 'POST' },
+    );
+    const downloadToken = tokenRes?.token;
+    if (!downloadToken || typeof downloadToken !== 'string' || downloadToken.length < 32) {
+      throw new Error('Failed to acquire download token');
     }
-    const normalizedPrimary = normalizeRelayOrigin(_baseUrl || (typeof window !== 'undefined' ? window.location.origin : ''));
-    if (!normalizedPrimary || normalizedExternal !== normalizedPrimary) {
-      const tokenRes = await relayApiFetch<{ token?: string }>(
-        normalizedExternal,
-        withSessionName(`/api/server/${encodedServerId}/uploads/${encodedAttachmentId}/download-token`, sessionName),
-        { method: 'POST' },
-      );
-      const downloadToken = tokenRes?.token;
-      if (!downloadToken || typeof downloadToken !== 'string' || downloadToken.length < 32) {
-        throw new Error('Failed to acquire download token');
-      }
-      return `${normalizedExternal}/api/server/${encodedServerId}/uploads/${encodedAttachmentId}/download?token=${encodeURIComponent(downloadToken)}`;
-    }
+    return `${normalizedExternal}/api/server/${encodedServerId}/uploads/${encodedAttachmentId}/download?token=${encodeURIComponent(downloadToken)}`;
   }
+  assertHttpFileRelayEnabled();
   const baseUrl = _baseUrl || window.location.origin;
   if (!isNative()) {
     return withSessionName(`${baseUrl}/api/server/${encodedServerId}/uploads/${encodedAttachmentId}/download`, sessionName);
@@ -4665,7 +4670,7 @@ export async function uploadFile(
       }
       if (preferR2) throw new ApiError(503, R2_RELAY_ERROR.FAILED);
     }
-    assertHttpFileRelayEnabled();
+    if (!resolvedExternalOrigin) assertHttpFileRelayEnabled();
     let highestProgress = -1;
     const emitProgress = (pct: number) => {
       const rounded = Math.max(0, Math.min(100, Math.round(pct)));
@@ -4770,7 +4775,7 @@ function uploadFileRequest(options: {
   externalBearer?: string | null;
   usePcBridgeUpload?: boolean;
 }): Promise<UploadFileRequestResult> {
-  assertHttpFileRelayEnabled();
+  if (!options.externalRelayOrigin) assertHttpFileRelayEnabled();
   const send = options.usePcBridgeUpload ? sendUploadFileViaPcBridge : sendUploadFileXhr;
   const maybeBlob = materializeBlob(options.file);
   if (maybeBlob instanceof Promise) {
@@ -5301,8 +5306,8 @@ export async function streamAttachmentDownloadToWritable(
   options?: { externalRelayOrigin?: string | null },
 ): Promise<void> {
   throwIfDownloadAborted(signal);
-  assertHttpFileRelayEnabled();
-  const externalRelayOrigin = options?.externalRelayOrigin?.trim() || null;
+  const externalRelayOrigin = await resolveDistinctExternalRelayOrigin(options?.externalRelayOrigin);
+  if (!externalRelayOrigin) assertHttpFileRelayEnabled();
   let path = withSessionName(`/api/server/${encodeURIComponent(serverId)}/uploads/${encodeURIComponent(attachmentId)}/download`, sessionName);
   let externalDownloadUrl: string | null = null;
   if (externalRelayOrigin) {
@@ -5317,7 +5322,7 @@ export async function streamAttachmentDownloadToWritable(
   for (;;) {
     const before = state.loadedBytes;
     try {
-      assertHttpFileRelayEnabled();
+      if (!externalDownloadUrl) assertHttpFileRelayEnabled();
       await streamAttachmentDownloadAttempt(
         externalDownloadUrl ?? path,
         writable,
@@ -5354,7 +5359,7 @@ async function streamAttachmentDownloadAttempt(
   isExternalUrl = false,
 ): Promise<void> {
   throwIfDownloadAborted(signal);
-  assertHttpFileRelayEnabled();
+  if (!isExternalUrl) assertHttpFileRelayEnabled();
   const resumeFrom = state.loadedBytes;
   let res: Response;
   try {
@@ -5531,8 +5536,9 @@ export async function downloadAttachment(
     }
   }
   // Native: acquire a one-time token and hand off to the system browser.
-  assertHttpFileRelayEnabled();
-  const urlOpts = externalRelayOrigin ? { externalRelayOrigin } : undefined;
+  const distinctExternalRelay = await resolveDistinctExternalRelayOrigin(externalRelayOrigin);
+  if (!distinctExternalRelay) assertHttpFileRelayEnabled();
+  const urlOpts = distinctExternalRelay ? { externalRelayOrigin: distinctExternalRelay } : undefined;
   if (isNative()) {
     await openNativeAttachmentDownload(serverId, attachmentId, sessionName, signal, urlOpts);
     return;
@@ -5655,17 +5661,19 @@ export async function downloadAttachmentToCenter(
         }
       }
 
-      assertHttpFileRelayEnabled();
+      const distinctExternalRelay = await resolveDistinctExternalRelayOrigin(externalRelayOrigin);
+      if (!distinctExternalRelay) assertHttpFileRelayEnabled();
+      const effectiveUrlOpts = distinctExternalRelay ? { externalRelayOrigin: distinctExternalRelay } : undefined;
       if (isNative()) {
         updateDownloadTransfer(transfer.id, DOWNLOAD_TRANSFER_ROUTE.BROWSER, DOWNLOAD_TRANSFER_STATUS.PREPARING, Date.now(), signal);
-        await openNativeAttachmentDownload(serverId, attachmentId, sessionName, signal, urlOpts);
+        await openNativeAttachmentDownload(serverId, attachmentId, sessionName, signal, effectiveUrlOpts);
         completeDownloadTransfer(transfer.id, true, Date.now(), signal);
         return;
       }
 
       if (!destination) {
         updateDownloadTransfer(transfer.id, DOWNLOAD_TRANSFER_ROUTE.BROWSER, DOWNLOAD_TRANSFER_STATUS.PREPARING, Date.now(), signal);
-        await triggerAttachmentBrowserAnchor(serverId, attachmentId, sessionName, signal, urlOpts);
+        await triggerAttachmentBrowserAnchor(serverId, attachmentId, sessionName, signal, effectiveUrlOpts);
         completeDownloadTransfer(transfer.id, true, Date.now(), signal);
         return;
       }
