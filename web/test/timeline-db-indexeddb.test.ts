@@ -930,7 +930,7 @@ describe('TimelineDB — timeout heartbeat, wedged stall abort & recovery', () =
 
     // Hold a REAL second connection open against `imcodes-timeline`, closing 20ms after versionchange.
     const secondConn = await new Promise<IDBDatabase>((resolve, reject) => {
-      const req = indexedDB.open('imcodes-timeline', 2);
+      const req = indexedDB.open('imcodes-timeline', 3);
       req.onsuccess = () => resolve(req.result);
       req.onerror = () => reject(req.error);
     });
@@ -1477,6 +1477,81 @@ describe('TimelineDB — timeout heartbeat, wedged stall abort & recovery', () =
     const rowsB = await winB.getRecentEvents('srv1:keep', { limit: 10 });
     expect(rowsA.map((e) => e.payload.text)).toEqual(['updated from fallback']);
     expect(rowsB.map((e) => e.payload.text)).toEqual(['updated from fallback']);
+  });
+
+  it('P0-05: isolates identical eventIds across distinct sessionId scopes via composite keyPath', async () => {
+    const db = new TimelineDB();
+    await db.open();
+    await db.putEvents([
+      ev('shared-id', 'srvA:deck_cd_brain', 1000),
+      { ...ev('shared-id', 'srvB:deck_cd_brain', 2000), payload: { text: 'server-b-body' } },
+    ]);
+
+    const aRows = await db.getRecentEvents('srvA:deck_cd_brain', { limit: 10 });
+    const bRows = await db.getRecentEvents('srvB:deck_cd_brain', { limit: 10 });
+    expect(aRows).toHaveLength(1);
+    expect(bRows).toHaveLength(1);
+    expect(aRows[0]!.sessionId).toBe('srvA:deck_cd_brain');
+    expect(aRows[0]!.payload.text).toBe('shared-id');
+    expect(bRows[0]!.sessionId).toBe('srvB:deck_cd_brain');
+    expect(bRows[0]!.payload.text).toBe('server-b-body');
+    db.close();
+  });
+
+  it('P0-05: upgrades legacy v2 keyPath="eventId" store to v3 composite keyPath preserving rows', async () => {
+    await new Promise<void>((resolve, reject) => {
+      const del = indexedDB.deleteDatabase('imcodes-timeline');
+      del.onsuccess = () => resolve();
+      del.onerror = () => reject(del.error);
+      del.onblocked = () => resolve();
+    });
+    await new Promise<void>((resolve, reject) => {
+      const req = indexedDB.open('imcodes-timeline', 2);
+      req.onupgradeneeded = () => {
+        const legacy = req.result;
+        const store = legacy.createObjectStore('events', { keyPath: 'eventId' });
+        store.createIndex('session_epoch_seq', ['sessionId', 'epoch', 'seq'], { unique: false });
+        store.createIndex('session_ts', ['sessionId', 'ts'], { unique: false });
+        legacy.createObjectStore('signals', { keyPath: ['sessionId', 'type'] });
+      };
+      req.onsuccess = () => {
+        const legacy = req.result;
+        const tx = legacy.transaction('events', 'readwrite');
+        tx.objectStore('events').put(ev('v2-row-1', 'srvA:deck_cd_brain', 1000));
+        tx.oncomplete = () => {
+          legacy.close();
+          resolve();
+        };
+        tx.onerror = () => reject(tx.error);
+      };
+      req.onerror = () => reject(req.error);
+    });
+
+    const db = new TimelineDB();
+    await db.open();
+    const migrated = await db.getRecentEvents('srvA:deck_cd_brain', { limit: 10 });
+    expect(migrated.map((e) => e.eventId)).toEqual(['v2-row-1']);
+
+    // Writing the same eventId under a second scope now coexists cleanly instead of overwriting.
+    await db.putEvents([{ ...ev('v2-row-1', 'srvB:deck_cd_brain', 2000), payload: { text: 'srvB-copy' } }]);
+    expect((await db.getRecentEvents('srvA:deck_cd_brain', { limit: 10 })).map((e) => e.payload.text)).toEqual(['v2-row-1']);
+    expect((await db.getRecentEvents('srvB:deck_cd_brain', { limit: 10 })).map((e) => e.payload.text)).toEqual(['srvB-copy']);
+    db.close();
+  });
+
+  it('P0-05: clearAllForAccountCleanup wipes IndexedDB events, signals, and memory fallback', async () => {
+    const db = new TimelineDB();
+    await db.open();
+    await db.putEvents([
+      ev('acct-a-1', 'srvA:deck_cd_brain', 1000),
+      { ...ev('acct-a-sig', 'srvA:deck_cd_brain', 2000), type: 'session.state' },
+    ]);
+    await db.clearAllForAccountCleanup();
+
+    const reopened = new TimelineDB();
+    await reopened.open();
+    expect(await reopened.getRecentEvents('srvA:deck_cd_brain', { limit: 10 })).toEqual([]);
+    reopened.close();
   });
 });
 

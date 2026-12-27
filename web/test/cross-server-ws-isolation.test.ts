@@ -19,6 +19,7 @@ import { sendSessionViaHttp } from '../src/api.js';
 import {
   __getTimelineCacheForTests,
   __getTimelineCacheKeysForTests,
+  __clearPersistedTimelineSnapshotsForTests,
   __resetTimelineCacheForTests,
   __setTimelineCacheForTests,
   ingestTimelineEventForCache,
@@ -90,6 +91,7 @@ function makeTimelineEvent(overrides: Partial<TimelineEvent> & { eventId: string
 describe('Cross-server & cross-relay WS target isolation', () => {
   beforeEach(() => {
     __resetTimelineCacheForTests();
+    __clearPersistedTimelineSnapshotsForTests();
     sendSessionViaHttpMock.mockReset();
     sendSessionViaHttpMock.mockResolvedValue(undefined);
   });
@@ -97,6 +99,7 @@ describe('Cross-server & cross-relay WS target isolation', () => {
   afterEach(() => {
     cleanup();
     __resetTimelineCacheForTests();
+    __clearPersistedTimelineSnapshotsForTests();
   });
 
   it('doesWsMatchTarget enforces serverId and normalized externalRelayOrigin while staying mock-compatible', () => {

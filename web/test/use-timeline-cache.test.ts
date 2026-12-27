@@ -251,13 +251,14 @@ describe('useTimeline window-isolated cache bounds', () => {
     localStorage.setItem(`rcc_timeline_snapshot:${cacheKey}`, JSON.stringify(peerScoped));
     sessionStorage.setItem(`rcc_timeline_snapshot:${sessionName}`, JSON.stringify(ownRaw));
 
-    function Probe() {
-      const timeline = useTimeline(sessionName, null, 'srv');
+    function Probe({ serverId }: { serverId: string | null }) {
+      const timeline = useTimeline(sessionName, null, serverId);
       return h('div', { 'data-testid': 'window-local-raw-seed' },
         timeline.events.map((event) => String(event.payload.text ?? '')).join('|'));
     }
 
-    render(h(Probe));
+    const view = render(h(Probe, { serverId: null }));
+    view.rerender(h(Probe, { serverId: 'srv' }));
     expect(screen.getByTestId('window-local-raw-seed').textContent).toBe('own raw cache');
   });
 
@@ -1077,8 +1078,13 @@ describe('useTimeline window-isolated cache bounds', () => {
     const ws = { connected: true, onMessage: (fn: typeof handler) => { handler = fn; return () => { handler = undefined; }; },
       sendTimelineHistoryRequest: () => 'identity-history' } as unknown as WsClient;
     let seen: TimelineEvent[] = [];
-    function Probe() { seen = useTimeline(sessionName, ws, 'srv').events; return null; }
-    render(h(Probe));
+    function Probe({ serverId }: { serverId: string | null }) { seen = useTimeline(sessionName, ws, serverId).events; return null; }
+    if (segment === 'scoped') {
+      render(h(Probe, { serverId: 'srv' }));
+    } else {
+      const view = render(h(Probe, { serverId: null }));
+      view.rerender(h(Probe, { serverId: 'srv' }));
+    }
     await waitFor(() => expect(reads).toHaveBeenCalledWith(heldKey, { limit: 300 }));
     if (order === 'live-first') act(() => handler?.({ type: TIMELINE_MESSAGES.EVENT, event: primary } as ServerMessage));
     await act(async () => { release([old]); await flushMicrotasks(); });
@@ -1191,8 +1197,8 @@ describe('useTimeline window-isolated cache bounds', () => {
       });
     const migrateSpy = vi.spyOn(TimelineDB.prototype, 'migrateRawToScoped').mockResolvedValue();
 
-    function Probe() {
-      const { events } = useTimeline(sessionName, null, serverId);
+    function Probe({ sid }: { sid: string | null }) {
+      const { events } = useTimeline(sessionName, null, sid);
       return h(
         'div',
         { 'data-testid': 'probe-drift' },
@@ -1200,7 +1206,8 @@ describe('useTimeline window-isolated cache bounds', () => {
       );
     }
 
-    render(h(Probe));
+    const view = render(h(Probe, { sid: null }));
+    view.rerender(h(Probe, { sid: serverId }));
 
     await waitFor(() => {
       expect(screen.getByTestId('probe-drift').textContent).toBe('orphaned history from bare-key write');
@@ -1241,8 +1248,8 @@ describe('useTimeline window-isolated cache bounds', () => {
     });
     const migrateSpy = vi.spyOn(TimelineDB.prototype, 'migrateRawToScoped').mockResolvedValue();
 
-    function Probe() {
-      const { events } = useTimeline(sessionName, null, serverId);
+    function Probe({ sid }: { sid: string | null }) {
+      const { events } = useTimeline(sessionName, null, sid);
       return h(
         'div',
         { 'data-testid': 'probe-split' },
@@ -1250,7 +1257,8 @@ describe('useTimeline window-isolated cache bounds', () => {
       );
     }
 
-    render(h(Probe));
+    const view = render(h(Probe, { sid: null }));
+    view.rerender(h(Probe, { sid: serverId }));
 
     // ts-sorted: bare(ts1) then scoped(ts2). The phase-2 merge is async.
     await waitFor(() => {
@@ -1313,19 +1321,20 @@ describe('useTimeline window-isolated cache bounds', () => {
     const connectedWs = { connected: true, onMessage: () => () => {}, sendTimelineHistoryRequest: vi.fn() } as unknown as WsClient;
 
     let seen: TimelineEvent[] = [];
-    function Probe({ ws }: { ws: WsClient }) {
-      seen = useTimeline(sessionName, ws, serverId, { isActiveSession: true }).events;
+    function Probe({ ws, sid }: { ws: WsClient; sid: string | null }) {
+      seen = useTimeline(sessionName, ws, sid, { isActiveSession: true }).events;
       return h('div', { 'data-testid': 'probe-ws-flip' }, seen.map((e) => e.type).join(','));
     }
 
-    const { rerender } = render(h(Probe, { ws: disconnectedWs }));
+    const { rerender } = render(h(Probe, { ws: disconnectedWs, sid: null }));
+    rerender(h(Probe, { ws: disconnectedWs, sid: serverId }));
     // Wait until load() #1 has read rawKey and is suspended on getLastSeqAndEpoch(scopedKey)
     await waitFor(() => expect(scopedCursorCalls).toBe(1));
     // Cancelled read #1 MUST NOT have fired migrateRawToScoped inside readLocalTimelineMerged!
     expect(migrateSpy).not.toHaveBeenCalled();
 
     // Flip wsConnected false -> true: cleanup marks load() #1 cancelled and kicks off load() #2
-    rerender(h(Probe, { ws: connectedWs }));
+    rerender(h(Probe, { ws: connectedWs, sid: serverId }));
     await waitFor(() => expect(screen.getByTestId('probe-ws-flip').textContent).toBe('user.message'));
 
     // Release load() #1's suspended promise -> remains a no-op because load() #1 was cancelled
@@ -1381,14 +1390,15 @@ describe('useTimeline window-isolated cache bounds', () => {
     });
 
     const seenCacheSteps: string[] = [];
-    function Probe() {
-      const { events, historyStatus } = useTimeline(sessionName, null, serverId, { isActiveSession: true });
+    function Probe({ sid }: { sid: string | null }) {
+      const { events, historyStatus } = useTimeline(sessionName, null, sid, { isActiveSession: true });
       const cacheStep = historyStatus?.steps.cache ?? '';
       if (cacheStep && seenCacheSteps.at(-1) !== cacheStep) seenCacheSteps.push(cacheStep);
       return h('div', { 'data-testid': 'probe-concurrent-mig' }, events.map((e) => String(e.payload.text ?? '')).join('|'));
     }
 
-    render(h(Probe));
+    const view = render(h(Probe, { sid: null }));
+    view.rerender(h(Probe, { sid: serverId }));
     await waitFor(() => {
       expect(screen.getByTestId('probe-concurrent-mig').textContent).toBe('migrated concurrently during read');
     });
@@ -1433,8 +1443,8 @@ describe('useTimeline window-isolated cache bounds', () => {
       return [...byEventId.values()].filter((e) => e.sessionId === key).sort((a, b) => a.ts - b.ts);
     });
 
-    function Probe() {
-      const { events } = useTimeline(sessionName, null, serverId);
+    function Probe({ sid }: { sid: string | null }) {
+      const { events } = useTimeline(sessionName, null, sid);
       return h(
         'div',
         { 'data-testid': 'probe-split-concurrent' },
@@ -1442,7 +1452,8 @@ describe('useTimeline window-isolated cache bounds', () => {
       );
     }
 
-    render(h(Probe));
+    const view = render(h(Probe, { sid: null }));
+    view.rerender(h(Probe, { sid: serverId }));
     await waitFor(() => {
       expect(screen.getByTestId('probe-split-concurrent').textContent).toBe('bare segment|scoped segment');
     });
@@ -1463,12 +1474,13 @@ describe('useTimeline window-isolated cache bounds', () => {
     // Scoped key has nothing.
     localStorage.removeItem(`rcc_timeline_snapshot:${serverId}:${sessionName}`);
 
-    function Probe() {
-      const { events: seen } = useTimeline(sessionName, null, serverId);
+    function Probe({ sid }: { sid: string | null }) {
+      const { events: seen } = useTimeline(sessionName, null, sid);
       return h('div', { 'data-testid': 'ls-drift-probe' }, String(seen.length));
     }
 
-    render(h(Probe));
+    const view = render(h(Probe, { sid: null }));
+    view.rerender(h(Probe, { sid: serverId }));
 
     expect(screen.getByTestId('ls-drift-probe').textContent).toBe('3');
     // The fallback also migrates the snapshot to the scoped key.
@@ -1524,11 +1536,12 @@ describe('useTimeline window-isolated cache bounds', () => {
     expect(() => localStorage.setItem('rcc_timeline_snapshot:__probe__', 'x')).toThrow();
     expect(spies.length).toBeGreaterThan(0);
 
-    function Probe() {
-      const { events: seen } = useTimeline(sessionName, null, serverId, { isActiveSession: false });
+    function Probe({ sid }: { sid: string | null }) {
+      const { events: seen } = useTimeline(sessionName, null, sid, { isActiveSession: false });
       return h('div', { 'data-testid': 'ls-denied-probe' }, String(seen.length));
     }
-    render(h(Probe));
+    const view = render(h(Probe, { sid: null }));
+    view.rerender(h(Probe, { sid: serverId }));
 
     // The user still sees their history on this open...
     expect(screen.getByTestId('ls-denied-probe').textContent).toBe('3');

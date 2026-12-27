@@ -2,7 +2,7 @@ import { isIncognitoSession } from '@shared/session-incognito-types.js';
 /**
  * IndexedDB persistence for timeline events.
  * Database: imcodes-timeline
- * Object store: events (keyPath: eventId)
+ * Object store: events (keyPath: [sessionId, eventId])
  * Indexes: [sessionId, epoch, seq], [sessionId, ts]
  *
  * Graceful degradation: falls back to memory-only mode on IndexedDB errors.
@@ -89,7 +89,7 @@ export function runIdbTx<T>(
 }
 
 const DB_NAME = 'imcodes-timeline';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const STORE_NAME = 'events';
 /**
  * Last-value signals live in their own store, keyed by `[sessionId, type]`.
@@ -156,7 +156,7 @@ const COMPACT_MIN_ESTIMATED_USAGE_BYTES = 200 * 1024 * 1024;
 const COMPACT_MAX_TOTAL_ROWS = 15_000;
 const COMPACT_MAX_SNAPSHOT_BYTES = 32 * 1024 * 1024;
 const COMPACT_STAGING_DB_NAME = `${DB_NAME}-compact-staging`;
-const COMPACT_STAGING_DB_VERSION = 1;
+const COMPACT_STAGING_DB_VERSION = 2;
 const COMPACT_STAGING_META_STORE = 'meta';
 const COMPACT_STAGING_META_KEY = 'state';
 const COMPACT_LOCK_NAME = 'imcodes-timeline-compact';
@@ -247,8 +247,24 @@ function createStagingDb(): Promise<IDBDatabase | null> {
     const timer = setTimeout(() => resolve(null), IDB_OPEN_TIMEOUT_MS);
     req.onupgradeneeded = () => {
       const db = req.result;
+      const upgradeTx = req.transaction;
       if (!db.objectStoreNames.contains(STORE_NAME)) {
-        db.createObjectStore(STORE_NAME, { keyPath: 'eventId' });
+        db.createObjectStore(STORE_NAME, { keyPath: ['sessionId', 'eventId'] });
+      } else if (upgradeTx) {
+        const existingStore = upgradeTx.objectStore(STORE_NAME);
+        if (!Array.isArray(existingStore.keyPath)) {
+          const getAllReq = existingStore.getAll();
+          getAllReq.onsuccess = () => {
+            const rows = Array.isArray(getAllReq.result) ? getAllReq.result as TimelineEvent[] : [];
+            db.deleteObjectStore(STORE_NAME);
+            const nextStore = db.createObjectStore(STORE_NAME, { keyPath: ['sessionId', 'eventId'] });
+            for (const row of rows) {
+              if (row && typeof row.sessionId === 'string' && typeof row.eventId === 'string') {
+                nextStore.put(row);
+              }
+            }
+          };
+        }
       }
       if (!db.objectStoreNames.contains(SIGNAL_STORE_NAME)) {
         db.createObjectStore(SIGNAL_STORE_NAME, { keyPath: ['sessionId', 'type'] });
@@ -380,6 +396,7 @@ export class TimelineDB {
   private db: IDBDatabase | null = null;
   private openPromise: Promise<IDBDatabase | null> | null = null;
   private compactPromise: Promise<TimelineCompactResult> | null = null;
+  private cleanupPromise: Promise<void> | null = null;
   private memoryFallback = new Map<string, TimelineEvent[]>();
   private _memoryOnly = false;
   private lastOpenFailureAt = 0;
@@ -467,6 +484,9 @@ export class TimelineDB {
   }
 
   private async ensureOpen(): Promise<IDBDatabase | null> {
+    if (this.cleanupPromise) {
+      await this.cleanupPromise.catch(() => {});
+    }
     if (!this.compactPromise && this.db) return this.db;
     if (this.compactPromise) {
       await this.compactPromise.catch(() => {});
@@ -577,10 +597,32 @@ export class TimelineDB {
       req.onupgradeneeded = () => {
         touchOpenTimer?.();
         const db = req.result;
+        const upgradeTx = req.transaction;
         if (!db.objectStoreNames.contains(STORE_NAME)) {
-          const store = db.createObjectStore(STORE_NAME, { keyPath: 'eventId' });
+          const store = db.createObjectStore(STORE_NAME, { keyPath: ['sessionId', 'eventId'] });
           store.createIndex('session_epoch_seq', ['sessionId', 'epoch', 'seq'], { unique: false });
           store.createIndex('session_ts', ['sessionId', 'ts'], { unique: false });
+        } else if (upgradeTx) {
+          // v3: migrate legacy single-column keyPath `'eventId'` to composite
+          // `['sessionId', 'eventId']` so distinct scopes can never overwrite or
+          // move each other's rows on eventId collision.
+          const existingStore = upgradeTx.objectStore(STORE_NAME);
+          if (!Array.isArray(existingStore.keyPath)) {
+            const getAllReq = existingStore.getAll();
+            getAllReq.onsuccess = () => {
+              touchOpenTimer?.();
+              const rows = Array.isArray(getAllReq.result) ? getAllReq.result as TimelineEvent[] : [];
+              db.deleteObjectStore(STORE_NAME);
+              const nextStore = db.createObjectStore(STORE_NAME, { keyPath: ['sessionId', 'eventId'] });
+              nextStore.createIndex('session_epoch_seq', ['sessionId', 'epoch', 'seq'], { unique: false });
+              nextStore.createIndex('session_ts', ['sessionId', 'ts'], { unique: false });
+              for (const row of rows) {
+                if (row && typeof row.sessionId === 'string' && typeof row.eventId === 'string') {
+                  nextStore.put(row);
+                }
+              }
+            };
+          }
         }
         // v2. Additive only: no existing row is read, rewritten or deleted, so
         // the upgrade is O(1) rather than a full-store migration on a phone.
@@ -931,26 +973,14 @@ export class TimelineDB {
 
   /**
    * Rewrite the given events' storage scope from a bare/raw `sessionId` key to
-   * the serverId-scoped key, in a single readwrite transaction. No delete.
+   * the serverId-scoped key, in a single readwrite transaction.
    *
-   * CRITICAL: the object store's primary key is `eventId` ALONE (not composite
-   * with sessionId), so a raw row and a scoped row CANNOT coexist for the same
-   * `eventId` — they are the same physical row. The previous implementation
-   * ("put(restamped) then delete(eventId)") therefore DELETED the row it had
-   * just rewritten, destroying local history (run 016f9b5b-c8f A1/RV1). This is
-   * a pure in-place `sessionId` rewrite: for each event we `get` the current
-   * row, pick the more-complete payload, and `put` it back with
-   * `sessionId=scopedKey` (forced explicitly — NOT relying on a merge
-   * tie-break, so scoping can't silently revert).
-   *
-   * Why this exists: `useTimeline` scopes the IDB key by serverId
-   * (`${serverId}:${sessionId}`). When the app first paints with
-   * `selectedServerId === null`, WS events persist under the bare `sessionId`;
-   * once serverId resolves, scoped reads miss those bare rows. This consolidates
-   * them under the scoped key. Best-effort; on failure the rows remain readable
-   * under the raw key (the read path dual-reads both).
-   *
-   * See `.imc/discussions/e9dbc48c-dda.md` PR-4 and `016f9b5b-c8f` for the audit.
+   * With the v3 composite keyPath `['sessionId', 'eventId']`, the raw row and
+   * the scoped row are distinct physical rows. For each event we read any
+   * current scoped and raw rows, merge to pick the most-complete copy, `put`
+   * the result under `scopedKey` (forced explicitly), and delete the raw row
+   * inside `putReq.onsuccess` in the same readwrite transaction so no data can
+   * be lost on abort or failure.
    */
   async migrateRawToScoped(
     rawSessionId: string,
@@ -965,8 +995,20 @@ export class TimelineDB {
         try {
           await this.withSourceDbSharedLock(async (db) => {
             if (!db) {
-              // Memory-only: re-stamp the in-memory copies under the scoped key.
-              for (const event of rawEvents) this.memPut({ ...event, sessionId: scopedKey });
+              // Memory-only: move the in-memory copies under the scoped key.
+              const rawList = this.memoryFallback.get(rawSessionId);
+              const migratedIds = new Set<string>();
+              for (const event of rawEvents) {
+                const liveRaw = rawList?.find((e) => e.eventId === event.eventId);
+                const candidate = liveRaw ? preferTimelineEvent(event, liveRaw) : event;
+                this.memPut({ ...candidate, sessionId: scopedKey });
+                migratedIds.add(event.eventId);
+              }
+              if (rawList) {
+                const remaining = rawList.filter((e) => !migratedIds.has(e.eventId));
+                if (remaining.length > 0) this.memoryFallback.set(rawSessionId, remaining);
+                else this.memoryFallback.delete(rawSessionId);
+              }
               return;
             }
             try {
@@ -974,15 +1016,28 @@ export class TimelineDB {
                 const tx = db.transaction(STORE_NAME, 'readwrite');
                 const store = tx.objectStore(STORE_NAME);
                 for (const event of rawEvents) {
-                  const getReq = store.get(event.eventId);
-                  getReq.onsuccess = () => {
+                  const getScopedReq = store.get([scopedKey, event.eventId]);
+                  getScopedReq.onsuccess = () => {
                     touch();
-                    const existing = getReq.result as TimelineEvent | undefined;
-                    const preferred = existing ? preferTimelineEvent(existing, event) : event;
-                    const putReq = store.put({ ...preferred, sessionId: scopedKey });
-                    putReq.onsuccess = () => touch();
+                    const existingScoped = getScopedReq.result as TimelineEvent | undefined;
+                    const getRawReq = store.get([rawSessionId, event.eventId]);
+                    getRawReq.onsuccess = () => {
+                      touch();
+                      const existingRaw = getRawReq.result as TimelineEvent | undefined;
+                      const candidate = existingRaw ? preferTimelineEvent(event, existingRaw) : event;
+                      const preferred = existingScoped ? preferTimelineEvent(existingScoped, candidate) : candidate;
+                      const putReq = store.put({ ...preferred, sessionId: scopedKey });
+                      putReq.onsuccess = () => {
+                        touch();
+                        const delReq = store.delete([rawSessionId, event.eventId]);
+                        delReq.onsuccess = () => touch();
+                        delReq.onerror = () => reject(delReq.error);
+                      };
+                      putReq.onerror = () => reject(putReq.error);
+                    };
+                    getRawReq.onerror = () => reject(getRawReq.error);
                   };
-                  getReq.onerror = () => reject(getReq.error);
+                  getScopedReq.onerror = () => reject(getScopedReq.error);
                 }
                 tx.oncomplete = () => resolve();
                 tx.onerror = () => reject(tx.error);
@@ -1163,7 +1218,7 @@ export class TimelineDB {
         await txPutSignals(db, [...newestByType.values()]);
 
         await txWrite(db, STORE_NAME, (store, touch) => {
-          deleteWithHeartbeat(store, batch.map((event) => event.eventId), touch);
+          deleteWithHeartbeat(store, batch.map((event) => [event.sessionId, event.eventId]), touch);
         });
 
         return {
@@ -1653,6 +1708,57 @@ export class TimelineDB {
     }
   }
 
+  /**
+   * Purge all in-memory and IndexedDB timeline data across account switch or
+   * full sign-out. Clears live stores before deleting the database so rows are
+   * wiped immediately even if another handle momentarily blocks deleteDatabase.
+   */
+  async clearAllForAccountCleanup(): Promise<void> {
+    const prev = this.cleanupPromise ?? Promise.resolve();
+    const run = prev
+      .catch(() => {})
+      .then(async () => {
+        this.openGen += 1;
+        this.memoryFallback.clear();
+        this.pendingMigrations.clear();
+        this.migrationGenerations.clear();
+        const existingDb = this.db;
+        this.db = null;
+        this.openPromise = null;
+        this._memoryOnly = false;
+        this.lastOpenFailureAt = 0;
+
+        if (typeof indexedDB === 'undefined') return;
+        if (existingDb) {
+          const storeNames = [STORE_NAME, SIGNAL_STORE_NAME].filter((name) => (
+            existingDb.objectStoreNames.contains(name)
+          ));
+          if (storeNames.length > 0) {
+            await runIdbTx<void>((resolve, reject, touch) => {
+              const tx = existingDb.transaction(storeNames, 'readwrite');
+              for (const name of storeNames) {
+                tx.objectStore(name).clear();
+              }
+              touch();
+              tx.oncomplete = () => resolve();
+              tx.onerror = () => reject(tx.error);
+              tx.onabort = () => reject(tx.error);
+              return tx;
+            }, 'idb_account_clear_timeout').catch(() => {});
+          }
+          try { existingDb.close(); } catch { /* ignore */ }
+        }
+        await deleteIndexedDb(COMPACT_STAGING_DB_NAME).catch(() => false);
+        await deleteIndexedDb(DB_NAME).catch(() => false);
+      });
+    this.cleanupPromise = run;
+    try {
+      await run;
+    } finally {
+      if (this.cleanupPromise === run) this.cleanupPromise = null;
+    }
+  }
+
   close(): void {
     this.db?.close();
     this.db = null;
@@ -1775,7 +1881,7 @@ function txPutEventsPreservingCompleteness(
     const tx = db.transaction(STORE_NAME, 'readwrite');
     const store = tx.objectStore(STORE_NAME);
     for (const event of events) {
-      const getReq = store.get(event.eventId);
+      const getReq = store.get([event.sessionId, event.eventId]);
       getReq.onsuccess = () => {
         touch();
         const existing = getReq.result as TimelineEvent | undefined;

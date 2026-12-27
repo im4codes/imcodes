@@ -1557,7 +1557,9 @@ function flushAndEvictCacheKeyResources(cacheKey: string): void {
       const cached = eventsCache.get(cacheKey);
       const existing = cached !== undefined
         ? cached
-        : (isCacheKeyIncognito(cacheKey) ? [] : loadPersistedTimelineSnapshotWithFallback(cacheKey, undefined));
+        : (isCacheKeyIncognito(cacheKey)
+          ? []
+          : loadPersistedTimelineSnapshotWithFallback(cacheKey, incoming[0]?.sessionId, false));
       const merged = mergeTimelineEventsForWindow(existing, incoming, retainedTimelineMergeLimit(existing));
       if (merged !== existing && !isCacheKeyIncognito(cacheKey)) {
         const tail = getPersistableTimelineTail(merged);
@@ -1735,7 +1737,9 @@ function scopeRelayServerId(
   const raw = typeof externalRelayOrigin === 'string' ? externalRelayOrigin.trim() : '';
   if (!raw) return serverId;
   const normalized = normalizeRelayOrigin(raw);
-  if (!normalized) return serverId;
+  if (!normalized) {
+    return serverId ? `relay-invalid:${raw}\0${serverId}` : `relay-invalid:${raw}`;
+  }
   return serverId ? `relay:${normalized}\0${serverId}` : `relay:${normalized}`;
 }
 
@@ -2026,7 +2030,9 @@ export function registerNormalTimelineSession(
 export function syncIncognitoTimelineSessions(
   serverId: string | null | undefined,
   sessions: ReadonlyArray<{ name: string; incognito?: boolean; sessionInstanceId?: string; runtimeEpoch?: string | number }>,
+  externalRelayOrigin?: string | null,
 ): void {
+  const scopedServerId = scopeRelayServerId(serverId, externalRelayOrigin);
   const seenIncognitoKeys = new Set<string>();
   for (const session of sessions) {
     if (!session || typeof session.name !== 'string') continue;
@@ -2035,26 +2041,31 @@ export function syncIncognitoTimelineSessions(
       runtimeEpoch: session.runtimeEpoch,
     };
     if (isIncognitoSession(session)) {
-      seenIncognitoKeys.add(scopeCacheKey(serverId, session.name));
-      registerIncognitoTimelineSession(serverId, session.name, meta);
+      seenIncognitoKeys.add(scopeCacheKey(scopedServerId, session.name));
+      registerIncognitoTimelineSession(scopedServerId, session.name, meta);
     } else {
-      registerNormalTimelineSession(serverId, session.name, meta);
+      registerNormalTimelineSession(scopedServerId, session.name, meta);
     }
   }
-  const prefix = serverId ? `${serverId}:` : '';
+  const prefix = scopedServerId ? `${scopedServerId}:` : '';
   for (const [key, state] of incognitoCacheState.entries()) {
     if (state.mode !== 'incognito') continue;
-    if (serverId ? !key.startsWith(prefix) : key.includes(':')) continue;
+    if (scopedServerId ? !key.startsWith(prefix) : key.includes(':')) continue;
     // session_list only contains main sessions; do not evict live incognito sub-sessions.
     if (key.slice(prefix.length).startsWith('deck_sub_')) continue;
     if (!seenIncognitoKeys.has(key)) forgetIncognitoTimelineKey(key);
   }
 }
 
-export function forgetIncognitoTimelineSessions(serverId: string | null | undefined, sessionId?: string): void {
-  const prefix = serverId ? `${serverId}:` : '';
+export function forgetIncognitoTimelineSessions(
+  serverId: string | null | undefined,
+  sessionId?: string,
+  externalRelayOrigin?: string | null,
+): void {
+  const scopedServerId = scopeRelayServerId(serverId, externalRelayOrigin);
+  const prefix = scopedServerId ? `${scopedServerId}:` : '';
   for (const [key, state] of incognitoCacheState.entries()) {
-    if (sessionId ? key !== scopeCacheKey(serverId, sessionId) : !key.startsWith(prefix)) continue;
+    if (sessionId ? key !== scopeCacheKey(scopedServerId, sessionId) : !key.startsWith(prefix)) continue;
     if (state.mode === 'incognito') {
       forgetIncognitoTimelineKey(key);
     } else {
@@ -2122,7 +2133,8 @@ function loadTimelineSnapshotFromStorage(
  */
 function loadPersistedTimelineSnapshotWithFallback(
   cacheKey: string,
-  rawSessionId: string | undefined,
+  ownerSessionId: string | undefined,
+  allowBareFallback = false,
 ): TimelineEvent[] {
   // Search one storage tier at a time. This ordering is load-bearing: the
   // current window may have written under the raw session key before serverId
@@ -2133,16 +2145,16 @@ function loadPersistedTimelineSnapshotWithFallback(
   try { storages.push(sessionStorage); } catch { /* unavailable */ }
   try { storages.push(localStorage); } catch { /* unavailable */ }
   for (const storage of storages) {
-    const scoped = loadTimelineSnapshotFromStorage(storage, cacheKey, cacheKey, rawSessionId);
+    const scoped = loadTimelineSnapshotFromStorage(storage, cacheKey, cacheKey, ownerSessionId);
     if (scoped.length > 0) return scoped;
-    if (!rawSessionId || rawSessionId === cacheKey || isCacheKeyBlockedFromBarePromotion(rawSessionId) || isCacheKeyBlockedFromBarePromotion(cacheKey)) continue;
-    const raw = loadTimelineSnapshotFromStorage(storage, rawSessionId, cacheKey, rawSessionId);
-    if (raw.length === 0 || isCacheKeyBlockedFromBarePromotion(rawSessionId, raw) || isCacheKeyBlockedFromBarePromotion(cacheKey, raw)) continue;
+    if (!allowBareFallback || !ownerSessionId || ownerSessionId === cacheKey || isCacheKeyBlockedFromBarePromotion(ownerSessionId) || isCacheKeyBlockedFromBarePromotion(cacheKey)) continue;
+    const raw = loadTimelineSnapshotFromStorage(storage, ownerSessionId, cacheKey, ownerSessionId);
+    if (raw.length === 0 || isCacheKeyBlockedFromBarePromotion(ownerSessionId, raw) || isCacheKeyBlockedFromBarePromotion(cacheKey, raw)) continue;
     // Best-effort same-tier migration. Only remove the source after the target
     // write succeeds; quota/private-mode failure keeps the sole readable copy.
     try {
       storage.setItem(getTimelineSnapshotStorageKey(cacheKey), JSON.stringify(raw));
-      storage.removeItem(getTimelineSnapshotStorageKey(rawSessionId));
+      storage.removeItem(getTimelineSnapshotStorageKey(ownerSessionId));
     } catch { /* raw remains readable */ }
     return raw;
   }
@@ -2159,13 +2171,14 @@ function promoteBareCacheEntryToScoped(cacheKey: string, rawSessionId: string, e
 
 function loadSynchronousTimelineSeed(
   cacheKey: string,
-  rawSessionIdForFallback?: string,
+  ownerSessionId?: string,
+  allowBareFallback = false,
 ): TimelineEvent[] {
   const memCached = getCachedEvents(cacheKey);
   if (memCached && memCached.length > 0) {
     if (memCached.some(isGuaranteedVisibleTimelineEvent)) return memCached;
     if (!isCacheKeyIncognito(cacheKey)) {
-      const snap = loadPersistedTimelineSnapshotWithFallback(cacheKey, rawSessionIdForFallback);
+      const snap = loadPersistedTimelineSnapshotWithFallback(cacheKey, ownerSessionId, allowBareFallback);
       if (snap.some(isGuaranteedVisibleTimelineEvent)) {
         return mergeTimelineEventsForWindow(snap, memCached, getMaxWindowCachedEvents());
       }
@@ -2173,7 +2186,7 @@ function loadSynchronousTimelineSeed(
     return memCached;
   }
   if (isCacheKeyIncognito(cacheKey)) return [];
-  return loadPersistedTimelineSnapshotWithFallback(cacheKey, rawSessionIdForFallback);
+  return loadPersistedTimelineSnapshotWithFallback(cacheKey, ownerSessionId, allowBareFallback);
 }
 
 function getPersistableTimelineTail(
@@ -3103,8 +3116,9 @@ async function readLocalTimelineExact(
 async function readLocalTimelineMerged(
   db: TimelineDB,
   cacheKey: string,
-  rawSessionId: string | undefined,
+  ownerSessionId: string | undefined,
   limit: number,
+  allowBareFallback = false,
 ): Promise<{
   stored: TimelineEvent[];
   cursor: { epoch: number; seq: number } | null;
@@ -3113,9 +3127,10 @@ async function readLocalTimelineMerged(
   scopedReadMigrationGen: number;
 }> {
   const scopedReadMigrationGen = db.getMigrationGeneration?.(cacheKey) ?? 0;
-  let stored = restoreTimelineSessionOwner(await db.getRecentEvents(cacheKey, { limit }), cacheKey, rawSessionId);
+  let stored = restoreTimelineSessionOwner(await db.getRecentEvents(cacheKey, { limit }), cacheKey, ownerSessionId);
   let rawAlreadyRead = false;
   let rawToMigrate: TimelineEvent[] = [];
+  const rawSessionId = allowBareFallback && ownerSessionId && ownerSessionId !== cacheKey ? ownerSessionId : undefined;
   if (stored.length === 0 && rawSessionId) {
     rawAlreadyRead = true;
     await db.awaitPendingMigration?.(cacheKey);
@@ -3382,38 +3397,41 @@ export async function prewarmTimelineSeedsFromHttp(
 export function hasSynchronousTimelineSeed(
   serverId: string | null | undefined,
   sessionId: string | null | undefined,
+  externalRelayOrigin?: string | null,
 ): boolean {
   if (!sessionId) return false;
-  const cacheKey = scopeCacheKey(serverId, sessionId);
+  const cacheKey = scopeCacheKey(scopeRelayServerId(serverId, externalRelayOrigin), sessionId);
   const memCached = getCachedEvents(cacheKey);
   if (memCached && memCached.some(isGuaranteedVisibleTimelineEvent)) return true;
   if (isCacheKeyBlockedFromBarePromotion(cacheKey)) return false;
-  return loadPersistedTimelineSnapshotWithFallback(cacheKey, undefined).some(isGuaranteedVisibleTimelineEvent);
+  return loadPersistedTimelineSnapshotWithFallback(cacheKey, sessionId, false).some(isGuaranteedVisibleTimelineEvent);
 }
 
 export function shouldPrehydrateBeforeServerSwitch(
   serverId: string | null | undefined,
   sessionId: string | null | undefined,
+  externalRelayOrigin?: string | null,
 ): boolean {
   if (!serverId || !sessionId) return false;
-  const cacheKey = scopeCacheKey(serverId, sessionId);
+  const cacheKey = scopeCacheKey(scopeRelayServerId(serverId, externalRelayOrigin), sessionId);
   if (isCacheKeyBlockedFromBarePromotion(cacheKey)) return false;
   if (sharedDb.memoryOnly) return false;
   if (prewarmSettledEmptyKeys.has(cacheKey)) return false;
-  return !hasSynchronousTimelineSeed(serverId, sessionId);
+  return !hasSynchronousTimelineSeed(serverId, sessionId, externalRelayOrigin);
 }
 
 export async function ensureTimelineSeededBeforeSwitch(
   serverId: string | null | undefined,
   sessionId: string | null | undefined,
-  options?: { timeoutMs?: number },
+  options?: { timeoutMs?: number; externalRelayOrigin?: string | null },
 ): Promise<boolean> {
   if (!serverId || !sessionId) return false;
-  if (hasSynchronousTimelineSeed(serverId, sessionId)) return true;
-  if (!shouldPrehydrateBeforeServerSwitch(serverId, sessionId)) return false;
+  const externalRelayOrigin = options?.externalRelayOrigin;
+  if (hasSynchronousTimelineSeed(serverId, sessionId, externalRelayOrigin)) return true;
+  if (!shouldPrehydrateBeforeServerSwitch(serverId, sessionId, externalRelayOrigin)) return false;
   // Let healthy IDB reads finish within TimelineDB's own real open/transaction
   // bounds rather than cutting off prematurely on a 1.2s soft deadline.
-  const hydrate = prewarmTimelineCacheFromDb([{ serverId, sessionId }], { limit: 1 }).then((count) => count > 0);
+  const hydrate = prewarmTimelineCacheFromDb([{ serverId, sessionId, externalRelayOrigin }], { limit: 1 }).then((count) => count > 0);
   if (options?.timeoutMs === undefined) {
     return await hydrate;
   }
@@ -3436,8 +3454,10 @@ export function __resetTimelineCacheForTests(): void {
   prewarmGeneration += 1;
   timelineCacheEpoch += 1;
   prewarmInFlightByKey.clear();
+  seedPrewarmInFlightByKey.clear();
   prewarmSettledEmptyKeys.clear();
   loadedRangesByCacheKey.clear();
+  __resetLocalHistoryPruneStateForTests();
   signalWriteBatcher.cancel();
   cancelPendingTimelineCacheIngests();
   flushPendingTimelineSnapshotWrites();
@@ -3490,6 +3510,7 @@ export function __clearPersistedTimelineSnapshotsForTests(): void {
 registerTimelineAccountCleanup(() => {
   __resetTimelineCacheForTests();
   __clearPersistedTimelineSnapshotsForTests();
+  void sharedDb.clearAllForAccountCleanup();
 });
 
 function isHistoryCursorEligibleEvent(ev: TimelineEvent): boolean {
@@ -4339,8 +4360,9 @@ export function useTimeline(
   // daemon WS) are still surfaced by the bootstrap effect.
   const [events, setEvents] = useState<TimelineEvent[]>(() => {
     if (!cacheKey) return markTimelineHistoryReset([]);
-    const rawSessionIdForFallback = !externalRelayOrigin && !isIncognito && sessionId && sessionId !== cacheKey ? sessionId : undefined;
-    const seed = loadSynchronousTimelineSeed(cacheKey, rawSessionIdForFallback);
+    // Never fall back to a bare sessionId snapshot on initial mount when serverId is already scoped;
+    // bare-key promotion is only allowed for a single mounted hook transitioning bare -> scoped.
+    const seed = loadSynchronousTimelineSeed(cacheKey, sessionId ?? undefined, false);
     if (seed.length === 0) return markTimelineHistoryReset([]);
     const memCached = getCachedEvents(cacheKey);
     if (memCached && memCached === seed) {
@@ -4830,6 +4852,14 @@ export function useTimeline(
     }
   }, []);
 
+  const allowBarePromotionForKeyRef = useRef<string | null>(null);
+  const getAllowedBareFallbackSessionId = useCallback((targetKey: string | null | undefined): string | undefined => {
+    if (!targetKey || externalRelayOrigin || isIncognito || !sessionId || sessionId === targetKey) {
+      return undefined;
+    }
+    return allowBarePromotionForKeyRef.current === targetKey ? sessionId : undefined;
+  }, [externalRelayOrigin, isIncognito, sessionId]);
+
   const synchronousSeedTriggerRef = useRef<{ cacheKey: string | null; active: boolean }>({
     cacheKey: cacheKey ?? null,
     active: isActiveSession || isVisible,
@@ -4858,14 +4888,17 @@ export function useTimeline(
       return;
     }
 
-    const resolvedFromBareTransition = !isIncognito
+    const resolvedFromBareTransition = !externalRelayOrigin
+      && !isIncognito
       && cacheKeyChanged
       && previous.cacheKey === sessionId
       && cacheKey !== sessionId
       && !isCacheKeyBlockedFromBarePromotion(sessionId)
       && !isCacheKeyBlockedFromBarePromotion(cacheKey);
-    const rawSessionIdForFallback = !externalRelayOrigin && !isIncognito && sessionId !== cacheKey ? sessionId : undefined;
-    const seed = loadSynchronousTimelineSeed(cacheKey, rawSessionIdForFallback);
+    if (cacheKeyChanged) {
+      allowBarePromotionForKeyRef.current = resolvedFromBareTransition ? cacheKey : null;
+    }
+    const seed = loadSynchronousTimelineSeed(cacheKey, sessionId, resolvedFromBareTransition);
     localRestoredKeyRef.current = cacheKey;
     localRestoredIdsRef.current = new Set(seed.map((event) => event.eventId));
     if (seed.length > 0 && seed.some(isGuaranteedVisibleTimelineEvent)) {
@@ -5132,14 +5165,18 @@ export function useTimeline(
     // tail snapshot for first paint; IndexedDB remains the fuller local source.
     // Use the fallback variant so cacheKey-scope shifts (early-mount
     // serverId resolution) still surface the prior snapshot.
-    const rawSessionIdForFallback = !externalRelayOrigin && sessionId && sessionId !== cacheKey ? sessionId : undefined;
+    const rawSessionIdForFallback = getAllowedBareFallbackSessionId(cacheKey);
     // Keep the snapshot exactly as written (including a latest streaming text
     // saved during pagehide). Do NOT write this snapshot to the
     // GLOBAL eventsCache: a tail snapshot is low-completeness, and writing it
     // would let path1's `memCached.length>0` short-circuit skip the fuller IDB
     // read on a later effect re-run (run 016f9b5b-c8f M3/B3). It is only this
     // hook's first-paint seed; the global cache is written by IDB/daemon/HTTP.
-    const localSnapshot = loadPersistedTimelineSnapshotWithFallback(cacheKey!, rawSessionIdForFallback);
+    const localSnapshot = loadPersistedTimelineSnapshotWithFallback(
+      cacheKey!,
+      sessionId ?? undefined,
+      Boolean(rawSessionIdForFallback),
+    );
     if (localSnapshot.length > 0) {
       updateHistoryStep('cache', 'done', 'bootstrap', recordLocalRestore(localSnapshot));
       setEvents((prev) => (prev === localSnapshot ? prev : localSnapshot));
@@ -5219,10 +5256,10 @@ export function useTimeline(
       // when serverId resolved mid-session), status-aware so a read FAILURE is
       // never mistaken for "no history". `ensureOpen` is awaited inside the
       // read methods. See run 016f9b5b-c8f (split-key + fail-safe).
-      const rawSessionIdForFallback = !externalRelayOrigin && sessionId && sessionId !== cacheKey ? sessionId : undefined;
+      const rawSessionIdForFallback = getAllowedBareFallbackSessionId(cacheKey);
       const hydrateCursorGen = protocolCursorGenRef.current;
       const localRead = readLocalTimelineMerged(
-        db, cacheKey!, rawSessionIdForFallback, MAX_MEMORY_EVENTS,
+        db, cacheKey!, sessionId ?? undefined, MAX_MEMORY_EVENTS, Boolean(rawSessionIdForFallback),
       );
       let deadlineTimer: ReturnType<typeof setTimeout> | null = null;
       const first = await Promise.race([
@@ -5277,7 +5314,7 @@ export function useTimeline(
           await sharedDb.resetAndReopen();
           if (cancelled) return;
           const retry = await readLocalTimelineMerged(
-            db, cacheKey!, rawSessionIdForFallback, MAX_MEMORY_EVENTS,
+            db, cacheKey!, sessionId ?? undefined, MAX_MEMORY_EVENTS, Boolean(rawSessionIdForFallback),
           );
           if (cancelled) return;
           stored = retry.stored;
@@ -6637,6 +6674,13 @@ export function useTimeline(
     if (normalizedEventId && eventsRef.current.some((event) => event.eventId === normalizedEventId)) return true;
     const requestedKey = cacheKeyRef.current;
     if (!requestedKey) return false;
+    const requestedCacheEpoch = timelineCacheEpoch;
+    const requestedScopeGen = scopeGenerationRef.current;
+    const isContextRequestCurrent = () => (
+      cacheKeyRef.current === requestedKey
+      && timelineCacheEpoch === requestedCacheEpoch
+      && scopeGenerationRef.current === requestedScopeGen
+    );
 
     try {
       const explicitAccountUserId = wsRef.current?.getExplicitAccountUserId?.();
@@ -6651,7 +6695,7 @@ export function useTimeline(
         timeoutMs: 12_000,
         ...accountScopeOpts,
       });
-      if (cacheKeyRef.current !== requestedKey || !beforeResult) return false;
+      if (!isContextRequestCurrent() || !beforeResult) return false;
       const preceding = beforeResult.events.filter(isTimelineHistoryEvent);
 
       // The history API returns the newest N events in a range.
@@ -6671,7 +6715,7 @@ export function useTimeline(
             timeoutMs: 12_000,
             ...accountScopeOpts,
           });
-          if (cacheKeyRef.current !== requestedKey || !afterResult) break;
+          if (!isContextRequestCurrent() || !afterResult) break;
           const inWindow = afterResult.events.filter(isTimelineHistoryEvent);
           if (afterResult.hasMore) {
             overflowingUpperSpanMs = spanMs;
@@ -6699,7 +6743,7 @@ export function useTimeline(
             );
           }
         }
-        if (cacheKeyRef.current !== requestedKey) return false;
+        if (!isContextRequestCurrent()) return false;
         const anchorIndex = preceding.findIndex((event) => event.eventId === normalizedEventId);
         if (anchorIndex < 0) return false;
         context = [
@@ -6755,7 +6799,7 @@ export function useTimeline(
               timeoutMs: 12_000,
               ...accountScopeOpts,
             });
-            if (cacheKeyRef.current !== requestedKey || !afterResult) return false;
+            if (!isContextRequestCurrent() || !afterResult) return false;
             if (options?.shouldCommit && !options.shouldCommit()) return false;
             const inWindow = afterResult.events
               .filter(isTimelineHistoryEvent)
@@ -6822,7 +6866,7 @@ export function useTimeline(
           }
         }
 
-        if (cacheKeyRef.current !== requestedKey) return false;
+        if (!isContextRequestCurrent()) return false;
         if (!foundQualifiedReply || hitBudgetCap) return false;
 
         const seenIds = new Set<string>();
@@ -6834,6 +6878,7 @@ export function useTimeline(
         }
         if (context.length === 0) return false;
       }
+      if (!isContextRequestCurrent()) return false;
       if (options?.shouldCommit && !options.shouldCommit()) return false;
       // A normal expanded timeline retains the newest MAX_HISTORY_EVENTS. An
       // old pin can sit before every one of those rows, so a normal bounded
@@ -8052,8 +8097,8 @@ export function useTimeline(
     if (sharedDb.memoryOnly) {
       try { await sharedDb.resetAndReopen(); } catch { /* ignore — read below falls back to memory */ }
     }
-    const rawSessionId = sessionId && sessionId !== key ? sessionId : undefined;
-    const localSnapshot = loadPersistedTimelineSnapshotWithFallback(key, rawSessionId);
+    const rawSessionId = getAllowedBareFallbackSessionId(key);
+    const localSnapshot = loadPersistedTimelineSnapshotWithFallback(key, sessionId ?? undefined, Boolean(rawSessionId));
     if (localSnapshot.length > 0) {
       const existing = getSharedTimelineBase(key, eventsRef.current, MAX_MEMORY_EVENTS);
       const restored = mergeTimelineEventsForWindow(existing, localSnapshot, retainedTimelineMergeLimit(existing));
@@ -8070,7 +8115,7 @@ export function useTimeline(
         });
       }
     }
-    const { stored, cursor, rawAlreadyRead, rawToMigrate, scopedReadMigrationGen } = await readLocalTimelineMerged(sharedDb, key, rawSessionId, MAX_MEMORY_EVENTS);
+    const { stored, cursor, rawAlreadyRead, rawToMigrate, scopedReadMigrationGen } = await readLocalTimelineMerged(sharedDb, key, sessionId ?? undefined, MAX_MEMORY_EVENTS, Boolean(rawSessionId));
     if (cacheKeyRef.current !== key) return;
     const verifiedStored = filterVerifiedEventsForCursor(key, stored);
     const effectiveCursor = verifiedStored.length === 0
@@ -8104,7 +8149,7 @@ export function useTimeline(
       // Phase 2 split-key heal (same as bootstrap) — merge the bare segment.
       if (rawSessionId && !rawAlreadyRead) mergeRawSegmentLater(sharedDb, rawSessionId, key, scopedReadMigrationGen);
     }
-  }, [sessionId, mergeRawSegmentLater]);
+  }, [sessionId, getAllowedBareFallbackSessionId, mergeRawSegmentLater]);
 
   // Ref mirror so the activation listeners (whose deps are intentionally pinned
   // to `[disableHistory, sessionId]` to avoid re-attach races) can invoke the
@@ -8964,9 +9009,19 @@ export function useTimeline(
             // Gate by isActiveSession so non-focused SubSessionCards don't keep
             // retrying forever when their backing session has no events yet.
             historyRetryRef.current++;
+            const retryKey = cacheKeyRef.current;
+            const retryCacheEpoch = timelineCacheEpoch;
+            const retryScopeGen = scopeGenerationRef.current;
             setTimeout(() => {
-              // Re-check the flag at fire time — the user may have switched
-              // away in the 1-2s delay window.
+              // Re-check the flag and scope fences at fire time — the user may have
+              // switched sessions/servers/accounts in the 1-2s delay window.
+              if (
+                cacheKeyRef.current !== retryKey
+                || timelineCacheEpoch !== retryCacheEpoch
+                || scopeGenerationRef.current !== retryScopeGen
+              ) {
+                return;
+              }
               if (!isActiveSessionRef.current && !shouldBootstrapVisibleHistoryRef.current) return;
               if (ws?.connected && sessionId) sendForwardHistoryRequest('bootstrap', buildForwardHistoryArgs(MAX_MEMORY_EVENTS));
             }, 1000 * historyRetryRef.current);

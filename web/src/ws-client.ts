@@ -843,6 +843,12 @@ export class WsClient {
     }
   }
 
+  private isExternalRelaySocket(): boolean {
+    if (this.invalidExternalRelayOrigin) return true;
+    const primaryOrigin = normalizeRelayOrigin(getApiBaseUrl());
+    return Boolean(this.externalRelayOrigin && (!primaryOrigin || this.externalRelayOrigin !== primaryOrigin));
+  }
+
   getExternalRelayOrigin(): string | null {
     return this.externalRelayOrigin;
   }
@@ -854,6 +860,9 @@ export class WsClient {
   getAccountUserId(): string | null {
     if (this.explicitAccountUserId !== undefined) {
       return this.explicitAccountUserId;
+    }
+    if (this.isExternalRelaySocket() || this.shareTarget !== null) {
+      return this.accountUserId ?? null;
     }
     return this.accountUserId ?? getServerAccountUserId(this.serverId);
   }
@@ -1782,11 +1791,11 @@ export class WsClient {
     return true;
   }
 
-  sendMachineTerminalResize(terminalId: string, cols: number, rows: number): void {
+  sendMachineTerminalResize(terminalId: string, cols: number, rows: number, force = false): void {
     if (!this._connected) return;
     const clamped = clampMachineTerminalDims(cols, rows);
     const key = `${clamped.cols}x${clamped.rows}`;
-    if (this.lastSentMachineResize.get(terminalId) === key) return;
+    if (!force && this.lastSentMachineResize.get(terminalId) === key) return;
     this.lastSentMachineResize.set(terminalId, key);
     this.send({
       type: MACHINE_TERMINAL_MSG.RESIZE,
@@ -1885,15 +1894,27 @@ export class WsClient {
 
   async cloneSessionGroup(payload: Omit<SessionGroupCloneRequest, 'type'>): Promise<void> {
     if (payload.serverId && payload.sourceMainSessionName) {
-      await apiFetch(`/api/server/${encodeURIComponent(payload.serverId)}/sessions/${encodeURIComponent(payload.sourceMainSessionName)}/group-clone`, {
-        method: 'POST',
-        body: JSON.stringify({
-          idempotencyKey: payload.idempotencyKey,
-          ...(payload.targetProjectName !== undefined ? { targetProjectName: payload.targetProjectName } : {}),
-          ...(payload.cwdOverride !== undefined ? { cwdOverride: payload.cwdOverride } : {}),
-          ...(payload.gitRemoteUrl !== undefined ? { gitRemoteUrl: payload.gitRemoteUrl } : {}),
-        }),
+      if (this.invalidExternalRelayOrigin) {
+        throw new Error('invalid_external_relay_origin');
+      }
+      const path = `/api/server/${encodeURIComponent(payload.serverId)}/sessions/${encodeURIComponent(payload.sourceMainSessionName)}/group-clone`;
+      const body = JSON.stringify({
+        idempotencyKey: payload.idempotencyKey,
+        ...(payload.targetProjectName !== undefined ? { targetProjectName: payload.targetProjectName } : {}),
+        ...(payload.cwdOverride !== undefined ? { cwdOverride: payload.cwdOverride } : {}),
+        ...(payload.gitRemoteUrl !== undefined ? { gitRemoteUrl: payload.gitRemoteUrl } : {}),
       });
+      const accountUserId = this.getExplicitAccountUserId();
+      const opts = {
+        method: 'POST',
+        body,
+        ...(accountUserId !== undefined ? { accountUserId } : {}),
+      };
+      if (this.isExternalRelaySocket() && this.externalRelayOrigin) {
+        await relayApiFetch(this.externalRelayOrigin, path, opts);
+      } else {
+        await apiFetch(path, opts);
+      }
       return;
     }
     this.send({ type: SESSION_GROUP_CLONE_MSG.START, ...payload });
@@ -2895,10 +2916,7 @@ export class WsClient {
       return;
     }
 
-    const primaryOrigin = normalizeRelayOrigin(getApiBaseUrl());
-    const isExternalRelay = Boolean(
-      this.externalRelayOrigin && (!primaryOrigin || this.externalRelayOrigin !== primaryOrigin),
-    );
+    const isExternalRelay = this.isExternalRelaySocket();
     const effectiveBaseUrl = isExternalRelay ? this.externalRelayOrigin! : this.baseUrl;
     const wsUrl = effectiveBaseUrl
       .replace(/^http/, 'ws')
@@ -3708,6 +3726,9 @@ export class WsClient {
 
   private dispatch(msg: ServerMessage): void {
     if (msg.type === USER_PREF_CHANGED_WS_TYPE) {
+      if (this.isExternalRelaySocket() || this.shareTarget !== null) {
+        return;
+      }
       const socketAccountUserId = this.getAccountUserId();
       applyRemoteUserPrefChanged(msg.key, msg.value, {
         revision: typeof msg.revision === 'number' ? msg.revision : undefined,
@@ -3757,7 +3778,7 @@ export class WsClient {
       if (reqId && (msg.type === MACHINE_TERMINAL_MSG.OPENED || msg.type === MACHINE_TERMINAL_MSG.ERROR)) {
         this.machineTerminalRequestToId.delete(reqId);
       }
-      if (msg.type === MACHINE_TERMINAL_MSG.EXIT && targetTerminalId) {
+      if ((msg.type === MACHINE_TERMINAL_MSG.EXIT || msg.type === MACHINE_TERMINAL_MSG.OPENED) && targetTerminalId) {
         this.lastSentMachineResize.delete(targetTerminalId);
       }
       const targetedMt = targetTerminalId ? this.machineTerminalHandlers.get(targetTerminalId) : undefined;
