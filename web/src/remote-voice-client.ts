@@ -1252,6 +1252,8 @@ export interface ActiveRemoteVoiceSessionHandle {
   stop: (abort?: boolean) => Promise<void>;
   /** Stop local mic / native capture immediately while preserving buffered PCM for drain/fallback. */
   stopCapture?: () => Promise<void>;
+  /** Consume any buffered pre-fallback PCM queued on this session before transitioning to local fallback. */
+  consumeFallbackPcm?: () => Int16Array | undefined;
   /** Resolves as soon as local microphone / native capture hardware is released (before remote WS drain finishes). */
   micReleased?: Promise<void>;
 }
@@ -3302,6 +3304,7 @@ export async function startRemoteVoiceSession(
 
   const handle: ActiveRemoteVoiceSessionHandle = {
     micReleased: micReleasedPromise,
+    consumeFallbackPcm,
     stopCapture: async () => {
       stoppedByCaller = true;
       await stopCaptureBeforeDrain();

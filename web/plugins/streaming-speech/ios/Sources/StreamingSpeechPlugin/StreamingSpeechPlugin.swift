@@ -14,8 +14,65 @@ enum StreamingSpeechSystemPcmHelper {
     static let recognitionTimeoutSeconds: TimeInterval = 12.0
 
     static func resolveLocale(from rawLanguage: String?) -> Locale {
+        let supported = Set(SFSpeechRecognizer.supportedLocales().map(\.identifier))
+        return resolveLocale(from: rawLanguage, supportedIdentifiers: supported)
+    }
+
+    static func resolveLocale(from rawLanguage: String?, supportedIdentifiers: Set<String>) -> Locale {
         let trimmed = rawLanguage?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return trimmed.isEmpty ? .current : Locale(identifier: trimmed)
+        if !trimmed.isEmpty {
+            if let matched = matchSupportedLocaleIdentifier(for: trimmed, supportedIdentifiers: supportedIdentifiers) {
+                return Locale(identifier: matched)
+            }
+            return Locale(identifier: trimmed)
+        }
+        let currentId = Locale.current.identifier
+        if let matched = matchSupportedLocaleIdentifier(for: currentId, supportedIdentifiers: supportedIdentifiers) {
+            return Locale(identifier: matched)
+        }
+        return .current
+    }
+
+    static func matchSupportedLocaleIdentifier(for rawTag: String, supportedIdentifiers: Set<String>) -> String? {
+        let normalized = rawTag.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "_", with: "-")
+        guard !normalized.isEmpty, !supportedIdentifiers.isEmpty else { return nil }
+
+        func findExact(_ identifier: String) -> String? {
+            let targetLower = identifier.replacingOccurrences(of: "_", with: "-").lowercased()
+            return supportedIdentifiers.first {
+                $0.replacingOccurrences(of: "_", with: "-").lowercased() == targetLower
+            }
+        }
+
+        if let exact = findExact(normalized) {
+            return exact
+        }
+
+        let lower = normalized.lowercased()
+        if lower == "zh-hans" || lower.hasPrefix("zh-hans-") {
+            for candidate in ["zh-CN", "zh-SG"] {
+                if let matched = findExact(candidate) { return matched }
+            }
+        } else if lower == "zh-hant" || lower.hasPrefix("zh-hant-") {
+            for candidate in ["zh-TW", "zh-HK", "zh-MO"] {
+                if let matched = findExact(candidate) { return matched }
+            }
+        }
+
+        let baseLang = lower.split(separator: "-", maxSplits: 1).first.map(String.init) ?? lower
+        if baseLang == "zh" {
+            for candidate in ["zh-CN", "zh-TW", "zh-HK"] {
+                if let matched = findExact(candidate) { return matched }
+            }
+        }
+        let prefix = baseLang + "-"
+        return supportedIdentifiers
+            .sorted()
+            .first {
+                let idLower = $0.replacingOccurrences(of: "_", with: "-").lowercased()
+                return idLower == baseLang || idLower.hasPrefix(prefix)
+            }
     }
 
     static func makeFloatPcmBuffer(
@@ -4196,7 +4253,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
             return
         }
         let request = SFSpeechAudioBufferRecognitionRequest()
-        request.shouldReportPartialResults = false
+        request.shouldReportPartialResults = true
         if #available(iOS 16.0, *) {
             request.addsPunctuation = true
         }

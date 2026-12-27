@@ -361,6 +361,7 @@ const VOICE_HOLD_SLIDE_MAX_PX = 84;
 const VOICE_HOLD_START_TIMEOUT_MS = 10_000;
 const VOICE_HOLD_FAILED_DRAIN_TIMEOUT_MS = 2500;
 const VOICE_HOLD_SEND_DRAIN_TIMEOUT_MS = 30_000;
+const VOICE_HOLD_FALLBACK_FINALIZE_DRAIN_MS = 20_000; // Local PCM finalize headroom when remote HTTP ASR falls back near stop-drain end.
 const VOICE_HOLD_ORPHANED_DRAIN_MS = 28_000; // Allow the remote HTTP ASR final tail before a re-tap intervenes.
 const VOICE_HOLD_DROP_ANIMATION_MS = 300;
 export const VOICE_HOLD_COMPOSER_CLEARANCE_GAP_PX = 16;
@@ -4360,6 +4361,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       setActiveVoiceService(info);
       if (info && (voiceHoldActiveRef.current || voiceHoldTxRef.current !== null)) {
         setVoiceHoldService(info);
+        if (info.isFallback && voiceHoldTxRef.current?.phase === 'draining') {
+          voiceHoldTxRef.current.extendDrainForFallback?.();
+        }
       }
     });
   }, []);
@@ -4555,6 +4559,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     drainStartedAt: number | null;
     interruptDrain: (() => void) | null;
     shrinkDrainToFailed: (() => void) | null;
+    extendDrainForFallback: (() => void) | null;
+    fallbackDrainExtended: boolean;
   } | null>(null);
   const composerDraftScopeRef = useRef<string | null>(null);
   const voiceHoldLiveAudioRef = useRef(false);
@@ -12507,6 +12513,22 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               const remaining = Math.max(0, VOICE_HOLD_FAILED_DRAIN_TIMEOUT_MS - elapsed);
               drainTimer = setTimeout(() => resolve('timeout'), remaining);
             };
+            tx.extendDrainForFallback = () => {
+              if (tx.fallbackDrainExtended || tx.settled || voiceHoldTxRef.current !== tx) return;
+              const elapsed = tx.drainStartedAt != null ? Date.now() - tx.drainStartedAt : 0;
+              const remaining = Math.max(0, VOICE_HOLD_SEND_DRAIN_TIMEOUT_MS - elapsed);
+              if (remaining >= VOICE_HOLD_FALLBACK_FINALIZE_DRAIN_MS) return;
+              tx.fallbackDrainExtended = true;
+              if (startWatchdogTimer !== null) {
+                clearTimeout(startWatchdogTimer);
+                startWatchdogTimer = null;
+              }
+              if (drainTimer !== null) {
+                clearTimeout(drainTimer);
+                drainTimer = null;
+              }
+              drainTimer = setTimeout(() => resolve('timeout'), VOICE_HOLD_FALLBACK_FINALIZE_DRAIN_MS);
+            };
             drainTimer = setTimeout(
               () => resolve('timeout'),
               outcome === 'failed' ? VOICE_HOLD_FAILED_DRAIN_TIMEOUT_MS : VOICE_HOLD_SEND_DRAIN_TIMEOUT_MS,
@@ -12545,6 +12567,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         }
         tx.interruptDrain = null;
         tx.shrinkDrainToFailed = null;
+        tx.extendDrainForFallback = null;
         if (tx.settled || voiceHoldTxRef.current !== tx || result === 'interrupted') return;
         if (result === 'timeout') {
           const hasPendingNewPointer = voiceHoldPointerRef.current !== null;
@@ -12667,6 +12690,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       } finally {
         tx.interruptDrain = null;
         tx.shrinkDrainToFailed = null;
+        tx.extendDrainForFallback = null;
         if (startWatchdogTimer !== null) {
           clearTimeout(startWatchdogTimer);
           startWatchdogTimer = null;
@@ -12801,6 +12825,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       drainStartedAt: null as number | null,
       interruptDrain: null as (() => void) | null,
       shrinkDrainToFailed: null as (() => void) | null,
+      extendDrainForFallback: null as (() => void) | null,
+      fallbackDrainExtended: false,
     };
     voiceHoldTxRef.current = tx;
     voiceHoldActiveRef.current = true;

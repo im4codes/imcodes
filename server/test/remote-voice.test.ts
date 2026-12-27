@@ -4180,4 +4180,173 @@ describe('joinRemoteVoiceTranscriptSegments & HTTP ASR segmented streaming', () 
       hub.stop();
     }
   });
+
+  it('fast-fails HTTP ASR on deterministic zero-text errors, 2 consecutive transient errors, 3 post-text errors (preserving text), and Opus 401 while keeping single transient retry alive', async () => {
+    const mkWs = (sent: Array<Record<string, unknown>>) => ({
+      readyState: WebSocket.OPEN,
+      send: (d: string) => sent.push(JSON.parse(d)),
+      on: () => {},
+      close: () => {},
+    }) as unknown as WebSocket;
+
+    // 1. Deterministic 401 with zero text fails immediately on 1st partial
+    {
+      let calls = 0;
+      const hub = new RemoteVoiceHub({
+        idleTimeoutMs: 5_000,
+        httpAsrTimeoutMs: 2_000,
+        httpAsrInitialStrideMs: 200,
+        httpAsrStrideMs: 200,
+        fetchFn: vi.fn(async () => {
+          calls += 1;
+          return new Response('unauthorized', { status: 401 });
+        }) as unknown as typeof fetch,
+      });
+      hub.setServerAsrServices([
+        { id: 'asr_401', name: 'A401', baseUrl: 'https://asr.internal/v1', apiKey: 'bad', model: 'whisper-1', enabled: true, source: 'admin' },
+      ], false);
+      const sent: Array<Record<string, unknown>> = [];
+      const ws = mkWs(sent);
+      hub.handleConnection(ws, 'u-401');
+      const proto = hub as unknown as { handleRawMessage: (ws: WebSocket, u: string, raw: string) => Promise<void> };
+      await proto.handleRawMessage(ws, 'u-401', JSON.stringify({
+        type: 'voice.session.start', sessionId: 's-401', targetDeviceId: 'asr_401', sampleRate: REMOTE_VOICE_SAMPLE_RATE,
+      }));
+      await proto.handleRawMessage(ws, 'u-401', JSON.stringify({
+        type: 'voice.session.audio', sessionId: 's-401', pcmBase64: makeAudiblePcm(3_200).toString('base64'),
+      }));
+      await waitFor(() => sent.some((f) => f.type === 'voice.session.error'));
+      expect(calls).toBe(1);
+      expect(sent.find((f) => f.type === 'voice.session.error')?.code).toBe(REMOTE_VOICE_ERROR_CODES.UPSTREAM_ERROR);
+      expect(hub.getActiveSessionCount()).toBe(0);
+      hub.stop();
+    }
+
+    // 2. Transient 500/network_error with zero text survives 1st failure, fast-fails on 2nd consecutive failure
+    {
+      let calls = 0;
+      const hub = new RemoteVoiceHub({
+        idleTimeoutMs: 5_000,
+        httpAsrTimeoutMs: 2_000,
+        httpAsrInitialStrideMs: 200,
+        httpAsrStrideMs: 200,
+        fetchFn: vi.fn(async () => {
+          calls += 1;
+          if (calls === 1) return new Response('err', { status: 500 });
+          throw new Error('ECONNRESET');
+        }) as unknown as typeof fetch,
+      });
+      hub.setServerAsrServices([
+        { id: 'asr_500x2', name: 'A500', baseUrl: 'https://asr.internal/v1', apiKey: '', model: 'whisper-1', enabled: true, source: 'admin' },
+      ], false);
+      const sent: Array<Record<string, unknown>> = [];
+      const ws = mkWs(sent);
+      hub.handleConnection(ws, 'u-500x2');
+      const proto = hub as unknown as { handleRawMessage: (ws: WebSocket, u: string, raw: string) => Promise<void> };
+      await proto.handleRawMessage(ws, 'u-500x2', JSON.stringify({
+        type: 'voice.session.start', sessionId: 's-500x2', targetDeviceId: 'asr_500x2', sampleRate: REMOTE_VOICE_SAMPLE_RATE,
+      }));
+      await proto.handleRawMessage(ws, 'u-500x2', JSON.stringify({
+        type: 'voice.session.audio', sessionId: 's-500x2', pcmBase64: makeAudiblePcm(3_200).toString('base64'),
+      }));
+      await waitFor(() => calls === 1);
+      await new Promise((r) => setTimeout(r, 20));
+      expect(sent.some((f) => f.type === 'voice.session.error')).toBe(false);
+      await proto.handleRawMessage(ws, 'u-500x2', JSON.stringify({
+        type: 'voice.session.audio', sessionId: 's-500x2', pcmBase64: makeAudiblePcm(3_200).toString('base64'),
+      }));
+      await waitFor(() => sent.some((f) => f.type === 'voice.session.error'));
+      expect(calls).toBe(2);
+      expect(sent.find((f) => f.type === 'voice.session.error')?.code).toBe(REMOTE_VOICE_ERROR_CODES.UPSTREAM_ERROR);
+      hub.stop();
+    }
+
+    // 3. After text was emitted, 3 consecutive 502 failures emit error WITHOUT losing prior partial text
+    {
+      let calls = 0;
+      const hub = new RemoteVoiceHub({
+        idleTimeoutMs: 5_000,
+        httpAsrTimeoutMs: 2_000,
+        httpAsrInitialStrideMs: 200,
+        httpAsrStrideMs: 200,
+        fetchFn: vi.fn(async () => {
+          calls += 1;
+          if (calls === 1) {
+            return new Response(JSON.stringify({ text: '前面已说的话' }), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            });
+          }
+          return new Response('bad gateway', { status: 502 });
+        }) as unknown as typeof fetch,
+      });
+      hub.setServerAsrServices([
+        { id: 'asr_502x3', name: 'A502', baseUrl: 'https://asr.internal/v1', apiKey: '', model: 'whisper-1', enabled: true, source: 'admin' },
+      ], false);
+      const sent: Array<Record<string, unknown>> = [];
+      const ws = mkWs(sent);
+      hub.handleConnection(ws, 'u-502x3');
+      const proto = hub as unknown as { handleRawMessage: (ws: WebSocket, u: string, raw: string) => Promise<void> };
+      await proto.handleRawMessage(ws, 'u-502x3', JSON.stringify({
+        type: 'voice.session.start', sessionId: 's-502x3', targetDeviceId: 'asr_502x3', sampleRate: REMOTE_VOICE_SAMPLE_RATE,
+      }));
+      await proto.handleRawMessage(ws, 'u-502x3', JSON.stringify({
+        type: 'voice.session.audio', sessionId: 's-502x3', pcmBase64: makeAudiblePcm(3_200).toString('base64'),
+      }));
+      await waitFor(() => sent.some((f) => f.type === 'voice.session.result' && f.text === '前面已说的话'));
+      for (let i = 0; i < 3; i += 1) {
+        await proto.handleRawMessage(ws, 'u-502x3', JSON.stringify({
+          type: 'voice.session.audio', sessionId: 's-502x3', pcmBase64: makeAudiblePcm(3_200).toString('base64'),
+        }));
+        await waitFor(() => calls === i + 2);
+      }
+      await waitFor(() => sent.some((f) => f.type === 'voice.session.error'));
+      expect(sent).toContainEqual({ type: 'voice.session.result', sessionId: 's-502x3', text: '前面已说的话', isFinal: false });
+      expect(sent.find((f) => f.type === 'voice.session.error')?.code).toBe(REMOTE_VOICE_ERROR_CODES.UPSTREAM_ERROR);
+      hub.stop();
+    }
+
+    // 4. Opus path deterministic 401 with zero text also fast-fails on 1st partial
+    {
+      let calls = 0;
+      const hub = new RemoteVoiceHub({
+        idleTimeoutMs: 5_000,
+        httpAsrTimeoutMs: 2_000,
+        httpAsrInitialStrideMs: 200,
+        httpAsrStrideMs: 200,
+        fetchFn: vi.fn(async () => {
+          calls += 1;
+          return new Response('unauthorized', { status: 401 });
+        }) as unknown as typeof fetch,
+      });
+      hub.setServerAsrServices([
+        { id: 'asr_opus401', name: 'O401', baseUrl: 'https://asr.internal/v1', apiKey: 'bad', model: 'whisper-1', enabled: true, source: 'admin' },
+      ], false);
+      const sent: Array<Record<string, unknown>> = [];
+      const ws = mkWs(sent);
+      hub.handleConnection(ws, 'u-opus401');
+      const proto = hub as unknown as { handleRawMessage: (ws: WebSocket, u: string, raw: string) => Promise<void> };
+      await proto.handleRawMessage(ws, 'u-opus401', JSON.stringify({
+        type: 'voice.session.start',
+        sessionId: 's-opus401',
+        targetDeviceId: 'asr_opus401',
+        sampleRate: REMOTE_VOICE_SAMPLE_RATE,
+        supportedCodecs: ['opus'],
+      }));
+      const fakeOpus = Buffer.from([0x01, 0x02, 0x03, 0x04]).toString('base64');
+      for (let i = 0; i < 12; i += 1) {
+        await proto.handleRawMessage(ws, 'u-opus401', JSON.stringify({
+          type: 'voice.session.audio',
+          sessionId: 's-opus401',
+          codec: 'opus',
+          frameDurationMs: 20,
+          opusPacketsBase64: [fakeOpus],
+        }));
+      }
+      await waitFor(() => sent.some((f) => f.type === 'voice.session.error'));
+      expect(calls).toBe(1);
+      expect(sent.find((f) => f.type === 'voice.session.error')?.code).toBe(REMOTE_VOICE_ERROR_CODES.UPSTREAM_ERROR);
+      hub.stop();
+    }
+  });
 });

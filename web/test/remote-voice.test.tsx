@@ -11750,4 +11750,178 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       resetRemoteVoiceClientForTesting();
     }
   });
+
+  it('retries iOS system initial PCM once after live stop (0 Qwen calls, skipped on abort) and enables macOS PC App system PCM finalize only with supportsSystemPcmFinalize', async () => {
+    vi.useFakeTimers();
+    const audio = setupFakeWebAudio({ sampleRate: 16_000 });
+    const transcribePcm = vi.fn(async () => ({ text: 'SHOULD_NOT_CALL_QWEN' }));
+    const platformListeners: Record<string, (ev: any) => void> = {};
+    const prevPlatformAddListener = platformBridge.addListener.getMockImplementation();
+    const prevStreamingAddListener = streamingBridge.addListener.getMockImplementation();
+    const prevTransSys = (streamingBridge as Record<string, unknown>).transcribeSystemPcm;
+    const prevTransPcm = (streamingBridge as Record<string, unknown>).transcribePcm;
+    try {
+      // 1. iOS default 'system': concurrent transcribeSystemPcm fails, post-stop retry succeeds after stop() resolves
+      let stopResolved = false;
+      let retrySawStopResolved = false;
+      const transcribeSystemPcm = vi.fn()
+        .mockRejectedValueOnce(new Error('concurrent recognizer busy'))
+        .mockImplementationOnce(async () => {
+          retrySawStopResolved = stopResolved;
+          return { text: '第二句。' };
+        });
+
+      localStorage.clear();
+      vi.stubGlobal('Capacitor', {
+        getPlatform: () => 'ios',
+        isNativePlatform: () => true,
+        isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+        PluginHeaders: [
+          {
+            name: 'StreamingSpeech',
+            methods: [
+              { name: 'available', rtype: 'promise' },
+              { name: 'checkPermissions', rtype: 'promise' },
+              { name: 'requestPermissions', rtype: 'promise' },
+              { name: 'start', rtype: 'promise' },
+              { name: 'stop', rtype: 'promise' },
+              { name: 'transcribePcm', rtype: 'promise' },
+              { name: 'transcribeSystemPcm', rtype: 'promise' },
+            ],
+          },
+        ],
+      });
+      platformBridge.available.mockResolvedValue({ available: true });
+      platformBridge.checkPermissions.mockResolvedValue({ speechRecognition: 'granted' });
+      platformBridge.requestPermissions.mockResolvedValue({ speechRecognition: 'granted' });
+      platformBridge.start.mockResolvedValue({});
+      platformBridge.stop.mockImplementation(async () => {
+        stopResolved = true;
+        platformListeners.listeningState?.({ status: 'stopped' });
+      });
+      platformBridge.addListener.mockImplementation(async (eventName: string, cb: (ev: any) => void) => {
+        platformListeners[eventName] = cb;
+        return { remove: vi.fn() };
+      });
+      (streamingBridge as Record<string, unknown>).transcribePcm = transcribePcm;
+      (streamingBridge as Record<string, unknown>).transcribeSystemPcm = transcribeSystemPcm;
+
+      FakeWebSocket.instances.length = 0;
+      resetRemoteVoiceClientForTesting({
+        primaryDeviceId: 'pc-1',
+        providers: [{ deviceId: 'pc-1', displayName: 'PC', model: 'm', modelLabel: 'm', ready: true, busy: false, shareScope: 'account', isOwnDevice: true }],
+        fetchedAt: Date.now(),
+      });
+      apiMocks.fetchRemoteVoiceWsTicket.mockResolvedValueOnce({ ticket: 't-ios-retry' });
+      const results: Array<{ text: string; isFinal: boolean }> = [];
+      const startP = VoiceInput.startListening((t, f) => results.push({ text: t, isFinal: f }));
+      await vi.advanceTimersByTimeAsync(10);
+      const ws = FakeWebSocket.instances[0]!;
+      ws.emitOpen();
+      const s = JSON.parse(ws.sent[0]!) as { sessionId: string };
+      ws.emitMessage({ type: 'voice.session.ready', sessionId: s.sessionId });
+      expect(await startP).toBe(true);
+
+      ws.emitMessage({ type: 'voice.session.result', sessionId: s.sessionId, text: '第一句。', isFinal: true });
+      audio.emitSamples(new Float32Array(1_600).fill(0.25));
+      window.dispatchEvent(new Event('offline'));
+      await vi.advanceTimersByTimeAsync(20);
+      expect(transcribeSystemPcm).toHaveBeenCalledTimes(1);
+      platformListeners.listeningState?.({ status: 'started' });
+      platformListeners.partialResults?.({ matches: ['第三句完成'], isFinal: false });
+      await VoiceInput.stopListening({ abort: false });
+      expect(transcribeSystemPcm).toHaveBeenCalledTimes(2);
+      expect(retrySawStopResolved).toBe(true);
+      expect(transcribePcm).not.toHaveBeenCalled();
+      expect(results[results.length - 1]).toEqual({ text: '第一句。第二句。第三句完成', isFinal: true });
+
+      // 2. Explicit abort MUST NOT trigger post-stop transcribeSystemPcm retry
+      transcribeSystemPcm.mockReset().mockRejectedValueOnce(new Error('busy'));
+      stopResolved = false;
+      FakeWebSocket.instances.length = 0;
+      resetRemoteVoiceClientForTesting({
+        primaryDeviceId: 'pc-1',
+        providers: [{ deviceId: 'pc-1', displayName: 'PC', model: 'm', modelLabel: 'm', ready: true, busy: false, shareScope: 'account', isOwnDevice: true }],
+        fetchedAt: Date.now(),
+      });
+      apiMocks.fetchRemoteVoiceWsTicket.mockResolvedValueOnce({ ticket: 't-ios-abort' });
+      const abortStartP = VoiceInput.startListening(vi.fn());
+      await vi.advanceTimersByTimeAsync(10);
+      const wsAbort = FakeWebSocket.instances[0]!;
+      wsAbort.emitOpen();
+      const sAbort = JSON.parse(wsAbort.sent[0]!) as { sessionId: string };
+      wsAbort.emitMessage({ type: 'voice.session.ready', sessionId: sAbort.sessionId });
+      expect(await abortStartP).toBe(true);
+      audio.emitSamples(new Float32Array(1_600).fill(0.25));
+      window.dispatchEvent(new Event('offline'));
+      await vi.advanceTimersByTimeAsync(20);
+      expect(transcribeSystemPcm).toHaveBeenCalledTimes(1);
+      await VoiceInput.stopListening({ abort: true });
+      expect(transcribeSystemPcm).toHaveBeenCalledTimes(1);
+      expect(transcribePcm).not.toHaveBeenCalled();
+
+      // 3. macOS PC App 'system' engine: supportsSystemPcmFinalize=true forwards initialPcmBase64 on live handoff
+      vi.stubGlobal('Capacitor', undefined);
+      const audio2 = setupFakeWebAudio({ sampleRate: 16_000 });
+      {
+        const pcStart = vi.fn(async () => ({ ok: true }));
+        const pcFinalize = vi.fn(async () => ({ ok: true }));
+        const pcStop = vi.fn(async () => {});
+        const pcListeners = new Set<(ev: any) => void>();
+        vi.stubGlobal('__IMCODES_PC_APP__', {
+          platform: 'darwin',
+          isElectron: true,
+          voice: {
+            isNativeSpeechSupported: () => true,
+            getPermissions: vi.fn(async () => ({ mic: 'granted', speech: 'granted', speechAvailable: true })),
+            requestPermissions: vi.fn(async () => ({ mic: 'granted', speech: 'granted', speechAvailable: true })),
+            getSpeechModel: vi.fn(async () => 'system'),
+            getSpeechModelStatus: vi.fn(async () => ({ selectedModel: 'system', activeBackend: 'system', state: 'ready', mlxSupported: false })),
+            supportsPcmFinalize: true,
+            supportsSystemPcmFinalize: true,
+            finalizePcmListening: pcFinalize,
+            startListening: pcStart,
+            stopListening: pcStop,
+            subscribe: (fn: (ev: any) => void) => {
+              pcListeners.add(fn);
+              return () => pcListeners.delete(fn);
+            },
+          },
+        });
+        FakeWebSocket.instances.length = 0;
+        resetRemoteVoiceClientForTesting({
+          primaryDeviceId: 'dev-official',
+          providers: [{ deviceId: 'dev-official', displayName: 'Official', model: 'm', modelLabel: 'm', ready: true, busy: false, shareScope: 'account', isOwnDevice: false }],
+          fetchedAt: Date.now(),
+        });
+        apiMocks.fetchRemoteVoiceWsTicket.mockResolvedValueOnce({ ticket: 't-pc-sys' });
+        const pcResults: Array<{ text: string; isFinal: boolean }> = [];
+        const pcStartP = VoiceInput.startListening((t, f) => pcResults.push({ text: t, isFinal: f }));
+        await vi.advanceTimersByTimeAsync(10);
+        const wsPc = FakeWebSocket.instances[0]!;
+        wsPc.emitOpen();
+        const sPc = JSON.parse(wsPc.sent[0]!) as { sessionId: string };
+        wsPc.emitMessage({ type: 'voice.session.ready', sessionId: sPc.sessionId });
+        expect(await pcStartP).toBe(true);
+        audio2.emitSamples(new Float32Array(1_600).fill(0.25));
+        window.dispatchEvent(new Event('offline'));
+        await vi.advanceTimersByTimeAsync(20);
+        expect(pcStart).toHaveBeenCalledTimes(1);
+        const pcStartArgs = pcStart.mock.calls[0]?.[0] as { initialPcmBase64?: string } | undefined;
+        expect(typeof pcStartArgs?.initialPcmBase64).toBe('string');
+        expect((pcStartArgs?.initialPcmBase64 ?? '').length).toBeGreaterThan(0);
+        await VoiceInput.stopListening({ abort: true });
+      }
+    } finally {
+      if (prevPlatformAddListener) platformBridge.addListener.mockImplementation(prevPlatformAddListener);
+      if (prevStreamingAddListener) streamingBridge.addListener.mockImplementation(prevStreamingAddListener);
+      if (prevTransSys !== undefined) (streamingBridge as Record<string, unknown>).transcribeSystemPcm = prevTransSys;
+      else delete (streamingBridge as Record<string, unknown>).transcribeSystemPcm;
+      if (prevTransPcm !== undefined) (streamingBridge as Record<string, unknown>).transcribePcm = prevTransPcm;
+      else delete (streamingBridge as Record<string, unknown>).transcribePcm;
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+      resetRemoteVoiceClientForTesting();
+    }
+  });
 });

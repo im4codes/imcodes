@@ -115,6 +115,7 @@ if (isHttpContext) {
     startListening: (options?: { locale?: string; initialPcmBase64?: string; finalizeOnly?: boolean; hotwords?: string[] }) =>
       ipcRenderer.invoke(VOICE_CHANNELS.startListening, options ?? {}),
     supportsPcmFinalize: true,
+    supportsSystemPcmFinalize: process.platform === 'darwin',
     finalizePcmListening: (options: { locale?: string; pcmBase64: string; hotwords?: string[] }) =>
       ipcRenderer.invoke(VOICE_CHANNELS.finalizePcmListening, options),
     stopListening: (options?: { abort?: boolean }) =>

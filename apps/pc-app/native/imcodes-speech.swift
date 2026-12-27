@@ -471,7 +471,17 @@ final class SpeechSession {
     return finished
   }
 
-  func run(localeTag: String?, deviceUID: String?) -> Int32 {
+  func run(localeTag: String?, deviceUID: String?, prefillPcmFile: String? = nil) -> Int32 {
+    defer {
+      if let prefillPcmFile, !prefillPcmFile.isEmpty {
+        try? FileManager.default.removeItem(atPath: prefillPcmFile)
+      }
+    }
+    let prefillBuffer = prefillPcmFile.flatMap { path -> AVAudioPCMBuffer? in
+      let data = readBoundedPcm16LeFile(atPath: path, maxBytes: maxPrefillPcmBytes)
+      return makeFloatPcmBuffer(fromPcm16Le: data, maxBytes: maxPrefillPcmBytes)
+    }
+
     let micStatus = requestMicIfNeeded()
     if micStatus != .authorized {
       emitJson([
@@ -536,6 +546,10 @@ final class SpeechSession {
     req.shouldReportPartialResults = true
     if #available(macOS 13.0, *) {
       req.addsPunctuation = true
+    }
+    if let prefillBuffer {
+      fputs("[imcodes-speech] appending prefill PCM frames=\(prefillBuffer.frameLength)\n", stderr)
+      req.append(prefillBuffer)
     }
     request = req
 
@@ -2403,6 +2417,237 @@ func runPasteCommand(args: [String]) -> Int32 {
   return 0
 }
 
+private let pcmTargetSampleRate: Double = 16_000.0
+private let maxPrefillPcmBytes = Int(pcmTargetSampleRate) * 30 * 2 // 30s @ 16kHz Int16LE
+private let maxTranscribePcmBytes = Int(pcmTargetSampleRate) * 60 * 2 // 60s @ 16kHz Int16LE
+private let transcribePcmTimeoutSeconds: TimeInterval = 15.0
+
+private func readBoundedPcm16Le(from handle: FileHandle, maxBytes: Int) -> Data {
+  var buffer = Data()
+  let chunkSize = 64 * 1024
+  while true {
+    let chunk = handle.readData(ofLength: chunkSize)
+    if chunk.isEmpty { break }
+    buffer.append(chunk)
+    if buffer.count > maxBytes {
+      // Keep the most recent tail within maxBytes, preserving 2-byte Int16 sample alignment.
+      let drop = (buffer.count - maxBytes + 1) & ~1
+      if drop > 0 && drop <= buffer.count {
+        buffer.removeFirst(drop)
+      }
+    }
+  }
+  let alignedCount = buffer.count & ~1
+  if alignedCount != buffer.count {
+    return Data(buffer.prefix(alignedCount))
+  }
+  return buffer
+}
+
+private func readBoundedPcm16LeFile(atPath path: String, maxBytes: Int) -> Data {
+  guard let handle = FileHandle(forReadingAtPath: path) else {
+    return Data()
+  }
+  defer { try? handle.close() }
+  if let fileSize = (try? FileManager.default.attributesOfItem(atPath: path)[.size] as? NSNumber)?.uint64Value,
+     fileSize > UInt64(maxBytes) {
+    let seekOffset = fileSize - UInt64(maxBytes)
+    let alignedOffset = seekOffset + (seekOffset % 2)
+    try? handle.seek(toOffset: alignedOffset)
+  }
+  return readBoundedPcm16Le(from: handle, maxBytes: maxBytes)
+}
+
+private func makeFloatPcmBuffer(
+  fromPcm16Le data: Data,
+  maxBytes: Int,
+  sampleRate: Double = pcmTargetSampleRate
+) -> AVAudioPCMBuffer? {
+  let usableBytes = min(data.count, maxBytes) & ~1
+  let frameCount = usableBytes / 2
+  guard frameCount > 0 else { return nil }
+  guard let format = AVAudioFormat(
+    commonFormat: .pcmFormatFloat32,
+    sampleRate: sampleRate,
+    channels: 1,
+    interleaved: false
+  ),
+  let pcmBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frameCount)),
+  let channelData = pcmBuffer.floatChannelData?[0] else {
+    return nil
+  }
+  pcmBuffer.frameLength = AVAudioFrameCount(frameCount)
+  let startOffset = data.count - usableBytes
+  data.withUnsafeBytes { rawBuf in
+    guard let base = rawBuf.baseAddress else { return }
+    let bytes = base.advanced(by: startOffset).assumingMemoryBound(to: UInt8.self)
+    for idx in 0..<frameCount {
+      let lo = UInt16(bytes[idx * 2])
+      let hi = UInt16(bytes[idx * 2 + 1])
+      let sample = Int16(bitPattern: lo | (hi << 8))
+      channelData[idx] = Float(sample) / 32_768.0
+    }
+  }
+  return pcmBuffer
+}
+
+private func runTranscribePcmCommand(args: [String]) -> Int32 {
+  var localeTag: String?
+  var idx = 1
+  while idx < args.count {
+    if args[idx] == "--locale", idx + 1 < args.count {
+      localeTag = args[idx + 1]
+      idx += 2
+    } else {
+      idx += 1
+    }
+  }
+
+  let speechStatus = requestSpeechIfNeeded()
+  if speechStatus != .authorized {
+    emitJson([
+      "type": "error",
+      "code": "permission_denied",
+      "target": "speech",
+      "mic": mapMicStatus(AVCaptureDevice.authorizationStatus(for: .audio)),
+      "speech": mapSpeechStatus(speechStatus),
+    ])
+    return 1
+  }
+
+  guard let recognizer = resolveRecognizer(localeTag: localeTag), recognizer.isAvailable else {
+    emitJson([
+      "type": "error",
+      "code": "speech_unavailable",
+    ])
+    return 1
+  }
+
+  let data = readBoundedPcm16Le(from: FileHandle.standardInput, maxBytes: maxTranscribePcmBytes)
+  guard let pcmBuffer = makeFloatPcmBuffer(fromPcm16Le: data, maxBytes: maxTranscribePcmBytes) else {
+    emitJson(["type": "result", "text": "", "isFinal": true])
+    emitJson(["type": "end"])
+    return 0
+  }
+
+  let req = SFSpeechAudioBufferRecognitionRequest()
+  req.shouldReportPartialResults = true
+  if #available(macOS 13.0, *) {
+    req.addsPunctuation = true
+  }
+
+  final class TranscribeSettleState: @unchecked Sendable {
+    let lock = NSLock()
+    var finished = false
+    var latestText = ""
+    var task: SFSpeechRecognitionTask?
+    var exitCode: Int32 = 0
+  }
+  let state = TranscribeSettleState()
+
+  let finish: (String?, (String, String)?, Int32) -> Void = { finalText, errPair, code in
+    state.lock.lock()
+    if state.finished {
+      state.lock.unlock()
+      return
+    }
+    state.finished = true
+    state.exitCode = code
+    let task = state.task
+    state.task = nil
+    state.lock.unlock()
+
+    task?.cancel()
+    if let errPair {
+      emitJson(["type": "error", "code": errPair.0, "message": errPair.1])
+    } else {
+      emitJson(["type": "result", "text": finalText ?? "", "isFinal": true])
+    }
+    emitJson(["type": "end"])
+  }
+
+  signal(SIGTERM, SIG_IGN)
+  signal(SIGINT, SIG_IGN)
+  let termSrc = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global())
+  termSrc.setEventHandler { finish(nil, ("cancelled", "Cancelled"), 0) }
+  termSrc.resume()
+  let intSrc = DispatchSource.makeSignalSource(signal: SIGINT, queue: .global())
+  intSrc.setEventHandler { finish(nil, ("cancelled", "Cancelled"), 0) }
+  intSrc.resume()
+  defer {
+    termSrc.cancel()
+    intSrc.cancel()
+  }
+
+  let timeoutItem = DispatchWorkItem {
+    state.lock.lock()
+    let partial = state.latestText.trimmingCharacters(in: .whitespacesAndNewlines)
+    state.lock.unlock()
+    if !partial.isEmpty {
+      finish(partial, nil, 0)
+    } else {
+      finish(nil, ("recognition_timeout", "Speech recognition timed out"), 1)
+    }
+  }
+  DispatchQueue.main.asyncAfter(deadline: .now() + transcribePcmTimeoutSeconds, execute: timeoutItem)
+  defer { timeoutItem.cancel() }
+
+  let task = recognizer.recognitionTask(with: req) { result, error in
+    if let result = result {
+      let text = result.bestTranscription.formattedString
+      state.lock.lock()
+      if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        state.latestText = text
+      }
+      state.lock.unlock()
+      if result.isFinal {
+        finish(text, nil, 0)
+        return
+      }
+    }
+    if let error = error {
+      let nsErr = error as NSError
+      state.lock.lock()
+      let partial = state.latestText.trimmingCharacters(in: .whitespacesAndNewlines)
+      state.lock.unlock()
+      let isNoSpeech = nsErr.domain == "kAFAssistantErrorDomain" && nsErr.code == 1110
+      if !partial.isEmpty {
+        finish(partial, nil, 0)
+      } else if isNoSpeech {
+        finish("", nil, 0)
+      } else {
+        finish(nil, ("recognition_failed", error.localizedDescription), 1)
+      }
+    }
+  }
+
+  state.lock.lock()
+  let alreadyDone = state.finished
+  if !alreadyDone {
+    state.task = task
+  }
+  state.lock.unlock()
+  if alreadyDone {
+    task.cancel()
+    return state.exitCode
+  }
+
+  req.append(pcmBuffer)
+  req.endAudio()
+
+  let keepAliveTimer = Timer(timeInterval: 0.1, repeats: true) { _ in }
+  RunLoop.main.add(keepAliveTimer, forMode: .default)
+  defer { keepAliveTimer.invalidate() }
+  while true {
+    state.lock.lock()
+    let done = state.finished
+    let code = state.exitCode
+    state.lock.unlock()
+    if done { return code }
+    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.1))
+  }
+}
+
 private extension Int32 {
   var boolValue: Bool { self != 0 }
 }
@@ -2435,9 +2680,12 @@ case "overlay":
   exit(runOverlayCommand(args: args))
 case "paste":
   exit(runPasteCommand(args: args))
+case "transcribe-pcm":
+  exit(runTranscribePcmCommand(args: args))
 case "listen":
   var localeTag: String?
   var deviceUID: String?
+  var prefillPcmFile: String?
   var idx = 1
   while idx < args.count {
     if args[idx] == "--locale", idx + 1 < args.count {
@@ -2445,6 +2693,9 @@ case "listen":
       idx += 2
     } else if args[idx] == "--device", idx + 1 < args.count {
       deviceUID = args[idx + 1]
+      idx += 2
+    } else if args[idx] == "--prefill-pcm-file", idx + 1 < args.count {
+      prefillPcmFile = args[idx + 1]
       idx += 2
     } else {
       idx += 1
@@ -2459,7 +2710,7 @@ case "listen":
   let intSrc = DispatchSource.makeSignalSource(signal: SIGINT, queue: .global())
   intSrc.setEventHandler { session.stop(abort: true) }
   intSrc.resume()
-  let code = session.run(localeTag: localeTag, deviceUID: deviceUID)
+  let code = session.run(localeTag: localeTag, deviceUID: deviceUID, prefillPcmFile: prefillPcmFile)
   exit(code)
 default:
   emitJson(["type": "error", "code": "unknown_command", "command": cmd])

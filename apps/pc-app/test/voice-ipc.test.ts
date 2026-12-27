@@ -2026,6 +2026,88 @@ describe('PC App voice permissions, Settings deep-link, and Swift helper IPC', (
     await voice.dispose();
   });
 
+  it('supports macOS system transcribe-pcm finalizeOnly and live --prefill-pcm-file with temp cleanup', async () => {
+    const tempDir = mkdtempSync(path.join(os.tmpdir(), 'imcodes-voice-system-pcm-'));
+    const helperBin = path.join(tempDir, 'imcodes-speech');
+    writeFileSync(helperBin, '#!/bin/sh\n');
+    const prefillBuf = Buffer.alloc(16_000 * 2, 0x11);
+    const prefillB64 = prefillBuf.toString('base64');
+
+    const spawned: Array<{ bin: string; args: string[]; proc: ReturnType<typeof createFakeChildProcess> }> = [];
+    const sentEvents: PcAppVoiceEvent[] = [];
+    const askForMediaAccess = vi.fn(async () => true);
+    const mainWc = { id: 1, isDestroyed: () => false };
+    const handlers = new Map<string, (ev: PcAppIpcInvokeEventLike, ...args: unknown[]) => unknown>();
+    const ipcMain: PcAppIpcMainLike = {
+      handle: (ch, fn) => handlers.set(ch, fn),
+      removeHandler: (ch) => handlers.delete(ch),
+    };
+    const voice = createPcAppVoiceController({
+      platform: 'darwin',
+      arch: 'arm64',
+      userDataDir: tempDir,
+      speechHelperPath: helperBin,
+      isMainWebContents: (s) => s === mainWc,
+      getCurrentTrustedOrigin: () => 'https://app.im.codes',
+      getActiveOrigin: () => 'https://app.im.codes',
+      getTrustedOrigins: () => new Set(['https://app.im.codes']),
+      getSenderUrl: () => 'https://app.im.codes/session/1',
+      sendToRenderer: (_ch, payload) => sentEvents.push(payload),
+      getMediaAccessStatus: () => 'granted',
+      askForMediaAccess,
+      runHelperAsync: async () => JSON.stringify({ mic: 'authorized', speech: 'authorized', speechAvailable: true }),
+      spawnHelper: (bin, args) => {
+        const proc = createFakeChildProcess();
+        spawned.push({ bin, args, proc });
+        return proc as unknown as ChildProcess;
+      },
+    });
+    voice.registerIpc(ipcMain);
+    const startHandler = handlers.get(PC_APP_VOICE_CHANNELS.startListening)!;
+    const trustedEv: PcAppIpcInvokeEventLike = {
+      sender: mainWc,
+      senderFrame: { url: 'https://app.im.codes/session/1' },
+    };
+
+    // 1. Live listen with initialPcmBase64 writes temp file, passes --prefill-pcm-file, and cleans up on exit
+    expect(await startHandler(trustedEv, { locale: 'zh-CN', initialPcmBase64: prefillB64 })).toEqual({ ok: true });
+    expect(spawned).toHaveLength(1);
+    const liveCall = spawned[0]!;
+    expect(liveCall.bin).toBe(helperBin);
+    const flagIdx = liveCall.args.indexOf('--prefill-pcm-file');
+    expect(flagIdx).toBeGreaterThan(-1);
+    const prefillPath = liveCall.args[flagIdx + 1]!;
+    expect(existsSync(prefillPath)).toBe(true);
+    expect(readFileSync(prefillPath).equals(prefillBuf)).toBe(true);
+    liveCall.proc.emit('close', 0, null);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(existsSync(prefillPath)).toBe(false);
+
+    // 2. finalizeOnly invokes transcribe-pcm, writes PCM to stdin without prompting mic, emits result + end
+    askForMediaAccess.mockClear();
+    sentEvents.length = 0;
+    expect(await startHandler(trustedEv, { locale: 'en-US', initialPcmBase64: prefillB64, finalizeOnly: true })).toEqual({ ok: true });
+    expect(askForMediaAccess).not.toHaveBeenCalled();
+    expect(spawned).toHaveLength(2);
+    const finCall = spawned[1]!;
+    expect(finCall.args).toEqual(['transcribe-pcm', '--locale', 'en-US']);
+    expect(finCall.proc.stdin.write).toHaveBeenCalledTimes(1);
+    const written = finCall.proc.stdin.write.mock.calls[0]![0] as Buffer;
+    expect(Buffer.isBuffer(written) && written.equals(prefillBuf)).toBe(true);
+    expect(finCall.proc.stdin.end).toHaveBeenCalledTimes(1);
+    finCall.proc.stdout.emit('data', '{"type":"result","text":"macOS system recovered","isFinal":true}\n{"type":"end"}\n');
+    expect(sentEvents).toEqual(expect.arrayContaining([
+      { type: 'result', text: 'macOS system recovered', isFinal: true },
+      { type: 'end' },
+    ]));
+
+    // 3. Odd/invalid PCM rejects cleanly ('AA==' decodes to 1 odd byte)
+    expect(await startHandler(trustedEv, { initialPcmBase64: 'AA==', finalizeOnly: true })).toEqual({ ok: false, error: 'invalid_pcm' });
+
+    await voice.dispose();
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
   it('cancels pending start/finalize requests when stopListening({ abort: true }) arrives while awaiting resident worker startup', async () => {
     const tempDir = mkdtempSync(path.join(os.tmpdir(), 'imcodes-voice-cancel-race-'));
     const modelDir = path.join(tempDir, 'speech-models', '0.6b');
