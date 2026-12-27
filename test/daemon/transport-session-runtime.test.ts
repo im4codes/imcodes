@@ -10182,9 +10182,11 @@ ${PREFERENCE_CONTEXT_END}`;
       expect(runtime.send('staged notice', 'staged-append-1', undefined, undefined, { deliveryMode: 'append' })).toBe('queued');
       await waitForProviderSendCount(mock.provider, 1);
 
-      // Suppose a second staged APPEND entry arrives before question opens; let's test explicit appendPendingMessagesToActiveTurn path directly:
-      // Stage another APPEND entry while flush is busy, then open ask_question before appendPendingMessagesToActiveTurn checks canAppendEntriesToCurrentThread
-      expect(runtime.send('staged while busy', 'staged-append-2', undefined, undefined, { deliveryMode: 'append' })).toBe('queued');
+      // Suppose a second staged internal/external APPEND entry arrives before question opens; verify appendPendingMessagesToActiveTurn demotes it permanently in FIFO
+      expect(runtime.send('staged while busy', 'staged-append-2', undefined, undefined, {
+        deliveryMode: 'append',
+        activeTurnDeliveryKind: PROVIDER_ACTIVE_TURN_DELIVERY_KINDS.MCP_MESSAGE,
+      })).toBe('queued');
       mock.fireTool('sess-1', { id: 'ask-staged', name: 'ask_question', status: 'running' });
 
       // Calling appendPendingMessagesToActiveTurn on staged-append-2 hits ask_question and must demote it in place to plain FIFO
@@ -10595,8 +10597,11 @@ ${PREFERENCE_CONTEXT_END}`;
         expect(nbRuntime.getStatus()).toBe('idle');
         expect(nbRuntime.hasPendingAskQuestion()).toBe(true);
 
-        // Automated / APPEND / QUEUE / delegation / sharedActor traffic defers into FIFO while idle
-        expect(nbRuntime.send('append click', 'nb-append-1', undefined, undefined, { deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND })).toBe('queued');
+        // Automated / internal APPEND (with activeTurnDeliveryKind) / QUEUE / delegation / sharedActor traffic defers into FIFO while idle
+        expect(nbRuntime.send('append click', 'nb-append-1', undefined, undefined, {
+          deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
+          activeTurnDeliveryKind: PROVIDER_ACTIVE_TURN_DELIVERY_KINDS.QUEUED_MESSAGE,
+        })).toBe('queued');
         expect(nbRuntime.send('cron job', 'nb-cron-1', undefined, undefined, { messageOrigin: CHAT_MESSAGE_ORIGINS.SYSTEM, deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE })).toBe('queued');
         expect(nbRuntime.send('peer msg', 'nb-agent-1', undefined, undefined, { messageOrigin: CHAT_MESSAGE_ORIGINS.AGENT })).toBe('queued');
         expect(nbRuntime.send('shared msg', 'nb-shared-1', undefined, undefined, { sharedActor: { actorUserId: 'u2', effectiveActorRole: 'participant' } as never })).toBe('queued');
@@ -10604,16 +10609,26 @@ ${PREFERENCE_CONTEXT_END}`;
         expect(nbMock.provider.notifyActiveDelegation).not.toHaveBeenCalled();
         expect(nbMock.provider.send).toHaveBeenCalledTimes(1);
 
-        // Direct manual human message when idle on non-blocking ask_question sends immediately without stalling in FIFO.
-        expect(nbRuntime.send('manual human while idle', 'nb-human-idle')).toBe('sent');
+        // Default Web/mobile human message (deliveryMode: APPEND without activeTurnDeliveryKind)
+        // when idle on non-blocking ask_question sends immediately without stalling in FIFO.
+        expect(nbRuntime.send('manual human default append while idle', 'nb-human-idle-append', undefined, undefined, {
+          deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
+        })).toBe('sent');
         await waitForProviderSendCount(nbMock.provider, 2);
-        expect(JSON.stringify((nbMock.provider.send as ReturnType<typeof vi.fn>).mock.calls[1])).toContain('manual human while idle');
+        expect(JSON.stringify((nbMock.provider.send as ReturnType<typeof vi.fn>).mock.calls[1])).toContain('manual human default append while idle');
+        nbMock.fireComplete('sess-1');
+        await flushDispatch();
+
+        // Direct manual human message without deliveryMode when idle on non-blocking ask_question also sends immediately.
+        expect(nbRuntime.send('manual human while idle', 'nb-human-idle')).toBe('sent');
+        await waitForProviderSendCount(nbMock.provider, 3);
+        expect(JSON.stringify((nbMock.provider.send as ReturnType<typeof vi.fn>).mock.calls[2])).toContain('manual human while idle');
 
         // During active turn work, incoming sends remain askQuestionBlocked in FIFO until question clears.
         expect(nbRuntime.send('queued during active turn', 'nb-active-queued')).toBe('queued');
         nbMock.fireComplete('sess-1');
         await flushDispatch();
-        expect(nbMock.provider.send).toHaveBeenCalledTimes(2);
+        expect(nbMock.provider.send).toHaveBeenCalledTimes(3);
         expect(nbRuntime.pendingEntries.map((e) => e.clientMessageId)).toEqual([
           'nb-append-1',
           'nb-cron-1',
@@ -10626,8 +10641,8 @@ ${PREFERENCE_CONTEXT_END}`;
         // Clearing native question via status null drains deferred FIFO entries (batched with matching origin/target)
         pendingNativeQ = false;
         nbMock.fireStatus('sess-1', { status: null, label: null });
-        await waitForProviderSendCount(nbMock.provider, 3);
-        const drainedJson = JSON.stringify((nbMock.provider.send as ReturnType<typeof vi.fn>).mock.calls[2]);
+        await waitForProviderSendCount(nbMock.provider, 4);
+        const drainedJson = JSON.stringify((nbMock.provider.send as ReturnType<typeof vi.fn>).mock.calls[3]);
         expect(drainedJson).toContain('append click');
         expect(drainedJson).toContain('cron job');
         expect(drainedJson).toContain('peer msg');
@@ -10640,11 +10655,11 @@ ${PREFERENCE_CONTEXT_END}`;
         // /stop (cancel) while idle on open non-blocking pending question calls provider.cancel and drains deferred FIFO
         pendingNativeQ = true;
         expect(nbRuntime.send('cron before stop', 'nb-cron-stop', undefined, undefined, { messageOrigin: CHAT_MESSAGE_ORIGINS.SYSTEM })).toBe('queued');
-        expect(nbMock.provider.send).toHaveBeenCalledTimes(3);
+        expect(nbMock.provider.send).toHaveBeenCalledTimes(4);
         await nbRuntime.cancel();
         expect(nbMock.provider.cancel).toHaveBeenCalledWith('sess-1');
-        await waitForProviderSendCount(nbMock.provider, 4);
-        expect(JSON.stringify((nbMock.provider.send as ReturnType<typeof vi.fn>).mock.calls[3])).toContain('cron before stop');
+        await waitForProviderSendCount(nbMock.provider, 5);
+        expect(JSON.stringify((nbMock.provider.send as ReturnType<typeof vi.fn>).mock.calls[4])).toContain('cron before stop');
         nbMock.fireComplete('sess-1');
         await flushDispatch();
       } finally {
@@ -10772,6 +10787,270 @@ ${PREFERENCE_CONTEXT_END}`;
         await waitForProviderSendCount(agMock.provider, 1);
       } finally {
         await agRuntime.kill().catch(() => {});
+      }
+    });
+
+    it('unblocks human queued messages after in-place ask.answer before tool_result, restores append intent, permits manual append for queue entries, and isolates automation & askAsyncAnswer', async () => {
+      const mock = makeMockProvider('claude-code-sdk');
+      mock.provider.capabilities.activeDelegationNotification = AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE;
+      const deliveredAppends: Array<{ notificationId: string; text: string }> = [];
+      mock.provider.notifyActiveDelegation = vi.fn(async (_sid, notif) => {
+        deliveredAppends.push({ notificationId: notif.notificationId, text: notif.text });
+        return AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED;
+      });
+      (mock.provider as { resolvePendingQuestion?: () => 'resolved' }).resolvePendingQuestion = vi.fn(() => 'resolved');
+
+      const sessionKey = 'deck_test_ask_unblock_inplace';
+      const runtime = new TransportSessionRuntime(mock.provider, sessionKey);
+      await runtime.initialize({ sessionKey });
+      try {
+        expect(runtime.send('turn 1', 't1')).toBe('sent');
+        await waitForProviderSendCount(mock.provider, 1);
+
+        // Open blocking AskUserQuestion tool Q1 (remains running even after in-place answer until tool_result arrives).
+        mock.fireTool('sess-1', {
+          id: 'ask-q1',
+          name: 'AskUserQuestion',
+          status: 'running',
+          input: { questions: [{ question: 'Pick?' }] },
+        });
+        expect(runtime.hasPendingAskQuestion()).toBe(true);
+
+        // Mixed queue while Q1 is unanswered:
+        // 1. Human default append -> restoreAppendAfterAsk: true (hidden from public pendingEntries)
+        expect(runtime.send('human append', 'h-append', undefined, undefined, {
+          deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
+        })).toBe('queued');
+        // 2. Human explicit queue -> no restoreAppendAfterAsk, still unblocked after answer for manual append
+        expect(runtime.send('human queue', 'h-queue', undefined, undefined, {
+          deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE,
+        })).toBe('queued');
+        // 3. Automation / SYSTEM / AGENT / sharedActor / askAsyncAnswer -> stay askQuestionBlocked until onComplete
+        expect(runtime.send('cron msg', 'a-cron', undefined, undefined, {
+          messageOrigin: CHAT_MESSAGE_ORIGINS.SYSTEM,
+          deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
+        })).toBe('queued');
+        expect(runtime.send('agent msg', 'a-agent', undefined, undefined, {
+          messageOrigin: CHAT_MESSAGE_ORIGINS.AGENT,
+          deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
+        })).toBe('queued');
+        expect(runtime.send('shared msg', 'a-shared', undefined, undefined, {
+          sharedActor: { actorUserId: 'u2', effectiveActorRole: 'participant' } as never,
+          deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
+        })).toBe('queued');
+        expect(runtime.send('old async answer', 'a-async', undefined, undefined, {
+          askAnswer: true,
+          askAsyncAnswer: true,
+          askToolUseId: 'old-async-id',
+          deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
+        })).toBe('queued');
+
+        // Public projection never exposes internal askQuestionBlocked or restoreAppendAfterAsk.
+        const publicAppend = runtime.pendingEntries.find((e) => e.clientMessageId === 'h-append')!;
+        expect(publicAppend).not.toHaveProperty('askQuestionBlocked');
+        expect(publicAppend).not.toHaveProperty('restoreAppendAfterAsk');
+
+        // Internal state records restoreAppendAfterAsk only on the human append entry.
+        const internal = (runtime as unknown as { _pendingMessages: Array<Record<string, unknown>> })._pendingMessages;
+        expect(internal.find((e) => e.clientMessageId === 'h-append')).toMatchObject({
+          askQuestionBlocked: true,
+          restoreAppendAfterAsk: true,
+        });
+        expect(internal.find((e) => e.clientMessageId === 'h-queue')).toMatchObject({ askQuestionBlocked: true });
+        expect(internal.find((e) => e.clientMessageId === 'h-queue')).not.toHaveProperty('restoreAppendAfterAsk');
+        expect(internal.find((e) => e.clientMessageId === 'a-cron')).not.toHaveProperty('restoreAppendAfterAsk');
+        expect(internal.find((e) => e.clientMessageId === 'a-async')).not.toHaveProperty('restoreAppendAfterAsk');
+
+        // SQLite persists restoreAppendAfterAsk for h-append across restart/rehydrate.
+        const store = getTransportQueueStore();
+        const storedAppend = JSON.parse(store.readPrivateDispatchMaterial(sessionKey, 'h-append', null)!);
+        expect(storedAppend).toMatchObject({ askQuestionBlocked: true, restoreAppendAfterAsk: true });
+        expect(storedAppend.deliveryMode).toBeUndefined();
+
+        // In-place answer for ask-q1 BEFORE tool_result arrives.
+        runtime.resumeDeferredAppendsAfterAskAnswer('ask-q1');
+        expect(runtime.hasPendingAskQuestion()).toBe(false);
+
+        // Human append entry is automatically restored to APPEND and flushed into the resumed turn.
+        await vi.waitFor(() => expect(deliveredAppends).toHaveLength(1));
+        expect(deliveredAppends[0]?.text).toBe('human append');
+
+        // Late streaming running update for already-answered ask-q1 must NOT re-block hasPendingAskQuestion().
+        mock.fireTool('sess-1', {
+          id: 'ask-q1',
+          name: 'AskUserQuestion',
+          status: 'running',
+          input: { questions: [{ question: 'Pick?' }] },
+        });
+        expect(runtime.hasPendingAskQuestion()).toBe(false);
+
+        // Human queue entry stays queued (not auto-appended), but askQuestionBlocked is cleared in memory and SQLite.
+        const remainingInternal = (runtime as unknown as { _pendingMessages: Array<Record<string, unknown>> })._pendingMessages;
+        const hQueueInternal = remainingInternal.find((e) => e.clientMessageId === 'h-queue')!;
+        expect(hQueueInternal).not.toHaveProperty('askQuestionBlocked');
+        expect(hQueueInternal).not.toHaveProperty('restoreAppendAfterAsk');
+        const hQueueStored = JSON.parse(store.readPrivateDispatchMaterial(sessionKey, 'h-queue', null)!);
+        expect(hQueueStored.askQuestionBlocked).toBeUndefined();
+
+        // Automation & blocking askAsyncAnswer entries MUST remain askQuestionBlocked in the resumed turn.
+        for (const id of ['a-cron', 'a-agent', 'a-shared', 'a-async']) {
+          expect(remainingInternal.find((e) => e.clientMessageId === id)?.askQuestionBlocked).toBe(true);
+        }
+
+        // Manual "Append" click for human queue entry now SUCCEEDS instead of returning 'deferred'.
+        const manualAppend = await runtime.appendPendingMessagesToActiveTurn(['h-queue'], 'manual-append-h-queue');
+        expect(manualAppend.status).toBe('delivered');
+        expect(deliveredAppends.some((a) => a.text === 'human queue')).toBe(true);
+
+        // Manual "Append" click for cron/askAsyncAnswer MUST still be deferred while the resumed turn is active.
+        const blockedCronAppend = await runtime.appendPendingMessagesToActiveTurn(['a-cron'], 'manual-append-cron');
+        expect(blockedCronAppend.status).toBe('deferred');
+        const blockedAsyncAppend = await runtime.appendPendingMessagesToActiveTurn(['a-async'], 'manual-append-async');
+        expect(blockedAsyncAppend.status).toBe('deferred');
+
+        // Completing the turn drains remaining automation & async entries into the next turn.
+        mock.fireComplete('sess-1');
+        await waitForProviderSendCount(mock.provider, 2);
+      } finally {
+        await runtime.kill().catch(() => {});
+      }
+    });
+
+    it('keeps human queued messages blocked on Q1 -> Q2 transition until Q2 is answered', async () => {
+      let providerPending = false;
+      const mock = makeMockProvider('claude-code-sdk');
+      mock.provider.capabilities.activeDelegationNotification = AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE;
+      mock.provider.notifyActiveDelegation = vi.fn().mockResolvedValue(AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED);
+      mock.provider.hasPendingQuestion = vi.fn(() => providerPending);
+      (mock.provider as { resolvePendingQuestion?: () => 'resolved' }).resolvePendingQuestion = vi.fn(() => 'resolved');
+
+      const sessionKey = 'deck_test_ask_q1_to_q2';
+      const runtime = new TransportSessionRuntime(mock.provider, sessionKey);
+      await runtime.initialize({ sessionKey });
+      try {
+        expect(runtime.send('turn 1', 'q-t1')).toBe('sent');
+        await waitForProviderSendCount(mock.provider, 1);
+
+        mock.fireTool('sess-1', { id: 'q1', name: 'AskUserQuestion', status: 'running', input: { questions: [{ question: 'Q1?' }] } });
+        expect(runtime.send('deferred human', 'q-h1', undefined, undefined, {
+          deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
+        })).toBe('queued');
+
+        // Immediately open Q2 (and provider still reports pending).
+        providerPending = true;
+        mock.fireTool('sess-1', { id: 'q2', name: 'AskUserQuestion', status: 'running', input: { questions: [{ question: 'Q2?' }] } });
+        runtime.resumeDeferredAppendsAfterAskAnswer('q1');
+
+        // Q2 is still pending -> MUST NOT release or append deferred human message.
+        expect(runtime.hasPendingAskQuestion()).toBe(true);
+        await flushDispatch();
+        expect(mock.provider.notifyActiveDelegation).not.toHaveBeenCalled();
+        expect((runtime as unknown as { _pendingMessages: Array<Record<string, unknown>> })._pendingMessages[0]?.askQuestionBlocked).toBe(true);
+
+        // Even after Q2 tool clears, provider.hasPendingQuestion() === true still blocks release.
+        runtime.resumeDeferredAppendsAfterAskAnswer('q2');
+        expect(runtime.hasPendingAskQuestion()).toBe(true);
+        await flushDispatch();
+        expect(mock.provider.notifyActiveDelegation).not.toHaveBeenCalled();
+
+        // Once provider clears too, human append releases and delivers.
+        providerPending = false;
+        runtime.resumeDeferredAppendsAfterAskAnswer('q2');
+        expect(runtime.hasPendingAskQuestion()).toBe(false);
+        await vi.waitFor(() => expect(mock.provider.notifyActiveDelegation).toHaveBeenCalledTimes(1));
+      } finally {
+        await runtime.kill().catch(() => {});
+      }
+    });
+
+    it('delivers ask.answer before appending deferred human restoreAppendAfterAsk message on non-blocking provider', async () => {
+      let pendingNativeQ = false;
+      let acceptAnswer!: () => void;
+      const order: string[] = [];
+      const mock = makeMockProvider('agy-sdk');
+      mock.provider.capabilities.activeDelegationNotification = AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE;
+      mock.provider.hasPendingQuestion = vi.fn(() => pendingNativeQ);
+      mock.provider.send = vi.fn((_sid: string, payload: unknown) => {
+        const text = typeof payload === 'string' ? payload : JSON.stringify(payload);
+        if (text.includes('USER ANSWER')) {
+          pendingNativeQ = false;
+          return new Promise<void>((resolve) => {
+            acceptAnswer = () => {
+              order.push('answer-accepted');
+              resolve();
+            };
+          });
+        }
+        order.push(`send:${text}`);
+        return Promise.resolve();
+      });
+      mock.provider.notifyActiveDelegation = vi.fn(async (_sid, notif) => {
+        order.push(`append:${notif.text}`);
+        return AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED;
+      });
+
+      const sessionKey = 'deck_test_answer_before_append';
+      const runtime = new TransportSessionRuntime(mock.provider, sessionKey);
+      await runtime.initialize({ sessionKey });
+      try {
+        expect(runtime.send('turn 1', 'ord-t1')).toBe('sent');
+        await waitForProviderSendCount(mock.provider, 1);
+        pendingNativeQ = true;
+
+        // Human append arrives while turn 1 is still active with pending native question.
+        expect(runtime.send('M1 follow-up', 'ord-m1', undefined, undefined, {
+          deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
+        })).toBe('queued');
+        mock.fireComplete('sess-1');
+        await flushDispatch();
+        expect(runtime.pendingEntries.map((e) => e.clientMessageId)).toEqual(['ord-m1']);
+        expect(mock.provider.notifyActiveDelegation).not.toHaveBeenCalled();
+
+        // User sends ask.answer; provider.send has not yet resolved (accepted).
+        expect(runtime.send('USER ANSWER', 'ord-ans', undefined, undefined, {
+          queuePlacement: 'front',
+          askAnswer: true,
+        })).toBe('sent');
+        await waitForProviderSendCount(mock.provider, 2);
+        await flushDispatch();
+        // M1 MUST NOT have been appended before answer was accepted.
+        expect(mock.provider.notifyActiveDelegation).not.toHaveBeenCalled();
+
+        // Now accept the answer turn -> M1 is appended strictly AFTER 'answer-accepted'.
+        acceptAnswer();
+        await vi.waitFor(() => expect(mock.provider.notifyActiveDelegation).toHaveBeenCalledTimes(1));
+        expect(order.indexOf('answer-accepted')).toBeGreaterThanOrEqual(0);
+        expect(order.indexOf('append:M1 follow-up')).toBeGreaterThan(order.indexOf('answer-accepted'));
+      } finally {
+        await runtime.kill().catch(() => {});
+      }
+    });
+
+    it('rehydrates restoreAppendAfterAsk across restart without leaking it publicly or dropping deferral', async () => {
+      const mock = makeMockProvider('claude-code-sdk');
+      mock.provider.capabilities.activeDelegationNotification = AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE;
+      mock.provider.notifyActiveDelegation = vi.fn().mockResolvedValue(AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED);
+      mock.provider.hasPendingQuestion = vi.fn(() => true);
+      (mock.provider as { resolvePendingQuestion?: () => 'resolved' }).resolvePendingQuestion = vi.fn(() => 'resolved');
+
+      const sessionKey = 'deck_test_rehydrate_restore_append';
+      const runtime1 = new TransportSessionRuntime(mock.provider, sessionKey);
+      await runtime1.initialize({ sessionKey });
+      expect(runtime1.send('rehydrated human append', 'rehyd-h1', undefined, undefined, {
+        deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
+      })).toBe('queued');
+      await runtime1.kill({ preserveTransportQueue: true });
+
+      const runtime2 = new TransportSessionRuntime(mock.provider, sessionKey);
+      await runtime2.initialize({ sessionKey });
+      try {
+        expect(runtime2.rehydratePendingFromStore()).toBe(1);
+        const internal = (runtime2 as unknown as { _pendingMessages: Array<Record<string, unknown>> })._pendingMessages;
+        const entry = internal.find((e) => e.clientMessageId === 'rehyd-h1')!;
+        expect(entry).toMatchObject({ askQuestionBlocked: true, restoreAppendAfterAsk: true });
+        expect(runtime2.pendingEntries.find((e) => e.clientMessageId === 'rehyd-h1')).not.toHaveProperty('restoreAppendAfterAsk');
+      } finally {
+        await runtime2.kill().catch(() => {});
       }
     });
   });

@@ -13,7 +13,9 @@ export type TransportResendDeliveryResult = 'sent' | 'appended' | 'queued' | 're
 type ResendDeliveryRuntime = Pick<
   TransportSessionRuntime,
   'appendExternalMessageToActiveTurn' | 'send'
->;
+> & {
+  hasPendingAskQuestion?: () => boolean;
+};
 
 function buildResendMetadata(
   entry: ResendEntry,
@@ -48,6 +50,7 @@ function buildResendMetadata(
     ...(entry.askQuestionEventId ? { askQuestionEventId: entry.askQuestionEventId } : {}),
     ...(entry.askAnswerCommandId ? { askAnswerCommandId: entry.askAnswerCommandId } : {}),
     ...(entry.askQuestionBlocked ? { askQuestionBlocked: true as const } : {}),
+    ...(entry.restoreAppendAfterAsk ? { restoreAppendAfterAsk: true as const } : {}),
     ...(entry.askQuestionAutoNudge ? { askQuestionAutoNudge: true as const } : {}),
     ...(entry.supervisionReference
       ? { supervisionReference: entry.supervisionReference }
@@ -101,6 +104,18 @@ function canUseNativeAppend(entry: ResendEntry): boolean {
     && (entry.attachments?.length ?? 0) === 0;
 }
 
+function isExternalAppendEntry(entry: ResendEntry): boolean {
+  return Boolean(
+    entry.activeTurnDeliveryKind
+    || entry.peerAudit
+    || entry.delegationReply
+    || entry.supervisionReference
+    || entry.sharedActor
+    || entry.commandMode
+    || (entry.messageOrigin && entry.messageOrigin !== 'user'),
+  );
+}
+
 /**
  * Restore one durable resend entry without losing its original delivery policy.
  *
@@ -113,7 +128,9 @@ export async function deliverTransportResendEntry(
   entry: ResendEntry,
   ownership?: ResendHandoffOwnership,
 ): Promise<TransportResendDeliveryResult> {
-  if (canUseNativeAppend(entry)) {
+  const skipExternalAppendForPendingAskHuman = !isExternalAppendEntry(entry)
+    && runtime.hasPendingAskQuestion?.() === true;
+  if (canUseNativeAppend(entry) && !skipExternalAppendForPendingAskHuman) {
     let appendResult: ExternalAppendResult;
     const privateMetadata = buildAppendPrivateMetadata(entry);
     if (ownership) {

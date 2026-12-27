@@ -40,6 +40,7 @@ function canonicalResendComparisonShape(entry: Pick<
   | 'askQuestionEventId'
   | 'askAnswerCommandId'
   | 'askQuestionBlocked'
+  | 'restoreAppendAfterAsk'
   | 'askQuestionAutoNudge'
   | 'supervisionReference'
   | 'timelineCommitted'
@@ -70,6 +71,7 @@ function canonicalResendComparisonShape(entry: Pick<
     askQuestionEventId: entry.askQuestionEventId,
     askAnswerCommandId: entry.askAnswerCommandId,
     askQuestionBlocked: entry.askQuestionBlocked,
+    restoreAppendAfterAsk: entry.restoreAppendAfterAsk,
     askQuestionAutoNudge: entry.askQuestionAutoNudge,
     supervisionReference: entry.supervisionReference,
     timelineCommitted: entry.timelineCommitted,
@@ -153,6 +155,7 @@ function preserveEntries(
       ...(entry.askQuestionEventId ? { askQuestionEventId: entry.askQuestionEventId } : {}),
       ...(entry.askAnswerCommandId ? { askAnswerCommandId: entry.askAnswerCommandId } : {}),
       ...(entry.askQuestionBlocked ? { askQuestionBlocked: true as const } : {}),
+      ...(entry.restoreAppendAfterAsk ? { restoreAppendAfterAsk: true as const } : {}),
       ...(entry.askQuestionAutoNudge ? { askQuestionAutoNudge: true as const } : {}),
       ...(entry.supervisionReference
         ? { supervisionReference: entry.supervisionReference }

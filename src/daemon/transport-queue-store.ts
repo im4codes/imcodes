@@ -6,6 +6,7 @@ import {
 } from '../../shared/machine-reference.js';
 import { isControlledNodeId } from '../../shared/controlled-node-identity.js';
 import { readQueueDeliveryPolicy, type TransportAppendFallbackReason } from '../../shared/session-send-delivery.js';
+import { MEMORY_MCP_SEND_DELIVERY_MODES } from '../../shared/memory-mcp-contracts.js';
 import { matchTaskPairNudgeTarget, TASK_PAIR_NUDGE_ID_PREFIX } from '../../shared/task-pair.js';
 import { resolveImcodesHome } from '../util/windows-daemon-lock.js';
 import { createRequire } from 'node:module';
@@ -1842,14 +1843,63 @@ export class TransportQueueStore {
     sessionName: string,
     clientMessageId: string,
     recipient: QueueRecipientIdentity | null = null,
+    options?: { restoreAppendAfterAsk?: boolean; messageOrigin?: string },
   ): void {
+    const restoreAppendAfterAsk = options?.restoreAppendAfterAsk === true;
+    const messageOrigin = options?.messageOrigin;
     this.updatePrivateDispatchPolicy(sessionName, clientMessageId, recipient, (parsed) => {
-      if (parsed.askQuestionBlocked === true && parsed.deliveryMode === undefined && parsed.activeTurnDeliveryKind === undefined) {
+      const nextRestoreAppend = restoreAppendAfterAsk ? true : parsed.restoreAppendAfterAsk;
+      const nextMessageOrigin = messageOrigin && !parsed.messageOrigin ? messageOrigin : parsed.messageOrigin;
+      if (
+        parsed.askQuestionBlocked === true
+        && parsed.deliveryMode === undefined
+        && parsed.activeTurnDeliveryKind === undefined
+        && parsed.restoreAppendAfterAsk === nextRestoreAppend
+        && parsed.messageOrigin === nextMessageOrigin
+      ) {
         return false;
       }
       parsed.askQuestionBlocked = true;
+      if (restoreAppendAfterAsk) {
+        parsed.restoreAppendAfterAsk = true;
+      }
+      if (messageOrigin && !parsed.messageOrigin) {
+        parsed.messageOrigin = messageOrigin;
+      }
       delete parsed.deliveryMode;
       delete parsed.activeTurnDeliveryKind;
+      return true;
+    });
+  }
+
+  /**
+   * Clear ask-question FIFO deferral on a resolved human queue entry and
+   * optionally restore its original `append` delivery intent without writing
+   * any RAM-only authority tokens to SQLite.
+   */
+  clearAskQuestionDeferred(
+    sessionName: string,
+    clientMessageId: string,
+    options?: { restoreAppendMode?: boolean },
+    recipient: QueueRecipientIdentity | null = null,
+  ): void {
+    const restoreAppendMode = options?.restoreAppendMode === true;
+    this.updatePrivateDispatchPolicy(sessionName, clientMessageId, recipient, (parsed) => {
+      const nextDeliveryMode = restoreAppendMode
+        ? MEMORY_MCP_SEND_DELIVERY_MODES.APPEND
+        : parsed.deliveryMode;
+      if (
+        parsed.askQuestionBlocked === undefined
+        && parsed.restoreAppendAfterAsk === undefined
+        && parsed.deliveryMode === nextDeliveryMode
+      ) {
+        return false;
+      }
+      delete parsed.askQuestionBlocked;
+      delete parsed.restoreAppendAfterAsk;
+      if (restoreAppendMode) {
+        parsed.deliveryMode = MEMORY_MCP_SEND_DELIVERY_MODES.APPEND;
+      }
       return true;
     });
   }

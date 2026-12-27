@@ -114,6 +114,8 @@ export interface ResendEntry {
   askAnswerCommandId?: string;
   /** @internal: ask-question deferral policy preserved across runtime replacement. */
   askQuestionBlocked?: true;
+  /** @internal: human entry requested append before ask-question deferral; restored when resolved. */
+  restoreAppendAfterAsk?: true;
   /** @internal: single-shot runtime auto-nudge for a missed ask_question tool call in the preceding turn. */
   askQuestionAutoNudge?: true;
   /** @internal: this logical user event has already been written to the timeline. */
@@ -385,6 +387,7 @@ function enqueueResendInternal(
     ...(normalizedEntry.askQuestionEventId ? { askQuestionEventId: normalizedEntry.askQuestionEventId } : {}),
     ...(normalizedEntry.askAnswerCommandId ? { askAnswerCommandId: normalizedEntry.askAnswerCommandId } : {}),
     ...(normalizedEntry.askQuestionBlocked ? { askQuestionBlocked: true } : {}),
+    ...(normalizedEntry.restoreAppendAfterAsk ? { restoreAppendAfterAsk: true } : {}),
     ...(normalizedEntry.askQuestionAutoNudge ? { askQuestionAutoNudge: true } : {}),
     ...(normalizedEntry.timelineCommitted ? { timelineCommitted: true } : {}),
     ...(normalizedEntry.historyCommitted ? { historyCommitted: true } : {}),

@@ -10550,4 +10550,82 @@ rl.on('line', (line) => {
       await runtime.kill();
     }
   });
+
+  it('clears stale agyPendingNativeQuestion on send(), out-of-order GENERIC(DONE), deliverActiveAcpPrompt(), and settleTurn() while preserving brand-new questions', async () => {
+    const { provider } = await setup();
+    const id = await route(provider);
+    const state = (provider as any).sessions.get(id);
+    const nativeId = state.acpSessionId;
+    const statuses: Array<string | null> = [];
+    provider.onStatus((sid, update) => {
+      if (sid === id) statuses.push(update.status);
+    });
+    const completed: string[] = [];
+    provider.onComplete((sid, msg) => {
+      if (sid === id) completed.push(msg.content);
+    });
+
+    // 1. Out-of-order GENERIC(DONE) with step_index <= prevNativeStep clears agyPendingNativeQuestion and wakes idle status.
+    state.replaying = false;
+    state.promptInFlight = false;
+    state.agyLastNativeTranscriptStep = 50;
+    (provider as any).handleAgyTranscriptRow(id, state, nativeId, {
+      step_index: 51,
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      content: 'Question?',
+      tool_calls: [{ name: 'ask_question', args: { question: 'Choose?' } }],
+    });
+    expect(provider.hasPendingQuestion?.(id)).toBe(true);
+    // Simulate a later row bumping prevNativeStep before the GENERIC(DONE) row arrives with a lower step_index.
+    state.agyLastNativeTranscriptStep = 60;
+    statuses.length = 0;
+    (provider as any).handleAgyTranscriptRow(id, state, nativeId, {
+      step_index: 52,
+      type: 'GENERIC',
+      status: 'DONE',
+      content: 'Option A',
+    });
+    expect(provider.hasPendingQuestion?.(id)).toBe(false);
+    expect(statuses).toContain(null);
+
+    // 2. send() clears stale agyPendingNativeQuestion immediately.
+    state.agyPendingNativeQuestion = { stepIndex: 55 };
+    expect(provider.hasPendingQuestion?.(id)).toBe(true);
+    await provider.send(id, 'answer stale question');
+    expect(provider.hasPendingQuestion?.(id)).toBe(false);
+    await vi.waitFor(() => expect(completed).toHaveLength(1), { timeout: 5000 });
+
+    // 3. settleTurn() clears stale agyPendingNativeQuestionAtTurnStart when no new question opened,
+    //    but PRESERVES a brand-new ask_question opened during the turn (stepIndex > preTurnStep).
+    state.promptInFlight = true;
+    state.activePromptGenerations = new Set([901]);
+    state.settledGeneration = 900;
+    state.agyPendingNativeQuestion = { stepIndex: 70 };
+    state.agyPendingNativeQuestionAtTurnStart = { stepIndex: 70 };
+    (provider as any).settleTurn(id, state, 901, 'end_turn');
+    expect(provider.hasPendingQuestion?.(id)).toBe(false);
+
+    state.promptInFlight = true;
+    state.activePromptGenerations = new Set([902]);
+    state.settledGeneration = 901;
+    state.agyPendingNativeQuestionAtTurnStart = { stepIndex: 70 };
+    state.agyPendingNativeQuestion = { stepIndex: 80 };
+    (provider as any).settleTurn(id, state, 902, 'end_turn');
+    expect(state.agyPendingNativeQuestion).toEqual({ stepIndex: 80 });
+    expect(provider.hasPendingQuestion?.(id)).toBe(true);
+
+    // 4. deliverActiveAcpPrompt() clears stale agyPendingNativeQuestion after write succeeds
+    //    (and preserves a newer question object created during the prompt).
+    state.agyPendingNativeQuestion = { stepIndex: 80 };
+    const delivery = await (provider as any).deliverActiveAcpPrompt(id, state, {
+      notificationId: 'notif-clear-q',
+      delegationId: 'del-clear-q',
+      sourceSessionName: 'src',
+      text: 'active answer',
+      deliveryKind: 'queued_message',
+    });
+    expect(delivery).toBe('delivered');
+    expect(provider.hasPendingQuestion?.(id)).toBe(false);
+  });
 });

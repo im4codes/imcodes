@@ -11313,8 +11313,8 @@ async function deliverAskAnswer(
       // user.message ourselves so the chat visibly records what the user picked
       // (confirming the answer was received) and persists it across a refresh.
       emitTransportUserMessageEvent(sessionName, answer, echoExtra);
-      (getTransportRuntime(sessionName) as { resumeDeferredAppendsAfterAskAnswer?: () => void } | undefined)
-        ?.resumeDeferredAppendsAfterAskAnswer?.();
+      (getTransportRuntime(sessionName) as { resumeDeferredAppendsAfterAskAnswer?: (toolUseId?: string) => void } | undefined)
+        ?.resumeDeferredAppendsAfterAskAnswer?.(toolUseId);
       return ASK_ANSWER_DELIVERY.IN_PLACE;
     }
     if (runtime?.providerSessionId) {
@@ -11341,6 +11341,8 @@ async function deliverAskAnswer(
       if (result === 'sent') {
         transportRelay.markBlockingAskQuestionAnswered?.(sessionName, toolUseId);
         emitTransportUserMessageEvent(sessionName, answer, echoExtra);
+        (getTransportRuntime(sessionName) as { resumeDeferredAppendsAfterAskAnswer?: (toolUseId?: string) => void } | undefined)
+          ?.resumeDeferredAppendsAfterAskAnswer?.(toolUseId);
         return ASK_ANSWER_DELIVERY.SENT;
       }
       transportRelay.markBlockingAskQuestionAnswered?.(sessionName, toolUseId);
