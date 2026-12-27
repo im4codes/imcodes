@@ -333,4 +333,117 @@ describe('multi-relay client facade', () => {
       api.configureExpectedUserId(null);
     }
   });
+
+  it('awaits delayed setActiveAccount verification before credential calls, retries after transient failure, and cancels on mid-flight account switch', async () => {
+    const api = await import('../src/api.js');
+    try {
+      // 1. Delayed verification shares single in-flight promise and blocks listSaved until verified
+      api.configureExpectedUserId('acct-delayed');
+      let resolveVerify!: (res: { ok: true }) => void;
+      const listSaved = vi.fn(async () => ({
+        ok: true as const,
+        relays: [{ origin: 'https://relay-b.example', label: 'B', addedAt: 1, hasCredential: true, userId: 'ext-1' }],
+      }));
+      const setActiveAccount = vi.fn(() => new Promise<{ ok: true }>((resolve) => {
+        resolveVerify = resolve;
+      }));
+      setPcAppRelays({
+        setActiveAccount,
+        listSaved,
+        addRelay: vi.fn(async ({ url }) => ({ ok: true as const, origin: url, addedAt: 1 })),
+        authorizeFromSession: vi.fn(async ({ origin }) => ({ ok: true as const, origin })),
+        loginWithPassword: vi.fn(async ({ origin }) => ({ ok: true as const, origin })),
+        saveApiKey: vi.fn(async ({ origin }) => ({ ok: true as const, origin })),
+        removeCredential: vi.fn(async () => ({ ok: true as const })),
+        fetch: vi.fn(async () => ({ ok: true as const, status: 200, statusText: 'OK', headers: {}, bodyText: '{"ok":true}' })),
+      });
+
+      const listPromise = listExternalRelays('https://relay-primary.example');
+      await Promise.resolve();
+      expect(setActiveAccount).toHaveBeenCalledTimes(1);
+      expect(listSaved).not.toHaveBeenCalled();
+
+      resolveVerify({ ok: true });
+      const relays = await listPromise;
+      expect(listSaved).toHaveBeenCalledTimes(1);
+      expect(relays).toEqual([{
+        origin: 'https://relay-b.example',
+        label: 'B',
+        userId: 'ext-1',
+        connected: true,
+        source: 'pc-app',
+      }]);
+
+      // 2. Transient failure fails closed and allows safe retry for the same account
+      api.configureExpectedUserId('acct-retry');
+      let attempt = 0;
+      const retryListSaved = vi.fn(async () => ({
+        ok: true as const,
+        relays: [{ origin: 'https://relay-b.example', label: 'B', addedAt: 1, hasCredential: true, userId: 'ext-r' }],
+      }));
+      const retrySaveKey = vi.fn(async ({ origin }: { origin: string }) => ({ ok: true as const, origin, userId: 'ext-r' }));
+      const retryFetch = vi.fn(async () => ({ ok: true as const, status: 200, statusText: 'OK', headers: {}, bodyText: '{"ok":true}' }));
+      const retrySetAccount = vi.fn(async () => {
+        attempt += 1;
+        if (attempt === 1) {
+          return { ok: false as const, error: 'fetch_failed' };
+        }
+        return { ok: true as const };
+      });
+      setPcAppRelays({
+        setActiveAccount: retrySetAccount,
+        listSaved: retryListSaved,
+        addRelay: vi.fn(async ({ url }) => ({ ok: true as const, origin: url, addedAt: 1 })),
+        authorizeFromSession: vi.fn(async ({ origin }) => ({ ok: true as const, origin })),
+        loginWithPassword: vi.fn(async ({ origin }) => ({ ok: true as const, origin })),
+        saveApiKey: retrySaveKey,
+        removeCredential: vi.fn(async () => ({ ok: true as const })),
+        fetch: retryFetch,
+      });
+
+      expect(await listExternalRelays('https://relay-primary.example')).toEqual([]);
+      expect(retryListSaved).not.toHaveBeenCalled();
+      // Retry for the SAME account succeeds cleanly
+      expect(await listExternalRelays('https://relay-primary.example')).toHaveLength(1);
+      expect(retrySetAccount).toHaveBeenCalledTimes(2);
+      expect(retryListSaved).toHaveBeenCalledTimes(1);
+      expect((await saveExternalRelayApiKey('https://relay-b.example', 'k')).ok).toBe(true);
+      expect(await relayApiFetch('https://relay-b.example', '/api/server')).toEqual({ ok: true });
+
+      // 3. Account switch mid-flight rejects stale verification caller without calling credential bridge
+      api.configureExpectedUserId('acct-old');
+      let resolveOld!: (res: { ok: true }) => void;
+      const switchListSaved = vi.fn(async () => ({ ok: true as const, relays: [] }));
+      const switchFetch = vi.fn(async () => ({ ok: true as const, status: 200, statusText: 'OK', headers: {}, bodyText: '{}' }));
+      const switchSetAccount = vi.fn(({ userId }: { userId: string | null }) => {
+        if (userId === 'acct-old') {
+          return new Promise<{ ok: true }>((resolve) => { resolveOld = resolve; });
+        }
+        return Promise.resolve({ ok: true as const });
+      });
+      setPcAppRelays({
+        setActiveAccount: switchSetAccount,
+        listSaved: switchListSaved,
+        addRelay: vi.fn(async ({ url }) => ({ ok: true as const, origin: url, addedAt: 1 })),
+        authorizeFromSession: vi.fn(async ({ origin }) => ({ ok: true as const, origin })),
+        loginWithPassword: vi.fn(async ({ origin }) => ({ ok: true as const, origin })),
+        saveApiKey: vi.fn(async ({ origin }) => ({ ok: true as const, origin })),
+        removeCredential: vi.fn(async () => ({ ok: true as const })),
+        fetch: switchFetch,
+      });
+
+      const staleList = listExternalRelays('https://relay-primary.example');
+      const staleFetch = relayApiFetch('https://relay-b.example', '/api/server');
+      await Promise.resolve();
+      api.configureExpectedUserId('acct-new');
+      resolveOld({ ok: true });
+
+      expect(await staleList).toEqual([]);
+      await expect(staleFetch).rejects.toMatchObject({ status: 0, body: 'request_canceled' });
+      expect(switchListSaved).not.toHaveBeenCalled();
+      expect(switchFetch).not.toHaveBeenCalled();
+    } finally {
+      api.configureExpectedUserId(null);
+    }
+  });
 });

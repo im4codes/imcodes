@@ -155,30 +155,116 @@ interface RawSubSessionRow {
 }
 
 let _lastSyncedRelayBridge: Partial<PcAppRelaysBridge> | null = null;
-let _lastSyncedPrimaryAccountUserId: string | null | undefined;
+let _verifiedPrimaryAccountUserId: string | null | undefined;
+let _inFlightPrimaryAccountSync: {
+  bridge: Partial<PcAppRelaysBridge>;
+  userId: string | null;
+  epoch: number;
+  promise: Promise<{ ok: true } | PcAppRelayErrorResult>;
+} | null = null;
+let _primaryAccountSyncEpoch = 0;
 let _unsubscribeAuthIdentityForPcRelays: (() => void) | null = null;
 
-function syncPrimaryAccountToPcRelayBridge(bridge: Partial<PcAppRelaysBridge>): void {
-  if (typeof bridge.setActiveAccount !== 'function') return;
-  let userId: string | null = null;
+function readCurrentExpectedPrimaryUserId(): string | null {
   try {
-    userId = getExpectedUserId() ?? null;
+    const raw = getExpectedUserId();
+    return typeof raw === 'string' && raw.trim() ? raw.trim() : null;
   } catch {
-    userId = null;
+    return null;
   }
-  if (_lastSyncedRelayBridge === bridge && _lastSyncedPrimaryAccountUserId === userId) {
-    return;
+}
+
+function resetBridgeSyncCacheIfChanged(bridge: Partial<PcAppRelaysBridge>): void {
+  if (_lastSyncedRelayBridge !== bridge) {
+    _lastSyncedRelayBridge = bridge;
+    _verifiedPrimaryAccountUserId = undefined;
+    _inFlightPrimaryAccountSync = null;
+    _primaryAccountSyncEpoch += 1;
   }
-  _lastSyncedRelayBridge = bridge;
-  _lastSyncedPrimaryAccountUserId = userId;
+}
+
+function startOrReusePrimaryAccountSync(
+  bridge: Partial<PcAppRelaysBridge>,
+): Promise<{ ok: true } | PcAppRelayErrorResult> {
+  resetBridgeSyncCacheIfChanged(bridge);
+  if (typeof bridge.setActiveAccount !== 'function') {
+    return Promise.resolve({ ok: true });
+  }
+  const userId = readCurrentExpectedPrimaryUserId();
+  if (_verifiedPrimaryAccountUserId === userId) {
+    return Promise.resolve({ ok: true });
+  }
+  if (
+    _inFlightPrimaryAccountSync
+    && _inFlightPrimaryAccountSync.bridge === bridge
+    && _inFlightPrimaryAccountSync.userId === userId
+  ) {
+    return _inFlightPrimaryAccountSync.promise;
+  }
+
+  const epoch = ++_primaryAccountSyncEpoch;
+  if (_verifiedPrimaryAccountUserId !== undefined && _verifiedPrimaryAccountUserId !== userId) {
+    _verifiedPrimaryAccountUserId = undefined;
+  }
+  let rawPromise: Promise<{ ok: true } | PcAppRelayErrorResult>;
   try {
-    const result = bridge.setActiveAccount({ userId });
-    if (result && typeof (result as Promise<unknown>).catch === 'function') {
-      void (result as Promise<unknown>).catch(() => {});
-    }
-  } catch {
-    // Ignore mock/bridge sync errors so callers stay resilient.
+    rawPromise = Promise.resolve(bridge.setActiveAccount({ userId }));
+  } catch (err) {
+    return Promise.resolve({
+      ok: false,
+      error: err instanceof Error ? err.message : EXTERNAL_RELAY_BRIDGE_ERRORS.NOT_SIGNED_IN,
+    });
   }
+  const trackedPromise = rawPromise.then(
+    (res) => {
+      const normalizedRes: { ok: true } | PcAppRelayErrorResult =
+        res && typeof res === 'object' && 'ok' in res
+          ? res
+          : { ok: false, error: EXTERNAL_RELAY_BRIDGE_ERRORS.NOT_SIGNED_IN };
+      if (_inFlightPrimaryAccountSync?.epoch === epoch) {
+        _inFlightPrimaryAccountSync = null;
+      }
+      if (
+        epoch === _primaryAccountSyncEpoch
+        && _lastSyncedRelayBridge === bridge
+        && readCurrentExpectedPrimaryUserId() === userId
+      ) {
+        _verifiedPrimaryAccountUserId = normalizedRes.ok ? userId : undefined;
+      }
+      return normalizedRes;
+    },
+    (err) => {
+      if (_inFlightPrimaryAccountSync?.epoch === epoch) {
+        _inFlightPrimaryAccountSync = null;
+      }
+      if (epoch === _primaryAccountSyncEpoch && _lastSyncedRelayBridge === bridge) {
+        _verifiedPrimaryAccountUserId = undefined;
+      }
+      return {
+        ok: false as const,
+        error: err instanceof Error ? err.message : EXTERNAL_RELAY_BRIDGE_ERRORS.NOT_SIGNED_IN,
+      };
+    },
+  );
+  _inFlightPrimaryAccountSync = { bridge, userId, epoch, promise: trackedPromise };
+  return trackedPromise;
+}
+
+async function ensurePcPrimaryAccountSynced(
+  bridge: PcAppRelaysBridge,
+): Promise<{ ok: true } | PcAppRelayErrorResult> {
+  if (typeof bridge.setActiveAccount !== 'function') {
+    return { ok: true };
+  }
+  const targetUserId = readCurrentExpectedPrimaryUserId();
+  const syncRes = await startOrReusePrimaryAccountSync(bridge);
+  if (
+    _lastSyncedRelayBridge !== bridge
+    || readCurrentExpectedPrimaryUserId() !== targetUserId
+  ) {
+    return { ok: false, error: EXTERNAL_RELAY_BRIDGE_ERRORS.REQUEST_CANCELED };
+  }
+  return syncRes;
 }
 
 /** Return the PC App Electron multi-relay IPC bridge when present and well-formed. */
@@ -201,14 +287,14 @@ export function getPcAppRelaysBridge(): PcAppRelaysBridge | null {
           | Partial<PcAppRelaysBridge>
           | undefined;
         if (current && typeof current === 'object') {
-          syncPrimaryAccountToPcRelayBridge(current);
+          void startOrReusePrimaryAccountSync(current);
         }
       });
     } catch {
       // Partial test mocks of ./api.js may omit subscribeAuthIdentityChange.
     }
   }
-  syncPrimaryAccountToPcRelayBridge(relays);
+  void startOrReusePrimaryAccountSync(relays);
   return relays as PcAppRelaysBridge;
 }
 
@@ -323,6 +409,8 @@ function parseResponseBody<T>(status: number, bodyText: string, contentType: str
 export async function listExternalRelays(primaryBaseUrl?: string | null): Promise<ExternalRelayProfile[]> {
   const pcBridge = getPcAppRelaysBridge();
   if (pcBridge) {
+    const synced = await ensurePcPrimaryAccountSynced(pcBridge);
+    if (!synced.ok) return [];
     const res = await pcBridge.listSaved();
     if (!res.ok) return [];
     return res.relays
@@ -421,6 +509,8 @@ export async function authorizeExternalRelayFromSession(origin: string): Promise
       error: isNative() ? 'session_authorize_unsupported' : MULTI_RELAY_UNSUPPORTED_ERROR,
     };
   }
+  const synced = await ensurePcPrimaryAccountSynced(pcBridge);
+  if (!synced.ok) return synced;
   return pcBridge.authorizeFromSession({ origin: normalized });
 }
 
@@ -435,6 +525,8 @@ export async function loginExternalRelayWithPassword(
 
   const pcBridge = getPcAppRelaysBridge();
   if (pcBridge) {
+    const synced = await ensurePcPrimaryAccountSynced(pcBridge);
+    if (!synced.ok) return synced;
     return pcBridge.loginWithPassword({ origin: normalized, username, password });
   }
 
@@ -535,6 +627,8 @@ export async function saveExternalRelayApiKey(
 
   const pcBridge = getPcAppRelaysBridge();
   if (pcBridge) {
+    const synced = await ensurePcPrimaryAccountSynced(pcBridge);
+    if (!synced.ok) return synced;
     return pcBridge.saveApiKey({ origin: normalized, apiKey });
   }
 
@@ -590,6 +684,8 @@ export async function disconnectExternalRelay(origin: string): Promise<ExternalR
 
   const pcBridge = getPcAppRelaysBridge();
   if (pcBridge) {
+    const synced = await ensurePcPrimaryAccountSynced(pcBridge);
+    if (!synced.ok) return synced;
     return pcBridge.removeCredential({ origin: normalized });
   }
 
@@ -686,6 +782,10 @@ export async function relayApiFetch<T = unknown>(
 
   const pcBridge = getPcAppRelaysBridge();
   if (pcBridge) {
+    const synced = await ensurePcPrimaryAccountSynced(pcBridge);
+    if (!synced.ok) {
+      throw new ApiError(0, synced.error || EXTERNAL_RELAY_BRIDGE_ERRORS.NOT_SIGNED_IN);
+    }
     const res = await pcBridge.fetch({
       origin: normalized,
       path: safePath,
