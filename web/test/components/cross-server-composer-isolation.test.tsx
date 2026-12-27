@@ -382,10 +382,10 @@ describe('Cross-server & cross-relay composer / main-chat float isolation', () =
     expect(ctxMatch![1]).toContain('boundRenderConnected');
     expect(ctxMatch![1]).toContain('activeAggregateRelayUrl');
 
-    // No JSX prop ws={wsRef.current} or non-lifecycle ws: wsRef.current (only commitOwnedServerSwitch handoff remains)
+    // No JSX prop ws={wsRef.current} or ws: wsRef.current anywhere in app.tsx
     expect(appSrc).not.toMatch(/ws=\{wsRef\.current/);
     expect(appSrc).toMatch(/dispatchGlobalVoiceTextToActiveSession\(\{[\s\S]*?ws:\s*getCurrentBoundWs\(liveTarget\.serverId,\s*liveTarget\)[\s\S]*?externalRelayOrigin:\s*liveTarget\.externalRelayOrigin/);
-    expect(appSrc.match(/\bws:\s*wsRef\.current\b/g) ?? []).toHaveLength(1);
+    expect(appSrc.match(/\bws:\s*wsRef\.current\b/g) ?? []).toHaveLength(0);
 
     // No unconditional render-time overwrite of sessionsServerIdRef
     expect(appSrc).not.toMatch(/\n  sessionsServerIdRef\.current = selectedServerId;\n/);

@@ -6113,6 +6113,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const [connected, setConnected] = useState(false);
   const [connecting, setConnecting] = useState(false);
   const [daemonOnline, setDaemonOnline] = useState(false);
+  const daemonOnlineRef = useRef(daemonOnline);
+  daemonOnlineRef.current = daemonOnline;
   // Set when the daemon announces it just spawned its upgrade script
   // (DAEMON_MSG.UPGRADING), so the version badge shows "upgrading…" through the
   // restart/disconnect instead of a bare offline flash. Cleared on the next
@@ -11502,6 +11504,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       setManualDashboard(false);
       dashboardReturnWorkspaceRef.current = null;
       const openedScope = { serverId: opened.server.id, accountUserId: entry.accountUserId ?? null };
+      const hadActiveAggregateRelay = activeAggregateRelayUrlRef.current !== null;
       setSelectedServerAccountScopeState(openedScope);
       setSelectedServerAccountScope(openedScope);
       syncActiveBoundTargetSnapshot({
@@ -11510,6 +11513,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         shareTarget: opened.target,
         accountUserId: openedScope.accountUserId,
       });
+      if (hadActiveAggregateRelay) {
+        setActiveAggregateRelayUrl(null);
+      }
       setSelectedServerId(opened.server.id);
       setSelectedServerName(opened.server.name);
       setServers((prev) => (
@@ -17526,6 +17532,90 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     return refresh;
   }, []);
 
+  const snapshotLeavingPrimaryServerForPool = useCallback((leavingWs: WsClient | null) => {
+    const leavingServerIdForPool = selectedServerIdRef.current;
+    const activeAuth = authRef.current;
+    if (
+      !activeAuth
+      || !leavingServerIdForPool
+      || selectedShareTargetRef.current
+      || activeAggregateRelayUrlRef.current
+    ) {
+      return;
+    }
+    const leavingAcct = ownedServerIdsRef.current.has(leavingServerIdForPool)
+      ? null
+      : (serversRef.current.find((srv) => srv.id === leavingServerIdForPool)?.accountUserId ?? null);
+    const leavingAccountScopeKey = buildAggregateWsAccountScope(activeAuth.baseUrl, activeAuth.userId, leavingAcct);
+    const leavingPoolKey = buildAggregateWsPoolKey(
+      leavingAccountScopeKey,
+      leavingServerIdForPool,
+      null,
+    );
+    const isLeavingOwnedOrCompanion = ownedServerIdsRef.current.has(leavingServerIdForPool)
+      || companionServerIdsRef.current.has(leavingServerIdForPool);
+    const wsOwner = wsOwnerRef.current;
+    const ownerMatchesLeaving = Boolean(
+      leavingWs
+      && wsOwner
+      && wsOwner.ws === leavingWs
+      && wsOwner.serverId === leavingServerIdForPool
+      && wsOwner.accountScopeKey === leavingAccountScopeKey
+      && wsOwner.shareTargetKey === 'owned'
+      && (wsOwner.poolKey === null || wsOwner.poolKey === leavingPoolKey),
+    );
+    const leavingHasSessions = sessionsServerIdRef.current === leavingServerIdForPool;
+    const leavingHasSubs = loadedServerId === leavingServerIdForPool;
+    if (leavingWs && ownerMatchesLeaving && isLeavingOwnedOrCompanion) {
+      const isMobilePoolRuntime = isConstrainedMobileRuntime() || isMobileDevice() || (isNative() && !isNativeMacDesktop());
+      const leavingSnapshotPatch = {
+        connected: Boolean(leavingWs.connected),
+        daemonOnline: daemonOnlineRef.current,
+        sessions: leavingHasSessions ? sessionsRef.current : [],
+        sessionsLoaded: leavingHasSessions ? sessionsLoadedRef.current : false,
+        subSessions: leavingHasSubs ? rawSubSessionsRef.current : [],
+        subSessionsLoaded: leavingHasSubs,
+        authoritativeMainCatalog: authoritativeMainCatalogRef.current?.serverId === leavingServerIdForPool
+          ? authoritativeMainCatalogRef.current
+          : null,
+        wsAuthoritativeEpoch: wsAuthoritativeServerEpochRef.current?.serverId === leavingServerIdForPool
+          ? wsAuthoritativeServerEpochRef.current
+          : null,
+        updatedAt: Date.now(),
+      };
+      aggregateWsPool.adoptActive({
+        key: leavingPoolKey,
+        serverId: leavingServerIdForPool,
+        accountScopeKey: leavingAccountScopeKey,
+        shareTarget: null,
+        ws: leavingWs,
+        maxEntries: getAggregateWsPoolMax(isMobilePoolRuntime),
+        snapshotPatch: leavingSnapshotPatch,
+      });
+      attachBackgroundSubSessionRefresher(leavingPoolKey, leavingServerIdForPool, activeAuth, leavingAcct);
+      if (wsOwnerRef.current?.ws === leavingWs) {
+        wsOwnerRef.current = { ...wsOwnerRef.current, poolKey: leavingPoolKey };
+      }
+    } else {
+      aggregateWsPool.updateSnapshot(leavingPoolKey, (prev) => ({
+        ...prev,
+        connected: ownerMatchesLeaving ? Boolean(leavingWs?.connected) : prev.connected,
+        daemonOnline: ownerMatchesLeaving ? daemonOnlineRef.current : prev.daemonOnline,
+        sessions: leavingHasSessions ? sessionsRef.current : prev.sessions,
+        sessionsLoaded: leavingHasSessions ? sessionsLoadedRef.current : prev.sessionsLoaded,
+        subSessions: leavingHasSubs ? rawSubSessionsRef.current : prev.subSessions,
+        subSessionsLoaded: leavingHasSubs ? true : prev.subSessionsLoaded,
+        authoritativeMainCatalog: authoritativeMainCatalogRef.current?.serverId === leavingServerIdForPool
+          ? authoritativeMainCatalogRef.current
+          : prev.authoritativeMainCatalog,
+        wsAuthoritativeEpoch: wsAuthoritativeServerEpochRef.current?.serverId === leavingServerIdForPool
+          ? wsAuthoritativeServerEpochRef.current
+          : prev.wsAuthoritativeEpoch,
+        updatedAt: Date.now(),
+      }));
+    }
+  }, [attachBackgroundSubSessionRefresher, loadedServerId]);
+
   const commitOwnedServerSwitch = useStableCallback((
     serverId: string,
     serverName?: string | null,
@@ -17537,87 +17627,17 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       scrollToBottom?: boolean;
     },
   ) => {
-    const leavingServerIdForPool = selectedServerIdRef.current;
+    const outgoingServerId = selectedServerIdRef.current;
     const isAggSwitch = Boolean(options?.preserveAggregateView || aggregateViewActiveRef.current);
     const activeAuth = authRef.current;
     if (
       isAggSwitch
-      && activeAuth
-      && leavingServerIdForPool
-      && leavingServerIdForPool !== serverId
+      && outgoingServerId
+      && outgoingServerId !== serverId
       && !selectedShareTargetRef.current
+      && !activeAggregateRelayUrlRef.current
     ) {
-      const leavingAcct = ownedServerIdsRef.current.has(leavingServerIdForPool)
-        ? null
-        : (serversRef.current.find((srv) => srv.id === leavingServerIdForPool)?.accountUserId ?? null);
-      const leavingAccountScopeKey = buildAggregateWsAccountScope(activeAuth.baseUrl, activeAuth.userId, leavingAcct);
-      const leavingPoolKey = buildAggregateWsPoolKey(
-        leavingAccountScopeKey,
-        leavingServerIdForPool,
-        null,
-      );
-      const isLeavingOwnedOrCompanion = ownedServerIdsRef.current.has(leavingServerIdForPool)
-        || companionServerIdsRef.current.has(leavingServerIdForPool);
-      const wsOwner = wsOwnerRef.current;
-      const ownerMatchesLeaving = Boolean(
-        wsRef.current
-        && wsOwner
-        && wsOwner.ws === wsRef.current
-        && wsOwner.serverId === leavingServerIdForPool
-        && wsOwner.accountScopeKey === leavingAccountScopeKey
-        && wsOwner.shareTargetKey === 'owned'
-        && (wsOwner.poolKey === null || wsOwner.poolKey === leavingPoolKey),
-      );
-      const leavingHasSessions = sessionsServerIdRef.current === leavingServerIdForPool;
-      const leavingHasSubs = loadedServerId === leavingServerIdForPool;
-      if (wsRef.current && ownerMatchesLeaving && isLeavingOwnedOrCompanion) {
-        const isMobilePoolRuntime = isConstrainedMobileRuntime() || isMobileDevice() || (isNative() && !isNativeMacDesktop());
-        const leavingSnapshotPatch = {
-          connected: Boolean(wsRef.current.connected),
-          daemonOnline: daemonOnlineRef.current,
-          sessions: leavingHasSessions ? sessionsRef.current : [],
-          sessionsLoaded: leavingHasSessions ? sessionsLoadedRef.current : false,
-          subSessions: leavingHasSubs ? rawSubSessionsRef.current : [],
-          subSessionsLoaded: leavingHasSubs,
-          authoritativeMainCatalog: authoritativeMainCatalogRef.current?.serverId === leavingServerIdForPool
-            ? authoritativeMainCatalogRef.current
-            : null,
-          wsAuthoritativeEpoch: wsAuthoritativeServerEpochRef.current?.serverId === leavingServerIdForPool
-            ? wsAuthoritativeServerEpochRef.current
-            : null,
-          updatedAt: Date.now(),
-        };
-        aggregateWsPool.adoptActive({
-          key: leavingPoolKey,
-          serverId: leavingServerIdForPool,
-          accountScopeKey: leavingAccountScopeKey,
-          shareTarget: null,
-          ws: wsRef.current,
-          maxEntries: getAggregateWsPoolMax(isMobilePoolRuntime),
-          snapshotPatch: leavingSnapshotPatch,
-        });
-        attachBackgroundSubSessionRefresher(leavingPoolKey, leavingServerIdForPool, activeAuth, leavingAcct);
-        if (wsOwnerRef.current?.ws === wsRef.current) {
-          wsOwnerRef.current = { ...wsOwnerRef.current, poolKey: leavingPoolKey };
-        }
-      } else {
-        aggregateWsPool.updateSnapshot(leavingPoolKey, (prev) => ({
-          ...prev,
-          connected: ownerMatchesLeaving ? Boolean(wsRef.current?.connected) : prev.connected,
-          daemonOnline: ownerMatchesLeaving ? daemonOnlineRef.current : prev.daemonOnline,
-          sessions: leavingHasSessions ? sessionsRef.current : prev.sessions,
-          sessionsLoaded: leavingHasSessions ? sessionsLoadedRef.current : prev.sessionsLoaded,
-          subSessions: leavingHasSubs ? rawSubSessionsRef.current : prev.subSessions,
-          subSessionsLoaded: leavingHasSubs ? true : prev.subSessionsLoaded,
-          authoritativeMainCatalog: authoritativeMainCatalogRef.current?.serverId === leavingServerIdForPool
-            ? authoritativeMainCatalogRef.current
-            : prev.authoritativeMainCatalog,
-          wsAuthoritativeEpoch: wsAuthoritativeServerEpochRef.current?.serverId === leavingServerIdForPool
-            ? wsAuthoritativeServerEpochRef.current
-            : prev.wsAuthoritativeEpoch,
-          updatedAt: Date.now(),
-        }));
-      }
+      snapshotLeavingPrimaryServerForPool(wsRef.current);
     }
     const targetAccountUserIdForPool = ownedServerIdsRef.current.has(serverId)
       ? null
@@ -17652,6 +17672,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       selectedServerIdRef.current
       && selectedServerIdRef.current !== serverId
       && !selectedShareTargetRef.current
+      && !activeAggregateRelayUrlRef.current
       && wsAuthoritativeServerEpochRef.current?.serverId === selectedServerIdRef.current
     ) {
       const leavingServerId = selectedServerIdRef.current;
@@ -17699,7 +17720,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     initialSharedTabRestoreRef.current = null;
     sharedHashRestoreStartedRef.current = true;
     setSharedHashRestorePending(false);
-    if (selectedServerIdRef.current !== serverId) {
+    if (selectedServerIdRef.current !== serverId || activeAggregateRelayUrlRef.current !== null) {
       pendingServerSwitchScrollRef.current = (options?.scrollToBottom === false || hotPoolEntry) ? null : serverId;
     }
     const targetAccountUserId = ownedServerIdsRef.current.has(serverId)
@@ -17827,11 +17848,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       pendingAggregateTargetRef.current = null;
       setAggregateViewActive(false);
     }
-    if (activeAggregateRelayUrlRef.current !== null) {
-      activeAggregateRelayUrlRef.current = null;
-      activeBoundTargetRef.current = { ...activeBoundTargetRef.current, externalRelayOrigin: null };
-      setActiveAggregateRelayUrl(null);
-    }
     if (!options?.preserveDashboardTabCandidate) {
       pendingDashboardTabCandidateRef.current = null;
     }
@@ -17881,6 +17897,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
     const alreadyOnOwnedServer =
       selectedServerIdRef.current === serverId
+      && activeAggregateRelayUrlRef.current === null
       && selectedShareTarget === null
       && selectedSharedEntryId === null
       && !manualDashboard;
@@ -21878,8 +21895,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   remoteDesktopWorkspaceMinimizedRef.current = remoteDesktopWorkspaceMinimized;
   const remoteDesktopWallMinimizedRef = useRef(remoteDesktopWallMinimized);
   remoteDesktopWallMinimizedRef.current = remoteDesktopWallMinimized;
-  const daemonOnlineRef = useRef(daemonOnline);
-  daemonOnlineRef.current = daemonOnline;
   const minimizeRemoteDesktopSurface = useCallback((
     selector: string,
     setMinimized: (value: boolean) => void,
@@ -22708,6 +22723,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       const isSwitchingRelayOrServer = activeAggregateRelayUrlRef.current !== targetRelayOrigin
         || selectedServerIdRef.current !== tab.serverId;
       if (isSwitchingRelayOrServer) {
+        if (!activeAggregateRelayUrlRef.current) {
+          snapshotLeavingPrimaryServerForPool(getCurrentBoundWs());
+        }
         const extUserId = relayProfile?.userId ?? null;
         const targetScope = buildAggregateWsAccountScope(targetRelayOrigin, extUserId, null);
         const targetPoolKey = buildAggregateWsPoolKey(targetScope, tab.serverId, null);
@@ -22749,44 +22767,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       setActiveSession(tab.sessionName, { remember: false, preserveSingleServerMemory: true });
       return;
     }
-    if (activeAggregateRelayUrlRef.current !== null) {
-      const primaryAuth = authRef.current;
-      const primaryAcct = ownedServerIdsRef.current.has(tab.serverId)
-        ? null
-        : (serversRef.current.find((srv) => srv.id === tab.serverId)?.accountUserId ?? null);
-      syncActiveBoundTargetSnapshot({
-        serverId: tab.serverId,
-        externalRelayOrigin: null,
-        shareTarget: null,
-        accountUserId: primaryAcct,
-      });
-      setActiveAggregateRelayUrl(null);
-      const primaryPoolKey = primaryAuth
-        ? buildAggregateWsPoolKey(buildAggregateWsAccountScope(primaryAuth.baseUrl, primaryAuth.userId, primaryAcct), tab.serverId, null)
-        : null;
-      const primarySnap = primaryPoolKey ? aggregateWsPool.getSnapshot(primaryPoolKey) : null;
-      if (primarySnap && primarySnap.sessionsLoaded) {
-        sessionsServerIdRef.current = tab.serverId;
-        setSessions(primarySnap.sessions);
-        sessionsRef.current = primarySnap.sessions;
-        setSessionsLoaded(true);
-        sessionsLoadedRef.current = true;
-        setDaemonOnline(primarySnap.daemonOnline ?? false);
-        daemonOnlineRef.current = primarySnap.daemonOnline ?? false;
-        setConnected(primarySnap.connected);
-        setConnecting(!primarySnap.connected);
-      } else {
-        sessionsServerIdRef.current = null;
-        setSessions([]);
-        sessionsRef.current = [];
-        setSessionsLoaded(false);
-        sessionsLoadedRef.current = false;
-        setDaemonOnline(false);
-        daemonOnlineRef.current = false;
-        setConnected(false);
-        setConnecting(true);
-      }
-    }
+    const returningFromExternalRelay = activeAggregateRelayUrlRef.current !== null;
     const isSharedServer = tab.isSharedIn || isWorkspaceSharedServer(tab.serverId);
     if (isNavDebugEnabled()) {
       recordNavDebug({
@@ -22965,7 +22946,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     }
     if (isSharedServer && resolvedSharedEntry) {
       if (
-        tab.serverId === selectedServerIdRef.current
+        !returningFromExternalRelay
+        && tab.serverId === selectedServerIdRef.current
         && selectedShareTargetRef.current
         && selectedSharedEntryIdRef.current === resolvedSharedEntry.id
       ) {
@@ -22984,7 +22966,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       return;
     }
     cancelMismatchedWorkspaceSharedOpen();
-    if (tab.serverId === selectedServerIdRef.current && !selectedShareTargetRef.current) {
+    if (!returningFromExternalRelay && tab.serverId === selectedServerIdRef.current && !selectedShareTargetRef.current) {
       const sameServerAuthoritative = authoritativeMainCatalogRef.current?.serverId === tab.serverId
         && authoritativeMainCatalogRef.current.complete === true;
       if (!sameServerAuthoritative && !navigableMainSessionsRef.current.some((s) => s.name === tab.sessionName)) {
@@ -23289,7 +23271,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setAggregateViewActive(false);
     if (isSharedServer && resolvedSharedEntry) {
       if (
-        tab.serverId === selectedServerIdRef.current
+        activeAggregateRelayUrlRef.current === null
+        && tab.serverId === selectedServerIdRef.current
         && selectedShareTargetRef.current
         && selectedSharedEntryIdRef.current === resolvedSharedEntry.id
       ) {
@@ -23304,7 +23287,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       });
       return;
     }
-    if (tab.serverId === selectedServerIdRef.current && !selectedShareTargetRef.current) {
+    if (
+      activeAggregateRelayUrlRef.current === null
+      && tab.serverId === selectedServerIdRef.current
+      && !selectedShareTargetRef.current
+    ) {
       cancelMismatchedWorkspaceSharedOpen();
       selectMainSessionTabNavRef.current(tab.sessionName);
       return;

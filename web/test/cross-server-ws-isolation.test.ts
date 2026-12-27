@@ -526,5 +526,26 @@ describe('Cross-server & cross-relay WS target isolation', () => {
     requireSnippet('askAnswerFailure', 'failure={askAnswerFailure}', 'recordSubmittedQuestionAnswer(', 'getCurrentBoundWs(targetServerId)');
     requireSnippet('global-keydown-listener', 'if (isImeComposingKeyEvent(e)) return;', 'document.addEventListener(\'keydown\', handler);', 'isSameBoundTargetSnapshot(activeBoundTargetRef.current, boundTarget)');
     requireSnippet('global-paste-listener', 'const handler = (e: ClipboardEvent) => {', 'document.addEventListener(\'paste\', handler);', 'isSameBoundTargetSnapshot(activeBoundTargetRef.current, boundTarget)');
+
+    // External -> primary return must never commit target snapshot before validation / shared open finishes
+    const selectAggPrimaryReturnRange = findRange(
+      'selectAggregateTab-primary-return',
+      'const returningFromExternalRelay = activeAggregateRelayUrlRef.current !== null;',
+      'const selectAggregateTabRef =',
+    );
+    const selectAggPrimaryReturnSrc = source.slice(...selectAggPrimaryReturnRange);
+    expect(selectAggPrimaryReturnSrc).not.toContain('syncActiveBoundTargetSnapshot(');
+    expect(selectAggPrimaryReturnSrc).not.toContain('setActiveAggregateRelayUrl(null)');
+
+    const handleSelectServerEarlyRange = findRange(
+      'handleSelectServer-before-commit',
+      'const handleSelectServer = useStableCallback(async (',
+      'const alreadyOnOwnedServer =',
+    );
+    const handleSelectServerEarlySrc = source.slice(...handleSelectServerEarlyRange);
+    expect(handleSelectServerEarlySrc).not.toContain('activeAggregateRelayUrlRef.current = null');
+    expect(handleSelectServerEarlySrc).not.toContain('setActiveAggregateRelayUrl(null)');
+    requireSnippet('alreadyOnOwnedServer-relay-check', 'const alreadyOnOwnedServer =', 'if (alreadyOnOwnedServer)', 'activeAggregateRelayUrlRef.current === null');
+    requireSnippet('handleOpenSharedEntry-relay-clear', 'const openedScope = { serverId: opened.server.id', 'setSelectedServerId(opened.server.id);', 'setActiveAggregateRelayUrl(null);');
   });
 });
