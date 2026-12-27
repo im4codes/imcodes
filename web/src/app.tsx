@@ -1181,6 +1181,9 @@ type AppToast = {
   openRepoLatest?: boolean;
   failedJobName?: string;
   failedStepName?: string;
+  serverId?: string | null;
+  externalRelayOrigin?: string | null;
+  accountUserId?: string | null;
 };
 
 type PendingNewDevicePushPrompt = NewDevicePushPromptServer & {
@@ -11534,6 +11537,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     clearAllIdleAlertTimers();
     setIdleAlerts(new Set());
     setIdleFlashTokens(new Map());
+    setToasts((prev) => prev.filter((toast) => !toast.sessionName && toast.kind !== 'idle' && !toast.openRepoLatest));
     setDetectedModels(new Map());
     setSubUsages(new Map());
     setP2pSessionNames(new Set());
@@ -16039,9 +16043,18 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           triggerIdleAlert(sessionName);
         }
         flashIdleSession(sessionName);
-        // Always show a toast (main + sub sessions)
+        // Always show a toast (main + sub sessions), anchored to its source target tuple.
         const id = Date.now();
-        setToasts((prev) => [...prev, { id, sessionName, project: displayProject, kind: 'idle' }]);
+        const toastAccountUserId = activeRelayOriginForSocket ? null : (activeAskAccountUserIdRef.current ?? authRef.current?.userId ?? null);
+        setToasts((prev) => [...prev, {
+          id,
+          sessionName,
+          project: displayProject,
+          kind: 'idle',
+          serverId: targetServerId ?? null,
+          externalRelayOrigin: activeRelayOriginForSocket ?? null,
+          accountUserId: toastAccountUserId,
+        }]);
         setTimeout(() => setToasts((prev) => prev.filter((t) => t.id !== id)), 5000);
       }
       if (msg.type === 'session.notification') {
@@ -16068,7 +16081,18 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           agentType,
         });
         const id = Date.now();
-        setToasts((prev) => [...prev, { id, sessionName, project: displayProject, kind: 'notification', title: msg.title, message: msg.message }]);
+        const toastAccountUserId = activeRelayOriginForSocket ? null : (activeAskAccountUserIdRef.current ?? authRef.current?.userId ?? null);
+        setToasts((prev) => [...prev, {
+          id,
+          sessionName,
+          project: displayProject,
+          kind: 'notification',
+          title: msg.title,
+          message: msg.message,
+          serverId: targetServerId ?? null,
+          externalRelayOrigin: activeRelayOriginForSocket ?? null,
+          accountUserId: toastAccountUserId,
+        }]);
         setTimeout(() => setToasts((prev) => prev.filter((t) => t.id !== id)), 8000);
       }
       if (msg.type === PROVIDER_AUTH_MSG.STATE) {
@@ -16122,12 +16146,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             : (typeof msg.id === 'string' && msg.id ? `deck_sub_${msg.id}` : ''));
         if (msg.errorCode === CODEX_UNSUPPORTED_PRESET_PROTOCOL_ERROR_CODE) {
           const id = Date.now() + Math.random();
+          const toastAccountUserId = activeRelayOriginForSocket ? null : (activeAskAccountUserIdRef.current ?? authRef.current?.userId ?? null);
           setToasts((prev) => [...prev, {
             id,
             sessionName: errTargetSession,
             project: msg.project ?? '',
             kind: 'error',
             title: trans('ccPreset.codexChatIncompatible'),
+            serverId: targetServerId ?? null,
+            externalRelayOrigin: activeRelayOriginForSocket ?? null,
+            accountUserId: toastAccountUserId,
           }]);
           setTimeout(() => setToasts((prev) => prev.filter((x) => x.id !== id)), 8000);
         }
@@ -28343,7 +28371,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 }
                 if (aggregateViewActive && auth && !selectedShareTarget) {
                   for (const resident of aggregateResidentPanes) {
-                    if (resident.serverId === activeServerIdNow) continue;
+                    if (resident.serverId === activeServerIdNow && !activeAggregateRelayUrl) continue;
                     if (renderedKeys.has(resident.key)) continue;
                     const residentAcct = ownedServerIdsRef.current.has(resident.serverId)
                       ? null
@@ -28419,11 +28447,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 externalRelayOrigin={paneExternalRelayOrigin}
                 onOpenRemoteDesktop={openRemoteDesktop}
                 onPendingQuestion={(sessionName, q) => {
-                  if (paneServerId !== selectedServerIdRef.current) return;
+                  if (paneServerId !== selectedServerIdRef.current || (paneExternalRelayOrigin ?? null) !== (activeAggregateRelayUrlRef.current ?? null)) return;
                   surfaceAskQuestionFromHistory(sessionName, q);
                 }}
                 onReconcilePendingQuestions={(sessionName, snapshot) => {
-                  if (paneServerId !== selectedServerIdRef.current) return;
+                  if (paneServerId !== selectedServerIdRef.current || (paneExternalRelayOrigin ?? null) !== (activeAggregateRelayUrlRef.current ?? null)) return;
                   reconcilePendingQuestionsFromHistory(sessionName, snapshot);
                 }}
                 onAskAnswer={(toolUseId, answer, eventId) => submitAskQuestionAnswer(
@@ -28471,7 +28499,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 onFocusFn={(fn) => termFocusFnsRef.current.set(paneSessionKey, fn)}
                 onChatScrollFn={(fn) => {
                   const dispose = chatScrollFnsRef.current.set(paneSessionKey, fn);
-                  if (paneServerId === selectedServerIdRef.current && pendingChatScrollSessionRef.current === s.name) {
+                  if (paneServerId === selectedServerIdRef.current && (paneExternalRelayOrigin ?? null) === (activeAggregateRelayUrlRef.current ?? null) && pendingChatScrollSessionRef.current === s.name) {
                     runRegisteredMainChatScroll(s.name, fn, true);
                   }
                   return dispose;
@@ -28489,22 +28517,22 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 onDiff={(apply) => registerDiffApplyer(s.name, apply, paneServerId, paneExternalRelayOrigin)}
                 onHistory={(apply) => registerHistoryApplyer(s.name, apply, paneServerId, paneExternalRelayOrigin)}
                 onStopProject={(project) => {
-                  if (paneServerId !== selectedServerIdRef.current) return;
+                  if (paneServerId !== selectedServerIdRef.current || (paneExternalRelayOrigin ?? null) !== (activeAggregateRelayUrlRef.current ?? null)) return;
                   handleStopProject(project);
                 }}
                 onErrorToast={showErrorToast}
                 onSuccessToast={showSuccessToast}
                 onOpenTaskConsole={openSupervisionTaskConsole}
                 onRestart={() => {
-                  if (paneServerId !== selectedServerIdRef.current) return;
+                  if (paneServerId !== selectedServerIdRef.current || (paneExternalRelayOrigin ?? null) !== (activeAggregateRelayUrlRef.current ?? null)) return;
                   handleRestartProject(s.project);
                 }}
                 onRenameSession={() => {
-                  if (paneServerId !== selectedServerIdRef.current) return;
+                  if (paneServerId !== selectedServerIdRef.current || (paneExternalRelayOrigin ?? null) !== (activeAggregateRelayUrlRef.current ?? null)) return;
                   setRenameRequest(s.name);
                 }}
                 onSettings={(openIntent) => {
-                  if (paneServerId !== selectedServerIdRef.current) return;
+                  if (paneServerId !== selectedServerIdRef.current || (paneExternalRelayOrigin ?? null) !== (activeAggregateRelayUrlRef.current ?? null)) return;
                   setSettingsTarget({ sessionName: s.name, sessionInstanceId: s.sessionInstanceId, runtimeEpoch: s.runtimeEpoch, activeModel: s.activeModel, requestedModel: s.requestedModel, modelDisplay: s.modelDisplay, providerId: s.providerId, label: s.label || '', description: s.description || '', cwd: s.projectDir || '', type: s.agentType || '', parentSession: null, transportConfig: s.transportConfig ?? null, supervisionMode: s.supervisionMode ?? null, openIntent, canControlAutomaticSupervision: canSharedActorControlSession(s.sharedState) && canSessionRoleOwnAutomaticSupervision(s.role) });
                 }}
                 onShareSession={isCurrentServerPane && !selectedShareTarget ? openShareDialogForSession : undefined}
@@ -28527,16 +28555,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   legacySessionPrefAccountUserIdRef.current,
                 ))}
                 onToggleSessionPin={(name) => {
-                  if (paneServerId !== selectedServerIdRef.current) return;
+                  if (paneServerId !== selectedServerIdRef.current || (paneExternalRelayOrigin ?? null) !== (activeAggregateRelayUrlRef.current ?? null)) return;
                   togglePinnedTab(name);
                 }}
                 onViewRepo={() => {
-                  if (paneServerId !== selectedServerIdRef.current) return;
+                  if (paneServerId !== selectedServerIdRef.current || (paneExternalRelayOrigin ?? null) !== (activeAggregateRelayUrlRef.current ?? null)) return;
                   setActiveSession(s.name);
                   openRepoPage({ sessionId: s.name, projectDir: s.projectDir, initialTab: 'branches' });
                 }}
                 onTransportConfigSaved={(transportConfig) => {
-                  if (paneServerId === selectedServerIdRef.current) {
+                  if (paneServerId === selectedServerIdRef.current && (paneExternalRelayOrigin ?? null) === (activeAggregateRelayUrlRef.current ?? null)) {
                     setSessions((prev) => prev.map((session) => (
                       session.name === s.name ? { ...session, transportConfig } : session
                     )));
@@ -28550,7 +28578,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   }
                 }}
                 getLatestSession={() => {
-                  if (paneServerId === selectedServerIdRef.current) {
+                  if (paneServerId === selectedServerIdRef.current && (paneExternalRelayOrigin ?? null) === (activeAggregateRelayUrlRef.current ?? null)) {
                     return sessionsRef.current.find((session) => session.name === s.name) ?? s;
                   }
                   if (panePoolKey) {
@@ -29486,6 +29514,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             const icon = run.status === 'success' ? '✅' : '❌';
             const failurePath = [run.failedJobName, run.failedStepName].filter(Boolean).join(' → ');
             const message = failurePath || run.conclusion || run.status;
+            const ciRelayOrigin = activeAggregateRelayUrlRef.current ?? null;
+            const ciAccountUserId = ciRelayOrigin ? null : (activeAskAccountUserIdRef.current ?? authRef.current?.userId ?? null);
             setToasts((prev) => [...prev, {
               id,
               sessionName: repoPanelSessionId ?? '',
@@ -29496,6 +29526,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               openRepoLatest: run.status === 'failure',
               failedJobName: run.failedJobName,
               failedStepName: run.failedStepName,
+              serverId: selectedServerId ?? null,
+              externalRelayOrigin: ciRelayOrigin,
+              accountUserId: ciAccountUserId,
             }]);
             setTimeout(() => setToasts((prev) => prev.filter((t) => t.id !== id)), 6000);
           }} focusLatestAction={repoFocusLatestAction} />
@@ -31006,6 +31039,17 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               class={`toast toast-${t.kind}`}
               role={t.kind === 'error' ? 'alert' : undefined}
               onClick={() => {
+                setToasts((prev) => prev.filter((x) => x.id !== t.id));
+                const isActionable = Boolean(t.sessionName || t.openRepoLatest || t.kind === 'idle');
+                if (isActionable) {
+                  const currentServerId = selectedServerIdRef.current ?? null;
+                  const currentRelay = activeAggregateRelayUrlRef.current ?? null;
+                  const currentAcct = currentRelay ? null : (activeAskAccountUserIdRef.current ?? authRef.current?.userId ?? null);
+                  if (t.externalRelayOrigin === undefined || t.accountUserId === undefined) return;
+                  if ((t.externalRelayOrigin ?? null) !== currentRelay) return;
+                  if ((t.accountUserId ?? null) !== (currentAcct ?? null)) return;
+                  if (t.serverId !== undefined && (t.serverId ?? null) !== currentServerId) return;
+                }
                 if (t.openRepoLatest) {
                   const focus = {
                     token: Date.now(),
@@ -31016,21 +31060,20 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   setRepoFocusLatestAction(focus);
                 }
                 if (t.sessionName) {
-                  // Reuse push notification navigation — handles sub-sessions, parent activation, etc.
+                  // Reuse push notification navigation using the toast's captured source tuple.
                   window.dispatchEvent(new CustomEvent('deck:navigate', {
                     detail: {
                       session: t.sessionName,
-                      serverId: selectedServerId,
+                      serverId: t.serverId ?? undefined,
                       preferWorkspaceAggregate: true,
-                      externalRelayOrigin: activeAggregateRelayUrlRef.current ?? null,
-                      accountUserId: activeAggregateRelayUrlRef.current ? null : (activeAskAccountUserIdRef.current ?? authRef.current?.userId ?? null),
+                      externalRelayOrigin: t.externalRelayOrigin ?? null,
+                      accountUserId: t.externalRelayOrigin ? null : (t.accountUserId ?? null),
                     },
                   }));
                 }
                 if (t.sessionName) {
                   dismissIdleAlerts([t.sessionName]);
                 }
-                setToasts((prev) => prev.filter((x) => x.id !== t.id));
               }}
             >
               <span class="toast-icon">{t.kind === 'notification' ? '🔔' : t.kind === 'error' ? '⚠' : '✓'}</span>

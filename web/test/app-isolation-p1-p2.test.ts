@@ -154,10 +154,15 @@ describe('app.tsx cross-server / cross-relay P1/P2 isolation regressions', () =>
     expect(src).toContain('pinnedTabsRef.current = scopedPinnedTabs;');
     expect(src).toContain('sortSessionsByTabOrder(visibleMainSessions, scopedTabOrder, scopedPinnedTabs)');
     expect(src).toContain('takeTrackedShareCancelScope(msg.commandId)');
-    // TaskPairStatusPanel producers emit full target scope (Round 3 P0 #3)
+    // TaskPairStatusPanel producers snapshot owning target scope at render time (Round 4 P0 #1)
     const panelSrc = readFileSync(path.resolve(__dirname, '../src/components/TaskPairStatusPanel.tsx'), 'utf8');
-    expect(panelSrc).toContain('externalRelayOrigin: activeScope?.externalRelayOrigin ?? null');
-    expect(panelSrc).toContain('...(serverId ? { serverId } : {}),');
+    expect(panelSrc).toContain('const panelScopeSnapshot = useMemo(() => {');
+    expect(panelSrc).toContain('...(panelScopeSnapshot.serverId ? { serverId: panelScopeSnapshot.serverId } : {}),');
+    expect(panelSrc).toContain('panelScopeSnapshot.externalRelayOrigin !== undefined');
+    // AppToast captures source target tuple at creation, prunes on switch, and validates on click (Round 4 P0 #1)
+    expect(src).toContain('serverId: targetServerId ?? null,');
+    expect(src).toContain('if (t.externalRelayOrigin === undefined || t.accountUserId === undefined) return;');
+    expect(src).toContain("setToasts((prev) => prev.filter((toast) => !toast.sessionName && toast.kind !== 'idle' && !toast.openRepoLatest));");
   });
 
   it('drops Share A late cancel refusal at dispatch boundary after switching to Share B on the same account/server/session (Round 3 P0 #1)', () => {

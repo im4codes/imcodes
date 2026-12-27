@@ -201,6 +201,8 @@ export function TaskPairStatusPanel({
   events,
   sessions,
   serverId,
+  externalRelayOrigin,
+  accountUserId,
   scopeSessionId,
   collapsedVisitKey,
   mobileAnchor,
@@ -213,6 +215,8 @@ export function TaskPairStatusPanel({
   events: readonly TimelineEvent[];
   sessions?: readonly SessionLabelEntry[];
   serverId?: string | null;
+  externalRelayOrigin?: string | null;
+  accountUserId?: string | null;
   scopeSessionId?: string | null;
   collapsedVisitKey?: string | null;
   mobileAnchor?: Element | null;
@@ -223,6 +227,32 @@ export function TaskPairStatusPanel({
   onPendingCollapseConsumed?: (nonce?: number) => void;
 }) {
   const { t, i18n } = useTranslation();
+  // Snapshot owning target scope for this panel instance so delayed clicks never
+  // re-tag actions with a newer global active target after switching server/relay/account.
+  const panelScopeSnapshot = useMemo(() => {
+    if (externalRelayOrigin !== undefined || accountUserId !== undefined) {
+      const normalizedRelay = externalRelayOrigin ?? null;
+      return {
+        serverId: serverId ?? null,
+        externalRelayOrigin: normalizedRelay,
+        accountUserId: normalizedRelay ? null : (accountUserId ?? getCurrentAuthUserId()),
+      };
+    }
+    const activeScope = getShareCancelActiveContext();
+    const matchesPanelServer = !serverId || !activeScope?.serverId || activeScope.serverId === serverId;
+    if (matchesPanelServer && activeScope) {
+      return {
+        serverId: serverId ?? activeScope.serverId ?? null,
+        externalRelayOrigin: activeScope.externalRelayOrigin ?? null,
+        accountUserId: activeScope.externalRelayOrigin ? null : (activeScope.accountUserId ?? getCurrentAuthUserId()),
+      };
+    }
+    return {
+      serverId: serverId ?? null,
+      externalRelayOrigin: undefined as string | null | undefined,
+      accountUserId: undefined as string | null | undefined,
+    };
+  }, [accountUserId, externalRelayOrigin, serverId]);
   const proUnlocked = useNativeProUnlocked();
   useTaskProSummaryCacheRevision(proUnlocked);
   const proLocale = resolveTaskProSummaryLocale(i18n?.language, i18n?.resolvedLanguage);
@@ -1104,14 +1134,13 @@ export function TaskPairStatusPanel({
     const compactModel = resolveCompactModel(resolvedModel);
     return <button type="button" class="task-pair-status-session" data-session-name={id} onClick={() => {
       if (isFullscreen) persistCollapsed(true);
-      const activeScope = getShareCancelActiveContext();
       window.dispatchEvent(new CustomEvent('deck:navigate', {
         detail: {
-          ...(serverId ? { serverId } : {}),
+          ...(panelScopeSnapshot.serverId ? { serverId: panelScopeSnapshot.serverId } : {}),
           session: id,
           preferWorkspaceAggregate: true,
-          externalRelayOrigin: activeScope?.externalRelayOrigin ?? null,
-          accountUserId: activeScope?.externalRelayOrigin ? null : (activeScope?.accountUserId ?? getCurrentAuthUserId()),
+          ...(panelScopeSnapshot.externalRelayOrigin !== undefined ? { externalRelayOrigin: panelScopeSnapshot.externalRelayOrigin } : {}),
+          ...(panelScopeSnapshot.accountUserId !== undefined ? { accountUserId: panelScopeSnapshot.accountUserId } : {}),
         },
       }));
     }}>
@@ -1269,7 +1298,6 @@ export function TaskPairStatusPanel({
                   aria-label={splitLabel}
                   onClick={(e) => {
                     e.stopPropagation();
-                    const activeScope = getShareCancelActiveContext();
                     window.dispatchEvent(new CustomEvent('deck:pair-split', {
                       detail: {
                         taskId: taskIdStr,
@@ -1277,9 +1305,9 @@ export function TaskPairStatusPanel({
                         executor: payload.executor,
                         auditor: payload.auditor,
                         action: 'open',
-                        ...(serverId ? { serverId } : {}),
-                        externalRelayOrigin: activeScope?.externalRelayOrigin ?? null,
-                        accountUserId: activeScope?.externalRelayOrigin ? null : (activeScope?.accountUserId ?? getCurrentAuthUserId()),
+                        ...(panelScopeSnapshot.serverId ? { serverId: panelScopeSnapshot.serverId } : {}),
+                        ...(panelScopeSnapshot.externalRelayOrigin !== undefined ? { externalRelayOrigin: panelScopeSnapshot.externalRelayOrigin } : {}),
+                        ...(panelScopeSnapshot.accountUserId !== undefined ? { accountUserId: panelScopeSnapshot.accountUserId } : {}),
                       },
                     }));
                   }}

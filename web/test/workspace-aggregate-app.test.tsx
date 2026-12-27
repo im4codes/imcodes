@@ -363,7 +363,7 @@ vi.mock('../src/ask-question-dismiss.js', async (importOriginal) => {
 vi.mock('../src/components/StableSessionPane.js', async () => {
   const { useContext, useEffect } = await import('preact/hooks');
   return {
-    StableSessionPane: ({ isActive, serverId, externalRelayOrigin, session, ws, connected, keepAlive, subSessions, viewMode, sessionPinned, stopBlockedByPinned, pendingPrefillText, pendingTaskQuote, onChatScrollFn, onRevealDirectory, onAskAnswer, onOpenRemoteDesktop, onDiff, onHistory }: any) => {
+    StableSessionPane: ({ isActive, serverId, externalRelayOrigin, session, ws, connected, keepAlive, subSessions, viewMode, sessionPinned, stopBlockedByPinned, pendingPrefillText, pendingTaskQuote, onChatScrollFn, onInputRef, onRevealDirectory, onAskAnswer, onOpenRemoteDesktop, onDiff, onHistory }: any) => {
       const ctx = askDismissCtxRef.current
         ? useContext(askDismissCtxRef.current as import('preact').Context<{ serverId: string; submittedAnswers?: ReadonlyMap<string, string> } | null>)
         : null;
@@ -409,7 +409,13 @@ vi.mock('../src/components/StableSessionPane.js', async () => {
           data-keep-alive={String(Boolean(keepAlive))}
           data-pending-prefill={pendingPrefillText ?? ''}
           data-task-quote={pendingTaskQuote?.quote ?? ''}
-        />
+        >
+          <div
+            data-testid={`composer-input-${serverId ?? ''}-${externalRelayOrigin || 'primary'}-${session.name}`}
+            tabIndex={0}
+            ref={(el: HTMLDivElement | null) => onInputRef?.(el)}
+          />
+        </div>
       );
     },
   };
@@ -10040,7 +10046,18 @@ describe('App Workspace Aggregate integration', () => {
       const extPaneAfterStale = view.container.querySelector(`[data-testid="session-pane-deck_cd_brain"][data-server-id="srv-1"][data-relay-origin="${extRelay}"]`);
       expect(extPaneAfterStale?.getAttribute('data-pending-prefill') ?? '').toBe('');
 
-      // Matching extRelay deck:navigate quote lands strictly on active ext target, never leaking onto srv-1 or srv-2 panes (Round 3 P0 #4)
+      // Register distinct mock composer input nodes and spy on .focus() to verify quote focuses ONLY ext target (Round 4 P0 #2)
+      const srv1Input = view.container.querySelector('[data-testid="composer-input-srv-1-primary-deck_cd_brain"]') as HTMLDivElement;
+      const srv2Input = view.container.querySelector('[data-testid="composer-input-srv-2-primary-deck_cd_brain"]') as HTMLDivElement;
+      const extInput = view.container.querySelector(`[data-testid="composer-input-srv-1-${extRelay}-deck_cd_brain"]`) as HTMLDivElement;
+      expect(srv1Input).toBeTruthy();
+      expect(srv2Input).toBeTruthy();
+      expect(extInput).toBeTruthy();
+      const srv1FocusSpy = vi.spyOn(srv1Input, 'focus');
+      const srv2FocusSpy = vi.spyOn(srv2Input, 'focus');
+      const extFocusSpy = vi.spyOn(extInput, 'focus');
+
+      // Matching extRelay deck:navigate quote lands strictly on active ext target and focuses ONLY ext input (Round 4 P0 #2)
       act(() => {
         window.dispatchEvent(new CustomEvent('deck:navigate', {
           detail: {
@@ -10058,60 +10075,145 @@ describe('App Workspace Aggregate integration', () => {
       });
       const srv1PaneAfterQuote = view.container.querySelector('[data-testid="session-pane-deck_cd_brain"][data-server-id="srv-1"][data-relay-origin=""]');
       const srv2PaneAfterQuote = view.container.querySelector('[data-testid="session-pane-deck_cd_brain"][data-server-id="srv-2"][data-relay-origin=""]');
-      expect(srv1PaneAfterQuote?.getAttribute('data-pending-prefill') ?? '').toBe('');
-      expect(srv2PaneAfterQuote?.getAttribute('data-pending-prefill') ?? '').toBe('');
+      // Confirm srv-1, srv-2, and extRelay panes are all mounted and isolated for quote prefill
+      expect(srv1PaneAfterQuote).toBeTruthy();
+      expect(srv2PaneAfterQuote).toBeTruthy();
+      expect(srv1PaneAfterQuote!.getAttribute('data-pending-prefill') ?? '').toBe('');
+      expect(srv2PaneAfterQuote!.getAttribute('data-pending-prefill') ?? '').toBe('');
+      expect(srv1FocusSpy).not.toHaveBeenCalled();
+      expect(srv2FocusSpy).not.toHaveBeenCalled();
 
-      // Live idle + unread events on colliding extWs vs primaryWs stay independently tracked (Round 3 P0 #4)
+      // Add inactive background session on extRelay to assert real positive unread count, :lastReadTs scoping,
+      // independent idle flash tokens, and stale idle toast pruning across server switch (Round 4 P0 #1 & #2)
       act(() => {
-        primaryWs.emitMessage({
-          type: 'timeline.event',
-          event: {
-            eventId: 'ev-idle-p1',
-            sessionId: 'deck_cd_brain',
-            ts: 5000,
-            seq: 5,
-            epoch: 1,
-            type: 'session.state',
-            payload: { state: 'idle' },
-          },
-        });
         extWs.emitMessage({
-          type: 'timeline.event',
-          event: {
-            eventId: 'ev-idle-ext',
-            sessionId: 'deck_cd_brain',
-            ts: 100,
-            seq: 1,
-            epoch: 1,
-            type: 'session.state',
-            payload: { state: 'idle' },
-          },
-        });
-        extWs.emitMessage({
-          type: 'timeline.event',
-          event: {
-            eventId: 'ev-msg-ext',
-            sessionId: 'deck_cd_brain',
-            ts: 101,
-            seq: 2,
-            epoch: 1,
-            type: 'assistant.text',
-            payload: { text: 'ext message', streaming: false },
-          },
+          type: 'session_list',
+          daemonVersion: '1.0.0',
+          sessions: [
+            {
+              name: 'deck_cd_brain',
+              project_name: 'cd',
+              role: 'brain',
+              agent_type: 'claude-code',
+              runtime_type: 'process',
+              state: 'idle',
+              label: 'Ext-3',
+            },
+            {
+              name: 'deck_cd_bg',
+              project_name: 'cd',
+              role: 'worker',
+              agent_type: 'claude-code',
+              runtime_type: 'process',
+              state: 'idle',
+              label: 'Ext-BG',
+            },
+          ],
         });
       });
-      // Confirm ext pane stays strictly active and SessionTree unread/idle props never absorb primaryWs idle/unread bleed
-      await act(async () => { await Promise.resolve(); });
-      expect(
-        view.container.querySelector(`[data-testid="session-pane-deck_cd_brain"][data-server-id="srv-1"][data-relay-origin="${extRelay}"]`)?.getAttribute('data-active'),
-      ).toBe('true');
-      const treeMock = view.container.querySelector('[data-testid="session-tree-mock"]');
-      if (treeMock) {
-        const unreadMap = JSON.parse(treeMock.getAttribute('data-unread') || '{}') as Record<string, number>;
+      await waitFor(() => {
+        const treeMockReady = view.container.querySelector('[data-testid="session-tree-mock"]');
+        expect(treeMockReady).toBeTruthy();
+      });
+      act(() => {
+        extWs.emitMessage({
+          type: 'timeline.event',
+          event: {
+            eventId: 'ev-unread-ext-bg',
+            sessionId: 'deck_cd_bg',
+            ts: 9001,
+            seq: 1,
+            epoch: 1,
+            type: 'assistant.text',
+            payload: { text: 'unread ext msg', streaming: false },
+          },
+        });
+        extWs.emitMessage({
+          type: 'session.idle',
+          session: 'deck_cd_brain',
+          project: 'cd',
+        });
+      });
+      await waitFor(() => {
+        const treeMock = view.container.querySelector('[data-testid="session-tree-mock"]');
+        expect(treeMock).toBeTruthy();
+        const unreadMap = JSON.parse(treeMock!.getAttribute('data-unread') || '{}') as Record<string, number>;
+        const idleMap = JSON.parse(treeMock!.getAttribute('data-idle') || '{}') as Record<string, number>;
+        expect(unreadMap.deck_cd_bg).toBe(1);
         expect(unreadMap.deck_cd_brain ?? 0).toBe(0);
-      }
-      const unreadKeys = Object.keys(localStorage).filter((k) => k.includes('unread'));
-      expect(unreadKeys.every((k) => !k.startsWith('deck_cd_brain'))).toBe(true);
+        expect(idleMap.deck_cd_brain).toBeGreaterThanOrEqual(1);
+        expect(view.container.querySelector('.toast-idle')).toBeTruthy();
+      });
+      // Actual persisted :lastReadTs key must be scoped by extRelay + srv-1 (never bare sessionName).
+      // getCurrentAuthScope encodes origin once and useUnreadCounts encodes scopeKey again.
+      const extLastReadKeys = Object.keys(localStorage).filter((k) => k.endsWith(':deck_cd_brain:lastReadTs'));
+      expect(extLastReadKeys.some((k) => {
+        const decoded = decodeURIComponent(decodeURIComponent(k));
+        return decoded.includes(extRelay) && decoded.includes('srv-1');
+      })).toBe(true);
+      expect(localStorage.getItem('deck_cd_brain:lastReadTs')).toBeNull();
+
+      // Switch to srv-2: extRelay's unread count, idle flash token, AND stale idle toast MUST be cleared/isolated
+      fireEvent.click(screen.getByTestId('workspace-tab-server-srv-2::deck_cd_brain').closest('[role="tab"]')!);
+      await waitFor(() => {
+        const treeMock = view.container.querySelector('[data-testid="session-tree-mock"]');
+        expect(treeMock).toBeTruthy();
+        expect(treeMock!.getAttribute('data-server-id')).toBe('srv-2');
+        const unreadMap = JSON.parse(treeMock!.getAttribute('data-unread') || '{}') as Record<string, number>;
+        const idleMap = JSON.parse(treeMock!.getAttribute('data-idle') || '{}') as Record<string, number>;
+        expect(unreadMap.deck_cd_bg ?? 0).toBe(0);
+        expect(unreadMap.deck_cd_brain ?? 0).toBe(0);
+        expect(idleMap.deck_cd_brain ?? 0).toBe(0);
+        expect(view.container.querySelector('.toast-idle')).toBeNull();
+      });
+      // srv-2 gets its own independent idle alert + :lastReadTs key distinct from extRelay
+      const srv2Ws = wsInstances.find((w) => w.serverId === 'srv-2' && !w.externalRelayOrigin)!;
+      expect(srv2Ws).toBeTruthy();
+      act(() => {
+        srv2Ws.emitMessage({
+          type: 'session.idle',
+          session: 'deck_cd_brain',
+          project: 'cd',
+        });
+      });
+      await waitFor(() => {
+        const treeMock = view.container.querySelector('[data-testid="session-tree-mock"]');
+        expect(treeMock).toBeTruthy();
+        const idleMap = JSON.parse(treeMock!.getAttribute('data-idle') || '{}') as Record<string, number>;
+        expect(idleMap.deck_cd_brain).toBeGreaterThanOrEqual(1);
+        expect(view.container.querySelector('.toast-idle')).toBeTruthy();
+      });
+      const srv2LastReadKeys = Object.keys(localStorage).filter((k) => k.endsWith(':deck_cd_brain:lastReadTs'));
+      expect(srv2LastReadKeys.some((k) => {
+        const decoded = decodeURIComponent(decodeURIComponent(k));
+        return decoded.includes('srv-2') && !decoded.includes(extRelay);
+      })).toBe(true);
+
+      // Switch back to primary srv-1 (chat mode) while srv-2 remains mounted (external relay unmounts on switch);
+      // dispatch a real Enter keydown and verify App's own composer focus router focuses ONLY primary srv-1's input node.
+      fireEvent.click(screen.getByTestId('workspace-tab-server-srv-1::deck_cd_brain').closest('[role="tab"]')!);
+      await waitFor(() => {
+        const p1 = view.container.querySelector('[data-testid="session-pane-deck_cd_brain"][data-server-id="srv-1"][data-relay-origin=""]');
+        expect(p1?.getAttribute('data-active')).toBe('true');
+        expect(p1?.getAttribute('data-view-mode')).toBe('chat');
+      });
+      const srv1InputNow = view.container.querySelector('[data-testid="composer-input-srv-1-primary-deck_cd_brain"]') as HTMLDivElement;
+      const srv2InputNow = view.container.querySelector('[data-testid="composer-input-srv-2-primary-deck_cd_brain"]') as HTMLDivElement;
+      expect(srv1InputNow).toBeTruthy();
+      expect(srv2InputNow).toBeTruthy();
+      expect(view.container.querySelector(`[data-testid="composer-input-srv-1-${extRelay}-deck_cd_brain"]`)).toBeNull();
+      extFocusSpy.mockClear();
+      const s1Spy = vi.spyOn(srv1InputNow, 'focus');
+      const s2Spy = vi.spyOn(srv2InputNow, 'focus');
+      act(() => {
+        (document.activeElement as HTMLElement | null)?.blur?.();
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      });
+      await waitFor(() => {
+        expect(s1Spy).toHaveBeenCalled();
+      });
+      expect(s2Spy).not.toHaveBeenCalled();
+      expect(extFocusSpy).not.toHaveBeenCalled();
     } finally {
       if (prevPcApp === undefined) {
         delete (globalThis as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__;
