@@ -43,8 +43,10 @@ import {
 } from '@shared/alias-types.js';
 import {
   buildQuickCollabComposerReference,
+  isQuickCollabAllMarker,
   splitTextByQuickCollabReferences,
 } from '@shared/quick-collab-agents.js';
+import { dispatchOpenQuickCollabManager } from './hooks/useQuickCollabAgents.js';
 import type { CollabJumpTarget } from '@shared/cross-server-collab-markers.js';
 import { splitTextByHttpUrls } from './link-detection.js';
 import { formatCopyReference } from './util/dom-to-text.js';
@@ -987,18 +989,21 @@ function ChatQuickCollabRefChip({
 }: Omit<ChatQuickCollabRefActionOptions, 'key'>) {
   const { t } = useTranslation();
   const displayAlias = alias?.trim() || sessionKey;
+  const isAllCapsule = isQuickCollabAllMarker(serverId, sessionKey);
   const rawMarker = raw ?? buildQuickCollabComposerReference(serverId, sessionKey, displayAlias);
-  const canJump = Boolean(onCollabJump && serverId && sessionKey);
-  const titleText = canJump
-    ? t('quick_collab.jump_title', { target: displayAlias })
-    : `${displayAlias} (${serverId}/${sessionKey})`;
+  const canJump = isAllCapsule || Boolean(onCollabJump && serverId && sessionKey);
+  const titleText = isAllCapsule
+    ? t('quick_collab.all_capsule_title')
+    : canJump
+      ? t('quick_collab.jump_title', { target: displayAlias })
+      : `${displayAlias} (${serverId}/${sessionKey})`;
 
   return (
     <span class="chat-remote-desktop-actions-wrap">
       <button
         type="button"
-        class="chat-quick-collab-chip"
-        data-testid="chat-quick-collab-chip"
+        class={`chat-quick-collab-chip${isAllCapsule ? ' is-all' : ''}`}
+        data-testid={isAllCapsule ? 'chat-quick-collab-all-chip' : 'chat-quick-collab-chip'}
         data-quick-collab-server-id={serverId}
         data-quick-collab-session-key={sessionKey}
         data-quick-collab-alias={displayAlias}
@@ -1009,6 +1014,10 @@ function ChatQuickCollabRefChip({
         aria-label={titleText}
         onClick={(e) => {
           e.stopPropagation();
+          if (isAllCapsule) {
+            dispatchOpenQuickCollabManager();
+            return;
+          }
           if (canJump) {
             onCollabJump?.({ serverId, sessionName: sessionKey, requireOnline: true });
           }

@@ -29,7 +29,7 @@ import { MachineGroupTabs } from './MachineGroupTabs.js';
 import { useListboxNavigation } from '../hooks/useListboxNavigation.js';
 import { MACHINE_IDENTITY_UNAVAILABLE } from '@shared/machine-reference.js';
 import { listAgentSkills } from '../api/agent-skills.js';
-import type { QuickCollabAgentDto } from '@shared/quick-collab-agents.js';
+import { isQuickCollabAllToken, type QuickCollabAgentDto } from '@shared/quick-collab-agents.js';
 import { filterQuickCollabAgents } from '../hooks/useQuickCollabAgents.js';
 import {
   agentSkillDisplayTitle,
@@ -80,6 +80,8 @@ interface AtPickerProps {
   quickCollabAgents?: QuickCollabAgentDto[];
   /** Insert the canonical `@(<serverId>/<sessionKey>)-(<alias>)` quick-collab capsule. */
   onSelectQuickCollabAgent?: (agent: QuickCollabAgentDto) => void;
+  /** Insert the canonical `@(all/all)-(<label>)` broadcast capsule. */
+  onSelectQuickCollabAll?: () => void;
   /** Open the QuickCollabAgentsModal manager (triggered by the trailing `+` chip). */
   onOpenQuickCollabManager?: () => void;
   /** Hide the quick-collab horizontal strip when the current scope does not support it (e.g. external relay). */
@@ -221,6 +223,7 @@ export function AtPicker({
   onSelectSkill,
   quickCollabAgents = [],
   onSelectQuickCollabAgent,
+  onSelectQuickCollabAll,
   onOpenQuickCollabManager,
   showQuickCollabStrip = true,
   serverId,
@@ -255,8 +258,22 @@ export function AtPicker({
     () => filterQuickCollabAgents(quickCollabAgents, query),
     [quickCollabAgents, query],
   );
-  // Total horizontal slots = filtered pinned agents + trailing `+` button.
-  const quickSlotCount = filteredQuickAgents.length + 1;
+  const activeQuickAgentCount = useMemo(
+    () => quickCollabAgents.filter((a) => !a.missing).length,
+    [quickCollabAgents],
+  );
+  const showQuickAllChip = useMemo(() => {
+    if (!showQuickCollabStrip || activeQuickAgentCount <= 0 || !onSelectQuickCollabAll) return false;
+    const trimmed = query.trim().toLowerCase();
+    if (!trimmed) return true;
+    const localLabel = t('quick_collab.all_label').toLowerCase();
+    return 'all'.startsWith(trimmed)
+      || isQuickCollabAllToken(trimmed)
+      || localLabel.includes(trimmed);
+  }, [showQuickCollabStrip, activeQuickAgentCount, onSelectQuickCollabAll, query, t]);
+  const quickAllOffset = showQuickAllChip ? 1 : 0;
+  // Total horizontal slots = optional @all chip + filtered pinned agents + trailing `+` button.
+  const quickSlotCount = quickAllOffset + filteredQuickAgents.length + 1;
   // Alias list is filtered by the same inline query (name + description) the
   // rest of the picker uses. Selecting one inserts its `;;(name)` marker only.
   const { filtered: aliasResults } = useAliases(category === 'aliases' ? query : undefined);
@@ -527,8 +544,10 @@ export function AtPicker({
           }
           if (e.key === 'Enter') {
             e.preventDefault(); e.stopPropagation();
-            if (quickAgentIdx < filteredQuickAgents.length) {
-              const agent = filteredQuickAgents[quickAgentIdx];
+            if (showQuickAllChip && quickAgentIdx === 0) {
+              onSelectQuickCollabAll?.();
+            } else if (quickAgentIdx < quickAllOffset + filteredQuickAgents.length) {
+              const agent = filteredQuickAgents[quickAgentIdx - quickAllOffset];
               if (agent) onSelectQuickCollabAgent?.(agent);
             } else {
               onOpenQuickCollabManager?.();
@@ -690,8 +709,31 @@ export function AtPicker({
           role="group"
           aria-label={t('quick_collab.picker_strip_aria')}
         >
+          {showQuickAllChip && (
+            <button
+              key="__quick_all__"
+              type="button"
+              role="option"
+              aria-selected={isQuickZone && quickAgentIdx === 0 ? 'true' : 'false'}
+              data-quick-hl={isQuickZone && quickAgentIdx === 0 ? 'true' : undefined}
+              data-testid="at-picker-quick-all-chip"
+              class={`quick-collab-strip-chip is-all${isQuickZone && quickAgentIdx === 0 ? ' is-active' : ''}`}
+              title={t('quick_collab.all_capsule_title')}
+              onMouseDown={(e) => e.preventDefault()}
+              onMouseEnter={() => {
+                setFocusZone('quick_agents');
+                setQuickAgentIdx(0);
+              }}
+              onClick={() => onSelectQuickCollabAll?.()}
+            >
+              <span class="quick-collab-strip-chip-label">
+                {t('quick_collab.all_chip', { label: t('quick_collab.all_label'), count: activeQuickAgentCount })}
+              </span>
+            </button>
+          )}
           {filteredQuickAgents.map((agent, idx) => {
-            const hl = isQuickZone && quickAgentIdx === idx;
+            const slotIdx = quickAllOffset + idx;
+            const hl = isQuickZone && quickAgentIdx === slotIdx;
             return (
               <button
                 key={agent.id}
@@ -705,7 +747,7 @@ export function AtPicker({
                 onMouseDown={(e) => e.preventDefault()}
                 onMouseEnter={() => {
                   setFocusZone('quick_agents');
-                  setQuickAgentIdx(idx);
+                  setQuickAgentIdx(slotIdx);
                 }}
                 onClick={() => onSelectQuickCollabAgent?.(agent)}
               >
@@ -714,22 +756,22 @@ export function AtPicker({
               </button>
             );
           })}
-          {query && filteredQuickAgents.length === 0 && (
+          {query && !showQuickAllChip && filteredQuickAgents.length === 0 && (
             <span class="quick-collab-strip-empty">{t('quick_collab.picker_no_match')}</span>
           )}
           <button
             type="button"
             role="option"
-            aria-selected={isQuickZone && quickAgentIdx === filteredQuickAgents.length ? 'true' : 'false'}
-            data-quick-hl={isQuickZone && quickAgentIdx === filteredQuickAgents.length ? 'true' : undefined}
+            aria-selected={isQuickZone && quickAgentIdx === quickAllOffset + filteredQuickAgents.length ? 'true' : 'false'}
+            data-quick-hl={isQuickZone && quickAgentIdx === quickAllOffset + filteredQuickAgents.length ? 'true' : undefined}
             data-testid="at-picker-quick-add-btn"
-            class={`quick-collab-strip-add${isQuickZone && quickAgentIdx === filteredQuickAgents.length ? ' is-active' : ''}`}
+            class={`quick-collab-strip-add${isQuickZone && quickAgentIdx === quickAllOffset + filteredQuickAgents.length ? ' is-active' : ''}`}
             aria-label={t('quick_collab.picker_add_aria')}
             title={t('quick_collab.picker_add_aria')}
             onMouseDown={(e) => e.preventDefault()}
             onMouseEnter={() => {
               setFocusZone('quick_agents');
-              setQuickAgentIdx(filteredQuickAgents.length);
+              setQuickAgentIdx(quickAllOffset + filteredQuickAgents.length);
             }}
             onClick={() => onOpenQuickCollabManager?.()}
           >

@@ -1,6 +1,7 @@
 import type { ContextNamespace, ProcessedContextProjection } from '../../shared/context-types.js';
 import { getContextStoreClient } from '../store/context-store-worker-client.js';
 import { SESSION_HISTORY_TOOL_EVENT_TYPES, SESSION_TEXT_HISTORY_DEFAULT_LIMIT, SESSION_TEXT_HISTORY_MAX_CHARS, SESSION_TEXT_HISTORY_MAX_LIMIT, type SessionTextMessage } from '../../shared/session-history.js';
+import { QUICK_COLLAB_TIMELINE_EVENTS } from '../../shared/quick-collab-agents.js';
 import { redactSensitiveText } from '../../shared/redact-secrets.js';
 import { isSensitiveKey, isSensitiveValue, REDACTED, scrubSensitiveQueryParams } from '../../shared/logging/redact.js';
 import { timelineStore } from './timeline-store.js';
@@ -17,18 +18,69 @@ export async function readSessionTextMessages(
   options?: { excludeDaemonNotices?: boolean },
 ): Promise<SessionTextMessage[]> {
   if (!Number.isInteger(limit) || limit < 1 || limit > SESSION_TEXT_HISTORY_MAX_LIMIT) throw new Error(`limit must be 1..${SESSION_TEXT_HISTORY_MAX_LIMIT}`);
+  const includeQuickCollab = !options?.excludeDaemonNotices
+    && !through
+    && typeof timelineStore.readByTypesPreferred === 'function';
   const events = await withProjectionBusyRetry(() =>
     timelineStore.readCompletedTextTail(sessionName, limit, { visibleOnly: true, ...(through ? { through } : {}) }),
   );
-  const budget = Math.floor(SESSION_TEXT_HISTORY_MAX_CHARS / Math.max(1, events.length));
-  return events.filter((event) => event.type === 'user.message' || (event.type === 'assistant.text' && event.payload.streaming !== true))
+  const quickCollabEvents = includeQuickCollab
+    ? await timelineStore.readByTypesPreferred(
+        sessionName,
+        [QUICK_COLLAB_TIMELINE_EVENTS.OUTBOUND, QUICK_COLLAB_TIMELINE_EVENTS.REPLY],
+        { limit },
+      ).catch(() => [])
+    : [];
+  const baseItems = events
+    .filter((event) => event.type === 'user.message' || (event.type === 'assistant.text' && event.payload.streaming !== true))
     .filter((event) => event.hidden !== true && event.payload.hidden !== true)
     .filter((event) => !options?.excludeDaemonNotices || !(event.type === 'assistant.text' && typeof event.payload.noticeCode === 'string'))
     .map((event) => {
       const raw = event.payload.text ?? event.payload.content ?? event.payload.message;
-      const text = typeof raw === 'string' ? (redact ? redactSensitiveText(raw) : raw) : '';
-      return { eventId: event.eventId, role: event.type === 'user.message' ? 'user' as const : 'assistant' as const, text: text.slice(0, budget), ts: event.ts, truncated: text.length > budget };
-    }).filter((event) => event.text.trim().length > 0);
+      const text = typeof raw === 'string' ? raw : '';
+      return { eventId: event.eventId, role: event.type === 'user.message' ? 'user' as const : 'assistant' as const, text, ts: event.ts };
+    });
+  const qcItems = quickCollabEvents
+    .filter((event) => event.hidden !== true && event.payload.hidden !== true)
+    .map((event) => {
+      const p = event.payload as Record<string, unknown>;
+      if (event.type === QUICK_COLLAB_TIMELINE_EVENTS.OUTBOUND) {
+        const displayText = typeof p.displayText === 'string' ? p.displayText.trim() : '';
+        const body = typeof p.body === 'string' ? p.body.trim() : '';
+        const content = displayText || body;
+        return {
+          eventId: event.eventId,
+          role: 'user' as const,
+          text: content ? `[Quick-Collab Outbound] ${content}` : '',
+          ts: event.ts,
+        };
+      }
+      const replyText = typeof p.replyText === 'string' ? p.replyText.trim() : '';
+      const from = typeof p.banner === 'string' && p.banner.trim()
+        ? p.banner.trim()
+        : (typeof p.fromAlias === 'string' && p.fromAlias.trim() ? p.fromAlias.trim() : 'agent');
+      return {
+        eventId: event.eventId,
+        role: 'assistant' as const,
+        text: replyText ? `[Quick-Collab Reply from ${from}]: ${replyText}` : '',
+        ts: event.ts,
+      };
+    });
+  const merged = [...baseItems, ...qcItems]
+    .filter((item) => item.text.trim().length > 0)
+    .sort((a, b) => a.ts - b.ts || a.eventId.localeCompare(b.eventId))
+    .slice(-limit);
+  const budget = Math.floor(SESSION_TEXT_HISTORY_MAX_CHARS / Math.max(1, merged.length));
+  return merged.map((item) => {
+    const text = redact ? redactSensitiveText(item.text) : item.text;
+    return {
+      eventId: item.eventId,
+      role: item.role,
+      text: text.slice(0, budget),
+      ts: item.ts,
+      truncated: text.length > budget,
+    };
+  });
 }
 
 /** Reuse the processed-summary store's indexed namespace+session filter. */

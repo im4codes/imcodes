@@ -127,14 +127,16 @@ describe('explicit local session history within one main-session tree', () => {
       expect(canReadSessionHistory(foreign.name, from.name, directory)).toBe(false);
     }
   });
-  it('rejects cross-main reads for every kind before touching stores', async () => {
-    const text = vi.spyOn(timelineStore, 'readCompletedTextTail');
-    const tools = vi.spyOn(timelineStore, 'readByTypesPreferred');
-    const summary = vi.spyOn(getContextStoreClient(), 'run');
+  it('rejects cross-main reads for participant turns while allowing same-owner cross-project reads (Phase 3)', async () => {
+    const text = vi.spyOn(timelineStore, 'readCompletedTextTail').mockResolvedValue([event(1, 'owner cross-project')]);
+    const tools = vi.spyOn(timelineStore, 'readByTypesPreferred').mockResolvedValue([]);
+    const summary = vi.spyOn(getContextStoreClient(), 'run').mockResolvedValue([]);
     for (const kind of ['text', 'summary', 'tool']) {
-      expect(await createMemoryMcpToolHandlers({ ...caller, sessionName: child.name }, deps)[N.SESSION_TEXT_HISTORY]({ kind, sessionId: foreign.name })).toMatchObject({ status: 'error', reason: 'scope_forbidden' });
+      expect(await createMemoryMcpToolHandlers({ ...caller, sessionName: child.name, isParticipantTurn: true }, deps)[N.SESSION_TEXT_HISTORY]({ kind, sessionId: foreign.name })).toMatchObject({ status: 'error', reason: 'scope_forbidden' });
     }
     expect(text).not.toHaveBeenCalled(); expect(tools).not.toHaveBeenCalled(); expect(summary).not.toHaveBeenCalled();
+    // Owner turns may read cross-project & deck_sub_* sessions directly on the same daemon.
+    expect(await createMemoryMcpToolHandlers({ ...caller, sessionName: child.name }, deps)[N.SESSION_TEXT_HISTORY]({ kind: 'text', sessionId: foreign.name })).toMatchObject({ status: 'ok', count: 1 });
   });
   it('uses the target namespace for raw summaries and lets siblings read each other', async () => {
     const run = vi.spyOn(getContextStoreClient(), 'run').mockResolvedValue([{ id: 'raw', summary: 'password=example-only', content: { sessionName: child.name }, updatedAt: 10 }]);
@@ -189,9 +191,14 @@ describe('explicit local session history within one main-session tree', () => {
     const readTail = vi.spyOn(timelineStore, 'readCompletedTextTail')
       .mockRejectedValueOnce(busyErr)
       .mockResolvedValueOnce([event(1, 'recovered text')]);
+    let toolCalls = 0;
     const readTools = vi.spyOn(timelineStore, 'readByTypesPreferred')
-      .mockRejectedValueOnce(busyErr)
-      .mockResolvedValueOnce([event(2, 'tool', 'tool.call', { toolCallId: 'call-retry' })]);
+      .mockImplementation(async (_sid, types) => {
+        if (!types.includes('tool.call')) return [];
+        toolCalls += 1;
+        if (toolCalls === 1) throw busyErr;
+        return [event(2, 'tool', 'tool.call', { toolCallId: 'call-retry' })];
+      });
 
     await expect(readSessionTextMessages(name, 5)).resolves.toEqual([
       { eventId: 'e-1', role: 'assistant', text: 'recovered text', ts: 1, truncated: false },
@@ -200,7 +207,8 @@ describe('explicit local session history within one main-session tree', () => {
       expect.objectContaining({ eventId: 'e-2', toolCallId: 'call-retry' }),
     ]);
     expect(readTail).toHaveBeenCalledTimes(2);
-    expect(readTools).toHaveBeenCalledTimes(2);
+    expect(toolCalls).toBe(2);
+    expect(readTools).toHaveBeenCalled();
   });
   it('propagates persistent PROJECTION_BUSY cleanly to MCP session_history after bounded retry without JSONL fallback or unhandled rejection', async () => {
     const unhandled: unknown[] = [];

@@ -4,18 +4,22 @@ import {
   QUICK_COLLAB_LIMITS,
   QUICK_COLLAB_TIMELINE_EVENTS,
   QUICK_COLLAB_WS_MSG,
+  buildQuickCollabGroupRosterPreamble,
   buildQuickCollabInboundText,
   buildQuickCollabOriginMirrorBanner,
   clampUtf8Chars,
   parseQuickCollabMirrorPayload,
   type QuickCollabAgentDto,
+  type QuickCollabAgentsUpdatedFrame,
   type QuickCollabCandidatesResponse,
   type QuickCollabDeliverFrame,
   type QuickCollabDeliverPayload,
   type QuickCollabMirrorContext,
   type QuickCollabMirrorReplyPayload,
   type QuickCollabOutboundFrame,
+  type QuickCollabRosterMember,
   type QuickCollabSendStatus,
+  type QuickCollabThreadClosedFrame,
 } from '../../shared/quick-collab-agents.js';
 import { createSendDispatchId, deterministicSendMessageId } from '../../shared/send-message-id.js';
 import { getSession as defaultGetSession, type SessionRecord } from '../store/session-store.js';
@@ -80,6 +84,17 @@ const seenDeliveries = new Map<string, number>();
 // Deliveries currently awaiting dispatchMessage() settlement (replay must NOT ACK yet).
 const inFlightDeliveries = new Set<string>();
 
+interface HostRosterCacheEntry {
+  serverId: string;
+  hostLabel: string;
+  members: QuickCollabRosterMember[];
+  activeThreadId?: string;
+  updatedAt: number;
+}
+// Synchronous host roster cache so host turns get <imcodes-group-roster> + contract with zero ack latency.
+const hostRosterCache = new Map<string, HostRosterCacheEntry>();
+const hostRosterRefreshInFlight = new Set<string>();
+
 function pruneSeen(now: number): void {
   for (const [id, exp] of seenDeliveries) {
     if (exp <= now) seenDeliveries.delete(id);
@@ -132,7 +147,141 @@ export function __resetQuickCollabDaemonStateForTests(): void {
   activeMirrorBySession.clear();
   seenDeliveries.clear();
   inFlightDeliveries.clear();
+  hostRosterCache.clear();
+  hostRosterRefreshInFlight.clear();
   ensureQuickCollabResendRestoreHook();
+}
+
+export function updateQuickCollabHostRosterCache(
+  sessionKey: string,
+  entry: {
+    serverId: string;
+    hostLabel?: string;
+    members?: QuickCollabRosterMember[];
+    activeThreadId?: string | null;
+  },
+  now = Date.now(),
+): void {
+  if (!sessionKey) return;
+  const prev = hostRosterCache.get(sessionKey);
+  const nextMembers = entry.members ?? prev?.members ?? [];
+  const nextActiveThreadId = entry.activeThreadId === null
+    ? undefined
+    : entry.activeThreadId ?? prev?.activeThreadId;
+  hostRosterCache.set(sessionKey, {
+    serverId: entry.serverId || prev?.serverId || '',
+    hostLabel: entry.hostLabel || prev?.hostLabel || sessionKey,
+    members: nextMembers,
+    ...(nextActiveThreadId ? { activeThreadId: nextActiveThreadId } : {}),
+    updatedAt: now,
+  });
+}
+
+export function getActiveQuickCollabThreadId(sessionKey: string): string | undefined {
+  return hostRosterCache.get(sessionKey)?.activeThreadId;
+}
+
+export function getCachedQuickCollabHostRosterPreamble(sessionKey: string): string | undefined {
+  const entry = hostRosterCache.get(sessionKey);
+  if (!entry || entry.members.length === 0 || !entry.serverId) return undefined;
+  return buildQuickCollabGroupRosterPreamble(
+    {
+      serverId: entry.serverId,
+      sessionKey,
+      alias: entry.hostLabel || sessionKey,
+    },
+    entry.members,
+    { threadId: entry.activeThreadId, isHost: true },
+  );
+}
+
+/** Refresh a host window's cached group roster asynchronously (never blocks session.send). */
+export async function refreshQuickCollabHostRosterCache(
+  hostSessionKey: string,
+  deps?: QuickCollabDaemonDeps & { sharedMachineAuthority?: string | null },
+): Promise<boolean> {
+  if (!hostSessionKey || hostRosterRefreshInFlight.has(hostSessionKey)) return false;
+  hostRosterRefreshInFlight.add(hostSessionKey);
+  try {
+    const loadCred = deps?.loadCredential ?? loadDaemonCredential;
+    const cred = await loadCred();
+    if (!cred?.serverId) return false;
+    const res = await quickCollabMcpList({ hostSessionKey }, deps);
+    const members: QuickCollabRosterMember[] = res.agents
+      .filter((a) => !a.missing)
+      .map((a) => ({
+        serverId: a.targetServerId,
+        serverName: a.serverName,
+        sessionKey: a.targetSessionKey,
+        kind: a.targetKind,
+        alias: a.effectiveAlias,
+        online: a.online,
+      }));
+    updateQuickCollabHostRosterCache(
+      hostSessionKey,
+      { serverId: cred.serverId, members },
+      (deps?.now ?? Date.now)(),
+    );
+    return true;
+  } catch (err) {
+    logger.debug({ err, hostSessionKey }, 'Quick-collab host roster cache refresh failed');
+    return false;
+  } finally {
+    hostRosterRefreshInFlight.delete(hostSessionKey);
+  }
+}
+
+export function handleQuickCollabAgentsUpdatedFrame(
+  msg: unknown,
+  deps?: QuickCollabDaemonDeps,
+): boolean {
+  if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return false;
+  const frame = msg as Partial<QuickCollabAgentsUpdatedFrame>;
+  if (!frame.hostSessionKey || !frame.hostServerId) return false;
+  if (frame.count === 0) {
+    const prev = hostRosterCache.get(frame.hostSessionKey);
+    hostRosterCache.set(frame.hostSessionKey, {
+      serverId: frame.hostServerId,
+      hostLabel: prev?.hostLabel ?? frame.hostSessionKey,
+      members: [],
+      ...(prev?.activeThreadId ? { activeThreadId: prev.activeThreadId } : {}),
+      updatedAt: (deps?.now ?? Date.now)(),
+    });
+    return true;
+  }
+  void refreshQuickCollabHostRosterCache(frame.hostSessionKey, deps);
+  return true;
+}
+
+export function handleQuickCollabThreadClosedFrame(
+  msg: unknown,
+  deps?: QuickCollabDaemonDeps,
+): boolean {
+  if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return false;
+  const frame = msg as Partial<QuickCollabThreadClosedFrame>;
+  if (!frame.threadId || !frame.hostSessionKey) return false;
+  const prev = hostRosterCache.get(frame.hostSessionKey);
+  if (prev && prev.activeThreadId === frame.threadId) {
+    updateQuickCollabHostRosterCache(
+      frame.hostSessionKey,
+      { serverId: prev.serverId || frame.hostServerId || '', activeThreadId: null },
+      (deps?.now ?? Date.now)(),
+    );
+  }
+  return true;
+}
+
+export async function closeQuickCollabThreadHttp(
+  threadId: string,
+  closedReason: string,
+  deps?: QuickCollabDaemonDeps,
+): Promise<boolean> {
+  if (!threadId) return false;
+  return postDaemonQuickCollabJson(
+    `/threads/${encodeURIComponent(threadId)}/close`,
+    { closedReason },
+    deps,
+  );
 }
 
 export function ensureQuickCollabResendRestoreHook(): void {
@@ -401,6 +550,24 @@ export async function deliverQuickCollabPayload(
     return 'target_not_found';
   }
 
+  const isSelfHostWakeup = Boolean(
+    payload.isWakeup
+    && payload.originServerId === payload.targetServerId
+    && payload.originSessionKey === payload.targetSessionKey,
+  );
+  if (payload.threadId && payload.hostSessionKey === target.name && payload.hostServerId === payload.targetServerId) {
+    updateQuickCollabHostRosterCache(
+      target.name,
+      {
+        serverId: payload.hostServerId,
+        hostLabel: payload.hostLabel ?? target.name,
+        ...(payload.roster ? { members: payload.roster.filter((m) => !(m.serverId === payload.hostServerId && m.sessionKey === payload.hostSessionKey)) } : {}),
+        activeThreadId: payload.threadId,
+      },
+      now,
+    );
+  }
+
   const dispatchMessageId = quickCollabDispatchMessageId(payload.messageId);
   const mirrorContext = {
     correlationId: payload.correlationId,
@@ -414,7 +581,9 @@ export async function deliverQuickCollabPayload(
     expiresAt: Math.min(payload.expiresAt, now + QUICK_COLLAB_LIMITS.MIRROR_TTL_MS),
   };
   inFlightDeliveries.add(payload.messageId);
-  registerWaitingQuickCollabMirror(target.name, dispatchMessageId, mirrorContext, now);
+  if (!isSelfHostWakeup) {
+    registerWaitingQuickCollabMirror(target.name, dispatchMessageId, mirrorContext, now);
+  }
 
   const dispatchFn = deps?.dispatchMessage ?? dispatchSessionMessage;
   const inboundText = buildQuickCollabInboundText(payload);
@@ -426,24 +595,32 @@ export async function deliverQuickCollabPayload(
       durableQueue: true,
       preserveExistingOnFull: true,
       messageOrigin: CHAT_MESSAGE_ORIGINS.AGENT,
-      quickCollabMirror: mirrorContext,
+      ...(isSelfHostWakeup ? {} : { quickCollabMirror: mirrorContext }),
       onProcessDelivered: () => {
-        activateQuickCollabMirrorTurn(target.name, dispatchMessageId, (deps?.now ?? Date.now)());
+        if (!isSelfHostWakeup) {
+          activateQuickCollabMirrorTurn(target.name, dispatchMessageId, (deps?.now ?? Date.now)());
+        }
       },
       onProcessAborted: () => {
-        cancelWaitingQuickCollabMirror(dispatchMessageId, target.name, false);
+        if (!isSelfHostWakeup) {
+          cancelWaitingQuickCollabMirror(dispatchMessageId, target.name, false);
+        }
       },
     });
   } catch (err) {
     inFlightDeliveries.delete(payload.messageId);
-    cancelWaitingQuickCollabMirror(dispatchMessageId, target.name, true);
+    if (!isSelfHostWakeup) {
+      cancelWaitingQuickCollabMirror(dispatchMessageId, target.name, true);
+    }
     logger.warn({ err, messageId: payload.messageId }, 'Quick-collab dispatch into target session failed');
     return 'failed';
   }
 
   inFlightDeliveries.delete(payload.messageId);
   if (dispatchResult === 'aborted' || dispatchResult === 'capacity_exhausted') {
-    cancelWaitingQuickCollabMirror(dispatchMessageId, target.name, true);
+    if (!isSelfHostWakeup) {
+      cancelWaitingQuickCollabMirror(dispatchMessageId, target.name, true);
+    }
     logger.warn(
       { messageId: payload.messageId, targetSessionKey: target.name, dispatchResult },
       'Quick-collab dispatch not accepted by target runtime; leaving pending for retry',
@@ -482,11 +659,38 @@ export function handleQuickCollabOutboundFrame(
     return false;
   }
   const emitFn = deps?.emitTimeline ?? timelineEmitter.emit.bind(timelineEmitter);
+  if (payload.originServerId && payload.originSessionKey) {
+    const existing = hostRosterCache.get(payload.originSessionKey);
+    const mergedMembers = existing?.members && existing.members.length > 0
+      ? existing.members
+      : payload.targets.map((t) => ({
+          serverId: t.serverId,
+          sessionKey: t.sessionKey,
+          kind: t.kind,
+          alias: t.alias,
+        }));
+    updateQuickCollabHostRosterCache(
+      payload.originSessionKey,
+      {
+        serverId: payload.originServerId,
+        members: mergedMembers,
+        ...(payload.threadId ? { activeThreadId: payload.threadId } : {}),
+      },
+      (deps?.now ?? Date.now)(),
+    );
+    if (!existing || existing.members.length === 0) {
+      void refreshQuickCollabHostRosterCache(payload.originSessionKey, deps);
+    }
+  }
   emitFn(
     payload.originSessionKey,
     QUICK_COLLAB_TIMELINE_EVENTS.OUTBOUND,
     {
       correlationId: payload.correlationId,
+      ...(payload.threadId ? { threadId: payload.threadId } : {}),
+      ...(payload.batchId ? { batchId: payload.batchId } : {}),
+      ...(payload.isAll ? { isAll: true } : {}),
+      ...(payload.wakeHostOnReply ? { wakeHostOnReply: true } : {}),
       originServerId: payload.originServerId,
       originSessionKey: payload.originSessionKey,
       displayText: payload.displayText,
@@ -741,11 +945,22 @@ export async function quickCollabMcpSend(
   params: {
     hostSessionKey: string;
     targetServerId?: string;
-    targetSessionKey: string;
-    message: string;
+    targetSessionKey?: string;
+    message?: string;
     alias?: string;
+    all?: boolean;
+    wakeHostOnReply?: boolean;
+    threadId?: string;
+    closeThread?: boolean;
   },
   deps?: QuickCollabDaemonDeps & { sharedMachineAuthority?: string | null },
-): Promise<{ correlationId: string; messageId: string; deliveryStatus: QuickCollabSendStatus }> {
+): Promise<{
+  correlationId?: string;
+  messageId?: string;
+  threadId?: string;
+  batchId?: string;
+  deliveryStatus?: QuickCollabSendStatus;
+  closed?: boolean;
+}> {
   return callQuickCollabMcpApi('/mcp/send', params, deps);
 }

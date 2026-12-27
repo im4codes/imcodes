@@ -286,6 +286,7 @@ async function resolveAuthorizedTargetServerByRef(
   sourceServerId: string,
   targetRef: string,
   now = Date.now(),
+  options?: { allowSameServer?: boolean },
 ): Promise<
   | { ok: true; access: CollabAuthorizedServerAccess; server: CollabServerRow }
   | { ok: false; status: 400 | 403 | 404 | 409; error: CollabErrorCode; message: string }
@@ -315,7 +316,7 @@ async function resolveAuthorizedTargetServerByRef(
     };
   }
   const chosen = matches[0]!;
-  if (chosen.server.id === sourceServerId) {
+  if (chosen.server.id === sourceServerId && !options?.allowSameServer) {
     return {
       ok: false,
       status: 400,
@@ -338,12 +339,13 @@ async function resolveCollabTargetServerInput(
   sourceServerId: string,
   spec: ResolvedTargetSpec,
   now = Date.now(),
+  options?: { allowSameServer?: boolean },
 ): Promise<
   | { ok: true; access: CollabAuthorizedServerAccess; server: CollabServerRow }
   | { ok: false; status: 400 | 403 | 404 | 409; error: CollabErrorCode; message: string }
 > {
   if (spec.explicitTargetId) {
-    if (spec.explicitTargetId === sourceServerId) {
+    if (spec.explicitTargetId === sourceServerId && !options?.allowSameServer) {
       return {
         ok: false,
         status: 400,
@@ -390,7 +392,7 @@ async function resolveCollabTargetServerInput(
       message: 'targetServer or targetServerId is required',
     };
   }
-  const targetResult = await resolveAuthorizedTargetServerByRef(db, actingUserId, sourceServerId, targetRef, now);
+  const targetResult = await resolveAuthorizedTargetServerByRef(db, actingUserId, sourceServerId, targetRef, now, options);
   if (!targetResult.ok) return targetResult;
   const server = targetResult.server;
   if (
@@ -427,8 +429,63 @@ async function resolveCollabTargetSession(
   requestedProjectKeys: readonly string[],
   requestedProject: string | null,
   now = Date.now(),
+  options?: { includeSubSessions?: boolean },
 ): Promise<TargetSessionResolutionResult> {
   const targetServer = targetAccess.server;
+  if (options?.includeSubSessions && requestedSession?.startsWith('deck_sub_')) {
+    const subId = requestedSession.slice('deck_sub_'.length).trim();
+    const sub = subId
+      ? await db.queryOne<{ id: string; server_id: string; type: string; label: string | null; parent_session: string | null; closed_at: number | string | null }>(
+          `SELECT id, server_id, type, label, parent_session, closed_at
+             FROM sub_sessions
+            WHERE server_id = $1 AND id = $2 AND closed_at IS NULL
+            LIMIT 1`,
+          [targetServer.id, subId],
+        )
+      : null;
+    if (!sub) {
+      return {
+        ok: false,
+        status: 404,
+        error: COLLAB_ERRORS.SESSION_NOT_FOUND,
+        message: `Session "${requestedSession}" not found on server "${targetServer.name}"`,
+      };
+    }
+    const isFull = targetAccess.accessKind === 'owner' || targetAccess.accessKind === 'server_member';
+    if (!isFull) {
+      const parentOk = sub.parent_session
+        ? await canUserAccessCollabSession(db, targetAccess, actingUserId, sub.parent_session, now)
+        : false;
+      if (!parentOk) {
+        const direct = await resolveEffectiveShareCoverage(db, {
+          userId: actingUserId,
+          target: { kind: 'subsession', serverId: targetServer.id, subSessionId: sub.id },
+          now,
+        });
+        if (direct?.effectiveRole !== 'participant') {
+          return {
+            ok: false,
+            status: 404,
+            error: COLLAB_ERRORS.SESSION_NOT_FOUND,
+            message: `Session "${requestedSession}" not found on server "${targetServer.name}"`,
+          };
+        }
+      }
+    }
+    return {
+      ok: true,
+      session: {
+        server_id: targetServer.id,
+        name: `deck_sub_${sub.id}`,
+        project_name: '',
+        project_dir: '',
+        label: sub.label ?? sub.type,
+        role: 'sub',
+        agent_type: sub.type,
+        state: 'idle',
+      },
+    };
+  }
   const rawSessions = await db.query<CollabSessionRow>(
     `SELECT server_id, name, project_name, project_dir, label, role, agent_type, state
        FROM sessions
@@ -857,6 +914,7 @@ interface CrossPodHistoryRpcRequest {
   historyKind: 'text' | 'summary' | 'tool';
   limit: number;
   userId: string;
+  includeSubSessions?: boolean;
   timeoutMs: number;
 }
 
@@ -891,6 +949,7 @@ async function executeLocalSessionHistoryRpc(
     kind: 'text' | 'summary' | 'tool';
     limit: number;
     userId: string;
+    includeSubSessions?: boolean;
   },
   timeoutMs: number,
 ): Promise<CrossPodHistoryRpcPayload> {
@@ -909,6 +968,7 @@ async function executeLocalSessionHistoryRpc(
       kind: params.kind,
       limit: params.limit,
       userId: params.userId,
+      ...(params.includeSubSessions ? { includeSubSessions: true } : {}),
     },
     generation,
   );
@@ -1018,6 +1078,7 @@ export async function handleCollabRpcOnPod(
           kind: req.historyKind,
           limit: req.limit,
           userId: req.userId,
+          ...(req.includeSubSessions ? { includeSubSessions: true } : {}),
         },
         req.timeoutMs,
       );
@@ -2440,6 +2501,7 @@ collabRoutes.get('/session-history', async (c) => {
     serverId,
     { explicitTargetId, targetNameOrRef, stickyQueryServerId: queryServerId },
     now,
+    { allowSameServer: true },
   );
   if (!targetResult.ok) {
     return c.json({ error: targetResult.error, message: targetResult.message }, targetResult.status);
@@ -2454,6 +2516,7 @@ collabRoutes.get('/session-history', async (c) => {
     requestedProjectKeys,
     requestedProject,
     now,
+    { includeSubSessions: true },
   );
   if (!sessionResult.ok) {
     return c.json(
@@ -2466,6 +2529,7 @@ collabRoutes.get('/session-history', async (c) => {
     );
   }
   const resolvedSession = sessionResult.session;
+  const includeSubSessions = resolvedSession.name.startsWith('deck_sub_');
 
   const timeoutMs = collabHistoryTimeoutMsOverride ?? COLLAB_LIMITS.HISTORY_RPC_TIMEOUT_MS;
   const bridge = getBridgeForPod(targetServer.id);
@@ -2473,7 +2537,7 @@ collabRoutes.get('/session-history', async (c) => {
   if (bridge.isDaemonConnected()) {
     waitResult = await executeLocalSessionHistoryRpc(
       targetServer.id,
-      { sessionName: resolvedSession.name, kind, limit, userId: actingUserId },
+      { sessionName: resolvedSession.name, kind, limit, userId: actingUserId, ...(includeSubSessions ? { includeSubSessions: true } : {}) },
       timeoutMs,
     );
   } else {
@@ -2486,6 +2550,7 @@ collabRoutes.get('/session-history', async (c) => {
         historyKind: kind,
         limit,
         userId: actingUserId,
+        ...(includeSubSessions ? { includeSubSessions: true } : {}),
         timeoutMs,
       });
       if (forwarded.available) {
@@ -2556,6 +2621,7 @@ collabRoutes.get('/session-history', async (c) => {
     requestedProjectKeys,
     requestedProject,
     recheckNow,
+    { includeSubSessions: true },
   );
   if (!sessionRecheck.ok) {
     return c.json(

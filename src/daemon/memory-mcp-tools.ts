@@ -6373,7 +6373,12 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       const matches = resolveHistorySession(sessions, typeof args.sessionId === 'string' ? args.sessionId.trim() : caller.sessionName);
       if (matches.length !== 1) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, matches.length ? 'sessionId is ambiguous; use the canonical session name' : 'local session not found');
       const session = matches[0];
-      if (!canReadSessionHistory(caller.sessionName, session.name, sessions)) return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'session history is restricted to the same main-session tree');
+      // Owner-scope turns may read ANY session on this daemon (including other
+      // projects & deck_sub_* sub-sessions); restricted share-participant turns
+      // remain strictly confined to their own main-session tree.
+      if (caller.isParticipantTurn && !canReadSessionHistory(caller.sessionName, session.name, sessions)) {
+        return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'session history is restricted to the same main-session tree');
+      }
       const limit = args.limit ?? SESSION_TEXT_HISTORY_DEFAULT_LIMIT;
       if (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > SESSION_TEXT_HISTORY_MAX_LIMIT) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, `limit must be 1..${SESSION_TEXT_HISTORY_MAX_LIMIT}`);
       const kind = args.kind ?? SESSION_HISTORY_KINDS[0];
@@ -8424,12 +8429,28 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
             'targetSessionKey',
             'message',
             'alias',
+            'all',
+            'wakeHostOnReply',
+            'threadId',
+            'closeThread',
           ]);
           const targetServerId = stringArg(args, 'targetServerId');
           const targetSessionKey = stringArg(args, 'targetSessionKey');
           const message = stringArg(args, 'message');
           const alias = stringArg(args, 'alias');
-          if (!targetSessionKey || !message) {
+          const all = args.all === true;
+          const wakeHostOnReply = args.wakeHostOnReply === true;
+          const threadId = stringArg(args, 'threadId');
+          const closeThread = args.closeThread === true;
+          if (closeThread) {
+            if (!threadId) {
+              return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'threadId is required when closeThread=true');
+            }
+          } else if (all) {
+            if (!message) {
+              return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'message is required when all=true');
+            }
+          } else if (!targetSessionKey || !message) {
             return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'targetSessionKey and message are required');
           }
           try {
@@ -8438,27 +8459,36 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
               {
                 hostSessionKey: caller.sessionName,
                 ...(targetServerId ? { targetServerId } : {}),
-                targetSessionKey,
-                message,
+                ...(targetSessionKey ? { targetSessionKey } : {}),
+                ...(message ? { message } : {}),
                 ...(alias ? { alias } : {}),
+                ...(all ? { all: true } : {}),
+                ...(wakeHostOnReply ? { wakeHostOnReply: true } : {}),
+                ...(threadId ? { threadId } : {}),
+                ...(closeThread ? { closeThread: true } : {}),
               },
               { ...(deps.quickCollabDeps?.daemonDeps ?? {}), ...authorityOption() },
             );
             return {
               status: 'ok',
-              correlationId: res.correlationId,
-              messageId: res.messageId,
-              deliveryStatus: res.deliveryStatus,
+              ...(res.correlationId ? { correlationId: res.correlationId } : {}),
+              ...(res.messageId ? { messageId: res.messageId } : {}),
+              ...(res.threadId ? { threadId: res.threadId } : {}),
+              ...(res.batchId ? { batchId: res.batchId } : {}),
+              ...(res.deliveryStatus ? { deliveryStatus: res.deliveryStatus } : {}),
+              ...(res.closed ? { closed: true } : {}),
             };
           } catch (err) {
             if (err instanceof QuickCollabClientError) {
               const reason: MCPErrorReason = err.code === QUICK_COLLAB_ERRORS.FORBIDDEN
                 ? MCP_ERROR_REASONS.SCOPE_FORBIDDEN
                 : err.code === QUICK_COLLAB_ERRORS.TARGET_NOT_FOUND
+                  || err.code === QUICK_COLLAB_ERRORS.THREAD_NOT_FOUND
                   ? MCP_ERROR_REASONS.MACHINE_NOT_FOUND
                   : err.code === QUICK_COLLAB_ERRORS.INVALID_REQUEST
                     || err.code === QUICK_COLLAB_ERRORS.LIMIT_EXCEEDED
                     || err.code === QUICK_COLLAB_ERRORS.BODY_TOO_LARGE
+                    || err.code === QUICK_COLLAB_ERRORS.THREAD_CLOSED
                     ? MCP_ERROR_REASONS.VALIDATION_FAILED
                     : MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE;
               return error(reason, err.message);
@@ -9222,9 +9252,13 @@ const schemas = {
   }),
   [MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_SEND]: z.strictObject({
     targetServerId: z.string().min(1).max(QUICK_COLLAB_LIMITS.MAX_SERVER_ID_CHARS).optional(),
-    targetSessionKey: z.string().min(1).max(QUICK_COLLAB_LIMITS.MAX_SESSION_KEY_CHARS),
-    message: z.string().min(1),
+    targetSessionKey: z.string().min(1).max(QUICK_COLLAB_LIMITS.MAX_SESSION_KEY_CHARS).optional(),
+    message: z.string().min(1).optional(),
     alias: z.string().max(QUICK_COLLAB_LIMITS.MAX_ALIAS_CHARS).optional(),
+    all: z.boolean().optional(),
+    wakeHostOnReply: z.boolean().optional(),
+    threadId: z.string().min(1).max(128).optional(),
+    closeThread: z.boolean().optional(),
   }),
 } as const;
 
@@ -9495,9 +9529,12 @@ const machineToolOutputSchemas: Partial<Record<MemoryMcpToolName, z.ZodTypeAny>>
   }),
   [MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_SEND]: z.strictObject({
     status: z.literal('ok'),
-    correlationId: z.string().min(1),
-    messageId: z.string().min(1),
-    deliveryStatus: z.enum(['delivered', 'queued', 'failed']),
+    correlationId: z.string().min(1).optional(),
+    messageId: z.string().min(1).optional(),
+    threadId: z.string().min(1).optional(),
+    batchId: z.string().min(1).optional(),
+    deliveryStatus: z.enum(['delivered', 'queued', 'failed']).optional(),
+    closed: z.boolean().optional(),
   }),
 } as const;
 

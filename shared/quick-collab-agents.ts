@@ -21,6 +21,27 @@ export const QUICK_COLLAB_API_PATH = '/api/quick-collab' as const;
 export const QUICK_COLLAB_MARKER_PREFIX = '@(' as const;
 export const QUICK_COLLAB_SEND_FIELD = 'resolvedQuickCollabAgents' as const;
 export const QUICK_COLLAB_NOTIFY_CHANNEL = 'imcodes_quick_collab' as const;
+export const QUICK_COLLAB_GROUP_CONTRACT_ID = 'quick_collab_group_v1' as const;
+export const QUICK_COLLAB_ALL_TOKEN = '@all' as const;
+export const QUICK_COLLAB_ALL_SERVER_ID = 'all' as const;
+export const QUICK_COLLAB_ALL_SESSION_KEY = 'all' as const;
+export const QUICK_COLLAB_ALL_ALIASES = Object.freeze([
+  'all',
+  '所有人',
+  '全员',
+  '全体',
+  'todos',
+  'все',
+  '全員',
+  '전체',
+] as const);
+
+export const QUICK_COLLAB_THREAD_STATUS = Object.freeze({
+  ACTIVE: 'active',
+  CLOSED: 'closed',
+} as const);
+export type QuickCollabThreadStatus =
+  (typeof QUICK_COLLAB_THREAD_STATUS)[keyof typeof QUICK_COLLAB_THREAD_STATUS];
 
 export const QUICK_COLLAB_TARGET_KINDS = Object.freeze({
   MAIN: 'main',
@@ -68,6 +89,7 @@ export const QUICK_COLLAB_WS_MSG = Object.freeze({
   OUTBOUND: 'quick_collab.outbound',
   MIRROR_REPLY: 'quick_collab.mirror_reply',
   AGENTS_UPDATED: 'quick_collab.agents_updated',
+  THREAD_CLOSED: 'quick_collab.thread_closed',
 } as const);
 
 export const QUICK_COLLAB_TIMELINE_EVENTS = Object.freeze({
@@ -80,6 +102,7 @@ export const QUICK_COLLAB_NOTIFY_KINDS = Object.freeze({
   OUTBOUND: 'outbound',
   MIRROR_REPLY: 'mirror_reply',
   AGENTS_UPDATED: 'agents_updated',
+  THREAD_CLOSED: 'thread_closed',
 } as const);
 export type QuickCollabNotifyKind =
   (typeof QUICK_COLLAB_NOTIFY_KINDS)[keyof typeof QUICK_COLLAB_NOTIFY_KINDS];
@@ -96,13 +119,19 @@ export const QUICK_COLLAB_ERRORS = Object.freeze({
   MIRROR_EXPIRED: 'quick_collab_mirror_expired',
   MIRROR_ALREADY_USED: 'quick_collab_mirror_already_used',
   HOP_LIMIT_EXCEEDED: 'quick_collab_hop_limit_exceeded',
+  THREAD_CLOSED: 'quick_collab_thread_closed',
+  THREAD_NOT_FOUND: 'quick_collab_thread_not_found',
 } as const);
 export type QuickCollabErrorCode =
   (typeof QUICK_COLLAB_ERRORS)[keyof typeof QUICK_COLLAB_ERRORS];
 
 export const QUICK_COLLAB_LIMITS = Object.freeze({
   MAX_AGENTS_PER_WINDOW: 50,
-  MAX_TARGETS_PER_SEND: 5,
+  MAX_TARGETS_PER_SEND: 50,
+  DISPATCH_CONCURRENCY: 8,
+  FAN_IN_TIMEOUT_MS: 90_000,
+  RECENT_CONTEXT_LIMIT: 5,
+  RECENT_CONTEXT_MAX_BYTES: 3 * 1024,
   MAX_ALIAS_CHARS: 64,
   MAX_BODY_BYTES: 32 * 1024,
   MAX_REPLY_CHARS: 8_000,
@@ -110,7 +139,7 @@ export const QUICK_COLLAB_LIMITS = Object.freeze({
   MIRROR_TTL_MS: 30 * 60 * 1000,
   OFFLINE_TTL_MS: 7 * 24 * 60 * 60 * 1000,
   MAX_PENDING_MIRRORS: 500,
-  MAX_RESOLVED_HINTS: 20,
+  MAX_RESOLVED_HINTS: 50,
   MAX_SERVER_ID_CHARS: 128,
   MAX_SESSION_KEY_CHARS: 128,
 } as const);
@@ -221,18 +250,46 @@ export interface QuickCollabMirrorContext {
   expiresAt: number;
 }
 
+export interface QuickCollabRosterMember {
+  serverId: string;
+  serverName?: string;
+  sessionKey: string;
+  kind: QuickCollabTargetKind;
+  alias: string;
+  online?: boolean;
+  isHost?: boolean;
+}
+
+export interface QuickCollabRecentContextItem {
+  senderAlias: string;
+  text: string;
+  ts?: number;
+  kind?: 'outbound' | 'reply';
+}
+
 export interface QuickCollabDeliverPayload {
   messageId: string;
   correlationId: string;
+  threadId?: string;
+  batchId?: string;
+  wakeHostOnReply?: boolean;
+  isAll?: boolean;
+  isWakeup?: boolean;
+  turnSeq?: number;
   originServerId: string;
   originServerName: string;
   originSessionKey: string;
   originAlias: string;
+  hostServerId?: string;
+  hostSessionKey?: string;
+  hostLabel?: string;
   targetServerId: string;
   targetSessionKey: string;
   targetKind: QuickCollabTargetKind;
   targetAlias: string;
   body: string;
+  roster?: QuickCollabRosterMember[];
+  recentContext?: QuickCollabRecentContextItem[];
   hopCount: 1;
   expiresAt: number;
   createdAt: number;
@@ -245,6 +302,10 @@ export interface QuickCollabDeliverFrame {
 
 export interface QuickCollabOutboundPayload {
   correlationId: string;
+  threadId?: string;
+  batchId?: string;
+  isAll?: boolean;
+  wakeHostOnReply?: boolean;
   originServerId: string;
   originSessionKey: string;
   displayText: string;
@@ -268,6 +329,9 @@ export interface QuickCollabOutboundFrame {
 export interface QuickCollabMirrorReplyPayload {
   messageId: string;
   correlationId: string;
+  threadId?: string;
+  batchId?: string;
+  turnSeq?: number;
   originServerId: string;
   originSessionKey: string;
   fromServerId: string;
@@ -276,6 +340,8 @@ export interface QuickCollabMirrorReplyPayload {
   fromKind: QuickCollabTargetKind;
   fromAlias: string;
   replyText: string;
+  wokeTargets?: string[];
+  threadClosed?: boolean;
   hopCount: 1;
   createdAt: number;
 }
@@ -292,13 +358,26 @@ export interface QuickCollabAgentsUpdatedFrame {
   count: number;
 }
 
+export interface QuickCollabThreadClosedFrame {
+  type: typeof QUICK_COLLAB_WS_MSG.THREAD_CLOSED;
+  threadId: string;
+  hostServerId: string;
+  hostSessionKey: string;
+  closedBy?: string | null;
+  closedReason?: string | null;
+  closedAt: number;
+}
+
 export interface QuickCollabNotifyPayload {
   kind: QuickCollabNotifyKind;
   messageId: string;
   serverId: string;
   correlationId?: string;
+  threadId?: string;
   hostSessionKey?: string;
   count?: number;
+  closedBy?: string | null;
+  closedReason?: string | null;
 }
 
 export interface QuickCollabSendTargetInput {
@@ -319,6 +398,10 @@ export interface QuickCollabSendTargetResult {
 
 export interface QuickCollabSendResponse {
   correlationId: string;
+  threadId?: string;
+  batchId?: string;
+  isAll?: boolean;
+  wakeHostOnReply?: boolean;
   results: QuickCollabSendTargetResult[];
 }
 
@@ -339,12 +422,36 @@ export interface QuickCollabMentionMember {
   kind: QuickCollabTargetKind;
   effectiveAlias: string;
   defaultName?: string;
+  missing?: boolean;
 }
 
 export interface ParsedLeadingQuickCollabMentions<T extends QuickCollabMentionMember = QuickCollabMentionMember> {
   targets: T[];
   body: string;
   displayText: string;
+  isAll?: boolean;
+}
+
+/** True when a token (without leading `@`) refers to the quick-collab `@all` broadcast handle. */
+export function isQuickCollabAllToken(token: string | null | undefined): boolean {
+  if (typeof token !== 'string') return false;
+  const lowered = token.trim().toLowerCase();
+  if (!lowered) return false;
+  return (QUICK_COLLAB_ALL_ALIASES as readonly string[]).some((a) => a.toLowerCase() === lowered);
+}
+
+/** True when a canonical marker points at the synthetic `@all` group broadcast capsule. */
+export function isQuickCollabAllMarker(serverId: string, sessionKey: string): boolean {
+  return serverId === QUICK_COLLAB_ALL_SERVER_ID && sessionKey === QUICK_COLLAB_ALL_SESSION_KEY;
+}
+
+/** Build the clickable composer capsule marker for `@all` broadcast. */
+export function buildQuickCollabAllComposerReference(label = 'all'): string {
+  return buildQuickCollabComposerReference(
+    QUICK_COLLAB_ALL_SERVER_ID,
+    QUICK_COLLAB_ALL_SESSION_KEY,
+    sanitizeQuickCollabAlias(label) ?? 'all',
+  );
 }
 
 function cleanLabelSegment(raw: string | null | undefined): string {
@@ -603,9 +710,11 @@ export function parseLeadingQuickCollabMentions<T extends QuickCollabMentionMemb
   text: string,
   members: readonly T[],
 ): ParsedLeadingQuickCollabMentions<T> {
-  if (!text) {
+  // Strictly ignore double-`@` P2P commands (e.g. `@@all(review)`) so quick-collab `@all` never collides.
+  if (!text || text.trimStart().startsWith('@@')) {
     return { targets: [], body: text, displayText: text };
   }
+  const activeMembers = members.filter((m) => m.missing !== true);
   const byId = new Map<string, T>();
   const candidates: Array<{ aliasLower: string; member: T }> = [];
   for (const member of members) {
@@ -618,24 +727,34 @@ export function parseLeadingQuickCollabMentions<T extends QuickCollabMentionMemb
     }
   }
   candidates.sort((a, b) => b.aliasLower.length - a.aliasLower.length);
+  const allAliasesSorted = [...QUICK_COLLAB_ALL_ALIASES].sort((a, b) => b.length - a.length);
 
   let pos = 0;
+  let isAll = false;
   const targets: T[] = [];
   const seenKeys = new Set<string>();
+  const pushMember = (member: T): void => {
+    const dedupKey = `${member.serverId}\0${member.sessionKey}`;
+    if (seenKeys.has(dedupKey)) return;
+    seenKeys.add(dedupKey);
+    targets.push(member);
+  };
   while (pos < text.length) {
     while (pos < text.length && /\s/u.test(text[pos]!)) pos += 1;
-    if (text[pos] !== '@') break;
+    if (text[pos] !== '@' || text[pos + 1] === '@') break;
 
-    // 1. Canonical clickable capsule marker: @(<serverId>/<sessionKey>)-(<alias>)
+    // 1. Canonical clickable capsule marker: @(<serverId>/<sessionKey>)-(<alias>) or @(all/all)-(<label>)
     if (text.startsWith(QUICK_COLLAB_MARKER_PREFIX, pos)) {
       const scan = scanQuickCollabReferenceAt(text, pos);
       if (scan.matched && isTokenBoundaryChar(text[scan.end])) {
-        const dedupKey = `${scan.serverId}\0${scan.sessionKey}`;
-        if (!seenKeys.has(dedupKey)) {
-          seenKeys.add(dedupKey);
+        if (isQuickCollabAllMarker(scan.serverId, scan.sessionKey)) {
+          isAll = true;
+          for (const m of activeMembers) pushMember(m);
+        } else {
+          const dedupKey = `${scan.serverId}\0${scan.sessionKey}`;
           const known = byId.get(dedupKey);
           if (known) {
-            targets.push(known);
+            pushMember(known);
           } else {
             const synthetic = {
               serverId: scan.serverId,
@@ -645,7 +764,7 @@ export function parseLeadingQuickCollabMentions<T extends QuickCollabMentionMemb
                 : QUICK_COLLAB_TARGET_KINDS.MAIN,
               effectiveAlias: sanitizeQuickCollabAlias(scan.alias) ?? scan.sessionKey,
             } as T;
-            targets.push(synthetic);
+            pushMember(synthetic);
           }
         }
         pos = scan.end;
@@ -657,10 +776,25 @@ export function parseLeadingQuickCollabMentions<T extends QuickCollabMentionMemb
       break;
     }
 
-    // 2. Plain typed `@<alias>` matching pinned window members
+    // 2. Leading plain `@all` / localized alias (e.g. `@所有人`) expanding to ALL active pinned members
     const afterAt = pos + 1;
-    let matched: { aliasLower: string; member: T } | null = null;
     const lowerSlice = text.slice(afterAt).toLowerCase();
+    const matchedAllAlias = allAliasesSorted.find((alias) => {
+      if (!lowerSlice.startsWith(alias.toLowerCase())) return false;
+      return isTokenBoundaryChar(text[afterAt + alias.length]);
+    });
+    if (matchedAllAlias && activeMembers.length > 0) {
+      isAll = true;
+      for (const m of activeMembers) pushMember(m);
+      pos = afterAt + matchedAllAlias.length;
+      if (pos < text.length && (text[pos] === ',' || text[pos] === '，' || text[pos] === ':' || text[pos] === '：')) {
+        pos += 1;
+      }
+      continue;
+    }
+
+    // 3. Plain typed `@<alias>` matching pinned window members
+    let matched: { aliasLower: string; member: T } | null = null;
     for (const cand of candidates) {
       if (!lowerSlice.startsWith(cand.aliasLower)) continue;
       const nextChar = text[afterAt + cand.aliasLower.length];
@@ -669,11 +803,7 @@ export function parseLeadingQuickCollabMentions<T extends QuickCollabMentionMemb
       break;
     }
     if (!matched) break;
-    const dedupKey = `${matched.member.serverId}\0${matched.member.sessionKey}`;
-    if (!seenKeys.has(dedupKey)) {
-      seenKeys.add(dedupKey);
-      targets.push(matched.member);
-    }
+    pushMember(matched.member);
     pos = afterAt + matched.aliasLower.length;
     if (pos < text.length && (text[pos] === ',' || text[pos] === '，' || text[pos] === ':' || text[pos] === '：')) {
       pos += 1;
@@ -684,7 +814,7 @@ export function parseLeadingQuickCollabMentions<T extends QuickCollabMentionMemb
     return { targets: [], body: text, displayText: text };
   }
   const body = text.slice(pos).trim();
-  return { targets, body, displayText: text };
+  return { targets, body, displayText: text, ...(isAll ? { isAll: true } : {}) };
 }
 
 /**
@@ -744,10 +874,20 @@ function textMentionsAlias(text: string, alias: string): boolean {
   return re.test(text);
 }
 
+function textMentionsSingleAtAll(text: string): boolean {
+  if (!text || !text.includes('@')) return false;
+  for (const alias of QUICK_COLLAB_ALL_ALIASES) {
+    const escaped = alias.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(`(?<!@)@${escaped}(?=$|[\\s,.;:!?()\\[\\]{}<>"'\`，。；：！？、（）【】《》])`, 'iu');
+    if (re.test(text)) return true;
+  }
+  return extractQuickCollabReferences(text).some((r) => isQuickCollabAllMarker(r.serverId, r.sessionKey));
+}
+
 /**
  * Synchronously build the `<imcodes-referenced-agents>` preamble for canonical
- * `@(<serverId>/<sessionKey>)-(<alias>)` markers AND mid-sentence plain `@alias`
- * mentions in `session.send`, without any I/O or latency.
+ * `@(<serverId>/<sessionKey>)-(<alias>)` markers, mid-sentence `@all`, AND
+ * plain `@alias` mentions in `session.send`, without any I/O or latency.
  */
 export function buildReferencedQuickCollabAgentsPreamble(
   text: string,
@@ -763,9 +903,11 @@ export function buildReferencedQuickCollabAgentsPreamble(
   }
   const matched: ResolvedQuickCollabAgentHint[] = [];
   const seen = new Set<string>();
+  const mentionsAll = textMentionsSingleAtAll(text);
 
   // 1. Canonical inline capsule markers work even when resolvedAgents is omitted.
   for (const ref of extractQuickCollabReferences(text)) {
+    if (isQuickCollabAllMarker(ref.serverId, ref.sessionKey)) continue;
     const key = `${ref.serverId}\0${ref.sessionKey}`;
     if (seen.has(key)) continue;
     seen.add(key);
@@ -782,13 +924,14 @@ export function buildReferencedQuickCollabAgentsPreamble(
     });
   }
 
-  // 2. Plain `@<alias>` mentions resolved via out-of-band hints.
+  // 2. Plain `@<alias>` mentions or mid-sentence `@all` resolved via out-of-band hints.
   if (resolvedAgents) {
     for (const agent of resolvedAgents) {
       const key = `${agent.serverId}\0${agent.sessionKey}`;
       if (seen.has(key)) continue;
       if (
-        textMentionsAlias(text, agent.alias)
+        mentionsAll
+        || textMentionsAlias(text, agent.alias)
         || (agent.defaultName ? textMentionsAlias(text, agent.defaultName) : false)
       ) {
         seen.add(key);
@@ -826,23 +969,189 @@ function sanitizeBannerText(raw: string | null | undefined, fallback: string, ma
 }
 
 /**
+ * Concise behavioral contract injected into Quick-Collab group turns so host
+ * and peer agents converge cleanly without arbitrary hop caps.
+ */
+export function buildQuickCollabGroupContract(options: {
+  hostLabel: string;
+  hostServerId: string;
+  hostSessionKey: string;
+  threadId?: string;
+  isHost?: boolean;
+}): string {
+  const host = sanitizeBannerText(options.hostLabel, options.hostSessionKey);
+  const threadPart = options.threadId ? ` (threadId=${options.threadId})` : '';
+  const lines = [
+    `[Contract: ${QUICK_COLLAB_GROUP_CONTRACT_ID}]`,
+    `You are in an IM.codes Quick-Collab group anchored at ${host} (serverId=${options.hostServerId}, session=${options.hostSessionKey})${threadPart}.`,
+    '- Only @-mention the host or another member when you genuinely need their concrete action or answer; never @-mention yourself; avoid @all in peer replies.',
+    '- When your answer/work is complete and no further action is needed from others, reply directly WITHOUT @-mentioning anyone (no polite acks or ping-pong).',
+    '- Reuse existing session_history (same server) or collab_session_history (remote server, including deck_sub_*) to inspect deeper group discussion; use quick_collab_add/quick_collab_remove to adjust helpers.',
+  ];
+  if (options.isHost) {
+    lines.push(
+      `- As Host Brain, you autonomously decide when the discussion is complete or unproductive: summarize without @-mentioning anyone, OR force-close the thread via ${QUICK_COLLAB_MCP_TOOLS.SEND}(closeThread=true, threadId=...) to cancel pending fan-in/peer relays.`,
+    );
+  }
+  return lines.join('\n');
+}
+
+/**
+ * Compact mutual-awareness roster showing the host + all pinned group members
+ * alongside `[Contract: quick_collab_group_v1]`.
+ */
+export function buildQuickCollabGroupRosterPreamble(
+  host: Pick<QuickCollabRosterMember, 'serverId' | 'serverName' | 'sessionKey' | 'alias'>,
+  members: readonly QuickCollabRosterMember[],
+  options?: { threadId?: string; isHost?: boolean },
+): string {
+  const hostAlias = sanitizeBannerText(host.alias, host.sessionKey);
+  const rosterLines: string[] = [
+    `- [Host] @${hostAlias}: serverId=${host.serverId}, session=${host.sessionKey}, kind=main`,
+  ];
+  for (const m of members) {
+    if (m.serverId === host.serverId && m.sessionKey === host.sessionKey) continue;
+    const onlineTag = typeof m.online === 'boolean' ? (m.online ? 'online' : 'offline') : 'unknown';
+    rosterLines.push(
+      `- @${sanitizeBannerText(m.alias, m.sessionKey)}: serverId=${m.serverId}, session=${m.sessionKey}, kind=${m.kind}, status=${onlineTag}`,
+    );
+  }
+  return [
+    '<imcodes-group-roster>',
+    ...rosterLines,
+    '</imcodes-group-roster>',
+    buildQuickCollabGroupContract({
+      hostLabel: hostAlias,
+      hostServerId: host.serverId,
+      hostSessionKey: host.sessionKey,
+      threadId: options?.threadId,
+      isHost: options?.isHost,
+    }),
+  ].join('\n');
+}
+
+/**
+ * Bounded read-only recent group context block (`<= 5` messages, `<= 3 KiB`)
+ * attached to quick-collab deliveries so newly `@`-mentioned peers immediately
+ * see the latest discussion.
+ */
+export function buildQuickCollabRecentContextBlock(
+  items: readonly QuickCollabRecentContextItem[] | undefined,
+): string | undefined {
+  if (!items || items.length === 0) return undefined;
+  const recent = items.slice(-QUICK_COLLAB_LIMITS.RECENT_CONTEXT_LIMIT);
+  const lines: string[] = [];
+  let bytes = 0;
+  const header = '<imcodes-group-recent-context note="read-only historical data">\n';
+  const footer = '\n</imcodes-group-recent-context>';
+  const maxBodyBytes = QUICK_COLLAB_LIMITS.RECENT_CONTEXT_MAX_BYTES
+    - quickCollabUtf8ByteLength(header)
+    - quickCollabUtf8ByteLength(footer);
+  for (let i = recent.length - 1; i >= 0; i -= 1) {
+    const item = recent[i]!;
+    const who = sanitizeBannerText(item.senderAlias, 'agent', 48);
+    const cleaned = clampUtf8Chars(
+      item.text.replace(CONTROL_BIDI_RE, ' ').replace(/\s+/g, ' ').trim(),
+      480,
+    );
+    if (!cleaned) continue;
+    const line = `- ${who}: ${cleaned}`;
+    const lineBytes = quickCollabUtf8ByteLength(line) + (lines.length > 0 ? 1 : 0);
+    if (bytes + lineBytes > maxBodyBytes) break;
+    lines.unshift(line);
+    bytes += lineBytes;
+  }
+  if (lines.length === 0) return undefined;
+  return `${header}${lines.join('\n')}${footer}`;
+}
+
+/**
+ * Extract explicit `@<alias>` or canonical `@(<serverId>/<sessionKey>)-(<alias>)`
+ * wakeup targets from a peer's reply text against the group roster (host + members).
+ * Strictly ignores self-mentions, double-`@@`, and NEVER expands `@all` inside a peer reply.
+ */
+export function parseQuickCollabWakeupMentions(
+  replyText: string,
+  roster: readonly QuickCollabRosterMember[],
+  excludeKeys: ReadonlySet<string>,
+): QuickCollabRosterMember[] {
+  if (!replyText || !replyText.includes('@') || roster.length === 0) return [];
+  const byId = new Map<string, QuickCollabRosterMember>();
+  const aliasCandidates: Array<{ aliasLower: string; member: QuickCollabRosterMember }> = [];
+  for (const member of roster) {
+    byId.set(`${member.serverId}\0${member.sessionKey}`, member);
+    const sanitized = sanitizeQuickCollabAlias(member.alias);
+    if (sanitized && !isQuickCollabAllToken(sanitized)) {
+      aliasCandidates.push({ aliasLower: sanitized.toLowerCase(), member });
+    }
+  }
+  aliasCandidates.sort((a, b) => b.aliasLower.length - a.aliasLower.length);
+
+  const matched: QuickCollabRosterMember[] = [];
+  const seen = new Set<string>();
+  const push = (member: QuickCollabRosterMember): void => {
+    const key = `${member.serverId}\0${member.sessionKey}`;
+    if (excludeKeys.has(key) || seen.has(key)) return;
+    seen.add(key);
+    matched.push(member);
+  };
+
+  // 1. Canonical markers (skip synthetic @all marker — peer replies never fan-out @all)
+  for (const ref of extractQuickCollabReferences(replyText)) {
+    if (isQuickCollabAllMarker(ref.serverId, ref.sessionKey)) continue;
+    const known = byId.get(`${ref.serverId}\0${ref.sessionKey}`);
+    if (known) push(known);
+  }
+
+  // 2. Explicit plain `@alias` (single `@`, never `@@`)
+  for (const cand of aliasCandidates) {
+    const escaped = cand.aliasLower.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(
+      `(?<!@)@${escaped}(?=$|[\\s,.;:!?()\\[\\]{}<>"'\`，。；：！？、（）【】《》])`,
+      'iu',
+    );
+    if (re.test(replyText)) {
+      push(cand.member);
+    }
+  }
+  return matched;
+}
+
+/**
  * Format the inbound message delivered into a quick-collab target session
- * (main or sub-session). Notes that the final reply is automatically mirrored
- * once back to the origin window so the agent does not manually re-send it.
+ * (main or sub-session), including mutual group roster, bounded recent context,
+ * and `[Contract: quick_collab_group_v1]` when present.
  */
 export function buildQuickCollabInboundText(payload: QuickCollabDeliverPayload): string {
   const fromServer = sanitizeBannerText(payload.originServerName, payload.originServerId);
   const fromSession = sanitizeBannerText(payload.originAlias || payload.originSessionKey, payload.originSessionKey);
   const targetAlias = sanitizeBannerText(payload.targetAlias, payload.targetSessionKey);
-  return [
+  const threadTag = payload.threadId ? `, threadId=${payload.threadId}` : '';
+  const allTag = payload.isAll ? ', broadcast=@all' : '';
+  const parts: string[] = [
     '<imcodes-quick-collab-inbound>',
     `From: ${fromServer} / ${fromSession} (serverId=${payload.originServerId}, session=${payload.originSessionKey})`,
-    `To: @${targetAlias} (correlationId=${payload.correlationId}, hop=1/1)`,
-    'Your final reply for this turn will be mirrored back to the origin window automatically (display-only, 1-hop). Answer directly and concisely; do not manually echo the same reply back unless explicitly asked.',
+    `To: @${targetAlias} (correlationId=${payload.correlationId}${threadTag}${allTag})`,
+    'Your final reply for this turn will be mirrored back to the origin window automatically. Answer directly and concisely; do not manually echo the same reply back unless explicitly asked.',
     '</imcodes-quick-collab-inbound>',
-    '',
-    payload.body,
-  ].join('\n');
+  ];
+  if (payload.roster && payload.roster.length > 0 && payload.hostServerId && payload.hostSessionKey) {
+    parts.push(
+      buildQuickCollabGroupRosterPreamble(
+        {
+          serverId: payload.hostServerId,
+          sessionKey: payload.hostSessionKey,
+          alias: payload.hostLabel ?? payload.originAlias ?? payload.hostSessionKey,
+        },
+        payload.roster,
+        { threadId: payload.threadId, isHost: payload.targetServerId === payload.hostServerId && payload.targetSessionKey === payload.hostSessionKey },
+      ),
+    );
+  }
+  const recentBlock = buildQuickCollabRecentContextBlock(payload.recentContext);
+  if (recentBlock) parts.push(recentBlock);
+  parts.push('', payload.body);
+  return parts.join('\n');
 }
 
 /** Build a compact display banner for an origin-window mirrored reply card. */
@@ -917,6 +1226,13 @@ export function parseQuickCollabMirrorPayload(raw: unknown): QuickCollabMirrorRe
   const createdAt = typeof obj.createdAt === 'number' && Number.isFinite(obj.createdAt)
     ? Math.floor(obj.createdAt)
     : Date.now();
+  const threadId = typeof obj.threadId === 'string' && obj.threadId.trim() ? obj.threadId.trim() : undefined;
+  const batchId = typeof obj.batchId === 'string' && obj.batchId.trim() ? obj.batchId.trim() : undefined;
+  const turnSeq = typeof obj.turnSeq === 'number' && Number.isInteger(obj.turnSeq) && obj.turnSeq >= 1 ? obj.turnSeq : undefined;
+  const wokeTargets = Array.isArray(obj.wokeTargets)
+    ? obj.wokeTargets.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).slice(0, QUICK_COLLAB_LIMITS.MAX_AGENTS_PER_WINDOW)
+    : undefined;
+  const threadClosed = obj.threadClosed === true ? true : undefined;
   if (
     !messageId
     || !correlationId
@@ -933,6 +1249,9 @@ export function parseQuickCollabMirrorPayload(raw: unknown): QuickCollabMirrorRe
   return {
     messageId,
     correlationId,
+    ...(threadId ? { threadId } : {}),
+    ...(batchId ? { batchId } : {}),
+    ...(turnSeq !== undefined ? { turnSeq } : {}),
     originServerId,
     originSessionKey,
     fromServerId,
@@ -941,6 +1260,8 @@ export function parseQuickCollabMirrorPayload(raw: unknown): QuickCollabMirrorRe
     fromKind,
     fromAlias,
     replyText: clampUtf8Chars(replyText, QUICK_COLLAB_LIMITS.MAX_REPLY_CHARS),
+    ...(wokeTargets && wokeTargets.length > 0 ? { wokeTargets } : {}),
+    ...(threadClosed ? { threadClosed } : {}),
     hopCount: 1,
     createdAt,
   };

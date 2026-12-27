@@ -291,7 +291,49 @@ export function useQuickCollabAgents(
   };
 }
 
+/** Lightweight event fired when clicking an `@all` capsule to open QuickCollabAgentsModal without App() root state. */
+export const QUICK_COLLAB_OPEN_MANAGER_EVENT = 'imcodes:open-quick-collab-manager' as const;
+
+export function dispatchOpenQuickCollabManager(): void {
+  if (typeof window === 'undefined' || typeof window.dispatchEvent !== 'function') return;
+  window.dispatchEvent(new CustomEvent(QUICK_COLLAB_OPEN_MANAGER_EVENT));
+}
+
+// Fine-grained external store for closed quick-collab thread IDs (avoids App() root state).
+const closedThreadIds = new Set<string>();
+const closedThreadListeners = new Set<() => void>();
+
+export function markQuickCollabThreadClosed(threadId: string | null | undefined): void {
+  if (!threadId || closedThreadIds.has(threadId)) return;
+  closedThreadIds.add(threadId);
+  for (const listener of closedThreadListeners) listener();
+}
+
+export function isQuickCollabThreadClosed(threadId: string | null | undefined): boolean {
+  return Boolean(threadId && closedThreadIds.has(threadId));
+}
+
+export function subscribeQuickCollabClosedThreads(listener: () => void): () => void {
+  closedThreadListeners.add(listener);
+  return () => {
+    closedThreadListeners.delete(listener);
+  };
+}
+
+export function useQuickCollabThreadClosed(threadId: string | undefined): boolean {
+  const [closed, setClosed] = useState(() => isQuickCollabThreadClosed(threadId));
+  useEffect(() => {
+    setClosed(isQuickCollabThreadClosed(threadId));
+    if (!threadId) return;
+    return subscribeQuickCollabClosedThreads(() => {
+      if (isQuickCollabThreadClosed(threadId)) setClosed(true);
+    });
+  }, [threadId]);
+  return closed;
+}
+
 /** Test-only helper to clear the per-window cache between test cases. */
 export function __resetQuickCollabAgentsCacheForTests(): void {
   windowAgentsCache.clear();
+  closedThreadIds.clear();
 }

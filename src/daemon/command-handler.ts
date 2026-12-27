@@ -128,6 +128,11 @@ import {
   sanitizeResolvedQuickCollabAgents,
 } from '../../shared/quick-collab-agents.js';
 import {
+  closeQuickCollabThreadHttp,
+  getActiveQuickCollabThreadId,
+  getCachedQuickCollabHostRosterPreamble,
+} from './quick-collab.js';
+import {
   recordFsWorkerMetric,
   recordTimelineBudgetShape,
   recordTransportListModelsStaleCompletion,
@@ -6252,6 +6257,10 @@ async function handleSendBound(
   }
 
   if (trimmedText === '/stop') {
+    const activeThreadId = getActiveQuickCollabThreadId(sessionName);
+    if (activeThreadId) {
+      void closeQuickCollabThreadHttp(activeThreadId, 'user_stop');
+    }
     if (cancelTransportTurnNow(sessionName, effectiveId, serverLink)) {
       receiptAcked = true;
       return;
@@ -6819,6 +6828,9 @@ async function handleSendBound(
         sanitizeResolvedQuickCollabAgents((cmd as Record<string, unknown>)[QUICK_COLLAB_SEND_FIELD]),
         preferenceServerId,
       );
+  const hostGroupRosterPreamble = isControlOrVerbatimCommand
+    ? undefined
+    : getCachedQuickCollabHostRosterPreamble(sessionName);
   const targetMachineNodeId = targetMachinePreamble
     ? extractTargetMachineNodeIdFromPreamble(targetMachinePreamble)
     : undefined;
@@ -6826,6 +6838,7 @@ async function handleSendBound(
     targetMachinePreamble,
     referencedServersPreamble,
     referencedQuickCollabPreamble,
+    hostGroupRosterPreamble,
     attachmentRetentionPreamble,
   );
   const persistedSupervisionSnapshot = isSupportedSupervisionTargetSessionType(record?.agentType)
@@ -6863,6 +6876,7 @@ async function handleSendBound(
     targetMachinePreamble,
     referencedServersPreamble,
     referencedQuickCollabPreamble,
+    hostGroupRosterPreamble,
     preferenceMessagePreamble,
     attachmentRetentionPreamble,
     shouldTrackSupervisionTaskRun && supervisionSnapshot

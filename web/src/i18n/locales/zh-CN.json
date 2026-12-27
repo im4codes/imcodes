@@ -7389,6 +7389,16 @@
     "send_partial_failed": "{{count}} 个智能体发送失败。",
     "error_too_many_targets": "单条消息最多同时 @ {{max}} 个智能体。",
     "error_unsupported_attachments": "快速协作群发暂不支持附件、引用或已挂载技能。",
-    "error_generic": "快速协作请求失败。"
+    "error_generic": "快速协作请求失败。",
+    "all_label": "所有人",
+    "all_chip": "@{{label}} ({{count}})",
+    "all_capsule_title": "群发给当前所有已添加智能体（点击管理）",
+    "wake_host_toggle": "汇总唤醒",
+    "wake_host_toggle_title": "等待各方回复后汇总唤醒当前窗口 AI",
+    "woke_targets_badge": "→ {{targets}}",
+    "thread_closed_badge": "已结束",
+    "end_discussion": "结束讨论",
+    "end_discussion_done": "已结束讨论。",
+    "end_discussion_error": "结束讨论失败。"
   }
 }

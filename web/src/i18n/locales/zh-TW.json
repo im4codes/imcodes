@@ -7389,6 +7389,16 @@
     "send_partial_failed": "{{count}} 個智能體傳送失敗。",
     "error_too_many_targets": "單則訊息最多同時 @ {{max}} 個智能體。",
     "error_unsupported_attachments": "快速協作群發暫不支援附件、引用或已掛載技能。",
-    "error_generic": "快速協作請求失敗。"
+    "error_generic": "快速協作請求失敗。",
+    "all_label": "所有人",
+    "all_chip": "@{{label}} ({{count}})",
+    "all_capsule_title": "群發給目前所有已加入智能體（點擊管理）",
+    "wake_host_toggle": "彙整喚醒",
+    "wake_host_toggle_title": "等待各方回覆後彙整喚醒目前視窗 AI",
+    "woke_targets_badge": "→ {{targets}}",
+    "thread_closed_badge": "已結束",
+    "end_discussion": "結束討論",
+    "end_discussion_done": "已結束討論。",
+    "end_discussion_error": "結束討論失敗。"
   }
 }

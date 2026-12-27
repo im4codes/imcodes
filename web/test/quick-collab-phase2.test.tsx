@@ -5,6 +5,7 @@ import {
   QUICK_COLLAB_SEND_FIELD,
   QUICK_COLLAB_TIMELINE_EVENTS,
   QUICK_COLLAB_WS_MSG,
+  buildQuickCollabAllComposerReference,
   buildQuickCollabComposerReference,
   type QuickCollabAgentDto,
   type QuickCollabCandidatesResponse,
@@ -42,7 +43,11 @@ vi.mock('react-i18next', () => ({
 import { AtPicker } from '../src/components/AtPicker.js';
 import { ChatMarkdown } from '../src/components/ChatMarkdown.js';
 import { QuickCollabAgentsModal } from '../src/components/QuickCollabAgentsModal.js';
-import { useQuickCollabAgents, __resetQuickCollabAgentsCacheForTests } from '../src/hooks/useQuickCollabAgents.js';
+import {
+  QUICK_COLLAB_OPEN_MANAGER_EVENT,
+  useQuickCollabAgents,
+  __resetQuickCollabAgentsCacheForTests,
+} from '../src/hooks/useQuickCollabAgents.js';
 import { buildQuickCollabSendExtra } from '../src/util/quick-collab-send.js';
 import { splitInlineReferenceTokens } from '../src/util/inline-reference-tokens.js';
 import { renderTextIntoComposerElement } from '../src/util/composer-inline-tokens.js';
@@ -443,5 +448,45 @@ describe('Quick-Collab Phase 2', () => {
     // Sanity check timeline event constants match Phase 1 contract
     expect(QUICK_COLLAB_TIMELINE_EVENTS.OUTBOUND).toBe('quick_collab.outbound');
     expect(QUICK_COLLAB_TIMELINE_EVENTS.REPLY).toBe('quick_collab.reply');
+  });
+
+  it('Phase 3: AtPicker shows @all (N) chip, filters by all, and clicking @all capsule opens manager modal', () => {
+    const a1 = makeAgent({ id: 'qca_1', effectiveAlias: 'Alpha', targetSessionKey: 'deck_alpha_brain' });
+    const a2 = makeAgent({ id: 'qca_2', effectiveAlias: 'Beta', targetSessionKey: 'deck_sub_beta1', targetKind: 'sub' });
+    const a3 = makeAgent({ id: 'qca_3', effectiveAlias: 'Gone', missing: true });
+    const onSelectQuickCollabAll = vi.fn();
+    const ws = { connected: true, send: vi.fn(), onMessage: () => () => {} };
+
+    render(
+      <AtPicker
+        query="all"
+        sessions={[]}
+        rootSession="deck_app_brain"
+        wsClient={ws}
+        quickCollabAgents={[a1, a2, a3]}
+        onSelectQuickCollabAgent={vi.fn()}
+        onSelectQuickCollabAll={onSelectQuickCollabAll}
+        onOpenQuickCollabManager={vi.fn()}
+        onSelectFile={vi.fn()}
+        onSelectAgent={vi.fn()}
+        onSelectDelegateAgent={vi.fn()}
+        onClose={vi.fn()}
+        visible={true}
+      />,
+    );
+
+    const allChip = screen.getByTestId('at-picker-quick-all-chip');
+    expect(allChip.textContent).toContain('(2)'); // excludes missing member
+    fireEvent.click(allChip);
+    expect(onSelectQuickCollabAll).toHaveBeenCalledTimes(1);
+
+    // Clicking @(all/all)-(all) capsule dispatches manager open event
+    const openSpy = vi.fn();
+    window.addEventListener(QUICK_COLLAB_OPEN_MANAGER_EVENT, openSpy);
+    const allMarker = buildQuickCollabAllComposerReference('all');
+    render(<ChatMarkdown text={`Broadcast ${allMarker}`} />);
+    fireEvent.click(screen.getByTestId('chat-quick-collab-all-chip'));
+    expect(openSpy).toHaveBeenCalledTimes(1);
+    window.removeEventListener(QUICK_COLLAB_OPEN_MANAGER_EVENT, openSpy);
   });
 });

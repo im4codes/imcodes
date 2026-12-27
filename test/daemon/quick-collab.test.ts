@@ -9,18 +9,24 @@ import { clearAllResend, drainResend, enqueueResend } from '../../src/daemon/tra
 import { deliverTransportResendEntry } from '../../src/agent/transport-resend-delivery.js';
 import {
   QUICK_COLLAB_ERRORS,
+  QUICK_COLLAB_GROUP_CONTRACT_ID,
+  QUICK_COLLAB_LIMITS,
   QUICK_COLLAB_MARKER_PREFIX,
   QUICK_COLLAB_MCP_TOOLS,
   QUICK_COLLAB_TIMELINE_EVENTS,
+  buildQuickCollabAllComposerReference,
   buildQuickCollabComposerReference,
   buildQuickCollabDefaultName,
+  buildQuickCollabGroupRosterPreamble,
   buildQuickCollabInboundText,
   buildQuickCollabOriginMirrorBanner,
+  buildQuickCollabRecentContextBlock,
   buildReferencedQuickCollabAgentsPreamble,
   extractQuickCollabReferences,
   parseLeadingQuickCollabMentions,
   parseQuickCollabMirrorContext,
   parseQuickCollabMirrorPayload,
+  parseQuickCollabWakeupMentions,
   sanitizeQuickCollabAlias,
   sanitizeResolvedQuickCollabAgents,
   splitTextByQuickCollabReferences,
@@ -34,12 +40,17 @@ import {
   __resetQuickCollabDaemonStateForTests,
   deliverQuickCollabPayload,
   drainPendingQuickCollabMessages,
+  getActiveQuickCollabThreadId,
+  getCachedQuickCollabHostRosterPreamble,
   getPendingQuickCollabMirrorCount,
   handleQuickCollabMirrorReplyFrame,
   handleQuickCollabOutboundFrame,
+  handleQuickCollabThreadClosedFrame,
   handleQuickCollabTimelineEvent,
   quickCollabDispatchMessageId,
 } from '../../src/daemon/quick-collab.js';
+import { readSessionTextMessages } from '../../src/daemon/session-history.js';
+import { timelineStore } from '../../src/daemon/timeline-store.js';
 import {
   notifyQuickCollabMirrorRestored,
 } from '../../src/daemon/transport-resend-queue.js';
@@ -185,7 +196,7 @@ describe('Quick-Collab @Agent shared protocol', () => {
       createdAt: Date.now(),
     };
     const inbound = buildQuickCollabInboundText(payload);
-    expect(inbound).toContain('hop=1/1');
+    expect(inbound).toContain('correlationId=qcc_1');
     expect(inbound).toContain('verify build');
 
     expect(buildQuickCollabOriginMirrorBanner({
@@ -1006,5 +1017,193 @@ describe('Quick-Collab daemon runtime & MCP tools', () => {
       else process.env.IMCODES_HOME = prevHome;
       rmSync(tempHome, { recursive: true, force: true });
     }
+  });
+
+  it('Phase 3: expands @all without colliding with @@all, builds bounded recent context & contract, and parses peer wakeups safely', () => {
+    const members = Array.from({ length: 8 }, (_, i) => ({
+      serverId: i % 2 === 0 ? 'srv-1' : 'srv-2',
+      sessionKey: `deck_sub_m${i}`,
+      kind: 'sub' as const,
+      effectiveAlias: `bot${i}`,
+      defaultName: `s:bot${i}`,
+      missing: i === 7, // missing member must be skipped
+    }));
+
+    // P2P @@all(review) is STRICTLY ignored by quick-collab parser
+    expect(parseLeadingQuickCollabMentions('@@all(review) topic', members).targets).toEqual([]);
+    expect(parseLeadingQuickCollabMentions('@@audit check', members).targets).toEqual([]);
+
+    // Plain @all, localized @所有人, and canonical @(all/all)-(...) expand to all 7 active members
+    const p1 = parseLeadingQuickCollabMentions('@all please sync', members);
+    expect(p1.isAll).toBe(true);
+    expect(p1.targets).toHaveLength(7);
+    expect(p1.body).toBe('please sync');
+
+    const p2 = parseLeadingQuickCollabMentions('@所有人 汇报进度', members);
+    expect(p2.isAll).toBe(true);
+    expect(p2.targets).toHaveLength(7);
+
+    const allMarker = buildQuickCollabAllComposerReference('所有人');
+    const p3 = parseLeadingQuickCollabMentions(`${allMarker} run checks`, members);
+    expect(p3.isAll).toBe(true);
+    expect(p3.targets).toHaveLength(7);
+    expect(p3.body).toBe('run checks');
+
+    // Inbound payload carries roster, contract, and bounded recentContext (<=5 items / <=3 KiB)
+    const longCtx = Array.from({ length: 8 }, (_, i) => ({
+      senderAlias: `bot${i}`,
+      text: `msg-${i} ` + 'x'.repeat(900),
+      kind: 'reply' as const,
+    }));
+    const ctxBlock = buildQuickCollabRecentContextBlock(longCtx)!;
+    expect(new TextEncoder().encode(ctxBlock).byteLength).toBeLessThanOrEqual(QUICK_COLLAB_LIMITS.RECENT_CONTEXT_MAX_BYTES);
+    expect(ctxBlock).toContain('msg-7');
+    expect(ctxBlock).not.toContain('msg-0');
+
+    const rosterPreamble = buildQuickCollabGroupRosterPreamble(
+      { serverId: 'srv-1', sessionKey: 'deck_cd_brain', alias: 'HostBrain' },
+      [{ serverId: 'srv-2', sessionKey: 'deck_sub_m1', kind: 'sub', alias: 'bot1', online: true }],
+      { threadId: 'qct_1', isHost: true },
+    );
+    expect(rosterPreamble).toContain(`<imcodes-group-roster>`);
+    expect(rosterPreamble).toContain(`[Contract: ${QUICK_COLLAB_GROUP_CONTRACT_ID}]`);
+    expect(rosterPreamble).toContain('closeThread=true');
+
+    // Wakeup mention parser: matches host & peer, ignores self & @@, NEVER expands @all inside peer replies
+    const roster = [
+      { serverId: 'srv-1', sessionKey: 'deck_cd_brain', kind: 'main' as const, alias: 'HostBrain', isHost: true },
+      { serverId: 'srv-1', sessionKey: 'deck_sub_a', kind: 'sub' as const, alias: 'alpha' },
+      { serverId: 'srv-2', sessionKey: 'deck_sub_b', kind: 'sub' as const, alias: 'beta' },
+    ];
+    const woke = parseQuickCollabWakeupMentions(
+      'I am @alpha calling @all and @@beta and @beta and @HostBrain',
+      roster,
+      new Set(['srv-1\0deck_sub_a']),
+    );
+    expect(woke.map((w) => w.alias).sort()).toEqual(['HostBrain', 'beta']);
+
+    // Peer reply without @ mentions terminates naturally
+    expect(parseQuickCollabWakeupMentions('All done, tests passed.', roster, new Set(['srv-1\0deck_sub_a']))).toEqual([]);
+  });
+
+  it('Phase 3: caches host roster/threadId synchronously, skips self-wakeup mirror, and merges quick-collab events into session_history', async () => {
+    const emitted: Array<Record<string, unknown>> = [];
+    const deps = {
+      getSession: (name: string) => (name === 'deck_cd_brain' ? makeSession('deck_cd_brain') : null),
+      dispatchMessage: async () => 'sent' as const,
+      emitTimeline: (_s: string, _t: string, payload: Record<string, unknown>) => { emitted.push(payload); },
+      loadCredential: async () => null,
+      now: () => 50_000,
+    };
+
+    handleQuickCollabOutboundFrame({
+      type: 'quick_collab.outbound',
+      payload: {
+        correlationId: 'qcc_t1',
+        threadId: 'qct_t1',
+        isAll: true,
+        wakeHostOnReply: true,
+        originServerId: 'srv-1',
+        originSessionKey: 'deck_cd_brain',
+        displayText: '@(all/all)-(all) check status',
+        body: 'check status',
+        targets: [{ messageId: 'qcm_t1', serverId: 'srv-2', sessionKey: 'deck_sub_qa', kind: 'sub', alias: 'qa', status: 'delivered' }],
+        createdAt: 50_000,
+      },
+    }, deps);
+
+    expect(getActiveQuickCollabThreadId('deck_cd_brain')).toBe('qct_t1');
+    const hostPreamble = getCachedQuickCollabHostRosterPreamble('deck_cd_brain');
+    expect(hostPreamble).toContain('<imcodes-group-roster>');
+    expect(hostPreamble).toContain(QUICK_COLLAB_GROUP_CONTRACT_ID);
+    expect(emitted[0]).toMatchObject({ threadId: 'qct_t1', isAll: true, wakeHostOnReply: true });
+
+    // Self-targeted fan-in wakeup delivers WITHOUT registering a mirror-back loop
+    const selfWakeOutcome = await deliverQuickCollabPayload({
+      messageId: 'qcm_fanin_1',
+      correlationId: 'qcc_t1',
+      threadId: 'qct_t1',
+      batchId: 'fanin:qcb_1',
+      isWakeup: true,
+      originServerId: 'srv-1',
+      originServerName: 'mini',
+      originSessionKey: 'deck_cd_brain',
+      originAlias: 'group-fan-in',
+      hostServerId: 'srv-1',
+      hostSessionKey: 'deck_cd_brain',
+      hostLabel: 'Host',
+      targetServerId: 'srv-1',
+      targetSessionKey: 'deck_cd_brain',
+      targetKind: 'main',
+      targetAlias: 'Host',
+      body: 'merged fan-in summary',
+      hopCount: 1,
+      expiresAt: 100_000,
+      createdAt: 50_000,
+    }, deps);
+    expect(selfWakeOutcome).toBe('delivered');
+    expect(getPendingQuickCollabMirrorCount('deck_cd_brain')).toBe(0);
+
+    // THREAD_CLOSED clears activeThreadId
+    expect(handleQuickCollabThreadClosedFrame({
+      type: 'quick_collab.thread_closed',
+      threadId: 'qct_t1',
+      hostServerId: 'srv-1',
+      hostSessionKey: 'deck_cd_brain',
+      closedAt: 60_000,
+    }, deps)).toBe(true);
+    expect(getActiveQuickCollabThreadId('deck_cd_brain')).toBeUndefined();
+
+    // readSessionTextMessages merges quick_collab.outbound & quick_collab.reply chronologically
+    const tailSpy = vi.spyOn(timelineStore, 'readCompletedTextTail').mockResolvedValue([
+      { eventId: 'u-1', sessionId: 'deck_cd_brain', ts: 10, seq: 1, epoch: 1, source: 'daemon', confidence: 'high', type: 'user.message', payload: { text: 'hello' } },
+    ] as any);
+    const byTypeSpy = vi.spyOn(timelineStore, 'readByTypesPreferred').mockResolvedValue([
+      { eventId: 'qc-1', sessionId: 'deck_cd_brain', ts: 20, seq: 2, epoch: 1, source: 'daemon', confidence: 'high', type: QUICK_COLLAB_TIMELINE_EVENTS.OUTBOUND, payload: { displayText: '@qa run checks', body: 'run checks' } },
+      { eventId: 'qc-2', sessionId: 'deck_cd_brain', ts: 30, seq: 3, epoch: 1, source: 'daemon', confidence: 'high', type: QUICK_COLLAB_TIMELINE_EVENTS.REPLY, payload: { fromAlias: 'qa', replyText: 'all green' } },
+    ] as any);
+    try {
+      const history = await readSessionTextMessages('deck_cd_brain', 10);
+      expect(history.map((m) => m.text)).toEqual([
+        'hello',
+        '[Quick-Collab Outbound] @qa run checks',
+        '[Quick-Collab Reply from qa]: all green',
+      ]);
+    } finally {
+      tailSpy.mockRestore();
+      byTypeSpy.mockRestore();
+    }
+  });
+
+  it('Phase 3: quick_collab_send MCP handler forwards all=true, wakeHostOnReply, threadId, and closeThread=true', async () => {
+    const sendSpy = vi.fn(async (params: any) => (
+      params.closeThread
+        ? { threadId: params.threadId, closed: true }
+        : { correlationId: 'qcc_all', threadId: 'qct_all', batchId: 'qcb_all', deliveryStatus: 'delivered' as const }
+    ));
+    const handlers = createMemoryMcpToolHandlers(
+      { userId: 'u1', sessionName: 'deck_cd_brain' },
+      { quickCollabDeps: { send: sendSpy } },
+    );
+
+    const bcast = await handlers.quick_collab_send({ all: true, wakeHostOnReply: true, message: 'status?' });
+    expect(bcast).toEqual({
+      status: 'ok',
+      correlationId: 'qcc_all',
+      threadId: 'qct_all',
+      batchId: 'qcb_all',
+      deliveryStatus: 'delivered',
+    });
+    expect(sendSpy).toHaveBeenCalledWith(
+      { hostSessionKey: 'deck_cd_brain', all: true, wakeHostOnReply: true, message: 'status?' },
+      expect.anything(),
+    );
+
+    const closeRes = await handlers.quick_collab_send({ closeThread: true, threadId: 'qct_all' });
+    expect(closeRes).toEqual({ status: 'ok', threadId: 'qct_all', closed: true });
+    expect(sendSpy).toHaveBeenCalledWith(
+      { hostSessionKey: 'deck_cd_brain', closeThread: true, threadId: 'qct_all' },
+      expect.anything(),
+    );
   });
 });

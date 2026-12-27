@@ -200,10 +200,16 @@ import {
 import {
   QUICK_COLLAB_SEND_STATUS,
   QUICK_COLLAB_TIMELINE_EVENTS,
+  QUICK_COLLAB_WS_MSG,
   buildQuickCollabOriginMirrorBanner,
   type QuickCollabMirrorReplyPayload,
   type QuickCollabOutboundPayload,
 } from '@shared/quick-collab-agents.js';
+import { closeQuickCollabThread } from '../api/quick-collab.js';
+import {
+  markQuickCollabThreadClosed,
+  useQuickCollabThreadClosed,
+} from '../hooks/useQuickCollabAgents.js';
 import { resolveDeliverableRevealPaths } from '../util/deliverable-file-reveal.js';
 import {
   DELIVERABLE_ITEM_KINDS,
@@ -4673,6 +4679,11 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   useEffect(() => {
     if (!ws || typeof ws.onMessage !== 'function') return undefined;
     return ws.onMessage((msg) => {
+      if ((msg as { type?: unknown }).type === QUICK_COLLAB_WS_MSG.THREAD_CLOSED) {
+        const tid = (msg as { threadId?: unknown }).threadId;
+        if (typeof tid === 'string' && tid) markQuickCollabThreadClosed(tid);
+        return;
+      }
       if (msg.type !== 'fs.read_response') return;
       setHtmlFullscreenPreview((current) => {
         if (!current || current.status !== 'loading' || current.requestId !== msg.requestId) return current;
@@ -11994,6 +12005,12 @@ const ChatEvent = memo(function ChatEvent({
                 fromKind: payload.fromKind,
               })
             : fromAlias);
+      const threadId = typeof payload.threadId === 'string' && payload.threadId.trim()
+        ? payload.threadId.trim()
+        : undefined;
+      const wokeTargets = Array.isArray(payload.wokeTargets)
+        ? payload.wokeTargets.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+        : [];
       const hasTime = showTime !== false && typeof event.ts === 'number' && Number.isFinite(event.ts) && event.ts > 0;
       return (
         <section
@@ -12016,6 +12033,13 @@ const ChatEvent = memo(function ChatEvent({
             {payload.fromServerName && (
               <span class="chat-quick-collab-card-server">{payload.fromServerName}</span>
             )}
+            <QuickCollabReplyThreadMeta
+              threadId={threadId}
+              serverId={serverId}
+              externalRelayOrigin={externalRelayOrigin}
+              wokeTargets={wokeTargets}
+              initialClosed={payload.threadClosed === true}
+            />
           </header>
           {replyText && (
             <div class="chat-quick-collab-card-body">
@@ -12044,6 +12068,73 @@ const ChatEvent = memo(function ChatEvent({
       return null;
   }
 });
+
+function QuickCollabReplyThreadMeta({
+  threadId,
+  serverId,
+  externalRelayOrigin,
+  wokeTargets,
+  initialClosed,
+}: {
+  threadId?: string;
+  serverId?: string;
+  externalRelayOrigin?: string | null;
+  wokeTargets: string[];
+  initialClosed: boolean;
+}) {
+  const { t } = useTranslation();
+  const storeClosed = useQuickCollabThreadClosed(threadId);
+  const [closing, setClosing] = useState(false);
+  const [closeError, setCloseError] = useState<string | null>(null);
+  const isClosed = initialClosed || storeClosed;
+
+  const handleClose = useCallback(() => {
+    if (!threadId || closing || isClosed) return;
+    setClosing(true);
+    setCloseError(null);
+    void closeQuickCollabThread(threadId, {
+      serverId,
+      relayOrigin: externalRelayOrigin ?? null,
+    })
+      .then(() => {
+        markQuickCollabThreadClosed(threadId);
+      })
+      .catch(() => {
+        setCloseError(t('quick_collab.end_discussion_error'));
+      })
+      .finally(() => {
+        setClosing(false);
+      });
+  }, [threadId, closing, isClosed, serverId, externalRelayOrigin, t]);
+
+  if (wokeTargets.length === 0 && !isClosed && !threadId) return null;
+  return (
+    <>
+      {wokeTargets.length > 0 && (
+        <span class="chat-quick-collab-card-woke" data-testid="quick-collab-woke-targets">
+          {t('quick_collab.woke_targets_badge', { targets: wokeTargets.map((w) => `@${w}`).join(', ') })}
+        </span>
+      )}
+      {isClosed && (
+        <span class="chat-quick-collab-card-badge is-closed" data-testid="quick-collab-thread-closed-badge">
+          {t('quick_collab.thread_closed_badge')}
+        </span>
+      )}
+      {threadId && !isClosed && !externalRelayOrigin && (
+        <button
+          type="button"
+          class="chat-quick-collab-end-btn"
+          data-testid="quick-collab-end-discussion-btn"
+          disabled={closing}
+          title={closeError ?? t('quick_collab.end_discussion')}
+          onClick={handleClose}
+        >
+          {t('quick_collab.end_discussion')}
+        </button>
+      )}
+    </>
+  );
+}
 
 function isAskQuestionToolCallEvent(event: TimelineEvent): boolean {
   return event.type === 'tool.call'

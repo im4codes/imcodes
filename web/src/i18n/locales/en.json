@@ -7389,6 +7389,16 @@
     "send_partial_failed": "Failed to deliver to {{count}} agent(s).",
     "error_too_many_targets": "You can @ at most {{max}} agents per message.",
     "error_unsupported_attachments": "Quick-collab group sends do not support attachments, quotes, or mounted skills yet.",
-    "error_generic": "Quick-collab request failed."
+    "error_generic": "Quick-collab request failed.",
+    "all_label": "all",
+    "all_chip": "@{{label}} ({{count}})",
+    "all_capsule_title": "Broadcast to all pinned agents (click to manage)",
+    "wake_host_toggle": "Summarize",
+    "wake_host_toggle_title": "Wake this window AI once all replies arrive (fan-in)",
+    "woke_targets_badge": "→ {{targets}}",
+    "thread_closed_badge": "Ended",
+    "end_discussion": "End discussion",
+    "end_discussion_done": "Discussion ended.",
+    "end_discussion_error": "Failed to end discussion."
   }
 }

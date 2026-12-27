@@ -7389,6 +7389,16 @@
     "send_partial_failed": "Error al entregar a {{count}} agente(s).",
     "error_too_many_targets": "Puedes mencionar como máximo {{max}} agentes por mensaje.",
     "error_unsupported_attachments": "Los envíos grupales de colaboración rápida aún no admiten archivos adjuntos, citas ni habilidades montadas.",
-    "error_generic": "Falló la solicitud de colaboración rápida."
+    "error_generic": "Falló la solicitud de colaboración rápida.",
+    "all_label": "todos",
+    "all_chip": "@{{label}} ({{count}})",
+    "all_capsule_title": "Difundir a todos los agentes fijados (clic para gestionar)",
+    "wake_host_toggle": "Resumir",
+    "wake_host_toggle_title": "Despertar a la IA de esta ventana cuando lleguen las respuestas",
+    "woke_targets_badge": "→ {{targets}}",
+    "thread_closed_badge": "Finalizado",
+    "end_discussion": "Finalizar discusión",
+    "end_discussion_done": "Discusión finalizada.",
+    "end_discussion_error": "No se pudo finalizar la discusión."
   }
 }

@@ -46,7 +46,26 @@ export interface SendQuickCollabMessageInput {
   hostSessionKey: string;
   body: string;
   displayText?: string;
-  targets: QuickCollabSendTargetInput[];
+  targets?: QuickCollabSendTargetInput[];
+  all?: boolean;
+  wakeHostOnReply?: boolean;
+  threadId?: string;
+}
+
+export async function closeQuickCollabThread(
+  threadId: string,
+  opts?: QuickCollabRequestOptions & { serverId?: string; closedReason?: string },
+): Promise<{ ok: boolean; threadId: string; status: string; closedAt: number }> {
+  const qs = opts?.serverId ? `?${new URLSearchParams({ serverId: opts.serverId }).toString()}` : '';
+  return relayApiFetch<{ ok: boolean; threadId: string; status: string; closedAt: number }>(
+    opts?.relayOrigin,
+    `${QUICK_COLLAB_API_PATH}/threads/${encodeURIComponent(threadId)}/close${qs}`,
+    buildRequestInit({
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(opts?.closedReason ? { closedReason: opts.closedReason } : {}),
+    }, opts),
+  );
 }
 
 export async function listQuickCollabAgents(

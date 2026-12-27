@@ -49,9 +49,11 @@ import {
 } from './collab-inbound.js';
 import {
   drainPendingQuickCollabMessages,
+  handleQuickCollabAgentsUpdatedFrame,
   handleQuickCollabDeliverFrame,
   handleQuickCollabMirrorReplyFrame,
   handleQuickCollabOutboundFrame,
+  handleQuickCollabThreadClosedFrame,
   handleQuickCollabTimelineEvent,
 } from './quick-collab.js';
 import { dispatchSessionMessageByName } from './session-dispatch.js';
@@ -1437,6 +1439,14 @@ export async function startup(): Promise<DaemonContext> {
       }
       if (type === QUICK_COLLAB_WS_MSG.MIRROR_REPLY) {
         handleQuickCollabMirrorReplyFrame(msg);
+        return;
+      }
+      if (type === QUICK_COLLAB_WS_MSG.AGENTS_UPDATED) {
+        handleQuickCollabAgentsUpdatedFrame(msg);
+        return;
+      }
+      if (type === QUICK_COLLAB_WS_MSG.THREAD_CLOSED) {
+        handleQuickCollabThreadClosedFrame(msg);
         return;
       }
       handleWebCommand(msg, serverLink!);

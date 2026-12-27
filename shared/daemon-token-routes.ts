@@ -117,6 +117,7 @@ export const DAEMON_TOKEN_ROUTES: readonly DaemonTokenRoute[] = [
   full('POST', `${QUICK_COLLAB_API_PATH}/mcp/add`),
   full('POST', `${QUICK_COLLAB_API_PATH}/mcp/remove`),
   full('POST', `${QUICK_COLLAB_API_PATH}/mcp/send`),
+  full('POST', `${QUICK_COLLAB_API_PATH}/threads/:threadId/close`),
   { method: 'POST', path: `${server}/heartbeat`, roles: [NODE_ROLE.FULL, NODE_ROLE.CONTROLLED] },
   { method: 'GET', path: `${server}/health/daemon`, roles: [NODE_ROLE.FULL, NODE_ROLE.CONTROLLED] },
   { method: 'POST', path: '/api/qr-auth/create', roles: [NODE_ROLE.FULL, NODE_ROLE.CONTROLLED] },

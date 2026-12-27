@@ -7389,6 +7389,16 @@
     "send_partial_failed": "Не удалось доставить {{count}} агентам.",
     "error_too_many_targets": "Можно отметить не более {{max}} агентов в одном сообщении.",
     "error_unsupported_attachments": "Групповая отправка в быстрой совместной работе пока не поддерживает вложения, цитаты и подключённые навыки.",
-    "error_generic": "Ошибка запроса быстрой совместной работы."
+    "error_generic": "Ошибка запроса быстрой совместной работы.",
+    "all_label": "все",
+    "all_chip": "@{{label}} ({{count}})",
+    "all_capsule_title": "Отправить всем закреплённым агентам (нажмите для управления)",
+    "wake_host_toggle": "Сводка",
+    "wake_host_toggle_title": "Разбудить ИИ этого окна после получения ответов",
+    "woke_targets_badge": "→ {{targets}}",
+    "thread_closed_badge": "Завершено",
+    "end_discussion": "Завершить обсуждение",
+    "end_discussion_done": "Обсуждение завершено.",
+    "end_discussion_error": "Не удалось завершить обсуждение."
   }
 }

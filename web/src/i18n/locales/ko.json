@@ -7389,6 +7389,16 @@
     "send_partial_failed": "에이전트 {{count}}개 전송에 실패했습니다.",
     "error_too_many_targets": "메시지당 최대 {{max}}개의 에이전트만 @ 할 수 있습니다.",
     "error_unsupported_attachments": "빠른 협업 그룹 전송은 아직 첨부 파일, 인용, 마운트된 스킬을 지원하지 않습니다.",
-    "error_generic": "빠른 협업 요청에 실패했습니다."
+    "error_generic": "빠른 협업 요청에 실패했습니다.",
+    "all_label": "전체",
+    "all_chip": "@{{label}} ({{count}})",
+    "all_capsule_title": "고정된 모든 에이전트에게 전송 (클릭하여 관리)",
+    "wake_host_toggle": "요약 호출",
+    "wake_host_toggle_title": "모든 응답 도착 후 이 창의 AI를 한 번에 호출",
+    "woke_targets_badge": "→ {{targets}}",
+    "thread_closed_badge": "종료됨",
+    "end_discussion": "토론 종료",
+    "end_discussion_done": "토론이 종료되었습니다.",
+    "end_discussion_error": "토론 종료에 실패했습니다."
   }
 }

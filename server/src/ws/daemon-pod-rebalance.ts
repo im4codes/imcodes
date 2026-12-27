@@ -303,8 +303,11 @@ export type QuickCollabNotifyPodHandler = (
     messageId: string;
     serverId: string;
     correlationId?: string;
+    threadId?: string;
     hostSessionKey?: string;
     count?: number;
+    closedBy?: string | null;
+    closedReason?: string | null;
   },
 ) => Promise<void> | void;
 
@@ -1660,7 +1663,7 @@ export class DaemonPodRebalancer {
     return true;
   }
 
-  /** Publish a compact cross-pod wake hint for quick-collab deliver/outbound/mirror_reply/agents_updated (< 8 KiB). */
+  /** Publish a compact cross-pod wake hint for quick-collab deliver/outbound/mirror_reply/agents_updated/thread_closed (< 8 KiB). */
   async publishQuickCollabNotify(
     db: QueryableDb | null | undefined,
     input: {
@@ -1668,8 +1671,11 @@ export class DaemonPodRebalancer {
       messageId: string;
       serverId: string;
       correlationId?: string;
+      threadId?: string;
       hostSessionKey?: string;
       count?: number;
+      closedBy?: string | null;
+      closedReason?: string | null;
     },
   ): Promise<boolean> {
     if (!input.messageId || !input.serverId) return false;
@@ -1680,8 +1686,11 @@ export class DaemonPodRebalancer {
       messageId: input.messageId,
       serverId: input.serverId,
       ...(input.correlationId ? { correlationId: input.correlationId } : {}),
+      ...(input.threadId ? { threadId: input.threadId } : {}),
       ...(input.hostSessionKey ? { hostSessionKey: input.hostSessionKey } : {}),
       ...(typeof input.count === 'number' ? { count: input.count } : {}),
+      ...(input.closedBy ? { closedBy: input.closedBy } : {}),
+      ...(input.closedReason ? { closedReason: input.closedReason } : {}),
     };
     return this.publishChannelMessage(
       db,
@@ -1704,7 +1713,8 @@ export class DaemonPodRebalancer {
     const validKind = candidate.kind === QUICK_COLLAB_NOTIFY_KINDS.DELIVER
       || candidate.kind === QUICK_COLLAB_NOTIFY_KINDS.OUTBOUND
       || candidate.kind === QUICK_COLLAB_NOTIFY_KINDS.MIRROR_REPLY
-      || candidate.kind === QUICK_COLLAB_NOTIFY_KINDS.AGENTS_UPDATED;
+      || candidate.kind === QUICK_COLLAB_NOTIFY_KINDS.AGENTS_UPDATED
+      || candidate.kind === QUICK_COLLAB_NOTIFY_KINDS.THREAD_CLOSED;
     if (
       !validKind
       || typeof candidate.originPodId !== 'string'
@@ -1736,11 +1746,20 @@ export class DaemonPodRebalancer {
       ...(typeof candidate.correlationId === 'string' && candidate.correlationId.length <= COLLAB_LIMITS.MAX_ID_CHARS
         ? { correlationId: candidate.correlationId }
         : {}),
+      ...(typeof candidate.threadId === 'string' && candidate.threadId.length <= COLLAB_LIMITS.MAX_ID_CHARS
+        ? { threadId: candidate.threadId }
+        : {}),
       ...(typeof candidate.hostSessionKey === 'string' && candidate.hostSessionKey.length <= COLLAB_LIMITS.MAX_SESSION_CHARS
         ? { hostSessionKey: candidate.hostSessionKey }
         : {}),
       ...(typeof candidate.count === 'number' && Number.isFinite(candidate.count) && candidate.count >= 0
         ? { count: Math.floor(candidate.count) }
+        : {}),
+      ...(typeof candidate.closedBy === 'string' && candidate.closedBy.length <= COLLAB_LIMITS.MAX_ID_CHARS
+        ? { closedBy: candidate.closedBy }
+        : {}),
+      ...(typeof candidate.closedReason === 'string' && candidate.closedReason.length <= 256
+        ? { closedReason: candidate.closedReason }
         : {}),
     });
     return true;

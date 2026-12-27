@@ -6858,7 +6858,7 @@
     },
     {
       "name": "quick_collab_list",
-      "description": "List pinned quick-collab @agents for this window.",
+      "description": "List pinned @agents.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -6907,7 +6907,7 @@
     },
     {
       "name": "quick_collab_add",
-      "description": "Add an authorized session/sub-session to this window @agent roster (idempotent).",
+      "description": "Pin authorized session/sub to @agent roster.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -6971,7 +6971,7 @@
     },
     {
       "name": "quick_collab_remove",
-      "description": "Remove an @agent from this window roster by agentId, session, or alias.",
+      "description": "Unpin @agent by id, session, or alias.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -7033,7 +7033,7 @@
     },
     {
       "name": "quick_collab_send",
-      "description": "Send a session-authorized 1-hop quick-collab message to a main or deck_sub_* target.",
+      "description": "Send quick-collab message (all=true, wakeHostOnReply, threadId, closeThread=true).",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -7054,12 +7054,22 @@
           "alias": {
             "type": "string",
             "maxLength": 64
+          },
+          "all": {
+            "type": "boolean"
+          },
+          "wakeHostOnReply": {
+            "type": "boolean"
+          },
+          "threadId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "closeThread": {
+            "type": "boolean"
           }
         },
-        "required": [
-          "targetSessionKey",
-          "message"
-        ],
         "$schema": "http://json-schema.org/draft-07/schema#",
         "additionalProperties": false
       },
@@ -7078,6 +7088,14 @@
             "type": "string",
             "minLength": 1
           },
+          "threadId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "batchId": {
+            "type": "string",
+            "minLength": 1
+          },
           "deliveryStatus": {
             "type": "string",
             "enum": [
@@ -7085,13 +7103,13 @@
               "queued",
               "failed"
             ]
+          },
+          "closed": {
+            "type": "boolean"
           }
         },
         "required": [
-          "status",
-          "correlationId",
-          "messageId",
-          "deliveryStatus"
+          "status"
         ],
         "$schema": "http://json-schema.org/draft-07/schema#",
         "additionalProperties": false

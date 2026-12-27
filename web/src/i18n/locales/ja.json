@@ -7389,6 +7389,16 @@
     "send_partial_failed": "{{count}} 件のエージェントへの送信に失敗しました。",
     "error_too_many_targets": "1 回のメッセージで @ できるのは最大 {{max}} 件です。",
     "error_unsupported_attachments": "クイック連携の一斉送信は、添付ファイル・引用・マウント済みスキルにまだ対応していません。",
-    "error_generic": "クイック連携リクエストに失敗しました。"
+    "error_generic": "クイック連携リクエストに失敗しました。",
+    "all_label": "全員",
+    "all_chip": "@{{label}} ({{count}})",
+    "all_capsule_title": "固定済み全エージェントへ一斉送信（クリックで管理）",
+    "wake_host_toggle": "集約起動",
+    "wake_host_toggle_title": "全員の返信後にこのウィンドウの AI をまとめて起動",
+    "woke_targets_badge": "→ {{targets}}",
+    "thread_closed_badge": "終了済み",
+    "end_discussion": "議論を終了",
+    "end_discussion_done": "議論を終了しました。",
+    "end_discussion_error": "議論の終了に失敗しました。"
   }
 }
