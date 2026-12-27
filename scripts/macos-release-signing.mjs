@@ -857,10 +857,10 @@ function assertExecutableNotStaplable(artifactPath) {
   }
 }
 
-export function notarizeExecutable(input) {
+export function notarizeExecutable(input, dependencies = {}) {
   const { artifactPath } = input;
   assertExecutableNotStaplable(artifactPath);
-  const submission = submitForNotarization(input);
+  const submission = submitForNotarization(input, dependencies);
   const ticketSha256 = createHash('sha256').update(readFileSync(artifactPath)).digest('hex');
   return buildUnstapledNotarizationRecord({ submission, ticketSha256, artifactPath });
 }
@@ -905,6 +905,7 @@ const NOTARIZATION_TRANSPORT_FAILURE =
  * proved insufficient for the DMG in CI. The final value is the maximum sleep;
  * there are seven sleeps and therefore eight total staple attempts.
  */
+export const MACOS_NOTARY_SUBMIT_RETRY_DELAYS_SECONDS = Object.freeze([5, 15, 30]);
 export const MACOS_STAPLE_RETRY_DELAYS_SECONDS = Object.freeze([5, 10, 20, 30, 45, 60, 60]);
 export const MACOS_CODESIGN_TIMESTAMP_RETRY_DELAYS_SECONDS = Object.freeze([2, 5, 10, 20]);
 
@@ -975,6 +976,11 @@ function defaultSleepSeconds(seconds) {
     return;
   }
   execFileSync('/bin/sleep', [String(seconds)]);
+}
+
+async function defaultSleepSecondsAsync(seconds) {
+  if (!(seconds > 0)) return;
+  await new Promise((resolve) => setTimeout(resolve, Math.round(seconds * 1000)));
 }
 
 function inspectCodesignArgs(argList) {
@@ -1114,7 +1120,8 @@ function prepareNotarizationSubmission(input) {
   const { artifactPath, apiKeyPath, apiKeyId, apiIssuer } = input;
   const direct = macosArtifactCanBeSubmittedDirectly(artifactPath);
   const uploadPath = direct ? artifactPath : `${artifactPath}.notarize.zip`;
-  const attempts = input.submissionAttempts ?? 3;
+  const retryDelaysSeconds = input.notarySubmitRetryDelaysSeconds ?? MACOS_NOTARY_SUBMIT_RETRY_DELAYS_SECONDS;
+  const attempts = input.submissionAttempts ?? input.attempts ?? (retryDelaysSeconds.length + 1);
   if (!Number.isInteger(attempts) || attempts < 1) {
     throw new Error('submissionAttempts must be a positive integer');
   }
@@ -1122,6 +1129,7 @@ function prepareNotarizationSubmission(input) {
     direct,
     uploadPath,
     attempts,
+    retryDelaysSeconds,
     dittoArgs: ['-c', '-k', '--keepParent', artifactPath, uploadPath],
     submitArgs: [
       'notarytool', 'submit', uploadPath,
@@ -1139,7 +1147,7 @@ function isRetryableNotarizationTransportError(error) {
 }
 
 function* notarizationSubmissionSteps(input) {
-  const { direct, uploadPath, attempts, dittoArgs, submitArgs } = prepareNotarizationSubmission(input);
+  const { direct, uploadPath, attempts, retryDelaysSeconds, dittoArgs, submitArgs } = prepareNotarizationSubmission(input);
   const { artifactPath, apiKeyPath, apiKeyId, apiIssuer } = input;
   if (!direct && existsSync(artifactPath) && isRealDirectoryViaLstat(artifactPath)) {
     const offending = findMacosMetadataFiles(artifactPath, { appleDoubleOnly: true });
@@ -1205,6 +1213,11 @@ function* notarizationSubmissionSteps(input) {
           throw error;
         }
         lastError = error;
+        const delay = retryDelaysSeconds[attempt - 1] ?? retryDelaysSeconds.at(-1) ?? 0;
+        process.stderr.write(`[macOS notary] transient transport failure; retry ${attempt + 1}/${attempts} in ${delay}s\n`);
+        if (delay > 0) {
+          yield { type: 'sleep', seconds: delay };
+        }
       }
     }
     throw lastError;
@@ -1215,18 +1228,29 @@ function* notarizationSubmissionSteps(input) {
   }
 }
 
-function submitForNotarization(input) {
+function submitForNotarization(input, dependencies = {}) {
+  const execSync = dependencies.run ?? run;
+  const remove = dependencies.rm ?? ((uploadPath) => rmSync(uploadPath, { force: true }));
+  const sleepSeconds = dependencies.sleepSeconds ?? input.sleepSeconds ?? defaultSleepSeconds;
   const steps = notarizationSubmissionSteps(input);
   let next = steps.next();
   while (!next.done) {
     const step = next.value;
     if (step.type === 'cleanup') {
-      const uploadPath = step.path;
-      rmSync(uploadPath, { force: true });
+      remove(step.path);
+      next = steps.next();
+    } else if (step.type === 'sleep') {
+      if (step.seconds > 0) {
+        try {
+          sleepSeconds(step.seconds);
+        } catch {
+          // ignore sleep error
+        }
+      }
       next = steps.next();
     } else {
       try {
-        next = steps.next(run(step.tool, step.args));
+        next = steps.next(execSync(step.tool, step.args));
       } catch (error) {
         next = steps.throw(error);
       }
@@ -1238,12 +1262,22 @@ function submitForNotarization(input) {
 async function submitForNotarizationAsync(input, dependencies = {}) {
   const execAsync = dependencies.runAsync ?? runAsync;
   const remove = dependencies.rm ?? ((path) => rmSync(path, { force: true }));
+  const sleepAsync = dependencies.sleepAsync ?? input.sleepAsync ?? defaultSleepSecondsAsync;
   const steps = notarizationSubmissionSteps(input);
   let next = steps.next();
   while (!next.done) {
     const step = next.value;
     if (step.type === 'cleanup') {
       await remove(step.path);
+      next = steps.next();
+    } else if (step.type === 'sleep') {
+      if (step.seconds > 0) {
+        try {
+          await sleepAsync(step.seconds);
+        } catch {
+          // ignore sleep error
+        }
+      }
       next = steps.next();
     } else {
       try {
@@ -1256,9 +1290,9 @@ async function submitForNotarizationAsync(input, dependencies = {}) {
   return next.value;
 }
 
-export function notarizeAndStaple(input) {
+export function notarizeAndStaple(input, dependencies = {}) {
   const { artifactPath } = input;
-  const submission = submitForNotarization(input);
+  const submission = submitForNotarization(input, dependencies);
   // Stapled onto the artifact itself, which for an app is the bundle and not
   // the archive it travelled in.
   // Notarization ticket replication across Apple's CloudKit CDN can take longer

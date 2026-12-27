@@ -98,17 +98,20 @@ describe('drainResend awaited contract (audit cae1de69-826 / R-Drain)', () => {
     const manager = readFileSync(new URL('../../src/agent/session-manager.ts', import.meta.url), 'utf8');
     const delivery = readFileSync(new URL('../../src/agent/transport-resend-delivery.ts', import.meta.url), 'utf8');
     const runtime = readFileSync(new URL('../../src/agent/transport-session-runtime.ts', import.meta.url), 'utf8');
-    const dispatchTransfer = 'dispatch(entry, { clientMessageId, handoffId })';
+    const dispatchPolicy = 'const dispatchEntry = applyDurableAskDispatchPolicy(entry, leasedHandoff.privateMaterialJson);';
+    const dispatchTransfer = 'dispatch(dispatchEntry, { clientMessageId, handoffId })';
     const release = 'releaseHandoff(sessionName, handoffId, [clientMessageId])';
 
     const preservesExactlyOnceTransfer = (sources: {
       resend: string; manager: string; delivery: string; runtime: string;
     }): boolean => {
       const drainStart = sources.resend.indexOf('export async function drainResend(');
+      const policyIndex = sources.resend.indexOf(dispatchPolicy, drainStart);
       const dispatchIndex = sources.resend.indexOf(dispatchTransfer, drainStart);
       const firstReleaseIndex = sources.resend.indexOf(release, drainStart);
       return drainStart >= 0
-        && dispatchIndex > drainStart
+        && policyIndex > drainStart
+        && dispatchIndex > policyIndex
         && firstReleaseIndex > dispatchIndex
         && sources.manager.includes('deliverTransportResendEntry(runtime, entry, ownership)')
         && sources.delivery.includes('queueHandoff: ownership')
@@ -123,9 +126,16 @@ describe('drainResend awaited contract (audit cae1de69-826 / R-Drain)', () => {
       ...sources,
       resend: resend.replace(
         `const dispatchResult = await ${dispatchTransfer};`,
-        `getTransportQueueStore().${release};\n      const dispatchResult = await dispatch(entry, { clientMessageId, handoffId });`,
+        `getTransportQueueStore().${release};\n      const dispatchResult = await ${dispatchTransfer};`,
       ),
     }), 'pre-dispatch release mutant').toBe(false);
+    expect(preservesExactlyOnceTransfer({
+      ...sources,
+      resend: resend.replace(
+        dispatchTransfer,
+        'dispatch(entry, { clientMessageId, handoffId })',
+      ),
+    }), 'durable ask policy bypass mutant').toBe(false);
     expect(preservesExactlyOnceTransfer({
       ...sources,
       manager: manager.replace(

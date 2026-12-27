@@ -3412,16 +3412,21 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(document.activeElement).toBe(input);
     expect(input.getAttribute('contenteditable')).toBe('true');
+    const endTextNode = input.lastChild as Text;
+    expect(endTextNode?.nodeType).toBe(Node.TEXT_NODE);
+    expect(input.contains(endTextNode)).toBe(true);
+    expect(endTextNode.data).toBe('hello world');
     const selAfterTap = window.getSelection();
     expect(selAfterTap?.isCollapsed).toBe(true);
-    expect(selAfterTap?.focusNode).toBe(input);
-    expect(selAfterTap?.focusOffset).toBe(input.childNodes.length);
+    expect(selAfterTap?.focusNode).toBe(endTextNode);
+    expect(selAfterTap?.focusOffset).toBe(endTextNode.data.length);
 
     const compatMouseDown = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
     input.dispatchEvent(compatMouseDown);
     expect(compatMouseDown.defaultPrevented).toBe(true);
-    expect(window.getSelection()?.focusNode).toBe(input);
-    expect(window.getSelection()?.focusOffset).toBe(input.childNodes.length);
+    expect(window.getSelection()?.isCollapsed).toBe(true);
+    expect(window.getSelection()?.focusNode).toBe(endTextNode);
+    expect(window.getSelection()?.focusOffset).toBe(endTextNode.data.length);
 
     // 2. While already focused, user moves caret into middle of text and taps -> caret stays at offset 3 (NOT reset to end)
     const range = document.createRange();
@@ -3497,8 +3502,11 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
     await vi.advanceTimersByTimeAsync(0);
 
     expect(document.activeElement).toBe(input);
-    expect(window.getSelection()?.focusNode).toBe(input);
-    expect(window.getSelection()?.focusOffset).toBe(input.childNodes.length);
+    expect(textNode.nodeType).toBe(Node.TEXT_NODE);
+    expect(input.contains(textNode)).toBe(true);
+    expect(window.getSelection()?.isCollapsed).toBe(true);
+    expect(window.getSelection()?.focusNode).toBe(textNode);
+    expect(window.getSelection()?.focusOffset).toBe(textNode.data.length);
 
     // 2. Subsequent tap while already focused keeps tapped middle offset (e.g. 5) intact
     const midRange = document.createRange();

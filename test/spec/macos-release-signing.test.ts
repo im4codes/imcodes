@@ -16,6 +16,7 @@ import {
   isMacosMetadataEntryName,
   isTransientCodesignTimestampFailure,
   MACOS_CODESIGN_TIMESTAMP_RETRY_DELAYS_SECONDS,
+  MACOS_NOTARY_SUBMIT_RETRY_DELAYS_SECONDS,
   MACOS_RELEASE_SIGNING_TOOLS,
   macosArtifactCanBeSubmittedDirectly,
   macosArtifactSupportsStapling,
@@ -757,6 +758,7 @@ describe('notarizeExecutableAsync', () => {
       writeFileSync(binaryPath, 'binary-bytes');
       let submitCalls = 0;
       const removedRetry: string[] = [];
+      const sleepDelays: number[] = [];
       const accepted = await notarizeExecutableAsync(
         {
           artifactPath: binaryPath,
@@ -776,12 +778,16 @@ describe('notarizeExecutableAsync', () => {
             }
             return JSON.stringify({ id: 'sub-async-2', status: 'Accepted' });
           },
+          sleepAsync: async (seconds: number) => {
+            sleepDelays.push(seconds);
+          },
           rm: async (path: string) => {
             removedRetry.push(path);
           },
         },
       );
       expect(submitCalls).toBe(2);
+      expect(sleepDelays).toEqual([MACOS_NOTARY_SUBMIT_RETRY_DELAYS_SECONDS[0]]);
       expect(accepted.submissionId).toBe('sub-async-2');
       expect(removedRetry).toEqual([`${binaryPath}.notarize.zip`]);
 
@@ -2183,5 +2189,304 @@ describe('macOS AppleDouble/metadata defense and automatic notarytool log summar
     }
 
     rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+describe('macOS notarytool submit bounded backoff retry', () => {
+  const TLS_ERROR_STDERR =
+    'Error: HTTPClientError.connectionLost — Error Domain=NSURLErrorDomain Code=-1200 '
+    + '"An SSL error has occurred and a secure connection to the server cannot be made." '
+    + 'UserInfo={_kCFStreamErrorCodeKey=-9816, _kCFStreamErrorDomainKey=3}';
+
+  it('exports bounded default backoff delays', () => {
+    expect(MACOS_NOTARY_SUBMIT_RETRY_DELAYS_SECONDS).toEqual([5, 15, 30]);
+    expect(Object.isFrozen(MACOS_NOTARY_SUBMIT_RETRY_DELAYS_SECONDS)).toBe(true);
+  });
+
+  it('retries NSURLErrorDomain Code=-1200/-9816 with bounded backoff in async path and succeeds', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'imcodes-notary-backoff-async-'));
+    const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      const binaryPath = join(dir, 'worker');
+      writeFileSync(binaryPath, 'binary-bytes');
+      const sleeps: number[] = [];
+      let submitCalls = 0;
+
+      const record = await notarizeExecutableAsync(
+        {
+          artifactPath: binaryPath,
+          apiKeyPath: '/tmp/key.p8',
+          apiKeyId: 'KEY1234567',
+          apiIssuer: '00000000-0000-0000-0000-000000000000',
+          submissionAttempts: 3,
+        },
+        {
+          runAsync: async (tool: string) => {
+            if (tool.endsWith('ditto')) return '';
+            submitCalls += 1;
+            if (submitCalls < 3) {
+              const err = new Error('notarytool submit failed') as Error & { stderr?: string };
+              err.stderr = TLS_ERROR_STDERR;
+              throw err;
+            }
+            return JSON.stringify({ id: 'sub-tls-recovered', status: 'Accepted' });
+          },
+          sleepAsync: async (seconds: number) => {
+            sleeps.push(seconds);
+          },
+          rm: async () => {},
+        },
+      );
+
+      expect(submitCalls).toBe(3);
+      expect(sleeps).toEqual([5, 15]);
+      expect(record.submissionId).toBe('sub-tls-recovered');
+    } finally {
+      stderrSpy.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('exhausts default bounded retries on persistent TLS failure and cleans up upload zip (async)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'imcodes-notary-exhaust-async-'));
+    const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      const binaryPath = join(dir, 'worker');
+      writeFileSync(binaryPath, 'binary-bytes');
+      const sleeps: number[] = [];
+      const removed: string[] = [];
+      let submitCalls = 0;
+
+      await expect(
+        notarizeExecutableAsync(
+          {
+            artifactPath: binaryPath,
+            apiKeyPath: '/tmp/key.p8',
+            apiKeyId: 'KEY1234567',
+            apiIssuer: '00000000-0000-0000-0000-000000000000',
+          },
+          {
+            runAsync: async (tool: string) => {
+              if (tool.endsWith('ditto')) return '';
+              submitCalls += 1;
+              const err = new Error('notarytool submit failed') as Error & { stderr?: string };
+              err.stderr = TLS_ERROR_STDERR;
+              throw err;
+            },
+            sleepAsync: async (seconds: number) => {
+              sleeps.push(seconds);
+            },
+            rm: async (path: string) => {
+              removed.push(path);
+            },
+          },
+        ),
+      ).rejects.toThrow(/notarytool submit failed/u);
+
+      expect(submitCalls).toBe(4);
+      expect(sleeps).toEqual([5, 15, 30]);
+      expect(removed).toEqual([`${binaryPath}.notarize.zip`]);
+    } finally {
+      stderrSpy.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('honors input.attempts when submissionAttempts is omitted and rejects attempts=0', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'imcodes-notary-attempts-'));
+    const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      const binaryPath = join(dir, 'worker');
+      writeFileSync(binaryPath, 'binary-bytes');
+      const sleeps: number[] = [];
+      let submitCalls = 0;
+
+      await expect(
+        notarizeExecutableAsync(
+          {
+            artifactPath: binaryPath,
+            apiKeyPath: '/tmp/key.p8',
+            apiKeyId: 'KEY1234567',
+            apiIssuer: '00000000-0000-0000-0000-000000000000',
+            attempts: 2,
+            notarySubmitRetryDelaysSeconds: [3, 9],
+          },
+          {
+            runAsync: async (tool: string) => {
+              if (tool.endsWith('ditto')) return '';
+              submitCalls += 1;
+              const err = new Error('tls blip') as Error & { stderr?: string };
+              err.stderr = 'NSURLErrorDomain Code=-1200';
+              throw err;
+            },
+            sleepAsync: async (seconds: number) => {
+              sleeps.push(seconds);
+            },
+            rm: async () => {},
+          },
+        ),
+      ).rejects.toThrow(/tls blip/u);
+
+      expect(submitCalls).toBe(2);
+      expect(sleeps).toEqual([3]);
+
+      await expect(
+        notarizeExecutableAsync(
+          {
+            artifactPath: binaryPath,
+            apiKeyPath: '/tmp/key.p8',
+            apiKeyId: 'KEY1234567',
+            apiIssuer: '00000000-0000-0000-0000-000000000000',
+            attempts: 0,
+          },
+          { runAsync: async () => '' },
+        ),
+      ).rejects.toThrow(/submissionAttempts must be a positive integer/u);
+    } finally {
+      stderrSpy.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('never sleeps or retries on Apple Invalid rejection or auth error (async + sync)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'imcodes-notary-no-retry-'));
+    const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      const binaryPath = join(dir, 'worker');
+      writeFileSync(binaryPath, 'binary-bytes');
+
+      for (const mode of ['invalid', 'auth'] as const) {
+        const asyncSleeps: number[] = [];
+        let asyncSubmits = 0;
+        await expect(
+          notarizeExecutableAsync(
+            {
+              artifactPath: binaryPath,
+              apiKeyPath: '/tmp/key.p8',
+              apiKeyId: 'KEY1234567',
+              apiIssuer: '00000000-0000-0000-0000-000000000000',
+            },
+            {
+              runAsync: async (tool: string, args: string[]) => {
+                if (tool.endsWith('ditto')) return '';
+                if (args[0] === 'notarytool' && args[1] === 'log') return JSON.stringify({ status: 'Invalid', issues: [] });
+                asyncSubmits += 1;
+                if (mode === 'invalid') return JSON.stringify({ id: 'sub-inv', status: 'Invalid' });
+                const err = new Error('HTTP status code: 401. Invalid credentials.') as Error & { stderr?: string };
+                err.stderr = 'Error: HTTP status code: 401. Invalid credentials.';
+                throw err;
+              },
+              sleepAsync: async (seconds: number) => {
+                asyncSleeps.push(seconds);
+              },
+              rm: async () => {},
+            },
+          ),
+        ).rejects.toThrow(mode === 'invalid' ? /submissionId=sub-inv/u : /401\. Invalid credentials/u);
+        expect(asyncSubmits, `async ${mode}`).toBe(1);
+        expect(asyncSleeps, `async ${mode} sleeps`).toEqual([]);
+
+        const syncSleeps: number[] = [];
+        let syncSubmits = 0;
+        expect(() => notarizeExecutable(
+          {
+            artifactPath: binaryPath,
+            apiKeyPath: '/tmp/key.p8',
+            apiKeyId: 'KEY1234567',
+            apiIssuer: '00000000-0000-0000-0000-000000000000',
+          },
+          {
+            run: (tool: string, args: string[]) => {
+              if (tool.endsWith('ditto')) return '';
+              if (args[0] === 'notarytool' && args[1] === 'log') return JSON.stringify({ status: 'Invalid', issues: [] });
+              syncSubmits += 1;
+              if (mode === 'invalid') return JSON.stringify({ id: 'sub-inv-sync', status: 'Invalid' });
+              const err = new Error('HTTP status code: 401. Invalid credentials.') as Error & { stderr?: string };
+              err.stderr = 'Error: HTTP status code: 401. Invalid credentials.';
+              throw err;
+            },
+            sleepSeconds: (seconds: number) => {
+              syncSleeps.push(seconds);
+            },
+            rm: () => {},
+          },
+        )).toThrow(mode === 'invalid' ? /submissionId=sub-inv-sync/u : /401\. Invalid credentials/u);
+        expect(syncSubmits, `sync ${mode}`).toBe(1);
+        expect(syncSleeps, `sync ${mode} sleeps`).toEqual([]);
+      }
+    } finally {
+      stderrSpy.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('retries NSURLErrorDomain Code=-1200/-9816 with bounded backoff in sync path and supports custom empty delays', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'imcodes-notary-backoff-sync-'));
+    const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      const binaryPath = join(dir, 'worker');
+      writeFileSync(binaryPath, 'binary-bytes');
+      const sleeps: number[] = [];
+      let submitCalls = 0;
+
+      const record = notarizeExecutable(
+        {
+          artifactPath: binaryPath,
+          apiKeyPath: '/tmp/key.p8',
+          apiKeyId: 'KEY1234567',
+          apiIssuer: '00000000-0000-0000-0000-000000000000',
+        },
+        {
+          run: (tool: string) => {
+            if (tool.endsWith('ditto')) return '';
+            submitCalls += 1;
+            if (submitCalls <= 2) {
+              const err = new Error('notarytool submit failed') as Error & { stderr?: string };
+              err.stderr = TLS_ERROR_STDERR;
+              throw err;
+            }
+            return JSON.stringify({ id: 'sub-sync-tls-ok', status: 'Accepted' });
+          },
+          sleepSeconds: (seconds: number) => {
+            sleeps.push(seconds);
+          },
+          rm: () => {},
+        },
+      );
+
+      expect(submitCalls).toBe(3);
+      expect(sleeps).toEqual([5, 15]);
+      expect(record.submissionId).toBe('sub-sync-tls-ok');
+
+      const noDelaySleeps: number[] = [];
+      let noDelayCalls = 0;
+      expect(() => notarizeExecutable(
+        {
+          artifactPath: binaryPath,
+          apiKeyPath: '/tmp/key.p8',
+          apiKeyId: 'KEY1234567',
+          apiIssuer: '00000000-0000-0000-0000-000000000000',
+          notarySubmitRetryDelaysSeconds: [],
+        },
+        {
+          run: (tool: string) => {
+            if (tool.endsWith('ditto')) return '';
+            noDelayCalls += 1;
+            const err = new Error('notarytool submit failed') as Error & { stderr?: string };
+            err.stderr = TLS_ERROR_STDERR;
+            throw err;
+          },
+          sleepSeconds: (seconds: number) => {
+            noDelaySleeps.push(seconds);
+          },
+          rm: () => {},
+        },
+      )).toThrow(/notarytool submit failed/u);
+      expect(noDelayCalls).toBe(1);
+      expect(noDelaySleeps).toEqual([]);
+    } finally {
+      stderrSpy.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

@@ -553,6 +553,14 @@ export function subscribeActiveVoiceServiceFrom(
   return typeof fn === 'function' ? fn(listener) : () => {};
 }
 
+/** Safely read `getPendingFallbackDrainBudgetMs()` from a VoiceInput module (guards partial test mocks). */
+export function getPendingFallbackDrainBudgetMsFrom(voiceInputMod: unknown): number | null {
+  if (!voiceInputMod || typeof voiceInputMod !== 'object') return null;
+  if (!Object.prototype.hasOwnProperty.call(voiceInputMod, 'getPendingFallbackDrainBudgetMs')) return null;
+  const fn = (voiceInputMod as { getPendingFallbackDrainBudgetMs?: () => number }).getPendingFallbackDrainBudgetMs;
+  return typeof fn === 'function' ? fn() : null;
+}
+
 const REMOTE_VOICE_CLIENT_REASON_CODES = new Set<string>([
   ...REMOTE_VOICE_ALLOWED_ERROR_CODES,
   'unconfigured',

@@ -45,6 +45,7 @@ import {
   formatActiveVoiceServiceLabel,
   formatRemoteVoiceFallbackReason,
   getActiveVoiceServiceFrom,
+  getPendingFallbackDrainBudgetMsFrom,
   isIosNativePlatform,
   subscribeActiveVoiceServiceFrom,
   type ActiveVoiceServiceInfo,
@@ -4363,8 +4364,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       if (info && (voiceHoldActiveRef.current || voiceHoldTxRef.current !== null)) {
         setVoiceHoldService(info);
         if (info.isFallback && voiceHoldTxRef.current?.phase === 'draining') {
-          const fallbackBudget = typeof (VoiceInput as { getPendingFallbackDrainBudgetMs?: () => number }).getPendingFallbackDrainBudgetMs === 'function'
-            ? (VoiceInput as { getPendingFallbackDrainBudgetMs: () => number }).getPendingFallbackDrainBudgetMs() + 2_000
+          const pendingFallbackBudget = getPendingFallbackDrainBudgetMsFrom(VoiceInput);
+          const fallbackBudget = pendingFallbackBudget !== null
+            ? pendingFallbackBudget + 2_000
             : VOICE_HOLD_FALLBACK_FINALIZE_DRAIN_MS;
           voiceHoldTxRef.current.extendDrainForFallback?.(fallbackBudget);
         }
@@ -12545,8 +12547,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               outcome === 'failed' ? VOICE_HOLD_FAILED_DRAIN_TIMEOUT_MS : VOICE_HOLD_SEND_DRAIN_TIMEOUT_MS,
             );
             if (outcome !== 'failed' && getActiveVoiceServiceFrom(VoiceInput)?.isFallback) {
-              const fallbackBudget = typeof (VoiceInput as { getPendingFallbackDrainBudgetMs?: () => number }).getPendingFallbackDrainBudgetMs === 'function'
-                ? (VoiceInput as { getPendingFallbackDrainBudgetMs: () => number }).getPendingFallbackDrainBudgetMs() + 2_000
+              const pendingFallbackBudget = getPendingFallbackDrainBudgetMsFrom(VoiceInput);
+              const fallbackBudget = pendingFallbackBudget !== null
+                ? pendingFallbackBudget + 2_000
                 : VOICE_HOLD_FALLBACK_FINALIZE_DRAIN_MS;
               tx.extendDrainForFallback(fallbackBudget);
             }
