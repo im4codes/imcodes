@@ -72,6 +72,10 @@ const {
     subSessionRestart: ReturnType<typeof vi.fn>;
     targetsServer: (id: string) => boolean;
     askAnswer: ReturnType<typeof vi.fn>;
+    sendAskCancel: ReturnType<typeof vi.fn>;
+    fsReadFile: ReturnType<typeof vi.fn>;
+    setClaudeWeeklyQuotaOptIn: ReturnType<typeof vi.fn>;
+    setAgyBankedResetsOptIn: ReturnType<typeof vi.fn>;
   }>,
   fetchMock: vi.fn(),
   serverPrefs: new Map<string, unknown>(),
@@ -115,6 +119,7 @@ const {
     current: null as null | {
       serverId: string;
       submittedAnswers?: ReadonlyMap<string, string>;
+      dismissInline?: (sessionName: string, toolUseId: string, eventId: string) => void;
     },
   },
   chatScrollBottomCalls: [] as Array<{ kind: 'main' | 'sub'; id: string }>,
@@ -261,6 +266,8 @@ vi.mock('../src/ws-client.js', () => ({
     subSessionRestart = vi.fn();
     targetsServer = (id: string) => id === this.serverId;
     askAnswer = vi.fn(() => ({ ok: true, commandId: `cmd-${this.serverId}` }));
+    sendAskCancel = vi.fn();
+    fsReadFile = vi.fn(() => `req-fs-${this.serverId}`);
     setPendingAskAnswerEventId = vi.fn();
     sendResize = vi.fn();
     send = vi.fn();
@@ -8785,5 +8792,226 @@ describe('App Workspace Aggregate integration', () => {
     }
     expect(cloudDocsMainChatSnapshots.at(-1)?.serverId).toBe('srv-1');
     expect((cloudDocsMainChatSnapshots.at(-1)?.ws as { serverId?: string } | null)?.serverId).toBe('srv-1');
+  }, 25_000);
+
+  it('binds weeklyQuotaOptIn, agyBankedResetsOptIn, sendAskCancel, global voice send, and deliverable download to the target server WS across hot switch', async () => {
+    const now = Date.now();
+    const { CLAUDE_WEEKLY_QUOTA_PREF_KEY } = await import('@shared/claude-quota.js');
+    const { AGY_BANKED_RESETS_PREF_KEY } = await import('@shared/agy-banked-resets.js');
+    const { requestDeliverableOpenRemote, clearPendingDeliverableOpenRemote } = await import('../src/deliverable-navigation.js');
+    const prevPcApp = (globalThis as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__;
+    let voiceSendListener: ((payload: any) => void) | null = null;
+    const ackSendToActive = vi.fn();
+    (globalThis as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__ = {
+      voice: {
+        setActiveTarget: vi.fn(),
+        subscribeSendToActive: (listener: (payload: any) => void) => {
+          voiceSendListener = listener;
+          return () => {
+            if (voiceSendListener === listener) voiceSendListener = null;
+          };
+        },
+        ackSendToActive,
+      },
+    };
+    useRealUsePref.enabled = true;
+    serverPrefs.set(CLAUDE_WEEKLY_QUOTA_PREF_KEY, 'true');
+    serverPrefs.set(AGY_BANKED_RESETS_PREF_KEY, 'true');
+
+    srv1SessionsState.splice(0, srv1SessionsState.length, {
+      name: 'deck_cd_brain',
+      project_name: 'cd',
+      role: 'brain',
+      agent_type: 'codex-sdk',
+      runtime_type: 'transport',
+      state: 'idle',
+      label: 'CD-1',
+    });
+    srv2SessionsState.splice(0, srv2SessionsState.length, {
+      name: 'deck_cd_brain',
+      project_name: 'cd',
+      role: 'brain',
+      agent_type: 'codex-sdk',
+      runtime_type: 'transport',
+      state: 'idle',
+      label: 'CD-2',
+    });
+    writeCachedServerSessions('srv-1', [{
+      name: 'deck_cd_brain',
+      project: 'cd',
+      role: 'brain',
+      agentType: 'codex-sdk',
+      runtimeType: 'transport',
+      state: 'idle',
+      label: 'CD-1',
+    }]);
+    writeCachedServerSessions('srv-2', [{
+      name: 'deck_cd_brain',
+      project: 'cd',
+      role: 'brain',
+      agentType: 'codex-sdk',
+      runtimeType: 'transport',
+      state: 'idle',
+      label: 'CD-2',
+    }]);
+    serverPrefs.set(WORKSPACE_AGGREGATE_PREF_KEY, JSON.stringify({
+      v: {
+        version: 1,
+        items: [
+          { serverId: 'srv-1', sessionName: 'deck_cd_brain', serverName: 'k1-srv', project: 'cd', label: 'CD-1', agentType: 'codex-sdk', addedAt: 1 },
+          { serverId: 'srv-2', sessionName: 'deck_cd_brain', serverName: 'mini', project: 'cd', label: 'CD-2', agentType: 'codex-sdk', addedAt: 2 },
+        ],
+        lastTarget: { serverId: 'srv-1', sessionName: 'deck_cd_brain' },
+      },
+      t: now,
+    }));
+
+    try {
+      const { App } = await import('../src/app.js');
+      const view = render(<App />);
+
+      await waitFor(() => expect(screen.getByTestId('server-icon-workspace')).toBeTruthy());
+      fireEvent.click(screen.getByTestId('server-icon-workspace'));
+
+      await waitFor(() => {
+        const ws1 = wsInstances.find((w) => w.serverId === 'srv-1');
+        expect(ws1).toBeTruthy();
+        expect(view.container.querySelector('[data-testid="session-pane-deck_cd_brain"][data-server-id="srv-1"]')?.getAttribute('data-active')).toBe('true');
+      });
+      const ws1 = wsInstances.find((w) => w.serverId === 'srv-1')!;
+      act(() => {
+        ws1.connected = true;
+        ws1.emitMessage({ type: 'session.event', event: 'connected', session: '', state: 'idle', reason: 'socket_open' });
+        ws1.emitMessage({ type: 'session_list', daemonVersion: '1.0.0', sessions: srv1SessionsState });
+      });
+
+      await waitFor(() => {
+        expect(ws1.setClaudeWeeklyQuotaOptIn).toHaveBeenCalledWith(true);
+        expect(ws1.setAgyBankedResetsOptIn).toHaveBeenCalledWith(true);
+        expect(activeAskDismissRef.current?.serverId).toBe('srv-1');
+      });
+      const staleSrv1Dismiss = activeAskDismissRef.current!;
+
+      // Clear ws1 counters before hot-switching srv-1 -> srv-2 (with connected staying true)
+      ws1.setClaudeWeeklyQuotaOptIn.mockClear();
+      ws1.setAgyBankedResetsOptIn.mockClear();
+      ws1.sendAskCancel.mockClear();
+      ws1.sendSessionCommandUrgent.mockClear();
+      ws1.fsReadFile.mockClear();
+
+      fireEvent.click(screen.getByTestId('workspace-tab-server-srv-2::deck_cd_brain').closest('[role="tab"]')!);
+      await waitFor(() => {
+        expect(wsInstances.some((w) => w.serverId === 'srv-2')).toBe(true);
+        expect(view.container.querySelector('[data-testid="session-pane-deck_cd_brain"][data-server-id="srv-2"]')?.getAttribute('data-active')).toBe('true');
+      });
+      const ws2 = wsInstances.find((w) => w.serverId === 'srv-2')!;
+      act(() => {
+        ws2.connected = true;
+        ws2.emitMessage({ type: 'session.event', event: 'connected', session: '', state: 'idle', reason: 'socket_open' });
+        ws2.emitMessage({ type: 'session_list', daemonVersion: '1.0.0', sessions: srv2SessionsState });
+      });
+
+      // 1. Both opt-in effects must fire on srv-2's WS (never skipped, never re-fired on old srv-1 WS)
+      await waitFor(() => {
+        expect(ws2.setClaudeWeeklyQuotaOptIn).toHaveBeenCalledWith(true);
+        expect(ws2.setAgyBankedResetsOptIn).toHaveBeenCalledWith(true);
+        expect(activeAskDismissRef.current?.serverId).toBe('srv-2');
+      });
+      expect(ws1.setClaudeWeeklyQuotaOptIn).not.toHaveBeenCalled();
+      expect(ws1.setAgyBankedResetsOptIn).not.toHaveBeenCalled();
+
+      // 2. sendAskCancel binds strictly to srv-2 WS; stale srv-1 dismiss handler is rejected
+      act(() => {
+        activeAskDismissRef.current!.dismissInline?.('deck_cd_brain', 'tu-srv2', 'ev-srv2');
+        staleSrv1Dismiss.dismissInline?.('deck_cd_brain', 'tu-stale', 'ev-stale');
+      });
+      expect(ws2.sendAskCancel).toHaveBeenCalledWith('deck_cd_brain', { toolUseId: 'tu-srv2', eventId: 'ev-srv2' });
+      expect(ws1.sendAskCancel).not.toHaveBeenCalled();
+
+      // 3. Global voice send binds strictly to srv-2 WS (never old srv-1 WS)
+      const { MSG_COMMAND_ACK } = await import('@shared/ack-protocol.js');
+      expect(voiceSendListener).toBeTypeOf('function');
+      act(() => {
+        voiceSendListener!({
+          requestId: 'voice-req-srv2',
+          text: 'hello voice srv2',
+          target: {
+            serverId: 'srv-2',
+            serverName: 'mini',
+            sessionName: 'deck_cd_brain',
+            label: 'CD-2',
+            state: 'idle',
+          },
+        });
+      });
+      await waitFor(() => {
+        expect(ws2.sendSessionCommandUrgent).toHaveBeenCalledWith(
+          'send',
+          expect.objectContaining({ sessionName: 'deck_cd_brain', text: expect.stringContaining('hello voice srv2') }),
+        );
+      });
+      expect(ws1.sendSessionCommandUrgent).not.toHaveBeenCalled();
+      const voicePayload = ws2.sendSessionCommandUrgent.mock.calls.find(
+        ([cmd, p]) => cmd === 'send' && String(p?.text ?? '').includes('hello voice srv2'),
+      )?.[1] as { commandId?: string } | undefined;
+      expect(voicePayload?.commandId).toBeTruthy();
+      act(() => {
+        ws2.emitMessage({ type: MSG_COMMAND_ACK, commandId: voicePayload!.commandId, status: 'ok' });
+      });
+      await waitFor(() => {
+        expect(ackSendToActive).toHaveBeenCalledWith('voice-req-srv2', expect.objectContaining({ ok: true }));
+      });
+
+      // 4. Deliverable remote download binds strictly to srv-2 WS (never old srv-1 WS)
+      act(() => {
+        requestDeliverableOpenRemote({
+          serverId: 'srv-2',
+          mode: 'download',
+          deliverable: {
+            id: 'deliv-1',
+            serverId: 'srv-2',
+            serverName: 'mini',
+            sessionName: 'deck_cd_brain',
+            projectDir: '/tmp',
+            title: 'Report',
+            kind: 'file',
+            createdAt: now,
+            items: [],
+          } as any,
+          item: {
+            id: 'item-1',
+            kind: 'local_file',
+            label: 'report.txt',
+            targetPath: '/tmp/report.txt',
+          } as any,
+        });
+      });
+      await waitFor(() => {
+        expect(ws2.fsReadFile).toHaveBeenCalledWith('/tmp/report.txt', 'deck_cd_brain', { chatFileReference: true });
+      });
+      expect(ws1.fsReadFile).not.toHaveBeenCalled();
+      clearPendingDeliverableOpenRemote();
+
+      // 5. Hot-switch back to srv-1 (reusing pooled ws1 with connected=true): opt-ins fire on ws1, never ws2
+      ws1.setClaudeWeeklyQuotaOptIn.mockClear();
+      ws1.setAgyBankedResetsOptIn.mockClear();
+      ws2.setClaudeWeeklyQuotaOptIn.mockClear();
+      ws2.setAgyBankedResetsOptIn.mockClear();
+      fireEvent.click(screen.getByTestId('workspace-tab-server-srv-1::deck_cd_brain').closest('[role="tab"]')!);
+      await waitFor(() => {
+        expect(view.container.querySelector('[data-testid="session-pane-deck_cd_brain"][data-server-id="srv-1"]')?.getAttribute('data-active')).toBe('true');
+        expect(ws1.setClaudeWeeklyQuotaOptIn).toHaveBeenCalledWith(true);
+        expect(ws1.setAgyBankedResetsOptIn).toHaveBeenCalledWith(true);
+      });
+      expect(ws2.setClaudeWeeklyQuotaOptIn).not.toHaveBeenCalled();
+      expect(ws2.setAgyBankedResetsOptIn).not.toHaveBeenCalled();
+    } finally {
+      clearPendingDeliverableOpenRemote();
+      if (prevPcApp === undefined) {
+        delete (globalThis as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__;
+      } else {
+        (globalThis as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__ = prevPcApp;
+      }
+    }
   }, 25_000);
 });

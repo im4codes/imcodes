@@ -1847,6 +1847,41 @@ function makePcStatusPayloadResolver(
   return () => (paramsRef.current ? resolvePcAppDesktopStatusPayload(paramsRef.current) : null);
 }
 
+interface BoundWsTargetScopeInput {
+  auth: { baseUrl: string; userId: string } | null;
+  serverId: string | null | undefined;
+  externalRelayOrigin?: string | null;
+  externalRelays: ReadonlyArray<{ origin: string; userId?: string | null }>;
+  shareTarget?: ShareTarget | null;
+  accountUserId?: string | null;
+}
+
+interface BoundWsTargetScope {
+  accountScopeKey: string | null;
+  shareTargetToken: string;
+  poolKey: string | null;
+  externalRelayOrigin: string | null;
+}
+
+function resolveBoundWsTargetScope(input: BoundWsTargetScopeInput): BoundWsTargetScope {
+  const externalRelayOrigin = input.externalRelayOrigin ?? null;
+  const extUserId = externalRelayOrigin
+    ? (input.externalRelays.find((r) => r.origin === externalRelayOrigin)?.userId ?? null)
+    : null;
+  const accountScopeKey = input.auth
+    ? (externalRelayOrigin
+        ? buildAggregateWsAccountScope(externalRelayOrigin, extUserId, null)
+        : buildAggregateWsAccountScope(input.auth.baseUrl, input.auth.userId, input.accountUserId ?? null))
+    : null;
+  const shareTargetToken = !externalRelayOrigin && input.shareTarget
+    ? `share:${shareTargetKey(input.shareTarget)}`
+    : 'owned';
+  const poolKey = accountScopeKey && input.serverId && (externalRelayOrigin || !input.shareTarget)
+    ? buildAggregateWsPoolKey(accountScopeKey, input.serverId, null)
+    : null;
+  return { accountScopeKey, shareTargetToken, poolKey, externalRelayOrigin };
+}
+
 export function App() {
   const [accountRemountKey, setAccountRemountKey] = useState(0);
   const [externalDocShareToken, setExternalDocShareToken] = useState<string | null>(() =>
@@ -2760,6 +2795,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     ),
   );
   const selectedServerIdRef = useRef<string | null>(selectedServerId);
+  const getCurrentBoundWsRef = useRef<(
+    targetServerIdOverride?: string | null,
+    opts?: { externalRelayOrigin?: string | null; accountUserId?: string | null; isShare?: boolean },
+  ) => WsClient | null>(() => null);
   const [selectedServerName, setSelectedServerName] = useState<string | null>(
     () => localStorage.getItem('rcc_server_name'),
   );
@@ -3279,7 +3318,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         }
         return;
       }
-      wsRef.current?.requestSessionList();
+      getCurrentBoundWsRef.current()?.requestSessionList();
     }).then((dispose) => {
       cleanup = dispose;
     });
@@ -4895,8 +4934,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       cancelPending = scheduleAfterForegroundPaint(() => {
         cancelPending = null;
         lastSyncAt = Date.now();
-        wsRef.current?.requestSessionList();
-        wsRef.current?.requestAskResolvedSnapshot?.();
+        getCurrentBoundWsRef.current()?.requestSessionList();
+        getCurrentBoundWsRef.current()?.requestAskResolvedSnapshot?.();
       });
     };
     document.addEventListener('visibilitychange', onVisibleSyncSessions);
@@ -7628,9 +7667,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     refetchMachines: listControllableMachines,
     servers: serversRef.current,
     selectedServerId,
-    selectedServerCapabilities: doesWsMatchTarget(wsRef.current, selectedServerId, activeAggregateRelayUrl)
-      ? (wsRef.current?.getDaemonCapabilitySnapshot()?.capabilities ?? [])
-      : [],
+    selectedServerCapabilities: getCurrentBoundWsRef.current(selectedServerId)?.getDaemonCapabilitySnapshot()?.capabilities ?? [],
     openRemoteDesktop,
     openMachineTerminal,
     terminalOnly,
@@ -8438,7 +8475,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           return;
         }
         if (failure.reason === 'already_answered' || failure.reason === 'in_progress') {
-          wsRef.current?.requestAskResolvedSnapshot?.();
+          getCurrentBoundWsRef.current(targetServerId)?.requestAskResolvedSnapshot?.();
         }
         setAskAnswerFailure(failure);
         if (failure.reason !== 'already_answered') {
@@ -10428,10 +10465,47 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     }
     return null;
   }, []);
-  const renderedFilePreviews = useDeferredRetiringItems(
-    wsRef.current ? filePreviews : [],
-    (entry) => entry.mountKey,
-  );
+  const selectedServerAccountUserIdRef = useRef<string | null>(null);
+  const getCurrentBoundWs = useCallback((
+    targetServerIdOverride?: string | null,
+    opts?: { externalRelayOrigin?: string | null; accountUserId?: string | null; isShare?: boolean },
+  ): WsClient | null => {
+    const activeServerId = selectedServerIdRef.current;
+    const targetServerId = targetServerIdOverride !== undefined ? targetServerIdOverride : activeServerId;
+    if (!targetServerId) return null;
+    const isActiveTarget = targetServerId === activeServerId;
+    const relayOrigin = opts?.externalRelayOrigin !== undefined
+      ? opts.externalRelayOrigin
+      : (isActiveTarget ? activeAggregateRelayUrlRef.current : null);
+    const shareTarget = opts?.isShare === false
+      ? null
+      : (isActiveTarget && !relayOrigin ? selectedShareTargetRef.current : null);
+    const accountUserId = opts?.accountUserId !== undefined
+      ? opts.accountUserId
+      : isActiveTarget
+        ? selectedServerAccountUserIdRef.current
+        : (ownedServerIdsRef.current.has(targetServerId)
+            ? null
+            : (serversRef.current.find((srv) => srv.id === targetServerId)?.accountUserId ?? null));
+    const scope = resolveBoundWsTargetScope({
+      auth: authRef.current,
+      serverId: targetServerId,
+      externalRelayOrigin: relayOrigin,
+      externalRelays: externalRelaysRef.current,
+      shareTarget,
+      accountUserId,
+    });
+    const bound = getBoundWsForTarget(
+      targetServerId,
+      scope.poolKey,
+      scope.shareTargetToken,
+      scope.accountScopeKey,
+    );
+    return bound && doesWsMatchTarget(bound, targetServerId, scope.externalRelayOrigin)
+      ? bound
+      : null;
+  }, [getBoundWsForTarget]);
+  getCurrentBoundWsRef.current = getCurrentBoundWs;
 
   // ── Classic discussion startup feedback (optimistic launch + failure UX) ──
   // requestIds this tab dispatched — gates initiator-only failure toasts.
@@ -10495,8 +10569,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     maxRounds?: number;
     verdictIdx?: number;
   }) => {
-    const ws = wsRef.current;
-    if (!ws || !doesWsMatchTarget(ws, selectedServerIdRef.current, activeAggregateRelayUrlRef.current)) return;
+    const ws = getCurrentBoundWs();
+    if (!ws) return;
     const requestId = crypto.randomUUID();
     setDiscussions((prev) => [...prev, makeOptimisticDiscussionEntry(
       requestId, { topic: payload.topic, maxRounds: payload.maxRounds }, Date.now(),
@@ -10586,30 +10660,29 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     return matchedServer?.accountUserId ?? null;
   }, [selectedServerId, selectedServerAccountScopeState, selectedShareTarget, selectedSharedEntryId, servers, sharedEntries]);
 
-  const renderExtUserId = activeAggregateRelayUrl
-    ? (externalRelays.find((r) => r.origin === activeAggregateRelayUrl)?.userId ?? null)
-    : null;
-  const renderAccountScopeKey = auth
-    ? (activeAggregateRelayUrl
-        ? buildAggregateWsAccountScope(activeAggregateRelayUrl, renderExtUserId, null)
-        : buildAggregateWsAccountScope(auth.baseUrl, auth.userId, selectedServerAccountUserId))
-    : null;
-  const renderShareTargetToken = !activeAggregateRelayUrl && selectedShareTarget
-    ? `share:${shareTargetKey(selectedShareTarget)}`
-    : 'owned';
-  const renderPoolKey = renderAccountScopeKey && selectedServerId && (activeAggregateRelayUrl || !selectedShareTarget)
-    ? buildAggregateWsPoolKey(renderAccountScopeKey, selectedServerId, null)
-    : null;
+  selectedServerAccountUserIdRef.current = selectedServerAccountUserId;
+  const renderScope = resolveBoundWsTargetScope({
+    auth,
+    serverId: selectedServerId,
+    externalRelayOrigin: activeAggregateRelayUrl,
+    externalRelays,
+    shareTarget: selectedShareTarget,
+    accountUserId: selectedServerAccountUserId,
+  });
   const rawBoundRenderWs = getBoundWsForTarget(
     selectedServerId,
-    renderPoolKey,
-    renderShareTargetToken,
-    renderAccountScopeKey,
+    renderScope.poolKey,
+    renderScope.shareTargetToken,
+    renderScope.accountScopeKey,
   );
-  const boundRenderWs = rawBoundRenderWs && doesWsMatchTarget(rawBoundRenderWs, selectedServerId, activeAggregateRelayUrl)
+  const boundRenderWs = rawBoundRenderWs && doesWsMatchTarget(rawBoundRenderWs, selectedServerId, renderScope.externalRelayOrigin)
     ? rawBoundRenderWs
     : null;
   const boundRenderConnected = boundRenderWs ? Boolean(boundRenderWs.connected) : false;
+  const renderedFilePreviews = useDeferredRetiringItems(
+    boundRenderWs ? filePreviews : [],
+    (entry) => entry.mountKey,
+  );
 
   const {
     subSessions: rawSubSessions,
@@ -12244,16 +12317,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     // Wait for the pref to load — sending `false` during the unloaded phase
     // would make the daemon drop its cached/persisted quota on every page load
     // (and re-fetch), which is a big part of the "quota flickers" symptom.
-    if (!connected || !weeklyQuotaOptIn.loaded) return;
-    wsRef.current?.setClaudeWeeklyQuotaOptIn(weeklyQuotaOptIn.value === true);
-  }, [connected, weeklyQuotaOptIn.loaded, weeklyQuotaOptIn.value, selectedServerId]);
+    if (!connected || !boundRenderWs || !weeklyQuotaOptIn.loaded) return;
+    boundRenderWs.setClaudeWeeklyQuotaOptIn(weeklyQuotaOptIn.value === true);
+  }, [boundRenderWs, connected, weeklyQuotaOptIn.loaded, weeklyQuotaOptIn.value, selectedServerId]);
 
   // AGY banked quota resets Keychain/credential opt-in (per-user pref → live owner daemon).
   const agyBankedResetsOptIn = usePref<boolean>(AGY_BANKED_RESETS_PREF_KEY, { parse: parseBooleanish });
   useEffect(() => {
-    if (!connected || !daemonOnline || !agyBankedResetsOptIn.loaded) return;
-    wsRef.current?.setAgyBankedResetsOptIn?.(agyBankedResetsOptIn.value === true);
-  }, [connected, daemonOnline, agyBankedResetsOptIn.loaded, agyBankedResetsOptIn.value, selectedServerId]);
+    if (!connected || !boundRenderWs || !daemonOnline || !agyBankedResetsOptIn.loaded) return;
+    boundRenderWs.setAgyBankedResetsOptIn?.(agyBankedResetsOptIn.value === true);
+  }, [boundRenderWs, connected, daemonOnline, agyBankedResetsOptIn.loaded, agyBankedResetsOptIn.value, selectedServerId]);
   const subSessionParentSignature = useMemo(
     () => p2pSubSessionParentSignature(subSessions),
     [subSessions],
@@ -12283,12 +12356,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   useEffect(() => {
     const scopeSession = activeSession ?? activeRootSession ?? null;
     const key = `${selectedServerId ?? ''}:${scopeSession ?? ''}`;
-    const ws = wsRef.current;
+    const ws = boundRenderWs;
     if (!auth || !selectedServerId || sharedHashRestorePending) {
       p2pRouteResyncKeyRef.current = key;
       return;
     }
-    if (!connected || !ws?.connected || !doesWsMatchTarget(ws, selectedServerId, activeAggregateRelayUrlRef.current)) return;
+    if (!connected || !ws?.connected) return;
     const previousKey = p2pRouteResyncKeyRef.current;
     p2pRouteResyncKeyRef.current = key;
     if (!previousKey || previousKey === key) return;
@@ -12299,6 +12372,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     activeRootSession,
     activeSession,
     auth,
+    boundRenderWs,
     connected,
     requestP2pStatusWithCachedRunConfirmation,
     selectedServerId,
@@ -12981,7 +13055,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const trimmedToolUseId = toolUseId.trim();
     const trimmedEventId = typeof eventId === 'string' ? eventId.trim() : '';
     if (hasPendingQuestionIdentity(trimmedToolUseId, trimmedEventId || undefined)) {
-      wsRef.current?.sendAskCancel(sessionName, {
+      getCurrentBoundWs(options?.guardServerId)?.sendAskCancel(sessionName, {
         ...(trimmedToolUseId ? { toolUseId: trimmedToolUseId } : {}),
         ...(trimmedEventId ? { eventId: trimmedEventId } : {}),
       });
@@ -16432,9 +16506,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   useEffect(() => {
     const handler = () => {
       if (document.visibilityState !== 'visible') return;
-      const ws = wsRef.current;
+      const ws = getCurrentBoundWs();
       const session = activeSessionRef.current;
-      if (!ws?.connected || !session || !doesWsMatchTarget(ws, selectedServerIdRef.current, activeAggregateRelayUrlRef.current)) return;
+      if (!ws?.connected || !session) return;
       const raw = shouldSubscribeTerminalRaw(true, (viewModesRef.current[session] ?? defaultViewMode) as ViewMode);
       ws.subscribeTerminal(session, raw);
       const mode = viewModesRef.current[session] ?? defaultViewMode;
@@ -16451,7 +16525,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const handler = (e: KeyboardEvent) => {
       if (e.defaultPrevented) return;
       if (isImeComposingKeyEvent(e)) return;
-      const ws = wsRef.current;
+      const ws = getCurrentBoundWs();
       // If a sub-session window is frontmost (desktop only), keystrokes —
       // including ESC/stop — must target THAT window, not the main session.
       const focusedSubId = focusedSubIdRef.current;
@@ -16461,7 +16535,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         focusedSubSessionName: focusedSubRecord?.sessionName,
         activeSession,
       });
-      if (!ws?.connected || !session || !doesWsMatchTarget(ws, selectedServerIdRef.current, activeAggregateRelayUrlRef.current)) return;
+      if (!ws?.connected || !session) return;
       if (hasBlockingComposerOverlayRef.current || hasDomBlockingOverlay()) return;
       const el = document.activeElement as HTMLElement | null;
       const target = e.target as HTMLElement | null;
@@ -16536,7 +16610,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
   useEffect(() => {
     const handler = (e: ClipboardEvent) => {
-      const ws = wsRef.current;
+      const ws = getCurrentBoundWs();
       // Mirror the keydown handler: paste must target the frontmost
       // sub-session window when one is focused, not the main session.
       const focusedSubId = focusedSubIdRef.current;
@@ -16546,7 +16620,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         focusedSubSessionName: focusedSubRecord?.sessionName,
         activeSession,
       });
-      if (!ws?.connected || !session || !doesWsMatchTarget(ws, selectedServerIdRef.current, activeAggregateRelayUrlRef.current)) return;
+      if (!ws?.connected || !session) return;
       const target = e.target as HTMLElement | null;
       const el = document.activeElement as HTMLElement | null;
       if (isTextEntryElement(target) || isTextEntryElement(el)) return;
@@ -18594,7 +18668,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         });
         return;
       }
-      const ws = wsRef.current;
+      const ws = getCurrentBoundWs(req.serverId);
       const requestedSessionName = req.deliverable.sessionName?.trim() || null;
       const matchedMain = requestedSessionName
         ? sessions.find((s) => s.name === requestedSessionName)
@@ -18677,7 +18751,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
     const isPendingOpenReady = (req: DeliverableOpenRemoteRequest): boolean => {
       if (req.serverId !== selectedServerId) return false;
-      if (!sessionsLoaded || !wsRef.current) return false;
+      if (!sessionsLoaded || !getCurrentBoundWs(req.serverId)) return false;
       if (pendingNavRef.current?.serverId === req.serverId) return false;
       const requestedSession = req.deliverable.sessionName?.trim() || null;
       if (requestedSession && isSubSessionName(requestedSession)) {
@@ -18820,7 +18894,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       }
     }
     return unsubscribe;
-  }, [activeSession, cancelDeliverableOpenRemoteIntent, commitRevealDirectory, connected, handlePreviewFileRequest, managedSharedSubSessionStateById, pendingNav, resolveNavigationSubSession, selectedServerId, selectedShareCoverageRole, selectedShareTarget, servers, serversLoaded, sessions, sessionsLoaded, sharedEntries, sharedEntriesLoaded, subSessions, trans]);
+  }, [activeSession, boundRenderWs, cancelDeliverableOpenRemoteIntent, commitRevealDirectory, connected, getCurrentBoundWs, handlePreviewFileRequest, managedSharedSubSessionStateById, pendingNav, resolveNavigationSubSession, selectedServerId, selectedShareCoverageRole, selectedShareTarget, servers, serversLoaded, sessions, sessionsLoaded, sharedEntries, sharedEntriesLoaded, subSessions, trans]);
 
   // Reactive: once destination server + sessions (and sub-sessions if needed) hydrate, apply pendingNav.
   useEffect(() => {
@@ -20801,7 +20875,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   );
 
   const handleStopProject = useStableCallback((project: string) => {
-    if (!wsRef.current) return;
+    const ws = getCurrentBoundWs(selectedServerId);
+    if (!ws) return;
     // A concrete tab share never owns the whole project lifecycle. Whole-
     // server participants are the explicit owner-equivalent exception.
     if (!canStopProjectForCurrentShare) return;
@@ -20822,16 +20897,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setSessions((prev) => prev.map((s) =>
       s.project === project ? { ...s, state: 'stopping' as SessionInfo['state'] } : s,
     ));
-    if (doesWsMatchTarget(wsRef.current, selectedServerId, activeAggregateRelayUrlRef.current)) {
-      wsRef.current?.sendSessionCommand('stop', { project });
+    if (doesWsMatchTarget(ws, selectedServerId, activeAggregateRelayUrlRef.current)) {
+      ws.sendSessionCommand('stop', { project });
     }
     requestActiveTimelineRefreshAfterUserAction();
   });
 
   const handleRestartProject = useCallback((project: string, fresh?: boolean) => {
-    if (!doesWsMatchTarget(wsRef.current, selectedServerIdRef.current, activeAggregateRelayUrlRef.current)) return;
-    wsRef.current?.sendSessionCommand('restart', { project, ...(fresh ? { fresh: true } : {}) });
-  }, []);
+    getCurrentBoundWs()?.sendSessionCommand('restart', { project, ...(fresh ? { fresh: true } : {}) });
+  }, [getCurrentBoundWs]);
 
   const registerDiffApplyer = useCallback((sessionName: string, apply: (d: TerminalDiff) => void, serverId?: string | null): (() => void) => (
     diffApplyersRef.current.register(serverId ? buildPaneSessionKey(serverId, sessionName) : sessionName, apply)
@@ -21773,8 +21847,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       }
     }
 
-    const ws = wsRef.current;
-    const capabilities = ws && (typeof ws.targetsServer !== 'function' || ws.targetsServer(serverId))
+    const ws = getCurrentBoundWs(serverId);
+    const capabilities = ws
       ? ws.getDaemonCapabilitySnapshot()?.capabilities
       : undefined;
     const resolution = resolveServerRemoteDesktopTarget({
@@ -25074,7 +25148,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   );
 
   function scheduleResubscribe(items: Array<{ name: string; mode?: ViewMode }>) {
-    const ws = wsRef.current;
+    const targetServerId = selectedServerIdRef.current;
+    const ws = getCurrentBoundWs(targetServerId);
     if (!ws?.connected || items.length === 0) return;
     for (const timer of resubscribeTimersRef.current) clearTimeout(timer);
     resubscribeTimersRef.current.clear();
@@ -25088,11 +25163,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     for (const item of unique.values()) {
       const timer = setTimeout(() => {
         resubscribeTimersRef.current.delete(timer);
-        const liveWs = wsRef.current;
-        if (!liveWs?.connected) return;
-        try { liveWs.subscribeTerminal(item.name, item.mode === 'terminal'); } catch { return; }
+        if (getCurrentBoundWs(targetServerId) !== ws || !ws.connected) return;
+        try { ws.subscribeTerminal(item.name, item.mode === 'terminal'); } catch { return; }
         if (item.mode === 'chat') {
-          try { liveWs.sendResize(item.name, 200, 50); } catch { /* ignore */ }
+          try { ws.sendResize(item.name, 200, 50); } catch { /* ignore */ }
         }
       }, index * 120);
       resubscribeTimersRef.current.add(timer);
@@ -25643,9 +25717,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (!voiceBridge?.subscribeSendToActive) return;
     return voiceBridge.subscribeSendToActive((req) => {
       void (async () => {
+        const targetServerId = selectedServerIdRef.current;
         const result = await dispatchGlobalVoiceTextToActiveSession({
-          ws: wsRef.current,
-          serverId: selectedServerIdRef.current,
+          ws: getCurrentBoundWs(targetServerId),
+          serverId: targetServerId,
           externalRelayOrigin: activeAggregateRelayUrlRef.current,
           liveTarget: pcVoiceResolveRef.current(),
           requestTarget: req?.target ?? null,
@@ -26389,7 +26464,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     };
     const pulse = () => {
       if (!shouldPulse()) return;
-      const ws = wsRef.current;
+      const ws = getCurrentBoundWs(selectedServerIdRef.current);
       // Do not abort a slow but still bounded ticket/open attempt every 5s.
       // WsClient owns its 30s ticket and 15s open deadlines and retry backoff.
       if (!ws || ws.connectionAttemptInFlight) return;
@@ -27423,7 +27498,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 };
                 const descriptors: RenderPaneDescriptor[] = [];
                 const activeServerIdNow = selectedServerId ?? '';
-                const activePoolKeyNow = renderPoolKey;
+                const activePoolKeyNow = renderScope.poolKey;
                 const activeBoundWsNow = boundRenderWs;
                 const isActiveServerOwnedOrCompanion = Boolean(
                   activeServerIdNow
@@ -28070,8 +28145,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                       break;
                     case 'p2p-cancel':
                       if (nonDeveloperModeRef.current) {
-                        const ws = wsRef.current;
-                        if (!ws || !ws.connected || !doesWsMatchTarget(ws, selectedServerIdRef.current, activeAggregateRelayUrlRef.current)) {
+                        const ws = getCurrentBoundWs();
+                        if (!ws || !ws.connected) {
                           setNonDevFailedStopDiscussionIds((prev) => new Set(prev).add(id));
                           break;
                         }
@@ -28110,15 +28185,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                         break;
                       }
                       // P2P runs use p2p.cancel with the actual run ID (strip p2p_ prefix)
-                      if (doesWsMatchTarget(wsRef.current, selectedServerIdRef.current, activeAggregateRelayUrlRef.current)) {
-                        wsRef.current?.send({ type: P2P_MSG.CANCEL, runId: id.slice(4) });
-                      }
+                      getCurrentBoundWs()?.send({ type: P2P_MSG.CANCEL, runId: id.slice(4) });
                       setDiscussions((prev) => prev.filter((d) => d.id !== id));
                       break;
                     case 'daemon-stop':
                       if (nonDeveloperModeRef.current) {
-                        const ws = wsRef.current;
-                        if (!ws || !ws.connected || !doesWsMatchTarget(ws, selectedServerIdRef.current, activeAggregateRelayUrlRef.current)) {
+                        const ws = getCurrentBoundWs();
+                        if (!ws || !ws.connected) {
                           setNonDevFailedStopDiscussionIds((prev) => new Set(prev).add(id));
                           break;
                         }
@@ -28156,9 +28229,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                         }
                         break;
                       }
-                      if (doesWsMatchTarget(wsRef.current, selectedServerIdRef.current, activeAggregateRelayUrlRef.current)) {
-                        wsRef.current?.discussionStop(id);
-                      }
+                      getCurrentBoundWs()?.discussionStop(id);
                       break;
                   }
                 }}
@@ -28470,12 +28541,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               // `DiscussionsPage`.
               requestScope={discussionsRequestScope}
               onStopDiscussion={(id) => {
-                if (!doesWsMatchTarget(wsRef.current, selectedServerIdRef.current, activeAggregateRelayUrlRef.current)) return;
+                const targetWs = getCurrentBoundWs();
+                if (!targetWs) return;
                 if (id.startsWith('p2p_')) {
-                  wsRef.current?.send({ type: P2P_MSG.CANCEL, runId: id.slice(4) });
+                  targetWs.send({ type: P2P_MSG.CANCEL, runId: id.slice(4) });
                   setDiscussions((prev) => prev.filter((d) => d.id !== id));
                 } else {
-                  wsRef.current?.discussionStop(id);
+                  targetWs.discussionStop(id);
                 }
               }}
             />
@@ -29568,9 +29640,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         <AskAnswerFailedDialog
           failure={askAnswerFailure}
           onSendAsMessage={(answer) => {
-            const ws = wsRef.current;
             const targetServerId = askAnswerFailure.serverId ?? selectedServerIdRef.current;
-            const targetWs = ws && doesWsMatchTarget(ws, targetServerId, activeAggregateRelayUrlRef.current) ? ws : null;
+            const targetWs = getCurrentBoundWs(targetServerId);
             const trimmedToolUseId = askAnswerFailure.toolUseId.trim();
             const trimmedEventId = askAnswerFailure.eventId?.trim() ?? '';
             const sendOpts = trimmedToolUseId
@@ -30051,19 +30122,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         <ProviderAuthModal
           state={providerAuthState}
           onSubmitCode={(flowId, input) => {
-            if (!doesWsMatchTarget(wsRef.current, selectedServerIdRef.current, activeAggregateRelayUrlRef.current)) return;
-            wsRef.current?.submitProviderAuthCode(flowId, input);
+            getCurrentBoundWs()?.submitProviderAuthCode(flowId, input);
           }}
           onCancel={(flowId, agentId) => {
             dismissedProviderAuthFlowIdsRef.current.add(flowId);
-            if (doesWsMatchTarget(wsRef.current, selectedServerIdRef.current, activeAggregateRelayUrlRef.current)) {
-              wsRef.current?.cancelProviderAuth({ flowId, agentId });
-            }
+            getCurrentBoundWs()?.cancelProviderAuth({ flowId, agentId });
             setProviderAuthOpen(false);
           }}
           onRetry={(agentId, sessionName) => {
-            if (!doesWsMatchTarget(wsRef.current, selectedServerIdRef.current, activeAggregateRelayUrlRef.current)) return;
-            wsRef.current?.startProviderAuth(agentId, sessionName, 'manual');
+            getCurrentBoundWs()?.startProviderAuth(agentId, sessionName, 'manual');
           }}
           onClose={() => {
             dismissedProviderAuthFlowIdsRef.current.add(providerAuthState.flowId);

@@ -1,6 +1,8 @@
 /**
  * @vitest-environment jsdom
  */
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { renderHook, act, cleanup } from '@testing-library/preact';
 import type { TimelineEvent, WsClient } from '../src/ws-client.js';
@@ -373,5 +375,149 @@ describe('Cross-server & cross-relay WS target isolation', () => {
     );
 
     expect(result.current.events.map((e) => e.eventId)).toEqual([]);
+  });
+
+  it('static guard: app.tsx has zero non-lifecycle bare wsRef.current reads and routes scope resolution through resolveBoundWsTargetScope / getCurrentBoundWs', () => {
+    const rawSource = readFileSync(resolve(__dirname, '../src/app.tsx'), 'utf8');
+
+    // Line-preserving comment stripper so comments can never confuse anchors or mask code
+    const stripComments = (src: string): string => {
+      let out = '';
+      let i = 0;
+      const n = src.length;
+      while (i < n) {
+        const ch = src[i]!;
+        const next = src[i + 1];
+        if (ch === '/' && next === '/') {
+          out += '  ';
+          i += 2;
+          while (i < n && src[i] !== '\n') {
+            out += ' ';
+            i += 1;
+          }
+          continue;
+        }
+        if (ch === '/' && next === '*') {
+          out += '  ';
+          i += 2;
+          while (i < n && !(src[i] === '*' && src[i + 1] === '/')) {
+            out += src[i] === '\n' ? '\n' : ' ';
+            i += 1;
+          }
+          if (i < n) {
+            out += '  ';
+            i += 2;
+          }
+          continue;
+        }
+        if (ch === '\'' || ch === '"' || ch === '`') {
+          const quote = ch;
+          out += ch;
+          i += 1;
+          while (i < n) {
+            const c = src[i]!;
+            out += c;
+            i += 1;
+            if (c === '\\' && i < n) {
+              out += src[i]!;
+              i += 1;
+              continue;
+            }
+            if (c === quote) break;
+          }
+          continue;
+        }
+        out += ch;
+        i += 1;
+      }
+      return out;
+    };
+
+    const source = stripComments(rawSource);
+
+    const findRange = (label: string, startAnchor: string, endAnchor: string): [number, number] => {
+      const start = source.indexOf(startAnchor);
+      expect(start, `Missing lifecycle start anchor for ${label}`).toBeGreaterThan(-1);
+      expect(source.indexOf(startAnchor, start + startAnchor.length), `Ambiguous start anchor for ${label}`).toBe(-1);
+      const end = source.indexOf(endAnchor, start + startAnchor.length);
+      expect(end, `Missing lifecycle end anchor for ${label}`).toBeGreaterThan(start);
+      return [start, end + endAnchor.length];
+    };
+
+    // Exactly 4 structural WS lifecycle owner blocks are permitted to touch bare wsRef.current
+    const allowedRanges: Array<{ label: string; range: [number, number] }> = [
+      {
+        label: 'getBoundWsForTarget',
+        range: findRange('getBoundWsForTarget', 'const getBoundWsForTarget = useCallback(', '\n  }, []);'),
+      },
+      {
+        label: 'ws-lifecycle-useEffect',
+        range: findRange(
+          'ws-lifecycle-useEffect',
+          'const isStaleSocket = () => (',
+          'resubscribeTimersRef.current.clear();\n    };',
+        ),
+      },
+      {
+        label: 'resetVolatileSessionState-logout-disconnect',
+        range: findRange(
+          'resetVolatileSessionState-logout-disconnect',
+          'const resetVolatileSessionState = useStableCallback(() => {',
+          'setActiveBoundWs(null);',
+        ),
+      },
+      {
+        label: 'commitOwnedServerSwitch-leaving-pool-handoff',
+        range: findRange(
+          'commitOwnedServerSwitch-leaving-pool-handoff',
+          'const leavingServerIdForPool = selectedServerIdRef.current;',
+          'const targetAccountUserIdForPool =',
+        ),
+      },
+    ];
+
+    const bareWsRefPattern = /\bwsRef\.current\b/g;
+    const offendingLines: string[] = [];
+    for (const match of source.matchAll(bareWsRefPattern)) {
+      const idx = match.index ?? 0;
+      const inAllowedBlock = allowedRanges.some(({ range: [start, end] }) => idx >= start && idx <= end);
+      if (!inAllowedBlock) {
+        const lineNum = source.slice(0, idx).split('\n').length;
+        const lineText = rawSource.split('\n')[lineNum - 1]?.trim() ?? '';
+        offendingLines.push(`L${lineNum}: ${lineText}`);
+      }
+    }
+    expect(offendingLines, `Unexpected non-lifecycle bare wsRef.current reads in web/src/app.tsx:\n${offendingLines.join('\n')}`).toEqual([]);
+
+    // Shared target-scope resolver must be reused by both getCurrentBoundWs and boundRenderWs (zero duplicate scope math)
+    const getCurrentBoundWsRange = findRange(
+      'getCurrentBoundWs',
+      'const getCurrentBoundWs = useCallback(',
+      'getCurrentBoundWsRef.current = getCurrentBoundWs;',
+    );
+    expect(source.slice(...getCurrentBoundWsRange)).toContain('resolveBoundWsTargetScope(');
+
+    const boundRenderWsRange = findRange(
+      'boundRenderWs',
+      'const renderScope = resolveBoundWsTargetScope({',
+      'const boundRenderConnected =',
+    );
+    expect(source.slice(...boundRenderWsRange)).toContain('resolveBoundWsTargetScope(');
+    expect(source.slice(...boundRenderWsRange)).toContain('getBoundWsForTarget(');
+
+    // Key imperative & effect callers must bind through getCurrentBoundWs / boundRenderWs
+    const requireSnippet = (label: string, startAnchor: string, endAnchor: string, expectedSnippet: string) => {
+      const [start, end] = findRange(label, startAnchor, endAnchor);
+      expect(source.slice(start, end), `${label} must use ${expectedSnippet}`).toContain(expectedSnippet);
+    };
+
+    requireSnippet('weeklyQuotaOptIn', 'const weeklyQuotaOptIn = usePref', '}, [boundRenderWs, connected, weeklyQuotaOptIn', 'boundRenderWs.setClaudeWeeklyQuotaOptIn(');
+    requireSnippet('agyBankedResetsOptIn', 'const agyBankedResetsOptIn = usePref', '}, [boundRenderWs, connected, daemonOnline, agyBankedResetsOptIn', 'boundRenderWs.setAgyBankedResetsOptIn?.(');
+    requireSnippet('cancelPendingQuestion', 'const cancelPendingQuestion = useStableCallback(', 'const submitAskQuestionAnswer =', 'getCurrentBoundWs(options?.guardServerId)?.sendAskCancel(');
+    requireSnippet('applyRemoteOpen', 'const applyRemoteOpen = (req: DeliverableOpenRemoteRequest) => {', 'const isPendingOpenReady =', 'getCurrentBoundWs(req.serverId)');
+    requireSnippet('isPendingOpenReady', 'const isPendingOpenReady = (req: DeliverableOpenRemoteRequest): boolean => {', 'const handleOpenRemote =', 'getCurrentBoundWs(req.serverId)');
+    requireSnippet('scheduleResubscribe', 'function scheduleResubscribe(', 'resubscribeTimersRef.current.add(timer);', 'getCurrentBoundWs(targetServerId)');
+    requireSnippet('dispatchGlobalVoiceTextToActiveSession', 'dispatchGlobalVoiceTextToActiveSession({', 'if (req?.requestId)', 'ws: getCurrentBoundWs(targetServerId)');
+    requireSnippet('askAnswerFailure', 'failure={askAnswerFailure}', 'recordSubmittedQuestionAnswer(', 'getCurrentBoundWs(targetServerId)');
   });
 });
