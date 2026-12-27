@@ -180,6 +180,15 @@ import {
 } from './machine-exec-registry.js';
 import { resolvePendingComputerUse, abandonComputerUsePriorGenerations } from './computer-use-registry.js';
 import {
+  abandonAllExternalMcpForTarget,
+  abandonExternalMcpPriorGenerations,
+  resolvePendingExternalMcp,
+} from './external-mcp-registry.js';
+import {
+  validateExternalMcpCatalogFrame,
+  validateExternalMcpResultFrame,
+} from '../../../shared/external-mcp.js';
+import {
   abandonAllCollabHistoryForTarget,
   abandonCollabHistoryPriorGenerations,
   resolvePendingCollabHistory,
@@ -2838,6 +2847,11 @@ export class WsBridge {
   static invalidMachineExecChunksDropped = 0;
   /** Count of malformed/oversized COMPUTER_USE_RESULT frames rejected before pending-RPC resolution. */
   static invalidComputerUseResultsDropped = 0;
+  /** Count of malformed/oversized EXTERNAL_MCP_RESULT frames rejected before pending-RPC resolution. */
+  static invalidExternalMcpResultsDropped = 0;
+  /** Monotonic sequence guarding serialized external_mcp_catalog DB writes/clears against stale generations. */
+  private externalMcpCatalogSeq = 0;
+  private externalMcpCatalogPersistChain: Promise<void> = Promise.resolve();
   /** Count of malformed, reverse-direction, stale or non-owning privacy frames. */
   static invalidRemoteDesktopPrivacyFramesDropped = 0;
   /** Count of malformed, stale or non-owning signed-shell lifecycle frames. */
@@ -8242,6 +8256,8 @@ export class WsBridge {
     this.rejectAllPendingAgyBankedResetsRequests(AGY_BANKED_RESETS_ERROR.OFFLINE);
     this.resolvePendingRestAskAnswersOffline(this.daemonGeneration);
     abandonComputerUsePriorGenerations(this.serverId, this.daemonGeneration);
+    abandonExternalMcpPriorGenerations(this.serverId, this.daemonGeneration);
+    this.externalMcpCatalogSeq++;
     abandonCollabHistoryPriorGenerations(this.serverId, this.daemonGeneration);
     this.authenticated = false;
     this.daemonAuthenticatedAt = 0;
@@ -8838,6 +8854,7 @@ export class WsBridge {
         this.clearPendingIdlePushes();
         this.resolvePendingRestAskAnswersOffline();
         abandonAllCollabHistoryForTarget(this.serverId);
+        abandonExternalMcpPriorGenerations(this.serverId, connectionGeneration);
         this.pendingLiveActivityQuestions.clear();
         this.suppressedInternalPermissionSessions.clear();
         this.activeTaskParticipantsByTaskId.clear();
@@ -9675,6 +9692,28 @@ export class WsBridge {
           }
           return;
         }
+        if (msg.type === DAEMON_MSG.EXTERNAL_MCP_RESULT) {
+          if (!this.resolveValidatedExternalMcpResult(msg)) {
+            WsBridge.controlledInboundDropped++;
+          }
+          return;
+        }
+        if (msg.type === DAEMON_MSG.EXTERNAL_MCP_CATALOG) {
+          const validated = validateExternalMcpCatalogFrame(msg);
+          const db = this.db;
+          if (!validated.ok || !db) {
+            if (!validated.ok) {
+              logger.warn({ serverId: this.serverId, error: validated.error }, 'Dropped invalid external_mcp.catalog frame');
+            }
+            WsBridge.controlledInboundDropped++;
+            return;
+          }
+          const catalogJson = validated.value.sources.length === 0
+            ? null
+            : JSON.stringify(validated.value);
+          this.enqueueExternalMcpCatalogPersist(db, catalogJson, connectionGeneration, false);
+          return;
+        }
         if (msg.type === DAEMON_MSG.CONTROLLED_NODE_AUTO_UNLOCK_RESULT) {
           const result = validateControlledNodeAutoUnlockResult(
             msg,
@@ -10095,6 +10134,9 @@ export class WsBridge {
         this.clearPendingIdlePushes();
         this.resolvePendingRestAskAnswersOffline();
         abandonAllCollabHistoryForTarget(this.serverId);
+        if (wasControlled) {
+          abandonAllExternalMcpForTarget(this.serverId);
+        }
         this.pendingLiveActivityQuestions.clear();
         this.suppressedInternalPermissionSessions.clear();
         this.activeTaskParticipantsByTaskId.clear();
@@ -10192,6 +10234,9 @@ export class WsBridge {
         // daemon never reconnects anywhere, health-check marks it offline.
         if (!isRebalanceClose) {
           void clearProviderStatus(db, this.serverId).catch(() => {});
+          if (wasControlled) {
+            this.enqueueExternalMcpCatalogPersist(db, null, connectionGeneration, true);
+          }
           updateServerStatus(db, this.serverId, 'offline').catch((err) =>
             logger.error({ err }, 'Failed to mark server offline'),
           );
@@ -20683,6 +20728,20 @@ export class WsBridge {
     }
   }
 
+  /** Non-queueing, generation-bound send for controlled-node external MCP invocations. */
+  trySendExternalMcpInvoke(frameJson: string, expectedGeneration: number): 'sent' | 'offline' | 'generation_changed' | 'send_failed' {
+    if (!this.daemonWs || !this.authenticated || this.daemonWs.readyState !== WebSocket.OPEN) return 'offline';
+    if (this.daemonGeneration !== expectedGeneration) return 'generation_changed';
+    if (this.daemonNodeRole !== NODE_ROLE.CONTROLLED) return 'offline';
+    try {
+      this.daemonWs.send(frameJson);
+      return 'sent';
+    } catch (err) {
+      logger.error({ serverId: this.serverId, err }, 'Failed to send EXTERNAL_MCP_INVOKE');
+      return 'send_failed';
+    }
+  }
+
   /** Direct-transfer signaling is connection-bound and must never enter the replay queue. */
   private trySendDirectFileTransfer(message: Record<string, unknown>, expectedGeneration: number): boolean {
     if (!this.daemonWs || !this.authenticated || this.daemonWs.readyState !== WebSocket.OPEN) return false;
@@ -22383,6 +22442,63 @@ export class WsBridge {
       return false;
     }
     return resolvePendingComputerUse(this.serverId, this.daemonGeneration, validated.value);
+  }
+
+  private resolveValidatedExternalMcpResult(message: Record<string, unknown>): boolean {
+    const validated = validateExternalMcpResultFrame(message);
+    if (!validated.ok) {
+      WsBridge.invalidExternalMcpResultsDropped++;
+      return false;
+    }
+    return resolvePendingExternalMcp(this.serverId, this.daemonGeneration, validated.value);
+  }
+
+  /**
+   * Serialize and generation-guard `servers.external_mcp_catalog` DB writes and clears
+   * so an older connection's async write or disconnect cleanup cannot clobber a newer generation.
+   */
+  private enqueueExternalMcpCatalogPersist(
+    db: Database,
+    catalogJson: string | null,
+    expectedGeneration: number,
+    allowAfterDisconnect: boolean,
+  ): void {
+    const seq = ++this.externalMcpCatalogSeq;
+    this.externalMcpCatalogPersistChain = this.externalMcpCatalogPersistChain
+      .then(async () => {
+        if (this.externalMcpCatalogSeq !== seq) return;
+        if (
+          !allowAfterDisconnect
+          && (
+            this.daemonGeneration !== expectedGeneration
+            || !this.authenticated
+            || this.daemonNodeRole !== NODE_ROLE.CONTROLLED
+          )
+        ) {
+          return;
+        }
+        if (catalogJson === null) {
+          await db.query(
+            `UPDATE servers
+                SET external_mcp_catalog = NULL
+              WHERE id = $1
+                AND node_role = $2`,
+            [this.serverId, NODE_ROLE.CONTROLLED],
+          );
+        } else {
+          await db.query(
+            `UPDATE servers
+                SET external_mcp_catalog = $2::jsonb
+              WHERE id = $1
+                AND node_role = $3
+                AND revoked_at IS NULL`,
+            [this.serverId, catalogJson, NODE_ROLE.CONTROLLED],
+          );
+        }
+      })
+      .catch((err) => {
+        logger.warn({ err, serverId: this.serverId }, 'Failed to persist external_mcp_catalog');
+      });
   }
 
   private isBrowserForbiddenDaemonCommandType(type: string): boolean {

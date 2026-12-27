@@ -9,6 +9,13 @@ export const REMOTE_MCP_EXTENSION_MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 export const REMOTE_MCP_EXTENSION_MAX_TOTAL_IMAGE_BYTES = 16 * 1024 * 1024;
 export const REMOTE_MCP_EXTENSION_MAX_TEXT_CHARS = 2 * 1024 * 1024;
 
+export interface RemoteMcpToolTargetMachine {
+  serverId: string;
+  nodeId?: string;
+  name?: string;
+  sourceId: string;
+}
+
 export interface RemoteMcpToolDescriptor {
   name: string;
   groupId: string;
@@ -16,6 +23,7 @@ export interface RemoteMcpToolDescriptor {
   groupAliases?: string[];
   description: string;
   inputSchema: Record<string, unknown>;
+  targetMachines?: RemoteMcpToolTargetMachine[];
 }
 
 export interface RemoteMcpGroupDescriptor {
@@ -32,6 +40,7 @@ export interface RemoteMcpExtensionCatalogResponse {
 export interface RemoteMcpExtensionInvokeRequest {
   toolName: string;
   arguments: Record<string, unknown>;
+  targetServerId?: string;
 }
 
 export type RemoteMcpExtensionTextBlock = {

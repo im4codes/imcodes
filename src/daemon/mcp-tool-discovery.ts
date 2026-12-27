@@ -27,7 +27,15 @@ import {
   RETIRED_SUPERVISION_MCP_MESSAGE,
   RETIRED_SUPERVISION_MCP_TOOL_SET,
 } from '../../shared/memory-mcp-contracts.js';
-import type { RemoteMcpExtensionCatalogResponse, RemoteMcpToolDescriptor } from '../../shared/mcp-extensions.js';
+import type {
+  RemoteMcpExtensionCatalogResponse,
+  RemoteMcpToolDescriptor,
+  RemoteMcpToolTargetMachine,
+} from '../../shared/mcp-extensions.js';
+import {
+  EXTERNAL_MCP_TARGET_MACHINE_ARG,
+  sortTargetMachines,
+} from '../../shared/external-mcp.js';
 import {
   createCrossProcessAclTracker,
   type RemoteMcpExtensionInvokeBinding,
@@ -44,7 +52,84 @@ interface RegisteredRemoteEntry {
   readonly name: string;
   readonly fingerprint: string;
   readonly binding?: RemoteMcpExtensionInvokeBinding;
+  readonly targetMachines?: readonly RemoteMcpToolTargetMachine[];
   readonly actorKey: string;
+}
+
+function normalizeRemoteSchema(desc: RemoteMcpToolDescriptor): Record<string, unknown> {
+  return desc.inputSchema && typeof desc.inputSchema === 'object' && !Array.isArray(desc.inputSchema)
+    ? desc.inputSchema
+    : { type: 'object', properties: {} };
+}
+
+function normalizeTargetMachinesForBinding(
+  targets?: readonly RemoteMcpToolTargetMachine[],
+): readonly RemoteMcpToolTargetMachine[] | undefined {
+  if (!Array.isArray(targets) || targets.length === 0) return undefined;
+  return Object.freeze(
+    sortTargetMachines(targets).map((target) => Object.freeze({
+      serverId: target.serverId,
+      ...(target.nodeId ? { nodeId: target.nodeId } : {}),
+      ...(target.name ? { name: target.name } : {}),
+      sourceId: target.sourceId,
+    })),
+  );
+}
+
+function computeRemoteToolFingerprint(desc: RemoteMcpToolDescriptor): string {
+  const targets = normalizeTargetMachinesForBinding(desc.targetMachines);
+  return JSON.stringify({
+    d: desc.description,
+    s: normalizeRemoteSchema(desc),
+    ...(targets ? { t: targets } : {}),
+  });
+}
+
+function resolveRemoteTargetServerId(
+  toolName: string,
+  targetMachines: readonly RemoteMcpToolTargetMachine[] | undefined,
+  args: Record<string, unknown>,
+): { ok: true; targetServerId?: string } | { ok: false; error: string } {
+  if (!targetMachines || targetMachines.length === 0) {
+    return { ok: true };
+  }
+  const availableIds = targetMachines.map((target) => target.nodeId ?? target.serverId);
+  const availableLabel = availableIds.join(', ');
+  const hasMachineArg = Object.prototype.hasOwnProperty.call(args, EXTERNAL_MCP_TARGET_MACHINE_ARG)
+    && args[EXTERNAL_MCP_TARGET_MACHINE_ARG] !== undefined;
+  if (hasMachineArg) {
+    const rawMachine = args[EXTERNAL_MCP_TARGET_MACHINE_ARG];
+    if (typeof rawMachine !== 'string' || !rawMachine.trim()) {
+      return {
+        ok: false,
+        error: `invalid ${EXTERNAL_MCP_TARGET_MACHINE_ARG} argument for ${toolName}; available nodes: ${availableLabel}`,
+      };
+    }
+    const requested = rawMachine.trim();
+    const matched = targetMachines.filter(
+      (target) => target.nodeId === requested || target.serverId === requested,
+    );
+    if (matched.length === 1) {
+      return { ok: true, targetServerId: matched[0]!.serverId };
+    }
+    if (matched.length > 1) {
+      return {
+        ok: false,
+        error: `ambiguous ${EXTERNAL_MCP_TARGET_MACHINE_ARG} "${requested}" for ${toolName}; available nodes: ${availableLabel}`,
+      };
+    }
+    return {
+      ok: false,
+      error: `unknown ${EXTERNAL_MCP_TARGET_MACHINE_ARG} "${requested}" for ${toolName}; available nodes: ${availableLabel}`,
+    };
+  }
+  if (targetMachines.length === 1) {
+    return { ok: true, targetServerId: targetMachines[0]!.serverId };
+  }
+  return {
+    ok: false,
+    error: `${toolName} is available on multiple controlled nodes; pass "${EXTERNAL_MCP_TARGET_MACHINE_ARG}" with one of: ${availableLabel}`,
+  };
 }
 
 interface LockedRemoteInvocation {
@@ -573,7 +658,7 @@ export function registerMcpToolDiscovery(
           for (const [existingName, existingTool] of [...remoteTools.entries()]) {
             const nextDesc = remoteDescriptors.get(existingName);
             const nextFingerprint = nextDesc
-              ? JSON.stringify({ d: nextDesc.description, s: nextDesc.inputSchema })
+              ? computeRemoteToolFingerprint(nextDesc)
               : null;
             if (!nextDesc || remoteToolFingerprints.get(existingName) !== nextFingerprint) {
               if (removeRemoteToolRegistration(existingName, existingTool)) {
@@ -685,10 +770,9 @@ export function registerMcpToolDiscovery(
       if (!options.remoteExtensions) return;
       const desc = remoteDescriptors.get(toolName);
       if (!desc) return;
-      const rawSchema = desc.inputSchema && typeof desc.inputSchema === 'object' && !Array.isArray(desc.inputSchema)
-        ? desc.inputSchema
-        : { type: 'object', properties: {} };
-      const nextFingerprint = JSON.stringify({ d: desc.description, s: rawSchema });
+      const rawSchema = normalizeRemoteSchema(desc);
+      const boundTargetMachines = normalizeTargetMachinesForBinding(desc.targetMachines);
+      const nextFingerprint = computeRemoteToolFingerprint(desc);
       const nextActorKey = resolveAclSelector()?.actorUserId ?? '';
       const boundBinding = activeRemoteBinding ? Object.freeze({ ...activeRemoteBinding }) : undefined;
       const existingEntry = remoteEntries.get(toolName);
@@ -721,6 +805,7 @@ export function registerMcpToolDiscovery(
         name: desc.name,
         fingerprint: nextFingerprint,
         ...(boundBinding ? { binding: boundBinding } : {}),
+        ...(boundTargetMachines ? { targetMachines: boundTargetMachines } : {}),
         actorKey: nextActorKey,
       });
       registeredRemote = registerDynamic(desc.name, {
@@ -735,6 +820,14 @@ export function registerMcpToolDiscovery(
         const argRecord = args && typeof args === 'object' && !Array.isArray(args)
           ? args
           : {};
+        const resolvedTarget = resolveRemoteTargetServerId(
+          desc.name,
+          lock.entry.targetMachines,
+          argRecord,
+        );
+        if (!resolvedTarget.ok) {
+          return discoveryError(resolvedTarget.error);
+        }
         const immutableBinding: RemoteMcpExtensionInvokeBinding = {
           ...(lock.entry.binding?.catalogGeneration !== undefined
             ? { catalogGeneration: lock.entry.binding.catalogGeneration }
@@ -746,7 +839,11 @@ export function registerMcpToolDiscovery(
           isCurrent: () => isLockedInvocationCurrent(lock),
         };
         const resp = await options.remoteExtensions!.invoke(
-          { toolName: desc.name, arguments: argRecord },
+          {
+            toolName: desc.name,
+            arguments: argRecord,
+            ...(resolvedTarget.targetServerId ? { targetServerId: resolvedTarget.targetServerId } : {}),
+          },
           immutableBinding,
         );
         return {
