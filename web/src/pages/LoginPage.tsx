@@ -111,6 +111,8 @@ interface Props {
   quickSwitchError?: string | null;
   /** Called right before reloading or redirecting for a web add-account completion. */
   onBeforeWebComplete?: () => void;
+  /** Reports whether the user is actively interacting with auth flows (non-buttons mode, loading, passkey prompt, etc.). */
+  onInteractiveStateChange?: (busy: boolean) => void;
 }
 
 type LoginMode = LoginAuthMode;
@@ -185,6 +187,7 @@ export function LoginPage({
   onQuickSwitchAccount,
   quickSwitchError = null,
   onBeforeWebComplete,
+  onInteractiveStateChange,
 }: Props) {
   const { t, i18n } = useTranslation();
   const tRef = useRef(t);
@@ -195,6 +198,8 @@ export function LoginPage({
   completionModeRef.current = completionMode;
   const onBeforeWebCompleteRef = useRef(onBeforeWebComplete);
   onBeforeWebCompleteRef.current = onBeforeWebComplete;
+  const onInteractiveStateChangeRef = useRef(onInteractiveStateChange);
+  onInteractiveStateChangeRef.current = onInteractiveStateChange;
   const onCommitNativeLoginRef = useRef(onCommitNativeLogin);
   onCommitNativeLoginRef.current = onCommitNativeLogin;
   const onLoginSuccessRef = useRef(onLoginSuccess);
@@ -329,6 +334,15 @@ export function LoginPage({
   );
   const [passkeySlowNotice, setPasskeySlowNotice] = useState<string | null>(null);
   const [passkeyPromptPending, setPasskeyPromptPending] = useState(false);
+  const loginInteractiveBusy = Boolean(
+    mode !== 'buttons' || loading || passkeyPromptPending || emailSending || qrConfirming,
+  );
+  useEffect(() => {
+    onInteractiveStateChangeRef.current?.(loginInteractiveBusy);
+  }, [loginInteractiveBusy]);
+  useEffect(() => () => {
+    onInteractiveStateChangeRef.current?.(false);
+  }, []);
   const passkeySlowTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const passkeySlowTimerOwnerRef = useRef<object | null>(null);
   const pendingPasskeyRef = useRef<{ attempt: LoginAuthAttempt & { cancel: () => void } } | null>(null);

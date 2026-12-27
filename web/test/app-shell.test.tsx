@@ -29564,6 +29564,8 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       OTA_UPDATE_READY_EVENT: 'imcodes:ota-update-ready',
       initUpdateManager: vi.fn(async () => undefined),
       checkForUpdate: vi.fn(async () => undefined),
+      checkForOtaUpdate: vi.fn(async () => undefined),
+      setPreLoginAutoApplyOtaPredicate: vi.fn(),
       applyPendingOtaUpdate: applyPendingOtaUpdateMock,
       getPendingOtaUpdateReady: vi.fn(() => null),
     }));
@@ -31757,6 +31759,57 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       Object.defineProperty(navigator, 'userAgent', { configurable: true, value: prevUa });
       Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: prevInnerWidth });
       view.unmount();
+    }
+  }, 20_000);
+
+  it('triggers checkForOtaUpdate() after selecting a server and renders OTA ready banner on native LoginPage (!auth)', async () => {
+    nativeState.value = true;
+    localStorage.clear();
+    getServerUrlMock.mockResolvedValue(null);
+    getAuthKeyMock.mockResolvedValue(null);
+
+    const checkForOtaUpdateMock = vi.fn(async () => undefined);
+    const setPredicateMock = vi.fn();
+    vi.doMock('../src/update-manager.js', () => ({
+      OTA_UPDATE_READY_EVENT: 'imcodes:ota-update-ready',
+      initUpdateManager: vi.fn(async () => undefined),
+      checkForUpdate: vi.fn(async () => undefined),
+      checkForOtaUpdate: checkForOtaUpdateMock,
+      setPreLoginAutoApplyOtaPredicate: setPredicateMock,
+      applyPendingOtaUpdate: vi.fn(async () => false),
+      getPendingOtaUpdateReady: vi.fn(() => null),
+    }));
+
+    let view: ReturnType<typeof render> | null = null;
+    try {
+      const { App } = await importApp();
+      view = render(<App />);
+
+      // Initially on ServerSetupPage (no server URL)
+      const setupBtn = await screen.findByText('server-setup-page');
+      fireEvent.click(setupBtn);
+
+      // Transitions to LoginPage (!auth) and triggers checkForOtaUpdate() after connect settles
+      await waitFor(() => expect(checkForOtaUpdateMock).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(setPredicateMock).toHaveBeenCalled());
+      expect(screen.getByText('login-page')).toBeTruthy();
+
+      // OTA_UPDATE_READY_EVENT renders the update banner right on LoginPage
+      await act(async () => {
+        window.dispatchEvent(new CustomEvent('imcodes:ota-update-ready', {
+          detail: { version: 33, origin: 'https://new-server.example' },
+        }));
+      });
+      expect(await screen.findByText('pc_app_update.restart_and_update')).toBeTruthy();
+
+      // Null invalidation removes the banner cleanly
+      await act(async () => {
+        window.dispatchEvent(new CustomEvent('imcodes:ota-update-ready', { detail: null }));
+      });
+      await waitFor(() => expect(screen.queryByText('pc_app_update.restart_and_update')).toBeNull());
+    } finally {
+      view?.unmount();
+      vi.doUnmock('../src/update-manager.js');
     }
   }, 20_000);
 });

@@ -2136,10 +2136,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const syncCurrentUserMeRef = useRef<((mode: 'mount' | 'recovery' | 'ws_connected') => (() => void) | undefined) | null>(null);
   const activeAuthAttemptSettlementsRef = useRef(new Set<Promise<void>>());
   const authCredentialCleanupCountRef = useRef(0);
+  const loginPageBusyRef = useRef(false);
   const [authCredentialCleanupPending, setAuthCredentialCleanupPending] = useState(false);
+  const authCredentialCleanupPendingRef = useRef(false);
+  authCredentialCleanupPendingRef.current = authCredentialCleanupPending;
   const AUTH_CREDENTIAL_CLEANUP_FAILSAFE_MS = 8_000;
   const holdAuthCredentialCleanupGate = useCallback(() => {
     authCredentialCleanupCountRef.current += 1;
+    authCredentialCleanupPendingRef.current = true;
     setAuthCredentialCleanupPending(true);
     let released = false;
     let failsafeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -2154,8 +2158,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         0,
         authCredentialCleanupCountRef.current - 1,
       );
-      if (authCredentialCleanupCountRef.current === 0 && appMountedRef.current) {
-        setAuthCredentialCleanupPending(false);
+      if (authCredentialCleanupCountRef.current === 0) {
+        authCredentialCleanupPendingRef.current = false;
+        if (appMountedRef.current) {
+          setAuthCredentialCleanupPending(false);
+        }
       }
     };
     failsafeTimer = setTimeout(() => {
@@ -2675,6 +2682,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     } finally {
       attempt.finish();
       releaseCleanupGate();
+      if (isNative() && nativeServerUrlRef.current === url && appMountedRef.current) {
+        import('./update-manager.js').then(({ checkForOtaUpdate }) => checkForOtaUpdate()).catch(() => {});
+      }
     }
   });
 
@@ -4171,8 +4181,30 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     // Set status bar to match app background
     syncNativeStatusBar(resolveAppTheme(readAppThemeMode(), getSystemPrefersLight()));
     // Start OTA update manager (checks for web bundle updates in background)
-    import('./update-manager.js').then(async ({ initUpdateManager, getPendingOtaUpdateReady }) => {
+    let clearPreLoginPredicate: (() => void) | null = null;
+    import('./update-manager.js').then(async ({ initUpdateManager, getPendingOtaUpdateReady, setPreLoginAutoApplyOtaPredicate }) => {
+      if (cancelled) return;
+      const isTextInputFocused = (): boolean => {
+        if (typeof document === 'undefined') return false;
+        const el = document.activeElement as HTMLElement | null;
+        if (!el) return false;
+        return el.tagName === 'INPUT'
+          || el.tagName === 'TEXTAREA'
+          || el.tagName === 'SELECT'
+          || el.isContentEditable;
+      };
+      setPreLoginAutoApplyOtaPredicate(() => (
+        isNative()
+        && !authRef.current
+        && Boolean(nativeServerUrlRef.current)
+        && !authCredentialCleanupPendingRef.current
+        && !loginPageBusyRef.current
+        && activeAuthAttemptSettlementsRef.current.size === 0
+        && !isTextInputFocused()
+      ));
+      clearPreLoginPredicate = () => setPreLoginAutoApplyOtaPredicate(null);
       await initUpdateManager();
+      if (cancelled) return;
       const ready = getPendingOtaUpdateReady();
       if (typeof window !== 'undefined') {
         window.dispatchEvent(new CustomEvent<OtaUpdateReadyDetail | null>(OTA_UPDATE_READY_EVENT, { detail: ready }));
@@ -4339,6 +4371,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     })();
     return () => {
       cancelled = true;
+      clearPreLoginPredicate?.();
       clearStartupFailsafe();
       releaseNativeStartupRequests();
     };
@@ -20967,19 +21000,126 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     );
   }
 
+  const renderAppUpdateOverlay = () => (
+    <>
+      {appUpdateNotice?.required && !appUpdateNotice.blocking && !appUpdateNotice.dismissed && (
+        <div
+          role="status"
+          aria-live="polite"
+          style={{
+            position: 'fixed',
+            right: 16,
+            bottom: 16,
+            zIndex: 10050,
+            width: 'min(360px, calc(var(--imcodes-ui-vw, 100vw) - 32px))',
+            background: 'var(--light-bg-elevated, #14181f)',
+            border: '1px solid var(--light-border, rgba(255, 255, 255, 0.16))',
+            borderRadius: 10,
+            boxShadow: 'var(--light-shadow-lg, 0 18px 42px rgba(0,0,0,0.55))',
+            padding: 14,
+            color: 'var(--light-text, #e2e8f0)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 10,
+          }}
+        >
+          <div style={{ fontSize: 13, fontWeight: 700 }}>{trans('appUpdate.banner_title', { defaultValue: 'IM.codes has been updated' })}</div>
+          <div style={{ fontSize: 12, color: 'var(--light-text-muted, #94a3b8)', lineHeight: 1.45 }}>
+            {trans('appUpdate.banner_body', { defaultValue: 'Refresh to use the latest version. Your sessions will stay available.' })}
+          </div>
+          <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
+            <button class="btn btn-secondary" style={{ fontSize: 12, padding: '4px 10px' }} onClick={() => setAppUpdateNotice((prev) => prev ? { ...prev, dismissed: true } : prev)}>
+              {trans('appUpdate.later', { defaultValue: 'Later' })}
+            </button>
+            <button class="btn btn-primary" style={{ fontSize: 12, padding: '4px 10px' }} onClick={() => { void reloadForAppUpdate(); }}>
+              {appUpdateNotice.otaReady
+                ? trans('pc_app_update.restart_and_update', { defaultValue: 'Restart & Update' })
+                : trans('appUpdate.refresh', { defaultValue: 'Refresh' })}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {appUpdateNotice?.required && appUpdateNotice.blocking && (
+        <div
+          role="alertdialog"
+          aria-modal="true"
+          style={{
+            position: 'fixed',
+            inset: 0,
+            width: 'var(--imcodes-ui-vw, 100%)',
+            height: 'var(--vvh, var(--imcodes-ui-dvh))',
+            boxSizing: 'border-box',
+            zIndex: 10060,
+            background: 'rgba(4, 6, 10, 0.72)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: 20,
+          }}
+        >
+          <div
+            style={{
+              width: 'min(460px, 100%)',
+              background: 'var(--light-bg-elevated, #14181f)',
+              border: '1px solid var(--light-border, rgba(255, 255, 255, 0.16))',
+              borderRadius: 12,
+              boxShadow: 'var(--light-shadow-lg, 0 24px 60px rgba(0,0,0,0.55))',
+              padding: 20,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 14,
+              color: 'var(--light-text, #e2e8f0)',
+            }}
+          >
+            <div style={{ fontSize: 16, fontWeight: 800 }}>
+              {appUpdateNotice.reason === 'chunk_load_failed'
+                ? trans('appUpdate.chunk_title', { defaultValue: 'Refresh required' })
+                : trans('appUpdate.blocking_title', { defaultValue: 'Refresh before continuing' })}
+            </div>
+            <div style={{ fontSize: 13, color: 'var(--light-text-secondary, #cbd5e1)', lineHeight: 1.55 }}>
+              {appUpdateNotice.reason === 'chunk_load_failed'
+                ? trans('appUpdate.chunk_body', { defaultValue: 'This page is running an older frontend and could not load a required app file. Refresh to recover cleanly.' })
+                : trans('appUpdate.blocking_body', {
+                  defaultValue: '{{feature}} needs the latest frontend after the server update. Refresh to continue without the panel getting stuck.',
+                  feature: appUpdateNotice.featureLabel ?? trans('common.this_feature', { defaultValue: 'This feature' }),
+                })}
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10 }}>
+              {appUpdateNotice.reason !== 'chunk_load_failed' && (
+                <button class="btn btn-secondary" onClick={() => setAppUpdateNotice((prev) => prev ? { ...prev, blocking: false, dismissed: true } : prev)}>
+                  {trans('common.cancel', { defaultValue: 'Cancel' })}
+                </button>
+              )}
+              <button class="btn btn-primary" onClick={() => { void reloadForAppUpdate(); }}>
+                {appUpdateNotice.otaReady
+                  ? trans('pc_app_update.restart_and_update', { defaultValue: 'Restart & Update' })
+                  : trans('appUpdate.refresh_continue', { defaultValue: 'Refresh and continue' })}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </>
+  );
+
   if (!auth) {
     return (
-      <LoginPage
-        serverUrl={nativeServerUrl}
-        beginAuthAttempt={beginAuthAttempt}
-        sessionNotStuck={sessionNotStuck}
-        onLoginSuccess={handleAppLoginSuccess}
-        onCommitNativeLogin={handleCommitNativeLogin}
-        onChangeServer={isNative() ? handleChangeServer : undefined}
-        savedAccounts={savedAccounts}
-        onQuickSwitchAccount={handleSwitchAccount}
-        quickSwitchError={accountSwitchError}
-      />
+      <>
+        <LoginPage
+          serverUrl={nativeServerUrl}
+          beginAuthAttempt={beginAuthAttempt}
+          sessionNotStuck={sessionNotStuck}
+          onLoginSuccess={handleAppLoginSuccess}
+          onCommitNativeLogin={handleCommitNativeLogin}
+          onChangeServer={isNative() ? handleChangeServer : undefined}
+          savedAccounts={savedAccounts}
+          onQuickSwitchAccount={handleSwitchAccount}
+          quickSwitchError={accountSwitchError}
+          onInteractiveStateChange={(busy) => { loginPageBusyRef.current = busy; }}
+        />
+        {renderAppUpdateOverlay()}
+      </>
     );
   }
 
@@ -29629,104 +29769,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         />
       )}
 
-      {appUpdateNotice?.required && !appUpdateNotice.blocking && !appUpdateNotice.dismissed && (
-        <div
-          role="status"
-          aria-live="polite"
-          style={{
-            position: 'fixed',
-            right: 16,
-            bottom: 16,
-            zIndex: 10050,
-            width: 'min(360px, calc(var(--imcodes-ui-vw, 100vw) - 32px))',
-            background: 'var(--light-bg-elevated, #14181f)',
-            border: '1px solid var(--light-border, rgba(255, 255, 255, 0.16))',
-            borderRadius: 10,
-            boxShadow: 'var(--light-shadow-lg, 0 18px 42px rgba(0,0,0,0.55))',
-            padding: 14,
-            color: 'var(--light-text, #e2e8f0)',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 10,
-          }}
-        >
-          <div style={{ fontSize: 13, fontWeight: 700 }}>{trans('appUpdate.banner_title', { defaultValue: 'IM.codes has been updated' })}</div>
-          <div style={{ fontSize: 12, color: 'var(--light-text-muted, #94a3b8)', lineHeight: 1.45 }}>
-            {trans('appUpdate.banner_body', { defaultValue: 'Refresh to use the latest version. Your sessions will stay available.' })}
-          </div>
-          <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
-            <button class="btn btn-secondary" style={{ fontSize: 12, padding: '4px 10px' }} onClick={() => setAppUpdateNotice((prev) => prev ? { ...prev, dismissed: true } : prev)}>
-              {trans('appUpdate.later', { defaultValue: 'Later' })}
-            </button>
-            <button class="btn btn-primary" style={{ fontSize: 12, padding: '4px 10px' }} onClick={() => { void reloadForAppUpdate(); }}>
-              {appUpdateNotice.otaReady
-                ? trans('pc_app_update.restart_and_update', { defaultValue: 'Restart & Update' })
-                : trans('appUpdate.refresh', { defaultValue: 'Refresh' })}
-            </button>
-          </div>
-        </div>
-      )}
-
-      {appUpdateNotice?.required && appUpdateNotice.blocking && (
-        <div
-          role="alertdialog"
-          aria-modal="true"
-          style={{
-            position: 'fixed',
-            inset: 0,
-            width: 'var(--imcodes-ui-vw, 100%)',
-            height: 'var(--vvh, var(--imcodes-ui-dvh))',
-            boxSizing: 'border-box',
-            zIndex: 10060,
-            background: 'rgba(4, 6, 10, 0.72)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            padding: 20,
-          }}
-        >
-          <div
-            style={{
-              width: 'min(460px, 100%)',
-              background: 'var(--light-bg-elevated, #14181f)',
-              border: '1px solid var(--light-border, rgba(255, 255, 255, 0.16))',
-              borderRadius: 12,
-              boxShadow: 'var(--light-shadow-lg, 0 24px 60px rgba(0,0,0,0.55))',
-              padding: 20,
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 14,
-              color: 'var(--light-text, #e2e8f0)',
-            }}
-          >
-            <div style={{ fontSize: 16, fontWeight: 800 }}>
-              {appUpdateNotice.reason === 'chunk_load_failed'
-                ? trans('appUpdate.chunk_title', { defaultValue: 'Refresh required' })
-                : trans('appUpdate.blocking_title', { defaultValue: 'Refresh before continuing' })}
-            </div>
-            <div style={{ fontSize: 13, color: 'var(--light-text-secondary, #cbd5e1)', lineHeight: 1.55 }}>
-              {appUpdateNotice.reason === 'chunk_load_failed'
-                ? trans('appUpdate.chunk_body', { defaultValue: 'This page is running an older frontend and could not load a required app file. Refresh to recover cleanly.' })
-                : trans('appUpdate.blocking_body', {
-                  defaultValue: '{{feature}} needs the latest frontend after the server update. Refresh to continue without the panel getting stuck.',
-                  feature: appUpdateNotice.featureLabel ?? trans('common.this_feature', { defaultValue: 'This feature' }),
-                })}
-            </div>
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10 }}>
-              {appUpdateNotice.reason !== 'chunk_load_failed' && (
-                <button class="btn btn-secondary" onClick={() => setAppUpdateNotice((prev) => prev ? { ...prev, blocking: false, dismissed: true } : prev)}>
-                  {trans('common.cancel', { defaultValue: 'Cancel' })}
-                </button>
-              )}
-              <button class="btn btn-primary" onClick={() => { void reloadForAppUpdate(); }}>
-                {appUpdateNotice.otaReady
-                  ? trans('pc_app_update.restart_and_update', { defaultValue: 'Restart & Update' })
-                  : trans('appUpdate.refresh_continue', { defaultValue: 'Refresh and continue' })}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      {renderAppUpdateOverlay()}
 
       <Suspense fallback={null}><DownloadTransferCenter /></Suspense>
 
