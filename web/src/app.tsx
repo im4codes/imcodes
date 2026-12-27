@@ -10496,7 +10496,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const matchedRemembered = Boolean(remembered && scopedNavigableNames.includes(remembered));
     const usedFallback = !incogHit && !(explicitHashSession ? matchedExplicitHash : matchedRemembered);
     const targetRelay = activeAggregateRelayUrlRef.current;
-    const targetAcct = targetRelay ? null : (activeAskAccountUserIdRef.current ?? authRef.current?.userId ?? null);
+    const targetAcct = targetRelay
+      ? null
+      : (!ownedServerIdsRef.current.has(serverId)
+          ? (serversRef.current.find((srv) => srv.id === serverId)?.accountUserId ?? authRef.current?.userId ?? null)
+          : (authRef.current?.userId ?? null));
     const tabPreference = {
       tabOrder: scopeSessionTabOrderForServer(
         rawTabOrderRef.current,
@@ -10850,8 +10854,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       const rememberedTab = fallback ? readServerSession(fallback.serverId) : null;
       const rememberedStillThere = fallback && rememberedTab
         && resolveServerSessionSnapshot(fallback.serverId, rememberedTab, rows) === rememberedTab;
-        const targetRelay = activeAggregateRelayUrlRef.current;
-      const targetAcct = targetRelay ? null : (activeAskAccountUserIdRef.current ?? authRef.current?.userId ?? null);
+      const targetRelay = activeAggregateRelayUrlRef.current;
+      const targetAcct = targetRelay
+        ? null
+        : (fallback && !ownedServerIdsRef.current.has(fallback.serverId)
+            ? (servers.find((srv) => srv.id === fallback.serverId)?.accountUserId ?? authRef.current?.userId ?? null)
+            : (authRef.current?.userId ?? null));
       const tabPreference = {
         tabOrder: scopeSessionTabOrderForServer(
           rawTabOrderRef.current,
@@ -12101,8 +12109,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         rememberedSharedSession
         && mappedSessions.some((session) => session.name === rememberedSharedSession && isNavigableMainSession(session)),
       );
-      const sharedRelay = activeAggregateRelayUrlRef.current;
-      const sharedAcct = sharedRelay ? null : (authRef.current?.userId ?? null);
+      const sharedRelay = null;
+      const sharedAcct = openedScope.accountUserId ?? authRef.current?.userId ?? null;
       const orderedFallbackSharedSession = pickPreferredMainSession(
         mappedSessions,
         scopeSessionTabOrderForServer(

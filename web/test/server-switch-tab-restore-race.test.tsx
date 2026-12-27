@@ -1864,4 +1864,92 @@ describe('Server switch tab restoration race', () => {
       expect(view.queryByTestId('pane-srv-b-deck_b_alpha')?.getAttribute('data-active')).toBe('true');
     });
   }, 15_000);
+
+  it('scopes shared server fallback prefs to entry.accountUserId so primary account A bare pins do not apply to companion account B while B scoped pins do', async () => {
+    history.replaceState(null, '', '/#/srv-a');
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-a', baseUrl: window.location.origin }));
+    localStorage.setItem('rcc_server', 'srv-a');
+    // Freeze legacy bare owner to (srv-a, user-a). Include bare pin/order that would win for account A,
+    // plus a scoped pin for companion account user-b on shared server vm-124-pub.
+    localStorage.setItem('rcc_legacy_session_pref_owner_v1', JSON.stringify({
+      serverId: 'vm-124-pub',
+      accountUserId: 'user-a',
+    }));
+    localStorage.setItem('rcc_sync_tab_pinned', JSON.stringify({
+      v: [
+        'deck_shared_a_pin',
+        buildPaneSessionKey('vm-124-pub', 'deck_shared_b_pin', { accountUserId: 'user-b' }),
+      ],
+      t: 1,
+    }));
+    localStorage.setItem('rcc_sync_tab_order', JSON.stringify({
+      v: ['deck_shared_a_pin', 'deck_shared_alpha', 'deck_shared_b_pin'],
+      t: 1,
+    }));
+    writeCachedServerSessions('srv-a', [
+      { name: 'deck_alpha_brain', project: 'Alpha', role: 'brain', state: 'idle', agentType: 'codex-sdk', runtimeType: 'transport' } as any,
+    ]);
+
+    const companionSharedEntry = {
+      id: 'share-srv-b-acct',
+      grantKind: 'server',
+      serverId: 'vm-124-pub',
+      serverName: 'vm-124-pub',
+      serverStatus: 'online',
+      lastHeartbeatAt: Date.now(),
+      accountUserId: 'user-b',
+      target: { kind: 'server', serverId: 'vm-124-pub' },
+      targetLabel: 'vm-124-pub',
+      role: 'participant',
+      effectiveRole: 'participant',
+      coverage: { kind: 'server', effectiveRole: 'participant', shareIds: ['share-srv-b-acct'] },
+      status: 'active',
+    };
+    discoverSharedEntriesMock.mockResolvedValue([companionSharedEntry]);
+    openSharedEntryMock.mockResolvedValue({
+      server: { id: 'vm-124-pub', name: 'vm-124-pub', status: 'online', lastHeartbeatAt: Date.now() },
+      target: { kind: 'server', serverId: 'vm-124-pub' },
+      coverage: { kind: 'server', effectiveRole: 'participant' },
+      sessions: [
+        { sessionName: 'deck_shared_alpha', title: 'Alpha', state: 'idle', agentType: 'codex-sdk', supervisionMode: null },
+        { sessionName: 'deck_shared_a_pin', title: 'APin', state: 'idle', agentType: 'codex-sdk', supervisionMode: null },
+        { sessionName: 'deck_shared_b_pin', title: 'BPin', state: 'idle', agentType: 'codex-sdk', supervisionMode: null },
+      ],
+      subSessions: [],
+    });
+
+    apiFetchMock.mockImplementation((path: string) => {
+      if (path === '/api/auth/user/me') return Promise.resolve({ id: 'user-a' });
+      if (path.startsWith('/api/watch/sessions')) return Promise.resolve({ sessions: [] });
+      if (path === '/api/server') {
+        return Promise.resolve({
+          servers: [
+            { id: 'srv-a', name: 'Server A', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 1 },
+          ],
+        });
+      }
+      if (path === '/api/server/srv-a/sessions') {
+        return Promise.resolve({ sessions: [restRow('deck_alpha_brain', 'Alpha')] });
+      }
+      return Promise.resolve({});
+    });
+
+    const { App } = await import('../src/app.js');
+    const view = render(<App />);
+
+    const sharedBtn = await waitFor(() => {
+      const btn = Array.from(view.container.querySelectorAll('button')).find((b) =>
+        (b.getAttribute('title') ?? '').includes('vm-124-pub') || (b.textContent ?? '').includes('vm-124-pub'),
+      );
+      expect(btn).toBeTruthy();
+      return btn!;
+    });
+    fireEvent.click(sharedBtn);
+
+    // Must ignore user-a's bare 'deck_shared_a_pin' even though legacy owner serverId is vm-124-pub,
+    // and must honor user-b's scoped 'deck_shared_b_pin' key.
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-vm-124-pub-deck_shared_b_pin')?.getAttribute('data-active')).toBe('true');
+    });
+  }, 15_000);
 });
