@@ -14,6 +14,35 @@ export const PC_APP_RELAY_CHANNELS = Object.freeze({
   cancelFetch: 'imcodes:pc-relay:cancel-fetch',
 } as const);
 
+/**
+ * Local mirror of `shared/relay-bridge-errors.ts` (`apps/pc-app/tsconfig.json`
+ * restricts `rootDir` to `apps/pc-app`). 1:1 parity is enforced by
+ * `apps/pc-app/test/relay-bridge.test.ts`.
+ */
+export const RELAY_BRIDGE_ERRORS = Object.freeze({
+  REQUEST_CANCELED: 'request_canceled',
+  REQUEST_TIMEOUT: 'request_timeout',
+  BODY_TOO_LARGE: 'body_too_large',
+  MISSING_CREDENTIAL: 'missing_credential',
+  MISSING_CREDENTIALS: 'missing_credentials',
+  UNTRUSTED_ORIGIN: 'untrusted_origin',
+  INVALID_ORIGIN: 'invalid_origin',
+  INVALID_PATH: 'invalid_path',
+  INVALID_METHOD: 'invalid_method',
+  INVALID_BODY: 'invalid_body',
+  INVALID_REQUEST_ID: 'invalid_request_id',
+  UNEXPECTED_REDIRECT: 'unexpected_redirect',
+  PASSWORD_CHANGE_REQUIRED: 'password_change_required',
+  INVALID_LOGIN_RESPONSE: 'invalid_login_response',
+  INVALID_API_KEY: 'invalid_api_key',
+  NOT_SIGNED_IN: 'not_signed_in',
+  UNTRUSTED_SENDER: 'untrusted_sender',
+  UPLOAD_FAILED: 'upload_failed',
+  LOGIN_FAILED: 'login_failed',
+  VERIFY_FAILED: 'verify_failed',
+  FETCH_FAILED: 'fetch_failed',
+} as const);
+
 const RELAY_CREDENTIALS_FILE = 'relay-credentials.json';
 const DESKTOP_MULTI_RELAY_KEY_LABEL = 'IM.codes Desktop Multi-Relay';
 const DEFAULT_FETCH_TIMEOUT_MS = 30_000;
@@ -352,12 +381,12 @@ async function readBoundedResponseTextWithAbort(
   signal: AbortSignal,
 ): Promise<string> {
   if (signal.aborted) {
-    throw new Error('request_timeout');
+    throw new Error(RELAY_BRIDGE_ERRORS.REQUEST_TIMEOUT);
   }
   if (response.body && typeof response.body.getReader === 'function') {
     const reader = response.body.getReader();
     const onAbort = () => {
-      void reader.cancel('request_timeout').catch(() => {});
+      void reader.cancel(RELAY_BRIDGE_ERRORS.REQUEST_TIMEOUT).catch(() => {});
     };
     signal.addEventListener('abort', onAbort, { once: true });
     const chunks: Uint8Array[] = [];
@@ -365,12 +394,12 @@ async function readBoundedResponseTextWithAbort(
     try {
       while (true) {
         if (signal.aborted) {
-          await reader.cancel('request_timeout').catch(() => {});
-          throw new Error('request_timeout');
+          await reader.cancel(RELAY_BRIDGE_ERRORS.REQUEST_TIMEOUT).catch(() => {});
+          throw new Error(RELAY_BRIDGE_ERRORS.REQUEST_TIMEOUT);
         }
         const readPromise = reader.read();
         const { done, value } = await new Promise<Awaited<ReturnType<typeof reader.read>>>((resolve, reject) => {
-          const abortReject = () => reject(new Error('request_timeout'));
+          const abortReject = () => reject(new Error(RELAY_BRIDGE_ERRORS.REQUEST_TIMEOUT));
           if (signal.aborted) {
             abortReject();
             return;
@@ -404,7 +433,7 @@ async function readBoundedResponseTextWithAbort(
   }
   const textPromise = response.text();
   const text = await new Promise<string>((resolve, reject) => {
-    const onAbort = () => reject(new Error('request_timeout'));
+    const onAbort = () => reject(new Error(RELAY_BRIDGE_ERRORS.REQUEST_TIMEOUT));
     if (signal.aborted) {
       onAbort();
       return;
@@ -455,8 +484,12 @@ async function fetchAndReadBoundedText(
   },
 ): Promise<{ response: Response; bodyText: string }> {
   const controller = options?.externalController ?? new AbortController();
-  const abortErrorMessage = () => (controller.signal.reason === 'request_canceled' ? 'request_canceled' : 'request_timeout');
-  const timer = setTimeout(() => controller.abort('request_timeout'), timeoutMs);
+  const abortErrorMessage = () => (
+    controller.signal.reason === RELAY_BRIDGE_ERRORS.REQUEST_CANCELED
+      ? RELAY_BRIDGE_ERRORS.REQUEST_CANCELED
+      : RELAY_BRIDGE_ERRORS.REQUEST_TIMEOUT
+  );
+  const timer = setTimeout(() => controller.abort(RELAY_BRIDGE_ERRORS.REQUEST_TIMEOUT), timeoutMs);
   if (typeof timer.unref === 'function') timer.unref();
   try {
     const fetchPromise = fetcher(url, { ...init, redirect: 'manual', signal: controller.signal });
@@ -507,16 +540,16 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
 
   const requireTrustedOrigin = (rawOrigin: unknown): { ok: true; origin: string } | { ok: false; error: string } => {
     if (typeof rawOrigin !== 'string' || !rawOrigin.trim()) {
-      return { ok: false, error: 'invalid_origin' };
+      return { ok: false, error: RELAY_BRIDGE_ERRORS.INVALID_ORIGIN };
     }
     let origin: string;
     try {
       origin = normalizeServerOrigin(rawOrigin);
     } catch {
-      return { ok: false, error: 'invalid_origin' };
+      return { ok: false, error: RELAY_BRIDGE_ERRORS.INVALID_ORIGIN };
     }
     if (!deps.store.trustedOrigins().has(origin)) {
-      return { ok: false, error: 'untrusted_origin' };
+      return { ok: false, error: RELAY_BRIDGE_ERRORS.UNTRUSTED_ORIGIN };
     }
     return { ok: true, origin };
   };
@@ -630,7 +663,7 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
         { skipBodyOnRedirect: true, skipBodyOnAuthError: true },
       );
       if (meRes.status === 401 || meRes.status === 403 || (meRes.status >= 300 && meRes.status < 400)) {
-        return { ok: false, error: 'not_signed_in' };
+        return { ok: false, error: RELAY_BRIDGE_ERRORS.NOT_SIGNED_IN };
       }
       if (!meRes.ok) {
         return { ok: false, error: `http_${meRes.status}` };
@@ -638,7 +671,7 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
       const meJson = JSON.parse(meText) as unknown;
       const profile = parseUserProfile(meJson);
       if (!profile.userId) {
-        return { ok: false, error: 'not_signed_in' };
+        return { ok: false, error: RELAY_BRIDGE_ERRORS.NOT_SIGNED_IN };
       }
 
       const csrfToken = await deps.getSessionCsrfCookie?.(origin).catch(() => null);
@@ -660,7 +693,7 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
         { skipBodyOnRedirect: true, skipBodyOnAuthError: true },
       );
       if (keyRes.status === 401 || keyRes.status === 403) {
-        return { ok: false, error: 'not_signed_in' };
+        return { ok: false, error: RELAY_BRIDGE_ERRORS.NOT_SIGNED_IN };
       }
       if (!keyRes.ok) {
         return { ok: false, error: `http_${keyRes.status}` };
@@ -690,7 +723,7 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
     const username = typeof input?.username === 'string' ? input.username.trim() : '';
     const password = typeof input?.password === 'string' ? input.password : '';
     if (!username || !password) {
-      return { ok: false, error: 'missing_credentials' };
+      return { ok: false, error: RELAY_BRIDGE_ERRORS.MISSING_CREDENTIALS };
     }
     if (!deps.safeStorage || !deps.safeStorage.isEncryptionAvailable()) {
       return { ok: false, error: 'safe_storage_unavailable' };
@@ -708,7 +741,7 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
         { skipBodyOnRedirect: true },
       );
       if (loginRes.status >= 300 && loginRes.status < 400) {
-        return { ok: false, error: 'unexpected_redirect' };
+        return { ok: false, error: RELAY_BRIDGE_ERRORS.UNEXPECTED_REDIRECT };
       }
       if (!loginRes.ok) {
         let code = `http_${loginRes.status}`;
@@ -725,12 +758,12 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
         passwordMustChange?: unknown;
       };
       if (loginJson.passwordMustChange === true) {
-        return { ok: false, error: 'password_change_required' };
+        return { ok: false, error: RELAY_BRIDGE_ERRORS.PASSWORD_CHANGE_REQUIRED };
       }
       const apiKey = typeof loginJson.apiKey === 'string' ? loginJson.apiKey.trim() : '';
       const keyId = typeof loginJson.keyId === 'string' ? loginJson.keyId.trim() : undefined;
       if (!apiKey) {
-        return { ok: false, error: 'invalid_login_response' };
+        return { ok: false, error: RELAY_BRIDGE_ERRORS.INVALID_LOGIN_RESPONSE };
       }
 
       let profile: { userId?: string; username?: string; displayName?: string } = {
@@ -763,7 +796,7 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
       if (!saved.ok) return saved;
       return { ok: true, origin, ...profile };
     } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : 'login_failed' };
+      return { ok: false, error: err instanceof Error ? err.message : RELAY_BRIDGE_ERRORS.LOGIN_FAILED };
     }
   };
 
@@ -773,7 +806,7 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
     const { origin } = checked;
     const apiKey = typeof input?.apiKey === 'string' ? input.apiKey.trim() : '';
     if (!apiKey) {
-      return { ok: false, error: 'invalid_api_key' };
+      return { ok: false, error: RELAY_BRIDGE_ERRORS.INVALID_API_KEY };
     }
     if (!deps.safeStorage || !deps.safeStorage.isEncryptionAvailable()) {
       return { ok: false, error: 'safe_storage_unavailable' };
@@ -793,23 +826,23 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
         { skipBodyOnRedirect: true, skipBodyOnAuthError: true },
       );
       if (meRes.status >= 300 && meRes.status < 400) {
-        return { ok: false, error: 'unexpected_redirect' };
+        return { ok: false, error: RELAY_BRIDGE_ERRORS.UNEXPECTED_REDIRECT };
       }
       if (meRes.status === 401 || meRes.status === 403) {
-        return { ok: false, error: 'invalid_api_key' };
+        return { ok: false, error: RELAY_BRIDGE_ERRORS.INVALID_API_KEY };
       }
       if (!meRes.ok) {
         return { ok: false, error: `http_${meRes.status}` };
       }
       const profile = parseUserProfile(JSON.parse(meText));
       if (!profile.userId) {
-        return { ok: false, error: 'invalid_api_key' };
+        return { ok: false, error: RELAY_BRIDGE_ERRORS.INVALID_API_KEY };
       }
       const saved = saveCredentialRecord(origin, { apiKey, ...profile });
       if (!saved.ok) return saved;
       return { ok: true, origin, ...profile };
     } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : 'verify_failed' };
+      return { ok: false, error: err instanceof Error ? err.message : RELAY_BRIDGE_ERRORS.VERIFY_FAILED };
     }
   };
 
@@ -862,22 +895,22 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
     const { origin } = checked;
     const safePath = validateRelayApiPath(origin, input?.path);
     if (!safePath) {
-      return { ok: false, error: 'invalid_path' };
+      return { ok: false, error: RELAY_BRIDGE_ERRORS.INVALID_PATH };
     }
     const method = normalizeMethod(input?.method);
     if (!method) {
-      return { ok: false, error: 'invalid_method' };
+      return { ok: false, error: RELAY_BRIDGE_ERRORS.INVALID_METHOD };
     }
     const cred = state.credentials[origin];
     if (!cred) {
-      return { ok: false, error: 'missing_credential' };
+      return { ok: false, error: RELAY_BRIDGE_ERRORS.MISSING_CREDENTIAL };
     }
     const dec = decryptApiKey(cred.apiKeyEncrypted);
     if (!dec.ok) return dec;
 
     const canHaveBody = method !== 'GET' && method !== 'HEAD';
     if (canHaveBody && input?.body !== undefined && input?.bodyBytes !== undefined) {
-      return { ok: false, error: 'invalid_body' };
+      return { ok: false, error: RELAY_BRIDGE_ERRORS.INVALID_BODY };
     }
     let body: RequestInit['body'];
     if (canHaveBody && input?.bodyBytes !== undefined) {
@@ -885,15 +918,15 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
       const isUint8 = rawBytes instanceof Uint8Array
         || Object.prototype.toString.call(rawBytes) === '[object Uint8Array]';
       if (!isUint8) {
-        return { ok: false, error: 'invalid_body' };
+        return { ok: false, error: RELAY_BRIDGE_ERRORS.INVALID_BODY };
       }
       if (rawBytes.byteLength > MAX_UPLOAD_BODY_BYTES) {
-        return { ok: false, error: 'body_too_large' };
+        return { ok: false, error: RELAY_BRIDGE_ERRORS.BODY_TOO_LARGE };
       }
       body = Uint8Array.from(rawBytes);
     } else if (canHaveBody && input?.body !== undefined) {
       if (typeof input.body !== 'string') {
-        return { ok: false, error: 'invalid_body' };
+        return { ok: false, error: RELAY_BRIDGE_ERRORS.INVALID_BODY };
       }
       body = input.body;
     }
@@ -905,7 +938,7 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
     const inFlightKey = requestId ? `${origin}\0${requestId}` : null;
     if (inFlightKey && externalController) {
       const prev = inFlightFetches.get(inFlightKey);
-      if (prev) prev.controller.abort('request_canceled');
+      if (prev) prev.controller.abort(RELAY_BRIDGE_ERRORS.REQUEST_CANCELED);
       inFlightFetches.set(inFlightKey, { origin, controller: externalController });
     }
 
@@ -931,7 +964,7 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
         },
       );
       if (response.status >= 300 && response.status < 400) {
-        return { ok: false, error: 'unexpected_redirect' };
+        return { ok: false, error: RELAY_BRIDGE_ERRORS.UNEXPECTED_REDIRECT };
       }
       if (response.status === 401 && state.credentials[origin] === cred && !cred.stale) {
         state = {
@@ -951,7 +984,7 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
         headers: extractResponseHeaders(response),
       };
     } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : 'fetch_failed' };
+      return { ok: false, error: err instanceof Error ? err.message : RELAY_BRIDGE_ERRORS.FETCH_FAILED };
     } finally {
       if (inFlightKey && inFlightFetches.get(inFlightKey)?.controller === externalController) {
         inFlightFetches.delete(inFlightKey);
@@ -964,13 +997,13 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
     if (!checked.ok) return checked;
     const requestId = typeof input?.requestId === 'string' ? input.requestId.trim() : '';
     if (!requestId || requestId.length > 128) {
-      return { ok: false, error: 'invalid_request_id' };
+      return { ok: false, error: RELAY_BRIDGE_ERRORS.INVALID_REQUEST_ID };
     }
     const key = `${checked.origin}\0${requestId}`;
     const active = inFlightFetches.get(key);
     if (active && active.origin === checked.origin) {
       inFlightFetches.delete(key);
-      active.controller.abort('request_canceled');
+      active.controller.abort(RELAY_BRIDGE_ERRORS.REQUEST_CANCELED);
     }
     return { ok: true };
   };
@@ -979,7 +1012,7 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
     fn: (args: TArgs) => TRes | Promise<TRes>,
   ) => async (event: PcAppIpcInvokeEventLike, args: unknown): Promise<TRes | { ok: false; error: string }> => {
     if (!deps.isTrustedSender(event)) {
-      return { ok: false, error: 'untrusted_sender' };
+      return { ok: false, error: RELAY_BRIDGE_ERRORS.UNTRUSTED_SENDER };
     }
     return fn(args as TArgs);
   };

@@ -33,6 +33,7 @@ import { ComposerAttachmentBadge } from '../src/components/ComposerAttachmentBad
 import type { PcAppRelaysBridge } from '../src/multi-relay.js';
 import type { WsClient } from '../src/ws-client.js';
 import type { TimelineEvent } from '../src/timeline/types.js';
+import { EXTERNAL_RELAY_BRIDGE_ERRORS } from '@shared/relay-bridge-errors.js';
 
 const PRIMARY_ORIGIN = 'https://relay-a.example';
 const EXTERNAL_ORIGIN = 'https://relay-b.example';
@@ -663,6 +664,38 @@ describe('Multi-relay timeline & attachment isolation (Round 2 P0 closure)', () 
     for (const call of fetchSpy.mock.calls) {
       const reqUrl = typeof call[0] === 'string' ? call[0] : call[0] instanceof URL ? call[0].href : call[0].url;
       expect(reqUrl.startsWith(PRIMARY_ORIGIN)).toBe(false);
+    }
+  });
+
+  it('maps external relay bridge error codes to AbortError and expected ApiError statuses', async () => {
+    const file = new File([new Uint8Array([1, 2, 3])], 'ext.bin', { type: 'application/octet-stream' });
+
+    // Bridge-side request_canceled without local AbortSignal must still throw AbortError.
+    const canceledBridge = makeBridge(async () => ({
+      ok: false as const,
+      error: EXTERNAL_RELAY_BRIDGE_ERRORS.REQUEST_CANCELED,
+    }));
+    (globalThis as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__ = { relays: canceledBridge };
+    await expect(
+      uploadFile(SERVER_ID, file, undefined, undefined, undefined, SESSION_NAME, undefined, {
+        externalRelayOrigin: EXTERNAL_ORIGIN,
+      }),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+
+    // Bridge-side BODY_TOO_LARGE / MISSING_CREDENTIAL / UNTRUSTED_ORIGIN map to 413 / 401 / 403.
+    const cases: Array<{ error: string; status: number }> = [
+      { error: EXTERNAL_RELAY_BRIDGE_ERRORS.BODY_TOO_LARGE, status: 413 },
+      { error: EXTERNAL_RELAY_BRIDGE_ERRORS.MISSING_CREDENTIAL, status: 401 },
+      { error: EXTERNAL_RELAY_BRIDGE_ERRORS.UNTRUSTED_ORIGIN, status: 403 },
+    ];
+    for (const { error, status } of cases) {
+      const errBridge = makeBridge(async () => ({ ok: false as const, error }));
+      (globalThis as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__ = { relays: errBridge };
+      await expect(
+        uploadFile(SERVER_ID, file, undefined, undefined, undefined, SESSION_NAME, undefined, {
+          externalRelayOrigin: EXTERNAL_ORIGIN,
+        }),
+      ).rejects.toMatchObject<Partial<ApiError>>({ status, body: error });
     }
   });
 });

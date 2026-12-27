@@ -40,6 +40,7 @@ import {
 } from './upload-suspend-wait.js';
 import { FILE_RELAY_MODE, R2_RELAY_API, R2_RELAY_PHASE, R2_RELAY_ERROR, type R2RelayProgress, type R2RelayReady } from '@shared/r2-relay.js';
 import { FS_GENERIC_ERROR_CODES } from '@shared/fs-error-codes.js';
+import { EXTERNAL_RELAY_BRIDGE_ERRORS } from '@shared/relay-bridge-errors.js';
 import {
   isServerHttpFileRelayEnabled,
   isServerR2RelayEnabled,
@@ -4642,7 +4643,7 @@ export async function uploadFile(
         const { getActiveAccountId, getSavedAccountCredentials } = await import('./biometric-auth-v3.js');
         const activeUserId = await getActiveAccountId(normalizedExt);
         const creds = activeUserId ? await getSavedAccountCredentials(normalizedExt, activeUserId) : null;
-        if (!creds?.apiKey) throw new ApiError(401, 'missing_credential');
+        if (!creds?.apiKey) throw new ApiError(401, EXTERNAL_RELAY_BRIDGE_ERRORS.MISSING_CREDENTIAL);
         externalBearer = creds.apiKey;
       }
     }
@@ -4965,17 +4966,17 @@ async function sendUploadFileViaPcBridge(options: {
   });
 
   if (!res.ok) {
-    if (res.error === 'request_canceled' || options.signal?.aborted) {
+    if (res.error === EXTERNAL_RELAY_BRIDGE_ERRORS.REQUEST_CANCELED || options.signal?.aborted) {
       throw createUploadAbortError();
     }
-    const status = res.error === 'body_too_large'
+    const status = res.error === EXTERNAL_RELAY_BRIDGE_ERRORS.BODY_TOO_LARGE
       ? 413
-      : res.error === 'missing_credential'
+      : res.error === EXTERNAL_RELAY_BRIDGE_ERRORS.MISSING_CREDENTIAL
         ? 401
-        : res.error === 'untrusted_origin'
+        : res.error === EXTERNAL_RELAY_BRIDGE_ERRORS.UNTRUSTED_ORIGIN
           ? 403
           : 0;
-    throw new ApiError(status, res.error || 'upload_failed');
+    throw new ApiError(status, res.error || EXTERNAL_RELAY_BRIDGE_ERRORS.UPLOAD_FAILED);
   }
   if (res.status < 200 || res.status >= 300) {
     throw parseUploadHttpError(res.status, res.bodyText);
@@ -5010,7 +5011,7 @@ async function sendUploadFileViaPcBridge(options: {
         ? msg.error
         : typeof msg.message === 'string'
           ? msg.message
-          : 'upload_failed';
+          : EXTERNAL_RELAY_BRIDGE_ERRORS.UPLOAD_FAILED;
       streamError = new ApiError(res.status >= 400 ? res.status : 500, message);
     }
   }

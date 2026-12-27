@@ -3,8 +3,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ServerStore } from '../src/servers.js';
+import { EXTERNAL_RELAY_BRIDGE_ERRORS } from '../../../shared/relay-bridge-errors.js';
 import {
   PC_APP_RELAY_CHANNELS,
+  RELAY_BRIDGE_ERRORS,
   appendTrustedRelayOriginsToCsp,
   createPcAppRelayBridge,
   validateRelayApiPath,
@@ -558,6 +560,10 @@ describe('relay-bridge security, encryption, and CSP', () => {
     expect(tooLarge).toEqual({ ok: false, error: 'body_too_large' });
   });
 
+  it('keeps RELAY_BRIDGE_ERRORS in exact 1:1 parity with shared/relay-bridge-errors.ts', () => {
+    expect(RELAY_BRIDGE_ERRORS).toEqual(EXTERNAL_RELAY_BRIDGE_ERRORS);
+  });
+
   it('cancels an in-flight upload by requestId only for the matching trusted origin', async () => {
     store.addServer('https://relay-b.example', 'Relay B');
     store.addServer('https://relay-c.example', 'Relay C');
@@ -597,6 +603,6 @@ describe('relay-bridge security, encryption, and CSP', () => {
     // Matching origin cancels it immediately.
     expect(bridge.cancelFetch({ origin: 'https://relay-b.example', requestId: 'req-upload-1' })).toEqual({ ok: true });
     expect(observedSignal?.aborted).toBe(true);
-    expect(await inflight).toEqual({ ok: false, error: 'request_canceled' });
+    expect(await inflight).toEqual({ ok: false, error: EXTERNAL_RELAY_BRIDGE_ERRORS.REQUEST_CANCELED });
   });
 });

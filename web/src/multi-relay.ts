@@ -23,6 +23,7 @@ export type RelayRequestInit = RequestInit & {
   timeoutMs?: number | false;
 };
 import { getSessionRuntimeType } from '@shared/agent-types.js';
+import { EXTERNAL_RELAY_BRIDGE_ERRORS } from '@shared/relay-bridge-errors.js';
 import {
   clearAllSavedAccounts,
   getActiveAccountId,
@@ -393,7 +394,7 @@ export async function loginExternalRelayWithPassword(
 
   const cleanUsername = username.trim();
   if (!cleanUsername || !password) {
-    return { ok: false, error: 'missing_credentials' };
+    return { ok: false, error: EXTERNAL_RELAY_BRIDGE_ERRORS.MISSING_CREDENTIALS };
   }
 
   try {
@@ -407,7 +408,7 @@ export async function loginExternalRelayWithPassword(
       body: JSON.stringify({ username: cleanUsername, password, native: true }),
     });
     if (loginRes.status >= 300 && loginRes.status < 400) {
-      return { ok: false, error: 'unexpected_redirect' };
+      return { ok: false, error: EXTERNAL_RELAY_BRIDGE_ERRORS.UNEXPECTED_REDIRECT };
     }
     const loginText = await loginRes.text();
     if (!loginRes.ok) {
@@ -425,12 +426,12 @@ export async function loginExternalRelayWithPassword(
       passwordMustChange?: unknown;
     };
     if (loginJson.passwordMustChange === true) {
-      return { ok: false, error: 'password_change_required' };
+      return { ok: false, error: EXTERNAL_RELAY_BRIDGE_ERRORS.PASSWORD_CHANGE_REQUIRED };
     }
     const apiKey = typeof loginJson.apiKey === 'string' ? loginJson.apiKey.trim() : '';
     const keyId = typeof loginJson.keyId === 'string' ? loginJson.keyId.trim() : null;
     if (!apiKey) {
-      return { ok: false, error: 'invalid_login_response' };
+      return { ok: false, error: EXTERNAL_RELAY_BRIDGE_ERRORS.INVALID_LOGIN_RESPONSE };
     }
 
     let profile: { userId?: string; username?: string; displayName?: string } = {
@@ -455,7 +456,7 @@ export async function loginExternalRelayWithPassword(
     }
 
     if (!profile.userId) {
-      return { ok: false, error: 'invalid_login_response' };
+      return { ok: false, error: EXTERNAL_RELAY_BRIDGE_ERRORS.INVALID_LOGIN_RESPONSE };
     }
 
     await addServerToList(normalized);
@@ -470,7 +471,7 @@ export async function loginExternalRelayWithPassword(
     });
     return { ok: true, origin: normalized, ...profile };
   } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : 'login_failed' };
+    return { ok: false, error: err instanceof Error ? err.message : EXTERNAL_RELAY_BRIDGE_ERRORS.LOGIN_FAILED };
   }
 }
 
@@ -492,7 +493,7 @@ export async function saveExternalRelayApiKey(
   }
 
   const trimmedKey = apiKey.trim();
-  if (!trimmedKey) return { ok: false, error: 'invalid_api_key' };
+  if (!trimmedKey) return { ok: false, error: EXTERNAL_RELAY_BRIDGE_ERRORS.INVALID_API_KEY };
 
   try {
     const meRes = await fetch(`${normalized}/api/auth/user/me`, {
@@ -504,17 +505,17 @@ export async function saveExternalRelayApiKey(
       },
     });
     if (meRes.status >= 300 && meRes.status < 400) {
-      return { ok: false, error: 'unexpected_redirect' };
+      return { ok: false, error: EXTERNAL_RELAY_BRIDGE_ERRORS.UNEXPECTED_REDIRECT };
     }
     if (meRes.status === 401 || meRes.status === 403) {
-      return { ok: false, error: 'invalid_api_key' };
+      return { ok: false, error: EXTERNAL_RELAY_BRIDGE_ERRORS.INVALID_API_KEY };
     }
     if (!meRes.ok) {
       return { ok: false, error: `http_${meRes.status}` };
     }
     const profile = parseUserProfilePayload(await meRes.json());
     if (!profile.userId) {
-      return { ok: false, error: 'invalid_api_key' };
+      return { ok: false, error: EXTERNAL_RELAY_BRIDGE_ERRORS.INVALID_API_KEY };
     }
 
     await addServerToList(normalized);
@@ -528,7 +529,7 @@ export async function saveExternalRelayApiKey(
     });
     return { ok: true, origin: normalized, ...profile };
   } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : 'verify_failed' };
+    return { ok: false, error: err instanceof Error ? err.message : EXTERNAL_RELAY_BRIDGE_ERRORS.VERIFY_FAILED };
   }
 }
 
@@ -620,7 +621,7 @@ export async function relayApiFetch<T = unknown>(
   }
   const safePath = validateSafeRelayApiPath(normalized, path);
   if (!safePath) {
-    throw new ApiError(0, 'invalid_path');
+    throw new ApiError(0, EXTERNAL_RELAY_BRIDGE_ERRORS.INVALID_PATH);
   }
 
   const method = (opts.method ?? 'GET').toUpperCase();
@@ -660,7 +661,7 @@ export async function relayApiFetch<T = unknown>(
   const activeUserId = await getActiveAccountId(normalized);
   const creds = activeUserId ? await getSavedAccountCredentials(normalized, activeUserId) : null;
   if (!creds?.apiKey) {
-    throw new ApiError(401, 'missing_credential');
+    throw new ApiError(401, EXTERNAL_RELAY_BRIDGE_ERRORS.MISSING_CREDENTIAL);
   }
 
   const response = await fetch(`${normalized}${safePath}`, {
@@ -675,7 +676,7 @@ export async function relayApiFetch<T = unknown>(
     ...(opts.signal ? { signal: opts.signal } : {}),
   });
   if (response.status >= 300 && response.status < 400) {
-    throw new ApiError(0, 'unexpected_redirect');
+    throw new ApiError(0, EXTERNAL_RELAY_BRIDGE_ERRORS.UNEXPECTED_REDIRECT);
   }
   const bodyText = await response.text();
   if (!response.ok) {
