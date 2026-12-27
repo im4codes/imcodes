@@ -25,6 +25,7 @@ export function CapabilityOperationNotice({ serverId }: Props) {
         onInstall={() => void controller.install()}
         onCancel={() => void controller.cancel()}
         onRetry={() => void controller.refresh()}
+        onDismiss={controller.dismiss}
       />
     </aside>
   );

@@ -35,7 +35,11 @@ import {
   setCapabilityOperationSnapshot,
 } from '../../src/capability-operation-store.js';
 import { CapabilityRequestError } from '../../src/api/capabilities.js';
+import { CapabilityOperationCard } from '../../src/components/CapabilityOperationCard.js';
 import { CapabilityOperationNotice } from '../../src/components/CapabilityOperationNotice.js';
+
+const LAST_OP_PREFIX = 'imcodes_capability_last_operation_v2:';
+const DISMISSED_PREFIX = 'imcodes_capability_dismissed_operations_v1:';
 
 const queued: CapabilityOperation = {
   id: 'op-ai-1',
@@ -133,5 +137,210 @@ describe('CapabilityOperationNotice', () => {
     setCapabilityOperationSnapshot('server-1', { ...queued, state: 'installed', revision: 5, updatedAt: 5 });
     setCapabilityOperationSnapshot('server-1', { ...queued, state: 'cancelled', revision: 4, updatedAt: 6 });
     expect(getCapabilityOperationSnapshot('server-1')).toMatchObject({ state: 'installed', revision: 5 });
+  });
+
+  it.each([
+    { state: 'cancelled' as const, terminal: true },
+    { state: 'installed' as const, terminal: true },
+    { state: 'failed' as const, terminal: true },
+    { state: 'rejected' as unknown as CapabilityOperation['state'], terminal: true },
+    { state: 'expired' as unknown as CapabilityOperation['state'], terminal: true },
+    { state: 'blocked' as unknown as CapabilityOperation['state'], terminal: true },
+  ])('does not auto-pop historical terminal operation ($state) from listCapabilities or localStorage on cold start', async ({ state, terminal }) => {
+    const historical: CapabilityOperation = { ...queued, id: `hist-${state}`, state, revision: 3, terminal };
+    localStorage.setItem(`${LAST_OP_PREFIX}server-1`, historical.id);
+    capabilityApi.list.mockResolvedValue({ items: [], operations: [historical] });
+    capabilityApi.getOperation.mockResolvedValue(historical);
+
+    const { container } = render(<CapabilityOperationNotice serverId="server-1" />);
+    await waitFor(() => expect(capabilityApi.list).toHaveBeenCalledWith('server-1'));
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    expect(screen.queryByText('AI installed helper')).toBeNull();
+    expect(container.querySelector('.capability-global-operation')).toBeNull();
+    expect(localStorage.getItem(`${LAST_OP_PREFIX}server-1`)).toBeNull();
+  });
+
+  it('clears stale terminal savedId from localStorage when listCapabilities is empty', async () => {
+    const historical: CapabilityOperation = { ...queued, id: 'stale-cancelled', state: 'cancelled', revision: 4, terminal: true };
+    localStorage.setItem(`${LAST_OP_PREFIX}server-1`, historical.id);
+    capabilityApi.list.mockResolvedValue({ items: [], operations: [] });
+    capabilityApi.getOperation.mockResolvedValue(historical);
+
+    render(<CapabilityOperationNotice serverId="server-1" />);
+    await waitFor(() => expect(capabilityApi.getOperation).toHaveBeenCalledWith('stale-cancelled', 'server-1'));
+    await act(async () => { await Promise.resolve(); });
+    expect(screen.queryByText('AI installed helper')).toBeNull();
+    expect(localStorage.getItem(`${LAST_OP_PREFIX}server-1`)).toBeNull();
+  });
+
+  it('shows header close and footer close on active->cancelled transition, clears error, and never resurrects across polls or reload', async () => {
+    vi.useFakeTimers();
+    const cancelled: CapabilityOperation = { ...queued, state: 'cancelled', revision: 2, terminal: true };
+    capabilityApi.list.mockResolvedValue({ items: [], operations: [queued] });
+    capabilityApi.cancel.mockResolvedValue(cancelled);
+
+    const view = render(<CapabilityOperationNotice serverId="server-1" />);
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    expect(screen.getByText('AI installed helper')).toBeDefined();
+
+    fireEvent.click(screen.getByRole('button', { name: 'common.cancel' }));
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    expect(screen.getByText('capabilities.state.cancelled')).toBeDefined();
+    expect(localStorage.getItem(`${LAST_OP_PREFIX}server-1`)).toBeNull();
+
+    const closeButtons = screen.getAllByRole('button', { name: 'common.close' });
+    expect(closeButtons).toHaveLength(2); // header × and footer close
+    for (const btn of closeButtons) {
+      expect(btn.getAttribute('type')).toBe('button');
+    }
+
+    // Dismiss via footer close button
+    fireEvent.click(closeButtons[1]!);
+    expect(screen.queryByText('AI installed helper')).toBeNull();
+
+    // Multiple 4s discovery polls returning the cancelled op must NOT resurrect it
+    capabilityApi.list.mockResolvedValue({ items: [], operations: [cancelled] });
+    await act(async () => { await vi.advanceTimersByTimeAsync(4_000); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(4_000); });
+    expect(screen.queryByText('AI installed helper')).toBeNull();
+
+    // Simulated reload (unmount + remount) must NOT resurrect it
+    view.unmount();
+    render(<CapabilityOperationNotice serverId="server-1" />);
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    expect(screen.queryByText('AI installed helper')).toBeNull();
+  });
+
+  it('dismisses terminal 409 conflict card via header ×, clearing the confirmation error alert', async () => {
+    const installed: CapabilityOperation = { ...queued, state: 'installed', revision: 3, terminal: true };
+    capabilityApi.list.mockResolvedValue({ items: [], operations: [queued] });
+    capabilityApi.cancel.mockRejectedValue(new CapabilityRequestError({ status: 409, reason: CAPABILITY_ERROR.CONFLICT }));
+    capabilityApi.getOperation.mockResolvedValue(installed);
+
+    render(<CapabilityOperationNotice serverId="server-1" />);
+    await waitFor(() => expect(screen.getByText('AI installed helper')).toBeDefined());
+    fireEvent.click(screen.getByRole('button', { name: 'common.cancel' }));
+    expect(await screen.findByText('capabilities.state.installed')).toBeDefined();
+    expect(screen.getByText('capabilities.confirmationError')).toBeDefined();
+
+    // Dismiss via header × button
+    const headerClose = document.querySelector('.capability-operation-close') as HTMLButtonElement;
+    expect(headerClose).toBeTruthy();
+    fireEvent.click(headerClose);
+    expect(screen.queryByText('AI installed helper')).toBeNull();
+    expect(screen.queryByText('capabilities.confirmationError')).toBeNull();
+  });
+
+  it('dismisses on Escape inside the card but ignores global window Escape', async () => {
+    capabilityApi.list.mockResolvedValue({ items: [], operations: [queued] });
+    const { container } = render(<CapabilityOperationNotice serverId="server-1" />);
+    await waitFor(() => expect(screen.getByText('AI installed helper')).toBeDefined());
+
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.getByText('AI installed helper')).toBeDefined();
+
+    const card = container.querySelector('.capability-operation-card')!;
+    fireEvent.keyDown(card, { key: 'Escape' });
+    expect(screen.queryByText('AI installed helper')).toBeNull();
+  });
+
+  it('hides dismissed non-terminal operation at the same revision and re-shows when revision advances', async () => {
+    vi.useFakeTimers();
+    capabilityApi.list.mockResolvedValue({ items: [], operations: [queued] });
+    capabilityApi.getOperation.mockResolvedValue(queued);
+
+    render(<CapabilityOperationNotice serverId="server-1" />);
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    expect(screen.getByText('AI installed helper')).toBeDefined();
+
+    fireEvent.click(document.querySelector('.capability-operation-close') as HTMLButtonElement);
+    expect(screen.queryByText('AI installed helper')).toBeNull();
+
+    // Same revision (1) stays hidden after polling
+    await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
+    expect(screen.queryByText('AI installed helper')).toBeNull();
+
+    // Higher revision (2, awaiting_confirmation) automatically re-appears!
+    capabilityApi.getOperation.mockResolvedValue(awaitingConfirmation);
+    await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
+    expect(screen.getByText('AI installed helper')).toBeDefined();
+    expect(screen.getByRole('button', { name: 'capabilities.installConfirm' })).toBeDefined();
+  });
+
+  it('isolates dismissed state and active observations per serverId', async () => {
+    capabilityApi.list.mockImplementation(async (sid: string) => ({
+      items: [],
+      operations: sid === 'server-1'
+        ? [queued]
+        : [queued],
+    }));
+
+    const view = render(<CapabilityOperationNotice serverId="server-1" />);
+    await waitFor(() => expect(screen.getByText('AI installed helper')).toBeDefined());
+    fireEvent.click(document.querySelector('.capability-operation-close') as HTMLButtonElement);
+    expect(screen.queryByText('AI installed helper')).toBeNull();
+
+    // Switching to server-2 must still show server-2's op-ai-1
+    view.rerender(<CapabilityOperationNotice serverId="server-2" />);
+    await waitFor(() => expect(screen.getByText('AI installed helper')).toBeDefined());
+
+    // Switching back to server-1 stays dismissed
+    view.rerender(<CapabilityOperationNotice serverId="server-1" />);
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    expect(screen.queryByText('AI installed helper')).toBeNull();
+
+    // Active observation on server-1 must not cause historical terminal same-id op on server-3 to pop up
+    const cancelled: CapabilityOperation = { ...queued, state: 'cancelled', revision: 2, terminal: true };
+    capabilityApi.list.mockResolvedValue({ items: [], operations: [cancelled] });
+    view.rerender(<CapabilityOperationNotice serverId="server-3" />);
+    await waitFor(() => expect(capabilityApi.list).toHaveBeenCalledWith('server-3'));
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    expect(screen.queryByText('AI installed helper')).toBeNull();
+  });
+
+  it('does not render an empty footer when terminal card has no actions', () => {
+    const cancelled: CapabilityOperation = { ...queued, state: 'cancelled', revision: 2, terminal: true };
+    const { container } = render(<CapabilityOperationCard operation={cancelled} />);
+    expect(container.querySelector('footer.capability-operation-actions')).toBeNull();
+  });
+
+  it('degrades gracefully on corrupted or throwing localStorage and caps dismissed records at 50', async () => {
+    localStorage.setItem(`${DISMISSED_PREFIX}server-1`, '{not-valid-json');
+    capabilityApi.list.mockResolvedValue({ items: [], operations: [queued] });
+    const view = render(<CapabilityOperationNotice serverId="server-1" />);
+    await waitFor(() => expect(screen.getByText('AI installed helper')).toBeDefined());
+    fireEvent.click(document.querySelector('.capability-operation-close') as HTMLButtonElement);
+    expect(screen.queryByText('AI installed helper')).toBeNull();
+    view.unmount();
+
+    // Seed 50 prior dismissed IDs, dismiss one more -> total capped at 50
+    const seed: Record<string, number> = {};
+    for (let i = 1; i <= 50; i++) seed[`old-${i}`] = 1;
+    localStorage.setItem(`${DISMISSED_PREFIX}server-cap`, JSON.stringify(seed));
+    const capOp: CapabilityOperation = { ...queued, id: 'newest-51', revision: 1 };
+    capabilityApi.list.mockResolvedValue({ items: [], operations: [capOp] });
+    const viewCap = render(<CapabilityOperationNotice serverId="server-cap" />);
+    await waitFor(() => expect(screen.getByText('AI installed helper')).toBeDefined());
+    fireEvent.click(document.querySelector('.capability-operation-close') as HTMLButtonElement);
+    const saved = JSON.parse(localStorage.getItem(`${DISMISSED_PREFIX}server-cap`) || '{}') as Record<string, number>;
+    expect(Object.keys(saved)).toHaveLength(50);
+    expect(saved['old-1']).toBeUndefined();
+    expect(saved['newest-51']).toBe(1);
+    viewCap.unmount();
+
+    // Throwing localStorage must not crash
+    const origGet = Storage.prototype.getItem;
+    const origSet = Storage.prototype.setItem;
+    Storage.prototype.getItem = () => { throw new Error('storage disabled'); };
+    Storage.prototype.setItem = () => { throw new Error('quota exceeded'); };
+    try {
+      render(<CapabilityOperationNotice serverId="server-throw" />);
+      await waitFor(() => expect(screen.getByText('AI installed helper')).toBeDefined());
+      fireEvent.click(document.querySelector('.capability-operation-close') as HTMLButtonElement);
+      expect(screen.queryByText('AI installed helper')).toBeNull();
+    } finally {
+      Storage.prototype.getItem = origGet;
+      Storage.prototype.setItem = origSet;
+    }
   });
 });

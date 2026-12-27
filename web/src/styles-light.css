@@ -5913,6 +5913,17 @@ html[data-theme="light"] .cc-preset-env-remove-btn {
   color: #b91c1c;
 }
 
+html[data-theme="light"] .capability-operation-close {
+  background: #f1f5f9;
+  border-color: var(--light-border-strong);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .capability-operation-close:hover {
+  background: #e2e8f0;
+  color: #0f172a;
+}
+
 html[data-theme="light"] .capability-inline-alert,
 html[data-theme="light"] .cc-preset-alert {
   background: #fffbeb;

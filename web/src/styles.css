@@ -26710,7 +26710,8 @@ button.quick-agent-delegation-preset.active {
 .capability-inventory-toolbar select:focus-visible,
 .capability-confirm-dialog select:focus-visible,
 .capability-button:focus-visible,
-.capability-link-button:focus-visible {
+.capability-link-button:focus-visible,
+.capability-operation-close:focus-visible {
   outline: 2px solid #38bdf8;
   outline-offset: 2px;
 }
@@ -26812,6 +26813,42 @@ button.quick-agent-delegation-preset.active {
   justify-content: space-between;
   align-items: flex-start;
   gap: 12px;
+}
+
+.capability-operation-header-title {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow-wrap: anywhere;
+}
+
+.capability-operation-header-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+
+.capability-operation-close {
+  width: 28px;
+  height: 28px;
+  min-width: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 8px;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  background: rgba(15, 23, 42, 0.45);
+  color: #e2e8f0;
+  font-size: 18px;
+  line-height: 1;
+  padding: 0;
+  cursor: pointer;
+}
+
+.capability-operation-close:hover {
+  background: rgba(51, 65, 85, 0.72);
+  border-color: rgba(203, 213, 225, 0.55);
+  color: #ffffff;
 }
 
 .capability-state {
