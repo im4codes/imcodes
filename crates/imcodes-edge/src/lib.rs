@@ -4,6 +4,7 @@ pub mod config;
 pub mod enrollment;
 pub mod exec;
 pub mod extension;
+pub mod external_mcp;
 pub mod file_transfer;
 pub mod hardware_id;
 pub mod install_report;

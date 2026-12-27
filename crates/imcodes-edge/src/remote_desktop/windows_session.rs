@@ -1142,6 +1142,8 @@ mod win32 {
         fn WaitForSingleObject(hHandle: HANDLE, dwMilliseconds: DWORD) -> DWORD;
         fn TerminateProcess(hProcess: HANDLE, uExitCode: u32) -> BOOL;
         fn GetExitCodeProcess(hProcess: HANDLE, lpExitCode: *mut DWORD) -> BOOL;
+        // Matches Win32 CreateFileW ABI; external_mcp.rs passes *const c_void (always null).
+        #[allow(clashing_extern_declarations)]
         fn CreateFileW(
             lpFileName: LPCWSTR,
             dwDesiredAccess: DWORD,

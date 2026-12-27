@@ -9,6 +9,7 @@ use crate::extension::{
     is_valid_extension_capability, CompositeRemoteDesktopBridge, EdgeExtension,
     EdgeExtensionContext, NoopEdgeExtension, RemoteDesktopBridge,
 };
+use crate::external_mcp::{ExternalMcpManager, EXTERNAL_MCP_INVOKE_MSG};
 use crate::file_transfer::{handle_file_message, FileTransferState};
 use crate::kvm::KvmPlugin;
 use crate::local_panel::ServerConnectionWarning;
@@ -363,6 +364,7 @@ pub fn is_privileged_command(msg_type: &str) -> bool {
         || msg_type == "controlled_node.worker_refresh_request"
         || msg_type == crate::remote_desktop::CONTROLLED_NODE_AUTO_UNLOCK_MSG
         || msg_type == COMPUTER_USE_MSG
+        || msg_type == EXTERNAL_MCP_INVOKE_MSG
         || msg_type.starts_with("machine.terminal.")
         || msg_type.starts_with("file.")
         || msg_type.starts_with("remote_desktop.")
@@ -370,6 +372,7 @@ pub fn is_privileged_command(msg_type: &str) -> bool {
         || msg_type.starts_with("kvm.")
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn revoke_authority_for_bad_ack(
     reason: &str,
     session: &mut SessionAuthState,
@@ -380,6 +383,7 @@ async fn revoke_authority_for_bad_ack(
     bridge: &Arc<dyn RemoteDesktopBridge>,
     computer_use: Option<&Arc<ComputerUseManager>>,
     kvm_plugin: Option<&Arc<KvmPlugin>>,
+    external_mcp: Option<&Arc<ExternalMcpManager>>,
 ) -> InboundDecision {
     eprintln!("imcodes-edge: {reason}");
     let _ = auth_tx.send(false);
@@ -387,6 +391,9 @@ async fn revoke_authority_for_bad_ack(
     exec_worker.cancel_all().await;
     if let Some(cu) = computer_use {
         cu.cancel_all().await;
+    }
+    if let Some(ext_mcp) = external_mcp {
+        ext_mcp.cancel_all().await;
     }
     if let Some(tm) = terminal_manager {
         tm.close_all("authority_revoked").await;
@@ -666,6 +673,54 @@ pub(crate) async fn handle_inbound_text_frame_with_managers_and_kvm_and_ext(
     kvm_plugin: Option<&Arc<KvmPlugin>>,
     edge_ext: Option<&Arc<dyn EdgeExtension>>,
 ) -> InboundDecision {
+    handle_inbound_text_frame_with_managers_and_kvm_and_ext_and_mcp(
+        txt,
+        session,
+        auth_tx,
+        auth_rx,
+        cred_shared,
+        cfg,
+        exec_worker,
+        file_state,
+        pf_manager,
+        upgrader,
+        bridge,
+        out_tx,
+        shutdown_tx,
+        is_upgrade_probe,
+        cred_watch_tx,
+        terminal_manager,
+        computer_use,
+        kvm_plugin,
+        edge_ext,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn handle_inbound_text_frame_with_managers_and_kvm_and_ext_and_mcp(
+    txt: &str,
+    session: &mut SessionAuthState,
+    auth_tx: &watch::Sender<bool>,
+    auth_rx: &watch::Receiver<bool>,
+    cred_shared: &Arc<Mutex<ControlledNodeCredential>>,
+    cfg: &EdgeConfig,
+    exec_worker: &MachineExecWorker,
+    file_state: &Arc<FileTransferState>,
+    pf_manager: &Arc<PortForwardManager>,
+    upgrader: &UpgradeCoordinator,
+    bridge: &Arc<dyn RemoteDesktopBridge>,
+    out_tx: &mpsc::UnboundedSender<Value>,
+    shutdown_tx: &watch::Sender<bool>,
+    is_upgrade_probe: bool,
+    cred_watch_tx: Option<&watch::Sender<ControlledNodeCredential>>,
+    terminal_manager: Option<&MachineTerminalManager>,
+    computer_use: Option<&Arc<ComputerUseManager>>,
+    kvm_plugin: Option<&Arc<KvmPlugin>>,
+    edge_ext: Option<&Arc<dyn EdgeExtension>>,
+    external_mcp: Option<&Arc<ExternalMcpManager>>,
+) -> InboundDecision {
     let parsed: Value = match serde_json::from_str(txt) {
         Ok(v) => v,
         Err(_) => return InboundDecision::Continue,
@@ -692,6 +747,7 @@ pub(crate) async fn handle_inbound_text_frame_with_managers_and_kvm_and_ext(
                 bridge,
                 computer_use,
                 kvm_plugin,
+                external_mcp,
             )
             .await;
         }
@@ -711,6 +767,7 @@ pub(crate) async fn handle_inbound_text_frame_with_managers_and_kvm_and_ext(
                 bridge,
                 computer_use,
                 kvm_plugin,
+                external_mcp,
             )
             .await;
         }
@@ -727,6 +784,7 @@ pub(crate) async fn handle_inbound_text_frame_with_managers_and_kvm_and_ext(
                     bridge,
                     computer_use,
                     kvm_plugin,
+                    external_mcp,
                 )
                 .await;
             }
@@ -750,6 +808,7 @@ pub(crate) async fn handle_inbound_text_frame_with_managers_and_kvm_and_ext(
                 bridge,
                 computer_use,
                 kvm_plugin,
+                external_mcp,
             )
             .await;
         }
@@ -824,6 +883,12 @@ pub(crate) async fn handle_inbound_text_frame_with_managers_and_kvm_and_ext(
         } else {
             let fallback = Arc::new(ComputerUseManager::new());
             fallback
+                .dispatch(parsed, out_tx.clone(), auth_rx.clone())
+                .await;
+        }
+    } else if msg_type == EXTERNAL_MCP_INVOKE_MSG {
+        if let Some(ext_mcp) = external_mcp {
+            ext_mcp
                 .dispatch(parsed, out_tx.clone(), auth_rx.clone())
                 .await;
         }
@@ -1438,6 +1503,7 @@ async fn run_connected_ws_loop<S, R, SE, RE>(
     upgrader: &UpgradeCoordinator,
     kvm_plugin: &Arc<KvmPlugin>,
     edge_ext: &Arc<dyn EdgeExtension>,
+    external_mcp: &Arc<ExternalMcpManager>,
     shutdown_rx: &mut watch::Receiver<bool>,
     shutdown_tx: &watch::Sender<bool>,
     cred_watch_tx: Option<&watch::Sender<ControlledNodeCredential>>,
@@ -1717,7 +1783,7 @@ where
                     Some(Ok(Message::Text(txt))) => {
                         last_inbound = Instant::now();
                         let was_auth = session_auth.authenticated;
-                        let decision = handle_inbound_text_frame_with_managers_and_kvm_and_ext(
+                        let decision = handle_inbound_text_frame_with_managers_and_kvm_and_ext_and_mcp(
                             &txt,
                             &mut session_auth,
                             auth_tx,
@@ -1737,6 +1803,7 @@ where
                             Some(computer_use),
                             Some(kvm_plugin),
                             Some(edge_ext),
+                            Some(external_mcp),
                         )
                         .await;
                         if !was_auth && session_auth.authenticated {
@@ -1749,6 +1816,15 @@ where
                                     auth_rx.clone(),
                                 )
                                 .await;
+                            if !crate::service::is_upgrade_probe_process() {
+                                external_mcp
+                                    .on_authenticated(
+                                        out_tx.clone(),
+                                        auth_rx.clone(),
+                                        shutdown_tx.subscribe(),
+                                    )
+                                    .await;
+                            }
                             if let Some(tx) = ws_state_tx {
                                 let _ = tx.send("connected".to_string());
                             }
@@ -1815,6 +1891,7 @@ where
     }
 
     kvm_frame_queue.close();
+    external_mcp.cancel_all().await;
     let _ = writer_shutdown_tx.send(true);
     if tokio::time::timeout(Duration::from_millis(750), &mut writer_handle)
         .await
@@ -1900,6 +1977,7 @@ async fn run_ws_loop_with_heartbeat_and_a11y(
         cu_mgr = cu_mgr.with_linux_a11y_coordination(coord);
     }
     let computer_use = Arc::new(cu_mgr);
+    let external_mcp = Arc::new(ExternalMcpManager::new());
     let terminal_manager = Arc::new(MachineTerminalManager::with_bound_user(
         initial_cred.bound_user.clone(),
     ));
@@ -2208,6 +2286,7 @@ async fn run_ws_loop_with_heartbeat_and_a11y(
                     &upgrader,
                     &kvm_plugin,
                     &edge_ext,
+                    &external_mcp,
                     &mut shutdown_rx,
                     &shutdown_tx,
                     cred_watch_tx.as_ref(),
@@ -5070,6 +5149,9 @@ Connection: close\r\n\r\n"
         let tm_for_task = Arc::clone(&terminal_manager);
         let cu_for_task = Arc::new(ComputerUseManager::new());
         let ext_for_task: Arc<dyn EdgeExtension> = Arc::new(NoopEdgeExtension);
+        let ext_mcp_for_task = Arc::new(ExternalMcpManager::with_dir_override(Some(
+            std::path::PathBuf::new(),
+        )));
         let shutdown_tx_for_task = shutdown_tx.clone();
         let loop_handle = tokio::spawn(async move {
             let mut backoff_ms = INITIAL_BACKOFF_MS;
@@ -5087,6 +5169,7 @@ Connection: close\r\n\r\n"
                 &upgrader,
                 &kvm_for_task,
                 &ext_for_task,
+                &ext_mcp_for_task,
                 &mut shutdown_rx,
                 &shutdown_tx_for_task,
                 None,
@@ -7682,6 +7765,166 @@ Connection: close\r\n\r\n"
             build_advertised_capabilities_with_extension(&NoopRemoteDesktopBridge, noop_ext.as_ref()),
             build_advertised_capabilities(&NoopRemoteDesktopBridge)
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn external_mcp_invoke_is_privileged_dispatches_and_cancels_on_revocation() {
+        assert!(is_privileged_command(EXTERNAL_MCP_INVOKE_MSG));
+        let dir = std::env::temp_dir().join(format!("imcodes_ext_mcp_ws_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = EdgeConfig {
+            credential_path: crate::config::default_credential_path(&dir),
+            state_dir: dir.clone(),
+            binary_path: None,
+            log_level: "info".into(),
+            headless: true,
+        };
+        let cred = ControlledNodeCredential {
+            version: 2,
+            server_id: "srv_ext_mcp".into(),
+            server_url: "https://example.invalid".into(),
+            node_id: Some("1234567890".into()),
+            token: "tok_ext_mcp".into(),
+            install_id: "inst_ext_mcp".into(),
+            abi_profile: ABI_PROFILE_EDGE.into(),
+            node_role: "controlled".into(),
+            ref_name: None,
+            display_name: None,
+            enrolled_at: None,
+            bound_user: None,
+            claim_state: Some("claimed".into()),
+        };
+        let cred_shared = Arc::new(Mutex::new(cred));
+        let exec_worker = MachineExecWorker::new();
+        let file_state = Arc::new(FileTransferState::new(
+            "srv_ext_mcp".into(),
+            "https://example.invalid".into(),
+            cfg.clone(),
+        ));
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let pf_manager = Arc::new(
+            PortForwardManager::new(
+                dir.clone(),
+                out_tx.clone(),
+                Arc::new(AtomicUsize::new(0)),
+                ManagerOptions::default(),
+            )
+            .unwrap(),
+        );
+        let bridge: Arc<dyn RemoteDesktopBridge> = Arc::new(NoopRemoteDesktopBridge);
+        let upgrader = UpgradeCoordinator::new(cfg.clone(), cred_shared.clone(), bridge.clone());
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let (auth_tx, auth_rx) = watch::channel(false);
+        let mut session = SessionAuthState::default();
+        let external_mcp = Arc::new(ExternalMcpManager::with_dir_override(Some(dir.clone())));
+
+        let invoke_frame = json!({
+            "type": EXTERNAL_MCP_INVOKE_MSG,
+            "correlationId": "corr_ws_ext_01",
+            "sourceId": "ws-test-src",
+            "toolName": "ping_tool",
+            "arguments": {},
+        })
+        .to_string();
+
+        // 1. Pre-auth invoke MUST be rejected without emitting any reply
+        let pre = handle_inbound_text_frame_with_managers_and_kvm_and_ext_and_mcp(
+            &invoke_frame,
+            &mut session,
+            &auth_tx,
+            &auth_rx,
+            &cred_shared,
+            &cfg,
+            &exec_worker,
+            &file_state,
+            &pf_manager,
+            &upgrader,
+            &bridge,
+            &out_tx,
+            &shutdown_tx,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&external_mcp),
+        )
+        .await;
+        assert_eq!(pre, InboundDecision::Continue);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(out_rx.try_recv().is_err(), "pre-auth external_mcp.invoke must emit nothing");
+
+        // 2. Authenticated invoke dispatches asynchronously and emits external_mcp.result
+        session.authenticated = true;
+        let _ = auth_tx.send(true);
+        let post = handle_inbound_text_frame_with_managers_and_kvm_and_ext_and_mcp(
+            &invoke_frame,
+            &mut session,
+            &auth_tx,
+            &auth_rx,
+            &cred_shared,
+            &cfg,
+            &exec_worker,
+            &file_state,
+            &pf_manager,
+            &upgrader,
+            &bridge,
+            &out_tx,
+            &shutdown_tx,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&external_mcp),
+        )
+        .await;
+        assert_eq!(post, InboundDecision::Continue);
+        let reply = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply["type"], crate::external_mcp::EXTERNAL_MCP_RESULT_MSG);
+        assert_eq!(reply["correlationId"], "corr_ws_ext_01");
+        assert_eq!(reply["ok"], false);
+        assert_eq!(reply["error"]["code"], "unknown_source");
+
+        // 3. Bad heartbeat_ack revokes authority and cancels external_mcp watcher
+        external_mcp
+            .on_authenticated(out_tx.clone(), auth_rx.clone(), shutdown_tx.subscribe())
+            .await;
+        let rev = handle_inbound_text_frame_with_managers_and_kvm_and_ext_and_mcp(
+            r#"{"type":"heartbeat_ack","abiProfile":"wrong","serverId":"srv_ext_mcp","nodeId":"1234567890"}"#,
+            &mut session,
+            &auth_tx,
+            &auth_rx,
+            &cred_shared,
+            &cfg,
+            &exec_worker,
+            &file_state,
+            &pf_manager,
+            &upgrader,
+            &bridge,
+            &out_tx,
+            &shutdown_tx,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&external_mcp),
+        )
+        .await;
+        assert_eq!(rev, InboundDecision::Reconnect);
+        assert!(!*auth_rx.borrow());
+
+        // Capabilities are completely untouched (no MAX_AUTH_CAPABILITIES slot consumed)
+        assert!(build_advertised_capabilities(&NoopRemoteDesktopBridge).len() <= MAX_AUTH_CAPABILITIES);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
