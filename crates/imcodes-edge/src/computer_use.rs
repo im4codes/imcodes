@@ -38,14 +38,23 @@ pub const UI_TREE_BLOCKLIST_MAX_APP_LENGTH: usize = 80;
 pub const UI_TREE_APP_BLOCKED_ERROR_PREFIX: &str = "ui_tree_app_blocked";
 const WECHAT_UI_TREE_ALIASES: &[&str] = &["wechat", "weixin", "微信", "com.tencent.xinwechat"];
 
+fn strip_ascii_ci_suffix<'a>(raw: &'a str, suffix: &str) -> Option<&'a str> {
+    let start = raw.len().checked_sub(suffix.len())?;
+    let tail = raw.get(start..)?;
+    tail.eq_ignore_ascii_case(suffix).then_some(&raw[..start])
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn strip_app_suffix_ascii_ci(raw: &str) -> &str {
+    strip_ascii_ci_suffix(raw, ".app").unwrap_or(raw)
+}
+
 pub fn normalize_ui_tree_app_identifier(raw: &str) -> String {
-    let lowered = raw.trim().to_lowercase();
-    lowered
-        .strip_suffix(".exe")
-        .or_else(|| lowered.strip_suffix(".app"))
-        .unwrap_or(&lowered)
-        .trim()
-        .to_string()
+    let trimmed = raw.trim();
+    let stripped = strip_ascii_ci_suffix(trimmed, ".exe")
+        .or_else(|| strip_ascii_ci_suffix(trimmed, ".app"))
+        .unwrap_or(trimmed);
+    stripped.trim().to_lowercase()
 }
 
 pub fn default_ui_tree_blocklist() -> Vec<String> {
@@ -161,6 +170,77 @@ fn ui_tree_app_blocked_skip_note(matched: &str) -> String {
         "{}: skipped trailing UI tree scan for \"{matched}\" (blocked by UI tree blocklist).",
         format_ui_tree_app_blocked_error(matched)
     )
+}
+
+fn build_blocked_snapshot_screenshot_args(args: &Map<String, Value>) -> Map<String, Value> {
+    let mut shot_args = args.clone();
+    for key in [
+        "app",
+        "windowTitle",
+        "window_title",
+        "windowId",
+        "window_id",
+        "returnStateAfter",
+        "returnSnapshotAfter",
+        "includeState",
+        "includeImage",
+        "maxNodes",
+        "maxDepth",
+    ] {
+        shot_args.remove(key);
+    }
+    shot_args
+}
+
+async fn capture_blocked_snapshot_screenshot(
+    mgr: Option<&ComputerUseManager>,
+    client: Option<&mut OcuMcpClient>,
+    args: &Map<String, Value>,
+    deadline: Instant,
+    cancel_rx: &mut watch::Receiver<u64>,
+) -> Option<ComputerUseResultPayload> {
+    let safe_shot_args = build_blocked_snapshot_screenshot_args(args);
+    if let Some(m) = mgr {
+        if let Some(shot_payload) = m
+            .try_fast_screenshot(&safe_shot_args, deadline, cancel_rx)
+            .await
+        {
+            if shot_payload.ok {
+                return Some(shot_payload);
+            }
+        }
+    }
+    if let Some(c) = client {
+        if remaining_until(deadline) > Duration::from_millis(100)
+            && !cancel_rx.has_changed().unwrap_or(false)
+        {
+            let forwarded = forwarded_ocu_args("screenshot", &safe_shot_args);
+            let res = tokio::select! {
+                r = c.request(
+                    "tools/call",
+                    json!({ "name": "screenshot", "arguments": forwarded }),
+                    deadline,
+                ) => r,
+                _ = wait_cancel_changed(cancel_rx) => Err("authority_revoked".to_string()),
+            };
+            if let Ok(raw) = res {
+                let mut norm_args = safe_shot_args.clone();
+                norm_args.insert("includeImage".to_string(), json!(true));
+                let mut shot_payload = normalize_ocu_result("screenshot", &norm_args, &raw);
+                if shot_payload.ok {
+                    compress_desktop_images_if_needed(
+                        &mut shot_payload,
+                        &safe_shot_args,
+                        deadline,
+                        cancel_rx,
+                    )
+                    .await;
+                    return Some(shot_payload);
+                }
+            }
+        }
+    }
+    None
 }
 
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
@@ -2687,18 +2767,32 @@ impl ComputerUseManager {
             let _ = win_fast;
             if let Some(target) = req_app.map(str::trim).filter(|s| !s.is_empty()) {
                 let resolved = macos_resolve_app_aliases_live(target);
-                return Ok(match_blocked_ui_tree_app(
+                if let Some(matched) = match_blocked_ui_tree_app(
                     &[
                         Some(target),
                         resolved.unique_display_name.as_deref(),
                         resolved.unique_bundle_id.as_deref(),
                     ],
                     blocklist,
-                ));
+                ) {
+                    return Ok(Some(matched));
+                }
+                let details = query_macos_on_screen_window_details().unwrap_or_default();
+                if let Err(matched) = resolve_macos_ui_tree_target_from_snapshot(
+                    Some(target),
+                    None,
+                    &details,
+                    resolve_macos_bundle_id_for_pid,
+                    blocklist,
+                ) {
+                    return Ok(Some(matched));
+                }
+                return Ok(None);
             }
-            if let Some((_pid, fname, fbid)) = macos_frontmost_application_live() {
+            if let Some((fpid, fname, fbid)) = macos_frontmost_application_live() {
+                let bundle_id = fbid.or_else(|| resolve_macos_bundle_id_for_pid(fpid));
                 return Ok(match_blocked_ui_tree_app(
-                    &[Some(fname.as_str()), fbid.as_deref()],
+                    &[Some(fname.as_str()), bundle_id.as_deref()],
                     blocklist,
                 ));
             }
@@ -2714,45 +2808,53 @@ impl ComputerUseManager {
         }
         #[cfg(all(windows, not(test)))]
         {
-            if req_app.is_none() {
-                if let Some(slot) = win_fast {
-                    let mut payload = Map::new();
-                    payload.insert("action".to_string(), json!("foregroundApp"));
-                    match WindowsFastInputClient::request_with_slot_inner(
-                        slot,
-                        payload,
-                        false,
-                        deadline,
-                        cancel_rx,
-                    )
-                    .await
-                    {
-                        Ok((id, line)) => {
-                            if let Some(Ok(Some(ctx))) =
-                                parse_windows_fast_foreground_response(&line, id)
-                            {
-                                return Ok(match_blocked_ui_tree_app(
-                                    &[ctx.app.as_deref(), ctx.app_id.as_deref()],
-                                    blocklist,
-                                ));
+            if let Some(slot) = win_fast {
+                let mut payload = Map::new();
+                payload.insert("action".to_string(), json!("foregroundApp"));
+                if let Some(target) = req_app.map(str::trim).filter(|s| !s.is_empty()) {
+                    payload.insert("app".to_string(), json!(target));
+                }
+                payload.insert(
+                    "blockedApps".to_string(),
+                    json!(expand_ui_tree_blocklist_for_platform(blocklist)),
+                );
+                match WindowsFastInputClient::request_with_slot_inner(
+                    slot,
+                    payload,
+                    false,
+                    deadline,
+                    cancel_rx,
+                )
+                .await
+                {
+                    Ok((id, line)) => {
+                        match parse_windows_fast_foreground_app_response(&line, id) {
+                            Some(Ok(Some(matched))) => return Ok(Some(matched)),
+                            Some(Ok(None)) => return Ok(None),
+                            Some(Err((err, timed_out))) if timed_out || err == "deadline_exceeded" => {
+                                return Err((err, true));
                             }
+                            Some(Err((err, _))) if err == "authority_revoked" => {
+                                return Err((err, false));
+                            }
+                            _ => {}
                         }
-                        Err(DirectInputOutcome::Fatal {
-                            error,
-                            cancelled,
-                            timed_out,
-                            ..
-                        }) => {
-                            if cancelled || error == "authority_revoked" {
-                                return Err(("authority_revoked".to_string(), false));
-                            }
-                            if timed_out || error == "deadline_exceeded" {
-                                return Err(("deadline_exceeded".to_string(), true));
-                            }
-                        }
-                        Err(DirectInputOutcome::Fallback(_))
-                        | Err(DirectInputOutcome::Completed) => {}
                     }
+                    Err(DirectInputOutcome::Fatal {
+                        error,
+                        cancelled,
+                        timed_out,
+                        ..
+                    }) => {
+                        if cancelled || error == "authority_revoked" {
+                            return Err(("authority_revoked".to_string(), false));
+                        }
+                        if timed_out || error == "deadline_exceeded" {
+                            return Err(("deadline_exceeded".to_string(), true));
+                        }
+                    }
+                    Err(DirectInputOutcome::Fallback(_))
+                    | Err(DirectInputOutcome::Completed) => {}
                 }
             }
             Ok(None)
@@ -3054,11 +3156,31 @@ impl ComputerUseManager {
             #[cfg(target_os = "macos")]
             {
                 let _ = win_fast;
+                // Resolve canonical non-AX target once so both in-process AX and delegated
+                // aidesk-cu-server operate on the exact validated identity (never re-picking foreground).
+                let front_snapshot = if req_app.is_none() {
+                    macos_frontmost_application_live()
+                } else {
+                    None
+                };
+                let details_snapshot = query_macos_on_screen_window_details().unwrap_or_default();
+                let canonical_target = match resolve_macos_ui_tree_target_from_snapshot(
+                    req_app.as_deref(),
+                    front_snapshot,
+                    &details_snapshot,
+                    resolve_macos_bundle_id_for_pid,
+                    ui_tree_blocklist,
+                ) {
+                    Ok(t) => t,
+                    Err(matched) => {
+                        return Err((format_ui_tree_app_blocked_error(&matched), false));
+                    }
+                };
                 // 1. If imcodes-edge itself holds Accessibility trust, run batched AX in-process!
                 if unsafe { macos_cgevent::AXIsProcessTrusted() != 0 } {
                     let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
                     let task_cancel = Arc::clone(&cancel_flag);
-                    let req_app_owned = req_app.clone();
+                    let req_app_owned = canonical_target.clone().or_else(|| req_app.clone());
                     let blocklist_owned = ui_tree_blocklist.to_vec();
                     let mut handle = tokio::task::spawn_blocking(move || {
                         macos_native_ax_tree_blocking(
@@ -3134,7 +3256,9 @@ impl ComputerUseManager {
                         let rem_ms = remaining_until(deadline).as_millis().max(1) as u64;
                         let mut req = Map::new();
                         req.insert("op".to_string(), json!("ax_tree"));
-                        if let Some(ref ra) = req_app {
+                        if let Some(ref ca) = canonical_target {
+                            req.insert("app".to_string(), json!(ca));
+                        } else if let Some(ref ra) = req_app {
                             req.insert("app".to_string(), json!(ra));
                         }
                         req.insert("maxNodes".to_string(), json!(max_nodes));
@@ -4904,13 +5028,45 @@ impl ComputerUseManager {
                 .flatten();
             if let Some(matched) = blocked_trailing {
                 if return_state_after == "snapshot" {
-                    if let Some(shot_payload) =
-                        self.try_fast_screenshot(args, deadline, &mut cancel_rx).await
+                    let mut shot_payload = capture_blocked_snapshot_screenshot(
+                        Some(self),
+                        None,
+                        args,
+                        deadline,
+                        &mut cancel_rx,
+                    )
+                    .await;
+                    if shot_payload.is_none()
+                        && remaining_until(deadline) > Duration::from_millis(100)
+                        && !cancel_rx.has_changed().unwrap_or(false)
                     {
-                        if shot_payload.ok {
-                            payload.content.extend(shot_payload.content);
-                            payload.truncated |= shot_payload.truncated;
+                        if let Ok(mut guard) = self
+                            .prepare_ocu_client_guard(
+                                owner_key,
+                                state_dir,
+                                bound_user.as_deref(),
+                                deadline,
+                                &mut cancel_rx,
+                                has_test_ocu_hook,
+                                allow_headless_linux_test,
+                            )
+                            .await
+                        {
+                            if let Some(client) = guard.as_mut() {
+                                shot_payload = capture_blocked_snapshot_screenshot(
+                                    None,
+                                    Some(client),
+                                    args,
+                                    deadline,
+                                    &mut cancel_rx,
+                                )
+                                .await;
+                            }
                         }
+                    }
+                    if let Some(shot) = shot_payload {
+                        payload.content.extend(shot.content);
+                        payload.truncated |= shot.truncated;
                     }
                 }
                 payload.content.push(json!({
@@ -5061,20 +5217,7 @@ impl ComputerUseManager {
         let mut refreshed_ocu_app: Option<String> = None;
         let mut refreshed_ocu_raw: Option<Value> = None;
         let mut blocked_trailing_note: Option<String> = None;
-        let blocked_action_target = if is_action_tool(tool) {
-            self.check_ui_tree_blocklist_for_target(
-                optional_nonempty_str(&effective_args, "app"),
-                &ui_tree_blocklist,
-                win_fast_slot,
-                deadline,
-                &mut cancel_rx,
-            )
-            .await
-            .ok()
-            .flatten()
-        } else {
-            None
-        };
+        let mut check_cancel_rx = cancel_rx.clone();
         let outcome = tokio::select! {
             res = async {
                 let mut res = client
@@ -5086,10 +5229,23 @@ impl ComputerUseManager {
                     .await?;
                 if is_action_tool(tool) && is_no_app_state_error(&res) {
                     if let Some(app_name) = optional_nonempty_str(&effective_args, "app") {
-                        if blocked_action_target.is_none()
-                            && match_blocked_ui_tree_app(&[Some(app_name)], &ui_tree_blocklist)
-                                .is_none()
+                        let retry_blocked = match self
+                            .check_ui_tree_blocklist_for_target(
+                                Some(app_name),
+                                ui_tree_blocklist,
+                                win_fast_slot,
+                                deadline,
+                                &mut check_cancel_rx,
+                            )
+                            .await
                         {
+                            Ok(m) => m.is_some(),
+                            Err((e, _)) if e == "authority_revoked" || e == "deadline_exceeded" => {
+                                return Err(e);
+                            }
+                            Err(_) => false,
+                        };
+                        if !retry_blocked {
                             let ref_res = client
                                 .request(
                                     "tools/call",
@@ -5129,8 +5285,24 @@ impl ComputerUseManager {
                     && !ocu_response_has_useful_state(&res, return_state_after == "snapshot")
                     && remaining_until(deadline) > Duration::from_millis(100)
                 {
-                    if let Some(ref matched) = blocked_action_target {
-                        blocked_trailing_note = Some(ui_tree_app_blocked_skip_note(matched));
+                    let post_blocked = match self
+                        .check_ui_tree_blocklist_for_target(
+                            optional_nonempty_str(&effective_args, "app"),
+                            ui_tree_blocklist,
+                            win_fast_slot,
+                            deadline,
+                            &mut check_cancel_rx,
+                        )
+                        .await
+                    {
+                        Ok(m) => m,
+                        Err((e, _)) if e == "authority_revoked" || e == "deadline_exceeded" => {
+                            return Err(e);
+                        }
+                        Err(_) => None,
+                    };
+                    if let Some(matched) = post_blocked {
+                        blocked_trailing_note = Some(ui_tree_app_blocked_skip_note(&matched));
                     } else if let Ok(state_res) = fetch_trailing_app_state(
                         client,
                         optional_nonempty_str(&effective_args, "app"),
@@ -5187,13 +5359,17 @@ impl ComputerUseManager {
                 let mut payload = normalize_ocu_result(tool, args, &raw);
                 if let Some(note) = blocked_trailing_note {
                     if payload.ok && return_state_after == "snapshot" {
-                        if let Some(shot_payload) =
-                            self.try_fast_screenshot(args, deadline, &mut cancel_rx).await
+                        if let Some(shot_payload) = capture_blocked_snapshot_screenshot(
+                            Some(self),
+                            guard.as_mut(),
+                            args,
+                            deadline,
+                            &mut cancel_rx,
+                        )
+                        .await
                         {
-                            if shot_payload.ok {
-                                payload.content.extend(shot_payload.content);
-                                payload.truncated |= shot_payload.truncated;
-                            }
+                            payload.content.extend(shot_payload.content);
+                            payload.truncated |= shot_payload.truncated;
                         }
                     }
                     if payload.ok {
@@ -13362,7 +13538,7 @@ fn app_name_matches_owner(owner_name: &str, app: &str) -> bool {
     if owner.eq_ignore_ascii_case(target) {
         return true;
     }
-    if let Some(stripped) = target.strip_suffix(".app").or_else(|| target.strip_suffix(".APP")) {
+    if let Some(stripped) = strip_ascii_ci_suffix(target, ".app") {
         if !stripped.trim().is_empty() && owner.eq_ignore_ascii_case(stripped.trim()) {
             return true;
         }
@@ -14425,9 +14601,68 @@ fn macos_cg_window_selection_is_ambiguous(details: &[MacosWindowDetail], active_
 }
 
 #[cfg(any(target_os = "macos", test))]
+fn resolve_macos_ui_tree_target_from_snapshot(
+    req_app: Option<&str>,
+    front_app: Option<(i64, String, Option<String>)>,
+    details: &[MacosWindowDetail],
+    resolve_bundle_id_for_pid: impl Fn(i64) -> Option<String>,
+    blocklist: &[String],
+) -> Result<Option<String>, String> {
+    if let Some(target) = req_app.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(matched) = match_blocked_ui_tree_app(&[Some(target)], blocklist) {
+            return Err(matched);
+        }
+        let mut resolved_bundle: Option<String> = None;
+        let mut matched_any = false;
+        let mut ambiguous_bundle = false;
+        for d in details {
+            if is_macos_interactive_app_window_layer(d.bounds.layer)
+                && d.bounds.width > 0.0
+                && d.bounds.height > 0.0
+                && d.bounds.pid > 0
+                && app_name_matches_owner(&d.bounds.owner_name, target)
+            {
+                matched_any = true;
+                let bid = resolve_bundle_id_for_pid(d.bounds.pid);
+                if let Some(matched) = match_blocked_ui_tree_app(
+                    &[Some(d.bounds.owner_name.as_str()), bid.as_deref()],
+                    blocklist,
+                ) {
+                    return Err(matched);
+                }
+                if let Some(b) = bid {
+                    match resolved_bundle.as_deref() {
+                        None => resolved_bundle = Some(b),
+                        Some(existing) if existing.eq_ignore_ascii_case(&b) => {}
+                        Some(_) => ambiguous_bundle = true,
+                    }
+                }
+            }
+        }
+        if !ambiguous_bundle && matched_any {
+            if let Some(b) = resolved_bundle {
+                return Ok(Some(b));
+            }
+        }
+        return Ok(Some(target.to_string()));
+    }
+    let Some((fpid, fname, fbid)) = front_app else {
+        return Ok(None);
+    };
+    let bundle_id = fbid.or_else(|| resolve_bundle_id_for_pid(fpid));
+    if let Some(matched) =
+        match_blocked_ui_tree_app(&[Some(fname.as_str()), bundle_id.as_deref()], blocklist)
+    {
+        return Err(matched);
+    }
+    Ok(bundle_id.or(Some(fname)))
+}
+
+#[cfg(any(target_os = "macos", test))]
 async fn resolve_macos_cgwindow_foreground_with_ax_fallback<F>(
     front_app: Option<(i64, String, Option<String>)>,
     details: Vec<MacosWindowDetail>,
+    ui_tree_blocklist: &[String],
     deadline: Instant,
     cancel_rx: &mut watch::Receiver<u64>,
     probe_ax_focus: F,
@@ -14446,7 +14681,12 @@ where
     let Some((active_pid, active_name, active_bundle_id)) = front_app else {
         return Ok(None);
     };
-    if !macos_cg_window_selection_is_ambiguous(&details, active_pid) {
+    let blocked_front = match_blocked_ui_tree_app(
+        &[Some(active_name.as_str()), active_bundle_id.as_deref()],
+        ui_tree_blocklist,
+    )
+    .is_some();
+    if blocked_front || !macos_cg_window_selection_is_ambiguous(&details, active_pid) {
         return Ok(correlate_macos_foreground_from_details(
             Some((active_pid, active_name, active_bundle_id)),
             &details,
@@ -14554,6 +14794,7 @@ fn probe_macos_focused_window_hint_live(
 
 #[cfg(target_os = "macos")]
 async fn probe_macos_cgwindow_foreground_live_async(
+    ui_tree_blocklist: &[String],
     deadline: Instant,
     cancel_rx: &mut watch::Receiver<u64>,
 ) -> Result<Option<ForegroundContext>, (String, bool)> {
@@ -14562,6 +14803,7 @@ async fn probe_macos_cgwindow_foreground_live_async(
     let mut ctx = resolve_macos_cgwindow_foreground_with_ax_fallback(
         front_app,
         details,
+        ui_tree_blocklist,
         deadline,
         cancel_rx,
         |pid, dl, cf| probe_macos_focused_window_hint_live(pid, dl, cf),
@@ -14779,10 +15021,7 @@ fn macos_resolve_app_aliases_live(app_or_bid: &str) -> LiveAppAliasResolution {
                     let sel_name = macos_cgevent::sel_registerName(c"localizedName".as_ptr());
                     let sel_bid = macos_cgevent::sel_registerName(c"bundleIdentifier".as_ptr());
                     let count = msg_usize(apps, sel_count);
-                    let target_stripped = target
-                        .strip_suffix(".app")
-                        .or_else(|| target.strip_suffix(".APP"))
-                        .unwrap_or(target);
+                    let target_stripped = strip_app_suffix_ascii_ci(target);
                     for i in 0..count {
                         let app = msg_at(apps, sel_obj_at, i);
                         if app.is_null() {
@@ -14859,7 +15098,7 @@ impl NativeElementSnapshotStore {
 
     fn normalize_display_name(app: &str) -> String {
         let trimmed = app.trim().to_ascii_lowercase();
-        trimmed.strip_suffix(".app").unwrap_or(&trimmed).to_string()
+        strip_app_suffix_ascii_ci(&trimmed).to_string()
     }
 
     fn looks_like_bundle_id(norm_full: &str) -> bool {
@@ -18634,9 +18873,44 @@ public static class ImcodesWinFastInput {
     return ParseNamedLongField(line, "id");
   }
   static long ParseFastQueryForegroundId(string line) {
-    long id = ParseFastActionId(line, "queryForeground");
-    if (id >= 0) return id;
-    return ParseFastActionId(line, "foregroundApp");
+    return ParseFastActionId(line, "queryForeground");
+  }
+  static string NormalizeAppId(string raw) {
+    if (string.IsNullOrWhiteSpace(raw)) return "";
+    string s = raw.Trim().ToLowerInvariant();
+    if (s.EndsWith(".exe")) s = s.Substring(0, s.Length - 4);
+    else if (s.EndsWith(".app")) s = s.Substring(0, s.Length - 4);
+    return s.Trim();
+  }
+  static bool IsBlockedAppId(string raw, string[] blockedApps) {
+    if (blockedApps == null || blockedApps.Length == 0 || string.IsNullOrWhiteSpace(raw)) return false;
+    string norm = NormalizeAppId(raw);
+    if (norm.Length == 0) return false;
+    for (int i = 0; i < blockedApps.Length; i++) {
+      string b = NormalizeAppId(blockedApps[i]);
+      if (b.Length > 0 && norm == b) return true;
+    }
+    return false;
+  }
+  public static string GetProcessNameForHwnd(IntPtr hwnd) {
+    if (hwnd == IntPtr.Zero) return "";
+    uint pid = 0;
+    GetWindowThreadProcessId(hwnd, out pid);
+    if (pid == 0) return "";
+    try {
+      Process proc = Process.GetProcessById((int)pid);
+      return proc != null ? (proc.ProcessName ?? "") : "";
+    } catch {
+      return "";
+    }
+  }
+  public static string MatchBlockedTarget(IntPtr hwnd, string targetApp, string resolvedName, string[] blockedApps) {
+    if (blockedApps == null || blockedApps.Length == 0) return null;
+    if (IsBlockedAppId(targetApp, blockedApps)) return targetApp.Trim();
+    if (IsBlockedAppId(resolvedName, blockedApps)) return resolvedName.Trim();
+    string procName = GetProcessNameForHwnd(hwnd);
+    if (IsBlockedAppId(procName, blockedApps)) return procName.Trim();
+    return null;
   }
   static void CommandReaderLoop() {
     try {
@@ -19832,9 +20106,47 @@ while (($line = [ImcodesWinFastInput]::NextNonForegroundCommandLine()) -ne $null
       continue
     }
     $reqTimeoutMs = if ($null -ne $payload.timeoutMs) { [int]$payload.timeoutMs } else { 0 }
-    if ([string]$payload.action -eq 'queryForeground' -or [string]$payload.action -eq 'foregroundApp') {
+    if ([string]$payload.action -eq 'queryForeground') {
       $fg = [ImcodesWinFastInput]::QueryForeground()
       [ImcodesWinFastInput]::WriteLineLocked(([pscustomobject]@{ id = $id; ok = [bool]$fg.ok; code = [string]$fg.code; appB64 = [string]$fg.appB64; titleB64 = [string]$fg.titleB64; windowId = [long]$fg.windowId; pid = [uint32]$fg.pid } | ConvertTo-Json -Compress))
+      continue
+    }
+    if ([string]$payload.action -eq 'foregroundApp') {
+      $blockedList = New-Object 'System.Collections.Generic.List[string]'
+      if ($null -ne $payload.blockedApps) {
+        foreach ($ba in $payload.blockedApps) {
+          if ($null -ne $ba) {
+            $bs = [string]$ba
+            if (-not [string]::IsNullOrWhiteSpace($bs)) { [void]$blockedList.Add($bs) }
+          }
+        }
+      }
+      [string[]]$blockedApps = $blockedList.ToArray()
+      $targetApp = if ($null -ne $payload.app) { [string]$payload.app } else { '' }
+      $hwnd = [IntPtr]::Zero
+      $resolvedName = $targetApp
+      $fg = $null
+      if (-not [string]::IsNullOrWhiteSpace($targetApp)) {
+        $p = & $resolveTargetProcess $targetApp
+        if ($null -ne $p) {
+          $hwnd = $p.MainWindowHandle
+          $resolvedName = $p.ProcessName
+        }
+      }
+      if ($hwnd -eq [IntPtr]::Zero) {
+        $fg = [ImcodesWinFastInput]::QueryForeground()
+        $hwnd = [IntPtr][long]$fg.windowId
+        if ($hwnd -ne [IntPtr]::Zero -and -not [string]::IsNullOrEmpty([string]$fg.appB64)) {
+          $resolvedName = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([string]$fg.appB64))
+        }
+      }
+      $blockedMatch = [ImcodesWinFastInput]::MatchBlockedTarget($hwnd, $targetApp, $resolvedName, $blockedApps)
+      $isBlocked = -not [string]::IsNullOrEmpty($blockedMatch)
+      $appB64Out = if (-not [string]::IsNullOrEmpty($resolvedName)) { [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($resolvedName)) } else { '' }
+      $titleB64Out = if ($null -ne $fg) { [string]$fg.titleB64 } else { '' }
+      $pidOut = if ($null -ne $fg) { [uint32]$fg.pid } else { [uint32]0 }
+      $codeOut = if ($isBlocked) { 'ui_tree_app_blocked:' + $blockedMatch } else { '' }
+      [ImcodesWinFastInput]::WriteLineLocked(([pscustomobject]@{ id = $id; ok = $true; blocked = $isBlocked; code = $codeOut; appB64 = $appB64Out; titleB64 = $titleB64Out; windowId = [long]$hwnd; pid = $pidOut } | ConvertTo-Json -Compress))
       continue
     }
     if ([string]$payload.action -eq 'uiaTree') {
@@ -20145,6 +20457,43 @@ fn decode_base64_utf8_nonempty(raw: Option<&Value>) -> Option<String> {
     } else {
         Some(trimmed)
     }
+}
+
+#[cfg(any(windows, test))]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn parse_windows_fast_foreground_app_response(
+    trimmed: &str,
+    expected_id: u64,
+) -> Option<Result<Option<String>, (String, bool)>> {
+    if trimmed.is_empty() || trimmed.contains("\"ready\":true") {
+        return None;
+    }
+    let parsed = serde_json::from_str::<Value>(trimmed).ok()?;
+    if parsed.get("id").and_then(|v| v.as_u64()) != Some(expected_id) {
+        return None;
+    }
+    if parsed.get("blocked").and_then(|v| v.as_bool()) == Some(true) {
+        let code = parsed
+            .get("code")
+            .and_then(|v| v.as_str())
+            .unwrap_or(UI_TREE_APP_BLOCKED_ERROR_PREFIX);
+        return Some(Ok(Some(extract_ui_tree_app_blocked_name(code))));
+    }
+    if parsed.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        let code = parsed
+            .get("code")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("windows_foreground_app_failed")
+            .to_string();
+        if is_ui_tree_app_blocked_error(&code) {
+            return Some(Ok(Some(extract_ui_tree_app_blocked_name(&code))));
+        }
+        let timed_out = parsed.get("timedOut").and_then(|v| v.as_bool()) == Some(true)
+            || code == "deadline_exceeded";
+        return Some(Err((code, timed_out)));
+    }
+    Some(Ok(None))
 }
 
 #[cfg(any(windows, test))]
@@ -27867,6 +28216,7 @@ async fn try_probe_native_foreground(
         &str,
     )>,
     win_fast: Option<WinFastInputSlot<'_>>,
+    ui_tree_blocklist: &[String],
     deadline: Instant,
     cancel_rx: &mut watch::Receiver<u64>,
 ) -> Result<(Option<ForegroundContext>, bool), (String, bool)> {
@@ -27883,7 +28233,12 @@ async fn try_probe_native_foreground(
             let mut ctx = hook();
             let mut helper_rejected = false;
             if let Some(ref mut c) = ctx {
-                if need_window_title_str && c.window_title.is_none() {
+                let blocked_front = match_blocked_ui_tree_app(
+                    &[c.app.as_deref(), c.app_id.as_deref()],
+                    ui_tree_blocklist,
+                )
+                .is_some();
+                if !blocked_front && need_window_title_str && c.window_title.is_none() {
                     let h_hook = macos_helper_fg_test_hook_slot().lock().unwrap().clone();
                     if let Some(hh) = h_hook {
                         if let Some(val) = hh() {
@@ -27903,7 +28258,7 @@ async fn try_probe_native_foreground(
         if let Some(hook) = win_hook {
             return hook().map(|v| (v, false)).map_err(|e| (e, false));
         }
-        let _ = (client_binary, need_window_title_str, native_ctx, win_fast);
+        let _ = (client_binary, need_window_title_str, native_ctx, win_fast, ui_tree_blocklist);
         return Ok((None, false));
     }
     #[cfg(not(test))]
@@ -27915,10 +28270,20 @@ async fn try_probe_native_foreground(
         {
             let _ = win_fast;
             if is_macos_disclaimed_ocu_target(client_binary) {
-                let mut ctx = probe_macos_cgwindow_foreground_live_async(deadline, cancel_rx).await?;
+                let mut ctx = probe_macos_cgwindow_foreground_live_async(
+                    ui_tree_blocklist,
+                    deadline,
+                    cancel_rx,
+                )
+                .await?;
                 let mut helper_rejected = false;
                 if let Some(ref mut c) = ctx {
-                    if need_window_title_str && c.window_title.is_none() {
+                    let blocked_front = match_blocked_ui_tree_app(
+                        &[c.app.as_deref(), c.app_id.as_deref()],
+                        ui_tree_blocklist,
+                    )
+                    .is_some();
+                    if !blocked_front && need_window_title_str && c.window_title.is_none() {
                         if let Some((mgr, _)) = native_ctx {
                             if is_macos_aidesk_ocu_binary(client_binary) {
                                 let rem_ms = remaining_until(deadline).as_millis().max(1) as u64;
@@ -28034,6 +28399,7 @@ async fn probe_foreground_context_with_fast(
         require_window_title_str,
         native_ctx,
         win_fast,
+        ui_tree_blocklist,
         deadline,
         cancel_rx,
     )
@@ -28991,16 +29357,40 @@ async fn run_ocu_action_batch_with_user(
                     if needs_app_state_refresh {
                         if let ActionBatchBackend::Desktop(client) = &mut backend {
                             if let Some(app_name) = optional_nonempty_str(&step_args, "app") {
-                                if match_blocked_ui_tree_app(
-                                    &[
-                                        Some(app_name),
-                                        latest_ctx.app.as_deref(),
-                                        latest_ctx.app_id.as_deref(),
-                                    ],
-                                    ui_tree_blocklist,
-                                )
-                                .is_none()
-                                {
+                                let refresh_blocked = if let Some((mgr, _)) = native_ctx {
+                                    match mgr
+                                        .check_ui_tree_blocklist_for_target(
+                                            Some(app_name),
+                                            ui_tree_blocklist,
+                                            win_fast,
+                                            deadline,
+                                            cancel_rx,
+                                        )
+                                        .await
+                                    {
+                                        Ok(m) => m.is_some(),
+                                        Err((err, _)) if err == "authority_revoked" => {
+                                            cancelled = true;
+                                            client_broken = true;
+                                            stopped_early = true;
+                                            stop_reason = Some(format!("step_failed:{idx}:authority_revoked"));
+                                            failed_step_index = Some(idx);
+                                            break;
+                                        }
+                                        Err((err, to)) if to || err == "deadline_exceeded" => {
+                                            timed_out = true;
+                                            stopped_early = true;
+                                            stop_reason = Some(format!("step_failed:{idx}:deadline_exceeded"));
+                                            failed_step_index = Some(idx);
+                                            break;
+                                        }
+                                        Err(_) => false,
+                                    }
+                                } else {
+                                    match_blocked_ui_tree_app(&[Some(app_name)], ui_tree_blocklist)
+                                        .is_some()
+                                };
+                                if !refresh_blocked {
                                     let refresh_res = tokio::select! {
                                         res = client.request(
                                             "tools/call",
@@ -29179,15 +29569,16 @@ async fn run_ocu_action_batch_with_user(
                         _ => {}
                     }
                 }
+                let post_target_app = latest_ctx.app.as_deref().or(batch_app);
                 let blocked_post_app = match match_blocked_ui_tree_app(
                     &[latest_ctx.app.as_deref(), latest_ctx.app_id.as_deref(), batch_app],
                     ui_tree_blocklist,
                 ) {
                     Some(m) => Some(m),
-                    None if latest_ctx.app.is_none() && batch_app.is_none() => {
+                    None => {
                         if let Some((mgr, _)) = native_ctx {
                             mgr.check_ui_tree_blocklist_for_target(
-                                None,
+                                post_target_app,
                                 ui_tree_blocklist,
                                 win_fast,
                                 deadline,
@@ -29200,19 +29591,20 @@ async fn run_ocu_action_batch_with_user(
                             None
                         }
                     }
-                    None => None,
                 };
                 if let Some(matched) = blocked_post_app {
                     if return_state_after == "snapshot" && !cancelled {
-                        if let Some((mgr, _)) = native_ctx {
-                            if let Some(shot_payload) =
-                                mgr.try_fast_screenshot(args, deadline, cancel_rx).await
-                            {
-                                if shot_payload.ok {
-                                    state_truncated |= shot_payload.truncated;
-                                    extra_content.extend(shot_payload.content);
-                                }
-                            }
+                        if let Some(shot_payload) = capture_blocked_snapshot_screenshot(
+                            native_ctx.map(|(m, _)| m),
+                            Some(client),
+                            args,
+                            deadline,
+                            cancel_rx,
+                        )
+                        .await
+                        {
+                            state_truncated |= shot_payload.truncated;
+                            extra_content.extend(shot_payload.content);
                         }
                     }
                     extra_content.push(json!({
@@ -44778,6 +45170,7 @@ done
             let res = resolve_macos_cgwindow_foreground_with_ax_fallback(
                 front_app.clone(),
                 details,
+                &[],
                 Instant::now() + Duration::from_secs(1),
                 &mut rx,
                 move |_pid, _dl, _cf| {
@@ -44807,6 +45200,7 @@ done
             let res = resolve_macos_cgwindow_foreground_with_ax_fallback(
                 front_app.clone(),
                 details,
+                &[],
                 Instant::now() + Duration::from_secs(1),
                 &mut rx,
                 move |_pid, _dl, _cf| {
@@ -44831,6 +45225,7 @@ done
         let err_cancel = resolve_macos_cgwindow_foreground_with_ax_fallback(
             front_app.clone(),
             vec![win(3, 301, Some("Palette")), win(0, 302, Some("Doc"))],
+            &[],
             Instant::now() + Duration::from_secs(2),
             &mut rx_cancel,
             |_pid, _dl, _cf| {
@@ -44849,6 +45244,7 @@ done
         let err_dl = resolve_macos_cgwindow_foreground_with_ax_fallback(
             front_app.clone(),
             vec![win(3, 301, Some("Palette")), win(0, 302, Some("Doc"))],
+            &[],
             Instant::now() + Duration::from_millis(20),
             &mut rx_ok,
             |_pid, _dl, _cf| {
@@ -44865,6 +45261,7 @@ done
         let next_res = resolve_macos_cgwindow_foreground_with_ax_fallback(
             front_app,
             vec![win(0, 401, Some("Healthy"))],
+            &[],
             Instant::now() + Duration::from_secs(1),
             &mut rx_ok,
             |_pid, _dl, _cf| panic!("normal CG path must never call AX"),
@@ -48866,12 +49263,21 @@ SCREEN=0
     #[test]
     fn windows_uia_script_and_parsers_enforce_zero_wm_getobject_before_from_handle() {
         let script = build_windows_sendinput_ps_script();
-        // Fast reader & main loop both support foregroundApp.
-        assert!(script.contains("ParseFastActionId(line, \"foregroundApp\")"));
-        assert!(script.contains("-eq 'foregroundApp'"));
+        // Main PS loop handles foregroundApp with full JSON ($targetApp + $blockedApps) using ImcodesWinFastInput
+        // so it works even when UIAutomationClient isn't loaded ($script:uiaReady == false).
+        assert!(!script.contains("ParseFastActionId(line, \"foregroundApp\")"));
+        let fg_start = script.find("if ([string]$payload.action -eq 'foregroundApp')").unwrap();
+        let fg_end = script[fg_start..].find("if ([string]$payload.action -eq 'uiaTree')").unwrap() + fg_start;
+        let fg_body = &script[fg_start..fg_end];
+        assert!(fg_body.contains("$payload.blockedApps"));
+        assert!(fg_body.contains("$resolveTargetProcess $targetApp"));
+        assert!(fg_body.contains("[ImcodesWinFastInput]::QueryForeground()"));
+        assert!(fg_body.contains("[ImcodesWinFastInput]::MatchBlockedTarget($hwnd, $targetApp, $resolvedName, $blockedApps)"));
+        assert!(!fg_body.contains("uiaReady"));
 
-        // C# ResolveActivePopupHwnd checks popup process via GetWindowThreadProcessId before FromHandle(popup).
+        // C# ImcodesWinFastInput declares GetWindowThreadProcessId and exposes MatchBlockedTarget.
         assert!(script.contains("static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);"));
+        assert!(script.contains("public static string MatchBlockedTarget(IntPtr hwnd, string targetApp, string resolvedName, string[] blockedApps)"));
         let popup_start = script.find("static IntPtr ResolveActivePopupHwnd(IntPtr hwnd, string[] blockedApps").unwrap();
         let popup_end = script[popup_start..].find("\n  static bool ShouldSkipHiddenMenuChildren").unwrap() + popup_start;
         let popup_body = &script[popup_start..popup_end];
@@ -48899,6 +49305,29 @@ SCREEN=0
         let ps_check_pos = uia_body.find("[ImcodesWinUia]::MatchBlockedTarget($hwnd, $targetApp, $resolvedName, $blockedApps)").unwrap();
         let read_call_pos = uia_body.find("[ImcodesWinUia]::ReadTree($hwnd, $resolvedName, $mn, $md, $reqTimeoutMs, $blockedApps)").unwrap();
         assert!(blocked_pos < ps_check_pos && ps_check_pos < read_call_pos);
+
+        // foregroundApp response parser handles blocked=true, allowed, and timeout.
+        assert_eq!(
+            parse_windows_fast_foreground_app_response(
+                r#"{"id":3,"ok":true,"blocked":true,"code":"ui_tree_app_blocked:Weixin"}"#,
+                3
+            ),
+            Some(Ok(Some("Weixin".to_string())))
+        );
+        assert_eq!(
+            parse_windows_fast_foreground_app_response(
+                r#"{"id":4,"ok":true,"blocked":false,"code":""}"#,
+                4
+            ),
+            Some(Ok(None))
+        );
+        assert_eq!(
+            parse_windows_fast_foreground_app_response(
+                r#"{"id":5,"ok":false,"code":"deadline_exceeded","timedOut":true}"#,
+                5
+            ),
+            Some(Err(("deadline_exceeded".to_string(), true)))
+        );
 
         // Response parser surfaces ui_tree_app_blocked:* cleanly.
         let blocked_line = r#"{"id":7,"ok":false,"code":"ui_tree_app_blocked:Weixin","timedOut":false}"#;
@@ -49103,5 +49532,291 @@ SCREEN=0
             "is_no_app_state_error retry must not call get_app_state for blocked app: {:?}",
             ocu_retry_calls.lock().unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn ui_tree_blocklist_round2_p0_causal_regressions() {
+        let _env_guard = TEST_OCU_ENV_LOCK.lock().await;
+        let mgr = Arc::new(ComputerUseManager::new());
+        let (_tx, rx) = watch::channel(0u64);
+        let (_atx, arx) = watch::channel(true);
+
+        // P0 #1: Explicit app string missing text match on includeImage=true fallback still checks resolved target -> 0 OCU tree calls.
+        {
+            let ocu_calls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let oc = Arc::clone(&ocu_calls);
+            let _ocu_g = OcuCallTestHookGuard::install(Arc::new(move |tool, _args| {
+                oc.lock().unwrap().push(tool.to_string());
+                Ok(json!({ "isError": false, "content": [{ "type": "text", "text": "ok" }] }))
+            }));
+            let _fg_g = UiTreeForegroundTestHookGuard::install(Arc::new(|req| {
+                if req == Some("Chat Window") {
+                    return Some((Some("Weixin.exe".to_string()), None));
+                }
+                None
+            }));
+            let req = validate_computer_use_frame(&json!({
+                "type": COMPUTER_USE_MSG,
+                "correlationId": "corr-r2-p01-win",
+                "tool": "get_app_state",
+                "arguments": { "app": "Chat Window", "includeImage": true },
+            }))
+            .unwrap();
+            let res = mgr
+                .execute(req, Instant::now() + Duration::from_secs(5), rx.clone(), arx.clone(), None)
+                .await;
+            assert!(!res.ok);
+            assert_eq!(res.error.as_deref(), Some("ui_tree_app_blocked:Weixin.exe"));
+            assert!(ocu_calls.lock().unwrap().is_empty());
+        }
+
+        // P0 #2: Mixed-case .App + custom bundle ID blocks BEFORE delegation, and omitted app locks canonical bundle ID.
+        {
+            assert!(app_name_matches_owner("SecretChat", "SecretChat.App"));
+            let details = vec![MacosWindowDetail {
+                bounds: WindowBoundsEntry {
+                    layer: 0,
+                    pid: 9001,
+                    owner_name: "SecretChat".to_string(),
+                    x: 0.0,
+                    y: 0.0,
+                    width: 800.0,
+                    height: 600.0,
+                    alpha: 1.0,
+                },
+                window_id: 77,
+                window_title: Some("DM".to_string()),
+            }];
+            let custom_bl = vec!["com.example.secretchat".to_string()];
+            let blocked = resolve_macos_ui_tree_target_from_snapshot(
+                Some("SecretChat.App"),
+                None,
+                &details,
+                |pid| (pid == 9001).then(|| "com.example.secretchat".to_string()),
+                &custom_bl,
+            );
+            assert_eq!(blocked, Err("com.example.secretchat".to_string()));
+
+            let allowed_locked = resolve_macos_ui_tree_target_from_snapshot(
+                None,
+                Some((9002, "Notes".to_string(), None)),
+                &[],
+                |pid| (pid == 9002).then(|| "com.apple.Notes".to_string()),
+                &custom_bl,
+            );
+            assert_eq!(allowed_locked, Ok(Some("com.apple.Notes".to_string())));
+        }
+
+        // P0 #3a: Action with omitted app switches foreground allowed -> WeChat mid-action; trailing get_app_state sees POST-action WeChat -> 0 get_app_state calls.
+        {
+            let front_is_wechat = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let fw_read = Arc::clone(&front_is_wechat);
+            let _fg_g = UiTreeForegroundTestHookGuard::install(Arc::new(move |_req| {
+                if fw_read.load(std::sync::atomic::Ordering::SeqCst) {
+                    Some((Some("WeChat".to_string()), Some("com.tencent.xinwechat".to_string())))
+                } else {
+                    Some((Some("Finder".to_string()), Some("com.apple.finder".to_string())))
+                }
+            }));
+            let fw_flip = Arc::clone(&front_is_wechat);
+            let ocu_calls = Arc::new(std::sync::Mutex::new(Vec::<(String, Value)>::new()));
+            let oc = Arc::clone(&ocu_calls);
+            let _ocu_g = OcuCallTestHookGuard::install(Arc::new(move |tool, args| {
+                oc.lock().unwrap().push((tool.to_string(), args.clone()));
+                if tool == "click" {
+                    // Simulate clicking switches foreground to WeChat.
+                    fw_flip.store(true, std::sync::atomic::Ordering::SeqCst);
+                    return Ok(json!({
+                        "isError": false,
+                        "content": [{ "type": "text", "text": "clicked" }]
+                    }));
+                }
+                if tool == "screenshot" {
+                    return Ok(json!({
+                        "isError": false,
+                        "content": [{
+                            "type": "image",
+                            "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+                            "mimeType": "image/png"
+                        }]
+                    }));
+                }
+                Ok(json!({ "isError": false, "content": [{ "type": "text", "text": "ok" }] }))
+            }));
+            let req = validate_computer_use_frame(&json!({
+                "type": COMPUTER_USE_MSG,
+                "correlationId": "corr-r2-p03-switch",
+                "tool": "click",
+                "arguments": { "x": 10, "y": 10, "display": 1, "returnStateAfter": "snapshot" },
+            }))
+            .unwrap();
+            let res = mgr
+                .execute(req, Instant::now() + Duration::from_secs(5), rx.clone(), arx.clone(), None)
+                .await;
+            assert!(res.ok, "click must remain ok: {:?}", res.error);
+            let calls = ocu_calls.lock().unwrap().clone();
+            assert!(
+                !calls.iter().any(|(t, _)| t == "get_app_state"),
+                "post-action switch to WeChat must skip get_app_state: {calls:?}"
+            );
+            // P0 #5: snapshot fallback returns screenshot with NO app parameter + skip note.
+            let shot_call = calls.iter().find(|(t, _)| t == "screenshot").expect("expected screenshot fallback");
+            assert!(shot_call.1.get("app").is_none(), "blocked snapshot screenshot must strip app: {:?}", shot_call.1);
+            assert!(res.content.iter().any(|c| c.get("type").and_then(|v| v.as_str()) == Some("image")));
+            assert!(res
+                .content
+                .iter()
+                .filter_map(|c| c.get("text").and_then(|v| v.as_str()))
+                .any(|t| t.contains("ui_tree_app_blocked:WeChat")));
+        }
+
+        // P0 #3b: action_batch retry on No app state resolves display name "SecretChat.App" -> custom bundle ID -> 0 get_app_state calls.
+        {
+            let _fg_g = UiTreeForegroundTestHookGuard::install(Arc::new(|req| {
+                if req == Some("SecretChat.App") {
+                    return Some((Some("SecretChat".to_string()), Some("com.example.secretchat".to_string())));
+                }
+                None
+            }));
+            let ocu_calls = Arc::new(std::sync::Mutex::new(Vec::<(String, Value)>::new()));
+            let oc = Arc::clone(&ocu_calls);
+            let _ocu_g = OcuCallTestHookGuard::install(Arc::new(move |tool, args| {
+                oc.lock().unwrap().push((tool.to_string(), args.clone()));
+                if tool == "click" {
+                    return Ok(json!({
+                        "isError": true,
+                        "content": [{ "type": "text", "text": "No app state available" }]
+                    }));
+                }
+                if tool == "screenshot" {
+                    return Ok(json!({
+                        "isError": false,
+                        "content": [{
+                            "type": "image",
+                            "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+                            "mimeType": "image/png"
+                        }]
+                    }));
+                }
+                Ok(json!({ "isError": false, "content": [{ "type": "text", "text": "ok" }] }))
+            }));
+            let req = validate_computer_use_frame(&json!({
+                "type": COMPUTER_USE_MSG,
+                "correlationId": "corr-r2-p03-batch",
+                "tool": "action_batch",
+                "arguments": {
+                    "app": "SecretChat.App",
+                    "stopOnWindowChange": false,
+                    "stepRetries": 1,
+                    "returnStateAfter": "snapshot",
+                    "steps": [{ "tool": "click", "arguments": { "app": "SecretChat.App", "x": 5, "y": 5 } }]
+                },
+                "uiTreeBlocklist": ["com.example.secretchat"],
+            }))
+            .unwrap();
+            let res = mgr
+                .execute(req, Instant::now() + Duration::from_secs(5), rx.clone(), arx.clone(), None)
+                .await;
+            let calls = ocu_calls.lock().unwrap().clone();
+            assert!(
+                !calls.iter().any(|(t, _)| t == "get_app_state"),
+                "action_batch retry/trailing must not call get_app_state for custom blocked bundle ID: {calls:?}"
+            );
+            let shot_call = calls.iter().find(|(t, _)| t == "screenshot").expect("expected batch screenshot fallback");
+            assert!(shot_call.1.get("app").is_none());
+            assert!(res.content.iter().any(|c| c.get("type").and_then(|v| v.as_str()) == Some("image")));
+            assert!(res
+                .content
+                .iter()
+                .filter_map(|c| c.get("text").and_then(|v| v.as_str()))
+                .any(|t| t.contains("ui_tree_app_blocked:")));
+        }
+
+        // P0 #4: macOS ambiguous/untitled blocked foreground triggers ZERO AX focused-window callbacks and ZERO helper foreground calls.
+        {
+            let ax_probe_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let ax_c = Arc::clone(&ax_probe_calls);
+            let (_tx2, mut rx2) = watch::channel(0u64);
+            let mk_win = |layer: i64, wid: u32, title: Option<&str>| MacosWindowDetail {
+                bounds: WindowBoundsEntry {
+                    layer,
+                    pid: 5555,
+                    owner_name: "WeChat".to_string(),
+                    x: 10.0,
+                    y: 10.0,
+                    width: 600.0,
+                    height: 500.0,
+                    alpha: 1.0,
+                },
+                window_id: wid,
+                window_title: title.map(str::to_string),
+            };
+            let fg_res = resolve_macos_cgwindow_foreground_with_ax_fallback(
+                Some((5555, "WeChat".to_string(), Some("com.tencent.xinwechat".to_string()))),
+                vec![mk_win(3, 801, Some("Toolbar")), mk_win(0, 802, None)],
+                &default_ui_tree_blocklist(),
+                Instant::now() + Duration::from_secs(1),
+                &mut rx2,
+                move |_pid, _dl, _cf| {
+                    ax_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    None
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(ax_probe_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert_eq!(fg_res.app.as_deref(), Some("WeChat"));
+
+            let helper_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let hc = Arc::clone(&helper_calls);
+            let _mac_fg_g = MacosCgWindowFgTestHookGuard::install(Arc::new(|| {
+                Some(ForegroundContext {
+                    app: Some("WeChat".to_string()),
+                    app_id: Some("com.tencent.xinwechat".to_string()),
+                    window_id: Some(802),
+                    window_title: None,
+                    pid: Some(5555),
+                })
+            }));
+            let _helper_fg_g = MacosHelperFgTestHookGuard::install(Arc::new(move || {
+                hc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Some(json!({ "ok": true, "found": true, "windowId": 802, "windowTitle": "WeChat" }))
+            }));
+            let (nat, _rej) = try_probe_native_foreground(
+                Path::new("/Applications/aiDesk.to by IM.codes.app/Contents/MacOS/aidesk-agent"),
+                true,
+                None,
+                None,
+                &default_ui_tree_blocklist(),
+                Instant::now() + Duration::from_secs(1),
+                &mut rx2,
+            )
+            .await
+            .unwrap();
+            assert_eq!(helper_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert_eq!(nat.unwrap().window_title, None);
+        }
+
+        // P0 #5: build_blocked_snapshot_screenshot_args strips app/window keys while keeping display/region.
+        {
+            let orig: Map<String, Value> = serde_json::from_value(json!({
+                "app": "WeChat",
+                "windowTitle": "Chat",
+                "windowId": 42,
+                "display": 2,
+                "region": { "x": 0, "y": 0, "width": 100, "height": 100 },
+                "returnStateAfter": "snapshot",
+                "includeImage": true
+            }))
+            .unwrap();
+            let stripped = build_blocked_snapshot_screenshot_args(&orig);
+            assert!(stripped.get("app").is_none());
+            assert!(stripped.get("windowTitle").is_none());
+            assert!(stripped.get("windowId").is_none());
+            assert!(stripped.get("returnStateAfter").is_none());
+            assert_eq!(stripped.get("display"), Some(&json!(2)));
+            assert!(stripped.get("region").is_some());
+        }
     }
 }
