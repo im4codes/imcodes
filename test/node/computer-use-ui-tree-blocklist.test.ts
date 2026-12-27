@@ -734,4 +734,107 @@ describe('daemon UI-tree blocklist resolver & runner interception', () => {
       expect(afterStaleExplicit.result.error).toBe('ui_tree_app_blocked:Discord');
     }
   });
+
+  it('prevents out-of-order concurrent SET responses (both with and without revision) from rolling back cache', async () => {
+    const ocuCalls: string[] = [];
+    setOcuMcpCallHookForTest(async (tool) => {
+      ocuCalls.push(tool);
+      return { content: [{ type: 'text', text: 'App: ok' }] };
+    });
+
+    const deferred = <T,>() => {
+      let resolve!: (value: T) => void;
+      const promise = new Promise<T>((res) => { resolve = res; });
+      return { promise, resolve };
+    };
+
+    // Case A: server omits revision — fallback send-sequence guard keeps Telegram blocked
+    const slackNoRev = deferred<Response>();
+    let putIdx = 0;
+    const noRevDeps = createDaemonMachineToolDeps({
+      loadCredential: async () => ({ serverUrl: 'https://example.test', serverId: 'srv-set-norev', token: 'tok-1' }),
+      fetch: vi.fn<typeof globalThis.fetch>(async (_input, init) => {
+        const body = JSON.parse(String(init?.body)) as { apps?: string[] };
+        putIdx += 1;
+        if (putIdx === 1 && body.apps?.[0] === 'Slack') return slackNoRev.promise;
+        return new Response(JSON.stringify({
+          ok: true,
+          apps: ['WeChat', 'Slack', 'Telegram'],
+          added: ['Telegram'],
+          removed: [],
+          defaults: ['WeChat'],
+        }), { status: 200 });
+      }),
+    });
+
+    const pSlackNoRev = noRevDeps.uiTreeBlocklistSet!({ action: 'add', apps: ['Slack'] });
+    await vi.waitFor(() => expect(putIdx).toBe(1));
+    expect(await noRevDeps.uiTreeBlocklistSet!({ action: 'add', apps: ['Telegram'] })).toMatchObject({
+      ok: true,
+      apps: ['WeChat', 'Slack', 'Telegram'],
+    });
+    slackNoRev.resolve(new Response(JSON.stringify({
+      ok: true,
+      apps: ['WeChat', 'Slack'],
+      added: ['Slack'],
+      removed: [],
+      defaults: ['WeChat'],
+    }), { status: 200 }));
+    expect(await pSlackNoRev).toMatchObject({
+      ok: true,
+      apps: ['WeChat', 'Slack', 'Telegram'],
+    });
+    const checkNoRev = await noRevDeps.computerUseCall!({
+      machine: 'local',
+      tool: COMPUTER_USE_ACCESSIBILITY_TREE_TOOL,
+      arguments: { app: 'Telegram' },
+    });
+    expect(checkNoRev.outcome).toBe('tool_error');
+    if (checkNoRev.outcome === 'tool_error') {
+      expect(checkNoRev.result.error).toBe('ui_tree_app_blocked:Telegram');
+    }
+
+    // Case B: server returns monotonic revision — delayed rev=1 cannot overwrite rev=2 even if sent later
+    const slackRev1 = deferred<Response>();
+    let revPutIdx = 0;
+    const revDeps = createDaemonMachineToolDeps({
+      loadCredential: async () => ({ serverUrl: 'https://example.test', serverId: 'srv-set-rev', token: 'tok-1' }),
+      fetch: vi.fn<typeof globalThis.fetch>(async () => {
+        revPutIdx += 1;
+        if (revPutIdx === 1) return slackRev1.promise;
+        return new Response(JSON.stringify({
+          ok: true,
+          apps: ['WeChat', 'Slack', 'Telegram'],
+          added: ['Telegram'],
+          removed: [],
+          defaults: ['WeChat'],
+          revision: 2,
+        }), { status: 200 });
+      }),
+    });
+
+    const pSlackRev1 = revDeps.uiTreeBlocklistSet!({ action: 'add', apps: ['Slack'] });
+    await vi.waitFor(() => expect(revPutIdx).toBe(1));
+    await revDeps.uiTreeBlocklistSet!({ action: 'add', apps: ['Telegram'] });
+    slackRev1.resolve(new Response(JSON.stringify({
+      ok: true,
+      apps: ['WeChat', 'Slack'],
+      added: ['Slack'],
+      removed: [],
+      defaults: ['WeChat'],
+      revision: 1,
+    }), { status: 200 }));
+    await pSlackRev1;
+
+    const checkRev = await revDeps.computerUseCall!({
+      machine: 'local',
+      tool: COMPUTER_USE_ACCESSIBILITY_TREE_TOOL,
+      arguments: { app: 'Telegram' },
+    });
+    expect(checkRev.outcome).toBe('tool_error');
+    if (checkRev.outcome === 'tool_error') {
+      expect(checkRev.result.error).toBe('ui_tree_app_blocked:Telegram');
+    }
+    expect(ocuCalls).toHaveLength(0);
+  });
 });

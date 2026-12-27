@@ -40,7 +40,12 @@ import {
 } from '../../../shared/computer-use.js';
 import { isSessionResourceOwnerIdentity } from '../../../shared/session-resource-lifecycle.js';
 import { getUserPref, setUserPref } from '../db/queries.js';
-import { broadcastUserPrefChangedToBrowsers } from '../util/supervision-defaults-sync.js';
+import {
+  allocateUiTreeBlocklistRevision,
+  broadcastUserPrefChangedToBrowsers,
+  readUiTreeBlocklistRevision,
+  withOwnerUiTreeBlocklistLock,
+} from '../util/supervision-defaults-sync.js';
 import { CONTROLLED_NODE_AUTO_UNLOCK_CAPABILITY } from '../../../shared/controlled-node-auto-unlock.js';
 import { validateControlledNodeCapabilities } from '../../../shared/controlled-node-capabilities.js';
 import { DAEMON_MSG } from '../../../shared/daemon-events.js';
@@ -243,10 +248,12 @@ export function createMachineComputerUseRoutes(dispatcher?: ComputerUseDispatche
     if (!auth) return c.json({ error: COMPUTER_USE_HTTP_REASON.SCOPED_AUTH }, 401);
     if (auth.nodeRole === NODE_ROLE.CONTROLLED) return c.json({ error: COMPUTER_USE_HTTP_REASON.SCOPED_AUTH }, 403);
     const raw = await getUserPref(c.env.DB, auth.userId, COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY);
+    const revision = await readUiTreeBlocklistRevision(c.env.DB, auth.userId);
     return c.json({
       ok: true,
       apps: parseStoredUiTreeBlocklistPref(raw),
       defaults: [...DEFAULT_UI_TREE_BLOCKLIST_APPS],
+      ...(revision !== undefined ? { revision } : {}),
     });
   });
 
@@ -290,26 +297,32 @@ export function createMachineComputerUseRoutes(dispatcher?: ComputerUseDispatche
       if (!mutated.ok) return mutated;
       const serialized = JSON.stringify(serializeUiTreeBlocklistPref(mutated.apps));
       await setUserPref(tx, auth.userId, COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY, serialized);
-      return mutated;
+      const revision = await allocateUiTreeBlocklistRevision(tx, auth.userId);
+      return { ...mutated, revision };
     };
-    const hasTx = typeof (c.env.DB as { transaction?: unknown }).transaction === 'function';
-    const result = hasTx
-      ? await c.env.DB.transaction(async (tx) => {
-          await tx.queryOne('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [
-            JSON.stringify([auth.userId, COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY]),
-          ]);
-          return applyWithDb(tx);
-        })
-      : await applyWithDb(c.env.DB);
-    if (!result.ok) {
-      return c.json({ error: COMPUTER_USE_HTTP_REASON.INVALID_REQUEST, message: result.error }, 400);
+    const outcome = await withOwnerUiTreeBlocklistLock(auth.userId, async () => {
+      const hasTx = typeof (c.env.DB as { transaction?: unknown }).transaction === 'function';
+      const result = hasTx
+        ? await c.env.DB.transaction(async (tx) => {
+            await tx.queryOne('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [
+              JSON.stringify([auth.userId, COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY]),
+            ]);
+            return applyWithDb(tx);
+          })
+        : await applyWithDb(c.env.DB);
+      if (!result.ok) return result;
+      const persistedPayload = serializeUiTreeBlocklistPref(result.apps);
+      broadcastUserPrefChangedToBrowsers(
+        auth.userId,
+        COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY,
+        persistedPayload,
+        result.revision,
+      );
+      return result;
+    });
+    if (!outcome.ok) {
+      return c.json({ error: COMPUTER_USE_HTTP_REASON.INVALID_REQUEST, message: outcome.error }, 400);
     }
-    const persistedPayload = serializeUiTreeBlocklistPref(result.apps);
-    broadcastUserPrefChangedToBrowsers(
-      auth.userId,
-      COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY,
-      persistedPayload,
-    );
     if (typeof daemonPodRebalancer.publishSupervisionDefaultsPush === 'function') {
       await daemonPodRebalancer.publishSupervisionDefaultsPush(c.env.DB, {
         userId: auth.userId,
@@ -319,10 +332,11 @@ export function createMachineComputerUseRoutes(dispatcher?: ComputerUseDispatche
     }
     return c.json({
       ok: true,
-      apps: result.apps,
-      added: result.added,
-      removed: result.removed,
+      apps: outcome.apps,
+      added: outcome.added,
+      removed: outcome.removed,
       defaults: [...DEFAULT_UI_TREE_BLOCKLIST_APPS],
+      revision: outcome.revision,
     });
   });
 

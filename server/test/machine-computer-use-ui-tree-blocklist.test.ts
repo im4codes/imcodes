@@ -264,6 +264,7 @@ describe('machine computer use UI-tree blocklist routes', () => {
       added: ['Telegram'],
       removed: [],
       defaults: ['WeChat'],
+      revision: 1,
     });
     expect(locks.length).toBe(1);
     expect(mockBroadcastToUserBrowsers).toHaveBeenLastCalledWith('u1', {
@@ -271,6 +272,7 @@ describe('machine computer use UI-tree blocklist routes', () => {
       key: COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY,
       value: { version: 1, apps: ['WeChat', 'Telegram'] },
       userId: 'u1',
+      revision: 1,
     });
     expect(mockPublishSupervisionDefaultsPush).toHaveBeenLastCalledWith(db, {
       userId: 'u1',
@@ -291,6 +293,7 @@ describe('machine computer use UI-tree blocklist routes', () => {
       added: [],
       removed: ['WeChat'],
       defaults: ['WeChat'],
+      revision: 2,
     });
 
     // Removing Telegram persists explicit empty { version: 1, apps: [] }
@@ -306,12 +309,13 @@ describe('machine computer use UI-tree blocklist routes', () => {
       added: [],
       removed: ['Telegram'],
       defaults: ['WeChat'],
+      revision: 3,
     });
     expect(JSON.parse(prefs.get(`u1:${COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY}`)!)).toEqual({ version: 1, apps: [] });
 
-    // GET reflects empty list
+    // GET reflects empty list and revision
     const rGetEmpty = await app.request('/ui-tree-blocklist');
-    expect(await rGetEmpty.json()).toEqual({ ok: true, apps: [], defaults: ['WeChat'] });
+    expect(await rGetEmpty.json()).toEqual({ ok: true, apps: [], defaults: ['WeChat'], revision: 3 });
 
     // User JWT resets back to ['WeChat']
     mockResolveAuth.mockResolvedValue({ userId: 'u1' });
@@ -327,6 +331,7 @@ describe('machine computer use UI-tree blocklist routes', () => {
       added: ['WeChat'],
       removed: [],
       defaults: ['WeChat'],
+      revision: 4,
     });
 
     // Invalid payloads return 400 and do not overwrite prefs or broadcast
@@ -356,7 +361,7 @@ describe('machine computer use UI-tree blocklist routes', () => {
     }
     expect(mockBroadcastToUserBrowsers.mock.calls.length).toBe(broadcastCountBefore);
 
-    // Cross-pod delivery re-reads DB and broadcasts normalized user_pref.changed
+    // Cross-pod delivery re-reads DB and broadcasts normalized user_pref.changed with monotonic revision
     mockBroadcastToUserBrowsers.mockClear();
     await deliverSupervisionDefaultsPushLocally(db, {
       userId: 'u1',
@@ -368,9 +373,10 @@ describe('machine computer use UI-tree blocklist routes', () => {
       key: COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY,
       value: { version: 1, apps: ['WeChat'] },
       userId: 'u1',
+      revision: 4,
     });
 
-    // Reverse sync: Web PUT /api/preferences/:key -> GET /ui-tree-blocklist sees latest immediately
+    // Reverse sync: Web PUT /api/preferences/:key advances revision -> GET /ui-tree-blocklist sees latest immediately
     const prefApp = new Hono<{ Bindings: { DB: Database; JWT_SIGNING_KEY: string } }>();
     prefApp.use('*', async (c, next) => {
       c.env = { DB: db, JWT_SIGNING_KEY: 'test-signing-key' };
@@ -385,8 +391,57 @@ describe('machine computer use UI-tree blocklist routes', () => {
       body: JSON.stringify({ value: { version: 1, apps: ['Discord', 'Signal'] } }),
     });
     expect(webPut.status).toBe(200);
+    expect(await webPut.json()).toEqual({ ok: true, revision: 5 });
     const mcpGet = await prefApp.request('/ui-tree-blocklist');
-    expect(await mcpGet.json()).toEqual({ ok: true, apps: ['Discord', 'Signal'], defaults: ['WeChat'] });
+    expect(await mcpGet.json()).toEqual({ ok: true, apps: ['Discord', 'Signal'], defaults: ['WeChat'], revision: 5 });
+
+    // Cross-pod concurrent deliveries serialize per owner: delayed 1st delivery waits, then both converge to latest committed state
+    const deliveredEvents: Array<Record<string, unknown>> = [];
+    mockBroadcastToUserBrowsers.mockImplementation(((_userId: unknown, payload: unknown) => {
+      deliveredEvents.push(payload as Record<string, unknown>);
+      return 1;
+    }) as never);
+    let releaseFirstRead!: () => void;
+    const firstReadGate = new Promise<void>((res) => { releaseFirstRead = res; });
+    let firstReadBlocked = false;
+    const baseQueryOne = db.queryOne as unknown as (sql: string, params: unknown[]) => Promise<unknown>;
+    const racingDb = {
+      ...db,
+      queryOne: vi.fn(async (sql: string, params: unknown[]) => {
+        if (!firstReadBlocked && sql.includes('FROM user_preferences') && params[1] === COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY) {
+          firstReadBlocked = true;
+          await firstReadGate;
+        }
+        return baseQueryOne(sql, params);
+      }),
+      transaction: vi.fn(async (fn: (tx: Database) => Promise<unknown>) => fn(racingDb as unknown as Database)),
+    } as unknown as Database;
+
+    const p1 = deliverSupervisionDefaultsPushLocally(racingDb, {
+      userId: 'u1',
+      serverIds: [],
+      broadcastUiTreeBlocklistPref: true,
+    }, () => undefined);
+    await vi.waitFor(() => expect(firstReadBlocked).toBe(true));
+
+    // Second write commits while first cross-pod read is paused
+    const p2 = deliverSupervisionDefaultsPushLocally(racingDb, {
+      userId: 'u1',
+      serverIds: [],
+      broadcastUiTreeBlocklistPref: true,
+    }, () => undefined);
+    prefs.set(`u1:${COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY}`, JSON.stringify({ version: 1, apps: ['WeChat', 'Slack', 'Telegram'] }));
+    prefs.set(`u1:${COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY}_revision`, '6');
+    releaseFirstRead();
+    await Promise.all([p1, p2]);
+    expect(deliveredEvents).toHaveLength(2);
+    expect(deliveredEvents[1]).toEqual({
+      type: USER_PREF_CHANGED_WS_TYPE,
+      key: COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY,
+      value: { version: 1, apps: ['WeChat', 'Slack', 'Telegram'] },
+      userId: 'u1',
+      revision: 6,
+    });
   });
 
   it('rejects caller-supplied uiTreeBlocklist in POST body with 400', async () => {

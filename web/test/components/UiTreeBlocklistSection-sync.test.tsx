@@ -60,11 +60,22 @@ describe('UiTreeBlocklistSection live remote pref sync', () => {
     applyRemoteUserPrefChanged(
       COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY,
       { version: 1, apps: [] },
-      { accountUserId: 'owner-sync-1' },
+      { accountUserId: 'owner-sync-1', revision: 5 },
     );
 
     await waitFor(() => {
       expect(view.getByTestId('ui-tree-blocklist-empty')).toBeTruthy();
     });
+
+    // Delayed older revision (4 < 5) must be ignored and keep empty state
+    applyRemoteUserPrefChanged(
+      COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY,
+      { version: 1, apps: ['StaleApp'] },
+      { accountUserId: 'owner-sync-1', revision: 4 },
+    );
+
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(view.queryByTestId('ui-tree-blocklist-chip-StaleApp')).toBeNull();
+    expect(view.getByTestId('ui-tree-blocklist-empty')).toBeTruthy();
   });
 });

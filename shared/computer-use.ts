@@ -18,6 +18,7 @@ export const COMPUTER_USE_ACCESSIBILITY_TREE_TOOL = 'accessibility_tree' as cons
 export const COMPUTER_USE_WAIT_FOR_SCREEN_CHANGE_TOOL = 'wait_for_screen_change' as const;
 export const COMPUTER_USE_UNLOCK_SCREEN_TOOL = 'unlock_screen' as const;
 export const COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY = 'computer_use_ui_tree_blocklist' as const;
+export const COMPUTER_USE_UI_TREE_BLOCKLIST_REVISION_PREF_KEY = 'computer_use_ui_tree_blocklist_revision' as const;
 export const COMPUTER_USE_UI_TREE_BLOCKLIST_API_PATH = '/api/machine/computer-use/ui-tree-blocklist' as const;
 export const CONTROLLED_NODE_UI_TREE_BLOCKLIST_CAPABILITY = 'computer_use.ui_tree_blocklist.v1' as const;
 export const DEFAULT_UI_TREE_BLOCKLIST_APPS = Object.freeze(['WeChat'] as const);

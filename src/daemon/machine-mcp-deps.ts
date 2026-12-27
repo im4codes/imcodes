@@ -224,11 +224,22 @@ export function uiTreeBlocklistCacheKey(creds: Pick<DaemonCredential, 'serverUrl
   return `${creds.serverUrl}|${creds.serverId}`;
 }
 
+export interface UiTreeBlocklistSetOptions {
+  expectedGeneration?: number;
+  revision?: number;
+  writeSeq?: number;
+}
+
 export interface UiTreeBlocklistResolver {
   (signal?: AbortSignal): Promise<string[]>;
   getGeneration: (key: string) => number;
-  set: (key: string, apps: readonly string[], expectedGeneration?: number) => string[];
+  nextWriteSeq: (key: string) => number;
+  set: (key: string, apps: readonly string[], options?: number | UiTreeBlocklistSetOptions) => string[];
   invalidate: (key?: string) => void;
+}
+
+function parseUiTreeBlocklistRevision(raw: unknown): number | undefined {
+  return typeof raw === 'number' && Number.isSafeInteger(raw) && raw > 0 ? raw : undefined;
 }
 
 export function createUiTreeBlocklistResolver(
@@ -238,6 +249,9 @@ export function createUiTreeBlocklistResolver(
 ): UiTreeBlocklistResolver {
   let cache: { key: string; apps: string[]; expiresAt: number } | null = null;
   const generations = new Map<string, number>();
+  const revisions = new Map<string, number>();
+  const issuedWriteSeqs = new Map<string, number>();
+  const appliedWriteSeqs = new Map<string, number>();
   const getGeneration = (key: string): number => generations.get(key) ?? 0;
   const bumpGeneration = (key: string): number => {
     const next = getGeneration(key) + 1;
@@ -273,8 +287,14 @@ export function createUiTreeBlocklistResolver(
         cache = { key: cacheKey, apps: fallback, expiresAt: now() + UI_TREE_BLOCKLIST_CACHE_TTL_MS };
         return fallback;
       }
-      const data = await res.json().catch(() => null);
+      const data = (await res.json().catch(() => null)) as Record<string, unknown> | null;
       if (getGeneration(cacheKey) !== readGen) return currentFor(cacheKey);
+      const rev = parseUiTreeBlocklistRevision(data?.revision);
+      if (rev !== undefined) {
+        const prevRev = revisions.get(cacheKey);
+        if (prevRev !== undefined && rev < prevRev) return currentFor(cacheKey);
+        revisions.set(cacheKey, rev);
+      }
       const apps = parseStoredUiTreeBlocklistPref(data);
       cache = { key: cacheKey, apps, expiresAt: now() + UI_TREE_BLOCKLIST_CACHE_TTL_MS };
       return [...apps];
@@ -289,9 +309,34 @@ export function createUiTreeBlocklistResolver(
     }
   }) as UiTreeBlocklistResolver;
   resolve.getGeneration = getGeneration;
-  resolve.set = (key: string, apps: readonly string[], expectedGeneration?: number): string[] => {
-    if (expectedGeneration !== undefined && getGeneration(key) !== expectedGeneration) {
+  resolve.nextWriteSeq = (key: string): number => {
+    const next = (issuedWriteSeqs.get(key) ?? 0) + 1;
+    issuedWriteSeqs.set(key, next);
+    return next;
+  };
+  resolve.set = (key: string, apps: readonly string[], options?: number | UiTreeBlocklistSetOptions): string[] => {
+    const opts: UiTreeBlocklistSetOptions = typeof options === 'number'
+      ? { expectedGeneration: options }
+      : (options ?? {});
+    if (opts.expectedGeneration !== undefined && getGeneration(key) !== opts.expectedGeneration) {
       return currentFor(key);
+    }
+    if (opts.revision !== undefined) {
+      const prevRev = revisions.get(key);
+      if (prevRev !== undefined && opts.revision < prevRev) {
+        return currentFor(key);
+      }
+      revisions.set(key, opts.revision);
+    } else if (opts.writeSeq !== undefined) {
+      const prevAppliedSeq = appliedWriteSeqs.get(key) ?? 0;
+      if (opts.writeSeq < prevAppliedSeq) {
+        return currentFor(key);
+      }
+      appliedWriteSeqs.set(key, opts.writeSeq);
+    }
+    if (opts.writeSeq !== undefined) {
+      const prevAppliedSeq = appliedWriteSeqs.get(key) ?? 0;
+      if (opts.writeSeq > prevAppliedSeq) appliedWriteSeqs.set(key, opts.writeSeq);
     }
     bumpGeneration(key);
     const normalized = normalizeUiTreeBlocklistApps([...apps]);
@@ -1638,7 +1683,11 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
               return { ok: false, reason, error: errMsg };
             }
             const parsedApps = parseStoredUiTreeBlocklistPref(data);
-            const apps = resolveUiTreeBlocklist.set(cacheKey, parsedApps, readGen);
+            const revision = parseUiTreeBlocklistRevision(data?.revision);
+            const apps = resolveUiTreeBlocklist.set(cacheKey, parsedApps, {
+              expectedGeneration: readGen,
+              ...(revision !== undefined ? { revision } : {}),
+            });
             const defaults = Array.isArray(data?.defaults) && data.defaults.every((item) => typeof item === 'string')
               ? [...(data.defaults as string[])]
               : [...DEFAULT_UI_TREE_BLOCKLIST_APPS];
@@ -1694,6 +1743,8 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
               error: 'UI-tree blocklist is owner-scoped and forbidden during participant turns',
             };
           }
+          const cacheKey = uiTreeBlocklistCacheKey(creds);
+          const writeSeq = resolveUiTreeBlocklist.nextWriteSeq(cacheKey);
           const fetchImpl = overrides.fetch ?? globalThis.fetch;
           const controller = new AbortController();
           const onParentAbort = () => controller.abort();
@@ -1729,13 +1780,17 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
               return { ok: false, reason, error: errMsg };
             }
             const nextApps = parseStoredUiTreeBlocklistPref(data);
-            resolveUiTreeBlocklist.set(uiTreeBlocklistCacheKey(creds), nextApps);
+            const revision = parseUiTreeBlocklistRevision(data?.revision);
+            const effectiveApps = resolveUiTreeBlocklist.set(cacheKey, nextApps, {
+              writeSeq,
+              ...(revision !== undefined ? { revision } : {}),
+            });
             const added = Array.isArray(data?.added) ? data.added.filter((item): item is string => typeof item === 'string') : [];
             const removed = Array.isArray(data?.removed) ? data.removed.filter((item): item is string => typeof item === 'string') : [];
             const defaults = Array.isArray(data?.defaults) && data.defaults.every((item) => typeof item === 'string')
               ? [...(data.defaults as string[])]
               : [...DEFAULT_UI_TREE_BLOCKLIST_APPS];
-            return { ok: true, apps: nextApps, added, removed, defaults };
+            return { ok: true, apps: effectiveApps, added, removed, defaults };
           } catch (err) {
             return {
               ok: false,
