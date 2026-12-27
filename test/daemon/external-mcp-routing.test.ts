@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { createMemoryMcpServer } from '../../src/daemon/memory-mcp-server.js';
-import { cloneExtraPreservingSymbols } from '../../src/daemon/mcp-tool-discovery.js';
+import { cloneExtraPreservingSymbols, readAbortSignalSafely } from '../../src/daemon/mcp-tool-discovery.js';
 import { MemoryMcpResourceGuard } from '../../src/daemon/memory-mcp-resource-guard.js';
 import { MEMORY_MCP_RESOURCE_ERROR } from '../../shared/session-resource-lifecycle.js';
 import {
@@ -644,6 +644,44 @@ describe('stdio resource guard symbol preservation & security boundaries', () =>
     expect(JSON.stringify(cloned)).toBe('{"ok":true,"signal":{}}');
     expect(Object.getOwnPropertySymbols(cloned)).toEqual([nonEnumSym, enumGetterSym]);
 
+    // Edge cases: readAbortSignalSafely handles non-objects, non-AbortSignal, and throwing getters
+    expect(readAbortSignalSafely(undefined)).toBeUndefined();
+    expect(readAbortSignalSafely(null)).toBeUndefined();
+    expect(readAbortSignalSafely(['not-an-object'])).toBeUndefined();
+    expect(readAbortSignalSafely({ signal: 'not-a-signal' })).toBeUndefined();
+    expect(readAbortSignalSafely({
+      get signal() {
+        throw new Error('boom');
+      },
+    })).toBeUndefined();
+
+    // Clone with no signal override preserves a non-enumerable signal getter once and handles throwing getter
+    let nonEnumSignalCalls = 0;
+    const abortedParent = new AbortController();
+    abortedParent.abort(new Error('non-enum-abort'));
+    const rawNonEnum: Record<PropertyKey, unknown> = { a: 1 };
+    Object.defineProperty(rawNonEnum, 'signal', {
+      enumerable: false,
+      configurable: true,
+      get() {
+        nonEnumSignalCalls += 1;
+        return abortedParent.signal;
+      },
+    });
+    const clonedNoOverride = cloneExtraPreservingSymbols(rawNonEnum);
+    expect(nonEnumSignalCalls).toBe(1);
+    expect(clonedNoOverride.signal).toBe(abortedParent.signal);
+    expect(Object.getOwnPropertyDescriptor(clonedNoOverride, 'signal')?.value).toBe(abortedParent.signal);
+
+    // Clone with no signal override swallows throwing signal getter cleanly
+    const throwingNoOverride = cloneExtraPreservingSymbols({
+      a: 2,
+      get signal() {
+        throw new Error('signal-read-boom');
+      },
+    });
+    expect(throwingNoOverride).toEqual({ a: 2 });
+
     // Edge cases: undefined, null, non-objects, and non-writable signal data property
     expect(cloneExtraPreservingSymbols(undefined, { signal: replacementSignal })).toEqual({ signal: replacementSignal });
     expect(cloneExtraPreservingSymbols(null, { signal: replacementSignal })).toEqual({ signal: replacementSignal });
@@ -936,6 +974,94 @@ describe('stdio resource guard symbol preservation & security boundaries', () =>
     expect(await resourceGuard.run('after-timeout', async () => 'slot-free')).toBe('slot-free');
 
     await server.close();
+  });
+
+  it('reads signal getter at most once, survives throwing signal getter, and propagates non-enumerable parent signal after lock-clone on real stdio handler', async () => {
+    const resourceGuard = makeStdioGuard(2, 5_000);
+    const server = createMemoryMcpServer(
+      stdioCaller,
+      {
+        memorySearchOptions: { loadCredentials: async () => null },
+        participantTurnRequired: async () => false,
+      },
+      {},
+      {},
+      {
+        resourceGuard,
+        verifyDispatchIdentity: async () => {},
+      },
+    );
+
+    let observedSignal: AbortSignal | undefined;
+    const probeTool = server.registerTool(
+      'probe_stdio_signal_getter',
+      {},
+      async (extra: unknown) => {
+        observedSignal = (extra as { signal?: AbortSignal }).signal;
+        return { content: [{ type: 'text' as const, text: 'ok' }] };
+      },
+    );
+
+    try {
+      // 1. First read returns aborted signal, any subsequent read returns a fresh non-aborted signal.
+      const abortedCtrl = new AbortController();
+      abortedCtrl.abort(new Error('first-read-aborted'));
+      let singleReadCalls = 0;
+      const singleReadExtra: Record<string, unknown> = {};
+      Object.defineProperty(singleReadExtra, 'signal', {
+        enumerable: true,
+        configurable: true,
+        get() {
+          singleReadCalls += 1;
+          return singleReadCalls === 1 ? abortedCtrl.signal : new AbortController().signal;
+        },
+      });
+      const r1 = await (probeTool.handler as (extra: unknown) => Promise<{ isError?: boolean }>)(singleReadExtra);
+      expect(r1.isError).toBeUndefined();
+      expect(singleReadCalls).toBe(1);
+      expect(observedSignal).toBeInstanceOf(AbortSignal);
+      expect(observedSignal?.aborted).toBe(true);
+
+      // 2. Throwing signal getter must not escape the real stdio guard handler.
+      let throwingCalls = 0;
+      const throwingExtra: Record<string, unknown> = {};
+      Object.defineProperty(throwingExtra, 'signal', {
+        enumerable: true,
+        configurable: true,
+        get() {
+          throwingCalls += 1;
+          throw new Error('signal-read');
+        },
+      });
+      const r2 = await (probeTool.handler as (extra: unknown) => Promise<{ isError?: boolean }>)(throwingExtra);
+      expect(r2.isError).toBeUndefined();
+      expect(throwingCalls).toBe(1);
+      expect(observedSignal).toBeInstanceOf(AbortSignal);
+      expect(observedSignal?.aborted).toBe(false);
+
+      // 3. Non-enumerable parent signal getter cloned via attachLockedInvocationExtra path (no signal override)
+      // must propagate cancellation through the real stdio resource guard without evaluating twice.
+      const nonEnumParent = new AbortController();
+      nonEnumParent.abort(new Error('non-enum-cancelled'));
+      let nonEnumCalls = 0;
+      const nonEnumExtra: Record<string, unknown> = {};
+      Object.defineProperty(nonEnumExtra, 'signal', {
+        enumerable: false,
+        configurable: true,
+        get() {
+          nonEnumCalls += 1;
+          return nonEnumParent.signal;
+        },
+      });
+      const lockCloned = cloneExtraPreservingSymbols(nonEnumExtra);
+      const r3 = await (probeTool.handler as (extra: unknown) => Promise<{ isError?: boolean }>)(lockCloned);
+      expect(r3.isError).toBeUndefined();
+      expect(nonEnumCalls).toBe(1);
+      expect(observedSignal).toBeInstanceOf(AbortSignal);
+      expect(observedSignal?.aborted).toBe(true);
+    } finally {
+      await server.close();
+    }
   });
 
   it('keeps maxConcurrent=1 throttling intact for nested mcp_tool_search fallbackCall under stdio', async () => {

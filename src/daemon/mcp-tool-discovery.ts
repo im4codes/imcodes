@@ -50,9 +50,29 @@ const REMOTE_INVOCATION_LOCK_SYMBOL = Symbol('imcodesRemoteInvocationLock');
 const REMOTE_INVOCATION_LOCK_SKIP_SYMBOLS: ReadonlySet<symbol> = new Set([REMOTE_INVOCATION_LOCK_SYMBOL]);
 
 /**
+ * Safely read an `AbortSignal` from an MCP handler `extra` object at most once.
+ * Throwing getters are treated as no usable parent signal so the guard's own
+ * timeout and concurrency controls remain active.
+ */
+export function readAbortSignalSafely(rawExtra: unknown): AbortSignal | undefined {
+  if (!rawExtra || typeof rawExtra !== 'object' || Array.isArray(rawExtra)) {
+    return undefined;
+  }
+  try {
+    const candidate = (rawExtra as { signal?: unknown }).signal;
+    return candidate instanceof AbortSignal ? candidate : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * Clone an MCP handler `extra` object while preserving every own symbol property
  * descriptor (including non-enumerable symbols such as invocation locks) without
- * triggering getters on symbols or on an overridden `signal` property.
+ * triggering getters on symbols or repeatedly evaluating a `signal` getter.
+ * When `options.signal` is omitted, any usable `AbortSignal` (including from a
+ * non-enumerable property/getter) is read once and materialized as a plain data
+ * property so downstream guards never lose or re-evaluate it.
  */
 export function cloneExtraPreservingSymbols(
   rawExtra: unknown,
@@ -65,8 +85,19 @@ export function cloneExtraPreservingSymbols(
   if (rawExtra && typeof rawExtra === 'object' && !Array.isArray(rawExtra)) {
     const source = rawExtra as Record<PropertyKey, unknown>;
     for (const key of Object.keys(source)) {
-      if (options.signal !== undefined && key === 'signal') continue;
+      if (key === 'signal') continue;
       nextExtra[key] = source[key];
+    }
+    if (options.signal === undefined) {
+      const parentSignal = readAbortSignalSafely(source);
+      if (parentSignal) {
+        Object.defineProperty(nextExtra, 'signal', {
+          value: parentSignal,
+          enumerable: true,
+          configurable: true,
+          writable: true,
+        });
+      }
     }
     for (const sym of Object.getOwnPropertySymbols(source)) {
       if (options.skipSymbols?.has(sym)) continue;

@@ -70,7 +70,7 @@ import {
   CAPABILITY_ERROR,
   type CapabilityErrorResult,
 } from '../../shared/capability-management.js';
-import { cloneExtraPreservingSymbols, registerMcpToolDiscovery } from './mcp-tool-discovery.js';
+import { cloneExtraPreservingSymbols, readAbortSignalSafely, registerMcpToolDiscovery } from './mcp-tool-discovery.js';
 import { createRemoteMcpExtensionsClient, type RemoteMcpExtensionsClient } from './mcp-extensions-client.js';
 import { isMemoryScope, validateMemoryScopeIdentity } from '../../shared/memory-scope.js';
 import type { ContextNamespace } from '../../shared/context-types.js';
@@ -484,7 +484,7 @@ function installMemoryMcpResourceGuard(
       const rawExtra = args[extraIndex] && typeof args[extraIndex] === 'object' && !Array.isArray(args[extraIndex])
         ? (args[extraIndex] as Record<string, unknown>)
         : undefined;
-      const parentSignal = rawExtra?.signal instanceof AbortSignal ? rawExtra.signal : undefined;
+      const parentSignal = readAbortSignalSafely(rawExtra);
       return guard.run(name, async (guardSignal) => {
         if (isIncognitoSessionName(caller.sessionName)) return { isError: true, content: [{ type: 'text', text: SESSION_INCOGNITO_MEMORY_DISABLED }] };
         const lease = daemonAdmissionEnabled && DAEMON_ADMISSION_ACCOUNTED_TOOLS.has(name)
