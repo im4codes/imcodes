@@ -40,6 +40,7 @@ const {
   subSessionBarHandlers,
   askDismissCtxRef,
   activeAskDismissRef,
+  cloudDocsMainChatSnapshots,
 } = vi.hoisted(() => ({
   nativeState: {
     isNative: false,
@@ -59,6 +60,13 @@ const {
     disconnect: ReturnType<typeof vi.fn>;
     subscribeTransportSession: ReturnType<typeof vi.fn>;
     unsubscribeTransportSession: ReturnType<typeof vi.fn>;
+    subscribeTimelineSession: ReturnType<typeof vi.fn>;
+    unsubscribeTimelineSession: ReturnType<typeof vi.fn>;
+    sendTimelineHistoryRequest: ReturnType<typeof vi.fn>;
+    sendSessionCommand: ReturnType<typeof vi.fn>;
+    sendSessionCommandUrgent: ReturnType<typeof vi.fn>;
+    send: ReturnType<typeof vi.fn>;
+    getExternalRelayOrigin: () => string | null;
     subSessionStop: ReturnType<typeof vi.fn>;
     subSessionRestart: ReturnType<typeof vi.fn>;
     targetsServer: (id: string) => boolean;
@@ -82,10 +90,18 @@ const {
   panePropsByKey: new Map<string, {
     ws: unknown;
     connected: boolean;
+    externalRelayOrigin?: string | null;
     keepAlive: boolean;
     subSessions: Array<{ id?: string; sessionName: string; label?: string | null }>;
     onAskAnswer?: (toolUseId: string, answer: string, eventId?: string) => boolean | void;
   }>(),
+  cloudDocsMainChatSnapshots: [] as Array<{
+    serverId: string;
+    sessionName: string;
+    ws: unknown;
+    connected: boolean;
+    externalRelayOrigin?: string | null;
+  }>,
   subSessionBarHandlers: {
     onClose: null as null | ((id: string) => void),
     onRestart: null as null | ((id: string) => void),
@@ -224,6 +240,12 @@ vi.mock('../src/ws-client.js', () => ({
     unsubscribeTerminal = vi.fn();
     subscribeTransportSession = vi.fn();
     unsubscribeTransportSession = vi.fn();
+    subscribeTimelineSession = vi.fn();
+    unsubscribeTimelineSession = vi.fn();
+    sendTimelineHistoryRequest = vi.fn(() => 'req-hist');
+    sendSessionCommand = vi.fn();
+    sendSessionCommandUrgent = vi.fn();
+    getExternalRelayOrigin = () => this.externalRelayOrigin;
     subSessionStop = vi.fn();
     subSessionRestart = vi.fn();
     targetsServer = (id: string) => id === this.serverId;
@@ -297,7 +319,7 @@ vi.mock('../src/ask-question-dismiss.js', async (importOriginal) => {
 vi.mock('../src/components/StableSessionPane.js', async () => {
   const { useContext, useEffect } = await import('preact/hooks');
   return {
-    StableSessionPane: ({ isActive, serverId, session, ws, connected, keepAlive, subSessions, pendingPrefillText, pendingTaskQuote, onChatScrollFn, onRevealDirectory, onAskAnswer }: any) => {
+    StableSessionPane: ({ isActive, serverId, externalRelayOrigin, session, ws, connected, keepAlive, subSessions, pendingPrefillText, pendingTaskQuote, onChatScrollFn, onRevealDirectory, onAskAnswer }: any) => {
       const ctx = askDismissCtxRef.current
         ? useContext(askDismissCtxRef.current as import('preact').Context<{ serverId: string; submittedAnswers?: ReadonlyMap<string, string> } | null>)
         : null;
@@ -307,6 +329,7 @@ vi.mock('../src/components/StableSessionPane.js', async () => {
       panePropsByKey.set(`${serverId ?? ''}:${session.name}`, {
         ws,
         connected: Boolean(connected),
+        externalRelayOrigin,
         keepAlive: Boolean(keepAlive),
         subSessions: Array.isArray(subSessions) ? subSessions : [],
         onAskAnswer,
@@ -395,7 +418,21 @@ vi.mock('../src/components/DaemonRemoteDesktopControl.js', () => ({
 }));
 vi.mock('../src/components/ControlledNodeQuickMenu.js', () => ({ ControlledNodeQuickMenu: () => null }));
 vi.mock('../src/components/AccountSwitcher.js', () => ({ AccountSwitcher: () => null }));
-vi.mock('../src/components/CloudDocsPanel.js', () => ({ CloudDocsPanel: () => null, CloudDocsGlyphIcon: () => null }));
+vi.mock('../src/components/CloudDocsPanel.js', () => ({
+  CloudDocsPanel: ({ mainChat }: any) => {
+    if (mainChat) {
+      cloudDocsMainChatSnapshots.push({
+        serverId: mainChat.serverId,
+        sessionName: mainChat.session?.name,
+        ws: mainChat.ws,
+        connected: Boolean(mainChat.connected),
+        externalRelayOrigin: mainChat.externalRelayOrigin,
+      });
+    }
+    return null;
+  },
+  CloudDocsGlyphIcon: () => null,
+}));
 vi.mock('../src/components/AskQuestionDialog.js', () => ({ AskQuestionDialog: () => null }));
 vi.mock('../src/components/ServerLatencyIndicator.js', () => ({ ServerLatencyIndicator: () => null }));
 vi.mock('../src/components/ServerSwitchWatermark.js', () => ({ ServerSwitchWatermark: () => null }));
@@ -418,6 +455,7 @@ describe('App Workspace Aggregate integration', () => {
     resetAggregateWsPoolForTests();
     resetNavDebugForTests();
     wsInstances.length = 0;
+    cloudDocsMainChatSnapshots.length = 0;
     serverPrefs.clear();
     nativePreferencesState.clear();
     sharedEntriesState.length = 0;
@@ -1393,6 +1431,7 @@ describe('App Workspace Aggregate integration', () => {
       localStorage.clear();
       sessionStorage.clear();
       wsInstances.length = 0;
+    cloudDocsMainChatSnapshots.length = 0;
       serverPrefs.clear();
     nativePreferencesState.clear();
       sharedEntriesState.length = 0;
@@ -3474,6 +3513,7 @@ describe('App Workspace Aggregate integration', () => {
     // yet Workspace add still redirects to Dashboard devices tab with GettingStarted visible.
     vi.resetModules();
     wsInstances.length = 0;
+    cloudDocsMainChatSnapshots.length = 0;
     sharedEntriesState.length = 0;
     openedShareTargets.length = 0;
     sharedOpenOverrides.clear();
@@ -3521,6 +3561,7 @@ describe('App Workspace Aggregate integration', () => {
     // once /api/shares resolves empty, the empty picker closes and redirects to bind-server page.
     vi.resetModules();
     wsInstances.length = 0;
+    cloudDocsMainChatSnapshots.length = 0;
     sharedEntriesState.length = 0;
     let resolveShares!: (res: Response) => void;
     fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -8492,4 +8533,180 @@ describe('App Workspace Aggregate integration', () => {
       }
     }
   }, 15_000);
+
+  it('never leaks stale server WS into mainChat or timeline subscriptions across real aggregate hot switch (Round 1 P0 #3)', async () => {
+    const now = Date.now();
+    panePropsByKey.clear();
+    cloudDocsMainChatSnapshots.length = 0;
+    const { __getTimelineCacheForTests, __resetTimelineCacheForTests } = await import('../src/hooks/useTimeline.js');
+    __resetTimelineCacheForTests();
+
+    srv1SessionsState.splice(0, srv1SessionsState.length, {
+      name: 'deck_cd_brain',
+      project_name: 'cd',
+      role: 'brain',
+      agent_type: 'codex-sdk',
+      runtime_type: 'transport',
+      state: 'idle',
+      label: 'CD',
+    });
+    srv2SessionsState.splice(0, srv2SessionsState.length, {
+      name: 'deck_cd_brain',
+      project_name: 'cd',
+      role: 'brain',
+      agent_type: 'codex-sdk',
+      runtime_type: 'transport',
+      state: 'idle',
+      label: 'CD',
+    });
+    writeCachedServerSessions('srv-1', [{
+      name: 'deck_cd_brain',
+      project: 'cd',
+      role: 'brain',
+      agentType: 'codex-sdk',
+      runtimeType: 'transport',
+      state: 'idle',
+      label: 'CD',
+    }]);
+    writeCachedServerSessions('srv-2', [{
+      name: 'deck_cd_brain',
+      project: 'cd',
+      role: 'brain',
+      agentType: 'codex-sdk',
+      runtimeType: 'transport',
+      state: 'idle',
+      label: 'CD',
+    }]);
+    serverPrefs.set(WORKSPACE_AGGREGATE_PREF_KEY, JSON.stringify({
+      v: {
+        version: 1,
+        items: [
+          { serverId: 'srv-1', sessionName: 'deck_cd_brain', serverName: 'k1-srv', project: 'cd', label: 'CD', agentType: 'codex-sdk', addedAt: 1 },
+          { serverId: 'srv-2', sessionName: 'deck_cd_brain', serverName: 'mini', project: 'cd', label: 'CD', agentType: 'codex-sdk', addedAt: 2 },
+        ],
+        lastTarget: { serverId: 'srv-1', sessionName: 'deck_cd_brain' },
+      },
+      t: now,
+    }));
+
+    const { App } = await import('../src/app.js');
+    const view = render(<App />);
+
+    await waitFor(() => expect(screen.getByTestId('server-icon-workspace')).toBeTruthy());
+    fireEvent.click(screen.getByTestId('server-icon-workspace'));
+
+    await waitFor(() => {
+      const ws1 = wsInstances.find((w) => w.serverId === 'srv-1');
+      expect(ws1).toBeTruthy();
+      expect(view.container.querySelector('[data-testid="session-pane-deck_cd_brain"][data-server-id="srv-1"]')?.getAttribute('data-active')).toBe('true');
+    });
+    const ws1 = wsInstances.find((w) => w.serverId === 'srv-1')!;
+    act(() => {
+      ws1.connected = true;
+      ws1.emitMessage({ type: 'session.event', event: 'connected', session: '', state: 'idle', reason: 'socket_open' });
+      ws1.emitMessage({ type: 'session_list', daemonVersion: '1.0.0', sessions: srv1SessionsState });
+    });
+
+    // Open CloudDocsPanel so cloudDocsMainChatContext stays actively mounted (exact same object passed to minimized RemoteDesktopWorkspace)
+    await waitFor(() => expect(screen.getByTestId('desktop-cloud-docs-btn')).toBeTruthy());
+    fireEvent.click(screen.getByTestId('desktop-cloud-docs-btn'));
+    await waitFor(() => {
+      expect(cloudDocsMainChatSnapshots.length).toBeGreaterThan(0);
+      expect(cloudDocsMainChatSnapshots.at(-1)?.serverId).toBe('srv-1');
+    });
+
+    // Clear counters before hot-switching srv-1 -> srv-2 (with connected staying true)
+    ws1.subscribeTimelineSession.mockClear();
+    ws1.sendTimelineHistoryRequest.mockClear();
+    ws1.sendSessionCommand.mockClear();
+    ws1.sendSessionCommandUrgent.mockClear();
+    ws1.send.mockClear();
+    cloudDocsMainChatSnapshots.length = 0;
+
+    // Hot switch to srv-2:deck_cd_brain
+    fireEvent.click(screen.getByTestId('workspace-tab-server-srv-2::deck_cd_brain').closest('[role="tab"]')!);
+    await waitFor(() => {
+      expect(wsInstances.some((w) => w.serverId === 'srv-2')).toBe(true);
+      expect(view.container.querySelector('[data-testid="session-pane-deck_cd_brain"][data-server-id="srv-2"]')?.getAttribute('data-active')).toBe('true');
+    });
+    const ws2 = wsInstances.find((w) => w.serverId === 'srv-2')!;
+    act(() => {
+      ws2.connected = true;
+      ws2.emitMessage({ type: 'session.event', event: 'connected', session: '', state: 'idle', reason: 'socket_open' });
+      ws2.emitMessage({ type: 'session_list', daemonVersion: '1.0.0', sessions: srv2SessionsState });
+    });
+
+    // Emit live event on old srv-1 socket after switching to srv-2
+    act(() => {
+      ws1.emitMessage({
+        type: 'timeline.event',
+        event: {
+          eventId: 'ev-srv1-after-switch',
+          sessionId: 'deck_cd_brain',
+          type: 'assistant.text',
+          ts: Date.now(),
+          epoch: 1,
+          seq: 77,
+          source: 'daemon',
+          confidence: 'high',
+          payload: { text: 'SRV1 ONLY' },
+        },
+      });
+    });
+
+    // EVERY single mainChat snapshot emitted during the hot switch must bind ws strictly to serverId!
+    for (const snap of cloudDocsMainChatSnapshots) {
+      if (snap.ws) {
+        const wsLike = snap.ws as { targetsServer: (id: string) => boolean };
+        expect(wsLike.targetsServer(snap.serverId)).toBe(true);
+      }
+    }
+    const latestMainChat = cloudDocsMainChatSnapshots.at(-1);
+    expect(latestMainChat?.serverId).toBe('srv-2');
+    expect((latestMainChat?.ws as { serverId?: string } | null)?.serverId).toBe('srv-2');
+
+    // Old srv-1 WS must receive zero timeline/send/p2p.config.save commands for srv-2
+    expect(ws1.subscribeTimelineSession).not.toHaveBeenCalled();
+    expect(ws1.sendTimelineHistoryRequest).not.toHaveBeenCalled();
+    expect(ws1.sendSessionCommand).not.toHaveBeenCalled();
+    expect(ws1.sendSessionCommandUrgent).not.toHaveBeenCalled();
+    expect(ws1.send.mock.calls.filter(([msg]) => msg?.type === 'p2p.config.save')).toHaveLength(0);
+
+    // srv-2 cache must contain ZERO events emitted by srv-1 (and parked ws1 is properly rejected by isStaleSocket)
+    expect((__getTimelineCacheForTests('srv-2:deck_cd_brain') ?? []).map((e) => e.eventId)).not.toContain('ev-srv1-after-switch');
+    expect((__getTimelineCacheForTests('srv-1:deck_cd_brain') ?? []).map((e) => e.eventId)).not.toContain('ev-srv1-after-switch');
+
+    // Verify resident panes stay bound to their own exact sockets and relay origin
+    expect(panePropsByKey.get('srv-1:deck_cd_brain')?.ws).toBe(ws1);
+    expect(panePropsByKey.get('srv-2:deck_cd_brain')?.ws).toBe(ws2);
+    expect(panePropsByKey.get('srv-1:deck_cd_brain')?.externalRelayOrigin).toBeNull();
+    expect(panePropsByKey.get('srv-2:deck_cd_brain')?.externalRelayOrigin).toBeNull();
+
+    // Verify sending via the active mainChat context targets ws2 (never old ws1)
+    const { dispatchSessionSend } = await import('../src/session-send-transport.js');
+    dispatchSessionSend(
+      latestMainChat!.ws as any,
+      latestMainChat!.serverId,
+      { sessionName: 'deck_cd_brain', text: 'hello srv2' },
+      undefined,
+      undefined,
+      { externalRelayOrigin: latestMainChat!.externalRelayOrigin },
+    );
+    expect(ws2.sendSessionCommandUrgent).toHaveBeenCalledWith('send', { sessionName: 'deck_cd_brain', text: 'hello srv2' });
+    expect(ws1.sendSessionCommandUrgent).not.toHaveBeenCalled();
+
+    // Switch back to srv-1 (hot reuse with connected=true) and verify zero mismatched mainChat frames
+    cloudDocsMainChatSnapshots.length = 0;
+    fireEvent.click(screen.getByTestId('workspace-tab-server-srv-1::deck_cd_brain').closest('[role="tab"]')!);
+    await waitFor(() => {
+      expect(view.container.querySelector('[data-testid="session-pane-deck_cd_brain"][data-server-id="srv-1"]')?.getAttribute('data-active')).toBe('true');
+    });
+    for (const snap of cloudDocsMainChatSnapshots) {
+      if (snap.ws) {
+        expect((snap.ws as { targetsServer: (id: string) => boolean }).targetsServer(snap.serverId)).toBe(true);
+      }
+    }
+    expect(cloudDocsMainChatSnapshots.at(-1)?.serverId).toBe('srv-1');
+    expect((cloudDocsMainChatSnapshots.at(-1)?.ws as { serverId?: string } | null)?.serverId).toBe('srv-1');
+  }, 20_000);
 });

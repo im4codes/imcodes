@@ -20,6 +20,7 @@ import {
   __getTimelineCacheForTests,
   __getTimelineCacheKeysForTests,
   __resetTimelineCacheForTests,
+  __setTimelineCacheForTests,
   ingestTimelineEventForCache,
   useTimeline,
 } from '../src/hooks/useTimeline.js';
@@ -277,5 +278,97 @@ describe('Cross-server & cross-relay WS target isolation', () => {
     expect(extWs.sendSessionCommandUrgent).not.toHaveBeenCalled();
     expect(extWs.getExplicitAccountUserId).not.toHaveBeenCalled();
     expect(sendSessionViaHttpMock).not.toHaveBeenCalled();
+  });
+
+  it('routes null-WS and urgent-send-throw HTTP fallbacks to externalRelayOrigin for both dispatchSessionSend and voice send (Round 1 P0 #1)', async () => {
+    // 1. dispatchSessionSend with null WS on external relay
+    const t1 = dispatchSessionSend(
+      null,
+      'srv-1',
+      { sessionName: 'deck_cd_brain', text: 'ext-null' },
+      undefined,
+      undefined,
+      { externalRelayOrigin: 'https://relay-b.example/' },
+    );
+    expect(t1).toBe('http');
+    expect(sendSessionViaHttpMock).toHaveBeenCalledWith(
+      'srv-1',
+      { sessionName: 'deck_cd_brain', text: 'ext-null' },
+      { externalRelayOrigin: 'https://relay-b.example' },
+    );
+
+    // 2. dispatchSessionSend with matching external-relay WS whose urgent send throws
+    sendSessionViaHttpMock.mockClear();
+    const extWsThrowing = makeFakeWs({
+      serverId: 'srv-1',
+      externalRelayOrigin: 'https://relay-b.example',
+      accountUserId: 'must-not-be-sent',
+    });
+    extWsThrowing.sendSessionCommandUrgent.mockImplementation(() => {
+      throw new Error('socket not open');
+    });
+    const t2 = dispatchSessionSend(
+      extWsThrowing as unknown as WsClient,
+      'srv-1',
+      { sessionName: 'deck_cd_brain', text: 'ext-throw' },
+      undefined,
+      undefined,
+      { externalRelayOrigin: 'https://relay-b.example/' },
+    );
+    expect(t2).toBe('http');
+    expect(sendSessionViaHttpMock).toHaveBeenCalledWith(
+      'srv-1',
+      { sessionName: 'deck_cd_brain', text: 'ext-throw' },
+      { externalRelayOrigin: 'https://relay-b.example' },
+    );
+
+    // 3. dispatchGlobalVoiceTextToActiveSession with null WS on external relay
+    sendSessionViaHttpMock.mockClear();
+    const v1 = await dispatchGlobalVoiceTextToActiveSession({
+      ws: null,
+      serverId: 'srv-1',
+      externalRelayOrigin: 'https://relay-b.example/',
+      liveTarget: { serverId: 'srv-1', serverName: 'Srv 1', sessionName: 'deck_cd_brain', label: 'cd', state: 'idle' } as any,
+      text: 'voice-null',
+    });
+    expect(v1.ok).toBe(true);
+    expect(sendSessionViaHttpMock).toHaveBeenCalledWith(
+      'srv-1',
+      expect.objectContaining({ sessionName: 'deck_cd_brain', text: 'voice-null' }),
+      { externalRelayOrigin: 'https://relay-b.example' },
+    );
+
+    // 4. dispatchGlobalVoiceTextToActiveSession with matching external-relay WS whose urgent send throws
+    sendSessionViaHttpMock.mockClear();
+    const v2 = await dispatchGlobalVoiceTextToActiveSession({
+      ws: extWsThrowing as unknown as WsClient,
+      serverId: 'srv-1',
+      externalRelayOrigin: 'https://relay-b.example/',
+      liveTarget: { serverId: 'srv-1', serverName: 'Srv 1', sessionName: 'deck_cd_brain', label: 'cd', state: 'idle' } as any,
+      text: 'voice-throw',
+    });
+    expect(v2.ok).toBe(true);
+    expect(sendSessionViaHttpMock).toHaveBeenCalledWith(
+      'srv-1',
+      expect.objectContaining({ sessionName: 'deck_cd_brain', text: 'voice-throw' }),
+      { externalRelayOrigin: 'https://relay-b.example' },
+    );
+  });
+
+  it('useTimeline isolates external relay cold-switch cache reads when ws is null (Round 1 P0 #2)', () => {
+    __setTimelineCacheForTests('srv-1:deck_cd_brain', [
+      makeTimelineEvent({ eventId: 'primary-only', sessionId: 'deck_cd_brain', payload: { text: 'PRIMARY SECRET' } }),
+    ]);
+
+    const { result } = renderHook(() =>
+      useTimeline('deck_cd_brain', null, 'srv-1', {
+        externalRelayOrigin: 'https://relay-b.example/',
+        isActiveSession: true,
+        isVisible: true,
+        bootstrapWhenVisible: true,
+      }),
+    );
+
+    expect(result.current.events.map((e) => e.eventId)).toEqual([]);
   });
 });

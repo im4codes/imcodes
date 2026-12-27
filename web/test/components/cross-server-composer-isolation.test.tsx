@@ -12,6 +12,7 @@ import { P2P_CONFIG_MSG } from '@shared/p2p-config-events.js';
 
 const getUserPrefMock = vi.fn(async () => null as string | null);
 const saveUserPrefMock = vi.fn(async () => undefined);
+const sendSessionViaHttpMock = vi.fn(async () => undefined);
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
@@ -25,7 +26,7 @@ vi.mock('../../src/api.js', async (importOriginal) => {
   return {
     ...actual,
     fetchTimelineHistoryHttp: vi.fn(async () => ({ events: [] })),
-    sendSessionViaHttp: vi.fn(async () => undefined),
+    sendSessionViaHttp: (...args: unknown[]) => sendSessionViaHttpMock(...(args as [])),
     getUserPref: (...args: unknown[]) => getUserPrefMock(...(args as [])),
     saveUserPref: (...args: unknown[]) => saveUserPrefMock(...(args as [])),
   };
@@ -126,6 +127,8 @@ describe('Cross-server & cross-relay composer / main-chat float isolation', () =
     getUserPrefMock.mockReset();
     getUserPrefMock.mockResolvedValue(null);
     saveUserPrefMock.mockReset();
+    sendSessionViaHttpMock.mockReset();
+    sendSessionViaHttpMock.mockResolvedValue(undefined);
   });
 
   afterEach(() => {
@@ -327,6 +330,44 @@ describe('Cross-server & cross-relay composer / main-chat float isolation', () =
     expect(wrongWs.sendSessionCommandUrgent).not.toHaveBeenCalled();
     expect(wrongWs.sendSessionCommand).not.toHaveBeenCalled();
     expect(wrongWs.getExplicitAccountUserId).not.toHaveBeenCalled();
+  });
+
+  it('SessionControls isolates external relay drafts, attachments, and null-WS HTTP fallback when ws is null (Round 1 P0 #1 & #2)', async () => {
+    const session = makeSession('deck_cd_brain');
+    sessionStorage.setItem('rcc_draft_srv-1:session:deck_cd_brain', 'PRIMARY DRAFT');
+    sessionStorage.setItem('rcc_draft_attachments_srv-1:session:deck_cd_brain', JSON.stringify([
+      { path: '/tmp/primary.png', name: 'primary.png', seq: 1, id: 'att-primary', serverId: 'srv-1' },
+    ]));
+    sessionStorage.setItem('rcc_draft_relay:https://relay-b.example:srv-1:session:deck_cd_brain', 'EXT DRAFT');
+    sessionStorage.setItem('rcc_draft_attachments_relay:https://relay-b.example:srv-1:session:deck_cd_brain', JSON.stringify([
+      { path: '/tmp/ext-cold.png', name: 'ext-cold.png', seq: 1, id: 'att-ext-cold', serverId: 'srv-1' },
+    ]));
+
+    const view = render(
+      <SessionControls
+        ws={null}
+        connected={false}
+        activeSession={session}
+        quickData={makeQuickData()}
+        sessions={[session]}
+        subSessions={[]}
+        serverId="srv-1"
+        externalRelayOrigin="https://relay-b.example/"
+      />,
+    );
+
+    const input = screen.getByRole('textbox') as HTMLDivElement;
+    await waitFor(() => expect(input.textContent).toBe('EXT DRAFT'));
+    await waitFor(() => expect(view.container.querySelector('.attachment-badge-name')?.textContent).toBe('ext-cold.png'));
+
+    // Cold-switch HTTP send must target externalRelayOrigin, NOT primary relay
+    fireEvent.keyDown(input, { key: 'Enter', shiftKey: false });
+    await waitFor(() => expect(sendSessionViaHttpMock).toHaveBeenCalledTimes(1));
+    expect(sendSessionViaHttpMock).toHaveBeenCalledWith(
+      'srv-1',
+      expect.objectContaining({ sessionName: 'deck_cd_brain' }),
+      { externalRelayOrigin: 'https://relay-b.example' },
+    );
   });
 
   it('app.tsx static guard: cloudDocsMainChatContext uses boundRenderWs/boundRenderConnected/activeAggregateRelayUrl, zero render-phase ws={wsRef.current}, and scoped ingest/sessionsServerIdRef', () => {

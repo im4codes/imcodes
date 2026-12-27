@@ -1661,6 +1661,7 @@ export function CloudDocsMainChatFloat({
             <SessionControls
               ws={mainChat.ws}
               connected={mainChat.connected}
+              {...(mainChat.externalRelayOrigin !== undefined ? { externalRelayOrigin: mainChat.externalRelayOrigin } : {})}
               activeSession={controlsSession}
               sessionDisplayName={sessionDisplayName}
               quickData={mainChat.quickData}

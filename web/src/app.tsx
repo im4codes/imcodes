@@ -27416,6 +27416,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   }>;
                   paneWs: WsClient | null;
                   paneConnected: boolean;
+                  paneExternalRelayOrigin: string | null;
                   isActivePane: boolean;
                   isCrossServerResident: boolean;
                   poolKey: string | null;
@@ -27457,6 +27458,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                     paneSubSessions: subSessionsSlim,
                     paneWs: activeBoundWsNow,
                     paneConnected: activeBoundWsNow ? Boolean(activeBoundWsNow.connected) : false,
+                    paneExternalRelayOrigin: activeAggregateRelayUrl,
                     isActivePane,
                     isCrossServerResident: false,
                     poolKey: activePoolKeyNow,
@@ -27499,6 +27501,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                       })),
                       paneWs: entry.ws as WsClient,
                       paneConnected: Boolean(entry.ws.connected),
+                      paneExternalRelayOrigin: null,
                       isActivePane: false,
                       isCrossServerResident: true,
                       poolKey: residentPoolKey,
@@ -27519,6 +27522,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                     paneSubSessions,
                     paneWs,
                     paneConnected,
+                    paneExternalRelayOrigin,
                     isActivePane,
                     isCrossServerResident,
                     poolKey: panePoolKey,
@@ -27535,6 +27539,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 key={`${paneRelayScopeKey}${paneServerId}:${s.name}`}
                 serverId={paneServerId}
                 serverName={paneServerName}
+                externalRelayOrigin={paneExternalRelayOrigin}
                 onOpenRemoteDesktop={openRemoteDesktop}
                 onPendingQuestion={(sessionName, q) => {
                   if (paneServerId !== selectedServerIdRef.current) return;

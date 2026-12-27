@@ -1211,6 +1211,8 @@ interface Props {
   }>;
   /** Server ID — required for file upload. */
   serverId?: string;
+  /** Target external relay origin (`null` for primary relay), independent of live WS readiness. */
+  externalRelayOrigin?: string | null;
   /** Current server display name (used for Agent Host label in ^ picker). */
   serverName?: string | null;
   /** Open a controlled node's Remote Desktop workspace/window. */
@@ -4199,7 +4201,7 @@ const ComposerDesktopVoiceTrigger = memo(function ComposerDesktopVoiceTrigger({
   );
 });
 
-export function SessionControls({ ws, activeSession, connected: connectedProp, inputRef, onAfterAction, onErrorToast, onSuccessToast, onOpenTaskConsole, onCollabJump, onStopProject, onRenameSession, onSettings, onOpenVoiceHotwordsSettings, onShareSession, sessionPinned = false, stopBlockedByPinned = false, onToggleSessionPin, subSessionId, sessionDisplayName, quickData, detectedModel, hideShortcuts, hideWorkflowControls = false, onSend, onRemoveOptimisticMessage, onSendFailed, onSubRestart, onSubNew, onSubStop, activeThinking = false, activeTransportTurn = false, transportTimelineEvents, timelineSettledQueuedIds: timelineSettledQueuedIdsProp, mobileFileBrowserOpen, mobileFileBrowserInitialPath, onMobileFileBrowserClose, onOpenNodeGroups, sessions, subSessions, serverId, serverName, onOpenRemoteDesktop, fileDropTargetRef, quotes, onRemoveQuote, taskQuote, onRemoveTaskQuote, pendingPrefillText, onPendingPrefillApplied, pendingSharedUpload, onPendingSharedUploadConsumed, pendingVoiceOpenNonce, onPendingVoiceOpenConsumed, compact, keyboardActive, onQuickOpenChange, onOverlayOpenChange, onTransportConfigSaved, onSessionSaved, getLatestSession, onSessionSwitchCommit, onOpenCcPresetManager, onVersionSensitiveAction, onComposerTextChange, canManageFileShares = true }: Props) {
+export function SessionControls({ ws, activeSession, connected: connectedProp, inputRef, onAfterAction, onErrorToast, onSuccessToast, onOpenTaskConsole, onCollabJump, onStopProject, onRenameSession, onSettings, onOpenVoiceHotwordsSettings, onShareSession, sessionPinned = false, stopBlockedByPinned = false, onToggleSessionPin, subSessionId, sessionDisplayName, quickData, detectedModel, hideShortcuts, hideWorkflowControls = false, onSend, onRemoveOptimisticMessage, onSendFailed, onSubRestart, onSubNew, onSubStop, activeThinking = false, activeTransportTurn = false, transportTimelineEvents, timelineSettledQueuedIds: timelineSettledQueuedIdsProp, mobileFileBrowserOpen, mobileFileBrowserInitialPath, onMobileFileBrowserClose, onOpenNodeGroups, sessions, subSessions, serverId, externalRelayOrigin: externalRelayOriginProp, serverName, onOpenRemoteDesktop, fileDropTargetRef, quotes, onRemoveQuote, taskQuote, onRemoveTaskQuote, pendingPrefillText, onPendingPrefillApplied, pendingSharedUpload, onPendingSharedUploadConsumed, pendingVoiceOpenNonce, onPendingVoiceOpenConsumed, compact, keyboardActive, onQuickOpenChange, onOverlayOpenChange, onTransportConfigSaved, onSessionSaved, getLatestSession, onSessionSwitchCommit, onOpenCcPresetManager, onVersionSensitiveAction, onComposerTextChange, canManageFileShares = true }: Props) {
   const [quickCollabModalOpen, setQuickCollabModalOpen] = useState(false);
   const [quickCollabWakeHost, setQuickCollabWakeHost] = useState(false);
   const [quickCollabHasLeadingTargets, setQuickCollabHasLeadingTargets] = useState(false);
@@ -5784,10 +5786,13 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const activeSessionIncognito = isIncognitoSession(activeSession)
     || (activeSession?.name ? isIncognitoTimelineSession(serverId ?? null, activeSession.name) : false);
   activeSessionIncognitoRef.current = activeSessionIncognito;
-  const matchedWs = ws && doesWsMatchTarget(ws, serverId) ? ws : null;
-  const matchedExternalRelayOrigin = matchedWs
-    ? normalizeRelayOrigin(matchedWs.getExternalRelayOrigin?.() ?? null)
-    : null;
+  const normalizedPropRelayOrigin = externalRelayOriginProp !== undefined
+    ? (externalRelayOriginProp ? normalizeRelayOrigin(externalRelayOriginProp) : null)
+    : undefined;
+  const matchedWs = ws && doesWsMatchTarget(ws, serverId, normalizedPropRelayOrigin) ? ws : null;
+  const matchedExternalRelayOrigin = normalizedPropRelayOrigin !== undefined
+    ? normalizedPropRelayOrigin
+    : (matchedWs ? normalizeRelayOrigin(matchedWs.getExternalRelayOrigin?.() ?? null) : null);
   const composerDraftScope = buildComposerDraftScope(activeSession, subSessionId, serverId, matchedExternalRelayOrigin);
   composerDraftScopeRef.current = composerDraftScope;
   const composerPasteServerIdRef = useRef<string | null>(null);
@@ -9595,11 +9600,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   // contrast to the generic dispatch above. Reuses the plain cross-session send.
   // The change is now always known per-row (passed in by the Execute button).
   const dispatchOpenSpecExecution = useCallback((target: string, changeNameArg: string) => {
-    if (!ws || !openSpecChangesPath || !changeNameArg || !doesWsMatchTarget(ws, serverId)) return;
+    if (!ws || !openSpecChangesPath || !changeNameArg || !doesWsMatchTarget(ws, serverId, normalizedPropRelayOrigin)) return;
     const reference = toComposerReference(`${openSpecChangesPath}/${changeNameArg}`);
     const prompt = t('openspec.implement_prompt', { reference });
     ws.sendSessionMessage(target, prompt);
-  }, [ws, serverId, openSpecChangesPath, toComposerReference, t]);
+  }, [ws, serverId, normalizedPropRelayOrigin, openSpecChangesPath, toComposerReference, t]);
 
   // Build the per-change Execute dropdown content. Same dispatch/set-default/
   // clear menu the global footer used to render, but the change is bound per
@@ -9724,7 +9729,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     config: P2pSavedConfig,
     options?: { awaitAck?: boolean },
   ): Promise<P2pConfigPersistResult> => {
-    if (!ws || !canSharedSessionSend || !doesWsMatchTarget(ws, serverId)) {
+    if (!ws || !canSharedSessionSend || !doesWsMatchTarget(ws, serverId, normalizedPropRelayOrigin)) {
       return Promise.resolve({ ok: false, error: P2P_CONFIG_ERROR.SAVE_TIMEOUT });
     }
     const requestId = globalThis.crypto?.randomUUID?.() ?? `p2p-config-${Date.now()}-${Math.random().toString(16).slice(2)}`;
@@ -9748,7 +9753,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         resolvePendingP2pConfigSave(requestId, { ok: false, error: P2P_CONFIG_ERROR.SAVE_TIMEOUT });
       }
     });
-  }, [canSharedSessionSend, resolvePendingP2pConfigSave, serverId, ws]);
+  }, [canSharedSessionSend, normalizedPropRelayOrigin, resolvePendingP2pConfigSave, serverId, ws]);
 
   const handleP2pDropdownRoundsChange = useCallback((nextRounds: number) => {
     const cfg: P2pSavedConfig = sanitizeP2pSavedConfig({
@@ -10182,7 +10187,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     };
     if (!ws) {
       if (!serverId) return null;
-      void cancelSessionViaHttp(serverId, payload).catch((fallbackErr) => {
+      void cancelSessionViaHttp(
+        serverId,
+        payload,
+        ...(matchedExternalRelayOrigin ? [{ externalRelayOrigin: matchedExternalRelayOrigin }] : []),
+      ).catch((fallbackErr) => {
         const refusal = shareCancelFailureFromHttpError(fallbackErr);
         if (refusal) notifyShareCancelFailure({ ...refusal, session: activeSession.name });
         console.warn('session.cancel HTTP fallback failed', fallbackErr);
@@ -10190,16 +10199,21 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       requestActiveTimelineRefreshAfterUserAction();
       return commandId;
     }
+    if (!doesWsMatchTarget(ws, serverId, normalizedPropRelayOrigin)) {
+      return null;
+    }
     try {
       ws.sendSessionCommandUrgent('cancel', payload);
       requestActiveTimelineRefreshAfterUserAction();
     } catch (err) {
       if (!serverId) throw err;
-      const explicitAccountUserId = ws.getExplicitAccountUserId?.();
+      const explicitAccountUserId = matchedExternalRelayOrigin ? undefined : ws.getExplicitAccountUserId?.();
       void cancelSessionViaHttp(
         serverId,
         payload,
-        ...(explicitAccountUserId !== undefined ? [{ accountUserId: explicitAccountUserId }] : []),
+        ...(matchedExternalRelayOrigin
+          ? [{ externalRelayOrigin: matchedExternalRelayOrigin }]
+          : (explicitAccountUserId !== undefined ? [{ accountUserId: explicitAccountUserId }] : [])),
       ).catch((fallbackErr) => {
         const refusal = shareCancelFailureFromHttpError(fallbackErr);
         if (refusal) notifyShareCancelFailure({ ...refusal, session: activeSession.name });
@@ -10208,7 +10222,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       requestActiveTimelineRefreshAfterUserAction();
     }
     return commandId;
-  }, [activeSession, makeCommandId, serverId, ws]);
+  }, [activeSession, makeCommandId, matchedExternalRelayOrigin, normalizedPropRelayOrigin, serverId, ws]);
 
   // Optimistic stop feedback. The cancel command is fire-and-forget on a
   // priority lane (server/daemon never queue it), but the button only flips
@@ -10349,15 +10363,22 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       onSendFailed?.(commandId, err instanceof Error ? err.message : String(err || 'Send failed'));
       callbacks?.onHttpFailure?.(err);
     };
-    if (ws && !doesWsMatchTarget(ws, serverId)) {
+    if (ws && !doesWsMatchTarget(ws, serverId, normalizedPropRelayOrigin)) {
       markSendFailed(new Error('WebSocket target server mismatch'));
       return null;
     }
-    const transport = dispatchSessionSend(ws, serverId, payload, markSendFailed, callbacks?.onHttpSuccess);
+    const transport = dispatchSessionSend(
+      ws,
+      serverId,
+      payload,
+      markSendFailed,
+      callbacks?.onHttpSuccess,
+      normalizedPropRelayOrigin !== undefined ? { externalRelayOrigin: normalizedPropRelayOrigin } : undefined,
+    );
     callbacks?.onDispatched?.(transport);
     requestActiveTimelineRefreshAfterUserAction();
     return commandId;
-  }, [activeSession, cancelActiveTransportTurn, effectiveRuntimeType, i18n?.language, i18n?.resolvedLanguage, makeCommandId, onSendFailed, serverId, showStopFeedback, ws]);
+  }, [activeSession, cancelActiveTransportTurn, effectiveRuntimeType, i18n?.language, i18n?.resolvedLanguage, makeCommandId, normalizedPropRelayOrigin, onSendFailed, serverId, showStopFeedback, ws]);
 
   // Provider model metadata is authoritative when available. If a persisted
   // effort is no longer supported after switching models, immediately clamp
@@ -10379,7 +10400,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     type: 'session.edit_queued_message' | 'session.undo_queued_message' | typeof TRANSPORT_QUEUE_COMMANDS.APPEND_MESSAGES,
     payload: Record<string, unknown>,
   ) => {
-    if (!ws || !activeSession || !doesWsMatchTarget(ws, serverId)) return false;
+    if (!ws || !activeSession || !doesWsMatchTarget(ws, serverId, normalizedPropRelayOrigin)) return false;
     const commandId = globalThis.crypto?.randomUUID?.() ?? `cmd-${Date.now()}-${Math.random().toString(16).slice(2)}`;
     ws.send({
       type,
@@ -10388,7 +10409,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       ...payload,
     });
     return commandId;
-  }, [activeSession, serverId, ws]);
+  }, [activeSession, normalizedPropRelayOrigin, serverId, ws]);
 
   const getUploadSendWarning = useCallback(() => {
     const { uploads } = getComposerUploadSnapshot(composerUploadKey);
@@ -14822,7 +14843,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     setDeletingAttachmentKeys((current) => new Set(current).add(attachmentKey));
     try {
       if (inferredId && (attachment.serverId || serverId)) {
-        const externalRelayOrigin = ws?.getExternalRelayOrigin?.() ?? null;
+        const externalRelayOrigin = matchedExternalRelayOrigin;
         if (isShareScopedSession && activeSession?.name) {
           if (externalRelayOrigin) {
             await deleteAttachment(attachment.serverId || serverId!, inferredId, activeSession.name, { externalRelayOrigin });
@@ -14848,7 +14869,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         return next;
       });
     }
-  }, [activeSession?.name, closeQuickSuggestions, composerUploadKey, deletingAttachmentKeys, isShareScopedSession, serverId, t, ws]);
+  }, [activeSession?.name, closeQuickSuggestions, composerUploadKey, deletingAttachmentKeys, isShareScopedSession, matchedExternalRelayOrigin, serverId, t]);
 
   // Voice notepad, after review. A short transcript is one ordinary message
   // through the same send path as dictation. A long one is uploaded as a

@@ -68,6 +68,8 @@ const IDLE_HISTORY_STATUS = {
 export interface SessionPaneProps {
   serverId: string;
   serverName?: string | null;
+  /** Target external relay origin (`null` for primary relay), independent of live WS readiness. */
+  externalRelayOrigin?: string | null;
   onOpenRemoteDesktop?: (machine: MachineListItem) => void;
   /** Report the trailing pending ask.question (or null) so the app can
    *  re-surface it in the dedicated question dialog from history. */
@@ -200,6 +202,7 @@ export interface SessionPaneProps {
 export function SessionPane({
   serverId,
   serverName,
+  externalRelayOrigin,
   onOpenRemoteDesktop,
   onPendingQuestion,
   onReconcilePendingQuestions,
@@ -299,6 +302,7 @@ export function SessionPane({
     loadedTimelineRanges,
     forceRefresh: timelineForceRefresh,
   } = useTimeline(sessionName, ws, serverId, {
+    ...(externalRelayOrigin !== undefined ? { externalRelayOrigin } : {}),
     incognito: session.incognito,
     // A focused sub-session window owns keyboard/recovery focus while it is
     // open. Keep this main pane mounted and subscribed, but do not let it join
@@ -379,7 +383,7 @@ export function SessionPane({
         commandId: newCommandId,
       }, (err) => {
         markOptimisticFailed(newCommandId, err instanceof Error ? err.message : String(err || 'Send failed'));
-      });
+      }, undefined, externalRelayOrigin !== undefined ? { externalRelayOrigin } : undefined);
       requestActiveTimelineRefreshAfterUserAction();
     } catch {
       return;
@@ -388,7 +392,7 @@ export function SessionPane({
       ...(attachmentsFromFailure ? { attachments: attachmentsFromFailure } : {}),
       ...(resendExtra ? { resendExtra } : {}),
     });
-  }, [markOptimisticFailed, retryOptimisticMessage, serverId, sessionName, ws]);
+  }, [externalRelayOrigin, markOptimisticFailed, retryOptimisticMessage, serverId, sessionName, ws]);
 
   // ── Usage & thinking state ──────────────────────────────────────────────────
   const effectiveSession = usePendingDaemonModelSwitch(session, timelineEvents);
@@ -708,6 +712,7 @@ export function SessionPane({
         <SessionControls
           ws={ws}
           connected={connected}
+          {...(externalRelayOrigin !== undefined ? { externalRelayOrigin } : {})}
           activeSession={controlsSession}
           inputRef={inputRef}
           onAfterAction={onAfterAction}

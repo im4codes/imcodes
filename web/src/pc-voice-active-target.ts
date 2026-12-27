@@ -971,7 +971,15 @@ export async function dispatchGlobalVoiceTextToActiveSession(
   }
 
   try {
-    await sendSessionViaHttpOptionalScope(serverId, payload, ws?.getExplicitAccountUserId?.());
+    const effectiveRelayOrigin = params.externalRelayOrigin !== undefined
+      ? params.externalRelayOrigin
+      : (ws?.getExternalRelayOrigin?.() ?? null);
+    await sendSessionViaHttpOptionalScope(
+      serverId,
+      payload,
+      effectiveRelayOrigin ? undefined : ws?.getExplicitAccountUserId?.(),
+      effectiveRelayOrigin,
+    );
     (onSent ?? requestActiveTimelineRefreshAfterUserAction)();
     return { ok: true, sessionLabel: liveTarget.label };
   } catch (err) {

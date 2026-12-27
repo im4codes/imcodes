@@ -2612,11 +2612,20 @@ async function apiFetchInner<T = unknown>(
 export async function sendSessionViaHttp(
   serverId: string,
   payload: Record<string, unknown>,
-  options?: { accountUserId?: string | null },
+  options?: { accountUserId?: string | null; externalRelayOrigin?: string | null },
 ): Promise<void> {
-  await apiFetch(`/api/server/${encodeURIComponent(serverId)}/session/send`, {
+  const path = `/api/server/${encodeURIComponent(serverId)}/session/send`;
+  const init: RequestInit = {
     method: 'POST',
     body: JSON.stringify(payload),
+  };
+  if (options?.externalRelayOrigin) {
+    const { relayApiFetch } = await import('./multi-relay.js');
+    await relayApiFetch(options.externalRelayOrigin, path, init);
+    return;
+  }
+  await apiFetch(path, {
+    ...init,
     ...(options?.accountUserId !== undefined ? { accountUserId: options.accountUserId } : {}),
   });
 }
@@ -2624,11 +2633,20 @@ export async function sendSessionViaHttp(
 export async function cancelSessionViaHttp(
   serverId: string,
   payload: Record<string, unknown>,
-  options?: { accountUserId?: string | null },
+  options?: { accountUserId?: string | null; externalRelayOrigin?: string | null },
 ): Promise<void> {
-  await apiFetch(`/api/server/${encodeURIComponent(serverId)}/session/cancel`, {
+  const path = `/api/server/${encodeURIComponent(serverId)}/session/cancel`;
+  const init: RequestInit = {
     method: 'POST',
     body: JSON.stringify(payload),
+  };
+  if (options?.externalRelayOrigin) {
+    const { relayApiFetch } = await import('./multi-relay.js');
+    await relayApiFetch(options.externalRelayOrigin, path, init);
+    return;
+  }
+  await apiFetch(path, {
+    ...init,
     ...(options?.accountUserId !== undefined ? { accountUserId: options.accountUserId } : {}),
   });
 }
