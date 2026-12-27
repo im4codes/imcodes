@@ -89,6 +89,7 @@ export interface PcAppVoiceInputDevice {
   transport: string;
   isDefault: boolean;
   isPhysical: boolean;
+  clamshellClosed?: boolean;
 }
 
 export type PcAppRemoteVoiceModelChoice = 'qwen3-0.6b' | 'qwen3-1.7b';

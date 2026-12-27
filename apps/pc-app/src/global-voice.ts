@@ -297,6 +297,7 @@ export interface PcAppGlobalVoiceDeps {
   getMainWindow: () => GlobalVoiceWindowLike | null;
   getSpeechHelperPath: () => string | null;
   voice: {
+    isLocalModelReadySync?(): boolean;
     startListening(options?: {
       locale?: string;
       source?: 'in-app' | 'global';
@@ -1170,6 +1171,7 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
   let phase: DictationPhase = 'idle';
   let cancelRequestedDuringStart = false;
   let startCallSettled = false;
+  let showingModelLoading = false;
   let pendingStartCompletion: PendingStartCompletion | null = null;
   let pendingEnterOnPaste = false;
   let latestText = '';
@@ -1438,7 +1440,7 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
     }
   };
 
-  const showOverlay = (state: 'loading' | 'listening' | 'draining', text = '', level = 0, titleOverrideKey?: 'voiceHud.sending'): void => {
+  const showOverlay = (state: 'loading' | 'listening' | 'draining', text = '', level = 0, titleOverrideKey?: 'voiceHud.sending' | 'voiceHud.starting'): void => {
     const locale = resolveLocale();
     const titleKey = titleOverrideKey ?? (
       state === 'loading'
@@ -1488,7 +1490,7 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
 
   const renderCurrentOverlay = (): void => {
     if (phase === 'starting') {
-      showOverlay('loading', '', 0);
+      showOverlay('loading', '', 0, showingModelLoading ? undefined : 'voiceHud.starting');
     } else if (phase === 'listening') {
       showOverlay('listening', latestText, latestLevel);
     } else if (phase === 'draining') {
@@ -1581,6 +1583,7 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
     phase = 'idle';
     cancelRequestedDuringStart = false;
     startCallSettled = false;
+    showingModelLoading = false;
     pendingStartCompletion = null;
     pendingEnterOnPaste = false;
     pendingDrainError = null;
@@ -1748,7 +1751,8 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
     lastTabPressAt = 0;
     syncHotkeyDictationState();
 
-    showOverlay('loading', '', 0);
+    showingModelLoading = deps.voice.isLocalModelReadySync?.() !== true;
+    showOverlay('loading', '', 0, showingModelLoading ? undefined : 'voiceHud.starting');
 
     const locale = resolveLocale();
     let res: { ok: boolean; error?: string; target?: 'mic' | 'speech' };
@@ -1760,6 +1764,7 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
           if (sessionId !== activeSessionId) return;
           switch (ev.type) {
             case 'loading':
+              showingModelLoading = true;
               if (phase === 'starting' && !pendingStartCompletion) {
                 showOverlay('loading', '', 0);
               }

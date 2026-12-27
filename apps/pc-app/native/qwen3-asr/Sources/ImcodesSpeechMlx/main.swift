@@ -209,6 +209,47 @@ private func audioDeviceStringProperty(_ deviceID: AudioDeviceID, selector: Audi
     return cfStr as String
 }
 
+private let transportTypeContinuityCaptureWired: UInt32 = 0x63637764 // 'ccwd'
+private let transportTypeContinuityCaptureWireless: UInt32 = 0x6363776C // 'ccwl'
+private let transportTypeAirPlay: UInt32 = 0x61697270 // 'airp'
+
+func isRestrictedAudioTransport(_ transport: UInt32?) -> Bool {
+    guard let transport else { return false }
+    return transport == kAudioDeviceTransportTypeVirtual
+        || transport == transportTypeContinuityCaptureWired
+        || transport == transportTypeContinuityCaptureWireless
+        || transport == transportTypeAirPlay
+}
+
+func isContinuityAudioDevice(
+    uid: String,
+    modelUID: String?,
+    transport: UInt32?,
+    isPhysical: Bool,
+    isContinuityCameraType: Bool = false
+) -> Bool {
+    if transport == transportTypeContinuityCaptureWired || transport == transportTypeContinuityCaptureWireless {
+        return true
+    }
+    if isContinuityCameraType {
+        return true
+    }
+    if !isPhysical, let model = modelUID?.lowercased() {
+        if model.contains("continuity") || model.contains("iphone") || model.contains("ipad") {
+            return true
+        }
+    }
+    _ = uid
+    return false
+}
+
+private func isContinuityCameraCaptureDevice(uid: String) -> Bool {
+    if #available(macOS 14.0, *) {
+        return AVCaptureDevice(uniqueID: uid)?.deviceType == .continuityCamera
+    }
+    return false
+}
+
 private func transportTypeName(_ transport: UInt32?) -> String {
     guard let transport else { return "other" }
     switch transport {
@@ -218,6 +259,10 @@ private func transportTypeName(_ transport: UInt32?) -> String {
         return "usb"
     case kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE:
         return "bluetooth"
+    case transportTypeContinuityCaptureWired, transportTypeContinuityCaptureWireless:
+        return "continuity"
+    case transportTypeAirPlay:
+        return "airplay"
     case kAudioDeviceTransportTypeThunderbolt:
         return "thunderbolt"
     case kAudioDeviceTransportTypeDisplayPort:
@@ -277,6 +322,7 @@ private func defaultInputDeviceID() -> AudioDeviceID {
 
 func listAliveInputDevices() -> [[String: Any]] {
     let defaultID = defaultInputDeviceID()
+    let clamshellClosed = isMacBookClamshellClosed()
     var result: [[String: Any]] = []
     for deviceID in allAudioDeviceIDs() {
         guard deviceID != kAudioObjectUnknown,
@@ -289,14 +335,25 @@ func listAliveInputDevices() -> [[String: Any]] {
         }
         let name = audioDeviceStringProperty(deviceID, selector: kAudioObjectPropertyName)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        let modelUID = audioDeviceStringProperty(deviceID, selector: kAudioDevicePropertyModelUID)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         let transport = audioDeviceTransportType(deviceID)
         let isPhysical = transport.flatMap(physicalTransportPriority) != nil
+        let isContinuity = isContinuityAudioDevice(
+            uid: uid,
+            modelUID: modelUID,
+            transport: transport,
+            isPhysical: isPhysical,
+            isContinuityCameraType: isContinuityCameraCaptureDevice(uid: uid)
+        )
+        let transportName = isContinuity ? "continuity" : transportTypeName(transport)
         result.append([
             "uid": uid,
             "name": (name?.isEmpty == false ? name! : uid),
-            "transport": transportTypeName(transport),
+            "transport": transportName,
             "isDefault": deviceID == defaultID,
-            "isPhysical": isPhysical,
+            "isPhysical": isPhysical && !isContinuity && !isRestrictedAudioTransport(transport),
+            "clamshellClosed": clamshellClosed,
         ])
     }
     return result
@@ -310,6 +367,42 @@ struct CaptureDeviceCandidate: Equatable {
     let isPhysical: Bool
     let isVirtual: Bool
     let isBuiltIn: Bool
+    let isContinuity: Bool
+    let isAirPlay: Bool
+
+    init(
+        uid: String,
+        name: String,
+        transport: UInt32?,
+        isDefault: Bool,
+        isPhysical: Bool,
+        isVirtual: Bool,
+        isBuiltIn: Bool,
+        isContinuity: Bool = false,
+        isAirPlay: Bool = false
+    ) {
+        self.uid = uid
+        self.name = name
+        self.transport = transport
+        self.isDefault = isDefault
+        self.isPhysical = isPhysical
+        self.isVirtual = isVirtual
+        self.isBuiltIn = isBuiltIn
+        self.isContinuity = isContinuity
+        self.isAirPlay = isAirPlay
+    }
+}
+
+private func isRestrictedAutoOrFallback(_ candidate: CaptureDeviceCandidate) -> Bool {
+    return candidate.isVirtual
+        || candidate.isContinuity
+        || candidate.isAirPlay
+        || isRestrictedAudioTransport(candidate.transport)
+}
+
+private func isBluetoothTransport(_ transport: UInt32?) -> Bool {
+    return transport == kAudioDeviceTransportTypeBluetooth
+        || transport == kAudioDeviceTransportTypeBluetoothLE
 }
 
 let captureStartupNoBufferWatchdogSeconds: TimeInterval = 2.8
@@ -327,7 +420,10 @@ final class CaptureDeviceHealthTracker {
 
     func prepareForRequest(requestedUID: String?, now: Date = Date()) -> Set<String> {
         let normalized = requestedUID?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let key = (normalized?.isEmpty == false) ? normalized!.lowercased() : "auto"
+        let explicitUID: String? = (normalized?.isEmpty == false && normalized!.lowercased() != "auto")
+            ? normalized
+            : nil
+        let key = explicitUID?.lowercased() ?? "auto"
         lock.lock()
         defer { lock.unlock() }
         if let prev = lastRequestedUID, prev != key {
@@ -335,7 +431,12 @@ final class CaptureDeviceHealthTracker {
         }
         lastRequestedUID = key
         unhealthyUntilByUID = unhealthyUntilByUID.filter { $0.value > now }
-        return Set(unhealthyUntilByUID.keys)
+        var excluded = Set(unhealthyUntilByUID.keys)
+        if let explicitUID {
+            // Never skip a device explicitly selected by the user because of a prior cooldown.
+            excluded = excluded.filter { $0.caseInsensitiveCompare(explicitUID) != .orderedSame }
+        }
+        return excluded
     }
 
     func markUnhealthy(uid: String, now: Date = Date()) {
@@ -352,22 +453,56 @@ final class CaptureDeviceHealthTracker {
     }
 }
 
+func normalizeExplicitDeviceUID(_ requestedUID: String?) -> String? {
+    let normalized = requestedUID?.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard let normalized, !normalized.isEmpty, normalized.lowercased() != "auto" else {
+        return nil
+    }
+    return normalized
+}
+
+func resolveMissingCandidatesMessage(requestedUID: String, devices: [CaptureDeviceCandidate]) -> String {
+    let label = devices.first(where: { $0.uid == requestedUID })?.name ?? requestedUID
+    return "\(label): requested audio input device unavailable"
+}
+
+func formatExhaustedCaptureFailureMessage(
+    explicitUID: String?,
+    explicitFailureReason: String?,
+    lastFailureReason: String?
+) -> String {
+    let fallback = lastFailureReason?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let nonEmptyFallback = (fallback?.isEmpty == false) ? fallback : nil
+    if let explicitReason = explicitFailureReason?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !explicitReason.isEmpty {
+        if let nonEmptyFallback, nonEmptyFallback != explicitReason {
+            return "\(explicitReason); fallback failed: \(nonEmptyFallback)"
+        }
+        return explicitReason
+    }
+    if let explicitUID = normalizeExplicitDeviceUID(explicitUID) {
+        let base = "\(explicitUID): requested audio input device unavailable"
+        if let nonEmptyFallback, nonEmptyFallback != base {
+            return "\(base); fallback failed: \(nonEmptyFallback)"
+        }
+        return base
+    }
+    return nonEmptyFallback ?? "Audio capture session failed to start"
+}
+
 func orderCaptureDeviceCandidates(
     _ devices: [CaptureDeviceCandidate],
     requestedUID: String?,
     clamshellClosed: Bool,
     excludingUIDs: Set<String> = []
 ) -> [CaptureDeviceCandidate] {
-    let normalizedRequest = requestedUID?.trimmingCharacters(in: .whitespacesAndNewlines)
-    let explicitUID: String? = (normalizedRequest?.isEmpty == false && normalizedRequest!.lowercased() != "auto")
-        ? normalizedRequest
-        : nil
+    let explicitUID = normalizeExplicitDeviceUID(requestedUID)
 
     var seen = Set<String>()
     var ordered: [CaptureDeviceCandidate] = []
-    func appendUnique(_ candidate: CaptureDeviceCandidate) {
+    func appendUnique(_ candidate: CaptureDeviceCandidate, allowExcluded: Bool = false) {
         guard !candidate.uid.isEmpty,
-              !excludingUIDs.contains(candidate.uid),
+              allowExcluded || !excludingUIDs.contains(candidate.uid),
               seen.insert(candidate.uid).inserted else {
             return
         }
@@ -378,48 +513,83 @@ func orderCaptureDeviceCandidates(
         !clamshellClosed || !candidate.isBuiltIn
     }
 
-    // 1. Explicit requested device (unless auto, excluded, or clamshell-excluded built-in)
-    if let explicitUID,
-       let requested = devices.first(where: { $0.uid == explicitUID && eligibleNonBuiltIn($0) && !excludingUIDs.contains($0.uid) }) {
-        appendUnique(requested)
+    let appendDefaultPhysical = { (skipUID: String?) in
+        if let defaultPhysical = devices.first(where: {
+            $0.uid != skipUID
+                && $0.isDefault
+                && $0.isPhysical
+                && !isRestrictedAutoOrFallback($0)
+                && eligibleNonBuiltIn($0)
+                && !excludingUIDs.contains($0.uid)
+        }) {
+            appendUnique(defaultPhysical)
+        }
     }
 
-    // 2. Preferred physical non-clamshell-excluded devices (default first, then transport priority)
-    let physicalCandidates = devices.filter { $0.isPhysical && eligibleNonBuiltIn($0) && !excludingUIDs.contains($0.uid) }
-    if let defaultPhysical = physicalCandidates.first(where: { $0.isDefault }) {
-        appendUnique(defaultPhysical)
-    }
-    let sortedPhysical = physicalCandidates.sorted { lhs, rhs in
-        let lp = lhs.transport.flatMap(physicalTransportPriority) ?? Int.max
-        let rp = rhs.transport.flatMap(physicalTransportPriority) ?? Int.max
-        if lp != rp { return lp < rp }
-        return lhs.uid < rhs.uid
-    }
-    for candidate in sortedPhysical {
-        appendUnique(candidate)
-    }
-
-    // 3. System default input device (including Bluetooth headsets like AirPods)
-    if let defaultDevice = devices.first(where: { $0.isDefault && eligibleNonBuiltIn($0) && !excludingUIDs.contains($0.uid) }) {
-        appendUnique(defaultDevice)
-    }
-
-    // 4. Remaining alive non-virtual, non-clamshell-excluded devices
-    for candidate in devices where !candidate.isVirtual && eligibleNonBuiltIn(candidate) {
-        appendUnique(candidate)
-    }
-
-    // 5. Remaining alive non-clamshell-excluded devices (e.g. virtual)
-    for candidate in devices where eligibleNonBuiltIn(candidate) {
-        appendUnique(candidate)
-    }
-
-    // 6. Clamshell-closed built-in mic only if no other candidate exists
-    if ordered.isEmpty {
-        for candidate in devices where !excludingUIDs.contains(candidate.uid) {
+    let appendOtherExternalPhysical = { (skipUID: String?) in
+        let sortedPhysical = devices
+            .filter {
+                $0.uid != skipUID
+                    && !$0.isBuiltIn
+                    && $0.isPhysical
+                    && !isRestrictedAutoOrFallback($0)
+                    && !excludingUIDs.contains($0.uid)
+            }
+            .sorted { lhs, rhs in
+                let lp = lhs.transport.flatMap(physicalTransportPriority) ?? Int.max
+                let rp = rhs.transport.flatMap(physicalTransportPriority) ?? Int.max
+                if lp != rp { return lp < rp }
+                return lhs.uid < rhs.uid
+            }
+        for candidate in sortedPhysical {
             appendUnique(candidate)
         }
     }
+
+    let appendOpenLidBuiltIn = { (skipUID: String?) in
+        if !clamshellClosed {
+            for candidate in devices where candidate.uid != skipUID
+                && candidate.isBuiltIn
+                && !isRestrictedAutoOrFallback(candidate)
+                && !excludingUIDs.contains(candidate.uid) {
+                appendUnique(candidate)
+            }
+        }
+    }
+
+    // Explicit device selection: always try the requested device first (never skipped by
+    // cooldown, even if Continuity/AirPlay/Bluetooth/Virtual/clamshell-BuiltIn), and only
+    // fall back to other healthy local physical microphones.
+    if let explicitUID {
+        if let requested = devices.first(where: { $0.uid == explicitUID }) {
+            appendUnique(requested, allowExcluded: true)
+        }
+        appendDefaultPhysical(explicitUID)
+        appendOtherExternalPhysical(explicitUID)
+        appendOpenLidBuiltIn(explicitUID)
+        return ordered
+    }
+
+    // Auto selection order:
+    // 1. OS default healthy physical microphone
+    appendDefaultPhysical(nil)
+
+    // 2. Other healthy external local physical microphones (transport priority)
+    appendOtherExternalPhysical(nil)
+
+    // 3. OS default healthy Bluetooth headset mic only (never non-default Bluetooth, Continuity, AirPlay, or Virtual)
+    if let defaultBluetooth = devices.first(where: {
+        $0.isDefault
+            && isBluetoothTransport($0.transport)
+            && !isRestrictedAutoOrFallback($0)
+            && eligibleNonBuiltIn($0)
+            && !excludingUIDs.contains($0.uid)
+    }) {
+        appendUnique(defaultBluetooth)
+    }
+
+    // 4. Open-lid built-in mic fallback
+    appendOpenLidBuiltIn(nil)
 
     return ordered
 }
@@ -438,18 +608,30 @@ func listCaptureDeviceCandidates() -> [CaptureDeviceCandidate] {
         }
         let name = audioDeviceStringProperty(deviceID, selector: kAudioObjectPropertyName)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        let modelUID = audioDeviceStringProperty(deviceID, selector: kAudioDevicePropertyModelUID)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         let transport = audioDeviceTransportType(deviceID)
         let isPhysical = transport.flatMap(physicalTransportPriority) != nil
         let isVirtual = transport == kAudioDeviceTransportTypeVirtual
         let isBuiltIn = transport == kAudioDeviceTransportTypeBuiltIn
+        let isAirPlay = transport == transportTypeAirPlay
+        let isContinuity = isContinuityAudioDevice(
+            uid: uid,
+            modelUID: modelUID,
+            transport: transport,
+            isPhysical: isPhysical,
+            isContinuityCameraType: isContinuityCameraCaptureDevice(uid: uid)
+        )
         result.append(CaptureDeviceCandidate(
             uid: uid,
             name: (name?.isEmpty == false ? name! : uid),
             transport: transport,
             isDefault: deviceID == defaultID,
-            isPhysical: isPhysical,
+            isPhysical: isPhysical && !isContinuity && !isAirPlay && !isVirtual,
             isVirtual: isVirtual,
-            isBuiltIn: isBuiltIn
+            isBuiltIn: isBuiltIn,
+            isContinuity: isContinuity,
+            isAirPlay: isAirPlay
         ))
     }
     return result
@@ -473,9 +655,6 @@ func resolveCaptureDeviceCandidates(
            seenUIDs.insert(matched.uniqueID).inserted {
             devices.append(matched)
         }
-    }
-    if devices.isEmpty, excludingUIDs.isEmpty, let fallback = AVCaptureDevice.default(for: .audio) {
-        return [fallback]
     }
     return devices
 }
@@ -522,8 +701,18 @@ func selectPreferredPhysicalInputDeviceID(clamshellClosed: Bool = isMacBookClams
        defaultID != kAudioObjectUnknown,
        isAudioDeviceAlive(defaultID),
        audioDeviceInputChannelCount(defaultID) > 0,
-       audioDeviceTransportType(defaultID) != kAudioDeviceTransportTypeBuiltIn {
-        return defaultID
+       isBluetoothTransport(audioDeviceTransportType(defaultID)) {
+        let defaultUID = audioDeviceStringProperty(defaultID, selector: kAudioDevicePropertyDeviceUID) ?? ""
+        let defaultModelUID = audioDeviceStringProperty(defaultID, selector: kAudioDevicePropertyModelUID)
+        if !isContinuityAudioDevice(
+            uid: defaultUID,
+            modelUID: defaultModelUID,
+            transport: audioDeviceTransportType(defaultID),
+            isPhysical: false,
+            isContinuityCameraType: isContinuityCameraCaptureDevice(uid: defaultUID)
+        ) {
+            return defaultID
+        }
     }
     return nil
 }
@@ -2368,6 +2557,7 @@ final class QwenStreamingSession {
     private var remainingCandidates: [AVCaptureDevice] = []
     private var triedDeviceUIDs: Set<String> = []
     private var lastStartFailureReason: String?
+    private var explicitFailureReason: String?
     private var requestedDeviceUID: String?
     private var clamshellClosed = false
     private var emitEndOnStartFailure = true
@@ -2497,13 +2687,15 @@ final class QwenStreamingSession {
         let language = Qwen3ASRModel.resolveLanguage(localeTag)
         let engine = makeDecodeEngine(language: language)
         let closed = isMacBookClamshellClosed()
+        let explicitUID = normalizeExplicitDeviceUID(deviceUID)
         let cooldownExcluded = healthTracker?.prepareForRequest(requestedUID: deviceUID) ?? []
         var candidates = resolveCaptureDeviceCandidates(
             deviceUID: deviceUID,
             clamshellClosed: closed,
             excludingUIDs: cooldownExcluded
         )
-        if candidates.isEmpty && !cooldownExcluded.isEmpty {
+        // Never clear cooldown to resurrect unhealthy fallback mics during an explicit device request.
+        if candidates.isEmpty && !cooldownExcluded.isEmpty && explicitUID == nil {
             healthTracker?.clearAll()
             candidates = resolveCaptureDeviceCandidates(
                 deviceUID: deviceUID,
@@ -2520,12 +2712,21 @@ final class QwenStreamingSession {
         remainingCandidates = candidates
         triedDeviceUIDs = []
         lastStartFailureReason = nil
+        explicitFailureReason = nil
         lock.unlock()
 
         engine.preload(initialSamples)
 
         guard !candidates.isEmpty else {
-            failStart(code: "no_audio_input", emitEndOnStartFailure: emitEndOnStartFailure)
+            if let explicitUID {
+                failStart(
+                    code: "audio_engine_failed",
+                    message: resolveMissingCandidatesMessage(requestedUID: explicitUID, devices: listCaptureDeviceCandidates()),
+                    emitEndOnStartFailure: emitEndOnStartFailure
+                )
+            } else {
+                failStart(code: "no_audio_input", emitEndOnStartFailure: emitEndOnStartFailure)
+            }
             return false
         }
 
@@ -2552,7 +2753,11 @@ final class QwenStreamingSession {
         let reqUID = requestedDeviceUID
         let clamshellClosed = self.clamshellClosed
         let endOnFail = emitEndOnStartFailure
-        let failureMsg = previousReason ?? lastStartFailureReason ?? "Audio capture session failed to start"
+        let failureMsg = formatExhaustedCaptureFailureMessage(
+            explicitUID: reqUID,
+            explicitFailureReason: explicitFailureReason,
+            lastFailureReason: previousReason ?? lastStartFailureReason
+        )
         let alreadyStarted = didEmitStart
         guard let captureDevice = nextDevice else {
             cancelStartupWatchdogLocked()
@@ -2576,17 +2781,19 @@ final class QwenStreamingSession {
         fputs("[imcodes-speech-mlx] capture device name=\"\(captureDevice.localizedName)\" uid=\"\(captureDevice.uniqueID)\" requested=\"\(reqUID ?? "auto")\" clamshellClosed=\(clamshellClosed) attempt=\(attempt)\n", stderr)
 
         let session = AVCaptureSession()
+        let failedUID = captureDevice.uniqueID
+        let failedName = captureDevice.localizedName
         let deviceInput: AVCaptureDeviceInput
         do {
             deviceInput = try AVCaptureDeviceInput(device: captureDevice)
         } catch {
-            let msg = error.localizedDescription
-            fputs("[imcodes-speech-mlx] AVCaptureDeviceInput failed uid=\"\(captureDevice.uniqueID)\": \(msg)\n", stderr)
-            healthTracker?.markUnhealthy(uid: captureDevice.uniqueID)
+            let msg = "\(failedName): \(error.localizedDescription)"
+            fputs("[imcodes-speech-mlx] AVCaptureDeviceInput failed uid=\"\(failedUID)\": \(msg)\n", stderr)
+            healthTracker?.markUnhealthy(uid: failedUID)
             lock.lock()
-            lastStartFailureReason = msg
+            recordCandidateFailureLocked(uid: failedUID, reason: msg)
             lock.unlock()
-            startNextCaptureCandidate(previousFailedUID: captureDevice.uniqueID, previousReason: msg)
+            startNextCaptureCandidate(previousFailedUID: failedUID, previousReason: msg)
             return
         }
 
@@ -2610,26 +2817,25 @@ final class QwenStreamingSession {
         guard session.canAddInput(deviceInput), session.canAddOutput(audioOutput) else {
             session.commitConfiguration()
             audioOutput.setSampleBufferDelegate(nil, queue: nil)
-            let msg = "Capture input/output rejected"
-            healthTracker?.markUnhealthy(uid: captureDevice.uniqueID)
+            let msg = "\(failedName): Capture input/output rejected"
+            healthTracker?.markUnhealthy(uid: failedUID)
             lock.lock()
-            lastStartFailureReason = msg
+            recordCandidateFailureLocked(uid: failedUID, reason: msg)
             lock.unlock()
-            startNextCaptureCandidate(previousFailedUID: captureDevice.uniqueID, previousReason: msg)
+            startNextCaptureCandidate(previousFailedUID: failedUID, previousReason: msg)
             return
         }
         session.addInput(deviceInput)
         session.addOutput(audioOutput)
         session.commitConfiguration()
 
-        let failedUID = captureDevice.uniqueID
         let observer = NotificationCenter.default.addObserver(
             forName: AVCaptureSession.runtimeErrorNotification,
             object: session,
             queue: runtimeErrorQueue
         ) { [weak self] notification in
             let err = notification.userInfo?[AVCaptureSessionErrorKey] as? NSError
-            let msg = err?.localizedDescription ?? "AVCaptureSession runtime error"
+            let msg = "\(failedName): \(err?.localizedDescription ?? "AVCaptureSession runtime error")"
             fputs("[imcodes-speech-mlx] AVCaptureSession runtime error uid=\"\(failedUID)\": \(msg)\n", stderr)
             self?.handleCaptureRuntimeError(attempt: attempt, deviceUID: failedUID, message: msg)
         }
@@ -2663,11 +2869,11 @@ final class QwenStreamingSession {
             return
         }
         guard isRunning else {
-            let msg = "Audio capture session failed to start"
+            let msg = "\(failedName): Audio capture session failed to start"
             healthTracker?.markUnhealthy(uid: failedUID)
             teardownCaptureSessionIfMatches(session: session)
             lock.lock()
-            lastStartFailureReason = msg
+            recordCandidateFailureLocked(uid: failedUID, reason: msg)
             lock.unlock()
             startNextCaptureCandidate(previousFailedUID: failedUID, previousReason: msg)
             return
@@ -2694,7 +2900,7 @@ final class QwenStreamingSession {
 
         if !gotFirst {
             let watchdog = DispatchWorkItem { [weak self] in
-                self?.handleCaptureAttemptFailure(attempt: attempt, deviceUID: failedUID, reason: "no_audio_buffers_timeout")
+                self?.handleCaptureAttemptFailure(attempt: attempt, deviceUID: failedUID, reason: "\(failedName): no_audio_buffers_timeout")
             }
             lock.lock()
             if attempt == captureAttempt && !stopRequested && !aborted && !finished && !gotFirstSampleBufferForAttempt {
@@ -2709,6 +2915,15 @@ final class QwenStreamingSession {
         }
     }
 
+    private func recordCandidateFailureLocked(uid: String, reason: String) {
+        lastStartFailureReason = reason
+        if let explicitUID = normalizeExplicitDeviceUID(requestedDeviceUID),
+           explicitUID == uid,
+           explicitFailureReason == nil {
+            explicitFailureReason = reason
+        }
+    }
+
     private func handleCaptureAttemptFailure(attempt: UInt64, deviceUID: String, reason: String) {
         lock.lock()
         guard attempt == captureAttempt, !stopRequested, !aborted, !finished, !gotFirstSampleBufferForAttempt else {
@@ -2717,7 +2932,7 @@ final class QwenStreamingSession {
         }
         cancelStartupWatchdogLocked()
         captureAttempt &+= 1
-        lastStartFailureReason = reason
+        recordCandidateFailureLocked(uid: deviceUID, reason: reason)
         let stillInStart = inStartRunning
         lock.unlock()
 

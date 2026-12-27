@@ -1444,7 +1444,10 @@ describe('PC App voice permissions, Settings deep-link, and Swift helper IPC', (
       expect(src, `${label} must query IOPMrootDomain AppleClamshellState`).toContain('AppleClamshellState');
       expect(src, `${label} must release IOPMrootDomain service handle`).toContain('IOObjectRelease(service)');
       expect(src, `${label} must exclude built-in mic when clamshell is closed`).toContain('excludeBuiltIn && transport == kAudioDeviceTransportTypeBuiltIn');
-      expect(src, `${label} must fall back to non-built-in alive default when no external wired mic exists`).toContain('audioDeviceTransportType(defaultID) != kAudioDeviceTransportTypeBuiltIn');
+      expect(src, `${label} must restrict clamshell default fallback to non-continuity Bluetooth`).toContain('isBluetoothTransport(audioDeviceTransportType(defaultID))');
+      expect(src, `${label} must classify Continuity Capture transports and modelUIDs`).toContain('isContinuityAudioDevice(');
+      expect(src, `${label} must expose clamshellClosed in listAliveInputDevices`).toContain('"clamshellClosed": clamshellClosed');
+      expect(src, `${label} must preserve explicit failure reason across fallbacks`).toContain('formatExhaustedCaptureFailureMessage(');
       expect(src, `${label} must log clamshellClosed on capture start`).toContain('clamshellClosed=\\(clamshellClosed)');
       expect(src, `${label} must use weak self in capture callbacks`).toContain('[weak self]');
     }
@@ -4462,5 +4465,100 @@ describe('PC App voice permissions, Settings deep-link, and Swift helper IPC', (
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('skips spawning macOS imcodes-speech request when mic permission is already granted and local MLX model is ready, and still requests speech permission on fallback to system speech', async () => {
+    const userDataDir = path.join(tempDir, 'skip-req');
+    const modelDir = path.join(userDataDir, 'speech-models', '0.6b');
+    mkdirSync(modelDir, { recursive: true });
+    const weights = Buffer.from('weights');
+    const sha = createHash('sha256').update(weights).digest('hex');
+    writeFileSync(path.join(modelDir, 'weights.safetensors'), weights);
+    writeFileSync(path.join(modelDir, '.verified-main'), '');
+    writeFileSync(path.join(userDataDir, 'speech-model.json'), JSON.stringify({ version: 1, model: 'qwen3-0.6b' }));
+    const manifests: Record<PcAppSpeechVariant, PcAppSpeechModelManifest> = {
+      '0.6b': {
+        choice: 'qwen3-0.6b',
+        variant: '0.6b',
+        repoId: 'mock/0.6b',
+        revision: 'main',
+        files: [{ filename: 'weights.safetensors', expectedSize: weights.length, expectedSha256: sha }],
+      },
+      '1.7b': { choice: 'qwen3-1.7b', variant: '1.7b', repoId: 'mock/1.7b', revision: 'main', files: [] },
+    };
+    const mlxHelperPath = path.join(userDataDir, 'imcodes-speech-mlx');
+    writeFileSync(mlxHelperPath, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    const speechHelperPath = path.join(userDataDir, 'imcodes-speech');
+    writeFileSync(speechHelperPath, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+
+    const makeVoice = (isMlxSupported: boolean, getMic: () => 'granted' | 'not-determined') => {
+      const helperCalls: Array<{ bin: string; args: string[] }> = [];
+      const spawned: ReturnType<typeof createFakeChildProcess>[] = [];
+      const voice = createPcAppVoiceController({
+        platform: 'darwin',
+        arch: 'arm64',
+        userDataDir,
+        speechHelperPath,
+        mlxHelperPath,
+        useResidentMlxWorker: true,
+        isMlxSupported,
+        manifests,
+        isMainWebContents: () => true,
+        getCurrentTrustedOrigin: () => 'https://app.im.codes',
+        getActiveOrigin: () => 'https://app.im.codes',
+        getTrustedOrigins: () => new Set(['https://app.im.codes']),
+        getSenderUrl: () => 'https://app.im.codes/',
+        sendToRenderer: () => {},
+        getMediaAccessStatus: () => getMic(),
+        askForMediaAccess: vi.fn(async () => true),
+        runHelperAsync: async (bin, args) => {
+          helperCalls.push({ bin, args });
+          return JSON.stringify({ mic: 'granted', speech: 'denied', speechAvailable: true });
+        },
+        spawnHelper: () => {
+          const proc = createFakeChildProcess();
+          const origWrite = proc.stdin.write;
+          proc.stdin.write = vi.fn((chunk: unknown) => {
+            const text = typeof chunk === 'string' ? chunk : String(chunk);
+            if (text.includes('"cmd":"abort"')) {
+              queueMicrotask(() => {
+                proc.stdout.emit('data', '{"type":"end"}\n');
+              });
+            }
+            return origWrite(chunk);
+          }) as unknown as typeof proc.stdin.write;
+          spawned.push(proc);
+          return proc as unknown as ChildProcess;
+        },
+      });
+      return { voice, helperCalls, spawned };
+    };
+
+    // 1. macOS mic granted + ready local MLX model -> skips `imcodes-speech request`
+    let micAccess: 'granted' | 'not-determined' = 'granted';
+    const ctx1 = makeVoice(true, () => micAccess);
+    expect(ctx1.voice.isLocalModelReadySync()).toBe(false);
+    const s1 = await ctx1.voice.startListening({ source: 'global', locale: 'zh-CN' });
+    expect(s1).toEqual({ ok: true });
+    expect(ctx1.helperCalls.filter((c) => c.args[0] === 'request')).toHaveLength(0);
+    const worker = ctx1.spawned[0]!;
+    worker.stdout.emit('data', '{"type":"ready","variant":"0.6b"}\n');
+    await vi.waitFor(() => expect(ctx1.voice.isLocalModelReadySync()).toBe(true));
+    await ctx1.voice.stopListening({ abort: true, source: 'global' });
+
+    // 2. macOS mic not-determined -> still runs requestPermissions()
+    micAccess = 'not-determined';
+    ctx1.helperCalls.length = 0;
+    await ctx1.voice.startListening({ source: 'global', locale: 'zh-CN' });
+    expect(ctx1.helperCalls.filter((c) => c.args[0] === 'request')).toHaveLength(1);
+    await ctx1.voice.stopListening({ abort: true, source: 'global' });
+    await ctx1.voice.dispose();
+
+    // 3. macOS mic granted but falls through to Apple system speech (MLX unsupported) -> runs requestPermissions() and checks speech permission
+    const ctx2 = makeVoice(false, () => 'granted');
+    const s3 = await ctx2.voice.startListening({ source: 'global', locale: 'zh-CN' });
+    expect(s3).toEqual({ ok: false, error: 'permission_denied', target: 'speech' });
+    expect(ctx2.helperCalls.filter((c) => c.args[0] === 'request')).toHaveLength(1);
+    await ctx2.voice.dispose();
   });
 });

@@ -256,6 +256,7 @@ export interface PcAppInputDevice {
   transport: string;
   isDefault: boolean;
   isPhysical: boolean;
+  clamshellClosed?: boolean;
 }
 
 export type PcAppMediaAccessStatus = 'not-determined' | 'granted' | 'denied' | 'restricted' | 'unknown';
@@ -2573,19 +2574,54 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
       }
     };
 
+    const variant = choiceToSpeechVariant(selectedModel);
+    let skippedDarwinSpeechPermission = false;
+    let mlxSupported = false;
+
     if (!finalizeOnly) {
-      perms = await requestPermissions();
+      const sysMicPre = deps.platform === 'darwin'
+        ? mapHelperStatus(deps.getMediaAccessStatus?.('microphone') ?? 'unknown')
+        : 'unknown';
+      mlxSupported = variant ? await checkMlxSupported() : false;
       if (isCancelledBeforeDispatch()) {
         clearPendingStartIfCurrent();
         return { ok: false, error: 'cancelled' };
       }
-      if (perms.mic !== 'granted') {
-        clearPendingStartIfCurrent();
-        if (isOnnxPlatform) {
-          return { ok: false, error: 'speech_helper_unavailable' };
+      if (
+        deps.platform === 'darwin'
+        && sysMicPre === 'granted'
+        && variant
+        && mlxSupported
+        && downloader.isModelReadySync(variant)
+      ) {
+        // Avoid spawning `imcodes-speech request` (Apple Speech TCC check) on the local MLX hot path.
+        skippedDarwinSpeechPermission = true;
+        perms = {
+          mic: 'granted',
+          speech: 'unknown',
+          platform: deps.platform,
+          nativeSpeechAvailable: Boolean(resolveSpeechHelperPath()),
+        };
+      } else {
+        perms = await requestPermissions();
+        if (isCancelledBeforeDispatch()) {
+          clearPendingStartIfCurrent();
+          return { ok: false, error: 'cancelled' };
         }
-        appendVoiceLog(`startListening denied target=mic selectedModel=${selectedModel} device=${selectedInputDevice}`);
-        return { ok: false, error: 'permission_denied', target: 'mic' };
+        if (perms.mic !== 'granted') {
+          clearPendingStartIfCurrent();
+          if (isOnnxPlatform) {
+            return { ok: false, error: 'speech_helper_unavailable' };
+          }
+          appendVoiceLog(`startListening denied target=mic selectedModel=${selectedModel} device=${selectedInputDevice}`);
+          return { ok: false, error: 'permission_denied', target: 'mic' };
+        }
+      }
+    } else {
+      mlxSupported = variant ? await checkMlxSupported() : false;
+      if (isCancelledBeforeDispatch()) {
+        clearPendingStartIfCurrent();
+        return { ok: false, error: 'cancelled' };
       }
     }
 
@@ -2593,7 +2629,6 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
       abortRemoteSessionForLocalPriority();
     }
 
-    const variant = choiceToSpeechVariant(selectedModel);
     let bin: string | null = null;
     let args: string[];
     let isMlxHelper = false;
@@ -2609,12 +2644,6 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
         // Best-effort temp file cleanup.
       }
     };
-
-    const mlxSupported = variant ? await checkMlxSupported() : false;
-    if (isCancelledBeforeDispatch()) {
-      clearPendingStartIfCurrent();
-      return { ok: false, error: 'cancelled' };
-    }
 
     if (variant && mlxSupported && downloader.isModelReadySync(variant)) {
       const mlxBin = resolveLocalBackendHelperPath();
@@ -2812,6 +2841,19 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
           args.push('--locale', options.locale.trim());
         }
       } else {
+        if (skippedDarwinSpeechPermission) {
+          perms = await requestPermissions();
+          if (isCancelledBeforeDispatch()) {
+            clearPendingStartIfCurrent();
+            return { ok: false, error: 'cancelled' };
+          }
+          if (perms.mic !== 'granted') {
+            clearPendingStartIfCurrent();
+            if (!isGlobalSource) notifyVoiceEvent({ type: 'end' });
+            appendVoiceLog(`startListening denied target=mic selectedModel=${selectedModel} device=${selectedInputDevice}`);
+            return { ok: false, error: 'permission_denied', target: 'mic' };
+          }
+        }
         if (!perms || perms.speech !== 'granted') {
           clearPendingStartIfCurrent();
           if (!isGlobalSource) notifyVoiceEvent({ type: 'end' });
@@ -3138,6 +3180,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
           transport,
           isDefault: rec.isDefault === true,
           isPhysical: rec.isPhysical === true,
+          ...(rec.clamshellClosed === true ? { clamshellClosed: true } : {}),
         });
       }
       cachedInputDevices = next;
@@ -3694,6 +3737,12 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
     setSpeechModel,
     getSpeechModelStatus,
     getSpeechModelStatusSync: computeStatusSync,
+    isLocalModelReadySync: (): boolean => {
+      if (selectedModel === 'system') return true;
+      const variant = choiceToSpeechVariant(selectedModel);
+      if (!variant) return false;
+      return Boolean(mlxWorker && mlxWorker.variant === variant && mlxWorker.state === 'ready');
+    },
     getInputDevices,
     getInputDevicesSync: (): PcAppInputDevice[] => [...cachedInputDevices],
     getSelectedInputDevice,

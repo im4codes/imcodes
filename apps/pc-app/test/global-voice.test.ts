@@ -2376,4 +2376,78 @@ describe('createPcAppGlobalVoice', () => {
       vi.useRealTimers();
     }
   });
+
+  it('shows voiceHud.starting instead of voiceHud.loading when resident local model is ready, and switches to loading only when cold or on ev.loading', async () => {
+    const userDataDir = makeTempDir('imcodes-gv-hud-starting-');
+    const helpers: FakeHelperProcess[] = [];
+    let modelReady = true;
+    let capturedOnEvent: ((ev: PcAppVoiceEvent) => void) | undefined;
+    let resolveStart: ((v: { ok: boolean }) => void) | undefined;
+    const controller = createPcAppGlobalVoice({
+      platform: 'darwin',
+      userDataDir,
+      iconPath: null,
+      getLocale: () => 'zh-CN',
+      getMainWindow: () => ({ isDestroyed: () => false, isFocused: () => true }),
+      getSpeechHelperPath: () => '/usr/local/bin/imcodes-speech',
+      voice: {
+        isLocalModelReadySync: () => modelReady,
+        startListening: vi.fn((opts) => {
+          capturedOnEvent = opts?.onEvent;
+          return new Promise<{ ok: boolean }>((resolve) => { resolveStart = resolve; });
+        }),
+        stopListening: vi.fn(async () => {
+          capturedOnEvent?.({ type: 'end' });
+        }),
+      },
+      spawnHelper: () => {
+        const h = createFakeHelper();
+        helpers.push(h);
+        return h.proc;
+      },
+    });
+    controller.setActiveTarget({
+      serverId: 'srv-1',
+      serverName: 'MainSrv',
+      sessionName: 'deck_cd_brain',
+      label: 'cd',
+      state: 'running',
+      isSub: false,
+      recentMessages: [],
+    });
+    controller.start();
+
+    // 1. Warm ready model -> shows voiceHud.starting, never voiceHud.loading
+    const p1 = controller.toggleDictation();
+    const overlay = helpers[1]!;
+    let show = JSON.parse(overlay.stdinLines[overlay.stdinLines.length - 1]!);
+    expect(show.state).toBe('loading');
+    expect(show.title).toBe(tPcApp('zh-CN', 'voiceHud.starting'));
+    expect(show.title).not.toBe(tPcApp('zh-CN', 'voiceHud.loading'));
+
+    // Re-render during starting (e.g. Tab preview toggle) preserves voiceHud.starting
+    expect(controller.handleForegroundKeyInput({ type: 'keyDown', key: 'Tab', code: 'Tab' })).toBe(true);
+    show = JSON.parse(overlay.stdinLines[overlay.stdinLines.length - 1]!);
+    expect(show.title).toBe(tPcApp('zh-CN', 'voiceHud.starting'));
+
+    // If backend emits explicit loading event, HUD switches to voiceHud.loading
+    capturedOnEvent?.({ type: 'loading' });
+    show = JSON.parse(overlay.stdinLines[overlay.stdinLines.length - 1]!);
+    expect(show.title).toBe(tPcApp('zh-CN', 'voiceHud.loading'));
+
+    resolveStart?.({ ok: true });
+    await p1;
+    expect(controller.handleForegroundKeyInput({ type: 'keyDown', key: 'Escape', code: 'Escape' })).toBe(true);
+    await new Promise((r) => setTimeout(r, 10));
+
+    // 2. Cold model -> shows voiceHud.loading immediately
+    modelReady = false;
+    const p2 = controller.toggleDictation();
+    show = JSON.parse(overlay.stdinLines[overlay.stdinLines.length - 1]!);
+    expect(show.title).toBe(tPcApp('zh-CN', 'voiceHud.loading'));
+    resolveStart?.({ ok: true });
+    await p2;
+
+    await controller.dispose();
+  });
 });

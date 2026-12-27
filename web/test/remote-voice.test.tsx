@@ -108,6 +108,7 @@ import {
   probeRemoteMicPermission,
   refreshRemoteVoiceProviders,
   resetRemoteVoiceClientForTesting,
+  resolvePcAppPhysicalFallbackDeviceId,
   resolveRemoteVoiceRoute,
   selectPreferredBuiltInMicDeviceId,
   selectPrimaryRemoteVoiceProvider,
@@ -11480,6 +11481,32 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       ),
     ).toBe('lg-partial');
     expect(matchPcAppMicDeviceId('uid-missing', pcDevices, desktopInputs)).toBeUndefined();
+    expect(
+      matchPcAppMicDeviceId(
+        'uid-lg',
+        pcDevices,
+        [
+          { kind: 'audioinput', deviceId: 'default', label: 'Default - LG UltraFine Display Audio' },
+          { kind: 'audioinput', deviceId: 'communications', label: 'Communications - LG UltraFine Display Audio' },
+        ],
+      ),
+    ).toBeUndefined();
+    expect(
+      resolvePcAppPhysicalFallbackDeviceId(
+        'lg-usb',
+        'uid-lg',
+        [
+          { uid: 'uid-lg', name: 'LG UltraFine Display Audio', transport: 'usb', isPhysical: true },
+          { uid: 'uid-builtin', name: 'MacBook Pro Microphone', transport: 'builtin', isPhysical: true, clamshellClosed: true },
+          { uid: 'uid-iphone', name: 'KOCA iPhone 16 Microphone', transport: 'continuity', isPhysical: false },
+        ],
+        [
+          { kind: 'audioinput', deviceId: 'lg-usb', label: 'LG UltraFine Display Audio' },
+          { kind: 'audioinput', deviceId: 'builtin-mic', label: 'MacBook Pro Microphone' },
+          { kind: 'audioinput', deviceId: 'iphone-cc', label: 'KOCA iPhone 16 Microphone' },
+        ],
+      ),
+    ).toBeUndefined();
 
     // 2. USB mics are no longer classified as Bluetooth headsets by selectPreferredBuiltInMicDeviceId.
     expect(
@@ -11526,7 +11553,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       apiMocks.fetchRemoteVoiceWsTicket.mockResolvedValueOnce({ ticket: 't-clamshell-1' });
       const sess1 = await startRemoteVoiceSession({ targetDeviceId: 'dev-official', onResult: vi.fn() });
       const audioConstraint1 = (fake.getUserMedia.mock.calls.at(-1)?.[0] as MediaStreamConstraints).audio as MediaTrackConstraints;
-      expect(audioConstraint1.deviceId).toEqual({ ideal: 'lg-usb' });
+      expect(audioConstraint1.deviceId).toEqual({ exact: 'lg-usb' });
       expect(sess1).toBeTruthy();
 
       currentSelectedUid = 'auto';
@@ -11653,7 +11680,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       await vi.waitFor(() => expect(fake.getUserMedia).toHaveBeenCalledTimes(1));
       expect(getInputDeviceMock).toHaveBeenCalledTimes(1);
       const primedAudio = (fake.getUserMedia.mock.calls[0]?.[0] as MediaStreamConstraints).audio as MediaTrackConstraints;
-      expect(primedAudio.deviceId).toEqual({ ideal: 'lg-usb' });
+      expect(primedAudio.deviceId).toEqual({ exact: 'lg-usb' });
 
       // 2. Adopting the primed capture keeps the same USB track without issuing a second getUserMedia.
       FakeWebSocket.instances.length = 0;
@@ -11732,7 +11759,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       expect(getInputDeviceMock).toHaveBeenCalledTimes(2);
       expect(enumerateDevicesMock).toHaveBeenCalledTimes(2);
       const firstAudio = (fake.getUserMedia.mock.calls[0]?.[0] as MediaStreamConstraints).audio as MediaTrackConstraints;
-      expect(firstAudio.deviceId).toEqual({ ideal: 'lg-usb' });
+      expect(firstAudio.deviceId).toEqual({ exact: 'lg-usb' });
 
       // 3. Session adoption reuses the USB track with zero extra getUserMedia calls.
       FakeWebSocket.instances.length = 0;
@@ -11752,7 +11779,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       expect(getInputDeviceMock).toHaveBeenCalledTimes(3);
       expect(enumerateDevicesMock).toHaveBeenCalledTimes(2);
       const secondAudio = (fake.getUserMedia.mock.calls[1]?.[0] as MediaStreamConstraints).audio as MediaTrackConstraints;
-      expect(secondAudio.deviceId).toEqual({ ideal: 'lg-usb' });
+      expect(secondAudio.deviceId).toEqual({ exact: 'lg-usb' });
     } finally {
       cancelRemoteVoiceCapturePrime();
       vi.unstubAllGlobals();
@@ -11766,9 +11793,9 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       { kind: 'audioinput', deviceId: 'lg-usb', label: 'LG UltraFine Display Audio' },
     ];
     const pcDevices = [{ uid: 'uid-lg', name: 'LG UltraFine Display Audio' }];
-    let resolveEnumerate!: (list: Array<Pick<MediaDeviceInfo, 'kind' | 'deviceId' | 'label'>>) => void;
+    const enumerateResolvers: Array<(list: Array<Pick<MediaDeviceInfo, 'kind' | 'deviceId' | 'label'>>) => void> = [];
     const enumerateDevicesMock = vi.fn(() => new Promise<Array<Pick<MediaDeviceInfo, 'kind' | 'deviceId' | 'label'>>>((resolve) => {
-      resolveEnumerate = resolve;
+      enumerateResolvers.push(resolve);
     }));
     const fake = setupFakeWebAudio({ sampleRate: 16_000 });
     Object.defineProperty(navigator, 'userAgent', {
@@ -11788,46 +11815,37 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       },
     });
     try {
-      // 1. Prime path: enumerateDevices hangs for >400ms; getUserMedia starts immediately with system default (no deviceId).
+      // 1. Prime path: enumerateDevices hangs for >400ms on explicit uid-lg -> fails cleanly after bounded timeout (NEVER opens OS default!).
+      const onPrimeErr = vi.fn();
       const token = Symbol('pc-slow-enum-prime');
-      expect(primeRemoteVoiceCapture({ allowPrompt: true, ownerToken: token })).toBe(true);
+      expect(primeRemoteVoiceCapture({ allowPrompt: true, ownerToken: token, onError: onPrimeErr })).toBe(true);
       await vi.advanceTimersByTimeAsync(REMOTE_MIC_RESOLVE_TIMEOUT_MS - 10);
       expect(fake.getUserMedia).toHaveBeenCalledTimes(0);
 
-      await vi.advanceTimersByTimeAsync(20);
-      expect(fake.getUserMedia).toHaveBeenCalledTimes(1);
-      const primeAudio = (fake.getUserMedia.mock.calls[0]?.[0] as MediaStreamConstraints).audio as MediaTrackConstraints;
-      expect(primeAudio.deviceId).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(REMOTE_MIC_RESOLVE_TIMEOUT_MS + 30);
+      expect(fake.getUserMedia).toHaveBeenCalledTimes(0);
+      expect(onPrimeErr).toHaveBeenCalledTimes(1);
+      expect(String(onPrimeErr.mock.calls[0]?.[0] ?? '')).toContain('mic_unavailable:uid-lg');
       cancelRemoteVoiceCapturePrime(token);
 
-      // 2. Direct fallback path (no prime): also proceeds after bounded timeout with system default.
+      // 2. Direct fallback path (no prime): also fails cleanly after bounded timeout without opening OS default.
       FakeWebSocket.instances.length = 0;
       apiMocks.fetchRemoteVoiceWsTicket.mockResolvedValueOnce({ ticket: 't-slow-enum-direct' });
-      let directHandle: ActiveRemoteVoiceSessionHandle | null = null;
       const sessPromise = startRemoteVoiceSession({
         targetDeviceId: 'dev-official',
-        onSessionCreated: (h) => { directHandle = h; },
         onResult: vi.fn(),
         readyTimeoutMs: 1_000,
       });
-      await vi.advanceTimersByTimeAsync(REMOTE_MIC_RESOLVE_TIMEOUT_MS + 20);
-      expect(fake.getUserMedia).toHaveBeenCalledTimes(2);
-      const directAudio = (fake.getUserMedia.mock.calls[1]?.[0] as MediaStreamConstraints).audio as MediaTrackConstraints;
-      expect(directAudio.deviceId).toBeUndefined();
-      const ws = FakeWebSocket.instances.at(-1);
-      if (ws) {
-        ws.emitOpen();
-        const startFrame = ws.sent.map((m) => JSON.parse(m)).find((f) => f.type === 'voice.session.start');
-        if (startFrame) ws.emitMessage({ type: 'voice.session.ready', sessionId: startFrame.sessionId });
-      }
-      expect(directHandle).toBeTruthy();
-      const stopP = directHandle!.stop(true);
-      await vi.advanceTimersByTimeAsync(20);
-      await stopP;
-      await sessPromise;
+      await vi.advanceTimersByTimeAsync(REMOTE_MIC_RESOLVE_TIMEOUT_MS * 2 + 40);
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(fake.getUserMedia).toHaveBeenCalledTimes(0);
+      const directRes = await sessPromise;
+      expect(directRes).toMatchObject({ ok: false, reason: 'mic_unavailable:uid-lg' });
 
-      // 3. Background enumerateDevices finally resolves and populates cache; next utterance uses resolved device immediately.
-      resolveEnumerate(desktopInputs);
+      // 3. Background enumerateDevices finally resolves and populates cache; next utterance uses exact resolved device immediately.
+      for (const resolve of enumerateResolvers) resolve(desktopInputs);
       await Promise.resolve();
       await Promise.resolve();
       await vi.advanceTimersByTimeAsync(10);
@@ -11835,9 +11853,9 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       const tokenCached = Symbol('pc-slow-enum-cached');
       expect(primeRemoteVoiceCapture({ allowPrompt: true, ownerToken: tokenCached })).toBe(true);
       await vi.advanceTimersByTimeAsync(10);
-      expect(fake.getUserMedia).toHaveBeenCalledTimes(3);
-      const cachedAudio = (fake.getUserMedia.mock.calls[2]?.[0] as MediaStreamConstraints).audio as MediaTrackConstraints;
-      expect(cachedAudio.deviceId).toEqual({ ideal: 'lg-usb' });
+      expect(fake.getUserMedia).toHaveBeenCalledTimes(1);
+      const cachedAudio = (fake.getUserMedia.mock.calls[0]?.[0] as MediaStreamConstraints).audio as MediaTrackConstraints;
+      expect(cachedAudio.deviceId).toEqual({ exact: 'lg-usb' });
     } finally {
       cancelRemoteVoiceCapturePrime();
       vi.useRealTimers();
@@ -11846,12 +11864,22 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
     }
   });
 
-  it('falls back from dead specific PC App deviceId (0 onaudioprocess or track ended) to system default on prime/adopted and direct capture, honors healthy callback and cancel cleanup', async () => {
+  it('falls back from dead specific PC App deviceId only to another healthy local physical PC App device, never unconstrained or Continuity/AirPlay/Virtual, and retries explicit device on fresh start', async () => {
     vi.useFakeTimers();
     const desktopInputs: Array<Pick<MediaDeviceInfo, 'kind' | 'deviceId' | 'label'>> = [
       { kind: 'audioinput', deviceId: 'lg-usb', label: 'LG UltraFine Display Audio' },
+      { kind: 'audioinput', deviceId: 'iphone-cc', label: 'KOCA iPhone 16 Microphone' },
+      { kind: 'audioinput', deviceId: 'airplay-mic', label: 'Living Room AirPlay Mic' },
+      { kind: 'audioinput', deviceId: 'virtual-mic', label: 'OrayVirtualAudioDevice' },
+      { kind: 'audioinput', deviceId: 'builtin-mic', label: 'MacBook Pro Microphone' },
     ];
-    const pcDevices = [{ uid: 'uid-lg', name: 'LG UltraFine Display Audio' }];
+    let pcDevices = [
+      { uid: 'uid-lg', name: 'LG UltraFine Display Audio', transport: 'usb', isDefault: false, isPhysical: true },
+      { uid: 'uid-iphone', name: 'KOCA iPhone 16 Microphone', transport: 'continuity', isDefault: true, isPhysical: false },
+      { uid: 'uid-airplay', name: 'Living Room AirPlay Mic', transport: 'airplay', isDefault: false, isPhysical: false },
+      { uid: 'uid-virtual', name: 'OrayVirtualAudioDevice', transport: 'virtual', isDefault: false, isPhysical: false },
+      { uid: 'uid-builtin', name: 'MacBook Pro Microphone', transport: 'builtin', isDefault: false, isPhysical: true },
+    ];
 
     interface MockTrack {
       readyState: 'live' | 'ended';
@@ -11959,7 +11987,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       },
     });
     try {
-      // Case 1: Adopted prime on dead lg-usb delivers 0 callbacks for 2500ms -> falls back seamlessly into SAME active session.
+      // Case 1: Adopted prime on dead lg-usb delivers 0 callbacks -> falls back ONLY to healthy local physical builtin-mic (never Continuity/AirPlay/Virtual or unconstrained).
       FakeWebSocket.instances.length = 0;
       apiMocks.fetchRemoteVoiceWsTicket.mockResolvedValueOnce({ ticket: 't-dead-usb-adopt' });
       const onLevel = vi.fn();
@@ -11967,7 +11995,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       expect(primeRemoteVoiceCapture({ allowPrompt: true, ownerToken: token1, onLevel })).toBe(true);
       await vi.advanceTimersByTimeAsync(10);
       expect(getUserMedia).toHaveBeenCalledTimes(1);
-      expect(((getUserMedia.mock.calls[0]?.[0] as MediaStreamConstraints).audio as MediaTrackConstraints).deviceId).toEqual({ ideal: 'lg-usb' });
+      expect(((getUserMedia.mock.calls[0]?.[0] as MediaStreamConstraints).audio as MediaTrackConstraints).deviceId).toEqual({ exact: 'lg-usb' });
 
       const sess1 = await openSessionReady({
         targetDeviceId: 'dev-official',
@@ -11981,22 +12009,22 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       expect(createdStreams[0]!.track.stop).toHaveBeenCalledTimes(1);
       expect(getUserMedia).toHaveBeenCalledTimes(2);
       const fallbackAudio1 = (getUserMedia.mock.calls[1]?.[0] as MediaStreamConstraints).audio as MediaTrackConstraints;
-      expect(fallbackAudio1.deviceId).toBeUndefined();
+      expect(fallbackAudio1.deviceId).toEqual({ exact: 'builtin-mic' });
 
-      // Default mic delivers audio straight into the SAME adopted session sink.
+      // Fallback physical mic delivers audio straight into the SAME adopted session sink.
       processors[1]!.cb?.({ inputBuffer: { getChannelData: () => new Float32Array(256).fill(0.25) } });
       expect(onLevel).toHaveBeenCalled();
       await abortSession(sess1);
 
-      // Cooldown skips lg-usb on immediate retry before TTL/switch.
-      const tokenCooldown = Symbol('cooldown-skip');
-      expect(primeRemoteVoiceCapture({ allowPrompt: true, ownerToken: tokenCooldown })).toBe(true);
+      // Fresh manual start with explicit uid-lg STILL retries lg-usb (never skipped by _unhealthyMicDeviceUntil).
+      const tokenRetry = Symbol('explicit-retry');
+      expect(primeRemoteVoiceCapture({ allowPrompt: true, ownerToken: tokenRetry })).toBe(true);
       await vi.advanceTimersByTimeAsync(10);
       expect(getUserMedia).toHaveBeenCalledTimes(3);
-      expect(((getUserMedia.mock.calls[2]?.[0] as MediaStreamConstraints).audio as MediaTrackConstraints).deviceId).toBeUndefined();
-      cancelRemoteVoiceCapturePrime(tokenCooldown);
+      expect(((getUserMedia.mock.calls[2]?.[0] as MediaStreamConstraints).audio as MediaTrackConstraints).deviceId).toEqual({ exact: 'lg-usb' });
+      cancelRemoteVoiceCapturePrime(tokenRetry);
 
-      // Case 2: After cache invalidation, direct capture (startWebFallbackCapture) falls back immediately on track 'ended'.
+      // Case 2: After cache invalidation, direct capture falls back to healthy local physical builtin-mic on track 'ended'.
       invalidateRemoteMicDeviceCache();
       FakeWebSocket.instances.length = 0;
       apiMocks.fetchRemoteVoiceWsTicket.mockResolvedValueOnce({ ticket: 't-dead-usb-ended' });
@@ -12008,18 +12036,18 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       });
       expect(sess2.handle).toBeTruthy();
       expect(getUserMedia).toHaveBeenCalledTimes(4);
-      expect(((getUserMedia.mock.calls[3]?.[0] as MediaStreamConstraints).audio as MediaTrackConstraints).deviceId).toEqual({ ideal: 'lg-usb' });
+      expect(((getUserMedia.mock.calls[3]?.[0] as MediaStreamConstraints).audio as MediaTrackConstraints).deviceId).toEqual({ exact: 'lg-usb' });
 
       createdStreams[3]!.track.emitEnded();
       await vi.advanceTimersByTimeAsync(10);
       expect(createdStreams[3]!.track.stop).toHaveBeenCalledTimes(1);
       expect(getUserMedia).toHaveBeenCalledTimes(5);
-      expect(((getUserMedia.mock.calls[4]?.[0] as MediaStreamConstraints).audio as MediaTrackConstraints).deviceId).toBeUndefined();
+      expect(((getUserMedia.mock.calls[4]?.[0] as MediaStreamConstraints).audio as MediaTrackConstraints).deviceId).toEqual({ exact: 'builtin-mic' });
       processors[4]!.cb?.({ inputBuffer: { getChannelData: () => new Float32Array(256).fill(0.25) } });
       expect(onLevel2).toHaveBeenCalled();
       await abortSession(sess2);
 
-      // Case 3: Healthy specific deviceId delivering callback cancels watchdog (no fallback past 2500ms).
+      // Case 3: Healthy specific deviceId delivering callback cancels watchdog (no fallback past watchdog).
       invalidateRemoteMicDeviceCache();
       const tokenHealthy = Symbol('healthy-usb');
       expect(primeRemoteVoiceCapture({ allowPrompt: true, ownerToken: tokenHealthy })).toBe(true);
@@ -12031,7 +12059,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       expect(createdStreams[5]!.track.stop).toHaveBeenCalledTimes(0);
       cancelRemoteVoiceCapturePrime(tokenHealthy);
 
-      // Case 4: Cancel mid-fallback while default getUserMedia is in flight stops late-resolved track cleanly.
+      // Case 4: Cancel mid-fallback while physical fallback getUserMedia is in flight stops late-resolved track cleanly.
       invalidateRemoteMicDeviceCache();
       let resolveLateFallback!: (stream: MediaStream) => void;
       const lateFallbackEntry = createMockStream();
@@ -12053,7 +12081,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       await vi.advanceTimersByTimeAsync(10);
       expect(lateFallbackEntry.track.stop).toHaveBeenCalledTimes(1);
 
-      // Case 5 (Round 2 P0 #1): Adopt prime WHILE default getUserMedia fallback is in flight -> healthy default stream attaches to session; failure reports cleanly.
+      // Case 5: Adopt prime WHILE physical fallback getUserMedia is in flight -> healthy stream attaches to session; failure reports cleanly without unconstrained retry.
       invalidateRemoteMicDeviceCache();
       let resolveMidAdoptFallback!: (stream: MediaStream) => void;
       const midAdoptEntry = createMockStream();
@@ -12098,11 +12126,9 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       await vi.advanceTimersByTimeAsync(10);
       expect(getUserMedia).toHaveBeenCalledTimes(11);
 
-      getUserMedia
-        .mockImplementationOnce(() => new Promise<MediaStream>((_resolve, reject) => {
-          rejectMidAdoptFallback = reject;
-        }))
-        .mockRejectedValueOnce(new Error('default mic retry unavailable'));
+      getUserMedia.mockImplementationOnce(() => new Promise<MediaStream>((_resolve, reject) => {
+        rejectMidAdoptFallback = reject;
+      }));
       createdStreams.at(-1)!.track.emitEnded();
       await vi.advanceTimersByTimeAsync(5);
       expect(getUserMedia).toHaveBeenCalledTimes(12);
@@ -12114,12 +12140,76 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
         onError: onMidAdoptError,
         onResult: vi.fn(),
       });
-      rejectMidAdoptFallback(new Error('default mic unavailable'));
+      rejectMidAdoptFallback(new Error('physical fallback unavailable'));
       await Promise.resolve();
       await Promise.resolve();
       await vi.advanceTimersByTimeAsync(20);
+      // MUST NOT retry with unconstrained { audio: true }!
+      expect(getUserMedia).toHaveBeenCalledTimes(12);
       expect(onMidAdoptFallback.mock.calls.length + onMidAdoptError.mock.calls.length).toBeGreaterThan(0);
       await abortSession(midFailSess);
+
+      // Case 6: No healthy local physical fallback (only Continuity / AirPlay / Virtual remain) -> NO second getUserMedia call, clean mic_stalled error.
+      pcDevices = [
+        { uid: 'uid-lg', name: 'LG UltraFine Display Audio', transport: 'usb', isDefault: false, isPhysical: true },
+        { uid: 'uid-iphone', name: 'KOCA iPhone 16 Microphone', transport: 'continuity', isDefault: true, isPhysical: false },
+        { uid: 'uid-airplay', name: 'Living Room AirPlay Mic', transport: 'airplay', isDefault: false, isPhysical: false },
+        { uid: 'uid-virtual', name: 'OrayVirtualAudioDevice', transport: 'virtual', isDefault: false, isPhysical: false },
+      ];
+      invalidateRemoteMicDeviceCache();
+      const onNoFallbackErr = vi.fn();
+      const tokenNoFallback = Symbol('no-physical-fallback');
+      expect(primeRemoteVoiceCapture({ allowPrompt: true, ownerToken: tokenNoFallback, onError: onNoFallbackErr })).toBe(true);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(getUserMedia).toHaveBeenCalledTimes(13);
+      createdStreams.at(-1)!.track.emitEnded();
+      await Promise.resolve();
+      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(20);
+      expect(getUserMedia).toHaveBeenCalledTimes(13);
+      expect(onNoFallbackErr).toHaveBeenCalledTimes(1);
+      expect(String(onNoFallbackErr.mock.calls[0]?.[0] ?? '')).toContain('mic_stalled:uid-lg');
+
+      // Case 7 (Round 2 P0 #2): Fallback device ALSO stalls (0 callbacks) -> bounded watchdog emits mic_stalled:builtin-mic.
+      pcDevices = [
+        { uid: 'uid-lg', name: 'LG UltraFine Display Audio', transport: 'usb', isDefault: false, isPhysical: true },
+        { uid: 'uid-builtin', name: 'MacBook Pro Microphone', transport: 'builtin', isDefault: false, isPhysical: true },
+      ];
+      invalidateRemoteMicDeviceCache();
+      const onFallbackStallErr = vi.fn();
+      const tokenFallbackStall = Symbol('fallback-also-stalls');
+      expect(primeRemoteVoiceCapture({ allowPrompt: true, ownerToken: tokenFallbackStall, onError: onFallbackStallErr })).toBe(true);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(getUserMedia).toHaveBeenCalledTimes(14);
+      createdStreams.at(-1)!.track.emitEnded();
+      await vi.advanceTimersByTimeAsync(10);
+      expect(getUserMedia).toHaveBeenCalledTimes(15);
+      expect(((getUserMedia.mock.calls[14]?.[0] as MediaStreamConstraints).audio as MediaTrackConstraints).deviceId).toEqual({ exact: 'builtin-mic' });
+      await vi.advanceTimersByTimeAsync(REMOTE_MIC_STARTUP_WATCHDOG_MS + 10);
+      expect(getUserMedia).toHaveBeenCalledTimes(15);
+      expect(onFallbackStallErr).toHaveBeenCalledTimes(1);
+      expect(String(onFallbackStallErr.mock.calls[0]?.[0] ?? '')).toContain('mic_stalled:builtin-mic');
+
+      // Case 8 (Round 2 P0 #2): Cancel while fallback enumerateDevices() is pending -> late resolution triggers ZERO getUserMedia calls.
+      invalidateRemoteMicDeviceCache();
+      const enumMock = navigator.mediaDevices.enumerateDevices as ReturnType<typeof vi.fn>;
+      let resolvePendingFallbackEnum!: (list: typeof desktopInputs) => void;
+      enumMock.mockImplementationOnce(async () => desktopInputs);
+      enumMock.mockImplementationOnce(() => new Promise((resolve) => {
+        resolvePendingFallbackEnum = resolve;
+      }));
+      const tokenCancelEnum = Symbol('cancel-mid-fallback-enum');
+      expect(primeRemoteVoiceCapture({ allowPrompt: true, ownerToken: tokenCancelEnum })).toBe(true);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(getUserMedia).toHaveBeenCalledTimes(16);
+      createdStreams.at(-1)!.track.emitEnded();
+      await Promise.resolve();
+      cancelRemoteVoiceCapturePrime(tokenCancelEnum);
+      resolvePendingFallbackEnum(desktopInputs);
+      await Promise.resolve();
+      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(20);
+      expect(getUserMedia).toHaveBeenCalledTimes(16);
     } finally {
       cancelRemoteVoiceCapturePrime();
       vi.useRealTimers();
@@ -12167,25 +12257,26 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       },
     });
     try {
-      // 1. First utterance resolves unplugged UID -> null (system default), calling enumerateDevices once.
+      // 1. First utterance resolves unplugged explicit UID -> NO OS default getUserMedia, fails cleanly with mic_unavailable:uid-unplugged-usb.
+      const onErr1 = vi.fn();
       const t1 = Symbol('unmatched-1');
-      expect(primeRemoteVoiceCapture({ allowPrompt: true, ownerToken: t1 })).toBe(true);
+      expect(primeRemoteVoiceCapture({ allowPrompt: true, ownerToken: t1, onError: onErr1 })).toBe(true);
       await vi.advanceTimersByTimeAsync(10);
-      expect(enumerateDevicesMock).toHaveBeenCalledTimes(1);
-      expect(fake.getUserMedia).toHaveBeenCalledTimes(1);
-      expect(((fake.getUserMedia.mock.calls[0]?.[0] as MediaStreamConstraints).audio as MediaTrackConstraints).deviceId).toBeUndefined();
+      expect(enumerateDevicesMock).toHaveBeenCalledTimes(2);
+      expect(fake.getUserMedia).toHaveBeenCalledTimes(0);
+      expect(String(onErr1.mock.calls[0]?.[0] ?? '')).toContain('mic_unavailable:uid-unplugged-usb');
       cancelRemoteVoiceCapturePrime(t1);
 
-      // 2. Second utterance within TTL reuses cached unmatched result (ZERO extra enumerateDevices calls).
+      // 2. Second utterance within TTL reuses cached unmatched result (only fallback check runs, still ZERO OS-default getUserMedia).
+      const onErr2 = vi.fn();
       const t2 = Symbol('unmatched-2');
-      expect(primeRemoteVoiceCapture({ allowPrompt: true, ownerToken: t2 })).toBe(true);
+      expect(primeRemoteVoiceCapture({ allowPrompt: true, ownerToken: t2, onError: onErr2 })).toBe(true);
       await vi.advanceTimersByTimeAsync(10);
-      expect(enumerateDevicesMock).toHaveBeenCalledTimes(1);
-      expect(fake.getUserMedia).toHaveBeenCalledTimes(2);
-      expect(((fake.getUserMedia.mock.calls[1]?.[0] as MediaStreamConstraints).audio as MediaTrackConstraints).deviceId).toBeUndefined();
+      expect(fake.getUserMedia).toHaveBeenCalledTimes(0);
+      expect(String(onErr2.mock.calls[0]?.[0] ?? '')).toContain('mic_unavailable:uid-unplugged-usb');
       cancelRemoteVoiceCapturePrime(t2);
 
-      // 3. Replugging USB mic and firing devicechange invalidates cached unmatched UID immediately.
+      // 3. Replugging USB mic and firing devicechange invalidates cached unmatched UID immediately -> exact match!
       connectedDevices = [
         ...connectedDevices,
         { kind: 'audioinput', deviceId: 'lg-usb-replugged', label: 'LG UltraFine Display Audio' },
@@ -12199,23 +12290,25 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       const t3 = Symbol('replugged-after-devicechange');
       expect(primeRemoteVoiceCapture({ allowPrompt: true, ownerToken: t3 })).toBe(true);
       await vi.advanceTimersByTimeAsync(10);
-      expect(enumerateDevicesMock).toHaveBeenCalledTimes(2);
-      expect(((fake.getUserMedia.mock.calls[2]?.[0] as MediaStreamConstraints).audio as MediaTrackConstraints).deviceId).toEqual({ ideal: 'lg-usb-replugged' });
+      expect(fake.getUserMedia).toHaveBeenCalledTimes(1);
+      expect(((fake.getUserMedia.mock.calls[0]?.[0] as MediaStreamConstraints).audio as MediaTrackConstraints).deviceId).toEqual({ exact: 'lg-usb-replugged' });
       cancelRemoteVoiceCapturePrime(t3);
 
       // 4. Switching to another missing UID resolves once, then re-resolves after TTL expires.
       currentUid = 'uid-still-missing';
+      const enumCallsBeforeT4 = enumerateDevicesMock.mock.calls.length;
       const t4 = Symbol('missing-ttl-1');
       expect(primeRemoteVoiceCapture({ allowPrompt: true, ownerToken: t4 })).toBe(true);
       await vi.advanceTimersByTimeAsync(10);
-      expect(enumerateDevicesMock).toHaveBeenCalledTimes(3);
+      expect(enumerateDevicesMock.mock.calls.length).toBeGreaterThan(enumCallsBeforeT4);
       cancelRemoteVoiceCapturePrime(t4);
 
+      const enumCallsBeforeT5 = enumerateDevicesMock.mock.calls.length;
       await vi.advanceTimersByTimeAsync(REMOTE_MIC_UNMATCHED_CACHE_TTL_MS + 100);
       const t5 = Symbol('missing-ttl-expired');
       expect(primeRemoteVoiceCapture({ allowPrompt: true, ownerToken: t5 })).toBe(true);
       await vi.advanceTimersByTimeAsync(10);
-      expect(enumerateDevicesMock).toHaveBeenCalledTimes(4);
+      expect(enumerateDevicesMock.mock.calls.length).toBeGreaterThan(enumCallsBeforeT5);
       cancelRemoteVoiceCapturePrime(t5);
 
       // 5 (Round 2 P0 #2): Late pre-devicechange slow enumerateDevices must NOT overwrite fresh post-devicechange cache.
@@ -12225,16 +12318,18 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
         .mockImplementationOnce(() => new Promise((resolve) => {
           resolveStaleEnum = resolve;
         }))
+        .mockImplementationOnce(() => new Promise(() => {}))
         .mockImplementationOnce(async () => [
           { kind: 'audioinput', deviceId: 'lg-usb-race', label: 'LG UltraFine Display Audio' },
         ]);
       pcDevices = [{ uid: 'uid-replugged-race', name: 'LG UltraFine Display Audio' }];
 
+      const onRaceErr = vi.fn();
       const tRace1 = Symbol('race-stale-start');
-      expect(primeRemoteVoiceCapture({ allowPrompt: true, ownerToken: tRace1 })).toBe(true);
-      await vi.advanceTimersByTimeAsync(REMOTE_MIC_RESOLVE_TIMEOUT_MS + 20);
-      expect(enumerateDevicesMock).toHaveBeenCalledTimes(5);
-      expect(((fake.getUserMedia.mock.calls[5]?.[0] as MediaStreamConstraints).audio as MediaTrackConstraints).deviceId).toBeUndefined();
+      expect(primeRemoteVoiceCapture({ allowPrompt: true, ownerToken: tRace1, onError: onRaceErr })).toBe(true);
+      await vi.advanceTimersByTimeAsync(REMOTE_MIC_RESOLVE_TIMEOUT_MS * 2 + 40);
+      expect(fake.getUserMedia).toHaveBeenCalledTimes(1);
+      expect(String(onRaceErr.mock.calls[0]?.[0] ?? '')).toContain('mic_unavailable:uid-replugged-race');
       // Active recording stays untouched across devicechange.
       const stopCountBeforeDeviceChange = fake.stopTrack.mock.calls.length;
       for (const fn of [...deviceChangeListeners]) fn();
@@ -12244,8 +12339,8 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       const tRace2 = Symbol('race-fresh-after-devicechange');
       expect(primeRemoteVoiceCapture({ allowPrompt: true, ownerToken: tRace2 })).toBe(true);
       await vi.advanceTimersByTimeAsync(10);
-      expect(enumerateDevicesMock).toHaveBeenCalledTimes(6);
-      expect(((fake.getUserMedia.mock.calls[6]?.[0] as MediaStreamConstraints).audio as MediaTrackConstraints).deviceId).toEqual({ ideal: 'lg-usb-race' });
+      expect(fake.getUserMedia).toHaveBeenCalledTimes(2);
+      expect(((fake.getUserMedia.mock.calls[1]?.[0] as MediaStreamConstraints).audio as MediaTrackConstraints).deviceId).toEqual({ exact: 'lg-usb-race' });
       cancelRemoteVoiceCapturePrime(tRace2);
 
       // Release stale pre-devicechange enumerateDevices returning empty list -> must be ignored!
@@ -12254,11 +12349,12 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       await Promise.resolve();
       await vi.advanceTimersByTimeAsync(10);
 
+      const enumCallsBeforeT3 = enumerateDevicesMock.mock.calls.length;
       const tRace3 = Symbol('race-must-stay-fresh');
       expect(primeRemoteVoiceCapture({ allowPrompt: true, ownerToken: tRace3 })).toBe(true);
       await vi.advanceTimersByTimeAsync(10);
-      expect(enumerateDevicesMock).toHaveBeenCalledTimes(6);
-      expect(((fake.getUserMedia.mock.calls[7]?.[0] as MediaStreamConstraints).audio as MediaTrackConstraints).deviceId).toEqual({ ideal: 'lg-usb-race' });
+      expect(enumerateDevicesMock.mock.calls.length).toBe(enumCallsBeforeT3);
+      expect(((fake.getUserMedia.mock.calls[2]?.[0] as MediaStreamConstraints).audio as MediaTrackConstraints).deviceId).toEqual({ exact: 'lg-usb-race' });
       cancelRemoteVoiceCapturePrime(tRace3);
     } finally {
       cancelRemoteVoiceCapturePrime();
@@ -12851,6 +12947,485 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       cleanup();
       resetRemoteVoiceClientForTesting();
       vi.unstubAllGlobals();
+    }
+  });
+
+  it('counterexamples (tsk_3ac6311678 Round 3): fails closed on unknown selection/reject/timeout/pending-write, rejects ambiguous same-name LG devices, and skips direct getUserMedia after cancel during resolution', async () => {
+    vi.useFakeTimers();
+    const fake = setupFakeWebAudio({ sampleRate: 16_000 });
+    Object.defineProperty(navigator, 'userAgent', {
+      configurable: true,
+      value: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)',
+    });
+    const twoLgPc = [
+      { uid: 'uid-lg-1', name: 'LG UltraFine Display Audio', transport: 'usb', isDefault: true, isPhysical: true },
+      { uid: 'uid-lg-2', name: 'LG UltraFine Display Audio', transport: 'usb', isDefault: false, isPhysical: true },
+      { uid: 'uid-iphone', name: 'KOCA iPhone 16 Microphone', transport: 'continuity', isDefault: false, isPhysical: false },
+    ];
+    const twoLgBrowser = [
+      { kind: 'audioinput' as const, deviceId: 'browser-lg-a', label: 'LG UltraFine Display Audio' },
+      { kind: 'audioinput' as const, deviceId: 'browser-lg-b', label: 'LG UltraFine Display Audio' },
+      { kind: 'audioinput' as const, deviceId: 'iphone-cc', label: 'KOCA iPhone 16 Microphone' },
+    ];
+    try {
+      // 1. Two same-name LGs cannot be disambiguated by Chromium label -> matchPcAppMicDeviceId returns undefined for both.
+      expect(matchPcAppMicDeviceId('uid-lg-1', twoLgPc, twoLgBrowser)).toBeUndefined();
+      expect(matchPcAppMicDeviceId('uid-lg-2', twoLgPc, twoLgBrowser)).toBeUndefined();
+      // Even when only 1 browser device exists, 2 distinct CoreAudio UIDs with the same name remain ambiguous.
+      expect(matchPcAppMicDeviceId('uid-lg-1', twoLgPc, [twoLgBrowser[0]!])).toBeUndefined();
+
+      // 2. Ambiguous dual LG with no unique physical fallback -> mic_ambiguous:<uid>, zero getUserMedia calls.
+      let pcDevices = twoLgPc;
+      let browserDevices = twoLgBrowser;
+      let getInputDeviceImpl: () => Promise<string> = async () => 'uid-lg-1';
+      Object.defineProperty(navigator.mediaDevices, 'enumerateDevices', {
+        configurable: true,
+        value: vi.fn(async () => browserDevices),
+      });
+      vi.stubGlobal('__IMCODES_PC_APP__', {
+        isElectron: true,
+        platform: 'darwin',
+        voice: {
+          getInputDevice: () => getInputDeviceImpl(),
+          getInputDevices: vi.fn(async () => pcDevices),
+        },
+      });
+      resetRemoteVoiceClientForTesting();
+      const onAmbigErr = vi.fn();
+      const tAmbig = Symbol('ambig-dual-lg');
+      expect(primeRemoteVoiceCapture({ allowPrompt: true, ownerToken: tAmbig, onError: onAmbigErr })).toBe(true);
+      await vi.advanceTimersByTimeAsync(20);
+      expect(fake.getUserMedia).toHaveBeenCalledTimes(0);
+      expect(String(onAmbigErr.mock.calls[0]?.[0] ?? '')).toContain('mic_ambiguous:uid-lg-1');
+      cancelRemoteVoiceCapturePrime(tAmbig);
+
+      // 3. Ambiguous dual LG + unique physical BuiltIn mic -> skips ambiguous uid-lg-2 & iPhone, opens { exact: 'builtin-mic' }.
+      pcDevices = [
+        ...twoLgPc,
+        { uid: 'uid-builtin', name: 'MacBook Pro Microphone', transport: 'builtin', isDefault: false, isPhysical: true },
+      ];
+      browserDevices = [
+        ...twoLgBrowser,
+        { kind: 'audioinput', deviceId: 'builtin-mic', label: 'MacBook Pro Microphone' },
+      ];
+      resetRemoteVoiceClientForTesting();
+      const tAmbigFb = Symbol('ambig-dual-lg-fallback');
+      expect(primeRemoteVoiceCapture({ allowPrompt: true, ownerToken: tAmbigFb })).toBe(true);
+      await vi.advanceTimersByTimeAsync(20);
+      expect(fake.getUserMedia).toHaveBeenCalledTimes(1);
+      expect(((fake.getUserMedia.mock.calls[0]?.[0] as MediaStreamConstraints).audio as MediaTrackConstraints).deviceId).toEqual({ exact: 'builtin-mic' });
+      cancelRemoteVoiceCapturePrime(tAmbigFb);
+
+      // 4. getInputDevice rejection -> prime AND direct fail closed with mic_selection_unavailable (0 getUserMedia calls).
+      getInputDeviceImpl = () => Promise.reject(new Error('ipc_failed'));
+      resetRemoteVoiceClientForTesting();
+      const onRejErr = vi.fn();
+      const tRej = Symbol('read-rejected');
+      expect(primeRemoteVoiceCapture({ allowPrompt: true, ownerToken: tRej, onError: onRejErr })).toBe(true);
+      await vi.advanceTimersByTimeAsync(20);
+      expect(fake.getUserMedia).toHaveBeenCalledTimes(1);
+      expect(String(onRejErr.mock.calls[0]?.[0] ?? '')).toContain('mic_selection_unavailable');
+      cancelRemoteVoiceCapturePrime(tRej);
+
+      FakeWebSocket.instances.length = 0;
+      apiMocks.fetchRemoteVoiceWsTicket.mockResolvedValueOnce({ ticket: 't-rej-direct' });
+      const rejDirectRes = await startRemoteVoiceSession({ targetDeviceId: 'dev-official', onResult: vi.fn() });
+      expect(rejDirectRes).toMatchObject({ ok: false, reason: 'mic_selection_unavailable' });
+      expect(fake.getUserMedia).toHaveBeenCalledTimes(1);
+
+      // 5. Cold getInputDevice hang >400ms -> prime AND direct fail closed with mic_selection_unavailable (0 getUserMedia calls).
+      getInputDeviceImpl = () => new Promise(() => {});
+      resetRemoteVoiceClientForTesting();
+      const onHangErr = vi.fn();
+      const tHang = Symbol('read-hang');
+      expect(primeRemoteVoiceCapture({ allowPrompt: true, ownerToken: tHang, onError: onHangErr })).toBe(true);
+      await vi.advanceTimersByTimeAsync(REMOTE_MIC_RESOLVE_TIMEOUT_MS + 30);
+      expect(fake.getUserMedia).toHaveBeenCalledTimes(1);
+      expect(String(onHangErr.mock.calls[0]?.[0] ?? '')).toContain('mic_selection_unavailable');
+      cancelRemoteVoiceCapturePrime(tHang);
+
+      FakeWebSocket.instances.length = 0;
+      apiMocks.fetchRemoteVoiceWsTicket.mockResolvedValueOnce({ ticket: 't-hang-direct' });
+      const hangDirectP = startRemoteVoiceSession({ targetDeviceId: 'dev-official', onResult: vi.fn(), readyTimeoutMs: 1_000 });
+      await vi.advanceTimersByTimeAsync(REMOTE_MIC_RESOLVE_TIMEOUT_MS + 30);
+      expect(await hangDirectP).toMatchObject({ ok: false, reason: 'mic_selection_unavailable' });
+      expect(fake.getUserMedia).toHaveBeenCalledTimes(1);
+
+      // 6. Pending setInputDevice write still active at timeout -> mic_selection_unavailable (0 getUserMedia calls).
+      getInputDeviceImpl = async () => 'uid-builtin';
+      resetRemoteVoiceClientForTesting();
+      const neverWrite = new Promise<void>(() => {});
+      invalidateRemoteMicDeviceCache(neverWrite);
+      const onWriteTimeoutErr = vi.fn();
+      const tWrite = Symbol('pending-write-timeout');
+      expect(primeRemoteVoiceCapture({ allowPrompt: true, ownerToken: tWrite, onError: onWriteTimeoutErr })).toBe(true);
+      await vi.advanceTimersByTimeAsync(REMOTE_MIC_RESOLVE_TIMEOUT_MS + 30);
+      expect(fake.getUserMedia).toHaveBeenCalledTimes(1);
+      expect(String(onWriteTimeoutErr.mock.calls[0]?.[0] ?? '')).toContain('mic_selection_unavailable');
+      cancelRemoteVoiceCapturePrime(tWrite);
+
+      // 7. Direct startRemoteVoiceSession cancelled while device resolution is pending -> ZERO getUserMedia calls after resolution!
+      let resolveDirectSelection!: (uid: string) => void;
+      getInputDeviceImpl = () => new Promise<string>((resolve) => { resolveDirectSelection = resolve; });
+      resetRemoteVoiceClientForTesting();
+      FakeWebSocket.instances.length = 0;
+      apiMocks.fetchRemoteVoiceWsTicket.mockResolvedValueOnce({ ticket: 't-cancel-during-resolve' });
+      let directHandle: ActiveRemoteVoiceSessionHandle | null = null;
+      const cancelP = startRemoteVoiceSession({
+        targetDeviceId: 'dev-official',
+        onSessionCreated: (h) => { directHandle = h; },
+        onResult: vi.fn(),
+        readyTimeoutMs: 1_000,
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(directHandle).toBeTruthy();
+      const stopP = directHandle!.stop(true);
+      resolveDirectSelection('uid-builtin');
+      await Promise.resolve();
+      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(30);
+      await stopP;
+      await cancelP;
+      expect(fake.getUserMedia).toHaveBeenCalledTimes(1);
+    } finally {
+      cancelRemoteVoiceCapturePrime();
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+      resetRemoteVoiceClientForTesting();
+    }
+  });
+
+  it('counterexamples (tsk_3ac6311678 Round 4): rejects stale-epoch UID on timeout after switch in prime/direct and blocks substring theft of virtual mic labels', async () => {
+    vi.useFakeTimers();
+    const fake = setupFakeWebAudio({ sampleRate: 16_000 });
+    Object.defineProperty(navigator, 'userAgent', {
+      configurable: true,
+      value: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)',
+    });
+    try {
+      // 1. Reverse ownership: CoreAudio has physical "USB Audio" + virtual "USB Audio Loopback";
+      //    Chromium only exposes "USB Audio Loopback" -> physical fallback MUST reject virtual-browser-id (0 matches, 0 getUserMedia).
+      const usbPlusVirtual = [
+        { uid: 'uid-selected', name: 'Primary Mic', transport: 'usb', isDefault: true, isPhysical: true },
+        { uid: 'uid-usb', name: 'USB Audio', transport: 'usb', isDefault: false, isPhysical: true },
+        { uid: 'uid-virtual-loop', name: 'USB Audio Loopback', transport: 'virtual', isDefault: false, isPhysical: false },
+      ];
+      const browserVirtualOnly = [
+        { kind: 'audioinput' as const, deviceId: 'virtual-browser-id', label: 'USB Audio Loopback' },
+      ];
+      expect(matchPcAppMicDeviceId('uid-usb', usbPlusVirtual, browserVirtualOnly)).toBeUndefined();
+      expect(resolvePcAppPhysicalFallbackDeviceId('selected-browser-id', 'uid-selected', usbPlusVirtual, browserVirtualOnly)).toBeUndefined();
+
+      // Also reject partial match when another native device (non-exact) shares the substring.
+      const usbPlusPro = [
+        { uid: 'uid-selected', name: 'Primary Mic', transport: 'usb', isDefault: true, isPhysical: true },
+        { uid: 'uid-usb', name: 'USB Audio', transport: 'usb', isDefault: false, isPhysical: true },
+        { uid: 'uid-usb-pro', name: 'USB Audio Pro', transport: 'virtual', isDefault: false, isPhysical: false },
+      ];
+      expect(
+        matchPcAppMicDeviceId('uid-usb', usbPlusPro, [{ kind: 'audioinput', deviceId: 'ambig-usb', label: 'USB Audio Pro (Dock)' }]),
+      ).toBeUndefined();
+
+      // Unique partial match still succeeds when no other native device owns or matches it.
+      expect(
+        matchPcAppMicDeviceId('uid-usb', [usbPlusVirtual[1]!], [{ kind: 'audioinput', deviceId: 'unique-usb', label: 'USB Audio (Dock)' }]),
+      ).toBe('unique-usb');
+
+      // End-to-end prime with only virtual-browser-id visible -> ZERO getUserMedia calls.
+      Object.defineProperty(navigator.mediaDevices, 'enumerateDevices', {
+        configurable: true,
+        value: vi.fn(async () => browserVirtualOnly),
+      });
+      vi.stubGlobal('__IMCODES_PC_APP__', {
+        isElectron: true,
+        platform: 'darwin',
+        voice: {
+          getInputDevice: vi.fn(async () => 'uid-selected'),
+          getInputDevices: vi.fn(async () => usbPlusVirtual),
+        },
+      });
+      resetRemoteVoiceClientForTesting();
+      const onVirtErr = vi.fn();
+      const tVirt = Symbol('virtual-theft-guard');
+      expect(primeRemoteVoiceCapture({ allowPrompt: true, ownerToken: tVirt, onError: onVirtErr })).toBe(true);
+      await vi.advanceTimersByTimeAsync(20);
+      expect(fake.getUserMedia).toHaveBeenCalledTimes(0);
+      expect(String(onVirtErr.mock.calls[0]?.[0] ?? '')).toContain('mic_unavailable:uid-selected');
+      cancelRemoteVoiceCapturePrime(tVirt);
+
+      // 2. Stale-epoch timeout after switching lg-a -> lg-b while enumerateDevices hangs -> BOTH prime & direct fail closed (0 getUserMedia).
+      let currentUid = 'uid-lg-a';
+      const switchPcDevices = [
+        { uid: 'uid-lg-a', name: 'LG A', transport: 'usb', isDefault: true, isPhysical: true },
+        { uid: 'uid-lg-b', name: 'LG B', transport: 'usb', isDefault: false, isPhysical: true },
+        { uid: 'uid-builtin', name: 'MacBook Pro Microphone', transport: 'builtin', isDefault: false, isPhysical: true },
+      ];
+      Object.defineProperty(navigator.mediaDevices, 'enumerateDevices', {
+        configurable: true,
+        value: vi.fn(() => new Promise(() => {})),
+      });
+      vi.stubGlobal('__IMCODES_PC_APP__', {
+        isElectron: true,
+        platform: 'darwin',
+        voice: {
+          getInputDevice: vi.fn(async () => currentUid),
+          getInputDevices: vi.fn(async () => switchPcDevices),
+        },
+      });
+      resetRemoteVoiceClientForTesting();
+      // Un-adopted prime: invalidateRemoteMicDeviceCache() bumps epoch AND cancels prime -> 0 getUserMedia.
+      const onSwitchPrimeErr = vi.fn();
+      const tSwitch = Symbol('switch-epoch-prime');
+      expect(primeRemoteVoiceCapture({ allowPrompt: true, ownerToken: tSwitch, onError: onSwitchPrimeErr })).toBe(true);
+      await Promise.resolve();
+      await Promise.resolve();
+      currentUid = 'uid-lg-b';
+      invalidateRemoteMicDeviceCache();
+      await vi.advanceTimersByTimeAsync(REMOTE_MIC_RESOLVE_TIMEOUT_MS + 30);
+      expect(fake.getUserMedia).toHaveBeenCalledTimes(0);
+      cancelRemoteVoiceCapturePrime(tSwitch);
+
+      // Adopted prime: read lg-a, hang enumerateDevices, adopt into session, switch to lg-b (bumps epoch without cancelling), timeout -> 0 getUserMedia & error surfaced.
+      currentUid = 'uid-lg-a';
+      resetRemoteVoiceClientForTesting();
+      FakeWebSocket.instances.length = 0;
+      apiMocks.fetchRemoteVoiceWsTicket.mockResolvedValueOnce({ ticket: 't-switch-epoch-adopted' });
+      const tSwitchAdopted = Symbol('switch-epoch-adopted');
+      expect(primeRemoteVoiceCapture({ allowPrompt: true, ownerToken: tSwitchAdopted })).toBe(true);
+      await Promise.resolve();
+      await Promise.resolve();
+      const adoptedSwitchP = startRemoteVoiceSession({
+        targetDeviceId: 'dev-official',
+        primeOwnerToken: tSwitchAdopted,
+        onResult: vi.fn(),
+        readyTimeoutMs: 2_000,
+      });
+      await vi.advanceTimersByTimeAsync(10);
+      currentUid = 'uid-lg-b';
+      invalidateRemoteMicDeviceCache();
+      await vi.advanceTimersByTimeAsync(REMOTE_MIC_RESOLVE_TIMEOUT_MS + 30);
+      expect(fake.getUserMedia).toHaveBeenCalledTimes(0);
+      const adoptedSwitchRes = await adoptedSwitchP;
+      expect(adoptedSwitchRes).toMatchObject({ ok: false, reason: 'mic_selection_unavailable' });
+
+      // Direct path: read lg-a, hang enumerateDevices, switch to lg-b, timeout -> mic_selection_unavailable (0 getUserMedia).
+      currentUid = 'uid-lg-a';
+      resetRemoteVoiceClientForTesting();
+      FakeWebSocket.instances.length = 0;
+      apiMocks.fetchRemoteVoiceWsTicket.mockResolvedValueOnce({ ticket: 't-switch-epoch-direct' });
+      const directSwitchP = startRemoteVoiceSession({
+        targetDeviceId: 'dev-official',
+        onResult: vi.fn(),
+        readyTimeoutMs: 1_000,
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      currentUid = 'uid-lg-b';
+      invalidateRemoteMicDeviceCache();
+      await vi.advanceTimersByTimeAsync(REMOTE_MIC_RESOLVE_TIMEOUT_MS + 30);
+      expect(await directSwitchP).toMatchObject({ ok: false, reason: 'mic_selection_unavailable' });
+      expect(fake.getUserMedia).toHaveBeenCalledTimes(0);
+    } finally {
+      cancelRemoteVoiceCapturePrime();
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+      resetRemoteVoiceClientForTesting();
+    }
+  });
+
+  it('counterexample (tsk_3ac6311678 Round 5): direct capture skips stale fallback device C when selection switches A -> B during second enumeration', async () => {
+    vi.useFakeTimers();
+    const fake = setupFakeWebAudio({ sampleRate: 16_000 });
+    Object.defineProperty(navigator, 'userAgent', {
+      configurable: true,
+      value: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)',
+    });
+    const pcDevices = [
+      { uid: 'uid-a', name: 'Missing Mic A', transport: 'usb', isDefault: false, isPhysical: true },
+      { uid: 'uid-b', name: 'New Mic B', transport: 'usb', isDefault: false, isPhysical: true },
+      { uid: 'uid-c', name: 'Fallback USB C', transport: 'usb', isDefault: true, isPhysical: true },
+    ];
+    let currentUid = 'uid-a';
+    let resolveSecondEnum!: (list: Array<Pick<MediaDeviceInfo, 'kind' | 'deviceId' | 'label'>>) => void;
+    const enumMock = vi.fn()
+      // 1st enum (initial resolution for uid-a): only C visible -> uid-a unmatched
+      .mockImplementationOnce(async () => [
+        { kind: 'audioinput', deviceId: 'browser-usb-c', label: 'Fallback USB C' },
+      ])
+      // 2nd enum (acquireStalledMicFallbackStream): pending while user switches A -> B
+      .mockImplementationOnce(() => new Promise((resolve) => {
+        resolveSecondEnum = resolve;
+      }));
+    Object.defineProperty(navigator.mediaDevices, 'enumerateDevices', {
+      configurable: true,
+      value: enumMock,
+    });
+    vi.stubGlobal('__IMCODES_PC_APP__', {
+      isElectron: true,
+      platform: 'darwin',
+      voice: {
+        getInputDevice: vi.fn(async () => currentUid),
+        getInputDevices: vi.fn(async () => pcDevices),
+      },
+    });
+    try {
+      resetRemoteVoiceClientForTesting();
+      FakeWebSocket.instances.length = 0;
+      apiMocks.fetchRemoteVoiceWsTicket.mockResolvedValueOnce({ ticket: 't-r5-second-enum-switch' });
+      const sessP = startRemoteVoiceSession({
+        targetDeviceId: 'dev-official',
+        onResult: vi.fn(),
+        readyTimeoutMs: 1_000,
+      });
+      for (let i = 0; i < 20 && enumMock.mock.calls.length < 2; i += 1) {
+        await Promise.resolve();
+      }
+      expect(enumMock).toHaveBeenCalledTimes(2);
+      // User switches A -> B while 2nd enumeration is in flight!
+      currentUid = 'uid-b';
+      invalidateRemoteMicDeviceCache();
+      resolveSecondEnum([
+        { kind: 'audioinput', deviceId: 'browser-usb-c', label: 'Fallback USB C' },
+        { kind: 'audioinput', deviceId: 'browser-usb-b', label: 'New Mic B' },
+      ]);
+      for (let i = 0; i < 10; i += 1) {
+        await Promise.resolve();
+      }
+      await vi.advanceTimersByTimeAsync(20);
+      expect(await sessP).toMatchObject({ ok: false, reason: 'mic_selection_unavailable' });
+      expect(fake.getUserMedia).toHaveBeenCalledTimes(0);
+    } finally {
+      cancelRemoteVoiceCapturePrime();
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+      resetRemoteVoiceClientForTesting();
+    }
+  });
+
+  it('counterexample (tsk_3ac6311678 Round 6): adopted prime stalled watchdog reports mic_selection_unavailable (0 extra opens) when selection switches during fallback enum', async () => {
+    vi.useFakeTimers();
+    const fake = setupFakeWebAudio({ sampleRate: 16_000 });
+    Object.defineProperty(navigator, 'userAgent', {
+      configurable: true,
+      value: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)',
+    });
+    const pcDevices = [
+      { uid: 'uid-a', name: 'Primary Mic A', transport: 'usb', isDefault: true, isPhysical: true },
+      { uid: 'uid-b', name: 'New Mic B', transport: 'usb', isDefault: false, isPhysical: true },
+      { uid: 'uid-c', name: 'Fallback USB C', transport: 'usb', isDefault: false, isPhysical: true },
+    ];
+    try {
+      // Sub-case 1: 2nd enum resolves with candidates after switching A -> B during watchdog fallback.
+      let currentUid = 'uid-a';
+      let resolveFallbackEnum!: (list: Array<Pick<MediaDeviceInfo, 'kind' | 'deviceId' | 'label'>>) => void;
+      const enumMock = vi.fn()
+        .mockImplementationOnce(async () => [
+          { kind: 'audioinput', deviceId: 'browser-usb-a', label: 'Primary Mic A' },
+          { kind: 'audioinput', deviceId: 'browser-usb-c', label: 'Fallback USB C' },
+        ])
+        .mockImplementationOnce(() => new Promise((resolve) => {
+          resolveFallbackEnum = resolve;
+        }));
+      Object.defineProperty(navigator.mediaDevices, 'enumerateDevices', {
+        configurable: true,
+        value: enumMock,
+      });
+      vi.stubGlobal('__IMCODES_PC_APP__', {
+        isElectron: true,
+        platform: 'darwin',
+        voice: {
+          getInputDevice: vi.fn(async () => currentUid),
+          getInputDevices: vi.fn(async () => pcDevices),
+        },
+      });
+      resetRemoteVoiceClientForTesting();
+      FakeWebSocket.instances.length = 0;
+      apiMocks.fetchRemoteVoiceWsTicket.mockResolvedValueOnce({ ticket: 't-r6-adopted-watchdog-resolve' });
+      const token1 = Symbol('r6-adopted-watchdog-1');
+      expect(primeRemoteVoiceCapture({ allowPrompt: true, ownerToken: token1 })).toBe(true);
+      for (let i = 0; i < 20 && fake.getUserMedia.mock.calls.length < 1; i += 1) {
+        await Promise.resolve();
+      }
+      expect(fake.getUserMedia).toHaveBeenCalledTimes(1);
+      const sess1P = startRemoteVoiceSession({
+        targetDeviceId: 'dev-official',
+        primeOwnerToken: token1,
+        onResult: vi.fn(),
+        readyTimeoutMs: 5_000,
+      });
+      await vi.advanceTimersByTimeAsync(10);
+      // Let browser-usb-a stall (watchdog clears old audio graph and starts 2nd enum).
+      await vi.advanceTimersByTimeAsync(REMOTE_MIC_STARTUP_WATCHDOG_MS + 20);
+      for (let i = 0; i < 20 && enumMock.mock.calls.length < 2; i += 1) {
+        await Promise.resolve();
+      }
+      expect(enumMock).toHaveBeenCalledTimes(2);
+      // Switch A -> B while fallback enum is in flight.
+      currentUid = 'uid-b';
+      invalidateRemoteMicDeviceCache();
+      resolveFallbackEnum([
+        { kind: 'audioinput', deviceId: 'browser-usb-c', label: 'Fallback USB C' },
+        { kind: 'audioinput', deviceId: 'browser-usb-b', label: 'New Mic B' },
+      ]);
+      for (let i = 0; i < 10; i += 1) {
+        await Promise.resolve();
+      }
+      await vi.advanceTimersByTimeAsync(20);
+      expect(await sess1P).toMatchObject({ ok: false, reason: 'mic_selection_unavailable' });
+      expect(fake.getUserMedia).toHaveBeenCalledTimes(1);
+
+      // Sub-case 2: 2nd enum rejects after switching A -> B during watchdog fallback.
+      currentUid = 'uid-a';
+      fake.getUserMedia.mockClear();
+      let rejectFallbackEnum!: (err: unknown) => void;
+      const enumMock2 = vi.fn()
+        .mockImplementationOnce(async () => [
+          { kind: 'audioinput', deviceId: 'browser-usb-a', label: 'Primary Mic A' },
+          { kind: 'audioinput', deviceId: 'browser-usb-c', label: 'Fallback USB C' },
+        ])
+        .mockImplementationOnce(() => new Promise((_resolve, reject) => {
+          rejectFallbackEnum = reject;
+        }));
+      Object.defineProperty(navigator.mediaDevices, 'enumerateDevices', {
+        configurable: true,
+        value: enumMock2,
+      });
+      resetRemoteVoiceClientForTesting();
+      FakeWebSocket.instances.length = 0;
+      apiMocks.fetchRemoteVoiceWsTicket.mockResolvedValueOnce({ ticket: 't-r6-adopted-watchdog-reject' });
+      const token2 = Symbol('r6-adopted-watchdog-2');
+      expect(primeRemoteVoiceCapture({ allowPrompt: true, ownerToken: token2 })).toBe(true);
+      for (let i = 0; i < 20 && fake.getUserMedia.mock.calls.length < 1; i += 1) {
+        await Promise.resolve();
+      }
+      expect(fake.getUserMedia).toHaveBeenCalledTimes(1);
+      const sess2P = startRemoteVoiceSession({
+        targetDeviceId: 'dev-official',
+        primeOwnerToken: token2,
+        onResult: vi.fn(),
+        readyTimeoutMs: 5_000,
+      });
+      await vi.advanceTimersByTimeAsync(10);
+      await vi.advanceTimersByTimeAsync(REMOTE_MIC_STARTUP_WATCHDOG_MS + 20);
+      for (let i = 0; i < 20 && enumMock2.mock.calls.length < 2; i += 1) {
+        await Promise.resolve();
+      }
+      expect(enumMock2).toHaveBeenCalledTimes(2);
+      currentUid = 'uid-b';
+      invalidateRemoteMicDeviceCache();
+      rejectFallbackEnum(new Error('enum_failed'));
+      for (let i = 0; i < 10; i += 1) {
+        await Promise.resolve();
+      }
+      await vi.advanceTimersByTimeAsync(20);
+      expect(await sess2P).toMatchObject({ ok: false, reason: 'mic_selection_unavailable' });
+      expect(fake.getUserMedia).toHaveBeenCalledTimes(1);
+    } finally {
+      cancelRemoteVoiceCapturePrime();
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+      resetRemoteVoiceClientForTesting();
     }
   });
 });
