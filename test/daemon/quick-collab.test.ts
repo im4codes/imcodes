@@ -1352,12 +1352,39 @@ describe('Quick-Collab daemon runtime & MCP tools', () => {
     expect(outcomeD).toBe('failed');
     expect(dispatchSpy.mock.calls.length).toBe(dispatchBeforeDrop);
 
-    // Case E: Runtime rejects after claim -> daemon sends mode='release' with the exact claimToken
+    // Case E: Runtime rejects after claim & release succeeds -> daemon sends release AND STILL schedules online retry!
+    clearOnlinePendingDrainRetryTimerForTests();
     const relBodies: Array<Record<string, unknown>> = [];
+    let relDispatchAttempts = 0;
     const relDeps = {
       ...okDeps,
-      dispatchMessage: async () => 'capacity_exhausted' as const,
-      fetchImpl: (async (_url: string | URL | Request, init?: RequestInit) => {
+      retryDelayMs: 10,
+      dispatchMessage: async () => {
+        relDispatchAttempts += 1;
+        return relDispatchAttempts === 1 ? ('capacity_exhausted' as const) : ('sent' as const);
+      },
+      fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
+        if (String(url).includes('/pending')) {
+          return new Response(JSON.stringify({
+            messages: [{
+              messageId: 'qcm_race_5',
+              correlationId: 'qcc_race_5',
+              threadId: 'qct_race_5',
+              originServerId: 'srv-1',
+              originServerName: 'mini',
+              originSessionKey: 'deck_cd_brain',
+              originAlias: 'mini:cd',
+              targetServerId: 'srv-2',
+              targetSessionKey: 'deck_sub_race',
+              targetKind: 'sub',
+              targetAlias: 'race',
+              body: 'release me',
+              hopCount: 1,
+              expiresAt: 100_000,
+              createdAt: 10_000,
+            }],
+          }), { status: 200 });
+        }
         const body = init?.body ? JSON.parse(String(init.body)) : {};
         relBodies.push(body);
         if (body.mode === 'claim') {
@@ -1389,10 +1416,11 @@ describe('Quick-Collab daemon runtime & MCP tools', () => {
       expiresAt: 100_000,
       createdAt: 10_000,
     }, relDeps);
-    await new Promise((r) => setTimeout(r, 10));
+    await new Promise((r) => setTimeout(r, 60));
     expect(outcomeE).toBe('failed');
-    expect(relBodies).toHaveLength(2);
+    expect(relDispatchAttempts).toBe(2);
     expect(relBodies[1]).toEqual({ messageId: 'qcm_race_5', mode: 'release', claimToken: relBodies[0]!.claimToken });
+    expect(relBodies.at(-1)).toEqual({ messageId: 'qcm_race_5', claimToken: relBodies[2]!.claimToken });
 
     // Case F (Round 4 P0 #2): Dropped claim response while WS stays online triggers bounded retry drain & delivers ONCE
     clearOnlinePendingDrainRetryTimerForTests();

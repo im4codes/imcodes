@@ -433,17 +433,17 @@ function createFakeQuickCollabDb() {
         .sort((a, b) => (a.claim_expires_at ?? 0) - (b.claim_expires_at ?? 0) || a.id.localeCompare(b.id))
         .slice(0, 50) as T[];
     }
-    if (s.startsWith('UPDATE quick_collab_messages SET claim_token = NULL, claim_expires_at = NULL, updated_at = $1 WHERE id = $2 AND status = $3 AND claim_expires_at IS NOT NULL AND claim_expires_at <= $1 RETURNING *')) {
-      const nowParam = params[0] as number;
+    if (s.startsWith('UPDATE quick_collab_messages SET claim_token = NULL, claim_expires_at = $1, updated_at = $2 WHERE id = $3 AND status = $4 AND claim_expires_at IS NOT NULL AND claim_expires_at <= $2 RETURNING *')) {
+      const nowParam = params[1] as number;
       const row = messages.find(
-        (r) => r.id === params[1]
-          && r.status === params[2]
+        (r) => r.id === params[2]
+          && r.status === params[3]
           && r.claim_expires_at != null
           && r.claim_expires_at <= nowParam,
       );
       if (!row) return [] as T[];
       row.claim_token = null;
-      row.claim_expires_at = null;
+      row.claim_expires_at = Number(params[0]);
       row.updated_at = nowParam;
       return [row] as T[];
     }
@@ -529,24 +529,24 @@ function createFakeQuickCollabDb() {
       }
       return [] as T[];
     }
-    if (s.startsWith('UPDATE quick_collab_messages SET claim_token = NULL, claim_expires_at = NULL, updated_at = $1 WHERE target_server_id = $2 AND id = ANY($3::text[]) AND status = $4 AND claim_token = $5')) {
-      const ids = params[2] as string[];
+    if (s.startsWith('UPDATE quick_collab_messages SET claim_token = NULL, claim_expires_at = $1, updated_at = $2 WHERE target_server_id = $3 AND id = ANY($4::text[]) AND status = $5 AND claim_token = $6')) {
+      const ids = params[3] as string[];
       for (const r of messages) {
-        if (r.target_server_id === params[1] && ids.includes(r.id) && r.status === params[3] && r.claim_token === params[4]) {
+        if (r.target_server_id === params[2] && ids.includes(r.id) && r.status === params[4] && r.claim_token === params[5]) {
           r.claim_token = null;
-          r.claim_expires_at = null;
-          r.updated_at = params[0] as number;
+          r.claim_expires_at = Number(params[0]);
+          r.updated_at = params[1] as number;
         }
       }
       return [] as T[];
     }
-    if (s.startsWith('UPDATE quick_collab_messages SET claim_token = NULL, claim_expires_at = NULL, updated_at = $1 WHERE target_server_id = $2 AND id = ANY($3::text[]) AND status = $4')) {
-      const ids = params[2] as string[];
+    if (s.startsWith('UPDATE quick_collab_messages SET claim_token = NULL, claim_expires_at = $1, updated_at = $2 WHERE target_server_id = $3 AND id = ANY($4::text[]) AND status = $5')) {
+      const ids = params[3] as string[];
       for (const r of messages) {
-        if (r.target_server_id === params[1] && ids.includes(r.id) && r.status === params[3]) {
+        if (r.target_server_id === params[2] && ids.includes(r.id) && r.status === params[4]) {
           r.claim_token = null;
-          r.claim_expires_at = null;
-          r.updated_at = params[0] as number;
+          r.claim_expires_at = Number(params[0]);
+          r.updated_at = params[1] as number;
         }
       }
       return [] as T[];
@@ -764,7 +764,7 @@ function createFakeQuickCollabDb() {
     if (s.includes('FROM quick_collab_messages WHERE target_server_id = $1 AND status = $2 AND expires_at > $3')) {
       const hasCursor = s.includes('created_at > $4');
       const nowParam = params[2] as number;
-      const checkLease = s.includes('claim_expires_at IS NULL OR claim_expires_at <= $3');
+      const checkLease = s.includes('claim_token IS NULL OR claim_expires_at IS NULL OR claim_expires_at <= $3');
       const afterTs = hasCursor ? (params[3] as number) : 0;
       const afterId = hasCursor ? (params[4] as string) : '';
       const lim = (hasCursor ? params[5] : params[3]) as number;
@@ -773,7 +773,7 @@ function createFakeQuickCollabDb() {
           (r) => r.target_server_id === params[0]
             && r.status === params[1]
             && r.expires_at > nowParam
-            && (!checkLease || r.claim_expires_at == null || r.claim_expires_at <= nowParam)
+            && (!checkLease || r.claim_token == null || r.claim_expires_at == null || r.claim_expires_at <= nowParam)
             && (!hasCursor || r.created_at > afterTs || (r.created_at === afterTs && r.id > afterId)),
         )
         .sort((a, b) => a.created_at - b.created_at || a.id.localeCompare(b.id))
@@ -2180,15 +2180,62 @@ describe('Quick-Collab @Agent server routes', () => {
     expect(losers).toHaveLength(1);
     expect(fake.messages.find((m) => m.id === raceClaimMsgId)?.claim_token).toBe(winners[0]!.claimTokens[raceClaimMsgId]);
 
-    // --- Round 4 REWORK P0 #2: Online daemon (WS connected, no reconnect) recovers expired lease via sweeper push ---
+    // --- Round 4/5 REWORK P0 #2: Online daemon recovers even when first sweep push fails OR after successful release ---
     framesByServer.clear();
+    let failNextPush = true;
+    __setQuickCollabRuntimeDepsForTests({
+      getBridge: (serverId) => ({
+        isDaemonConnected: () => connectedServers.has(serverId),
+        trySendQuickCollabFrame: (frame: Record<string, unknown>) => {
+          if (failNextPush || !connectedServers.has(serverId)) return false;
+          const list = framesByServer.get(serverId) ?? [];
+          list.push(frame);
+          framesByServer.set(serverId, list);
+          return true;
+        },
+        tryBroadcastToBrowsers: (payload: Record<string, unknown>) => {
+          const list = broadcastsByServer.get(serverId) ?? [];
+          list.push(payload);
+          broadcastsByServer.set(serverId, list);
+          return true;
+        },
+      }) as any,
+      publishNotify: async () => false,
+      now: () => mockNow,
+    });
+
+    // Pass 1: push fails transiently -> row MUST keep non-null claim_expires_at retry deadline (claim_token=null)
     const afterRaceLease = mockNow + QUICK_COLLAB_LIMITS.CLAIM_LEASE_MS + 2_000;
-    const sweptCount = await sweepExpiredQuickCollabClaims(fake.db, afterRaceLease);
-    expect(sweptCount).toBe(1);
-    expect(fake.messages.find((m) => m.id === raceClaimMsgId)?.claim_token).toBeNull();
+    expect(await sweepExpiredQuickCollabClaims(fake.db, afterRaceLease)).toBe(1);
+    const afterFailRow = fake.messages.find((m) => m.id === raceClaimMsgId)!;
+    expect(afterFailRow.claim_token).toBeNull();
+    expect(afterFailRow.claim_expires_at).toBe(afterRaceLease + QUICK_COLLAB_LIMITS.CLAIM_LEASE_MS);
+    expect((framesByServer.get('srv-1') ?? []).length).toBe(0);
+
+    // Pass 2: after backoff window, sweeper automatically retries and succeeds!
+    failNextPush = false;
+    const secondSweepAt = afterFailRow.claim_expires_at! + 1_000;
+    expect(await sweepExpiredQuickCollabClaims(fake.db, secondSweepAt)).toBe(1);
     const pushedFrame = (framesByServer.get('srv-1') ?? []).find(
       (f) => f.type === QUICK_COLLAB_WS_MSG.DELIVER && (f as any).message.messageId === raceClaimMsgId,
     );
     expect(pushedFrame).toBeTruthy();
+
+    // Successful release clears claim_token while keeping non-null retry deadline
+    await app.request(`${QUICK_COLLAB_API_PATH}/ack`, {
+      method: 'POST',
+      headers: daemonHeaders('srv-1', 'tok-srv-1'),
+      body: JSON.stringify({ messageId: raceClaimMsgId, mode: 'claim', claimToken: 'rel-tok' }),
+    });
+    const relOk = await app.request(`${QUICK_COLLAB_API_PATH}/ack`, {
+      method: 'POST',
+      headers: daemonHeaders('srv-1', 'tok-srv-1'),
+      body: JSON.stringify({ messageId: raceClaimMsgId, mode: 'release', claimToken: 'rel-tok' }),
+    });
+    expect(relOk.status).toBe(200);
+    const releasedRow = fake.messages.find((m) => m.id === raceClaimMsgId)!;
+    expect(releasedRow.status).toBe('pending');
+    expect(releasedRow.claim_token).toBeNull();
+    expect(releasedRow.claim_expires_at).not.toBeNull();
   });
 });

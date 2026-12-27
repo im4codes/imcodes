@@ -198,37 +198,41 @@ export async function sweepExpiredQuickCollabClaims(
       LIMIT 50`,
     [QUICK_COLLAB_MESSAGE_STATUS.PENDING, now],
   );
+  const nextRetryAt = now + QUICK_COLLAB_LIMITS.CLAIM_LEASE_MS;
   let recovered = 0;
   for (const row of expiredRows) {
-    const cleared = await db.queryOne<QuickCollabMessageRow>(
+    // Keep claim_expires_at non-null as the throttled next-retry deadline while clearing
+    // claim_token so the row remains immediately claimable AND guaranteed to be re-swept
+    // if this push/notify fails or the pod exits before delivery is confirmed.
+    const rescheduled = await db.queryOne<QuickCollabMessageRow>(
       `UPDATE quick_collab_messages
           SET claim_token = NULL,
-              claim_expires_at = NULL,
-              updated_at = $1
-        WHERE id = $2
-          AND status = $3
+              claim_expires_at = $1,
+              updated_at = $2
+        WHERE id = $3
+          AND status = $4
           AND claim_expires_at IS NOT NULL
-          AND claim_expires_at <= $1
+          AND claim_expires_at <= $2
         RETURNING *`,
-      [now, row.id, QUICK_COLLAB_MESSAGE_STATUS.PENDING],
+      [nextRetryAt, now, row.id, QUICK_COLLAB_MESSAGE_STATUS.PENDING],
     );
-    if (!cleared) continue;
-    const localSent = await deliverQuickCollabMessageOnPod(db, cleared.id, cleared.target_server_id, now);
+    if (!rescheduled) continue;
+    const localSent = await deliverQuickCollabMessageOnPod(db, rescheduled.id, rescheduled.target_server_id, now);
     if (!localSent) {
       const targetServer = await db.queryOne<CollabServerRecord>(
         `SELECT id, node_id, user_id, name, node_role, revoked_at, status, last_heartbeat_at
            FROM servers
           WHERE id = $1
           LIMIT 1`,
-        [cleared.target_server_id],
+        [rescheduled.target_server_id],
       );
       if (targetServer && await resolveServerOnline(targetServer, now)) {
         await runtimeDeps.publishNotify(db, {
           kind: QUICK_COLLAB_NOTIFY_KINDS.DELIVER,
-          messageId: cleared.id,
-          serverId: cleared.target_server_id,
-          correlationId: cleared.correlation_id,
-          ...(cleared.thread_id ? { threadId: cleared.thread_id } : {}),
+          messageId: rescheduled.id,
+          serverId: rescheduled.target_server_id,
+          correlationId: rescheduled.correlation_id,
+          ...(rescheduled.thread_id ? { threadId: rescheduled.thread_id } : {}),
         }).catch(() => false);
       }
     }
@@ -2479,7 +2483,7 @@ quickCollabRoutes.get('/pending', async (c) => {
             WHERE target_server_id = $1
               AND status = $2
               AND expires_at > $3
-              AND (claim_expires_at IS NULL OR claim_expires_at <= $3)
+              AND (claim_token IS NULL OR claim_expires_at IS NULL OR claim_expires_at <= $3)
               AND (created_at > $4 OR (created_at = $4 AND id > $5))
             ORDER BY created_at ASC, id ASC
             LIMIT $6`
@@ -2488,7 +2492,7 @@ quickCollabRoutes.get('/pending', async (c) => {
             WHERE target_server_id = $1
               AND status = $2
               AND expires_at > $3
-              AND (claim_expires_at IS NULL OR claim_expires_at <= $3)
+              AND (claim_token IS NULL OR claim_expires_at IS NULL OR claim_expires_at <= $3)
             ORDER BY created_at ASC, id ASC
             LIMIT $4`,
       hasMsgCursor
@@ -2769,22 +2773,25 @@ quickCollabRoutes.post('/ack', async (c) => {
   }
 
   if (mode === 'release') {
+    const nextRetryAt = now + QUICK_COLLAB_LIMITS.CLAIM_LEASE_MS;
+    // Clear claim_token so the row is immediately claimable again, while retaining
+    // a non-null claim_expires_at retry deadline so the sweeper keeps retrying online.
     await c.env.DB.execute(
       providedClaimToken
         ? `UPDATE quick_collab_messages
-              SET claim_token = NULL, claim_expires_at = NULL, updated_at = $1
-            WHERE target_server_id = $2
-              AND id = ANY($3::text[])
-              AND status = $4
-              AND claim_token = $5`
+              SET claim_token = NULL, claim_expires_at = $1, updated_at = $2
+            WHERE target_server_id = $3
+              AND id = ANY($4::text[])
+              AND status = $5
+              AND claim_token = $6`
         : `UPDATE quick_collab_messages
-              SET claim_token = NULL, claim_expires_at = NULL, updated_at = $1
-            WHERE target_server_id = $2
-              AND id = ANY($3::text[])
-              AND status = $4`,
+              SET claim_token = NULL, claim_expires_at = $1, updated_at = $2
+            WHERE target_server_id = $3
+              AND id = ANY($4::text[])
+              AND status = $5`,
       providedClaimToken
-        ? [now, authResult.auth.serverId, messageIds, QUICK_COLLAB_MESSAGE_STATUS.PENDING, providedClaimToken]
-        : [now, authResult.auth.serverId, messageIds, QUICK_COLLAB_MESSAGE_STATUS.PENDING],
+        ? [nextRetryAt, now, authResult.auth.serverId, messageIds, QUICK_COLLAB_MESSAGE_STATUS.PENDING, providedClaimToken]
+        : [nextRetryAt, now, authResult.auth.serverId, messageIds, QUICK_COLLAB_MESSAGE_STATUS.PENDING],
     );
     return c.json({ ok: true, count: messageIds.length });
   }

@@ -733,10 +733,8 @@ export async function deliverQuickCollabPayload(
       cancelWaitingQuickCollabMirror(dispatchMessageId, target.name, true);
     }
     if (claimToken) {
-      void postDaemonQuickCollabJson('/ack', { messageId: payload.messageId, claimToken, mode: 'release' }, deps)
-        .then((released) => {
-          if (!released) scheduleOnlinePendingDrainRetry(deps);
-        });
+      void postDaemonQuickCollabJson('/ack', { messageId: payload.messageId, claimToken, mode: 'release' }, deps);
+      scheduleOnlinePendingDrainRetry(deps);
     }
     logger.warn({ err, messageId: payload.messageId }, 'Quick-collab dispatch into target session failed');
     return 'failed';
@@ -748,10 +746,8 @@ export async function deliverQuickCollabPayload(
       cancelWaitingQuickCollabMirror(dispatchMessageId, target.name, true);
     }
     if (claimToken) {
-      void postDaemonQuickCollabJson('/ack', { messageId: payload.messageId, claimToken, mode: 'release' }, deps)
-        .then((released) => {
-          if (!released) scheduleOnlinePendingDrainRetry(deps);
-        });
+      void postDaemonQuickCollabJson('/ack', { messageId: payload.messageId, claimToken, mode: 'release' }, deps);
+      scheduleOnlinePendingDrainRetry(deps);
     }
     logger.warn(
       { messageId: payload.messageId, targetSessionKey: target.name, dispatchResult },
