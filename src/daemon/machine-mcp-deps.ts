@@ -27,7 +27,13 @@ import {
   extractMachineKvmFeatures,
 } from '../../shared/controlled-node-capabilities.js';
 import { NODE_ROLE, defaultRemoteExecShellForOs, type MachineExecHttpReason } from '../../shared/remote-exec.js';
-import { COMPUTER_USE_UNLOCK_SCREEN_TOOL, type ComputerUseHttpReason } from '../../shared/computer-use.js';
+import {
+  COMPUTER_USE_UI_TREE_BLOCKLIST_API_PATH,
+  COMPUTER_USE_UNLOCK_SCREEN_TOOL,
+  DEFAULT_UI_TREE_BLOCKLIST_APPS,
+  parseStoredUiTreeBlocklistPref,
+  type ComputerUseHttpReason,
+} from '../../shared/computer-use.js';
 import { FS_GENERIC_ERROR_CODES } from '../../shared/fs-error-codes.js';
 import { FILE_PATH_HANDLE_ERROR } from '../../shared/transport/file-transfer.js';
 import {
@@ -122,7 +128,8 @@ export interface DaemonMachineToolDepsOverrides {
   setControlledMachineRemark?: typeof clientSetControlledMachineRemark;
   listMachineGroups?: typeof clientListMachineGroups;
   setMachineGroupMembership?: typeof clientSetMachineGroupMembership;
-  localComputerUseCall?: (input: { tool: Parameters<NonNullable<MachineToolDeps['computerUseCall']>>[0]['tool']; arguments?: Record<string, unknown>; timeoutMs?: number; signal?: AbortSignal }) => Promise<ComputerUseToolResult> | ComputerUseToolResult;
+  localComputerUseCall?: (input: { tool: Parameters<NonNullable<MachineToolDeps['computerUseCall']>>[0]['tool']; arguments?: Record<string, unknown>; timeoutMs?: number; signal?: AbortSignal; uiTreeBlocklist?: string[] }) => Promise<ComputerUseToolResult> | ComputerUseToolResult;
+  fetch?: typeof globalThis.fetch;
   resourceOwner?: SessionResourceOwnerIdentity | null;
   loadSharedMachineAuthority?: () => Promise<string | null>;
   refreshSharedMachineAuthority?: RefreshSharedMachineAuthorityFn;
@@ -203,7 +210,57 @@ function machineDispatchFailureReason(
   return MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE;
 }
 
-async function defaultLocalComputerUseCall(input: { tool: Parameters<NonNullable<MachineToolDeps['computerUseCall']>>[0]['tool']; arguments?: Record<string, unknown>; timeoutMs?: number; signal?: AbortSignal; resourceOwner?: SessionResourceOwnerIdentity }): Promise<ComputerUseToolResult> {
+export const UI_TREE_BLOCKLIST_CACHE_TTL_MS = 15_000;
+const UI_TREE_BLOCKLIST_FETCH_TIMEOUT_MS = 2_500;
+
+export function createUiTreeBlocklistResolver(
+  load: () => Promise<DaemonCredential | null>,
+  fetchImpl: typeof globalThis.fetch = globalThis.fetch,
+  now: () => number = Date.now,
+): (signal?: AbortSignal) => Promise<string[]> {
+  let cache: { key: string; apps: string[]; expiresAt: number } | null = null;
+  return async (signal?: AbortSignal): Promise<string[]> => {
+    const creds = await load().catch(() => null);
+    if (!creds) return [...DEFAULT_UI_TREE_BLOCKLIST_APPS];
+    const cacheKey = `${creds.serverUrl}|${creds.serverId}`;
+    const ts = now();
+    if (cache && cache.key === cacheKey && ts < cache.expiresAt) {
+      return [...cache.apps];
+    }
+    const controller = new AbortController();
+    const onParentAbort = () => controller.abort();
+    signal?.addEventListener('abort', onParentAbort, { once: true });
+    const timer = setTimeout(() => controller.abort(), UI_TREE_BLOCKLIST_FETCH_TIMEOUT_MS);
+    try {
+      const base = creds.serverUrl.replace(/\/+$/u, '');
+      const res = await fetchImpl(`${base}${COMPUTER_USE_UI_TREE_BLOCKLIST_API_PATH}`, {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${creds.token}`,
+        },
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        const fallback = [...DEFAULT_UI_TREE_BLOCKLIST_APPS];
+        cache = { key: cacheKey, apps: fallback, expiresAt: now() + UI_TREE_BLOCKLIST_CACHE_TTL_MS };
+        return fallback;
+      }
+      const data = await res.json().catch(() => null);
+      const apps = parseStoredUiTreeBlocklistPref(data);
+      cache = { key: cacheKey, apps, expiresAt: now() + UI_TREE_BLOCKLIST_CACHE_TTL_MS };
+      return [...apps];
+    } catch {
+      const fallback = [...DEFAULT_UI_TREE_BLOCKLIST_APPS];
+      cache = { key: cacheKey, apps: fallback, expiresAt: now() + UI_TREE_BLOCKLIST_CACHE_TTL_MS };
+      return fallback;
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onParentAbort);
+    }
+  };
+}
+
+async function defaultLocalComputerUseCall(input: { tool: Parameters<NonNullable<MachineToolDeps['computerUseCall']>>[0]['tool']; arguments?: Record<string, unknown>; timeoutMs?: number; signal?: AbortSignal; resourceOwner?: SessionResourceOwnerIdentity; uiTreeBlocklist?: string[] }): Promise<ComputerUseToolResult> {
   if (input.tool === COMPUTER_USE_UNLOCK_SCREEN_TOOL) {
     return {
       outcome: 'not_dispatched',
@@ -218,6 +275,7 @@ async function defaultLocalComputerUseCall(input: { tool: Parameters<NonNullable
     ...(input.arguments ? { arguments: input.arguments } : {}),
     ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
     ...(input.resourceOwner ? { resourceOwner: input.resourceOwner } : {}),
+    ...(input.uiTreeBlocklist !== undefined ? { uiTreeBlocklist: input.uiTreeBlocklist } : {}),
   }, {
     ...(input.signal ? { signal: input.signal } : {}),
   });
@@ -272,7 +330,16 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
   const remarkClient = overrides.setControlledMachineRemark ?? clientSetControlledMachineRemark;
   const listGroupsClient = overrides.listMachineGroups ?? clientListMachineGroups;
   const setMembershipClient = overrides.setMachineGroupMembership ?? clientSetMachineGroupMembership;
-  const localComputerUse = overrides.localComputerUseCall ?? defaultLocalComputerUseCall;
+  const resolveUiTreeBlocklist = createUiTreeBlocklistResolver(load, overrides.fetch ?? globalThis.fetch);
+  const localComputerUse = overrides.localComputerUseCall ?? (async (input) => {
+    const uiTreeBlocklist = input.tool === COMPUTER_USE_UNLOCK_SCREEN_TOOL
+      ? undefined
+      : await resolveUiTreeBlocklist(input.signal);
+    return defaultLocalComputerUseCall({
+      ...input,
+      ...(uiTreeBlocklist !== undefined ? { uiTreeBlocklist } : {}),
+    });
+  });
   const resourceOwner = overrides.resourceOwner ?? undefined;
   const loadSharedMachineAuthority = overrides.loadSharedMachineAuthority ?? (async () => null);
 

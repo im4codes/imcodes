@@ -3185,7 +3185,21 @@
     "theme_desc": "Follows your device appearance by default, or locks the interface to Dark or Light mode.",
     "replay_guide_title": "New-user walkthrough",
     "replay_guide_desc": "Reopen the workspace role selector and step-by-step button guide anytime.",
-    "replay_guide_btn": "Replay guide"
+    "replay_guide_btn": "Replay guide",
+    "ui_tree_blocklist": {
+      "title": "UI Tree Scan Blocklist",
+      "hint": "UI tree / accessibility scans skip apps in this list (WeChat is protected by default, covering WeChat.exe, Weixin.exe, 微信, and com.tencent.xinwechat). Use screenshot or AIKVMbox instead.",
+      "placeholder": "App or process name (e.g. WeChat, Telegram)",
+      "add": "Add",
+      "remove_aria": "Remove {{app}}",
+      "reset_default": "Restore default",
+      "empty": "No apps blocked. UI tree scanning is allowed for all apps.",
+      "error_empty": "Enter an app name.",
+      "error_duplicate": "{{app}} is already in the list.",
+      "error_too_long": "App name must be {{max}} characters or fewer.",
+      "error_max_count": "You can block up to {{max}} apps.",
+      "error_save_failed": "Failed to save blocklist. Please try again."
+    }
   },
   "capabilities": {
     "eyebrow": "Portable AI capabilities",

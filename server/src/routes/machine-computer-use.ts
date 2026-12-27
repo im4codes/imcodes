@@ -8,11 +8,18 @@ import { daemonPodRebalancer } from '../ws/daemon-pod-rebalance.js';
 import { registerPendingComputerUse, cancelPendingComputerUse } from '../ws/computer-use-registry.js';
 import { DAEMON_COMMAND_TYPES } from '../../../shared/daemon-command-types.js';
 import {
+  COMPUTER_USE_ACCESSIBILITY_TREE_TOOL,
   COMPUTER_USE_HTTP_REASON,
+  COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY,
   COMPUTER_USE_UNLOCK_SCREEN_TOOL,
+  CONTROLLED_NODE_UI_TREE_BLOCKLIST_CAPABILITY,
   computerUseDefaultTimeoutMs,
   computerUseMaxTimeoutMs,
   encodeComputerUseHttpEnvelope,
+  formatUiTreeAppBlockedError,
+  formatUiTreeAppBlockedMessage,
+  matchBlockedUiTreeApp,
+  parseStoredUiTreeBlocklistPref,
   parseUnlockScreenResult,
   validateComputerUseFrame,
   validateComputerUseResultFrame,
@@ -21,6 +28,7 @@ import {
   type ComputerUseOutcome,
   type ComputerUseResult,
 } from '../../../shared/computer-use.js';
+import { getUserPref } from '../db/queries.js';
 import { CONTROLLED_NODE_AUTO_UNLOCK_CAPABILITY } from '../../../shared/controlled-node-auto-unlock.js';
 import { validateControlledNodeCapabilities } from '../../../shared/controlled-node-capabilities.js';
 import { DAEMON_MSG } from '../../../shared/daemon-events.js';
@@ -154,8 +162,68 @@ async function recordActionDenialSafe(
   }
 }
 
+function optionalStringValue(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim().length > 0 ? value.trim() : undefined;
+}
+
+function findPreflightBlockedUiTreeApp(
+  frame: ComputerUseFrame,
+  blocklist: readonly string[],
+): string | null {
+  if (blocklist.length === 0) return null;
+  const args = frame.arguments;
+  if (frame.tool === COMPUTER_USE_ACCESSIBILITY_TREE_TOOL || frame.tool === 'get_app_state') {
+    return matchBlockedUiTreeApp([optionalStringValue(args?.app)], blocklist);
+  }
+  if (frame.tool === 'action_batch' && Array.isArray(args?.steps)) {
+    const topApp = optionalStringValue(args.app) ?? optionalStringValue(args.expectedApp);
+    for (const step of args.steps) {
+      if (!step || typeof step !== 'object' || Array.isArray(step)) continue;
+      const stepRec = step as Record<string, unknown>;
+      if (stepRec.tool !== COMPUTER_USE_ACCESSIBILITY_TREE_TOOL && stepRec.tool !== 'get_app_state') continue;
+      const stepArgs = stepRec.arguments && typeof stepRec.arguments === 'object' && !Array.isArray(stepRec.arguments)
+        ? stepRec.arguments as Record<string, unknown>
+        : undefined;
+      const matched = matchBlockedUiTreeApp([optionalStringValue(stepArgs?.app) ?? topApp], blocklist);
+      if (matched) return matched;
+    }
+  }
+  return null;
+}
+
+function downgradeLegacyBlockedReturnState(
+  frame: ComputerUseFrame,
+  blocklist: readonly string[],
+): ComputerUseFrame {
+  const args = frame.arguments;
+  if (!args || blocklist.length === 0) return frame;
+  const rawReturnState = typeof args.returnStateAfter === 'string' ? args.returnStateAfter : undefined;
+  const effectiveReturnState = rawReturnState ?? (frame.tool === 'action_batch' ? 'app_state' : 'none');
+  if (effectiveReturnState !== 'app_state' && effectiveReturnState !== 'snapshot') return frame;
+  const explicitHit = matchBlockedUiTreeApp(
+    [optionalStringValue(args.app), optionalStringValue(args.expectedApp)],
+    blocklist,
+  );
+  if (!explicitHit) return frame;
+  return {
+    ...frame,
+    arguments: {
+      ...args,
+      returnStateAfter: 'none',
+    },
+  };
+}
+
 export function createMachineComputerUseRoutes(dispatcher?: ComputerUseDispatcher) {
   const routes = new Hono<{ Bindings: Env }>();
+
+  routes.get('/ui-tree-blocklist', async (c) => {
+    const auth = await resolveAuth(c);
+    if (!auth) return c.json({ error: COMPUTER_USE_HTTP_REASON.SCOPED_AUTH }, 401);
+    if (auth.nodeRole === NODE_ROLE.CONTROLLED) return c.json({ error: COMPUTER_USE_HTTP_REASON.SCOPED_AUTH }, 403);
+    const raw = await getUserPref(c.env.DB, auth.userId, COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY);
+    return c.json({ apps: parseStoredUiTreeBlocklistPref(raw) });
+  });
 
   routes.post('/', async (c) => {
     const auth = await resolveAuth(c);
@@ -270,6 +338,36 @@ export function createMachineComputerUseRoutes(dispatcher?: ComputerUseDispatche
         return denyUnlockScreen('target_auto_unlock_not_configured');
       }
     }
+    const blocklistOwnerUserId = operational.target.user_id ?? auth.userId;
+    const targetCaps = validateControlledNodeCapabilities(operational.target.controlled_capabilities);
+    const targetSupportsUiTreeBlocklist = targetCaps.ok
+      && targetCaps.value.includes(CONTROLLED_NODE_UI_TREE_BLOCKLIST_CAPABILITY);
+    let outboundFrame: ComputerUseFrame = v.value;
+    if (!isUnlockScreen) {
+      const rawBlocklist = await getUserPref(
+        c.env.DB,
+        blocklistOwnerUserId,
+        COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY,
+      );
+      const blocklist = parseStoredUiTreeBlocklistPref(rawBlocklist);
+      const preflightBlockedApp = findPreflightBlockedUiTreeApp(v.value, blocklist);
+      if (preflightBlockedApp) {
+        return c.json(encodeComputerUseHttpEnvelope('tool_error', {
+          correlationId,
+          ok: false,
+          tool: v.value.tool,
+          content: [{ type: 'text', text: formatUiTreeAppBlockedMessage(preflightBlockedApp) }],
+          durationMs: 0,
+          error: formatUiTreeAppBlockedError(preflightBlockedApp),
+        }));
+      }
+      if (targetSupportsUiTreeBlocklist) {
+        outboundFrame = { ...v.value, uiTreeBlocklist: blocklist };
+      } else {
+        outboundFrame = downgradeLegacyBlockedReturnState(v.value, blocklist);
+      }
+    }
+
     const requiresExecuteAudit = machineActionRequiresExecute(action);
     let auditHandle: MachineExecAuditHandle | undefined;
     if (requiresExecuteAudit) {
@@ -364,7 +462,7 @@ export function createMachineComputerUseRoutes(dispatcher?: ComputerUseDispatche
     let dispatch: { online: boolean; result?: ComputerUseResult };
     try {
       const dispatchToTarget = dispatcher ?? defaultDispatcher.bind(null, c.env.DB);
-      dispatch = await dispatchToTarget(targetId, v.value, computerUseRelayDeadlineMs(v.value));
+      dispatch = await dispatchToTarget(targetId, outboundFrame, computerUseRelayDeadlineMs(outboundFrame));
     } catch {
       if (requiresExecuteAudit) {
         settleExecAuditResultSafe(c.env.DB, targetId, correlationId, {

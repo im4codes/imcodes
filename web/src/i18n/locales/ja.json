@@ -3185,7 +3185,21 @@
     "theme_desc": "既定ではシステムの外観に従い、ダークまたはライトに固定することもできます。",
     "replay_guide_title": "新規ユーザーガイド",
     "replay_guide_desc": "用途選択カードとステップごとのボタンガイドをいつでも再表示できます。",
-    "replay_guide_btn": "ガイドを再再生"
+    "replay_guide_btn": "ガイドを再再生",
+    "ui_tree_blocklist": {
+      "title": "UI ツリースキャン除外リスト",
+      "hint": "UI ツリー / アクセシビリティのスキャンはこのリストのアプリをスキップします（既定で WeChat を保護し、WeChat.exe / Weixin.exe / 微信 / com.tencent.xinwechat を対象とします）。代わりにスクリーンショットまたは AIKVMbox を使用してください。",
+      "placeholder": "アプリ名またはプロセス名（例: WeChat, Telegram）",
+      "add": "追加",
+      "remove_aria": "{{app}} を削除",
+      "reset_default": "既定に戻す",
+      "empty": "ブロック対象のアプリはありません。すべてのアプリの UI ツリースキャンが許可されています。",
+      "error_empty": "アプリ名を入力してください。",
+      "error_duplicate": "{{app}} は既にリストにあります。",
+      "error_too_long": "アプリ名は {{max}} 文字以内で入力してください。",
+      "error_max_count": "最大 {{max}} 個のアプリまで登録できます。",
+      "error_save_failed": "リストの保存に失敗しました。再試行してください。"
+    }
   },
   "capabilities": {
     "eyebrow": "ポータブル AI 機能",

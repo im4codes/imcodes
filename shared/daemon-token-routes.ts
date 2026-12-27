@@ -22,6 +22,7 @@ import {
 } from './cloud-docs.js';
 import { WORKER_SESSION_SNAPSHOT_ROUTE_SEGMENT } from './worker-session-snapshot.js';
 import { CONTROLLED_NODE_ARTIFACT_UPGRADE_PATH } from './controlled-node-artifacts.js';
+import { COMPUTER_USE_UI_TREE_BLOCKLIST_API_PATH } from './computer-use.js';
 import { USAGE_INGEST_ROUTE_SUFFIX } from './usage-analytics.js';
 import { PORT_FORWARD_API_PATH } from './port-forward.js';
 import { VOICE_HOTWORDS_API_PATH } from './voice-hotwords.js';
@@ -98,6 +99,7 @@ export const DAEMON_TOKEN_ROUTES: readonly DaemonTokenRoute[] = [
   full('POST', '/api/machine/exec/list'),
   full('POST', '/api/machine/exec/stop'),
   full('POST', '/api/machine/computer-use'),
+  full('GET', COMPUTER_USE_UI_TREE_BLOCKLIST_API_PATH),
   full('POST', PORT_FORWARD_API_PATH),
   full('GET', PORT_FORWARD_API_PATH),
   full('DELETE', PORT_FORWARD_API_PATH),

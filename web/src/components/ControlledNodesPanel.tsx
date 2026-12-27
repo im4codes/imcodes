@@ -131,6 +131,7 @@ import {
   subscribeControlledNodeTargetGroupRolloutChanged,
 } from '../controlled-node-rollout-sync.js';
 import { VerificationMachinesSection } from './VerificationMachinesSection.js';
+import { UiTreeBlocklistSection } from './UiTreeBlocklistSection.js';
 import {
   REMOTE_DESKTOP_ACCESS_LIMITS,
   normalizeRemoteDesktopSavedDeviceCustomName,
@@ -2805,6 +2806,7 @@ export function ControlledNodesPanel({
             );
           })}
         </ul>
+        <UiTreeBlocklistSection compact />
       </section>
 
       )}

@@ -3185,7 +3185,21 @@
     "theme_desc": "Sigue la apariencia del dispositivo de forma predeterminada o fija la interfaz en modo oscuro o claro.",
     "replay_guide_title": "Guía para nuevos usuarios",
     "replay_guide_desc": "Vuelve a abrir el selector de rol y el recorrido paso a paso cuando lo necesites.",
-    "replay_guide_btn": "Repetir guía"
+    "replay_guide_btn": "Repetir guía",
+    "ui_tree_blocklist": {
+      "title": "Lista de bloqueo de escaneo del árbol de UI",
+      "hint": "Los escaneos del árbol de UI y accesibilidad omiten las apps de esta lista (WeChat está protegido por defecto, cubriendo WeChat.exe, Weixin.exe, 微信 y com.tencent.xinwechat). Usa screenshot o AIKVMbox en su lugar.",
+      "placeholder": "Nombre de app o proceso (ej. WeChat, Telegram)",
+      "add": "Agregar",
+      "remove_aria": "Quitar {{app}}",
+      "reset_default": "Restaurar predeterminado",
+      "empty": "No hay apps bloqueadas. Se permite escanear el árbol de UI de todas las apps.",
+      "error_empty": "Introduce un nombre de app.",
+      "error_duplicate": "{{app}} ya está en la lista.",
+      "error_too_long": "El nombre no puede superar {{max}} caracteres.",
+      "error_max_count": "Puedes bloquear hasta {{max}} apps.",
+      "error_save_failed": "No se pudo guardar la lista. Inténtalo de nuevo."
+    }
   },
   "capabilities": {
     "eyebrow": "Capacidades de IA portátiles",

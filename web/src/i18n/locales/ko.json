@@ -3185,7 +3185,21 @@
     "theme_desc": "기본적으로 기기 화면 설정을 따르며, 다크 또는 라이트 모드로 고정할 수도 있습니다.",
     "replay_guide_title": "신규 사용자 안내",
     "replay_guide_desc": "언제든 역할 선택 카드와 단계별 버튼 안내를 다시 열 수 있습니다.",
-    "replay_guide_btn": "안내 다시 보기"
+    "replay_guide_btn": "안내 다시 보기",
+    "ui_tree_blocklist": {
+      "title": "UI 트리 스캔 차단 목록",
+      "hint": "UI 트리 / 접근성 스캔은 이 목록의 앱을 건너뜁니다(기본값은 WeChat 보호: WeChat.exe, Weixin.exe, 微信, com.tencent.xinwechat 포함). 대신 스크린샷 또는 AIKVMbox를 사용하세요.",
+      "placeholder": "앱 또는 프로세스 이름 (예: WeChat, Telegram)",
+      "add": "추가",
+      "remove_aria": "{{app}} 제거",
+      "reset_default": "기본값 복원",
+      "empty": "차단된 앱이 없습니다. 모든 앱의 UI 트리 스캔이 허용됩니다.",
+      "error_empty": "앱 이름을 입력하세요.",
+      "error_duplicate": "{{app}} 항목이 이미 목록에 있습니다.",
+      "error_too_long": "앱 이름은 {{max}}자 이하로 입력하세요.",
+      "error_max_count": "최대 {{max}}개의 앱까지 차단할 수 있습니다.",
+      "error_save_failed": "차단 목록 저장에 실패했습니다. 다시 시도하세요."
+    }
   },
   "capabilities": {
     "eyebrow": "이식 가능한 AI 기능",
