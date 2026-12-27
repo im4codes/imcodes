@@ -1,7 +1,8 @@
 import { resolveEffectiveSessionModel, type SessionModelMetadata } from '@shared/session-model.js';
 import { getCurrentAuthScopeKey, registerAuthScopedCleanup } from './stores/auth-scope.js';
+import { CODEX_MODEL_STORAGE_KEY } from './stores/auth-storage-keys.js';
 
-export const CODEX_MODEL_STORAGE_KEY = 'imcodes-codex-model';
+export { CODEX_MODEL_STORAGE_KEY };
 const CODEX_MODEL_SESSION_STORAGE_PREFIX = `${CODEX_MODEL_STORAGE_KEY}:`;
 let authCleanupRegistered = false;
 
@@ -29,6 +30,7 @@ function ensureAuthCleanup(): void {
   authCleanupRegistered = true;
   registerAuthScopedCleanup(clearCodexModelPreferences, { scope: 'storage' });
 }
+ensureAuthCleanup();
 
 interface CodexPreferenceSession extends SessionModelMetadata {
   name?: string | null;

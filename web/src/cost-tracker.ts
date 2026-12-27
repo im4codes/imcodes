@@ -4,6 +4,7 @@
  * Only Claude Code emits costUsd; Codex and Gemini are token-only.
  */
 import { getCurrentAuthScopeKey, registerAuthScopedCleanup } from './stores/auth-scope.js';
+import { COST_LEDGER_STORAGE_KEY, COST_SESSION_HWM_PREFIX } from './stores/auth-storage-keys.js';
 
 export interface CostTrackerScope {
   serverId?: string | null;
@@ -11,8 +12,8 @@ export interface CostTrackerScope {
   accountUserId?: string | null;
 }
 
-const LEDGER_KEY = 'rcc_cost_ledger';
-const SESSION_HWM_PREFIX = 'rcc_cost_s_';
+const LEDGER_KEY = COST_LEDGER_STORAGE_KEY;
+const SESSION_HWM_PREFIX = COST_SESSION_HWM_PREFIX;
 let authCleanupRegistered = false;
 
 function ensureAuthCleanup(): void {
@@ -20,6 +21,7 @@ function ensureAuthCleanup(): void {
   authCleanupRegistered = true;
   registerAuthScopedCleanup(clearCostTracker, { scope: 'storage' });
 }
+ensureAuthCleanup();
 
 function ledgerKeyForScope(scope?: CostTrackerScope): string {
   const authKey = getCurrentAuthScopeKey(scope?.externalRelayOrigin, scope?.accountUserId);

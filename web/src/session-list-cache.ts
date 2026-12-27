@@ -3,8 +3,9 @@ import type { SessionInfo } from './types.js';
 import { isNavigableMainSession } from './session-list-merge.js';
 import { writeCriticalStorageItemDetailed } from './local-storage-quota.js';
 import { getCurrentAuthScopeKey, getCurrentAuthUserId, registerAuthScopedCleanup } from './stores/auth-scope.js';
+import { SESSION_LIST_CACHE_STORAGE_KEY } from './stores/auth-storage-keys.js';
 
-export const SESSION_LIST_CACHE_STORAGE_KEY = 'imcodes_session_list_cache_v1';
+export { SESSION_LIST_CACHE_STORAGE_KEY };
 export const MAX_CACHED_SERVERS = 16;
 
 let authCleanupRegistered = false;
@@ -16,6 +17,7 @@ function ensureAuthCleanup(): void {
     clearCachedServerSessions();
   }, { scope: 'storage' });
 }
+ensureAuthCleanup();
 
 function scopedServerBucketKey(
   serverId: string,

@@ -8,6 +8,12 @@
  */
 import * as api from '../api.js';
 import { getFileRelayUser } from '../r2-relay-preference.js';
+import {
+  AUTH_SCOPED_LOCAL_STORAGE_EXACT_KEYS,
+  AUTH_SCOPED_LOCAL_STORAGE_PREFIXES,
+  AUTH_SCOPED_SESSION_STORAGE_PREFIXES,
+  PENDING_UPLOAD_DB_NAME,
+} from './auth-storage-keys.js';
 
 export interface CurrentAuthScope {
   origin: string;
@@ -25,9 +31,16 @@ export interface AuthScopedCleanupOptions {
    *   (`userA -> userB`), signed-in primary origin switch, or explicit test trigger.
    */
   scope?: AuthScopedCleanupScope;
+  /** Optional stable owner identifier so fallback sweeps skip resources already owned by a live module. */
+  owner?: string;
 }
 
-const cleanupListeners = new Map<() => void, AuthScopedCleanupScope>();
+interface RegisteredCleanupEntry {
+  scope: AuthScopedCleanupScope;
+  owner?: string;
+}
+
+const cleanupListeners = new Map<() => void, RegisteredCleanupEntry>();
 let apiSubscription: (() => void) | null = null;
 let fallbackEpoch = 0;
 let lastOrigin = '';
@@ -122,15 +135,73 @@ export function getCurrentAuthEpoch(): number {
   return fallbackEpoch;
 }
 
+function sweepStorageByKeysAndPrefixes(
+  storage: Storage | null | undefined,
+  exactKeys: readonly string[],
+  prefixes: readonly string[],
+): void {
+  if (!storage) return;
+  try {
+    for (const key of exactKeys) {
+      try { storage.removeItem(key); } catch { /* ignore */ }
+    }
+    const keysToRemove: string[] = [];
+    const len = typeof storage.length === 'number' ? storage.length : 0;
+    if (typeof storage.key === 'function') {
+      for (let i = 0; i < len; i += 1) {
+        const key = storage.key(i);
+        if (key && prefixes.some((prefix) => key.startsWith(prefix))) {
+          keysToRemove.push(key);
+        }
+      }
+    }
+    for (const key of keysToRemove) {
+      try { storage.removeItem(key); } catch { /* ignore */ }
+    }
+  } catch {
+    // Ignore restricted/unavailable storage.
+  }
+}
+
+function purgeAuthScopedPersistentStorage(registeredOwners: ReadonlySet<string>): void {
+  try {
+    const ls = typeof localStorage !== 'undefined' ? localStorage : null;
+    sweepStorageByKeysAndPrefixes(ls, AUTH_SCOPED_LOCAL_STORAGE_EXACT_KEYS, AUTH_SCOPED_LOCAL_STORAGE_PREFIXES);
+  } catch { /* ignore */ }
+  try {
+    const ss = typeof window !== 'undefined' && window.sessionStorage
+      ? window.sessionStorage
+      : (typeof sessionStorage !== 'undefined' ? sessionStorage : null);
+    sweepStorageByKeysAndPrefixes(ss, [], AUTH_SCOPED_SESSION_STORAGE_PREFIXES);
+  } catch { /* ignore */ }
+  // When pending-upload-store has not been imported yet in this runtime, no live
+  // DB handle exists here, so deleting the database clears unvisited user files
+  // cleanly without blocking on an active connection.
+  if (!registeredOwners.has(PENDING_UPLOAD_DB_NAME)) {
+    try {
+      if (typeof indexedDB !== 'undefined' && typeof indexedDB.deleteDatabase === 'function') {
+        const req = indexedDB.deleteDatabase(PENDING_UPLOAD_DB_NAME);
+        req.onerror = () => undefined;
+        req.onblocked = () => undefined;
+      }
+    } catch { /* ignore */ }
+  }
+}
+
 function runCleanupListeners(mode: AuthScopedCleanupScope): void {
   fallbackEpoch += 1;
-  for (const [listener, scope] of Array.from(cleanupListeners.entries())) {
-    if (mode === 'memory' && scope === 'storage') continue;
+  const registeredOwners = new Set<string>();
+  for (const [listener, entry] of Array.from(cleanupListeners.entries())) {
+    if (mode === 'memory' && entry.scope === 'storage') continue;
+    if (entry.owner) registeredOwners.add(entry.owner);
     try {
       listener();
     } catch {
       // Never let one cache cleanup block the rest.
     }
+  }
+  if (mode === 'storage') {
+    purgeAuthScopedPersistentStorage(registeredOwners);
   }
 }
 
@@ -203,7 +274,7 @@ export function registerAuthScopedCleanup(
   opts?: AuthScopedCleanupOptions,
 ): () => void {
   ensureApiSubscription();
-  cleanupListeners.set(cleanup, opts?.scope ?? 'memory');
+  cleanupListeners.set(cleanup, { scope: opts?.scope ?? 'memory', ...(opts?.owner ? { owner: opts.owner } : {}) });
   return () => {
     cleanupListeners.delete(cleanup);
   };

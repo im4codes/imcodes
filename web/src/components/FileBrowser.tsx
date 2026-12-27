@@ -357,6 +357,7 @@ function ensureFileBrowserSnapshotCleanup(): void {
   fileBrowserSnapshotCleanupRegistered = true;
   registerAuthScopedCleanup(clearFileBrowserSnapshots, { scope: 'storage' });
 }
+ensureFileBrowserSnapshotCleanup();
 
 function buildFileBrowserSnapshotKey(
   startPath: string,

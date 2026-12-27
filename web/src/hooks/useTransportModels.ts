@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback, useRef } from 'preact/hooks';
 import { DAEMON_MSG } from '@shared/daemon-events.js';
 import { TRANSPORT_MSG } from '@shared/transport-events.js';
 import { getCurrentAuthScopeKey, registerAuthScopedCleanup } from '../stores/auth-scope.js';
+import { TRANSPORT_MODELS_STORAGE_PREFIX } from '../stores/auth-storage-keys.js';
 import type { WsClient } from '../ws-client.js';
 import {
   CODEBUDDY_CHINA_DEFAULT_MODEL,
@@ -75,6 +76,7 @@ function ensureAuthCleanup(): void {
   registerAuthScopedCleanup(clearTransportModelMemoryCache, { scope: 'memory' });
   registerAuthScopedCleanup(clearTransportModelCache, { scope: 'storage' });
 }
+ensureAuthCleanup();
 
 function getScopedStorageKey(rawKey: string, explicitTargetScope?: string | null): string {
   const scope = explicitTargetScope?.trim();
@@ -123,7 +125,7 @@ export function notifyProviderAuthSucceeded(agentType?: string): void {
     }
   }
 }
-const STORAGE_PREFIX = 'imcodes:transport-models:';
+const STORAGE_PREFIX = TRANSPORT_MODELS_STORAGE_PREFIX;
 
 function getSessionStorage(): Storage | null {
   try {

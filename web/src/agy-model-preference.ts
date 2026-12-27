@@ -1,6 +1,7 @@
 import { getCurrentAuthScopeKey, registerAuthScopedCleanup } from './stores/auth-scope.js';
+import { AGY_MODEL_STORAGE_KEY } from './stores/auth-storage-keys.js';
 
-export const AGY_MODEL_STORAGE_KEY = 'imcodes-agy-model';
+export { AGY_MODEL_STORAGE_KEY };
 const AGY_MODEL_SESSION_STORAGE_PREFIX = `${AGY_MODEL_STORAGE_KEY}:`;
 let authCleanupRegistered = false;
 
@@ -28,6 +29,7 @@ function ensureAuthCleanup(): void {
   authCleanupRegistered = true;
   registerAuthScopedCleanup(clearAgyModelPreferences, { scope: 'storage' });
 }
+ensureAuthCleanup();
 
 function readStorageValue(key: string): string | null {
   try {

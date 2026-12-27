@@ -1,12 +1,13 @@
 import { attachStagedFileIdentity, getStagedFileIdentity } from './util/blob-materialize.js';
 import { getCurrentAuthUserId, registerAuthScopedCleanup } from './stores/auth-scope.js';
+import { PENDING_UPLOAD_DB_NAME } from './stores/auth-storage-keys.js';
 
 export const PENDING_UPLOAD_CHUNK_BYTES = 4 * 1024 * 1024;
 export const PENDING_UPLOAD_MAX_FILE_BYTES = 128 * 1024 * 1024;
 export const PENDING_UPLOAD_MAX_TOTAL_BYTES = 128 * 1024 * 1024;
 export const PENDING_UPLOAD_TTL_MS = 24 * 60 * 60 * 1000;
 
-const DB_NAME = 'imcodes_pending_uploads_v2';
+const DB_NAME = PENDING_UPLOAD_DB_NAME;
 const DB_VERSION = 1;
 const STORAGE_STEP_TIMEOUT_MS = 10_000;
 const META_STORE_NAME = 'pending_uploads';
@@ -85,8 +86,9 @@ function ensureAuthCleanup(): void {
   authCleanupRegistered = true;
   registerAuthScopedCleanup(() => {
     void clearAllPendingUploads();
-  }, { scope: 'storage' });
+  }, { scope: 'storage', owner: PENDING_UPLOAD_DB_NAME });
 }
+ensureAuthCleanup();
 
 function addInFlightPersist(clientUploadId: string): void {
   inFlightPersistCounts.set(clientUploadId, (inFlightPersistCounts.get(clientUploadId) ?? 0) + 1);

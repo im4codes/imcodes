@@ -41,11 +41,15 @@ import type { MachineRef } from '@shared/machine-reference.js';
 import { buildAliasSendExtra } from './util/alias-send.js';
 import { buildMachineSendExtra } from './util/machine-send.js';
 import { triggerGlobalTaskRowsPrewarmIfUnlocked } from './task-pro-summary.js';
+import { registerAuthScopedCleanup } from './stores/auth-scope.js';
+import {
+  GLOBAL_TASK_PINNED_BRAINS_STORAGE_KEY,
+  GLOBAL_TASK_RECENT_BRAINS_STORAGE_KEY,
+} from './stores/auth-storage-keys.js';
 
 export const GLOBAL_TASK_MUTED_SERVERS_STORAGE_KEY = 'imcodes.global-task-mode.muted-servers';
 export const GLOBAL_TASK_MUTED_PROJECTS_STORAGE_KEY = 'imcodes.global-task-mode.muted-projects';
-export const GLOBAL_TASK_PINNED_BRAINS_STORAGE_KEY = 'imcodes.global-task-mode.pinned-brains';
-export const GLOBAL_TASK_RECENT_BRAINS_STORAGE_KEY = 'imcodes.global-task-mode.recent-brains';
+export { GLOBAL_TASK_PINNED_BRAINS_STORAGE_KEY, GLOBAL_TASK_RECENT_BRAINS_STORAGE_KEY };
 export const TASK_MODE_OPEN_STORAGE_KEY = 'imcodes:task-mode-open';
 export const RELOAD_INTENT_STORAGE_KEY = 'imcodes:reload-intent';
 export const MAX_RECENT_BRAINS = 8;
@@ -200,6 +204,20 @@ function recentBrainsStorageKeyForScope(scopeKey: string | null): string {
   return scopeKey
     ? `${GLOBAL_TASK_RECENT_BRAINS_STORAGE_KEY}.v2:${encodeURIComponent(scopeKey)}`
     : GLOBAL_TASK_RECENT_BRAINS_STORAGE_KEY;
+}
+
+function clearPinnedAndRecentStorageForScope(scopeKey: string | null): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    if (scopeKey) {
+      localStorage.removeItem(pinnedBrainsStorageKeyForScope(scopeKey));
+      localStorage.removeItem(recentBrainsStorageKeyForScope(scopeKey));
+    }
+    localStorage.removeItem(GLOBAL_TASK_PINNED_BRAINS_STORAGE_KEY);
+    localStorage.removeItem(GLOBAL_TASK_RECENT_BRAINS_STORAGE_KEY);
+  } catch {
+    // ignore storage errors
+  }
 }
 
 function readStorageJson<T>(key: string, fallback: T): T {
@@ -1377,8 +1395,15 @@ export class GlobalTaskModeStore {
   }
 
   setAuthScope(scope: GlobalTaskModeAuthScope | null, options?: { sync?: boolean }): void {
+    const prevScopeKey = this.authScopeKey;
     const nextScopeKey = buildStoreAuthScopeKey(scope);
-    if (nextScopeKey === this.authScopeKey) return;
+    if (nextScopeKey === prevScopeKey) return;
+    if (prevScopeKey !== null) {
+      // Logout (A -> null), account switch (A -> B), or signed-in origin switch
+      // (origin1|A -> origin2|A): clear previous scope's pinned/recent storage
+      // while preserving muted server/project filters per P0-6.
+      clearPinnedAndRecentStorageForScope(prevScopeKey);
+    }
     this.authScopeKey = nextScopeKey;
     this.pinnedLocalWriteSeq += 1;
     this.pinnedSaveEpoch += 1;
@@ -1709,21 +1734,14 @@ export class GlobalTaskModeStore {
     const prevScopeKey = this.authScopeKey;
     this.authScopeKey = null;
     try {
-      if (typeof localStorage !== 'undefined') {
-        if (!hadAuthScope) {
-          localStorage.removeItem(GLOBAL_TASK_MUTED_SERVERS_STORAGE_KEY);
-          localStorage.removeItem(GLOBAL_TASK_MUTED_PROJECTS_STORAGE_KEY);
-        }
-        if (prevScopeKey) {
-          localStorage.removeItem(pinnedBrainsStorageKeyForScope(prevScopeKey));
-          localStorage.removeItem(recentBrainsStorageKeyForScope(prevScopeKey));
-        }
-        localStorage.removeItem(GLOBAL_TASK_PINNED_BRAINS_STORAGE_KEY);
-        localStorage.removeItem(GLOBAL_TASK_RECENT_BRAINS_STORAGE_KEY);
+      if (typeof localStorage !== 'undefined' && !hadAuthScope) {
+        localStorage.removeItem(GLOBAL_TASK_MUTED_SERVERS_STORAGE_KEY);
+        localStorage.removeItem(GLOBAL_TASK_MUTED_PROJECTS_STORAGE_KEY);
       }
     } catch {
       // ignore storage errors
     }
+    clearPinnedAndRecentStorageForScope(prevScopeKey);
     this.state = {
       connected: false,
       connecting: false,
@@ -1742,6 +1760,21 @@ export class GlobalTaskModeStore {
       lastSyncedAt: null,
     };
     this.emit();
+  }
+
+  clearPinnedAndRecentState(): void {
+    this.pinnedLocalWriteSeq += 1;
+    this.pinnedSaveEpoch += 1;
+    this.pinnedSaveToken += 1;
+    this.pinnedSaveInFlight = false;
+    this.pinnedSaveQueued = false;
+    this.pinnedBrainsPayload = null;
+    clearPinnedAndRecentStorageForScope(this.authScopeKey);
+    if (this.state.pinnedBrains.length === 0 && this.state.recentBrains.length === 0) return;
+    this.setState({
+      pinnedBrains: [],
+      recentBrains: [],
+    });
   }
 
   private clearTimers(): void {
@@ -2454,6 +2487,9 @@ export class GlobalTaskModeStore {
 }
 
 export const globalTaskModeStore = new GlobalTaskModeStore();
+registerAuthScopedCleanup(() => {
+  globalTaskModeStore.clearPinnedAndRecentState();
+}, { scope: 'storage' });
 
 export function setGlobalTaskModeAuthScope(
   scope: GlobalTaskModeAuthScope | null,

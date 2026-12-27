@@ -12,20 +12,23 @@
  * many snapshots are kept per scope, evicting the least recently used key. */
 import { writeCriticalStorageItemDetailed } from './local-storage-quota.js';
 import { getCurrentAuthScopeKey, registerAuthScopedCleanup } from './stores/auth-scope.js';
+import {
+  OWNED_SESSION_STORAGE_PREFIX,
+  SERVER_SESSION_INDEX_STORAGE_KEY,
+  SHARED_SERVER_SESSION_INDEX_STORAGE_KEY,
+  SHARED_SESSION_STORAGE_PREFIX,
+} from './stores/auth-storage-keys.js';
 
 export interface ServerTabStateScope {
   externalRelayOrigin?: string | null;
   accountUserId?: string | null;
 }
 
-export const SERVER_SESSION_INDEX_STORAGE_KEY = 'rcc_session_index_v1';
-export const SHARED_SERVER_SESSION_INDEX_STORAGE_KEY = 'rcc_shared_session_index_v1';
+export { SERVER_SESSION_INDEX_STORAGE_KEY, SHARED_SERVER_SESSION_INDEX_STORAGE_KEY };
 /** Far above any realistic server count; bounds stale keys left by deleted servers. */
 export const MAX_REMEMBERED_SERVER_SESSIONS = 64;
 const MAX_REMEMBERED_VALUE_LENGTH = 1_024;
 const MAX_SERVER_ID_LENGTH = 512;
-const OWNED_SESSION_STORAGE_PREFIX = 'rcc_session_';
-const SHARED_SESSION_STORAGE_PREFIX = 'rcc_shared_session_';
 let authCleanupRegistered = false;
 
 function ensureAuthCleanup(): void {
@@ -35,6 +38,7 @@ function ensureAuthCleanup(): void {
     clearServerTabState();
   }, { scope: 'storage' });
 }
+ensureAuthCleanup();
 
 export type ServerTabScope = 'owned' | 'shared';
 

@@ -1,5 +1,6 @@
 import type { CallbackTaskRecord } from '@shared/callback-types.js';
 import { getCurrentAuthScopeKey, registerAuthScopedCleanup } from './stores/auth-scope.js';
+import { REPO_PAGE_CACHE_STORAGE_KEY } from './stores/auth-storage-keys.js';
 
 export type CachedRepoTabKey = 'issues' | 'prs' | 'branches' | 'commits' | 'actions';
 
@@ -47,7 +48,7 @@ export interface RepoPageMemoryCacheEntry {
 
 export const REPO_PAGE_CACHE_MAX_ENTRIES = 24;
 export const REPO_PAGE_CACHE_FRESH_TTL_MS = 60_000;
-export const REPO_PAGE_CACHE_STORAGE_KEY = 'imcodes_repo_page_cache_v1';
+export { REPO_PAGE_CACHE_STORAGE_KEY };
 
 const REPO_PAGE_CACHE_STORAGE_VERSION = 1;
 const REPO_PAGE_CACHE_MAX_ITEMS_PER_TAB = 50;
@@ -64,6 +65,7 @@ function ensureAuthCleanup(): void {
   authCleanupRegistered = true;
   registerAuthScopedCleanup(clearRepoPageCache, { scope: 'storage' });
 }
+ensureAuthCleanup();
 
 function readStorage(): Storage | null {
   try {

@@ -423,17 +423,33 @@ describe('module-level cache & singleton cross-account / cross-relay isolation',
     expect(readCachedServerSessions('srv-1')).toEqual([]);
   });
 
-  it('global-task-mode-store partitions pinnedBrains/recentBrains by authScopeKey and clears memory on setAuthScope', () => {
+  it('global-task-mode-store preserves pinnedBrains/recentBrains on cold-start hydration, clears previous scope on account/origin switch, and keeps muted filters', () => {
+    const scopeA = encodeURIComponent('https://relay-1.example.test|user-a');
+    const pinnedKeyA = `${GLOBAL_TASK_PINNED_BRAINS_STORAGE_KEY}.v2:${scopeA}`;
+    const recentKeyA = `imcodes.global-task-mode.recent-brains.v2:${scopeA}`;
+    const mutedServersKeyA = `imcodes.global-task-mode.muted-servers.v2:${scopeA}`;
+    localStorage.setItem(pinnedKeyA, JSON.stringify({
+      v: [{ serverId: 'srv-1', sessionName: 'deck_a_brain' }],
+      t: 100,
+    }));
+    localStorage.setItem(recentKeyA, JSON.stringify([
+      { serverId: 'srv-1', sessionName: 'deck_a_brain', lastUsedAt: 100 },
+    ]));
+    localStorage.setItem(mutedServersKeyA, JSON.stringify(['srv-muted-a']));
+
+    // Cold-start hydration (null -> A) preserves A's persisted pinned/recent/muted records.
     setGlobalTaskModeAuthScope({ baseUrl: 'https://relay-1.example.test', userId: 'user-a' }, { sync: false });
-    globalTaskModeStore.togglePinnedBrain({ serverId: 'srv-1', sessionName: 'deck_a_brain' });
-    globalTaskModeStore.recordRecentBrain({ serverId: 'srv-1', sessionName: 'deck_a_brain' });
     expect(globalTaskModeStore.getState().pinnedBrains).toHaveLength(1);
     expect(globalTaskModeStore.getState().recentBrains).toHaveLength(1);
+    expect(globalTaskModeStore.getState().mutedServerIds).toEqual(['srv-muted-a']);
 
-    // Switching to Account B clears in-memory state and loads Account B's empty pinned/recent lists.
+    // Direct account switch (A -> B) clears A's persisted pinned/recent keys while preserving muted filters.
     setGlobalTaskModeAuthScope({ baseUrl: 'https://relay-1.example.test', userId: 'user-b' }, { sync: false });
     expect(globalTaskModeStore.getState().pinnedBrains).toEqual([]);
     expect(globalTaskModeStore.getState().recentBrains).toEqual([]);
+    expect(localStorage.getItem(pinnedKeyA)).toBeNull();
+    expect(localStorage.getItem(recentKeyA)).toBeNull();
+    expect(localStorage.getItem(mutedServersKeyA)).toBe(JSON.stringify(['srv-muted-a']));
 
     // Unscoped/foreign storage event must be ignored while running.
     const foreignHandler = (globalTaskModeStore as unknown as {
@@ -452,10 +468,25 @@ describe('module-level cache & singleton cross-account / cross-relay isolation',
       foreignHandler.running = prevRunning;
     }
 
-    // Switching back to Account A restores Account A's partitioned lists.
+    // Switching back to Account A (A -> B -> A) must NOT restore cleared pinned/recent,
+    // while mutedServerIds remains preserved.
     setGlobalTaskModeAuthScope({ baseUrl: 'https://relay-1.example.test', userId: 'user-a' }, { sync: false });
-    expect(globalTaskModeStore.getState().pinnedBrains).toHaveLength(1);
-    expect(globalTaskModeStore.getState().recentBrains).toHaveLength(1);
+    expect(globalTaskModeStore.getState().pinnedBrains).toEqual([]);
+    expect(globalTaskModeStore.getState().recentBrains).toEqual([]);
+    expect(globalTaskModeStore.getState().mutedServerIds).toEqual(['srv-muted-a']);
+
+    // Signed-in origin switch (relay-1|A -> relay-2|A -> relay-1|A) also clears previous scope pinned/recent keys.
+    globalTaskModeStore.togglePinnedBrain({ serverId: 'srv-1', sessionName: 'deck_a_origin1' });
+    globalTaskModeStore.recordRecentBrain({ serverId: 'srv-1', sessionName: 'deck_a_origin1' });
+    expect(localStorage.getItem(pinnedKeyA)).not.toBeNull();
+    expect(localStorage.getItem(recentKeyA)).not.toBeNull();
+    setGlobalTaskModeAuthScope({ baseUrl: 'https://relay-2.example.test', userId: 'user-a' }, { sync: false });
+    expect(localStorage.getItem(pinnedKeyA)).toBeNull();
+    expect(localStorage.getItem(recentKeyA)).toBeNull();
+    setGlobalTaskModeAuthScope({ baseUrl: 'https://relay-1.example.test', userId: 'user-a' }, { sync: false });
+    expect(globalTaskModeStore.getState().pinnedBrains).toEqual([]);
+    expect(globalTaskModeStore.getState().recentBrains).toEqual([]);
+    expect(globalTaskModeStore.getState().mutedServerIds).toEqual(['srv-muted-a']);
   });
 
   it('P2 caches (cost-tracker, git-status, repo-context, ruling, quick-switch, tab-state, model prefs, r2 prefs, controlled-node, agent-skills) isolate and clean up', () => {
@@ -830,5 +861,92 @@ describe('module-level cache & singleton cross-account / cross-relay isolation',
     expect(localStorage.getItem('rcc_session_srv-b')).toBeNull();
     expect(localStorage.getItem(SESSION_LIST_CACHE_STORAGE_KEY)).toBeNull();
     expect(getSessionCost('deck_b_brain', { serverId: 'srv-b', externalRelayOrigin: appOrigin, accountUserId: 'user-b' })).toBe(0);
+  });
+
+  it('purges unvisited persistent caches and lazy-module storage on fresh-module A->B, A->null->B, and signed-in origin switch without prior reads', async () => {
+    const sampleSession: SessionInfo = {
+      name: 'deck_A_brain',
+      project: 'alpha',
+      role: 'brain',
+      agentType: 'claude-code-sdk',
+      state: 'idle',
+    };
+    const seedDisk = () => {
+      localStorage.setItem('rcc_session_srv', 'deck_A_brain');
+      localStorage.setItem('rcc_shared_session_srv', 'deck_A_shared');
+      localStorage.setItem(SESSION_LIST_CACHE_STORAGE_KEY, JSON.stringify({
+        srv: { updatedAt: 1, sessions: [sampleSession] },
+      }));
+      localStorage.setItem('rcc_cost_ledger', JSON.stringify([{ date: '2026-01-01', week: '2026-W01', month: '2026-01', delta: 3 }]));
+      localStorage.setItem('rcc_cost_s_legacy', '3');
+      localStorage.setItem('imcodes_repo_page_cache_v1', JSON.stringify({ v: 1, entries: [] }));
+      localStorage.setItem('imcodes-codex-model', 'gpt-a');
+      localStorage.setItem('imcodes-agy-model', 'gemini-a');
+      localStorage.setItem('rcc_supervision_console_cache_v1', '{"v":1}');
+      localStorage.setItem('rcc_fb_snapshot_v1:scopeA:srv', '{"savedAt":1}');
+      localStorage.setItem(`${GLOBAL_TASK_PINNED_BRAINS_STORAGE_KEY}.v2:scopeA`, '{"v":[{"serverId":"srv","sessionName":"deck_A"}],"t":1}');
+      localStorage.setItem('imcodes.global-task-mode.recent-brains.v2:scopeA', '[{"serverId":"srv","sessionName":"deck_A","lastUsedAt":1}]');
+      localStorage.setItem('imcodes.global-task-mode.muted-servers.v2:scopeA', '["srv-keep"]');
+      sessionStorage.setItem('imcodes:transport-models:scopeA\0sess\0agy-sdk\0', '{"models":[]}');
+    };
+    const expectAllPurgedExceptMuted = () => {
+      expect(localStorage.getItem('rcc_session_srv')).toBeNull();
+      expect(localStorage.getItem('rcc_shared_session_srv')).toBeNull();
+      expect(localStorage.getItem(SESSION_LIST_CACHE_STORAGE_KEY)).toBeNull();
+      expect(localStorage.getItem('rcc_cost_ledger')).toBeNull();
+      expect(localStorage.getItem('rcc_cost_s_legacy')).toBeNull();
+      expect(localStorage.getItem('imcodes_repo_page_cache_v1')).toBeNull();
+      expect(localStorage.getItem('imcodes-codex-model')).toBeNull();
+      expect(localStorage.getItem('imcodes-agy-model')).toBeNull();
+      expect(localStorage.getItem('rcc_supervision_console_cache_v1')).toBeNull();
+      expect(localStorage.getItem('rcc_fb_snapshot_v1:scopeA:srv')).toBeNull();
+      expect(localStorage.getItem(`${GLOBAL_TASK_PINNED_BRAINS_STORAGE_KEY}.v2:scopeA`)).toBeNull();
+      expect(localStorage.getItem('imcodes.global-task-mode.recent-brains.v2:scopeA')).toBeNull();
+      expect(sessionStorage.length).toBe(0);
+      // Muted filters stay preserved per P0-6 contract.
+      expect(localStorage.getItem('imcodes.global-task-mode.muted-servers.v2:scopeA')).toBe('["srv-keep"]');
+    };
+
+    for (const mode of ['A->B', 'A->null->B', 'origin-switch', 'cold-start-preserved'] as const) {
+      localStorage.clear();
+      sessionStorage.clear();
+      vi.resetModules();
+
+      const freshApi = await import('../src/api.js');
+      const freshTabs = await import('../src/server-tab-state.js');
+      const freshList = await import('../src/session-list-cache.js');
+      const freshAuthScope = await import('../src/stores/auth-scope.js');
+      const idbDeleteSpy = vi.spyOn(indexedDB, 'deleteDatabase');
+      // Deliberately register only a noop memory callback and DO NOT read/write tabs or list before switching.
+      freshAuthScope.registerAuthScopedCleanup(() => undefined);
+
+      freshApi.configure('https://origin-1.example.test');
+      seedDisk();
+      freshApi.configureExpectedUserId('A');
+
+      if (mode === 'cold-start-preserved') {
+        expect(freshTabs.readServerSession('srv')).toBe('deck_A_brain');
+        expect(freshList.readCachedServerSessions('srv').map((s) => s.name)).toEqual(['deck_A_brain']);
+        expect(idbDeleteSpy).not.toHaveBeenCalled();
+        idbDeleteSpy.mockRestore();
+        continue;
+      }
+
+      if (mode === 'A->B') {
+        freshApi.configureExpectedUserId('B');
+      } else if (mode === 'A->null->B') {
+        freshApi.configureExpectedUserId(null);
+        freshApi.configureExpectedUserId('B');
+      } else {
+        freshApi.configure('https://origin-2.example.test');
+      }
+
+      expectAllPurgedExceptMuted();
+      expect(idbDeleteSpy).toHaveBeenCalledWith('imcodes_pending_uploads_v2');
+      expect(freshTabs.readServerSession('srv')).toBeNull();
+      expect(freshTabs.readSharedServerSession('srv')).toBeNull();
+      expect(freshList.readCachedServerSessions('srv')).toEqual([]);
+      idbDeleteSpy.mockRestore();
+    }
   });
 });

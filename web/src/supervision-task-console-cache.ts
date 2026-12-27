@@ -24,6 +24,7 @@ import {
   type SupervisionTaskConsoleReducerState,
 } from './supervision-task-console-reducer.js';
 import { getCurrentPrimaryOrigin, registerAuthScopedCleanup } from './stores/auth-scope.js';
+import { SUPERVISION_TASK_CONSOLE_CACHE_STORAGE_KEY } from './stores/auth-storage-keys.js';
 
 export interface SupervisionTaskConsoleAuthority {
   userId: string;
@@ -39,7 +40,7 @@ interface CachedProjection {
   accessedAt: number;
 }
 
-export const SUPERVISION_TASK_CONSOLE_CACHE_STORAGE_KEY = 'rcc_supervision_console_cache_v1';
+export { SUPERVISION_TASK_CONSOLE_CACHE_STORAGE_KEY };
 export const SUPERVISION_TASK_CONSOLE_CACHE_PERSIST_DEBOUNCE_MS = 1_500;
 export const MAX_CACHED_AUTHORITIES = 48;
 export const MAX_PERSISTED_CACHE_CHARS = 256 * 1024;
@@ -61,6 +62,7 @@ function ensureAuthCleanup(): void {
   authCleanupRegistered = true;
   registerAuthScopedCleanup(clearAllSupervisionTaskConsoleCaches, { scope: 'storage' });
 }
+ensureAuthCleanup();
 
 const PAIR_STATUS_SET = new Set<string>(TASK_PAIR_STATUSES);
 const SESSION_STATE_SET = new Set<string>(SUPERVISION_CONSOLE_SESSION_STATES);
