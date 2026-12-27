@@ -36,9 +36,14 @@ import {
   remoteDesktopMobileEditingKey,
   encodeRemoteDesktopKeyToTerminalInput,
   encodeImeEditingKeyToTerminalInput,
+  isRemoteDesktopImeComposingKeyEvent,
   resolveRemoteDesktopTargetPlatform,
   computeMobileKeyboardMaxHeight,
 } from '../src/remote-desktop-keyboard.js';
+import {
+  isExternalRemoteDesktopDisplayId,
+  REMOTE_DESKTOP_EXTERNAL_DISPLAY_ID_PREFIX,
+} from '@shared/remote-desktop.js';
 
 describe('remote desktop keyboard mapping', () => {
   it('maps Apple Command transitions and chords to Control when the target is not also a Mac', () => {
@@ -733,5 +738,25 @@ describe('encodeRemoteDesktopKeyToTerminalInput', () => {
       { code: 'ControlLeft', key: 'Control' },
       { code: 'ArrowRight', key: 'ArrowRight' },
     ]);
+  });
+
+  it('identifies external display IDs strictly via the shared ext_ prefix', () => {
+    expect(REMOTE_DESKTOP_EXTERNAL_DISPLAY_ID_PREFIX).toBe('ext_');
+    expect(isExternalRemoteDesktopDisplayId('ext_1')).toBe(true);
+    expect(isExternalRemoteDesktopDisplayId('ext_virtual_2')).toBe(true);
+    expect(isExternalRemoteDesktopDisplayId('ext_')).toBe(false);
+    expect(isExternalRemoteDesktopDisplayId('display-primary')).toBe(false);
+    expect(isExternalRemoteDesktopDisplayId('')).toBe(false);
+    expect(isExternalRemoteDesktopDisplayId(null)).toBe(false);
+    expect(isExternalRemoteDesktopDisplayId(undefined)).toBe(false);
+  });
+
+  it('detects composing keyboard events for the desktop external-display IME proxy', () => {
+    expect(isRemoteDesktopImeComposingKeyEvent({ key: 'a', keyCode: 65, isComposing: false }, false)).toBe(false);
+    expect(isRemoteDesktopImeComposingKeyEvent({ key: 'Enter', keyCode: 13 }, false)).toBe(false);
+    expect(isRemoteDesktopImeComposingKeyEvent({ key: 'a', keyCode: 65, isComposing: false }, true)).toBe(true);
+    expect(isRemoteDesktopImeComposingKeyEvent({ key: 'a', keyCode: 65, isComposing: true }, false)).toBe(true);
+    expect(isRemoteDesktopImeComposingKeyEvent({ key: 'Process', keyCode: 0, isComposing: false }, false)).toBe(true);
+    expect(isRemoteDesktopImeComposingKeyEvent({ key: 'a', keyCode: 229, isComposing: false }, false)).toBe(true);
   });
 });

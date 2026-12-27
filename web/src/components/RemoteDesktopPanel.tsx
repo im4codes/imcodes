@@ -22,6 +22,7 @@ import {
   REMOTE_DESKTOP_STATE,
   REMOTE_DESKTOP_STOP_ORIGIN,
   REMOTE_DESKTOP_TERMINAL_REASON,
+  isExternalRemoteDesktopDisplayId,
   mapRemoteDesktopVideoPoint,
   type RemoteDesktopNormalizedPoint,
   type RemoteDesktopQualityMode,
@@ -86,6 +87,7 @@ import {
   focusRemoteDesktopMobileInput,
   isAppleControllerPlatform,
   isRemoteDesktopActivePasteShortcut,
+  isRemoteDesktopImeComposingKeyEvent,
   remoteDesktopModifierKind,
   mapRemoteDesktopKeyboardEvent,
   readControllerPlatform,
@@ -908,6 +910,24 @@ function WebRtcRemoteDesktopPanel({
   useKeyboardLock(insideFullscreen && snapshot.inputEnabled);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const mobileTextInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const desktopExternalImeInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const desktopExternalImeComposingRef = useRef(false);
+  const desktopExternalImeLastCompositionRef = useRef<{ value: string; at: number } | null>(null);
+  const desktopExternalImeActiveRef = useRef(false);
+  const previousDesktopExternalImeActiveRef = useRef(false);
+  const previousSnapshotStateRef = useRef(snapshot.state);
+  const snapshotStateRef = useRef(snapshot.state);
+  snapshotStateRef.current = snapshot.state;
+  const stageFocusedRef = useRef(false);
+  const pendingDesktopFocusRestoreRef = useRef(false);
+  const lastDesktopPointerTypeRef = useRef<string>('mouse');
+  const DESKTOP_EXTERNAL_IME_DEDUPE_MS = 200;
+  const selectedDisplay = snapshot.displays.find((display) => display.id === snapshot.selectedDisplayId);
+  const isExternalDisplaySelected = isExternalRemoteDesktopDisplayId(selectedDisplay?.id ?? snapshot.selectedDisplayId);
+  const desktopExternalImeActive = snapshot.inputEnabled
+    && !mobileTextOpen
+    && isExternalDisplaySelected;
+  desktopExternalImeActiveRef.current = desktopExternalImeActive;
   // The node can filter and order a directory itself (so a folder with
   // thousands of files sorts by what is really newest, not by the first 512
   // names). Without it the listing is plain and the browser works with it.
@@ -2247,10 +2267,28 @@ function WebRtcRemoteDesktopPanel({
   }, [clearSurfaceRecoveryCheck, runSurfaceRecovery]);
 
   useEffect(() => {
-    if (typeof document !== 'undefined' && stageRef.current && document.activeElement === stageRef.current) {
+    if (typeof document !== 'undefined' && isDesktopInputFocused()) {
+      stageFocusedRef.current = true;
       setStageFocused(true);
     }
   }, [snapshot.inputEnabled, isSurfaceVisible]);
+
+  useEffect(() => {
+    if (
+      typeof document === 'undefined'
+      || (snapshot.state !== REMOTE_DESKTOP_STATE.SWITCHING_DISPLAY && !pendingDesktopFocusRestoreRef.current)
+    ) {
+      return;
+    }
+    const onFocusIn = (event: FocusEvent) => {
+      const target = event.target;
+      if (target !== stageRef.current && target !== desktopExternalImeInputRef.current) {
+        pendingDesktopFocusRestoreRef.current = false;
+      }
+    };
+    document.addEventListener('focusin', onFocusIn, true);
+    return () => document.removeEventListener('focusin', onFocusIn, true);
+  }, [snapshot.state, snapshot.inputEnabled, desktopExternalImeActive]);
 
   useEffect(() => {
     const shouldCapture = stageFocused && snapshot.inputEnabled && isSurfaceVisible;
@@ -3370,10 +3408,122 @@ function WebRtcRemoteDesktopPanel({
     }, exceptCode);
   };
 
+  const resetDesktopExternalImeState = (input = desktopExternalImeInputRef.current) => {
+    desktopExternalImeComposingRef.current = false;
+    desktopExternalImeLastCompositionRef.current = null;
+    if (input) input.value = '';
+  };
+
+  const isDesktopInputFocused = (): boolean => {
+    if (typeof document === 'undefined') return false;
+    const active = document.activeElement;
+    return Boolean(
+      active
+      && (active === stageRef.current || active === desktopExternalImeInputRef.current),
+    );
+  };
+
+  const isDesktopFocusRestoreEligible = (): boolean => {
+    if (typeof document === 'undefined') return false;
+    const active = document.activeElement;
+    return active === null
+      || active === document.body
+      || active === stageRef.current
+      || active === desktopExternalImeInputRef.current;
+  };
+
+  const focusDesktopInputTarget = (pointerType?: string) => {
+    if (keepMobileKeyboardFocus()) return;
+    const active = typeof document !== 'undefined' ? document.activeElement : null;
+    const isTouch = pointerType === 'touch'
+      || (
+        pointerType === undefined
+        && lastDesktopPointerTypeRef.current === 'touch'
+        && active !== desktopExternalImeInputRef.current
+      );
+    const target = !isTouch && desktopExternalImeActiveRef.current && desktopExternalImeInputRef.current
+      ? desktopExternalImeInputRef.current
+      : stageRef.current;
+    target?.focus({ preventScroll: true });
+  };
+
+  const submitDesktopExternalImeText = (value: string) => {
+    const client = clientRef.current;
+    if (!client || !snapshot.inputEnabled || !value) return;
+    const { text, enter } = splitRemoteDesktopMobileTextEnter(value);
+    if (text) client.text(text);
+    if (enter) {
+      sendRemoteDesktopChord(
+        [{ code: 'Enter', key: 'Enter' }],
+        (code, key, down, repeat, modifiers) => client.key(code, key, down, repeat, modifiers),
+        () => client.releaseAll(),
+      );
+    }
+  };
+
+  useEffect(() => {
+    const wasActive = previousDesktopExternalImeActiveRef.current;
+    const wasState = previousSnapshotStateRef.current;
+    previousDesktopExternalImeActiveRef.current = desktopExternalImeActive;
+    previousSnapshotStateRef.current = snapshot.state;
+
+    if (snapshot.state === REMOTE_DESKTOP_STATE.SWITCHING_DISPLAY) {
+      if (wasState !== REMOTE_DESKTOP_STATE.SWITCHING_DISPLAY) {
+        const wasFocused = stageFocusedRef.current || isDesktopInputFocused();
+        if (wasFocused && !mobileTextOpen && isSurfaceVisible) {
+          pendingDesktopFocusRestoreRef.current = true;
+        }
+      }
+      if (wasActive && !desktopExternalImeActive) {
+        resetDesktopExternalImeState();
+      }
+      return;
+    }
+
+    if (!snapshot.inputEnabled || mobileTextOpen || !isSurfaceVisible) {
+      pendingDesktopFocusRestoreRef.current = false;
+      if (wasActive) {
+        resetDesktopExternalImeState();
+        if (stageFocusedRef.current) {
+          stageFocusedRef.current = false;
+          setStageFocused(false);
+          releaseInputState();
+        }
+      }
+      return;
+    }
+
+    if (pendingDesktopFocusRestoreRef.current) {
+      const canRestore = snapshot.state === REMOTE_DESKTOP_STATE.DIRECT
+        || snapshot.state === REMOTE_DESKTOP_STATE.RELAYED;
+      if (canRestore) {
+        pendingDesktopFocusRestoreRef.current = false;
+        resetDesktopExternalImeState();
+        if (isDesktopFocusRestoreEligible()) {
+          focusDesktopInputTarget();
+        }
+        return;
+      }
+      pendingDesktopFocusRestoreRef.current = false;
+    }
+
+    if (wasActive === desktopExternalImeActive) return;
+    resetDesktopExternalImeState();
+    const wasFocused = stageFocusedRef.current || isDesktopInputFocused();
+    if (!wasFocused || !isDesktopFocusRestoreEligible()) return;
+    releaseInputState();
+    focusDesktopInputTarget();
+  }, [desktopExternalImeActive, isSurfaceVisible, mobileTextOpen, snapshot.inputEnabled, snapshot.state]);
+
   const onPointerButton = (event: PointerEvent, down: boolean) => {
+    lastDesktopPointerTypeRef.current = event.pointerType || 'mouse';
     reconcileBrowserModifiers(event);
     if (down && snapshot.inputEnabled && !keepMobileKeyboardFocus()) {
-      stageRef.current?.focus({ preventScroll: true });
+      if (event.pointerType === 'touch') {
+        stageRef.current?.focus({ preventScroll: true });
+      } else {
+        focusDesktopInputTarget(event.pointerType);
+      }
     }
     if (event.pointerType === 'touch') {
       if (down) onTouchDown(event);
@@ -3712,7 +3862,7 @@ function WebRtcRemoteDesktopPanel({
       const context = quickInputContextRef.current;
       if (!context.active || !context.inputActive) return;
       if (sent && hasQuickInputAuthority(clientRef.current)) {
-        stageRef.current?.focus({ preventScroll: true });
+        focusDesktopInputTarget();
       } else {
         quickInputTriggerRef.current?.querySelector<HTMLButtonElement>('button')
           ?.focus({ preventScroll: true });
@@ -3726,9 +3876,53 @@ function WebRtcRemoteDesktopPanel({
     if (sent) {
       lastLocalPastedRef.current = { text, at: Date.now() };
       invalidatePendingClipboardWrites();
-      stageRef.current?.focus({ preventScroll: true });
+      focusDesktopInputTarget();
     }
     return sent;
+  };
+
+  const onStageCopy = (event: ClipboardEvent) => {
+    if (!snapshot.inputEnabled || !clipboardSyncEnabled) return;
+    commandChordKeysRef.current += 1;
+    event.preventDefault();
+    if (Date.now() - forwardedCopyShortcutAtRef.current < 750) {
+      forwardedCopyShortcutAtRef.current = 0;
+      return;
+    }
+    void copyRemoteSelection();
+  };
+
+  const onStageCut = (event: ClipboardEvent) => {
+    if (!snapshot.inputEnabled || !clipboardSyncEnabled) return;
+    commandChordKeysRef.current += 1;
+    event.preventDefault();
+    if (Date.now() - forwardedCutShortcutAtRef.current < 750) {
+      forwardedCutShortcutAtRef.current = 0;
+      return;
+    }
+    void cutRemoteSelection();
+  };
+
+  const onStagePaste = (event: ClipboardEvent) => {
+    if (!snapshot.inputEnabled || !clipboardSyncEnabled) return;
+    if (Date.now() - forwardedPasteShortcutAtRef.current < 750) {
+      forwardedPasteShortcutAtRef.current = 0;
+      event.preventDefault();
+      return;
+    }
+    const text = event.clipboardData?.getData('text/plain') ?? '';
+    if (sendPastedText(text)) {
+      event.preventDefault();
+      setClipboardStatus('pasted');
+      return;
+    }
+    const pcAppReadText = getPcAppBridge()?.clipboard?.readText;
+    const hasClipboardRead = typeof pcAppReadText === 'function'
+      || typeof navigator.clipboard?.readText === 'function';
+    if (!text && hasClipboardRead) {
+      event.preventDefault();
+      void pasteLocalClipboard();
+    }
   };
 
   const toggleClipboardSync = () => {
@@ -4416,7 +4610,6 @@ function WebRtcRemoteDesktopPanel({
 
   const connected = snapshot.state === REMOTE_DESKTOP_STATE.DIRECT
     || snapshot.state === REMOTE_DESKTOP_STATE.RELAYED;
-  const selectedDisplay = snapshot.displays.find((display) => display.id === snapshot.selectedDisplayId);
   const currentStreamPresented = Boolean(snapshot.stream
     && mediaPresented
     && videoRef.current?.srcObject === snapshot.stream);
@@ -5126,7 +5319,14 @@ function WebRtcRemoteDesktopPanel({
           class={`remote-desktop-stage is-${viewScale} ${snapshot.inputEnabled ? 'is-controlling' : 'is-viewing'}${keyboardFitSize && viewScale === 'fit' ? ' is-keyboard-locked' : ''}`}
           data-target-platform={targetPlatform ?? undefined}
           aria-busy={mediaRecovering || undefined}
-          tabIndex={snapshot.inputEnabled ? 0 : -1}
+          tabIndex={desktopExternalImeActive ? -1 : (snapshot.inputEnabled ? 0 : -1)}
+          onMouseDown={(event) => {
+            if (!desktopExternalImeActive || keepMobileKeyboardFocus() || lastDesktopPointerTypeRef.current === 'touch') {
+              return;
+            }
+            event.preventDefault();
+            focusDesktopInputTarget('mouse');
+          }}
           onPointerMove={onStagePointerMove}
           onMouseMove={onStageMouseMove}
           onMouseEnter={onStageMouseMove}
@@ -5168,11 +5368,22 @@ function WebRtcRemoteDesktopPanel({
           onKeyDown={(event) => onKey(event, true)}
           onKeyUp={(event) => onKey(event, false)}
           onFocus={(event) => {
-            if (event.target === event.currentTarget) {
+            if (event.target === event.currentTarget || event.target === desktopExternalImeInputRef.current) {
+              stageFocusedRef.current = true;
               setStageFocused(true);
             }
           }}
-          onBlur={() => {
+          onBlur={(event) => {
+            const nextTarget = (event as FocusEvent).relatedTarget;
+            if (nextTarget && nextTarget === desktopExternalImeInputRef.current) {
+              return;
+            }
+            if (!nextTarget && snapshotStateRef.current === REMOTE_DESKTOP_STATE.SWITCHING_DISPLAY && stageFocusedRef.current) {
+              pendingDesktopFocusRestoreRef.current = true;
+            } else {
+              pendingDesktopFocusRestoreRef.current = false;
+            }
+            stageFocusedRef.current = false;
             setStageFocused(false);
             releaseCapturedInput();
           }}
@@ -5182,48 +5393,122 @@ function WebRtcRemoteDesktopPanel({
           onCompositionEnd={(event) => {
             if (snapshot.inputEnabled) clientRef.current?.text((event as CompositionEvent).data);
           }}
-          onCopy={(event) => {
-            if (!snapshot.inputEnabled || !clipboardSyncEnabled) return;
-            commandChordKeysRef.current += 1;
-            event.preventDefault();
-            if (Date.now() - forwardedCopyShortcutAtRef.current < 750) {
-              forwardedCopyShortcutAtRef.current = 0;
-              return;
-            }
-            void copyRemoteSelection();
-          }}
-          onCut={(event) => {
-            if (!snapshot.inputEnabled || !clipboardSyncEnabled) return;
-            commandChordKeysRef.current += 1;
-            event.preventDefault();
-            if (Date.now() - forwardedCutShortcutAtRef.current < 750) {
-              forwardedCutShortcutAtRef.current = 0;
-              return;
-            }
-            void cutRemoteSelection();
-          }}
-          onPaste={(event) => {
-            if (!snapshot.inputEnabled || !clipboardSyncEnabled) return;
-            if (Date.now() - forwardedPasteShortcutAtRef.current < 750) {
-              forwardedPasteShortcutAtRef.current = 0;
-              event.preventDefault();
-              return;
-            }
-            const text = (event as ClipboardEvent).clipboardData?.getData('text/plain') ?? '';
-            if (sendPastedText(text)) {
-              event.preventDefault();
-              setClipboardStatus('pasted');
-              return;
-            }
-            const pcAppReadText = getPcAppBridge()?.clipboard?.readText;
-            const hasClipboardRead = typeof pcAppReadText === 'function'
-              || typeof navigator.clipboard?.readText === 'function';
-            if (!text && hasClipboardRead) {
-              event.preventDefault();
-              void pasteLocalClipboard();
-            }
-          }}
+          onCopy={(event) => onStageCopy(event as ClipboardEvent)}
+          onCut={(event) => onStageCut(event as ClipboardEvent)}
+          onPaste={(event) => onStagePaste(event as ClipboardEvent)}
         >
+          {desktopExternalImeActive && (
+            <textarea
+              ref={desktopExternalImeInputRef}
+              class="remote-desktop-external-ime-input"
+              rows={1}
+              tabIndex={0}
+              aria-hidden="true"
+              autoComplete="off"
+              autoCorrect="off"
+              autoCapitalize="none"
+              spellcheck={false}
+              onFocus={(event) => {
+                event.stopPropagation();
+                stageFocusedRef.current = true;
+                setStageFocused(true);
+              }}
+              onBlur={(event) => {
+                event.stopPropagation();
+                resetDesktopExternalImeState(event.currentTarget as HTMLTextAreaElement);
+                const nextTarget = (event as FocusEvent).relatedTarget;
+                if (nextTarget && nextTarget === stageRef.current) {
+                  return;
+                }
+                if (!nextTarget && snapshotStateRef.current === REMOTE_DESKTOP_STATE.SWITCHING_DISPLAY && stageFocusedRef.current) {
+                  pendingDesktopFocusRestoreRef.current = true;
+                } else {
+                  pendingDesktopFocusRestoreRef.current = false;
+                }
+                stageFocusedRef.current = false;
+                setStageFocused(false);
+                releaseCapturedInput();
+              }}
+              onCompositionStart={(event) => {
+                event.stopPropagation();
+                desktopExternalImeComposingRef.current = true;
+                desktopExternalImeLastCompositionRef.current = null;
+              }}
+              onCompositionEnd={(event) => {
+                event.stopPropagation();
+                desktopExternalImeComposingRef.current = false;
+                const input = event.currentTarget as HTMLTextAreaElement;
+                const committed = (event as CompositionEvent).data || input.value;
+                input.value = '';
+                if (!snapshot.inputEnabled || !committed) {
+                  desktopExternalImeLastCompositionRef.current = null;
+                  return;
+                }
+                desktopExternalImeLastCompositionRef.current = { value: committed, at: Date.now() };
+                submitDesktopExternalImeText(committed);
+              }}
+              onBeforeInput={(event) => {
+                const inputType = (event as InputEvent).inputType;
+                if (inputType === 'insertFromPaste' || inputType === 'insertFromDrop') {
+                  event.stopPropagation();
+                  event.preventDefault();
+                }
+              }}
+              onInput={(event) => {
+                event.stopPropagation();
+                const input = event.currentTarget as HTMLTextAreaElement;
+                if (desktopExternalImeComposingRef.current || Boolean((event as InputEvent).isComposing)) {
+                  return;
+                }
+                const value = input.value;
+                input.value = '';
+                if (!snapshot.inputEnabled || !value) return;
+                const last = desktopExternalImeLastCompositionRef.current;
+                desktopExternalImeLastCompositionRef.current = null;
+                if (last && last.value === value && Date.now() - last.at < DESKTOP_EXTERNAL_IME_DEDUPE_MS) {
+                  return;
+                }
+                submitDesktopExternalImeText(value);
+              }}
+              onKeyDown={(event) => {
+                if (isRemoteDesktopImeComposingKeyEvent(event, desktopExternalImeComposingRef.current)) {
+                  event.stopPropagation();
+                  return;
+                }
+                onKey(event, true);
+              }}
+              onKeyUp={(event) => {
+                if (isRemoteDesktopImeComposingKeyEvent(event, desktopExternalImeComposingRef.current)) {
+                  event.stopPropagation();
+                  return;
+                }
+                onKey(event, false);
+              }}
+              onCopy={(event) => {
+                event.stopPropagation();
+                if (!snapshot.inputEnabled || !clipboardSyncEnabled) {
+                  event.preventDefault();
+                  return;
+                }
+                onStageCopy(event as ClipboardEvent);
+              }}
+              onCut={(event) => {
+                event.stopPropagation();
+                if (!snapshot.inputEnabled || !clipboardSyncEnabled) {
+                  event.preventDefault();
+                  return;
+                }
+                onStageCut(event as ClipboardEvent);
+              }}
+              onPaste={(event) => {
+                event.stopPropagation();
+                event.preventDefault();
+                const input = event.currentTarget as HTMLTextAreaElement;
+                onStagePaste(event as ClipboardEvent);
+                input.value = '';
+              }}
+            />
+          )}
           <video
             key={videoSurfaceKey}
             ref={videoRef}

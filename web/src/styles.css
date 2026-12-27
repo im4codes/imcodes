@@ -23242,6 +23242,21 @@ button.quick-agent-delegation-preset.active {
   user-select: text !important;
 }
 
+.remote-desktop-panel .remote-desktop-external-ime-input {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  overflow: hidden;
+  resize: none;
+}
+
 .remote-desktop-mobile-keyboard {
   /* A grid row of its own (see .remote-desktop-panel), not an overlay: opening
      it shrinks the video area above instead of covering it. */

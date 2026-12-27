@@ -110,6 +110,21 @@ export function isRemoteDesktopMobileLineBreak(inputType: string): boolean {
   return inputType === 'insertLineBreak' || inputType === 'insertParagraph';
 }
 
+/**
+ * Whether a keyboard event on the desktop external-display IME proxy belongs to
+ * an active OS IME composition session. When true, the proxy leaves the event
+ * to the browser/OS IME candidate bar (no `preventDefault()`, no `client.key()`).
+ */
+export function isRemoteDesktopImeComposingKeyEvent(
+  event: { isComposing?: boolean; key?: string; keyCode?: number },
+  composing: boolean,
+): boolean {
+  return composing
+    || Boolean(event.isComposing)
+    || event.key === 'Process'
+    || event.keyCode === 229;
+}
+
 export interface RemoteDesktopMobileTextSplit {
   /** Whatever ordinary text preceded the line break, if any. */
   text: string;

@@ -9165,4 +9165,371 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
       }
     });
   });
+
+  describe('desktop external display local IME proxy', () => {
+    const EXTERNAL_DISPLAY_ID = 'ext_virtual_2';
+    const baseDisplays = [
+      {
+        id: 'display-primary',
+        label: 'Display 1',
+        primary: true,
+        available: true,
+        width: 1920,
+        height: 1080,
+        dpiScale: 1,
+        rotation: 0,
+      },
+      {
+        id: EXTERNAL_DISPLAY_ID,
+        label: 'External Display 2',
+        primary: false,
+        available: true,
+        width: 1280,
+        height: 720,
+        dpiScale: 1,
+        rotation: 0,
+      },
+    ];
+
+    const pushDisplaySnapshot = (overrides: Record<string, unknown>) => {
+      act(() => {
+        clientHooks[clientHooks.length - 1]!.onSnapshot({
+          state: REMOTE_DESKTOP_STATE.DIRECT,
+          mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+          inputEpoch: 1,
+          inputEnabled: true,
+          atomicButtonClick: true,
+          route: 'direct',
+          displays: baseDisplays,
+          selectedDisplayId: 'display-primary',
+          layoutRevision: 1,
+          stream: null,
+          ...overrides,
+        });
+      });
+    };
+
+    const getImeInput = (container: HTMLElement) => (
+      container.querySelector('.remote-desktop-external-ime-input') as HTMLTextAreaElement | null
+    );
+
+    it('keeps physical display behavior unchanged and mounts IME proxy only on ext_* displays when inputEnabled', async () => {
+      const rendered = await renderPanel();
+      pushDisplaySnapshot({ selectedDisplayId: 'display-primary', inputEnabled: true });
+
+      expect(getImeInput(rendered.container)).toBeNull();
+      expect(rendered.stage.tabIndex).toBe(0);
+      mousePointer(rendered.stage, 'pointerdown', { pointerId: 1, clientX: 50, clientY: 50 });
+      expect(document.activeElement).toBe(rendered.stage);
+
+      // Read-only / watch mode on external display must not render the proxy textarea.
+      pushDisplaySnapshot({ selectedDisplayId: EXTERNAL_DISPLAY_ID, inputEnabled: false });
+      expect(getImeInput(rendered.container)).toBeNull();
+      expect(rendered.stage.tabIndex).toBe(-1);
+
+      // Enabling control on external display mounts the hidden focusable IME proxy.
+      pushDisplaySnapshot({ selectedDisplayId: EXTERNAL_DISPLAY_ID, inputEnabled: true });
+      const imeInput = getImeInput(rendered.container);
+      expect(imeInput).not.toBeNull();
+      expect(imeInput!.tabIndex).toBe(0);
+      expect(imeInput!.getAttribute('aria-hidden')).toBe('true');
+      expect(rendered.stage.tabIndex).toBe(-1);
+
+      // Mouse pointerdown + mousedown keeps focus on the IME proxy textarea.
+      mousePointer(rendered.stage, 'pointerdown', { pointerId: 2, clientX: 80, clientY: 80 });
+      expect(document.activeElement).toBe(imeInput);
+      const md = new MouseEvent('mousedown', { bubbles: true, cancelable: true, clientX: 80, clientY: 80 });
+      rendered.stage.dispatchEvent(md);
+      expect(md.defaultPrevented).toBe(true);
+      expect(document.activeElement).toBe(imeInput);
+    });
+
+    it('forwards composed UTF-8 text and trailing Enter once while leaving composing key events unblocked', async () => {
+      const rendered = await renderPanel();
+      pushDisplaySnapshot({ selectedDisplayId: EXTERNAL_DISPLAY_ID, inputEnabled: true });
+      const imeInput = getImeInput(rendered.container)!;
+      imeInput.focus();
+
+      text.mockClear();
+      key.mockClear();
+
+      act(() => imeInput.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true })));
+      const composingKeyDown = new KeyboardEvent('keydown', {
+        bubbles: true,
+        cancelable: true,
+        key: 'Process',
+        code: 'KeyN',
+      });
+      Object.defineProperty(composingKeyDown, 'keyCode', { value: 229 });
+      Object.defineProperty(composingKeyDown, 'isComposing', { value: true });
+      imeInput.dispatchEvent(composingKeyDown);
+      expect(composingKeyDown.defaultPrevented).toBe(false);
+      expect(key).not.toHaveBeenCalled();
+
+      const composingKeyUp = new KeyboardEvent('keyup', {
+        bubbles: true,
+        cancelable: true,
+        key: 'Process',
+        code: 'KeyN',
+      });
+      imeInput.dispatchEvent(composingKeyUp);
+      expect(composingKeyUp.defaultPrevented).toBe(false);
+      expect(key).not.toHaveBeenCalled();
+
+      // Input event while still composing must wait for compositionend.
+      imeInput.value = 'ni';
+      act(() => imeInput.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertCompositionText', data: 'ni' })));
+      expect(text).not.toHaveBeenCalled();
+
+      // Commit with trailing newline -> splits to text('你好') + Enter chord.
+      imeInput.value = '你好\n';
+      act(() => imeInput.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '你好\n' })));
+      expect(imeInput.value).toBe('');
+      expect(text).toHaveBeenCalledTimes(1);
+      expect(text).toHaveBeenCalledWith('你好');
+      expect(key).toHaveBeenCalledWith('Enter', 'Enter', true, false, { control: false, alt: false });
+      expect(key).toHaveBeenCalledWith('Enter', 'Enter', false, false, { control: false, alt: false });
+
+      // Immediate post-composition duplicate input (Safari/Chrome) must be deduped.
+      imeInput.value = '你好\n';
+      act(() => imeInput.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertCompositionText', data: '你好\n' })));
+      expect(text).toHaveBeenCalledTimes(1);
+      expect(imeInput.value).toBe('');
+
+      // Non-composing keys go through onKey ONCE and preventDefault so onInput does not duplicate.
+      key.mockClear();
+      text.mockClear();
+      const kd = new KeyboardEvent('keydown', {
+        bubbles: true,
+        cancelable: true,
+        key: 'a',
+        code: 'KeyA',
+      });
+      Object.defineProperty(kd, 'getModifierState', { value: () => false });
+      imeInput.dispatchEvent(kd);
+      expect(kd.defaultPrevented).toBe(true);
+      expect(key).toHaveBeenCalledTimes(1);
+      expect(key).toHaveBeenCalledWith('KeyA', 'a', true, false, { control: false, alt: false });
+      expect(text).not.toHaveBeenCalled();
+    });
+
+    it('blocks native paste/drop fallback into client.text when clipboard sync is off or pasteText fails, while keeping Safari native Cmd+V paste working', async () => {
+      const prevUa = Object.getOwnPropertyDescriptor(navigator, 'userAgent');
+      const prevPlatform = Object.getOwnPropertyDescriptor(navigator, 'platform');
+      try {
+        Object.defineProperty(navigator, 'platform', { value: 'MacIntel', configurable: true });
+        Object.defineProperty(navigator, 'userAgent', {
+          value: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/605.1.15 Version/17.0 Safari/605.1.15',
+          configurable: true,
+        });
+
+        const rendered = await renderPanel();
+        pushDisplaySnapshot({ selectedDisplayId: EXTERNAL_DISPLAY_ID, inputEnabled: true });
+        const imeInput = getImeInput(rendered.container)!;
+        imeInput.focus();
+
+        // 1) Safari native Cmd+V: keydown is NOT prevented, native paste routes via pasteText (not text), and keeps focus on proxy.
+        text.mockClear();
+        pasteText.mockClear();
+        textByServer.mockReturnValue(true);
+        const cmdV = new KeyboardEvent('keydown', {
+          bubbles: true,
+          cancelable: true,
+          key: 'v',
+          code: 'KeyV',
+          metaKey: true,
+        });
+        Object.defineProperty(cmdV, 'getModifierState', { value: (name: string) => name === 'Meta' });
+        imeInput.dispatchEvent(cmdV);
+        expect(cmdV.defaultPrevented).toBe(false);
+
+        const pasteOk = new Event('paste', { bubbles: true, cancelable: true });
+        Object.defineProperty(pasteOk, 'clipboardData', {
+          value: { getData: (type: string) => (type === 'text/plain' ? 'safari-paste' : '') },
+        });
+        imeInput.dispatchEvent(pasteOk);
+        expect(pasteOk.defaultPrevented).toBe(true);
+        expect(pasteText).toHaveBeenCalledTimes(1);
+        expect(pasteText).toHaveBeenCalledWith('safari-paste');
+        expect(text).not.toHaveBeenCalled();
+        expect(imeInput.value).toBe('');
+        expect(document.activeElement).toBe(imeInput);
+
+        // 2) pasteText failure: paste event is still prevented and value cleared so onInput -> client.text never fires.
+        pasteText.mockClear();
+        text.mockClear();
+        textByServer.mockReturnValue(false);
+        const pasteFail = new Event('paste', { bubbles: true, cancelable: true });
+        Object.defineProperty(pasteFail, 'clipboardData', {
+          value: { getData: (type: string) => (type === 'text/plain' ? 'blocked-paste' : '') },
+        });
+        imeInput.dispatchEvent(pasteFail);
+        expect(pasteFail.defaultPrevented).toBe(true);
+        expect(pasteText).toHaveBeenCalledTimes(1);
+        expect(text).not.toHaveBeenCalled();
+        expect(imeInput.value).toBe('');
+
+        // 3) beforeinput insertFromPaste / insertFromDrop is blocked.
+        for (const inputType of ['insertFromPaste', 'insertFromDrop']) {
+          const bi = new Event('beforeinput', { bubbles: true, cancelable: true });
+          Object.defineProperty(bi, 'inputType', { value: inputType });
+          imeInput.dispatchEvent(bi);
+          expect(bi.defaultPrevented).toBe(true);
+        }
+
+        // 4) Clipboard sync OFF: paste/cut/copy are still prevented on proxy textarea (no text bypass).
+        const clipBtn = rendered.container.querySelector('.remote-desktop-clipboard-btn') as HTMLButtonElement | null;
+        if (clipBtn) fireEvent.click(clipBtn);
+        localStorage.setItem('imcodes.web.remote-desktop.clipboard_sync.v1', '0');
+        rendered.unmount();
+        textByServer.mockReturnValue(true);
+        const renderedSyncOff = await renderPanel();
+        pushDisplaySnapshot({ selectedDisplayId: EXTERNAL_DISPLAY_ID, inputEnabled: true });
+        const imeSyncOff = getImeInput(renderedSyncOff.container)!;
+        imeSyncOff.focus();
+        pasteText.mockClear();
+        text.mockClear();
+        const pasteOff = new Event('paste', { bubbles: true, cancelable: true });
+        Object.defineProperty(pasteOff, 'clipboardData', {
+          value: { getData: (type: string) => (type === 'text/plain' ? 'sync-off-paste' : '') },
+        });
+        imeSyncOff.dispatchEvent(pasteOff);
+        expect(pasteOff.defaultPrevented).toBe(true);
+        expect(pasteText).not.toHaveBeenCalled();
+        expect(text).not.toHaveBeenCalled();
+        expect(imeSyncOff.value).toBe('');
+      } finally {
+        localStorage.removeItem('imcodes.web.remote-desktop.clipboard_sync.v1');
+        textByServer.mockReturnValue(true);
+        if (prevUa) Object.defineProperty(navigator, 'userAgent', prevUa);
+        else delete (navigator as unknown as Record<string, unknown>).userAgent;
+        if (prevPlatform) Object.defineProperty(navigator, 'platform', prevPlatform);
+        else delete (navigator as unknown as Record<string, unknown>).platform;
+      }
+    });
+
+    it('restores desktop focus across transient SWITCHING_DISPLAY without stealing focus moved to another control, and keeps touch taps on stage', async () => {
+      const externalButton = document.createElement('button');
+      document.body.appendChild(externalButton);
+      try {
+        const rendered = await renderPanel();
+        // A) ext_* -> SWITCHING_DISPLAY (inputEnabled: false) -> physical display (inputEnabled: true)
+        pushDisplaySnapshot({ selectedDisplayId: EXTERNAL_DISPLAY_ID, inputEnabled: true });
+        const imeInput = getImeInput(rendered.container)!;
+        mousePointer(rendered.stage, 'pointerdown', { pointerId: 10, clientX: 40, clientY: 40 });
+        expect(document.activeElement).toBe(imeInput);
+
+        pushDisplaySnapshot({
+          state: REMOTE_DESKTOP_STATE.SWITCHING_DISPLAY,
+          selectedDisplayId: EXTERNAL_DISPLAY_ID,
+          inputEnabled: false,
+        });
+        expect(getImeInput(rendered.container)).toBeNull();
+
+        pushDisplaySnapshot({
+          state: REMOTE_DESKTOP_STATE.DIRECT,
+          selectedDisplayId: 'display-primary',
+          inputEnabled: true,
+        });
+        expect(getImeInput(rendered.container)).toBeNull();
+        expect(document.activeElement).toBe(rendered.stage);
+
+        // B) physical display -> SWITCHING_DISPLAY (inputEnabled: false) -> ext_* (inputEnabled: true)
+        pushDisplaySnapshot({
+          state: REMOTE_DESKTOP_STATE.SWITCHING_DISPLAY,
+          selectedDisplayId: 'display-primary',
+          inputEnabled: false,
+        });
+        pushDisplaySnapshot({
+          state: REMOTE_DESKTOP_STATE.DIRECT,
+          selectedDisplayId: EXTERNAL_DISPLAY_ID,
+          inputEnabled: true,
+        });
+        const restoredIme = getImeInput(rendered.container)!;
+        expect(document.activeElement).toBe(restoredIme);
+
+        // C) User actively focuses another control during SWITCHING_DISPLAY -> must NOT steal focus back
+        pushDisplaySnapshot({
+          state: REMOTE_DESKTOP_STATE.SWITCHING_DISPLAY,
+          selectedDisplayId: EXTERNAL_DISPLAY_ID,
+          inputEnabled: false,
+        });
+        externalButton.focus();
+        expect(document.activeElement).toBe(externalButton);
+        pushDisplaySnapshot({
+          state: REMOTE_DESKTOP_STATE.DIRECT,
+          selectedDisplayId: 'display-primary',
+          inputEnabled: true,
+        });
+        expect(document.activeElement).toBe(externalButton);
+
+        // D) Touch tap on ext_* focuses stage, never the proxy textarea (avoids opening mobile soft keyboard)
+        pushDisplaySnapshot({ selectedDisplayId: EXTERNAL_DISPLAY_ID, inputEnabled: true });
+        const touchIme = getImeInput(rendered.container)!;
+        pointer(rendered.stage, 'pointerdown', { pointerId: 11, clientX: 60, clientY: 60 });
+        expect(document.activeElement).toBe(rendered.stage);
+        expect(document.activeElement).not.toBe(touchIme);
+
+        // E) Direct blur clears composition state and releases held input
+        releaseAll.mockClear();
+        mousePointer(rendered.stage, 'pointerdown', { pointerId: 12, clientX: 60, clientY: 60 });
+        expect(document.activeElement).toBe(touchIme);
+        act(() => touchIme.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true })));
+        touchIme.value = 'pending';
+        act(() => externalButton.focus());
+        expect(document.activeElement).toBe(externalButton);
+        expect(touchIme.value).toBe('');
+        expect(releaseAll).toHaveBeenCalled();
+      } finally {
+        externalButton.remove();
+      }
+    });
+
+    it('returns focus to IME proxy after QuickInput on desktop mouse, keeps stage focus after touch, and does not double-handle copy/cut', async () => {
+      const animationFrame = vi.spyOn(window, 'requestAnimationFrame').mockImplementation((callback) => {
+        callback(0);
+        return 1;
+      });
+      try {
+        const quickData = quickDataWithText('hello ext');
+        const rendered = await renderPanel(undefined, undefined, { quickData });
+        pushDisplaySnapshot({ selectedDisplayId: EXTERNAL_DISPLAY_ID, inputEnabled: true });
+        const imeInput = getImeInput(rendered.container)!;
+
+        // Mouse QuickInput send -> focus returns to IME proxy textarea so composition continues.
+        mousePointer(rendered.stage, 'pointerdown', { pointerId: 20, clientX: 50, clientY: 50 });
+        expect(document.activeElement).toBe(imeInput);
+        fireEvent.click(rendered.getByRole('button', { name: 'remote_desktop.quick_input' }));
+        act(() => (document.querySelector('.qp-custom-card .qp-custom-card-text') as HTMLElement).click());
+        expect(textByServer).toHaveBeenCalledWith('server-1', 'hello ext');
+        expect(document.activeElement).toBe(imeInput);
+
+        // Touch QuickInput send -> focus returns to stage (never auto-pops soft keyboard).
+        pointer(rendered.stage, 'pointerdown', { pointerId: 21, clientX: 50, clientY: 50 });
+        expect(document.activeElement).toBe(rendered.stage);
+        fireEvent.click(rendered.getByRole('button', { name: 'remote_desktop.quick_input' }));
+        act(() => (document.querySelector('.qp-custom-card .qp-custom-card-text') as HTMLElement).click());
+        expect(document.activeElement).toBe(rendered.stage);
+        expect(document.activeElement).not.toBe(imeInput);
+
+        // Copy/cut on proxy textarea do not bubble to stage handlers (single execution).
+        const stageCopySpy = vi.fn();
+        const stageCutSpy = vi.fn();
+        rendered.stage.addEventListener('copy', stageCopySpy);
+        rendered.stage.addEventListener('cut', stageCutSpy);
+        const copyEv = new Event('copy', { bubbles: true, cancelable: true });
+        const cutEv = new Event('cut', { bubbles: true, cancelable: true });
+        imeInput.dispatchEvent(copyEv);
+        imeInput.dispatchEvent(cutEv);
+        expect(copyEv.defaultPrevented).toBe(true);
+        expect(cutEv.defaultPrevented).toBe(true);
+        expect(stageCopySpy).not.toHaveBeenCalled();
+        expect(stageCutSpy).not.toHaveBeenCalled();
+        rendered.stage.removeEventListener('copy', stageCopySpy);
+        rendered.stage.removeEventListener('cut', stageCutSpy);
+      } finally {
+        animationFrame.mockRestore();
+      }
+    });
+  });
 });
