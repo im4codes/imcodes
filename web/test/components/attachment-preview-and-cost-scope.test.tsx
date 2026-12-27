@@ -1017,10 +1017,37 @@ describe('attachment-preview-cache and cost-tracker component scope wiring', () 
       expect(getMonthlyCost({ serverId: 'srv-a', externalRelayOrigin: null })).toBeCloseTo(2.25, 6);
     });
 
-    // Genuine new run drop ($2.25 -> $0.40) still records the new run's $0.40
-    recordCost('deck_cd_brain', 0.4, { serverId: 'srv-a', externalRelayOrigin: null });
+    // Genuine new run drop ($2.25 -> $0.40) via real SessionPane resets baseline to $0.40;
+    // switching A -> B -> A replays $0.40 with zero delta, and growing to $0.75 adds only $0.35.
+    mockTimelineEvents.set('primary|srv-a|deck_cd_brain', [makeCostEvent('c-new-run-1', 0.4, 2000)]);
+    switchPane.rerender(<SessionPane {...paneCommon} serverId="srv-a" ws={makeWs('srv-a', null, null)} connected={true} session={{ ...baseSession, state: 'running' }} />);
+    await waitFor(() => {
+      expect(getSessionCost('deck_cd_brain', { serverId: 'srv-a', externalRelayOrigin: null })).toBeCloseTo(0.4, 6);
+      expect(getWeeklyCost({ serverId: 'srv-a', externalRelayOrigin: null })).toBeCloseTo(2.65, 6);
+      expect(getMonthlyCost({ serverId: 'srv-a', externalRelayOrigin: null })).toBeCloseTo(2.65, 6);
+    });
+
+    // Switch A -> B -> A with the same new-run event ($0.40): wk/mo stay $2.65, B stays $6.00
+    switchPane.rerender(<SessionPane {...paneCommon} serverId="srv-b" ws={makeWs('srv-b', null, null)} connected={true} />);
+    await waitFor(() => {
+      expect(getWeeklyCost({ serverId: 'srv-b', externalRelayOrigin: null })).toBeCloseTo(6.0, 6);
+    });
+    switchPane.rerender(<SessionPane {...paneCommon} serverId="srv-a" ws={makeWs('srv-a', null, null)} connected={true} />);
+    await act(async () => { await Promise.resolve(); });
+    expect(getSessionCost('deck_cd_brain', { serverId: 'srv-a', externalRelayOrigin: null })).toBeCloseTo(0.4, 6);
     expect(getWeeklyCost({ serverId: 'srv-a', externalRelayOrigin: null })).toBeCloseTo(2.65, 6);
     expect(getMonthlyCost({ serverId: 'srv-a', externalRelayOrigin: null })).toBeCloseTo(2.65, 6);
+    expect(getWeeklyCost({ serverId: 'srv-b', externalRelayOrigin: null })).toBeCloseTo(6.0, 6);
+
+    // Growing new run ($0.40 -> $0.75) adds only the $0.35 delta -> wk/mo $3.00, B unchanged
+    mockTimelineEvents.set('primary|srv-a|deck_cd_brain', [makeCostEvent('c-new-run-2', 0.75, 2001)]);
+    switchPane.rerender(<SessionPane {...paneCommon} serverId="srv-a" ws={makeWs('srv-a', null, null)} connected={true} session={{ ...baseSession, state: 'idle' }} />);
+    await waitFor(() => {
+      expect(getSessionCost('deck_cd_brain', { serverId: 'srv-a', externalRelayOrigin: null })).toBeCloseTo(0.75, 6);
+      expect(getWeeklyCost({ serverId: 'srv-a', externalRelayOrigin: null })).toBeCloseTo(3.0, 6);
+      expect(getMonthlyCost({ serverId: 'srv-a', externalRelayOrigin: null })).toBeCloseTo(3.0, 6);
+      expect(getWeeklyCost({ serverId: 'srv-b', externalRelayOrigin: null })).toBeCloseTo(6.0, 6);
+    });
   });
 
   it('records and displays isolated costs in SessionPane and SubSessionWindow even when ws is disconnected on external relay', async () => {

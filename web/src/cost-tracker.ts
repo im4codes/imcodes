@@ -118,7 +118,7 @@ export function recordCost(sessionId: string, totalCostUsd: number, scope?: Cost
   const delta = totalCostUsd > prev ? totalCostUsd - prev : totalCostUsd;
   if (delta <= 0.000001) return;
 
-  try { localStorage.setItem(hwmKey, String(Math.max(totalCostUsd, prev))); } catch { /* ignore */ }
+  try { localStorage.setItem(hwmKey, String(totalCostUsd)); } catch { /* ignore */ }
 
   const now = new Date();
   const normalizedServerId = normalizeServerId(scope?.serverId);
