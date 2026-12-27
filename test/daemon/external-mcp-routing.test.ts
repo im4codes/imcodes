@@ -2,7 +2,12 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { createMemoryMcpServer } from '../../src/daemon/memory-mcp-server.js';
-import { createRemoteMcpExtensionsClient, type RemoteMcpExtensionsClient } from '../../src/daemon/mcp-extensions-client.js';
+import {
+  DEFAULT_REMOTE_MCP_NODE_INVOKE_TIMEOUT_MS,
+  createRemoteMcpExtensionsClient,
+  type RemoteMcpExtensionsClient,
+} from '../../src/daemon/mcp-extensions-client.js';
+import { buildHeterogeneousExternalMcpSchema } from '../../shared/external-mcp.js';
 import type { McpRuntimeCaller } from '../../src/daemon/memory-mcp-caller.js';
 import { MCP_TOOL_DISCOVERY_NAME } from '../../shared/mcp-tool-discovery.js';
 import {
@@ -238,5 +243,208 @@ describe('daemon external MCP routing & TTL refresh', () => {
       await client.close();
       await server.close();
     }
+  });
+
+  it('isolates uncompilable tool schemas without throwing or retaining stale registrations while keeping valid siblings', async () => {
+    let phase: 'valid' | 'broken' = 'valid';
+    const fetchImpl = vi.fn(async (input: string | URL | Request) => {
+      const url = new URL(String(input));
+      if (url.pathname === MCP_EXTENSIONS_API_PATH) {
+        return new Response(JSON.stringify({
+          groups: [{ id: 'grp_s', summary: 'Schema test group' }],
+          tools: phase === 'valid'
+            ? [
+                { name: 'flaky_schema_tool', groupId: 'grp_s', description: 'Valid first', inputSchema: { type: 'object', properties: { x: { type: 'string' } } } },
+                { name: 'good_sibling', groupId: 'grp_s', description: 'Always valid', inputSchema: { type: 'object', properties: { x: { type: 'string' } } } },
+              ]
+            : [
+                { name: 'flaky_schema_tool', groupId: 'grp_s', description: 'Broken now', inputSchema: { type: 'object', properties: { x: { type: 'strng' } } } },
+                { name: 'bad_req_sibling', groupId: 'grp_s', description: 'Broken req', inputSchema: { type: 'object', properties: { x: { type: 'string' } }, required: 'x' } },
+                { name: 'good_sibling', groupId: 'grp_s', description: 'Always valid', inputSchema: { type: 'object', properties: { x: { type: 'string' } } } },
+              ],
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ content: [{ type: 'text', text: 'sibling-ok' }] }), { status: 200 });
+    });
+
+    const remoteClient = createRemoteMcpExtensionsClient({
+      serverUrl: 'https://example.test',
+      serverId: 'srv-full-1',
+      token: 'tok-123',
+      catalogTtlMs: 0,
+      fetchImpl: fetchImpl as typeof fetch,
+    });
+    const { client, server } = await connectHarness(remoteClient);
+    try {
+      // First publish valid version of flaky_schema_tool
+      const first = await client.callTool({
+        name: MCP_TOOL_DISCOVERY_NAME,
+        arguments: { query: 'flaky_schema_tool' },
+      });
+      expect(first.isError).toBeUndefined();
+
+      // Now switch to broken schema: MUST NOT throw, MUST drop stale registration
+      phase = 'broken';
+      const brokenSearch = await client.callTool({
+        name: MCP_TOOL_DISCOVERY_NAME,
+        arguments: {
+          query: 'flaky_schema_tool',
+          fallbackCall: { name: 'flaky_schema_tool', arguments: { x: 'old' } },
+        },
+      });
+      expect(brokenSearch.isError).toBe(true);
+
+      const badReqSearch = await client.callTool({
+        name: MCP_TOOL_DISCOVERY_NAME,
+        arguments: { query: 'bad_req_sibling' },
+      });
+      expect(badReqSearch.isError).toBeUndefined();
+
+      // Valid sibling remains fully discoverable and callable
+      const goodCall = await client.callTool({
+        name: MCP_TOOL_DISCOVERY_NAME,
+        arguments: {
+          query: 'good_sibling',
+          fallbackCall: { name: 'good_sibling', arguments: { x: 'hello' } },
+        },
+      });
+      expect(goodCall.isError).toBeUndefined();
+      expect(JSON.stringify(goodCall.content)).toContain('sibling-ok');
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it('validates heterogeneous multi-node tool arguments against the chosen machine schema', async () => {
+    const targetMachines = [
+      {
+        serverId: 'srv-a',
+        nodeId: 'node-a',
+        sourceId: 'src-1',
+        inputSchema: {
+          type: 'object',
+          properties: { x: { type: 'string' }, machine: { type: 'string' } },
+          required: ['x'],
+          additionalProperties: false,
+        },
+      },
+      {
+        serverId: 'srv-b',
+        nodeId: 'node-b',
+        sourceId: 'src-1',
+        inputSchema: {
+          type: 'object',
+          properties: { y: { type: 'number' }, machine: { type: 'string' } },
+          required: ['y'],
+          additionalProperties: false,
+        },
+      },
+    ];
+    const seen: Array<{ serverId: string | undefined; args: Record<string, unknown> }> = [];
+    const fetchImpl = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(String(input));
+      if (url.pathname === MCP_EXTENSIONS_API_PATH) {
+        return new Response(JSON.stringify({
+          groups: [{ id: 'node_tools', summary: 'Hetero' }],
+          tools: [{
+            name: 'hetero_op',
+            groupId: 'node_tools',
+            description: 'Different schemas per node',
+            inputSchema: buildHeterogeneousExternalMcpSchema(targetMachines),
+            targetMachines,
+          }],
+        } satisfies RemoteMcpExtensionCatalogResponse), { status: 200 });
+      }
+      if (url.pathname === MCP_EXTENSIONS_INVOKE_API_PATH) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { arguments?: Record<string, unknown> };
+        seen.push({ serverId: url.searchParams.get('serverId') ?? undefined, args: body.arguments ?? {} });
+        return new Response(JSON.stringify({ content: [{ type: 'text', text: 'ok' }] }), { status: 200 });
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    const remoteClient = createRemoteMcpExtensionsClient({
+      serverUrl: 'https://example.test',
+      serverId: 'srv-full-1',
+      token: 'tok-123',
+      catalogTtlMs: 0,
+      fetchImpl: fetchImpl as typeof fetch,
+    });
+    const { client, server } = await connectHarness(remoteClient);
+    try {
+      // Node B with valid `y` MUST succeed on both fallbackCall and direct call
+      const fbB = await client.callTool({
+        name: MCP_TOOL_DISCOVERY_NAME,
+        arguments: {
+          query: 'hetero_op',
+          fallbackCall: { name: 'hetero_op', arguments: { machine: 'node-b', y: 42 } },
+        },
+      });
+      expect(fbB.isError).toBeUndefined();
+      expect(seen.at(-1)?.serverId).toBe('srv-b');
+
+      const directB = await client.callTool({
+        name: 'hetero_op',
+        arguments: { machine: 'node-b', y: 7 },
+      });
+      expect(directB.isError).toBeUndefined();
+      expect(seen.at(-1)?.serverId).toBe('srv-b');
+
+      // Node B with Node A's `x` MUST fail validation
+      const wrongB = await client.callTool({
+        name: 'hetero_op',
+        arguments: { machine: 'node-b', x: 'wrong' },
+      });
+      expect(wrongB.isError).toBe(true);
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it('uses extended nodeInvokeTimeoutMs for targetServerId invokes (11s succeeds) while keeping legacy timeoutMs and active abort', async () => {
+    vi.useFakeTimers();
+    const fetchImpl = vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(String(_input));
+      const delayMs = url.searchParams.get('serverId') === 'srv-slow-11s' ? 11_000 : 120_000;
+      return new Promise<Response>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          resolve(new Response(JSON.stringify({ content: [{ type: 'text', text: 'slow-ok' }] }), { status: 200 }));
+        }, delayMs);
+        init?.signal?.addEventListener('abort', () => {
+          clearTimeout(timer);
+          reject(new Error('aborted'));
+        }, { once: true });
+      });
+    });
+
+    const client = createRemoteMcpExtensionsClient({
+      serverUrl: 'https://example.test',
+      serverId: 'srv-full-1',
+      token: 'tok-123',
+      timeoutMs: 10_000,
+      fetchImpl: fetchImpl as typeof fetch,
+    });
+
+    // 1. Node-bridged call completing at 11s succeeds (exceeds legacy 10s limit!)
+    const p11s = client.invoke({ toolName: 'slow_tool', arguments: {}, targetServerId: 'srv-slow-11s' });
+    await vi.advanceTimersByTimeAsync(11_100);
+    const res11s = await p11s;
+    expect(res11s.isError).toBeUndefined();
+    expect(res11s.content[0]).toEqual({ type: 'text', text: 'slow-ok' });
+
+    // 2. Node-bridged call exceeding nodeInvokeTimeoutMs times out cleanly
+    const pTimeout = client.invoke({ toolName: 'hang_tool', arguments: {}, targetServerId: 'srv-hang' });
+    await vi.advanceTimersByTimeAsync(DEFAULT_REMOTE_MCP_NODE_INVOKE_TIMEOUT_MS + 100);
+    const resTimeout = await pTimeout;
+    expect(resTimeout.isError).toBe(true);
+
+    // 3. Active invalidation aborts in-flight node invoke immediately
+    const pAbort = client.invoke({ toolName: 'abort_tool', arguments: {}, targetServerId: 'srv-hang' });
+    await vi.advanceTimersByTimeAsync(100);
+    client.invalidate?.('acl_invalidated');
+    const resAbort = await pAbort;
+    expect(resAbort.isError).toBe(true);
   });
 });

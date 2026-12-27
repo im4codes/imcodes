@@ -11,12 +11,15 @@ import {
   EXTERNAL_MCP_MAX_TOOLS_PER_SOURCE,
   EXTERNAL_MCP_PROTOCOL_VERSION,
   EXTERNAL_MCP_TARGET_MACHINE_ARG,
+  buildHeterogeneousExternalMcpSchema,
+  canonicalJsonStringify,
   mergeTargetMachineIntoInputSchema,
   providerSchemaDeclaresTargetMachineArg,
   resolveExternalMcpAccessClass,
   sortTargetMachines,
   validateExternalMcpCatalogFrame,
   validateExternalMcpInvokeFrame,
+  validateExternalMcpJsonSchema,
   validateExternalMcpResultFrame,
 } from '../../shared/external-mcp.js';
 import { REMOTE_MCP_EXTENSION_MAX_IMAGE_BYTES } from '../../shared/mcp-extensions.js';
@@ -258,5 +261,66 @@ describe('shared external-mcp protocol constants & validators', () => {
     };
     expect(providerSchemaDeclaresTargetMachineArg(customSchema)).toBe(true);
     expect(mergeTargetMachineIntoInputSchema(customSchema, sorted)).toBe(customSchema);
+  });
+
+  it('rejects uncompilable JSON Schemas (invalid nested type, non-array required, bad regex, external $ref) and keeps valid schemas', () => {
+    // Counterexamples caught in Round 1 audit
+    expect(validateExternalMcpCatalogFrame({
+      type: DAEMON_MSG.EXTERNAL_MCP_CATALOG,
+      version: EXTERNAL_MCP_PROTOCOL_VERSION,
+      sources: [{
+        sourceId: 'src_a',
+        group: { id: 'grp_a', summary: 'A' },
+        tools: [{
+          name: 'bad_type_tool',
+          description: 'Invalid nested type',
+          inputSchema: { type: 'object', properties: { x: { type: 'strng' } } },
+        }],
+      }],
+    }).ok).toBe(false);
+
+    expect(validateExternalMcpCatalogFrame({
+      type: DAEMON_MSG.EXTERNAL_MCP_CATALOG,
+      version: EXTERNAL_MCP_PROTOCOL_VERSION,
+      sources: [{
+        sourceId: 'src_a',
+        group: { id: 'grp_a', summary: 'A' },
+        tools: [{
+          name: 'bad_req_tool',
+          description: 'Non-array required',
+          inputSchema: { type: 'object', properties: { x: { type: 'string' } }, required: 'x' },
+        }],
+      }],
+    }).ok).toBe(false);
+
+    expect(validateExternalMcpJsonSchema({ type: 'object', properties: { s: { type: 'string', pattern: '[unclosed' } } }).ok).toBe(false);
+    expect(validateExternalMcpJsonSchema({ type: 'object', properties: { r: { $ref: 'https://evil.example/schema.json' } } }).ok).toBe(false);
+    expect(validateExternalMcpJsonSchema({ type: 'object', oneOf: [] }).ok).toBe(false);
+    expect(validateExternalMcpJsonSchema({ type: 'object', properties: { x: { type: ['string', 'null'] } }, required: ['x'] }).ok).toBe(true);
+    expect(validateExternalMcpJsonSchema({
+      type: 'object',
+      $defs: { item: { type: 'string' } },
+      properties: { items: { type: 'array', items: { $ref: '#/$defs/item' } } },
+    }).ok).toBe(true);
+  });
+
+  it('produces key-order-invariant canonical JSON and deterministic heterogeneous oneOf schemas', () => {
+    expect(canonicalJsonStringify({ b: 2, a: { d: 4, c: 3 } }))
+      .toBe(canonicalJsonStringify({ a: { c: 3, d: 4 }, b: 2 }));
+
+    const tA = {
+      serverId: 'srv-a',
+      nodeId: 'node-a',
+      sourceId: 'src-1',
+      inputSchema: { type: 'object', properties: { x: { type: 'string' } }, required: ['x'], additionalProperties: false },
+    };
+    const tB = {
+      serverId: 'srv-b',
+      nodeId: 'node-b',
+      sourceId: 'src-1',
+      inputSchema: { type: 'object', properties: { y: { type: 'number' } }, required: ['y'], additionalProperties: false },
+    };
+    expect(canonicalJsonStringify(buildHeterogeneousExternalMcpSchema([tA, tB])))
+      .toBe(canonicalJsonStringify(buildHeterogeneousExternalMcpSchema([tB, tA])));
   });
 });

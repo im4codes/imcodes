@@ -15,15 +15,19 @@ export const EXTERNAL_MCP_MAX_ALIAS_LENGTH = 64;
 export const EXTERNAL_MCP_MAX_SUMMARY_LENGTH = 240;
 export const EXTERNAL_MCP_MAX_DESCRIPTION_LENGTH = 1024;
 export const EXTERNAL_MCP_MAX_ERROR_LENGTH = 512;
+export const EXTERNAL_MCP_MAX_SCHEMA_DEPTH = 16;
+export const EXTERNAL_MCP_MAX_SCHEMA_NODES = 512;
 
 export const EXTERNAL_MCP_SOURCE_ID_PATTERN = /^[a-z0-9_-]{1,48}$/;
 export const EXTERNAL_MCP_GROUP_ID_PATTERN = /^[a-z0-9_-]{1,48}$/;
 export const EXTERNAL_MCP_TOOL_NAME_PATTERN = /^[a-z][a-z0-9_]{1,63}$/;
 export const EXTERNAL_MCP_CORRELATION_ID_PATTERN = /^[a-zA-Z0-9._:-]{1,128}$/;
+const LOCAL_SCHEMA_REF_PATTERN = /^#\/(\$defs|definitions)\/[A-Za-z0-9_.-]+$/;
 
 export const EXTERNAL_MCP_DEFAULT_TIMEOUT_MS = 30_000;
 export const EXTERNAL_MCP_MIN_TIMEOUT_MS = 1_000;
 export const EXTERNAL_MCP_MAX_TIMEOUT_MS = 120_000;
+export const EXTERNAL_MCP_RELAY_DEADLINE_BUFFER_MS = 30_000;
 
 export const EXTERNAL_MCP_MAX_CATALOG_BYTES = 256 * 1024;
 export const EXTERNAL_MCP_MAX_ARGUMENT_BYTES = 256 * 1024;
@@ -96,6 +100,23 @@ export type ExternalMcpValidationResult<T> =
   | { ok: false; error: string };
 
 const utf8Encoder = new TextEncoder();
+const VALID_JSON_SCHEMA_TYPES = new Set([
+  'object',
+  'array',
+  'string',
+  'integer',
+  'number',
+  'boolean',
+  'null',
+]);
+const NON_NEGATIVE_INT_KEYWORDS = [
+  'minLength',
+  'maxLength',
+  'minItems',
+  'maxItems',
+  'minProperties',
+  'maxProperties',
+] as const;
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -111,6 +132,28 @@ function serializedUtf8ByteLength(value: unknown): number | null {
   }
 }
 
+function canonicalizeJsonValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(canonicalizeJsonValue);
+  }
+  if (!isPlainObject(value)) {
+    return value;
+  }
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(value).sort()) {
+    const entry = value[key];
+    if (entry !== undefined) {
+      out[key] = canonicalizeJsonValue(entry);
+    }
+  }
+  return out;
+}
+
+/** Deterministic sorted-key JSON serialization immune to PostgreSQL JSONB key reordering. */
+export function canonicalJsonStringify(value: unknown): string {
+  return JSON.stringify(canonicalizeJsonValue(value));
+}
+
 /** Fail closed to EXECUTE whenever `accessClass` is omitted or anything other than `view`. */
 export function resolveExternalMcpAccessClass(value: unknown): ExternalMcpAccessClass {
   return value === EXTERNAL_MCP_ACCESS_CLASS.VIEW
@@ -124,6 +167,200 @@ export function clampExternalMcpTimeoutMs(raw: unknown): number {
   if (int < EXTERNAL_MCP_MIN_TIMEOUT_MS) return EXTERNAL_MCP_MIN_TIMEOUT_MS;
   if (int > EXTERNAL_MCP_MAX_TIMEOUT_MS) return EXTERNAL_MCP_MAX_TIMEOUT_MS;
   return int;
+}
+
+/**
+ * Strictly validate an external MCP JSON Schema before persistence and registration so malformed
+ * schemas (invalid `type`, non-array `required`, invalid regexes, external `$ref`, deep nesting)
+ * fail closed instead of throwing inside AJV during tool discovery.
+ */
+export function validateExternalMcpJsonSchema(
+  schema: unknown,
+  isRoot = true,
+): ExternalMcpValidationResult<Record<string, unknown>> {
+  let visitedNodes = 0;
+
+  const checkNode = (node: unknown, depth: number, root: boolean): string | null => {
+    if (depth > EXTERNAL_MCP_MAX_SCHEMA_DEPTH) {
+      return 'external_mcp_tool_schema_too_deep';
+    }
+    visitedNodes += 1;
+    if (visitedNodes > EXTERNAL_MCP_MAX_SCHEMA_NODES) {
+      return 'external_mcp_tool_schema_too_complex';
+    }
+    if (!isPlainObject(node)) {
+      return 'invalid_external_mcp_tool_schema';
+    }
+
+    if (node.type !== undefined) {
+      if (typeof node.type === 'string') {
+        if (!VALID_JSON_SCHEMA_TYPES.has(node.type)) {
+          return 'invalid_external_mcp_tool_schema_type';
+        }
+        if (root && node.type !== 'object') {
+          return 'invalid_external_mcp_tool_schema_type';
+        }
+      } else if (Array.isArray(node.type)) {
+        if (node.type.length === 0) {
+          return 'invalid_external_mcp_tool_schema_type';
+        }
+        const seenTypes = new Set<string>();
+        for (const t of node.type) {
+          if (typeof t !== 'string' || !VALID_JSON_SCHEMA_TYPES.has(t) || seenTypes.has(t)) {
+            return 'invalid_external_mcp_tool_schema_type';
+          }
+          seenTypes.add(t);
+        }
+        if (root && (node.type.length !== 1 || node.type[0] !== 'object')) {
+          return 'invalid_external_mcp_tool_schema_type';
+        }
+      } else {
+        return 'invalid_external_mcp_tool_schema_type';
+      }
+    }
+
+    if (node.properties !== undefined) {
+      if (!isPlainObject(node.properties)) {
+        return 'invalid_external_mcp_tool_schema_properties';
+      }
+      for (const propSchema of Object.values(node.properties)) {
+        const err = checkNode(propSchema, depth + 1, false);
+        if (err) return err;
+      }
+    }
+
+    if (node.patternProperties !== undefined) {
+      if (!isPlainObject(node.patternProperties)) {
+        return 'invalid_external_mcp_tool_schema_pattern_properties';
+      }
+      for (const [pattern, propSchema] of Object.entries(node.patternProperties)) {
+        try {
+          void new RegExp(pattern);
+        } catch {
+          return 'invalid_external_mcp_tool_schema_pattern';
+        }
+        const err = checkNode(propSchema, depth + 1, false);
+        if (err) return err;
+      }
+    }
+
+    if (node.additionalProperties !== undefined && typeof node.additionalProperties !== 'boolean') {
+      const err = checkNode(node.additionalProperties, depth + 1, false);
+      if (err) return err;
+    }
+
+    if (node.required !== undefined) {
+      if (!Array.isArray(node.required)) {
+        return 'invalid_external_mcp_tool_schema_required';
+      }
+      const seenReq = new Set<string>();
+      for (const reqKey of node.required) {
+        if (typeof reqKey !== 'string' || seenReq.has(reqKey)) {
+          return 'invalid_external_mcp_tool_schema_required';
+        }
+        seenReq.add(reqKey);
+      }
+    }
+
+    if (node.items !== undefined) {
+      if (Array.isArray(node.items)) {
+        for (const itemSchema of node.items) {
+          const err = checkNode(itemSchema, depth + 1, false);
+          if (err) return err;
+        }
+      } else if (typeof node.items !== 'boolean') {
+        const err = checkNode(node.items, depth + 1, false);
+        if (err) return err;
+      }
+    }
+
+    if (node.additionalItems !== undefined && typeof node.additionalItems !== 'boolean') {
+      const err = checkNode(node.additionalItems, depth + 1, false);
+      if (err) return err;
+    }
+
+    if (node.enum !== undefined && (!Array.isArray(node.enum) || node.enum.length === 0)) {
+      return 'invalid_external_mcp_tool_schema_enum';
+    }
+
+    for (const kw of ['allOf', 'anyOf', 'oneOf'] as const) {
+      const branch = node[kw];
+      if (branch !== undefined) {
+        if (!Array.isArray(branch) || branch.length === 0) {
+          return 'invalid_external_mcp_tool_schema_combinator';
+        }
+        for (const sub of branch) {
+          const err = checkNode(sub, depth + 1, false);
+          if (err) return err;
+        }
+      }
+    }
+
+    if (node.not !== undefined) {
+      const err = checkNode(node.not, depth + 1, false);
+      if (err) return err;
+    }
+
+    for (const defsKey of ['$defs', 'definitions'] as const) {
+      const defs = node[defsKey];
+      if (defs !== undefined) {
+        if (!isPlainObject(defs)) {
+          return 'invalid_external_mcp_tool_schema_defs';
+        }
+        for (const defSchema of Object.values(defs)) {
+          const err = checkNode(defSchema, depth + 1, false);
+          if (err) return err;
+        }
+      }
+    }
+
+    if (node.$ref !== undefined) {
+      if (typeof node.$ref !== 'string' || !LOCAL_SCHEMA_REF_PATTERN.test(node.$ref)) {
+        return 'invalid_external_mcp_tool_schema_ref';
+      }
+    }
+
+    if (node.pattern !== undefined) {
+      if (typeof node.pattern !== 'string') {
+        return 'invalid_external_mcp_tool_schema_pattern';
+      }
+      try {
+        void new RegExp(node.pattern);
+      } catch {
+        return 'invalid_external_mcp_tool_schema_pattern';
+      }
+    }
+
+    for (const kw of ['minimum', 'maximum'] as const) {
+      if (node[kw] !== undefined && (typeof node[kw] !== 'number' || !Number.isFinite(node[kw]))) {
+        return 'invalid_external_mcp_tool_schema_bound';
+      }
+    }
+
+    for (const kw of ['exclusiveMinimum', 'exclusiveMaximum'] as const) {
+      const v = node[kw];
+      if (v !== undefined && typeof v !== 'boolean' && (typeof v !== 'number' || !Number.isFinite(v))) {
+        return 'invalid_external_mcp_tool_schema_bound';
+      }
+    }
+
+    if (node.multipleOf !== undefined && (typeof node.multipleOf !== 'number' || !Number.isFinite(node.multipleOf) || node.multipleOf <= 0)) {
+      return 'invalid_external_mcp_tool_schema_bound';
+    }
+
+    for (const kw of NON_NEGATIVE_INT_KEYWORDS) {
+      const v = node[kw];
+      if (v !== undefined && (typeof v !== 'number' || !Number.isInteger(v) || v < 0)) {
+        return 'invalid_external_mcp_tool_schema_bound';
+      }
+    }
+
+    return null;
+  };
+
+  const err = checkNode(schema, 0, isRoot);
+  if (err) return { ok: false, error: err };
+  return { ok: true, value: schema as Record<string, unknown> };
 }
 
 export function validateExternalMcpCatalogFrame(
@@ -236,14 +473,9 @@ export function validateExternalMcpCatalogFrame(
       if (!description || description.length > EXTERNAL_MCP_MAX_DESCRIPTION_LENGTH) {
         return { ok: false, error: 'invalid_external_mcp_tool_description' };
       }
-      if (!isPlainObject(rawTool.inputSchema)) {
-        return { ok: false, error: 'invalid_external_mcp_tool_schema' };
-      }
-      if (rawTool.inputSchema.type !== undefined && rawTool.inputSchema.type !== 'object') {
-        return { ok: false, error: 'invalid_external_mcp_tool_schema_type' };
-      }
-      if (rawTool.inputSchema.properties !== undefined && !isPlainObject(rawTool.inputSchema.properties)) {
-        return { ok: false, error: 'invalid_external_mcp_tool_schema_properties' };
+      const schemaCheck = validateExternalMcpJsonSchema(rawTool.inputSchema, true);
+      if (!schemaCheck.ok) {
+        return { ok: false, error: schemaCheck.error };
       }
 
       let accessClass: ExternalMcpAccessClass | undefined;
@@ -260,7 +492,7 @@ export function validateExternalMcpCatalogFrame(
       tools.push({
         name,
         description,
-        inputSchema: rawTool.inputSchema,
+        inputSchema: schemaCheck.value,
         ...(accessClass !== undefined ? { accessClass } : {}),
       });
     }
@@ -456,4 +688,46 @@ export function mergeTargetMachineIntoInputSchema(
 export function providerSchemaDeclaresTargetMachineArg(inputSchema: Record<string, unknown>): boolean {
   return isPlainObject(inputSchema.properties)
     && Object.prototype.hasOwnProperty.call(inputSchema.properties, EXTERNAL_MCP_TARGET_MACHINE_ARG);
+}
+
+/**
+ * Build a deterministic `oneOf` schema when multiple controlled nodes advertise the same tool name
+ * with distinct parameter schemas. Each branch accepts that target's canonical `nodeId` or `serverId`
+ * via `machine` and preserves that node's exact validation rules.
+ */
+export function buildHeterogeneousExternalMcpSchema(
+  targets: readonly RemoteMcpToolTargetMachine[],
+): Record<string, unknown> {
+  const sorted = sortTargetMachines(targets);
+  const branches = sorted.map((target) => {
+    const base = target.inputSchema && isPlainObject(target.inputSchema)
+      ? target.inputSchema
+      : { type: 'object', properties: {} };
+    const existingProps = isPlainObject(base.properties) ? base.properties : {};
+    const existingRequired = Array.isArray(base.required)
+      ? base.required.filter((item): item is string => typeof item === 'string')
+      : [];
+    const allowedIds = [...new Set([target.nodeId, target.serverId].filter((id): id is string => Boolean(id)))];
+    const machineProp: Record<string, unknown> = {
+      type: 'string',
+      enum: allowedIds,
+      description: `Target controlled node (${target.nodeId ?? target.serverId}).`,
+    };
+    const nextRequired = existingRequired.includes(EXTERNAL_MCP_TARGET_MACHINE_ARG)
+      ? existingRequired
+      : [...existingRequired, EXTERNAL_MCP_TARGET_MACHINE_ARG];
+    return {
+      ...base,
+      ...(base.type === undefined ? { type: 'object' } : {}),
+      properties: {
+        ...existingProps,
+        [EXTERNAL_MCP_TARGET_MACHINE_ARG]: machineProp,
+      },
+      required: nextRequired,
+    };
+  });
+  return {
+    type: 'object',
+    oneOf: branches,
+  };
 }

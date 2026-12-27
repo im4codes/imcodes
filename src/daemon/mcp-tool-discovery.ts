@@ -34,6 +34,7 @@ import type {
 } from '../../shared/mcp-extensions.js';
 import {
   EXTERNAL_MCP_TARGET_MACHINE_ARG,
+  canonicalJsonStringify,
   sortTargetMachines,
 } from '../../shared/external-mcp.js';
 import {
@@ -53,6 +54,7 @@ interface RegisteredRemoteEntry {
   readonly fingerprint: string;
   readonly binding?: RemoteMcpExtensionInvokeBinding;
   readonly targetMachines?: readonly RemoteMcpToolTargetMachine[];
+  readonly targetValidators?: ReadonlyMap<string, ReturnType<AjvJsonSchemaValidator['getValidator']>>;
   readonly actorKey: string;
 }
 
@@ -72,17 +74,35 @@ function normalizeTargetMachinesForBinding(
       ...(target.nodeId ? { nodeId: target.nodeId } : {}),
       ...(target.name ? { name: target.name } : {}),
       sourceId: target.sourceId,
+      ...(target.inputSchema && typeof target.inputSchema === 'object' && !Array.isArray(target.inputSchema)
+        ? { inputSchema: target.inputSchema }
+        : {}),
     })),
   );
 }
 
 function computeRemoteToolFingerprint(desc: RemoteMcpToolDescriptor): string {
   const targets = normalizeTargetMachinesForBinding(desc.targetMachines);
-  return JSON.stringify({
+  return canonicalJsonStringify({
     d: desc.description,
     s: normalizeRemoteSchema(desc),
     ...(targets ? { t: targets } : {}),
   });
+}
+
+function tryCompileRemoteValidator(
+  schema: Record<string, unknown>,
+  toolName: string,
+): ReturnType<AjvJsonSchemaValidator['getValidator']> | null {
+  try {
+    return new AjvJsonSchemaValidator().getValidator(schema);
+  } catch (err) {
+    logger.warn(
+      { toolName, error: err instanceof Error ? err.message : String(err) },
+      'Rejected remote MCP extension tool with uncompilable JSON Schema',
+    );
+    return null;
+  }
 }
 
 function resolveRemoteTargetServerId(
@@ -443,7 +463,29 @@ export function registerMcpToolDiscovery(
         if (mode === 'direct') throw new McpError(ErrorCode.InvalidParams, msg);
         return discoveryError('fallback tool arguments failed validation: expected object');
       }
-      const checked = remoteValidator(candidateArgs);
+      let activeValidator = remoteValidator;
+      if (remoteEntry.targetValidators && remoteEntry.targetValidators.size > 0) {
+        const resolved = resolveRemoteTargetServerId(
+          name,
+          remoteEntry.targetMachines,
+          candidateArgs as Record<string, unknown>,
+        );
+        if (!resolved.ok || !resolved.targetServerId) {
+          const detail = resolved.ok ? 'target machine is required' : resolved.error;
+          if (mode === 'direct') {
+            throw new McpError(ErrorCode.InvalidParams, `Input validation error: Invalid arguments for tool ${name}: ${detail}`);
+          }
+          return discoveryError(detail);
+        }
+        const targetValidator = remoteEntry.targetValidators.get(resolved.targetServerId);
+        if (!targetValidator) {
+          const detail = `unknown target schema for ${resolved.targetServerId}`;
+          if (mode === 'direct') throw new McpError(ErrorCode.InvalidParams, detail);
+          return discoveryError(detail);
+        }
+        activeValidator = targetValidator;
+      }
+      const checked = activeValidator(candidateArgs);
       if (!checked.valid) {
         const detail = checked.errorMessage ?? 'schema validation failed';
         if (mode === 'direct') {
@@ -766,10 +808,10 @@ export function registerMcpToolDiscovery(
         : [];
     const publishedGroupIds = exactGroup && publishedNames.length > 0 ? [exactGroup.id] : [];
 
-    const ensureRemoteProxyRegistered = (toolName: string): void => {
-      if (!options.remoteExtensions) return;
+    const ensureRemoteProxyRegistered = (toolName: string): boolean => {
+      if (!options.remoteExtensions) return false;
       const desc = remoteDescriptors.get(toolName);
-      if (!desc) return;
+      if (!desc) return false;
       const rawSchema = normalizeRemoteSchema(desc);
       const boundTargetMachines = normalizeTargetMachinesForBinding(desc.targetMachines);
       const nextFingerprint = computeRemoteToolFingerprint(desc);
@@ -782,7 +824,7 @@ export function registerMcpToolDiscovery(
           && existingEntry.actorKey === nextActorKey
           && existingEntry.binding?.catalogGeneration === boundBinding?.catalogGeneration
           && existingEntry.binding?.partitionKey === boundBinding?.partitionKey;
-        if (bindingMatches) return;
+        if (bindingMatches) return true;
         const staleTool = existingEntry?.tool ?? tools.get(toolName)!;
         if (remoteTools.has(toolName)) {
           removeRemoteToolRegistration(toolName, staleTool);
@@ -791,7 +833,24 @@ export function registerMcpToolDiscovery(
           tools.delete(toolName);
         }
       }
-      const validator = new AjvJsonSchemaValidator().getValidator(rawSchema);
+      // Build per-target validators for heterogeneous multi-node schemas BEFORE compiling the
+      // top-level schema so invalid target schemas never leak or preserve a stale registration.
+      let targetValidators: Map<string, ReturnType<AjvJsonSchemaValidator['getValidator']>> | undefined;
+      if (boundTargetMachines?.some((target) => target.inputSchema !== undefined)) {
+        targetValidators = new Map();
+        for (const target of boundTargetMachines) {
+          const tSchema = target.inputSchema ?? rawSchema;
+          const compiledTarget = tryCompileRemoteValidator(tSchema, `${desc.name}@${target.serverId}`);
+          if (!compiledTarget) {
+            return false;
+          }
+          targetValidators.set(target.serverId, compiledTarget);
+        }
+      }
+      const validator = tryCompileRemoteValidator(rawSchema, desc.name);
+      if (!validator) {
+        return false;
+      }
       const registerDynamic = server.registerTool.bind(server) as unknown as (
         name: string,
         config: { description?: string; inputSchema?: z.ZodTypeAny },
@@ -806,6 +865,7 @@ export function registerMcpToolDiscovery(
         fingerprint: nextFingerprint,
         ...(boundBinding ? { binding: boundBinding } : {}),
         ...(boundTargetMachines ? { targetMachines: boundTargetMachines } : {}),
+        ...(targetValidators ? { targetValidators } : {}),
         actorKey: nextActorKey,
       });
       registeredRemote = registerDynamic(desc.name, {
@@ -859,11 +919,23 @@ export function registerMcpToolDiscovery(
       remoteToolFingerprints.set(desc.name, nextFingerprint);
       remoteRawSchemas.set(desc.name, rawSchema);
       remoteValidators.set(desc.name, validator);
+      return true;
     };
 
     if (shouldPublish) {
+      const failedRemoteNames = new Set<string>();
       for (const name of publishedNames) {
-        ensureRemoteProxyRegistered(name);
+        if (remoteDescriptors.has(name) && !ensureRemoteProxyRegistered(name)) {
+          failedRemoteNames.add(name);
+          revokedByCatalogFailure = true;
+        }
+      }
+      if (failedRemoteNames.size > 0) {
+        for (let i = publishedNames.length - 1; i >= 0; i -= 1) {
+          if (failedRemoteNames.has(publishedNames[i]!)) {
+            publishedNames.splice(i, 1);
+          }
+        }
       }
       if (!staticFullCatalog || publishedNames.length > 0) {
         remoteSelectionGeneration += 1;

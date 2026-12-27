@@ -12,7 +12,10 @@ import {
   EXTERNAL_MCP_ACCESS_CLASS,
   EXTERNAL_MCP_DEFAULT_TIMEOUT_MS,
   EXTERNAL_MCP_PROTOCOL_VERSION,
+  EXTERNAL_MCP_RELAY_DEADLINE_BUFFER_MS,
   EXTERNAL_MCP_TARGET_MACHINE_ARG,
+  buildHeterogeneousExternalMcpSchema,
+  canonicalJsonStringify,
   mergeTargetMachineIntoInputSchema,
   providerSchemaDeclaresTargetMachineArg,
   resolveExternalMcpAccessClass,
@@ -20,6 +23,7 @@ import {
   validateExternalMcpCatalogFrame,
   validateExternalMcpInvokeFrame,
   validateExternalMcpResultFrame,
+  type ExternalMcpCatalogFrame,
   type ExternalMcpInvokeFrame,
   type ExternalMcpResultPayload,
   type ExternalMcpToolEntry,
@@ -55,7 +59,7 @@ import {
 } from '../share/machine-access.js';
 import { resolveHostCliControlPolicy } from '../share/host-cli-control.js';
 import { listActorOperableMachineAccess } from '../share/shared-machine-authority.js';
-import { describeActionPayload, gateMachineAction } from '../security/machine-action-gate.js';
+import { describeActionPayload, gateMachineAction, sha256Hex } from '../security/machine-action-gate.js';
 import {
   settleMachineExecAuditIntent,
   stageMachineExecAuditIntent,
@@ -63,7 +67,7 @@ import {
   type MachineExecAuditResult,
 } from '../security/machine-exec-audit.js';
 import { resolveEffectivePresenceBatch, resolveEffectivePresenceState } from '../util/presence-route.js';
-import { WsBridge } from '../ws/bridge.js';
+import { WsBridge, type ExternalMcpDispatchBinding } from '../ws/bridge.js';
 import { daemonPodRebalancer } from '../ws/daemon-pod-rebalance.js';
 import {
   cancelPendingExternalMcp,
@@ -71,13 +75,18 @@ import {
 } from '../ws/external-mcp-registry.js';
 import logger from '../util/logger.js';
 
-const DEFAULT_RELAY_DEADLINE_BUFFER_MS = 30_000;
+export type ExternalMcpDispatchOutcome = {
+  online: boolean;
+  catalogChanged?: boolean;
+  result?: ExternalMcpResultPayload;
+};
 
 export type ExternalMcpDispatcher = (
   targetServerId: string,
   frame: ExternalMcpInvokeFrame,
   deadlineMs: number,
-) => Promise<{ online: boolean; result?: ExternalMcpResultPayload }>;
+  binding?: ExternalMcpDispatchBinding,
+) => Promise<ExternalMcpDispatchOutcome>;
 
 type ResolvedAuthority = Exclude<Awaited<ReturnType<typeof resolveDaemonCallerAuthority>>, { ok: false }>;
 
@@ -96,11 +105,12 @@ interface TargetCatalogServerRow {
   last_heartbeat_at: number | null;
   revoked_at: number | null;
   external_mcp_catalog: unknown;
+  external_mcp_catalog_owner: string | null;
 }
 
 async function defaultDispatcher(
   db: Database,
-  ...[targetServerId, frame, deadlineMs]: Parameters<ExternalMcpDispatcher>
+  ...[targetServerId, frame, deadlineMs, binding]: Parameters<ExternalMcpDispatcher>
 ): ReturnType<ExternalMcpDispatcher> {
   const bridge = WsBridge.get(targetServerId);
   if (!bridge.isDaemonConnected()) {
@@ -108,10 +118,16 @@ async function defaultDispatcher(
     return { online: false };
   }
   const generation = bridge.daemonConnectionGeneration();
+  if (binding && bridge.getExternalMcpCatalogOwnerToken() !== binding.expectedOwnerToken) {
+    return { online: true, catalogChanged: true };
+  }
   const pending = registerPendingExternalMcp(targetServerId, frame.correlationId, generation, deadlineMs);
-  const sent = bridge.trySendExternalMcpInvoke(JSON.stringify(frame), generation);
+  const sent = bridge.trySendExternalMcpInvoke(JSON.stringify(frame), generation, binding);
   if (sent !== 'sent') {
     cancelPendingExternalMcp(frame.correlationId);
+    if (sent === 'catalog_changed') {
+      return { online: true, catalogChanged: true };
+    }
     if (sent === 'offline') daemonPodRebalancer.requestDaemonRebalance(targetServerId, db);
     return { online: false };
   }
@@ -167,16 +183,25 @@ function parseCatalogJson(raw: unknown): unknown {
   }
 }
 
+function computeCatalogDigest(catalog: ExternalMcpCatalogFrame): string {
+  return sha256Hex(canonicalJsonStringify(catalog));
+}
+
 function findToolInCatalog(
   rawCatalog: unknown,
   toolName: string,
-): { sourceId: string; tool: ExternalMcpToolEntry } | null {
+): { catalog: ExternalMcpCatalogFrame; catalogDigest: string; sourceId: string; tool: ExternalMcpToolEntry } | null {
   const validated = validateExternalMcpCatalogFrame(parseCatalogJson(rawCatalog));
   if (!validated.ok) return null;
   for (const source of validated.value.sources) {
     const found = source.tools.find((entry) => entry.name === toolName);
     if (found) {
-      return { sourceId: source.sourceId, tool: found };
+      return {
+        catalog: validated.value,
+        catalogDigest: computeCatalogDigest(validated.value),
+        sourceId: source.sourceId,
+        tool: found,
+      };
     }
   }
   return null;
@@ -186,7 +211,7 @@ async function loadAccessibleOnlineNodeCatalogs(
   db: Database,
   authority: ResolvedAuthority,
   now: number,
-): Promise<Array<{ row: NodeCatalogRow; catalog: Extract<ReturnType<typeof validateExternalMcpCatalogFrame>, { ok: true }>['value'] }>> {
+): Promise<Array<{ row: NodeCatalogRow; catalog: ExternalMcpCatalogFrame }>> {
   const maxItems = resolveMachineListMaxItems();
   const presenceStore = getPresenceRouteStore();
   const includeLeaseCandidates = presenceStore !== null;
@@ -243,11 +268,12 @@ async function loadAccessibleOnlineNodeCatalogs(
         AND node_role = $2
         AND status = $3
         AND revoked_at IS NULL
-        AND external_mcp_catalog IS NOT NULL`,
+        AND external_mcp_catalog IS NOT NULL
+        AND external_mcp_catalog_owner IS NOT NULL`,
     [onlineIds, NODE_ROLE.CONTROLLED, MACHINE_PRESENCE_STATUS.ONLINE],
   );
 
-  const results: Array<{ row: NodeCatalogRow; catalog: Extract<ReturnType<typeof validateExternalMcpCatalogFrame>, { ok: true }>['value'] }> = [];
+  const results: Array<{ row: NodeCatalogRow; catalog: ExternalMcpCatalogFrame }> = [];
   for (const row of catalogRows) {
     const validated = validateExternalMcpCatalogFrame(parseCatalogJson(row.external_mcp_catalog));
     if (!validated.ok) {
@@ -273,9 +299,13 @@ function mergeControlledNodeCatalogs(
   }
 
   const mergedByName = new Map<string, {
-    tool: ExternalMcpToolEntry;
-    group: RemoteMcpGroupDescriptor;
-    targetMachines: RemoteMcpToolTargetMachine[];
+    targets: Array<{
+      target: RemoteMcpToolTargetMachine;
+      tool: ExternalMcpToolEntry;
+      group: RemoteMcpGroupDescriptor;
+      baseSchema: Record<string, unknown>;
+      schemaKey: string;
+    }>;
     seenServerIds: Set<string>;
   }>();
 
@@ -298,18 +328,17 @@ function mergeControlledNodeCatalogs(
           ...(nodeName ? { name: nodeName } : {}),
           sourceId: source.sourceId,
         };
+        const schemaKey = canonicalJsonStringify(tool.inputSchema);
         const existing = mergedByName.get(tool.name);
         if (existing) {
           if (!existing.seenServerIds.has(row.id)) {
             existing.seenServerIds.add(row.id);
-            existing.targetMachines.push(target);
+            existing.targets.push({ target, tool, group, baseSchema: tool.inputSchema, schemaKey });
           }
           continue;
         }
         mergedByName.set(tool.name, {
-          tool,
-          group,
-          targetMachines: [target],
+          targets: [{ target, tool, group, baseSchema: tool.inputSchema, schemaKey }],
           seenServerIds: new Set([row.id]),
         });
       }
@@ -319,15 +348,38 @@ function mergeControlledNodeCatalogs(
   const nodeTools: RemoteMcpToolDescriptor[] = [...mergedByName.entries()]
     .sort(([left], [right]) => left.localeCompare(right))
     .map(([, entry]) => {
-      const sortedTargets = sortTargetMachines(entry.targetMachines);
+      const sortedEntries = [...entry.targets].sort((left, right) => {
+        const order = sortTargetMachines([left.target, right.target]);
+        return order[0] === left.target ? -1 : 1;
+      });
+      const canonical = sortedEntries[0]!;
+      const distinctSchemas = new Set(sortedEntries.map((item) => item.schemaKey));
+      if (distinctSchemas.size <= 1) {
+        const sortedTargets = sortedEntries.map((item) => item.target);
+        return {
+          name: canonical.tool.name,
+          groupId: canonical.group.id,
+          groupSummary: canonical.group.summary,
+          ...(canonical.group.aliases ? { groupAliases: canonical.group.aliases } : {}),
+          description: canonical.tool.description,
+          inputSchema: mergeTargetMachineIntoInputSchema(canonical.baseSchema, sortedTargets),
+          targetMachines: sortedTargets,
+        };
+      }
+      // Heterogeneous parameter schemas across nodes: preserve every target's exact schema
+      // and publish a deterministic oneOf union discriminated by `machine`.
+      const targetMachinesWithSchemas: RemoteMcpToolTargetMachine[] = sortedEntries.map((item) => ({
+        ...item.target,
+        inputSchema: mergeTargetMachineIntoInputSchema(item.baseSchema, [item.target]),
+      }));
       return {
-        name: entry.tool.name,
-        groupId: entry.group.id,
-        groupSummary: entry.group.summary,
-        ...(entry.group.aliases ? { groupAliases: entry.group.aliases } : {}),
-        description: entry.tool.description,
-        inputSchema: mergeTargetMachineIntoInputSchema(entry.tool.inputSchema, sortedTargets),
-        targetMachines: sortedTargets,
+        name: canonical.tool.name,
+        groupId: canonical.group.id,
+        groupSummary: canonical.group.summary,
+        ...(canonical.group.aliases ? { groupAliases: canonical.group.aliases } : {}),
+        description: canonical.tool.description,
+        inputSchema: buildHeterogeneousExternalMcpSchema(targetMachinesWithSchemas),
+        targetMachines: targetMachinesWithSchemas,
       };
     });
 
@@ -413,6 +465,10 @@ export function createMcpExtensionsRoutes(dispatcher?: ExternalMcpDispatcher) {
       }
     }
 
+    if (!queryTargetRef && !bodyTargetRef && !authority.isDaemon) {
+      return c.json({ error: 'extension_tool_not_found' }, 404);
+    }
+
     if (!authority.isDaemon || c.get('nodeRole') !== NODE_ROLE.FULL) {
       return c.json({ error: 'scoped_auth' }, 403);
     }
@@ -459,58 +515,35 @@ export function createMcpExtensionsRoutes(dispatcher?: ExternalMcpDispatcher) {
       return c.json({ error: 'scoped_auth' }, 403);
     }
 
+    // Read target metadata internally BEFORE admission, but NEVER reveal 404/503 until
+    // `gateMachineAction` succeeds so unauthorized callers cannot probe foreign catalogs or presence.
     const targetRow = await c.env.DB.queryOne<TargetCatalogServerRow>(
-      `SELECT id, node_role, status, last_heartbeat_at, revoked_at, external_mcp_catalog
+      `SELECT id, node_role, status, last_heartbeat_at, revoked_at, external_mcp_catalog, external_mcp_catalog_owner
          FROM servers
         WHERE id = $1`,
       [targetId],
     );
-    if (!targetRow || targetRow.revoked_at != null || targetRow.node_role !== NODE_ROLE.CONTROLLED) {
-      return c.json({ error: 'extension_tool_not_found' }, 404);
-    }
-
-    const declared = findToolInCatalog(targetRow.external_mcp_catalog, toolName);
-    if (!declared) {
-      return c.json({ error: 'extension_tool_not_found' }, 404);
-    }
-
-    const presence = await resolveEffectivePresenceState({
-      serverId: targetRow.id,
-      dbStatus: targetRow.status,
-      dbLastHeartbeatAt: targetRow.last_heartbeat_at,
-      now,
-      maxStalenessMs: MACHINE_PRESENCE_STALENESS_MS,
-      presenceStore: getPresenceRouteStore(),
-    });
-    if (!presence.online) {
-      return c.json({ error: 'target_unavailable' }, 503);
-    }
+    const declared = (
+      targetRow
+      && targetRow.revoked_at == null
+      && targetRow.node_role === NODE_ROLE.CONTROLLED
+    )
+      ? findToolInCatalog(targetRow.external_mcp_catalog, toolName)
+      : null;
 
     const cleanArgs: Record<string, unknown> = { ...(args as Record<string, unknown>) };
-    if (!providerSchemaDeclaresTargetMachineArg(declared.tool.inputSchema)) {
+    if (declared && !providerSchemaDeclaresTargetMachineArg(declared.tool.inputSchema)) {
       delete cleanArgs[EXTERNAL_MCP_TARGET_MACHINE_ARG];
     }
 
-    const correlationId = randomBytes(16).toString('hex');
-    const validatedFrame = validateExternalMcpInvokeFrame({
-      type: DAEMON_COMMAND_TYPES.EXTERNAL_MCP_INVOKE,
-      version: EXTERNAL_MCP_PROTOCOL_VERSION,
-      correlationId,
-      sourceId: declared.sourceId,
-      toolName,
-      arguments: cleanArgs,
-      timeoutMs: EXTERNAL_MCP_DEFAULT_TIMEOUT_MS,
-    });
-    if (!validatedFrame.ok) {
-      const status = validatedFrame.error === 'external_mcp_arguments_too_large' ? 413 : 400;
-      return c.json({ error: validatedFrame.error }, status);
-    }
-
-    const action = resolveExternalMcpAccessClass(declared.tool.accessClass) === EXTERNAL_MCP_ACCESS_CLASS.VIEW
+    const expectedAccessClass = declared
+      ? resolveExternalMcpAccessClass(declared.tool.accessClass)
+      : EXTERNAL_MCP_ACCESS_CLASS.EXECUTE;
+    const action = expectedAccessClass === EXTERNAL_MCP_ACCESS_CLASS.VIEW
       ? MACHINE_ACTION.VIEW
       : MACHINE_ACTION.EXEC;
     const payloadSummary = describeActionPayload(
-      JSON.stringify({ tool: toolName, sourceId: declared.sourceId, arguments: cleanArgs }),
+      JSON.stringify({ tool: toolName, sourceId: declared?.sourceId ?? null, arguments: cleanArgs }),
     );
     const gate = await gateMachineAction(c.env.DB, {
       token: c.req.header(SHARED_MACHINE_AUTHORITY_HEADER),
@@ -530,6 +563,42 @@ export function createMcpExtensionsRoutes(dispatcher?: ExternalMcpDispatcher) {
       return c.json({ error: gate.wireReason }, gate.status);
     }
 
+    // Admission passed: now safe to expose target-specific 404 / 503 outcomes.
+    if (!targetRow || targetRow.revoked_at != null || targetRow.node_role !== NODE_ROLE.CONTROLLED || !declared) {
+      return c.json({ error: 'extension_tool_not_found' }, 404);
+    }
+
+    const ownerToken = typeof targetRow.external_mcp_catalog_owner === 'string'
+      && targetRow.external_mcp_catalog_owner.trim()
+      ? targetRow.external_mcp_catalog_owner
+      : null;
+    const presence = await resolveEffectivePresenceState({
+      serverId: targetRow.id,
+      dbStatus: targetRow.status,
+      dbLastHeartbeatAt: targetRow.last_heartbeat_at,
+      now,
+      maxStalenessMs: MACHINE_PRESENCE_STALENESS_MS,
+      presenceStore: getPresenceRouteStore(),
+    });
+    if (!presence.online || !ownerToken) {
+      return c.json({ error: 'target_unavailable' }, 503);
+    }
+
+    const correlationId = randomBytes(16).toString('hex');
+    const validatedFrame = validateExternalMcpInvokeFrame({
+      type: DAEMON_COMMAND_TYPES.EXTERNAL_MCP_INVOKE,
+      version: EXTERNAL_MCP_PROTOCOL_VERSION,
+      correlationId,
+      sourceId: declared.sourceId,
+      toolName,
+      arguments: cleanArgs,
+      timeoutMs: EXTERNAL_MCP_DEFAULT_TIMEOUT_MS,
+    });
+    if (!validatedFrame.ok) {
+      const status = validatedFrame.error === 'external_mcp_arguments_too_large' ? 413 : 400;
+      return c.json({ error: validatedFrame.error }, status);
+    }
+
     const requiresExecuteAudit = machineActionRequiresExecute(action);
     const auditHandle = requiresExecuteAudit
       ? stageMachineExecAuditIntent(c.env.DB, {
@@ -546,11 +615,19 @@ export function createMcpExtensionsRoutes(dispatcher?: ExternalMcpDispatcher) {
         })
       : undefined;
 
-    const deadlineMs = validatedFrame.value.timeoutMs + DEFAULT_RELAY_DEADLINE_BUFFER_MS;
-    let dispatch: { online: boolean; result?: ExternalMcpResultPayload };
+    const dispatchBinding: ExternalMcpDispatchBinding = {
+      expectedOwnerToken: ownerToken,
+      expectedCatalogDigest: declared.catalogDigest,
+      sourceId: declared.sourceId,
+      toolName,
+      expectedAccessClass,
+    };
+
+    const deadlineMs = validatedFrame.value.timeoutMs + EXTERNAL_MCP_RELAY_DEADLINE_BUFFER_MS;
+    let dispatch: ExternalMcpDispatchOutcome;
     try {
       const dispatchToTarget = dispatcher ?? defaultDispatcher.bind(null, c.env.DB);
-      dispatch = await dispatchToTarget(targetId, validatedFrame.value, deadlineMs);
+      dispatch = await dispatchToTarget(targetId, validatedFrame.value, deadlineMs, dispatchBinding);
     } catch {
       if (requiresExecuteAudit) {
         settleExecAuditResultSafe(c.env.DB, targetId, correlationId, {
@@ -562,6 +639,19 @@ export function createMcpExtensionsRoutes(dispatcher?: ExternalMcpDispatcher) {
         }, auditHandle);
       }
       return c.json({ error: 'extension_invoke_failed' }, 502);
+    }
+
+    if (dispatch.catalogChanged) {
+      if (requiresExecuteAudit) {
+        settleExecAuditResultSafe(c.env.DB, targetId, correlationId, {
+          outcome: 'not_dispatched',
+          exitCode: null,
+          timedOut: false,
+          durationMs: 0,
+          now: Date.now(),
+        }, auditHandle);
+      }
+      return c.json({ error: 'extension_catalog_changed' }, 409);
     }
 
     if (!dispatch.online) {

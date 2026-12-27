@@ -705,6 +705,20 @@ export class DaemonPodRebalancer {
         serverIds: ids,
         reason: revoke ? 'machine_revoked' : 'exec_enabled',
       });
+      if (revoke) {
+        try {
+          await (db as Database).query(
+            `UPDATE servers
+                SET external_mcp_catalog = NULL,
+                    external_mcp_catalog_owner = NULL
+              WHERE id = ANY($1::text[])
+                AND node_role = $2`,
+            [ids, NODE_ROLE.CONTROLLED],
+          );
+        } catch (err) {
+          logger.warn({ err, serverIds: ids }, 'Failed to clear external_mcp_catalog on revoke');
+        }
+      }
     }
     for (const id of ids) {
       this.applyMachineStop(id, revoke);

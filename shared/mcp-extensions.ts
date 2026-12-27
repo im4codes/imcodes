@@ -14,6 +14,7 @@ export interface RemoteMcpToolTargetMachine {
   nodeId?: string;
   name?: string;
   sourceId: string;
+  inputSchema?: Record<string, unknown>;
 }
 
 export interface RemoteMcpToolDescriptor {

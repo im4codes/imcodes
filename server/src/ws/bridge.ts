@@ -185,9 +185,21 @@ import {
   resolvePendingExternalMcp,
 } from './external-mcp-registry.js';
 import {
+  canonicalJsonStringify,
+  resolveExternalMcpAccessClass,
   validateExternalMcpCatalogFrame,
   validateExternalMcpResultFrame,
+  type ExternalMcpAccessClass,
+  type ExternalMcpCatalogFrame,
 } from '../../../shared/external-mcp.js';
+
+export interface ExternalMcpDispatchBinding {
+  expectedOwnerToken: string;
+  expectedCatalogDigest: string;
+  sourceId: string;
+  toolName: string;
+  expectedAccessClass: ExternalMcpAccessClass;
+}
 import {
   abandonAllCollabHistoryForTarget,
   abandonCollabHistoryPriorGenerations,
@@ -2852,6 +2864,12 @@ export class WsBridge {
   /** Monotonic sequence guarding serialized external_mcp_catalog DB writes/clears against stale generations. */
   private externalMcpCatalogSeq = 0;
   private externalMcpCatalogPersistChain: Promise<void> = Promise.resolve();
+  /** Cross-pod connection ownership token stored in `servers.external_mcp_catalog_owner`. */
+  private externalMcpCatalogOwnerToken: string | null = null;
+  /** Canonical SHA-256 digest of the currently active validated catalog snapshot on this connection. */
+  private externalMcpCatalogDigest: string | null = null;
+  /** Currently active validated catalog snapshot on this connection (synchronous admission-to-dispatch guard). */
+  private externalMcpCatalogSnapshot: ExternalMcpCatalogFrame | null = null;
   /** Count of malformed, reverse-direction, stale or non-owning privacy frames. */
   static invalidRemoteDesktopPrivacyFramesDropped = 0;
   /** Count of malformed, stale or non-owning signed-shell lifecycle frames. */
@@ -8258,6 +8276,9 @@ export class WsBridge {
     abandonComputerUsePriorGenerations(this.serverId, this.daemonGeneration);
     abandonExternalMcpPriorGenerations(this.serverId, this.daemonGeneration);
     this.externalMcpCatalogSeq++;
+    this.externalMcpCatalogOwnerToken = null;
+    this.externalMcpCatalogDigest = null;
+    this.externalMcpCatalogSnapshot = null;
     abandonCollabHistoryPriorGenerations(this.serverId, this.daemonGeneration);
     this.authenticated = false;
     this.daemonAuthenticatedAt = 0;
@@ -8822,6 +8843,13 @@ export class WsBridge {
         }
         this.resetLegacyUpgradeRescueForGeneration(connectionGeneration);
         this.clearAutoBootstrapVerifyRetryTimer();
+        if (this.daemonNodeRole === NODE_ROLE.CONTROLLED) {
+          const ownerToken = `${connectionGeneration}:${randomUUID()}`;
+          this.externalMcpCatalogOwnerToken = ownerToken;
+          this.externalMcpCatalogDigest = null;
+          this.externalMcpCatalogSnapshot = null;
+          this.enqueueExternalMcpCatalogClaimReset(db, ownerToken, connectionGeneration);
+        }
         this.authenticated = true;
         this.daemonAuthenticatedAt = Date.now();
         defaultPortForwardRouter.onDaemonConnected(this.serverId, connectionGeneration);
@@ -9701,17 +9729,20 @@ export class WsBridge {
         if (msg.type === DAEMON_MSG.EXTERNAL_MCP_CATALOG) {
           const validated = validateExternalMcpCatalogFrame(msg);
           const db = this.db;
-          if (!validated.ok || !db) {
+          const ownerToken = this.externalMcpCatalogOwnerToken;
+          if (!validated.ok || !db || !ownerToken) {
             if (!validated.ok) {
               logger.warn({ serverId: this.serverId, error: validated.error }, 'Dropped invalid external_mcp.catalog frame');
             }
             WsBridge.controlledInboundDropped++;
             return;
           }
-          const catalogJson = validated.value.sources.length === 0
-            ? null
-            : JSON.stringify(validated.value);
-          this.enqueueExternalMcpCatalogPersist(db, catalogJson, connectionGeneration, false);
+          const isEmpty = validated.value.sources.length === 0;
+          const canonicalJson = isEmpty ? null : canonicalJsonStringify(validated.value);
+          const digest = canonicalJson ? createHash('sha256').update(canonicalJson).digest('hex') : null;
+          this.externalMcpCatalogSnapshot = isEmpty ? null : validated.value;
+          this.externalMcpCatalogDigest = digest;
+          this.enqueueExternalMcpCatalogPersist(db, ownerToken, canonicalJson, connectionGeneration);
           return;
         }
         if (msg.type === DAEMON_MSG.CONTROLLED_NODE_AUTO_UNLOCK_RESULT) {
@@ -10134,7 +10165,11 @@ export class WsBridge {
         this.clearPendingIdlePushes();
         this.resolvePendingRestAskAnswersOffline();
         abandonAllCollabHistoryForTarget(this.serverId);
+        const closingExternalMcpOwnerToken = wasControlled ? this.externalMcpCatalogOwnerToken : null;
         if (wasControlled) {
+          this.externalMcpCatalogOwnerToken = null;
+          this.externalMcpCatalogDigest = null;
+          this.externalMcpCatalogSnapshot = null;
           abandonAllExternalMcpForTarget(this.serverId);
         }
         this.pendingLiveActivityQuestions.clear();
@@ -10234,8 +10269,8 @@ export class WsBridge {
         // daemon never reconnects anywhere, health-check marks it offline.
         if (!isRebalanceClose) {
           void clearProviderStatus(db, this.serverId).catch(() => {});
-          if (wasControlled) {
-            this.enqueueExternalMcpCatalogPersist(db, null, connectionGeneration, true);
+          if (wasControlled && closingExternalMcpOwnerToken) {
+            this.enqueueExternalMcpCatalogClear(db, closingExternalMcpOwnerToken);
           }
           updateServerStatus(db, this.serverId, 'offline').catch((err) =>
             logger.error({ err }, 'Failed to mark server offline'),
@@ -19922,6 +19957,17 @@ export class WsBridge {
       }
       const closingWs = this.daemonWs;
       const closingGeneration = this.daemonGeneration;
+      const closingWasControlled = this.daemonNodeRole === NODE_ROLE.CONTROLLED;
+      const closingExternalMcpOwnerToken = closingWasControlled ? this.externalMcpCatalogOwnerToken : null;
+      if (closingWasControlled) {
+        this.externalMcpCatalogOwnerToken = null;
+        this.externalMcpCatalogDigest = null;
+        this.externalMcpCatalogSnapshot = null;
+        abandonAllExternalMcpForTarget(this.serverId);
+        if (this.db && closingExternalMcpOwnerToken) {
+          this.enqueueExternalMcpCatalogClear(this.db, closingExternalMcpOwnerToken);
+        }
+      }
       // Production WebSocket close is asynchronous. Drain request waiters and clear daemon socket identity
       // before closing tunnel sessions so abort paths never re-enter kickDaemon on send errors.
       this.rejectAllPendingFileTransfers('daemon_disconnected');
@@ -20728,11 +20774,34 @@ export class WsBridge {
     }
   }
 
-  /** Non-queueing, generation-bound send for controlled-node external MCP invocations. */
-  trySendExternalMcpInvoke(frameJson: string, expectedGeneration: number): 'sent' | 'offline' | 'generation_changed' | 'send_failed' {
+  /** Current cross-pod ownership token for this controlled node's active external MCP catalog. */
+  getExternalMcpCatalogOwnerToken(): string | null {
+    return this.externalMcpCatalogOwnerToken;
+  }
+
+  /** Non-queueing, generation- and admission-bound send for controlled-node external MCP invocations. */
+  trySendExternalMcpInvoke(
+    frameJson: string,
+    expectedGeneration: number,
+    binding?: ExternalMcpDispatchBinding,
+  ): 'sent' | 'offline' | 'generation_changed' | 'catalog_changed' | 'send_failed' {
     if (!this.daemonWs || !this.authenticated || this.daemonWs.readyState !== WebSocket.OPEN) return 'offline';
     if (this.daemonGeneration !== expectedGeneration) return 'generation_changed';
     if (this.daemonNodeRole !== NODE_ROLE.CONTROLLED) return 'offline';
+    if (binding) {
+      if (
+        this.externalMcpCatalogOwnerToken !== binding.expectedOwnerToken
+        || this.externalMcpCatalogDigest !== binding.expectedCatalogDigest
+        || !this.externalMcpCatalogSnapshot
+      ) {
+        return 'catalog_changed';
+      }
+      const source = this.externalMcpCatalogSnapshot.sources.find((s) => s.sourceId === binding.sourceId);
+      const tool = source?.tools.find((t) => t.name === binding.toolName);
+      if (!tool || resolveExternalMcpAccessClass(tool.accessClass) !== binding.expectedAccessClass) {
+        return 'catalog_changed';
+      }
+    }
     try {
       this.daemonWs.send(frameJson);
       return 'sent';
@@ -22454,26 +22523,56 @@ export class WsBridge {
   }
 
   /**
-   * Serialize and generation-guard `servers.external_mcp_catalog` DB writes and clears
-   * so an older connection's async write or disconnect cleanup cannot clobber a newer generation.
+   * Atomically claim cross-pod DB ownership and clear any prior connection's catalog on auth.
+   */
+  private enqueueExternalMcpCatalogClaimReset(
+    db: Database,
+    ownerToken: string,
+    expectedGeneration: number,
+  ): void {
+    this.externalMcpCatalogPersistChain = this.externalMcpCatalogPersistChain
+      .then(async () => {
+        if (
+          this.daemonGeneration !== expectedGeneration
+          || this.externalMcpCatalogOwnerToken !== ownerToken
+          || this.daemonNodeRole !== NODE_ROLE.CONTROLLED
+        ) {
+          return;
+        }
+        await db.query(
+          `UPDATE servers
+              SET external_mcp_catalog = NULL,
+                  external_mcp_catalog_owner = $2
+            WHERE id = $1
+              AND node_role = $3
+              AND revoked_at IS NULL`,
+          [this.serverId, ownerToken, NODE_ROLE.CONTROLLED],
+        );
+      })
+      .catch((err) => {
+        logger.warn({ err, serverId: this.serverId }, 'Failed to claim external_mcp_catalog ownership');
+      });
+  }
+
+  /**
+   * Serialize and owner-token-guard `servers.external_mcp_catalog` DB writes so neither an older
+   * generation nor another pod's delayed write can overwrite a newer authenticated connection.
    */
   private enqueueExternalMcpCatalogPersist(
     db: Database,
+    ownerToken: string,
     catalogJson: string | null,
     expectedGeneration: number,
-    allowAfterDisconnect: boolean,
   ): void {
     const seq = ++this.externalMcpCatalogSeq;
     this.externalMcpCatalogPersistChain = this.externalMcpCatalogPersistChain
       .then(async () => {
-        if (this.externalMcpCatalogSeq !== seq) return;
         if (
-          !allowAfterDisconnect
-          && (
-            this.daemonGeneration !== expectedGeneration
-            || !this.authenticated
-            || this.daemonNodeRole !== NODE_ROLE.CONTROLLED
-          )
+          this.externalMcpCatalogSeq !== seq
+          || this.daemonGeneration !== expectedGeneration
+          || this.externalMcpCatalogOwnerToken !== ownerToken
+          || !this.authenticated
+          || this.daemonNodeRole !== NODE_ROLE.CONTROLLED
         ) {
           return;
         }
@@ -22482,8 +22581,10 @@ export class WsBridge {
             `UPDATE servers
                 SET external_mcp_catalog = NULL
               WHERE id = $1
-                AND node_role = $2`,
-            [this.serverId, NODE_ROLE.CONTROLLED],
+                AND node_role = $2
+                AND revoked_at IS NULL
+                AND external_mcp_catalog_owner = $3`,
+            [this.serverId, NODE_ROLE.CONTROLLED, ownerToken],
           );
         } else {
           await db.query(
@@ -22491,13 +22592,41 @@ export class WsBridge {
                 SET external_mcp_catalog = $2::jsonb
               WHERE id = $1
                 AND node_role = $3
-                AND revoked_at IS NULL`,
-            [this.serverId, catalogJson, NODE_ROLE.CONTROLLED],
+                AND revoked_at IS NULL
+                AND external_mcp_catalog_owner = $4`,
+            [this.serverId, catalogJson, NODE_ROLE.CONTROLLED, ownerToken],
           );
         }
       })
       .catch((err) => {
         logger.warn({ err, serverId: this.serverId }, 'Failed to persist external_mcp_catalog');
+      });
+  }
+
+  /**
+   * Owner-guarded clear on clean disconnect or kickDaemon so a stale pod/connection never wipes
+   * a newer connection's catalog on PostgreSQL.
+   */
+  private enqueueExternalMcpCatalogClear(
+    db: Database,
+    ownerToken: string,
+  ): void {
+    const seq = ++this.externalMcpCatalogSeq;
+    this.externalMcpCatalogPersistChain = this.externalMcpCatalogPersistChain
+      .then(async () => {
+        if (this.externalMcpCatalogSeq !== seq) return;
+        await db.query(
+          `UPDATE servers
+              SET external_mcp_catalog = NULL,
+                  external_mcp_catalog_owner = NULL
+            WHERE id = $1
+              AND node_role = $2
+              AND external_mcp_catalog_owner = $3`,
+          [this.serverId, NODE_ROLE.CONTROLLED, ownerToken],
+        );
+      })
+      .catch((err) => {
+        logger.warn({ err, serverId: this.serverId }, 'Failed to clear external_mcp_catalog');
       });
   }
 
