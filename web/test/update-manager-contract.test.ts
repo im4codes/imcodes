@@ -4763,8 +4763,13 @@ describe('update manager', () => {
     });
 
     currentBundleMock.mockResolvedValue({ bundle: { id: 'ent-bundle-7', version: '7' }, native: '1.5' });
-    // Model a live enterprise OTA bundle booting on its matching enterprise server first.
+    // Model a live enterprise OTA bundle (on top of a May 1 public builtin) booting on its matching enterprise server first.
     (globalThis as any).__IMCODES_EDITION__ = 'enterprise';
+    (globalThis as any).__IMCODES_NATIVE_BUILD_INFO__ = {
+      buildId: 'pub-builtin-1',
+      edition: 'public',
+      buildTime: '2026-05-01T00:00:00.000Z',
+    };
     getServerUrlMock.mockResolvedValue('https://ent-old.example');
     let allowReload = false;
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
@@ -4820,7 +4825,9 @@ describe('update manager', () => {
     }));
 
     // 1. Missing manifest while busy/logged-in -> MUST defer reset and keep active owner + version!
+    downloadMock.mockClear();
     await checkForOtaUpdate();
+    expect(downloadMock).not.toHaveBeenCalled();
     expect(resetBundleMock).not.toHaveBeenCalled();
     expect(storedByKey.get('deck_ota_active_owner')).toContain('ent-bundle-7');
     expect(storedByKey.get('deck_ota_version:enterprise:https://ent-old.example')).toBe('7');
@@ -4852,7 +4859,9 @@ describe('update manager', () => {
         }),
       };
     }));
+    downloadMock.mockClear();
     await checkForOtaUpdate();
+    expect(downloadMock).not.toHaveBeenCalled();
     expect(resetBundleMock).not.toHaveBeenCalled();
     expect(storedByKey.get('deck_ota_active_owner')).toContain('ent-bundle-7');
     expect(storedByKey.get('deck_ota_version:enterprise:https://ent-old.example')).toBe('7');
