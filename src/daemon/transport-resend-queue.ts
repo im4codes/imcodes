@@ -565,11 +565,13 @@ function enqueueResendInternal(
           reason: 'idempotency_conflict',
         };
       }
-      if (retainInMemory && !local) {
+      const ownedByLiveRuntime = existing.status === 'handoff_inflight'
+        || existing.status === 'dispatching';
+      if (retainInMemory && !local && !ownedByLiveRuntime) {
         list.push(applyDurableAskDispatchPolicy(normalizedEntry, existingPrivateMaterial));
         queues.set(sessionName, list);
       }
-      if (retainInMemory) {
+      if (retainInMemory && !ownedByLiveRuntime) {
         recordPendingCollabEntryEnqueued(normalizedEntry, sessionName);
       }
       return {
@@ -1070,8 +1072,38 @@ export async function drainResend(
   if (!list || list.length === 0) return 0;
 
   const now = Date.now();
-  const freshEntries = list.filter((entry) => now - entry.queuedAt <= RESEND_EXPIRY_MS);
-  const expiredEntries = list.filter((entry) => now - entry.queuedAt > RESEND_EXPIRY_MS);
+  const store = getTransportQueueStore();
+  // Drop stale in-memory mirrors that already have a durable delivery tombstone
+  // for this recipient/epoch so they never block subsequent fresh resends.
+  const activeList = list.filter((entry) => {
+    const id = entry.clientMessageId;
+    if (!id) return true;
+    const sameRecipient = !recipient
+      ? !entry.recipient
+      : (entry.recipient?.sessionInstanceId === recipient.sessionInstanceId
+        && entry.recipient?.runtimeEpoch === recipient.runtimeEpoch);
+    if (!sameRecipient) return true;
+    try {
+      if (store.hasDeliveryTombstone(sessionName, id)) {
+        logger.debug({ sessionName, clientMessageId: id }, 'dropping already-delivered resend mirror before handoff lease');
+        return false;
+      }
+    } catch {
+      // Conservative: retain entry if tombstone lookup is unavailable.
+    }
+    return true;
+  });
+  if (activeList.length !== list.length) {
+    if (activeList.length === 0) {
+      queues.delete(sessionName);
+      bumpTransportQueueRevision(sessionName);
+      return 0;
+    }
+    queues.set(sessionName, activeList);
+    bumpTransportQueueRevision(sessionName);
+  }
+  const freshEntries = activeList.filter((entry) => now - entry.queuedAt <= RESEND_EXPIRY_MS);
+  const expiredEntries = activeList.filter((entry) => now - entry.queuedAt > RESEND_EXPIRY_MS);
   const freshClientMessageIds = freshEntries.map((entry) => entry.clientMessageId).filter((id): id is string => typeof id === 'string' && id.length > 0);
   if (freshClientMessageIds.length !== freshEntries.length) {
     logger.warn({ sessionName }, 'transport resend drain blocked: entry missing clientMessageId');
@@ -1079,7 +1111,7 @@ export async function drainResend(
   }
   let handoffs = new Map<string, { handoffId: string; privateMaterialJson?: string }>();
   try {
-    const leased = getTransportQueueStore().markHandoffInFlight(
+    const leased = store.markHandoffInFlight(
       sessionName,
       freshClientMessageIds,
       RESEND_EXPIRY_MS,
@@ -1089,6 +1121,21 @@ export async function drainResend(
       recipient ?? null,
     );
     if (leased.length !== freshEntries.length) {
+      // Release every lease acquired by THIS incomplete call so fresh entries
+      // are never stranded in handoff_inflight.
+      const leasedByHandoffId = new Map<string, string[]>();
+      for (const item of leased) {
+        const ids = leasedByHandoffId.get(item.handoffId) ?? [];
+        ids.push(item.entry.clientMessageId);
+        leasedByHandoffId.set(item.handoffId, ids);
+      }
+      for (const [handoffId, ids] of leasedByHandoffId) {
+        try {
+          store.releaseHandoff(sessionName, handoffId, ids);
+        } catch (releaseErr) {
+          logger.warn({ err: releaseErr, sessionName, handoffId, ids }, 'failed to release partial resend handoff leases');
+        }
+      }
       logger.warn({ sessionName, requested: freshEntries.length, leased: leased.length }, 'transport queue sqlite handoff lease incomplete for resend drain');
       return 0;
     }
@@ -1110,9 +1157,9 @@ export async function drainResend(
   let failedCount = 0;
   let staleCount = 0;
   const retryEntries: ResendEntry[] = [];
-  inFlightDrainedBatches.add(list);
+  inFlightDrainedBatches.add(activeList);
   try {
-    for (const entry of list) {
+    for (const entry of activeList) {
       if (now - entry.queuedAt > RESEND_EXPIRY_MS) {
         if (entry.collabMessageId) {
           notifyCollabResendCancelled(entry.collabMessageId, sessionName, 'expired');
@@ -1266,7 +1313,7 @@ export async function drainResend(
       bumpTransportQueueRevision(sessionName);
     }
   } finally {
-    inFlightDrainedBatches.delete(list);
+    inFlightDrainedBatches.delete(activeList);
   }
   if (expiredCount > 0 && onExpired) {
     try {

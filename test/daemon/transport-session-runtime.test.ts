@@ -11620,6 +11620,7 @@ ${PREFERENCE_CONTEXT_END}`;
           return deliverTransportResendEntry(runtime2, entry, ownership);
         })).toBe(1);
 
+        // While handoff_inflight, exact retry confirms receipt without re-inserting into memory list.
         expect(enqueueResend(sessionKey2, {
           text: 'human append retry',
           commandId: 'sdh-h1',
@@ -11628,9 +11629,17 @@ ${PREFERENCE_CONTEXT_END}`;
           deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
           queuedAt: Date.now(),
         }).accepted).toBe(true);
-
+        // Once lease is released and cleared back to APPEND, a fresh retry populates memory list and routes via native append.
         store2.releaseHandoff(sessionKey2, handoffId2, ['sdh-h1']);
         store2.clearAskQuestionDeferred(sessionKey2, 'sdh-h1', { restoreAppendMode: true }, null);
+        expect(enqueueResend(sessionKey2, {
+          text: 'human append retry',
+          commandId: 'sdh-h1',
+          clientMessageId: 'sdh-h1',
+          messageOrigin: CHAT_MESSAGE_ORIGINS.USER,
+          deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
+          queuedAt: Date.now(),
+        }).accepted).toBe(true);
 
         const spyAppend2 = vi.fn(async () => 'appended' as const);
         const spySend2 = vi.fn(() => 'queued' as const);
@@ -11646,6 +11655,89 @@ ${PREFERENCE_CONTEXT_END}`;
       } finally {
         clearAllResend();
         await runtime2.kill().catch(() => {});
+      }
+    });
+
+    it('keeps live runtime ownership on exact retry of a handoff_inflight deferred entry so completion does not block subsequent resends', async () => {
+      const { enqueueResend, drainResend, getResendEntries, clearAllResend } = await import('../../src/daemon/transport-resend-queue.js');
+      const { deliverTransportResendEntry } = await import('../../src/agent/transport-resend-delivery.js');
+      clearAllResend();
+      const sessionKey = 'deck_test_retry_handoff_no_requeue';
+      const store = getTransportQueueStore();
+      store.reset(sessionKey, 'user_clear');
+
+      const mock = makeMockProvider('claude-code-sdk');
+      mock.provider.capabilities.activeDelegationNotification = AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE;
+      const appendedTexts: string[] = [];
+      mock.provider.notifyActiveDelegation = vi.fn(async (_sid, notif) => {
+        appendedTexts.push(notif.text);
+        return AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED;
+      });
+      (mock.provider as { resolvePendingQuestion?: () => 'resolved' }).resolvePendingQuestion = vi.fn(() => 'resolved');
+      const runtime = new TransportSessionRuntime(mock.provider, sessionKey);
+      await runtime.initialize({ sessionKey });
+      try {
+        expect(runtime.send('turn 1', 'rh-t1')).toBe('sent');
+        await waitForProviderSendCount(mock.provider, 1);
+        mock.fireTool('sess-1', { id: 'rh-q1', name: 'AskUserQuestion', status: 'running', input: { questions: [{ question: 'Pick?' }] } });
+
+        // Enqueue and hand off M1 while Q1 is open (stays handoff_inflight owned by runtime).
+        expect(enqueueResend(sessionKey, {
+          text: 'M1 deferred append',
+          commandId: 'rh-m1',
+          clientMessageId: 'rh-m1',
+          messageOrigin: CHAT_MESSAGE_ORIGINS.USER,
+          deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
+          queuedAt: Date.now(),
+        }).accepted).toBe(true);
+        expect(await drainResend(sessionKey, async (entry, ownership) => deliverTransportResendEntry(runtime, entry, ownership))).toBe(1);
+        expect(getResendEntries(sessionKey)).toHaveLength(0);
+
+        // Exact retry of live-owned M1 MUST be accepted WITHOUT re-inserting into the in-memory resend list!
+        expect(enqueueResend(sessionKey, {
+          text: 'M1 deferred append',
+          commandId: 'rh-m1',
+          clientMessageId: 'rh-m1',
+          messageOrigin: CHAT_MESSAGE_ORIGINS.USER,
+          deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
+          queuedAt: Date.now(),
+        }).accepted).toBe(true);
+        expect(getResendEntries(sessionKey)).toHaveLength(0);
+
+        // Mutated retry of live-owned M1 MUST still be rejected with idempotency_conflict.
+        expect(enqueueResend(sessionKey, {
+          text: 'M1 deferred append',
+          commandId: 'rh-m1',
+          clientMessageId: 'rh-m1',
+          messageOrigin: CHAT_MESSAGE_ORIGINS.USER,
+          deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE,
+          queuedAt: Date.now(),
+        })).toMatchObject({ accepted: false, reason: 'idempotency_conflict' });
+
+        // Answer Q1 -> M1 delivers exactly once (with delivery tombstone).
+        runtime.resumeDeferredAppendsAfterAskAnswer('rh-q1');
+        await vi.waitFor(() => expect(appendedTexts).toEqual(['M1 deferred append']));
+        expect(store.hasDeliveryTombstone(sessionKey, 'rh-m1')).toBe(true);
+
+        // Subsequent new resend M2 MUST drain cleanly without being blocked by M1.
+        expect(enqueueResend(sessionKey, {
+          text: 'M2 fresh message',
+          commandId: 'rh-m2',
+          clientMessageId: 'rh-m2',
+          messageOrigin: CHAT_MESSAGE_ORIGINS.USER,
+          deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
+          queuedAt: Date.now(),
+        }).accepted).toBe(true);
+        const deliveredIds: string[] = [];
+        expect(await drainResend(sessionKey, async (entry) => {
+          deliveredIds.push(entry.clientMessageId ?? '');
+          return 'sent';
+        })).toBe(1);
+        expect(deliveredIds).toEqual(['rh-m2']);
+        expect(appendedTexts).toEqual(['M1 deferred append']);
+      } finally {
+        clearAllResend();
+        await runtime.kill().catch(() => {});
       }
     });
   });

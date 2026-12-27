@@ -515,4 +515,48 @@ describe('drain authority comes from the live runtime, not the queued row', () =
     expect(dispatched).toEqual([]);
     expect(count).toBe(0);
   });
+
+  it('drops stale delivered mirrors before leasing and releases partial handoff leases when drainResend cannot lease the whole batch', async () => {
+    const store = getTransportQueueStore();
+    // 1. Partial lease: M_held is already handoff_inflight (not leasable) while M_fresh is queued.
+    const heldSession = 'deck_test_partial_lease_rollback';
+    store.reset(heldSession, 'user_clear');
+    expect(enqueueResend(heldSession, {
+      recipient: A,
+      text: 'held row',
+      commandId: 'pl-held',
+      clientMessageId: 'pl-held',
+      queuedAt: Date.now(),
+    }).accepted).toBe(true);
+    // Lease pl-held in SQLite while keeping its mirror in memory via a retry after lease release?
+    // Simulate a pre-existing SQLite lease + fresh queued entry both present in the resend queue.
+    const leasedHeld = store.markHandoffInFlight(heldSession, ['pl-held'], 60_000, Date.now(), A);
+    expect(leasedHeld).toHaveLength(1);
+    expect(enqueueResend(heldSession, {
+      recipient: A,
+      text: 'fresh row',
+      commandId: 'pl-fresh',
+      clientMessageId: 'pl-fresh',
+      queuedAt: Date.now(),
+    }).accepted).toBe(true);
+
+    const dispatched: string[] = [];
+    // drainResend sees [pl-held (already leased), pl-fresh (queued)]:
+    // leasing pl-held fails, so drainResend MUST release pl-fresh back to 'queued' and return 0.
+    expect(await drainResend(heldSession, (entry) => { dispatched.push(entry.text); }, undefined, undefined, undefined, A)).toBe(0);
+    expect(dispatched).toEqual([]);
+    const snap = store.readSnapshot(heldSession).pendingMessageEntries;
+    expect(snap.find((e) => e.clientMessageId === 'pl-held')?.status).toBe('handoff_inflight');
+    expect(snap.find((e) => e.clientMessageId === 'pl-fresh')?.status).toBe('queued');
+
+    // 2. Once pl-held is finalized (delivery tombstone written), drainResend drops the stale mirror and delivers pl-fresh.
+    store.finalizeSentBatch(heldSession, ['pl-held'], undefined, undefined, A);
+    expect(store.hasDeliveryTombstone(heldSession, 'pl-held')).toBe(true);
+    const dispatchedAfter: Array<string | undefined> = [];
+    expect(await drainResend(heldSession, (entry) => {
+      dispatchedAfter.push(entry.clientMessageId);
+      return 'sent';
+    }, undefined, undefined, undefined, A)).toBe(1);
+    expect(dispatchedAfter).toEqual(['pl-fresh']);
+  });
 });
