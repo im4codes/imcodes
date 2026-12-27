@@ -365,6 +365,11 @@ export function SubSessionWindow({
   const normalizedPropRelayOrigin = externalRelayOriginProp !== undefined
     ? (externalRelayOriginProp ? normalizeRelayOrigin(externalRelayOriginProp) : null)
     : undefined;
+  const matchedWs = ws && doesWsMatchTarget(ws, serverId, normalizedPropRelayOrigin) ? ws : null;
+  const [quickCollabOpenNonce, setQuickCollabOpenNonce] = useState(0);
+  const handleOpenQuickCollabManager = useCallback(() => {
+    setQuickCollabOpenNonce((n) => n + 1);
+  }, []);
   const effectiveCanManageFileShares = canManageFileShares && !isShareScopedState(sharedState);
   const { t } = useTranslation();
   const activeIdleFlashToken = useIdleFlashPlayback(idleFlashToken, visible);
@@ -377,7 +382,7 @@ export function SubSessionWindow({
   // When no FileBrowser list consumer is mounted, sends lightweight summaryOnly
   // count requests; when cwd matches FileBrowser, shares/reuses its updates.
   // Gated on `visible` so hidden/minimized retained windows don't poll every 30s.
-  const gitChangesCount = useSharedGitChangesCount(ws, visible ? (sub.cwd ?? null) : null, { serverId });
+  const gitChangesCount = useSharedGitChangesCount(matchedWs, visible ? (sub.cwd ?? null) : null, { serverId });
 
   // Always pass sessionName + ws so useTimeline keeps its cache warm.
   // active flag is only for rendering — timeline state should persist across minimize/restore.
@@ -397,6 +402,7 @@ export function SubSessionWindow({
     loadMessageContext,
     loadedTimelineRanges,
   } = useTimeline(sub.sessionName, ws, serverId, {
+    ...(normalizedPropRelayOrigin !== undefined ? { externalRelayOrigin: normalizedPropRelayOrigin } : {}),
     // Exactly one focused/topmost window owns opportunistic recovery. Other
     // visible windows stay subscribed and cache-warm, but must not all launch
     // HTTP/IDB work together when the browser resumes after sleep.
@@ -564,7 +570,7 @@ export function SubSessionWindow({
         commandId: newCommandId,
       }, (err) => {
         markOptimisticFailed(newCommandId, err instanceof Error ? err.message : String(err || 'Send failed'));
-      });
+      }, undefined, normalizedPropRelayOrigin !== undefined ? { externalRelayOrigin: normalizedPropRelayOrigin } : undefined);
       requestActiveTimelineRefreshAfterUserAction();
     } catch {
       return;
@@ -573,7 +579,7 @@ export function SubSessionWindow({
       ...(attachmentsFromFailure ? { attachments: attachmentsFromFailure } : {}),
       ...(resendExtra ? { resendExtra } : {}),
     });
-  }, [markOptimisticFailed, retryOptimisticMessage, serverId, sub.sessionName, ws]);
+  }, [markOptimisticFailed, normalizedPropRelayOrigin, retryOptimisticMessage, serverId, sub.sessionName, ws]);
 
   const isShell = sub.type === 'shell' || sub.type === 'script';
   /** Transport-backed sessions have no tmux terminal — chat only */
@@ -762,14 +768,14 @@ export function SubSessionWindow({
     if (viewMode === 'terminal') {
       const frame = requestAnimationFrame(() => {
         termFitFnRef.current?.();
-        if (ws && connected && active && doesWsMatchTarget(ws, serverId, normalizedPropRelayOrigin)) {
-          try { ws.sendSnapshotRequest(sub.sessionName); } catch { /* ignore */ }
+        if (matchedWs && connected && active) {
+          try { matchedWs.sendSnapshotRequest(sub.sessionName); } catch { /* ignore */ }
         }
       });
       return () => cancelAnimationFrame(frame);
     }
     return undefined;
-  }, [viewMode, ws, connected, active, sub.sessionName, visible, serverId, normalizedPropRelayOrigin]);
+  }, [viewMode, matchedWs, connected, active, sub.sessionName, visible]);
 
   // Shell/script window: hold the raw PTY stream for the window's ENTIRE
   // visible lifetime — NOT just while focused. Users often keep one at the
@@ -778,13 +784,13 @@ export function SubSessionWindow({
   // (Previously this bailed with
   // `if (isShell && !active) return` and unsubscribed on focus loss, which froze
   // an open-but-unfocused shell window.) Ref-counted hold — see useTerminalRawHold.
-  useTerminalRawHold(ws, connected, visible && isShell && !isTransport, sub.sessionName);
+  useTerminalRawHold(matchedWs, connected, visible && isShell && !isTransport, sub.sessionName);
   const [ptyResetGen, setPtyResetGen] = useState(0);
   const shellTransport = useMemo(
-    () => (isShell && !isTransport && ws
-      ? createWsTerminalTransport(ws, sub.sessionName, () => setPtyResetGen((g) => g + 1))
+    () => (isShell && !isTransport && matchedWs
+      ? createWsTerminalTransport(matchedWs, sub.sessionName, () => setPtyResetGen((g) => g + 1))
       : undefined),
-    [isShell, isTransport, sub.sessionName, ws],
+    [isShell, isTransport, sub.sessionName, matchedWs],
   );
 
   // These arrive from app.tsx as inline arrows and would otherwise change
@@ -801,15 +807,15 @@ export function SubSessionWindow({
   // unfocused it falls back to the passive (non-raw) subscription app.tsx keeps.
   // Re-subscribe on mount/restore so the server sends a fresh snapshot.
   useEffect(() => {
-    if (!visible || !ws || !connected || isTransport || isShell) return;
-    if (!doesWsMatchTarget(ws, serverId, normalizedPropRelayOrigin)) return;
+    if (!visible || !matchedWs || !connected || isTransport || isShell) return;
     const raw = active;
-    try { ws.subscribeTerminal(sub.sessionName, raw); } catch { /* ignore */ }
+    try { matchedWs.subscribeTerminal(sub.sessionName, raw); } catch { /* ignore */ }
     if (!raw) return;
     return () => {
-      try { ws.subscribeTerminal(sub.sessionName, false); } catch { /* ignore */ }
+      if (!doesWsMatchTarget(matchedWs, serverId, normalizedPropRelayOrigin)) return;
+      try { matchedWs.subscribeTerminal(sub.sessionName, false); } catch { /* ignore */ }
     };
-  }, [ws, connected, sub.sessionName, active, visible, isTransport, isShell, serverId, normalizedPropRelayOrigin]);
+  }, [matchedWs, connected, sub.sessionName, active, visible, isTransport, isShell, serverId, normalizedPropRelayOrigin]);
 
   const scrollToBottom = useCallback(() => {
     setTimeout(() => {
@@ -1360,8 +1366,10 @@ export function SubSessionWindow({
               <TerminalView
                 key={`term-view-${ptyResetGen}`}
                 sessionName={sub.sessionName}
-                ws={ws}
+                ws={matchedWs}
                 connected={connected}
+                serverId={serverId}
+                {...(externalRelayOriginProp !== undefined ? { externalRelayOrigin: externalRelayOriginProp } : {})}
                 transport={shellTransport}
                 active={visible && viewMode === 'terminal'}
                 focused={active && viewMode === 'terminal'}
@@ -1406,6 +1414,7 @@ export function SubSessionWindow({
             onCollabJump={onCollabJump ? stableOnCollabJump : undefined}
             serverId={serverId}
             {...(externalRelayOriginProp !== undefined ? { externalRelayOrigin: externalRelayOriginProp } : {})}
+            onOpenQuickCollabManager={handleOpenQuickCollabManager}
             scopeTaskPairs={showTaskPairPanel}
             hideTaskPairPanel={!showTaskPairPanel}
             taskPairPanelVisitKey={taskPairPanelVisitKey}
@@ -1479,6 +1488,7 @@ export function SubSessionWindow({
         quickData={quickData}
         hideShortcuts={false}
         keyboardActive={active}
+        quickCollabOpenNonce={quickCollabOpenNonce}
         onSend={(_name, text, meta) => {
           // Inject the optimistic "sending" bubble so the user sees the
           // message with a spinner immediately, instead of waiting for the

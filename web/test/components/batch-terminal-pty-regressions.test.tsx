@@ -216,4 +216,70 @@ describe('Batch 6 — TerminalView & TerminalTextPreview regressions', () => {
     expect(unregisterHistory).toHaveBeenCalledTimes(1);
     expect(unregisterDiff).toHaveBeenCalledTimes(1);
   });
+
+  it('REWORK P0-5: gates sendResize while unfocused, blocks mismatched WS, and syncs resize on focus restore with non-zero dims', async () => {
+    const origW = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientWidth');
+    const origH = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientHeight');
+    Object.defineProperty(HTMLElement.prototype, 'clientWidth', { configurable: true, get: () => 640 });
+    Object.defineProperty(HTMLElement.prototype, 'clientHeight', { configurable: true, get: () => 480 });
+    try {
+      const wsA = {
+        ...makeTermWs(),
+        targetsServer: vi.fn((sid: string) => sid === 'srv-a'),
+        getExternalRelayOrigin: vi.fn(() => null),
+      };
+      const wsWrong = {
+        ...makeTermWs(),
+        targetsServer: vi.fn((sid: string) => sid === 'srv-wrong'),
+        getExternalRelayOrigin: vi.fn(() => null),
+      };
+
+      const view = render(
+        <TerminalView
+          sessionName="deck_sub_w1"
+          ws={wsA as unknown as WsClient}
+          connected={true}
+          serverId="srv-a"
+          active={true}
+          focused={false}
+        />,
+      );
+
+      // Visible unfocused mount must NOT send resize
+      expect(wsA.sendResize).not.toHaveBeenCalled();
+
+      // Swapping to mismatched WS must NOT send snapshot or resize
+      view.rerender(
+        <TerminalView
+          sessionName="deck_sub_w1"
+          ws={wsWrong as unknown as WsClient}
+          connected={true}
+          serverId="srv-a"
+          active={true}
+          focused={false}
+        />,
+      );
+      expect(wsWrong.sendSnapshotRequest).not.toHaveBeenCalled();
+      expect(wsWrong.sendResize).not.toHaveBeenCalled();
+
+      // Restoring matching WS + gaining focus syncs dimensions
+      wsA.sendResize.mockClear();
+      view.rerender(
+        <TerminalView
+          sessionName="deck_sub_w1"
+          ws={wsA as unknown as WsClient}
+          connected={true}
+          serverId="srv-a"
+          active={true}
+          focused={true}
+        />,
+      );
+      await waitFor(() => {
+        expect(wsA.sendResize).toHaveBeenCalledWith('deck_sub_w1', 80, 24);
+      });
+    } finally {
+      if (origW) Object.defineProperty(HTMLElement.prototype, 'clientWidth', origW);
+      if (origH) Object.defineProperty(HTMLElement.prototype, 'clientHeight', origH);
+    }
+  });
 });

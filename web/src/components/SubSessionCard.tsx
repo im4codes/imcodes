@@ -201,6 +201,7 @@ function SubSessionCardImpl({ sub, ws, connected, isOpen, isFocused, idleFlashTo
   const timeline = isShell
     ? { events: [], refreshing: false, addOptimisticUserMessage: undefined, removeOptimisticMessage: undefined, retryOptimisticMessage: undefined }
     : useTimeline(sub.sessionName, ws, serverId, {
+      ...(normalizedPropRelayOrigin !== undefined ? { externalRelayOrigin: normalizedPropRelayOrigin } : {}),
       // Only the focused card owns opportunistic recovery. Open-but-unfocused
       // cards remain visible/subscribed below, and catch up when focused,
       // without multiplying resume work by the number of open cards.
@@ -239,6 +240,10 @@ function SubSessionCardImpl({ sub, ws, connected, isOpen, isFocused, idleFlashTo
   const [showScrollBtn, setShowScrollBtn] = useState(false);
   const [quickPanelOpen, setQuickPanelOpen] = useState(false);
   const [overlayOpen, setOverlayOpen] = useState(false);
+  const [quickCollabOpenNonce, setQuickCollabOpenNonce] = useState(0);
+  const handleOpenQuickCollabManager = useCallback(() => {
+    setQuickCollabOpenNonce((n) => n + 1);
+  }, []);
 
   // Shell/script cards render a live xterm preview. Keep the raw stream held for
   // the card's lifetime (focus-independent) — see useTerminalRawHold. Shell has
@@ -276,7 +281,7 @@ function SubSessionCardImpl({ sub, ws, connected, isOpen, isFocused, idleFlashTo
         commandId: newCommandId,
       }, (err) => {
         markOptimisticFailed?.(newCommandId, err instanceof Error ? err.message : String(err || 'Send failed'));
-      });
+      }, undefined, normalizedPropRelayOrigin !== undefined ? { externalRelayOrigin: normalizedPropRelayOrigin } : undefined);
     } catch {
       return;
     }
@@ -284,7 +289,7 @@ function SubSessionCardImpl({ sub, ws, connected, isOpen, isFocused, idleFlashTo
       ...(attachmentsFromFailure ? { attachments: attachmentsFromFailure } : {}),
       ...(resendExtra ? { resendExtra } : {}),
     });
-  }, [markOptimisticFailed, retryOptimisticMessage, serverId, sub.sessionName, ws]);
+  }, [markOptimisticFailed, normalizedPropRelayOrigin, retryOptimisticMessage, serverId, sub.sessionName, ws]);
 
   // Build a SessionInfo for SessionControls compact mode
   const sessionInfo = useMemo<SessionInfo>(() => ({
@@ -321,7 +326,7 @@ function SubSessionCardImpl({ sub, ws, connected, isOpen, isFocused, idleFlashTo
     try {
       dispatchSessionSend(ws, serverId, { sessionName: sub.sessionName, text, ...aliasExtra, ...machineExtra, commandId }, (err) => {
         markOptimisticFailed?.(commandId, err instanceof Error ? err.message : String(err || 'Send failed'));
-      });
+      }, undefined, normalizedPropRelayOrigin !== undefined ? { externalRelayOrigin: normalizedPropRelayOrigin } : undefined);
       requestActiveTimelineRefreshAfterUserAction();
     } catch (err) {
       console.warn('sub-session send failed; preserving draft for retry', err);
@@ -338,7 +343,7 @@ function SubSessionCardImpl({ sub, ws, connected, isOpen, isFocused, idleFlashTo
     }
     cardInputRef.current!.value = '';
     scheduleFollowFrame(() => { forceFollowLatest(); });
-  }, [addOptimisticUserMessage, aliasAll, aliasError, aliasLoaded, machineAll, markOptimisticFailed, serverId, ws, connected, sub.sessionName, forceFollowLatest, scheduleFollowFrame]);
+  }, [addOptimisticUserMessage, aliasAll, aliasError, aliasLoaded, machineAll, markOptimisticFailed, normalizedPropRelayOrigin, serverId, ws, connected, sub.sessionName, forceFollowLatest, scheduleFollowFrame]);
 
   const handleTransportStop = useCallback(() => {
     // Stop is highest-priority — must fire even when the WS is briefly in
@@ -574,6 +579,7 @@ function SubSessionCardImpl({ sub, ws, connected, isOpen, isFocused, idleFlashTo
               onForceSync={forceRefresh}
               onScrollBottomFn={setChatScrollFn}
               {...(externalRelayOriginProp !== undefined ? { externalRelayOrigin: externalRelayOriginProp } : {})}
+              onOpenQuickCollabManager={handleOpenQuickCollabManager}
               preview
               serverId={serverId}
               {...(externalRelayOriginProp !== undefined ? { externalRelayOrigin: externalRelayOriginProp } : {})}
@@ -632,6 +638,8 @@ function SubSessionCardImpl({ sub, ws, connected, isOpen, isFocused, idleFlashTo
                 activeSession={sessionInfo}
                 quickData={quickData}
                 compact
+                keyboardActive={Boolean(isFocused && !isOpen)}
+                quickCollabOpenNonce={quickCollabOpenNonce}
                 subSessionId={sub.id}
                 onSubStop={onClose}
                 onSubRestart={onRestart}
@@ -747,6 +755,7 @@ export const SubSessionCard = memo(SubSessionCardImpl, (prev, next) => (
   && prev.cardH === next.cardH
   && prev.quickData === next.quickData
   && prev.serverId === next.serverId
+  && prev.externalRelayOrigin === next.externalRelayOrigin
   && prev.inP2p === next.inP2p
   && prev.sharedState === next.sharedState
   && prev.accentColor === next.accentColor

@@ -1243,6 +1243,8 @@ interface Props {
   compact?: boolean;
   /** Whether this full control surface is the active keyboard target for window-level shortcuts. */
   keyboardActive?: boolean;
+  /** Monotonic nonce incremented by the owning pane's `@all` capsule to open this composer's quick-collab manager only. */
+  quickCollabOpenNonce?: number;
   /** Notifies parent when the quick input panel opens/closes. */
   onQuickOpenChange?: (open: boolean) => void;
   /** Notifies parent when any floating overlay/dropdown is open. */
@@ -4201,7 +4203,7 @@ const ComposerDesktopVoiceTrigger = memo(function ComposerDesktopVoiceTrigger({
   );
 });
 
-export function SessionControls({ ws, activeSession, connected: connectedProp, inputRef, onAfterAction, onErrorToast, onSuccessToast, onOpenTaskConsole, onCollabJump, onStopProject, onRenameSession, onSettings, onOpenVoiceHotwordsSettings, onShareSession, sessionPinned = false, stopBlockedByPinned = false, onToggleSessionPin, subSessionId, sessionDisplayName, quickData, detectedModel, hideShortcuts, hideWorkflowControls = false, onSend, onRemoveOptimisticMessage, onSendFailed, onSubRestart, onSubNew, onSubStop, activeThinking = false, activeTransportTurn = false, transportTimelineEvents, timelineSettledQueuedIds: timelineSettledQueuedIdsProp, mobileFileBrowserOpen, mobileFileBrowserInitialPath, onMobileFileBrowserClose, onOpenNodeGroups, sessions, subSessions, serverId, externalRelayOrigin: externalRelayOriginProp, serverName, onOpenRemoteDesktop, fileDropTargetRef, quotes, onRemoveQuote, taskQuote, onRemoveTaskQuote, pendingPrefillText, onPendingPrefillApplied, pendingSharedUpload, onPendingSharedUploadConsumed, pendingVoiceOpenNonce, onPendingVoiceOpenConsumed, compact, keyboardActive, onQuickOpenChange, onOverlayOpenChange, onTransportConfigSaved, onSessionSaved, getLatestSession, onSessionSwitchCommit, onOpenCcPresetManager, onVersionSensitiveAction, onComposerTextChange, canManageFileShares = true }: Props) {
+export function SessionControls({ ws, activeSession, connected: connectedProp, inputRef, onAfterAction, onErrorToast, onSuccessToast, onOpenTaskConsole, onCollabJump, onStopProject, onRenameSession, onSettings, onOpenVoiceHotwordsSettings, onShareSession, sessionPinned = false, stopBlockedByPinned = false, onToggleSessionPin, subSessionId, sessionDisplayName, quickData, detectedModel, hideShortcuts, hideWorkflowControls = false, onSend, onRemoveOptimisticMessage, onSendFailed, onSubRestart, onSubNew, onSubStop, activeThinking = false, activeTransportTurn = false, transportTimelineEvents, timelineSettledQueuedIds: timelineSettledQueuedIdsProp, mobileFileBrowserOpen, mobileFileBrowserInitialPath, onMobileFileBrowserClose, onOpenNodeGroups, sessions, subSessions, serverId, externalRelayOrigin: externalRelayOriginProp, serverName, onOpenRemoteDesktop, fileDropTargetRef, quotes, onRemoveQuote, taskQuote, onRemoveTaskQuote, pendingPrefillText, onPendingPrefillApplied, pendingSharedUpload, onPendingSharedUploadConsumed, pendingVoiceOpenNonce, onPendingVoiceOpenConsumed, compact, keyboardActive, quickCollabOpenNonce, onQuickOpenChange, onOverlayOpenChange, onTransportConfigSaved, onSessionSaved, getLatestSession, onSessionSwitchCommit, onOpenCcPresetManager, onVersionSensitiveAction, onComposerTextChange, canManageFileShares = true }: Props) {
   const [quickCollabModalOpen, setQuickCollabModalOpen] = useState(false);
   const [quickCollabWakeHost, setQuickCollabWakeHost] = useState(false);
   const [quickCollabHasLeadingTargets, setQuickCollabHasLeadingTargets] = useState(false);
@@ -5943,18 +5945,29 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       setQuickCollabModalOpen(false);
     }
   }, [quickCollabAvailable, quickCollabModalOpen]);
+  const lastQuickCollabOpenNonceRef = useRef<number>(quickCollabOpenNonce ?? 0);
+  useEffect(() => {
+    const next = quickCollabOpenNonce ?? 0;
+    if (next <= lastQuickCollabOpenNonceRef.current) return;
+    lastQuickCollabOpenNonceRef.current = next;
+    if (quickCollabAvailable) setQuickCollabModalOpen(true);
+  }, [quickCollabAvailable, quickCollabOpenNonce]);
   useEffect(() => {
     if (!quickCollabAvailable || typeof window === 'undefined') return undefined;
     const onOpenManager = (event: Event) => {
       if (keyboardActive === false) return;
-      const detail = (event as CustomEvent<{ serverId?: string; sessionName?: string } | undefined>).detail;
-      if (detail?.serverId && detail.serverId !== serverId) return;
-      if (detail?.sessionName && detail.sessionName !== activeSession?.name) return;
+      const detail = (event as CustomEvent<{ serverId?: string; sessionName?: string; externalRelayOrigin?: string | null } | undefined>).detail;
+      if (detail?.serverId !== undefined && detail.serverId !== serverId) return;
+      if (detail?.sessionName !== undefined && detail.sessionName !== activeSession?.name) return;
+      if (detail?.externalRelayOrigin !== undefined) {
+        const expected = detail.externalRelayOrigin ? normalizeRelayOrigin(detail.externalRelayOrigin) : null;
+        if (expected !== matchedExternalRelayOrigin) return;
+      }
       setQuickCollabModalOpen(true);
     };
     window.addEventListener(QUICK_COLLAB_OPEN_MANAGER_EVENT, onOpenManager);
     return () => window.removeEventListener(QUICK_COLLAB_OPEN_MANAGER_EVENT, onOpenManager);
-  }, [activeSession?.name, keyboardActive, quickCollabAvailable, serverId]);
+  }, [activeSession?.name, keyboardActive, matchedExternalRelayOrigin, quickCollabAvailable, serverId]);
   const currentUploadChoiceScope: UploadScope = {
     userId: currentRelayUserId,
     serverId: serverId ?? null,

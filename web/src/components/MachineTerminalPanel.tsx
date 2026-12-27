@@ -1014,16 +1014,18 @@ export function MachineTerminalSession({
       }
     }, 500);
 
-    const handlePageHide = (event?: Event) => {
+    let windowClosedSent = false;
+    const handlePageHide = (event: PageTransitionEvent) => {
       if (gen !== activeGenRef.current) return;
-      const persisted = Boolean((event as PageTransitionEvent | undefined)?.persisted);
       const isResumableSession = resumableRef.current || (reattachCapable && !legacyOpenFallbackRef.current);
       if (isResumableSession) {
         unloadingRef.current = true;
         return;
       }
-      if (persisted) return;
+      if (event.persisted) return;
       unloadingRef.current = true;
+      if (windowClosedSent) return;
+      windowClosedSent = true;
       closedManuallyRef.current = true;
       ws.closeMachineTerminal(terminalId, 'window_closed');
     };
@@ -1036,7 +1038,6 @@ export function MachineTerminalSession({
       }
     };
     window.addEventListener('pagehide', handlePageHide);
-    window.addEventListener('beforeunload', handlePageHide);
     window.addEventListener('pageshow', handlePageShow);
 
     ws.connect();
@@ -1053,7 +1054,6 @@ export function MachineTerminalSession({
       triggerAttachRef.current = null;
       resetSessionActionRef.current = null;
       window.removeEventListener('pagehide', handlePageHide);
-      window.removeEventListener('beforeunload', handlePageHide);
       window.removeEventListener('pageshow', handlePageShow);
       closedManuallyRef.current = true;
       openedRef.current = false;

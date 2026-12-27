@@ -14,6 +14,8 @@ import { useUiScale } from '../ui-scale.js';
 import { resolveTerminalTheme, useAppTheme } from '../theme.js';
 import { TERMINAL_CONTROL } from '@shared/terminal-protocol.js';
 import { applyDiffToRows, fullFrameWriteFromDiff, isRenderableLineIndex, resolveDiffRows } from '../terminal-frame.js';
+import { doesWsMatchTarget } from '../ws-target-guard.js';
+import { normalizeRelayOrigin } from '../multi-relay.js';
 import { hasDomBlockingOverlay, matchesDesktopTerminalPasteShortcut, matchesReservedAppShortcutForTerminal } from '../keyboard-shortcuts.js';
 
 export interface TerminalTransport {
@@ -31,6 +33,10 @@ interface Props {
   sessionName: string;
   ws: WsClient | null;
   connected?: boolean;
+  /** Optional server scope used for defense-in-depth WS target checks. */
+  serverId?: string;
+  /** Optional external relay origin used for defense-in-depth WS target checks. */
+  externalRelayOrigin?: string | null;
   /** Optional custom transport (used for controlled-node machine PTYs instead of tmux session). */
   transport?: TerminalTransport;
   /** When false, keep the terminal mounted but pause expensive live work. */
@@ -120,7 +126,15 @@ export function joinWrappedTerminalSelection(selection: string, continuationRows
   return joined;
 }
 
-export function TerminalView({ sessionName, ws, connected, transport, active = true, focused: focusedProp, autoFocus = true, preview = false, onDiff, onHistory, onFocusFn, onFitFn, onScrollBottomFn, mobileInput, onMobileTap, desktopPasteShortcut = false, readOnly = false, readOnlyHint, onRestart }: Props) {
+export function TerminalView({ sessionName, ws, connected, serverId, externalRelayOrigin: externalRelayOriginProp, transport, active = true, focused: focusedProp, autoFocus = true, preview = false, onDiff, onHistory, onFocusFn, onFitFn, onScrollBottomFn, mobileInput, onMobileTap, desktopPasteShortcut = false, readOnly = false, readOnlyHint, onRestart }: Props) {
+  const normalizedPropRelayOrigin = externalRelayOriginProp !== undefined
+    ? (externalRelayOriginProp ? normalizeRelayOrigin(externalRelayOriginProp) : null)
+    : undefined;
+  const matchedWs = ws && (!serverId && normalizedPropRelayOrigin === undefined
+    ? true
+    : doesWsMatchTarget(ws, serverId, normalizedPropRelayOrigin))
+    ? ws
+    : null;
   const { t } = useTranslation();
   const { resolved: resolvedTheme } = useAppTheme();
   const resolvedThemeRef = useRef(resolvedTheme);
@@ -129,8 +143,8 @@ export function TerminalView({ sessionName, ws, connected, transport, active = t
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const linesRef = useRef<string[]>([]);
-  const wsRef = useRef(ws);
-  wsRef.current = ws;
+  const wsRef = useRef(matchedWs);
+  wsRef.current = matchedWs;
   const transportRef = useRef(transport);
   transportRef.current = transport;
   const activeRef = useRef(active);
@@ -896,14 +910,14 @@ export function TerminalView({ sessionName, ws, connected, transport, active = t
     const el = containerRef.current;
     const hidden = !el || el.clientWidth === 0 || el.clientHeight === 0; // hidden (chat mode)
     const term = termRef.current;
-    const ws = wsRef.current;
+    const currentWs = wsRef.current;
     const t = transportRef.current;
-    if (term && (t || ws)) {
-      // Dimensions only when visible: a hidden container reports 0x0 and the
-      // parent pins its own fallback size meanwhile.
-      if (!hidden) {
+    if (term && (t || currentWs)) {
+      // Dimensions only when visible and focused: a hidden container reports 0x0
+      // and an unfocused visible window must not fight the active viewer's size.
+      if (!hidden && focusedRef.current) {
         if (t) t.sendResize(term.cols, term.rows);
-        else ws?.sendResize(sessionName, term.cols, term.rows);
+        else currentWs?.sendResize(sessionName, term.cols, term.rows);
       }
       // The snapshot is requested either way. A view that is (re)mounted while
       // hidden used to skip it, and nothing else repaints it: a re-mount inside
@@ -913,10 +927,28 @@ export function TerminalView({ sessionName, ws, connected, transport, active = t
       // or stale until the next byte happened to redraw it.
       try {
         if (t) t.requestSnapshot?.();
-        else ws?.sendSnapshotRequest(sessionName);
+        else currentWs?.sendSnapshotRequest(sessionName);
       } catch { /* ignore */ }
     }
-  }, [active, connected, sessionName, transport, ws]);
+  }, [active, connected, sessionName, transport, matchedWs]);
+
+  // When a visible unfocused terminal regains focus, sync its current visible
+  // dimensions back to tmux/PTY so the remote size matches this focused viewer.
+  const prevFocusedRef = useRef(focused);
+  useEffect(() => {
+    const regainedFocus = !prevFocusedRef.current && focused;
+    prevFocusedRef.current = focused;
+    if (!regainedFocus || !connected || !active) return;
+    const el = containerRef.current;
+    const term = termRef.current;
+    if (!term || !el || el.clientWidth <= 0 || el.clientHeight <= 0) return;
+    const t = transportRef.current;
+    const currentWs = wsRef.current;
+    if (!t && !currentWs) return;
+    fitIfVisible();
+    if (t) t.sendResize(term.cols, term.rows);
+    else currentWs?.sendResize(sessionName, term.cols, term.rows);
+  }, [active, connected, fitIfVisible, focused, sessionName, transport, matchedWs]);
 
   // Restore desktop xterm focus whenever this view becomes active + focused + autoFocus (initial mount,
   // retained SubSessionWindow reactivation, or viewMode switch), without stealing focus from
@@ -939,7 +971,7 @@ export function TerminalView({ sessionName, ws, connected, transport, active = t
   // Use useEffect so cleanup properly unsubscribes this specific handler instance,
   // allowing multiple TerminalViews for the same session (e.g. preview card + window).
   useEffect(() => {
-    if ((!transport && !ws) || !active) return;
+    if ((!transport && !matchedWs) || !active) return;
     streamTruncatedRef.current = false;
     const generation = ++rawSubscriptionGenerationRef.current;
     const guardedRawWrite = (data: Uint8Array) => {
@@ -948,13 +980,13 @@ export function TerminalView({ sessionName, ws, connected, transport, active = t
     };
     const unsub = transport
       ? transport.onRawOutput(guardedRawWrite)
-      : ws!.onTerminalRaw(sessionName, guardedRawWrite);
+      : matchedWs!.onTerminalRaw(sessionName, guardedRawWrite);
     const unsubReplay = transport?.onRawReplay
       ? transport.onRawReplay((data) => {
           if (!activeRef.current || generation !== rawSubscriptionGenerationRef.current) return;
           writeTerminal(data, true, true, true);
         })
-      : ws?.onTerminalRawReplay?.(sessionName, (data) => {
+      : matchedWs?.onTerminalRawReplay?.(sessionName, (data) => {
           if (!activeRef.current || generation !== rawSubscriptionGenerationRef.current) return;
           writeTerminal(data, true, true, true);
         });
@@ -965,13 +997,13 @@ export function TerminalView({ sessionName, ws, connected, transport, active = t
       streamTruncatedRef.current = false;
       discardPendingRaw();
     };
-  }, [active, discardPendingRaw, enqueueRawWrite, writeTerminal, ws, sessionName, transport]);
+  }, [active, discardPendingRaw, enqueueRawWrite, writeTerminal, matchedWs, sessionName, transport]);
 
   // Handle terminal.stream_reset — reset xterm state so stale ANSI doesn't corrupt (Task 5.4)
   useEffect(() => {
-    if (!ws || !active || typeof ws.onMessage !== 'function') return;
+    if (!matchedWs || !active || typeof matchedWs.onMessage !== 'function') return;
     const generation = ++controlSubscriptionGenerationRef.current;
-    const unsub = ws.onMessage((msg) => {
+    const unsub = matchedWs.onMessage((msg) => {
       if (generation !== controlSubscriptionGenerationRef.current || !activeRef.current) return;
       if (msg.type === TERMINAL_CONTROL.RECOVERY_EXHAUSTED && msg.session === sessionName) {
         setRecoveryError(true);
@@ -994,7 +1026,7 @@ export function TerminalView({ sessionName, ws, connected, transport, active = t
       unsub();
       if (controlSubscriptionGenerationRef.current === generation) controlSubscriptionGenerationRef.current++;
     };
-  }, [active, beginResync, discardPendingRaw, ws, sessionName]);
+  }, [active, beginResync, discardPendingRaw, matchedWs, sessionName]);
 
   const applyDiff = useCallback((diff: TerminalDiff) => {
     if (!activeRef.current) return;

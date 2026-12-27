@@ -271,13 +271,16 @@ describe('Batch 6 — MachineTerminalStandalone & MachineTerminalPanel regressio
       ws.emit(tid, { type: MACHINE_TERMINAL_MSG.OPENED, terminalId: tid, shell: 'bash', cols: 80, rows: 24, resumable: false });
     });
 
-    // bfcache pagehide must NOT close the PTY
+    // REWORK P0-6: Real browser sequence: beforeunload -> pagehide(persisted=true) -> pageshow must NOT close PTY
+    act(() => { window.dispatchEvent(new Event('beforeunload')); });
     const bfEvent = new Event('pagehide');
     Object.defineProperty(bfEvent, 'persisted', { value: true });
     act(() => { window.dispatchEvent(bfEvent); });
+    act(() => { window.dispatchEvent(new Event('pageshow')); });
     expect(ws.closeMachineTerminal).not.toHaveBeenCalled();
 
-    // real unload sends window_closed once, unmount does NOT send panel_closed
+    // Real unload: beforeunload -> pagehide(persisted=false) -> unmount sends window_closed exactly once
+    act(() => { window.dispatchEvent(new Event('beforeunload')); });
     const unloadEvent = new Event('pagehide');
     Object.defineProperty(unloadEvent, 'persisted', { value: false });
     act(() => { window.dispatchEvent(unloadEvent); });

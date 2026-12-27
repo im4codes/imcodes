@@ -393,7 +393,8 @@ function cronFetch<T = unknown>(
   });
 }
 
-export function CronManager({ serverId, projectName, sessions, subSessions = [], activeSession, onBack: _onBack, onViewDiscussion, onNavigateSession, servers = [], ws, externalRelayOrigin: externalRelayOriginProp, accountUserId: accountUserIdProp, sharedSessionName, sharedScope = false, readOnly = false, windowZIndex, onWindowFocus, portalSubPanels = false }: Props) {
+export function CronManager(props: Props) {
+  const { serverId, projectName, ws, externalRelayOrigin: externalRelayOriginProp, accountUserId: accountUserIdProp, sharedSessionName, sharedScope = false, readOnly = false } = props;
   const normalizedPropRelayOrigin = externalRelayOriginProp !== undefined
     ? (externalRelayOriginProp ? normalizeRelayOrigin(externalRelayOriginProp) : null)
     : undefined;
@@ -403,17 +404,31 @@ export function CronManager({ serverId, projectName, sessions, subSessions = [],
   const resolvedAccountUserId = resolvedExternalRelayOrigin
     ? undefined
     : (accountUserIdProp !== undefined ? accountUserIdProp : ws?.getExplicitAccountUserId?.());
+  const scopeKey = `${resolvedExternalRelayOrigin ?? ''}\0${resolvedAccountUserId ?? ''}\0${serverId}\0${projectName}\0${sharedSessionName ?? ''}\0${sharedScope ? '1' : '0'}\0${readOnly ? '1' : '0'}`;
+  return (
+    <CronManagerInner
+      key={scopeKey}
+      {...props}
+      resolvedExternalRelayOrigin={resolvedExternalRelayOrigin}
+      resolvedAccountUserId={resolvedAccountUserId}
+    />
+  );
+}
+
+function CronManagerInner({ serverId, projectName, sessions, subSessions = [], activeSession, onBack: _onBack, onViewDiscussion, onNavigateSession, servers = [], ws, resolvedExternalRelayOrigin, resolvedAccountUserId, sharedSessionName, sharedScope = false, readOnly = false, windowZIndex, onWindowFocus, portalSubPanels = false }: Props & {
+  resolvedExternalRelayOrigin: string | null;
+  resolvedAccountUserId: string | null | undefined;
+}) {
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const jobsGenRef = useRef(0);
   const execsGenRef = useRef(0);
   const historyGenRef = useRef(0);
-  const scopeToken = `${resolvedExternalRelayOrigin ?? ''}\0${resolvedAccountUserId ?? ''}\0${serverId}\0${projectName}\0${sharedSessionName ?? ''}`;
-  const prevScopeTokenRef = useRef(scopeToken);
-  if (prevScopeTokenRef.current !== scopeToken) {
-    prevScopeTokenRef.current = scopeToken;
-    jobsGenRef.current += 1;
-    execsGenRef.current += 1;
-    historyGenRef.current += 1;
-  }
   const subPanelZIndex = windowZIndex !== undefined
     ? windowZIndex + 1
     : portalSubPanels ? PINNED_CRON_SUBPANEL_Z_INDEX : undefined;
@@ -475,16 +490,16 @@ export function CronManager({ serverId, projectName, sessions, subSessions = [],
           : `/api/cron?serverId=${encodeURIComponent(serverId)}&projectName=${encodeURIComponent(projectName)}`,
       );
       const res = await cronFetch<{ jobs: CronJob[] }>(url, undefined, resolvedExternalRelayOrigin, resolvedAccountUserId);
-      if (reqGen !== jobsGenRef.current) return;
+      if (!mountedRef.current || reqGen !== jobsGenRef.current) return;
       setJobs(res.jobs);
       setError(null);
     } catch (err) {
-      if (reqGen !== jobsGenRef.current) return;
+      if (!mountedRef.current || reqGen !== jobsGenRef.current) return;
       // A background poll/focus refetch must not flash an error banner; only the
       // foreground (mount / explicit) load surfaces failures.
       if (!silent) setError(String(err));
     } finally {
-      if (reqGen === jobsGenRef.current) setLoading(false);
+      if (mountedRef.current && reqGen === jobsGenRef.current) setLoading(false);
     }
   }, [serverId, projectName, sharedSessionName, sharedScope, showAllServers, effectiveShowAllServers, wholeServerSharedScope, scopedUrl, resolvedExternalRelayOrigin, resolvedAccountUserId]);
 
@@ -523,15 +538,15 @@ export function CronManager({ serverId, projectName, sessions, subSessions = [],
         resolvedExternalRelayOrigin,
         resolvedAccountUserId,
       );
-      if (reqGen !== execsGenRef.current) return;
+      if (!mountedRef.current || reqGen !== execsGenRef.current) return;
       // Keep the browser compatible with an older server during rolling
       // deploys, and immediately repair legacy rows already stored in history.
       setCrossExecs(res.executions.map(normalizeExecution));
     } catch (err) {
-      if (reqGen !== execsGenRef.current) return;
+      if (!mountedRef.current || reqGen !== execsGenRef.current) return;
       setError(String(err));
     } finally {
-      if (reqGen === execsGenRef.current) setCrossExecsLoading(false);
+      if (mountedRef.current && reqGen === execsGenRef.current) setCrossExecsLoading(false);
     }
   }, [serverId, effectiveShowAllServers, execMode, scopedUrl, resolvedExternalRelayOrigin, resolvedAccountUserId]);
 
@@ -547,8 +562,10 @@ export function CronManager({ serverId, projectName, sessions, subSessions = [],
         resolvedExternalRelayOrigin,
         resolvedAccountUserId,
       );
+      if (!mountedRef.current) return;
       await loadJobs();
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(String(err));
     }
   };
@@ -565,8 +582,10 @@ export function CronManager({ serverId, projectName, sessions, subSessions = [],
         resolvedExternalRelayOrigin,
         resolvedAccountUserId,
       );
+      if (!mountedRef.current) return;
       setJobs(prev => prev.filter(j => j.id !== job.id));
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(String(err));
     }
   };
@@ -583,8 +602,10 @@ export function CronManager({ serverId, projectName, sessions, subSessions = [],
         resolvedExternalRelayOrigin,
         resolvedAccountUserId,
       );
+      if (!mountedRef.current) return;
       await loadJobs();
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(String(err));
     }
   };
@@ -595,6 +616,7 @@ export function CronManager({ serverId, projectName, sessions, subSessions = [],
   };
 
   const handleFormDone = () => {
+    if (!mountedRef.current) return;
     setSubPanel(null);
     setEditingJob(null);
     loadJobs();
@@ -611,7 +633,7 @@ export function CronManager({ serverId, projectName, sessions, subSessions = [],
           resolvedExternalRelayOrigin,
           resolvedAccountUserId,
         );
-        if (reqGen !== historyGenRef.current) return;
+        if (!mountedRef.current || reqGen !== historyGenRef.current) return;
         setHistoryData(prev => ({ ...prev, [jobId]: res.executions.map(normalizeExecution) }));
       } catch { /* ignore */ }
     }
@@ -1598,6 +1620,13 @@ function parseSecondsInputToMs(raw: string): number | undefined {
 
 function CronForm({ serverId, projectName, sessions, subSessions = [], activeSession, sharedSessionName, externalRelayOrigin, accountUserId, job, onDone, onCancel }: CronFormProps) {
   const { t } = useTranslation();
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const isEdit = !!job;
   const existingAction = job ? parseAction(job.action) : null;
   const hasExistingP2pAction = existingAction?.type === 'p2p';
@@ -1806,8 +1835,10 @@ function CronForm({ serverId, projectName, sessions, subSessions = [], activeSes
       } else {
         await cronFetch(`/api/cron${sharedQuery}`, { method: 'POST', body: JSON.stringify(payload) }, externalRelayOrigin, accountUserId);
       }
+      if (!mountedRef.current) return;
       onDone();
     } catch (err: unknown) {
+      if (!mountedRef.current) return;
       const msg = err instanceof Error ? err.message : String(err);
       if (msg.includes('cron_interval_too_short')) {
         setError(t('cron.interval_too_short'));
@@ -1817,7 +1848,7 @@ function CronForm({ serverId, projectName, sessions, subSessions = [], activeSes
         setError(msg);
       }
     } finally {
-      setSaving(false);
+      if (mountedRef.current) setSaving(false);
     }
   };
 

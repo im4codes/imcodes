@@ -978,6 +978,15 @@ function AtSignIcon({ class: className }: { class?: string }) {
   );
 }
 
+export interface ChatQuickCollabHostContextValue {
+  serverId?: string;
+  sessionName?: string;
+  externalRelayOrigin?: string | null;
+  onOpenManager?: () => void;
+}
+
+export const ChatQuickCollabHostContext = createContext<ChatQuickCollabHostContextValue | null>(null);
+
 function ChatQuickCollabRefChip({
   serverId,
   sessionKey,
@@ -988,6 +997,7 @@ function ChatQuickCollabRefChip({
   labels,
 }: Omit<ChatQuickCollabRefActionOptions, 'key'>) {
   const { t } = useTranslation();
+  const host = useContext(ChatQuickCollabHostContext);
   const displayAlias = alias?.trim() || sessionKey;
   const isAllCapsule = isQuickCollabAllMarker(serverId, sessionKey);
   const rawMarker = raw ?? buildQuickCollabComposerReference(serverId, sessionKey, displayAlias);
@@ -1015,7 +1025,19 @@ function ChatQuickCollabRefChip({
         onClick={(e) => {
           e.stopPropagation();
           if (isAllCapsule) {
-            dispatchOpenQuickCollabManager();
+            if (host?.onOpenManager) {
+              host.onOpenManager();
+              return;
+            }
+            dispatchOpenQuickCollabManager(
+              host && (host.serverId || host.sessionName || host.externalRelayOrigin !== undefined)
+                ? {
+                    ...(host.serverId ? { serverId: host.serverId } : {}),
+                    ...(host.sessionName ? { sessionName: host.sessionName } : {}),
+                    ...(host.externalRelayOrigin !== undefined ? { externalRelayOrigin: host.externalRelayOrigin } : {}),
+                  }
+                : undefined,
+            );
             return;
           }
           if (canJump) {

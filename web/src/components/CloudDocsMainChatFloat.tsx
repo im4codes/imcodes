@@ -508,6 +508,10 @@ export function CloudDocsMainChatFloat({
   const resizable = Boolean(heightStorageKey);
   const [expanded, setExpanded] = useState(false);
   const [dismissedDocKey, setDismissedDocKey] = useState<string | null>(null);
+  const [quickCollabOpenNonce, setQuickCollabOpenNonce] = useState(0);
+  const handleOpenQuickCollabManager = useCallback(() => {
+    setQuickCollabOpenNonce((n) => n + 1);
+  }, []);
   const [extraQuotes, setExtraQuotes] = useState<string[]>([]);
   const [customHeight, setCustomHeight] = useState<number | null>(() => (
     readStoredMiniChatHeight(heightStorageKey, safeMinHeight, maxHeight)
@@ -1619,6 +1623,7 @@ export function CloudDocsMainChatFloat({
               ws={mainChat.connected ? mainChat.ws : null}
               serverId={mainChat.serverId}
               {...(mainChat.externalRelayOrigin !== undefined ? { externalRelayOrigin: mainChat.externalRelayOrigin } : {})}
+              onOpenQuickCollabManager={handleOpenQuickCollabManager}
               scopeFilesToSession={!!session.sharedState && session.sharedState.targetKind !== 'server'}
               readOnlyFiles={!!session.sharedState && session.sharedState.effectiveRole !== 'participant'}
               canManageFileShares={!isShareScopedState(session.sharedState)}
@@ -1668,6 +1673,8 @@ export function CloudDocsMainChatFloat({
               quickData={mainChat.quickData}
               detectedModel={mainChat.detectedModel}
               compact
+              keyboardActive={Boolean(expanded)}
+              quickCollabOpenNonce={quickCollabOpenNonce}
               hideWorkflowControls
               activeThinking={!!activeThinkingTs}
               activeTransportTurn={activeTimelineTurn}

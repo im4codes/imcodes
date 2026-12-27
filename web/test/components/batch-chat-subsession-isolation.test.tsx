@@ -8,6 +8,7 @@ import type { SessionInfo } from '../../src/types.js';
 import type { TimelineEvent, WsClient } from '../../src/ws-client.js';
 
 const cancelSessionViaHttpMock = vi.fn(async () => undefined);
+const sendSessionViaHttpMock = vi.fn(async () => undefined);
 const previewAttachmentMock = vi.fn(async () => undefined);
 const downloadAttachmentToCenterMock = vi.fn(async () => undefined);
 const apiFetchMock = vi.fn(async () => ({ jobs: [] }));
@@ -28,6 +29,7 @@ vi.mock('../../src/api.js', async (importOriginal) => {
   return {
     ...actual,
     cancelSessionViaHttp: (...args: unknown[]) => cancelSessionViaHttpMock(...(args as [])),
+    sendSessionViaHttp: (...args: unknown[]) => sendSessionViaHttpMock(...(args as [])),
     previewAttachment: (...args: unknown[]) => previewAttachmentMock(...(args as [])),
     downloadAttachmentToCenter: (...args: unknown[]) => downloadAttachmentToCenterMock(...(args as [])),
     apiFetch: (...args: unknown[]) => apiFetchMock(...(args as [])),
@@ -69,6 +71,8 @@ import { SessionControls } from '../../src/components/SessionControls.js';
 import { CronManager } from '../../src/pages/CronManager.js';
 import { SubSessionBar } from '../../src/components/SubSessionBar.js';
 import { dispatchOpenQuickCollabManager } from '../../src/hooks/useQuickCollabAgents.js';
+import { buildQuickCollabAllComposerReference } from '@shared/quick-collab-agents.js';
+import { useState } from 'preact/hooks';
 import { __resetTimelineCacheForTests } from '../../src/hooks/useTimeline.js';
 import { DAEMON_STATS_MSG } from '@shared/daemon-stats.js';
 import type { SubSession } from '../../src/hooks/useSubSessions.js';
@@ -518,5 +522,214 @@ describe('Batch 6 — SubSessionCard / ChatView / SessionControls / CronManager 
     });
 
     expect(container.textContent).not.toContain('99%');
+  });
+
+  it('REWORK P0-1: SubSessionCard rerenders on externalRelayOrigin-only change (same sub, serverId, ws=null)', async () => {
+    const sub = makeSub();
+    const onOpen = vi.fn();
+    const onDiff = vi.fn();
+    const onHistory = vi.fn();
+
+    const view = render(
+      <SubSessionCard
+        sub={sub}
+        ws={null}
+        connected={true}
+        isOpen={true}
+        isFocused={true}
+        onOpen={onOpen}
+        onDiff={onDiff}
+        onHistory={onHistory}
+        serverId="srv-1"
+        externalRelayOrigin={null}
+      />,
+    );
+
+    // Change ONLY externalRelayOrigin while keeping sub, ws=null, serverId identical
+    view.rerender(
+      <SubSessionCard
+        sub={sub}
+        ws={null}
+        connected={true}
+        isOpen={true}
+        isFocused={true}
+        onOpen={onOpen}
+        onDiff={onDiff}
+        onHistory={onHistory}
+        serverId="srv-1"
+        externalRelayOrigin="https://relay-c.example/"
+      />,
+    );
+
+    const stopBtn = view.container.querySelector('button[aria-label="session.stop"]') as HTMLButtonElement;
+    fireEvent.click(stopBtn);
+
+    await waitFor(() => expect(cancelSessionViaHttpMock).toHaveBeenCalledTimes(1));
+    expect(cancelSessionViaHttpMock).toHaveBeenCalledWith(
+      'srv-1',
+      expect.objectContaining({ sessionName: 'deck_sub_w1' }),
+      { externalRelayOrigin: 'https://relay-c.example' },
+    );
+  });
+
+  it('REWORK P0-2: SubSessionCard direct send with ws=null forwards externalRelayOrigin to HTTP fallback', async () => {
+    const { container } = render(
+      <SubSessionCard
+        sub={makeSub()}
+        ws={null}
+        connected={false}
+        isOpen={true}
+        isFocused={true}
+        onOpen={vi.fn()}
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+        serverId="srv-1"
+        externalRelayOrigin="https://relay-send.example/"
+      />,
+    );
+
+    const input = container.querySelector('.subcard-input') as HTMLInputElement;
+    expect(input).toBeTruthy();
+    input.value = 'hello ext relay';
+    fireEvent.keyDown(input, { key: 'Enter' });
+
+    await waitFor(() => expect(sendSessionViaHttpMock).toHaveBeenCalledTimes(1));
+    expect(sendSessionViaHttpMock).toHaveBeenCalledWith(
+      'srv-1',
+      expect.objectContaining({ sessionName: 'deck_sub_w1', text: 'hello ext relay' }),
+      { externalRelayOrigin: 'https://relay-send.example' },
+    );
+  });
+
+  it('REWORK P0-3: CronManager remounts cleanly on scope change so delayed PATCH/history from A cannot overwrite B', async () => {
+    let resolvePatchA: (() => void) | null = null;
+    const jobA = {
+      id: 'job-same',
+      server_id: 'srv-a',
+      name: 'Server A Job',
+      cron_expr: '0 * * * *',
+      project_name: 'proj',
+      target_role: 'brain',
+      action: JSON.stringify({ type: 'command', command: 'echo a' }),
+      status: 'active',
+      last_run_at: null,
+      next_run_at: null,
+      expires_at: null,
+      created_at: 1,
+    };
+    const jobB = {
+      ...jobA,
+      server_id: 'srv-b',
+      name: 'Server B Job',
+    };
+
+    apiFetchMock.mockImplementation((url: string, opts?: { method?: string }) => {
+      if (url.includes('/status') && opts?.method === 'PATCH') {
+        return new Promise<void>((resolve) => {
+          resolvePatchA = resolve;
+        });
+      }
+      if (url.includes('serverId=srv-a')) return Promise.resolve({ jobs: [jobA] });
+      if (url.includes('serverId=srv-b')) return Promise.resolve({ jobs: [jobB] });
+      return Promise.resolve({ jobs: [] });
+    });
+
+    const view = render(
+      <CronManager
+        serverId="srv-a"
+        projectName="proj"
+        sessions={[]}
+        onBack={vi.fn()}
+      />,
+    );
+    await waitFor(() => expect(view.container.textContent).toContain('Server A Job'));
+
+    const pauseBtn = view.container.querySelector('.cron-task-actions button') as HTMLButtonElement;
+    expect(pauseBtn).toBeTruthy();
+    fireEvent.click(pauseBtn);
+    await waitFor(() => expect(resolvePatchA).toBeTruthy());
+
+    // Switch to srv-b while srv-a's PATCH is still in flight
+    view.rerender(
+      <CronManager
+        serverId="srv-b"
+        projectName="proj"
+        sessions={[]}
+        onBack={vi.fn()}
+      />,
+    );
+    await waitFor(() => expect(view.container.textContent).toContain('Server B Job'));
+
+    const callsBeforeResolve = apiFetchMock.mock.calls.length;
+    await act(async () => {
+      resolvePatchA?.();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Resolving old PATCH from srv-a must NOT trigger a reload or clobber srv-b
+    expect(apiFetchMock.mock.calls.length).toBe(callsBeforeResolve);
+    expect(view.container.textContent).toContain('Server B Job');
+    expect(view.container.textContent).not.toContain('Server A Job');
+  });
+
+  it('REWORK P0-4: clicking a real @all capsule inside ChatView opens only the owning SessionControls', async () => {
+    const wsA = makeWs('srv-a', null, 'acct-a');
+    const wsB = makeWs('srv-b', null, 'acct-b');
+    const session = makeSession('deck_cd_brain');
+    const allMarker = buildQuickCollabAllComposerReference('all');
+    const events: TimelineEvent[] = [
+      {
+        eventId: 'ev-all-1',
+        sessionId: 'deck_cd_brain',
+        type: 'assistant.text',
+        ts: 1000,
+        epoch: 1,
+        seq: 1,
+        source: 'daemon',
+        confidence: 'high',
+        payload: { text: `Check ${allMarker}` },
+      },
+    ];
+
+    function Harness({ serverId, ws }: { serverId: string; ws: WsClient }) {
+      const [nonce, setNonce] = useState(0);
+      return (
+        <div data-testid={`owner-${serverId}`}>
+          <ChatView
+            events={events}
+            loading={false}
+            ws={ws}
+            serverId={serverId}
+            sessionId="deck_cd_brain"
+            onOpenQuickCollabManager={() => setNonce((n) => n + 1)}
+          />
+          <SessionControls
+            ws={ws}
+            activeSession={session}
+            quickData={makeQuickData()}
+            sessions={[session]}
+            subSessions={[]}
+            serverId={serverId}
+            quickCollabOpenNonce={nonce}
+          />
+        </div>
+      );
+    }
+
+    const { container } = render(
+      <div>
+        <Harness serverId="srv-a" ws={wsA as unknown as WsClient} />
+        <Harness serverId="srv-b" ws={wsB as unknown as WsClient} />
+      </div>,
+    );
+
+    const chipA = container.querySelector('[data-testid="owner-srv-a"] [data-testid="chat-quick-collab-all-chip"]') as HTMLButtonElement;
+    expect(chipA).toBeTruthy();
+    fireEvent.click(chipA);
+
+    await waitFor(() => {
+      expect(document.querySelectorAll('[data-testid="quick-collab-modal"]')).toHaveLength(1);
+    });
   });
 });

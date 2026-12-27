@@ -45,6 +45,7 @@ describe('SubSessionBar mobile footer status real Chromium layout & base/head he
 
     const baseBarSrc = tryReadGitFile(repoRoot, BASE_REF, 'web/src/components/SubSessionBar.tsx');
     const baseCardSrc = tryReadGitFile(repoRoot, BASE_REF, 'web/src/components/SubSessionCard.tsx');
+    const currentOpenSpecSrc = readFileSync(resolve(webDir, 'src/components/OpenSpecAutoDeliver.tsx'), 'utf8');
     const baseCss = tryReadGitFile(repoRoot, BASE_REF, 'web/src/styles.css');
 
     const harnessEntry = `
@@ -110,6 +111,11 @@ describe('SubSessionBar mobile footer status real Chromium layout & base/head he
               }));
               pluginBuild.onLoad({ filter: /SubSessionCard\.tsx$/ }, () => ({
                 contents: baseCardSrc,
+                loader: 'tsx',
+                resolveDir: resolve(webDir, 'src/components'),
+              }));
+              pluginBuild.onLoad({ filter: /OpenSpecAutoDeliver\.tsx$/ }, () => ({
+                contents: `${currentOpenSpecSrc}\nexport function OpenSpecAutoDeliverRunBar() { return null; }\n`,
                 loader: 'tsx',
                 resolveDir: resolve(webDir, 'src/components'),
               }));

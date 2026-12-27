@@ -318,6 +318,7 @@ export const QUICK_COLLAB_OPEN_MANAGER_EVENT = 'imcodes:open-quick-collab-manage
 export interface QuickCollabOpenManagerDetail {
   serverId?: string;
   sessionName?: string;
+  externalRelayOrigin?: string | null;
 }
 
 export function dispatchOpenQuickCollabManager(detail?: QuickCollabOpenManagerDetail): void {

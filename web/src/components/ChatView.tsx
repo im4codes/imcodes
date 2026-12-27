@@ -195,6 +195,7 @@ import {
   renderQuickCollabRefAction,
   splitTextWithCloudDocsAndUrls,
   ChatDeliverableBookmarkContext,
+  ChatQuickCollabHostContext,
   type ChatDeliverableBookmarkTarget,
   type ChatPathDownloadHandler,
   type ChatRemoteDesktopActionLabels,
@@ -380,6 +381,8 @@ interface Props {
   serverId?: string;
   /** Explicit external relay origin (null = primary relay) independent of WS connected state. */
   externalRelayOrigin?: string | null;
+  /** Optional owning-pane callback invoked when clicking an `@all` quick-collab capsule. */
+  onOpenQuickCollabManager?: () => void;
   /** Opens loopback HTTP links in the shared local-web-preview window. */
   onOpenLocalWebPreview?: ChatLocalWebPreviewOpenHandler;
   /** Shared viewers may browse/preview/download but cannot mutate files. */
@@ -4142,7 +4145,7 @@ interface DockedPendingAskEntry {
   toolUseIdOverride?: string;
 }
 
-function ChatViewImpl({ events: eventsProp, loading, refreshing = false, historyStatus, loadingOlder, hasOlderHistory = true, historyGap, onLoadOlder, sessionState, sessionId, incognito, sessions, onScrollBottomFn, preview, visible = true, preserveScrollOnReveal = false, onPreviewFile, onRevealDirectory, onCloudDocClick, onRemoteDesktopClick, onCollabJump, ws, onInsertPath, workdir, onViewRepo, serverId, externalRelayOrigin: externalRelayOriginProp, onOpenLocalWebPreview, readOnlyFiles = false, scopeFilesToSession = false, canManageFileShares = true, scopeTaskPairs = false, taskPairPanelVisitKey, onQuote, onResendFailed, onForceSync, onLoadMessageContext, loadedTimelineRanges, messagePinsEnabled = false, deliverablesEnabled: deliverablesEnabledProp, hideFilePanel = false, hideTaskPairPanel = false, pendingCollapseOverlay, onPendingCollapseConsumed, onAskAnswer, agentType }: Props) {
+function ChatViewImpl({ events: eventsProp, loading, refreshing = false, historyStatus, loadingOlder, hasOlderHistory = true, historyGap, onLoadOlder, sessionState, sessionId, incognito, sessions, onScrollBottomFn, preview, visible = true, preserveScrollOnReveal = false, onPreviewFile, onRevealDirectory, onCloudDocClick, onRemoteDesktopClick, onCollabJump, ws, onInsertPath, workdir, onViewRepo, serverId, externalRelayOrigin: externalRelayOriginProp, onOpenQuickCollabManager, onOpenLocalWebPreview, readOnlyFiles = false, scopeFilesToSession = false, canManageFileShares = true, scopeTaskPairs = false, taskPairPanelVisitKey, onQuote, onResendFailed, onForceSync, onLoadMessageContext, loadedTimelineRanges, messagePinsEnabled = false, deliverablesEnabled: deliverablesEnabledProp, hideFilePanel = false, hideTaskPairPanel = false, pendingCollapseOverlay, onPendingCollapseConsumed, onAskAnswer, agentType }: Props) {
   const normalizedPropRelayOrigin = externalRelayOriginProp !== undefined
     ? (externalRelayOriginProp ? normalizeRelayOrigin(externalRelayOriginProp) : null)
     : undefined;
@@ -5257,7 +5260,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       if (err instanceof Error && alreadyMapped.has(err)) throw err;
       throw new Error(mapDownloadError(err));
     }
-  }, [fileScopeSessionName, mapDownloadError, requestPathDownloadId, serverId, sessionId, t, ws]);
+  }, [fileScopeSessionName, mapDownloadError, requestPathDownloadId, resolvedExternalRelayOrigin, serverId, sessionId, t, ws]);
 
   const pathClickHandler = ws && !preview ? handlePathClick : undefined;
   const cloudDocClickHandler = onCloudDocClick;
@@ -8947,7 +8950,14 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   const contextMenuPinText = contextMenuPinEvent
     ? (messagePinSourceText(contextMenuPinEvent, viewItems) ?? '')
     : '';
+  const quickCollabHostContext = useMemo(() => ({
+    serverId,
+    sessionName: sessionId ?? undefined,
+    externalRelayOrigin: resolvedExternalRelayOrigin,
+    onOpenManager: onOpenQuickCollabManager,
+  }), [onOpenQuickCollabManager, resolvedExternalRelayOrigin, serverId, sessionId]);
   return (
+    <ChatQuickCollabHostContext.Provider value={quickCollabHostContext}>
     <div class={`chat-view-wrap${hasRightPanel ? ' chat-split' : ''}`}>
       {(canShowAgentsControl || onForceSync || canShowFilePanel) && (
         <div ref={chatTopActionsRef} class="chat-top-actions">
@@ -9992,6 +10002,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         </div>
       )}
     </div>
+    </ChatQuickCollabHostContext.Provider>
   );
 }
 

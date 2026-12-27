@@ -273,6 +273,10 @@ export function SessionPane({
   const sessionName = session.name;
   const hasChatTimeline = session.agentType !== 'shell' && session.agentType !== 'script';
   const [composerText, setComposerText] = useState('');
+  const [quickCollabOpenNonce, setQuickCollabOpenNonce] = useState(0);
+  const handleOpenQuickCollabManager = useCallback(() => {
+    setQuickCollabOpenNonce((n) => n + 1);
+  }, []);
   const executionRouting = useExecutionRouting(serverId ?? null);
   const {
     state: executionCloneLaunchState,
@@ -654,6 +658,7 @@ export function SessionPane({
           ws={connected ? ws : null}
           serverId={serverId}
           {...(externalRelayOrigin !== undefined ? { externalRelayOrigin } : {})}
+          onOpenQuickCollabManager={handleOpenQuickCollabManager}
           scopeFilesToSession={!!session.sharedState && session.sharedState.targetKind !== 'server'}
           readOnlyFiles={!!session.sharedState && session.sharedState.effectiveRole !== 'participant'}
           canManageFileShares={effectiveCanManageFileShares}
@@ -714,6 +719,7 @@ export function SessionPane({
           ws={ws}
           connected={connected}
           {...(externalRelayOrigin !== undefined ? { externalRelayOrigin } : {})}
+          quickCollabOpenNonce={quickCollabOpenNonce}
           activeSession={controlsSession}
           inputRef={inputRef}
           onAfterAction={onAfterAction}
