@@ -149,7 +149,7 @@ curl -fsSL https://im.codes/install.sh | bash
 
 ## Inicio rápido
 
-> **Se recomienda encarecidamente el autoalojamiento.** La instancia compartida `app.im.codes` es solo para pruebas: sin garantías de disponibilidad, puede tener límites de tasa o ser atacada. Para uso real, despliégalo en tu propia infraestructura.
+> Puedes usar `app.im.codes` directamente o autoalojar IM.codes en tu propio servidor cuando quieras.
 
 1. **Equipos de escritorio (macOS / Windows / Linux):** descarga e inicia sesión en la **Desktop App**; vincula tu máquina automáticamente sin comandos de terminal.
 2. **Servidores Linux sin GUI:** instala la CLI y ejecuta:

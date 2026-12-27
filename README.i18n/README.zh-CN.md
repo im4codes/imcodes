@@ -149,7 +149,7 @@ curl -fsSL https://im.codes/install.sh | bash
 
 ## 快速开始
 
-> **强烈建议自托管。** 共享实例 `app.im.codes`（国内测试中继：[app.imcodes.cn](https://app.imcodes.cn)）仅用于测试——没有在线率保证，可能会限流，也可能成为攻击目标。这是一个个人项目，不提供商业支持。除评估体验外，请部署到你自己的基础设施上。
+> 你可以直接使用 `app.im.codes`（国内节点：[app.imcodes.cn](https://app.imcodes.cn)），也可以随时自行托管部署到自己的服务器上。
 
 1. **日常办公/开发电脑（macOS / Windows / Linux）：** 直接下载安装 **桌面 App** 并登录，自动完成本机工作节点绑定，无需手敲命令。
 2. **纯无头 Linux / 远端服务器：** 安装 CLI 后执行：
