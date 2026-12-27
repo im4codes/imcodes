@@ -231,28 +231,62 @@ fn build_blocked_snapshot_screenshot_args(args: &Map<String, Value>) -> Map<Stri
     shot_args
 }
 
+enum BlockedSnapshotOutcome {
+    Captured(ComputerUseResultPayload),
+    Revoked,
+    Unavailable,
+}
+
+fn is_cancel_revoked(rx: &watch::Receiver<u64>, initial_cancel_ver: u64) -> bool {
+    *rx.borrow() != initial_cancel_ver || rx.has_changed().unwrap_or(false)
+}
+
+async fn wait_cancel_revoked(rx: &mut watch::Receiver<u64>, initial_cancel_ver: u64) {
+    if is_cancel_revoked(rx, initial_cancel_ver) {
+        return;
+    }
+    loop {
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+        if is_cancel_revoked(rx, initial_cancel_ver) {
+            return;
+        }
+    }
+}
+
 async fn capture_blocked_snapshot_screenshot(
     mgr: Option<&ComputerUseManager>,
     client: Option<&mut OcuMcpClient>,
     args: &Map<String, Value>,
     deadline: Instant,
     cancel_rx: &mut watch::Receiver<u64>,
-) -> Option<ComputerUseResultPayload> {
+    initial_cancel_ver: u64,
+) -> BlockedSnapshotOutcome {
+    if is_cancel_revoked(cancel_rx, initial_cancel_ver) {
+        return BlockedSnapshotOutcome::Revoked;
+    }
     let safe_shot_args = build_blocked_snapshot_screenshot_args(args);
     if let Some(m) = mgr {
         if let Some(shot_payload) = m
             .try_fast_screenshot(&safe_shot_args, deadline, cancel_rx)
             .await
         {
+            if shot_payload.error.as_deref() == Some("authority_revoked")
+                || is_cancel_revoked(cancel_rx, initial_cancel_ver)
+            {
+                return BlockedSnapshotOutcome::Revoked;
+            }
             if shot_payload.ok {
-                return Some(shot_payload);
+                return BlockedSnapshotOutcome::Captured(shot_payload);
             }
         }
     }
+    if is_cancel_revoked(cancel_rx, initial_cancel_ver) {
+        return BlockedSnapshotOutcome::Revoked;
+    }
     if let Some(c) = client {
-        if remaining_until(deadline) > Duration::from_millis(100)
-            && !cancel_rx.has_changed().unwrap_or(false)
-        {
+        if remaining_until(deadline) > Duration::from_millis(100) {
             let forwarded = forwarded_ocu_args("screenshot", &safe_shot_args);
             let res = tokio::select! {
                 r = c.request(
@@ -260,8 +294,13 @@ async fn capture_blocked_snapshot_screenshot(
                     json!({ "name": "screenshot", "arguments": forwarded }),
                     deadline,
                 ) => r,
-                _ = wait_cancel_changed(cancel_rx) => Err("authority_revoked".to_string()),
+                _ = wait_cancel_revoked(cancel_rx, initial_cancel_ver) => {
+                    return BlockedSnapshotOutcome::Revoked;
+                }
             };
+            if is_cancel_revoked(cancel_rx, initial_cancel_ver) {
+                return BlockedSnapshotOutcome::Revoked;
+            }
             if let Ok(raw) = res {
                 let mut norm_args = safe_shot_args.clone();
                 norm_args.insert("includeImage".to_string(), json!(true));
@@ -274,12 +313,15 @@ async fn capture_blocked_snapshot_screenshot(
                         cancel_rx,
                     )
                     .await;
-                    return Some(shot_payload);
+                    if is_cancel_revoked(cancel_rx, initial_cancel_ver) {
+                        return BlockedSnapshotOutcome::Revoked;
+                    }
+                    return BlockedSnapshotOutcome::Captured(shot_payload);
                 }
             }
         }
     }
-    None
+    BlockedSnapshotOutcome::Unavailable
 }
 
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
@@ -4844,6 +4886,7 @@ impl ComputerUseManager {
         deadline: Instant,
         mut cancel_rx: watch::Receiver<u64>,
     ) -> ComputerUseResultPayload {
+        let initial_cancel_ver = *cancel_rx.borrow();
         if tool == "drag" {
             if let Some(dur) = args.get("duration_ms") {
                 if !cfg!(windows) {
@@ -5168,7 +5211,9 @@ impl ComputerUseManager {
                     &mut cancel_rx,
                 )
                 .await;
-            if matches!(&initial_preflight, Err((e, _)) if e == "authority_revoked") {
+            if matches!(&initial_preflight, Err((e, _)) if e == "authority_revoked")
+                || is_cancel_revoked(&cancel_rx, initial_cancel_ver)
+            {
                 return payload;
             }
             let skip_trailing_note = match &initial_preflight {
@@ -5184,17 +5229,25 @@ impl ComputerUseManager {
             };
             if let Some(note) = skip_trailing_note {
                 if return_state_after == "snapshot" {
-                    let mut shot_payload = capture_blocked_snapshot_screenshot(
+                    let mut shot_payload = match capture_blocked_snapshot_screenshot(
                         Some(self),
                         None,
                         args,
                         deadline,
                         &mut cancel_rx,
+                        initial_cancel_ver,
                     )
-                    .await;
+                    .await
+                    {
+                        BlockedSnapshotOutcome::Captured(shot) => Some(shot),
+                        BlockedSnapshotOutcome::Revoked => {
+                            return payload;
+                        }
+                        BlockedSnapshotOutcome::Unavailable => None,
+                    };
                     if shot_payload.is_none()
                         && remaining_until(deadline) > Duration::from_millis(100)
-                        && !cancel_rx.has_changed().unwrap_or(false)
+                        && !is_cancel_revoked(&cancel_rx, initial_cancel_ver)
                     {
                         if let Ok(mut guard) = self
                             .prepare_ocu_client_guard(
@@ -5209,21 +5262,37 @@ impl ComputerUseManager {
                             .await
                         {
                             if let Some(client) = guard.as_mut() {
-                                shot_payload = capture_blocked_snapshot_screenshot(
+                                match capture_blocked_snapshot_screenshot(
                                     None,
                                     Some(client),
                                     args,
                                     deadline,
                                     &mut cancel_rx,
+                                    initial_cancel_ver,
                                 )
-                                .await;
+                                .await
+                                {
+                                    BlockedSnapshotOutcome::Captured(shot) => {
+                                        shot_payload = Some(shot);
+                                    }
+                                    BlockedSnapshotOutcome::Revoked => {
+                                        return payload;
+                                    }
+                                    BlockedSnapshotOutcome::Unavailable => {}
+                                }
                             }
                         }
+                    }
+                    if is_cancel_revoked(&cancel_rx, initial_cancel_ver) {
+                        return payload;
                     }
                     if let Some(shot) = shot_payload {
                         payload.content.extend(shot.content);
                         payload.truncated |= shot.truncated;
                     }
+                }
+                if is_cancel_revoked(&cancel_rx, initial_cancel_ver) {
+                    return payload;
                 }
                 payload.content.push(json!({
                     "type": "text",
@@ -5236,7 +5305,7 @@ impl ComputerUseManager {
             let mut handled_fast_trailing = false;
             if return_state_after != "snapshot"
                 && remaining_until(deadline) > Duration::from_millis(100)
-                && !cancel_rx.has_changed().unwrap_or(false)
+                && !is_cancel_revoked(&cancel_rx, initial_cancel_ver)
             {
                 let mut trail_args = args.clone();
                 if let Ok(UiTreePreflightOutcome::Allowed { canonical_app }) = &initial_preflight {
@@ -5257,6 +5326,9 @@ impl ComputerUseManager {
                         payload.content.extend(state_payload.content);
                         payload.truncated |= state_payload.truncated;
                         handled_fast_trailing = true;
+                    }
+                    Err((err, _)) if err == "authority_revoked" => {
+                        return payload;
                     }
                     Err((err, false)) if is_ui_tree_app_blocked_error(&err) => {
                         payload.content.push(json!({
@@ -5279,10 +5351,13 @@ impl ComputerUseManager {
                     }
                     _ => {}
                 }
+                if is_cancel_revoked(&cancel_rx, initial_cancel_ver) {
+                    return payload;
+                }
             }
             if !handled_fast_trailing
                 && remaining_until(deadline) > Duration::from_millis(100)
-                && !cancel_rx.has_changed().unwrap_or(false)
+                && !is_cancel_revoked(&cancel_rx, initial_cancel_ver)
             {
                 if let Ok(mut guard) = self
                     .prepare_ocu_client_guard(
@@ -5296,6 +5371,9 @@ impl ComputerUseManager {
                     )
                     .await
                 {
+                    if is_cancel_revoked(&cancel_rx, initial_cancel_ver) {
+                        return payload;
+                    }
                     if let Some(client) = guard.as_mut() {
                         // Re-verify AFTER cold helper startup so focus changes during initialize
                         // cannot redirect an omitted-app trailing tree scan onto a blocked app.
@@ -5328,23 +5406,35 @@ impl ComputerUseManager {
                             }
                             Err((e, _)) => Err(ui_tree_target_unverified_skip_note(&e)),
                         };
+                        if is_cancel_revoked(&cancel_rx, initial_cancel_ver) {
+                            return payload;
+                        }
                         match trailing_target {
                             Err(note) => {
                                 if return_state_after == "snapshot" {
-                                    if let Some(shot) = capture_blocked_snapshot_screenshot(
+                                    match capture_blocked_snapshot_screenshot(
                                         Some(self),
                                         Some(client),
                                         args,
                                         deadline,
                                         &mut cancel_rx,
+                                        initial_cancel_ver,
                                     )
                                     .await
                                     {
-                                        payload.content.extend(shot.content);
-                                        payload.truncated |= shot.truncated;
+                                        BlockedSnapshotOutcome::Captured(shot) => {
+                                            payload.content.extend(shot.content);
+                                            payload.truncated |= shot.truncated;
+                                        }
+                                        BlockedSnapshotOutcome::Revoked => {
+                                            return payload;
+                                        }
+                                        BlockedSnapshotOutcome::Unavailable => {}
                                     }
                                 }
-                                payload.content.push(json!({ "type": "text", "text": note }));
+                                if !is_cancel_revoked(&cancel_rx, initial_cancel_ver) {
+                                    payload.content.push(json!({ "type": "text", "text": note }));
+                                }
                             }
                             Ok(canonical_opt) => {
                                 let preferred_app = canonical_opt
@@ -5357,7 +5447,7 @@ impl ComputerUseManager {
                                         args,
                                         deadline,
                                     ) => Ok(res),
-                                    _ = wait_cancel_changed(&mut cancel_rx) => Err(()),
+                                    _ = wait_cancel_revoked(&mut cancel_rx, initial_cancel_ver) => Err(()),
                                 };
                                 match outcome {
                                     Ok(Ok(state_raw)) => {
@@ -5472,17 +5562,28 @@ impl ComputerUseManager {
         let mut refreshed_ocu_raw: Option<Value> = None;
         let mut blocked_trailing_note: Option<String> = None;
         let mut trailing_revoked = false;
+        let mut trailing_request_cancelled = false;
         let mut check_cancel_rx = cancel_rx.clone();
-        let outcome = tokio::select! {
-            res = async {
-                let mut res = client
-                    .request(
-                        "tools/call",
-                        json!({ "name": helper_tool, "arguments": forwarded }),
-                        deadline,
-                    )
-                    .await?;
-                if is_action_tool(tool) && is_no_app_state_error(&res) {
+        // Race ONLY the primary tool call against authority revocation so a revocation
+        // arriving after a completed action cannot discard the action receipt.
+        let primary_outcome = tokio::select! {
+            r = client.request(
+                "tools/call",
+                json!({ "name": helper_tool, "arguments": forwarded }),
+                deadline,
+            ) => r,
+            _ = wait_cancel_revoked(&mut cancel_rx, initial_cancel_ver) => {
+                Err("authority_revoked".to_string())
+            }
+        };
+        let outcome: Result<(Value, Option<Value>), String> = match primary_outcome {
+            Err(e) => Err(e),
+            Ok(mut res) => {
+                if is_cancel_revoked(&cancel_rx, initial_cancel_ver) {
+                    trailing_revoked = true;
+                }
+                let mut retry_err: Option<String> = None;
+                if !trailing_revoked && is_action_tool(tool) && is_no_app_state_error(&res) {
                     if let Some(app_name) = optional_nonempty_str(&effective_args, "app") {
                         let retry_target = match self
                             .preflight_ui_tree_target(
@@ -5504,9 +5605,12 @@ impl ComputerUseManager {
                             // Blocked, unverified, or post-action probe timeout: skip retry without dropping res.
                             _ => None,
                         };
-                        if let Some(target_app) = retry_target {
-                            let ref_res = client
-                                .request(
+                        if is_cancel_revoked(&cancel_rx, initial_cancel_ver) {
+                            trailing_revoked = true;
+                        }
+                        if let (false, Some(target_app)) = (trailing_revoked, retry_target) {
+                            let ref_res = tokio::select! {
+                                r = client.request(
                                     "tools/call",
                                     json!({
                                         "name": "get_app_state",
@@ -5518,33 +5622,60 @@ impl ComputerUseManager {
                                         }
                                     }),
                                     deadline,
-                                )
-                                .await;
-                            if let Ok(v) = ref_res {
+                                ) => Some(r),
+                                _ = wait_cancel_revoked(&mut check_cancel_rx, initial_cancel_ver) => {
+                                    trailing_revoked = true;
+                                    trailing_request_cancelled = true;
+                                    None
+                                }
+                            };
+                            if let Some(Ok(v)) = ref_res {
                                 if v.get("isError").and_then(|b| b.as_bool()) != Some(true) {
                                     refreshed_ocu_app = Some(target_app);
                                     refreshed_ocu_raw = Some(v);
                                 }
                             }
-                            res = client
-                                .request(
-                                    "tools/call",
-                                    json!({ "name": helper_tool, "arguments": forwarded_ocu_args(tool, &effective_args) }),
-                                    deadline,
-                                )
-                                .await?;
+                            if !trailing_revoked && !is_cancel_revoked(&cancel_rx, initial_cancel_ver) {
+                                let retried = tokio::select! {
+                                    r = client.request(
+                                        "tools/call",
+                                        json!({ "name": helper_tool, "arguments": forwarded_ocu_args(tool, &effective_args) }),
+                                        deadline,
+                                    ) => r,
+                                    _ = wait_cancel_revoked(&mut check_cancel_rx, initial_cancel_ver) => {
+                                        trailing_revoked = true;
+                                        trailing_request_cancelled = true;
+                                        Err("authority_revoked".to_string())
+                                    }
+                                };
+                                match retried {
+                                    Ok(v) => {
+                                        res = v;
+                                        if is_cancel_revoked(&cancel_rx, initial_cancel_ver) {
+                                            trailing_revoked = true;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        retry_err = Some(e);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
-                let mut follow_up_state: Option<Value> = None;
-                let action_ok = res.get("isError").and_then(|v| v.as_bool()) != Some(true);
-                if action_ok
-                    && !trailing_revoked
-                    && is_action_tool(tool)
-                    && return_state_after != "none"
-                    && !ocu_response_has_useful_state(&res, return_state_after == "snapshot")
-                    && remaining_until(deadline) > Duration::from_millis(100)
-                {
+                if let Some(e) = retry_err {
+                    Err(e)
+                } else {
+                    let mut follow_up_state: Option<Value> = None;
+                    let action_ok = res.get("isError").and_then(|v| v.as_bool()) != Some(true);
+                    if action_ok
+                        && !trailing_revoked
+                        && !is_cancel_revoked(&cancel_rx, initial_cancel_ver)
+                        && is_action_tool(tool)
+                        && return_state_after != "none"
+                        && !ocu_response_has_useful_state(&res, return_state_after == "snapshot")
+                        && remaining_until(deadline) > Duration::from_millis(100)
+                    {
                         let post_check = match self
                             .preflight_ui_tree_target(
                                 optional_nonempty_str(&effective_args, "app"),
@@ -5576,38 +5707,58 @@ impl ComputerUseManager {
                             }
                             Err((e, _)) => Err(ui_tree_target_unverified_skip_note(&e)),
                         };
-                        match post_check {
-                            Err(note) => {
-                                if !trailing_revoked && !note.is_empty() {
-                                    blocked_trailing_note = Some(note);
+                        if is_cancel_revoked(&cancel_rx, initial_cancel_ver) {
+                            trailing_revoked = true;
+                        }
+                        if !trailing_revoked {
+                            match post_check {
+                                Err(note) => {
+                                    if !note.is_empty() {
+                                        blocked_trailing_note = Some(note);
+                                    }
                                 }
-                            }
-                        Ok(canonical_opt) => {
-                            let trailing_app = canonical_opt
-                                .as_deref()
-                                .or_else(|| optional_nonempty_str(&effective_args, "app"));
-                            if let Ok(state_res) = fetch_trailing_app_state(
-                                client,
-                                trailing_app,
-                                &effective_args,
-                                deadline,
-                            )
-                            .await
-                            {
-                                if state_res.get("isError").and_then(|b| b.as_bool()) != Some(true)
-                                {
-                                    refreshed_ocu_app = trailing_app.map(str::to_string);
-                                    refreshed_ocu_raw = Some(state_res.clone());
+                                Ok(canonical_opt) => {
+                                    let trailing_app = canonical_opt
+                                        .as_deref()
+                                        .or_else(|| optional_nonempty_str(&effective_args, "app"));
+                                    let state_res = tokio::select! {
+                                        r = fetch_trailing_app_state(
+                                            client,
+                                            trailing_app,
+                                            &effective_args,
+                                            deadline,
+                                        ) => Some(r),
+                                        _ = wait_cancel_revoked(&mut check_cancel_rx, initial_cancel_ver) => {
+                                            trailing_revoked = true;
+                                            trailing_request_cancelled = true;
+                                            None
+                                        }
+                                    };
+                                    if let Some(Ok(state_res)) = state_res {
+                                        if !is_cancel_revoked(&cancel_rx, initial_cancel_ver) {
+                                            if state_res.get("isError").and_then(|b| b.as_bool()) != Some(true)
+                                            {
+                                                refreshed_ocu_app = trailing_app.map(str::to_string);
+                                                refreshed_ocu_raw = Some(state_res.clone());
+                                            }
+                                            follow_up_state = Some(state_res);
+                                        } else {
+                                            trailing_revoked = true;
+                                        }
+                                    }
                                 }
-                                follow_up_state = Some(state_res);
                             }
                         }
                     }
+                    Ok((res, follow_up_state))
                 }
-                Ok::<(Value, Option<Value>), String>((res, follow_up_state))
-            } => res,
-            _ = wait_cancel_changed(&mut cancel_rx) => Err("authority_revoked".to_string()),
+            }
         };
+        if trailing_request_cancelled {
+            if let Some(mut broken) = guard.take() {
+                broken.close_with_reason("client_broken").await;
+            }
+        }
 
         if helper_tool == "get_app_state" {
             if let Ok((ref raw, _)) = outcome {
@@ -5644,22 +5795,34 @@ impl ComputerUseManager {
             Ok((raw, None)) => {
                 let mut payload = normalize_ocu_result(tool, args, &raw);
                 if let Some(note) = blocked_trailing_note {
-                    if payload.ok && return_state_after == "snapshot" && !cancel_rx.has_changed().unwrap_or(false) {
-                        if let Some(shot_payload) = capture_blocked_snapshot_screenshot(
-                            Some(self),
-                            guard.as_mut(),
-                            args,
-                            deadline,
-                            &mut cancel_rx,
-                        )
-                        .await
-                        {
-                            payload.content.extend(shot_payload.content);
-                            payload.truncated |= shot_payload.truncated;
+                    if payload.ok
+                        && !trailing_revoked
+                        && !is_cancel_revoked(&cancel_rx, initial_cancel_ver)
+                    {
+                        if return_state_after == "snapshot" {
+                            match capture_blocked_snapshot_screenshot(
+                                Some(self),
+                                guard.as_mut(),
+                                args,
+                                deadline,
+                                &mut cancel_rx,
+                                initial_cancel_ver,
+                            )
+                            .await
+                            {
+                                BlockedSnapshotOutcome::Captured(shot_payload) => {
+                                    payload.content.extend(shot_payload.content);
+                                    payload.truncated |= shot_payload.truncated;
+                                }
+                                BlockedSnapshotOutcome::Revoked => {
+                                    trailing_revoked = true;
+                                }
+                                BlockedSnapshotOutcome::Unavailable => {}
+                            }
                         }
-                    }
-                    if payload.ok {
-                        payload.content.push(json!({ "type": "text", "text": note }));
+                        if !trailing_revoked && !is_cancel_revoked(&cancel_rx, initial_cancel_ver) {
+                            payload.content.push(json!({ "type": "text", "text": note }));
+                        }
                     }
                 }
                 if helper_tool == "get_app_state" && !payload.ok {
@@ -5690,7 +5853,7 @@ impl ComputerUseManager {
                 if helper_tool == "get_app_state"
                     && !timed_out
                     && e != "authority_revoked"
-                    && !cancel_rx.has_changed().unwrap_or(false)
+                    && !is_cancel_revoked(&cancel_rx, initial_cancel_ver)
                     && !remaining_until(deadline).is_zero()
                 {
                     if let Some(recovered) = self
@@ -29237,6 +29400,7 @@ async fn run_ocu_action_batch_with_user(
     deadline: Instant,
     cancel_rx: &mut watch::Receiver<u64>,
 ) -> Result<(ComputerUseResultPayload, bool), String> {
+    let initial_cancel_ver = *cancel_rx.borrow();
     let Some(steps) = args.get("steps").and_then(|v| v.as_array()) else {
         return Ok((ComputerUseResultPayload::failure("invalid_steps", false), false));
     };
@@ -30021,29 +30185,46 @@ async fn run_ocu_action_batch_with_user(
                     }
                 };
                 if let Err(skip_note) = post_preflight {
-                    if return_state_after == "snapshot" && !cancelled {
-                        if let Some(shot_payload) = capture_blocked_snapshot_screenshot(
+                    if return_state_after == "snapshot"
+                        && !cancelled
+                        && !is_cancel_revoked(cancel_rx, initial_cancel_ver)
+                    {
+                        match capture_blocked_snapshot_screenshot(
                             native_ctx.map(|(m, _)| m),
                             Some(client),
                             args,
                             deadline,
                             cancel_rx,
+                            initial_cancel_ver,
                         )
                         .await
                         {
-                            state_truncated |= shot_payload.truncated;
-                            extra_content.extend(shot_payload.content);
+                            BlockedSnapshotOutcome::Captured(shot_payload) => {
+                                state_truncated |= shot_payload.truncated;
+                                extra_content.extend(shot_payload.content);
+                            }
+                            BlockedSnapshotOutcome::Revoked => {
+                                cancelled = true;
+                                client_broken = true;
+                                if !stopped_early {
+                                    stop_reason = Some("authority_revoked".to_string());
+                                }
+                            }
+                            BlockedSnapshotOutcome::Unavailable => {}
                         }
                     }
-                    extra_content.push(json!({
-                        "type": "text",
-                        "text": skip_note,
-                    }));
+                    if !cancelled && !is_cancel_revoked(cancel_rx, initial_cancel_ver) {
+                        extra_content.push(json!({
+                            "type": "text",
+                            "text": skip_note,
+                        }));
+                    }
                 } else {
                 let pinned_post_app = post_preflight.ok().flatten();
                 let mut handled_fast_post_state = false;
                 if return_state_after != "snapshot"
                     && !cancelled
+                    && !is_cancel_revoked(cancel_rx, initial_cancel_ver)
                     && !client_broken
                     && remaining_until(deadline) > Duration::from_millis(100)
                 {
@@ -30075,6 +30256,14 @@ async fn run_ocu_action_batch_with_user(
                                 extra_content = state_payload.content;
                                 handled_fast_post_state = true;
                             }
+                            Err((err, _)) if err == "authority_revoked" => {
+                                cancelled = true;
+                                client_broken = true;
+                                if !stopped_early {
+                                    stop_reason = Some("authority_revoked".to_string());
+                                }
+                                handled_fast_post_state = true;
+                            }
                             Err((err, false)) if is_ui_tree_app_blocked_error(&err) => {
                                 extra_content.push(json!({
                                     "type": "text",
@@ -30096,17 +30285,26 @@ async fn run_ocu_action_batch_with_user(
                             }
                             _ => {}
                         }
+                        if is_cancel_revoked(cancel_rx, initial_cancel_ver) && !cancelled {
+                            cancelled = true;
+                            client_broken = true;
+                            if !stopped_early {
+                                stop_reason = Some("authority_revoked".to_string());
+                            }
+                            handled_fast_post_state = true;
+                        }
                     }
                 }
                 if !handled_fast_post_state
                     && !cancelled
+                    && !is_cancel_revoked(cancel_rx, initial_cancel_ver)
                     && !client_broken
                     && remaining_until(deadline) > Duration::from_millis(100)
                 {
                     let target_app = pinned_post_app.as_deref().or(post_target_app.as_deref());
                     let state_res = tokio::select! {
                         res = fetch_trailing_app_state(client, target_app, args, deadline) => Ok(res),
-                        _ = wait_cancel_changed(cancel_rx) => Err(()),
+                        _ = wait_cancel_revoked(cancel_rx, initial_cancel_ver) => Err(()),
                     };
                     match state_res {
                         Ok(Ok(raw_state)) => {
@@ -30146,7 +30344,7 @@ async fn run_ocu_action_batch_with_user(
                         norm_args.insert("includeState".to_string(), json!(true));
                         let mut state_payload = normalize_ocu_result("get_app_state", &norm_args, &raw_state);
                         compress_desktop_images_if_needed(&mut state_payload, &norm_args, deadline, cancel_rx).await;
-                        if cancel_rx.has_changed().unwrap_or(false) {
+                        if is_cancel_revoked(cancel_rx, initial_cancel_ver) {
                             cancelled = true;
                             if !stopped_early {
                                 stop_reason = Some("authority_revoked".to_string());
@@ -30180,7 +30378,7 @@ async fn run_ocu_action_batch_with_user(
                         )
                         .await;
                     if snap_payload.error.as_deref() == Some("authority_revoked")
-                        || cancel_rx.has_changed().unwrap_or(false)
+                        || is_cancel_revoked(cancel_rx, initial_cancel_ver)
                     {
                         cancelled = true;
                         client_broken = true;
@@ -50606,6 +50804,282 @@ SCREEN=0
                 .await;
             assert!(res_click.ok, "completed click must preserve ok=true when trailing preflight is revoked: {:?}", res_click.error);
             assert_eq!(ocu_calls.lock().unwrap().as_slice(), &["click".to_string()]);
+        }
+    }
+
+    #[tokio::test]
+    async fn ui_tree_blocklist_round5_real_watch_revocation() {
+        let _env_guard = TEST_OCU_ENV_LOCK.lock().await;
+        let mgr = Arc::new(ComputerUseManager::new());
+        let (_atx, arx) = watch::channel(true);
+
+        // 1. Real watch update consumed by changed()/wait_cancel_revoked stays revoked via version check,
+        //    and capture_blocked_snapshot_screenshot never falls back to MCP screenshot on authority_revoked.
+        {
+            let (tx, mut rx) = watch::channel(0u64);
+            let initial_ver = *rx.borrow();
+            let ocu_calls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let oc = Arc::clone(&ocu_calls);
+            let _ocu_g = OcuCallTestHookGuard::install(Arc::new(move |tool, _args| {
+                oc.lock().unwrap().push(tool.to_string());
+                Ok(json!({ "isError": false, "content": [{ "type": "text", "text": "unexpected" }] }))
+            }));
+            let tx_shot = tx.clone();
+            let _sh_g = MacosNativeScreenshotTestHookGuard::install(Arc::new(move |_args| {
+                let _ = tx_shot.send(1);
+                ComputerUseResultPayload::failure("authority_revoked", false)
+            }));
+            let mut mock_client = OcuMcpClient::new_test_mock("default".to_string(), None);
+            let args = Map::new();
+            let out = capture_blocked_snapshot_screenshot(
+                Some(&mgr),
+                Some(&mut mock_client),
+                &args,
+                Instant::now() + Duration::from_secs(5),
+                &mut rx,
+                initial_ver,
+            )
+            .await;
+            assert!(matches!(out, BlockedSnapshotOutcome::Revoked));
+            assert!(ocu_calls.lock().unwrap().is_empty(), "revoked fast screenshot must not fall back to MCP screenshot");
+            // Even after consuming the watch edge with changed().await, is_cancel_revoked remains true
+            // and capture_blocked_snapshot_screenshot still returns Revoked with zero MCP calls.
+            rx.changed().await.unwrap();
+            assert!(!rx.has_changed().unwrap_or(true));
+            assert!(is_cancel_revoked(&rx, initial_ver));
+            let out_after_consume = capture_blocked_snapshot_screenshot(
+                Some(&mgr),
+                Some(&mut mock_client),
+                &args,
+                Instant::now() + Duration::from_secs(5),
+                &mut rx,
+                initial_ver,
+            )
+            .await;
+            assert!(matches!(out_after_consume, BlockedSnapshotOutcome::Revoked));
+            assert!(ocu_calls.lock().unwrap().is_empty());
+        }
+
+        // 2. run_ocu_tool_with_blocklist: real watch revocation arriving right after primary click succeeds
+        //    preserves ok=true and dispatches ZERO trailing get_app_state or screenshot calls.
+        {
+            let (tx, rx) = watch::channel(0u64);
+            let _ov_g = UiTreePreflightOverrideTestHookGuard::install(Arc::new(|_req| {
+                Some(Ok(UiTreePreflightOutcome::Allowed {
+                    canonical_app: Some("Notes".to_string()),
+                }))
+            }));
+            let ocu_calls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let oc = Arc::clone(&ocu_calls);
+            let tx_click = tx.clone();
+            let _ocu_g = OcuCallTestHookGuard::install(Arc::new(move |tool, _args| {
+                oc.lock().unwrap().push(tool.to_string());
+                if tool == "click" {
+                    let _ = tx_click.send(1);
+                }
+                Ok(json!({ "isError": false, "content": [{ "type": "text", "text": "clicked" }] }))
+            }));
+            let req_click = validate_computer_use_frame(&json!({
+                "type": COMPUTER_USE_MSG,
+                "correlationId": "corr-r5-click-real-watch",
+                "tool": "click",
+                "arguments": { "app": "Notes", "x": 10, "y": 20, "returnStateAfter": "snapshot" },
+            }))
+            .unwrap();
+            let res_click = mgr
+                .execute(req_click, Instant::now() + Duration::from_secs(5), rx, arx.clone(), None)
+                .await;
+            assert!(res_click.ok, "completed click must preserve ok=true on real watch revocation: {:?}", res_click.error);
+            assert_eq!(ocu_calls.lock().unwrap().as_slice(), &["click".to_string()]);
+        }
+
+        // 3. pre_completed_direct_tool: trailing try_fast_app_state fires real watch revocation and returns
+        //    authority_revoked -> preserves ok=true direct click receipt with ZERO OCU fallback calls.
+        {
+            let (tx, rx) = watch::channel(0u64);
+            let _ov_g = UiTreePreflightOverrideTestHookGuard::install(Arc::new(|_req| {
+                Some(Ok(UiTreePreflightOutcome::Allowed {
+                    canonical_app: Some("Notes".to_string()),
+                }))
+            }));
+            let ocu_calls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let oc = Arc::clone(&ocu_calls);
+            let _ocu_g = OcuCallTestHookGuard::install(Arc::new(move |tool, _args| {
+                oc.lock().unwrap().push(tool.to_string());
+                Ok(json!({ "isError": false, "content": [{ "type": "text", "text": "unexpected" }] }))
+            }));
+            let ax_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let ax_c = Arc::clone(&ax_calls);
+            let tx_ax = tx.clone();
+            let _ax_g = MacosNativeAxTestHookGuard::install(Arc::new(move |_app, _mn, _md| {
+                ax_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = tx_ax.send(1);
+                TestNativeAxResult::Fatal {
+                    error: "authority_revoked".to_string(),
+                    timed_out: false,
+                }
+            }));
+            let _elem_g = MacosNativeElemActionTestHookGuard::install(Arc::new(
+                |_pid, _gen, _idx, _action, _val| Ok(None),
+            ));
+            let req_direct = validate_computer_use_frame(&json!({
+                "type": COMPUTER_USE_MSG,
+                "correlationId": "corr-r5-direct-real-watch",
+                "tool": "click",
+                "arguments": {
+                    "app": "Notes",
+                    "element_index": 0,
+                    "returnStateAfter": "app_state"
+                },
+            }))
+            .unwrap();
+            let snap_id = {
+                let mut store = mgr.element_snapshots.lock().await;
+                let gen = store.alloc_generation();
+                store.insert_native_snapshot(
+                    &req_direct.owner_key,
+                    Some("Notes"),
+                    Some("com.apple.Notes"),
+                    Some("Notes"),
+                    test_native_helper_instance_id(),
+                    ElementTreeSnapshot::TestNative {
+                        pid: 4242,
+                        generation: gen,
+                        len: 1,
+                    },
+                )
+            };
+            let mut req_direct = req_direct;
+            req_direct
+                .arguments
+                .insert("snapshotId".to_string(), json!(snap_id));
+            let res_direct = mgr
+                .execute(req_direct, Instant::now() + Duration::from_secs(5), rx, arx.clone(), None)
+                .await;
+            assert!(res_direct.ok, "direct click receipt must stay ok=true on trailing revocation: {:?}", res_direct.error);
+            assert_eq!(ax_calls.load(std::sync::atomic::Ordering::SeqCst), 1, "trailing native app_state must have run and triggered revocation");
+            assert!(ocu_calls.lock().unwrap().is_empty(), "revoked trailing native app_state must not fall back to OCU: {:?}", ocu_calls.lock().unwrap());
+        }
+
+        // 4. action_batch trailing try_fast_app_state fires real watch revocation and returns authority_revoked
+        //    -> does NOT fall back to OCU get_app_state or screenshot.
+        {
+            let (tx, rx) = watch::channel(0u64);
+            let _ov_g = UiTreePreflightOverrideTestHookGuard::install(Arc::new(|_req| {
+                Some(Ok(UiTreePreflightOutcome::Allowed {
+                    canonical_app: Some("Notes".to_string()),
+                }))
+            }));
+            let ocu_calls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let revoked_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let post_revoke_calls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let oc = Arc::clone(&ocu_calls);
+            let rf_oc = Arc::clone(&revoked_flag);
+            let prc = Arc::clone(&post_revoke_calls);
+            let _ocu_g = OcuCallTestHookGuard::install(Arc::new(move |tool, _args| {
+                oc.lock().unwrap().push(tool.to_string());
+                if rf_oc.load(std::sync::atomic::Ordering::SeqCst) {
+                    prc.lock().unwrap().push(tool.to_string());
+                }
+                Ok(json!({ "isError": false, "content": [{ "type": "text", "text": "unexpected" }] }))
+            }));
+            let ax_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let ax_c = Arc::clone(&ax_calls);
+            let rf_ax = Arc::clone(&revoked_flag);
+            let tx_ax = tx.clone();
+            let _ax_g = MacosNativeAxTestHookGuard::install(Arc::new(move |_app, _mn, _md| {
+                ax_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                rf_ax.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = tx_ax.send(1);
+                TestNativeAxResult::Fatal {
+                    error: "authority_revoked".to_string(),
+                    timed_out: false,
+                }
+            }));
+            let req_batch = validate_computer_use_frame(&json!({
+                "type": COMPUTER_USE_MSG,
+                "correlationId": "corr-r5-batch-ax-revoke",
+                "tool": "action_batch",
+                "arguments": {
+                    "app": "Notes",
+                    "stopOnWindowChange": false,
+                    "returnStateAfter": "app_state",
+                    "steps": [{ "tool": "sleep", "arguments": { "ms": 10 } }]
+                },
+            }))
+            .unwrap();
+            let res_batch = mgr
+                .execute(req_batch, Instant::now() + Duration::from_secs(5), rx, arx.clone(), None)
+                .await;
+            assert!(!res_batch.ok, "revoked batch must report failure");
+            assert_eq!(ax_calls.load(std::sync::atomic::Ordering::SeqCst), 1, "batch trailing native app_state must have triggered revocation");
+            let text = res_batch
+                .content
+                .iter()
+                .filter_map(|c| c.get("text").and_then(|v| v.as_str()))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(text.contains("authority_revoked"), "expected authority_revoked in batch summary, got: {text}");
+            assert!(post_revoke_calls.lock().unwrap().is_empty(), "revoked batch trailing native read must not issue any OCU call after revocation: {:?}", post_revoke_calls.lock().unwrap());
+            assert!(!ocu_calls.lock().unwrap().iter().any(|t| t == "get_app_state" || t == "screenshot"), "unexpected OCU calls: {:?}", ocu_calls.lock().unwrap());
+        }
+
+        // 5. action_batch blocked trailing snapshot where fast screenshot fires real watch revocation
+        //    -> does NOT fall back to MCP screenshot.
+        {
+            let (tx, rx) = watch::channel(0u64);
+            let _ov_g = UiTreePreflightOverrideTestHookGuard::install(Arc::new(|_req| {
+                Some(Ok(UiTreePreflightOutcome::Blocked("WeChat".to_string())))
+            }));
+            let ocu_calls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let revoked_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let post_revoke_calls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let oc = Arc::clone(&ocu_calls);
+            let rf_oc = Arc::clone(&revoked_flag);
+            let prc = Arc::clone(&post_revoke_calls);
+            let _ocu_g = OcuCallTestHookGuard::install(Arc::new(move |tool, _args| {
+                oc.lock().unwrap().push(tool.to_string());
+                if rf_oc.load(std::sync::atomic::Ordering::SeqCst) {
+                    prc.lock().unwrap().push(tool.to_string());
+                }
+                Ok(json!({ "isError": false, "content": [{ "type": "text", "text": "unexpected" }] }))
+            }));
+            let shot_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let sc = Arc::clone(&shot_calls);
+            let rf_sh = Arc::clone(&revoked_flag);
+            let tx_shot = tx.clone();
+            let _sh_g = MacosNativeScreenshotTestHookGuard::install(Arc::new(move |_args| {
+                sc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                rf_sh.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = tx_shot.send(1);
+                ComputerUseResultPayload::failure("authority_revoked", false)
+            }));
+            let req_batch = validate_computer_use_frame(&json!({
+                "type": COMPUTER_USE_MSG,
+                "correlationId": "corr-r5-batch-shot-revoke",
+                "tool": "action_batch",
+                "arguments": {
+                    "app": "WeChat",
+                    "stopOnWindowChange": false,
+                    "returnStateAfter": "snapshot",
+                    "steps": [{ "tool": "sleep", "arguments": { "ms": 10 } }]
+                },
+            }))
+            .unwrap();
+            let res_batch = mgr
+                .execute(req_batch, Instant::now() + Duration::from_secs(5), rx, arx, None)
+                .await;
+            assert!(!res_batch.ok, "revoked batch snapshot must report failure");
+            assert_eq!(shot_calls.load(std::sync::atomic::Ordering::SeqCst), 1, "batch fast screenshot must have triggered revocation");
+            let text = res_batch
+                .content
+                .iter()
+                .filter_map(|c| c.get("text").and_then(|v| v.as_str()))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(text.contains("authority_revoked"), "expected authority_revoked in batch summary, got: {text}");
+            assert!(post_revoke_calls.lock().unwrap().is_empty(), "revoked batch fast screenshot must not issue any OCU call after revocation: {:?}", post_revoke_calls.lock().unwrap());
+            assert!(!ocu_calls.lock().unwrap().iter().any(|t| t == "get_app_state" || t == "screenshot"), "unexpected OCU calls: {:?}", ocu_calls.lock().unwrap());
         }
     }
 }
