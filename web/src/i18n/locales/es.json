@@ -4858,7 +4858,7 @@
       "reply_raw": "Instrucción en bruto"
     },
     "picker": {
-      "agents": "Agentes",
+      "agents": "Subventana",
       "delegate_to_agent": "Delegar una tarea a un agente"
     },
     "chip_label": "Delegar a {{target}}",
@@ -7351,5 +7351,43 @@
     "backToList": "Limpiar selección",
     "saveStatFailed": "No se pudo inspeccionar esa ruta de archivo o carpeta",
     "downloadFailed": "Error al descargar"
+  },
+  "quick_collab": {
+    "trigger_title": "Agentes de colaboración rápida",
+    "trigger_aria": "Agentes de colaboración rápida ({{count}})",
+    "modal_title": "Agentes de colaboración rápida",
+    "pinned_section": "Fijados en esta ventana",
+    "pinned_empty": "Aún no hay agentes fijados. Añade uno abajo.",
+    "add_section": "Añadir agente",
+    "tab_current_subs": "Subsesiones",
+    "tab_same_server": "Este servidor",
+    "tab_remote_servers": "Otros dispositivos",
+    "search_placeholder": "Buscar servidor, sesión o subsesión…",
+    "alias_placeholder": "Alias personalizado (opcional)",
+    "candidates_empty": "No hay sesiones coincidentes.",
+    "sub_sessions_count": "{{count}} subsesiones",
+    "add": "Añadir",
+    "added": "Añadido",
+    "rename": "Renombrar",
+    "remove": "Quitar",
+    "online": "En línea",
+    "offline": "Sin conexión",
+    "target_missing": "No disponible",
+    "kind_main": "Principal",
+    "kind_sub": "Sub",
+    "jump_title": "Abrir @{{target}}",
+    "picker_strip_aria": "Agentes de colaboración rápida",
+    "picker_add_aria": "Gestionar agentes de colaboración rápida",
+    "picker_no_match": "Sin agentes coincidentes",
+    "outbound_badge": "Enviado a",
+    "reply_badge": "Respuesta",
+    "reply_aria": "Respuesta rápida de {{source}}",
+    "status_delivered": "Entregado",
+    "status_queued": "En cola",
+    "status_failed": "Falló",
+    "send_queued": "En cola para {{count}} agente(s) sin conexión.",
+    "send_partial_failed": "Error al entregar a {{count}} agente(s).",
+    "error_too_many_targets": "Puedes mencionar como máximo {{max}} agentes por mensaje.",
+    "error_generic": "Falló la solicitud de colaboración rápida."
   }
 }

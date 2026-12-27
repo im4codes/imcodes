@@ -26,12 +26,17 @@ import {
   ALIAS_MARKER_PREFIX,
   splitTextByAliasReferences,
 } from '@shared/alias-types.js';
+import {
+  QUICK_COLLAB_MARKER_PREFIX,
+  splitTextByQuickCollabReferences,
+} from '@shared/quick-collab-agents.js';
 import { splitTextByCloudDocQuoteTags } from '../cloud-docs-reference.js';
 
 export type InlineReferenceTokenKind =
   | 'cloud_doc'
   | 'remote_desktop'
   | 'server_ref'
+  | 'quick_collab_ref'
   | 'skill'
   | 'alias';
 
@@ -41,6 +46,7 @@ export interface InlineReferenceTokenSegment {
   raw: string;
   label: string;
   id?: string;
+  sessionKey?: string;
   source?: string;
   start: number;
   end: number;
@@ -63,6 +69,7 @@ export function mayContainInlineReferenceToken(text: string): boolean {
     || text.includes(REMOTE_DESKTOP_CITATION_PREFIX)
     || text.includes(MACHINE_MARKER_PREFIX)
     || text.includes(SERVER_MARKER_PREFIX)
+    || text.includes(QUICK_COLLAB_MARKER_PREFIX)
     || text.includes(AGENT_SKILL_REFERENCE_MARKER)
     || text.includes(ALIAS_MARKER_PREFIX)
   );
@@ -154,20 +161,37 @@ export function splitInlineReferenceTokens(text: string): InlineReferenceSegment
             continue;
           }
 
-          for (const aliasSeg of splitTextByAliasReferences(serverSeg.value)) {
-            const aliasBase = serverBase + aliasSeg.start;
-            if (aliasSeg.type === 'alias' && aliasSeg.name) {
+          for (const qcSeg of splitTextByQuickCollabReferences(serverSeg.value)) {
+            const qcBase = serverBase + qcSeg.start;
+            if (qcSeg.type === 'quick_collab_ref' && qcSeg.serverId && qcSeg.sessionKey) {
               out.push({
                 type: 'token',
-                kind: 'alias',
-                raw: aliasSeg.value,
-                label: aliasSeg.name,
-                start: aliasBase,
-                end: aliasBase + aliasSeg.value.length,
+                kind: 'quick_collab_ref',
+                raw: qcSeg.value,
+                label: qcSeg.alias ?? qcSeg.sessionKey,
+                id: qcSeg.serverId,
+                sessionKey: qcSeg.sessionKey,
+                start: qcBase,
+                end: qcBase + qcSeg.value.length,
               });
               continue;
             }
-            pushTextSegment(out, aliasSeg.value, aliasBase, aliasBase + aliasSeg.value.length);
+
+            for (const aliasSeg of splitTextByAliasReferences(qcSeg.value)) {
+              const aliasBase = qcBase + aliasSeg.start;
+              if (aliasSeg.type === 'alias' && aliasSeg.name) {
+                out.push({
+                  type: 'token',
+                  kind: 'alias',
+                  raw: aliasSeg.value,
+                  label: aliasSeg.name,
+                  start: aliasBase,
+                  end: aliasBase + aliasSeg.value.length,
+                });
+                continue;
+              }
+              pushTextSegment(out, aliasSeg.value, aliasBase, aliasBase + aliasSeg.value.length);
+            }
           }
         }
       }

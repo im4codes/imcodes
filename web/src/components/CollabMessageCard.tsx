@@ -142,6 +142,7 @@ export function CollabMessageCard({
               onCloudDocClick={onCloudDocClick}
               onRemoteDesktopClick={onRemoteDesktopClick}
               onRemoteDesktopQuote={onRemoteDesktopQuote}
+              onCollabJump={onCollabJump}
               onUrlClick={onUrlClick}
               onDownload={onDownload}
               onHtmlPreview={onHtmlPreview}

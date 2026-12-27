@@ -190,12 +190,20 @@ import {
   isLikelyDomainPath,
   isLocalChatPath,
   renderChatPathActions,
+  renderQuickCollabRefAction,
   splitTextWithCloudDocsAndUrls,
   ChatDeliverableBookmarkContext,
   type ChatDeliverableBookmarkTarget,
   type ChatPathDownloadHandler,
   type ChatRemoteDesktopActionLabels,
 } from '../chat-path-actions.js';
+import {
+  QUICK_COLLAB_SEND_STATUS,
+  QUICK_COLLAB_TIMELINE_EVENTS,
+  buildQuickCollabOriginMirrorBanner,
+  type QuickCollabMirrorReplyPayload,
+  type QuickCollabOutboundPayload,
+} from '@shared/quick-collab-agents.js';
 import { resolveDeliverableRevealPaths } from '../util/deliverable-file-reveal.js';
 import {
   DELIVERABLE_ITEM_KINDS,
@@ -9484,6 +9492,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
                     onCloudDocClick={cloudDocClickHandler}
                     onRemoteDesktopClick={remoteDesktopClickHandler}
                     onRemoteDesktopQuote={remoteDesktopQuoteHandler}
+                    onCollabJump={collabJumpHandler}
                     onUrlClick={urlClickHandler}
                     onDownload={downloadHandler}
                     onHtmlPreview={htmlPreviewHandler}
@@ -10774,6 +10783,7 @@ const AssistantBlock = memo(function AssistantBlock({
   onCloudDocClick,
   onRemoteDesktopClick,
   onRemoteDesktopQuote,
+  onCollabJump,
   onUrlClick,
   onDownload,
   onHtmlPreview,
@@ -10803,7 +10813,7 @@ const AssistantBlock = memo(function AssistantBlock({
       class={`chat-event chat-assistant${automation ? ' chat-assistant-automation' : ''}${statusOnly ? ' chat-assistant-status-only' : ''}`}
       data-event-id={eventId}
     >
-      {text && <ChatMarkdown text={displayText} cacheKey={eventId} streaming={streaming} onPathClick={onPathClick} onCloudDocClick={onCloudDocClick} onRemoteDesktopClick={onRemoteDesktopClick} onRemoteDesktopQuote={onRemoteDesktopQuote} onUrlClick={onUrlClick} onDownload={onDownload} onHtmlPreview={onHtmlPreview} onImagePreview={onImagePreview} onOpenLocalWebPreview={onOpenLocalWebPreview} />}
+      {text && <ChatMarkdown text={displayText} cacheKey={eventId} streaming={streaming} onPathClick={onPathClick} onCloudDocClick={onCloudDocClick} onRemoteDesktopClick={onRemoteDesktopClick} onRemoteDesktopQuote={onRemoteDesktopQuote} onCollabJump={onCollabJump} onUrlClick={onUrlClick} onDownload={onDownload} onHtmlPreview={onHtmlPreview} onImagePreview={onImagePreview} onOpenLocalWebPreview={onOpenLocalWebPreview} />}
       {providerErrorCode === PROVIDER_ERROR_CODES.AUTH_FAILED && !streaming && providerErrorAgentId && onSignInProvider && (
         <div class="chat-auth-signin-row">
           <button
@@ -11538,6 +11548,7 @@ const ChatEvent = memo(function ChatEvent({
               onCloudDocClick={onCloudDocClick}
               onRemoteDesktopClick={onRemoteDesktopClick}
               onRemoteDesktopQuote={onRemoteDesktopQuote}
+              onCollabJump={onCollabJump}
               onUrlClick={onUrlClick}
               onDownload={onDownload}
               onHtmlPreview={onHtmlPreview}
@@ -11897,6 +11908,137 @@ const ChatEvent = memo(function ChatEvent({
           onAskAnswer={onAskAnswer}
         />
       );
+
+    case QUICK_COLLAB_TIMELINE_EVENTS.OUTBOUND: {
+      const payload = event.payload as unknown as Partial<QuickCollabOutboundPayload>;
+      const targets = Array.isArray(payload.targets) ? payload.targets : [];
+      const bodyText = typeof payload.body === 'string' && payload.body.trim()
+        ? payload.body
+        : (typeof payload.displayText === 'string' ? payload.displayText : '');
+      const hasTime = showTime !== false && typeof event.ts === 'number' && Number.isFinite(event.ts) && event.ts > 0;
+      return (
+        <div
+          class="chat-event chat-user chat-quick-collab-card chat-quick-collab-outbound"
+          data-event-id={event.eventId}
+          data-testid="quick-collab-outbound-card"
+        >
+          <div class="chat-quick-collab-card-header" data-copy-ignore="true">
+            <span class="chat-quick-collab-card-badge">{t('quick_collab.outbound_badge')}</span>
+            <div class="chat-quick-collab-card-targets">
+              {targets.map((tgt) => {
+                const statusClass = tgt.status === QUICK_COLLAB_SEND_STATUS.DELIVERED
+                  ? 'is-delivered'
+                  : tgt.status === QUICK_COLLAB_SEND_STATUS.FAILED
+                    ? 'is-failed'
+                    : 'is-queued';
+                const statusLabel = tgt.status === QUICK_COLLAB_SEND_STATUS.DELIVERED
+                  ? t('quick_collab.status_delivered')
+                  : tgt.status === QUICK_COLLAB_SEND_STATUS.FAILED
+                    ? t('quick_collab.status_failed')
+                    : t('quick_collab.status_queued');
+                return (
+                  <span key={`${tgt.serverId}:${tgt.sessionKey}`} class="chat-quick-collab-target-pill">
+                    {renderQuickCollabRefAction({
+                      key: `out-${tgt.serverId}-${tgt.sessionKey}`,
+                      serverId: tgt.serverId,
+                      sessionKey: tgt.sessionKey,
+                      alias: tgt.alias,
+                      onCollabJump,
+                    })}
+                    <span class={`chat-quick-collab-status-dot ${statusClass}`} title={statusLabel}>
+                      {statusLabel}
+                    </span>
+                  </span>
+                );
+              })}
+            </div>
+          </div>
+          {bodyText && (
+            <div class="chat-quick-collab-card-body">
+              <ChatMarkdown
+                text={bodyText}
+                cacheKey={`qc-out:${event.eventId}`}
+                onPathClick={onPathClick}
+                onCloudDocClick={onCloudDocClick}
+                onRemoteDesktopClick={onRemoteDesktopClick}
+                onRemoteDesktopQuote={onRemoteDesktopQuote}
+                onCollabJump={onCollabJump}
+                onUrlClick={onUrlClick}
+                onDownload={onDownload}
+                onHtmlPreview={onHtmlPreview}
+                onImagePreview={onImagePreview}
+                onOpenLocalWebPreview={onOpenLocalWebPreview}
+              />
+            </div>
+          )}
+          {hasTime && <ChatTime ts={event.ts} />}
+        </div>
+      );
+    }
+
+    case QUICK_COLLAB_TIMELINE_EVENTS.REPLY: {
+      const payload = event.payload as unknown as Partial<QuickCollabMirrorReplyPayload> & { banner?: string };
+      const replyText = typeof payload.replyText === 'string' ? payload.replyText : '';
+      const fromServerId = typeof payload.fromServerId === 'string' ? payload.fromServerId : '';
+      const fromSessionKey = typeof payload.fromSessionKey === 'string' ? payload.fromSessionKey : '';
+      const fromAlias = typeof payload.fromAlias === 'string' && payload.fromAlias.trim()
+        ? payload.fromAlias.trim()
+        : fromSessionKey;
+      const bannerText = typeof payload.banner === 'string' && payload.banner.trim()
+        ? payload.banner
+        : (fromServerId && fromSessionKey && payload.fromKind
+            ? buildQuickCollabOriginMirrorBanner({
+                fromServerName: payload.fromServerName ?? fromServerId,
+                fromAlias,
+                fromSessionKey,
+                fromKind: payload.fromKind,
+              })
+            : fromAlias);
+      const hasTime = showTime !== false && typeof event.ts === 'number' && Number.isFinite(event.ts) && event.ts > 0;
+      return (
+        <section
+          class="chat-event chat-assistant chat-quick-collab-card chat-quick-collab-reply"
+          data-event-id={event.eventId}
+          data-testid="quick-collab-reply-card"
+          aria-label={t('quick_collab.reply_aria', { source: bannerText })}
+        >
+          <header class="chat-quick-collab-card-header" data-copy-ignore="true">
+            <span class="chat-quick-collab-card-badge is-reply">{t('quick_collab.reply_badge')}</span>
+            {fromServerId && fromSessionKey ? (
+              renderQuickCollabRefAction({
+                key: `reply-${event.eventId}`,
+                serverId: fromServerId,
+                sessionKey: fromSessionKey,
+                alias: fromAlias,
+                onCollabJump,
+              })
+            ) : null}
+            {payload.fromServerName && (
+              <span class="chat-quick-collab-card-server">{payload.fromServerName}</span>
+            )}
+          </header>
+          {replyText && (
+            <div class="chat-quick-collab-card-body">
+              <ChatMarkdown
+                text={replyText}
+                cacheKey={`qc-reply:${event.eventId}`}
+                onPathClick={onPathClick}
+                onCloudDocClick={onCloudDocClick}
+                onRemoteDesktopClick={onRemoteDesktopClick}
+                onRemoteDesktopQuote={onRemoteDesktopQuote}
+                onCollabJump={onCollabJump}
+                onUrlClick={onUrlClick}
+                onDownload={onDownload}
+                onHtmlPreview={onHtmlPreview}
+                onImagePreview={onImagePreview}
+                onOpenLocalWebPreview={onOpenLocalWebPreview}
+              />
+            </div>
+          )}
+          {hasTime && <ChatTime ts={event.ts} />}
+        </section>
+      );
+    }
 
     default:
       return null;
@@ -12562,6 +12704,7 @@ function UserMessageText({
   onCloudDocClick,
   onRemoteDesktopClick,
   onRemoteDesktopQuote,
+  onCollabJump,
   onUrlClick,
   onDownload,
   onHtmlPreview,
@@ -12579,6 +12722,7 @@ function UserMessageText({
   onCloudDocClick?: (docId: string) => void;
   onRemoteDesktopClick?: (targetId: string) => void;
   onRemoteDesktopQuote?: (text: string) => void;
+  onCollabJump?: (target: CollabJumpTarget) => void;
   onUrlClick?: (url: string) => void;
   onDownload?: ChatPathDownloadHandler;
   onHtmlPreview?: (path: string) => void;
@@ -12620,6 +12764,7 @@ function UserMessageText({
     onCloudDocClick,
     onRemoteDesktopClick,
     onRemoteDesktopQuote,
+    onCollabJump,
     remoteDesktopLabels: {
       copy: t('common.copy'),
       copied: t('common.copied'),
@@ -12814,6 +12959,7 @@ interface SplitPathsAndUrlsOptions {
   onCloudDocClick?: (docId: string) => void;
   onRemoteDesktopClick?: (targetId: string) => void;
   onRemoteDesktopQuote?: (text: string) => void;
+  onCollabJump?: (target: CollabJumpTarget) => void;
   remoteDesktopLabels?: ChatRemoteDesktopActionLabels;
   compactPathBadge?: boolean;
   hoistImagePreviews?: boolean;
@@ -12915,6 +13061,7 @@ function splitPathsAndUrlsCore(
     onCloudDocClick,
     onRemoteDesktopClick,
     onRemoteDesktopQuote,
+    onCollabJump,
     remoteDesktopLabels,
     compactPathBadge = false,
     hoistImagePreviews = false,
@@ -13025,6 +13172,7 @@ function splitPathsAndUrlsCore(
       onCloudDocClick,
       onRemoteDesktopClick,
       onRemoteDesktopQuote,
+      onCollabJump,
       remoteDesktopLabels,
       onUrlClick,
       onOpenLocalWebPreview,

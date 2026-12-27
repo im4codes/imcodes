@@ -791,6 +791,7 @@ export function SessionPane({
           onErrorToast={onErrorToast}
           onSuccessToast={onSuccessToast}
           onOpenTaskConsole={onOpenTaskConsole}
+          onCollabJump={onCollabJump}
         />
       )}
     </div>

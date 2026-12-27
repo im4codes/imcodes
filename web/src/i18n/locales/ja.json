@@ -4858,7 +4858,7 @@
       "reply_raw": "元の指示"
     },
     "picker": {
-      "agents": "エージェント",
+      "agents": "サブウィンドウ",
       "delegate_to_agent": "1つのエージェントにタスクを委任"
     },
     "chip_label": "{{target}} に委任",
@@ -7351,5 +7351,43 @@
     "backToList": "選択を解除",
     "saveStatFailed": "ファイルまたはフォルダーの情報を取得できませんでした",
     "downloadFailed": "ダウンロードに失敗しました"
+  },
+  "quick_collab": {
+    "trigger_title": "クイック連携エージェント",
+    "trigger_aria": "クイック連携エージェント（{{count}}）",
+    "modal_title": "クイック連携エージェント",
+    "pinned_section": "このウィンドウに追加済み",
+    "pinned_empty": "まだ追加されていません。下から追加してください。",
+    "add_section": "エージェントを追加",
+    "tab_current_subs": "サブセッション",
+    "tab_same_server": "このサーバー",
+    "tab_remote_servers": "他のデバイス",
+    "search_placeholder": "サーバー・セッション・サブセッションを検索…",
+    "alias_placeholder": "カスタム別名（任意）",
+    "candidates_empty": "一致するセッションがありません。",
+    "sub_sessions_count": "{{count}} 件のサブセッション",
+    "add": "追加",
+    "added": "追加済み",
+    "rename": "名前変更",
+    "remove": "削除",
+    "online": "オンライン",
+    "offline": "オフライン",
+    "target_missing": "利用不可",
+    "kind_main": "メイン",
+    "kind_sub": "サブ",
+    "jump_title": "@{{target}} を開く",
+    "picker_strip_aria": "クイック連携エージェント",
+    "picker_add_aria": "クイック連携エージェントを管理",
+    "picker_no_match": "一致するエージェントなし",
+    "outbound_badge": "送信先",
+    "reply_badge": "返信",
+    "reply_aria": "{{source}} からのクイック連携返信",
+    "status_delivered": "配信済み",
+    "status_queued": "待機中",
+    "status_failed": "失敗",
+    "send_queued": "{{count}} 件のオフライン先へキュー登録しました。",
+    "send_partial_failed": "{{count}} 件のエージェントへの送信に失敗しました。",
+    "error_too_many_targets": "1 回のメッセージで @ できるのは最大 {{max}} 件です。",
+    "error_generic": "クイック連携リクエストに失敗しました。"
   }
 }

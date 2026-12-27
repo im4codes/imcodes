@@ -4858,7 +4858,7 @@
       "reply_raw": "原始指令"
     },
     "picker": {
-      "agents": "智能体",
+      "agents": "子窗口",
       "delegate_to_agent": "将任务委派给一个智能体"
     },
     "chip_label": "委派给 {{target}}",
@@ -7351,5 +7351,43 @@
     "backToList": "清除选中",
     "saveStatFailed": "无法读取该文件或目录信息",
     "downloadFailed": "下载失败"
+  },
+  "quick_collab": {
+    "trigger_title": "快速协作智能体",
+    "trigger_aria": "快速协作智能体（{{count}}）",
+    "modal_title": "快速协作智能体",
+    "pinned_section": "当前窗口已添加",
+    "pinned_empty": "还没有添加快速协作智能体，请在下方添加。",
+    "add_section": "添加智能体",
+    "tab_current_subs": "当前子会话",
+    "tab_same_server": "本机其他项目",
+    "tab_remote_servers": "跨设备会话",
+    "search_placeholder": "搜索设备、会话或子会话…",
+    "alias_placeholder": "自定义昵称（可选）",
+    "candidates_empty": "没有匹配的会话。",
+    "sub_sessions_count": "{{count}} 个子会话",
+    "add": "添加",
+    "added": "已添加",
+    "rename": "改名",
+    "remove": "移除",
+    "online": "在线",
+    "offline": "离线",
+    "target_missing": "不可用",
+    "kind_main": "主会话",
+    "kind_sub": "子会话",
+    "jump_title": "跳转并打开 @{{target}}",
+    "picker_strip_aria": "快速协作智能体",
+    "picker_add_aria": "管理快速协作智能体",
+    "picker_no_match": "无匹配智能体",
+    "outbound_badge": "群发至",
+    "reply_badge": "回流",
+    "reply_aria": "来自 {{source}} 的快速协作回复",
+    "status_delivered": "已送达",
+    "status_queued": "已排队",
+    "status_failed": "失败",
+    "send_queued": "已为 {{count}} 个离线智能体排队。",
+    "send_partial_failed": "{{count}} 个智能体发送失败。",
+    "error_too_many_targets": "单条消息最多同时 @ {{max}} 个智能体。",
+    "error_generic": "快速协作请求失败。"
   }
 }

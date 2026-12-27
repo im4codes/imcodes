@@ -255,6 +255,27 @@ const TOKEN_VISUAL_SPECS: Readonly<Record<InlineReferenceTokenKind, TokenVisualS
       { tag: 'path', attrs: { d: 'M12 3a14 14 0 0 0 0 18' } },
     ],
   },
+  quick_collab_ref: {
+    chipClass: 'chat-quick-collab-chip',
+    iconClass: 'chat-quick-collab-chip-icon',
+    labelClass: 'chat-quick-collab-chip-label',
+    svgAttrs: {
+      width: '13',
+      height: '13',
+      viewBox: '0 0 24 24',
+      fill: 'none',
+      stroke: 'currentColor',
+      'stroke-width': '1.85',
+      'stroke-linecap': 'round',
+      'stroke-linejoin': 'round',
+      'aria-hidden': 'true',
+      focusable: 'false',
+    },
+    shapes: [
+      { tag: 'circle', attrs: { cx: '12', cy: '12', r: '4' } },
+      { tag: 'path', attrs: { d: 'M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-4 8' } },
+    ],
+  },
   skill: {
     chipClass: 'chat-skill-chip',
     iconClass: 'chat-skill-chip-icon',
@@ -380,6 +401,11 @@ export function createComposerTokenElement(
     if (presence) chip.setAttribute('data-machine-presence', presence);
   } else if (token.kind === 'server_ref' && token.id) {
     chip.setAttribute('data-server-id', token.id);
+  } else if (token.kind === 'quick_collab_ref' && token.id && token.sessionKey) {
+    chip.setAttribute('data-quick-collab-server-id', token.id);
+    chip.setAttribute('data-quick-collab-session-key', token.sessionKey);
+    chip.setAttribute('data-quick-collab-alias', token.label);
+    chip.setAttribute('role', 'button');
   } else if (token.kind === 'skill') {
     chip.setAttribute('data-skill-name', token.label);
     if (token.source) chip.setAttribute('data-skill-source', token.source);

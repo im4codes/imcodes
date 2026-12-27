@@ -4858,7 +4858,7 @@
       "reply_raw": "原始指令"
     },
     "picker": {
-      "agents": "智能體",
+      "agents": "子視窗",
       "delegate_to_agent": "將任務委派給一個智能體"
     },
     "chip_label": "委派給 {{target}}",
@@ -7351,5 +7351,43 @@
     "backToList": "清除選取",
     "saveStatFailed": "無法讀取該檔案或目錄資訊",
     "downloadFailed": "下載失敗"
+  },
+  "quick_collab": {
+    "trigger_title": "快速協作智能體",
+    "trigger_aria": "快速協作智能體（{{count}}）",
+    "modal_title": "快速協作智能體",
+    "pinned_section": "目前視窗已新增",
+    "pinned_empty": "尚未新增快速協作智能體，請在下方新增。",
+    "add_section": "新增智能體",
+    "tab_current_subs": "目前子會話",
+    "tab_same_server": "本機其他專案",
+    "tab_remote_servers": "跨裝置會話",
+    "search_placeholder": "搜尋裝置、會話或子會話…",
+    "alias_placeholder": "自訂暱稱（選填）",
+    "candidates_empty": "沒有符合的會話。",
+    "sub_sessions_count": "{{count}} 個子會話",
+    "add": "新增",
+    "added": "已新增",
+    "rename": "改名",
+    "remove": "移除",
+    "online": "線上",
+    "offline": "離線",
+    "target_missing": "不可用",
+    "kind_main": "主會話",
+    "kind_sub": "子會話",
+    "jump_title": "跳轉並開啟 @{{target}}",
+    "picker_strip_aria": "快速協作智能體",
+    "picker_add_aria": "管理快速協作智能體",
+    "picker_no_match": "無符合智能體",
+    "outbound_badge": "群發至",
+    "reply_badge": "回流",
+    "reply_aria": "來自 {{source}} 的快速協作回覆",
+    "status_delivered": "已送達",
+    "status_queued": "已排隊",
+    "status_failed": "失敗",
+    "send_queued": "已為 {{count}} 個離線智能體排隊。",
+    "send_partial_failed": "{{count}} 個智能體傳送失敗。",
+    "error_too_many_targets": "單則訊息最多同時 @ {{max}} 個智能體。",
+    "error_generic": "快速協作請求失敗。"
   }
 }

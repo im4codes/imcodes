@@ -1532,6 +1532,7 @@ export function SubSessionWindow({
         onPendingVoiceOpenConsumed={onPendingVoiceOpenConsumed}
         onVersionSensitiveAction={onVersionSensitiveAction}
         onComposerTextChange={setComposerText}
+        onCollabJump={onCollabJump ? stableOnCollabJump : undefined}
       /> : null}
       </div>
 

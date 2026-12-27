@@ -4858,7 +4858,7 @@
       "reply_raw": "Исходная инструкция"
     },
     "picker": {
-      "agents": "Агенты",
+      "agents": "Подокно",
       "delegate_to_agent": "Делегировать задачу одному агенту"
     },
     "chip_label": "Делегировать: {{target}}",
@@ -7351,5 +7351,43 @@
     "backToList": "Сбросить выбор",
     "saveStatFailed": "Не удалось проверить путь файла или папки",
     "downloadFailed": "Ошибка загрузки"
+  },
+  "quick_collab": {
+    "trigger_title": "Агенты быстрой совместной работы",
+    "trigger_aria": "Агенты быстрой совместной работы ({{count}})",
+    "modal_title": "Агенты быстрой совместной работы",
+    "pinned_section": "Закреплено в этом окне",
+    "pinned_empty": "Пока нет закреплённых агентов. Добавьте ниже.",
+    "add_section": "Добавить агента",
+    "tab_current_subs": "Подсессии",
+    "tab_same_server": "Этот сервер",
+    "tab_remote_servers": "Другие устройства",
+    "search_placeholder": "Поиск сервера, сессии или подсессии…",
+    "alias_placeholder": "Псевдоним (необязательно)",
+    "candidates_empty": "Подходящие сессии не найдены.",
+    "sub_sessions_count": "Подсессий: {{count}}",
+    "add": "Добавить",
+    "added": "Добавлено",
+    "rename": "Переименовать",
+    "remove": "Удалить",
+    "online": "В сети",
+    "offline": "Не в сети",
+    "target_missing": "Недоступен",
+    "kind_main": "Основная",
+    "kind_sub": "Подсессия",
+    "jump_title": "Открыть @{{target}}",
+    "picker_strip_aria": "Агенты быстрой совместной работы",
+    "picker_add_aria": "Управление агентами быстрой совместной работы",
+    "picker_no_match": "Нет совпадений",
+    "outbound_badge": "Отправлено",
+    "reply_badge": "Ответ",
+    "reply_aria": "Ответ от {{source}}",
+    "status_delivered": "Доставлено",
+    "status_queued": "В очереди",
+    "status_failed": "Ошибка",
+    "send_queued": "В очереди для {{count}} оффлайн-агентов.",
+    "send_partial_failed": "Не удалось доставить {{count}} агентам.",
+    "error_too_many_targets": "Можно отметить не более {{max}} агентов в одном сообщении.",
+    "error_generic": "Ошибка запроса быстрой совместной работы."
   }
 }

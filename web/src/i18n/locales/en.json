@@ -4858,7 +4858,7 @@
       "reply_raw": "Raw instruction"
     },
     "picker": {
-      "agents": "Agents",
+      "agents": "Sub-window",
       "delegate_to_agent": "Delegate a task to one agent"
     },
     "chip_label": "Delegate to {{target}}",
@@ -7351,5 +7351,43 @@
     "backToList": "Clear selection",
     "saveStatFailed": "Could not inspect that file or folder path",
     "downloadFailed": "Download failed"
+  },
+  "quick_collab": {
+    "trigger_title": "Quick-Collab Agents",
+    "trigger_aria": "Quick-Collab Agents ({{count}})",
+    "modal_title": "Quick-Collab Agents",
+    "pinned_section": "Pinned in this window",
+    "pinned_empty": "No quick-collab agents yet. Add one below.",
+    "add_section": "Add agent",
+    "tab_current_subs": "Sub-sessions",
+    "tab_same_server": "This server",
+    "tab_remote_servers": "Other devices",
+    "search_placeholder": "Search server, session, or sub-session…",
+    "alias_placeholder": "Custom alias (optional)",
+    "candidates_empty": "No matching sessions.",
+    "sub_sessions_count": "{{count}} sub-sessions",
+    "add": "Add",
+    "added": "Added",
+    "rename": "Rename",
+    "remove": "Remove",
+    "online": "Online",
+    "offline": "Offline",
+    "target_missing": "Unavailable",
+    "kind_main": "Main",
+    "kind_sub": "Sub",
+    "jump_title": "Open @{{target}}",
+    "picker_strip_aria": "Quick-Collab agents",
+    "picker_add_aria": "Manage quick-collab agents",
+    "picker_no_match": "No matching agents",
+    "outbound_badge": "Sent to",
+    "reply_badge": "Reply",
+    "reply_aria": "Quick-collab reply from {{source}}",
+    "status_delivered": "Delivered",
+    "status_queued": "Queued",
+    "status_failed": "Failed",
+    "send_queued": "Queued for {{count}} offline agent(s).",
+    "send_partial_failed": "Failed to deliver to {{count}} agent(s).",
+    "error_too_many_targets": "You can @ at most {{max}} agents per message.",
+    "error_generic": "Quick-collab request failed."
   }
 }
