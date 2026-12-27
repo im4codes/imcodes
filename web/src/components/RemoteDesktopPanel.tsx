@@ -450,6 +450,31 @@ const TOUCH_TWO_FINGER_CLASSIFY_PX = 8;
 // Matches the virtual-mouse wheel handle's own gain (below), so two-finger
 // scroll on the video and dragging that handle feel the same.
 const TOUCH_TWO_FINGER_SCROLL_GAIN = 8;
+const REMOTE_DESKTOP_WHEEL_DELTA_LIMIT = 10_000;
+const REMOTE_DESKTOP_WHEEL_DELTA_LINE_PX = 40;
+const REMOTE_DESKTOP_WHEEL_DELTA_PAGE_PX = 400;
+
+function clampRemoteDesktopWheelDelta(raw: number, scale: number): number {
+  if (!Number.isFinite(raw)) return 0;
+  const scaled = raw * scale;
+  if (!Number.isFinite(scaled)) {
+    return raw < 0 ? -REMOTE_DESKTOP_WHEEL_DELTA_LIMIT : REMOTE_DESKTOP_WHEEL_DELTA_LIMIT;
+  }
+  return Math.max(-REMOTE_DESKTOP_WHEEL_DELTA_LIMIT, Math.min(REMOTE_DESKTOP_WHEEL_DELTA_LIMIT, scaled));
+}
+
+/** Normalize a browser WheelEvent axis delta into pixel-equivalent units so
+ * line-mode (1) and page-mode (2) wheels scroll remote screens reliably while
+ * pixel-mode (0) trackpad deltas stay exactly 1x and non-finite/overflowing
+ * values are safely sanitized within the protocol range. */
+export function normalizeRemoteDesktopWheelDelta(delta: number, deltaMode: number): number {
+  const scale = deltaMode === 1
+    ? REMOTE_DESKTOP_WHEEL_DELTA_LINE_PX
+    : deltaMode === 2
+      ? REMOTE_DESKTOP_WHEEL_DELTA_PAGE_PX
+      : 1;
+  return clampRemoteDesktopWheelDelta(delta, scale);
+}
 const REMOTE_DESKTOP_CONNECTION_STEPS = [
   'authorize',
   'worker',
@@ -2969,18 +2994,34 @@ function WebRtcRemoteDesktopPanel({
    * the remote scrolls down (revealing what is below), like scrolling a
    * page directly with a finger rather than a trackpad's inverted wheel. */
   const sendTwoFingerScroll = (gesture: TouchTwoFingerGesture, center: TouchPoint) => {
+    if (!snapshot.inputEnabled) {
+      gesture.lastCenter = center;
+      return;
+    }
     const dx = center.x - gesture.lastCenter.x;
     const dy = center.y - gesture.lastCenter.y;
-    gesture.lastCenter = center;
-    if (!snapshot.inputEnabled || (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5)) return;
+    if (!Number.isFinite(dx) || !Number.isFinite(dy)) {
+      gesture.lastCenter = center;
+      return;
+    }
+    // Keep lastCenter intact across sub-threshold frames so slow 120Hz
+    // two-finger drags accumulate until crossing 0.5px instead of dropping.
+    if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) return;
     const geometry = readPointerGeometry();
-    if (!geometry.stageRect) return;
+    if (!geometry.stageRect) {
+      gesture.lastCenter = center;
+      return;
+    }
     const clientPt = stageLocalCssToClientPoint(center.x, center.y, geometry.stageRect, geometry.metrics);
     const normalized = normalizedClientPoint(clientPt.x, clientPt.y, geometry);
-    if (!normalized) return;
+    if (!normalized) {
+      gesture.lastCenter = center;
+      return;
+    }
+    gesture.lastCenter = center;
     clientRef.current?.wheel(
-      -dx * TOUCH_TWO_FINGER_SCROLL_GAIN,
-      -dy * TOUCH_TWO_FINGER_SCROLL_GAIN,
+      clampRemoteDesktopWheelDelta(-dx, TOUCH_TWO_FINGER_SCROLL_GAIN),
+      clampRemoteDesktopWheelDelta(-dy, TOUCH_TWO_FINGER_SCROLL_GAIN),
       normalized.x,
       normalized.y,
     );
@@ -3680,7 +3721,12 @@ function WebRtcRemoteDesktopPanel({
     const point = normalizedPoint(event);
     if (!point) return;
     event.preventDefault();
-    clientRef.current?.wheel(event.deltaX, event.deltaY, point.x, point.y);
+    // Read deltaMode before deltaX/deltaY so browsers never mix units.
+    const deltaMode = event.deltaMode;
+    const deltaX = normalizeRemoteDesktopWheelDelta(event.deltaX, deltaMode);
+    const deltaY = normalizeRemoteDesktopWheelDelta(event.deltaY, deltaMode);
+    if (deltaX === 0 && deltaY === 0) return;
+    clientRef.current?.wheel(deltaX, deltaY, point.x, point.y);
   };
 
   const onKey = (event: KeyboardEvent, down: boolean) => {

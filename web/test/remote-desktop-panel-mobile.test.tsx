@@ -314,6 +314,7 @@ vi.mock('../src/components/FileBrowser.js', () => ({
 
 import {
   RemoteDesktopPanel,
+  normalizeRemoteDesktopWheelDelta,
   recommendRemoteDesktopDpiPercent,
   resolveRemoteDesktopBrowserOpenUrl,
 } from '../src/components/RemoteDesktopPanel.js';
@@ -9588,10 +9589,151 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
         expect(stageCopySpy).not.toHaveBeenCalled();
         expect(stageCutSpy).not.toHaveBeenCalled();
         rendered.stage.removeEventListener('copy', stageCopySpy);
-        rendered.stage.removeEventListener('cut', stageCutSpy);
+        rendered.stage.removeEventListener('cut', stageCopySpy);
       } finally {
         animationFrame.mockRestore();
       }
+    });
+
+    it('accumulates sub-pixel 120Hz two-finger scroll and clears residual deltas on control loss or display switch', async () => {
+      const rendered = await renderPanel();
+      pushDisplaySnapshot({ selectedDisplayId: EXTERNAL_DISPLAY_ID, inputEnabled: true });
+      wheel.mockClear();
+
+      // Lock into two-finger scroll phase by moving past the 8px classify threshold.
+      act(() => {
+        pointer(rendered.stage, 'pointerdown', { pointerId: 1, clientX: 120, clientY: 160 });
+        pointer(rendered.stage, 'pointerdown', { pointerId: 2, clientX: 280, clientY: 160 });
+        pointer(rendered.stage, 'pointermove', { pointerId: 1, clientX: 120, clientY: 150 });
+        pointer(rendered.stage, 'pointermove', { pointerId: 2, clientX: 280, clientY: 150 });
+      });
+      wheel.mockClear();
+
+      // 4 consecutive slow 120Hz frames of dy = -0.3px must accumulate and cross 0.5px twice.
+      let y = 150;
+      act(() => {
+        for (let i = 0; i < 4; i += 1) {
+          y -= 0.3;
+          pointer(rendered.stage, 'pointermove', { pointerId: 1, clientX: 120, clientY: y });
+          pointer(rendered.stage, 'pointermove', { pointerId: 2, clientX: 280, clientY: y });
+        }
+      });
+      expect(wheel).toHaveBeenCalled();
+      expect(wheel.mock.calls.length).toBeGreaterThanOrEqual(2);
+      for (const [dx, dy] of wheel.mock.calls) {
+        expect(dx).toBeCloseTo(0);
+        expect(dy).toBeGreaterThan(0);
+        expect(Number.isFinite(dy)).toBe(true);
+      }
+
+      // Lose control during scroll: lastCenter advances without sending, so regaining control does not jump.
+      wheel.mockClear();
+      pushDisplaySnapshot({ selectedDisplayId: EXTERNAL_DISPLAY_ID, inputEnabled: false });
+      act(() => {
+        pointer(rendered.stage, 'pointermove', { pointerId: 1, clientX: 120, clientY: 110 });
+        pointer(rendered.stage, 'pointermove', { pointerId: 2, clientX: 280, clientY: 110 });
+      });
+      expect(wheel).not.toHaveBeenCalled();
+      pushDisplaySnapshot({ selectedDisplayId: EXTERNAL_DISPLAY_ID, inputEnabled: true });
+      act(() => {
+        pointer(rendered.stage, 'pointermove', { pointerId: 1, clientX: 120, clientY: 110 });
+        pointer(rendered.stage, 'pointermove', { pointerId: 2, clientX: 280, clientY: 110 });
+      });
+      expect(wheel).not.toHaveBeenCalled();
+
+      // Switching displays clears any active two-finger gesture residual.
+      pushDisplaySnapshot({ selectedDisplayId: 'display-primary', inputEnabled: true });
+      wheel.mockClear();
+      act(() => {
+        pointer(rendered.stage, 'pointermove', { pointerId: 1, clientX: 120, clientY: 90 });
+        pointer(rendered.stage, 'pointermove', { pointerId: 2, clientX: 280, clientY: 90 });
+      });
+      expect(wheel).not.toHaveBeenCalled();
+    });
+
+    it('forwards horizontal two-finger scroll and normalized pixel/line/page wheel events on ext_* displays', async () => {
+      const rendered = await renderPanel();
+      pushDisplaySnapshot({ selectedDisplayId: EXTERNAL_DISPLAY_ID, inputEnabled: true });
+      expect(getImeInput(rendered.container)).not.toBeNull();
+
+      // Vertical finger pair moved horizontally avoids pinch classification.
+      wheel.mockClear();
+      act(() => {
+        pointer(rendered.stage, 'pointerdown', { pointerId: 1, clientX: 150, clientY: 100 });
+        pointer(rendered.stage, 'pointerdown', { pointerId: 2, clientX: 150, clientY: 260 });
+        pointer(rendered.stage, 'pointermove', { pointerId: 1, clientX: 162, clientY: 100 });
+        pointer(rendered.stage, 'pointermove', { pointerId: 2, clientX: 162, clientY: 260 });
+        pointer(rendered.stage, 'pointermove', { pointerId: 1, clientX: 180, clientY: 100 });
+        pointer(rendered.stage, 'pointermove', { pointerId: 2, clientX: 180, clientY: 260 });
+      });
+      expect(wheel).toHaveBeenCalled();
+      const [hDx, hDy] = wheel.mock.calls.at(-1)!;
+      expect(hDx).toBeLessThan(0);
+      expect(hDy).toBeCloseTo(0);
+
+      // Pixel mode (0): exact 1x sensitivity preserved.
+      wheel.mockClear();
+      fireEvent.wheel(rendered.stage, { clientX: 200, clientY: 150, deltaMode: 0, deltaX: -12.5, deltaY: 18.25 });
+      expect(wheel).toHaveBeenCalledTimes(1);
+      expect(wheel.mock.calls[0]!.slice(0, 2)).toEqual([-12.5, 18.25]);
+
+      // Line mode (1): scaled by 40x; deltaMode must be read before deltaX/deltaY.
+      wheel.mockClear();
+      const accessOrder: string[] = [];
+      const orderedWheel = new WheelEvent('wheel', { bubbles: true, cancelable: true, clientX: 200, clientY: 150 });
+      Object.defineProperty(orderedWheel, 'deltaMode', {
+        get() {
+          accessOrder.push('deltaMode');
+          return 1;
+        },
+      });
+      Object.defineProperty(orderedWheel, 'deltaX', {
+        get() {
+          accessOrder.push('deltaX');
+          return -1;
+        },
+      });
+      Object.defineProperty(orderedWheel, 'deltaY', {
+        get() {
+          accessOrder.push('deltaY');
+          return 3;
+        },
+      });
+      rendered.stage.dispatchEvent(orderedWheel);
+      expect(orderedWheel.defaultPrevented).toBe(true);
+      expect(accessOrder).toEqual(['deltaMode', 'deltaX', 'deltaY']);
+      expect(wheel).toHaveBeenCalledTimes(1);
+      expect(wheel.mock.calls[0]!.slice(0, 2)).toEqual([-40, 120]);
+
+      // Page mode (2): scaled by 400x.
+      wheel.mockClear();
+      fireEvent.wheel(rendered.stage, { clientX: 200, clientY: 150, deltaMode: 2, deltaX: 0, deltaY: -1 });
+      expect(wheel).toHaveBeenCalledTimes(1);
+      expect(wheel.mock.calls[0]!.slice(0, 2)).toEqual([0, -400]);
+
+      // NaN / Infinity inputs are sanitized and skipped when both axes become 0; overflow clamps finite.
+      wheel.mockClear();
+      const nonFiniteWheel = new WheelEvent('wheel', { bubbles: true, cancelable: true, clientX: 200, clientY: 150 });
+      Object.defineProperty(nonFiniteWheel, 'deltaMode', { value: 0 });
+      Object.defineProperty(nonFiniteWheel, 'deltaX', { value: Number.NaN });
+      Object.defineProperty(nonFiniteWheel, 'deltaY', { value: Number.POSITIVE_INFINITY });
+      rendered.stage.dispatchEvent(nonFiniteWheel);
+      expect(nonFiniteWheel.defaultPrevented).toBe(true);
+      expect(wheel).not.toHaveBeenCalled();
+
+      wheel.mockClear();
+      fireEvent.wheel(rendered.stage, { clientX: 200, clientY: 150, deltaMode: 1, deltaX: 1e308, deltaY: -1e308 });
+      expect(wheel).toHaveBeenCalledTimes(1);
+      expect(wheel.mock.calls[0]!.slice(0, 2)).toEqual([10_000, -10_000]);
+
+      expect(normalizeRemoteDesktopWheelDelta(12.5, 0)).toBe(12.5);
+      expect(normalizeRemoteDesktopWheelDelta(-3, 1)).toBe(-120);
+      expect(normalizeRemoteDesktopWheelDelta(1, 2)).toBe(400);
+      expect(normalizeRemoteDesktopWheelDelta(12, 99)).toBe(12);
+      expect(normalizeRemoteDesktopWheelDelta(Number.NaN, 1)).toBe(0);
+      expect(normalizeRemoteDesktopWheelDelta(Number.NEGATIVE_INFINITY, 2)).toBe(0);
+      expect(normalizeRemoteDesktopWheelDelta(1e308, 1)).toBe(10_000);
+      expect(normalizeRemoteDesktopWheelDelta(-1e308, 2)).toBe(-10_000);
     });
   });
 });
