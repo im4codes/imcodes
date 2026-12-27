@@ -474,38 +474,61 @@ export class TimelineDB {
    * quota/lock/private-mode blip must not strand on-disk history until a full
    * page reload.
    */
-  private async withSourceDbSharedLock<T>(fn: (db: IDBDatabase | null) => Promise<T>): Promise<T> {
+  private async withSourceDbSharedLock<T>(
+    fn: (db: IDBDatabase | null) => Promise<T>,
+    opts?: { cleanupGen?: number; onSuperseded?: () => T },
+  ): Promise<T> {
+    const expectedCleanupGen = opts?.cleanupGen ?? this.cleanupGen;
+    const isSuperseded = () => this.cleanupGen !== expectedCleanupGen;
+    const supersededValue = (): T => (opts?.onSuperseded ? opts.onSuperseded() : (undefined as T));
     // Open & recover BEFORE taking the shared mutation lock: recovery of a
     // ready staging DB requires the EXCLUSIVE lock, so holding 'shared' first
     // would deadlock under FIFO Web Locks.
-    if (this.compactPromise || !this.db) {
+    if (this.compactPromise || this.cleanupPromise || !this.db) {
       await this.ensureOpen();
     }
+    if (isSuperseded()) return supersededValue();
     for (let attempt = 0; attempt < 3; attempt += 1) {
       const res = await withOptionalCompactLock('shared', async () => {
-        const canRetry = !this._memoryOnly || (Date.now() - this.lastOpenFailureAt >= OPEN_RETRY_BACKOFF_MS);
+        if (isSuperseded()) {
+          return { retryOpen: false as const, value: supersededValue() };
+        }
+        const canRetry = !this.cleanupFailed
+          && (!this._memoryOnly || (Date.now() - this.lastOpenFailureAt >= OPEN_RETRY_BACKOFF_MS));
         if (!this.db && canRetry && attempt < 2) {
           return { retryOpen: true as const };
         }
+        if (isSuperseded()) {
+          return { retryOpen: false as const, value: supersededValue() };
+        }
         return { retryOpen: false as const, value: await fn(this.db) };
       });
+      if (isSuperseded()) return supersededValue();
       if (!res || !res.retryOpen) {
         return res ? res.value : fn(this.db);
       }
       await this.ensureOpen();
+      if (isSuperseded()) return supersededValue();
     }
+    if (isSuperseded()) return supersededValue();
     return fn(this.db);
   }
 
-  private async ensureOpen(): Promise<IDBDatabase | null> {
+  private async waitForPendingCleanup(): Promise<void> {
     while (this.cleanupPromise) {
       await this.cleanupPromise.catch(() => {});
     }
+  }
+
+  private async ensureOpen(): Promise<IDBDatabase | null> {
+    await this.waitForPendingCleanup();
     if (this.cleanupFailed) return null;
     if (!this.compactPromise && this.db) return this.db;
     if (this.compactPromise) {
       await this.compactPromise.catch(() => {});
     }
+    await this.waitForPendingCleanup();
+    if (this.cleanupFailed) return null;
     if (this.db) return this.db;
     if (this._memoryOnly) {
       if (Date.now() - this.lastOpenFailureAt < OPEN_RETRY_BACKOFF_MS) return null;
@@ -514,6 +537,8 @@ export class TimelineDB {
     }
     if (!this.openPromise) {
       const gen = this.openGen;
+      const startCleanupGen = this.cleanupGen;
+      const isSuperseded = () => gen !== this.openGen || this.cleanupGen !== startCleanupGen || this.cleanupFailed;
       this.openPromise = (async (): Promise<IDBDatabase | null> => {
         // Hold 'shared' while opening, probing staging, flushing memoryFallback,
         // and publishing `this.db`, so compaction's 'exclusive' lock can never
@@ -522,9 +547,12 @@ export class TimelineDB {
         // EXIT the 'shared' callback cleanly (no shared->exclusive upgrade), and
         // only then wait for 'exclusive-wait'.
         const sharedAttempt = await withOptionalCompactLock('shared', async () => {
+          if (isSuperseded()) {
+            return { needsExclusive: false as const, db: null as IDBDatabase | null };
+          }
           const db = await this.openInternal();
-          if (gen !== this.openGen) {
-            // A resetAndReopen() superseded this attempt — discard its side
+          if (isSuperseded()) {
+            // A resetAndReopen() or account cleanup superseded this attempt — discard its side
             // effects and close the now-orphaned connection (don't leak it).
             if (db) { try { db.close(); } catch { /* ignore */ } }
             return { needsExclusive: false as const, db: null as IDBDatabase | null };
@@ -542,13 +570,17 @@ export class TimelineDB {
             needsExclusive = true;
           }
 
+          if (isSuperseded()) {
+            try { db.close(); } catch { /* ignore */ }
+            return { needsExclusive: false as const, db: null as IDBDatabase | null };
+          }
           if (needsExclusive) {
             try { db.close(); } catch { /* ignore */ }
             return { needsExclusive: true as const, db: null as IDBDatabase | null };
           }
 
           this.db = db;
-          await this.flushMemoryFallbackToDb(db);
+          await this.flushMemoryFallbackToDb(db, startCleanupGen);
           return { needsExclusive: false as const, db };
         });
 
@@ -560,9 +592,9 @@ export class TimelineDB {
         // FIFO upgrade deadlock), recover + verify + retire staging, publish
         // `this.db`, and flush memoryFallback under exclusive protection.
         const recoveredDb = await withOptionalCompactLock('exclusive-wait', async () => {
-          if (gen !== this.openGen) return null;
+          if (isSuperseded()) return null;
           const fresh = await this.openInternal();
-          if (gen !== this.openGen) {
+          if (isSuperseded()) {
             if (fresh) { try { fresh.close(); } catch { /* ignore */ } }
             return null;
           }
@@ -573,11 +605,15 @@ export class TimelineDB {
             try { fresh.close(); } catch { /* ignore */ }
             throw err;
           }
+          if (isSuperseded()) {
+            try { fresh.close(); } catch { /* ignore */ }
+            return null;
+          }
           this.db = fresh;
-          await this.flushMemoryFallbackToDb(fresh);
+          await this.flushMemoryFallbackToDb(fresh, startCleanupGen);
           return fresh;
         });
-        if (recoveredDb === null && gen === this.openGen) {
+        if (recoveredDb === null && !isSuperseded()) {
           throw new Error('idb_compact_recovery_lock_unavailable');
         }
         return recoveredDb;
@@ -730,8 +766,9 @@ export class TimelineDB {
     });
   }
 
-  private async flushMemoryFallbackToDb(db: IDBDatabase): Promise<void> {
+  private async flushMemoryFallbackToDb(db: IDBDatabase, expectedCleanupGen = this.cleanupGen): Promise<void> {
     if (this.memoryFallback.size === 0) return;
+    if (this.cleanupGen !== expectedCleanupGen || this.cleanupFailed) return;
     const all: TimelineEvent[] = [];
     for (const events of this.memoryFallback.values()) {
       for (const event of events) all.push(event);
@@ -744,8 +781,11 @@ export class TimelineDB {
       // append-only instead of being overwritten in the bounded signal store.
       const conversation = all.filter((event) => !isLastValueTimelineEvent(event));
       const signals = all.filter((event) => isLastValueTimelineEvent(event));
+      if (this.cleanupGen !== expectedCleanupGen || this.cleanupFailed) return;
       if (conversation.length > 0) await txPutEventsPreservingCompleteness(db, conversation);
+      if (this.cleanupGen !== expectedCleanupGen || this.cleanupFailed) return;
       if (signals.length > 0) await txPutSignals(db, signals);
+      if (this.cleanupGen !== expectedCleanupGen || this.cleanupFailed) return;
       // Successful flush — drop the in-memory mirror. If a later write
       // fails it will repopulate the fallback for the next open cycle.
       this.memoryFallback.clear();
@@ -765,10 +805,15 @@ export class TimelineDB {
     events = events.filter(event => !isIncognitoSession(event.payload));
     if (events.length === 0) return;
 
+    const expectedCleanupGen = this.cleanupGen;
+    const isSuperseded = () => this.cleanupGen !== expectedCleanupGen;
     let needReopen = false;
     await this.withSourceDbSharedLock(async (db) => {
+      if (isSuperseded()) return;
       if (!db) {
-        for (const e of events) this.memPut(e);
+        if (!this.cleanupFailed) {
+          for (const e of events) this.memPut(e);
+        }
         return;
       }
 
@@ -781,15 +826,19 @@ export class TimelineDB {
         // Separate transactions on separate stores: a signal write must never be
         // able to hold up a conversation write, or a read of the other store.
         if (conversation.length > 0) await txPutEventsPreservingCompleteness(db, conversation);
+        if (isSuperseded()) return;
         if (signals.length > 0) await txPutSignals(db, signals);
       } catch (error) {
-        for (const e of events) this.memPut(e);
+        if (isSuperseded()) return;
+        if (!this.cleanupFailed) {
+          for (const e of events) this.memPut(e);
+        }
         if (this.handleDbFailure(db, error) === 'reopen') {
           needReopen = true;
         }
       }
-    });
-    if (needReopen) {
+    }, { cleanupGen: expectedCleanupGen });
+    if (needReopen && !isSuperseded() && !this.cleanupFailed) {
       // Reopen OUTSIDE the shared lock: recovery requires exclusive exclusion.
       // ensureOpen() flushes the fallback before it resolves so live events
       // arriving during a connection transition are never lost.
@@ -1003,13 +1052,18 @@ export class TimelineDB {
     rawEvents: TimelineEvent[],
   ): Promise<void> {
     if (rawSessionId === scopedKey || rawEvents.length === 0) return;
+    const expectedCleanupGen = this.cleanupGen;
+    const isSuperseded = () => this.cleanupGen !== expectedCleanupGen;
     const prior = this.pendingMigrations.get(scopedKey) ?? Promise.resolve();
     const run = prior
       .catch(() => {})
       .then(async () => {
+        if (isSuperseded() || this.cleanupFailed) return;
         try {
           await this.withSourceDbSharedLock(async (db) => {
+            if (isSuperseded()) return;
             if (!db) {
+              if (this.cleanupFailed) return;
               // Memory-only: move the in-memory copies under the scoped key.
               const rawList = this.memoryFallback.get(rawSessionId);
               const migratedIds = new Set<string>();
@@ -1060,12 +1114,17 @@ export class TimelineDB {
                 return tx;
               }, 'idb_migrate_timeout');
             } catch (error) {
+              if (isSuperseded()) return;
               this.handleDbFailure(db, error);
-              for (const event of rawEvents) this.memPut({ ...event, sessionId: scopedKey });
+              if (!this.cleanupFailed) {
+                for (const event of rawEvents) this.memPut({ ...event, sessionId: scopedKey });
+              }
             }
-          });
+          }, { cleanupGen: expectedCleanupGen });
         } finally {
-          this.migrationGenerations.set(scopedKey, (this.migrationGenerations.get(scopedKey) ?? 0) + 1);
+          if (!isSuperseded()) {
+            this.migrationGenerations.set(scopedKey, (this.migrationGenerations.get(scopedKey) ?? 0) + 1);
+          }
         }
       });
     const tracked = run.finally(() => {
@@ -1246,7 +1305,7 @@ export class TimelineDB {
         this.handleDbFailure(db, error);
         return null;
       }
-    });
+    }, { onSuperseded: () => null });
   }
 
   /**
@@ -1401,7 +1460,7 @@ export class TimelineDB {
         this.handleDbFailure(db, error);
         return null;
       }
-    });
+    }, { onSuperseded: () => null });
   }
 
   /**
@@ -1490,8 +1549,11 @@ export class TimelineDB {
     maxTotalRows?: number;
   }): Promise<TimelineCompactResult> {
     if (this.compactPromise) return this.compactPromise;
+    if (this.cleanupFailed) return { compacted: false, reason: 'cleanup_failed' };
+    if (this.cleanupPromise) return { compacted: false, reason: 'account_cleanup' };
     const startCleanupGen = this.cleanupGen;
-    const isCleanupSuperseded = () => this.cleanupGen !== startCleanupGen;
+    const isCleanupSuperseded = () => this.cleanupGen !== startCleanupGen || this.cleanupFailed || Boolean(this.cleanupPromise);
+    const supersededReason = () => (this.cleanupFailed ? 'cleanup_failed' : 'account_cleanup');
     const minUsage = opts?.minEstimatedUsageBytes ?? COMPACT_MIN_ESTIMATED_USAGE_BYTES;
     const maxRows = opts?.maxTotalRows ?? COMPACT_MAX_TOTAL_ROWS;
     if (!opts?.force) {
@@ -1511,7 +1573,7 @@ export class TimelineDB {
       }
       const lockedResult = await withOptionalCompactLock('exclusive', async (): Promise<TimelineCompactResult> => {
         if (isCleanupSuperseded()) {
-          return { compacted: false, reason: 'account_cleanup' };
+          return { compacted: false, reason: supersededReason() };
         }
         let usageBefore = 0;
         try {

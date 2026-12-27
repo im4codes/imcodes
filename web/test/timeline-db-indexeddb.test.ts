@@ -1709,5 +1709,87 @@ describe('TimelineDB — timeout heartbeat, wedged stall abort & recovery', () =
     expect(await db.getRecentEvents('srvA:deck_cd_brain', { limit: 10 })).toEqual([]);
     db.close();
   });
+
+  it('Round3 P0: drops queued pre-cleanup putEvents waiting on open/shared lock so old account data never enters disk or memoryFallback', async () => {
+    const db = new TimelineDB();
+    await db.open();
+
+    const prevLocks = (navigator as Navigator & { locks?: unknown }).locks;
+    let releaseShared!: () => void;
+    const sharedGate = new Promise<void>((r) => { releaseShared = r; });
+    let blockedFirstShared = false;
+    let lockChain = Promise.resolve();
+    Object.defineProperty(navigator, 'locks', {
+      configurable: true,
+      value: {
+        request: async (_name: string, opts: { mode?: string }, cb: (lock: unknown) => Promise<unknown>) => {
+          if (!blockedFirstShared && opts.mode === 'shared') {
+            blockedFirstShared = true;
+            await sharedGate;
+          }
+          const run = lockChain.then(() => cb({}));
+          lockChain = run.then(() => undefined, () => undefined);
+          return run;
+        },
+      },
+    });
+
+    try {
+      // Queue an old-account write that blocks on the shared lock before entering its callback.
+      const queuedWrite = db.putEvents([ev('stale-queued-acct-a', 'srvA:deck_cd_brain', 1000)]);
+      await new Promise((r) => setTimeout(r, 10));
+
+      // Account cleanup runs while the stale write is still queued.
+      const cleanupDone = db.clearAllForAccountCleanup();
+      releaseShared();
+      await Promise.all([queuedWrite, cleanupDone]);
+
+      expect(await db.getRecentEvents('srvA:deck_cd_brain', { limit: 10 })).toEqual([]);
+      const reopened = new TimelineDB();
+      await reopened.open();
+      expect(await reopened.getRecentEvents('srvA:deck_cd_brain', { limit: 10 })).toEqual([]);
+      reopened.close();
+    } finally {
+      releaseShared?.();
+      Object.defineProperty(navigator, 'locks', { configurable: true, value: prevLocks });
+    }
+  });
+
+  it('Round3 P0: compactIfBloated refuses to open, recover, or publish old DB when cleanup failed', async () => {
+    const db = new TimelineDB();
+    await db.open();
+    await db.putEvents([ev('undeleted-before-compact', 'srvA:deck_cd_brain', 1000)]);
+
+    const origDelete = indexedDB.deleteDatabase.bind(indexedDB);
+    indexedDB.deleteDatabase = (() => {
+      const fakeReq: Record<string, unknown> = {};
+      setTimeout(() => {
+        if (typeof fakeReq.onerror === 'function') (fakeReq.onerror as () => void)();
+      }, 0);
+      return fakeReq as unknown as IDBOpenDBRequest;
+    }) as typeof indexedDB.deleteDatabase;
+
+    const prevLocks = (navigator as Navigator & { locks?: unknown }).locks;
+    Object.defineProperty(navigator, 'locks', {
+      configurable: true,
+      value: {
+        request: async (_name: string, _opts: { mode?: string; ifAvailable?: boolean }, cb: (lock: unknown) => Promise<unknown>) => cb({}),
+      },
+    });
+
+    try {
+      await db.clearAllForAccountCleanup();
+      const compactRes = await db.compactIfBloated({ force: true });
+      expect(compactRes.compacted).toBe(false);
+      expect(compactRes.reason).toBe('cleanup_failed');
+      expect(await db.resetAndReopen()).toBeNull();
+      expect(await db.getRecentEvents('srvA:deck_cd_brain', { limit: 10 })).toEqual([]);
+    } finally {
+      indexedDB.deleteDatabase = origDelete;
+      Object.defineProperty(navigator, 'locks', { configurable: true, value: prevLocks });
+    }
+    await db.clearAllForAccountCleanup();
+    db.close();
+  });
 });
 
