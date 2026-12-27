@@ -949,4 +949,60 @@ describe('module-level cache & singleton cross-account / cross-relay isolation',
       idbDeleteSpy.mockRestore();
     }
   });
+
+  it('falls back to legacy unscoped model preference keys only without explicit scope and purges them on logout/account switch', async () => {
+    for (const mode of ['A->B', 'A->null->B', 'origin-switch'] as const) {
+      localStorage.clear();
+      sessionStorage.clear();
+      vi.resetModules();
+
+      const freshApi = await import('../src/api.js');
+      const freshCodex = await import('../src/codex-model-preference.js');
+      const freshAgy = await import('../src/agy-model-preference.js');
+
+      freshApi.configure('https://origin-1.example.test');
+      freshApi.configureExpectedUserId('user-a');
+
+      // Seed legacy pre-upgrade bare keys (both session-specific and default)
+      localStorage.setItem('imcodes-codex-model', 'gpt-legacy-default');
+      localStorage.setItem('imcodes-codex-model:deck_a_codex', 'gpt-legacy-session');
+      localStorage.setItem('imcodes-agy-model', 'gemini-legacy-default');
+      localStorage.setItem('imcodes-agy-model:deck_a_agy', 'gemini-legacy-session');
+
+      // Without explicit scope, legacy keys are readable on cold start
+      expect(freshCodex.loadCodexModelPreference('deck_a_codex')).toBe('gpt-legacy-session');
+      expect(freshCodex.loadCodexModelPreference('other_session')).toBe('gpt-legacy-default');
+      expect(freshAgy.loadAgyModelPreference('deck_a_agy')).toBe('gemini-legacy-session');
+      expect(freshAgy.loadAgyModelPreference('other_session')).toBe('gemini-legacy-default');
+
+      // With explicit scope (externalRelayOrigin or accountUserId), legacy bare keys must NEVER leak
+      expect(freshCodex.loadCodexModelPreference('deck_a_codex', { externalRelayOrigin: 'https://relay-ext.example.test' })).toBeNull();
+      expect(freshCodex.loadCodexModelPreference('deck_a_codex', { accountUserId: 'user-other' })).toBeNull();
+      expect(freshAgy.loadAgyModelPreference('deck_a_agy', { externalRelayOrigin: 'https://relay-ext.example.test' })).toBeNull();
+      expect(freshAgy.loadAgyModelPreference('deck_a_agy', { accountUserId: 'user-other' })).toBeNull();
+
+      // Switch account / logout / switch origin -> ALL legacy bare keys must be purged
+      if (mode === 'A->B') {
+        freshApi.configureExpectedUserId('user-b');
+      } else if (mode === 'A->null->B') {
+        freshApi.configureExpectedUserId(null);
+        expect(localStorage.getItem('imcodes-codex-model')).toBeNull();
+        expect(localStorage.getItem('imcodes-codex-model:deck_a_codex')).toBeNull();
+        expect(localStorage.getItem('imcodes-agy-model')).toBeNull();
+        expect(localStorage.getItem('imcodes-agy-model:deck_a_agy')).toBeNull();
+        freshApi.configureExpectedUserId('user-b');
+      } else {
+        freshApi.configure('https://origin-2.example.test');
+      }
+
+      expect(localStorage.getItem('imcodes-codex-model')).toBeNull();
+      expect(localStorage.getItem('imcodes-codex-model:deck_a_codex')).toBeNull();
+      expect(localStorage.getItem('imcodes-agy-model')).toBeNull();
+      expect(localStorage.getItem('imcodes-agy-model:deck_a_agy')).toBeNull();
+      expect(freshCodex.loadCodexModelPreference('deck_a_codex')).toBeNull();
+      expect(freshCodex.loadCodexModelPreference()).toBeNull();
+      expect(freshAgy.loadAgyModelPreference('deck_a_agy')).toBeNull();
+      expect(freshAgy.loadAgyModelPreference()).toBeNull();
+    }
+  });
 });

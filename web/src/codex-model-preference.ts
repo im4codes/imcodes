@@ -68,14 +68,26 @@ function getSessionPreferenceKey(sessionName: string | null | undefined, scope?:
   return `${CODEX_MODEL_SESSION_STORAGE_PREFIX}scope:${authKey}:${encodeURIComponent(trimmed)}`;
 }
 
+function hasExplicitScope(scope?: ModelPreferenceScope): boolean {
+  return Boolean(scope?.externalRelayOrigin?.trim() || scope?.accountUserId?.trim());
+}
+
 export function loadCodexModelPreference(sessionName?: string | null, scope?: ModelPreferenceScope): string | null {
   ensureAuthCleanup();
-  const sessionKey = getSessionPreferenceKey(sessionName, scope);
+  const trimmed = sessionName?.trim() || null;
+  const sessionKey = getSessionPreferenceKey(trimmed, scope);
   if (sessionKey) {
     const sessionValue = readStorageValue(sessionKey);
     if (sessionValue) return sessionValue;
   }
-  return readStorageValue(getScopedDefaultKey(scope));
+  const scopedDefault = readStorageValue(getScopedDefaultKey(scope));
+  if (scopedDefault) return scopedDefault;
+  if (hasExplicitScope(scope)) return null;
+  if (trimmed) {
+    const legacySessionValue = readStorageValue(`${CODEX_MODEL_SESSION_STORAGE_PREFIX}${trimmed}`);
+    if (legacySessionValue) return legacySessionValue;
+  }
+  return readStorageValue(CODEX_MODEL_STORAGE_KEY);
 }
 
 export function saveCodexModelPreference(model: string, sessionName?: string | null, scope?: ModelPreferenceScope): void {

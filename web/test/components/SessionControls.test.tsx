@@ -20,6 +20,7 @@ import { applyUiScale } from '../../src/ui-scale.js';
 import { __resetPrefCacheForTests } from '../../src/hooks/usePref.js';
 import { PREF_KEY_AUTO_DICTATE_ON_FOCUS } from '../../src/constants/prefs.js';
 import { setFileRelayUser } from '../../src/r2-relay-preference.js';
+import { loadAgyModelPreference } from '../../src/agy-model-preference.js';
 
 const DEFAULT_INNER_WIDTH = 1280;
 const { mockI18n, directFileTransferMocks, voiceOverlayMock } = vi.hoisted(() => ({
@@ -13027,8 +13028,10 @@ afterEach(() => {
       sessionName: 'agy-sdk-session',
       text: '/model gemini-2.5-flash',
     });
-    expect(localStorage.getItem('imcodes-agy-model')).toBe('gemini-2.5-flash');
-    expect(localStorage.getItem('imcodes-agy-model:agy-sdk-session')).toBe('gemini-2.5-flash');
+    expect(loadAgyModelPreference()).toBe('gemini-2.5-flash');
+    expect(loadAgyModelPreference('agy-sdk-session')).toBe('gemini-2.5-flash');
+    expect(localStorage.getItem('imcodes-agy-model')).toBeNull();
+    expect(localStorage.getItem('imcodes-agy-model:agy-sdk-session')).toBeNull();
   });
 
   it('shortens long multi-segment agy-sdk model labels on the selector pill while keeping full IDs in title and /model commands', async () => {
