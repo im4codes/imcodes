@@ -2,7 +2,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { createMemoryMcpServer } from '../../src/daemon/memory-mcp-server.js';
-import { cloneExtraPreservingSymbols, readAbortSignalSafely } from '../../src/daemon/mcp-tool-discovery.js';
+import {
+  appendStructuredContentTextBlock,
+  cloneExtraPreservingSymbols,
+  readAbortSignalSafely,
+} from '../../src/daemon/mcp-tool-discovery.js';
 import { MemoryMcpResourceGuard } from '../../src/daemon/memory-mcp-resource-guard.js';
 import { MEMORY_MCP_RESOURCE_ERROR } from '../../shared/session-resource-lifecycle.js';
 import {
@@ -16,7 +20,9 @@ import { MCP_TOOL_DISCOVERY_NAME } from '../../shared/mcp-tool-discovery.js';
 import {
   MCP_EXTENSIONS_API_PATH,
   MCP_EXTENSIONS_INVOKE_API_PATH,
+  REMOTE_MCP_EXTENSION_MAX_TEXT_CHARS,
   type RemoteMcpExtensionCatalogResponse,
+  type RemoteMcpExtensionContentBlock,
   type RemoteMcpToolDescriptor,
 } from '../../shared/mcp-extensions.js';
 import { matchDaemonTokenRoute } from '../../shared/daemon-token-routes.js';
@@ -1101,6 +1107,285 @@ describe('stdio resource guard symbol preservation & security boundaries', () =>
       expect(JSON.stringify(res)).toContain(MEMORY_MCP_RESOURCE_ERROR.CONCURRENCY_LIMIT);
       // Outer slot must still be released cleanly afterwards.
       expect(await resourceGuard.run('after-nested-limit', async () => 'ok')).toBe('ok');
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+});
+
+describe('appendStructuredContentTextBlock and stdio remote extension JSON mirroring', () => {
+  const stdioCaller: McpRuntimeCaller = {
+    userId: 'user-owner',
+    transport: 'stdio',
+    namespace: {
+      scope: 'personal',
+      projectId: 'repo-1',
+      userId: 'user-owner',
+    },
+  };
+
+  function makeStdioGuard(maxConcurrent = 2, requestTimeoutMs = 5_000): MemoryMcpResourceGuard {
+    return new MemoryMcpResourceGuard({
+      maxConcurrent,
+      maxRssBytes: Number.MAX_SAFE_INTEGER,
+      requestTimeoutMs,
+    });
+  }
+
+  it('appends serialized JSON without mutating input and deduplicates exact and equivalent JSON blocks', () => {
+    const structured = { items: [{ id: 'a', ok: true }], total: 1 };
+    const summaryContent: RemoteMcpExtensionContentBlock[] = [{ type: 'text', text: '1 item(s)' }];
+    const appended = appendStructuredContentTextBlock(summaryContent, structured);
+    expect(summaryContent).toEqual([{ type: 'text', text: '1 item(s)' }]);
+    expect(appended).toEqual([
+      { type: 'text', text: '1 item(s)' },
+      { type: 'text', text: JSON.stringify(structured) },
+    ]);
+
+    // Empty content -> single JSON text block
+    expect(appendStructuredContentTextBlock([], structured)).toEqual([
+      { type: 'text', text: JSON.stringify(structured) },
+    ]);
+
+    // undefined structuredContent -> returns exact same reference untouched
+    expect(appendStructuredContentTextBlock(summaryContent, undefined)).toBe(summaryContent);
+
+    // Non-JSON text / invalid JSON brace prefix never throws and still appends
+    const invalidJsonBlocks: RemoteMcpExtensionContentBlock[] = [{ type: 'text', text: '{invalid' }];
+    expect(appendStructuredContentTextBlock(invalidJsonBlocks, structured)).toEqual([
+      { type: 'text', text: '{invalid' },
+      { type: 'text', text: JSON.stringify(structured) },
+    ]);
+
+    // Invalid JSON followed later by a valid equivalent JSON block -> deduplicates without throwing
+    const invalidThenValid: RemoteMcpExtensionContentBlock[] = [
+      { type: 'text', text: '{not-valid-json' },
+      { type: 'text', text: '{\n  "total": 1,\n  "items": [{ "ok": true, "id": "a" }]\n}' },
+    ];
+    expect(appendStructuredContentTextBlock(invalidThenValid, structured)).toBe(invalidThenValid);
+
+    // Exact JSON (and whitespace-padded exact JSON) -> deduplicates
+    const exactBlock: RemoteMcpExtensionContentBlock[] = [
+      { type: 'text', text: `  ${JSON.stringify(structured)}  ` },
+    ];
+    expect(appendStructuredContentTextBlock(exactBlock, structured)).toBe(exactBlock);
+
+    // Serialization failure (circular ref / throwing getter) -> returns content untouched
+    const circular: Record<string, unknown> = {};
+    circular.self = circular;
+    expect(appendStructuredContentTextBlock(summaryContent, circular)).toBe(summaryContent);
+    const throwingObj: Record<string, unknown> = {};
+    Object.defineProperty(throwingObj, 'boom', {
+      enumerable: true,
+      get() {
+        throw new Error('serialize-boom');
+      },
+    });
+    expect(appendStructuredContentTextBlock(summaryContent, throwingObj)).toBe(summaryContent);
+
+    // Size ceiling: exact REMOTE_MCP_EXTENSION_MAX_TEXT_CHARS appends; +1 skips
+    const wrapperOverhead = JSON.stringify({ data: '' }).length;
+    const exactPayload = { data: 'x'.repeat(REMOTE_MCP_EXTENSION_MAX_TEXT_CHARS - wrapperOverhead) };
+    expect(JSON.stringify(exactPayload).length).toBe(REMOTE_MCP_EXTENSION_MAX_TEXT_CHARS);
+    const atLimit = appendStructuredContentTextBlock(summaryContent, exactPayload);
+    expect(atLimit).toHaveLength(2);
+    expect(atLimit[1]).toEqual({ type: 'text', text: JSON.stringify(exactPayload) });
+
+    const overPayload = { data: 'x'.repeat(REMOTE_MCP_EXTENSION_MAX_TEXT_CHARS - wrapperOverhead + 1) };
+    expect(JSON.stringify(overPayload).length).toBe(REMOTE_MCP_EXTENSION_MAX_TEXT_CHARS + 1);
+    expect(appendStructuredContentTextBlock(summaryContent, overPayload)).toBe(summaryContent);
+
+    // Own "__proto__" key in JSON must NOT falsely deduplicate against an object missing it
+    const withOwnProto = JSON.parse('{"__proto__":{"a":1,"b":2}}') as Record<string, unknown>;
+    const emptyJsonContent: RemoteMcpExtensionContentBlock[] = [{ type: 'text', text: '{}' }];
+    const protoAppended = appendStructuredContentTextBlock(emptyJsonContent, withOwnProto);
+    expect(protoAppended).toHaveLength(2);
+    expect(protoAppended[1]).toEqual({ type: 'text', text: '{"__proto__":{"a":1,"b":2}}' });
+
+    const matchingProtoContent: RemoteMcpExtensionContentBlock[] = [
+      { type: 'text', text: '{\n  "__proto__": { "b": 2, "a": 1 }\n}' },
+    ];
+    expect(appendStructuredContentTextBlock(matchingProtoContent, withOwnProto)).toBe(matchingProtoContent);
+
+    // Array structuredContent equivalence
+    const arr = [{ b: 2, a: 1 }];
+    const prettyArr: RemoteMcpExtensionContentBlock[] = [{ type: 'text', text: '[ { "a": 1, "b": 2 } ]' }];
+    expect(appendStructuredContentTextBlock(prettyArr, arr)).toBe(prettyArr);
+  });
+
+  it('mirrors structuredContent into content for direct and fallbackCall stdio invocations across summary, image, dedup, empty, and error responses', async () => {
+    const pngBase64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+    type MockMode = 'summary' | 'image_summary' | 'pretty_dup' | 'empty' | 'error' | 'undefined' | 'oversized';
+    let mode: MockMode = 'summary';
+    const oversizedWrapper = JSON.stringify({ data: '' }).length;
+    const oversizedValue = { data: 'z'.repeat(REMOTE_MCP_EXTENSION_MAX_TEXT_CHARS - oversizedWrapper + 1) };
+
+    const remoteMcpExtensions: RemoteMcpExtensionsClient = {
+      list: async () => ({
+        status: 'ok',
+        catalogGeneration: 1,
+        partitionKey: 'part-compat',
+        catalog: {
+          groups: [{ id: 'node_tools', summary: 'Controlled node external tools.' }],
+          tools: [makeRemoteTool([{ serverId: 'srv-a', nodeId: 'node-a', sourceId: 'src-a' }])],
+        },
+      }),
+      invoke: async () => {
+        switch (mode) {
+          case 'summary':
+            return {
+              content: [{ type: 'text', text: '8 item(s)' }],
+              structuredContent: { items: [{ id: 'dev-1' }, { id: 'dev-2' }], total: 8 },
+            };
+          case 'image_summary':
+            return {
+              content: [
+                { type: 'image', data: pngBase64, mimeType: 'image/png' },
+                { type: 'text', text: 'screenshot ready' },
+              ],
+              structuredContent: { width: 1080, height: 1920 },
+            };
+          case 'pretty_dup':
+            return {
+              content: [{ type: 'text', text: '{\n  "total": 8,\n  "items": [\n    { "id": "dev-1" }\n  ]\n}' }],
+              structuredContent: { items: [{ id: 'dev-1' }], total: 8 },
+            };
+          case 'empty':
+            return {
+              content: [],
+              structuredContent: { status: 'ready', count: 3 },
+            };
+          case 'error':
+            return {
+              content: [{ type: 'text', text: 'operation failed' }],
+              structuredContent: { code: 'E_BUSY', retryable: true },
+              isError: true,
+            };
+          case 'undefined':
+            return {
+              content: [{ type: 'text', text: 'plain only' }],
+            };
+          case 'oversized':
+            return {
+              content: [{ type: 'text', text: 'large payload' }],
+              structuredContent: oversizedValue,
+            };
+        }
+      },
+    };
+
+    const server = createMemoryMcpServer(
+      stdioCaller,
+      {
+        memorySearchOptions: { loadCredentials: async () => null },
+        aliasClientOptions: { loadCredential: async () => null },
+      },
+      {},
+      {},
+      {
+        remoteMcpExtensions,
+        resourceGuard: makeStdioGuard(2, 5_000),
+      },
+    );
+    const client = new Client({ name: 'stdio-structured-compat-client', version: '1.0.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await server.connect(serverTransport);
+    await client.connect(clientTransport);
+
+    try {
+      // 1. Summary-only + structuredContent via mcp_tool_search(fallbackCall)
+      mode = 'summary';
+      const expectedSummary = { items: [{ id: 'dev-1' }, { id: 'dev-2' }], total: 8 };
+      const fbSummary = await client.callTool({
+        name: MCP_TOOL_DISCOVERY_NAME,
+        arguments: {
+          query: 'node_ping_tool',
+          fallbackCall: { name: 'node_ping_tool', arguments: { machine: 'node-a', label: 'fb' } },
+        },
+      });
+      expect(fbSummary.isError).toBeUndefined();
+      expect(fbSummary.structuredContent).toEqual(expectedSummary);
+      expect(fbSummary.content).toEqual([
+        { type: 'text', text: '8 item(s)' },
+        { type: 'text', text: JSON.stringify(expectedSummary) },
+      ]);
+
+      // 2. Summary-only + structuredContent via direct tools/call
+      const directSummary = await client.callTool({
+        name: 'node_ping_tool',
+        arguments: { machine: 'node-a', label: 'direct' },
+      });
+      expect(directSummary.isError).toBeUndefined();
+      expect(directSummary.structuredContent).toEqual(expectedSummary);
+      expect(directSummary.content).toEqual([
+        { type: 'text', text: '8 item(s)' },
+        { type: 'text', text: JSON.stringify(expectedSummary) },
+      ]);
+
+      // 3. Image + summary text + structuredContent preserves block order and appends JSON
+      mode = 'image_summary';
+      const imageRes = await client.callTool({
+        name: 'node_ping_tool',
+        arguments: { machine: 'node-a' },
+      });
+      expect(imageRes.content).toEqual([
+        { type: 'image', data: pngBase64, mimeType: 'image/png' },
+        { type: 'text', text: 'screenshot ready' },
+        { type: 'text', text: JSON.stringify({ width: 1080, height: 1920 }) },
+      ]);
+      expect(imageRes.structuredContent).toEqual({ width: 1080, height: 1920 });
+
+      // 4. Pretty-printed / key-reordered equivalent JSON is not duplicated
+      mode = 'pretty_dup';
+      const dupRes = await client.callTool({
+        name: 'node_ping_tool',
+        arguments: { machine: 'node-a' },
+      });
+      expect(dupRes.content).toHaveLength(1);
+      expect(dupRes.structuredContent).toEqual({ items: [{ id: 'dev-1' }], total: 8 });
+
+      // 5. Empty content produces single JSON text block
+      mode = 'empty';
+      const emptyRes = await client.callTool({
+        name: 'node_ping_tool',
+        arguments: { machine: 'node-a' },
+      });
+      expect(emptyRes.content).toEqual([
+        { type: 'text', text: JSON.stringify({ status: 'ready', count: 3 }) },
+      ]);
+      expect(emptyRes.structuredContent).toEqual({ status: 'ready', count: 3 });
+
+      // 6. Error response with structuredContent mirrors structured error details into content
+      mode = 'error';
+      const errRes = await client.callTool({
+        name: 'node_ping_tool',
+        arguments: { machine: 'node-a' },
+      });
+      expect(errRes.isError).toBe(true);
+      expect(errRes.structuredContent).toEqual({ code: 'E_BUSY', retryable: true });
+      expect(errRes.content).toEqual([
+        { type: 'text', text: 'operation failed' },
+        { type: 'text', text: JSON.stringify({ code: 'E_BUSY', retryable: true }) },
+      ]);
+
+      // 7. Undefined structuredContent leaves content untouched
+      mode = 'undefined';
+      const undefRes = await client.callTool({
+        name: 'node_ping_tool',
+        arguments: { machine: 'node-a' },
+      });
+      expect(undefRes.content).toEqual([{ type: 'text', text: 'plain only' }]);
+      expect(undefRes.structuredContent).toBeUndefined();
+
+      // 8. Oversized structuredContent exceeding REMOTE_MCP_EXTENSION_MAX_TEXT_CHARS skips appending safely
+      mode = 'oversized';
+      const overRes = await client.callTool({
+        name: 'node_ping_tool',
+        arguments: { machine: 'node-a' },
+      });
+      expect(overRes.content).toEqual([{ type: 'text', text: 'large payload' }]);
+      expect(overRes.structuredContent).toEqual(oversizedValue);
     } finally {
       await client.close();
       await server.close();

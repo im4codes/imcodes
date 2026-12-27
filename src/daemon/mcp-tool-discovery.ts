@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import type { McpServer, RegisteredTool } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { normalizeObjectSchema, safeParseAsync } from '@modelcontextprotocol/sdk/server/zod-compat.js';
 import { toJsonSchemaCompat } from '@modelcontextprotocol/sdk/server/zod-json-schema-compat.js';
@@ -27,10 +28,12 @@ import {
   RETIRED_SUPERVISION_MCP_MESSAGE,
   RETIRED_SUPERVISION_MCP_TOOL_SET,
 } from '../../shared/memory-mcp-contracts.js';
-import type {
-  RemoteMcpExtensionCatalogResponse,
-  RemoteMcpToolDescriptor,
-  RemoteMcpToolTargetMachine,
+import {
+  REMOTE_MCP_EXTENSION_MAX_TEXT_CHARS,
+  type RemoteMcpExtensionCatalogResponse,
+  type RemoteMcpExtensionContentBlock,
+  type RemoteMcpToolDescriptor,
+  type RemoteMcpToolTargetMachine,
 } from '../../shared/mcp-extensions.js';
 import {
   EXTERNAL_MCP_TARGET_MACHINE_ARG,
@@ -116,6 +119,78 @@ export function cloneExtraPreservingSymbols(
     });
   }
   return nextExtra;
+}
+
+/**
+ * Append a serialized JSON text block for `structuredContent` on remote MCP extension
+ * results when no existing text block already carries semantically equivalent JSON.
+ * Preserves existing block order and immutability, skips oversized payloads exceeding
+ * `REMOTE_MCP_EXTENSION_MAX_TEXT_CHARS`, and verifies exact structural equality with
+ * `isDeepStrictEqual` after canonical comparison so JSON own `"__proto__"` keys cannot
+ * cause false deduplication.
+ */
+export function appendStructuredContentTextBlock(
+  content: RemoteMcpExtensionContentBlock[],
+  structuredContent: unknown,
+): RemoteMcpExtensionContentBlock[] {
+  if (structuredContent === undefined) {
+    return content;
+  }
+  let serialized: string;
+  try {
+    const raw = JSON.stringify(structuredContent);
+    if (typeof raw !== 'string' || raw.length === 0) {
+      return content;
+    }
+    serialized = raw;
+  } catch {
+    return content;
+  }
+  if (serialized.length > REMOTE_MCP_EXTENSION_MAX_TEXT_CHARS) {
+    return content;
+  }
+  let parsedTargetLoaded = false;
+  let parsedTarget: unknown;
+  let canonicalTarget: string | undefined;
+  const ensureTargetComparison = (): boolean => {
+    if (parsedTargetLoaded) {
+      return canonicalTarget !== undefined;
+    }
+    parsedTargetLoaded = true;
+    try {
+      parsedTarget = JSON.parse(serialized);
+      canonicalTarget = canonicalJsonStringify(parsedTarget);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  for (const block of content) {
+    if (block.type !== 'text') continue;
+    if (block.text === serialized) {
+      return content;
+    }
+    const trimmed = block.text.trim();
+    if (trimmed === serialized) {
+      return content;
+    }
+    if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) {
+      continue;
+    }
+    let parsedBlock: unknown;
+    try {
+      parsedBlock = JSON.parse(trimmed);
+    } catch {
+      continue;
+    }
+    if (!ensureTargetComparison()) {
+      continue;
+    }
+    if (canonicalJsonStringify(parsedBlock) === canonicalTarget && isDeepStrictEqual(parsedBlock, parsedTarget)) {
+      return content;
+    }
+  }
+  return [...content, { type: 'text', text: serialized }];
 }
 
 interface RegisteredRemoteEntry {
@@ -977,7 +1052,7 @@ export function registerMcpToolDiscovery(
           immutableBinding,
         );
         return {
-          content: resp.content,
+          content: appendStructuredContentTextBlock(resp.content, resp.structuredContent),
           ...(resp.structuredContent !== undefined ? { structuredContent: resp.structuredContent } : {}),
           ...(resp.isError !== undefined ? { isError: resp.isError } : {}),
         };
