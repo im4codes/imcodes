@@ -7772,8 +7772,14 @@ Connection: close\r\n\r\n"
     #[tokio::test]
     async fn external_mcp_invoke_is_privileged_dispatches_and_cancels_on_revocation() {
         assert!(is_privileged_command(EXTERNAL_MCP_INVOKE_MSG));
-        let dir = std::env::temp_dir().join(format!("imcodes_ext_mcp_ws_{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        let dir = crate::external_mcp::short_unix_socket_test_dir("ws");
+        #[cfg(not(unix))]
+        let dir = {
+            let p = std::env::temp_dir().join(format!("imcodes_ext_mcp_ws_{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&p).unwrap();
+            p
+        };
         let cfg = EdgeConfig {
             credential_path: crate::config::default_credential_path(&dir),
             state_dir: dir.clone(),

@@ -4463,15 +4463,9 @@ mod tests {
             }
         }
 
-        fn temp_dir(prefix: &str) -> PathBuf {
-            let p = std::env::temp_dir().join(format!("{prefix}_{}", Uuid::new_v4()));
-            std::fs::create_dir_all(&p).unwrap();
-            p
-        }
-
         #[tokio::test]
         async fn end_to_end_unseen_auth_true_v1_wire_cancel_and_reauth() {
-            let dir = temp_dir("imcodes_ext_mcp_e2e");
+            let dir = short_unix_socket_test_dir("e2e");
             let provider = MockProvider::start(&dir, "mock-prov-1", 10_000).await;
             let mgr = Arc::new(ExternalMcpManager::with_dir_override(Some(dir.clone())));
             let (out_tx, mut out_rx) = mpsc::unbounded_channel();
@@ -4718,7 +4712,7 @@ mod tests {
             };
 
             // Case 1: 64 shared tools in src-a & src-b + 1 unique tool in src-c -> MUST publish 65 tools
-            let dedup_dir = temp_dir("imcodes_ext_mcp_dedup_65");
+            let dedup_dir = short_unix_socket_test_dir("d65");
             let prov_a =
                 MockProvider::start_with_tools(&dedup_dir, "src-a", 10, mk_tools("shared", 64))
                     .await;
@@ -4770,7 +4764,7 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dedup_dir);
 
             // Case 2: 64 unique in src-a + 64 unique in src-b + 1 unique in src-c -> MUST cap at 128
-            let cap_dir = temp_dir("imcodes_ext_mcp_cap_128");
+            let cap_dir = short_unix_socket_test_dir("c128");
             let cap_a =
                 MockProvider::start_with_tools(&cap_dir, "src-a", 10, mk_tools("tool_a", 64)).await;
             let cap_b =
@@ -4794,8 +4788,8 @@ mod tests {
 
         #[tokio::test]
         async fn rejects_symlinks_with_trailing_slashes_and_handles_fifo_without_blocking() {
-            let real_dir = temp_dir("imcodes_ext_mcp_real");
-            let sym_parent = temp_dir("imcodes_ext_mcp_sym_parent");
+            let real_dir = short_unix_socket_test_dir("real");
+            let sym_parent = short_unix_socket_test_dir("symp");
             let sym_dir = sym_parent.join("link");
             symlink(&real_dir, &sym_dir).unwrap();
 
@@ -4832,13 +4826,13 @@ mod tests {
             assert_eq!(emitted["sources"][0]["sourceId"], "sym-prov");
 
             // Symlinked descriptor and symlinked socket rejected
-            let other_dir = temp_dir("imcodes_ext_mcp_other");
+            let other_dir = short_unix_socket_test_dir("oth");
             symlink(&provider.descriptor_path, other_dir.join("sym-prov.json")).unwrap();
             symlink(&provider.sock_path, other_dir.join("sym-prov.sock")).unwrap();
             let mgr_sym_file = ExternalMcpManager::with_dir_override(Some(other_dir.clone()));
             assert!(mgr_sym_file.refresh_and_emit(&out_tx, &auth_rx).await.is_none());
 
-            let sock_sym_dir = temp_dir("imcodes_ext_mcp_sock_sym");
+            let sock_sym_dir = short_unix_socket_test_dir("ssym");
             std::fs::copy(&provider.descriptor_path, sock_sym_dir.join("sym-prov.json")).unwrap();
             symlink(&provider.sock_path, sock_sym_dir.join("sym-prov.sock")).unwrap();
             let mgr_sym_sock = ExternalMcpManager::with_dir_override(Some(sock_sym_dir.clone()));
@@ -4855,5 +4849,49 @@ mod tests {
             let _ = std::fs::remove_dir_all(&other_dir);
             let _ = std::fs::remove_dir_all(&sock_sym_dir);
         }
+
+        #[test]
+        fn short_unix_socket_test_dir_stays_under_macos_sun_len() {
+            let dir = short_unix_socket_test_dir("e2e");
+            let sock = derive_unix_socket_path(&dir, "mock-prov-1").unwrap();
+            let sock_len = sock.as_os_str().len();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(
+                sock_len < 96,
+                "expected derived socket path < 96 bytes (got {sock_len}: {})",
+                sock.display()
+            );
+
+            let long_macos_tmp = Path::new("/var/folders/xx/123456789012345678901234567890/T/");
+            let picked_long = pick_short_unix_socket_test_base(long_macos_tmp);
+            assert!(
+                picked_long.as_os_str().len() <= 20,
+                "expected short fallback base <= 20 bytes (got {})",
+                picked_long.display()
+            );
+            assert_ne!(picked_long, long_macos_tmp);
+
+            let short_tmp = Path::new("/tmp");
+            assert_eq!(pick_short_unix_socket_test_base(short_tmp), short_tmp);
+        }
     }
+}
+
+#[cfg(all(test, unix))]
+fn pick_short_unix_socket_test_base(candidate_temp_dir: &Path) -> PathBuf {
+    if candidate_temp_dir.as_os_str().len() <= 20 {
+        candidate_temp_dir.to_path_buf()
+    } else {
+        std::fs::canonicalize(Path::new("/tmp")).unwrap_or_else(|_| PathBuf::from("/tmp"))
+    }
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn short_unix_socket_test_dir(tag: &str) -> PathBuf {
+    let base = pick_short_unix_socket_test_base(&std::env::temp_dir());
+    let short_tag: String = tag.chars().take(4).collect();
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let p = base.join(format!("em_{short_tag}_{}", &id[..8]));
+    std::fs::create_dir_all(&p).unwrap();
+    p
 }
