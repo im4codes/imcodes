@@ -7,6 +7,7 @@ import { WORKSPACE_AGGREGATE_PREF_KEY } from '@shared/workspace-aggregate.js';
 import { GLOBAL_TASK_MODE_MSG } from '@shared/global-task-mode.js';
 import { readCachedServerSessions, writeCachedServerSessions } from '../src/session-list-cache.js';
 import { resetSessionTabsTransientStateForTests } from '../src/components/SessionTabs.js';
+import { captureSessionSwitchBaseline } from '../src/session-state-updates.js';
 import { resetAggregateWsPoolForTests } from '../src/aggregate-ws-pool.js';
 import { recordNavDebug, resetNavDebugForTests } from '../src/nav-debug.js';
 import { peekPendingWebDeepLink, persistPendingWebDeepLink } from '../src/native-deep-link.js';
@@ -363,14 +364,14 @@ vi.mock('../src/ask-question-dismiss.js', async (importOriginal) => {
 vi.mock('../src/components/StableSessionPane.js', async () => {
   const { useContext, useEffect } = await import('preact/hooks');
   return {
-    StableSessionPane: ({ isActive, serverId, externalRelayOrigin, session, ws, connected, keepAlive, subSessions, viewMode, sessionPinned, stopBlockedByPinned, pendingPrefillText, pendingTaskQuote, onChatScrollFn, onInputRef, onRevealDirectory, onAskAnswer, onOpenRemoteDesktop, onDiff, onHistory }: any) => {
+    StableSessionPane: ({ isActive, serverId, externalRelayOrigin, session, ws, connected, keepAlive, subSessions, viewMode, sessionPinned, stopBlockedByPinned, pendingPrefillText, pendingTaskQuote, onChatScrollFn, onInputRef, onRevealDirectory, onAskAnswer, onOpenRemoteDesktop, onDiff, onHistory, getLatestSession, onSessionSwitchCommit, onSessionSaved }: any) => {
       const ctx = askDismissCtxRef.current
         ? useContext(askDismissCtxRef.current as import('preact').Context<{ serverId: string; submittedAnswers?: ReadonlyMap<string, string> } | null>)
         : null;
       if (isActive && ctx) {
         activeAskDismissRef.current = ctx;
       }
-      panePropsByKey.set(`${serverId ?? ''}:${session.name}`, {
+      const scopedPaneMeta = {
         ws,
         connected: Boolean(connected),
         externalRelayOrigin,
@@ -378,7 +379,12 @@ vi.mock('../src/components/StableSessionPane.js', async () => {
         subSessions: Array.isArray(subSessions) ? subSessions : [],
         onAskAnswer,
         onOpenRemoteDesktop,
-      });
+        getLatestSession,
+        onSessionSwitchCommit,
+        onSessionSaved,
+      };
+      panePropsByKey.set(`${serverId ?? ''}:${session.name}`, scopedPaneMeta);
+      panePropsByKey.set(`${serverId ?? ''}:${externalRelayOrigin || 'primary'}:${session.name}`, scopedPaneMeta);
       useEffect(() => {
         return onDiff?.((d: unknown) => {
           chatScrollBottomCalls.push({ kind: 'main', id: `diff:${externalRelayOrigin ?? 'primary'}:${serverId ?? ''}:${(d as { sessionName?: string })?.sessionName ?? ''}` });
@@ -9959,6 +9965,13 @@ describe('App Workspace Aggregate integration', () => {
         expect(pane1?.getAttribute('data-view-mode')).toBe('chat');
       });
 
+      // Capture primary srv-1 quick-switch callbacks before switching to colliding extRelay::srv-1 (Round 5 P0)
+      const primaryPaneBeforeSwitch = panePropsByKey.get('srv-1:primary:deck_cd_brain')!;
+      expect(primaryPaneBeforeSwitch?.onSessionSwitchCommit).toBeTruthy();
+      expect(primaryPaneBeforeSwitch?.onSessionSaved).toBeTruthy();
+      const delayedPrimaryCommit = primaryPaneBeforeSwitch.onSessionSwitchCommit;
+      const delayedPrimarySaved = primaryPaneBeforeSwitch.onSessionSaved;
+
       // Target 2: srv-2 MUST NOT inherit srv-1's legacy bare pin or chat viewMode
       fireEvent.click(screen.getByTestId('workspace-tab-server-srv-2::deck_cd_brain').closest('[role="tab"]')!);
       await waitFor(() => {
@@ -9999,6 +10012,34 @@ describe('App Workspace Aggregate integration', () => {
         expect(pane3?.getAttribute('data-stop-blocked')).toBe('false');
         expect(pane3?.getAttribute('data-view-mode')).toBe('terminal');
       });
+
+      // Round 5 P0 regression: delayed quick-switch commit & save from primary srv-1 while colliding
+      // extRelay::srv-1 is active MUST update ONLY primary srv-1's parked pool snapshot and NEVER overwrite
+      // extRelay's or srv-2's activeModel / requestedModel!
+      const extPanePropsNow = panePropsByKey.get(`srv-1:${extRelay}:deck_cd_brain`)!;
+      const primaryPaneParked = panePropsByKey.get('srv-1:primary:deck_cd_brain')!;
+      const srv2PanePropsNow = panePropsByKey.get('srv-2:primary:deck_cd_brain')!;
+      const extModelBefore = extPanePropsNow.getLatestSession().activeModel;
+      const srv2ModelBefore = srv2PanePropsNow.getLatestSession().activeModel;
+      const primaryBaseline = captureSessionSwitchBaseline(primaryPaneParked.getLatestSession());
+      act(() => {
+        delayedPrimaryCommit(
+          'deck_cd_brain',
+          primaryBaseline,
+          { agentType: 'claude-code', activeModel: 'primary-delayed-model', requestedModel: 'primary-delayed-model', modelDisplay: 'Primary Delayed', ccPreset: undefined, runtimeEpoch: undefined },
+        );
+        delayedPrimarySaved({
+          activeModel: 'primary-delayed-model',
+          requestedModel: 'primary-delayed-model',
+          modelDisplay: 'Primary Delayed',
+        });
+      });
+      await waitFor(() => {
+        expect(primaryPaneParked.getLatestSession().activeModel).toBe('primary-delayed-model');
+      });
+      expect(extPanePropsNow.getLatestSession().activeModel).toBe(extModelBefore);
+      expect(extPanePropsNow.getLatestSession().modelDisplay).not.toBe('Primary Delayed');
+      expect(srv2PanePropsNow.getLatestSession().activeModel).toBe(srv2ModelBefore);
 
       // Diff dispatch on extWs must hit ONLY ext pane (never resident primary srv-1 pane)
       chatScrollBottomCalls.length = 0;

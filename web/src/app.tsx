@@ -11110,6 +11110,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const pendingQuickSwitchCommitsRef = useRef<Map<string, {
     baseline: SessionSwitchBaseline | null;
     applied: AppliedSessionRestartState | null;
+    poolKey?: string | null;
   }>>(new Map());
   const [selectedServerAccountScopeState, setSelectedServerAccountScopeState] = useState<{
     serverId: string;
@@ -28434,6 +28435,22 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   } = desc;
                   const s = paneSession;
                   const paneSessionKey = buildPaneSessionKey(paneServerId, s.name, paneExternalRelayOrigin);
+                  const paneRelayNorm = paneExternalRelayOrigin ?? null;
+                  const paneAccountNorm = paneRelayNorm
+                    ? null
+                    : (isCrossServerResident
+                        ? (ownedServerIdsRef.current.has(paneServerId)
+                            ? (authRef.current?.userId ?? null)
+                            : (serversRef.current.find((srv) => srv.id === paneServerId)?.accountUserId ?? null))
+                        : (selectedServerAccountUserId ?? authRef.current?.userId ?? null));
+                  const isLivePaneTarget = () => {
+                    const currentRelay = activeAggregateRelayUrlRef.current ?? null;
+                    if (paneServerId !== selectedServerIdRef.current) return false;
+                    if (paneRelayNorm !== currentRelay) return false;
+                    if (currentRelay) return true;
+                    const currentAccount = activeAskAccountUserIdRef.current ?? authRef.current?.userId ?? null;
+                    return paneAccountNorm === currentAccount;
+                  };
                   const isCurrentServerPane = !isCrossServerResident && paneServerId === activeServerIdNow;
                   const paneRelayScopeKey = !isCrossServerResident && activeAggregateRelayUrl
                     ? `relay:${activeAggregateRelayUrl}\0`
@@ -28447,11 +28464,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 externalRelayOrigin={paneExternalRelayOrigin}
                 onOpenRemoteDesktop={openRemoteDesktop}
                 onPendingQuestion={(sessionName, q) => {
-                  if (paneServerId !== selectedServerIdRef.current || (paneExternalRelayOrigin ?? null) !== (activeAggregateRelayUrlRef.current ?? null)) return;
+                  if (!isLivePaneTarget()) return;
                   surfaceAskQuestionFromHistory(sessionName, q);
                 }}
                 onReconcilePendingQuestions={(sessionName, snapshot) => {
-                  if (paneServerId !== selectedServerIdRef.current || (paneExternalRelayOrigin ?? null) !== (activeAggregateRelayUrlRef.current ?? null)) return;
+                  if (!isLivePaneTarget()) return;
                   reconcilePendingQuestionsFromHistory(sessionName, snapshot);
                 }}
                 onAskAnswer={(toolUseId, answer, eventId) => submitAskQuestionAnswer(
@@ -28499,7 +28516,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 onFocusFn={(fn) => termFocusFnsRef.current.set(paneSessionKey, fn)}
                 onChatScrollFn={(fn) => {
                   const dispose = chatScrollFnsRef.current.set(paneSessionKey, fn);
-                  if (paneServerId === selectedServerIdRef.current && (paneExternalRelayOrigin ?? null) === (activeAggregateRelayUrlRef.current ?? null) && pendingChatScrollSessionRef.current === s.name) {
+                  if (isLivePaneTarget() && pendingChatScrollSessionRef.current === s.name) {
                     runRegisteredMainChatScroll(s.name, fn, true);
                   }
                   return dispose;
@@ -28510,29 +28527,29 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   } else {
                     scopedComposerInputRefsRef.current.delete(paneSessionKey);
                   }
-                  if (paneServerId === selectedServerIdRef.current && (paneExternalRelayOrigin ?? null) === (activeAggregateRelayUrlRef.current ?? null)) {
+                  if (isLivePaneTarget()) {
                     registerComposerInputRef(s.name, el, `${paneExternalRelayOrigin ?? ''}\0${paneServerId}:main:${s.name}`);
                   }
                 }}
                 onDiff={(apply) => registerDiffApplyer(s.name, apply, paneServerId, paneExternalRelayOrigin)}
                 onHistory={(apply) => registerHistoryApplyer(s.name, apply, paneServerId, paneExternalRelayOrigin)}
                 onStopProject={(project) => {
-                  if (paneServerId !== selectedServerIdRef.current || (paneExternalRelayOrigin ?? null) !== (activeAggregateRelayUrlRef.current ?? null)) return;
+                  if (!isLivePaneTarget()) return;
                   handleStopProject(project);
                 }}
                 onErrorToast={showErrorToast}
                 onSuccessToast={showSuccessToast}
                 onOpenTaskConsole={openSupervisionTaskConsole}
                 onRestart={() => {
-                  if (paneServerId !== selectedServerIdRef.current || (paneExternalRelayOrigin ?? null) !== (activeAggregateRelayUrlRef.current ?? null)) return;
+                  if (!isLivePaneTarget()) return;
                   handleRestartProject(s.project);
                 }}
                 onRenameSession={() => {
-                  if (paneServerId !== selectedServerIdRef.current || (paneExternalRelayOrigin ?? null) !== (activeAggregateRelayUrlRef.current ?? null)) return;
+                  if (!isLivePaneTarget()) return;
                   setRenameRequest(s.name);
                 }}
                 onSettings={(openIntent) => {
-                  if (paneServerId !== selectedServerIdRef.current || (paneExternalRelayOrigin ?? null) !== (activeAggregateRelayUrlRef.current ?? null)) return;
+                  if (!isLivePaneTarget()) return;
                   setSettingsTarget({ sessionName: s.name, sessionInstanceId: s.sessionInstanceId, runtimeEpoch: s.runtimeEpoch, activeModel: s.activeModel, requestedModel: s.requestedModel, modelDisplay: s.modelDisplay, providerId: s.providerId, label: s.label || '', description: s.description || '', cwd: s.projectDir || '', type: s.agentType || '', parentSession: null, transportConfig: s.transportConfig ?? null, supervisionMode: s.supervisionMode ?? null, openIntent, canControlAutomaticSupervision: canSharedActorControlSession(s.sharedState) && canSessionRoleOwnAutomaticSupervision(s.role) });
                 }}
                 onShareSession={isCurrentServerPane && !selectedShareTarget ? openShareDialogForSession : undefined}
@@ -28555,16 +28572,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   legacySessionPrefAccountUserIdRef.current,
                 ))}
                 onToggleSessionPin={(name) => {
-                  if (paneServerId !== selectedServerIdRef.current || (paneExternalRelayOrigin ?? null) !== (activeAggregateRelayUrlRef.current ?? null)) return;
+                  if (!isLivePaneTarget()) return;
                   togglePinnedTab(name);
                 }}
                 onViewRepo={() => {
-                  if (paneServerId !== selectedServerIdRef.current || (paneExternalRelayOrigin ?? null) !== (activeAggregateRelayUrlRef.current ?? null)) return;
+                  if (!isLivePaneTarget()) return;
                   setActiveSession(s.name);
                   openRepoPage({ sessionId: s.name, projectDir: s.projectDir, initialTab: 'branches' });
                 }}
                 onTransportConfigSaved={(transportConfig) => {
-                  if (paneServerId === selectedServerIdRef.current && (paneExternalRelayOrigin ?? null) === (activeAggregateRelayUrlRef.current ?? null)) {
+                  if (isLivePaneTarget()) {
                     setSessions((prev) => prev.map((session) => (
                       session.name === s.name ? { ...session, transportConfig } : session
                     )));
@@ -28578,7 +28595,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   }
                 }}
                 getLatestSession={() => {
-                  if (paneServerId === selectedServerIdRef.current && (paneExternalRelayOrigin ?? null) === (activeAggregateRelayUrlRef.current ?? null)) {
+                  if (isLivePaneTarget()) {
                     return sessionsRef.current.find((session) => session.name === s.name) ?? s;
                   }
                   if (panePoolKey) {
@@ -28587,11 +28604,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   return s;
                 }}
                 onSessionSwitchCommit={(sessionName, baseline, applied) => {
-                  if (paneServerId !== selectedServerIdRef.current) return;
-                  pendingQuickSwitchCommitsRef.current.set(
-                    buildPaneSessionKey(paneServerId, sessionName, paneExternalRelayOrigin),
-                    { baseline, applied },
-                  );
+                  const switchKey = buildPaneSessionKey(paneServerId, sessionName, paneExternalRelayOrigin);
+                  if (isLivePaneTarget()) {
+                    pendingQuickSwitchCommitsRef.current.set(switchKey, { baseline, applied, poolKey: panePoolKey ?? null });
+                  } else if (panePoolKey && aggregateWsPool.get(panePoolKey)) {
+                    pendingQuickSwitchCommitsRef.current.set(switchKey, { baseline, applied, poolKey: panePoolKey });
+                  }
                 }}
                 onSessionSaved={(fields) => {
                   const applySessionFields = (
@@ -28621,10 +28639,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                     else if (fields.modelDisplay !== undefined) updated.modelDisplay = fields.modelDisplay;
                     return updated;
                   };
-                  if (paneServerId === selectedServerIdRef.current) {
-                    const switchKey = buildPaneSessionKey(paneServerId, s.name, paneExternalRelayOrigin);
-                    const switchGuard = pendingQuickSwitchCommitsRef.current.get(switchKey) ?? null;
-                    if (switchGuard) pendingQuickSwitchCommitsRef.current.delete(switchKey);
+                  const switchKey = buildPaneSessionKey(paneServerId, s.name, paneExternalRelayOrigin);
+                  const existingGuard = pendingQuickSwitchCommitsRef.current.get(switchKey) ?? null;
+                  const switchGuard = existingGuard && (!existingGuard.poolKey || existingGuard.poolKey === (panePoolKey ?? null))
+                    ? existingGuard
+                    : null;
+                  if (switchGuard) pendingQuickSwitchCommitsRef.current.delete(switchKey);
+                  if (isLivePaneTarget()) {
                     setPendingDaemonModelSwitches((prev) => {
                       if (!prev.has(switchKey)) return prev;
                       const next = new Map(prev);
@@ -28633,9 +28654,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                     });
                     setSessions((prev) => prev.map((session) => applySessionFields(session, switchGuard)));
                   } else if (panePoolKey) {
+                    setPendingDaemonModelSwitches((prev) => {
+                      if (!prev.has(switchKey)) return prev;
+                      const next = new Map(prev);
+                      next.delete(switchKey);
+                      return next;
+                    });
                     aggregateWsPool.updateSnapshot(panePoolKey, (prev) => ({
                       ...prev,
-                      sessions: prev.sessions.map((session) => applySessionFields(session, null)),
+                      sessions: prev.sessions.map((session) => applySessionFields(session, switchGuard)),
                     }));
                   }
                 }}
@@ -28656,7 +28683,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 onOpenNodeGroups={openControlledNodes}
                 pendingPrefillText={isCurrentServerPane ? (pendingPrefills[paneSessionKey] ?? null) : null}
                 onPendingPrefillApplied={() => {
-                  if (paneServerId !== selectedServerIdRef.current) return;
+                  if (!isLivePaneTarget()) return;
                   setPendingPrefills((prev) => {
                     if (!(paneSessionKey in prev)) return prev;
                     const next = { ...prev };
@@ -30363,13 +30390,19 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               onTransportConfigSaved={(transportConfig) => updateSubLocal(sub.id, { transportConfig })}
               getLatestSession={() => getSubSessionSnapshotById(sub.id) ?? sub}
               onSessionSwitchCommit={(sessionName, baseline, applied) => {
+                const subServerId = sub.serverId ?? selectedServerId ?? null;
+                const subRelay = activeAggregateRelayUrl ?? null;
+                if (subServerId !== selectedServerIdRef.current || subRelay !== (activeAggregateRelayUrlRef.current ?? null)) return;
                 pendingQuickSwitchCommitsRef.current.set(
-                  buildPaneSessionKey(sub.serverId ?? selectedServerIdRef.current, sessionName, activeAggregateRelayUrlRef.current),
+                  buildPaneSessionKey(subServerId, sessionName, subRelay),
                   { baseline, applied },
                 );
               }}
               onSessionSaved={(fields) => {
-                const switchKey = buildPaneSessionKey(sub.serverId ?? selectedServerIdRef.current, sub.sessionName, activeAggregateRelayUrlRef.current);
+                const subServerId = sub.serverId ?? selectedServerId ?? null;
+                const subRelay = activeAggregateRelayUrl ?? null;
+                if (subServerId !== selectedServerIdRef.current || subRelay !== (activeAggregateRelayUrlRef.current ?? null)) return;
+                const switchKey = buildPaneSessionKey(subServerId, sub.sessionName, subRelay);
                 const switchGuard = pendingQuickSwitchCommitsRef.current.get(switchKey) ?? null;
                 if (switchGuard) pendingQuickSwitchCommitsRef.current.delete(switchKey);
                 setPendingDaemonModelSwitches((prev) => {
