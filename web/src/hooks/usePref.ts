@@ -10,6 +10,10 @@ export interface UsePrefOptions<T> {
   serialize?: (value: T) => unknown;
 }
 
+export interface UsePrefSaveOptions {
+  rollbackOnError?: boolean;
+}
+
 export interface UsePrefResult<T> {
   value: T | null;
   rawValue: unknown | null;
@@ -17,7 +21,7 @@ export interface UsePrefResult<T> {
   loading: boolean;
   stale: boolean;
   error: unknown | null;
-  save: (value: T) => Promise<void>;
+  save: (value: T, options?: UsePrefSaveOptions) => Promise<void>;
   set: (value: T) => void;
   reload: () => Promise<T | null>;
 }
@@ -491,13 +495,15 @@ export function usePref<T = unknown>(key: string | null, opts?: UsePrefOptions<T
     entry.resource.mutate(raw);
   };
 
-  const save = async (value: T) => {
+  const save = async (value: T, saveOptions?: UsePrefSaveOptions) => {
     const startDisposeGen = entry.disposeGeneration;
+    const previousSnapshotValue = entry.resource.peek().value;
     const raw = serializeForSave(value, opts?.serialize);
     const previousPrimaryAuthoritative = entry.primaryAuthoritative;
     const previousHasLocalPrimaryWrite = entry.hasLocalPrimaryWrite;
     recordLocalWrite(entry, raw, 'save');
     entry.authoritativeWriteVersion += 1;
+    const saveWriteVersion = entry.authoritativeWriteVersion;
     entry.primaryAuthoritative = true;
     entry.hasLocalPrimaryWrite = true;
     clearPrefRetryState(entry);
@@ -508,6 +514,9 @@ export function usePref<T = unknown>(key: string | null, opts?: UsePrefOptions<T
       if (prefEntries.get(key) === entry && entry.disposeGeneration === startDisposeGen) {
         entry.primaryAuthoritative = previousPrimaryAuthoritative;
         entry.hasLocalPrimaryWrite = previousHasLocalPrimaryWrite;
+        if (saveOptions?.rollbackOnError && entry.authoritativeWriteVersion === saveWriteVersion) {
+          entry.resource.mutate(previousSnapshotValue);
+        }
       }
       throw error;
     }

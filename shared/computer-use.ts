@@ -143,6 +143,39 @@ export function isUiTreeAppBlockedError(error: string | null | undefined): boole
     || lower.startsWith(`${UI_TREE_APP_BLOCKED_ERROR_PREFIX}:`);
 }
 
+/**
+ * True only for an `action_batch` payload that is structurally valid except for
+ * one or more explicit `accessibility_tree` / `get_app_state` steps so callers
+ * can let authorized owner blocklist preflight return `ui_tree_app_blocked:<app>`
+ * before strict step-allowlist validation rejects the request.
+ */
+export function isUiTreeBatchPreflightCandidate(
+  tool: unknown,
+  args: unknown,
+): boolean {
+  if (tool !== 'action_batch' || !isRecord(args) || !Array.isArray(args.steps)) return false;
+  if (args.steps.length === 0 || args.steps.length > COMPUTER_USE_ACTION_BATCH_MAX_STEPS) return false;
+  let hasUiTreeStep = false;
+  const sanitizedSteps: unknown[] = [];
+  for (const step of args.steps) {
+    if (!isRecord(step)) return false;
+    if (step.tool === COMPUTER_USE_ACCESSIBILITY_TREE_TOOL || step.tool === 'get_app_state') {
+      if (step.arguments !== undefined && !isRecord(step.arguments)) return false;
+      hasUiTreeStep = true;
+      sanitizedSteps.push({
+        ...(step.delayBeforeMs !== undefined ? { delayBeforeMs: step.delayBeforeMs } : {}),
+        ...(step.retries !== undefined ? { retries: step.retries } : {}),
+        tool: 'sleep',
+        arguments: { ms: COMPUTER_USE_BATCH_SLEEP_MIN_MS },
+      });
+    } else {
+      sanitizedSteps.push(step);
+    }
+  }
+  if (!hasUiTreeStep) return false;
+  return validateComputerUseArguments('action_batch', { ...args, steps: sanitizedSteps }).ok;
+}
+
 export type KeyboardTextSegment =
   | { kind: 'text'; text: string }
   | { kind: 'tab' }

@@ -192,6 +192,7 @@ import {
   COMPUTER_USE_IMAGE_MIME_TYPES,
   computerUseDocs,
   computerUseMaxTimeoutMs,
+  isUiTreeBatchPreflightCandidate,
   validateComputerUseArguments,
   type ComputerUseDocTopic,
   type ComputerUseToolName,
@@ -7811,7 +7812,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
         tool,
         toolArgs as Record<string, unknown> | undefined,
       );
-      if (!argsCheck.ok) {
+      if (!argsCheck.ok && !isUiTreeBatchPreflightCandidate(tool, toolArgs)) {
         return error(MCP_ERROR_REASONS.VALIDATION_FAILED, `invalid computer use arguments (${argsCheck.error})`);
       }
       const timeoutMs = numberArg(args, 'timeoutMs');
@@ -9416,7 +9417,7 @@ const schemas = {
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['timeoutMs'], message: `timeoutMs exceeds the maximum for ${value.tool}` });
     }
     const argsCheck = validateComputerUseArguments(value.tool, value.arguments);
-    if (!argsCheck.ok) {
+    if (!argsCheck.ok && !isUiTreeBatchPreflightCandidate(value.tool, value.arguments)) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['arguments'], message: `invalid computer use arguments (${argsCheck.error})` });
     }
   }),

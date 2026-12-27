@@ -46,6 +46,7 @@ import {
   formatUiTreeAppBlockedMessage,
   hasNonAsciiChars,
   isCdpTimeoutBatchError,
+  isUiTreeBatchPreflightCandidate,
   matchBlockedUiTreeApp,
   normalizeUiTreeBlocklistApps,
   parseComputerUseScreenRegion,
@@ -8073,9 +8074,9 @@ export async function runComputerUseTool(request: ComputerUseRequest, runContext
     };
   }
   const uiTreeBlocklist = resolveEffectiveUiTreeBlocklist(request);
-  if (request.tool === 'action_batch' && Array.isArray(argsObject.steps)) {
+  if (isUiTreeBatchPreflightCandidate(request.tool, argsObject)) {
     const topBatchApp = optionalStringArg(argsObject, 'app') ?? optionalStringArg(argsObject, 'expectedApp');
-    for (const rawStep of argsObject.steps) {
+    for (const rawStep of (argsObject.steps as unknown[])) {
       if (!rawStep || typeof rawStep !== 'object' || Array.isArray(rawStep)) continue;
       const stepRec = rawStep as Record<string, unknown>;
       if (stepRec.tool !== COMPUTER_USE_ACCESSIBILITY_TREE_TOOL && stepRec.tool !== 'get_app_state') continue;
@@ -8115,13 +8116,11 @@ export async function runComputerUseTool(request: ComputerUseRequest, runContext
   if (request.tool === COMPUTER_USE_WAIT_FOR_SCREEN_CHANGE_TOOL) {
     return runWaitForScreenChangeTool(request, argsObject, timeoutMs, started, signal);
   }
-  if (request.tool === COMPUTER_USE_ACCESSIBILITY_TREE_TOOL || request.tool === 'get_app_state') {
-    const blocked = await checkUiTreeScanBlocked(
-      [optionalStringArg(argsObject, 'app')],
-      uiTreeBlocklist,
-      started + timeoutMs,
-      signal,
-    );
+  const explicitUiTreeApp = (request.tool === COMPUTER_USE_ACCESSIBILITY_TREE_TOOL || request.tool === 'get_app_state')
+    ? optionalStringArg(argsObject, 'app')
+    : undefined;
+  if (explicitUiTreeApp) {
+    const blocked = matchBlockedUiTreeApp([explicitUiTreeApp], uiTreeBlocklist);
     if (blocked) {
       return uiTreeBlockedResult(request, started, blocked);
     }
@@ -8343,11 +8342,23 @@ export async function runComputerUseTool(request: ComputerUseRequest, runContext
 
       try {
         throwIfSignalAborted(signal);
+        let effectiveArgsObject = argsObject;
+        let effectiveArgsJson = argsJson;
+        const isStandaloneUiTreeRead = request.tool === COMPUTER_USE_ACCESSIBILITY_TREE_TOOL || request.tool === 'get_app_state';
+        if (isStandaloneUiTreeRead && !explicitUiTreeApp && uiTreeBlocklist.length > 0) {
+          const probed = await probeForegroundAppForBlocklist(deadlineMs, signal);
+          const blocked = matchBlockedUiTreeApp(probed, uiTreeBlocklist);
+          if (blocked) return uiTreeBlockedResult(request, started, blocked);
+          if (probed[0]) {
+            effectiveArgsObject = { ...argsObject, app: probed[0] };
+            effectiveArgsJson = JSON.stringify(effectiveArgsObject);
+          }
+        }
         let parsed: unknown;
         try {
           parsed = await callOpenComputerUseMcpTool(
             request.tool,
-            forwardedComputerUseArgs(request.tool, argsObject),
+            forwardedComputerUseArgs(request.tool, effectiveArgsObject),
             Math.max(1, deadlineMs - Date.now()),
             request.resourceOwner ?? sessionResourceOwnerFromEnv(),
             { deadlineMs, signal, uiTreeBlocklist },
@@ -8356,8 +8367,17 @@ export async function runComputerUseTool(request: ComputerUseRequest, runContext
           if (signal?.aborted) throw mcpErr;
           const remFallback = deadlineMs - Date.now();
           if (remFallback <= 0) throw mcpErr;
+          if (isStandaloneUiTreeRead && !optionalStringArg(effectiveArgsObject, 'app') && uiTreeBlocklist.length > 0) {
+            const retryProbed = await probeForegroundAppForBlocklist(deadlineMs, signal);
+            const retryBlocked = matchBlockedUiTreeApp(retryProbed, uiTreeBlocklist);
+            if (retryBlocked) return uiTreeBlockedResult(request, started, retryBlocked);
+            if (retryProbed[0]) {
+              effectiveArgsObject = { ...effectiveArgsObject, app: retryProbed[0] };
+              effectiveArgsJson = JSON.stringify(effectiveArgsObject);
+            }
+          }
           const cliSkipPreload = Boolean(await checkUiTreeScanBlocked(
-            [optionalStringArg(argsObject, 'app')],
+            [optionalStringArg(effectiveArgsObject, 'app')],
             uiTreeBlocklist,
             deadlineMs,
             signal,
@@ -8366,7 +8386,7 @@ export async function runComputerUseTool(request: ComputerUseRequest, runContext
           throwIfSignalAborted(signal);
           const proc = await execFileBounded(
             bin,
-            openComputerUseCallArgs(request.tool, argsJson, { skipAppStatePreload: cliSkipPreload }),
+            openComputerUseCallArgs(request.tool, effectiveArgsJson, { skipAppStatePreload: cliSkipPreload }),
             remFallback + 1_000,
             openComputerUseEnv(request.tool),
             signal,

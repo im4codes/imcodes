@@ -40,18 +40,12 @@ export function UiTreeBlocklistSection({ compact = false }: UiTreeBlocklistSecti
 
   const persistApps = async (nextApps: readonly string[]): Promise<boolean> => {
     if (!pref.loaded || pref.error) return false;
-    const previousRaw = pref.rawValue;
     setSaving(true);
     setErrorMsg(null);
     try {
-      await pref.save(serializeUiTreeBlocklistPref(nextApps));
+      await pref.save(serializeUiTreeBlocklistPref(nextApps), { rollbackOnError: true });
       return true;
     } catch {
-      try {
-        await pref.reload();
-      } catch {
-        pref.set(previousRaw as UiTreeBlocklistPrefPayload);
-      }
       setErrorMsg(t('settings.ui_tree_blocklist.error_save_failed'));
       return false;
     } finally {

@@ -15,6 +15,9 @@ import {
   setOcuMcpCallHookForTest,
   setOcuMcpClientCallHookForTest,
 } from '../../src/node/computer-use-runner.js';
+import { registerMemoryMcpTools } from '../../src/daemon/memory-mcp-tools.js';
+import { MEMORY_MCP_TOOL_NAMES } from '../../shared/memory-mcp-contracts.js';
+import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 
 describe('daemon UI-tree blocklist resolver & runner interception', () => {
   beforeEach(() => {
@@ -265,5 +268,129 @@ describe('daemon UI-tree blocklist resolver & runner interception', () => {
       if (prevExe === undefined) delete process.env.IMCODES_COMPUTER_USE_EXE;
       else process.env.IMCODES_COMPUTER_USE_EXE = prevExe;
     }
+  });
+
+  it('checks the foreground identity after acquiring the desktop lock when app is omitted', async () => {
+    let releaseLock!: () => void;
+    const lockGate = new Promise<void>((resolve) => { releaseLock = resolve; });
+    let markLocked!: () => void;
+    const locked = new Promise<void>((resolve) => { markLocked = resolve; });
+
+    let currentFg = ['Safari'];
+    setForegroundAppProbeForTest(() => currentFg);
+
+    const ocuCalls: Array<{ tool: string; args: Record<string, unknown> }> = [];
+    setOcuMcpCallHookForTest(async (tool, args) => {
+      ocuCalls.push({ tool, args });
+      if (tool === 'press_key') {
+        markLocked();
+        await lockGate;
+        return { content: [{ type: 'text', text: 'ok' }] };
+      }
+      return { content: [{ type: 'text', text: 'App: Safari' }] };
+    });
+
+    // Hold desktop lock while foreground is Safari
+    const holder = runComputerUseTool({
+      correlationId: 'test-lock-holder',
+      tool: 'press_key',
+      arguments: { app: 'Safari', key: 'Return' },
+    });
+    await locked;
+
+    // Queue unbound get_app_state while foreground is still Safari
+    const queuedRead = runComputerUseTool({
+      correlationId: 'test-lock-queued-read',
+      tool: 'get_app_state',
+      arguments: {},
+    });
+
+    // Switch foreground to WeChat before lock is released
+    currentFg = ['WeChat'];
+    releaseLock();
+
+    const [, readRes] = await Promise.all([holder, queuedRead]);
+    expect(readRes.ok).toBe(false);
+    expect(readRes.error).toBe('ui_tree_app_blocked:WeChat');
+    expect(ocuCalls.filter((c) => c.tool === 'get_app_state')).toHaveLength(0);
+  });
+
+  it('routes blocked action_batch UI-tree steps through registered MCP schema & handler while rejecting disallowed steps', async () => {
+    const ocuCalls: string[] = [];
+    setOcuMcpCallHookForTest(async (tool) => {
+      ocuCalls.push(tool);
+      return { content: [{ type: 'text', text: 'ok' }] };
+    });
+
+    const registered = new Map<string, {
+      inputSchema: { safeParse: (v: unknown) => { success: boolean } };
+      handler: (args: unknown, extra: { signal?: AbortSignal; _meta?: Record<string, unknown>; sendNotification: () => Promise<void> }) => Promise<unknown>;
+    }>();
+    const fakeServer = {
+      registerTool(
+        name: string,
+        config: { inputSchema: { safeParse: (v: unknown) => { success: boolean } } },
+        handler: (args: unknown, extra: { signal?: AbortSignal; _meta?: Record<string, unknown>; sendNotification: () => Promise<void> }) => Promise<unknown>,
+      ) {
+        registered.set(name, { inputSchema: config.inputSchema, handler });
+        return {};
+      },
+    } as unknown as McpServer;
+
+    registerMemoryMcpTools(
+      fakeServer,
+      { sessionName: 'deck_test_brain', projectName: 'test' } as never,
+      {
+        machineDeps: {
+          computerUseCall: async (input) => {
+            const result = await runComputerUseTool({
+              correlationId: 'mcp-batch-1234',
+              tool: input.tool,
+              arguments: input.arguments,
+            });
+            return { outcome: result.ok ? 'completed' : 'tool_error', result };
+          },
+        } as never,
+      } as never,
+    );
+
+    const toolEntry = registered.get(MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_CALL)!;
+    const blockedInput = {
+      machine: 'local',
+      tool: 'action_batch',
+      arguments: {
+        steps: [{ tool: 'get_app_state', arguments: { app: 'WeChat' } }],
+      },
+    };
+    expect(toolEntry.inputSchema.safeParse(blockedInput).success).toBe(true);
+
+    // Non-UI-tree disallowed step (shell_session1) is still rejected even alongside get_app_state
+    const shellMixInput = {
+      machine: 'local',
+      tool: 'action_batch',
+      arguments: {
+        steps: [
+          { tool: 'get_app_state', arguments: { app: 'WeChat' } },
+          { tool: 'shell_session1', arguments: { command: 'whoami' } },
+        ],
+      },
+    };
+    expect(toolEntry.inputSchema.safeParse(shellMixInput).success).toBe(false);
+
+    const extra = { sendNotification: async () => undefined };
+    const blockedRes = await toolEntry.handler(blockedInput, extra);
+    expect(JSON.stringify(blockedRes)).toContain('ui_tree_app_blocked:WeChat');
+    expect(ocuCalls).toHaveLength(0);
+
+    const unblockedInput = {
+      machine: 'local',
+      tool: 'action_batch',
+      arguments: {
+        steps: [{ tool: 'get_app_state', arguments: { app: 'Safari' } }],
+      },
+    };
+    const unblockedRes = await toolEntry.handler(unblockedInput, extra);
+    expect(JSON.stringify(unblockedRes)).toContain('invalid_step_tool:0');
+    expect(ocuCalls).toHaveLength(0);
   });
 });

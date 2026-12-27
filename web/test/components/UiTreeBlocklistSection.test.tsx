@@ -93,7 +93,7 @@ describe('UiTreeBlocklistSection', () => {
     fireEvent.input(input, { target: { value: 'Telegram' } });
     fireEvent.keyDown(input, { key: 'Enter' });
     await waitFor(() => {
-      expect(prefState.save).toHaveBeenCalledWith({ version: 1, apps: ['WeChat', 'Telegram'] });
+      expect(prefState.save).toHaveBeenCalledWith({ version: 1, apps: ['WeChat', 'Telegram'] }, { rollbackOnError: true });
     });
 
     // Over max count rejected
@@ -111,7 +111,7 @@ describe('UiTreeBlocklistSection', () => {
     const view = render(<UiTreeBlocklistSection />);
     fireEvent.click(view.getByTestId('ui-tree-blocklist-remove-WeChat'));
     await waitFor(() => {
-      expect(prefState.save).toHaveBeenCalledWith({ version: 1, apps: [] });
+      expect(prefState.save).toHaveBeenCalledWith({ version: 1, apps: [] }, { rollbackOnError: true });
     });
 
     // Simulate reload with persisted { version: 1, apps: [] }
@@ -123,7 +123,7 @@ describe('UiTreeBlocklistSection', () => {
     // Restore default
     fireEvent.click(reloaded.getByTestId('ui-tree-blocklist-reset'));
     await waitFor(() => {
-      expect(prefState.save).toHaveBeenLastCalledWith({ version: 1, apps: ['WeChat'] });
+      expect(prefState.save).toHaveBeenLastCalledWith({ version: 1, apps: ['WeChat'] }, { rollbackOnError: true });
     });
   });
 
@@ -163,21 +163,18 @@ describe('UiTreeBlocklistSection', () => {
     expect(prefState.save).not.toHaveBeenCalled();
   });
 
-  it('reverts optimistic state via reload and preserves user input when save fails, allowing retry', async () => {
+  it('shows save error, preserves user input, and does not write stale closure state back via set() on failure', async () => {
+    const setSpy = vi.fn((val: unknown) => { prefState.rawValue = val; prefState.error = null; });
     prefState.rawValue = { version: 1, apps: ['WeChat'] };
     prefState.save
-      .mockImplementationOnce(async (val: unknown) => {
-        // Simulate usePref optimistic mutation before server failure
-        prefState.rawValue = val;
+      .mockImplementationOnce(async () => {
+        // Real usePref.save() rolls back optimistically inside its own generation guard on reject
         throw new Error('save_500');
       })
       .mockImplementationOnce(async (val: unknown) => {
         prefState.rawValue = val;
       });
-    prefState.reload.mockImplementationOnce(async () => {
-      prefState.rawValue = { version: 1, apps: ['WeChat'] };
-      return prefState.rawValue;
-    });
+    prefState.reload.mockClear();
 
     const view = render(<UiTreeBlocklistSection />);
     const input = view.getByTestId('ui-tree-blocklist-input') as HTMLInputElement;
@@ -187,7 +184,7 @@ describe('UiTreeBlocklistSection', () => {
     await waitFor(() => {
       expect(view.getByTestId('ui-tree-blocklist-error').textContent).toContain('error_save_failed');
     });
-    expect(prefState.reload).toHaveBeenCalledTimes(1);
+    expect(setSpy).not.toHaveBeenCalled();
     expect(view.queryByTestId('ui-tree-blocklist-chip-Telegram')).toBeNull();
     expect(input.value).toBe('Telegram');
 

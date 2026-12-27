@@ -4,9 +4,10 @@
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
 import { h } from 'preact';
 import { useState } from 'preact/hooks';
-import { act, cleanup, render, screen, waitFor } from '@testing-library/preact';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/preact';
 import { usePref, parseString, parseOptionalString, parseBooleanish, parseJsonValue, __resetPrefCacheForTests } from '../../src/hooks/usePref.js';
 import { __resetSharedResourcesForTests } from '../../src/stores/shared-resource.js';
+import { __triggerAuthScopedCleanupsForTests } from '../../src/stores/auth-scope.js';
 import type { UserPrefChangedMeta } from '../../src/api.js';
 
 const getUserPrefMock = vi.fn();
@@ -864,5 +865,62 @@ describe('usePref', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('rolls back optimistic save on same-account error with rollbackOnError without clobbering a switched account', async () => {
+    const drain = async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    };
+    function RollbackProbe({ prefKey }: { prefKey: string }) {
+      const pref = usePref<string>(prefKey, { parse: parseString });
+      return (
+        <div>
+          <div data-testid="rb-val">{String(pref.value ?? '')}:{String(pref.loaded)}</div>
+          <button
+            data-testid="rb-save"
+            onClick={() => { void pref.save('saved', { rollbackOnError: true }).catch(() => undefined); }}
+          >save</button>
+        </div>
+      );
+    }
+
+    // 1. Same-account save failure immediately rolls back to previous value
+    getUserPrefMock.mockResolvedValue('account-a-initial');
+    const saveA1 = deferred<void>();
+    saveUserPrefMock.mockReturnValueOnce(saveA1.promise);
+
+    const view = render(<RollbackProbe prefKey="rollback-key" />);
+    await waitFor(() => expect(screen.getByTestId('rb-val').textContent).toBe('account-a-initial:true'));
+
+    fireEvent.click(screen.getByTestId('rb-save'));
+    await waitFor(() => expect(screen.getByTestId('rb-val').textContent).toBe('saved:true'));
+
+    await act(async () => {
+      saveA1.reject(new Error('save_failed'));
+      await drain();
+    });
+    await waitFor(() => expect(screen.getByTestId('rb-val').textContent).toBe('account-a-initial:true'));
+
+    // 2. Account switch during in-flight save prevents old failure from restoring Account A value into Account B
+    const saveA2 = deferred<void>();
+    saveUserPrefMock.mockReturnValueOnce(saveA2.promise);
+    fireEvent.click(screen.getByTestId('rb-save'));
+    await waitFor(() => expect(screen.getByTestId('rb-val').textContent).toBe('saved:true'));
+
+    getUserPrefMock.mockResolvedValue('account-b-value');
+    await act(async () => {
+      __triggerAuthScopedCleanupsForTests();
+      await drain();
+    });
+    await waitFor(() => expect(screen.getByTestId('rb-val').textContent).toBe('account-b-value:true'));
+
+    await act(async () => {
+      saveA2.reject(new Error('stale_account_a_save_failed'));
+      await drain();
+    });
+    expect(screen.getByTestId('rb-val').textContent).toBe('account-b-value:true');
+
+    view.unmount();
   });
 });

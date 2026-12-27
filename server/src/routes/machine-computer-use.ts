@@ -20,6 +20,7 @@ import {
   encodeComputerUseHttpEnvelope,
   formatUiTreeAppBlockedError,
   formatUiTreeAppBlockedMessage,
+  isUiTreeBatchPreflightCandidate,
   matchBlockedUiTreeApp,
   parseStoredUiTreeBlocklistPref,
   parseUnlockScreenResult,
@@ -174,14 +175,6 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function hasPreflightUiTreeStepInBatch(steps: readonly unknown[]): boolean {
-  return steps.some((step) => (
-    isPlainRecord(step)
-    && (step.tool === COMPUTER_USE_ACCESSIBILITY_TREE_TOOL || step.tool === 'get_app_state')
-    && (step.arguments === undefined || isPlainRecord(step.arguments))
-  ));
-}
-
 function findPreflightBlockedUiTreeApp(
   tool: unknown,
   args: Record<string, unknown> | undefined,
@@ -283,7 +276,7 @@ export function createMachineComputerUseRoutes(dispatcher?: ComputerUseDispatche
         && rawTimeoutMs <= computerUseMaxTimeoutMs('action_batch')
       ))
       && (rawResourceOwner === undefined || isSessionResourceOwnerIdentity(rawResourceOwner))
-      && hasPreflightUiTreeStepInBatch(rawArgs.steps);
+      && isUiTreeBatchPreflightCandidate(rawTool, rawArgs);
     if (!v.ok && !preflightBatchCandidate) {
       return c.json(pre(COMPUTER_USE_HTTP_REASON.INVALID_REQUEST), 400);
     }
