@@ -33,6 +33,26 @@ import {
   resolveMachineTerminalAccountScope,
 } from '../src/controlled-node-terminal.js';
 import { readCachedServerSessions, writeCachedServerSessions } from '../src/session-list-cache.js';
+
+function getPersistedOpenSubs(mainSession: string, serverId = 'srv-1'): string | null {
+  const suffix = `_${encodeURIComponent(serverId)}_${mainSession}`;
+  for (const key of Object.keys(localStorage)) {
+    if (key.startsWith('rcc_open_subs_v2_') && key.endsWith(suffix)) {
+      return localStorage.getItem(key);
+    }
+  }
+  return localStorage.getItem(`rcc_open_subs_${mainSession}`);
+}
+
+function getPersistedMaximizedSubs(serverId: string, mainSession: string): string | null {
+  const suffix = `_${encodeURIComponent(serverId)}_${mainSession}`;
+  for (const key of Object.keys(localStorage)) {
+    if (key.startsWith('rcc_maximized_subs_') && key.endsWith(suffix)) {
+      return localStorage.getItem(key);
+    }
+  }
+  return null;
+}
 import { collectHistoryAskQuestionSnapshot, findTrailingAskQuestion } from '../src/find-pending-question.js';
 import { __resetExternalDeepLinkStateForTests } from '../src/native-deep-link.js';
 
@@ -7923,7 +7943,7 @@ describe('App shell', () => {
     const alphaWindow = await screen.findByTestId('sub-session-window-sub-alpha-fullscreen');
     fireEvent.click(screen.getByText('sub-window-toggle-max-sub-alpha-fullscreen'));
     await waitFor(() => expect(alphaWindow.getAttribute('data-maximized')).toBe('true'));
-    expect(localStorage.getItem('rcc_maximized_subs_srv-1_deck_alpha_brain')).toBe(JSON.stringify(['sub-alpha-fullscreen']));
+    expect(getPersistedMaximizedSubs('srv-1', 'deck_alpha_brain')).toBe(JSON.stringify(['sub-alpha-fullscreen']));
 
     localStorage.setItem('rcc_open_subs_deck_beta_brain', JSON.stringify(['sub-beta-fullscreen']));
     localStorage.setItem('rcc_maximized_subs_srv-1_deck_beta_brain', '{malformed');
@@ -8087,7 +8107,7 @@ describe('App shell', () => {
     await waitFor(() => {
       expect(screen.queryByTestId('sub-session-window-sub-1')).toBeTruthy();
       expect(screen.queryByTestId('sub-session-window-sub-2')).toBeTruthy();
-      expect(localStorage.getItem('rcc_open_subs_deck_alpha_brain')).toBe(JSON.stringify(['sub-1', 'sub-2']));
+      expect(getPersistedOpenSubs('deck_alpha_brain')).toBe(JSON.stringify(['sub-1', 'sub-2']));
       expect(Number((second as HTMLElement).style.zIndex)).toBeGreaterThan(Number((first as HTMLElement).style.zIndex));
     });
   }, 20_000);
@@ -8346,14 +8366,14 @@ describe('App shell', () => {
 
       await waitFor(() => {
         expect(screen.queryByTestId('sub-session-window-sub-1')).toBeTruthy();
-        expect(localStorage.getItem('rcc_open_subs_deck_alpha_brain')).toBe(JSON.stringify(['sub-1']));
+        expect(getPersistedOpenSubs('deck_alpha_brain')).toBe(JSON.stringify(['sub-1']));
       });
 
       fireEvent.click(screen.getByText('subbar-open-sub-1'));
 
       await waitFor(() => {
         expect(screen.queryByTestId('sub-session-window-sub-1')).toBeNull();
-        expect(localStorage.getItem('rcc_open_subs_deck_alpha_brain')).toBeNull();
+        expect(getPersistedOpenSubs('deck_alpha_brain')).toBeNull();
       });
     } finally {
       Object.defineProperty(navigator, 'userAgent', { configurable: true, value: originalUserAgent });
@@ -8415,7 +8435,7 @@ describe('App shell', () => {
       await waitFor(() => {
         expect(screen.getByTestId('sub-session-window-sub-1')).toBeTruthy();
         expect(screen.queryByTestId('sub-session-window-sub-2')).toBeNull();
-        expect(localStorage.getItem('rcc_open_subs_deck_alpha_brain')).toBe(JSON.stringify(['sub-1']));
+        expect(getPersistedOpenSubs('deck_alpha_brain')).toBe(JSON.stringify(['sub-1']));
       });
 
       // A notification for the parent main chat must also dismiss the mobile
@@ -30620,7 +30640,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
         expect(screen.getByTestId('sub-session-window-sub-b1').getAttribute('data-visible')).toBe('false');
         expect(screen.getByTestId('sub-session-window-sub-b2').getAttribute('data-visible')).toBe('true');
       });
-      expect(localStorage.getItem('rcc_open_subs_deck_beta_brain')).toBe(JSON.stringify(['sub-b1', 'sub-b2']));
+      expect(getPersistedOpenSubs('deck_beta_brain')).toBe(JSON.stringify(['sub-b1', 'sub-b2']));
 
       // 6. Initial <=1200px (1024px) startup with manualCollapsed=false starts collapsed and opens >1200px
       view.unmount();
@@ -30805,7 +30825,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
         expect(screen.getByTestId('sub-session-window-sub-b2').getAttribute('data-visible')).toBe('true');
         expect(screen.getByTestId('sub-session-window-sub-b3').getAttribute('data-visible')).toBe('false');
       });
-      expect(new Set(JSON.parse(localStorage.getItem('rcc_open_subs_deck_beta_brain') || '[]'))).toEqual(
+      expect(new Set(JSON.parse(getPersistedOpenSubs('deck_beta_brain') || '[]'))).toEqual(
         new Set(['sub-b1', 'sub-b2', 'sub-b3']),
       );
 
@@ -30813,7 +30833,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       await act(async () => {
         ws.emit({ type: 'subsession.removed', id: 'sub-unrelated' });
       });
-      expect(new Set(JSON.parse(localStorage.getItem('rcc_open_subs_deck_beta_brain') || '[]'))).toEqual(
+      expect(new Set(JSON.parse(getPersistedOpenSubs('deck_beta_brain') || '[]'))).toEqual(
         new Set(['sub-b1', 'sub-b2', 'sub-b3']),
       );
 
@@ -30827,25 +30847,25 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
         expect(screen.getByTestId('sub-session-window-sub-1').getAttribute('data-visible')).toBe('false');
         expect(screen.getByTestId('sub-session-window-inc-a1').getAttribute('data-visible')).toBe('false');
       });
-      expect(JSON.parse(localStorage.getItem('rcc_open_subs_deck_alpha_brain') || '[]')).toEqual(['sub-1']);
+      expect(JSON.parse(getPersistedOpenSubs('deck_alpha_brain') || '[]')).toEqual(['sub-1']);
 
       // Unrelated removal + manual open/close of sub-2 at 1280px preserves suppressed sub-1 and memory-only inc-a1
       await act(async () => {
         ws.emit({ type: 'subsession.removed', id: 'sub-unrelated' });
       });
-      expect(JSON.parse(localStorage.getItem('rcc_open_subs_deck_alpha_brain') || '[]')).toEqual(['sub-1']);
+      expect(JSON.parse(getPersistedOpenSubs('deck_alpha_brain') || '[]')).toEqual(['sub-1']);
 
       fireEvent.click(screen.getByText('subbar-open-sub-2'));
       expect((await screen.findByTestId('sub-session-window-sub-2', undefined, { timeout: 5000 })).getAttribute('data-visible')).toBe('true');
-      expect(new Set(JSON.parse(localStorage.getItem('rcc_open_subs_deck_alpha_brain') || '[]'))).toEqual(new Set(['sub-1', 'sub-2']));
-      expect(localStorage.getItem('rcc_open_subs_deck_alpha_brain')).not.toContain('inc-a1');
+      expect(new Set(JSON.parse(getPersistedOpenSubs('deck_alpha_brain') || '[]'))).toEqual(new Set(['sub-1', 'sub-2']));
+      expect(getPersistedOpenSubs('deck_alpha_brain')).not.toContain('inc-a1');
 
       // Closing manual sub-2 at 1280px keeps suppressed sub-1 intact
       fireEvent.click(screen.getByText('subbar-open-sub-2'));
       await waitFor(() => {
         expect(screen.queryByTestId('sub-session-window-sub-2')).toBeNull();
       });
-      expect(JSON.parse(localStorage.getItem('rcc_open_subs_deck_alpha_brain') || '[]')).toEqual(['sub-1']);
+      expect(JSON.parse(getPersistedOpenSubs('deck_alpha_brain') || '[]')).toEqual(['sub-1']);
 
       // Widen back to 1301px and switch Beta -> Alpha: sub-b3 restores on Beta, restoreSubSession exempts sub-b3 on re-shrink, and Alpha restores both sub-1 & inc-a1
       await act(async () => {
@@ -30888,8 +30908,8 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       await act(async () => {
         ws.emit({ type: 'subsession.removed', id: 'sub-1' });
       });
-      expect(JSON.parse(localStorage.getItem('rcc_open_subs_deck_alpha_brain') || '[]')).toEqual(['sub-2']);
-      expect(localStorage.getItem('rcc_open_subs_deck_alpha_brain')).not.toContain('inc-a1');
+      expect(JSON.parse(getPersistedOpenSubs('deck_alpha_brain') || '[]')).toEqual(['sub-2']);
+      expect(getPersistedOpenSubs('deck_alpha_brain')).not.toContain('inc-a1');
     } finally {
       view.unmount();
       rafSpy.mockRestore();

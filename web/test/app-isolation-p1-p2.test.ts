@@ -1,0 +1,135 @@
+// @vitest-environment jsdom
+import { describe, it, expect, beforeEach } from 'vitest';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { noteLiveIdleSignal } from '../src/timeline-running.js';
+import { TerminalDiffRegistry } from '../src/terminal-diff-registry.js';
+import { notifyShareCancelFailure, SHARE_CANCEL_FAILED_EVENT, type ShareCancelFailure } from '../src/share-cancel-feedback.js';
+import { resolveGlobalVoiceActiveTarget } from '../src/pc-voice-active-target.js';
+import type { TimelineEvent } from '../src/types.js';
+
+const APP_TSX_PATH = path.resolve(__dirname, '../src/app.tsx');
+
+describe('app.tsx cross-server / cross-relay P1/P2 isolation regressions', () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  it('noteLiveIdleSignal isolates same-named sessions across servers/relays/accounts via sessionKey (P1-04)', () => {
+    const liveIdle = new Set<string>();
+    const idleEvent: TimelineEvent = {
+      eventId: 'ev-idle-1',
+      sessionId: 'deck_cd_brain',
+      ts: 1000,
+      seq: 1,
+      epoch: 1,
+      type: 'session.state',
+      payload: { state: 'idle' },
+    };
+
+    const keyA = 'user-a\0srv-1\0deck_cd_brain';
+    const keyB = 'user-a\0srv-2\0deck_cd_brain';
+    const keyRelayB = 'user-a\0https://relay-b.example\0srv-1\0deck_cd_brain';
+
+    expect(noteLiveIdleSignal(liveIdle, idleEvent, keyA)).toBe(false);
+    // Duplicate idle on same scope IS suppressed
+    expect(noteLiveIdleSignal(liveIdle, idleEvent, keyA)).toBe(true);
+    // Same-named session on another server or external relay MUST NOT be suppressed
+    expect(noteLiveIdleSignal(liveIdle, idleEvent, keyB)).toBe(false);
+    expect(noteLiveIdleSignal(liveIdle, idleEvent, keyRelayB)).toBe(false);
+  });
+
+  it('TerminalDiffRegistry.clear removes all scoped handlers on account reset (P1-11)', () => {
+    const registry = new TerminalDiffRegistry();
+    let callsA = 0;
+    let callsB = 0;
+    registry.register('srv-1\0deck_cd_brain', () => { callsA += 1; });
+    registry.register('https://relay-b.example\0srv-1\0deck_cd_brain', () => { callsB += 1; });
+    expect(registry.size('srv-1\0deck_cd_brain')).toBe(1);
+    registry.clear();
+    registry.dispatch('srv-1\0deck_cd_brain', { sessionName: 'deck_cd_brain' } as never);
+    registry.dispatch('https://relay-b.example\0srv-1\0deck_cd_brain', { sessionName: 'deck_cd_brain' } as never);
+    expect(callsA).toBe(0);
+    expect(callsB).toBe(0);
+  });
+
+  it('SHARE_CANCEL_FAILED_EVENT carries serverId, externalRelayOrigin, and shareTargetKey (P1-06)', () => {
+    const received: ShareCancelFailure[] = [];
+    const listener = (e: Event) => {
+      received.push((e as CustomEvent<ShareCancelFailure>).detail);
+    };
+    window.addEventListener(SHARE_CANCEL_FAILED_EVENT, listener);
+    try {
+      notifyShareCancelFailure({
+        reason: 'share-rate-limited',
+        session: 'deck_cd_brain',
+        serverId: 'srv-1',
+        externalRelayOrigin: 'https://relay-a.example',
+        shareTargetKey: 'share-1',
+      });
+    } finally {
+      window.removeEventListener(SHARE_CANCEL_FAILED_EVENT, listener);
+    }
+    expect(received).toEqual([
+      {
+        reason: 'share-rate-limited',
+        session: 'deck_cd_brain',
+        serverId: 'srv-1',
+        externalRelayOrigin: 'https://relay-a.example',
+        shareTargetKey: 'share-1',
+      },
+    ]);
+  });
+
+  it('resolveGlobalVoiceActiveTarget keeps relayOrigin and accountUserId distinct for colliding serverIds', () => {
+    const baseParams = {
+      authenticated: true,
+      selectedServerId: 'srv-same',
+      serverName: 'DevBox',
+      manualDashboard: false,
+      activeSession: 'deck_cd_brain',
+      focusedSubId: null,
+      openSubIds: new Set<string>(),
+      sessions: [{ name: 'deck_cd_brain', project: 'cd', role: 'brain', agentType: 'claude-code', state: 'idle' as const }],
+      subSessions: [],
+      pendingQuestions: [],
+      getTimelineEvents: () => [],
+    };
+    const primaryTarget = resolveGlobalVoiceActiveTarget({
+      ...baseParams,
+      relayOrigin: undefined,
+      accountUserId: 'user-a',
+    });
+    const relayTarget = resolveGlobalVoiceActiveTarget({
+      ...baseParams,
+      relayOrigin: 'https://relay-b.example',
+      accountUserId: undefined,
+    });
+    expect(primaryTarget?.accountUserId).toBe('user-a');
+    expect(primaryTarget?.relayOrigin).toBeUndefined();
+    expect(relayTarget?.relayOrigin).toBe('https://relay-b.example');
+    expect(relayTarget?.accountUserId).toBeUndefined();
+  });
+
+  it('app.tsx wires 4-tuple PC voice params, RD resolveHostWs, CronManager/SubSessionBar/SubSessionWindow relay props, and scoped registries with no bare fallbacks', () => {
+    const src = readFileSync(APP_TSX_PATH, 'utf8');
+    // PC voice 4-tuple pass-through & identity
+    expect(src).toContain('relayOrigin: activeAggregateRelayUrl ?? undefined');
+    expect(src).toContain('accountUserId: activeAggregateRelayUrl ? undefined : (auth?.userId ?? undefined)');
+    expect(src).toContain('${payload.relayOrigin ?? \'\'}|${payload.accountUserId ?? \'\'}|${payload.serverId}|${payload.sessionName}');
+    // RemoteDesktopWorkspace resolveHostWs wired
+    expect(src).toContain('resolveHostWs={(machine) => getCurrentBoundWs(machine.serverId, {');
+    // Wrapped active server diff/history applyers wired to SubSessionBar & pinned panels
+    expect(src).toContain('onDiff: registerActiveServerDiffApplyer');
+    expect(src).toContain('onDiff={registerActiveServerDiffApplyer}');
+    // No bare fallback in terminal.diff or terminal.history dispatch
+    expect(src).not.toContain('historyApplyersRef.current.get(msg.sessionName)');
+    expect(src).not.toContain('chatScrollFnsRef.current.get(name)');
+    expect(src).not.toContain('termFitFnsRef.current.get(activeSession)');
+    expect(src).not.toContain('termFocusFnsRef.current.get(activeSession)');
+    // Logout clears rcc_maximized_subs_ and scoped push target keys
+    expect(src).toContain("k.startsWith('rcc_maximized_subs_')");
+    expect(src).toContain("k.startsWith('rcc_push_target_')");
+    expect(src).toContain("k.startsWith('rcc_push_quote_')");
+  });
+});

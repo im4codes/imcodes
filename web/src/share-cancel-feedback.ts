@@ -17,6 +17,9 @@ export interface ShareCancelFailure {
   /** The turn the server knows is running, when it refused because the turn changed. */
   activeDispatchId?: string | null;
   session?: string;
+  serverId?: string | null;
+  externalRelayOrigin?: string | null;
+  shareTargetKey?: string | null;
 }
 
 export function trackShareCancelCommand(commandId: string): void {

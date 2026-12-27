@@ -779,4 +779,33 @@ describe('AggregateWsPool', () => {
     expect(pool.getSnapshot(keyA2)).toBeNull();
     expect(pool.getSnapshot(keyB2)).toBeNull();
   });
+
+  it('scopes buildPaneSessionKey and evictByServer by externalRelayOrigin and accountScopeKey (P1-10)', () => {
+    // Legacy 2-arg form stays backwards compatible
+    expect(buildPaneSessionKey('srv-same', 'deck_cd_brain')).toBe('srv-same\0deck_cd_brain');
+
+    // Colliding serverId across primary and external relays produce distinct keys
+    const primaryKey = buildPaneSessionKey('srv-same', 'deck_cd_brain', null);
+    const relayAKey = buildPaneSessionKey('srv-same', 'deck_cd_brain', 'https://relay-a.example/');
+    const relayBKey = buildPaneSessionKey('srv-same', 'deck_cd_brain', 'https://relay-b.example');
+    expect(relayAKey).not.toBe(primaryKey);
+    expect(relayBKey).not.toBe(primaryKey);
+    expect(relayAKey).not.toBe(relayBKey);
+    expect(buildPaneSessionKey('srv-same', 'deck_cd_brain', 'HTTPS://RELAY-A.EXAMPLE')).toBe(relayAKey);
+
+    // Scoped evictByServer removes only the matching relay/account entry when serverIds collide
+    const scopePrimary = buildAggregateWsAccountScope('https://primary.example', 'u1', 'u1');
+    const scopeRelayA = buildAggregateWsAccountScope('https://relay-a.example', 'u1', 'u1');
+    const poolKeyPrimary = buildAggregateWsPoolKey(scopePrimary, 'srv-same', null);
+    const poolKeyRelayA = buildAggregateWsPoolKey(scopeRelayA, 'srv-same', null);
+
+    pool.acquire({ key: poolKeyPrimary, serverId: 'srv-same', accountScopeKey: scopePrimary, maxEntries: 6, create: () => createMockWs('srv-same', true) });
+    pool.acquire({ key: poolKeyRelayA, serverId: 'srv-same', accountScopeKey: scopeRelayA, maxEntries: 6, create: () => createMockWs('srv-same', true) });
+    pool.park(poolKeyPrimary, undefined, 6);
+    pool.park(poolKeyRelayA, undefined, 6);
+
+    expect(pool.evictByServer('srv-same', { externalRelayOrigin: 'https://relay-a.example' })).toBe(1);
+    expect(pool.getSnapshot(poolKeyRelayA)).toBeNull();
+    expect(pool.getSnapshot(poolKeyPrimary)).not.toBeNull();
+  });
 });

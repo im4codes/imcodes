@@ -641,6 +641,7 @@ import {
 import { readHashState, readTabRouteState, resolveInitialRouteState, writeHashState } from './hooks/useHashState.js';
 import { useSubSessions, mergeLoadedSubSession, type SubSession } from './hooks/useSubSessions.js';
 import { useProviderStatus } from './hooks/useProviderStatus.js';
+import { getCurrentAuthScopeKey } from './stores/auth-scope.js';
 import { useProgressiveMount } from './hooks/useProgressiveMount.js';
 import {
   DEFAULT_NEW_USER_GUIDE_PREF,
@@ -1233,14 +1234,78 @@ const MAX_PERSISTED_MAXIMIZED_SUBSESSION_IDS = 128;
  * session names are daemon-local and can legitimately repeat on two servers.
  * The bounded parser is deliberately fail-closed for malformed/legacy values.
  */
-function maximizedSubSessionStorageKey(serverId: string | null, sessionName: string): string {
+function maximizedSubSessionStorageKey(
+  serverId: string | null,
+  sessionName: string,
+  relayOrigin?: string | null,
+  accountUserId?: string | null,
+): string {
+  const scopeKey = encodeURIComponent(getCurrentAuthScopeKey(relayOrigin, accountUserId));
+  return `rcc_maximized_subs_${scopeKey}_${encodeURIComponent(serverId ?? 'default')}_${sessionName}`;
+}
+
+function legacyMaximizedSubSessionStorageKey(serverId: string | null, sessionName: string): string {
   return `rcc_maximized_subs_${serverId ?? 'default'}_${sessionName}`;
 }
 
-function loadPersistedMaximizedSubSessionIds(serverId: string | null, sessionName: string | null): Set<string> {
+function openSubsStorageKey(
+  serverId: string | null,
+  mainSession: string,
+  relayOrigin?: string | null,
+  accountUserId?: string | null,
+): string {
+  const scopeKey = encodeURIComponent(getCurrentAuthScopeKey(relayOrigin, accountUserId));
+  return `rcc_open_subs_v2_${scopeKey}_${encodeURIComponent(serverId ?? 'default')}_${mainSession}`;
+}
+
+function readPersistedOpenSubIds(
+  serverId: string | null,
+  mainSession: string,
+  relayOrigin?: string | null,
+  accountUserId?: string | null,
+): string[] {
+  try {
+    const scopedRaw = localStorage.getItem(openSubsStorageKey(serverId, mainSession, relayOrigin, accountUserId));
+    if (scopedRaw) return JSON.parse(scopedRaw) as string[];
+    if (!relayOrigin) {
+      const legacyRaw = localStorage.getItem(`rcc_open_subs_${mainSession}`);
+      if (legacyRaw) return JSON.parse(legacyRaw) as string[];
+    }
+  } catch { /* ignore */ }
+  return [];
+}
+
+function resolveSessionViewMode(
+  modes: Readonly<Record<string, ViewMode>>,
+  serverId: string | null | undefined,
+  sessionName: string,
+  relayOrigin: string | null | undefined,
+  fallback: ViewMode,
+): ViewMode {
+  const scopedKey = buildPaneSessionKey(serverId, sessionName, relayOrigin);
+  return modes[scopedKey] ?? (!relayOrigin ? modes[sessionName] : undefined) ?? fallback;
+}
+
+function isSessionTabPinnedScoped(
+  pinnedTabs: ReadonlySet<string>,
+  serverId: string | null | undefined,
+  sessionName: string,
+  relayOrigin?: string | null,
+): boolean {
+  if (pinnedTabs.has(buildPaneSessionKey(serverId, sessionName, relayOrigin))) return true;
+  return !relayOrigin && pinnedTabs.has(sessionName);
+}
+
+function loadPersistedMaximizedSubSessionIds(
+  serverId: string | null,
+  sessionName: string | null,
+  relayOrigin?: string | null,
+  accountUserId?: string | null,
+): Set<string> {
   if (!sessionName) return new Set();
   try {
-    const raw = localStorage.getItem(maximizedSubSessionStorageKey(serverId, sessionName));
+    const raw = localStorage.getItem(maximizedSubSessionStorageKey(serverId, sessionName, relayOrigin, accountUserId))
+      ?? (!relayOrigin ? localStorage.getItem(legacyMaximizedSubSessionStorageKey(serverId, sessionName)) : null);
     if (!raw) return new Set();
     const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed)) return new Set();
@@ -2567,6 +2632,20 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     incognitoActiveSessionByServerRef.current.clear();
     incognitoMainSessionsByServerRef.current.clear();
     manualStoppedMainSessionsRef.current.clear();
+    liveIdleSessionsRef.current.clear();
+    pendingQuickSwitchCommitsRef.current.clear();
+    setPendingDaemonModelSwitches(new Map());
+    subSessionViewModesRef.current = {};
+    prevSubAuthoritativeModelsRef.current = new Map();
+    diffApplyersRef.current.clear();
+    historyApplyersRef.current.clear();
+    termFitFnsRef.current.clear();
+    termFocusFnsRef.current.clear();
+    chatScrollFnsRef.current.clear();
+    inputRefsMap.current.clear();
+    inputRefOwnersMap.current.clear();
+    scopedComposerInputRefsRef.current.clear();
+    setViewModes({});
     setDiscussions([]);
     setRepoContexts(new Map());
     repoContextsByServerRef.current.clear();
@@ -3101,7 +3180,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     workspaceOpenReqSeq: number | null;
   } | null>(null);
   const [maximizedSubIds, setMaximizedSubIds] = useState<Set<string>>(() => (
-    loadPersistedMaximizedSubSessionIds(selectedServerId, initialHashStateRef.current.sessionName)
+    loadPersistedMaximizedSubSessionIds(
+      selectedServerId,
+      initialHashStateRef.current.sessionName,
+      activeAggregateRelayUrlRef.current,
+      auth?.userId ?? null,
+    )
   ));
   const [subSessionBarCollapsed, setSubSessionBarCollapsed] = useState(() => {
     try {
@@ -5968,9 +6052,20 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   });
   const [sharedActiveDispatchIds, setSharedActiveDispatchIds] = useState<Map<string, string>>(() => new Map());
   const [pendingDaemonModelSwitches, setPendingDaemonModelSwitches] = useState<Map<string, PendingDaemonModelSwitch>>(() => new Map());
+  const activePendingDaemonModelSwitches = useMemo(() => {
+    if (pendingDaemonModelSwitches.size === 0 || !selectedServerId) return pendingDaemonModelSwitches;
+    const prefix = `${buildPaneSessionKey(selectedServerId, '', activeAggregateRelayUrl)}`;
+    const next = new Map<string, PendingDaemonModelSwitch>();
+    for (const [key, value] of pendingDaemonModelSwitches) {
+      if (key.startsWith(prefix)) {
+        next.set(key.slice(prefix.length), value);
+      }
+    }
+    return next;
+  }, [activeAggregateRelayUrl, pendingDaemonModelSwitches, selectedServerId]);
   const effectiveMainSessions = useMemo(
-    () => applyPendingDaemonModelSwitches(sessions, pendingDaemonModelSwitches),
-    [pendingDaemonModelSwitches, sessions],
+    () => applyPendingDaemonModelSwitches(sessions, activePendingDaemonModelSwitches),
+    [activePendingDaemonModelSwitches, sessions],
   );
   const mergedMainSessions = useMemo(
     () => mergeSharedServerSessions({
@@ -6058,6 +6153,55 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     0,
   );
   const pinnedTabs = useMemo(() => new Set(pinnedTabsArr), [pinnedTabsArr]);
+  const scopedPinnedTabs = useMemo(() => {
+    const next = new Set<string>();
+    const prefix = buildPaneSessionKey(selectedServerId, '', activeAggregateRelayUrl);
+    for (const entry of pinnedTabs) {
+      if (entry.startsWith(prefix)) {
+        const name = entry.slice(prefix.length);
+        if (name) next.add(name);
+      } else if (!activeAggregateRelayUrl && !entry.includes('\0')) {
+        next.add(entry);
+      }
+    }
+    return next;
+  }, [activeAggregateRelayUrl, pinnedTabs, selectedServerId]);
+  const setScopedPinnedTabsArr = useStableCallback((
+    value: string[] | ((prev: string[]) => string[]),
+  ) => {
+    const srvId = selectedServerIdRef.current;
+    const relay = activeAggregateRelayUrlRef.current;
+    const prefix = buildPaneSessionKey(srvId, '', relay);
+    setPinnedTabsArr((prev) => {
+      const currentScoped: string[] = [];
+      const currentScopedSet = new Set<string>();
+      for (const entry of prev) {
+        if (entry.startsWith(prefix)) {
+          const name = entry.slice(prefix.length);
+          if (name && !currentScopedSet.has(name)) {
+            currentScopedSet.add(name);
+            currentScoped.push(name);
+          }
+        } else if (!relay && !entry.includes('\0') && !currentScopedSet.has(entry)) {
+          currentScopedSet.add(entry);
+          currentScoped.push(entry);
+        }
+      }
+      const nextScoped = typeof value === 'function' ? value(currentScoped) : value;
+      const retained = prev.filter((entry) => {
+        if (entry.startsWith(prefix)) return false;
+        if (!relay && !entry.includes('\0')) return false;
+        return true;
+      });
+      const added = new Set<string>();
+      for (const name of nextScoped) {
+        if (!name || added.has(name)) continue;
+        added.add(name);
+        retained.push(buildPaneSessionKey(srvId, name, relay));
+      }
+      return retained;
+    });
+  });
   const [tabOrder, setTabOrder, tabOrderHydrated] = useSyncedPreference<string[]>(
     'tab_order',
     readLegacyTabOrder(),
@@ -6483,14 +6627,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const [openSubIds, setOpenSubIdsRaw] = useState<Set<string>>(() => {
     const initial = openSubPersistenceSessionRef.current;
     const savedInitial = new Set<string>();
-    try {
-      if (initial) {
-        const raw = localStorage.getItem(`rcc_open_subs_${initial}`);
-        if (raw) {
-          for (const id of JSON.parse(raw) as string[]) savedInitial.add(id);
-        }
+    if (initial) {
+      for (const id of readPersistedOpenSubIds(
+        openSubPersistenceServerRef.current,
+        initial,
+        activeAggregateRelayUrlRef.current,
+        auth?.userId ?? null,
+      )) {
+        savedInitial.add(id);
       }
-    } catch { /* ignore */ }
+    }
     if (shouldSuppressDesktopSubSessionAutoOpen(getDesktopSidebarViewportWidth(), isMobileDevice())) {
       const initialScopeKey = getSubOpenSuppressionKey(openSubPersistenceServerRef.current, initial);
       if (initialScopeKey && savedInitial.size > 0) {
@@ -6556,9 +6702,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       if (incogIds.size > 0) incognitoOpenSubWindowsRef.current.set(memKey, incogIds);
       else incognitoOpenSubWindowsRef.current.delete(memKey);
     }
-    const storageKey = `rcc_open_subs_${mainSession}`;
-    if (normalIds.length > 0) safeLocalStorageSetItem(storageKey, JSON.stringify(normalIds));
-    else safeLocalStorageRemoveItem(storageKey);
+    const relayOrigin = activeAggregateRelayUrlRef.current;
+    const acctUserId = activeAskAccountUserIdRef.current ?? null;
+    const storageKey = openSubsStorageKey(srvId, mainSession, relayOrigin, acctUserId);
+    if (normalIds.length > 0) {
+      safeLocalStorageSetItem(storageKey, JSON.stringify(normalIds));
+    } else {
+      safeLocalStorageRemoveItem(storageKey);
+      if (!relayOrigin) safeLocalStorageRemoveItem(`rcc_open_subs_${mainSession}`);
+    }
   }, []);
   const persistMaximizedSubIds = useCallback((next: Set<string>) => {
     const mainSession = openSubPersistenceSessionRef.current;
@@ -6580,9 +6732,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       else incognitoMaximizedSubWindowsRef.current.delete(memKey);
     }
     const ids = normalIds.slice(0, MAX_PERSISTED_MAXIMIZED_SUBSESSION_IDS);
-    const storageKey = maximizedSubSessionStorageKey(srvId, mainSession);
+    const relayOrigin = activeAggregateRelayUrlRef.current;
+    const acctUserId = activeAskAccountUserIdRef.current ?? null;
+    const storageKey = maximizedSubSessionStorageKey(srvId, mainSession, relayOrigin, acctUserId);
     if (ids.length > 0) safeLocalStorageSetItem(storageKey, JSON.stringify(ids));
-    else safeLocalStorageRemoveItem(storageKey);
+    else {
+      safeLocalStorageRemoveItem(storageKey);
+      if (!relayOrigin) safeLocalStorageRemoveItem(legacyMaximizedSubSessionStorageKey(srvId, mainSession));
+    }
   }, []);
   useEffect(() => {
     // State changes from maximize/restore and session switches share one
@@ -6754,7 +6911,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     });
   });
   const togglePinnedTab = useStableCallback((name: string) => {
-    setPinnedTabsArr((prev) => {
+    setScopedPinnedTabsArr((prev) => {
       const set = new Set(prev);
       if (set.has(name)) set.delete(name);
       else set.add(name);
@@ -7750,7 +7907,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const marker = buildMachineComposerReference(machine.nodeId, machine.displayName, {
       capabilities: machine.capabilities,
     });
-    const inputEl = activeSession ? inputRefsMap.current.get(activeSession) : null;
+    const inputEl = activeSession
+      ? getScopedComposerInputEl(activeSession, selectedServerIdRef.current, activeAggregateRelayUrlRef.current)
+      : null;
     if (!inputEl) {
       copyToClipboard(marker, () => showSuccessToast(`${trans('common.copied')}: ${marker}`));
       return;
@@ -8968,11 +9127,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   }, [cancelMainChatScrollRafs, cancelSubChatScrollRafs]);
 
   const runRegisteredMainChatScroll = useCallback((name: string, fn: ChatScrollCallback, scheduleSettle: boolean): boolean => {
-    const scopedKey = buildPaneSessionKey(selectedServerIdRef.current, name);
+    const scopedKey = buildPaneSessionKey(selectedServerIdRef.current, name, activeAggregateRelayUrlRef.current);
     const handled = fn();
     if (handled === false) {
       chatScrollFnsRef.current.delete(scopedKey);
-      chatScrollFnsRef.current.delete(name);
       return false;
     }
     if (pendingChatScrollSessionRef.current === name) {
@@ -8989,8 +9147,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       settleChatScrollRafRef.current = requestAnimationFrame(() => {
         settleChatScrollRafRef.current = null;
         if (pendingChatScrollSessionRef.current !== null && pendingChatScrollSessionRef.current !== name) return;
-        const activeKey = buildPaneSessionKey(selectedServerIdRef.current, name);
-        const latest = chatScrollFnsRef.current.get(activeKey) ?? chatScrollFnsRef.current.get(name);
+        const activeKey = buildPaneSessionKey(selectedServerIdRef.current, name, activeAggregateRelayUrlRef.current);
+        const latest = chatScrollFnsRef.current.get(activeKey);
         latest?.({ passive: true });
       });
     }
@@ -9029,8 +9187,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       pendingChatScrollRafRef.current = requestAnimationFrame(() => {
         pendingChatScrollRafRef.current = null;
         if (pendingChatScrollSessionRef.current !== name) return;
-        const fn = chatScrollFnsRef.current.get(buildPaneSessionKey(selectedServerIdRef.current, name))
-          ?? chatScrollFnsRef.current.get(name);
+        const fn = chatScrollFnsRef.current.get(buildPaneSessionKey(selectedServerIdRef.current, name, activeAggregateRelayUrlRef.current));
         if (fn && runRegisteredMainChatScroll(name, fn, true)) {
           return;
         }
@@ -9481,7 +9638,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setActiveSessionState(name);
     let restoredOpenSubIds: string[] = [];
     if (!opts?.keepSubWindows) {
-      const persistedMax = loadPersistedMaximizedSubSessionIds(currentServerId, name);
+      const persistedMax = loadPersistedMaximizedSubSessionIds(
+        currentServerId,
+        name,
+        activeAggregateRelayUrlRef.current,
+        activeAskAccountUserIdRef.current ?? null,
+      );
       const incogMax = name && currentServerId ? incognitoMaximizedSubWindowsRef.current.get(`${currentServerId}:${name}`) : undefined;
       if (incogMax && incogMax.size > 0) {
         for (const id of incogMax) persistedMax.add(id);
@@ -9497,12 +9659,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       );
       const savedForTarget = new Set<string>();
       if (name) {
-        try {
-          const raw = localStorage.getItem(`rcc_open_subs_${name}`);
-          if (raw) {
-            for (const id of JSON.parse(raw) as string[]) savedForTarget.add(id);
-          }
-        } catch { /* ignore */ }
+        for (const id of readPersistedOpenSubIds(
+          currentServerId,
+          name,
+          activeAggregateRelayUrlRef.current,
+          activeAskAccountUserIdRef.current ?? null,
+        )) {
+          savedForTarget.add(id);
+        }
         const incogOpen = currentServerId ? incognitoOpenSubWindowsRef.current.get(`${currentServerId}:${name}`) : undefined;
         if (incogOpen) {
           for (const id of incogOpen) savedForTarget.add(id);
@@ -9572,11 +9736,18 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const pendingNavSeqRef = useRef(1);
   const [pendingNav, setPendingNavState] = useState<PendingNavigationTarget | null>(() => {
     // Post-reload fallback: pick up pending push target from localStorage if present
-    const target = localStorage.getItem('rcc_push_target');
+    const scopeSuffix = encodeURIComponent(getCurrentAuthScopeKey(activeAggregateRelayUrlRef.current, auth?.userId ?? null));
+    const scopedTargetKey = `rcc_push_target_${scopeSuffix}`;
+    const scopedQuoteKey = `rcc_push_quote_${scopeSuffix}`;
+    const target = localStorage.getItem(scopedTargetKey) ?? localStorage.getItem('rcc_push_target');
     if (!target) return null;
+    localStorage.removeItem(scopedTargetKey);
     localStorage.removeItem('rcc_push_target');
-    const quote = localStorage.getItem('rcc_push_quote') ?? undefined;
-    if (quote) localStorage.removeItem('rcc_push_quote');
+    const quote = localStorage.getItem(scopedQuoteKey) ?? localStorage.getItem('rcc_push_quote') ?? undefined;
+    if (quote) {
+      localStorage.removeItem(scopedQuoteKey);
+      localStorage.removeItem('rcc_push_quote');
+    }
     return { session: target, quote, preferWorkspaceAggregate: true, navSeq: 1 };
   });
   const pendingNavRef = useRef<PendingNavigationTarget | null>(pendingNav);
@@ -10593,6 +10764,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   useEffect(() => {
     const onShareCancelFailed = (event: Event) => {
       const failure = (event as CustomEvent<ShareCancelFailure>).detail;
+      const currentServerId = selectedServerIdRef.current;
+      const currentRelay = activeAggregateRelayUrlRef.current ?? null;
+      const currentShareTargetKey = selectedShareTargetRef.current
+        ? shareTargetKey(selectedShareTargetRef.current)
+        : null;
+      if (failure.serverId && failure.serverId !== currentServerId) return;
+      if (failure.externalRelayOrigin !== undefined && (failure.externalRelayOrigin ?? null) !== currentRelay) return;
+      if (failure.shareTargetKey && failure.shareTargetKey !== currentShareTargetKey) return;
       const t = transRef.current;
       if (failure.session && failure.activeDispatchId) {
         const { session, activeDispatchId } = failure;
@@ -10785,14 +10964,31 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     [rawSubSessions, subSessionsScopedToServer],
   );
   const subSessions = useMemo(
-    () => applyPendingDaemonModelSwitches(rawScopedSubSessions, pendingDaemonModelSwitches),
-    [pendingDaemonModelSwitches, rawScopedSubSessions],
+    () => applyPendingDaemonModelSwitches(rawScopedSubSessions, activePendingDaemonModelSwitches),
+    [activePendingDaemonModelSwitches, rawScopedSubSessions],
   );
   useEffect(() => {
-    setPendingDaemonModelSwitches((prev) =>
-      reconcilePendingDaemonModelSwitches(prev, sessions, rawScopedSubSessions),
-    );
-  }, [rawScopedSubSessions, sessions]);
+    if (!selectedServerId) return;
+    const prefix = buildPaneSessionKey(selectedServerId, '', activeAggregateRelayUrl);
+    setPendingDaemonModelSwitches((prev) => {
+      if (prev.size === 0) return prev;
+      const localSlice = new Map<string, PendingDaemonModelSwitch>();
+      for (const [k, v] of prev) {
+        if (k.startsWith(prefix)) localSlice.set(k.slice(prefix.length), v);
+      }
+      if (localSlice.size === 0) return prev;
+      const reconciled = reconcilePendingDaemonModelSwitches(localSlice, sessions, rawScopedSubSessions);
+      if (reconciled.size === localSlice.size) return prev;
+      const next = new Map<string, PendingDaemonModelSwitch>();
+      for (const [k, v] of prev) {
+        if (!k.startsWith(prefix)) next.set(k, v);
+      }
+      for (const [k, v] of reconciled) {
+        next.set(`${prefix}${k}`, v);
+      }
+      return next;
+    });
+  }, [activeAggregateRelayUrl, rawScopedSubSessions, selectedServerId, sessions]);
   const prevSubAuthoritativeModelsRef = useRef<Map<string, string>>(new Map());
   useEffect(() => {
     const { changed, nextTracked } = collectSwitchedSubSessionModels(
@@ -10825,8 +11021,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     [activeScopedSession, rawVisibleSubSessions, subSessionsScopedToServer],
   );
   const visibleSubSessions = useMemo(
-    () => applyPendingDaemonModelSwitches(scopedVisibleSubSessions, pendingDaemonModelSwitches),
-    [pendingDaemonModelSwitches, scopedVisibleSubSessions],
+    () => applyPendingDaemonModelSwitches(scopedVisibleSubSessions, activePendingDaemonModelSwitches),
+    [activePendingDaemonModelSwitches, scopedVisibleSubSessions],
   );
   useEffect(() => {
     if (!selectedServerId || ownedServerIdsRef.current.has(selectedServerId)) return;
@@ -11034,6 +11230,17 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     pendingQuestionEventTsMapRef.current.clear();
     askQuestionMetaByKeyRef.current.clear();
     pendingNotificationClearsRef.current.clear();
+    liveIdleSessionsRef.current.clear();
+    pendingQuickSwitchCommitsRef.current.clear();
+    setPendingDaemonModelSwitches(new Map());
+    subSessionViewModesRef.current = {};
+    if (askQuestionUiStateRef.current.subSessionViewModes !== subSessionViewModesRef.current) {
+      askQuestionUiStateRef.current = {
+        ...askQuestionUiStateRef.current,
+        subSessionViewModes: subSessionViewModesRef.current,
+      };
+    }
+    prevSubAuthoritativeModelsRef.current = new Map();
     detectedModelsRef.current = new Map();
     subUsageBatcherRef.current?.cancel();
     activeSplitPairRef.current = null;
@@ -12454,7 +12661,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
   // ── Unread counts (sidebar session tree badges) ────────────────────────────
   const sessionNames = useMemo(() => sessions.map((s) => s.name), [sessions]);
-  const unreadCounts = useUnreadCounts(sessionNames, activeSession, boundRenderWs, selectedServerId);
+  const unreadCounts = useUnreadCounts(sessionNames, activeSession, boundRenderWs, selectedServerId, {
+    externalRelayOrigin: activeAggregateRelayUrl,
+    accountUserId: activeAggregateRelayUrl ? undefined : (selectedServerAccountUserId ?? auth?.userId ?? null),
+  });
 
   // Auto-create a shell sub-session when switching to a session with none.
   // Require both server-scoped state and an authoritative fresh sub-session load
@@ -12585,6 +12795,26 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const historyApplyersRef = useRef(new ScopedHandlerRegistry<(content: string) => void>());
   // Per-session input refs (chat input element in SessionPane) — used by global keyboard handler
   const inputRefsMap = useRef<Map<string, HTMLDivElement>>(new Map());
+  const getScopedComposerInputEl = useStableCallback((
+    sessionName: string,
+    serverId?: string | null,
+    externalRelayOrigin?: string | null,
+  ): HTMLDivElement | null => {
+    const resolvedServerId = serverId ?? selectedServerIdRef.current;
+    const resolvedRelay = externalRelayOrigin !== undefined ? externalRelayOrigin : activeAggregateRelayUrlRef.current;
+    const scopedKey = buildPaneSessionKey(resolvedServerId, sessionName, resolvedRelay);
+    const scopedEl = scopedComposerInputRefsRef.current.get(scopedKey);
+    if (scopedEl) return scopedEl;
+    const directEl = inputRefsMap.current.get(sessionName);
+    if (!directEl) return null;
+    const owner = inputRefOwnersMap.current.get(sessionName);
+    if (!owner) return resolvedRelay ? null : directEl;
+    const relayPrefix = `${resolvedRelay ?? ''}\0${resolvedServerId ?? ''}:`;
+    if (owner.startsWith(relayPrefix) || (!resolvedRelay && owner.startsWith(`${resolvedServerId ?? ''}:`))) {
+      return directEl;
+    }
+    return null;
+  });
   const inputRefOwnersMap = useRef<Map<string, string>>(new Map());
   const scopedComposerInputRefsRef = useRef<Map<string, HTMLDivElement>>(new Map());
   const aggregateResidentPanesRef = useRef<readonly AggregateResidentTabRef[]>([]);
@@ -14091,23 +14321,30 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     : undefined;
   const isTransportSession = activeRuntimeType === 'transport';
   const effectiveDefault: ViewMode = isTransportSession ? 'chat' : defaultViewMode;
-  const viewMode: ViewMode = isTransportSession ? 'chat' : ((activeSession && viewModes[activeSession]) ? viewModes[activeSession] : effectiveDefault);
+  const viewMode: ViewMode = isTransportSession
+    ? 'chat'
+    : (activeSession
+        ? resolveSessionViewMode(viewModes, selectedServerId, activeSession, activeAggregateRelayUrl, effectiveDefault)
+        : effectiveDefault);
   const toggleViewMode = useStableCallback(() => {
     if (!activeSession) return;
+    const srvId = selectedServerIdRef.current;
+    const relay = activeAggregateRelayUrlRef.current;
+    const modeKey = buildPaneSessionKey(srvId, activeSession, relay);
     setViewModes((prev) => {
-      const current = prev[activeSession] ?? defaultViewMode;
+      const current = resolveSessionViewMode(prev, srvId, activeSession, relay, defaultViewMode);
       const next: ViewMode = current === 'terminal' ? 'chat' : 'terminal';
-      const updated = { ...prev, [activeSession]: next };
+      const updated = { ...prev, [modeKey]: next };
       localStorage.setItem('rcc_viewModes', JSON.stringify(updated));
       if (next === 'chat') {
         armServerSwitchFocusGuardRef.current({ sessionName: activeSession });
         requestAnimationFrame(() => {
-          const activeKey = buildPaneSessionKey(selectedServerIdRef.current, activeSession);
-          (chatScrollFnsRef.current.get(activeKey) ?? chatScrollFnsRef.current.get(activeSession))?.();
+          const activeKey = buildPaneSessionKey(selectedServerIdRef.current, activeSession, activeAggregateRelayUrlRef.current);
+          chatScrollFnsRef.current.get(activeKey)?.();
           // Steal focus from xterm textarea so it stops capturing keystrokes in chat mode.
           // Only on desktop — on mobile we don't want to pop up the keyboard automatically.
           if (!isMobileRef.current && !navAutoFocusEpochRef.current.cancelled) {
-            focusComposerElement(inputRefsMap.current.get(activeSession));
+            focusComposerElement(getScopedComposerInputEl(activeSession, selectedServerIdRef.current, activeAggregateRelayUrlRef.current));
           }
         });
       }
@@ -14117,9 +14354,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
   const focusTerminal = useStableCallback(() => {
     if (!activeSession) return;
-    const activeKey = buildPaneSessionKey(selectedServerIdRef.current, activeSession);
-    (termFitFnsRef.current.get(activeKey) ?? termFitFnsRef.current.get(activeSession))?.();
-    if (!isMobile) (termFocusFnsRef.current.get(activeKey) ?? termFocusFnsRef.current.get(activeSession))?.();
+    const activeKey = buildPaneSessionKey(selectedServerIdRef.current, activeSession, activeAggregateRelayUrlRef.current);
+    termFitFnsRef.current.get(activeKey)?.();
+    if (!isMobile) termFocusFnsRef.current.get(activeKey)?.();
   });
 
   // Provider status (hoisted to app level so it's always listening — dialogs mount later)
@@ -14598,7 +14835,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         && selectedServerId
         && typeof window !== 'undefined') {
         window.dispatchEvent(new CustomEvent('controlled-node-worker-refresh-status', {
-          detail: { serverId: selectedServerId, ...msg },
+          detail: { serverId: selectedServerId, externalRelayOrigin: activeRelayOriginForSocket ?? null, ...msg },
         }));
       }
       if (msg.type === 'subsession.removed') {
@@ -14623,12 +14860,22 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             } else {
               const otherMain = scopeKey.slice(srvPrefix.length);
               if (otherMain) {
+                const storageKey = openSubsStorageKey(
+                  selectedServerId,
+                  otherMain,
+                  activeAggregateRelayUrlRef.current,
+                  activeAskAccountUserIdRef.current ?? null,
+                );
                 try {
-                  const raw = localStorage.getItem(`rcc_open_subs_${otherMain}`);
+                  const raw = localStorage.getItem(storageKey)
+                    ?? (!activeAggregateRelayUrlRef.current ? localStorage.getItem(`rcc_open_subs_${otherMain}`) : null);
                   if (raw) {
                     const filtered = (JSON.parse(raw) as string[]).filter((id) => id !== removedId);
-                    if (filtered.length > 0) safeLocalStorageSetItem(`rcc_open_subs_${otherMain}`, JSON.stringify(filtered));
-                    else safeLocalStorageRemoveItem(`rcc_open_subs_${otherMain}`);
+                    if (filtered.length > 0) safeLocalStorageSetItem(storageKey, JSON.stringify(filtered));
+                    else {
+                      safeLocalStorageRemoveItem(storageKey);
+                      if (!activeAggregateRelayUrlRef.current) safeLocalStorageRemoveItem(`rcc_open_subs_${otherMain}`);
+                    }
                   }
                 } catch { /* ignore */ }
               }
@@ -14688,12 +14935,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             || sessionsRef.current.some((s) => s.name === targetSession && s.incognito === true)
             || incognitoMainSessionsByServerRef.current.get(selectedServerId)?.some((s) => s.name === targetSession)),
         );
-        const manualStopKey = selectedServerId && stoppedSession ? `${selectedServerId}:${stoppedSession}` : '';
+        const manualStopKey = selectedServerId && stoppedSession
+          ? buildPaneSessionKey(selectedServerId, stoppedSession, activeRelayOriginForSocket)
+          : '';
         const wasManualStop = Boolean(manualStopKey && manualStoppedMainSessionsRef.current.has(manualStopKey));
         const shouldCloseStoppedSession = msg.event === 'stopped' && (!isIncognitoEventSession || wasManualStop);
         if (stoppedSession && shouldCloseStoppedSession) {
           if (manualStopKey) manualStoppedMainSessionsRef.current.delete(manualStopKey);
-          forgetIncognitoTimelineSessions(selectedServerId, stoppedSession);
+          forgetIncognitoTimelineSessions(selectedServerId, stoppedSession, activeRelayOriginForSocket);
           if (selectedServerId) {
             if (incognitoActiveSessionByServerRef.current.get(selectedServerId) === stoppedSession) {
               incognitoActiveSessionByServerRef.current.delete(selectedServerId);
@@ -14805,7 +15054,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         }
       }
       if (msg.type === 'session_list') {
-        syncIncognitoTimelineSessions(selectedServerId, msg.sessions);
+        syncIncognitoTimelineSessions(selectedServerId, msg.sessions, activeRelayOriginForSocket);
         if (selectedShareTarget) {
           setSharedActiveDispatchIds((previous) => {
             const next = new Map(previous);
@@ -14899,8 +15148,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         if (liveIncogMain.length > 0) incognitoMainSessionsByServerRef.current.set(selectedServerId, liveIncogMain);
         else incognitoMainSessionsByServerRef.current.delete(selectedServerId);
         const presentNames = new Set(newSessions.map((s) => s.name));
+        const manualStopPrefix = buildPaneSessionKey(selectedServerId, '', activeRelayOriginForSocket);
         for (const key of [...manualStoppedMainSessionsRef.current]) {
-          if (key.startsWith(`${selectedServerId}:`) && !presentNames.has(key.slice(selectedServerId.length + 1))) {
+          if (key.startsWith(manualStopPrefix) && !presentNames.has(key.slice(manualStopPrefix.length))) {
             manualStoppedMainSessionsRef.current.delete(key);
           }
         }
@@ -15044,11 +15294,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         }
       }
       if (msg.type === 'terminal.diff') {
-        const scopedKey = buildPaneSessionKey(targetServerId, msg.diff.sessionName);
+        const scopedKey = buildPaneSessionKey(targetServerId, msg.diff.sessionName, activeRelayOriginForSocket);
         diffApplyersRef.current.dispatch(scopedKey, msg.diff);
-        if (diffApplyersRef.current.size(msg.diff.sessionName) > 0) {
-          diffApplyersRef.current.dispatch(msg.diff.sessionName, msg.diff);
-        }
         // Scan terminal lines for model keywords (catches Codex footer, fallback for all agents)
         const sessionName = msg.diff.sessionName;
         const stripped = msg.diff.lines.map(([, l]: [unknown, string]) => l.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '')).join(' ').toLowerCase();
@@ -15084,7 +15331,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         }
         // A repeat of an idle edge already handled (idle after idle with only
         // telemetry between) neither flashes nor alerts nor re-renders the app.
-        const repeatedIdle = noteLiveIdleSignal(liveIdleSessionsRef.current, event);
+        const idleScopeKey = `${activeAskAccountUserIdRef.current ?? ''}\0${buildPaneSessionKey(targetServerId, event.sessionId, activeRelayOriginForSocket)}`;
+        const repeatedIdle = noteLiveIdleSignal(liveIdleSessionsRef.current, event, idleScopeKey);
         if (isIdleSessionStateTimelineEvent(event) && !repeatedIdle) {
           flashIdleSession(event.sessionId);
           if (!event.sessionId.startsWith('deck_sub_')) {
@@ -15416,8 +15664,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 recordDetectedModel(event.sessionId, det);
               }
               if (isDaemonModelSwitchUsagePayload(payload)) {
+                const switchKey = buildPaneSessionKey(targetServerId, event.sessionId, activeRelayOriginForSocket);
                 setPendingDaemonModelSwitches((prev) =>
-                  recordPendingDaemonModelSwitch(prev, event.sessionId, rawModel, currentRawTarget, event),
+                  recordPendingDaemonModelSwitch(prev, switchKey, rawModel, currentRawTarget, event),
                 );
               }
             }
@@ -15444,8 +15693,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         }
       }
       if (msg.type === 'terminal.history') {
-        const applyHistory = historyApplyersRef.current.get(buildPaneSessionKey(targetServerId, msg.sessionName))
-          ?? historyApplyersRef.current.get(msg.sessionName);
+        const applyHistory = historyApplyersRef.current.get(buildPaneSessionKey(targetServerId, msg.sessionName, activeRelayOriginForSocket));
         applyHistory?.(msg.content);
       }
       if (msg.type === 'session.idle') {
@@ -16082,7 +16330,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       // A refused Stop must never look like nothing happened (shared participants:
       // rate limit, the turn changed, access ended...).
       if (msg.type === MSG_COMMAND_FAILED && takeTrackedShareCancel(msg.commandId)) {
-        notifyShareCancelFailure({ reason: msg.reason, activeDispatchId: msg.activeDispatchId, session: msg.session });
+        notifyShareCancelFailure({
+          reason: msg.reason,
+          activeDispatchId: msg.activeDispatchId,
+          session: msg.session,
+          serverId: targetServerId,
+          externalRelayOrigin: activeRelayOriginForSocket ?? null,
+          shareTargetKey: selectedShareTarget ? shareTargetKey(selectedShareTarget) : null,
+        });
       }
       if (msg.type === 'command.ack' && selectedShareTarget) {
         setSharedActiveDispatchIds((previous) => {
@@ -16542,8 +16797,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     // second rAF ensures layout has computed real dimensions.
     requestAnimationFrame(() => {
       requestAnimationFrame(() => {
-        const activeKey = buildPaneSessionKey(selectedServerIdRef.current, activeSession);
-        (termFitFnsRef.current.get(activeKey) ?? termFitFnsRef.current.get(activeSession))?.();
+        const activeKey = buildPaneSessionKey(selectedServerIdRef.current, activeSession, activeAggregateRelayUrlRef.current);
+        termFitFnsRef.current.get(activeKey)?.();
       });
     });
   }, [activeSession, viewMode]);
@@ -16626,11 +16881,17 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         focusedSubType: focusedSubRecord?.type ?? null,
         focusedSubSessionName: focusedSubRecord?.sessionName ?? null,
         inputRefs: inputRefsMap.current,
-        fallbackMainViewMode: viewModesRef.current[session] ?? defaultViewMode,
+        fallbackMainViewMode: resolveSessionViewMode(
+          viewModesRef.current,
+          selectedServerIdRef.current,
+          session,
+          activeAggregateRelayUrlRef.current,
+          defaultViewMode,
+        ),
       });
       if (currentViewMode === 'chat') {
         // In chat mode: route Up/Down/Enter to chat input (history nav + send)
-        const chatInput = inputRefsMap.current.get(session) ?? null;
+        const chatInput = getScopedComposerInputEl(session, selectedServerIdRef.current, activeAggregateRelayUrlRef.current);
         if (!chatInput) return;
         if (e.key === 'Enter' || e.key === 'ArrowUp' || e.key === 'ArrowDown' || e.key === 'Backspace') {
           e.preventDefault();
@@ -16797,6 +17058,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     safeLocalStorageRemoveItem('rcc_server');
     safeLocalStorageRemoveItem('rcc_server_name');
     safeLocalStorageRemoveItem('rcc_session');
+    safeLocalStorageRemoveItem('rcc_viewModes');
     safeLocalStorageRemoveItem('rcc_tab_pinned');
     safeLocalStorageRemoveItem('rcc_tab_order');
     safeLocalStorageRemoveItem('rcc_push_target');
@@ -16809,6 +17071,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           k.startsWith('rcc_session_')
           || k.startsWith('rcc_shared_session_')
           || k.startsWith('rcc_open_subs_')
+          || k.startsWith('rcc_maximized_subs_')
+          || k.startsWith('rcc_push_target_')
+          || k.startsWith('rcc_push_quote_')
           || k.startsWith('rcc_sub_max_')
           || k.startsWith('rcc_sub_desktop_')
         ) {
@@ -16871,6 +17136,20 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     incognitoActiveSessionByServerRef.current.clear();
     incognitoMainSessionsByServerRef.current.clear();
     manualStoppedMainSessionsRef.current.clear();
+    liveIdleSessionsRef.current.clear();
+    pendingQuickSwitchCommitsRef.current.clear();
+    setPendingDaemonModelSwitches(new Map());
+    subSessionViewModesRef.current = {};
+    prevSubAuthoritativeModelsRef.current = new Map();
+    diffApplyersRef.current.clear();
+    historyApplyersRef.current.clear();
+    termFitFnsRef.current.clear();
+    termFocusFnsRef.current.clear();
+    chatScrollFnsRef.current.clear();
+    inputRefsMap.current.clear();
+    inputRefOwnersMap.current.clear();
+    scopedComposerInputRefsRef.current.clear();
+    setViewModes({});
     setSelectedServerAccountScopeState(null);
     setSelectedServerAccountScope(null);
     setSelectedServerId(null);
@@ -18632,13 +18911,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       if (isMobileRef.current) closeAllSubSessionWindows();
     }
     const prefillTarget = target.sub ? target.sub.sessionName : session;
+    const prefillKey = buildPaneSessionKey(selectedServerIdRef.current, prefillTarget, activeAggregateRelayUrlRef.current);
     if (quote) {
       const quoteText = `${quote.trim().split('\n').map((l: string) => `> ${l}`).join('\n')}\n`;
-      setPendingPrefills((prev) => ({ ...prev, [prefillTarget]: (prev[prefillTarget] || '') + quoteText }));
+      setPendingPrefills((prev) => ({ ...prev, [prefillKey]: (prev[prefillKey] || '') + quoteText }));
     }
     if (options?.rawPrefill) {
       const rawText = options.rawPrefill;
-      setPendingPrefills((prev) => ({ ...prev, [prefillTarget]: (prev[prefillTarget] || '') + rawText }));
+      setPendingPrefills((prev) => ({ ...prev, [prefillKey]: (prev[prefillKey] || '') + rawText }));
     }
     if (options?.taskQuote) {
       setPendingTaskQuote({
@@ -20754,7 +21034,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const resolveSub = (nameOrId: string) => {
       const match = nameOrId.match(/^deck_sub_(.+)$/);
       const subIdCandidate = match ? match[1] : nameOrId;
-      const found = subSessionsRef.current.find((s) => s.id === subIdCandidate || s.sessionName === nameOrId || s.id === nameOrId);
+      const activeSrvId = selectedServerIdRef.current;
+      const found = subSessionsRef.current.find((s) => (
+        (!s.serverId || !activeSrvId || s.serverId === activeSrvId)
+        && (s.id === subIdCandidate || s.sessionName === nameOrId || s.id === nameOrId)
+      ));
       return { id: found ? found.id : subIdCandidate, sub: found };
     };
 
@@ -20997,14 +21281,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     // Pinned tabs are protected — refuse to stop a project that has any
     // pinned session. User must unpin first. Defense-in-depth so all stop
     // paths (tab context menu, session-controls menu) honor this.
-    if (sessions.some((s) => s.project === project && pinnedTabs.has(s.name))) {
+    if (sessions.some((s) => s.project === project && isSessionTabPinnedScoped(pinnedTabs, selectedServerId, s.name, activeAggregateRelayUrl))) {
       showErrorToast(trans('session.unpin_to_stop'));
       return;
     }
     if (selectedServerId) {
       for (const s of sessions) {
         if (s.project === project) {
-          manualStoppedMainSessionsRef.current.add(`${selectedServerId}:${s.name}`);
+          manualStoppedMainSessionsRef.current.add(buildPaneSessionKey(selectedServerId, s.name, activeAggregateRelayUrl));
         }
       }
     }
@@ -21021,13 +21305,43 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     getCurrentBoundWs()?.sendSessionCommand('restart', { project, ...(fresh ? { fresh: true } : {}) });
   }, [getCurrentBoundWs]);
 
-  const registerDiffApplyer = useCallback((sessionName: string, apply: (d: TerminalDiff) => void, serverId?: string | null): (() => void) => (
-    diffApplyersRef.current.register(serverId ? buildPaneSessionKey(serverId, sessionName) : sessionName, apply)
-  ), []);
+  const registerDiffApplyer = useCallback((
+    sessionName: string,
+    apply: (d: TerminalDiff) => void,
+    serverId?: string | null,
+    externalRelayOrigin?: string | null,
+  ): (() => void) => {
+    if (!serverId) return () => undefined;
+    return diffApplyersRef.current.register(
+      buildPaneSessionKey(serverId, sessionName, externalRelayOrigin ?? activeAggregateRelayUrlRef.current),
+      apply,
+    );
+  }, []);
 
-  const registerHistoryApplyer = useCallback((sessionName: string, apply: (content: string) => void, serverId?: string | null): (() => void) => (
-    historyApplyersRef.current.set(serverId ? buildPaneSessionKey(serverId, sessionName) : sessionName, apply)
-  ), []);
+  const registerHistoryApplyer = useCallback((
+    sessionName: string,
+    apply: (content: string) => void,
+    serverId?: string | null,
+    externalRelayOrigin?: string | null,
+  ): (() => void) => {
+    if (!serverId) return () => undefined;
+    return historyApplyersRef.current.set(
+      buildPaneSessionKey(serverId, sessionName, externalRelayOrigin ?? activeAggregateRelayUrlRef.current),
+      apply,
+    );
+  }, []);
+
+  const registerActiveServerDiffApplyer = useCallback(
+    (sessionName: string, apply: (d: TerminalDiff) => void): (() => void) =>
+      registerDiffApplyer(sessionName, apply, selectedServerIdRef.current, activeAggregateRelayUrlRef.current),
+    [registerDiffApplyer],
+  );
+
+  const registerActiveServerHistoryApplyer = useCallback(
+    (sessionName: string, apply: (content: string) => void): (() => void) =>
+      registerHistoryApplyer(sessionName, apply, selectedServerIdRef.current, activeAggregateRelayUrlRef.current),
+    [registerHistoryApplyer],
+  );
 
   // Web page opened by native app via ASWebAuthenticationSession for passkey login.
   // Only allow imcodes:// callback to prevent open redirect attacks.
@@ -22138,8 +22452,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       const isTransport = main ? resolveSessionInfoRuntimeType(main) === 'transport' : false;
       if (!isTransport) {
         setViewModes((prev) => {
-          if (prev[sessionName] === 'chat') return prev;
-          const updated: Record<string, ViewMode> = { ...prev, [sessionName]: 'chat' };
+          const modeKey = buildPaneSessionKey(selectedServerIdRef.current, sessionName, activeAggregateRelayUrlRef.current);
+          if (prev[modeKey] === 'chat') return prev;
+          const updated: Record<string, ViewMode> = { ...prev, [modeKey]: 'chat' };
           safeLocalStorageSetItem('rcc_viewModes', JSON.stringify(updated));
           return updated;
         });
@@ -24080,7 +24395,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       }
       const target = pendingAutoFocusTargetRef.current;
       if (!target || !doesAutoFocusTargetMatchEpoch(target, navAutoFocusEpochRef.current)) return;
-      const expectedEl = inputRefsMap.current.get(target.sessionName) ?? null;
+      const expectedEl = getScopedComposerInputEl(target.sessionName, selectedServerIdRef.current, activeAggregateRelayUrlRef.current);
       if (canReassertNavigationComposerFocus(curActive, expectedEl, document)) {
         attemptAutoFocusForTargetRef.current(target);
       }
@@ -24131,7 +24446,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       if (!targetEl || targetEl === document.body || targetEl === document.documentElement) return;
       const pending = pendingAutoFocusTargetRef.current;
       const matchesPending = Boolean(pending && doesAutoFocusTargetMatchEpoch(pending, navAutoFocusEpochRef.current));
-      const expectedEl = matchesPending && pending ? inputRefsMap.current.get(pending.sessionName) : null;
+      const expectedEl = matchesPending && pending
+        ? getScopedComposerInputEl(pending.sessionName, selectedServerIdRef.current, activeAggregateRelayUrlRef.current)
+        : null;
       if (expectedEl && (targetEl === expectedEl || expectedEl.contains(targetEl))) {
         hasFocusedExpected = true;
         markNavEpochFocused(epochId);
@@ -25011,7 +25328,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (activeEl && isProtectedFocusTarget(activeEl)) {
       return false;
     }
-    const inputEl = inputRefsMap.current.get(target.sessionName);
+    const inputEl = getScopedComposerInputEl(target.sessionName, selectedServerIdRef.current, activeAggregateRelayUrlRef.current);
     if (!inputEl || !inputEl.isConnected) return false;
     const guardReassert = Boolean(
       serverSwitchFocusGuardRef.current
@@ -25078,11 +25395,19 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
   useLayoutEffect(() => {
     if (!selectedServerId) return;
-    // Restore active main-pane composer refs from the server-scoped map so switching
+    // Restore active main-pane composer refs from the server/relay-scoped map so switching
     // back to an already-mounted resident pane needs zero remount or callback re-run.
-    const prefix = `${selectedServerId}\0`;
+    const relayPrefix = activeAggregateRelayUrl ?? '';
+    const prefix = buildPaneSessionKey(selectedServerId, '', activeAggregateRelayUrl);
+    const activeMainOwnerPrefix = `${relayPrefix}\0${selectedServerId}:main:`;
+    const activeSubOwnerPrefix = `${relayPrefix}\0${selectedServerId}:sub:`;
     for (const [name, owner] of [...inputRefOwnersMap.current.entries()]) {
-      if (owner.includes(':main:') && !owner.startsWith(`${selectedServerId}:main:`)) {
+      const isMainOwner = owner.includes(':main:');
+      const isSubOwner = owner.includes(':sub:');
+      if (isMainOwner && !owner.startsWith(activeMainOwnerPrefix) && !(!relayPrefix && owner.startsWith(`${selectedServerId}:main:`))) {
+        inputRefsMap.current.delete(name);
+        inputRefOwnersMap.current.delete(name);
+      } else if (isSubOwner && !owner.startsWith(activeSubOwnerPrefix) && !(!relayPrefix && owner.startsWith(`${selectedServerId}:sub:`))) {
         inputRefsMap.current.delete(name);
         inputRefOwnersMap.current.delete(name);
       }
@@ -25091,9 +25416,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       if (!scopedKey.startsWith(prefix)) continue;
       const sessionName = scopedKey.slice(prefix.length);
       inputRefsMap.current.set(sessionName, el);
-      inputRefOwnersMap.current.set(sessionName, `${selectedServerId}:main:${sessionName}`);
+      inputRefOwnersMap.current.set(sessionName, `${activeMainOwnerPrefix}${sessionName}`);
     }
-  }, [selectedServerId]);
+  }, [activeAggregateRelayUrl, selectedServerId]);
 
   useEffect(() => {
     if (
@@ -25134,7 +25459,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       }
       return;
     }
-    const currentEl = inputRefsMap.current.get(autoFocusTarget.sessionName);
+    const currentEl = getScopedComposerInputEl(autoFocusTarget.sessionName, selectedServerIdRef.current, activeAggregateRelayUrlRef.current);
     const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
     const guardReassert = Boolean(
       serverSwitchFocusGuardRef.current
@@ -25625,6 +25950,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     authenticated: Boolean(auth),
     selectedServerId,
     serverName: selectedServerName ?? (selectedServerId ? liveActivityServerNamesById[selectedServerId] ?? null : null),
+    relayOrigin: activeAggregateRelayUrl ?? undefined,
+    accountUserId: activeAggregateRelayUrl ? undefined : (auth?.userId ?? undefined),
     manualDashboard,
     activeSession,
     focusedSubId,
@@ -25659,11 +25986,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const computePcStatusIdentity = (payload: PcAppActiveTargetIpcPayload): string => {
     if (!payload) return 'null';
     const targetPart = 'sessionName' in payload
-      ? `${payload.serverId}|${payload.sessionName}|${payload.label}|${payload.isSub ? '1' : '0'}|${payload.state}`
+      ? `${payload.relayOrigin ?? ''}|${payload.accountUserId ?? ''}|${payload.serverId}|${payload.sessionName}|${payload.label}|${payload.isSub ? '1' : '0'}|${payload.state}`
       : 'no-target';
     const statusTarget = payload.statusTarget;
     const statusTargetPart = statusTarget
-      ? `${statusTarget.serverId}|${statusTarget.sessionName}|${statusTarget.label}|${statusTarget.state}`
+      ? `${statusTarget.relayOrigin ?? ''}|${statusTarget.accountUserId ?? ''}|${statusTarget.serverId}|${statusTarget.sessionName}|${statusTarget.label}|${statusTarget.state}`
       : 'no-status-target';
     const countsPart = payload.taskCounts
       ? `${payload.taskCounts.all}:${payload.taskCounts.attention}:${payload.taskCounts.working}:${payload.taskCounts.audit}:${payload.taskCounts.done}`
@@ -26121,6 +26448,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     connected: boundRenderConnected,
     sharedSessionName: canonicalSharedSessionName,
     sharedScope: Boolean(selectedShareTarget),
+    externalRelayOrigin: activeAggregateRelayUrl,
+    accountUserId: selectedServerAccountUserId ?? auth?.userId ?? null,
   });
   const visibleOpenWindowIdsRef = useRef(visibleOpenWindowIds);
   visibleOpenWindowIdsRef.current = visibleOpenWindowIds;
@@ -26135,7 +26464,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       activeSession: activeSessionRef.current,
       isMobile: isMobileRef.current,
       showCloudDocs: showCloudDocsRef.current && !cloudDocsMinimizedRef.current,
-      getInputElement: (sessionName) => inputRefsMap.current.get(sessionName) ?? null,
+      getInputElement: (sessionName) => getScopedComposerInputEl(sessionName, selectedServerIdRef.current, activeAggregateRelayUrlRef.current),
       getWorkspaceBounds: getDesktopMaximizeBounds,
       bringSubToFront,
       setShowCloudDocs,
@@ -26149,9 +26478,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       appendComposerText: appendContentEditableTextPreservingNewlines,
       focusComposer: (el) => focusComposerElement(el, { moveCursorToEnd: true }),
       appendPendingPrefill: (sessionName, quoteText) => {
+        const prefillKey = buildPaneSessionKey(selectedServerIdRef.current, sessionName, activeAggregateRelayUrlRef.current);
         setPendingPrefills((prev) => ({
           ...prev,
-          [sessionName]: mergeCloudDocQuoteText(prev[sessionName] || '', quoteText),
+          [prefillKey]: mergeCloudDocQuoteText(prev[prefillKey] || '', quoteText),
         }));
       },
     });
@@ -26263,6 +26593,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       ws: boundRenderWs,
       connected: boundRenderConnected,
       serverId: selectedServerId ?? '',
+      externalRelayOrigin: activeAggregateRelayUrl,
+      onDiff: registerActiveServerDiffApplyer,
+      onHistory: registerActiveServerHistoryApplyer,
+      getInputElement: (sessionName) => getScopedComposerInputEl(sessionName, selectedServerIdRef.current, activeAggregateRelayUrlRef.current),
       subSessions,
       inputRefsMap,
       onPreviewFile: (request) => {
@@ -26286,7 +26620,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       sessions,
       servers: orderedServers.map((s) => ({ id: s.id, name: s.name })),
       onQuote: (text) => {
-        const inputEl = activeSession ? inputRefsMap.current.get(activeSession) : null;
+        const inputEl = activeSession
+      ? getScopedComposerInputEl(activeSession, selectedServerIdRef.current, activeAggregateRelayUrlRef.current)
+      : null;
         if (inputEl) {
           const quote = `> ${text.replace(/\n/g, '\n> ')}\n`;
           appendContentEditableTextPreservingNewlines(inputEl, quote);
@@ -27447,8 +27783,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               onRenameHandled={() => setRenameRequest(null)}
               onRenameSession={handleRenameSession}
               sessionsLoaded={sessionsLoaded}
-              pinned={pinnedTabs}
-              setPinnedArr={setPinnedTabsArr}
+              pinned={scopedPinnedTabs}
+              setPinnedArr={setScopedPinnedTabsArr}
               tabOrder={tabOrder}
               setTabOrder={setTabOrder}
               tabOrderHydrated={tabOrderHydrated}
@@ -27616,7 +27952,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                         },
                       };
                   const isActivePane = !showTaskMode && s.name === activeSession && (!aggregateViewActive || Boolean(activeListedAggregateTab));
-                  renderedKeys.add(buildPaneSessionKey(activeServerIdNow, s.name));
+                  renderedKeys.add(buildPaneSessionKey(activeServerIdNow, s.name, activeAggregateRelayUrl));
                   descriptors.push({
                     paneServerId: activeServerIdNow,
                     paneServerName: activeAggregateRelayUrl
@@ -27678,8 +28014,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   }
                 }
                 descriptors.sort((a, b) => {
-                  const ka = buildPaneSessionKey(a.paneServerId, a.paneSession.name);
-                  const kb = buildPaneSessionKey(b.paneServerId, b.paneSession.name);
+                  const ka = buildPaneSessionKey(a.paneServerId, a.paneSession.name, a.paneExternalRelayOrigin);
+                  const kb = buildPaneSessionKey(b.paneServerId, b.paneSession.name, b.paneExternalRelayOrigin);
                   return ka < kb ? -1 : ka > kb ? 1 : 0;
                 });
                 return descriptors.map((desc) => {
@@ -27697,7 +28033,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                     poolKey: panePoolKey,
                   } = desc;
                   const s = paneSession;
-                  const paneSessionKey = buildPaneSessionKey(paneServerId, s.name);
+                  const paneSessionKey = buildPaneSessionKey(paneServerId, s.name, paneExternalRelayOrigin);
                   const isCurrentServerPane = !isCrossServerResident && paneServerId === activeServerIdNow;
                   const paneRelayScopeKey = !isCrossServerResident && activeAggregateRelayUrl
                     ? `relay:${activeAggregateRelayUrl}\0`
@@ -27746,7 +28082,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 keepAlive={Boolean(aggregateViewActive && !selectedShareTarget && (isCrossServerResident || isActiveServerOwnedOrCompanion))}
                 prewarmMount={Boolean(aggregateViewActive && !selectedShareTarget && isCrossServerResident)}
                 keyboardActive={isActivePane && openSubIds.size === 0}
-                viewMode={(viewModes[s.name] ?? defaultViewMode) as ViewMode}
+                viewMode={resolveSessionViewMode(viewModes, paneServerId, s.name, paneExternalRelayOrigin, defaultViewMode)}
                 quickData={quickData}
                 detectedModel={isCurrentServerPane ? detectedModels.get(s.name) : undefined}
                 onFitFn={(fn) => termFitFnsRef.current.set(paneSessionKey, fn)}
@@ -27765,12 +28101,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   } else {
                     scopedComposerInputRefsRef.current.delete(paneSessionKey);
                   }
-                  if (paneServerId === selectedServerIdRef.current) {
-                    registerComposerInputRef(s.name, el, `${paneServerId}:main:${s.name}`);
+                  if (paneServerId === selectedServerIdRef.current && (paneExternalRelayOrigin ?? null) === (activeAggregateRelayUrlRef.current ?? null)) {
+                    registerComposerInputRef(s.name, el, `${paneExternalRelayOrigin ?? ''}\0${paneServerId}:main:${s.name}`);
                   }
                 }}
-                onDiff={(apply) => registerDiffApplyer(s.name, apply, paneServerId)}
-                onHistory={(apply) => registerHistoryApplyer(s.name, apply, paneServerId)}
+                onDiff={(apply) => registerDiffApplyer(s.name, apply, paneServerId, paneExternalRelayOrigin)}
+                onHistory={(apply) => registerHistoryApplyer(s.name, apply, paneServerId, paneExternalRelayOrigin)}
                 onStopProject={(project) => {
                   if (paneServerId !== selectedServerIdRef.current) return;
                   handleStopProject(project);
@@ -27791,8 +28127,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   setSettingsTarget({ sessionName: s.name, sessionInstanceId: s.sessionInstanceId, runtimeEpoch: s.runtimeEpoch, activeModel: s.activeModel, requestedModel: s.requestedModel, modelDisplay: s.modelDisplay, providerId: s.providerId, label: s.label || '', description: s.description || '', cwd: s.projectDir || '', type: s.agentType || '', parentSession: null, transportConfig: s.transportConfig ?? null, supervisionMode: s.supervisionMode ?? null, openIntent, canControlAutomaticSupervision: canSharedActorControlSession(s.sharedState) && canSessionRoleOwnAutomaticSupervision(s.role) });
                 }}
                 onShareSession={isCurrentServerPane && !selectedShareTarget ? openShareDialogForSession : undefined}
-                sessionPinned={isCurrentServerPane && pinnedTabs.has(s.name)}
-                stopBlockedByPinned={paneSessions.some((session) => session.project === s.project && (isCurrentServerPane && pinnedTabs.has(session.name)))}
+                sessionPinned={isSessionTabPinnedScoped(pinnedTabs, paneServerId, s.name, paneExternalRelayOrigin)}
+                stopBlockedByPinned={paneSessions.some((session) => session.project === s.project && isSessionTabPinnedScoped(pinnedTabs, paneServerId, session.name, paneExternalRelayOrigin))}
                 onToggleSessionPin={(name) => {
                   if (paneServerId !== selectedServerIdRef.current) return;
                   togglePinnedTab(name);
@@ -27827,7 +28163,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 }}
                 onSessionSwitchCommit={(sessionName, baseline, applied) => {
                   if (paneServerId !== selectedServerIdRef.current) return;
-                  pendingQuickSwitchCommitsRef.current.set(sessionName, { baseline, applied });
+                  pendingQuickSwitchCommitsRef.current.set(
+                    buildPaneSessionKey(paneServerId, sessionName, paneExternalRelayOrigin),
+                    { baseline, applied },
+                  );
                 }}
                 onSessionSaved={(fields) => {
                   const applySessionFields = (
@@ -27858,12 +28197,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                     return updated;
                   };
                   if (paneServerId === selectedServerIdRef.current) {
-                    const switchGuard = pendingQuickSwitchCommitsRef.current.get(s.name) ?? null;
-                    if (switchGuard) pendingQuickSwitchCommitsRef.current.delete(s.name);
+                    const switchKey = buildPaneSessionKey(paneServerId, s.name, paneExternalRelayOrigin);
+                    const switchGuard = pendingQuickSwitchCommitsRef.current.get(switchKey) ?? null;
+                    if (switchGuard) pendingQuickSwitchCommitsRef.current.delete(switchKey);
                     setPendingDaemonModelSwitches((prev) => {
-                      if (!prev.has(s.name)) return prev;
+                      if (!prev.has(switchKey)) return prev;
                       const next = new Map(prev);
-                      next.delete(s.name);
+                      next.delete(switchKey);
                       return next;
                     });
                     setSessions((prev) => prev.map((session) => applySessionFields(session, switchGuard)));
@@ -27889,13 +28229,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 }}
                 onRevealDirectory={handleRevealDirectory}
                 onOpenNodeGroups={openControlledNodes}
-                pendingPrefillText={isCurrentServerPane ? (pendingPrefills[s.name] ?? null) : null}
+                pendingPrefillText={isCurrentServerPane ? (pendingPrefills[paneSessionKey] ?? null) : null}
                 onPendingPrefillApplied={() => {
                   if (paneServerId !== selectedServerIdRef.current) return;
                   setPendingPrefills((prev) => {
-                    if (!(s.name in prev)) return prev;
+                    if (!(paneSessionKey in prev)) return prev;
                     const next = { ...prev };
-                    delete next[s.name];
+                    delete next[paneSessionKey];
                     return next;
                   });
                 }}
@@ -28126,7 +28466,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                     const rel = cwd
                       ? paths.map((p) => '@' + (p.startsWith(cwd + '/') ? p.slice(cwd.length + 1) : p) + ' ')
                       : paths.map((p) => '@' + p + ' ');
-                    const inputEl = activeSession ? inputRefsMap.current.get(activeSession) : null;
+                    const inputEl = activeSession
+      ? getScopedComposerInputEl(activeSession, selectedServerIdRef.current, activeAggregateRelayUrlRef.current)
+      : null;
                     if (inputEl) {
                       appendContentEditableTextPreservingNewlines(inputEl, rel.join(''));
                     }
@@ -28329,9 +28671,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 }}
                 ws={boundRenderWs}
                 connected={boundRenderConnected}
-                onDiff={registerDiffApplyer}
-                onHistory={registerHistoryApplyer}
+                onDiff={registerActiveServerDiffApplyer}
+                onHistory={registerActiveServerHistoryApplyer}
                 serverId={selectedServerId}
+                externalRelayOrigin={activeAggregateRelayUrl}
                 quickClosePersistenceScope={activeRootSession ?? activeSession ?? undefined}
                 onViewRepo={() => openRepoPage()}
                 onViewCron={() => runVersionSensitiveAction(trans('cron.title'), () => setShowCronManager(true))}
@@ -28707,7 +29050,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             onClose={closeReveal}
             onConfirm={(paths) => {
               const targetSession = req.sessionName ?? activeSession;
-              const inputEl = targetSession ? inputRefsMap.current.get(targetSession) : null;
+              const inputEl = targetSession
+                ? getScopedComposerInputEl(targetSession, selectedServerIdRef.current, activeAggregateRelayUrlRef.current)
+                : null;
               if (inputEl && paths[0]) {
                 appendContentEditableTextPreservingNewlines(inputEl, `@${paths[0]} `);
               }
@@ -29003,6 +29348,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           >
             <CronManager
               serverId={selectedServerId}
+              externalRelayOrigin={activeAggregateRelayUrl}
+              accountUserId={selectedServerAccountUserId ?? auth?.userId ?? null}
               projectName={cronProject}
               windowZIndex={getDesktopWindowZIndex(DESKTOP_WINDOW_IDS.cronManager, 5070)}
               onWindowFocus={() => bringDesktopWindowToFront(DESKTOP_WINDOW_IDS.cronManager)}
@@ -29197,6 +29544,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           onOpenDoc={openCloudDocPreview}
           onRemoteDesktopClick={handleOpenRemoteDesktopRef}
           ws={boundRenderWs}
+          resolveHostWs={(machine) => getCurrentBoundWs(machine.serverId, {
+            accountUserId: machine.accountUserId ?? null,
+          })}
           minimized={remoteDesktopWorkspaceMinimized}
           zIndex={getRemoteOverlayWindowZIndex(
             REMOTE_DESKTOP_WORKSPACE_WINDOW_ID,
@@ -29546,8 +29896,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               onAskAnswer={(toolUseId, answer, eventId) => submitAskQuestionAnswer(sub.sessionName, toolUseId, answer, eventId)}
               onViewModeChange={handleSubSessionViewModeChange}
               idleFlashToken={idleFlashTokens.get(sub.sessionName) ?? 0}
-              onDiff={registerDiffApplyer}
-              onHistory={registerHistoryApplyer}
+              onDiff={(sessionName, apply) => registerDiffApplyer(sessionName, apply, sub.serverId ?? selectedServerIdRef.current, activeAggregateRelayUrlRef.current)}
+              onHistory={(sessionName, apply) => registerHistoryApplyer(sessionName, apply, sub.serverId ?? selectedServerIdRef.current, activeAggregateRelayUrlRef.current)}
               onMinimize={() => {
                 armServerSwitchFocusGuardRef.current({ subId: null });
                 minimizeSubSessionWindow(sub.id);
@@ -29576,15 +29926,19 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               onTransportConfigSaved={(transportConfig) => updateSubLocal(sub.id, { transportConfig })}
               getLatestSession={() => getSubSessionSnapshotById(sub.id) ?? sub}
               onSessionSwitchCommit={(sessionName, baseline, applied) => {
-                pendingQuickSwitchCommitsRef.current.set(sessionName, { baseline, applied });
+                pendingQuickSwitchCommitsRef.current.set(
+                  buildPaneSessionKey(sub.serverId ?? selectedServerIdRef.current, sessionName, activeAggregateRelayUrlRef.current),
+                  { baseline, applied },
+                );
               }}
               onSessionSaved={(fields) => {
-                const switchGuard = pendingQuickSwitchCommitsRef.current.get(sub.sessionName) ?? null;
-                if (switchGuard) pendingQuickSwitchCommitsRef.current.delete(sub.sessionName);
+                const switchKey = buildPaneSessionKey(sub.serverId ?? selectedServerIdRef.current, sub.sessionName, activeAggregateRelayUrlRef.current);
+                const switchGuard = pendingQuickSwitchCommitsRef.current.get(switchKey) ?? null;
+                if (switchGuard) pendingQuickSwitchCommitsRef.current.delete(switchKey);
                 setPendingDaemonModelSwitches((prev) => {
-                  if (!prev.has(sub.sessionName)) return prev;
+                  if (!prev.has(switchKey)) return prev;
                   const next = new Map(prev);
-                  next.delete(sub.sessionName);
+                  next.delete(switchKey);
                   return next;
                 });
                 updateSubLocal(
@@ -29634,7 +29988,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               }}
               onDesktopFileBrowserFocus={() => bringDesktopWindowToFront(DESKTOP_WINDOW_IDS.subsessionFileBrowser(sub.id))}
               onDesktopFileBrowserClose={() => removeDesktopWindow(DESKTOP_WINDOW_IDS.subsessionFileBrowser(sub.id))}
-              onInputRef={(el) => registerComposerInputRef(sub.sessionName, el, `${sub.serverId ?? selectedServerId ?? ''}:sub:${sub.id}`)}
+              onInputRef={(el) => registerComposerInputRef(sub.sessionName, el, `${activeAggregateRelayUrl ?? ''}\0${sub.serverId ?? selectedServerId ?? ''}:sub:${sub.id}`)}
               onChatScrollFn={(fn) => {
                 subChatScrollFnsRef.current.set(sub.id, fn);
                 if (pendingSubScrollIdsRef.current.has(sub.id)) {
@@ -29645,17 +29999,21 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               sessions={quickDelegationSessions}
               subSessions={subSessionsSlim}
               serverId={selectedServerId ?? undefined}
+              externalRelayOrigin={activeAggregateRelayUrl}
               detectedModelHint={detectedModels.get(sub.sessionName)}
               inP2p={p2pSessionLabels.has(sub.sessionName)}
               sharedState={managedSharedSubSessionStateById.get(sub.id) ?? managedSharedSubSessionStateById.get(sub.sessionName)}
               accentColor={visibleSubSessionAccentColors.get(sub.id) ?? DEFAULT_SUBSESSION_ACCENT_COLOR}
-              pendingPrefillText={pendingPrefills[sub.sessionName] ?? null}
-              onPendingPrefillApplied={() => setPendingPrefills((prev) => {
-                if (!(sub.sessionName in prev)) return prev;
-                const next = { ...prev };
-                delete next[sub.sessionName];
-                return next;
-              })}
+              pendingPrefillText={pendingPrefills[buildPaneSessionKey(sub.serverId ?? selectedServerId, sub.sessionName, activeAggregateRelayUrl)] ?? null}
+              onPendingPrefillApplied={() => {
+                const prefillKey = buildPaneSessionKey(sub.serverId ?? selectedServerIdRef.current, sub.sessionName, activeAggregateRelayUrlRef.current);
+                setPendingPrefills((prev) => {
+                  if (!(prefillKey in prev)) return prev;
+                  const next = { ...prev };
+                  delete next[prefillKey];
+                  return next;
+                });
+              }}
               pendingTaskQuote={matchesPendingTaskQuoteTarget(pendingTaskQuote, selectedServerId, sub.sessionName, sub.id)
                 ? { quote: pendingTaskQuote!.quote, nonce: pendingTaskQuote!.nonce }
                 : null}

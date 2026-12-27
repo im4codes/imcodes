@@ -12,6 +12,12 @@
 import { useState, useEffect, useRef } from 'preact/hooks';
 import type { WsClient } from '../ws-client.js';
 import { isUserVisible } from '../util/isUserVisible.js';
+import { getCurrentAuthScopeKey } from '../stores/auth-scope.js';
+
+export interface UseUnreadCountsOptions {
+  externalRelayOrigin?: string | null;
+  accountUserId?: string | null;
+}
 
 /**
  * Hook that maintains an in-memory Map<sessionName, unreadCount>.
@@ -20,19 +26,33 @@ import { isUserVisible } from '../util/isUserVisible.js';
  * @param activeSession Currently viewed session — its count is reset to 0.
  * @param ws            WsClient instance (may be null while connecting).
  * @param serverId      Used to namespace lastReadTs keys in localStorage.
+ * @param opts          Optional relay/account scope to isolate colliding serverIds.
  */
 export function useUnreadCounts(
   sessions: string[],
   activeSession: string | null,
   ws: WsClient | null,
   serverId?: string | null,
+  opts?: UseUnreadCountsOptions,
 ): Map<string, number> {
   const [counts, setCounts] = useState<Map<string, number>>(() => new Map());
+  const scopeKey = `${getCurrentAuthScopeKey(opts?.externalRelayOrigin, opts?.accountUserId)}|${serverId ?? ''}`;
 
   // Keep a stable ref to activeSession so the message handler can read it
   // without being recreated on every activeSession change.
   const activeRef = useRef<string | null>(activeSession);
   activeRef.current = activeSession;
+
+  // Per-session last-seen event timestamp for dedup (skip replayed events on reconnect).
+  const lastSeenTsRef = useRef(new Map<string, number>());
+
+  // Reset unread counts and dedup watermarks whenever the bound socket or
+  // (account, relay, server) scope changes so Server B never inherits Server A's
+  // badges or drops new messages due to Server A's higher lastSeenTs.
+  useEffect(() => {
+    setCounts((prev) => (prev.size === 0 ? prev : new Map()));
+    lastSeenTsRef.current.clear();
+  }, [ws, scopeKey]);
 
   // Reset count for the session that just became active.
   useEffect(() => {
@@ -43,16 +63,13 @@ export function useUnreadCounts(
       next.set(activeSession, 0);
       return next;
     });
-    // Persist lastReadTs to localStorage so it can be used later if needed.
+    // Persist lastReadTs to localStorage namespaced by auth scope + relay + server.
     if (serverId) {
       try {
-        localStorage.setItem(`${serverId}:${activeSession}:lastReadTs`, String(Date.now()));
+        localStorage.setItem(`${encodeURIComponent(scopeKey)}:${activeSession}:lastReadTs`, String(Date.now()));
       } catch { /* ignore quota errors */ }
     }
-  }, [activeSession, serverId]);
-
-  // Per-session last-seen event timestamp for dedup (skip replayed events on reconnect).
-  const lastSeenTsRef = useRef(new Map<string, number>());
+  }, [activeSession, serverId, scopeKey]);
 
   // Listen to all WS timeline.event messages; increment count for non-active sessions.
   useEffect(() => {
@@ -76,7 +93,7 @@ export function useUnreadCounts(
         return next;
       });
     });
-  }, [ws]);
+  }, [ws, scopeKey]);
 
   // When the sessions list changes, prune counts for removed sessions.
   useEffect(() => {

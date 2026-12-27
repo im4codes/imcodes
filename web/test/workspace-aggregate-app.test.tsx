@@ -8804,9 +8804,10 @@ describe('App Workspace Aggregate integration', () => {
     const prevPcApp = (globalThis as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__;
     let voiceSendListener: ((payload: any) => void) | null = null;
     const ackSendToActive = vi.fn();
+    const setActiveTarget = vi.fn();
     (globalThis as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__ = {
       voice: {
-        setActiveTarget: vi.fn(),
+        setActiveTarget,
         subscribeSendToActive: (listener: (payload: any) => void) => {
           voiceSendListener = listener;
           return () => {
@@ -8930,9 +8931,16 @@ describe('App Workspace Aggregate integration', () => {
       expect(ws2.sendAskCancel).toHaveBeenCalledWith('deck_cd_brain', { toolUseId: 'tu-srv2', eventId: 'ev-srv2' });
       expect(ws1.sendAskCancel).not.toHaveBeenCalled();
 
-      // 3. Global voice send binds strictly to srv-2 WS (never old srv-1 WS)
+      // 3. Global voice send binds strictly to srv-2 WS (never old srv-1 WS) and carries accountUserId
       const { MSG_COMMAND_ACK } = await import('@shared/ack-protocol.js');
       expect(voiceSendListener).toBeTypeOf('function');
+      await waitFor(() => {
+        expect(setActiveTarget).toHaveBeenCalledWith(expect.objectContaining({
+          serverId: 'srv-2',
+          sessionName: 'deck_cd_brain',
+          accountUserId: 'user-ws-1',
+        }));
+      });
       act(() => {
         voiceSendListener!({
           requestId: 'voice-req-srv2',
@@ -8941,6 +8949,7 @@ describe('App Workspace Aggregate integration', () => {
             serverId: 'srv-2',
             serverName: 'mini',
             sessionName: 'deck_cd_brain',
+            accountUserId: 'user-ws-1',
             label: 'CD-2',
             state: 'idle',
           },
@@ -9621,6 +9630,189 @@ describe('App Workspace Aggregate integration', () => {
       expect(extWs.sendInput).not.toHaveBeenCalled();
       // Pre-warmed primary socket was reused without recreation
       expect(wsInstances.filter((w) => w.serverId === 'srv-1' && !w.externalRelayOrigin)).toHaveLength(primaryWsCountBeforeSwitch);
+    } finally {
+      if (prevPcApp === undefined) {
+        delete (globalThis as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__;
+      } else {
+        (globalThis as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__ = prevPcApp;
+      }
+    }
+  }, 25_000);
+
+  it('forwards external relayOrigin (and omits primary accountUserId) through real App PC global voice target and dispatch on colliding serverId', async () => {
+    const now = Date.now();
+    const extRelay = 'https://relay-voice.example';
+    const extTabId = `relay::${encodeURIComponent(extRelay)}::srv-1::deck_cd_brain`;
+    const prevPcApp = (globalThis as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__;
+    let voiceSendListener: ((payload: any) => void) | null = null;
+    const setActiveTarget = vi.fn();
+    const ackSendToActive = vi.fn();
+    (globalThis as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__ = {
+      voice: {
+        setActiveTarget,
+        subscribeSendToActive: (listener: (payload: any) => void) => {
+          voiceSendListener = listener;
+          return () => { if (voiceSendListener === listener) voiceSendListener = null; };
+        },
+        ackSendToActive,
+      },
+      relays: {
+        listSaved: async () => ({
+          ok: true,
+          relays: [{
+            origin: extRelay,
+            label: 'Voice Relay',
+            addedAt: now,
+            hasCredential: true,
+            userId: 'ext-voice-user',
+            username: 'voice',
+          }],
+        }),
+        addRelay: async ({ url }: { url: string }) => ({ ok: true, origin: url, addedAt: now }),
+        authorizeFromSession: async ({ origin }: { origin: string }) => ({ ok: true, origin }),
+        loginWithPassword: async ({ origin }: { origin: string }) => ({ ok: true, origin }),
+        saveApiKey: async ({ origin }: { origin: string }) => ({ ok: true, origin }),
+        removeCredential: async () => ({ ok: true }),
+        fetch: async ({ path }: { path: string }) => {
+          if (path === '/api/server') {
+            return {
+              ok: true,
+              status: 200,
+              statusText: 'OK',
+              headers: { 'content-type': 'application/json' },
+              bodyText: JSON.stringify({
+                servers: [{ id: 'srv-1', name: 'Ext Voice Srv', status: 'online', lastHeartbeatAt: now }],
+              }),
+            };
+          }
+          if (path === '/api/server/srv-1/sub-sessions') {
+            return {
+              ok: true,
+              status: 200,
+              statusText: 'OK',
+              headers: { 'content-type': 'application/json' },
+              bodyText: JSON.stringify({ subSessions: [] }),
+            };
+          }
+          return {
+            ok: true,
+            status: 200,
+            statusText: 'OK',
+            headers: { 'content-type': 'application/json' },
+            bodyText: '{}',
+          };
+        },
+      },
+    };
+    try {
+      srv1SessionsState.splice(0, srv1SessionsState.length, {
+        name: 'deck_cd_brain',
+        project_name: 'cd',
+        role: 'brain',
+        agent_type: 'codex-sdk',
+        runtime_type: 'transport',
+        state: 'idle',
+        label: 'Primary CD',
+      });
+      serverPrefs.set(WORKSPACE_AGGREGATE_PREF_KEY, JSON.stringify({
+        v: {
+          version: 1,
+          items: [
+            { serverId: 'srv-1', sessionName: 'deck_cd_brain', serverName: 'k1-srv', project: 'cd', label: 'Primary CD', agentType: 'codex-sdk', addedAt: 1 },
+            { serverId: 'srv-1', sessionName: 'deck_cd_brain', relayUrl: extRelay, relayLabel: 'Voice Relay', serverName: 'Ext Voice Srv', project: 'ext', label: 'Ext Voice CD', agentType: 'codex-sdk', addedAt: 2 },
+          ],
+          lastTarget: { serverId: 'srv-1', sessionName: 'deck_cd_brain' },
+        },
+        t: now,
+      }));
+      localStorage.setItem('rcc_server', 'srv-1');
+      localStorage.setItem('rcc_session', 'deck_cd_brain');
+
+      const { App } = await import('../src/app.js');
+      render(<App />);
+
+      await waitFor(() => expect(screen.getByTestId('server-icon-workspace')).toBeTruthy());
+      fireEvent.click(screen.getByTestId('server-icon-workspace'));
+      await waitFor(() => expect(screen.getByTestId(`workspace-tab-server-${extTabId}`)).toBeTruthy());
+
+      const primaryWs = wsInstances.find((w) => w.serverId === 'srv-1' && !w.externalRelayOrigin)!;
+      expect(primaryWs).toBeTruthy();
+      primaryWs.sendSessionCommandUrgent.mockClear();
+
+      fireEvent.click(screen.getByTestId(`workspace-tab-server-${extTabId}`).closest('[role="tab"]')!);
+      await waitFor(() => {
+        expect(wsInstances.some((w) => w.serverId === 'srv-1' && w.externalRelayOrigin === extRelay)).toBe(true);
+      });
+      const extWs = wsInstances.find((w) => w.serverId === 'srv-1' && w.externalRelayOrigin === extRelay)!;
+      act(() => {
+        extWs.connected = true;
+        extWs.emitMessage({ type: 'session.event', event: 'connected', session: '', state: 'idle', reason: 'socket_open' });
+        extWs.emitMessage({
+          type: 'session_list',
+          daemonVersion: '1.0.0',
+          sessions: [{
+            name: 'deck_cd_brain',
+            project_name: 'ext',
+            role: 'brain',
+            agent_type: 'codex-sdk',
+            runtime_type: 'transport',
+            state: 'idle',
+            label: 'Ext Voice CD',
+          }],
+        });
+      });
+
+      await waitFor(() => {
+        const calls = setActiveTarget.mock.calls.map(([p]) => p);
+        expect(calls.some((p) => p && p.relayOrigin === extRelay && p.serverId === 'srv-1' && p.sessionName === 'deck_cd_brain' && p.accountUserId === undefined)).toBe(true);
+      });
+
+      // Mismatched primary account voice send must be rejected without touching either WS
+      extWs.sendSessionCommandUrgent.mockClear();
+      primaryWs.sendSessionCommandUrgent.mockClear();
+      expect(voiceSendListener).toBeTypeOf('function');
+      act(() => {
+        voiceSendListener!({
+          requestId: 'voice-wrong-primary',
+          text: 'must not land on ext',
+          target: {
+            serverId: 'srv-1',
+            serverName: 'k1-srv',
+            sessionName: 'deck_cd_brain',
+            accountUserId: 'user-ws-1',
+            label: 'Primary CD',
+            state: 'idle',
+          },
+        });
+      });
+      await waitFor(() => {
+        expect(ackSendToActive).toHaveBeenCalledWith('voice-wrong-primary', expect.objectContaining({ ok: false }));
+      });
+      expect(extWs.sendSessionCommandUrgent).not.toHaveBeenCalled();
+      expect(primaryWs.sendSessionCommandUrgent).not.toHaveBeenCalled();
+
+      // Matching external relay voice send lands strictly on extWs (never primaryWs)
+      act(() => {
+        voiceSendListener!({
+          requestId: 'voice-ext-ok',
+          text: 'hello external voice',
+          target: {
+            relayOrigin: extRelay,
+            serverId: 'srv-1',
+            serverName: 'Ext Voice Srv',
+            sessionName: 'deck_cd_brain',
+            label: 'Ext Voice CD',
+            state: 'idle',
+          },
+        });
+      });
+      await waitFor(() => {
+        expect(extWs.sendSessionCommandUrgent).toHaveBeenCalledWith(
+          'send',
+          expect.objectContaining({ sessionName: 'deck_cd_brain', text: expect.stringContaining('hello external voice') }),
+        );
+      });
+      expect(primaryWs.sendSessionCommandUrgent).not.toHaveBeenCalled();
     } finally {
       if (prevPcApp === undefined) {
         delete (globalThis as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__;

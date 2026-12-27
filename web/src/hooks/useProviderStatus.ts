@@ -25,6 +25,8 @@ export function useProviderStatus(ws: WsClient | null) {
   const graceTimers = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
 
   useEffect(() => {
+    setProviders((prev) => (prev.size === 0 ? prev : new Map()));
+    setRemoteSessions((prev) => (prev.size === 0 ? prev : new Map()));
     if (!ws) return;
 
     const unsub = ws.onMessage((msg) => {
@@ -61,9 +63,11 @@ export function useProviderStatus(ws: WsClient | null) {
 
     return () => {
       unsub();
-      // Clear all grace timers on cleanup
+      // Clear all grace timers and server-scoped status maps on socket switch/unmount.
       for (const t of graceTimers.current.values()) clearTimeout(t);
       graceTimers.current.clear();
+      setProviders((prev) => (prev.size === 0 ? prev : new Map()));
+      setRemoteSessions((prev) => (prev.size === 0 ? prev : new Map()));
     };
   }, [ws]);
 

@@ -1098,6 +1098,9 @@ export class WatchProjectionStore {
     this.clearSessionProjectionMaps();
     this.lastSyncedPrefSignature = null;
     this.lastExportedTasksSignature = '';
+    this.prefListCache.clear();
+    this.lastComparableSnapshot = '';
+    this.lastExportedSignature = '';
     this.snapshotStatus = 'stale';
     this.generatedAt = 0;
     this.notifyLiveActivityHints();

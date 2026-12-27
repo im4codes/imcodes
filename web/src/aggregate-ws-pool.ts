@@ -105,8 +105,38 @@ export function buildAggregateWsPoolKey(
   return `${accountScopeKey}\0${serverId}\0${targetToken}`;
 }
 
-export function buildPaneSessionKey(serverId: string | null | undefined, sessionName: string): string {
-  return `${serverId ?? ''}\0${sessionName}`;
+export interface PaneSessionKeyScope {
+  externalRelayOrigin?: string | null;
+  accountUserId?: string | null;
+  shareTargetKey?: string | null;
+}
+
+function normalizePaneRelayOrigin(raw?: string | null): string {
+  const trimmed = typeof raw === 'string' ? raw.trim().replace(/\/+$/, '') : '';
+  if (!trimmed) return '';
+  try {
+    return new URL(trimmed).origin.toLowerCase();
+  } catch {
+    return trimmed.toLowerCase();
+  }
+}
+
+export function buildPaneSessionKey(
+  serverId: string | null | undefined,
+  sessionName: string,
+  scope?: string | PaneSessionKeyScope | null,
+): string {
+  const base = `${serverId ?? ''}\0${sessionName}`;
+  if (!scope) return base;
+  if (typeof scope === 'string') {
+    const relay = normalizePaneRelayOrigin(scope);
+    return relay ? `${relay}\u0001${base}` : base;
+  }
+  const relay = normalizePaneRelayOrigin(scope.externalRelayOrigin);
+  const account = typeof scope.accountUserId === 'string' ? scope.accountUserId.trim() : '';
+  const share = typeof scope.shareTargetKey === 'string' ? scope.shareTargetKey.trim() : '';
+  if (!relay && !account && !share) return base;
+  return `${relay}\u0002${account}\u0002${share}\u0001${base}`;
 }
 
 export function getAggregateWsPoolMax(isMobileRuntime: boolean): number {
@@ -759,12 +789,29 @@ export class AggregateWsPool<T extends AggregatePooledWsLike = AggregatePooledWs
     return true;
   }
 
-  evictByServer(serverId: string): number {
+  evictByServer(
+    serverId: string,
+    scope?: {
+      accountScopeKey?: string | null;
+      authPrefix?: string | null;
+      externalRelayOrigin?: string | null;
+    },
+  ): number {
+    const normalizedRelay = normalizePaneRelayOrigin(scope?.externalRelayOrigin);
     let removed = 0;
     for (const [key, entry] of [...this.entries.entries()]) {
-      if (entry.serverId === serverId) {
-        if (this.evict(key)) removed += 1;
+      if (entry.serverId !== serverId) continue;
+      if (scope?.accountScopeKey !== undefined && scope.accountScopeKey !== null && entry.accountScopeKey !== scope.accountScopeKey) {
+        continue;
       }
+      if (scope?.authPrefix !== undefined && scope.authPrefix !== null && !entry.accountScopeKey.startsWith(scope.authPrefix)) {
+        continue;
+      }
+      if (normalizedRelay) {
+        const entryBaseUrl = normalizePaneRelayOrigin(entry.accountScopeKey.split('#')[0] ?? '');
+        if (entryBaseUrl !== normalizedRelay) continue;
+      }
+      if (this.evict(key)) removed += 1;
     }
     return removed;
   }

@@ -148,16 +148,20 @@ const IDLE_EDGE_NEUTRAL_EVENT_TYPES = new Set<string>(['agent.status', 'usage.up
  * shows real activity (a non-idle state, a message, a tool call, streaming
  * text) re-arms the edge, so the next genuine idle still fires.
  */
-export function noteLiveIdleSignal(idleSessions: Set<string>, event: { sessionId: string } & TimelineTailEvent): boolean {
+export function noteLiveIdleSignal(
+  idleSessions: Set<string>,
+  event: { sessionId: string } & TimelineTailEvent,
+  sessionKey: string = event.sessionId,
+): boolean {
   if (event.type === 'session.state') {
     if (!isIdleSessionStateTimelineEvent(event)) {
-      idleSessions.delete(event.sessionId);
+      idleSessions.delete(sessionKey);
       return false;
     }
-    const repeated = idleSessions.has(event.sessionId);
-    idleSessions.add(event.sessionId);
+    const repeated = idleSessions.has(sessionKey);
+    idleSessions.add(sessionKey);
     return repeated;
   }
-  if (!IDLE_EDGE_NEUTRAL_EVENT_TYPES.has(event.type)) idleSessions.delete(event.sessionId);
+  if (!IDLE_EDGE_NEUTRAL_EVENT_TYPES.has(event.type)) idleSessions.delete(sessionKey);
   return false;
 }

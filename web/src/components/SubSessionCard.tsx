@@ -384,7 +384,14 @@ function SubSessionCardImpl({ sub, ws, connected, isOpen, isFocused, idleFlashTo
             : []),
       ).catch((httpErr) => {
         const refusal = shareCancelFailureFromHttpError(httpErr);
-        if (refusal) notifyShareCancelFailure({ ...refusal, session: sub.sessionName });
+        if (refusal) {
+          notifyShareCancelFailure({
+            ...refusal,
+            session: sub.sessionName,
+            serverId: serverId ?? null,
+            externalRelayOrigin: resolvedExternalRelayOrigin ?? null,
+          });
+        }
         // eslint-disable-next-line no-console
         console.warn('handleTransportStop: WS + HTTP both failed', { wsThrown, httpErr });
       });

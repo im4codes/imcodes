@@ -1673,6 +1673,64 @@ describe('pc-voice-active-target', () => {
         },
         text: 'ws wrong account',
       })).toEqual({ ok: false, sessionLabel: 'Brain', error: 'ws_target_mismatch' });
+
+      // 5. Primary owned WS (getExplicitAccountUserId() === null) matches expectedUserId='user-a' and rejects 'user-b'
+      const wsPrimaryOwned = createMockWs({ serverId: 'srv-1', externalRelayOrigin: null, explicitAccount: null });
+      const primaryOk = dispatchGlobalVoiceTextToActiveSession({
+        ws: wsPrimaryOwned,
+        serverId: 'srv-1',
+        liveTarget: {
+          accountUserId: 'user-a',
+          serverId: 'srv-1',
+          serverName: 'DevBox',
+          sessionName: 'deck_proj_brain',
+          label: 'Brain',
+          isSub: false,
+          state: 'idle',
+          recentMessages: [],
+        },
+        requestTarget: {
+          accountUserId: 'user-a',
+          serverId: 'srv-1',
+          serverName: 'DevBox',
+          sessionName: 'deck_proj_brain',
+          label: 'Brain',
+          isSub: false,
+          state: 'idle',
+          recentMessages: [],
+        },
+        text: 'primary ok',
+      });
+      await vi.waitFor(() => expect(wsPrimaryOwned.sendSessionCommandUrgent).toHaveBeenCalled());
+      const sentPayload = (wsPrimaryOwned.sendSessionCommandUrgent as ReturnType<typeof vi.fn>).mock.calls[0]?.[1] as { commandId?: string };
+      wsPrimaryOwned.emitMsg({ type: MSG_COMMAND_ACK, commandId: sentPayload.commandId, status: 'accepted' });
+      expect(await primaryOk).toMatchObject({ ok: true });
+
+      expect(await dispatchGlobalVoiceTextToActiveSession({
+        ws: wsPrimaryOwned,
+        serverId: 'srv-1',
+        liveTarget: {
+          accountUserId: 'user-b',
+          serverId: 'srv-1',
+          serverName: 'DevBox',
+          sessionName: 'deck_proj_brain',
+          label: 'Brain',
+          isSub: false,
+          state: 'idle',
+          recentMessages: [],
+        },
+        requestTarget: {
+          accountUserId: 'user-b',
+          serverId: 'srv-1',
+          serverName: 'DevBox',
+          sessionName: 'deck_proj_brain',
+          label: 'Brain',
+          isSub: false,
+          state: 'idle',
+          recentMessages: [],
+        },
+        text: 'primary wrong account',
+      })).toEqual({ ok: false, sessionLabel: 'Brain', error: 'ws_target_mismatch' });
     } finally {
       configure('');
       configureExpectedUserId(null);

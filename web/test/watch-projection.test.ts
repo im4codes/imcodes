@@ -2695,4 +2695,55 @@ describe('watch projection store', () => {
     expect(pushes.length).toBe(3);
     store.dispose();
   });
+
+  it('resetAccountState clears prefListCache, lastComparableSnapshot, and lastExportedSignature so a new account re-pushes identical data (P2-04)', async () => {
+    vi.useFakeTimers();
+    const pushes: WatchApplicationContext[] = [];
+    const store = createWatchProjectionStore({
+      now: () => 50_000,
+      debounceMs: 10,
+      syncSnapshot: async (snapshot) => {
+        pushes.push(snapshot);
+      },
+    });
+    try {
+      localStorage.setItem('rcc_sync_tab_pinned', JSON.stringify(['deck_a_brain']));
+      const server = { id: 'srv-1', name: 'Main', baseUrl: 'https://srv.example' };
+      const sessions = [
+        { name: 'deck_a_brain', project: 'Alpha', role: 'brain', agentType: 'claude-code', state: 'idle' },
+      ];
+      store.setServers([server]);
+      store.setCurrentServerId('srv-1');
+      store.updateFromSessionListWithSubs(server, sessions, []);
+      await vi.advanceTimersByTimeAsync(50);
+      expect(pushes.length).toBe(1);
+
+      store.resetAccountState();
+      await vi.advanceTimersByTimeAsync(50);
+      const afterResetCount = pushes.length;
+      expect(afterResetCount).toBeGreaterThanOrEqual(2);
+
+      // Re-seeding identical server/session rows after resetAccountState must push fresh snapshot
+      // rather than being suppressed by stale lastComparableSnapshot/lastExportedSignature.
+      localStorage.setItem('rcc_sync_tab_pinned', JSON.stringify(['deck_b_brain']));
+      store.setServers([server]);
+      store.setCurrentServerId('srv-1');
+      store.updateFromSessionListWithSubs(server, sessions, []);
+      await vi.advanceTimersByTimeAsync(50);
+      expect(pushes.length).toBeGreaterThan(afterResetCount);
+      expect(pushes[pushes.length - 1]?.sessions.map((s) => s.sessionName)).toEqual(['deck_a_brain']);
+      expect((store as unknown as { prefListCache: Map<string, unknown> }).prefListCache.size).toBeGreaterThanOrEqual(1);
+      localStorage.removeItem('rcc_sync_tab_pinned');
+      const pushedBeforeSecondReset = pushes.length;
+      store.resetAccountState();
+      await vi.advanceTimersByTimeAsync(50);
+      expect(pushes.length).toBeGreaterThan(pushedBeforeSecondReset);
+      const cachedPinned = (store as unknown as { prefListCache: Map<string, { value: string[] }> }).prefListCache.get('rcc_sync_tab_pinned');
+      expect(cachedPinned?.value ?? []).toEqual([]);
+    } finally {
+      localStorage.removeItem('rcc_sync_tab_pinned');
+      store.dispose();
+      vi.useRealTimers();
+    }
+  });
 });

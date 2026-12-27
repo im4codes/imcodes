@@ -266,8 +266,8 @@ registerPanelType('filebrowser', {
         onPreviewFile={ctx.onPreviewFile ? (request) => ctx.onPreviewFile?.({ ...request, rootPath: projectDir }) : undefined}
         onOpenNodeGroups={ctx.onOpenNodeGroups}
         onConfirm={(paths) => {
-          const inputEl = activeSession && ctx.inputRefsMap?.current
-            ? ctx.inputRefsMap.current.get(activeSession)
+          const inputEl = activeSession
+            ? (ctx.getInputElement ? ctx.getInputElement(activeSession) : (ctx.inputRefsMap?.current?.get(activeSession) ?? null))
             : null;
           if (inputEl) {
             const rel = projectDir

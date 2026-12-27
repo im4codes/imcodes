@@ -35,6 +35,8 @@ export interface PanelRenderContext {
   subSessions: SubSession[];
   /** Input refs map for file insertion */
   inputRefsMap?: { current: Map<string, HTMLElement> };
+  /** Scoped composer input lookup (relay + server + session) preferred over bare `inputRefsMap`. */
+  getInputElement?: (sessionName: string) => HTMLElement | null;
   /** For repo/file browser CI events */
   onCiEvent?: (run: { name: string; status: string; conclusion?: string | null }) => void;
   /** Open a file preview in a large floating window (used by pinned file browser) */

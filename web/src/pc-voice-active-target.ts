@@ -1029,10 +1029,19 @@ export async function dispatchGlobalVoiceTextToActiveSession(
   }
   const explicitTargetAccount = requestTarget?.accountUserId ?? liveTarget.accountUserId ?? undefined;
   const wsExplicitAccount = ws?.getExplicitAccountUserId?.();
+  let effectiveWsAccount: string | null | undefined = wsExplicitAccount;
+  if (wsExplicitAccount === null && !targetRelayOrigin) {
+    try {
+      const uid = getExpectedUserId();
+      effectiveWsAccount = typeof uid === 'string' && uid.trim() ? uid.trim() : null;
+    } catch {
+      effectiveWsAccount = null;
+    }
+  }
   if (
     explicitTargetAccount
-    && wsExplicitAccount !== undefined
-    && (wsExplicitAccount ?? '') !== explicitTargetAccount
+    && effectiveWsAccount !== undefined
+    && (effectiveWsAccount ?? '') !== explicitTargetAccount
   ) {
     return {
       ok: false,

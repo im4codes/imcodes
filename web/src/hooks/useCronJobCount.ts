@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import { RESOURCE_TOPICS } from '@shared/resource-events.js';
 import { apiFetch } from '../api.js';
+import { normalizeRelayOrigin, relayApiFetch } from '../multi-relay.js';
 import { useResourceEvent } from './useResourceEvent.js';
 import type { WsClient } from '../ws-client.js';
 
@@ -23,6 +24,8 @@ export interface UseCronJobCountOptions {
   connected?: boolean;
   sharedSessionName?: string;
   sharedScope?: boolean;
+  externalRelayOrigin?: string | null;
+  accountUserId?: string | null;
 }
 
 export function readCronShowAllPref(): boolean {
@@ -71,12 +74,18 @@ export function useCronJobCount({
   connected = false,
   sharedSessionName,
   sharedScope = false,
+  externalRelayOrigin,
+  accountUserId,
 }: UseCronJobCountOptions): number {
   const [showAllServers, setShowAllServers] = useState(readCronShowAllPref);
   const [count, setCount] = useState(0);
   const requestIdRef = useRef(0);
-  const prevUrlRef = useRef<string | null>(null);
+  const prevScopeKeyRef = useRef<string | null>(null);
   const prevConnectedRef = useRef(connected);
+  const resolvedRelayOrigin = externalRelayOrigin !== undefined
+    ? (externalRelayOrigin ? normalizeRelayOrigin(externalRelayOrigin) : null)
+    : (ws?.getExternalRelayOrigin?.() ? normalizeRelayOrigin(ws.getExternalRelayOrigin()!) : null);
+  const effectiveAccountUserId = resolvedRelayOrigin ? undefined : accountUserId;
 
   useEffect(() => {
     if (typeof window === 'undefined') return undefined;
@@ -104,32 +113,36 @@ export function useCronJobCount({
       })
     : null;
 
+  const scopeKey = url ? `${resolvedRelayOrigin ?? ''}\0${effectiveAccountUserId ?? ''}\0${url}` : null;
+
   const refresh = useCallback(async () => {
     if (!url) return;
     const requestId = ++requestIdRef.current;
     try {
-      const res = await apiFetch<{ jobs?: unknown[] }>(url);
+      const res = resolvedRelayOrigin
+        ? await relayApiFetch<{ jobs?: unknown[] }>(resolvedRelayOrigin, url)
+        : await apiFetch<{ jobs?: unknown[] }>(url, effectiveAccountUserId !== undefined ? { accountUserId: effectiveAccountUserId } : undefined);
       if (requestId !== requestIdRef.current) return;
       const nextCount = Array.isArray(res?.jobs) ? res.jobs.length : 0;
       setCount(nextCount);
     } catch {
       // Background count fetch fails silently without touching UI error state.
     }
-  }, [url]);
+  }, [effectiveAccountUserId, resolvedRelayOrigin, url]);
 
   useEffect(() => {
     requestIdRef.current += 1;
-    if (!url) {
-      prevUrlRef.current = null;
+    if (!scopeKey) {
+      prevScopeKeyRef.current = null;
       setCount(0);
       return;
     }
-    if (prevUrlRef.current !== null && prevUrlRef.current !== url) {
+    if (prevScopeKeyRef.current !== null && prevScopeKeyRef.current !== scopeKey) {
       setCount(0);
     }
-    prevUrlRef.current = url;
+    prevScopeKeyRef.current = scopeKey;
     void refresh();
-  }, [url, refresh]);
+  }, [scopeKey, refresh]);
 
   useEffect(() => {
     const wasConnected = prevConnectedRef.current;
