@@ -85,6 +85,8 @@ export interface RemoteDesktopWorkspaceProps {
   state: RemoteDesktopWorkspaceState;
   manager: RemoteDesktopConnectionManager;
   ws?: WsClient | null;
+  /** Optional per-host WebSocket resolver (e.g. aggregate/multi-account pool). */
+  resolveHostWs?: (machine: RemoteDesktopWorkspaceMachine) => WsClient | null;
   minimized?: boolean;
   zIndex?: number;
   dockZIndex?: number;
@@ -119,6 +121,7 @@ export function RemoteDesktopWorkspace({
   state,
   manager,
   ws = null,
+  resolveHostWs,
   minimized = false,
   zIndex,
   dockZIndex,
@@ -484,7 +487,7 @@ export function RemoteDesktopWorkspace({
           key={hostKey}
           machine={machine}
           connectionManager={manager}
-          ws={ws}
+          ws={resolveHostWs ? resolveHostWs(machine) : ws}
           embedded
           active={state.activeTabId === hostKey}
           visible={state.activeTabId === hostKey && !minimized}

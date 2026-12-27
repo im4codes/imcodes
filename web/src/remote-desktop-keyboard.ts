@@ -845,21 +845,32 @@ export const REMOTE_DESKTOP_MOBILE_INPUT_ACCESSORY_SUPPRESS_MS = 100;
  * so the bar stays suppressed across every path (opening the panel,
  * switching back from the Keys tab, and after sending a shortcut chord).
  */
-export function focusRemoteDesktopMobileInput(input: HTMLTextAreaElement | null | undefined): void {
-  if (!input) return;
+export function focusRemoteDesktopMobileInput(input: HTMLTextAreaElement | null | undefined): () => void {
+  if (!input) return () => {};
   // Already the focused field -- after a Return, a deletion or a shortcut
   // chord. Making it non-editable again to re-suppress the bar closes the OS
   // keyboard and reopens it, a visible flicker on every such key. The bar is
   // only ever drawn when the keyboard is summoned, so there is nothing to
   // suppress while it is already up.
-  if (typeof document !== 'undefined' && document.activeElement === input) return;
+  if (typeof document !== 'undefined' && document.activeElement === input) return () => {};
   input.setAttribute('readonly', 'readonly');
   input.setAttribute('disabled', 'true');
-  setTimeout(() => {
+  let cancelled = false;
+  const timer = setTimeout(() => {
+    if (cancelled) return;
     input.removeAttribute('readonly');
     input.removeAttribute('disabled');
+    if (!input.isConnected) return;
+    const active = typeof document !== 'undefined' ? document.activeElement : null;
+    if (active && active !== document.body && active !== input) return;
     input.focus({ preventScroll: true });
   }, REMOTE_DESKTOP_MOBILE_INPUT_ACCESSORY_SUPPRESS_MS);
+  return () => {
+    cancelled = true;
+    clearTimeout(timer);
+    input.removeAttribute('readonly');
+    input.removeAttribute('disabled');
+  };
 }
 
 export function sendRemoteDesktopChord(

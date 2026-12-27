@@ -1068,7 +1068,14 @@ export class KvmRemoteDesktopClient {
         this.requestTrafficEmit(Date.now(), false);
         return;
       }
-      const bytes = decodeBase64Bytes(msg.data);
+      let bytes: Uint8Array;
+    try {
+      bytes = decodeBase64Bytes(msg.data);
+    } catch {
+      this.droppedFrames += 1;
+      this.requestTrafficEmit(Date.now(), false);
+      return;
+    }
       const blob = new Blob([bytes.buffer as ArrayBuffer], { type: KVM_FRAME_MIME_TYPE.JPEG });
       let drawnWidth = msg.width ?? 0;
       let drawnHeight = msg.height ?? 0;
@@ -1156,7 +1163,14 @@ export class KvmRemoteDesktopClient {
       return;
     }
 
-    const bytes = decodeBase64Bytes(msg.data);
+    let bytes: Uint8Array;
+    try {
+      bytes = decodeBase64Bytes(msg.data);
+    } catch {
+      this.droppedFrames += 1;
+      this.requestTrafficEmit(Date.now(), false);
+      return;
+    }
     const keyframe = msg.keyframe === true;
     if (this.awaitingKeyframe && !keyframe) {
       this.droppedFrames += 1;

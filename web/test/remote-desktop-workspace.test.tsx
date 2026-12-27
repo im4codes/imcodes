@@ -5,6 +5,7 @@ import { resolve } from 'node:path';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/preact';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { REMOTE_DESKTOP_INPUT_CAPABILITY, REMOTE_DESKTOP_LOCAL_DISCLOSURE_CAPABILITY } from '@shared/remote-desktop-access.js';
+import { RemoteDesktopConnectionManager } from '../src/remote-desktop-connection-manager.js';
 import {
   REMOTE_DESKTOP_CAPABILITY,
   REMOTE_DESKTOP_STOP_ORIGIN,
@@ -51,8 +52,9 @@ vi.mock('../src/components/RemoteDesktopWallTile.js', () => ({
 }));
 
 vi.mock('../src/components/RemoteDesktopPanel.js', () => ({
-  RemoteDesktopPanel: ({ machine, active, visible, inputActive, menuBarHidden, onMobileKeyboardOpenChange }: {
+  RemoteDesktopPanel: ({ machine, ws, active, visible, inputActive, menuBarHidden, onMobileKeyboardOpenChange }: {
     machine: { serverId: string };
+    ws?: { __tag?: string } | null;
     active: boolean;
     visible?: boolean;
     inputActive: boolean;
@@ -63,6 +65,7 @@ vi.mock('../src/components/RemoteDesktopPanel.js', () => ({
       data-testid={`panel-${machine.serverId}`}
       data-visible={String(visible ?? active)}
       data-menubar-hidden={String(Boolean(menuBarHidden))}
+      data-ws-tag={ws?.__tag ?? 'none'}
       hidden={!active}
     >
       {String(active)}:{String(inputActive)}
@@ -1905,5 +1908,50 @@ describe('RemoteDesktopWorkspace', () => {
     expect(mobileTablistRule).toContain('overflow-x: auto');
     expect(mobileTablistRule).toContain('overflow-y: hidden');
     expect(mobileTablistRule).toContain('scrollbar-width: none');
+  });
+
+  it('threads optional resolveHostWs per mounted host instead of forwarding one shared ws (RD-P1-6)', () => {
+    const machineA = {
+      serverId: 'ws-host-a',
+      refName: 'a',
+      displayName: 'Host A',
+      os: 'linux',
+      online: true,
+      execEnabled: true,
+      accessRole: 'owner' as const,
+      capabilities: [REMOTE_DESKTOP_CAPABILITY],
+    };
+    const machineB = {
+      ...machineA,
+      serverId: 'ws-host-b',
+      refName: 'b',
+      displayName: 'Host B',
+    };
+    const wsA = { __tag: 'ws-a' } as never;
+    const wsB = { __tag: 'ws-b' } as never;
+    const rendered = render(
+      <RemoteDesktopWorkspace
+        state={{
+          open: true,
+          activeTabId: 'ws-host-a',
+          orderedHostKeys: ['ws-host-a', 'ws-host-b'],
+          hosts: {
+            'ws-host-a': { hostKey: 'ws-host-a', machine: machineA },
+            'ws-host-b': { hostKey: 'ws-host-b', machine: machineB },
+          },
+        }}
+        manager={new RemoteDesktopConnectionManager()}
+        ws={{ __tag: 'shared' } as never}
+        resolveHostWs={(m) => (m.serverId === 'ws-host-a' ? wsA : wsB)}
+        onOpenHost={vi.fn()}
+        onActivateTab={vi.fn()}
+        onCloseHost={vi.fn()}
+        onReorderHost={vi.fn()}
+        onCloseWorkspace={vi.fn()}
+      />,
+    );
+    expect(rendered.getByTestId('panel-ws-host-a').getAttribute('data-ws-tag')).toBe('ws-a');
+    expect(rendered.getByTestId('panel-ws-host-b').getAttribute('data-ws-tag')).toBe('ws-b');
+    rendered.unmount();
   });
 });

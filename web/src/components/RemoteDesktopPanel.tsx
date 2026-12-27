@@ -51,6 +51,7 @@ import {
 import { WINDOW_DRAGGING_CLASS } from './window-drag.js';
 import { downloadAttachment, getApiBaseUrl, kvmAtxRequest, kvmMsdRequest, resolveExplicitTargetAccountScope } from '../api.js';
 import { isHttpFileRelayDisabledError } from '../upload-error.js';
+import { doesWsMatchRemoteDesktopHost } from '../ws-target-guard.js';
 import { isElectronPcApp } from '../desktop-notifications.js';
 import { isNative } from '../native.js';
 import { getPcAppBridge, isPcAppDesktop } from '../native-platform.js';
@@ -658,6 +659,7 @@ function WebRtcRemoteDesktopPanel({
   }, [kvmToastText]);
   const kvmControls = useKvmDeviceControls({
     serverId: machine.serverId,
+    accountUserId: machine.accountUserId,
     ws,
     msdAllowedByDevice: aikvmCaps.aikvm && aikvmCaps.msd,
     atxAllowedByDevice: aikvmCaps.aikvm && aikvmCaps.atx,
@@ -772,6 +774,8 @@ function WebRtcRemoteDesktopPanel({
   const [autoDpiByDisplayId, setAutoDpiByDisplayId] = useState<Record<string, boolean>>({});
   const [clipboardStatus, setClipboardStatus] = useState<ClipboardStatus>('idle');
   const hostKey = remoteDesktopHostKey(machine);
+  const hostKeyRef = useRef(hostKey);
+  hostKeyRef.current = hostKey;
   const [clipboardSyncEnabled, setClipboardSyncEnabled] = useState<boolean>(() => loadRemoteDesktopClipboardSync());
   const [storedAudio, setStoredAudio] = useState<{
     hostKey: string;
@@ -1057,6 +1061,8 @@ function WebRtcRemoteDesktopPanel({
   const commandChordKeysRef = useRef(0);
   const swallowedCommandChordsRef = useRef(0);
   const browserShortcutHintShownRef = useRef(false);
+  const browserShortcutHintTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mobileInputFocusCancelRef = useRef<(() => void) | null>(null);
   const forwardedCommandCodesRef = useRef(new Set<string>());
   const suppressedCommandCodesRef = useRef(new Set<string>());
   const syntheticCommandControlRef = useRef(false);
@@ -1065,6 +1071,7 @@ function WebRtcRemoteDesktopPanel({
   const forwardedCutShortcutAtRef = useRef(0);
   const forwardedPasteShortcutAtRef = useRef(0);
   const consumedClipboardKeyCodesRef = useRef(new Set<string>());
+  const nativePasteKeyCodesRef = useRef(new Set<string>());
   const forwardedRemoteKeyCodesRef = useRef(new Set<string>());
   // Keys whose press was tapped on the remote as a translated shortcut; their
   // release has nothing left to deliver.
@@ -1460,7 +1467,7 @@ function WebRtcRemoteDesktopPanel({
     const el = audioRef.current;
     if (!el) return;
     const nextStream = snapshot.audioStream ?? null;
-    const shouldMute = !audioEnabled || remoteVoiceOpen;
+    const shouldMute = !audioEnabled || remoteVoiceOpen || !isSurfaceVisible;
     if (shouldMute) {
       el.muted = true;
       if (!el.paused) el.pause?.();
@@ -1483,7 +1490,14 @@ function WebRtcRemoteDesktopPanel({
       }
       setAudioBlocked(false);
     }
-  }, [attemptAudioPlay, audioEnabled, audioVolume, remoteVoiceOpen, snapshot.audioStream]);
+  }, [attemptAudioPlay, audioEnabled, audioVolume, isSurfaceVisible, remoteVoiceOpen, snapshot.audioStream]);
+
+  useEffect(() => () => {
+    const el = audioRef.current;
+    if (!el) return;
+    el.pause?.();
+    if (el.srcObject !== null) el.srcObject = null;
+  }, []);
 
   const invalidatePendingClipboardWrites = useCallback(() => {
     clipboardWriteEpochRef.current += 1;
@@ -1672,9 +1686,20 @@ function WebRtcRemoteDesktopPanel({
   }, [quickInputOpen]);
 
   useEffect(() => {
+    if (isSurfaceVisible && inputActive) return;
+    setQualityCustomOpen(false);
+    setToolsTrayOpen(false);
+    setDisplayModeMenu(null);
+    mobileInputFocusCancelRef.current?.();
+    mobileInputFocusCancelRef.current = null;
+  }, [isSurfaceVisible, inputActive]);
+
+  useEffect(() => {
     quickInputBindingRef.current = null;
     quickInputSentRef.current = false;
     setQuickInputOpen(false);
+    mobileInputFocusCancelRef.current?.();
+    mobileInputFocusCancelRef.current = null;
   }, [hostKey]);
 
   useEffect(() => {
@@ -1749,6 +1774,12 @@ function WebRtcRemoteDesktopPanel({
       clearTimeout(suppressDisplayTabClickTimerRef.current);
       suppressDisplayTabClickTimerRef.current = null;
     }
+    if (browserShortcutHintTimerRef.current) {
+      clearTimeout(browserShortcutHintTimerRef.current);
+      browserShortcutHintTimerRef.current = null;
+    }
+    mobileInputFocusCancelRef.current?.();
+    mobileInputFocusCancelRef.current = null;
   }, []);
 
   // A refused layout command is the only outcome the picture cannot show: the
@@ -2054,6 +2085,7 @@ function WebRtcRemoteDesktopPanel({
   const releaseInputState = () => {
     translatedKeyCodesRef.current.clear();
     consumedClipboardKeyCodesRef.current.clear();
+    nativePasteKeyCodesRef.current.clear();
     forwardedRemoteKeyCodesRef.current.clear();
     forwardedCommandCodesRef.current.clear();
     suppressedCommandCodesRef.current.clear();
@@ -2077,11 +2109,13 @@ function WebRtcRemoteDesktopPanel({
   };
 
   useEffect(() => {
+    if (!isSurfaceVisible) return;
     const refresh = () => {
       invalidatePointerGeometryCache();
       setViewportGeometryRevision((current) => current + 1);
     };
     const invalidate = () => invalidatePointerGeometryCache();
+    invalidate();
     const observer = typeof ResizeObserver === 'function'
       ? new ResizeObserver(refresh)
       : null;
@@ -2142,7 +2176,7 @@ function WebRtcRemoteDesktopPanel({
       window.removeEventListener('transitionend', invalidate, true);
       window.removeEventListener('animationend', invalidate, true);
     };
-  }, [invalidatePointerGeometryCache, videoSurfaceKey]);
+  }, [invalidatePointerGeometryCache, isSurfaceVisible, videoSurfaceKey]);
 
   useEffect(() => {
     invalidatePointerGeometryCache();
@@ -3299,6 +3333,7 @@ function WebRtcRemoteDesktopPanel({
   }, [normalizedClientPoint]);
 
   useEffect(() => {
+    if (!isSurfaceVisible || !inputActive || !snapshot.inputEnabled) return;
     const onWindowMouseMove = (event: globalThis.MouseEvent) => {
       sendDesktopPointerMove(event.clientX, event.clientY, 'window-mouse');
     };
@@ -3321,7 +3356,7 @@ function WebRtcRemoteDesktopPanel({
       window.removeEventListener('mousemove', onWindowMouseMove, true);
       window.removeEventListener('pointermove', onWindowPointerMove, true);
     };
-  }, [sendDesktopPointerMove]);
+  }, [inputActive, isSurfaceVisible, sendDesktopPointerMove, snapshot.inputEnabled]);
 
   const onStagePointerMove = (event: PointerEvent) => {
     if (event.pointerType === 'touch') {
@@ -3406,10 +3441,11 @@ function WebRtcRemoteDesktopPanel({
     browserShortcutHintShownRef.current = true;
     const id = Date.now();
     setControlNotice({ id, text: t('remote_desktop.browser_shortcut_hint') });
-    setTimeout(
-      () => setControlNotice((current) => (current?.id === id ? null : current)),
-      CONTROL_NOTICE_MS,
-    );
+    if (browserShortcutHintTimerRef.current) clearTimeout(browserShortcutHintTimerRef.current);
+    browserShortcutHintTimerRef.current = setTimeout(() => {
+      browserShortcutHintTimerRef.current = null;
+      setControlNotice((current) => (current?.id === id ? null : current));
+    }, CONTROL_NOTICE_MS);
   };
 
   const releaseSyntheticCommandControl = (altKey: boolean) => {
@@ -3453,13 +3489,14 @@ function WebRtcRemoteDesktopPanel({
     const metaKey = modifier('Meta', event.metaKey);
     const controlAsCommand = !commandBridge.appleController && targetPlatform === 'macos';
     client.reconcileModifiers({
-      control: commandBridge.translateToControl ? metaKey : !controlAsCommand && ctrlKey,
+      control: commandBridge.translateToControl
+        ? (ctrlKey || metaKey)
+        : (!controlAsCommand && ctrlKey),
       alt: altKey,
       shift: shiftKey,
-      // Keep the controller's physical Meta state separate from the target
-      // platform mapping so Cmd+E can be healed even when it becomes Ctrl+E
-      // on a Windows/Linux target.
-      meta: metaKey,
+      // Keep the controller's physical Meta state (and Win/Linux Ctrl when
+      // mapped to Command on macOS) held across chords and clicks.
+      meta: controlAsCommand ? (ctrlKey || metaKey) : metaKey,
     }, exceptCode);
   };
 
@@ -3763,11 +3800,19 @@ function WebRtcRemoteDesktopPanel({
       event.preventDefault();
       return;
     }
+    if (!down && nativePasteKeyCodesRef.current.delete(event.code)) {
+      return;
+    }
+    if (down && event.repeat && nativePasteKeyCodesRef.current.has(event.code)) {
+      return;
+    }
     const keepForwardedRemoteKey = !down
       ? forwardedRemoteKeyCodesRef.current.delete(event.code)
       : event.repeat && forwardedRemoteKeyCodesRef.current.has(event.code);
     if (down && !event.repeat) {
       consumedClipboardKeyCodesRef.current.delete(event.code);
+      nativePasteKeyCodesRef.current.delete(event.code);
+      translatedKeyCodesRef.current.delete(event.code);
       forwardedRemoteKeyCodesRef.current.delete(event.code);
     }
     if (!keepForwardedRemoteKey) {
@@ -3807,6 +3852,7 @@ function WebRtcRemoteDesktopPanel({
         //    onPaste below) avoids that callout entirely.
         // Not forwarding the keystroke to the remote either way keeps it from
         // pasting its own clipboard on top once this one lands.
+        if (down) nativePasteKeyCodesRef.current.add(event.code);
         return;
       }
       if (clipboardShortcut) commandChordKeysRef.current += 1;
@@ -4086,29 +4132,47 @@ function WebRtcRemoteDesktopPanel({
   };
 
   const copyRemoteSelection = async (): Promise<boolean> => {
-    if (!snapshot.inputEnabled) return false;
+    const originatingClient = clientRef.current;
+    if (!originatingClient || !snapshot.inputEnabled) return false;
+    const originatingHostKey = hostKey;
+    const originatingEpoch = originatingClient.current().inputEpoch;
+    const originatingClipboardEpoch = clipboardWriteEpochRef.current;
+    const isStale = () => {
+      if (clientRef.current !== originatingClient) return true;
+      if (hostKeyRef.current !== originatingHostKey) return true;
+      if (clipboardWriteEpochRef.current !== originatingClipboardEpoch) return true;
+      const current = originatingClient.current();
+      return !current.inputEnabled
+        || current.mode !== REMOTE_DESKTOP_ACCESS_MODE.CONTROL
+        || current.inputEpoch !== originatingEpoch;
+    };
     setClipboardStatus('copying');
     // Engage the clipboard with the promise, inside the tap. Waiting for the
     // remote machine to answer and only then writing is refused on iOS, where
     // the write is only allowed while the tap still counts.
-    const pending = Promise.resolve(clientRef.current?.requestRemoteClipboard())
+    const pending = Promise.resolve(originatingClient.requestRemoteClipboard())
       .then((text) => text ?? '');
     const copied = new Promise<boolean>((resolve) => {
       copyToClipboardWhenReady(pending, () => resolve(true), () => resolve(false));
     });
     try {
       const text = await pending;
+      if (isStale()) {
+        await copied;
+        return false;
+      }
       if (!text) {
         await copied;
-        setClipboardStatus('empty');
+        if (!isStale()) setClipboardStatus('empty');
         return false;
       }
       const ok = await copied;
+      if (isStale()) return false;
       setClipboardStatus(ok ? 'copied' : 'failed');
       return ok;
     } catch {
       await copied;
-      setClipboardStatus('failed');
+      if (!isStale()) setClipboardStatus('failed');
       return false;
     }
   };
@@ -4220,7 +4284,7 @@ function WebRtcRemoteDesktopPanel({
     setTransferError(null);
     try {
       await uploadFileWithDirectFallback({
-        ws: ws?.targetsServer(machine.serverId) ? ws : null,
+        ws: doesWsMatchRemoteDesktopHost(ws, machine.serverId, machine.accountUserId, null) ? ws : null,
         serverId: machine.serverId,
         file,
         ...(supportsDirectoryTransfer && destinationDirectory ? { destinationDirectory } : {}),
@@ -4436,7 +4500,8 @@ function WebRtcRemoteDesktopPanel({
       (code, key, down, repeat, modifiers) => client.key(code, key, down, repeat, modifiers),
       () => client.releaseAll(),
     );
-    focusRemoteDesktopMobileInput(mobileTextInputRef.current);
+    mobileInputFocusCancelRef.current?.();
+    mobileInputFocusCancelRef.current = focusRemoteDesktopMobileInput(mobileTextInputRef.current);
   };
 
   /**
@@ -4480,6 +4545,8 @@ function WebRtcRemoteDesktopPanel({
 
   useEffect(() => {
     if (!mobileTextOpen || !snapshot.inputEnabled) {
+      mobileInputFocusCancelRef.current?.();
+      mobileInputFocusCancelRef.current = null;
       if (voiceSendFrameRef.current !== null) {
         cancelAnimationFrame(voiceSendFrameRef.current);
         voiceSendFrameRef.current = null;
@@ -4506,7 +4573,7 @@ function WebRtcRemoteDesktopPanel({
       initiatedAccountUserId,
       Boolean(machine.accountBadge),
     );
-    const transferWs = ws?.targetsServer(machine.serverId) ? ws : null;
+    const transferWs = doesWsMatchRemoteDesktopHost(ws, machine.serverId, initiatedAccountUserId, null) ? ws : null;
     let destination: DirectPreviewDownloadDestination | null = null;
     if (transferWs) {
       try {
@@ -5562,7 +5629,10 @@ function WebRtcRemoteDesktopPanel({
                 onKey(event, true);
               }}
               onKeyUp={(event) => {
-                if (isRemoteDesktopImeComposingKeyEvent(event, desktopExternalImeComposingRef.current)) {
+                if (
+                  isRemoteDesktopImeComposingKeyEvent(event, desktopExternalImeComposingRef.current)
+                  && remoteDesktopModifierKind(event.code) === null
+                ) {
                   event.stopPropagation();
                   return;
                 }

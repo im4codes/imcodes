@@ -400,7 +400,7 @@ function pointer(
 function mousePointer(
   target: Element,
   type: 'pointerdown' | 'pointermove' | 'pointerup' | 'pointercancel' | 'pointerenter' | 'pointerleave' | 'lostpointercapture',
-  values: { pointerId: number; clientX: number; clientY: number; button?: number; metaKey?: boolean },
+  values: { pointerId: number; clientX: number; clientY: number; button?: number; ctrlKey?: boolean; metaKey?: boolean },
 ): void {
   const eventName = type === 'pointerdown' && !('onpointerdown' in target)
     ? 'PointerDown'
@@ -423,6 +423,7 @@ function mousePointer(
     clientX: values.clientX,
     clientY: values.clientY,
     button: values.button ?? 0,
+    ctrlKey: values.ctrlKey ?? false,
     metaKey: values.metaKey ?? false,
   });
   Object.defineProperties(event, {
@@ -9734,6 +9735,237 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
       expect(normalizeRemoteDesktopWheelDelta(Number.NEGATIVE_INFINITY, 2)).toBe(0);
       expect(normalizeRemoteDesktopWheelDelta(1e308, 1)).toBe(10_000);
       expect(normalizeRemoteDesktopWheelDelta(-1e308, 2)).toBe(-10_000);
+    });
+  });
+
+  describe('RD-P0-1, RD-P1-7, RD-P2-6..9 & RD-P2-12b regressions', () => {
+    it('keeps held Ctrl mapped to Meta on Win/Linux -> macOS and keeps physical Ctrl on Apple -> Win/Linux (RD-P0-1)', async () => {
+      const prevPlatform = navigator.platform;
+      try {
+        // 1. Win/Linux controller -> macOS target: holding physical Ctrl maps to MetaLeft and stays held on key/click.
+        Object.defineProperty(navigator, 'platform', { configurable: true, value: 'Win32' });
+        const macView = await renderPanel(undefined, [...MAC_TARGET_CAPABILITIES]);
+        reconcileModifiers.mockClear();
+        act(() => {
+          macView.stage.dispatchEvent(new KeyboardEvent('keydown', {
+            bubbles: true, cancelable: true, code: 'KeyA', key: 'a', ctrlKey: true, metaKey: false,
+          }));
+        });
+        expect(reconcileModifiers).toHaveBeenLastCalledWith({
+          control: false,
+          alt: false,
+          shift: false,
+          meta: true,
+        }, 'KeyA');
+        macView.unmount();
+
+        // 2. Apple controller -> Windows/Linux target: holding physical Ctrl keeps control=true on keydown/click.
+        Object.defineProperty(navigator, 'platform', { configurable: true, value: 'MacIntel' });
+        const linuxView = await renderPanel(undefined, [...LINUX_TARGET_CAPABILITIES]);
+        reconcileModifiers.mockClear();
+        act(() => {
+          linuxView.stage.dispatchEvent(new KeyboardEvent('keydown', {
+            bubbles: true, cancelable: true, code: 'KeyC', key: 'c', ctrlKey: true, metaKey: false,
+          }));
+        });
+        expect(reconcileModifiers).toHaveBeenLastCalledWith({
+          control: true,
+          alt: false,
+          shift: false,
+          meta: false,
+        }, 'KeyC');
+        reconcileModifiers.mockClear();
+        act(() => {
+          mousePointer(linuxView.stage, 'pointerdown', { pointerId: 33, clientX: 200, clientY: 150, button: 0, ctrlKey: true, metaKey: false });
+        });
+        expect(reconcileModifiers).toHaveBeenLastCalledWith({
+          control: true,
+          alt: false,
+          shift: false,
+          meta: false,
+        }, undefined);
+        linuxView.unmount();
+      } finally {
+        Object.defineProperty(navigator, 'platform', { configurable: true, value: prevPlatform });
+      }
+    });
+
+    it('closes quality popover and tools tray when panel hides or loses inputActive (RD-P1-7)', async () => {
+      const manager = new RemoteDesktopConnectionManager({
+        createClient: (serverId, hooks) => {
+          const fake = {
+            current: () => ({
+              state: REMOTE_DESKTOP_STATE.DIRECT,
+              mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+              inputEpoch: 1,
+              inputEnabled: true,
+              displays: [{ id: 'd1', label: 'D1', primary: true, available: true, width: 1920, height: 1080, dpiScale: 1, rotation: 0 }],
+              selectedDisplayId: 'd1',
+              layoutRevision: 1,
+              stream: null,
+              qualityPreferenceSupported: true,
+            }),
+            start: async () => { hooks.onSnapshot(fake.current()); },
+            setMode: () => {},
+            selectDisplay: () => true,
+            setDisplayMode: () => true,
+            setDisplayScale: () => true,
+            requestUnlock: () => true,
+            setQualityPreference: () => true,
+            setClipboardSync: () => true,
+            setAudioEnabled: () => true,
+            requestRemoteClipboard: async () => '',
+            acknowledgePresentedFrame: () => true,
+            pointerMove: () => {},
+            pointerButton: () => true,
+            pointerClick: () => true,
+            wheel: () => true,
+            key: () => true,
+            tapChords: () => true,
+            text: () => true,
+            releaseAll: () => {},
+            reconcileModifiers: () => {},
+            releasePointerButtons: () => {},
+            stop: () => {},
+          };
+          void serverId;
+          return fake;
+        },
+      });
+      const rendered = await renderPanel(undefined, [REMOTE_DESKTOP_CAPABILITY], {
+        connectionManager: manager,
+        embedded: true,
+        active: true,
+        inputActive: true,
+      });
+      const qualityBtn = rendered.getByRole('button', { name: /^remote_desktop\.quality_label:/ });
+      fireEvent.click(qualityBtn);
+      expect(document.body.querySelector('.remote-desktop-quality-popover')).not.toBeNull();
+
+      rendered.rerender(
+        <RemoteDesktopPanel
+          machine={{
+            serverId: 'server-1',
+            refName: 'controlled-1',
+            displayName: 'Windows',
+            os: 'win',
+            online: true,
+            execEnabled: true,
+            accessRole: 'owner',
+            capabilities: [REMOTE_DESKTOP_CAPABILITY],
+          }}
+          connectionManager={manager}
+          embedded
+          active={false}
+          inputActive={false}
+          onClose={vi.fn()}
+        />,
+      );
+      await act(async () => { await Promise.resolve(); });
+      expect(document.body.querySelector('.remote-desktop-quality-popover')).toBeNull();
+      rendered.unmount();
+    });
+
+    it('gates window mousemove/pointermove listeners when hidden (RD-P2-6) and cleans up audio on unmount (RD-P2-7)', async () => {
+      const addSpy = vi.spyOn(window, 'addEventListener');
+      const rendered = await renderPanel(undefined, [REMOTE_DESKTOP_CAPABILITY], {
+        embedded: true,
+        active: false,
+        inputActive: false,
+      });
+      expect(addSpy.mock.calls.filter(([type]) => type === 'mousemove' || type === 'pointermove')).toHaveLength(0);
+      addSpy.mockRestore();
+
+      const audioEl = rendered.container.querySelector('audio') as HTMLAudioElement;
+      const pauseSpy = vi.fn();
+      audioEl.pause = pauseSpy;
+      audioEl.srcObject = {} as MediaStream;
+      rendered.unmount();
+      expect(pauseSpy).toHaveBeenCalled();
+      expect(audioEl.srcObject).toBeNull();
+    });
+
+    it('swallows native-paste keyup after modifier release (RD-P2-8) and forwards modifier keyup during IME composition (RD-P2-9)', async () => {
+      const prevPlatform = navigator.platform;
+      const prevClipboard = navigator.clipboard;
+      try {
+        // RD-P2-8: Apple native paste (Cmd+V) swallows matching keyup KeyV even if Meta released first.
+        Object.defineProperty(navigator, 'platform', { configurable: true, value: 'MacIntel' });
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined });
+        const macView = await renderPanel(undefined, [...MAC_TARGET_CAPABILITIES]);
+        key.mockClear();
+        act(() => {
+          macView.stage.dispatchEvent(new KeyboardEvent('keydown', {
+            bubbles: true, cancelable: true, code: 'KeyV', key: 'v', metaKey: true,
+          }));
+          // Meta released first -> keyup KeyV has metaKey=false.
+          macView.stage.dispatchEvent(new KeyboardEvent('keyup', {
+            bubbles: true, cancelable: true, code: 'KeyV', key: 'v', metaKey: false,
+          }));
+        });
+        expect(key).not.toHaveBeenCalledWith('KeyV', expect.anything(), false, expect.anything(), expect.anything());
+        macView.unmount();
+
+        // RD-P2-9: Modifier keyup passes through desktop external IME textarea during composition.
+        Object.defineProperty(navigator, 'platform', { configurable: true, value: 'Win32' });
+        const extView = await renderPanel();
+        act(() => {
+          clientHooks.at(-1)!.onSnapshot({
+            state: REMOTE_DESKTOP_STATE.DIRECT,
+            mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+            inputEpoch: 1,
+            inputEnabled: true,
+            displays: [{ id: 'ext_virtual_2', label: 'EXT', primary: false, available: true, width: 1280, height: 720, dpiScale: 1, rotation: 0 }],
+            selectedDisplayId: 'ext_virtual_2',
+            layoutRevision: 1,
+            stream: null,
+          });
+        });
+        const imeInput = extView.container.querySelector('.remote-desktop-external-ime-input') as HTMLTextAreaElement;
+        key.mockClear();
+        act(() => {
+          imeInput.dispatchEvent(new Event('compositionstart', { bubbles: true }));
+          const shiftUp = new KeyboardEvent('keyup', {
+            bubbles: true, cancelable: true, code: 'ShiftLeft', key: 'Shift',
+          });
+          Object.defineProperty(shiftUp, 'isComposing', { value: true });
+          imeInput.dispatchEvent(shiftUp);
+        });
+        expect(key).toHaveBeenCalledWith('ShiftLeft', 'Shift', false, false, expect.anything());
+        extView.unmount();
+      } finally {
+        Object.defineProperty(navigator, 'platform', { configurable: true, value: prevPlatform });
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: prevClipboard });
+      }
+    });
+
+    it('discards stale copyRemoteSelection result when inputEpoch changes mid-flight (RD-P2-12b)', async () => {
+      let resolveCopy!: (value: string) => void;
+      requestRemoteClipboard.mockImplementationOnce(() => new Promise<string>((resolve) => { resolveCopy = resolve; }));
+      const rendered = await renderPanel();
+      const copyBtn = rendered.getByRole('button', { name: 'common.copy' });
+      fireEvent.click(copyBtn);
+
+      // Advance inputEpoch while remote clipboard fetch is in flight.
+      act(() => {
+        clientHooks[0]!.onSnapshot({
+          state: REMOTE_DESKTOP_STATE.DIRECT,
+          mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+          inputEpoch: 2,
+          inputEnabled: true,
+          displays: [{ id: 'd1', label: 'D1', primary: true, available: true, width: 1920, height: 1080, dpiScale: 1, rotation: 0 }],
+          selectedDisplayId: 'd1',
+          layoutRevision: 1,
+          stream: null,
+        });
+      });
+      await act(async () => {
+        resolveCopy('stale text');
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(rendered.queryByText('remote_desktop.clipboard_copied')).toBeNull();
+      rendered.unmount();
     });
   });
 });

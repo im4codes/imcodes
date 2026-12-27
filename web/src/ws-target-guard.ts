@@ -3,6 +3,8 @@ import { normalizeRelayOrigin } from './multi-relay.js';
 export interface WsTargetCheckable {
   targetsServer?: (serverId: string) => boolean;
   getExternalRelayOrigin?: () => string | null;
+  getAccountUserId?: () => string | null;
+  getExplicitAccountUserId?: () => string | null | undefined;
 }
 
 /**
@@ -30,4 +32,44 @@ export function doesWsMatchTarget(
     if (actual !== expected) return false;
   }
   return true;
+}
+
+/**
+ * Verify that a WsClient instance matches the target host's account scope.
+ * `null` / `undefined` / blank denotes the primary account; non-empty values
+ * denote a companion account.
+ */
+export function doesWsMatchAccountScope(
+  ws: WsTargetCheckable | null | undefined,
+  expectedAccountUserId?: string | null,
+): boolean {
+  if (!ws) return false;
+  const expected = expectedAccountUserId?.trim() || null;
+  if (typeof ws.getExplicitAccountUserId === 'function') {
+    const explicit = ws.getExplicitAccountUserId();
+    if (explicit !== undefined) {
+      return (explicit?.trim() || null) === expected;
+    }
+  }
+  if (typeof ws.getAccountUserId === 'function') {
+    const actual = ws.getAccountUserId()?.trim() || null;
+    return actual === expected;
+  }
+  return true;
+}
+
+/**
+ * Verify that a WsClient instance matches a remote-desktop host's serverId,
+ * relay origin (primary relay by default), and account scope.
+ */
+export function doesWsMatchRemoteDesktopHost(
+  ws: WsTargetCheckable | null | undefined,
+  serverId: string | null | undefined,
+  expectedAccountUserId?: string | null,
+  expectedExternalRelayOrigin: string | null = null,
+): boolean {
+  if (!doesWsMatchTarget(ws, serverId, expectedExternalRelayOrigin)) {
+    return false;
+  }
+  return doesWsMatchAccountScope(ws, expectedAccountUserId);
 }

@@ -751,4 +751,50 @@ describe('RemoteDesktopConnectionManager', () => {
     expect(clients).toHaveLength(2);
     vi.useRealTimers();
   });
+
+  it('isolates distinct companion accountUserId in hostKey, normalizes undefined vs null, and resets reconnectCount on endpoint change (RD-P1-5)', async () => {
+    vi.useFakeTimers();
+    const { manager, clients } = setupManager();
+
+    // Cross-account isolation on the same serverId / remoteDesktopHostId.
+    const keyPrimary = remoteDesktopHostKey({ serverId: 's1' });
+    const keyNull = remoteDesktopHostKey({ serverId: 's1', accountUserId: null });
+    const keyBlank = remoteDesktopHostKey({ serverId: 's1', accountUserId: '   ' });
+    const keyA = remoteDesktopHostKey({ serverId: 's1', accountUserId: 'user-A' });
+    const keyB = remoteDesktopHostKey({ serverId: 's1', accountUserId: 'user-B' });
+    expect(keyPrimary).toBe('s1');
+    expect(keyNull).toBe('s1');
+    expect(keyBlank).toBe('s1');
+    expect(keyA).not.toBe(keyPrimary);
+    expect(keyB).not.toBe(keyPrimary);
+    expect(keyA).not.toBe(keyB);
+
+    const connA = manager.connection({ serverId: 's1', accountUserId: 'user-A' });
+    const connB = manager.connection({ serverId: 's1', accountUserId: 'user-B' });
+    expect(connA).not.toBe(connB);
+    expect(clients).toHaveLength(2);
+    expect(clients[0].stopOrigins).toEqual([]);
+
+    // undefined vs null on primary host must NOT trigger a spurious endpoint replacement.
+    const connUndef = manager.connection({ serverId: 's-norm' });
+    const connNull = manager.connection({ serverId: 's-norm', accountUserId: null });
+    expect(connUndef).toBe(connNull);
+    expect(clients).toHaveLength(3);
+    expect(clients[2].stopOrigins).toEqual([]);
+
+    // replaceExecutionEndpoint must reset reconnectCount so the new endpoint gets a fresh retry budget.
+    const connHost = manager.connection({ serverId: 'ep-1', remoteDesktopHostId: 'host-shared' });
+    await connHost.start();
+    const ep1Client = clients[3];
+    ep1Client.emit({
+      state: REMOTE_DESKTOP_STATE.FAILED,
+      terminalReason: REMOTE_DESKTOP_TERMINAL_REASON.PEER_FAILED,
+    });
+    expect(connHost.current().reconnectCount).toBe(1);
+
+    const connHostMoved = manager.connection({ serverId: 'ep-2', remoteDesktopHostId: 'host-shared' });
+    expect(connHostMoved).toBe(connHost);
+    expect(connHostMoved.current().reconnectCount).toBe(0);
+    vi.useRealTimers();
+  });
 });

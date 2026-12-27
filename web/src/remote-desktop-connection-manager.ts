@@ -167,9 +167,16 @@ const RECONNECTABLE_FAILURES = new Set<string>([
   REMOTE_DESKTOP_TERMINAL_REASON.WORKER_FAILED,
 ]);
 
+export function normalizeRemoteDesktopAccountUserId(accountUserId?: string | null): string | null {
+  const trimmed = accountUserId?.trim();
+  return trimmed ? trimmed : null;
+}
+
 export function remoteDesktopHostKey(target: RemoteDesktopHostTarget): string {
   const canonicalHostId = target.remoteDesktopHostId?.trim();
-  return canonicalHostId || target.serverId.trim();
+  const baseKey = canonicalHostId || target.serverId.trim();
+  const accountUserId = normalizeRemoteDesktopAccountUserId(target.accountUserId);
+  return accountUserId ? `${baseKey}::account:${accountUserId}` : baseKey;
 }
 
 /**
@@ -196,7 +203,11 @@ export class RemoteDesktopConnectionManager {
     const hostKey = remoteDesktopHostKey(target);
     const existing = this.entries.get(hostKey);
     if (existing) {
-      if (existing.serverId !== target.serverId || existing.accountUserId !== target.accountUserId) {
+      if (
+        existing.serverId !== target.serverId
+        || normalizeRemoteDesktopAccountUserId(existing.accountUserId)
+          !== normalizeRemoteDesktopAccountUserId(target.accountUserId)
+      ) {
         this.replaceExecutionEndpoint(existing, target.serverId, target.accountUserId);
       }
       return existing.connection;
@@ -664,10 +675,16 @@ export class RemoteDesktopConnectionManager {
   }
 
   private replaceExecutionEndpoint(entry: ManagedEntry, serverId: string, accountUserId?: string | null): void {
-    if (entry.stopped || (entry.serverId === serverId && entry.accountUserId === accountUserId)) return;
+    if (
+      entry.stopped
+      || (entry.serverId === serverId
+        && normalizeRemoteDesktopAccountUserId(entry.accountUserId)
+          === normalizeRemoteDesktopAccountUserId(accountUserId))
+    ) return;
     this.clearReconnectTimers(entry);
     const previous = entry.client;
     entry.clientGeneration += 1;
+    entry.reconnectCount = 0;
     entry.lastSeenClientClipboardUpdateId = 0;
     entry.controllerClipboardUpdate = undefined;
     entry.serverId = serverId;

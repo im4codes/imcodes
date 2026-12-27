@@ -104,13 +104,14 @@ export class DecodeTimeMonitor {
       return null;
     }
     const previous = this.previous;
-    this.previous = { frames, seconds };
     if (!previous || frames < previous.frames || seconds < previous.seconds) {
+      this.previous = { frames, seconds };
       this.slowStreak = 0;
       return null;
     }
     const decoded = frames - previous.frames;
     if (decoded < REMOTE_DESKTOP_DECODE_FALLBACK.MIN_FRAMES_PER_SAMPLE) return null;
+    this.previous = { frames, seconds };
     const averageMs = ((seconds - previous.seconds) / decoded) * 1_000;
     this.slowStreak = averageMs >= REMOTE_DESKTOP_DECODE_FALLBACK.SLOW_DECODE_MS
       ? this.slowStreak + 1

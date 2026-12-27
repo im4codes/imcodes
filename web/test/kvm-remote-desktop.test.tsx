@@ -4324,4 +4324,164 @@ describe('AIKVM target OS detection and system-aligned keyboard mapping', () => 
       else delete (navigator as unknown as Record<string, unknown>).userAgent;
     }
   });
+
+  it('drops corrupted base64 H.264 frame without throwing an unhandled rejection (RD-P2-5)', async () => {
+    const prevDecoder = (globalThis as { VideoDecoder?: unknown }).VideoDecoder;
+    const prevChunk = (globalThis as { EncodedVideoChunk?: unknown }).EncodedVideoChunk;
+    try {
+      (globalThis as { VideoDecoder?: unknown }).VideoDecoder = class {
+        static isConfigSupported = vi.fn(async () => ({ supported: true }));
+        state = 'configured';
+        configure() {}
+        decode() {}
+        flush() { return Promise.resolve(); }
+        reset() {}
+        close() {}
+      };
+      (globalThis as { EncodedVideoChunk?: unknown }).EncodedVideoChunk = class {};
+
+      const sockets: FakeWebSocket[] = [];
+      let latestSnap: KvmSnapshot | null = null;
+      const client = new KvmRemoteDesktopClient({
+        serverId: 'srv_kvm_bad_b64',
+        initialCapabilities: [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.VIDEO_H264],
+        initialCodec: KVM_VIDEO_CODEC.H264,
+        fetchTicket: async () => 't-bad-b64',
+        onSnapshot: (snap) => { latestSnap = snap; },
+        createSocket: (url) => {
+          const s = new FakeWebSocket(url);
+          sockets.push(s);
+          return s as unknown as WebSocket;
+        },
+      });
+      client.start();
+      await waitFor(() => expect(sockets.length).toBe(1));
+      sockets[0]!.triggerOpen();
+      // Invoke handleH264Frame directly with invalid base64 so we test the
+      // RD-P2-5 try/catch guard inside handleH264Frame (wire validator is a separate layer).
+      await (client as unknown as {
+        handleH264Frame(msg: Record<string, unknown>): Promise<void>;
+      }).handleH264Frame({
+        type: KVM_MSG.FRAME,
+        mimeType: KVM_FRAME_MIME_TYPE.H264,
+        codec: KVM_VIDEO_CODEC.H264,
+        seq: 1,
+        width: 640,
+        height: 360,
+        keyframe: true,
+        timestampMs: 100,
+        data: '!!!not-valid-base64!!!',
+      });
+      await waitFor(() => expect(latestSnap?.droppedFrames).toBeGreaterThanOrEqual(1));
+      client.dispose();
+    } finally {
+      (globalThis as { VideoDecoder?: unknown }).VideoDecoder = prevDecoder;
+      (globalThis as { EncodedVideoChunk?: unknown }).EncodedVideoChunk = prevChunk;
+    }
+  });
+
+  it('recreates client on accountUserId change, reloads zoom without overwriting new host, and clears touch-ring timer on unmount (RD-P2-2/3/4)', async () => {
+    const created: Array<{ serverId: string; accountUserId?: string | null; dispose: ReturnType<typeof vi.fn>; sendMouseButton: ReturnType<typeof vi.fn>; sendReleaseAll: ReturnType<typeof vi.fn> }> = [];
+    const makeFactory = (deps: { serverId: string; accountUserId?: string | null; onSnapshot?: (snap: KvmSnapshot) => void }) => {
+      const rec = {
+        serverId: deps.serverId,
+        accountUserId: deps.accountUserId,
+        dispose: vi.fn(),
+        sendMouseButton: vi.fn(),
+        sendReleaseAll: vi.fn(),
+      };
+      created.push(rec);
+      return {
+        attachCanvas: vi.fn(),
+        start: () => {
+          deps.onSnapshot?.({
+            connectionState: 'connected',
+            streamState: KVM_STREAM_STATE.STREAMING,
+            capabilities: [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.HID, KVM_CAPABILITY.VIDEO_MJPEG],
+            hasLiveCapabilities: true,
+            requestedCodec: KVM_VIDEO_CODEC.MJPEG,
+            targetOs: 'windows',
+            width: 1280,
+            height: 720,
+            fps: 30,
+            measuredFps: 30,
+            bitrateBps: 0,
+            bytesSent: 0,
+            bytesReceived: 0,
+            totalBytes: 0,
+            droppedFrames: 0,
+            rttMs: null,
+            connectedAt: Date.now(),
+            firstFramePresented: true,
+            codecFallbackReason: null,
+            error: null,
+            message: null,
+            reconnectAttempt: 0,
+            reconnectCount: 0,
+          });
+        },
+        dispose: rec.dispose,
+        sendKey: vi.fn(),
+        sendText: vi.fn(),
+        sendMouseMoveAbs: vi.fn(),
+        sendMouseButton: rec.sendMouseButton,
+        sendMouseWheel: vi.fn(),
+        sendReleaseAll: rec.sendReleaseAll,
+        setCodec: vi.fn(),
+        requestReconnect: vi.fn(),
+        sendMsdAction: vi.fn(async () => ({ type: KVM_MSG.MSD, ok: true })),
+        sendAtxAction: vi.fn(async () => ({ type: KVM_MSG.ATX, ok: true })),
+        connectionGeneration: () => 1,
+      } as unknown as KvmRemoteDesktopClient;
+    };
+
+    const machineA = {
+      serverId: 'kvm-host-a',
+      refName: 'kvm-a',
+      displayName: 'KVM A',
+      os: 'linux',
+      online: true,
+      execEnabled: true,
+      accessRole: 'owner' as const,
+      capabilities: [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.HID, KVM_CAPABILITY.VIDEO_MJPEG],
+      accountUserId: 'usr-a',
+    };
+    const rendered = render(
+      <KvmRemoteDesktopView
+        machine={machineA}
+        onClose={vi.fn()}
+        clientFactory={makeFactory}
+      />,
+    );
+    expect(created).toHaveLength(1);
+    expect(created[0]!.accountUserId).toBe('usr-a');
+
+    // Changing accountUserId on same serverId must recreate the client with the new account scope.
+    rendered.rerender(
+      <KvmRemoteDesktopView
+        machine={{ ...machineA, accountUserId: 'usr-b' }}
+        onClose={vi.fn()}
+        clientFactory={makeFactory}
+      />,
+    );
+    expect(created[0]!.dispose).toHaveBeenCalledTimes(1);
+    expect(created).toHaveLength(2);
+    expect(created[1]!.accountUserId).toBe('usr-b');
+
+    // Switching serverId with distinct saved zoom must NOT overwrite host-b's saved zoom with host-a's zoom.
+    localStorage.setItem('imcodes.web.remote-desktop.zoom.v1.kvm-host-b', JSON.stringify({ version: 1, viewScale: 'actual', scale: 1.5 }));
+    rendered.rerender(
+      <KvmRemoteDesktopView
+        machine={{ ...machineA, serverId: 'kvm-host-b', accountUserId: 'usr-b' }}
+        onClose={vi.fn()}
+        clientFactory={makeFactory}
+      />,
+    );
+    await waitFor(() => expect(created).toHaveLength(3));
+    const savedB = JSON.parse(localStorage.getItem('imcodes.web.remote-desktop.zoom.v1.kvm-host-b') || '{}');
+    expect(savedB.scale).toBe(1.5);
+    expect(savedB.viewScale).toBe('actual');
+
+    rendered.unmount();
+  });
 });

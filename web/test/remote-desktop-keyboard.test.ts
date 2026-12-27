@@ -501,6 +501,45 @@ describe('focusRemoteDesktopMobileInput', () => {
       vi.useRealTimers();
     }
   });
+
+  it('returns a cancel handle and skips focusing disconnected or displaced inputs (RD-P2-10)', () => {
+    vi.useFakeTimers();
+    try {
+      const input = document.createElement('textarea');
+      const other = document.createElement('input');
+      document.body.appendChild(input);
+      document.body.appendChild(other);
+      const focusSpy = vi.spyOn(input, 'focus');
+
+      // Cancelling clears readonly/disabled and prevents deferred focus.
+      const cancel = focusRemoteDesktopMobileInput(input);
+      expect(input.hasAttribute('readonly')).toBe(true);
+      expect(input.hasAttribute('disabled')).toBe(true);
+      cancel();
+      expect(input.hasAttribute('readonly')).toBe(false);
+      expect(input.hasAttribute('disabled')).toBe(false);
+      vi.advanceTimersByTime(REMOTE_DESKTOP_MOBILE_INPUT_ACCESSORY_SUPPRESS_MS);
+      expect(focusSpy).not.toHaveBeenCalled();
+
+      // If another element took focus before the timer fires, do not steal it back.
+      focusRemoteDesktopMobileInput(input);
+      other.focus();
+      vi.advanceTimersByTime(REMOTE_DESKTOP_MOBILE_INPUT_ACCESSORY_SUPPRESS_MS);
+      expect(document.activeElement).toBe(other);
+      expect(focusSpy).not.toHaveBeenCalled();
+
+      // If the input disconnects before the timer fires, do not call focus.
+      other.blur();
+      focusRemoteDesktopMobileInput(input);
+      document.body.removeChild(input);
+      vi.advanceTimersByTime(REMOTE_DESKTOP_MOBILE_INPUT_ACCESSORY_SUPPRESS_MS);
+      expect(focusSpy).not.toHaveBeenCalled();
+
+      document.body.removeChild(other);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe('phone keyboard editing keys', () => {
