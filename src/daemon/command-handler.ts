@@ -5977,7 +5977,9 @@ async function handleSendBound(
   // the session-dispatch boundary, whose omission default is append.
   const requestedDeliveryMode = cmd.deliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.APPEND
     ? MEMORY_MCP_SEND_DELIVERY_MODES.APPEND
-    : undefined;
+    : cmd.deliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE
+      ? MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE
+      : undefined;
   const inboundClientMessageId = typeof cmd.clientMessageId === 'string' && cmd.clientMessageId.trim()
     ? cmd.clientMessageId.trim()
     : undefined;

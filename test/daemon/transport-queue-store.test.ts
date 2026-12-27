@@ -1926,7 +1926,7 @@ describe('dropTaskPairEntries', () => {
     // markAppendFallback, markAskQuestionDeferred, and clearAskQuestionDeferred keep SQLite scrubbed while keeping live RAM authorities readable.
     ramStore.markAppendFallback('launch-owner', 'msg-launch-owner', 'unsupported', recipient2);
     ramStore.markAskQuestionDeferred('launch-owner', 'msg-launch-owner', recipient2, { restoreAppendAfterAsk: true });
-    ramStore.markAskQuestionDeferred('launch-part', 'msg-launch-part', recipient2);
+    ramStore.markAskQuestionDeferred('launch-part', 'msg-launch-part', recipient2, { askDeferredInternal: true });
     const afterDeferredOwner = rawDb.prepare('SELECT material_json FROM queue_private_material WHERE session_name = ?').get('launch-owner') as { material_json: string };
     const afterDeferredPart = rawDb.prepare('SELECT material_json FROM queue_private_material WHERE session_name = ?').get('launch-part') as { material_json: string };
     expect(afterDeferredOwner.material_json).not.toContain('ownerMachineAuthority');
@@ -1941,6 +1941,7 @@ describe('dropTaskPairEntries', () => {
     expect(JSON.parse(ramStore.readPrivateDispatchMaterial('launch-part', 'msg-launch-part', recipient2)!)).toMatchObject({
       sharedMachineAuthority: sharedSentinel,
       askQuestionBlocked: true,
+      askDeferredInternal: true,
     });
     ramStore.clearAskQuestionDeferred('launch-owner', 'msg-launch-owner', { restoreAppendMode: true }, recipient2);
     ramStore.clearAskQuestionDeferred('launch-part', 'msg-launch-part', undefined, recipient2);
@@ -1962,6 +1963,7 @@ describe('dropTaskPairEntries', () => {
     const clearedPartMaterial = JSON.parse(ramStore.readPrivateDispatchMaterial('launch-part', 'msg-launch-part', recipient2)!);
     expect(clearedPartMaterial).toMatchObject({ sharedMachineAuthority: sharedSentinel });
     expect(clearedPartMaterial.askQuestionBlocked).toBeUndefined();
+    expect(clearedPartMaterial.askDeferredInternal).toBeUndefined();
     expect(clearedPartMaterial.deliveryMode).toBeUndefined();
     ramStore.scrubAllMemoryAuthorities();
     expect(JSON.parse(ramStore.readPrivateDispatchMaterial('launch-owner', 'msg-launch-owner', recipient2)!).ownerMachineAuthority).toBeUndefined();

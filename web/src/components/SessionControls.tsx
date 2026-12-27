@@ -10302,13 +10302,18 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       || (payload.extra.p2pSessionConfig != null && typeof payload.extra.p2pSessionConfig === 'object')
     );
     const isDelegationSend = Boolean(payload.delegation);
-    const directAppendRequested = effectiveRuntimeType === 'transport'
-      && directAppendMode
+    const isOrdinaryTransportSend = effectiveRuntimeType === 'transport'
       && !isP2pSend
       && !isDelegationSend
       && !isSlashControlCommandText(payload.text);
-    const effectiveSendExtra = directAppendRequested
-      ? { ...payload.extra, deliveryMode: SESSION_SEND_DELIVERY_MODES.APPEND }
+    const directAppendRequested = isOrdinaryTransportSend && directAppendMode;
+    const effectiveSendExtra = isOrdinaryTransportSend
+      ? {
+          ...payload.extra,
+          deliveryMode: directAppendRequested
+            ? SESSION_SEND_DELIVERY_MODES.APPEND
+            : SESSION_SEND_DELIVERY_MODES.QUEUE,
+        }
       : payload.extra;
     const clearComposerState = (clearOpts?: { preserveMountedSkills?: boolean }) => {
       pendingAtTargetsRef.current = [];

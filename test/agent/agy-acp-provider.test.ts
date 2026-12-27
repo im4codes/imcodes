@@ -10628,4 +10628,54 @@ rl.on('line', (line) => {
     expect(delivery).toBe('delivered');
     expect(provider.hasPendingQuestion?.(id)).toBe(false);
   });
+
+  it('preserves pending Q2 against late Q1 GENERIC(DONE) with higher row.step_index and against deliverAgyPendingResponses autonomous playback, while still clearing Q2 on out-of-order Q2 GENERIC(DONE)', async () => {
+    const { provider } = await setup();
+    const id = await route(provider);
+    const state = (provider as any).sessions.get(id);
+    const nativeId = state.acpSessionId;
+    const statuses: Array<string | null> = [];
+    provider.onStatus((sid, update) => {
+      if (sid === id) statuses.push(update.status);
+    });
+
+    state.replaying = false;
+    state.promptInFlight = false;
+    state.agyNativeToolOrder = [
+      { name: 'ask_question', input: { question: 'Q1?' }, step: 51, index: 0 },
+      { name: 'ask_question', input: { question: 'Q2?' }, step: 80, index: 0 },
+    ];
+    state.agyLastNativeTranscriptStep = 80;
+    state.agyPendingNativeQuestion = { stepIndex: 80 };
+
+    // 1. Late GENERIC(DONE) matching Q1 (step 51) arriving with a newer row.step_index=90 MUST NOT clear Q2 (step 80).
+    (provider as any).handleAgyTranscriptRow(id, state, nativeId, {
+      step_index: 90,
+      type: 'GENERIC',
+      status: 'DONE',
+      content: 'late Q1 result',
+    });
+    expect(state.agyPendingNativeQuestion).toEqual({ stepIndex: 80 });
+    expect(provider.hasPendingQuestion?.(id)).toBe(true);
+
+    // 2. deliverAgyPendingResponses creating an autonomous turn purely to flush buffered old text MUST NOT clear Q2.
+    state.agyPendingResponses = new Map([
+      [75, { step_index: 75, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'buffered old output' }],
+    ]);
+    (provider as any).deliverAgyPendingResponses(id, state);
+    expect(state.agyPendingNativeQuestion).toEqual({ stepIndex: 80 });
+    expect(provider.hasPendingQuestion?.(id)).toBe(true);
+
+    // 3. Out-of-order GENERIC(DONE) matching Q2 itself (step 80, row.step_index=81 <= prevNativeStep=90) STILL clears Q2 and wakes idle status.
+    statuses.length = 0;
+    (provider as any).handleAgyTranscriptRow(id, state, nativeId, {
+      step_index: 81,
+      type: 'GENERIC',
+      status: 'DONE',
+      content: 'Q2 answered',
+    });
+    expect(state.agyPendingNativeQuestion).toBeUndefined();
+    expect(provider.hasPendingQuestion?.(id)).toBe(false);
+    expect(statuses).toContain(null);
+  });
 });

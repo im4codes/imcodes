@@ -2405,19 +2405,16 @@ export class KimiSdkProvider implements TransportProvider {
           matched
           && isAgyInteractiveToolCall(matched.orderEntry.name, matched.orderEntry.input)
           && !isBehindWatermark
-          && (
-            isNewTranscriptRow
-            || (
-              state.agyPendingNativeQuestion !== undefined
-              && matched.orderEntry.step >= state.agyPendingNativeQuestion.stepIndex
-            )
-          )
         ) {
-          state.agyPendingNativeQuestion = undefined;
-          if (isFailureStatus) {
+          const matchesCurrentPendingQuestion = state.agyPendingNativeQuestion === undefined
+            || matched.orderEntry.step >= state.agyPendingNativeQuestion.stepIndex;
+          if (matchesCurrentPendingQuestion && state.agyPendingNativeQuestion !== undefined) {
+            state.agyPendingNativeQuestion = undefined;
+          }
+          if (matchesCurrentPendingQuestion && isFailureStatus) {
             state.agyForeground?.clearInteractiveAnchor();
           }
-          if (isCancelStatus && state.agyReactive) {
+          if (matchesCurrentPendingQuestion && isCancelStatus && state.agyReactive) {
             setAgyReactive(state, false);
           }
         } else if (
@@ -5190,7 +5187,9 @@ export class KimiSdkProvider implements TransportProvider {
     }
     if (!state.promptInFlight) {
       state.agySuppressedAcpText = undefined;
-      clearAgyNativeToolOrder(state);
+      if (!(state.agyBridging && state.agyPendingNativeQuestion)) {
+        clearAgyNativeToolOrder(state);
+      }
       const preTurnPendingQuestion = state.agyPendingNativeQuestionAtTurnStart;
       state.agyPendingNativeQuestionAtTurnStart = undefined;
       if (
@@ -5637,7 +5636,6 @@ export class KimiSdkProvider implements TransportProvider {
     state.agyCompactControl = undefined;
     state.agySuppressedAcpText = undefined;
     state.agyLastEmittedStepIndex = undefined;
-    state.agyPendingNativeQuestion = undefined;
     state.agyPendingNativeQuestionAtTurnStart = undefined;
     state.steeringTerminal = undefined;
     state.steeringFailure = undefined;

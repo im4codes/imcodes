@@ -322,6 +322,8 @@ export interface PendingTransportMessage {
   askQuestionBlocked?: true;
   /** @internal: human entry originally requested append before ask-question deferral; restored on resolution. */
   restoreAppendAfterAsk?: true;
+  /** @internal: internal/external append deferred across ask_question; stays isolated even when messageOrigin is USER. */
+  askDeferredInternal?: true;
   /** @internal: single-shot runtime auto-nudge for missed interactive question tool calls; excluded from public snapshots. */
   askQuestionAutoNudge?: true;
   /** @internal: daemon-owned lifecycle authority, never inferred from text. */
@@ -424,6 +426,7 @@ function publicPendingEntry(entry: PendingTransportMessage): PendingTransportMes
   delete publicEntry.askAnswerCommandId;
   delete publicEntry.askQuestionBlocked;
   delete publicEntry.restoreAppendAfterAsk;
+  delete publicEntry.askDeferredInternal;
   delete publicEntry.askQuestionAutoNudge;
   delete publicEntry.supervisionReference;
   delete publicEntry.queueHandoff;
@@ -511,6 +514,8 @@ export interface TransportSendMetadata {
   askQuestionBlocked?: true;
   /** @internal: preserve human append intent across ask-question deferral/replay. */
   restoreAppendAfterAsk?: true;
+  /** @internal: preserve internal/external isolation across ask-question deferral/replay. */
+  askDeferredInternal?: true;
   /** @internal: single-shot runtime auto-nudge for a missed ask_question tool call in the preceding turn. */
   askQuestionAutoNudge?: true;
   /** @internal: daemon-owned lifecycle authority revalidated before provider admission. */
@@ -2853,6 +2858,7 @@ export class TransportSessionRuntime implements SessionRuntime {
             askAnswerCommandId?: unknown;
             askQuestionBlocked?: unknown;
             restoreAppendAfterAsk?: unknown;
+            askDeferredInternal?: unknown;
             askQuestionAutoNudge?: unknown;
             supervisionReference?: unknown;
             registeredSystemContract?: unknown;
@@ -2925,6 +2931,9 @@ export class TransportSessionRuntime implements SessionRuntime {
               ...(material.askQuestionBlocked === true ? { askQuestionBlocked: true as const } : {}),
               ...(material.askQuestionBlocked === true && material.restoreAppendAfterAsk === true
                 ? { restoreAppendAfterAsk: true as const }
+                : {}),
+              ...(material.askQuestionBlocked === true && material.askDeferredInternal === true
+                ? { askDeferredInternal: true as const }
                 : {}),
               ...(material.askQuestionAutoNudge === true ? { askQuestionAutoNudge: true as const } : {}),
               ...((material.supervisionReference && typeof material.supervisionReference === 'object'
@@ -4385,6 +4394,9 @@ export class TransportSessionRuntime implements SessionRuntime {
     const deferForPendingAskQuestion = (this.hasPendingAskQuestion() || metadata?.askQuestionBlocked === true)
       && !this.canBypassPendingAskQuestion(metadata)
       && !allowNonBlockingHumanPreempt;
+    const askDeferredInternal = deferForPendingAskQuestion
+      && !isAskAnswer
+      && (metadata?.activeTurnDeliveryKind !== undefined || metadata?.askDeferredInternal === true);
     const isManualHumanAskEntry = this.isManualHumanAskDeferrableEntry(message, resolvedClientMessageId, metadata);
     const nativeAppendEligible = this.canSupportNativeAppend(message, attachments);
     const effectiveRequestedDeliveryMode = metadata?.deliveryMode
@@ -4395,6 +4407,7 @@ export class TransportSessionRuntime implements SessionRuntime {
       && effectiveRequestedDeliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.APPEND
       && nativeAppendEligible;
     const restoreAppendAfterAsk = deferForPendingAskQuestion
+      && !askDeferredInternal
       && isManualHumanAskEntry
       && nativeAppendEligible
       && (
@@ -4410,14 +4423,7 @@ export class TransportSessionRuntime implements SessionRuntime {
         ? { providerText: metadata.providerText }
         : {}),
       ...(metadata?.aliasAudit ? { aliasAudit: metadata.aliasAudit } : {}),
-      ...(metadata?.messageOrigin
-        ? { messageOrigin: metadata.messageOrigin }
-        : deferForPendingAskQuestion
-          && metadata?.activeTurnDeliveryKind !== undefined
-          && !isAskAnswer
-          && !metadata?.sharedActor
-          ? { messageOrigin: CHAT_MESSAGE_ORIGINS.AGENT }
-          : {}),
+      ...(metadata?.messageOrigin ? { messageOrigin: metadata.messageOrigin } : {}),
       ...(messagePreamble?.trim() ? { messagePreamble: messagePreamble.trim() } : {}),
       ...(() => {
         const resolvedNodeId = metadata?.targetMachineNodeId?.trim()
@@ -4479,6 +4485,7 @@ export class TransportSessionRuntime implements SessionRuntime {
         : {}),
       ...(deferForPendingAskQuestion ? { askQuestionBlocked: true as const } : {}),
       ...(deferForPendingAskQuestion && restoreAppendAfterAsk ? { restoreAppendAfterAsk: true as const } : {}),
+      ...(deferForPendingAskQuestion && askDeferredInternal ? { askDeferredInternal: true as const } : {}),
       ...(metadata?.askQuestionAutoNudge ? { askQuestionAutoNudge: true as const } : {}),
       ...(metadata?.emergency ? { emergency: true as const } : {}),
       ...(metadata?.supervisionReference
@@ -4547,6 +4554,9 @@ export class TransportSessionRuntime implements SessionRuntime {
         // eager release, make restore/rehydrate see a second queued copy.  The
         // runtime now owns the original lease and will finalize or release it.
         if (entry.queueHandoff) {
+          if (deferForPendingAskQuestion && !this.canBypassPendingAskQuestion(entry)) {
+            this.persistAskQuestionDeferral(entry);
+          }
           this._pendingVersion++;
         } else {
           const persisted = this.enqueueEntryDurably(entry, metadata?.queuePlacement ?? 'normal');
@@ -4676,14 +4686,9 @@ export class TransportSessionRuntime implements SessionRuntime {
       // interactive question, and never return 'unsupported' (which callers treat
       // as a cancel-and-preempt trigger).
       // Enqueue durably in plain FIFO (never APPEND) so it stays queued until the turn ends.
-      const defaultExternalOrigin = !privateMetadata?.messageOrigin
-        && privateMetadata?.askAnswer !== true
-        && !privateMetadata?.sharedActor
-        ? CHAT_MESSAGE_ORIGINS.AGENT
-        : undefined;
       return this.send(message, clientMessageId, undefined, undefined, {
         ...privateMetadata,
-        ...(defaultExternalOrigin ? { messageOrigin: defaultExternalOrigin } : {}),
+        ...(privateMetadata?.askAnswer !== true ? { askDeferredInternal: true as const } : {}),
         deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE,
         timelineCommitted: privateMetadata?.timelineCommitted ?? true,
         ...(supervisionReference ? { supervisionReference } : {}),
@@ -4714,8 +4719,28 @@ export class TransportSessionRuntime implements SessionRuntime {
     return staged;
   }
 
+  private persistAskQuestionDeferral(entry: PendingTransportMessage): void {
+    try {
+      getTransportQueueStore().markAskQuestionDeferred(
+        this.sessionKey,
+        entry.clientMessageId,
+        this.queueRecipient ?? null,
+        entry.restoreAppendAfterAsk || entry.askDeferredInternal
+          ? {
+              ...(entry.restoreAppendAfterAsk ? { restoreAppendAfterAsk: true } : {}),
+              ...(entry.askDeferredInternal ? { askDeferredInternal: true } : {}),
+            }
+          : undefined,
+      );
+    } catch (err) {
+      logger.warn(
+        { err, sessionKey: this.sessionKey, clientMessageId: entry.clientMessageId },
+        'transport queue sqlite ask-question deferral update failed; preserving runtime-local FIFO demotion',
+      );
+    }
+  }
+
   private demoteAskQuestionBlockedEntriesToFifo(entries: readonly PendingTransportMessage[]): void {
-    const store = getTransportQueueStore();
     let mutated = false;
     for (const entry of entries) {
       if (this.canBypassPendingAskQuestion(entry)) continue;
@@ -4723,26 +4748,21 @@ export class TransportSessionRuntime implements SessionRuntime {
       const shouldRestoreAppend = isHumanDeferrable
         && this.canSupportNativeAppend(entry.text, entry.attachments)
         && (entry.deliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.APPEND || entry.restoreAppendAfterAsk === true);
-      const externalOriginToPersist = !isHumanDeferrable
-        && entry.activeTurnDeliveryKind !== undefined
-        && !entry.messageOrigin
-        && entry.askAnswer !== true
-        && !entry.sharedActor
-        ? CHAT_MESSAGE_ORIGINS.AGENT
-        : undefined;
+      const shouldMarkInternal = entry.askDeferredInternal === true
+        || (entry.activeTurnDeliveryKind !== undefined && entry.askAnswer !== true);
       const needsUpdate = entry.deliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.APPEND
         || entry.activeTurnDeliveryKind !== undefined
         || entry.askQuestionBlocked !== true
         || (shouldRestoreAppend && entry.restoreAppendAfterAsk !== true)
-        || externalOriginToPersist !== undefined;
+        || (shouldMarkInternal && entry.askDeferredInternal !== true);
       delete entry.deliveryMode;
       delete entry.activeTurnDeliveryKind;
       entry.askQuestionBlocked = true;
       if (shouldRestoreAppend) {
         entry.restoreAppendAfterAsk = true;
       }
-      if (externalOriginToPersist) {
-        entry.messageOrigin = externalOriginToPersist;
+      if (shouldMarkInternal) {
+        entry.askDeferredInternal = true;
       }
       const live = this._pendingMessages.find((item) => item.clientMessageId === entry.clientMessageId);
       if (live && live !== entry) {
@@ -4752,27 +4772,13 @@ export class TransportSessionRuntime implements SessionRuntime {
         if (shouldRestoreAppend) {
           live.restoreAppendAfterAsk = true;
         }
-        if (externalOriginToPersist) {
-          live.messageOrigin = externalOriginToPersist;
+        if (shouldMarkInternal) {
+          live.askDeferredInternal = true;
         }
       }
       if (needsUpdate) {
         mutated = true;
-        try {
-          store.markAskQuestionDeferred(
-            this.sessionKey,
-            entry.clientMessageId,
-            this.queueRecipient ?? null,
-            shouldRestoreAppend || externalOriginToPersist
-              ? {
-                  ...(shouldRestoreAppend ? { restoreAppendAfterAsk: true } : {}),
-                  ...(externalOriginToPersist ? { messageOrigin: externalOriginToPersist } : {}),
-                }
-              : undefined,
-          );
-        } catch (err) {
-          logger.warn({ err, sessionKey: this.sessionKey, clientMessageId: entry.clientMessageId }, 'transport queue sqlite ask-question deferral update failed; preserving runtime-local FIFO demotion');
-        }
+        this.persistAskQuestionDeferral(entry);
       }
     }
     if (mutated) {
@@ -5606,6 +5612,7 @@ export class TransportSessionRuntime implements SessionRuntime {
       | 'askAnswer'
       | 'askAsyncAnswer'
       | 'askQuestionAutoNudge'
+      | 'askDeferredInternal'
       | 'activeTurnDeliveryKind'
       | 'messageOrigin'
       | 'peerAudit'
@@ -5618,6 +5625,7 @@ export class TransportSessionRuntime implements SessionRuntime {
     if (fields?.askAnswer === true) return false;
     if (fields?.askAsyncAnswer === true) return false;
     if (fields?.askQuestionAutoNudge === true) return false;
+    if (fields?.askDeferredInternal === true) return false;
     if (fields?.activeTurnDeliveryKind !== undefined) return false;
     if (fields?.peerAudit || fields?.delegationReply || fields?.supervisionReference) return false;
     if (fields?.commandMode) return false;
@@ -5639,6 +5647,7 @@ export class TransportSessionRuntime implements SessionRuntime {
       | 'askAsyncAnswer'
       | 'askQuestionBlocked'
       | 'askQuestionAutoNudge'
+      | 'askDeferredInternal'
       | 'activeTurnDeliveryKind'
       | 'deliveryMode'
       | 'messageOrigin'
@@ -6840,6 +6849,7 @@ export class TransportSessionRuntime implements SessionRuntime {
         ...(entry.askAnswerCommandId ? { askAnswerCommandId: entry.askAnswerCommandId } : {}),
         ...(entry.askQuestionBlocked ? { askQuestionBlocked: true } : {}),
         ...(entry.restoreAppendAfterAsk ? { restoreAppendAfterAsk: true } : {}),
+        ...(entry.askDeferredInternal ? { askDeferredInternal: true } : {}),
         ...(entry.askQuestionAutoNudge ? { askQuestionAutoNudge: true } : {}),
         ...(entry.supervisionReference ? { supervisionReference: entry.supervisionReference } : {}),
         ...(entry.registeredSystemContract ? { registeredSystemContract: entry.registeredSystemContract } : {}),

@@ -23,7 +23,7 @@ import type { ChatMessageOrigin } from '../../shared/chat-message-origin.js';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { AliasSendAudit } from '../../shared/alias-types.js';
-import type { MemoryMcpSendDeliveryMode } from '../../shared/memory-mcp-contracts.js';
+import { MEMORY_MCP_SEND_DELIVERY_MODES, type MemoryMcpSendDeliveryMode } from '../../shared/memory-mcp-contracts.js';
 import type { TransportAppendFallbackReason } from '../../shared/session-send-delivery.js';
 import logger from '../util/logger.js';
 import type { TransportAttachment } from '../../shared/transport-attachments.js';
@@ -116,6 +116,8 @@ export interface ResendEntry {
   askQuestionBlocked?: true;
   /** @internal: human entry requested append before ask-question deferral; restored when resolved. */
   restoreAppendAfterAsk?: true;
+  /** @internal: marks an internal/external append deferred across ask_question so it stays isolated even with explicit USER origin. */
+  askDeferredInternal?: true;
   /** @internal: single-shot runtime auto-nudge for a missed ask_question tool call in the preceding turn. */
   askQuestionAutoNudge?: true;
   /** @internal: this logical user event has already been written to the timeline. */
@@ -297,6 +299,50 @@ function privateMaterialMatchesReplay(
         durable.activeTurnDeliveryKind = 'mcp_message';
       }
     }
+    // Bounded daemon-applied ask_question deferral/release transitions must not
+    // cause idempotency_conflict when the exact original entry is replayed.
+    const normalizeAskDeferralShape = (a: Record<string, unknown>, b: Record<string, unknown>): void => {
+      if (
+        a.askQuestionBlocked === true
+        && a.restoreAppendAfterAsk === true
+        && a.askDeferredInternal === undefined
+        && a.deliveryMode === undefined
+        && b.deliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.APPEND
+        && b.askQuestionBlocked === undefined
+        && b.restoreAppendAfterAsk === undefined
+        && b.askDeferredInternal === undefined
+      ) {
+        delete a.askQuestionBlocked;
+        delete a.restoreAppendAfterAsk;
+        a.deliveryMode = MEMORY_MCP_SEND_DELIVERY_MODES.APPEND;
+      } else if (
+        a.askQuestionBlocked === true
+        && a.askDeferredInternal === true
+        && a.activeTurnDeliveryKind === undefined
+        && b.activeTurnDeliveryKind !== undefined
+        && b.askDeferredInternal === undefined
+      ) {
+        delete a.askQuestionBlocked;
+        delete a.askDeferredInternal;
+        if (b.deliveryMode === undefined) delete a.deliveryMode;
+        else a.deliveryMode = b.deliveryMode;
+        a.activeTurnDeliveryKind = b.activeTurnDeliveryKind;
+      } else if (
+        a.askQuestionBlocked === true
+        && a.restoreAppendAfterAsk === undefined
+        && a.askDeferredInternal === undefined
+        && a.deliveryMode === undefined
+        && b.deliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE
+        && b.askQuestionBlocked === undefined
+        && b.restoreAppendAfterAsk === undefined
+        && b.askDeferredInternal === undefined
+      ) {
+        delete a.askQuestionBlocked;
+        a.deliveryMode = MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE;
+      }
+    };
+    normalizeAskDeferralShape(durable, replay);
+    normalizeAskDeferralShape(replay, durable);
     return isDeepStrictEqual(durable, replay);
   } catch {
     return false;
@@ -388,6 +434,7 @@ function enqueueResendInternal(
     ...(normalizedEntry.askAnswerCommandId ? { askAnswerCommandId: normalizedEntry.askAnswerCommandId } : {}),
     ...(normalizedEntry.askQuestionBlocked ? { askQuestionBlocked: true } : {}),
     ...(normalizedEntry.restoreAppendAfterAsk ? { restoreAppendAfterAsk: true } : {}),
+    ...(normalizedEntry.askDeferredInternal ? { askDeferredInternal: true } : {}),
     ...(normalizedEntry.askQuestionAutoNudge ? { askQuestionAutoNudge: true } : {}),
     ...(normalizedEntry.timelineCommitted ? { timelineCommitted: true } : {}),
     ...(normalizedEntry.historyCommitted ? { historyCommitted: true } : {}),

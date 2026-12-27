@@ -51,6 +51,7 @@ function buildResendMetadata(
     ...(entry.askAnswerCommandId ? { askAnswerCommandId: entry.askAnswerCommandId } : {}),
     ...(entry.askQuestionBlocked ? { askQuestionBlocked: true as const } : {}),
     ...(entry.restoreAppendAfterAsk ? { restoreAppendAfterAsk: true as const } : {}),
+    ...(entry.askDeferredInternal ? { askDeferredInternal: true as const } : {}),
     ...(entry.askQuestionAutoNudge ? { askQuestionAutoNudge: true as const } : {}),
     ...(entry.supervisionReference
       ? { supervisionReference: entry.supervisionReference }
@@ -60,7 +61,8 @@ function buildResendMetadata(
       : {}),
     ...(entry.targetMachineNodeId ? { targetMachineNodeId: entry.targetMachineNodeId } : {}),
     ...(entry.collabMessageId ? { collabMessageId: entry.collabMessageId } : {}),
-    ...(entry.nonEvictable || entry.preserveExistingOnFull ? { nonEvictable: true as const } : {}),
+    ...(entry.askQuestionBlocked ? { askQuestionBlocked: true as const } : {}),
+    ...(entry.askDeferredInternal ? { askDeferredInternal: true as const } : {}),
     ...(ownership ? { queueHandoff: ownership } : {}),
   };
 }
@@ -87,7 +89,8 @@ function buildAppendPrivateMetadata(
     ...(entry.askToolUseId ? { askToolUseId: entry.askToolUseId } : {}),
     ...(entry.askQuestionEventId ? { askQuestionEventId: entry.askQuestionEventId } : {}),
     ...(entry.askAnswerCommandId ? { askAnswerCommandId: entry.askAnswerCommandId } : {}),
-    ...(entry.nonEvictable || entry.preserveExistingOnFull ? { nonEvictable: true as const } : {}),
+    ...(entry.askQuestionBlocked ? { askQuestionBlocked: true as const } : {}),
+    ...(entry.askDeferredInternal ? { askDeferredInternal: true as const } : {}),
   };
   return Object.keys(metadata).length > 0 ? metadata : undefined;
 }
@@ -107,6 +110,7 @@ function canUseNativeAppend(entry: ResendEntry): boolean {
 function isExternalAppendEntry(entry: ResendEntry): boolean {
   return Boolean(
     entry.activeTurnDeliveryKind
+    || entry.askDeferredInternal
     || entry.peerAudit
     || entry.delegationReply
     || entry.supervisionReference

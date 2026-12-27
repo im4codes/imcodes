@@ -5486,6 +5486,23 @@ describe('handleWebCommand transport queue behavior', () => {
     handleWebCommand({
       type: 'session.send',
       session: 'deck_transport_brain',
+      text: 'queue explicitly',
+      commandId: 'cmd-composer-queue',
+      deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE,
+    }, serverLink as any);
+    await flushAsync();
+    expect(send).toHaveBeenCalledWith(
+      'queue explicitly',
+      'cmd-composer-queue',
+      undefined,
+      undefined,
+      { deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE },
+    );
+
+    send.mockClear();
+    handleWebCommand({
+      type: 'session.send',
+      session: 'deck_transport_brain',
       text: 'safe default',
       commandId: 'cmd-composer-unknown',
       deliveryMode: 'unexpected-mode',

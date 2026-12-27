@@ -2126,8 +2126,11 @@ afterEach(() => {
     input.textContent = 'ordinary FIFO';
     fireEvent.input(input);
     fireEvent.keyDown(input, { key: 'Enter' });
-    expect(gatherSendCalls(ws)[1]).toMatchObject({ sessionName: 'transport-compose', text: 'ordinary FIFO' });
-    expect(gatherSendCalls(ws)[1]).not.toHaveProperty('deliveryMode');
+    expect(gatherSendCalls(ws)[1]).toMatchObject({
+      sessionName: 'transport-compose',
+      text: 'ordinary FIFO',
+      deliveryMode: 'queue',
+    });
 
     firstView.unmount();
     render(

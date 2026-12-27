@@ -1843,19 +1843,19 @@ export class TransportQueueStore {
     sessionName: string,
     clientMessageId: string,
     recipient: QueueRecipientIdentity | null = null,
-    options?: { restoreAppendAfterAsk?: boolean; messageOrigin?: string },
+    options?: { restoreAppendAfterAsk?: boolean; askDeferredInternal?: boolean },
   ): void {
     const restoreAppendAfterAsk = options?.restoreAppendAfterAsk === true;
-    const messageOrigin = options?.messageOrigin;
+    const askDeferredInternal = options?.askDeferredInternal === true;
     this.updatePrivateDispatchPolicy(sessionName, clientMessageId, recipient, (parsed) => {
       const nextRestoreAppend = restoreAppendAfterAsk ? true : parsed.restoreAppendAfterAsk;
-      const nextMessageOrigin = messageOrigin && !parsed.messageOrigin ? messageOrigin : parsed.messageOrigin;
+      const nextInternal = askDeferredInternal ? true : parsed.askDeferredInternal;
       if (
         parsed.askQuestionBlocked === true
         && parsed.deliveryMode === undefined
         && parsed.activeTurnDeliveryKind === undefined
         && parsed.restoreAppendAfterAsk === nextRestoreAppend
-        && parsed.messageOrigin === nextMessageOrigin
+        && parsed.askDeferredInternal === nextInternal
       ) {
         return false;
       }
@@ -1863,8 +1863,8 @@ export class TransportQueueStore {
       if (restoreAppendAfterAsk) {
         parsed.restoreAppendAfterAsk = true;
       }
-      if (messageOrigin && !parsed.messageOrigin) {
-        parsed.messageOrigin = messageOrigin;
+      if (askDeferredInternal) {
+        parsed.askDeferredInternal = true;
       }
       delete parsed.deliveryMode;
       delete parsed.activeTurnDeliveryKind;
@@ -1891,12 +1891,14 @@ export class TransportQueueStore {
       if (
         parsed.askQuestionBlocked === undefined
         && parsed.restoreAppendAfterAsk === undefined
+        && parsed.askDeferredInternal === undefined
         && parsed.deliveryMode === nextDeliveryMode
       ) {
         return false;
       }
       delete parsed.askQuestionBlocked;
       delete parsed.restoreAppendAfterAsk;
+      delete parsed.askDeferredInternal;
       if (restoreAppendMode) {
         parsed.deliveryMode = MEMORY_MCP_SEND_DELIVERY_MODES.APPEND;
       }
