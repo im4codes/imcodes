@@ -87,6 +87,9 @@ import {
   REMOTE_VOICE_CLIENT_PRE_READY_TIMEOUT_MS,
   REMOTE_VOICE_CLIENT_READY_TIMEOUT_MS,
   REMOTE_VOICE_FRESHNESS_TIMEOUT_MS,
+  REMOTE_MIC_RESOLVE_TIMEOUT_MS,
+  REMOTE_MIC_STARTUP_WATCHDOG_MS,
+  REMOTE_MIC_UNMATCHED_CACHE_TTL_MS,
   REMOTE_VOICE_OFFLINE_COOLDOWN_MS,
   REMOTE_VOICE_STALE_CACHE_CHECK_TIMEOUT_MS,
   acquireRemoteMicStream,
@@ -110,6 +113,7 @@ import {
   selectPrimaryRemoteVoiceProvider,
   startRemoteVoiceSession,
   syncRemoteVoiceClientIdentity,
+  type ActiveRemoteVoiceSessionHandle,
 } from '../src/remote-voice-client.js';
 import { getNativeRawPcmCapture } from '../src/voice-recognition-backend.js';
 import { createRemoteVoiceOpusEncoder } from '../src/remote-voice-opus.js';
@@ -11751,6 +11755,403 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       expect(secondAudio.deviceId).toEqual({ ideal: 'lg-usb' });
     } finally {
       cancelRemoteVoiceCapturePrime();
+      vi.unstubAllGlobals();
+      resetRemoteVoiceClientForTesting();
+    }
+  });
+
+  it('bounds slow enumerateDevices on live PC App prime and direct capture paths while letting background resolution populate cache', async () => {
+    vi.useFakeTimers();
+    const desktopInputs: Array<Pick<MediaDeviceInfo, 'kind' | 'deviceId' | 'label'>> = [
+      { kind: 'audioinput', deviceId: 'lg-usb', label: 'LG UltraFine Display Audio' },
+    ];
+    const pcDevices = [{ uid: 'uid-lg', name: 'LG UltraFine Display Audio' }];
+    let resolveEnumerate!: (list: Array<Pick<MediaDeviceInfo, 'kind' | 'deviceId' | 'label'>>) => void;
+    const enumerateDevicesMock = vi.fn(() => new Promise<Array<Pick<MediaDeviceInfo, 'kind' | 'deviceId' | 'label'>>>((resolve) => {
+      resolveEnumerate = resolve;
+    }));
+    const fake = setupFakeWebAudio({ sampleRate: 16_000 });
+    Object.defineProperty(navigator, 'userAgent', {
+      configurable: true,
+      value: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)',
+    });
+    Object.defineProperty(navigator.mediaDevices, 'enumerateDevices', {
+      configurable: true,
+      value: enumerateDevicesMock,
+    });
+    vi.stubGlobal('__IMCODES_PC_APP__', {
+      isElectron: true,
+      platform: 'darwin',
+      voice: {
+        getInputDevice: vi.fn(async () => 'uid-lg'),
+        getInputDevices: vi.fn(async () => pcDevices),
+      },
+    });
+    try {
+      // 1. Prime path: enumerateDevices hangs for >400ms; getUserMedia starts immediately with system default (no deviceId).
+      const token = Symbol('pc-slow-enum-prime');
+      expect(primeRemoteVoiceCapture({ allowPrompt: true, ownerToken: token })).toBe(true);
+      await vi.advanceTimersByTimeAsync(REMOTE_MIC_RESOLVE_TIMEOUT_MS - 10);
+      expect(fake.getUserMedia).toHaveBeenCalledTimes(0);
+
+      await vi.advanceTimersByTimeAsync(20);
+      expect(fake.getUserMedia).toHaveBeenCalledTimes(1);
+      const primeAudio = (fake.getUserMedia.mock.calls[0]?.[0] as MediaStreamConstraints).audio as MediaTrackConstraints;
+      expect(primeAudio.deviceId).toBeUndefined();
+      cancelRemoteVoiceCapturePrime(token);
+
+      // 2. Direct fallback path (no prime): also proceeds after bounded timeout with system default.
+      FakeWebSocket.instances.length = 0;
+      apiMocks.fetchRemoteVoiceWsTicket.mockResolvedValueOnce({ ticket: 't-slow-enum-direct' });
+      let directHandle: ActiveRemoteVoiceSessionHandle | null = null;
+      const sessPromise = startRemoteVoiceSession({
+        targetDeviceId: 'dev-official',
+        onSessionCreated: (h) => { directHandle = h; },
+        onResult: vi.fn(),
+        readyTimeoutMs: 1_000,
+      });
+      await vi.advanceTimersByTimeAsync(REMOTE_MIC_RESOLVE_TIMEOUT_MS + 20);
+      expect(fake.getUserMedia).toHaveBeenCalledTimes(2);
+      const directAudio = (fake.getUserMedia.mock.calls[1]?.[0] as MediaStreamConstraints).audio as MediaTrackConstraints;
+      expect(directAudio.deviceId).toBeUndefined();
+      const ws = FakeWebSocket.instances.at(-1);
+      if (ws) {
+        ws.emitOpen();
+        const startFrame = ws.sent.map((m) => JSON.parse(m)).find((f) => f.type === 'voice.session.start');
+        if (startFrame) ws.emitMessage({ type: 'voice.session.ready', sessionId: startFrame.sessionId });
+      }
+      expect(directHandle).toBeTruthy();
+      const stopP = directHandle!.stop(true);
+      await vi.advanceTimersByTimeAsync(20);
+      await stopP;
+      await sessPromise;
+
+      // 3. Background enumerateDevices finally resolves and populates cache; next utterance uses resolved device immediately.
+      resolveEnumerate(desktopInputs);
+      await Promise.resolve();
+      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(10);
+
+      const tokenCached = Symbol('pc-slow-enum-cached');
+      expect(primeRemoteVoiceCapture({ allowPrompt: true, ownerToken: tokenCached })).toBe(true);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(fake.getUserMedia).toHaveBeenCalledTimes(3);
+      const cachedAudio = (fake.getUserMedia.mock.calls[2]?.[0] as MediaStreamConstraints).audio as MediaTrackConstraints;
+      expect(cachedAudio.deviceId).toEqual({ ideal: 'lg-usb' });
+    } finally {
+      cancelRemoteVoiceCapturePrime();
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+      resetRemoteVoiceClientForTesting();
+    }
+  });
+
+  it('falls back from dead specific PC App deviceId (0 onaudioprocess or track ended) to system default on prime/adopted and direct capture, honors healthy callback and cancel cleanup', async () => {
+    vi.useFakeTimers();
+    const desktopInputs: Array<Pick<MediaDeviceInfo, 'kind' | 'deviceId' | 'label'>> = [
+      { kind: 'audioinput', deviceId: 'lg-usb', label: 'LG UltraFine Display Audio' },
+    ];
+    const pcDevices = [{ uid: 'uid-lg', name: 'LG UltraFine Display Audio' }];
+
+    interface MockTrack {
+      readyState: 'live' | 'ended';
+      stop: ReturnType<typeof vi.fn>;
+      listeners: Map<string, Set<() => void>>;
+      addEventListener: (ev: string, fn: () => void) => void;
+      removeEventListener: (ev: string, fn: () => void) => void;
+      emitEnded: () => void;
+    }
+    const createMockStream = () => {
+      const listeners = new Map<string, Set<() => void>>();
+      const track: MockTrack = {
+        readyState: 'live',
+        stop: vi.fn(),
+        listeners,
+        addEventListener: (ev, fn) => {
+          let set = listeners.get(ev);
+          if (!set) { set = new Set(); listeners.set(ev, set); }
+          set.add(fn);
+        },
+        removeEventListener: (ev, fn) => {
+          listeners.get(ev)?.delete(fn);
+        },
+        emitEnded: () => {
+          track.readyState = 'ended';
+          for (const fn of [...(listeners.get('ended') ?? [])]) fn();
+        },
+      };
+      return {
+        track,
+        stream: {
+          getTracks: () => [track],
+          getAudioTracks: () => [track],
+        } as unknown as MediaStream,
+      };
+    };
+
+    const createdStreams: Array<ReturnType<typeof createMockStream>> = [];
+    const processors: Array<{ cb: ((ev: { inputBuffer: { getChannelData: (ch: number) => Float32Array } }) => void) | null }> = [];
+    const getUserMedia = vi.fn(async (_constraints: MediaStreamConstraints) => {
+      const entry = createMockStream();
+      createdStreams.push(entry);
+      return entry.stream;
+    });
+    class FakeAudioContext {
+      sampleRate = 16_000;
+      state = 'running';
+      destination = {};
+      close = vi.fn(async () => {});
+      createMediaStreamSource = () => ({ connect: vi.fn(), disconnect: vi.fn() });
+      createScriptProcessor = () => {
+        const rec: { cb: ((ev: { inputBuffer: { getChannelData: (ch: number) => Float32Array } }) => void) | null } = { cb: null };
+        processors.push(rec);
+        return {
+          connect: vi.fn(),
+          disconnect: vi.fn(),
+          set onaudioprocess(fn: typeof rec.cb) { rec.cb = fn; },
+          get onaudioprocess() { return rec.cb; },
+        };
+      };
+      createGain = () => ({ gain: { value: 1 }, connect: vi.fn(), disconnect: vi.fn() });
+    }
+    vi.stubGlobal('AudioContext', FakeAudioContext);
+    vi.stubGlobal('navigator', {
+      mediaDevices: {
+        getUserMedia,
+        enumerateDevices: vi.fn(async () => desktopInputs),
+      },
+      userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)',
+      maxTouchPoints: 0,
+      language: 'en-US',
+      languages: ['en-US'],
+    });
+    const openSessionReady = async (opts: Parameters<typeof startRemoteVoiceSession>[0]) => {
+      let handle: ActiveRemoteVoiceSessionHandle | null = null;
+      const donePromise = startRemoteVoiceSession({
+        ...opts,
+        onSessionCreated: (h) => { handle = h; },
+      });
+      await vi.advanceTimersByTimeAsync(20);
+      const ws = FakeWebSocket.instances.at(-1);
+      if (ws) {
+        ws.emitOpen();
+        const startFrame = ws.sent.map((m) => JSON.parse(m)).find((f) => f.type === 'voice.session.start');
+        if (startFrame) ws.emitMessage({ type: 'voice.session.ready', sessionId: startFrame.sessionId });
+      }
+      await vi.advanceTimersByTimeAsync(10);
+      return {
+        handle: handle!,
+        donePromise,
+      };
+    };
+    const abortSession = async (sess: { handle: ActiveRemoteVoiceSessionHandle; donePromise: Promise<unknown> }) => {
+      const p = sess.handle.stop(true);
+      await vi.advanceTimersByTimeAsync(20);
+      await p;
+      await sess.donePromise;
+    };
+    vi.stubGlobal('__IMCODES_PC_APP__', {
+      isElectron: true,
+      platform: 'darwin',
+      voice: {
+        getInputDevice: vi.fn(async () => 'uid-lg'),
+        getInputDevices: vi.fn(async () => pcDevices),
+      },
+    });
+    try {
+      // Case 1: Adopted prime on dead lg-usb delivers 0 callbacks for 2500ms -> falls back seamlessly into SAME active session.
+      FakeWebSocket.instances.length = 0;
+      apiMocks.fetchRemoteVoiceWsTicket.mockResolvedValueOnce({ ticket: 't-dead-usb-adopt' });
+      const onLevel = vi.fn();
+      const token1 = Symbol('dead-usb-adopt');
+      expect(primeRemoteVoiceCapture({ allowPrompt: true, ownerToken: token1, onLevel })).toBe(true);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(getUserMedia).toHaveBeenCalledTimes(1);
+      expect(((getUserMedia.mock.calls[0]?.[0] as MediaStreamConstraints).audio as MediaTrackConstraints).deviceId).toEqual({ ideal: 'lg-usb' });
+
+      const sess1 = await openSessionReady({
+        targetDeviceId: 'dev-official',
+        primeOwnerToken: token1,
+        onLevel,
+        onResult: vi.fn(),
+      });
+      expect(sess1.handle).toBeTruthy();
+
+      await vi.advanceTimersByTimeAsync(REMOTE_MIC_STARTUP_WATCHDOG_MS + 10);
+      expect(createdStreams[0]!.track.stop).toHaveBeenCalledTimes(1);
+      expect(getUserMedia).toHaveBeenCalledTimes(2);
+      const fallbackAudio1 = (getUserMedia.mock.calls[1]?.[0] as MediaStreamConstraints).audio as MediaTrackConstraints;
+      expect(fallbackAudio1.deviceId).toBeUndefined();
+
+      // Default mic delivers audio straight into the SAME adopted session sink.
+      processors[1]!.cb?.({ inputBuffer: { getChannelData: () => new Float32Array(256).fill(0.25) } });
+      expect(onLevel).toHaveBeenCalled();
+      await abortSession(sess1);
+
+      // Cooldown skips lg-usb on immediate retry before TTL/switch.
+      const tokenCooldown = Symbol('cooldown-skip');
+      expect(primeRemoteVoiceCapture({ allowPrompt: true, ownerToken: tokenCooldown })).toBe(true);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(getUserMedia).toHaveBeenCalledTimes(3);
+      expect(((getUserMedia.mock.calls[2]?.[0] as MediaStreamConstraints).audio as MediaTrackConstraints).deviceId).toBeUndefined();
+      cancelRemoteVoiceCapturePrime(tokenCooldown);
+
+      // Case 2: After cache invalidation, direct capture (startWebFallbackCapture) falls back immediately on track 'ended'.
+      invalidateRemoteMicDeviceCache();
+      FakeWebSocket.instances.length = 0;
+      apiMocks.fetchRemoteVoiceWsTicket.mockResolvedValueOnce({ ticket: 't-dead-usb-ended' });
+      const onLevel2 = vi.fn();
+      const sess2 = await openSessionReady({
+        targetDeviceId: 'dev-official',
+        onLevel: onLevel2,
+        onResult: vi.fn(),
+      });
+      expect(sess2.handle).toBeTruthy();
+      expect(getUserMedia).toHaveBeenCalledTimes(4);
+      expect(((getUserMedia.mock.calls[3]?.[0] as MediaStreamConstraints).audio as MediaTrackConstraints).deviceId).toEqual({ ideal: 'lg-usb' });
+
+      createdStreams[3]!.track.emitEnded();
+      await vi.advanceTimersByTimeAsync(10);
+      expect(createdStreams[3]!.track.stop).toHaveBeenCalledTimes(1);
+      expect(getUserMedia).toHaveBeenCalledTimes(5);
+      expect(((getUserMedia.mock.calls[4]?.[0] as MediaStreamConstraints).audio as MediaTrackConstraints).deviceId).toBeUndefined();
+      processors[4]!.cb?.({ inputBuffer: { getChannelData: () => new Float32Array(256).fill(0.25) } });
+      expect(onLevel2).toHaveBeenCalled();
+      await abortSession(sess2);
+
+      // Case 3: Healthy specific deviceId delivering callback cancels watchdog (no fallback past 2500ms).
+      invalidateRemoteMicDeviceCache();
+      const tokenHealthy = Symbol('healthy-usb');
+      expect(primeRemoteVoiceCapture({ allowPrompt: true, ownerToken: tokenHealthy })).toBe(true);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(getUserMedia).toHaveBeenCalledTimes(6);
+      processors[5]!.cb?.({ inputBuffer: { getChannelData: () => new Float32Array(256).fill(0.2) } });
+      await vi.advanceTimersByTimeAsync(REMOTE_MIC_STARTUP_WATCHDOG_MS + 500);
+      expect(getUserMedia).toHaveBeenCalledTimes(6);
+      expect(createdStreams[5]!.track.stop).toHaveBeenCalledTimes(0);
+      cancelRemoteVoiceCapturePrime(tokenHealthy);
+
+      // Case 4: Cancel mid-fallback while default getUserMedia is in flight stops late-resolved track cleanly.
+      invalidateRemoteMicDeviceCache();
+      let resolveLateFallback!: (stream: MediaStream) => void;
+      const lateFallbackEntry = createMockStream();
+      const tokenCancelMid = Symbol('cancel-mid-fallback');
+      expect(primeRemoteVoiceCapture({ allowPrompt: true, ownerToken: tokenCancelMid })).toBe(true);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(getUserMedia).toHaveBeenCalledTimes(7);
+
+      getUserMedia.mockImplementationOnce(() => new Promise<MediaStream>((resolve) => {
+        resolveLateFallback = resolve;
+      }));
+      createdStreams[6]!.track.emitEnded();
+      await vi.advanceTimersByTimeAsync(5);
+      expect(getUserMedia).toHaveBeenCalledTimes(8);
+      cancelRemoteVoiceCapturePrime(tokenCancelMid);
+      resolveLateFallback(lateFallbackEntry.stream);
+      await Promise.resolve();
+      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(10);
+      expect(lateFallbackEntry.track.stop).toHaveBeenCalledTimes(1);
+    } finally {
+      cancelRemoteVoiceCapturePrime();
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+      resetRemoteVoiceClientForTesting();
+    }
+  });
+
+  it('caches unmatched/disconnected PC App mic UID within bounded TTL and invalidates on devicechange or selection change', async () => {
+    vi.useFakeTimers();
+    let connectedDevices: Array<Pick<MediaDeviceInfo, 'kind' | 'deviceId' | 'label'>> = [
+      { kind: 'audioinput', deviceId: 'airpods-bt', label: 'AirPods Pro 3' },
+    ];
+    let pcDevices = [{ uid: 'uid-airpods', name: 'AirPods Pro 3' }];
+    let currentUid = 'uid-unplugged-usb';
+    const deviceChangeListeners = new Set<() => void>();
+    const enumerateDevicesMock = vi.fn(async () => connectedDevices);
+    const fake = setupFakeWebAudio({ sampleRate: 16_000 });
+    Object.defineProperty(navigator, 'userAgent', {
+      configurable: true,
+      value: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)',
+    });
+    Object.defineProperty(navigator.mediaDevices, 'enumerateDevices', {
+      configurable: true,
+      value: enumerateDevicesMock,
+    });
+    Object.defineProperty(navigator.mediaDevices, 'addEventListener', {
+      configurable: true,
+      value: (ev: string, fn: () => void) => {
+        if (ev === 'devicechange') deviceChangeListeners.add(fn);
+      },
+    });
+    Object.defineProperty(navigator.mediaDevices, 'removeEventListener', {
+      configurable: true,
+      value: (ev: string, fn: () => void) => {
+        if (ev === 'devicechange') deviceChangeListeners.delete(fn);
+      },
+    });
+    vi.stubGlobal('__IMCODES_PC_APP__', {
+      isElectron: true,
+      platform: 'darwin',
+      voice: {
+        getInputDevice: vi.fn(async () => currentUid),
+        getInputDevices: vi.fn(async () => pcDevices),
+      },
+    });
+    try {
+      // 1. First utterance resolves unplugged UID -> null (system default), calling enumerateDevices once.
+      const t1 = Symbol('unmatched-1');
+      expect(primeRemoteVoiceCapture({ allowPrompt: true, ownerToken: t1 })).toBe(true);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(enumerateDevicesMock).toHaveBeenCalledTimes(1);
+      expect(fake.getUserMedia).toHaveBeenCalledTimes(1);
+      expect(((fake.getUserMedia.mock.calls[0]?.[0] as MediaStreamConstraints).audio as MediaTrackConstraints).deviceId).toBeUndefined();
+      cancelRemoteVoiceCapturePrime(t1);
+
+      // 2. Second utterance within TTL reuses cached unmatched result (ZERO extra enumerateDevices calls).
+      const t2 = Symbol('unmatched-2');
+      expect(primeRemoteVoiceCapture({ allowPrompt: true, ownerToken: t2 })).toBe(true);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(enumerateDevicesMock).toHaveBeenCalledTimes(1);
+      expect(fake.getUserMedia).toHaveBeenCalledTimes(2);
+      expect(((fake.getUserMedia.mock.calls[1]?.[0] as MediaStreamConstraints).audio as MediaTrackConstraints).deviceId).toBeUndefined();
+      cancelRemoteVoiceCapturePrime(t2);
+
+      // 3. Replugging USB mic and firing devicechange invalidates cached unmatched UID immediately.
+      connectedDevices = [
+        ...connectedDevices,
+        { kind: 'audioinput', deviceId: 'lg-usb-replugged', label: 'LG UltraFine Display Audio' },
+      ];
+      pcDevices = [
+        ...pcDevices,
+        { uid: 'uid-unplugged-usb', name: 'LG UltraFine Display Audio' },
+      ];
+      for (const fn of [...deviceChangeListeners]) fn();
+
+      const t3 = Symbol('replugged-after-devicechange');
+      expect(primeRemoteVoiceCapture({ allowPrompt: true, ownerToken: t3 })).toBe(true);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(enumerateDevicesMock).toHaveBeenCalledTimes(2);
+      expect(((fake.getUserMedia.mock.calls[2]?.[0] as MediaStreamConstraints).audio as MediaTrackConstraints).deviceId).toEqual({ ideal: 'lg-usb-replugged' });
+      cancelRemoteVoiceCapturePrime(t3);
+
+      // 4. Switching to another missing UID resolves once, then re-resolves after TTL expires.
+      currentUid = 'uid-still-missing';
+      const t4 = Symbol('missing-ttl-1');
+      expect(primeRemoteVoiceCapture({ allowPrompt: true, ownerToken: t4 })).toBe(true);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(enumerateDevicesMock).toHaveBeenCalledTimes(3);
+      cancelRemoteVoiceCapturePrime(t4);
+
+      await vi.advanceTimersByTimeAsync(REMOTE_MIC_UNMATCHED_CACHE_TTL_MS + 100);
+      const t5 = Symbol('missing-ttl-expired');
+      expect(primeRemoteVoiceCapture({ allowPrompt: true, ownerToken: t5 })).toBe(true);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(enumerateDevicesMock).toHaveBeenCalledTimes(4);
+      cancelRemoteVoiceCapturePrime(t5);
+    } finally {
+      cancelRemoteVoiceCapturePrime();
+      vi.useRealTimers();
       vi.unstubAllGlobals();
       resetRemoteVoiceClientForTesting();
     }
