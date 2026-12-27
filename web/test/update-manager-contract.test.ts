@@ -4763,8 +4763,45 @@ describe('update manager', () => {
     });
 
     currentBundleMock.mockResolvedValue({ bundle: { id: 'ent-bundle-7', version: '7' }, native: '1.5' });
-    getServerUrlMock.mockResolvedValue('https://pub-fallback.example');
+    // Cold start boots on the matching enterprise server first, keeping ent-bundle-7 active.
+    getServerUrlMock.mockResolvedValue('https://ent-old.example');
     let allowReload = false;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === '/app-build.json') {
+        return {
+          ok: true,
+          json: async () => ({
+            buildId: 'ent-local-7',
+            edition: 'enterprise',
+            buildTime: '2026-05-12T00:00:00.000Z',
+          }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: 7,
+          edition: 'enterprise',
+          sha256: 'e'.repeat(64),
+          url: '/api/updates/bundle.zip',
+          buildTime: '2026-05-12T00:00:00.000Z',
+        }),
+      };
+    }));
+
+    const {
+      initUpdateManager,
+      checkForOtaUpdate,
+      setPreLoginAutoApplyOtaPredicate,
+    } = await import('../src/update-manager.js');
+    setPreLoginAutoApplyOtaPredicate(() => allowReload);
+    await initUpdateManager();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    resetBundleMock.mockClear();
+
+    // Now switch server to a public server whose manifest is missing (404).
+    getServerUrlMock.mockResolvedValue('https://pub-fallback.example');
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url === '/app-build.json') {
@@ -4780,16 +4817,6 @@ describe('update manager', () => {
       // Missing manifest (404) on target public server
       return { ok: false, status: 404, json: async () => ({}) };
     }));
-
-    const {
-      initUpdateManager,
-      checkForOtaUpdate,
-      setPreLoginAutoApplyOtaPredicate,
-    } = await import('../src/update-manager.js');
-    setPreLoginAutoApplyOtaPredicate(() => allowReload);
-    await initUpdateManager();
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    resetBundleMock.mockClear();
 
     // 1. Missing manifest while busy/logged-in -> MUST defer reset and keep active owner + version!
     await checkForOtaUpdate();
