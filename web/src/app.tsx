@@ -2137,6 +2137,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const activeAuthAttemptSettlementsRef = useRef(new Set<Promise<void>>());
   const authCredentialCleanupCountRef = useRef(0);
   const loginPageBusyRef = useRef(false);
+  const loginPageMountedRef = useRef(false);
   const [authCredentialCleanupPending, setAuthCredentialCleanupPending] = useState(false);
   const authCredentialCleanupPendingRef = useRef(false);
   authCredentialCleanupPendingRef.current = authCredentialCleanupPending;
@@ -2616,6 +2617,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const nativeReadyRef = useRef(nativeReady);
   nativeReadyRef.current = nativeReady;
   const [nativeProbeDone, setNativeProbeDone] = useState(!isNative());
+  const nativeProbeDoneRef = useRef(nativeProbeDone);
+  nativeProbeDoneRef.current = nativeProbeDone;
   const nativeUiReady = nativeProbeDone || Boolean(cachedNativeUrl);
   const [splashDone, setSplashDone] = useState(false);
   // Commit real UI below the cover before removing it, including immediate exits.
@@ -4195,6 +4198,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       };
       setPreLoginAutoApplyOtaPredicate(() => (
         isNative()
+        && nativeProbeDoneRef.current
+        && nativeReadyRef.current
+        && loginPageMountedRef.current
         && !authRef.current
         && Boolean(nativeServerUrlRef.current)
         && !authCredentialCleanupPendingRef.current
@@ -4228,8 +4234,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       nativeServerUrlLoadedRef.current = true;
       if (appMountedRef.current) {
         setNativeServerUrlLoaded(true);
+        nativeProbeDoneRef.current = true;
         setNativeProbeDone(true);
-        if (isCurrentAuthGeneration() && (!authRef.current || startupTokenConfigured)) setNativeReady(true);
+        if (isCurrentAuthGeneration() && (!authRef.current || startupTokenConfigured)) {
+          nativeReadyRef.current = true;
+          setNativeReady(true);
+        }
       }
       // Hide native splash screen immediately without extra native fade-out delay
       import('@capacitor/splash-screen').then(({ SplashScreen }) => SplashScreen.hide({ fadeOutDuration: 0 })).catch(() => {});
@@ -21117,6 +21127,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           onQuickSwitchAccount={handleSwitchAccount}
           quickSwitchError={accountSwitchError}
           onInteractiveStateChange={(busy) => { loginPageBusyRef.current = busy; }}
+          onMountedChange={(mounted) => { loginPageMountedRef.current = mounted; }}
         />
         {renderAppUpdateOverlay()}
       </>

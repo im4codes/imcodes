@@ -155,4 +155,39 @@ describe('LoginPage Android cold-launch AuthSession callback recovery', () => {
     expect(exchangeNonceWithRetryMock).not.toHaveBeenCalled();
     expect(onCommitNativeLogin).not.toHaveBeenCalled();
   });
+
+  it('publishes mounted state in layout phase and reports busy synchronously before passive effects when opening auth panels', () => {
+    consumePendingCallbackMock.mockResolvedValueOnce({ callback: null });
+    const events: string[] = [];
+    const onMountedChange = vi.fn((mounted: boolean) => {
+      events.push(`mounted:${mounted}`);
+    });
+    const onInteractiveStateChange = vi.fn((busy: boolean) => {
+      events.push(`busy:${busy}`);
+    });
+
+    const view = render(
+      <LoginPage
+        serverUrl="https://code.example.com"
+        emailAuthEnabled={false}
+        onMountedChange={onMountedChange}
+        onInteractiveStateChange={onInteractiveStateChange}
+      />,
+    );
+
+    expect(onMountedChange).toHaveBeenCalledWith(true);
+    expect(events[0]).toBe('mounted:true');
+    expect(onInteractiveStateChange).toHaveBeenLastCalledWith(false);
+
+    // Call native click() directly (outside act()) to prove busy=true publishes synchronously
+    // inside the click event handler before Preact passive effects flush.
+    const qrBtn = view.getByTestId('login-qr-btn');
+    qrBtn.click();
+    expect(onInteractiveStateChange).toHaveBeenLastCalledWith(true);
+
+    // Unmounting clears both flags synchronously in layout cleanup
+    view.unmount();
+    expect(onInteractiveStateChange).toHaveBeenLastCalledWith(false);
+    expect(onMountedChange).toHaveBeenLastCalledWith(false);
+  });
 });

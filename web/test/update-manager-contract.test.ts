@@ -4730,4 +4730,126 @@ describe('update manager', () => {
       window.removeEventListener('imcodes:ota-update-ready', onReady);
     }
   });
+
+  it('defers builtin rollback on mismatched active OTA when pre-login predicate is busy or flips false during manifest fetch, preserving activeOwner & version, and rolls back when idle', async () => {
+    const storedByKey = new Map<string, string>([
+      ['deck_ota_version:enterprise:https://ent-old.example', '7'],
+      [
+        'deck_ota_bundle_meta:ent-bundle-7',
+        JSON.stringify({
+          origin: 'https://ent-old.example',
+          edition: 'enterprise',
+          versionSource: 'ci',
+          version: 7,
+          buildTime: '2026-05-12T00:00:00.000Z',
+        }),
+      ],
+      [
+        'deck_ota_active_owner',
+        JSON.stringify({
+          origin: 'https://ent-old.example',
+          edition: 'enterprise',
+          versionSource: 'ci',
+          version: 7,
+          bundleId: 'ent-bundle-7',
+        }),
+      ],
+    ]);
+    preferencesGetMock.mockImplementation(async ({ key }: { key: string }) => ({
+      value: storedByKey.get(key) ?? null,
+    }));
+    preferencesSetMock.mockImplementation(async ({ key, value }: { key: string; value: string }) => {
+      storedByKey.set(key, value);
+    });
+
+    currentBundleMock.mockResolvedValue({ bundle: { id: 'ent-bundle-7', version: '7' }, native: '1.5' });
+    getServerUrlMock.mockResolvedValue('https://pub-fallback.example');
+    let allowReload = false;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === '/app-build.json') {
+        return {
+          ok: true,
+          json: async () => ({
+            buildId: 'ent-local-7',
+            edition: 'enterprise',
+            buildTime: '2026-05-12T00:00:00.000Z',
+          }),
+        };
+      }
+      // Missing manifest (404) on target public server
+      return { ok: false, status: 404, json: async () => ({}) };
+    }));
+
+    const {
+      initUpdateManager,
+      checkForOtaUpdate,
+      setPreLoginAutoApplyOtaPredicate,
+    } = await import('../src/update-manager.js');
+    setPreLoginAutoApplyOtaPredicate(() => allowReload);
+    await initUpdateManager();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    resetBundleMock.mockClear();
+
+    // 1. Missing manifest while busy/logged-in -> MUST defer reset and keep active owner + version!
+    await checkForOtaUpdate();
+    expect(resetBundleMock).not.toHaveBeenCalled();
+    expect(storedByKey.get('deck_ota_active_owner')).toContain('ent-bundle-7');
+    expect(storedByKey.get('deck_ota_version:enterprise:https://ent-old.example')).toBe('7');
+
+    // 2. Older manifest while predicate starts true and flips false during manifest fetch -> MUST defer!
+    allowReload = true;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === '/app-build.json') {
+        return {
+          ok: true,
+          json: async () => ({
+            buildId: 'ent-local-7',
+            edition: 'enterprise',
+            buildTime: '2026-05-12T00:00:00.000Z',
+          }),
+        };
+      }
+      // User starts interacting while manifest fetch is in flight
+      allowReload = false;
+      return {
+        ok: true,
+        json: async () => ({
+          version: 1,
+          edition: 'public',
+          sha256: 'e'.repeat(64),
+          url: '/api/updates/bundle.zip',
+          buildTime: '2026-04-01T00:00:00.000Z',
+        }),
+      };
+    }));
+    await checkForOtaUpdate();
+    expect(resetBundleMock).not.toHaveBeenCalled();
+    expect(storedByKey.get('deck_ota_active_owner')).toContain('ent-bundle-7');
+    expect(storedByKey.get('deck_ota_version:enterprise:https://ent-old.example')).toBe('7');
+
+    // 3. Once idle (predicate returns true) -> rolls back cleanly to builtin and clears old active owner!
+    allowReload = true;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === '/app-build.json') {
+        return {
+          ok: true,
+          json: async () => ({
+            buildId: 'ent-local-7',
+            edition: 'enterprise',
+            buildTime: '2026-05-12T00:00:00.000Z',
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    }));
+    await checkForOtaUpdate();
+    expect(resetBundleMock).toHaveBeenCalledWith({ toLastSuccessful: false });
+    expect(storedByKey.get('deck_ota_active_owner')).toBe('');
+    expect(storedByKey.get('deck_ota_version:enterprise:https://ent-old.example')).toBe('');
+
+    setPreLoginAutoApplyOtaPredicate(null);
+  });
 });

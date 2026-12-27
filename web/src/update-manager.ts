@@ -2304,13 +2304,14 @@ async function rollbackMismatchedOtaOnServerSwitch(
     const isCurrentlyBuiltin = !activeId || activeId === 'builtin';
     const fallbackNextId = isCurrentlyBuiltin ? 'builtin' : activeId;
     let bundleToReset = '';
-    const originsToClear: Array<{ origin: string; edition: EnterpriseEdition; versionSource: OtaVersionSource }> = [];
+    const activeOriginsToClear: Array<{ origin: string; edition: EnterpriseEdition; versionSource: OtaVersionSource }> = [];
+    const nextOriginsToClear: Array<{ origin: string; edition: EnterpriseEdition; versionSource: OtaVersionSource }> = [];
 
     if (!isCurrentlyBuiltin) {
       const activeMeta = await readBundleProvenance(activeId, Preferences);
       if (activeMeta && (activeMeta.origin !== targetOrigin || activeMeta.edition !== targetEdition)) {
         bundleToReset = activeId;
-        pushUniqueOtaOrigin(originsToClear, {
+        pushUniqueOtaOrigin(activeOriginsToClear, {
           origin: activeMeta.origin,
           edition: activeMeta.edition,
           versionSource: activeMeta.versionSource ?? 'ci',
@@ -2323,7 +2324,7 @@ async function rollbackMismatchedOtaOnServerSwitch(
       if (!bundleToReset) {
         bundleToReset = activeOwner.bundleId;
       }
-      pushUniqueOtaOrigin(originsToClear, {
+      pushUniqueOtaOrigin(activeOriginsToClear, {
         origin: activeOwner.origin,
         edition: activeOwner.edition,
         versionSource: activeOwner.versionSource ?? 'ci',
@@ -2341,7 +2342,7 @@ async function rollbackMismatchedOtaOnServerSwitch(
     if (nativeNextPending && (!nativeNextMeta || nativeNextMeta.origin !== targetOrigin || nativeNextMeta.edition !== targetEdition || failedRollbackBundleIds.has(nativeNextId))) {
       nextBundleToCancel = nativeNextId;
       if (nativeNextMeta && !failedRollbackBundleIds.has(nativeNextId)) {
-        pushUniqueOtaOrigin(originsToClear, {
+        pushUniqueOtaOrigin(nextOriginsToClear, {
           origin: nativeNextMeta.origin,
           edition: nativeNextMeta.edition,
           versionSource: nativeNextMeta.versionSource ?? 'ci',
@@ -2352,14 +2353,14 @@ async function rollbackMismatchedOtaOnServerSwitch(
       if (!nextBundleToCancel) {
         nextBundleToCancel = nativeNextPending ? nativeNextId : nextOwner.bundleId;
       }
-      pushUniqueOtaOrigin(originsToClear, {
+      pushUniqueOtaOrigin(nextOriginsToClear, {
         origin: nextOwner.origin,
         edition: nextOwner.edition,
         versionSource: nextOwner.versionSource ?? 'ci',
       });
     }
 
-    if (!bundleToReset && !nextBundleToCancel && originsToClear.length === 0) {
+    if (!bundleToReset && !nextBundleToCancel && activeOriginsToClear.length === 0 && nextOriginsToClear.length === 0) {
       if (pendingOtaUpdateReady && pendingOtaUpdateReady.origin !== targetOrigin) {
         setPendingOtaUpdateReady(null);
       }
@@ -2367,21 +2368,26 @@ async function rollbackMismatchedOtaOnServerSwitch(
     }
     if (!(await isCurrentSelectionAndGeneration(targetOrigin, generation))) return;
 
-    // Perform Preferences version-cache cleanup BEFORE native reset()/cancel.
-    for (const item of originsToClear) {
+    // Runtime reload-safety guard: when a pre-login auto-apply predicate is registered,
+    // never reload an active login or authenticated session via builtin reset().
+    // Preserve active bundle ownership/version so compatibility rollback runs at a safe idle time
+    // or cold start; cancelling a mismatched queued `next` bundle does NOT reload and remains safe.
+    const isReloadAllowedNow = (): boolean => (
+      preLoginAutoApplyPredicate === null || canAutoApplyPreLoginOta()
+    );
+    const deferActiveReset = Boolean(bundleToReset) && !isReloadAllowedNow();
+
+    // Perform Preferences version-cache cleanup for queued `next` bundles first (never touches active owner).
+    for (const item of nextOriginsToClear) {
       if (!(await isCurrentSelectionAndGeneration(targetOrigin, generation))) return;
       await clearInstalledOtaVersion(item.origin, item.edition, Preferences, item.versionSource);
     }
     if (!(await isCurrentSelectionAndGeneration(targetOrigin, generation))) return;
-    if (activeOwner && (activeOwner.origin !== targetOrigin || activeOwner.edition !== targetEdition)) {
-      await clearOtaOwnerIfBundleMatches(ACTIVE_OWNER_SLOT, activeOwner.bundleId, Preferences);
-    }
 
-    if (nextBundleToCancel && !bundleToReset) {
+    if (nextBundleToCancel && (!bundleToReset || deferActiveReset)) {
       if (!(await isCurrentSelectionAndGeneration(targetOrigin, generation))) return;
-      // Active bundle is already builtin or matches targetOrigin: cancel the queued next bundle
-      // without calling reset(), so the live WebView does not reload mid-session. Preserve nextOwner
-      // if native cancel fails so tracking of the still-queued bundle is never lost.
+      // Active bundle is already compatible or reset is deferred for active session safety:
+      // cancel only the queued next bundle without calling reset().
       const cancelled = await cancelNativePendingNext(
         CapacitorUpdater,
         Preferences,
@@ -2395,8 +2401,42 @@ async function rollbackMismatchedOtaOnServerSwitch(
       return;
     }
 
+    if (deferActiveReset) {
+      return;
+    }
+
+    // Re-check runtime reload safety before clearing active ownership/version cache.
+    if (!isReloadAllowedNow()) {
+      return;
+    }
+
+    for (const item of activeOriginsToClear) {
+      if (!(await isCurrentSelectionAndGeneration(targetOrigin, generation))) return;
+      if (!isReloadAllowedNow()) return;
+      await clearInstalledOtaVersion(item.origin, item.edition, Preferences, item.versionSource);
+    }
+    if (!(await isCurrentSelectionAndGeneration(targetOrigin, generation))) return;
+    if (!isReloadAllowedNow()) return;
+
+    let clearedActiveOwner = false;
+    if (activeOwner && (activeOwner.origin !== targetOrigin || activeOwner.edition !== targetEdition)) {
+      await clearOtaOwnerIfBundleMatches(ACTIVE_OWNER_SLOT, activeOwner.bundleId, Preferences);
+      clearedActiveOwner = true;
+    }
+
     // Final check immediately before CapacitorUpdater.reset() (zero awaits after this check).
-    if (!bundleToReset || !(await isCurrentSelectionAndGeneration(targetOrigin, generation))) return;
+    if (!bundleToReset || !(await isCurrentSelectionAndGeneration(targetOrigin, generation))) {
+      if (clearedActiveOwner && activeOwner) {
+        await writeOtaOwner(ACTIVE_OWNER_SLOT, activeOwner, Preferences);
+      }
+      return;
+    }
+    if (!isReloadAllowedNow()) {
+      if (clearedActiveOwner && activeOwner) {
+        await writeOtaOwner(ACTIVE_OWNER_SLOT, activeOwner, Preferences);
+      }
+      return;
+    }
 
     const resetOk = await resetBundleToBuiltin(CapacitorUpdater, bundleToReset, { deleteBundle: false, poison: null });
     const nativeNoNext = nativeNextState.status === 'known' && !hasPendingNativeOtaBundle(nativeNextState.bundleId);

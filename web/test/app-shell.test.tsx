@@ -723,7 +723,12 @@ vi.mock('../src/pages/LoginPage.js', async (importOriginal) => {
         completionMode,
         onChangeServer,
         sessionNotStuck,
+        onMountedChange,
       } = props;
+      useEffect(() => {
+        onMountedChange?.(true);
+        return () => { onMountedChange?.(false); };
+      }, []);
       return (
         <div>
           {sessionNotStuck && <span>login.session_not_stuck</span>}
@@ -31807,6 +31812,52 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
         window.dispatchEvent(new CustomEvent('imcodes:ota-update-ready', { detail: null }));
       });
       await waitFor(() => expect(screen.queryByText('pc_app_update.restart_and_update')).toBeNull());
+    } finally {
+      view?.unmount();
+      vi.doUnmock('../src/update-manager.js');
+    }
+  }, 20_000);
+
+  it('keeps preLoginAutoApplyOtaPredicate false during cold-start credential /me verification even after serverUrl is set', async () => {
+    nativeState.value = true;
+    localStorage.clear();
+    getServerUrlMock.mockResolvedValue('https://srv-startup.example');
+    getAuthKeyMock.mockResolvedValue('stored-startup-key');
+
+    let capturedPredicate: (() => boolean) | null = null;
+    let resolveMe!: (value: unknown) => void;
+    apiFetchMock.mockImplementation((path: string) => {
+      if (path === '/api/auth/user/me') {
+        return new Promise((resolve) => { resolveMe = resolve; });
+      }
+      return Promise.resolve({});
+    });
+
+    vi.doMock('../src/update-manager.js', () => ({
+      OTA_UPDATE_READY_EVENT: 'imcodes:ota-update-ready',
+      initUpdateManager: vi.fn(async () => undefined),
+      checkForUpdate: vi.fn(async () => undefined),
+      checkForOtaUpdate: vi.fn(async () => undefined),
+      setPreLoginAutoApplyOtaPredicate: vi.fn((fn: (() => boolean) | null) => {
+        capturedPredicate = fn;
+      }),
+      applyPendingOtaUpdate: vi.fn(async () => false),
+      getPendingOtaUpdateReady: vi.fn(() => null),
+    }));
+
+    let view: ReturnType<typeof render> | null = null;
+    try {
+      const { App } = await importApp();
+      view = render(<App />);
+
+      await waitFor(() => expect(capturedPredicate).toBeTypeOf('function'));
+      await waitFor(() => expect(apiFetchMock).toHaveBeenCalledWith('/api/auth/user/me', expect.anything()));
+      // serverUrl is already published and /me is in flight; LoginPage is NOT mounted -> MUST be false!
+      expect(capturedPredicate!()).toBe(false);
+
+      // Even if /me resolves to 401 and lands on LoginPage, predicate turns true ONLY once idle LoginPage mounts.
+      resolveMe({ id: 'user-startup' });
+      await waitFor(() => expect(capturedPredicate!()).toBe(false));
     } finally {
       view?.unmount();
       vi.doUnmock('../src/update-manager.js');
