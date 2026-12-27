@@ -4889,4 +4889,71 @@ describe('update manager', () => {
 
     setPreLoginAutoApplyOtaPredicate(null);
   });
+
+  it('promotes a cold-start downloaded next bundle immediately without re-downloading once pre-login predicate flips from false to true', async () => {
+    const storedByKey = new Map<string, string>();
+    preferencesGetMock.mockImplementation(async ({ key }: { key: string }) => ({
+      value: storedByKey.get(key) ?? null,
+    }));
+    preferencesSetMock.mockImplementation(async ({ key, value }: { key: string; value: string }) => {
+      storedByKey.set(key, value);
+    });
+
+    getServerUrlMock.mockResolvedValue('https://srv-deferred.example');
+    downloadMock.mockResolvedValue({ id: 'bundle-deferred-3' });
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === '/app-build.json') {
+        return {
+          ok: true,
+          json: async () => ({
+            buildId: 'local-1',
+            edition: 'public',
+            buildTime: '2026-05-10T00:00:00.000Z',
+          }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: 3,
+          edition: 'public',
+          sha256: 'f'.repeat(64),
+          url: '/api/updates/bundle.zip',
+          buildTime: '2026-05-12T00:00:00.000Z',
+        }),
+      };
+    }));
+
+    // 1. Cold start downloads while startup probe keeps predicate false -> queues next(), never calls set().
+    let idleLoginReady = false;
+    const {
+      initUpdateManager,
+      setPreLoginAutoApplyOtaPredicate,
+      applyPendingOtaUpdate,
+      getPendingOtaUpdateReady,
+    } = await import('../src/update-manager.js');
+    setPreLoginAutoApplyOtaPredicate(() => idleLoginReady);
+    await initUpdateManager();
+    await waitFor(() => expect(getPendingOtaUpdateReady()).toMatchObject({
+      version: 3,
+      origin: 'https://srv-deferred.example',
+    }));
+    expect(downloadMock).toHaveBeenCalledTimes(1);
+    expect(nextBundleMock).toHaveBeenCalledWith({ id: 'bundle-deferred-3' });
+    expect(setBundleMock).not.toHaveBeenCalled();
+
+    // 2. Still busy -> applyPendingOtaUpdate({ requirePreLoginAutoApply: true }) MUST stay deferred.
+    expect(await applyPendingOtaUpdate({ requirePreLoginAutoApply: true })).toBe(false);
+    expect(setBundleMock).not.toHaveBeenCalled();
+
+    // 3. Startup probe finishes and idle LoginPage mounts -> promotes staged next without re-downloading!
+    idleLoginReady = true;
+    expect(await applyPendingOtaUpdate({ requirePreLoginAutoApply: true })).toBe(true);
+    expect(downloadMock).toHaveBeenCalledTimes(1);
+    expect(setBundleMock).toHaveBeenCalledWith({ id: 'bundle-deferred-3' });
+    expect(storedByKey.get('deck_ota_version:public:https://srv-deferred.example')).toBe('3');
+
+    setPreLoginAutoApplyOtaPredicate(null);
+  });
 });

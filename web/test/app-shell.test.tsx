@@ -31863,4 +31863,55 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       vi.doUnmock('../src/update-manager.js');
     }
   }, 20_000);
+
+  it('auto-applies an already-downloaded cold-start OTA update once the idle LoginPage first becomes ready without re-downloading', async () => {
+    nativeState.value = true;
+    localStorage.clear();
+    let resolveServerUrl!: (url: string | null) => void;
+    getServerUrlMock.mockImplementation(() => new Promise((resolve) => { resolveServerUrl = resolve; }));
+    getAuthKeyMock.mockResolvedValue(null);
+
+    const checkForOtaUpdateMock = vi.fn(async () => undefined);
+    const applyPendingOtaUpdateMock = vi.fn(async () => true);
+    const pendingReady = { version: 99, origin: 'https://srv-cold-pending.example' };
+    let capturedPredicate: (() => boolean) | null = null;
+
+    vi.doMock('../src/update-manager.js', () => ({
+      OTA_UPDATE_READY_EVENT: 'imcodes:ota-update-ready',
+      initUpdateManager: vi.fn(async () => undefined),
+      checkForUpdate: vi.fn(async () => undefined),
+      checkForOtaUpdate: checkForOtaUpdateMock,
+      normalizeServerOrigin: (url: string) => new URL(url).origin,
+      setPreLoginAutoApplyOtaPredicate: vi.fn((fn: (() => boolean) | null) => {
+        capturedPredicate = fn;
+      }),
+      applyPendingOtaUpdate: applyPendingOtaUpdateMock,
+      getPendingOtaUpdateReady: vi.fn(() => pendingReady),
+    }));
+
+    let view: ReturnType<typeof render> | null = null;
+    try {
+      const { App } = await importApp();
+      view = render(<App />);
+
+      await waitFor(() => expect(capturedPredicate).toBeTypeOf('function'));
+      // While cold-start probe is still pending (LoginPage not mounted), MUST NOT auto-apply
+      expect(capturedPredicate!()).toBe(false);
+      expect(applyPendingOtaUpdateMock).not.toHaveBeenCalled();
+
+      // Probe finishes with saved serverUrl and no stored credentials -> idle LoginPage mounts in foreground
+      resolveServerUrl('https://srv-cold-pending.example');
+      await screen.findByText('login-page');
+      await waitFor(() => {
+        expect(applyPendingOtaUpdateMock).toHaveBeenCalledTimes(1);
+      });
+      expect(applyPendingOtaUpdateMock).toHaveBeenCalledWith({ requirePreLoginAutoApply: true });
+      expect(capturedPredicate!()).toBe(true);
+      // Must reuse the already-downloaded bundle without triggering a fresh check/download
+      expect(checkForOtaUpdateMock).not.toHaveBeenCalled();
+    } finally {
+      view?.unmount();
+      vi.doUnmock('../src/update-manager.js');
+    }
+  }, 20_000);
 });

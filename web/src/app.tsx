@@ -2138,6 +2138,51 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const authCredentialCleanupCountRef = useRef(0);
   const loginPageBusyRef = useRef(false);
   const loginPageMountedRef = useRef(false);
+  const preLoginPredicateRegisteredRef = useRef(false);
+  const preLoginOtaApplyCheckedOriginRef = useRef<string | null>(null);
+  const maybeApplyPendingPreLoginOtaOnce = useStableCallback(() => {
+    const currentUrl = nativeServerUrlRef.current;
+    if (
+      !isNative()
+      || !preLoginPredicateRegisteredRef.current
+      || !nativeProbeDoneRef.current
+      || !nativeReadyRef.current
+      || !loginPageMountedRef.current
+      || authRef.current
+      || !currentUrl
+      || authCredentialCleanupPendingRef.current
+      || loginPageBusyRef.current
+      || activeAuthAttemptSettlementsRef.current.size > 0
+    ) {
+      return;
+    }
+    import('./update-manager.js')
+      .then(({ getPendingOtaUpdateReady, applyPendingOtaUpdate, normalizeServerOrigin }) => {
+        if (
+          !preLoginPredicateRegisteredRef.current
+          || !nativeProbeDoneRef.current
+          || !nativeReadyRef.current
+          || !loginPageMountedRef.current
+          || authRef.current
+          || nativeServerUrlRef.current !== currentUrl
+          || authCredentialCleanupPendingRef.current
+          || loginPageBusyRef.current
+          || activeAuthAttemptSettlementsRef.current.size > 0
+        ) {
+          return;
+        }
+        const ready = getPendingOtaUpdateReady();
+        if (!ready) return;
+        const normalizedOrigin = typeof normalizeServerOrigin === 'function'
+          ? normalizeServerOrigin(currentUrl)
+          : (() => { try { return new URL(currentUrl).origin; } catch { return ''; } })();
+        if (!normalizedOrigin || ready.origin !== normalizedOrigin) return;
+        if (preLoginOtaApplyCheckedOriginRef.current === normalizedOrigin) return;
+        preLoginOtaApplyCheckedOriginRef.current = normalizedOrigin;
+        void applyPendingOtaUpdate({ requirePreLoginAutoApply: true });
+      })
+      .catch(() => {});
+  });
   const [authCredentialCleanupPending, setAuthCredentialCleanupPending] = useState(false);
   const authCredentialCleanupPendingRef = useRef(false);
   authCredentialCleanupPendingRef.current = authCredentialCleanupPending;
@@ -4208,12 +4253,20 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         && activeAuthAttemptSettlementsRef.current.size === 0
         && !isTextInputFocused()
       ));
-      clearPreLoginPredicate = () => setPreLoginAutoApplyOtaPredicate(null);
+      preLoginPredicateRegisteredRef.current = true;
+      clearPreLoginPredicate = () => {
+        preLoginPredicateRegisteredRef.current = false;
+        setPreLoginAutoApplyOtaPredicate(null);
+      };
+      maybeApplyPendingPreLoginOtaOnce();
       await initUpdateManager();
       if (cancelled) return;
       const ready = getPendingOtaUpdateReady();
       if (typeof window !== 'undefined') {
         window.dispatchEvent(new CustomEvent<OtaUpdateReadyDetail | null>(OTA_UPDATE_READY_EVENT, { detail: ready }));
+      }
+      if (ready) {
+        maybeApplyPendingPreLoginOtaOnce();
       }
     }).catch(() => {});
     let nativeReadyMarked = false;
@@ -4240,6 +4293,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           nativeReadyRef.current = true;
           setNativeReady(true);
         }
+        maybeApplyPendingPreLoginOtaOnce();
       }
       // Hide native splash screen immediately without extra native fade-out delay
       import('@capacitor/splash-screen').then(({ SplashScreen }) => SplashScreen.hide({ fadeOutDuration: 0 })).catch(() => {});
@@ -6255,6 +6309,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       const detail = (event as CustomEvent<OtaUpdateReadyDetail | null>).detail ?? null;
       if (detail && typeof detail.version === 'number') {
         markNativeOtaReady(detail);
+        maybeApplyPendingPreLoginOtaOnce();
       } else {
         markNativeOtaReady(null);
       }
@@ -21127,7 +21182,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           onQuickSwitchAccount={handleSwitchAccount}
           quickSwitchError={accountSwitchError}
           onInteractiveStateChange={(busy) => { loginPageBusyRef.current = busy; }}
-          onMountedChange={(mounted) => { loginPageMountedRef.current = mounted; }}
+          onMountedChange={(mounted) => {
+            loginPageMountedRef.current = mounted;
+            if (mounted) {
+              maybeApplyPendingPreLoginOtaOnce();
+            } else {
+              preLoginOtaApplyCheckedOriginRef.current = null;
+            }
+          }}
         />
         {renderAppUpdateOverlay()}
       </>
